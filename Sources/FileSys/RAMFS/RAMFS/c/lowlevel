@@ -1,0 +1,599 @@
+/*
+ * Copyright 1996 Acorn Computers Ltd
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* c.lowlevel - block transfer and the two entry points FileCore calls.
+ *
+ * Ported from BlockMove, BlockRead, BlockWrite and GetPageChunk in s.RamFS05,
+ * and from LowLevelEntry and MiscEntry in s.RamFS15, of RAMFS 2.33.
+ *
+ * The hand-written misaligned block copy of the original is gone: memcpy from
+ * the shared C library does the same job, and does it with whatever the
+ * current processor is good at rather than what a 1996 ARM was good at.  The
+ * page-at-a-time logic that sits above it, which is what makes the RAM disc
+ * work when its dynamic area is a physical memory pool, is kept.
+ */
+
+#include <string.h>
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "Global/ModHand.h"
+#include "Interface/FileCore.h"
+
+#include "ro64.h"
+#include "ramfs.h"
+
+/* OS_DynamicArea reason codes and flags, from the kernel's Hdr:OSMem.  That
+ * header is not exported to C, so the few values needed are named here with
+ * their source recorded.
+ *
+ * DAReason_PMP_LogOp takes a pointer to an array of three-word tuples:
+ *
+ *     word 0   dynamic area page number, that is where to map it
+ *     word 1   PMP page index, that is which page to map, or -1 to unmap
+ *     word 2   page flags, ignored when unmapping
+ *
+ * DAReason_PMP_GetInfo returns R4 = area flags and R5 = maximum logical size
+ * in bytes.  It works on an ordinary dynamic area too, which is how the
+ * absence of the PMP flag is detected rather than an error.
+ */
+#define DAReason_PMP_LogOp   22
+#define DAReason_PMP_GetInfo 24
+
+#define DynAreaFlags_PMP (1u << 20)
+
+/* The low level entry never masks the drive number out of a disc address.
+ * That is only right because RamFS has a single drive, number 0, so the top
+ * bits are always clear; this is where that assumption is enforced. */
+static_assert(RAMFS_MAX_DRIVE == 0,
+              "disc addresses are used unmasked; a second drive needs masking");
+
+/* One PMP_LogOp tuple. */
+typedef struct
+{
+  uint32_t da_page;    /* where in the area to map it */
+  uint32_t pmp_page;   /* which pool page, or PMP_PAGE_NONE to unmap */
+  uint32_t page_flags;
+} pmp_log_op_t;
+
+#define PMP_PAGE_NONE 0xFFFFFFFFu
+
+/* ------------------------------------------------------------------------- */
+/* Access to the RAM disc                                                     */
+/* ------------------------------------------------------------------------- */
+
+/* Find a contiguous run of the RAM disc, starting at a byte offset, that can
+ * be reached with a plain pointer.
+ *
+ * When the dynamic area is an ordinary one the whole disc is mapped linearly,
+ * so the answer is always "all of it, at buffer_start + offset".
+ *
+ * When it is a physical memory pool only some pages are mapped at a time, so
+ * the run stops at the end of a page and the page may have to be brought in
+ * first.  A small cache records which physical page is currently at which
+ * logical page, held in most-recently-used order, which makes a sequential
+ * walk through the disc hit the first entry almost every time.
+ *
+ * In:  disc_offset - byte offset into the RAM disc
+ *      remaining   - bytes still wanted
+ * Out: *chunk      - pointer to the start of the run
+ *      *chunk_len  - length of the run, never more than remaining
+ */
+static _kernel_oserror *get_chunk(ro_word_t disc_offset,
+                                  ro_word_t remaining,
+                                  void **chunk,
+                                  ro_word_t *chunk_len)
+{
+  if (!ramfs.pmp_in_use || ramfs.pmp_cache == NULL)
+  {
+    /* Linearly mapped: hand back the whole remaining request. */
+    *chunk     = (void *)(ramfs.buffer_start + disc_offset);
+    *chunk_len = remaining;
+    return NULL;
+  }
+
+  {
+    uint32_t wanted_page = (uint32_t)(disc_offset >> RAMFS_LOG2_PAGE_SIZE);
+    ro_word_t offset_in_page = disc_offset & (RAMFS_PAGE_SIZE - 1);
+    ro_word_t available;
+    size_t i;
+    ramfs_pmp_entry_t found;
+
+    /* Search the cache, shuffling everything before the hit down one place so
+     * that the hit ends up at the front. */
+    for (i = 0; i < ramfs.pmp_pages; i++)
+    {
+      if (ramfs.pmp_cache[i].physical_page == wanted_page)
+      {
+        break;
+      }
+    }
+
+    if (i < ramfs.pmp_pages)
+    {
+      found = ramfs.pmp_cache[i];
+    }
+    else
+    {
+      /* Not mapped.  Evict the least recently used entry, which is the last
+       * one, and map the wanted physical page into its logical page. */
+      _kernel_swi_regs regs = {{0}};
+      _kernel_oserror *err;
+      pmp_log_op_t op;
+
+      i     = ramfs.pmp_pages - 1;
+      found = ramfs.pmp_cache[i];
+      found.physical_page = wanted_page;
+
+      op.da_page    = found.logical_page;
+      op.pmp_page   = found.physical_page;
+      op.page_flags = ramfs.pmp_page_flags;
+
+      reg_set(&regs, 0, DAReason_PMP_LogOp);
+      reg_set(&regs, 1, RAMFS_DYNAMIC_AREA);
+      reg_set_ptr(&regs, 2, &op);
+      reg_set(&regs, 3, 1);                  /* one tuple */
+      if ((err = _kernel_swi(OS_DynamicArea, &regs, &regs)) != NULL)
+      {
+        return err;
+      }
+    }
+
+    /* Move the entry to the front, shuffling the rest down. */
+    if (i > 0)
+    {
+      memmove(&ramfs.pmp_cache[1], &ramfs.pmp_cache[0],
+              i * sizeof(ramfs.pmp_cache[0]));
+    }
+    ramfs.pmp_cache[0] = found;
+
+    /* The run ends at the end of the page or the end of the request. */
+    available = RAMFS_PAGE_SIZE - offset_in_page;
+    if (available > remaining)
+    {
+      available = remaining;
+    }
+
+    *chunk = (void *)(ramfs.buffer_start
+                      + ((ro_word_t)found.logical_page << RAMFS_LOG2_PAGE_SIZE)
+                      + offset_in_page);
+    *chunk_len = available;
+  }
+
+  return NULL;
+}
+
+_kernel_oserror *ramfs_block_read(ro_word_t disc_offset,
+                                  void *dest,
+                                  ro_word_t length)
+{
+  char *out = dest;
+
+  while (length != 0)
+  {
+    void      *chunk;
+    ro_word_t  chunk_len;
+    _kernel_oserror *err;
+
+    if ((err = get_chunk(disc_offset, length, &chunk, &chunk_len)) != NULL)
+    {
+      return err;
+    }
+    memcpy(out, chunk, (size_t)chunk_len);
+    out         += chunk_len;
+    disc_offset += chunk_len;
+    length      -= chunk_len;
+  }
+  return NULL;
+}
+
+_kernel_oserror *ramfs_block_write(const void *source,
+                                   ro_word_t disc_offset,
+                                   ro_word_t length)
+{
+  const char *in = source;
+
+  while (length != 0)
+  {
+    void      *chunk;
+    ro_word_t  chunk_len;
+    _kernel_oserror *err;
+
+    if ((err = get_chunk(disc_offset, length, &chunk, &chunk_len)) != NULL)
+    {
+      return err;
+    }
+    memcpy(chunk, in, (size_t)chunk_len);
+    in          += chunk_len;
+    disc_offset += chunk_len;
+    length      -= chunk_len;
+  }
+  return NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Scatter lists                                                             */
+/* ------------------------------------------------------------------------- */
+
+/* A FileCore scatter list is a run of (address, length) pairs, terminated
+ * implicitly by having transferred everything the caller asked for.
+ *
+ * This is a structure shared with FileCore, so the two must agree on its
+ * width.  Today both are 32-bit.  On a 64-bit RISC OS both members widen
+ * together, which keeps the two halves the same size as each other; the
+ * assertion below states that expectation rather than leaving it implied. */
+typedef struct
+{
+  char      *address;
+  ro_word_t  length;
+} scatter_entry_t;
+
+static_assert(sizeof(scatter_entry_t) == 2 * sizeof(ro_word_t),
+              "scatter list entry must be exactly two machine words");
+static_assert(offsetof(scatter_entry_t, length) == sizeof(ro_word_t),
+              "scatter list length must follow the address with no padding");
+
+/* ------------------------------------------------------------------------- */
+/* LowLevelEntry - the disc operation FileCore asks us to perform            */
+/* ------------------------------------------------------------------------- */
+
+/* Direction of a transfer, which is all that differs between the three
+ * operations FileCore can ask of a RAM disc. */
+typedef enum
+{
+  TRANSFER_VERIFY, /* advance the pointers, move nothing */
+  TRANSFER_READ,   /* disc -> memory */
+  TRANSFER_WRITE   /* memory -> disc */
+} transfer_direction_t;
+
+/* In:  R1 = subreason: operation in bits 0-3, option flags above
+ *      R2 = disc address, in sectors (the drive number would occupy the top
+ *           bits, but RamFS has only drive 0 so there is nothing to mask off)
+ *      R3 = memory address, or scatter list address if the scatter flag is set
+ *      R4 = length in bytes
+ *      R5 = pointer to disc record
+ *      R6 = pointer to defect list
+ * Out: R2 = disc address reached, in sectors
+ *      R3 = memory address reached, or scatter list position
+ *      R4 = bytes not transferred
+ *
+ * A request this module cannot honour, because it is out of range or is an
+ * operation a RAM disc does not implement, returns with every register as it
+ * was on entry.  In particular R4 is left at the full length, which is how
+ * FileCore is told that nothing was transferred.  The original set R0 to
+ * BadParmsErr on this path but then restored R0 from the stack on the way
+ * out, so the code never reached FileCore; the behaviour that matters, and
+ * which is reproduced here, is the untouched R4.
+ */
+_kernel_oserror *filecore_low_level_handler(_kernel_swi_regs *regs, void *pw)
+{
+  ro_word_t subreason  = reg_get(regs, 1);
+  ro_word_t disc_bytes = reg_get(regs, 2) << RAMFS_LOG2_SECTOR_SIZE;
+  ro_word_t length     = reg_get(regs, 4);
+  ro_word_t operation  = subreason & DiscOp_Op_Mask;
+  ro_word_t last_byte;
+  transfer_direction_t direction;
+  scatter_entry_t *scatter;
+
+  RO_IGNORE(pw);
+
+  /* Range check.  last_byte is the address of the final byte touched, so a
+   * request that ends exactly at the end of the disc is in range.  The
+   * addition is checked for wrap first: on a 32-bit machine a large enough
+   * disc address plus length can overflow. */
+  last_byte = disc_bytes + length;
+  if (last_byte < disc_bytes)
+  {
+    return NULL; /* wrapped, so out of range */
+  }
+  if (last_byte != 0)
+  {
+    last_byte--;
+  }
+  if (last_byte >= ramfs.buffer_size)
+  {
+    return NULL;
+  }
+
+  /* A RAM disc implements verify, read and write, and nothing else. */
+  if (operation >= DiscOp_ReadTrk)
+  {
+    return NULL;
+  }
+
+  /* Nothing to do is success. */
+  if (length == 0)
+  {
+    return NULL;
+  }
+
+  if ((subreason & DiscOp_Op_ScatterList_Flag) != 0)
+  {
+    scatter = reg_ptr(regs, 3);
+  }
+  else
+  {
+    /* Not a scatter list: manufacture a single-entry one.  It lives in the
+     * module's state rather than on the stack because its address is handed
+     * back to FileCore in R3. */
+    ramfs.scatter_pair.address = reg_ptr(regs, 3);
+    ramfs.scatter_pair.length  = length;
+    scatter = (scatter_entry_t *)&ramfs.scatter_pair;
+  }
+
+  if (operation == DiscOp_ReadSecs)
+  {
+    direction = TRANSFER_READ;
+  }
+  else if (operation < DiscOp_ReadSecs)
+  {
+    direction = TRANSFER_VERIFY;
+  }
+  else
+  {
+    direction = TRANSFER_WRITE;
+  }
+
+  /* Walk the scatter list, moving as much as each entry holds until the
+   * requested length is exhausted.  An entry that is used up is written back
+   * with a zero length and the walk moves on to the next one, which is what
+   * leaves R3 pointing at the right place on exit. */
+  while (length != 0)
+  {
+    ro_word_t this_time = scatter->length;
+    _kernel_oserror *err;
+
+    if (this_time > length)
+    {
+      this_time = length;
+    }
+
+    switch (direction)
+    {
+      case TRANSFER_READ:
+        err = ramfs_block_read(disc_bytes, scatter->address, this_time);
+        break;
+
+      case TRANSFER_WRITE:
+        err = ramfs_block_write(scatter->address, disc_bytes, this_time);
+        break;
+
+      case TRANSFER_VERIFY:
+      default:
+        /* A RAM disc cannot suffer a read error, so verifying is only a
+         * matter of accounting for the bytes. */
+        err = NULL;
+        break;
+    }
+
+    /* Account for what was moved before considering any error, so that the
+     * registers handed back describe how far the transfer actually got. */
+    scatter->address += this_time;
+    scatter->length  -= this_time;
+    disc_bytes       += this_time;
+    length           -= this_time;
+
+    if (scatter->length == 0)
+    {
+      scatter++;
+    }
+
+    if (err != NULL)
+    {
+      reg_set(regs, 2, disc_bytes >> RAMFS_LOG2_SECTOR_SIZE);
+      reg_set_ptr(regs, 3, scatter);
+      reg_set(regs, 4, length);
+      return err;
+    }
+  }
+
+  reg_set(regs, 2, disc_bytes >> RAMFS_LOG2_SECTOR_SIZE);
+
+  /* For a plain request FileCore wants the memory address reached, not the
+   * address of the scratch scatter entry we invented. */
+  if ((subreason & DiscOp_Op_ScatterList_Flag) != 0)
+  {
+    reg_set_ptr(regs, 3, scatter);
+  }
+  else
+  {
+    reg_set_ptr(regs, 3, ramfs.scatter_pair.address);
+  }
+
+  reg_set(regs, 4, 0);
+  return NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+/* MiscEntry - the other things FileCore asks of a filing system             */
+/* ------------------------------------------------------------------------- */
+
+/* MiscOp 0, Mount.
+ *
+ * In:  R1 = drive
+ *      R2 = disc address, in bytes (unlike the low level entry, which is
+ *           given sectors)
+ *      R3 = buffer to read into
+ *      R4 = length to read
+ *      R5 = disc record to populate
+ *
+ * The RAM disc can be resized by the user between one mount and the next, so
+ * the size is re-read here rather than trusted from initialisation.
+ */
+static _kernel_oserror *misc_mount(_kernel_swi_regs *regs)
+{
+  ramfs_disc_record_t *rec = reg_ptr(regs, 5);
+  _kernel_oserror *err;
+
+  if (!ramfs_read_limits())
+  {
+    return ramfs_error(RAMFS_ERR_NO_GEOMETRY, NULL);
+  }
+
+  err = ramfs_block_read(reg_get(regs, 2), reg_ptr(regs, 3), reg_get(regs, 4));
+  if (err != NULL)
+  {
+    return err;
+  }
+
+  /* With big disc support the size field in the map has not been filled in,
+   * so the skeleton record is copied over the caller's and the size supplied
+   * from what the kernel says the RAM disc currently is.  FileCore works the
+   * rest out from the map itself. */
+  ramfs_skeleton_disc_record(rec);
+  rec->disc_size = (uint32_t)ramfs.buffer_size;
+  ramfs_set_big_disc_flag(rec, rec->disc_size);
+
+  return NULL;
+}
+
+/* In:  R0 = subreason
+ *      R1 = drive
+ *      others depend on the subreason
+ */
+_kernel_oserror *filecore_misc_handler(_kernel_swi_regs *regs, void *pw)
+{
+  RO_IGNORE(pw);
+
+  switch (reg_get(regs, 0))
+  {
+    case MiscOp_Mount:
+      return misc_mount(regs);
+
+    case MiscOp_PollChanged:
+      /* A RAM disc is never removed and never changes behind our back.  R2,
+       * the sequence number, is returned unaltered. */
+      reg_set(regs, 3, MiscOp_PollChanged_NotChanged_Flag
+                     | MiscOp_PollChanged_EmptyWorks_Flag
+                     | MiscOp_PollChanged_ChangedWorks_Flag);
+      return NULL;
+
+    case MiscOp_LockDrive:
+    case MiscOp_UnlockDrive:
+      /* Nothing to lock. */
+      return NULL;
+
+    case MiscOp_PollPeriod:
+      /* Never needs polling. */
+      reg_set(regs, 5, 0);
+      return NULL;
+
+    default:
+      /* Eject, ReadInfo, DriveStatus and PostMount are all meaningless for a
+       * RAM disc and are ignored, as they were in the original: its jump
+       * table ran out after PollPeriod and fell through to the exit.  Only a
+       * subreason FileCore has never defined is worth complaining about, and
+       * even that the original swallowed. */
+      return NULL;
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Physical memory pool setup                                                */
+/* ------------------------------------------------------------------------- */
+
+/* Work out whether the RAM disc's dynamic area is a physical memory pool and,
+ * if it is, set up the mapping cache.  Called once at initialisation.
+ *
+ * A failure here is not fatal: the module falls back to treating the area as
+ * linearly mapped, which is what it was before pools existed.
+ */
+bool ramfs_pmp_initialise(void)
+{
+  _kernel_swi_regs regs = {{0}};
+  ro_word_t flags;
+  ro_word_t pages;
+  size_t i;
+
+  ramfs.pmp_in_use = false;
+  ramfs.pmp_cache  = NULL;
+  ramfs.pmp_pages  = 0;
+
+  reg_set(&regs, 0, DAReason_PMP_GetInfo);
+  reg_set(&regs, 1, RAMFS_DYNAMIC_AREA);
+  if (_kernel_swi(OS_DynamicArea, &regs, &regs) != NULL)
+  {
+    return false;
+  }
+
+  flags = reg_get(&regs, 4);
+  if ((flags & DynAreaFlags_PMP) == 0)
+  {
+    return false;
+  }
+
+  pages = reg_get(&regs, 5) >> RAMFS_LOG2_PAGE_SIZE;
+  if (pages == 0)
+  {
+    return false;
+  }
+
+  reg_set(&regs, 0, ModHandReason_Claim);
+  reg_set(&regs, 3, pages * sizeof(ramfs_pmp_entry_t));
+  if (_kernel_swi(OS_Module, &regs, &regs) != NULL)
+  {
+    return false;
+  }
+
+  ramfs.pmp_page_flags = (uint32_t)flags;
+  ramfs.pmp_pages      = pages;
+  ramfs.pmp_cache      = reg_ptr(&regs, 2);
+  ramfs.pmp_in_use     = true;
+
+  /* Start with nothing mapped.  Pool page -1 cannot match a real page, so
+   * every entry is a miss until it has been used once. */
+  for (i = 0; i < pages; i++)
+  {
+    ramfs.pmp_cache[i].logical_page  = (uint32_t)(pages - 1 - i);
+    ramfs.pmp_cache[i].physical_page = PMP_PAGE_NONE;
+  }
+
+  /* Unmap whatever the area already holds, so that the cache and the hardware
+   * agree about nothing being mapped.
+   *
+   * The original attempted this too but could not have succeeded: the loop
+   * that initialises the cache above leaves R1 holding -1, and the unmap loop
+   * never set it back to the area number, so the very first OS_DynamicArea
+   * call failed and the loop gave up.  Doing it properly is plainly what was
+   * meant, but it is a behavioural change on a re-initialise where pages were
+   * already mapped, so it wants testing rather than assuming.  See Doc.Port.
+   *
+   * A failure part way through still leaves the two consistent, because the
+   * cache claims nothing is mapped either. */
+  for (i = 0; i < pages; i++)
+  {
+    pmp_log_op_t op;
+
+    op.da_page    = (uint32_t)i;
+    op.pmp_page   = PMP_PAGE_NONE;
+    op.page_flags = 0;
+
+    reg_set(&regs, 0, DAReason_PMP_LogOp);
+    reg_set(&regs, 1, RAMFS_DYNAMIC_AREA);
+    reg_set_ptr(&regs, 2, &op);
+    reg_set(&regs, 3, 1);
+    if (_kernel_swi(OS_DynamicArea, &regs, &regs) != NULL)
+    {
+      break;
+    }
+  }
+
+  return true;
+}
+
+/* end of c.lowlevel */
