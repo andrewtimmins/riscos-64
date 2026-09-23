@@ -24,7 +24,7 @@ CMHGFILE    = RAMFSHdr
 # version because it is a header rather than code.
 ASMHDRS     = RAMFS
 
-# No C headers are exported: h.ramfs and h.ro64 are internal.
+# No C headers are exported: h.ramfs is internal.
 HDRS        =
 
 CMHGDEPENDS = ramfs

@@ -20,7 +20,7 @@ COMPONENT   = ResourceFiler
 TARGET      = ResFiler
 CMHGFILE    = ResFilerHdr
 
-# Nothing is exported: h.resfiler, h.wimpdefs and h.ro64 are internal.
+# Nothing is exported: h.resfiler and h.wimpdefs are internal.
 HDRS        =
 
 # c.module is the only source that includes the CMHG-generated header.
@@ -43,68 +43,3 @@ LIBS        = ${ASMUTILS}
 include CModule
 
 # Dynamic dependencies:
-o.ResFilerHdr:	cmhg.ResFilerHdr
-o.ResFilerHdr:	C:Global.h.Services
-o.ResFilerHdr:	VersionNum
-h.ResFilerHdr:	cmhg.ResFilerHdr
-h.ResFilerHdr:	C:Global.h.Services
-h.ResFilerHdr:	VersionNum
-o.front:	c.front
-o.front:	C:h.kernel
-o.front:	C:h.swis
-o.front:	C:Global.h.FSNumbers
-o.front:	C:Global.h.Messages
-o.front:	C:Global.h.OsBytes
-o.front:	C:Global.h.Services
-o.front:	C:Global.h.Sprite
-o.front:	C:Global.h.VduExt
-o.front:	C:Interface.h.HighFSI
-o.front:	h.ro64
-o.front:	C:h.kernel
-o.front:	h.resfiler
-o.front:	h.ro64
-o.front:	h.wimpdefs
-o.front:	h.ro64
-o.events:	c.events
-o.events:	C:h.kernel
-o.events:	C:h.swis
-o.events:	C:Global.h.FSNumbers
-o.events:	C:Global.h.Messages
-o.events:	h.ro64
-o.events:	C:h.kernel
-o.events:	h.resfiler
-o.events:	h.ro64
-o.events:	h.wimpdefs
-o.events:	h.ro64
-o.menus:	c.menus
-o.menus:	C:h.kernel
-o.menus:	C:h.swis
-o.menus:	h.ro64
-o.menus:	C:h.kernel
-o.menus:	h.resfiler
-o.menus:	h.ro64
-o.menus:	h.wimpdefs
-o.menus:	h.ro64
-o.msgs:	c.msgs
-o.msgs:	C:h.kernel
-o.msgs:	C:h.swis
-o.msgs:	h.ro64
-o.msgs:	C:h.kernel
-o.msgs:	h.resfiler
-o.msgs:	h.ro64
-o.msgs:	h.wimpdefs
-o.msgs:	h.ro64
-o.module:	c.module
-o.module:	C:h.kernel
-o.module:	C:h.swis
-o.module:	C:Global.h.ModHand
-o.module:	C:Global.h.Services
-o.module:	C:Global.h.Variables
-o.module:	C:AsmUtils.h.rminfo
-o.module:	h.ro64
-o.module:	C:h.kernel
-o.module:	h.resfiler
-o.module:	h.ro64
-o.module:	h.wimpdefs
-o.module:	h.ro64
-o.module:	h.ResFilerHdr
