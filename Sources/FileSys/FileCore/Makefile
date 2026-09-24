@@ -35,8 +35,8 @@ CMHGDEPENDS = module swis
 # The format engine (portable; also built on the host by Test.host), then
 # the RISC OS side.
 ENGINE      = blockdev bcache checks discrec newmap mapedit dir dirwrite engine ops maint \
-              layout format
-OBJS        = ${ENGINE} imagefile instance fsface swis commands ClientCall \
+              layout format oldmap space
+OBJS        = ${ENGINE} imagefile instance native fsface swis commands ClientCall \
               module
 
 ROMCDEFINES = -DROM
