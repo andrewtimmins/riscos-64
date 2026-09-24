@@ -50,7 +50,7 @@ ENGINE   := blockdev bcache checks discrec newmap mapedit dir dirwrite engine op
 SUPPORT  := imagedev check
 
 # Test programs, one per engine area.
-TESTS    := t_blockdev t_bcache t_map t_read t_mapedit t_write t_layout t_fileops t_maint t_format t_oldmap
+TESTS    := t_blockdev t_bcache t_map t_read t_mapedit t_write t_layout t_fileops t_maint t_format t_oldmap t_shared
 
 ENGINE_O  := $(addprefix $(WORK)/,$(addsuffix .o,$(ENGINE)))
 SUPPORT_O := $(addprefix $(WORK)/,$(addsuffix .o,$(SUPPORT)))

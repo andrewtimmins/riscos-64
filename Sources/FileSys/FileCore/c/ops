@@ -325,6 +325,77 @@ static fc_error_t record_dir_size(fc_disc_t *disc, const char *dirpath,
   return err;
 }
 
+static fc_error_t relocate(fc_disc_t *disc, const fc_object_t *dobj,
+                           fc_dir_t *dir, uint32_t index, fc_dirent_t *e,
+                           uint32_t keep, uint32_t size);
+
+typedef struct
+{
+  struct { uint32_t from, to; } *list;
+  size_t count;
+} moves_t;
+
+/* The directory dir (object dobj, shared) is about to grow to dir->size:
+ * move each file in it whose slot in the directory's object lies within
+ * that size into space of its own, updating its entry in dir, and note
+ * each move in *moves.  Everything the file might hold is copied, its
+ * whole slot, since an open file can have written past its length.  The
+ * caller writes the map, then the directory. */
+static fc_error_t move_sharers(fc_disc_t *disc, const fc_object_t *dobj,
+                               fc_dir_t *dir, moves_t *moves)
+{
+  unsigned log2 = disc->rec.log2_sector_size + disc->rec.share_size;
+  uint32_t units = (uint32_t)(((uint64_t)dir->size + ((uint64_t)1 << log2) - 1u)
+                              >> log2);
+  uint32_t key = fc_space_key(disc, dobj->ind_addr);
+  uint32_t i;
+  fc_error_t err;
+
+  for (i = 0; i < dir->entries; i++)
+  {
+    fc_dirent_t e;
+    fc_object_t obj;
+    uint64_t slot;
+    uint32_t offset, from;
+
+    (void)fc_dir_entry(dir, i, &e);
+    offset = e.ind_addr & 0xFFu;
+    if (fc_space_none(disc, e.ind_addr)
+     || fc_space_key(disc, e.ind_addr) != key || offset < 2u
+     || offset > units)
+    {
+      continue;
+    }
+    (void)fc_dir_object(dir, i, &obj);
+    err = fc_space(disc, &obj, &slot);
+    if (err != FC_OK)
+    {
+      return err;
+    }
+    from = e.ind_addr;
+    err = relocate(disc, dobj, dir, i, &e, (uint32_t)slot, (uint32_t)slot);
+    if (err != FC_OK)
+    {
+      return err;
+    }
+    if ((moves->count & 7u) == 0u)
+    {
+      void *more = realloc(moves->list,
+                           (moves->count + 8u) * sizeof(moves->list[0]));
+
+      if (more == NULL)
+      {
+        return FC_ERR_NO_MEMORY;
+      }
+      moves->list = more;
+    }
+    moves->list[moves->count].from = from;
+    moves->list[moves->count].to   = e.ind_addr;
+    moves->count++;
+  }
+  return FC_OK;
+}
+
 /* Insert an entry into the directory at dirpath (already loaded as dir,
  * whose object is dobj), growing it on disc if it needs to, and write it.
  * The map is written before the directory, so space it grows into is
@@ -334,6 +405,7 @@ static fc_error_t add_entry(fc_disc_t *disc, const char *dirpath,
                             uint32_t index, const fc_dirent_t *entry)
 {
   uint32_t old_size = dir->size;
+  moves_t moves = { NULL, 0 };
   bool grown;
   fc_error_t err;
 
@@ -345,17 +417,23 @@ static fc_error_t add_entry(fc_disc_t *disc, const char *dirpath,
 
   if (grown)
   {
-    /* Growing in place needs the directory to have its object to itself,
-     * starting at the object's start.  A shared directory would need
-     * moving, which is not done yet.  Only big directories grow, so this
-     * is always a new map. */
+    /* Only big directories grow, so this is always a new map.  A
+     * directory is always at the start of its object (offset 0 or 1: it
+     * never joins another's, s.FileCore31, NewClaimFree), but files in it
+     * may follow it into the object; those it would grow over are moved
+     * out first, and the object then extended (s.BigDirCode,
+     * GrowBigDir). */
     if (fc_space_shared(disc, dobj->ind_addr))
     {
-      return FC_ERR_DIR_FULL;
+      err = move_sharers(disc, dobj, dir, &moves);
     }
-    err = fc_space_extend(disc, dobj->ind_addr, old_size, dir->size);
+    if (err == FC_OK)
+    {
+      err = fc_space_extend(disc, dobj->ind_addr, old_size, dir->size);
+    }
     if (err != FC_OK)
     {
+      free(moves.list);
       return err;
     }
   }
@@ -369,7 +447,21 @@ static fc_error_t add_entry(fc_disc_t *disc, const char *dirpath,
   }
 
   err = store_dir(disc, dobj->ind_addr, dir);
-  if (err == FC_OK && dir->size != old_size)
+  if (err == FC_OK && disc->moved != NULL)
+  {
+    size_t i;
+
+    for (i = 0; i < moves.count; i++)
+    {
+      disc->moved(disc->moved_ctx, moves.list[i].from, moves.list[i].to);
+    }
+  }
+  free(moves.list);
+
+  /* The size in the directory's entry, when it has changed, or when it
+   * was already wrong: a growth written before the machine stopped. */
+  if (err == FC_OK && dir->format == FC_DIR_BIG
+   && (dir->size != old_size || dir->size != dobj->length))
   {
     err = record_dir_size(disc, dirpath, dir->size);
   }
@@ -420,6 +512,54 @@ static fc_error_t prepare(fc_disc_t *disc, const char *dirpath,
   return FC_OK;
 }
 
+static fc_error_t release_if_unused(fc_disc_t *disc, const fc_dir_t *dir,
+                                    const fc_object_t *dobj,
+                                    uint32_t ind_addr);
+
+/* Claim space for length bytes near the directory dobj and write data
+ * there (zeros if data is NULL), in whole sectors, the last zero filled,
+ * so no stale data from whatever the space held before is left inside
+ * the file's allocation.  The claim is in the map in memory only. */
+static fc_error_t claim_and_write(fc_disc_t *disc, const fc_object_t *dobj,
+                                  const void *data, uint32_t length,
+                                  uint32_t *ind_addr)
+{
+  uint32_t whole;
+  uint8_t *padded;
+  fc_object_t sized;
+  fc_error_t err;
+
+  if (length == 0)
+  {
+    /* An empty file takes no space. */
+    *ind_addr = fc_space_empty(disc);
+    return FC_OK;
+  }
+  err = fc_space_claim(disc, length, dobj->ind_addr, false, ind_addr);
+  if (err != FC_OK)
+  {
+    return err;
+  }
+  whole  = (length + disc->rec.sector_size - 1u)
+         & ~(disc->rec.sector_size - 1u);
+  padded = calloc(whole, 1);
+  if (padded == NULL)
+  {
+    return FC_ERR_NO_MEMORY;
+  }
+  if (data != NULL)
+  {
+    memcpy(padded, data, length);
+  }
+  memset(&sized, 0, sizeof(sized));
+  sized.type     = FC_OBJ_FILE;
+  sized.ind_addr = *ind_addr;
+  sized.length   = whole;
+  err = fc_write(disc, &sized, 0, padded, whole);
+  free(padded);
+  return err;
+}
+
 fc_error_t fc_create_file(fc_disc_t *disc, const char *dirpath,
                           const char *name, uint32_t load, uint32_t exec,
                           uint32_t attr, const void *data, uint32_t length,
@@ -445,62 +585,146 @@ fc_error_t fc_create_file(fc_disc_t *disc, const char *dirpath,
   obj.length = length;
   obj.attr   = attr;
 
-  if (length == 0)
+  err = claim_and_write(disc, &dobj, data, length, &obj.ind_addr);
+  if (err == FC_OK)
   {
-    /* An empty file takes no space. */
-    obj.ind_addr = fc_space_empty(disc);
-  }
-  else
-  {
-    err = fc_space_claim(disc, length, dobj.ind_addr, false, &obj.ind_addr);
-    if (err == FC_OK)
-    {
-      uint32_t whole = (length + disc->rec.sector_size - 1u)
-                     & ~(disc->rec.sector_size - 1u);
-      uint8_t *padded = calloc(whole, 1);
-
-      if (padded == NULL)
-      {
-        err = FC_ERR_NO_MEMORY;
-      }
-      else
-      {
-        /* Whole sectors, the last zero filled, so no stale data from
-         * whatever the space held before is left inside the file's
-         * allocation. */
-        fc_object_t sized = obj;
-
-        if (data != NULL)
-        {
-          memcpy(padded, data, length);
-        }
-        sized.length = whole;
-        err = fc_write(disc, &sized, 0, padded, whole);
-        free(padded);
-      }
-    }
-    if (err != FC_OK)
-    {
-      /* Nothing on disc refers to the space yet; forget the claim by
-       * reloading the map as it is on disc. */
-      fc_space_forget(disc);
-      fc_dir_close(&dir);
-      return err;
-    }
+    memset(&entry, 0, sizeof(entry));
+    strcpy(entry.name, name);
+    entry.load     = load;
+    entry.exec     = exec;
+    entry.length   = length;
+    entry.ind_addr = obj.ind_addr;
+    entry.attr     = fc_attr_stored(attr, false);
+    err = add_entry(disc, dirpath, &dobj, &dir, index, &entry);
   }
 
-  memset(&entry, 0, sizeof(entry));
-  strcpy(entry.name, name);
-  entry.load     = load;
-  entry.exec     = exec;
-  entry.length   = length;
-  entry.ind_addr = obj.ind_addr;
-  entry.attr     = fc_attr_stored(attr, false);
-
-  err = add_entry(disc, dirpath, &dobj, &dir, index, &entry);
+  /* On failure, forget any claim not yet written by reloading the map as
+   * it is on disc; a claim already written is lost space, never an
+   * entry pointing at nothing. */
+  if (err != FC_OK)
+  {
+    fc_space_forget(disc);
+  }
   fc_dir_close(&dir);
   if (err == FC_OK && out != NULL)
   {
+    *out = obj;
+  }
+  return err;
+}
+
+fc_error_t fc_save(fc_disc_t *disc, const char *dirpath, const char *name,
+                   uint32_t load, uint32_t exec, uint32_t attr,
+                   const void *data, uint32_t length, fc_object_t *out)
+{
+  fc_object_t dobj, obj;
+  fc_dir_t dir;
+  fc_dirent_t e;
+  uint32_t index, old_addr;
+  uint32_t old_space;
+  bool old_freed = false, old_shared;
+  fc_error_t err;
+
+  if (disc->dev->read_only)
+  {
+    return FC_ERR_READ_ONLY;
+  }
+  err = fc_lookup(disc, dirpath, &dobj);
+  if (err == FC_OK)
+  {
+    err = fc_dir_load(disc, &dobj, &dir);
+  }
+  if (err != FC_OK)
+  {
+    return err;
+  }
+  if (fc_dir_lookup(&dir, disc->upper, name, &index) != FC_OK)
+  {
+    fc_dir_close(&dir);
+    return fc_create_file(disc, dirpath, name, load, exec, attr, data,
+                          length, out);
+  }
+  (void)fc_dir_entry(&dir, index, &e);
+  if (e.attr & FC_ATTR_DIRECTORY)
+  {
+    fc_dir_close(&dir);
+    return FC_ERR_EXISTS;
+  }
+  if (e.attr & FC_ATTR_LOCKED)
+  {
+    fc_dir_close(&dir);
+    return FC_ERR_LOCKED;
+  }
+
+  /* The old file stays whole until the new one is safely written: new
+   * space first, and only if there is not room for that, the old file's
+   * own space as well, as the original counts it (s.FileCore45,
+   * SaveCreate; s.FileCore35, PrelimFreeCheck).  Either way nothing is
+   * written if the new file will not fit. */
+  old_addr   = e.ind_addr;
+  old_space  = entry_space(disc, &e);
+  old_shared = fc_space_shared(disc, old_addr)
+            || object_in_use(disc, &dir, dobj.ind_addr, old_addr, index);
+  err = claim_and_write(disc, &dobj, data, length, &e.ind_addr);
+  if ((err == FC_ERR_DISC_FULL || err == FC_ERR_COMPACT_REQ
+       || err == FC_ERR_MAP_FULL)
+   && !old_shared && !fc_space_none(disc, old_addr))
+  {
+    fc_space_forget(disc);
+    err = fc_space_release(disc, old_addr, old_space);
+    old_freed = true;
+    if (err == FC_OK)
+    {
+      err = claim_and_write(disc, &dobj, data, length, &e.ind_addr);
+    }
+  }
+  if (err == FC_OK)
+  {
+    err = fc_space_write(disc);
+  }
+  if (err != FC_OK)
+  {
+    fc_space_forget(disc);
+    fc_dir_close(&dir);
+    return err;
+  }
+
+  /* Then the entry, in place: attributes WR, as the original gives a
+   * saved file (s.FileCore45, SaveCreate). */
+  e.load   = load;
+  e.exec   = exec;
+  e.length = length;
+  e.attr   = fc_attr_stored(attr, false);
+  err = fc_dir_update(&dir, index, &e);
+  if (err == FC_OK)
+  {
+    err = store_dir(disc, dobj.ind_addr, &dir);
+  }
+
+  /* Then the old space, unless it was reused or others share it. */
+  if (err == FC_OK && !old_freed && !old_shared)
+  {
+    err = fc_space_release(disc, old_addr, old_space);
+    if (err == FC_OK)
+    {
+      err = fc_space_write(disc);
+    }
+  }
+  if (err == FC_OK && old_shared && !fc_space_none(disc, old_addr))
+  {
+    err = release_if_unused(disc, &dir, &dobj, old_addr);
+  }
+  fc_dir_close(&dir);
+  if (err == FC_OK && out != NULL)
+  {
+    memset(&obj, 0, sizeof(obj));
+    strcpy(obj.name, name);
+    obj.type     = FC_OBJ_FILE;
+    obj.load     = load;
+    obj.exec     = exec;
+    obj.length   = length;
+    obj.attr     = attr;
+    obj.ind_addr = e.ind_addr;
     *out = obj;
   }
   return err;
@@ -559,6 +783,10 @@ fc_error_t fc_create_dir(fc_disc_t *disc, const char *dirpath,
   entry.attr     = FC_ATTR_DIRECTORY;
 
   err = add_entry(disc, dirpath, &dobj, &dir, index, &entry);
+  if (err != FC_OK)
+  {
+    fc_space_forget(disc);              /* as fc_create_file */
+  }
   fc_dir_close(&dir);
   if (err == FC_OK && out != NULL)
   {
@@ -629,23 +857,29 @@ static fc_error_t delete_in(fc_disc_t *disc, const char *path, char *parent,
     }
   }
 
-  /* The entry first. */
+  /* The space is given back in memory first, unless something else still
+   * uses the object: if that fails ("Map full" on an old map) nothing has
+   * changed and the object stays (s.FileCore35, RemoveDirEntry).  Then
+   * the entry is written, then the map, so that stopping between the two
+   * loses the space rather than freeing space an entry still claims. */
   err = fc_dir_remove(&dir, index);
-  if (err == FC_OK)
-  {
-    err = store_dir(disc, dobj.ind_addr, &dir);
-  }
-
-  /* Then the space, unless something else still uses the object. */
   if (err == FC_OK && !fc_space_none(disc, e.ind_addr)
    && !fc_space_reserved(disc, e.ind_addr)
    && !object_in_use(disc, &dir, dobj.ind_addr, e.ind_addr, UINT32_MAX))
   {
     err = fc_space_release(disc, e.ind_addr, entry_space(disc, &e));
-    if (err == FC_OK)
-    {
-      err = fc_space_write(disc);
-    }
+  }
+  if (err == FC_OK)
+  {
+    err = store_dir(disc, dobj.ind_addr, &dir);
+  }
+  if (err == FC_OK && fc_space_dirty(disc))
+  {
+    err = fc_space_write(disc);
+  }
+  else if (err != FC_OK)
+  {
+    fc_space_forget(disc);
   }
   fc_dir_close(&dir);
   return err;
@@ -758,6 +992,29 @@ static fc_error_t relocate(fc_disc_t *disc, const fc_object_t *dobj,
   return fc_dir_update(dir, index, e);
 }
 
+/* After a shared file has been moved out of the object at ind_addr (and
+ * its entry in dir, already written, points elsewhere): free that object
+ * if neither the directory nor any other entry in it still uses it, as
+ * the original frees a shared object with its last user. */
+static fc_error_t release_if_unused(fc_disc_t *disc, const fc_dir_t *dir,
+                                    const fc_object_t *dobj,
+                                    uint32_t ind_addr)
+{
+  fc_error_t err;
+
+  if (fc_space_none(disc, ind_addr) || fc_space_reserved(disc, ind_addr)
+   || object_in_use(disc, dir, dobj->ind_addr, ind_addr, UINT32_MAX))
+  {
+    return FC_OK;
+  }
+  err = fc_space_release(disc, ind_addr, 0);
+  if (err == FC_OK)
+  {
+    err = fc_space_write(disc);
+  }
+  return err;
+}
+
 static fc_error_t ensure_size_in(fc_disc_t *disc, const char *path,
                                  uint32_t size, fc_object_t *out,
                                  char *dirpath, size_t dsize)
@@ -767,7 +1024,7 @@ static fc_error_t ensure_size_in(fc_disc_t *disc, const char *path,
   uint32_t index;
   fc_dirent_t e;
   uint64_t have;
-  uint32_t old_addr = 0, old_space = 0;
+  uint32_t old_addr = 0, old_space = 0, shared_addr = 0;
   bool moved = false;
   fc_error_t err;
 
@@ -798,7 +1055,9 @@ static fc_error_t ensure_size_in(fc_disc_t *disc, const char *path,
     else if (fc_space_shared(disc, e.ind_addr)
           || object_in_use(disc, &dir, dobj.ind_addr, e.ind_addr, index))
     {
-      /* Shared with other files or its directory: move it out first. */
+      /* Shared with other files or its directory: move it out first.  The
+       * old object is freed afterwards if nothing else was using it. */
+      shared_addr = e.ind_addr;
       err = relocate(disc, &dobj, &dir, index, &e, e.length, size);
     }
     else
@@ -813,6 +1072,14 @@ static fc_error_t ensure_size_in(fc_disc_t *disc, const char *path,
         old_space = (uint32_t)have;
         moved     = true;
         err = relocate(disc, &dobj, &dir, index, &e, old_space, size);
+
+        /* The old space is given back last, after the entry is written;
+         * make sure now that it can be ("Map full"), so as to refuse
+         * before anything is written rather than lose it after. */
+        if (err == FC_OK)
+        {
+          err = fc_space_can_release(disc, old_addr, old_space);
+        }
       }
     }
 
@@ -846,6 +1113,10 @@ static fc_error_t ensure_size_in(fc_disc_t *disc, const char *path,
       {
         err = fc_space_write(disc);
       }
+    }
+    if (err == FC_OK && shared_addr != 0)
+    {
+      err = release_if_unused(disc, &dir, &dobj, shared_addr);
     }
     if (err != FC_OK)
     {
@@ -889,6 +1160,7 @@ static fc_error_t set_info_in(fc_disc_t *disc, const char *path,
   fc_dir_t dir;
   uint32_t index;
   fc_dirent_t e;
+  bool shorter = false, longer = false;
   fc_error_t err;
 
   if (disc->dev->read_only)
@@ -911,7 +1183,13 @@ static fc_error_t set_info_in(fc_disc_t *disc, const char *path,
   if ((fields & FC_SET_LENGTH) && !(e.attr & FC_ATTR_DIRECTORY))
   {
     /* On an old map the length is the space: a shorter file gives back
-     * the sectors past its new end, a longer one must grow in place. */
+     * the sectors past its new end, a longer one must grow in place.  The
+     * map is changed in memory first, so that a failure ("Map full")
+     * changes nothing; then a longer file's map is written before its
+     * entry, and a shorter file's entry before its map (s.FileCore70,
+     * WriteDirThenFsMap), so that stopping part way can lose space but
+     * never leave free space a file still claims.  Nothing left means
+     * address 0, as the original leaves it. */
     if (disc->old_map && !fc_space_none(disc, e.ind_addr))
     {
       uint32_t unit = disc->rec.sector_size;
@@ -922,12 +1200,18 @@ static fc_error_t set_info_in(fc_disc_t *disc, const char *path,
       {
         err = fc_space_release(disc, e.ind_addr + (uint32_t)then,
                                now - then);
+        shorter = true;
+        if (then == 0)
+        {
+          e.ind_addr = fc_space_empty(disc);
+        }
       }
       else if (then > now)
       {
         err = fc_space_extend(disc, e.ind_addr, now, then);
+        longer = true;
       }
-      if (err == FC_OK && then != now)
+      if (err == FC_OK && longer)
       {
         err = fc_space_write(disc);
       }
@@ -948,6 +1232,17 @@ static fc_error_t set_info_in(fc_disc_t *disc, const char *path,
   if (err == FC_OK)
   {
     err = store_dir(disc, dobj.ind_addr, &dir);
+  }
+  if (shorter)
+  {
+    if (err == FC_OK)
+    {
+      err = fc_space_write(disc);
+    }
+    else
+    {
+      fc_space_forget(disc);
+    }
   }
   fc_dir_close(&dir);
   return err;
@@ -1037,7 +1332,7 @@ static fc_error_t rename_in(fc_disc_t *disc, const char *from,
   const char *tleaf;
   fc_object_t fdobj, tdobj, obj;
   fc_dir_t fd, td;
-  uint32_t findex, tindex;
+  uint32_t findex, tindex, shared_addr = 0;
   fc_dirent_t e;
   fc_error_t err;
 
@@ -1121,19 +1416,32 @@ static fc_error_t rename_in(fc_disc_t *disc, const char *from,
    && (fc_space_shared(disc, e.ind_addr)
        || object_in_use(disc, &fd, fdobj.ind_addr, e.ind_addr, findex)))
   {
+    shared_addr = e.ind_addr;
     err = relocate(disc, &tdobj, &fd, findex, &e, e.length, e.length);
-    if (err == FC_OK)
-    {
-      err = fc_space_write(disc);
-    }
   }
 
   /* The new entry first, then the old one removed: a failure part way
    * leaves the object reachable twice rather than not at all. */
   if (err == FC_OK)
   {
+    uint32_t td_size = td.size;
+
     strcpy(e.name, tleaf);
     err = add_entry(disc, tdir, &tdobj, &td, tindex, &e);
+
+    /* A destination that grew has had its size written into its entry
+     * in its parent, which may be the source directory: read the source
+     * again rather than write back the copy from before. */
+    if (err == FC_OK && td.size != td_size)
+    {
+      fc_dir_close(&fd);
+      err = fc_dir_load(disc, &fdobj, &fd);
+      if (err == FC_OK)
+      {
+        err = fc_dir_lookup(&fd, disc->upper, strrchr(from, '.') + 1,
+                            &findex);
+      }
+    }
   }
   if (err == FC_OK)
   {
@@ -1143,9 +1451,17 @@ static fc_error_t rename_in(fc_disc_t *disc, const char *from,
   {
     err = store_dir(disc, fdobj.ind_addr, &fd);
   }
+  if (err == FC_OK && shared_addr != 0)
+  {
+    err = release_if_unused(disc, &fd, &fdobj, shared_addr);
+  }
   if (err == FC_OK && obj.type == FC_OBJ_DIR)
   {
     err = set_parent(disc, &obj, tdobj.ind_addr);
+  }
+  if (err != FC_OK)
+  {
+    fc_space_forget(disc);    /* a relocation's claim, if not yet written */
   }
   fc_dir_close(&td);
   fc_dir_close(&fd);
@@ -1278,8 +1594,7 @@ static fc_error_t defragment_in(fc_disc_t *disc, const char *path,
   }
   if (err != FC_OK)
   {
-    fc_map_free(&disc->map);
-    (void)fc_map_load(&disc->map, &disc->rec, disc->dev);
+    fc_space_forget(disc);
     fc_dir_close(&dir);
     return err;
   }
@@ -1345,6 +1660,12 @@ static fc_error_t move_file_in(fc_disc_t *disc, const char *path,
   {
     err = fc_oldmap_extend(&disc->oldmap, to, space) == FC_OK
           ? FC_OK : FC_ERR_PARAM;
+  }
+
+  /* The old space is given back last: refuse now if it could not be. */
+  if (err == FC_OK)
+  {
+    err = fc_space_can_release(disc, obj.ind_addr, space);
   }
   if (err != FC_OK)
   {
