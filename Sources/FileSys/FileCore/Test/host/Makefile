@@ -44,13 +44,13 @@ CFLAGS   := -std=c99 -pedantic -Wall -Wextra -Werror \
 LDFLAGS  := -fsanitize=address,undefined
 
 # The portable engine: exactly what is built into the RISC OS module too.
-ENGINE   := blockdev bcache checks discrec newmap mapedit dir dirwrite engine ops layout
+ENGINE   := blockdev bcache checks discrec newmap mapedit dir dirwrite engine ops layout maint format
 
 # Host-only support.
 SUPPORT  := imagedev check
 
 # Test programs, one per engine area.
-TESTS    := t_blockdev t_bcache t_map t_read t_mapedit t_write t_layout t_fileops
+TESTS    := t_blockdev t_bcache t_map t_read t_mapedit t_write t_layout t_fileops t_maint t_format
 
 ENGINE_O  := $(addprefix $(WORK)/,$(addsuffix .o,$(ENGINE)))
 SUPPORT_O := $(addprefix $(WORK)/,$(addsuffix .o,$(SUPPORT)))
