@@ -1,0 +1,411 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* c.bcache - a caching block device (h.bcache).
+ *
+ * The cache holds whole sectors, one per entry.  Entries are found through
+ * a hash table on the sector number and kept on a list in order of use, so
+ * the one to reuse is always at the tail.  All memory is claimed when the
+ * cache is opened; nothing is allocated while it is in use.
+ *
+ * Part of the portable engine: standard C only.
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bcache.h"
+#include "blockdev.h"
+
+/* Fewer entries than this is not worth having. */
+#define MIN_ENTRIES 8u
+
+/* Read-ahead is only added to a miss of this many sectors or fewer: longer
+ * runs are large reads already. */
+#define RA_RUN_MAX 8u
+
+typedef struct entry entry_t;
+
+struct entry
+{
+  uint64_t sector;
+  bool     valid;
+  entry_t *hash_next;
+  entry_t *prev;           /* towards the most recently used            */
+  entry_t *next;           /* towards the least recently used           */
+  uint8_t *data;
+};
+
+typedef struct
+{
+  blockdev_t    *under;
+  uint32_t       nentries;
+  uint32_t       nbuckets; /* a power of two                            */
+  uint32_t       readahead;
+  entry_t       *entries;
+  entry_t      **buckets;
+  entry_t        lru;      /* sentinel: lru.next is the most recent     */
+  uint8_t       *store;
+  uint8_t       *scratch;  /* (RA_RUN_MAX + readahead) sectors          */
+  bcache_stats_t stats;
+} cache_t;
+
+static const blockdev_ops_t cache_ops;
+
+static uint32_t bucket_of(const cache_t *c, uint64_t sector)
+{
+  return (uint32_t)(sector ^ (sector >> 17)) & (c->nbuckets - 1u);
+}
+
+static void unlink_lru(entry_t *e)
+{
+  e->prev->next = e->next;
+  e->next->prev = e->prev;
+}
+
+static void push_front(cache_t *c, entry_t *e)
+{
+  e->prev = &c->lru;
+  e->next = c->lru.next;
+  c->lru.next->prev = e;
+  c->lru.next = e;
+}
+
+static entry_t *lookup(const cache_t *c, uint64_t sector)
+{
+  entry_t *e = c->buckets[bucket_of(c, sector)];
+
+  while (e != NULL && e->sector != sector)
+  {
+    e = e->hash_next;
+  }
+  return e;
+}
+
+static void unhash(cache_t *c, entry_t *e)
+{
+  entry_t **p = &c->buckets[bucket_of(c, e->sector)];
+
+  while (*p != e)
+  {
+    p = &(*p)->hash_next;
+  }
+  *p = e->hash_next;
+  e->valid = false;
+}
+
+static void touch(cache_t *c, entry_t *e)
+{
+  unlink_lru(e);
+  push_front(c, e);
+}
+
+/* Keep a copy of one sector, reusing the least recently used entry. */
+static void insert(cache_t *c, uint64_t sector, const uint8_t *data)
+{
+  uint32_t size = bd_sector_size(c->under);
+  entry_t *e = lookup(c, sector);
+
+  if (e == NULL)
+  {
+    uint32_t b;
+
+    e = c->lru.prev;                    /* least recently used */
+    if (e->valid)
+    {
+      unhash(c, e);
+    }
+    e->sector = sector;
+    e->valid  = true;
+    b = bucket_of(c, sector);
+    e->hash_next  = c->buckets[b];
+    c->buckets[b] = e;
+  }
+  memcpy(e->data, data, size);
+  touch(c, e);
+}
+
+static void forget(cache_t *c, uint64_t sector, uint32_t count)
+{
+  uint32_t i;
+
+  for (i = 0; i < count; i++)
+  {
+    entry_t *e = lookup(c, sector + i);
+
+    if (e != NULL)
+    {
+      unhash(c, e);
+    }
+  }
+}
+
+static bd_error_t device_read(cache_t *c, uint64_t sector, uint32_t count,
+                              void *buffer, uint64_t *failed)
+{
+  c->stats.device_reads++;
+  c->stats.device_sectors += count;
+  return bd_read(c->under, sector, count, buffer, failed);
+}
+
+static bd_error_t cache_read(blockdev_t *dev, uint64_t sector,
+                             uint32_t count, void *buffer, uint64_t *failed)
+{
+  cache_t *c = dev->context;
+  uint32_t log2 = dev->log2_sector_size;
+  uint32_t size = bd_sector_size(dev);
+  uint8_t *out = buffer;
+  uint32_t i = 0;
+
+  c->stats.reads += count;
+  while (i < count)
+  {
+    entry_t *e = lookup(c, sector + i);
+    uint32_t j, run, extra = 0, k;
+    bd_error_t err;
+
+    if (e != NULL)
+    {
+      memcpy(out + ((size_t)i << log2), e->data, size);
+      touch(c, e);
+      c->stats.hits++;
+      i++;
+      continue;
+    }
+
+    /* A run of sectors that are not cached. */
+    for (j = i + 1; j < count && lookup(c, sector + j) == NULL; j++)
+    {
+    }
+    run = j - i;
+
+    if (run > c->nentries / 2u)
+    {
+      /* A large read: straight from the device, not kept. */
+      err = device_read(c, sector + i, run, out + ((size_t)i << log2),
+                        failed);
+      if (err != BD_OK)
+      {
+        return err;
+      }
+      i = j;
+      continue;
+    }
+
+    /* A small miss at the end of the request: read a little further, up
+     * to the end of the device or the next sector already cached. */
+    if (j == count && run <= RA_RUN_MAX)
+    {
+      uint64_t next = sector + j;
+
+      while (extra < c->readahead && next + extra < dev->sector_count
+             && lookup(c, next + extra) == NULL)
+      {
+        extra++;
+      }
+    }
+
+    if (extra == 0)
+    {
+      err = device_read(c, sector + i, run, out + ((size_t)i << log2),
+                        failed);
+      if (err != BD_OK)
+      {
+        return err;
+      }
+      for (k = 0; k < run; k++)
+      {
+        insert(c, sector + i + k, out + ((size_t)(i + k) << log2));
+      }
+    }
+    else
+    {
+      err = device_read(c, sector + i, run + extra, c->scratch, failed);
+      if (err != BD_OK)
+      {
+        /* The read-ahead may have been what failed: try the sectors
+         * actually asked for on their own. */
+        err = device_read(c, sector + i, run, out + ((size_t)i << log2),
+                          failed);
+        if (err != BD_OK)
+        {
+          return err;
+        }
+        for (k = 0; k < run; k++)
+        {
+          insert(c, sector + i + k, out + ((size_t)(i + k) << log2));
+        }
+        i = j;
+        continue;
+      }
+      memcpy(out + ((size_t)i << log2), c->scratch, (size_t)run << log2);
+      for (k = 0; k < run + extra; k++)
+      {
+        insert(c, sector + i + k, c->scratch + ((size_t)k << log2));
+      }
+    }
+    i = j;
+  }
+  return BD_OK;
+}
+
+static bd_error_t cache_write(blockdev_t *dev, uint64_t sector,
+                              uint32_t count, const void *buffer,
+                              uint64_t *failed)
+{
+  cache_t *c = dev->context;
+  uint32_t log2 = dev->log2_sector_size;
+  const uint8_t *in = buffer;
+  bool keep = count <= c->nentries / 4u;
+  bd_error_t err;
+  uint32_t i;
+
+  c->stats.writes += count;
+  err = bd_write(c->under, sector, count, buffer, failed);
+  if (err != BD_OK)
+  {
+    /* What is on the medium is now unknown. */
+    forget(c, sector, count);
+    return err;
+  }
+  for (i = 0; i < count; i++)
+  {
+    entry_t *e = lookup(c, sector + i);
+
+    if (e != NULL || keep)
+    {
+      insert(c, sector + i, in + ((size_t)i << log2));
+    }
+  }
+  return BD_OK;
+}
+
+static bd_error_t cache_flush(blockdev_t *dev)
+{
+  cache_t *c = dev->context;
+
+  return bd_flush(c->under);
+}
+
+static const blockdev_ops_t cache_ops =
+{
+  cache_read,
+  cache_write,
+  cache_flush
+};
+
+bd_error_t bcache_open(blockdev_t *cached, blockdev_t *under,
+                       uint32_t max_bytes, uint32_t readahead)
+{
+  uint32_t size = bd_sector_size(under);
+  uint32_t n = max_bytes / size, i;
+  cache_t *c;
+
+  memset(cached, 0, sizeof(*cached));
+  if (n < MIN_ENTRIES)
+  {
+    return BD_ERR_PARAM;
+  }
+  if (readahead > n / 4u)
+  {
+    readahead = n / 4u;
+  }
+
+  c = calloc(1, sizeof(*c));
+  if (c == NULL)
+  {
+    return BD_ERR_IO;
+  }
+  c->under     = under;
+  c->nentries  = n;
+  c->readahead = readahead;
+  for (c->nbuckets = 1; c->nbuckets < n; c->nbuckets <<= 1)
+  {
+  }
+  c->entries = calloc(n, sizeof(entry_t));
+  c->buckets = calloc(c->nbuckets, sizeof(entry_t *));
+  c->store   = malloc((size_t)n * size);
+  c->scratch = malloc((size_t)(RA_RUN_MAX + readahead) * size);
+  if (c->entries == NULL || c->buckets == NULL || c->store == NULL
+   || c->scratch == NULL)
+  {
+    free(c->entries);
+    free(c->buckets);
+    free(c->store);
+    free(c->scratch);
+    free(c);
+    return BD_ERR_IO;
+  }
+
+  c->lru.next = c->lru.prev = &c->lru;
+  for (i = 0; i < n; i++)
+  {
+    c->entries[i].data = c->store + (size_t)i * size;
+    push_front(c, &c->entries[i]);
+  }
+
+  cached->ops              = &cache_ops;
+  cached->log2_sector_size = under->log2_sector_size;
+  cached->sector_count     = under->sector_count;
+  cached->removable        = under->removable;
+  cached->read_only        = under->read_only;
+  cached->context          = c;
+  return BD_OK;
+}
+
+void bcache_close(blockdev_t *cached)
+{
+  cache_t *c = cached->context;
+
+  if (c != NULL)
+  {
+    free(c->entries);
+    free(c->buckets);
+    free(c->store);
+    free(c->scratch);
+    free(c);
+    cached->context = NULL;
+  }
+}
+
+void bcache_invalidate(blockdev_t *cached)
+{
+  cache_t *c = cached->context;
+  uint32_t i;
+
+  for (i = 0; i < c->nentries; i++)
+  {
+    c->entries[i].valid = false;
+    c->entries[i].hash_next = NULL;
+  }
+  memset(c->buckets, 0, c->nbuckets * sizeof(entry_t *));
+}
+
+void bcache_resize(blockdev_t *cached, uint64_t sector_count)
+{
+  cached->sector_count = sector_count;
+}
+
+void bcache_stats(const blockdev_t *cached, bcache_stats_t *out)
+{
+  const cache_t *c = cached->context;
+
+  *out = c->stats;
+}
+
+/* end of c.bcache */

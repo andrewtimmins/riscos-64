@@ -34,7 +34,7 @@ CMHGDEPENDS = module swis
 
 # The format engine (portable; also built on the host by Test.host), then
 # the RISC OS side.
-ENGINE      = blockdev checks discrec newmap mapedit dir dirwrite engine ops \
+ENGINE      = blockdev bcache checks discrec newmap mapedit dir dirwrite engine ops \
               layout
 OBJS        = ${ENGINE} riscosimg instance fsface swis commands ClientCall \
               module
