@@ -1,0 +1,1164 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* c.ops - the operations that change a disc: writing data, creating files
+ * and directories, deleting.
+ *
+ * Replaces SaveCreate, DoOsFileCreateDir, DoOsFileDelete and the
+ * CriticalWrite* sequences of s.FileCore45, with the write order stated in
+ * h.engine instead of "critical code" resume stacks (Doc.Survey).
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "blockdev.h"
+#include "dir.h"
+#include "dirwrite.h"
+#include "engine.h"
+#include "fcutil.h"
+#include "mapedit.h"
+#include "newmap.h"
+
+/* ------------------------------------------------------------------------- */
+/* Attributes                                                                */
+/* ------------------------------------------------------------------------- */
+
+uint8_t fc_attr_stored(uint32_t external, bool is_dir)
+{
+  /* External bit 3 is L, stored bit 2; stored bit 3 is D. */
+  uint8_t stored = (uint8_t)((external & 0x03u) | ((external & 0x08u) >> 1)
+                           | (external & 0xF0u));
+
+  if (is_dir)
+  {
+    stored = (uint8_t)((stored & ~(FC_ATTR_READ | FC_ATTR_WRITE))
+                       | FC_ATTR_DIRECTORY);
+  }
+  return stored;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Writing data                                                              */
+/* ------------------------------------------------------------------------- */
+
+static uint64_t share_offset(const fc_discrec_t *rec, uint32_t ind_addr)
+{
+  uint32_t s = ind_addr & 0xFFu;
+
+  if (s == 0)
+  {
+    return 0;
+  }
+  return ((uint64_t)s - 1u) << (rec->log2_sector_size + rec->share_size);
+}
+
+fc_error_t fc_write(fc_disc_t *disc, const fc_object_t *obj, uint32_t offset,
+                    const void *data, uint32_t length)
+{
+  const fc_discrec_t *rec = &disc->rec;
+  uint32_t secsize = rec->sector_size;
+  const uint8_t *in = data;
+  fc_extent_t *ext;
+  size_t n, i;
+  uint64_t pos, skip;
+  fc_error_t err;
+
+  if (length == 0)
+  {
+    return FC_OK;
+  }
+  err = fc_map_object(&disc->map, (obj->ind_addr >> 8) & 0x1FFFFFu, &ext, &n);
+  if (err != FC_OK)
+  {
+    return err == FC_ERR_NOT_FOUND ? FC_ERR_CORRUPT : err;
+  }
+
+  skip = share_offset(rec, obj->ind_addr) + offset;
+  pos  = 0;
+
+  for (i = 0; i < n && length > 0; i++)
+  {
+    uint64_t addr, avail;
+
+    if (skip >= pos + ext[i].length)
+    {
+      pos += ext[i].length;
+      continue;
+    }
+    addr  = ext[i].byte_addr + (skip - pos);
+    avail = ext[i].length - (skip - pos);
+
+    while (avail > 0 && length > 0)
+    {
+      uint64_t sector = addr >> rec->log2_sector_size;
+      uint32_t within = (uint32_t)(addr & ((uint64_t)secsize - 1u));
+      uint32_t take;
+
+      if (within == 0 && length >= secsize && avail >= secsize)
+      {
+        uint64_t whole = (avail < length ? avail : length) / secsize;
+
+        if (whole > (uint64_t)UINT32_MAX / secsize)
+        {
+          whole = (uint64_t)UINT32_MAX / secsize;
+        }
+        if (bd_write(disc->dev, sector, (uint32_t)whole, in, NULL) != BD_OK)
+        {
+          free(ext);
+          return FC_ERR_IO;
+        }
+        take = (uint32_t)whole * secsize;
+      }
+      else
+      {
+        /* Part of a sector: read it, change the part, write it back. */
+        take = secsize - within;
+        if (take > length)
+        {
+          take = length;
+        }
+        if (take > avail)
+        {
+          take = (uint32_t)avail;
+        }
+        if (bd_read(disc->dev, sector, 1, disc->bounce, NULL) != BD_OK)
+        {
+          free(ext);
+          return FC_ERR_IO;
+        }
+        memcpy(disc->bounce + within, in, take);
+        if (bd_write(disc->dev, sector, 1, disc->bounce, NULL) != BD_OK)
+        {
+          free(ext);
+          return FC_ERR_IO;
+        }
+      }
+      in     += take;
+      addr   += take;
+      avail  -= take;
+      length -= take;
+      skip   += take;
+    }
+    pos += ext[i].length;
+  }
+
+  free(ext);
+  return length == 0 ? FC_OK : FC_ERR_CORRUPT;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Paths                                                                     */
+/* ------------------------------------------------------------------------- */
+
+/* Split "a.b.c" into "a.b" and "c".  A path with no '.' is in the root. */
+static fc_error_t split_path(const char *path, char *parent, size_t psize,
+                             const char **leaf)
+{
+  const char *dot = strrchr(path, '.');
+  size_t len;
+
+  if (dot == NULL)
+  {
+    if (psize < 2)
+    {
+      return FC_ERR_PARAM;
+    }
+    strcpy(parent, "$");
+    *leaf = path;
+    return FC_OK;
+  }
+  len = (size_t)(dot - path);
+  if (len + 1 > psize)
+  {
+    return FC_ERR_BAD_NAME;
+  }
+  memcpy(parent, path, len);
+  parent[len] = '\0';
+  *leaf = dot + 1;
+  return FC_OK;
+}
+
+/* A buffer big enough for any part of path, or "$": the engine keeps no
+ * paths on the stack, because RISC OS gives a module only an 8 KB SVC
+ * stack and paths are not limited in length. */
+static char *path_buffer(const char *path, size_t *size)
+{
+  *size = strlen(path) + 2u;
+  return malloc(*size);
+}
+
+/* The zone an object's id lives in: a good place to put things near it. */
+static uint32_t zone_of(const fc_disc_t *disc, uint32_t ind_addr)
+{
+  uint32_t id = (ind_addr >> 8) & 0x1FFFFFu;
+
+  return id == 2 ? disc->rec.map_zone : id / disc->rec.ids_per_zone;
+}
+
+/* True if some entry other than skip in dir, or dir itself, uses the map
+ * object id.  Small files can share an object with each other and with
+ * their directory, and a shared object is only freed with its last user. */
+static bool object_in_use(const fc_dir_t *dir, uint32_t dir_addr,
+                          uint32_t id, uint32_t skip)
+{
+  uint32_t i;
+
+  if (((dir_addr >> 8) & 0x1FFFFFu) == id)
+  {
+    return true;
+  }
+  for (i = 0; i < dir->entries; i++)
+  {
+    fc_dirent_t e;
+
+    if (i == skip)
+    {
+      continue;
+    }
+    (void)fc_dir_entry(dir, i, &e);
+    if (((e.ind_addr >> 8) & 0x1FFFFFu) == id)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Directories on disc                                                       */
+/* ------------------------------------------------------------------------- */
+
+/* Seal a directory and write it to its object. */
+static fc_error_t store_dir(fc_disc_t *disc, uint32_t ind_addr,
+                            fc_dir_t *dir)
+{
+  fc_object_t obj;
+
+  fc_dir_seal(dir);
+  memset(&obj, 0, sizeof(obj));
+  obj.type     = FC_OBJ_DIR;
+  obj.ind_addr = ind_addr;
+  obj.length   = dir->size;
+  return fc_write(disc, &obj, 0, dir->bytes, dir->size);
+}
+
+/* A big directory has grown: record its new size where its size is kept,
+ * in its entry in its own parent, or for the root in the disc record in
+ * zone 0 of the map. */
+static fc_error_t record_dir_size_in(fc_disc_t *disc, const char *dirpath,
+                                     uint32_t size, char *parent,
+                                     size_t psize)
+{
+  const char *leaf;
+  fc_object_t pobj;
+  fc_dir_t pdir;
+  uint32_t index;
+  fc_dirent_t e;
+  fc_error_t err;
+
+  if (strcmp(dirpath, "$") == 0)
+  {
+    disc->rec.root_dir_size = size;
+    fc_wr32(disc->map.bits + 4 + 48, size);
+    fc_map_touch(&disc->map, 0);
+    return fc_map_write(&disc->map, disc->dev);
+  }
+
+  err = split_path(dirpath, parent, psize, &leaf);
+  if (err == FC_OK)
+  {
+    err = fc_lookup(disc, parent, &pobj);
+  }
+  if (err == FC_OK)
+  {
+    err = fc_dir_load(disc, &pobj, &pdir);
+  }
+  if (err != FC_OK)
+  {
+    return err;
+  }
+  err = fc_dir_lookup(&pdir, disc->upper, leaf, &index);
+  if (err == FC_OK)
+  {
+    (void)fc_dir_entry(&pdir, index, &e);
+    e.length = size;
+    err = fc_dir_update(&pdir, index, &e);
+  }
+  if (err == FC_OK)
+  {
+    err = store_dir(disc, pobj.ind_addr, &pdir);
+  }
+  fc_dir_close(&pdir);
+  return err;
+}
+
+static fc_error_t record_dir_size(fc_disc_t *disc, const char *dirpath,
+                                  uint32_t size)
+{
+  size_t psize;
+  char *parent = path_buffer(dirpath, &psize);
+  fc_error_t err;
+
+  if (parent == NULL)
+  {
+    return FC_ERR_NO_MEMORY;
+  }
+  err = record_dir_size_in(disc, dirpath, size, parent, psize);
+  free(parent);
+  return err;
+}
+
+/* Insert an entry into the directory at dirpath (already loaded as dir,
+ * whose object is dobj), growing it on disc if it needs to, and write it.
+ * The map is written before the directory, so space it grows into is
+ * claimed first. */
+static fc_error_t add_entry(fc_disc_t *disc, const char *dirpath,
+                            const fc_object_t *dobj, fc_dir_t *dir,
+                            uint32_t index, const fc_dirent_t *entry)
+{
+  uint32_t old_size = dir->size;
+  bool grown;
+  fc_error_t err;
+
+  err = fc_dir_insert(dir, index, entry, &grown);
+  if (err != FC_OK)
+  {
+    return err;
+  }
+
+  if (grown)
+  {
+    uint32_t id = (dobj->ind_addr >> 8) & 0x1FFFFFu;
+
+    /* Growing in place needs the directory to have its object to itself,
+     * starting at the object's start.  A shared directory would need
+     * moving, which is not done yet. */
+    if ((dobj->ind_addr & 0xFFu) > 1u)
+    {
+      return FC_ERR_DIR_FULL;
+    }
+    err = fc_map_extend(&disc->map, id, dir->size);
+    if (err != FC_OK)
+    {
+      return err;
+    }
+  }
+  if (fc_map_dirty(&disc->map))
+  {
+    err = fc_map_write(&disc->map, disc->dev);
+    if (err != FC_OK)
+    {
+      return err;
+    }
+  }
+
+  err = store_dir(disc, dobj->ind_addr, dir);
+  if (err == FC_OK && dir->size != old_size)
+  {
+    err = record_dir_size(disc, dirpath, dir->size);
+  }
+  return err;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Creating                                                                  */
+/* ------------------------------------------------------------------------- */
+
+/* Common start of creation: find the directory and where the name goes. */
+static fc_error_t prepare(fc_disc_t *disc, const char *dirpath,
+                          const char *name, fc_object_t *dobj,
+                          fc_dir_t *dir, uint32_t *index)
+{
+  fc_error_t err;
+
+  if (disc->dev->read_only)
+  {
+    return FC_ERR_READ_ONLY;
+  }
+  err = fc_lookup(disc, dirpath, dobj);
+  if (err != FC_OK)
+  {
+    return err;
+  }
+  err = fc_dir_load(disc, dobj, dir);
+  if (err != FC_OK)
+  {
+    return err;
+  }
+  if (!fc_dir_name_ok(dir->format, name))
+  {
+    fc_dir_close(dir);
+    return FC_ERR_BAD_NAME;
+  }
+  err = fc_dir_lookup(dir, disc->upper, name, index);
+  if (err == FC_OK)
+  {
+    fc_dir_close(dir);
+    return FC_ERR_EXISTS;
+  }
+  if (err != FC_ERR_NOT_FOUND)
+  {
+    fc_dir_close(dir);
+    return err;
+  }
+  return FC_OK;
+}
+
+fc_error_t fc_create_file(fc_disc_t *disc, const char *dirpath,
+                          const char *name, uint32_t load, uint32_t exec,
+                          uint32_t attr, const void *data, uint32_t length,
+                          fc_object_t *out)
+{
+  fc_object_t dobj, obj;
+  fc_dir_t dir;
+  fc_dirent_t entry;
+  uint32_t index, id = 0;
+  fc_error_t err;
+
+  err = prepare(disc, dirpath, name, &dobj, &dir, &index);
+  if (err != FC_OK)
+  {
+    return err;
+  }
+
+  memset(&obj, 0, sizeof(obj));
+  strcpy(obj.name, name);
+  obj.type   = FC_OBJ_FILE;
+  obj.load   = load;
+  obj.exec   = exec;
+  obj.length = length;
+  obj.attr   = attr;
+
+  if (length == 0)
+  {
+    /* An empty file takes no space: object 0, sharing offset 1, as
+     * FileCore writes it. */
+    obj.ind_addr = 1;
+  }
+  else
+  {
+    err = fc_map_claim(&disc->map, length, zone_of(disc, dobj.ind_addr), &id);
+    if (err == FC_OK)
+    {
+      uint32_t whole = (length + disc->rec.sector_size - 1u)
+                     & ~(disc->rec.sector_size - 1u);
+      uint8_t *padded = calloc(whole, 1);
+
+      obj.ind_addr = id << 8;
+      if (padded == NULL)
+      {
+        err = FC_ERR_NO_MEMORY;
+      }
+      else
+      {
+        /* Whole sectors, the last zero filled, so no stale data from
+         * whatever the space held before is left inside the file's
+         * allocation. */
+        fc_object_t sized = obj;
+
+        if (data != NULL)
+        {
+          memcpy(padded, data, length);
+        }
+        sized.length = whole;
+        err = fc_write(disc, &sized, 0, padded, whole);
+        free(padded);
+      }
+    }
+    if (err != FC_OK)
+    {
+      /* Nothing on disc refers to the space yet; forget the claim by
+       * reloading the map as it is on disc. */
+      fc_map_free(&disc->map);
+      (void)fc_map_load(&disc->map, &disc->rec, disc->dev);
+      fc_dir_close(&dir);
+      return err;
+    }
+  }
+
+  memset(&entry, 0, sizeof(entry));
+  strcpy(entry.name, name);
+  entry.load     = load;
+  entry.exec     = exec;
+  entry.length   = length;
+  entry.ind_addr = obj.ind_addr;
+  entry.attr     = fc_attr_stored(attr, false);
+
+  err = add_entry(disc, dirpath, &dobj, &dir, index, &entry);
+  fc_dir_close(&dir);
+  if (err == FC_OK && out != NULL)
+  {
+    *out = obj;
+  }
+  return err;
+}
+
+fc_error_t fc_create_dir(fc_disc_t *disc, const char *dirpath,
+                         const char *name, uint32_t load, uint32_t exec,
+                         fc_object_t *out)
+{
+  fc_object_t dobj, obj;
+  fc_dir_t dir, child;
+  fc_dirent_t entry;
+  uint32_t index, id;
+  fc_error_t err;
+
+  err = prepare(disc, dirpath, name, &dobj, &dir, &index);
+  if (err != FC_OK)
+  {
+    return err;
+  }
+
+  err = fc_dir_create(&child, dir.format, name, dobj.ind_addr, true);
+  if (err == FC_OK)
+  {
+    err = fc_map_claim(&disc->map, child.size, zone_of(disc, dobj.ind_addr),
+                       &id);
+  }
+  if (err == FC_OK)
+  {
+    memset(&obj, 0, sizeof(obj));
+    strcpy(obj.name, name);
+    obj.type     = FC_OBJ_DIR;
+    obj.load     = load;
+    obj.exec     = exec;
+    obj.length   = child.size;
+    obj.attr     = 0;
+    obj.ind_addr = id << 8;
+    err = store_dir(disc, obj.ind_addr, &child);
+  }
+  free(child.bytes);
+  if (err != FC_OK)
+  {
+    fc_map_free(&disc->map);
+    (void)fc_map_load(&disc->map, &disc->rec, disc->dev);
+    fc_dir_close(&dir);
+    return err;
+  }
+
+  memset(&entry, 0, sizeof(entry));
+  strcpy(entry.name, name);
+  entry.load     = load;
+  entry.exec     = exec;
+  entry.length   = obj.length;
+  entry.ind_addr = obj.ind_addr;
+  entry.attr     = FC_ATTR_DIRECTORY;
+
+  err = add_entry(disc, dirpath, &dobj, &dir, index, &entry);
+  fc_dir_close(&dir);
+  if (err == FC_OK && out != NULL)
+  {
+    *out = obj;
+  }
+  return err;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Deleting                                                                  */
+/* ------------------------------------------------------------------------- */
+
+static fc_error_t delete_in(fc_disc_t *disc, const char *path, char *parent,
+                            size_t psize)
+{
+  const char *leaf;
+  fc_object_t dobj, obj;
+  fc_dir_t dir;
+  uint32_t index, id;
+  fc_dirent_t e;
+  fc_error_t err;
+
+  if (disc->dev->read_only)
+  {
+    return FC_ERR_READ_ONLY;
+  }
+  err = split_path(path, parent, psize, &leaf);
+  if (err == FC_OK)
+  {
+    err = fc_lookup(disc, parent, &dobj);
+  }
+  if (err == FC_OK)
+  {
+    err = fc_dir_load(disc, &dobj, &dir);
+  }
+  if (err != FC_OK)
+  {
+    return err;
+  }
+  err = fc_dir_lookup(&dir, disc->upper, leaf, &index);
+  if (err != FC_OK)
+  {
+    fc_dir_close(&dir);
+    return err;
+  }
+  (void)fc_dir_entry(&dir, index, &e);
+  (void)fc_dir_object(&dir, index, &obj);
+
+  if (obj.attr & FC_EXT_LOCKED)
+  {
+    fc_dir_close(&dir);
+    return FC_ERR_LOCKED;
+  }
+  if (obj.type == FC_OBJ_DIR)
+  {
+    fc_dir_t child;
+
+    err = fc_dir_load(disc, &obj, &child);
+    if (err == FC_OK)
+    {
+      err = child.entries == 0 ? FC_OK : FC_ERR_NOT_EMPTY;
+      fc_dir_close(&child);
+    }
+    if (err != FC_OK)
+    {
+      fc_dir_close(&dir);
+      return err;
+    }
+  }
+
+  /* The entry first. */
+  id  = (e.ind_addr >> 8) & 0x1FFFFFu;
+  err = fc_dir_remove(&dir, index);
+  if (err == FC_OK)
+  {
+    err = store_dir(disc, dobj.ind_addr, &dir);
+  }
+
+  /* Then the space, unless something else still uses the object. */
+  if (err == FC_OK && id > 2 && !object_in_use(&dir, dobj.ind_addr, id,
+                                               UINT32_MAX))
+  {
+    err = fc_map_release(&disc->map, id);
+    if (err == FC_OK)
+    {
+      err = fc_map_write(&disc->map, disc->dev);
+    }
+  }
+  fc_dir_close(&dir);
+  return err;
+}
+
+fc_error_t fc_delete(fc_disc_t *disc, const char *path)
+{
+  size_t psize;
+  char *parent = path_buffer(path, &psize);
+  fc_error_t err;
+
+  if (parent == NULL)
+  {
+    return FC_ERR_NO_MEMORY;
+  }
+  err = delete_in(disc, path, parent, psize);
+  free(parent);
+  return err;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Finding an entry                                                          */
+/* ------------------------------------------------------------------------- */
+
+/* Load the directory holding path and find path's entry in it.  On success
+ * the caller owns *dir and must close it. */
+static fc_error_t find_entry(fc_disc_t *disc, const char *path,
+                             char *dirpath, size_t dsize,
+                             fc_object_t *dobj, fc_dir_t *dir,
+                             uint32_t *index, fc_dirent_t *e)
+{
+  const char *leaf;
+  fc_error_t err;
+
+  err = split_path(path, dirpath, dsize, &leaf);
+  if (err == FC_OK)
+  {
+    err = fc_lookup(disc, dirpath, dobj);
+  }
+  if (err == FC_OK)
+  {
+    err = fc_dir_load(disc, dobj, dir);
+  }
+  if (err != FC_OK)
+  {
+    return err;
+  }
+  err = fc_dir_lookup(dir, disc->upper, leaf, index);
+  if (err != FC_OK)
+  {
+    fc_dir_close(dir);
+    return err;
+  }
+  (void)fc_dir_entry(dir, *index, e);
+  return FC_OK;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Space                                                                     */
+/* ------------------------------------------------------------------------- */
+
+fc_error_t fc_space(fc_disc_t *disc, const fc_object_t *obj, uint64_t *bytes)
+{
+  const fc_discrec_t *rec = &disc->rec;
+  uint32_t id = (obj->ind_addr >> 8) & 0x1FFFFFu;
+  uint64_t size, start;
+  fc_error_t err;
+
+  *bytes = 0;
+  if (id == 0)
+  {
+    return FC_OK;
+  }
+  err = fc_map_object_size(&disc->map, id, &size);
+  if (err != FC_OK)
+  {
+    return err;
+  }
+  start = share_offset(rec, obj->ind_addr);
+  if ((obj->ind_addr & 0xFFu) > 1u)
+  {
+    /* Sharing: the file's slot is its length rounded up to the unit. */
+    uint64_t unit = (uint64_t)1 << (rec->log2_sector_size + rec->share_size);
+
+    *bytes = ((uint64_t)obj->length + unit - 1u) / unit * unit;
+    if (*bytes == 0)
+    {
+      *bytes = unit;
+    }
+    return FC_OK;
+  }
+  *bytes = size > start ? size - start : 0;
+  return FC_OK;
+}
+
+/* Move a file's data into a new object of its own, at least size bytes,
+ * and point the entry at it.  The caller writes the map, then the
+ * directory. */
+static fc_error_t relocate(fc_disc_t *disc, const fc_object_t *dobj,
+                           fc_dir_t *dir, uint32_t index, fc_dirent_t *e,
+                           uint32_t size)
+{
+  fc_object_t old, fresh;
+  uint32_t id, keep = e->length;
+  uint8_t *buf = NULL;
+  fc_error_t err;
+
+  if (size < keep)
+  {
+    size = keep;
+  }
+  err = fc_map_claim(&disc->map, size, zone_of(disc, dobj->ind_addr), &id);
+  if (err != FC_OK)
+  {
+    return err;
+  }
+  memset(&old, 0, sizeof(old));
+  old.ind_addr = e->ind_addr;
+  old.length   = keep;
+  memset(&fresh, 0, sizeof(fresh));
+  fresh.ind_addr = id << 8;
+  fresh.length   = keep;
+
+  if (keep > 0)
+  {
+    buf = malloc(keep);
+    if (buf == NULL)
+    {
+      return FC_ERR_NO_MEMORY;
+    }
+    err = fc_read(disc, &old, 0, buf, keep);
+    if (err == FC_OK)
+    {
+      err = fc_write(disc, &fresh, 0, buf, keep);
+    }
+    free(buf);
+    if (err != FC_OK)
+    {
+      return err;
+    }
+  }
+  e->ind_addr = fresh.ind_addr;
+  return fc_dir_update(dir, index, e);
+}
+
+static fc_error_t ensure_size_in(fc_disc_t *disc, const char *path,
+                                 uint32_t size, fc_object_t *out,
+                                 char *dirpath, size_t dsize)
+{
+  fc_object_t dobj, obj;
+  fc_dir_t dir;
+  uint32_t index, id;
+  fc_dirent_t e;
+  uint64_t have;
+  fc_error_t err;
+
+  if (disc->dev->read_only)
+  {
+    return FC_ERR_READ_ONLY;
+  }
+  err = find_entry(disc, path, dirpath, dsize, &dobj, &dir, &index, &e);
+  if (err != FC_OK)
+  {
+    return err;
+  }
+  (void)fc_dir_object(&dir, index, &obj);
+  if (obj.type != FC_OBJ_FILE)
+  {
+    fc_dir_close(&dir);
+    return FC_ERR_PARAM;
+  }
+
+  err = fc_space(disc, &obj, &have);
+  if (err == FC_OK && size > have)
+  {
+    id = (e.ind_addr >> 8) & 0x1FFFFFu;
+
+    if (id == 0)
+    {
+      /* An empty file gets an object of its own. */
+      err = fc_map_claim(&disc->map, size, zone_of(disc, dobj.ind_addr),
+                         &id);
+      if (err == FC_OK)
+      {
+        e.ind_addr = id << 8;
+        err = fc_dir_update(&dir, index, &e);
+      }
+    }
+    else if ((e.ind_addr & 0xFFu) > 1u
+          || object_in_use(&dir, dobj.ind_addr, id, index))
+    {
+      /* Shared with other files or its directory: move it out first. */
+      err = relocate(disc, &dobj, &dir, index, &e, size);
+    }
+    else
+    {
+      err = fc_map_extend(&disc->map, id,
+                          share_offset(&disc->rec, e.ind_addr) + size);
+    }
+
+    /* The map, then the directory if the entry changed. */
+    if (err == FC_OK)
+    {
+      err = fc_map_write(&disc->map, disc->dev);
+    }
+    if (err == FC_OK && e.ind_addr != obj.ind_addr)
+    {
+      err = store_dir(disc, dobj.ind_addr, &dir);
+    }
+    if (err != FC_OK)
+    {
+      fc_map_free(&disc->map);
+      (void)fc_map_load(&disc->map, &disc->rec, disc->dev);
+    }
+  }
+  if (err == FC_OK && out != NULL)
+  {
+    (void)fc_dir_object(&dir, index, out);
+  }
+  fc_dir_close(&dir);
+  return err;
+}
+
+fc_error_t fc_ensure_size(fc_disc_t *disc, const char *path, uint32_t size,
+                          fc_object_t *out)
+{
+  size_t dsize;
+  char *dirpath = path_buffer(path, &dsize);
+  fc_error_t err;
+
+  if (dirpath == NULL)
+  {
+    return FC_ERR_NO_MEMORY;
+  }
+  err = ensure_size_in(disc, path, size, out, dirpath, dsize);
+  free(dirpath);
+  return err;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Catalogue information                                                     */
+/* ------------------------------------------------------------------------- */
+
+static fc_error_t set_info_in(fc_disc_t *disc, const char *path,
+                              unsigned fields, uint32_t load, uint32_t exec,
+                              uint32_t length, uint32_t attr, char *dirpath,
+                              size_t dsize)
+{
+  fc_object_t dobj;
+  fc_dir_t dir;
+  uint32_t index;
+  fc_dirent_t e;
+  fc_error_t err;
+
+  if (disc->dev->read_only)
+  {
+    return FC_ERR_READ_ONLY;
+  }
+  err = find_entry(disc, path, dirpath, dsize, &dobj, &dir, &index, &e);
+  if (err != FC_OK)
+  {
+    return err;
+  }
+  if (fields & FC_SET_LOAD)
+  {
+    e.load = load;
+  }
+  if (fields & FC_SET_EXEC)
+  {
+    e.exec = exec;
+  }
+  if ((fields & FC_SET_LENGTH) && !(e.attr & FC_ATTR_DIRECTORY))
+  {
+    e.length = length;
+  }
+  if (fields & FC_SET_ATTR)
+  {
+    e.attr = fc_attr_stored(attr, (e.attr & FC_ATTR_DIRECTORY) != 0);
+  }
+  err = fc_dir_update(&dir, index, &e);
+  if (err == FC_OK)
+  {
+    err = store_dir(disc, dobj.ind_addr, &dir);
+  }
+  fc_dir_close(&dir);
+  return err;
+}
+
+fc_error_t fc_set_info(fc_disc_t *disc, const char *path, unsigned fields,
+                       uint32_t load, uint32_t exec, uint32_t length,
+                       uint32_t attr)
+{
+  size_t dsize;
+  char *dirpath = path_buffer(path, &dsize);
+  fc_error_t err;
+
+  if (dirpath == NULL)
+  {
+    return FC_ERR_NO_MEMORY;
+  }
+  err = set_info_in(disc, path, fields, load, exec, length, attr, dirpath,
+                    dsize);
+  free(dirpath);
+  return err;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Rename                                                                    */
+/* ------------------------------------------------------------------------- */
+
+/* Set a directory's record of its parent. */
+static fc_error_t set_parent(fc_disc_t *disc, const fc_object_t *child,
+                             uint32_t parent)
+{
+  fc_dir_t d;
+  fc_error_t err = fc_dir_load(disc, child, &d);
+
+  if (err != FC_OK)
+  {
+    return err;
+  }
+  if (d.format == FC_DIR_BIG)
+  {
+    fc_wr32(d.bytes + 24, parent & 0x1FFFFFFFu);
+  }
+  else
+  {
+    fc_wr24(d.bytes + 2010, parent);
+  }
+  d.parent = parent;
+  err = store_dir(disc, child->ind_addr, &d);
+  fc_dir_close(&d);
+  return err;
+}
+
+/* True if path is dir or lies inside it, comparing as FileCore names do. */
+static bool path_within(fc_disc_t *disc, const char *path, const char *dir)
+{
+  size_t size;
+  char *a = path_buffer(path, &size);
+  char *b = malloc(size);
+  fc_object_t oa, ob;
+  bool within = false;
+
+  /* Resolve both, so "$.A" and "a" compare equal, and walk up path. */
+  if (a == NULL || b == NULL || fc_lookup(disc, dir, &ob) != FC_OK)
+  {
+    free(a);
+    free(b);
+    return false;
+  }
+  strcpy(a, path);
+  for (;;)
+  {
+    const char *leaf;
+
+    if (fc_lookup(disc, a, &oa) == FC_OK && oa.ind_addr == ob.ind_addr)
+    {
+      within = true;
+      break;
+    }
+    if (strcmp(a, "$") == 0 || split_path(a, b, size, &leaf) != FC_OK
+     || strcmp(b, a) == 0)
+    {
+      break;
+    }
+    strcpy(a, b);
+  }
+  free(a);
+  free(b);
+  return within;
+}
+
+static fc_error_t rename_in(fc_disc_t *disc, const char *from,
+                            const char *to, char *fdir, size_t fsize,
+                            char *tdir, size_t tsize)
+{
+  const char *tleaf;
+  fc_object_t fdobj, tdobj, obj;
+  fc_dir_t fd, td;
+  uint32_t findex, tindex;
+  fc_dirent_t e;
+  fc_error_t err;
+
+  if (disc->dev->read_only)
+  {
+    return FC_ERR_READ_ONLY;
+  }
+  err = find_entry(disc, from, fdir, fsize, &fdobj, &fd, &findex, &e);
+  if (err != FC_OK)
+  {
+    return err;
+  }
+  (void)fc_dir_object(&fd, findex, &obj);
+  if (obj.attr & FC_EXT_LOCKED)
+  {
+    fc_dir_close(&fd);
+    return FC_ERR_LOCKED;
+  }
+
+  err = split_path(to, tdir, tsize, &tleaf);
+  if (err == FC_OK)
+  {
+    err = fc_lookup(disc, tdir, &tdobj);
+  }
+  if (err == FC_OK && tdobj.type != FC_OBJ_DIR)
+  {
+    err = FC_ERR_NOT_A_DIR;
+  }
+  if (err == FC_OK && !fc_dir_name_ok(fd.format, tleaf))
+  {
+    err = FC_ERR_BAD_NAME;
+  }
+  if (err == FC_OK && obj.type == FC_OBJ_DIR && path_within(disc, to, from))
+  {
+    err = FC_ERR_PARAM;   /* a directory cannot move into itself */
+  }
+  if (err != FC_OK)
+  {
+    fc_dir_close(&fd);
+    return err;
+  }
+
+  if (tdobj.ind_addr == fdobj.ind_addr)
+  {
+    /* Within one directory: take the entry out and put it back under its
+     * new name.  A different name must not exist; a change of case of the
+     * same name is fine. */
+    uint32_t other;
+
+    if (fc_dir_lookup(&fd, disc->upper, tleaf, &other) == FC_OK
+     && other != findex)
+    {
+      fc_dir_close(&fd);
+      return FC_ERR_EXISTS;
+    }
+    err = fc_dir_remove(&fd, findex);
+    if (err == FC_OK)
+    {
+      (void)fc_dir_lookup(&fd, disc->upper, tleaf, &tindex);
+      strcpy(e.name, tleaf);
+      err = add_entry(disc, fdir, &fdobj, &fd, tindex, &e);
+    }
+    fc_dir_close(&fd);
+    return err;
+  }
+
+  /* Between directories.  A file sharing its object with its old
+   * neighbours gets a copy of its own first, so deleting it later cannot
+   * free what they still use. */
+  err = fc_dir_load(disc, &tdobj, &td);
+  if (err != FC_OK)
+  {
+    fc_dir_close(&fd);
+    return err;
+  }
+  if (fc_dir_lookup(&td, disc->upper, tleaf, &tindex) == FC_OK)
+  {
+    err = FC_ERR_EXISTS;
+  }
+  if (err == FC_OK && obj.type == FC_OBJ_FILE && obj.length > 0
+   && ((e.ind_addr & 0xFFu) > 1u
+       || object_in_use(&fd, fdobj.ind_addr, (e.ind_addr >> 8) & 0x1FFFFFu,
+                        findex)))
+  {
+    err = relocate(disc, &tdobj, &fd, findex, &e, e.length);
+    if (err == FC_OK)
+    {
+      err = fc_map_write(&disc->map, disc->dev);
+    }
+  }
+
+  /* The new entry first, then the old one removed: a failure part way
+   * leaves the object reachable twice rather than not at all. */
+  if (err == FC_OK)
+  {
+    strcpy(e.name, tleaf);
+    err = add_entry(disc, tdir, &tdobj, &td, tindex, &e);
+  }
+  if (err == FC_OK)
+  {
+    err = fc_dir_remove(&fd, findex);
+  }
+  if (err == FC_OK)
+  {
+    err = store_dir(disc, fdobj.ind_addr, &fd);
+  }
+  if (err == FC_OK && obj.type == FC_OBJ_DIR)
+  {
+    err = set_parent(disc, &obj, tdobj.ind_addr);
+  }
+  fc_dir_close(&td);
+  fc_dir_close(&fd);
+  return err;
+}
+
+fc_error_t fc_rename(fc_disc_t *disc, const char *from, const char *to)
+{
+  size_t fsize, tsize;
+  char *fdir = path_buffer(from, &fsize);
+  char *tdir = path_buffer(to, &tsize);
+  fc_error_t err = FC_ERR_NO_MEMORY;
+
+  if (fdir != NULL && tdir != NULL)
+  {
+    err = rename_in(disc, from, to, fdir, fsize, tdir, tsize);
+  }
+  free(fdir);
+  free(tdir);
+  return err;
+}
+
+/* end of c.ops */
