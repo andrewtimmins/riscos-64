@@ -1,0 +1,890 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* OS_Debug (h.debug): what a debugger module needs of a task.
+ *
+ * A debugger is a session: the tasks it has, and the events waiting for
+ * it, known by a handle Attach gives out, so that two debuggers never
+ * take each other's.  The sessions are under one lock here.  A thread
+ * stopped at an event is on its task's list of stopped threads, under
+ * the task's lock, as the threads a stop signal parks are. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cache.h"
+#include "clock.h"
+#include "cpu.h"
+#include "debug.h"
+#include "kmessages.h"
+#include "log.h"
+#include "memcheck.h"
+#include "memmap.h"
+#include "mmu.h"
+#include "osthread.h"
+#include "pages.h"
+#include "process.h"
+#include "sched.h"
+#include "signal.h"
+#include "spinlock.h"
+#include "stdio.h"
+#include "string.h"
+#include "swi.h"
+#include "swihandlers.h"
+#include "thread.h"
+
+#define USER_TOP    (1ull << 47)
+#define MCONTEXT    288u          /* the block ReadRegisters gives (h.sigframe) */
+#define FPSIMD_SIZE 528u
+
+/* An event waiting for a debugger to collect. */
+typedef struct {
+  unsigned task, thread, why;
+  int      signal;
+  uint64_t where;
+} event_t;
+
+#define EVENTS   32
+#define SESSIONS 4
+#define TASKS    16
+
+typedef struct {
+  unsigned  handle;               /* 0: free */
+  unsigned  tasks[TASKS];
+  event_t   events[EVENTS];
+  unsigned  nevents;
+  thread_t *waiter;
+  bool      waiter_timed;
+} session_t;
+
+static spinlock_t lock = SPINLOCK_INIT;
+static session_t  sessions[SESSIONS];
+static unsigned   next_handle = 1;
+
+static const os_error_t *bad_reason(void)
+{
+  return kernel_error(0x485, "DebugBadReason:Bad OS_Debug call");
+}
+
+static const os_error_t *bad_handle(void)
+{
+  return kernel_error(0x48D, "DebugBadHandle:That is not a debugger handle");
+}
+
+static const os_error_t *no_task(unsigned id)
+{
+  char number[16];
+  snprintf(number, sizeof number, "%u", id);
+  return kernel_error(0x455, "NoTask:There is no task %0", number);
+}
+
+static const os_error_t *not_attached(unsigned id)
+{
+  char number[16];
+  snprintf(number, sizeof number, "%u", id);
+  return kernel_error(0x487, "NotAttached:This is not the debugger for task %0", number);
+}
+
+bool debug_attached(process_t *p)
+{
+  return p != NULL && __atomic_load_n(&p->debugged, __ATOMIC_ACQUIRE);
+}
+
+/* --- Sessions ----------------------------------------------------------- */
+
+/* All four with the lock held. */
+static session_t *session_of(unsigned handle)
+{
+  if (handle != 0)
+    for (unsigned i = 0; i < SESSIONS; i++)
+      if (sessions[i].handle == handle)
+        return &sessions[i];
+  return NULL;
+}
+
+static session_t *session_with(unsigned task)
+{
+  for (unsigned i = 0; i < SESSIONS; i++)
+    if (sessions[i].handle != 0)
+      for (unsigned k = 0; k < TASKS; k++)
+        if (sessions[i].tasks[k] == task)
+          return &sessions[i];
+  return NULL;
+}
+
+static bool has_task(const session_t *d, unsigned task)
+{
+  for (unsigned k = 0; k < TASKS; k++)
+    if (d->tasks[k] == task)
+      return true;
+  return false;
+}
+
+/* An event for that task's debugger to collect. */
+static void post(unsigned task, unsigned thread, unsigned why, uint64_t where, int signal)
+{
+  session_t *d = session_with(task);
+  thread_t  *wake;
+
+  if (d == NULL)
+    return;
+  if (d->nevents < EVENTS) {
+    d->events[d->nevents].task = task;
+    d->events[d->nevents].thread = thread;
+    d->events[d->nevents].why = why;
+    d->events[d->nevents].where = where;
+    d->events[d->nevents].signal = signal;
+    d->nevents++;
+  }
+  wake = d->waiter;
+  d->waiter = NULL;
+  if (wake != NULL) {
+    if (d->waiter_timed)
+      (void)sched_wake_sleeper(wake);
+    else
+      sched_wake(wake);
+  }
+}
+
+/* --- Stepping ----------------------------------------------------------- */
+
+/* How many threads are set to take one instruction. */
+static volatile int stepping;
+
+#define SPSR_SS  (1ull << 21)     /* PSTATE.SS: step the next instruction */
+#define MDSCR_SS 1ull             /* MDSCR_EL1.SS: software step enabled */
+
+bool debug_stepping_any(void)
+{
+  return __atomic_load_n(&stepping, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* What each CPU's MDSCR_EL1.SS is set to now, so the register is written
+ * only when it changes: it must be right on every switch, since software
+ * step enabled with PSTATE.SS clear traps before the next instruction
+ * rather than after it. */
+static bool ss_set[CPU_MAX];
+
+void debug_step_switch(const thread_t *t)
+{
+  unsigned n = cpu_self()->number;
+  bool     want = t->debug_step;
+  uint64_t mdscr;
+
+  if (ss_set[n] == want)
+    return;
+  __asm__ volatile("mrs %0, mdscr_el1" : "=r"(mdscr));
+  mdscr = want ? (mdscr | MDSCR_SS) : (mdscr & ~MDSCR_SS);
+  __asm__ volatile("msr mdscr_el1, %0\n\tisb" : : "r"(mdscr) : "memory");
+  ss_set[n] = want;
+}
+
+/* Both with the task's lock held. */
+static void step_on(thread_t *t)
+{
+  if (!t->debug_step) {
+    t->debug_step = true;
+    __atomic_add_fetch(&stepping, 1, __ATOMIC_ACQ_REL);
+  }
+}
+
+static void step_off(thread_t *t)
+{
+  if (t->debug_step) {
+    t->debug_step = false;
+    __atomic_sub_fetch(&stepping, 1, __ATOMIC_ACQ_REL);
+  }
+}
+
+/* --- Events ------------------------------------------------------------- */
+
+/* Wait here, off every run queue, until the debugger starts it again, or
+ * its task is to stop or end. */
+static void wait_stopped(process_t *p, thread_t *t)
+{
+  uint64_t daif, state;
+
+  for (;;) {
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&p->lock);
+    if (!t->debug_stopped || p->kill != PROCESS_KILL_NONE) {
+      /* Off the list, however it was woken. */
+      for (thread_t **q = &p->debug_stopped; *q != NULL; q = &(*q)->debug_next)
+        if (*q == t) {
+          *q = t->debug_next;
+          break;
+        }
+      t->debug_next = NULL;
+      t->debug_stopped = false;
+      spinlock_release(&p->lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      return;
+    }
+    t->state = THREAD_BLOCKED;
+    spinlock_release(&p->lock, state);
+    sched_block();
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  }
+}
+
+bool debug_event(exception_frame_t *frame, unsigned why, uint64_t where, int signal)
+{
+  thread_t  *t = thread_self();
+  process_t *p = t != NULL ? t->process : NULL;
+  uint64_t   state;
+
+  if (!debug_attached(p))
+    return false;
+  /* The debugger's to deal with: the thread stops here, and its
+   * registers are the frame it will return through. */
+  state = spinlock_acquire(&p->lock);
+  step_off(t);                            /* the step it was taking is done */
+  t->debug_frame = frame;
+  t->debug_why = why;
+  t->debug_where = where;
+  t->debug_signal = signal;
+  t->debug_stopped = true;
+  t->debug_next = p->debug_stopped;
+  p->debug_stopped = t;
+  spinlock_release(&p->lock, state);
+
+  state = spinlock_acquire(&lock);
+  post(p->id, t->id, why, where, signal);
+  spinlock_release(&lock, state);
+
+  wait_stopped(p, t);
+
+  state = spinlock_acquire(&p->lock);
+  t->debug_frame = NULL;
+  /* Resume asked for one instruction: PSTATE.SS makes the CPU take it
+   * and stop again, and MDSCR_EL1.SS is set as it is switched to. */
+  if (t->debug_step)
+    frame->spsr |= SPSR_SS;
+  else
+    frame->spsr &= ~SPSR_SS;
+  debug_step_switch(t);                   /* set or cleared: never left over */
+  spinlock_release(&p->lock, state);
+  return true;
+}
+
+void debug_interrupt(process_t *p, thread_t *t)
+{
+  process_t *in = p != NULL ? p : (t != NULL ? t->process : NULL);
+  uint64_t   state;
+
+  if (in == NULL)
+    return;
+  state = spinlock_acquire(&in->lock);
+  for (thread_t *w = in->debug_stopped; w != NULL; w = w->debug_next)
+    if ((p != NULL || w == t) && w->state == THREAD_BLOCKED)
+      sched_wake(w);
+  spinlock_release(&in->lock, state);
+}
+
+/* With p's lock held: start every stopped thread of it again. */
+static void release_all(process_t *p)
+{
+  thread_t *t = p->debug_stopped;
+
+  p->debug_stopped = NULL;
+  while (t != NULL) {
+    thread_t *next = t->debug_next;
+    t->debug_next = NULL;
+    t->debug_stopped = false;
+    step_off(t);
+    sched_wake(t);
+    t = next;
+  }
+}
+
+/* Let go of a task: it carries on, wherever it was stopped. */
+static void let_go(process_t *p)
+{
+  uint64_t state = spinlock_acquire(&p->lock);
+
+  __atomic_store_n(&p->debugged, false, __ATOMIC_RELEASE);
+  release_all(p);
+  spinlock_release(&p->lock, state);
+}
+
+void debug_task_ending(process_t *p)
+{
+  uint64_t state;
+
+  if (!debug_attached(p))
+    return;
+  state = spinlock_acquire(&lock);
+  post(p->id, 0, DEBUG_ENDED, 0, 0);      /* so its debugger knows it has gone */
+  {
+    session_t *d = session_with(p->id);
+    if (d != NULL)
+      for (unsigned k = 0; k < TASKS; k++)
+        if (d->tasks[k] == p->id)
+          d->tasks[k] = 0;                /* the handle stays: its events remain */
+  }
+  spinlock_release(&lock, state);
+  let_go(p);
+}
+
+/* --- The task's registers and memory ------------------------------------ */
+
+/* A stopped thread of a task of session handle: NULL if it is not one,
+ * not stopped, or not this debugger's.  Its task is pinned, and the
+ * caller unpins it. */
+static process_t *stopped_thread(unsigned handle, unsigned id, thread_t **out,
+                                 const os_error_t **e)
+{
+  uint64_t   state = spinlock_acquire(&lock);
+  session_t *d = session_of(handle);
+  process_t *p = NULL;
+  thread_t  *found = NULL;
+  unsigned   mine[TASKS];
+
+  if (d == NULL) {
+    spinlock_release(&lock, state);
+    *e = bad_handle();
+    return NULL;
+  }
+  memcpy(mine, d->tasks, sizeof mine);
+  spinlock_release(&lock, state);
+
+  for (unsigned i = 0; i < TASKS && p == NULL; i++) {
+    process_t *q;
+    if (mine[i] == 0 || (q = process_pin(mine[i])) == NULL)
+      continue;
+    {
+      uint64_t s2 = spinlock_acquire(&q->lock);
+      for (thread_t *t = q->debug_stopped; t != NULL; t = t->debug_next)
+        if (t->id == id) {
+          found = t;
+          break;
+        }
+      spinlock_release(&q->lock, s2);
+    }
+    if (found != NULL)
+      p = q;
+    else
+      process_unpin(q);
+  }
+  if (p == NULL) {
+    char number[16];
+    snprintf(number, sizeof number, "%u", id);
+    *e = kernel_error(0x488, "NotStopped:Thread %0 is not stopped at a debug event", number);
+    return NULL;
+  }
+  *out = found;
+  return p;
+}
+
+/* Copy between the debugger's memory and a task's, a page at a time
+ * through the linear map, since the task's space is not this CPU's. */
+static const os_error_t *copy_task_memory(process_t *p, uint64_t where, uint64_t other,
+                                          uint64_t bytes, bool write)
+{
+  while (bytes != 0) {
+    uint64_t page = where & ~(uint64_t)(PAGE_SIZE - 1);
+    uint64_t offset = where - page, n = PAGE_SIZE - offset;
+    bool     writable = false;
+    uint64_t pa;
+    void    *mapped;
+
+    if (n > bytes)
+      n = bytes;
+    if (where >= USER_TOP)
+      return kernel_error(0x48B, "DebugAddress:That is not memory the task may use");
+    pa = mmu_space_page(process_space(p), page, &writable);
+    /* Not there yet: application space is paged in as it is touched, so
+     * a page the task has not used holds nothing to read or write.  A
+     * page the task may only read is still written here, through the
+     * kernel's own mapping of it: that is how a breakpoint is planted in
+     * code, and the right to do it is the debugger's, not the task's. */
+    (void)writable;
+    if (pa == 0)
+      return kernel_error(0x48B, "DebugAddress:That is not memory the task may use");
+    mapped = (char *)phys_to_virt(pa) + offset;
+    if (write) {
+      memcpy(mapped, (const void *)(uintptr_t)other, n);
+      /* An instruction changed under the task needs the caches made to
+       * agree before it runs it (a planted breakpoint). */
+      cache_sync_instructions((uintptr_t)mapped, (uintptr_t)mapped + n);
+    } else
+      memcpy((void *)(uintptr_t)other, mapped, n);
+    where += n;
+    other += n;
+    bytes -= n;
+  }
+  return NULL;
+}
+
+/* --- The SWI ------------------------------------------------------------ */
+
+static const os_error_t *attach(swi_t *s)
+{
+  unsigned   id = (unsigned)s->r[1], handle = (unsigned)s->r[8];
+  process_t *me = process_self();
+  process_t *p;
+  session_t *d;
+  uint64_t   state;
+  unsigned   slot = TASKS;
+
+  if (me != NULL && me->id == id)
+    return kernel_error(0x489, "DebugSelf:A task cannot debug itself");
+  if ((p = process_pin(id)) == NULL)
+    return no_task(id);
+  state = spinlock_acquire(&lock);
+  if (session_with(id) != NULL) {
+    char number[16];
+    spinlock_release(&lock, state);
+    process_unpin(p);
+    snprintf(number, sizeof number, "%u", id);
+    return kernel_error(0x486, "DebugAttached:Task %0 already has a debugger", number);
+  }
+  if (handle != 0) {
+    if ((d = session_of(handle)) == NULL) {
+      spinlock_release(&lock, state);
+      process_unpin(p);
+      return bad_handle();
+    }
+  } else {
+    d = NULL;
+    for (unsigned i = 0; i < SESSIONS; i++)
+      if (sessions[i].handle == 0) {
+        d = &sessions[i];
+        break;
+      }
+    if (d == NULL) {
+      spinlock_release(&lock, state);
+      process_unpin(p);
+      return kernel_error(0x48C, "DebugTooMany:A debugger may have 16 tasks");
+    }
+    memset(d, 0, sizeof *d);
+    d->handle = next_handle++;
+    if (next_handle == 0)
+      next_handle = 1;
+  }
+  for (unsigned k = 0; k < TASKS; k++)
+    if (d->tasks[k] == 0) {
+      slot = k;
+      break;
+    }
+  if (slot == TASKS) {
+    spinlock_release(&lock, state);
+    process_unpin(p);
+    return kernel_error(0x48C, "DebugTooMany:A debugger may have 16 tasks");
+  }
+  d->tasks[slot] = id;
+  s->r[0] = d->handle;
+  spinlock_release(&lock, state);
+  __atomic_store_n(&p->debugged, true, __ATOMIC_RELEASE);
+  klog("debug: task %u, %s: a debugger is attached", p->id, p->name);
+  process_unpin(p);
+  return NULL;
+}
+
+static const os_error_t *detach(swi_t *s)
+{
+  unsigned   id = (unsigned)s->r[1], handle = (unsigned)s->r[8];
+  uint64_t   state;
+  unsigned   taken[TASKS], n = 0;
+  session_t *d;
+
+  state = spinlock_acquire(&lock);
+  if ((d = session_of(handle)) == NULL) {
+    spinlock_release(&lock, state);
+    return bad_handle();
+  }
+  for (unsigned k = 0; k < TASKS; k++)
+    if (d->tasks[k] != 0 && (id == 0 || d->tasks[k] == id)) {
+      taken[n++] = d->tasks[k];
+      d->tasks[k] = 0;
+    }
+  /* Events waiting for a task no longer attached to mean nothing now. */
+  {
+    unsigned kept = 0;
+    for (unsigned i = 0; i < d->nevents; i++) {
+      bool drop = id == 0;
+      for (unsigned k = 0; k < n; k++)
+        if (d->events[i].task == taken[k])
+          drop = true;
+      if (!drop)
+        d->events[kept++] = d->events[i];
+    }
+    d->nevents = kept;
+  }
+  if (id == 0)
+    memset(d, 0, sizeof *d);              /* the handle goes with its last task */
+  spinlock_release(&lock, state);
+  if (n == 0)
+    return id == 0 ? NULL : not_attached(id);
+  for (unsigned i = 0; i < n; i++) {
+    process_t *p = process_pin(taken[i]);
+    if (p == NULL)
+      continue;
+    klog("debug: task %u, %s: its debugger has let go", p->id, p->name);
+    let_go(p);
+    process_unpin(p);
+  }
+  return NULL;
+}
+
+static const os_error_t *next_event(swi_t *s)
+{
+  int64_t  timeout = (int64_t)s->r[1];
+  unsigned handle = (unsigned)s->r[8];
+  uint64_t deadline = timeout >= 0 ? clock_monotonic_ns() + (uint64_t)timeout : 0;
+
+  for (;;) {
+    uint64_t          daif, state;
+    const os_error_t *why;
+    session_t        *d;
+
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&lock);
+    if ((d = session_of(handle)) == NULL) {
+      spinlock_release(&lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      return bad_handle();
+    }
+    if (d->nevents != 0) {
+      event_t e = d->events[0];
+      for (unsigned i = 1; i < d->nevents; i++)
+        d->events[i - 1] = d->events[i];
+      d->nevents--;
+      spinlock_release(&lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      s->r[0] = e.task;
+      s->r[1] = e.thread;
+      s->r[2] = e.why;
+      s->r[3] = (uint64_t)(uint32_t)e.signal;
+      s->r[4] = e.where;
+      return NULL;
+    }
+    spinlock_release(&lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    if ((why = thread_interruption()) != NULL)
+      return why;
+    if (timeout >= 0 && clock_monotonic_ns() >= deadline) {
+      s->r[0] = 0;
+      return NULL;
+    }
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&lock);
+    d = session_of(handle);
+    if (d != NULL && d->nevents == 0 && d->waiter == NULL) {
+      d->waiter = thread_self();
+      d->waiter_timed = timeout >= 0;
+      thread_self()->state = THREAD_BLOCKED;
+      if (d->waiter_timed)
+        sched_sleep_prepare(deadline);
+      spinlock_release(&lock, state);
+      sched_block();
+    } else
+      spinlock_release(&lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  }
+}
+
+static const os_error_t *registers(swi_t *s, bool write)
+{
+  const os_error_t  *e = NULL;
+  thread_t          *t = NULL;
+  process_t         *p = stopped_thread((unsigned)s->r[8], (unsigned)s->r[1], &t, &e);
+  exception_frame_t *f;
+  uint8_t            block[MCONTEXT];
+
+  if (p == NULL)
+    return e;
+  if (!memcheck(s, s->r[2], sizeof block, !write)) {
+    process_unpin(p);
+    return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+  }
+  f = t->debug_frame;
+  if (f == NULL) {
+    process_unpin(p);
+    return kernel_error(0x488, "NotStopped:Thread is not stopped at a debug event");
+  }
+  if (write) {
+    uint64_t v;
+    memcpy(block, (const void *)(uintptr_t)s->r[2], sizeof block);
+    for (unsigned i = 0; i < 31; i++) {
+      memcpy(&v, block + 8 + i * 8, 8);
+      f->x[i] = v;
+    }
+    memcpy(&v, block + 256, 8);
+    t->sp_el0 = v;
+    memcpy(&v, block + 264, 8);
+    f->elr = v;
+    memcpy(&v, block + 272, 8);
+    f->spsr = v & ~0xFull;                /* it stays at EL0 */
+  } else {
+    uint64_t v = t->debug_where;
+    memset(block, 0, sizeof block);
+    memcpy(block, &v, 8);
+    for (unsigned i = 0; i < 31; i++)
+      memcpy(block + 8 + i * 8, &f->x[i], 8);
+    memcpy(block + 256, &t->sp_el0, 8);
+    memcpy(block + 264, &f->elr, 8);
+    memcpy(block + 272, &f->spsr, 8);
+    memcpy((void *)(uintptr_t)s->r[2], block, sizeof block);
+  }
+  process_unpin(p);
+  return NULL;
+}
+
+static const os_error_t *floating_point(swi_t *s)
+{
+  const os_error_t *e = NULL;
+  thread_t         *t = NULL;
+  process_t        *p = stopped_thread((unsigned)s->r[8], (unsigned)s->r[1], &t, &e);
+  bool              write = (s->r[2] & 1) != 0;
+
+  if (p == NULL)
+    return e;
+  if (!memcheck(s, s->r[3], FPSIMD_SIZE, !write)) {
+    process_unpin(p);
+    return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+  }
+  /* The thread is not running, so its block holds what it had. */
+  if (write) {
+    memcpy(t->fp, (const void *)(uintptr_t)s->r[3], 512);
+    memcpy(&t->fp[65], (const char *)(uintptr_t)s->r[3] + 512, 4);   /* FPSR */
+    memcpy(&t->fp[64], (const char *)(uintptr_t)s->r[3] + 516, 4);   /* FPCR */
+  } else {
+    uint32_t fpsr = (uint32_t)t->fp[65], fpcr = (uint32_t)t->fp[64];
+    memcpy((void *)(uintptr_t)s->r[3], t->fp, 512);
+    memcpy((char *)(uintptr_t)s->r[3] + 512, &fpsr, 4);
+    memcpy((char *)(uintptr_t)s->r[3] + 516, &fpcr, 4);
+  }
+  process_unpin(p);
+  return NULL;
+}
+
+static const os_error_t *memory(swi_t *s, bool write)
+{
+  unsigned          id = (unsigned)s->r[1], handle = (unsigned)s->r[8];
+  process_t        *p;
+  const os_error_t *e;
+  uint64_t          state;
+  session_t        *d;
+  bool              mine;
+
+  state = spinlock_acquire(&lock);
+  d = session_of(handle);
+  mine = d != NULL && has_task(d, id);
+  spinlock_release(&lock, state);
+  if (d == NULL)
+    return bad_handle();
+  if (!mine)
+    return not_attached(id);
+  if ((p = process_pin(id)) == NULL)
+    return no_task(id);
+  if (!memcheck(s, s->r[3], s->r[4], !write)) {
+    process_unpin(p);
+    return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+  }
+  e = copy_task_memory(p, s->r[2], s->r[3], s->r[4], write);
+  process_unpin(p);
+  return e;
+}
+
+static const os_error_t *resume(swi_t *s)
+{
+  const os_error_t *e = NULL;
+  thread_t         *t = NULL;
+  process_t        *p = stopped_thread((unsigned)s->r[8], (unsigned)s->r[1], &t, &e);
+  unsigned          how = (unsigned)s->r[2];
+  int               sig = (int)(uint32_t)s->r[3];
+  uint64_t          state;
+
+  if (p == NULL)
+    return e;
+  if (how > 1) {
+    process_unpin(p);
+    return bad_reason();
+  }
+  if (sig != 0)
+    signal_from_kernel(p, sig);
+  state = spinlock_acquire(&p->lock);
+  if (how == 1)
+    step_on(t);
+  else
+    step_off(t);
+  t->debug_stopped = false;
+  sched_wake(t);
+  spinlock_release(&p->lock, state);
+  process_unpin(p);
+  return NULL;
+}
+
+/* 9: a hardware breakpoint or watchpoint on a thread.  The control
+ * registers are ARM's: enabled, matching at EL0 only, and for a
+ * watchpoint, which of load and store and which bytes of the word. */
+static const os_error_t *set_point(swi_t *s)
+{
+  const os_error_t *e = NULL;
+  thread_t         *t = NULL;
+  process_t        *p = stopped_thread((unsigned)s->r[8], (unsigned)s->r[1], &t, &e);
+  unsigned          what = (unsigned)s->r[2], size = (unsigned)s->r[4], was;
+  uint64_t          where = s->r[3], state;
+  debug_points_t   *points;
+  unsigned          slot;
+
+  if (p == NULL)
+    return e;
+  if (what > DEBUG_POINT_EITHER ||
+      (what == DEBUG_POINT_EXECUTE && ((where & 3) != 0)) ||
+      (what != DEBUG_POINT_EXECUTE &&
+       (size != 1 && size != 2 && size != 4 && size != 8))) {
+    process_unpin(p);
+    return bad_reason();
+  }
+  state = spinlock_acquire(&p->lock);
+  if ((points = debug_points_of(t, true)) == NULL) {
+    spinlock_release(&p->lock, state);
+    process_unpin(p);
+    return kernel_error(0x184, "NoSpace:Not enough memory for a breakpoint");
+  }
+  was = points->used;
+  if (what == DEBUG_POINT_EXECUTE) {
+    for (slot = 0; slot < debug_breakpoints_available(); slot++)
+      if ((points->bcr[slot] & 1) == 0)
+        break;
+    if (slot == debug_breakpoints_available()) {
+      spinlock_release(&p->lock, state);
+      process_unpin(p);
+      return kernel_error(0x48E, "DebugNoPoints:The CPU has no breakpoint or watchpoint "
+                          "left");
+    }
+    points->bvr[slot] = where & ~3ull;
+    /* Enabled, EL0 only (PMC 0b10), all four bytes (BAS 0b1111). */
+    points->bcr[slot] = 1ull | (2ull << 1) | (0xFull << 5);
+    s->r[0] = slot;
+  } else {
+    uint64_t bytes = ((1ull << size) - 1) << (where & 7);
+    uint64_t lsc = what == DEBUG_POINT_WRITE  ? 2ull
+                   : what == DEBUG_POINT_READ ? 1ull
+                                              : 3ull;
+    for (slot = 0; slot < debug_watchpoints_available(); slot++)
+      if ((points->wcr[slot] & 1) == 0)
+        break;
+    if (slot == debug_watchpoints_available()) {
+      spinlock_release(&p->lock, state);
+      process_unpin(p);
+      return kernel_error(0x48E, "DebugNoPoints:The CPU has no breakpoint or watchpoint "
+                          "left");
+    }
+    points->wvr[slot] = where & ~7ull;
+    /* Enabled, EL0 only (PAC 0b10), which of load and store, which bytes. */
+    points->wcr[slot] = 1ull | (2ull << 1) | (lsc << 3) | (bytes << 5);
+    s->r[0] = debug_breakpoints_available() + slot;
+  }
+  points->used++;
+  debug_points_counted(points, was);
+  debug_points_changed(t);
+  spinlock_release(&p->lock, state);
+  process_unpin(p);
+  return NULL;
+}
+
+static const os_error_t *clear_point(swi_t *s)
+{
+  const os_error_t *e = NULL;
+  thread_t         *t = NULL;
+  process_t        *p = stopped_thread((unsigned)s->r[8], (unsigned)s->r[1], &t, &e);
+  unsigned          n = (unsigned)s->r[2], was;
+  uint64_t          state;
+  debug_points_t   *points;
+
+  if (p == NULL)
+    return e;
+  state = spinlock_acquire(&p->lock);
+  points = debug_points_of(t, false);
+  if (points == NULL ||
+      n >= debug_breakpoints_available() + debug_watchpoints_available()) {
+    spinlock_release(&p->lock, state);
+    process_unpin(p);
+    return bad_reason();
+  }
+  was = points->used;
+  if (n < debug_breakpoints_available()) {
+    if ((points->bcr[n] & 1) != 0)
+      points->used--;
+    points->bvr[n] = points->bcr[n] = 0;
+  } else {
+    unsigned w = n - debug_breakpoints_available();
+    if ((points->wcr[w] & 1) != 0)
+      points->used--;
+    points->wvr[w] = points->wcr[w] = 0;
+  }
+  debug_points_counted(points, was);
+  debug_points_changed(t);
+  spinlock_release(&p->lock, state);
+  process_unpin(p);
+  return NULL;
+}
+
+static const os_error_t *list_tasks(swi_t *s)
+{
+  unsigned   after = (unsigned)s->r[1], best = 0;
+  uint64_t   state = spinlock_acquire(&lock);
+  session_t *d = session_of((unsigned)s->r[8]);
+
+  if (d == NULL) {
+    spinlock_release(&lock, state);
+    return bad_handle();
+  }
+  for (unsigned k = 0; k < TASKS; k++)
+    if (d->tasks[k] > after && (best == 0 || d->tasks[k] < best))
+      best = d->tasks[k];
+  spinlock_release(&lock, state);
+  s->r[0] = best;
+  return NULL;
+}
+
+const os_error_t *swi_debug(swi_t *s)
+{
+  if ((s->frame->spsr & 0xF) == 0)
+    return kernel_error(0x484, "DebugNotPriv:OS_Debug is for modules, not programs");
+  switch ((uint32_t)s->r[0]) {
+  case 0:
+    return attach(s);
+  case 1:
+    return detach(s);
+  case 2:
+    return next_event(s);
+  case 3:
+    return registers(s, false);
+  case 4:
+    return registers(s, true);
+  case 5:
+    return floating_point(s);
+  case 6:
+    return memory(s, false);
+  case 7:
+    return memory(s, true);
+  case 8:
+    return resume(s);
+  case 9:
+    return set_point(s);
+  case 10:
+    return clear_point(s);
+  case 11:
+    return list_tasks(s);
+  default:
+    return bad_reason();
+  }
+}

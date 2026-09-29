@@ -1,0 +1,564 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Loading an ELF program (h.elf), from the ELF specification's 64-bit
+ * format (System V ABI, "Object Files"; ELF for the Arm 64-bit
+ * Architecture). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "cache.h"
+#include "elf.h"
+#include "kmessages.h"
+#include "log.h"
+#include "memmap.h"
+#include "mmu.h"
+#include "ospath.h"
+#include "pages.h"
+#include "string.h"
+#include "vfsfile.h"
+#include "vm.h"
+
+#define ET_EXEC      2u
+#define ET_DYN       3u
+#define EM_AARCH64   183u
+#define PT_LOAD      1u
+#define PT_DYNAMIC   2u
+#define PT_INTERP    3u
+#define PF_X         1u
+#define PF_W         2u
+#define PF_R         4u
+#define PHDRS_MAX    16u
+
+typedef struct {
+  uint8_t  ident[16];
+  uint16_t type, machine;
+  uint32_t version;
+  uint64_t entry, phoff, shoff;
+  uint32_t flags;
+  uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+} elf_header_t;
+
+typedef struct {
+  uint32_t type, flags;
+  uint64_t offset, vaddr, paddr, filesz, memsz, align;
+} elf_phdr_t;
+
+/* Errors: RiscOS-64's own numbers, beside OS_Process's (Sources.Kernel
+ * SWIs). */
+static const os_error_t *not_elf(const char *name)
+{
+  return kernel_error(0x450, "NotELF:'%0' is not an AArch64 ELF program", name);
+}
+
+static const os_error_t *bad_elf(const char *name, const char *why)
+{
+  return kernel_error(0x451, "BadELF:The program '%0' cannot be loaded: %1", name, why);
+}
+
+static const os_error_t *read_exactly(vfs_file_t *f, uint64_t offset, void *buffer,
+                                      uint64_t length, const char *name)
+{
+  uint64_t          done = 0;
+  const os_error_t *e = vfs_read_kernel(f, offset, buffer, length, &done);
+
+  if (e == NULL && done != length)
+    e = bad_elf(name, "the file is too short");
+  return e;
+}
+
+static bool header_ok(const elf_header_t *h)
+{
+  return h->ident[0] == 0x7F && h->ident[1] == 'E' && h->ident[2] == 'L' &&
+         h->ident[3] == 'F' && h->ident[4] == 2 /* 64-bit */ &&
+         h->ident[5] == 1 /* little-endian */ && h->ident[6] == 1 &&
+         h->machine == EM_AARCH64 && h->version == 1;
+}
+
+/* One segment's pages, each filled from the file and mapped. */
+static const os_error_t *load_segment(process_t *p, vfs_file_t *f, const elf_phdr_t *ph,
+                                      uint64_t base, const char *name)
+{
+  uint64_t          va_start = base + ph->vaddr;
+  uint64_t          first = va_start & ~(uint64_t)(PAGE_SIZE - 1);
+  uint64_t          end = va_start + ph->memsz;
+  mmu_user_t        kind = (ph->flags & PF_X)   ? MMU_USER_CODE
+                           : (ph->flags & PF_W) ? MMU_USER_DATA
+                                                : MMU_USER_RODATA;
+  const os_error_t *e = NULL;
+
+  for (uint64_t va = first; va < end && e == NULL; va += PAGE_SIZE) {
+    uint64_t pa = pages_alloc(1);
+    uint8_t *page;
+    int      r;
+
+    if (pa == 0)
+      return kernel_error(0x184, "NoSpace:Not enough memory for the program");
+    page = phys_to_virt(pa);
+    memset(page, 0, PAGE_SIZE);
+    /* The part of the file's data that falls in this page. */
+    {
+      uint64_t from = va > va_start ? va : va_start;
+      uint64_t to = va + PAGE_SIZE < va_start + ph->filesz ? va + PAGE_SIZE
+                                                           : va_start + ph->filesz;
+      if (from < to)
+        e = read_exactly(f, ph->offset + (from - va_start), page + (from - va), to - from,
+                         name);
+    }
+    if (e == NULL && kind == MMU_USER_CODE)
+      cache_clean((uintptr_t)page, (uintptr_t)page + PAGE_SIZE);
+    r = e == NULL ? mmu_space_map(&p->space, va, pa, kind) : -1;
+    if (r != 0) {
+      pages_free(pa, 1);
+      if (e == NULL)
+        e = r > 0 ? bad_elf(name, "two segments share a page")
+                  : kernel_error(0x184, "NoSpace:Not enough memory for the program");
+    } else
+      __atomic_add_fetch(&p->pages, 1, __ATOMIC_RELAXED);
+  }
+  return e;
+}
+
+/* The interpreter a program names (PT_INTERP): the dynamic loader.  It
+ * goes in the task's private range above 4 GB (h.vm), so it takes none
+ * of application space, and the task begins in it rather than in the
+ * program.  It relocates itself and then the program, which is what a
+ * dynamic loader is for.
+ *
+ * Its pages are given memory through the map and then written through
+ * the linear map, because the task's address space is not the one this
+ * CPU is running in while the program is being loaded. */
+static const os_error_t *load_interpreter(process_t *p, const char *interp,
+                                          const char *name, uint64_t *at, uint64_t *start)
+{
+  elf_header_t      h;
+  elf_phdr_t        ph[PHDRS_MAX];
+  path_t            found;
+  vfs_file_t       *f = NULL;
+  vfs_attr_t        attr;
+  const os_error_t *e;
+  uint64_t          low = ~0ull, high = 0, span, where = 0, bias;
+
+  *at = 0;
+  *start = 0;
+  if ((e = path_find_at(PATH_AT_CURRENT, interp, 0, &found)) != NULL)
+    return e;
+  if (found.node == NULL) {
+    path_put(&found);
+    return bad_elf(name, "its interpreter was not found");
+  }
+  if ((e = vfs_get_attr(found.node, &attr)) == NULL && attr.kind != VFS_FILE)
+    e = bad_elf(interp, "it is not a file");
+  if (e == NULL)
+    e = vfs_open(found.node, VFS_OPEN_READ, NULL, &f);
+  path_put(&found);
+  if (e != NULL)
+    return e;
+
+  e = read_exactly(f, 0, &h, sizeof h, interp);
+  if (e == NULL && (!header_ok(&h) || h.type != ET_DYN))
+    e = bad_elf(interp, "an interpreter must be position-independent");
+  if (e == NULL && (h.phentsize != sizeof(elf_phdr_t) || h.phnum == 0 ||
+                    h.phnum > PHDRS_MAX))
+    e = bad_elf(interp, "its program headers are not as expected");
+  if (e == NULL)
+    e = read_exactly(f, h.phoff, ph, (uint64_t)h.phnum * sizeof(elf_phdr_t), interp);
+
+  /* The span it wants, as one range. */
+  for (unsigned i = 0; e == NULL && i < h.phnum; i++)
+    if (ph[i].type == PT_LOAD && ph[i].memsz != 0) {
+      if (ph[i].filesz > ph[i].memsz || ph[i].offset + ph[i].filesz > attr.size)
+        e = bad_elf(interp, "a segment is outside the file");
+      else if ((ph[i].flags & PF_W) && (ph[i].flags & PF_X))
+        e = bad_elf(interp, "a segment is both writable and executable");
+      else {
+        if (ph[i].vaddr < low)
+          low = ph[i].vaddr;
+        if (ph[i].vaddr + ph[i].memsz > high)
+          high = ph[i].vaddr + ph[i].memsz;
+      }
+    }
+  if (e == NULL && (low == ~0ull || high <= low))
+    e = bad_elf(interp, "it has nothing to load");
+  if (e != NULL) {
+    (void)vfs_close(f);
+    return e;
+  }
+  low &= ~(uint64_t)(PAGE_SIZE - 1);
+  span = ((high - low) + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+
+  /* Addresses for it, then memory, writable while it is filled in. */
+  if ((e = vm_reserve(p, 0, span, 0, &where)) == NULL)
+    e = vm_commit(p, where, span, VM_READ | VM_WRITE);
+  if (e != NULL) {
+    (void)vfs_close(f);
+    return e;
+  }
+  bias = where - low;
+
+  for (unsigned i = 0; e == NULL && i < h.phnum; i++) {
+    const elf_phdr_t *s = &ph[i];
+    uint64_t          va_start, first, end;
+    if (s->type != PT_LOAD || s->memsz == 0)
+      continue;
+    va_start = bias + s->vaddr;
+    first = va_start & ~(uint64_t)(PAGE_SIZE - 1);
+    end = va_start + s->memsz;
+    for (uint64_t va = first; va < end && e == NULL; va += PAGE_SIZE) {
+      bool     writable;
+      uint64_t pa;
+      uint64_t from = va > va_start ? va : va_start;
+      uint64_t to = va + PAGE_SIZE < va_start + s->filesz ? va + PAGE_SIZE
+                                                          : va_start + s->filesz;
+      /* Give the page memory, then write it where this CPU can reach it. */
+      if (!vm_fault(p, va, true, false)) {
+        e = kernel_error(0x184, "NoSpace:Not enough memory for the program");
+        break;
+      }
+      if ((pa = mmu_space_page(&p->space, va, &writable)) == 0) {
+        e = kernel_error(0x184, "NoSpace:Not enough memory for the program");
+        break;
+      }
+      if (from < to)
+        e = read_exactly(f, s->offset + (from - va_start),
+                         (uint8_t *)phys_to_virt(pa) + (from - va), to - from, interp);
+    }
+  }
+  (void)vfs_close(f);
+
+  /* What each segment may do, now that it is in.  A segment that shares
+   * a page with another is rounded out to whole pages, as a linker's
+   * separate code and data do not. */
+  for (unsigned i = 0; e == NULL && i < h.phnum; i++) {
+    const elf_phdr_t *s = &ph[i];
+    uint64_t          first, last;
+    unsigned          protect;
+    if (s->type != PT_LOAD || s->memsz == 0)
+      continue;
+    protect = ((s->flags & PF_R) ? VM_READ : 0u) | ((s->flags & PF_W) ? VM_WRITE : 0u) |
+              ((s->flags & PF_X) ? VM_EXECUTE : 0u);
+    if (protect == 0)
+      continue;
+    first = (bias + s->vaddr) & ~(uint64_t)(PAGE_SIZE - 1);
+    last = (bias + s->vaddr + s->memsz + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    e = vm_protect(p, first, last - first, protect);
+  }
+  if (e != NULL) {
+    (void)vm_release(p, where, span);
+    return e;
+  }
+  *at = where;
+  *start = bias + h.entry;
+  return NULL;
+}
+
+const os_error_t *elf_load(process_t *p, vfs_node_t *n, const char *name, elf_info_t *info)
+{
+  elf_header_t      h;
+  elf_phdr_t        ph[PHDRS_MAX];
+  vfs_attr_t        attr;
+  vfs_file_t       *f = NULL;
+  const os_error_t *e;
+  bool              entry_in_code = false;
+  unsigned          loaded = 0;
+  uint64_t          base = 0;
+  char              interp[256] = { 0 };
+
+  if ((e = vfs_get_attr(n, &attr)) != NULL)
+    return e;
+  if (attr.kind != VFS_FILE || attr.size < sizeof h)
+    return not_elf(name);
+  if ((e = vfs_open(n, VFS_OPEN_READ, NULL, &f)) != NULL)
+    return e;
+  e = read_exactly(f, 0, &h, sizeof h, name);
+  if (e == NULL && !header_ok(&h))
+    e = not_elf(name);
+  if (e == NULL && h.type != ET_EXEC && h.type != ET_DYN)
+    e = bad_elf(name, "it is not an executable");
+  if (e == NULL && (h.phentsize != sizeof(elf_phdr_t) || h.phnum == 0 || h.phnum > PHDRS_MAX))
+    e = bad_elf(name, "its program headers are not as expected");
+  if (e == NULL)
+    e = read_exactly(f, h.phoff, ph, (uint64_t)h.phnum * sizeof(elf_phdr_t), name);
+
+  /* A position-independent executable is put so that its lowest segment
+   * lands at the bottom of application space, which is where a
+   * fixed-address one starts, so RISC OS's &8000 means the same thing
+   * either way.  It is a bias, not an addition: an object whose segments
+   * already sit at &8000 or above is loaded where it was linked, and
+   * adding to that would put it somewhere it cannot run. */
+  if (e == NULL && h.type == ET_DYN) {
+    uint64_t lowest = ~0ull;
+    for (unsigned i = 0; i < h.phnum; i++)
+      if (ph[i].type == PT_LOAD && ph[i].memsz != 0 && ph[i].vaddr < lowest)
+        lowest = ph[i].vaddr;
+    lowest &= ~(uint64_t)(PAGE_SIZE - 1);
+    base = lowest < APP_BASE ? APP_BASE - lowest : 0;
+  }
+
+  /* Every segment checked before any is loaded. */
+  for (unsigned i = 0; e == NULL && i < h.phnum; i++) {
+    const elf_phdr_t *s = &ph[i];
+    uint64_t          va = base + s->vaddr;
+    if (s->type == PT_INTERP) {
+      if (s->filesz == 0 || s->filesz > sizeof interp)
+        e = bad_elf(name, "its interpreter's name is not a name");
+      else
+        e = read_exactly(f, s->offset, interp, s->filesz, name);
+      if (e == NULL && interp[s->filesz - 1] != '\0')
+        e = bad_elf(name, "its interpreter's name is not terminated");
+      continue;
+    }
+    if (s->type != PT_LOAD)
+      continue;
+    if (s->filesz > s->memsz || va < APP_BASE || s->memsz > p->limit ||
+        va > p->limit - s->memsz || s->offset + s->filesz > attr.size ||
+        s->offset + s->filesz < s->offset)
+      e = bad_elf(name, "a segment is outside application space or the file");
+    else if ((s->flags & PF_W) && (s->flags & PF_X))
+      e = bad_elf(name, "a segment is both writable and executable");
+    else if ((s->flags & PF_X) && h.entry >= s->vaddr && h.entry < s->vaddr + s->memsz)
+      entry_in_code = true;
+  }
+  if (e == NULL && !entry_in_code)
+    e = bad_elf(name, "it does not start in its code");
+
+  for (unsigned i = 0; e == NULL && i < h.phnum; i++)
+    if (ph[i].type == PT_LOAD && ph[i].memsz != 0) {
+      e = load_segment(p, f, &ph[i], base, name);
+      loaded++;
+    }
+  if (f != NULL)
+    (void)vfs_close(f);
+  if (e != NULL)
+    return e;
+  __asm__ volatile("ic ialluis\n\tdsb ish\n\tisb" : : : "memory");
+  klog("processes: %u, %s: an ELF program, %u segments, %lu KB, starting at &%lX", p->id,
+       p->name, loaded, (unsigned long)(p->pages * PAGE_SIZE / 1024),
+       (unsigned long)h.entry);
+  info->base = base;
+  info->program_entry = base + h.entry;
+  info->entry = info->program_entry;
+  info->interpreter = 0;
+  info->phnum = h.phnum;
+  memcpy(info->phdrs, ph, (size_t)h.phnum * sizeof(elf_phdr_t));
+  /* Where the program headers ended up, so the interpreter can find
+   * them: AT_PHDR points at the copy the start puts on the stack. */
+  if (interp[0] != '\0') {
+    uint64_t at = 0, start = 0;
+    if ((e = load_interpreter(p, interp, name, &at, &start)) != NULL)
+      return e;
+    info->interpreter = at;
+    info->entry = start;
+    klog("processes: %u, %s: its interpreter %s at &%lX, starting at &%lX", p->id,
+         p->name, interp, (unsigned long)at, (unsigned long)start);
+  }
+  return NULL;
+}
+
+/* --- The System V start (the ELF ABI for the Arm 64-bit Architecture,
+ * and the System V ABI's "Process Initialization") ----------------------- */
+
+#define AT_NULL    0
+#define AT_PHDR    3
+#define AT_PHENT   4
+#define AT_PHNUM   5
+#define AT_PAGESZ  6
+#define AT_BASE    7
+#define AT_FLAGS   8
+#define AT_ENTRY   9
+#define AT_UID     11
+#define AT_EUID    12
+#define AT_GID     13
+#define AT_EGID    14
+#define AT_PLATFORM 15
+#define AT_HWCAP   16
+#define AT_CLKTCK  17
+#define AT_SECURE  23
+#define AT_RANDOM  25
+#define AT_EXECFN  31
+
+#define START_PAGES_MAX 32u       /* the start's pages, at most: 128 KB */
+#define ARGS_MAX    64u
+
+/* Linux's AArch64 HWCAP bits, from the CPU's ID registers. */
+static uint64_t hwcaps(void)
+{
+  uint64_t isar0, pfr0, caps = 0;
+
+  __asm__ volatile("mrs %0, id_aa64isar0_el1\n\tmrs %1, id_aa64pfr0_el1"
+                   : "=r"(isar0), "=r"(pfr0));
+  if (((pfr0 >> 16) & 0xF) != 0xF)
+    caps |= 1u << 0;              /* FP */
+  if (((pfr0 >> 20) & 0xF) != 0xF)
+    caps |= 1u << 1;              /* ASIMD */
+  caps |= 1u << 2;                /* EVTSTRM: the generic timer's event stream */
+  if (((isar0 >> 4) & 0xF) >= 1)
+    caps |= 1u << 3;              /* AES */
+  if (((isar0 >> 4) & 0xF) >= 2)
+    caps |= 1u << 4;              /* PMULL */
+  if (((isar0 >> 8) & 0xF) >= 1)
+    caps |= 1u << 5;              /* SHA1 */
+  if (((isar0 >> 12) & 0xF) >= 1)
+    caps |= 1u << 6;              /* SHA2 */
+  if (((isar0 >> 16) & 0xF) >= 1)
+    caps |= 1u << 7;              /* CRC32 */
+  if (((isar0 >> 20) & 0xF) >= 2)
+    caps |= 1u << 8;              /* ATOMICS */
+  return caps;
+}
+
+const os_error_t *elf_start_stack(process_t *p, const elf_info_t *info, uint64_t *sp)
+{
+  char      line[PROCESS_ENVIRONMENT_PRIVATE_WORD];
+  uint64_t  argv[ARGS_MAX], counter, *envp = NULL, *words;
+  unsigned  argc = 0, envc = 0, pages;
+  size_t    n = 0, at, size, count;
+  uint8_t  *area;
+  uint64_t  base;
+
+  /* The command line, split into argv's strings as the C library splits
+   * it: at spaces, with double quotes grouping (Sources.Lib.CLib
+   * c.modstart). */
+  while ((unsigned char)p->environment[n] >= ' ' && n < sizeof line - 1) {
+    line[n] = p->environment[n];
+    n++;
+  }
+  line[n] = 0;
+  for (size_t i = 0; p->env != NULL && i < p->env_size && p->env[i] != 0;
+       i += strlen(p->env + i) + 1)
+    envc++;
+
+  /* The pages it needs: the strings, the program headers, AT_RANDOM's
+   * bytes and the words, rounded up. */
+  size = 16 + (size_t)info->phnum * 56 + n + 1 + p->env_size +
+         (1 + ARGS_MAX + 1 + envc + 1 + 2 * 20) * 8 + 64;
+  pages = (unsigned)((size + PAGE_SIZE - 1) / PAGE_SIZE);
+  if (pages > START_PAGES_MAX)
+    return kernel_error(0x451, "BadELF:The program '%0' cannot be loaded: %1", p->name,
+                        "its command line and environment are too long");
+  base = p->limit - (uint64_t)pages * PAGE_SIZE;
+  if ((area = system_heap_claim((uint64_t)pages * PAGE_SIZE)) == NULL ||
+      (envc != 0 && (envp = system_heap_claim((envc + 1) * sizeof *envp)) == NULL)) {
+    system_heap_free(area);
+    return kernel_error(0x184, "NoSpace:Not enough memory for the program");
+  }
+  memset(area, 0, (size_t)pages * PAGE_SIZE);
+  at = (size_t)pages * PAGE_SIZE;
+
+  /* From the top down: AT_RANDOM's 16 bytes, the program headers, the
+   * environment's strings, then argv's. */
+  at -= 16;
+  __asm__ volatile("mrs %0, cntvct_el0" : "=r"(counter));
+  for (unsigned i = 0; i < 16; i++) {
+    counter = counter * 6364136223846793005ull + 1442695040888963407ull;
+    area[at + i] = (uint8_t)(counter >> 56);
+  }
+  uint64_t random = base + at;
+  at = (at - (size_t)info->phnum * 56) & ~(size_t)7;
+  memcpy(area + at, info->phdrs, (size_t)info->phnum * 56);
+  uint64_t phdr = base + at;
+  {
+    unsigned k = 0;
+    for (size_t i = 0; k < envc; k++) {
+      size_t len = strlen(p->env + i);
+      at -= len + 1;
+      memcpy(area + at, p->env + i, len + 1);
+      envp[k] = base + at;
+      i += len + 1;
+    }
+  }
+  {
+    char *q = line;
+    while (argc < ARGS_MAX && *q != 0) {
+      char  *start;
+      size_t len;
+      while (*q == ' ')
+        q++;
+      if (*q == 0)
+        break;
+      if (*q == '"') {
+        start = ++q;
+        while (*q != 0 && *q != '"')
+          q++;
+      } else {
+        start = q;
+        while (*q != 0 && *q != ' ')
+          q++;
+      }
+      len = (size_t)(q - start);
+      if (*q != 0)
+        q++;
+      at -= len + 1;
+      memcpy(area + at, start, len);
+      area[at + len] = 0;
+      argv[argc++] = base + at;
+    }
+  }
+  uint64_t execfn = argc > 0 ? argv[0] : 0;
+
+  /* The words: argc, argv, 0, envp, 0, then the auxiliary vector, with SP
+   * 16-byte aligned at argc. */
+  {
+    uint64_t aux[][2] = {
+      { AT_PHDR, phdr }, { AT_PHENT, 56 }, { AT_PHNUM, info->phnum },
+      { AT_PAGESZ, PAGE_SIZE }, { AT_BASE, info->interpreter }, { AT_FLAGS, 0 },
+      { AT_ENTRY, info->program_entry },
+      { AT_UID, 0 }, { AT_EUID, 0 }, { AT_GID, 0 }, { AT_EGID, 0 },
+      { AT_HWCAP, hwcaps() }, { AT_CLKTCK, 100 }, { AT_SECURE, 0 }, { AT_RANDOM, random },
+      { AT_EXECFN, execfn }, { AT_NULL, 0 },
+    };
+    size_t naux = sizeof aux / sizeof aux[0], w = 0;
+    count = 1 + argc + 1 + envc + 1 + 2 * naux;
+    at = (at - count * 8) & ~(size_t)15;
+    words = (uint64_t *)(void *)(area + at);
+    words[w++] = argc;
+    for (unsigned i = 0; i < argc; i++)
+      words[w++] = argv[i];
+    words[w++] = 0;                         /* argv's end */
+    for (unsigned i = 0; i < envc; i++)
+      words[w++] = envp[i];
+    words[w++] = 0;                         /* envp's end */
+    for (size_t i = 0; i < naux; i++) {
+      words[w++] = aux[i][0];
+      words[w++] = aux[i][1];
+    }
+  }
+  system_heap_free(envp);
+
+  /* Into pages of the task's own, mapped at the top of application space. */
+  for (unsigned i = 0; i < pages; i++) {
+    uint64_t pa = pages_alloc(1);
+    int      r;
+    if (pa == 0) {
+      system_heap_free(area);
+      return kernel_error(0x184, "NoSpace:Not enough memory for the program");
+    }
+    memcpy(phys_to_virt(pa), area + (size_t)i * PAGE_SIZE, PAGE_SIZE);
+    r = mmu_space_map(&p->space, base + (uint64_t)i * PAGE_SIZE, pa, MMU_USER_DATA);
+    if (r != 0) {
+      pages_free(pa, 1);
+      system_heap_free(area);
+      return kernel_error(0x184, "NoSpace:Not enough memory for the program");
+    }
+    __atomic_add_fetch(&p->pages, 1, __ATOMIC_RELAXED);
+  }
+  system_heap_free(area);
+  *sp = base + at;
+  return NULL;
+}

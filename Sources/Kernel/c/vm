@@ -1,0 +1,684 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* A task's own memory, in its private range (h.vm).
+ *
+ * The map is a sorted list of runs covering what is reserved; a gap in
+ * it is free.  Every call that changes the map splits the runs at the
+ * two ends of the range it is given, changes the whole runs between, and
+ * then merges neighbours that agree, so the list stays as short as what
+ * the task asked for rather than growing with each call.
+ *
+ * A split never changes what the map means, so a split that succeeds and
+ * is then followed by one that cannot claim memory leaves the map right,
+ * just in more pieces than it needs; the merge at the end of the next
+ * call tidies it.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "kmessages.h"
+#include "memmap.h"
+#include "mmu.h"
+#include "pagecache.h"
+#include "pages.h"
+#include "process.h"
+#include "spinlock.h"
+#include "string.h"
+#include "vfscore.h"
+#include "vfserror.h"
+#include "vfsfile.h"
+#include "vm.h"
+
+static uint64_t page_down(uint64_t a)
+{
+  return a & ~(uint64_t)(PAGE_SIZE - 1);
+}
+
+static uint64_t page_up(uint64_t a)
+{
+  return (a + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+}
+
+static const os_error_t *bad_range(uint64_t at)
+{
+  return kernel_error(0x4E1, "VMBadRange:&%0 is not in this task's private range",
+                      at);
+}
+
+/* The range a call was given, as whole pages: the base down, the end up.
+ * False, with the error, if it is not all in the private range. */
+static const os_error_t *range_of(uint64_t at, uint64_t size, uint64_t *base,
+                                  uint64_t *end)
+{
+  if (size == 0)
+    return kernel_error(0x4E6, "VMBadReason:Bad OS_VM call");
+  *base = page_down(at);
+  *end = page_up(at + size);
+  if (*end <= *base || *base < VM_BASE || *end > VM_END)
+    return bad_range(at);
+  return NULL;
+}
+
+/* What the MMU is to make of a protection.  Never writable and
+ * executable at once: the caller has checked. */
+static mmu_user_t kind_of(unsigned protect)
+{
+  if (protect & VM_EXECUTE)
+    return MMU_USER_CODE;
+  return (protect & VM_WRITE) ? MMU_USER_DATA : MMU_USER_RODATA;
+}
+
+/* With the lock held: the run at, or containing, at. */
+static vm_run_t *run_at(vm_t *v, uint64_t at)
+{
+  for (vm_run_t *r = v->runs; r != NULL && r->base <= at; r = r->next)
+    if (at < r->base + r->size)
+      return r;
+  return NULL;
+}
+
+/* With the lock held: make a run begin exactly at at, splitting the one
+ * that spans it.  True if a run now begins there (or nothing is there). */
+static bool split_at(vm_t *v, uint64_t at)
+{
+  vm_run_t *r = run_at(v, at), *tail;
+
+  if (r == NULL || r->base == at)
+    return true;                          /* already a boundary */
+  tail = system_heap_claim(sizeof *tail);
+  if (tail == NULL)
+    return false;
+  *tail = *r;
+  tail->base = at;
+  tail->size = r->base + r->size - at;
+  tail->offset = r->offset + (at - r->base);   /* further into the object */
+  r->size = at - r->base;
+  tail->next = r->next;
+  r->next = tail;
+  if (tail->node != NULL)
+    vfs_node_hold(tail->node);                 /* the halves each hold it */
+  return true;
+}
+
+/* With the lock held: join neighbours that touch and agree. */
+static void merge_all(vm_t *v)
+{
+  for (vm_run_t *r = v->runs; r != NULL && r->next != NULL;) {
+    vm_run_t *n = r->next;
+    if (r->base + r->size == n->base && r->committed == n->committed &&
+        r->protect == n->protect && r->node == n->node && r->shared == n->shared &&
+        (r->node == NULL || r->offset + r->size == n->offset)) {
+      r->size += n->size;
+      r->next = n->next;
+      if (n->node != NULL)
+        vfs_node_put(n->node);                 /* one holder now, not two */
+      system_heap_free(n);
+    } else
+      r = r->next;
+  }
+}
+
+/* With the lock held: put a run in the list, sorted. */
+static void insert(vm_t *v, vm_run_t *r)
+{
+  vm_run_t **p = &v->runs;
+
+  while (*p != NULL && (*p)->base < r->base)
+    p = &(*p)->next;
+  r->next = *p;
+  *p = r;
+}
+
+/* Give back the memory behind [base, end), which the caller has made
+ * whole runs.  The lock is not held: the pages are this task's, and the
+ * runs are not touched. */
+static void unmap_pages(process_t *p, uint64_t base, uint64_t end)
+{
+  uint64_t freed = 0;
+
+  for (uint64_t a = base; a < end; a += PAGE_SIZE) {
+    bool      writable, owned;
+    uint64_t  pa = mmu_space_page(&p->space, a, &writable);
+    vm_run_t *r;
+    if (pa == 0)
+      continue;                           /* never touched: never given memory */
+    owned = mmu_space_owned(&p->space, a);
+    r = run_at(&p->vm, a);
+    mmu_space_unmap(&p->space, a, PAGE_SIZE);
+    if (owned)
+      pages_free(pa, 1);                  /* the task's own: a zeroed page, or
+                                           * a private copy it was given */
+    else if (r != NULL && r->node != NULL)
+      pagecache_release(r->node, (r->offset + (a - r->base)) / PAGE_SIZE);
+    freed += PAGE_SIZE;
+  }
+  if (freed != 0)
+    __atomic_sub_fetch(&p->vm.mapped, freed, __ATOMIC_RELAXED);
+}
+
+/* Whatever a run holds of an object, let go of. */
+static void drop_backing(vm_run_t *r)
+{
+  if (r->node != NULL) {
+    vfs_node_put(r->node);
+    r->node = NULL;
+  }
+}
+
+/* Say what may be done with the memory already behind [base, end). */
+static void protect_pages(process_t *p, uint64_t base, uint64_t end, unsigned protect)
+{
+  for (uint64_t a = base; a < end; a += PAGE_SIZE)
+    (void)mmu_space_protect(&p->space, a, kind_of(protect));
+}
+
+/* --- The calls ----------------------------------------------------------- */
+
+const os_error_t *vm_reserve(process_t *p, uint64_t at, uint64_t size, unsigned flags,
+                             uint64_t *out)
+{
+  vm_t     *v = &p->vm;
+  uint64_t  want = page_up(size), base = 0;
+  vm_run_t *made;
+  uint64_t  state;
+
+  *out = 0;
+  if (want == 0 || want > VM_END - VM_BASE)
+    return kernel_error(0x4E6, "VMBadReason:Bad OS_VM call");
+  if ((made = system_heap_claim(sizeof *made)) == NULL)
+    return kernel_error(0x184, "NoSpace:Not enough memory");
+  memset(made, 0, sizeof *made);
+
+  state = spinlock_acquire(&v->lock);
+  if (at != 0) {
+    /* Where it asked, if those addresses are free. */
+    uint64_t want_base = page_down(at);
+    if (want_base >= VM_BASE && want_base + want <= VM_END) {
+      vm_run_t *clash = NULL;
+      for (vm_run_t *r = v->runs; r != NULL; r = r->next)
+        if (r->base < want_base + want && want_base < r->base + r->size) {
+          clash = r;
+          break;
+        }
+      if (clash == NULL)
+        base = want_base;
+    }
+    if (base == 0 && (flags & VM_FIXED) != 0) {
+      spinlock_release(&v->lock, state);
+      system_heap_free(made);
+      return kernel_error(0x4E2, "VMTaken:Those addresses are taken");
+    }
+  }
+  if (base == 0) {
+    /* The first gap large enough, from the bottom of the range. */
+    uint64_t where = VM_BASE;
+    for (vm_run_t *r = v->runs; r != NULL; r = r->next) {
+      if (r->base >= where + want)
+        break;                            /* the gap before it is large enough */
+      if (r->base + r->size > where)
+        where = r->base + r->size;
+    }
+    if (where + want > VM_END || where + want < where) {
+      spinlock_release(&v->lock, state);
+      system_heap_free(made);
+      return kernel_error(0x4E3, "VMNoRoom:There is no room in the private range for "
+                                 "%0 bytes", size);
+    }
+    base = where;
+  }
+  made->base = base;
+  made->size = want;
+  insert(v, made);
+  merge_all(v);
+  spinlock_release(&v->lock, state);
+  *out = base;
+  return NULL;
+}
+
+const os_error_t *vm_release(process_t *p, uint64_t at, uint64_t size)
+{
+  vm_t             *v = &p->vm;
+  uint64_t          base, end, state;
+  const os_error_t *e;
+
+  if ((e = range_of(at, size, &base, &end)) != NULL)
+    return e;
+  /* The pages first, while the runs still say which are ours, then the
+   * runs.  Nothing else may be using them: they are this task's. */
+  unmap_pages(p, base, end);
+  state = spinlock_acquire(&v->lock);
+  if (split_at(v, base) && split_at(v, end)) {
+    vm_run_t **q = &v->runs;
+    while (*q != NULL) {
+      vm_run_t *r = *q;
+      if (r->base >= base && r->base + r->size <= end) {
+        if (r->committed)
+          v->committed -= r->size;
+        *q = r->next;
+        drop_backing(r);
+        system_heap_free(r);
+      } else
+        q = &r->next;
+    }
+  }
+  merge_all(v);
+  spinlock_release(&v->lock, state);
+  return NULL;
+}
+
+/* Commit and Protect differ only in whether a run may be given memory it
+ * did not have; both want the whole range reserved. */
+static const os_error_t *set_over(process_t *p, uint64_t at, uint64_t size,
+                                  unsigned protect, bool commit)
+{
+  vm_t             *v = &p->vm;
+  uint64_t          base, end, state, covered = 0;
+  const os_error_t *e;
+
+  if ((e = range_of(at, size, &base, &end)) != NULL)
+    return e;
+  if ((protect & VM_WRITE) && (protect & VM_EXECUTE))
+    return kernel_error(0x4E5, "VMBadProtection:Memory is not writable and executable "
+                               "at once");
+  state = spinlock_acquire(&v->lock);
+  /* All of it must be reserved: a gap means the task is asking about
+   * addresses it does not hold. */
+  for (vm_run_t *r = v->runs; r != NULL; r = r->next)
+    if (r->base < end && base < r->base + r->size) {
+      uint64_t from = r->base > base ? r->base : base;
+      uint64_t to = r->base + r->size < end ? r->base + r->size : end;
+      covered += to - from;
+    }
+  if (covered != end - base) {
+    spinlock_release(&v->lock, state);
+    return kernel_error(0x4E4, "VMNotReserved:Those addresses are not reserved");
+  }
+  if (!split_at(v, base) || !split_at(v, end)) {
+    spinlock_release(&v->lock, state);
+    return kernel_error(0x184, "NoSpace:Not enough memory");
+  }
+  for (vm_run_t *r = v->runs; r != NULL; r = r->next)
+    if (r->base >= base && r->base + r->size <= end) {
+      if (commit && !r->committed) {
+        r->committed = true;
+        v->committed += r->size;
+      }
+      r->protect = protect;
+    }
+  merge_all(v);
+  spinlock_release(&v->lock, state);
+  /* Memory already behind it is told what it may now do.  Outside the
+   * lock: the pages are this task's, and the runs are settled. */
+  protect_pages(p, base, end, protect);
+  return NULL;
+}
+
+const os_error_t *vm_commit(process_t *p, uint64_t at, uint64_t size, unsigned protect)
+{
+  return set_over(p, at, size, protect, true);
+}
+
+const os_error_t *vm_protect(process_t *p, uint64_t at, uint64_t size, unsigned protect)
+{
+  return set_over(p, at, size, protect, false);
+}
+
+const os_error_t *vm_decommit(process_t *p, uint64_t at, uint64_t size)
+{
+  vm_t             *v = &p->vm;
+  uint64_t          base, end, state;
+  const os_error_t *e;
+
+  if ((e = range_of(at, size, &base, &end)) != NULL)
+    return e;
+  unmap_pages(p, base, end);
+  state = spinlock_acquire(&v->lock);
+  if (split_at(v, base) && split_at(v, end))
+    for (vm_run_t *r = v->runs; r != NULL; r = r->next)
+      if (r->base >= base && r->base + r->size <= end && r->committed) {
+        r->committed = false;
+        r->protect = 0;
+        v->committed -= r->size;
+      }
+  merge_all(v);
+  spinlock_release(&v->lock, state);
+  return NULL;
+}
+
+void vm_query(process_t *p, uint64_t at, unsigned *state_out, uint64_t *base,
+              uint64_t *size, unsigned *protect)
+{
+  vm_t     *v = &p->vm;
+  uint64_t  page = page_down(at), state;
+  vm_run_t *r;
+
+  *state_out = VM_FREE;
+  *base = page;
+  *size = 0;
+  *protect = 0;
+  if (page < VM_BASE || page >= VM_END)
+    return;
+  state = spinlock_acquire(&v->lock);
+  if ((r = run_at(v, page)) != NULL) {
+    *state_out = r->committed ? VM_COMMITTED : VM_RESERVED;
+    *base = r->base;
+    *size = r->size;
+    *protect = r->committed ? r->protect : 0;
+  } else {
+    /* The free gap it is in: from the run before it to the run after. */
+    uint64_t from = VM_BASE, to = VM_END;
+    for (vm_run_t *q = v->runs; q != NULL; q = q->next) {
+      if (q->base + q->size <= page)
+        from = q->base + q->size;
+      else if (q->base > page) {
+        to = q->base;
+        break;
+      }
+    }
+    *base = from;
+    *size = to - from;
+  }
+  spinlock_release(&v->lock, state);
+}
+
+/* A write to a page a private file mapping is sharing with the page
+ * cache: the task is given a copy of its own, and the object is left as
+ * it was.  This is what makes a private mapping private, and what Fork
+ * will stand on.  The lock is held. */
+static bool copy_on_write(process_t *p, vm_run_t *r, uint64_t page, uint64_t shared_pa,
+                          uint64_t own)
+{
+  uint64_t index = (r->offset + (page - r->base)) / PAGE_SIZE;
+
+  memcpy(phys_to_virt(own), phys_to_virt(shared_pa), PAGE_SIZE);
+  mmu_space_unmap(&p->space, page, PAGE_SIZE);
+  if (mmu_space_map(&p->space, page, own, kind_of(r->protect)) != 0)
+    return false;
+  pagecache_release(r->node, index);     /* the cache's page is no longer ours */
+  return true;
+}
+
+bool vm_fault(process_t *p, uint64_t far, bool write, bool execute)
+{
+  vm_t            *v;
+  uint64_t         page = page_down(far), pa, state;
+  unsigned         protect = 0;
+  vm_run_t        *r;
+  struct vfs_node *node = NULL;
+  bool             file_backed = false, shared = false, marked = false;
+  int              mapped;
+
+  if (p == NULL || page < VM_BASE || page >= VM_END)
+    return false;
+  v = &p->vm;
+  /* Is it the task's, and may this access touch it?  Asked first, so a
+   * fault that is simply a fault costs no page. */
+  state = spinlock_acquire(&v->lock);
+  r = run_at(v, page);
+  if (r != NULL && r->committed) {
+    protect = r->protect;
+    file_backed = r->node != NULL;
+    shared = r->shared;
+  } else
+    r = NULL;
+  spinlock_release(&v->lock, state);
+  if (r == NULL)
+    return false;
+  if (write && !(protect & VM_WRITE))
+    return false;
+  if (execute && !(protect & VM_EXECUTE))
+    return false;
+  if (!write && !execute && !(protect & VM_READ))
+    return false;
+
+  /* Something is mapped there already: the access wanted more than it
+   * allows.  A write to a private file mapping is given a copy of the
+   * page; anything else is the fault it looks like. */
+  {
+    bool     writable;
+    uint64_t there = mmu_space_page(&p->space, page, &writable);
+    if (there != 0) {
+      bool done = false;
+      if (!write || !file_backed || shared || mmu_space_owned(&p->space, page))
+        return false;
+      if ((pa = pages_alloc(1)) == 0)
+        return false;
+      state = spinlock_acquire(&v->lock);
+      r = run_at(v, page);
+      if (r != NULL && r->committed && r->node != NULL && !r->shared &&
+          !mmu_space_owned(&p->space, page))
+        done = copy_on_write(p, r, page, there, pa);
+      spinlock_release(&v->lock, state);
+      if (!done)
+        pages_free(pa, 1);
+      return done;
+    }
+  }
+
+  if (file_backed) {
+    /* The object's page, which the cache reads if this is the first time
+     * anything wanted it.  A private mapping borrows it read-only, so
+     * that the first write comes back here for a copy. */
+    uint64_t   index;
+    mmu_user_t kind;
+    state = spinlock_acquire(&v->lock);
+    r = run_at(v, page);
+    if (r == NULL || !r->committed || r->node == NULL) {
+      spinlock_release(&v->lock, state);
+      return false;
+    }
+    node = r->node;
+    index = (r->offset + (page - r->base)) / PAGE_SIZE;
+    vfs_node_hold(node);
+    spinlock_release(&v->lock, state);
+
+    if (pagecache_get(node, index, &pa) != NULL || pa == 0) {
+      vfs_node_put(node);
+      return false;
+    }
+    kind = shared ? kind_of(protect)
+                  : ((protect & VM_EXECUTE) ? MMU_USER_CODE : MMU_USER_RODATA);
+    state = spinlock_acquire(&v->lock);
+    r = run_at(v, page);
+    if (r == NULL || !r->committed || r->node != node) {
+      spinlock_release(&v->lock, state);
+      pagecache_release(node, index);
+      vfs_node_put(node);
+      return false;
+    }
+    mapped = mmu_space_map_lent(&p->space, page, pa, kind);
+    if (mapped == 0) {
+      v->mapped += PAGE_SIZE;
+      if (shared && (protect & VM_WRITE))
+        marked = true;                    /* it may be written: it goes back */
+    }
+    spinlock_release(&v->lock, state);
+    if (mapped != 0)
+      pagecache_release(node, index);     /* another thread got there first */
+    else if (marked)
+      pagecache_dirty(node, index);
+    vfs_node_put(node);
+    return mapped >= 0;
+  }
+
+  /* Memory of its own, zeroed before the lock is taken: zeroing 4 KB is
+   * too long to hold a lock with interrupts off. */
+  if ((pa = pages_alloc(1)) == 0)
+    return false;
+  memset(phys_to_virt(pa), 0, PAGE_SIZE);
+
+  state = spinlock_acquire(&v->lock);
+  r = run_at(v, page);
+  if (r == NULL || !r->committed || r->protect != protect || r->node != NULL) {
+    /* It was decommitted, released or re-protected while this ran. */
+    spinlock_release(&v->lock, state);
+    pages_free(pa, 1);
+    return false;
+  }
+  mapped = mmu_space_map(&p->space, page, pa, kind_of(protect));
+  if (mapped == 0)
+    v->mapped += PAGE_SIZE;
+  spinlock_release(&v->lock, state);
+  if (mapped != 0)
+    pages_free(pa, 1);                    /* another thread got there first */
+  return mapped >= 0;
+}
+
+/* A driver that has an open operation gives each open file a value of
+ * its own for its reads and writes, and a cached page belongs to the
+ * object rather than to any one open file, so there is no right value to
+ * read it with.  Such a disc's objects are not mapped, and say so.  */
+static bool mapping_allowed(struct vfs_node *node)
+{
+  return node->mount->driver->open == NULL;
+}
+
+const os_error_t *vm_map_file(process_t *p, uint64_t at, uint64_t size, unsigned protect,
+                              unsigned flags, struct vfs_node *node, uint64_t offset,
+                              uint64_t *out)
+{
+  vm_t             *v = &p->vm;
+  const os_error_t *e;
+  uint64_t          base = 0, want = page_up(size), state;
+  vm_run_t         *r;
+
+  *out = 0;
+  if (want == 0 || (offset % PAGE_SIZE) != 0)
+    return kernel_error(0x4E6, "VMBadReason:Bad OS_VM call");
+  if ((protect & VM_WRITE) && (protect & VM_EXECUTE))
+    return kernel_error(0x4E5, "VMBadProtection:Memory is not writable and executable "
+                               "at once");
+  if (!mapping_allowed(node))
+    return kernel_error(0x4E7, "VMNotMappable:%0 does not offer its files' pages",
+                        node->mount->fs);
+  /* A shared mapping that may be written needs a disc that can be. */
+  if ((flags & VM_SHARED) && (protect & VM_WRITE) &&
+      (node->mount->flags & VFS_MOUNT_READ_ONLY))
+    return vfs_error(VFSError_ReadOnly, node->mount->fs);
+
+  /* The addresses first, exactly as Reserve takes them. */
+  if ((e = vm_reserve(p, at, want, flags & VM_FIXED, &base)) != NULL)
+    return e;
+
+  state = spinlock_acquire(&v->lock);
+  if (!split_at(v, base) || !split_at(v, base + want)) {
+    spinlock_release(&v->lock, state);
+    (void)vm_release(p, base, want);
+    return kernel_error(0x184, "NoSpace:Not enough memory");
+  }
+  for (r = v->runs; r != NULL; r = r->next)
+    if (r->base >= base && r->base + r->size <= base + want) {
+      r->committed = true;
+      r->protect = protect;
+      r->node = node;
+      r->offset = offset + (r->base - base);
+      r->shared = (flags & VM_SHARED) != 0;
+      vfs_node_hold(node);
+      v->committed += r->size;
+    }
+  merge_all(v);
+  spinlock_release(&v->lock, state);
+  *out = base;
+  return NULL;
+}
+
+const os_error_t *vm_sync(process_t *p, uint64_t at, uint64_t size)
+{
+  vm_t             *v = &p->vm;
+  uint64_t          base, end, state;
+  const os_error_t *e;
+
+  if ((e = range_of(at, size, &base, &end)) != NULL)
+    return e;
+  /* The nodes to write back, taken under the lock and held, so nothing
+   * is written while it is held. */
+  for (;;) {
+    struct vfs_node *node = NULL;
+    uint64_t         from = base;
+
+    state = spinlock_acquire(&v->lock);
+    for (vm_run_t *r = v->runs; r != NULL; r = r->next)
+      if (r->base < end && from <= r->base && r->node != NULL && r->shared) {
+        node = r->node;
+        vfs_node_hold(node);
+        from = r->base + r->size;
+        break;
+      }
+    spinlock_release(&v->lock, state);
+    if (node == NULL)
+      return NULL;
+    e = pagecache_sync(node);
+    vfs_node_put(node);
+    if (e != NULL)
+      return e;
+    base = from;
+    if (base >= end)
+      return NULL;
+  }
+}
+
+bool vm_fork(process_t *parent, process_t *child, bool (*share)(process_t *, process_t *,
+                                                                uint64_t))
+{
+  vm_t     *v = &parent->vm;
+  uint64_t  state = spinlock_acquire(&v->lock);
+  vm_run_t *made = NULL, **tail = &child->vm.runs;
+  bool      ok = true;
+
+  /* The same runs, each holding whatever it is backed by; then the same
+   * pages, shared as the caller says (c.fork, read-only in both until
+   * one of them writes). */
+  for (vm_run_t *r = v->runs; r != NULL && ok; r = r->next) {
+    if ((made = system_heap_claim(sizeof *made)) == NULL) {
+      ok = false;
+      break;
+    }
+    *made = *r;
+    made->next = NULL;
+    if (made->node != NULL)
+      vfs_node_hold(made->node);
+    *tail = made;
+    tail = &made->next;
+    if (r->committed) {
+      child->vm.committed += r->size;
+      for (uint64_t va = r->base; va < r->base + r->size && ok; va += PAGE_SIZE)
+        ok = share(parent, child, va);
+    }
+  }
+  spinlock_release(&v->lock, state);
+  return ok;
+}
+
+void vm_free(process_t *p)
+{
+  vm_run_t *r = p->vm.runs;
+
+  /* The pages go with the address space (mmu_space_destroy); only the
+   * bookkeeping is this. */
+  while (r != NULL) {
+    vm_run_t *next = r->next;
+    drop_backing(r);
+    system_heap_free(r);
+    r = next;
+  }
+  p->vm.runs = NULL;
+  p->vm.committed = 0;
+  p->vm.mapped = 0;
+}

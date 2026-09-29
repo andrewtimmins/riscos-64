@@ -1,0 +1,480 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The scheduler (h.sched). */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "clock.h"
+#include "deadline.h"
+#include "debug.h"
+#include "tasktimers.h"
+#include "cpu.h"
+#include "ipi.h"
+#include "log.h"
+#include "riscoslock.h"
+#include "mmu.h"
+#include "process.h"
+#include "sched.h"
+#include "spinlock.h"
+#include "thread.h"
+#include "timer.h"
+
+typedef struct {
+  spinlock_t lock;
+  thread_t  *head[THREAD_PRIORITIES], *tail[THREAD_PRIORITIES];
+} runqueue_t;
+
+static runqueue_t queues[CPU_MAX];
+static spinlock_t sleep_lock = SPINLOCK_INIT;
+static thread_t  *sleepers;              /* soonest first */
+
+/* s.user */
+extern void fp_save(uint64_t state[66]);
+extern void fp_restore(const uint64_t state[66]);
+
+/* s.switch: save prev's registers, load next's; returns prev, in next. */
+extern thread_t *context_switch(thread_t *prev, thread_t *next);
+
+/* At the front of its level: a FIFO thread preempted, which runs again
+ * before its equals (POSIX's SCHED_FIFO). */
+static void push_front(runqueue_t *q, thread_t *t)
+{
+  unsigned p = t->priority;
+  t->next = q->head[p];
+  q->head[p] = t;
+  if (q->tail[p] == NULL)
+    q->tail[p] = t;
+}
+
+static void push(runqueue_t *q, thread_t *t)
+{
+  unsigned p = t->priority;
+  t->next = NULL;
+  if (q->tail[p] != NULL)
+    q->tail[p]->next = t;
+  else
+    q->head[p] = t;
+  q->tail[p] = t;
+}
+
+/* The first thread, highest priority first, that may run now: not still
+ * being switched away from, unless it is the caller (except), and, when
+ * stealing, not tied to a CPU. */
+/* The real-time limit, as Linux's: real-time threads have at most 95 of a
+ * CPU's ticks in each 100, so a time-shared thread that is ready gets the
+ * rest, and one that never blocks cannot shut the rest of the system out. */
+#define REALTIME_WINDOW 100u
+#define REALTIME_LIMIT  95u
+
+static thread_t *take_below(runqueue_t *q, thread_t *except, int stealing, int top);
+
+static thread_t *take(runqueue_t *q, thread_t *except, int stealing)
+{
+  return take_below(q, except, stealing, THREAD_PRIORITIES - 1);
+}
+
+static thread_t *take_below(runqueue_t *q, thread_t *except, int stealing, int top)
+{
+  for (int p = top; p >= 0; p--) {
+    thread_t *prev = NULL;
+    for (thread_t *t = q->head[p]; t != NULL; prev = t, t = t->next) {
+      if ((__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) && t != except) ||
+          (stealing && t->affinity != THREAD_ANY_CPU))
+        continue;
+      if (prev != NULL)
+        prev->next = t->next;
+      else
+        q->head[p] = t->next;
+      if (q->tail[p] == t)
+        q->tail[p] = prev;
+      t->next = NULL;
+      return t;
+    }
+  }
+  return NULL;
+}
+
+/* Should CPU n drop what it is doing for t?  A hint: its current thread
+ * may change as this is read. */
+static int outranks(const thread_t *t, unsigned n)
+{
+  const cpu_t    *c = cpu_block(n);
+  const thread_t *now = c->current;
+  return now == NULL || now == c->idle || t->priority > now->priority;
+}
+
+void sched_enqueue(thread_t *t)
+{
+  int         cpu = t->affinity != THREAD_ANY_CPU ? t->affinity : t->cpu;
+  runqueue_t *q = &queues[cpu];
+  uint64_t    state = spinlock_acquire(&q->lock);
+  unsigned    self = cpu_self()->number;
+
+  push(q, t);
+  spinlock_release(&q->lock, state);
+
+  /* Tell the CPU it is for, if it should run it now (h.ipi); or, if it is
+   * free to run anywhere and this CPU is busy, an idle CPU, which will
+   * take it from here. */
+  if ((unsigned)cpu != self) {
+    if (outranks(t, (unsigned)cpu))
+      ipi_send((unsigned)cpu);
+  } else if (t->affinity == THREAD_ANY_CPU && !outranks(t, self)) {
+    for (unsigned i = 1; i < CPU_MAX; i++) {
+      unsigned n = (self + i) % CPU_MAX;
+      if (cpu_block(n)->online && cpu_block(n)->current == cpu_block(n)->idle) {
+        ipi_send(n);
+        break;
+      }
+    }
+  }
+}
+
+void sched_wake(thread_t *t)
+{
+  cpu_t *c = cpu_self();
+
+  t->state = THREAD_READY;
+  if (t->affinity == THREAD_ANY_CPU)
+    t->cpu = (int)c->number;
+  sched_enqueue(t);
+  if (t->cpu == (int)c->number && c->current != NULL &&
+      (c->current == c->idle || t->priority > c->current->priority))
+    c->need_resched = 1;
+}
+
+/* Sleeping lets go of the RISC OS lock, for as long as it sleeps: as
+ * Linux's big kernel lock, it is held across preemption but not across a
+ * wait, so that legacy code waiting (for a key, for a program) blocks no
+ * other legacy code (h.riscoslock). */
+void sched_block(void)
+{
+  unsigned held = riscos_lock_drop();
+  schedule();
+  riscos_lock_retake(held);
+}
+
+static thread_t *steal(unsigned me)
+{
+  for (unsigned i = 1; i < CPU_MAX; i++) {
+    unsigned    other = (me + i) % CPU_MAX;
+    runqueue_t *q = &queues[other];
+    thread_t   *t;
+    uint64_t    state;
+
+    if (!cpu_block(other)->online)
+      continue;
+    state = spinlock_acquire(&q->lock);
+    t = take(q, NULL, 1);
+    spinlock_release(&q->lock, state);
+    if (t != NULL)
+      return t;
+  }
+  return NULL;
+}
+
+void schedule(void)
+{
+  uint64_t    daif, held;
+  cpu_t      *c;
+  thread_t   *prev, *next;
+  runqueue_t *q;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  c = cpu_self();
+  prev = c->current;
+  q = &queues[c->number];
+  c->need_resched = 0;
+
+  /* Still ready: back in this CPU's queue, unless it is tied to another
+   * CPU (its affinity changed, OS_Thread 9), whose queue it goes to. */
+  if (prev->state == THREAD_RUNNING && prev != c->idle &&
+      prev->affinity != THREAD_ANY_CPU && prev->affinity != (int)c->number) {
+    prev->state = THREAD_READY;
+    sched_enqueue(prev);
+  }
+  held = spinlock_acquire(&q->lock);         /* interrupts already masked */
+  if (prev->state == THREAD_RUNNING && prev != c->idle) {
+    prev->state = THREAD_READY;
+    if (prev->policy == THREAD_POLICY_FIFO && !prev->yielding)
+      push_front(q, prev);                   /* preempted: first among its equals */
+    else
+      push(q, prev);
+  }
+  prev->yielding = false;
+  next = NULL;
+  /* Over the real-time limit this second: a time-shared thread first. */
+  if (c->realtime_ticks >= REALTIME_LIMIT)
+    next = take_below(q, prev->affinity == THREAD_ANY_CPU || prev->affinity == (int)c->number ?
+                             prev : NULL,
+                      0, (int)THREAD_REALTIME_FIRST - 1);
+  if (next == NULL)
+    next = take(q, prev->affinity == THREAD_ANY_CPU || prev->affinity == (int)c->number ? prev
+                                                                                          : NULL,
+                0);
+  spinlock_release(&q->lock, held);
+
+  if (next == NULL)
+    next = steal(c->number);
+  if (next == NULL)
+    next = c->idle;
+  if (next == prev) {
+    prev->state = THREAD_RUNNING;
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    return;
+  }
+
+  next->state = THREAD_RUNNING;
+  next->on_cpu = 1;
+  next->cpu = (int)c->number;
+  next->switches++;
+  {
+    /* Each thread's CPU time (OS_Clock). */
+    uint64_t now = timer_count();
+    if (prev->ran_since != 0)
+      prev->cpu_ticks += now - prev->ran_since;
+    prev->ran_since = 0;
+    next->ran_since = now;
+  }
+  c->current = next;
+  c->switches++;
+  /* A program's thread: its floating point and SIMD, and its address
+   * space, which kernel threads leave as they find it. */
+  /* Its EL0 registers too, which exceptions and switches do not touch:
+   * SP_EL0 and TPIDR_EL0 are the program's alone. */
+  if (prev->process != NULL) {
+    fp_save(prev->fp);
+    __asm__ volatile("mrs %0, sp_el0\n\tmrs %1, tpidr_el0"
+                     : "=r"(prev->sp_el0), "=r"(prev->tpidr_el0));
+  }
+  /* A thread a debugger set to take one instruction (h.debug): the
+   * CPU's debug control follows it, since it may not be the CPU it was
+   * stopped on.  The register is written only when it changes. */
+  debug_step_switch(next);
+  if (debug_points_any() || next->debug_points != NULL)
+    debug_points_switch(next);
+  if (next->process != prev->process)
+    mmu_space_switch(next->process != NULL ? process_space(next->process) : NULL);
+  prev = context_switch(prev, next);
+  if (cpu_self()->current->process != NULL) {
+    thread_t *self = cpu_self()->current;
+    fp_restore(self->fp);
+    __asm__ volatile("msr sp_el0, %0\n\tmsr tpidr_el0, %1"
+                     : : "r"(self->sp_el0), "r"(self->tpidr_el0) : "memory");
+  }
+  /* Now running as the thread that called schedule, perhaps on another
+   * CPU than before. */
+  sched_finish(prev);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+void sched_finish(thread_t *prev)
+{
+  thread_state_t state = prev->state;
+  int            other = prev->affinity;
+  __atomic_store_n(&prev->on_cpu, 0, __ATOMIC_RELEASE);
+  if (state == THREAD_DEAD)
+    thread_reap(prev);
+  /* Ready, and tied to another CPU, which could not take it while it was
+   * still switching away from this one: told again. */
+  else if (state == THREAD_READY && other != THREAD_ANY_CPU && other != (int)cpu_self()->number)
+    ipi_send((unsigned)other);
+}
+
+void sched_tick(void)
+{
+  uint64_t now = clock_monotonic_ns();
+  cpu_t   *c = cpu_self();
+  uint64_t state;
+
+  /* Timers on CPU time, of the task running here (h.tasktimers): charged
+   * with the CPU time the thread has used since it was last charged, as
+   * measured at its switches and now, not a whole tick, so that none goes
+   * off early. */
+  if (c->current != NULL && c->current != c->idle && c->current->process != NULL)
+    tasktimers_charge(c->current);
+  /* The real-time limit's count (REALTIME_LIMIT). */
+  if (c->current != NULL && c->current->priority >= THREAD_REALTIME_FIRST &&
+      c->current->priority <= THREAD_REALTIME_LAST)
+    c->realtime_ticks++;
+  if (++c->window >= REALTIME_WINDOW) {
+    c->window = 0;
+    c->realtime_ticks = 0;
+  }
+  state = spinlock_acquire(&sleep_lock);
+
+  while (sleepers != NULL && sleepers->wake_at <= now) {
+    thread_t *t = sleepers;
+    sleepers = t->next;
+    t->state = THREAD_READY;
+    sched_enqueue(t);
+  }
+  spinlock_release(&sleep_lock, state);
+  cpu_self()->need_resched = 1;
+  deadline_ipi();                         /* CPU 0: a timer set lost to a missed IPI */
+}
+
+bool sched_next_wake(uint64_t *ns)
+{
+  uint64_t state = spinlock_acquire(&sleep_lock);
+  bool     any = sleepers != NULL;
+
+  if (any)
+    *ns = sleepers->wake_at;
+  spinlock_release(&sleep_lock, state);
+  return any;
+}
+
+void sched_wake_due(void)
+{
+  uint64_t now = clock_monotonic_ns(), state = spinlock_acquire(&sleep_lock);
+
+  while (sleepers != NULL && sleepers->wake_at <= now) {
+    thread_t *t = sleepers;
+    sleepers = t->next;
+    t->state = THREAD_READY;
+    sched_enqueue(t);
+  }
+  spinlock_release(&sleep_lock, state);
+}
+
+/* With sleep_lock held: t onto the sleep list, soonest first; whether it
+ * is now the soonest, when the hardware deadline is to be set again. */
+static bool join_sleepers(thread_t *t, uint64_t wake_at)
+{
+  thread_t **p;
+
+  t->wake_at = wake_at;
+  t->state = THREAD_SLEEPING;
+  for (p = &sleepers; *p != NULL && (*p)->wake_at <= wake_at; p = &(*p)->next)
+    ;
+  t->next = *p;
+  *p = t;
+  return p == &sleepers;
+}
+
+void sched_sleep(uint64_t wake_at)
+{
+  thread_t *t;
+  uint64_t  daif, state;
+  bool      first;
+
+  /* Masked until the switch, so no tick can preempt it between joining the
+   * list and giving up the CPU. */
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  t = thread_self();
+  state = spinlock_acquire(&sleep_lock);
+  first = join_sleepers(t, wake_at);
+  spinlock_release(&sleep_lock, state);
+  if (first)
+    deadline_changed(wake_at);
+  {
+    unsigned held = riscos_lock_drop();
+    schedule();
+    riscos_lock_retake(held);
+  }
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+void sched_set_priority(thread_t *t, unsigned level)
+{
+  bool moved = false;
+
+  if (level >= THREAD_PRIORITIES)
+    level = THREAD_PRIORITIES - 1;
+  for (unsigned n = 0; n < CPU_MAX && !moved; n++) {
+    runqueue_t *q = &queues[n];
+    uint64_t    state = spinlock_acquire(&q->lock);
+    thread_t   *prev = NULL;
+    for (thread_t *u = q->head[t->priority]; u != NULL; prev = u, u = u->next)
+      if (u == t) {
+        if (prev != NULL)
+          prev->next = t->next;
+        else
+          q->head[t->priority] = t->next;
+        if (q->tail[t->priority] == t)
+          q->tail[t->priority] = prev;
+        t->priority = level;
+        push(q, t);
+        moved = true;
+        break;
+      }
+    spinlock_release(&q->lock, state);
+  }
+  if (!moved)
+    t->priority = level;
+  /* Running somewhere, and lowered: that CPU looks again. */
+  if (t->state == THREAD_RUNNING && t->cpu >= 0 && t->cpu < CPU_MAX) {
+    cpu_block((unsigned)t->cpu)->need_resched = 1;
+    if (t->cpu != (int)cpu_self()->number)
+      ipi_send((unsigned)t->cpu);
+  }
+}
+
+void sched_sleep_prepare(uint64_t wake_at)
+{
+  thread_t *t = thread_self();
+  uint64_t  state = spinlock_acquire(&sleep_lock);
+  bool      first = join_sleepers(t, wake_at);
+
+  spinlock_release(&sleep_lock, state);
+  if (first)
+    deadline_changed(wake_at);
+}
+
+bool sched_wake_sleeper(thread_t *t)
+{
+  uint64_t state = spinlock_acquire(&sleep_lock);
+  bool     found = false;
+
+  for (thread_t **p = &sleepers; *p != NULL; p = &(*p)->next)
+    if (*p == t) {
+      *p = t->next;
+      found = true;
+      break;
+    }
+  if (found) {
+    t->state = THREAD_READY;
+    sched_enqueue(t);
+  }
+  spinlock_release(&sleep_lock, state);
+  return found;
+}
+
+void sched_exit(void)
+{
+  __asm__ volatile("msr daifset, #0x3" : : : "memory");
+  thread_self()->state = THREAD_DEAD;
+  schedule();
+  for (;;)
+    ;                                       /* never reached */
+}
+
+void sched_start_cpu(thread_t *current, thread_t *idle)
+{
+  cpu_t *c = cpu_self();
+  c->current = current;
+  c->idle = idle;
+}
+
+void sched_idle(void *arg)
+{
+  (void)arg;
+  for (;;)
+    __asm__ volatile("wfi");
+}

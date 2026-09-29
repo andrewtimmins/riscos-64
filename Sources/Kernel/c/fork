@@ -1,0 +1,177 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Fork: a task copied (OS_Process 11; Doc.Interface.Programs, "Tasks").
+ *
+ * The child is the parent as it stands: the same memory, the same open
+ * files, the same current directory, the same signal actions, and the
+ * same place in its group and session.  It carries on where the parent
+ * called, with 0 where the parent gets the child's id, which is what
+ * POSIX's fork gives.
+ *
+ * The memory is not copied.  Every page the parent has is made read-only
+ * in both, and counted twice (h.pages); whichever writes to one first is
+ * given a copy of that page and the other keeps the original
+ * (process_cow).  A page only one of them still holds is simply made
+ * writable again, with nothing copied.  That is what makes Fork cheap
+ * enough to be followed by Exec, which is what most of its callers do.
+ *
+ * Only the thread that called is copied, as POSIX says: the child has
+ * one thread, wherever its parent's others were.  A program that forks
+ * with other threads running must know what they were holding, which is
+ * why POSIX allows so little between fork and exec.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "descriptor.h"
+#include "exception.h"
+#include "fork.h"
+#include "kmessages.h"
+#include "log.h"
+#include "memmap.h"
+#include "mmu.h"
+#include "ospath.h"
+#include "pages.h"
+#include "process.h"
+#include "sched.h"
+#include "stacks.h"
+#include "string.h"
+#include "thread.h"
+#include "vfscore.h"
+#include "vm.h"
+
+/* What the child's first thread needs: where its parent was. */
+typedef struct {
+  exception_frame_t frame;
+} resume_t;
+
+extern void user_resume(const exception_frame_t *frame, uint64_t kernel_sp)
+    __attribute__((noreturn));
+
+/* Give the child the page the parent has at va, read-only in both, so
+ * that whichever writes to it first takes a copy (process_cow). */
+static bool share_page(process_t *parent, process_t *child, uint64_t va)
+{
+  uint64_t pa = 0;
+  bool     owned = false;
+  int      r = mmu_space_share(&parent->space, &child->space, va, &pa, &owned);
+
+  if (r != 0)
+    return r > 0;                         /* nothing there: nothing to share */
+  /* A page the parent owns is now held by two address spaces, so it is
+   * counted twice and goes when the second lets go.  One lent by the
+   * page cache is already counted by the cache, which both borrow from. */
+  if (owned)
+    pages_hold(pa);
+  return true;
+}
+
+/* Application space, and then everything the parent holds in its private
+ * range. */
+static bool share_memory(process_t *parent, process_t *child)
+{
+  for (uint64_t va = APP_BASE; va < parent->limit; va += PAGE_SIZE)
+    if (!share_page(parent, child, va))
+      return false;
+  return vm_fork(parent, child, share_page);
+}
+
+/* The child's first thread: it has the parent's registers, so it returns
+ * from the same SWI, with 0 for its result. */
+static void child_first(void *arg)
+{
+  resume_t *r = arg;
+  thread_t *t = thread_self();
+
+  user_resume(&r->frame, stack_top(t->stack_slot));
+}
+
+const os_error_t *process_fork(swi_t *s, unsigned *child_id)
+{
+  process_t        *parent = process_self(), *child;
+  const os_error_t *e = NULL;
+  resume_t         *resume;
+
+  *child_id = 0;
+  if (parent == NULL)
+    return kernel_error(0x455, "ProcessNotProgram:OS_Process is for programs");
+  if ((resume = system_heap_claim(sizeof *resume)) == NULL)
+    return kernel_error(0x184, "NoSpace:Not enough memory to fork");
+
+  child = process_create(parent->name, parent->environment, parent->limit - APP_BASE, 0,
+                         &e);
+  if (child == NULL) {
+    system_heap_free(resume);
+    return e;
+  }
+
+  /* What it is, beside its memory: where it sits among tasks, what it
+   * has open, where it is, and what it does with signals. */
+  child->parent = parent->id;
+  /* It runs alongside its parent, which is what a task started in the
+   * background is here, and is what keeps it for the parent's Wait
+   * rather than letting it go as it ends (process_wait_child). */
+  child->background = true;
+  child->pgid = parent->pgid;
+  child->sid = parent->sid;
+  child->escape_sigint = parent->escape_sigint;
+  child->cancel_entry = parent->cancel_entry;
+  child->start_mask = thread_self()->sig_mask;
+  memcpy(child->handlers, parent->handlers, sizeof child->handlers);
+  memcpy(child->actions, parent->actions, sizeof child->actions);
+  child->handled = parent->handled;
+  if (!descriptors_fork(child, parent) || !path_fork(child, parent))
+    e = kernel_error(0x184, "NoSpace:Not enough memory to fork");
+  if (e == NULL && !share_memory(parent, child))
+    e = kernel_error(0x184, "NoSpace:Not enough memory to fork");
+  if (e != NULL) {
+    system_heap_free(resume);
+    process_free(child);
+    return e;
+  }
+
+  /* Where it carries on: exactly where its parent called, with 0 for the
+   * answer this call gives.
+   *
+   * The frame's sp is the kernel's, not the program's: an exception from
+   * EL0 is taken with SP_EL1 selected, so that is what the vectors save
+   * there (Lib.AArch64 s.vectors, "SP before the exception").  The
+   * program's own stack pointer is still in SP_EL0, which the kernel can
+   * read while it runs on the program's behalf, so it is taken from
+   * there and put in the copy for the child to resume on. */
+  {
+    uint64_t user_sp;
+    __asm__ volatile("mrs %0, sp_el0" : "=r"(user_sp));
+    resume->frame = *s->frame;
+    resume->frame.x[0] = 0;
+    resume->frame.sp = user_sp;
+  }
+
+  klog("processes: %u, %s: forked to %u", parent->id, parent->name, child->id);
+  *child_id = child->id;
+  e = process_start_at(child, child_first, resume);
+  if (e != NULL) {
+    system_heap_free(resume);
+    process_free(child);
+    *child_id = 0;
+    return e;
+  }
+  return NULL;
+}

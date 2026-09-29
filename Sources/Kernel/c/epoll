@@ -1,0 +1,209 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Waiting on many descriptors at once (h.epoll). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "clock.h"
+#include "descriptor.h"
+#include "epoll.h"
+#include "kmessages.h"
+#include "osthread.h"
+#include "process.h"
+#include "sched.h"
+#include "spinlock.h"
+#include "string.h"
+#include "thread.h"
+
+/* Everything waiting on an event queue, woken whenever any descriptor's
+ * readiness changes: each then looks again at what it holds.
+ *
+ * A waiter has a record of its own rather than being linked by the
+ * thread, since a thread waiting with a time is already on the
+ * scheduler's list of sleepers by that link (futexes do the same). */
+typedef struct waiter {
+  thread_t      *thread;
+  bool           timed;
+  struct waiter *next;
+} waiter_t;
+
+static spinlock_t lock = SPINLOCK_INIT;
+static waiter_t  *waiting;
+
+epoll_t *epoll_new(void)
+{
+  epoll_t *e = system_heap_claim(sizeof *e);
+
+  if (e != NULL)
+    memset(e, 0, sizeof *e);
+  return e;
+}
+
+void epoll_free(epoll_t *e)
+{
+  system_heap_free(e);
+}
+
+const os_error_t *epoll_control(epoll_t *e, unsigned op, unsigned fd, uint32_t events,
+                                uint64_t data)
+{
+  unsigned free_slot = EPOLL_WATCHED;
+
+  for (unsigned i = 0; i < EPOLL_WATCHED; i++) {
+    if (e->watched[i].used && e->watched[i].fd == fd) {
+      if (op == EPOLL_ADD)
+        return kernel_error(0x4CA, "PollThere:That descriptor is in the queue already");
+      if (op == EPOLL_REMOVE) {
+        e->watched[i].used = false;
+        return NULL;
+      }
+      e->watched[i].events = events;      /* modified */
+      e->watched[i].data = data;
+      return NULL;
+    }
+    if (!e->watched[i].used && free_slot == EPOLL_WATCHED)
+      free_slot = i;
+  }
+  if (op != EPOLL_ADD)
+    return kernel_error(0x4CB, "PollNotThere:That descriptor is not in the queue");
+  if (free_slot == EPOLL_WATCHED)
+    return kernel_error(0x4CC, "PollFull:An event queue may hold 64 descriptors");
+  e->watched[free_slot].used = true;
+  e->watched[free_slot].fd = fd;
+  e->watched[free_slot].events = events;
+  e->watched[free_slot].data = data;
+  return NULL;
+}
+
+/* With the lock held: ready it, from its sleep if it is timed. */
+static void wake_waiter(waiter_t *w)
+{
+  if (w->timed)
+    (void)sched_wake_sleeper(w->thread);  /* false: the tick has, and it will look */
+  else
+    sched_wake(w->thread);
+}
+
+void epoll_changed(void)
+{
+  uint64_t state = spinlock_acquire(&lock);
+
+  while (waiting != NULL) {
+    waiter_t *w = waiting;
+    waiting = w->next;
+    w->next = NULL;
+    wake_waiter(w);
+  }
+  spinlock_release(&lock, state);
+}
+
+void epoll_interrupt(struct process *p, struct thread *t)
+{
+  uint64_t state = spinlock_acquire(&lock);
+
+  for (waiter_t **q = &waiting; *q != NULL;) {
+    waiter_t *w = *q;
+    if ((p != NULL && w->thread->process == p) || (t != NULL && w->thread == t)) {
+      *q = w->next;
+      w->next = NULL;
+      wake_waiter(w);
+    } else
+      q = &w->next;
+  }
+  spinlock_release(&lock, state);
+}
+
+/* Off the list, however it was woken. */
+static void unwait(waiter_t *me)
+{
+  uint64_t state = spinlock_acquire(&lock);
+
+  for (waiter_t **q = &waiting; *q != NULL; q = &(*q)->next)
+    if (*q == me) {
+      *q = me->next;
+      me->next = NULL;
+      break;
+    }
+  spinlock_release(&lock, state);
+}
+
+/* What each watched descriptor is ready for now. */
+static unsigned look(process_t *p, epoll_t *e, epoll_event_t *out, unsigned most)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < EPOLL_WATCHED && n < most; i++) {
+    uint32_t ready;
+    if (!e->watched[i].used)
+      continue;
+    ready = descriptor_ready(p, e->watched[i].fd);
+    /* What it asked for, and the ends and errors it always hears of. */
+    ready &= e->watched[i].events | EPOLLERR | EPOLLHUP;
+    if (ready == 0)
+      continue;
+    out[n].events = ready;
+    out[n].fd = e->watched[i].fd;
+    out[n].data = e->watched[i].data;
+    n++;
+  }
+  return n;
+}
+
+const os_error_t *epoll_wait(process_t *p, epoll_t *e, epoll_event_t *out, unsigned most,
+                             int64_t timeout, unsigned *count)
+{
+  uint64_t deadline = timeout >= 0 ? clock_monotonic_ns() + (uint64_t)timeout : 0;
+  waiter_t me;
+
+  memset(&me, 0, sizeof me);
+  me.thread = thread_self();
+  *count = 0;
+  for (;;) {
+    uint64_t          daif, state;
+    const os_error_t *why;
+    unsigned          n;
+
+    unwait(&me);
+    if ((n = look(p, e, out, most)) != 0) {
+      *count = n;
+      return NULL;
+    }
+    if (timeout == 0)
+      return NULL;                        /* only asked what is ready now */
+    if ((why = thread_interruption()) != NULL)
+      return why;
+    if (timeout > 0 && clock_monotonic_ns() >= deadline)
+      return NULL;                        /* the time ran out: nothing ready */
+
+    /* Nothing yet: wait until something changes, or its time comes. */
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&lock);
+    me.timed = timeout > 0;
+    me.next = waiting;
+    waiting = &me;
+    if (me.timed)
+      sched_sleep_prepare(deadline);      /* which uses the thread's own link */
+    else
+      thread_self()->state = THREAD_BLOCKED;
+    spinlock_release(&lock, state);
+    sched_block();
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  }
+}

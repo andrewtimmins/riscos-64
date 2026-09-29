@@ -1,0 +1,428 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The input stream (h.input). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "clock.h"
+#include "console.h"
+#include "epoll.h"
+#include "cpu.h"
+#include "input.h"
+#include "osbyte.h"
+#include "process.h"
+#include "output.h"
+#include "kmessages.h"
+#include "sched.h"
+#include "signal.h"
+#include "terminal.h"
+#include "spinlock.h"
+#include "string.h"
+#include "swihandlers.h"
+#include "thread.h"
+
+#define FLAG_C    (1ull << 29)
+#define ESCAPE    27
+#define INPUT_NOT_FOREGROUND 2            /* -this: the keyboard is another group's */
+
+static spinlock_t    lock = SPINLOCK_INIT;
+static unsigned char buffer[INPUT_BUFFER_SIZE];
+static unsigned      head, tail;              /* taken from head, put at tail */
+static volatile bool escape;
+static bool          stalled;                 /* the console is paused: we were full */
+static thread_t     *waiters;                 /* blocked until a byte or an escape */
+
+static unsigned used(void)
+{
+  return (tail - head) % INPUT_BUFFER_SIZE;
+}
+
+/* With the lock held: let every waiter look again. */
+static void wake_all(void)
+{
+  while (waiters != NULL) {
+    thread_t *t = waiters;
+    waiters = t->next;
+    sched_wake(t);
+  }
+}
+
+/* With the lock held: the console may send again. */
+static void unstall(void)
+{
+  if (stalled) {
+    stalled = false;
+    console_input_resume();
+  }
+}
+
+bool input_room(void)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  bool     room = used() != INPUT_BUFFER_SIZE - 1;
+
+  if (!room && !stalled) {
+    stalled = true;
+    console_input_pause();
+  }
+  spinlock_release(&lock, state);
+  return room;
+}
+
+/* s.PMF.Buffer:275 to 319 (DoInsertESC).  Only the console inserts, after
+ * input_room, so there is room. */
+void input_insert(int c)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  bool     woken = false;
+
+  if (c == osbyte_variable(OSBYTE_ESCAPE_CHAR) && osbyte_variable(OSBYTE_ESCAPE_ACTION) == 0) {
+    if (!(osbyte_variable(OSBYTE_ESCAPE_BREAK) & 1)) {
+      escape = true;
+      wake_all();
+    }
+  } else if (used() != INPUT_BUFFER_SIZE - 1) {
+    buffer[tail] = (unsigned char)c;
+    tail = (tail + 1) % INPUT_BUFFER_SIZE;
+    wake_all();
+    woken = true;
+  }
+  spinlock_release(&lock, state);
+  if (woken)
+    epoll_changed();                      /* a terminal descriptor is readable */
+}
+
+void input_interrupt(void)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  wake_all();
+  spinlock_release(&lock, state);
+}
+
+void input_flush(void)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  head = tail = 0;
+  unstall();
+  spinlock_release(&lock, state);
+}
+
+bool input_ready(void)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  bool     ready = used() != 0 || escape;
+
+  spinlock_release(&lock, state);
+  return ready;
+}
+
+bool input_escape(void)
+{
+  return escape;
+}
+
+/* One caller takes it: the others see it has gone (h.signal). */
+bool input_take_escape(void)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  bool     was = escape;
+
+  escape = false;
+  spinlock_release(&lock, state);
+  return was;
+}
+
+void input_set_escape(bool on)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  escape = on;
+  if (on)
+    wake_all();
+  spinlock_release(&lock, state);
+}
+
+/* The escape condition first, then the buffer (s.PMF.key:1032 to 1067). */
+int input_read(int64_t timeout)
+{
+  uint64_t deadline = timeout >= 0 ? clock_centiseconds() + (uint64_t)timeout : 0;
+
+  for (;;) {
+    uint64_t   daif, state;
+    int        c = -1;
+    process_t *p = process_self();
+
+    /* A task asked to stop reads an escape, and so gets back to its code,
+     * where the kill is acted on (h.process). */
+    if (p != NULL && p->kill != PROCESS_KILL_NONE)
+      return -ESCAPE;
+    /* The keyboard is the foreground group's: a task outside it is sent
+     * SIGTTIN, which stops it until it is brought forward (*Fg).  One
+     * that blocks or ignores SIGTTIN is told it cannot read. */
+    if (p != NULL && p->pgid != process_foreground_group()) {
+      if (!signal_would_stop(p, SIGTTIN)) {
+        if (timeout >= 0)
+          return -1;
+        return -INPUT_NOT_FOREGROUND;
+      }
+      signal_from_kernel(p, SIGTTIN);
+      signal_park_if_stopped();
+      continue;                           /* continued: the keyboard may be its now */
+    }
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&lock);
+    if (escape) {
+      spinlock_release(&lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      return -ESCAPE;
+    }
+    if (used() != 0) {
+      c = buffer[head];
+      head = (head + 1) % INPUT_BUFFER_SIZE;
+      unstall();
+      spinlock_release(&lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      return c;
+    }
+    if (timeout >= 0) {
+      spinlock_release(&lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      if (clock_centiseconds() >= deadline)
+        return -1;
+      thread_sleep(1);                    /* INKEY: polled, a centisecond at a time */
+      continue;
+    }
+    /* Wait, off every run queue, until a byte or an escape arrives. */
+    thread_self()->state = THREAD_BLOCKED;
+    thread_self()->next = waiters;
+    waiters = thread_self();
+    spinlock_release(&lock, state);
+    sched_block();
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  }
+}
+
+/* OS_ReadC: R0 = the character, C clear; or R0 = 27, C set, on an escape
+ * (s.PMF.key:950 to 1079).  The escape condition stays set.  It is the
+ * terminal driver's to give, the kernel's own until a module registers
+ * (h.terminal). */
+const os_error_t *swi_read_c(swi_t *s)
+{
+  const terminal_driver_t *t = terminal_now();
+  int                      c = t->read(t->handle, -1);
+
+  if (c == -(int)TERMINAL_NOT_FOREGROUND)
+    return kernel_error(0x46C, "NotForeground:Only the foreground reads the keyboard");
+  if (c == -(int)TERMINAL_ESCAPE) {
+    s->r[0] = ESCAPE;
+    s->carry = 1;
+  } else {
+    s->r[0] = (uint64_t)c;
+    s->carry = 0;
+  }
+  return NULL;
+}
+
+/* OS_ReadLine32 and OS_ReadLine: R0 buffer, R1 its length less the CR, R2
+ * and R3 the lowest and highest characters it keeps, R4 flags (bit 31:
+ * echo nothing for characters not kept; bit 30: echo R4's low byte
+ * instead) and echo character.  Out: R1 the length, C set on an escape
+ * (s.Middle:44 to 156). */
+static const os_error_t *read_line(swi_t *s, uint64_t flags)
+{
+  const terminal_driver_t *t = terminal_now();
+  terminal_line_t          how;
+  int64_t                  n;
+
+  how.buffer = (char *)(uintptr_t)s->r[0];
+  how.size = s->r[1];
+  how.lowest = (unsigned)s->r[2] & 0xFF;
+  how.highest = (unsigned)s->r[3] & 0xFF;
+  how.flags = flags;
+  n = t->read_line(t->handle, &how);
+  if (n == -(int64_t)TERMINAL_NOT_FOREGROUND)
+    return kernel_error(0x46C, "NotForeground:Only the foreground reads the keyboard");
+  s->r[1] = (uint64_t)(n < 0 ? 0 : n);
+  s->carry = t->escape(t->handle) ? 1 : 0;
+  return NULL;
+}
+
+/* The kernel's own line discipline: a line with RISC OS's editing. */
+static int64_t builtin_read_line(void *handle, const terminal_line_t *how)
+{
+  unsigned char *buf = (unsigned char *)how->buffer;
+  uint64_t       size = how->size, n = 0;
+  unsigned       low = how->lowest, high = how->highest;
+  uint64_t       flags = how->flags;
+
+  (void)handle;
+  for (;;) {
+    int c = input_read(-1);
+    if (c == -INPUT_NOT_FOREGROUND)
+      return -(int64_t)TERMINAL_NOT_FOREGROUND;
+    if (c == -ESCAPE)
+      break;
+    if (c == 127 || c == 8) {            /* Delete, backspace */
+      if (n > 0) {
+        n--;
+        output_char(127);
+      }
+      continue;
+    }
+    if (c == 21) {                       /* Ctrl-U: the whole line */
+      for (; n > 0; n--)
+        output_char(127);
+      continue;
+    }
+    if (c == 13 || c == 10) {
+      buf[n] = 13;
+      output_newline();
+      break;
+    }
+    buf[n] = (unsigned char)c;
+    if (n >= size) {
+      output_char(7);                    /* full: the bell */
+      continue;
+    }
+    if ((unsigned)c >= low && (unsigned)c <= high) {
+      n++;
+    } else if (flags & (1ull << 31)) {
+      continue;                          /* not kept, and not echoed */
+    }
+    output_char((flags & (1ull << 30)) ? (int)(flags & 0xFF) : c);
+  }
+  return (int64_t)n;
+}
+
+/* The kernel's own terminal driver: what it has always done. */
+static int builtin_read(void *handle, int64_t timeout)
+{
+  int c;
+
+  (void)handle;
+  c = input_read(timeout);
+  if (c == -INPUT_NOT_FOREGROUND)
+    return -(int)TERMINAL_NOT_FOREGROUND;
+  if (c == -ESCAPE)
+    return -(int)TERMINAL_ESCAPE;
+  if (c < 0)
+    return -(int)TERMINAL_NOTHING;
+  return c;
+}
+
+static bool builtin_ready(void *handle)
+{
+  (void)handle;
+  return input_ready();
+}
+
+/* The kernel's own terminal has no modes to change: it collects a line
+ * with editing and echoes it, which is what the * prompt needs before
+ * any module has started.  It says so, so that a program asking is not
+ * told something untrue, and refuses to be changed; a driver module
+ * (Sources.Utilities.Terminal) has the modes. */
+static const os_error_t *builtin_control(void *handle, unsigned what, void *block)
+{
+  uint8_t *p = block;
+
+  (void)handle;
+  switch (what) {
+  case TERMINAL_GET_MODES: {
+    uint32_t lflag = 0x2u | 0x8u | 0x1u;  /* ICANON | ECHO | ISIG */
+    memset(p, 0, TERMINAL_MODES_SIZE);
+    memcpy(p + 12, &lflag, 4);            /* c_lflag */
+    p[17] = 127;                          /* VERASE */
+    p[18] = 21;                           /* VKILL */
+    p[19] = 4;                            /* VEOF */
+    p[16] = 27;                           /* VINTR: the escape character */
+    return NULL;
+  }
+  case TERMINAL_GET_WINDOW: {
+    uint16_t size[4] = { 24, 80, 0, 0 };
+    memcpy(p, size, TERMINAL_WINDOW_SIZE);
+    return NULL;
+  }
+  default:
+    return kernel_error(0x4A6, "TermNoModes:The kernel's own terminal has no modes to "
+                        "change");
+  }
+}
+
+static bool builtin_escape(void *handle)
+{
+  (void)handle;
+  return input_escape();
+}
+
+static bool builtin_take_escape(void *handle)
+{
+  (void)handle;
+  return input_take_escape();
+}
+
+static void builtin_set_escape(void *handle, bool on)
+{
+  (void)handle;
+  input_set_escape(on);
+}
+
+static void builtin_flush(void *handle)
+{
+  (void)handle;
+  input_flush();
+}
+
+static void builtin_interrupt(void *handle)
+{
+  (void)handle;
+  input_interrupt();
+}
+
+void terminal_builtin(const terminal_driver_t *driver);
+
+void input_start(void)
+{
+  static const terminal_driver_t kernel_terminal = {
+    "the kernel's own", NULL, builtin_read,   builtin_read_line, builtin_escape,
+    builtin_take_escape, builtin_set_escape,  builtin_ready,     builtin_control,
+    builtin_flush,       builtin_interrupt
+  };
+
+  terminal_builtin(&kernel_terminal);
+}
+
+/* OS_ReadLine takes no flags: R0 is all address, as RISC OS 5's is
+ * (s.Middle:19 to 35; Kernel Docs.32bitAPIs). */
+const os_error_t *swi_read_line(swi_t *s)
+{
+  return read_line(s, 0);
+}
+
+const os_error_t *swi_read_line_32(swi_t *s)
+{
+  return read_line(s, s->r[4]);
+}
+
+/* OS_ReadEscapeState: C set if there is an escape condition. */
+const os_error_t *swi_read_escape_state(swi_t *s)
+{
+  const terminal_driver_t *t = terminal_now();
+
+  s->carry = t->escape(t->handle) ? 1 : 0;
+  return NULL;
+}

@@ -1,0 +1,515 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* RISC OS heaps (h.heap), and OS_Heap.
+ *
+ * Every offset is from the heap descriptor (hpd).  The free list is kept
+ * in address order, starting from the descriptor's free word (offset 4),
+ * which serves as the list's head: a node's link is an offset from the
+ * node itself, and 0 ends the list.  No two free blocks are ever next to
+ * each other, and none ends at the high-water mark: a block freed there
+ * lowers the mark instead (Kernel s.HeapMan:1724 to 1868).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kmessages.h"
+#include "heap.h"
+#include "memcheck.h"
+#include "mmu.h"
+#include "string.h"
+#include "swi.h"
+#include "swihandlers.h"
+
+#define HPD_MAGIC   0
+#define HPD_FREE    4            /* also the list's head node */
+#define HPD_BASE    8
+#define HPD_END     12
+#define HPD_SIZE    16
+#define FIRST       28           /* the first block: 12 past a 16-byte boundary */
+#define HEAD        HPD_FREE
+
+#define W(h, off)   (*(uint32_t *)((char *)(h) + (off)))
+
+static uint32_t round_up(uint64_t v)
+{
+  return (uint32_t)((v + HEAP_GRANULE - 1) & ~(uint64_t)(HEAP_GRANULE - 1));
+}
+
+/* Errors with the kernel's tokens (Kernel Resources.UK.Messages:59-67). */
+static const os_error_t *fail(int32_t number, const char *token_default)
+{
+  return kernel_error(number, token_default);
+}
+
+#define BAD_DESC()   fail(ErrorNumber_HeapFail_BadDesc, "BadDesc:Bad heap descriptor")
+#define BAD_LINK()   fail(ErrorNumber_HeapFail_BadLink, "BadLink:Heap overwritten")
+#define FULL()       fail(ErrorNumber_HeapFail_Alloc, "HeapFailAlloc:Not enough memory (in heap)")
+#define NOT_BLOCK()  fail(ErrorNumber_HeapFail_NotABlock, "NotABlock:Not a heap block")
+
+/* The free list: the node after n, or 0; and making m follow n. */
+static uint32_t next_of(void *h, uint32_t n)
+{
+  uint32_t link = W(h, n);
+  return link != 0 ? n + link : 0;
+}
+
+static void set_next(void *h, uint32_t n, uint32_t m)
+{
+  W(h, n) = m != 0 ? m - n : 0;
+}
+
+/* The memory is there to write: the descriptor and the heap's last byte
+ * (the 32-bit kernel asks OS_ValidateAddress for the whole range, s.HeapMan:
+ * 414 to 442; asking the MMU for every page of a large heap on every call
+ * would be too slow, and the pages between are the owner's concern). */
+static bool present(uintptr_t start, uint64_t size)
+{
+  return size != 0 && mmu_accessible(start, 1) &&
+         mmu_accessible(start + HPD_SIZE + 8 - 1, 1) && mmu_accessible(start + size - 1, 1);
+}
+
+static bool valid(void *h)
+{
+  uintptr_t a = (uintptr_t)h;
+  if ((a & 3) != 0 || !mmu_accessible(a, 1) || !mmu_accessible(a + HPD_SIZE + 8 - 1, 1))
+    return false;
+  return W(h, HPD_MAGIC) == HEAP_MAGIC && W(h, HPD_BASE) <= W(h, HPD_END) &&
+         mmu_accessible(a + W(h, HPD_END) - 1, 1);
+}
+
+const os_error_t *heap_init(void *hpd, uint64_t size)
+{
+  if (size < FIRST + HEAP_GRANULE || size > UINT32_MAX || ((uintptr_t)hpd & 3) != 0 ||
+      !present((uintptr_t)hpd, size))
+    return fail(ErrorNumber_HeapFail_Init, "HeapFailInit:Can't initialise heap");
+  W(hpd, HPD_MAGIC) = HEAP_MAGIC;
+  W(hpd, HPD_FREE) = 0;
+  W(hpd, HPD_BASE) = FIRST;
+  W(hpd, HPD_END) = (uint32_t)size;
+  return NULL;
+}
+
+const os_error_t *heap_describe(void *hpd, uint64_t *largest, uint64_t *total)
+{
+  uint32_t base, end, max, sum;
+
+  if (!valid(hpd))
+    return BAD_DESC();
+  base = W(hpd, HPD_BASE);
+  end = W(hpd, HPD_END);
+  max = sum = end > base ? (end - base) & ~(HEAP_GRANULE - 1) : 0;
+  for (uint32_t n = next_of(hpd, HEAD); n != 0; n = next_of(hpd, n)) {
+    if ((int32_t)W(hpd, n) < 0 || n >= base)
+      return BAD_LINK();
+    sum += W(hpd, n + 4);
+    if (W(hpd, n + 4) > max)
+      max = W(hpd, n + 4);
+  }
+  if (max > 0)
+    max -= HEAP_OVERHEAD;
+  *largest = max;
+  *total = sum;
+  return NULL;
+}
+
+/* Take need bytes at offset at, from free block f (whose predecessor is
+ * prev), leaving what is before at and after it free.  f must hold it. */
+static void carve(void *h, uint32_t prev, uint32_t f, uint32_t at, uint32_t need)
+{
+  uint32_t fsize = W(h, f + 4), next = next_of(h, f);
+  uint32_t lead = at - f, trail = f + fsize - (at + need);
+  uint32_t last = prev;
+
+  if (lead != 0) {
+    W(h, f + 4) = lead;
+    last = f;
+  } else {
+    set_next(h, prev, next);
+  }
+  if (trail != 0) {
+    uint32_t t = at + need;
+    W(h, t + 4) = trail;
+    set_next(h, t, next);
+    set_next(h, last, t);
+  } else if (lead != 0) {
+    set_next(h, f, next);
+  }
+  W(h, at) = need;
+}
+
+const os_error_t *heap_get(void *hpd, int64_t size, void **block)
+{
+  uint32_t need, base, end, prev = HEAD;
+
+  *block = NULL;
+  if (!valid(hpd))
+    return BAD_DESC();
+  if (size <= 0 || (uint64_t)size > UINT32_MAX - HEAP_GRANULE)
+    return FULL();
+  need = round_up((uint64_t)size + HEAP_OVERHEAD);
+
+  /* First fit, taking from the top of a larger block (s.HeapMan:633 to
+   * 693), so the block keeps its place in the list. */
+  for (uint32_t f = next_of(hpd, HEAD); f != 0; prev = f, f = next_of(hpd, f)) {
+    uint32_t fsize = W(hpd, f + 4);
+    if (fsize >= need) {
+      carve(hpd, prev, f, f + fsize - need, need);
+      *block = (char *)hpd + f + fsize - need + HEAP_OVERHEAD;
+      return NULL;
+    }
+  }
+  base = W(hpd, HPD_BASE);
+  end = W(hpd, HPD_END);
+  if ((uint64_t)base + need > end)
+    return FULL();
+  W(hpd, base) = need;
+  W(hpd, HPD_BASE) = base + need;
+  *block = (char *)hpd + base + HEAP_OVERHEAD;
+  return NULL;
+}
+
+/* The first data offset at or after from that is aligned once rel is
+ * added, and whose size bytes do not then cross a multiple of boundary. */
+static uint64_t place(uint64_t from, uint64_t size, uint64_t alignment, uint64_t boundary,
+                      uint64_t rel)
+{
+  uint64_t u = ((from + rel + alignment - 1) & ~(alignment - 1)) - rel;
+  if (boundary != 0 && (u + rel) / boundary != (u + rel + size - 1) / boundary)
+    u = ((u + rel + boundary - 1) & ~(boundary - 1)) - rel;
+  return u;
+}
+
+const os_error_t *heap_get_aligned(void *hpd, int64_t size, uint64_t alignment,
+                                   uint64_t boundary, uintptr_t skew, void **block)
+{
+  uint32_t need, base, end, prev = HEAD, last = HEAD;
+  uint64_t rel, u;
+
+  *block = NULL;
+  if (!valid(hpd))
+    return BAD_DESC();
+  if (size <= 0 || (uint64_t)size > UINT32_MAX - HEAP_GRANULE ||
+      (alignment & (alignment - 1)) != 0 || (boundary & (boundary - 1)) != 0)
+    return FULL();
+  if (alignment < HEAP_GRANULE)
+    alignment = HEAP_GRANULE;
+  /* Aligned as addresses (reason 7), or as if the heap were at skew
+   * (reason 8): a block at offset u is aligned when u + skew is
+   * (s.HeapMan:825 to 858).  Offsets of blocks are multiples of 16, so
+   * skew must be too, or no block could be. */
+  rel = (uint64_t)skew;
+  if ((rel & (HEAP_GRANULE - 1)) != 0)
+    return FULL();
+  need = round_up((uint64_t)size + HEAP_OVERHEAD);
+  if (boundary != 0 && (boundary < alignment || boundary < (uint64_t)need - HEAP_OVERHEAD))
+    return FULL();
+
+  for (uint32_t f = next_of(hpd, HEAD); f != 0; prev = f, f = next_of(hpd, f)) {
+    uint32_t fsize = W(hpd, f + 4);
+    last = f;
+    u = place(f + HEAP_OVERHEAD, (uint64_t)size, alignment, boundary, rel);
+    if (u - HEAP_OVERHEAD + need <= (uint64_t)f + fsize) {
+      carve(hpd, prev, f, (uint32_t)(u - HEAP_OVERHEAD), need);
+      *block = (char *)hpd + u;
+      return NULL;
+    }
+  }
+
+  /* From the high-water mark; the gap before the block, if any, becomes
+   * the last free block (s.HeapMan:953 to 1021). */
+  base = W(hpd, HPD_BASE);
+  end = W(hpd, HPD_END);
+  u = place(base + HEAP_OVERHEAD, (uint64_t)size, alignment, boundary, rel);
+  if (u - HEAP_OVERHEAD + need > end)
+    return FULL();
+  if (u - HEAP_OVERHEAD > base) {
+    W(hpd, base + 4) = (uint32_t)(u - HEAP_OVERHEAD - base);
+    set_next(hpd, base, 0);
+    set_next(hpd, last, base);
+  }
+  W(hpd, u - HEAP_OVERHEAD) = need;
+  W(hpd, HPD_BASE) = (uint32_t)(u - HEAP_OVERHEAD + need);
+  *block = (char *)hpd + u;
+  return NULL;
+}
+
+/* Find the used block whose data is at p: returns its offset, or 0, and
+ * the free node before it (HEAD if none) and the one before that
+ * (s.HeapMan:1603 to 1720). */
+static uint32_t find(void *h, void *p, uint32_t *before, uint32_t *before2)
+{
+  uintptr_t a = (uintptr_t)p, start = (uintptr_t)h;
+  uint32_t  o, tp = HEAD, work = HEAD, scan, stop;
+
+  if (a < start + FIRST + HEAP_OVERHEAD || a - start > UINT32_MAX)
+    return 0;
+  o = (uint32_t)(a - start) - HEAP_OVERHEAD;
+  for (uint32_t n = next_of(h, HEAD); n != 0 && n < o; n = next_of(h, n)) {
+    work = tp;
+    tp = n;
+  }
+  scan = tp == HEAD ? FIRST : tp + W(h, tp + 4);
+  stop = next_of(h, tp);
+  if (stop == 0)
+    stop = W(h, HPD_BASE);
+  while (scan < o && scan < stop) {
+    uint32_t size = W(h, scan);
+    if (size == 0 || (size & (HEAP_GRANULE - 1)) != 0)
+      return 0;
+    scan += size;
+  }
+  if (scan != o || o >= stop)
+    return 0;
+  *before = tp;
+  *before2 = work;
+  return o;
+}
+
+/* Free the used block at o, joining it to its neighbours (s.HeapMan:1724
+ * to 1868).  tp is the free node before it, work the one before tp. */
+static void release(void *h, uint32_t o, uint32_t tp, uint32_t work)
+{
+  uint32_t size = W(h, o), next = next_of(h, tp);
+
+  if (next != 0 && o + size == next) {
+    size += W(h, next + 4);
+    next = next_of(h, next);
+    set_next(h, tp, next);
+  }
+  if (tp != HEAD && tp + W(h, tp + 4) == o) {
+    W(h, tp + 4) += size;
+    if (tp + W(h, tp + 4) == W(h, HPD_BASE)) {
+      W(h, HPD_BASE) = tp;
+      set_next(h, work, 0);
+    } else {
+      set_next(h, tp, next);
+    }
+    return;
+  }
+  if (o + size == W(h, HPD_BASE)) {
+    W(h, HPD_BASE) = o;
+    return;
+  }
+  W(h, o + 4) = size;
+  set_next(h, o, next);
+  set_next(h, tp, o);
+}
+
+const os_error_t *heap_free(void *hpd, void *block)
+{
+  uint32_t o, tp, work;
+
+  if (!valid(hpd))
+    return BAD_DESC();
+  o = find(hpd, block, &tp, &work);
+  if (o == 0)
+    return NOT_BLOCK();
+  release(hpd, o, tp, work);
+  return NULL;
+}
+
+const os_error_t *heap_extend_block(void *hpd, void **block, int64_t change)
+{
+  uint32_t o, tp, work, size, after, need;
+  int64_t  c;
+  void    *moved;
+  const os_error_t *e;
+
+  if (!valid(hpd))
+    return BAD_DESC();
+  o = find(hpd, *block, &tp, &work);
+  if (o == 0)
+    return NOT_BLOCK();
+  if (change > (int64_t)UINT32_MAX || change < -(int64_t)UINT32_MAX)
+    return FULL();
+  c = (change + (int64_t)HEAP_GRANULE - 1) & ~(int64_t)(HEAP_GRANULE - 1);
+  if (c == 0)
+    return NULL;
+  size = W(hpd, o);
+
+  if (c < 0) {
+    /* Shrink: to nothing frees it; otherwise the tail is freed as a block
+     * of its own (s.HeapMan:1167 to 1209). */
+    if ((int64_t)size + c <= (int64_t)HEAP_OVERHEAD) {
+      release(hpd, o, tp, work);
+      *block = (void *)(intptr_t)-1;
+      return NULL;
+    }
+    W(hpd, o) = (uint32_t)((int64_t)size + c);
+    W(hpd, o + W(hpd, o)) = (uint32_t)-c;
+    o = find(hpd, (char *)hpd + o + W(hpd, o) + HEAP_OVERHEAD, &tp, &work);
+    release(hpd, o, tp, work);
+    return NULL;
+  }
+
+  /* Grow in place, into the high-water mark or a free block that follows
+   * (s.HeapMan:1235 to 1333). */
+  need = size + (uint32_t)c;
+  after = o + size;
+  if (after == W(hpd, HPD_BASE)) {
+    if ((uint64_t)o + need <= W(hpd, HPD_END)) {
+      W(hpd, o) = need;
+      W(hpd, HPD_BASE) = o + need;
+      return NULL;
+    }
+  } else {
+    uint32_t next = next_of(hpd, tp);
+    if (next == after && W(hpd, next + 4) >= (uint32_t)c) {
+      carve(hpd, tp, next, next, (uint32_t)c);
+      W(hpd, o) = need;
+      return NULL;
+    }
+  }
+
+  /* Otherwise move it: claim anew, copy, free the old one (s.HeapMan:175
+   * to 227).  The 32-bit manager first tries the free block before it; the
+   * result for the caller is the same, a block that has moved. */
+  e = heap_get(hpd, (int64_t)need - HEAP_OVERHEAD, &moved);
+  if (e != NULL)
+    return e;
+  memcpy(moved, *block, size - HEAP_OVERHEAD);
+  o = find(hpd, *block, &tp, &work);
+  release(hpd, o, tp, work);
+  *block = moved;
+  return NULL;
+}
+
+const os_error_t *heap_extend_heap(void *hpd, int64_t change, int64_t *applied)
+{
+  int64_t  c;
+  uint64_t end, base, newend;
+
+  *applied = 0;
+  if (!valid(hpd))
+    return BAD_DESC();
+  c = change < 0 ? -(int64_t)((uint64_t)-change & ~(uint64_t)(HEAP_GRANULE - 1))
+                 : (int64_t)((uint64_t)change & ~(uint64_t)(HEAP_GRANULE - 1));
+  end = W(hpd, HPD_END);
+  base = W(hpd, HPD_BASE);
+  if ((int64_t)end + c < (int64_t)base) {
+    W(hpd, HPD_END) = (uint32_t)base;
+    *applied = (int64_t)(end - base);
+    return fail(ErrorNumber_HeapFail_ExcessiveShrink, "ExcessiveShrink:Can't shrink heap any further");
+  }
+  newend = (uint64_t)((int64_t)end + c);
+  if (newend > UINT32_MAX || !mmu_accessible((uintptr_t)hpd + newend - 1, 1))
+    return fail(ErrorNumber_HeapFail_BadExtend, "BadExtend:Not enough memory (to extend heap)");
+  W(hpd, HPD_END) = (uint32_t)newend;
+  *applied = c;
+  return NULL;
+}
+
+const os_error_t *heap_block_size(void *hpd, void *block, uint64_t *size)
+{
+  uint32_t o, tp, work;
+
+  if (!valid(hpd))
+    return BAD_DESC();
+  o = find(hpd, block, &tp, &work);
+  if (o == 0)
+    return NOT_BLOCK();
+  *size = W(hpd, o);
+  return NULL;
+}
+
+uint64_t heap_size(const void *hpd)
+{
+  return W(hpd, HPD_END);
+}
+
+void heap_set_size(void *hpd, uint64_t size)
+{
+  if (size < W(hpd, HPD_BASE))
+    size = W(hpd, HPD_BASE);
+  W(hpd, HPD_END) = (uint32_t)size;
+}
+
+uint64_t heap_high_water(const void *hpd)
+{
+  return W(hpd, HPD_BASE);
+}
+
+/* OS_Heap (Kernel s.HeapMan:353 to 376).  Registers not named are kept. */
+/* A program's heap must be its own: its descriptor one it may write, as it
+ * sees memory, and well within the lower half, so that nothing the heap's
+ * 32-bit offsets reach from it is the kernel's (h.memmap).  The heap
+ * itself is not checked page by page, so application space is paged in
+ * only as the heap is used. */
+#define USER_HEAP_LIMIT ((1ull << 47) - (1ull << 33))
+
+const os_error_t *swi_heap(swi_t *s)
+{
+  void             *hpd = (void *)(uintptr_t)s->r[1];
+  void             *block;
+  uint64_t          a, b;
+  int64_t           applied;
+  const os_error_t *e;
+
+  if ((s->frame->spsr & 0xF) == 0) {
+    uint64_t size;
+    if (s->r[1] >= USER_HEAP_LIMIT || !memcheck(s, s->r[1], HPD_SIZE, true))
+      return s->r[0] == 0 ? fail(ErrorNumber_HeapFail_Init, "HeapFailInit:Can't initialise heap")
+                          : BAD_DESC();
+    /* Its last byte, paged in as the program would page it in: the heap
+     * checks it is there. */
+    size = s->r[0] == 0 ? s->r[3] : W(hpd, HPD_END);
+    if (size != 0 && size <= UINT32_MAX)
+      (void)memcheck(s, s->r[1] + size - 1, 1, true);
+  }
+
+  switch (s->r[0]) {
+    case 0:
+      return heap_init(hpd, s->r[3]);
+    case 1:
+      e = heap_describe(hpd, &a, &b);
+      if (e == NULL) {
+        s->r[2] = a;
+        s->r[3] = b;
+      }
+      return e;
+    case 2:
+      e = heap_get(hpd, (int64_t)s->r[3], &block);
+      s->r[2] = (uint64_t)(uintptr_t)block;
+      return e;
+    case 3:
+      return heap_free(hpd, (void *)(uintptr_t)s->r[2]);
+    case 4:
+      block = (void *)(uintptr_t)s->r[2];
+      e = heap_extend_block(hpd, &block, (int64_t)s->r[3]);
+      s->r[2] = (uint64_t)(uintptr_t)block;
+      return e;
+    case 5:
+      e = heap_extend_heap(hpd, (int64_t)s->r[3], &applied);
+      s->r[3] = (uint64_t)applied;
+      return e;
+    case 6:
+      e = heap_block_size(hpd, (void *)(uintptr_t)s->r[2], &a);
+      if (e == NULL)
+        s->r[3] = a;
+      return e;
+    case 7:
+    case 8:
+      e = heap_get_aligned(hpd, (int64_t)s->r[3], s->r[2], s->r[4],
+                           s->r[0] == 8 ? (uintptr_t)s->r[5] : (uintptr_t)hpd, &block);
+      s->r[2] = (uint64_t)(uintptr_t)block;
+      return e;
+    default:
+      return fail(ErrorNumber_HeapBadReason, "HeapBadReason:Bad reason code");
+  }
+}

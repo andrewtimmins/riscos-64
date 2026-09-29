@@ -1,0 +1,150 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# The RiscOS-64 kernel (AArch64).  See ReadMe.
+#
+#   gmake          build work/kernel.elf, and export the HAL interface
+#                  (h.halapi) to work/export for HALs to include
+#   gmake TEST_FAULT=brk|undefined|alignment|null|readonly|noexec|nonx|
+#                    baderror|svcimm|overflow|modwrite|rmaexec
+#                  a test build, in work/test-<fault>, that provokes that
+#                  fault after booting, so the exception report can be
+#                  checked (Images.BCM2837, gmake test)
+#   gmake clean
+
+include ../../Tools/mk/aarch64.mk
+
+AARCH64  := ../Lib/AArch64
+CLIB     := ../Lib/CLib
+WORK     := work
+INC      := $(WORK)/inc
+EXPORT   := $(WORK)/export
+
+C_SOURCES := start hal cpu ram pages mmu exception spinlock console log riscoslock \
+             swi oserror output clock stacks thread sched irq tick smp ipi heap area vspace module devices \
+             input osbyte cli commands supervisor process environment \
+             memcheck mutex vectors filing vfscore vfserror vfsfile osvfs elf osprocess osthread futex osclock deadline timers ticker tasktimers osdebug debugpoints terminal osdescriptor ospath pipe epoll vm osvm pagecache fork convert swiname sigqueue signal sigframe ossignal taskgroups kmessages \
+             sysvars sysvarboot gstrans substargs evaluate varcommands taskcommands \
+             testswis testthreads testmodules testprocesses testfiles testspecial testmessages testvars testrun testtasks testprogthreads testsignals testtimers testdebug testconvert
+S_SOURCES := header mmu switch secondary modcall user
+
+# A test build: its own objects and ELF, and c.testfault.
+ifneq ($(TEST_FAULT),)
+  BUILD    := $(WORK)/test-$(TEST_FAULT)
+  C_SOURCES += testfault
+  TESTFLAGS := -DKERNEL_TEST_FAULT -DKERNEL_TEST_FAULT_$(TEST_FAULT)
+else
+  BUILD    := $(WORK)
+endif
+OBJ      := $(BUILD)/o
+OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .s.o,$(S_SOURCES)) $(addsuffix .o,$(C_SOURCES)))
+
+CFLAGS   := $(PRIVILEGED_CFLAGS) $(TESTFLAGS) -I$(INC) -I$(AARCH64)/$(INC) \
+            -I$(CLIB)/$(INC)
+
+# The OS's SWIs are described once, in SWIs; Tools.swigen makes the SWI
+# table (compiled as swis.gen.o), the handlers' declarations, the test
+# modules' SWI numbers, and Doc.Reference.OS from them (Doc.Interface.ABI,
+# "The SWI definitions").
+TOOLS    := ../../Tools
+SWIGEN   := $(TOOLS)/work/bin/swigen
+GEN      := $(WORK)/gen
+REFERENCE := ../../Doc/Reference/OS
+OBJECTS  += $(OBJ)/swis.gen.o
+
+# Its own files, for ResourceFS, as UtilityModule's (Tools.mk.resources/mk):
+# Resources.Kernel.Messages, the 32-bit kernel's Messages and CmdHelp, as
+# its build merges them; and Resources.Kernel.Dictionary, the first two of
+# the dictionary the 32-bit build makes (Internat.Messages Makefile:166-
+# 173), CR and "Syntax: *", which those files' ESC 1 and ESC 2 are.
+BIN       := $(TOOLS)/work/bin
+RES_NAME  := Kernel
+RES_FILES := Messages Dictionary
+OBJECTS   += $(OBJ)/resources.s.o
+LDFLAGS  := -pie --no-dynamic-linker -T ../../Tools/mk/image.ld
+
+.PHONY: all headers libraries generated reference reference-check clean FORCE
+.SECONDARY:
+
+all: $(BUILD)/kernel.elf
+
+# The kernel's own headers, and the one it exports: the HAL interface.
+headers:
+	$(call link_headers,$(INC))
+	@mkdir -p $(EXPORT)
+	@ln -sf "$$(pwd)/h/halapi" "$(EXPORT)/halapi.h"
+
+# Each library is made by its own makefile, every time; the kernel is
+# relinked when one of them has changed.
+LIBRARIES := $(AARCH64)/$(WORK)/libaarch64.a $(CLIB)/$(WORK)/libclib.a
+
+libraries: $(LIBRARIES)
+
+$(LIBRARIES): FORCE
+	@$(MAKE) -s -C $(patsubst %/$(WORK)/,%,$(dir $@))
+
+FORCE:
+
+# c.mmu and s.mmu share a name, so assembler objects are .s.o.
+
+$(SWIGEN): FORCE
+	@$(MAKE) -s -C $(TOOLS)
+
+generated: $(GEN)/swis.c $(INC)/swihandlers.h $(INC)/testswis.h
+
+$(GEN)/swis.c $(INC)/swihandlers.h &: SWIs $(SWIGEN) | headers
+	@mkdir -p $(GEN)
+	$(SWIGEN) -t $(GEN)/swis.c -H $(INC)/swihandlers.h SWIs
+
+$(INC)/testswis.h: test/SWIs $(SWIGEN) | headers
+	$(SWIGEN) -n $@ test/SWIs
+
+$(OBJ)/swis.gen.o: $(GEN)/swis.c | generated libraries
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# The reference is kept in Doc, where it is read; reference-check says if
+# it is out of date.
+# From the top of the tree, so the reference names its source in full.
+reference: SWIs $(SWIGEN)
+	@mkdir -p $(dir $(REFERENCE))
+	cd ../.. && Tools/work/bin/swigen -r Doc/Reference/OS Sources/Kernel/SWIs
+
+reference-check: SWIs $(SWIGEN)
+	@mkdir -p $(GEN)
+	@cd ../.. && Tools/work/bin/swigen -r Sources/Kernel/$(GEN)/reference Sources/Kernel/SWIs
+	@if ! diff -q $(GEN)/reference $(REFERENCE) > /dev/null; then \
+	  echo "Doc/Reference/OS is out of date: run gmake -C Sources/Kernel reference"; exit 1; fi
+	@echo "Doc/Reference/OS: up to date with the SWI definitions"
+
+$(OBJ)/%.o: c/% | headers libraries generated
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+$(OBJ)/%.s.o: s/% | headers
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x assembler-with-cpp -c -o $@ $<
+
+# AArch64 gives the kernel its exception vectors and reports; CLib its
+# formatter and string functions, and the SWI calls the self-test makes,
+# as a module would.
+$(BUILD)/kernel.elf: $(OBJECTS) ../../Tools/mk/image.ld $(LIBRARIES)
+	$(LD) $(LDFLAGS) -o $@ $(OBJECTS) $(LIBRARIES) $(LIBGCC)
+
+include $(TOOLS)/mk/resources.mk
+
+-include $(DEPENDENCIES)
+
+clean:
+	rm -rf $(WORK)

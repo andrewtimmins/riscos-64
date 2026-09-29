@@ -1,0 +1,853 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Signals: their actions, masks and delivery (h.signal).
+ *
+ * A task's actions and the signals pending for it, and each thread's mask
+ * and its own pending signals, are kept under the task's lock (p->lock).
+ * A signal is looked at as it is sent: where nothing of the program's
+ * will run for it, it is acted on there and then, so that a task which
+ * never returns to its code still stops or ends.  One with a handler is
+ * put in a queue, and the threads that can take it are woken, so that
+ * each sees it as it next returns to EL0 (signal_deliver).
+ *
+ * The frames handlers run on, and the return from them, are c.sigframe. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "clock.h"
+#include "environment.h"
+#include "futex.h"
+#include "input.h"
+#include "ipi.h"
+#include "kmessages.h"
+#include "log.h"
+#include "memcheck.h"
+#include "osthread.h"
+#include "process.h"
+#include "sched.h"
+#include "sigframe.h"
+#include "signal.h"
+#include "stdio.h"
+#include "string.h"
+#include "tasktimers.h"
+#include "terminal.h"
+#include "thread.h"
+
+static const os_error_t *bad_signal(void)
+{
+  return kernel_error(0x474, "SigBadSignal:Not a signal: they are 1 to 64");
+}
+
+const os_error_t *signal_end_error(int sig)
+{
+  char number[16], name[SIGNAL_NAME_SIZE];
+
+  switch (sig) {
+  case 0:
+  case SIGTERM:
+  case SIGKILL:
+    return kernel_error(0x454, "TaskKilled:Stopped by *Kill");
+  case SIGINT:
+    return kernel_error(0x11, "Escape:Escape");
+  default:
+    break;
+  }
+  snprintf(number, sizeof number, "%d", sig);
+  (void)signal_name(sig, name);
+  return kernel_error(0x47E, "EndedBySignal:Ended by signal %0 (%1)", number, name);
+}
+
+void signal_task_init(process_t *p)
+{
+  memset(p->actions, 0, sizeof p->actions);
+  memset(&p->sig_queue, 0, sizeof p->sig_queue);
+  p->handled = 0;
+  p->escape_sigint = false;
+  p->start_mask = 0;
+  p->cancel_entry = 0;
+  p->term_signal = 0;
+}
+
+void signal_inherit(process_t *p, process_t *from, bool exec)
+{
+  uint64_t state;
+
+  signal_task_init(p);
+  if (from == NULL)
+    return;
+  state = spinlock_acquire(&from->lock);
+  /* What it ignores stays ignored; what it handles goes back to the
+   * default, since its handlers are not in the new program (POSIX exec). */
+  for (int sig = 1; sig <= SIGNAL_COUNT; sig++)
+    if (from->actions[sig - 1].handler == SIGNAL_IGNORE)
+      p->actions[sig - 1].handler = SIGNAL_IGNORE;
+  p->escape_sigint = from->escape_sigint;
+  if (exec)
+    p->sig_queue = from->sig_queue;       /* the same task: what waits comes too */
+  spinlock_release(&from->lock, state);
+  p->start_mask = thread_self()->sig_mask;
+}
+
+void signal_info_from_caller(signal_info_t *info, int signo, int code)
+{
+  process_t *me = process_self();
+
+  memset(info, 0, sizeof *info);
+  info->signo = signo;
+  info->code = code;
+  info->pid = me != NULL ? me->id : 0;
+}
+
+bool signal_escape_is_sigint(process_t *p)
+{
+  uint64_t state;
+  bool     yes;
+
+  if (p == NULL)
+    return false;
+  state = spinlock_acquire(&p->lock);
+  yes = p->escape_sigint || (p->handled & SIGNAL_BIT(SIGINT)) != 0;
+  spinlock_release(&p->lock, state);
+  return yes;
+}
+
+/* --- Sending ------------------------------------------------------------ */
+
+/* With p->lock held: a thread of p that does not block sig and is not
+ * already being woken for another, preferring one that waits for it. */
+static thread_t *taker(process_t *p, int sig)
+{
+  uint64_t bit = SIGNAL_BIT(sig);
+  thread_t *first = NULL;
+
+  for (thread_t *t = p->thread_list; t != NULL; t = t->task_next) {
+    if ((t->sig_mask & bit) != 0)
+      continue;
+    if ((t->sig_wait_set & bit) != 0)
+      return t;                           /* waiting for just this one */
+    if (first == NULL)
+      first = t;
+  }
+  return first;
+}
+
+/* With p->lock held: wake a thread so that it sees the signal, whether it
+ * waits for it, waits for something else, or is running on another CPU.
+ *
+ * The waits kept under the task's lock, which is held here, are ended in
+ * place; the rest keep their own locks, which this may take, since
+ * nothing holding them takes the task's. */
+static void rouse(process_t *p, thread_t *t)
+{
+  if (t == NULL)
+    return;
+  if (t->parked)
+    return;                               /* stopped: it will look when continued */
+  if (t->sig_wait_set != 0 && t->state == THREAD_BLOCKED) {
+    t->sig_wait_set = 0;                  /* in OS_Signal Wait or Suspend */
+    if (t->sig_wait_timed)
+      (void)sched_wake_sleeper(t);
+    else
+      sched_wake(t);
+    return;
+  }
+  t->sig_wait_set = 0;
+  if (t->state == THREAD_BLOCKED || t->state == THREAD_SLEEPING) {
+    thread_joins_wake(p, t);              /* in OS_Thread Join (h.osthread) */
+    futex_interrupt(NULL, t);             /* on a futex, or asleep */
+    process_wake_child_waiters();         /* waiting for a child's news */
+    terminal_now()->interrupt(terminal_now()->handle);   /* waiting for a key */
+  } else if (t != thread_self() && t->cpu >= 0)
+    ipi_send((unsigned)t->cpu);           /* running: to EL0 and signal_deliver */
+}
+
+/* With p->lock held: every thread that does not block sig is woken, for a
+ * signal that ends or stops the task. */
+static void rouse_all(process_t *p)
+{
+  for (thread_t *t = p->thread_list; t != NULL; t = t->task_next)
+    rouse(p, t);
+}
+
+/* Tell p's parent that something happened to it (SIGCHLD), and wake
+ * whatever waits for a child.  Called with no task locked. */
+void signal_child_news(process_t *p, int code, int status)
+{
+  process_t    *parent;
+  signal_info_t info;
+  bool          tell = true;
+  uint64_t      state;
+
+  if (p->parent == 0) {
+    process_wake_child_waiters();         /* the kernel waits for its own */
+    return;
+  }
+  if ((parent = process_pin(p->parent)) == NULL) {
+    process_wake_child_waiters();
+    return;
+  }
+  memset(&info, 0, sizeof info);
+  info.signo = SIGCHLD;
+  info.code = code;
+  info.pid = p->id;
+  info.status = status;
+  state = spinlock_acquire(&parent->lock);
+  if ((code == CLD_STOPPED || code == CLD_CONTINUED) &&
+      (parent->actions[SIGCHLD - 1].flags & SA_NOCLDSTOP) != 0)
+    tell = false;
+  /* A parent that ignores SIGCHLD, or asked not to have to wait, does not
+   * wait for it: it is let go as it ends (POSIX). */
+  if ((code == CLD_EXITED || code == CLD_KILLED) &&
+      (parent->actions[SIGCHLD - 1].handler == SIGNAL_IGNORE ||
+       (parent->actions[SIGCHLD - 1].flags & SA_NOCLDWAIT) != 0))
+    p->detached = true;
+  spinlock_release(&parent->lock, state);
+  if (tell)
+    (void)signal_send(parent, 0, &info);
+  process_unpin(parent);
+  process_wake_child_waiters();
+}
+
+bool signal_stop(process_t *p, int sig)
+{
+  uint64_t state = spinlock_acquire(&p->lock);
+  bool     changed = false;
+
+  if (!p->stopped && p->kill == PROCESS_KILL_NONE && !p->ended) {
+    p->stopped = true;
+    p->stop_signal = sig;
+    p->wait_stopped = true;
+    p->prompt_stopped = true;
+    signal_queue_drop(&p->sig_queue, SIGNAL_BIT(SIGCONT));
+    rouse_all(p);                         /* out of their waits, to park */
+    changed = true;
+  }
+  spinlock_release(&p->lock, state);
+  if (changed) {
+    klog("processes: %u, %s: stopped by signal %d", p->id, p->name, sig);
+    signal_child_news(p, CLD_STOPPED, PROCESS_STATUS_STOPPED(sig));
+  }
+  return changed;
+}
+
+bool signal_continue(process_t *p)
+{
+  uint64_t  state = spinlock_acquire(&p->lock);
+  bool      changed = false;
+  thread_t *woken = NULL;
+
+  if (p->stopped) {
+    p->stopped = false;
+    p->wait_continued = true;
+    p->prompt_stopped = false;
+    signal_queue_drop(&p->sig_queue, SIGNAL_STOPPING);
+    woken = p->parked;
+    p->parked = NULL;
+    changed = true;
+  }
+  while (woken != NULL) {
+    thread_t *t = woken;
+    woken = t->park_next;
+    t->park_next = NULL;
+    t->parked = false;
+    sched_wake(t);
+  }
+  spinlock_release(&p->lock, state);
+  if (changed) {
+    klog("processes: %u, %s: continued", p->id, p->name);
+    signal_child_news(p, CLD_CONTINUED, PROCESS_STATUS_CONTINUED);
+  }
+  return changed;
+}
+
+/* The task is to end, by signal sig: its threads see it as they next
+ * return to their code (process_returning).  ask: through the program's
+ * error handler, which may catch it, as *Kill does today. */
+static void end_task(process_t *p, int sig, bool ask)
+{
+  unsigned want = ask ? PROCESS_KILL_ASK : PROCESS_KILL_FORCE;
+  uint64_t state = spinlock_acquire(&p->lock);
+
+  if (p->term_signal == 0)
+    p->term_signal = (unsigned)sig;
+  if (p->kill < want)
+    p->kill = want;
+  p->stopped = false;                     /* it must run far enough to end */
+  {
+    thread_t *t = p->parked;
+    p->parked = NULL;
+    while (t != NULL) {
+      thread_t *next = t->park_next;
+      t->park_next = NULL;
+      t->parked = false;
+      sched_wake(t);
+      t = next;
+    }
+  }
+  spinlock_release(&p->lock, state);
+  process_interrupt(p, NULL);
+}
+
+const os_error_t *signal_send(process_t *p, unsigned thread, const signal_info_t *info)
+{
+  int              sig = info->signo;
+  signal_action_t  act;
+  signal_default_t def;
+  uint64_t         state;
+  bool             queued = true, ignored = false;
+  thread_t        *wake = NULL;
+
+  if (sig == 0)
+    return NULL;                          /* only asked whether the task is there */
+  if (sig < 1 || sig > SIGNAL_COUNT)
+    return bad_signal();
+
+  /* SIGKILL and SIGSTOP are never caught, blocked or ignored. */
+  if (sig == SIGKILL) {
+    end_task(p, SIGKILL, false);
+    return NULL;
+  }
+  if (sig == SIGSTOP) {
+    (void)signal_stop(p, SIGSTOP);
+    return NULL;
+  }
+  if (sig == SIGCONT)
+    (void)signal_continue(p);
+
+  state = spinlock_acquire(&p->lock);
+  if (p->ended || p->kill != PROCESS_KILL_NONE) {
+    spinlock_release(&p->lock, state);
+    return NULL;                          /* already going */
+  }
+  act = p->actions[sig - 1];
+  def = signal_default_of(sig);
+  if (act.handler == SIGNAL_IGNORE ||
+      (act.handler == SIGNAL_DEFAULT && def == SIGNAL_DEFAULT_IGNORE)) {
+    ignored = true;
+  } else if (act.handler == SIGNAL_DEFAULT) {
+    /* No handler: acted on now, unless every thread blocks it, when it
+     * waits until one does not. */
+    bool blocked = true;
+    for (thread_t *t = p->thread_list; t != NULL; t = t->task_next)
+      if ((t->sig_mask & SIGNAL_BIT(sig)) == 0) {
+        blocked = false;
+        break;
+      }
+    if (!blocked) {
+      spinlock_release(&p->lock, state);
+      switch (def) {
+      case SIGNAL_DEFAULT_STOP:
+        (void)signal_stop(p, sig);
+        return NULL;
+      case SIGNAL_DEFAULT_END:
+        /* SIGTERM and SIGINT go through the program's error handler, as
+         * *Kill and Escape do on RISC OS; the rest end it. */
+        end_task(p, sig, sig == SIGTERM || sig == SIGINT);
+        return NULL;
+      case SIGNAL_DEFAULT_CONTINUE:
+      case SIGNAL_DEFAULT_IGNORE:
+      default:
+        return NULL;
+      }
+    }
+  }
+  if (!ignored) {
+    signal_queue_t *q = &p->sig_queue;
+    if (thread != 0) {
+      q = NULL;
+      for (thread_t *t = p->thread_list; t != NULL; t = t->task_next)
+        if (t->id == thread) {
+          q = &t->sig_queue;
+          wake = t;
+          break;
+        }
+      if (q == NULL) {
+        spinlock_release(&p->lock, state);
+        return NULL;                      /* the thread has gone */
+      }
+    }
+    queued = signal_queue_add(q, info);
+    if (queued && wake == NULL)
+      wake = taker(p, sig);
+    if (queued && wake != NULL && (wake->sig_mask & SIGNAL_BIT(sig)) == 0)
+      rouse(p, wake);
+  }
+  spinlock_release(&p->lock, state);
+  if (!queued)
+    return kernel_error(0x477, "SigQueueFull:Too many signals are waiting for that task");
+  return NULL;
+}
+
+/* --- Waiting and delivery ----------------------------------------------- */
+
+/* Read without the task's lock, which some callers hold: a hint, acted on
+ * by looking again under the lock. */
+bool signal_pending_for_self(void)
+{
+  thread_t  *t = thread_self();
+  process_t *p = t != NULL ? t->process : NULL;
+  uint64_t   ready;
+
+  if (p == NULL)
+    return false;
+  ready = (__atomic_load_n(&t->sig_queue.pending, __ATOMIC_RELAXED) |
+           __atomic_load_n(&p->sig_queue.pending, __ATOMIC_RELAXED)) &
+          ~__atomic_load_n(&t->sig_mask, __ATOMIC_RELAXED);
+  return ready != 0;
+}
+
+bool signal_pending_within(process_t *p, uint64_t mask)
+{
+  thread_t *t = thread_self();
+  uint64_t  ready = __atomic_load_n(&p->sig_queue.pending, __ATOMIC_RELAXED);
+
+  if (t != NULL && t->process == p)
+    ready |= __atomic_load_n(&t->sig_queue.pending, __ATOMIC_RELAXED);
+  return (ready & mask) != 0;
+}
+
+uint64_t signal_pending(void)
+{
+  thread_t  *t = thread_self();
+  process_t *p = t->process;
+  uint64_t   state, ready;
+
+  state = spinlock_acquire(&p->lock);
+  ready = t->sig_queue.pending | p->sig_queue.pending;
+  spinlock_release(&p->lock, state);
+  return ready;
+}
+
+uint64_t signal_mask(unsigned how, uint64_t set, bool change)
+{
+  thread_t  *t = thread_self();
+  process_t *p = t->process;
+  uint64_t   state = spinlock_acquire(&p->lock), old = t->sig_mask;
+
+  if (change) {
+    switch (how) {
+    case 0: t->sig_mask |= set; break;                    /* block */
+    case 1: t->sig_mask &= ~set; break;                   /* unblock */
+    default: t->sig_mask = set; break;                    /* set */
+    }
+    t->sig_mask &= ~SIGNAL_UNBLOCKABLE;
+  }
+  spinlock_release(&p->lock, state);
+  return old;
+}
+
+const os_error_t *signal_action(process_t *p, int sig, const signal_action_t *new,
+                                signal_action_t *old)
+{
+  uint64_t state;
+
+  if (sig < 1 || sig > SIGNAL_COUNT)
+    return bad_signal();
+  if (new != NULL && (sig == SIGKILL || sig == SIGSTOP))
+    return kernel_error(0x47D, "SigUncatchable:SIGKILL and SIGSTOP cannot be caught, blocked "
+                        "or ignored");
+  if (new != NULL && new->handler > SIGNAL_IGNORE && new->restorer == 0)
+    return kernel_error(0x47A, "SigNoRestorer:A handler needs a restorer, to return through");
+  state = spinlock_acquire(&p->lock);
+  if (old != NULL)
+    *old = p->actions[sig - 1];
+  if (new != NULL) {
+    p->actions[sig - 1] = *new;
+    if (new->handler > SIGNAL_IGNORE)
+      p->handled |= SIGNAL_BIT(sig);
+    else
+      p->handled &= ~SIGNAL_BIT(sig);
+    /* One now ignored that was waiting is dropped, as POSIX says. */
+    if (new->handler == SIGNAL_IGNORE ||
+        (new->handler == SIGNAL_DEFAULT && signal_default_of(sig) == SIGNAL_DEFAULT_IGNORE)) {
+      signal_queue_drop(&p->sig_queue, SIGNAL_BIT(sig));
+      for (thread_t *t = p->thread_list; t != NULL; t = t->task_next)
+        signal_queue_drop(&t->sig_queue, SIGNAL_BIT(sig));
+    }
+  }
+  spinlock_release(&p->lock, state);
+  return NULL;
+}
+
+const os_error_t *signal_alt_stack(const signal_stack_t *new, signal_stack_t *old)
+{
+  thread_t  *t = thread_self();
+  process_t *p = t->process;
+  uint64_t   state;
+
+  if (new != NULL && (new->flags & SS_DISABLE) == 0 && new->size < MINSIGSTKSZ)
+    return kernel_error(0x478, "SigSmallStack:An alternate stack must be at least 5120 bytes");
+  state = spinlock_acquire(&p->lock);
+  if (old != NULL) {
+    *old = t->sig_stack;
+    old->flags = t->sig_stack.size == 0 ? SS_DISABLE : 0;
+    if (sigframe_on_alt_stack(t))
+      old->flags = SS_ONSTACK;
+  }
+  if (new != NULL && sigframe_on_alt_stack(t)) {
+    spinlock_release(&p->lock, state);
+    return kernel_error(0x479, "SigOnAltStack:The alternate stack is in use");
+  }
+  if (new != NULL) {
+    if ((new->flags & SS_DISABLE) != 0)
+      memset(&t->sig_stack, 0, sizeof t->sig_stack);
+    else
+      t->sig_stack = *new;
+  }
+  spinlock_release(&p->lock, state);
+  return NULL;
+}
+
+/* With p->lock held: take a signal the thread can act on now. */
+static bool take_deliverable(process_t *p, thread_t *t, signal_info_t *info)
+{
+  uint64_t want = ~t->sig_mask;
+
+  if (signal_queue_take(&t->sig_queue, want, info) ||
+      signal_queue_take(&p->sig_queue, want, info)) {
+    tasktimers_taken(p, info);            /* a timer's: its overruns */
+    return true;
+  }
+  return false;
+}
+
+const os_error_t *signal_wait(uint64_t set, int64_t timeout_ns, signal_info_t *info, int *sig)
+{
+  thread_t         *t = thread_self();
+  process_t        *p = t->process;
+  const os_error_t *why;
+  uint64_t          deadline = 0;
+
+  set &= ~SIGNAL_UNBLOCKABLE;
+  *sig = 0;
+  if (timeout_ns >= 0)
+    deadline = clock_monotonic_ns() + (uint64_t)timeout_ns;
+  t->swi_no_restart = true;               /* sigtimedwait is not restarted */
+  for (;;) {
+    uint64_t daif, state;
+
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&p->lock);
+    if (signal_queue_take(&t->sig_queue, set, info) ||
+        signal_queue_take(&p->sig_queue, set, info)) {
+      tasktimers_taken(p, info);
+      t->sig_wait_set = 0;
+      spinlock_release(&p->lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      *sig = info->signo;
+      return NULL;
+    }
+    if ((why = thread_interruption()) != NULL || signal_pending_for_self()) {
+      t->sig_wait_set = 0;
+      spinlock_release(&p->lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      return why != NULL ? why : kernel_error(0x459, "Interrupted:Interrupted");
+    }
+    if (timeout_ns >= 0 && clock_monotonic_ns() >= deadline) {
+      t->sig_wait_set = 0;
+      spinlock_release(&p->lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      return kernel_error(0x47C, "SigNoSignal:No signal came in time");
+    }
+    t->sig_wait_set = set;
+    t->state = THREAD_BLOCKED;
+    if (timeout_ns >= 0) {
+      t->sig_wait_timed = true;
+      sched_sleep_prepare(deadline);
+    }
+    spinlock_release(&p->lock, state);
+    sched_block();
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    t->sig_wait_timed = false;
+  }
+}
+
+const os_error_t *signal_suspend(uint64_t mask)
+{
+  thread_t  *t = thread_self();
+  process_t *p = t->process;
+  uint64_t   state, daif;
+
+  state = spinlock_acquire(&p->lock);
+  t->sig_saved_mask = t->sig_mask;
+  t->sig_restore_mask = true;
+  t->sig_mask = mask & ~SIGNAL_UNBLOCKABLE;
+  spinlock_release(&p->lock, state);
+  t->swi_no_restart = true;               /* sigsuspend always gives EINTR */
+
+  for (;;) {
+    const os_error_t *why;
+
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&p->lock);
+    if (((t->sig_queue.pending | p->sig_queue.pending) & ~t->sig_mask) != 0) {
+      spinlock_release(&p->lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      return kernel_error(0x459, "Interrupted:Interrupted");
+    }
+    spinlock_release(&p->lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    if ((why = thread_interruption()) != NULL) {
+      state = spinlock_acquire(&p->lock);
+      t->sig_mask = t->sig_saved_mask;    /* nothing ran: put it back here */
+      t->sig_restore_mask = false;
+      spinlock_release(&p->lock, state);
+      return why;
+    }
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&p->lock);
+    if (((t->sig_queue.pending | p->sig_queue.pending) & ~t->sig_mask) == 0) {
+      t->sig_wait_set = ~t->sig_mask;
+      t->state = THREAD_BLOCKED;
+      spinlock_release(&p->lock, state);
+      sched_block();
+    } else
+      spinlock_release(&p->lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  }
+}
+
+void signal_interrupt(process_t *p, thread_t *t)
+{
+  process_t *in = p != NULL ? p : (t != NULL ? t->process : NULL);
+  uint64_t   state;
+
+  if (in == NULL)
+    return;
+  state = spinlock_acquire(&in->lock);
+  for (thread_t *w = in->thread_list; w != NULL; w = w->task_next) {
+    if (p == NULL && w != t)
+      continue;
+    if (w->sig_wait_set != 0 && w->state == THREAD_BLOCKED) {
+      w->sig_wait_set = 0;
+      if (w->sig_wait_timed)
+        (void)sched_wake_sleeper(w);
+      else
+        sched_wake(w);
+    }
+  }
+  spinlock_release(&in->lock, state);
+}
+
+/* --- Faults ------------------------------------------------------------- */
+
+/* Which signal an exception from EL0 raises, and its si_code, as Linux
+ * gives them (ESR_EL1's EC, and a data abort's DFSC).  A fault the
+ * program has no handler for goes to the RISC OS error handler instead
+ * (h.environment). */
+int signal_of_fault(const exception_frame_t *frame, unsigned kind, int *code)
+{
+  unsigned ec = (unsigned)(frame->esr >> 26) & 0x3F;
+  unsigned fsc = (unsigned)frame->esr & 0x3F;
+
+  *code = 0;
+  if (EXC_TYPE(kind) != EXC_TYPE_SYNC) {
+    *code = SI_KERNEL;
+    return SIGBUS;                        /* an SError, or worse */
+  }
+  switch (ec) {
+  case 0x20:                              /* instruction abort from EL0 */
+  case 0x24:                              /* data abort from EL0 */
+    if ((fsc & 0x3C) == 0x04) {           /* translation: nothing mapped there */
+      *code = SEGV_MAPERR;
+      return SIGSEGV;
+    }
+    if ((fsc & 0x3C) == 0x0C || (fsc & 0x3C) == 0x08) {
+      *code = SEGV_ACCERR;                /* permission, or an access flag */
+      return SIGSEGV;
+    }
+    if (fsc == 0x21) {
+      *code = BUS_ADRALN;                 /* alignment */
+      return SIGBUS;
+    }
+    *code = BUS_OBJERR;                   /* an external abort: the memory said no */
+    return SIGBUS;
+  case 0x22:                              /* PC alignment */
+  case 0x26:                              /* SP alignment */
+    *code = BUS_ADRALN;
+    return SIGBUS;
+  case 0x28:                              /* floating point, AArch32 */
+  case 0x2C:                              /* floating point, AArch64 */
+    *code = FPE_FLTINV;
+    return SIGFPE;
+  case 0x3C:                              /* BRK: a breakpoint in the program */
+    *code = TRAP_BRKPT;
+    return SIGTRAP;
+  case 0x30:                              /* the debug exceptions */
+  case 0x31:
+  case 0x32:
+  case 0x33:
+  case 0x34:
+  case 0x35:
+    *code = TRAP_TRACE;
+    return SIGTRAP;
+  default:
+    *code = ILL_ILLOPC;                   /* an undefined instruction, and the rest */
+    return SIGILL;
+  }
+}
+
+bool signal_fault(exception_frame_t *frame, int sig, int code, uint64_t addr)
+{
+  thread_t       *t = thread_self();
+  process_t      *p = t != NULL ? t->process : NULL;
+  signal_action_t act;
+  signal_info_t   info;
+  uint64_t        state;
+
+  if (p == NULL || sig < 1 || sig > SIGNAL_COUNT)
+    return false;
+  state = spinlock_acquire(&p->lock);
+  act = p->actions[sig - 1];
+  /* Blocked or ignored, the fault is RISC OS's to report, as it always
+   * was: a program cannot be left running on the instruction that
+   * faulted. */
+  if (act.handler <= SIGNAL_IGNORE || (t->sig_mask & SIGNAL_BIT(sig)) != 0)
+    act.handler = SIGNAL_DEFAULT;
+  spinlock_release(&p->lock, state);
+  if (act.handler <= SIGNAL_IGNORE)
+    return false;
+
+  memset(&info, 0, sizeof info);
+  info.signo = sig;
+  info.code = code;
+  info.addr = addr;
+  return sigframe_build(frame, t, p, &info, &act);
+}
+
+bool signal_would_stop(process_t *p, int sig)
+{
+  uint64_t state = spinlock_acquire(&p->lock);
+  bool     would = p->actions[sig - 1].handler == SIGNAL_DEFAULT &&
+                   signal_default_of(sig) == SIGNAL_DEFAULT_STOP;
+
+  if (would) {
+    would = false;
+    for (thread_t *t = p->thread_list; t != NULL; t = t->task_next)
+      if ((t->sig_mask & SIGNAL_BIT(sig)) == 0) {
+        would = true;
+        break;
+      }
+  }
+  spinlock_release(&p->lock, state);
+  return would;
+}
+
+void signal_from_kernel(process_t *p, int sig)
+{
+  signal_info_t info;
+
+  memset(&info, 0, sizeof info);
+  info.signo = sig;
+  info.code = SI_KERNEL;
+  (void)signal_send(p, 0, &info);
+}
+
+/* Wait here while the task is stopped, off every run queue, until it is
+ * continued or it is to end. */
+static void park(process_t *p, thread_t *t)
+{
+  uint64_t daif, state;
+
+  for (;;) {
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&p->lock);
+    if (!p->stopped || p->kill != PROCESS_KILL_NONE) {
+      spinlock_release(&p->lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      return;
+    }
+    t->parked = true;
+    t->park_next = p->parked;
+    p->parked = t;
+    t->state = THREAD_BLOCKED;
+    spinlock_release(&p->lock, state);
+    sched_block();
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  }
+}
+
+void signal_park_if_stopped(void)
+{
+  thread_t  *t = thread_self();
+  process_t *p = t != NULL ? t->process : NULL;
+
+  if (p != NULL && p->stopped && p->kill == PROCESS_KILL_NONE)
+    park(p, t);
+}
+
+void signal_deliver(exception_frame_t *frame, bool from_swi)
+{
+  thread_t        *t = thread_self();
+  process_t       *p = t != NULL ? t->process : NULL;
+  signal_info_t    info;
+  signal_action_t  act;
+  uint64_t         state;
+  bool             have = false;
+
+  if (p == NULL)
+    return;
+  if (p->stopped && p->kill == PROCESS_KILL_NONE)
+    park(p, t);
+
+  state = spinlock_acquire(&p->lock);
+  if (p->kill == PROCESS_KILL_NONE && take_deliverable(p, t, &info)) {
+    act = p->actions[info.signo - 1];
+    have = true;
+  }
+  spinlock_release(&p->lock, state);
+
+  /* A SWI that gave "Interrupted" because of this is called again, with
+   * the registers it had, unless the handler asked for EINTR instead. */
+  if (from_swi && t->swi_interrupted) {
+    if (!have || (act.flags & SA_RESTART) != 0) {
+      for (unsigned i = 0; i <= 10; i++)
+        frame->x[i] = t->swi_in[i];
+      frame->elr = t->swi_elr - 4;        /* the SVC itself */
+      frame->spsr = t->swi_spsr;
+    }
+    t->swi_interrupted = false;
+  }
+  if (!have)
+    return;
+
+  if (act.handler == SIGNAL_DEFAULT || act.handler == SIGNAL_IGNORE) {
+    /* Its action changed while it waited: act on it as it is now. */
+    if (act.handler == SIGNAL_DEFAULT) {
+      switch (signal_default_of(info.signo)) {
+      case SIGNAL_DEFAULT_STOP:
+        (void)signal_stop(p, info.signo);
+        break;
+      case SIGNAL_DEFAULT_END:
+        end_task(p, info.signo, info.signo == SIGTERM || info.signo == SIGINT);
+        break;
+      default:
+        break;
+      }
+    }
+    return;
+  }
+  if (!sigframe_build(frame, t, p, &info, &act)) {
+    /* Its stack will not take the frame: the task ends, as POSIX says. */
+    klog("processes: %u, %s: no room for signal %d's frame; it ends", p->id, p->name,
+         info.signo);
+    end_task(p, info.signo, false);
+    return;
+  }
+}

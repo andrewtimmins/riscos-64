@@ -1,0 +1,489 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* A program's threads, and OS_Thread (h.osthread). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "cpu.h"
+#include "kmessages.h"
+#include "log.h"
+#include "memcheck.h"
+#include "osthread.h"
+#include "process.h"
+#include "riscoslock.h"
+#include "sched.h"
+#include "stacks.h"
+#include "stdio.h"
+#include "string.h"
+#include "swi.h"
+#include "signal.h"
+#include "swihandlers.h"
+#include "thread.h"
+
+#define USER_TOP         (1ull << 47)
+#define PROGRAM_PRIORITY 2u       /* the highest a program's thread may have */
+
+/* A thread's end, for Join: made as it is, kept until joined or, if
+ * detached, until it ends. */
+typedef struct join {
+  unsigned       thread;
+  bool           ended, detached;
+  uint64_t       value;
+  struct thread *waiter;
+  struct join   *next;
+} join_t;
+
+/* Where a new thread starts, given to it by Create. */
+typedef struct {
+  uint64_t pc, sp, x0, tls, mask;
+} start_t;
+
+extern void user_enter(uint64_t pc, uint64_t sp, uint64_t x0, uint64_t x12,
+                       uint64_t kernel_sp) __attribute__((noreturn));
+
+static const os_error_t *not_program(void)
+{
+  return kernel_error(0x460, "ThreadNotProgram:OS_Thread is for programs' threads");
+}
+
+static const os_error_t *bad_argument(void)
+{
+  return kernel_error(0x461, "ThreadBadArgs:Bad OS_Thread argument");
+}
+
+static const os_error_t *no_thread(unsigned id)
+{
+  char number[16];
+  snprintf(number, sizeof number, "%u", id);
+  return kernel_error(0x462, "NoThread:There is no thread %0 in this task", number);
+}
+
+static const os_error_t *cancelled(void)
+{
+  return kernel_error(0x465, "Cancelled:Cancelled");
+}
+
+const os_error_t *thread_interruption(void)
+{
+  thread_t  *t = thread_self();
+  process_t *p = t->process;
+
+  if (p != NULL && p->kill != PROCESS_KILL_NONE)
+    return kernel_error(0x459, "Interrupted:Interrupted");
+  if (t->cancel_pending && !t->cancel_disabled)
+    return cancelled();
+  /* A signal to act on: the wait ends, and the handler runs as the thread
+   * returns to its code; the SWI may then be called again (SA_RESTART). */
+  if (signal_pending_for_self())
+    return kernel_error(0x459, "Interrupted:Interrupted");
+  return NULL;
+}
+
+/* With p->lock held. */
+static join_t *find_join(process_t *p, unsigned id, join_t ***link)
+{
+  for (join_t **q = &p->joins; *q != NULL; q = &(*q)->next)
+    if ((*q)->thread == id) {
+      if (link != NULL)
+        *link = q;
+      return *q;
+    }
+  return NULL;
+}
+
+void thread_joins_wake(struct process *p, struct thread *t)
+{
+  for (join_t *j = p->joins; j != NULL; j = j->next)
+    if (j->waiter == t && t->state == THREAD_BLOCKED) {
+      j->waiter = NULL;
+      sched_wake(t);
+      return;
+    }
+}
+
+void thread_joins_interrupt(struct process *p, struct thread *t)
+{
+  process_t *in = p != NULL ? p : process_self();
+  uint64_t   state;
+
+  if (in == NULL)
+    return;
+  state = spinlock_acquire(&in->lock);
+  for (join_t *j = in->joins; j != NULL; j = j->next)
+    if (j->waiter != NULL && (p != NULL || j->waiter == t) &&
+        j->waiter->state == THREAD_BLOCKED) {
+      thread_t *w = j->waiter;
+      j->waiter = NULL;
+      sched_wake(w);
+    }
+  spinlock_release(&in->lock, state);
+}
+
+void thread_joins_free(struct process *p)
+{
+  while (p->joins != NULL) {
+    join_t *j = p->joins;
+    p->joins = j->next;
+    system_heap_free(j);
+  }
+}
+
+/* A new thread, at EL1 still: into the program, with its TLS pointer. */
+static void program_thread(void *arg)
+{
+  start_t   start = *(start_t *)arg;
+  thread_t *t = thread_self();
+
+  system_heap_free(arg);
+  t->sig_mask = start.mask & ~SIGNAL_UNBLOCKABLE;
+  t->tpidr_el0 = start.tls;
+  __asm__ volatile("msr tpidr_el0, %0" : : "r"(start.tls) : "memory");
+  user_enter(start.pc, start.sp, start.x0, 0, stack_top(t->stack_slot));
+}
+
+/* 0: R1 entry, R2 its X0, R3 its stack's top, R4 its TLS pointer, R5 flags
+ * (bit 0 detached), R6 priority (-1 the caller's), R7 the CPU it runs on
+ * (-1 any) -> R0 its id. */
+static const os_error_t *create(swi_t *s, process_t *p)
+{
+  int32_t   priority = (int32_t)s->r[6], affinity = (int32_t)s->r[7];
+  start_t  *start;
+  join_t   *j = NULL;
+  thread_t *t;
+  uint64_t  state;
+
+  if ((s->r[1] & 3) != 0 || s->r[1] == 0 || s->r[1] >= USER_TOP || (s->r[3] & 15) != 0 ||
+      s->r[3] == 0 || s->r[3] > USER_TOP || priority > (int32_t)PROGRAM_PRIORITY ||
+      affinity >= CPU_MAX || affinity < -1 || (affinity >= 0 && !cpu_block((unsigned)affinity)->online))
+    return bad_argument();
+  if (p->kill != PROCESS_KILL_NONE)
+    return thread_interruption();
+  if (priority < 0)
+    priority = (int32_t)thread_self()->priority;
+  if ((start = system_heap_claim(sizeof *start)) == NULL ||
+      (!(s->r[5] & 1) && (j = system_heap_claim(sizeof *j)) == NULL)) {
+    system_heap_free(start);
+    return kernel_error(0x466, "NoThreads:Not enough memory for another thread");
+  }
+  start->pc = s->r[1];
+  start->x0 = s->r[2];
+  start->sp = s->r[3];
+  start->tls = s->r[4];
+  start->mask = (s->r[5] & 2) != 0 ? s->r[8] : thread_self()->sig_mask;
+  state = spinlock_acquire(&p->lock);
+  p->threads++;
+  spinlock_release(&p->lock, state);
+  t = thread_build_in(p, p->name, program_thread, start, (unsigned)priority,
+                      affinity < 0 ? THREAD_ANY_CPU : affinity);
+  if (t == NULL) {
+    state = spinlock_acquire(&p->lock);
+    p->threads--;
+    spinlock_release(&p->lock, state);
+    system_heap_free(start);
+    system_heap_free(j);
+    return kernel_error(0x466, "NoThreads:Not enough memory for another thread");
+  }
+  if (j != NULL) {
+    memset(j, 0, sizeof *j);
+    j->thread = t->id;
+    state = spinlock_acquire(&p->lock);
+    j->next = p->joins;
+    p->joins = j;
+    spinlock_release(&p->lock, state);
+  }
+  s->r[0] = t->id;
+  sched_enqueue(t);
+  return NULL;
+}
+
+/* 1: R1 the value to give Join.  Does not return. */
+void osthread_end_value(uint64_t value)
+{
+  process_t *p = process_self();
+  thread_t *self = thread_self(), *w = NULL;
+  join_t   *j, **link = NULL;
+  uint64_t  state = spinlock_acquire(&p->lock);
+
+  j = find_join(p, self->id, &link);
+  if (j != NULL && j->detached) {
+    *link = j->next;
+  } else if (j != NULL) {
+    j->ended = true;
+    j->value = value;
+    w = j->waiter;
+    j->waiter = NULL;
+    j = NULL;
+  }
+  if (w != NULL)
+    sched_wake(w);
+  spinlock_release(&p->lock, state);
+  system_heap_free(j);
+  (void)riscos_lock_drop();
+  thread_exit();
+}
+
+static __attribute__((noreturn)) void thread_end(swi_t *s, process_t *p)
+{
+  (void)p;
+  osthread_end_value(s->r[1]);
+}
+
+/* Cancelled, and the thread asked to take it wherever it is. */
+void osthread_cancel_now(exception_frame_t *frame)
+{
+  process_t *p = process_self();
+  thread_t  *t = thread_self();
+  uint64_t   entry, state = spinlock_acquire(&p->lock);
+
+  entry = p->cancel_entry;
+  spinlock_release(&p->lock, state);
+  t->cancel_pending = false;
+  if (entry == 0)
+    osthread_end_value((uint64_t)-1);     /* PTHREAD_CANCELED */
+  /* Into the task's cancellation entry, on the thread's own stack, with
+   * where it was: the C library runs the cleanup handlers and ends it. */
+  frame->x[0] = frame->elr;
+  frame->elr = entry;
+  frame->spsr = 0;                        /* EL0t, interrupts on */
+}
+
+/* 2: R1 the thread -> R0 the value it ended with. */
+static const os_error_t *join(swi_t *s, process_t *p)
+{
+  unsigned          id = (unsigned)s->r[1];
+  thread_t         *self = thread_self();
+  const os_error_t *why;
+
+  if (id == self->id)
+    return kernel_error(0x464, "JoinSelf:A thread cannot wait for itself to end");
+  for (;;) {
+    uint64_t daif, state;
+    join_t  *j, **link;
+
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&p->lock);
+    j = find_join(p, id, &link);
+    if (j == NULL || j->detached || (j->waiter != NULL && j->waiter != self)) {
+      spinlock_release(&p->lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      return j == NULL ? no_thread(id)
+                       : kernel_error(0x463, "NotJoinable:That thread cannot be waited for");
+    }
+    if (j->ended) {
+      s->r[0] = j->value;
+      *link = j->next;
+      spinlock_release(&p->lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      system_heap_free(j);
+      return NULL;
+    }
+    if ((why = thread_interruption()) != NULL) {
+      j->waiter = NULL;
+      spinlock_release(&p->lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      return why;
+    }
+    j->waiter = self;
+    self->state = THREAD_BLOCKED;
+    spinlock_release(&p->lock, state);
+    sched_block();
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  }
+}
+
+/* 3: R1 the thread: let it go when it ends. */
+static const os_error_t *detach(swi_t *s, process_t *p)
+{
+  unsigned id = (unsigned)s->r[1];
+  join_t  *j, **link;
+  uint64_t state = spinlock_acquire(&p->lock);
+
+  j = find_join(p, id, &link);
+  if (j != NULL && j->ended) {
+    *link = j->next;
+    spinlock_release(&p->lock, state);
+    system_heap_free(j);
+    return NULL;
+  }
+  if (j != NULL)
+    j->detached = true;
+  spinlock_release(&p->lock, state);
+  return j != NULL ? NULL : no_thread(id);
+}
+
+/* Marked, and woken from any wait, with the table of threads locked so
+ * that it cannot go meanwhile. */
+static void mark_cancelled(thread_t *t, void *arg)
+{
+  (void)arg;
+  t->cancel_pending = true;
+  if (t != thread_self())
+    process_interrupt(NULL, t);
+}
+
+/* Scheduling, set on a thread of the task's (thread_with_id): its policy
+ * and level, and its CPU. */
+typedef struct {
+  int32_t  policy, priority, affinity;
+} scheduling_t;
+
+/* A policy's priority as the scheduler's level (h.thread). */
+static bool level_of(int32_t policy, int32_t priority, unsigned *level)
+{
+  if (policy == (int32_t)THREAD_POLICY_OTHER && priority >= 0 &&
+      priority <= (int32_t)PROGRAM_PRIORITY) {
+    *level = (unsigned)priority;
+    return true;
+  }
+  if ((policy == (int32_t)THREAD_POLICY_FIFO || policy == (int32_t)THREAD_POLICY_RR) &&
+      priority >= 1 && priority <= 32) {
+    *level = THREAD_REALTIME_FIRST - 1 + (unsigned)priority;
+    return true;
+  }
+  return false;
+}
+
+static void set_scheduling(thread_t *t, void *arg)
+{
+  scheduling_t *sc = arg;
+  unsigned      level;
+
+  if (sc->priority >= 0 && level_of(sc->policy, sc->priority, &level)) {
+    t->policy = (unsigned)sc->policy;
+    t->base_priority = level;
+    sched_set_priority(t, level > t->inherited ? level : t->inherited);
+  }
+  if (sc->affinity >= -1 && sc->affinity < CPU_MAX)
+    t->affinity = sc->affinity < 0 ? THREAD_ANY_CPU : sc->affinity;
+}
+
+typedef struct {
+  unsigned policy, priority, level;
+  int      affinity, cpu;
+  char     name[24];
+} reading_t;
+
+static void read_thread(thread_t *t, void *arg)
+{
+  reading_t *r = arg;
+  r->policy = t->policy;
+  r->level = t->priority;
+  r->priority = t->policy == THREAD_POLICY_OTHER ? t->base_priority
+                                                 : t->base_priority - (THREAD_REALTIME_FIRST - 1);
+  r->affinity = t->affinity;
+  r->cpu = t->cpu;
+  memcpy(r->name, t->name, sizeof r->name);
+}
+
+static void set_name(thread_t *t, void *arg)
+{
+  const char *name = arg;
+  size_t      n = 0;
+
+  while (n < sizeof t->name - 1 && (unsigned char)name[n] >= ' ') {
+    t->name[n] = name[n];
+    n++;
+  }
+  t->name[n] = 0;
+}
+
+const os_error_t *swi_thread(swi_t *s)
+{
+  process_t *p = process_self();
+  thread_t  *self = thread_self();
+  unsigned   id;
+
+  if (p == NULL)
+    return not_program();
+  id = s->r[1] != 0 ? (unsigned)s->r[1] : self->id;       /* 0: the caller */
+  switch ((uint32_t)s->r[0]) {
+  case 0:  return create(s, p);                             /* Create */
+  case 1:  thread_end(s, p);                                /* Exit */
+  case 2:  return join(s, p);                               /* Join */
+  case 3:  return detach(s, p);                             /* Detach */
+  case 4:                                                   /* Self */
+    s->r[0] = self->id;
+    return NULL;
+  case 5:                                                   /* Yield */
+    thread_yield();
+    return NULL;
+  case 6:                                                   /* Cancel */
+    return thread_with_id(id, p, mark_cancelled, NULL) ? NULL : no_thread(id);
+  case 7: {                                                 /* SetCancelState */
+    unsigned was = (self->cancel_disabled ? 1u : 0u) | (self->cancel_async ? 2u : 0u);
+    self->cancel_disabled = (s->r[1] & 1) != 0;
+    self->cancel_async = (s->r[1] & 2) != 0;
+    s->r[0] = was;
+    return NULL;
+  }
+  case 8:                                                   /* TestCancel */
+    return self->cancel_pending && !self->cancel_disabled ? cancelled() : NULL;
+  case 9: {                                                 /* SetScheduling */
+    scheduling_t sc = { (int32_t)s->r[2], (int32_t)s->r[3], (int32_t)s->r[4] };
+    unsigned     level;
+    if (sc.priority >= 0 && !level_of(sc.policy, sc.priority, &level))
+      return kernel_error(0x467, "ThreadPolicy:Not a policy and priority OS_Thread knows: 0 "
+                          "with 0 to 2, or 1 or 2 with 1 to 32");
+    if (sc.affinity >= CPU_MAX || sc.affinity < -2 ||
+        (sc.affinity >= 0 && !cpu_block((unsigned)sc.affinity)->online))
+      return bad_argument();
+    if (!thread_with_id(id, p, set_scheduling, &sc))
+      return no_thread(id);
+    if (id == self->id && sc.affinity >= 0 && (int)cpu_self()->number != sc.affinity)
+      thread_yield();                                       /* to its CPU */
+    return NULL;
+  }
+  case 10: {                                                /* ReadScheduling */
+    reading_t r;
+    if (!thread_with_id(id, p, read_thread, &r))
+      return no_thread(id);
+    s->r[2] = r.policy;
+    s->r[3] = r.priority;
+    s->r[4] = (uint64_t)(int64_t)r.affinity;
+    s->r[5] = (uint64_t)(int64_t)r.cpu;
+    s->r[6] = r.level;
+    return NULL;
+  }
+  case 11: {                                                /* SetName */
+    char name[24];
+    size_t n = 0;
+    const char *from = (const char *)(uintptr_t)s->r[2];
+    if (s->r[2] == 0 || s->r[2] >= USER_TOP - sizeof name || !memcheck(s, s->r[2], 1, false))
+      return bad_argument();
+    while (n < sizeof name - 1 && (unsigned char)from[n] >= ' ')
+      n++;
+    memcpy(name, from, n);
+    name[n] = 0;
+    return thread_with_id(id, p, set_name, name) ? NULL : no_thread(id);
+  }
+  case 12: {                                                /* SetCancelEntry */
+    uint64_t state;
+    if (s->r[1] != 0 && (s->r[1] >= USER_TOP || (s->r[1] & 3) != 0))
+      return bad_argument();
+    state = spinlock_acquire(&p->lock);
+    s->r[0] = p->cancel_entry;
+    p->cancel_entry = s->r[1];
+    spinlock_release(&p->lock, state);
+    return NULL;
+  }
+  default:
+    return kernel_error(0x461, "ThreadBadArgs:Bad OS_Thread argument");
+  }
+}

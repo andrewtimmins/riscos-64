@@ -1,0 +1,774 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The kernel's page tables (h.mmu). */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "barrier.h"
+#include "cache.h"
+#include "cpu.h"
+#include "cpuid.h"
+#include "log.h"
+#include "memmap.h"
+#include "mmu.h"
+#include "pages.h"
+#include "pagetable.h"
+#include "ram.h"
+#include "spinlock.h"
+#include "stdio.h"
+#include "string.h"
+
+/* The attributes of each kind of mapping. */
+#define ATTR_RAM     (PT_ATTR(MAIR_NORMAL) | PT_SH_INNER | PT_AF | PT_AP_EL1_RW | PT_PXN | PT_UXN)
+#define ATTR_CODE    (PT_ATTR(MAIR_NORMAL) | PT_SH_INNER | PT_AF | PT_AP_EL1_RO | PT_UXN)
+#define ATTR_RODATA  (PT_ATTR(MAIR_NORMAL) | PT_SH_INNER | PT_AF | PT_AP_EL1_RO | PT_PXN | PT_UXN)
+#define ATTR_DEVICE  (PT_ATTR(MAIR_DEVICE_nGnRnE) | PT_AF | PT_AP_EL1_RW | PT_PXN | PT_UXN)
+#define ATTR_POSTED  (PT_ATTR(MAIR_DEVICE_nGnRE) | PT_AF | PT_AP_EL1_RW | PT_PXN | PT_UXN)
+#define ATTR_SHARED_CODE   (PT_ATTR(MAIR_NORMAL) | PT_SH_INNER | PT_AF | PT_AP_ALL_RO)
+#define ATTR_SHARED_RODATA (PT_ATTR(MAIR_NORMAL) | PT_SH_INNER | PT_AF | PT_AP_ALL_RO | \
+                            PT_PXN | PT_UXN)
+#define ATTR_SHARED_DATA   (PT_ATTR(MAIR_NORMAL) | PT_SH_INNER | PT_AF | PT_AP_ALL_RW | \
+                            PT_PXN | PT_UXN)
+
+/* A process's own pages: not global (tagged with its ASID), never
+ * executable at EL1, and marked as the space's, so they go with it. */
+#define PT_OWNED           (1ull << 55)          /* a bit left for software */
+/* Another: the page is writable as far as the task is concerned, and is
+ * held read-only only because a Fork gave it to two address spaces at
+ * once.  A write takes a copy (process_cow).  Without this a page that
+ * is read-only because that is its protection, a program's code among
+ * them, would be mistaken for one to copy and quietly made writable. */
+#define PT_COW             (1ull << 56)
+#define ATTR_USER          (PT_ATTR(MAIR_NORMAL) | PT_SH_INNER | PT_AF | PT_NG | PT_PXN | \
+                            PT_OWNED)
+#define ATTR_USER_CODE     (ATTR_USER | PT_AP_ALL_RO)
+#define ATTR_USER_RODATA   (ATTR_USER | PT_AP_ALL_RO | PT_UXN)
+#define ATTR_USER_DATA     (ATTR_USER | PT_AP_ALL_RW | PT_UXN)
+
+#define ASIDS              65536u                /* TCR_EL1.AS: 16 bits */
+
+/* The identity map ends at 4 GB: past the end of RAM it is device memory,
+ * for the HAL's devices until HAL_Init maps them. */
+#define IDENTITY_END 0x100000000ull
+
+#define MAX_IDENTITY_TABLES 16
+
+static uint64_t ttbr1, ttbr0, tcr;
+static uint64_t shared;                 /* TTBR0 once the identity map is left */
+static uint64_t identity_tables[MAX_IDENTITY_TABLES];
+static unsigned nidentity;
+static unsigned tables_used;
+static uint64_t image_pa, image_delta;
+static uint64_t linear_offset;          /* 0 until the MMU is on */
+static uint64_t io_next = IO_BASE;
+static spinlock_t map_lock = SPINLOCK_INIT;   /* the kernel's tables */
+static uint8_t    asid_used[ASIDS / 8] = { 1 };   /* 0: the shared space alone */
+static int      mmu_on;
+
+void *phys_to_virt(uint64_t pa)
+{
+  return (void *)(uintptr_t)(pa + linear_offset);
+}
+
+static void stop(void) __attribute__((noreturn));
+static void stop(void)
+{
+  klog("memory: stopping CPU %u", cpu_self()->number);
+  cpu_halt();
+}
+
+static uint64_t new_table(int identity)
+{
+  uint64_t  pa = pages_alloc(1);
+  uint64_t *t;
+
+  if (pa == 0) {
+    klog("memory: no page for a translation table");
+    stop();
+  }
+  t = phys_to_virt(pa);
+  for (unsigned i = 0; i < PT_ENTRIES; i++)
+    t[i] = 0;
+  tables_used++;
+  if (identity) {
+    if (nidentity == MAX_IDENTITY_TABLES) {
+      klog("memory: the identity map needs more than %u tables", MAX_IDENTITY_TABLES);
+      stop();
+    }
+    identity_tables[nidentity++] = pa;
+  }
+  return pa;
+}
+
+static const char *describe(uint64_t attrs)
+{
+  if (attrs == ATTR_RAM)    return "read-write, never executable, cached";
+  if (attrs == ATTR_CODE)   return "read-only, executable, cached";
+  if (attrs == ATTR_RODATA) return "read-only, never executable, cached";
+  if (attrs == ATTR_DEVICE) return "read-write, never executable, device";
+  if (attrs == ATTR_POSTED) return "read-write, never executable, device (posted writes)";
+  if (attrs == ATTR_SHARED_CODE)   return "read-only, executable, cached, EL0 and EL1";
+  if (attrs == ATTR_SHARED_RODATA) return "read-only, never executable, cached, EL0 and EL1";
+  if (attrs == ATTR_SHARED_DATA)   return "read-write, never executable, cached, EL0 and EL1";
+  return "other attributes";
+}
+
+/* Map [va, va + size) to pa: 2 MB blocks where both addresses and the
+ * remaining size allow, 4 KB pages elsewhere.  Logs the mapping. */
+static void map(const char *what, uint64_t root, uint64_t va, uint64_t pa, uint64_t size,
+                uint64_t attrs, int identity)
+{
+  uint64_t start_va = va, start_pa = pa, left = size;
+  unsigned blocks = 0, pages = 0;
+  uint64_t state = spinlock_acquire(&map_lock);
+
+  while (left > 0) {
+    int       block = ((va | pa) & (PT_BLOCK_2MB - 1)) == 0 && left >= PT_BLOCK_2MB;
+    unsigned  last = block ? 2 : 3;
+    uint64_t *table = phys_to_virt(root);
+    uint64_t  step = block ? PT_BLOCK_2MB : PT_PAGE_SIZE;
+
+    for (unsigned level = 0; level < last; level++) {
+      uint64_t *e = &table[PT_INDEX(va, level)];
+      if (!(*e & PT_VALID))
+        *e = new_table(identity) | PT_TABLE;
+      else if ((*e & 3) != PT_TABLE) {
+        klog("memory: mapping %s, &%lX is inside an existing block", what, (unsigned long)va);
+        stop();
+      }
+      table = phys_to_virt(PT_ADDRESS(*e));
+    }
+    if (table[PT_INDEX(va, last)] & PT_VALID) {
+      klog("memory: mapping %s, &%lX is already mapped", what, (unsigned long)va);
+      stop();
+    }
+    table[PT_INDEX(va, last)] = pa | attrs | (block ? PT_BLOCK : PT_PAGE);
+    if (block)
+      blocks++;
+    else
+      pages++;
+    va += step;
+    pa += step;
+    left -= step;
+  }
+  barrier_dsb();
+  spinlock_release(&map_lock, state);
+  klog("memory: &%016lX to &%016lX from &%09lX, %s: %s (%u %s of 2 MB, %u %s)",
+       (unsigned long)start_va, (unsigned long)(start_va + size), (unsigned long)start_pa,
+       describe(attrs), what, blocks, blocks == 1 ? "block" : "blocks", pages,
+       pages == 1 ? "page" : "pages");
+}
+
+static uint64_t round_up(uint64_t v, uint64_t to)
+{
+  return (v + to - 1) & ~(to - 1);
+}
+
+static void map_component(const mmu_component_t *c)
+{
+  static const char *const parts[3] = { "code", "read-only data", "writable data" };
+  uint64_t from[3] = { c->code, c->rodata, c->rw };
+  uint64_t to[3] = { c->rodata, c->rw, round_up(c->end, PAGE_SIZE) };
+  uint64_t attrs[3] = { ATTR_CODE, ATTR_RODATA, ATTR_RAM };
+  char     what[48];
+
+  for (unsigned i = 0; i < 3; i++) {
+    snprintf(what, sizeof what, "the %s's %s", c->name, parts[i]);
+    if (to[i] > from[i])
+      map(what, ttbr1, from[i] + image_delta, from[i], to[i] - from[i], attrs[i], 0);
+  }
+}
+
+void mmu_build(const mmu_component_t *hal, const mmu_component_t *kernel)
+{
+  uint64_t mmfr0 = cpuid_mmfr0(), ram_top = 0, start, end;
+  unsigned parange = (unsigned)mmfr0 & 0xF;
+  int      asid16 = ((mmfr0 >> 4) & 0xF) == 2;
+
+  image_pa = hal->code;
+  image_delta = IMAGE_BASE - image_pa;
+  ttbr1 = new_table(0);
+  ttbr0 = new_table(1);
+  shared = new_table(0);
+  /* The shared space's tables down to level 2, made now, so every process's
+   * table can point to the same ones (mmu_space_create). */
+  {
+    uint64_t *l0 = phys_to_virt(shared), *l1;
+    l0[0] = new_table(0) | PT_TABLE;
+    l1 = phys_to_virt(PT_ADDRESS(l0[0]));
+    for (uint64_t va = SHARED_BASE; va < SHARED_END; va += 1ull << 30)
+      l1[PT_INDEX(va, 1)] = new_table(0) | PT_TABLE;
+  }
+  klog("memory: the kernel's half (TTBR1_EL1) from &%lX, the identity map (TTBR0_EL1) "
+       "from &%lX, the shared space (TTBR0_EL1 once the identity map is left) from &%lX",
+       (unsigned long)ttbr1, (unsigned long)ttbr0, (unsigned long)shared);
+
+  for (unsigned i = 0; i < ram_count(); i++) {
+    ram_block(i, &start, &end);
+    start = round_up(start, PAGE_SIZE);
+    end &= ~(uint64_t)(PAGE_SIZE - 1);
+    if (end > ram_top)
+      ram_top = end;
+    if (end > start)
+      map("the linear map of RAM", ttbr1, LINEAR_BASE + start, start, end - start, ATTR_RAM, 0);
+  }
+
+  map_component(hal);
+  map_component(kernel);
+
+  map("the identity map of the image, for turning the MMU on", ttbr0, image_pa, image_pa,
+      round_up(kernel->end, PAGE_SIZE) - image_pa, ATTR_CODE, 1);
+  map("the identity map above RAM, for the HAL's devices until HAL_Init", ttbr0,
+      round_up(ram_top, PT_BLOCK_2MB), round_up(ram_top, PT_BLOCK_2MB),
+      IDENTITY_END - round_up(ram_top, PT_BLOCK_2MB), ATTR_DEVICE, 1);
+
+  tcr = TCR_T0SZ(16) | TCR_IRGN0_WB | TCR_ORGN0_WB | TCR_SH0_INNER | TCR_TG0_4K |
+        TCR_T1SZ(16) | TCR_IRGN1_WB | TCR_ORGN1_WB | TCR_SH1_INNER | TCR_TG1_4K |
+        TCR_IPS(parange) | (asid16 ? TCR_AS16 : 0);
+  klog("memory: TCR_EL1 &%lX: 48-bit addresses in both halves, 4 KB granule, tables "
+       "cached write-back and inner shareable, %u-bit ASIDs", (unsigned long)tcr,
+       asid16 ? 16 : 8);
+  klog("memory: MAIR_EL1 &%lX: 0 device, 1 normal cached, 2 normal uncached, 3 device "
+       "with posted writes", (unsigned long)MAIR_VALUE);
+  klog("memory: %u translation tables, %u of them for the identity map; %lu pages free",
+       tables_used, nidentity, (unsigned long)pages_free_count());
+}
+
+extern void mmu_switch(uint64_t ttbr0_pa, uint64_t ttbr1_pa, uint64_t tcr_value,
+                       uint64_t mair, uint64_t entry, uint64_t sp, uint64_t arg)
+    __attribute__((noreturn));
+
+void mmu_start(void (*continuation)(uint64_t delta), uint64_t stack)
+{
+  uint64_t entry = (uint64_t)(uintptr_t)continuation + image_delta;
+
+  klog("memory: turning on the MMU and caches (SCTLR_EL1 M, C, I, SA, WXN); the kernel "
+       "continues at &%lX with its stack at &%lX", (unsigned long)entry, (unsigned long)stack);
+  /* Nothing written with the caches off may be shadowed by stale lines. */
+  cache_invalidate(image_pa, pages_high_water());
+  mmu_switch(ttbr0, ttbr1, tcr, MAIR_VALUE, entry, stack, image_delta);
+}
+
+void mmu_boot_block(mmu_boot_t *b)
+{
+  b->ttbr0 = ttbr0;
+  b->ttbr1 = ttbr1;
+  b->tcr = tcr & ~TCR_EPD0;          /* it needs the identity map to turn on */
+  b->mair = MAIR_VALUE;
+}
+
+uint64_t mmu_image_physical(uintptr_t va)
+{
+  return va - image_delta;
+}
+
+void mmu_map_data(const char *what, uint64_t va, uint64_t pa, uint64_t size)
+{
+  map(what, ttbr1, va, pa, size, ATTR_RAM, 0);
+}
+
+/* --- Processes' address spaces ------------------------------------------ */
+
+static int asid_take(void)
+{
+  for (unsigned i = 1; i < ASIDS; i++)
+    if (!(asid_used[i / 8] & (1u << (i % 8)))) {
+      asid_used[i / 8] |= (uint8_t)(1u << (i % 8));
+      return (int)i;
+    }
+  return -1;
+}
+
+int mmu_space_create(mmu_space_t *s)
+{
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *shared_l1 = phys_to_virt(PT_ADDRESS(((uint64_t *)phys_to_virt(shared))[0]));
+  uint64_t  root = pages_alloc(1), l1 = pages_alloc(1);
+  int       asid = asid_take();
+  uint64_t *r, *t;
+
+  if (root == 0 || l1 == 0 || asid < 0) {
+    if (root != 0)
+      pages_free(root, 1);
+    if (l1 != 0)
+      pages_free(l1, 1);
+    if (asid >= 0)
+      asid_used[asid / 8] &= (uint8_t)~(1u << (asid % 8));
+    spinlock_release(&map_lock, state);
+    return -1;
+  }
+  r = phys_to_virt(root);
+  t = phys_to_virt(l1);
+  memset(r, 0, PAGE_SIZE);
+  memset(t, 0, PAGE_SIZE);
+  r[0] = l1 | PT_TABLE;
+  for (uint64_t va = SHARED_BASE; va < SHARED_END; va += 1ull << 30)
+    t[PT_INDEX(va, 1)] = shared_l1[PT_INDEX(va, 1)];
+  s->root = root;
+  s->asid = (unsigned)asid;
+  spinlock_release(&map_lock, state);
+  return 0;
+}
+
+/* Free a table of a process's and all below it that is the process's own:
+ * never the shared space's tables, to which its level 1 points. */
+static void free_tree(uint64_t table, unsigned level, uint64_t base)
+{
+  uint64_t *t = phys_to_virt(table);
+
+  for (unsigned i = 0; i < PT_ENTRIES; i++) {
+    uint64_t e = t[i];
+    uint64_t va = base + ((uint64_t)i << (39 - 9 * level));
+    if (!(e & PT_VALID))
+      continue;
+    if (level == 1 && va >= SHARED_BASE && va < SHARED_END)
+      continue;                               /* the shared space's */
+    if (level < 3 && (e & 3) == PT_TABLE)
+      free_tree(PT_ADDRESS(e), level + 1, va);
+    else if (e & PT_OWNED)
+      pages_free(PT_ADDRESS(e), 1);
+  }
+  pages_free(table, 1);
+}
+
+void mmu_space_destroy(mmu_space_t *s)
+{
+  uint64_t state = spinlock_acquire(&map_lock);
+
+  free_tree(s->root, 0, 0);
+  __asm__ volatile("dsb ishst\n\ttlbi aside1is, %0\n\tdsb ish\n\tisb"
+                   : : "r"((uint64_t)s->asid << 48) : "memory");
+  asid_used[s->asid / 8] &= (uint8_t)~(1u << (s->asid % 8));
+  s->root = 0;
+  spinlock_release(&map_lock, state);
+}
+
+int mmu_space_map(mmu_space_t *s, uint64_t va, uint64_t pa, mmu_user_t kind)
+{
+  static const uint64_t attrs[] = { ATTR_USER_CODE, ATTR_USER_RODATA, ATTR_USER_DATA };
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *table = phys_to_virt(s->root);
+  int       result = 0;
+
+  for (unsigned level = 0; level < 3; level++) {
+    uint64_t *e = &table[PT_INDEX(va, level)];
+    if (!(*e & PT_VALID)) {
+      uint64_t t = pages_alloc(1);
+      if (t == 0) {
+        spinlock_release(&map_lock, state);
+        return -1;
+      }
+      memset(phys_to_virt(t), 0, PAGE_SIZE);
+      *e = t | PT_TABLE;
+    }
+    table = phys_to_virt(PT_ADDRESS(*e));
+  }
+  if (table[PT_INDEX(va, 3)] & PT_VALID)
+    result = 1;
+  else
+    table[PT_INDEX(va, 3)] = pa | attrs[kind] | PT_PAGE;
+  __asm__ volatile("dsb ishst" : : : "memory");
+  spinlock_release(&map_lock, state);
+  return result;
+}
+
+/* The leaf entry for va in s, or NULL if nothing is mapped there.  The
+ * caller holds map_lock. */
+static uint64_t *leaf_locked(const mmu_space_t *s, uint64_t va)
+{
+  uint64_t *table = phys_to_virt(s->root);
+
+  for (unsigned level = 0; level < 3; level++) {
+    uint64_t e = table[PT_INDEX(va, level)];
+    if ((e & 3) != PT_TABLE)
+      return NULL;
+    table = phys_to_virt(PT_ADDRESS(e));
+  }
+  return (table[PT_INDEX(va, 3)] & PT_VALID) ? &table[PT_INDEX(va, 3)] : NULL;
+}
+
+void mmu_space_unmap(mmu_space_t *s, uint64_t va, uint64_t size)
+{
+  uint64_t state = spinlock_acquire(&map_lock);
+
+  for (uint64_t a = va; a < va + size; a += PAGE_SIZE) {
+    uint64_t *e = leaf_locked(s, a);
+    if (e == NULL)
+      continue;                           /* never given memory */
+    *e = 0;
+    /* Every CPU's TLB, by address: the space may be running elsewhere. */
+    __asm__ volatile("dsb ishst\n\ttlbi vaae1is, %0" : : "r"((a >> 12) & 0xFFFFFFFFFFFull)
+                     : "memory");
+  }
+  __asm__ volatile("dsb ish\n\tisb" : : : "memory");
+  spinlock_release(&map_lock, state);
+}
+
+int mmu_space_protect(mmu_space_t *s, uint64_t va, mmu_user_t kind)
+{
+  static const uint64_t attrs[] = { ATTR_USER_CODE, ATTR_USER_RODATA, ATTR_USER_DATA };
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *e = leaf_locked(s, va);
+  uint64_t  pa;
+
+  if (e == NULL) {
+    spinlock_release(&map_lock, state);
+    return 1;                             /* nothing mapped: nothing to change */
+  }
+  pa = PT_ADDRESS(*e);
+  /* Whether the space owns the page is not the protection's business: a
+   * page lent by the page cache stays the cache's (free_tree). */
+  *e = pa | (attrs[kind] & ~PT_OWNED) | (*e & (PT_OWNED | PT_COW)) | PT_PAGE;
+  __asm__ volatile("dsb ishst\n\ttlbi vaae1is, %0" : : "r"((va >> 12) & 0xFFFFFFFFFFFull)
+                   : "memory");
+  __asm__ volatile("dsb ish\n\tisb" : : : "memory");
+  spinlock_release(&map_lock, state);
+  /* Memory that may now be run must be seen by the instruction caches: a
+   * program writes its code, then protects it executable, and the kernel
+   * makes them agree so that it need not (Doc.Interface.Programs,
+   * "Memory").  The page is cleaned through the linear map, which is the
+   * same physical lines the program wrote. */
+  if (kind == MMU_USER_CODE) {
+    uintptr_t at = (uintptr_t)phys_to_virt(pa);
+    cache_sync_instructions(at, at + PAGE_SIZE);
+  }
+  return 0;
+}
+
+/* Whether the page mapped at va in s is the space's own, to be freed
+ * with it, or lent to it by something else (the page cache). */
+bool mmu_space_owned(const mmu_space_t *s, uint64_t va)
+{
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *e = leaf_locked(s, va);
+  bool      owned = e != NULL && (*e & PT_OWNED) != 0;
+
+  spinlock_release(&map_lock, state);
+  return owned;
+}
+
+/* As mmu_space_map, but the page is lent to the space, not given: it is
+ * left alone when the space is destroyed, and its owner (the page cache)
+ * decides when it goes. */
+int mmu_space_map_lent(mmu_space_t *s, uint64_t va, uint64_t pa, mmu_user_t kind)
+{
+  static const uint64_t attrs[] = { ATTR_USER_CODE, ATTR_USER_RODATA, ATTR_USER_DATA };
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *table = phys_to_virt(s->root);
+  int       result = 0;
+
+  for (unsigned level = 0; level < 3; level++) {
+    uint64_t *e = &table[PT_INDEX(va, level)];
+    if (!(*e & PT_VALID)) {
+      uint64_t t = pages_alloc(1);
+      if (t == 0) {
+        spinlock_release(&map_lock, state);
+        return -1;
+      }
+      memset(phys_to_virt(t), 0, PAGE_SIZE);
+      *e = t | PT_TABLE;
+    }
+    table = phys_to_virt(PT_ADDRESS(*e));
+  }
+  if (table[PT_INDEX(va, 3)] & PT_VALID)
+    result = 1;
+  else
+    table[PT_INDEX(va, 3)] = pa | (attrs[kind] & ~PT_OWNED) | PT_PAGE;
+  __asm__ volatile("dsb ishst" : : : "memory");
+  spinlock_release(&map_lock, state);
+  return result;
+}
+
+/* Map pa at va in s read-only, marked as a page that is only read-only
+ * because two address spaces share it: a write to it takes a copy
+ * (process_cow).  Whether the space owns the page is the caller's to
+ * say, as it is for mmu_space_map. */
+int mmu_space_map_cow(mmu_space_t *s, uint64_t va, uint64_t pa, bool owned)
+{
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *table = phys_to_virt(s->root);
+  int       result = 0;
+
+  for (unsigned level = 0; level < 3; level++) {
+    uint64_t *e = &table[PT_INDEX(va, level)];
+    if (!(*e & PT_VALID)) {
+      uint64_t t = pages_alloc(1);
+      if (t == 0) {
+        spinlock_release(&map_lock, state);
+        return -1;
+      }
+      memset(phys_to_virt(t), 0, PAGE_SIZE);
+      *e = t | PT_TABLE;
+    }
+    table = phys_to_virt(PT_ADDRESS(*e));
+  }
+  if (table[PT_INDEX(va, 3)] & PT_VALID)
+    result = 1;
+  else
+    table[PT_INDEX(va, 3)] = pa | (ATTR_USER_RODATA & ~PT_OWNED) |
+                             (owned ? PT_OWNED : 0) | PT_COW | PT_PAGE;
+  __asm__ volatile("dsb ishst" : : : "memory");
+  spinlock_release(&map_lock, state);
+  return result;
+}
+
+/* Hold the page at va read-only for the same reason, keeping it where it
+ * is: the other half of sharing it, for the space that already had it. */
+int mmu_space_make_cow(mmu_space_t *s, uint64_t va)
+{
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *e = leaf_locked(s, va);
+
+  if (e == NULL) {
+    spinlock_release(&map_lock, state);
+    return 1;
+  }
+  *e = (*e & ~(uint64_t)(3ull << 6)) | PT_AP_ALL_RO | PT_COW;
+  __asm__ volatile("dsb ishst\n\ttlbi vaae1is, %0" : : "r"((va >> 12) & 0xFFFFFFFFFFFull)
+                   : "memory");
+  __asm__ volatile("dsb ish\n\tisb" : : : "memory");
+  spinlock_release(&map_lock, state);
+  return 0;
+}
+
+/* Whether the page at va is read-only only because it is shared. */
+bool mmu_space_is_cow(const mmu_space_t *s, uint64_t va)
+{
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *e = leaf_locked(s, va);
+  bool      cow = e != NULL && (*e & PT_COW) != 0;
+
+  spinlock_release(&map_lock, state);
+  return cow;
+}
+
+/* It is the space's alone again: writable, and no longer to be copied. */
+int mmu_space_uncow(mmu_space_t *s, uint64_t va)
+{
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *e = leaf_locked(s, va);
+
+  if (e == NULL) {
+    spinlock_release(&map_lock, state);
+    return 1;
+  }
+  *e = ((*e & ~(uint64_t)(3ull << 6)) | PT_AP_ALL_RW) & ~PT_COW;
+  __asm__ volatile("dsb ishst\n\ttlbi vaae1is, %0" : : "r"((va >> 12) & 0xFFFFFFFFFFFull)
+                   : "memory");
+  __asm__ volatile("dsb ish\n\tisb" : : : "memory");
+  spinlock_release(&map_lock, state);
+  return 0;
+}
+
+int mmu_space_share(mmu_space_t *parent, mmu_space_t *child, uint64_t va, uint64_t *pa,
+                    bool *owned)
+{
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *from = leaf_locked(parent, va);
+  uint64_t  entry, *table;
+  bool      writable;
+
+  *pa = 0;
+  *owned = false;
+  if (from == NULL) {
+    spinlock_release(&map_lock, state);
+    return 1;                             /* nothing there to share */
+  }
+  entry = *from;
+  *pa = PT_ADDRESS(entry);
+  *owned = (entry & PT_OWNED) != 0;
+  writable = (entry & (3ull << 6)) == PT_AP_ALL_RW;
+
+  /* The child gets the page with the parent's own attributes, so its
+   * code stays executable and its constants stay read-only.  A page the
+   * parent may write is held read-only in both and marked to be copied
+   * on the first write to either (h.process, process_cow). */
+  table = phys_to_virt(child->root);
+  for (unsigned level = 0; level < 3; level++) {
+    uint64_t *e = &table[PT_INDEX(va, level)];
+    if (!(*e & PT_VALID)) {
+      uint64_t t = pages_alloc(1);
+      if (t == 0) {
+        spinlock_release(&map_lock, state);
+        return -1;
+      }
+      memset(phys_to_virt(t), 0, PAGE_SIZE);
+      *e = t | PT_TABLE;
+    }
+    table = phys_to_virt(PT_ADDRESS(*e));
+  }
+  if (table[PT_INDEX(va, 3)] & PT_VALID) {
+    spinlock_release(&map_lock, state);
+    return 1;
+  }
+  table[PT_INDEX(va, 3)] = writable
+                             ? ((entry & ~(uint64_t)(3ull << 6)) | PT_AP_ALL_RO | PT_COW)
+                             : entry;
+  if (writable) {
+    *from = (entry & ~(uint64_t)(3ull << 6)) | PT_AP_ALL_RO | PT_COW;
+    __asm__ volatile("dsb ishst\n\ttlbi vaae1is, %0" : : "r"((va >> 12) & 0xFFFFFFFFFFFull)
+                     : "memory");
+  }
+  __asm__ volatile("dsb ish\n\tisb" : : : "memory");
+  spinlock_release(&map_lock, state);
+  return 0;
+}
+
+uint64_t mmu_space_page(const mmu_space_t *s, uint64_t va, bool *writable)
+{
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *table = phys_to_virt(s->root);
+  uint64_t  entry = 0;
+
+  for (unsigned level = 0; level < 3; level++) {
+    uint64_t e = table[PT_INDEX(va, level)];
+    if ((e & 3) != PT_TABLE) {            /* nothing there, or a block */
+      spinlock_release(&map_lock, state);
+      return 0;
+    }
+    table = phys_to_virt(PT_ADDRESS(e));
+  }
+  entry = table[PT_INDEX(va, 3)];
+  spinlock_release(&map_lock, state);
+  if (!(entry & PT_VALID))
+    return 0;
+  if (writable != NULL)
+    *writable = (entry & (3ull << 6)) == PT_AP_ALL_RW;
+  return PT_ADDRESS(entry);
+}
+
+void mmu_space_switch(const mmu_space_t *s)
+{
+  uint64_t value = s != NULL ? s->root | (uint64_t)s->asid << 48 : shared;
+  __asm__ volatile("msr ttbr0_el1, %0\n\tisb" : : "r"(value) : "memory");
+}
+
+void mmu_map_shared(const char *what, uint64_t va, uint64_t pa, uint64_t size,
+                    mmu_shared_t kind)
+{
+  static const uint64_t attrs[] = { ATTR_SHARED_CODE, ATTR_SHARED_RODATA, ATTR_SHARED_DATA };
+
+  if (va < SHARED_BASE || va + size > SHARED_END) {
+    klog("memory: mapping %s, &%lX to &%lX is outside the shared space", what,
+         (unsigned long)va, (unsigned long)(va + size));
+    stop();
+  }
+  map(what, shared, va, pa, size, attrs[kind], 0);
+}
+
+void mmu_unmap(uint64_t va, uint64_t size)
+{
+  uint64_t root = va >= LINEAR_BASE ? ttbr1 : shared;
+  uint64_t state = spinlock_acquire(&map_lock);
+
+  for (uint64_t a = va; a < va + size; a += PAGE_SIZE) {
+    uint64_t *table = phys_to_virt(root);
+    unsigned  level;
+    for (level = 0; level < 3; level++) {
+      uint64_t e = table[PT_INDEX(a, level)];
+      if ((e & 3) != PT_TABLE)
+        break;
+      table = phys_to_virt(PT_ADDRESS(e));
+    }
+    if (level == 3)
+      table[PT_INDEX(a, 3)] = 0;
+    else
+      klog("memory: unmapping &%lX: not mapped with pages", (unsigned long)a);
+    /* Every CPU's TLB (VAE1IS: by address, inner shareable). */
+    __asm__ volatile("dsb ishst\n\ttlbi vaae1is, %0" : : "r"((a >> 12) & 0xFFFFFFFFFFFull)
+                     : "memory");
+  }
+  __asm__ volatile("dsb ish\n\tisb" : : : "memory");
+  spinlock_release(&map_lock, state);
+}
+
+int mmu_accessible(uint64_t va, int write)
+{
+  uint64_t par, daif;
+
+  /* Masked, so nothing else can translate between the AT and the read. */
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  if (write)
+    __asm__ volatile("at s1e1w, %0" : : "r"(va));
+  else
+    __asm__ volatile("at s1e1r, %0" : : "r"(va));
+  __asm__ volatile("isb\n\tmrs %0, par_el1" : "=r"(par));
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  return (par & 1) == 0;                 /* PAR_EL1.F: the translation failed */
+}
+
+void mmu_started(void)
+{
+  uint64_t sctlr;
+
+  mmu_on = 1;
+  linear_offset = LINEAR_BASE;
+  __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+  klog("memory: the MMU and caches are on (SCTLR_EL1 &%lX); the image moved by &%lX, and "
+       "mmu_started is running at &%lX", (unsigned long)sctlr, (unsigned long)image_delta,
+       (unsigned long)(uintptr_t)mmu_started);
+}
+
+void mmu_identity_off(void)
+{
+  __asm__ volatile("msr ttbr0_el1, %0\n\t"
+                   "isb\n\t"
+                   "tlbi vmalle1\n\t"
+                   "dsb nsh\n\t"
+                   "isb" : : "r"(shared) : "memory");
+  klog("memory: CPU %u has left the identity map: TTBR0_EL1 is the shared space's table, "
+       "so below &%lX only the shared space (&%lX to &%lX) is mapped, and a null pointer "
+       "faults", cpu_self()->number, (unsigned long)LINEAR_BASE, (unsigned long)SHARED_BASE,
+       (unsigned long)SHARED_END);
+}
+
+void mmu_identity_free(void)
+{
+  for (unsigned i = 0; i < nidentity; i++)
+    pages_free(identity_tables[i], 1);
+  klog("memory: every CPU has stopped using the identity map; its %u tables are freed",
+       nidentity);
+  nidentity = 0;
+}
+
+/* Declared with the interface's own type, so the definition is checked
+ * against it. */
+os_map_in_io_fn RISCOS_MapInIO;
+
+void *RISCOS_MapInIO(unsigned flags, uint64_t phys, uint64_t size)
+{
+  uint64_t start = phys & ~(uint64_t)(PAGE_SIZE - 1);
+  uint64_t end = round_up(phys + size, PAGE_SIZE);
+  uint64_t va;
+
+  if (!mmu_on) {
+    klog("RISCOS_MapInIO: &%lX bytes at &%lX refused: the MMU is not on yet",
+         (unsigned long)size, (unsigned long)phys);
+    return NULL;
+  }
+  /* Same offset within 2 MB as the physical address, so large regions
+   * map as blocks. */
+  va = round_up(io_next, PT_BLOCK_2MB) + (start & (PT_BLOCK_2MB - 1));
+  map("RISCOS_MapInIO", ttbr1, va, start, end - start, (flags & 4) ? ATTR_POSTED : ATTR_DEVICE,
+      0);
+  barrier_isb();
+  io_next = va + (end - start);
+  klog("RISCOS_MapInIO: flags &%X, &%lX bytes at &%lX are at &%lX", flags,
+       (unsigned long)size, (unsigned long)phys, (unsigned long)(va + (phys - start)));
+  return (void *)(uintptr_t)(va + (phys - start));
+}

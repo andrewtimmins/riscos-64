@@ -1,0 +1,275 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* A file's pages, in the VFS core (h.pagecache).
+ *
+ * The node's own lock covers its list, and is also what the VFS promises
+ * a driver: an object's data operations are called one at a time for
+ * that object (vfs.h), so the reads and writes here are made under it.
+ * The page for a miss is claimed and zeroed before the lock is taken,
+ * and thrown away if another thread got there first, so no memory is
+ * claimed while the lock is held.
+ *
+ * The driver is called with no open-file data (the value its open gave),
+ * because a cached page belongs to the object and not to any one open
+ * file.  A driver that has an open operation therefore cannot have its
+ * objects mapped, and OS_VM refuses it rather than passing NULL and
+ * hoping (c.vm, mapping_allowed).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "memmap.h"
+#include "mutex.h"
+#include "pagecache.h"
+#include "pages.h"
+#include "string.h"
+#include "vfscore.h"
+#include "vfserror.h"
+
+static uint64_t cached;            /* pages in all, for the self-test */
+
+/* With n's lock held. */
+static cached_page_t *find(struct vfs_node *n, uint64_t index)
+{
+  if (n->cache == NULL)
+    return NULL;
+  for (cached_page_t *c = n->cache->pages; c != NULL && c->index <= index; c = c->next)
+    if (c->index == index)
+      return c;
+  return NULL;
+}
+
+/* With n's lock held: put c in the list, sorted by index. */
+static void insert(struct vfs_node *n, cached_page_t *c)
+{
+  cached_page_t **p = &n->cache->pages;
+
+  while (*p != NULL && (*p)->index < c->index)
+    p = &(*p)->next;
+  c->next = *p;
+  *p = c;
+}
+
+bool pagecache_holds(struct vfs_node *n)
+{
+  return n->cache != NULL && n->cache->pages != NULL;
+}
+
+uint64_t pagecache_count(void)
+{
+  return __atomic_load_n(&cached, __ATOMIC_RELAXED);
+}
+
+const os_error_t *pagecache_get(struct vfs_node *n, uint64_t index, uint64_t *pa)
+{
+  vfs_mount_t      *m = n->mount;
+  cached_page_t    *c, *made;
+  uint64_t          got = 0, done = 0;
+  const os_error_t *e;
+
+  *pa = 0;
+  mutex_lock(&n->lock);
+  if (n->cache == NULL) {
+    if ((n->cache = system_heap_claim(sizeof *n->cache)) == NULL) {
+      mutex_unlock(&n->lock);
+      return vfs_error(VFSError_NoMemory);
+    }
+    memset(n->cache, 0, sizeof *n->cache);
+  }
+  if ((c = find(n, index)) != NULL) {
+    c->refs++;
+    *pa = c->pa;
+    mutex_unlock(&n->lock);
+    return NULL;
+  }
+  mutex_unlock(&n->lock);
+
+  /* Not here yet: read it, outside the lock. */
+  if ((got = pages_alloc(1)) == 0)
+    return vfs_error(VFSError_NoMemory);
+  memset(phys_to_virt(got), 0, PAGE_SIZE);
+  mutex_lock(&n->lock);
+  e = VFS_CALL(m, read, n->ino, NULL, index * PAGE_SIZE, phys_to_virt(got), PAGE_SIZE,
+               &done);
+  mutex_unlock(&n->lock);
+  if (e != NULL) {
+    pages_free(got, 1);
+    return e;
+  }
+  /* Past the end of the file reads as zeros, which is what a mapping of
+   * a partial last page must see. */
+
+  if ((made = system_heap_claim(sizeof *made)) == NULL) {
+    pages_free(got, 1);
+    return vfs_error(VFSError_NoMemory);
+  }
+  memset(made, 0, sizeof *made);
+  made->index = index;
+  made->pa = got;
+  made->refs = 2;                  /* the cache's, and the caller's */
+
+  mutex_lock(&n->lock);
+  if ((c = find(n, index)) != NULL) {
+    /* Another thread read it while this one did: use theirs. */
+    c->refs++;
+    *pa = c->pa;
+    mutex_unlock(&n->lock);
+    system_heap_free(made);
+    pages_free(got, 1);
+    return NULL;
+  }
+  insert(n, made);
+  *pa = got;
+  mutex_unlock(&n->lock);
+  __atomic_add_fetch(&cached, 1, __ATOMIC_RELAXED);
+  return NULL;
+}
+
+void pagecache_release(struct vfs_node *n, uint64_t index)
+{
+  cached_page_t *c;
+
+  mutex_lock(&n->lock);
+  if ((c = find(n, index)) != NULL && c->refs > 1)
+    c->refs--;
+  mutex_unlock(&n->lock);
+  /* The cache keeps its own reference until the node goes, so a page
+   * never disappears from under a file that is still open. */
+}
+
+void pagecache_dirty(struct vfs_node *n, uint64_t index)
+{
+  cached_page_t *c;
+
+  mutex_lock(&n->lock);
+  if ((c = find(n, index)) != NULL)
+    c->dirty = true;
+  mutex_unlock(&n->lock);
+}
+
+/* With n's lock held: write one page back. */
+static const os_error_t *write_back(struct vfs_node *n, cached_page_t *c)
+{
+  vfs_mount_t      *m = n->mount;
+  const os_error_t *e;
+
+  if (!c->dirty)
+    return NULL;
+  if (m->flags & VFS_MOUNT_READ_ONLY) {
+    c->dirty = false;
+    return NULL;
+  }
+  e = VFS_CALL(m, write, n->ino, NULL, c->index * PAGE_SIZE, phys_to_virt(c->pa),
+               PAGE_SIZE);
+  if (e == NULL)
+    c->dirty = false;
+  return e;
+}
+
+const os_error_t *pagecache_sync(struct vfs_node *n)
+{
+  const os_error_t *e = NULL;
+
+  if (n->cache == NULL)
+    return NULL;
+  mutex_lock(&n->lock);
+  for (cached_page_t *c = n->cache->pages; c != NULL; c = c->next) {
+    const os_error_t *one = write_back(n, c);
+    if (one != NULL && e == NULL)
+      e = one;
+  }
+  mutex_unlock(&n->lock);
+  return e;
+}
+
+void pagecache_forget(struct vfs_node *n)
+{
+  cached_page_t *c;
+
+  if (n->cache == NULL)
+    return;
+  mutex_lock(&n->lock);
+  c = n->cache->pages;
+  n->cache->pages = NULL;
+  while (c != NULL) {
+    cached_page_t *next = c->next;
+    (void)write_back(n, c);
+    pages_free(c->pa, 1);
+    system_heap_free(c);
+    __atomic_sub_fetch(&cached, 1, __ATOMIC_RELAXED);
+    c = next;
+  }
+  system_heap_free(n->cache);
+  n->cache = NULL;
+  mutex_unlock(&n->lock);
+}
+
+bool pagecache_read(struct vfs_node *n, uint64_t offset, void *buffer, uint64_t length)
+{
+  uint8_t *to = buffer;
+  bool     all = true;
+
+  if (!pagecache_holds(n))
+    return false;
+  mutex_lock(&n->lock);
+  while (length != 0) {
+    uint64_t       index = offset / PAGE_SIZE, within = offset % PAGE_SIZE;
+    uint64_t       chunk = PAGE_SIZE - within;
+    cached_page_t *c;
+
+    if (chunk > length)
+      chunk = length;
+    if ((c = find(n, index)) != NULL)
+      memcpy(to, (const uint8_t *)phys_to_virt(c->pa) + within, chunk);
+    else
+      all = false;                 /* that part is the driver's to give */
+    to += chunk;
+    offset += chunk;
+    length -= chunk;
+  }
+  mutex_unlock(&n->lock);
+  return all;
+}
+
+void pagecache_wrote(struct vfs_node *n, uint64_t offset, const void *buffer,
+                     uint64_t length)
+{
+  const uint8_t *from = buffer;
+
+  if (!pagecache_holds(n))
+    return;
+  mutex_lock(&n->lock);
+  while (length != 0) {
+    uint64_t       index = offset / PAGE_SIZE, within = offset % PAGE_SIZE;
+    uint64_t       chunk = PAGE_SIZE - within;
+    cached_page_t *c;
+
+    if (chunk > length)
+      chunk = length;
+    /* The write has gone to the driver already, so a page kept here is
+     * brought up to date rather than marked dirty. */
+    if ((c = find(n, index)) != NULL)
+      memcpy((uint8_t *)phys_to_virt(c->pa) + within, from, chunk);
+    from += chunk;
+    offset += chunk;
+    length -= chunk;
+  }
+  mutex_unlock(&n->lock);
+}

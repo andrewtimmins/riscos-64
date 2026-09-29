@@ -1,0 +1,1101 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Processes (h.process). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kmessages.h"
+#include "area.h"
+#include "clock.h"
+#include "cpu.h"
+#include "environment.h"
+#include "futex.h"
+#include "osthread.h"
+#include "filing.h"
+#include "input.h"
+#include "memcheck.h"
+#include "log.h"
+#include "output.h"
+#include "memmap.h"
+#include "mmu.h"
+#include "pages.h"
+#include "process.h"
+#include "riscoslock.h"
+#include "sched.h"
+#include "debug.h"
+#include "descriptor.h"
+#include "ospath.h"
+#include "epoll.h"
+#include "pipe.h"
+#include "signal.h"
+#include "terminal.h"
+#include "tasktimers.h"
+#include "stacks.h"
+#include "stdio.h"
+#include "string.h"
+#include "swi.h"
+#include "thread.h"
+#include "vectors.h"
+
+
+extern void user_enter(uint64_t pc, uint64_t sp, uint64_t x0, uint64_t x12,
+                       uint64_t kernel_sp) __attribute__((noreturn));
+
+/* Every process, in the order of their ids, under ids; alive counts them. */
+static unsigned   next_id = 1, alive;
+static spinlock_t ids = SPINLOCK_INIT;
+static process_t *all;
+
+/* The console's foreground group: only it reads the keyboard and sees
+ * Escape.  Group 0 is the * prompt (h.taskgroups). */
+static unsigned foreground = 0;
+
+/* Threads waiting for news of a child (process_wait_child), woken when a
+ * task ends, stops or is continued. */
+static spinlock_t child_lock = SPINLOCK_INIT;
+static thread_t  *child_waiters;
+/* Counted up whenever there is news, so that a waiter which looked and
+ * found nothing can tell that news arrived before it went to sleep. */
+static uint64_t   child_news;
+
+unsigned process_foreground_group(void)
+{
+  return __atomic_load_n(&foreground, __ATOMIC_RELAXED);
+}
+
+void process_set_foreground_group(unsigned group)
+{
+  __atomic_store_n(&foreground, group, __ATOMIC_RELAXED);
+}
+
+void process_wake_child_waiters(void)
+{
+  uint64_t state = spinlock_acquire(&child_lock);
+
+  child_news++;
+  while (child_waiters != NULL) {
+    thread_t *t = child_waiters;
+    child_waiters = t->next;
+    sched_wake(t);
+  }
+  spinlock_release(&child_lock, state);
+}
+
+void process_thread_joining(process_t *p, thread_t *t)
+{
+  uint64_t state = spinlock_acquire(&p->lock);
+
+  t->task_next = p->thread_list;
+  p->thread_list = t;
+  spinlock_release(&p->lock, state);
+}
+
+void process_thread_leaving(process_t *p, thread_t *t)
+{
+  uint64_t state = spinlock_acquire(&p->lock);
+
+  for (thread_t **q = &p->thread_list; *q != NULL; q = &(*q)->task_next)
+    if (*q == t) {
+      *q = t->task_next;
+      break;
+    }
+  t->task_next = NULL;
+  spinlock_release(&p->lock, state);
+}
+
+/* Held so that it is not freed while a caller outside the table uses it. */
+process_t *process_pin(unsigned id)
+{
+  uint64_t   state = spinlock_acquire(&ids);
+  process_t *p = NULL;
+
+  for (process_t *q = all; q != NULL; q = q->next_all)
+    if (q->id == id && q->successor == NULL) {
+      p = q;
+      p->pins++;
+      break;
+    }
+  spinlock_release(&ids, state);
+  return p;
+}
+
+void process_unpin(process_t *p)
+{
+  uint64_t state = spinlock_acquire(&ids);
+
+  if (p->pins > 0)
+    p->pins--;
+  spinlock_release(&ids, state);
+}
+
+void process_each(void (*act)(process_t *p, void *arg), void *arg)
+{
+  uint64_t state = spinlock_acquire(&ids);
+
+  for (process_t *p = all; p != NULL; p = p->next_all)
+    act(p, arg);
+  spinlock_release(&ids, state);
+}
+
+process_t *process_self(void)
+{
+  thread_t *t = thread_self();
+  return t != NULL ? t->process : NULL;
+}
+
+mmu_space_t *process_space(process_t *p)
+{
+  return &p->space;
+}
+
+unsigned process_count(void)
+{
+  return alive;
+}
+
+static void reap_detached(void);
+
+process_t *process_create(const char *name, const char *command, uint64_t size, unsigned id,
+                          const os_error_t **e)
+{
+  process_t *p = system_heap_claim(sizeof *p);
+  void      *env = NULL;
+  uint64_t   state, now;
+  size_t     n;
+
+  if (p == NULL || area_claim(&area_rma, PROCESS_ENVIRONMENT_SIZE, 0, 0, &env) != NULL) {
+    system_heap_free(p);
+    *e = kernel_error(0x101, "MHNoRoom:The area of memory reserved for relocatable modules is full");
+    return NULL;
+  }
+  memset(p, 0, sizeof *p);
+  if (mmu_space_create(&p->space) != 0) {
+    (void)area_free(&area_rma, env);
+    system_heap_free(p);
+    *e = kernel_error(0x184, "NoSpace:Not enough memory for a new address space");
+    return NULL;
+  }
+  reap_detached();
+  state = spinlock_acquire(&ids);
+  p->id = id != 0 ? id : next_id++;
+  alive++;
+  {
+    process_t **q = &all;
+    while (*q != NULL)
+      q = &(*q)->next_all;
+    *q = p;                               /* ids only grow: the end keeps them in order */
+  }
+  spinlock_release(&ids, state);
+  snprintf(p->name, sizeof p->name, "%s", name);
+  p->limit = APP_BASE + (size != 0 ? size : APP_DEFAULT_SIZE);
+  p->environment = env;
+  p->lock = (spinlock_t)SPINLOCK_INIT;
+  signal_task_init(p);
+  p->pgid = p->id;                        /* its own group, until it is put in one */
+  p->sid = 0;                             /* the console's session */
+  memset(p->environment, 0, PROCESS_ENVIRONMENT_SIZE);
+  for (n = 0; command[n] >= ' ' && n < PROCESS_ENVIRONMENT_PRIVATE_WORD - 1; n++)
+    p->environment[n] = command[n];
+  /* The time it started, in centiseconds, as 5 bytes. */
+  now = clock_centiseconds();
+  for (unsigned i = 0; i < 5; i++)
+    p->environment[PROCESS_ENVIRONMENT_TIME + i] = (char)(now >> (8 * i));
+  klog("processes: %u, %s: an address space (ASID %u), application space &%lX to &%lX",
+       p->id, p->name, p->space.asid, (unsigned long)APP_BASE, (unsigned long)p->limit);
+  return p;
+}
+
+/* The first thread, at EL1 still: into the program. */
+static void first_thread(void *arg)
+{
+  process_t *p = arg;
+  thread_t  *t = thread_self();
+
+  user_enter(p->pc, p->sp != 0 ? p->sp : p->limit, p->x0, p->x12, stack_top(t->stack_slot));
+}
+
+const os_error_t *process_start_at(process_t *p, void (*entry)(void *), void *arg)
+{
+  p->threads = 1;
+  if (thread_create_in(p, p->name, entry, arg, 1, -1) == NULL) {
+    p->threads = 0;
+    return kernel_error(0x1E3, "NoThread:No thread for the program");
+  }
+  return NULL;
+}
+
+const os_error_t *process_start(process_t *p, uint64_t pc, uint64_t x0, uint64_t x12,
+                                int affinity)
+{
+  p->pc = pc;
+  p->x0 = x0;
+  p->x12 = x12;
+  p->threads = 1;
+  if (thread_create_in(p, p->name, first_thread, p, 1, affinity) == NULL) {
+    p->threads = 0;
+    return kernel_error(0x1E3, "NoThread:No thread for the program");
+  }
+  return NULL;
+}
+
+bool process_page_in(process_t *p, uint64_t far)
+{
+  uint64_t page = far & ~(uint64_t)(PAGE_SIZE - 1), pa;
+  int      r;
+
+  if (p == NULL || page < APP_BASE || page >= p->limit)
+    return false;
+  pa = pages_alloc(1);
+  if (pa == 0)
+    return false;
+  memset(phys_to_virt(pa), 0, PAGE_SIZE);
+  r = mmu_space_map(&p->space, page, pa, MMU_USER_DATA);
+  if (r != 0)
+    pages_free(pa, 1);               /* another thread's, or no table */
+  else
+    __atomic_add_fetch(&p->pages, 1, __ATOMIC_RELAXED);
+  return r >= 0;
+}
+
+bool process_cow(process_t *p, uint64_t far)
+{
+  uint64_t page = far & ~(uint64_t)(PAGE_SIZE - 1), pa, fresh;
+  bool     writable;
+
+  /* A page the task has read-only that it is meant to be able to write:
+   * a Fork gave it to two address spaces at once (process_fork), and
+   * whichever writes to it first takes a copy.  Only a page marked as
+   * shared for that reason is copied: one that is read-only because that
+   * is its protection, a program's code among them, faults as it should.
+   *
+   * If nothing else holds it any more, no copy is needed: it is simply
+   * this task's again. */
+  if ((pa = mmu_space_page(&p->space, page, &writable)) == 0 || writable)
+    return false;
+  if (!mmu_space_is_cow(&p->space, page))
+    return false;
+  if (pages_holders(pa) <= 1)
+    return mmu_space_uncow(&p->space, page) == 0;
+  if ((fresh = pages_alloc(1)) == 0)
+    return false;
+  memcpy(phys_to_virt(fresh), phys_to_virt(pa), PAGE_SIZE);
+  mmu_space_unmap(&p->space, page, PAGE_SIZE);
+  pages_free(pa, 1);                    /* one fewer holder of the old one */
+  if (mmu_space_map(&p->space, page, fresh, MMU_USER_DATA) != 0) {
+    pages_free(fresh, 1);
+    return false;
+  }
+  return true;
+}
+
+bool process_touch(process_t *p, uint64_t far, bool write, bool execute)
+{
+  /* Application space is paged in as it is touched; the private range is
+   * whatever the task asked for there (h.vm).  Anything else is not the
+   * task's, and the fault is a fault. */
+  if (far >= VM_BASE)
+    return vm_fault(p, far, write, execute);
+  if (execute || p == NULL)
+    return false;
+  if (far < APP_BASE || far >= p->limit)
+    return false;
+  /* Something is there already: either another thread of this task has
+   * just mapped it, and the access need only be tried again, or it is a
+   * write to a page a Fork shares, which takes a copy.  Threads faulting
+   * on the same page at the same time is ordinary, not an error. */
+  if (write) {
+    bool     writable;
+    uint64_t page = far & ~(uint64_t)(PAGE_SIZE - 1);
+    if (mmu_space_page(&p->space, page, &writable) != 0)
+      return writable ? true : process_cow(p, far);
+  }
+  return process_page_in(p, far);
+}
+
+void process_end(process_t *p, int64_t code, const os_error_t *e)
+{
+  uint64_t state = spinlock_acquire(&p->lock);
+
+  if (!p->ended) {
+    p->exit_code = code;
+    if (e != NULL) {
+      memcpy(&p->error, e, sizeof p->error);
+      p->error.errmess[sizeof p->error.errmess - 1] = '\0';
+      p->failed = true;
+    }
+    p->ended = true;
+  }
+  if (p->kill < PROCESS_KILL_END)
+    p->kill = PROCESS_KILL_END;         /* every other thread of it ends too */
+  spinlock_release(&p->lock, state);
+  process_interrupt(p, NULL);
+  (void)riscos_lock_drop();
+  thread_exit();
+}
+
+process_t *process_chains(process_how_t how)
+{
+  return how == PROCESS_AS_CALLER ? process_self() : NULL;
+}
+
+void process_thread_gone(process_t *p)
+{
+  uint64_t state = spinlock_acquire(&p->lock);
+  thread_t *w = NULL;
+  bool      ended = false;
+
+  if (--p->threads == 0) {
+    p->ended = true;
+    ended = true;
+    w = p->waiter;
+    p->waiter = NULL;
+    if (w == NULL && p->successor != NULL)
+      p->detached = true;               /* replaced: its successor has its id */
+  }
+  if (w != NULL)
+    sched_wake(w);
+  spinlock_release(&p->lock, state);
+  if (ended) {
+    /* Whoever waits for a child of its parent's looks again, and the
+     * parent is told (h.signal). */
+    process_wake_child_waiters();
+    if (p->successor == NULL)
+      signal_child_news(p, p->term_signal != 0 ? CLD_KILLED : CLD_EXITED,
+                        p->term_signal != 0 ? PROCESS_STATUS_SIGNALLED(p->term_signal)
+                                            : PROCESS_STATUS_EXITED(p->exit_code));
+  }
+}
+
+/* Whether the calling thread is to stop waiting: its task stopping or
+ * ending, or it being cancelled (h.osthread). */
+static bool self_killed(void)
+{
+  return thread_interruption() != NULL;
+}
+
+const os_error_t *process_wait(process_t *p, int64_t *code, unsigned how, bool *stopped)
+{
+  const os_error_t *e = NULL;
+  uint64_t          daif, state;
+  unsigned          was_foreground = process_foreground_group();
+  bool              kernel_waits = process_self() == NULL;
+
+  if (stopped != NULL)
+    *stopped = false;
+  /* While the kernel waits for it (the * prompt), its group has the
+   * keyboard and Escape. */
+  if (kernel_waits)
+    process_set_foreground_group(p->pgid);
+  for (;;) {
+    for (;;) {
+      __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+      state = spinlock_acquire(&p->lock);
+      if ((how & PROCESS_WAITING_STOPS) != 0 && p->stopped && p->threads != 0) {
+        p->waiter = NULL;
+        spinlock_release(&p->lock, state);
+        __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+        if (kernel_waits)
+          process_set_foreground_group(was_foreground);
+        if (stopped != NULL)
+          *stopped = true;
+        return NULL;                      /* left running, stopped: not freed */
+      }
+      if (p->threads == 0 || self_killed() ||
+          ((how & PROCESS_WAITING_SIGNALS) != 0 && signal_pending_for_self())) {
+        bool gone = p->threads == 0;
+        if (!gone) {
+          p->waiter = NULL;               /* its waiter is going: nobody else will */
+          p->detached = true;
+        }
+        spinlock_release(&p->lock, state);
+        __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+        if (!gone) {
+          const os_error_t *why = thread_interruption();
+          if (kernel_waits)
+            process_set_foreground_group(was_foreground);
+          return why != NULL ? why : kernel_error(0x459, "Interrupted:Interrupted");
+        }
+        break;
+      }
+      thread_self()->state = THREAD_BLOCKED;
+      p->waiter = thread_self();
+      spinlock_release(&p->lock, state);
+      sched_block();
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    }
+    p->waiter = NULL;
+    if (p->successor == NULL)
+      break;
+    /* Chained: its successor is waited for in its place. */
+    {
+      process_t *next = p->successor;
+      klog("processes: %u, %s: replaced by %s, which keeps its id", p->id, p->name,
+           next->name);
+      process_free(p);
+      p = next;
+    }
+  }
+
+  if (kernel_waits)
+    process_set_foreground_group(was_foreground);
+  *code = p->exit_code;
+  if (p->failed)
+    e = swi_error(p->error.errnum, "%s", p->error.errmess);
+  else
+    environment_set_return_code(p->exit_code);   /* Sys$ReturnCode: the waiter's to set */
+  if (p->failed)
+    klog("processes: %u, %s: ended with error &%X, having paged in %lu KB", p->id, p->name,
+         (unsigned)p->error.errnum, (unsigned long)(p->pages * PAGE_SIZE / 1024));
+  else
+    klog("processes: %u, %s: ended with exit code %ld, having paged in %lu KB", p->id,
+         p->name, (long)p->exit_code, (unsigned long)(p->pages * PAGE_SIZE / 1024));
+  process_free(p);
+  return e;
+}
+
+const os_error_t *process_start_line(const char *line, process_how_t how, const char *env,
+                                     unsigned *id, int64_t *code, bool *ran, bool *claimed)
+{
+  thread_t         *t = thread_self();
+  uint64_t          r[10] = { 0 };
+  const os_error_t *e;
+  __typeof__(t->launch) saved = t->launch;
+
+  t->launch.pending = true;
+  t->launch.how = how;
+  t->launch.env = env;
+  t->launch.done = false;
+  t->launch.id = 0;
+  t->launch.code = 0;
+  r[0] = 4;                               /* Run: R1 alone, as on 32-bit RISC OS */
+  r[1] = (uint64_t)(uintptr_t)line;
+  e = filing_call(FSCV, r, claimed);
+  *id = t->launch.id;
+  *code = t->launch.code;
+  *ran = t->launch.done;
+  t->launch = saved;
+  return e;
+}
+
+const os_error_t *process_env_copy(swi_t *s, uint64_t addr, char **out, size_t *size)
+{
+  size_t n = 0;
+  char  *copy;
+
+  *out = NULL;
+  *size = 0;
+  /* Up to the empty string that ends it, a byte at a time as the caller
+   * may read it. */
+  for (;;) {
+    if (n >= PROCESS_ENV_MAX || !memcheck(s, addr + n, 1, false))
+      return kernel_error(0x453, "ProcBadEnv:Bad environment block");
+    if (((const char *)(uintptr_t)addr)[n] == 0 &&
+        (n == 0 || ((const char *)(uintptr_t)addr)[n - 1] == 0))
+      break;
+    n++;
+  }
+  n++;
+  if ((copy = system_heap_claim(n)) == NULL)
+    return kernel_error(0x184, "NoSpace:Not enough memory for the environment");
+  memcpy(copy, (const char *)(uintptr_t)addr, n);
+  *out = copy;
+  *size = n;
+  return NULL;
+}
+
+void process_free(process_t *p)
+{
+  uint64_t state;
+
+  /* Its timers first, with no lock held: removing one waits for its
+   * routine, which may take the table's lock (h.tasktimers). */
+  tasktimers_free(p);
+  descriptors_free(p);                  /* its open files */
+  path_free(p);                         /* and its current directory */
+  vm_free(p);                           /* and the map of its private range */
+  debug_task_ending(p);                 /* and its debugger, if it has one */
+
+  /* Let go of by everything outside the table that was using it. */
+  for (;;) {
+    state = spinlock_acquire(&ids);
+    if (p->pins == 0)
+      break;
+    spinlock_release(&ids, state);
+    thread_yield();
+  }
+  for (process_t **q = &all; *q != NULL; q = &(*q)->next_all)
+    if (*q == p) {
+      *q = p->next_all;
+      break;
+    }
+  /* Its children carry on; nobody will wait for them now. */
+  for (process_t *c = all; c != NULL; c = c->next_all)
+    if (c->parent == p->id)
+      c->detached = true;
+  spinlock_release(&ids, state);
+  thread_joins_free(p);
+  system_heap_free(p->env);
+  mmu_space_destroy(&p->space);
+  (void)area_free(&area_rma, p->environment);
+  __atomic_sub_fetch(&alive, 1, __ATOMIC_RELAXED);
+  system_heap_free(p);
+}
+
+/* --- Tasks: launching, killing, waiting, listing ------------------------- */
+
+static bool is_ended(const process_t *p)
+{
+  return p->ended && p->threads == 0;
+}
+
+/* Frees, one at a time, every process that has ended which nobody will
+ * wait for: done by whoever next makes or lists processes. */
+static void reap_detached(void)
+{
+  for (;;) {
+    uint64_t   state = spinlock_acquire(&ids);
+    process_t *p = all;
+
+    while (p != NULL && !(p->detached && is_ended(p) && p->waiter == NULL))
+      p = p->next_all;
+    spinlock_release(&ids, state);
+    if (p == NULL)
+      return;
+    klog("processes: %u, %s: ended, with nobody to wait for it", p->id, p->name);
+    process_free(p);
+  }
+}
+
+static const os_error_t *no_task(unsigned id)
+{
+  char number[16];
+  snprintf(number, sizeof number, "%u", id);
+  return kernel_error(0x455, "NoTask:There is no task %0", number);
+}
+
+const os_error_t *process_launch(process_t *p, uint64_t pc, uint64_t x0, uint64_t x12,
+                                 process_how_t how, int64_t *code, unsigned *id)
+{
+  process_t        *caller = process_chains(how);
+  bool              chain = caller != NULL;
+  const os_error_t *e;
+
+  *code = 0;
+  if (how == PROCESS_AS_CALLER && caller == NULL)
+    how = PROCESS_WAIT;
+  p->parent = process_self() != NULL ? process_self()->id : 0;
+  /* Its signals: a chain keeps the task's, as POSIX's exec does; one
+   * started by a program keeps what that program ignores. */
+  signal_inherit(p, process_self(), chain);
+  /* Its descriptors: a chain keeps what is open, apart from
+   * close-on-exec; any other task starts with the terminal alone. */
+  if (chain && caller != NULL)
+    descriptors_exec(p, caller);
+  else
+    (void)descriptors_start(p);
+  if (process_self() != NULL) {
+    p->pgid = process_self()->pgid;       /* its caller's group and session */
+    p->sid = process_self()->sid;
+  } else {
+    p->pgid = p->id;                      /* from the kernel: a group of its own */
+    p->sid = 0;
+  }
+  if (how == PROCESS_BACKGROUND && !chain)
+    p->pgid = p->id;                      /* a job of its own ({ & }, *Spawn) */
+  /* What Start asked for (OS_Process 1's R4), kept in the calling thread. */
+  {
+    thread_t *me = thread_self();
+    if (me->launch.has_attr) {
+      const process_attr_t *at = &me->launch.attr;
+      me->launch.has_attr = false;
+      if ((at->flags & PROCESS_ATTR_SESSION) != 0) {
+        p->sid = p->id;
+        p->pgid = p->id;
+      } else if ((at->flags & PROCESS_ATTR_GROUP) != 0)
+        p->pgid = at->pgroup != 0 ? at->pgroup : p->id;
+      if ((at->flags & PROCESS_ATTR_MASK) != 0)
+        p->start_mask = at->mask & ~SIGNAL_UNBLOCKABLE;
+      if ((at->flags & PROCESS_ATTR_DEFAULTS) != 0)
+        for (int sig = 1; sig <= SIGNAL_COUNT; sig++)
+          if ((at->defaults & SIGNAL_BIT(sig)) != 0)
+            memset(&p->actions[sig - 1], 0, sizeof p->actions[0]);
+    }
+  }
+  if (chain) {
+    /* In its caller's place (FileSwitch s.FSControl:304-440, where a new
+     * application takes over application space). */
+    p->parent = caller->parent;
+    p->background = caller->background;
+    p->detached = caller->detached;
+    p->pgid = caller->pgid;               /* the same task: its group and session */
+    p->sid = caller->sid;
+    tasktimers_inherit(p, caller);        /* its interval timers go on (POSIX exec) */
+  } else if (how == PROCESS_BACKGROUND)
+    p->background = true;
+  if ((e = process_start(p, pc, x0, x12, THREAD_ANY_CPU)) != NULL) {
+    process_free(p);
+    return e;
+  }
+  *id = p->id;
+  if (chain) {
+    caller->successor = p;
+    if (caller->kill < PROCESS_KILL_END)
+      caller->kill = PROCESS_KILL_END;
+    process_interrupt(caller, NULL);    /* its other threads end too */
+    klog("processes: %u, %s: takes the place of %s, which ends as it returns", p->id,
+         p->name, caller->name);
+    return NULL;
+  }
+  if (how == PROCESS_BACKGROUND) {
+    klog("processes: %u, %s: in the background, started by %u", p->id, p->name, p->parent);
+    return NULL;
+  }
+  {
+    /* The kernel's wait (the * prompt) comes back if the task stops, and
+     * leaves it as one of the prompt's background tasks, for *Fg. */
+    bool from_kernel = process_self() == NULL, stopped = false;
+    const os_error_t *why = process_wait(p, code, from_kernel ? PROCESS_WAITING_STOPS
+                                                              : PROCESS_WAITING_SIGNALS,
+                                         &stopped);
+    if (stopped) {
+      p->background = true;
+      output_printf("Task %u, %s, stopped", p->id, p->name);
+      output_newline();
+    }
+    return why;
+  }
+}
+
+/* *Fg: task id, one of the prompt's, back to the foreground: continued,
+ * and waited for until it ends or stops again. */
+const os_error_t *process_foreground(unsigned id, int64_t *code)
+{
+  process_t *p = process_pin(id);
+  bool       stopped = false;
+  const os_error_t *e;
+
+  *code = 0;
+  if (p == NULL || is_ended(p)) {
+    if (p != NULL)
+      process_unpin(p);
+    return no_task(id);
+  }
+  if (p->parent != 0)
+    return (process_unpin(p), kernel_error(0x457, "NotChildTask:Task %0 was not started by "
+                                           "this one", "that"));
+  p->reported = true;                     /* the prompt waits for it, not reports it */
+  (void)signal_continue(p);
+  process_unpin(p);
+  e = process_wait(p, code, PROCESS_WAITING_STOPS, &stopped);
+  if (stopped) {
+    output_printf("Task %u, %s, stopped", id, p->name);
+    output_newline();
+  } else
+    p = NULL;                             /* freed by the wait */
+  if (p != NULL) {
+    uint64_t state = spinlock_acquire(&ids);
+    p->reported = true;
+    spinlock_release(&ids, state);
+  }
+  return e;
+}
+
+/* *Kill, and OS_Process 3: SIGTERM, or SIGKILL at once.  A stopped task
+ * is continued, so that it can act on it. */
+const os_error_t *process_kill(unsigned id, bool force)
+{
+  process_t        *p = process_pin(id);
+  signal_info_t     info;
+  const os_error_t *e;
+
+  if (p == NULL || is_ended(p)) {
+    if (p != NULL)
+      process_unpin(p);
+    return no_task(id);
+  }
+  klog("processes: %u, %s: %s", p->id, p->name,
+       force ? "ended by *Kill -Force" : "asked to stop by *Kill");
+  signal_info_from_caller(&info, force ? SIGKILL : SIGTERM, SI_USER);
+  e = signal_send(p, 0, &info);
+  if (!force)
+    (void)signal_continue(p);
+  process_unpin(p);
+  return e;
+}
+
+const os_error_t *process_signal(unsigned id, bool group, const signal_info_t *info)
+{
+  const os_error_t *e = NULL;
+  unsigned          after = 0, sent = 0;
+
+  if (!group) {
+    process_t *p = process_pin(id);
+    if (p == NULL)
+      return no_task(id);
+    if (is_ended(p)) {
+      process_unpin(p);
+      return no_task(id);
+    }
+    e = signal_send(p, 0, info);
+    if (info->signo == SIGCONT)
+      (void)signal_continue(p);
+    process_unpin(p);
+    return e;
+  }
+  /* A group: each in turn, pinned, with the table unlocked while it is
+   * sent, since sending takes the task's lock and may tell its parent. */
+  for (;;) {
+    uint64_t   state = spinlock_acquire(&ids);
+    process_t *p = NULL;
+    for (process_t *q = all; q != NULL; q = q->next_all)
+      if (q->id > after && q->successor == NULL && q->pgid == id && !is_ended(q) &&
+          (p == NULL || q->id < p->id))
+        p = q;
+    if (p != NULL) {
+      p->pins++;
+      after = p->id;
+    }
+    spinlock_release(&ids, state);
+    if (p == NULL)
+      break;
+    if (e == NULL)
+      e = signal_send(p, 0, info);
+    if (info->signo == SIGCONT)
+      (void)signal_continue(p);
+    process_unpin(p);
+    sent++;
+  }
+  if (sent == 0) {
+    char number[16];
+    snprintf(number, sizeof number, "%u", id);
+    return kernel_error(0x469, "NoGroup:There is no task group %0", number);
+  }
+  return e;
+}
+
+const os_error_t *process_signal_all(const signal_info_t *info)
+{
+  process_t        *me = process_self();
+  const os_error_t *e = NULL;
+  unsigned          after = 0;
+
+  for (;;) {
+    uint64_t   state = spinlock_acquire(&ids);
+    process_t *p = NULL;
+    for (process_t *q = all; q != NULL; q = q->next_all)
+      if (q->id > after && q->successor == NULL && q != me && !is_ended(q) &&
+          (p == NULL || q->id < p->id))
+        p = q;
+    if (p != NULL) {
+      p->pins++;
+      after = p->id;
+    }
+    spinlock_release(&ids, state);
+    if (p == NULL)
+      break;
+    if (e == NULL)
+      e = signal_send(p, 0, info);
+    process_unpin(p);
+  }
+  return e;
+}
+
+void process_end_by_signal(process_t *p, int sig)
+{
+  uint64_t state = spinlock_acquire(&p->lock);
+
+  if (p->term_signal == 0)
+    p->term_signal = (unsigned)sig;
+  spinlock_release(&p->lock, state);
+  process_end(p, 0, signal_end_error(sig));
+}
+
+void process_interrupt(process_t *p, struct thread *t)
+{
+  uint64_t state = spinlock_acquire(&ids);
+
+  /* A thread waiting for a child of its task. */
+  for (process_t *c = all; c != NULL; c = c->next_all) {
+    uint64_t s2 = spinlock_acquire(&c->lock);
+    thread_t *w = c->waiter;
+    if (w != NULL && ((p != NULL && w->process == p) || (t != NULL && w == t)) &&
+        w->state == THREAD_BLOCKED) {
+      c->waiter = NULL;
+      sched_wake(w);
+    }
+    spinlock_release(&c->lock, s2);
+  }
+  spinlock_release(&ids, state);
+  futex_interrupt(p, t);                  /* on a futex */
+  thread_joins_interrupt(p, t);           /* for a thread of its task */
+  signal_interrupt(p, t);                 /* for a signal */
+  debug_interrupt(p, t);                  /* stopped at a debug event */
+  process_wake_child_waiters();           /* for a child's news */
+  pipe_interrupt(p, t);                   /* on a pipe */
+  epoll_interrupt(p, t);                  /* on an event queue */
+  terminal_now()->interrupt(terminal_now()->handle);   /* for a key */
+}
+
+void process_returning(exception_frame_t *frame, bool from_swi)
+{
+  process_t *p = process_self();
+  thread_t  *t = thread_self();
+  unsigned   k;
+
+  if (p == NULL)
+    return;
+  if ((k = p->kill) != PROCESS_KILL_NONE) {
+    /* The error says which signal it was, if one did it: *Kill and
+     * Escape keep the errors they have always given. */
+    if (k == PROCESS_KILL_FORCE)
+      process_end(p, 0, signal_end_error((int)p->term_signal));
+    if (k == PROCESS_KILL_END)
+      process_end(p, 0, NULL);
+    /* Asked: once, to its error handler, which may carry on. */
+    if (__atomic_compare_exchange_n(&p->kill, &k, PROCESS_KILL_NONE, false, __ATOMIC_RELAXED,
+                                    __ATOMIC_RELAXED))
+      process_error(frame, signal_end_error((int)p->term_signal));
+    return;
+  }
+  /* Cancellation the thread asked to take wherever it is (h.osthread). */
+  if (t->cancel_pending && !t->cancel_disabled && t->cancel_async)
+    osthread_cancel_now(frame);
+  /* Escape, for a task that takes it as SIGINT: to its group, once.  Any
+   * other task keeps the escape condition and its escape handler. */
+  if (terminal_now()->escape(terminal_now()->handle) &&
+      p->pgid == process_foreground_group() && signal_escape_is_sigint(p) &&
+      terminal_now()->take_escape(terminal_now()->handle)) {
+    signal_info_t info;
+    memset(&info, 0, sizeof info);
+    info.signo = SIGINT;
+    info.code = SI_KERNEL;
+    (void)process_signal(p->pgid, true, &info);
+  }
+  signal_deliver(frame, from_swi);
+}
+
+/* The status of a task that has ended, as POSIX gives it. */
+static uint32_t ended_status(const process_t *p)
+{
+  if (p->term_signal != 0)
+    return PROCESS_STATUS_SIGNALLED(p->term_signal);
+  if (p->failed)
+    return PROCESS_STATUS_EXITED(1);
+  return PROCESS_STATUS_EXITED(p->exit_code);
+}
+
+/* Whether c is one of parent's that want asks about. */
+static bool wanted(const process_t *c, unsigned parent, int64_t want)
+{
+  if (c->parent != parent || c->detached || c->waiter != NULL || c->successor != NULL)
+    return false;
+  if (want > 0)
+    return c->id == (unsigned)want;
+  if (want < 0)
+    return c->pgid == (unsigned)(-want);
+  return true;
+}
+
+const os_error_t *process_wait_child(int64_t want, unsigned options, process_waited_t *out)
+{
+  process_t *me = process_self();
+  unsigned   parent = me != NULL ? me->id : 0;
+  char       number[16];
+
+  out->id = 0;
+  out->code = 0;
+  out->status = 0;
+  for (;;) {
+    uint64_t   state, daif, seen;
+    process_t *p = NULL;
+    bool       any = false, news = false, ending = false;
+
+    /* Read before looking: if it changes before this thread is on the
+     * list of waiters, the news came in between, and it looks again
+     * rather than sleeping through it. */
+    state = spinlock_acquire(&child_lock);
+    seen = child_news;
+    spinlock_release(&child_lock, state);
+
+    state = spinlock_acquire(&ids);
+    for (process_t *c = all; c != NULL; c = c->next_all) {
+      if (!wanted(c, parent, want))
+        continue;
+      any = true;
+      if (is_ended(c)) {
+        p = c;
+        ending = news = true;
+        break;
+      }
+      if ((options & PROCESS_WAIT_STOPPED) != 0 && c->wait_stopped) {
+        p = c;
+        news = true;
+        break;
+      }
+      if ((options & PROCESS_WAIT_CONTINUED) != 0 && c->wait_continued) {
+        p = c;
+        news = true;
+        break;
+      }
+    }
+    if (news && !ending) {
+      out->id = p->id;
+      out->code = p->exit_code;
+      out->status = p->wait_stopped ? PROCESS_STATUS_STOPPED(p->stop_signal)
+                                    : PROCESS_STATUS_CONTINUED;
+      if ((options & PROCESS_WAIT_NOWAIT) == 0) {
+        p->wait_stopped = false;
+        p->wait_continued = false;
+      }
+      spinlock_release(&ids, state);
+      return NULL;
+    }
+    if (news) {
+      out->id = p->id;
+      out->status = ended_status(p);
+      if ((options & PROCESS_WAIT_NOWAIT) != 0) {
+        out->code = p->exit_code;
+        spinlock_release(&ids, state);
+        return NULL;                      /* left to be waited for again */
+      }
+      p->reported = true;                 /* the waiter says, not the prompt */
+      spinlock_release(&ids, state);
+      {
+        const os_error_t *e = process_wait(p, &out->code, 0, NULL);
+        return (options & PROCESS_WAIT_STATUS_ONLY) != 0 ? NULL : e;
+      }
+    }
+    spinlock_release(&ids, state);
+    if (!any) {
+      if (want == 0)
+        return kernel_error(0x456, "NoChildTasks:There are no tasks to wait for");
+      snprintf(number, sizeof number, "%ld", (long)(want > 0 ? want : -want));
+      return kernel_error(0x457, "NotChildTask:Task %0 was not started by this one", number);
+    }
+    if ((options & PROCESS_WAIT_NOHANG) != 0)
+      return NULL;
+    if (self_killed())
+      return thread_interruption();
+    if (me != NULL && signal_pending_for_self())
+      return kernel_error(0x459, "Interrupted:Interrupted");
+    /* Off every run queue until a child ends, stops or is continued. */
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&child_lock);
+    if (child_news != seen) {
+      spinlock_release(&child_lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      continue;                           /* news since it looked: look again */
+    }
+    thread_self()->state = THREAD_BLOCKED;
+    thread_self()->next = child_waiters;
+    child_waiters = thread_self();
+    spinlock_release(&child_lock, state);
+    sched_block();
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  }
+}
+
+bool process_enumerate(unsigned after, process_info_t *info)
+{
+  uint64_t   state;
+  process_t *p, *best = NULL;
+  thread_t   t;
+  bool       waiting = true, any_thread = false;
+
+  reap_detached();
+  state = spinlock_acquire(&ids);
+  for (p = all; p != NULL; p = p->next_all)
+    if (p->id > after && p->successor == NULL && (best == NULL || p->id < best->id))
+      best = p;
+  if (best == NULL) {
+    spinlock_release(&ids, state);
+    return false;
+  }
+  memset(info, 0, sizeof *info);
+  info->id = best->id;
+  info->parent = best->parent;
+  info->group = best->pgid;
+  info->session = best->sid;
+  info->flags = (best->background ? PROCESS_FLAG_BACKGROUND : 0u) |
+                (best->detached ? PROCESS_FLAG_DETACHED : 0u) |
+                (best->pgid == process_foreground_group() ? PROCESS_FLAG_FOREGROUND : 0u);
+  info->memory = best->pages * PAGE_SIZE;
+  info->return_code = (int32_t)best->exit_code;
+  snprintf(info->name, sizeof info->name, "%s", best->name);
+  info->state = is_ended(best)  ? PROCESS_STATE_ENDED
+                : best->stopped ? PROCESS_STATE_STOPPED
+                                : PROCESS_STATE_RUNNING;
+  p = best;
+  spinlock_release(&ids, state);
+
+  /* Its threads, by pointer only: p is not looked into again. */
+  info->cpu = -1;
+  for (unsigned i = 0; i < thread_slots(); i++)
+    if (thread_get(i, &t) && t.process == p) {
+      if (!any_thread)
+        info->cpu = t.cpu;
+      any_thread = true;
+      if (t.state == THREAD_RUNNING || t.state == THREAD_READY)
+        waiting = false;
+    }
+  if (info->state == PROCESS_STATE_RUNNING && any_thread && waiting)
+    info->state = PROCESS_STATE_WAITING;
+  return true;
+}
+
+void process_report_ended(void)
+{
+  reap_detached();
+  for (;;) {
+    uint64_t   state = spinlock_acquire(&ids);
+    process_t *p = all;
+
+    while (p != NULL && !(p->parent == 0 && p->background && !p->detached && !p->reported &&
+                          p->waiter == NULL && (is_ended(p) || p->prompt_stopped)))
+      p = p->next_all;
+    if (p != NULL && !is_ended(p)) {
+      /* Stopped, not ended: said once, and it stays for *Fg. */
+      p->prompt_stopped = false;
+      spinlock_release(&ids, state);
+      output_printf("Task %u, %s, stopped", p->id, p->name);
+      output_newline();
+      continue;
+    }
+    if (p != NULL)
+      p->reported = true;
+    spinlock_release(&ids, state);
+    if (p == NULL)
+      return;
+    if (p->successor != NULL) {           /* chained: its successor carries on */
+      process_t *next = p->successor;
+      next->reported = false;
+      process_free(p);
+      continue;
+    }
+    if (p->failed)
+      output_printf("Task %u, %s, ended: %s (Error number &%X)", p->id, p->name,
+                    p->error.errmess, (unsigned)p->error.errnum);
+    else
+      output_printf("Task %u, %s, ended: return code %ld", p->id, p->name,
+                    (long)p->exit_code);
+    output_newline();
+    klog("processes: %u, %s: ended in the background, and reported", p->id, p->name);
+    process_free(p);
+  }
+}

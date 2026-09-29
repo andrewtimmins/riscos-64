@@ -1,0 +1,922 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* A task's file descriptors (h.descriptor).
+ *
+ * The table is the task's, under the task's lock; an open file is shared
+ * by every descriptor Duplicate made from it, and goes when the last of
+ * them closes, as POSIX says. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "clock.h"
+#include "descriptor.h"
+#include "epoll.h"
+#include "signal.h"
+#include "timers.h"
+#include "kmessages.h"
+#include "memcheck.h"
+#include "ospath.h"
+#include "osthread.h"
+#include "output.h"
+#include "pipe.h"
+#include "process.h"
+#include "stdio.h"
+#include "string.h"
+#include "swihandlers.h"
+#include "terminal.h"
+#include "thread.h"
+#include "vfsfile.h"
+
+/* --- A timer read through a descriptor (timerfd) ------------------------- */
+
+/* The kernel timer, with the descriptor it belongs to: the timer is
+ * first, so its routine finds the descriptor from it. */
+typedef struct {
+  ktimer_t     kt;
+  open_file_t *open;
+} fdtimer_t;
+
+/* In the timer thread: it has gone off.  What waits on it is woken, and
+ * a read gives how many times it went off. */
+static void timer_expired(ktimer_t *kt)
+{
+  fdtimer_t *ft = (fdtimer_t *)kt;
+
+  __atomic_add_fetch(&ft->open->expiries, 1, __ATOMIC_ACQ_REL);
+  if (ft->open->interval != 0)
+    timers_add(&ft->kt, ft->kt.when + (uint64_t)ft->open->interval);
+  epoll_changed();                        /* it is readable now */
+}
+
+/* The most an event counter may hold: a write that would take it past
+ * this waits, as Linux's eventfd does, so the count never wraps. */
+#define EVENT_MOST 0xFFFFFFFFFFFFFFFEull
+
+static const os_error_t *bad_descriptor(unsigned fd)
+{
+  char number[16];
+  snprintf(number, sizeof number, "%u", fd);
+  return kernel_error(0x4C0, "DescBad:There is no descriptor %0", number);
+}
+
+open_file_t *descriptor_open_file(vfs_file_t *file, unsigned flags, uint64_t size)
+{
+  open_file_t *open = system_heap_claim(sizeof *open);
+
+  if (open == NULL)
+    return NULL;
+  memset(open, 0, sizeof *open);
+  open->file = file;
+  open->flags = flags;
+  open->kind = file != NULL ? DESCRIPTOR_FILE : DESCRIPTOR_TERMINAL;
+  open->offset = size;
+  open->refs = 1;
+  return open;
+}
+
+/* With p's lock held: one fewer descriptor on it. */
+static void let_go(open_file_t *open)
+{
+  if (open == NULL || --open->refs != 0)
+    return;
+  if (open->file != NULL) {
+    vfs_stamp(open->file);                /* if this task wrote it */
+    (void)vfs_close(open->file);
+  }
+  if (open->pipe != NULL)
+    pipe_end_closed(open->pipe, (open->flags & O_ACCMODE) != O_RDONLY);
+  if (open->epoll != NULL)
+    epoll_free(open->epoll);
+  if (open->timer != NULL) {
+    fdtimer_t *ft = open->timer;
+    open->interval = 0;                   /* it does not set itself again */
+    (void)timers_remove(&ft->kt);         /* and waits for its routine */
+    system_heap_free(ft);
+  }
+  system_heap_free(open);
+}
+
+/* With p's lock held: the open file a descriptor is on, or NULL. */
+static open_file_t *open_of(process_t *p, unsigned fd)
+{
+  if (p->descriptors == NULL || fd >= DESCRIPTORS)
+    return NULL;
+  return p->descriptors->entry[fd].open;
+}
+
+/* What a descriptor is ready for now: looked at without the task's lock
+ * held for long, since a pipe and the terminal have locks of their own. */
+uint32_t descriptor_ready(process_t *p, unsigned fd)
+{
+  uint64_t     state = spinlock_acquire(&p->lock);
+  open_file_t *open = open_of(p, fd);
+  unsigned     kind;
+  struct pipe *pipe = NULL;
+  uint64_t     count = 0;
+
+  if (open == NULL) {
+    spinlock_release(&p->lock, state);
+    return 0;
+  }
+  kind = open->kind;
+  pipe = open->pipe;
+  count = open->count;                    /* DESCRIPTOR_EVENT, read under the lock */
+  if (kind == DESCRIPTOR_PIPE)
+    open->refs++;                         /* kept while its state is looked at */
+  spinlock_release(&p->lock, state);
+
+  switch (kind) {
+  case DESCRIPTOR_FILE:
+    return EPOLLIN | EPOLLOUT;            /* a file is always both */
+  case DESCRIPTOR_TERMINAL: {
+    const terminal_driver_t *t = terminal_now();
+    return (t->ready(t->handle) ? EPOLLIN : 0u) | EPOLLOUT;
+  }
+  case DESCRIPTOR_TIMER:
+    return (__atomic_load_n(&open->expiries, __ATOMIC_ACQUIRE) != 0 ? EPOLLIN : 0u);
+  case DESCRIPTOR_SIGNAL:
+    return (signal_pending_within(p, open->mask) ? EPOLLIN : 0u);
+  case DESCRIPTOR_EVENT:
+    /* Something to take, and room to add: a counter at its greatest is
+     * readable but not writable, as Linux's eventfd is. */
+    return (count != 0 ? EPOLLIN : 0u) |
+           (count < EVENT_MOST ? EPOLLOUT : 0u);
+  case DESCRIPTOR_PIPE: {
+    bool readable = false, writable = false, hung_up = false;
+    uint32_t ready;
+    pipe_ready(pipe, &readable, &writable, &hung_up);
+    ready = (readable ? EPOLLIN : 0u) | (writable ? EPOLLOUT : 0u) |
+            (hung_up ? EPOLLHUP : 0u);
+    /* Only the reading end hears the end of it. */
+    if ((open->flags & O_ACCMODE) != O_RDONLY)
+      ready &= ~(uint32_t)EPOLLHUP;
+    state = spinlock_acquire(&p->lock);
+    let_go(open);
+    spinlock_release(&p->lock, state);
+    return ready;
+  }
+  default:
+    return 0;                             /* an event queue is not waited on */
+  }
+}
+
+const os_error_t *descriptor_node(process_t *p, unsigned fd, vfs_node_t **node)
+{
+  uint64_t     state = spinlock_acquire(&p->lock);
+  open_file_t *open = open_of(p, fd);
+
+  *node = NULL;
+  if (open == NULL) {
+    spinlock_release(&p->lock, state);
+    return bad_descriptor(fd);
+  }
+  if (open->kind != DESCRIPTOR_FILE || open->file == NULL) {
+    spinlock_release(&p->lock, state);
+    return kernel_error(0x4E8, "VMNotAFile:Only a file's pages may be mapped");
+  }
+  *node = open->file->node;
+  vfs_node_hold(*node);
+  spinlock_release(&p->lock, state);
+  return NULL;
+}
+
+const os_error_t *descriptor_directory(process_t *p, unsigned fd, vfs_node_t **node,
+                                       vfs_mount_t **mount)
+{
+  uint64_t          state = spinlock_acquire(&p->lock);
+  open_file_t      *open = open_of(p, fd);
+  vfs_node_t       *n = NULL;
+  const os_error_t *e;
+  vfs_attr_t        attr;
+
+  *node = NULL;
+  *mount = NULL;
+  if (open == NULL) {
+    spinlock_release(&p->lock, state);
+    return bad_descriptor(fd);
+  }
+  if (open->kind != DESCRIPTOR_FILE || open->file == NULL) {
+    spinlock_release(&p->lock, state);
+    return kernel_error(0x4B1, "PathNotDir:That is not a directory");
+  }
+  n = open->file->node;
+  vfs_node_hold(n);
+  spinlock_release(&p->lock, state);
+
+  if ((e = vfs_get_attr(n, &attr)) != NULL) {
+    vfs_node_put(n);
+    return e;
+  }
+  if (attr.kind != VFS_DIRECTORY) {
+    vfs_node_put(n);
+    return kernel_error(0x4B1, "PathNotDir:That is not a directory");
+  }
+  vfs_mount_hold(n->mount);
+  *node = n;
+  *mount = n->mount;
+  return NULL;
+}
+
+bool descriptors_start(process_t *p)
+{
+  descriptors_t *d = system_heap_claim(sizeof *d);
+  open_file_t   *console;
+
+  if (d == NULL)
+    return false;
+  memset(d, 0, sizeof *d);
+  /* 0, 1 and 2 are the terminal, as a task expects to find them: one
+   * open file, three descriptors on it, as a shell's would be. */
+  if ((console = descriptor_open_file(NULL, O_RDWR, 0)) == NULL) {
+    system_heap_free(d);
+    return false;
+  }
+  console->refs = 3;
+  for (unsigned i = 0; i < 3; i++)
+    d->entry[i].open = console;
+  p->descriptors = d;
+  return true;
+}
+
+void descriptors_free(process_t *p)
+{
+  descriptors_t *d = p->descriptors;
+
+  if (d == NULL)
+    return;
+  p->descriptors = NULL;
+  for (unsigned i = 0; i < DESCRIPTORS; i++)
+    if (d->entry[i].open != NULL) {
+      let_go(d->entry[i].open);
+      d->entry[i].open = NULL;
+    }
+  system_heap_free(d);
+}
+
+bool descriptors_fork(process_t *child, process_t *parent)
+{
+  descriptors_t *d = system_heap_claim(sizeof *d);
+  uint64_t       state;
+
+  if (d == NULL)
+    return false;
+  memset(d, 0, sizeof *d);
+  /* The same open files, not copies: the child shares where each one is
+   * read and written from, as POSIX says a fork does. */
+  state = spinlock_acquire(&parent->lock);
+  if (parent->descriptors != NULL)
+    for (unsigned i = 0; i < DESCRIPTORS; i++)
+      if (parent->descriptors->entry[i].open != NULL) {
+        d->entry[i] = parent->descriptors->entry[i];
+        d->entry[i].open->refs++;
+      }
+  spinlock_release(&parent->lock, state);
+  child->descriptors = d;
+  return true;
+}
+
+void descriptors_exec(process_t *p, process_t *from)
+{
+  descriptors_t *d = from->descriptors;
+
+  if (d == NULL || !descriptors_start(p))
+    return;
+  /* What was open stays open, apart from close-on-exec (POSIX's exec).
+   * The new task's own console descriptors go first. */
+  descriptors_free(p);
+  p->descriptors = system_heap_claim(sizeof *d);
+  if (p->descriptors == NULL)
+    return;
+  memset(p->descriptors, 0, sizeof *d);
+  for (unsigned i = 0; i < DESCRIPTORS; i++)
+    if (d->entry[i].open != NULL && !d->entry[i].close_on_exec) {
+      p->descriptors->entry[i] = d->entry[i];
+      d->entry[i].open->refs++;
+    }
+}
+
+const os_error_t *descriptor_give(process_t *p, open_file_t *open, bool close_on_exec,
+                                  unsigned *fd)
+{
+  uint64_t state = spinlock_acquire(&p->lock);
+
+  if (p->descriptors == NULL) {
+    spinlock_release(&p->lock, state);
+    return kernel_error(0x4C1, "DescNone:This task has no descriptors");
+  }
+  for (unsigned i = 0; i < DESCRIPTORS; i++)
+    if (p->descriptors->entry[i].open == NULL) {
+      p->descriptors->entry[i].open = open;
+      p->descriptors->entry[i].close_on_exec = close_on_exec;
+      spinlock_release(&p->lock, state);
+      *fd = i;
+      return NULL;
+    }
+  spinlock_release(&p->lock, state);
+  return kernel_error(0x4C2, "DescTooMany:A task may have 64 descriptors");
+}
+
+/* --- Reading and writing ------------------------------------------------- */
+
+/* The terminal, as descriptors 0, 1 and 2: a line at a time in, and
+ * straight out, which is what the console has always done. */
+/* An event counter read or written (DESCRIPTOR_EVENT): eight bytes
+ * either way, laid out as Linux's eventfd has them, so a program's
+ * eventfd_read and eventfd_write are these and nothing is translated.
+ *
+ * A write adds to the count and a read takes it, the whole count or one
+ * of it, by EFD_SEMAPHORE.  A read waits while there is nothing to take
+ * and a write while there is no room to add; both waits end if the task
+ * is stopped, a signal comes or the thread is cancelled, as every wait
+ * in the kernel does.  The counter is one task's, so its lock is the
+ * task's, and waiting looks again rather than being woken: the wait is
+ * for another thread of the same task, which is rare and short. */
+static const os_error_t *event_io(process_t *me, open_file_t *open, bool write,
+                                  uint64_t buffer, uint64_t length, uint64_t *done)
+{
+  bool     at_once = (open->flags & O_NONBLOCK) != 0;
+  uint64_t value = 0;
+
+  if (length < 8)
+    return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+  if (write) {
+    memcpy(&value, (const void *)(uintptr_t)buffer, 8);
+    if (value > EVENT_MOST)
+      return kernel_error(0x4D1, "DescEventValue:An event counter is not added to by "
+                                 "&FFFFFFFFFFFFFFFF");
+  }
+  for (;;) {
+    const os_error_t *why;
+    uint64_t          state = spinlock_acquire(&me->lock);
+    bool              ready;
+
+    if (write) {
+      if ((ready = open->count <= EVENT_MOST - value) != false)
+        open->count += value;
+    } else if ((ready = open->count != 0) != false) {
+      value = (open->event_flags & EFD_SEMAPHORE) != 0 ? 1u : open->count;
+      open->count -= value;
+    }
+    spinlock_release(&me->lock, state);
+
+    if (ready) {
+      epoll_changed();                    /* the other way round is ready now */
+      if (!write)
+        memcpy((void *)(uintptr_t)buffer, &value, 8);
+      *done = 8;
+      return NULL;
+    }
+    if (at_once)
+      return write ? kernel_error(0x4D0, "DescEventFull:There is no room in that "
+                                         "counter yet")
+                   : kernel_error(0x4C6, "PipeEmpty:There is nothing to read yet");
+    if ((why = thread_interruption()) != NULL)
+      return why;
+    thread_sleep(1);
+  }
+}
+
+static const os_error_t *terminal_read(swi_t *s, uint64_t buffer, uint64_t length,
+                                       uint64_t *done)
+{
+  const terminal_driver_t *t = terminal_now();
+  terminal_line_t          how;
+  int64_t                  n;
+
+  if (length == 0) {
+    *done = 0;
+    return NULL;
+  }
+  how.buffer = (char *)(uintptr_t)buffer;
+  how.size = length - 1;
+  how.lowest = 32;
+  how.highest = 255;
+  how.flags = 0;
+  n = t->read_line(t->handle, &how);
+  if (n < 0) {
+    *done = 0;
+    return n == -(int64_t)TERMINAL_NOT_FOREGROUND
+               ? kernel_error(0x46C, "NotForeground:Only the foreground reads the keyboard")
+               : NULL;
+  }
+  /* A line ends with a newline, as a POSIX program reads it, not a CR. */
+  ((char *)(uintptr_t)buffer)[n] = '\n';
+  *done = (uint64_t)n + 1;
+  (void)s;
+  return NULL;
+}
+
+static const os_error_t *terminal_write(uint64_t buffer, uint64_t length, uint64_t *done)
+{
+  const char *from = (const char *)(uintptr_t)buffer;
+
+  for (uint64_t i = 0; i < length; i++)
+    output_char((int)(unsigned char)from[i]);
+  *done = length;
+  return NULL;
+}
+
+const os_error_t *swi_descriptor(swi_t *s)
+{
+  process_t        *me = process_self();
+  unsigned          fd = (unsigned)s->r[1];
+  open_file_t      *open;
+  const os_error_t *e = NULL;
+  uint64_t          state, done = 0;
+
+  if (me == NULL)
+    return kernel_error(0x4C3, "DescNotProgram:OS_Descriptor is for programs");
+
+  switch ((uint32_t)s->r[0]) {
+  case 0:                                  /* Read */
+  case 1: {                                /* Write */
+    bool     write = (uint32_t)s->r[0] == 1;
+    uint64_t buffer = s->r[2], length = s->r[3];
+    unsigned kind;
+    uint64_t at;
+
+    if (!memcheck(s, buffer, length, !write))
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    state = spinlock_acquire(&me->lock);
+    if ((open = open_of(me, fd)) == NULL) {
+      spinlock_release(&me->lock, state);
+      return bad_descriptor(fd);
+    }
+    kind = open->kind;
+    at = open->offset;
+    open->refs++;                          /* kept while this call runs */
+    spinlock_release(&me->lock, state);
+
+    if (kind == DESCRIPTOR_TIMER || kind == DESCRIPTOR_SIGNAL) {
+      if (write) {
+        e = kernel_error(0x4CD, "DescReadOnly:That descriptor is only read");
+      } else if (kind == DESCRIPTOR_TIMER) {
+        /* How many times it went off since it was last read, as a
+         * 64-bit count, and 0 if it has not gone off yet. */
+        uint64_t count = __atomic_exchange_n(&open->expiries, 0, __ATOMIC_ACQ_REL);
+        if (length < 8)
+          e = kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+        else if (count == 0 && (open->flags & O_NONBLOCK) != 0)
+          e = kernel_error(0x4C6, "PipeEmpty:There is nothing to read yet");
+        else {
+          while (count == 0) {            /* wait for it, interruptibly */
+            const os_error_t *why = thread_interruption();
+            if (why != NULL) {
+              e = why;
+              break;
+            }
+            thread_sleep(1);
+            count = __atomic_exchange_n(&open->expiries, 0, __ATOMIC_ACQ_REL);
+          }
+          if (e == NULL) {
+            memcpy((void *)(uintptr_t)buffer, &count, 8);
+            done = 8;
+          }
+        }
+      } else {
+        /* A signal of its own: taken from the task, as sigwait does. */
+        signal_info_t info;
+        int           sig = 0;
+        if (length < 128)
+          e = kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+        else if ((e = signal_wait(open->mask,
+                                  (open->flags & O_NONBLOCK) != 0 ? 0 : -1, &info,
+                                  &sig)) == NULL) {
+          uint8_t block[128];
+          signal_to_user(&info, block);
+          memcpy((void *)(uintptr_t)buffer, block, sizeof block);
+          done = 128;
+        }
+      }
+    } else if (kind == DESCRIPTOR_EVENT) {
+      e = event_io(me, open, write, buffer, length, &done);
+    } else if (kind == DESCRIPTOR_TERMINAL) {
+      e = write ? terminal_write(buffer, length, &done)
+                : terminal_read(s, buffer, length, &done);
+    } else if (kind == DESCRIPTOR_PIPE) {
+      bool now = (open->flags & O_NONBLOCK) != 0;
+      e = write ? pipe_write(open->pipe, buffer, length, now, &done)
+                : pipe_read(open->pipe, buffer, length, now, &done);
+    } else if (write) {
+      if ((open->flags & O_APPEND) != 0)
+        (void)vfs_extent(open->file, &at);
+      e = vfs_write(open->file, at, buffer, length);
+      done = e == NULL ? length : 0;
+    } else {
+      e = vfs_read(open->file, at, buffer, length, &done);
+    }
+    state = spinlock_acquire(&me->lock);
+    if (kind == DESCRIPTOR_FILE && e == NULL)
+      open->offset = at + done;
+    let_go(open);
+    spinlock_release(&me->lock, state);
+    if (e != NULL)
+      return e;
+    s->r[0] = done;
+    return NULL;
+  }
+  case 2: {                                /* Seek */
+    int64_t  where = (int64_t)s->r[2];
+    unsigned whence = (unsigned)s->r[3];
+    uint64_t size = 0, now;
+
+    state = spinlock_acquire(&me->lock);
+    if ((open = open_of(me, fd)) == NULL) {
+      spinlock_release(&me->lock, state);
+      return bad_descriptor(fd);
+    }
+    if (open->kind != DESCRIPTOR_FILE) {
+      spinlock_release(&me->lock, state);
+      return kernel_error(0x4C4, "DescNoSeek:Only a file can be seeked");
+    }
+    now = open->offset;
+    open->refs++;
+    spinlock_release(&me->lock, state);
+    if (whence == 2)
+      (void)vfs_extent(open->file, &size);
+    now = whence == 0 ? (uint64_t)where : whence == 1 ? now + (uint64_t)where
+                                                      : size + (uint64_t)where;
+    state = spinlock_acquire(&me->lock);
+    open->offset = now;
+    let_go(open);
+    spinlock_release(&me->lock, state);
+    s->r[0] = now;
+    return NULL;
+  }
+  case 3:                                  /* Close */
+    state = spinlock_acquire(&me->lock);
+    if ((open = open_of(me, fd)) == NULL) {
+      spinlock_release(&me->lock, state);
+      return bad_descriptor(fd);
+    }
+    me->descriptors->entry[fd].open = NULL;
+    me->descriptors->entry[fd].close_on_exec = false;
+    let_go(open);
+    spinlock_release(&me->lock, state);
+    return NULL;
+  case 4: {                                /* Duplicate */
+    int64_t want = (int64_t)s->r[2];       /* -1: the lowest free */
+    unsigned made = 0;
+
+    state = spinlock_acquire(&me->lock);
+    if ((open = open_of(me, fd)) == NULL) {
+      spinlock_release(&me->lock, state);
+      return bad_descriptor(fd);
+    }
+    if (want >= 0) {
+      if ((uint64_t)want >= DESCRIPTORS) {
+        spinlock_release(&me->lock, state);
+        return bad_descriptor((unsigned)want);
+      }
+      if (me->descriptors->entry[want].open != NULL)
+        let_go(me->descriptors->entry[want].open);
+      me->descriptors->entry[want].open = open;
+      me->descriptors->entry[want].close_on_exec = false;
+      open->refs++;
+      made = (unsigned)want;
+    } else {
+      unsigned i;
+      for (i = 0; i < DESCRIPTORS && me->descriptors->entry[i].open != NULL; i++)
+        ;
+      if (i == DESCRIPTORS) {
+        spinlock_release(&me->lock, state);
+        return kernel_error(0x4C2, "DescTooMany:A task may have 64 descriptors");
+      }
+      me->descriptors->entry[i].open = open;
+      open->refs++;
+      made = i;
+    }
+    spinlock_release(&me->lock, state);
+    s->r[0] = made;
+    return NULL;
+  }
+  case 5: {                                /* Control: close-on-exec, the flags */
+    unsigned what = (unsigned)s->r[2];
+    state = spinlock_acquire(&me->lock);
+    if ((open = open_of(me, fd)) == NULL) {
+      spinlock_release(&me->lock, state);
+      return bad_descriptor(fd);
+    }
+    switch (what) {
+    case 0:                                /* read close-on-exec */
+      s->r[0] = me->descriptors->entry[fd].close_on_exec ? 1 : 0;
+      break;
+    case 1:                                /* set it */
+      me->descriptors->entry[fd].close_on_exec = (s->r[3] & 1) != 0;
+      break;
+    case 2:                                /* read how it was opened */
+      s->r[0] = open->flags;
+      break;
+    default:
+      spinlock_release(&me->lock, state);
+      return kernel_error(0x4C5, "DescBadReason:Bad OS_Descriptor call");
+    }
+    spinlock_release(&me->lock, state);
+    return NULL;
+  }
+  case 6: {                                /* Stat */
+    uint8_t    block[128];
+    vfs_attr_t attr;
+    uint32_t   mode;
+    uint64_t   size = 0;
+
+    if (!memcheck(s, s->r[2], sizeof block, true))
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    state = spinlock_acquire(&me->lock);
+    if ((open = open_of(me, fd)) == NULL) {
+      spinlock_release(&me->lock, state);
+      return bad_descriptor(fd);
+    }
+    open->refs++;
+    spinlock_release(&me->lock, state);
+    memset(block, 0, sizeof block);
+    if (open->kind == DESCRIPTOR_FILE && open->file != NULL &&
+        vfs_get_attr(open->file->node, &attr) == NULL) {
+      /* The same block a name's Stat gives, so fstat and stat agree. */
+      (void)vfs_extent(open->file, &attr.size);
+      path_stat_block(&attr, block);
+    } else {
+      /* Not an object of a disc: it has a kind and nothing else.  A file
+       * whose attributes could not be read is left as a plain file. */
+      uint32_t links = 1;
+      switch (open->kind) {
+      case DESCRIPTOR_TERMINAL: mode = 0020620u; break;   /* S_IFCHR */
+      case DESCRIPTOR_PIPE:     mode = 0010600u; break;   /* S_IFIFO */
+      case DESCRIPTOR_FILE:     mode = 0100644u; break;   /* S_IFREG */
+      default:                  mode = 0010600u; break;   /* the rest read alike */
+      }
+      if (open->kind == DESCRIPTOR_FILE && open->file != NULL)
+        (void)vfs_extent(open->file, &size);
+      memcpy(block + 0, &mode, 4);
+      memcpy(block + 4, &links, 4);
+      memcpy(block + 8, &size, 8);
+    }
+    state = spinlock_acquire(&me->lock);
+    let_go(open);
+    spinlock_release(&me->lock, state);
+    memcpy((void *)(uintptr_t)s->r[2], block, sizeof block);
+    return NULL;
+  }
+  case 7:                                  /* Truncate */
+    state = spinlock_acquire(&me->lock);
+    if ((open = open_of(me, fd)) == NULL) {
+      spinlock_release(&me->lock, state);
+      return bad_descriptor(fd);
+    }
+    if (open->kind != DESCRIPTOR_FILE) {
+      spinlock_release(&me->lock, state);
+      return kernel_error(0x4C4, "DescNoSeek:Only a file can be seeked");
+    }
+    open->refs++;
+    spinlock_release(&me->lock, state);
+    e = vfs_set_extent(open->file, s->r[2]);
+    state = spinlock_acquire(&me->lock);
+    let_go(open);
+    spinlock_release(&me->lock, state);
+    return e;
+  case 16: {                               /* TerminalControl */
+    unsigned what = (unsigned)s->r[2];
+    uint64_t size = what == TERMINAL_GET_WINDOW || what == TERMINAL_SET_WINDOW
+                        ? TERMINAL_WINDOW_SIZE
+                        : TERMINAL_MODES_SIZE;
+    uint8_t  block[TERMINAL_MODES_SIZE];
+    bool     setting = what == TERMINAL_SET_MODES || what == TERMINAL_SET_WINDOW;
+    const terminal_driver_t *t;
+
+    if (what > TERMINAL_SET_WINDOW)
+      return kernel_error(0x4C5, "DescBadReason:Bad OS_Descriptor call");
+    if (!memcheck(s, s->r[3], size, !setting))
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    state = spinlock_acquire(&me->lock);
+    open = open_of(me, fd);
+    if (open == NULL || open->kind != DESCRIPTOR_TERMINAL) {
+      spinlock_release(&me->lock, state);
+      return open == NULL ? bad_descriptor(fd)
+                          : kernel_error(0x4CF, "DescNotTerminal:That is not a terminal");
+    }
+    spinlock_release(&me->lock, state);
+    if (setting)
+      memcpy(block, (const void *)(uintptr_t)s->r[3], (size_t)size);
+    else
+      memset(block, 0, sizeof block);
+    t = terminal_now();
+    if ((e = t->control(t->handle, what, block)) != NULL)
+      return e;
+    if (!setting)
+      memcpy((void *)(uintptr_t)s->r[3], block, (size_t)size);
+    return NULL;
+  }
+  case 13: {                               /* TimerCreate: a timer as a descriptor */
+    open_file_t *open_timer;
+    fdtimer_t   *ft;
+    unsigned     made_fd = 0;
+
+    if ((uint32_t)s->r[1] != 0 && (uint32_t)s->r[1] != 1 && (uint32_t)s->r[1] != 7)
+      return kernel_error(0x472, "ClockNoSleep:Sleeping is on clocks 0, 1 and 7");
+    if ((ft = system_heap_claim(sizeof *ft)) == NULL)
+      return kernel_error(0x184, "NoSpace:Not enough memory for a timer");
+    memset(ft, 0, sizeof *ft);
+    ft->kt.fire = timer_expired;
+    if ((open_timer = descriptor_open_file(NULL, O_RDONLY | (unsigned)s->r[2], 0)) == NULL) {
+      system_heap_free(ft);
+      return kernel_error(0x184, "NoSpace:Not enough memory for a timer");
+    }
+    open_timer->kind = DESCRIPTOR_TIMER;
+    open_timer->timer = ft;
+    ft->open = open_timer;
+    if ((e = descriptor_give(me, open_timer, ((unsigned)s->r[2] & O_CLOEXEC) != 0,
+                             &made_fd)) != NULL) {
+      let_go(open_timer);
+      return e;
+    }
+    s->r[0] = made_fd;
+    return NULL;
+  }
+  case 14: {                               /* TimerSet: arm or disarm it */
+    fdtimer_t *ft;
+    state = spinlock_acquire(&me->lock);
+    if ((open = open_of(me, fd)) == NULL || open->kind != DESCRIPTOR_TIMER) {
+      spinlock_release(&me->lock, state);
+      return open == NULL ? bad_descriptor(fd)
+                          : kernel_error(0x4CE, "DescNotTimer:That is not a timer");
+    }
+    ft = open->timer;
+    open->interval = (int64_t)s->r[3];
+    open->refs++;
+    spinlock_release(&me->lock, state);
+    (void)timers_remove(&ft->kt);
+    if ((int64_t)s->r[2] > 0)
+      timers_add(&ft->kt, clock_monotonic_ns() + s->r[2]);
+    state = spinlock_acquire(&me->lock);
+    let_go(open);
+    spinlock_release(&me->lock, state);
+    return NULL;
+  }
+  case 15: {                               /* SignalCreate: signals as a descriptor */
+    open_file_t *open_signal;
+    unsigned     made_fd = 0;
+
+    if ((open_signal = descriptor_open_file(NULL, O_RDONLY | (unsigned)s->r[2], 0)) == NULL)
+      return kernel_error(0x184, "NoSpace:Not enough memory for a descriptor");
+    open_signal->kind = DESCRIPTOR_SIGNAL;
+    open_signal->mask = s->r[1];
+    if ((e = descriptor_give(me, open_signal, ((unsigned)s->r[2] & O_CLOEXEC) != 0,
+                             &made_fd)) != NULL) {
+      let_go(open_signal);
+      return e;
+    }
+    s->r[0] = made_fd;
+    return NULL;
+  }
+  case 17: {                               /* EventCreate: a counter as a descriptor */
+    open_file_t *open_event;
+    unsigned     made_fd = 0;
+    unsigned     how = (unsigned)s->r[2];
+
+    if (s->r[1] > EVENT_MOST)
+      return kernel_error(0x4D1, "DescEventValue:An event counter is not added to by "
+                                 "&FFFFFFFFFFFFFFFF");
+    if ((open_event = descriptor_open_file(NULL, O_RDWR | (how & (O_NONBLOCK | O_CLOEXEC)),
+                                           0)) == NULL)
+      return kernel_error(0x184, "NoSpace:Not enough memory for a descriptor");
+    open_event->kind = DESCRIPTOR_EVENT;
+    open_event->event_flags = how & EFD_SEMAPHORE;
+    open_event->count = s->r[1];
+    if ((e = descriptor_give(me, open_event, (how & O_CLOEXEC) != 0, &made_fd)) != NULL) {
+      let_go(open_event);
+      return e;
+    }
+    s->r[0] = made_fd;
+    return NULL;
+  }
+  case 10: {                               /* PollCreate */
+    struct epoll *made = epoll_new();
+    open_file_t  *open_epoll;
+    unsigned      made_fd = 0;
+
+    if (made == NULL)
+      return kernel_error(0x184, "NoSpace:Not enough memory for an event queue");
+    if ((open_epoll = descriptor_open_file(NULL, O_RDWR, 0)) == NULL) {
+      epoll_free(made);
+      return kernel_error(0x184, "NoSpace:Not enough memory for an event queue");
+    }
+    open_epoll->kind = DESCRIPTOR_EPOLL;
+    open_epoll->epoll = made;
+    if ((e = descriptor_give(me, open_epoll, ((unsigned)s->r[1] & O_CLOEXEC) != 0,
+                             &made_fd)) != NULL) {
+      let_go(open_epoll);
+      return e;
+    }
+    s->r[0] = made_fd;
+    return NULL;
+  }
+  case 11: {                               /* PollControl */
+    struct epoll *which;
+    state = spinlock_acquire(&me->lock);
+    if ((open = open_of(me, fd)) == NULL || open->kind != DESCRIPTOR_EPOLL) {
+      spinlock_release(&me->lock, state);
+      return open == NULL ? bad_descriptor(fd)
+                          : kernel_error(0x4C9, "PollNotQueue:That is not an event queue");
+    }
+    which = open->epoll;
+    if (open_of(me, (unsigned)s->r[3]) == NULL) {
+      spinlock_release(&me->lock, state);
+      return bad_descriptor((unsigned)s->r[3]);
+    }
+    e = epoll_control(which, (unsigned)s->r[2], (unsigned)s->r[3], (uint32_t)s->r[4],
+                      s->r[5]);
+    spinlock_release(&me->lock, state);
+    return e;
+  }
+  case 12: {                               /* PollWait */
+    epoll_event_t events[16];
+    struct epoll *which;
+    unsigned      most = (unsigned)s->r[3], got = 0;
+
+    if (most > 16)
+      most = 16;
+    if (!memcheck(s, s->r[2], (uint64_t)most * sizeof events[0], true))
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    state = spinlock_acquire(&me->lock);
+    if ((open = open_of(me, fd)) == NULL || open->kind != DESCRIPTOR_EPOLL) {
+      spinlock_release(&me->lock, state);
+      return open == NULL ? bad_descriptor(fd)
+                          : kernel_error(0x4C9, "PollNotQueue:That is not an event queue");
+    }
+    which = open->epoll;
+    open->refs++;
+    spinlock_release(&me->lock, state);
+    e = epoll_wait(me, which, events, most, (int64_t)s->r[4], &got);
+    state = spinlock_acquire(&me->lock);
+    let_go(open);
+    spinlock_release(&me->lock, state);
+    if (e != NULL)
+      return e;
+    memcpy((void *)(uintptr_t)s->r[2], events, (size_t)got * sizeof events[0]);
+    s->r[0] = got;
+    return NULL;
+  }
+  case 9: {                                /* Pipe */
+    struct pipe *made = pipe_new();
+    open_file_t *reading, *writing;
+    unsigned     read_fd = 0, write_fd = 0;
+
+    if (!memcheck(s, s->r[1], 8, true))
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    if (made == NULL)
+      return kernel_error(0x184, "NoSpace:Not enough memory for a pipe");
+    reading = descriptor_open_file(NULL, O_RDONLY | (unsigned)s->r[2], 0);
+    writing = descriptor_open_file(NULL, O_WRONLY | (unsigned)s->r[2], 0);
+    if (reading == NULL || writing == NULL) {
+      system_heap_free(reading);
+      system_heap_free(writing);
+      pipe_end_closed(made, false);
+      pipe_end_closed(made, true);
+      return kernel_error(0x184, "NoSpace:Not enough memory for a pipe");
+    }
+    reading->kind = writing->kind = DESCRIPTOR_PIPE;
+    reading->pipe = writing->pipe = made;
+    if ((e = descriptor_give(me, reading, ((unsigned)s->r[2] & O_CLOEXEC) != 0,
+                             &read_fd)) != NULL) {
+      let_go(reading);
+      let_go(writing);
+      return e;
+    }
+    if ((e = descriptor_give(me, writing, ((unsigned)s->r[2] & O_CLOEXEC) != 0,
+                             &write_fd)) != NULL) {
+      let_go(writing);
+      return e;
+    }
+    {
+      uint32_t pair[2] = { read_fd, write_fd };
+      memcpy((void *)(uintptr_t)s->r[1], pair, sizeof pair);
+    }
+    return NULL;
+  }
+  case 8:                                  /* IsTerminal */
+    state = spinlock_acquire(&me->lock);
+    open = open_of(me, fd);
+    s->r[0] = open != NULL && open->kind == DESCRIPTOR_TERMINAL ? 1 : 0;
+    spinlock_release(&me->lock, state);
+    return open != NULL ? NULL : bad_descriptor(fd);
+  default:
+    return kernel_error(0x4C5, "DescBadReason:Bad OS_Descriptor call");
+  }
+}

@@ -1,0 +1,525 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* A task's timers (h.tasktimers).
+ *
+ * Each task has, once it first asks for one, a block of its timers: up to
+ * 32 of POSIX's, and its three interval timers.  Their settings are under
+ * the task's lock; each has a kernel timer (h.timers), which is how it
+ * goes off.  A timer on CPU time has no deadline of its own: the tick
+ * counts it down, and when it reaches 0 sets that kernel timer for now,
+ * so that what it does is still done in the timer thread.
+ *
+ * Its routine takes the task's lock, so a timer is never removed from the
+ * kernel's (timers_remove, which waits for that routine) with the task's
+ * lock held; and a setting changed while the routine runs is told from
+ * one it left by a count, gen, so that the routine does not set again
+ * what has just been changed. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "clock.h"
+#include "kmessages.h"
+#include "log.h"
+#include "process.h"
+#include "signal.h"
+#include "stdio.h"
+#include "string.h"
+#include "tasktimers.h"
+#include "thread.h"
+#include "timer.h"
+#include "timers.h"
+
+typedef struct ptimer {
+  ktimer_t        kt;             /* first: its routine finds the timer from it */
+  process_t      *p;
+  unsigned        id;             /* POSIX's, or TASK_TIMERS + n for interval timer n */
+  unsigned        clock;          /* CLOCK_ */
+  unsigned        notify;         /* TIMER_NOTIFY_ */
+  int             sig, code;      /* the signal, and its si_code */
+  uint64_t        value;
+  unsigned        thread;         /* the thread it tells, or whose CPU time it counts */
+  bool            used, armed;
+  int64_t         interval;       /* nanoseconds, 0 for once */
+  bool            real_absolute;  /* set to a date and time: kept at it if the clock is set */
+  int64_t         real_when;      /* that date and time */
+  int64_t         cpu_left;       /* on CPU time: what is left, counted down at each tick */
+  unsigned        overrun;        /* expiries while its signal waited */
+  unsigned        overrun_last;   /* those counted as its last signal was taken */
+  bool            waiting;        /* its signal is queued, not yet taken */
+  unsigned        gen;            /* counted up whenever its setting changes */
+} ptimer_t;
+
+typedef struct tasktimers {
+  ptimer_t posix[TASK_TIMERS];
+  ptimer_t interval[3];           /* ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF */
+  unsigned cpu_armed;             /* how many on CPU time are armed, for the tick */
+} tasktimers_t;
+
+static const os_error_t *no_timer(unsigned id)
+{
+  char number[16];
+  snprintf(number, sizeof number, "%u", id);
+  return kernel_error(0x480, "NoTimer:There is no timer %0 in this task", number);
+}
+
+static bool on_cpu_time(unsigned clock)
+{
+  return clock == CLOCK_PROCESS_CPUTIME_ID || clock == CLOCK_THREAD_CPUTIME_ID;
+}
+
+/* The task's block, made on first use; NULL if there is not the memory.
+ * With p's lock not held: the heap is not claimed under it. */
+static tasktimers_t *block_of(process_t *p)
+{
+  tasktimers_t *b = __atomic_load_n(&p->timers, __ATOMIC_ACQUIRE);
+  uint64_t      state;
+
+  if (b != NULL)
+    return b;
+  if ((b = system_heap_claim(sizeof *b)) == NULL)
+    return NULL;
+  memset(b, 0, sizeof *b);
+  state = spinlock_acquire(&p->lock);
+  if (p->timers == NULL) {
+    __atomic_store_n(&p->timers, b, __ATOMIC_RELEASE);
+    b = NULL;
+  }
+  spinlock_release(&p->lock, state);
+  system_heap_free(b);                    /* another thread made it first */
+  return p->timers;
+}
+
+/* In the timer thread: the timer has expired. */
+static void expired(ktimer_t *kt)
+{
+  ptimer_t     *t = (ptimer_t *)kt;
+  process_t    *p = t->p;
+  signal_info_t info;
+  uint64_t      state;
+  unsigned      gen;
+  bool          send = false;
+
+  state = spinlock_acquire(&p->lock);
+  gen = t->gen;
+  if (!t->armed) {
+    spinlock_release(&p->lock, state);
+    return;                               /* disarmed as it went off */
+  }
+  /* Its signal, unless the last one is still waiting: then an overrun. */
+  if (t->notify != TIMER_NOTIFY_NONE) {
+    if (t->waiting && t->code == SI_TIMER)
+      t->overrun++;
+    else {
+      t->waiting = t->code == SI_TIMER;
+      send = true;
+    }
+  }
+  memset(&info, 0, sizeof info);
+  info.signo = t->sig;
+  info.code = t->code;
+  info.timer = (int32_t)t->id;
+  info.value = t->value;
+  spinlock_release(&p->lock, state);
+
+  if (send)
+    (void)signal_send(p, t->notify == TIMER_NOTIFY_THREAD ? t->thread : 0, &info);
+
+  /* Again, if it repeats and nobody changed it meanwhile. */
+  state = spinlock_acquire(&p->lock);
+  if (t->gen == gen && t->armed) {
+    if (t->interval == 0) {
+      t->armed = false;
+      if (on_cpu_time(t->clock) && p->timers->cpu_armed > 0)
+        p->timers->cpu_armed--;
+    } else if (on_cpu_time(t->clock)) {
+      t->cpu_left = t->interval;          /* counted down by the tick again */
+    } else {
+      /* On its period, not drifting; any whole periods missed are
+       * overruns, not a burst of signals. */
+      uint64_t next = t->kt.when + (uint64_t)t->interval, now = clock_monotonic_ns();
+      while (next <= now) {
+        next += (uint64_t)t->interval;
+        if (t->code == SI_TIMER)
+          t->overrun++;
+      }
+      t->real_absolute = false;
+      spinlock_release(&p->lock, state);
+      timers_add(&t->kt, next);
+      return;
+    }
+  }
+  spinlock_release(&p->lock, state);
+}
+
+static ptimer_t *find(tasktimers_t *b, unsigned id)
+{
+  if (b == NULL || id >= TASK_TIMERS || !b->posix[id].used)
+    return NULL;
+  return &b->posix[id];
+}
+
+const os_error_t *tasktimers_create(process_t *p, unsigned clock, unsigned notify, int sig,
+                                    uint64_t value, unsigned thread, unsigned *id)
+{
+  tasktimers_t *b;
+  uint64_t      state;
+  unsigned      n;
+
+  if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC && clock != CLOCK_BOOTTIME &&
+      !on_cpu_time(clock))
+    return kernel_error(0x470, "BadClock:Not a clock OS_Clock knows");
+  if (notify > TIMER_NOTIFY_THREAD)
+    return kernel_error(0x482, "BadNotify:Not a way for a timer to tell: 0 a signal, 1 "
+                        "nothing, 2 a thread");
+  if (notify != TIMER_NOTIFY_NONE && (sig < 1 || sig > SIGNAL_COUNT))
+    return kernel_error(0x474, "BadSignal:Not a signal: they are 1 to 64");
+  if (notify == TIMER_NOTIFY_THREAD && !thread_with_id(thread, p, NULL, NULL))
+    return kernel_error(0x462, "NoThread:There is no thread in this task");
+  if ((b = block_of(p)) == NULL)
+    return kernel_error(0x184, "NoSpace:Not enough memory for a timer");
+  state = spinlock_acquire(&p->lock);
+  for (n = 0; n < TASK_TIMERS && b->posix[n].used; n++)
+    ;
+  if (n == TASK_TIMERS) {
+    spinlock_release(&p->lock, state);
+    return kernel_error(0x481, "TooManyTimers:A task may have 32 timers");
+  }
+  {
+    ptimer_t *t = &b->posix[n];
+    unsigned  gen = t->gen;
+    memset(t, 0, sizeof *t);
+    t->gen = gen + 1;
+    t->kt.fire = expired;
+    t->p = p;
+    t->id = n;
+    t->clock = clock;
+    t->notify = notify;
+    t->sig = sig;
+    t->code = SI_TIMER;
+    t->value = value;
+    /* A timer on a thread's CPU time counts the thread that made it. */
+    t->thread = notify == TIMER_NOTIFY_THREAD ? thread : thread_self()->id;
+    t->used = true;
+  }
+  spinlock_release(&p->lock, state);
+  *id = n;
+  return NULL;
+}
+
+/* With p's lock held: what is left of t, and its interval. */
+static void left_of(const ptimer_t *t, int64_t *left, int64_t *interval)
+{
+  *interval = t->interval;
+  if (!t->armed)
+    *left = 0;
+  else if (on_cpu_time(t->clock))
+    *left = t->cpu_left > 0 ? t->cpu_left : 1;
+  else {
+    uint64_t now = clock_monotonic_ns();
+    *left = t->kt.when > now ? (int64_t)(t->kt.when - now) : 1;
+  }
+}
+
+/* Arm or disarm t: first is from now, or absolute on its clock, and 0
+ * disarms it.  The kernel timer is set or removed with p's lock let go. */
+static void arm(process_t *p, ptimer_t *t, bool absolute, int64_t first, int64_t interval,
+                int64_t *old_left, int64_t *old_interval)
+{
+  tasktimers_t *b = p->timers;
+  uint64_t      state, when = 0;
+  bool          was_cpu;
+
+  /* The clock's time now, read before the lock, as CPU time is read under
+   * the table of threads' lock, which is never taken inside a task's. */
+  int64_t now_clock = 0;
+  if (absolute) {
+    if (t->clock == CLOCK_REALTIME)
+      now_clock = clock_realtime_ns();
+    else if (t->clock == CLOCK_PROCESS_CPUTIME_ID)
+      now_clock = (int64_t)clock_ticks_to_ns(
+          __atomic_load_n(&p->cpu_ticks_ended, __ATOMIC_RELAXED) + thread_cpu_ticks_of(p));
+    else if (t->clock == CLOCK_THREAD_CPUTIME_ID)
+      now_clock = (int64_t)clock_ticks_to_ns(thread_cpu_ticks_self());
+    else
+      now_clock = (int64_t)clock_monotonic_ns();
+  }
+
+  /* Whatever CPU time has gone since the last charge belongs to the
+   * timers as they are now, not to the one about to be armed. */
+  if (on_cpu_time(t->clock))
+    tasktimers_charge(thread_self());
+  state = spinlock_acquire(&p->lock);
+  if (old_left != NULL)
+    left_of(t, old_left, old_interval);
+  was_cpu = t->armed && on_cpu_time(t->clock);
+  t->gen++;
+  t->armed = first != 0;
+  t->interval = interval > 0 ? interval : 0;
+  t->real_absolute = false;
+  t->overrun = 0;
+  if (t->armed) {
+    int64_t from_now = absolute ? first - now_clock : first;
+    if (from_now < 1)
+      from_now = 1;                       /* already past: at once */
+    if (on_cpu_time(t->clock))
+      t->cpu_left = from_now;
+    else {
+      when = clock_monotonic_ns() + (uint64_t)from_now;
+      if (absolute && t->clock == CLOCK_REALTIME) {
+        t->real_absolute = true;
+        t->real_when = first;
+      }
+    }
+  }
+  if (was_cpu && b->cpu_armed > 0)
+    b->cpu_armed--;
+  if (t->armed && on_cpu_time(t->clock))
+    b->cpu_armed++;
+  spinlock_release(&p->lock, state);
+
+  (void)timers_remove(&t->kt);            /* whatever it was set for before */
+  if (when != 0)
+    timers_add(&t->kt, when);
+}
+
+const os_error_t *tasktimers_set(process_t *p, unsigned id, bool absolute, int64_t first,
+                                 int64_t interval, int64_t *old_left, int64_t *old_interval)
+{
+  ptimer_t *t = find(p->timers, id);
+
+  if (t == NULL)
+    return no_timer(id);
+  arm(p, t, absolute, first, interval, old_left, old_interval);
+  return NULL;
+}
+
+const os_error_t *tasktimers_read(process_t *p, unsigned id, int64_t *left, int64_t *interval,
+                                  unsigned *overrun)
+{
+  ptimer_t *t = find(p->timers, id);
+  uint64_t  state;
+
+  if (t == NULL)
+    return no_timer(id);
+  state = spinlock_acquire(&p->lock);
+  left_of(t, left, interval);
+  *overrun = t->overrun_last;
+  spinlock_release(&p->lock, state);
+  return NULL;
+}
+
+const os_error_t *tasktimers_delete(process_t *p, unsigned id)
+{
+  ptimer_t *t = find(p->timers, id);
+  uint64_t  state;
+
+  if (t == NULL)
+    return no_timer(id);
+  state = spinlock_acquire(&p->lock);
+  if (t->armed && on_cpu_time(t->clock) && p->timers->cpu_armed > 0)
+    p->timers->cpu_armed--;
+  t->armed = false;
+  t->gen++;
+  spinlock_release(&p->lock, state);
+  (void)timers_remove(&t->kt);            /* and waits for its routine, if running */
+  state = spinlock_acquire(&p->lock);
+  t->used = false;
+  spinlock_release(&p->lock, state);
+  return NULL;
+}
+
+const os_error_t *tasktimers_interval(process_t *p, unsigned which, int64_t first,
+                                      int64_t interval, int64_t *old_left,
+                                      int64_t *old_interval)
+{
+  static const int      signals[3] = { SIGALRM, SIGVTALRM, SIGPROF };
+  static const unsigned clocks[3] = { CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID,
+                                      CLOCK_PROCESS_CPUTIME_ID };
+  tasktimers_t *b;
+  ptimer_t     *t;
+
+  if (which > 2)
+    return kernel_error(0x473, "ClockBadReason:Bad OS_Clock call");
+  if ((b = block_of(p)) == NULL)
+    return kernel_error(0x184, "NoSpace:Not enough memory for a timer");
+  t = &b->interval[which];
+  if (!t->used) {
+    uint64_t state = spinlock_acquire(&p->lock);
+    if (!t->used) {
+      t->kt.fire = expired;
+      t->p = p;
+      t->id = TASK_TIMERS + which;
+      t->clock = clocks[which];
+      t->notify = TIMER_NOTIFY_SIGNAL;
+      t->sig = signals[which];
+      t->code = SI_KERNEL;                /* as Linux sends an interval timer's */
+      t->used = true;
+    }
+    spinlock_release(&p->lock, state);
+  }
+  if (first < 0) {                        /* only to read it */
+    uint64_t state = spinlock_acquire(&p->lock);
+    left_of(t, old_left, old_interval);
+    spinlock_release(&p->lock, state);
+    return NULL;
+  }
+  arm(p, t, false, first, interval, old_left, old_interval);
+  return NULL;
+}
+
+/* With p's lock held: t's CPU time counted by ns; true if it ran out. */
+static bool count_down(ptimer_t *t, uint64_t ns)
+{
+  if (!t->used || !t->armed || !on_cpu_time(t->clock) || t->cpu_left <= 0)
+    return false;
+  t->cpu_left -= (int64_t)ns;
+  return t->cpu_left <= 0;
+}
+
+void tasktimers_charge(thread_t *thread)
+{
+  process_t    *p = thread != NULL ? thread->process : NULL;
+  tasktimers_t *b;
+  ptimer_t     *out[TASK_TIMERS + 3];
+  unsigned      n = 0;
+  uint64_t      state, counter, used, ns;
+
+  if (p == NULL)
+    return;
+  /* What it has used, measured, not a whole tick: a timer must never go
+   * off before its time. */
+  counter = timer_count();
+  used = thread->cpu_ticks + (thread->ran_since != 0 ? counter - thread->ran_since : 0);
+  if (used <= thread->cpu_counted)
+    return;
+  ns = clock_ticks_to_ns(used - thread->cpu_counted);
+  thread->cpu_counted = used;
+  if ((b = __atomic_load_n(&p->timers, __ATOMIC_ACQUIRE)) == NULL ||
+      __atomic_load_n(&b->cpu_armed, __ATOMIC_RELAXED) == 0)
+    return;                               /* counted, but nothing to count down */
+  state = spinlock_acquire(&p->lock);
+  for (unsigned i = 0; i < TASK_TIMERS; i++) {
+    ptimer_t *t = &b->posix[i];
+    if (t->clock == CLOCK_THREAD_CPUTIME_ID && t->thread != thread->id)
+      continue;                           /* another thread's CPU time */
+    if (count_down(t, ns))
+      out[n++] = t;
+  }
+  for (unsigned i = 1; i < 3; i++)
+    if (count_down(&b->interval[i], ns))
+      out[n++] = &b->interval[i];
+  spinlock_release(&p->lock, state);
+  /* Run out: each done in the timer thread, as any other timer is. */
+  for (unsigned i = 0; i < n; i++)
+    timers_add(&out[i]->kt, clock_monotonic_ns());
+}
+
+typedef struct {
+  process_t *list[64];
+  unsigned   n;
+} tasks_t;
+
+static void with_timers(process_t *p, void *arg)
+{
+  tasks_t *t = arg;
+  if (p->timers != NULL && t->n < 64) {
+    p->pins++;                            /* under the table's lock: kept for the walk */
+    t->list[t->n++] = p;
+  }
+}
+
+void tasktimers_clock_set(void)
+{
+  tasks_t tasks;
+
+  tasks.n = 0;
+  process_each(with_timers, &tasks);
+  for (unsigned i = 0; i < tasks.n; i++) {
+    process_t    *p = tasks.list[i];
+    tasktimers_t *b = p->timers;
+    int64_t       real = clock_realtime_ns();
+    uint64_t      mono = clock_monotonic_ns();
+
+    for (unsigned k = 0; k < TASK_TIMERS; k++) {
+      ptimer_t *t = &b->posix[k];
+      uint64_t  state = spinlock_acquire(&p->lock), when = 0;
+      if (t->used && t->armed && t->real_absolute) {
+        int64_t from_now = t->real_when - real;
+        when = mono + (uint64_t)(from_now > 1 ? from_now : 1);
+      }
+      spinlock_release(&p->lock, state);
+      if (when != 0)
+        timers_add(&t->kt, when);         /* moved to keep its date and time */
+    }
+    process_unpin(p);
+  }
+}
+
+void tasktimers_taken(process_t *p, signal_info_t *info)
+{
+  tasktimers_t *b = p->timers;
+  ptimer_t     *t;
+
+  if (info->code != SI_TIMER || b == NULL || info->timer < 0 || info->timer >= TASK_TIMERS)
+    return;
+  t = &b->posix[info->timer];
+  /* With p's lock held, by the caller (the signal queue's). */
+  info->status = (int32_t)t->overrun;
+  t->overrun_last = t->overrun;
+  t->overrun = 0;
+  t->waiting = false;
+}
+
+void tasktimers_free(process_t *p)
+{
+  tasktimers_t *b = p->timers;
+
+  if (b == NULL)
+    return;
+  for (unsigned i = 0; i < TASK_TIMERS; i++)
+    if (b->posix[i].used)
+      (void)timers_remove(&b->posix[i].kt);
+  for (unsigned i = 0; i < 3; i++)
+    if (b->interval[i].used)
+      (void)timers_remove(&b->interval[i].kt);
+  p->timers = NULL;
+  system_heap_free(b);
+}
+
+void tasktimers_inherit(process_t *p, process_t *from)
+{
+  tasktimers_t *b = from->timers;
+
+  if (b == NULL)
+    return;
+  /* Its interval timers go on, as POSIX's exec keeps them. */
+  for (unsigned i = 0; i < 3; i++) {
+    ptimer_t *t = &b->interval[i];
+    int64_t   left = 0, interval = 0;
+    uint64_t  state;
+    if (!t->used)
+      continue;
+    state = spinlock_acquire(&from->lock);
+    left_of(t, &left, &interval);
+    spinlock_release(&from->lock, state);
+    if (left > 0)
+      (void)tasktimers_interval(p, i, left, interval, NULL, NULL);
+  }
+}
