@@ -1,0 +1,120 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# CLib, the C library for RiscOS-64 (AArch64): the RISC OS interface and
+# standard C, in one library.  See ReadMe.
+#
+#   gmake          build work/libclib.a and the headers in work/inc
+#   gmake test     also build the portable parts on the host and compare
+#                  them with the host's C library
+#   gmake clean
+
+include ../../../Tools/mk/aarch64.mk
+
+HOSTCC   ?= cc
+
+WORK     := work
+INC      := $(WORK)/inc
+OBJ      := $(WORK)/o
+
+# The RISC OS interface (SWIs, kernel.h, modules' veneers, ResourceFS and
+# MessageTrans): it calls nothing but itself, so standard C, built on it,
+# never becomes something it needs.  The one exception is main, which
+# only a runnable module's start entry (c.modstart) calls.
+OS_SOURCES := swi kernel swix modbadswi modstart resourcefiles messages
+OS_OBJECTS := $(addprefix $(OBJ)/,$(addsuffix .o,$(OS_SOURCES)))
+OS_ALLOWED := main
+
+# Standard C, and the C runtime.
+SOURCES  := string format sprintf stdout strtol qsort abs malloc assert abort \
+            runtime start errno time threads mtx cnd once tss exit getenv signal fileio stdiofile termios mman posix
+OBJECTS  := $(OS_OBJECTS) $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/errnos.o
+
+# The OS's SWI numbers (swinums_os.h, -n) and each OS error's errno
+# (errnos.c, -e; Doc.Interface.Programs, rule 3) come from the kernel's SWI
+# definitions, through Tools.swigen (Doc.Interface.ABI, "The SWI
+# definitions").
+TOOLS    := ../../../Tools
+SWIGEN   := $(TOOLS)/work/bin/swigen
+OS_SWIS  := ../../Kernel/SWIs
+
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(INC)
+
+.PHONY: all headers test clean FORCE
+.SECONDARY:
+
+all: $(WORK)/libclib.a
+
+headers: $(INC)/swinums_os.h
+	$(call link_headers,$(INC))
+
+$(INC)/swinums_os.h: $(OS_SWIS) $(SWIGEN)
+	@mkdir -p $(INC)
+	$(SWIGEN) -n $@ $(OS_SWIS)
+
+$(OBJ)/%.o: c/% | headers
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+$(SWIGEN): FORCE
+	@$(MAKE) -s -C $(TOOLS)
+
+FORCE:
+
+$(OBJ)/errnos.c: $(OS_SWIS) $(SWIGEN)
+	@mkdir -p $(OBJ)
+	$(SWIGEN) -e $@ $(OS_SWIS)
+
+$(OBJ)/errnos.o: $(OBJ)/errnos.c | headers
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(WORK)/libclib.a: $(OBJECTS)
+	@defined="$$($(NM) -g --defined-only $(OS_OBJECTS) | awk 'NF == 3 {print $$3}' | tr '\n' ' ')"; \
+	 for u in $$($(NM) -u $(OS_OBJECTS) | awk 'NF == 2 {print $$2}' | sort -u); do \
+	   case " $$defined $(OS_ALLOWED) " in \
+	     *" $$u "*) ;; \
+	     *) echo "CLib's RISC OS interface calls $$u, which it does not define"; exit 1;; \
+	   esac; \
+	 done
+	rm -f $@
+	$(AR) rcs $@ $^
+
+# --- host tests ---------------------------------------------------------
+#
+# The portable parts, built for the host under renamed symbols
+# (test/h/rename) and compared with the host's C library.
+
+HOST     := $(WORK)/host
+PORTABLE := string format sprintf strtol qsort abs
+HCFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -fno-builtin \
+            -fsanitize=address,undefined -fno-sanitize-recover=all
+
+$(HOST)/%.o: c/% test/h/rename | headers
+	@mkdir -p $(HOST)
+	$(HOSTCC) $(HCFLAGS) -include test/h/rename -I$(INC) -x c -c -o $@ $<
+
+$(HOST)/t_clib.o: test/c/t_clib
+	@mkdir -p $(HOST)
+	$(HOSTCC) $(HCFLAGS) -x c -c -o $@ $<
+
+$(HOST)/t_clib: $(HOST)/t_clib.o $(addprefix $(HOST)/,$(addsuffix .o,$(PORTABLE)))
+	$(HOSTCC) $(HCFLAGS) -o $@ $^
+
+test: all $(HOST)/t_clib
+	$(HOST)/t_clib
+
+-include $(DEPENDENCIES)
+
+clean:
+	rm -rf $(WORK)

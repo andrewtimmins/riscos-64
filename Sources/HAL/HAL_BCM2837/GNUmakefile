@@ -1,0 +1,87 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# HAL_BCM2837, the RiscOS-64 HAL for the Raspberry Pi 3.  See ReadMe.
+#
+#   gmake          build work/hal.elf
+#   gmake TEST_FAULT=alignment
+#                  a test build, in work/test-alignment, that provokes an
+#                  alignment fault before the UART starts, so the exception
+#                  report can be checked (Images.BCM2837, gmake test)
+#   gmake clean
+
+include ../../../Tools/mk/aarch64.mk
+
+KERNEL   := ../../Kernel
+AARCH64  := ../../Lib/AArch64
+CLIB     := ../../Lib/CLib
+WORK     := work
+INC      := $(WORK)/inc
+
+C_SOURCES := boot init board mailbox uart log entries exception irq serial timer smp
+S_SOURCES := start entries
+
+# A test build: its own objects and ELF, and c.testfault.
+ifneq ($(TEST_FAULT),)
+  BUILD    := $(WORK)/test-$(TEST_FAULT)
+  C_SOURCES += testfault
+  TESTFLAGS := -DHAL_TEST_FAULT -DHAL_TEST_FAULT_$(TEST_FAULT)
+else
+  BUILD    := $(WORK)
+endif
+OBJ      := $(BUILD)/o
+OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .s.o,$(S_SOURCES)) $(addsuffix .o,$(C_SOURCES)))
+
+# The HAL sees the kernel only through the interface it exports (h.halapi).
+CFLAGS   := $(PRIVILEGED_CFLAGS) $(TESTFLAGS) -I$(INC) -I$(KERNEL)/$(WORK)/export \
+            -I$(AARCH64)/$(INC) -I$(CLIB)/$(INC)
+LDFLAGS  := -pie --no-dynamic-linker -T ../../../Tools/mk/image.ld
+
+.PHONY: all headers libraries clean FORCE
+.SECONDARY:
+
+all: $(BUILD)/hal.elf
+
+headers:
+	$(call link_headers,$(INC))
+	@$(MAKE) -s -C $(KERNEL) headers
+
+# Each library is made by its own makefile, every time; the HAL is
+# relinked when one of them has changed.
+LIBRARIES := $(AARCH64)/$(WORK)/libaarch64.a $(CLIB)/$(WORK)/libclib.a
+
+libraries: $(LIBRARIES)
+
+$(LIBRARIES): FORCE
+	@$(MAKE) -s -C $(patsubst %/$(WORK)/,%,$(dir $@))
+
+FORCE:
+
+$(OBJ)/%.o: c/% | headers libraries
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# c.entries and s.entries share a name, so assembler objects are .s.o.
+$(OBJ)/%.s.o: s/% | headers
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x assembler-with-cpp -c -o $@ $<
+
+# s.start first, so the entry point is at the start of the image.
+$(BUILD)/hal.elf: $(OBJECTS) ../../../Tools/mk/image.ld $(LIBRARIES)
+	$(LD) $(LDFLAGS) -o $@ $(OBJECTS) $(LIBRARIES) $(LIBGCC)
+
+-include $(DEPENDENCIES)
+
+clean:
+	rm -rf $(WORK)
