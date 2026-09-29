@@ -1,0 +1,528 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The RAM filing system's format driver (h.ramfs): its operations on a
+ * disc (vfs.h), which the kernel calls on any CPU.
+ *
+ * A name and the object it leads to are kept apart, so that more than one
+ * name may lead to one object, which is what a hard link is.  An object's
+ * ino is its address; a directory keeps its names sorted, without regard
+ * to case, as FileCore's directories are; a file keeps its data in blocks
+ * of RAMFS_BLOCK bytes, claimed as they are first written, so a file with
+ * gaps reads zeros there.  An object goes when the last name leading to
+ * it has gone and nothing has it open.
+ *
+ * The kernel's locking (vfs.h) is all a disc needs; only the count of
+ * blocks, shared by every file, is updated atomically. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "stdlib.h"
+#include "string.h"
+#include "vfs.h"
+
+#include "ramfs.h"
+
+/* What a name leads to, and what an ino is. */
+typedef struct object {
+  vfs_attr_t      attr;
+  uint8_t       **blocks;            /* a file's */
+  uint64_t        block_slots;
+  struct name    *first;             /* a directory's names, sorted */
+  char           *target;            /* a symbolic link's */
+  struct object  *pending;           /* while the disc is being freed */
+  unsigned        links;             /* names leading here */
+  bool            removed;           /* its last name has gone */
+} object_t;
+
+/* One name in one directory. */
+typedef struct name {
+  struct name *next;
+  char        *text;
+  object_t    *object;
+} name_t;
+
+#define OBJECT(ino) ((object_t *)(uintptr_t)(ino))
+#define INO(o)      ((uint64_t)(uintptr_t)(o))
+
+/* FileCore's "disc full" (FileSys.FileCore hdr.FileCoreErr:114), from
+ * RAMFS's Messages if it has it, as FileCore's filing systems give it. */
+static messages_t messages = MESSAGES_INIT("Resources:$.Resources.RAMFS.Messages");
+
+static _kernel_oserror *disc_full(void)
+{
+  return messages_error(&messages, ErrorNumber_RAMFSFull,
+                        "DiscFull:The disc has no more available space", NULL, NULL);
+}
+
+void ramfs_close_messages(void)
+{
+  messages_close(&messages);
+}
+
+static char *name_copy(const char *name)
+{
+  size_t length = strlen(name);
+  char  *copy = malloc(length + 1);
+
+  if (copy != NULL)
+    memcpy(copy, name, length + 1);
+  return copy;
+}
+
+static object_t *object_new(const vfs_attr_t *attr)
+{
+  object_t *o = calloc(1, sizeof *o);
+
+  if (o == NULL)
+    return NULL;
+  o->attr = *attr;
+  o->attr.size = 0;
+  return o;
+}
+
+static void object_free(ramfs_disc_t *d, object_t *o)
+{
+  for (uint64_t i = 0; i < o->block_slots; i++)
+    if (o->blocks[i] != NULL) {
+      free(o->blocks[i]);
+      __atomic_sub_fetch(&d->blocks, 1, __ATOMIC_RELAXED);
+    }
+  free(o->blocks);
+  free(o->target);
+  free(o);
+}
+
+/* One fewer name leads to it; once none does it is removed, and it is
+ * freed at forget, when nothing has it open either. */
+static void object_let_go(object_t *o)
+{
+  if (--o->links == 0)
+    o->removed = true;
+}
+
+static int compare(const char *a, const char *b)
+{
+  int ca, cb;
+
+  do {
+    ca = (unsigned char)*a++;
+    cb = (unsigned char)*b++;
+    if (ca >= 'A' && ca <= 'Z')
+      ca += 'a' - 'A';
+    if (cb >= 'A' && cb <= 'Z')
+      cb += 'a' - 'A';
+  } while (ca == cb && ca != 0);
+  return ca - cb;
+}
+
+static void link_name(object_t *dir, name_t *n)
+{
+  name_t **p = &dir->first;
+
+  while (*p != NULL && compare((*p)->text, n->text) < 0)
+    p = &(*p)->next;
+  n->next = *p;
+  *p = n;
+}
+
+/* Takes the name called text out of dir, and gives it, still made. */
+static name_t *unlink_name(object_t *dir, const char *text)
+{
+  name_t **p = &dir->first;
+
+  while (*p != NULL && compare((*p)->text, text) != 0)
+    p = &(*p)->next;
+  if (*p == NULL)
+    return NULL;
+  {
+    name_t *n = *p;
+    *p = n->next;
+    n->next = NULL;
+    return n;
+  }
+}
+
+/* A new name in dir leading to o, which is one more name for it. */
+static _kernel_oserror *name_add(object_t *dir, const char *text, object_t *o)
+{
+  name_t *n = calloc(1, sizeof *n);
+
+  if (n == NULL)
+    return disc_full();
+  n->text = name_copy(text);
+  if (n->text == NULL) {
+    free(n);
+    return disc_full();
+  }
+  n->object = o;
+  o->links++;
+  link_name(dir, n);
+  return NULL;
+}
+
+static void name_free(name_t *n)
+{
+  free(n->text);
+  free(n);
+}
+
+static _kernel_oserror *ram_lookup(void *disc, uint64_t dir, const char *name, uint64_t *ino)
+{
+  (void)disc;
+  *ino = 0;
+  for (name_t *n = OBJECT(dir)->first; n != NULL; n = n->next)
+    if (compare(n->text, name) == 0) {
+      *ino = INO(n->object);
+      break;
+    }
+  return NULL;
+}
+
+static _kernel_oserror *ram_get_attr(void *disc, uint64_t ino, vfs_attr_t *attr)
+{
+  (void)disc;
+  *attr = OBJECT(ino)->attr;
+  return NULL;
+}
+
+static _kernel_oserror *ram_set_attr(void *disc, uint64_t ino, const vfs_attr_t *attr)
+{
+  object_t *o = OBJECT(ino);
+
+  (void)disc;
+  o->attr.load = attr->load;
+  o->attr.exec = attr->exec;
+  o->attr.access = attr->access;
+  return NULL;
+}
+
+static _kernel_oserror *ram_create(void *disc, uint64_t dir, const char *name,
+                                   const vfs_attr_t *attr, uint64_t *ino)
+{
+  object_t        *o = object_new(attr);
+  _kernel_oserror *e;
+
+  (void)disc;
+  if (o == NULL)
+    return disc_full();
+  if ((e = name_add(OBJECT(dir), name, o)) != NULL) {
+    free(o);
+    return e;
+  }
+  *ino = INO(o);
+  return NULL;
+}
+
+/* The object is freed at forget, once no name leads to it and nothing
+ * has it open. */
+static _kernel_oserror *ram_remove(void *disc, uint64_t dir, const char *name, uint64_t ino)
+{
+  name_t *n = unlink_name(OBJECT(dir), name);
+
+  (void)disc;
+  (void)ino;
+  if (n == NULL)
+    return NULL;                       /* gone already: nothing to do */
+  object_let_go(n->object);
+  name_free(n);
+  return NULL;
+}
+
+static _kernel_oserror *ram_rename(void *disc, uint64_t ino, uint64_t from_dir,
+                                   const char *from, uint64_t to_dir, const char *to)
+{
+  name_t *n;
+  char   *text = name_copy(to);
+
+  (void)disc;
+  (void)ino;
+  if (text == NULL)
+    return disc_full();
+  if ((n = unlink_name(OBJECT(from_dir), from)) == NULL) {
+    free(text);
+    return NULL;
+  }
+  free(n->text);
+  n->text = text;
+  link_name(OBJECT(to_dir), n);        /* the same object, so the same ino */
+  return NULL;
+}
+
+static _kernel_oserror *ram_read_dir(void *disc, uint64_t dir, uint64_t *index,
+                                     vfs_entry_t *entry, bool *end)
+{
+  name_t *n = OBJECT(dir)->first;
+
+  (void)disc;
+  for (uint64_t i = 0; n != NULL && i < *index; i++)
+    n = n->next;
+  *end = n == NULL;
+  if (n != NULL) {
+    size_t length = strlen(n->text);
+
+    if (length > VFS_NAME_MAX)
+      length = VFS_NAME_MAX;
+    memcpy(entry->name, n->text, length);
+    entry->name[length] = 0;
+    entry->attr = n->object->attr;
+    (*index)++;
+  }
+  return NULL;
+}
+
+/* Another name in dir for ino: a hard link.  A directory is refused, as
+ * POSIX refuses one, and so that directories stay a tree. */
+static _kernel_oserror *ram_link(void *disc, uint64_t dir, const char *name, uint64_t ino)
+{
+  (void)disc;
+  return name_add(OBJECT(dir), name, OBJECT(ino));
+}
+
+static _kernel_oserror *ram_symlink(void *disc, uint64_t dir, const char *name,
+                                    const char *target, uint64_t *ino)
+{
+  vfs_attr_t       attr;
+  object_t        *o;
+  _kernel_oserror *e;
+
+  (void)disc;
+  memset(&attr, 0, sizeof attr);
+  attr.kind = VFS_SYMLINK;
+  attr.access = VFS_ACCESS_READ | VFS_ACCESS_WRITE | VFS_ACCESS_PUBLIC_READ;
+  if ((o = object_new(&attr)) == NULL)
+    return disc_full();
+  if ((o->target = name_copy(target)) == NULL) {
+    free(o);
+    return disc_full();
+  }
+  o->attr.size = strlen(target);
+  if ((e = name_add(OBJECT(dir), name, o)) != NULL) {
+    free(o->target);
+    free(o);
+    return e;
+  }
+  *ino = INO(o);
+  return NULL;
+}
+
+static _kernel_oserror *ram_read_link(void *disc, uint64_t ino, char *buffer, uint64_t size,
+                                      uint64_t *length)
+{
+  object_t *o = OBJECT(ino);
+  uint64_t  have = o->target != NULL ? strlen(o->target) : 0;
+
+  (void)disc;
+  *length = have;
+  if (have > size)
+    have = size;
+  if (have != 0)
+    memcpy(buffer, o->target, have);
+  return NULL;
+}
+
+static _kernel_oserror *ram_read(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                 void *buffer, uint64_t length, uint64_t *done)
+{
+  object_t *e = OBJECT(ino);
+  uint8_t *to = buffer;
+
+  (void)disc;
+  (void)data;
+  *done = 0;
+  if (offset >= e->attr.size)
+    return NULL;
+  if (length > e->attr.size - offset)
+    length = e->attr.size - offset;
+  while (*done < length) {
+    uint64_t block = offset / RAMFS_BLOCK, within = offset % RAMFS_BLOCK;
+    uint64_t chunk = RAMFS_BLOCK - within;
+
+    if (chunk > length - *done)
+      chunk = length - *done;
+    if (block < e->block_slots && e->blocks[block] != NULL)
+      memcpy(to, e->blocks[block] + within, chunk);
+    else
+      memset(to, 0, chunk);              /* never written */
+    to += chunk;
+    offset += chunk;
+    *done += chunk;
+  }
+  return NULL;
+}
+
+/* Room for block slots up to count. */
+static bool grow_slots(object_t *e, uint64_t count)
+{
+  uint64_t  slots = e->block_slots != 0 ? e->block_slots : 4;
+  uint8_t **blocks;
+
+  if (count <= e->block_slots)
+    return true;
+  while (slots < count)
+    slots *= 2;
+  blocks = calloc(slots, sizeof *blocks);
+  if (blocks == NULL)
+    return false;
+  if (e->blocks != NULL)
+    memcpy(blocks, e->blocks, e->block_slots * sizeof *blocks);
+  free(e->blocks);
+  e->blocks = blocks;
+  e->block_slots = slots;
+  return true;
+}
+
+static _kernel_oserror *ram_write(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                  const void *buffer, uint64_t length)
+{
+  ramfs_disc_t  *d = disc;
+  object_t      *e = OBJECT(ino);
+  const uint8_t *from = buffer;
+
+  (void)data;
+  if (length == 0)
+    return NULL;
+  if (!grow_slots(e, (offset + length + RAMFS_BLOCK - 1) / RAMFS_BLOCK))
+    return disc_full();
+  while (length != 0) {
+    uint64_t block = offset / RAMFS_BLOCK, within = offset % RAMFS_BLOCK;
+    uint64_t chunk = RAMFS_BLOCK - within;
+
+    if (chunk > length)
+      chunk = length;
+    if (e->blocks[block] == NULL) {
+      e->blocks[block] = calloc(1, RAMFS_BLOCK);
+      if (e->blocks[block] == NULL)
+        return disc_full();
+      __atomic_add_fetch(&d->blocks, 1, __ATOMIC_RELAXED);
+    }
+    memcpy(e->blocks[block] + within, from, chunk);
+    from += chunk;
+    offset += chunk;
+    length -= chunk;
+    if (offset > e->attr.size)
+      e->attr.size = offset;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *ram_truncate(void *disc, uint64_t ino, uint64_t size)
+{
+  ramfs_disc_t *d = disc;
+  object_t     *e = OBJECT(ino);
+  uint64_t      keep = (size + RAMFS_BLOCK - 1) / RAMFS_BLOCK;
+
+  if (size < e->attr.size) {
+    for (uint64_t i = keep; i < e->block_slots; i++)
+      if (e->blocks[i] != NULL) {
+        free(e->blocks[i]);
+        e->blocks[i] = NULL;
+        __atomic_sub_fetch(&d->blocks, 1, __ATOMIC_RELAXED);
+      }
+    /* The rest of the last block kept reads as zeros if it grows again. */
+    if (size % RAMFS_BLOCK != 0 && keep - 1 < e->block_slots && e->blocks[keep - 1] != NULL)
+      memset(e->blocks[keep - 1] + size % RAMFS_BLOCK, 0, RAMFS_BLOCK - size % RAMFS_BLOCK);
+  }
+  e->attr.size = size;
+  return NULL;
+}
+
+static _kernel_oserror *ram_space(void *disc, uint64_t *free_bytes, uint64_t *size)
+{
+  ramfs_disc_t   *d = disc;
+  _kernel_oserror *e = ramfs_rma_free(free_bytes);
+
+  if (e != NULL)
+    return e;
+  *size = *free_bytes + __atomic_load_n(&d->blocks, __ATOMIC_RELAXED) * RAMFS_BLOCK;
+  return NULL;
+}
+
+static void ram_forget(void *disc, uint64_t ino)
+{
+  if (OBJECT(ino)->removed)
+    object_free(disc, OBJECT(ino));
+}
+
+const vfs_driver_t ramfs_driver = {
+  .version  = VFS_DRIVER_VERSION,
+  .name     = "RAMFS",
+  .lookup   = ram_lookup,
+  .get_attr = ram_get_attr,
+  .set_attr = ram_set_attr,
+  .create   = ram_create,
+  .remove   = ram_remove,
+  .rename   = ram_rename,
+  .read_dir = ram_read_dir,
+  .read     = ram_read,
+  .write    = ram_write,
+  .truncate = ram_truncate,
+  .space    = ram_space,
+  .forget   = ram_forget,
+  .link     = ram_link,
+  .symlink  = ram_symlink,
+  .read_link = ram_read_link,
+};
+
+ramfs_disc_t *ramfs_disc_new(void)
+{
+  static const vfs_attr_t root_attr = { VFS_DIRECTORY, 0, 0, 0, 0 };
+  ramfs_disc_t *d = calloc(1, sizeof *d);
+
+  if (d == NULL)
+    return NULL;
+  d->root = object_new(&root_attr);
+  if (d->root == NULL) {
+    free(d);
+    return NULL;
+  }
+  d->root->links = 1;                  /* the disc itself holds it */
+  return d;
+}
+
+void ramfs_disc_free(ramfs_disc_t *d)
+{
+  object_t *pending = d->root, *dir, *o;
+  name_t   *n, *next;
+
+  /* Every directory, through a list of those still to free, each adding
+   * the directories in it, so no depth of directories needs a stack.
+   * Directories are a tree, since a hard link to one is refused, and an
+   * object goes as the last name leading to it does. */
+  d->root->pending = NULL;
+  while (pending != NULL) {
+    dir = pending;
+    pending = dir->pending;
+    for (n = dir->first; n != NULL; n = next) {
+      next = n->next;
+      o = n->object;
+      name_free(n);
+      if (--o->links == 0) {
+        if (o->attr.kind == VFS_DIRECTORY) {
+          o->pending = pending;
+          pending = o;
+        } else
+          object_free(d, o);
+      }
+    }
+    object_free(d, dir);
+  }
+  free(d);
+}

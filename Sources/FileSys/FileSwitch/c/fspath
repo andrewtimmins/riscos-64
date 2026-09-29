@@ -1,0 +1,685 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* RISC OS names, onto the VFS (h.fspath). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ctype.h"
+#include "fsdirs.h"
+#include "fserror.h"
+#include "fspath.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "variables.h"
+#include "vfscall.h"
+
+#define COMPONENTS_MAX 128u
+#define PATH_DEPTH     16u     /* path variables within path variables, at most */
+
+/* A name taken apart: the filing system, the disc, and the names from $
+ * down, in one buffer, each ended by a zero. */
+typedef struct {
+  char        fs[16];
+  char        special[FSPATH_SPECIAL_MAX + 1];
+  char        disc[32];
+  char        buffer[FSDIR_PATH_MAX * 2];
+  size_t      used;
+  const char *names[COMPONENTS_MAX];
+  unsigned    count;
+} parts_t;
+
+bool fs_is_wild(const char *name)
+{
+  return strchr(name, '*') != NULL || strchr(name, '#') != NULL;
+}
+
+bool fs_wild_match(const char *pattern, const char *name)
+{
+  const char *star = NULL, *resume = NULL;
+
+  while (*name != 0) {
+    if (*pattern == '*') {
+      star = ++pattern;
+      resume = name;
+    } else if (*pattern == '#' ||
+               (*pattern != 0 && tolower((unsigned char)*pattern) ==
+                                     tolower((unsigned char)*name))) {
+      pattern++;
+      name++;
+    } else if (star != NULL) {
+      pattern = star;                 /* the last * takes one more character */
+      name = ++resume;
+    } else
+      return false;
+  }
+  while (*pattern == '*')
+    pattern++;
+  return *pattern == 0;
+}
+
+static bool is_absolute(char c)
+{
+  return c == '$' || c == '@' || c == '&' || c == '%' || c == '\\';
+}
+
+/* FileSwitch's IsBad (s.FSCtrl2:1665-1674), and $ anywhere in a name
+ * (:1607-1609). */
+static bool bad_char(char c)
+{
+  return (unsigned char)c <= ' ' || c == 127 || c == ':' || c == '|' || c == '"' ||
+         c == '$';
+}
+
+static _kernel_oserror *add_name(parts_t *parts, const char *name, size_t length,
+                                  const char *whole)
+{
+  if (length == 1 && name[0] == '^') {
+    if (parts->count > 0)             /* never above $ (s.Canonical:47-147) */
+      parts->count--;
+    return NULL;
+  }
+  if (length == 0 || length > VFS_NAME_MAX || is_absolute(name[0]))
+    return fs_error(FSError_BadFileName, whole);
+  for (size_t i = 0; i < length; i++)
+    if (bad_char(name[i]))
+      return fs_error(FSError_BadFileName, whole);
+  if (parts->count == COMPONENTS_MAX || parts->used + length + 1 > sizeof parts->buffer)
+    return fs_error(FSError_BadFileName, whole);
+  memcpy(parts->buffer + parts->used, name, length);
+  parts->buffer[parts->used + length] = 0;
+  parts->names[parts->count++] = parts->buffer + parts->used;
+  parts->used += length + 1;
+  return NULL;
+}
+
+/* Adds the names in text, separated by dots. */
+static _kernel_oserror *add_names(parts_t *parts, const char *text, const char *whole)
+{
+  _kernel_oserror *e;
+
+  while (*text != 0) {
+    const char *dot = strchr(text, '.');
+    size_t      length = dot != NULL ? (size_t)(dot - text) : strlen(text);
+
+    if ((e = add_name(parts, text, length, whole)) != NULL)
+      return e;
+    text += length;
+    if (*text == '.') {
+      text++;
+      if (*text == 0)                 /* a name may not end with a dot */
+        return fs_error(FSError_BadFileName, whole);
+    }
+  }
+  return NULL;
+}
+
+/* ":disc", ":disc.$" or ":disc.$.names", as the disc part of a name, or
+ * a directory kept in h.fsdirs. */
+static _kernel_oserror *add_disc(parts_t *parts, const char *text, const char *whole)
+{
+  const char *end = strchr(text + 1, '.');
+  size_t      length = end != NULL ? (size_t)(end - text - 1) : strlen(text + 1);
+
+  if (length == 0 || length >= sizeof parts->disc)
+    return fs_error(FSError_BadFileName, whole);
+  memcpy(parts->disc, text + 1, length);
+  parts->disc[length] = 0;
+  if (end == NULL)
+    return NULL;
+  if (end[1] != '$' || (end[2] != 0 && end[2] != '.'))
+    return fs_error(FSError_WasntDollarAfterDisc);
+  return end[2] == 0 ? NULL : add_names(parts, end + 3, whole);
+}
+
+/* The first disc mounted of the filing system: where "$" is when nothing
+ * says which disc. */
+static _kernel_oserror *default_disc(parts_t *parts)
+{
+  vfs_mount_t *m = vfs_find_mount(parts->fs, NULL);
+  const char  *fs, *disc;
+  unsigned     number;
+  vfs_node_t  *root;
+
+  if (m == NULL)
+    return fs_error(FSError_DiscNotFound, parts->fs);
+  if (vfs_mount_info(m, &fs, &disc, &number, &root) == NULL) {
+    snprintf(parts->disc, sizeof parts->disc, "%s", disc);
+    vfs_release_node(root);
+  }
+  vfs_release_mount(m);
+  return NULL;
+}
+
+static _kernel_oserror *add_directory(parts_t *parts, fsdir_t which, const char *whole);
+
+/* The library, when it is unset: the first of &.Library, $.Library and @
+ * that is a directory (FileSys.FileSwitch s.DirStore:227-234). */
+static _kernel_oserror *add_default_library(parts_t *parts, const char *whole)
+{
+  static const char *const tries[] = { "&.Library", "$.Library" };
+  static const fsdir_t     bases[] = { FSDIR_URD, FSDIR_CSD };
+  char                     name[40];
+  fs_path_t               *found = malloc(sizeof *found);
+  bool                     is_dir = false;
+  unsigned                 i;
+
+  if (found == NULL)
+    return fs_error(FSError_NoMemory);
+  for (i = 0; i < 2 && !is_dir; i++) {
+    snprintf(name, sizeof name, "%s:%s", parts->fs, tries[i]);
+    if (fs_path_resolve(name, FSPATH_WILD_ERROR, found) == NULL) {
+      is_dir = found->node != NULL && found->attr.kind == VFS_DIRECTORY;
+      fs_path_done(found);
+    }
+  }
+  free(found);
+  if (!is_dir)
+    return add_directory(parts, FSDIR_CSD, whole);          /* @ */
+  _kernel_oserror *e = add_directory(parts, bases[i - 1], whole);
+  if (bases[i - 1] == FSDIR_CSD)
+    parts->count = 0;                                        /* $, of the CSD's disc */
+  return e != NULL ? e : add_name(parts, "Library", 7, whole);
+}
+
+/* The disc and names of one of the filing system's directories. */
+static _kernel_oserror *add_directory(parts_t *parts, fsdir_t which, const char *whole)
+{
+  char stored[FSDIR_PATH_MAX];
+
+  if (!fsdirs_read(parts->fs, which, stored, sizeof stored)) {
+    if (which == FSDIR_LIB)
+      return add_default_library(parts, whole);
+    return default_disc(parts);       /* "$" */
+  }
+  if (stored[0] == '$') {             /* a filing system without disc names */
+    _kernel_oserror *e = default_disc(parts);
+    return e != NULL || stored[1] == 0 ? e : add_names(parts, stored + 2, whole);
+  }
+  return add_disc(parts, stored, whole);
+}
+
+/* The prefix at the start of name, if it has one: fs, then #special,
+ * ended by : or, after -, by -; *rest past it.  A special runs to the end
+ * and has no . in it, so fi#e.x is a name with a wildcard, not a prefix. */
+static bool find_prefix(const char *name, const char **fs, size_t *fs_length,
+                        const char **special, size_t *special_length, const char **rest)
+{
+  char        end = ':';
+  const char *p = name, *start;
+
+  if (*p == '-') {
+    end = '-';
+    p++;
+  }
+  start = p;
+  while (isalnum((unsigned char)*p) || *p == '_')
+    p++;
+  *fs = start;
+  *fs_length = (size_t)(p - start);
+  *special = NULL;
+  *special_length = 0;
+  if (*p == '#') {
+    *special = ++p;
+    while ((unsigned char)*p > ' ' && *p != end && *p != '.')
+      p++;
+    *special_length = (size_t)(p - *special);
+  }
+  if (*p != end || (*fs_length == 0 && (*special == NULL || end == '-')))
+    return false;
+  *rest = p + 1;
+  return true;
+}
+
+bool fs_path_prefix(const char *line, char *fs, size_t size, unsigned *number,
+                    bool *special, const char **rest)
+{
+  const char  *name, *sp;
+  size_t       length, sp_length;
+  vfs_mount_t *m;
+  const char  *mounted, *disc;
+  vfs_node_t  *root;
+  bool         found = false;
+
+  while (*line == ' ')
+    line++;
+  if (!find_prefix(line, &name, &length, &sp, &sp_length, rest) || length == 0 ||
+      length >= size)
+    return false;
+  memcpy(fs, name, length);
+  fs[length] = 0;
+  if ((m = vfs_find_mount(fs, NULL)) == NULL)
+    return false;                         /* not a filing system: a path, perhaps */
+  if (vfs_mount_info(m, &mounted, &disc, number, &root) == NULL) {
+    snprintf(fs, size, "%s", mounted);
+    vfs_release_node(root);
+    found = true;
+  }
+  vfs_release_mount(m);
+  *special = sp != NULL;
+  return found;
+}
+
+static _kernel_oserror *take_prefix(const char *whole, parts_t *parts, const char **rest)
+{
+  const char *fs, *special;
+  size_t      fs_length, special_length;
+
+  if (!find_prefix(whole, &fs, &fs_length, &special, &special_length, rest))
+    return NULL;
+  if (fs_length == 0 && whole[0] == '-')
+    return fs_error(FSError_BadFileName, whole);
+  if (fs_length >= sizeof parts->fs)
+    return fs_error(FSError_FSDoesntExist, whole);
+  memcpy(parts->fs, fs, fs_length);
+  parts->fs[fs_length] = 0;
+  if (special != NULL) {
+    if (special_length == 0 || special_length > FSPATH_SPECIAL_MAX)
+      return fs_error(FSError_BadFileName, whole);
+    memcpy(parts->special, special, special_length);
+    parts->special[special_length] = 0;
+  }
+  return NULL;
+}
+
+/* Takes name apart into parts (the header's grammar). */
+static _kernel_oserror *take_apart(const char *name, unsigned flags, parts_t *parts,
+                                    char *whole)
+{
+  _kernel_oserror *e;
+  const char       *rest;
+  size_t            length;
+
+  while (*name == ' ')
+    name++;
+  for (length = 0; (unsigned char)name[length] >= ' ' && length < FSDIR_PATH_MAX - 1;
+       length++)
+    whole[length] = name[length];
+  while (length > 0 && whole[length - 1] == ' ')
+    length--;
+  whole[length] = 0;
+  if (strchr(whole, ' ') != NULL)
+    return fs_error(FSError_BadFileName, whole);
+
+  /* The filing system: fs:, -fs-, and either with #special, or #special:
+   * alone for the current one (s.FSPath:185-237). */
+  parts->fs[0] = 0;
+  parts->special[0] = 0;
+  rest = whole;
+  if ((e = take_prefix(whole, parts, &rest)) != NULL)
+    return e;
+  if (parts->fs[0] == 0) {
+    fsdirs_current(parts->fs, sizeof parts->fs);
+    if (parts->fs[0] == 0)
+      return fs_error(FSError_NoSelectedFilingSystem);
+  } else {
+    /* A filing system is known by its discs. */
+    vfs_mount_t *m = vfs_find_mount(parts->fs, NULL);
+    if (m == NULL)
+      return fs_error(FSError_FSDoesntExist, parts->fs);
+    vfs_release_mount(m);
+  }
+  if (*rest == 0 && rest != whole)
+    return add_directory(parts, FSDIR_CSD, whole);   /* "RAM:" is its CSD */
+  if (*rest == 0)
+    return fs_error(FSError_BadNulFileName, parts->fs);
+
+  /* The disc, or the absolute, then the names. */
+  if (*rest == ':')
+    return add_disc(parts, rest, whole);
+  if (is_absolute(rest[0]) && (rest[1] == 0 || rest[1] == '.')) {
+    switch (rest[0]) {
+    case '$':  e = add_directory(parts, FSDIR_CSD, whole); parts->count = 0; break;
+    case '@':  e = add_directory(parts, FSDIR_CSD, whole); break;
+    case '&':  e = add_directory(parts, FSDIR_URD, whole); break;
+    case '%':  e = add_directory(parts, FSDIR_LIB, whole); break;
+    default:   e = add_directory(parts, FSDIR_PSD, whole); break;
+    }
+    if (e != NULL || rest[1] == 0)
+      return e;
+    if (rest[2] == 0)
+      return fs_error(FSError_BadFileName, whole);
+    return add_names(parts, rest + 2, whole);
+  }
+  e = add_directory(parts, (flags & FSPATH_LIBRARY) ? FSDIR_LIB : FSDIR_CSD, whole);
+  return e != NULL ? e : add_names(parts, rest, whole);
+}
+
+_kernel_oserror *fs_first_match(vfs_node_t *dir, const char *pattern, char *name,
+                                vfs_node_t **node)
+{
+  vfs_entry_t     *entry = malloc(sizeof *entry);
+  _kernel_oserror *e = NULL;
+  uint64_t         index = 0;
+  bool             got = true;
+
+  *node = NULL;
+  if (entry == NULL)
+    return fs_error(FSError_NoMemory);
+  while (e == NULL && got) {
+    e = vfs_read_dir(dir, &index, entry, &got);
+    if (e == NULL && got && fs_wild_match(pattern, entry->name)) {
+      snprintf(name, VFS_NAME_MAX + 1, "%s", entry->name);
+      e = vfs_lookup(dir, name, node);
+      break;
+    }
+  }
+  free(entry);
+  return e;
+}
+
+static bool append(char *path, const char *text)
+{
+  size_t used = strlen(path), length = strlen(text);
+
+  if (used + length + 1 > FSDIR_PATH_MAX)
+    return false;
+  memcpy(path + used, text, length + 1);
+  return true;
+}
+
+/* One name, with no path in it. */
+static _kernel_oserror *resolve_one(const char *name, unsigned flags, fs_path_t *p)
+{
+  parts_t         *parts;
+  char            *whole;
+  _kernel_oserror *e;
+  vfs_node_t      *dir = NULL, *next;
+  vfs_attr_t       attr;
+  const char      *fs, *disc;
+  char             component[VFS_NAME_MAX + 1];
+
+  memset(p, 0, sizeof *p);
+  parts = malloc(sizeof *parts);               /* too large for a stack */
+  if (parts == NULL)
+    return fs_error(FSError_NoMemory);
+  whole = parts->buffer + sizeof parts->buffer / 2;
+  parts->used = 0;
+  parts->count = 0;
+  e = take_apart(name, flags, parts, whole);
+  if (e == NULL) {
+    p->mount = vfs_find_mount(parts->fs, parts->disc);
+    if (p->mount == NULL)
+      e = fs_error(FSError_DiscNotFound, parts->disc);
+  }
+  if (e == NULL && (e = vfs_mount_info(p->mount, &fs, &disc, &p->number, &dir)) == NULL) {
+    p->flags = vfs_mount_flags(p->mount);
+    snprintf(p->fs, sizeof p->fs, "%s", fs);
+    snprintf(p->special, sizeof p->special, "%s", parts->special);
+    /* fs#special:, then the rest (s.CtrlUtils:98-185). */
+    snprintf(p->path, sizeof p->path, "%s%s%s:", fs, p->special[0] != 0 ? "#" : "",
+             p->special);
+    if (p->special[0] != 0 && !(p->flags & VFS_MOUNT_SPECIAL))
+      e = fs_error(FSError_FSNotSpecial, fs);
+    else if (p->flags & VFS_MOUNT_NO_DISC_NAME)
+      (void)append(p->path, "$");
+    else if (!append(p->path, ":") || !append(p->path, disc) || !append(p->path, ".$"))
+      e = fs_error(FSError_BadFileName, whole);
+  }
+
+  /* The directories, down to the one holding the last name. */
+  for (unsigned i = 0; e == NULL && i + 1 < parts->count; i++) {
+    snprintf(component, sizeof component, "%s", parts->names[i]);
+    if (fs_is_wild(component))
+      e = fs_first_match(dir, parts->names[i], component, &next);
+    else
+      e = vfs_lookup(dir, component, &next);
+    if (e != NULL)
+      break;
+    if (!append(p->path, ".") || !append(p->path, component))
+      e = fs_error(FSError_BadFileName, whole);
+    else if (next == NULL)
+      e = fs_error(FSError_DirNotFound, p->path);
+    else if ((e = vfs_get_attr(next, &attr)) == NULL && attr.kind != VFS_DIRECTORY)
+      e = fs_error(FSError_IsAFile, p->path);
+    vfs_release_node(dir);
+    dir = next;
+  }
+
+  /* The last name, or the root. */
+  if (e == NULL && parts->count == 0) {
+    vfs_hold_node(dir);
+    p->node = dir;
+  } else if (e == NULL) {
+    const char *leaf = parts->names[parts->count - 1];
+
+    snprintf(p->leaf, sizeof p->leaf, "%s", leaf);
+    p->wild = fs_is_wild(leaf);
+    if (p->wild && (flags & 3u) == FSPATH_WILD_ERROR)
+      e = fs_error(FSError_WildCards, whole);
+    else if (p->wild && (flags & 3u) == FSPATH_WILD_FIRST) {
+      e = fs_first_match(dir, leaf, p->leaf, &p->node);
+      if (e == NULL && p->node != NULL)
+        p->wild = false;
+    } else if (!p->wild)
+      e = vfs_lookup(dir, leaf, &p->node);
+    if (e == NULL && (!append(p->path, ".") || !append(p->path, p->leaf)))
+      e = fs_error(FSError_BadFileName, whole);
+  }
+  p->dir = dir;
+  if (e == NULL && p->node != NULL)
+    e = vfs_get_attr(p->node, &p->attr);
+  free(parts);
+  if (e != NULL)
+    fs_path_done(p);
+  return e;
+}
+
+/* A path variable's name, if name starts X: (or -X-, either with
+ * #special) and X$Path exists (s.FSPath:349-465): its value, which the
+ * caller frees, and *rest is the name after the prefix.  A special field
+ * is put in FileSwitch$SpecialField. */
+static char *path_variable(const char *name, const char **rest)
+{
+  char        variable[32];
+  const char *fs, *special;
+  size_t      fs_length, special_length;
+  char       *value;
+
+  if (!find_prefix(name, &fs, &fs_length, &special, &special_length, rest) ||
+      fs_length == 0 || fs_length + sizeof "$Path" > sizeof variable)
+    return NULL;
+  memcpy(variable, fs, fs_length);
+  memcpy(variable + fs_length, "$Path", sizeof "$Path");
+  if ((value = variable_read(variable)) != NULL && special != NULL)
+    (void)_swix(OS_SetVarVal, _INR(0, 4), "FileSwitch$SpecialField", special,
+                (long)special_length, 0L, 4L);
+  return value;
+}
+
+static _kernel_oserror *search(const char *name, const char *list, unsigned flags,
+                               unsigned depth, fs_path_t *p);
+
+/* Each of list's elements before name, in turn: the first that names an
+ * object; else the last element's answer, its error or where the object
+ * would be, a bad name or an unknown filing system counting as nothing
+ * tried (TopPath:95-470).  A write has one element, so a new object is made
+ * there. */
+static _kernel_oserror *search_list(const char *name, const char *list, unsigned flags,
+                                    unsigned depth, fs_path_t *p)
+{
+  _kernel_oserror *e, *last = NULL;
+  fs_path_t       *tried = malloc(sizeof *tried);
+  char            *joined = malloc(FSDIR_PATH_MAX);
+  bool             have_last = false;
+
+  if (tried == NULL || joined == NULL || ((flags & FSPATH_WRITE) && strchr(list, ','))) {
+    free(tried);
+    free(joined);
+    return tried == NULL || joined == NULL ? fs_error(FSError_NoMemory)
+                                           : fs_error(FSError_MultipartPathUsed);
+  }
+  for (;;) {
+    size_t element = 0, n;
+
+    while (list[element] >= ' ' && list[element] != ',')
+      element++;
+    n = element;
+    /* "a." before "" is "a" (TopPath:187-199). */
+    if (name[0] == 0 && n > 0 && list[n - 1] == '.')
+      n--;
+    if (n + strlen(name) >= FSDIR_PATH_MAX)
+      e = fs_error(FSError_BadFileName, name);
+    else {
+      memcpy(joined, list, n);
+      strcpy(joined + n, name);
+      e = search(joined, NULL, flags, depth + 1, tried);
+    }
+    if (e == NULL && tried->node != NULL) {
+      if (have_last && last == NULL)
+        fs_path_done(p);
+      *p = *tried;
+      have_last = true;
+      last = NULL;
+      break;
+    }
+    /* An element that makes no name (a bad one, &CC) or names no filing
+     * system (&F8) counts as nothing tried (TopPath:200-245). */
+    if (!have_last || e == NULL || (e->errnum != 0xF8 && e->errnum != 0xCC)) {
+      if (have_last && last == NULL)
+        fs_path_done(p);
+      have_last = true;
+      last = e;
+      if (e == NULL)
+        *p = *tried;
+    }
+    list += element;
+    if (*list != ',')
+      break;
+    list++;
+  }
+  free(tried);
+  free(joined);
+  return last;
+}
+
+static _kernel_oserror *search(const char *name, const char *list, unsigned flags,
+                               unsigned depth, fs_path_t *p)
+{
+  _kernel_oserror *e;
+  const char      *rest;
+  char            *value;
+
+  memset(p, 0, sizeof *p);
+  if (depth > PATH_DEPTH)
+    return fs_error(FSError_BadFileName, name);
+  if (list != NULL)
+    return search_list(name, list, flags, depth, p);
+  if ((value = path_variable(name, &rest)) == NULL)
+    return resolve_one(name, flags, p);
+  e = search_list(rest, value, flags, depth, p);
+  free(value);
+  return e;
+}
+
+/* GSTrans, with | as itself and a space as the end (TopPath:640-700). */
+static _kernel_oserror *translate(const char *name, char *out)
+{
+  _kernel_swi_regs r;
+  _kernel_oserror *e;
+  int              carry = 0;
+
+  r.r[0] = (long)(uintptr_t)name;
+  r.r[1] = (long)(uintptr_t)out;
+  r.r[2] = (long)((FSDIR_PATH_MAX - 1) | 3ul << 29);
+  if ((e = _kernel_swi_c(OS_GSTrans, &r, &r, &carry)) != NULL)
+    return e;
+  if (carry)
+    return fs_error(FSError_BufferOverflow);
+  out[r.r[2]] = 0;
+  return NULL;
+}
+
+_kernel_oserror *fs_path_search(const char *name, unsigned flags, const char *path,
+                                fs_path_t *p)
+{
+  char            *translated = malloc(FSDIR_PATH_MAX);
+  _kernel_oserror *e;
+
+  memset(p, 0, sizeof *p);
+  if (translated == NULL)
+    return fs_error(FSError_NoMemory);
+  if ((e = translate(name, translated)) == NULL)
+    e = search(translated, path != NULL && *path >= ' ' ? path : NULL, flags, 0, p);
+  free(translated);
+  return e;
+}
+
+char *fs_path_list(unsigned which, const char *arg)
+{
+  char   *copy;
+  size_t  length = 0;
+
+  switch (which) {
+  case FSPATH_FILE_PATH:
+    return variable_read("File$Path");
+  case FSPATH_STRING:
+    while ((unsigned char)arg[length] >= ' ')
+      length++;
+    if ((copy = malloc(length + 1)) != NULL) {
+      memcpy(copy, arg, length);
+      copy[length] = 0;
+    }
+    return copy;
+  case FSPATH_VARIABLE:
+    return variable_read(arg);
+  default:
+    return NULL;
+  }
+}
+
+_kernel_oserror *fs_path_resolve(const char *name, unsigned flags, fs_path_t *p)
+{
+  return fs_path_search(name, flags, NULL, p);
+}
+
+void fs_path_done(fs_path_t *p)
+{
+  vfs_release_node(p->node);
+  vfs_release_node(p->dir);
+  vfs_release_mount(p->mount);
+  p->node = NULL;
+  p->dir = NULL;
+  p->mount = NULL;
+}
+
+_kernel_oserror *fs_path_new(const char *name, unsigned flags, fs_path_t **out)
+{
+  fs_path_t       *p = malloc(sizeof *p);
+  _kernel_oserror *e;
+
+  *out = NULL;
+  if (p == NULL)
+    return fs_error(FSError_NoMemory);
+  if ((e = fs_path_resolve(name, flags, p)) != NULL) {
+    free(p);
+    return e;
+  }
+  *out = p;
+  return NULL;
+}
+
+void fs_path_free(fs_path_t *p)
+{
+  if (p != NULL) {
+    fs_path_done(p);
+    free(p);
+  }
+}
