@@ -1,0 +1,603 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Dynamic areas (h.dynamicarea). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "dynamicarea.h"
+#include "kmessages.h"
+#include "log.h"
+#include "memmap.h"
+#include "mmu.h"
+#include "modcall.h"
+#include "module.h"
+#include "pages.h"
+#include "process.h"
+#include "string.h"
+#include "swi.h"
+#include "swihandlers.h"
+
+/* Hdr:NewErrors:180, :186 and :288-303. */
+#define ErrorNumber_HeapBadReason          0x180
+#define ErrorNumber_BadDynamicArea         0x105
+#define ErrorNumber_ChDynamNotAllMoved     0x1C1
+#define ErrorNumber_AreaAlreadyExists      0x1C4
+#define ErrorNumber_AreaNotOnPageBdy       0x1C5
+#define ErrorNumber_OverlappingAreas       0x1C6
+#define ErrorNumber_CantAllocateArea       0x1C7
+#define ErrorNumber_UnknownAreaHandler     0x1C9
+#define ErrorNumber_BadDynamicAreaOptions  0x1D0
+#define ErrorNumber_MHNoRoom               0x101
+
+/* The service calls a change makes (Hdr:Services:92 and :158-160). */
+#define Service_MemoryMoved        0x4E
+#define Service_DynamicAreaCreate  0x90
+#define Service_DynamicAreaRemove  0x91
+
+/* The flags this kernel will not pretend to honour (h.dynamicarea). */
+#define DA_REFUSED (DA_NOT_BUFFERABLE | DA_NOT_CACHEABLE | DA_DOUBLY_MAPPED | \
+                    DA_SPECIFIC_PAGES | DA_SPARSE | DA_BOUND | DA_CACHE_POLICY | \
+                    DA_NEEDS_DMA | DA_ABORTABLE | DA_PMP)
+
+/* The pages a handler is told about in one call: the block it is given is
+ * one word per page, and this is how long it may be.  A grow bigger than
+ * this is done in runs of it, as each run's pages are its own. */
+#define HANDLER_RUN 256u
+
+/* The list is touched only by the three SWIs, which are UNSAFE, so the
+ * kernel holds the RISC OS lock for them and at most one CPU is in here
+ * at a time; and by dynamic_areas_describe, at boot, on the boot thread.
+ * A lock of its own would have to be taken before the RISC OS lock in one
+ * path and after it in another, which is how deadlocks are made. */
+static dynamic_area_t *areas;                 /* sorted by base */
+static unsigned        allocated = DA_FIRST_NUMBER;
+
+static const os_error_t *bad_area(void)
+{
+  return kernel_error(ErrorNumber_BadDynamicArea, "BadDynamicArea:Unknown dynamic area");
+}
+
+static const os_error_t *bad_options(void)
+{
+  return kernel_error(ErrorNumber_BadDynamicAreaOptions,
+                      "BadDynamicAreaOptions:Bad dynamic area options");
+}
+
+static dynamic_area_t *find(unsigned number)
+{
+  for (dynamic_area_t *a = areas; a != NULL; a = a->next)
+    if (a->number == number)
+      return a;
+  return NULL;
+}
+
+/* How an area's pages are mapped.  Nothing is both writable and
+ * executable, so the access bits choose between read-write data and
+ * read-only code (h.dynamicarea). */
+static mmu_shared_t kind_of(uint64_t flags)
+{
+  return (flags & DA_AP_BITS) == DA_AP_FULL ? MMU_SHARED_DATA : MMU_SHARED_CODE;
+}
+
+/* --- the address space they share --------------------------------------- */
+
+/* Does [base, base + size) touch any area's reserved range? */
+static bool overlaps(uint64_t base, uint64_t size, const dynamic_area_t *except)
+{
+  for (const dynamic_area_t *a = areas; a != NULL; a = a->next)
+    if (a != except && base < a->base + a->max && a->base < base + size)
+      return true;
+  return false;
+}
+
+/* The lowest run of max bytes nothing has reserved; 0 if there is none.
+ * The list is sorted by base, so this is one walk. */
+static uint64_t allocate_space(uint64_t max)
+{
+  uint64_t at = DA_BASE;
+
+  for (const dynamic_area_t *a = areas; a != NULL; a = a->next) {
+    if (a->base >= at + max)
+      break;                                  /* it fits before this one */
+    if (a->base + a->max > at)
+      at = a->base + a->max;
+  }
+  return at + max <= DA_END && at + max > at ? at : 0;
+}
+
+void dynamic_areas_space(uint64_t *free, uint64_t *largest)
+{
+  uint64_t at = DA_BASE, total = 0, most = 0;
+
+  for (const dynamic_area_t *a = areas; a != NULL; a = a->next) {
+    if (a->base > at) {
+      uint64_t gap = a->base - at;
+      total += gap;
+      if (gap > most)
+        most = gap;
+    }
+    if (a->base + a->max > at)
+      at = a->base + a->max;
+  }
+  if (DA_END > at) {
+    total += DA_END - at;
+    if (DA_END - at > most)
+      most = DA_END - at;
+  }
+  if (free != NULL)
+    *free = total;
+  if (largest != NULL)
+    *largest = most;
+}
+
+/* --- the handler -------------------------------------------------------- */
+
+/* Calls the area's handler, if it has one, with the reasons the 32-bit
+ * kernel uses (Kernel Docs.0197276.02:547-660).  regs is R0 to R5 in and
+ * out; an error comes back in *error with V set, as a handler returns it. */
+static const os_error_t *call_handler(const dynamic_area_t *a, unsigned reason,
+                                      uint64_t regs[13])
+{
+  uint64_t nzcv;
+
+  if (a->handler == 0)
+    return NULL;
+  regs[0] = reason;
+  regs[12] = a->workspace;
+  nzcv = module_entry(a->handler, regs);
+  if ((nzcv & (1ull << 28)) == 0)             /* V clear: it agreed */
+    return NULL;
+  if (regs[0] == 0)
+    return kernel_error(ErrorNumber_ChDynamNotAllMoved, "NotAllMoved:Unable to move memory");
+  return (const os_error_t *)(uintptr_t)regs[0];
+}
+
+/* --- growing and shrinking ---------------------------------------------- */
+
+/* Maps pages bytes more at the top of the area.  The pages are its own,
+ * freed when it shrinks or goes. */
+static const os_error_t *grow(dynamic_area_t *a, uint64_t by)
+{
+  uint64_t done = 0;
+
+  while (done < by) {
+    uint64_t run = by - done;
+    uint64_t block[HANDLER_RUN];
+    uint64_t regs[13] = { 0 };
+    unsigned count;
+
+    if (run > (uint64_t)HANDLER_RUN * PAGE_SIZE)
+      run = (uint64_t)HANDLER_RUN * PAGE_SIZE;
+    count = (unsigned)(run / PAGE_SIZE);
+
+    /* The handler is asked first, and is told which pages afterwards.  It
+     * may not choose them here: this kernel refuses the flag that says an
+     * area wants particular physical pages. */
+    for (unsigned i = 0; i < count; i++)
+      block[i] = (uint64_t)-1;
+    regs[1] = (uint64_t)(uintptr_t)block;
+    regs[2] = count;
+    regs[3] = run;
+    regs[4] = a->size + done;
+    regs[5] = PAGE_SIZE;
+    {
+      const os_error_t *e = call_handler(a, DA_HANDLER_PRE_GROW, regs);
+      if (e != NULL) {
+        a->size += done;              /* what earlier runs mapped is really there */
+        return e;
+      }
+    }
+
+    for (unsigned i = 0; i < count; i++) {
+      uint64_t pa = pages_alloc(1);
+      if (pa == 0) {
+        /* Give back what this run took; what earlier runs mapped stays,
+         * as the area really did grow by that much. */
+        for (unsigned j = 0; j < i; j++)
+          pages_free(block[j], 1);
+        a->size += done;
+        return kernel_error(ErrorNumber_MHNoRoom, "MHNoRoom:No room in RMA");
+      }
+      block[i] = pa;
+    }
+    for (unsigned i = 0; i < count; i++)
+      mmu_map_shared(NULL, a->base + a->size + done + (uint64_t)i * PAGE_SIZE, block[i],
+                     PAGE_SIZE, kind_of(a->flags));
+    done += run;
+
+    regs[1] = (uint64_t)(uintptr_t)block;
+    regs[2] = count;
+    regs[3] = run;
+    regs[4] = a->size + done;
+    regs[5] = PAGE_SIZE;
+    (void)call_handler(a, DA_HANDLER_POST_GROW, regs);
+  }
+  a->size += done;
+  return NULL;
+}
+
+/* Unmaps and frees at the top of the area; returns how much went. */
+static const os_error_t *shrink(dynamic_area_t *a, uint64_t by, uint64_t *moved)
+{
+  uint64_t regs[13] = { 0 };
+  const os_error_t *e;
+
+  if (by > a->size)
+    by = a->size;
+  regs[3] = by;
+  regs[4] = a->size;
+  regs[5] = PAGE_SIZE;
+  if ((e = call_handler(a, DA_HANDLER_PRE_SHRINK, regs)) != NULL) {
+    *moved = 0;
+    return e;
+  }
+  /* The handler may allow less than was asked; it is rounded down to
+   * whole pages, as the 32-bit kernel rounds it (Docs.0197276.02:615). */
+  if (a->handler != 0 && regs[3] < by)
+    by = regs[3];
+  by &= ~((uint64_t)PAGE_SIZE - 1);
+
+  for (uint64_t at = 0; at < by; at += PAGE_SIZE) {
+    uint64_t va = a->base + a->size - by + at;
+    uint64_t pa = mmu_shared_page(va);
+    mmu_unmap(va, PAGE_SIZE);
+    if (pa != 0)
+      pages_free(pa, 1);
+  }
+  a->size -= by;
+  *moved = by;
+
+  regs[3] = by;
+  regs[4] = a->size;
+  regs[5] = PAGE_SIZE;
+  (void)call_handler(a, DA_HANDLER_POST_SHRINK, regs);
+  return NULL;
+}
+
+/* --- the areas ---------------------------------------------------------- */
+
+static void link(dynamic_area_t *a)
+{
+  dynamic_area_t **p = &areas;
+
+  while (*p != NULL && (*p)->base < a->base)
+    p = &(*p)->next;
+  a->next = *p;
+  *p = a;
+}
+
+static void unlink(dynamic_area_t *a)
+{
+  dynamic_area_t **p = &areas;
+
+  while (*p != NULL && *p != a)
+    p = &(*p)->next;
+  if (*p == a)
+    *p = a->next;
+}
+
+/* Everything create does once its arguments are known good. */
+static const os_error_t *make(swi_t *s, unsigned number, uint64_t base, uint64_t size,
+                              uint64_t max, uint64_t flags, const char *name)
+{
+  dynamic_area_t   *a = system_heap_claim(sizeof *a);
+  size_t            length = strlen(name) + 1;
+  const os_error_t *e;
+
+  if (a == NULL)
+    return kernel_error(ErrorNumber_MHNoRoom, "MHNoRoom:No room in RMA");
+  a->name = system_heap_claim(length);
+  if (a->name == NULL) {
+    system_heap_free(a);
+    return kernel_error(ErrorNumber_MHNoRoom, "MHNoRoom:No room in RMA");
+  }
+  memcpy(a->name, name, length);
+  a->number = number;
+  a->base = base;
+  a->size = 0;
+  a->max = max;
+  a->flags = flags;
+  a->handler = s->r[6];
+  a->workspace = s->r[7] == (uint64_t)-1 ? base : s->r[7];
+  link(a);
+
+  /* The area exists before it is grown, so its handler can look at it. */
+  if (size != 0 && (e = grow(a, size)) != NULL) {
+    uint64_t moved;
+    (void)shrink(a, a->size, &moved);
+    unlink(a);
+    system_heap_free(a->name);
+    system_heap_free(a);
+    return e;
+  }
+  klog("memory: dynamic area %u, \"%s\": &%lX to &%lX, %lu KB of at most %lu KB",
+       number, a->name, (unsigned long)a->base, (unsigned long)(a->base + a->size),
+       (unsigned long)(a->size / 1024), (unsigned long)(a->max / 1024));
+  s->r[1] = number;
+  s->r[3] = base;
+  s->r[5] = max;
+  return NULL;
+}
+
+static const os_error_t *create(swi_t *s)
+{
+  uint64_t    number = s->r[1], size = s->r[2], base = s->r[3], flags = s->r[4];
+  uint64_t    max = s->r[5];
+  const char *name = (const char *)(uintptr_t)s->r[8];
+
+  if ((flags & DA_REFUSED) != 0 || (flags & DA_AP_BITS) == DA_AP_NONE ||
+      (flags & DA_AP_BITS) > DA_AP_ROM)
+    return bad_options();
+  if (name == NULL)
+    return bad_options();
+  if (max == (uint64_t)-1)
+    max = pages_free_count() * PAGE_SIZE;
+  size = (size + PAGE_SIZE - 1) & ~((uint64_t)PAGE_SIZE - 1);
+  max = (max + PAGE_SIZE - 1) & ~((uint64_t)PAGE_SIZE - 1);
+  if (max < size)
+    max = size;
+  if (max == 0)
+    return bad_options();
+
+  if (number == (uint64_t)-1) {
+    while (find(allocated) != NULL)
+      allocated++;
+    number = allocated++;
+  } else if (find((unsigned)number) != NULL) {
+    return kernel_error(ErrorNumber_AreaAlreadyExists,
+                        "AreaAlreadyExists:Dynamic area already exists");
+  }
+
+  if (base == (uint64_t)-1) {
+    base = allocate_space(max);
+    if (base == 0)
+      return kernel_error(ErrorNumber_CantAllocateArea,
+                          "CantAllocateArea:Unable to allocate logical address space");
+  } else {
+    if ((base & (PAGE_SIZE - 1)) != 0)
+      return kernel_error(ErrorNumber_AreaNotOnPageBdy,
+                          "AreaNotOnPageBdy:Base address not on page boundary");
+    if (base < DA_BASE || base + max > DA_END || base + max < base)
+      return kernel_error(ErrorNumber_CantAllocateArea,
+                          "CantAllocateArea:Unable to allocate logical address space");
+    if (overlaps(base, max, NULL))
+      return kernel_error(ErrorNumber_OverlappingAreas, "OverlappingAreas:Overlapping areas");
+  }
+  return make(s, (unsigned)number, base, size, max, flags, name);
+}
+
+static const os_error_t *remove_area(swi_t *s)
+{
+  dynamic_area_t *a = find((unsigned)s->r[1]);
+  uint64_t        moved = 0;
+  const os_error_t *e;
+
+  if (a == NULL)
+    return bad_area();
+  if ((e = shrink(a, a->size, &moved)) != NULL)
+    return e;
+  if (a->size != 0)
+    return kernel_error(ErrorNumber_ChDynamNotAllMoved, "NotAllMoved:Unable to move memory");
+  klog("memory: dynamic area %u, \"%s\": removed", a->number, a->name);
+  unlink(a);
+  system_heap_free(a->name);
+  system_heap_free(a);
+  return NULL;
+}
+
+/* --- the SWIs ----------------------------------------------------------- */
+
+/* OS_DynamicArea (&66): the reason is R0.  The reasons for physical
+ * memory pools, sparse areas and the size clamps are not answered, as the
+ * flags that go with them are not (h.dynamicarea); an unknown reason is
+ * "Bad reason code", as the 32-bit kernel's is (s.ChangeDyn:693-700). */
+const os_error_t *swi_dynamic_area(swi_t *s)
+{
+  const os_error_t *e = NULL;
+  unsigned          reason = (unsigned)s->r[0];
+  unsigned          service = 0, number = 0;
+
+  switch (reason) {
+    case 0:
+      e = create(s);
+      if (e == NULL) {
+        service = Service_DynamicAreaCreate;
+        number = (unsigned)s->r[1];
+      }
+      break;
+
+    case 1:
+      number = (unsigned)s->r[1];
+      e = remove_area(s);
+      if (e == NULL)
+        service = Service_DynamicAreaRemove;
+      break;
+
+    case 2: {                                 /* what an area is */
+      dynamic_area_t *a = find((unsigned)s->r[1]);
+      if (a == NULL) {
+        e = bad_area();
+        break;
+      }
+      s->r[2] = a->size;
+      s->r[3] = a->base;
+      s->r[4] = a->flags;
+      s->r[5] = a->max;
+      s->r[6] = a->handler;
+      s->r[7] = a->workspace;
+      s->r[8] = (uint64_t)(uintptr_t)a->name;
+      break;
+    }
+
+    case 3:
+    case 7: {                                 /* the next area, by number */
+      uint64_t        after = s->r[1];
+      dynamic_area_t *best = NULL;
+      for (dynamic_area_t *a = areas; a != NULL; a = a->next)
+        if ((after == (uint64_t)-1 || a->number > after) &&
+            (best == NULL || a->number < best->number))
+          best = a;
+      s->r[1] = best != NULL ? best->number : (uint64_t)-1;
+      if (best != NULL && reason == 7) {
+        s->r[2] = best->size;
+        s->r[3] = best->base;
+        s->r[4] = best->flags;
+        s->r[5] = best->max;
+        s->r[6] = (uint64_t)(uintptr_t)best->name;
+      }
+      break;
+    }
+
+    case 5: {                                 /* memory that could be had */
+      s->r[2] = pages_free_count() * PAGE_SIZE;
+      break;
+    }
+
+    case 20: {                                /* which area an address is in */
+      uint64_t        at = s->r[1];
+      dynamic_area_t *a = NULL;
+      for (dynamic_area_t *p = areas; p != NULL; p = p->next)
+        if (at >= p->base && at < p->base + p->size) {
+          a = p;
+          break;
+        }
+      if (a != NULL) {
+        s->r[0] = 0;                          /* a dynamic area */
+        s->r[1] = a->number;
+      } else if (at >= area_rma.base && at < area_rma.base + area_rma.size) {
+        s->r[0] = 1;
+        s->r[1] = DA_RMA;
+      } else if (at >= area_system_heap.base &&
+                 at < area_system_heap.base + area_system_heap.size) {
+        s->r[0] = 1;
+        s->r[1] = DA_SYSTEM_HEAP;
+      } else {
+        e = bad_area();
+      }
+      break;
+    }
+
+    default:
+      e = kernel_error(ErrorNumber_HeapBadReason, "HeapBadReason:Bad reason code");
+      break;
+  }
+
+  /* The service goes out after the change, so a module that hears it
+   * may ask about the area. */
+  if (service != 0) {
+    uint64_t r[10] = { 0 };
+    r[1] = service;
+    r[2] = number;
+    module_service(r);
+  }
+  return e;
+}
+
+/* OS_ChangeDynamicArea (&2A): R0 the area, R1 how much to change it by,
+ * signed; R1 comes back as how much really moved (s.ChangeDyn:4849-4857). */
+const os_error_t *swi_change_dynamic_area(swi_t *s)
+{
+  dynamic_area_t   *a;
+  int64_t           change = (int64_t)s->r[1];
+  uint64_t          moved = 0;
+  const os_error_t *e = NULL;
+
+  a = find((unsigned)s->r[0]);
+  if (a == NULL)
+    return bad_area();
+  if (change > 0) {
+    uint64_t by = ((uint64_t)change + PAGE_SIZE - 1) & ~((uint64_t)PAGE_SIZE - 1);
+    uint64_t was = a->size;
+    if (a->size + by > a->max)
+      by = a->max - a->size;
+    e = by != 0 ? grow(a, by) : NULL;
+    moved = a->size - was;
+  } else if (change < 0) {
+    e = shrink(a, (uint64_t)-change, &moved);
+  }
+
+  s->r[1] = moved;
+  if (moved != 0) {
+    uint64_t r[10] = { 0 };
+    r[1] = Service_MemoryMoved;
+    r[2] = s->r[0];
+    r[3] = change > 0 ? moved : (uint64_t)-(int64_t)moved;
+    module_service(r);
+  }
+  /* Asking for more than there is moves what it can and says so, as the
+   * 32-bit kernel does; only a refusal by the handler is an error. */
+  if (e != NULL && moved != 0)
+    e = NULL;
+  return e;
+}
+
+/* OS_ReadDynamicArea (&5C): R0 the area, with bit 7 set for areas below
+ * &80 to ask for the maximum too (s.ChangeDyn:353-412).  The areas the
+ * kernel has of its own answer here as well: application space, the
+ * system heap and the RMA. */
+const os_error_t *swi_read_dynamic_area(swi_t *s)
+{
+  int64_t   which = (int64_t)s->r[0];
+  unsigned  number;
+  bool      want_max;
+
+  if (which == DA_APPLICATION_SPACE) {
+    process_t *p = process_self();
+    s->r[0] = 0x8000;
+    s->r[1] = p != NULL ? p->limit - 0x8000 : 0;
+    s->r[2] = s->r[1];
+    return NULL;
+  }
+  want_max = which >= 0x100 || (which & 0x80) != 0;
+  number = (unsigned)(which >= 0x100 ? which : (which & 0x7F));
+
+  if (number == DA_SYSTEM_HEAP || number == DA_RMA) {
+    const area_t *a = number == DA_RMA ? &area_rma : &area_system_heap;
+    s->r[0] = a->base;
+    s->r[1] = a->size;
+    if (want_max)
+      s->r[2] = a->max;
+    return NULL;
+  }
+  {
+    dynamic_area_t *a = find(number);
+    if (a == NULL)
+      return bad_area();
+    s->r[0] = a->base;
+    s->r[1] = a->size;
+    if (want_max)
+      s->r[2] = a->max;
+  }
+  return NULL;
+}
+
+void dynamic_areas_describe(void)
+{
+  uint64_t free = 0, largest = 0;
+  unsigned count = 0;
+
+  for (const dynamic_area_t *a = areas; a != NULL; a = a->next)
+    count++;
+  dynamic_areas_space(&free, &largest);
+  klog("memory: dynamic areas: &%lX to &%lX in the shared space, %u made, %lu MB of "
+       "address space free (the largest run %lu MB)", (unsigned long)DA_BASE,
+       (unsigned long)DA_END, count, (unsigned long)(free / 0x100000),
+       (unsigned long)(largest / 0x100000));
+}

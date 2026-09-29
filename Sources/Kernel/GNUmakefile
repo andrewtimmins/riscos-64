@@ -34,10 +34,10 @@ EXPORT   := $(WORK)/export
 C_SOURCES := start hal cpu ram pages mmu exception spinlock console log riscoslock \
              swi oserror output clock stacks thread sched irq tick smp ipi heap area vspace module devices \
              input osbyte cli commands supervisor process environment \
-             memcheck mutex vectors filing vfscore vfserror vfsfile osvfs elf osprocess osthread futex osclock deadline timers ticker tasktimers osdebug debugpoints terminal osdescriptor ospath pipe epoll vm osvm pagecache fork convert swiname sigqueue signal sigframe ossignal taskgroups kmessages \
+             memcheck mutex vectors filing vfscore vfserror vfsfile osvfs elf osprocess osthread futex osclock deadline timers ticker tasktimers osdebug debugpoints terminal osdescriptor ospath pipe epoll vm osvm pagecache fork convert swiname events upcall sysinfo confirm printer prettyprint readargs datetime heapsort callback dynamicarea memory sigqueue signal sigframe ossignal taskgroups kmessages \
              sysvars sysvarboot gstrans substargs evaluate varcommands taskcommands \
-             testswis testthreads testmodules testprocesses testfiles testspecial testmessages testvars testrun testtasks testprogthreads testsignals testtimers testdebug testconvert
-S_SOURCES := header mmu switch secondary modcall user
+             testswis testthreads testmodules testprocesses testfiles testspecial testmessages testvars testrun testtasks testprogthreads testsignals testtimers testdebug testconvert testplatform testpretty testreadargs testdatetime testheapsort testcallback testdynamicarea testmemory
+S_SOURCES := header mmu switch secondary modcall user testsort testhandler
 
 # A test build: its own objects and ELF, and c.testfault.
 ifneq ($(TEST_FAULT),)
