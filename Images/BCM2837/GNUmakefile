@@ -37,7 +37,12 @@ BASE     := 0x80000
 KOFFSET  := 0x10000
 
 QEMU     ?= qemu-system-aarch64
-QEMUARGS := -M raspi3b -display none
+# A keyboard and a mouse, because the board has them: the SoC's one USB
+# port has a hub soldered to it with everything else behind that, and
+# QEMU builds the same shape as soon as a second device is asked for.
+# Without them the USB driver would find an empty port and the boot log
+# would never show enumeration working.
+QEMUARGS := -M raspi3b -display none -device usb-kbd -device usb-mouse
 
 # The tests: the normal boot (test/boot.expected), and a test build for each
 # fault (test/<name>.pattern), which pairs a HAL or kernel built with
@@ -61,9 +66,12 @@ MSGTRANS := ../../Sources/Internat/MsgTrans
 RAMFS    := ../../Sources/FileSys/RAMFS
 DEBUGGER := ../../Sources/Utilities/Debugger
 TERMINAL := ../../Sources/Utilities/Terminal
+VDU      := ../../Sources/Utilities/VDU
+USB      := ../../Sources/HWSupport/USB
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(RAMFS)/$(WORK)/RAMFS \
-            $(TERMINAL)/$(WORK)/Terminal $(DEBUGGER)/$(WORK)/Debugger \
+            $(TERMINAL)/$(WORK)/Terminal $(VDU)/$(WORK)/VDU \
+            $(DEBUGGER)/$(WORK)/Debugger $(USB)/$(WORK)/USB \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP \
             $(KERNEL)/test/$(WORK)/TestApp
 
@@ -76,6 +84,8 @@ components:
 	@$(MAKE) -s -C $(MSGTRANS)
 	@$(MAKE) -s -C $(RAMFS)
 	@$(MAKE) -s -C $(TERMINAL)
+	@$(MAKE) -s -C $(VDU)
+	@$(MAKE) -s -C $(USB)
 	@$(MAKE) -s -C $(DEBUGGER)
 	@$(MAKE) -s -C $(HAL)
 
@@ -106,6 +116,12 @@ test: $(IMAGE) $(foreach t,$(FAULT_TESTS),$(WORK)/test-$(t)/kernel8.img)
 	  test/boot.input
 	@QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS)" sh test/boot $(IMAGE) test/escape.pattern \
 	  test/escape.input
+	# The USB keyboard and mouse, which cannot be worked down the serial
+	# line: the input switches to QEMU's monitor (Ctrl-A c) and presses
+	# keys and moves the mouse on the emulated ones, then switches back and
+	# asks the OS what it saw (*Echo, *USBInfo).
+	@MONITOR=1 TIMEOUT=300 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS)" sh test/boot $(IMAGE) \
+	  test/devices.pattern test/devices.input
 	@set -e; for t in $(FAULT_TESTS); do \
 	  QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS)" sh test/boot $(WORK)/test-$$t/kernel8.img \
 	    test/$$t.pattern; \
