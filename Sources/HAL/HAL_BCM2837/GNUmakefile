@@ -29,7 +29,7 @@ CLIB     := ../../Lib/CLib
 WORK     := work
 INC      := $(WORK)/inc
 
-C_SOURCES := boot init board mailbox uart log entries exception irq serial timer smp
+C_SOURCES := boot init board mailbox uart log entries exception irq serial timer smp video
 S_SOURCES := start entries
 
 # A test build: its own objects and ELF, and c.testfault.
