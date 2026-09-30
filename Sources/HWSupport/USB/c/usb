@@ -1,0 +1,536 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* USB (cmhg.USBHdr): the Synopsys DWC host controller.
+ *
+ * What this does so far is find the controller, map its registers, reset
+ * it and say what it is, which is the first thing to get right and the
+ * first thing that can be got wrong silently.  Transfers, enumeration,
+ * the hub and the keyboard follow; each is a slice of its own, and each
+ * is worth nothing if the controller is not really there.
+ *
+ * The machine's USB is not a bus with devices on it: the SoC has one
+ * port, and a hub soldered to the board hangs off it with the four
+ * sockets and the Ethernet behind that.  So nothing is reachable until
+ * hubs work, which is why the hub driver is a step and not a detail.
+ *
+ * The kernel is asked where the controller is (OS_Hardware, and the
+ * HAL's HAL_USBControllerInfo), and the registers are mapped with
+ * OS_Memory 13, which is how a driver reaches its hardware.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "device.h"
+#include "dwc2.h"
+#include "hub.h"
+#include "kernel.h"
+#include "keyboard.h"
+#include "mouse.h"
+#include "poll.h"
+#include "transfer.h"
+#include "usb.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "USBHdr.h"
+
+/* Enough for a configuration descriptor and everything after it. */
+#define USB_BUFFER 512u
+
+/* Kernel h.halapi: the entry and what it fills in. */
+#define EntryNo_HAL_USBControllerInfo 108
+#define HAL_USB_SYNOPSYS              3u
+
+typedef struct {
+  uint32_t type, flags;
+  uint64_t base;
+  uint32_t size, device;
+  uint64_t dma_offset;
+} controller_info_t;
+
+typedef struct {
+  volatile uint8_t *regs;           /* the controller, as this module sees it */
+  uint64_t          dma_offset;
+  unsigned          device;         /* its interrupt */
+  bool              present;
+  uint32_t          id;             /* GSNPSID */
+  uint32_t          hwcfg[4];
+  bool              connected, enabled;
+  unsigned          speed;          /* DWC_SPEED_* */
+  uint8_t          *buffer;         /* memory the controller may use, not cached */
+  uint64_t          buffer_dma;     /* the same, as the controller sees it */
+  unsigned          area;           /* the dynamic area it is in */
+  bool              enumerated;
+  unsigned          device_class;
+  uint16_t          vendor, product;
+} workspace_t;
+
+static uint32_t read32(const workspace_t *w, unsigned at)
+{
+  return *(const volatile uint32_t *)(w->regs + at);
+}
+
+static void write32(const workspace_t *w, unsigned at, uint32_t value)
+{
+  *(volatile uint32_t *)(w->regs + at) = value;
+}
+
+/* Waits for a bit of a register to become what is wanted, or gives up: a
+ * controller that never answers must be reported, not waited on for ever.
+ * A bounded spin, because these are hardware waits of microseconds and
+ * this runs while the module starts. */
+static bool wait_for(const workspace_t *w, unsigned at, uint32_t bit, bool set)
+{
+  for (unsigned i = 0; i < 100000; i++)
+    if (((read32(w, at) & bit) != 0) == set)
+      return true;
+  return false;
+}
+
+/* --- what the controller says it is -------------------------------------- */
+
+static _kernel_oserror *identify(workspace_t *w)
+{
+  char line[140];
+
+  w->id = read32(w, DWC_GSNPSID);
+  w->hwcfg[0] = read32(w, DWC_GHWCFG1);
+  w->hwcfg[1] = read32(w, DWC_GHWCFG2);
+  w->hwcfg[2] = read32(w, DWC_GHWCFG3);
+  w->hwcfg[3] = read32(w, DWC_GHWCFG4);
+
+  snprintf(line, sizeof line,
+           "USB: the controller says it is &%08X: %s, version %X.%02X%c",
+           (unsigned)w->id,
+           (w->id & DWC_GSNPSID_MASK) == DWC_GSNPSID_OTG ? "a Synopsys OTG core"
+                                                         : "not a Synopsys OTG core",
+           (unsigned)(w->id >> 12) & 0xF, (unsigned)(w->id >> 4) & 0xFF,
+           (int)('a' + ((w->id & 0xF) >= 0xA ? (w->id & 0xF) - 0xA : 0)));
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+
+  if ((w->id & DWC_GSNPSID_MASK) != DWC_GSNPSID_OTG) {
+    static _kernel_oserror bad = { 0x4E0,
+        "USB: what is at the controller's address is not a Synopsys OTG core" };
+    return &bad;
+  }
+
+  /* GHWCFG2 says how the part was built: how many channels it has, and
+   * whether it can be a host at all. */
+  {
+    unsigned channels = ((w->hwcfg[1] >> 14) & 0xF) + 1;
+    unsigned mode = w->hwcfg[1] & 7;
+    static const char *const modes[8] = { "device only", "host only", "host or device",
+                                          "host or device", "host or device",
+                                          "host or device", "host or device",
+                                          "host or device" };
+    snprintf(line, sizeof line,
+             "USB: it has %u channels and is %s; its FIFOs hold %u words",
+             channels, modes[mode], (unsigned)(w->hwcfg[2] >> 16));
+    _swix(OS_Write0, _IN(0), line);
+    _swix(OS_NewLine, 0);
+    if (mode == 0) {
+      static _kernel_oserror device_only = { 0x4E1,
+          "USB: this controller was built as a device, and cannot be a host" };
+      return &device_only;
+    }
+  }
+  return NULL;
+}
+
+/* --- bringing it up ------------------------------------------------------ */
+
+static _kernel_oserror *reset_core(workspace_t *w)
+{
+  static _kernel_oserror stuck = { 0x4E2,
+      "USB: the controller did not come out of reset" };
+
+  /* The bus side must be quiet before the core is reset, and the core
+   * clears the reset bit itself when it has finished. */
+  if (!wait_for(w, DWC_GRSTCTL, DWC_GRSTCTL_AHBIDLE, true))
+    return &stuck;
+  write32(w, DWC_GRSTCTL, DWC_GRSTCTL_CSFTRST);
+  if (!wait_for(w, DWC_GRSTCTL, DWC_GRSTCTL_CSFTRST, false))
+    return &stuck;
+  if (!wait_for(w, DWC_GRSTCTL, DWC_GRSTCTL_AHBIDLE, true))
+    return &stuck;
+  return NULL;
+}
+
+/* --- host mode and the root port ------------------------------------------ */
+
+/* HPRT has bits that are cleared by writing a one to them, so every
+ * read-modify-write of it must drop those or a change is acknowledged by
+ * accident and never seen (h.dwc2, DWC_HPRT_WC). */
+static uint32_t port_read(const workspace_t *w)
+{
+  return read32(w, DWC_HPRT);
+}
+
+static void port_write(const workspace_t *w, uint32_t value)
+{
+  write32(w, DWC_HPRT, value & ~DWC_HPRT_WC);
+}
+
+static _kernel_oserror *host_mode(workspace_t *w)
+{
+  static _kernel_oserror not_host = { 0x4E5,
+      "USB: the controller would not become the host" };
+  uint32_t cfg;
+
+  /* Be the host whatever the OTG identification pin says: on this board
+   * nothing drives it, and the part is wired as a host. */
+  cfg = read32(w, DWC_GUSBCFG);
+  cfg |= DWC_GUSBCFG_FRCHSTMODE;
+  cfg &= ~DWC_GUSBCFG_FRCDEVMODE;
+  write32(w, DWC_GUSBCFG, cfg);
+  /* The core takes a while to change over, and says so in GINTSTS. */
+  usb_wait(3);
+  if ((read32(w, DWC_GINTSTS) & DWC_GINTSTS_CURMODE) == 0)
+    return &not_host;
+
+  /* The controller moves the data itself, into and out of memory that is
+   * not cached (c.transfer). */
+  write32(w, DWC_GAHBCFG, read32(w, DWC_GAHBCFG) | DWC_GAHBCFG_DMAEN);
+
+  /* The FIFOs, in words, out of the space the part was built with. */
+  write32(w, DWC_GRXFSIZ, 0x100);
+  write32(w, DWC_GNPTXFSIZ, 0x100u << 16 | 0x100u);
+  write32(w, DWC_HPTXFSIZ, 0x200u << 16 | 0x200u);
+
+  /* Empty whatever was left in them. */
+  write32(w, DWC_GRSTCTL, DWC_GRSTCTL_TXFNUM_ALL | DWC_GRSTCTL_TXFFLSH);
+  (void)wait_for(w, DWC_GRSTCTL, DWC_GRSTCTL_TXFFLSH, false);
+  write32(w, DWC_GRSTCTL, DWC_GRSTCTL_RXFFLSH);
+  (void)wait_for(w, DWC_GRSTCTL, DWC_GRSTCTL_RXFFLSH, false);
+  return NULL;
+}
+
+/* Powers the root port, and says what is on it.  The Pi has a hub
+ * soldered to this port, so on real hardware this finds the hub; an
+ * emulator may have whatever was asked for on the command line. */
+static void port_start(workspace_t *w)
+{
+  uint32_t port = port_read(w);
+  char     line[140];
+
+  if ((port & DWC_HPRT_PWR) == 0) {
+    port_write(w, port | DWC_HPRT_PWR);
+    usb_wait(10);                       /* USB gives a port 100ms to come up */
+  }
+
+  port = port_read(w);
+  if ((port & DWC_HPRT_CONNSTS) == 0) {
+    _swix(OS_Write0, _IN(0), "USB: the root port is powered, and nothing is plugged in");
+    _swix(OS_NewLine, 0);
+    return;
+  }
+
+  /* Reset it, which is what makes the device answer to address 0. */
+  port_write(w, port_read(w) | DWC_HPRT_RST);
+  usb_wait(6);                          /* USB says at least 50 milliseconds */
+  port_write(w, port_read(w) & ~DWC_HPRT_RST);
+  usb_wait(3);
+
+  port = port_read(w);
+  w->connected = (port & DWC_HPRT_CONNSTS) != 0;
+  w->enabled = (port & DWC_HPRT_ENA) != 0;
+  w->speed = (port & DWC_HPRT_SPD) >> DWC_HPRT_SPD_SHIFT;
+
+  snprintf(line, sizeof line, "USB: the root port has %s device on it, and is %s",
+           w->speed == DWC_SPEED_HIGH ? "a high-speed"
+         : w->speed == DWC_SPEED_FULL ? "a full-speed"
+         : w->speed == DWC_SPEED_LOW  ? "a low-speed" : "an unknown",
+           w->enabled ? "enabled" : "not enabled");
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+
+  /* The port's clock must match the device's speed, or nothing it sends
+   * will be understood. */
+  write32(w, DWC_HCFG, (read32(w, DWC_HCFG) & ~DWC_HCFG_FSLSPCLK) |
+                       DWC_HCFG_FSLSPCLK_48);
+}
+
+/* --- memory the controller may use ---------------------------------------- */
+
+/* A dynamic area that is not cached, and where the controller sees it.
+ * Both halves matter: the controller reads and writes this memory itself,
+ * so a cache between the two would show each of them the other's writes
+ * late or not at all; and it is given bus addresses, not the ARM's
+ * physical ones, so what the HAL calls the DMA offset is added. */
+static _kernel_oserror *claim_buffer(workspace_t *w, uint64_t dma_offset)
+{
+  static _kernel_oserror no_physical = { 0x4E6,
+      "USB: the kernel would not say where the driver's buffer really is" };
+  _kernel_oserror *e;
+  long             number = 0, base = 0;
+  uint64_t         entry[3];
+
+  e = _swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3), 0L, -1L, (long)USB_BUFFER,
+            -1L, (long)(1u << 5) /* not cacheable */, (long)USB_BUFFER, 0L, 0L,
+            "USB buffers", &number, &base);
+  if (e != NULL)
+    return e;
+  w->area = (unsigned)number;
+  w->buffer = (uint8_t *)(uintptr_t)base;
+
+  /* Where the controller will see it: its physical address, and then the
+   * offset this machine's devices need. */
+  entry[0] = 0;
+  entry[1] = (uint64_t)(uintptr_t)w->buffer;
+  entry[2] = 0;
+  e = _swix(OS_Memory, _INR(0, 2), 64L | (1L << 9) | (1L << 13), entry, 1L);
+  if (e != NULL)
+    return e;
+  if (entry[2] == 0)
+    return &no_physical;
+  w->buffer_dma = entry[2] + dma_offset;
+  return NULL;
+}
+
+/* --- asking a device what it is ------------------------------------------- */
+
+/* Each device, as the hub walk finds it: the keyboard and the mouse are
+ * taken, and anything else is only reported.  Their own class is 0,
+ * because what a device is is in its interfaces, so every device has to
+ * be asked (c.keyboard, c.mouse). */
+static void found_one(const usb_device_t *d, const usb_device_t *hub, unsigned port,
+                      void *context)
+{
+  const usb_host_t *h = context;
+
+  (void)hub;
+  (void)port;
+  if (usb_keyboard_found(h, d))
+    return;
+  (void)usb_mouse_found(h, d);
+}
+
+/* Gives the device on the root port an address and reads what it is, and,
+ * if it is a hub, walks what is behind it.  Addressing a device is the
+ * same wherever it is plugged in, so it is in c.device and the hub uses
+ * it too; only the reset differs, because the controller resets its own
+ * port and a hub resets its ports itself. */
+static void enumerate(workspace_t *w)
+{
+  usb_host_t   host = { w->regs, w->buffer, w->buffer_dma, USB_BUFFER };
+  usb_device_t device;
+  unsigned     next = 1;
+  int          result;
+  char         line[160];
+
+  /* No translator: a device on the controller's own port is talked to at
+   * its own speed by the controller itself, whatever that speed is, so
+   * nothing is split (c.transfer). */
+  result = usb_address_device(&host, w->speed, next, 0, 0, &device);
+  if (result != USB_OK) {
+    snprintf(line, sizeof line,
+             "USB: the device would not say what it is: %s (the channel ended &%03X)",
+             usb_why(result), (unsigned)usb_last_state);
+    _swix(OS_Write0, _IN(0), line);
+    _swix(OS_NewLine, 0);
+    snprintf(line, sizeof line,
+             "USB: GINTSTS &%08X, HCTSIZ &%08X, GNPTXSTS &%08X",
+             (unsigned)usb_last_gintsts, (unsigned)usb_last_hctsiz,
+             (unsigned)usb_last_nptxsts);
+    _swix(OS_Write0, _IN(0), line);
+    _swix(OS_NewLine, 0);
+    return;
+  }
+  next++;
+
+  w->device_class = device.descriptor.device_class;
+  w->vendor = device.descriptor.vendor;
+  w->product = device.descriptor.product;
+  w->enumerated = true;
+
+  snprintf(line, sizeof line,
+           "USB: device 1 is vendor &%04X product &%04X, USB %X.%02X, class %u, "
+           "%u bytes to endpoint 0",
+           (unsigned)device.descriptor.vendor, (unsigned)device.descriptor.product,
+           (unsigned)(device.descriptor.usb >> 8),
+           (unsigned)(device.descriptor.usb & 0xFF),
+           (unsigned)device.descriptor.device_class,
+           (unsigned)device.descriptor.max_packet_0);
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+
+  /* On this board the device on the root port is always the hub that the
+   * sockets are behind, so nothing is reachable until this happens.  A
+   * keyboard plugged straight into the one port is not what this machine
+   * looks like, but it costs nothing to allow. */
+  if (device.descriptor.device_class == USB_CLASS_HUB)
+    (void)usb_hub_explore(&host, &device, &next, 1, found_one, &host);
+  else
+    found_one(&device, NULL, 0, &host);
+  usb_poll_start();
+}
+
+/* --- the module ---------------------------------------------------------- */
+
+static _kernel_oserror *find_controller(controller_info_t *c)
+{
+  static _kernel_oserror none = { 0x4E3, "USB: this machine has no USB controller" };
+  static _kernel_oserror other = { 0x4E4,
+      "USB: this machine's USB controller is not one this driver knows" };
+  long                   found = 0;
+  _kernel_oserror       *e;
+
+  /* OS_Hardware 0 calls a HAL entry: R0 on as its arguments, R9 the
+   * entry (Doc.Interface.ABI, "The hardware"). */
+  memset(c, 0, sizeof *c);
+  e = _swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), 0L, c, 0L,
+            (long)EntryNo_HAL_USBControllerInfo, &found);
+  if (e != NULL)
+    return e;
+  if (found == 0)
+    return &none;
+  if (c->type != HAL_USB_SYNOPSYS)
+    return &other;
+  return NULL;
+}
+
+_kernel_oserror *usb_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  controller_info_t c;
+  workspace_t      *w;
+  _kernel_oserror  *e;
+  long              at = 0;
+  char              line[140];
+
+  (void)cmd_tail;
+  (void)podule_base;
+  w = malloc(sizeof *w);
+  if (w == NULL)
+    return _kernel_last_oserror();
+  memset(w, 0, sizeof *w);
+  *(workspace_t **)pw = w;
+
+  if ((e = find_controller(&c)) != NULL) {
+    free(w);
+    *(workspace_t **)pw = NULL;
+    return e;
+  }
+
+  /* Its registers, mapped where this module can reach them.  Only a
+   * module may (Sources.Kernel c.memory, OS_Memory 13). */
+  e = _swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)c.base, (long)c.size, &at);
+  if (e != NULL) {
+    free(w);
+    *(workspace_t **)pw = NULL;
+    return e;
+  }
+  w->regs = (volatile uint8_t *)(uintptr_t)at;
+  w->dma_offset = c.dma_offset;
+  w->device = c.device;
+
+  if ((e = claim_buffer(w, c.dma_offset)) != NULL) {
+    free(w);
+    *(workspace_t **)pw = NULL;
+    return e;
+  }
+
+  snprintf(line, sizeof line,
+           "USB: a Synopsys DWC controller at &%lX, mapped at &%lX, interrupt %u",
+           (unsigned long)c.base, (unsigned long)at, (unsigned)c.device);
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+
+  if ((e = identify(w)) != NULL || (e = reset_core(w)) != NULL) {
+    free(w);
+    *(workspace_t **)pw = NULL;
+    return e;
+  }
+  snprintf(line, sizeof line,
+           "USB: its buffers are %u bytes at &%lX, which it sees at &%lX, not cached",
+           USB_BUFFER, (unsigned long)(uintptr_t)w->buffer,
+           (unsigned long)w->buffer_dma);
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+
+  if ((e = host_mode(w)) != NULL) {
+    free(w);
+    *(workspace_t **)pw = NULL;
+    return e;
+  }
+  w->present = true;
+  port_start(w);
+  if (w->connected && w->enabled)
+    enumerate(w);
+  return NULL;
+}
+
+_kernel_oserror *usb_final(int fatal, int podule, void *pw)
+{
+  workspace_t *w = *(workspace_t **)pw;
+
+  (void)fatal;
+  (void)podule;
+  usb_poll_stop();
+  if (w != NULL) {
+    free(w);
+    *(workspace_t **)pw = NULL;
+  }
+  return NULL;
+}
+
+/* *USBInfo: what the controller is, for someone at the prompt. */
+_kernel_oserror *usb_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  workspace_t *w = *(workspace_t **)pw;
+  char         line[140];
+
+  (void)arg_string;
+  (void)argc;
+  (void)cmd_no;
+  if (w == NULL || !w->present) {
+    _swix(OS_Write0, _IN(0), "There is no USB controller.");
+    _swix(OS_NewLine, 0);
+    return NULL;
+  }
+  snprintf(line, sizeof line, "USB: Synopsys DWC &%08X at &%lX, interrupt %u",
+           (unsigned)w->id, (unsigned long)(uintptr_t)w->regs, w->device);
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+  snprintf(line, sizeof line, "Built as: &%08X &%08X &%08X &%08X", (unsigned)w->hwcfg[0],
+           (unsigned)w->hwcfg[1], (unsigned)w->hwcfg[2], (unsigned)w->hwcfg[3]);
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+  {
+    unsigned address = 0, buttons = 0;
+    int      x = 0, y = 0;
+
+    if (usb_keyboard_here(&address))
+      snprintf(line, sizeof line, "Keyboard: device %u", address);
+    else
+      snprintf(line, sizeof line, "Keyboard: none");
+    _swix(OS_Write0, _IN(0), line);
+    _swix(OS_NewLine, 0);
+    if (usb_mouse_here(&address, &x, &y, &buttons))
+      snprintf(line, sizeof line, "Mouse: device %u at %d,%d, buttons &%X",
+               address, x, y, buttons);
+    else
+      snprintf(line, sizeof line, "Mouse: none");
+    _swix(OS_Write0, _IN(0), line);
+    _swix(OS_NewLine, 0);
+  }
+  return NULL;
+}

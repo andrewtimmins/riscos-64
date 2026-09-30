@@ -1,0 +1,317 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The keyboard (h.keyboard).
+ *
+ * HID's boot protocol, which is what it is for: a keyboard in boot
+ * protocol sends eight bytes whose shape is fixed, so its report
+ * descriptor never has to be read or understood.  A real HID driver is a
+ * large thing; this is the small thing that makes a keyboard work, and
+ * the one every BIOS has used for thirty years.
+ *
+ * The eight bytes are the modifiers, a byte nobody uses, and the usage
+ * numbers of up to six keys held down at once.  There are no key-up
+ * events: the report is the whole state of the keyboard, and a key has
+ * gone up when it stops being in it.
+ *
+ * Reading it is the module's ticker (c.usb): a module has no thread of
+ * its own (Doc.Interface.ABI), so the kernel's OS_CallEvery does the
+ * asking, in its timer thread rather than at interrupt time, which is
+ * what calling OS_Byte and waiting on a channel needs.  Every other
+ * centisecond is far more often than anyone types and far less often
+ * than the controller minds being asked.
+ *
+ * Keys go into the OS through OS_Byte 153, which inserts into the
+ * keyboard buffer and reads the escape character as an escape, so Escape
+ * stops a program exactly as it does over the serial line.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "device.h"
+#include "dwc2.h"
+#include "kernel.h"
+#include "keyboard.h"
+#include "keymap.h"
+#include "poll.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+#include "transfer.h"
+#include "usb.h"
+
+/* OS_Byte variables &C4 and &C5: the auto-repeat delay and rate, in
+ * centiseconds, which *FX 11 and *FX 12 set (Sources.Kernel h.osbyte). */
+#define VAR_DELAY 0xC4u
+#define VAR_RATE  0xC5u
+
+/* The one keyboard. */
+static struct {
+  bool           ours;
+  usb_host_t     host;
+  usb_endpoint_t in;
+  unsigned       address;
+  unsigned       caps;                  /* Caps Lock, which the driver keeps */
+  uint8_t        held[USB_HID_KEYS];    /* the keys the last report had down */
+  unsigned       repeat;                /* the usage repeating, or 0 */
+  unsigned       modifiers;             /* its modifiers when it went down */
+  unsigned       due;                   /* centiseconds until the next repeat */
+} kbd;
+
+/* The workspace is one keyboard's and the ticker and the * prompt both
+ * reach it, so it is under a lock of the module's own: a module has no
+ * mutex, and an atomic exchange is what one uses (Doc.Interface.ABI). */
+static volatile int held_lock;
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held_lock, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held_lock, 0, __ATOMIC_RELEASE);
+}
+
+static void say(const char *line)
+{
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+}
+
+/* An OS_Byte variable, read without changing it. */
+static unsigned variable(unsigned number)
+{
+  long value = 0;
+
+  if (_swix(OS_Byte, _INR(0, 2) | _OUT(1), (long)number, 0L, 0xFFL, &value) != NULL)
+    return 0;
+  return (unsigned)value & 0xFF;
+}
+
+/* --- setting a keyboard up ------------------------------------------------ */
+
+/* A request to the interface rather than to the device: HID's own. */
+static int hid_request(const usb_host_t *h, usb_device_t *d, unsigned request,
+                       unsigned value, unsigned interface)
+{
+  usb_setup_t setup;
+
+  setup.type = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
+  setup.request = (uint8_t)request;
+  setup.value = (uint16_t)value;
+  setup.index = (uint16_t)interface;
+  setup.length = 0;
+  return usb_control(h, &d->control, &setup, NULL, NULL);
+}
+
+bool usb_keyboard_found(const usb_host_t *h, const usb_device_t *d)
+{
+  usb_device_t    device = *d;            /* the control endpoint is written to */
+  usb_interface_t found;
+  char            line[160];
+  int             result;
+
+  if (kbd.ours)
+    return false;                         /* one keyboard is this machine's */
+
+  result = usb_find_interface(h, &device, USB_CLASS_HID, USB_HID_SUBCLASS_BOOT,
+                              USB_HID_PROTOCOL_KEYBOARD, &found);
+  if (result != USB_OK) {
+    snprintf(line, sizeof line, "USB: device %u would not say what its interfaces "
+             "are: %s", d->address, usb_why(result));
+    say(line);
+    return false;
+  }
+  if (!found.found)
+    return false;
+
+  result = usb_set_configuration(h, &device, found.configuration);
+  if (result != USB_OK) {
+    snprintf(line, sizeof line, "USB: the keyboard at address %u would not take its "
+             "configuration: %s", d->address, usb_why(result));
+    say(line);
+    return false;
+  }
+
+  /* Boot protocol, which is what makes the eight bytes mean what this
+   * driver reads them as.  A keyboard that is boot protocol only may
+   * refuse the request, and is already in it, so a refusal is not a
+   * failure. */
+  result = hid_request(h, &device, USB_HID_SET_PROTOCOL, USB_HID_BOOT_PROTOCOL,
+                       found.interface.number);
+  if (result != USB_OK && result != USB_STALLED) {
+    snprintf(line, sizeof line, "USB: the keyboard at address %u would not go into "
+             "the boot protocol: %s", d->address, usb_why(result));
+    say(line);
+    return false;
+  }
+
+  /* Report only when something changes, rather than over and over: the
+   * repeat is this driver's, from the OS's own delay and rate.  Not every
+   * keyboard has this request, and one that has not is no worse off. */
+  (void)hid_request(h, &device, USB_HID_SET_IDLE, 0, found.interface.number);
+
+  lock();
+  kbd.host = *h;
+  kbd.in = found.in;
+  kbd.address = d->address;
+  kbd.caps = 0;
+  memset(kbd.held, 0, sizeof kbd.held);
+  kbd.repeat = 0;
+  kbd.ours = true;
+  unlock();
+
+  snprintf(line, sizeof line,
+           "USB: device %u is a keyboard: endpoint %u, %u bytes every %u ms, in the "
+           "boot protocol",
+           d->address, found.in.number, found.in.max_packet, found.interval);
+  say(line);
+  return true;
+}
+
+bool usb_keyboard_here(unsigned *address)
+{
+  if (!kbd.ours)
+    return false;
+  if (address != NULL)
+    *address = kbd.address;
+  return true;
+}
+
+/* --- reading it ----------------------------------------------------------- */
+
+/* A key has been pressed: into the keyboard buffer, as a keyboard driver
+ * does on 32-bit RISC OS.  OS_Byte 153 reads the escape character as an
+ * escape; C set means the buffer was full, and the key is dropped, which
+ * is what a full buffer means. */
+static void press(int c)
+{
+  (void)_swix(OS_Byte, _INR(0, 2), 153L, 0L, (long)c);
+}
+
+/* Was this key down in the last report? */
+static bool was_down(unsigned usage)
+{
+  for (unsigned i = 0; i < USB_HID_KEYS; i++)
+    if (kbd.held[i] == usage)
+      return true;
+  return false;
+}
+
+/* One report, against the one before it.  Only keys that were not down
+ * before are presses; a key still down repeats, in its own time. */
+static void report(const uint8_t *now)
+{
+  unsigned modifiers = now[0];
+  unsigned newest = 0;
+
+  /* More keys than a boot keyboard can report: it says so by filling
+   * every slot with the same code, and nothing can be made of it. */
+  if (now[2] == USB_HID_TOO_MANY)
+    return;
+
+  for (unsigned i = 0; i < USB_HID_KEYS; i++) {
+    unsigned usage = now[2 + i];
+    int      c;
+
+    if (usage == 0 || was_down(usage))
+      continue;
+    if (usage == KEYMAP_CAPS_LOCK) {
+      kbd.caps = !kbd.caps;
+      continue;
+    }
+    c = keymap_char(usage, modifiers, kbd.caps != 0);
+    if (c == KEYMAP_NONE)
+      continue;
+    press(c);
+    newest = usage;                       /* the last one down is the one that repeats */
+  }
+
+  memcpy(kbd.held, now + 2, USB_HID_KEYS);
+  kbd.modifiers = modifiers;
+
+  if (newest != 0) {
+    kbd.repeat = newest;
+    kbd.due = variable(VAR_DELAY);
+  } else if (kbd.repeat != 0 && !was_down(kbd.repeat)) {
+    kbd.repeat = 0;                       /* it has been let go of */
+  }
+}
+
+/* A key held down, once the delay has passed: the same character again,
+ * at the rate the OS is set to.  A delay or a rate of zero is RISC OS's
+ * way of saying "do not repeat". */
+static void repeating(void)
+{
+  unsigned rate;
+  int      c;
+
+  if (kbd.repeat == 0 || kbd.due == 0)
+    return;
+  kbd.due = kbd.due > USB_POLL_PERIOD ? kbd.due - USB_POLL_PERIOD : 0;
+  if (kbd.due != 0)
+    return;
+  rate = variable(VAR_RATE);
+  if (rate == 0) {
+    kbd.repeat = 0;                       /* *FX 12,0: no repeat at all */
+    return;
+  }
+  c = keymap_char(kbd.repeat, kbd.modifiers, kbd.caps != 0);
+  if (c != KEYMAP_NONE)
+    press(c);
+  kbd.due = rate;
+}
+
+void usb_keyboard_poll(void)
+{
+  uint8_t  now[USB_HID_REPORT_BYTES];
+  unsigned got = 0;
+  int      result;
+
+  if (!kbd.ours)
+    return;
+
+  lock();
+  memset(now, 0, sizeof now);
+  result = usb_interrupt_in(&kbd.host, &kbd.in, now, sizeof now, &got);
+  if (result == USB_OK && got >= sizeof now)
+    report(now);
+  else if (result != USB_NAK && result != USB_OK)
+    kbd.in.toggle = false;                /* it went wrong: start the toggle again */
+  repeating();
+  unlock();
+}
+
+void usb_keyboard_started(void)
+{
+  char line[120];
+
+  if (!kbd.ours)
+    return;
+  snprintf(line, sizeof line,
+           "USB: the keyboard is read every %u centiseconds, and repeats after %u "
+           "then every %u", USB_POLL_PERIOD, variable(VAR_DELAY), variable(VAR_RATE));
+  say(line);
+}
+
+void usb_keyboard_stop(void)
+{
+  kbd.ours = false;
+}

@@ -1,0 +1,279 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Transfers on a host channel (h.transfer).
+ *
+ * One packet at a time, by the controller's own DMA.  Reading and writing
+ * its FIFOs instead would need no bus addresses and no thought about
+ * caches, and was how this was first written; the emulator the kernel is
+ * developed on does not implement the FIFO path at all, only DMA, so a
+ * driver written that way could not be tested at all until it ran on the
+ * board.  Being able to run it is worth more than the simplicity.
+ *
+ * DMA means two things have to be right.  The controller is given bus
+ * addresses, not the ARM's physical ones, so what the HAL calls the DMA
+ * offset is added to every address it is told.  And the memory it reads
+ * and writes must not be cached, or each of them would see the other's
+ * writes late or not at all; the buffers are in a dynamic area asked for
+ * as not cacheable, which is what that flag is for.
+ *
+ * Nothing here waits on an interrupt.  A transfer is set going and the
+ * channel's HCINT is watched until it says what became of it.  The
+ * driver runs while the machine is starting, and later from a thread of
+ * the module's own; interrupts come with the slice that polls a keyboard,
+ * where waiting matters.
+ *
+ * Split transactions are the other thing DMA made necessary.  A device
+ * slower than the hub it is behind cannot be talked to directly: the
+ * fast wire to the hub would be held for the whole of a slow transfer,
+ * which is what a hub's transaction translator exists to avoid.  Instead
+ * the controller hands the hub the work (a start split), and then asks
+ * it for the answer over and over (complete splits) until the hub says
+ * it has one.  This is not an edge case on the Pi: the hub soldered to
+ * the board is high speed and a keyboard is not, so every keystroke on
+ * real hardware goes this way, and none of it can be exercised in the
+ * emulator, whose hub runs at full speed.  It is written from the
+ * controller's documentation and is the one part of this driver that has
+ * never been run.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dwc2.h"
+#include "kernel.h"
+#include "string.h"
+#include "swis.h"
+#include "transfer.h"
+#include "usb.h"
+
+/* How long a packet may take before the driver gives up on it.  A device
+ * that NAKs is asked again; this is the outer limit on the whole thing. */
+#define TRIES 200000u
+
+static uint32_t channel_read(const usb_host_t *h, unsigned channel, unsigned at)
+{
+  return *(const volatile uint32_t *)(h->regs + DWC_CHANNEL(channel) + at);
+}
+
+static void channel_write(const usb_host_t *h, unsigned channel, unsigned at,
+                          uint32_t value)
+{
+  *(volatile uint32_t *)(h->regs + DWC_CHANNEL(channel) + at) = value;
+}
+
+static uint32_t global_read(const usb_host_t *h, unsigned at)
+{
+  return *(const volatile uint32_t *)(h->regs + at);
+}
+
+/* --- one packet ----------------------------------------------------------- */
+
+/* Sets a channel going and watches it to the end.  Returns what HCINT
+ * said, with 0 for "it never finished". */
+static uint32_t run_channel(const usb_host_t *h, unsigned channel)
+{
+  channel_write(h, channel, DWC_HCINT, DWC_HCINT_ALL);
+  channel_write(h, channel, DWC_HCCHAR,
+                (channel_read(h, channel, DWC_HCCHAR) & ~DWC_HCCHAR_CHDIS) |
+                    DWC_HCCHAR_CHENA);
+
+  for (unsigned i = 0; i < TRIES; i++) {
+    uint32_t state = channel_read(h, channel, DWC_HCINT);
+    if ((state & (DWC_HCINT_XFERCOMPL | DWC_HCINT_CHHLTD | DWC_HCINT_ERRORS |
+                  DWC_HCINT_NAK | DWC_HCINT_NYET)) != 0) {
+      channel_write(h, channel, DWC_HCINT, DWC_HCINT_ALL);
+      return state;
+    }
+  }
+  return 0;
+}
+
+/* --- a split transaction -------------------------------------------------- */
+
+/* How many complete splits to ask for before giving up on one transfer.
+ * A hub answers NYET while it is still doing the slow half, which for a
+ * low-speed device is milliseconds, so this has to be generous. */
+#define COMPLETES 500u
+
+/* Does an endpoint need its transfers split?  Only if something above it
+ * runs faster than it does, which is what a hub address being there
+ * means (h.transfer). */
+static bool needs_split(const usb_endpoint_t *ep)
+{
+  return ep->hub != 0;
+}
+
+/* The hub and port a split transaction is for, without COMPSPLT: the
+ * start split.  XACTPOS is ALL because nothing here sends more than one
+ * packet at a time, so a transfer is never in pieces. */
+static uint32_t split_word(const usb_endpoint_t *ep)
+{
+  return DWC_HCSPLT_SPLTENA | DWC_HCSPLT_XACTPOS(DWC_XACT_ALL) |
+         DWC_HCSPLT_HUBADDR(ep->hub) | (ep->hub_port & DWC_HCSPLT_PRTADDR);
+}
+
+/* One transfer as two halves.  The start split hands the hub the work and
+ * is answered with ACK; the complete splits ask for the result and are
+ * answered with NYET while the hub is still busy.  Returns the HCINT of
+ * whichever half ended it. */
+static uint32_t run_split(const usb_host_t *h, unsigned channel,
+                          const usb_endpoint_t *ep)
+{
+  uint32_t state;
+
+  channel_write(h, channel, DWC_HCSPLT, split_word(ep));
+  state = run_channel(h, channel);
+  /* Anything but a plain acknowledgement means the hub never took it on,
+   * and there is nothing to complete. */
+  if ((state & (DWC_HCINT_ACK | DWC_HCINT_XFERCOMPL)) == 0)
+    return state;
+
+  channel_write(h, channel, DWC_HCSPLT, split_word(ep) | DWC_HCSPLT_COMPSPLT);
+  for (unsigned i = 0; i < COMPLETES; i++) {
+    state = run_channel(h, channel);
+    if ((state & DWC_HCINT_NYET) == 0)
+      return state;                       /* the hub has an answer, good or bad */
+  }
+  return 0;                               /* it never finished */
+}
+
+/* One packet to or from an endpoint.  in is NULL for a packet going out. */
+/* What the controller looked like when the last packet ended, for saying
+ * why one failed in terms of the hardware rather than a guess. */
+uint32_t usb_last_state, usb_last_gintsts, usb_last_hctsiz, usb_last_nptxsts;
+static uint32_t *last_state = &usb_last_state;
+
+static int packet(const usb_host_t *h, const usb_endpoint_t *ep, unsigned pid,
+                  const uint8_t *out, uint8_t *in, unsigned bytes, unsigned *got)
+{
+  unsigned channel = 0;                 /* one transfer at a time, so one channel */
+  uint32_t state;
+  unsigned taken = 0;
+
+  /* The data goes through the driver's own buffer, which is memory the
+   * controller may read and write: the caller's may be anywhere. */
+  if (out != NULL && bytes != 0)
+    memcpy(h->buffer, out, bytes);
+  channel_write(h, channel, DWC_HCINTMSK, 0);
+  channel_write(h, channel, DWC_HCSPLT, 0);
+  channel_write(h, channel, DWC_HCCHAR,
+                (ep->max_packet & DWC_HCCHAR_MPS) | DWC_HCCHAR_EPNUM(ep->number) |
+                    (in != NULL ? DWC_HCCHAR_EPDIR_IN : 0) |
+                    (ep->low_speed ? DWC_HCCHAR_LSPDDEV : 0) |
+                    DWC_HCCHAR_EPTYPE(ep->type) | DWC_HCCHAR_MC(1) |
+                    DWC_HCCHAR_DEVADDR(ep->address));
+  channel_write(h, channel, DWC_HCTSIZ,
+                DWC_HCTSIZ_SIZE(bytes) | DWC_HCTSIZ_PKTS(bytes == 0 ? 1 :
+                    (bytes + ep->max_packet - 1) / ep->max_packet) |
+                    DWC_HCTSIZ_PID(pid));
+
+  channel_write(h, channel, DWC_HCDMA, (uint32_t)(h->buffer_dma));
+
+  state = needs_split(ep) ? run_split(h, channel, ep) : run_channel(h, channel);
+  /* What is left in HCTSIZ says how much did not happen, so what did is
+   * what was asked for less that. */
+  if (in != NULL) {
+    unsigned left = channel_read(h, channel, DWC_HCTSIZ) & 0x7FFFFu;
+    taken = bytes > left ? bytes - left : 0;
+    if (taken > bytes)
+      taken = bytes;
+    memcpy(in, h->buffer, taken);
+  }
+  if (got != NULL)
+    *got = taken;
+  if (last_state != NULL)
+    *last_state = state;
+  usb_last_gintsts = global_read(h, DWC_GINTSTS);
+  usb_last_hctsiz = channel_read(h, channel, DWC_HCTSIZ);
+  usb_last_nptxsts = global_read(h, DWC_GNPTXSTS);
+
+  if (state == 0)
+    return USB_TIMEOUT;
+  if ((state & DWC_HCINT_STALL) != 0)
+    return USB_STALLED;
+  if ((state & DWC_HCINT_ERRORS) != 0)
+    return USB_ERROR;
+  if ((state & DWC_HCINT_XFERCOMPL) == 0 &&
+      (state & (DWC_HCINT_NAK | DWC_HCINT_NYET)) != 0)
+    return USB_NAK;
+  return USB_OK;
+}
+
+/* Tries a packet again while the device says "not yet", which is what a
+ * device does when it has nothing to say or is not ready. */
+static int packet_waiting(const usb_host_t *h, const usb_endpoint_t *ep, unsigned pid,
+                          const uint8_t *out, uint8_t *in, unsigned bytes, unsigned *got)
+{
+  for (unsigned tries = 0; tries < 100; tries++) {
+    int result = packet(h, ep, pid, out, in, bytes, got);
+    if (result != USB_NAK)
+      return result;
+  }
+  return USB_TIMEOUT;
+}
+
+/* --- a control transfer --------------------------------------------------- */
+
+int usb_control(const usb_host_t *h, const usb_endpoint_t *ep, const usb_setup_t *setup,
+                void *data, unsigned *got)
+{
+  bool     reading = (setup->type & USB_DIR_IN) != 0;
+  unsigned length = setup->length;
+  unsigned taken = 0;
+  int      result;
+
+  if (got != NULL)
+    *got = 0;
+
+  /* Setup: eight bytes, always out, always with a SETUP token. */
+  result = packet_waiting(h, ep, DWC_PID_SETUP, (const uint8_t *)setup, NULL,
+                          sizeof *setup, NULL);
+  if (result != USB_OK)
+    return result;
+
+  /* Data, if the request has any.  It starts with DATA1 and the
+   * controller keeps the toggle from there. */
+  if (length != 0) {
+    result = packet_waiting(h, ep, DWC_PID_DATA1, reading ? NULL : data,
+                            reading ? data : NULL, length, &taken);
+    if (result != USB_OK)
+      return result;
+    if (got != NULL)
+      *got = taken;
+  }
+
+  /* Status: an empty packet the other way round, which is how the device
+   * says it is done. */
+  {
+    uint8_t nothing = 0;
+    result = packet_waiting(h, ep, DWC_PID_DATA1, reading ? &nothing : NULL,
+                            reading ? NULL : &nothing, 0, NULL);
+  }
+  return result;
+}
+
+int usb_interrupt_in(const usb_host_t *h, usb_endpoint_t *ep, void *data, unsigned bytes,
+                     unsigned *got)
+{
+  int result = packet(h, ep, ep->toggle ? DWC_PID_DATA1 : DWC_PID_DATA0, NULL, data,
+                      bytes, got);
+
+  if (result == USB_OK)
+    ep->toggle = !ep->toggle;
+  return result;
+}
