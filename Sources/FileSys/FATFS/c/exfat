@@ -1,0 +1,740 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* exFAT: the volume, the bitmap, and reading and writing clusters
+ * (h.exfat).
+ *
+ * Free space is a bitmap and not the table: one bit for every cluster,
+ * the lowest bit of the first byte being cluster 2, and 1 meaning taken.
+ * The bitmap is itself a file, described by an entry in the root
+ * directory, so finding a free cluster is reading the bitmap and taking
+ * one, and the table is written as well so that the chain can be
+ * followed.
+ *
+ * A file may say its clusters run straight through the heap, in which
+ * case the table says nothing about it and the cluster after any of them
+ * is the next one along.  This driver reads such a file as it is, and
+ * writes the chain into the table the first time it has to change the
+ * file's length: a file that is chained can always be grown without
+ * being moved, and a file that is not cannot.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "exfat.h"
+#include "fat.h"
+#include "kernel.h"
+#include "string.h"
+#include "swis.h"
+
+#define SECTOR_MAX      512u
+#define SECTORS_AT_ONCE 8u
+#define EX_END          0xFFFFFFFFu
+#define EX_BAD          0xFFFFFFF7u
+
+static _kernel_oserror not_exfat = { FAT_ERROR(0xD7),
+    "That partition is not an exFAT volume this driver understands" };
+static _kernel_oserror bad_disc = { FAT_ERROR(0xC7), "The disc could not be read" };
+static _kernel_oserror bad_chain = { FAT_ERROR(0xA9),
+    "A file's chain of clusters on the disc is broken" };
+static _kernel_oserror disc_full = { FAT_ERROR(0xC6), "The disc has no more room on it" };
+
+static uint16_t le16(const uint8_t *p)
+{
+  return (uint16_t)((uint16_t)p[0] | (uint16_t)p[1] << 8);
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+         (uint32_t)p[3] << 24;
+}
+
+static uint64_t le64(const uint8_t *p)
+{
+  return (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32;
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+  p[2] = (uint8_t)(v >> 16);
+  p[3] = (uint8_t)(v >> 24);
+}
+
+/* --- the table ------------------------------------------------------------ */
+
+/* exFAT's table is thirty-two bits wide with no bits kept back, so an
+ * entry is the whole word; FAT32 keeps the top four for itself, which is
+ * why this is not c.fat's. */
+_kernel_oserror *exfat_next_cluster(const fat_volume_t *v, uint32_t cluster,
+                                    uint32_t *next)
+{
+  uint8_t  sector[SECTOR_MAX];
+  uint64_t offset = (uint64_t)cluster * 4u;
+  uint64_t at = (uint64_t)v->reserved + offset / v->bytes_per_sector;
+  unsigned within = (unsigned)(offset % v->bytes_per_sector);
+
+  *next = 0;
+  if (cluster < FAT_FIRST_CLUSTER || cluster >= v->clusters + FAT_FIRST_CLUSTER)
+    return &bad_chain;
+  if (fat_sector_read(v, at, 1, sector) != NULL)
+    return &bad_disc;
+  *next = le32(sector + within);
+  return NULL;
+}
+
+static bool is_end(uint32_t cluster)
+{
+  return cluster >= EX_BAD || cluster < FAT_FIRST_CLUSTER;
+}
+
+static _kernel_oserror *set_next(fat_volume_t *v, uint32_t cluster, uint32_t next)
+{
+  if (cluster < FAT_FIRST_CLUSTER || cluster >= v->clusters + FAT_FIRST_CLUSTER)
+    return &bad_chain;
+  for (uint32_t copy = 0; copy < v->fats; copy++) {
+    uint8_t          sector[SECTOR_MAX];
+    uint64_t         offset = (uint64_t)cluster * 4u;
+    uint64_t         at = (uint64_t)v->reserved + (uint64_t)copy * v->fat_sectors +
+                          offset / v->bytes_per_sector;
+    unsigned         within = (unsigned)(offset % v->bytes_per_sector);
+    _kernel_oserror *e = fat_sector_read(v, at, 1, sector);
+
+    if (e != NULL)
+      return e;
+    put32(sector + within, next);
+    if ((e = fat_sector_write(v, at, 1, sector)) != NULL)
+      return e;
+  }
+  return NULL;
+}
+
+/* What follows a cluster of a file, whichever way the file is laid out.
+ * A file running straight through the heap has no chain to follow: the
+ * next cluster is the next one along, and how long the file is says
+ * where it stops. */
+static _kernel_oserror *next_of(const fat_volume_t *v, uint32_t cluster, bool straight,
+                                uint32_t *next)
+{
+  if (straight) {
+    *next = cluster + 1u;
+    if (*next >= v->clusters + FAT_FIRST_CLUSTER)
+      *next = EX_END;
+    return NULL;
+  }
+  return exfat_next_cluster(v, cluster, next);
+}
+
+/* --- the bitmap ----------------------------------------------------------- */
+
+/* Which sector of the bitmap a byte of it is in.  The bitmap is a file
+ * like any other, so this follows its chain unless it runs straight
+ * through, which is how every system writes it. */
+static _kernel_oserror *bitmap_sector(const fat_volume_t *v, uint64_t byte,
+                                      uint64_t *sector, unsigned *within)
+{
+  uint64_t cluster_number = byte / v->bytes_per_cluster;
+  uint64_t inside = byte % v->bytes_per_cluster;
+  uint32_t cluster = v->bitmap_cluster;
+
+  if (byte >= v->bitmap_length)
+    return &bad_chain;
+  while (cluster_number != 0) {
+    uint32_t         next;
+    _kernel_oserror *e = next_of(v, cluster, v->bitmap_straight, &next);
+
+    if (e != NULL)
+      return e;
+    if (is_end(next))
+      return &bad_chain;
+    cluster = next;
+    cluster_number--;
+  }
+  *sector = fat_cluster_sector(v, cluster) + inside / v->bytes_per_sector;
+  *within = (unsigned)(inside % v->bytes_per_sector);
+  return NULL;
+}
+
+/* A cluster marked as taken or free in the bitmap.  The caller holds the
+ * volume's lock. */
+static _kernel_oserror *bitmap_set(fat_volume_t *v, uint32_t cluster, bool taken)
+{
+  uint8_t          sector[SECTOR_MAX];
+  uint64_t         bit = cluster - FAT_FIRST_CLUSTER;
+  uint64_t         at;
+  unsigned         within;
+  _kernel_oserror *e = bitmap_sector(v, bit / 8u, &at, &within);
+
+  if (e != NULL)
+    return e;
+  if ((e = fat_sector_read(v, at, 1, sector)) != NULL)
+    return e;
+  if (taken)
+    sector[within] |= (uint8_t)(1u << (bit % 8u));
+  else
+    sector[within] &= (uint8_t)~(1u << (bit % 8u));
+  return fat_sector_write(v, at, 1, sector);
+}
+
+static _kernel_oserror *bitmap_get(const fat_volume_t *v, uint32_t cluster, bool *taken)
+{
+  uint8_t          sector[SECTOR_MAX];
+  uint64_t         bit = cluster - FAT_FIRST_CLUSTER;
+  uint64_t         at;
+  unsigned         within;
+  _kernel_oserror *e = bitmap_sector(v, bit / 8u, &at, &within);
+
+  if (e != NULL)
+    return e;
+  if ((e = fat_sector_read(v, at, 1, sector)) != NULL)
+    return e;
+  *taken = (sector[within] & (1u << (bit % 8u))) != 0;
+  return NULL;
+}
+
+/* The boot sector's flags and its "how full is it" byte.  Both sit
+ * outside the checksum the boot region carries, which is why they can be
+ * written without working that checksum out again; everything else in
+ * the boot region is left exactly as it was. */
+static void boot_flags_write(fat_volume_t *v)
+{
+  uint8_t sector[SECTOR_MAX];
+
+  if (fat_sector_read(v, 0, 1, sector) != NULL)
+    return;
+  sector[106] = (uint8_t)v->volume_flags;
+  sector[107] = (uint8_t)(v->volume_flags >> 8);
+  sector[112] = 0xFF;                     /* how full it is: not worked out */
+  (void)fat_sector_write(v, 0, 1, sector);
+}
+
+void exfat_dirty(fat_volume_t *v, bool dirty)
+{
+  if (!v->exfat || v->read_only)
+    return;
+  if (dirty == ((v->volume_flags & 2u) != 0))
+    return;
+  v->volume_flags = dirty ? (uint16_t)(v->volume_flags | 2u)
+                          : (uint16_t)(v->volume_flags & ~2u);
+  v->marked_dirty = dirty;
+  boot_flags_write(v);
+}
+
+_kernel_oserror *exfat_alloc(fat_volume_t *v, uint32_t after, uint32_t *got)
+{
+  uint32_t         last = v->clusters + FAT_FIRST_CLUSTER;
+  uint32_t         start, c;
+  _kernel_oserror *e = NULL;
+
+  *got = 0;
+  fat_lock(v);
+  exfat_dirty(v, true);
+  start = v->next_free < FAT_FIRST_CLUSTER || v->next_free >= last ? FAT_FIRST_CLUSTER
+                                                                  : v->next_free;
+  c = start;
+  for (uint32_t tried = 0; tried < v->clusters; tried++) {
+    bool taken = true;
+
+    if ((e = bitmap_get(v, c, &taken)) != NULL)
+      break;
+    if (!taken) {
+      if ((e = bitmap_set(v, c, true)) != NULL)
+        break;
+      if ((e = set_next(v, c, EX_END)) != NULL)
+        break;
+      if (after >= FAT_FIRST_CLUSTER && (e = set_next(v, after, c)) != NULL)
+        break;
+      v->next_free = c + 1 < last ? c + 1 : FAT_FIRST_CLUSTER;
+      *got = c;
+      fat_unlock(v);
+      return NULL;
+    }
+    if (++c >= last)
+      c = FAT_FIRST_CLUSTER;
+  }
+  fat_unlock(v);
+  return e != NULL ? e : &disc_full;
+}
+
+_kernel_oserror *exfat_free_chain(fat_volume_t *v, uint32_t first, uint64_t length)
+{
+  uint32_t cluster = first;
+  uint64_t left = length;
+
+  if (first < FAT_FIRST_CLUSTER)
+    return NULL;
+  fat_lock(v);
+  exfat_dirty(v, true);
+  for (uint32_t moved = 0; moved <= v->clusters; moved++) {
+    uint32_t         next;
+    _kernel_oserror *e = next_of(v, cluster, false, &next);
+
+    if (e != NULL) {
+      fat_unlock(v);
+      return e;
+    }
+    if ((e = bitmap_set(v, cluster, false)) != NULL) {
+      fat_unlock(v);
+      return e;
+    }
+    (void)set_next(v, cluster, 0);
+    if (cluster < v->next_free)
+      v->next_free = cluster;
+    if (left > v->bytes_per_cluster)
+      left -= v->bytes_per_cluster;
+    else
+      left = 0;
+    if (is_end(next) || left == 0)
+      break;
+    cluster = next;
+  }
+  fat_unlock(v);
+  return NULL;
+}
+
+_kernel_oserror *exfat_space(const fat_volume_t *v, uint64_t *free, uint64_t *size)
+{
+  uint64_t spare = 0;
+
+  *size = (uint64_t)v->clusters * v->bytes_per_cluster;
+  for (uint32_t c = FAT_FIRST_CLUSTER; c < v->clusters + FAT_FIRST_CLUSTER; c++) {
+    bool taken = true;
+
+    if (bitmap_get(v, c, &taken) != NULL)
+      break;
+    if (!taken)
+      spare += v->bytes_per_cluster;
+  }
+  *free = spare;
+  return NULL;
+}
+
+/* --- mounting ------------------------------------------------------------- */
+
+/* The entries of the root that describe the volume itself: where the
+ * bitmap is, where the up-case table is, and what the volume is called.
+ * They come first in the root, before any file, which is where this
+ * looks for them. */
+static _kernel_oserror *read_volume_entries(fat_volume_t *v)
+{
+  uint8_t  sector[SECTOR_MAX];
+  uint32_t cluster = v->root_cluster;
+  unsigned per_sector = v->bytes_per_sector / 32u;
+
+  for (uint32_t moved = 0; moved <= v->clusters; moved++) {
+    for (uint32_t n = 0; n < v->sectors_per_cluster; n++) {
+      if (fat_sector_read(v, fat_cluster_sector(v, cluster) + n, 1, sector) != NULL)
+        return &bad_disc;
+      for (unsigned i = 0; i < per_sector; i++) {
+        const uint8_t *raw = sector + i * 32u;
+
+        if (raw[0] == 0)
+          return NULL;                    /* the end of the directory */
+        if (raw[0] == EX_BITMAP) {
+          v->bitmap_cluster = le32(raw + 20);
+          v->bitmap_length = le64(raw + 24);
+          v->bitmap_straight = (raw[1] & EX_NO_FAT_CHAIN) != 0;
+        } else if (raw[0] == EX_UPCASE) {
+          v->upcase_cluster = le32(raw + 20);
+          v->upcase_length = le64(raw + 24);
+          v->upcase_straight = (raw[1] & EX_NO_FAT_CHAIN) != 0;
+        } else if (raw[0] == EX_LABEL) {
+          unsigned count = raw[1] > 11u ? 11u : raw[1];
+
+          for (unsigned c = 0; c < count; c++) {
+            uint16_t ch = le16(raw + 2 + c * 2);
+
+            v->label[c] = ch < 256u ? (char)ch : '_';
+          }
+          v->label[count] = 0;
+        } else if ((raw[0] & EX_IN_USE) != 0 && raw[0] != EX_UPCASE &&
+                   raw[0] != EX_BITMAP && raw[0] != EX_LABEL) {
+          return NULL;                    /* a file: the volume's own are done */
+        }
+      }
+    }
+    {
+      uint32_t next;
+
+      if (exfat_next_cluster(v, cluster, &next) != NULL || is_end(next))
+        return NULL;
+      cluster = next;
+    }
+  }
+  return NULL;
+}
+
+_kernel_oserror *exfat_mount(void *device, fat_volume_t *v)
+{
+  uint8_t boot[SECTOR_MAX];
+
+  memset(v, 0, sizeof *v);
+  v->device = device;
+  v->bytes_per_sector = SECTOR_MAX;        /* enough to read the first sector */
+  if (fat_sector_read(v, 0, 1, boot) != NULL)
+    return &bad_disc;
+
+  /* What tells exFAT from FAT: the name at the front, and fifty-three
+   * bytes of zero where a FAT volume keeps the block that describes it.
+   * Both are checked, because the name alone is just text. */
+  if (memcmp(boot + 3, "EXFAT   ", 8) != 0)
+    return &not_exfat;
+  for (unsigned i = 11; i < 64; i++)
+    if (boot[i] != 0)
+      return &not_exfat;
+  if (boot[510] != 0x55 || boot[511] != 0xAA)
+    return &not_exfat;
+  if (boot[108] < 9 || boot[108] > 12 || boot[109] > 25)
+    return &not_exfat;                    /* sectors of 512 to 4096 bytes */
+
+  v->exfat = true;
+  v->type = FAT32;                        /* the table is thirty-two bits wide */
+  v->bytes_per_sector = 1u << boot[108];
+  v->sectors_per_cluster = 1u << boot[109];
+  v->bytes_per_cluster = v->bytes_per_sector * v->sectors_per_cluster;
+  v->total_sectors = le64(boot + 72);
+  v->reserved = le32(boot + 80);           /* where the table starts */
+  v->fat_sectors = le32(boot + 84);
+  v->first_data_sector = le32(boot + 88);  /* where cluster 2 starts */
+  v->clusters = le32(boot + 92);
+  v->root_cluster = le32(boot + 96);
+  v->volume_flags = le16(boot + 106);
+  v->fats = boot[110];
+  v->next_free = FAT_FIRST_CLUSTER;
+
+  if (v->bytes_per_sector > SECTOR_MAX)
+    return &not_exfat;                     /* this driver reads 512-byte sectors */
+  if (v->fats == 0 || v->fats > 2 || v->clusters == 0 || v->fat_sectors == 0)
+    return &not_exfat;
+  if (v->root_cluster < FAT_FIRST_CLUSTER ||
+      v->root_cluster >= v->clusters + FAT_FIRST_CLUSTER)
+    return &not_exfat;
+
+  {
+    _kernel_oserror *e = read_volume_entries(v);
+
+    if (e != NULL)
+      return e;
+  }
+  if (v->bitmap_cluster < FAT_FIRST_CLUSTER || v->bitmap_length == 0)
+    return &not_exfat;                     /* without a bitmap it cannot be used */
+  return exfat_upcase_read(v);
+}
+
+/* --- a file's clusters ---------------------------------------------------- */
+
+/* The cluster a file's offset falls in, following whichever way the file
+ * is laid out. */
+static _kernel_oserror *walk_to(const fat_volume_t *v, uint32_t first, bool straight,
+                                uint64_t offset, uint32_t *cluster, bool *past)
+{
+  uint32_t at = first;
+  uint64_t skip = offset / v->bytes_per_cluster;
+
+  *past = false;
+  if (first < FAT_FIRST_CLUSTER) {
+    *past = true;
+    return NULL;
+  }
+  while (skip != 0) {
+    uint32_t         next;
+    _kernel_oserror *e = next_of(v, at, straight, &next);
+
+    if (e != NULL)
+      return e;
+    if (is_end(next)) {
+      *past = true;
+      return NULL;
+    }
+    at = next;
+    skip--;
+  }
+  *cluster = at;
+  return NULL;
+}
+
+_kernel_oserror *exfat_read_chain(const fat_volume_t *v, uint32_t first, bool straight,
+                                  uint64_t offset, void *buffer, uint64_t length,
+                                  uint64_t *done)
+{
+  uint8_t *at = buffer;
+  uint32_t cluster = 0;
+  uint64_t skip = offset % v->bytes_per_cluster;
+  bool     past = false;
+  _kernel_oserror *e;
+
+  *done = 0;
+  if ((e = walk_to(v, first, straight, offset, &cluster, &past)) != NULL)
+    return e;
+  if (past)
+    return NULL;
+
+  while (length != 0) {
+    uint64_t sector = fat_cluster_sector(v, cluster) + skip / v->bytes_per_sector;
+    unsigned within = (unsigned)(skip % v->bytes_per_sector);
+    uint64_t left = v->bytes_per_cluster - skip;
+    uint64_t want = length < left ? length : left;
+
+    if (within == 0 && want >= v->bytes_per_sector) {
+      uint32_t sectors = (uint32_t)(want / v->bytes_per_sector);
+
+      if (sectors > SECTORS_AT_ONCE)
+        sectors = SECTORS_AT_ONCE;
+      if ((e = fat_sector_read(v, sector, sectors, at)) != NULL)
+        return e;
+      want = (uint64_t)sectors * v->bytes_per_sector;
+    } else {
+      uint8_t  one[SECTOR_MAX];
+      uint64_t part = v->bytes_per_sector - within;
+
+      if ((e = fat_sector_read(v, sector, 1, one)) != NULL)
+        return e;
+      if (want > part)
+        want = part;
+      memcpy(at, one + within, (size_t)want);
+    }
+    at += want;
+    *done += want;
+    length -= want;
+    skip += want;
+    if (length != 0 && skip >= v->bytes_per_cluster) {
+      uint32_t next;
+
+      if ((e = next_of(v, cluster, straight, &next)) != NULL)
+        return e;
+      if (is_end(next))
+        return NULL;
+      cluster = next;
+      skip = 0;
+    }
+  }
+  return NULL;
+}
+
+/* A file that runs straight through the heap, written into the table so
+ * that it can be grown without being moved.  Every system accepts a
+ * chained file; only a chained file can have a cluster added to it that
+ * is not the next one along. */
+static _kernel_oserror *make_chained(fat_volume_t *v, uint32_t first, uint64_t was)
+{
+  uint32_t count = (uint32_t)((was + v->bytes_per_cluster - 1) / v->bytes_per_cluster);
+
+  if (count == 0)
+    return NULL;
+  for (uint32_t n = 0; n + 1 < count; n++) {
+    _kernel_oserror *e = set_next(v, first + n, first + n + 1);
+
+    if (e != NULL)
+      return e;
+  }
+  return set_next(v, first + count - 1, EX_END);
+}
+
+/* The chain made long enough for bytes, with every cluster added filled
+ * with zeros.  A file that ran straight through is written into the
+ * table first. */
+static _kernel_oserror *extend_to(fat_volume_t *v, uint32_t *first, bool *straight,
+                                  uint64_t was, uint64_t bytes)
+{
+  uint32_t want = (uint32_t)((bytes + v->bytes_per_cluster - 1) / v->bytes_per_cluster);
+  uint32_t have = (uint32_t)((was + v->bytes_per_cluster - 1) / v->bytes_per_cluster);
+  uint32_t last = 0;
+  _kernel_oserror *e;
+
+  if (want <= have)
+    return NULL;
+  if (*straight && *first >= FAT_FIRST_CLUSTER) {
+    fat_lock(v);
+    e = make_chained(v, *first, was);
+    fat_unlock(v);
+    if (e != NULL)
+      return e;
+    *straight = false;
+  }
+  *straight = false;
+  if (*first >= FAT_FIRST_CLUSTER) {
+    bool past = false;
+
+    if ((e = walk_to(v, *first, false, (uint64_t)(have - 1) * v->bytes_per_cluster,
+                     &last, &past)) != NULL)
+      return e;
+    if (past)
+      return &bad_chain;
+  }
+  while (have < want) {
+    uint32_t got;
+
+    if ((e = exfat_alloc(v, last, &got)) != NULL)
+      return e;
+    if (*first < FAT_FIRST_CLUSTER)
+      *first = got;
+    if ((e = fat_zero_cluster(v, got)) != NULL)
+      return e;
+    last = got;
+    have++;
+  }
+  return NULL;
+}
+
+_kernel_oserror *exfat_write_chain(fat_volume_t *v, uint32_t *first, bool *straight,
+                                   uint64_t was, uint64_t offset, const void *buffer,
+                                   uint64_t length)
+{
+  const uint8_t *at = buffer;
+  uint32_t       cluster = 0;
+  uint64_t       skip = offset % v->bytes_per_cluster;
+  bool           past = false;
+  _kernel_oserror *e;
+
+  if (length == 0)
+    return NULL;
+  if ((e = extend_to(v, first, straight, was, offset + length)) != NULL)
+    return e;
+  if ((e = walk_to(v, *first, *straight, offset, &cluster, &past)) != NULL)
+    return e;
+  if (past)
+    return &bad_chain;
+
+  while (length != 0) {
+    uint64_t sector = fat_cluster_sector(v, cluster) + skip / v->bytes_per_sector;
+    unsigned within = (unsigned)(skip % v->bytes_per_sector);
+    uint64_t left = v->bytes_per_cluster - skip;
+    uint64_t want = length < left ? length : left;
+
+    if (within == 0 && want >= v->bytes_per_sector) {
+      uint32_t sectors = (uint32_t)(want / v->bytes_per_sector);
+
+      if (sectors > SECTORS_AT_ONCE)
+        sectors = SECTORS_AT_ONCE;
+      if ((e = fat_sector_write(v, sector, sectors, at)) != NULL)
+        return e;
+      want = (uint64_t)sectors * v->bytes_per_sector;
+    } else {
+      uint8_t  one[SECTOR_MAX];
+      uint64_t part = v->bytes_per_sector - within;
+
+      if ((e = fat_sector_read(v, sector, 1, one)) != NULL)
+        return e;
+      if (want > part)
+        want = part;
+      memcpy(one + within, at, (size_t)want);
+      if ((e = fat_sector_write(v, sector, 1, one)) != NULL)
+        return e;
+    }
+    at += want;
+    length -= want;
+    skip += want;
+    if (length != 0 && skip >= v->bytes_per_cluster) {
+      uint32_t next;
+
+      if ((e = next_of(v, cluster, *straight, &next)) != NULL)
+        return e;
+      if (is_end(next))
+        return &bad_chain;
+      cluster = next;
+      skip = 0;
+    }
+  }
+  return NULL;
+}
+
+_kernel_oserror *exfat_resize(fat_volume_t *v, uint32_t *first, bool *straight,
+                              uint64_t was, uint64_t size)
+{
+  uint32_t         want = (uint32_t)((size + v->bytes_per_cluster - 1) /
+                                     v->bytes_per_cluster);
+  uint32_t         cut = 0, rest = 0;
+  bool             past = false;
+  _kernel_oserror *e;
+
+  if (size == was)
+    return NULL;
+  if (size > was) {
+    uint8_t  zeros[SECTOR_MAX];
+    uint64_t start = was, end;
+
+    if ((e = extend_to(v, first, straight, was, size)) != NULL)
+      return e;
+    /* The tail of the cluster it already had reads as zeros too: what
+     * was past the end of the file is not the file's to show. */
+    end = (was + v->bytes_per_cluster - 1) / v->bytes_per_cluster * v->bytes_per_cluster;
+    if (end > size)
+      end = size;
+    memset(zeros, 0, sizeof zeros);
+    while (start < end) {
+      uint64_t piece = end - start < sizeof zeros ? end - start : sizeof zeros;
+
+      if ((e = exfat_write_chain(v, first, straight, size, start, zeros, piece)) != NULL)
+        return e;
+      start += piece;
+    }
+    return NULL;
+  }
+
+  if (want == 0) {
+    uint32_t whole = *first;
+
+    *first = 0;
+    *straight = false;
+    return exfat_free_chain(v, whole, was);
+  }
+
+  if (*straight) {
+    fat_lock(v);
+    e = make_chained(v, *first, was);
+    fat_unlock(v);
+    if (e != NULL)
+      return e;
+    *straight = false;
+  }
+  if ((e = walk_to(v, *first, false, (uint64_t)(want - 1) * v->bytes_per_cluster,
+                   &cut, &past)) != NULL)
+    return e;
+  if (past)
+    return NULL;                          /* already this short */
+  if ((e = next_of(v, cut, false, &rest)) != NULL)
+    return e;
+  if (!is_end(rest)) {
+    fat_lock(v);
+    e = set_next(v, cut, EX_END);
+    fat_unlock(v);
+    if (e != NULL)
+      return e;
+    if ((e = exfat_free_chain(v, rest, was - (uint64_t)want * v->bytes_per_cluster)) != NULL)
+      return e;
+  }
+
+  /* The tail of the last cluster it keeps is cleared, so that growing it
+   * again reads zeros and not what used to be in it. */
+  {
+    uint8_t  zeros[SECTOR_MAX];
+    uint64_t start = size, end = (uint64_t)want * v->bytes_per_cluster;
+
+    memset(zeros, 0, sizeof zeros);
+    while (start < end) {
+      uint64_t piece = end - start < sizeof zeros ? end - start : sizeof zeros;
+
+      if ((e = exfat_write_chain(v, first, straight, size, start, zeros, piece)) != NULL)
+        return e;
+      start += piece;
+    }
+  }
+  return NULL;
+}

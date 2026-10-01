@@ -1,0 +1,799 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* FATFS (cmhg.FATFSHdr): FAT12, FAT16 and FAT32, as a format driver on the
+ * kernel's VFS core (Doc.Kernel.Architecture, "Storage").
+ *
+ * When the module starts it looks at every block device the kernel has
+ * and mounts each partition that turns out to be FAT.  A disc put in
+ * later is mounted when the block layer says so.
+ *
+ * Two formats, because a person with a disc does not care which of them
+ * is on it: FAT12, FAT16 and FAT32 (h.fat), and exFAT (h.exfat), which
+ * shares the mounting and the names above it and almost nothing below.
+ * Each operation here picks the one the volume is.
+ *
+ * It reads and writes.  Reading came first and was exercised on its own
+ * before any of this was written, because a bug in a read path shows the
+ * wrong file and a bug in a write path costs somebody their card
+ * (Doc.Kernel.Architecture).  A volume on a device the block layer says
+ * is read only is still mounted read only, and so is one this driver
+ * cannot make sense of well enough to change.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "exfat.h"
+#include "fat.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "vfs.h"
+
+#include "FATFSHdr.h"
+
+/* How many FAT volumes may be mounted at once. */
+#define VOLUMES 8u
+
+static fat_volume_t volumes[VOLUMES];
+
+static _kernel_oserror read_only = { FAT_ERROR(0xE0), "The disc is write protected" };
+static _kernel_oserror is_locked = { FAT_ERROR(0xC3),
+    "This item is locked to stop changes being made to it" };
+static _kernel_oserror bad_name = { FAT_ERROR(0xCC), "Name not recognised" };
+
+/* The root has no directory entry anywhere, so it gets an ino no real
+ * entry can have: a slot count and a cluster number together never reach
+ * this. */
+#define ROOT_INO (1ull << 62)
+
+static bool is_root(uint64_t ino)
+{
+  return ino == ROOT_INO;
+}
+
+/* The cluster a directory starts at, and whether it is the fixed root
+ * area of a FAT12 or FAT16 volume. */
+static _kernel_oserror *dir_of(fat_volume_t *v, uint64_t ino, uint32_t *cluster,
+                               bool *root)
+{
+  fat_entry_t entry;
+
+  if (is_root(ino)) {
+    *cluster = v->exfat || v->type == FAT32 ? v->root_cluster : 0;
+    *root = true;
+    return NULL;
+  }
+  if (v->exfat) {
+    bool             straight = false;
+    _kernel_oserror *e = exfat_entry_at(v, ino, &entry, &straight);
+
+    if (e != NULL)
+      return e;
+    *cluster = entry.cluster;
+    *root = false;
+    return NULL;
+  }
+  {
+    _kernel_oserror *e = fat_entry_at(v, ino, &entry);
+    if (e != NULL)
+      return e;
+    *cluster = entry.cluster;
+    *root = false;
+  }
+  return NULL;
+}
+
+/* The entry at an ino, whichever format the volume is, and whether its
+ * clusters run straight through the heap (which only exFAT has). */
+static _kernel_oserror *entry_of(fat_volume_t *v, uint64_t ino, fat_entry_t *entry,
+                                 bool *straight)
+{
+  *straight = false;
+  return v->exfat ? exfat_entry_at(v, ino, entry, straight)
+                  : fat_entry_at(v, ino, entry);
+}
+
+/* --- what the VFS core calls ---------------------------------------------- */
+
+/* What RISC OS shows for an entry's access.  FAT has one bit where RISC
+ * OS has several: a read-only entry is one RISC OS calls locked, and
+ * everything else is readable and writable.  A volume mounted read only
+ * is locked throughout, so that the reason is the same wherever it is
+ * asked. */
+static uint32_t fat_access(const fat_volume_t *v, const fat_entry_t *entry)
+{
+  uint32_t access = VFS_ACCESS_READ | VFS_ACCESS_PUBLIC_READ;
+
+  if (!v->read_only && (entry->attributes & FAT_ATTR_READ_ONLY) == 0)
+    access |= VFS_ACCESS_WRITE | VFS_ACCESS_PUBLIC_WRITE;
+  else
+    access |= VFS_ACCESS_LOCKED;
+  return access;
+}
+
+/* Everything that changes the disc comes through here first. */
+static _kernel_oserror *writable(const fat_volume_t *v)
+{
+  return v->read_only ? &read_only : NULL;
+}
+
+/* The entry at ino, and whether it may be changed. */
+static _kernel_oserror *entry_to_change(fat_volume_t *v, uint64_t ino, fat_entry_t *entry)
+{
+  _kernel_oserror *e = writable(v);
+
+  if (e != NULL)
+    return e;
+  {
+    bool straight = false;
+
+    if ((e = entry_of(v, ino, entry, &straight)) != NULL)
+      return e;
+  }
+  if ((entry->attributes & FAT_ATTR_READ_ONLY) != 0)
+    return &is_locked;
+  return NULL;
+}
+
+/* An entry's cluster, size and time written back where it sits.  The
+ * slot does not move, so the ino stays what it was, which is what lets
+ * the kernel keep a node on a file it is writing. */
+static _kernel_oserror *entry_update(fat_volume_t *v, uint64_t ino, uint32_t cluster,
+                                     uint32_t size, uint64_t when)
+{
+  uint8_t          raw[32];
+  uint16_t         date = 0, time = 0;
+  _kernel_oserror *e = fat_dir_read_raw(v, ino, raw);
+
+  if (e != NULL)
+    return e;
+  raw[20] = (uint8_t)(cluster >> 16);
+  raw[21] = (uint8_t)(cluster >> 24);
+  raw[26] = (uint8_t)cluster;
+  raw[27] = (uint8_t)(cluster >> 8);
+  raw[28] = (uint8_t)size;
+  raw[29] = (uint8_t)(size >> 8);
+  raw[30] = (uint8_t)(size >> 16);
+  raw[31] = (uint8_t)(size >> 24);
+  if (when != 0) {
+    fat_time_split(when, &date, &time);
+    raw[22] = (uint8_t)time;
+    raw[23] = (uint8_t)(time >> 8);
+    raw[24] = (uint8_t)date;
+    raw[25] = (uint8_t)(date >> 8);
+  }
+  return fat_dir_write_raw(v, ino, raw);
+}
+
+static _kernel_oserror *fat_lookup(void *disc, uint64_t dir, const char *name,
+                                   uint64_t *ino)
+{
+  fat_volume_t    *v = disc;
+  fat_entry_t      entry;
+  uint32_t         cluster;
+  bool             root, found;
+  _kernel_oserror *e;
+
+  *ino = 0;
+  if ((e = dir_of(v, dir, &cluster, &root)) != NULL)
+    return e;
+  if (v->exfat) {
+    bool straight = false;
+
+    if ((e = exfat_dir_find(v, cluster, name, &entry, &straight, &found)) != NULL)
+      return e;
+  } else if ((e = fat_dir_find(v, cluster, root, name, &entry, &found)) != NULL) {
+    return e;
+  }
+  if (found)
+    *ino = entry.ino;
+  return NULL;
+}
+
+static _kernel_oserror *fat_get_attr(void *disc, uint64_t ino, vfs_attr_t *attr)
+{
+  fat_volume_t    *v = disc;
+  fat_entry_t      entry;
+  _kernel_oserror *e;
+
+  memset(attr, 0, sizeof *attr);
+  if (is_root(ino)) {
+    attr->kind = VFS_DIRECTORY;
+    attr->access = VFS_ACCESS_READ | VFS_ACCESS_PUBLIC_READ;
+    return NULL;
+  }
+  {
+    bool straight = false;
+
+    if ((e = entry_of(v, ino, &entry, &straight)) != NULL)
+      return e;
+  }
+  attr->kind = (entry.attributes & FAT_ATTR_DIRECTORY) != 0 ? VFS_DIRECTORY : VFS_FILE;
+  attr->size = entry.size;
+  attr->load = entry.load;
+  attr->exec = entry.exec;
+  attr->access = fat_access(v, &entry);
+  return NULL;
+}
+
+/* The type a set of attributes asks for, and whether they carry one at
+ * all: load and exec are either &FFFttt with a date, or two addresses
+ * that have nothing to do with types. */
+static bool attr_type(const vfs_attr_t *attr, uint32_t *type)
+{
+  *type = FAT_NO_TYPE;
+  if ((attr->load & 0xFFF00000u) != 0xFFF00000u)
+    return false;
+  *type = (attr->load >> 8) & 0xFFFu;
+  return true;
+}
+
+static _kernel_oserror *fat_set_attr(void *disc, uint64_t ino, const vfs_attr_t *attr)
+{
+  fat_volume_t    *v = disc;
+  fat_entry_t      entry;
+  uint8_t          raw[32];
+  uint32_t         want;
+  uint16_t         date = 0, time = 0;
+  uint64_t         when;
+  _kernel_oserror *e;
+
+  if ((e = writable(v)) != NULL)
+    return e;
+  if (is_root(ino))
+    return &is_locked;
+  {
+    bool straight = false;
+
+    if ((e = entry_of(v, ino, &entry, &straight)) != NULL)
+      return e;
+  }
+  when = fat_time_centiseconds(attr->load, attr->exec);
+
+  /* A file's type lives in its name on both of these formats, so
+   * changing the type means writing the name again.  The entry stays in
+   * its slot, so the object keeps its number and whatever has it open
+   * still has the right file. */
+  if (attr_type(attr, &want) && (entry.attributes & FAT_ATTR_DIRECTORY) == 0 &&
+      want != ((entry.load >> 8) & 0xFFFu)) {
+    char stored[VFS_NAME_MAX + 8];
+
+    fat_name_to_stored(entry.name, want, stored, sizeof stored);
+    e = v->exfat ? exfat_dir_rename_at(v, ino, stored)
+                 : fat_dir_rename_at(v, ino, stored);
+    if (e != NULL)
+      return e;
+  }
+
+  if (v->exfat)
+    return exfat_dir_set_attr(v, ino,
+                              (attr->access & (VFS_ACCESS_WRITE |
+                                               VFS_ACCESS_PUBLIC_WRITE)) == 0, when);
+
+  if ((e = fat_dir_read_raw(v, ino, raw)) != NULL)
+    return e;
+  /* RISC OS has several bits where FAT has one: an item nobody may write
+   * is the one FAT calls read only. */
+  if ((attr->access & (VFS_ACCESS_WRITE | VFS_ACCESS_PUBLIC_WRITE)) == 0)
+    raw[11] |= FAT_ATTR_READ_ONLY;
+  else
+    raw[11] &= (uint8_t)~FAT_ATTR_READ_ONLY;
+  if (when != 0) {
+    fat_time_split(when, &date, &time);
+    raw[22] = (uint8_t)time;
+    raw[23] = (uint8_t)(time >> 8);
+    raw[24] = (uint8_t)date;
+    raw[25] = (uint8_t)(date >> 8);
+  }
+  return fat_dir_write_raw(v, ino, raw);
+}
+
+static _kernel_oserror *fat_create(void *disc, uint64_t dir, const char *name,
+                                   const vfs_attr_t *attr, uint64_t *ino)
+{
+  fat_volume_t    *v = disc;
+  char             stored[VFS_NAME_MAX + 8];
+  uint32_t         cluster = 0, parent, type;
+  uint16_t         date = 0, time = 0;
+  uint8_t          attributes;
+  bool             root;
+  _kernel_oserror *e;
+
+  *ino = 0;
+  if ((e = writable(v)) != NULL)
+    return e;
+  if (name[0] == 0)
+    return &bad_name;
+  if ((e = dir_of(v, dir, &parent, &root)) != NULL)
+    return e;
+  (void)attr_type(attr, &type);
+  fat_time_split(fat_time_centiseconds(attr->load, attr->exec), &date, &time);
+
+  if (attr->kind == VFS_DIRECTORY) {
+    /* A directory is a cluster with nothing in it before anything points
+     * at it, so that a walk into it never meets whatever was there
+     * before.  On FAT it starts with its own "." and "..", which exFAT
+     * does not have. */
+    if ((e = v->exfat ? exfat_alloc(v, 0, &cluster) : fat_alloc(v, 0, &cluster)) != NULL)
+      return e;
+    e = fat_zero_cluster(v, cluster);
+    if (e == NULL && !v->exfat)
+      e = fat_dir_make(v, cluster, root ? 0u : parent, date, time);
+    if (e != NULL) {
+      (void)(v->exfat ? exfat_free_chain(v, cluster, v->bytes_per_cluster)
+                      : fat_free_chain(v, cluster));
+      return e;
+    }
+    attributes = FAT_ATTR_DIRECTORY;
+    fat_name_to_stored(name, FAT_NO_TYPE, stored, sizeof stored);
+  } else {
+    attributes = FAT_ATTR_ARCHIVE;
+    fat_name_to_stored(name, type, stored, sizeof stored);
+  }
+
+  if (v->exfat)
+    e = exfat_dir_add(v, parent, stored, attributes,
+                      attr->kind == VFS_DIRECTORY ? cluster : 0,
+                      attr->kind == VFS_DIRECTORY ? v->bytes_per_cluster : 0, false,
+                      fat_time_centiseconds(attr->load, attr->exec), ino);
+  else
+    e = fat_dir_add(v, parent, root, stored, attributes, cluster, 0, date, time, ino);
+  if (e != NULL && cluster != 0)
+    (void)(v->exfat ? exfat_free_chain(v, cluster, v->bytes_per_cluster)
+                    : fat_free_chain(v, cluster));
+  return e;
+}
+
+static _kernel_oserror *fat_remove(void *disc, uint64_t dir, const char *name,
+                                   uint64_t ino)
+{
+  fat_volume_t    *v = disc;
+  fat_entry_t      entry;
+  _kernel_oserror *e;
+
+  (void)dir;
+  (void)name;
+  if ((e = entry_to_change(v, ino, &entry)) != NULL)
+    return e;
+  /* The entry goes first.  If the power fails between the two, the disc
+   * has clusters nothing points at, which every checker mends; the other
+   * way round it has a name leading to clusters that are free to be
+   * given away, which none of them can mend. */
+  if ((e = v->exfat ? exfat_dir_delete(v, ino) : fat_dir_delete(v, ino)) != NULL)
+    return e;
+  if (entry.cluster >= FAT_FIRST_CLUSTER)
+    return v->exfat ? exfat_free_chain(v, entry.cluster, entry.size)
+                    : fat_free_chain(v, entry.cluster);
+  return NULL;
+}
+
+static _kernel_oserror *fat_rename(void *disc, uint64_t ino, uint64_t from_dir,
+                                   const char *from, uint64_t to_dir, const char *to)
+{
+  fat_volume_t    *v = disc;
+  fat_entry_t      entry;
+  char             stored[VFS_NAME_MAX + 8];
+  uint32_t         cluster;
+  uint16_t         date = 0, time = 0;
+  uint64_t         made = 0;
+  bool             root;
+  _kernel_oserror *e;
+
+  (void)from;
+  if ((e = entry_to_change(v, ino, &entry)) != NULL)
+    return e;
+  /* The name it is being given, with the type it already has: a rename
+   * changes what it is called and not what it is. */
+  fat_name_to_stored(to, (entry.attributes & FAT_ATTR_DIRECTORY) != 0
+                           ? FAT_NO_TYPE : ((entry.load >> 8) & 0xFFFu),
+                     stored, sizeof stored);
+
+  if (from_dir == to_dir)
+    return v->exfat ? exfat_dir_rename_at(v, ino, stored)
+                    : fat_dir_rename_at(v, ino, stored);
+
+  /* Into another directory: the entry cannot move, so a new one is made
+   * there, pointed at the same clusters, and the old one taken out.  The
+   * object's number changes with it, which the VFS core follows by
+   * asking where it is afterwards (c.vfscore). */
+  if ((e = dir_of(v, to_dir, &cluster, &root)) != NULL)
+    return e;
+  if (v->exfat) {
+    bool straight = false;
+
+    (void)entry_of(v, ino, &entry, &straight);
+    if ((e = exfat_dir_add(v, cluster, stored, entry.attributes, entry.cluster,
+                           entry.size, straight,
+                           fat_time_centiseconds(entry.load, entry.exec), &made)) != NULL)
+      return e;
+    if ((e = exfat_dir_delete(v, ino)) != NULL) {
+      (void)exfat_dir_delete(v, made);    /* put it back as it was */
+      return e;
+    }
+    return NULL;                          /* exFAT has no ".." to put right */
+  }
+  {
+    uint8_t raw[32];
+
+    if ((e = fat_dir_read_raw(v, ino, raw)) != NULL)
+      return e;
+    time = (uint16_t)(raw[22] | (uint16_t)raw[23] << 8);
+    date = (uint16_t)(raw[24] | (uint16_t)raw[25] << 8);
+  }
+  if ((e = fat_dir_add(v, cluster, root, stored, entry.attributes, entry.cluster,
+                       (uint32_t)entry.size, date, time, &made)) != NULL)
+    return e;
+  if ((e = fat_dir_delete(v, ino)) != NULL) {
+    (void)fat_dir_delete(v, made);        /* put it back as it was */
+    return e;
+  }
+  /* A directory that has moved has a ".." leading to where it used to
+   * be, which is now wrong. */
+  if ((entry.attributes & FAT_ATTR_DIRECTORY) != 0 && entry.cluster >= FAT_FIRST_CLUSTER) {
+    uint8_t raw[32];
+    uint64_t dotdot = FAT_INO(entry.cluster, 1);
+
+    if (fat_dir_read_raw(v, dotdot, raw) == NULL && raw[0] == '.' && raw[1] == '.') {
+      uint32_t up = root ? 0u : cluster;
+
+      raw[20] = (uint8_t)(up >> 16);
+      raw[21] = (uint8_t)(up >> 24);
+      raw[26] = (uint8_t)up;
+      raw[27] = (uint8_t)(up >> 8);
+      (void)fat_dir_write_raw(v, dotdot, raw);
+    }
+  }
+  return NULL;
+}
+
+static _kernel_oserror *fat_read_dir(void *disc, uint64_t dir, uint64_t *index,
+                                     vfs_entry_t *out, bool *end)
+{
+  fat_volume_t    *v = disc;
+  fat_entry_t      entry;
+  uint32_t         cluster;
+  bool             root;
+  _kernel_oserror *e;
+
+  if ((e = dir_of(v, dir, &cluster, &root)) != NULL)
+    return e;
+  if (v->exfat) {
+    bool straight = false;
+
+    if ((e = exfat_dir_next(v, cluster, index, &entry, &straight, end)) != NULL)
+      return e;
+  } else if ((e = fat_dir_next(v, cluster, root, index, &entry, end)) != NULL) {
+    return e;
+  }
+  if (*end)
+    return NULL;
+  memset(out, 0, sizeof *out);
+  strncpy(out->name, entry.name, sizeof out->name - 1);
+  out->attr.kind = (entry.attributes & FAT_ATTR_DIRECTORY) != 0 ? VFS_DIRECTORY
+                                                                : VFS_FILE;
+  out->attr.size = entry.size;
+  out->attr.load = entry.load;
+  out->attr.exec = entry.exec;
+  out->attr.access = fat_access(v, &entry);
+  return NULL;
+}
+
+static _kernel_oserror *fat_read(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                 void *buffer, uint64_t length, uint64_t *done)
+{
+  fat_volume_t    *v = disc;
+  fat_entry_t      entry;
+  _kernel_oserror *e;
+
+  bool straight = false;
+
+  (void)data;
+  *done = 0;
+  if ((e = entry_of(v, ino, &entry, &straight)) != NULL)
+    return e;
+  if (offset >= entry.size)
+    return NULL;
+  if (length > entry.size - offset)
+    length = entry.size - offset;
+  return v->exfat
+           ? exfat_read_chain(v, entry.cluster, straight, offset, buffer, length, done)
+           : fat_read_chain(v, entry.cluster, offset, buffer, length, done);
+}
+
+/* The biggest a FAT file can be: the entry holds its length in four
+ * bytes, so one byte more than this cannot be written down. */
+#define FAT_FILE_MAX 0xFFFFFFFFull
+
+static _kernel_oserror too_big = { FAT_ERROR(0xE1),
+    "A file on a FAT disc cannot be longer than four gigabytes" };
+
+static _kernel_oserror *fat_write(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                  const void *buffer, uint64_t length)
+{
+  fat_volume_t    *v = disc;
+  fat_entry_t      entry;
+  uint32_t         cluster;
+  uint64_t         size;
+  bool             straight = false;
+  _kernel_oserror *e;
+
+  (void)data;
+  if ((e = entry_to_change(v, ino, &entry)) != NULL)
+    return e;
+  if ((entry.attributes & FAT_ATTR_DIRECTORY) != 0)
+    return &is_locked;
+  if (length == 0)
+    return NULL;
+  if (!v->exfat && offset + length > FAT_FILE_MAX)
+    return &too_big;
+  if (v->exfat && (e = entry_of(v, ino, &entry, &straight)) != NULL)
+    return e;
+
+  cluster = entry.cluster;
+  size = entry.size;
+
+  /* Writing past the end leaves a gap, and a gap reads as zeros: the
+   * clusters it falls in are written with them rather than left holding
+   * whatever the file that had them before put there. */
+  if (offset > size) {
+    uint8_t  zeros[512];
+    uint64_t at = size;
+
+    memset(zeros, 0, sizeof zeros);
+    while (at < offset) {
+      uint64_t piece = offset - at;
+
+      if (piece > sizeof zeros)
+        piece = sizeof zeros;
+      e = v->exfat
+            ? exfat_write_chain(v, &cluster, &straight, size, at, zeros, piece)
+            : fat_write_chain(v, &cluster, at, zeros, piece);
+      if (e != NULL)
+        return e;
+      if (at + piece > size)
+        size = at + piece;
+      at += piece;
+    }
+  }
+
+  e = v->exfat ? exfat_write_chain(v, &cluster, &straight, size, offset, buffer, length)
+               : fat_write_chain(v, &cluster, offset, buffer, length);
+  if (e != NULL)
+    return e;
+  if (offset + length > size)
+    size = offset + length;
+  if (v->exfat)
+    return exfat_dir_update(v, ino, cluster, size, straight,
+                            fat_time_centiseconds(entry.load, entry.exec));
+  return entry_update(v, ino, cluster, (uint32_t)size,
+                      fat_time_centiseconds(entry.load, entry.exec));
+}
+
+static _kernel_oserror *fat_truncate(void *disc, uint64_t ino, uint64_t size)
+{
+  fat_volume_t    *v = disc;
+  fat_entry_t      entry;
+  uint32_t         cluster;
+  bool             straight = false;
+  _kernel_oserror *e;
+
+  if ((e = entry_to_change(v, ino, &entry)) != NULL)
+    return e;
+  if ((entry.attributes & FAT_ATTR_DIRECTORY) != 0)
+    return &is_locked;
+  if (!v->exfat && size > FAT_FILE_MAX)
+    return &too_big;
+  if (v->exfat && (e = entry_of(v, ino, &entry, &straight)) != NULL)
+    return e;
+  if (size == entry.size)
+    return NULL;
+
+  cluster = entry.cluster;
+  if (v->exfat) {
+    if ((e = exfat_resize(v, &cluster, &straight, entry.size, size)) != NULL)
+      return e;
+    return exfat_dir_update(v, ino, cluster, size, straight,
+                            fat_time_centiseconds(entry.load, entry.exec));
+  }
+  if ((e = fat_chain_resize(v, &cluster, entry.size, size)) != NULL)
+    return e;
+  return entry_update(v, ino, cluster, (uint32_t)size,
+                      fat_time_centiseconds(entry.load, entry.exec));
+}
+
+/* How much of the volume is free, by counting the table.  A big volume
+ * makes this slow, and FAT32 keeps a hint in its information sector that
+ * could be used instead; counting is right where the hint may be stale,
+ * and this is asked for rarely. */
+static _kernel_oserror *fat_space(void *disc, uint64_t *free, uint64_t *size)
+{
+  fat_volume_t *v = disc;
+  uint64_t      spare = 0;
+
+  if (v->exfat)
+    return exfat_space(v, free, size);
+  *size = (uint64_t)v->clusters * v->bytes_per_cluster;
+  for (uint32_t c = FAT_FIRST_CLUSTER; c < v->clusters + FAT_FIRST_CLUSTER; c++) {
+    uint32_t         next;
+    _kernel_oserror *e = fat_next_cluster(v, c, &next);
+
+    if (e != NULL)
+      break;
+    if (next == FAT_FREE)
+      spare += v->bytes_per_cluster;
+  }
+  *free = spare;
+  return NULL;
+}
+
+static void fat_forget(void *disc, uint64_t ino)
+{
+  (void)disc;
+  (void)ino;
+}
+
+static const vfs_driver_t fatfs_driver = {
+  VFS_DRIVER_VERSION, 0, "FATFS",
+  fat_lookup, fat_get_attr, fat_set_attr, fat_create, fat_remove, fat_rename,
+  fat_read_dir, fat_read, fat_write, fat_truncate, fat_space, fat_forget,
+  NULL, NULL,
+  NULL, NULL, NULL
+};
+
+/* --- mounting what is there ------------------------------------------------ */
+
+/* Every partition of every block device, and the whole of a device with
+ * no partition table: each is tried, and each that is FAT is mounted. */
+static void mount_everything(void)
+{
+  long     device = 0;
+  unsigned mounted = 0;
+
+  for (;;) {
+    block_info_t info;
+    long         next = 0;
+
+    if (_swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_NextBlock, device, &next) != NULL ||
+        next == 0)
+      break;
+    device = next;
+    if (_swix(OS_VFS, _INR(0, 2), (long)VFS_BlockInfo, device, &info) != NULL)
+      continue;
+
+    {
+      fat_volume_t *v = NULL;
+      char          name[24];
+      long          mount = 0;
+      _kernel_oserror *e;
+
+      for (unsigned i = 0; i < VOLUMES; i++)
+        if (volumes[i].device == NULL) {
+          v = &volumes[i];
+          break;
+        }
+      if (v == NULL)
+        return;
+
+      /* FAT first, then exFAT: each knows its own volume by what is in
+       * the first sector, and a volume is never both. */
+      if (fat_mount((void *)(uintptr_t)device, v) != NULL &&
+          exfat_mount((void *)(uintptr_t)device, v) != NULL) {
+        v->device = NULL;
+        continue;
+      }
+
+      /* A disc's name is its label if it has one, and otherwise the
+       * device it is on, so that every disc can be named at the prompt
+       * even when whoever formatted it did not give it a label. */
+      if (v->label[0] != 0)
+        snprintf(name, sizeof name, "%s", v->label);
+      else
+        snprintf(name, sizeof name, "%s", info.name);
+      for (char *p = name; *p != 0; p++)
+        if (*p == ' ' || *p == '.' || *p == ':' || *p == '$' || *p == '/')
+          *p = '_';
+
+      /* A volume on a device that cannot be written is mounted read
+       * only, and so is one with no room in its table for this driver
+       * to be sure of itself.  The kernel then refuses everything that
+       * would change the disc before it ever reaches here. */
+      v->read_only = (info.flags & BLOCK_READ_ONLY) != 0;
+      e = _swix(OS_VFS, _INR(0, 7) | _OUT(0), (long)VFS_Mount, &fatfs_driver, v, "FATFS",
+                (long)FAT_NUMBER, name, (uint64_t)ROOT_INO,
+                (long)(v->read_only ? VFS_MOUNT_READ_ONLY : 0), &mount);
+      if (e != NULL) {
+        v->device = NULL;
+        continue;
+      }
+      v->mount = (void *)(uintptr_t)mount;
+      mounted++;
+      {
+        char line[160];
+        if (v->exfat)
+          snprintf(line, sizeof line,
+                   "FATFS: %s is exFAT on %s, %u bytes a cluster, %u clusters, as "
+                   "FATFS::%s%s",
+                   info.name, info.kind, (unsigned)v->bytes_per_cluster,
+                   (unsigned)v->clusters, name, v->read_only ? ", read only" : "");
+        else
+          snprintf(line, sizeof line,
+                   "FATFS: %s is FAT%u on %s, %u bytes a cluster, %u clusters, as "
+                   "FATFS::%s%s",
+                   info.name, v->type, info.kind, (unsigned)v->bytes_per_cluster,
+                   (unsigned)v->clusters, name, v->read_only ? ", read only" : "");
+        _swix(OS_Write0, _IN(0), line);
+        _swix(OS_NewLine, 0);
+      }
+    }
+  }
+  if (mounted == 0) {
+    _swix(OS_Write0, _IN(0), "FATFS: no FAT volumes were found");
+    _swix(OS_NewLine, 0);
+  }
+}
+
+/* --- the module ----------------------------------------------------------- */
+
+_kernel_oserror *fatfs_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)cmd_tail;
+  (void)podule_base;
+  (void)pw;
+  e = _swix(OS_VFS, _INR(0, 1), (long)VFS_AddDriver, &fatfs_driver);
+  if (e != NULL)
+    return e;
+  mount_everything();
+  return NULL;
+}
+
+_kernel_oserror *fatfs_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  for (unsigned i = 0; i < VOLUMES; i++)
+    if (volumes[i].mount != NULL) {
+      /* An exFAT volume is marked clean as this module lets go of it: the
+       * bit is there to tell the next system whether the power went off
+       * in the middle of something. */
+      exfat_dirty(&volumes[i], false);
+      (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, volumes[i].mount);
+      volumes[i].mount = NULL;
+      volumes[i].device = NULL;
+    }
+  return _swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &fatfs_driver);
+}
+
+/* *FATFS makes it the current filing system, as *ADFS and *SDFS do for
+ * theirs; *FATFSMount looks for FAT volumes again, after a card has been
+ * put in. */
+_kernel_oserror *fatfs_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  (void)arg_string;
+  (void)argc;
+  (void)pw;
+  if (cmd_no == 0)
+    return _swix(OS_FSControl, _INR(0, 1), 14, "FATFS");
+  mount_everything();
+  return NULL;
+}

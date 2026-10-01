@@ -1,0 +1,622 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* exFAT's directories (h.exfat).
+ *
+ * A file is not one entry but a set of them, one after another: the
+ * first says what it is and how many more there are, the second says
+ * where its data is and how long it is, and the rest spell its name
+ * fifteen characters at a time.  The first carries a checksum over the
+ * whole set, so a set that has been half written cannot be read as a
+ * file; a set whose checksum is wrong is passed over here, which is what
+ * the format says to do.
+ *
+ * There is no "." and no "..": a directory is found by walking down to
+ * it, and the VFS core deals with ^ and @ above this.  There are no
+ * short names either, so a name is kept exactly as it is given and comes
+ * back the same, which is the one part of exFAT that is simpler than
+ * FAT.
+ *
+ * An object's number is where its first entry sits, as it is for FAT
+ * (h.fat), so that a walk can reach the same object again and gather the
+ * same name.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "exfat.h"
+#include "fat.h"
+#include "kernel.h"
+#include "string.h"
+
+#define ENTRY_SIZE 32u
+#define SECTOR_MAX 512u
+#define SET_MAX    19u                    /* a file entry, a stream, and 17 of name */
+
+static _kernel_oserror bad_disc = { FAT_ERROR(0xC7), "The disc could not be read" };
+static _kernel_oserror dir_full = { FAT_ERROR(0xB3),
+    "There is no room left in that directory" };
+static _kernel_oserror bad_name = { FAT_ERROR(0xCC), "Name not recognised" };
+
+static uint16_t le16(const uint8_t *p)
+{
+  return (uint16_t)((uint16_t)p[0] | (uint16_t)p[1] << 8);
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+         (uint32_t)p[3] << 24;
+}
+
+static uint64_t le64(const uint8_t *p)
+{
+  return (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32;
+}
+
+static void put16(uint8_t *p, uint16_t v)
+{
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+  put16(p, (uint16_t)v);
+  put16(p + 2, (uint16_t)(v >> 16));
+}
+
+static void put64(uint8_t *p, uint64_t v)
+{
+  put32(p, (uint32_t)v);
+  put32(p + 4, (uint32_t)(v >> 32));
+}
+
+/* exFAT keeps a date and a time in one word, packed exactly as FAT keeps
+ * its two, so the same conversion does for both (c.time). */
+static uint32_t stamp_of(uint64_t when)
+{
+  uint16_t date = 0, time = 0;
+
+  fat_time_split(when, &date, &time);
+  return ((uint32_t)date << 16) | time;
+}
+
+static uint64_t when_of(uint32_t stamp)
+{
+  return fat_time_join((uint16_t)(stamp >> 16), (uint16_t)stamp);
+}
+
+/* Which sector a slot of a directory is in.  A directory is a file whose
+ * clusters are chained through the table: the format allows one that is
+ * not, but nothing writes one, because such a directory could not be
+ * grown without being moved. */
+static _kernel_oserror *slot_of(const fat_volume_t *v, uint32_t dir_cluster,
+                                uint64_t slot, uint64_t *sector,
+                                unsigned *within, bool *past)
+{
+  unsigned per_sector = v->bytes_per_sector / ENTRY_SIZE;
+  uint64_t which = slot / per_sector;
+  uint32_t cluster = dir_cluster;
+  uint64_t skip = which / v->sectors_per_cluster;
+
+  *past = false;
+  *within = (unsigned)(slot % per_sector) * ENTRY_SIZE;
+  if (cluster < FAT_FIRST_CLUSTER) {
+    *past = true;
+    return NULL;
+  }
+  while (skip != 0) {
+    uint32_t         next;
+    _kernel_oserror *e = exfat_next_cluster(v, cluster, &next);
+
+    if (e != NULL)
+      return e;
+    if (next < FAT_FIRST_CLUSTER || next >= 0xFFFFFFF7u) {
+      *past = true;
+      return NULL;
+    }
+    cluster = next;
+    skip--;
+  }
+  *sector = fat_cluster_sector(v, cluster) + which % v->sectors_per_cluster;
+  return NULL;
+}
+
+static _kernel_oserror *slot_read(const fat_volume_t *v, uint32_t dir_cluster,
+                                  uint64_t slot, uint8_t *raw, bool *past)
+{
+  uint8_t          sector[SECTOR_MAX];
+  uint64_t         at = 0;
+  unsigned         within = 0;
+  _kernel_oserror *e = slot_of(v, dir_cluster, slot, &at, &within, past);
+
+  if (e != NULL || *past)
+    return e;
+  if ((e = fat_sector_read(v, at, 1, sector)) != NULL)
+    return e;
+  memcpy(raw, sector + within, ENTRY_SIZE);
+  return NULL;
+}
+
+static _kernel_oserror *slot_write(const fat_volume_t *v, uint32_t dir_cluster,
+                                   uint64_t slot, const uint8_t *raw)
+{
+  uint8_t          sector[SECTOR_MAX];
+  uint64_t         at = 0;
+  unsigned         within = 0;
+  bool             past = false;
+  _kernel_oserror *e = slot_of(v, dir_cluster, slot, &at, &within, &past);
+
+  if (e != NULL)
+    return e;
+  if (past)
+    return &dir_full;
+  if ((e = fat_sector_read(v, at, 1, sector)) != NULL)
+    return e;
+  memcpy(sector + within, raw, ENTRY_SIZE);
+  return fat_sector_write(v, at, 1, sector);
+}
+
+/* --- reading a set -------------------------------------------------------- */
+
+/* The name an entry set spells, as RISC OS should show it: its
+ * characters are UTF-16, and RISC OS's are Latin-1, so one that cannot
+ * be shown becomes a full stop rather than half a character. */
+static void name_of(const uint8_t *set, unsigned names, unsigned length, char *out)
+{
+  unsigned n = 0;
+
+  for (unsigned entry = 0; entry < names && n < VFS_NAME_MAX; entry++) {
+    const uint8_t *raw = set + (2u + entry) * ENTRY_SIZE;
+
+    for (unsigned i = 0; i < EX_NAME_PER_ENTRY && n < length && n < VFS_NAME_MAX; i++) {
+      uint16_t c = le16(raw + 2 + i * 2);
+
+      out[n++] = c != 0 && c < 256u ? (char)c : '.';
+    }
+  }
+  out[n] = 0;
+}
+
+/* One set, read from a slot: how many entries it has, and whether it
+ * holds together.  Anything that is not a file is passed over. */
+static _kernel_oserror *set_read(const fat_volume_t *v, uint32_t dir_cluster,
+                                 uint64_t slot, uint8_t *set,
+                                 unsigned *count, bool *is_file, bool *end)
+{
+  bool             past = false;
+  _kernel_oserror *e = slot_read(v, dir_cluster, slot, set, &past);
+
+  *count = 1;
+  *is_file = false;
+  *end = false;
+  if (e != NULL)
+    return e;
+  if (past || set[0] == 0) {
+    *end = true;
+    return NULL;
+  }
+  if (set[0] != EX_FILE)
+    return NULL;                          /* deleted, or not a file: passed over */
+
+  *count = 1u + set[1];
+  if (*count < 3 || *count > SET_MAX)
+    return NULL;                          /* a set that cannot be right */
+  for (unsigned i = 1; i < *count; i++) {
+    if ((e = slot_read(v, dir_cluster, slot + i, set + i * ENTRY_SIZE,
+                       &past)) != NULL)
+      return e;
+    if (past) {
+      *end = true;
+      return NULL;
+    }
+  }
+  if (set[ENTRY_SIZE] != EX_STREAM)
+    return NULL;
+  if (exfat_set_checksum(set, *count) != le16(set + 2))
+    return NULL;                          /* half a set is not a file */
+  *is_file = true;
+  return NULL;
+}
+
+_kernel_oserror *exfat_dir_next(const fat_volume_t *v, uint32_t dir_cluster,
+                                uint64_t *index, fat_entry_t *entry,
+                                bool *straight, bool *end)
+{
+  uint8_t set[SET_MAX * ENTRY_SIZE];
+
+  *end = false;
+  for (;;) {
+    unsigned         count = 1;
+    bool             is_file = false;
+    _kernel_oserror *e = set_read(v, dir_cluster, *index, set, &count,
+                                  &is_file, end);
+
+    if (e != NULL || *end)
+      return e;
+    if (!is_file) {
+      (*index)++;
+      continue;
+    }
+
+    memset(entry, 0, sizeof *entry);
+    name_of(set, count - 2u, set[ENTRY_SIZE + 3], entry->name);
+    entry->attributes = (uint8_t)le16(set + 4);
+    entry->cluster = le32(set + ENTRY_SIZE + 20);
+    entry->size = le64(set + ENTRY_SIZE + 24);
+    entry->ino = FAT_INO(dir_cluster, *index);
+    *straight = (set[ENTRY_SIZE + 1] & EX_NO_FAT_CHAIN) != 0;
+
+    /* The same RISC OS mapping as a long name on a FAT disc: the last
+     * full stop is the one that separates an extension, and a ",xxx" on
+     * the end carries the file type. */
+    if ((entry->attributes & FAT_ATTR_DIRECTORY) == 0) {
+      char    *last = NULL;
+      uint32_t type;
+      uint64_t when = when_of(le32(set + 12));
+
+      for (char *p = entry->name; *p != 0; p++)
+        if (*p == '.')
+          last = p;
+      if (last != NULL)
+        *last = '/';
+      type = fat_type_of(entry->name);
+      entry->load = 0xFFF00000u | (type << 8) | (uint32_t)((when >> 32) & 0xFFu);
+      entry->exec = (uint32_t)when;
+    }
+    *index += count;
+    return NULL;
+  }
+}
+
+_kernel_oserror *exfat_dir_find(const fat_volume_t *v, uint32_t dir_cluster,
+                                const char *name, fat_entry_t *entry,
+                                bool *straight, bool *found)
+{
+  uint64_t index = 0;
+  bool     end = false;
+
+  *found = false;
+  for (;;) {
+    _kernel_oserror *e = exfat_dir_next(v, dir_cluster, &index, entry, straight, &end);
+
+    if (e != NULL)
+      return e;
+    if (end)
+      return NULL;
+    if (fat_name_same(entry->name, name)) {
+      *found = true;
+      return NULL;
+    }
+  }
+}
+
+_kernel_oserror *exfat_entry_at(const fat_volume_t *v, uint64_t ino,
+                                fat_entry_t *entry, bool *straight)
+{
+  uint32_t cluster = FAT_INO_CLUSTER(ino);
+  uint64_t want = FAT_INO_SLOT(ino);
+  uint64_t index = 0;
+  bool     end = false;
+
+  for (;;) {
+    _kernel_oserror *e = exfat_dir_next(v, cluster, &index, entry, straight, &end);
+
+    if (e != NULL)
+      return e;
+    if (end)
+      return &bad_disc;                   /* the entry has gone */
+    if (FAT_INO_SLOT(entry->ino) == want)
+      return NULL;
+    if (index > want)
+      return &bad_disc;
+  }
+}
+
+/* --- changing a directory ------------------------------------------------- */
+
+/* A directory with no room left in it, grown by a cluster.  A directory
+ * is a file, so this is the same work as growing any other, except that
+ * the new cluster is filled with zeros so that every slot in it reads as
+ * the end. */
+static _kernel_oserror *dir_grow(fat_volume_t *v, uint32_t dir_cluster)
+{
+  uint32_t         cluster = dir_cluster, got;
+  _kernel_oserror *e;
+
+  if (cluster < FAT_FIRST_CLUSTER)
+    return &dir_full;
+  for (uint32_t moved = 0; moved <= v->clusters; moved++) {
+    uint32_t next;
+
+    if ((e = exfat_next_cluster(v, cluster, &next)) != NULL)
+      return e;
+    if (next < FAT_FIRST_CLUSTER || next >= 0xFFFFFFF7u)
+      break;
+    cluster = next;
+  }
+  if ((e = exfat_alloc(v, cluster, &got)) != NULL)
+    return e;
+  return fat_zero_cluster(v, got);
+}
+
+/* Where a run of "need" slots that nothing is using starts.  A slot is
+ * free if its entry has been deleted or if it is past everything that
+ * has ever been used; the directory is grown until there is a run long
+ * enough. */
+static _kernel_oserror *free_run(fat_volume_t *v, uint32_t dir_cluster,
+                                 unsigned need, uint64_t *where)
+{
+  uint64_t slot = 0, run_from = 0;
+  unsigned run = 0;
+
+  for (;;) {
+    uint8_t          raw[ENTRY_SIZE];
+    bool             past = false;
+    _kernel_oserror *e = slot_read(v, dir_cluster, slot, raw, &past);
+
+    if (e != NULL)
+      return e;
+    if (past || raw[0] == 0) {
+      if (run == 0)
+        run_from = slot;
+      if (past) {
+        if ((e = dir_grow(v, dir_cluster)) != NULL)
+          return e;
+        continue;
+      }
+      *where = run_from;
+      return NULL;
+    }
+    if ((raw[0] & EX_IN_USE) == 0) {      /* deleted */
+      if (run == 0)
+        run_from = slot;
+      if (++run >= need) {
+        *where = run_from;
+        return NULL;
+      }
+    } else {
+      run = 0;
+    }
+    slot++;
+  }
+}
+
+/* The set for a file, built in memory: the entry that says what it is,
+ * the one that says where it is, and the ones that spell its name. */
+static unsigned set_build(const fat_volume_t *v, const char *name, uint16_t attributes,
+                          uint32_t cluster, uint64_t size, bool straight, uint64_t when,
+                          uint8_t *set)
+{
+  unsigned length = (unsigned)strlen(name);
+  unsigned names = (length + EX_NAME_PER_ENTRY - 1u) / EX_NAME_PER_ENTRY;
+  unsigned count = 2u + (names == 0 ? 1u : names);
+  uint32_t stamp = stamp_of(when);
+
+  memset(set, 0, SET_MAX * ENTRY_SIZE);
+  set[0] = EX_FILE;
+  set[1] = (uint8_t)(count - 1u);
+  put16(set + 4, attributes);
+  put32(set + 8, stamp);                  /* made */
+  put32(set + 12, stamp);                 /* last written */
+  put32(set + 16, stamp);                 /* last looked at */
+
+  set[ENTRY_SIZE] = EX_STREAM;
+  set[ENTRY_SIZE + 1] = (uint8_t)((cluster >= FAT_FIRST_CLUSTER ? EX_ALLOCATED : 0u) |
+                                  (straight ? EX_NO_FAT_CHAIN : 0u));
+  set[ENTRY_SIZE + 3] = (uint8_t)length;
+  put16(set + ENTRY_SIZE + 4, exfat_name_hash(v, name));
+  put64(set + ENTRY_SIZE + 8, size);      /* how much of it has been written */
+  put32(set + ENTRY_SIZE + 20, cluster);
+  put64(set + ENTRY_SIZE + 24, size);
+
+  for (unsigned n = 0; n < count - 2u; n++) {
+    uint8_t *raw = set + (2u + n) * ENTRY_SIZE;
+
+    raw[0] = EX_NAME;
+    for (unsigned i = 0; i < EX_NAME_PER_ENTRY; i++) {
+      unsigned at = n * EX_NAME_PER_ENTRY + i;
+
+      if (at < length)
+        put16(raw + 2 + i * 2, (uint16_t)(unsigned char)name[at]);
+    }
+  }
+  put16(set + 2, exfat_set_checksum(set, count));
+  return count;
+}
+
+_kernel_oserror *exfat_dir_add(fat_volume_t *v, uint32_t dir_cluster,
+                               const char *name, uint16_t attributes, uint32_t cluster,
+                               uint64_t size, bool straight, uint64_t when,
+                               uint64_t *ino)
+{
+  uint8_t          set[SET_MAX * ENTRY_SIZE];
+  unsigned         count;
+  uint64_t         at = 0;
+  _kernel_oserror *e;
+
+  if (name[0] == 0 || strlen(name) > EX_NAME_MAX)
+    return &bad_name;
+  count = set_build(v, name, attributes, cluster, size, straight, when, set);
+
+  fat_lock(v);
+  exfat_dirty(v, true);
+  if ((e = free_run(v, dir_cluster, count, &at)) == NULL)
+    for (unsigned i = 0; i < count; i++)
+      if ((e = slot_write(v, dir_cluster, at + i,
+                          set + i * ENTRY_SIZE)) != NULL)
+        break;
+  fat_unlock(v);
+  if (e == NULL)
+    *ino = FAT_INO(dir_cluster, at);
+  return e;
+}
+
+_kernel_oserror *exfat_dir_delete(fat_volume_t *v, uint64_t ino)
+{
+  uint32_t         dir_cluster = FAT_INO_CLUSTER(ino);
+  uint64_t         slot = FAT_INO_SLOT(ino);
+  uint8_t          raw[ENTRY_SIZE];
+  unsigned         count;
+  bool             past = false;
+  _kernel_oserror *e;
+
+  fat_lock(v);
+  exfat_dirty(v, true);
+  if ((e = slot_read(v, dir_cluster, slot, raw, &past)) != NULL || past) {
+    fat_unlock(v);
+    return e != NULL ? e : &bad_disc;
+  }
+  count = 1u + raw[1];
+  if (count > SET_MAX)
+    count = 1;
+  /* Every entry of the set has its "in use" bit taken away, which is how
+   * exFAT deletes: what it was is left in the rest of the byte. */
+  for (unsigned i = 0; i < count; i++) {
+    if ((e = slot_read(v, dir_cluster, slot + i, raw, &past)) != NULL || past)
+      break;
+    raw[0] &= (uint8_t)~EX_IN_USE;
+    if ((e = slot_write(v, dir_cluster, slot + i, raw)) != NULL)
+      break;
+  }
+  fat_unlock(v);
+  return e;
+}
+
+/* The set at a slot written again with a new length, a new first cluster
+ * and a new time, keeping its name: the set stays where it is, so the
+ * object keeps its number. */
+_kernel_oserror *exfat_dir_update(fat_volume_t *v, uint64_t ino, uint32_t cluster,
+                                  uint64_t size, bool straight, uint64_t when)
+{
+  uint32_t         dir_cluster = FAT_INO_CLUSTER(ino);
+  uint64_t         slot = FAT_INO_SLOT(ino);
+  uint8_t          set[SET_MAX * ENTRY_SIZE];
+  unsigned         count = 1;
+  bool             is_file = false, end = false;
+  _kernel_oserror *e;
+
+  fat_lock(v);
+  exfat_dirty(v, true);
+  if ((e = set_read(v, dir_cluster, slot, set, &count, &is_file, &end)) == NULL &&
+      is_file) {
+    set[ENTRY_SIZE + 1] = (uint8_t)((cluster >= FAT_FIRST_CLUSTER ? EX_ALLOCATED : 0u) |
+                                    (straight ? EX_NO_FAT_CHAIN : 0u));
+    put64(set + ENTRY_SIZE + 8, size);
+    put32(set + ENTRY_SIZE + 20, cluster);
+    put64(set + ENTRY_SIZE + 24, size);
+    if (when != 0)
+      put32(set + 12, stamp_of(when));
+    put16(set + 2, exfat_set_checksum(set, count));
+    for (unsigned i = 0; i < count; i++)
+      if ((e = slot_write(v, dir_cluster, slot + i, set + i * ENTRY_SIZE)) != NULL)
+        break;
+  } else if (e == NULL) {
+    e = &bad_disc;
+  }
+  fat_unlock(v);
+  return e;
+}
+
+_kernel_oserror *exfat_dir_set_attr(fat_volume_t *v, uint64_t ino, bool read_only,
+                                    uint64_t when)
+{
+  uint32_t         dir_cluster = FAT_INO_CLUSTER(ino);
+  uint64_t         slot = FAT_INO_SLOT(ino);
+  uint8_t          set[SET_MAX * ENTRY_SIZE];
+  unsigned         count = 1;
+  bool             is_file = false, end = false;
+  _kernel_oserror *e;
+
+  fat_lock(v);
+  exfat_dirty(v, true);
+  if ((e = set_read(v, dir_cluster, slot, set, &count, &is_file, &end)) == NULL &&
+      is_file) {
+    uint16_t attributes = le16(set + 4);
+
+    if (read_only)
+      attributes |= EX_ATTR_READ_ONLY;
+    else
+      attributes = (uint16_t)(attributes & ~EX_ATTR_READ_ONLY);
+    put16(set + 4, attributes);
+    if (when != 0)
+      put32(set + 12, stamp_of(when));
+    put16(set + 2, exfat_set_checksum(set, count));
+    for (unsigned i = 0; i < count; i++)
+      if ((e = slot_write(v, dir_cluster, slot + i, set + i * ENTRY_SIZE)) != NULL)
+        break;
+  } else if (e == NULL) {
+    e = &bad_disc;
+  }
+  fat_unlock(v);
+  return e;
+}
+
+/* The set at a slot given a new name, where it sits.  The set keeps its
+ * slot so that the object keeps its number, which is what lets the
+ * kernel hold a node on a file while it is renamed; a name needing more
+ * entries than the set has is refused rather than moved, because moving
+ * it would change the number under whatever has it open. */
+_kernel_oserror *exfat_dir_rename_at(fat_volume_t *v, uint64_t ino, const char *name)
+{
+  static _kernel_oserror cannot_rename = { FAT_ERROR(0xB0),
+      "That name will not fit in the space this one has on the disc" };
+  uint32_t         dir_cluster = FAT_INO_CLUSTER(ino);
+  uint64_t         slot = FAT_INO_SLOT(ino);
+  uint8_t          set[SET_MAX * ENTRY_SIZE], fresh[SET_MAX * ENTRY_SIZE];
+  unsigned         count = 1, now;
+  bool             is_file = false, end = false;
+  _kernel_oserror *e;
+
+  if (name[0] == 0 || strlen(name) > EX_NAME_MAX)
+    return &bad_name;
+
+  fat_lock(v);
+  exfat_dirty(v, true);
+  if ((e = set_read(v, dir_cluster, slot, set, &count, &is_file, &end)) != NULL ||
+      !is_file) {
+    fat_unlock(v);
+    return e != NULL ? e : &bad_disc;
+  }
+  now = set_build(v, name, le16(set + 4), le32(set + ENTRY_SIZE + 20),
+                  le64(set + ENTRY_SIZE + 24),
+                  (set[ENTRY_SIZE + 1] & EX_NO_FAT_CHAIN) != 0, 0, fresh);
+  if (now > count) {
+    fat_unlock(v);
+    return &cannot_rename;
+  }
+  /* The times it already had are kept: a rename changes what it is
+   * called and not when it was written. */
+  memcpy(fresh + 8, set + 8, 12);
+  put16(fresh + 2, exfat_set_checksum(fresh, now));
+  for (unsigned i = 0; i < now; i++)
+    if ((e = slot_write(v, dir_cluster, slot + i, fresh + i * ENTRY_SIZE)) != NULL)
+      break;
+  for (unsigned i = now; e == NULL && i < count; i++) {
+    uint8_t raw[ENTRY_SIZE];
+    bool    past = false;
+
+    if ((e = slot_read(v, dir_cluster, slot + i, raw, &past)) != NULL || past)
+      break;
+    raw[0] &= (uint8_t)~EX_IN_USE;
+    e = slot_write(v, dir_cluster, slot + i, raw);
+  }
+  fat_unlock(v);
+  return e;
+}

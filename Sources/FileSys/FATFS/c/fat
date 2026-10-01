@@ -1,0 +1,779 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The volume, the allocation table, and reading and writing clusters
+ * (h.fat).
+ *
+ * Every change to the table goes into every copy of it there is.  That
+ * is not belt and braces: a volume whose two copies disagree is one that
+ * another system will "repair", and it will pick whichever it likes. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "fat.h"
+#include "kernel.h"
+#include "string.h"
+#include "swis.h"
+
+/* Numbered as FileCore numbers its own, by the filing system the disc is
+ * mounted as (hdr.FileCoreErr in the 32-bit source): &D7 is the disc
+ * being one it does not understand, &C7 a disc error, &A9 a map that
+ * does not make sense, &C6 a full disc and &E0 one that may not be
+ * written. */
+static _kernel_oserror not_fat = { FAT_ERROR(0xD7),
+    "That partition is not a FAT volume this driver understands" };
+static _kernel_oserror bad_disc = { FAT_ERROR(0xC7), "The disc could not be read" };
+static _kernel_oserror bad_chain = { FAT_ERROR(0xA9),
+    "A file's chain of clusters on the disc is broken" };
+static _kernel_oserror disc_full = { FAT_ERROR(0xC6), "The disc has no more room on it" };
+static _kernel_oserror write_failed = { FAT_ERROR(0xC7), "The disc could not be written" };
+
+/* The most sectors read in one go, and so the biggest buffer this driver
+ * keeps on its stack.  A cluster may be larger; a read of one is broken
+ * up rather than making the module's stack big enough for the worst
+ * case, which on a large volume would be 64 KB. */
+#define SECTORS_AT_ONCE 8u
+#define SECTOR_MAX      512u
+
+static uint16_t le16(const uint8_t *p)
+{
+  return (uint16_t)((uint16_t)p[0] | (uint16_t)p[1] << 8);
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+         (uint32_t)p[3] << 24;
+}
+
+_kernel_oserror *fat_sector_read(const fat_volume_t *v, uint64_t sector, uint32_t count,
+                                 void *to)
+{
+  _kernel_oserror *e = _swix(OS_VFS, _INR(0, 4), (long)VFS_BlockRead, v->device,
+                             (long)sector, (long)count, to);
+  return e != NULL ? &bad_disc : NULL;
+}
+
+_kernel_oserror *fat_sector_write(const fat_volume_t *v, uint64_t sector, uint32_t count,
+                                  const void *from)
+{
+  _kernel_oserror *e = _swix(OS_VFS, _INR(0, 4), (long)VFS_BlockWrite, v->device,
+                             (long)sector, (long)count, from);
+  return e != NULL ? &write_failed : NULL;
+}
+
+void fat_lock(fat_volume_t *v)
+{
+  while (__atomic_exchange_n(&v->held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+void fat_unlock(fat_volume_t *v)
+{
+  __atomic_store_n(&v->held, 0, __ATOMIC_RELEASE);
+}
+
+/* --- mounting ------------------------------------------------------------- */
+
+/* The BIOS parameter block, at the front of the first sector.  Every
+ * field is little-endian and unaligned, so each is read a byte at a
+ * time rather than cast, which is also what makes this work whatever the
+ * compiler thinks of alignment. */
+_kernel_oserror *fat_mount(void *device, fat_volume_t *v)
+{
+  uint8_t  boot[SECTOR_MAX];
+  uint32_t root_sectors, data_sectors, total, fat_sectors;
+
+  memset(v, 0, sizeof *v);
+  v->device = device;
+  if (fat_sector_read(v, 0, 1, boot) != NULL)
+    return &bad_disc;
+
+  /* A FAT volume has a jump instruction at the front and the signature
+   * at the end.  Neither on its own is proof, and both together are what
+   * every other system checks. */
+  if (!((boot[0] == 0xEB && boot[2] == 0x90) || boot[0] == 0xE9))
+    return &not_fat;
+  if (boot[510] != 0x55 || boot[511] != 0xAA)
+    return &not_fat;
+
+  v->bytes_per_sector = le16(boot + 11);
+  v->sectors_per_cluster = boot[13];
+  v->reserved = le16(boot + 14);
+  v->fats = boot[16];
+  v->root_entries = le16(boot + 17);
+  total = le16(boot + 19);
+  fat_sectors = le16(boot + 22);
+  if (total == 0)
+    total = le32(boot + 32);
+  if (fat_sectors == 0)
+    fat_sectors = le32(boot + 36);       /* FAT32's, at a different offset */
+
+  if (v->bytes_per_sector == 0 || v->bytes_per_sector > SECTOR_MAX ||
+      (v->bytes_per_sector & (v->bytes_per_sector - 1)) != 0)
+    return &not_fat;
+  if (v->sectors_per_cluster == 0 ||
+      (v->sectors_per_cluster & (v->sectors_per_cluster - 1)) != 0)
+    return &not_fat;
+  if (v->fats == 0 || v->reserved == 0 || fat_sectors == 0 || total == 0)
+    return &not_fat;
+
+  v->fat_sectors = fat_sectors;
+  v->total_sectors = total;
+  v->bytes_per_cluster = v->bytes_per_sector * v->sectors_per_cluster;
+
+  /* The root directory's own area, on FAT12 and FAT16; none on FAT32,
+   * where the root is a chain like any other. */
+  root_sectors = ((v->root_entries * 32u) + v->bytes_per_sector - 1) /
+                 v->bytes_per_sector;
+  v->root_sectors = root_sectors;
+  v->first_data_sector = v->reserved + v->fats * fat_sectors + root_sectors;
+  if (v->first_data_sector >= total)
+    return &not_fat;
+  data_sectors = total - v->first_data_sector;
+  v->clusters = data_sectors / v->sectors_per_cluster;
+
+  /* Which of the three it is: the cluster count decides, and nothing
+   * else does, whatever the boot sector's text says it is. */
+  if (v->clusters < FAT12_MAX_CLUSTERS)
+    v->type = FAT12;
+  else if (v->clusters < FAT16_MAX_CLUSTERS)
+    v->type = FAT16;
+  else
+    v->type = FAT32;
+
+  if (v->type == FAT32) {
+    v->root_cluster = le32(boot + 44);
+    v->fsinfo_sector = le16(boot + 48);
+    if (v->root_cluster < FAT_FIRST_CLUSTER)
+      return &not_fat;
+    /* FAT32 keeps its label at offset 71; the older layouts at 43. */
+    memcpy(v->label, boot + 71, 11);
+  } else {
+    if (v->root_entries == 0)
+      return &not_fat;
+    memcpy(v->label, boot + 43, 11);
+  }
+  v->label[11] = 0;
+  for (int i = 10; i >= 0 && (v->label[i] == ' ' || v->label[i] == 0); i--)
+    v->label[i] = 0;
+  v->next_free = FAT_FIRST_CLUSTER;
+
+  return NULL;
+}
+
+/* --- the table ------------------------------------------------------------ */
+
+bool fat_is_end(const fat_volume_t *v, uint32_t cluster)
+{
+  switch (v->type) {
+    case FAT12: return cluster >= 0xFF8u;
+    case FAT16: return cluster >= 0xFFF8u;
+    default:    return (cluster & 0x0FFFFFFFu) >= 0x0FFFFFF8u;
+  }
+}
+
+/* What follows this cluster.  FAT12's entries are twelve bits, so one
+ * may straddle two sectors; the two bytes it lives in are read as a pair
+ * rather than a sector at a time, which is what makes that case simple
+ * instead of a special case. */
+_kernel_oserror *fat_next_cluster(const fat_volume_t *v, uint32_t cluster, uint32_t *next)
+{
+  uint8_t  sector[SECTOR_MAX];
+  uint64_t offset;
+  uint64_t at;
+  unsigned within;
+
+  *next = 0;
+  if (cluster < FAT_FIRST_CLUSTER || cluster >= v->clusters + FAT_FIRST_CLUSTER)
+    return &bad_chain;
+
+  switch (v->type) {
+    case FAT12: offset = (uint64_t)cluster + cluster / 2; break;
+    case FAT16: offset = (uint64_t)cluster * 2; break;
+    default:    offset = (uint64_t)cluster * 4; break;
+  }
+  at = v->reserved + offset / v->bytes_per_sector;
+  within = (unsigned)(offset % v->bytes_per_sector);
+
+  if (fat_sector_read(v, at, 1, sector) != NULL)
+    return &bad_disc;
+
+  if (v->type == FAT12) {
+    uint16_t pair;
+
+    if (within == v->bytes_per_sector - 1u) {
+      /* The entry straddles the end of this sector: the second byte is
+       * the first byte of the next one. */
+      uint8_t following[SECTOR_MAX];
+      if (fat_sector_read(v, at + 1, 1, following) != NULL)
+        return &bad_disc;
+      pair = (uint16_t)(sector[within] | (uint16_t)following[0] << 8);
+    } else {
+      pair = (uint16_t)(sector[within] | (uint16_t)sector[within + 1] << 8);
+    }
+    /* An even cluster takes the low twelve bits, an odd one the high. */
+    *next = (cluster & 1u) != 0 ? (uint32_t)(pair >> 4) : (uint32_t)(pair & 0x0FFFu);
+    return NULL;
+  }
+  if (v->type == FAT16) {
+    *next = le16(sector + within);
+    return NULL;
+  }
+  /* FAT32 keeps the top four bits for itself. */
+  *next = le32(sector + within) & 0x0FFFFFFFu;
+  return NULL;
+}
+
+uint64_t fat_cluster_sector(const fat_volume_t *v, uint32_t cluster)
+{
+  return (uint64_t)v->first_data_sector +
+         (uint64_t)(cluster - FAT_FIRST_CLUSTER) * v->sectors_per_cluster;
+}
+
+/* --- reading a chain ------------------------------------------------------ */
+
+_kernel_oserror *fat_read_chain(const fat_volume_t *v, uint32_t first, uint64_t offset,
+                                void *buffer, uint64_t length, uint64_t *done)
+{
+  uint8_t  *at = buffer;
+  uint32_t  cluster = first;
+  uint64_t  skip = offset;
+  uint64_t  moved = 0;
+
+  *done = 0;
+  if (first < FAT_FIRST_CLUSTER)
+    return NULL;                          /* an empty file: nothing to read */
+
+  /* Walk to the cluster the offset is in.  A file is read in order, so
+   * this is the whole of the seeking there is; a cache of where a file
+   * got to would make a long file faster, and is not needed yet. */
+  while (skip >= v->bytes_per_cluster) {
+    uint32_t         next;
+    _kernel_oserror *e = fat_next_cluster(v, cluster, &next);
+
+    if (e != NULL)
+      return e;
+    if (fat_is_end(v, next) || next < FAT_FIRST_CLUSTER)
+      return NULL;                        /* past the end: nothing read */
+    cluster = next;
+    skip -= v->bytes_per_cluster;
+  }
+
+  while (length != 0) {
+    uint64_t sector = fat_cluster_sector(v, cluster) + skip / v->bytes_per_sector;
+    unsigned within = (unsigned)(skip % v->bytes_per_sector);
+    uint64_t left_in_cluster = v->bytes_per_cluster - skip;
+    uint64_t want = length < left_in_cluster ? length : left_in_cluster;
+
+    /* Whole sectors straight into the caller's buffer where it can, and
+     * a sector at a time through a buffer of its own where the transfer
+     * does not start or end on a sector boundary. */
+    if (within == 0 && want >= v->bytes_per_sector) {
+      uint32_t sectors = (uint32_t)(want / v->bytes_per_sector);
+      _kernel_oserror *e;
+
+      if (sectors > SECTORS_AT_ONCE)
+        sectors = SECTORS_AT_ONCE;
+      e = fat_sector_read(v, sector, sectors, at);
+      if (e != NULL)
+        return e;
+      want = (uint64_t)sectors * v->bytes_per_sector;
+    } else {
+      uint8_t          one[SECTOR_MAX];
+      _kernel_oserror *e = fat_sector_read(v, sector, 1, one);
+      uint64_t         part = v->bytes_per_sector - within;
+
+      if (e != NULL)
+        return e;
+      if (want > part)
+        want = part;
+      memcpy(at, one + within, (size_t)want);
+    }
+
+    at += want;
+    moved += want;
+    length -= want;
+    skip += want;
+    *done = moved;
+
+    if (skip >= v->bytes_per_cluster) {
+      uint32_t         next;
+      _kernel_oserror *e = fat_next_cluster(v, cluster, &next);
+
+      if (e != NULL)
+        return e;
+      if (fat_is_end(v, next) || next < FAT_FIRST_CLUSTER)
+        return NULL;                      /* the file ends here */
+      cluster = next;
+      skip = 0;
+    }
+  }
+  return NULL;
+}
+
+/* --- changing the table --------------------------------------------------- */
+
+/* The value that ends a chain, in this volume's width. */
+static uint32_t end_marker(const fat_volume_t *v)
+{
+  switch (v->type) {
+    case FAT12: return 0xFFFu;
+    case FAT16: return 0xFFFFu;
+    default:    return 0x0FFFFFFFu;
+  }
+}
+
+/* Where a cluster's entry lives: which byte of the table, counted from
+ * its start, and so which sector of each copy. */
+static uint64_t entry_offset(const fat_volume_t *v, uint32_t cluster)
+{
+  switch (v->type) {
+    case FAT12: return (uint64_t)cluster + cluster / 2;
+    case FAT16: return (uint64_t)cluster * 2;
+    default:    return (uint64_t)cluster * 4;
+  }
+}
+
+/* One copy of the table, patched.  FAT12's twelve-bit entries share a
+ * byte with their neighbour and may straddle two sectors, so both are
+ * read, both are patched and both are written; the other two widths
+ * never straddle, because their entries divide the sector exactly. */
+static _kernel_oserror *patch_one(const fat_volume_t *v, uint64_t first_sector,
+                                  uint32_t cluster, uint32_t next)
+{
+  uint8_t          sector[SECTOR_MAX], following[SECTOR_MAX];
+  uint64_t         offset = entry_offset(v, cluster);
+  uint64_t         at = first_sector + offset / v->bytes_per_sector;
+  unsigned         within = (unsigned)(offset % v->bytes_per_sector);
+  bool             straddles = false;
+  _kernel_oserror *e;
+
+  if ((e = fat_sector_read(v, at, 1, sector)) != NULL)
+    return e;
+
+  if (v->type == FAT12) {
+    uint16_t pair;
+    uint8_t *low = &sector[within];
+    uint8_t *high;
+
+    straddles = within == v->bytes_per_sector - 1u;
+    if (straddles) {
+      if ((e = fat_sector_read(v, at + 1, 1, following)) != NULL)
+        return e;
+      high = &following[0];
+    } else {
+      high = &sector[within + 1];
+    }
+    pair = (uint16_t)(*low | (uint16_t)*high << 8);
+    if ((cluster & 1u) != 0)
+      pair = (uint16_t)((pair & 0x000Fu) | ((next & 0x0FFFu) << 4));
+    else
+      pair = (uint16_t)((pair & 0xF000u) | (next & 0x0FFFu));
+    *low = (uint8_t)pair;
+    *high = (uint8_t)(pair >> 8);
+  } else if (v->type == FAT16) {
+    sector[within] = (uint8_t)next;
+    sector[within + 1] = (uint8_t)(next >> 8);
+  } else {
+    /* FAT32 keeps the top four bits for itself, so they are left as
+     * they were rather than written over. */
+    uint32_t was = le32(sector + within);
+    uint32_t now = (was & 0xF0000000u) | (next & 0x0FFFFFFFu);
+
+    sector[within] = (uint8_t)now;
+    sector[within + 1] = (uint8_t)(now >> 8);
+    sector[within + 2] = (uint8_t)(now >> 16);
+    sector[within + 3] = (uint8_t)(now >> 24);
+  }
+
+  if ((e = fat_sector_write(v, at, 1, sector)) != NULL)
+    return e;
+  if (straddles)
+    return fat_sector_write(v, at + 1, 1, following);
+  return NULL;
+}
+
+_kernel_oserror *fat_set_next(fat_volume_t *v, uint32_t cluster, uint32_t next)
+{
+  if (cluster < FAT_FIRST_CLUSTER || cluster >= v->clusters + FAT_FIRST_CLUSTER)
+    return &bad_chain;
+  for (uint32_t copy = 0; copy < v->fats; copy++) {
+    _kernel_oserror *e = patch_one(v, (uint64_t)v->reserved + (uint64_t)copy * v->fat_sectors,
+                                   cluster, next);
+    if (e != NULL)
+      return e;
+  }
+  return NULL;
+}
+
+/* FAT32's information sector holds how many clusters are free and where
+ * to look next.  Both are a hint, and &FFFFFFFF means "work it out".
+ * That is what goes in as soon as anything is allocated or freed: the
+ * alternative is keeping a count that has to be right, and a count that
+ * is wrong is worse than no count at all.  It is written once, not once
+ * an allocation. */
+static void fsinfo_unknown(fat_volume_t *v)
+{
+  uint8_t sector[SECTOR_MAX];
+
+  if (v->type != FAT32 || v->fsinfo_sector == 0 || v->fsinfo_unknown)
+    return;
+  v->fsinfo_unknown = true;               /* tried: not tried again either way */
+  if (fat_sector_read(v, v->fsinfo_sector, 1, sector) != NULL)
+    return;
+  if (le32(sector) != 0x41615252u || le32(sector + 484) != 0x61417272u)
+    return;                               /* not an information sector after all */
+  for (unsigned i = 488; i < 496; i++)
+    sector[i] = 0xFF;                     /* free count, then the next-free hint */
+  (void)fat_sector_write(v, v->fsinfo_sector, 1, sector);
+}
+
+/* A free cluster, taken.  The search starts where the last one was found
+ * and wraps, so filling a volume does not rescan it from the beginning
+ * every time.  The caller holds the lock. */
+static _kernel_oserror *alloc_locked(fat_volume_t *v, uint32_t after, uint32_t *got)
+{
+  uint32_t last = v->clusters + FAT_FIRST_CLUSTER;
+  uint32_t start = v->next_free < FAT_FIRST_CLUSTER || v->next_free >= last
+                     ? FAT_FIRST_CLUSTER : v->next_free;
+  uint32_t c = start;
+
+  *got = 0;
+  for (uint32_t tried = 0; tried < v->clusters; tried++) {
+    uint32_t         next;
+    _kernel_oserror *e = fat_next_cluster(v, c, &next);
+
+    if (e != NULL)
+      return e;
+    if (next == FAT_FREE) {
+      if ((e = fat_set_next(v, c, end_marker(v))) != NULL)
+        return e;
+      if (after >= FAT_FIRST_CLUSTER && (e = fat_set_next(v, after, c)) != NULL)
+        return e;
+      v->next_free = c + 1 < last ? c + 1 : FAT_FIRST_CLUSTER;
+      fsinfo_unknown(v);
+      *got = c;
+      return NULL;
+    }
+    if (++c >= last)
+      c = FAT_FIRST_CLUSTER;
+  }
+  return &disc_full;
+}
+
+_kernel_oserror *fat_alloc(fat_volume_t *v, uint32_t after, uint32_t *got)
+{
+  _kernel_oserror *e;
+
+  fat_lock(v);
+  e = alloc_locked(v, after, got);
+  fat_unlock(v);
+  return e;
+}
+
+_kernel_oserror *fat_free_chain(fat_volume_t *v, uint32_t first)
+{
+  uint32_t cluster = first;
+
+  if (first < FAT_FIRST_CLUSTER)
+    return NULL;
+  fat_lock(v);
+  for (uint32_t moved = 0; moved <= v->clusters; moved++) {
+    uint32_t         next;
+    _kernel_oserror *e = fat_next_cluster(v, cluster, &next);
+
+    if (e != NULL) {
+      fat_unlock(v);
+      return e;
+    }
+    if ((e = fat_set_next(v, cluster, FAT_FREE)) != NULL) {
+      fat_unlock(v);
+      return e;
+    }
+    if (cluster < v->next_free)
+      v->next_free = cluster;
+    if (fat_is_end(v, next) || next < FAT_FIRST_CLUSTER)
+      break;
+    cluster = next;
+  }
+  fsinfo_unknown(v);
+  fat_unlock(v);
+  return NULL;
+}
+
+_kernel_oserror *fat_zero_cluster(const fat_volume_t *v, uint32_t cluster)
+{
+  uint8_t  zeros[SECTOR_MAX];
+  uint64_t sector = fat_cluster_sector(v, cluster);
+
+  memset(zeros, 0, sizeof zeros);
+  for (uint32_t n = 0; n < v->sectors_per_cluster; n++) {
+    _kernel_oserror *e = fat_sector_write(v, sector + n, 1, zeros);
+
+    if (e != NULL)
+      return e;
+  }
+  return NULL;
+}
+
+/* --- growing and shrinking a chain ---------------------------------------- */
+
+/* The chain made long enough to hold bytes, with every cluster added
+ * filled with zeros: a cluster that has just been taken still holds
+ * whatever the file that had it before left there, and a file must not
+ * be able to read that.
+ *
+ * The table is changed under the lock and the zeros are written after it
+ * is let go: the clusters are this chain's by then, so nothing else can
+ * be looking at them, and a cluster may be sixty-four kilobytes. */
+static _kernel_oserror *extend_to(fat_volume_t *v, uint32_t *first, uint64_t bytes,
+                                  uint32_t *added, unsigned *count)
+{
+  uint32_t         want = (uint32_t)((bytes + v->bytes_per_cluster - 1) /
+                                     v->bytes_per_cluster);
+  uint32_t         have = 0, last = 0, cluster;
+  _kernel_oserror *e = NULL;
+
+  *added = 0;
+  *count = 0;
+  if (want == 0)
+    return NULL;
+
+  fat_lock(v);
+  cluster = *first;
+  if (cluster >= FAT_FIRST_CLUSTER) {
+    for (;;) {
+      uint32_t next;
+
+      have++;
+      last = cluster;
+      if ((e = fat_next_cluster(v, cluster, &next)) != NULL)
+        break;
+      if (fat_is_end(v, next) || next < FAT_FIRST_CLUSTER)
+        break;
+      cluster = next;
+      if (have > v->clusters) {
+        e = &bad_chain;
+        break;
+      }
+    }
+  }
+  while (e == NULL && have < want) {
+    uint32_t got;
+
+    if ((e = alloc_locked(v, last, &got)) != NULL)
+      break;
+    if (*first < FAT_FIRST_CLUSTER)
+      *first = got;
+    if (*added == 0)
+      *added = got;
+    (*count)++;
+    last = got;
+    have++;
+  }
+  fat_unlock(v);
+  if (e != NULL)
+    return e;
+
+  cluster = *added;
+  for (unsigned n = 0; n < *count && cluster >= FAT_FIRST_CLUSTER; n++) {
+    uint32_t next;
+
+    if ((e = fat_zero_cluster(v, cluster)) != NULL)
+      return e;
+    if (fat_next_cluster(v, cluster, &next) != NULL || fat_is_end(v, next))
+      break;
+    cluster = next;
+  }
+  return NULL;
+}
+
+_kernel_oserror *fat_write_chain(fat_volume_t *v, uint32_t *first, uint64_t offset,
+                                 const void *buffer, uint64_t length)
+{
+  const uint8_t   *at = buffer;
+  uint32_t         cluster, added;
+  unsigned         count;
+  uint64_t         skip = offset;
+  _kernel_oserror *e;
+
+  if (length == 0)
+    return NULL;
+  if ((e = extend_to(v, first, offset + length, &added, &count)) != NULL)
+    return e;
+
+  cluster = *first;
+  while (skip >= v->bytes_per_cluster) {
+    uint32_t next;
+
+    if ((e = fat_next_cluster(v, cluster, &next)) != NULL)
+      return e;
+    if (fat_is_end(v, next) || next < FAT_FIRST_CLUSTER)
+      return &bad_chain;                  /* extend_to should have made it longer */
+    cluster = next;
+    skip -= v->bytes_per_cluster;
+  }
+
+  while (length != 0) {
+    uint64_t sector = fat_cluster_sector(v, cluster) + skip / v->bytes_per_sector;
+    unsigned within = (unsigned)(skip % v->bytes_per_sector);
+    uint64_t left_in_cluster = v->bytes_per_cluster - skip;
+    uint64_t want = length < left_in_cluster ? length : left_in_cluster;
+
+    /* Whole sectors straight out of the caller's buffer where it can,
+     * and read, patch, write for a part of one: a sector is the
+     * smallest thing a block device takes. */
+    if (within == 0 && want >= v->bytes_per_sector) {
+      uint32_t sectors = (uint32_t)(want / v->bytes_per_sector);
+
+      if (sectors > SECTORS_AT_ONCE)
+        sectors = SECTORS_AT_ONCE;
+      if ((e = fat_sector_write(v, sector, sectors, at)) != NULL)
+        return e;
+      want = (uint64_t)sectors * v->bytes_per_sector;
+    } else {
+      uint8_t  one[SECTOR_MAX];
+      uint64_t part = v->bytes_per_sector - within;
+
+      if ((e = fat_sector_read(v, sector, 1, one)) != NULL)
+        return e;
+      if (want > part)
+        want = part;
+      memcpy(one + within, at, (size_t)want);
+      if ((e = fat_sector_write(v, sector, 1, one)) != NULL)
+        return e;
+    }
+
+    at += want;
+    length -= want;
+    skip += want;
+
+    if (length != 0 && skip >= v->bytes_per_cluster) {
+      uint32_t next;
+
+      if ((e = fat_next_cluster(v, cluster, &next)) != NULL)
+        return e;
+      if (fat_is_end(v, next) || next < FAT_FIRST_CLUSTER)
+        return &bad_chain;
+      cluster = next;
+      skip = 0;
+    }
+  }
+  return NULL;
+}
+
+_kernel_oserror *fat_chain_resize(fat_volume_t *v, uint32_t *first, uint64_t was,
+                                  uint64_t size)
+{
+  uint32_t         want = (uint32_t)((size + v->bytes_per_cluster - 1) /
+                                     v->bytes_per_cluster);
+  uint32_t         cluster, cut = 0, rest = 0, added;
+  unsigned         count;
+  _kernel_oserror *e;
+
+  if (size > was) {
+    /* Longer: the gap reads as zeros, which is what every cluster added
+     * is filled with, and what the tail of the last one it already had
+     * is written with below. */
+    if ((e = extend_to(v, first, size, &added, &count)) != NULL)
+      return e;
+    if (was % v->bytes_per_cluster != 0 || (was == 0 && *first != 0)) {
+      uint64_t start = was;
+      uint64_t end = (was + v->bytes_per_cluster - 1) / v->bytes_per_cluster *
+                     v->bytes_per_cluster;
+      uint8_t  zeros[SECTOR_MAX];
+
+      if (end > size)
+        end = size;
+      memset(zeros, 0, sizeof zeros);
+      while (start < end) {
+        uint64_t piece = end - start;
+
+        if (piece > sizeof zeros)
+          piece = sizeof zeros;
+        if ((e = fat_write_chain(v, first, start, zeros, piece)) != NULL)
+          return e;
+        start += piece;
+      }
+    }
+    return NULL;
+  }
+
+  if (size == was)
+    return NULL;
+
+  if (want == 0) {
+    uint32_t whole = *first;
+
+    *first = 0;
+    return fat_free_chain(v, whole);
+  }
+
+  /* Shorter: walk to the last cluster it keeps, end the chain there, and
+   * put everything after it back. */
+  fat_lock(v);
+  cluster = *first;
+  for (uint32_t n = 1; n < want; n++) {
+    uint32_t next;
+
+    if ((e = fat_next_cluster(v, cluster, &next)) != NULL) {
+      fat_unlock(v);
+      return e;
+    }
+    if (fat_is_end(v, next) || next < FAT_FIRST_CLUSTER) {
+      fat_unlock(v);
+      return NULL;                        /* already this short */
+    }
+    cluster = next;
+  }
+  cut = cluster;
+  if ((e = fat_next_cluster(v, cut, &rest)) != NULL) {
+    fat_unlock(v);
+    return e;
+  }
+  if (!fat_is_end(v, rest) && rest >= FAT_FIRST_CLUSTER)
+    e = fat_set_next(v, cut, end_marker(v));
+  else
+    rest = 0;
+  fat_unlock(v);
+  if (e != NULL)
+    return e;
+  if (rest >= FAT_FIRST_CLUSTER && (e = fat_free_chain(v, rest)) != NULL)
+    return e;
+
+  /* The tail of the last cluster it keeps is cleared, so that growing
+   * the file again reads zeros there and not what used to be in it. */
+  {
+    uint64_t start = size;
+    uint64_t end = (uint64_t)want * v->bytes_per_cluster;
+    uint8_t  zeros[SECTOR_MAX];
+
+    memset(zeros, 0, sizeof zeros);
+    while (start < end) {
+      uint64_t piece = end - start;
+
+      if (piece > sizeof zeros)
+        piece = sizeof zeros;
+      if ((e = fat_write_chain(v, first, start, zeros, piece)) != NULL)
+        return e;
+      start += piece;
+    }
+  }
+  return NULL;
+}
