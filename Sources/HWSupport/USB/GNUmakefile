@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 CLIB     := ../../Lib/CLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := usb transfer device hub poll keyboard keymap mouse
+SOURCES  := usb transfer device hub poll keyboard keymap mouse storage
 OBJECTS  := $(OBJ)/USBHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc

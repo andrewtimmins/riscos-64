@@ -1,0 +1,413 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The SD host controller, and the card on it (h.sdhci, h.sdcard).
+ *
+ * Reads and writes go through the controller's data register a word at a
+ * time, not by DMA.  The controller can do DMA and one day should, but
+ * the card is read while the machine is starting, before there is
+ * anywhere sensible to put a descriptor table, and a driver that works
+ * is worth more than a fast one that does not exist.  The register path
+ * is also what every SD controller supports, so it is the one to get
+ * right first.
+ *
+ * Nothing here waits on an interrupt.  A command is set going and the
+ * INTERRUPT register is watched until it says what became of it, as the
+ * USB driver does, and for the same reasons: the module starts while the
+ * machine is booting, and the work is short.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "sdcard.h"
+#include "sdhci.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+/* How long a command or a transfer may take.  A bounded spin: a
+ * controller that never answers must be reported, not waited on. */
+#define TRIES 1000000u
+
+/* A card may take a second to power up after ACMD41 is first sent. */
+#define POWER_UP_TRIES 200u
+
+static volatile uint8_t *regs;
+static uint32_t          base_clock;
+static sdcard_t          card;
+
+static uint32_t read32(unsigned at)
+{
+  return *(const volatile uint32_t *)(regs + at);
+}
+
+static void write32(unsigned at, uint32_t value)
+{
+  *(volatile uint32_t *)(regs + at) = value;
+}
+
+static _kernel_oserror timed_out = { 0x4F0, "SD: the card controller did not answer" };
+static _kernel_oserror no_card   = { 0x4F1, "SD: there is no card in the slot" };
+static _kernel_oserror failed    = { 0x4F2, "SD: the card refused a command" };
+static _kernel_oserror bad_read  = { 0x4F3, "SD: a read from the card failed" };
+static _kernel_oserror bad_write = { 0x4F4, "SD: a write to the card failed" };
+
+/* Roughly this many centiseconds, for the waits the card needs. */
+static void wait_centiseconds(unsigned cs)
+{
+  long start = 0, now = 0;
+
+  if (_swix(OS_ReadMonotonicTime, _OUT(0), &start) != NULL)
+    return;
+  do {
+    if (_swix(OS_ReadMonotonicTime, _OUT(0), &now) != NULL)
+      return;
+  } while ((unsigned long)(now - start) < cs);
+}
+
+static bool wait_for(unsigned at, uint32_t bits, bool set)
+{
+  for (unsigned i = 0; i < TRIES; i++)
+    if (((read32(at) & bits) != 0) == set)
+      return true;
+  return false;
+}
+
+/* --- commands ------------------------------------------------------------- */
+
+/* One command, with its argument, and the response it asks for.  Returns
+ * NULL, or an error if the controller or the card said no. */
+static _kernel_oserror *command(unsigned index, uint32_t argument, uint32_t flags,
+                                uint32_t *response)
+{
+  uint32_t state;
+
+  /* The controller must be idle: a command on top of another is a
+   * mistake the hardware cannot report usefully. */
+  if (!wait_for(SDHCI_STATUS, STATUS_CMD_INHIBIT, false))
+    return &timed_out;
+  if ((flags & CMDTM_ISDATA) != 0 &&
+      !wait_for(SDHCI_STATUS, STATUS_DAT_INHIBIT, false))
+    return &timed_out;
+
+  write32(SDHCI_INTERRUPT, INT_ALL);      /* clear what went before */
+  write32(SDHCI_ARG1, argument);
+  write32(SDHCI_CMDTM, CMDTM_INDEX(index) | flags);
+
+  for (unsigned i = 0; i < TRIES; i++) {
+    state = read32(SDHCI_INTERRUPT);
+    if ((state & (INT_CMD_DONE | INT_ERR)) != 0)
+      break;
+  }
+  if ((state & INT_CMD_DONE) == 0) {
+    write32(SDHCI_INTERRUPT, INT_ALL);
+    return (state & INT_CTO_ERR) != 0 ? &no_card : &timed_out;
+  }
+  if ((state & INT_ERROR_MASK) != 0) {
+    write32(SDHCI_INTERRUPT, INT_ALL);
+    return &failed;
+  }
+  write32(SDHCI_INTERRUPT, INT_CMD_DONE);
+
+  if (response != NULL) {
+    response[0] = read32(SDHCI_RESP0);
+    if ((flags & CMDTM_RSPNS_136) == CMDTM_RSPNS_136) {
+      response[1] = read32(SDHCI_RESP1);
+      response[2] = read32(SDHCI_RESP2);
+      response[3] = read32(SDHCI_RESP3);
+    }
+  }
+  return NULL;
+}
+
+/* An application command: CMD55 first, with the card's address, then the
+ * command itself. */
+static _kernel_oserror *app_command(unsigned index, uint32_t argument, uint32_t flags,
+                                    uint32_t *response)
+{
+  _kernel_oserror *e = command(CMD_APP, card.address,
+                               CMDTM_RSPNS_48 | CMDTM_CRCCHK_EN | CMDTM_IXCHK_EN, NULL);
+
+  if (e != NULL)
+    return e;
+  return command(index, argument, flags, response);
+}
+
+/* --- the clock ------------------------------------------------------------ */
+
+/* The divisor that gets closest to wanted without going over it.  The
+ * controller divides its base clock by twice this. */
+static _kernel_oserror *set_clock(uint32_t wanted)
+{
+  uint32_t divisor = 1, control;
+
+  if (base_clock == 0)
+    base_clock = 100000000u;              /* what a Pi's is, if nobody said */
+  while (base_clock / (divisor * 2) > wanted && divisor < 0x3FFu)
+    divisor++;
+  if (base_clock / (divisor * 2) > wanted)
+    divisor = 0x3FF;
+
+  control = read32(SDHCI_CONTROL1);
+  control &= ~(CONTROL1_CLK_EN | CONTROL1_CLK_FREQ8(0xFF) | CONTROL1_CLK_FREQ_MS2(0x300));
+  write32(SDHCI_CONTROL1, control);
+  wait_centiseconds(1);
+
+  control |= CONTROL1_CLK_FREQ8(divisor) | CONTROL1_CLK_FREQ_MS2(divisor) |
+             CONTROL1_CLK_INTLEN | CONTROL1_DATA_TOUNIT(14);
+  write32(SDHCI_CONTROL1, control);
+  if (!wait_for(SDHCI_CONTROL1, CONTROL1_CLK_STABLE, true))
+    return &timed_out;
+  write32(SDHCI_CONTROL1, read32(SDHCI_CONTROL1) | CONTROL1_CLK_EN);
+  wait_centiseconds(1);
+  return NULL;
+}
+
+/* --- bringing a card up --------------------------------------------------- */
+
+/* How many sectors the card has, out of its CSD.
+ *
+ * The bit numbering needs care.  A 136-bit response is not given to the
+ * driver whole: the controller takes the CRC off and stores bits 127 to
+ * 8 of the card's answer, so RESP0 holds CSD bits 39 to 8, RESP1 bits 71
+ * to 40, RESP2 bits 103 to 72, and RESP3 bits 127 to 104 in its low 24.
+ * Everything below counts from that, not from the card's own numbering,
+ * which is what made a 64 MB card read as 30 GB the first time.
+ *
+ * Two layouts.  Version 2, which every card above 2 GB uses, says its
+ * size in units of 512 KB and nothing else matters.  Version 1 says it
+ * with a size, a multiplier and a block length, all of which have to be
+ * put together.
+ */
+static uint64_t sectors_from_csd(const uint32_t *csd)
+{
+  unsigned version = (csd[3] >> 22) & 3u;      /* CSD bits 127 and 126 */
+
+  if (version == 1) {
+    /* C_SIZE, CSD bits 69 to 48, all inside RESP1. */
+    uint32_t size = (csd[1] >> 8) & 0x3FFFFFu;
+    return ((uint64_t)size + 1) * 1024;        /* (C_SIZE + 1) * 512 KB */
+  }
+  {
+    /* C_SIZE is CSD bits 73 to 62, which straddles RESP2 and RESP1;
+     * C_SIZE_MULT is 49 to 47 and READ_BL_LEN is 83 to 80. */
+    uint32_t size = ((csd[2] & 3u) << 10) | (csd[1] >> 22);
+    uint32_t mult = (csd[1] >> 7) & 7u;
+    uint32_t len = (csd[2] >> 8) & 0xFu;
+    uint64_t bytes = ((uint64_t)size + 1) * ((uint64_t)1 << (mult + 2)) *
+                     ((uint64_t)1 << len);
+    return bytes / 512;
+  }
+}
+
+static _kernel_oserror *reset_controller(void)
+{
+  write32(SDHCI_CONTROL0, 0);
+  write32(SDHCI_CONTROL1, read32(SDHCI_CONTROL1) | CONTROL1_SRST_HC);
+  if (!wait_for(SDHCI_CONTROL1, CONTROL1_SRST_HC | CONTROL1_SRST_CMD | CONTROL1_SRST_DATA,
+                false))
+    return &timed_out;
+
+  /* Everything reported in INTERRUPT, nothing on the interrupt line:
+   * this driver watches the register rather than taking interrupts. */
+  write32(SDHCI_IRPT_EN, 0);
+  write32(SDHCI_INTERRUPT, INT_ALL);
+  write32(SDHCI_IRPT_MASK, INT_ALL);
+  return set_clock(400000);               /* cards are identified slowly */
+}
+
+static _kernel_oserror *identify(void)
+{
+  _kernel_oserror *e;
+  uint32_t         response[4] = { 0, 0, 0, 0 };
+
+  memset(&card, 0, sizeof card);
+
+  /* Every card on the bus back to idle. */
+  e = command(CMD_GO_IDLE, 0, CMDTM_RSPNS_NONE, NULL);
+  if (e != NULL)
+    return e;
+
+  /* Which voltages it takes.  A card that answers with the pattern it
+   * was given knows version 2 of the specification, and so may be an
+   * SDHC or SDXC card; one that says nothing is older. */
+  e = command(CMD_SEND_IF_COND, IF_COND_VOLTAGE | IF_COND_PATTERN,
+              CMDTM_RSPNS_48 | CMDTM_CRCCHK_EN | CMDTM_IXCHK_EN, response);
+  card.version2 = e == NULL && (response[0] & 0xFF) == IF_COND_PATTERN;
+
+  /* Power up.  It answers with its busy bit clear until it is ready, so
+   * this is asked over and over for up to a second. */
+  {
+    unsigned tries;
+    for (tries = 0; tries < POWER_UP_TRIES; tries++) {
+      e = app_command(ACMD_SEND_OP_COND,
+                      OP_COND_VOLTAGE | (card.version2 ? OP_COND_HCS : 0),
+                      CMDTM_RSPNS_48, response);
+      if (e != NULL)
+        return e;
+      if ((response[0] & OP_COND_BUSY) != 0)
+        break;
+      wait_centiseconds(1);
+    }
+    if (tries == POWER_UP_TRIES)
+      return &no_card;
+    /* Bit 30 comes back set on a card that is addressed in blocks. */
+    card.high_capacity = (response[0] & OP_COND_HCS) != 0;
+  }
+
+  e = command(CMD_ALL_SEND_CID, 0, CMDTM_RSPNS_136 | CMDTM_CRCCHK_EN, card.cid);
+  if (e != NULL)
+    return e;
+
+  e = command(CMD_SEND_REL_ADDR, 0, CMDTM_RSPNS_48 | CMDTM_CRCCHK_EN | CMDTM_IXCHK_EN,
+              response);
+  if (e != NULL)
+    return e;
+  card.address = response[0] & 0xFFFF0000u;
+
+  e = command(CMD_SEND_CSD, card.address, CMDTM_RSPNS_136 | CMDTM_CRCCHK_EN, card.csd);
+  if (e != NULL)
+    return e;
+  card.sectors = sectors_from_csd(card.csd);
+
+  e = command(CMD_SELECT, card.address,
+              CMDTM_RSPNS_48BUSY | CMDTM_CRCCHK_EN | CMDTM_IXCHK_EN, NULL);
+  if (e != NULL)
+    return e;
+
+  /* A card that is addressed in bytes is told to use 512 of them, so
+   * that a sector means the same thing whatever the card. */
+  if (!card.high_capacity) {
+    e = command(CMD_SET_BLOCKLEN, 512, CMDTM_RSPNS_48 | CMDTM_CRCCHK_EN | CMDTM_IXCHK_EN,
+                NULL);
+    if (e != NULL)
+      return e;
+  }
+
+  /* Four data lines rather than one, and a clock a card can keep up
+   * with.  Both are asked for after the card is selected, which is the
+   * only time it will listen to them. */
+  e = app_command(ACMD_SET_BUS_WIDTH, 2, CMDTM_RSPNS_48 | CMDTM_CRCCHK_EN, NULL);
+  if (e == NULL)
+    write32(SDHCI_CONTROL0, read32(SDHCI_CONTROL0) | CONTROL0_HCTL_DWIDTH);
+  (void)set_clock(25000000);
+
+  card.present = true;
+  return NULL;
+}
+
+/* --- reading and writing -------------------------------------------------- */
+
+/* Where a sector is, as the card counts: a block number on a card that
+ * is addressed in blocks, a byte offset on an older one. */
+static uint32_t address_of(uint64_t sector)
+{
+  return card.high_capacity ? (uint32_t)sector : (uint32_t)(sector * 512);
+}
+
+static _kernel_oserror *transfer(uint64_t sector, uint32_t count, void *buffer, bool write)
+{
+  uint32_t *words = buffer;
+  uint32_t  flags;
+  _kernel_oserror *e;
+
+  if (!card.present)
+    return &no_card;
+  if (count == 0)
+    return NULL;
+
+  write32(SDHCI_BLKSIZECNT, (count << 16) | 512u);
+  flags = CMDTM_ISDATA | CMDTM_RSPNS_48 | CMDTM_CRCCHK_EN | CMDTM_IXCHK_EN |
+          CMDTM_BLKCNT_EN;
+  if (!write)
+    flags |= CMDTM_DAT_DIR_READ;
+  if (count > 1)
+    flags |= CMDTM_MULTI_BLOCK | CMDTM_AUTO_CMD12;
+
+  e = command(write ? (count > 1 ? CMD_WRITE_MULTIPLE : CMD_WRITE_SINGLE)
+                    : (count > 1 ? CMD_READ_MULTIPLE : CMD_READ_SINGLE),
+              address_of(sector), flags, NULL);
+  if (e != NULL)
+    return e;
+
+  /* A block at a time, a word at a time, watching for the controller to
+   * say there is room or something to take. */
+  for (uint32_t block = 0; block < count; block++) {
+    uint32_t want = write ? INT_WRITE_RDY : INT_READ_RDY;
+    uint32_t state = 0;
+
+    for (unsigned i = 0; i < TRIES; i++) {
+      state = read32(SDHCI_INTERRUPT);
+      if ((state & (want | INT_ERR)) != 0)
+        break;
+    }
+    if ((state & want) == 0)
+      return write ? &bad_write : &bad_read;
+    if ((state & INT_ERROR_MASK) != 0) {
+      write32(SDHCI_INTERRUPT, INT_ALL);
+      return write ? &bad_write : &bad_read;
+    }
+    write32(SDHCI_INTERRUPT, want);
+
+    for (unsigned i = 0; i < 512 / 4; i++) {
+      if (write)
+        write32(SDHCI_DATA, *words++);
+      else
+        *words++ = read32(SDHCI_DATA);
+    }
+  }
+
+  /* The transfer as a whole, which for several blocks includes the stop
+   * the controller sent itself. */
+  for (unsigned i = 0; i < TRIES; i++) {
+    uint32_t state = read32(SDHCI_INTERRUPT);
+    if ((state & (INT_DATA_DONE | INT_ERR)) != 0) {
+      write32(SDHCI_INTERRUPT, INT_ALL);
+      return (state & INT_DATA_DONE) != 0 ? NULL : (write ? &bad_write : &bad_read);
+    }
+  }
+  return write ? &bad_write : &bad_read;
+}
+
+/* --- what the rest of the module uses ------------------------------------- */
+
+_kernel_oserror *sdhci_start(uint64_t at, uint32_t clock)
+{
+  regs = (volatile uint8_t *)(uintptr_t)at;
+  base_clock = clock;
+  {
+    _kernel_oserror *e = reset_controller();
+    return e != NULL ? e : identify();
+  }
+}
+
+const sdcard_t *sdhci_card(void)
+{
+  return &card;
+}
+
+_kernel_oserror *sdhci_read(uint64_t sector, uint32_t count, void *to)
+{
+  return transfer(sector, count, to, false);
+}
+
+_kernel_oserror *sdhci_write(uint64_t sector, uint32_t count, const void *from)
+{
+  return transfer(sector, count, (void *)from, true);
+}

@@ -1,0 +1,544 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The block layer (h.block), and the partition tables it understands.
+ *
+ * Two of them, which is all any machine this will run on uses:
+ *
+ *   MBR, the IBM PC's: four entries of sixteen bytes at offset &1BE of
+ *   the first sector, each a type, a first sector and a length, ended by
+ *   the signature &55 &AA.  A type of &05 or &0F is an extended
+ *   partition, a linked list of further entries in sectors of its own.
+ *
+ *   GPT, which replaced it: a header in sector 1 saying where the entry
+ *   array is and how big its entries are, with a protective MBR in
+ *   sector 0 so that a machine which knows only MBR sees one partition
+ *   of an unknown type rather than an empty disc.
+ *
+ * The Raspberry Pi's own cards are MBR with a FAT32 boot partition, so
+ * MBR is the one that matters first; GPT is here because a card bigger
+ * than two terabytes cannot be described by MBR at all, and because
+ * reading a table is far less work than explaining to someone why their
+ * disc is invisible.
+ *
+ * Nothing here trusts the table.  A partition whose start or length runs
+ * off the end of the device, or wraps, is ignored rather than added: a
+ * table is data from a disc somebody else formatted, and the whole point
+ * of bounding reads here is that a wrong table cannot turn into a read
+ * of someone else's sectors.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "block.h"
+#include "area.h"
+#include "kmessages.h"
+#include "log.h"
+#include "mutex.h"
+#include "stdio.h"
+#include "string.h"
+#include "vfsfile.h"
+
+/* How many partitions are taken from one device.  MBR's four primaries
+ * and a long extended chain, or GPT's usual 128; past this a disc is
+ * being used in a way this OS has no answer for. */
+#define PARTITIONS_MAX 64u
+
+/* An extended partition chain that points back at itself would go round
+ * for ever; this is how far it is followed. */
+#define EXTENDED_MAX 64u
+
+struct block_device {
+  const block_driver_t *driver;      /* the whole device's, shared by its parts */
+  block_device_t       *whole;       /* itself, or the device it is a part of */
+  char                  name[16];    /* "SD0", "SD0/1" */
+  uint64_t              start;       /* its first sector on the whole device */
+  uint64_t              sectors;
+  uint32_t              sector_size;
+  uint32_t              flags;
+  uint32_t              partition;   /* 0 for the whole device */
+  uint32_t              type;        /* as the partition table gives it */
+  unsigned              uses;        /* mounts and holders */
+  block_device_t       *next;
+};
+
+static block_device_t *all;
+static mutex_t         lock = MUTEX_INIT;
+
+/* --- errors --------------------------------------------------------------- */
+
+static const os_error_t *block_error(unsigned number, const char *text)
+{
+  return kernel_error(number, text);
+}
+
+#define ErrorNumber_BadBlockDriver 0x449
+#define ErrorNumber_BlockInUse     0x44A
+#define ErrorNumber_BadBlockRange  0x44B
+#define ErrorNumber_BlockReadOnly  0x44C
+#define ErrorNumber_TooManyBlocks  0x44D
+
+/* --- the list ------------------------------------------------------------- */
+
+/* The lowest number not in use for this kind of device, so that the
+ * first SD card is SD0 whatever else has been added before it, and the
+ * first USB disc is USB0.  Numbering them all from one counter would
+ * make the first USB disc USB1 on a machine that happened to have a card
+ * in it, which is no use to anyone reading the name.
+ *
+ * The lowest free number rather than the next one, so that taking a
+ * stick out and putting it back gives the same name again, as long as
+ * nothing else took it meanwhile.  With the list locked. */
+static unsigned free_number(const char *kind)
+{
+  for (unsigned n = 0; n < 100; n++) {
+    char name[16];
+    bool taken = false;
+
+    snprintf(name, sizeof name, "%s%u", kind, n);
+    for (const block_device_t *d = all; d != NULL; d = d->next)
+      if (d->partition == 0 && strcmp(d->name, name) == 0)
+        taken = true;
+    if (!taken)
+      return n;
+  }
+  return 100;
+}
+
+static block_device_t *make(const block_driver_t *driver, block_device_t *whole,
+                            const char *name, uint64_t start, uint64_t sectors,
+                            uint32_t partition, uint32_t type)
+{
+  block_device_t *d = NULL;
+
+  if (area_claim(&area_system_heap, sizeof *d, 0, 0, (void **)&d) != NULL || d == NULL)
+    return NULL;
+  memset(d, 0, sizeof *d);
+  d->driver = driver;
+  d->whole = whole != NULL ? whole : d;
+  strncpy(d->name, name, sizeof d->name - 1);
+  d->start = start;
+  d->sectors = sectors;
+  d->sector_size = driver->sector_size;
+  d->flags = driver->flags;
+  d->partition = partition;
+  d->type = type;
+  d->next = all;
+  all = d;
+  return d;
+}
+
+/* --- reading, with the bounds kept here ----------------------------------- */
+
+/* The whole run must be inside this device.  A count of 0 is nothing and
+ * is allowed, so that a caller need not special-case it. */
+static const os_error_t *within(const block_device_t *d, uint64_t sector, uint32_t count)
+{
+  if (count == 0)
+    return NULL;
+  if (sector > d->sectors || count > d->sectors - sector)
+    return block_error(ErrorNumber_BadBlockRange,
+                       "BlockRange:That is outside the device or partition");
+  return NULL;
+}
+
+const os_error_t *block_read(block_device_t *d, uint64_t sector, uint32_t count, void *to)
+{
+  const os_error_t *e;
+
+  if (d == NULL || d->driver == NULL || d->driver->read == NULL)
+    return block_error(ErrorNumber_BadBlockDriver, "BlockDriver:Not a block device");
+  if ((e = within(d, sector, count)) != NULL)
+    return e;
+  if (count == 0)
+    return NULL;
+  return d->driver->read(d->driver->handle, d->start + sector, count, to);
+}
+
+const os_error_t *block_write(block_device_t *d, uint64_t sector, uint32_t count,
+                              const void *from)
+{
+  const os_error_t *e;
+
+  if (d == NULL || d->driver == NULL)
+    return block_error(ErrorNumber_BadBlockDriver, "BlockDriver:Not a block device");
+  if (d->driver->write == NULL || (d->flags & BLOCK_READ_ONLY) != 0)
+    return block_error(ErrorNumber_BlockReadOnly, "BlockReadOnly:That device is read only");
+  if ((e = within(d, sector, count)) != NULL)
+    return e;
+  if (count == 0)
+    return NULL;
+  return d->driver->write(d->driver->handle, d->start + sector, count, from);
+}
+
+/* --- partition tables ----------------------------------------------------- */
+
+static uint32_t le32(const uint8_t *p)
+{
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint64_t le64(const uint8_t *p)
+{
+  return (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32;
+}
+
+/* Is this partition's extent really on the device? */
+static bool sensible(const block_device_t *whole, uint64_t start, uint64_t sectors)
+{
+  return sectors != 0 && start < whole->sectors && sectors <= whole->sectors - start;
+}
+
+static void add_partition(block_device_t *whole, unsigned *n, uint64_t start,
+                          uint64_t sectors, uint32_t type)
+{
+  char name[16];
+
+  if (*n >= PARTITIONS_MAX || !sensible(whole, start, sectors))
+    return;
+  (*n)++;
+  snprintf(name, sizeof name, "%s/%u", whole->name, *n);
+  (void)make(whole->driver, whole, name, start, sectors, *n, type);
+}
+
+/* MBR's four entries, and the extended chain if one of them says so. */
+static void scan_mbr(block_device_t *whole, const uint8_t *sector0, unsigned *n)
+{
+  uint64_t extended = 0;
+  uint32_t extended_type = 0;
+
+  for (unsigned i = 0; i < 4; i++) {
+    const uint8_t *e = sector0 + 0x1BE + i * 16;
+    uint32_t       type = e[4];
+    uint64_t       start = le32(e + 8), sectors = le32(e + 12);
+
+    if (type == 0)
+      continue;
+    if (type == 0x05 || type == 0x0F || type == 0x85) {
+      extended = start;                   /* the chain, looked at after these */
+      extended_type = type;
+      continue;
+    }
+    add_partition(whole, n, start, sectors, type);
+  }
+
+  /* The extended chain: each of its sectors has one partition and,
+   * perhaps, a pointer to the next, both relative to the chain's start.
+   * A chain that loops is stopped by the count, not by trust. */
+  if (extended != 0) {
+    uint64_t here = extended;
+    uint8_t  sector[512];
+
+    for (unsigned step = 0; step < EXTENDED_MAX && here != 0; step++) {
+      const uint8_t *e;
+      uint64_t       next;
+
+      if (whole->sector_size > sizeof sector)
+        return;
+      if (block_read(whole, here, 1, sector) != NULL)
+        return;
+      if (sector[510] != 0x55 || sector[511] != 0xAA)
+        return;
+      e = sector + 0x1BE;
+      if (e[4] != 0)
+        add_partition(whole, n, here + le32(e + 8), le32(e + 12), e[4]);
+      next = le32(e + 16 + 8);
+      here = next != 0 ? extended + next : 0;
+    }
+    (void)extended_type;
+  }
+}
+
+/* GPT: the header in sector 1 says where the entries are.  A partition
+ * with an all-zero type is an empty slot. */
+static bool scan_gpt(block_device_t *whole, unsigned *n)
+{
+  uint8_t  header[512];
+  uint64_t entries_at;
+  uint32_t count, size;
+
+  if (whole->sector_size > sizeof header)
+    return false;
+  if (block_read(whole, 1, 1, header) != NULL)
+    return false;
+  if (memcmp(header, "EFI PART", 8) != 0)
+    return false;
+
+  entries_at = le64(header + 72);
+  count = le32(header + 80);
+  size = le32(header + 84);
+  if (size < 128 || size > whole->sector_size || count == 0 || count > 1024)
+    return false;
+
+  {
+    unsigned per_sector = whole->sector_size / size;
+    uint8_t  sector[512];
+
+    if (per_sector == 0 || whole->sector_size > sizeof sector)
+      return false;
+    for (uint32_t i = 0; i < count && *n < PARTITIONS_MAX; i++) {
+      const uint8_t *e;
+      uint64_t       first, last;
+
+      if (i % per_sector == 0 &&
+          block_read(whole, entries_at + i / per_sector, 1, sector) != NULL)
+        return true;
+      e = sector + (i % per_sector) * size;
+      /* An all-zero type guid is an unused entry. */
+      {
+        bool used = false;
+        for (unsigned b = 0; b < 16; b++)
+          if (e[b] != 0)
+            used = true;
+        if (!used)
+          continue;
+      }
+      first = le64(e + 32);
+      last = le64(e + 40);
+      if (last < first)
+        continue;
+      add_partition(whole, n, first, last - first + 1, le32(e));
+    }
+  }
+  return true;
+}
+
+const os_error_t *block_scan(block_device_t *whole)
+{
+  uint8_t  sector0[512];
+  unsigned n = 0;
+
+  if (whole == NULL || whole != whole->whole)
+    return NULL;
+  if (whole->sector_size > sizeof sector0 || whole->sectors == 0)
+    return NULL;
+  if (block_read(whole, 0, 1, sector0) != NULL)
+    return NULL;                          /* an unreadable disc has no partitions */
+
+  /* GPT first: a disc with GPT also has an MBR, to stop an older machine
+   * thinking it is empty, and taking that one at face value would give a
+   * single partition covering the disc and hide the real ones. */
+  if (scan_gpt(whole, &n)) {
+    klog("block: %s has a GPT with %u partition%s", whole->name, n, n == 1 ? "" : "s");
+    return NULL;
+  }
+  if (sector0[510] == 0x55 && sector0[511] == 0xAA) {
+    scan_mbr(whole, sector0, &n);
+    klog("block: %s has an MBR with %u partition%s", whole->name, n, n == 1 ? "" : "s");
+    return NULL;
+  }
+  klog("block: %s has no partition table; it is one volume", whole->name);
+  return NULL;
+}
+
+/* --- adding and removing -------------------------------------------------- */
+
+const os_error_t *block_add(const block_driver_t *driver, block_device_t **out)
+{
+  block_device_t *d;
+  char            name[16];
+
+  if (out != NULL)
+    *out = NULL;
+  if (driver == NULL || driver->version != BLOCK_DRIVER_VERSION || driver->read == NULL ||
+      driver->name == NULL || driver->sector_size == 0 ||
+      (driver->sector_size & (driver->sector_size - 1)) != 0)
+    return block_error(ErrorNumber_BadBlockDriver,
+                       "BlockDriver:Not a block driver this kernel knows");
+
+  mutex_lock(&lock);
+  {
+    unsigned n = free_number(driver->name);
+
+    if (n >= 100) {
+      mutex_unlock(&lock);
+      return block_error(ErrorNumber_TooManyBlocks,
+                         "TooManyBlocks:Too many block devices of that kind");
+    }
+    snprintf(name, sizeof name, "%s%u", driver->name, n);
+  }
+  d = make(driver, NULL, name, 0, driver->sectors, 0, 0);
+  if (d == NULL) {
+    mutex_unlock(&lock);
+    return block_error(0x448, "NoMemory:Not enough memory for the filing system");
+  }
+  mutex_unlock(&lock);
+
+  klog("block: %s: %llu sectors of %u bytes, %llu MB%s", d->name,
+       (unsigned long long)d->sectors, (unsigned)d->sector_size,
+       (unsigned long long)((d->sectors * d->sector_size) / (1024 * 1024)),
+       (d->flags & BLOCK_READ_ONLY) != 0 ? ", read only" : "");
+
+  /* The partitions are found outside the lock: reading a sector may
+   * wait, and nothing else should be held up while it does. */
+  (void)block_scan(d);
+  if (out != NULL)
+    *out = d;
+  return NULL;
+}
+
+const os_error_t *block_remove(block_device_t *whole)
+{
+  block_device_t **at;
+
+  if (whole == NULL)
+    return NULL;
+  mutex_lock(&lock);
+  for (block_device_t *d = all; d != NULL; d = d->next)
+    if (d->whole == whole && d->uses != 0) {
+      mutex_unlock(&lock);
+      return block_error(ErrorNumber_BlockInUse,
+                         "BlockInUse:That device is in use");
+    }
+  at = &all;
+  while (*at != NULL) {
+    if ((*at)->whole == whole) {
+      block_device_t *gone = *at;
+      *at = gone->next;
+      (void)area_free(&area_system_heap, gone);
+    } else {
+      at = &(*at)->next;
+    }
+  }
+  mutex_unlock(&lock);
+  return NULL;
+}
+
+block_device_t *block_find(const char *name)
+{
+  block_device_t *d;
+
+  if (name == NULL)
+    return NULL;
+  mutex_lock(&lock);
+  for (d = all; d != NULL; d = d->next)
+    if (strcmp(d->name, name) == 0)
+      break;
+  mutex_unlock(&lock);
+  return d;
+}
+
+block_device_t *block_next(block_device_t *from)
+{
+  block_device_t *d;
+
+  mutex_lock(&lock);
+  d = from == NULL ? all : from->next;
+  mutex_unlock(&lock);
+  return d;
+}
+
+void block_info(const block_device_t *d, block_info_t *info)
+{
+  memset(info, 0, sizeof *info);
+  if (d == NULL)
+    return;
+  strncpy(info->name, d->name, sizeof info->name - 1);
+  strncpy(info->kind, d->driver->name, sizeof info->kind - 1);
+  info->sectors = d->sectors;
+  info->sector_size = d->sector_size;
+  info->flags = d->flags;
+  info->start = d->start;
+  info->partition = d->partition;
+  info->type = d->type;
+}
+
+uint32_t block_sector_size(const block_device_t *d)
+{
+  return d == NULL ? 0 : d->sector_size;
+}
+
+void block_report(void)
+{
+  unsigned n = 0;
+
+  mutex_lock(&lock);
+  for (const block_device_t *d = all; d != NULL; d = d->next)
+    n++;
+  mutex_unlock(&lock);
+  if (n == 0)
+    klog("block: no block devices; nothing has a disc driver yet");
+}
+
+/* --- a file as a device --------------------------------------------------- */
+
+/* A loop device: a file the block layer treats as a disc.  What it is
+ * for is images: every ADFS and FAT disc anyone has kept for thirty
+ * years is a file, and this makes all of them mountable with no hardware
+ * at all, which is also how those filing systems get tested.
+ *
+ * The file is held open for as long as the device exists, so that the
+ * thing underneath it cannot be removed while a disc is mounted on it.
+ */
+typedef struct {
+  vfs_file_t    *file;
+  block_driver_t driver;
+} loop_t;
+
+static const void *loop_read(void *handle, uint64_t sector, uint32_t count, void *to)
+{
+  loop_t  *l = handle;
+  uint64_t done = 0;
+
+  return vfs_read_kernel(l->file, sector * 512, to, (uint64_t)count * 512, &done);
+}
+
+static const void *loop_write(void *handle, uint64_t sector, uint32_t count,
+                              const void *from)
+{
+  loop_t *l = handle;
+
+  return vfs_write_kernel(l->file, sector * 512, from, (uint64_t)count * 512);
+}
+
+const os_error_t *block_add_loop(vfs_file_t *f, block_device_t **out)
+{
+  loop_t           *l = NULL;
+  uint64_t          size = 0;
+  const os_error_t *e;
+
+  if (out != NULL)
+    *out = NULL;
+  if (f == NULL)
+    return block_error(ErrorNumber_BadBlockDriver, "BlockDriver:Not a file");
+  if ((e = vfs_extent(f, &size)) != NULL)
+    return e;
+  if (size < 512)
+    return block_error(ErrorNumber_BadBlockRange,
+                       "BlockRange:That file is too small to be a disc");
+
+  if (area_claim(&area_system_heap, sizeof *l, 0, 0, (void **)&l) != NULL || l == NULL)
+    return block_error(0x448, "NoMemory:Not enough memory for the filing system");
+  memset(l, 0, sizeof *l);
+  l->file = f;
+  l->driver.version = BLOCK_DRIVER_VERSION;
+  l->driver.flags = 0;
+  l->driver.name = "Loop";
+  l->driver.handle = l;
+  l->driver.sectors = size / 512;
+  l->driver.sector_size = 512;
+  l->driver.read = loop_read;
+  l->driver.write = loop_write;
+
+  /* The driver table is the loop's own and lives as long as it does,
+   * which is what block_add asks of a caller. */
+  e = block_add(&l->driver, out);
+  if (e != NULL)
+    (void)area_free(&area_system_heap, l);
+  return e;
+}
