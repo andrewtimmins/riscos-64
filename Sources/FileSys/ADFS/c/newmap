@@ -1,0 +1,464 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Taking and giving back space on a new-map disc (h.adfs).
+ *
+ * A zone's bits are a run of fragments, each one its id in idlen bits,
+ * then zeros, then a single 1 bit to end it.  The free ones are chained
+ * through the same id field: the link in the zone's header is the offset
+ * in bits to the first free fragment, each free fragment's id field is
+ * the offset to the next, and a 0 ends the chain.  The chain only ever
+ * goes forwards.
+ *
+ * Three things have to stay true of every zone that is written, and a
+ * disc where any of them is false is one another system will mend by
+ * guessing:
+ *
+ *   - the zone's check byte, which is over the whole sector;
+ *   - the cross-check bytes, which must still exclusive-or to &FF across
+ *     every zone;
+ *   - both copies of the map, which are written together.
+ *
+ * The order an object's fragments are joined in is not the order they
+ * sit on the disc: it starts at zone id/ids_per_zone and goes up through
+ * the zones, round to the beginning (Doc.EMaps).  So a fragment added to
+ * an object has to come after its existing ones in that order, or the
+ * file reads back shuffled.  That is why growing searches from where the
+ * object's last fragment is rather than from the start of the disc.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "adfs.h"
+#include "kernel.h"
+#include "string.h"
+
+#define SECTOR_MAX 1024u
+
+static _kernel_oserror disc_full = { ADFS_ERROR(0xC6),
+    "The disc has no more available space" };
+static _kernel_oserror bad_map = { ADFS_ERROR(0xA9),
+    "This disc's map does not make sense" };
+static _kernel_oserror no_ids = { ADFS_ERROR(0x99),
+    "This disc has no more object numbers left" };
+
+/* --- a zone in hand ------------------------------------------------------- */
+
+typedef struct {
+  const adfs_disc_t *disc;
+  uint32_t           number;
+  uint8_t            raw[SECTOR_MAX];
+  uint64_t           first;               /* the first allocation bit, within it */
+  uint64_t           last;                /* the last */
+} zone_t;
+
+static uint64_t bits_at(const uint8_t *z, uint64_t at, unsigned count)
+{
+  uint64_t value = 0;
+
+  for (unsigned i = 0; i < count; i++)
+    if ((z[(at + i) >> 3] >> ((at + i) & 7u)) & 1u)
+      value |= 1ull << i;
+  return value;
+}
+
+static void put_bits(uint8_t *z, uint64_t at, uint64_t value, unsigned count)
+{
+  for (unsigned i = 0; i < count; i++) {
+    uint64_t bit = at + i;
+
+    if ((value >> i) & 1u)
+      z[bit >> 3] |= (uint8_t)(1u << (bit & 7u));
+    else
+      z[bit >> 3] &= (uint8_t)~(1u << (bit & 7u));
+  }
+}
+
+static bool bit_set(const uint8_t *z, uint64_t at)
+{
+  return ((z[at >> 3] >> (at & 7u)) & 1u) != 0;
+}
+
+static void set_bit(uint8_t *z, uint64_t at, bool to)
+{
+  if (to)
+    z[at >> 3] |= (uint8_t)(1u << (at & 7u));
+  else
+    z[at >> 3] &= (uint8_t)~(1u << (at & 7u));
+}
+
+static _kernel_oserror *zone_get(const adfs_disc_t *d, uint32_t number, zone_t *z)
+{
+  _kernel_oserror *e;
+
+  z->disc = d;
+  z->number = number;
+  e = adfs_read_at(d, d->map_start + (uint64_t)number * d->sector_size, z->raw,
+                   d->sector_size);
+  if (e != NULL)
+    return e;
+  if (adfs_zone_check(z->raw, d->sector_size) != z->raw[0])
+    return &bad_map;
+  z->first = number == 0 ? 512u : 32u;
+  z->last = (uint64_t)d->sector_size * 8u + 32u - 1u - d->zone_spare;
+  return NULL;
+}
+
+/* A zone written back, into both copies of the map, with its check byte
+ * worked out again.  The two copies are one behind the other, the map
+ * being nzones sectors long and stored twice. */
+static _kernel_oserror *zone_put(zone_t *z)
+{
+  const adfs_disc_t *d = z->disc;
+  uint64_t           one = d->map_start + (uint64_t)z->number * d->sector_size;
+  uint64_t           two = one + (uint64_t)d->zones * d->sector_size;
+  _kernel_oserror   *e;
+
+  z->raw[0] = adfs_zone_check(z->raw, d->sector_size);
+  if ((e = adfs_write_at(d, one, z->raw, d->sector_size)) != NULL)
+    return e;
+  return adfs_write_at(d, two, z->raw, d->sector_size);
+}
+
+/* Where a bit of a zone stands for on the disc. */
+static uint64_t bit_disc(const adfs_disc_t *d, uint32_t zone, uint64_t within)
+{
+  uint64_t flat = (uint64_t)zone * d->sector_size * 8u + within;
+
+  return (flat - (uint64_t)zone * d->zone_spare - 512u) << d->log2_bpmb;
+}
+
+/* The end of the fragment that starts here: the first set bit at or
+ * after its id. */
+static bool fragment_end(const zone_t *z, uint64_t at, uint64_t *end)
+{
+  uint64_t e = at + z->disc->id_len;
+
+  while (e <= z->last && !bit_set(z->raw, e))
+    e++;
+  if (e > z->last)
+    return false;
+  *end = e;
+  return true;
+}
+
+/* --- the free chain ------------------------------------------------------- */
+
+/* Walking it: prev is where the link that led here lives, at is the
+ * fragment itself.  The header's link is at bit 8 and is the start. */
+typedef struct {
+  uint64_t prev;                          /* the link pointing at "at" */
+  uint64_t at;                            /* 0 when there is no more */
+  uint64_t end;
+} free_t;
+
+static bool free_first(const zone_t *z, free_t *f)
+{
+  uint64_t link = bits_at(z->raw, 8, z->disc->id_len);
+
+  f->prev = 8;
+  if (link == 0)
+    return false;
+  f->at = 8 + link;
+  return f->at <= z->last && fragment_end(z, f->at, &f->end);
+}
+
+static bool free_next(const zone_t *z, free_t *f)
+{
+  uint64_t link = bits_at(z->raw, f->at, z->disc->id_len);
+
+  f->prev = f->at;
+  if (link == 0)
+    return false;
+  f->at += link;
+  return f->at <= z->last && fragment_end(z, f->at, &f->end);
+}
+
+/* The link that led to a fragment made to lead somewhere else. */
+static void relink(zone_t *z, uint64_t prev, uint64_t to)
+{
+  put_bits(z->raw, prev, to == 0 ? 0 : to - prev, z->disc->id_len);
+}
+
+/* --- taking space --------------------------------------------------------- */
+
+/* Takes bits from the front of the free fragment f, giving the rest back
+ * to the chain, and writes the id over what was taken. */
+static void take(zone_t *z, const free_t *f, uint64_t bits, uint32_t id)
+{
+  const adfs_disc_t *d = z->disc;
+  uint64_t           whole = f->end - f->at + 1u;
+  uint64_t           after = bits_at(z->raw, f->at, d->id_len);
+  uint64_t           next = after == 0 ? 0 : f->at + after;
+
+  if (whole - bits >= (uint64_t)d->id_len + 1u) {
+    /* There is enough left over to be a fragment of its own: it keeps
+     * the end bit that was there, and takes over the link. */
+    uint64_t rest = f->at + bits;
+
+    put_bits(z->raw, rest, next == 0 ? 0 : next - rest, d->id_len);
+    relink(z, f->prev, rest);
+    set_bit(z->raw, f->at + bits - 1u, true);
+  } else {
+    /* Not worth splitting: the whole of it goes. */
+    bits = whole;
+    relink(z, f->prev, next);
+  }
+  put_bits(z->raw, f->at, id, d->id_len);
+  for (uint64_t b = f->at + d->id_len; b + 1u < f->at + bits; b++)
+    set_bit(z->raw, b, false);
+  set_bit(z->raw, f->at + bits - 1u, true);
+}
+
+/* Which zone an object's fragments are looked for in first. */
+static uint32_t home_zone(const adfs_disc_t *d, uint32_t id)
+{
+  uint32_t zone = d->ids_per_zone != 0 ? id / d->ids_per_zone : 0;
+
+  return zone < d->zones ? zone : 0;
+}
+
+/* An id nothing is using.  Every zone is walked, which is what it takes:
+ * an id is not written down anywhere but in the fragments that carry it.
+ */
+static _kernel_oserror *spare_id(const adfs_disc_t *d, uint32_t *id)
+{
+  uint32_t most = ADFS_ID_MAP;
+
+  for (uint32_t n = 0; n < d->zones; n++) {
+    zone_t           z;
+    uint64_t         at;
+    _kernel_oserror *e = zone_get(d, n, &z);
+
+    if (e != NULL)
+      return e;
+    at = z.first;
+    while (at + d->id_len <= z.last) {
+      uint64_t end;
+      uint32_t here = (uint32_t)bits_at(z.raw, at, d->id_len);
+
+      if (!fragment_end(&z, at, &end))
+        break;
+      if (here > most && here <= d->idlen_mask)
+        most = here;
+      at = end + 1u;
+    }
+  }
+  if (most + 1u > d->idlen_mask)
+    return &no_ids;
+  *id = most + 1u;
+  return NULL;
+}
+
+/* Space for an object, from the zone its id belongs to and onwards. */
+static _kernel_oserror *take_somewhere(adfs_disc_t *d, uint32_t id, uint64_t bytes,
+                                       uint32_t from_zone, uint64_t after_bit,
+                                       uint64_t *got_disc)
+{
+  uint64_t want = (bytes + d->bytes_per_map_bit - 1u) / d->bytes_per_map_bit;
+  uint64_t least = (uint64_t)d->id_len + 1u;
+
+  if (want < least)
+    want = least;
+  for (uint32_t n = 0; n < d->zones; n++) {
+    uint32_t         number = (from_zone + n) % d->zones;
+    zone_t           z;
+    free_t           f;
+    bool             more;
+    _kernel_oserror *e = zone_get(d, number, &z);
+
+    if (e != NULL)
+      return e;
+    for (more = free_first(&z, &f); more; more = free_next(&z, &f)) {
+      uint64_t whole = f.end - f.at + 1u;
+
+      if (whole < want)
+        continue;
+      /* When an object is being grown, a fragment that comes before the
+       * ones it already has would read back in the wrong place. */
+      if (n == 0 && number == from_zone && f.at < after_bit)
+        continue;
+      *got_disc = bit_disc(d, number, f.at);
+      take(&z, &f, want, id);
+      return zone_put(&z);
+    }
+  }
+  return &disc_full;
+}
+
+_kernel_oserror *adfs_new_alloc(adfs_disc_t *d, uint64_t bytes, uint32_t *address)
+{
+  uint32_t         id = 0;
+  uint64_t         where = 0;
+  _kernel_oserror *e = spare_id(d, &id);
+
+  if (e != NULL)
+    return e;
+  if ((e = take_somewhere(d, id, bytes, home_zone(d, id), 0, &where)) != NULL)
+    return e;
+  *address = id << 8;                     /* its own object, so no sector offset */
+  return NULL;
+}
+
+/* --- giving it back ------------------------------------------------------- */
+
+/* One fragment put back into its zone's free chain, in its place.  The
+ * chain only ever goes forwards, so where it goes is decided by where it
+ * sits, not by when it was freed. */
+static void give_back(zone_t *z, uint64_t at, uint64_t end)
+{
+  const adfs_disc_t *d = z->disc;
+  free_t             f;
+  uint64_t           prev = 8, next = 0;
+  bool               more;
+
+  for (more = free_first(z, &f); more; more = free_next(z, &f)) {
+    if (f.at > at) {
+      next = f.at;
+      break;
+    }
+    prev = f.at;
+  }
+  if (!more)
+    next = 0;
+
+  /* Merged with the one after it, and then with the one before, so that
+   * two free runs that touch never stay two. */
+  if (next != 0 && next == end + 1u) {
+    uint64_t beyond = bits_at(z->raw, next, d->id_len);
+    uint64_t after_end;
+
+    if (fragment_end(z, next, &after_end)) {
+      end = after_end;
+      next = beyond == 0 ? 0 : next + beyond;
+    }
+  }
+  put_bits(z->raw, at, next == 0 ? 0 : next - at, d->id_len);
+  for (uint64_t b = at + d->id_len; b + 1u < end + 1u; b++)
+    set_bit(z->raw, b, false);
+  set_bit(z->raw, end, true);
+  relink(z, prev, at);
+
+  if (prev != 8) {
+    uint64_t prev_end;
+
+    if (fragment_end(z, prev, &prev_end) && prev_end + 1u == at) {
+      uint64_t beyond = next;
+
+      put_bits(z->raw, prev, beyond == 0 ? 0 : beyond - prev, d->id_len);
+      for (uint64_t b = prev + d->id_len; b + 1u < end + 1u; b++)
+        set_bit(z->raw, b, false);
+      set_bit(z->raw, end, true);
+    }
+  }
+}
+
+/* Every fragment of an object put back. */
+_kernel_oserror *adfs_new_free(adfs_disc_t *d, uint32_t address, uint64_t bytes)
+{
+  uint32_t id = ADFS_ADDR_ID(address);
+
+  (void)bytes;
+  if (id <= ADFS_ID_MAP)
+    return NULL;                          /* never the map's own object */
+  for (uint32_t n = 0; n < d->zones; n++) {
+    zone_t           z;
+    uint64_t         at;
+    bool             changed = false;
+    _kernel_oserror *e = zone_get(d, n, &z);
+
+    if (e != NULL)
+      return e;
+    at = z.first;
+    while (at + d->id_len <= z.last) {
+      uint64_t end;
+      uint32_t here = (uint32_t)bits_at(z.raw, at, d->id_len);
+
+      if (!fragment_end(&z, at, &end))
+        break;
+      if (here == id) {
+        give_back(&z, at, end);
+        changed = true;
+        /* The chain has moved under us, so this zone is walked again. */
+        at = z.first;
+        continue;
+      }
+      at = end + 1u;
+    }
+    if (changed && (e = zone_put(&z)) != NULL)
+      return e;
+  }
+  return NULL;
+}
+
+/* Where an object's last fragment is, in the order its fragments are
+ * joined, so that another can be added after it. */
+static _kernel_oserror *last_fragment(const adfs_disc_t *d, uint32_t id, uint32_t *zone,
+                                      uint64_t *bit, uint64_t *bytes)
+{
+  uint32_t home = home_zone(d, id);
+
+  *zone = home;
+  *bit = 0;
+  *bytes = 0;
+  for (uint32_t n = 0; n < d->zones; n++) {
+    uint32_t         number = (home + n) % d->zones;
+    zone_t           z;
+    uint64_t         at;
+    _kernel_oserror *e = zone_get(d, number, &z);
+
+    if (e != NULL)
+      return e;
+    at = z.first;
+    while (at + d->id_len <= z.last) {
+      uint64_t end;
+
+      if (!fragment_end(&z, at, &end))
+        break;
+      if ((uint32_t)bits_at(z.raw, at, d->id_len) == id) {
+        *zone = number;
+        *bit = end + 1u;
+        *bytes += (end - at + 1u) * d->bytes_per_map_bit;
+      }
+      at = end + 1u;
+    }
+  }
+  return NULL;
+}
+
+_kernel_oserror *adfs_new_resize(adfs_disc_t *d, uint32_t *address, uint64_t was,
+                                 uint64_t want)
+{
+  uint32_t         id = ADFS_ADDR_ID(address[0]);
+  uint32_t         zone = 0;
+  uint64_t         bit = 0, have = 0, where = 0;
+  _kernel_oserror *e;
+
+  (void)was;
+  adfs_lock(d);
+  e = last_fragment(d, id, &zone, &bit, &have);
+  if (e == NULL && want > have)
+    e = take_somewhere(d, id, want - have, zone, bit, &where);
+  adfs_unlock(d);
+  /* Making it shorter gives nothing back for now: a fragment is only
+   * freed when the whole object is, which costs space and never loses
+   * any.  Taking a fragment out of the middle of an object means
+   * re-joining what is left, and that is where a mistake would shuffle
+   * a file. */
+  return e;
+}
