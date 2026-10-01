@@ -68,10 +68,14 @@ DEBUGGER := ../../Sources/Utilities/Debugger
 TERMINAL := ../../Sources/Utilities/Terminal
 VDU      := ../../Sources/Utilities/VDU
 USB      := ../../Sources/HWSupport/USB
+SDCARD   := ../../Sources/HWSupport/SDCard
+FATFS    := ../../Sources/FileSys/FATFS
+ADFS     := ../../Sources/FileSys/ADFS
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(RAMFS)/$(WORK)/RAMFS \
             $(TERMINAL)/$(WORK)/Terminal $(VDU)/$(WORK)/VDU \
             $(DEBUGGER)/$(WORK)/Debugger $(USB)/$(WORK)/USB \
+            $(SDCARD)/$(WORK)/SDCard $(FATFS)/$(WORK)/FATFS $(ADFS)/$(WORK)/ADFS \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP \
             $(KERNEL)/test/$(WORK)/TestApp
 
@@ -86,6 +90,9 @@ components:
 	@$(MAKE) -s -C $(TERMINAL)
 	@$(MAKE) -s -C $(VDU)
 	@$(MAKE) -s -C $(USB)
+	@$(MAKE) -s -C $(SDCARD)
+	@$(MAKE) -s -C $(FATFS)
+	@$(MAKE) -s -C $(ADFS)
 	@$(MAKE) -s -C $(DEBUGGER)
 	@$(MAKE) -s -C $(HAL)
 
@@ -122,6 +129,42 @@ test: $(IMAGE) $(foreach t,$(FAULT_TESTS),$(WORK)/test-$(t)/kernel8.img)
 	# asks the OS what it saw (*Echo, *USBInfo).
 	@MONITOR=1 TIMEOUT=300 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS)" sh test/boot $(IMAGE) \
 	  test/devices.pattern test/devices.input
+	# The discs: an SD card with a FAT16 volume on it, made here rather
+	# than by the host's tools so that the same image comes out on any
+	# machine.  It is read through the SD driver, the block layer, the
+	# partition table, the FATFS driver, the VFS core and FileSwitch, and a
+	# real program is run off it.
+	@python3 test/mkcard $(WORK)/card.img $(KERNEL)/test/$(WORK)/TestProg > /dev/null
+	@TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
+	  -drive file=$(WORK)/card.img,if=sd,format=raw" sh test/boot $(IMAGE) \
+	  test/fatfs.pattern test/fatfs.input
+	# The card the OS has just written to, read back by something that is
+	# not the OS: our reader agreeing with our writer proves only that they
+	# agree with each other.
+	@python3 test/checkcard $(WORK)/card.img
+	# The same again on exFAT, which is the other format the one module
+	# reads and writes: a different table, a different way of saying what
+	# is free, and entry sets instead of entries.
+	@python3 test/mkexcard $(WORK)/excard.img $(KERNEL)/test/$(WORK)/TestProg > /dev/null
+	@TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
+	  -drive file=$(WORK)/excard.img,if=sd,format=raw" sh test/boot $(IMAGE) \
+	  test/exfat.pattern test/exfat.input
+	@python3 test/checkexcard $(WORK)/excard.img
+	# ADFS, which is RISC OS's own, in the four shapes that cover it: an
+	# old map with old directories (L), a new zoned map with new ones (E),
+	# big directories (E+), and this system's own G (Doc.Interface.Discs).
+	# Each disc is made here, written to by a program through the C
+	# library, and then read back on the host by something that is not this
+	# operating system.
+	@set -e; for f in L:adfsl E:adfse EX:adfsx G:adfsg; do \
+	  fmt=$${f%%:*}; img=$${f##*:}; \
+	  python3 test/mkadfs $(WORK)/$$img.img $$fmt $(KERNEL)/test/$(WORK)/TestProg \
+	    > /dev/null; \
+	  TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
+	    -drive file=$(WORK)/$$img.img,if=sd,format=raw" sh test/boot $(IMAGE) \
+	    test/adfs-$$fmt.pattern test/adfs-$$fmt.input; \
+	  python3 test/checkadfs $(WORK)/$$img.img $$fmt; \
+	done
 	@set -e; for t in $(FAULT_TESTS); do \
 	  QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS)" sh test/boot $(WORK)/test-$$t/kernel8.img \
 	    test/$$t.pattern; \
