@@ -36,7 +36,7 @@ C_SOURCES := start hal cpu ram pages mmu exception spinlock console log riscoslo
              input osbyte cli commands supervisor process environment \
              memcheck mutex vectors filing vfscore vfserror vfsfile block osvfs elf osprocess osthread futex osclock deadline timers ticker tasktimers osdebug debugpoints terminal osdescriptor ospath pipe epoll vm osvm pagecache fork convert swiname events upcall sysinfo confirm printer prettyprint readargs datetime heapsort callback dynamicarea memory screen mouse vdu sigqueue signal sigframe ossignal taskgroups kmessages \
              sysvars sysvarboot gstrans substargs evaluate varcommands taskcommands \
-             testswis testthreads testmodules testprocesses testfiles testspecial testmessages testvars testrun testtasks testprogthreads testsignals testtimers testdebug testconvert testplatform testpretty testreadargs testdatetime testheapsort testcallback testdynamicarea testmemory testscreen
+             testswis testthreads testmodules testprocesses testfiles testspecial testmessages testvars testrun testtasks testprogthreads testsignals testtimers testdebug testconvert testplatform testpretty testreadargs testdatetime testheapsort testcallback testdynamicarea testmemory teststring testscreen
 S_SOURCES := header mmu switch secondary modcall user testsort testhandler
 
 # A test build: its own objects and ELF, and c.testfault.
