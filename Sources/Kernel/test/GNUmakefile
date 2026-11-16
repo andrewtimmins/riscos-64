@@ -17,7 +17,8 @@
 # DrawFile self-test declares fonts to (c.testdrawfile), built as any
 # module is: cmhg,
 # the C library, GNU ld with Tools.mk.module/ld, then modlink; and
-# TestProg, a program, built as any program is (Tools.mk.program/ld).
+# TestProg, a program, built as any program was (Tools.mk.program/ld,
+# on KernelLib: below); TestApp is built on CLib (Tools.mk.sdk/mk).
 # Images.BCM2837 puts the modules in the image as ROM modules, and
 # TestLegacy carries TestProg and TestSMP as files, and the !TestApp
 # application.
@@ -26,6 +27,7 @@
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -74,8 +76,10 @@ $(OBJ)/testsmp.o: c/testsmp $(OBJ)/TestSMPHdr.h | libraries
 $(OBJ)/testpdriver.o: c/testpdriver $(OBJ)/TestPDriverHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
-$(OBJ)/testapp.o: c/testapp | libraries
-	$(CC) $(CFLAGS) -x c -c -o $@ $<
+# The programs, on CLib (Tools.mk.sdk/mk).
+$(OBJ)/sdk/testapp.o: c/testapp $(SDK_LIBC)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(OBJ) -x c -c -o $@ $<
 
 # TestProg calls TestSMP's SWIs by name, from SWIs as swigen makes them.
 $(OBJ)/testswis.h: SWIs | tools
@@ -87,7 +91,13 @@ $(OBJ)/testprog.o: c/testprog $(OBJ)/testswis.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # TestProg, a program: an ELF executable at &8000 (Tools.mk.program/ld),
-# entered at the C library's _start.
+# entered at the C library's _start.  It stays on KernelLib, alone of the
+# tree's programs (16/11/2026): it is the kernel's self-test of its own
+# interface through KernelLib's POSIX names, which carry the kernel's
+# blocks untranslated (sigset_t as the kernel's mask, struct stat's
+# st_load and st_access, TIME_ACTIVE, timerfd_settime_ns, thrd_os_id),
+# and on musl those names mean Linux's blocks: 79 errors, and a port
+# would be a rewrite that tested something else.
 $(WORK)/TestProg: $(OBJ)/testprog.o $(PROGRAM_LD) $(LIBRARIES)
 	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/testprog.o \
 	      $(LIBRARIES) $(LIBGCC)
@@ -167,9 +177,8 @@ $(WORK)/TestLegacy.elf: $(OBJ)/TestLegacyHdr.o $(OBJ)/testlegacy.o $(OBJ)/resour
 # TestApp, a program: an application, not a module.  It is built like
 # any other program and shipped as !TestApp, with the !Run and !Boot that
 # make an application directory an application.
-$(WORK)/TestApp: $(OBJ)/testapp.o $(OBJ)/testappfp.o $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ \
-	      $(OBJ)/testapp.o $(OBJ)/testappfp.o $(LIBRARIES) $(LIBGCC)
+$(WORK)/TestApp: $(OBJ)/sdk/testapp.o $(OBJ)/testappfp.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/testapp.o $(OBJ)/testappfp.o
 
 $(WORK)/TestApp,e1f: $(WORK)/TestApp
 	$(CROSS)strip -o $@ $<
@@ -195,7 +204,7 @@ $(WORK)/TestPDriver.elf: $(OBJ)/TestPDriverHdr.o $(OBJ)/testpdriver.o $(TOOLS)/m
 $(WORK)/%: $(WORK)/%.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)
