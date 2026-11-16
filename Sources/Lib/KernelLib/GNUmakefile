@@ -38,7 +38,8 @@ OS_ALLOWED := main
 
 # Standard C, and the C runtime.
 SOURCES  := string format sprintf stdout strtol qsort abs malloc assert abort \
-            runtime start errno time threads mtx cnd once tss exit getenv signal fileio stdiofile termios mman posix
+            runtime start errno time threads mtx cnd once tss exit getenv signal fileio stdiofile termios mman posix \
+            bands
 OBJECTS  := $(OS_OBJECTS) $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/errnos.o
 
 # The OS's SWI numbers (swinums_os.h, -n) and each OS error's errno

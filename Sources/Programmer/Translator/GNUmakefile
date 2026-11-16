@@ -26,7 +26,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module arm jitgen jit bridge heapman heap area mod32 mod26 host loader selftest
+SOURCES  := module arm jitgen jit ahead bridge heapman heap area mod32 mod26 host loader selftest
 OBJECTS  := $(OBJ)/TranslatorHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(OBJ)/resources.s.o
 
