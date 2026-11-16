@@ -194,7 +194,15 @@ static long exec(const char *path, char *const argv[], char *const envp[])
 	}
 	env[envat] = 0;
 	__riscos_socket_exec();
-	if ((e = process(PR_START, (long)line, 0, (long)env, 0, out)) < 0) return e;
+	{
+		/* Start's attributes, for argv[0] alone (bit 5, at +24): the
+		 * line's first word is the file's RISC OS name. */
+		struct { unsigned flags, group; unsigned long mask, defaults; const char *argv0; } attr = {
+			32, 0, 0, 0, argv && argv[0] ? argv[0] : NULL
+		};
+		if ((e = process(PR_START, (long)line, 0, (long)env, attr.argv0 ? (long)&attr : 0, out)) < 0)
+			return e;
+	}
 	/* It came back: the program it started ended, and with it the
 	 * caller's place, so this task ends with its return code. */
 	{
