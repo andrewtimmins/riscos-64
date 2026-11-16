@@ -33,6 +33,7 @@
 #include "timers.h"
 #include "kmessages.h"
 #include "memcheck.h"
+#include "mqueue.h"
 #include "ospath.h"
 #include "osthread.h"
 #include "output.h"
@@ -72,6 +73,16 @@ static void timer_expired(ktimer_t *kt)
 /* The most an event counter may hold: a write that would take it past
  * this waits, as Linux's eventfd does, so the count never wraps. */
 #define EVENT_MOST 0xFFFFFFFFFFFFFFFEull
+
+static const os_error_t *bad_offset(void)
+{
+  return kernel_error(0x490, "DescBadOffset:That position is before the start of the file");
+}
+
+static const os_error_t *too_large(void)
+{
+  return kernel_error(0x491, "DescTooLarge:A file is at most 2^63 bytes");
+}
 
 static const os_error_t *bad_descriptor(unsigned fd)
 {
@@ -134,6 +145,12 @@ static void let_go(open_file_t *open)
     pty_slave_closed(open->pty);
   if (open->epoll != NULL)
     epoll_free(open->epoll);
+  if (open->kind == DESCRIPTOR_SOCKPAIR && open->mqueue != NULL)
+    mqueue_pair_closed(open->mqueue, open->mqueue_peer);
+  if (open->mqueue != NULL)
+    mqueue_put(open->mqueue);
+  if (open->mqueue_peer != NULL)
+    mqueue_put(open->mqueue_peer);
   if (open->timer != NULL) {
     fdtimer_t *ft = open->timer;
     open->interval = 0;                   /* it does not set itself again */
@@ -287,7 +304,8 @@ uint32_t descriptor_ready(process_t *p, unsigned fd)
   kind = open->kind;
   pipe = open->pipe;
   count = open->count;                    /* DESCRIPTOR_EVENT, read under the lock */
-  if (kind == DESCRIPTOR_PIPE || kind == DESCRIPTOR_PTY)
+  if (kind == DESCRIPTOR_PIPE || kind == DESCRIPTOR_PTY || kind == DESCRIPTOR_MQUEUE ||
+      kind == DESCRIPTOR_SOCKPAIR)
     hold(open);                         /* kept while its state is looked at */
   spinlock_release(&p->lock, state);
 
@@ -319,6 +337,16 @@ uint32_t descriptor_ready(process_t *p, unsigned fd)
      * readable but not writable, as Linux's eventfd is. */
     return (count != 0 ? EPOLLIN : 0u) |
            (count < EVENT_MOST ? EPOLLOUT : 0u);
+  case DESCRIPTOR_MQUEUE: {
+    uint32_t ready = mqueue_ready(open->mqueue);
+    let_go(open);
+    return ready;
+  }
+  case DESCRIPTOR_SOCKPAIR: {
+    uint32_t ready = mqueue_pair_ready(open->mqueue, open->mqueue_peer);
+    let_go(open);
+    return ready;
+  }
   case DESCRIPTOR_PIPE: {
     bool readable = false, writable = false, hung_up = false;
     uint32_t ready;
@@ -334,6 +362,74 @@ uint32_t descriptor_ready(process_t *p, unsigned fd)
   default:
     return 0;                             /* an event queue is not waited on */
   }
+}
+
+struct mqueue *descriptor_mqueue(process_t *p, unsigned fd, unsigned *flags,
+                                 int64_t nonblock)
+{
+  uint64_t       state = spinlock_acquire(&p->lock);
+  open_file_t   *open = open_of(p, fd);
+  struct mqueue *q = NULL;
+
+  if (open != NULL && open->kind == DESCRIPTOR_MQUEUE && open->mqueue != NULL) {
+    *flags = open->flags;                 /* as it was, for mq_setattr's old */
+    if (nonblock >= 0)
+      open->flags = (open->flags & ~O_NONBLOCK) | ((unsigned)nonblock & O_NONBLOCK);
+    q = open->mqueue;
+    mqueue_hold(q);                       /* the open file's holds it meanwhile */
+  }
+  spinlock_release(&p->lock, state);
+  return q;
+}
+
+void descriptor_drop(open_file_t *open)
+{
+  let_go(open);
+}
+
+void descriptor_close(process_t *p, unsigned fd)
+{
+  uint64_t     state = spinlock_acquire(&p->lock);
+  open_file_t *open = open_of(p, fd);
+
+  if (open != NULL) {
+    p->descriptors->entry[fd].open = NULL;
+    p->descriptors->entry[fd].close_on_exec = false;
+  }
+  spinlock_release(&p->lock, state);
+  let_go(open);
+}
+
+int descriptor_socket_type(process_t *p, unsigned fd)
+{
+  uint64_t     state = spinlock_acquire(&p->lock);
+  open_file_t *open = open_of(p, fd);
+  int          type = open == NULL ? -1 : open->kind == DESCRIPTOR_SOCKPAIR
+                                              ? (int)open->terminal : 0;
+
+  spinlock_release(&p->lock, state);
+  return type;
+}
+
+int64_t descriptor_flags(process_t *p, unsigned fd)
+{
+  uint64_t     state = spinlock_acquire(&p->lock);
+  open_file_t *open = open_of(p, fd);
+  int64_t      flags = open != NULL ? (int64_t)open->flags : -1;
+
+  spinlock_release(&p->lock, state);
+  return flags;
+}
+
+unsigned descriptor_device(process_t *p, unsigned fd)
+{
+  uint64_t     state = spinlock_acquire(&p->lock);
+  open_file_t *open = open_of(p, fd);
+  unsigned     device = open != NULL && open->kind == DESCRIPTOR_DEVICE ? open->device
+                                                                       : PATH_DEVICE_NONE;
+
+  spinlock_release(&p->lock, state);
+  return device;
 }
 
 const os_error_t *descriptor_node(process_t *p, unsigned fd, vfs_node_t **node)
@@ -910,21 +1006,38 @@ const os_error_t *swi_descriptor(swi_t *s)
 
   switch ((uint32_t)s->r[0]) {
   case 0:                                  /* Read */
-  case 1: {                                /* Write */
-    bool     write = (uint32_t)s->r[0] == 1;
+  case 1:                                  /* Write */
+  case 22:                                 /* ReadAt (pread) */
+  case 23: {                               /* WriteAt (pwrite) */
+    bool     write = (uint32_t)s->r[0] == 1 || (uint32_t)s->r[0] == 23;
+    bool     positioned = (uint32_t)s->r[0] >= 22;
     uint64_t buffer = s->r[2], length = s->r[3];
     unsigned kind;
     uint64_t at;
 
     if (!memcheck(s, buffer, length, !write))
       return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    /* A position is never before the start of a file, and a write never
+     * takes a file past 2^63 bytes, which is POSIX's off_t (pwrite of
+     * -1 asked FATFS for a file of 2^64 bytes: tposix1 16:21). */
+    if (positioned && (int64_t)s->r[4] < 0)
+      return bad_offset();
     state = spinlock_acquire(&me->lock);
     if ((open = open_of(me, fd)) == NULL) {
       spinlock_release(&me->lock, state);
       return bad_descriptor(fd);
     }
     kind = open->kind;
-    at = open->offset;
+    at = positioned ? s->r[4] : open->offset;
+    if (positioned && kind != DESCRIPTOR_FILE && kind != DESCRIPTOR_DEVICE) {
+      spinlock_release(&me->lock, state);
+      return kernel_error(0x4C4, "DescNoSeek:Only a file can be seeked");
+    }
+    if (write && kind == DESCRIPTOR_FILE && (at > (uint64_t)INT64_MAX ||
+                                             length > (uint64_t)INT64_MAX - at)) {
+      spinlock_release(&me->lock, state);
+      return too_large();
+    }
     hold(open);                          /* kept while this call runs */
     spinlock_release(&me->lock, state);
 
@@ -995,11 +1108,18 @@ const os_error_t *swi_descriptor(swi_t *s)
        * printed, writing it is what somebody typed (h.pty). */
       e = write ? pty_master_write(open->pty, buffer, length, now, &done)
                 : pty_master_read(open->pty, buffer, length, now, &done);
+    } else if (kind == DESCRIPTOR_MQUEUE) {
+      e = kernel_error(0x4F8, "MQNotOpenFor:That message queue is not open for that");
+    } else if (kind == DESCRIPTOR_SOCKPAIR) {
+      bool now = (open->flags & O_NONBLOCK) != 0;
+      e = write ? mqueue_pair_write(open->mqueue_peer, buffer, length, now, &done)
+                : mqueue_pair_read(open->mqueue, buffer, length, now, &done);
     } else if (kind == DESCRIPTOR_PIPE) {
       bool now = (open->flags & O_NONBLOCK) != 0;
       e = write ? pipe_write(open->pipe, buffer, length, now, &done)
                 : pipe_read(open->pipe, buffer, length, now, &done);
     } else if (write) {
+      /* O_APPEND writes at the end, pwrite too, as Linux's does. */
       if ((open->flags & O_APPEND) != 0)
         (void)vfs_extent(open->file, &at);
       e = vfs_write(open->file, at, buffer, length);
@@ -1008,7 +1128,7 @@ const os_error_t *swi_descriptor(swi_t *s)
       e = vfs_read(open->file, at, buffer, length, &done);
     }
     state = spinlock_acquire(&me->lock);
-    if (kind == DESCRIPTOR_FILE && e == NULL)
+    if (kind == DESCRIPTOR_FILE && e == NULL && !positioned)
       open->offset = at + done;
     spinlock_release(&me->lock, state);
     let_go(open);
@@ -1045,6 +1165,10 @@ const os_error_t *swi_descriptor(swi_t *s)
       (void)vfs_extent(open->file, &size);
     now = whence == 0 ? (uint64_t)where : whence == 1 ? now + (uint64_t)where
                                                       : size + (uint64_t)where;
+    if ((int64_t)now < 0) {                 /* before the start: lseek's EINVAL */
+      let_go(open);
+      return bad_offset();
+    }
     state = spinlock_acquire(&me->lock);
     open->offset = now;
     spinlock_release(&me->lock, state);
@@ -1172,6 +1296,7 @@ const os_error_t *swi_descriptor(swi_t *s)
       case DESCRIPTOR_TERMINAL: mode = 0020620u; break;   /* S_IFCHR */
       case DESCRIPTOR_DEVICE:   mode = 0020666u; break;   /* S_IFCHR, everyone's */
       case DESCRIPTOR_PIPE:     mode = 0010600u; break;   /* S_IFIFO */
+      case DESCRIPTOR_SOCKPAIR: mode = 0140777u; break;   /* S_IFSOCK */
       case DESCRIPTOR_FILE:     mode = 0100644u; break;   /* S_IFREG */
       default:                  mode = 0010600u; break;   /* the rest read alike */
       }
@@ -1194,6 +1319,16 @@ const os_error_t *swi_descriptor(swi_t *s)
     if (open->kind != DESCRIPTOR_FILE) {
       spinlock_release(&me->lock, state);
       return kernel_error(0x4C4, "DescNoSeek:Only a file can be seeked");
+    }
+    /* ftruncate of a descriptor not open for writing: EINVAL, as Linux
+     * and POSIX give it, not the VFS's EBADF. */
+    if ((open->flags & O_ACCMODE) == O_RDONLY) {
+      spinlock_release(&me->lock, state);
+      return kernel_error(0x493, "DescNotWritable:That descriptor is not open for writing");
+    }
+    if ((int64_t)s->r[2] < 0) {
+      spinlock_release(&me->lock, state);
+      return kernel_error(0x490, "DescBadOffset:That position is before the start of the file");
     }
     hold(open);
     spinlock_release(&me->lock, state);

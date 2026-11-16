@@ -55,6 +55,9 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 	case SYS_sendto: case SYS_recvfrom: case SYS_sendmsg: case SYS_recvmsg:
 	case SYS_shutdown: case SYS_setsockopt: case SYS_getsockopt:
 		return __riscos_sys_socket(n, a, b, c, d, e, f);
+	case SYS_mq_open: case SYS_mq_unlink: case SYS_mq_timedsend: case SYS_mq_timedreceive:
+	case SYS_mq_notify: case SYS_mq_getsetattr:
+		return __riscos_sys_mqueue(n, a, b, c, d, e, f);
 	case SYS_ppoll: case SYS_pselect6: case SYS_epoll_create1: case SYS_epoll_ctl:
 	case SYS_epoll_pwait:
 		return __riscos_sys_poll(n, a, b, c, d, e, f);

@@ -1,0 +1,917 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* POSIX's message queues (h.mqueue): OS_MessageQueue.
+ *
+ * One lock covers every queue, its messages, its name and who waits on
+ * it, as queues are few and each call holds it briefly: a message's
+ * bytes are copied from and to the program with the lock let go, since
+ * touching a program's memory may fault a page in.  A sender copies its
+ * message into a block of its own first, then waits for room; a
+ * receiver takes a message off the queue, then copies it out.
+ *
+ * Waiting is c.futex's: a waiter on the queue's list, asleep until it is
+ * woken or until its time, and woken to look again by anything that
+ * stops a wait (its task stopping, a signal, OS_Thread Cancel:
+ * mqueue_interrupt), which it checks for under this lock before it goes
+ * on the list, so neither can miss the other.  Senders and receivers
+ * wait on one list and every change wakes them all, each looking again,
+ * as a pipe's do.
+ *
+ * Limits are Linux's for a privileged task, which every task here is
+ * (one user, 0): at most 65536 messages (HARD_MSGMAX) of at most 16 MB
+ * (HARD_MSGSIZEMAX); 10 of 8192 bytes unless asked (DFLT_MSGMAX,
+ * DFLT_MSGSIZE); priorities below 32768 (MQ_PRIO_MAX). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "clock.h"
+#include "descriptor.h"
+#include "epoll.h"
+#include "kmessages.h"
+#include "memcheck.h"
+#include "mqueue.h"
+#include "osthread.h"
+#include "process.h"
+#include "sched.h"
+#include "signal.h"
+#include "spinlock.h"
+#include "string.h"
+#include "swihandlers.h"
+#include "thread.h"
+
+#define NAME_MOST       255u           /* NAME_MAX */
+#define MESSAGES_MOST   65536          /* HARD_MSGMAX */
+#define SIZE_MOST       (16l << 20)    /* HARD_MSGSIZEMAX */
+#define MESSAGES_USUAL  10             /* DFLT_MSGMAX */
+#define SIZE_USUAL      8192           /* DFLT_MSGSIZE */
+#define PRIORITIES      32768u         /* MQ_PRIO_MAX */
+#define SI_MESGQ        (-3)           /* siginfo's code for a queue's notice */
+
+typedef struct message {
+  struct message *next;
+  unsigned        priority;
+  uint64_t        length;
+  uint64_t        start;               /* a socket pair's stream: bytes read already */
+  uint8_t         bytes[];
+} message_t;
+
+typedef struct waiter {
+  struct thread  *thread;
+  bool            timed, receiving;
+  volatile int    result;              /* -1 waiting; WOKEN; INTERRUPTED */
+  struct waiter  *next;
+} waiter_t;
+
+#define WOKEN       0
+#define INTERRUPTED 1
+
+typedef struct mqueue {
+  struct mqueue *next;                 /* every queue */
+  char           name[NAME_MOST + 1];
+  bool           named;                /* not yet unlinked */
+  unsigned       refs;                 /* descriptors, and one for the name */
+  uint32_t       mode;
+  int64_t        most, size, count;    /* mq_maxmsg, mq_msgsize, mq_curmsgs */
+  message_t     *first;                /* highest priority first */
+  waiter_t      *waiting;
+  /* mq_notify: the task told when a message comes to an empty queue
+   * that nobody is waiting on, and how; notify_task 0 for none. */
+  unsigned       notify_task;
+  bool           notify_signal;        /* SIGEV_SIGNAL; else SIGEV_NONE */
+  int            notify_signo;
+  uint64_t       notify_value;
+  /* One direction of a socket pair (socketpair, AF_UNIX): unnamed, held
+   * by bytes rather than messages, a stream or datagrams. */
+  bool           pair, stream;
+  int64_t        bytes, bytes_most;
+  bool           reader_gone, writer_gone;
+} mqueue_t;
+
+static spinlock_t lock = SPINLOCK_INIT;
+static mqueue_t  *all;
+static volatile unsigned queues;
+
+unsigned mqueue_count(void)
+{
+  return __atomic_load_n(&queues, __ATOMIC_RELAXED);
+}
+
+/* --- Errors -------------------------------------------------------------- */
+
+static const os_error_t *not_found(const char *name)
+{
+  return kernel_error(0x4F2, "MQNotFound:There is no message queue '%0'", name);
+}
+
+static const os_error_t *bad_descriptor(void)
+{
+  return kernel_error(0x4F7, "MQNotQueue:That descriptor is not a message queue");
+}
+
+static const os_error_t *interrupted(void)
+{
+  return thread_interruption() != NULL ? thread_interruption()
+                                       : kernel_error(0x459, "Interrupted:Interrupted");
+}
+
+/* --- Queues -------------------------------------------------------------- */
+
+/* With the lock held. */
+static mqueue_t *find(const char *name)
+{
+  for (mqueue_t *q = all; q != NULL; q = q->next)
+    if (q->named && strcmp(q->name, name) == 0)
+      return q;
+  return NULL;
+}
+
+/* With the lock held: the last reference has gone. */
+static void unlist(mqueue_t *q)
+{
+  for (mqueue_t **p = &all; *p != NULL; p = &(*p)->next)
+    if (*p == q) {
+      *p = q->next;
+      break;
+    }
+}
+
+static void free_queue(mqueue_t *q)
+{
+  while (q->first != NULL) {
+    message_t *m = q->first;
+    q->first = m->next;
+    system_heap_free(m);
+  }
+  system_heap_free(q);
+  __atomic_sub_fetch(&queues, 1, __ATOMIC_RELAXED);
+}
+
+void mqueue_hold(mqueue_t *q)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  q->refs++;
+  spinlock_release(&lock, state);
+}
+
+void mqueue_put(mqueue_t *q)
+{
+  uint64_t state;
+  bool     last;
+
+  if (q == NULL)
+    return;
+  state = spinlock_acquire(&lock);
+  last = --q->refs == 0;
+  if (last)
+    unlist(q);
+  spinlock_release(&lock, state);
+  if (last)
+    free_queue(q);
+}
+
+uint32_t mqueue_ready(mqueue_t *q)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  uint32_t ready = (q->count > 0 ? EPOLLIN : 0u) | (q->count < q->most ? EPOLLOUT : 0u);
+  spinlock_release(&lock, state);
+  return ready;
+}
+
+uint32_t mqueue_pair_ready(mqueue_t *rx, mqueue_t *tx)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  uint32_t ready = (rx->count > 0 || rx->writer_gone ? EPOLLIN : 0u) |
+                   (tx->reader_gone ? EPOLLOUT | EPOLLHUP
+                                    : tx->bytes < tx->bytes_most ? EPOLLOUT : 0u);
+  if (rx->writer_gone)
+    ready |= EPOLLHUP;
+  spinlock_release(&lock, state);
+  return ready;
+}
+
+/* --- Waiting ------------------------------------------------------------- */
+
+/* Under the lock, as a waiter is about to go on a list: whether
+ * something has already asked the thread to stop waiting (c.futex
+ * interruption_due, the same reasoning). */
+static bool interruption_due(thread_t *t)
+{
+  process_t *p = t->process;
+
+  return (p != NULL && p->kill != PROCESS_KILL_NONE) ||
+         (t->cancel_pending && !t->cancel_disabled) || signal_pending_for_self();
+}
+
+/* With the lock held: every waiter on q taken off and readied. */
+static void wake_all(mqueue_t *q)
+{
+  while (q->waiting != NULL) {
+    waiter_t *w = q->waiting;
+    q->waiting = w->next;
+    w->result = WOKEN;
+    if (w->timed)
+      (void)sched_wake_sleeper(w->thread);
+    else
+      sched_wake(w->thread);
+  }
+}
+
+void mqueue_interrupt(process_t *p, thread_t *t)
+{
+  uint64_t daif, state;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&lock);
+  for (mqueue_t *q = all; q != NULL; q = q->next)
+    for (waiter_t **w = &q->waiting; *w != NULL;) {
+      waiter_t *it = *w;
+      if ((p != NULL && it->thread->process == p) || (t != NULL && it->thread == t)) {
+        *w = it->next;
+        it->result = INTERRUPTED;
+        if (it->timed)
+          (void)sched_wake_sleeper(it->thread);
+        else
+          sched_wake(it->thread);
+      } else
+        w = &it->next;
+    }
+  spinlock_release(&lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+/* With the lock taken by the caller (state) and interrupts masked
+ * (daif): waits on q until woken or until the monotonic deadline (0 for
+ * none), and comes back with the lock taken again.  The caller looks
+ * again at the queue.  NULL, or the reason the wait was given up. */
+static const os_error_t *wait_on(mqueue_t *q, bool receiving, uint64_t deadline,
+                                 uint64_t *state, uint64_t daif)
+{
+  waiter_t w = { .thread = thread_self(), .timed = deadline != 0, .receiving = receiving,
+                 .result = -1 };
+
+  if (interruption_due(w.thread))
+    return interrupted();
+  w.next = q->waiting;
+  q->waiting = &w;
+  if (w.timed)
+    sched_sleep_prepare(deadline);
+  else
+    w.thread->state = THREAD_BLOCKED;
+  w.thread->waits_for = "a message queue";
+  w.thread->waits_on = (uint64_t)(uintptr_t)q;
+  spinlock_release(&lock, *state);
+  sched_block();
+  w.thread->waits_for = NULL;
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  *state = spinlock_acquire(&lock);
+  if (w.result < 0)                       /* its time came: still on the list */
+    for (waiter_t **p = &q->waiting; *p != NULL; p = &(*p)->next)
+      if (*p == &w) {
+        *p = w.next;
+        break;
+      }
+  return w.result == INTERRUPTED ? interrupted() : NULL;
+}
+
+/* A deadline on the date-and-time clock (mq_timedsend's), as one on the
+ * monotonic clock the scheduler sleeps on; 0 if there is none.  The
+ * time to wait is what is left of it now, as Linux takes it. */
+static uint64_t monotonic_deadline(int64_t realtime)
+{
+  int64_t  left;
+  uint64_t now = clock_monotonic_ns();
+
+  if (realtime < 0)
+    return 0;
+  left = realtime - clock_realtime_ns();
+  return left <= 0 ? now : now + (uint64_t)left;
+}
+
+/* --- The calls ----------------------------------------------------------- */
+
+/* The queue's name, copied from the caller: as Linux's, without the
+ * leading "/" (the C library takes it off) and with no other. */
+static const os_error_t *name_of(swi_t *s, uint64_t addr, char name[NAME_MOST + 1])
+{
+  memcheck_window_t w = MEMCHECK_WINDOW_NONE;
+  size_t            n = 0;
+
+  for (;;) {
+    if (!memcheck_byte(s, &w, addr + n))
+      return kernel_error(0x410, "CoreNotReadable:Outside the memory the caller may read");
+    if (n > NAME_MOST)
+      return kernel_error(0x4F5, "MQNameLong:A message queue's name is at most 255 "
+                                 "characters");
+    name[n] = ((const char *)(uintptr_t)addr)[n];
+    if (name[n] == '\0')
+      break;
+    if (name[n] == '/')
+      return kernel_error(0x4F4, "MQBadName:A message queue's name is '/' and a name "
+                                 "without another '/'");
+    n++;
+  }
+  if (n == 0)
+    return kernel_error(0x4F4, "MQBadName:A message queue's name is '/' and a name "
+                               "without another '/'");
+  return NULL;
+}
+
+static const os_error_t *mq_open(swi_t *s, process_t *me)
+{
+  char              name[NAME_MOST + 1];
+  unsigned          flags = (unsigned)s->r[2], fd = 0;
+  int64_t           most = MESSAGES_USUAL, size = SIZE_USUAL;
+  const os_error_t *e;
+  mqueue_t         *q, *made = NULL;
+  open_file_t      *open;
+  uint64_t          state;
+  bool              bad_attr = false;
+
+  if ((e = name_of(s, s->r[1], name)) != NULL)
+    return e;
+  if ((flags & O_CREAT) && s->r[4] != 0) {
+    int64_t attr[2];
+    if (!memcheck(s, s->r[4] + 8, 16, false))
+      return kernel_error(0x410, "CoreNotReadable:Outside the memory the caller may read");
+    memcpy(attr, (const void *)(uintptr_t)(s->r[4] + 8), 16);   /* mq_maxmsg, mq_msgsize */
+    most = attr[0];
+    size = attr[1];
+    /* Looked at only if the queue is made, as Linux's are. */
+    bad_attr = most <= 0 || most > MESSAGES_MOST || size <= 0 || size > SIZE_MOST;
+  }
+  if ((flags & O_ACCMODE) == O_ACCMODE)
+    return kernel_error(0x4F1, "MQBadReason:Bad OS_MessageQueue call");
+  /* Made before the lock is taken, in case it is wanted. */
+  if (flags & O_CREAT) {
+    if ((made = system_heap_claim(sizeof *made)) == NULL)
+      return kernel_error(0x184, "NoSpace:Not enough memory for a message queue");
+    memset(made, 0, sizeof *made);
+    strcpy(made->name, name);
+    made->named = true;
+    made->refs = 1;                       /* the name's */
+    made->mode = (uint32_t)s->r[3] & 07777u;
+    made->most = most;
+    made->size = size;
+  }
+  if ((open = descriptor_open_file(NULL, flags & (O_ACCMODE | O_NONBLOCK), 0)) == NULL) {
+    system_heap_free(made);
+    return kernel_error(0x184, "NoSpace:Not enough memory for a descriptor");
+  }
+  open->kind = DESCRIPTOR_MQUEUE;
+
+  state = spinlock_acquire(&lock);
+  q = find(name);
+  if (q != NULL && (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+    spinlock_release(&lock, state);
+    system_heap_free(made);
+    system_heap_free(open);
+    return kernel_error(0x4F3, "MQExists:There is a message queue '%0' already", name);
+  }
+  if (q == NULL && made == NULL) {
+    spinlock_release(&lock, state);
+    system_heap_free(open);
+    return not_found(name);
+  }
+  if (q == NULL && bad_attr) {
+    spinlock_release(&lock, state);
+    system_heap_free(made);
+    system_heap_free(open);
+    return kernel_error(0x4F6, "MQBadAttr:A message queue holds 1 to 65536 messages of 1 "
+                               "byte to 16 MB");
+  }
+  if (q == NULL) {
+    q = made;
+    made = NULL;
+    q->next = all;
+    all = q;
+    __atomic_add_fetch(&queues, 1, __ATOMIC_RELAXED);
+  }
+  q->refs++;                              /* the descriptor's */
+  open->mqueue = q;
+  spinlock_release(&lock, state);
+  system_heap_free(made);                 /* NULL, or not needed: it was there */
+
+  if ((e = descriptor_give(me, open, (flags & O_CLOEXEC) != 0, &fd)) != NULL) {
+    mqueue_put(q);
+    system_heap_free(open);
+    return e;
+  }
+  s->r[0] = fd;
+  return NULL;
+}
+
+static const os_error_t *mq_unlink(swi_t *s)
+{
+  char              name[NAME_MOST + 1];
+  const os_error_t *e;
+  mqueue_t         *q;
+  uint64_t          state;
+  bool              last = false;
+
+  if ((e = name_of(s, s->r[1], name)) != NULL)
+    return e;
+  state = spinlock_acquire(&lock);
+  if ((q = find(name)) != NULL) {
+    q->named = false;
+    if ((last = --q->refs == 0))
+      unlist(q);
+  }
+  spinlock_release(&lock, state);
+  if (q == NULL)
+    return not_found(name);
+  if (last)
+    free_queue(q);
+  return NULL;
+}
+
+/* After a message has gone onto an empty queue nobody was waiting to
+ * receive from: the task registered for it is told once, and its
+ * registration goes, as POSIX says. */
+static void tell(unsigned task, int signo, uint64_t value, process_t *me)
+{
+  signal_info_t info;
+
+  memset(&info, 0, sizeof info);
+  info.signo = signo;
+  info.code = SI_MESGQ;
+  info.pid = me->id;
+  info.value = value;
+  (void)process_signal(task, false, &info);
+}
+
+static const os_error_t *mq_send(swi_t *s, process_t *me, mqueue_t *q, unsigned flags)
+{
+  uint64_t          length = s->r[3], deadline, state, daif;
+  unsigned          priority = (unsigned)s->r[4];
+  message_t        *m, **at;
+  const os_error_t *e = NULL;
+  unsigned          task = 0;
+  int               signo = 0;
+  uint64_t          value = 0;
+  bool              signal = false;
+
+  if ((flags & O_ACCMODE) == O_RDONLY)
+    return kernel_error(0x4F8, "MQNotOpenFor:That message queue is not open for that");
+  if ((int64_t)length > q->size)
+    return kernel_error(0x4F9, "MQMessageSize:That message is longer than the queue's messages");
+  if (priority >= PRIORITIES)
+    return kernel_error(0x4FA, "MQBadPriority:A message's priority is below 32768");
+  if (!memcheck(s, s->r[2], length, false))
+    return kernel_error(0x410, "CoreNotReadable:Outside the memory the caller may read");
+  if ((m = system_heap_claim(sizeof *m + length)) == NULL)
+    return kernel_error(0x184, "NoSpace:Not enough memory for a message");
+  memcpy(m->bytes, (const void *)(uintptr_t)s->r[2], length);
+  m->length = length;
+  m->priority = priority;
+  m->next = NULL;
+  deadline = monotonic_deadline((int64_t)s->r[5]);
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&lock);
+  while (q->count >= q->most) {
+    if (flags & O_NONBLOCK)
+      e = kernel_error(0x4FB, "MQFull:That message queue is full");
+    else if ((int64_t)s->r[5] == -2)
+      e = kernel_error(0x4FE, "MQBadTime:Not a time: its nanoseconds are 0 to 999999999");
+    else if (deadline != 0 && clock_monotonic_ns() >= deadline)
+      e = kernel_error(0x4FD, "MQTimedOut:Timed out");
+    else
+      e = wait_on(q, false, deadline, &state, daif);
+    if (e != NULL)
+      break;
+  }
+  if (e == NULL) {
+    bool was_empty = q->count == 0, receiver = false;
+    for (at = &q->first; *at != NULL && (*at)->priority >= priority; at = &(*at)->next)
+      ;
+    m->next = *at;
+    *at = m;
+    q->count++;
+    for (waiter_t *w = q->waiting; w != NULL; w = w->next)
+      receiver |= w->receiving;
+    if (was_empty && !receiver && q->notify_task != 0) {
+      task = q->notify_task;
+      signal = q->notify_signal;
+      signo = q->notify_signo;
+      value = q->notify_value;
+      q->notify_task = 0;
+    }
+    wake_all(q);
+  }
+  spinlock_release(&lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  if (e != NULL) {
+    system_heap_free(m);
+    return e;
+  }
+  if (task != 0 && signal)
+    tell(task, signo, value, me);
+  epoll_changed();
+  return NULL;
+}
+
+static const os_error_t *mq_receive(swi_t *s, mqueue_t *q, unsigned flags)
+{
+  uint64_t          length = s->r[3], deadline, state, daif;
+  message_t        *m = NULL;
+  const os_error_t *e = NULL;
+
+  if ((flags & O_ACCMODE) == O_WRONLY)
+    return kernel_error(0x4F8, "MQNotOpenFor:That message queue is not open for that");
+  if ((int64_t)length < q->size)
+    return kernel_error(0x4F9, "MQMessageSize:That buffer is shorter than the queue's "
+                               "messages");
+  if (!memcheck(s, s->r[2], length, true))
+    return kernel_error(0x411, "CoreNotWriteable:Outside the memory the caller may write");
+  deadline = monotonic_deadline((int64_t)s->r[4]);
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&lock);
+  while (q->count == 0) {
+    if (flags & O_NONBLOCK)
+      e = kernel_error(0x4FC, "MQEmpty:That message queue is empty");
+    else if ((int64_t)s->r[4] == -2)
+      e = kernel_error(0x4FE, "MQBadTime:Not a time: its nanoseconds are 0 to 999999999");
+    else if (deadline != 0 && clock_monotonic_ns() >= deadline)
+      e = kernel_error(0x4FD, "MQTimedOut:Timed out");
+    else
+      e = wait_on(q, true, deadline, &state, daif);
+    if (e != NULL)
+      break;
+  }
+  if (e == NULL) {
+    m = q->first;
+    q->first = m->next;
+    q->count--;
+    wake_all(q);
+  }
+  spinlock_release(&lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  if (e != NULL)
+    return e;
+  memcpy((void *)(uintptr_t)s->r[2], m->bytes, m->length);
+  s->r[0] = m->length;
+  s->r[1] = m->priority;
+  system_heap_free(m);
+  epoll_changed();
+  return NULL;
+}
+
+/* mq_notify: R2 0 a signal, 1 nothing (SIGEV_NONE), -1 to remove the
+ * caller's registration. */
+static const os_error_t *mq_notify(swi_t *s, process_t *me, mqueue_t *q)
+{
+  int64_t           how = (int64_t)s->r[2];
+  const os_error_t *e = NULL;
+  uint64_t          state;
+  unsigned          owner;
+
+  if (how == 0 && (s->r[3] < 1 || s->r[3] > 64))
+    return kernel_error(0x474, "BadSignal:Not a signal: they are 1 to 64");
+  if (how != 0 && how != 1 && how != -1)
+    return kernel_error(0x4F1, "MQBadReason:Bad OS_MessageQueue call");
+  /* A registration whose task has ended is no registration (Linux's
+   * goes as its task closes the queue). */
+  state = spinlock_acquire(&lock);
+  owner = q->notify_task;
+  spinlock_release(&lock, state);
+  if (owner != 0 && owner != me->id) {
+    process_t *p = process_pin(owner);
+    if (p != NULL)
+      process_unpin(p);
+    else {
+      state = spinlock_acquire(&lock);
+      if (q->notify_task == owner)
+        q->notify_task = 0;
+      spinlock_release(&lock, state);
+    }
+  }
+  state = spinlock_acquire(&lock);
+  if (how == -1) {
+    if (q->notify_task == me->id)
+      q->notify_task = 0;
+  } else if (q->notify_task != 0) {
+    e = kernel_error(0x4FF, "MQBusy:Another task is told of that message queue's messages");
+  } else {
+    q->notify_task = me->id;
+    q->notify_signal = how == 0;
+    q->notify_signo = (int)s->r[3];
+    q->notify_value = s->r[4];
+  }
+  spinlock_release(&lock, state);
+  return e;
+}
+
+/* --- Socket pairs -------------------------------------------------------- */
+
+/* socketpair(AF_UNIX): two descriptors, each reading what the other
+ * writes, as two unnamed queues, one each way, held by bytes (Linux's
+ * default send buffer, 212992, which getsockopt's SO_SNDBUF gives).  A
+ * datagram pair keeps each write as one message, read whole or cut
+ * short; a stream pair is bytes, a read taking what there is.  A write
+ * waits for room, a read for something to read; once the other end has
+ * gone a read gives what is left and then the end of the file, and a
+ * write fails with EPIPE (and SIGPIPE for a stream). */
+#define PAIR_BUFFER 212992
+
+static mqueue_t *pair_queue(bool stream)
+{
+  mqueue_t *q = system_heap_claim(sizeof *q);
+
+  if (q == NULL)
+    return NULL;
+  memset(q, 0, sizeof *q);
+  q->pair = true;
+  q->stream = stream;
+  q->refs = 1;
+  q->most = INT64_MAX;
+  q->size = PAIR_BUFFER;
+  q->bytes_most = PAIR_BUFFER;
+  return q;
+}
+
+/* The last descriptor on an end has gone: the other end sees it. */
+void mqueue_pair_closed(mqueue_t *rx, mqueue_t *tx)
+{
+  uint64_t daif, state;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&lock);
+  rx->reader_gone = true;
+  tx->writer_gone = true;
+  wake_all(rx);
+  wake_all(tx);
+  spinlock_release(&lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  epoll_changed();
+}
+
+static const os_error_t *broken(bool stream)
+{
+  if (stream)
+    signal_from_kernel(process_self(), SIGPIPE);
+  return kernel_error(0x4C7, "PipeNoReader:Nothing is reading that pipe");
+}
+
+const os_error_t *mqueue_pair_write(mqueue_t *tx, uint64_t buffer, uint64_t length,
+                                    bool non_blocking, uint64_t *done)
+{
+  const os_error_t *e = NULL;
+  uint64_t          daif, state, sent = 0;
+
+  *done = 0;
+  if (!tx->stream && (int64_t)length > tx->bytes_most)
+    return kernel_error(0x4F9, "MQMessageSize:That message is longer than the queue's messages");
+  while (e == NULL && (sent < length || (length == 0 && sent == 0 && !tx->stream))) {
+    /* A datagram whole, a stream in pieces as room allows. */
+    uint64_t   piece = tx->stream ? length - sent : length;
+    message_t *m;
+    if (tx->stream && piece > (uint64_t)tx->bytes_most / 4)
+      piece = (uint64_t)tx->bytes_most / 4;
+    if ((m = system_heap_claim(sizeof *m + piece)) == NULL)
+      return sent != 0 ? NULL : kernel_error(0x184, "NoSpace:Not enough memory for a message");
+    memcpy(m->bytes, (const void *)(uintptr_t)(buffer + sent), piece);
+    m->length = piece;
+    m->start = 0;
+    m->priority = 0;
+    m->next = NULL;
+
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&lock);
+    for (;;) {
+      if (tx->reader_gone) {
+        e = (const os_error_t *)1;        /* broken, said below */
+        break;
+      }
+      if (tx->bytes + (int64_t)piece <= tx->bytes_most)
+        break;
+      if (non_blocking || (tx->stream && sent != 0)) {
+        e = (const os_error_t *)2;        /* would wait */
+        break;
+      }
+      if ((e = wait_on(tx, false, 0, &state, daif)) != NULL)
+        break;
+    }
+    if (e == NULL) {
+      message_t **at = &tx->first;
+      while (*at != NULL)
+        at = &(*at)->next;
+      *at = m;
+      tx->count++;
+      tx->bytes += (int64_t)piece;
+      wake_all(tx);
+      m = NULL;
+      sent += piece;
+    }
+    spinlock_release(&lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    if (m != NULL)
+      system_heap_free(m);
+    if (length == 0)
+      break;
+  }
+  if (sent != 0)
+    epoll_changed();
+  *done = sent;
+  if (e == (const os_error_t *)1)
+    return sent != 0 ? NULL : broken(tx->stream);
+  if (e == (const os_error_t *)2)
+    return sent != 0 ? NULL : kernel_error(0x4C8, "PipeFull:There is no room in that pipe yet");
+  return sent != 0 ? NULL : e;
+}
+
+const os_error_t *mqueue_pair_read(mqueue_t *rx, uint64_t buffer, uint64_t length,
+                                   bool non_blocking, uint64_t *done)
+{
+  const os_error_t *e = NULL;
+  uint64_t          daif, state, n;
+  message_t        *m = NULL;
+
+  *done = 0;
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&lock);
+  while (rx->count == 0) {
+    if (rx->writer_gone)
+      break;                              /* the end of the file */
+    if (non_blocking)
+      e = kernel_error(0x4C6, "PipeEmpty:There is nothing to read yet");
+    else
+      e = wait_on(rx, true, 0, &state, daif);
+    if (e != NULL)
+      break;
+  }
+  if (e == NULL && rx->count != 0) {
+    m = rx->first;
+    rx->first = m->next;
+    rx->count--;
+    rx->bytes -= (int64_t)(m->length - m->start);
+  }
+  spinlock_release(&lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  if (e != NULL || m == NULL)
+    return e;
+  n = m->length - m->start;
+  if (n > length)
+    n = length;
+  memcpy((void *)(uintptr_t)buffer, m->bytes + m->start, n);
+  *done = n;
+  if (rx->stream && m->start + n < m->length) {
+    /* The rest of it goes back where it was, at the front. */
+    m->start += n;
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&lock);
+    m->next = rx->first;
+    rx->first = m;
+    rx->count++;
+    rx->bytes += (int64_t)(m->length - m->start);
+    spinlock_release(&lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  } else {
+    system_heap_free(m);                  /* a datagram's rest is dropped */
+  }
+  /* Room for the writer. */
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&lock);
+  wake_all(rx);
+  spinlock_release(&lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  epoll_changed();
+  return NULL;
+}
+
+/* SocketPair: R1 1 a stream, 2 datagrams, with SOCK_NONBLOCK (&800) and
+ * SOCK_CLOEXEC (&80000) added; R0 and R1 out the two descriptors. */
+static const os_error_t *socket_pair(swi_t *s, process_t *me)
+{
+  unsigned          how = (unsigned)s->r[1], type = how & 0xFu, fd0 = 0, fd1 = 0;
+  bool              stream = type == 1;
+  mqueue_t         *ab, *ba;
+  open_file_t      *a, *b;
+  const os_error_t *e;
+  unsigned          flags = O_RDWR | (how & O_NONBLOCK);
+  bool              cloexec = (how & O_CLOEXEC) != 0;
+
+  if ((type != 1 && type != 2 && type != 5) || (how & ~(0xFu | O_NONBLOCK | O_CLOEXEC)))
+    return kernel_error(0x4F1, "MQBadReason:Bad OS_MessageQueue call");
+  ab = pair_queue(stream);
+  ba = pair_queue(stream);
+  a = descriptor_open_file(NULL, flags, 0);
+  b = descriptor_open_file(NULL, flags, 0);
+  if (ab == NULL || ba == NULL || a == NULL || b == NULL) {
+    system_heap_free(ab);
+    system_heap_free(ba);
+    system_heap_free(a);
+    system_heap_free(b);
+    return kernel_error(0x184, "NoSpace:Not enough memory for a socket pair");
+  }
+  __atomic_add_fetch(&queues, 2, __ATOMIC_RELAXED);
+  /* Each queue is held by both ends: one reads it, the other writes it.
+   * Both are on the list, unnamed, for mqueue_interrupt. */
+  ab->refs = ba->refs = 2;
+  {
+    uint64_t state = spinlock_acquire(&lock);
+    ab->next = all;
+    ba->next = ab;
+    all = ba;
+    spinlock_release(&lock, state);
+  }
+  a->kind = b->kind = DESCRIPTOR_SOCKPAIR;
+  a->mqueue = ba;                         /* a reads what b writes */
+  a->mqueue_peer = ab;
+  b->mqueue = ab;
+  b->mqueue_peer = ba;
+  a->terminal = b->terminal = type;       /* the socket's type, for SO_TYPE */
+  if ((e = descriptor_give(me, a, cloexec, &fd0)) != NULL) {
+    descriptor_drop(b);
+    descriptor_drop(a);
+    return e;
+  }
+  if ((e = descriptor_give(me, b, cloexec, &fd1)) != NULL) {
+    descriptor_drop(b);
+    descriptor_close(me, fd0);
+    return e;
+  }
+  s->r[0] = fd0;
+  s->r[1] = fd1;
+  return NULL;
+}
+
+const os_error_t *swi_message_queue(swi_t *s)
+{
+  process_t        *me = process_self();
+  mqueue_t         *q;
+  unsigned          flags;
+  const os_error_t *e;
+  uint64_t          state;
+
+  if (me == NULL)
+    return kernel_error(0x4F0, "MQNotProgram:OS_MessageQueue is for programs");
+  switch ((uint32_t)s->r[0]) {
+  case 0:                                  /* Open */
+    return mq_open(s, me);
+  case 1:                                  /* Unlink */
+    return mq_unlink(s);
+  case 6:                                  /* SocketPair */
+    return socket_pair(s, me);
+  case 7: {                                /* SocketInfo: getsockopt's answers */
+    int type = descriptor_socket_type(me, (unsigned)s->r[1]);
+    if (type < 0)
+      return kernel_error(0x4F7, "MQNotQueue:That descriptor is not a message queue");
+    s->r[0] = (uint64_t)type;             /* 0: open, but not a socket */
+    s->r[1] = PAIR_BUFFER;                /* SO_SNDBUF */
+    s->r[2] = PAIR_BUFFER;                /* SO_RCVBUF */
+    return NULL;
+  }
+  case 2:                                  /* Send */
+  case 3:                                  /* Receive */
+  case 4:                                  /* Notify */
+  case 5:                                  /* Attributes */
+    /* R2 for Attributes: -1 to leave the flags, else O_NONBLOCK or 0. */
+    if ((q = descriptor_mqueue(me, (unsigned)s->r[1], &flags,
+                               (uint32_t)s->r[0] == 5 ? (int64_t)s->r[2] : -1)) == NULL)
+      return bad_descriptor();
+    switch ((uint32_t)s->r[0]) {
+    case 2:
+      e = mq_send(s, me, q, flags);
+      break;
+    case 3:
+      e = mq_receive(s, q, flags);
+      break;
+    case 4:
+      e = mq_notify(s, me, q);
+      break;
+    default:
+      state = spinlock_acquire(&lock);
+      s->r[0] = flags & O_NONBLOCK;
+      s->r[1] = (uint64_t)q->most;
+      s->r[2] = (uint64_t)q->size;
+      s->r[3] = (uint64_t)q->count;
+      spinlock_release(&lock, state);
+      e = NULL;
+      break;
+    }
+    mqueue_put(q);
+    return e;
+  default:
+    return kernel_error(0x4F1, "MQBadReason:Bad OS_MessageQueue call");
+  }
+}

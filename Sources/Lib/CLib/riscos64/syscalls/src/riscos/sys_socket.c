@@ -255,15 +255,18 @@ hidden long __riscos_sys_socket(long n, long a, long b, long c, long d, long e, 
 {
 	long h = -1, flags, level, name;
 
+	if (n != SYS_socket && n != SYS_socketpair && !RISCOS_IS_SOCKET(a))
+		return __riscos_unix_pair(n, a, b, c, d, e, f);
 	if (n != SYS_socket && n != SYS_socketpair && (h = handle(a)) < 0)
-		return RISCOS_IS_SOCKET(a) ? -EBADF : -ENOTSOCK;
+		return -EBADF;
 	switch (n) {
 	case SYS_socket:
 		if (a != AF_INET) return -EAFNOSUPPORT;
 		if (b & ~(0xf | SOCK_NONBLOCK | SOCK_CLOEXEC)) return -EINVAL;
 		return made(sock(Socket_Creat, a, b & 0xf, c, 0, 0, 0), b);
 	case SYS_socketpair:
-		return -ENOSYS;                    /* AF_UNIX is not in the module */
+		/* AF_UNIX: the kernel's (sys_unix.c), not the Internet module's. */
+		return __riscos_unix_pair(n, a, b, c, d, e, f);
 	case SYS_bind:
 		return (flags = sock(Socket_Bind, h, b, c, 0, 0, 0)) < 0 ? flags : 0;
 	case SYS_listen:
