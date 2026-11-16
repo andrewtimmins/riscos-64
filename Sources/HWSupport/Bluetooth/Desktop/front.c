@@ -280,10 +280,11 @@ static void make_rows(void)
       if (k == 0) {
         /* sprite, centred, filled (white: the box is cleared before the
          * sprite is plotted, so a device whose kind changes does not keep
-         * the old sprite under the new; Andy, 14/11/2026), half size (the
-         * sprites are 34 pixels, 68 OS units, the row 44), indirected */
+         * the old sprite under the new; Andy, 14/11/2026), indirected; one
+         * to one: the devices' sprites are the small icon size, 18
+         * pixels, 36 OS units, in a row of 44 (Desktop.mkres) */
         snprintf(row_sprite[i], sizeof row_sprite[i], "%s", "");
-        ic.flags = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 8) | (1u << 11) |
+        ic.flags = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 8) |
                    (3u << 12) | (7u << 24);
         ic.data[0] = (uint32_t)(uintptr_t)row_sprite[i];
         ic.data[1] = 1;                     /* the Wimp's sprite pool */
