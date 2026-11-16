@@ -66,10 +66,11 @@ $(OBJ)/%.o: c/% $(OBJ)/FreeHdr.h | libraries headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
-# The task: an ELF program at &8000, on CLib.  c.startloop and
-# c.messages, with c.tail, which the module uses too and so is built
+# The task: an ELF program at &8000, on CLib.  c.startloop,
+# c.messages and c.worker (its worker thread), with c.tail, which the module uses too and so is built
 # twice, once for each library.
-TASK_OBJS := $(OBJ)/sdk/startloop.o $(OBJ)/sdk/messages.o $(OBJ)/sdk/tail.o
+TASK_OBJS := $(OBJ)/sdk/startloop.o $(OBJ)/sdk/messages.o $(OBJ)/sdk/tail.o \
+             $(OBJ)/sdk/worker.o
 
 $(OBJ)/sdk/%.o: c/% $(OBJ)/FreeHdr.h $(SDK_LIBC) | headers
 	@mkdir -p $(OBJ)/sdk

@@ -26,7 +26,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module net rfb screen planes encode deflate des input
+SOURCES  := module net rfb screen planes encode deflate des input pool
 OBJECTS  := $(OBJ)/VNCServerHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(OBJ)/resources.s.o
 

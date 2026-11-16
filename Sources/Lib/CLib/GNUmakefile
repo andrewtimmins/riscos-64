@@ -73,8 +73,8 @@ UPSTREAM := $(shell find upstream -type f)
 # on musl's headers unchanged, and there is one kernel.h in the tree.
 KERNELLIB_HEADERS := kernel swis riscos swinums messages services vfs
 KERNELLIB_SOURCES := swi kernel swix messages
-OWN_HEADERS  := appspace filenames filetypes oserror
-OWN_SOURCES  := appspace filenames filetypes oserror
+OWN_HEADERS  := appspace filenames filetypes oserror osthread
+OWN_SOURCES  := appspace filenames filetypes oserror osthread
 LAYER_OBJS   := $(addprefix $(OBJ)/kernellib_,$(addsuffix .o,$(KERNELLIB_SOURCES))) \
                 $(addprefix $(OBJ)/,$(addsuffix .o,$(OWN_SOURCES))) $(OBJ)/errnos.o
 
