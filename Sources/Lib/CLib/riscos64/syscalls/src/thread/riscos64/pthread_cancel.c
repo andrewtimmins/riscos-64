@@ -1,4 +1,4 @@
-/* musl's src/thread/pthread_cancel.c for RiscOS-64, with three changes,
+/* musl's src/thread/pthread_cancel.c for RiscOS-64, with four changes,
  * marked: a cancellation point's call notes its thread's cancel flag for
  * the system-call layer, whose SWIs then go through __riscos_swi_cp; and
  * the handler treats that SWI's window as AArch64's __cp_begin to
@@ -11,6 +11,7 @@
 #include "pthread_impl.h"
 #include "syscall.h"
 #include "../../riscos/riscos.h"
+#include "../../riscos/sys_pthread.h"
 
 hidden long __cancel(), __syscall_cp_asm(), __syscall_cp_c();
 
@@ -119,6 +120,9 @@ static void init_cancellation()
 int pthread_cancel(pthread_t t)
 {
 	static int init;
+	/* RiscOS-64: a thread that has gone (its block unmapped,
+	 * ../../riscos/sys_pthread.c) is ESRCH. */
+	if (__riscos_unmapped(t, sizeof *t)) return ESRCH;
 	if (!init) {
 		init_cancellation();
 		init = 1;

@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include "syscall.h"
 #include "riscos.h"
+#include "sys_mlock.h"
 
 enum { VM_RESERVE = 0, VM_RELEASE = 1, VM_COMMIT = 2, VM_DECOMMIT = 3, VM_PROTECT = 4,
        VM_QUERY = 5, VM_MAPFILE = 6, VM_SYNC = 7 };
@@ -122,6 +123,7 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 		if (a & 4095) return -EINVAL;
 		return protect_range((unsigned long)a, (unsigned long)b, c);
 	case SYS_msync:
+		if ((c & MS_INVALIDATE) && __riscos_mlocked(a, b)) return -EBUSY;   /* sys_mlock.c */
 		return vm(VM_SYNC, a, b, 0, 0, 0, 0, NULL);
 	case SYS_madvise:
 		if (c == MADV_DONTNEED) return dont_need((unsigned long)a, (unsigned long)b);
@@ -135,7 +137,7 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 	case SYS_munlock:
 	case SYS_mlockall:
 	case SYS_munlockall:
-		return 0;                         /* nothing is ever paged out */
+		return __riscos_sys_mlock(n, a, b, c);
 	default:
 		/* mremap, mincore, remap_file_pages, membarrier and the rest. */
 		return -ENOSYS;
