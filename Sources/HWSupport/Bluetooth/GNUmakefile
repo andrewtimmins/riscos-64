@@ -100,7 +100,7 @@ $(WORK)/SetupTask: $(OBJ)/sdk/setup.o $(SDK_LIBC)
 $(WORK)/Setup,e1f: $(WORK)/SetupTask
 	$(CROSS)strip -o $@ $<
 
-$(WORK)/Templates $(WORK)/Sprites,ff9 &: Desktop/mkres
+$(WORK)/Templates $(WORK)/Sprites,ff9 &: Desktop/mkres $(wildcard Desktop/Art/*.png)
 	@mkdir -p $(WORK)
 	@python3 Desktop/mkres $(WORK)/Templates $(WORK)/Sprites,ff9 > /dev/null
 
@@ -115,6 +115,7 @@ RES_EXTRA := $(WORK)/Messages Resources.Bluetooth.Messages \
              $(WORK)/Sprites,ff9 Apps.!Bluetooth.!Sprites \
              $(WORK)/Templates Apps.!Bluetooth.Templates \
              Desktop/Messages Apps.!Bluetooth.Messages \
+             Desktop/Art/LICENSE Apps.!Bluetooth.ArtLicence \
              $(WORK)/Setup,e1f Resources.Bluetooth.!BTSetup.!RunImage \
              Desktop/!BTRun,feb Resources.Bluetooth.!BTSetup.!Run \
              Desktop/!BTBoot,feb Resources.Bluetooth.!BTSetup.!Boot \
