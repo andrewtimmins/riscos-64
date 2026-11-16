@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# The Switcher: the task manager, a program (Tools.mk.program/ld)
-# carried as a file by a module of its own (Tools.mk.resources/mk), which
+# The Switcher: the task manager, a program built on CLib (Tools.mk.sdk/mk;
+# Doc.Plans.SDK, 6) carried as a file by a module of its own, on
+# KernelLib (Tools.mk.resources/mk), which
 # also gives the TaskManager SWIs.
 #
 #   gmake          build work/Switcher (the module) and work/SwitcherTask
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -60,17 +62,21 @@ $(OBJ)/%.o: c/% $(OBJ)/SwitcherHdr.h | libraries headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# The programs, on CLib (Tools.mk.sdk/mk).
+$(OBJ)/sdk/%.o: c/% $(OBJ)/SwitcherHdr.h $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
+
 # The Switcher itself: an ELF program at &8000, entered at the C library's
 # _start.
 # The task's parts, as the 32-bit Switcher's are: the display, the menu,
 # interactive help and the shutdown sequence each in a file of its own.
-TASK_OBJS := $(OBJ)/switcher.o $(OBJ)/display.o $(OBJ)/menus.o $(OBJ)/help.o \
-             $(OBJ)/savebox.o $(OBJ)/usage.o \
-             $(OBJ)/shutdown.o $(OBJ)/info.o
+TASK_OBJS := $(OBJ)/sdk/switcher.o $(OBJ)/sdk/display.o $(OBJ)/sdk/menus.o $(OBJ)/sdk/help.o \
+             $(OBJ)/sdk/savebox.o $(OBJ)/sdk/usage.o \
+             $(OBJ)/sdk/shutdown.o $(OBJ)/sdk/info.o
 
-$(WORK)/SwitcherTask: $(TASK_OBJS) $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(TASK_OBJS) \
-	      $(LIBRARIES) $(LIBGCC)
+$(WORK)/SwitcherTask: $(TASK_OBJS) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # Without its debugging information, and typed &E1F by its name, which is
 # what makes *Run run it (Tools.resgen).
@@ -109,7 +115,7 @@ $(WORK)/Switcher.elf: $(OBJ)/SwitcherHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o 
 $(WORK)/Switcher: $(WORK)/Switcher.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)
