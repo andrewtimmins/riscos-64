@@ -88,7 +88,7 @@ CFLAGS   := $(USE_SDK) -MMD -MP -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow \
 
 comma    := ,
 POSIX_TESTS := t_stdio t_malloc t_math t_printf t_setjmp t_dirent t_pthread t_time t_socket \
-               t_posix t_poll t_poll20
+               t_posix t_poll t_poll20 t_pollmix
 
 .PHONY: all sdk tests ports clean install cxx FORCE
 .SECONDARY:
