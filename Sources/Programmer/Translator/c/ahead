@@ -1,0 +1,623 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* ahead.c: translating ahead of need (ReadMe, "Translating ahead").
+ *
+ * The program's own thread translates a block when it first comes to it
+ * (c.jit translate), and waits while it does.  Workers, threads of the
+ * task on the other CPUs, make the blocks it is likely to come to next:
+ * those the exits of the blocks just made go to, and theirs in turn, a
+ * few deep.  What a worker makes is recorded as made ahead: in the hash
+ * table, so the dispatcher finds it, but in no slot, jump cache entry or
+ * the code map, so nothing reaches it but the dispatcher.  When the
+ * dispatcher first comes to it the words it was made from are compared
+ * with memory (ahead_verify); the same, it is the dispatcher's from then
+ * on, exactly as if the dispatcher had made it then; different, it is
+ * thrown away and made again.  The program's stores need not be watched
+ * for it meanwhile, and translated tasks stay cooperative: the workers
+ * run no guest code and call nothing of the OS but OS_VM, OS_Futex and
+ * OS_Thread.
+ *
+ * Memory.  Each worker takes a piece of the code area of its own
+ * (CHUNK_BYTES, from code_next, a page boundary at each end), kept
+ * read-write while it fills it; each batch it makes starts on a page and
+ * is made read-execute as it is recorded, so no page that holds code the
+ * program may run ever changes protection under it.  Its exit slots come
+ * from a pool of its own (POOL_SLOTS, from nslots).  Everything is taken
+ * under the JIT's lock (h.jitint) and given up when everything is thrown
+ * away (c.jit flush, which waits for the workers first: ahead_quiesce).
+ *
+ * The workers' records and stacks are in a private range of their own at
+ * AHEAD_BASE, which outlives a JIT made afresh. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "riscos.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+
+#include "jitint.h"
+
+#define AHEAD_BASE   0x0000004020000000ull
+#define AHEAD_MAGIC  0x44414841u           /* "AHAD" */
+#define AHEAD_MAX    7u                     /* workers at most: the CPUs but the program's */
+#define AHEAD_STACK  0x00040000u            /* 256 KB each */
+#define AHEAD_STACKS 0x00010000u            /* where the stacks start in the range */
+#define AHEAD_SIZE   (AHEAD_STACKS + AHEAD_MAX * AHEAD_STACK)
+#define QUEUE_LEN    256u                   /* addresses waiting, the newest first */
+#define DEPTH_MAX    4u                     /* exits followed from the dispatcher's own blocks */
+#define CHUNK_BYTES  0x00040000u            /* a worker's piece of the code area */
+#define POOL_SLOTS   (2u * BATCH * SLOTS_SPARE)
+#define PAGE         0x1000u
+
+typedef struct {
+  uintptr_t memory;                         /* the guest's address 0 (arm_cpu_t memory) */
+  uint32_t  pc;
+  uint8_t   r26;
+  uint8_t   depth;                          /* 1: an exit of a block the dispatcher made */
+} item_t;
+
+/* A block a worker has made and not yet recorded. */
+typedef struct {
+  uint32_t     pc;
+  uint32_t     slot0, nslot;
+  uint32_t    *host;
+  unsigned     nsource;
+  jitgen_out_t out;
+  uint32_t     words[SOURCE_WORDS];
+} made_t;
+
+typedef struct {
+  uint32_t     id;                          /* its thread (OS_Thread) */
+  unsigned     index;
+  uint32_t     gen;                         /* the jit_t gen its chunk and pool are from */
+  uint32_t    *chunk, *chunk_end;           /* the rest of its piece of the code area */
+  bool         chunk_new;                   /* not yet made read-write */
+  uint32_t     slot_next, slot_end;         /* the rest of its pool of slots */
+  uint32_t     current;                     /* the address it is making, 0 if none */
+  item_t       item;
+  jitgen_env_t env;
+  made_t       made[BATCH];
+} worker_t;
+
+typedef struct ahead {
+  uint32_t          magic;
+  unsigned          threads;                /* made */
+  volatile uint32_t work;                   /* goes up as work is queued: the workers wait on it */
+  volatile uint32_t busy;                   /* workers with something in hand */
+  volatile uint32_t waiting;                /* the dispatcher waits for busy to be 0 */
+  unsigned          count;                  /* in the queue */
+  item_t            queue[QUEUE_LEN];       /* a stack: the newest is taken first */
+  worker_t          w[AHEAD_MAX];
+} ahead_t;
+
+_Static_assert(sizeof(ahead_t) <= AHEAD_STACKS, "the records fit below the stacks");
+
+static jit_t *const   jit = (jit_t *)(uintptr_t)JIT_BASE;
+static ahead_t *const ahead = (ahead_t *)(uintptr_t)AHEAD_BASE;
+
+/* ---- The OS --------------------------------------------------------------- */
+
+static void futex(unsigned reason, volatile uint32_t *word, uint32_t value)
+{
+  long r[10];
+
+  riscos_clear_regs(r);
+  r[0] = (long)reason;                      /* OS_Futex 0 Wait, 1 Wake: the task's own */
+  r[1] = (long)(uintptr_t)word;
+  r[2] = (long)value;
+  r[3] = -1;
+  (void)riscos_swi(XOS_Bit | OS_Futex, r);
+}
+
+/* The CPUs online (OS_Process 16: the header, then a record for each). */
+static unsigned cpus_online(void)
+{
+  static uint8_t block[64 + 48 * 16];
+  long           r[10];
+  uint32_t       given, size, flags, n = 0;
+
+  riscos_clear_regs(r);
+  r[0] = 16;
+  r[1] = (long)block;
+  r[2] = (long)sizeof block;
+  if (riscos_swi(XOS_Bit | OS_Process, r) & RISCOS_FLAG_V)
+    return 1;
+  memcpy(&size, block + 4, 4);
+  memcpy(&given, block + 12, 4);
+  for (uint32_t k = 0; k < given && 64 + (k + 1) * size <= sizeof block; k++) {
+    memcpy(&flags, block + 64 + k * size + 4, 4);
+    n += flags & 1u;
+  }
+  return n != 0 ? n : 1;
+}
+
+/* Whether thread id is still one of the task's (OS_Thread 10). */
+static bool thread_there(uint32_t id)
+{
+  long r[10];
+
+  riscos_clear_regs(r);
+  r[0] = 10;
+  r[1] = (long)id;
+  return id != 0 && (riscos_swi(XOS_Bit | OS_Thread, r) & RISCOS_FLAG_V) == 0;
+}
+
+/* ---- Attaching ------------------------------------------------------------ */
+
+/* Translator$JITAhead: "off", "on", "check" or a number of workers;
+ * unset or anything else is "on". */
+static unsigned workers_from_variable(bool *check)
+{
+  long     r[10];
+  char     value[16];
+  unsigned n = cpus_online() - 1;
+
+  *check = false;
+  if (n > AHEAD_MAX)
+    n = AHEAD_MAX;
+  riscos_clear_regs(r);
+  r[0] = (long)"Translator$JITAhead";
+  r[1] = (long)value;
+  r[2] = (long)sizeof value - 1;
+  if (riscos_swi(XOS_Bit | OS_ReadVarVal, r) & RISCOS_FLAG_V)
+    return n;
+  if (r[2] < 0 || r[2] >= (long)sizeof value)
+    return n;
+  value[r[2]] = 0;
+  for (long k = r[2]; k > 0 && (unsigned char)value[k - 1] <= ' '; k--)
+    value[k - 1] = 0;
+  if (strcasecmp(value, "off") == 0)
+    return 0;
+  if (strcasecmp(value, "check") == 0)
+    *check = true;
+  else if (value[0] >= '0' && value[0] <= '9' && value[1] == 0)
+    n = (unsigned)(value[0] - '0') <= AHEAD_MAX ? (unsigned)(value[0] - '0') : AHEAD_MAX;
+  return n;
+}
+
+void ahead_attach(jit_t *j, bool fresh)
+{
+  long r[10];
+  bool there = false;
+
+  if (j->ahead != NULL)
+    ahead_quiesce(j);                       /* attached again: nothing in hand from before */
+  j->ahead_workers = workers_from_variable(&j->ahead_check);
+  j->ahead = NULL;
+  if (j->ahead_workers == 0)
+    return;
+  riscos_clear_regs(r);
+  r[0] = 5;                                 /* OS_VM 5: what is there */
+  r[1] = (long)AHEAD_BASE;
+  if (riscos_swi(XOS_Bit | OS_VM, r) & RISCOS_FLAG_V) {
+    j->ahead_workers = 0;
+    return;
+  }
+  if (r[0] == 2 && ahead->magic == AHEAD_MAGIC) {
+    /* A JIT made afresh keeps workers that are still there; any that
+     * are not (a range from before them) are forgotten. */
+    for (unsigned k = 0; k < ahead->threads; k++)
+      there = there || thread_there(ahead->w[k].id);
+    if (there || !fresh) {
+      j->ahead = ahead;
+      return;
+    }
+  }
+  if (r[0] != 0 && !jit_vm(1, AHEAD_BASE, AHEAD_SIZE, 0)) {
+    j->ahead_workers = 0;
+    return;
+  }
+  if (!jit_vm(0, AHEAD_BASE, AHEAD_SIZE, VM_FIXED) ||
+      !jit_vm(2, AHEAD_BASE, AHEAD_SIZE, VM_READ | VM_WRITE)) {
+    (void)jit_vm(1, AHEAD_BASE, AHEAD_SIZE, 0);
+    j->ahead_workers = 0;
+    return;
+  }
+  memset(ahead, 0, sizeof *ahead);
+  ahead->magic = AHEAD_MAGIC;
+  j->ahead = ahead;
+}
+
+/* ---- The queue (the lock held) ------------------------------------------- */
+
+static bool queued(const ahead_t *a, uint32_t pc, bool r26)
+{
+  for (unsigned k = 0; k < a->count; k++)
+    if (a->queue[k].pc == pc && a->queue[k].r26 == r26)
+      return true;
+  for (unsigned k = 0; k < a->threads; k++)
+    if (a->w[k].current == pc && a->w[k].item.r26 == r26)
+      return true;
+  return false;
+}
+
+/* pc, if nothing has it yet; the oldest goes if the queue is full. */
+static bool push(jit_t *j, ahead_t *a, uintptr_t memory, uint32_t pc, bool r26, unsigned depth)
+{
+  if (pc == 0 || jit_lookup(j, pc, r26) != NULL || queued(a, pc, r26))
+    return false;
+  if (a->count == QUEUE_LEN) {
+    memmove(&a->queue[0], &a->queue[1], (QUEUE_LEN - 1) * sizeof a->queue[0]);
+    a->count--;
+  }
+  a->queue[a->count].memory = memory;
+  a->queue[a->count].pc = pc;
+  a->queue[a->count].r26 = r26;
+  a->queue[a->count].depth = (uint8_t)depth;
+  a->count++;
+  return true;
+}
+
+static void worker_main(worker_t *w);
+
+/* The workers asked for, made the first time there is work for them. */
+static void make_threads(jit_t *j, ahead_t *a)
+{
+  while (a->threads < j->ahead_workers) {
+    worker_t *w = &a->w[a->threads];
+    long      r[10];
+
+    memset(w, 0, sizeof *w);
+    w->index = a->threads;
+    riscos_clear_regs(r);
+    r[0] = 0;                               /* OS_Thread 0: Create */
+    r[1] = (long)(uintptr_t)worker_main;
+    r[2] = (long)(uintptr_t)w;
+    r[3] = (long)(AHEAD_BASE + AHEAD_STACKS + (uint64_t)(w->index + 1) * AHEAD_STACK);
+    r[4] = 0;                               /* no TLS: nothing of the C library's is used */
+    r[5] = 1 | 2;                           /* detached; R8 its signal mask */
+    r[6] = 0;                               /* the lowest time-shared priority: spare time */
+    r[7] = -1;                              /* any CPU */
+    /* Every signal blocked but SIGSEGV and SIGBUS (Linux's numbers, bit
+     * n - 1), which its reads of guest memory may take (j->fetch). */
+    r[8] = (long)~((1ul << (11 - 1)) | (1ul << (7 - 1)));
+    if (riscos_swi(XOS_Bit | OS_Thread, r) & RISCOS_FLAG_V) {
+      j->ahead_workers = a->threads;        /* as many as there could be */
+      return;
+    }
+    w->id = (uint32_t)r[0];
+    riscos_clear_regs(r);
+    r[0] = 11;                              /* OS_Thread 11: SetName */
+    r[1] = (long)w->id;
+    r[2] = (long)"Translator ahead";
+    (void)riscos_swi(XOS_Bit | OS_Thread, r);
+    a->threads++;
+  }
+}
+
+static void wake_workers(ahead_t *a)
+{
+  a->work++;
+  futex(1, &a->work, AHEAD_MAX);
+}
+
+void ahead_after_batch(jit_t *j, const arm_cpu_t *c, uint32_t slot0, uint32_t slot1, bool r26)
+{
+  ahead_t *a = j->ahead;
+  bool     any = false;
+
+  if (a == NULL || j->mode != JIT_ON || j->limit != 0)
+    return;
+  /* The latest batch's exits are the likeliest next: taken first. */
+  for (uint32_t s = slot1; s-- > slot0;)
+    any = push(j, a, c->memory, j->slots[s].pc, r26, 1) || any;
+  if (!any)
+    return;
+  make_threads(j, a);
+  wake_workers(a);
+}
+
+void ahead_quiesce(jit_t *j)
+{
+  ahead_t *a = j->ahead;
+
+  if (a == NULL)
+    return;
+  a->count = 0;
+  while (a->busy != 0) {
+    uint32_t busy = a->busy;
+    a->waiting = 1;
+    jit_unlock(j);
+    futex(0, &a->busy, busy);
+    jit_lock(j);
+  }
+  a->waiting = 0;
+}
+
+/* ---- A worker -------------------------------------------------------------- */
+
+/* A slot from the worker's own pool (h.jitgen env slot). */
+static jit_slot_t *pool_slot(void *ctx, uint32_t pc)
+{
+  worker_t   *w = ctx;
+  jit_slot_t *s;
+
+  if (w->slot_next >= w->slot_end)
+    return NULL;
+  s = &jit->slots[w->slot_next++];
+  s->host = (uint64_t)(uintptr_t)jit->slot_stub;
+  s->pc = pc;
+  s->next = 0;
+  return s;
+}
+
+/* Something to make, with the room to make it in: a piece of the code
+ * area, slots and records, taken from what the dispatcher has not used
+ * yet, always leaving it enough for a batch of its own.  The lock held. */
+static bool take(jit_t *j, ahead_t *a, worker_t *w)
+{
+  uint32_t *start;
+
+  if (jit->magic != JIT_MAGIC || w->index >= j->ahead_workers || j->ahead != a ||
+      j->mode != JIT_ON || j->limit != 0)
+    return false;
+  w->item.pc = 0;
+  while (a->count != 0 && w->item.pc == 0) {
+    item_t it = a->queue[--a->count];
+    if (jit_lookup(j, it.pc, it.r26) == NULL)
+      w->item = it;
+  }
+  if (w->item.pc == 0)
+    return false;
+  if (w->gen != j->gen) {
+    w->chunk = w->chunk_end = NULL;
+    w->slot_next = w->slot_end = 0;
+    w->gen = j->gen;
+  }
+  if (w->chunk_end - w->chunk < (ptrdiff_t)BLOCK_WORDS) {
+    start = (uint32_t *)(((uintptr_t)j->code_next + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
+    if (j->code_end - start < (ptrdiff_t)((CHUNK_BYTES + BATCH * BLOCK_WORDS * 4) / 4)) {
+      w->item.pc = 0;
+      return false;                         /* full: the dispatcher throws it all away soon */
+    }
+    w->chunk = start;
+    w->chunk_end = start + CHUNK_BYTES / 4;
+    w->chunk_new = true;
+    j->code_next = w->chunk_end;
+  }
+  if (w->slot_end - w->slot_next < BATCH * SLOTS_SPARE) {
+    if (j->nslots + POOL_SLOTS + BATCH * SLOTS_SPARE > MAX_SLOTS) {
+      w->item.pc = 0;
+      return false;
+    }
+    w->slot_next = j->nslots;
+    w->slot_end = j->nslots + POOL_SLOTS;
+    j->nslots = w->slot_end;
+  }
+  if (j->nblocks + 2 * BATCH > MAX_BLOCKS) {
+    w->item.pc = 0;
+    return false;
+  }
+  jit_env(j, w->item.r26, &w->env);
+  w->env.slot = pool_slot;
+  w->env.ctx = w;
+  w->current = w->item.pc;
+  a->busy++;
+  return true;
+}
+
+/* The block at pc and those its exits go to on the same page, made into
+ * the worker's piece of the code area, without the lock.  How many. */
+static unsigned make_batch(worker_t *w)
+{
+  uint32_t  queue[BATCH], page = w->item.pc & ~(PAGE - 1);
+  unsigned  nq = 0, taken = 0, made = 0;
+  uint32_t *p = w->chunk;
+
+  if (w->chunk_new) {
+    jit_code_protect(w->chunk, w->chunk_end, VM_READ | VM_WRITE);
+    w->chunk_new = false;
+  }
+  queue[nq++] = w->item.pc;
+  while (taken < nq && w->chunk_end - p >= (ptrdiff_t)BLOCK_WORDS) {
+    uint32_t     pc = queue[taken++], slots_before = w->slot_next;
+    unsigned     count = (PAGE - (pc & (PAGE - 1))) / 4;
+    made_t      *m = &w->made[made];
+    a64_t        e;
+    bool         ok = true;
+
+    if (count > JITGEN_MAX)
+      count = JITGEN_MAX;
+    for (unsigned k = 0; k < count && ok; k++) {
+      uint64_t v = jit->fetch((const void *)(w->item.memory + pc + 4 * k));
+      ok = v <= 0xFFFFFFFFull;
+      m->words[k] = (uint32_t)v;
+    }
+    if (!ok)
+      continue;                             /* not there to be read: the dispatcher's, if ever */
+    e.p = e.start = p;
+    e.end = p + BLOCK_WORDS;
+    e.delta = 0;
+    e.full = false;
+    ok = jitgen_block(&w->env, &e, pc, m->words, count, &m->out);
+    if (!ok || m->out.n == 0) {
+      /* As the dispatcher would: the interpreter's, slots given back. */
+      w->slot_next = slots_before;
+      e.p = p;
+      e.full = false;
+      m->out.n = 0;
+      jitgen_interpret(&w->env, &e, pc);
+    }
+    m->pc = pc;
+    m->host = p;
+    m->slot0 = slots_before;
+    m->nslot = w->slot_next - slots_before;
+    m->nsource = count;
+    made++;
+    p += ((unsigned)(e.p - p) + 3) & ~3u;
+    /* Its direct exits on this page, as the dispatcher batches them. */
+    for (uint32_t s = slots_before; s < w->slot_next && nq < BATCH; s++) {
+      uint32_t t = jit->slots[s].pc;
+      bool     seen = false;
+      if ((t & ~(PAGE - 1)) != page)
+        continue;
+      for (unsigned q = 0; q < nq; q++)
+        seen = seen || queue[q] == t;
+      if (!seen)
+        queue[nq++] = t;
+    }
+  }
+  if (made != 0) {
+    /* Executable from here on; the next batch starts on the next page. */
+    jit_code_protect(w->chunk, p, VM_READ | VM_EXECUTE);
+    w->chunk = (uint32_t *)(((uintptr_t)p + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
+    if (w->chunk > w->chunk_end)
+      w->chunk = w->chunk_end;
+  }
+  return made;
+}
+
+/* The batch recorded as made ahead, and its exits queued.  The lock held. */
+static void record_batch(jit_t *j, ahead_t *a, worker_t *w, unsigned made)
+{
+  bool r26 = w->item.r26, any = false;
+
+  for (unsigned k = 0; k < made; k++) {
+    made_t  *m = &w->made[k];
+    block_t *b;
+
+    if (jit_lookup(j, m->pc, r26) != NULL) {
+      j->ahead_wasted++;                    /* the dispatcher came to it first */
+      continue;
+    }
+    b = jit_record(j, m->pc, &m->out, m->host, true);
+    b->r26 = r26;
+    b->orig = m->words[0];
+    b->slot0 = m->slot0;
+    b->nslot = (uint16_t)m->nslot;
+    b->nsource = (uint8_t)m->nsource;
+    memcpy((uint32_t *)(uintptr_t)(JIT_BASE + OFF_SOURCE) + (size_t)(b - j->blocks) * SOURCE_WORDS,
+           m->words, 4 * m->nsource);
+    j->ahead_made++;
+    /* Its exits linked to what the dispatcher has, as it links a batch;
+     * what is not there yet, made in turn. */
+    for (uint32_t s = m->slot0; s < m->slot0 + m->nslot; s++) {
+      block_t *t = jit_lookup(j, j->slots[s].pc, r26);
+      if (t != NULL && !t->ahead)
+        jit_link_slot(j, &j->slots[s], t);
+      else if (t == NULL && w->item.depth < DEPTH_MAX)
+        any = push(j, a, w->item.memory, j->slots[s].pc, r26, w->item.depth + 1u) || any;
+    }
+  }
+  if (any)
+    wake_workers(a);
+}
+
+static void worker_main(worker_t *w)
+{
+  ahead_t *a = ahead;
+  jit_t   *j = jit;
+
+  jit_lock(j);
+  for (;;) {
+    unsigned made;
+
+    if (!take(j, a, w)) {
+      uint32_t seen = a->work;
+      jit_unlock(j);
+      futex(0, &a->work, seen);
+      jit_lock(j);
+      continue;
+    }
+    jit_unlock(j);
+    made = make_batch(w);
+    jit_lock(j);
+    record_batch(j, a, w, made);
+    w->current = 0;
+    if (--a->busy == 0 && a->waiting)
+      futex(1, &a->busy, AHEAD_MAX + 1);
+  }
+}
+
+/* ---- The dispatcher comes to a block made ahead ----------------------------- */
+
+typedef struct {
+  jit_t   *j;
+  uint32_t next, end;
+  bool     bad;
+} replay_t;
+
+/* The slots the worker gave the block, in the order it took them. */
+static jit_slot_t *replay_slot(void *ctx, uint32_t pc)
+{
+  replay_t *r = ctx;
+
+  if (r->next >= r->end || r->j->slots[r->next].pc != pc) {
+    r->bad = true;
+    return NULL;
+  }
+  return &r->j->slots[r->next++];
+}
+
+/* "check": the block made again as the dispatcher would make it now, at
+ * the same address with the same slots, in the staging area, and
+ * compared word for word. */
+static bool same_as_dispatcher(jit_t *j, const block_t *b, const uint32_t *source)
+{
+  jitgen_env_t env;
+  jitgen_out_t out;
+  replay_t     r = { j, b->slot0, b->slot0 + b->nslot, false };
+  const uint32_t *host = j->code + b->host;
+  a64_t        e = { j->staging, j->staging, j->staging + BLOCK_WORDS, host - j->staging, false };
+  bool         ok;
+
+  jit_env(j, b->r26, &env);
+  env.slot = replay_slot;
+  env.ctx = &r;
+  ok = jitgen_block(&env, &e, b->pc, source, b->nsource, &out);
+  if (!ok || out.n == 0) {
+    e.p = j->staging;
+    e.full = false;
+    out.n = 0;
+    jitgen_interpret(&env, &e, b->pc);
+    if (ok)
+      r.bad = r.bad || r.next != b->slot0;  /* nothing translated took no slots */
+    else
+      r.bad = false;                        /* the slots it took were given back */
+  } else
+    r.bad = r.bad || r.next != b->slot0 + b->nslot;
+  if (r.bad || out.n != b->n || e.full)
+    return false;
+  if (out.n != 0 && memcmp(out.off, b->off, (out.n + 1) * sizeof b->off[0]) != 0)
+    return false;
+  return memcmp(j->staging, host, 4 * (size_t)(e.p - j->staging)) == 0;
+}
+
+bool ahead_verify(jit_t *j, const arm_cpu_t *c, block_t *b)
+{
+  const uint32_t *source =
+      (const uint32_t *)(uintptr_t)(JIT_BASE + OFF_SOURCE) + (size_t)(b - j->blocks) * SOURCE_WORDS;
+
+  /* Made for "on" without a limit: what the dispatcher makes now? */
+  if (j->mode != JIT_ON || j->limit != 0)
+    return false;
+  for (unsigned k = 0; k < b->nsource; k++)
+    if (j->fetch((const void *)(uintptr_t)(c->memory + b->pc + 4 * k)) != source[k])
+      return false;
+  if (j->ahead_check) {
+    j->ahead_checked++;
+    if (!same_as_dispatcher(j, b, source)) {
+      j->ahead_differed++;
+      return false;
+    }
+  }
+  return true;
+}
