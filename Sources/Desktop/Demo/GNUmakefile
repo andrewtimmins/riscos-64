@@ -32,7 +32,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all libraries tools clean FORCE
+.PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
 
 all: $(WORK)/WimpDemo
@@ -59,9 +59,12 @@ $(OBJ)/%.o: c/% $(OBJ)/DemoHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/%.o: c/% $(OBJ)/DemoHdr.h $(SDK_LIBC)
+$(OBJ)/sdk/%.o: c/% $(OBJ)/DemoHdr.h $(SDK_LIBC) | headers
 	@mkdir -p $(OBJ)/sdk
-	$(CC) $(SDK_CFLAGS) -I$(OBJ) -x c -c -o $@ $<
+	$(CC) $(SDK_CFLAGS) -I$(OBJ) -I$(WORK)/inc -x c -c -o $@ $<
+
+headers:
+	$(call link_headers,$(WORK)/inc)
 
 # The Filer itself: an ELF program at &8000, entered at the C library's
 # _start.
@@ -78,6 +81,14 @@ $(WORK)/WimpDemo,e1f: $(WORK)/DemoTask
 $(WORK)/Templates: mktemplates
 	@mkdir -p $(WORK)
 	@python3 mktemplates $@ > /dev/null
+
+# The SMP showcase (*WimpDemo SMP): c.smpdemo, the window and the icon
+# bar, and c.smpwork, the workload and its clocks.
+$(WORK)/SMPTask: $(OBJ)/sdk/smpdemo.o $(OBJ)/sdk/smpwork.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/smpdemo.o $(OBJ)/sdk/smpwork.o
+
+$(WORK)/SMPDemo,e1f: $(WORK)/SMPTask
+	$(CROSS)strip -o $@ $<
 
 $(WORK)/TmplTask: $(OBJ)/sdk/tmpldemo.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/tmpldemo.o
@@ -103,6 +114,7 @@ RES_NAME  := WimpDemo
 RES_FILES :=
 RES_EXTRA := $(WORK)/WimpDemo,e1f Resources.WimpDemo.WimpDemo \
              $(WORK)/TmplDemo,e1f Resources.WimpDemo.TmplDemo \
+             $(WORK)/SMPDemo,e1f Resources.WimpDemo.SMPDemo \
              $(WORK)/Templates Resources.WimpDemo.Templates
 # !Example is no longer carried in the ROM (Andy, 12/11/2026: "can we not
 # have these in rom/firmware but on the sd card instead"): it is built here
