@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# The Display Manager: the screen mode chooser, a program
-# (Tools.mk.program/ld) carried as a file by a module of its own
-# (Tools.mk.resources/mk), which also gives *ScreenModes.
+# The Display Manager: the screen mode chooser, a program built on CLib
+# (Tools.mk.sdk/mk; Doc.Plans.SDK, 6) carried as a file by a module of
+# its own, on KernelLib (Tools.mk.resources/mk), which also gives
+# *ScreenModes.
 #
 #   gmake          build work/Display (the module) and work/DisplayTask
 #   gmake clean
 
 include ../../../../Tools/mk/aarch64.mk
+include ../../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -57,11 +59,15 @@ $(OBJ)/%.o: c/% $(OBJ)/DisplayHdr.h | libraries
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# The programs, on CLib (Tools.mk.sdk/mk).
+$(OBJ)/sdk/%.o: c/% $(OBJ)/DisplayHdr.h $(SDK_LIBC)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(OBJ) -x c -c -o $@ $<
+
 # The Display itself: an ELF program at &8000, entered at the C library's
 # _start.
-$(WORK)/DisplayTask: $(OBJ)/display.o $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/display.o \
-	      $(LIBRARIES) $(LIBGCC)
+$(WORK)/DisplayTask: $(OBJ)/sdk/display.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/display.o
 
 # Without its debugging information, and typed &E1F by its name, which is
 # what makes *Run run it (Tools.resgen).
@@ -85,7 +91,7 @@ $(WORK)/Display.elf: $(OBJ)/DisplayHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o \
 $(WORK)/Display: $(WORK)/Display.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)
