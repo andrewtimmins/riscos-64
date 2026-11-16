@@ -57,6 +57,8 @@
 #include "services.h"
 #include "swis.h"
 
+#include "stdlib.h"
+
 #include "SquashHdr.h"
 #include "squash.h"
 
@@ -187,6 +189,121 @@ static _kernel_oserror *swi_compress(_kernel_swi_regs *r)
 
 /* --- Squash_Decompress ---------------------------------------------------- */
 
+/* --- decompressing across the CPUs ------------------------------------------ */
+
+/* A fast decompression of a big input (PARALLEL_LEAST and over) is cut
+ * where the data has a CLEAR (zcat_scan) and the pieces decoded by the
+ * caller and WORKERS workers of this module's (OS_Worker) at once, each
+ * with a table of its own; what comes out is zcat_fast's, byte for byte
+ * (c.decompress).  Compression is not done so: where the compressors
+ * clear their table depends on everything before it (the fast one the
+ * moment the table is full, the restartable one 32 KB after), so pieces
+ * compressed apart would make other bytes, and the format is the
+ * contract (16/11/2026).  One parallel decompression at a time; another
+ * caller meanwhile, or one that cannot sleep, does it alone as before. */
+#define WORKERS        3u
+#define PARALLEL_LEAST (64u * 1024u)
+
+extern void squash_work_entry(void);
+
+static unsigned long worker[WORKERS];
+static uint32_t     *worker_table[WORKERS];
+static volatile int  table_taken[WORKERS];
+static volatile int  job_busy;            /* a parallel decompression is under way */
+
+static struct {
+  const uint8_t      *input;
+  uint32_t            input_length, output_available;
+  uint8_t            *output;
+  const zcat_piece_t *pieces;
+  unsigned            count;
+  volatile unsigned   next, unfinished, inside;
+  volatile int        active, failed;
+  volatile uint32_t   done_word;
+} job;
+
+/* Pieces, until there are none left: by the caller and by each worker. */
+static void do_pieces(uint32_t *table)
+{
+  for (;;) {
+    unsigned i = __atomic_fetch_add(&job.next, 1u, __ATOMIC_ACQ_REL);
+    if (i >= job.count)
+      return;
+    if (!zcat_piece(job.input, job.input_length, job.output, job.output_available, table,
+                    &job.pieces[i]))
+      __atomic_store_n(&job.failed, 1, __ATOMIC_RELEASE);
+    if (__atomic_sub_fetch(&job.unfinished, 1u, __ATOMIC_ACQ_REL) == 0) {
+      __atomic_store_n(&job.done_word, 1u, __ATOMIC_RELEASE);
+      (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&job.done_word, 0x7FFFFFFFL);
+    }
+  }
+}
+
+/* A worker, woken for a job: a table of its own, then pieces. */
+_kernel_oserror *squash_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *squash_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  __atomic_add_fetch(&job.inside, 1u, __ATOMIC_ACQ_REL);
+  if (__atomic_load_n(&job.active, __ATOMIC_ACQUIRE)) {
+    for (unsigned k = 0; k < WORKERS; k++)
+      if (worker_table[k] != NULL && __atomic_exchange_n(&table_taken[k], 1, __ATOMIC_ACQ_REL) == 0) {
+        do_pieces(worker_table[k]);
+        __atomic_store_n(&table_taken[k], 0, __ATOMIC_RELEASE);
+        break;
+      }
+  }
+  __atomic_sub_fetch(&job.inside, 1u, __ATOMIC_ACQ_REL);
+  return NULL;
+}
+
+/* True, with *used, if it was done across the CPUs; false to do it alone. */
+static bool decompress_parallel(const uint8_t *input, uint32_t input_length, uint8_t *output,
+                                uint32_t output_available, uint32_t *table, uint32_t *used)
+{
+  unsigned      room = input_length / 16u + 2u, count = 0;
+  zcat_piece_t *pieces;
+  bool          ok;
+
+  if (input_length < PARALLEL_LEAST || worker[0] == 0 ||
+      __atomic_exchange_n(&job_busy, 1, __ATOMIC_ACQ_REL) != 0)
+    return false;
+  pieces = malloc((size_t)room * sizeof *pieces);
+  if (pieces == NULL ||
+      !zcat_scan(input, input_length, output_available, table, pieces, room, &count, used) ||
+      count < 2) {
+    free(pieces);
+    __atomic_store_n(&job_busy, 0, __ATOMIC_RELEASE);
+    return false;
+  }
+  job.input = input;
+  job.input_length = input_length;
+  job.output = output;
+  job.output_available = output_available;
+  job.pieces = pieces;
+  job.count = count;
+  job.next = 0;
+  job.unfinished = count;
+  job.failed = 0;
+  job.done_word = 0;
+  __atomic_store_n(&job.active, 1, __ATOMIC_RELEASE);
+  for (unsigned k = 0; k < WORKERS; k++)
+    if (worker[k] != 0)
+      (void)_swix(OS_Worker, _INR(0, 1), 1L, worker[k]);
+  do_pieces(table);
+  /* The workers' pieces: asleep if this caller can sleep, else looking. */
+  while (__atomic_load_n(&job.done_word, __ATOMIC_ACQUIRE) == 0)
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&job.done_word, 0L, 10000000L);
+  __atomic_store_n(&job.active, 0, __ATOMIC_RELEASE);
+  while (__atomic_load_n(&job.inside, __ATOMIC_ACQUIRE) != 0)
+    ;                                     /* a worker on its way out */
+  ok = __atomic_load_n(&job.failed, __ATOMIC_ACQUIRE) == 0;
+  free(pieces);
+  __atomic_store_n(&job_busy, 0, __ATOMIC_RELEASE);
+  return ok;
+}
+
 static _kernel_oserror *swi_decompress(_kernel_swi_regs *r)
 {
   uint32_t flags = reg32(r->r[0]);
@@ -218,7 +335,9 @@ static _kernel_oserror *swi_decompress(_kernel_swi_regs *r)
   if (fast) {
     uint32_t used = 0;
 
-    if (zcat_fast(input, input_length, (uint8_t *)(uintptr_t)r->r[4], output_size,
+    if (decompress_parallel(input, input_length, (uint8_t *)(uintptr_t)r->r[4], output_size,
+                            (uint32_t *)(uintptr_t)r->r[1], &used) ||
+        zcat_fast(input, input_length, (uint8_t *)(uintptr_t)r->r[4], output_size,
                   (uint32_t *)(uintptr_t)r->r[1], &used)) {
       r->r[2] += input_length;                /* where input starts */
       r->r[3] = 0;                            /* input remaining */
@@ -260,8 +379,14 @@ _kernel_oserror *squash_init(const char *tail, int podule, void *pw)
 {
   (void)tail;
   (void)podule;
-  (void)pw;
   resourcefiles_register(Resources());
+  for (unsigned k = 0; k < WORKERS; k++) {
+    worker_table[k] = malloc((HSIZE + 1) * sizeof(uint32_t));
+    if (worker_table[k] == NULL ||
+        _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, squash_work_entry, pw, "Squash", -1L,
+              &worker[k]) != NULL)
+      worker[k] = 0;
+  }
   messages_open = _swix(MessageTrans_OpenFile, _INR(0, 2), messages, MESSAGES_FILE, 0L) == NULL;
   return NULL;
 }
@@ -271,6 +396,13 @@ _kernel_oserror *squash_final(int fatal, int podule, void *pw)
   (void)fatal;
   (void)podule;
   (void)pw;
+  for (unsigned k = 0; k < WORKERS; k++) {
+    if (worker[k] != 0)
+      (void)_swix(OS_Worker, _INR(0, 1), 2L, worker[k]);
+    worker[k] = 0;
+    free(worker_table[k]);
+    worker_table[k] = NULL;
+  }
   if (messages_open) {
     messages_open = false;
     (void)_swix(MessageTrans_CloseFile, _IN(0), messages);
