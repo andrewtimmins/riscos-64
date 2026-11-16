@@ -30,12 +30,28 @@
  * The struct hostent is LP64's: h_name, h_aliases, h_addrtype, h_length,
  * h_addr_list, in memory that stays until the entry is thrown out of the
  * cache.  The servers are Inet$Resolvers, numbers separated by spaces
- * (DHCP sets it), each asked in turn, twice round, two seconds each; a
- * name with no dot gets Inet$LocalDomain added.  Answers are kept for
- * their TTL.  Dotted numbers and "localhost" are answered at once.
+ * (DHCP sets it), each asked in turn; a name with no dot gets
+ * Inet$LocalDomain added.  Answers are kept for their TTL.  Dotted
+ * numbers and "localhost" are answered at once.
  *
- * A lookup that does not wait is carried on by a callback that a ticker
- * adds every tenth of a second, through the Socket SWIs.
+ * How long a server is given and how many times round they all are asked
+ * are the 32-bit module's (0.76, read from its object, ResolverBlob
+ * aof.Resolver: the C$$data words cache_delay and cache_retries, set by
+ * *ResolverConfig from Inet$ResolverDelay and Inet$ResolverRetries):
+ * the delay is in seconds, 2 to 60, 5 otherwise; the retries 1 to 10, 2
+ * otherwise.  Each server in turn gets the delay; when all have had it,
+ * another round starts, until there have been as many rounds as retries;
+ * then the lookup fails.  So a lookup ends, answered or not, within
+ * retries x servers x delay, and GetHostByName waits no longer than
+ * that.
+ *
+ * The lookups are carried on by a worker of the module's own (OS_Worker;
+ * Doc.Interface.Programs, "Module workers"), which waits in Socket_Select
+ * for an answer or the next resend, and wakes anyone waiting in
+ * GetHostByName through a futex on done_seq (OS_Futex, shared, which a
+ * thread with no task may wake).  GetHostByName sleeps on it; it used to
+ * spin on the caller's CPU until the lookup ended, whatever the
+ * configuration said.
  */
 
 #include <stdbool.h>
@@ -54,6 +70,7 @@
 #define Socket_Recvfrom 0x41206
 #define Socket_Sendto   0x41209
 #define Socket_Close    0x41210
+#define Socket_Select   0x41211
 #define Socket_Ioctl    0x41212
 #define FIONBIO         0x8004667Eu
 
@@ -66,8 +83,19 @@
 #define ENTRIES   32
 #define SERVERS   3
 #define ADDRS     8
-#define TRY_CS    200u
-#define ROUNDS    2u
+/* cache_delay and cache_retries as the 32-bit module sets them. */
+#define DELAY_DEFAULT_CS   500u
+#define DELAY_MIN_CS       200u
+#define DELAY_MAX_CS       6000u
+#define RETRIES_DEFAULT    2u
+#define RETRIES_MIN        1u
+#define RETRIES_MAX        10u
+
+/* The most the worker sleeps at once, so that Stop is never kept long. */
+#define WAIT_MAX_CS        100u
+
+#define FUTEX_WAIT_SHARED  0x100
+#define FUTEX_WAKE_SHARED  0x101
 
 typedef struct {
   char    *h_name;
@@ -98,12 +126,17 @@ static uint32_t     servers[SERVERS];
 static unsigned     nservers;
 static char         domain[64];
 static long         sock = -1;
-static volatile int held, callback_pending;
-static bool         ticking;
+static volatile int held;
 static uint16_t     next_id = 0x5200;
+static unsigned     delay_cs = DELAY_DEFAULT_CS;
+static unsigned     retries = RETRIES_DEFAULT;
 
-extern void resolver_tick_entry(void);
-extern void resolver_callback_entry(void);
+static unsigned long     worker;          /* its handle; 0 none */
+static volatile uint32_t stopping;
+static volatile uint32_t done_seq;        /* moves as each lookup ends */
+static bool              ended;           /* one ended since done_seq last moved */
+
+extern void resolver_work_entry(void);
 
 static void lock(void)
 {
@@ -158,6 +191,27 @@ static void configure(void)
 
   readvar("Inet$Resolvers", list, sizeof list);
   readvar("Inet$LocalDomain", domain, sizeof domain);
+  /* As 0.76: "Inet$ResolverDelay" in seconds, 2 to 60 or 5; and
+   * "Inet$ResolverRetries", 1 to 10 or 2.  Unset leaves them as they
+   * were. */
+  {
+    char value[16];
+
+    readvar("Inet$ResolverDelay", value, sizeof value);
+    if (value[0] != 0) {
+      long d = strtol(value, NULL, 10) * 100;
+
+      delay_cs = d >= (long)DELAY_MIN_CS && d <= (long)DELAY_MAX_CS ? (unsigned)d
+                                                                     : DELAY_DEFAULT_CS;
+    }
+    readvar("Inet$ResolverRetries", value, sizeof value);
+    if (value[0] != 0) {
+      long r = strtol(value, NULL, 10);
+
+      retries = r >= (long)RETRIES_MIN && r <= (long)RETRIES_MAX ? (unsigned)r
+                                                                 : RETRIES_DEFAULT;
+    }
+  }
   nservers = 0;
   while (*p != 0 && nservers < SERVERS) {
     char    word[20];
@@ -250,6 +304,7 @@ static void send_query(entry_t *e)
   if (nservers == 0 || sock < 0) {
     e->done = true;
     e->status = nservers == 0 ? ENOENT : ENOMEM;
+    ended = true;
     return;
   }
   server = servers[e->tries % nservers];
@@ -339,6 +394,7 @@ static void answer(const uint8_t *m, size_t len)
     at += rdlen;
   }
   e->done = true;
+  ended = true;
   if (naddrs != 0) {
     make_hostent(e, naddrs);
     e->status = 0;
@@ -362,40 +418,98 @@ static void process(void)
     entry_t *e = &cache[i];
     if (!e->used || e->done)
       continue;
-    if (e->tries == 0 || now_cs() - e->sent_at >= TRY_CS) {
-      if (e->tries >= ROUNDS * (nservers != 0 ? nservers : 1)) {
+    if (e->tries == 0 || now_cs() - e->sent_at >= delay_cs) {
+      if (e->tries >= retries * (nservers != 0 ? nservers : 1)) {
         e->done = true;
         e->status = ETIMEDOUT;
+        ended = true;
       } else
         send_query(e);
     }
   }
 }
 
-_kernel_oserror *resolver_callback(_kernel_swi_regs *r, void *pw);
-_kernel_oserror *resolver_callback(_kernel_swi_regs *r, void *pw)
+/* Anyone waiting in GetHostByName woken if a lookup has ended.  Called
+ * with the lock held. */
+static void tell_waiters(void)
+{
+  if (!ended)
+    return;
+  ended = false;
+  __atomic_fetch_add(&done_seq, 1u, __ATOMIC_RELEASE);
+  (void)_swix(OS_Futex, _INR(0, 2), (long)FUTEX_WAKE_SHARED, &done_seq, 0x7FFFFFFFL);
+}
+
+/* Whether a lookup is going on, and the centiseconds until the soonest
+ * resend or giving up.  Called with the lock held. */
+static bool busy_for(unsigned long *wait)
+{
+  unsigned long now = now_cs(), soonest = WAIT_MAX_CS;
+  bool          busy = false;
+
+  for (unsigned i = 0; i < ENTRIES; i++) {
+    const entry_t *e = &cache[i];
+    unsigned long  due;
+
+    if (!e->used || e->done)
+      continue;
+    busy = true;
+    due = e->sent_at + delay_cs;
+    if (now >= due)
+      soonest = 0;
+    else if (due - now < soonest)
+      soonest = due - now;
+  }
+  *wait = soonest;
+  return busy;
+}
+
+/* Socket_Select on the socket, for an answer, for up to cs
+ * centiseconds. */
+static void wait_for_answer(unsigned long cs)
+{
+  uint8_t set[16];
+  int64_t tv[2];
+  long    found = 0;
+  long    s = sock;
+
+  if (s < 0 || s >= (long)sizeof set * 8 || cs == 0)
+    return;
+  memset(set, 0, sizeof set);
+  set[s / 8] |= (uint8_t)(1u << (s % 8));
+  tv[0] = (int64_t)(cs / 100u);
+  tv[1] = (int64_t)(cs % 100u) * 10000;
+  (void)_swix(Socket_Select, _INR(0, 4) | _OUT(0), s + 1, set, NULL, NULL, tv, &found);
+}
+
+/* The worker, each time it is woken: the lookups carried on, answers
+ * read as they come and queries sent again when their server's time is
+ * up, until none is left. */
+_kernel_oserror *resolver_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *resolver_work(_kernel_swi_regs *r, void *pw)
 {
   (void)r;
   (void)pw;
-  __atomic_store_n(&callback_pending, 0, __ATOMIC_RELEASE);
-  lock();
-  process();
-  unlock();
+  while (!__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) {
+    unsigned long wait = 0;
+    bool          busy;
+
+    lock();
+    process();
+    tell_waiters();
+    busy = busy_for(&wait);
+    unlock();
+    if (!busy)
+      break;
+    wait_for_answer(wait != 0 ? wait : 1);
+  }
   return NULL;
 }
 
-_kernel_oserror *resolver_tick(_kernel_swi_regs *r, void *pw);
-_kernel_oserror *resolver_tick(_kernel_swi_regs *r, void *pw)
+static void wake_worker(void)
 {
-  bool busy = false;
-
-  (void)r;
-  for (unsigned i = 0; i < ENTRIES; i++)
-    busy |= cache[i].used && !cache[i].done;
-  if (busy && __atomic_exchange_n(&callback_pending, 1, __ATOMIC_ACQ_REL) == 0)
-    if (_swix(OS_AddCallBack, _INR(0, 1), resolver_callback_entry, pw) != NULL)
-      callback_pending = 0;
-  return NULL;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
 }
 
 /* A lookup started or answered: the status, and the hostent if 0. */
@@ -443,8 +557,9 @@ _kernel_oserror *resolver_init(const char *cmd_tail, int podule_base, void *pw)
   (void)cmd_tail;
   (void)podule_base;
   configure();
-  if (_swix(OS_CallEvery, _INR(0, 2), 9L, resolver_tick_entry, pw) == NULL)
-    ticking = true;
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, resolver_work_entry, pw, "Resolver", -1L,
+            &worker) != NULL)
+    worker = 0;
   return NULL;
 }
 
@@ -452,9 +567,11 @@ _kernel_oserror *resolver_final(int fatal, int podule, void *pw)
 {
   (void)fatal;
   (void)podule;
-  if (ticking)
-    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), resolver_tick_entry, pw);
-  (void)_swix(OS_RemoveCallBack, _INR(0, 1), resolver_callback_entry, pw);
+  (void)pw;
+  __atomic_store_n(&stopping, 1u, __ATOMIC_RELEASE);
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
   if (sock >= 0)
     (void)_swix(Socket_Close, _IN(0), sock);
   sock = -1;
@@ -470,16 +587,37 @@ _kernel_oserror *resolver_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
   (void)pw;
   switch (swi_offset) {
   case 0: {                                 /* GetHostByName: waits */
-    unsigned long until = now_cs() + (ROUNDS * SERVERS + 1) * TRY_CS;
+    unsigned long until;
+    uint32_t      seq = __atomic_load_n(&done_seq, __ATOMIC_ACQUIRE);
+
     lock();
     configure();
+    until = now_cs() + (unsigned long)retries * (nservers != 0 ? nservers : 1) * delay_cs;
     status = lookup((const char *)r->r[1], true, &he);
+    tell_waiters();
     unlock();
-    while (status == EINPROGRESS && now_cs() < until) {
-      for (volatile int i = 0; i < 20000; i++)
-        ;
+    while (status == EINPROGRESS) {
+      unsigned long now = now_cs();
+
+      if (now >= until) {
+        status = ETIMEDOUT;                 /* the configured time is up */
+        break;
+      }
+      wake_worker();
+      /* Asleep until a lookup ends or the time is up.  A caller that may
+       * not wait on a futex (a thread with no task) waits in
+       * Socket_Select instead and carries the lookups on itself. */
+      if (worker == 0 ||
+          _swix(OS_Futex, _INR(0, 3), (long)FUTEX_WAIT_SHARED, &done_seq, (long)seq,
+                (long)((until - now) * 10000000L)) != NULL) {
+        wait_for_answer(until - now < WAIT_MAX_CS ? until - now : WAIT_MAX_CS);
+        lock();
+        process();
+        tell_waiters();
+        unlock();
+      }
+      seq = __atomic_load_n(&done_seq, __ATOMIC_ACQUIRE);
       lock();
-      process();
       status = lookup((const char *)r->r[1], false, &he);
       unlock();
     }
@@ -498,7 +636,10 @@ _kernel_oserror *resolver_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
     if (swi_offset == 1)
       process();
     status = lookup((const char *)r->r[0], swi_offset == 1, &he);
+    tell_waiters();
     unlock();
+    if (status == EINPROGRESS)
+      wake_worker();
     r->r[0] = status;
     r->r[1] = (long)he;
     return NULL;
