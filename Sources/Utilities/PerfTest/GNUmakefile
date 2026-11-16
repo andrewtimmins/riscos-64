@@ -17,10 +17,12 @@
 # the ROM: it is *RMLoaded for a measurement, so that the boot it measures
 # is the boot without it.
 #
-#   gmake          work/PerfTest, the module, carrying work/EditTask,e1f
+#   gmake          work/PerfTest, the module (on KernelLib), carrying
+#                  work/EditTask,e1f, a program built on CLib (Tools.mk.sdk/mk)
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -58,9 +60,13 @@ $(OBJ)/%.o: c/% $(OBJ)/PerfTestHdr.h | libraries
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
-$(WORK)/EditTask.elf: $(OBJ)/edittask.o $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/edittask.o \
-	      $(LIBRARIES) $(LIBGCC)
+# The programs, on CLib (Tools.mk.sdk/mk).
+$(OBJ)/sdk/%.o: c/% $(OBJ)/PerfTestHdr.h $(SDK_LIBC)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(OBJ) -x c -c -o $@ $<
+
+$(WORK)/EditTask.elf: $(OBJ)/sdk/edittask.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/edittask.o
 
 $(WORK)/EditTask,e1f: $(WORK)/EditTask.elf
 	$(CROSS)strip -o $@ $<
@@ -78,7 +84,7 @@ $(WORK)/PerfTest.elf: $(OBJ)/PerfTestHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o 
 $(WORK)/PerfTest: $(WORK)/PerfTest.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)
