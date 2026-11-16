@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "appspace.h"
 #include "kernel.h"
 #include "messages.h"
 #include "stdio.h"
@@ -229,8 +230,10 @@ int main(int argc, char *argv[])
   if ((e = _swix(Wimp_LoadTemplate, _INR(1, 6) | _OUT(1) | _OUT(2), 0L, 0L, 0L, -1L, "Setup", 0L,
                  &wb, &ib)) != NULL)
     give_up("Wimp_LoadTemplate", e);
-  def = malloc((size_t)wb);
-  ind = malloc((size_t)ib);
+  /* Below 4 GB, as the Wimp keeps the addresses in 32-bit words
+   * (Doc.Plans.SDK, 4). */
+  def = appspace_malloc((size_t)wb);
+  ind = appspace_malloc((size_t)ib);
   if (def == NULL || ind == NULL)
     give_up("no memory", NULL);
   if ((e = _swix(Wimp_LoadTemplate, _INR(1, 6), def, ind, ind + ib, -1L, "Setup", pos)) != NULL)

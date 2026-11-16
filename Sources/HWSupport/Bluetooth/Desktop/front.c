@@ -42,6 +42,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "appspace.h"
 #include "kernel.h"
 #include "messages.h"
 #include "stdio.h"
@@ -155,9 +156,10 @@ static int32_t window_from_template(const char *name, bool dialogue)
   if (e != NULL || window_bytes <= 0)
     give_up("Wimp_LoadTemplate (sizes)", e);
   /* Static program data is below 4 GB, which the icons' 32-bit pointers
-   * need; malloc's heap is too (the program's own slot, h.appspace). */
-  window = malloc((size_t)window_bytes);
-  workspace = indirect_bytes > 0 ? malloc((size_t)indirect_bytes) : (char *)"";
+   * need; appspace_malloc's heap is too (the program's own slot, h.appspace;
+   * malloc's, on CLib, is not: Doc.Plans.SDK, 4). */
+  window = appspace_malloc((size_t)window_bytes);
+  workspace = indirect_bytes > 0 ? appspace_malloc((size_t)indirect_bytes) : (char *)"";
   if (window == NULL || workspace == NULL || (uintptr_t)workspace > 0xFFFFFFFFu)
     give_up("no memory for a template", NULL);
   position = 0;
