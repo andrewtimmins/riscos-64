@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Filer_Action: the Filer's action window, a program (Tools.mk.program/ld)
-# carried as a file by a module of its own (Tools.mk.resources/mk), which
+# Filer_Action: the Filer's action window, a program built on CLib
+# (Tools.mk.sdk/mk; Doc.Plans.SDK, 6) carried as a file by a module of
+# its own, on KernelLib (Tools.mk.resources/mk), which
 # gives the *Filer_Action command that starts it.
 #
 #   gmake          build work/FilerAct (the module) and work/FilerActTask
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -60,17 +62,21 @@ $(OBJ)/%.o: c/% $(OBJ)/FilerActHdr.h | libraries headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# The programs, on CLib (Tools.mk.sdk/mk).
+$(OBJ)/sdk/%.o: c/% $(OBJ)/FilerActHdr.h $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
+
 # The action window itself: an ELF program at &8000, entered at the C
 # library's _start.  Its parts are 32-bit RISC OS's (Desktop.FilerAct
 # Makefile, OBJS): actionwind, Initialise, Buttons, memmanage, listfiles
 # and Chains, with dbox and msgs for the RISC_OSLib it used.
-TASK_OBJS := $(OBJ)/initialise.o $(OBJ)/actionwind.o $(OBJ)/buttons.o \
-             $(OBJ)/listfiles.o $(OBJ)/memmanage.o $(OBJ)/chains.o \
-             $(OBJ)/dbox.o $(OBJ)/msgs.o
+TASK_OBJS := $(OBJ)/sdk/initialise.o $(OBJ)/sdk/actionwind.o $(OBJ)/sdk/buttons.o \
+             $(OBJ)/sdk/listfiles.o $(OBJ)/sdk/memmanage.o $(OBJ)/sdk/chains.o \
+             $(OBJ)/sdk/dbox.o $(OBJ)/sdk/msgs.o
 
-$(WORK)/FilerActTask: $(TASK_OBJS) $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(TASK_OBJS) \
-	      $(LIBRARIES) $(LIBGCC)
+$(WORK)/FilerActTask: $(TASK_OBJS) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # Without its debugging information, and typed &E1F by its name, which is
 # what makes *Run run it (Tools.resgen).
@@ -97,7 +103,7 @@ $(WORK)/FilerAct.elf: $(OBJ)/FilerActHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o 
 $(WORK)/FilerAct: $(WORK)/FilerAct.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)
