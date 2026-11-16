@@ -28,29 +28,45 @@
  *
  * The cache is 512 buffers of 4 KB, eight 512-byte sectors each, made
  * as they are first needed, so 2 MB at most.  A buffer is found by a
- * hash of its device and number, and the least recently used one is
- * taken when the cache is full; if that one is dirty, its whole device
- * is written back first.  Each buffer knows which of its eight sectors
- * hold data (valid) and which differ from the disc (dirty), so a write
- * of one sector never has to read the other seven first.
+ * hash of its device and number, and the least recently used one that
+ * is clean and not in a command is taken when the cache is full; if
+ * there is none, dirty sectors are written back first.  Each buffer knows
+ * which of its eight sectors hold data (valid) and which differ from the
+ * disc (dirty), so a write of one sector never has to read the other
+ * seven first.
+ *
+ * Two locks.  lock covers the buffers, the hash and the list, and is
+ * never held while a driver is called; io is held for every command
+ * sent to a driver (one at a time, which is what the SD card allows
+ * anyway), and owns stage, the memory a command's sectors go through.
+ * io is taken before lock, never the other way round.  A buffer in a
+ * command has busy set, and is not taken for anything else until the
+ * command is over; meanwhile its data can still be read, and written,
+ * which only marks it dirty again for the next write-back.
  *
  * Reads.  A miss reads every buffer the request needs, in one command,
  * and when the request starts where the last one on that device ended
- * it reads ahead eight more buffers (32 KB) in the same command.
+ * it reads ahead eight more buffers (32 KB) in the same command; it also
+ * asks the block worker to read the 64 KB after that, so a reader that
+ * goes on through a file finds it in memory while it was busy with the
+ * last piece (prefetch, below).
  *
  * Writes.  A write goes into buffers and marks them dirty; nothing goes
- * to the device then.  The block flusher thread writes a device's dirty
- * sectors back once no write has come to it for a second, sorted, each
- * run of consecutive sectors in one command of up to 64 KB.  A power
- * cut within that second loses what was written in it, as it would on
- * any machine with a disc cache: the FAT and the directory may then
- * disagree with the data, which a check of the card will find.
+ * to the device then.  The block worker writes a device's dirty sectors
+ * back once a quarter of a megabyte of them has built up, or a second
+ * after the last write, sorted, each run of consecutive sectors in one
+ * command of up to 64 KB, with lock free so that the writer goes on
+ * filling the cache meanwhile; a writer that gets a megabyte ahead of
+ * it waits for it.  A failed write-back is said in the log and its
+ * sectors are marked clean anyway (a card that has gone would otherwise
+ * be retried for ever); the first such error is kept for the device and
+ * given to the next blockcache_sync, which is how a file's closer hears
+ * of a write it did not see fail (VFS_Sync).  A power cut before a
+ * write-back loses what had not been written, as on any machine with a
+ * disc cache; FileSwitch syncs on close and flush, as RISC OS promises.
  *
- * One mutex covers it all, and the driver is called with it held: one
- * command at a time per machine, which is what the SD driver allowed
- * anyway.  A device of another sector size, or a loop device (whose
- * sectors are a file on a device that is cached already), goes straight
- * to its driver.
+ * A device of another sector size, or a loop device (whose sectors are a
+ * file on a device that is cached already), goes straight to its driver.
  */
 
 #include <stdbool.h>
@@ -65,6 +81,8 @@
 #include "mutex.h"
 #include "output.h"
 #include "pages.h"
+#include "sched.h"
+#include "spinlock.h"
 #include "string.h"
 #include "thread.h"
 
@@ -75,34 +93,97 @@
 #define HASH_SIZE       1024u
 #define STAGE_BUFFERS   16u                         /* 64 KB: the longest command */
 #define STAGE_SECTORS   (STAGE_BUFFERS * BUFFER_SECTORS)
-#define READ_AHEAD      8u                          /* buffers, on a sequential read */
+#define READ_AHEAD      8u                          /* buffers, in a sequential miss */
+#define PREFETCH        STAGE_BUFFERS               /* buffers, by the worker */
 #define FLUSH_DELAY_CS  100u                        /* a second of no writes */
-#define FLUSH_POLL_CS   10u
+#define DIRTY_START     64u                         /* buffers: 256 KB, the worker starts */
+#define DIRTY_LIMIT     256u                        /* buffers: 1 MB, a writer waits */
 #define FULL            0xFFu                       /* all eight sectors */
 
 typedef struct cbuf {
   blockcache_dev_t *dev;          /* NULL: free */
   uint64_t          index;        /* sector / BUFFER_SECTORS */
   uint8_t           valid, dirty; /* a bit a sector */
+  uint8_t           busy;         /* commands it is in now: not to be taken */
   uint8_t          *data;
   struct cbuf      *hnext;
   struct cbuf      *older, *newer;
 } cbuf_t;
 
 static mutex_t  lock = MUTEX_INIT;
+static mutex_t  io = MUTEX_INIT;
 static cbuf_t   buffers[BUFFERS];
 static unsigned made;                         /* buffers with a page */
 static cbuf_t  *hash[HASH_SIZE];
 static cbuf_t  *newest, *oldest;              /* the buffers with a page */
-static uint8_t *stage;                        /* STAGE_SECTORS, for commands */
-static cbuf_t  *sorted[BUFFERS];
-static bool     flusher_started;
+static uint8_t *stage;                        /* STAGE_SECTORS, under io */
+static uint64_t sorted[BUFFERS];              /* under io */
+static bool     worker_started;
+
+/* What the worker is asked to read ahead: one request, the latest
+ * sequential reader's (under lock). */
+static blockcache_dev_t *prefetch_dev;
+static uint64_t          prefetch_index;
 
 static struct {
   uint64_t reads, writes;                     /* asked of the cache */
   uint64_t hits;                              /* reads met from memory */
   uint64_t driver_reads, driver_writes;       /* commands sent to drivers */
+  uint64_t worker_reads, worker_writes;       /* of those, the worker's */
 } stats;
+
+/* --- waking the worker ---------------------------------------------------- */
+
+/* The worker sleeps until it is kicked or, when something is dirty, until
+ * the time it is next due; a kick that comes while it is busy is kept for
+ * its next look.  The pattern is the kernel pipe's and futex's (c.pipe,
+ * c.futex): the state set and the thread put where its waker finds it
+ * under a spinlock, with interrupts masked, before it blocks. */
+static spinlock_t kick_lock = SPINLOCK_INIT;
+static thread_t  *worker_thread;
+static bool       kicked, asleep, asleep_timed;
+
+static void kick(void)
+{
+  uint64_t state = spinlock_acquire(&kick_lock);
+
+  kicked = true;
+  if (asleep) {
+    asleep = false;
+    if (asleep_timed)
+      (void)sched_wake_sleeper(worker_thread);   /* false: its time came first */
+    else
+      sched_wake(worker_thread);
+  }
+  spinlock_release(&kick_lock, state);
+}
+
+/* wake_at: nanoseconds on the monotonic clock, or 0 to wait for a kick. */
+static void wait_for_kick(uint64_t wake_at)
+{
+  thread_t *self = thread_self();
+  uint64_t  daif, state;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&kick_lock);
+  if (!kicked) {
+    asleep = true;
+    asleep_timed = wake_at != 0;
+    if (asleep_timed)
+      sched_sleep_prepare(wake_at);
+    else
+      self->state = THREAD_BLOCKED;
+    self->waits_for = "work for the block cache";
+    spinlock_release(&kick_lock, state);
+    sched_block();
+    self->waits_for = NULL;
+    state = spinlock_acquire(&kick_lock);
+    asleep = false;
+  }
+  kicked = false;
+  spinlock_release(&kick_lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
 
 /* --- the list and the hash ------------------------------------------------ */
 
@@ -161,127 +242,6 @@ static void make_oldest(cbuf_t *b)
   oldest = b;
 }
 
-/* --- writing back --------------------------------------------------------- */
-
-static const os_error_t *driver_write(blockcache_dev_t *c, uint64_t sector, uint32_t count,
-                                      const void *from)
-{
-  stats.driver_writes++;
-  return c->driver->write(c->driver->handle, sector, count, from);
-}
-
-static const os_error_t *driver_read(blockcache_dev_t *c, uint64_t sector, uint32_t count,
-                                     void *to)
-{
-  stats.driver_reads++;
-  return c->driver->read(c->driver->handle, sector, count, to);
-}
-
-static void sort_by_index(unsigned n)
-{
-  for (unsigned i = 1; i < n; i++) {
-    cbuf_t  *b = sorted[i];
-    unsigned j = i;
-    while (j > 0 && sorted[j - 1]->index > b->index) {
-      sorted[j] = sorted[j - 1];
-      j--;
-    }
-    sorted[j] = b;
-  }
-}
-
-/* With the lock held: write c's dirty sectors back, in order, each run
- * of consecutive sectors as one command.  A run that fails is said in
- * the log and its sectors are marked clean anyway: a card that has gone
- * would otherwise be retried every second for ever.  The data stays in
- * the cache, so what was written still reads back until it is evicted. */
-static const os_error_t *flush_device(blockcache_dev_t *c)
-{
-  const os_error_t *first_error = NULL;
-  unsigned          n = 0;
-  uint64_t          run_start = 0;
-  uint32_t          run_length = 0;
-
-  if (c->dirty == 0)
-    return NULL;
-  for (unsigned i = 0; i < made; i++)
-    if (buffers[i].dev == c && buffers[i].dirty != 0)
-      sorted[n++] = &buffers[i];
-  sort_by_index(n);
-
-  for (unsigned i = 0; i <= n; i++) {
-    cbuf_t *b = i < n ? sorted[i] : NULL;
-
-    for (unsigned s = 0; s < BUFFER_SECTORS || b == NULL; s++) {
-      uint64_t at = b != NULL ? b->index * BUFFER_SECTORS + s : 0;
-      bool     dirty = b != NULL && (b->dirty & (1u << s)) != 0;
-
-      /* End the run here if this sector does not extend it. */
-      if (run_length != 0 &&
-          (b == NULL || (dirty && (at != run_start + run_length ||
-                                   run_length == STAGE_SECTORS)) ||
-           (!dirty && at == run_start + run_length))) {
-        const os_error_t *e = driver_write(c, run_start, run_length, stage);
-        if (e != NULL) {
-          klog("block: a write of %u sectors at %llu failed and is lost: %s",
-               (unsigned)run_length, (unsigned long long)run_start, e->errmess);
-          if (first_error == NULL)
-            first_error = e;
-        }
-        run_length = 0;
-      }
-      if (b == NULL)
-        break;
-      if (dirty) {
-        if (run_length == 0)
-          run_start = at;
-        memcpy(stage + (size_t)run_length * SECTOR_SIZE, b->data + s * SECTOR_SIZE,
-               SECTOR_SIZE);
-        run_length++;
-      }
-    }
-    if (b != NULL)
-      b->dirty = 0;
-  }
-  c->dirty = 0;
-  return first_error;
-}
-
-/* --- finding room --------------------------------------------------------- */
-
-/* With the lock held: a buffer for c's buffer index, empty, hashed and
- * most recently used; NULL only if there is no memory at all. */
-static cbuf_t *take(blockcache_dev_t *c, uint64_t index)
-{
-  cbuf_t *b = NULL;
-
-  if (made < BUFFERS && (oldest == NULL || oldest->dev != NULL)) {
-    uint64_t pa = pages_alloc(1);
-    if (pa != 0) {
-      b = &buffers[made++];
-      b->data = phys_to_virt(pa);
-    }
-  }
-  if (b == NULL) {
-    b = oldest;
-    if (b == NULL)
-      return NULL;
-    if (b->dirty != 0)
-      (void)flush_device(b->dev);
-    unhash(b);
-  }
-  b->dev = c;
-  b->index = index;
-  b->valid = b->dirty = 0;
-  {
-    unsigned h = bucket(c, index);
-    b->hnext = hash[h];
-    hash[h] = b;
-  }
-  touch(b);
-  return b;
-}
-
 /* Sectors of buffer index that are on the device at all: the last
  * buffer of a device whose size is not a multiple of eight is short,
  * and the sectors past the end are counted valid so it is never read. */
@@ -296,20 +256,338 @@ static uint8_t beyond_end(const blockcache_dev_t *c, uint64_t index)
   return mask;
 }
 
-/* --- the flusher ---------------------------------------------------------- */
+static bool whole(const blockcache_dev_t *c, const cbuf_t *b)
+{
+  return b != NULL && (b->valid | beyond_end(c, b->index)) == FULL;
+}
 
-static void flusher(void *arg)
+/* --- the drivers ---------------------------------------------------------- */
+
+static bool on_worker(void)
+{
+  return worker_thread != NULL && thread_self() == worker_thread;
+}
+
+static const os_error_t *driver_write(blockcache_dev_t *c, uint64_t sector, uint32_t count,
+                                      const void *from)
+{
+  __atomic_add_fetch(&stats.driver_writes, 1, __ATOMIC_RELAXED);
+  if (on_worker())
+    __atomic_add_fetch(&stats.worker_writes, 1, __ATOMIC_RELAXED);
+  return c->driver->write(c->driver->handle, sector, count, from);
+}
+
+static const os_error_t *driver_read(blockcache_dev_t *c, uint64_t sector, uint32_t count,
+                                     void *to)
+{
+  __atomic_add_fetch(&stats.driver_reads, 1, __ATOMIC_RELAXED);
+  if (on_worker())
+    __atomic_add_fetch(&stats.worker_reads, 1, __ATOMIC_RELAXED);
+  return c->driver->read(c->driver->handle, sector, count, to);
+}
+
+/* --- writing back --------------------------------------------------------- */
+
+static void sort_indexes(unsigned n)
+{
+  for (unsigned i = 1; i < n; i++) {
+    uint64_t v = sorted[i];
+    unsigned j = i;
+    while (j > 0 && sorted[j - 1] > v) {
+      sorted[j] = sorted[j - 1];
+      j--;
+    }
+    sorted[j] = v;
+  }
+}
+
+/* With io held and lock not: write c's dirty sectors back, in order,
+ * each run of consecutive sectors as one command, lock let go while each
+ * command runs.  Every sector dirty when this starts is written (or has
+ * failed) when it returns; what is written meanwhile waits for the next.
+ * The first error of this pass is returned, and kept for blockcache_sync
+ * if none is kept already. */
+static const os_error_t *write_back(blockcache_dev_t *c)
+{
+  const os_error_t *first_error = NULL;
+  unsigned          n = 0, i = 0;
+
+  mutex_lock(&lock);
+  for (unsigned k = 0; k < made; k++)
+    if (buffers[k].dev == c && buffers[k].dirty != 0)
+      sorted[n++] = buffers[k].index;
+  mutex_unlock(&lock);
+  sort_indexes(n);
+
+  while (i < n) {
+    cbuf_t           *pinned[STAGE_BUFFERS + 1];
+    unsigned          pins = 0;
+    uint64_t          run_start = 0;
+    uint32_t          run_length = 0;
+    const os_error_t *e = NULL;
+
+    /* One run: the dirty sectors from here that follow on from each
+     * other, up to 64 KB.  A buffer whose dirty sectors do not all fit
+     * keeps the rest, and the next run starts with it. */
+    mutex_lock(&lock);
+    while (i < n) {
+      cbuf_t *b = lookup(c, sorted[i]);
+      bool    ended = false;
+
+      if (b != NULL && b->dirty != 0) {
+        bool used = false;
+        for (unsigned s = 0; s < BUFFER_SECTORS; s++) {
+          uint64_t at = b->index * BUFFER_SECTORS + s;
+          if ((b->dirty & (1u << s)) == 0)
+            continue;
+          if (run_length != 0 &&
+              (at != run_start + run_length || run_length == STAGE_SECTORS)) {
+            ended = true;
+            break;
+          }
+          if (run_length == 0)
+            run_start = at;
+          memcpy(stage + (size_t)run_length * SECTOR_SIZE, b->data + s * SECTOR_SIZE,
+                 SECTOR_SIZE);
+          run_length++;
+          b->dirty &= (uint8_t)~(1u << s);
+          used = true;
+        }
+        if (used) {
+          b->busy++;
+          pinned[pins++] = b;
+          if (b->dirty == 0 && c->dirty > 0)
+            c->dirty--;
+        }
+      }
+      if (ended)
+        break;
+      i++;
+    }
+    mutex_unlock(&lock);
+
+    if (run_length != 0)
+      e = driver_write(c, run_start, run_length, stage);
+
+    mutex_lock(&lock);
+    for (unsigned k = 0; k < pins; k++)
+      pinned[k]->busy--;
+    if (e != NULL) {
+      if (!c->failed) {
+        c->failed = true;
+        c->failure.errnum = e->errnum;
+        strncpy(c->failure.errmess, e->errmess, sizeof c->failure.errmess - 1);
+        c->failure.errmess[sizeof c->failure.errmess - 1] = 0;
+      }
+      if (first_error == NULL)
+        first_error = &c->failure;
+    }
+    mutex_unlock(&lock);
+    if (e != NULL)
+      klog("block: a write of %u sectors at %llu on %s failed and is lost: %s",
+           (unsigned)run_length, (unsigned long long)run_start,
+           c->driver->name != NULL ? c->driver->name : "a device", e->errmess);
+  }
+  return first_error;
+}
+
+/* With io held and lock not: write back every device that has anything
+ * dirty (the cache is full of dirty or busy buffers). */
+static void write_back_all(void)
+{
+  for (;;) {
+    blockcache_dev_t *d = NULL;
+
+    mutex_lock(&lock);
+    for (unsigned k = 0; k < made && d == NULL; k++)
+      if (buffers[k].dev != NULL && buffers[k].dev->dirty != 0)
+        d = buffers[k].dev;
+    mutex_unlock(&lock);
+    if (d == NULL)
+      return;
+    (void)write_back(d);
+  }
+}
+
+/* --- finding room --------------------------------------------------------- */
+
+/* With lock held: a buffer for c's buffer index, empty, hashed and most
+ * recently used; NULL if none can be had without a write-back first
+ * (every buffer dirty or in a command), or with no memory at all. */
+static cbuf_t *take(blockcache_dev_t *c, uint64_t index)
+{
+  cbuf_t *b = NULL;
+
+  if (made < BUFFERS) {
+    uint64_t pa = pages_alloc(1);
+    if (pa != 0) {
+      b = &buffers[made++];
+      b->data = phys_to_virt(pa);
+    }
+  }
+  if (b == NULL) {
+    for (b = oldest; b != NULL; b = b->newer)
+      if (b->dirty == 0 && b->busy == 0)
+        break;
+    if (b == NULL)
+      return NULL;
+    unhash(b);
+  }
+  b->dev = c;
+  b->index = index;
+  b->valid = b->dirty = b->busy = 0;
+  {
+    unsigned h = bucket(c, index);
+    b->hnext = hash[h];
+    hash[h] = b;
+  }
+  touch(b);
+  return b;
+}
+
+/* --- reading -------------------------------------------------------------- */
+
+/* With io held and lock not: read buffers index onwards into the cache,
+ * up to wanted of them, in one command, starting at the first that is
+ * not whole and stopping at the next that is.  Sectors that are dirty in
+ * the cache keep the cache's data. */
+static const os_error_t *fill(blockcache_dev_t *c, uint64_t index, unsigned wanted)
+{
+  cbuf_t           *got[STAGE_BUFFERS];
+  unsigned          n = 0;
+  uint64_t          first, last;
+  const os_error_t *e;
+
+  if (wanted > STAGE_BUFFERS)
+    wanted = STAGE_BUFFERS;
+
+  for (unsigned tries = 0;; tries++) {
+    mutex_lock(&lock);
+    /* Whole already (another reader, or the worker, got there first). */
+    while (wanted > 0 && index * BUFFER_SECTORS < c->sectors && whole(c, lookup(c, index))) {
+      index++;
+      wanted--;
+    }
+    for (n = 0; n < wanted; n++) {
+      uint64_t i = index + n;
+      cbuf_t  *b;
+
+      if (i * BUFFER_SECTORS >= c->sectors)
+        break;
+      b = lookup(c, i);
+      if (b != NULL && n > 0 && whole(c, b))
+        break;
+      if (b == NULL && (b = take(c, i)) == NULL)
+        break;
+      touch(b);
+      b->busy++;
+      got[n] = b;
+    }
+    if (n > 0 || wanted == 0 || index * BUFFER_SECTORS >= c->sectors || tries == 2) {
+      mutex_unlock(&lock);
+      break;
+    }
+    /* No room: every buffer is dirty or busy.  Write back and look again. */
+    mutex_unlock(&lock);
+    write_back_all();
+  }
+  if (n == 0)
+    return wanted == 0 || index * BUFFER_SECTORS >= c->sectors
+             ? NULL
+             : kernel_error(0x448, "NoMemory:Not enough memory for the filing system");
+
+  first = index * BUFFER_SECTORS;
+  last = (index + n) * BUFFER_SECTORS;
+  if (last > c->sectors)
+    last = c->sectors;
+  e = driver_read(c, first, (uint32_t)(last - first), stage);
+
+  mutex_lock(&lock);
+  for (unsigned j = 0; j < n; j++) {
+    cbuf_t *b = got[j];
+    b->busy--;
+    if (e != NULL) {
+      /* Nothing new is kept from a failed read. */
+      if (b->valid == 0 && b->dirty == 0 && b->busy == 0) {
+        unhash(b);
+        b->dev = NULL;
+        make_oldest(b);
+      }
+      continue;
+    }
+    for (unsigned s = 0; s < BUFFER_SECTORS; s++)
+      if ((b->dirty & (1u << s)) == 0 && (b->index * BUFFER_SECTORS + s) < last)
+        memcpy(b->data + s * SECTOR_SIZE, stage + ((size_t)j * BUFFER_SECTORS + s) * SECTOR_SIZE,
+               SECTOR_SIZE);
+    b->valid = FULL;
+  }
+  mutex_unlock(&lock);
+  return e;
+}
+
+/* --- the worker ----------------------------------------------------------- */
+
+static void worker(void *arg)
 {
   (void)arg;
   for (;;) {
-    thread_sleep(FLUSH_POLL_CS);
-    mutex_lock(&lock);
-    for (unsigned i = 0; i < made; i++) {
-      blockcache_dev_t *c = buffers[i].dev;
-      if (c != NULL && c->dirty != 0 && clock_centiseconds() - c->last_write >= FLUSH_DELAY_CS)
-        (void)flush_device(c);
+    uint64_t now_cs, due_cs = 0;
+    bool     again = false;
+
+    /* io first: a device being forgotten takes it too, so none of the
+     * devices seen below can go while the worker works on it. */
+    mutex_lock(&io);
+
+    {
+      blockcache_dev_t *pd;
+      uint64_t          pi;
+      mutex_lock(&lock);
+      pd = prefetch_dev;
+      pi = prefetch_index;
+      prefetch_dev = NULL;
+      mutex_unlock(&lock);
+      if (pd != NULL)
+        (void)fill(pd, pi, PREFETCH);    /* a reader that wants it reads it itself */
     }
+
+    for (;;) {
+      blockcache_dev_t *d = NULL;
+
+      now_cs = clock_centiseconds();
+      mutex_lock(&lock);
+      for (unsigned k = 0; k < made && d == NULL; k++) {
+        blockcache_dev_t *c = buffers[k].dev;
+        if (c != NULL && c->dirty != 0 &&
+            (c->dirty >= DIRTY_START || now_cs - c->last_write >= FLUSH_DELAY_CS))
+          d = c;
+      }
+      mutex_unlock(&lock);
+      if (d == NULL)
+        break;
+      (void)write_back(d);               /* kept for the next sync if it failed */
+    }
+
+    /* When next: a second after the latest write to anything still dirty,
+     * or a kick. */
+    now_cs = clock_centiseconds();
+    mutex_lock(&lock);
+    for (unsigned k = 0; k < made; k++) {
+      blockcache_dev_t *c = buffers[k].dev;
+      if (c != NULL && c->dirty != 0) {
+        uint64_t at = c->last_write + FLUSH_DELAY_CS;
+        if (due_cs == 0 || at < due_cs)
+          due_cs = at;
+      }
+    }
+    again = prefetch_dev != NULL;
     mutex_unlock(&lock);
+    mutex_unlock(&io);
+
+    if (again)
+      continue;
+    wait_for_kick(due_cs == 0 ? 0
+                              : clock_monotonic_ns() +
+                                  (due_cs > now_cs ? due_cs - now_cs : 1) * 10000000ull);
   }
 }
 
@@ -324,7 +602,7 @@ void blockcache_init(blockcache_dev_t *c, const block_driver_t *driver, bool cac
 
   if (!c->cached)
     return;
-  mutex_lock(&lock);
+  mutex_lock(&io);
   if (stage == NULL) {
     uint64_t pa = pages_alloc(STAGE_SECTORS * SECTOR_SIZE / 4096u);
     if (pa != 0)
@@ -332,114 +610,73 @@ void blockcache_init(blockcache_dev_t *c, const block_driver_t *driver, bool cac
   }
   if (stage == NULL)
     c->cached = false;
-  if (c->cached && !flusher_started) {
-    flusher_started = thread_create("block flusher", flusher, NULL, 1, THREAD_ANY_CPU) != NULL;
-    if (flusher_started)
-      klog("block: a %u KB sector cache, written back %u cs after the last write",
-           BUFFERS * BUFFER_BYTES / 1024u, FLUSH_DELAY_CS);
+  if (c->cached && !worker_started) {
+    worker_thread = thread_create("block worker", worker, NULL, 1, THREAD_ANY_CPU);
+    worker_started = worker_thread != NULL;
+    if (worker_started)
+      klog("block: a %u KB sector cache; its worker reads ahead %u KB of a sequential "
+           "reader and writes back at %u KB dirty or %u cs after the last write",
+           BUFFERS * BUFFER_BYTES / 1024u, PREFETCH * BUFFER_BYTES / 1024u,
+           DIRTY_START * BUFFER_BYTES / 1024u, FLUSH_DELAY_CS);
     else
       c->cached = false;
   }
-  mutex_unlock(&lock);
-}
-
-/* With the lock held: read buffers index onwards into the cache, up to
- * wanted of them, in one command, stopping at the first that is whole
- * already.  Sectors that are dirty in the cache keep the cache's data. */
-static const os_error_t *fill(blockcache_dev_t *c, uint64_t index, unsigned wanted)
-{
-  cbuf_t           *got[STAGE_BUFFERS];
-  unsigned          n = 0;
-  uint64_t          first = index * BUFFER_SECTORS, last;
-  const os_error_t *e;
-
-  if (wanted > STAGE_BUFFERS)
-    wanted = STAGE_BUFFERS;
-  for (; n < wanted; n++) {
-    uint64_t i = index + n;
-    cbuf_t  *b;
-
-    if (i * BUFFER_SECTORS >= c->sectors)
-      break;
-    b = lookup(c, i);
-    if (b != NULL && n > 0 && (b->valid | beyond_end(c, i)) == FULL)
-      break;
-    if (b == NULL && (b = take(c, i)) == NULL)
-      break;
-    touch(b);
-    got[n] = b;
-  }
-  if (n == 0)
-    return kernel_error(0x448, "NoMemory:Not enough memory for the filing system");
-
-  last = (index + n) * BUFFER_SECTORS;
-  if (last > c->sectors)
-    last = c->sectors;
-  e = driver_read(c, first, (uint32_t)(last - first), stage);
-  if (e != NULL) {
-    /* Nothing new is kept from a failed read. */
-    for (unsigned j = 0; j < n; j++)
-      if (got[j]->valid == 0 && got[j]->dirty == 0) {
-        unhash(got[j]);
-        got[j]->dev = NULL;
-        make_oldest(got[j]);
-      }
-    return e;
-  }
-  for (unsigned j = 0; j < n; j++) {
-    cbuf_t *b = got[j];
-    for (unsigned s = 0; s < BUFFER_SECTORS; s++)
-      if ((b->dirty & (1u << s)) == 0 && (b->index * BUFFER_SECTORS + s) < last)
-        memcpy(b->data + s * SECTOR_SIZE, stage + ((size_t)j * BUFFER_SECTORS + s) * SECTOR_SIZE,
-               SECTOR_SIZE);
-    b->valid = FULL;
-  }
-  return NULL;
+  mutex_unlock(&io);
 }
 
 const os_error_t *blockcache_read(blockcache_dev_t *c, uint64_t sector, uint32_t count,
                                   void *to)
 {
   uint8_t          *out = to;
-  bool              sequential;
+  bool              sequential, missed = false, ask = false;
   const os_error_t *e = NULL;
 
   if (!c->cached) {
-    stats.driver_reads++;
+    __atomic_add_fetch(&stats.driver_reads, 1, __ATOMIC_RELAXED);
     return c->driver->read(c->driver->handle, sector, count, to);
   }
   mutex_lock(&lock);
   stats.reads++;
   sequential = sector == c->next_read && sector != 0;
   c->next_read = sector + count;
-  {
-    bool missed = false;
-    while (count > 0) {
-      uint64_t index = sector / BUFFER_SECTORS;
-      unsigned off = (unsigned)(sector % BUFFER_SECTORS);
-      unsigned take_n = BUFFER_SECTORS - off < count ? BUFFER_SECTORS - off : count;
-      uint8_t  mask = (uint8_t)(((1u << take_n) - 1u) << off);
-      cbuf_t  *b = lookup(c, index);
+  while (count > 0) {
+    uint64_t index = sector / BUFFER_SECTORS;
+    unsigned off = (unsigned)(sector % BUFFER_SECTORS);
+    unsigned take_n = BUFFER_SECTORS - off < count ? BUFFER_SECTORS - off : count;
+    uint8_t  mask = (uint8_t)(((1u << take_n) - 1u) << off);
+    cbuf_t  *b = lookup(c, index);
 
-      if (b == NULL || (b->valid & mask) != mask) {
-        unsigned wanted = (unsigned)((off + count + BUFFER_SECTORS - 1) / BUFFER_SECTORS);
-        if (sequential)
-          wanted += READ_AHEAD;
-        missed = true;
-        if ((e = fill(c, index, wanted)) != NULL)
-          break;
-        continue;
-      }
-      touch(b);
-      memcpy(out, b->data + off * SECTOR_SIZE, (size_t)take_n * SECTOR_SIZE);
-      out += (size_t)take_n * SECTOR_SIZE;
-      sector += take_n;
-      count -= take_n;
+    if (b == NULL || (b->valid & mask) != mask) {
+      unsigned wanted = (unsigned)((off + count + BUFFER_SECTORS - 1) / BUFFER_SECTORS);
+      if (sequential)
+        wanted += READ_AHEAD;
+      missed = true;
+      mutex_unlock(&lock);
+      mutex_lock(&io);
+      e = fill(c, index, wanted);
+      mutex_unlock(&io);
+      mutex_lock(&lock);
+      if (e != NULL)
+        break;
+      continue;
     }
-    if (!missed && e == NULL)
-      stats.hits++;
+    touch(b);
+    memcpy(out, b->data + off * SECTOR_SIZE, (size_t)take_n * SECTOR_SIZE);
+    out += (size_t)take_n * SECTOR_SIZE;
+    sector += take_n;
+    count -= take_n;
+  }
+  if (!missed && e == NULL)
+    stats.hits++;
+  /* A sequential reader: the worker reads on from where this ended. */
+  if (sequential && e == NULL && c->next_read < c->sectors) {
+    prefetch_dev = c;
+    prefetch_index = c->next_read / BUFFER_SECTORS;
+    ask = true;
   }
   mutex_unlock(&lock);
+  if (ask)
+    kick();
   return e;
 }
 
@@ -448,9 +685,10 @@ const os_error_t *blockcache_write(blockcache_dev_t *c, uint64_t sector, uint32_
 {
   const uint8_t    *in = from;
   const os_error_t *e = NULL;
+  bool              start, wait;
 
   if (!c->cached) {
-    stats.driver_writes++;
+    __atomic_add_fetch(&stats.driver_writes, 1, __ATOMIC_RELAXED);
     return c->driver->write(c->driver->handle, sector, count, from);
   }
   mutex_lock(&lock);
@@ -462,12 +700,27 @@ const os_error_t *blockcache_write(blockcache_dev_t *c, uint64_t sector, uint32_
     uint8_t  mask = (uint8_t)(((1u << take_n) - 1u) << off);
     cbuf_t  *b = lookup(c, index);
 
-    if (b == NULL)
-      b = take(c, index);
-    if (b == NULL) {
-      /* No memory for a buffer: this part goes straight to the device. */
-      if ((e = driver_write(c, sector, take_n, in)) != NULL)
-        break;
+    if (b == NULL && (b = take(c, index)) == NULL) {
+      if (made < BUFFERS) {
+        /* No memory for a buffer: this part goes straight to the device,
+         * after anything dirty that it might overtake. */
+        mutex_unlock(&lock);
+        mutex_lock(&io);
+        (void)write_back(c);
+        e = driver_write(c, sector, take_n, in);
+        mutex_unlock(&io);
+        mutex_lock(&lock);
+        if (e != NULL)
+          break;
+      } else {
+        /* Every buffer dirty or in a command: room is made first. */
+        mutex_unlock(&lock);
+        mutex_lock(&io);
+        write_back_all();
+        mutex_unlock(&io);
+        mutex_lock(&lock);
+        continue;
+      }
     } else {
       touch(b);
       memcpy(b->data + off * SECTOR_SIZE, in, (size_t)take_n * SECTOR_SIZE);
@@ -481,7 +734,24 @@ const os_error_t *blockcache_write(blockcache_dev_t *c, uint64_t sector, uint32_
     count -= take_n;
   }
   c->last_write = clock_centiseconds();
+  start = c->dirty >= DIRTY_START;
+  wait = c->dirty >= DIRTY_LIMIT;
   mutex_unlock(&lock);
+
+  /* The worker writes back behind the writer; is the writer so far ahead
+   * that it should wait?  Taking io waits for the worker's pass, and if
+   * that still leaves too much the writer writes the rest itself. */
+  if (start)
+    kick();
+  if (wait) {
+    mutex_lock(&io);
+    mutex_lock(&lock);
+    wait = c->dirty >= DIRTY_LIMIT;
+    mutex_unlock(&lock);
+    if (wait)
+      (void)write_back(c);
+    mutex_unlock(&io);
+  }
   return e;
 }
 
@@ -489,44 +759,90 @@ const os_error_t *blockcache_flush(blockcache_dev_t *c)
 {
   const os_error_t *e = NULL;
 
-  mutex_lock(&lock);
+  mutex_lock(&io);
   if (c != NULL) {
-    e = flush_device(c);
+    if (c->cached)
+      e = write_back(c);
   } else {
     /* Every device: the reset and *ShutDown path, so said in the log. */
     unsigned dirty = 0;
+    mutex_lock(&lock);
     for (unsigned i = 0; i < made; i++)
       if (buffers[i].dirty != 0)
         dirty++;
+    mutex_unlock(&lock);
     if (dirty != 0)
       klog("block: writing back %u KB the cache held", dirty * BUFFER_BYTES / 1024u);
-    for (unsigned i = 0; i < made; i++) {
-      blockcache_dev_t *d = buffers[i].dev;
-      if (d != NULL && d->dirty != 0) {
-        const os_error_t *f = flush_device(d);
-        if (e == NULL)
-          e = f;
-      }
+    for (;;) {
+      blockcache_dev_t *d = NULL;
+      const os_error_t *f;
+      mutex_lock(&lock);
+      for (unsigned i = 0; i < made && d == NULL; i++)
+        if (buffers[i].dev != NULL && buffers[i].dev->dirty != 0)
+          d = buffers[i].dev;
+      mutex_unlock(&lock);
+      if (d == NULL)
+        break;
+      f = write_back(d);
+      if (e == NULL)
+        e = f;
     }
   }
-  mutex_unlock(&lock);
+  mutex_unlock(&io);
   return e;
+}
+
+const os_error_t *blockcache_sync(blockcache_dev_t *c)
+{
+  const os_error_t *e = NULL;
+
+  if (!c->cached)
+    return NULL;
+  mutex_lock(&io);
+  (void)write_back(c);
+  mutex_lock(&lock);
+  if (c->failed) {
+    /* Given once, to this caller, and kept nowhere else: the copy in the
+     * device is not touched again until the next failure after this. */
+    c->failed = false;
+    e = &c->failure;
+  }
+  mutex_unlock(&lock);
+  mutex_unlock(&io);
+  return e;
+}
+
+bool blockcache_holds(blockcache_dev_t *c, uint64_t sector, uint32_t count)
+{
+  bool all = c->cached;
+
+  mutex_lock(&lock);
+  for (uint64_t s = sector; all && s < sector + count; s++) {
+    cbuf_t *b = lookup(c, s / BUFFER_SECTORS);
+    all = b != NULL && (b->valid & (1u << (s % BUFFER_SECTORS))) != 0;
+  }
+  mutex_unlock(&lock);
+  return all;
 }
 
 void blockcache_forget(blockcache_dev_t *c)
 {
   if (!c->cached)
     return;
+  mutex_lock(&io);
+  (void)write_back(c);
   mutex_lock(&lock);
-  (void)flush_device(c);
   for (unsigned i = 0; i < made; i++)
     if (buffers[i].dev == c) {
       unhash(&buffers[i]);
       buffers[i].dev = NULL;
-      buffers[i].valid = buffers[i].dirty = 0;
+      buffers[i].valid = buffers[i].dirty = buffers[i].busy = 0;
       make_oldest(&buffers[i]);
     }
+  if (prefetch_dev == c)
+    prefetch_dev = NULL;
   mutex_unlock(&lock);
+  mutex_unlock(&io);
 }
 
 void blockcache_describe(void)
@@ -538,10 +854,13 @@ void blockcache_describe(void)
     if (buffers[i].dirty != 0)
       dirty++;
   output_printf("Cache: %u of %u KB in use, %u KB dirty; %llu reads (%llu from memory), "
-                "%llu writes; %llu commands read, %llu written\n",
+                "%llu writes; %llu commands read (%llu ahead by the worker), "
+                "%llu written (%llu by the worker)\n",
                 made * BUFFER_BYTES / 1024u, BUFFERS * BUFFER_BYTES / 1024u,
                 dirty * BUFFER_BYTES / 1024u, (unsigned long long)stats.reads,
                 (unsigned long long)stats.hits, (unsigned long long)stats.writes,
-                (unsigned long long)stats.driver_reads, (unsigned long long)stats.driver_writes);
+                (unsigned long long)stats.driver_reads, (unsigned long long)stats.worker_reads,
+                (unsigned long long)stats.driver_writes,
+                (unsigned long long)stats.worker_writes);
   mutex_unlock(&lock);
 }
