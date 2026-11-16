@@ -12,14 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# The Pinboard: the backdrop of the desktop, a program
-# (Tools.mk.program/ld) carried as a file by a module of its own
-# (Tools.mk.resources/mk).
+# The Pinboard: the backdrop of the desktop, a program built on CLib
+# (Tools.mk.sdk/mk; Doc.Plans.SDK, 6) carried as a file by a module of
+# its own, on KernelLib (Tools.mk.resources/mk).
 #
 #   gmake          build work/Pinboard (the module) and work/PinboardTask
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -60,18 +61,22 @@ $(OBJ)/%.o: c/% $(OBJ)/PinboardHdr.h | libraries headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# The programs, on CLib (Tools.mk.sdk/mk).
+$(OBJ)/sdk/%.o: c/% $(OBJ)/PinboardHdr.h $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
+
 # The Pinboard itself: an ELF program at &8000, entered at the C library's
 # _start.
 # The task's files are the original's s.StartLoop onwards, one for each,
 # with c.bufferi, which the module uses too.
-TASK_OBJS := $(OBJ)/startloop.o $(OBJ)/messages.o $(OBJ)/help.o $(OBJ)/iconize.o \
-             $(OBJ)/backdrop.o $(OBJ)/icons.o $(OBJ)/buffered.o $(OBJ)/mouse.o \
-             $(OBJ)/drag.o $(OBJ)/menu.o $(OBJ)/menuselect.o $(OBJ)/tidy.o \
-             $(OBJ)/tail.o $(OBJ)/bufferi.o
+TASK_OBJS := $(OBJ)/sdk/startloop.o $(OBJ)/sdk/messages.o $(OBJ)/sdk/help.o $(OBJ)/sdk/iconize.o \
+             $(OBJ)/sdk/backdrop.o $(OBJ)/sdk/icons.o $(OBJ)/sdk/buffered.o $(OBJ)/sdk/mouse.o \
+             $(OBJ)/sdk/drag.o $(OBJ)/sdk/menu.o $(OBJ)/sdk/menuselect.o $(OBJ)/sdk/tidy.o \
+             $(OBJ)/sdk/tail.o $(OBJ)/sdk/bufferi.o
 
-$(WORK)/PinboardTask: $(TASK_OBJS) $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(TASK_OBJS) \
-	      $(LIBRARIES) $(LIBGCC)
+$(WORK)/PinboardTask: $(TASK_OBJS) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # The module's Messages: the original's, with the * commands' help
 # (CmdHelp) after them, as its MergedMsgs is made.
@@ -102,7 +107,7 @@ $(WORK)/Pinboard.elf: $(OBJ)/PinboardHdr.o $(OBJ)/module.o $(OBJ)/bufferi.o \
 $(WORK)/Pinboard: $(WORK)/Pinboard.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)
