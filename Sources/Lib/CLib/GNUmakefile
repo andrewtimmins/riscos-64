@@ -12,21 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# The SDK for native RiscOS-64 programs: one C library in two layers
-# (Doc.Plans.SDK).  musl 1.2.6 (Sources.Lib.musl) is C11 and POSIX; the
-# RISC OS layer is kernel.h, swis.h and riscos.h (KernelLib's RISC OS interface,
-# built here again on musl's headers) and this component's own:
-# appspace.h, filenames.h, filetypes.h and oserror.h.  One include
-# directory, two libraries linked as one, one specs file.
+# CLib, the C library every native RiscOS-64 program links (Doc.Plans.SDK;
+# ReadMe): musl 1.2.6 (upstream/, as released) for C11 and POSIX, with its
+# system calls made SWIs by the layer in riscos64/syscalls, laid over a
+# copy of upstream in work/build; and the RISC OS layer, libriscos.a
+# (riscos64/c, riscos64/h: appspace.h, filenames.h, filetypes.h and
+# oserror.h, with kernel.h, swis.h and riscos.h, KernelLib's RISC OS
+# interface built again on musl's headers).  One include directory, two
+# libraries linked as one, one specs file: that is the SDK, in work/sdk,
+# installed into the toolchain by gmake install.
 #
-#   gmake          work/sdk: include/, lib/ (libc.a, libriscos.a, crt1.o,
-#                  crti.o, crtn.o, riscos64.ld) and riscos64.specs; the
-#                  proof program, musl's test programs and !Example built
-#                  on it, in work/test
+#   gmake          work/sdk: riscos64.specs and riscos64/ (include/, lib/:
+#                  libc.a, libriscos.a, crt1.o, crti.o, crtn.o, riscos64.ld);
+#                  and the test programs in work/test
+#   gmake cxx      the C++ runtime and compiler (below)
+#   gmake ports    cxx, then every port in PORTS, built on it and installed
+#   gmake install  work/sdk into the toolchain's lib directory (DESTDIR)
 #   gmake clean
 #
 # A program is built with the stock compiler and the specs file:
-#   aarch64-elf-gcc -specs=<this>/work/sdk/riscos64.specs -O2 -o prog prog.c
+#   aarch64-elf-gcc -B<this>/work/sdk/ -specs=riscos64.specs -O2 -o prog prog.c
+# or, once installed, with -specs=riscos64.specs alone.  A component's
+# makefile includes Tools.mk.sdk/mk for SDK_CFLAGS and SDK_LDFLAGS.
 
 include ../../../Tools/mk/base.mk
 
@@ -39,11 +46,11 @@ STRIP    := $(CROSS)strip
 TOOLS    := ../../../Tools
 SWIGEN   := $(TOOLS)/work/bin/swigen
 OS_SWIS  := ../../Kernel/SWIs
-MUSL     := ../musl
-KERNELLIB     := ../KernelLib
+KERNELLIB := ../KernelLib
 DEMO     := ../../Desktop/Demo
 
 WORK     := work
+BUILD    := $(WORK)/build
 SDK      := $(abspath $(WORK)/sdk)
 # The SDK's own files, under one name so that the specs file finds them
 # through the compiler's search for startfiles (-B, or the toolchain's own
@@ -53,14 +60,22 @@ OBJ      := $(WORK)/o
 TESTOUT  := $(WORK)/test
 SPECS    := $(SDK)/riscos64.specs
 
-# The RISC OS layer.  KernelLib's RISC OS interface files are used where they
-# are, not copied, until KernelLib's last user has moved to the SDK; they call
-# nothing but each other, so they build on musl's headers unchanged.
+# Everything of musl's is compiled with X18 left alone (Doc.Interface.ABI,
+# "Registers"), and with atomics inline: libgcc's out-of-line ones decide
+# on LSE through Linux's getauxval, and the Pi 3 has no LSE anyway.
+MUSL_CFLAGS := -O2 -ffixed-x18 -mno-outline-atomics
+
+SYSCALLS := $(shell find riscos64/syscalls -type f)
+UPSTREAM := $(shell find upstream -type f)
+
+# The RISC OS layer.  KernelLib's RISC OS interface files are used where
+# they are, not copied: they call nothing but each other, so they build
+# on musl's headers unchanged, and there is one kernel.h in the tree.
 KERNELLIB_HEADERS := kernel swis riscos swinums messages
 KERNELLIB_SOURCES := swi kernel swix messages
 OWN_HEADERS  := appspace filenames filetypes oserror
 OWN_SOURCES  := appspace filenames filetypes oserror
-LAYER_OBJS   := $(addprefix $(OBJ)/clib_,$(addsuffix .o,$(KERNELLIB_SOURCES))) \
+LAYER_OBJS   := $(addprefix $(OBJ)/kernellib_,$(addsuffix .o,$(KERNELLIB_SOURCES))) \
                 $(addprefix $(OBJ)/,$(addsuffix .o,$(OWN_SOURCES))) $(OBJ)/errnos.o
 
 # How a program is built on it: -B names the SDK's directory, wherever it
@@ -72,7 +87,8 @@ CFLAGS   := $(USE_SDK) -MMD -MP -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow \
             -Wstrict-prototypes
 
 comma    := ,
-MUSL_TESTS := t_stdio t_malloc t_math t_printf t_setjmp t_dirent t_pthread t_time t_socket t_posix
+POSIX_TESTS := t_stdio t_malloc t_math t_printf t_setjmp t_dirent t_pthread t_time t_socket \
+               t_posix t_poll t_poll20
 
 .PHONY: all sdk tests ports clean install cxx FORCE
 .SECONDARY:
@@ -86,28 +102,61 @@ FORCE:
 $(SWIGEN): FORCE
 	@$(MAKE) -s -C $(TOOLS)
 
-$(MUSL)/work/sdk/lib/libc.a: FORCE
-	@$(MAKE) -s -C $(MUSL) sdk
+# --- musl ----------------------------------------------------------------
+#
+# The build tree: musl as released; the riscos64 arch made of AArch64's
+# (its headers and its assembler and C for string, maths, setjmp, fenv,
+# TLS), less the files that make Linux system calls, which the
+# system-call layer replaces; then the layer itself and the OS's SWI
+# numbers and errnos from the kernel's SWI definitions (Tools.swigen).
+# Making it again starts the SDK afresh: what the ports and cxx installed
+# goes in again.
+$(BUILD)/config.mak: $(SYSCALLS) $(UPSTREAM) $(OS_SWIS) $(SWIGEN) GNUmakefile
+	rm -rf $(BUILD) $(SDK)
+	mkdir -p $(BUILD)
+	cp -a upstream/. $(BUILD)/
+	cp -a $(BUILD)/arch/aarch64 $(BUILD)/arch/riscos64
+	cp -a $(BUILD)/crt/aarch64 $(BUILD)/crt/riscos64
+	for d in $(BUILD)/src/*/aarch64; do cp -a $$d $${d%aarch64}riscos64; done
+	rm -f $(BUILD)/src/thread/riscos64/clone.s $(BUILD)/src/thread/riscos64/__unmapself.s \
+	      $(BUILD)/src/process/riscos64/vfork.s
+	cp -a riscos64/syscalls/. $(BUILD)/
+	$(SWIGEN) -n $(BUILD)/src/riscos/swinums_os.h $(OS_SWIS)
+	$(SWIGEN) -e $(BUILD)/src/riscos/errnos.c $(OS_SWIS)
+	sed -i -e 's/^#include "errno.h"/#include <errno.h>/' \
+	       -e 's/\b__errno_of_error\b/__riscos_errno_of_error/' $(BUILD)/src/riscos/errnos.c
+	cd $(BUILD) && ./configure --target=aarch64 --prefix=/ --disable-shared \
+	    CC=$(CC) CROSS_COMPILE=$(CROSS) CFLAGS="$(MUSL_CFLAGS)" >configure.log
+	sed -i -e 's/^ARCH = aarch64$$/ARCH = riscos64/' $(BUILD)/config.mak
+	grep -q '^ARCH = riscos64$$' $(BUILD)/config.mak
 
-# musl's part of the SDK, as musl builds it; then the RISC OS layer's
-# headers beside its own in one directory.  A header of the layer that
-# musl also has would hide one of the two, so the build stops on one.
-$(SDK)/.headers: $(MUSL)/work/sdk/lib/libc.a $(addprefix $(KERNELLIB)/h/,$(KERNELLIB_HEADERS)) \
-                 $(addprefix h/,$(OWN_HEADERS)) $(OS_SWIS) $(SWIGEN) GNUmakefile
-	rm -rf $(SDK)
+# musl's part of the SDK, as musl installs it: its headers and libraries
+# into riscos64/, and its link script beside them.
+$(SDKDIR)/lib/libc.a: $(BUILD)/config.mak riscos64/riscos64.ld
+	$(MAKE) -C $(BUILD) -j8 lib/libc.a lib/crt1.o lib/crti.o lib/crtn.o >$(BUILD)/build.log 2>&1 || \
+	  { grep -E 'error|Error' $(BUILD)/build.log | grep -v -- '-Werror' ; exit 1; }
+	! grep -E 'warning:' $(BUILD)/build.log | grep -E 'src/riscos/|riscos64/'
 	mkdir -p $(SDKDIR)
-	cp -a $(MUSL)/work/sdk/include $(MUSL)/work/sdk/lib $(SDKDIR)/
+	$(MAKE) -C $(BUILD) DESTDIR=$(SDKDIR) prefix= install-headers install-libs >/dev/null
+	cp riscos64/riscos64.ld $(SDKDIR)/lib/
+
+# --- the RISC OS layer ---------------------------------------------------
+#
+# Its headers beside musl's in the one directory.  A header of the layer
+# that musl also has would hide one of the two, so the build stops on one.
+$(SDK)/.headers: $(SDKDIR)/lib/libc.a $(addprefix $(KERNELLIB)/h/,$(KERNELLIB_HEADERS)) \
+                 $(addprefix riscos64/h/,$(OWN_HEADERS)) $(OS_SWIS) $(SWIGEN) GNUmakefile
 	@for h in $(KERNELLIB_HEADERS) $(OWN_HEADERS) swinums_os; do \
-	  if [ -e $(SDKDIR)/include/$$h.h ]; then \
-	    echo "SDK: musl has $$h.h too, which the RISC OS layer's would hide"; exit 1; \
+	  if [ -e $(SDKDIR)/include/$$h.h ] && ! [ -e $@ ]; then \
+	    echo "CLib: musl has $$h.h too, which the RISC OS layer's would hide"; exit 1; \
 	  fi; \
 	done
 	for h in $(KERNELLIB_HEADERS); do cp $(KERNELLIB)/h/$$h $(SDKDIR)/include/$$h.h; done
-	for h in $(OWN_HEADERS); do cp h/$$h $(SDKDIR)/include/$$h.h; done
+	for h in $(OWN_HEADERS); do cp riscos64/h/$$h $(SDKDIR)/include/$$h.h; done
 	$(SWIGEN) -n $(SDKDIR)/include/swinums_os.h $(OS_SWIS)
 	touch $@
 
-$(SPECS): sdk/riscos64.specs $(SDK)/.headers
+$(SPECS): riscos64/riscos64.specs $(SDK)/.headers
 	cp $< $@
 
 # OSLib-style headers (Doc.Plans.SDK, 8): include/oslib/<name>.h, typed
@@ -119,19 +168,19 @@ OSLIB_SWIS := osspriteop:$(OS_SWIS) wimp:../../Desktop/Wimp/SWIs \
               draw:../../Video/Render/Draw/SWIs hourglass:../../Video/Render/Hourglass/SWIs \
               messagetrans:../../Internat/MsgTrans/SWIs
 
-$(SDK)/.oslib: $(SDK)/.headers h/oslib_types $(foreach o,$(OSLIB_SWIS),$(word 2,$(subst :, ,$(o)))) $(SWIGEN)
+$(SDK)/.oslib: $(SDK)/.headers riscos64/h/oslib_types $(foreach o,$(OSLIB_SWIS),$(word 2,$(subst :, ,$(o)))) $(SWIGEN)
 	mkdir -p $(SDKDIR)/include/oslib
-	cp h/oslib_types $(SDKDIR)/include/oslib/types.h
+	cp riscos64/h/oslib_types $(SDKDIR)/include/oslib/types.h
 	@for o in $(OSLIB_SWIS); do \
 	  echo "$(SWIGEN) -o $(SDKDIR)/include/oslib/$${o%%:*}.h $${o#*:}"; \
 	  $(SWIGEN) -o $(SDKDIR)/include/oslib/$${o%%:*}.h $${o#*:} || exit 1; done
 	touch $@
 
-$(OBJ)/clib_%.o: $(KERNELLIB)/c/% $(SPECS)
+$(OBJ)/kernellib_%.o: $(KERNELLIB)/c/% $(SPECS)
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
-$(OBJ)/%.o: c/% $(SPECS)
+$(OBJ)/%.o: riscos64/c/% $(SPECS)
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
@@ -151,20 +200,20 @@ $(SDKDIR)/lib/libriscos.a: $(LAYER_OBJS)
 	$(NM) -g --defined-only $(LAYER_OBJS) | awk 'NF == 3 {print $$3}' | sort -u >$(OBJ)/layer.names
 	$(NM) -g --defined-only $(SDKDIR)/lib/libc.a 2>/dev/null | awk 'NF == 3 {print $$3}' | sort -u >$(OBJ)/musl.names
 	@both="$$(comm -12 $(OBJ)/layer.names $(OBJ)/musl.names | tr '\n' ' ')"; \
-	 if [ -n "$$both" ]; then echo "SDK: the RISC OS layer and musl both define: $$both"; exit 1; fi
+	 if [ -n "$$both" ]; then echo "CLib: the RISC OS layer and musl both define: $$both"; exit 1; fi
 	rm -f $@
 	$(AR) rcs $@ $^
 
-# --- programs built on the SDK -------------------------------------------
+# --- programs built on it ------------------------------------------------
 #
 # t_blend: the proof that one program uses both layers (ReadMe, "Tests").
-# musl's own test programs, built here on the whole SDK.  !Example
-# (Desktop.Demo), an existing native application, built on the SDK
-# instead of KernelLib.
+# The POSIX test programs (test/posix, with their expected output).
+# !Example (Desktop.Demo), an existing native application, built on the
+# SDK instead of KernelLib.
 
 tests: $(TESTOUT)/t_blend$(comma)e1f $(TESTOUT)/t_random$(comma)e1f $(TESTOUT)/portexec$(comma)e1f \
        $(TESTOUT)/Example$(comma)e1f \
-       $(addprefix $(TESTOUT)/musl/,$(addsuffix $(comma)e1f,$(MUSL_TESTS)))
+       $(addprefix $(TESTOUT)/posix/,$(addsuffix $(comma)e1f,$(POSIX_TESTS)))
 
 $(TESTOUT)/t_blend.elf: test/c/t_blend $(SPECS) $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)
@@ -182,8 +231,8 @@ $(TESTOUT)/Example.elf: $(DEMO)/c/example $(SPECS) $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)
 	$(CC) $(CFLAGS) -x c -o $@ $<
 
-$(TESTOUT)/musl/%.elf: $(MUSL)/test/%.c $(SPECS) $(SDKDIR)/lib/libriscos.a
-	@mkdir -p $(TESTOUT)/musl
+$(TESTOUT)/posix/%.elf: test/posix/%.c $(SPECS) $(SDKDIR)/lib/libriscos.a
+	@mkdir -p $(TESTOUT)/posix
 	$(CC) $(USE_SDK) -O2 -Wall -Wextra -Werror -o $@ $< -lm
 
 $(TESTOUT)/%$(comma)e1f: $(TESTOUT)/%.elf
@@ -191,7 +240,9 @@ $(TESTOUT)/%$(comma)e1f: $(TESTOUT)/%.elf
 
 -include $(wildcard $(OBJ)/*.d) $(wildcard $(TESTOUT)/*.d)
 
-# The porting libraries (Doc.Plans.SDK, "Porting libraries"), each built on
+# --- the ports -----------------------------------------------------------
+#
+# The ported libraries (Doc.Plans.SDK, "Porting libraries"), each built on
 # the SDK with its own tests and installed into it, in the order they need
 # each other.  Making the SDK again starts it afresh, so they go in again.
 # C++ (gmake cxx) comes first, for HarfBuzz.
@@ -207,11 +258,13 @@ DESTDIR  ?= $(abspath $(dir $(shell $(CC) -print-libgcc-file-name))../../../../$
 # What has been made, as it is: making the SDK again would start it afresh
 # and lose the ports and C++ installed into it.
 install:
-	@test -e $(SDKDIR)/lib/libc.a || { echo "SDK: gmake sdk (and ports) first"; exit 1; }
+	@test -e $(SDKDIR)/lib/libc.a || { echo "CLib: gmake sdk (and ports) first"; exit 1; }
 	mkdir -p $(DESTDIR)
 	rm -rf $(DESTDIR)/riscos64
 	cp -a $(SDKDIR) $(SPECS) $(DESTDIR)/
 
+# --- C++ -----------------------------------------------------------------
+#
 # C++ (Doc.Plans.SDK, "C++"): from a stage made by cxx/mkgcc, the
 # runtime built on this SDK (libgcc with its unwinder, crtbegin and crtend,
 # libsupc++, libstdc++ and its headers) into the SDK, and the C++ driver and

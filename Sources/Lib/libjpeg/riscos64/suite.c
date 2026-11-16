@@ -7,7 +7,7 @@
  *
  *   *WimpTask jpeg_suite <output> <directory> <testimages directory> [from [to]]
  *
- * through test.c.portrun (Sources.Lib.SDK): the output file gets a line for
+ * through test.c.portrun (Sources.Lib.CLib): the output file gets a line for
  * each test, then "N passed, M failed", and "jpeg_suite: passed" only if
  * none failed.  from and to, test numbers counted from 1, run a part of
  * it, so that it fits a session on the board. */

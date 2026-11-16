@@ -1,4 +1,4 @@
-/* posix: what libc-test found missing (Sources.Lib.SDK ReadMe): "." and
+/* posix: what libc-test found missing (Sources.Lib.CLib ReadMe): "." and
  * "..", a relative chdir and getcwd, /tmp, /dev/null, /dev/zero and
  * /dev/shm, futimens with UTIME_NOW and UTIME_OMIT, setrlimit kept and
  * RLIMIT_NOFILE enforced, and SOCK_CLOEXEC. */

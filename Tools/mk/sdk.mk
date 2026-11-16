@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 #
-# A program built on the SDK (Sources.Lib.SDK; Doc.Plans.SDK, 6): musl and
+# A program built on CLib (Sources.Lib.CLib; Doc.Plans.SDK, 6): musl and
 # the RISC OS layer through the one specs file, instead of program.ld and
 # KernelLib.  A component's makefile includes this after aarch64.mk and builds
 # its program's objects with SDK_CFLAGS and links them with SDK_LDFLAGS,
@@ -21,7 +21,7 @@
 # is newer only when it was rebuilt, so a program is not relinked for
 # nothing).
 
-SDK_ROOT    := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))../../Sources/Lib/SDK)
+SDK_ROOT    := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))../../Sources/Lib/CLib)
 SDK_DIR     := $(SDK_ROOT)/work/sdk
 SDK_FLAGS   := -B$(SDK_DIR)/ -specs=riscos64.specs
 SDK_CFLAGS  := $(SDK_FLAGS) -MMD -MP -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow \

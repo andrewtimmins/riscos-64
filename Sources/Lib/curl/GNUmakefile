@@ -14,7 +14,7 @@
 #
 #
 # curl 8.23.0 (upstream/, as released) for native programs, on the SDK
-# (Sources.Lib.SDK), with TLS by OpenSSL and zlib, both from the SDK
+# (Sources.Lib.CLib), with TLS by OpenSSL and zlib, both from the SDK
 # (Sources.Lib.openssl and Sources.Lib.zlib, installed first).  Built as
 # upstream builds itself: its configure, out of the tree in work/build,
 # for the host aarch64-elf with the SDK's compiler and specs (--build
@@ -25,7 +25,7 @@
 #   gmake          work/build: lib/.libs/libcurl.a and src/curl
 #   gmake install  libcurl.a and include/curl into the SDK
 
-SDK     := $(abspath ../SDK/work/sdk)
+SDK     := $(abspath ../CLib/work/sdk)
 SDKDIR  := $(SDK)/riscos64
 BUILD   := work/build
 USE_SDK := -B$(SDK)/ -specs=riscos64.specs

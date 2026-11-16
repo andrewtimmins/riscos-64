@@ -14,7 +14,7 @@
 #
 #
 # HarfBuzz 15.1.0 (upstream/, as released) for native programs, on the SDK
-# (Sources.Lib.SDK, port.mk) with its C++ runtime (gmake cxx there), and
+# (Sources.Lib.CLib, port.mk) with its C++ runtime (gmake cxx there), and
 # FreeType from the SDK for hb-ft.  The library is upstream's amalgamated
 # source, src/harfbuzz.cc, as its meson build makes the single-file
 # library, without exceptions or RTTI as upstream builds it; threads are
@@ -36,7 +36,7 @@ TEST_hbshape := riscos64/hbshape.c
 TESTFLAGS_hbshape := -Iupstream/src
 TESTLIBS_hbshape  := -lfreetype -lpng -lz -lstdc++
 
-include ../SDK/port.mk
+include ../CLib/port.mk
 
 CXX      := $(or $(shell command -v $(CROSS)g++ 2>/dev/null),/opt/aarch64-elf/bin/$(CROSS)g++)
 CXXFLAGS := $(USE_SDK) -O2 -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics \

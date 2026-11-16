@@ -14,7 +14,7 @@
 #
 #
 # OpenSSL 4.1.0 (upstream/, as released) for native programs, on the SDK
-# (Sources.Lib.SDK).  Built as upstream builds itself: its Configure, out
+# (Sources.Lib.CLib).  Built as upstream builds itself: its Configure, out
 # of the tree in work/build, for the target riscos64/50-riscos64.conf adds
 # (linux-aarch64's, AArch64 assembler included, with the SDK's compiler and
 # specs; static, no dlopen, no async, which needs ucontext); then its own
@@ -26,10 +26,10 @@
 #   gmake install  both libraries and include/openssl into the SDK, with
 #                  the configuration headers Configure made
 #
-# On the board the tests run under Sources.Lib.SDK test.c.portexec, from
+# On the board the tests run under Sources.Lib.CLib test.c.portexec, from
 # the directory the recipes' data is in.
 
-SDKROOT := $(abspath ../SDK)
+SDKROOT := $(abspath ../CLib)
 SDK     := $(SDKROOT)/work/sdk
 SDKDIR  := $(SDK)/riscos64
 BUILD   := work/build

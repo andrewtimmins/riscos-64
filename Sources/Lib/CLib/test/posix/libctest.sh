@@ -6,7 +6,7 @@
 # board as *WimpTask lt_run <output> <scratch directory>.
 set -e
 LT=$1; OUT=$2; HERE=$(cd $(dirname $0) && pwd)
-SPECS=${SPECS:-$HERE/../work/sdk/riscos64-musl.specs}; CCSDK=${CCSDK:--specs=$SPECS}
+SDK=${SDK:-$HERE/../../work/sdk}; CCSDK=${CCSDK:--B$SDK/ -specs=riscos64.specs}
 TESTS="argv basename clock_gettime dirname env fcntl fdopen fnmatch fscanf inet_pton
  mbc memstream pthread_cancel pthread_cancel-points pthread_cond pthread_mutex
  pthread_mutex_pi pthread_tsd qsort random search_hsearch search_insque search_lsearch

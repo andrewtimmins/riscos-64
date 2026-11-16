@@ -14,7 +14,7 @@
 #
 #
 # libjpeg-turbo 3.2.1 (upstream/, as released 27/10/2026) for native
-# programs, on the SDK (Sources.Lib.SDK, port.mk) and zlib (Sources.Lib.zlib,
+# programs, on the SDK (Sources.Lib.CLib, port.mk) and zlib (Sources.Lib.zlib,
 # installed in the SDK first).  C only: upstream's SIMD is not built
 # (WITH_SIMD=0), so this is libjpeg-turbo's portable C.  riscos64/ holds
 # jconfig.h, jconfigint.h and jversion.h as upstream's CMake makes them for
@@ -34,7 +34,7 @@ PORT_HEADERS := upstream/src/jpeglib.h=jpeglib.h riscos64/jconfig.h=jconfig.h \
 PORT_CFLAGS  := -O3 -DNDEBUG -Iriscos64 -Wall
 PORT_TESTS   :=
 
-include ../SDK/port.mk
+include ../CLib/port.mk
 
 # The TurboJPEG API: its own sources beside libjpeg's, and the image
 # readers and writers it uses, with PNG through upstream's own spng on

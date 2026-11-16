@@ -14,7 +14,7 @@
 #
 #
 # libpng 1.6.59 (upstream/, as released) for native programs, on the SDK
-# (Sources.Lib.SDK, port.mk) and zlib (Sources.Lib.zlib, installed in the
+# (Sources.Lib.CLib, port.mk) and zlib (Sources.Lib.zlib, installed in the
 # SDK first).  riscos64/pnglibconf.h is upstream's
 # scripts/pnglibconf.h.prebuilt, the configuration configure makes by
 # default.  On AArch64 libpng uses NEON for its filters and palettes, as
@@ -43,7 +43,7 @@ TESTLIBS_png_pngvalid   := -lz
 TESTLIBS_png_pnggetset  := -lz
 TESTLIBS_png_pngunknown := -lz
 
-include ../SDK/port.mk
+include ../CLib/port.mk
 
 install: png-alias
 png-alias: lib

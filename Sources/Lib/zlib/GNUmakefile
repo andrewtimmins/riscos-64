@@ -14,7 +14,7 @@
 #
 #
 # zlib 1.3.2 (upstream/, as released 17/02/2026) for native programs, on
-# the SDK (Sources.Lib.SDK, port.mk).  Nothing of upstream's is changed:
+# the SDK (Sources.Lib.CLib, port.mk).  Nothing of upstream's is changed:
 # zconf.h as released works with musl once HAVE_UNISTD_H and
 # HAVE_STDARG_H say what configure would have found.
 #
@@ -35,4 +35,4 @@ TEST_zlib_infcover := upstream/test/infcover.c
 TESTFLAGS_zlib_example  := -Iupstream
 TESTFLAGS_zlib_infcover := -Iupstream
 
-include ../SDK/port.mk
+include ../CLib/port.mk

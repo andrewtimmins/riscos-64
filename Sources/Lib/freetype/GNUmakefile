@@ -14,7 +14,7 @@
 #
 #
 # FreeType 2.15.0 (upstream/, as released 12/10/2026) for native programs,
-# on the SDK (Sources.Lib.SDK, port.mk), with zlib and libpng from the SDK
+# on the SDK (Sources.Lib.CLib, port.mk), with zlib and libpng from the SDK
 # (Sources.Lib.zlib and Sources.Lib.libpng, installed first).  Every module
 # upstream's modules.cfg builds by default, each as its one-file source;
 # riscos64/freetype/config/ftoption.h is upstream's, as its configure
@@ -25,7 +25,7 @@
 #   gmake          work/libfreetype.a, and in work/test upstream's
 #                  regression tests (tests/meson.build: varc,
 #                  outline-reverse, issue-1063, issue-1469; issue-1441 needs
-#                  HarfBuzz) and ft_render (Sources.Lib.SDK test.c.ftrender)
+#                  HarfBuzz) and ft_render (Sources.Lib.CLib test.c.ftrender)
 #   gmake install  libfreetype.a and include/ (as include/freetype2/, with
 #                  this ftoption.h) into the SDK
 
@@ -45,10 +45,10 @@ TEST_ft_varc            := upstream/tests/varc/main.c
 TEST_ft_outline_reverse := upstream/tests/outline-reverse/main.c
 TEST_ft_issue_1063      := upstream/tests/issue-1063/main.c
 TEST_ft_issue_1469      := upstream/tests/issue-1469/main.c
-TEST_ft_render          := ../SDK/test/c/ftrender
+TEST_ft_render          := ../CLib/test/c/ftrender
 $(foreach t,$(PORT_TESTS),$(eval TESTLIBS_$(t) := -lpng -lz))
 
-include ../SDK/port.mk
+include ../CLib/port.mk
 
 install: install-headers
 install-headers: lib

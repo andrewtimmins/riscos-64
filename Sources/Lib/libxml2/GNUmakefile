@@ -14,7 +14,7 @@
 #
 #
 # libxml2 2.15.4 (upstream/, as released) for native programs, on the SDK
-# (Sources.Lib.SDK, port.mk), with zlib from the SDK.  riscos64/config.h and
+# (Sources.Lib.CLib, port.mk), with zlib from the SDK.  riscos64/config.h and
 # riscos64/libxml/xmlversion.h are what upstream's configure made for this
 # target (12/11/2026: --build=x86_64-pc-linux-gnu --host=aarch64-elf
 # --disable-shared --without-python --without-http --with-zlib
@@ -48,7 +48,7 @@ TEST_xml_testparser  := upstream/testparser.c
 TEST_xml_testrecurse := upstream/testrecurse.c
 $(foreach t,$(PORT_TESTS),$(eval TESTLIBS_$(t) := -lz))
 
-include ../SDK/port.mk
+include ../CLib/port.mk
 
 tests: $(TESTOUT)/xmldata.tar
 $(TESTOUT)/xmldata.tar: GNUmakefile

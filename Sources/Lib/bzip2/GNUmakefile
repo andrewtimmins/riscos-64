@@ -14,7 +14,7 @@
 #
 #
 # bzip2 1.0.8 (upstream/, as released 13/07/2019) for native programs, on
-# the SDK (Sources.Lib.SDK, port.mk).  Nothing of upstream's is changed and
+# the SDK (Sources.Lib.CLib, port.mk).  Nothing of upstream's is changed and
 # it needs no configuration header.
 #
 #   gmake          work/libbz2.a, and work/test/bzip2_test: upstream's
@@ -35,4 +35,4 @@ PORT_TESTS   := bzip2_test
 TEST_bzip2_test := riscos64/test.c
 TESTFLAGS_bzip2_test := -Iupstream -Wno-unused-result
 
-include ../SDK/port.mk
+include ../CLib/port.mk

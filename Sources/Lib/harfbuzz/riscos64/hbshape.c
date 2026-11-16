@@ -16,7 +16,7 @@
 
 /* hbshape: HarfBuzz shaping text in three scripts, the result compared
  * with the same program's on the host (the expected output, as
- * Sources.Lib.SDK test.c.ftrender's CRCs are).  For each font and string:
+ * Sources.Lib.CLib test.c.ftrender's CRCs are).  For each font and string:
  * the glyphs' ids, clusters, advances and offsets, the first eight in
  * full and a CRC-32 of them all.  Fonts are upstream's test fonts (test/
  * api/fonts), given as arguments in the order below.
