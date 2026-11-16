@@ -197,6 +197,7 @@ hidden long __riscos_sys_time(long n, long a, long b, long c, long d, long e, lo
 		if (t) {
 			memset(t, 0, sizeof *t);
 			t->tms_utime = now(CLOCK_PROCESS_CPUTIME_ID) / (NS / 100);
+			t->tms_cutime = __riscos_children_cpu_ns() / (NS / 100);
 		}
 		return now(CLOCK_MONOTONIC) / (NS / 100);
 	}
@@ -205,7 +206,8 @@ hidden long __riscos_sys_time(long n, long a, long b, long c, long d, long e, lo
 		memset(ru, 0, sizeof *ru);
 		if (a == RUSAGE_SELF) timeval_of(now(CLOCK_PROCESS_CPUTIME_ID), &ru->ru_utime);
 		else if (a == RUSAGE_THREAD) timeval_of(now(CLOCK_THREAD_CPUTIME_ID), &ru->ru_utime);
-		else if (a != RUSAGE_CHILDREN) return -EINVAL;
+		else if (a == RUSAGE_CHILDREN) timeval_of(__riscos_children_cpu_ns(), &ru->ru_utime);
+		else return -EINVAL;
 		return 0;
 	}
 	default:

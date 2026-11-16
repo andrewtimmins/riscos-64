@@ -4,6 +4,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -26,6 +27,13 @@ static long process(long reason, long r1, long r2, long r3, long r4, long out[10
 	return 0;
 }
 
+hidden long __riscos_children_cpu_ns(void)
+{
+	long out[10];
+	if (process(PR_IDENTIFY, 0, 0, 0, 0, out) < 0) return 0;
+	return out[5];
+}
+
 static long wait_(long pid, int *status, long options, struct rusage *usage)
 {
 	long out[10], e, task, how = 1 << 4;   /* bit 4: the status, not the error */
@@ -44,8 +52,58 @@ static long wait_(long pid, int *status, long options, struct rusage *usage)
 	if (options & WNOWAIT) how |= 8;
 	if ((e = process(PR_WAIT, task, how, 0, 0, out)) < 0) return e;
 	if (status && out[0] != 0) *status = (int)out[2];
-	if (usage) memset(usage, 0, sizeof *usage);
+	if (usage) {
+		memset(usage, 0, sizeof *usage);
+		usage->ru_utime.tv_sec = out[3] / 1000000000;
+		usage->ru_utime.tv_usec = out[3] % 1000000000 / 1000;
+	}
 	return out[0];
+}
+
+/* waitid: the same Wait, with bit 5 for "not one that has ended" when
+ * WEXITED is not asked for, and the answer as a siginfo_t made from the
+ * status (Doc.Interface.Programs, OS_Process 2). */
+static long waitid_(long type, long id, siginfo_t *info, long options)
+{
+	long out[10], e, task, how = 1 << 4;
+	int status;
+
+	if (options & ~(WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT | __WALL | __WCLONE))
+		return -EINVAL;
+	if ((options & (WEXITED | WSTOPPED | WCONTINUED)) == 0) return -EINVAL;
+	switch (type) {
+	case P_ALL: task = 0; break;
+	case P_PID: if (id <= 0) return -EINVAL; task = id; break;
+	case P_PGID:
+		if (id < 0) return -EINVAL;
+		if (id == 0) {
+			if ((e = process(PR_IDENTIFY, 0, 0, 0, 0, out)) < 0) return e;
+			id = out[3];
+		}
+		task = -id;
+		break;
+	default: return -EINVAL;
+	}
+	if (options & WNOHANG) how |= 1;
+	if (options & WSTOPPED) how |= 2;
+	if (options & WCONTINUED) how |= 4;
+	if (options & WNOWAIT) how |= 8;
+	if (!(options & WEXITED)) how |= 1 << 5;
+	if ((e = process(PR_WAIT, task, how, 0, 0, out)) < 0) return e;
+	if (!info) return 0;
+	memset(info, 0, sizeof *info);
+	if (out[0] == 0) return 0;             /* WNOHANG, and none has news: si_pid 0 */
+	status = (int)out[2];
+	info->si_signo = SIGCHLD;
+	info->si_pid = out[0];
+	info->si_uid = 0;
+	if (WIFEXITED(status)) { info->si_code = CLD_EXITED; info->si_status = WEXITSTATUS(status); }
+	else if (WIFSIGNALED(status)) {
+		info->si_code = WCOREDUMP(status) ? CLD_DUMPED : CLD_KILLED;
+		info->si_status = WTERMSIG(status);
+	} else if (WIFSTOPPED(status)) { info->si_code = CLD_STOPPED; info->si_status = WSTOPSIG(status); }
+	else { info->si_code = CLD_CONTINUED; info->si_status = SIGCONT; }
+	return 0;
 }
 
 /* A POSIX name as FileSwitch's, for OS_Process 1, which runs a program
@@ -136,7 +194,15 @@ static long exec(const char *path, char *const argv[], char *const envp[])
 	}
 	env[envat] = 0;
 	__riscos_socket_exec();
-	if ((e = process(PR_START, (long)line, 0, (long)env, 0, out)) < 0) return e;
+	{
+		/* Start's attributes, for argv[0] alone (bit 5, at +24): the
+		 * line's first word is the file's RISC OS name. */
+		struct { unsigned flags, group; unsigned long mask, defaults; const char *argv0; } attr = {
+			32, 0, 0, 0, argv && argv[0] ? argv[0] : NULL
+		};
+		if ((e = process(PR_START, (long)line, 0, (long)env, attr.argv0 ? (long)&attr : 0, out)) < 0)
+			return e;
+	}
 	/* It came back: the program it started ended, and with it the
 	 * caller's place, so this task ends with its return code. */
 	{
@@ -176,6 +242,8 @@ hidden long __riscos_sys_process(long n, long a, long b, long c, long d, long e,
 		return exec((const char *)a, (char *const *)b, (char *const *)c);
 	case SYS_wait4:
 		return wait_(a, (int *)b, c, (struct rusage *)d);
+	case SYS_waitid:
+		return waitid_(a, b, (siginfo_t *)c, d);
 	case SYS_setpgid:
 		return process(PR_SETGROUP, a, b, 0, 0, NULL);
 	case SYS_getpgid:
@@ -188,7 +256,7 @@ hidden long __riscos_sys_process(long n, long a, long b, long c, long d, long e,
 		if ((err = process(PR_NEWSESSION, 0, 0, 0, 0, out)) < 0) return err;
 		return out[0];
 	default:
-		/* waitid, execveat, ptrace, pidfd_* and the rest. */
+		/* execveat, ptrace, pidfd_* and the rest. */
 		return -ENOSYS;
 	}
 }
