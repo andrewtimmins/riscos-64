@@ -134,6 +134,11 @@ int  bt_keyboard_report(const uint8_t r[8]) { memcpy(last_kbd, r, 8); kbd_report
 void bt_keyboard_release(void) {}
 void bt_mouse_report(const uint8_t *r, size_t n) { memcpy(last_mouse, r, n > 4 ? 4 : n); mouse_reports++; }
 void bt_mouse_release(void) {}
+unsigned moved_buttons; int32_t moved_dx, moved_dy, moved_dz; int mouse_moves;
+void bt_mouse_move(unsigned b, int32_t dx, int32_t dy, int32_t dz) { moved_buttons = b; moved_dx = dx; moved_dy = dy; moved_dz = dz; mouse_moves++; }
+uint8_t kept_desc[1024]; size_t kept_len; int desc_keeps;
+void store_descriptor_keep(const bdaddr_t *a, const uint8_t *d, size_t n) { (void)a; desc_keeps++; kept_len = d != NULL && n <= sizeof kept_desc ? n : 0; if (kept_len) memcpy(kept_desc, d, n); }
+size_t store_descriptor_load(const bdaddr_t *a, uint8_t *d, size_t size) { (void)a; if (kept_len == 0 || kept_len > size) return 0; memcpy(d, kept_desc, kept_len); return kept_len; }
 void hci_pump(void) {}
 
 /* --- for the LE files ---------------------------------------------------- */

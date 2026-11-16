@@ -28,6 +28,7 @@
 #include "h4.h"
 #include "hci.h"
 #include "hid.h"
+#include "hidparse.h"
 #include "inquiry.h"
 #include "l2cap.h"
 #include "store.h"
@@ -56,6 +57,8 @@ extern uint8_t  noted_hid;
 extern bool     paired;
 extern uint16_t cmds[64]; extern uint8_t cmd_params[64][64]; extern size_t cmd_lens[64]; extern unsigned cmd_count;
 extern int      cmd_find(uint16_t opcode);
+extern unsigned moved_buttons; extern int32_t moved_dx, moved_dy, moved_dz; extern int mouse_moves;
+extern uint8_t kept_desc[1024]; extern size_t kept_len; extern int desc_keeps;
 extern lebond_t the_bond; extern bool le_bonded; extern int bonds_kept;
 extern int avdtp_states[16]; extern unsigned avdtp_nstates;
 
@@ -101,6 +104,118 @@ static void test_h4(void)
         "H4: Command Complete for HCI_Reset");
   CHECK(got_type[1] == H4_ACL && got_len[1] == 9 && got_pkt[1][8] == 0xAA, "H4: the ACL packet whole");
   CHECK(h4_skipped() == 1, "H4: one byte skipped");
+}
+
+/* --- HID report descriptors ---------------------------------------------- */
+
+/* A keyboard with a pointer, laid out as the boot reports are: report 1
+ * the keyboard (modifiers, reserved, six keys; five lights out), report
+ * 2 the mouse (three buttons, X, Y and wheel as signed bytes). */
+static const uint8_t desc_combo[] = {
+  0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01,
+  0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+  0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+  0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02,
+  0x95, 0x01, 0x75, 0x03, 0x91, 0x01,
+  0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
+  0xC0,
+  0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x09, 0x01, 0xA1, 0x00,
+  0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02,
+  0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
+  0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03,
+  0x81, 0x06,
+  0xC0, 0xC0,
+};
+
+/* A mouse whose report-mode report is not the boot one, as Logitech's
+ * are: report 2, sixteen buttons, X and Y 12 bits each (-2047 to 2047),
+ * wheel, and AC Pan on the Consumer page. */
+static const uint8_t desc_12bit[] = {
+  0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x09, 0x01, 0xA1, 0x00,
+  0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x95, 0x10, 0x75, 0x01, 0x81, 0x02,
+  0x05, 0x01, 0x16, 0x01, 0xF8, 0x26, 0xFF, 0x07, 0x75, 0x0C, 0x95, 0x02, 0x09, 0x30, 0x09, 0x31,
+  0x81, 0x06,
+  0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x09, 0x38, 0x81, 0x06,
+  0x05, 0x0C, 0x0A, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06,
+  0xC0, 0xC0,
+};
+
+/* A keyboard with no report IDs whose keys are a bitmap (n-key
+ * rollover): modifiers, then usages 4 to &65 one bit each. */
+static const uint8_t desc_bitmap[] = {
+  0x05, 0x01, 0x09, 0x06, 0xA1, 0x01,
+  0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+  0x19, 0x04, 0x29, 0x65, 0x95, 0x62, 0x81, 0x02,
+  0x95, 0x06, 0x81, 0x01,
+  0xC0,
+};
+
+static void test_hidparse(void)
+{
+  hid_layout_t l;
+  unsigned     b;
+  int32_t      dx, dy, dz;
+  uint8_t      boot[8], out[8];
+
+  CHECK(hid_parse(desc_combo, sizeof desc_combo, &l) && l.numbered && l.mouse && l.keyboard,
+        "HID parse: a keyboard with a pointer");
+  CHECK(l.mouse_id == 2 && l.x.offset == 8 && l.x.size == 8 && l.x.sign && l.y.offset == 16 &&
+        l.wheel.offset == 24 && l.button[0].offset == 0 && l.button[2].offset == 2 &&
+        l.button[3].size == 0, "HID parse: the pointer's report 2 laid out as the boot one");
+  CHECK(l.keyboard_id == 1 && l.modifier[1].offset == 1 && l.keys.offset == 16 &&
+        l.keys.size == 8 && l.keys_count == 6 && l.keys_usage_min == 0 && l.output_id == 1 &&
+        l.output_bytes == 1 && l.led[1].offset == 1, "HID parse: the keyboard's report 1 and lights");
+  {
+    const uint8_t r[] = { 0x02, 0x05, 0xFB, 0x03, 0xFF };
+    CHECK(hid_mouse_from(&l, r, sizeof r, &b, &dx, &dy, &dz) && b == 5 && dx == -5 && dy == 3 &&
+          dz == -1, "HID parse: a mouse report: buttons 1 and 3, X -5, Y 3, wheel -1");
+  }
+  {
+    const uint8_t r[] = { 0x01, 0x02, 0x00, 0x04, 0x05, 0, 0, 0, 0 };
+    CHECK(!hid_mouse_from(&l, r, sizeof r, &b, &dx, &dy, &dz) &&
+          hid_keyboard_from(&l, r, sizeof r, boot) && boot[0] == 0x02 && boot[2] == 0x04 &&
+          boot[3] == 0x05 && boot[4] == 0, "HID parse: a keyboard report as the boot one");
+  }
+  CHECK(hid_leds_report(&l, 2, out, sizeof out) == 2 && out[0] == 1 && out[1] == 0x02,
+        "HID parse: Caps Lock in output report 1");
+
+  CHECK(hid_parse(desc_12bit, sizeof desc_12bit, &l) && l.mouse && !l.keyboard && l.mouse_id == 2,
+        "HID parse: a 12-bit mouse");
+  CHECK(l.x.offset == 16 && l.x.size == 12 && l.y.offset == 28 && l.y.size == 12 &&
+        l.wheel.offset == 40 && l.wheel.size == 8 && l.button[1].offset == 1,
+        "HID parse: X at bit 16 and Y at bit 28, 12 bits each, wheel at 40");
+  {
+    /* X +5, Y -3, the second button: what the boot reading took for
+     * buttons 0, X 2 and Y 5 */
+    const uint8_t r[] = { 0x02, 0x02, 0x00, 0x05, 0xD0, 0xFF, 0x00, 0x00 };
+    CHECK(hid_mouse_from(&l, r, sizeof r, &b, &dx, &dy, &dz) && b == 2 && dx == 5 && dy == -3 &&
+          dz == 0, "HID parse: 12-bit X +5 and Y -3, sign extended");
+  }
+  {
+    const uint8_t r[] = { 0x02, 0x00, 0x00, 0x00, 0x08, 0x80, 0x01 };   /* X -2048+... */
+    CHECK(hid_mouse_from(&l, r, sizeof r, &b, &dx, &dy, &dz) && dx == -2048 && dy == 0x800 - 0x1000 + 0 &&
+          dz == 1, "HID parse: 12-bit extremes; the wheel");
+  }
+  {
+    const uint8_t r[] = { 0x02, 0x00, 0x00, 0x01 };                     /* short: the rest is 0 */
+    CHECK(hid_mouse_from(&l, r, sizeof r, &b, &dx, &dy, &dz) && dx == 1 && dy == 0 && dz == 0,
+          "HID parse: a short report reads 0 for what is missing");
+  }
+
+  CHECK(hid_parse(desc_bitmap, sizeof desc_bitmap, &l) && l.keyboard && !l.numbered && !l.mouse &&
+        l.bitmap.offset == 8 && l.bitmap_usage_min == 4 && l.bitmap_count == 0x62,
+        "HID parse: a bitmap keyboard");
+  {
+    uint8_t r[14] = { 0x20 };                                           /* right shift */
+    r[1] = 0x01;                                                        /* usage 4, 'a' */
+    r[1 + (0x28 - 4) / 8] |= (uint8_t)(1u << ((0x28 - 4) % 8));         /* Return */
+    CHECK(hid_keyboard_from(&l, r, sizeof r, boot) && boot[0] == 0x20 && boot[2] == 0x04 &&
+          boot[3] == 0x28 && boot[4] == 0, "HID parse: bitmap keys into the boot report");
+  }
+  {
+    static const uint8_t bad[] = { 0x85, 0x00 };
+    CHECK(!hid_parse(bad, sizeof bad, &l), "HID parse: report ID 0 refused");
+  }
 }
 
 /* --- L2CAP and HID -------------------------------------------------------- */
@@ -173,18 +288,21 @@ static void test_hid_incoming(void)
 
   sent_count = 0;
   hid_start();
+  /* a device whose descriptor was kept when it was paired */
+  memcpy(kept_desc, desc_combo, sizeof desc_combo);
+  kept_len = sizeof desc_combo;
   ctrl = incoming(0x0011, 0x0070);
   intr = incoming(0x0013, 0x0071);
   CHECK(ctrl != 0 && intr != 0 && ctrl != intr && ctrl >= 0x40, "L2CAP: two dynamic CIDs");
-  /* both open: SET_PROTOCOL boot on control, to their control CID */
-  CHECK(get16(sent[sent_count - 1] + 2 + 2) == 0x0070 && sent[sent_count - 1][2 + 4] == 0x70,
-        "HID: SET_PROTOCOL boot on the control channel");
+  /* both open: SET_PROTOCOL report on control, to their control CID */
+  CHECK(get16(sent[sent_count - 1] + 2 + 2) == 0x0070 && sent[sent_count - 1][2 + 4] == 0x71,
+        "HID: SET_PROTOCOL report on the control channel (its descriptor kept)");
   CHECK(hid_kinds(&the_conn.addr) != 0, "HID: the session is open");
   data_in(intr, rep, sizeof rep);
-  CHECK(kbd_reports == 1 && last_kbd[2] == 0x04, "HID: a boot keyboard report ('a')");
+  CHECK(kbd_reports == 1 && last_kbd[2] == 0x04, "HID: a keyboard report by its descriptor ('a')");
   data_in(intr, mouse, sizeof mouse);
-  CHECK(mouse_reports == 1 && last_mouse[0] == 1 && last_mouse[1] == 5 && last_mouse[2] == 0xFB,
-        "HID: a boot mouse report");
+  CHECK(mouse_moves == 1 && moved_buttons == 1 && moved_dx == 5 && moved_dy == -5,
+        "HID: a mouse report by its descriptor");
   /* a keyboard report in two ACL fragments */
   put16(frag, sizeof rep); put16(frag + 2, intr); memcpy(frag + 4, rep, 4);
   l2cap_acl_in(the_conn.handle, 2, frag, 8);
@@ -216,6 +334,43 @@ static void test_hid_incoming(void)
     sig_in(0x02, ids++, d, 4);
     r = sig_out(0, &code);
     CHECK(code == 0x03 && get16(r + 4) == 0x0002, "L2CAP: an unknown PSM refused (PSM not supported)");
+  }
+}
+
+/* A paired device with no descriptor kept: its record is asked for; with
+ * no answer, boot reports as before. */
+static void test_hid_no_descriptor(void)
+{
+  uint16_t ctrl, intr;
+  uint8_t  mouse[6] = { 0xA1, 0x02, 0x02, 0x03, 0xFD, 0x00 };
+  uint8_t  code;
+  int      sdp_asked = 0, boot = 0, reports0 = mouse_reports, moves0 = mouse_moves;
+
+  kept_len = 0;
+  sent_count = 0;
+  ctrl = incoming(0x0011, 0x0072);
+  intr = incoming(0x0013, 0x0073);
+  for (unsigned i = 0; i < sent_count; i++) {
+    const uint8_t *r = sig_out(i, &code);
+    if (code == 0x02 && get16(r) == 0x0001)
+      sdp_asked = 1;
+  }
+  CHECK(ctrl != 0 && intr != 0 && sdp_asked, "HID: no descriptor kept: SDP asked for its record");
+  data_in(intr, mouse, sizeof mouse);
+  CHECK(mouse_reports == reports0 && mouse_moves == moves0, "HID: reports dropped while the record is read");
+  sent_count = 0;
+  fake_now += 6000000u;
+  hid_after_pump();
+  for (unsigned i = 0; i < sent_count; i++)
+    if (get16(sent[i] + 2 + 2) == 0x0072 && sent[i][2 + 4] == 0x70)
+      boot = 1;
+  CHECK(boot, "HID: no record: SET_PROTOCOL boot");
+  data_in(intr, mouse, sizeof mouse);
+  CHECK(mouse_reports == reports0 + 1 && last_mouse[1] == 3 && last_mouse[2] == 0xFD, "HID: then boot reports");
+  {
+    uint8_t d[4];
+    put16(d, intr); put16(d + 2, 0x0073);
+    sig_in(0x06, ids++, d, 4);
   }
 }
 
@@ -253,30 +408,54 @@ static void test_sdp_then_hid(void)
   CHECK(f[4 + 12] == 0x35 && f[4 + 13] == 0x0C && f[4 + 17] == 0x09 && f[4 + 18] == 0x02 &&
         f[4 + 19] == 0x05 && f[4 + 24] == 0x02 && f[4 + 25] == 0x0D,
         "SDP: asks for HIDReconnectInitiate &0205 and HIDNormallyConnectable &020D too");
-  /* the answer: one record with the name and a 50-byte descriptor */
-  rsp[n++] = 0x07; rsp[n++] = 0; rsp[n++] = 1; n += 2; n += 2;
-  rsp[n++] = 0x35; list = n++;
-  rsp[n++] = 0x35; size_t rec = n++;
-  rsp[n++] = 0x09; rsp[n++] = 0x01; rsp[n++] = 0x00;
-  rsp[n++] = 0x25; rsp[n++] = (uint8_t)(sizeof name - 1); memcpy(rsp + n, name, sizeof name - 1); n += sizeof name - 1;
-  rsp[n++] = 0x09; rsp[n++] = 0x02; rsp[n++] = 0x05;
-  rsp[n++] = 0x28; rsp[n++] = 0x00;         /* HIDReconnectInitiate: boolean false */
-  rsp[n++] = 0x09; rsp[n++] = 0x02; rsp[n++] = 0x06;
-  rsp[n++] = 0x35; rsp[n++] = 2 + 2 + 2 + 50;
-  rsp[n++] = 0x35; rsp[n++] = 2 + 2 + 50;
-  rsp[n++] = 0x08; rsp[n++] = 0x22;
-  rsp[n++] = 0x25; rsp[n++] = 50; memset(rsp + n, 0x05, 50); n += 50;
-  rsp[n++] = 0x09; rsp[n++] = 0x02; rsp[n++] = 0x0D;
-  rsp[n++] = 0x28; rsp[n++] = 0x01;         /* HIDNormallyConnectable: boolean true */
-  rsp[rec] = (uint8_t)(n - rec - 1);
-  rsp[list] = (uint8_t)(n - list - 1);
-  rsp[n++] = 0;                             /* no continuation */
-  rsp[3] = (uint8_t)((n - 5) >> 8); rsp[4] = (uint8_t)(n - 5);
-  rsp[5] = (uint8_t)((n - 8) >> 8); rsp[6] = (uint8_t)(n - 8);
+  /* the answer: one record with the name and the 12-bit mouse's
+   * descriptor, in two pieces joined by a continuation state */
+  {
+    uint8_t al[160];
+    size_t  m = 0, cut;
+    al[m++] = 0x35; list = m++;
+    al[m++] = 0x35; size_t rec = m++;
+    al[m++] = 0x09; al[m++] = 0x01; al[m++] = 0x00;
+    al[m++] = 0x25; al[m++] = (uint8_t)(sizeof name - 1); memcpy(al + m, name, sizeof name - 1); m += sizeof name - 1;
+    al[m++] = 0x09; al[m++] = 0x02; al[m++] = 0x05;
+    al[m++] = 0x28; al[m++] = 0x00;         /* HIDReconnectInitiate: boolean false */
+    al[m++] = 0x09; al[m++] = 0x02; al[m++] = 0x06;
+    al[m++] = 0x35; al[m++] = (uint8_t)(2 + 2 + 2 + sizeof desc_12bit);
+    al[m++] = 0x35; al[m++] = (uint8_t)(2 + 2 + sizeof desc_12bit);
+    al[m++] = 0x08; al[m++] = 0x22;
+    al[m++] = 0x25; al[m++] = sizeof desc_12bit; memcpy(al + m, desc_12bit, sizeof desc_12bit); m += sizeof desc_12bit;
+    al[m++] = 0x09; al[m++] = 0x02; al[m++] = 0x0D;
+    al[m++] = 0x28; al[m++] = 0x01;         /* HIDNormallyConnectable: boolean true */
+    al[rec] = (uint8_t)(m - rec - 1);
+    al[list] = (uint8_t)(m - list - 1);
+    cut = 40;
+    /* the first piece, continuation state 2 bytes &AB &CD */
+    rsp[n++] = 0x07; rsp[n++] = 0; rsp[n++] = 1; n += 2;
+    rsp[n++] = 0; rsp[n++] = (uint8_t)cut;
+    memcpy(rsp + n, al, cut); n += cut;
+    rsp[n++] = 2; rsp[n++] = 0xAB; rsp[n++] = 0xCD;
+    rsp[3] = (uint8_t)((n - 5) >> 8); rsp[4] = (uint8_t)(n - 5);
+    sent_count = 0;
+    desc_keeps = 0;
+    data_in(sdp_ours, rsp, n);
+    f = sent[sent_count - 1] + 2;
+    CHECK(sent_count == 1 && f[4] == 0x06 && f[6] == 2 && get16(f + 7) == 0x1800 &&
+          f[4 + 5 + 21] == 2 && f[4 + 5 + 22] == 0xAB && f[4 + 5 + 23] == 0xCD,
+          "SDP: the request again, transaction 2, with the continuation state");
+    /* the rest, no continuation */
+    n = 0;
+    rsp[n++] = 0x07; rsp[n++] = 0; rsp[n++] = 2; n += 2;
+    rsp[n++] = 0; rsp[n++] = (uint8_t)(m - cut);
+    memcpy(rsp + n, al + cut, m - cut); n += m - cut;
+    rsp[n++] = 0;
+    rsp[3] = (uint8_t)((n - 5) >> 8); rsp[4] = (uint8_t)(n - 5);
+  }
   sent_count = 0;
   data_in(sdp_ours, rsp, n);
   CHECK(strcmp(sdp_service_name(), name) == 0, "SDP: the service's name");
-  CHECK(sdp_descriptor_length() == 50, "SDP: the report descriptor's length");
+  CHECK(sdp_descriptor_length() == sizeof desc_12bit, "SDP: the report descriptor's length");
+  CHECK(desc_keeps == 1 && kept_len == sizeof desc_12bit &&
+        memcmp(kept_desc, desc_12bit, sizeof desc_12bit) == 0, "HID: the descriptor kept on the card");
   CHECK(sdp_hid_flags() == HID_NORMALLY_CONNECTABLE,
         "SDP: HIDReconnectInitiate false and HIDNormallyConnectable true read (RECONNECT_HOST)");
   CHECK(noted_hid == HID_NORMALLY_CONNECTABLE, "HID: what the record said is kept in the store");
@@ -1395,7 +1574,9 @@ int main(void)
   test_avdtp_acceptor();
   test_sdp_a2dp_record();
   test_h4();
+  test_hidparse();
   test_hid_incoming();
+  test_hid_no_descriptor();
   test_sdp_then_hid();
   test_inquiry();
   test_sdp_server();
