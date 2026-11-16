@@ -5,6 +5,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <sys/mman.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <time.h>
 #include "syscall.h"
 #include "riscos.h"
 #include "sys_mlock.h"
@@ -23,6 +26,32 @@ static long vm(long reason, long r1, long r2, long r3, long r4, long r5, long r6
 	if ((e = __riscos_call(OS_VM, r)) < 0) return e;
 	if (out) for (int i = 0; i < 10; i++) out[i] = r[i];
 	return 0;
+}
+
+static long shared_anonymous(long where, long length, long protect, long fixed)
+{
+	static volatile int made;
+	char name[64];
+	long fd, e, out[10];
+	struct timespec ts;
+
+	for (int tries = 0; ; tries++) {
+		int n = __atomic_add_fetch(&made, 1, __ATOMIC_RELAXED);
+		__riscos_sys_time(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&ts, 0, 0, 0, 0);
+		snprintf(name, sizeof name, "/dev/shm/anon-%ld-%d-%ld", __riscos_tid(), n, (long)ts.tv_nsec);
+		fd = __riscos_sys_file(SYS_openat, AT_FDCWD, (long)name,
+		                       O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600, 0, 0);
+		if (fd >= 0) break;
+		if (fd != -EEXIST || tries == 16) return fd == -EEXIST ? -ENOMEM : fd;
+	}
+	(void)__riscos_sys_dir(SYS_unlinkat, AT_FDCWD, (long)name, 0, 0, 0, 0);
+	if ((e = __riscos_sys_file(SYS_ftruncate, fd, length, 0, 0, 0, 0)) < 0 ||
+	    (e = vm(VM_MAPFILE, where, length, protect, fd, 0, (fixed ? 1 : 0) | 2, out)) < 0) {
+		__riscos_sys_file(SYS_close, fd, 0, 0, 0, 0, 0);
+		return e;
+	}
+	__riscos_sys_file(SYS_close, fd, 0, 0, 0, 0, 0);
+	return out[0];
 }
 
 static long map(long where, long length, long protect, long flags, long fd, long offset)
@@ -47,8 +76,11 @@ static long map(long where, long length, long protect, long flags, long fd, long
 		return out[0];
 	}
 	/* Memory shared with the children a fork makes: OS_VM's anonymous
-	 * memory is the task's own, copied on a write after a fork. */
-	if ((flags & MAP_TYPE) != MAP_PRIVATE) return -ENOSYS;
+	 * memory is the task's own, copied on a write after a fork, so this
+	 * is an object of its own in /dev/shm (RAMFS, in memory), made,
+	 * sized, mapped shared and unlinked at once, as Linux's is a tmpfs
+	 * object nobody can name (Doc.Interface.Programs, "Memory": Share). */
+	if ((flags & MAP_TYPE) != MAP_PRIVATE) return shared_anonymous(where, length, protect, fixed);
 	if ((e = vm(VM_RESERVE, where, length, fixed, 0, 0, 0, out)) < 0) return e;
 	/* PROT_NONE stays reserved and uncommitted, which is what a guard is. */
 	if (protect != PROT_NONE &&
