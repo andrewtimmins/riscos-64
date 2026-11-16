@@ -48,7 +48,7 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 	case SYS_times: case SYS_getrusage:
 		return __riscos_sys_time(n, a, b, c, d, e, f);
 	case SYS_exit_group: case SYS_getpid: case SYS_getppid: case SYS_clone: case SYS_execve:
-	case SYS_wait4: case SYS_setpgid: case SYS_getpgid: case SYS_getsid: case SYS_setsid:
+	case SYS_wait4: case SYS_waitid: case SYS_setpgid: case SYS_getpgid: case SYS_getsid: case SYS_setsid:
 		return __riscos_sys_process(n, a, b, c, d, e, f);
 	case SYS_socket: case SYS_socketpair: case SYS_bind: case SYS_listen: case SYS_accept:
 	case SYS_accept4: case SYS_connect: case SYS_getsockname: case SYS_getpeername:
