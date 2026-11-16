@@ -23,6 +23,7 @@
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -78,27 +79,23 @@ $(WORK)/Messages: Resources/UK/Messages Resources/UK/CmdHelp
 	@mkdir -p $(WORK)
 	cat Resources/UK/Messages Resources/UK/CmdHelp > $@
 
-# !Bluetooth, the desktop's front end (Desktop.front): a program, linked
-# at &8000 and entered at the C library's _start, stripped and typed &E1F
+# !Bluetooth, the desktop's front end (Desktop.front): a program built on
+# CLib (Tools.mk.sdk/mk) at &8000, stripped and typed &E1F
 # by its name (Tools.resgen), with its Templates and sprites made by
 # Desktop.mkres, all in ResourceFS as Apps.!Bluetooth, which is where the
 # Apps icon shows it.
-$(OBJ)/front.o: Desktop/front.c $(OBJ)/BluetoothHdr.h | libraries headers
-	$(CC) $(CFLAGS) -c -o $@ $<
+$(OBJ)/sdk/%.o: Desktop/%.c $(OBJ)/BluetoothHdr.h $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -c -o $@ $<
 
-$(WORK)/FrontTask: $(OBJ)/front.o $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/front.o \
-	      $(LIBRARIES) $(LIBGCC)
+$(WORK)/FrontTask: $(OBJ)/sdk/front.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/front.o
 
 $(WORK)/Front,e1f: $(WORK)/FrontTask
 	$(CROSS)strip -o $@ $<
 
-$(OBJ)/setup.o: Desktop/setup.c $(OBJ)/BluetoothHdr.h | libraries headers
-	$(CC) $(CFLAGS) -c -o $@ $<
-
-$(WORK)/SetupTask: $(OBJ)/setup.o $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/setup.o \
-	      $(LIBRARIES) $(LIBGCC)
+$(WORK)/SetupTask: $(OBJ)/sdk/setup.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/setup.o
 
 $(WORK)/Setup,e1f: $(WORK)/SetupTask
 	$(CROSS)strip -o $@ $<
@@ -140,7 +137,7 @@ $(WORK)/Bluetooth: $(WORK)/Bluetooth.elf | tools
 test:
 	@$(MAKE) -s -C test
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)
