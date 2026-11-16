@@ -29,17 +29,17 @@ include ../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../Lib/CLib
+KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 MODULES  := TestLegacy TestSMP TestPDriver
 PROGRAMS := TestProg TestApp TestDyn TestInterp
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
 # Each library is made by its own makefile, every time; the modules are
 # relinked when one of them has changed.
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all libraries tools clean FORCE
 .SECONDARY:
@@ -60,7 +60,7 @@ FORCE:
 # (services.h) and this directory's VersionNum.
 $(OBJ)/%Hdr.s $(OBJ)/%Hdr.h &: cmhg/%Hdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/$*Hdr.s -d $(OBJ)/$*Hdr.h cmhg/$*Hdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/$*Hdr.s -d $(OBJ)/$*Hdr.h cmhg/$*Hdr
 
 $(OBJ)/%Hdr.o: $(OBJ)/%Hdr.s
 	$(AS) -o $@ $<

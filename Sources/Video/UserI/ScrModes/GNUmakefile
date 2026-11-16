@@ -27,13 +27,13 @@ include ../../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../../Lib/CLib
+KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ)/inc -I$(OBJ) -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ)/inc -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 OBJECTS  := ScrModes tables mdfsupport edidsupport
 HEADERS  := defs edidmemory edidsupport errors mdfsupport modex monitors tables
@@ -55,7 +55,7 @@ FORCE:
 
 $(OBJ)/ScrModesHdr.s $(OBJ)/ScrModesHdr.h &: cmhg/ScrModesHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/ScrModesHdr.s -d $(OBJ)/ScrModesHdr.h cmhg/ScrModesHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/ScrModesHdr.s -d $(OBJ)/ScrModesHdr.h cmhg/ScrModesHdr
 
 $(OBJ)/ScrModesHdr.o: $(OBJ)/ScrModesHdr.s
 	$(AS) -o $@ $<

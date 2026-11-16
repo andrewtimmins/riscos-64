@@ -22,17 +22,17 @@ include ../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../Lib/CLib
+KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module fat dir name time exfat exdir exname free
 OBJECTS  := $(OBJ)/FATFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
 # Each library is made by its own makefile, every time; the module is
 # relinked when one of them has changed.
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
@@ -54,7 +54,7 @@ FORCE:
 
 $(OBJ)/FATFSHdr.s $(OBJ)/FATFSHdr.h &: cmhg/FATFSHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/FATFSHdr.s -d $(OBJ)/FATFSHdr.h cmhg/FATFSHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/FATFSHdr.s -d $(OBJ)/FATFSHdr.h cmhg/FATFSHdr
 
 $(OBJ)/FATFSHdr.o: $(OBJ)/FATFSHdr.s
 	$(AS) -o $@ $<

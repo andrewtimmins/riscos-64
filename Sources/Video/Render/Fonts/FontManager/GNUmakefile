@@ -22,18 +22,18 @@ include ../../../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../../../Lib/CLib
+KERNELLIB     := ../../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := font cache outlines raster encoding paint blend listfonts fontpath scan fields bitmap
 OBJECTS  := $(OBJ)/FontHdr.o $(OBJ)/resources.s.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I. -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I. -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
 # Each library is made by its own makefile, every time; the module is
 # relinked when one of them has changed.
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
@@ -55,7 +55,7 @@ FORCE:
 
 $(OBJ)/FontHdr.s $(OBJ)/FontHdr.h &: cmhg/FontHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/FontHdr.s -d $(OBJ)/FontHdr.h cmhg/FontHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/FontHdr.s -d $(OBJ)/FontHdr.h cmhg/FontHdr
 
 $(OBJ)/FontHdr.o: $(OBJ)/FontHdr.s
 	$(AS) -o $@ $<

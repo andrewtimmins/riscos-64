@@ -15,7 +15,7 @@
 #
 # A program built on the SDK (Sources.Lib.SDK; Doc.Plans.SDK, 6): musl and
 # the RISC OS layer through the one specs file, instead of program.ld and
-# CLib.  A component's makefile includes this after aarch64.mk and builds
+# KernelLib.  A component's makefile includes this after aarch64.mk and builds
 # its program's objects with SDK_CFLAGS and links them with SDK_LDFLAGS,
 # each depending on $(SDK_LIBC), which builds the SDK if it needs it (and
 # is newer only when it was rebuilt, so a program is not relinked for

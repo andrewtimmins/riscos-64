@@ -26,7 +26,7 @@ include ../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../Lib/CLib
+KERNELLIB     := ../../Lib/KernelLib
 USB      := ../USB
 WORK     := work
 OBJ      := $(WORK)/o
@@ -35,9 +35,9 @@ OBJECTS  := $(OBJ)/BluetoothHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))
             $(OBJ)/keymap.o $(OBJ)/resources.s.o
 
 SOUND    := ../Sound/Common
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc -I$(WORK)/usbinc -I$(WORK)/soundinc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc -I$(WORK)/usbinc -I$(WORK)/soundinc
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all headers libraries tools clean test FORCE
 .SECONDARY:
@@ -61,7 +61,7 @@ FORCE:
 
 $(OBJ)/BluetoothHdr.s $(OBJ)/BluetoothHdr.h &: cmhg/BluetoothHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/BluetoothHdr.s -d $(OBJ)/BluetoothHdr.h cmhg/BluetoothHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/BluetoothHdr.s -d $(OBJ)/BluetoothHdr.h cmhg/BluetoothHdr
 
 $(OBJ)/BluetoothHdr.o: $(OBJ)/BluetoothHdr.s
 	$(AS) -o $@ $<

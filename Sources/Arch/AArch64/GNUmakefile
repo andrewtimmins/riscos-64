@@ -29,7 +29,7 @@ C_SOURCES := exception relocate
 S_SOURCES := vectors
 OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .o,$(S_SOURCES) $(C_SOURCES)))
 
-# Like CLib's RISC OS interface, this library calls nothing it does not
+# Like KernelLib's RISC OS interface, this library calls nothing it does not
 # define, except the hook each component provides.
 ALLOWED_UNDEFINED := exception_handler
 

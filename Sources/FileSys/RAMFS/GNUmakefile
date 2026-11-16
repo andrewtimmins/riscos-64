@@ -22,17 +22,17 @@ include ../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../Lib/CLib
+KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module driver
 OBJECTS  := $(OBJ)/RAMFSHdr.o $(OBJ)/resources.s.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
 # Each library is made by its own makefile, every time; the module is
 # relinked when one of them has changed.
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
@@ -54,7 +54,7 @@ FORCE:
 
 $(OBJ)/RAMFSHdr.s $(OBJ)/RAMFSHdr.h &: cmhg/RAMFSHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/RAMFSHdr.s -d $(OBJ)/RAMFSHdr.h cmhg/RAMFSHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/RAMFSHdr.s -d $(OBJ)/RAMFSHdr.h cmhg/RAMFSHdr
 
 $(OBJ)/RAMFSHdr.o: $(OBJ)/RAMFSHdr.s
 	$(AS) -o $@ $<

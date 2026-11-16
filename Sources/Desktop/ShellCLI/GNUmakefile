@@ -24,13 +24,13 @@ include ../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../Lib/CLib
+KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ)/inc -I$(OBJ) -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ)/inc -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all libraries tools clean FORCE
 .SECONDARY:
@@ -49,7 +49,7 @@ FORCE:
 
 $(OBJ)/ShellCLIHdr.s $(OBJ)/ShellCLIHdr.h &: cmhg/ShellCLIHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/ShellCLIHdr.s -d $(OBJ)/ShellCLIHdr.h cmhg/ShellCLIHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/ShellCLIHdr.s -d $(OBJ)/ShellCLIHdr.h cmhg/ShellCLIHdr
 
 $(OBJ)/ShellCLIHdr.o: $(OBJ)/ShellCLIHdr.s
 	$(AS) -o $@ $<

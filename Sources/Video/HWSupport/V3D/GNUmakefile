@@ -26,17 +26,17 @@ include ../../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../../Lib/CLib
+KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module riscos vc4_bo vc4_v3d selftest
 LINUX    := vc4_validate vc4_validate_shaders vc4_render_cl vc4_gem vc4_irq
 OBJECTS  := $(OBJ)/V3DHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES) $(LINUX)))
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 LINUX_CFLAGS := -Wno-shadow -Wno-sign-compare -Wno-unused-parameter -Wno-missing-field-initializers
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
@@ -58,7 +58,7 @@ FORCE:
 
 $(OBJ)/V3DHdr.s $(OBJ)/V3DHdr.h &: cmhg/V3DHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/V3DHdr.s -d $(OBJ)/V3DHdr.h cmhg/V3DHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/V3DHdr.s -d $(OBJ)/V3DHdr.h cmhg/V3DHdr
 
 $(OBJ)/V3DHdr.o: $(OBJ)/V3DHdr.s
 	$(AS) -o $@ $<

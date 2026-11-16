@@ -24,15 +24,15 @@ include ../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../Lib/CLib
+KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module machine ntp dns dhcp nt_nvram rtcadjust
 OBJECTS  := $(OBJ)/NetTimeHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
@@ -54,7 +54,7 @@ FORCE:
 
 $(OBJ)/NetTimeHdr.s $(OBJ)/NetTimeHdr.h &: cmhg/NetTimeHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/NetTimeHdr.s -d $(OBJ)/NetTimeHdr.h cmhg/NetTimeHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/NetTimeHdr.s -d $(OBJ)/NetTimeHdr.h cmhg/NetTimeHdr
 
 $(OBJ)/NetTimeHdr.o: $(OBJ)/NetTimeHdr.s
 	$(AS) -o $@ $<

@@ -25,7 +25,7 @@ include ../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../Lib/CLib
+KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 VC04     := vc04_services/interface
@@ -35,10 +35,10 @@ OBJECTS  := $(OBJ)/VCHIQHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES) $(CO
 
 DEFINES  := -D__riscos -DUSE_VCHIQ_ARM -D__VCCOREVER__=0x04000000
 CFLAGS   := $(PRIVILEGED_CFLAGS) $(DEFINES) -I$(OBJ) -I$(WORK)/inc -I$(WORK)/inc/interface/vchiq_arm \
-            -I$(CLIB)/$(WORK)/inc
+            -I$(KERNELLIB)/$(WORK)/inc
 CORE_CFLAGS := -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
@@ -68,7 +68,7 @@ FORCE:
 
 $(OBJ)/VCHIQHdr.s $(OBJ)/VCHIQHdr.h &: cmhg/VCHIQHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/VCHIQHdr.s -d $(OBJ)/VCHIQHdr.h cmhg/VCHIQHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/VCHIQHdr.s -d $(OBJ)/VCHIQHdr.h cmhg/VCHIQHdr
 
 $(OBJ)/VCHIQHdr.o: $(OBJ)/VCHIQHdr.s
 	$(AS) -o $@ $<

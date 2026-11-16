@@ -21,15 +21,15 @@ include ../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../Lib/CLib
+KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module
 OBJECTS  := $(OBJ)/DHCPHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
@@ -51,7 +51,7 @@ FORCE:
 
 $(OBJ)/DHCPHdr.s $(OBJ)/DHCPHdr.h &: cmhg/DHCPHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/DHCPHdr.s -d $(OBJ)/DHCPHdr.h cmhg/DHCPHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/DHCPHdr.s -d $(OBJ)/DHCPHdr.h cmhg/DHCPHdr
 
 $(OBJ)/DHCPHdr.o: $(OBJ)/DHCPHdr.s
 	$(AS) -o $@ $<

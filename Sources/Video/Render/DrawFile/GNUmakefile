@@ -27,7 +27,7 @@ include ../../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../../Lib/CLib
+KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := bbox callback declare main render riscos scan textarea trfm verify
@@ -36,9 +36,9 @@ OBJECTS  := $(OBJ)/DrawFileHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 # Each file includes the others' headers by their C names (render.h), as
 # the original's do, from work/inc, where h/<name> is linked as <name>.h
 # (Tools.mk.base/mk, link_headers).
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
@@ -60,7 +60,7 @@ FORCE:
 
 $(OBJ)/DrawFileHdr.s $(OBJ)/DrawFileHdr.h &: cmhg/DrawFileHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/DrawFileHdr.s -d $(OBJ)/DrawFileHdr.h cmhg/DrawFileHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/DrawFileHdr.s -d $(OBJ)/DrawFileHdr.h cmhg/DrawFileHdr
 
 $(OBJ)/DrawFileHdr.o: $(OBJ)/DrawFileHdr.s
 	$(AS) -o $@ $<

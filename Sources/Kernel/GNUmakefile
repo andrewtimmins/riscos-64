@@ -26,7 +26,7 @@
 include ../../Tools/mk/aarch64.mk
 
 AARCH64  := ../Arch/AArch64
-CLIB     := ../Lib/CLib
+KERNELLIB     := ../Lib/KernelLib
 WORK     := work
 INC      := $(WORK)/inc
 EXPORT   := $(WORK)/export
@@ -51,7 +51,7 @@ OBJ      := $(BUILD)/o
 OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .s.o,$(S_SOURCES)) $(addsuffix .o,$(C_SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) $(TESTFLAGS) -I$(INC) -I$(AARCH64)/$(INC) \
-            -I$(CLIB)/$(INC)
+            -I$(KERNELLIB)/$(INC)
 
 # The OS's SWIs are described once, in SWIs; Tools.swigen makes the SWI
 # table (compiled as swis.gen.o), the handlers' declarations, the test
@@ -87,7 +87,7 @@ headers:
 
 # Each library is made by its own makefile, every time; the kernel is
 # relinked when one of them has changed.
-LIBRARIES := $(AARCH64)/$(WORK)/libaarch64.a $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(AARCH64)/$(WORK)/libaarch64.a $(KERNELLIB)/$(WORK)/libkernellib.a
 
 libraries: $(LIBRARIES)
 
@@ -136,7 +136,7 @@ $(OBJ)/%.s.o: s/% | headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x assembler-with-cpp -c -o $@ $<
 
-# AArch64 gives the kernel its exception vectors and reports; CLib its
+# AArch64 gives the kernel its exception vectors and reports; KernelLib its
 # formatter and string functions, and the SWI calls the self-test makes,
 # as a module would.
 $(BUILD)/kernel.elf: $(OBJECTS) ../../Tools/mk/image.ld $(LIBRARIES)

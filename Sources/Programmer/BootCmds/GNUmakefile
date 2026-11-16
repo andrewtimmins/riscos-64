@@ -22,15 +22,15 @@ include ../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../Lib/CLib
+KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module
 OBJECTS  := $(OBJ)/BootCmdsHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all libraries tools clean FORCE
 .SECONDARY:
@@ -49,7 +49,7 @@ FORCE:
 
 $(OBJ)/BootCmdsHdr.s $(OBJ)/BootCmdsHdr.h &: cmhg/BootCmdsHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/BootCmdsHdr.s -d $(OBJ)/BootCmdsHdr.h cmhg/BootCmdsHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/BootCmdsHdr.s -d $(OBJ)/BootCmdsHdr.h cmhg/BootCmdsHdr
 
 $(OBJ)/BootCmdsHdr.o: $(OBJ)/BootCmdsHdr.s
 	$(AS) -o $@ $<

@@ -26,13 +26,13 @@ include ../../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../../Lib/CLib
+KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ)/inc -I$(OBJ) -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ)/inc -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 OBJECTS  := TerrMgr Daylight MsgCode SWIs Time
 HEADERS  := TerrMgrInt MsgCode Time Daylight
@@ -54,7 +54,7 @@ FORCE:
 
 $(OBJ)/TerrMgrHdr.s $(OBJ)/TerrMgrHdr.h &: cmhg/TerrMgrHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/TerrMgrHdr.s -d $(OBJ)/TerrMgrHdr.h cmhg/TerrMgrHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/TerrMgrHdr.s -d $(OBJ)/TerrMgrHdr.h cmhg/TerrMgrHdr
 
 $(OBJ)/TerrMgrHdr.o: $(OBJ)/TerrMgrHdr.s
 	$(AS) -o $@ $<

@@ -14,7 +14,7 @@
 #
 # The SDK for native RiscOS-64 programs: one C library in two layers
 # (Doc.Plans.SDK).  musl 1.2.6 (Sources.Lib.musl) is C11 and POSIX; the
-# RISC OS layer is kernel.h, swis.h and riscos.h (CLib's RISC OS interface,
+# RISC OS layer is kernel.h, swis.h and riscos.h (KernelLib's RISC OS interface,
 # built here again on musl's headers) and this component's own:
 # appspace.h, filenames.h, filetypes.h and oserror.h.  One include
 # directory, two libraries linked as one, one specs file.
@@ -40,7 +40,7 @@ TOOLS    := ../../../Tools
 SWIGEN   := $(TOOLS)/work/bin/swigen
 OS_SWIS  := ../../Kernel/SWIs
 MUSL     := ../musl
-CLIB     := ../CLib
+KERNELLIB     := ../KernelLib
 DEMO     := ../../Desktop/Demo
 
 WORK     := work
@@ -53,14 +53,14 @@ OBJ      := $(WORK)/o
 TESTOUT  := $(WORK)/test
 SPECS    := $(SDK)/riscos64.specs
 
-# The RISC OS layer.  CLib's RISC OS interface files are used where they
-# are, not copied, until CLib's last user has moved to the SDK; they call
+# The RISC OS layer.  KernelLib's RISC OS interface files are used where they
+# are, not copied, until KernelLib's last user has moved to the SDK; they call
 # nothing but each other, so they build on musl's headers unchanged.
-CLIB_HEADERS := kernel swis riscos swinums messages
-CLIB_SOURCES := swi kernel swix messages
+KERNELLIB_HEADERS := kernel swis riscos swinums messages
+KERNELLIB_SOURCES := swi kernel swix messages
 OWN_HEADERS  := appspace filenames filetypes oserror
 OWN_SOURCES  := appspace filenames filetypes oserror
-LAYER_OBJS   := $(addprefix $(OBJ)/clib_,$(addsuffix .o,$(CLIB_SOURCES))) \
+LAYER_OBJS   := $(addprefix $(OBJ)/clib_,$(addsuffix .o,$(KERNELLIB_SOURCES))) \
                 $(addprefix $(OBJ)/,$(addsuffix .o,$(OWN_SOURCES))) $(OBJ)/errnos.o
 
 # How a program is built on it: -B names the SDK's directory, wherever it
@@ -92,17 +92,17 @@ $(MUSL)/work/sdk/lib/libc.a: FORCE
 # musl's part of the SDK, as musl builds it; then the RISC OS layer's
 # headers beside its own in one directory.  A header of the layer that
 # musl also has would hide one of the two, so the build stops on one.
-$(SDK)/.headers: $(MUSL)/work/sdk/lib/libc.a $(addprefix $(CLIB)/h/,$(CLIB_HEADERS)) \
+$(SDK)/.headers: $(MUSL)/work/sdk/lib/libc.a $(addprefix $(KERNELLIB)/h/,$(KERNELLIB_HEADERS)) \
                  $(addprefix h/,$(OWN_HEADERS)) $(OS_SWIS) $(SWIGEN) GNUmakefile
 	rm -rf $(SDK)
 	mkdir -p $(SDKDIR)
 	cp -a $(MUSL)/work/sdk/include $(MUSL)/work/sdk/lib $(SDKDIR)/
-	@for h in $(CLIB_HEADERS) $(OWN_HEADERS) swinums_os; do \
+	@for h in $(KERNELLIB_HEADERS) $(OWN_HEADERS) swinums_os; do \
 	  if [ -e $(SDKDIR)/include/$$h.h ]; then \
 	    echo "SDK: musl has $$h.h too, which the RISC OS layer's would hide"; exit 1; \
 	  fi; \
 	done
-	for h in $(CLIB_HEADERS); do cp $(CLIB)/h/$$h $(SDKDIR)/include/$$h.h; done
+	for h in $(KERNELLIB_HEADERS); do cp $(KERNELLIB)/h/$$h $(SDKDIR)/include/$$h.h; done
 	for h in $(OWN_HEADERS); do cp h/$$h $(SDKDIR)/include/$$h.h; done
 	$(SWIGEN) -n $(SDKDIR)/include/swinums_os.h $(OS_SWIS)
 	touch $@
@@ -127,7 +127,7 @@ $(SDK)/.oslib: $(SDK)/.headers h/oslib_types $(foreach o,$(OSLIB_SWIS),$(word 2,
 	  $(SWIGEN) -o $(SDKDIR)/include/oslib/$${o%%:*}.h $${o#*:} || exit 1; done
 	touch $@
 
-$(OBJ)/clib_%.o: $(CLIB)/c/% $(SPECS)
+$(OBJ)/clib_%.o: $(KERNELLIB)/c/% $(SPECS)
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
@@ -136,7 +136,7 @@ $(OBJ)/%.o: c/% $(SPECS)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # Each OS error's errno, from the SWI definitions (Tools.swigen -e), as
-# CLib's and musl's tables are made.
+# KernelLib's and musl's tables are made.
 $(OBJ)/errnos.c: $(OS_SWIS) $(SWIGEN)
 	@mkdir -p $(OBJ)
 	$(SWIGEN) -e $@ $(OS_SWIS)
@@ -160,7 +160,7 @@ $(SDKDIR)/lib/libriscos.a: $(LAYER_OBJS)
 # t_blend: the proof that one program uses both layers (ReadMe, "Tests").
 # musl's own test programs, built here on the whole SDK.  !Example
 # (Desktop.Demo), an existing native application, built on the SDK
-# instead of CLib.
+# instead of KernelLib.
 
 tests: $(TESTOUT)/t_blend$(comma)e1f $(TESTOUT)/t_random$(comma)e1f $(TESTOUT)/portexec$(comma)e1f \
        $(TESTOUT)/Example$(comma)e1f \

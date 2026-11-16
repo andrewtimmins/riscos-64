@@ -24,13 +24,13 @@ include ../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../Lib/CLib
+KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all libraries tools clean FORCE
 .SECONDARY:
@@ -49,7 +49,7 @@ FORCE:
 
 $(OBJ)/PerfTestHdr.s $(OBJ)/PerfTestHdr.h &: cmhg/PerfTestHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/PerfTestHdr.s -d $(OBJ)/PerfTestHdr.h cmhg/PerfTestHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/PerfTestHdr.s -d $(OBJ)/PerfTestHdr.h cmhg/PerfTestHdr
 
 $(OBJ)/PerfTestHdr.o: $(OBJ)/PerfTestHdr.s
 	$(AS) -o $@ $<

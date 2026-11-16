@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# CLib, the C library for RiscOS-64 (AArch64): the RISC OS interface and
+# KernelLib, the C library for RiscOS-64 (AArch64): the RISC OS interface and
 # standard C, in one library.  See ReadMe.
 #
-#   gmake          build work/libclib.a and the headers in work/inc
+#   gmake          build work/libkernellib.a and the headers in work/inc
 #   gmake test     also build the portable parts on the host and compare
 #                  them with the host's C library
 #   gmake clean
@@ -54,7 +54,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(INC)
 .PHONY: all headers test clean FORCE
 .SECONDARY:
 
-all: $(WORK)/libclib.a
+all: $(WORK)/libkernellib.a
 
 headers: $(INC)/swinums_os.h
 	$(call link_headers,$(INC))
@@ -79,12 +79,12 @@ $(OBJ)/errnos.c: $(OS_SWIS) $(SWIGEN)
 $(OBJ)/errnos.o: $(OBJ)/errnos.c | headers
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(WORK)/libclib.a: $(OBJECTS)
+$(WORK)/libkernellib.a: $(OBJECTS)
 	@defined="$$($(NM) -g --defined-only $(OS_OBJECTS) | awk 'NF == 3 {print $$3}' | tr '\n' ' ')"; \
 	 for u in $$($(NM) -u $(OS_OBJECTS) | awk 'NF == 2 {print $$2}' | sort -u); do \
 	   case " $$defined $(OS_ALLOWED) " in \
 	     *" $$u "*) ;; \
-	     *) echo "CLib's RISC OS interface calls $$u, which it does not define"; exit 1;; \
+	     *) echo "KernelLib's RISC OS interface calls $$u, which it does not define"; exit 1;; \
 	   esac; \
 	 done
 	rm -f $@

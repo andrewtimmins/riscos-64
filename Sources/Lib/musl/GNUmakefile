@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# musl, the POSIX C library for native RiscOS-64 programs, beside CLib
+# musl, the POSIX C library for native RiscOS-64 programs, beside KernelLib
 # (ReadMe).  musl 1.2.6 is in upstream/ as released, with the GB18030
 # patch of 03/04/2026; RiscOS-64's arch and system-call layer are in
 # riscos64/, laid over a copy of it in work/build.

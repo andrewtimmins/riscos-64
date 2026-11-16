@@ -29,14 +29,14 @@ TERRITORY ?= UK
 
 TOOLS    := ../../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../../Lib/CLib
+KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ)/inc -I$(OBJ) -I$(CLIB)/$(WORK)/inc \
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ)/inc -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc \
             -DTERRITORY_DATA='"$(TERRITORY).h"'
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 OBJECTS  := ModHead Entries Tables DateTime Transform
 HEADERS  := Territory $(TERRITORY)
@@ -58,7 +58,7 @@ FORCE:
 
 $(OBJ)/TerritoryHdr.s $(OBJ)/TerritoryHdr.h &: cmhg/TerritoryHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/TerritoryHdr.s -d $(OBJ)/TerritoryHdr.h cmhg/TerritoryHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/TerritoryHdr.s -d $(OBJ)/TerritoryHdr.h cmhg/TerritoryHdr
 
 $(OBJ)/TerritoryHdr.o: $(OBJ)/TerritoryHdr.s
 	$(AS) -o $@ $<

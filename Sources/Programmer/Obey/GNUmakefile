@@ -21,15 +21,15 @@ include ../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../Lib/CLib
+KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module
 OBJECTS  := $(OBJ)/ObeyHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all libraries tools clean FORCE
 .SECONDARY:
@@ -48,7 +48,7 @@ FORCE:
 
 $(OBJ)/ObeyHdr.s $(OBJ)/ObeyHdr.h &: cmhg/ObeyHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/ObeyHdr.s -d $(OBJ)/ObeyHdr.h cmhg/ObeyHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/ObeyHdr.s -d $(OBJ)/ObeyHdr.h cmhg/ObeyHdr
 
 $(OBJ)/ObeyHdr.o: $(OBJ)/ObeyHdr.s
 	$(AS) -o $@ $<

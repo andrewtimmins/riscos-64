@@ -22,17 +22,17 @@ include ../../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../../Lib/CLib
+KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module
 OBJECTS  := $(OBJ)/SoundChannelsHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
 # Each library is made by its own makefile, every time; the module is
 # relinked when one of them has changed.
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
@@ -55,7 +55,7 @@ FORCE:
 
 $(OBJ)/SoundChannelsHdr.s $(OBJ)/SoundChannelsHdr.h &: cmhg/SoundChannelsHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/SoundChannelsHdr.s -d $(OBJ)/SoundChannelsHdr.h cmhg/SoundChannelsHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/SoundChannelsHdr.s -d $(OBJ)/SoundChannelsHdr.h cmhg/SoundChannelsHdr
 
 $(OBJ)/SoundChannelsHdr.o: $(OBJ)/SoundChannelsHdr.s
 	$(AS) -o $@ $<

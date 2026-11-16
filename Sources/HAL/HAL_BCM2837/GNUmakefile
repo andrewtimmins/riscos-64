@@ -25,7 +25,7 @@ include ../../../Tools/mk/aarch64.mk
 
 KERNEL   := ../../Kernel
 AARCH64  := ../../Arch/AArch64
-CLIB     := ../../Lib/CLib
+KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 INC      := $(WORK)/inc
 
@@ -58,7 +58,7 @@ OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .s.o,$(S_SOURCES)) $(addsuffix .o,$(
 
 # The HAL sees the kernel only through the interface it exports (h.halapi).
 CFLAGS   := $(PRIVILEGED_CFLAGS) $(TESTFLAGS) -I$(INC) -I$(KERNEL)/$(WORK)/export \
-            -I$(AARCH64)/$(INC) -I$(CLIB)/$(INC)
+            -I$(AARCH64)/$(INC) -I$(KERNELLIB)/$(INC)
 LDFLAGS  := -pie --no-dynamic-linker -T ../../../Tools/mk/image.ld
 
 .PHONY: all headers libraries clean FORCE
@@ -72,7 +72,7 @@ headers:
 
 # Each library is made by its own makefile, every time; the HAL is
 # relinked when one of them has changed.
-LIBRARIES := $(AARCH64)/$(WORK)/libaarch64.a $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(AARCH64)/$(WORK)/libaarch64.a $(KERNELLIB)/$(WORK)/libkernellib.a
 
 libraries: $(LIBRARIES)
 

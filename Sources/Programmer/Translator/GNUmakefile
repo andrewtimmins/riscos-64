@@ -23,16 +23,16 @@ include ../../../Tools/mk/aarch64.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
-CLIB     := ../../Lib/CLib
+KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module arm jitgen jit bridge heapman heap area mod32 mod26 host loader selftest
 OBJECTS  := $(OBJ)/TranslatorHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(OBJ)/resources.s.o
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(WORK)/inc -I$(OBJ) -I$(CLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(WORK)/inc -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
-LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
@@ -107,7 +107,7 @@ include $(TOOLS)/mk/resources.mk
 
 $(OBJ)/TranslatorHdr.s $(OBJ)/TranslatorHdr.h &: cmhg/TranslatorHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/TranslatorHdr.s -d $(OBJ)/TranslatorHdr.h \
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/TranslatorHdr.s -d $(OBJ)/TranslatorHdr.h \
 	  cmhg/TranslatorHdr
 
 $(OBJ)/TranslatorHdr.o: $(OBJ)/TranslatorHdr.s
