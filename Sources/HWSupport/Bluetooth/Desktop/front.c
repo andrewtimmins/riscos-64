@@ -33,9 +33,13 @@
  *   - interactive help for the icon, the windows' icons and the menu,
  *     from its Messages.
  *
- * It is a native task, so pre-emptive; it asks the module with its SWIs
- * on null events every quarter of a second, and does no Bluetooth
- * itself. */
+ * It is a native task, so pre-emptive; it does no Bluetooth itself.  It
+ * sleeps until the module says something it shows has changed: it
+ * watches with Bluetooth_Watch and polls on the word that gives, with
+ * no null events, as a RISC OS task waits for a poll word; the module
+ * posts Pollword_NonZero when it sets the word (c.watch), and then the
+ * front end reads the module with its SWIs once.  Until 16/11/2026 it
+ * read them on a null event every quarter of a second. */
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -58,8 +62,12 @@
 #define Bluetooth_Forget   0x81D04
 #define Bluetooth_Confirm  0x81D05
 #define Bluetooth_Pending  0x81D06
+#define Bluetooth_Watch    0x81D09
 
-#define Null_Reason          0
+#define PollWord_NonZero     13
+#define POLLWORD_ENABLE      (1L << 22)   /* Wimp_Poll's mask: R3 is a poll word */
+#define NULL_MASKED          (1L << 0)
+
 #define Redraw_Window        1
 #define Open_Window_Request  2
 #define Close_Window_Request 3
@@ -732,6 +740,7 @@ static void put_on_bar(void)
 int main(void)
 {
   _kernel_oserror *e;
+  long             watched = 0;           /* Bluetooth_Watch's word */
   long             version = 0, handle = 0;
   static const int32_t wanted[] = { Message_HelpRequest, Message_Quit };
   char             name[32];
@@ -753,16 +762,23 @@ int main(void)
   make_rows();
   make_menu();
   put_on_bar();
+  if ((e = _swix(Bluetooth_Watch, _INR(0, 1) | _OUT(0), 0L, (long)task, &watched)) != NULL)
+    give_up("Bluetooth_Watch", e);
+  if (watched == 0)
+    give_up("Bluetooth_Watch", NULL);
   refresh_state();
 
   while (going) {
-    long reason = 0, now = 0;
+    long reason = 0;
 
-    (void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
-    if ((e = _swix(Wimp_PollIdle, _INR(0, 2) | _OUT(0), 0L, block, now + 25, &reason)) != NULL)
-      give_up("Wimp_PollIdle", e);
+    if ((e = _swix(Wimp_Poll, _INR(0, 1) | _IN(3) | _OUT(0), NULL_MASKED | POLLWORD_ENABLE,
+                   block, watched, &reason)) != NULL)
+      give_up("Wimp_Poll", e);
     switch (reason) {
-    case Null_Reason:
+    case PollWord_NonZero:
+      /* Taken to 0 before reading, so that a change while it reads
+       * sets it again and is posted again. */
+      (void)__atomic_exchange_n((uint32_t *)(uintptr_t)watched, 0u, __ATOMIC_ACQ_REL);
       refresh_state();
       break;
     case Redraw_Window:
@@ -803,6 +819,7 @@ int main(void)
       break;
     }
   }
+  (void)_swix(Bluetooth_Watch, _INR(0, 1), 1L, (long)task);
   (void)_swix(Wimp_CloseDown, _INR(0, 1), (long)task, TASK_WORD);
   return 0;
 }

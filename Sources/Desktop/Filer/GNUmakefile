@@ -70,7 +70,7 @@ $(OBJ)/sdk/%.o: c/% $(OBJ)/FilerHdr.h $(SDK_LIBC) | headers
 # The Filer itself: an ELF program at &8000, entered at the C library's
 # _start.
 TASK_OBJS := $(OBJ)/sdk/filer.o $(OBJ)/sdk/dir.o $(OBJ)/sdk/clicks.o $(OBJ)/sdk/menu.o $(OBJ)/sdk/action.o \
-             $(OBJ)/sdk/recache.o \
+             $(OBJ)/sdk/recache.o $(OBJ)/sdk/reader.o \
              $(OBJ)/sdk/keys.o $(OBJ)/sdk/rename.o $(OBJ)/sdk/close.o $(OBJ)/sdk/cpm.o $(OBJ)/sdk/discmenu.o
 
 $(WORK)/FilerTask: $(TASK_OBJS) $(SDK_LIBC)
