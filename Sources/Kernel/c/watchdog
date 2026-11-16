@@ -1,0 +1,383 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The hardware watchdog (h.watchdog): a machine that locks hard, with its
+ * interrupts dead, or whose boot never finishes, restarts itself instead
+ * of waiting for a person.
+ *
+ * RiscOS-64's own use of 32-bit RISC OS's HAL_Watchdog (h.halapi, entry
+ * 121): the 32-bit kernel has the entry but nothing in it arms it.  The
+ * HAL arms it at its entry, at the longest the hardware waits (HAL_BCM2837
+ * c.watchdog, about 16 s), so that a stop anywhere in the boot restarts
+ * the machine, into the first FAT partition's kernel after a try-once
+ * boot (*TryBoot, Sources.Programmer.TryBoot).  It is patted from CPU 0's
+ * 100 Hz tick (c.tick), once a second, from the first tick, but only
+ * while the machine is alive:
+ *
+ *   - every CPU online has taken a tick in the last ALIVE_SECONDS, so a
+ *     CPU stopped or spinning with its interrupts masked ends the pats,
+ *     whichever CPU it is (CPU 0's own stop ends them by itself);
+ *   - the boot has finished (watchdog_booted: the desktop is up,
+ *     Service_StartedWimp, or the * prompt is reached) within
+ *     BOOT_SECONDS of the counter's start, so a boot that hangs with its
+ *     interrupts on ends them too;
+ *   - nothing has stopped them on purpose: a CPU stopped by an exception
+ *     (c.exception) and *Reboot -hang (c.reboot) call watchdog_hang.
+ *
+ * At most ALIVE_SECONDS and 16 s after a CPU stops, then, the machine
+ * restarts.  *Configure Watchdog <seconds>|Off (CMOS_WATCHDOG,
+ * c.configure) is applied once that byte has been read from the card
+ * (watchdog_start): a count of its own, or, for Off, the watchdog
+ * stopped once the boot has finished.  A HAL whose watchdog was not
+ * armed at its entry (QEMU's raspi3b, where arming it resets at once)
+ * has nothing to pat: the pats write nothing, and only *Configure
+ * Watchdog arms it, as before. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "clock.h"
+#include "cmos.h"
+#include "cpu.h"
+#include "hal.h"
+#include "console.h"
+#include "log.h"
+#include "memmap.h"
+#include "module.h"
+#include "riscoslock.h"
+#include "timers.h"
+#include "stacks.h"
+#include "thread.h"
+#include "tick.h"
+#include "watchdog.h"
+
+/* How long a CPU may go without a tick, and the boot without finishing,
+ * before the pats end.  The board's desktop is up at about 50 s
+ * (05/11/2026). */
+#define ALIVE_SECONDS 4u
+#define BOOT_SECONDS  150u
+
+/* Cleared for good by watchdog_hang; read by the tick. */
+static volatile bool patting;
+static volatile bool booted;
+static volatile bool stop_when_booted;
+static bool          have_entry;
+static uint32_t      tickle_value;
+static unsigned      count;
+static uint64_t      last_ticks[CPU_MAX];
+static unsigned      quiet[CPU_MAX];
+static bool          reported[CPU_MAX];
+
+/* --- where a quiet CPU was ------------------------------------------------
+ * A CPU that takes no tick for ALIVE_SECONDS has interrupts masked (or has
+ * stopped), and once the pats end the watchdog restarts the machine with
+ * nothing said.  So before that, what its last interrupt found (cpu_t,
+ * irq_pc; c.irq) is written straight to the debug port, as c.spinlock's
+ * report is: the PC, X30, the frame records, the thread, and the module
+ * each address is in.  It is where the CPU last was with interrupts on,
+ * which is next to where it masked them. */
+
+static void say_text(const char *s)
+{
+  while (*s != '\0')
+    hal_debug_tx(*s++);
+}
+
+static void say_hex(uint64_t v)
+{
+  int shift = 60;
+
+  hal_debug_tx('&');
+  while (shift > 0 && ((v >> shift) & 0xF) == 0)
+    shift -= 4;
+  for (; shift >= 0; shift -= 4)
+    hal_debug_tx("0123456789ABCDEF"[(v >> shift) & 0xF]);
+}
+
+static void say_decimal(uint64_t v)
+{
+  char buffer[24];
+  int  n = 0;
+
+  do
+    buffer[n++] = (char)('0' + v % 10);
+  while ((v /= 10) != 0 && n < (int)sizeof buffer);
+  while (n > 0)
+    hal_debug_tx(buffer[--n]);
+}
+
+static void say_address(uint64_t a)
+{
+  const char *title = NULL;
+  uint64_t    offset = 0;
+
+  say_hex(a);
+  if (module_name_address(a, &title, &offset)) {
+    hal_debug_tx(' ');
+    for (unsigned n = 0; n < 31 && (unsigned char)title[n] > ' '; n++)
+      hal_debug_tx(title[n]);
+    hal_debug_tx('+');
+    say_hex(offset);
+  }
+}
+
+static void report_quiet(unsigned n, const cpu_t *c)
+{
+  uint64_t       spsr = c->irq_spsr, fp = c->irq_fp;
+  const thread_t *t = c->current;
+
+  console_drain();
+  say_text("\r\nwatchdog: CPU ");
+  say_decimal(n);
+  say_text(" has taken no tick for ");
+  say_decimal(ALIVE_SECONDS);
+  say_text(" s (ticks ");
+  say_decimal(c->ticks);
+  say_text(", interrupts ");
+  say_decimal(c->irq_count);
+  say_text("); the watchdog restarts the machine in 16 s. Its last interrupt found it at ");
+  say_address(c->irq_pc);
+  say_text(", X30 ");
+  say_address(c->irq_lr);
+  say_text(", SPSR ");
+  say_hex(spsr);
+  if (t != NULL) {
+    say_text(", thread ");
+    say_decimal(t->id);
+    hal_debug_tx(' ');
+    for (unsigned i = 0; i < sizeof t->name && t->name[i] != '\0'; i++)
+      hal_debug_tx(t->name[i]);
+  }
+  /* The frame records, when it was in the kernel or a module (EL1) on a
+   * kernel stack: each is the caller's X29 and X30. */
+  if ((spsr & 0xC) != 0 && fp >= STACKS_BASE &&
+      fp < STACKS_BASE + (uint64_t)STACK_SLOTS * STACK_SLOT) {
+    uint64_t lo = fp - (fp - STACKS_BASE) % STACK_SLOT, hi = lo + STACK_SIZE;
+
+    say_text("; frames");
+    for (unsigned i = 0; i < 16 && fp >= lo && fp + 16 <= hi && (fp & 7) == 0; i++) {
+      const uint64_t *frame = (const uint64_t *)(uintptr_t)fp;
+      hal_debug_tx(' ');
+      say_address(frame[1]);
+      if (frame[0] <= fp)
+        break;
+      fp = frame[0];
+    }
+  }
+  say_text("\r\n");
+}
+
+/* From tick_start on CPU 0: the pats start with the first tick. */
+void watchdog_boot(void)
+{
+  const hal_watchdog_info_t *info;
+
+  if (!hal_has(EntryNo_HAL_Watchdog) || (info = hal_watchdog_info()) == NULL ||
+      info->tickles < 1) {
+    klog("watchdog: the HAL has no watchdog; nothing to pat");
+    return;
+  }
+  have_entry = true;
+  tickle_value = (uint32_t)info->tickle[0];
+  patting = true;
+  klog("watchdog: patted every second from CPU 0's tick from now (the HAL armed it at its "
+       "entry if it could, see its watchdog: line), while every CPU takes ticks (none "
+       "quiet for %u s) and until the boot finishes (by %u s)",
+       ALIVE_SECONDS, BOOT_SECONDS);
+}
+
+void watchdog_start(void)
+{
+  unsigned                   seconds = cmos_read(CMOS_WATCHDOG);
+  const hal_watchdog_info_t *info;
+  uint64_t                   steps;
+
+  if (seconds == 0) {
+    klog("watchdog: Off (*Configure Watchdog): the boot's watchdog stops once the boot "
+         "finishes");
+    stop_when_booted = true;
+    return;
+  }
+  if (!have_entry || (info = hal_watchdog_info()) == NULL ||
+      (info->flags & WDFLAG_HARD_RESET) == 0 || info->resolution <= 0 ||
+      info->tickles < 1) {
+    klog("watchdog: Watchdog %u is configured, but the HAL has no watchdog that resets "
+         "the machine; not armed", seconds);
+    return;
+  }
+  steps = (uint64_t)seconds * 1000u / (unsigned)info->resolution;
+  if (steps > (uint64_t)info->max_timeout) {
+    klog("watchdog: Watchdog %u is configured, but the hardware waits at most %u ms; "
+         "that is what it is set to", seconds,
+         (unsigned)info->max_timeout * (unsigned)info->resolution);
+    steps = (uint64_t)info->max_timeout;
+  }
+  if (steps == 0)
+    steps = 1;
+  hal_watchdog_setup((unsigned)steps);
+  klog("watchdog: armed, %u s (*Configure Watchdog), patted as above", seconds);
+}
+
+void watchdog_booted(void)
+{
+  unsigned at = (unsigned)(clock_monotonic_ns() / 1000000000u);
+
+  if (!patting || booted)
+    return;
+  if (at >= BOOT_SECONDS) {
+    klog("watchdog: the boot finished at %u s, after its %u s; the pats have ended, so the "
+         "watchdog will restart the machine", at, BOOT_SECONDS);
+    return;
+  }
+  booted = true;
+  if (stop_when_booted) {
+    patting = false;
+    hal_watchdog_setup(0);
+    klog("watchdog: the boot finished at %u s; stopped (*Configure Watchdog Off)", at);
+    return;
+  }
+  klog("watchdog: the boot finished at %u s; patted from now while every CPU takes ticks",
+       at);
+}
+
+void watchdog_hang(void)
+{
+  patting = false;
+}
+
+/* Every CPU online has taken a tick in the last ALIVE_SECONDS. */
+static bool cpus_alive(void)
+{
+  bool alive = true;
+
+  for (unsigned n = 0; n < CPU_MAX; n++) {
+    cpu_t   *c = cpu_block(n);
+    uint64_t ticks;
+
+    if (c == NULL || !__atomic_load_n(&c->online, __ATOMIC_ACQUIRE))
+      continue;
+    ticks = __atomic_load_n(&c->ticks, __ATOMIC_RELAXED);
+    if (ticks != last_ticks[n]) {
+      last_ticks[n] = ticks;
+      quiet[n] = 0;
+      reported[n] = false;
+    } else if (++quiet[n] >= ALIVE_SECONDS) {
+      alive = false;
+      if (!reported[n]) {
+        reported[n] = true;
+        report_quiet(n, c);
+      }
+    }
+  }
+  return alive;
+}
+
+/* A freeze with every CPU still ticking (10/11/2026: under a NetSurf
+ * download and rd's copies the network and the desktop stopped, no CPU
+ * went quiet, and the watchdog never fired) says nothing by itself.  The
+ * RISC OS lock held by one thread, not let go once in LOCK_STALL_SECONDS,
+ * is what such a freeze looks like from here: so then every thread, what
+ * it waits for and where the running ones are, goes to the port, once
+ * for each such hold. */
+#define LOCK_STALL_SECONDS 2u
+#define LOCK_RESET_SECONDS 10u
+
+static void lock_watch(void)
+{
+  static uint64_t last_takes;
+  static unsigned last_holder, stalled;
+  static bool     said;
+  unsigned        waiting = 0, held = 0, holder;
+  uint64_t        at = 0, takes = riscos_lock_takes();
+
+  holder = riscos_lock_owner(&waiting, &held, &at);
+  if (holder == 0 || holder != last_holder || takes != last_takes) {
+    last_holder = holder;
+    last_takes = takes;
+    stalled = 0;
+    said = false;
+    return;
+  }
+  stalled++;
+  /* One holder for LOCK_RESET_SECONDS: the pats end, so an armed watchdog
+   * restarts the machine, as a stop would.  The tick interrupt itself
+   * pats, so a machine stalled on the lock went on being patted, and sat
+   * four hours printing waits (14/11/2026, kmerge102). */
+  if (stalled >= LOCK_RESET_SECONDS && patting) {
+    patting = false;
+    timers_say_threads("watchdog: the RISC OS lock has been held by one thread for 10 s: the "
+                       "pats end, so the watchdog restarts the machine:");
+    return;
+  }
+  if (stalled < LOCK_STALL_SECONDS || said)
+    return;
+  said = true;
+  timers_say_threads("watchdog: the RISC OS lock has been held by one thread, not let go, "
+                     "for 2 s while every CPU takes ticks:");
+}
+
+void watchdog_tick(void)
+{
+  bool alive;
+
+  if (++count < TICKS_PER_SECOND)
+    return;
+  count = 0;
+  /* The reports are made whether or not the pats are: once the pats have
+   * ended (watchdog_hang, a fatal exception) the serial must still get
+   * the holder and the threads before the reset, which it did not on
+   * 14/11/2026 (kmerge101, 09:27: 14 s of Wimp lock waits, then the
+   * reset, and not a word from here). */
+  lock_watch();
+  alive = cpus_alive();
+  if (!patting || !alive)
+    return;
+  if (!booted && clock_monotonic_ns() / 1000000000u >= BOOT_SECONDS)
+    return;
+  hal_watchdog_tickle(tickle_value);
+}
+
+/* From CPU 1's tick: CPU 0 pats, so nothing above sees CPU 0 itself stop;
+ * CPU 1 watches it the same way and says where it was. */
+static unsigned watch_count;
+static uint64_t watch_last;
+static unsigned watch_quiet;
+static bool     watch_reported;
+
+void watchdog_watch(void)
+{
+  cpu_t   *c = cpu_block(0);
+  uint64_t ticks;
+
+  if (c == NULL || ++watch_count < TICKS_PER_SECOND)
+    return;
+  watch_count = 0;
+  ticks = __atomic_load_n(&c->ticks, __ATOMIC_RELAXED);
+  if (ticks != watch_last) {
+    watch_last = ticks;
+    watch_quiet = 0;
+    watch_reported = false;
+  } else if (++watch_quiet >= ALIVE_SECONDS && !watch_reported) {
+    watch_reported = true;
+    report_quiet(0, c);
+    /* And every thread, with the RISC OS lock's holder, from this CPU:
+     * the 2 s holder dump is CPU 0's tick's (lock_watch), which a CPU 0
+     * spinning with interrupts masked never makes (15/11/2026, kmerge113:
+     * the quiet line alone, then the reset). */
+    timers_say_threads("watchdog: CPU 0 is quiet; what every thread waits for:");
+  }
+}

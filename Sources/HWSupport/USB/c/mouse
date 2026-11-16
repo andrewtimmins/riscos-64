@@ -14,65 +14,77 @@
  * limitations under the License.
  */
 
-/* The mouse (h.mouse).
+/* The mouse (h.mouse): NetBSD's ums as the original USBDriver has it
+ * (USBDriver build.c.usbmouse: ums_match, ums_attach, ums_intr and
+ * process_buttons, 694-830), on h.usbdi, in HID's boot protocol: a byte
+ * of buttons, then how far it has moved since the last report as two
+ * signed bytes, and on most mice a fourth for the wheel.
  *
- * HID's boot protocol again, and shorter than the keyboard's: a byte of
- * buttons, then how far it has moved since it was last asked, as two
- * signed bytes, and on most mice a third for the wheel.  A mouse says
- * how far it has moved, never where it is, so where it is is this
- * driver's to keep.
- *
- * The answer goes out through MouseV (&1A), which is where OS_Mouse has
- * always gone (Sources.Kernel c.mouse): the kernel keeps the SWI and the
- * vector, and whoever has a pointing device claims the vector and
- * answers.  So nothing about the mouse is in the kernel, which is right,
- * because on this machine a mouse is a USB device like any other.
- *
- * The position is in RISC OS's OS units, two to a pixel, and is kept
- * inside the screen: a mouse that could be moved off the edge and lost
- * would be no use, and RISC OS has always had a bounding box.  The box is
- * the screen's, asked for once through OS_Screen.  Not the 32-bit
- * kernel's movable box or its multipliers, which are set with OS_Word 21
- * and OS_Word is not written yet.
+ * The mouse is read by its interrupt pipe, as the keyboard is: the
+ * controller asks it at its endpoint's interval and a report comes back
+ * here only when it has moved or a button has changed.  What it says
+ * goes to the kernel as usbmouse sends it: a movement along PointerV as
+ * a Report, each button that changes along KeyV as a key going down or
+ * up (left, middle and right are keys &70, &71 and &72), and the wheel
+ * along PointerV as a WheelChange.  The kernel keeps where the mouse is,
+ * its box and its multipliers, and queues each change of the buttons for
+ * OS_Mouse (Sources.Kernel h.mousebuf), as the 32-bit kernel does.
  */
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#include "device.h"
-#include "dwc2.h"
 #include "kernel.h"
 #include "mouse.h"
-#include "poll.h"
 #include "stdio.h"
 #include "string.h"
 #include "swis.h"
-#include "transfer.h"
 #include "usb.h"
+#include "usbdi.h"
 
-/* The mouse vector (Sources.Kernel h.vectors). */
-#define MouseV 0x1Au
+/* Set by c.usb once the devices found at start have been attached. */
+extern bool usb_booted;
 
-/* A boot mouse's report: buttons, then dx, dy, and a wheel on most. */
-#define REPORT_BYTES 4u
+/* An interrupt endpoint's interval in centiseconds, as its descriptor
+ * gives it: milliseconds below high speed, 2 to the power bInterval-1
+ * microframes at it. */
+static unsigned every_cs(const usbd_device_t *dev, const usb_endpoint_descriptor_t *e)
+{
+  unsigned b = e->interval != 0 ? e->interval : 1u, ms;
+
+  ms = dev->speed == USB_SPEED_HIGH ? (1u << (b > 16 ? 15 : b - 1)) / 8u : b;
+  return ms < 10u ? 1u : (ms + 9u) / 10u;
+}
+
+/* The two vectors (Kernel hdr.RISCOS:253 and 275), KeyV's two reasons and
+ * the mouse's three keys (Programmer.HdrSrc hdr.Keyboard:52-53, 206-208),
+ * and PointerV's reasons from a USB device (hdr.Pointer:32, 41 and 44). */
+#define KeyV                      0x13L
+#define PointerV                  0x26L
+#define KeyV_KeyUp                1L
+#define KeyV_KeyDown              2L
+#define KeyNo_LeftMouse           0x70L
+#define KeyNo_CentreMouse         0x71L
+#define KeyNo_RightMouse          0x72L
+#define PointerReason_Report      3L
+#define PointerReason_WheelChange 9L
+#define PointerDevice_USB         7L
+
+/* HID numbers the buttons left, right, middle, in bits 0, 1 and 2, which
+ * is usbmouse's order too. */
+#define REPORT_BYTES  4u
 #define BUTTON_LEFT   (1u << 0)
 #define BUTTON_RIGHT  (1u << 1)
 #define BUTTON_MIDDLE (1u << 2)
 
-/* OS units to a pixel, which is what every RISC OS mode has used. */
-#define UNITS 2
-
 /* The one mouse. */
 static struct {
-  bool           ours;
-  bool           claimed;               /* MouseV is ours */
-  usb_host_t     host;
-  usb_endpoint_t in;
-  unsigned       address;
-  int            x, y;                  /* in OS units, inside the box */
-  int            max_x, max_y;
-  unsigned       buttons;               /* as RISC OS counts them */
+  bool         ours;
+  usbd_pipe_t *pipe;
+  unsigned     address;
+  unsigned     buttons;                   /* as the mouse last said: sc_buttons */
+  unsigned     every;                     /* its interval, in centiseconds */
 } mouse;
 
 static volatile int held_lock;
@@ -88,204 +100,196 @@ static void unlock(void)
   __atomic_store_n(&held_lock, 0, __ATOMIC_RELEASE);
 }
 
-static void say(const char *line)
+static int hid_request(usbd_interface_t *iface, unsigned request, unsigned value)
 {
-  _swix(OS_Write0, _IN(0), line);
-  _swix(OS_NewLine, 0);
+  usb_setup_t req;
+
+  req.type = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
+  req.request = (uint8_t)request;
+  req.value = (uint16_t)value;
+  req.index = iface->idesc->number;
+  req.length = 0;
+  return usbd_do_request(iface->device, &req, NULL, NULL);
 }
 
-/* --- answering OS_Mouse --------------------------------------------------- */
+/* --- reports (ums_intr, process_buttons) --------------------------------- */
 
-extern void usb_mouse_vector_entry(void);
+/* What one report says, sent once the lock is let go: the kernel raises
+ * events from these vectors, and an event's claimant may ask this driver
+ * something.  The mouse's y counts downwards where RISC OS's counts
+ * upwards, so it is negated, as usbmouse:719 negates it; the wheel is
+ * negated too, as ums does for a wheel found as Z (UMS_REVZ, usbmouse:404),
+ * so that negative is up, away from the user. */
+typedef struct {
+  int      dx, dy, dz;
+  unsigned buttons, change;
+} said_t;
 
-/* MouseV: R0 x, R1 y, R2 the buttons, R3 when.  The kernel puts the time
- * in R3 before it calls the vector, so it is left alone. */
-int usb_mouse_vector(_kernel_swi_regs *r, void *pw);
-int usb_mouse_vector(_kernel_swi_regs *r, void *pw)
+static void send(const said_t *said)
 {
-  (void)pw;
+  if (said->dx != 0 || said->dy != 0)
+    (void)_swix(OS_CallAVector, _INR(0, 4) | _IN(9), PointerReason_Report,
+                PointerDevice_USB, (long)said->dx, (long)said->dy, 0L, PointerV);
+  if ((said->change & BUTTON_LEFT) != 0)
+    (void)_swix(OS_CallAVector, _INR(0, 1) | _IN(9),
+                (said->buttons & BUTTON_LEFT) != 0 ? KeyV_KeyDown : KeyV_KeyUp,
+                KeyNo_LeftMouse, KeyV);
+  if ((said->change & BUTTON_RIGHT) != 0)
+    (void)_swix(OS_CallAVector, _INR(0, 1) | _IN(9),
+                (said->buttons & BUTTON_RIGHT) != 0 ? KeyV_KeyDown : KeyV_KeyUp,
+                KeyNo_RightMouse, KeyV);
+  if ((said->change & BUTTON_MIDDLE) != 0)
+    (void)_swix(OS_CallAVector, _INR(0, 1) | _IN(9),
+                (said->buttons & BUTTON_MIDDLE) != 0 ? KeyV_KeyDown : KeyV_KeyUp,
+                KeyNo_CentreMouse, KeyV);
+  if (said->dz != 0)
+    (void)_swix(OS_CallAVector, _INR(0, 3) | _IN(9), PointerReason_WheelChange,
+                (long)said->dz, 0L, 0L, PointerV);
+}
+
+static void ums_intr(usbd_xfer_t *xfer, void *priv, int status)
+{
+  const uint8_t *now = xfer->buffer;
+  said_t         said;
+
+  (void)priv;
+  if (status != USBD_NORMAL_COMPLETION || xfer->actual < 3)
+    return;                               /* the pipe asks again by itself */
   lock();
-  r->r[0] = mouse.x;
-  r->r[1] = mouse.y;
-  r->r[2] = (int)mouse.buttons;
+  if (!mouse.ours) {
+    unlock();
+    return;
+  }
+  said.dx = (int)(int8_t)now[1];
+  said.dy = -(int)(int8_t)now[2];
+  said.dz = xfer->actual >= REPORT_BYTES ? -(int)(int8_t)now[3] : 0;
+  said.buttons = (unsigned)now[0] & (BUTTON_LEFT | BUTTON_RIGHT | BUTTON_MIDDLE);
+  said.change = mouse.buttons ^ said.buttons;
+  mouse.buttons = said.buttons;
   unlock();
-  return 0;                             /* claimed: nobody below answers */
+  send(&said);
 }
 
-/* --- starting a mouse ----------------------------------------------------- */
+/* --- the driver (ums_match, ums_attach) ---------------------------------- */
 
-static int hid_request(const usb_host_t *h, usb_device_t *d, unsigned request,
-                       unsigned value, unsigned interface)
+static bool ums_match(usbd_interface_t *iface)
 {
-  usb_setup_t setup;
-
-  setup.type = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
-  setup.request = (uint8_t)request;
-  setup.value = (uint16_t)value;
-  setup.index = (uint16_t)interface;
-  setup.length = 0;
-  return usb_control(h, &d->control, &setup, NULL, NULL);
+  return !mouse.ours && iface->idesc->interface_class == USB_CLASS_HID &&
+         iface->idesc->interface_subclass == USB_HID_SUBCLASS_BOOT &&
+         iface->idesc->interface_protocol == USB_HID_PROTOCOL_MOUSE;
 }
 
-/* The screen's size in OS units, for the box the pointer stays in.  A
- * machine with no display gets a box the size of the mode RISC OS starts
- * in, so that a mouse still has somewhere to be. */
-static void find_bounds(void)
+static bool ums_attach(usbd_interface_t *iface)
 {
-  long width = 0, height = 0;
+  usbd_device_t                   *dev = iface->device;
+  const usb_endpoint_descriptor_t *e = usbd_find_endpoint(iface, UE_INTERRUPT, UE_DIR_IN);
+  char                             line[160];
+  int                              result;
+  unsigned                         length;
 
-  if (_swix(OS_Screen, _IN(0) | _OUT(2) | _OUT(3), 0L, &width, &height) != NULL ||
-      width == 0 || height == 0) {
-    width = 640;
-    height = 480;
-  }
-  mouse.max_x = (int)width * UNITS - 1;
-  mouse.max_y = (int)height * UNITS - 1;
-  mouse.x = mouse.max_x / 2;
-  mouse.y = mouse.max_y / 2;
-}
-
-bool usb_mouse_found(const usb_host_t *h, const usb_device_t *d)
-{
-  usb_device_t    device = *d;
-  usb_interface_t found;
-  char            line[160];
-  int             result;
-
-  if (mouse.ours)
+  if (e == NULL)
     return false;
-
-  result = usb_find_interface(h, &device, USB_CLASS_HID, USB_HID_SUBCLASS_BOOT,
-                              USB_HID_PROTOCOL_MOUSE, &found);
-  if (result != USB_OK || !found.found)
-    return false;
-
-  result = usb_set_configuration(h, &device, found.configuration);
-  if (result != USB_OK) {
-    snprintf(line, sizeof line, "USB: the mouse at address %u would not take its "
-             "configuration: %s", d->address, usb_why(result));
-    say(line);
-    return false;
-  }
-
   /* A mouse that is boot protocol only may refuse this, and is already in
    * it, so a refusal is not a failure. */
-  result = hid_request(h, &device, USB_HID_SET_PROTOCOL, USB_HID_BOOT_PROTOCOL,
-                       found.interface.number);
-  if (result != USB_OK && result != USB_STALLED) {
+  result = hid_request(iface, USB_HID_SET_PROTOCOL, USB_HID_BOOT_PROTOCOL);
+  if (result != USBD_NORMAL_COMPLETION && result != USBD_STALLED) {
     snprintf(line, sizeof line, "USB: the mouse at address %u would not go into the "
-             "boot protocol: %s", d->address, usb_why(result));
-    say(line);
+             "boot protocol: %s", dev->address, usbd_errstr(result));
+    usb_say(line);
     return false;
   }
-  (void)hid_request(h, &device, USB_HID_SET_IDLE, 0, found.interface.number);
+  (void)hid_request(iface, USB_HID_SET_IDLE, 0);
 
   lock();
-  mouse.host = *h;
-  mouse.in = found.in;
-  mouse.address = d->address;
+  mouse.address = dev->address;
   mouse.buttons = 0;
-  find_bounds();
   mouse.ours = true;
   unlock();
 
-  /* MouseV is how OS_Mouse reaches a pointing device, and claiming it is
-   * what makes this mouse the machine's. */
-  if (_swix(OS_Claim, _INR(0, 2), (long)MouseV, usb_mouse_vector_entry, 0L) == NULL)
-    mouse.claimed = true;
-  else
-    say("USB: the mouse could not claim MouseV, so OS_Mouse will not see it");
+  /* The whole of a report, whatever the endpoint's packets are: a boot
+   * mouse sends three or four bytes, and a short one is the end of it. */
+  length = (unsigned)(e->max_packet & 0x7FFu);
+  if (length == 0 || length > 64)
+    length = 64;
+  if (usbd_open_pipe_intr(iface, e->address, NULL, length, ums_intr, &mouse.pipe) !=
+      USBD_NORMAL_COMPLETION) {
+    lock();
+    mouse.ours = false;
+    unlock();
+    return false;
+  }
+  iface->softc = &mouse;
 
   snprintf(line, sizeof line,
            "USB: device %u is a mouse: endpoint %u, %u bytes every %u ms, in the "
-           "boot protocol", d->address, found.in.number, found.in.max_packet,
-           found.interval);
-  say(line);
+           "boot protocol", dev->address, e->address & 0x0Fu,
+           (unsigned)(e->max_packet & 0x7FFu), e->interval != 0 ? (unsigned)e->interval : 1u);
+  usb_say(line);
+
+  mouse.every = every_cs(dev, e);
+  if (usb_booted)
+    usb_mouse_started();
   return true;
 }
 
-bool usb_mouse_here(unsigned *address, int *x, int *y, unsigned *buttons)
+static void ums_detach(usbd_device_t *dev, void *softc)
 {
-  if (!mouse.ours)
-    return false;
-  lock();
-  if (address != NULL)
-    *address = mouse.address;
-  if (x != NULL)
-    *x = mouse.x;
-  if (y != NULL)
-    *y = mouse.y;
-  if (buttons != NULL)
-    *buttons = mouse.buttons;
-  unlock();
-  return true;
+  (void)dev;
+  if (softc == &mouse)
+    usb_mouse_stop();
 }
 
-/* --- reading it ----------------------------------------------------------- */
-
-static int clamp(int v, int high)
-{
-  return v < 0 ? 0 : v > high ? high : v;
-}
-
-/* One report.  The movements are signed bytes, and the mouse's y counts
- * downwards where RISC OS's counts upwards. */
-static void report(const uint8_t *now)
-{
-  unsigned had = (unsigned)now[0];
-  unsigned buttons = 0;
-
-  /* HID has left, right, middle in bits 0, 1 and 2; RISC OS has right,
-   * middle, left, which is the order the three keys are read in on an
-   * Archimedes mouse and the order OS_Mouse has always given. */
-  if ((had & BUTTON_RIGHT) != 0)
-    buttons |= 1u << 0;
-  if ((had & BUTTON_MIDDLE) != 0)
-    buttons |= 1u << 1;
-  if ((had & BUTTON_LEFT) != 0)
-    buttons |= 1u << 2;
-
-  mouse.buttons = buttons;
-  mouse.x = clamp(mouse.x + (int)(int8_t)now[1] * UNITS, mouse.max_x);
-  mouse.y = clamp(mouse.y - (int)(int8_t)now[2] * UNITS, mouse.max_y);
-}
-
-void usb_mouse_poll(void)
-{
-  uint8_t  now[REPORT_BYTES];
-  unsigned got = 0;
-  int      result;
-
-  if (!mouse.ours)
-    return;
-
-  lock();
-  memset(now, 0, sizeof now);
-  result = usb_interrupt_in(&mouse.host, &mouse.in, now, mouse.in.max_packet < sizeof now
-                            ? mouse.in.max_packet : sizeof now, &got);
-  if (result == USB_OK && got >= 3)
-    report(now);
-  else if (result != USB_NAK && result != USB_OK)
-    mouse.in.toggle = false;              /* it went wrong: start the toggle again */
-  unlock();
-}
-
+/* The box is the kernel's, which the VDU driver sets to the screen's on
+ * every change of mode (SetMouseRectangle), and OS_Screen 8 reads it
+ * back: left, bottom, right, top in R2 to R5. */
 void usb_mouse_started(void)
 {
   char line[140];
+  long x = 0, y = 0, l = 0, b = 0, r = 0, t = 0;
 
   if (!mouse.ours)
     return;
+  (void)_swix(OS_Screen, _IN(0) | _OUTR(0, 5), 8L, &x, &y, &l, &b, &r, &t);
   snprintf(line, sizeof line,
-           "USB: the mouse is read every %u centiseconds, and stays inside 0,0 to "
-           "%d,%d in OS units", USB_POLL_PERIOD, mouse.max_x, mouse.max_y);
-  say(line);
+           "USB: the mouse is read every %u centiseconds, and stays inside %ld,%ld to "
+           "%ld,%ld in OS units", mouse.every, l, b, r, t);
+  usb_say(line);
 }
 
 void usb_mouse_stop(void)
 {
-  if (mouse.claimed)
-    (void)_swix(OS_Release, _INR(0, 2), (long)MouseV, usb_mouse_vector_entry, 0L);
-  mouse.claimed = false;
+  lock();
   mouse.ours = false;
+  unlock();
 }
+
+/* Where the kernel has the mouse (OS_Word 21,4, which reads it without
+ * taking anything out of the buffer) and the buttons as the mouse last
+ * said, in RISC OS's order: right, middle, left in bits 0, 1 and 2. */
+bool usb_mouse_here(unsigned *address, int *x, int *y, unsigned *buttons)
+{
+  uint8_t  block[5] = { 4, 0, 0, 0, 0 };
+  unsigned had;
+
+  if (!mouse.ours)
+    return false;
+  lock();
+  had = mouse.buttons;
+  if (address != NULL)
+    *address = mouse.address;
+  unlock();
+  (void)_swix(OS_Word, _INR(0, 1), 21L, block);
+  if (x != NULL)
+    *x = (int16_t)(block[1] | block[2] << 8);
+  if (y != NULL)
+    *y = (int16_t)(block[3] | block[4] << 8);
+  if (buttons != NULL)
+    *buttons = ((had & BUTTON_RIGHT) != 0 ? 1u : 0u) |
+               ((had & BUTTON_MIDDLE) != 0 ? 2u : 0u) |
+               ((had & BUTTON_LEFT) != 0 ? 4u : 0u);
+  return true;
+}
+
+const usbd_driver_t ums_driver = {
+  "ums", NULL, NULL, ums_match, ums_attach, ums_detach
+};

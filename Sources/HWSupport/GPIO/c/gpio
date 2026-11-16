@@ -1,0 +1,654 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* GPIO: the header pins, by GPIO number, as RISC OS 5's GPIO module gives
+ * them on a Raspberry Pi (HWSupport.GPIO 0.64, s.PiSWIs, s.SupportCode,
+ * s.Tables and hdr.Reals).  Each SWI here is that module's Pi_ routine
+ * of the same name, ported; see the ReadMe for those not provided.
+ *
+ * The original reached the GPIO block itself, through a logical mapping
+ * of its registers.  Here the HAL does the register work (HAL_GPIO,
+ * HAL_BCM2837 c.gpio), so a read-modify-write of a function select
+ * register is atomic against every other CPU; the module keeps the
+ * policy: which pins exist, which are the I2C pair it protects, and the
+ * flashing.  Its own state is under one spin lock, since the SWIs and the
+ * flash tick may run on different CPUs (modules have no threads). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+#include "GPIOHdr.h"
+
+/* h.halapi, entry 129, HAL_GPIO, and its reasons. */
+#define EntryNo_HAL_GPIO          129
+#define EntryNo_HAL_PlatformName  97
+#define HAL_GPIO_READ_DATA        4
+#define HAL_GPIO_SET_DATA         1
+#define HAL_GPIO_CLEAR_DATA       2
+#define HAL_GPIO_READ_MODE        6
+#define HAL_GPIO_WRITE_MODE       7
+#define HAL_GPIO_PULL_CONTROL     8
+#define HAL_GPIO_PULL_DIRECTION   9
+#define HAL_GPIO_EDGE_POLL        11
+#define HAL_GPIO_DETECT           12
+#define DETECT_RISING             0
+#define DETECT_FALLING            1
+#define DETECT_HIGH               2
+#define DETECT_LOW                3
+#define DETECT_ASYNC_RISING       4
+
+/* hdr.Reals. */
+#define PI_TOP_GPIO   45u             /* pi_top_gpio: RPItable1 ends at FSEL45 */
+#define I2C_FLAG      (1u << 31)      /* i2c_flag: a pin on an I2C expander */
+#define PI_GPIO_IN    0u              /* Pi_GPIOIn */
+#define PI_GPIO_OUT   1u              /* Pi_GPIOOut */
+#define PI_ALT0       4u              /* Pi_Alt0 */
+#define PULL_ENABLE   (1u << 3)       /* pullenable */
+#define PULL_UP       (1u << 4)       /* pullup */
+#define CONF_IO       (1u << 12)      /* conf_io */
+#define CONF_EXTENDED (1u << 15)      /* conf_extended */
+#define CONF_LV0      (1u << 16)
+#define CONF_LV1      (1u << 17)
+#define CONF_RISING   (1u << 18)
+#define CONF_FALLING  (1u << 19)
+#define ERROR_BLOCK   0x0081DD20u     /* Docs.Reservations, Error_block */
+
+#define NONE          0xFFFFFFFFu     /* the -1 the SWIs give for "not that" */
+
+/* The board's tables (s.Tables).  The original's newest Pi is the 2 Model
+ * B (rpiMk2B_table); the 3B+ has the same 40-pin header, so its tables
+ * are that board's: RPItable2BP for the expansion pins, RPItable6R2 for
+ * the I2C pair, RPItable8 for the UART and RPItable11 for the SPI.  The
+ * user pin is the board's activity LED, which the Pi 2 has on GPIO 47
+ * (Com_LED) and the 3B+ on GPIO 29 (Linux bcm2837-rpi-3-b-plus.dts,
+ * led-act). */
+static const uint8_t exp_pins[] = {
+  2, 3, 4, 14, 15, 17, 18, 27, 22, 23, 24, 10, 9, 25, 11, 8, 7,
+  0, 1, 5, 6, 12, 13, 19, 16, 26, 20, 21, 0xFF
+};
+static const uint8_t user_pins[] = { 29, 0xFF };
+static const uint8_t i2c_pins[] = { 3, 2 };
+static const uint16_t uart_pins[] = {                 /* pin + mode << 8 */
+  15 | PI_ALT0 << 8, 14 | PI_ALT0 << 8, 0xFF
+};
+static const uint16_t spi_pins[] = {                  /* RPItable11 */
+  7 | PI_ALT0 << 8, 8 | PI_ALT0 << 8, 9 | PI_ALT0 << 8, 10 | PI_ALT0 << 8,
+  11 | PI_ALT0 << 8, 0xFF
+};
+
+/* copy_tables_to_rma: the lists GPIO_Info points at, each ended by &FF,
+ * then four more; the original had no aux or camera pins on a Pi B+. */
+static uint8_t info_table[sizeof exp_pins + sizeof user_pins + 4];
+
+/* configdata: room for ReadConfig's list when the caller gives none. */
+static uint32_t config_data[(6 * 32 + 16 * 8 + 32) / 4];
+
+static volatile uint32_t lock_word;
+static uint32_t i2c_protect;                          /* i2cprotect */
+
+/* The flashing (s.SupportCode FlashOn, FlashOff, FlashVector): a bit per
+ * pin, and per pin the mark and space in centiseconds and the count to
+ * the next change. */
+#define FLASH_PINS 64u
+static uint64_t flash_flags;
+static uint32_t flash_mark[FLASH_PINS], flash_space[FLASH_PINS], flash_state[FLASH_PINS];
+static bool ticking;
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&lock_word, 1u, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&lock_word, 0u, __ATOMIC_RELEASE);
+}
+
+/* --- the HAL -------------------------------------------------------------- */
+
+static uint32_t hal(long reason, uint32_t pin_or_port, long a3, long a4, long a5)
+{
+  long out = -1;
+
+  if (_swix(OS_Hardware, _INR(0, 4) | _INR(8, 9) | _OUT(0), reason, (long)pin_or_port,
+            a3, a4, a5, 0L, (long)EntryNo_HAL_GPIO, &out) != NULL)
+    return NONE;
+  return (uint32_t)out;
+}
+
+static uint32_t port_of(uint32_t pin) { return pin >> 5; }
+static uint32_t mask_of(uint32_t pin) { return 1u << (pin & 31u); }
+
+/* pi_setup's checks: a pin the control register table has. */
+static bool pin_ok(uint32_t pin)
+{
+  return pin <= PI_TOP_GPIO;
+}
+
+/* check_protect_i2c: false for the I2C pair while they are protected. */
+static bool not_protected(uint32_t pin)
+{
+  if (i2c_protect == 0)
+    return true;
+  for (unsigned i = 0; i < sizeof i2c_pins; i++)
+    if (pin == i2c_pins[i])
+      return false;
+  return true;
+}
+
+static uint32_t function_of(uint32_t pin)
+{
+  return hal(HAL_GPIO_READ_MODE, port_of(pin), (long)(pin & 31u), 0, 0);
+}
+
+/* --- the pin SWIs (s.PiSWIs) ---------------------------------------------- */
+
+/* Pi_Read_Data: 0 or 1, or -1. */
+static uint32_t read_data(uint32_t pin)
+{
+  if (!pin_ok(pin))
+    return NONE;
+  return (hal(HAL_GPIO_READ_DATA, port_of(pin), 0, 0, 0) & mask_of(pin)) ? 1u : 0u;
+}
+
+/* Pi_Write_Data: only a pin that is an output, and not a protected I2C
+ * pin.  The original gave back the register's logical address and the
+ * pin's mask for a caller to poke; there is no such mapping here, so it
+ * gives 0 and the mask. */
+static uint32_t write_data(uint32_t pin, uint32_t value, uint32_t *mask)
+{
+  if (!pin_ok(pin) || !not_protected(pin) || function_of(pin) != PI_GPIO_OUT)
+    return NONE;
+  (void)hal(value != 0 ? HAL_GPIO_SET_DATA : HAL_GPIO_CLEAR_DATA, port_of(pin),
+            (long)mask_of(pin), 0, 0);
+  if (mask != NULL)
+    *mask = mask_of(pin);
+  return 0;
+}
+
+/* Pi_Read_OE: 1 for an input, 0 for an output, -1 for anything else. */
+static uint32_t read_oe(uint32_t pin)
+{
+  uint32_t f;
+
+  if (!pin_ok(pin))
+    return NONE;
+  f = function_of(pin);
+  return f == PI_GPIO_IN ? 1u : f == PI_GPIO_OUT ? 0u : NONE;
+}
+
+/* Pi_Read_Mode: the function select, with the pull resistor's enable in
+ * bit 3 and its direction in bit 4, from the HAL's soft copies. */
+static uint32_t read_mode(uint32_t pin)
+{
+  uint32_t f, en, up;
+
+  if (!pin_ok(pin))
+    return NONE;
+  f = function_of(pin);
+  if (f == NONE)
+    return NONE;
+  en = hal(HAL_GPIO_PULL_CONTROL, port_of(pin), 0, 0, 0);
+  up = hal(HAL_GPIO_PULL_DIRECTION, port_of(pin), 0, 0, 0);
+  return f | ((en & mask_of(pin)) ? PULL_ENABLE : 0) | ((up & mask_of(pin)) ? PULL_UP : 0);
+}
+
+/* Pi_Write_Mode: the pull first (direction, then enable), then the
+ * function; 0, or -1 for a protected or missing pin. */
+static uint32_t write_mode(uint32_t pin, uint32_t mode)
+{
+  uint32_t port = port_of(pin), m = mask_of(pin);
+
+  if (!pin_ok(pin) || !not_protected(pin))
+    return NONE;
+  (void)hal(HAL_GPIO_PULL_DIRECTION, port, (long)m, (mode & PULL_UP) ? (long)m : 0, 0);
+  (void)hal(HAL_GPIO_PULL_CONTROL, port, (long)m, (mode & PULL_ENABLE) ? (long)m : 0, 0);
+  (void)hal(HAL_GPIO_WRITE_MODE, port, (long)(pin & 31u), (long)(mode & 7u), 0);
+  return 0;
+}
+
+/* Pi_Write_OE: only while the pin is a GPIO; 0 makes it an output and
+ * anything else an input ("swap OE to match beagle"), keeping the pull. */
+static uint32_t write_oe(uint32_t pin, uint32_t value)
+{
+  uint32_t mode = read_mode(pin);
+
+  if (mode == NONE || (mode & 7u) > PI_GPIO_OUT)
+    return NONE;
+  return write_mode(pin, (mode & ~7u) | (value == 0 ? PI_GPIO_OUT : PI_GPIO_IN));
+}
+
+/* The detect enables, one pin at a time (Pi_Read_Level0 and the rest). */
+static uint32_t read_detect(uint32_t pin, long which)
+{
+  if (!pin_ok(pin))
+    return NONE;
+  return (hal(HAL_GPIO_DETECT, port_of(pin), which, 0, 0) & mask_of(pin)) ? 1u : 0u;
+}
+
+static uint32_t write_detect(uint32_t pin, long which, uint32_t value)
+{
+  if (!pin_ok(pin))
+    return NONE;
+  (void)hal(HAL_GPIO_DETECT, port_of(pin), which, (long)mask_of(pin),
+            value != 0 ? (long)mask_of(pin) : 0);
+  return value;
+}
+
+/* Pi_Read_Event: the pin's latched event. */
+static uint32_t read_event(uint32_t pin)
+{
+  if (!pin_ok(pin))
+    return NONE;
+  return (hal(HAL_GPIO_EDGE_POLL, port_of(pin), 0, 0, 0) & mask_of(pin)) ? 1u : 0u;
+}
+
+/* Pi_Write_Event: a non-zero value clears the pin's event.  The original
+ * wrote back the whole status register, which cleared every other
+ * pending event too; this clears only the pin's. */
+static uint32_t write_event(uint32_t pin, uint32_t value)
+{
+  if (!pin_ok(pin))
+    return NONE;
+  if (value != 0)
+    (void)hal(HAL_GPIO_EDGE_POLL, port_of(pin), (long)mask_of(pin), 0, 0);
+  return value;
+}
+
+/* Pi_Exp_As_GPIO: every expansion pin bar the protected I2C pair to an
+ * input or an output (off), with a pull resistor.  As documented
+ * (Docs.GPIO): bit 1 of mode for outputs, bit 0 for pull-downs instead of
+ * pull-ups. */
+static void exp_as_gpio(uint32_t how)
+{
+  uint32_t mode = ((how & 2u) ? PI_GPIO_OUT : PI_GPIO_IN) | PULL_ENABLE |
+                  ((how & 1u) ? 0 : PULL_UP);
+
+  for (const uint8_t *p = exp_pins; *p != 0xFF; p++) {
+    if (!not_protected(*p) || write_mode(*p, mode) == NONE)
+      continue;
+    if ((mode & 7u) == PI_GPIO_OUT)
+      (void)write_data(*p, 0, NULL);
+  }
+}
+
+/* expasin: each pin in a list to the mode in its top byte. */
+static void pins_as(const uint16_t *list)
+{
+  for (; *list != 0xFF; list++)
+    (void)write_mode(*list & 0xFFu, *list >> 8);
+}
+
+/* The Exp32 calls walk the Info table: the expansion list, then past
+ * its &FF into the next list, stopping at the second &FF.  A read puts
+ * pin n of the walk at bit n (the skipped &FF has a bit of its own); a
+ * write takes the next bit of value and mask for each pin. */
+static uint32_t read_exp32(bool oe)
+{
+  uint32_t word = 0;
+  bool skipped = false;
+
+  for (unsigned n = 0; n < 32u && n < sizeof info_table; n++) {
+    uint32_t pin = info_table[n], v;
+
+    if (pin == 0xFF) {
+      if (skipped)
+        break;
+      skipped = true;
+      continue;
+    }
+    v = oe ? read_oe(pin) : read_data(pin);
+    if (v != NONE)
+      word |= v << n;
+  }
+  return word;
+}
+
+static void write_exp32(bool oe, uint32_t value, uint32_t mask)
+{
+  bool skipped = false;
+
+  for (unsigned n = 0; n < sizeof info_table; n++) {
+    uint32_t pin = info_table[n], bit;
+
+    if (pin == 0xFF) {
+      if (skipped)
+        break;
+      skipped = true;
+      continue;
+    }
+    bit = value & 1u;
+    value = (value >> 1) | (bit << 31);
+    if (mask & 1u) {
+      if (oe)
+        (void)write_oe(pin, bit);
+      else
+        (void)write_data(pin, bit, NULL);
+    }
+    mask = (mask >> 1) | ((mask & 1u) << 31);
+  }
+}
+
+/* Pi_Load_Config: a list of words ended by -1, each a pin, its mode in
+ * bits 8 to 10 and, for a GPIO, its direction in conf_io. */
+static void load_config(const uint32_t *list)
+{
+  for (; *list != NONE; list++) {
+    uint32_t w = *list, pin = w & 0xFFu, mode = (w >> 8) & 7u;
+
+    if (w & I2C_FLAG)
+      continue;                         /* no I2C expanders (ReadMe) */
+    (void)write_mode(pin, mode);
+    if (mode <= PI_GPIO_OUT)
+      (void)write_oe(pin, (w & CONF_IO) ? 1u : 0u);
+  }
+}
+
+/* Pi_Read_Config's dopitableread, for one list: a word per pin, its mode
+ * and conf_io, and with extended its detect enables too. */
+static uint32_t *read_config_list(uint32_t *out, const uint8_t *list, bool extended)
+{
+  for (; *list != 0xFF; list++) {
+    uint32_t pin = *list, w = pin, mode = read_mode(pin);
+
+    w |= (mode & 7u) << 8;
+    if (read_oe(pin) == 1u)
+      w |= CONF_IO;
+    if (extended) {
+      w |= CONF_EXTENDED;
+      /* The original set these bits when the enable was off; they are
+       * set here when it is on, as Docs.Config describes them. */
+      if (read_detect(pin, DETECT_LOW) == 1u)     w |= CONF_LV0;
+      if (read_detect(pin, DETECT_HIGH) == 1u)    w |= CONF_LV1;
+      if (read_detect(pin, DETECT_RISING) == 1u)  w |= CONF_RISING;
+      if (read_detect(pin, DETECT_FALLING) == 1u) w |= CONF_FALLING;
+    }
+    *out++ = w;
+  }
+  return out;
+}
+
+/* Pi_Enable_I2C: non-zero puts the I2C pair to ALT0 and protects it. */
+static void enable_i2c(uint32_t on)
+{
+  if (on != 0)
+    for (unsigned i = 0; i < sizeof i2c_pins; i++)
+      (void)write_mode(i2c_pins[i], PI_ALT0);
+  lock();
+  i2c_protect = on;
+  unlock();
+}
+
+/* --- flashing (s.SupportCode) --------------------------------------------- */
+
+/* FlashVector, every centisecond while anything flashes. */
+_kernel_oserror *gpio_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  lock();
+  for (uint32_t pin = 0; pin < FLASH_PINS; pin++) {
+    if (!(flash_flags & (1ull << pin)) || --flash_state[pin] != 0)
+      continue;
+    if (read_data(pin) == 0) {
+      (void)write_data(pin, 1, NULL);
+      flash_state[pin] = flash_mark[pin];
+    } else {
+      (void)write_data(pin, 0, NULL);
+      flash_state[pin] = flash_space[pin];
+    }
+    if (flash_state[pin] == 0)
+      flash_state[pin] = 1;
+  }
+  unlock();
+  return NULL;
+}
+
+static uint32_t flash_on(uint32_t pin, uint32_t mark, uint32_t space)
+{
+  if (pin >= FLASH_PINS || write_data(pin, 1, NULL) == NONE)
+    return NONE;
+  lock();
+  flash_flags |= 1ull << pin;
+  flash_mark[pin] = flash_state[pin] = mark != 0 ? mark : 1;
+  flash_space[pin] = space != 0 ? space : 1;
+  unlock();
+  if (!ticking && _swix(OS_CallEvery, _INR(0, 2), 0L, gpio_tick_entry, 0L) == NULL)
+    ticking = true;
+  return 0;
+}
+
+static void stop_ticking(void)
+{
+  if (ticking) {
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), gpio_tick_entry, 0L);
+    ticking = false;
+  }
+}
+
+static void flash_off(uint32_t pin)
+{
+  bool idle;
+
+  if (pin >= FLASH_PINS)
+    return;
+  lock();
+  flash_flags &= ~(1ull << pin);
+  idle = flash_flags == 0;
+  unlock();
+  if (idle)
+    stop_ticking();
+}
+
+/* --- Get_Board ------------------------------------------------------------ */
+
+/* The board's number and name.  The original's numbers
+ * (convert_internal_to_external) stop at the Pi 2 Model B, 19; there is
+ * none for a 3B+, so this gives 0, its "none", and the HAL's name. */
+static char board_name[64];
+
+static const char *get_board(void)
+{
+  long name = 0;
+
+  if (board_name[0] == '\0') {
+    if (_swix(OS_Hardware, _INR(8, 9) | _OUT(0), 0L, (long)EntryNo_HAL_PlatformName,
+              &name) == NULL && name != 0)
+      strncpy(board_name, (const char *)name, sizeof board_name - 1);
+    else
+      strcpy(board_name, "Machine not detected!");
+  }
+  return board_name;
+}
+
+/* --- the SWI dispatcher (s.ModHead Pi_SWIentry) --------------------------- */
+
+static inline uint64_t word(uint32_t v)
+{
+  return (uint64_t)(int64_t)(int32_t)v;   /* -1 stays -1 */
+}
+
+_kernel_oserror *gpio_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  static _kernel_oserror unknown = { ERROR_BLOCK, "Unknown GPIO SWI operation" };
+  uint32_t pin = (uint32_t)r->r[0];
+
+  (void)pw;
+  /* An I2C expander's pin (CMP r0, #i2c_flag-1; BCS i2c_...): there are
+   * none, so a pin call on one fails as a missing pin does. */
+  switch (swi_offset) {
+  case 0:  r->r[0] = word(read_data(pin)); return NULL;
+  case 1: {
+    uint32_t mask = 0, e = write_data(pin, (uint32_t)r->r[1], &mask);
+
+    r->r[0] = word(e);
+    if (e != NONE)
+      r->r[1] = mask;
+    return NULL;
+  }
+  case 2:  r->r[0] = word(read_oe(pin)); return NULL;
+  case 3:  r->r[0] = word(write_oe(pin, (uint32_t)r->r[1])); return NULL;
+  case 5:  exp_as_gpio(pin); return NULL;
+  case 11: pins_as(uart_pins); return NULL;
+  case 13: pins_as(spi_pins); return NULL;      /* "actually exp as SPIO" */
+  case 15: r->r[0] = word(read_mode(pin)); return NULL;
+  case 16: r->r[0] = word(write_mode(pin, (uint32_t)r->r[1])); return NULL;
+  case 17: r->r[0] = word(read_detect(pin, DETECT_LOW)); return NULL;
+  case 18: r->r[0] = word(write_detect(pin, DETECT_LOW, (uint32_t)r->r[1])); return NULL;
+  case 19: r->r[0] = word(read_detect(pin, DETECT_HIGH)); return NULL;
+  case 20: r->r[0] = word(write_detect(pin, DETECT_HIGH, (uint32_t)r->r[1])); return NULL;
+  case 21: r->r[0] = word(read_detect(pin, DETECT_RISING)); return NULL;
+  case 22: r->r[0] = word(write_detect(pin, DETECT_RISING, (uint32_t)r->r[1])); return NULL;
+  case 23: r->r[0] = word(read_detect(pin, DETECT_FALLING)); return NULL;
+  case 24: r->r[0] = word(write_detect(pin, DETECT_FALLING, (uint32_t)r->r[1])); return NULL;
+  case 31: r->r[0] = read_exp32(false); return NULL;
+  case 34: write_exp32(false, (uint32_t)r->r[0], (uint32_t)r->r[1]); return NULL;
+  case 37: r->r[0] = read_exp32(true); return NULL;
+  case 40: write_exp32(true, (uint32_t)r->r[0], (uint32_t)r->r[1]); return NULL;
+  case 43: r->r[0] = word(read_event(pin)); return NULL;
+  case 44: r->r[0] = word(write_event(pin, (uint32_t)r->r[1])); return NULL;
+  case 45: r->r[0] = word(read_detect(pin, DETECT_ASYNC_RISING)); return NULL;
+  case 46: r->r[0] = word(write_detect(pin, DETECT_ASYNC_RISING, (uint32_t)r->r[1]));
+           return NULL;
+  case 52: r->r[0] = word(flash_on(pin, (uint32_t)r->r[1], (uint32_t)r->r[2])); return NULL;
+  case 53: flash_off(pin); return NULL;
+  case 54:                                      /* Pi_GPIO_Info */
+    r->r[0] = 0;
+    r->r[1] = PI_TOP_GPIO;
+    r->r[2] = (uint64_t)(uintptr_t)info_table;
+    return NULL;
+  case 55:                                      /* i2c_GPIO_Info: no expanders */
+    r->r[0] = word(NONE);
+    r->r[1] = word(NONE);
+    return NULL;
+  case 58:                                      /* Pi_Address: nothing mapped */
+    r->r[0] = word(NONE);
+    r->r[1] = word(NONE);
+    return NULL;
+  case 59: load_config((const uint32_t *)(uintptr_t)r->r[0]); return NULL;
+  case 60: {                                    /* Pi_Read_Config */
+    uint32_t *start = (int64_t)r->r[0] == -1 || (uint32_t)r->r[0] == NONE
+                      ? config_data : (uint32_t *)(uintptr_t)r->r[0];
+    uint32_t *end = read_config_list(start, exp_pins, r->r[1] == 1);
+
+    end = read_config_list(end, user_pins, r->r[1] == 1);
+    *end = NONE;
+    r->r[0] = (uint64_t)(uintptr_t)start;
+    r->r[1] = (uint64_t)(uintptr_t)end;
+    return NULL;
+  }
+  case 61: enable_i2c(pin); return NULL;
+  case 62:                                      /* Get_Board */
+    r->r[0] = 0;
+    r->r[1] = (uint64_t)(uintptr_t)get_board();
+    return NULL;
+  default:
+    /* The Pi's Reserved entries return untouched; past the table is
+     * RM_UnknownSWIerror. */
+    if (swi_offset >= 0 && swi_offset < 64)
+      return NULL;
+    return &unknown;
+  }
+}
+
+/* --- the module ----------------------------------------------------------- */
+
+_kernel_oserror *gpio_init(const char *tail, int podule_base, void *pw)
+{
+  static _kernel_oserror hardware = { ERROR_BLOCK + 2,
+      "The GPIO module had a problem with the hardware" };
+  long ports = -1;
+  size_t n = 0;
+
+  (void)tail;
+  (void)podule_base;
+  (void)pw;
+  if (_swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), 0L, 0L, 0L,
+            (long)EntryNo_HAL_GPIO, &ports) != NULL || ports < 1 || ports > 2)
+    return &hardware;
+  memcpy(info_table, exp_pins, sizeof exp_pins);
+  n = sizeof exp_pins;
+  memcpy(info_table + n, user_pins, sizeof user_pins);
+  n += sizeof user_pins;
+  memset(info_table + n, 0xFF, 4);
+  /* RM_Init's Pi branch: protect the I2C pair (Pi_Enable_I2C 1). */
+  enable_i2c(1);
+  return NULL;
+}
+
+_kernel_oserror *gpio_final(int fatal, int podule_base, void *pw)
+{
+  (void)fatal;
+  (void)podule_base;
+  (void)pw;
+  stop_ticking();
+  return NULL;
+}
+
+/* *GPIOMachine (s.ModHead Mach_Code), and *GPIOTest, RiscOS-64's, which
+ * works a pin through the SWIs as a program would and prints each step. */
+_kernel_oserror *gpio_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  (void)argc;
+  (void)pw;
+  if (cmd_no == 0) {
+    printf("\nWe are running on %s hardware\n", get_board());
+    printf("   Which is a GPIO machine type of &00\n");
+    printf("There are no I2C GPIO expanders\n");
+  } else {
+    _kernel_swi_regs r;
+    uint32_t pin = 0;
+
+    while (*args == ' ')
+      args++;
+    uint32_t levels[2] = { 1u, 0u }, count = 2;
+
+    while (*args >= '0' && *args <= '9')
+      pin = pin * 10u + (uint32_t)(*args++ - '0');
+    while (*args == ' ')
+      args++;
+    if (*args == '0' || *args == '1') {       /* one level, left driven */
+      levels[0] = (uint32_t)(*args - '0');
+      count = 1;
+    }
+    memset(&r, 0, sizeof r);
+    r.r[0] = pin; r.r[1] = PI_GPIO_OUT;
+    (void)gpio_swi(16, &r, pw);
+    printf("GPIO_WriteMode %u, output: %ld\n", pin, (long)r.r[0]);
+    r.r[0] = pin;
+    (void)gpio_swi(15, &r, pw);
+    printf("GPIO_ReadMode %u: &%lX\n", pin, (unsigned long)r.r[0]);
+    for (unsigned i = 0; i < count; i++) {
+      uint32_t level = levels[i];
+
+      r.r[0] = pin; r.r[1] = level;
+      (void)gpio_swi(1, &r, pw);
+      printf("GPIO_WriteData %u, %u: %ld\n", pin, level, (long)r.r[0]);
+      r.r[0] = pin;
+      (void)gpio_swi(0, &r, pw);
+      printf("GPIO_ReadData %u: %ld\n", pin, (long)r.r[0]);
+    }
+  }
+  fflush(stdout);
+  return NULL;
+}

@@ -1,0 +1,550 @@
+/*
+ * Copyright (c) 2012, RISC OS Open Ltd
+ * Copyright 2026 RISC OS Developments Ltd
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *     * Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *     * Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions and the following disclaimer in the
+ *       documentation and/or other materials provided with the distribution.
+ *     * Neither the name of RISC OS Open Ltd nor the names of its contributors
+ *       may be used to endorse or promote products derived from this software
+ *       without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/* What the VCHIQ code needs from its kernel (h.riscosbits): 5.30's
+ * c.vchiq_riscos, on RiscOS-64's primitives.
+ *
+ * Waiting: a semaphore's count and a mutex's state are words in this
+ * module's workspace, which is in the shared space, so a shared futex
+ * (OS_Futex &100, &101) is keyed by the word itself whoever waits or
+ * wakes.  The kthreads are OS_Workers, threads with no task, which may
+ * only wait on a shared futex for a bounded time (Doc.Interface.Programs,
+ * "Synchronisation: OS_Futex"), so every wait is for at most WAIT_NS and
+ * is made again until the word says the thing has happened: a wake still
+ * ends it at once.  The doorbell's interrupt handler only ever wakes.
+ *
+ * Bulk transfers: the page list the VideoCore reads (h.vchiq_pagelist),
+ * from PCI_RAMAlloc as 5.30's, but built page by page from where the
+ * kernel says each page of the buffer is (OS_Memory 64), runs of
+ * consecutive pages merged, where 5.30's assumed the whole buffer was
+ * one physically contiguous run.  A buffer in cached memory is cleaned
+ * before a transmit and cleaned and invalidated before a receive, and
+ * invalidated again when the receive is complete; so a receive buffer in
+ * cached memory must not share a cache line with anything else.  Memory
+ * from PCI_RAMAlloc is not cached and needs none of it. */
+
+#include <stdarg.h>
+
+#include "swis.h"
+
+#include "globals.h"
+#include "VCHIQHdr.h"
+
+#include "interface/vchiq_arm/vchiq_core.h"
+#include "interface/vchiq_arm/vchiq_pagelist.h"
+#include "interface/vchi/vchi.h"
+
+#define WAIT_NS 1000000000L              /* one second at a time */
+#define FUTEX_WAIT_SHARED 0x100L
+#define FUTEX_WAKE_SHARED 0x101L
+
+/* --- the log ------------------------------------------------------------- */
+
+int vchiq_arm_log_level = VCHIQ_LOG_DEFAULT;
+
+void vcos_log_impl(const char *fmt, ...)
+{
+  char    line[200];
+  va_list args;
+
+  va_start(args, fmt);
+  vsnprintf(line, sizeof line, fmt, args);
+  va_end(args);
+  vchiq_log(line);
+}
+
+void printk(const char *fmt, ...)
+{
+  char    line[200];
+  va_list args;
+
+  va_start(args, fmt);
+  vsnprintf(line, sizeof line, fmt, args);
+  va_end(args);
+  vchiq_log(line);
+}
+
+void *vchiq_zalloc(size_t size)
+{
+  void *p = malloc(size);
+
+  if (p != NULL)
+    memset(p, 0, size);
+  return p;
+}
+
+/* --- waiting and waking ---------------------------------------------------- */
+
+static void futex_wait(volatile uint32_t *word, uint32_t value, long ns)
+{
+  long result = 0;
+
+  (void)_swix(OS_Futex, _INR(0, 3) | _OUT(0), FUTEX_WAIT_SHARED, (long)(uintptr_t)word,
+              (long)value, ns, &result);
+}
+
+static void futex_wake(volatile uint32_t *word, long how_many)
+{
+  (void)_swix(OS_Futex, _INR(0, 2), FUTEX_WAKE_SHARED, (long)(uintptr_t)word, how_many);
+}
+
+/* --- threads --------------------------------------------------------------- */
+
+#define KTHREADS 4
+static struct task_struct *kthreads[KTHREADS];
+
+/* Every other thread that asks who it is gets one of these, by its thread
+ * handle, kept for as long as the module is: current->pid is all the
+ * VCHIQ code asks of it (vchiq_kern_lib's bulk waiters). */
+#define OTHERS 64
+static struct task_struct others[OTHERS];
+static spinlock_t         others_lock;
+
+struct task_struct *vchiq_current(void)
+{
+  int handle = (int)_kernel_thread_handle();
+
+  for (unsigned i = 0; i < KTHREADS; i++)
+    if (kthreads[i] != NULL && kthreads[i]->started && kthreads[i]->pid == handle)
+      return kthreads[i];
+  spin_lock(&others_lock);
+  for (unsigned i = 0; i < OTHERS; i++)
+    if (others[i].pid == handle || others[i].pid == 0) {
+      others[i].pid = handle;
+      spin_unlock(&others_lock);
+      return &others[i];
+    }
+  spin_unlock(&others_lock);
+  return &others[OTHERS - 1];
+}
+
+/* A kthread is a worker whose routine, at its first wake, runs the
+ * thread's function, which waits for its events itself and never
+ * returns. */
+struct task_struct *kthread_create(int (*func)(void *), void *param, const char *name)
+{
+  struct task_struct *t = vchiq_zalloc(sizeof *t);
+  unsigned            slot;
+  unsigned long       handle = 0;
+
+  if (t == NULL)
+    return NULL;
+  for (slot = 0; slot < KTHREADS && kthreads[slot] != NULL; slot++)
+    ;
+  if (slot == KTHREADS) {
+    free(t);
+    return NULL;
+  }
+  t->thread_function = func;
+  t->data = param;
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, vchiq_thread_entry, our_private_word, name,
+            -1L, &handle) != NULL) {
+    free(t);
+    return NULL;
+  }
+  t->worker = handle;
+  kthreads[slot] = t;
+  return t;
+}
+
+void wake_up_process(struct task_struct *t)
+{
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, (long)t->worker);
+}
+
+_kernel_oserror *vchiq_thread(_kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  for (unsigned i = 0; i < KTHREADS; i++) {
+    struct task_struct *t = kthreads[i];
+    if (t != NULL && t->worker == (unsigned long)r->r[0] && !t->started) {
+      t->pid = (int)_kernel_thread_handle();
+      __atomic_store_n(&t->started, 1u, __ATOMIC_RELEASE);
+      t->retval = t->thread_function(t->data);
+      break;
+    }
+  }
+  return NULL;
+}
+
+/* --- mutexes: Drepper's, "Futexes are tricky", mutex 2 --------------------- */
+
+void mutex_init(struct mutex *m)
+{
+  m->state = 0;
+}
+
+int mutex_lock(struct mutex *m)
+{
+  uint32_t c = 0;
+
+  if (__atomic_compare_exchange_n(&m->state, &c, 1u, false, __ATOMIC_ACQUIRE,
+                                  __ATOMIC_RELAXED))
+    return 0;
+  if (c != 2)
+    c = __atomic_exchange_n(&m->state, 2u, __ATOMIC_ACQUIRE);
+  while (c != 0) {
+    futex_wait(&m->state, 2, WAIT_NS);
+    c = __atomic_exchange_n(&m->state, 2u, __ATOMIC_ACQUIRE);
+  }
+  return 0;
+}
+
+int mutex_lock_interruptible(struct mutex *m)
+{
+  return mutex_lock(m);
+}
+
+void mutex_unlock(struct mutex *m)
+{
+  if (__atomic_fetch_sub(&m->state, 1u, __ATOMIC_RELEASE) != 1) {
+    __atomic_store_n(&m->state, 0u, __ATOMIC_RELEASE);
+    futex_wake(&m->state, 1);
+  }
+}
+
+/* --- semaphores ------------------------------------------------------------ */
+
+void sema_init(struct semaphore *s, int i)
+{
+  s->count = (uint32_t)i;
+}
+
+int down_trylock(struct semaphore *s)
+{
+  uint32_t c = __atomic_load_n(&s->count, __ATOMIC_ACQUIRE);
+
+  while (c > 0)
+    if (__atomic_compare_exchange_n(&s->count, &c, c - 1, false, __ATOMIC_ACQUIRE,
+                                    __ATOMIC_ACQUIRE))
+      return 0;
+  return -1;
+}
+
+int down_interruptible(struct semaphore *s)
+{
+  while (down_trylock(s) != 0)
+    futex_wait(&s->count, 0, WAIT_NS);
+  return 0;
+}
+
+/* From any thread, and from the doorbell's interrupt handler. */
+void up(struct semaphore *s)
+{
+  __atomic_add_fetch(&s->count, 1u, __ATOMIC_RELEASE);
+  futex_wake(&s->count, 1);
+}
+
+/* --- spinlocks: interrupts off on this CPU while one is held -------------- */
+
+void spin_lock(spinlock_t *l)
+{
+  uint64_t daif;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #3" : "=r"(daif) : : "memory");
+  while (__atomic_exchange_n(&l->lock, 1u, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&l->lock, __ATOMIC_RELAXED) != 0)
+      __asm__ volatile("yield");
+  l->daif = daif;
+}
+
+void spin_unlock(spinlock_t *l)
+{
+  uint64_t daif = l->daif;
+
+  __atomic_store_n(&l->lock, 0u, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+/* --- time ------------------------------------------------------------------ */
+
+static volatile uint32_t sleep_word;
+
+void msleep(uint32_t ms)
+{
+  uint64_t freq, start, now, ticks;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+  __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(start));
+  ticks = freq * ms / 1000u;
+  do {
+    futex_wait(&sleep_word, 0, (long)ms * 1000000L);
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
+  } while (now - start < ticks);
+}
+
+/* Only for short delays, as 5.30's (HAL_CounterDelay): the generic
+ * timer's count, read until the time has gone. */
+void udelay(uint32_t us)
+{
+  uint64_t freq, start, now;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+  __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(start));
+  do
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
+  while (now - start < freq * us / 1000000u);
+}
+
+/* --- callbacks into client modules (5.30 s.asm asm_call_callback) -------- */
+
+/* 5.30's drops to SVC mode and sets R12 to the client's private word for
+ * the CMHG veneers.  A module here is position-independent C that needs
+ * neither, so the callback is called as it is. */
+void asm_call_callback(void *callback_param, VCHI_CALLBACK_REASON_T reason, void *handle,
+                       void *private_word, VCHI_CALLBACK_T func);
+void asm_call_callback(void *callback_param, VCHI_CALLBACK_REASON_T reason, void *handle,
+                       void *private_word, VCHI_CALLBACK_T func)
+{
+  (void)private_word;
+  func(callback_param, reason, handle);
+}
+
+/* --- bulk data ------------------------------------------------------------- */
+
+static void cache_by_va(const void *p, size_t n, int op)
+{
+  uint64_t ctr, line, a, end = (uint64_t)(uintptr_t)p + n;
+
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  line = 4u << ((ctr >> 16) & 0xFu);
+  for (a = (uint64_t)(uintptr_t)p & ~(line - 1); a < end; a += line) {
+    if (op == 0)
+      __asm__ volatile("dc cvac, %0" : : "r"(a) : "memory");
+    else if (op == 1)
+      __asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+    else
+      __asm__ volatile("dc ivac, %0" : : "r"(a) : "memory");
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static bool physical_of(uintptr_t logical, uint64_t *physical)
+{
+  uint64_t entry[3] = { 0, (uint64_t)logical, 0 };
+
+  if (_swix(OS_Memory, _INR(0, 2), 64L | (1L << 9) | (1L << 13), entry, 1L) != NULL ||
+      entry[2] == 0)
+    return false;
+  *physical = entry[2];
+  return true;
+}
+
+/* What is kept with a page list until the transfer is complete. */
+typedef struct {
+  void    *data;
+  int      size;
+  int      dir;
+  PAGELIST_T list;                   /* its addrs run on past the end */
+} bulk_list_t;
+
+VCHIQ_STATUS_T vchiq_prepare_bulk_data(VCHIQ_BULK_T *bulk, VCHI_MEM_HANDLE_T memhandle,
+                                       void *offset, int size, int dir)
+{
+  uintptr_t    start = (uintptr_t)offset;
+  uint32_t     first_page = (uint32_t)(start >> 12);
+  uint32_t     last_page = (uint32_t)((start + (uintptr_t)size - 1) >> 12);
+  uint32_t     num_pages = last_page - first_page + 1;
+  uint64_t     list_phys = 0, run_phys = 0;
+  uint32_t     run = 0, n = 0;
+  bulk_list_t *b;
+
+  /* At most one entry a page; 4096 consecutive pages an entry. */
+  b = vchiq_ram_alloc(sizeof(bulk_list_t) + num_pages * sizeof(uint32_t), 32, &list_phys);
+  if (b == NULL)
+    return VCHIQ_ERROR;
+  b->data = offset;
+  b->size = size;
+  b->dir = dir;
+  b->list.length = (u32)size;
+  b->list.type = dir == VCHIQ_BULK_RECEIVE ? PAGELIST_READ : PAGELIST_WRITE;
+  b->list.offset = (u16)(start & 0xFFFu);
+
+  for (uint32_t p = 0; p < num_pages; p++) {
+    uint64_t phys;
+    if (!physical_of((uintptr_t)(first_page + p) << 12, &phys)) {
+      vchiq_ram_free(b);
+      return VCHIQ_ERROR;
+    }
+    phys &= ~(uint64_t)0xFFF;
+    if (run != 0 && phys == run_phys + ((uint64_t)run << 12) && run < 4096) {
+      run++;
+      continue;
+    }
+    if (run != 0)
+      b->list.addrs[n++] = (uint32_t)(run_phys + vchiq_arm_to_vc_offset) | (run - 1);
+    run_phys = phys;
+    run = 1;
+  }
+  b->list.addrs[n++] = (uint32_t)(run_phys + vchiq_arm_to_vc_offset) | (run - 1);
+
+  if (dir == VCHIQ_BULK_RECEIVE)
+    cache_by_va(offset, (size_t)size, 1);
+  else
+    cache_by_va(offset, (size_t)size, 0);
+
+  bulk->handle = memhandle;
+  bulk->data = (void *)(uintptr_t)(list_phys + offsetof(bulk_list_t, list) +
+                                   vchiq_arm_to_vc_offset);
+  bulk->remote_data = b;
+  return VCHIQ_SUCCESS;
+}
+
+void vchiq_complete_bulk(VCHIQ_BULK_T *bulk)
+{
+  bulk_list_t *b = bulk->remote_data;
+
+  if (b == NULL)
+    return;
+  if (b->dir == VCHIQ_BULK_RECEIVE)
+    cache_by_va(b->data, (size_t)b->size, 2);
+  vchiq_ram_free(b);
+  bulk->remote_data = NULL;
+}
+
+/* --- what the platform does nothing for, as 5.30's ------------------------ */
+
+void vchiq_transfer_bulk(VCHIQ_BULK_T *bulk)
+{
+  (void)bulk;                            /* never called on the ARM */
+}
+
+void vchiq_platform_paused(VCHIQ_STATE_T *state)
+{
+  (void)state;
+}
+
+void vchiq_platform_resumed(VCHIQ_STATE_T *state)
+{
+  (void)state;
+}
+
+VCHIQ_STATUS_T vchiq_copy_from_user(void *dst, const void *src, int size)
+{
+  memcpy(dst, src, (size_t)size);
+  return VCHIQ_SUCCESS;
+}
+
+void vchiq_dump(void *dump_context, const char *str, int len)
+{
+  (void)dump_context;
+  (void)str;
+  (void)len;
+}
+
+void vchiq_dump_platform_state(void *dump_context)
+{
+  (void)dump_context;
+}
+
+void vchiq_dump_platform_instances(void *dump_context)
+{
+  (void)dump_context;
+}
+
+void vchiq_dump_platform_service_state(void *dump_context, VCHIQ_SERVICE_T *service)
+{
+  (void)dump_context;
+  (void)service;
+}
+
+void vchiq_on_remote_use(VCHIQ_STATE_T *state)
+{
+  (void)state;
+}
+
+void vchiq_on_remote_release(VCHIQ_STATE_T *state)
+{
+  (void)state;
+}
+
+void vchiq_on_remote_use_active(VCHIQ_STATE_T *state)
+{
+  (void)state;
+}
+
+VCHIQ_STATUS_T vchiq_use_service(VCHIQ_SERVICE_HANDLE_T handle)
+{
+  (void)handle;
+  return VCHIQ_SUCCESS;
+}
+
+VCHIQ_STATUS_T vchiq_release_service(VCHIQ_SERVICE_HANDLE_T handle)
+{
+  (void)handle;
+  return VCHIQ_SUCCESS;
+}
+
+VCHIQ_STATUS_T vchiq_release_service_internal(VCHIQ_SERVICE_T *service)
+{
+  (void)service;
+  return VCHIQ_SUCCESS;
+}
+
+VCHIQ_STATUS_T vchiq_check_service(VCHIQ_SERVICE_T *service)
+{
+  (void)service;
+  return VCHIQ_SUCCESS;
+}
+
+VCHIQ_STATUS_T vchiq_platform_init_state(VCHIQ_STATE_T *state)
+{
+  (void)state;
+  return VCHIQ_SUCCESS;
+}
+
+void vchiq_platform_conn_state_changed(VCHIQ_STATE_T *state, VCHIQ_CONNSTATE_T oldstate,
+                                       VCHIQ_CONNSTATE_T newstate)
+{
+  (void)state;
+  (void)oldstate;
+  (void)newstate;
+}
+
+VCHIQ_STATUS_T vchiq_use_service_internal(VCHIQ_SERVICE_T *service)
+{
+  (void)service;
+  return VCHIQ_SUCCESS;
+}
+
+void vchiq_platform_check_suspend(VCHIQ_STATE_T *state)
+{
+  (void)state;
+}
+
+VCHIQ_STATUS_T vchiq_platform_resume(VCHIQ_STATE_T *state)
+{
+  (void)state;
+  return VCHIQ_SUCCESS;
+}
+
+void vchiq_platform_handle_timeout(VCHIQ_STATE_T *state)
+{
+  (void)state;
+}

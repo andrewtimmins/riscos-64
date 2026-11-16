@@ -1,0 +1,450 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* USB Ethernet as DCI 4 (h.ether): the original EtherUSB module's c.net
+ * on h.usbdi.  It keeps a list of adaptors, unit numbers from 0, each
+ * with its dib; answers Service_EnumerateNetworkDrivers with the chain of
+ * them and issues Service_DCIDriverStatus as one comes and goes; and
+ * provides the EtherUSB SWIs (chunk &55200, the original's): DCIVersion,
+ * Inquire, GetNetworkMTU, SetNetworkMTU, Transmit, Filter, Stats and
+ * MulticastRequest, with the original's registers.  A frame received is
+ * sorted to a protocol by its type as net_receive sorts it: the monitor
+ * filter if any, else a specific claim of that type, else the sink; an
+ * 802.3 frame (a length, not a type) to the IEEE filter.
+ *
+ * What differs is what MbufManager did (h.dci): packets cross as chains
+ * of dci_buf_t, and are copied on both sides.  Everything here may be
+ * reached on several CPUs at once (the module is SMP-safe): the list of
+ * adaptors and their filters is under one spin lock, which is never held
+ * while a protocol's handler or a driver's transmit runs.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dci.h"
+#include "ether.h"
+#include "kernel.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "usbdi.h"
+
+#define ETHERUSB_SWI_BASE 0x55200u
+#define UNITS             4u
+#define SPECIFIC_FILTERS  8u
+
+typedef struct {
+  bool           used;
+  unsigned       type;               /* the frame type, for a specific claim */
+  unsigned       err_level;
+  dci_handler_t *handler;
+  void          *pw;
+} filter_t;
+
+struct ether_dev {
+  bool                   used, gone, up;
+  unsigned               unit, mbps;
+  const ether_backend_t *backend;
+  void                  *softc;
+  usbd_device_t         *udev;
+  uint8_t                mac[ETHER_ADDR_LEN];
+  char                   location[80];
+  dib_t                  dib;
+  unsigned               mtu;
+  filter_t               specific[SPECIFIC_FILTERS], sink, monitor, ieee;
+  /* the counters *EJInfo and Stats give */
+  unsigned               tx_frames, tx_bytes, tx_errors;
+  unsigned               rx_frames, rx_bytes, rx_errors, unwanted;
+  uint8_t                tx_buf[ETHER_MAX_LEN + 8];
+};
+
+static ether_dev_t   units[UNITS];
+static volatile int  held;
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+static _kernel_oserror bad_unit = { DCI4ERRORBLOCK + 0x13 /* ENODEV */, "No such EtherUSB unit" };
+static _kernel_oserror in_use = { DCI4ERRORBLOCK + 0x30 /* EADDRINUSE */,
+                                  "That frame type is claimed already" };
+static _kernel_oserror no_room = { DCI4ERRORBLOCK + 0x37 /* ENOBUFS */,
+                                   "EtherUSB: no room to send the frame" };
+static _kernel_oserror too_big = { DCI4ERRORBLOCK + 0x28 /* EMSGSIZE */,
+                                   "EtherUSB: the frame is too big" };
+static _kernel_oserror bad_swi = { 0x1E6, "Unknown EtherUSB operation" };
+
+static ether_dev_t *from_unit(long unit)
+{
+  if (unit < 0 || unit >= (long)UNITS || !units[unit].used || units[unit].gone)
+    return NULL;
+  return &units[unit];
+}
+
+/* Tells the protocols a driver came or went (Service_DCIDriverStatus,
+ * R0 = dib, R2 = 0 starting or 1 dying, R3 = the DCI version). */
+static void driver_status(ether_dev_t *dev, long status)
+{
+  (void)_swix(OS_ServiceCall, _INR(0, 3), &dev->dib, (long)Service_DCIDriverStatus, status,
+              (long)DCIVERSION);
+}
+
+ether_dev_t *ether_attach(const ether_backend_t *backend, void *softc, usbd_device_t *udev,
+                          const uint8_t mac[ETHER_ADDR_LEN], const char *what)
+{
+  ether_dev_t *dev = NULL;
+  char         line[160];
+
+  lock();
+  for (unsigned u = 0; u < UNITS; u++)
+    if (!units[u].used) {
+      dev = &units[u];
+      memset(dev, 0, sizeof *dev);
+      dev->used = true;
+      dev->unit = u;
+      break;
+    }
+  unlock();
+  if (dev == NULL) {
+    usb_say("EtherUSB: no unit left for this adaptor");
+    return NULL;
+  }
+  dev->backend = backend;
+  dev->softc = softc;
+  dev->udev = udev;
+  memcpy(dev->mac, mac, ETHER_ADDR_LEN);
+  dev->mtu = ETHER_MTU;
+  snprintf(dev->location, sizeof dev->location, "USB device %u (%s)", udev->address, what);
+  dev->dib.dib_swibase = ETHERUSB_SWI_BASE;
+  dev->dib.dib_name = (unsigned char *)"ej";
+  dev->dib.dib_unit = dev->unit;
+  dev->dib.dib_address = dev->mac;
+  dev->dib.dib_module = (unsigned char *)"EtherUSB";
+  dev->dib.dib_location = (unsigned char *)dev->location;
+  dev->dib.dib_slot.sl_slotid = DIB_SLOT_USB_BUS(0);
+  dev->dib.dib_slot.sl_minor = udev->address;
+  dev->dib.dib_inquire = INQ_MULTICAST | INQ_PROMISCUOUS | INQ_HWADDRVALID | INQ_HASSTATS;
+  snprintf(line, sizeof line,
+           "EtherUSB: ej%u is %s on USB device %u, MAC address %02X:%02X:%02X:%02X:%02X:%02X",
+           dev->unit, what, udev->address, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  usb_say(line);
+  driver_status(dev, DCIDRIVER_STARTING);
+  return dev;
+}
+
+void *ether_softc(ether_dev_t *dev)
+{
+  return dev->softc;
+}
+
+void ether_link(ether_dev_t *dev, bool up, unsigned mbps)
+{
+  char line[80];
+
+  if (dev->up == up && (mbps == 0 || dev->mbps == mbps))
+    return;
+  dev->up = up;
+  if (mbps != 0)
+    dev->mbps = mbps;
+  if (up && dev->mbps != 0)
+    snprintf(line, sizeof line, "EtherUSB: ej%u link up, %u Mb/s", dev->unit, dev->mbps);
+  else
+    snprintf(line, sizeof line, "EtherUSB: ej%u link %s", dev->unit, up ? "up" : "down");
+  usb_say(line);
+}
+
+void ether_detach(ether_dev_t *dev)
+{
+  char line[60];
+
+  if (dev == NULL || dev->gone)
+    return;
+  dev->gone = true;
+  snprintf(line, sizeof line, "EtherUSB: ej%u has gone", dev->unit);
+  usb_say(line);
+  driver_status(dev, DCIDRIVER_DYING);
+  lock();
+  dev->used = false;
+  unlock();
+}
+
+void ether_rx_error(ether_dev_t *dev)
+{
+  __atomic_add_fetch(&dev->rx_errors, 1, __ATOMIC_RELAXED);
+}
+
+void ether_tx_error(ether_dev_t *dev)
+{
+  if (dev != NULL)
+    __atomic_add_fetch(&dev->tx_errors, 1, __ATOMIC_RELAXED);
+}
+
+/* net_receive: which protocol gets it, then the receive header and the
+ * frame after its Ethernet header as a chain of two. */
+void ether_receive(ether_dev_t *dev, const uint8_t *frame, size_t length)
+{
+  filter_t  f = { 0 };
+  unsigned  type;
+  RxHdr     rx;
+  dci_buf_t first, second;
+
+  if (dev == NULL || dev->gone)
+    return;
+  if (length < ETHER_HDR_LEN) {
+    ether_rx_error(dev);
+    return;
+  }
+  type = (unsigned)frame[12] << 8 | frame[13];
+  /* This runs in the USB completion, which may have interrupted a SWI
+   * holding the lock on this CPU: so it never waits for the lock, and a
+   * frame that arrives while the filters are being changed is dropped. */
+  if (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0) {
+    __atomic_add_fetch(&dev->unwanted, 1, __ATOMIC_RELAXED);
+    return;
+  }
+  dev->rx_frames++;
+  dev->rx_bytes += (unsigned)length;
+  if (type > 1500) {
+    if (dev->monitor.used)
+      f = dev->monitor;
+    else {
+      for (unsigned i = 0; i < SPECIFIC_FILTERS; i++)
+        if (dev->specific[i].used && dev->specific[i].type == type) {
+          f = dev->specific[i];
+          break;
+        }
+      if (!f.used && dev->sink.used)
+        f = dev->sink;
+    }
+  } else if (dev->ieee.used)
+    f = dev->ieee;
+  if (!f.used)
+    dev->unwanted++;
+  unlock();
+  if (!f.used)
+    return;
+
+  memset(&rx, 0, sizeof rx);
+  memcpy(rx.rx_dst_addr, frame, ETHER_ADDR_LEN);
+  memcpy(rx.rx_src_addr, frame + 6, ETHER_ADDR_LEN);
+  rx.rx_frame_type = type;
+  first.next = &second;
+  first.data = &rx;
+  first.length = sizeof rx;
+  second.next = NULL;
+  second.data = (void *)(uintptr_t)(frame + ETHER_HDR_LEN);
+  second.length = length - ETHER_HDR_LEN;
+  f.handler(&dev->dib, &first, f.pw);
+}
+
+/* --- the SWIs (EtherUSB c.net, net_inquire and the rest) ---------------- */
+
+/* Filter: R0 flags, R1 unit, R2 frame level and type, R3 address level,
+ * R4 error level, R5 the handler's R12, R6 the handler. */
+static _kernel_oserror *filter(ether_dev_t *dev, _kernel_swi_regs *r)
+{
+  unsigned  flags = (unsigned)r->r[0];
+  unsigned  level = GET_FRAMELEVEL(r->r[2]), type = GET_FRAMETYPE(r->r[2]);
+  filter_t *slot = NULL;
+  _kernel_oserror *e = NULL;
+
+  lock();
+  switch (level) {
+  case FRMLVL_E2SINK:    slot = &dev->sink; break;
+  case FRMLVL_E2MONITOR: slot = &dev->monitor; break;
+  case FRMLVL_IEEE:      slot = &dev->ieee; break;
+  case FRMLVL_E2SPECIFIC:
+    for (unsigned i = 0; i < SPECIFIC_FILTERS && slot == NULL; i++)
+      if (dev->specific[i].used && dev->specific[i].type == type)
+        slot = &dev->specific[i];
+    if (slot == NULL && (flags & FILTER_RELEASE) == 0)
+      for (unsigned i = 0; i < SPECIFIC_FILTERS && slot == NULL; i++)
+        if (!dev->specific[i].used)
+          slot = &dev->specific[i];
+    break;
+  default:
+    break;
+  }
+  if (slot == NULL)
+    e = (flags & FILTER_RELEASE) != 0 ? NULL : &in_use;
+  else if ((flags & FILTER_RELEASE) != 0) {
+    if (slot->used && slot->pw == (void *)r->r[5])
+      slot->used = false;
+  } else if (slot->used)
+    e = &in_use;
+  else {
+    slot->used = true;
+    slot->type = type;
+    slot->err_level = (unsigned)r->r[4];
+    slot->pw = (void *)r->r[5];
+    slot->handler = (dci_handler_t *)r->r[6];
+  }
+  unlock();
+  return e;
+}
+
+/* Transmit: R0 flags, R1 unit, R2 frame type, R3 the chain, R4 the
+ * destination address, R5 the source if TX_FAKESOURCE. */
+static _kernel_oserror *transmit(ether_dev_t *dev, _kernel_swi_regs *r)
+{
+  static volatile int tx_held;
+  const dci_buf_t    *b;
+  const uint8_t      *src = ((unsigned)r->r[0] & TX_FAKESOURCE) != 0 ? (const uint8_t *)r->r[5]
+                                                                     : dev->mac;
+  size_t              length = ETHER_HDR_LEN;
+  bool                sent;
+
+  while (__atomic_exchange_n(&tx_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  memcpy(dev->tx_buf, (const void *)r->r[4], ETHER_ADDR_LEN);
+  memcpy(dev->tx_buf + 6, src, ETHER_ADDR_LEN);
+  dev->tx_buf[12] = (uint8_t)(r->r[2] >> 8);
+  dev->tx_buf[13] = (uint8_t)r->r[2];
+  for (b = (const dci_buf_t *)r->r[3]; b != NULL; b = b->next) {
+    if (length + b->length > ETHER_MAX_LEN - 4) {
+      __atomic_store_n(&tx_held, 0, __ATOMIC_RELEASE);
+      dev->tx_errors++;
+      return &too_big;
+    }
+    memcpy(dev->tx_buf + length, b->data, b->length);
+    length += b->length;
+  }
+  while (length < 60)                     /* the shortest frame Ethernet carries */
+    dev->tx_buf[length++] = 0;
+  sent = dev->backend->transmit(dev, dev->tx_buf, length);
+  if (sent) {
+    dev->tx_frames++;
+    dev->tx_bytes += (unsigned)length;
+  } else
+    dev->tx_errors++;
+  __atomic_store_n(&tx_held, 0, __ATOMIC_RELEASE);
+  return sent ? NULL : &no_room;
+}
+
+_kernel_oserror *ether_swi(int swi_offset, _kernel_swi_regs *r)
+{
+  ether_dev_t *dev;
+
+  if (swi_offset == DCI4Version) {
+    r->r[1] = DCIVERSION;
+    return NULL;
+  }
+  if (swi_offset > DCI4MulticastRequest)
+    return &bad_swi;
+  if ((dev = from_unit(r->r[1])) == NULL)
+    return &bad_unit;
+  switch (swi_offset) {
+  case DCI4Inquire:
+    r->r[2] = dev->dib.dib_inquire;
+    return NULL;
+  case DCI4GetNetworkMTU:
+    r->r[2] = dev->mtu;
+    return NULL;
+  case DCI4SetNetworkMTU:
+    if (r->r[2] < 576 || r->r[2] > (long)ETHER_MTU)
+      return &too_big;
+    dev->mtu = (unsigned)r->r[2];
+    return NULL;
+  case DCI4Transmit:
+    return transmit(dev, r);
+  case DCI4Filter:
+    return filter(dev, r);
+  case DCI4Stats:
+    if ((r->r[0] & 1) == 0) {
+      /* which statistics are kept: all those this fills in */
+      memset((void *)r->r[2], 0xFF, sizeof(dci_stats_t));
+    } else {
+      dci_stats_t *s = (dci_stats_t *)r->r[2];
+      memset(s, 0, sizeof *s);
+      s->st_interface_type = ST_TYPE_100BASETX;
+      s->st_link_status = dev->up ? 3u : 0u;
+      s->st_tx_frames = dev->tx_frames;
+      s->st_tx_bytes = dev->tx_bytes;
+      s->st_tx_general_errors = dev->tx_errors;
+      s->st_rx_frames = dev->rx_frames;
+      s->st_rx_bytes = dev->rx_bytes;
+      s->st_rx_general_errors = dev->rx_errors;
+      s->st_unwanted_frames = dev->unwanted;
+    }
+    return NULL;
+  case DCI4MulticastRequest:
+    return NULL;                          /* every adaptor here takes all multicasts */
+  default:
+    return &bad_swi;
+  }
+}
+
+/* Service_EnumerateNetworkDrivers: a chaindib for each adaptor added to
+ * the front of R0's chain, in the RMA, which the protocol frees. */
+void ether_service(int service, _kernel_swi_regs *r)
+{
+  if (service != Service_EnumerateNetworkDrivers)
+    return;
+  for (unsigned u = 0; u < UNITS; u++) {
+    chaindib_t *c = NULL;
+    if (!units[u].used || units[u].gone)
+      continue;
+    if (_swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6L, (long)sizeof *c, &c) != NULL ||
+        c == NULL)
+      return;
+    c->chd_next = (chaindib_t *)r->r[0];
+    c->chd_dib = &units[u].dib;
+    r->r[0] = (long)c;
+  }
+}
+
+/* *EJInfo (EtherUSB c.net, net_info): each adaptor, its link and its counts. */
+void ether_info(void)
+{
+  char line[160];
+  bool any = false;
+
+  for (unsigned u = 0; u < UNITS; u++) {
+    ether_dev_t *d = &units[u];
+    if (!d->used || d->gone)
+      continue;
+    any = true;
+    snprintf(line, sizeof line, "ej%u: %s, %02X:%02X:%02X:%02X:%02X:%02X, link %s, MTU %u",
+             u, d->location, d->mac[0], d->mac[1], d->mac[2], d->mac[3], d->mac[4], d->mac[5],
+             d->up ? "up" : "down", d->mtu);
+    usb_say(line);
+    snprintf(line, sizeof line,
+             "  sent %u frames, %u bytes, %u errors; received %u frames, %u bytes, %u errors, "
+             "%u unwanted", d->tx_frames, d->tx_bytes, d->tx_errors, d->rx_frames, d->rx_bytes,
+             d->rx_errors, d->unwanted);
+    usb_say(line);
+  }
+  if (!any)
+    usb_say("EtherUSB: no adaptors");
+}
+
+void ether_final(void)
+{
+  for (unsigned u = 0; u < UNITS; u++)
+    if (units[u].used && !units[u].gone)
+      ether_detach(&units[u]);
+}

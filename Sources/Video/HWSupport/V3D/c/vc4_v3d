@@ -1,0 +1,343 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The V3D block itself, as Linux v6.18's drivers/gpu/drm/vc4/vc4_v3d.c
+ * drives it: the same mechanism, function for function, written here
+ * because vc4_v3d.c is GPL-2.0-only.
+ *
+ * Power.  Linux's V3D is in the firmware's power domain V3D
+ * (bcm2835-rpi.dtsi: power-domains = <&power RPI_POWER_DOMAIN_V3D>), so
+ * runtime PM ends in drivers/pmdomain/bcm/raspberrypi-power.c: the
+ * property Set Domain State (&38030, RPI_FIRMWARE_SET_DOMAIN_STATE) with
+ * the domain and 1 or 0.  The binding's index is the firmware's domain
+ * number less one (rpi_init_power_domain, "dom->domain = xlate_index +
+ * 1"): V3D is binding 10 (dt-bindings rpi-power.h), firmware domain 11.
+ * That interface is used only if the firmware has it, which Linux finds
+ * by asking Get Domain State (&30030) about the ARM's domain (binding 22)
+ * with ~0 in the answer word and seeing it changed
+ * (rpi_has_new_domain_support); without it Linux has no V3D domain, and
+ * nor does this.  The firmware counts what it is asked ("all we control
+ * is the refcounts that we give to the firmware"), so the VideoCore
+ * module's own power-ups of the block (Set Enable QPU, for *V3DTest and
+ * the Usage window) are counted separately from these.
+ *
+ * vc4_v3d_bind takes a runtime PM reference that it keeps for as long as
+ * the driver is bound (pm_runtime_resume_and_get, with no put on success),
+ * so the block stays powered from bind on; vc4_v3d_pm_get and _put count
+ * jobs on top of that, and a reset (c.vc4_gem, vc4_reset) powers it off
+ * and on.  Resume is Linux's vc4_v3d_runtime_resume: init_hw, then the
+ * interrupts.
+ *
+ * Binner memory (bin_bo_alloc): 16 MB, whose bus address keeps its top
+ * four bits across the whole of it, since the tile state's pointers into
+ * tile allocation and overflow memory have only 28 bits; handed out in
+ * 512 KB slots, one a job (vc4_v3d_get_bin_slot) and one for overflow. */
+
+#include "vc4_drv.h"
+
+#define TAG_GET_DOMAIN_STATE 0x00030030u   /* RPI_FIRMWARE_GET_DOMAIN_STATE */
+#define TAG_SET_DOMAIN_STATE 0x00038030u   /* RPI_FIRMWARE_SET_DOMAIN_STATE */
+#define RPI_POWER_DOMAIN_V3D 10u           /* dt-bindings/power/raspberrypi-power.h */
+#define RPI_POWER_DOMAIN_ARM 22u
+
+static bool has_new_interface;
+static bool powered;
+
+/* rpi_has_new_domain_support. */
+static bool rpi_has_new_domain_support(void)
+{
+	uint32_t packet[2] = { RPI_POWER_DOMAIN_ARM, ~0u };
+
+	return v3d_firmware_property(TAG_GET_DOMAIN_STATE, packet, 2, 2) && packet[1] != ~0u;
+}
+
+/* rpi_firmware_set_power, for the V3D's domain. */
+static bool rpi_firmware_set_power(bool on)
+{
+	uint32_t packet[2] = { RPI_POWER_DOMAIN_V3D + 1u, on ? 1u : 0u };
+
+	return v3d_firmware_property(TAG_SET_DOMAIN_STATE, packet, 2, 2);
+}
+
+static void vc4_v3d_init_hw(struct vc4_dev *vc4)
+{
+	/* Take all the memory that would have been reserved for user
+	 * QPU programs, since we don't have an interface for running
+	 * them, anyway.
+	 */
+	V3D_WRITE(V3D_VPMBASE, 0);
+}
+
+/* vc4_v3d_runtime_resume and vc4_v3d_runtime_suspend. */
+void vc4_v3d_power(struct vc4_dev *vc4, bool on)
+{
+	if (on == powered)
+		return;
+	if (!on) {
+		vc4_irq_disable(&vc4->base);
+		__atomic_store_n(&powered, false, __ATOMIC_RELEASE);
+		(void)rpi_firmware_set_power(false);
+		return;
+	}
+	(void)rpi_firmware_set_power(true);
+	__atomic_store_n(&powered, true, __ATOMIC_RELEASE);
+	vc4_v3d_init_hw(vc4);
+	vc4_irq_enable(&vc4->base);
+}
+
+bool vc4_v3d_powered(void);
+bool vc4_v3d_powered(void)
+{
+	return __atomic_load_n(&powered, __ATOMIC_ACQUIRE);
+}
+
+/*
+ * Wraps pm_runtime_get_sync() in a refcount, so that we can reliably
+ * get the pm_runtime refcount to 0 in vc4_reset().
+ */
+int
+vc4_v3d_pm_get(struct vc4_dev *vc4)
+{
+	mutex_lock(&vc4->power_lock);
+	if (vc4->power_refcount++ == 0 && !powered)
+		vc4_v3d_power(vc4, true);
+	mutex_unlock(&vc4->power_lock);
+
+	return 0;
+}
+
+void
+vc4_v3d_pm_put(struct vc4_dev *vc4)
+{
+	mutex_lock(&vc4->power_lock);
+	/* The last put would start Linux's 40 ms autosuspend; the reference
+	 * bind keeps means it never comes, so the block stays on here too. */
+	--vc4->power_refcount;
+	mutex_unlock(&vc4->power_lock);
+}
+
+int vc4_v3d_get_bin_slot(struct vc4_dev *vc4)
+{
+	unsigned long irqflags = 0;
+	int slot;
+	uint64_t seqno = 0;
+	struct vc4_exec_info *exec;
+
+try_again:
+	spin_lock_irqsave(&vc4->job_lock, irqflags);
+	slot = ffs(~vc4->bin_alloc_used);
+	if (slot != 0) {
+		/* Switch from ffs() bit index to a 0-based index. */
+		slot--;
+		vc4->bin_alloc_used |= BIT(slot);
+		spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+		return slot;
+	}
+
+	/* Couldn't find an open slot.  Wait for render to complete
+	 * and try again.
+	 */
+	exec = vc4_last_render_job(vc4);
+	if (exec)
+		seqno = exec->seqno;
+	spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+
+	if (seqno) {
+		int ret = vc4_wait_for_seqno(&vc4->base, seqno, ~0ull, true);
+
+		if (ret == 0)
+			goto try_again;
+
+		return ret;
+	}
+
+	return -ENOMEM;
+}
+
+/*
+ * bin_bo_alloc() - allocates the memory that will be used for
+ * tile binning: one buffer whose bus address has the same top four bits
+ * from start to end (see above), tried again until one does, the ones
+ * that did not kept until then so that the next try is somewhere else.
+ */
+static int bin_bo_alloc(struct vc4_dev *vc4)
+{
+	uint32_t size = 16 * 1024 * 1024;
+	int ret = 0;
+	struct list_head list;
+
+	if (!vc4->v3d)
+		return -ENODEV;
+
+	INIT_LIST_HEAD(&list);
+
+	while (true) {
+		struct vc4_bo *bo = vc4_bo_create(&vc4->base, size, true,
+						  VC4_BO_TYPE_BIN);
+
+		if (IS_ERR(bo)) {
+			ret = PTR_ERR(bo);
+
+			v3d_log("Failed to allocate memory for tile binning: "
+				"%d. You may need to enable DMA or give it "
+				"more memory.", ret);
+			break;
+		}
+
+		/* Check if this BO won't trigger the addressing bug. */
+		if ((bo->base.dma_addr & 0xf0000000) ==
+		    ((bo->base.dma_addr + bo->base.base.size - 1) & 0xf0000000)) {
+			vc4->bin_bo = bo;
+
+			/* Set up for allocating 512KB chunks of
+			 * binner memory.  The biggest allocation we
+			 * need to do is for the initial tile alloc +
+			 * tile state buffer: at most 4096 tiles of
+			 * 48 bytes of tile state and 32 of tile alloc,
+			 * each rounded to a page, and a page more, 320 KB;
+			 * 512 KB divides 16 MB, and the rest of each slot
+			 * is overflow for the initial 32-byte lists.
+			 */
+			vc4->bin_alloc_size = 512 * 1024;
+			vc4->bin_alloc_used = 0;
+			vc4->bin_alloc_overflow = 0;
+			BUG_ON(sizeof(vc4->bin_alloc_used) * 8 !=
+			       bo->base.base.size / vc4->bin_alloc_size);
+
+			vc4->bin_bo_kref = 1;
+
+			/* Enable the out-of-memory interrupt to set our
+			 * newly-allocated binner BO, potentially from an
+			 * already-pending-but-masked interrupt.
+			 */
+			V3D_WRITE(V3D_INTENA, V3D_INT_OUTOMEM);
+
+			v3d_log("binner memory: 16 MB at bus &%08X", (unsigned)bo->base.dma_addr);
+			break;
+		}
+
+		/* Put it on the list to free later, and try again. */
+		list_add(&bo->unref_head, &list);
+	}
+
+	/* Free all the BOs we allocated but didn't choose. */
+	while (!list_empty(&list)) {
+		struct vc4_bo *bo = list_last_entry(&list,
+						    struct vc4_bo, unref_head);
+
+		list_del(&bo->unref_head);
+		drm_gem_object_put(&bo->base.base);
+	}
+
+	return ret;
+}
+
+int vc4_v3d_bin_bo_get(struct vc4_dev *vc4, bool *used)
+{
+	int ret = 0;
+
+	mutex_lock(&vc4->bin_bo_lock);
+
+	if (used && *used)
+		goto complete;
+
+	if (vc4->bin_bo)
+		vc4->bin_bo_kref++;
+	else
+		ret = bin_bo_alloc(vc4);
+
+	if (ret == 0 && used)
+		*used = true;
+
+complete:
+	mutex_unlock(&vc4->bin_bo_lock);
+
+	return ret;
+}
+
+static void bin_bo_release(struct vc4_dev *vc4)
+{
+	if (WARN_ON_ONCE(!vc4->bin_bo))
+		return;
+
+	drm_gem_object_put(&vc4->bin_bo->base.base);
+	vc4->bin_bo = NULL;
+}
+
+void vc4_v3d_bin_bo_put(struct vc4_dev *vc4)
+{
+	mutex_lock(&vc4->bin_bo_lock);
+	if (vc4->bin_bo_kref != 0 && --vc4->bin_bo_kref == 0)
+		bin_bo_release(vc4);
+	mutex_unlock(&vc4->bin_bo_lock);
+}
+
+/* vc4_v3d_bind: the registers mapped (c.module), the block powered and
+ * kept so, its identity checked, the binner overflow registers cleared,
+ * and the interrupt installed (claimed by c.module before this). */
+int vc4_v3d_bind(struct vc4_dev *vc4, uint64_t base, uint32_t size, uint32_t irq)
+{
+	uint32_t ident0;
+
+	(void)base;
+	(void)size;
+	has_new_interface = rpi_has_new_domain_support();
+	if (!has_new_interface) {
+		v3d_log("the firmware has no power domain interface (Get Domain State &30030 "
+			"left the answer as it was): no V3D");
+		return -ENODEV;
+	}
+
+	mutex_lock(&vc4->power_lock);
+	vc4_v3d_power(vc4, true);
+	mutex_unlock(&vc4->power_lock);
+
+	ident0 = V3D_READ(V3D_IDENT0);
+	if (ident0 != V3D_EXPECTED_IDENT0) {
+		v3d_log("V3D_IDENT0 read 0x%08x instead of 0x%08x", (unsigned)ident0,
+			(unsigned)V3D_EXPECTED_IDENT0);
+		mutex_lock(&vc4->power_lock);
+		vc4_v3d_power(vc4, false);
+		mutex_unlock(&vc4->power_lock);
+		return -EINVAL;
+	}
+
+	/* Reset the binner overflow address/size at setup, to be sure
+	 * we don't reuse an old one.
+	 */
+	V3D_WRITE(V3D_BPOA, 0);
+	V3D_WRITE(V3D_BPOS, 0);
+
+	return vc4_irq_install(&vc4->base, (int)irq);
+}
+
+/* vc4_v3d_unbind. */
+void vc4_v3d_unbind(struct vc4_dev *vc4);
+void vc4_v3d_unbind(struct vc4_dev *vc4)
+{
+	vc4_irq_uninstall(&vc4->base);
+
+	/* Disable the binner's overflow memory address, so the next
+	 * driver probe (if any) doesn't try to reuse our old
+	 * allocation.
+	 */
+	V3D_WRITE(V3D_BPOA, 0);
+	V3D_WRITE(V3D_BPOS, 0);
+
+	mutex_lock(&vc4->power_lock);
+	vc4_v3d_power(vc4, false);
+	mutex_unlock(&vc4->power_lock);
+}

@@ -20,16 +20,111 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <string.h>
+
 #include "console.h"
+#include "cpu.h"
 #include "screen.h"
 #include "hal.h"
 #include "halapi.h"
 #include "input.h"
 #include "irq.h"
 #include "log.h"
+#include "sched.h"
 #include "spinlock.h"
+#include "thread.h"
+#include "clock.h"
 
 static void      (*output)(int c);
+
+/* Whether the log is drawn on the screen as well as sent to the port.
+ * It is, until something that owns the screen says otherwise: the
+ * desktop would otherwise have the boot log written across it
+ * (Doc.Interface.Desktop).
+ *
+ * The log only.  What a program or a module writes with OS_WriteC still
+ * reaches the screen, because that is how anything draws on it at all:
+ * VDU 5, VDU 24 and VDU 29 are written characters, and the Window
+ * Manager's own text and clipping go that way.  And the port is never
+ * turned off, whatever this says, because the log is the one thing this
+ * system promises about every boot. */
+static int         log_to_screen = 1;
+
+void console_log_to_screen(int on)
+{
+  log_to_screen = on;
+}
+
+int console_log_on_screen(void)
+{
+  return log_to_screen;
+}
+
+/* Whether the log is kept off the screen because the boot screen is up
+ * (c.bootscreen).  Separate from log_to_screen, which the desktop and
+ * the self-tests turn on and off for themselves: the splash must not be
+ * undone by a self-test putting back what it found. */
+static int log_hidden;
+
+int console_hide_log(int on)
+{
+  int was = log_hidden;
+
+  log_hidden = on;
+  return was;
+}
+
+/* Set while the log is being written, so that console_put knows which it
+ * is looking at.  The log is written with the console held, so one flag
+ * is enough: nobody else is inside console_put at the time. */
+static int in_log;
+
+void console_log_begin(void)
+{
+  in_log = 1;
+}
+
+void console_log_end(void)
+{
+  in_log = 0;
+}
+
+/* Whether what a program or a module writes reaches the port.  It does,
+ * because until there is a screen the port is the only output there is
+ * and the * prompt lives on it.
+ *
+ * The desktop turns it off.  A desktop task's output belongs on the
+ * screen: 32-bit RISC OS sends it there and nowhere else, and sending it
+ * down a serial line as well means every window title and every icon the
+ * Wimp redraws is also a line of the log, which is both unreadable and
+ * slow enough to hold the desktop up.  The log itself always reaches the
+ * port, whatever this says.
+ *
+ * It is the calling thread's and not the machine's.  One flag for
+ * everybody was tried and is wrong: the Wimp turns it off around each
+ * piece of its own drawing, and with a desktop of several tasks
+ * compositing there is nearly always one of them inside that bracket, so
+ * the * prompt's own output is thrown away most of the time and the port
+ * goes silent.  A thread that has no record of its own, which is anything
+ * running before the first thread exists, uses the machine's. */
+static int writes_to_port = 1;
+
+void console_writes_to_port(int on)
+{
+  thread_t *t = thread_self();
+
+  if (t != NULL)
+    t->quiet_port = on == 0;
+  else
+    writes_to_port = on;
+}
+
+int console_writing_to_port(void)
+{
+  const thread_t *t = thread_self();
+
+  return t != NULL ? !t->quiet_port : writes_to_port;
+}
 static spinlock_t lock = SPINLOCK_INIT;
 static unsigned   column;          /* 0 at the start of a line */
 
@@ -43,29 +138,656 @@ int console_attached(void)
   return output != NULL;
 }
 
+/* The console's lock is the inner one (Doc.Memories.the-console-lock-is-
+ * the-inner-one, set 04/10/2026 and made true 09/10/2026).  It masks
+ * interrupts, so nothing that holds it may ever wait for another lock:
+ * a CPU spinning with interrupts masked cannot answer the interrupt the
+ * holder of that other lock may need, and every other CPU that comes to
+ * log something joins it, masked, until the machine has stopped.
+ *
+ * The display driver is still entered under it, with each run, so that
+ * the screen and the port see the same bytes in the same order.  What
+ * changed is the driver's side: its entry (h.screen, put_run) never
+ * waits.  When the VDU's own lock is busy the run is queued, and the
+ * lock's holder draws it before letting go (Video.Render.VDU c.vdu).
+ *
+ * The first attempt at this handed the bytes over after the console's
+ * lock was let go, and turned a rare deadlock into one on every boot, in
+ * the hourglass self-test (Doc.Interface.Gaps): the ticker thread was
+ * inside the driver while the test wrote to the console.  The difference
+ * now is that nobody waits at all under the console's lock, so there is
+ * no order between the two locks to get wrong.
+ *
+ * A writer that can wait, which is a thread whose caller had interrupts
+ * enabled, waits after letting it go, with them enabled: for room, if
+ * the driver's queue was full, and for its own bytes to be drawn, so that
+ * OS_WriteC still returns with its character on the screen
+ * (console_write, below).  The log cannot wait, because it is written
+ * from anywhere; what it could not hand over is counted and still
+ * reaches the port. */
+
+/* Who holds the console's lock: the CPU and where console_lock was called
+ * from, cleared on release.  Nothing reads it; a hung machine's monitor can. */
+volatile uint64_t console_lock_holder[2];
+
 uint64_t console_lock(void)
 {
-  return spinlock_acquire(&lock);
+  uint64_t state = spinlock_acquire(&lock);
+  uint64_t mpidr;
+
+  __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+  console_lock_holder[0] = mpidr & 0xFF;  /* Aff0: X18 may not be set up yet */
+  console_lock_holder[1] = (uint64_t)(uintptr_t)__builtin_return_address(0);
+  return state;
 }
 
 void console_unlock(uint64_t state)
 {
+  console_lock_holder[0] = console_lock_holder[1] = 0;
   spinlock_release(&lock, state);
+}
+
+/* How many bytes follow each VDU control code (Kernel s.vdu.vdudriver,
+ * VduQTb; the same table the VDU module keeps).  The port needs it for
+ * the rule below. */
+static const unsigned char vdu_wants[32] = {
+  0, 1, 0, 0, 0, 0, 0, 0,   /*  0 to  7 */
+  0, 0, 0, 0, 0, 0, 0, 0,   /*  8 to 15 */
+  0, 1, 2, 5, 0, 0, 1, 9,   /* 16 to 23 */
+  8, 5, 0, 0, 4, 4, 0, 2,   /* 24 to 31 */
+};
+
+/* A sequence being skipped on its way to the port: how many of its bytes
+ * are still to come. */
+static unsigned skipping;
+
+/* Is this code one the port should see?  A VDU sequence that moves the
+ * graphics origin or sets a window means nothing down a serial line, and
+ * its parameters are arbitrary bytes that would come out as rubbish in
+ * the middle of the log.  The desktop writes a great many of them, so
+ * what the port is shown is the text: the codes that move a cursor or
+ * end a line, and nothing that only a screen can act on.
+ *
+ * The screen sees everything, as it must.  This is about the log being
+ * readable, which is a promise this system makes about every boot. */
+static int port_wants(int c)
+{
+  if (skipping > 0) {
+    skipping--;
+    return 0;
+  }
+  if (c >= 32 || c < 0)
+    return 1;
+  switch (c) {
+    case 7:                               /* bell */
+    case 8:                               /* backspace */
+    case 9:                               /* tab */
+    case 10:                              /* line feed */
+    case 12:                              /* clear the screen */
+    case 13:                              /* carriage return */
+    case 127:                             /* delete */
+      return 1;
+    default:
+      skipping = vdu_wants[c];
+      return 0;
+  }
+}
+
+/* The port's half of console_put_run: one byte that is going to the
+ * port, filtered for the log. */
+static void port_put(int c);
+static void tx_pump(void);
+
+/* The log's half: one byte of a log line, put together for the boot
+ * screen's errors (below, with the table). */
+static void log_line_add(int c);
+
+/* What would have gone to the port while it carries a binary transfer,
+ * held to be sent after it (console_raw_begin).  Written with the
+ * console held.  A quarter of a megabyte: a 3 MB file received into the
+ * RAM disc logs 137 KB, a line for each page the RMA grows by. */
+#define HOLD_SIZE (256u * 1024u)
+static unsigned char hold[HOLD_SIZE];
+static size_t        hold_used, hold_sent, hold_lost, hold_total;
+static int           holding;
+
+static void hold_add(const unsigned char *p, size_t n)
+{
+  for (size_t i = 0; i < n; i++) {
+    if (hold_used < HOLD_SIZE)
+      hold[hold_used++] = p[i];
+    else
+      hold_lost++;
+  }
+  hold_total += n;
+}
+
+/* Bytes the screen was not given because the driver's queue was full and
+ * the writer could not wait: the log, which is written from anywhere,
+ * and a writer whose interrupts were masked.  The port had every one of
+ * them.  Nothing reads it but a stopped machine's monitor and *SelfTest
+ * (Doc.Memories.the-console-lock-is-the-inner-one). */
+volatile uint64_t console_screen_lost;
+
+uint64_t console_screen_lost_count(void)
+{
+  return __atomic_load_n(&console_screen_lost, __ATOMIC_RELAXED);
+}
+
+bool console_screen_counts(uint64_t out[5])
+{
+  const screen_driver_t *d = screen_driver();
+
+  for (unsigned i = 0; i < 5; i++)
+    out[i] = 0;
+  if (d == NULL || d->counts == NULL)
+    return false;
+  d->counts(d->handle, out);
+  return true;
 }
 
 void console_put(int c)
 {
-  /* The VDU driver, if a module has registered one, sees everything the
-   * port sees: the boot log and the [*] prompt are on the screen as well
-   * (h.screen).  It is called holding the console, so it does its drawing
-   * and returns; it may not write to the console itself. */
+  unsigned char byte = (unsigned char)c;
+
+  /* The log's way in (c.log): it cannot wait for room, so a byte the
+   * driver's queue had no room for is counted and left to the port. */
+  if (console_put_run(&byte, 1) == 0)
+    __atomic_fetch_add(&console_screen_lost, 1, __ATOMIC_RELAXED);
+}
+
+/* A VDU sequence being passed to the screen without its text: how many
+ * of its bytes are still to come (screen_sequences). */
+static unsigned screen_skipping;
+
+/* The screen's half of the gate in screen_run: the run with its text
+ * taken out, which is the other half of what port_wants keeps, so the
+ * port has the text and the screen the rest.  What the driver had no
+ * room for is counted as lost, as the log's is: the port had all of it. */
+static size_t screen_sequences(const screen_driver_t *d, const unsigned char *p, size_t n)
+{
+  unsigned char kept[CONSOLE_PIECE];
+  size_t        k = 0, took;
+
+  for (size_t i = 0; i < n && k < sizeof kept; i++) {
+    int c = p[i];
+
+    if (screen_skipping > 0) {
+      screen_skipping--;
+      kept[k++] = (unsigned char)c;
+      continue;
+    }
+    if (c >= 32)
+      continue;                           /* text, and delete */
+    switch (c) {
+      case 7: case 8: case 9: case 10: case 12: case 13:
+        continue;                         /* what moves a cursor through text */
+      default:
+        screen_skipping = vdu_wants[c];
+        kept[k++] = (unsigned char)c;
+    }
+  }
+  if (k == 0)
+    return n;
+  took = d->put_run(d->handle, kept, k);
+  if (took < k)
+    __atomic_fetch_add(&console_screen_lost, k - took, __ATOMIC_RELAXED);
+  return n;
+}
+
+/* The driver's half of console_put_run: how many of the bytes it took.
+ * All of them when there is no driver, or this is log text and the log
+ * is not on the screen, because then there was nothing to take. */
+static size_t screen_run(const unsigned char *p, size_t n)
+{
   const screen_driver_t *d = screen_driver();
 
-  if (d != NULL)
-    d->put(d->handle, c);
-  if (output == NULL)
+  if (d == NULL || n == 0 || (in_log && (!log_to_screen || log_hidden)))
+    return n;
+  /* The log goes to the console's real destination, the screen, and
+   * never follows the calling thread's output into a sprite (h.screen,
+   * put_log_run; RiscOS-64's own, Task 7.4).  A driver without the entry
+   * is given it by put_run, as before. */
+  if (in_log && d->size >= offsetof(screen_driver_t, put_log_run) + sizeof d->put_log_run &&
+      d->put_log_run != NULL)
+    return d->put_log_run(d->handle, p, n);
+  /* The * prompt and the boot file are the console's own writers, on the
+   * supervisor thread (thread_t, console_text), and while the desktop
+   * holds the screen (the log turned off it, OS_Screen 3) their text
+   * takes the log's gate: it reaches the port and not the screen, where
+   * it would be drawn over the desktop (Task 7.1 and the batch's item B;
+   * RiscOS-64's own, as the log is).  Only the text: the VDU sequences
+   * the port is not shown (port_wants) still reach the screen, because
+   * a command that sets a graphics window or a colour, which is what the
+   * self-tests run from the prompt do, means it.  The Wimp's own drawing
+   * on that thread is written with the port turned off (OS_Screen 4) and
+   * is not filtered at all.
+   *
+   * Every thread of the kernel's own starts with console_text set
+   * (c.thread): a module's lines written with OS_Write0 from the ticker
+   * or a callback (the USB driver's "port 1 of device 2 has changed",
+   * DHCP's) were drawn over the desktop on a Pi 3B+ while they belong on
+   * the port with the log.  A program's text is a program's and still
+   * reaches the screen, as it does on 32-bit RISC OS. */
+  if (!in_log && (!log_to_screen || log_hidden) && console_writing_to_port() &&
+      thread_self() != NULL && thread_self()->console_text)
+    return screen_sequences(d, p, n);
+  return d->put_run(d->handle, p, n);
+}
+
+size_t console_put_run(const unsigned char *p, size_t n)
+{
+  size_t taken;
+
+  /* The VDU driver, if a module has registered one, sees everything the
+   * port sees: the boot log and the [*] prompt are on the screen as well
+   * (h.screen).  It is called here, with the console held, and given the
+   * whole run at once, as the original's VDU queue is fed by OS_WriteN
+   * with one call and not one for each byte (Kernel
+   * s.vdu.vdudriver:384-523).  It may not write to the console itself,
+   * and it never waits: the console's lock is the inner one (over
+   * console_lock). */
+  taken = screen_run(p, n);
+  /* The log's lines, put together for the boot screen's errors. */
+  if (in_log)
+    for (size_t i = 0; i < n; i++)
+      log_line_add(p[i]);
+  /* Whether these characters are going to the port at all is decided
+   * before the VDU sequence filter is asked, and that order matters.  The
+   * filter counts out the bytes of a control sequence so that they do
+   * not reach the log; asking it about a character that is being thrown
+   * away anyway leaves it counting out somebody else's bytes instead.
+   * The desktop writes VDU sequences that are not going to the port
+   * while the * prompt is writing words that are, and with the question
+   * asked the other way round the word "Supervisor" came out as
+   * "pervisor" and the machine looked as though it had stopped.  It is
+   * one writer's run, so it is asked once for the run. */
+  if (output == NULL || (!in_log && !console_writing_to_port()))
+    return taken;
+  /* The port is carrying a binary transfer (console_raw_begin): what was
+   * going to it is kept, in order and unfiltered, and put out when the
+   * transfer ends, so the log loses nothing and the stream is not broken. */
+  if (holding) {
+    hold_add(p, n);
+    return taken;
+  }
+  for (size_t i = 0; i < n; i++)
+    port_put(p[i]);
+  tx_pump();
+  return taken;
+}
+
+/* The driver told to finish what it has queued, if it queues; see
+ * h.screen, settle.  Interrupts enabled and the console not held. */
+static void settle(void)
+{
+  const screen_driver_t *d = screen_driver();
+
+  if (d != NULL && d->settle != NULL)
+    d->settle(d->handle);
+}
+
+/* Whether interrupts are enabled on this CPU now (DAIF.I, bit 7, clear). */
+static int interrupts_enabled(void)
+{
+  uint64_t daif;
+
+  __asm__ volatile("mrs %0, daif" : "=r"(daif));
+  return (daif & (1u << 7)) == 0;
+}
+
+int console_may_wait(void)
+{
+  return interrupts_enabled();
+}
+
+void console_write(const unsigned char *p, size_t n, int may_wait)
+{
+  /* Only a thread can be made to wait: it can be descheduled while the
+   * driver's lock is held by somebody else. */
+  int wait = may_wait && thread_self() != NULL;
+
+  /* Nor a thread whose routines must not wait (the timer thread's
+   * tickers, a legacy interrupt thread's handlers: h.thread, no_wait),
+   * which 5.30 runs at interrupt time: what one writes is queued for the
+   * driver and drawn when the queue is next drawn, never waited for. */
+  if (wait && thread_self()->no_wait)
+    wait = 0;
+
+  /* In pieces, so that one writer does not hold the console for ever.  A
+   * piece is what one locked stretch may write, and it goes to the
+   * display driver as one run, under one acquisition of the console's
+   * lock (h.screen, put_run): OS_WriteN of a VDU sequence is one call of
+   * the driver, as it is one SWI, and OS_WriteC is a run of one.  The
+   * port sees each piece whole. */
+  for (size_t at = 0; at < n; at += CONSOLE_PIECE) {
+    size_t   much = n - at < CONSOLE_PIECE ? n - at : CONSOLE_PIECE;
+    uint64_t state = console_lock();
+    size_t   taken = console_put_run(p + at, much);
+    uint64_t daif;
+
+    console_unlock(state);
+    /* The rule (over console_lock): nothing waits under the console's
+     * lock, and nothing waits with interrupts masked.  So the waiting is
+     * here, after the unlock, and only for a caller that had interrupts
+     * enabled, with them enabled for the wait.  The writing SWIs run with
+     * interrupts off (Kernel SWIs, OS_WriteC and the rest), so they are
+     * turned on for the wait whenever the caller had them on, which is
+     * the rule c.swi already follows for turning an error into the
+     * caller's language: a caller with them on holds no spinlock. */
+    if (!wait) {
+      if (taken < much)
+        __atomic_fetch_add(&console_screen_lost, much - taken, __ATOMIC_RELAXED);
+      continue;
+    }
+    __asm__ volatile("mrs %0, daif\n\tmsr daifclr, #2" : "=r"(daif) : : "memory");
+    /* The driver's queue was full: wait for it to be drawn, which leaves
+     * it empty, and offer the rest again.  Only the screen is offered it;
+     * the port had the whole piece the first time. */
+    while (taken < much) {
+      size_t more;
+
+      settle();
+      state = console_lock();
+      more = screen_run(p + at + taken, much - taken);
+      console_unlock(state);
+      /* No room even after the queue was drawn: the writer is the one
+       * holding the driver's lock (a settle does not wait for itself, and
+       * the queue only drains when it lets go), so waiting longer cannot
+       * help.  The rest is counted and left to the port. */
+      if (more == 0) {
+        __atomic_fetch_add(&console_screen_lost, much - taken, __ATOMIC_RELAXED);
+        break;
+      }
+      taken += more;
+    }
+    /* And the piece drawn before the SWI returns, as RISC OS's own VDU
+     * draws it before OS_WriteC comes back: a program that writes and
+     * then reads the screen must find what it wrote there. */
+    settle();
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  }
+}
+
+/* After a writing SWI's output has gone to the screen: the driver's
+ * written entry (h.screen), which may change the mode a VDU 22 asked for,
+ * on this thread with interrupts enabled, as console_write waits.  Only
+ * for a caller that may wait; the error is the SWI's. */
+const os_error_t *console_written(int may_wait)
+{
+  const screen_driver_t *d = screen_driver();
+  const void            *e;
+  uint64_t               daif;
+
+  if (!may_wait || thread_self() == NULL || thread_self()->no_wait || d == NULL ||
+      d->size < offsetof(screen_driver_t, written) + sizeof d->written || d->written == NULL)
+    return NULL;
+  __asm__ volatile("mrs %0, daif\n\tmsr daifclr, #2" : "=r"(daif) : : "memory");
+  e = d->written(d->handle);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  return (const os_error_t *)e;
+}
+
+/* --- The log's errors, for the boot screen ------------------------------
+ *
+ * RiscOS-64's own: 32-bit RISC OS has no boot screen (c.bootscreen).
+ * While the splash is up the log is not drawn on the screen, and only the
+ * lines that say something went wrong are shown, under the progress bar.
+ * They are picked out here, as each line of the log is put together, with
+ * the console held; the port still has every line, whatever this says.
+ *
+ * A line is an error when it carries any of the words in error_words and
+ * none of those in error_not.  The second table is there because the
+ * self-tests make errors on purpose and say so: "self-test: ok: ... error
+ * &1E6" is a check that passed, and "TestProg: ended with error &454" is
+ * a test program's own exit, which its check then reads.  A clean boot
+ * has no line this calls an error (test/boot.expected).  "milestone" on
+ * its own is not an error word: "milestone 5 reached" is good news, and a
+ * milestone missed says "not reached". */
+static const char *const error_words[] = {
+  "FAILED",                 /* a self-test's check that did not pass */
+  "not started: error",     /* a ROM module whose initialisation failed */
+  "could not",
+  "error &",                /* an error number, as the kernel writes one */
+  "not reached",            /* a milestone missed */
+  "Error number",           /* an error reported through the error handler */
+  "not found",              /* a file or directory the boot wanted */
+};
+
+static const char *const error_not[] = {
+  "self-test: ok:",         /* a check that an error comes back, passed */
+  "ended with error &",     /* a test program's exit status */
+};
+
+/* Whether line has needle anywhere in it. */
+static bool carries(const char *line, const char *needle)
+{
+  size_t want = strlen(needle);
+
+  for (; *line != '\0'; line++)
+    if (strncmp(line, needle, want) == 0)
+      return true;
+  return false;
+}
+
+bool console_line_is_error(const char *line)
+{
+  bool error = false;
+
+  for (size_t i = 0; i < sizeof error_words / sizeof error_words[0] && !error; i++)
+    error = carries(line, error_words[i]);
+  for (size_t i = 0; i < sizeof error_not / sizeof error_not[0] && error; i++)
+    error = !carries(line, error_not[i]);
+  return error;
+}
+
+/* The log line being put together, and the errors picked out of the log
+ * that the boot screen has not taken yet: a ring, the oldest lost when it
+ * is full.  All under the console's lock. */
+#define LINE_MOST   160u
+#define ERRORS_KEPT 24u
+
+static char     log_line[LINE_MOST];
+static unsigned log_length;
+static char     errors[ERRORS_KEPT][LINE_MOST];
+static unsigned errors_in, errors_out;
+
+static void log_line_add(int c)
+{
+  const char *text;
+
+  if (c == '\r')
     return;
-  output(c);
+  if (c != '\n') {
+    if (log_length < LINE_MOST - 1)
+      log_line[log_length++] = (char)c;
+    return;
+  }
+  log_line[log_length] = '\0';
+  log_length = 0;
+  if (!console_line_is_error(log_line))
+    return;
+  /* What follows "Kernel: ", without the time stamp before it. */
+  text = log_line;
+  for (const char *p = log_line; *p != '\0'; p++)
+    if (strncmp(p, "Kernel: ", 8) == 0) {
+      text = p + 8;
+      break;
+    }
+  if (errors_in - errors_out == ERRORS_KEPT)
+    errors_out++;
+  strncpy(errors[errors_in % ERRORS_KEPT], text, LINE_MOST - 1);
+  errors[errors_in % ERRORS_KEPT][LINE_MOST - 1] = '\0';
+  errors_in++;
+}
+
+bool console_take_error(char *out, size_t size)
+{
+  uint64_t state = console_lock();
+  bool     got = errors_out != errors_in;
+
+  if (got) {
+    strncpy(out, errors[errors_out % ERRORS_KEPT], size - 1);
+    out[size - 1] = '\0';
+    errors_out++;
+  }
+  console_unlock(state);
+  return got;
+}
+
+/* --- The port's transmit ring ------------------------------------------
+ *
+ * Until 05/11/2026 every byte for the port was written by HAL_DebugTX,
+ * which waits for room in the UART's 16-byte FIFO: at 115200 baud that is
+ * 87 us a byte, and the log writes its lines with the console held, so
+ * interrupts masked, for 8 ms a line.  Now, once the UART's interrupt is
+ * the console's (console_input_start), a byte goes into this ring, as
+ * much as the FIFO has room for goes out at once, and the transmit
+ * interrupt (the FIFO down to its trigger level) sends the rest.  Nobody
+ * waits: a byte that finds the ring full is counted as lost.  The ring's
+ * head and its counts are under the console's lock; a byte is taken off
+ * the tail by a compare and swap (tx_take), so that the ring can also be
+ * emptied without the lock by whoever finds the machine stuck, whether
+ * or not the CPU that holds the console's lock is: the spinlock report
+ * and the timer report (console_drain), and CPU 0's tick when the ring
+ * has not moved for a tick (console_tick).  Each byte is taken once, so
+ * none is lost or sent twice.  Half a megabyte is the whole boot log
+ * twice over. */
+#define TX_SIZE     (512u * 1024u)
+#define UART_IRQ_TX (1 << 1)                /* HAL_UARTInterruptEnable */
+#define LS_TX_FULL  (1 << 8)                /* HAL_UARTLineStatus (HAL_BCM2837 c.serial) */
+
+static int           port;                /* below, with the input */
+static unsigned char tx_ring[TX_SIZE];
+static uint64_t      tx_head, tx_tail, tx_lost;
+static int           tx_async, tx_irq;
+static uint64_t      tx_tail_seen;        /* at CPU 0's last tick (console_tick), */
+static bool          tx_waiting;          /* with bytes in the ring */
+
+static void port_out(int c)
+{
+  if (!tx_async) {
+    output(c);
+    return;
+  }
+  if (tx_head - __atomic_load_n(&tx_tail, __ATOMIC_ACQUIRE) >= TX_SIZE) {
+    tx_lost++;
+    return;
+  }
+  tx_ring[tx_head % TX_SIZE] = (unsigned char)c;
+  __atomic_store_n(&tx_head, tx_head + 1, __ATOMIC_RELEASE);
+}
+
+/* The oldest byte in the ring, taken off it, with or without the
+ * console's lock: false if it is empty.  The byte is read before the
+ * tail moves past it, and its slot is written again only after. */
+static bool tx_take(unsigned char *b)
+{
+  uint64_t t = __atomic_load_n(&tx_tail, __ATOMIC_ACQUIRE);
+
+  while (t != __atomic_load_n(&tx_head, __ATOMIC_ACQUIRE)) {
+    unsigned char c = tx_ring[t % TX_SIZE];
+
+    if (__atomic_compare_exchange_n(&tx_tail, &t, t + 1, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+      *b = c;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool tx_empty(void)
+{
+  return __atomic_load_n(&tx_tail, __ATOMIC_ACQUIRE) ==
+         __atomic_load_n(&tx_head, __ATOMIC_ACQUIRE);
+}
+
+/* As much of the ring into the FIFO as it has room for, and the transmit
+ * interrupt on while anything is left.  The console held. */
+static void tx_pump(void)
+{
+  unsigned char b;
+
+  if (!tx_async)
+    return;
+  while (!(hal_uart_line_status(port) & LS_TX_FULL) && tx_take(&b))
+    hal_uart_transmit_byte(port, b);
+  if (!tx_empty() && !tx_irq) {
+    tx_irq = 1;
+    hal_uart_interrupt_enable(port, UART_IRQ_TX, ~UART_IRQ_TX);
+  } else if (tx_empty() && tx_irq) {
+    tx_irq = 0;
+    hal_uart_interrupt_enable(port, 0, ~UART_IRQ_TX);
+  }
+}
+
+void console_sync(void)
+{
+  uint64_t      state = console_lock();
+  unsigned char b;
+
+  if (tx_async) {
+    tx_async = 0;
+    if (tx_irq) {
+      tx_irq = 0;
+      hal_uart_interrupt_enable(port, 0, ~UART_IRQ_TX);
+    }
+    while (tx_take(&b))
+      output(b);
+  }
+  console_unlock(state);
+}
+
+/* Without the console's lock, which a stuck CPU may hold: everything in
+ * the ring out through HAL_DebugTX, waiting for the line.  The ring stays
+ * in use. */
+void console_drain(void)
+{
+  unsigned char b;
+
+  while (tx_take(&b))
+    hal_debug_tx(b);
+}
+
+/* CPU 0's tick, without the lock: a ring that has had bytes in it and
+ * not moved since the last tick has nobody emptying it (the transmit
+ * interrupt not taken: its CPU stuck, or masked), so what the transmit
+ * FIFO has room for goes out through HAL_DebugTX, which then never
+ * waits.  A hang loses at most a tick of the log. */
+void console_tick(void)
+{
+  uint64_t      t = __atomic_load_n(&tx_tail, __ATOMIC_ACQUIRE);
+  unsigned char b;
+
+  if (!__atomic_load_n(&tx_async, __ATOMIC_ACQUIRE) || tx_empty()) {
+    tx_waiting = false;
+    return;
+  }
+  if (!tx_waiting || t != tx_tail_seen) {
+    tx_waiting = true;
+    tx_tail_seen = t;
+    return;
+  }
+  while (!(hal_uart_line_status(port) & LS_TX_FULL) && tx_take(&b))
+    hal_debug_tx(b);
+  tx_tail_seen = __atomic_load_n(&tx_tail, __ATOMIC_ACQUIRE);
+}
+
+void console_tx_counts(uint64_t *sent, uint64_t *lost)
+{
+  uint64_t state = console_lock();
+
+  *sent = __atomic_load_n(&tx_tail, __ATOMIC_ACQUIRE);
+  *lost = tx_lost;
+  console_unlock(state);
+}
+
+static void port_put(int c)
+{
+  if (!port_wants(c))
+    return;
+  port_out(c);
   if (c == '\n' || c == '\r')
     column = 0;
   else
@@ -91,6 +813,54 @@ void console_start_line(void)
 
 static int port = -1;
 
+/* Raw input, for a binary transfer over the port (OS_Terminal 10 to 15,
+ * c.terminal; the RemoteDebug module's ZMODEM): while raw_active, what
+ * the UART receives goes into raw_ring as it is, and not
+ * to the keyboard buffer, so no byte is an escape, an interrupt character
+ * or a line edit.  The ring is filled by uart_irq and emptied by
+ * console_raw_read, under raw_lock; a full ring pauses the UART's receive
+ * interrupt (raw_stalled), as a full keyboard buffer does, and the reader
+ * resumes it when it has taken a byte. */
+#define RAW_SIZE 16384u
+static spinlock_t     raw_lock = SPINLOCK_INIT;
+static unsigned char  raw_ring[RAW_SIZE];
+static size_t         raw_head, raw_tail;   /* in at head, out at tail */
+static volatile int   raw_active;
+static int            raw_stalled;
+static thread_t      *raw_waiter;          /* asleep in console_raw_read */
+
+/* From uart_irq: move what the UART holds into the ring; false if the
+ * ring filled and the receive interrupt was paused. */
+static bool raw_take(void)
+{
+  uint64_t  state = spinlock_acquire(&raw_lock);
+  bool      room = true;
+  int       status;
+  thread_t *wake;
+
+  for (;;) {
+    if ((raw_head + 1) % RAW_SIZE == raw_tail) {
+      raw_stalled = 1;
+      hal_uart_interrupt_enable(port, 0, ~UART_IRQ_RX);
+      room = false;
+      break;
+    }
+    int c = hal_uart_receive_byte(port, &status);
+    if (!(status & 1))
+      break;
+    raw_ring[raw_head] = (unsigned char)c;
+    raw_head = (raw_head + 1) % RAW_SIZE;
+  }
+  wake = raw_waiter;
+  raw_waiter = NULL;
+  if (wake != NULL && raw_head != raw_tail)
+    (void)sched_wake_sleeper(wake);       /* false: its time came first; it will look */
+  else
+    raw_waiter = wake;
+  spinlock_release(&raw_lock, state);
+  return room;
+}
+
 /* Received data or its timeout: move what the UART holds into the input
  * buffer, and stop at a full buffer, leaving the rest in the UART until
  * there is room (h.input, input_room). */
@@ -101,7 +871,10 @@ static int uart_irq(int device, void *arg)
   (void)arg;
 
   while ((id = hal_uart_interrupt_id(port)) != -1) {
-    if (id == 2 || id == 6) {
+    if ((id == 2 || id == 6) && raw_active) {
+      if (!raw_take())
+        return 0;                         /* stalled: the rest waits in the UART */
+    } else if (id == 2 || id == 6) {
       for (;;) {
         if (!input_room())
           return 0;                       /* paused: the rest waits in the UART */
@@ -112,6 +885,11 @@ static int uart_irq(int device, void *arg)
       }
     } else if (id == 3) {
       (void)hal_uart_line_status(port);
+    } else if (id == 1) {
+      uint64_t state = console_lock();   /* the FIFO down to its trigger level */
+
+      tx_pump();
+      console_unlock(state);
     } else {
       break;                              /* transmit or modem: not asked for */
     }
@@ -130,6 +908,12 @@ void console_input_start(void)
   device = hal_uart_device(port);
   irq_claim(device, uart_irq, NULL);
   hal_uart_interrupt_enable(port, UART_IRQ_RX, ~UART_IRQ_RX);
+  {
+    uint64_t state = console_lock();
+
+    tx_async = 1;                         /* the port through the ring from here */
+    console_unlock(state);
+  }
   klog("console: input from the HAL's UART %d (HAL_UARTDefault), device %d, into the "
        "keyboard buffer", port, device);
 }
@@ -144,4 +928,175 @@ void console_input_resume(void)
 {
   if (port >= 0)
     hal_uart_interrupt_enable(port, UART_IRQ_RX, ~UART_IRQ_RX);
+}
+
+/* --- Raw transfers --------------------------------------------------------
+ *
+ * RiscOS-64's own, for *Receive's ZMODEM, which was c.serialload's and is
+ * now the RemoteDebug module's, reaching here through OS_Terminal 10 to 15
+ * (c.terminal).  The port stays the console's: one owner reads the UART
+ * (uart_irq) and one writes it (output), and a transfer borrows both
+ * through here. */
+
+bool console_raw_begin(void)
+{
+  uint64_t state;
+
+  if (port < 0 || output == NULL)
+    return false;
+  /* The port's output first: from here on, the log and anything a program
+   * writes are held (hold_add), and only console_raw_write reaches it. */
+  state = console_lock();
+  holding = 1;
+  hold_used = hold_sent = hold_lost = hold_total = 0;
+  console_unlock(state);
+  /* What is in the transmit ring goes out before the transfer's own
+   * bytes, which are written directly (console_raw_write): up to the ring
+   * at the line's rate, and then at once if the interrupt never came. */
+  for (unsigned tries = 0; tries < 5000; tries++) {
+    bool empty;
+
+    state = console_lock();
+    empty = tx_empty();
+    console_unlock(state);
+    if (empty)
+      break;
+    sched_sleep(clock_monotonic_ns() + 1000000u);
+  }
+  state = console_lock();
+  {
+    unsigned char b;
+
+    while (tx_take(&b))
+      output(b);
+  }
+  console_unlock(state);
+  state = spinlock_acquire(&raw_lock);
+  raw_head = raw_tail = 0;
+  raw_stalled = 0;
+  raw_waiter = NULL;
+  raw_active = 1;
+  spinlock_release(&raw_lock, state);
+  /* Whatever was typed ahead is not the transfer's; and the keyboard
+   * buffer may have paused the UART when it filled. */
+  input_flush();
+  console_input_resume();
+  return true;
+}
+
+void console_raw_end(size_t *held, size_t *lost)
+{
+  uint64_t state = spinlock_acquire(&raw_lock);
+
+  raw_active = 0;
+  raw_waiter = NULL;
+  spinlock_release(&raw_lock, state);
+  input_flush();
+  console_input_resume();
+  /* The held output out, a piece at a time so nobody holds the console
+   * for long; what is written meanwhile joins the end of the hold, so the
+   * order is kept, and the hold ends only when it is empty. */
+  for (;;) {
+    state = console_lock();
+    size_t end = hold_sent + CONSOLE_PIECE < hold_used ? hold_sent + CONSOLE_PIECE : hold_used;
+    while (hold_sent < end)
+      port_put(hold[hold_sent++]);
+    tx_pump();
+    if (hold_sent >= hold_used) {
+      holding = 0;
+      if (held != NULL) *held = hold_total;
+      if (lost != NULL) *lost = hold_lost;
+      hold_used = hold_sent = 0;
+      console_unlock(state);
+      return;
+    }
+    console_unlock(state);
+  }
+}
+
+void console_raw_purge(void)
+{
+  uint64_t state = spinlock_acquire(&raw_lock);
+
+  raw_tail = raw_head;
+  if (raw_stalled) {
+    raw_stalled = 0;
+    hal_uart_interrupt_enable(port, UART_IRQ_RX, ~UART_IRQ_RX);
+  }
+  spinlock_release(&raw_lock, state);
+}
+
+int console_raw_read(unsigned timeout_cs)
+{
+  uint64_t deadline = clock_monotonic_ns() + (uint64_t)timeout_cs * 10000000u;
+
+  for (;;) {
+    uint64_t daif, state, now, wake_at;
+    int      c;
+
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&raw_lock);
+    /* No longer asleep here, on every way out: a waiter left behind would
+     * have raw_take wake this thread from some later, unrelated sleep. */
+    raw_waiter = NULL;
+    if (input_escape()) {                 /* from a keyboard: never the port's bytes */
+      spinlock_release(&raw_lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      return CONSOLE_RAW_ESCAPE;
+    }
+    if (raw_head != raw_tail) {
+      c = raw_ring[raw_tail];
+      raw_tail = (raw_tail + 1) % RAW_SIZE;
+      if (raw_stalled) {
+        raw_stalled = 0;
+        hal_uart_interrupt_enable(port, UART_IRQ_RX, ~UART_IRQ_RX);
+      }
+      spinlock_release(&raw_lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      return c;
+    }
+    now = clock_monotonic_ns();
+    if (now >= deadline || thread_self() == NULL) {
+      spinlock_release(&raw_lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      if (now >= deadline)
+        return CONSOLE_RAW_TIMEOUT;
+      continue;                           /* no thread to put to sleep: poll */
+    }
+    /* Asleep until a byte arrives (raw_take wakes it) or the time is up,
+     * and at most a tenth of a second, to look at the escape condition. */
+    wake_at = now + 100000000u < deadline ? now + 100000000u : deadline;
+    raw_waiter = thread_self();
+    sched_sleep_prepare(wake_at);
+    spinlock_release(&raw_lock, state);
+    sched_block();
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  }
+}
+
+void console_raw_write(const unsigned char *p, size_t n)
+{
+  for (size_t at = 0; at < n; at += CONSOLE_PIECE) {
+    size_t   much = n - at < CONSOLE_PIECE ? n - at : CONSOLE_PIECE;
+    uint64_t state = console_lock();
+
+    for (size_t i = 0; i < much; i++)
+      output(p[at + i]);
+    console_unlock(state);
+  }
+}
+
+unsigned console_raw_rate(unsigned baud)
+{
+  uint64_t state;
+  int      old;
+
+  if (port < 0 || !hal_has(EntryNo_HAL_UARTRate))
+    return 0;
+  /* Held, so nothing is written to the port while its rate changes; the
+   * HAL lets what is in the transmit FIFO go first. */
+  state = console_lock();
+  old = hal_uart_rate(port, baud != 0 ? (int)(baud * 16u) : -1);
+  console_unlock(state);
+  return old > 0 ? ((unsigned)old + 8u) / 16u : 0;
 }

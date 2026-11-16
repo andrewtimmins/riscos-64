@@ -1,0 +1,502 @@
+/*
+ * Copyright 1996 Acorn Computers Ltd
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* WaveSynth: the wavetable voice, RISC OS 5.30's module (HWSupport.Sound.
+ * Voices.WaveSynth s.WaveSynth, "s.WaveSynth" below) in C.  With no file
+ * named as it starts it is "WaveSynth-Beep", the system beep, from the
+ * wavetable in s.WaveSynth; a file named after *RMLoad, a "!WT:"
+ * wavetable of whole 256-byte blocks, gives another (5.30's !BrassOrgn).
+ *
+ * The fill is s.WaveSynth's routine, register for register: R2 the pitch
+ * accumulator (increment in 15:0, phase on top, whose top byte indexes
+ * the 256-byte wave), R3 the scale from the 48 us the envelope durations
+ * are written for to the real sample period, R4 the duration in buffer
+ * fills, R5 the wave in use, R6 the envelope segment's count, R7 the
+ * envelope amplitude, R8 the segment descriptor, kept in the channel's
+ * SCCB between fills as 5.30 keeps them (UserParam1 holds the wave's
+ * offset in the wavetable here, where 5.30 kept its address). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "WaveSynthHdr.h"
+#include "soundsys.h"
+
+const void *Resources(void);
+
+#define MESSAGES_FILE "Resources:$.Resources.WaveSynth.Messages"
+
+/* The wavetable's header (s.WaveSynth WaveTable0). */
+#define WaveLen   16
+#define WaveStart 20
+#define WaveEnd   52
+
+/* PitchStartMap: an index into WaveStart for the pitch increment. */
+static const uint8_t pitch_start_map[256] = {
+#include "pitchstart.h"
+};
+
+/* WaveTable0: "Beep" (s.WaveSynth:772 to 836). */
+static const uint8_t beep_table[512] = {
+  '!', 'W', 'T', ':', 'B', 'e', 'e', 'p', 0, 0, 0, 0, 0, 0, 0, 0,
+  0x00, 0x02, 0x00, 0x00,                 /* WaveLen: total length (512) */
+  8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0,   /* WaveStart: all pitches */
+  8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0,   /*   start with descriptor 8 */
+  11, 0, 0, 0,                            /* WaveEnd: release ramp descriptor */
+  0, 0, 0, 0, 0, 0, 0, 0,                 /* padding, to 64 */
+  /* offset 64 (index 8): descriptor 8 (ATTACK) */
+  0x7F, 0x02, 0x00, 0x00, 0x01, 0x00, 0x09, 0x00,  /* &7F + 1<<9; &00090001 */
+  /* descriptor 9 (DECAY) */
+  0xF0, 0x3E, 0x00, 0x00, 0x01, 0x00, 0x0A, 0x00,  /* &F0 + 31<<9; &000A0001 */
+  /* descriptor 10 (SUSTAIN) */
+  0x80, 0xE8, 0x03, 0x00, 0x01, 0x00, 0x0C, 0x00,  /* &80 + 500<<9; &000C0001 */
+  /* descriptor 11 (release) */
+  0x80, 0x02, 0x00, 0x00, 0x01, 0x00, 0x0C, 0x00,  /* &80 + 1<<9; &000C0001 */
+  /* descriptor 12 (Dead) */
+  0, 0, 0, 0, 0, 0, 0, 0,
+  [256] =
+#include "beepwave.h"
+};
+_Static_assert(sizeof beep_table == 512, "WaveTable0 is two 256-byte blocks");
+
+static uint8_t      *wavetable;           /* the one in use: Beep, or a file's */
+static char          title[32];           /* "WaveSynth-" and the wavetable's name */
+static sound_voice_t voice;
+static uint64_t      messages[4];
+static bool          messages_open;
+
+static inline uint32_t word(const uint8_t *table, uint32_t offset)
+{
+  uint32_t w;
+  memcpy(&w, table + offset, 4);
+  return w;
+}
+
+/* FixDuration: the segment's count scaled by R3, its low 9 bits kept. */
+static inline uint32_t fix_duration(uint32_t r6, uint32_t r3)
+{
+  uint32_t r0 = (r6 >> 9) * r3;
+  return ((r0 >> 16) << 9) | (r6 & 0x1FFu);
+}
+
+/* The note's amplitude, volume scaled, as 0 (loudest) to 127. */
+static inline uint32_t note_attenuation(const sound_voice_call_t *c, uint32_t amp)
+{
+  return 127 - ((uint32_t)c->amp_table[(amp & 0x7F) * 2] >> 1);
+}
+
+enum { ENTRY_FILL, ENTRY_UPDATE, ENTRY_GATE_ON, ENTRY_GATE_OFF };
+
+static unsigned wave_fill(const sound_voice_call_t *c, int entry)
+{
+  sound_sccb_t  *s = c->sccb;
+  const uint8_t *wt = wavetable;          /* R9 once the SCCB is pushed */
+  uint8_t       *out = c->base;           /* R12 */
+  const uint8_t *end = c->end;            /* R10 */
+  uint32_t       inc = c->interleave;     /* R11 */
+  uint32_t       r0, r1, r2, r3, r4, r5 = 0, r6 = 0, r7 = 0, r8 = 0;
+  int            resume = 0;              /* where Advance returns to: Fill0 to Fill3 */
+  unsigned       pos = 0;                 /* the sample of four next */
+
+  if (entry == ENTRY_UPDATE) {            /* UpdateFillOne */
+    entry = (s->flags & SoundChannelActive) ? ENTRY_FILL : ENTRY_GATE_OFF;
+  }
+  if (entry == ENTRY_GATE_ON) {           /* GateOnOne: the scale from 48 us */
+    s->timbre = (48u << 16) / c->period;
+    goto gate_on;
+  }
+  if (entry == ENTRY_GATE_OFF)
+    goto gate_off;
+  goto fill;
+
+gate_on:
+  r1 = note_attenuation(c, s->amp_gate);
+  r2 = s->pitch;
+  r3 = s->timbre;
+  r4 = s->duration;
+  r0 = r2 << 18;                          /* MOVS: C is bit 14 */
+  if (r2 & (1u << 14))
+    r0 |= 0xFF000000u;                    /* if sample rate/2 then force to top */
+  r8 = word(wt, 4 * pitch_start_map[r0 >> 24]) << 3;   /* descriptor, as a byte offset */
+  r6 = word(wt, r8);
+  r7 = word(wt, r8 + 4);
+  if (r7 == 0)                            /* should never have null start ramp! */
+    goto finished;
+  r6 = fix_duration(r6, r3);
+  r5 = (r7 & 0xFFFFu) << 8;               /* 256-byte segment index */
+  r7 = 0;
+  if ((r6 & 0xFF) == 0xFF)
+    r7 |= 0x7F;                           /* except if full on! */
+  if ((int32_t)r4 <= 0) {
+    r7 = 0;
+    goto gate_off_ramp;
+  }
+  goto fill_buffer;
+
+gate_off:
+  r1 = s->amp_gate;
+  if (!(s->flags & SoundChannelActive))
+    r1 = 0;
+  s->duration = 0;
+  r1 = note_attenuation(c, r1);
+  r2 = s->pitch;
+  r3 = s->timbre;
+  r4 = s->duration;
+  r5 = s->param[0];
+  r6 = s->param[1];
+  r7 = s->param[2];
+  if ((int32_t)r4 <= 0)
+    r7 = 0;
+
+gate_off_ramp:
+  r8 = word(wt, WaveEnd) << 3;            /* point to segment descriptor */
+  r5 = r7 & 0x7F;                         /* preserve amp */
+  r6 = word(wt, r8);
+  r7 = word(wt, r8 + 4);
+  if (r7 == 0)
+    goto finished;
+  r6 = fix_duration(r6, r3);
+  r0 = r7 << 16;
+  r7 = r5;                                /* current amp */
+  r5 = r0 >> 8;                           /* set wavetable base */
+  goto fill_buffer;
+
+fill:
+  r1 = note_attenuation(c, s->amp_gate);
+  r2 = s->pitch;
+  r3 = s->timbre;
+  r4 = s->duration;
+  r5 = s->param[0];
+  r6 = s->param[1];
+  r7 = s->param[2];
+  r8 = s->param[3];
+  if (r4 == 0)
+    goto gate_off_ramp;
+
+fill_buffer:
+  r0 = 127 - (r7 & 0x7F);
+  r1 = (r1 & 0x00FFFFFFu) | (r1 << 24);
+  r1 += r0 << 24;                         /* low half is volume scaled note amp */
+
+fill0:
+  if ((r6 & 0x100) == 0) {                /* the sample (x4) count */
+    r6 -= 0x200;
+    if ((int32_t)r6 < 0)
+      goto fill_time0;
+  }
+fill0a:
+  if (out >= end)                         /* check for end of buffer */
+    goto fill_done;
+  pos = 0;
+emit:
+  /* the four samples (Fill0A to Fill3): only Fill0A looks at the end */
+  while (pos < 4) {
+    int32_t  v = (int32_t)wt[r5 + (r2 >> 24)] - (int32_t)(r1 >> 23);   /* amplitude modulate */
+    uint32_t before = r2;
+
+    *out = (uint8_t)(v < 0 ? 0 : v);
+    out += inc;
+    r2 += r2 << 16;
+    pos++;
+    if (r2 < before) {                    /* BCS FixN: a wave crossing */
+      if (r6 & 0x100)
+        r6 -= 0x200;                      /* check for wave cycle count */
+      if ((int32_t)r6 < 0) {              /* underflow on time or wavecycles? */
+        resume = pos & 3;
+        goto advance;
+      }
+    }
+  }
+  goto fill0;
+
+fill_time0:
+  r0 = r6 & 0xFF;
+  if (r0 == 0 || r0 == 0xFF)
+    goto fill0a;                          /* wait for wave crossing */
+  if (r0 & 0x80) {
+    r0 &= 0x7F;                           /* mask out direction */
+    r7 -= 1;
+    if ((int32_t)r7 < (int32_t)r0) {
+      r7 = r0;                            /* fix underflow */
+      goto fill0a;
+    }
+  } else {
+    r7 += 1;
+    if ((int32_t)r7 > (int32_t)r0) {
+      r7 = r0;
+      goto fill0a;
+    }
+  }
+  r6 = fix_duration(word(wt, r8), r3);    /* FillTimeRampAmp */
+  r0 = 127 - (r7 & 0x7F);
+  r1 = (r1 & 0x00FFFFFFu) | (r1 << 24);
+  r1 += r0 << 24;
+  goto fill0a;
+
+advance:
+  r0 = r6 & 0xFF;
+  if (r0 == 0 || r0 == 0xFF)
+    goto next_seg;
+  if (r0 & 0x80) {                        /* RampDown */
+    r0 &= 0x7F;
+    r7 -= 1;
+    if ((int32_t)r7 < (int32_t)r0)
+      goto next_seg;
+  } else {                                /* RampUp */
+    r7 += 1;
+    if ((int32_t)r7 > (int32_t)r0)
+      goto next_seg;
+  }
+  r6 = fix_duration(word(wt, r8), r3);    /* RampAmp */
+  goto amp_scale;
+
+next_seg:
+  r5 = r6 & 0x7F;                         /* save amp (GOAL) */
+  r8 = (word(wt, r8 + 4) >> 16) << 3;     /* extract next descriptor */
+  r6 = word(wt, r8);
+  r7 = word(wt, r8 + 4);
+  if (r7 == 0)
+    goto finished;                        /* if end then scrap return */
+  r6 = fix_duration(r6, r3);
+  r0 = r7 << 16;
+  r7 = r5;                                /* restore amp */
+  r5 = r0 >> 8;                           /* make wavetable base */
+  if ((r6 & 0xFF) == 0xFF)
+    r7 |= 0x7F;                           /* except if full on! */
+
+amp_scale:
+  r0 = 127 - (r7 & 0x7F);
+  r1 = (r1 & 0x00FFFFFFu) | (r1 << 24);
+  r1 += r0 << 24;                         /* low half is volume scaled note amp */
+  if (resume == 0)                        /* Pull pc: back to FillN */
+    goto fill0;
+  pos = (unsigned)resume;
+  goto emit;
+
+fill_done:
+  r4 -= 1;                                /* dec. duration */
+  if (r4 == 0)
+    goto gate_off_ramp;
+  s->pitch = r2;
+  s->timbre = r3;
+  s->duration = r4;
+  s->param[0] = r5;
+  s->param[1] = r6;
+  s->param[2] = r7;
+  s->param[3] = r8;
+  return SoundChannelActive;
+
+finished:
+  s->pitch = 0;                           /* clear phase! */
+  s->timbre = r3;
+  s->duration = r4;
+  s->param[0] = r5;
+  s->param[1] = r6;
+  s->param[2] = r7;
+  s->param[3] = r8;
+  while (out < end) {                     /* clear remainder of buffer */
+    *out = 0;
+    out += inc;
+  }
+  return SoundChannelFlush2;
+}
+
+static unsigned voice_fill(sound_voice_t *v, sound_voice_call_t *c)
+{
+  (void)v;
+  return wave_fill(c, ENTRY_FILL);
+}
+
+static unsigned voice_update(sound_voice_t *v, sound_voice_call_t *c)
+{
+  (void)v;
+  return wave_fill(c, ENTRY_UPDATE);
+}
+
+static unsigned voice_gate_on(sound_voice_t *v, sound_voice_call_t *c)
+{
+  (void)v;
+  return wave_fill(c, ENTRY_GATE_ON);
+}
+
+static unsigned voice_gate_off(sound_voice_t *v, sound_voice_call_t *c)
+{
+  (void)v;
+  return wave_fill(c, ENTRY_GATE_OFF);
+}
+
+/* Instantiate and Free do nothing (s.WaveSynth: "Pull pc"). */
+static unsigned voice_instantiate(sound_voice_t *v, unsigned channel)
+{
+  (void)v;
+  return channel;
+}
+
+static void voice_free(sound_voice_t *v, unsigned channel)
+{
+  (void)v;
+  (void)channel;
+}
+
+/* --- the module ------------------------------------------------------------------ */
+
+/* The wavetable a file holds, or NULL: a whole number of 256-byte blocks
+ * beginning "!WT:" (s.WaveSynth Initialise_Module). */
+static uint8_t *load_wavetable(const char *name)
+{
+  long     type = 0, length = 0;
+  uint8_t *table;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, name, &type, &length) != NULL ||
+      type != 1 || (length & 0xFF) != 0 || length == 0)
+    return NULL;
+  table = malloc((size_t)length);
+  if (table == NULL)
+    return NULL;
+  if (_swix(OS_File, _INR(0, 3), 16L, name, table, 0L) != NULL ||
+      memcmp(table, "!WT:", 4) != 0) {
+    free(table);
+    return NULL;
+  }
+  return table;
+}
+
+static const char *local_title(void)
+{
+  uint64_t found = 0;
+
+  if (messages_open &&
+      _swix(MessageTrans_Lookup, _INR(0, 7) | _OUT(2), messages, title, 0L, 0L, 0L, 0L, 0L, 0L,
+            &found) == NULL)
+    return (const char *)(uintptr_t)found;
+  return NULL;
+}
+
+_kernel_oserror *wavesynth_init(const char *tail, int podule, void *pw)
+{
+  char             file[256], local[128];
+  const char      *name = "Beep", *localname = NULL;
+  size_t           n = 0;
+  long             slot = 0;
+  _kernel_oserror *e;
+
+  (void)podule;
+  (void)pw;
+  resourcefiles_register(Resources());
+  messages_open = _swix(MessageTrans_OpenFile, _INR(0, 2), messages, MESSAGES_FILE, 0L) == NULL;
+  wavetable = (uint8_t *)beep_table;
+
+  /* the environment string: a file, then a local name to the end */
+  while (*tail == ' ')
+    tail++;
+  while ((unsigned char)tail[n] > ' ' && n < sizeof file - 1) {
+    file[n] = tail[n];
+    n++;
+  }
+  file[n] = 0;
+  if (n != 0) {
+    const char *rest = tail + n;
+    uint8_t    *table = load_wavetable(file);
+
+    if (*rest == ' ') {
+      size_t k = 0;
+      while (*rest == ' ')
+        rest++;
+      while ((unsigned char)rest[k] >= ' ' && k < sizeof local - 1) {
+        local[k] = rest[k];
+        k++;
+      }
+      local[k] = 0;
+      localname = local;
+    }
+    if (table != NULL) {
+      wavetable = table;
+      name = (const char *)table + 4;
+    } else if (messages_open) {
+      /* "Failed to load wavetable file '%0', using default Beep Wavetable" */
+      char     text[256];
+      uint64_t used = 0;
+      if (_swix(MessageTrans_GSLookup, _INR(0, 7) | _OUT(3), messages, "LoadErr", text,
+                (long)sizeof text, file, 0L, 0L, 0L, &used) == NULL)
+        (void)_swix(OS_WriteN, _INR(0, 1), text, (long)used);
+      localname = NULL;
+    }
+  }
+  snprintf(title, sizeof title, "WaveSynth-%.11s", name);
+  if (localname == NULL)
+    localname = local_title();
+  if (localname == NULL && wavetable == beep_table && messages_open)
+    return _swix(MessageTrans_Lookup, _INR(0, 1), messages, title);   /* we are Beep: must have it */
+
+  memset(&voice, 0, sizeof voice);
+  voice.magic = SOUND_VOICE_MAGIC;
+  voice.title = title;
+  voice.fill = voice_fill;
+  voice.update = voice_update;
+  voice.gate_on = voice_gate_on;
+  voice.gate_off = voice_gate_off;
+  voice.instantiate = voice_instantiate;
+  voice.free = voice_free;
+  /* install with local voice name, in the first free slot */
+  if ((e = _swix(Sound_InstallVoice, _INR(0, 3) | _OUT(1), 1L, 0L, &voice, localname, &slot)) !=
+      NULL)
+    return e;
+  if (slot != 0)
+    voice.index = (uint32_t)slot;
+  return NULL;
+}
+
+_kernel_oserror *wavesynth_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (voice.index != 0)
+    (void)_swix(Sound_RemoveVoice, _IN(1), (long)voice.index);
+  voice.index = 0;
+  if (wavetable != beep_table)
+    free(wavetable);
+  wavetable = (uint8_t *)beep_table;
+  if (messages_open) {
+    messages_open = false;
+    (void)_swix(MessageTrans_CloseFile, _IN(0), messages);
+  }
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+/* Service_ResourceFSStarted: the local name again (change_names). */
+void wavesynth_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service_number, r, Resources());
+  if (service_number == Service_ResourceFSStarting && !messages_open)
+    messages_open = _swix(MessageTrans_OpenFile, _INR(0, 2), messages, MESSAGES_FILE, 0L) == NULL;
+  if (service_number == Service_ResourceFSStarted && voice.index != 0) {
+    const char *local = local_title();
+    if (local != NULL)
+      (void)_swix(Sound_InstallVoice, _INR(0, 3), 3L, (long)voice.index, 0L, local);
+  }
+}

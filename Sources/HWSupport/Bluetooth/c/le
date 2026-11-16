@@ -1,0 +1,795 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Low Energy links (h.le), as hci_sync.c, hci_event.c and l2cap_core.c
+ * run them for a central:
+ *
+ *   - setup: LE Read Buffer Size (7.8.2: the LE ACL length and packets;
+ *     0 means the BR/EDR buffers are shared), LE Read Local Supported
+ *     Features (7.8.3), LE Set Event Mask (7.8.1: connection complete,
+ *     advertising report, connection update, remote features, LTK
+ *     request, remote connection parameter request, P-256 public key and
+ *     DHKey complete, as hci_le_set_event_mask_sync sets them);
+ *   - discovery: an active scan (LE Set Scan Parameters 7.8.10: type 1,
+ *     interval and window DISCOV_LE_SCAN_INT/WIN &12, own address public,
+ *     filter 0; LE Set Scan Enable 7.8.11 with duplicate filtering), the
+ *     reports (7.7.65.2) parsed for the name (AD &08, &09), appearance
+ *     (&19) and the 16-bit service UUIDs (&02, &03: HID is &1812);
+ *   - the background: a passive scan (interval &60, window &30, the
+ *     defaults le_scan_interval and le_scan_window) while a bonded device
+ *     is waited for; a report from it, or from a resolvable private
+ *     address its IRK resolves (smp_ah, Vol 6 Part B 1.3.2.2), is answered
+ *     with a connection, as hci_update_passive_scan and
+ *     hci_connect_le_scan do for HCI_AUTO_CONN_ALWAYS;
+ *   - connecting: the scan off, then LE Create Connection (7.8.12) with
+ *     hci_le_create_conn_sync's parameters: scan &60/&60, no filter,
+ *     the peer's address and type, own address public, interval
+ *     &18 to &28, latency 0, supervision timeout &2A, CE 0 to 0; given
+ *     up after HCI_LE_CONN_TIMEOUT 20 s with LE Create Connection Cancel
+ *     (7.8.13); up on LE Connection Complete (7.7.65.1);
+ *   - the link: L2CAP frames on the fixed channels (Vol 3 Part A 2.1:
+ *     ATT 4, LE signalling 5, SMP 6), fragmented to the LE ACL length and
+ *     put together again by the length in the basic header; a Connection
+ *     Parameter Update Request (Part A 4.20) checked as
+ *     hci_check_conn_params and answered, then LE Connection Update
+ *     (7.8.18), as l2cap_conn_param_update_req; a Remote Connection
+ *     Parameter Request event answered the same way (7.8.31, 7.8.32);
+ *   - encryption: LE Enable Encryption (7.8.24) with a key, the result
+ *     an Encryption Change event (7.7.8) as on BR/EDR. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bcm.h"
+#include "bt.h"
+#include "crypto.h"
+#include "gatt.h"
+#include "hci.h"
+#include "hog.h"
+#include "le.h"
+#include "smp.h"
+#include "string.h"
+
+#define OP_LE_SET_EVENT_MASK     0x2001u
+#define OP_LE_READ_BUFFER_SIZE   0x2002u
+#define OP_LE_READ_LOCAL_FEATURES 0x2003u
+#define OP_LE_SET_SCAN_PARAM     0x200Bu
+#define OP_LE_SET_SCAN_ENABLE    0x200Cu
+#define OP_LE_CREATE_CONN        0x200Du
+#define OP_LE_CREATE_CONN_CANCEL 0x200Eu
+#define OP_LE_CONN_UPDATE        0x2013u
+#define OP_LE_START_ENC          0x2019u
+#define OP_LE_LTK_NEG_REPLY      0x201Bu
+#define OP_LE_CONN_PARAM_REQ_REPLY     0x2020u
+#define OP_LE_CONN_PARAM_REQ_NEG_REPLY 0x2021u
+
+#define EV_LE_CONN_COMPLETE      0x01u
+#define EV_LE_ADV_REPORT         0x02u
+#define EV_LE_CONN_UPDATE        0x03u
+#define EV_LE_LTK_REQUEST        0x05u
+#define EV_LE_REMOTE_CONN_PARAM  0x06u
+#define EV_LE_P256_PUBLIC_KEY    0x08u
+#define EV_LE_DHKEY_COMPLETE     0x09u
+
+#define DISCOV_LE_SCAN_INT       0x0012u
+#define DISCOV_LE_SCAN_WIN       0x0012u
+#define LE_SCAN_INTERVAL         0x0060u    /* hdev->le_scan_interval */
+#define LE_SCAN_WINDOW           0x0030u    /* hdev->le_scan_window */
+#define LE_SCAN_INT_CONNECT      0x0060u    /* hdev->le_scan_int_connect */
+#define LE_SCAN_WINDOW_CONNECT   0x0060u
+#define LE_CONN_MIN_INTERVAL     0x0018u
+#define LE_CONN_MAX_INTERVAL     0x0028u
+#define LE_SUPV_TIMEOUT          0x002Au
+#define LE_CONN_TIMEOUT_US       20000000u  /* HCI_LE_CONN_TIMEOUT */
+
+#define L2CAP_CONN_PARAM_UPDATE_REQ 0x12u
+#define L2CAP_CONN_PARAM_UPDATE_RSP 0x13u
+#define L2CAP_COMMAND_REJ           0x01u
+#define HCI_ERROR_INVALID_LL_PARAMS 0x1Eu
+
+#define FOUND_LE_MAX 32
+#define WAIT_MAX     8
+
+typedef struct {
+  uint16_t handle;
+  size_t   have, want;
+  uint8_t  buf[4 + 260];
+} reasm_t;
+
+static leconn_t  conns[LE_MAX];
+static reasm_t   reasm[LE_MAX];
+static lefound_t found[FOUND_LE_MAX];
+static unsigned  found_count;
+static struct { bool used; leaddr_t addr; bool has_irk; uint8_t irk[16]; } waits[WAIT_MAX];
+static unsigned  acl_len, acl_packets;
+static uint8_t   features[8];
+static bool      have_le, scanning, discovering, connecting, waiting_scan;
+static leaddr_t  connecting_to;
+static uint64_t  connecting_since, discover_until;
+static bt_lock_t lock;
+
+unsigned le_acl_len(void) { return acl_len != 0 ? acl_len : 27u; }
+const uint8_t *le_features(void) { return features; }
+
+bool le_is_handle(uint16_t handle)
+{
+  return le_by_handle(handle) != NULL;
+}
+
+leconn_t *le_by_handle(uint16_t handle)
+{
+  for (unsigned i = 0; i < LE_MAX; i++)
+    if (conns[i].state != LE_FREE && conns[i].state != LE_CONNECTING && conns[i].handle == handle)
+      return &conns[i];
+  return NULL;
+}
+
+leconn_t *le_by_addr(const bdaddr_t *a)
+{
+  for (unsigned i = 0; i < LE_MAX; i++)
+    if (conns[i].state != LE_FREE &&
+        (bt_addr_equal(&conns[i].peer.addr, a) || bt_addr_equal(&conns[i].identity.addr, a)))
+      return &conns[i];
+  return NULL;
+}
+
+leconn_t *le_index(unsigned i)
+{
+  return i < LE_MAX ? &conns[i] : NULL;
+}
+
+void le_reset(void)
+{
+  bt_lock(&lock);
+  memset(conns, 0, sizeof conns);
+  memset(reasm, 0, sizeof reasm);
+  scanning = discovering = connecting = waiting_scan = false;
+  bt_unlock(&lock);
+}
+
+/* --- setup ----------------------------------------------------------------- */
+
+void le_setup(void)
+{
+  uint8_t r[16], mask[8];
+  size_t  got = 0;
+
+  have_le = false;
+  if (hci_cmd_sync(OP_LE_READ_BUFFER_SIZE, NULL, 0, r, sizeof r, &got, 2000) != 0 || got < 4) {
+    bt_log("LE: Read Buffer Size refused: no LE");
+    return;
+  }
+  acl_len = get16(r + 1);
+  acl_packets = r[3];
+  if (acl_len != 0 && acl_packets != 0)
+    hci_set_le_acl_limits(acl_len, acl_packets);
+  if (hci_cmd_sync(OP_LE_READ_LOCAL_FEATURES, NULL, 0, r, sizeof r, &got, 2000) == 0 && got >= 9)
+    memcpy(features, r + 1, 8);
+  /* hci_le_set_event_mask_sync: bits 0-4 always, 5 if the connection
+   * parameter request procedure is supported (le_features[0] bit 1), 7
+   * and 8 for LE Secure Connections (the P-256 and DHKey commands,
+   * commands[34] bits 1 and 2: always on this HCI 9 chip, so set). */
+  memset(mask, 0, sizeof mask);
+  mask[0] = 0x1Fu;
+  if (features[0] & 0x02u)
+    mask[0] |= 0x20u;
+  mask[0] |= 0x80u;
+  mask[1] |= 0x01u;
+  if (hci_cmd_sync(OP_LE_SET_EVENT_MASK, mask, sizeof mask, NULL, 0, NULL, 2000) != 0) {
+    bt_log("LE: Set Event Mask refused");
+    return;
+  }
+  have_le = true;
+  /* LE Secure Connections is the host's (c.smp); the controller's part
+   * is the P-256 and DHKey commands, Read Local Supported Commands byte
+   * 34 bits 1 and 2 (hci_sync.c: "hdev->commands[34] & 0x02", "& 0x04"). */
+  bt_log("LE: ready: ACL %u bytes x %u%s, features %02X%02X, P-256 and DHKey commands %s", acl_len,
+         acl_packets, acl_len == 0 ? " (shared with BR/EDR)" : "", features[1], features[0],
+         (bcm.commands[34] & 0x06u) == 0x06u ? "yes" : "no");
+}
+
+/* --- scanning -------------------------------------------------------------- */
+
+/* Queued, never waited for: these are sent from the pump's end and from
+ * an advertising report's handling, where nothing may wait on the pump. */
+static bool scan_enable(bool on, bool duplicates_filtered)
+{
+  uint8_t p[2] = { on ? 1u : 0u, duplicates_filtered ? 1u : 0u };
+
+  if (!hci_cmd(OP_LE_SET_SCAN_ENABLE, p, 2))
+    return false;
+  scanning = on;
+  return true;
+}
+
+static bool scan_start(bool active, uint16_t interval, uint16_t window)
+{
+  uint8_t p[7];
+
+  if (scanning && !scan_enable(false, false))
+    return false;
+  p[0] = active ? 1u : 0u;
+  put16(p + 1, interval);
+  put16(p + 3, window);
+  p[5] = LE_ADDR_PUBLIC;                    /* own address type */
+  p[6] = 0;                                 /* accept all advertisers */
+  if (!hci_cmd(OP_LE_SET_SCAN_PARAM, p, 7))
+    return false;
+  return scan_enable(true, true);
+}
+
+static lefound_t *found_find(const bdaddr_t *a)
+{
+  for (unsigned i = 0; i < found_count; i++)
+    if (bt_addr_equal(&found[i].addr.addr, a))
+      return &found[i];
+  return NULL;
+}
+
+/* AD structures: length, type, data (Vol 3 Part C 11). */
+static void parse_ad(lefound_t *f, const uint8_t *d, size_t n)
+{
+  size_t i = 0;
+
+  while (i + 1 < n) {
+    size_t  len = d[i];
+    uint8_t type;
+    if (len == 0 || i + 1 + len > n)
+      break;
+    type = d[i + 1];
+    if ((type == 0x09u || (type == 0x08u && !f->has_name)) && len > 1) {
+      size_t c = len - 1 < sizeof f->name - 1 ? len - 1 : sizeof f->name - 1;
+      memcpy(f->name, d + i + 2, c);
+      f->name[c] = '\0';
+      f->has_name = true;
+    } else if (type == 0x19u && len >= 3) {
+      f->appearance = get16(d + i + 2);
+    } else if ((type == 0x02u || type == 0x03u) && len >= 3) {
+      for (size_t k = 0; k + 1 < len - 1; k += 2)
+        if (get16(d + i + 2 + k) == 0x1812u)
+          f->hid = true;
+    }
+    i += 1 + len;
+  }
+}
+
+static void wait_check(const leaddr_t *a);
+
+/* The subevent code is gone already (c.hci): reports from e[0]. */
+static void adv_report(const uint8_t *e, size_t n)
+{
+  unsigned num = n >= 1 ? e[0] : 0;
+  size_t   i = 1;
+
+  for (unsigned k = 0; k < num && i + 9 <= n; k++) {
+    uint8_t  type = e[i], atype = e[i + 1];
+    size_t   len = e[i + 8];
+    leaddr_t a;
+    if (i + 9 + len + 1 > n)
+      break;
+    memcpy(a.addr.b, e + i + 2, 6);
+    a.type = atype;
+    if (discovering) {
+      lefound_t *f = found_find(&a.addr);
+      if (f == NULL && found_count < FOUND_LE_MAX) {
+        f = &found[found_count++];
+        memset(f, 0, sizeof *f);
+        f->addr = a;
+      }
+      if (f != NULL) {
+        f->rssi = (int8_t)e[i + 9 + len];
+        if (type == 0x00u || type == 0x01u)
+          f->connectable = true;
+        parse_ad(f, e + i + 9, len);
+      }
+    }
+    if (type == 0x00u || type == 0x01u)
+      wait_check(&a);
+    i += 9 + len + 1;
+  }
+}
+
+bool le_discover_start(unsigned seconds)
+{
+  if (!have_le || connecting || discovering)
+    return false;
+  found_count = 0;
+  discovering = true;
+  discover_until = bt_now_us() + (uint64_t)seconds * 1000000u;
+  if (!scan_start(true, DISCOV_LE_SCAN_INT, DISCOV_LE_SCAN_WIN)) {
+    discovering = false;
+    return false;
+  }
+  waiting_scan = false;
+  return true;
+}
+
+bool le_discovering(void)
+{
+  return discovering;
+}
+
+static void discover_end(void)
+{
+  if (!discovering)
+    return;
+  discovering = false;
+  (void)scan_enable(false, false);
+  waiting_scan = false;
+}
+
+bool le_discover(unsigned seconds)
+{
+  if (!le_discover_start(seconds))
+    return false;
+  while (discovering) {
+    hci_pump();
+    bt_sleep_us(20000u);
+  }
+  return true;
+}
+
+unsigned le_found_count(void) { return found_count; }
+const lefound_t *le_found(unsigned i) { return i < found_count ? &found[i] : NULL; }
+const lefound_t *le_find(const bdaddr_t *a) { return found_find(a); }
+
+/* --- the background: bonded devices waited for ------------------------------ */
+
+void le_wait_for(const leaddr_t *a, const uint8_t *irk)
+{
+  for (unsigned i = 0; i < WAIT_MAX; i++)
+    if (waits[i].used && bt_addr_equal(&waits[i].addr.addr, &a->addr))
+      return;
+  for (unsigned i = 0; i < WAIT_MAX; i++)
+    if (!waits[i].used) {
+      waits[i].used = true;
+      waits[i].addr = *a;
+      waits[i].has_irk = irk != NULL;
+      if (irk != NULL)
+        memcpy(waits[i].irk, irk, 16);
+      return;
+    }
+}
+
+void le_wait_clear(void)
+{
+  memset(waits, 0, sizeof waits);
+}
+
+static bool any_waited(void)
+{
+  for (unsigned i = 0; i < WAIT_MAX; i++)
+    if (waits[i].used && le_by_addr(&waits[i].addr.addr) == NULL)
+      return true;
+  return false;
+}
+
+/* A resolvable private address (Vol 6 Part B 1.3.2.2: top two bits 01,
+ * hash = ah(IRK, prand)) resolved against a bonded device's IRK. */
+static bool rpa_matches(const bdaddr_t *rpa, const uint8_t irk[16])
+{
+  uint8_t hash[3];
+
+  if ((rpa->b[5] & 0xC0u) != 0x40u)
+    return false;
+  smp_ah(irk, rpa->b + 3, hash);
+  return memcmp(hash, rpa->b, 3) == 0;
+}
+
+static void wait_check(const leaddr_t *a)
+{
+  if (connecting || !waiting_scan)
+    return;
+  for (unsigned i = 0; i < WAIT_MAX; i++) {
+    if (!waits[i].used || le_by_addr(&waits[i].addr.addr) != NULL)
+      continue;
+    if (bt_addr_equal(&waits[i].addr.addr, &a->addr) ||
+        (a->type == LE_ADDR_RANDOM && waits[i].has_irk && rpa_matches(&a->addr, waits[i].irk))) {
+      char t[BDADDR_TEXT];
+      bt_addr_text(&a->addr, t);
+      bt_log("LE: bonded device %s is advertising: connecting", t);
+      (void)le_connect_as(a, &waits[i].addr);
+      return;
+    }
+  }
+}
+
+/* --- connections ------------------------------------------------------------ */
+
+static leconn_t *take(const leaddr_t *a, const leaddr_t *identity)
+{
+  leconn_t *c = NULL;
+
+  bt_lock(&lock);
+  for (unsigned i = 0; i < LE_MAX; i++)
+    if (conns[i].state == LE_FREE) {
+      c = &conns[i];
+      memset(c, 0, sizeof *c);
+      c->peer = *a;
+      c->identity = identity != NULL ? *identity : *a;
+      c->state = LE_CONNECTING;
+      c->att_mtu = 23;
+      c->since = bt_now_us();
+      break;
+    }
+  bt_unlock(&lock);
+  return c;
+}
+
+bool le_connect(const leaddr_t *a)
+{
+  return le_connect_as(a, NULL);
+}
+
+bool le_connect_as(const leaddr_t *a, const leaddr_t *identity)
+{
+  uint8_t   p[25];
+  leconn_t *c;
+
+  if (!have_le || connecting || le_by_addr(&a->addr) != NULL)
+    return false;
+  if (discovering)
+    discover_end();
+  if (scanning && !scan_enable(false, false))
+    return false;
+  waiting_scan = false;
+  if ((c = take(a, identity)) == NULL)
+    return false;
+  put16(p, LE_SCAN_INT_CONNECT);
+  put16(p + 2, LE_SCAN_WINDOW_CONNECT);
+  p[4] = 0;                                 /* initiator filter policy: the peer below */
+  p[5] = a->type;
+  memcpy(p + 6, a->addr.b, 6);
+  p[12] = LE_ADDR_PUBLIC;                   /* own address type */
+  put16(p + 13, LE_CONN_MIN_INTERVAL);
+  put16(p + 15, LE_CONN_MAX_INTERVAL);
+  put16(p + 17, 0);                         /* latency */
+  put16(p + 19, LE_SUPV_TIMEOUT);
+  put16(p + 21, 0);                         /* min CE length */
+  put16(p + 23, 0);                         /* max CE length */
+  if (!hci_cmd(OP_LE_CREATE_CONN, p, sizeof p)) {
+    c->state = LE_FREE;
+    return false;
+  }
+  connecting = true;
+  connecting_to = *a;
+  connecting_since = bt_now_us();
+  return true;
+}
+
+void le_disconnect(leconn_t *c, uint8_t reason)
+{
+  uint8_t p[3];
+
+  if (c == NULL || c->state != LE_UP)
+    return;
+  put16(p, c->handle);
+  p[2] = reason;
+  c->state = LE_CLOSING;
+  (void)hci_cmd(HCI_OP_DISCONNECT, p, 3);
+}
+
+bool le_start_encryption(leconn_t *c, const uint8_t ltk[16], uint16_t ediv, const uint8_t rand[8])
+{
+  uint8_t p[28];
+
+  if (c == NULL || c->state != LE_UP)
+    return false;
+  put16(p, c->handle);
+  memcpy(p + 2, rand, 8);
+  put16(p + 10, ediv);
+  memcpy(p + 12, ltk, 16);
+  return hci_cmd(OP_LE_START_ENC, p, sizeof p);
+}
+
+/* hci_check_conn_params. */
+static bool params_ok(uint16_t min, uint16_t max, uint16_t latency, uint16_t to_10ms)
+{
+  uint32_t max_latency;
+
+  if (min > max || min < 6 || max > 3200)
+    return false;
+  if (to_10ms < 10 || to_10ms > 3200)
+    return false;
+  if (max >= to_10ms * 8)
+    return false;
+  max_latency = (to_10ms * 4 / max) - 1;
+  if (latency > 499 || latency > max_latency)
+    return false;
+  return true;
+}
+
+static void conn_update(leconn_t *c, uint16_t min, uint16_t max, uint16_t latency, uint16_t to)
+{
+  uint8_t p[14];
+
+  put16(p, c->handle);
+  put16(p + 2, min);
+  put16(p + 4, max);
+  put16(p + 6, latency);
+  put16(p + 8, to);
+  put16(p + 10, 0);
+  put16(p + 12, 0);
+  (void)hci_cmd(OP_LE_CONN_UPDATE, p, sizeof p);
+}
+
+/* --- events --------------------------------------------------------------- */
+
+void le_event(uint8_t subevent, const uint8_t *e, size_t n)
+{
+  switch (subevent) {
+  case EV_LE_CONN_COMPLETE: {               /* status, handle, role, peer type, peer, interval, latency, timeout, accuracy */
+    leconn_t *c = NULL;
+    char      t[BDADDR_TEXT];
+    if (n < 19)
+      return;
+    connecting = false;
+    for (unsigned i = 0; i < LE_MAX; i++)
+      if (conns[i].state == LE_CONNECTING)
+        c = &conns[i];
+    if (e[0] != 0) {
+      bt_addr_text(&connecting_to.addr, t);
+      bt_log("LE: connection to %s failed, HCI status &%02X", t, e[0]);
+      if (c != NULL)
+        c->state = LE_FREE;
+      hog_le_failed(&connecting_to, e[0]);
+      return;
+    }
+    if (c == NULL) {
+      leaddr_t a;
+      memcpy(a.addr.b, e + 5, 6);
+      a.type = e[4];
+      if ((c = take(&a, NULL)) == NULL)
+        return;
+    }
+    c->handle = get16(e + 1);
+    memcpy(c->peer.addr.b, e + 5, 6);
+    c->peer.type = e[4];
+    c->interval = get16(e + 11);
+    c->latency = get16(e + 13);
+    c->timeout = get16(e + 15);
+    c->state = LE_UP;
+    bt_addr_text(&c->peer.addr, t);
+    bt_log("LE: connected to %s (%s address, handle %u, interval %u x 1.25 ms, latency %u, timeout %u x 10 ms)",
+           t, c->peer.type == LE_ADDR_PUBLIC ? "public" : "random", c->handle, c->interval,
+           c->latency, c->timeout);
+    smp_le_connected(c);
+    hog_le_connected(c);
+    return;
+  }
+  case EV_LE_ADV_REPORT:
+    adv_report(e, n);
+    return;
+  case EV_LE_CONN_UPDATE: {                 /* status, handle, interval, latency, timeout */
+    leconn_t *c;
+    if (n < 9 || e[0] != 0 || (c = le_by_handle(get16(e + 1))) == NULL)
+      return;
+    c->interval = get16(e + 3);
+    c->latency = get16(e + 5);
+    c->timeout = get16(e + 7);
+    bt_log("LE: link %u now interval %u, latency %u, timeout %u", c->handle, c->interval,
+           c->latency, c->timeout);
+    return;
+  }
+  case EV_LE_LTK_REQUEST: {                 /* handle, rand, ediv: only a peripheral is asked */
+    uint8_t p[2];
+    if (n < 2)
+      return;
+    memcpy(p, e, 2);
+    (void)hci_cmd(OP_LE_LTK_NEG_REPLY, p, 2);
+    return;
+  }
+  case EV_LE_REMOTE_CONN_PARAM: {           /* handle, min, max, latency, timeout */
+    uint8_t p[14];
+    if (n < 10)
+      return;
+    memcpy(p, e, 2);
+    if (params_ok(get16(e + 2), get16(e + 4), get16(e + 6), get16(e + 8))) {
+      memcpy(p + 2, e + 2, 8);
+      put16(p + 10, 0);
+      put16(p + 12, 0);
+      (void)hci_cmd(OP_LE_CONN_PARAM_REQ_REPLY, p, 14);
+    } else {
+      p[2] = HCI_ERROR_INVALID_LL_PARAMS;
+      (void)hci_cmd(OP_LE_CONN_PARAM_REQ_NEG_REPLY, p, 3);
+    }
+    return;
+  }
+  case EV_LE_P256_PUBLIC_KEY:
+  case EV_LE_DHKEY_COMPLETE:
+    smp_le_event(subevent, e, n);
+    return;
+  default:
+    return;
+  }
+}
+
+void le_disconnected(uint16_t handle, uint8_t reason)
+{
+  leconn_t *c = NULL;
+  char      t[BDADDR_TEXT];
+
+  for (unsigned i = 0; i < LE_MAX; i++)
+    if ((conns[i].state == LE_UP || conns[i].state == LE_CLOSING) && conns[i].handle == handle)
+      c = &conns[i];
+  if (c == NULL)
+    return;
+  bt_addr_text(&c->peer.addr, t);
+  bt_log("LE: disconnected from %s (reason &%02X)", t, reason);
+  smp_le_disconnected(c);
+  hog_le_disconnected(c, reason);
+  for (unsigned i = 0; i < LE_MAX; i++)
+    if (reasm[i].handle == handle)
+      reasm[i].handle = 0, reasm[i].have = reasm[i].want = 0;
+  c->state = LE_FREE;
+}
+
+void le_encryption_changed(uint16_t handle, uint8_t status, bool on)
+{
+  leconn_t *c = le_by_handle(handle);
+  char      t[BDADDR_TEXT];
+
+  if (c == NULL)
+    return;
+  c->encrypted = status == 0 && on;
+  bt_addr_text(&c->peer.addr, t);
+  bt_log("LE: encryption with %s: %s (HCI status &%02X)", t,
+         c->encrypted ? "on" : status == 0 ? "off" : "FAILED", status);
+  smp_le_encrypted(c, status);
+  hog_le_encrypted(c, c->encrypted);
+}
+
+/* --- L2CAP on the link ---------------------------------------------------- */
+
+bool le_send(leconn_t *c, uint16_t cid, const uint8_t *p, size_t n)
+{
+  uint8_t  f[4 + 260];
+  size_t   len = le_acl_len(), sent = 0;
+
+  if (c == NULL || c->state != LE_UP || n > sizeof f - 4)
+    return false;
+  put16(f, (unsigned)n);
+  put16(f + 2, cid);
+  memcpy(f + 4, p, n);
+  n += 4;
+  while (sent < n) {
+    size_t chunk = n - sent < len ? n - sent : len;
+    if (!hci_acl(c->handle, sent == 0 ? 2u : 1u, f + sent, chunk))
+      return false;
+    sent += chunk;
+  }
+  return true;
+}
+
+static void signalling(leconn_t *c, const uint8_t *p, size_t n)
+{
+  uint8_t r[8];
+
+  if (n < 4)
+    return;
+  if (p[0] == L2CAP_CONN_PARAM_UPDATE_REQ && n >= 12) {
+    uint16_t min = get16(p + 4), max = get16(p + 6), latency = get16(p + 8), to = get16(p + 10);
+    bool     ok = params_ok(min, max, latency, to);
+    r[0] = L2CAP_CONN_PARAM_UPDATE_RSP;
+    r[1] = p[1];
+    put16(r + 2, 2);
+    put16(r + 4, ok ? 0u : 1u);             /* accepted, rejected */
+    (void)le_send(c, LE_CID_SIGNAL, r, 6);
+    bt_log("LE: %s asks for interval %u to %u, latency %u, timeout %u: %s", "the device", min,
+           max, latency, to, ok ? "accepted" : "rejected");
+    if (ok)
+      conn_update(c, min, max, latency, to);
+    return;
+  }
+  r[0] = L2CAP_COMMAND_REJ;
+  r[1] = p[1];
+  put16(r + 2, 2);
+  put16(r + 4, 0);                          /* command not understood */
+  (void)le_send(c, LE_CID_SIGNAL, r, 6);
+}
+
+static void frame(leconn_t *c, const uint8_t *f, size_t n)
+{
+  uint16_t cid = get16(f + 2);
+  size_t   len = get16(f);
+
+  if (len + 4 > n)
+    return;
+  switch (cid) {
+  case LE_CID_ATT:    att_in(c, f + 4, len); break;
+  case LE_CID_SMP:    smp_in(c, f + 4, len); break;
+  case LE_CID_SIGNAL: signalling(c, f + 4, len); break;
+  default: break;
+  }
+}
+
+void le_acl_in(uint16_t handle, unsigned flags, const uint8_t *p, size_t n)
+{
+  leconn_t *c = le_by_handle(handle);
+  reasm_t  *r = NULL;
+
+  if (c == NULL)
+    return;
+  for (unsigned i = 0; i < LE_MAX; i++)
+    if (reasm[i].handle == handle)
+      r = &reasm[i];
+  if (r == NULL)
+    for (unsigned i = 0; i < LE_MAX; i++)
+      if (reasm[i].handle == 0) {
+        r = &reasm[i];
+        r->handle = handle;
+        break;
+      }
+  if (r == NULL)
+    return;
+  if (flags == 2u || flags == 0u) {
+    if (n >= 4 && get16(p) + 4u <= n) {
+      r->have = r->want = 0;
+      frame(c, p, n);
+      return;
+    }
+    if (n < 4 || get16(p) + 4u > sizeof r->buf) {
+      r->have = r->want = 0;
+      return;
+    }
+    memcpy(r->buf, p, n);
+    r->have = n;
+    r->want = get16(p) + 4u;
+    return;
+  }
+  if (flags == 1u && r->want != 0) {
+    if (r->have + n > r->want) {
+      r->have = r->want = 0;
+      return;
+    }
+    memcpy(r->buf + r->have, p, n);
+    r->have += n;
+    if (r->have == r->want) {
+      r->have = r->want = 0;
+      frame(c, r->buf, get16(r->buf) + 4u);
+    }
+  }
+}
+
+/* The connection attempt's 20 s, and the background scan when a bonded
+ * device is waited for and nothing else is using the radio. */
+void le_after_pump(void)
+{
+  if (!have_le)
+    return;
+  if (discovering && bt_now_us() >= discover_until)
+    discover_end();
+  if (connecting && bt_now_us() - connecting_since > LE_CONN_TIMEOUT_US) {
+    char t[BDADDR_TEXT];
+    bt_addr_text(&connecting_to.addr, t);
+    bt_log("LE: %s did not answer in 20 s: connection cancelled", t);
+    (void)hci_cmd(OP_LE_CREATE_CONN_CANCEL, NULL, 0);
+    connecting = false;                     /* the Connection Complete (status &02) frees it */
+  }
+  if (!connecting && !discovering && !waiting_scan && any_waited()) {
+    if (scan_start(false, LE_SCAN_INTERVAL, LE_SCAN_WINDOW)) {
+      waiting_scan = true;
+      bt_log("LE: listening for bonded devices");
+    }
+  } else if (waiting_scan && !any_waited()) {
+    (void)scan_enable(false, false);
+    waiting_scan = false;
+  }
+  smp_after_pump();
+  att_after_pump();
+  hog_after_pump();
+}

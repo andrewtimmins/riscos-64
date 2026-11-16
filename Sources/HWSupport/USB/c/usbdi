@@ -1,0 +1,787 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The USB device interface (h.usbdi): NetBSD's usbdi.c and usb_subr.c as
+ * the original USBDriver has them (USBDriver dev.usb), over the host
+ * controller driver (h.hcd).
+ *
+ * A device is found by its hub (c.hub), which resets the port and calls
+ * usbd_new_device.  That gives it an address, reads its descriptors,
+ * sets its first configuration, says everything about it in the log, and
+ * offers it to the class drivers, first as a whole (a hub) and then
+ * interface by interface (a keyboard, a mouse, a disc), as
+ * usbd_probe_and_attach does.  A device no driver wants is still listed,
+ * with every interface and endpoint, in the log and in *USBInfo.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "hcd.h"
+#include "kernel.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "usb.h"
+#include "usbdi.h"
+
+/* The class drivers (c.hub, c.keyboard, c.mouse, c.storage). */
+extern const usbd_driver_t uhub_driver, ukbd_driver, ums_driver, umass_driver, cdce_driver,
+                           lan78xx_driver;
+static const usbd_driver_t *const drivers[] = { &uhub_driver, &ukbd_driver, &ums_driver,
+                                                &umass_driver, &lan78xx_driver,
+                                                &cdce_driver };
+#define DRIVERS (sizeof drivers / sizeof drivers[0])
+
+/* The most of a configuration descriptor that is kept. */
+#define CDESC_MAX 1024u
+
+static usbd_device_t *devices;
+static uint8_t        addresses[128];       /* which are taken; 0 is everybody's */
+
+void usb_say(const char *line)
+{
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+}
+
+void usb_wait(unsigned centiseconds)
+{
+  long start = 0, now = 0;
+
+  if (_swix(OS_ReadMonotonicTime, _OUT(0), &start) != NULL)
+    return;
+  do {
+    if (_swix(OS_ReadMonotonicTime, _OUT(0), &now) != NULL)
+      return;
+  } while ((unsigned long)(now - start) < centiseconds);
+}
+
+static unsigned long now_cs(void)
+{
+  long now = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
+  return (unsigned long)now;
+}
+
+const char *usbd_errstr(int status)
+{
+  switch (status) {
+    case USBD_NORMAL_COMPLETION: return "it worked";
+    case USBD_IN_PROGRESS:       return "it is still going";
+    case USBD_STALLED:           return "the device refused the request";
+    case USBD_IOERROR:           return "the wire said something went wrong, three times";
+    case USBD_TIMEOUT:           return "it never finished";
+    case USBD_CANCELLED:         return "it was cancelled";
+    case USBD_NOMEM:             return "there was no memory for it";
+    case USBD_SHORT_XFER:        return "less came back than was asked for";
+    default:                     return "it was not a request that can be made";
+  }
+}
+
+usbd_device_t *usbd_devices(void)
+{
+  return devices;
+}
+
+/* --- transfers (usbdi.c) ------------------------------------------------- */
+
+usbd_xfer_t *usbd_alloc_xfer(usbd_device_t *dev, unsigned size)
+{
+  usbd_xfer_t *x = calloc(1, sizeof *x);
+  uint64_t     bus = 0;
+  uint8_t     *dma;
+  unsigned     bytes;
+
+  (void)dev;
+  if (x == NULL)
+    return NULL;
+  /* The setup packet first, then the buffer, rounded up to whole 512 byte
+   * packets: an IN is always programmed as whole packets, and the core
+   * may write all of the last one (dwc_otg_hc_start_transfer). */
+  size = (size + 511u) & ~511u;
+  if (size == 0)
+    size = 512;
+  bytes = 64u + size;
+  dma = hcd_dma_alloc(bytes, &bus);
+  if (dma == NULL) {
+    free(x);
+    return NULL;
+  }
+  x->request = (usb_setup_t *)dma;
+  x->request_dma = bus;
+  x->buffer = dma + 64;
+  x->buffer_dma = bus + 64;
+  x->size = size;
+  return x;
+}
+
+void usbd_free_xfer(usbd_xfer_t *x)
+{
+  if (x == NULL)
+    return;
+  hcd_dma_free(x->request, 64u + x->size);
+  free(x);
+}
+
+void usbd_setup_xfer(usbd_xfer_t *x, usbd_pipe_t *pipe, void *priv, unsigned length,
+                     unsigned flags, unsigned timeout, usbd_callback *callback)
+{
+  x->pipe = pipe;
+  x->priv = priv;
+  x->length = length > x->size ? x->size : length;
+  x->flags = flags;
+  x->timeout = timeout != 0 ? timeout : USBD_DEFAULT_TIMEOUT;
+  x->callback = callback;
+}
+
+void usbd_setup_default_xfer(usbd_xfer_t *x, usbd_device_t *dev, void *priv,
+                             const usb_setup_t *req, unsigned flags, unsigned timeout,
+                             usbd_callback *callback)
+{
+  memcpy(x->request, req, sizeof *req);
+  usbd_setup_xfer(x, dev->default_pipe, priv, req->length, flags, timeout, callback);
+}
+
+/* usbd_transfer: queued; with USBD_SYNCHRONOUS, waited for here by
+ * servicing the controller (usbd_dopoll), and aborted when its time is
+ * up, so that a device that never answers is reported, not waited on. */
+int usbd_transfer(usbd_xfer_t *x)
+{
+  usbd_pipe_t  *pipe = x->pipe;
+  unsigned long deadline;
+  int           status;
+
+  if (pipe == NULL || pipe->closing || pipe->device->gone)
+    return USBD_CANCELLED;
+  status = hcd_enqueue(x);
+  if (status != USBD_IN_PROGRESS || (x->flags & USBD_SYNCHRONOUS) == 0)
+    return status;
+
+  deadline = now_cs() + x->timeout;
+  while (!__atomic_load_n(&x->done, __ATOMIC_ACQUIRE)) {
+    hcd_poll();
+    if ((long)(now_cs() - deadline) > 0) {
+      hcd_abort(x, USBD_TIMEOUT);
+      break;
+    }
+  }
+  /* A transfer taken off a channel is not free until the channel has
+   * halted, since the controller may still be writing its buffer. */
+  if (x->status == USBD_TIMEOUT)
+    for (unsigned long until = now_cs() + 10; !hcd_idle(pipe) && (long)(now_cs() - until) < 0;)
+      hcd_poll();
+  return x->status;
+}
+
+/* usb_transfer_complete: the callback, then, for usbd_open_pipe_intr's
+ * transfer, the same transfer queued again.  After a failure it is
+ * queued an interval on, so that a device that has gone and is waiting
+ * to be found missing is not asked over and over. */
+void usbd_transfer_complete(usbd_xfer_t *x)
+{
+  usbd_pipe_t *pipe = x->pipe;
+  int          status = x->status;
+
+  if (x->callback != NULL)
+    x->callback(x, x->priv, status);
+  if (pipe != NULL && pipe->repeat == x && status != USBD_CANCELLED && !pipe->closing &&
+      !pipe->device->gone) {
+    if (status != USBD_NORMAL_COMPLETION) {
+      pipe->data_toggle = 0;              /* hcd_enqueue backs off on the error count */
+      if (x->error_count == 0)
+        x->error_count = 1;
+    }
+    (void)hcd_enqueue(x);
+  }
+}
+
+/* --- pipes --------------------------------------------------------------- */
+
+static usbd_pipe_t *open_pipe(usbd_device_t *dev, unsigned endpoint, unsigned type,
+                              unsigned max_packet, unsigned interval)
+{
+  usbd_pipe_t *p = calloc(1, sizeof *p);
+  unsigned     i;
+
+  if (p == NULL)
+    return NULL;
+  for (i = 0; i < USBD_PIPES_MAX && dev->pipes[i] != NULL; i++)
+    ;
+  if (i == USBD_PIPES_MAX) {
+    free(p);
+    return NULL;
+  }
+  p->device = dev;
+  p->endpoint = endpoint;
+  p->type = type;
+  p->max_packet = max_packet;
+  p->interval = interval;
+  hcd_pipe_init(p);
+  dev->pipes[i] = p;
+  return p;
+}
+
+const usb_endpoint_descriptor_t *usbd_endpoint(usbd_interface_t *iface, unsigned address)
+{
+  for (unsigned i = 0; i < iface->endpoints; i++)
+    if (iface->edesc[i]->address == address)
+      return iface->edesc[i];
+  return NULL;
+}
+
+const usb_endpoint_descriptor_t *usbd_find_endpoint(usbd_interface_t *iface, unsigned type,
+                                                    unsigned direction)
+{
+  for (unsigned i = 0; i < iface->endpoints; i++) {
+    const usb_endpoint_descriptor_t *e = iface->edesc[i];
+    if ((e->attributes & 3u) == type && (e->address & UE_DIR_IN) == direction)
+      return e;
+  }
+  return NULL;
+}
+
+int usbd_open_pipe(usbd_interface_t *iface, unsigned endpoint, usbd_pipe_t **pipe)
+{
+  const usb_endpoint_descriptor_t *e = usbd_endpoint(iface, endpoint);
+
+  *pipe = NULL;
+  if (e == NULL)
+    return USBD_INVAL;
+  *pipe = open_pipe(iface->device, e->address, e->attributes & 3u, e->max_packet & 0x7FFu,
+                    e->interval);
+  return *pipe != NULL ? USBD_NORMAL_COMPLETION : USBD_NOMEM;
+}
+
+int usbd_open_pipe_intr(usbd_interface_t *iface, unsigned endpoint, void *priv,
+                        unsigned length, usbd_callback *callback, usbd_pipe_t **pipe)
+{
+  usbd_xfer_t *x;
+  int          status = usbd_open_pipe(iface, endpoint, pipe);
+
+  if (status != USBD_NORMAL_COMPLETION)
+    return status;
+  x = usbd_alloc_xfer(iface->device, length);
+  if (x == NULL) {
+    usbd_close_pipe(*pipe);
+    *pipe = NULL;
+    return USBD_NOMEM;
+  }
+  usbd_setup_xfer(x, *pipe, priv, length, USBD_SHORT_XFER_OK, 0, callback);
+  (*pipe)->repeat = x;
+  return hcd_enqueue(x) == USBD_IN_PROGRESS ? USBD_NORMAL_COMPLETION : USBD_IOERROR;
+}
+
+void usbd_abort_pipe(usbd_pipe_t *pipe)
+{
+  bool closing = pipe->closing;
+
+  pipe->closing = true;                   /* nothing is queued again meanwhile */
+  while (pipe->queue != NULL)
+    hcd_abort(pipe->queue, USBD_CANCELLED);
+  for (unsigned long until = now_cs() + 10; !hcd_idle(pipe) && (long)(now_cs() - until) < 0;)
+    hcd_poll();
+  pipe->closing = closing;
+}
+
+void usbd_close_pipe(usbd_pipe_t *pipe)
+{
+  usbd_device_t *dev = pipe->device;
+
+  pipe->closing = true;
+  usbd_abort_pipe(pipe);
+  pipe->closing = true;
+  hcd_pipe_close(pipe);
+  for (unsigned i = 0; i < USBD_PIPES_MAX; i++)
+    if (dev->pipes[i] == pipe)
+      dev->pipes[i] = NULL;
+  /* The repeating transfer may be on the done list still, waiting to be
+   * handed over; it is left rather than freed under that. */
+  if (pipe->repeat != NULL && pipe->repeat->done && pipe->repeat->next == NULL)
+    usbd_free_xfer(pipe->repeat);
+  pipe->repeat = NULL;
+  /* The pipe itself is kept: a transfer on the done list points at it. */
+}
+
+/* --- requests ------------------------------------------------------------ */
+
+int usbd_do_request(usbd_device_t *dev, const usb_setup_t *req, void *data, unsigned *actual)
+{
+  usbd_xfer_t *x;
+  int          status;
+  bool         in = (req->type & USB_DIR_IN) != 0;
+
+  if (actual != NULL)
+    *actual = 0;
+  x = usbd_alloc_xfer(dev, req->length);
+  if (x == NULL)
+    return USBD_NOMEM;
+  usbd_setup_default_xfer(x, dev, NULL, req, USBD_SYNCHRONOUS | USBD_SHORT_XFER_OK, 0, NULL);
+  if (!in && req->length != 0 && data != NULL)
+    memcpy(x->buffer, data, req->length);
+  status = usbd_transfer(x);
+  if (status == USBD_NORMAL_COMPLETION && in && data != NULL)
+    memcpy(data, x->buffer, x->actual);
+  if (actual != NULL)
+    *actual = x->actual;
+  if (status != USBD_TIMEOUT || hcd_idle(x->pipe))
+    usbd_free_xfer(x);                    /* else the channel may still have it: let it go */
+  return status;
+}
+
+int usbd_get_descriptor(usbd_device_t *dev, unsigned type, unsigned index, void *to,
+                        unsigned bytes, unsigned *actual)
+{
+  usb_setup_t req;
+
+  req.type = USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE;
+  req.request = USB_GET_DESCRIPTOR;
+  req.value = (uint16_t)(type << 8 | index);
+  req.index = type == USB_DESC_STRING && index != 0 ? 0x0409u : 0;
+  req.length = (uint16_t)bytes;
+  return usbd_do_request(dev, &req, to, actual);
+}
+
+int usbd_clear_endpoint_stall(usbd_pipe_t *pipe)
+{
+  usb_setup_t req;
+
+  req.type = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_ENDPOINT;
+  req.request = USB_CLEAR_FEATURE;
+  req.value = USB_FEATURE_ENDPOINT_HALT;
+  req.index = (uint16_t)pipe->endpoint;
+  req.length = 0;
+  pipe->data_toggle = 0;
+  return usbd_do_request(pipe->device, &req, NULL, NULL);
+}
+
+/* --- devices (usb_subr.c) ------------------------------------------------ */
+
+static const char *speed_name(unsigned speed)
+{
+  return speed == USB_SPEED_HIGH ? "high-speed"
+       : speed == USB_SPEED_LOW  ? "low-speed" : "full-speed";
+}
+
+static const char *type_name(unsigned type)
+{
+  static const char *const names[4] = { "control", "isochronous", "bulk", "interrupt" };
+  return names[type & 3u];
+}
+
+/* A string descriptor, as ASCII (usbd_get_string): UTF-16 with anything
+ * outside ASCII shown as a question mark. */
+static void get_string(usbd_device_t *dev, unsigned index, char *to, size_t size)
+{
+  uint8_t  raw[128];
+  unsigned got = 0;
+  size_t   n = 0;
+
+  to[0] = 0;
+  if (index == 0)
+    return;
+  if (usbd_get_descriptor(dev, USB_DESC_STRING, index, raw, sizeof raw, &got) !=
+          USBD_NORMAL_COMPLETION || got < 2)
+    return;
+  if (raw[0] < got)
+    got = raw[0];
+  for (unsigned i = 2; i + 1 < got && n + 1 < size; i += 2) {
+    unsigned c = raw[i] | (unsigned)raw[i + 1] << 8;
+    to[n++] = c >= 32 && c < 127 ? (char)c : '?';
+  }
+  to[n] = 0;
+  while (n > 0 && to[n - 1] == ' ')
+    to[--n] = 0;
+}
+
+/* The interfaces of the configuration, alternate setting 0 of each, and
+ * their endpoints, pointing into the device's copy of it. */
+static void parse_configuration(usbd_device_t *dev)
+{
+  unsigned          at, total = dev->cdesc_length;
+  usbd_interface_t *iface = NULL;
+
+  dev->interfaces = 0;
+  if (total < sizeof(usb_configuration_descriptor_t))
+    return;
+  for (at = dev->cdesc[0]; at + 2 <= total;) {
+    unsigned length = dev->cdesc[at], type = dev->cdesc[at + 1];
+
+    if (length < 2 || at + length > total)
+      break;
+    if (type == USB_DESC_INTERFACE && length >= sizeof(usb_interface_descriptor_t)) {
+      const usb_interface_descriptor_t *i =
+          (const usb_interface_descriptor_t *)(dev->cdesc + at);
+      iface = NULL;
+      if (i->alternate == 0 && dev->interfaces < USBD_INTERFACES_MAX) {
+        iface = &dev->iface[dev->interfaces++];
+        memset(iface, 0, sizeof *iface);
+        iface->device = dev;
+        iface->idesc = i;
+      }
+    } else if (type == USB_DESC_ENDPOINT && iface != NULL &&
+               length >= sizeof(usb_endpoint_descriptor_t) &&
+               iface->endpoints < USBD_ENDPOINTS_MAX) {
+      iface->edesc[iface->endpoints++] = (const usb_endpoint_descriptor_t *)(dev->cdesc + at);
+    }
+    at += length;
+  }
+}
+
+/* Everything about a device in the log, whether a driver wants it or not:
+ * what *USBInfo lists, said once as it is found. */
+static void log_device(usbd_device_t *dev)
+{
+  char line[200];
+
+  if (dev->parent != NULL)
+    snprintf(line, sizeof line,
+             "USB: device %u, on port %u of device %u, is &%04X &%04X, class %u/%u/%u, USB %X.%02X, "
+             "%s%s%s%s%s%s",
+             dev->address, dev->port, dev->parent->address, (unsigned)dev->ddesc.vendor,
+             (unsigned)dev->ddesc.product, dev->ddesc.device_class, dev->ddesc.device_subclass,
+             dev->ddesc.device_protocol, (unsigned)(dev->ddesc.usb >> 8),
+             (unsigned)(dev->ddesc.usb & 0xFF), speed_name(dev->speed),
+             dev->tt_hub != 0 ? ", through a split" : "", dev->vendor[0] ? ": " : "",
+             dev->vendor, dev->product[0] ? " " : "", dev->product);
+  else
+    snprintf(line, sizeof line,
+             "USB: device %u, on the root port, is &%04X &%04X, class %u/%u/%u, USB %X.%02X, "
+             "%s%s%s%s%s",
+             dev->address, (unsigned)dev->ddesc.vendor, (unsigned)dev->ddesc.product,
+             dev->ddesc.device_class, dev->ddesc.device_subclass, dev->ddesc.device_protocol,
+             (unsigned)(dev->ddesc.usb >> 8), (unsigned)(dev->ddesc.usb & 0xFF),
+             speed_name(dev->speed), dev->vendor[0] ? ": " : "", dev->vendor,
+             dev->product[0] ? " " : "", dev->product);
+  usb_say(line);
+  for (unsigned i = 0; i < dev->interfaces; i++) {
+    const usbd_interface_t *iface = &dev->iface[i];
+    int len = snprintf(line, sizeof line, "USB: device %u interface %u: class %u/%u/%u, ",
+                       dev->address, iface->idesc->number, iface->idesc->interface_class,
+                       iface->idesc->interface_subclass, iface->idesc->interface_protocol);
+    if (iface->endpoints == 0)
+      len += snprintf(line + len, sizeof line - (size_t)len, "no endpoints");
+    for (unsigned e = 0; e < iface->endpoints && len < (int)sizeof line - 40; e++) {
+      const usb_endpoint_descriptor_t *ed = iface->edesc[e];
+      len += snprintf(line + len, sizeof line - (size_t)len, "%sendpoint %u %s %s, %u bytes",
+                      e == 0 ? "" : "; ", ed->address & 0x0Fu,
+                      (ed->address & UE_DIR_IN) != 0 ? "in" : "out", type_name(ed->attributes),
+                      (unsigned)(ed->max_packet & 0x7FFu));
+    }
+    usb_say(line);
+  }
+}
+
+static int set_configuration(usbd_device_t *dev, unsigned value)
+{
+  usb_setup_t req;
+  int         status;
+
+  req.type = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_DEVICE;
+  req.request = USB_SET_CONFIG;
+  req.value = (uint16_t)value;
+  req.index = 0;
+  req.length = 0;
+  status = usbd_do_request(dev, &req, NULL, NULL);
+  if (status == USBD_NORMAL_COMPLETION)
+    dev->config = value;
+  return status;
+}
+
+/* usbd_set_config_index: the device's configuration number index (not
+ * its value) read, parsed and set, for a driver of the whole device that
+ * wants one other than the first (a CDC Ethernet adaptor that offers
+ * RNDIS first).  The interfaces are those of the new configuration, with
+ * no driver yet. */
+int usbd_set_config_index(usbd_device_t *dev, unsigned index)
+{
+  usb_configuration_descriptor_t head;
+  unsigned                       got = 0, total;
+  uint8_t                       *cdesc;
+  int                            status;
+
+  status = usbd_get_descriptor(dev, USB_DESC_CONFIGURATION, index, &head, sizeof head, &got);
+  if (status != USBD_NORMAL_COMPLETION)
+    return status;
+  if (got < sizeof head || head.total < sizeof head)
+    return USBD_SHORT_XFER;
+  total = head.total > CDESC_MAX ? CDESC_MAX : head.total;
+  cdesc = malloc(total);
+  if (cdesc == NULL)
+    return USBD_NOMEM;
+  status = usbd_get_descriptor(dev, USB_DESC_CONFIGURATION, index, cdesc, total, &got);
+  if (status != USBD_NORMAL_COMPLETION) {
+    free(cdesc);
+    return status;
+  }
+  free(dev->cdesc);
+  dev->cdesc = cdesc;
+  dev->cdesc_length = got;
+  dev->config = 0;
+  parse_configuration(dev);
+  return set_configuration(dev, ((usb_configuration_descriptor_t *)cdesc)->value);
+}
+
+/* usbd_set_interface: an interface's alternate setting chosen, its
+ * endpoints taken from that setting's descriptors, and SET_INTERFACE
+ * sent (a CDC Ethernet data interface has no endpoints in setting 0). */
+int usbd_set_interface(usbd_interface_t *iface, unsigned alternate)
+{
+  usbd_device_t *dev = iface->device;
+  unsigned       number = iface->idesc->number, at, total = dev->cdesc_length;
+  bool           in = false;
+  usb_setup_t    req;
+
+  for (at = dev->cdesc[0]; at + 2 <= total;) {
+    unsigned length = dev->cdesc[at], type = dev->cdesc[at + 1];
+    if (length < 2 || at + length > total)
+      break;
+    if (type == USB_DESC_INTERFACE && length >= sizeof(usb_interface_descriptor_t)) {
+      const usb_interface_descriptor_t *i =
+          (const usb_interface_descriptor_t *)(dev->cdesc + at);
+      if (in)
+        break;
+      if (i->number == number && i->alternate == alternate) {
+        in = true;
+        iface->idesc = i;
+        iface->endpoints = 0;
+      }
+    } else if (type == USB_DESC_ENDPOINT && in && iface->endpoints < USBD_ENDPOINTS_MAX &&
+               length >= sizeof(usb_endpoint_descriptor_t))
+      iface->edesc[iface->endpoints++] = (const usb_endpoint_descriptor_t *)(dev->cdesc + at);
+    at += length;
+  }
+  if (!in)
+    return USBD_INVAL;
+  req.type = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_INTERFACE;
+  req.request = USB_SET_INTERFACE;
+  req.value = (uint16_t)alternate;
+  req.index = (uint16_t)number;
+  req.length = 0;
+  return usbd_do_request(dev, &req, NULL, NULL);
+}
+
+int usbd_get_string(usbd_device_t *dev, unsigned index, char *to, size_t size)
+{
+  get_string(dev, index, to, size);
+  return to[0] != 0 ? USBD_NORMAL_COMPLETION : USBD_INVAL;
+}
+
+/* usbd_probe_and_attach: a driver of the whole device first; failing
+ * that, the configuration is set and each interface offered in turn. */
+static void probe_and_attach(usbd_device_t *dev)
+{
+  unsigned value = dev->cdesc != NULL ? ((usb_configuration_descriptor_t *)dev->cdesc)->value : 1;
+  char     line[160];
+
+  for (unsigned d = 0; d < DRIVERS; d++)
+    if (drivers[d]->match_device != NULL && drivers[d]->match_device(dev)) {
+      if (dev->config == 0)
+        (void)set_configuration(dev, value);
+      if (drivers[d]->attach_device(dev)) {
+        dev->driver = drivers[d];
+        return;
+      }
+    }
+
+  if (dev->config == 0 && set_configuration(dev, value) != USBD_NORMAL_COMPLETION) {
+    snprintf(line, sizeof line, "USB: device %u would not take its configuration",
+             dev->address);
+    usb_say(line);
+    return;
+  }
+  for (unsigned i = 0; i < dev->interfaces; i++) {
+    usbd_interface_t *iface = &dev->iface[i];
+    for (unsigned d = 0; d < DRIVERS && iface->driver == NULL; d++)
+      if (drivers[d]->match_interface != NULL && drivers[d]->match_interface(iface) &&
+          drivers[d]->attach_interface(iface))
+        iface->driver = drivers[d];
+    if (iface->driver == NULL) {
+      snprintf(line, sizeof line, "USB: nothing here drives device %u interface %u (class %u/%u/%u)",
+               dev->address, iface->idesc->number, iface->idesc->interface_class,
+               iface->idesc->interface_subclass, iface->idesc->interface_protocol);
+      usb_say(line);
+    }
+  }
+}
+
+static unsigned new_address(void)
+{
+  for (unsigned a = 1; a < 128; a++)
+    if (!addresses[a]) {
+      addresses[a] = 1;
+      return a;
+    }
+  return 0;
+}
+
+static void free_device(usbd_device_t *dev)
+{
+  for (unsigned i = 0; i < USBD_PIPES_MAX; i++)
+    if (dev->pipes[i] != NULL)
+      usbd_close_pipe(dev->pipes[i]);
+  if (dev->address != 0)
+    addresses[dev->address] = 0;
+  free(dev->cdesc);
+  /* The struct itself is kept, as its pipes are: something handed over
+   * late may still point at it.  It is marked gone. */
+}
+
+int usbd_new_device(usbd_device_t *parent, unsigned port, unsigned speed, usbd_device_t **made)
+{
+  usbd_device_t *dev;
+  unsigned       address, got = 0;
+  int            status;
+  char           line[240];
+
+  if (made != NULL)
+    *made = NULL;
+  address = new_address();
+  if (address == 0) {
+    usb_say("USB: there are more devices than USB has addresses, so this one is left alone");
+    return USBD_NOMEM;
+  }
+  dev = calloc(1, sizeof *dev);
+  if (dev == NULL) {
+    addresses[address] = 0;
+    return USBD_NOMEM;
+  }
+  dev->parent = parent;
+  dev->port = port;
+  dev->depth = parent != NULL ? parent->depth + 1 : 0;
+  dev->speed = speed;
+  /* The transaction translator: the nearest high-speed hub above a device
+   * that is not itself high speed.  This hub, if it is high speed and the
+   * device is not; otherwise whatever this hub is reached through. */
+  if (parent != NULL && parent->speed == USB_SPEED_HIGH && speed != USB_SPEED_HIGH) {
+    dev->tt_hub = parent->address;
+    dev->tt_port = port;
+  } else if (parent != NULL) {
+    dev->tt_hub = parent->tt_hub;
+    dev->tt_port = parent->tt_port;
+  }
+
+  /* Address 0 and eight bytes a packet until the first eight bytes of the
+   * descriptor say how big its packets really are. */
+  dev->default_pipe = open_pipe(dev, 0, UE_CONTROL, speed == USB_SPEED_LOW ? 8u : 64u, 0);
+  if (dev->default_pipe == NULL) {
+    free(dev);
+    addresses[address] = 0;
+    return USBD_NOMEM;
+  }
+  if (speed != USB_SPEED_HIGH)
+    dev->default_pipe->max_packet = 8;
+  status = usbd_get_descriptor(dev, USB_DESC_DEVICE, 0, &dev->ddesc, 8, &got);
+  if (status == USBD_NORMAL_COMPLETION && got < 8)
+    status = USBD_SHORT_XFER;
+  if (status == USBD_NORMAL_COMPLETION) {
+    usb_setup_t req = { USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_DEVICE, USB_SET_ADDRESS,
+                        (uint16_t)address, 0, 0 };
+    dev->default_pipe->max_packet = dev->ddesc.max_packet_0 != 0 ? dev->ddesc.max_packet_0 : 8;
+    status = usbd_do_request(dev, &req, NULL, NULL);
+  }
+  if (status != USBD_NORMAL_COMPLETION) {
+    hcd_stats_t hs;
+    hcd_stats(&hs);
+    snprintf(line, sizeof line,
+             "USB: what is on port %u of device %u would not say what it is: %s (%s, %s; last "
+             "failed halt HCINT &%03X, HCCHAR &%08X, HCSPLT &%08X, HCTSIZ &%08X)", port,
+             parent != NULL ? parent->address : 0, usbd_errstr(status), speed_name(speed),
+             dev->tt_hub != 0 ? "through a split" : "not split", (unsigned)hs.last_hcint,
+             (unsigned)hs.last_hcchar, (unsigned)hs.last_hcsplt, (unsigned)hs.last_hctsiz);
+    usb_say(line);
+    free_device(dev);
+    return status;
+  }
+  usb_wait(1);                            /* USB gives it 2 milliseconds to settle */
+  dev->address = address;
+
+  status = usbd_get_descriptor(dev, USB_DESC_DEVICE, 0, &dev->ddesc, sizeof dev->ddesc, &got);
+  if (status == USBD_NORMAL_COMPLETION && got < sizeof dev->ddesc)
+    status = USBD_SHORT_XFER;
+  if (status == USBD_NORMAL_COMPLETION) {
+    usb_configuration_descriptor_t head;
+    status = usbd_get_descriptor(dev, USB_DESC_CONFIGURATION, 0, &head, sizeof head, &got);
+    if (status == USBD_NORMAL_COMPLETION && got >= sizeof head && head.total >= sizeof head) {
+      unsigned total = head.total > CDESC_MAX ? CDESC_MAX : head.total;
+      dev->cdesc = malloc(total);
+      if (dev->cdesc != NULL &&
+          usbd_get_descriptor(dev, USB_DESC_CONFIGURATION, 0, dev->cdesc, total, &got) ==
+              USBD_NORMAL_COMPLETION)
+        dev->cdesc_length = got;
+    }
+  }
+  if (status != USBD_NORMAL_COMPLETION) {
+    hcd_stats_t hs;
+    hcd_stats(&hs);
+    snprintf(line, sizeof line, "USB: device %u would not give its descriptors: %s (last "
+             "failed halt HCINT &%03X, HCSPLT &%08X, HCTSIZ &%08X)", address,
+             usbd_errstr(status), (unsigned)hs.last_hcint, (unsigned)hs.last_hcsplt,
+             (unsigned)hs.last_hctsiz);
+    usb_say(line);
+    free_device(dev);
+    return status;
+  }
+  get_string(dev, dev->ddesc.manufacturer_string, dev->vendor, sizeof dev->vendor);
+  get_string(dev, dev->ddesc.product_string, dev->product, sizeof dev->product);
+  parse_configuration(dev);
+
+  /* On the list before it is attached, so that a hub's children follow
+   * it in the order they were found. */
+  {
+    usbd_device_t **at = &devices;
+    while (*at != NULL)
+      at = &(*at)->next;
+    *at = dev;
+  }
+  log_device(dev);
+  probe_and_attach(dev);
+  if (made != NULL)
+    *made = dev;
+  return USBD_NORMAL_COMPLETION;
+}
+
+/* usb_disconnect_port: what is below it first, then its drivers, then
+ * its pipes and its address. */
+void usbd_disconnect(usbd_device_t *dev)
+{
+  char line[80];
+
+  for (usbd_device_t *child = devices; child != NULL; child = child->next)
+    if (child->parent == dev && !child->gone)
+      usbd_disconnect(child);
+  if (dev->gone)
+    return;
+  dev->gone = true;
+  for (unsigned i = 0; i < dev->interfaces; i++)
+    if (dev->iface[i].driver != NULL && dev->iface[i].driver->detach != NULL)
+      dev->iface[i].driver->detach(dev, dev->iface[i].softc);
+  if (dev->driver != NULL && dev->driver->detach != NULL)
+    dev->driver->detach(dev, dev->softc);
+  snprintf(line, sizeof line, "USB: device %u has gone", dev->address);
+  usb_say(line);
+  free_device(dev);
+  {
+    usbd_device_t **at = &devices;
+    while (*at != NULL && *at != dev)
+      at = &(*at)->next;
+    if (*at != NULL)
+      *at = dev->next;
+  }
+}

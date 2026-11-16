@@ -1,0 +1,666 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* The mouse (h.mousebuf): Kernel s.PMF.mouse and the mouse half of
+ * s.vdu.vdupointer, with the three mouse keys of s.PMF.key and IntKey.
+ *
+ *   mouse_start          MouseInit, s.PMF.mouse:31-54
+ *   mouse_button_change  MouseButtonChange, s.PMF.mouse:61-109
+ *   mouse_read           ReadMouse, s.PMF.mouse:127-186
+ *   process_xy           ProcessMouseXY, s.PMF.mouse:200-274
+ *   mouse_pointer_vector PointerVector, s.PMF.mouse:311-321 (Report)
+ *   mouse_key_vector     KeyVector, s.PMF.key:286-393, and IntKey's
+ *                        ProcessKRight/KCentre/KLeft and ProcessMouseButton
+ *                        (Internat.IntKey Source.IntKeyBody:664-680)
+ *   mouse_word           OS_Word 21,1 to 4: DoMouseBox, SetMouseMult,
+ *                        SetMousePosn, ReadMousePosn (s.vdu.vdupointer:
+ *                        240-322, 425-440, 498-523, 560-570)
+ *   mouse_set_rectangle  SetMouseRectangle, s.vdu.vdupointer:211-238
+ *   mouse_buffer_*       the buffer manager's insert, remove, count and
+ *                        purge on buffer 9 (s.PMF.Buffer; HWSupport.Buffers
+ *                        s.Buffers, s_InsertBlock 1596)
+ *
+ * The 32-bit kernel does all this with interrupts off; here it is one
+ * spin lock, which masks them on the CPU that holds it, and is never held
+ * across an event or a vector call.
+ *
+ * Not here, because nothing here needs them yet: PollPointer and
+ * MouseReporting (s.PMF.mouse:283-305), which ask a driver that has to be
+ * polled for its movement on every VSync (the USB driver reports its own,
+ * as usbmouse does); PointerV's WheelChange (:323-354) with the extra
+ * buttons and the scroll wheel; OS_Pointer (PointerSWI, :384), which the
+ * VDU driver answers today (Video.Render.VDU c.pointer); and of KeyV, the
+ * keyboard: reason 0 (GotKbId) and the characters a key makes (CurrKey,
+ * OldKey, GenerateChar), because a keyboard here gives its characters to
+ * the buffer itself (OS_Byte 153; Sources.HWSupport.USB c.keyboard). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "clock.h"
+#include "cmos.h"
+#include "events.h"
+#include "log.h"
+#include "mousebuf.h"
+#include "screen.h"
+#include "spinlock.h"
+#include "thread.h"
+
+/* KeyV's reasons (Programmer.HdrSrc hdr.Keyboard:51-53) and the mouse's
+ * three keys (:206-208). */
+#define KeyV_KeyUp        1u
+#define KeyV_KeyDown      2u
+#define KeyNo_LeftMouse   0x70u
+#define KeyNo_CentreMouse 0x71u
+#define KeyNo_RightMouse  0x72u
+
+/* PointerV's report (hdr.Pointer:41), and the word in R4 that says the
+ * position is absolute (s.PMF.mouse:188, Abso). */
+#define PointerReason_Report 3u
+#define ABSO 0x6F736241u
+
+/* KeysDown, a bit for each key (Kernel hdr.KeyWS:68, &300 bits), and the
+ * keyboard's id for Event_Keyboard: &FF until a keyboard gives one
+ * (KeyInit, s.PMF.key:69-71), which none does on KeyV here. */
+#define KEYS 0x300u
+
+static spinlock_t lock = SPINLOCK_INIT;
+
+/* Everything the 32-bit kernel keeps in KeyWorkSpace for the mouse. */
+typedef struct {
+  int32_t  mouse_x, mouse_y;                 /* MouseX, MouseY */
+  int32_t  bound_l, bound_b, bound_r, bound_t; /* MouseBounds: LCol, BRow, RCol, TRow */
+  int32_t  mult_x, mult_y;                   /* MouseXMult, MouseYMult */
+  uint8_t  mouse_buttons;                    /* MouseButtons */
+  uint8_t  my_mouse_buttons;                 /* IntKey's MyMouseButtons */
+  uint32_t keys_down[KEYS / 32];             /* KeysDown */
+  /* The buffer, as the buffer manager keeps one: in and out indices, and
+   * one byte always left empty so that in == out means empty. */
+  uint8_t  buff[MOUSE_BUFF_SIZE];
+  unsigned buff_in, buff_out;
+} mouse_t;
+
+static const uint8_t kb_id = 0xFF;          /* KbId */
+
+/* The mouse, and a copy of it for the self-test to use while the desktop
+ * is reading the real one (mouse_test_divert): the calls the test thread
+ * makes reach the copy, everyone else's the mouse.  The copy raises no
+ * events and wakes no waiter. */
+static mouse_t     the_mouse = { .mult_x = 1, .mult_y = 1 };
+static mouse_t     test_mouse;
+static const void *test_thread;             /* the thread diverted, or NULL */
+
+static void (*waiter)(void);
+
+/* Which mouse this thread's calls are about. */
+static mouse_t *mine(void)
+{
+  const void *t = __atomic_load_n(&test_thread, __ATOMIC_ACQUIRE);
+
+  return t != NULL && t == (const void *)thread_self() ? &test_mouse : &the_mouse;
+}
+
+/* The graphics origin, which the VDU driver keeps (OrgX, OrgY). */
+static void origin(int32_t *x, int32_t *y)
+{
+  screen_origin(x, y);
+}
+
+static int32_t sext16(uint32_t v)
+{
+  return (int32_t)(int16_t)(uint16_t)v;
+}
+
+static uint32_t metro_gnome(void)
+{
+  return (uint32_t)clock_centiseconds();
+}
+
+/* --- the buffer ----------------------------------------------------------- */
+
+/* Bytes in it, with the lock held (NewCnpV's count, s.PMF.Buffer:188-228). */
+static unsigned used(const mouse_t *m)
+{
+  return (m->buff_in - m->buff_out) & (MOUSE_BUFF_SIZE - 1);
+}
+
+/* A record in, with the lock held: false if it did not fit, and then it is
+ * lost, as the original loses it.  The buffer manager's block insert
+ * (s_InsertBlock, Buffers:1596-1690) puts in as many bytes as there is
+ * room for; here the room is always a whole number of records, since 63
+ * bytes is seven records exactly and records only ever go in and come
+ * out whole, so as many bytes as fit is the whole record or none of it. */
+static bool insert(mouse_t *m, const uint8_t record[MOUSE_RECORD])
+{
+  if (MOUSE_BUFF_SIZE - 1 - used(m) < MOUSE_RECORD)
+    return false;
+  for (unsigned i = 0; i < MOUSE_RECORD; i++) {
+    m->buff[m->buff_in] = record[i];
+    m->buff_in = (m->buff_in + 1) & (MOUSE_BUFF_SIZE - 1);
+  }
+  return true;
+}
+
+/* A record out, with the lock held: false if there is none (RemV's C set,
+ * s.PMF.mouse:140-142). */
+static bool take(mouse_t *m, uint8_t record[MOUSE_RECORD])
+{
+  if (used(m) < MOUSE_RECORD)
+    return false;
+  for (unsigned i = 0; i < MOUSE_RECORD; i++) {
+    record[i] = m->buff[m->buff_out];
+    m->buff_out = (m->buff_out + 1) & (MOUSE_BUFF_SIZE - 1);
+  }
+  return true;
+}
+
+unsigned mouse_buffer_count(void)
+{
+  mouse_t *m = mine();
+  uint64_t state = spinlock_acquire(&lock);
+  unsigned n = used(m);
+
+  spinlock_release(&lock, state);
+  return n;
+}
+
+/* Purge: in made equal to out (s.PMF.Buffer:206-209). */
+void mouse_buffer_flush(void)
+{
+  mouse_t *m = mine();
+  uint64_t state = spinlock_acquire(&lock);
+
+  m->buff_in = m->buff_out;
+  spinlock_release(&lock, state);
+}
+
+void mouse_waiter_set(void (*wake)(void))
+{
+  __atomic_store_n(&waiter, wake, __ATOMIC_RELEASE);
+}
+
+void mouse_test_divert(bool on)
+{
+  uint64_t state = spinlock_acquire(&lock);
+
+  if (on) {
+    /* A copy of where the mouse is, its box and multipliers, with no
+     * button down, no key down and nothing in its buffer. */
+    test_mouse = the_mouse;
+    test_mouse.mouse_buttons = 0;
+    test_mouse.my_mouse_buttons = 0;
+    for (unsigned i = 0; i < KEYS / 32; i++)
+      test_mouse.keys_down[i] = 0;
+    test_mouse.buff_in = test_mouse.buff_out = 0;
+  }
+  __atomic_store_n(&test_thread, on ? (const void *)thread_self() : NULL, __ATOMIC_RELEASE);
+  spinlock_release(&lock, state);
+}
+
+/* --- MouseInit, s.PMF.mouse:31-54 ----------------------------------------- */
+
+void mouse_start(void)
+{
+  /* The multiplier from CMOS, sign extended; one that would be zero is 1. */
+  int32_t  step = (int32_t)(int8_t)(uint8_t)cmos_read(CMOS_MOUSE_STEP);
+  uint64_t state;
+
+  if (step == 0)
+    step = 1;
+  state = spinlock_acquire(&lock);
+  the_mouse.mult_x = the_mouse.mult_y = step;
+  the_mouse.mouse_buttons = 0;
+  spinlock_release(&lock, state);
+  klog("mouse: the kernel keeps where it is, its box and its buttons; each change of "
+       "the buttons is queued in a buffer of %u bytes, %u bytes each, so %u at once; one "
+       "count of movement is %d OS units (MouseStep in CMOS)",
+       MOUSE_BUFF_SIZE, MOUSE_RECORD, (MOUSE_BUFF_SIZE - 1) / MOUSE_RECORD, (int)step);
+}
+
+/* --- MouseButtonChange, s.PMF.mouse:61-109 -------------------------------- */
+
+/* The original's order: MouseButtons stored, Event_Mouse raised with where
+ * the mouse is, then the record built from MouseX and MouseY loaded again
+ * and inserted (mouse:66-104).  The original does it all with interrupts
+ * off; here the event cannot be raised under the spin lock (EventV's
+ * claimants may take the RISC OS lock), so the store and the insert are
+ * two holds of it with the event between.
+ *
+ * That cannot put records out of order while there is one inserter: the
+ * changes come from the mouse driver's ticker, which the kernel's timer
+ * thread runs one call after another, so one change's insert is done
+ * before the next change's store.  A second inserter running at the same
+ * moment (a program calling KeyV itself on another CPU) could interleave
+ * the two holds of two changes and queue them in the other order.  It is
+ * not serialised further, because the only way to do it is to hold
+ * something across the event, and a claimant of EventV that is not
+ * SMP-safe takes the RISC OS lock there: a caller of KeyV that holds the
+ * RISC OS lock (a module that is not SMP-safe) would then wait for the
+ * first while the first waited for it. */
+static void button_change(mouse_t *m, unsigned buttons)
+{
+  uint64_t regs[10] = { 0 };
+  uint64_t state;
+  uint8_t  record[MOUSE_RECORD];
+  int32_t  ox, oy, x, y;
+  uint32_t time;
+  unsigned now;
+  void   (*wake)(void);
+
+  /* The extra buttons are kept: they are not the keyboard handler's. */
+  state = spinlock_acquire(&lock);
+  now = (buttons & 7u) | (m->mouse_buttons & ~7u);
+  m->mouse_buttons = (uint8_t)now;    /* for ReadMouse */
+  x = m->mouse_x;
+  y = m->mouse_y;
+  spinlock_release(&lock, state);
+
+  time = metro_gnome();               /* the monotonic one */
+
+  /* Event_Mouse: R1, R2 where, from the graphics origin; R3 the buttons;
+   * R4 the time.  Not for the self-test's copy. */
+  if (m == &the_mouse) {
+    origin(&ox, &oy);
+    regs[0] = Event_Mouse;
+    regs[1] = (uint64_t)(int64_t)(x - ox);
+    regs[2] = (uint64_t)(int64_t)(y - oy);
+    regs[3] = now & 0xFFu;
+    regs[4] = time;
+    (void)event_raise(regs);
+  }
+
+  /* Nine bytes: x and y, loaded again, the low 16 bits of each; the
+   * buttons; the time, low byte first (TMD 26-Feb-93: knocking off the
+   * top bits of x so that a negative x does not spoil y). */
+  state = spinlock_acquire(&lock);
+  x = m->mouse_x;
+  y = m->mouse_y;
+  record[0] = (uint8_t)x;
+  record[1] = (uint8_t)(x >> 8);
+  record[2] = (uint8_t)y;
+  record[3] = (uint8_t)(y >> 8);
+  record[4] = (uint8_t)now;
+  record[5] = (uint8_t)time;
+  record[6] = (uint8_t)(time >> 8);
+  record[7] = (uint8_t)(time >> 16);
+  record[8] = (uint8_t)(time >> 24);
+  (void)insert(m, record);
+  spinlock_release(&lock, state);
+
+  wake = __atomic_load_n(&waiter, __ATOMIC_ACQUIRE);
+  if (wake != NULL && m == &the_mouse)
+    wake();
+}
+
+void mouse_button_change(unsigned buttons)
+{
+  button_change(mine(), buttons);
+}
+
+/* --- ReadMouse, s.PMF.mouse:127-186 --------------------------------------- */
+
+void mouse_read(int32_t *x, int32_t *y, uint32_t *buttons, uint32_t *time)
+{
+  mouse_t *m = mine();
+  uint8_t  record[MOUSE_RECORD];
+  uint64_t state = spinlock_acquire(&lock);
+  int32_t  ox, oy;
+
+  if (take(m, record)) {
+    *x = sext16(record[0] | (uint32_t)record[1] << 8);
+    *y = sext16(record[2] | (uint32_t)record[3] << 8);
+    *buttons = record[4];
+    *time = record[5] | (uint32_t)record[6] << 8 | (uint32_t)record[7] << 16 |
+            (uint32_t)record[8] << 24;
+    /* Inside the box as it is now (12-Aug-88), so that changing the box
+     * needs no flush. */
+    if (*x < m->bound_l) *x = m->bound_l;
+    if (*x > m->bound_r) *x = m->bound_r;
+    if (*y < m->bound_b) *y = m->bound_b;
+    if (*y > m->bound_t) *y = m->bound_t;
+  } else {
+    *buttons = m->mouse_buttons;
+    *time = metro_gnome();
+    *x = m->mouse_x;
+    *y = m->mouse_y;
+  }
+  spinlock_release(&lock, state);
+  origin(&ox, &oy);                   /* after clipping */
+  *x -= ox;
+  *y -= oy;
+}
+
+void mouse_position(int32_t *x, int32_t *y)
+{
+  uint64_t state = spinlock_acquire(&lock);
+
+  *x = the_mouse.mouse_x;
+  *y = the_mouse.mouse_y;
+  spinlock_release(&lock, state);
+}
+
+void mouse_box(int32_t box[4])
+{
+  uint64_t state = spinlock_acquire(&lock);
+
+  box[0] = the_mouse.bound_l;
+  box[1] = the_mouse.bound_b;
+  box[2] = the_mouse.bound_r;
+  box[3] = the_mouse.bound_t;
+  spinlock_release(&lock, state);
+}
+
+/* --- ProcessMouseXY, s.PMF.mouse:200-274 ---------------------------------- */
+
+/* One axis of a movement: the delta in the top 16 bits times the
+ * multiplier, added to where it is in the top 16 bits, and the result
+ * brought back down with its sign, so that it wraps at 16 bits as the
+ * original's does; then kept inside low to high. */
+static int32_t move_axis(int32_t at, int32_t delta, int32_t mult, int32_t low,
+                         int32_t high)
+{
+  uint32_t v = ((uint32_t)delta << 16) * (uint32_t)mult + ((uint32_t)at << 16);
+  int32_t  r = (int32_t)v >> 16;
+
+  if (r < low)
+    r = low;
+  if (high < r)
+    r = high;
+  return r;
+}
+
+static void process_xy(mouse_t *m, int32_t x, int32_t y, bool absolute)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  int32_t  was_x = m->mouse_x, was_y = m->mouse_y;
+  void   (*wake)(void);
+
+  if (absolute) {
+    /* The bottom 16 bits of each, sign extended, kept inside the box. */
+    x = sext16((uint32_t)x);
+    y = sext16((uint32_t)y);
+    if (x < m->bound_l) x = m->bound_l;
+    if (m->bound_r < x) x = m->bound_r;
+    m->mouse_x = x;
+    if (y < m->bound_b) y = m->bound_b;
+    if (m->bound_t < y) y = m->bound_t;
+    m->mouse_y = y;
+  } else {
+    if (x != 0)
+      m->mouse_x = move_axis(m->mouse_x, x, m->mult_x, m->bound_l, m->bound_r);
+    if (y != 0)
+      m->mouse_y = move_axis(m->mouse_y, y, m->mult_y, m->bound_b, m->bound_t);
+  }
+  was_x ^= m->mouse_x;
+  was_y ^= m->mouse_y;
+  spinlock_release(&lock, state);
+
+  /* Not the original's: a mouse that has moved wakes the waiter as a
+   * change of its buttons does, because the Wimp here sleeps in Wimp_Poll
+   * and the 32-bit one reads the mouse on every pass (h.inputword). */
+  wake = __atomic_load_n(&waiter, __ATOMIC_ACQUIRE);
+  if (wake != NULL && m == &the_mouse && (was_x | was_y) != 0)
+    wake();
+}
+
+void mouse_report_xy(int x, int y)
+{
+  process_xy(mine(), x, y, false);
+}
+
+void mouse_report_absolute(int x, int y)
+{
+  process_xy(mine(), x, y, true);
+}
+
+/* --- PointerVector, s.PMF.mouse:311-321 ----------------------------------- */
+
+/* Report: R1 the device, R2 and R3 the movement, R4 "Abso" if it is a
+ * position. */
+void mouse_pointer_vector(uint64_t regs[10])
+{
+  if (regs[0] != PointerReason_Report)
+    return;
+  process_xy(mine(), (int32_t)regs[2], (int32_t)regs[3], (uint32_t)regs[4] == ABSO);
+}
+
+/* --- KeyVector, s.PMF.key:286-393 ----------------------------------------- */
+
+/* R0 KeyUp or KeyDown, R1 the key.  A key that goes up when it is already
+ * up, or down when it is already down, is nothing to do (the keyboard was
+ * reinitialised); otherwise its bit in KeysDown changes, Event_Keyboard is
+ * raised, and if it is one of the mouse's three keys IntKey's special code
+ * for it changes MyMouseButtons and calls MouseButtonChange, which is the
+ * first entry of the kernel's ReturnVector (s.PMF.key:610-612). */
+void mouse_key_vector(uint64_t regs[10])
+{
+  mouse_t *m = mine();
+  uint64_t ev[10] = { 0 };
+  unsigned reason = (unsigned)regs[0];
+  unsigned key = (unsigned)regs[1];
+  unsigned down, bit = 0, buttons = 0;
+  uint64_t state;
+
+  if (reason != KeyV_KeyUp && reason != KeyV_KeyDown)
+    return;                           /* claimed: nothing to do */
+  down = reason - 1;
+
+  state = spinlock_acquire(&lock);
+  if (key < KEYS) {
+    uint32_t mask = 0x80000000u >> (key & 31);   /* index 0 is the top bit */
+    uint32_t *word = &m->keys_down[key >> 5];
+
+    if (((*word & mask) != 0) == (down != 0)) {
+      spinlock_release(&lock, state);
+      return;
+    }
+    *word ^= mask;
+  }
+  /* ProcessKRight, ProcessKCentre, ProcessKLeft: bits 0, 1 and 2. */
+  if (key == KeyNo_RightMouse)
+    bit = 1;
+  else if (key == KeyNo_CentreMouse)
+    bit = 2;
+  else if (key == KeyNo_LeftMouse)
+    bit = 4;
+  if (bit != 0) {
+    if (down)
+      m->my_mouse_buttons |= (uint8_t)bit;
+    else
+      m->my_mouse_buttons &= (uint8_t)~bit;
+    buttons = m->my_mouse_buttons;
+  }
+  spinlock_release(&lock, state);
+
+  /* KeyboardEvent, s.PMF.key:395-409: R1 up or down, R2 the key, R3 the
+   * keyboard's id.  Not for the self-test's copy. */
+  if (m == &the_mouse) {
+    ev[0] = Event_Keyboard;
+    ev[1] = down;
+    ev[2] = key;
+    ev[3] = kb_id;
+    (void)event_raise(ev);
+  }
+
+  if (bit != 0)
+    button_change(m, buttons);
+}
+
+/* Is a low-level key down?  KeysDown as KeyV keeps it, read for INKEY of
+ * a negative number (c.inkeytran, BBCScanKeys:02, "look up in
+ * KeysDown"). */
+bool mouse_key_down(unsigned key)
+{
+  mouse_t *m = mine();
+  bool     down;
+  uint64_t state;
+
+  if (key >= KEYS)
+    return false;
+  state = spinlock_acquire(&lock);
+  down = (m->keys_down[key >> 5] & (0x80000000u >> (key & 31))) != 0;
+  spinlock_release(&lock, state);
+  return down;
+}
+
+/* --- SetMouseRectangle, s.vdu.vdupointer:211-238 -------------------------- */
+
+/* The box made the display, from 0,0 to ((XWindLimit + 1) << XEigFactor)
+ * - 1 and the same for y, and the mouse put in its centre, half of
+ * (XWindLimit + 1) << XEigFactor, with no graphics origin anywhere
+ * (SetMousePosnRegs, :229-231, which flushes the buffer, then
+ * DoMouseBoxRegs, which brings the mouse inside). */
+void mouse_set_rectangle(int32_t x_wind_limit, int32_t y_wind_limit, unsigned x_eig,
+                         unsigned y_eig)
+{
+  int32_t  width = (x_wind_limit + 1) << x_eig, height = (y_wind_limit + 1) << y_eig;
+  uint64_t state = spinlock_acquire(&lock);
+  mouse_t *m = &the_mouse;
+
+  m->mouse_x = width >> 1;
+  m->mouse_y = height >> 1;
+  m->buff_in = m->buff_out;
+  m->bound_l = 0;
+  m->bound_b = 0;
+  m->bound_r = width - 1;
+  m->bound_t = height - 1;
+  if (m->mouse_x < m->bound_l) m->mouse_x = m->bound_l;
+  if (m->bound_r < m->mouse_x) m->mouse_x = m->bound_r;
+  if (m->mouse_y < m->bound_b) m->mouse_y = m->bound_b;
+  if (m->bound_t < m->mouse_y) m->mouse_y = m->bound_t;
+  spinlock_release(&lock, state);
+}
+
+/* --- OS_Word 21, reasons 1 to 4, s.vdu.vdupointer ------------------------- */
+
+static uint32_t half_at(const uint8_t *b, unsigned at)
+{
+  return b[at] | (uint32_t)b[at + 1] << 8;
+}
+
+/* GetCoordPair, vdupointer:456-496: two 16-bit coordinates at block+1, the
+ * graphics origin added, each sign extended. */
+static void get_coord_pair(const uint8_t *block, int32_t *x, int32_t *y)
+{
+  int32_t ox, oy;
+
+  origin(&ox, &oy);
+  *x = sext16(half_at(block, 1) + (uint32_t)ox);
+  *y = sext16(half_at(block, 3) + (uint32_t)oy);
+}
+
+/* StoreCoordPair, vdupointer:530-556: the graphics origin taken off, and
+ * the two stored as 16 bits at block+1. */
+static void store_coord_pair(uint8_t *block, int32_t x, int32_t y)
+{
+  int32_t ox, oy;
+
+  origin(&ox, &oy);
+  x -= ox;
+  y -= oy;
+  block[1] = (uint8_t)x;
+  block[2] = (uint8_t)(x >> 8);
+  block[3] = (uint8_t)y;
+  block[4] = (uint8_t)(y >> 8);
+}
+
+unsigned mouse_word_size(unsigned reason, bool *write)
+{
+  *write = reason == 4;
+  switch (reason) {
+    case 1: return 9;                 /* left, bottom, right, top */
+    case 2: return 3;                 /* two multipliers */
+    case 3: return 5;                 /* x, y */
+    case 4: return 5;                 /* x, y written */
+    default: return 0;
+  }
+}
+
+bool mouse_word(uint8_t *block)
+{
+  mouse_t *m = mine();
+  uint64_t state;
+
+  switch (block[0]) {
+    case 1: {
+      /* DoMouseBox, vdupointer:240-322: left, bottom, right, top, the
+       * origin added and each sign extended; a box whose right is left of
+       * its left or whose top is below its bottom is ignored.  Where the
+       * mouse is is brought inside the new box. */
+      int32_t ox, oy, l, b, r, t;
+
+      origin(&ox, &oy);
+      l = sext16(half_at(block, 1) + (uint32_t)ox);
+      b = sext16(half_at(block, 3) + (uint32_t)oy);
+      r = sext16(half_at(block, 5) + (uint32_t)ox);
+      t = sext16(half_at(block, 7) + (uint32_t)oy);
+      if (r < l || t < b)
+        return true;
+      state = spinlock_acquire(&lock);
+      m->bound_l = l;
+      m->bound_b = b;
+      m->bound_r = r;
+      m->bound_t = t;
+      if (m->mouse_x < l) m->mouse_x = l;
+      if (r < m->mouse_x) m->mouse_x = r;
+      if (m->mouse_y < b) m->mouse_y = b;
+      if (t < m->mouse_y) m->mouse_y = t;
+      spinlock_release(&lock, state);
+      return true;
+    }
+
+    case 2:
+      /* SetMouseMult, vdupointer:425-440: two signed bytes. */
+      state = spinlock_acquire(&lock);
+      m->mult_x = (int8_t)block[1];
+      m->mult_y = (int8_t)block[2];
+      spinlock_release(&lock, state);
+      return true;
+
+    case 3: {
+      /* SetMousePosn, vdupointer:498-523: only a point inside the box, and
+       * then the buffer is flushed (SetMousePosnRegs, FlushMouse). */
+      int32_t x, y;
+
+      get_coord_pair(block, &x, &y);
+      state = spinlock_acquire(&lock);
+      if (x >= m->bound_l && m->bound_r >= x && y >= m->bound_b && m->bound_t >= y) {
+        m->mouse_x = x;
+        m->mouse_y = y;
+        m->buff_in = m->buff_out;
+      }
+      spinlock_release(&lock, state);
+      return true;
+    }
+
+    case 4: {
+      /* ReadMousePosn, vdupointer:560-570: where it is, not the buffer. */
+      int32_t x, y;
+
+      state = spinlock_acquire(&lock);
+      x = m->mouse_x;
+      y = m->mouse_y;
+      spinlock_release(&lock, state);
+      store_coord_pair(block, x, y);
+      return true;
+    }
+
+    default:
+      return false;
+  }
+}

@@ -1,0 +1,100 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# The Filer: a program (Tools.mk.program/ld), carried as a file by a
+# module of its own (Tools.mk.resources/mk), which is how a program
+# reaches a machine with no disc.
+#
+#   gmake          build work/Filer (the module) and work/FilerTask
+#   gmake clean
+
+include ../../../Tools/mk/aarch64.mk
+
+TOOLS    := ../../../Tools
+BIN      := $(TOOLS)/work/bin
+CLIB     := ../../Lib/CLib
+WORK     := work
+OBJ      := $(WORK)/o
+
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(WORK)/inc -I$(OBJ) -I$(CLIB)/$(WORK)/inc
+
+LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+
+.PHONY: all headers libraries tools clean FORCE
+.SECONDARY:
+
+all: $(WORK)/Filer
+
+headers:
+	$(call link_headers,$(WORK)/inc)
+
+libraries: $(LIBRARIES)
+
+$(LIBRARIES): FORCE
+	@$(MAKE) -s -C $(patsubst %/$(WORK)/,%,$(dir $@))
+
+tools:
+	@$(MAKE) -s -C $(TOOLS)
+
+FORCE:
+
+$(OBJ)/FilerHdr.s $(OBJ)/FilerHdr.h &: cmhg/FilerHdr VersionNum | tools libraries
+	@mkdir -p $(OBJ)
+	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/FilerHdr.s -d $(OBJ)/FilerHdr.h cmhg/FilerHdr
+
+$(OBJ)/FilerHdr.o: $(OBJ)/FilerHdr.s
+	$(AS) -o $@ $<
+
+$(OBJ)/%.o: c/% $(OBJ)/FilerHdr.h | libraries headers
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# The Filer itself: an ELF program at &8000, entered at the C library's
+# _start.
+TASK_OBJS := $(OBJ)/filer.o $(OBJ)/dir.o $(OBJ)/clicks.o $(OBJ)/menu.o $(OBJ)/action.o \
+             $(OBJ)/recache.o \
+             $(OBJ)/keys.o $(OBJ)/rename.o $(OBJ)/close.o $(OBJ)/cpm.o $(OBJ)/discmenu.o
+
+$(WORK)/FilerTask: $(TASK_OBJS) $(PROGRAM_LD) $(LIBRARIES)
+	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(TASK_OBJS) \
+	      $(LIBRARIES) $(LIBGCC)
+
+# Without its debugging information, and typed &E1F by its name, which is
+# what makes *Run run it (Tools.resgen).
+$(WORK)/Filer,e1f: $(WORK)/FilerTask
+	$(CROSS)strip -o $@ $<
+
+RES_NAME  := Filer
+RES_FILES :=
+RES_EXTRA := $(WORK)/Filer,e1f Resources.Filer.Filer \
+             Resources/UK/Templates,fec Resources.Filer.Templates \
+             Resources/UK/Messages Resources.Filer.Messages
+include $(TOOLS)/mk/resources.mk
+
+all: $(RES_SOURCES)
+
+$(WORK)/Filer.elf: $(OBJ)/FilerHdr.o $(OBJ)/module.o $(OBJ)/command.o $(OBJ)/upcall.o \
+                   $(OBJ)/resources.s.o \
+                   $(TOOLS)/mk/module.ld $(LIBRARIES)
+	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ \
+	      $(OBJ)/FilerHdr.o $(OBJ)/module.o $(OBJ)/command.o $(OBJ)/upcall.o \
+	      $(OBJ)/resources.s.o $(LIBRARIES) $(LIBGCC)
+
+$(WORK)/Filer: $(WORK)/Filer.elf | tools
+	$(BIN)/modlink -o $@ $<
+
+-include $(wildcard $(OBJ)/*.d)
+
+clean:
+	rm -rf $(WORK)

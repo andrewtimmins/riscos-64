@@ -1,0 +1,495 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The chip (h.bcm): the BCM43455's Bluetooth brought up as Linux brings
+ * it up on a Pi 3B+, through hci_bcm.c (the UART protocol), btbcm.c (the
+ * Broadcom setup) and hci_serdev.c (the order of the rates):
+ *
+ *   1. Power: BT_ON, line 0 of the firmware's GPIO expander
+ *      (bcm271x-rpi-bt.dtsi shutdown-gpios = <&expgpio 0>), which
+ *      gpio-raspberrypi-exp.c sets through the mailbox as GPIO 128 + 0
+ *      (RPI_EXP_GPIO_BASE) with RPI_FIRMWARE_SET_GPIO_STATE.  Off, then
+ *      on, each followed by 100 ms "for device to power on and come out
+ *      of reset" (hci_bcm.c bcm_gpio_set_power); while it comes on, RTS
+ *      is held off and flow control is off (bcm43438_device_data
+ *      .drive_rts_on_open, bcm_open: hci_uart_set_flow_control(hu, true),
+ *      then false).
+ *   2. Rates: the chip starts at 115200 (bcm_proto.init_speed); before
+ *      setup, hci_uart_setup asks for the operating speed, max-speed
+ *      3000000 (bcm271x-rpi-bt.dtsi), with the vendor command Update
+ *      UART Baud Rate &FC18 (bcm_set_baudrate; no clock change below
+ *      3000001), and moves the host's UART to it.
+ *   3. btbcm_initialize: HCI_Reset and 100 ms (btbcm_reset); Read Local
+ *      Version; btbcm_read_info: Read Verbose Config &FC79 (the chip id),
+ *      Read Controller Features &FC6E; the local name; the subversion's
+ *      name from bcm_uart_subver_table (&6119 is BCM4345C0), so the file
+ *      "BCM4345C0.hcd"; btbcm_patchram: Download Minidriver &FC2E, 50 ms,
+ *      each command in the file as it is, 250 ms.
+ *   4. bcm_setup after the patch: the host back to 115200 (the patch
+ *      restarts the chip's UART), &FC18 to 3000000 and the host after it.
+ *   5. btbcm_finalize: btbcm_initialize again (reset, version, no patch
+ *      this time), btbcm_check_bdaddr: Read BD_ADDR, and the address is
+ *      checked against the chip's default (BDADDR_BCM4345C0).
+ *   6. The host's own setup, hci_sync.c's init stages for BR/EDR: Read
+ *      Buffer Size, Read Local Features, Read Local Supported Commands,
+ *      the event mask (hci_set_event_mask_sync), Simple Pairing Mode on,
+ *      the inquiry mode (2, extended, if the features say so, else 1
+ *      with RSSI), the class of device (a desktop computer: major 1,
+ *      minor 1), the local name, the default link policy (role switch,
+ *      hold, sniff and park as the features allow,
+ *      hci_setup_link_policy_sync: a keyboard asks for sniff mode to
+ *      save its battery).  Page scan, so that paired devices can come
+ *      back, is turned on by c.module once the pairings are readable,
+ *      as bluetoothd loads its link keys before the adapter is powered
+ *      on and made connectable. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bcm.h"
+#include "bt.h"
+#include "conn.h"
+#include "hci.h"
+#include "inquiry.h"
+#include "kernel.h"
+#include "l2cap.h"
+#include "le.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "store.h"
+#include "string.h"
+#include "swis.h"
+#include "uart.h"
+
+#define TAG_GET_GPIO_STATE  0x00030041u     /* RPI_FIRMWARE_GET_GPIO_STATE */
+#define TAG_SET_GPIO_STATE  0x00038041u     /* RPI_FIRMWARE_SET_GPIO_STATE */
+#define TAG_GET_GPIO_CONFIG 0x00030043u     /* RPI_FIRMWARE_GET_GPIO_CONFIG */
+#define TAG_SET_GPIO_CONFIG 0x00038043u     /* RPI_FIRMWARE_SET_GPIO_CONFIG */
+#define EXP_GPIO_DIR_OUT    1u              /* RPI_EXP_GPIO_DIR_OUT */
+#define EXP_GPIO_BASE      128u             /* RPI_EXP_GPIO_BASE */
+#define BT_ON              0u               /* expgpio line 0 */
+#define INIT_SPEED         115200u
+#define OPER_SPEED         3000000u
+#define INIT_TIMEOUT_MS    10000u           /* HCI_INIT_TIMEOUT */
+#define PATCH_FILE         "Resources:$.Resources.Bluetooth.BCM4345C0"
+#define LOCAL_NAME         "RiscOS-64"
+
+#define OP_BCM_UPDATE_BAUD   0xFC18u
+#define OP_BCM_MINIDRV       0xFC2Eu
+#define OP_BCM_VERBOSE_CFG   0xFC79u
+#define OP_BCM_CTRL_FEATURES 0xFC6Eu
+
+bcm_info_t bcm;
+
+/* bcm_uart_subver_table, the entries for the Pi's chips. */
+static const struct { uint16_t subver; const char *name; } subvers[] = {
+  { 0x6119, "BCM4345C0" }, { 0x6606, "BCM4345C5" }, { 0x2209, "BCM43430A1" },
+  { 0x2122, "BCM4343A0" }, { 0x230f, "BCM4356A2" }, { 0x4106, "BCM4335A0" },
+};
+
+/* BDADDR_BCM4345C0, the address of a chip nobody has given one. */
+static const uint8_t default_4345c0[6] = { 0xac, 0x1f, 0x00, 0xc0, 0x45, 0x43 };
+
+static bool fail(const char *why)
+{
+  bcm.state = BT_FAILED;
+  snprintf(bcm.why, sizeof bcm.why, "%s", why);
+  bt_log("bring-up failed: %s", why);
+  return false;
+}
+
+/* gpio-raspberrypi-exp.c as gpiolib drives it for a shutdown line got
+ * with GPIOD_OUT_LOW and then set: rpi_exp_gpio_dir_out (GET_GPIO_CONFIG
+ * for the polarity, kept; SET_GPIO_CONFIG output with the value), and
+ * rpi_exp_gpio_set (SET_GPIO_STATE).  Linux judges each by the status the
+ * firmware writes in the first word ("if (ret || set.gpio != 0)") and
+ * does not look at the tag's response bit; this firmware answers the two
+ * SET tags without that bit, which the HAL's mailbox takes as not
+ * answered (and so gives back nothing).  So, as rpi_exp_gpio_get does,
+ * the line is read back with GET_GPIO_STATE, which is answered properly,
+ * and that is what says whether it took. */
+static bool configured;
+
+static bool get_state(uint32_t *state)
+{
+  uint32_t w[2] = { EXP_GPIO_BASE + BT_ON, 0 };
+
+  if (!bt_property(TAG_GET_GPIO_STATE, w, 2, 2) || w[0] != 0)
+    return false;
+  *state = w[1];
+  return true;
+}
+
+static bool power(bool on)
+{
+  uint32_t w[6], state = 0xFFu;
+  bool     got;
+
+  if (!configured) {
+    memset(w, 0, sizeof w);
+    w[0] = EXP_GPIO_BASE + BT_ON;
+    if (bt_property(TAG_GET_GPIO_CONFIG, w, 5, 5) && w[0] == 0) {
+      uint32_t polarity = w[2];
+      bt_log("BT_ON (expander GPIO %u): direction %u, polarity %u", EXP_GPIO_BASE + BT_ON,
+             (unsigned)w[1], (unsigned)polarity);
+      memset(w, 0, sizeof w);
+      w[0] = EXP_GPIO_BASE + BT_ON;
+      w[1] = EXP_GPIO_DIR_OUT;
+      w[2] = polarity;
+      w[5] = on ? 1u : 0u;
+      (void)bt_property(TAG_SET_GPIO_CONFIG, w, 6, 6);
+      configured = true;
+    }
+  }
+  w[0] = EXP_GPIO_BASE + BT_ON;
+  w[1] = on ? 1u : 0u;
+  (void)bt_property(TAG_SET_GPIO_STATE, w, 2, 2);
+  got = get_state(&state);
+  bt_log("BT_ON: set to %u; read back %s %u", on ? 1u : 0u, got ? "as" : "FAILED,", (unsigned)state);
+  bt_sleep_us(110000u);                     /* usleep_range(100000, 120000) */
+  return got && state == (on ? 1u : 0u);
+}
+
+void bcm_power_off(void)
+{
+  uint32_t w[2] = { EXP_GPIO_BASE + BT_ON, 0u };
+
+  (void)bt_property(TAG_SET_GPIO_STATE, w, 2, 2);
+}
+
+/* A command waited for, its status checked; the reply kept if wanted. */
+static bool sync_ok(uint16_t op, const void *p, size_t n, uint8_t *reply, size_t most,
+                    size_t *got, const char *what)
+{
+  int  status = hci_cmd_sync(op, p, n, reply, most, got, INIT_TIMEOUT_MS);
+  char why[96];
+
+  if (status == 0)
+    return true;
+  if (status < 0)
+    snprintf(why, sizeof why, "%s (&%04X): no answer", what, (unsigned)op);
+  else
+    snprintf(why, sizeof why, "%s (&%04X): HCI status &%02X", what, (unsigned)op,
+             (unsigned)status);
+  return fail(why);
+}
+
+/* bcm_set_baudrate then host_set_baudrate. */
+static bool oper_speed(void)
+{
+  uint8_t p[6];
+
+  put16(p, 0);
+  p[2] = (uint8_t)OPER_SPEED;
+  p[3] = (uint8_t)(OPER_SPEED >> 8);
+  p[4] = (uint8_t)(OPER_SPEED >> 16);
+  p[5] = (uint8_t)(OPER_SPEED >> 24);
+  if (!sync_ok(OP_BCM_UPDATE_BAUD, p, 6, NULL, 0, NULL, "Update UART Baud Rate"))
+    return false;
+  if (!uart_set_rate(OPER_SPEED))
+    return fail("the PL011's clock cannot make 3000000 baud");
+  uart_flush();
+  hci_reset_state();
+  return true;
+}
+
+static bool reset(void)
+{
+  if (!sync_ok(HCI_OP_RESET, NULL, 0, NULL, 0, NULL, "HCI_Reset"))
+    return false;
+  bt_sleep_us(100000u);                     /* "100 msec delay for module to complete reset" */
+  return true;
+}
+
+static bool read_version(void)
+{
+  uint8_t r[16];
+  size_t  got = 0;
+
+  if (!sync_ok(HCI_OP_READ_LOCAL_VERSION, NULL, 0, r, sizeof r, &got, "Read Local Version"))
+    return false;
+  if (got < 9)
+    return fail("Read Local Version: short answer");
+  bcm.hci_ver = r[1];
+  bcm.hci_rev = get16(r + 2);
+  bcm.lmp_ver = r[4];
+  bcm.manufacturer = get16(r + 5);
+  bcm.lmp_subver = get16(r + 7);
+  snprintf(bcm.chip, sizeof bcm.chip, "BCM");
+  for (size_t i = 0; i < sizeof subvers / sizeof subvers[0]; i++)
+    if (subvers[i].subver == bcm.lmp_subver)
+      snprintf(bcm.chip, sizeof bcm.chip, "%s", subvers[i].name);
+  bt_log("%s (%03u.%03u.%03u) build %04u, HCI %u rev &%04X, LMP %u, manufacturer %u", bcm.chip,
+         (bcm.lmp_subver & 0xE000u) >> 13, (bcm.lmp_subver & 0x1F00u) >> 8, bcm.lmp_subver & 0xFFu,
+         bcm.hci_rev & 0x0FFFu, bcm.hci_ver, bcm.hci_rev, bcm.lmp_ver, bcm.manufacturer);
+  return true;
+}
+
+static bool read_info(void)
+{
+  uint8_t r[260];
+  size_t  got = 0;
+
+  if (!sync_ok(OP_BCM_VERBOSE_CFG, NULL, 0, r, sizeof r, &got, "Read Verbose Config"))
+    return false;
+  if (got >= 2)
+    bcm.chip_id = r[1];
+  bt_log("BCM: chip id %u", bcm.chip_id);
+  if (!sync_ok(OP_BCM_CTRL_FEATURES, NULL, 0, r, sizeof r, &got, "Read Controller Features"))
+    return false;
+  if (!sync_ok(HCI_OP_READ_LOCAL_NAME, NULL, 0, r, sizeof r, &got, "Read Local Name"))
+    return false;
+  if (got > 1) {
+    size_t c = 0;
+    while (c < got - 1 && c < sizeof bcm.name - 1 && r[1 + c] != 0)
+      c++;
+    memcpy(bcm.name, r + 1, c);
+    bcm.name[c] = '\0';
+  }
+  bt_log("BCM: %s", bcm.name);
+  return true;
+}
+
+static bool patchram(void)
+{
+  long             length = 0, type = 0;
+  uint8_t         *file;
+  size_t           i = 0;
+  uint64_t         start;
+  _kernel_oserror *e;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, PATCH_FILE, &type, &length) != NULL ||
+      type != 1 || length <= 0)
+    return fail("the patch " PATCH_FILE " is not there");
+  if ((file = malloc((size_t)length)) == NULL)
+    return fail("no memory for the patch");
+  if ((e = _swix(OS_File, _INR(0, 3), 16L, PATCH_FILE, file, 0L)) != NULL) {
+    free(file);
+    return fail("the patch could not be read");
+  }
+  start = bt_now_us();
+  bt_log("BCM4345C0 'BCM4345C0.hcd' Patch, %ld bytes", length);
+  if (!sync_ok(OP_BCM_MINIDRV, NULL, 0, NULL, 0, NULL, "Download Minidriver")) {
+    free(file);
+    return false;
+  }
+  bt_sleep_us(50000u);                      /* "50 msec delay after Download Minidrv completes" */
+  bcm.patch_commands = 0;
+  while (i + 3 <= (size_t)length) {
+    uint16_t op = get16(file + i);
+    size_t   n = file[i + 2];
+    if (i + 3 + n > (size_t)length) {
+      free(file);
+      return fail("BCM: Patch is corrupted");
+    }
+    if (!sync_ok(op, file + i + 3, n, NULL, 0, NULL, "Patch command")) {
+      free(file);
+      return false;
+    }
+    bcm.patch_commands++;
+    i += 3 + n;
+  }
+  free(file);
+  bt_sleep_us(250000u);                     /* "250 msec delay after Launch Ram completes" */
+  bcm.patch_bytes = (unsigned)length;
+  bcm.patch_ms = (uint32_t)((bt_now_us() - start) / 1000u);
+  bt_log("patch loaded: %u commands in %u ms", bcm.patch_commands, (unsigned)bcm.patch_ms);
+  return true;
+}
+
+static bool read_bdaddr(void)
+{
+  uint8_t r[8];
+  size_t  got = 0;
+  char    t[BDADDR_TEXT];
+
+  if (!sync_ok(HCI_OP_READ_BD_ADDR, NULL, 0, r, sizeof r, &got, "Read BD_ADDR"))
+    return false;
+  if (got < 7)
+    return fail("Read BD_ADDR: short answer");
+  memcpy(bcm.addr.b, r + 1, 6);
+  bt_addr_text(&bcm.addr, t);
+  if (memcmp(bcm.addr.b, default_4345c0, 6) == 0)
+    bt_log("BCM: using default device address (%s): the chip has none of its own", t);
+  else
+    bt_log("BD_ADDR %s", t);
+  return true;
+}
+
+void bcm_scan(bool page, bool inquiry)
+{
+  uint8_t s = (uint8_t)((inquiry ? 1u : 0u) | (page ? 2u : 0u));
+
+  bcm.connectable = page;
+  (void)hci_cmd(HCI_OP_WRITE_SCAN_ENABLE, &s, 1);
+}
+
+static bool host_setup(void)
+{
+  uint8_t r[16], p[248];
+  size_t  got = 0;
+  uint8_t events[8] = { 0xff, 0xff, 0xfb, 0xff, 0x00, 0x00, 0x00, 0x00 };
+  bool    ssp, ext_inq, rssi_inq;
+
+  if (!sync_ok(HCI_OP_READ_BUFFER_SIZE, NULL, 0, r, sizeof r, &got, "Read Buffer Size"))
+    return false;
+  if (got >= 8) {
+    bcm.acl_mtu = get16(r + 1);
+    bcm.acl_packets = get16(r + 4);
+    hci_set_acl_limits(bcm.acl_mtu, bcm.acl_packets);
+  }
+  if (!sync_ok(HCI_OP_READ_LOCAL_FEATURES, NULL, 0, r, sizeof r, &got, "Read Local Features"))
+    return false;
+  if (got >= 9)
+    memcpy(bcm.features, r + 1, 8);
+  {
+    uint8_t cmds[65];
+    memset(bcm.commands, 0, sizeof bcm.commands);
+    if (sync_ok(HCI_OP_READ_LOCAL_COMMANDS, NULL, 0, cmds, sizeof cmds, &got,
+                "Read Local Supported Commands") && got >= 1)
+      memcpy(bcm.commands, cmds + 1, got - 1 < sizeof bcm.commands ? got - 1 : sizeof bcm.commands);
+  }
+  ssp = (bcm.features[6] & 0x08u) != 0;     /* LMP_SIMPLE_PAIR */
+  ext_inq = (bcm.features[6] & 0x01u) != 0; /* LMP_EXT_INQ */
+  rssi_inq = (bcm.features[3] & 0x40u) != 0; /* LMP_RSSI_INQ */
+
+  events[4] |= 0x01;                        /* Flow Specification Complete */
+  if (rssi_inq)
+    events[4] |= 0x02;                      /* Inquiry Result with RSSI */
+  if (bcm.features[7] & 0x80u)              /* LMP_EXTFEATURES */
+    events[4] |= 0x04;
+  if (ext_inq)
+    events[5] |= 0x40;                      /* Extended Inquiry Result */
+  if (bcm.features[5] & 0x04u)              /* LMP_PAUSE_ENC */
+    events[5] |= 0x80;
+  if (bcm.features[4] & 0x40u)              /* LMP_LE: hci_set_event_mask_sync */
+    events[7] |= 0x20;                      /* LE Meta-Event */
+  if (ssp) {
+    events[6] |= 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20;
+    events[7] |= 0x04 | 0x08 | 0x10;
+  }
+  if (bcm.features[7] & 0x01u)              /* LMP_LSTO */
+    events[6] |= 0x80;                      /* Link Supervision Timeout Changed */
+  if (!sync_ok(HCI_OP_SET_EVENT_MASK, events, 8, NULL, 0, NULL, "Set Event Mask"))
+    return false;
+  if (ssp) {
+    p[0] = 1;
+    if (!sync_ok(HCI_OP_WRITE_SSP_MODE, p, 1, NULL, 0, NULL, "Write Simple Pairing Mode"))
+      return false;
+  }
+  /* hci_write_le_host_supported_sync, for an LE-capable controller: LE
+   * on, simultaneous off.  Only listened with, by *BTScan's radio check. */
+  if (bcm.features[4] & 0x40u) {
+    p[0] = 1;
+    p[1] = 0;
+    if (hci_cmd_sync(0x0C6Du, p, 2, NULL, 0, NULL, INIT_TIMEOUT_MS) != 0)
+      bt_log("Write LE Host Supported refused: no LE radio check");
+  }
+  p[0] = ext_inq ? 2 : rssi_inq ? 1 : 0;
+  if (!sync_ok(HCI_OP_WRITE_INQUIRY_MODE, p, 1, NULL, 0, NULL, "Write Inquiry Mode"))
+    return false;
+  p[0] = 0x04;                              /* minor 1, desktop workstation, in bits 2-7 */
+  p[1] = 0x01;                              /* major 1, computer */
+  p[2] = 0x00;
+  if (!sync_ok(HCI_OP_WRITE_CLASS_OF_DEV, p, 3, NULL, 0, NULL, "Write Class of Device"))
+    return false;
+  memset(p, 0, sizeof p);
+  memcpy(p, LOCAL_NAME, sizeof LOCAL_NAME - 1);
+  if (!sync_ok(HCI_OP_WRITE_LOCAL_NAME, p, 248, NULL, 0, NULL, "Write Local Name"))
+    return false;
+  /* hci_setup_link_policy_sync: only if the command is supported
+   * (commands[5] bit 4), each mode as the features allow (Core Vol 2
+   * Part C 3.3: byte 0 bits 5 to 7 role switch, hold, sniff; byte 1 bit
+   * 0 park; Vol 4 Part E 7.2.12 Write Default Link Policy Settings). */
+  if (bcm.commands[5] & 0x10u) {
+    unsigned policy = 0;
+    if (bcm.features[0] & 0x20u) policy |= 0x0001u;   /* HCI_LP_RSWITCH */
+    if (bcm.features[0] & 0x40u) policy |= 0x0002u;   /* HCI_LP_HOLD */
+    if (bcm.features[0] & 0x80u) policy |= 0x0004u;   /* HCI_LP_SNIFF */
+    if (bcm.features[1] & 0x01u) policy |= 0x0008u;   /* HCI_LP_PARK */
+    put16(p, policy);
+    if (!sync_ok(HCI_OP_WRITE_POLICY, p, 2, NULL, 0, NULL, "Write Default Link Policy Settings"))
+      return false;
+    bt_log("default link policy &%04X (role switch, hold, sniff, park as the chip allows)", policy);
+  }
+  bcm.connectable = false;                  /* page scan once the pairings are read */
+  bt_log("host set up: ACL %u bytes x %u, SSP %s, inquiry mode %u; page scan waits for the "
+         "pairings", bcm.acl_mtu, bcm.acl_packets, ssp ? "on" : "not supported",
+         ext_inq ? 2u : rssi_inq ? 1u : 0u);
+  return true;
+}
+
+void bcm_bringup(void)
+{
+  uint64_t start = bt_now_us();
+  _kernel_oserror *e;
+
+  bcm.state = BT_STARTING;
+  snprintf(bcm.why, sizeof bcm.why, "starting");
+  conn_reset();
+  l2cap_reset();
+  le_reset();
+  inquiry_reset();
+  if ((e = uart_open()) != NULL) {
+    (void)fail(e->errmess);
+    return;
+  }
+  if (uart_clock() < 48000000u) {
+    char why[96];
+    snprintf(why, sizeof why, "the PL011's clock is %u Hz: 3000000 baud needs 48 MHz",
+             (unsigned)uart_clock());
+    (void)fail(why);
+    return;
+  }
+  /* 1. power, with RTS held off while it comes on */
+  (void)power(false);
+  uart_flow(false);
+  if (!power(true)) {
+    (void)fail("the firmware would not turn BT_ON on");
+    return;
+  }
+  uart_flow(true);
+  (void)uart_set_rate(INIT_SPEED);
+  uart_flush();
+  hci_reset_state();
+  bt_log("BT_ON: on; the chip at %u baud", INIT_SPEED);
+  /* 2. to the operating speed before setup */
+  if (!oper_speed())
+    return;
+  /* 3. btbcm_initialize, with the patch */
+  if (!reset() || !read_version() || !read_info() || !patchram())
+    return;
+  /* 4. bcm_setup after the patch: init speed, then the operating speed */
+  (void)uart_set_rate(INIT_SPEED);
+  uart_flush();
+  hci_reset_state();
+  if (!oper_speed())
+    return;
+  /* 5. btbcm_finalize */
+  if (!reset() || !read_version() || !read_bdaddr())
+    return;
+  /* 6. the host, and its LE side (hci_sync.c's LE init stages) */
+  if (!host_setup())
+    return;
+  if (bcm.features[4] & 0x40u)              /* LMP_LE */
+    le_setup();
+  store_load();
+  bcm.start_ms = (uint32_t)((bt_now_us() - start) / 1000u);
+  bcm.state = BT_READY;
+  snprintf(bcm.why, sizeof bcm.why, "ready");
+  bt_log("ready in %u ms", (unsigned)bcm.start_ms);
+}

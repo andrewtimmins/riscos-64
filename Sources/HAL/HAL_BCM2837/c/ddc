@@ -1,0 +1,248 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* HDMI's DDC bus (h.ddc): Linux's i2c-bcm2835.c, function by function,
+ * with its interrupt handler called from a loop that looks at the
+ * status register until the transfer completes or times out. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bcm2837.h"
+#include "ddc.h"
+#include "mailbox.h"
+
+#define I2C_C_READ   (1u << 0)
+#define I2C_C_CLEAR  (1u << 4)            /* bits 4 and 5 both clear */
+#define I2C_C_ST     (1u << 7)
+#define I2C_C_INTD   (1u << 8)
+#define I2C_C_INTT   (1u << 9)
+#define I2C_C_INTR   (1u << 10)
+#define I2C_C_I2CEN  (1u << 15)
+#define I2C_S_TA     (1u << 0)
+#define I2C_S_DONE   (1u << 1)
+#define I2C_S_TXW    (1u << 2)
+#define I2C_S_RXR    (1u << 3)
+#define I2C_S_TXD    (1u << 4)
+#define I2C_S_RXD    (1u << 5)
+#define I2C_S_ERR    (1u << 8)
+#define I2C_S_CLKT   (1u << 9)
+#define I2C_S_LEN    (1u << 10)           /* "Fake bit for SW error reporting" */
+#define I2C_DEL      0x18u
+#define I2C_CLKT     0x1Cu
+#define I2C_CDIV_MIN 0x0002u
+#define I2C_CDIV_MAX 0xFFFEu
+#define BUS_HZ       100000u              /* I2C_MAX_STANDARD_MODE_FREQ */
+#define TIMEOUT_US   1000000u             /* adap->timeout: HZ, one second */
+
+static struct {
+  ddc_msg_t *curr_msg;
+  unsigned   num_msgs;
+  uint8_t   *msg_buf;
+  uint32_t   msg_buf_remaining;
+  uint32_t   msg_err;
+  bool       completed;
+} dev;
+
+static uint32_t rd(uint32_t reg)
+{
+  return mmio_read(BSC2_BASE + reg);
+}
+
+static void wr(uint32_t reg, uint32_t value)
+{
+  mmio_write(BSC2_BASE + reg, value);
+}
+
+static uint64_t now(void)
+{
+  uint64_t t;
+
+  __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t));
+  return t;
+}
+
+static uint64_t us_ticks(uint32_t us)
+{
+  uint64_t f;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f / 1000000u * us;
+}
+
+/* clk_bcm2835_i2c_calc_divider and clk_bcm2835_i2c_set_rate, with the
+ * VPU clock (the parent) asked of the firmware, as clk-raspberrypi.c
+ * answers for "core". */
+void ddc_init(void)
+{
+  uint32_t words[2] = { CLOCK_CORE, 0 };
+  uint32_t parent, divider, fedl, redl, clk_tout;
+
+  if (!mailbox_property(TAG_CLOCK_RATE, words, 1, 2) || words[1] == 0)
+    words[1] = 250000000u;                /* the VPU's rate when the firmware does not say */
+  parent = words[1];
+  divider = (parent + BUS_HZ - 1u) / BUS_HZ;
+  if ((divider & 1u) != 0)
+    divider++;
+  if (divider < I2C_CDIV_MIN)
+    divider = I2C_CDIV_MIN;
+  if (divider > I2C_CDIV_MAX)
+    divider = I2C_CDIV_MAX;
+  wr(BSC_DIV, divider);
+  fedl = divider / 16u > 1u ? divider / 16u : 1u;
+  redl = divider / 4u > 1u ? divider / 4u : 1u;
+  wr(I2C_DEL, (fedl << 16) | redl);
+  clk_tout = BUS_HZ > 0xFFFFu * 1000u / 35u ? 0xFFFFu : 35u * BUS_HZ / 1000u;
+  wr(I2C_CLKT, clk_tout);
+  /* bcm2835_i2c_probe: "Disable the hardware clock stretching timeout". */
+  wr(I2C_CLKT, 0);
+  wr(BSC_C, 0);
+}
+
+static void fill_txfifo(void)
+{
+  while (dev.msg_buf_remaining != 0) {
+    if ((rd(BSC_S) & I2C_S_TXD) == 0)
+      break;
+    wr(BSC_FIFO, *dev.msg_buf);
+    dev.msg_buf++;
+    dev.msg_buf_remaining--;
+  }
+}
+
+static void drain_rxfifo(void)
+{
+  while (dev.msg_buf_remaining != 0) {
+    if ((rd(BSC_S) & I2C_S_RXD) == 0)
+      break;
+    *dev.msg_buf = (uint8_t)rd(BSC_FIFO);
+    dev.msg_buf++;
+    dev.msg_buf_remaining--;
+  }
+}
+
+/* bcm2835_i2c_start_transfer: a repeated start comes from starting the
+ * read as soon as the write's last byte is in the FIFO (TXW), with the
+ * FIFO not filled beforehand. */
+static void start_transfer(void)
+{
+  uint32_t   c = I2C_C_ST | I2C_C_I2CEN;
+  ddc_msg_t *msg = dev.curr_msg;
+  bool       last_msg = dev.num_msgs == 1;
+
+  if (dev.num_msgs == 0)
+    return;
+  dev.num_msgs--;
+  dev.msg_buf = msg->buf;
+  dev.msg_buf_remaining = msg->len;
+  if (msg->read)
+    c |= I2C_C_READ | I2C_C_INTR;
+  else
+    c |= I2C_C_INTT;
+  if (last_msg)
+    c |= I2C_C_INTD;
+  wr(BSC_A, msg->addr);
+  wr(BSC_DLEN, msg->len);
+  wr(BSC_C, c);
+}
+
+/* bcm2835_i2c_isr: what it does when its interrupt would have come;
+ * returns true when it has something to do (IRQ_HANDLED). */
+static bool isr(void)
+{
+  uint32_t val = rd(BSC_S), c = rd(BSC_C), err;
+
+  err = val & (I2C_S_CLKT | I2C_S_ERR);
+  if (err != 0 && (val & I2C_S_TA) == 0)
+    dev.msg_err = err;
+  /* Each condition counts only when its interrupt is enabled in C, as
+   * it would have to be to reach the handler. */
+  if ((val & I2C_S_DONE) != 0 && (c & I2C_C_INTD) != 0) {
+    if (dev.curr_msg != NULL && dev.curr_msg->read) {
+      drain_rxfifo();
+      val = rd(BSC_S);
+    }
+    if ((val & I2C_S_RXD) != 0 || dev.msg_buf_remaining != 0)
+      dev.msg_err = I2C_S_LEN;
+    goto complete;
+  }
+  if ((val & I2C_S_TXW) != 0 && (c & I2C_C_INTT) != 0) {
+    if (dev.msg_buf_remaining == 0) {
+      dev.msg_err = val | I2C_S_LEN;
+      goto complete;
+    }
+    fill_txfifo();
+    if (dev.num_msgs != 0 && dev.msg_buf_remaining == 0) {
+      dev.curr_msg++;
+      start_transfer();
+    }
+    return true;
+  }
+  if ((val & I2C_S_RXR) != 0 && (c & I2C_C_INTR) != 0) {
+    if (dev.msg_buf_remaining == 0) {
+      dev.msg_err = val | I2C_S_LEN;
+      goto complete;
+    }
+    drain_rxfifo();
+    return true;
+  }
+  return false;
+
+complete:
+  wr(BSC_C, I2C_C_CLEAR);
+  wr(BSC_S, I2C_S_CLKT | I2C_S_ERR | I2C_S_DONE);
+  dev.completed = true;
+  return true;
+}
+
+int ddc_transfer(ddc_msg_t *msgs, unsigned num)
+{
+  uint64_t end;
+  bool     timed_out = false;
+
+  for (unsigned i = 0; i + 1 < num; i++)
+    if (msgs[i].read)
+      return -95;                         /* "only one read message supported, has to be last" */
+  dev.curr_msg = msgs;
+  dev.num_msgs = num;
+  dev.msg_err = 0;
+  dev.completed = false;
+  start_transfer();
+  /* wait_for_completion_timeout: the interrupt's conditions, looked at. */
+  end = now() + us_ticks(TIMEOUT_US);
+  while (!dev.completed) {
+    (void)isr();
+    if (!dev.completed && now() >= end) {
+      timed_out = true;
+      break;
+    }
+  }
+  /* bcm2835_i2c_finish_transfer */
+  dev.curr_msg = NULL;
+  dev.num_msgs = 0;
+  dev.msg_buf = NULL;
+  dev.msg_buf_remaining = 0;
+  if (timed_out) {
+    wr(BSC_C, I2C_C_CLEAR);
+    return -110;
+  }
+  if (dev.msg_err == 0)
+    return (int)num;
+  if ((dev.msg_err & I2C_S_ERR) != 0)
+    return -121;
+  return -5;
+}

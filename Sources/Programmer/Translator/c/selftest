@@ -1,0 +1,1107 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* selftest.c: *TranslateTest, the interpreter checked against known
+ * answers (Doc.Memories, self-tests-run-twice: it is run at boot by the
+ * kernel's self-test and again from the prompt, and makes everything it
+ * uses itself, so it gives the same answers every time).
+ *
+ * Two parts:
+ *
+ *   - test.s.ARMTest, built with objasm, which is every instruction class
+ *     with its result compared with the answer the ARM Architecture
+ *     Reference Manual gives; it reports through OS_Write0 and OS_WriteC
+ *     and returns the number that failed through OS_Exit.  It is carried
+ *     in the module's resources and run here from a block of the RMA,
+ *     with SWIs answered by this file, not by the bridge: what is being
+ *     checked is the interpreter.
+ *   - the things a program cannot check from User mode: the privileged
+ *     modes' banked registers, exception returns, and what the
+ *     interpreter hands to its hooks (A8.8.228 SVC, A8.8.247 UDF, the
+ *     coprocessors and Thumb), each from instructions encoded here.
+ *   - the 26-bit configuration (h.arm; ARM DDI 0100E chapter A8),
+ *     instruction by instruction from words encoded here: R15 read with
+ *     and without its PSR, MOVS PC and LDM ^ restoring it, TEQP and the
+ *     other P forms, BL's R14, the PC's wrap, address exceptions, NV,
+ *     MRS's mode and a SWI's V in R15.  Their code must be below 64 MB,
+ *     which the block in the RMA is not, so the CPU is told the block is
+ *     its &8000 (arm_cpu_t memory).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "riscos.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "arm.h"
+#include "area.h"
+#include "jit.h"
+#include "translator.h"
+
+#define ARMTEST "Resources:$.Resources.Translator.Test.ARMTest"
+
+typedef struct {
+  jit_mode_t jit;             /* how the CPU runs: JIT_OFF interprets (c.jit) */
+  bool     quiet, stopped;
+  uint32_t exit_code;
+  uint32_t last_swi;
+  arm_why_t why;
+  uint32_t trap;
+  unsigned undefined_calls, trap_calls, address_calls;
+  uint32_t address;
+  char     line[256];
+  size_t   used;
+  unsigned failed_lines, ok_lines;
+  uint32_t command;
+  unsigned checks, failures;
+} test_t;
+
+static void flush(test_t *s)
+{
+  s->line[s->used] = 0;
+  if (strstr(s->line, ": ok") != NULL)
+    s->ok_lines++;
+  if (strstr(s->line, "FAILED") != NULL) {
+    s->failed_lines++;
+    printf("%s\n", s->line);
+  } else if (!s->quiet)
+    printf("%s\n", s->line);
+  s->used = 0;
+}
+
+static void put(test_t *s, int ch)
+{
+  if (ch == '\n' || ch == '\r') {
+    if (s->used != 0)
+      flush(s);
+    return;
+  }
+  if (s->used < sizeof s->line - 1)
+    s->line[s->used++] = (char)ch;
+}
+
+/* The SWIs ARMTest calls, answered as RISC OS answers them. */
+static void test_swi(arm_cpu_t *c, uint32_t number)
+{
+  test_t  *s = c->owner;
+  uint32_t base = number & ~0x20000u;
+
+  s->last_swi = number;
+  switch (base) {
+  case OS_WriteC:
+    put(s, (int)(c->r[0] & 0xFF));
+    break;
+  case OS_Write0: {
+    const char *p = ptr32(c->r[0]);
+    while (*p != 0)
+      put(s, *p++);
+    c->r[0] = addr32(p + 1);
+    break;
+  }
+  case OS_NewLine:
+    put(s, '\n');
+    break;
+  case OS_GetEnv:
+    c->r[0] = s->command;
+    c->r[1] = 0;
+    c->r[2] = 0;
+    break;
+  case OS_GenerateError:
+    c->cpsr |= ARM_PSR_V;
+    break;
+  case OS_ConvertCardinal4: {
+    char *out = ptr32(c->r[1]);
+    int   n = snprintf(out, c->r[2], "%u", c->r[0]);
+    c->r[0] = addr32(out);
+    c->r[1] = addr32(out + n);
+    c->r[2] -= (uint32_t)n + 1;
+    break;
+  }
+  case OS_Exit:
+    s->exit_code = c->r[1] == 0x58454241u ? c->r[2] : 0;
+    s->stopped = true;
+    c->stop = true;
+    break;
+  default:                                  /* nothing else is expected */
+    s->stopped = true;
+    c->stop = true;
+    break;
+  }
+}
+
+static void test_undefined(arm_cpu_t *c, uint32_t instruction, arm_why_t why)
+{
+  test_t *s = c->owner;
+
+  (void)instruction;
+  s->why = why;
+  s->undefined_calls++;
+  c->stop = true;
+}
+
+static void test_trap(arm_cpu_t *c, uint32_t immediate)
+{
+  test_t *s = c->owner;
+
+  s->trap = immediate;
+  s->trap_calls++;
+  c->stop = true;
+}
+
+static void test_address(arm_cpu_t *c, uint32_t address)
+{
+  test_t *s = c->owner;
+
+  s->address = address;
+  s->address_calls++;
+  c->stop = true;
+}
+
+/* A fault in translated code (h.arm fault): only the JIT's checks run
+ * translated code, in a task of their own (selftest_jit), which this
+ * ends. */
+static void test_fault(arm_cpu_t *c, uint32_t number)
+{
+  long r[10];
+
+  printf("  a fault (&%X) in translated code at &%08X: FAILED\n", number, c->pc);
+  riscos_clear_regs(r);
+  r[1] = 0x58454241;                        /* "ABEX" */
+  r[2] = 1;
+  for (;;)
+    (void)riscos_swi(OS_Exit, r);
+}
+
+static const arm_hooks_t test_hooks = { test_swi, test_undefined, test_trap, test_address,
+                                        test_fault };
+
+/* The CPU given the JIT in s->jit's mode, at most limit instructions more
+ * to run; everything translated before is thrown away, since the words
+ * the checks run are written again for each (as OS_SynchroniseCodeAreas
+ * would say). */
+static void give_jit(test_t *s, arm_cpu_t *c, uint64_t limit)
+{
+  if (s->jit == JIT_OFF)
+    return;
+  if (!jit_attach(c, s->jit, NULL, false)) {
+    s->failures++;
+    printf("  the JIT could not be made: FAILED\n");
+    return;
+  }
+  jit_code_changed(c, 0, 0);
+  jit_set_limit(c, c->steps + limit);
+}
+
+static void check(test_t *s, bool ok, const char *what)
+{
+  s->checks++;
+  if (!ok) {
+    s->failures++;
+    printf("  %s: FAILED\n", what);
+  } else if (!s->quiet)
+    printf("  %s: ok\n", what);
+}
+
+/* Run the words at code (in the RMA) from the start, until a hook stops
+ * the CPU or 1000 instructions have run.  A sequence ends with UDF #0, so
+ * the PC is then the UDF's address + 4. */
+static void run_words(test_t *s, arm_cpu_t *c, uint32_t code)
+{
+  c->pc = code;
+  c->stop = false;
+  if (s->jit != JIT_OFF) {
+    give_jit(s, c, 1000);
+    arm_run(c);
+    return;
+  }
+  for (unsigned k = 0; k < 1000 && !c->stop; k++)
+    arm_step(c);
+}
+
+#define UDF_STOP 0xE7F000F0u                /* UDF #0: ends a sequence */
+
+static void privileged_checks(test_t *s, uint32_t block)
+{
+  arm_cpu_t c;
+  uint32_t *w = ptr32(block);
+
+  if (!s->quiet)
+    printf("ARMTest: privileged modes and the hooks (B1.3, B9.3)\n");
+
+  /* Banked R13 and R14 (B1.3.2): each mode its own. */
+  arm_reset(&c, &test_hooks, s);
+  c.r[13] = 0x1111;
+  c.r[14] = 0x2222;
+  arm_set_mode(&c, ARM_MODE_SVC);
+  c.r[13] = 0x3333;
+  c.r[14] = 0x4444;
+  arm_set_mode(&c, ARM_MODE_IRQ);
+  c.r[13] = 0x5555;
+  arm_set_mode(&c, ARM_MODE_USR);
+  check(s, c.r[13] == 0x1111 && c.r[14] == 0x2222, "User's R13 and R14 kept across modes");
+  arm_set_mode(&c, ARM_MODE_SVC);
+  check(s, c.r[13] == 0x3333 && c.r[14] == 0x4444, "SVC's R13 and R14 banked");
+  arm_set_mode(&c, ARM_MODE_FIQ);
+  c.r[8] = 0x8888;
+  arm_set_mode(&c, ARM_MODE_SYS);
+  check(s, c.r[8] != 0x8888 && c.r[13] == 0x1111, "FIQ's R8 banked; System shares User's");
+
+  /* MSR CPSR_c in User mode cannot change the mode (B1.3.3): MSR CPSR_c,
+   * #&13, then UDF. */
+  arm_reset(&c, &test_hooks, s);
+  w[0] = 0xE321F013u;                       /* MSR CPSR_c, #&13 */
+  w[1] = UDF_STOP;
+  run_words(s, &c, block);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_USR, "MSR in User mode leaves the mode");
+
+  /* In SVC mode it does, and the banked registers follow. */
+  arm_reset(&c, &test_hooks, s);
+  arm_set_mode(&c, ARM_MODE_SVC);
+  c.r[13] = 0x7000;
+  w[0] = 0xE321F010u;                       /* MSR CPSR_c, #&10 */
+  w[1] = UDF_STOP;
+  run_words(s, &c, block);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_USR && c.r[13] == 0, "MSR in SVC mode to User");
+
+  /* MOVS PC, LR in SVC mode: the CPSR from the SPSR (B9.3.20). */
+  arm_reset(&c, &test_hooks, s);
+  arm_set_mode(&c, ARM_MODE_SVC);
+  c.spsr = ARM_MODE_USR | ARM_PSR_Z;
+  c.r[14] = block + 8;
+  w[0] = 0xE1B0F00Eu;                       /* MOVS PC, LR */
+  w[1] = UDF_STOP;
+  w[2] = UDF_STOP;
+  run_words(s, &c, block);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_USR && (c.cpsr & ARM_PSR_Z) && c.pc == block + 12,
+        "MOVS PC, LR returns to the SPSR's mode");
+
+  /* LDM with ^ and the PC (B9.3.5): the same from the stack. */
+  arm_reset(&c, &test_hooks, s);
+  arm_set_mode(&c, ARM_MODE_SVC);
+  c.spsr = ARM_MODE_USR | ARM_PSR_C;
+  w[8] = 0x1234;
+  w[9] = block + 8;
+  c.r[13] = block + 32;
+  w[0] = 0xE8FD8001u;                       /* LDMFD SP!, {R0, PC}^ */
+  w[1] = UDF_STOP;
+  w[2] = UDF_STOP;
+  run_words(s, &c, block);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_USR && (c.cpsr & ARM_PSR_C) && c.r[0] == 0x1234 &&
+        c.pc == block + 12, "LDM ^ with the PC is an exception return");
+
+  /* STM ^ in SVC mode stores User's R13 (B9.3.17). */
+  arm_reset(&c, &test_hooks, s);
+  c.r[13] = 0xABCD;
+  arm_set_mode(&c, ARM_MODE_SVC);
+  c.r[13] = 0x1;
+  c.r[0] = block + 32;
+  w[8] = 0;
+  w[0] = 0xE8C02000u;                       /* STMIA R0, {R13}^ */
+  w[1] = UDF_STOP;
+  run_words(s, &c, block);
+  check(s, w[8] == 0xABCD, "STM ^ stores the User mode registers");
+
+  /* SVC: the number to the hook; a condition that fails runs nothing. */
+  arm_reset(&c, &test_hooks, s);
+  s->last_swi = 0;
+  w[0] = 0x0F0400C0u;                       /* SVCEQ &400C0, Z clear: not run */
+  w[1] = 0xEF0400C1u;                       /* SVC &400C1 */
+  w[2] = UDF_STOP;
+  c.pc = block;
+  arm_step(&c);
+  arm_step(&c);
+  check(s, s->last_swi == 0x400C1, "SVC gives its 24-bit number; SVCEQ with Z clear does not");
+
+  /* The hooks: UDF, an FPA instruction, a VFP one, BX into Thumb. */
+  arm_reset(&c, &test_hooks, s);
+  w[0] = 0xE7F7A2F1u;                       /* UDF #&7A21 */
+  s->trap = 0;
+  run_words(s, &c, block);
+  check(s, s->trap == 0x7A21, "UDF gives its immediate to the trap hook");
+  arm_reset(&c, &test_hooks, s);
+  w[0] = 0xEE000110u;                       /* an FPA instruction: coprocessor 1 */
+  run_words(s, &c, block);
+  check(s, s->why == ARM_FPA, "FPA (coprocessor 1) to the undefined hook");
+  arm_reset(&c, &test_hooks, s);
+  w[0] = 0xEE300A00u;                       /* VADD.F32 S0, S0, S0: coprocessor 10 */
+  run_words(s, &c, block);
+  check(s, s->why == ARM_VFP, "VFP (coprocessor 10) to the undefined hook");
+  /* CP15's MIDR and CTR (c.arm, cp15_read): read at PL1, undefined at
+   * PL0, as ARMv7's. */
+  arm_reset(&c, &test_hooks, s);
+  s->why = 0;
+  w[0] = 0xEE100F10u;                       /* MRC p15, 0, R0, c0, c0, 0 (MIDR) */
+  run_words(s, &c, block);
+  check(s, s->why == ARM_COPROCESSOR, "MRC of CP15's MIDR in User mode to the undefined hook");
+  arm_reset(&c, &test_hooks, s);
+  arm_set_mode(&c, ARM_MODE_SVC);
+  {
+    unsigned before = s->undefined_calls;
+
+    c.r[0] = c.r[1] = 0;
+    w[0] = 0xEE100F10u;                     /* MRC p15, 0, R0, c0, c0, 0 (MIDR) */
+    w[1] = 0xEE101F30u;                     /* MRC p15, 0, R1, c0, c0, 1 (CTR) */
+    w[2] = UDF_STOP;
+    run_words(s, &c, block);
+    check(s, s->undefined_calls == before && c.r[0] == 0x000F0000u && c.r[1] == 0x8000C000u,
+          "MRC of CP15's MIDR and CTR in SVC mode: &000F0000 and &8000C000");
+  }
+  arm_reset(&c, &test_hooks, s);
+  c.r[0] = block + 1;
+  w[0] = 0xE12FFF10u;                       /* BX R0, to an odd address */
+  run_words(s, &c, block);
+  check(s, s->why == ARM_THUMB, "BX to Thumb to the undefined hook");
+}
+
+/* The 26-bit checks' CPU: 26-bit, the block at its &8000, in mode (a
+ * 32-bit mode number: User, FIQ, IRQ or SVC) with the CPSR's flags and I
+ * and F as psr gives them; words copied to &8000, then UDF #0. */
+#define AT26 0x8000u
+
+static void setup26(test_t *s, arm_cpu_t *c, uint32_t block, uint32_t mode, uint32_t psr,
+                    const uint32_t *words, unsigned n)
+{
+  uint32_t *w = ptr32(block);
+
+  arm_reset(c, &test_hooks, s);
+  arm_set_26bit(c, true);
+  c->memory = (uintptr_t)block - AT26;
+  arm_set_mode(c, mode);
+  c->cpsr = (c->cpsr & ARM_PSR_MODE) | (psr & ~ARM_PSR_MODE);
+  for (unsigned k = 0; k < n; k++)
+    w[k] = words[k];
+  w[n] = UDF_STOP;
+  w[n + 1] = UDF_STOP;
+  s->address_calls = 0;
+  s->undefined_calls = 0;
+  s->trap_calls = 0;
+}
+
+#define WORDS(...) (const uint32_t[]){ __VA_ARGS__ }, sizeof((const uint32_t[]){ __VA_ARGS__ }) / 4
+
+static void checks_26bit(test_t *s, uint32_t block)
+{
+  arm_cpu_t c;
+  uint32_t *w = ptr32(block);
+  const uint32_t data = AT26 + 0x100, *d = &w[0x40];
+
+  if (!s->quiet)
+    printf("ARMTest: the 26-bit configuration (DDI 0100E A8)\n");
+
+  /* A8.2: R15 as Rm has the PSR; as Rn the PC only.  User26, Z and C
+   * and I set: MOV R0, PC; ADD R1, PC, #0. */
+  setup26(s, &c, block, ARM_MODE_USR, ARM_PSR_Z | ARM_PSR_C | ARM_PSR_I,
+          WORDS(0xE1A0000Fu, 0xE28F1000u));
+  run_words(s, &c, AT26);
+  check(s, c.r[0] == ((AT26 + 8) | 0x60000000u | ARM_R15_I) && c.r[1] == AT26 + 12,
+        "26-bit: R15 as Rm has the PSR, as Rn the PC alone");
+
+  /* LDM and STM with ^ and writeback in User mode (A4.1.22: UNPREDICTABLE
+   * by the book): the base written back, as the processors RISC OS ran on
+   * do; Impression's LDMFD R13!, {R0-R3, R10, R14}^ needs it.  User26:
+   * LDMFD R13!, {R0, R14}^ then STMFD R13!, {R0}^. */
+  setup26(s, &c, block, ARM_MODE_USR, 0, WORDS(0xE8FD4001u, 0xE96D0001u));
+  w[0x40] = 0x11;
+  w[0x41] = 0x22;
+  c.r[13] = data;
+  run_words(s, &c, AT26);
+  check(s, c.r[0] == 0x11 && c.r[14] == 0x22 && c.r[13] == data + 4 && w[0x41] == 0x11,
+        "26-bit: LDM and STM with ^ in User mode write the base back");
+
+  /* A8.2: STR PC stores the PSR with the PC. */
+  setup26(s, &c, block, ARM_MODE_SVC, ARM_PSR_N, WORDS(0xE581F000u));    /* STR PC, [R1] */
+  c.r[1] = data;
+  run_words(s, &c, AT26);
+  check(s, *d == ((AT26 + 8) | 0x80000000u | 3u), "26-bit: STR PC stores the PC and the PSR");
+
+  /* A8.3: MOVS PC, R14 in SVC26: flags, I, F and the mode from R14. */
+  setup26(s, &c, block, ARM_MODE_SVC, ARM_PSR_I, WORDS(0xE1B0F00Eu, UDF_STOP, UDF_STOP));
+  c.r[13] = 0x5555;
+  c.r[14] = (AT26 + 8) | 0x80000000u;                                     /* N, User26 */
+  run_words(s, &c, AT26);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_USR && (c.cpsr & 0xF0000000u) == ARM_PSR_N &&
+        (c.cpsr & ARM_PSR_I) == 0 && c.pc == AT26 + 12 && c.r[13] != 0x5555,
+        "26-bit: MOVS PC, R14 in SVC26 restores flags, I and mode");
+
+  /* In User26 only the flags: the mode and I stay. */
+  setup26(s, &c, block, ARM_MODE_USR, 0, WORDS(0xE1B0F00Eu, UDF_STOP, UDF_STOP));
+  c.r[14] = (AT26 + 8) | 0x30000000u | ARM_R15_I | 3u;                   /* C, V, I, SVC26 */
+  run_words(s, &c, AT26);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_USR && (c.cpsr & 0xF0000000u) == 0x30000000u &&
+        (c.cpsr & ARM_PSR_I) == 0 && c.pc == AT26 + 12,
+        "26-bit: MOVS PC, R14 in User26 restores the flags only");
+
+  /* Without S, the PC bits only: ADD PC, R1, #0. */
+  setup26(s, &c, block, ARM_MODE_SVC, ARM_PSR_Z, WORDS(0xE281F000u, UDF_STOP, UDF_STOP));
+  c.r[1] = (AT26 + 8) | 0xF0000000u | ARM_R15_F | 0u;
+  run_words(s, &c, AT26);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_SVC && (c.cpsr & 0xF0000000u) == ARM_PSR_Z &&
+        (c.cpsr & ARM_PSR_F) == 0 && c.pc == AT26 + 12,
+        "26-bit: a write to R15 without S leaves the PSR");
+
+  /* A8.3: TEQP PC, #3 in SVC26 (I set): the PSR from the result, Rn the
+   * PC alone; the PC goes on. */
+  setup26(s, &c, block, ARM_MODE_SVC, ARM_PSR_I | ARM_PSR_V, WORDS(0xE33FF003u));
+  run_words(s, &c, AT26);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_SVC && (c.cpsr & 0xF0000000u) == 0 &&
+        (c.cpsr & ARM_PSR_I) == 0 && c.pc == AT26 + 8 && s->trap_calls == 1,
+        "26-bit: TEQP PC, #3 writes the PSR and not the PC");
+
+  /* TEQP PC, #&F0000003 in User26: the flags, not the mode. */
+  setup26(s, &c, block, ARM_MODE_USR, 0, WORDS(0xE33FF23Fu));
+  run_words(s, &c, AT26);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_USR && (c.cpsr & 0xF0000000u) == 0xF0000000u,
+        "26-bit: TEQP in User26 changes the flags only");
+
+  /* CMPP R0, #0 with R0 &40000002, in SVC26: Z and IRQ26 from the result. */
+  setup26(s, &c, block, ARM_MODE_SVC, ARM_PSR_N, WORDS(0xE350F000u));
+  c.r[0] = 0x40000002u;
+  run_words(s, &c, AT26);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_IRQ && (c.cpsr & 0xF0000000u) == ARM_PSR_Z,
+        "26-bit: CMPP R0, #0 writes the result into the PSR");
+
+  /* TSTP R0, R0 and CMNP R0, #0, as TEQP. */
+  setup26(s, &c, block, ARM_MODE_SVC, 0, WORDS(0xE110F000u));            /* TSTP R0, R0 */
+  c.r[0] = 0x20000003u;
+  run_words(s, &c, AT26);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_SVC && (c.cpsr & 0xF0000000u) == ARM_PSR_C,
+        "26-bit: TSTP R0, R0 writes the result into the PSR");
+  setup26(s, &c, block, ARM_MODE_SVC, 0, WORDS(0xE370F000u));            /* CMNP R0, #0 */
+  c.r[0] = 0x10000000u;
+  run_words(s, &c, AT26);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_USR && (c.cpsr & 0xF0000000u) == ARM_PSR_V,
+        "26-bit: CMNP R0, #0 writes the result into the PSR");
+
+  /* A8.3: LDMFD R13!, {R14, PC}^ in SVC26: R14 is SVC's, then R15 and its
+   * PSR from the second word: User26, C. */
+  setup26(s, &c, block, ARM_MODE_USR, 0, WORDS(0xE8FDC000u, UDF_STOP, UDF_STOP));
+  c.r[14] = 0x1111;
+  arm_set_mode(&c, ARM_MODE_SVC);
+  w[0x40] = 0x2222;
+  w[0x41] = (AT26 + 8) | 0x20000000u;
+  c.r[13] = data;
+  run_words(s, &c, AT26);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_USR && (c.cpsr & 0xF0000000u) == ARM_PSR_C &&
+        c.r[14] == 0x1111 && c.svc[1] == 0x2222 && c.svc[0] == data + 8 && c.pc == AT26 + 12,
+        "26-bit: LDM ^ with the PC loads the mode's registers, then R15 and the PSR");
+
+  /* Without ^, LDM of the PC leaves the PSR. */
+  setup26(s, &c, block, ARM_MODE_SVC, ARM_PSR_Z, WORDS(0xE8908000u, UDF_STOP, UDF_STOP));
+  w[0x40] = (AT26 + 8) | 0xF0000000u;                                     /* LDMIA R0, {PC} */
+  c.r[0] = data;
+  run_words(s, &c, AT26);
+  check(s, (c.cpsr & ARM_PSR_MODE) == ARM_MODE_SVC && (c.cpsr & 0xF0000000u) == ARM_PSR_Z &&
+        c.pc == AT26 + 12, "26-bit: LDM of the PC without ^ leaves the PSR");
+
+  /* A8.2: BL's R14 is the next instruction's address and the PSR. */
+  setup26(s, &c, block, ARM_MODE_USR, ARM_PSR_N | ARM_PSR_V | ARM_PSR_F,
+          WORDS(0xEB000000u, UDF_STOP, UDF_STOP));                       /* BL .+8 */
+  run_words(s, &c, AT26);
+  check(s, c.r[14] == ((AT26 + 4) | 0x90000000u | ARM_R15_F) && c.pc == AT26 + 12,
+        "26-bit: BL keeps the flags in R14");
+
+  /* The PC is 26 bits: B back past 0 wraps to the top of the 64 MB. */
+  setup26(s, &c, block, ARM_MODE_USR, 0, WORDS(0xEAFFC000u));            /* B .+8-&10000 */
+  c.pc = AT26;
+  arm_step(&c);
+  check(s, c.pc == ((AT26 + 8 - 0x10000u) & ARM_R15_PC), "26-bit: a branch wraps within 64 MB");
+
+  /* A8.4: in the 26-bit data configuration, a load, a store or an LDM
+   * above 64 MB is an address exception, the instruction not done. */
+  setup26(s, &c, block, ARM_MODE_USR, 0, WORDS(0xE5910000u));            /* LDR R0, [R1] */
+  arm_set_26bit_data(&c, true);
+  c.r[0] = 0x1234;
+  c.r[1] = 0x04000000u;
+  run_words(s, &c, AT26);
+  check(s, s->address_calls == 1 && s->address == 0x04000000u && c.r[0] == 0x1234 && c.pc == AT26,
+        "26-bit: LDR above 64 MB is an address exception");
+  setup26(s, &c, block, ARM_MODE_SVC, 0, WORDS(0xE5A10004u));            /* STR R0, [R1, #4]! */
+  arm_set_26bit_data(&c, true);
+  c.r[1] = 0xFFFFFFF0u;
+  run_words(s, &c, AT26);
+  check(s, s->address_calls == 1 && s->address == 0xFFFFFFF4u && c.r[1] == 0xFFFFFFF0u,
+        "26-bit: STR above 64 MB is an address exception, no writeback");
+  setup26(s, &c, block, ARM_MODE_USR, 0, WORDS(0xE8B10003u));            /* LDMIA R1!, {R0, R1} */
+  arm_set_26bit_data(&c, true);
+  c.r[1] = 0x08000000u;
+  run_words(s, &c, AT26);
+  check(s, s->address_calls == 1 && s->address == 0x08000000u && c.r[1] == 0x08000000u,
+        "26-bit: LDM above 64 MB is an address exception");
+
+  /* NV is never (DDI 0100E A3.2.1): MOVNV R0, #1 does nothing. */
+  setup26(s, &c, block, ARM_MODE_USR, 0, WORDS(0xF3A00001u));
+  c.r[0] = 7;
+  run_words(s, &c, AT26);
+  check(s, c.r[0] == 7 && s->undefined_calls == 0 && s->trap_calls == 1,
+        "26-bit: NV is never");
+
+  /* MRS gives a 26-bit mode its own number. */
+  setup26(s, &c, block, ARM_MODE_SVC, 0, WORDS(0xE10F0000u));            /* MRS R0, CPSR */
+  run_words(s, &c, AT26);
+  check(s, (c.r[0] & ARM_PSR_MODE) == 3u, "26-bit: MRS reads SVC26 as 3");
+
+  /* A SWI's V, as the handler leaves it (26-bit RISC OS's SWI exit puts
+   * V into the R14 it returns to), is in R15 after it: XOS_GenerateError,
+   * then MOV R0, PC. */
+  setup26(s, &c, block, ARM_MODE_USR, 0, WORDS(0xEF02002Bu, 0xE1A0000Fu));
+  run_words(s, &c, AT26);
+  check(s, c.r[0] == ((AT26 + 12) | ARM_PSR_V), "26-bit: a SWI's V is in R15 after it");
+
+  /* A 26-bit module's SWI handler, entered as c.mod32 mod32_swi enters
+   * it (26-bit RISC OS's ExtensionSWI): SVC26, R14 the way back with the
+   * caller's flags and SVC26's mode, V clear.  ORRS PC, R14, #V_bit
+   * comes back there in SVC26 with the caller's Z and C and V set;
+   * MOVS PC, R14 with them and V clear. */
+  setup26(s, &c, block, ARM_MODE_SVC, ARM_PSR_Z | ARM_PSR_C, WORDS(0xE39EF201u));
+  w[8] = UDF_STOP;
+  c.r[14] = arm_r15(&c, AT26 + 0x20);
+  run_words(s, &c, AT26);
+  check(s, c.pc == AT26 + 0x24 && (c.cpsr & ARM_PSR_MODE) == ARM_MODE_SVC &&
+           (c.cpsr & 0xF0000000u) == (ARM_PSR_Z | ARM_PSR_C | ARM_PSR_V),
+        "26-bit module: ORRS PC, R14, #V_bit returns an error in SVC26");
+  setup26(s, &c, block, ARM_MODE_SVC, ARM_PSR_C, WORDS(0xE3B00000u, 0xE1B0F00Eu)); /* MOVS R0, #0 */
+  w[8] = UDF_STOP;
+  c.r[14] = arm_r15(&c, AT26 + 0x20);
+  run_words(s, &c, AT26);
+  check(s, c.pc == AT26 + 0x24 && (c.cpsr & ARM_PSR_MODE) == ARM_MODE_SVC &&
+           (c.cpsr & 0xF0000000u) == ARM_PSR_C,
+        "26-bit module: MOVS PC, R14 returns the caller's flags in SVC26");
+}
+
+/* Which modules are 26-bit (c.mod32, mod32_kind): RISC OS 4.39's
+ * SharedCLibrary, whose +&30 is text from before the flags word, is a
+ * 26-bit module that s.ModHand CheckHeader's checks pass; RISC OS 5.30's
+ * is 32-bit.  The real files, from the module's resources. */
+static void checks_mod26(test_t *s)
+{
+  static const struct {
+    const char *file;
+    int         kind;
+  } files[] = {
+    { "Resources:$.Resources.Translator.Modules.26bit.CLib", 26 },
+    { "Resources:$.Resources.Translator.Modules.32bit.CLib", 32 },
+  };
+
+  for (unsigned k = 0; k < sizeof files / sizeof files[0]; k++) {
+    long     r[10];
+    uint32_t block, length;
+    int      kind = -1;
+
+    riscos_clear_regs(r);
+    r[0] = 17;
+    r[1] = (long)files[k].file;
+    if ((riscos_swi(XOS_Bit | OS_File, r) & RISCOS_FLAG_V) == 0 && r[0] == 1) {
+      length = (uint32_t)r[4];
+      riscos_clear_regs(r);
+      r[0] = 6;
+      r[3] = (long)length;
+      if ((riscos_swi(XOS_Bit | OS_Module, r) & RISCOS_FLAG_V) == 0 &&
+          ((unsigned long)r[2] >> 32) == 0) {
+        block = (uint32_t)r[2];
+        riscos_clear_regs(r);
+        r[0] = 16;
+        r[1] = (long)files[k].file;
+        r[2] = (long)block;
+        if ((riscos_swi(XOS_Bit | OS_File, r) & RISCOS_FLAG_V) == 0)
+          kind = mod32_kind(block, length);
+        riscos_clear_regs(r);
+        r[0] = 7;
+        r[2] = (long)block;
+        (void)riscos_swi(XOS_Bit | OS_Module, r);
+      }
+    }
+    check(s, kind == files[k].kind,
+          files[k].kind == 26 ? "26-bit module: 4.39's SharedCLibrary is one"
+                              : "26-bit module: 5.30's SharedCLibrary is not");
+  }
+}
+
+/* A program's N, Z and C come back from a SWI that does not set them
+ * (c.bridge, bridge_native_swi; RISC OS's SWI exit): the kernel keeps the
+ * NZCV it was called with, which riscos_swi_nzcv sets from the program's.
+ * ABI's "SWINE XOS_WriteC: BNE" loop drew one character a line without it. */
+static void checks_swi_flags(test_t *s)
+{
+  static const uint32_t in[] = { ARM_PSR_Z | ARM_PSR_C, ARM_PSR_N, 0 };
+  bool                  ok = true;
+
+  for (unsigned k = 0; k < sizeof in / sizeof in[0]; k++) {
+    long r[10];
+
+    riscos_clear_regs(r);
+    if ((riscos_swi_nzcv(XOS_Bit | OS_ReadMonotonicTime, r, in[k]) & 0xF0000000u) != in[k])
+      ok = false;
+  }
+  check(s, ok, "SWIs: OS_ReadMonotonicTime gives back the caller's N, Z and C, V clear");
+}
+
+/* A native caller holding a lock another task's code may want (the
+ * Window Manager's: OS_Process 18) is never made to wait for the host:
+ * its service call goes to the host to make later and comes back at
+ * once, even with the host's request block held (c.host, ask_host).  It
+ * waited, holding the Wimp's lock, while the host waited for that lock
+ * (hang36, 07/11/2026). */
+static void checks_holding(test_t *s)
+{
+  bool may_wait = true, came_back = false;
+
+  host_selftest_holding(&may_wait, &came_back);
+  check(s, !may_wait, "host: a native caller holding a lock others' code may want may not wait");
+  check(s, came_back, "host: its service call comes back at once with the host's block taken");
+}
+
+
+/* ---- Ending a stuck translated task (11/11/2026) ---------------------------
+ *
+ * A translated task that is spinning in a 26-bit or 32-bit loop, waiting
+ * for the 32-bit module area's lock, or holding it in a module's command,
+ * ends within a second of *Kill -Force (OS_Process 3, at once), and a lock
+ * it held is taken back: the next user of the area gets it.  With the
+ * desktop running, a 32-bit Wimp task stuck holding the cooperative turn
+ * goes from the task list, and the next cooperative task still starts.
+ * Every task started here is ended here, whatever the checks find. */
+
+#define TEST_DIR "Resources:$.Resources.Translator.Test."
+
+static uint32_t now_cs(void)
+{
+  long r[10];
+  riscos_clear_regs(r);
+  (void)riscos_swi(XOS_Bit | OS_ReadMonotonicTime, r);
+  return (uint32_t)r[0];
+}
+
+static void sleep_cs(unsigned cs)
+{
+  long r[10];
+  riscos_clear_regs(r);
+  r[0] = 3;                                 /* OS_Clock 3: Sleep, monotonic, for R3 ns */
+  r[1] = 1;
+  r[3] = (long)cs * 10000000L;
+  (void)riscos_swi(XOS_Bit | OS_Clock, r);
+}
+
+static uint32_t start_task(const char *command)
+{
+  struct { uint32_t flags, group; uint64_t mask, signals; } attributes;
+  long r[10];
+
+  memset(&attributes, 0, sizeof attributes);
+  attributes.flags = 16u;                   /* nobody waits for it */
+  riscos_clear_regs(r);
+  r[0] = 1;                                 /* OS_Process 1: Start, in the background */
+  r[1] = (long)command;
+  r[2] = 2;
+  r[4] = (long)&attributes;
+  if (riscos_swi(XOS_Bit | OS_Process, r) & RISCOS_FLAG_V)
+    return 0;
+  return (uint32_t)r[1];
+}
+
+/* Killed at once: the centiseconds it took to end, or 0xFFFFFFFF if it
+ * had not after two seconds. */
+static uint32_t kill_task(uint32_t id)
+{
+  long     r[10];
+  uint32_t from = now_cs(), took = 0xFFFFFFFFu;
+
+  /* Asked again while it is there: the measure is the first ask, but a
+   * task left running would wedge the area for everyone (a waiter that
+   * outlived its kill took the lock and spun, 11/11/2026), so it is
+   * asked for as long as it takes. */
+  for (;;) {
+    riscos_clear_regs(r);
+    r[0] = 3;
+    r[1] = (long)id;
+    r[2] = 1;
+    (void)riscos_swi(XOS_Bit | OS_Process, r);
+    for (unsigned k = 0; k < 10 && translator_task_alive(id); k++)
+      sleep_cs(1);
+    if (!translator_task_alive(id))
+      break;
+    if (now_cs() - from > 1000u)
+      return 0xFFFFFFFFu;                 /* 10 s: given up, said */
+  }
+  took = now_cs() - from;
+  return took > 200u ? 0xFFFFFFFFu : took;
+}
+
+static bool wait_for(bool (*ready)(uint32_t), uint32_t arg, unsigned cs)
+{
+  uint32_t from = now_cs();
+  while (!ready(arg)) {
+    if (now_cs() - from > cs)
+      return false;
+    sleep_cs(2);
+  }
+  return true;
+}
+
+static bool owns_area(uint32_t id)
+{
+  return __atomic_load_n(&area()->owner, __ATOMIC_ACQUIRE) == id;
+}
+
+/* Somebody is waiting for the area's lock (h.area, contended). */
+static bool waits_for_area(uint32_t unused)
+{
+  (void)unused;
+  return __atomic_load_n(&area()->contended, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* The lock free and nobody marked as waiting for it: what a waiter killed
+ * in its wait must leave once the lock has been let go. */
+static bool area_quiet(uint32_t unused)
+{
+  (void)unused;
+  return __atomic_load_n(&area()->owner, __ATOMIC_ACQUIRE) == 0 &&
+         __atomic_load_n(&area()->contended, __ATOMIC_ACQUIRE) == 0;
+}
+
+/* A task of this name in the Task Manager's list (TaskManager_EnumerateTasks). */
+static bool wimp_task_listed(uint32_t unused)
+{
+  long r[10];
+  uint32_t block[16];
+  long walk = 0;
+
+  (void)unused;
+  do {
+    riscos_clear_regs(r);
+    r[0] = walk;
+    r[1] = (long)(uintptr_t)block;
+    r[2] = 16;
+    if (riscos_swi(XOS_Bit | TaskManager_EnumerateTasks, r) & RISCOS_FLAG_V)
+      return false;
+    for (uint32_t *b = block; (long)(uintptr_t)b < r[1]; b += 4) {
+      const char *name = (const char *)(uintptr_t)b[1];
+      if (name != NULL && strncmp(name, "SpinTest", 8) == 0)
+        return true;
+    }
+    walk = r[0];
+  } while (walk >= 0);
+  return false;
+}
+
+static bool not_listed(uint32_t unused)
+{
+  return !wimp_task_listed(unused);
+}
+
+static void checks_kill(test_t *s)
+{
+  static const struct { const char *command, *what; } loops[] = {
+    { "Translate -26 " TEST_DIR "Spin", "a 26-bit loop" },
+    { "Translate -32 " TEST_DIR "Spin", "a 32-bit loop" },
+  };
+  long     r[10];
+  uint32_t holder, waiter, took;
+  char     what[96];
+
+  for (unsigned k = 0; k < sizeof loops / sizeof loops[0]; k++) {
+    uint32_t id = start_task(loops[k].command);
+    sleep_cs(20);                           /* well into its loop */
+    took = id != 0 ? kill_task(id) : 0xFFFFFFFFu;
+    snprintf(what, sizeof what, "*Kill -Force: a task in %s ends within a second", loops[k].what);
+    check(s, took <= 100u, what);
+  }
+
+  /* The area's lock: SpinLock runs SpinMod's command, which never returns,
+   * so it holds the lock; a second waits for it. */
+  riscos_clear_regs(r);
+  r[0] = (long)"RMLoad " TEST_DIR "SpinMod";
+  if (riscos_swi(XOS_Bit | OS_CLI, r) & RISCOS_FLAG_V) {
+    check(s, false, "*Kill -Force: SpinMod loads");
+    return;
+  }
+  holder = start_task("Translate " TEST_DIR "SpinLock");
+  check(s, holder != 0 && wait_for(owns_area, holder, 200), "*Kill -Force: SpinLock holds the area's lock");
+  waiter = start_task("Translate " TEST_DIR "SpinLock");
+  (void)wait_for(waits_for_area, 0, 200);
+  took = waiter != 0 ? kill_task(waiter) : 0xFFFFFFFFu;
+  check(s, took <= 100u, "*Kill -Force: a task waiting for the area's lock ends within a second");
+  took = holder != 0 ? kill_task(holder) : 0xFFFFFFFFu;
+  check(s, took <= 100u, "*Kill -Force: a task holding the area's lock ends within a second");
+  /* Taken back by the next to want it: the host, finalising SpinMod.
+   * Not if a live task still has it, which *RMKill would wait for. */
+  if (holder == 0 || waiter == 0 || translator_task_alive(holder) || translator_task_alive(waiter) ||
+      (area()->owner != 0 && translator_task_alive(area()->owner))) {
+    check(s, false, "*Kill -Force: the lock a killed task held is taken back within a second");
+    return;
+  }
+  {
+    uint32_t from = now_cs();
+    riscos_clear_regs(r);
+    r[0] = (long)"RMKill SpinMod";
+    bool ok = (riscos_swi(XOS_Bit | OS_CLI, r) & RISCOS_FLAG_V) == 0;
+    check(s, ok && now_cs() - from <= 100u && !owns_area(holder),
+          "*Kill -Force: the lock a killed task held is taken back within a second");
+  }
+  /* The killed waiter left no mark that outlives the next unlock (it was
+   * a count, left one too high by a waiter that ended in its wait). */
+  check(s, wait_for(area_quiet, 0, 100),
+        "*Kill -Force: no waiter is left marked once the lock is free");
+
+  /* The desktop: a 32-bit task that stops after Wimp_Initialise, holding
+   * the cooperative turn as a stuck application does. */
+  {
+    char state[16];
+    riscos_clear_regs(r);
+    r[0] = (long)"Wimp$State";
+    r[1] = (long)state;
+    r[2] = sizeof state - 1;
+    if ((riscos_swi(XOS_Bit | OS_ReadVarVal, r) & RISCOS_FLAG_V) || r[2] != 7 ||
+        strncmp(state, "desktop", 7) != 0)
+      return;
+  }
+  {
+    uint32_t id = start_task("Translate -32 " TEST_DIR "WimpSpin"), next;
+    check(s, id != 0 && wait_for(wimp_task_listed, 0, 200), "Wimp: a stuck 32-bit task is listed");
+    took = id != 0 ? kill_task(id) : 0xFFFFFFFFu;
+    check(s, took <= 100u && wait_for(not_listed, 0, 100),
+          "Wimp: *Kill -Force ends it and its Wimp task within a second");
+    next = start_task("Translate -32 " TEST_DIR "WimpSpin");
+    check(s, next != 0 && wait_for(wimp_task_listed, 0, 200),
+          "Wimp: the next cooperative task starts after it");
+    if (next != 0)
+      (void)kill_task(next);
+    (void)wait_for(not_listed, 0, 100);
+  }
+}
+
+static _kernel_oserror *armtest(test_t *s, uint32_t *block_out)
+{
+  long             r[10];
+  uint32_t         block, length;
+  arm_cpu_t        c;
+  static const char name[] = "ARMTest";
+
+  riscos_clear_regs(r);
+  r[0] = 17;
+  r[1] = (long)ARMTEST;
+  if (riscos_swi(XOS_Bit | OS_File, r) & RISCOS_FLAG_V)
+    return (_kernel_oserror *)r[0];
+  if (r[0] != 1) {
+    printf("  %s is not there\n", ARMTEST);
+    s->failures++;
+    return NULL;
+  }
+  length = (uint32_t)r[4];
+  riscos_clear_regs(r);
+  r[0] = 6;                                 /* OS_Module 6: the RMA, below 4 GB */
+  r[3] = (long)length + 256;
+  if (riscos_swi(XOS_Bit | OS_Module, r) & RISCOS_FLAG_V)
+    return (_kernel_oserror *)r[0];
+  if (((unsigned long)r[2] >> 32) != 0) {
+    printf("  the RMA is above 4 GB\n");
+    s->failures++;
+    return NULL;
+  }
+  block = (uint32_t)r[2];
+  *block_out = block;
+  riscos_clear_regs(r);
+  r[0] = 16;
+  r[1] = (long)ARMTEST;
+  r[2] = (long)block;
+  if (riscos_swi(XOS_Bit | OS_File, r) & RISCOS_FLAG_V)
+    return (_kernel_oserror *)r[0];
+  memcpy(ptr32(block + length), name, sizeof name);
+  s->command = block + length;
+
+  arm_reset(&c, &test_hooks, s);
+  c.pc = block;
+  s->stopped = false;
+  s->exit_code = 0xFFFFFFFFu;
+  s->failed_lines = 0;
+  if (s->jit != JIT_OFF) {
+    /* Every hook that ends the run stops the CPU (test_swi and the
+     * rest), so arm_run ends where the loop below would. */
+    give_jit(s, &c, 2000000);
+    c.stop = false;
+    arm_run(&c);
+  } else
+    for (uint64_t k = 0; k < 2000000 && !s->stopped && s->undefined_calls == 0 &&
+         s->trap_calls == 0; k++)
+      arm_step(&c);
+  if (s->used != 0)
+    flush(s);
+  s->checks += s->ok_lines + s->failed_lines + 1;
+  if (!s->stopped || s->exit_code != 0 || s->failed_lines != 0 || s->undefined_calls != 0) {
+    s->failures++;
+    printf("  ARMTest: FAILED (exit code %d, %u lines failed, stopped at &%08X%s)\n",
+           (int)s->exit_code, s->failed_lines, c.pc,
+           s->undefined_calls != 0 ? " on an undefined instruction" : "");
+  } else if (!s->quiet)
+    printf("  ARMTest ran %lu instructions\n", (unsigned long)c.steps);
+  if (s->jit == JIT_CHECK) {
+    /* Every block ARMTest ran was run by the interpreter too and must
+     * have come out the same (c.jit, check_block). */
+    jit_stats_t st;
+    bool        have = jit_stats(&c, &st);
+    s->checks++;
+    if (!have || st.checked == 0 || st.differed != 0) {
+      s->failures++;
+      printf("  ARMTest through the JIT, block by block against the interpreter: %lu blocks, "
+             "%lu differed (first at &%08X): FAILED\n", have ? (unsigned long)st.checked : 0ul,
+             have ? (unsigned long)st.differed : 0ul, have ? st.first_difference : 0u);
+    } else if (!s->quiet)
+      printf("  ARMTest through the JIT: %lu blocks, each the same as the interpreter's\n",
+             (unsigned long)st.checked);
+  }
+  return NULL;
+}
+
+/* The checks, run as s->jit says; an error, or NULL. */
+static _kernel_oserror *all_checks(test_t *s)
+{
+  uint32_t         block = 0;
+  _kernel_oserror *e;
+  long             r[10];
+
+  e = armtest(s, &block);
+  if (e == NULL && block != 0) {
+    privileged_checks(s, block);
+    checks_26bit(s, block);
+  }
+  if (e == NULL) {
+    checks_mod26(s);
+    checks_swi_flags(s);
+    /* The host's and the task machinery's checks once, in *TranslateTest's
+     * own pass, never through the JIT: they check no translated code of
+     * this task's, and checks_kill starts tasks that spin and loads
+     * SpinMod into the shared area every translated task and the desktop
+     * use (11/11/2026: run twice from *Translate -jittest, a SpinLock task
+     * it could not end kept the area's lock and the desktop stopped). */
+    if (s->jit == JIT_OFF) {
+      checks_holding(s);
+      checks_kill(s);
+    }
+  }
+  if (block != 0) {
+    riscos_clear_regs(r);
+    r[0] = 7;
+    r[2] = (long)block;
+    (void)riscos_swi(XOS_Bit | OS_Module, r);
+  }
+  return e;
+}
+
+/* *Translate -jittest: the same checks run through the JIT, in this task
+ * (the JIT lives in a task's private range): every block compared with
+ * the interpreter ("check"), then translated code alone, chained ("on").
+ * Translator$JITTest says how many checks and how many failed; the
+ * number that failed is returned. */
+int selftest_jit(bool quiet)
+{
+  static const jit_mode_t modes[] = { JIT_CHECK, JIT_ON };
+  test_t s;
+  long   r[10];
+  char   value[64];
+
+  memset(&s, 0, sizeof s);
+  s.quiet = quiet;
+  for (unsigned k = 0; k < 2; k++) {
+    _kernel_oserror *e;
+    s.jit = modes[k];
+    if (!s.quiet)
+      printf("TranslateTest: through the JIT, %s\n",
+             s.jit == JIT_CHECK ? "each block against the interpreter" : "blocks chained");
+    if ((e = all_checks(&s)) != NULL) {
+      printf("  %s: FAILED\n", e->errmess);
+      s.failures++;
+    }
+  }
+  snprintf(value, sizeof value, "%u checks, %u failed", s.checks, s.failures);
+  riscos_clear_regs(r);
+  r[0] = (long)"Translator$JITTest";
+  r[1] = (long)value;
+  r[2] = (long)strlen(value);
+  (void)riscos_swi(XOS_Bit | OS_SetVarVal, r);
+  if (!s.quiet || s.failures != 0)
+    printf("TranslateTest through the JIT: %s\n", value);
+  return (int)s.failures;
+}
+
+_kernel_oserror *selftest_command(const char *args)
+{
+  test_t           s;
+  _kernel_oserror *e;
+  long             r[10];
+  char             value[64];
+  unsigned         jit_checks = 0, jit_failed = 1;
+
+  memset(&s, 0, sizeof s);
+  s.quiet = args != NULL && strstr(args, "-quiet") != NULL;
+  s.jit = JIT_OFF;
+  if ((e = all_checks(&s)) != NULL)
+    return e;
+  /* Then through the JIT, in a task of its own, if translated tasks have
+   * it (Translator$JIT): its counts are added to these.  A machine whose
+   * tasks are interpreted does not depend on it, and its boot does not
+   * run it. */
+  if (jit_mode_from_variable(JIT_DEFAULT) == JIT_OFF) {
+    if (!s.quiet)
+      printf("TranslateTest: the JIT is off (Translator$JIT), so not checked\n");
+    jit_failed = 0;
+    goto report;
+  }
+  riscos_clear_regs(r);
+  r[0] = (long)"Translator$JITTest";
+  r[2] = -1;                                /* R2 negative: deleted (PRM 1-309) */
+  r[4] = 0;
+  (void)riscos_swi(XOS_Bit | OS_SetVarVal, r);           /* none yet */
+  (void)_swix(OS_CLI, _IN(0), s.quiet ? "Translate -jittest -quiet" : "Translate -jittest");
+  riscos_clear_regs(r);
+  r[0] = (long)"Translator$JITTest";
+  r[1] = (long)value;
+  r[2] = (long)sizeof value - 1;
+  if ((riscos_swi(XOS_Bit | OS_ReadVarVal, r) & RISCOS_FLAG_V) == 0) {
+    char *p;
+    value[r[2]] = 0;
+    jit_checks = (unsigned)strtoul(value, &p, 10);
+    if (strncmp(p, " checks, ", 9) == 0)
+      jit_failed = (unsigned)strtoul(p + 9, NULL, 10);
+    else
+      jit_checks = 0;
+  }
+  if (jit_checks == 0) {
+    printf("  the checks through the JIT (*Translate -jittest) did not run: FAILED\n");
+    jit_failed = 1;
+  }
+  s.checks += jit_checks;
+  s.failures += jit_failed;
+report:
+  snprintf(value, sizeof value, "%u checks, %u failed", s.checks, s.failures);
+  riscos_clear_regs(r);
+  r[0] = (long)"Translator$SelfTest";
+  r[1] = (long)value;
+  r[2] = (long)strlen(value);
+  (void)riscos_swi(XOS_Bit | OS_SetVarVal, r);
+  if (!s.quiet || s.failures != 0)
+    printf("TranslateTest: %s\n", value);
+  if (s.failures != 0) {
+    static _kernel_oserror failed = { 0x1E6, "The translator's self-test failed" };
+    return &failed;
+  }
+  return NULL;
+}

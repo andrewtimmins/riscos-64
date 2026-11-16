@@ -1,0 +1,625 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* net: *VNCServer, the listener, the allow list and the one connection.
+ * The network side is RemoteDebug's (Programmer.RemoteDebug c.net),
+ * copied rather than shared because a module is linked on its own:
+ *
+ *   *VNCServer Start [<port>]           listen (5900 if no port is given,
+ *                                        RFB's, RFC 6143 section 1)
+ *   *VNCServer Stop                     stop, and drop the connection
+ *   *VNCServer Allow <addr>[/<bits>]    let connections in from there
+ *   *VNCServer Allow None               let none in again
+ *   *VNCServer Password <word>          the password, kept in Choices
+ *   *VNCServer [Status]                 say what it is doing
+ *
+ * Off until started, and nothing starts it; with nothing allowed until
+ * asked; and not at all without a password.  A connection from an
+ * address not in the list is closed as soon as it is accepted, and said
+ * on the serial line.  One connection at a time; a second is closed.
+ *
+ * The connection is served by a worker of the module's own (OS_Worker,
+ * Kernel h.worker; 05/11/2026, after the timer thread spent CPU 0 on
+ * this): reading what the viewer sends, the screen read, the encoding
+ * (ZRLE or Raw) and the sending all run in it, on any CPU, where they may
+ * wait.  A ticker (OS_CallEvery, every centisecond while started) only
+ * accepts a connection and notices work: something queued to go, the
+ * socket readable, or the protocol with an update to make (rfb_has_work),
+ * and wakes the worker for it.  The Internet module has nothing that
+ * would say when a socket has something: FIOASYNC is accepted and does
+ * nothing (Networking.Internet c.socket, so_ioctl), and it raises no
+ * Internet event, so the ticker is the way, as it is RemoteDebug's.  The
+ * sockets are non-blocking (Socket_Ioctl FIONBIO).  While there is
+ * something to send, the worker keeps at it for up to BURST
+ * centiseconds, waiting in Socket_Select for room in the socket's buffer.
+ *
+ * The module's own spin lock guards all of this against *VNCServer on
+ * another CPU; the worker holds it while it serves, and the ticker only
+ * tries for it, so that it never waits. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "vnc.h"
+
+#define Socket_Creat      0x41200
+#define Socket_Bind       0x41201
+#define Socket_Listen     0x41202
+#define Socket_Accept     0x41203
+#define Socket_Recv       0x41205
+#define Socket_Send       0x41208
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define Socket_Select     0x41211
+#define Socket_Ioctl      0x41212
+
+
+#define AF_INET       2L
+#define SOCK_STREAM   1L
+#define SOL_SOCKET    0xFFFFL
+#define SO_REUSEADDR  0x0004L
+#define FIONBIO       0x8004667EL      /* IOCC(IOC_IN, 'f', 126, 4), Internet h.inet */
+#define INET_ERRORS   0x20E00          /* the Internet module's errors: this plus errno */
+#define EWOULDBLOCK   35
+
+#define DEFAULT_PORT  5900u
+#define ALLOWS        8u
+#define CHUNK         16384u           /* the Internet module's socket buffer (SB_BYTES) */
+#define BURST         2u               /* centiseconds a tick keeps at it */
+#define OUT_LOW       (256u * 1024u)   /* more is encoded once the queue is below this */
+
+extern void vnc_tick_entry(void);
+extern void vnc_work_entry(void);
+
+typedef struct {
+  uint32_t addr, mask;                  /* a.b.c.d as (a << 24) | ... */
+} allow_t;
+
+static volatile int  held;              /* the module's spin lock */
+static volatile int  in_tick;
+static bool          ticking;
+static unsigned long worker;            /* its handle, while started; 0 none */
+static long          listener = -1, client = -1;
+static unsigned      port = DEFAULT_PORT;
+static allow_t       allow[ALLOWS];
+static unsigned      allows;
+static uint32_t      peer;
+static unsigned long connections, refusals;
+
+static rfb_t        *conn;
+static buffer_t      out;
+static uint8_t       inbuf[CHUNK];
+static bool          closing;
+static const char   *closing_why;
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+static unsigned long now_cs(void)
+{
+  long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+static bool would_block(const _kernel_oserror *e)
+{
+  return e != NULL && (e->errnum & ~0xFF) == INET_ERRORS && (e->errnum & 0x7F) == EWOULDBLOCK;
+}
+
+char *vnc_dotted(uint32_t a, char *buf)
+{
+  sprintf(buf, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16) & 0xFFu,
+          (unsigned)(a >> 8) & 0xFFu, (unsigned)a & 0xFFu);
+  return buf;
+}
+
+static bool allowed(uint32_t a)
+{
+  for (unsigned i = 0; i < allows; i++)
+    if ((a & allow[i].mask) == allow[i].addr)
+      return true;
+  return false;
+}
+
+/* --- the queue going out --------------------------------------------------- */
+
+bool buffer_room(buffer_t *b, size_t more)
+{
+  if (b->at > 0 && b->at == b->len)
+    b->at = b->len = 0;
+  if (b->len + more <= b->cap)
+    return true;
+  if (b->at > 0) {
+    memmove(b->p, b->p + b->at, b->len - b->at);
+    b->len -= b->at;
+    b->at = 0;
+    if (b->len + more <= b->cap)
+      return true;
+  }
+  {
+    size_t   want = b->len + more + 65536u;
+    uint8_t *p = realloc(b->p, want);
+
+    if (p == NULL)
+      return false;
+    b->p = p;
+    b->cap = want;
+  }
+  return true;
+}
+
+void buffer_put(buffer_t *b, const void *p, size_t n)
+{
+  if (!buffer_room(b, n))
+    return;
+  memcpy(b->p + b->len, p, n);
+  b->len += n;
+}
+
+void buffer_u8(buffer_t *b, unsigned v)
+{
+  uint8_t x = (uint8_t)v;
+
+  buffer_put(b, &x, 1);
+}
+
+void buffer_u16(buffer_t *b, unsigned v)
+{
+  uint8_t x[2] = { (uint8_t)(v >> 8), (uint8_t)v };
+
+  buffer_put(b, x, 2);
+}
+
+void buffer_u32(buffer_t *b, uint32_t v)
+{
+  uint8_t x[4] = { (uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v };
+
+  buffer_put(b, x, 4);
+}
+
+/* --- the connection --------------------------------------------------------- */
+
+static void drop(const char *why)
+{
+  char a[16];
+
+  if (client >= 0) {
+    (void)_swix(Socket_Close, _IN(0), client);
+    vnc_log("LClosed:VNCServer: %0 closed (%1)", vnc_dotted(peer, a), why, NULL);
+  }
+  client = -1;
+  rfb_close(conn);
+  conn = NULL;
+  out.at = out.len = 0;
+  closing = false;
+  closing_why = NULL;
+}
+
+static void accept_one(void)
+{
+  uint8_t          sa[16];
+  int              salen = sizeof sa;
+  long             c = -1, one = 1;
+  char             a[16];
+  uint32_t         from;
+  _kernel_oserror *e;
+
+  memset(sa, 0, sizeof sa);
+  e = _swix(Socket_Accept, _INR(0, 2) | _OUT(0), listener, sa, &salen, &c);
+  if (e != NULL || c < 0)
+    return;
+  from = (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7];
+  if (!allowed(from) || client >= 0) {
+    (void)_swix(Socket_Close, _IN(0), c);
+    refusals++;
+    if (client >= 0)
+      vnc_log("LBusy:VNCServer: refused a connection from %0 (busy with another)",
+              vnc_dotted(from, a), NULL, NULL);
+    else
+      vnc_log("LRefuse:VNCServer: refused a connection from %0 (not allowed)",
+              vnc_dotted(from, a), NULL, NULL);
+    return;
+  }
+  (void)_swix(Socket_Ioctl, _INR(0, 2), c, FIONBIO, &one);
+  out.at = out.len = 0;
+  conn = rfb_open(from, &out);
+  if (conn == NULL) {
+    (void)_swix(Socket_Close, _IN(0), c);
+    refusals++;
+    return;
+  }
+  client = c;
+  peer = from;
+  connections++;
+  closing = false;
+  vnc_log("LConn:VNCServer: connection from %0", vnc_dotted(from, a), NULL, NULL);
+}
+
+/* Socket_Select on the connection for up to a centisecond: whether it
+ * can be written to. */
+static bool wait_for_room(void)
+{
+  uint8_t set[16];
+  int64_t tv[2] = { 0, 10000 };       /* a centisecond */
+  long    found = 0;
+
+  memset(set, 0, sizeof set);
+  set[client / 8] |= (uint8_t)(1u << (client % 8));
+  if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), client + 1, NULL, set, NULL, tv,
+            &found) != NULL)
+    return false;
+  return found > 0;
+}
+
+static void serve(void)
+{
+  unsigned long until = now_cs() + BURST;
+
+  while (client >= 0) {
+    bool             progress = false;
+    _kernel_oserror *e;
+
+    if (out.at < out.len) {
+      long sent = 0;
+
+      e = _swix(Socket_Send, _INR(0, 3) | _OUT(0), client, out.p + out.at,
+                (long)(out.len - out.at), 0L, &sent);
+      if (e != NULL && !would_block(e)) {
+        drop("the network said no");
+        return;
+      }
+      if (e == NULL && sent > 0) {
+        out.at += (size_t)sent;
+        progress = true;
+      }
+    }
+    if (out.at == out.len) {
+      out.at = out.len = 0;
+      if (closing) {
+        drop(closing_why != NULL ? closing_why : "closed");
+        return;
+      }
+    }
+    if (!closing) {
+      long got = 0;
+
+      e = _swix(Socket_Recv, _INR(0, 3) | _OUT(0), client, inbuf, (long)sizeof inbuf, 0L, &got);
+      if (e != NULL && !would_block(e)) {
+        drop("the network said no");
+        return;
+      }
+      if (e == NULL && got == 0) {
+        drop("the viewer closed it");
+        return;
+      }
+      if (e == NULL && got > 0) {
+        if (!rfb_input(conn, inbuf, (size_t)got, &out, &closing_why))
+          closing = true;
+        progress = true;
+      }
+    }
+    if (!closing && out.len - out.at < OUT_LOW) {
+      size_t before = out.len - out.at;
+
+      if (!rfb_work(conn, &out, until, &closing_why))
+        closing = true;
+      if (out.len - out.at != before)
+        progress = true;
+    }
+    if ((long)(now_cs() - until) >= 0)
+      return;
+    if (!progress && (out.at == out.len || !wait_for_room()))
+      return;
+  }
+}
+
+/* Whether the connection's socket has something to read, or has been
+ * closed: Socket_Select .  Nothing of the Internet module's is called
+ * here: a socket SWI takes the stack's lock (Internet c.module,
+ * inet_lock), which is a spin, and a ticker runs on its CPU's timer
+ * thread, the highest priority there, holding the RISC OS lock.  Until
+ * 14/11/2026 the ticker accepted (Socket_Accept) and looked for input
+ * (Socket_Select) itself: with the stack's lock held by a thread that
+ * could not run, CPU 1's timer thread spun in it for ever with the RISC
+ * OS lock, and every task, ticker and the other timer threads waited
+ * for that (09:11, *WimpDemo with BASIC in a task window and A2DP
+ * streaming).  A ticker must not wait (Doc.Kernel.Architecture,
+ * "A ticker is held to 5.30's rule for one"); the accept and the look
+ * are the worker's now, which may.  The lock is not touched: the worker
+ * has it while it serves, and the wake is a futex wake, which does not
+ * wait. */
+_kernel_oserror *vnc_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *vnc_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (__atomic_exchange_n(&in_tick, 1, __ATOMIC_ACQUIRE) != 0)
+    return NULL;
+  if ((listener >= 0 || client >= 0) && worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  __atomic_store_n(&in_tick, 0, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+/* The worker, each time the ticker wakes it: a connection accepted if
+ * one waits (Socket_Accept on the non-blocking listener, which comes
+ * straight back with EWOULDBLOCK otherwise), and the connection served
+ * (serve, which returns at once when there is nothing to send and
+ * nothing came in). */
+_kernel_oserror *vnc_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *vnc_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  lock();
+  if (listener >= 0)
+    accept_one();
+  if (client >= 0)
+    serve();
+  unlock();
+  return NULL;
+}
+
+/* The ticker and the worker stopped, without the lock: each waits for a
+ * routine that is running, which may be waiting for the lock. */
+static void stop_working(void)
+{
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), vnc_tick_entry, vnc_private_word);
+  ticking = false;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+}
+
+/* --- *VNCServer ---------------------------------------------------------- */
+
+static void stop_listening(void)
+{
+  drop("*VNCServer Stop");
+  if (listener >= 0)
+    (void)_swix(Socket_Close, _IN(0), listener);
+  listener = -1;
+}
+
+static _kernel_oserror *listen_on(unsigned p)
+{
+  long             s = -1, one = 1;
+  uint8_t          sa[16];
+  _kernel_oserror *e;
+
+  stop_listening();
+  if ((e = _swix(Socket_Creat, _INR(0, 2) | _OUT(0), AF_INET, SOCK_STREAM, 0L, &s)) != NULL)
+    return e;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_REUSEADDR, &one, 4L);
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = (uint8_t)AF_INET;
+  sa[2] = (uint8_t)(p >> 8);
+  sa[3] = (uint8_t)p;
+  if ((e = _swix(Socket_Bind, _INR(0, 2), s, sa, 16L)) != NULL ||
+      (e = _swix(Socket_Listen, _INR(0, 1), s, 1L)) != NULL ||
+      (e = _swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one)) != NULL) {
+    (void)_swix(Socket_Close, _IN(0), s);
+    return e;
+  }
+  listener = s;
+  port = p;
+  if (worker == 0 &&
+      _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, vnc_work_entry, vnc_private_word,
+            "VNCServer", -1L, &worker) != NULL) {
+    worker = 0;
+    stop_listening();
+    return vnc_error(9, "NoWorker:VNCServer could not start its worker thread", NULL);
+  }
+  if (!ticking) {
+    if (_swix(OS_CallEvery, _INR(0, 2), 0L, vnc_tick_entry, vnc_private_word) != NULL) {
+      stop_listening();
+      return vnc_error(3, "NoTick:VNCServer could not start its ticker", NULL);
+    }
+    ticking = true;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *add_allow(const char *text)
+{
+  unsigned    v[4], bits = 32, n;
+  const char *p = text;
+  char       *end;
+
+  if ((text[0] | 0x20) == 'n' && (text[1] | 0x20) == 'o' && (text[2] | 0x20) == 'n' &&
+      (text[3] | 0x20) == 'e' && text[4] <= ' ') {
+    allows = 0;
+    return NULL;
+  }
+  for (n = 0; n < 4; n++) {
+    v[n] = (unsigned)strtoul(p, &end, 10);
+    if (end == p || v[n] > 255)
+      return vnc_error(1, "BadAddr:*VNCServer Allow takes an address as a.b.c.d, with /bits "
+                          "if a network", NULL);
+    p = end;
+    if (n < 3) {
+      if (*p != '.')
+        return vnc_error(1, "BadAddr:*VNCServer Allow takes an address as a.b.c.d, with "
+                            "/bits if a network", NULL);
+      p++;
+    }
+  }
+  if (*p == '/') {
+    bits = (unsigned)strtoul(p + 1, &end, 10);
+    if (end == p + 1 || bits > 32)
+      return vnc_error(1, "BadAddr:*VNCServer Allow takes an address as a.b.c.d, with /bits "
+                          "if a network", NULL);
+    p = end;
+  }
+  if (*p > ' ')
+    return vnc_error(1, "BadAddr:*VNCServer Allow takes an address as a.b.c.d, with /bits "
+                        "if a network", NULL);
+  if (allows >= ALLOWS)
+    return vnc_error(2, "Full:*VNCServer Allow has no room for another address", NULL);
+  allow[allows].mask = bits == 0 ? 0 : 0xFFFFFFFFu << (32 - bits);
+  allow[allows].addr = (v[0] << 24 | v[1] << 16 | v[2] << 8 | v[3]) & allow[allows].mask;
+  allows++;
+  return NULL;
+}
+
+/* What it is doing, never the password. */
+static void status(void)
+{
+  char     text[64], a[16], b[24], version[8], state[96];
+  uint8_t  pw[8];
+
+  if (listener >= 0) {
+    snprintf(text, sizeof text, "%u", port);
+    vnc_say("StListen:VNCServer: listening on port %0", text, NULL, NULL);
+  } else
+    vnc_say("StOff:VNCServer: not started (*VNCServer Start)", NULL, NULL, NULL);
+  if (allows == 0)
+    vnc_say("StNoAllow:VNCServer: no address is allowed to connect (*VNCServer Allow)", NULL,
+            NULL, NULL);
+  for (unsigned i = 0; i < allows; i++) {
+    unsigned bits = 0;
+
+    for (uint32_t m = allow[i].mask; m != 0; m <<= 1)
+      bits++;
+    snprintf(b, sizeof b, "%s/%u", vnc_dotted(allow[i].addr, a), bits);
+    vnc_say("StAllow:VNCServer: allowed from %0", b, NULL, NULL);
+  }
+  if (vnc_password(pw))
+    vnc_say("StPass:VNCServer: a password is set", NULL, NULL, NULL);
+  else
+    vnc_say("StNoPass:VNCServer: no password is set (*VNCServer Password)", NULL, NULL, NULL);
+  memset(pw, 0, sizeof pw);
+  if (client >= 0 && conn != NULL) {
+    rfb_describe(conn, version, sizeof version, state, sizeof state);
+    vnc_say("StPeer:VNCServer: connected to %0 (RFB %1), %2", vnc_dotted(peer, a), version,
+            state);
+  }
+  snprintf(a, sizeof a, "%lu", connections);
+  snprintf(b, sizeof b, "%lu", refusals);
+  vnc_say("StCount:VNCServer: %0 connections taken, %1 refused", a, b, NULL);
+}
+
+/* The next word of *p, up to a space; *p moves past it and the spaces
+ * after. */
+static size_t word(const char **p, char *to, size_t size)
+{
+  size_t n = 0;
+
+  while (**p == ' ')
+    (*p)++;
+  while (**p > ' ') {
+    if (n < size - 1)
+      to[n++] = **p;
+    (*p)++;
+  }
+  to[n] = '\0';
+  while (**p == ' ')
+    (*p)++;
+  return n;
+}
+
+_kernel_oserror *net_command(const char *tail)
+{
+  const char      *p = tail;
+  char             w[24], arg[40];
+  _kernel_oserror *e = NULL;
+  bool             show = false, stopped = false;
+
+  word(&p, w, sizeof w);
+  word(&p, arg, sizeof arg);
+  for (char *q = w; *q != '\0'; q++)
+    *q = (char)(*q & ~0x20);
+  if (strcmp(w, "PASSWORD") == 0) {
+    e = arg[0] != '\0' ? vnc_password_set(arg)
+                       : vnc_error(0, "Syntax:Syntax: *VNCServer [Start [<port>] | Stop | "
+                                      "Status | Allow <address>[/<bits>] | Allow None | "
+                                      "Password <word>]", NULL);
+    memset(arg, 0, sizeof arg);
+    return e;
+  }
+  /* The password from Choices before the lock: OS_File is never called
+   * holding it. */
+  if (strcmp(w, "START") == 0 && !vnc_password_load())
+    return vnc_error(4, "NoPass:VNCServer has no password: set one with *VNCServer Password "
+                        "first", NULL);
+  lock();
+  if (w[0] == '\0' || strcmp(w, "STATUS") == 0)
+    show = true;
+  else if (strcmp(w, "START") == 0) {
+    char         *end = NULL;
+    unsigned long n = arg[0] != '\0' ? strtoul(arg, &end, 10) : DEFAULT_PORT;
+
+    if (n == 0 || n > 65535 || (end != NULL && *end != '\0'))
+      e = vnc_error(0, "Syntax:Syntax: *VNCServer [Start [<port>] | Stop | Status | Allow "
+                       "<address>[/<bits>] | Allow None | Password <word>]", NULL);
+    else if ((e = listen_on((unsigned)n)) == NULL) {
+      char text[8];
+
+      snprintf(text, sizeof text, "%u", port);
+      vnc_log("LStart:VNCServer: listening on port %0", text, NULL, NULL);
+      show = true;
+    }
+  } else if (strcmp(w, "ALLOW") == 0 && arg[0] != '\0')
+    e = add_allow(arg);
+  else if (strcmp(w, "STOP") == 0) {
+    stopped = listener >= 0;
+    stop_listening();
+  } else
+    e = vnc_error(0, "Syntax:Syntax: *VNCServer [Start [<port>] | Stop | Status | Allow "
+                     "<address>[/<bits>] | Allow None | Password <word>]", NULL);
+  unlock();
+  if (stopped) {
+    /* The ticker and the worker go too, with the lock let go. */
+    stop_working();
+    vnc_log("LStop:VNCServer: stopped", NULL, NULL, NULL);
+  }
+  if (show)
+    status();
+  return e;
+}
+
+void net_initialise(void)
+{
+}
+
+void net_finalise(void)
+{
+  stop_working();
+  lock();
+  stop_listening();
+  unlock();
+  free(out.p);
+  out.p = NULL;
+  out.cap = out.len = out.at = 0;
+}

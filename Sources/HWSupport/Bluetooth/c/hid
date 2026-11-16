@@ -1,0 +1,405 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The Bluetooth HID Profile (h.hid), as Linux's hidp/core.c takes it for
+ * a boot device:
+ *
+ *   - two L2CAP channels, control on PSM &11 and interrupt on &13
+ *     (L2CAP_PSM_HIDP_CTRL, _INTR), the control first, made by us after
+ *     pairing (hidp_connection_add is given both sockets, opened control
+ *     first) or accepted from a paired device that comes back;
+ *   - once both are open, SET_PROTOCOL boot on the control channel
+ *     (HIDP_TRANS_SET_PROTOCOL | HIDP_PROTO_BOOT, hidp.h), so that the
+ *     reports are the boot ones whatever the device's descriptor says;
+ *   - input reports on the interrupt channel as DATA, input
+ *     (HIDP_TRANS_DATA | HIDP_DATA_RTYPE_INPUT, &A1), then report ID 1
+ *     for a keyboard (eight bytes) or 2 for a mouse (three or more),
+ *     which is what hidp_input_report reads;
+ *   - the keyboard's lights as DATA, output (&A2), report 1, on the
+ *     interrupt channel (hidp_input_event, "HIDP_TRANS_DATA |
+ *     HIDP_DATA_RTYPE_OUPUT", report 0x01).
+ *
+ * Reconnecting, as bluetoothd's input plugin (profiles/input/device.c):
+ * a paired keyboard or mouse normally reconnects by itself (it pages
+ * this machine, which must be page scanning with the key to hand:
+ * c.bcm, c.pair), and it opens the two channels, accepted here from a
+ * paired device.  The host reconnects only a device whose HID record
+ * said the host may (hid_reconnection_mode: HIDNormallyConnectable, so
+ * RECONNECT_HOST or RECONNECT_ANY), after its interrupt channel went
+ * (intr_watch_cb, input_device_enter_reconnect_mode): every 30 s, at
+ * most 6 times ("at most 3 minutes", input_device_auto_reconnect), each
+ * time a connection (dev_connect), the link secured (BT_IO_SEC_MEDIUM
+ * for a bonded device), then control and interrupt.  Nothing is
+ * connected from the host at power-up: bluetoothd does not either. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bt.h"
+#include "conn.h"
+#include "hci.h"
+#include "hid.h"
+#include "input.h"
+#include "l2cap.h"
+#include "pair.h"
+#include "store.h"
+#include "string.h"
+
+#define HIDP_TRANS_HANDSHAKE    0x00u
+#define HIDP_TRANS_SET_PROTOCOL 0x70u
+#define HIDP_PROTO_BOOT         0x00u
+#define HIDP_TRANS_DATA         0xA0u
+#define HIDP_DATA_RTYPE_INPUT   0x01u
+#define HIDP_DATA_RTYPE_OUTPUT  0x02u
+#define HIDP_TRANS_HID_CONTROL  0x10u
+#define HIDP_CTRL_VIRTUAL_CABLE_UNPLUG 0x05u
+#define RECONNECT_INTERVAL_US   30000000u   /* timeout_add_seconds(30, ...) */
+#define RECONNECT_ATTEMPTS      6u          /* "if (idev->reconnect_attempt >= 6)" */
+
+typedef struct {
+  bool     used;
+  bdaddr_t addr;
+  uint16_t ctrl, intr;                      /* our CIDs, 0 until made */
+  bool     ctrl_open, intr_open, ours, told;
+  unsigned kinds;
+  int      leds;                            /* to send, or -1 */
+} session_t;
+
+static session_t sessions[CONN_MAX];
+static uint64_t  reports;
+
+/* The host's reconnection attempts (input_device_auto_reconnect). */
+typedef struct {
+  bool     used;
+  bdaddr_t addr;
+  unsigned attempt;
+  uint64_t due;
+} reconnect_t;
+
+static reconnect_t reconnects[CONN_MAX];
+
+static reconnect_t *reconnect_of(const bdaddr_t *a)
+{
+  for (unsigned i = 0; i < CONN_MAX; i++)
+    if (reconnects[i].used && bt_addr_equal(&reconnects[i].addr, a))
+      return &reconnects[i];
+  return NULL;
+}
+
+/* hid_reconnection_mode: RECONNECT_HOST or RECONNECT_ANY is what the
+ * host may reconnect; both are "normally connectable". */
+static bool host_may_reconnect(const paired_t *p)
+{
+  return p != NULL && (p->hid & HID_KNOWN) && (p->hid & HID_NORMALLY_CONNECTABLE);
+}
+
+/* input_device_enter_reconnect_mode: bonded, a mode the host may
+ * reconnect in, not connected now; the first attempt in 30 s. */
+static void enter_reconnect_mode(const bdaddr_t *a)
+{
+  paired_t    *p = store_find(a);
+  reconnect_t *r;
+  char         t[BDADDR_TEXT];
+
+  if (!host_may_reconnect(p))
+    return;
+  if ((r = reconnect_of(a)) == NULL) {
+    for (unsigned i = 0; i < CONN_MAX && r == NULL; i++)
+      if (!reconnects[i].used)
+        r = &reconnects[i];
+    if (r == NULL)
+      return;
+    memset(r, 0, sizeof *r);
+    r->used = true;
+    r->addr = *a;
+  }
+  r->attempt = 0;
+  r->due = bt_now_us() + RECONNECT_INTERVAL_US;
+  bt_addr_text(a, t);
+  bt_log("HID: %s went; the host will try to reconnect it every 30 s, 6 times", t);
+}
+
+static void leave_reconnect_mode(const bdaddr_t *a)
+{
+  reconnect_t *r = reconnect_of(a);
+  if (r != NULL)
+    r->used = false;
+}
+
+static session_t *session(const bdaddr_t *a, bool make)
+{
+  for (unsigned i = 0; i < CONN_MAX; i++)
+    if (sessions[i].used && bt_addr_equal(&sessions[i].addr, a))
+      return &sessions[i];
+  if (!make)
+    return NULL;
+  for (unsigned i = 0; i < CONN_MAX; i++)
+    if (!sessions[i].used) {
+      memset(&sessions[i], 0, sizeof sessions[i]);
+      sessions[i].used = true;
+      sessions[i].addr = *a;
+      sessions[i].leds = -1;
+      return &sessions[i];
+    }
+  return NULL;
+}
+
+unsigned hid_kinds(const bdaddr_t *a)
+{
+  session_t *s = session(a, false);
+  return s != NULL && s->ctrl_open && s->intr_open ? (s->kinds != 0 ? s->kinds : 4u) : 0u;
+}
+
+uint64_t hid_reports(void)
+{
+  return reports;
+}
+
+static void both_open(session_t *s)
+{
+  uint8_t b = HIDP_TRANS_SET_PROTOCOL | HIDP_PROTO_BOOT;
+  char    t[BDADDR_TEXT];
+
+  bt_addr_text(&s->addr, t);
+  bt_log("HID: %s connected (control &%04X, interrupt &%04X); asking for boot reports", t,
+         s->ctrl, s->intr);
+  (void)l2cap_send(s->ctrl, &b, 1);
+  if (s->ours && !s->told) {
+    s->told = true;
+    pair_hid_done(&s->addr, true);
+  }
+}
+
+static void opened(uint16_t cid, conn_t *c, uint16_t psm)
+{
+  session_t *s = session(&c->addr, true);
+
+  if (s == NULL)
+    return;
+  leave_reconnect_mode(&c->addr);
+  if (psm == PSM_HID_CTRL) {
+    s->ctrl = cid;
+    s->ctrl_open = true;
+    if (s->ours && s->intr == 0)
+      s->intr = l2cap_connect(c, PSM_HID_INTR);
+  } else {
+    s->intr = cid;
+    s->intr_open = true;
+  }
+  if (s->ctrl_open && s->intr_open)
+    both_open(s);
+}
+
+static void closed(uint16_t cid, conn_t *c, uint16_t psm, bool failed)
+{
+  session_t *s = NULL;
+
+  for (unsigned i = 0; i < CONN_MAX; i++)
+    if (sessions[i].used && (sessions[i].ctrl == cid || sessions[i].intr == cid))
+      s = &sessions[i];
+  (void)psm;
+  if (s == NULL)
+    return;
+  if (s->kinds & 1u)
+    bt_keyboard_release();
+  if (s->kinds & 2u)
+    bt_mouse_release();
+  if (s->ours && !s->told) {
+    s->told = true;
+    pair_hid_done(&s->addr, false);
+  }
+  if (failed)
+    bt_log("HID: a channel could not be opened");
+  s->used = false;
+  /* Both channels go together (hidp_session_terminate). */
+  if (c != NULL) {
+    if (s->ctrl != 0 && s->ctrl != cid)
+      l2cap_close(s->ctrl);
+    if (s->intr != 0 && s->intr != cid)
+      l2cap_close(s->intr);
+  }
+  /* The interrupt channel's watch ending is where bluetoothd enters
+   * reconnect mode (intr_watch_cb), however it ended. */
+  if (s->intr != 0 && s->intr_open)
+    enter_reconnect_mode(&s->addr);
+}
+
+static void data(uint16_t cid, conn_t *c, uint16_t psm, const uint8_t *p, size_t n)
+{
+  session_t *s = session(&c->addr, false);
+
+  (void)cid;
+  if (s == NULL || n < 1)
+    return;
+  if (psm == PSM_HID_CTRL) {
+    if ((p[0] & 0xF0u) == HIDP_TRANS_HANDSHAKE && (p[0] & 0x0Fu) != 0)
+      bt_log("HID: the device answered with handshake %u", p[0] & 0x0Fu);
+    if (p[0] == (HIDP_TRANS_HID_CONTROL | HIDP_CTRL_VIRTUAL_CABLE_UNPLUG)) {
+      bt_log("HID: the device unplugged itself; its pairing is forgotten");
+      (void)store_forget(&c->addr);
+      conn_disconnect(c);
+    }
+    return;
+  }
+  if (p[0] != (HIDP_TRANS_DATA | HIDP_DATA_RTYPE_INPUT) || n < 2)
+    return;
+  reports++;
+  if (p[1] == 0x01 && n >= 10) {
+    int leds = bt_keyboard_report(p + 2);
+    s->kinds |= 1u;
+    if (leds >= 0)
+      s->leds = leds;
+  } else if (p[1] == 0x02 && n >= 5) {
+    s->kinds |= 2u;
+    bt_mouse_report(p + 2, n - 2 > 4 ? 4 : n - 2);
+  }
+}
+
+/* A paired device coming back opens the channels itself. */
+static bool accept(conn_t *c, uint16_t psm)
+{
+  (void)psm;
+  return store_find(&c->addr) != NULL || pair_wanted(&c->addr);
+}
+
+static const l2cap_owner_t owner = { opened, closed, data, accept };
+
+void hid_start(void)
+{
+  l2cap_register(PSM_HID_CTRL, &owner);
+  l2cap_register(PSM_HID_INTR, &owner);
+}
+
+static void sdp_done(conn_t *c, bool ok)
+{
+  session_t *s;
+
+  if (c == NULL || c->state != CONN_UP)
+    return;
+  if (ok)
+    store_note_hid(&c->addr, sdp_hid_flags());
+  if ((s = session(&c->addr, true)) == NULL)
+    return;
+  s->ours = true;
+  s->ctrl = l2cap_connect(c, PSM_HID_CTRL);
+  if (s->ctrl == 0)
+    pair_hid_done(&c->addr, false);
+}
+
+void hid_connect(conn_t *c)
+{
+  if (!sdp_query(c, sdp_done))
+    sdp_done(c, false);
+}
+
+void hid_disconnected(conn_t *c)
+{
+  session_t *s = session(&c->addr, false);
+
+  if (s == NULL)
+    return;
+  if (s->kinds & 1u)
+    bt_keyboard_release();
+  if (s->kinds & 2u)
+    bt_mouse_release();
+  s->used = false;
+  if (s->intr_open)
+    enter_reconnect_mode(&c->addr);
+}
+
+/* A connection of ours to a device being reconnected: secure the link
+ * first (dev_connect asks for BT_IO_SEC_MEDIUM on the control channel of
+ * a bonded device), then the channels. */
+void hid_connected(conn_t *c)
+{
+  reconnect_t *r = reconnect_of(&c->addr);
+
+  if (r == NULL || !c->outgoing)
+    return;
+  conn_secure(c);
+}
+
+void hid_secured(conn_t *c, bool ok)
+{
+  reconnect_t *r = reconnect_of(&c->addr);
+  session_t   *s;
+  char         t[BDADDR_TEXT];
+
+  if (r == NULL || !c->outgoing || c->state != CONN_UP)
+    return;
+  bt_addr_text(&c->addr, t);
+  if (!ok) {
+    bt_log("HID: reconnecting %s: the link could not be secured", t);
+    conn_disconnect(c);
+    return;
+  }
+  if ((s = session(&c->addr, true)) == NULL)
+    return;
+  s->ours = true;
+  s->told = true;                           /* no pairing to tell */
+  s->ctrl = l2cap_connect(c, PSM_HID_CTRL);
+  if (s->ctrl == 0)
+    conn_disconnect(c);
+}
+
+void hid_reset(void)
+{
+  memset(reconnects, 0, sizeof reconnects);
+}
+
+/* The keyboard's lights, outside the report's handling; and the host's
+ * reconnection attempts when due (input_device_auto_reconnect: stop once
+ * connected or after the sixth, else one more connection). */
+void hid_after_pump(void)
+{
+  uint64_t now = bt_now_us();
+
+  sdp_after_pump();
+  for (unsigned i = 0; i < CONN_MAX; i++) {
+    reconnect_t *r = &reconnects[i];
+    conn_t      *c;
+    char         t[BDADDR_TEXT];
+    if (!r->used || now < r->due)
+      continue;
+    c = conn_by_addr(&r->addr);
+    if (store_find(&r->addr) == NULL || hid_kinds(&r->addr) != 0) {
+      r->used = false;
+      continue;
+    }
+    if (r->attempt >= RECONNECT_ATTEMPTS) {
+      bt_addr_text(&r->addr, t);
+      bt_log("HID: %s did not come back in 6 attempts; the host stops trying", t);
+      r->used = false;
+      continue;
+    }
+    r->attempt++;
+    r->due = now + RECONNECT_INTERVAL_US;
+    if (c != NULL)
+      continue;                             /* connecting, or connected: wait */
+    bt_addr_text(&r->addr, t);
+    bt_log("HID: reconnecting %s, attempt %u of %u", t, r->attempt, RECONNECT_ATTEMPTS);
+    (void)conn_connect(&r->addr);
+  }
+  for (unsigned i = 0; i < CONN_MAX; i++) {
+    session_t *s = &sessions[i];
+    if (s->used && s->leds >= 0 && s->intr_open) {
+      uint8_t out[3] = { HIDP_TRANS_DATA | HIDP_DATA_RTYPE_OUTPUT, 0x01, (uint8_t)s->leds };
+      s->leds = -1;
+      (void)l2cap_send(s->intr, out, sizeof out);
+    }
+  }
+}

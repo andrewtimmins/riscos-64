@@ -1,0 +1,651 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The V3D driver's self-test, at start and from *V3DDriverTest and *SelfTest
+ * (V3D_SelfTest): everything goes through the SWIs, as a program's
+ * calls would, from this module's self-test worker (a task of its own
+ * for the handles: none, 0).
+ *
+ * The triangle.  A 128 by 128 RGBA8888 buffer, linear, four 64 by 64
+ * tiles; the render list clears it to CLEAR (the driver's RCL,
+ * VC4_SUBMIT_CL_USE_CLEAR_COLOR) and the bin list draws one triangle
+ * with the GL shader state: a coordinate shader and a vertex shader that
+ * copy the vertex's words from the VPM, and a fragment shader that
+ * writes the colour it is given as a uniform.  The vertices are given
+ * already in screen space: (16.25, 16.25), (112.25, 16.25) and (16.25,
+ * 112.25), as 12.4 fixed point about the viewport's centre (64, 64), so
+ * no pixel centre (x + 0.5, y + 0.5) lies on an edge and the pixels
+ * inside are exactly those with x >= 16, y >= 16 and x + y <= 127:
+ * 96 * 97 / 2 = 4656 of them, the other 11728 CLEAR.  The buffer is
+ * filled with a pattern first, so a pixel nobody wrote shows.  The
+ * pixels are read back and counted; the bounding box is checked; the job
+ * is run again after the refusals, to show the block still works.
+ *
+ * The formats: the VideoCore IV 3D Architecture Reference Guide
+ * (VideoCoreIV-AG100-R): Table 45 (the GL shader state record), Figures
+ * 10 and 11 (the shaded vertex for the PSE and for the PTB), Tables 32
+ * and 33 (VPM write and read setup), the QPU's instruction encoding and
+ * its "Summary of Instruction Restrictions" (the VPM read three
+ * instructions after its setup, no scoreboard wait in a fragment
+ * shader's first two instructions, the last three instructions without
+ * VPM or uniform accesses); the packets as Mesa's vc4 emits them
+ * (vc4_draw.c vc4_start_draw, vc4_emit.c, vc4_job.c vc4_job_submit):
+ * TILE_BINNING_MODE_CONFIG, START_TILE_BINNING, PRIMITIVE_LIST_FORMAT,
+ * CLIP_WINDOW, CONFIGURATION_BITS (both faces drawn, depth test ALWAYS:
+ * Mesa's state with depth off), VIEWPORT_OFFSET, the clipper's scaling,
+ * GL_SHADER_STATE, the array primitive, INCREMENT_SEMAPHORE and FLUSH.
+ *
+ * The refusals: each list or shader breaks one rule the validators
+ * enforce, and must come back EINVAL without the block seeing it:
+ *   - a BRANCH packet (16) in the bin list: the CLE would jump anywhere;
+ *   - a bin list not ending with INCREMENT_SEMAPHORE and FLUSH;
+ *   - a colour buffer smaller than the frame the render list writes;
+ *   - a vertex array whose third vertex ends 4 bytes past its BO;
+ *   - a non-shader BO given as the fragment shader;
+ *   - a shader writing VPM_ADDR (general VPM DMA, which writes memory);
+ *   - a shader with no program end within its BO;
+ *   - a shader BO mapped (the validated code must not change). */
+
+#include <stdarg.h>
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "vc4_drv.h"
+#include "vc4_packet.h"
+#include "vc4_qpu_defines.h"
+#include "V3DHdr.h"
+
+#define WIDTH   128u
+#define HEIGHT  128u
+#define CLEAR   0xFF202020u
+#define COLOUR  0xFF20C040u
+#define PATTERN 0x5A5A5A5Au
+#define INSIDE  4656u
+
+static unsigned passed, failed;
+
+/* The first run is the boot's: its lines go to the console as well, so
+ * that the boot log shows them (Doc.Interface.Boot, every step logged);
+ * a later run's are shown by the command that asked for it. */
+static bool to_console = true;
+
+static void line_out(const char *line)
+{
+	v3d_log("%s", line);
+	if (to_console) {
+		(void)_swix(OS_Write0, _IN(0), line);
+		(void)_swix(OS_NewLine, 0);
+	}
+}
+
+static void check(bool ok, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void check(bool ok, const char *fmt, ...)
+{
+	char    line[150], out[160];
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(line, sizeof line, fmt, args);
+	va_end(args);
+	if (ok)
+		passed++;
+	else
+		failed++;
+	snprintf(out, sizeof out, "V3D test: %s: %s", ok ? "ok" : "FAILED", line);
+	line_out(out);
+}
+
+/* --- QPU instructions (the guide's encoding; vc4_qpu_defines.h) ----------- */
+
+#define F(value, field) ((uint64_t)(value) << QPU_##field##_SHIFT)
+
+static uint64_t qpu_nop(uint32_t sig)
+{
+	return F(sig, SIG) | F(QPU_A_NOP, OP_ADD) | F(QPU_M_NOP, OP_MUL) |
+	       F(QPU_W_NOP, WADDR_ADD) | F(QPU_W_NOP, WADDR_MUL) |
+	       F(QPU_R_NOP, RADDR_A) | F(QPU_R_NOP, RADDR_B);
+}
+
+/* or waddr, src, src on the add pipe: a move.  ws puts the add's write in
+ * regfile B; mux is where both operands come from (QPU_MUX_A reads raddr_a). */
+static uint64_t qpu_mov(uint32_t waddr, bool ws, uint32_t mux, uint32_t raddr_a, uint32_t sig)
+{
+	return F(sig, SIG) | F(QPU_COND_ALWAYS, COND_ADD) | (ws ? QPU_WS : 0) |
+	       F(waddr, WADDR_ADD) | F(QPU_W_NOP, WADDR_MUL) | F(QPU_A_OR, OP_ADD) |
+	       F(QPU_M_NOP, OP_MUL) | F(raddr_a, RADDR_A) | F(QPU_R_NOP, RADDR_B) |
+	       F(mux, ADD_A) | F(mux, ADD_B);
+}
+
+/* Load immediate into the add's write address (regfile B if ws). */
+static uint64_t qpu_ldi(uint32_t waddr, bool ws, uint32_t value)
+{
+	return F(QPU_SIG_LOAD_IMM, SIG) | F(QPU_COND_ALWAYS, COND_ADD) |
+	       F(QPU_COND_ALWAYS, COND_MUL) | (ws ? QPU_WS : 0) | F(waddr, WADDR_ADD) |
+	       F(QPU_W_NOP, WADDR_MUL) | (uint64_t)value;
+}
+
+/* VPM setup (Tables 32 and 33): horizontal, 32-bit, stride 1. */
+#define VPM_SETUP_H32  0x00001A00u
+#define VPM_READ(num, addr) (VPM_SETUP_H32 | ((uint32_t)(num) & 15u) << 20 | (uint32_t)(addr))
+
+/* A shader that copies count words of each vertex from the VPM, starting
+ * at row first, to the VPM's output rows 0 on: the coordinate shader
+ * copies all 7 (Figure 11's), the vertex shader the last 3 (Figure
+ * 10's: Xs|Ys, Zs, 1/Wc).  Read first into ra0 on, then written. */
+static unsigned vertex_copy_shader(uint64_t *code, unsigned first, unsigned count)
+{
+	unsigned n = 0;
+
+
+	code[n++] = qpu_ldi(QPU_W_VPMVCD_SETUP, false, VPM_READ(count, first)); /* vr_setup */
+	code[n++] = qpu_ldi(QPU_W_VPMVCD_SETUP, true, VPM_SETUP_H32);            /* vw_setup */
+	code[n++] = qpu_nop(QPU_SIG_NONE);
+	code[n++] = qpu_nop(QPU_SIG_NONE);
+	for (unsigned i = 0; i < count; i++)
+		code[n++] = qpu_mov(i, false, QPU_MUX_A, QPU_R_VPM, QPU_SIG_NONE);
+	for (unsigned i = 0; i < count; i++)
+		code[n++] = qpu_mov(QPU_W_VPM, false, QPU_MUX_A, i, QPU_SIG_NONE);
+	code[n++] = qpu_nop(QPU_SIG_PROG_END);
+	code[n++] = qpu_nop(QPU_SIG_NONE);
+	code[n++] = qpu_nop(QPU_SIG_NONE);
+	return n;
+}
+
+/* The fragment shader: the colour, a uniform, to the tile buffer. */
+static unsigned fragment_shader(uint64_t *code)
+{
+	unsigned n = 0;
+
+	code[n++] = qpu_mov(QPU_W_ACC0, false, QPU_MUX_A, QPU_R_UNIF, QPU_SIG_NONE);
+	code[n++] = qpu_nop(QPU_SIG_NONE);
+	code[n++] = qpu_nop(QPU_SIG_WAIT_FOR_SCOREBOARD);
+	code[n++] = qpu_mov(QPU_W_TLB_COLOR_ALL, false, QPU_MUX_R0, QPU_R_NOP, QPU_SIG_NONE);
+	code[n++] = qpu_nop(QPU_SIG_PROG_END);
+	code[n++] = qpu_nop(QPU_SIG_NONE);
+	code[n++] = qpu_nop(QPU_SIG_SCOREBOARD_UNLOCK);
+	return n;
+}
+
+/* --- IEEE single precision without the FPU (modules have none) ------------ */
+
+/* num / 2^shift, exactly (num < 2^24). */
+static uint32_t f32(int32_t num, unsigned shift)
+{
+	uint32_t sign = num < 0 ? 0x80000000u : 0, m = (uint32_t)(num < 0 ? -num : num);
+	int      e = 31;
+
+	if (m == 0)
+		return 0;
+	while ((m & (1u << e)) == 0)
+		e--;
+	return sign | (uint32_t)(e - (int)shift + 127) << 23 | ((m << (23 - e)) & 0x7FFFFFu);
+}
+
+/* --- command lists ------------------------------------------------------------ */
+
+typedef struct {
+	uint8_t  b[256];
+	unsigned n;
+} cl_t;
+
+static void cl_u8(cl_t *c, uint32_t v)
+{
+	c->b[c->n++] = (uint8_t)v;
+}
+
+static void cl_u16(cl_t *c, uint32_t v)
+{
+	cl_u8(c, v & 0xFFu);
+	cl_u8(c, v >> 8);
+}
+
+static void cl_u32(cl_t *c, uint32_t v)
+{
+	cl_u16(c, v & 0xFFFFu);
+	cl_u16(c, v >> 16);
+}
+
+enum { BAD_NONE, BAD_BRANCH, BAD_NO_FLUSH };
+
+static void bin_list(cl_t *c, int bad)
+{
+	c->n = 0;
+	cl_u8(c, VC4_PACKET_TILE_BINNING_MODE_CONFIG);
+	cl_u32(c, 0);                                 /* tile alloc: the driver's */
+	cl_u32(c, 0);
+	cl_u32(c, 0);                                 /* tile state: the driver's */
+	cl_u8(c, WIDTH / 64u);
+	cl_u8(c, HEIGHT / 64u);
+	cl_u8(c, VC4_BIN_CONFIG_AUTO_INIT_TSDA);
+	cl_u8(c, VC4_PACKET_START_TILE_BINNING);
+	cl_u8(c, VC4_PACKET_PRIMITIVE_LIST_FORMAT);
+	cl_u8(c, VC4_PRIMITIVE_LIST_FORMAT_16_INDEX | VC4_PRIMITIVE_LIST_FORMAT_TYPE_TRIANGLES);
+	cl_u8(c, VC4_PACKET_CLIP_WINDOW);
+	cl_u16(c, 0);                                 /* left */
+	cl_u16(c, 0);                                 /* bottom */
+	cl_u16(c, WIDTH);
+	cl_u16(c, HEIGHT);
+	cl_u8(c, VC4_PACKET_CONFIGURATION_BITS);
+	cl_u8(c, VC4_CONFIG_BITS_ENABLE_PRIM_FRONT | VC4_CONFIG_BITS_ENABLE_PRIM_BACK);
+	cl_u8(c, 7u << VC4_CONFIG_BITS_DEPTH_FUNC_SHIFT);   /* PIPE_FUNC_ALWAYS */
+	cl_u8(c, 0);
+	cl_u8(c, VC4_PACKET_VIEWPORT_OFFSET);
+	cl_u16(c, (WIDTH / 2u) * 16u);                /* 12.4 */
+	cl_u16(c, (HEIGHT / 2u) * 16u);
+	cl_u8(c, VC4_PACKET_CLIPPER_XY_SCALING);
+	cl_u32(c, f32((int32_t)(WIDTH / 2u * 16u), 0));
+	cl_u32(c, f32((int32_t)(HEIGHT / 2u * 16u), 0));
+	cl_u8(c, VC4_PACKET_CLIPPER_Z_SCALING);
+	cl_u32(c, f32(1, 1));                         /* scale 0.5 */
+	cl_u32(c, f32(1, 1));                         /* offset 0.5 */
+	if (bad == BAD_BRANCH) {
+		cl_u8(c, VC4_PACKET_BRANCH);
+		cl_u32(c, 0x00008000u);
+	}
+	cl_u8(c, VC4_PACKET_GL_SHADER_STATE);
+	cl_u32(c, 2);                                 /* two attribute arrays, record 0 */
+	cl_u8(c, VC4_PACKET_GL_ARRAY_PRIMITIVE);
+	cl_u8(c, 4);                                  /* triangles */
+	cl_u32(c, 3);                                 /* vertices */
+	cl_u32(c, 0);                                 /* the first */
+	cl_u8(c, VC4_PACKET_INCREMENT_SEMAPHORE);
+	if (bad != BAD_NO_FLUSH)
+		cl_u8(c, VC4_PACKET_FLUSH);
+}
+
+/* The shader record as the driver takes it: the BO indices of the three
+ * shaders and the two attribute arrays, then Table 45's record.  The
+ * vertex's seven words are two arrays of the one BO, the clip coordinates
+ * (16 bytes, a vec4, the most a GL attribute is: Mesa's elem_size) and
+ * the screen ones (12), so each is an attribute as Mesa would give it;
+ * in the VPM they are rows 0 to 3 and 4 to 6. */
+static unsigned shader_record(uint8_t *rec, uint32_t offset)
+{
+	uint32_t *h = (uint32_t *)(void *)rec;
+	uint8_t  *r = rec + 20;
+	uint32_t  second = offset + 16;
+
+	h[0] = 0;              /* fragment shader: bo_handles[0] */
+	h[1] = 1;              /* vertex shader */
+	h[2] = 2;              /* coordinate shader */
+	h[3] = 3;              /* attribute array 0: the vertices */
+	h[4] = 3;              /* attribute array 1: the same BO */
+	memset(r, 0, 52);
+	/* Clipping on, as Mesa always has it (vc4_draw.c, enable_clipping):
+	 * with it off the PTB takes the coordinate shader's output as only
+	 * Xs|Ys, Zs and 1/Wc, not Figure 11's seven words, so the clip
+	 * coordinates were read as the screen ones and the triangle came
+	 * to nothing, with ERRSTAT's VPMEWR (VPM write range) set: measured
+	 * on the board 06/11, the guide does not say so. */
+	r[0] = VC4_SHADER_FLAG_FS_SINGLE_THREAD | VC4_SHADER_FLAG_ENABLE_CLIPPING;
+	r[3] = 0;              /* varyings */
+	r[14] = 0x03;          /* VS attribute arrays */
+	r[15] = 28;            /* VS attribute bytes */
+	r[26] = 0x03;          /* CS attribute arrays */
+	r[27] = 28;
+	memcpy(r + 36, &offset, 4); /* array 0: its offset in its BO */
+	r[40] = 16 - 1;        /* bytes less one */
+	r[41] = 28;            /* stride */
+	r[42] = 0;             /* VS VPM offset */
+	r[43] = 0;             /* CS VPM offset */
+	memcpy(r + 44, &second, 4);
+	r[48] = 12 - 1;
+	r[49] = 28;
+	r[50] = 16;
+	r[51] = 16;
+	return 20 + 52;
+}
+
+/* --- the SWIs ------------------------------------------------------------------- */
+
+static unsigned log_mark;
+
+static void mark(void)
+{
+	extern unsigned v3d_log_total(void);
+
+	log_mark = v3d_log_total();
+}
+
+static _kernel_oserror *create_bo(uint32_t size, uint32_t *handle)
+{
+	long h = 0;
+	_kernel_oserror *e = _swix(V3D_CreateBO, _INR(0, 1) | _OUT(0), 0L, (long)size, &h);
+
+	*handle = (uint32_t)h;
+	return e;
+}
+
+static _kernel_oserror *create_shader(const uint64_t *code, unsigned count, uint32_t *handle)
+{
+	long h = 0;
+	_kernel_oserror *e = _swix(V3D_CreateShaderBO, _INR(0, 2) | _OUT(0), 0L,
+				   (long)(uintptr_t)code, (long)(count * 8u), &h);
+
+	*handle = (uint32_t)h;
+	return e;
+}
+
+static void *map_bo(uint32_t handle, uint32_t *bus)
+{
+	long at = 0, b = 0;
+
+	if (_swix(V3D_MapBO, _INR(0, 1) | _OUTR(0, 1), 0L, (long)handle, &at, &b) != NULL)
+		return NULL;
+	if (bus)
+		*bus = (uint32_t)b;
+	return (void *)(uintptr_t)at;
+}
+
+static void free_bo(uint32_t handle)
+{
+	if (handle != 0)
+		(void)_swix(V3D_FreeBO, _INR(0, 1), 0L, (long)handle);
+}
+
+/* A job: the bin list, the shader record, the colour uniform, the BOs
+ * (fs, vs, cs, vertices, target), the frame.  NULL or the error. */
+static _kernel_oserror *submit(const cl_t *bcl, const uint8_t *rec, unsigned rec_size,
+			       const uint32_t *bos, uint32_t target_index, uint64_t *seqno)
+{
+	static struct drm_vc4_submit_cl args;   /* 8-byte aligned, in the shared space */
+	static uint32_t uniforms[1];
+	_kernel_oserror *e;
+	long s = 0;
+
+	uniforms[0] = COLOUR;
+	memset(&args, 0, sizeof args);
+	args.bin_cl = (uint64_t)(uintptr_t)bcl->b;
+	args.bin_cl_size = bcl->n;
+	args.shader_rec = (uint64_t)(uintptr_t)rec;
+	args.shader_rec_size = rec_size;
+	args.shader_rec_count = 1;
+	args.uniforms = (uint64_t)(uintptr_t)uniforms;
+	args.uniforms_size = sizeof uniforms;
+	args.bo_handles = (uint64_t)(uintptr_t)bos;
+	args.bo_handle_count = 5;
+	args.width = WIDTH;
+	args.height = HEIGHT;
+	args.min_x_tile = 0;
+	args.min_y_tile = 0;
+	args.max_x_tile = WIDTH / 64u - 1u;
+	args.max_y_tile = HEIGHT / 64u - 1u;
+	args.color_read.hindex = ~0u;
+	args.zs_read.hindex = ~0u;
+	args.zs_write.hindex = ~0u;
+	args.msaa_color_write.hindex = ~0u;
+	args.msaa_zs_write.hindex = ~0u;
+	args.color_write.hindex = target_index;
+	args.color_write.offset = 0;
+	args.color_write.bits = VC4_SET_FIELD(VC4_TILING_FORMAT_LINEAR, VC4_RENDER_CONFIG_MEMORY_FORMAT) |
+				VC4_SET_FIELD(VC4_RENDER_CONFIG_FORMAT_RGBA8888, VC4_RENDER_CONFIG_FORMAT);
+	args.clear_color[0] = CLEAR;
+	args.clear_color[1] = CLEAR;
+	args.clear_z = 0;
+	args.clear_s = 0;
+	args.flags = VC4_SUBMIT_CL_USE_CLEAR_COLOR;
+	e = _swix(V3D_SubmitCL, _INR(0, 1) | _OUT(0), 0L, (long)(uintptr_t)&args, &s);
+	*seqno = (uint64_t)s;
+	return e;
+}
+
+/* A refusal: the call must fail with EINVAL. */
+static void refused(_kernel_oserror *e, const char *what)
+{
+	bool ok = e != NULL && (uint32_t)e->errnum == 0x81C80u + EINVAL;
+
+	check(ok, "%s refused: %s", what, e != NULL ? e->errmess : "it was ACCEPTED");
+}
+
+/* Run the good job and count its pixels. */
+static void triangle(const char *pass, uint32_t *bos, uint32_t *target, const cl_t *bcl,
+		     const uint8_t *rec, unsigned rec_size)
+{
+	uint64_t seqno = 0, t0, t1;
+	uint32_t inside = 0, clear = 0, other = 0, first_other = 0;
+	uint32_t minx = WIDTH, miny = HEIGHT, maxx = 0, maxy = 0;
+	long     left = 0;
+	_kernel_oserror *e;
+
+	for (uint32_t i = 0; i < WIDTH * HEIGHT; i++)
+		target[i] = PATTERN;
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	t0 = v3d_now_ns();
+	e = submit(bcl, rec, rec_size, bos, 4, &seqno);
+	check(e == NULL && seqno != 0, "%s: job submitted, seqno %llu%s%s", pass,
+	      (unsigned long long)seqno, e ? ": " : "", e ? e->errmess : "");
+	if (e != NULL)
+		return;
+	e = _swix(V3D_WaitSeqno, _INR(0, 2) | _OUT(2), 0L, (long)seqno, 5000000000L, &left);
+	t1 = v3d_now_ns();
+	check(e == NULL, "%s: job %llu done in %llu us (bin and render)%s%s", pass,
+	      (unsigned long long)seqno, (unsigned long long)((t1 - t0) / 1000u), e ? ": " : "",
+	      e ? e->errmess : "");
+	if (e != NULL)
+		return;
+	e = _swix(V3D_WaitBO, _INR(0, 2), 0L, (long)bos[4], 0L);
+	check(e == NULL, "%s: V3D_WaitBO on the target returns at once%s%s", pass, e ? ": " : "",
+	      e ? e->errmess : "");
+
+	for (uint32_t y = 0; y < HEIGHT; y++)
+		for (uint32_t x = 0; x < WIDTH; x++) {
+			uint32_t p = target[y * WIDTH + x];
+
+			if (p == COLOUR) {
+				inside++;
+				minx = x < minx ? x : minx;
+				maxx = x > maxx ? x : maxx;
+				miny = y < miny ? y : miny;
+				maxy = y > maxy ? y : maxy;
+			} else if (p == CLEAR) {
+				clear++;
+			} else {
+				if (other++ == 0)
+					first_other = p;
+			}
+		}
+	check(inside == INSIDE && clear == WIDTH * HEIGHT - INSIDE && other == 0,
+	      "%s: pixels read back: %u triangle (want %u), %u clear (want %u), %u other "
+	      "(first &%08X)", pass, (unsigned)inside, INSIDE, (unsigned)clear,
+	      (unsigned)(WIDTH * HEIGHT - INSIDE), (unsigned)other, (unsigned)first_other);
+	check(minx == 16 && miny == 16 && maxx == 111 && maxy == 111,
+	      "%s: triangle's box x %u..%u, y %u..%u (want 16..111 both)", pass, (unsigned)minx,
+	      (unsigned)maxx, (unsigned)miny, (unsigned)maxy);
+	check(target[17 * WIDTH + 17] == COLOUR && target[17 * WIDTH + 110] == COLOUR &&
+	      target[110 * WIDTH + 17] == COLOUR && target[110 * WIDTH + 110] == CLEAR,
+	      "%s: corners: (17,17) &%08X, (110,17) &%08X, (17,110) &%08X inside; (110,110) "
+	      "&%08X outside", pass, (unsigned)target[17 * WIDTH + 17],
+	      (unsigned)target[17 * WIDTH + 110], (unsigned)target[110 * WIDTH + 17],
+	      (unsigned)target[110 * WIDTH + 110]);
+}
+
+void v3d_self_test(unsigned *passed_out, unsigned *failed_out)
+{
+	static uint64_t fs[16], vs[32], cs[32], bad[16];
+	static cl_t     bcl;
+	static uint8_t  rec[80];
+	uint32_t bos[5] = { 0 }, small = 0, bad_shader = 0, vbus = 0, tbus = 0;
+	unsigned nfs, nvs, ncs, rec_size;
+	uint32_t *vertices, *target;
+	long     ident0 = 0;
+	uint64_t seqno;
+	_kernel_oserror *e;
+
+	passed = failed = 0;
+	mark();
+
+	e = _swix(V3D_GetParam, _INR(0, 1) | _OUT(0), 0L, (long)DRM_VC4_PARAM_V3D_IDENT0, &ident0);
+	check(e == NULL && (uint32_t)ident0 == V3D_EXPECTED_IDENT0,
+	      "V3D_GetParam IDENT0 &%08X (want &%08X)", (unsigned)ident0,
+	      (unsigned)V3D_EXPECTED_IDENT0);
+
+	/* The shaders, validated as they are made. */
+	nfs = fragment_shader(fs);
+	nvs = vertex_copy_shader(vs, 4, 3);
+	ncs = vertex_copy_shader(cs, 0, 7);
+	e = create_shader(fs, nfs, &bos[0]);
+	check(e == NULL, "fragment shader (%u instructions) validated%s%s", nfs, e ? ": " : "",
+	      e ? e->errmess : "");
+	e = create_shader(vs, nvs, &bos[1]);
+	check(e == NULL, "vertex shader (%u instructions) validated%s%s", nvs, e ? ": " : "",
+	      e ? e->errmess : "");
+	e = create_shader(cs, ncs, &bos[2]);
+	check(e == NULL, "coordinate shader (%u instructions) validated%s%s", ncs, e ? ": " : "",
+	      e ? e->errmess : "");
+
+	/* The vertices: Figure 11's seven words each. */
+	e = create_bo(4096, &bos[3]);
+	vertices = e == NULL ? map_bo(bos[3], &vbus) : NULL;
+	e = create_bo(WIDTH * HEIGHT * 4u, &bos[4]);
+	target = e == NULL ? map_bo(bos[4], &tbus) : NULL;
+	check(vertices != NULL && target != NULL,
+	      "vertex BO at &%lX (bus &%08X), target BO at &%lX (bus &%08X)",
+	      (unsigned long)(uintptr_t)vertices, (unsigned)vbus, (unsigned long)(uintptr_t)target,
+	      (unsigned)tbus);
+	if (bos[0] == 0 || bos[1] == 0 || bos[2] == 0 || vertices == NULL || target == NULL)
+		goto done;
+	{
+		/* (x, y) in sixteenths of a pixel. */
+		static const int32_t xy[3][2] = { { 260, 260 }, { 1796, 260 }, { 260, 1796 } };
+
+		for (unsigned v = 0; v < 3; v++) {
+			int32_t xs = xy[v][0] - (int32_t)(WIDTH / 2u * 16u);
+			int32_t ys = xy[v][1] - (int32_t)(HEIGHT / 2u * 16u);
+			uint32_t *w = vertices + v * 7u;
+
+			w[0] = f32(xs, 10);              /* Xc: xs/16 / 64 */
+			w[1] = f32(ys, 10);              /* Yc */
+			w[2] = f32(1, 1);                /* Zc 0.5 */
+			w[3] = f32(1, 0);                /* Wc 1 */
+			w[4] = ((uint32_t)ys << 16) | ((uint32_t)xs & 0xFFFFu);
+			w[5] = f32(1, 1);                /* Zs 0.5 */
+			w[6] = f32(1, 0);                /* 1/Wc 1 */
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+
+	bin_list(&bcl, BAD_NONE);
+	rec_size = shader_record(rec, 0);
+	triangle("first", bos, target, &bcl, rec, rec_size);
+
+	/* What the V3D runs cannot be changed by a task after the driver has
+	 * checked it.  The shaders, and the validated bin list, shader record
+	 * and uniforms and the render list of the job just run, are in the
+	 * kernel-only run (c.riscos), reached only through the linear map,
+	 * which is EL1's (Kernel c.mmu ATTR_RAM); and changing the code a
+	 * shader was made from after it was made changes nothing the V3D
+	 * runs: the fragment shader's source is made to write BLUE, and the
+	 * triangle is drawn again in the validated COLOUR. */
+	{
+		extern uint32_t v3d_last_ct0ca, v3d_last_ct1ca;
+		extern struct vc4_file *vc4_file_for(uint32_t task, bool make);
+		struct vc4_file *file = vc4_file_for(v3d_current_task(), false);
+		bool             kernel = true;
+		char             where[120] = "";
+
+		for (unsigned i = 0; i < 3 && file != NULL; i++) {
+			struct drm_gem_object *obj = drm_gem_object_lookup(file->task, bos[i]);
+			struct vc4_bo         *bo = obj ? to_vc4_bo(obj) : NULL;
+
+			if (bo == NULL || !bo->kernel_only || !v3d_kram_contains(bo->base.dma_addr) ||
+			    (uintptr_t)bo->base.vaddr < 0xFFFF000000000000ull)
+				kernel = false;
+			if (bo != NULL && i == 0)
+				snprintf(where, sizeof where, "fragment shader at bus &%08X, &%lX",
+					 (unsigned)bo->base.dma_addr,
+					 (unsigned long)(uintptr_t)bo->base.vaddr);
+			drm_gem_object_put(obj);
+		}
+		check(kernel, "the three shaders are in kernel-only memory, mapped only in the linear "
+		      "map (%s)", where);
+		check(v3d_kram_contains(v3d_last_ct0ca) && v3d_kram_contains(v3d_last_ct1ca),
+		      "the job's validated bin list (&%08X) and render list (&%08X) are in "
+		      "kernel-only memory", (unsigned)v3d_last_ct0ca, (unsigned)v3d_last_ct1ca);
+		check(!v3d_kram_contains(tbus) && !v3d_kram_contains(vbus),
+		      "a task's own BOs (vertices &%08X, target &%08X) are not", (unsigned)vbus,
+		      (unsigned)tbus);
+		fs[3] = qpu_ldi(QPU_W_TLB_COLOR_ALL, false, 0xFFFF0000u);
+		triangle("source changed", bos, target, &bcl, rec, rec_size);
+		fs[3] = qpu_mov(QPU_W_TLB_COLOR_ALL, false, QPU_MUX_R0, QPU_R_NOP, QPU_SIG_NONE);
+	}
+
+	/* The refusals. */
+	bin_list(&bcl, BAD_BRANCH);
+	refused(submit(&bcl, rec, rec_size, bos, 4, &seqno), "a bin list with a BRANCH packet");
+	bin_list(&bcl, BAD_NO_FLUSH);
+	refused(submit(&bcl, rec, rec_size, bos, 4, &seqno), "a bin list with no FLUSH at its end");
+	bin_list(&bcl, BAD_NONE);
+	if (create_bo(16384, &small) == NULL) {
+		uint32_t small_bos[5] = { bos[0], bos[1], bos[2], bos[3], small };
+
+		refused(submit(&bcl, rec, rec_size, small_bos, 4, &seqno),
+			"a 128 by 128 frame into a 16 KB buffer");
+	}
+	(void)shader_record(rec, 4096 - 28 - 2 * 28 + 4);
+	refused(submit(&bcl, rec, rec_size, bos, 4, &seqno),
+		"three vertices whose last is 4 bytes past their BO");
+	(void)shader_record(rec, 0);
+	{
+		uint32_t swapped[5] = { bos[3], bos[1], bos[2], bos[3], bos[4] };
+
+		refused(submit(&bcl, rec, rec_size, swapped, 4, &seqno),
+			"a vertex BO given as the fragment shader");
+	}
+	{
+		unsigned n = 0;
+
+		bad[n++] = qpu_ldi(QPU_W_VPM_ADDR, true, 0x80000000u);
+		bad[n++] = qpu_nop(QPU_SIG_PROG_END);
+		bad[n++] = qpu_nop(QPU_SIG_NONE);
+		bad[n++] = qpu_nop(QPU_SIG_NONE);
+		refused(create_shader(bad, n, &bad_shader), "a shader writing VPM_ADDR (VPM DMA)");
+		free_bo(bad_shader);
+		bad_shader = 0;
+		n = 0;
+		bad[n++] = qpu_nop(QPU_SIG_NONE);
+		bad[n++] = qpu_nop(QPU_SIG_NONE);
+		refused(create_shader(bad, n, &bad_shader), "a shader with no program end");
+		free_bo(bad_shader);
+	}
+	check(map_bo(bos[0], NULL) == NULL, "a shader BO cannot be mapped");
+
+	triangle("again", bos, target, &bcl, rec, rec_size);
+
+done:
+	free_bo(small);
+	for (unsigned i = 0; i < 5; i++)
+		free_bo(bos[i]);
+	{
+		char out[80];
+
+		snprintf(out, sizeof out, "V3D: self-test %u passed, %u failed", passed, failed);
+		line_out(out);
+	}
+	to_console = false;
+	/* The test's handles and its claim on the binner memory go, as a
+	 * task's do when it ends. */
+	{
+		extern struct vc4_file *vc4_file_for(uint32_t task, bool make);
+		struct vc4_file *file = vc4_file_for(v3d_current_task(), false);
+
+		if (file != NULL)
+			vc4_close_file(&vc4_device.base, file);
+	}
+	*passed_out = passed;
+	*failed_out = failed;
+}

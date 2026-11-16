@@ -1,0 +1,1302 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The host controller driver (h.hcd): Synopsys's dwc_otg hcd, as the
+ * original DWCDriver has it (Controllers.DWCDriver dwc.driver
+ * c.dwc_otg_hcd, c.dwc_otg_hcd_queue, c.dwc_otg_hcd_intr and
+ * c.dwc_otg_cil), in its buffer DMA mode, without the FIQ and without
+ * descriptor DMA.
+ *
+ * The shape is dwc_otg's.  Each pipe is a queue head (QH) with a queue of
+ * transfers (each a QTD: dwc_otg's urb and qtd are one struct here, the
+ * usbd_xfer).  A QH with work is on the schedule; select_transactions
+ * gives the first transfer of each ready QH a free channel, periodic
+ * ones first, and assign_and_init_hc programs it; when the channel halts,
+ * the core's host channel interrupt says why, and the handler for that
+ * reason (xfercomp, nak, ack, nyet, xacterr, stall and the rest) moves
+ * the transfer on, or finishes it, and releases the channel, which
+ * selects again.  So all eight channels are in use at once, one per
+ * endpoint, and a control transfer is queued like anything else, with
+ * its setup, data and status stages each a turn on a channel.
+ *
+ * What this driver learnt on a Pi 3B+, before it had a queue, all of
+ * which stays true here:
+ *
+ *   - DMA needs barriers.  The CPU's stores to a buffer are not ordered
+ *     against a later store to the controller's registers without one, so
+ *     a full barrier comes before a channel is enabled and after it has
+ *     halted; the first high-speed SETUP on the board went out stale
+ *     without it.
+ *   - Only CHHLTD ends a transfer.  In DMA mode the core halts the
+ *     channel itself, and the other bits arrive before it; a channel
+ *     touched before CHHLTD is still halting, and the hub answered the
+ *     next request with a STALL.  Here nothing is looked at until the
+ *     halt (dwc_otg's handle_hc_chhltd_intr_dma).
+ *   - Each half of a split is programmed afresh: one packet, the size
+ *     and the DMA address set again, an empty complete split for an OUT
+ *     (dwc_otg_hc_start_transfer).  Running the complete split on what the
+ *     start split had counted down was a transaction error.
+ *   - A NAK, NYET or transaction error is retried for that packet alone,
+ *     from where the transfer had got to, never from its start: the
+ *     keyboard's descriptor came back "2 of 18 bytes" when a retry began
+ *     the transfer again.  dwc_otg's qtd keeps how far it has got, and
+ *     its handlers restart from there, which is the same rule.
+ *
+ * Interrupts.  The core's one interrupt is claimed by c.usb through
+ * OS_ClaimDeviceVector and comes here as hcd_interrupt.  The (micro)
+ * frame interrupt dwc_otg uses to start periodic transfers would be
+ * 8000 a second through the kernel's legacy interrupt thread on a
+ * high-speed root port, so the frame clock is the module's centisecond
+ * ticker instead (hcd_frame): periodic QHs wait for their frame number
+ * as dwc_otg's do, and are looked at a hundred times a second, which is
+ * as often as anything here has an interval.
+ *
+ * Everything is under one spin lock with interrupts off, as dwc_otg's
+ * hcd lock is; no SWI is called while it is held, so nothing here ever
+ * says anything.  Callbacks run with it let go.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dwc2.h"
+#include "hcd.h"
+#include "kernel.h"
+#include "swis.h"
+#include "stdio.h"
+#include "string.h"
+#include "usb.h"
+#include "usbdi.h"
+
+/* --- the channels: dwc_hc_t ---------------------------------------------- */
+
+/* Why a channel was halted (dwc_otg_halt_status_e). */
+enum {
+  HALT_NONE, HALT_COMPLETE, HALT_URB_COMPLETE, HALT_ACK, HALT_NAK, HALT_NYET, HALT_STALL,
+  HALT_XACT_ERR, HALT_FRAME_OVERRUN, HALT_BABBLE_ERR, HALT_DATA_TOGGLE_ERR, HALT_AHB_ERR,
+  HALT_PERIODIC_INCOMPLETE, HALT_URB_DEQUEUE
+};
+
+/* The control transfer's stages (dwc_otg_control_phase_e). */
+enum { CONTROL_SETUP, CONTROL_DATA, CONTROL_STATUS };
+
+/* Where a QH is (dwc_otg's schedule lists: inactive, ready, assigned). */
+enum { QH_IDLE, QH_WAITING, QH_READY, QH_ASSIGNED };
+
+#define CHANNELS_MAX 16u
+
+typedef struct {
+  bool          used;
+  usbd_pipe_t  *qh;
+  usbd_xfer_t  *qtd;
+  unsigned      halt_status;
+  bool          ep_is_in;
+  unsigned      ep_type;
+  unsigned      max_packet;
+  unsigned      speed;
+  bool          do_split, complete_split;
+  unsigned      data_pid_start;
+  unsigned      xfer_len;
+  unsigned      start_pkt_count;
+} hc_t;
+
+/* dwc_otg_core_params: the widths of HCTSIZ's fields. */
+#define MAX_TRANSFER_SIZE 65535u
+#define MAX_PACKET_COUNT  511u
+
+/* dwc_otg's SCHEDULE_SLOP: a periodic QH first runs this many frames on. */
+#define SCHEDULE_SLOP 1u
+
+/* DMA memory, in units of this many bytes. */
+#define DMA_UNIT 64u
+#define DMA_UNITS_MAX 8192u
+
+static struct {
+  volatile uint8_t *regs;
+  unsigned          channels;
+  bool              high_speed_root;   /* HFNUM counts microframes */
+  unsigned          per_ms;            /* how far HFNUM moves in a millisecond, measured */
+  hc_t              hc[CHANNELS_MAX];
+  usbd_pipe_t      *sched, *sched_tail; /* every QH with work, in turn */
+  usbd_xfer_t      *done, *done_tail;   /* finished, to be handed over */
+  uint8_t          *dma;
+  uint64_t          dma_bus;
+  unsigned          dma_units;
+  uint8_t           dma_used[DMA_UNITS_MAX];
+  hcd_stats_t       stats;
+  bool              running;
+} hcd;
+
+/* --- the lock ------------------------------------------------------------ */
+
+static volatile int hcd_lock_word;
+
+/* Interrupts off, then the lock: a holder must never be preempted by
+ * something on its own CPU that would spin for it. */
+static uint64_t lock(void)
+{
+  uint64_t daif;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #3" : "=r"(daif) : : "memory");
+  while (__atomic_exchange_n(&hcd_lock_word, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  return daif;
+}
+
+static void unlock(uint64_t daif)
+{
+  __atomic_store_n(&hcd_lock_word, 0, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+/* --- registers ----------------------------------------------------------- */
+
+static void dma_barrier(void)
+{
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static uint32_t read32(unsigned at)
+{
+  return *(const volatile uint32_t *)(hcd.regs + at);
+}
+
+static void write32(unsigned at, uint32_t value)
+{
+  *(volatile uint32_t *)(hcd.regs + at) = value;
+}
+
+static uint32_t hc_read(unsigned n, unsigned at)
+{
+  return read32(DWC_CHANNEL(n) + at);
+}
+
+static void hc_write(unsigned n, unsigned at, uint32_t value)
+{
+  write32(DWC_CHANNEL(n) + at, value);
+}
+
+/* --- frame numbers (dwc_otg_hcd.h dwc_frame_num_le and _inc) ------------- */
+
+static uint16_t frame_number(void)
+{
+  return (uint16_t)(read32(DWC_HFNUM) & DWC_HFNUM_FRNUM);
+}
+
+static bool frame_le(uint16_t a, uint16_t b)
+{
+  return ((b - a) & DWC_HFNUM_FRNUM) < (DWC_HFNUM_FRNUM >> 1);
+}
+
+static uint16_t frame_inc(uint16_t a, unsigned n)
+{
+  return (uint16_t)((a + n) & DWC_HFNUM_FRNUM);
+}
+
+/* The full-speed frame a (micro)frame number is in (dwc_full_frame_num). */
+static uint16_t full_frame(uint16_t f)
+{
+  return hcd.per_ms >= 8u ? (uint16_t)(f >> 3) : f;
+}
+
+static bool is_periodic(const usbd_pipe_t *qh)
+{
+  return qh->type == UE_INTERRUPT || qh->type == UE_ISOCHRONOUS;
+}
+
+/* --- the schedule (dwc_otg_hcd_queue) ------------------------------------ */
+
+static void sched_remove(usbd_pipe_t *qh)
+{
+  usbd_pipe_t **at, *before = NULL;
+
+  for (at = &hcd.sched; *at != NULL; before = *at, at = &(*at)->sched_next)
+    if (*at == qh) {
+      *at = qh->sched_next;
+      if (hcd.sched_tail == qh)
+        hcd.sched_tail = before;
+      qh->sched_next = NULL;
+      qh->state = QH_IDLE;
+      return;
+    }
+  qh->state = QH_IDLE;
+}
+
+static void sched_append(usbd_pipe_t *qh, unsigned state)
+{
+  qh->sched_next = NULL;
+  if (hcd.sched_tail != NULL)
+    hcd.sched_tail->sched_next = qh;
+  else
+    hcd.sched = qh;
+  hcd.sched_tail = qh;
+  qh->state = state;
+}
+
+/* dwc_otg_hcd_qh_add: onto the schedule, a periodic QH at its first frame
+ * (schedule_periodic: SCHEDULE_SLOP frames on, or an interval on for a
+ * pipe that has just failed, so that a device that has gone is not asked
+ * over and over). */
+static void qh_add(usbd_pipe_t *qh, bool backoff)
+{
+  if (qh->state != QH_IDLE)
+    return;
+  if (!is_periodic(qh)) {
+    sched_append(qh, QH_READY);
+    return;
+  }
+  qh->sched_frame = frame_inc(frame_number(), backoff ? qh->interval_frames : SCHEDULE_SLOP);
+  qh->start_split_frame = qh->sched_frame;
+  sched_append(qh, QH_WAITING);
+}
+
+static void queue_remove(usbd_pipe_t *qh, usbd_xfer_t *x)
+{
+  usbd_xfer_t **at, *before = NULL;
+
+  for (at = &qh->queue; *at != NULL; before = *at, at = &(*at)->next)
+    if (*at == x) {
+      *at = x->next;
+      if (qh->queue_tail == x)
+        qh->queue_tail = before;
+      x->next = NULL;
+      x->queued = false;
+      return;
+    }
+}
+
+/* A transfer has finished, one way or the other: off its queue, onto the
+ * list of those to hand over.  A synchronous one is only marked, since
+ * whoever is waiting for it is watching. */
+static void finish(usbd_xfer_t *x, int status)
+{
+  queue_remove(x->pipe, x);
+  x->in_process = false;
+  x->status = status;
+  hcd.stats.transfers++;
+  if ((x->flags & USBD_SYNCHRONOUS) != 0) {
+    __atomic_store_n(&x->done, true, __ATOMIC_RELEASE);
+    return;
+  }
+  x->next = NULL;
+  if (hcd.done_tail != NULL)
+    hcd.done_tail->next = x;
+  else
+    hcd.done = x;
+  hcd.done_tail = x;
+}
+
+/* dwc_otg_hcd_qh_deactivate: where a QH goes once its channel is let go.
+ * A non-periodic one with more to do goes to the back, so that each
+ * endpoint gets its turn.  A periodic one waits for its next interval,
+ * except in the middle of a split, whose complete split follows straight
+ * on: dwc_otg allows a microframe between them, and the core of a Pi,
+ * asked at once, answers NYET until the hub has the data, which is
+ * handled below as dwc_otg handles it. */
+static void qh_deactivate(usbd_pipe_t *qh, bool continue_split)
+{
+  uint16_t now;
+
+  if (!is_periodic(qh)) {
+    sched_remove(qh);
+    if (qh->queue != NULL)
+      sched_append(qh, QH_READY);
+    return;
+  }
+  now = frame_number();
+  if (qh->do_split && continue_split) {
+    qh->sched_frame = now;
+  } else if (qh->do_split) {
+    qh->sched_frame = frame_inc(qh->start_split_frame, qh->interval_frames);
+    if (frame_le(qh->sched_frame, now))
+      qh->sched_frame = now;
+    qh->start_split_frame = qh->sched_frame;
+  } else {
+    qh->sched_frame = frame_inc(qh->sched_frame, qh->interval_frames);
+    if (frame_le(qh->sched_frame, now))
+      qh->sched_frame = now;
+  }
+  if (qh->queue == NULL) {
+    sched_remove(qh);
+    return;
+  }
+  qh->state = frame_le(qh->sched_frame, now) ? QH_READY : QH_WAITING;
+}
+
+/* --- starting a channel (assign_and_init_hc, dwc_otg_hc_init and
+ *     dwc_otg_hc_start_transfer) ------------------------------------------ */
+
+static void hc_start(unsigned n)
+{
+  hc_t        *hc = &hcd.hc[n];
+  usbd_pipe_t *qh = hc->qh;
+  usbd_xfer_t *qtd = hc->qtd;
+  uint64_t     dma;
+  unsigned     num_packets, mps;
+  bool         do_ping = false;
+  uint32_t     hcchar, hctsiz;
+
+  mps = qh->max_packet != 0 ? qh->max_packet : 8;
+  hc->max_packet = mps;
+  hc->speed = qh->device->speed;
+  hc->ep_type = qh->type;
+  hc->halt_status = HALT_NONE;
+  hc->ep_is_in = (qh->endpoint & UE_DIR_IN) != 0;
+  hc->data_pid_start = qh->data_toggle;
+  dma = qtd->buffer_dma + qtd->actual;
+  hc->xfer_len = qtd->length - qtd->actual;
+  hc->do_split = qh->do_split;
+  hc->complete_split = qh->do_split && qtd->complete_split;
+
+  if (qh->type == UE_CONTROL) {
+    switch (qtd->control_phase) {
+      case CONTROL_SETUP:
+        hc->ep_is_in = false;
+        hc->data_pid_start = DWC_PID_SETUP;
+        dma = qtd->request_dma;
+        hc->xfer_len = 8;
+        break;
+      case CONTROL_DATA:
+        hc->ep_is_in = (qtd->request->type & USB_DIR_IN) != 0;
+        hc->data_pid_start = qtd->data_toggle;
+        break;
+      default:                            /* the status stage, the other way */
+        hc->ep_is_in = qtd->length == 0 ? true : (qtd->request->type & USB_DIR_IN) == 0;
+        hc->data_pid_start = DWC_PID_DATA1;
+        hc->xfer_len = 0;
+        dma = qtd->request_dma;
+        break;
+    }
+  }
+  if (!hc->ep_is_in && qh->ping_state && hc->speed == USB_SPEED_HIGH &&
+      hc->data_pid_start != DWC_PID_SETUP) {
+    do_ping = true;                       /* the core PINGs, then sends */
+    qh->ping_state = false;
+  }
+
+  /* dwc_otg_hc_start_transfer: a split is one packet a half; otherwise
+   * whole packets, and for an IN always an integral number of them. */
+  if (hc->do_split) {
+    num_packets = 1;
+    if (hc->complete_split && !hc->ep_is_in)
+      hc->xfer_len = 0;
+    else if (hc->ep_is_in || hc->xfer_len > mps)
+      hc->xfer_len = mps;
+    else if (!hc->ep_is_in && hc->xfer_len > 188)
+      hc->xfer_len = 188;
+  } else {
+    if (is_periodic(qh)) {
+      if (hc->xfer_len > mps)
+        hc->xfer_len = mps;               /* one (micro)frame's worth */
+    } else if (hc->xfer_len > MAX_TRANSFER_SIZE) {
+      hc->xfer_len = MAX_TRANSFER_SIZE - mps + 1;
+    }
+    if (hc->xfer_len > 0) {
+      num_packets = (hc->xfer_len + mps - 1) / mps;
+      if (num_packets > MAX_PACKET_COUNT) {
+        num_packets = MAX_PACKET_COUNT;
+        hc->xfer_len = num_packets * mps;
+      }
+    } else {
+      num_packets = 1;
+    }
+    if (hc->ep_is_in)
+      hc->xfer_len = num_packets * mps;
+  }
+  hc->start_pkt_count = num_packets;
+  if (hc->do_split && !hc->complete_split)
+    qh->start_split_frame = frame_number();
+  if (hc->do_split)
+    hcd.stats.splits++;
+
+  hcchar = (mps & DWC_HCCHAR_MPS) | DWC_HCCHAR_EPNUM(qh->endpoint & 0x0Fu) |
+           (hc->ep_is_in ? DWC_HCCHAR_EPDIR_IN : 0) |
+           (hc->speed == USB_SPEED_LOW ? DWC_HCCHAR_LSPDDEV : 0) |
+           DWC_HCCHAR_EPTYPE(qh->type) | DWC_HCCHAR_MC(1) |
+           DWC_HCCHAR_DEVADDR(qh->device->address);
+  /* hc_set_even_odd_frame: a periodic transfer goes in the next frame. */
+  if (is_periodic(qh) && (frame_number() & 1u) == 0)
+    hcchar |= DWC_HCCHAR_ODDFRM;
+  hctsiz = DWC_HCTSIZ_SIZE(hc->xfer_len) | DWC_HCTSIZ_PKTS(num_packets) |
+           DWC_HCTSIZ_PID(hc->data_pid_start) | (do_ping ? DWC_HCTSIZ_DOPNG : 0);
+
+  /* dwc_otg_hc_init: in DMA mode only the halt and an AHB error are let
+   * through; why it halted is read from HCINT once it has. */
+  hc_write(n, DWC_HCINT, DWC_HCINT_ALL);
+  hc_write(n, DWC_HCINTMSK, DWC_HCINT_CHHLTD | DWC_HCINT_AHBERR);
+  write32(DWC_HAINTMSK, read32(DWC_HAINTMSK) | (1u << n));
+  hc_write(n, DWC_HCCHAR, hcchar);
+  hc_write(n, DWC_HCSPLT,
+           hc->do_split ? DWC_HCSPLT_SPLTENA | DWC_HCSPLT_XACTPOS(DWC_XACT_ALL) |
+                              DWC_HCSPLT_HUBADDR(qh->device->tt_hub) |
+                              (qh->device->tt_port & DWC_HCSPLT_PRTADDR) |
+                              (hc->complete_split ? DWC_HCSPLT_COMPSPLT : 0)
+                        : 0);
+  hc_write(n, DWC_HCTSIZ, hctsiz);
+  hc_write(n, DWC_HCDMA, (uint32_t)dma);
+  dma_barrier();
+  hc_write(n, DWC_HCCHAR, hcchar | DWC_HCCHAR_CHENA);
+}
+
+/* dwc_otg_hcd_select_transactions and dwc_otg_hcd_queue_transactions:
+ * a free channel for each ready QH, periodic first. */
+static void select_transactions(void)
+{
+  for (unsigned pass = 0; pass < 2; pass++)
+    for (usbd_pipe_t *qh = hcd.sched; qh != NULL; qh = qh->sched_next) {
+      unsigned n;
+
+      if (qh->state != QH_READY || qh->queue == NULL || is_periodic(qh) != (pass == 0))
+        continue;
+      for (n = 0; n < hcd.channels && hcd.hc[n].used; n++)
+        ;
+      if (n == hcd.channels)
+        return;                           /* every channel is busy */
+      memset(&hcd.hc[n], 0, sizeof hcd.hc[n]);
+      hcd.hc[n].used = true;
+      hcd.hc[n].qh = qh;
+      hcd.hc[n].qtd = qh->queue;
+      qh->channel = (int)n;
+      qh->state = QH_ASSIGNED;
+      qh->queue->in_process = true;
+      hc_start(n);
+    }
+}
+
+/* --- finishing with a channel (c.dwc_otg_hcd_intr) ----------------------- */
+
+/* dwc_otg_hc_cleanup: the channel's interrupts shut in and cleared. */
+static void hc_cleanup(unsigned n)
+{
+  hc_write(n, DWC_HCINTMSK, 0);
+  hc_write(n, DWC_HCINT, DWC_HCINT_ALL);
+  write32(DWC_HAINTMSK, read32(DWC_HAINTMSK) & ~(1u << n));
+  hcd.hc[n].used = false;
+  hcd.hc[n].qh = NULL;
+  hcd.hc[n].qtd = NULL;
+}
+
+/* deactivate_qh and release_channel. */
+static void release_channel(unsigned n, unsigned halt_status)
+{
+  hc_t        *hc = &hcd.hc[n];
+  usbd_pipe_t *qh = hc->qh;
+  usbd_xfer_t *qtd = hc->qtd;
+  bool         free_qtd = false, continue_split;
+
+  switch (halt_status) {
+    case HALT_URB_COMPLETE:
+      finish(qtd, USBD_NORMAL_COMPLETION);
+      free_qtd = true;
+      break;
+    case HALT_STALL:
+      finish(qtd, USBD_STALLED);
+      free_qtd = true;
+      break;
+    case HALT_AHB_ERR:
+    case HALT_BABBLE_ERR:
+    case HALT_PERIODIC_INCOMPLETE:
+      finish(qtd, USBD_IOERROR);
+      free_qtd = true;
+      break;
+    case HALT_XACT_ERR:
+      if (qtd->error_count >= 3) {
+        finish(qtd, USBD_IOERROR);
+        free_qtd = true;
+      }
+      break;
+    case HALT_URB_DEQUEUE:
+      free_qtd = true;                    /* hcd_abort finished it already */
+      break;
+    default:
+      break;
+  }
+  if (!free_qtd)
+    qtd->in_process = false;
+  continue_split = !free_qtd && qtd->complete_split;
+  hc_cleanup(n);
+  qh->channel = -1;
+  qh_deactivate(qh, continue_split);
+  select_transactions();
+}
+
+/* How much of an IN arrived, or of an OUT went (get_actual_xfer_length). */
+static unsigned actual_length(unsigned n, bool complete, bool *short_read)
+{
+  hc_t    *hc = &hcd.hc[n];
+  uint32_t hctsiz = hc_read(n, DWC_HCTSIZ);
+
+  if (short_read != NULL)
+    *short_read = false;
+  if (complete) {
+    if (hc->ep_is_in) {
+      unsigned left = DWC_HCTSIZ_XFERSIZE(hctsiz);
+      if (short_read != NULL)
+        *short_read = left != 0;
+      return hc->xfer_len > left ? hc->xfer_len - left : 0;
+    }
+    if (hc->do_split)
+      return hc->qtd->ssplit_out_count;
+    return hc->xfer_len;
+  }
+  /* Halted before the end: whole packets, by the packet count, which is
+   * what has crossed the wire (the size counts what crossed the bus). */
+  {
+    unsigned left = DWC_HCTSIZ_PKTCNT(hctsiz);
+    return left < hc->start_pkt_count ? (hc->start_pkt_count - left) * hc->max_packet : 0;
+  }
+}
+
+/* dwc_otg_hcd_save_data_toggle.  The next PID follows from how many
+ * packets crossed: each one turns it.  dwc_otg reads it back from
+ * HCTSIZ, where the core leaves it; counting is the same answer on the
+ * board, and does not depend on the emulator updating that field. */
+static void save_data_toggle(unsigned n, unsigned bytes, bool complete)
+{
+  hc_t    *hc = &hcd.hc[n];
+  unsigned packets, pid;
+
+  if (hc->data_pid_start == DWC_PID_SETUP)
+    return;
+  if (complete && hc->ep_is_in)
+    packets = bytes == 0 ? 1 : (bytes + hc->max_packet - 1) / hc->max_packet;
+  else if (complete)
+    packets = hc->start_pkt_count;
+  else
+    packets = hc->max_packet != 0 ? bytes / hc->max_packet : 0;
+  pid = hc->data_pid_start;
+  if ((packets & 1u) != 0)
+    pid = pid == DWC_PID_DATA0 ? DWC_PID_DATA1 : DWC_PID_DATA0;
+  if (hc->ep_type == UE_CONTROL)
+    hc->qtd->data_toggle = pid;
+  else
+    hc->qh->data_toggle = pid;
+}
+
+/* update_urb_state_xfer_comp: true when the transfer is done. */
+static bool update_state_complete(unsigned n)
+{
+  hc_t        *hc = &hcd.hc[n];
+  usbd_xfer_t *x = hc->qtd;
+  bool         short_read = false;
+  unsigned     got = actual_length(n, true, &short_read);
+
+  /* An IN is programmed as whole packets and may bring more than was
+   * asked for into the buffer's slack; only what was asked for counts. */
+  if (x->actual + got > x->length)
+    got = x->length - x->actual;
+  x->actual += got;
+  save_data_toggle(n, got, true);
+  return short_read || x->actual >= x->length;
+}
+
+/* update_urb_state_xfer_intr: what moved before a NAK, NYET or error. */
+static void update_state_halted(unsigned n)
+{
+  hc_t        *hc = &hcd.hc[n];
+  usbd_xfer_t *x = hc->qtd;
+  unsigned     got = actual_length(n, false, NULL);
+
+  if (x->actual + got > x->length)
+    got = x->length - x->actual;
+  x->actual += got;
+  save_data_toggle(n, got, false);
+}
+
+/* handle_hc_xfercomp_intr. */
+static void handle_xfercomp(unsigned n)
+{
+  hc_t        *hc = &hcd.hc[n];
+  usbd_xfer_t *qtd = hc->qtd;
+  unsigned     halt_status = HALT_COMPLETE;
+
+  if (hc->do_split)
+    qtd->complete_split = false;
+
+  switch (hc->ep_type) {
+    case UE_CONTROL:
+      switch (qtd->control_phase) {
+        case CONTROL_SETUP:
+          qtd->control_phase = qtd->length > 0 ? CONTROL_DATA : CONTROL_STATUS;
+          break;
+        case CONTROL_DATA:
+          if (update_state_complete(n))
+            qtd->control_phase = CONTROL_STATUS;
+          break;
+        default:
+          halt_status = HALT_URB_COMPLETE;
+          break;
+      }
+      break;
+    default:                              /* bulk and interrupt */
+      if (update_state_complete(n))
+        halt_status = HALT_URB_COMPLETE;
+      break;
+  }
+  qtd->error_count = 0;
+  release_channel(n, halt_status);
+}
+
+/* handle_hc_stall_intr: a bulk or interrupt endpoint's toggle starts
+ * again after a stall, as the device's does when it is cleared. */
+static void handle_stall(unsigned n)
+{
+  hc_t *hc = &hcd.hc[n];
+
+  if (hc->ep_type == UE_BULK || hc->ep_type == UE_INTERRUPT)
+    hc->qh->data_toggle = DWC_PID_DATA0;
+  release_channel(n, HALT_STALL);
+}
+
+/* handle_hc_nak_intr. */
+static void handle_nak(unsigned n)
+{
+  hc_t        *hc = &hcd.hc[n];
+  usbd_xfer_t *qtd = hc->qtd;
+
+  hcd.stats.naks++;
+  if (hc->do_split) {
+    /* A NAK to either half starts the split again from its start split. */
+    if (hc->complete_split)
+      qtd->error_count = 0;
+    qtd->complete_split = false;
+    release_channel(n, HALT_NAK);
+    return;
+  }
+  qtd->error_count = 0;
+  if (hc->ep_type == UE_CONTROL || hc->ep_type == UE_BULK) {
+    if (!hc->qh->ping_state) {
+      update_state_halted(n);
+      if (hc->speed == USB_SPEED_HIGH && !hc->ep_is_in)
+        hc->qh->ping_state = true;
+    }
+  }
+  release_channel(n, HALT_NAK);
+}
+
+/* handle_hc_ack_intr: a start split has been taken by the hub; the
+ * complete split comes next. */
+static void handle_ack(unsigned n)
+{
+  hc_t        *hc = &hcd.hc[n];
+  usbd_xfer_t *qtd = hc->qtd;
+
+  if (hc->do_split) {
+    if (!hc->ep_is_in && hc->data_pid_start != DWC_PID_SETUP)
+      qtd->ssplit_out_count = hc->xfer_len;
+    qtd->complete_split = true;
+  } else {
+    qtd->error_count = 0;
+    hc->qh->ping_state = false;
+  }
+  release_channel(n, HALT_ACK);
+}
+
+/* handle_hc_nyet_intr. */
+static void handle_nyet(unsigned n)
+{
+  hc_t        *hc = &hcd.hc[n];
+  usbd_xfer_t *qtd = hc->qtd;
+
+  hcd.stats.nyets++;
+  if (hc->do_split && hc->complete_split) {
+    /* The hub is still at it: the complete split again.  For a periodic
+     * endpoint dwc_otg gives up once the full-speed frame has changed,
+     * since the hub keeps a periodic result only so long, and starts over
+     * from a start split; a frame either side is allowed here, the board
+     * having shown that the result can come late. */
+    if (is_periodic(hc->qh)) {
+      uint16_t now = full_frame(frame_number());
+      uint16_t then = full_frame(hc->qh->start_split_frame);
+      unsigned wrap = hcd.per_ms >= 8u ? (DWC_HFNUM_FRNUM >> 3) : DWC_HFNUM_FRNUM;
+      if ((unsigned)((now - then) & wrap) > 1u) {
+        qtd->complete_split = false;
+        release_channel(n, HALT_XACT_ERR);
+        return;
+      }
+    }
+    release_channel(n, HALT_NYET);
+    return;
+  }
+  hc->qh->ping_state = true;
+  qtd->error_count = 0;
+  update_state_halted(n);
+  release_channel(n, HALT_NYET);
+}
+
+/* handle_hc_xacterr_intr: three in a row and the transfer has failed
+ * (release_channel); otherwise it is tried again from where it got to. */
+static void handle_xacterr(unsigned n)
+{
+  hc_t        *hc = &hcd.hc[n];
+  usbd_xfer_t *qtd = hc->qtd;
+
+  hcd.stats.errors++;
+  qtd->error_count++;
+  if (hc->ep_type == UE_CONTROL || hc->ep_type == UE_BULK) {
+    if (!hc->qh->ping_state) {
+      update_state_halted(n);
+      if (!hc->ep_is_in && hc->speed == USB_SPEED_HIGH)
+        hc->qh->ping_state = true;
+    }
+  } else if (hc->do_split && hc->complete_split) {
+    qtd->complete_split = false;
+  }
+  release_channel(n, HALT_XACT_ERR);
+}
+
+/* handle_hc_chhltd_intr_dma: the channel has halted; HCINT says why. */
+static void handle_halt(unsigned n, uint32_t hcint)
+{
+  hc_t *hc = &hcd.hc[n];
+  bool  out_nak_enh;
+
+  hcd.stats.halts++;
+  dma_barrier();                          /* nothing the core wrote is read early */
+  if ((hcint & DWC_HCINT_ERRORS) != 0) {
+    hcd.stats.last_hcint = hcint;
+    hcd.stats.last_hcchar = hc_read(n, DWC_HCCHAR);
+    hcd.stats.last_hcsplt = hc_read(n, DWC_HCSPLT);
+    hcd.stats.last_hctsiz = hc_read(n, DWC_HCTSIZ);
+  }
+  if (hc->halt_status == HALT_URB_DEQUEUE || hc->halt_status == HALT_AHB_ERR) {
+    unsigned why = hc->halt_status;
+    if (why == HALT_AHB_ERR)
+      finish(hc->qtd, USBD_IOERROR);
+    release_channel(n, HALT_URB_DEQUEUE);
+    return;
+  }
+
+  /* A core of 2.71a or later (the Pi's is 2.80a) does a high-speed
+   * control or bulk OUT's NAKs and PINGs itself. */
+  out_nak_enh = (read32(DWC_GSNPSID) & 0xFFFFu) >= 0x271Au && hc->speed == USB_SPEED_HIGH &&
+                !hc->ep_is_in && (hc->ep_type == UE_CONTROL || hc->ep_type == UE_BULK);
+
+  if ((hcint & DWC_HCINT_XFERCOMPL) != 0) {
+    handle_xfercomp(n);
+  } else if ((hcint & DWC_HCINT_STALL) != 0) {
+    handle_stall(n);
+  } else if ((hcint & DWC_HCINT_XACTERR) != 0) {
+    if (out_nak_enh && (hcint & (DWC_HCINT_NYET | DWC_HCINT_NAK | DWC_HCINT_ACK)) != 0)
+      hc->qtd->error_count = 0;
+    handle_xacterr(n);
+  } else if ((hcint & DWC_HCINT_BBLERR) != 0) {
+    hcd.stats.errors++;
+    release_channel(n, HALT_BABBLE_ERR);
+  } else if ((hcint & DWC_HCINT_FRMOVRUN) != 0) {
+    release_channel(n, HALT_FRAME_OVERRUN);
+  } else if ((hcint & DWC_HCINT_DATATGLERR) != 0) {
+    handle_xacterr(n);
+  } else if (!out_nak_enh && (hcint & DWC_HCINT_NYET) != 0) {
+    handle_nyet(n);
+  } else if (!out_nak_enh && (hcint & DWC_HCINT_NAK) != 0) {
+    handle_nak(n);
+  } else if (!out_nak_enh && (hcint & DWC_HCINT_ACK) != 0) {
+    handle_ack(n);
+  } else if (!out_nak_enh && is_periodic(hc->qh)) {
+    /* Halted with nothing to say: it could not be done in its frame. */
+    release_channel(n, HALT_PERIODIC_INCOMPLETE);
+  } else {
+    /* The three strikes rule, for a halt nobody can explain. */
+    hc->qtd->error_count++;
+    hcd.stats.errors++;
+    update_state_halted(n);
+    release_channel(n, HALT_XACT_ERR);
+  }
+}
+
+/* dwc_otg_hcd_handle_hc_n_intr. */
+static void handle_channel(unsigned n)
+{
+  uint32_t hcint = hc_read(n, DWC_HCINT);
+
+  hc_write(n, DWC_HCINT, hcint);          /* exactly what was read, nothing later */
+  if (!hcd.hc[n].used)
+    return;
+  if ((hcint & DWC_HCINT_CHHLTD) != 0) {
+    handle_halt(n, hcint);
+  } else if ((hcint & DWC_HCINT_AHBERR) != 0) {
+    /* handle_hc_ahberr_intr: no way on from a bus error but to halt it. */
+    hcd.stats.errors++;
+    hcd.hc[n].halt_status = HALT_AHB_ERR;
+    hc_write(n, DWC_HCCHAR, hc_read(n, DWC_HCCHAR) | DWC_HCCHAR_CHENA | DWC_HCCHAR_CHDIS);
+  }
+}
+
+/* dwc_otg_hcd_handle_intr and dwc_otg_hcd_handle_hc_intr. */
+static void service(void)
+{
+  for (unsigned rounds = 0; rounds < 64; rounds++) {
+    uint32_t haint;
+
+    if ((read32(DWC_GINTSTS) & DWC_GINTSTS_HCHINT) == 0)
+      return;
+    haint = read32(DWC_HAINT) & read32(DWC_HAINTMSK);
+    if (haint == 0)
+      return;
+    for (unsigned n = 0; n < hcd.channels; n++)
+      if ((haint & (1u << n)) != 0)
+        handle_channel(n);
+  }
+}
+
+/* Hands every finished transfer over, with the lock let go. */
+static void deliver(void)
+{
+  for (;;) {
+    uint64_t     daif = lock();
+    usbd_xfer_t *x = hcd.done;
+
+    if (x != NULL) {
+      hcd.done = x->next;
+      if (hcd.done == NULL)
+        hcd.done_tail = NULL;
+      x->next = NULL;
+    }
+    unlock(daif);
+    if (x == NULL)
+      return;
+    usbd_transfer_complete(x);
+  }
+}
+
+/* --- what c.usbdi and c.usb call ----------------------------------------- */
+
+void hcd_start(volatile uint8_t *regs, unsigned channels, unsigned root_speed, uint8_t *dma,
+               uint64_t dma_bus, unsigned dma_size)
+{
+  memset(&hcd, 0, sizeof hcd);
+  hcd.regs = regs;
+  hcd.channels = channels > CHANNELS_MAX ? CHANNELS_MAX : channels;
+  hcd.high_speed_root = root_speed == USB_SPEED_HIGH;
+  hcd.dma = dma;
+  hcd.dma_bus = dma_bus;
+  hcd.dma_units = dma_size / DMA_UNIT > DMA_UNITS_MAX ? DMA_UNITS_MAX : dma_size / DMA_UNIT;
+  hcd.stats.channels = hcd.channels;
+
+  /* How fast HFNUM counts.  The databook's answer, which dwc_otg's
+   * scheduling is built on, is a microframe at a time on a high-speed
+   * root port (8 a millisecond) and a frame at a time on a full-speed
+   * one; it is measured over 20 ms, from one centisecond edge to the one
+   * two after it, and the databook's figure kept unless the measurement
+   * is more than twice or less than half of it, which is an emulator
+   * keeping its own time (QEMU's moves 70 to 90 a millisecond), whose
+   * measured rate is then used instead.  Every periodic interval is
+   * converted with it. */
+  {
+    unsigned expected = hcd.high_speed_root ? 8u : 1u, measured;
+    long     t0 = 0, t = 0;
+    uint16_t before, after;
+
+    (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t0);
+    do
+      (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+    while (t == t0);
+    before = frame_number();
+    t0 = t;
+    do
+      (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+    while (t - t0 < 2);
+    after = frame_number();
+    measured = (unsigned)(((after - before) & DWC_HFNUM_FRNUM) + 10u) / 20u;
+    hcd.per_ms = measured * 2u < expected || measured > expected * 2u ? measured : expected;
+    if (hcd.per_ms == 0)
+      hcd.per_ms = expected;
+    hcd.stats.per_ms = hcd.per_ms;
+  }
+
+  /* Every channel quiet, then the channel interrupt let out of the core
+   * (dwc_otg_core_host_init and dwc_otg_enable_host_interrupts). */
+  for (unsigned n = 0; n < hcd.channels; n++) {
+    hc_write(n, DWC_HCINTMSK, 0);
+    hc_write(n, DWC_HCINT, DWC_HCINT_ALL);
+  }
+  write32(DWC_HAINTMSK, 0);
+  write32(DWC_GINTSTS, 0xFFFFFFFFu);
+  write32(DWC_GINTMSK, DWC_GINTSTS_HCHINT);
+  write32(DWC_GAHBCFG, read32(DWC_GAHBCFG) | DWC_GAHBCFG_GLBLINTRMSK);
+  hcd.running = true;
+}
+
+void hcd_stop(void)
+{
+  uint64_t daif;
+
+  if (!hcd.running)
+    return;
+  daif = lock();
+  write32(DWC_GAHBCFG, read32(DWC_GAHBCFG) & ~DWC_GAHBCFG_GLBLINTRMSK);
+  write32(DWC_GINTMSK, 0);
+  for (unsigned n = 0; n < hcd.channels; n++)
+    if (hcd.hc[n].used)
+      hc_write(n, DWC_HCCHAR, hc_read(n, DWC_HCCHAR) | DWC_HCCHAR_CHENA | DWC_HCCHAR_CHDIS);
+  hcd.running = false;
+  unlock(daif);
+}
+
+/* dwc_otg_hcd_qh_init: whether it is split, and its interval in the
+ * units HFNUM counts.  A full- or low-speed device behind a high-speed
+ * hub is split (its transaction translator is the device's tt_hub); its
+ * bInterval is in frames, eight microframes each on a high-speed root.
+ * A high-speed device's is 2 to the power bInterval-1 microframes. */
+void hcd_pipe_init(usbd_pipe_t *qh)
+{
+  unsigned interval = qh->interval != 0 ? qh->interval : 1;
+
+  qh->queue = qh->queue_tail = NULL;
+  qh->data_toggle = DWC_PID_DATA0;
+  qh->ping_state = false;
+  qh->do_split = qh->device->tt_hub != 0 && qh->device->speed != USB_SPEED_HIGH;
+  qh->channel = -1;
+  qh->state = QH_IDLE;
+  qh->sched_next = NULL;
+  if (qh->device->speed == USB_SPEED_HIGH) {
+    unsigned exponent = interval > 16 ? 15 : interval - 1;
+    qh->interval_frames = ((1u << exponent) * hcd.per_ms + 7u) / 8u;
+  } else {
+    qh->interval_frames = interval * hcd.per_ms;
+  }
+  if (qh->interval_frames == 0)
+    qh->interval_frames = 1;
+  if (qh->interval_frames > 0x1000u)
+    qh->interval_frames = 0x1000u;
+}
+
+void hcd_pipe_close(usbd_pipe_t *qh)
+{
+  uint64_t daif = lock();
+
+  if (qh->channel < 0)
+    sched_remove(qh);
+  unlock(daif);
+}
+
+int hcd_enqueue(usbd_xfer_t *x)
+{
+  usbd_pipe_t *qh = x->pipe;
+  uint64_t     daif;
+  bool         backoff = x->error_count != 0;
+
+  x->next = NULL;
+  x->actual = 0;
+  x->control_phase = CONTROL_SETUP;
+  x->data_toggle = DWC_PID_DATA1;         /* dwc_otg_hcd_qtd_init */
+  x->error_count = 0;
+  x->complete_split = false;
+  x->in_process = false;
+  x->ssplit_out_count = 0;
+  x->done = false;
+  x->status = USBD_IN_PROGRESS;
+
+  daif = lock();
+  if (!hcd.running) {
+    unlock(daif);
+    return USBD_IOERROR;
+  }
+  x->queued = true;
+  if (qh->queue_tail != NULL)
+    qh->queue_tail->next = x;
+  else
+    qh->queue = x;
+  qh->queue_tail = x;
+  qh_add(qh, backoff);
+  select_transactions();
+  unlock(daif);
+  return USBD_IN_PROGRESS;
+}
+
+/* dwc_otg_hcd_urb_dequeue: a transfer on a channel has the channel
+ * halted (dwc_otg_hc_halt), and the halt releases it; one still waiting
+ * is simply taken off. */
+void hcd_abort(usbd_xfer_t *x, int status)
+{
+  usbd_pipe_t *qh = x->pipe;
+  uint64_t     daif = lock();
+
+  if (!x->queued) {
+    unlock(daif);
+    return;
+  }
+  if (x->in_process && qh->channel >= 0 && hcd.hc[qh->channel].qtd == x) {
+    unsigned n = (unsigned)qh->channel;
+    hcd.hc[n].halt_status = HALT_URB_DEQUEUE;
+    if ((hc_read(n, DWC_HCCHAR) & DWC_HCCHAR_CHENA) != 0)
+      hc_write(n, DWC_HCCHAR, hc_read(n, DWC_HCCHAR) | DWC_HCCHAR_CHENA | DWC_HCCHAR_CHDIS);
+    finish(x, status);
+  } else {
+    finish(x, status);
+    if (qh->queue == NULL && qh->channel < 0)
+      sched_remove(qh);
+  }
+  unlock(daif);
+}
+
+bool hcd_idle(const usbd_pipe_t *qh)
+{
+  return qh->channel < 0;
+}
+
+void hcd_interrupt(void)
+{
+  uint64_t daif = lock();
+
+  hcd.stats.interrupts++;
+  if (hcd.running)
+    service();
+  unlock(daif);
+  deliver();
+}
+
+void hcd_poll(void)
+{
+  uint64_t daif = lock();
+
+  if (hcd.running)
+    service();
+  unlock(daif);
+}
+
+void hcd_frame(void)
+{
+  uint64_t daif = lock();
+
+  if (hcd.running) {
+    uint16_t now = frame_number();
+    service();
+    for (usbd_pipe_t *qh = hcd.sched; qh != NULL; qh = qh->sched_next)
+      if (qh->state == QH_WAITING && frame_le(qh->sched_frame, now))
+        qh->state = QH_READY;
+    select_transactions();
+  }
+  unlock(daif);
+  deliver();
+}
+
+void *hcd_dma_alloc(unsigned bytes, uint64_t *bus)
+{
+  unsigned units = (bytes + DMA_UNIT - 1) / DMA_UNIT, run = 0;
+  uint64_t daif;
+
+  if (units == 0)
+    units = 1;
+  daif = lock();
+  for (unsigned i = 0; i < hcd.dma_units; i++) {
+    run = hcd.dma_used[i] ? 0 : run + 1;
+    if (run == units) {
+      unsigned first = i + 1 - units;
+      memset(&hcd.dma_used[first], 1, units);
+      unlock(daif);
+      if (bus != NULL)
+        *bus = hcd.dma_bus + (uint64_t)first * DMA_UNIT;
+      memset(hcd.dma + (size_t)first * DMA_UNIT, 0, (size_t)units * DMA_UNIT);
+      return hcd.dma + (size_t)first * DMA_UNIT;
+    }
+  }
+  unlock(daif);
+  return NULL;
+}
+
+void hcd_dma_free(void *at, unsigned bytes)
+{
+  unsigned units = (bytes + DMA_UNIT - 1) / DMA_UNIT;
+  unsigned first;
+  uint64_t daif;
+
+  if (at == NULL)
+    return;
+  if (units == 0)
+    units = 1;
+  first = (unsigned)(((uint8_t *)at - hcd.dma) / DMA_UNIT);
+  daif = lock();
+  if (first + units <= hcd.dma_units)
+    memset(&hcd.dma_used[first], 0, units);
+  unlock(daif);
+}
+
+unsigned hcd_frame_number(void)
+{
+  return hcd.running ? frame_number() : 0;
+}
+
+void hcd_stats(hcd_stats_t *to)
+{
+  uint64_t daif = lock();
+
+  *to = hcd.stats;
+  to->busy = 0;
+  for (unsigned n = 0; n < hcd.channels; n++)
+    if (hcd.hc[n].used)
+      to->busy++;
+  unlock(daif);
+}
+
+/* --- a stall, said on the port -------------------------------------------- */
+
+/* RiscOS-64's own (07/11/2026: the board froze under network load, the
+ * mouse and the network dead, with no timer thread stuck and nothing on
+ * the port).  The frame ticker calls this every centisecond: if no
+ * transfer at all has finished for STALL_CS (the LAN78xx's link look
+ * finishes one every 2 s), the controller's state, every channel and
+ * every scheduled pipe go to the serial port through the debug port's
+ * routine (OS_ReadSysInfo 11), then what every thread waits for (OS_Debug
+ * 12).  Once for each stall: said again only after transfers have moved. */
+#define STALL_CS 1000u
+
+static void (*port_put)(long c);
+
+static void port_say(const char *line)
+{
+  if (port_put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    port_put = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = line; *c != 0; c++)
+    port_put((unsigned char)*c);
+  port_put('\r');
+  port_put('\n');
+}
+
+void hcd_watch(void (*more)(void (*say)(const char *)))
+{
+  static unsigned long last;
+  static unsigned      still;
+  static bool          said;
+  char                 line[160];
+  struct {
+    unsigned addr, ep, type, state, queued;
+    int      channel;
+  } q[16];
+  unsigned qs = 0;
+  uint64_t daif;
+
+  if (!hcd.running)
+    return;
+  if (hcd.stats.transfers != last) {
+    last = hcd.stats.transfers;
+    still = 0;
+    said = false;
+    return;
+  }
+  if (said || ++still < STALL_CS)
+    return;
+  said = true;
+  snprintf(line, sizeof line, "USB: no transfer has finished for %u s: the controller's state",
+           STALL_CS / 100);
+  port_say(line);
+  snprintf(line, sizeof line, "USB: GINTSTS &%08X GINTMSK &%08X HAINT &%08X HAINTMSK &%08X "
+           "HFNUM &%08X HPRT &%08X GNPTXSTS &%08X", (unsigned)read32(DWC_GINTSTS),
+           (unsigned)read32(DWC_GINTMSK), (unsigned)read32(DWC_HAINT),
+           (unsigned)read32(DWC_HAINTMSK), (unsigned)read32(DWC_HFNUM),
+           (unsigned)read32(DWC_HPRT), (unsigned)read32(DWC_GNPTXSTS));
+  port_say(line);
+  snprintf(line, sizeof line, "USB: interrupts %lu, halts %lu, NAKs %lu, NYETs %lu, errors %lu, "
+           "splits %lu, transfers %lu", hcd.stats.interrupts, hcd.stats.halts, hcd.stats.naks,
+           hcd.stats.nyets, hcd.stats.errors, hcd.stats.splits, hcd.stats.transfers);
+  port_say(line);
+  for (unsigned n = 0; n < hcd.channels; n++) {
+    const hc_t *h = &hcd.hc[n];
+
+    snprintf(line, sizeof line, "USB: channel %u: %s, HCCHAR &%08X HCINT &%08X HCINTMSK &%08X "
+             "HCTSIZ &%08X HCSPLT &%08X, halt %u, length %u, device %u endpoint &%02X",
+             n, h->used ? "used" : "free", (unsigned)hc_read(n, DWC_HCCHAR),
+             (unsigned)hc_read(n, DWC_HCINT), (unsigned)hc_read(n, DWC_HCINTMSK),
+             (unsigned)hc_read(n, DWC_HCTSIZ), (unsigned)hc_read(n, DWC_HCSPLT),
+             h->halt_status, h->xfer_len, h->qh != NULL ? h->qh->device->address : 0,
+             h->qh != NULL ? h->qh->endpoint : 0);
+    port_say(line);
+  }
+  daif = lock();
+  for (usbd_pipe_t *qh = hcd.sched; qh != NULL && qs < 16; qh = qh->sched_next, qs++) {
+    unsigned k = 0;
+
+    for (usbd_xfer_t *x = qh->queue; x != NULL && k < 1000; x = x->next)
+      k++;
+    q[qs].addr = qh->device->address;
+    q[qs].ep = qh->endpoint;
+    q[qs].type = qh->type;
+    q[qs].state = qh->state;
+    q[qs].queued = k;
+    q[qs].channel = qh->channel;
+  }
+  unlock(daif);
+  for (unsigned i = 0; i < qs; i++) {
+    snprintf(line, sizeof line, "USB: scheduled: device %u endpoint &%02X type %u, state %u, "
+             "%u queued, channel %d", q[i].addr, q[i].ep, q[i].type, q[i].state, q[i].queued,
+             q[i].channel);
+    port_say(line);
+  }
+  if (more != NULL)
+    more(port_say);
+  (void)_swix(OS_Debug, _INR(0, 1), 12L, "USB: what every thread waits for:");
+}
+
+void hcd_snapshot(hcd_snap_t *to)
+{
+  uint64_t daif = lock();
+
+  memset(to, 0, sizeof *to);
+  for (unsigned n = 0; n < hcd.channels; n++)
+    if (hcd.hc[n].used)
+      to->busy_mask |= 1u << n;
+  if (hcd.running) {
+    to->gintsts = read32(DWC_GINTSTS);
+    to->gintmsk = read32(DWC_GINTMSK);
+    to->haint = read32(DWC_HAINT);
+    to->haintmsk = read32(DWC_HAINTMSK);
+  }
+  for (usbd_xfer_t *x = hcd.done; x != NULL && to->done < 1000; x = x->next)
+    to->done++;
+  for (usbd_pipe_t *qh = hcd.sched; qh != NULL && to->pipes < 64; qh = qh->sched_next) {
+    if (to->pipes < HCD_SNAP_PIPES) {
+      unsigned q = 0;
+      for (usbd_xfer_t *x = qh->queue; x != NULL && q < 255; x = x->next)
+        q++;
+      to->pipe[to->pipes].device = (uint8_t)qh->device->address;
+      to->pipe[to->pipes].endpoint = (uint8_t)qh->endpoint;
+      to->pipe[to->pipes].type = (uint8_t)qh->type;
+      to->pipe[to->pipes].state = (uint8_t)qh->state;
+      to->pipe[to->pipes].queued = (uint8_t)q;
+      to->pipe[to->pipes].channel = (int8_t)qh->channel;
+    }
+    to->pipes++;
+  }
+  unlock(daif);
+}
+
+unsigned hcd_registers(uint32_t *to, unsigned words)
+{
+  static const unsigned global[] = { DWC_HPRT, DWC_HFNUM, DWC_GRXSTSR, DWC_GNPTXSTS,
+                                     DWC_HPTXSTS, DWC_GAHBCFG };
+  static const unsigned channel[] = { DWC_HCCHAR, DWC_HCSPLT, DWC_HCINT, DWC_HCINTMSK,
+                                      DWC_HCTSIZ, DWC_HCDMA };
+  unsigned n = 0;
+  uint64_t daif = lock();
+
+  if (hcd.running) {
+    for (unsigned i = 0; i < 6 && n < words; i++)
+      to[n++] = read32(global[i]);
+    for (unsigned c = 0; c < hcd.channels; c++)
+      if (hcd.hc[c].used)
+        for (unsigned i = 0; i < 6 && n < words; i++)
+          to[n++] = hc_read(c, channel[i]);
+  }
+  unlock(daif);
+  return n;
+}

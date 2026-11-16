@@ -1,0 +1,424 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* buffers.c: where window buffers live.
+ *
+ * Rule 4 of Doc.Interface.Desktop says no task draws on the screen: each
+ * window has a buffer and the Wimp composites them.  A buffer has to be
+ * reachable from two places at once, by the task redrawing into it and
+ * by the Wimp reading it, and those are different address spaces.  A
+ * dynamic area is exactly that: a run of the shared space that every
+ * task sees at the same address (Doc.Kernel.Architecture, "Memory").
+ *
+ * One area, with a heap in it, rather than an area for each window: a
+ * dynamic area reserves address space up to its maximum when it is made,
+ * and a desktop may have a hundred windows.
+ *
+ * On the Pi each window is a plane of the VideoCore's scaler, which reads
+ * its buffer itself (c.planes), so the buffers' area is one physically
+ * contiguous run of pages, as the PCI module's pool is (HWSupport.PCI
+ * c.memory, 5.30's s.Memory): found with OS_Memory 12 ("DMA-able"),
+ * reserved with OS_Memory 23, and grown by specific pages whose PreGrow
+ * handler names the next pages of the run and answers "RESV".  A buffer's
+ * bus address is then the run's physical address plus its offset.  If no
+ * such run can be had the area is an ordinary one and nothing is a plane.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "buffers.h"
+#include "kernel.h"
+#include "swis.h"
+#include "wimp.h"
+#include "planes.h"
+
+#include "WimpHdr.h"
+
+/* How much the area may grow to, and how much it starts with.  A
+ * full-screen window at 1024 by 768 and 32 bits a pixel is three
+ * megabytes, so the maximum is what a desktop full of large windows
+ * needs and the start is what the first few want. */
+#define AREA_MAX   (96u * 1024u * 1024u)
+#define AREA_START (4u * 1024u * 1024u)
+#define AREA_GROW  (4u * 1024u * 1024u)
+
+/* The sprite pool's area (c.sprites): 32-bit RISC OS's Wimp keeps its
+ * pool in a dynamic area of its own (Desktop.Wimp Options !Default,
+ * UseDynamicArea; s.NewSWIs, allocatespritememory), apart from what tasks
+ * write.  Here the window buffers are written at EL0 by every task
+ * drawing, and with the sprite files in the same heap a heap that went
+ * bad there (OS_Heap "not a block", 05/11/2026 at 133 s) took the pool
+ * with it: the Task Manager stopped in find_in at 161 s.  RISC OS's own
+ * sprites are a few hundred kilobytes; *IconSprites adds to them. */
+#define POOL_MAX   (16u * 1024u * 1024u)
+#define POOL_START (1u * 1024u * 1024u)
+#define POOL_GROW  (1u * 1024u * 1024u)
+
+typedef struct {
+  const char *name;
+  unsigned    start, grow, max;
+  long        area_number;
+  uint8_t    *heap;
+  uint32_t    heap_bytes;
+} heap_area_t;
+
+static heap_area_t buffers = { "Window buffers", AREA_START, AREA_GROW, AREA_MAX, -1, NULL, 0 };
+static heap_area_t pool = { "Wimp sprite pool", POOL_START, POOL_GROW, POOL_MAX, -1, NULL, 0 };
+
+/* The buffers' run of pages (above): its first page, its physical
+ * address, how big it is, and whether it was reserved.  run_bytes 0 when
+ * the area is an ordinary one. */
+#define PAGE_SIZE           4096u
+#define DA_NOT_CACHEABLE    (1u << 5)
+#define DA_SPECIFIC_PAGES   (1u << 8)
+#define DA_RESV             0x56534552u    /* DAHandler_RESV, "RESV" */
+#define MEM_RECOMMEND_DMA   (12u + 256u)   /* OS_Memory 12, the region DMA-able */
+#define MEM_RESERVE         23u
+#define MEM_UNRESERVE       (23u + 256u)
+#define RUN_LEAST           (16u * 1024u * 1024u)
+#define BUS_UNCACHED        0xC0000000u    /* the ARM's memory as the VideoCore sees it, L2 bypassed */
+static uint64_t run_ppn, run_phys, run_bytes;
+static bool     run_reserved;
+
+/* Whether the buffers are cached (and cleaned for the scaler) or not is
+ * BUFFERS_CACHED, chosen by measurement (h.planes). */
+
+/* The buffers' area's handler (as HWSupport.PCI's pci_area): PreGrow
+ * names the next pages of the run and answers RESV; the heap's end is
+ * the Wimp's own business (area_get), so PostGrow and PostShrink do
+ * nothing, and the area is never shrunk under the buffers in it. */
+_kernel_oserror *wimp_buffers_area(_kernel_swi_regs *r, void *pw)
+{
+  static _kernel_oserror unknown = { 0x1C9, "Unknown dynamic area handler call" };
+
+  (void)pw;
+  switch (r->r[0]) {
+  case 0: {                              /* PreGrow */
+    uint64_t *block = (uint64_t *)(uintptr_t)r->r[1];
+    uint64_t  page = run_ppn + (uint64_t)r->r[4] / PAGE_SIZE;
+
+    for (long i = 0; i < r->r[2]; i++)
+      block[i] = page + (uint64_t)i;
+    r->r[0] = run_reserved ? (long)DA_RESV : 0;
+    return NULL;
+  }
+  case 1:                                /* PostGrow */
+  case 3:                                /* PostShrink */
+    return NULL;
+  case 2:                                /* PreShrink: none */
+    r->r[3] = 0;
+    return NULL;
+  default:
+    return &unknown;
+  }
+}
+
+/* The run, found and reserved, and the area made over it: the largest
+ * of AREA_MAX, halved, down to RUN_LEAST.  False (and nothing held) if
+ * there is none, and then the ordinary area is made instead. */
+static bool run_start(heap_area_t *h, void *pw)
+{
+  long             size = (long)h->max, align = 22, ppn = 0, number = 0, base = 0;
+  uint64_t         entry[3];
+  uint32_t         flags = DA_SPECIFIC_PAGES | (BUFFERS_CACHED ? 0u : DA_NOT_CACHEABLE);
+
+  for (;;) {
+    if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), (long)MEM_RECOMMEND_DMA, size, align, &ppn) ==
+        NULL)
+      break;
+    size >>= 1;
+    align--;
+    if ((unsigned long)size < RUN_LEAST)
+      return false;
+  }
+  run_ppn = (uint64_t)ppn;
+  run_reserved = _swix(OS_Memory, _INR(0, 2), (long)MEM_RESERVE, ppn,
+                       size / (long)PAGE_SIZE) == NULL;
+  entry[0] = run_ppn;
+  entry[1] = entry[2] = 0;
+  if (_swix(OS_Memory, _INR(0, 2), 64L | (1L << 8) | (1L << 13), entry, 1L) != NULL)
+    goto fail;
+  run_phys = entry[2];
+  /* Access 0, read-write at EL0 too (the task drawing), R5 the run. */
+  if (_swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3), 0L, -1L, (long)h->start, -1L,
+            (long)flags, size, wimp_buffers_area_entry, pw, h->name, &number, &base) != NULL)
+    goto fail;
+  h->area_number = number;
+  h->heap = (uint8_t *)(uintptr_t)base;
+  h->heap_bytes = h->start;
+  h->max = (unsigned)size;
+  run_bytes = (uint64_t)size;
+  if (_swix(OS_Heap, _INR(0, 3), 0L, h->heap, 0L, (long)h->heap_bytes) != NULL)
+    return false;                         /* the area stays; nothing is put in it */
+  wimp_log("Wimp: window buffers in %lu MB of contiguous memory at &%lX (%s), each window a "
+           "plane of the scaler", (unsigned long)(size >> 20), (unsigned long)run_phys,
+           BUFFERS_CACHED ? "cached, cleaned for the scaler" : "not cached");
+  return true;
+fail:
+  if (run_reserved)
+    (void)_swix(OS_Memory, _INR(0, 2), (long)MEM_UNRESERVE, (long)run_ppn,
+                size / (long)PAGE_SIZE);
+  run_reserved = false;
+  return false;
+}
+
+bool wimp_buffers_scannable(void)
+{
+  return run_bytes != 0;
+}
+
+/* The run's physical address and size, for a reader of what the scaler
+ * reads (c.planes, the per-frame check); false if there is no run. */
+bool wimp_buffers_run(uint64_t *phys, uint64_t *bytes)
+{
+  *phys = run_phys;
+  *bytes = run_bytes;
+  return run_bytes != 0;
+}
+
+/* The bus address the scaler reads a byte of a buffer at, 0 if it cannot. */
+uint32_t wimp_buffer_bus(const void *at)
+{
+  uint64_t offset;
+
+  if (run_bytes == 0 || buffers.heap == NULL || (const uint8_t *)at < buffers.heap)
+    return 0;
+  offset = (uint64_t)((const uint8_t *)at - buffers.heap);
+  if (offset >= buffers.heap_bytes || run_phys + offset >= 0x40000000u)
+    return 0;
+  return BUS_UNCACHED | (uint32_t)(run_phys + offset);
+}
+
+static _kernel_oserror no_room = { 0x1C1, "Wimp: no room for a window's buffer" };
+/* WimpNoSprites (Programmer.HdrSrc hdr.NewErrors, &2A7: "Not enough room
+ * for sprites"). */
+static _kernel_oserror no_sprites = { 0x2A7, "Not enough room for sprites" };
+
+static _kernel_oserror *area_start(heap_area_t *h)
+{
+  long             number = -1, base = 0, most = 0;
+  _kernel_oserror *e;
+
+  if (h->heap != NULL)
+    return NULL;
+  /* Access 0 is read-write, at EL0 as well, which is what lets the task
+   * that owns a window draw into its buffer, and lets a task read the
+   * sprite pool (Wimp_BaseOfSprites). */
+  e = _swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3) | _OUT(5), 0L, -1L,
+            (long)h->start, -1L, 0L, (long)h->max, 0L, -1L, h->name,
+            &number, &base, &most);
+  if (e != NULL)
+    return e;
+  h->area_number = number;
+  h->heap = (uint8_t *)(uintptr_t)base;
+  h->heap_bytes = h->start;
+  return _swix(OS_Heap, _INR(0, 3), 0L, h->heap, 0L, (long)h->heap_bytes);
+}
+
+static void area_stop(heap_area_t *h)
+{
+  if (h->area_number >= 0)
+    (void)_swix(OS_DynamicArea, _INR(0, 1), 1L, h->area_number);
+  h->area_number = -1;
+  h->heap = NULL;
+  h->heap_bytes = 0;
+  if (h == &buffers && run_bytes != 0) {
+    if (run_reserved)
+      (void)_swix(OS_Memory, _INR(0, 2), (long)MEM_UNRESERVE, (long)run_ppn,
+                  (long)(run_bytes / PAGE_SIZE));
+    run_reserved = false;
+    run_bytes = 0;
+  }
+}
+
+/* A block of the area, or NULL.  The heap is grown in steps when it runs
+ * out, which the dynamic area allows because it reserved the address
+ * space for its maximum when it was made: growing never moves it, so
+ * nothing already handed out has to be found and corrected. */
+static void *area_get(heap_area_t *h, unsigned bytes)
+{
+  long block = 0;
+
+  if (h->heap == NULL || bytes == 0)
+    return NULL;
+  if (_swix(OS_Heap, _INR(0, 3) | _OUT(2), 2L, h->heap, 0L, (long)bytes,
+            &block) == NULL && block != 0)
+    return (void *)(uintptr_t)block;
+
+  /* No room: grow the area, then the heap in it by as much as the area
+   * really moved, and try again.  OS_ChangeDynamicArea says in R1 how
+   * much it managed, which may be less than was asked for. */
+  for (unsigned tries = 0; tries < 32u; tries++) {
+    unsigned want = bytes + 65536u > h->grow ? bytes + 65536u : h->grow;
+    long     moved = 0, grew;
+
+    if (h->heap_bytes + want > h->max)
+      return NULL;
+    if (_swix(OS_ChangeDynamicArea, _INR(0, 1) | _OUT(1), h->area_number, (long)want,
+              &moved) != NULL || moved <= 0)
+      return NULL;
+    grew = moved;
+    if (_swix(OS_Heap, _INR(0, 3) | _OUT(3), 5L, h->heap, 0L, grew, &grew) != NULL)
+      return NULL;
+    h->heap_bytes += (unsigned)moved;
+    if (_swix(OS_Heap, _INR(0, 3) | _OUT(2), 2L, h->heap, 0L, (long)bytes,
+              &block) == NULL && block != 0)
+      return (void *)(uintptr_t)block;
+  }
+  return NULL;
+}
+
+static void area_free(heap_area_t *h, void *block)
+{
+  if (h->heap != NULL && block != NULL &&
+      _swix(OS_Heap, _INR(0, 2), 3L, h->heap, block) != NULL)
+    wimp_log("Wimp: %s: OS_Heap 3 refused &%lX, which the Wimp thought was a block of it",
+             h->name, (unsigned long)(uintptr_t)block);
+}
+
+/* The heap's own check (OS_Heap 1, Describe, which walks the free list
+ * and says "Heap overwritten" if a link is bad), and whether a block the
+ * Wimp holds is a block of it (OS_Heap 6, which walks the used blocks up
+ * to it: a block whose size word was written over stops the walk). */
+static _kernel_oserror *area_describe(heap_area_t *h)
+{
+  long most = 0, total = 0;
+
+  if (h->heap == NULL)
+    return NULL;
+  return _swix(OS_Heap, _INR(0, 1) | _OUTR(2, 3), 1L, h->heap, &most, &total);
+}
+
+static bool area_holds(heap_area_t *h, const void *block)
+{
+  long size = 0;
+
+  if (h->heap == NULL || block == NULL)
+    return true;
+  return _swix(OS_Heap, _INR(0, 2) | _OUT(3), 6L, h->heap, block, &size) == NULL && size > 0;
+}
+
+/* *TaskInfo -heapwatch: the whole check after every block given or taken
+ * back (c.window, wimp_heap_check), off unless asked for. */
+bool wimp_heap_watching;
+
+/* The module's private word, for the area's handler (c.wimp, wimp_init). */
+static void *module_pw;
+
+void wimp_buffers_init(void *pw)
+{
+  module_pw = pw;
+}
+
+_kernel_oserror *wimp_buffers_start(void)
+{
+  _kernel_oserror *e = NULL;
+
+  if (buffers.heap == NULL && !run_start(&buffers, module_pw)) {
+    if (buffers.heap != NULL)
+      e = &no_room;                        /* made but its heap would not start */
+    else
+      e = area_start(&buffers);
+  }
+
+  return e != NULL ? e : area_start(&pool);
+}
+
+void wimp_buffers_stop(void)
+{
+  area_stop(&buffers);
+  area_stop(&pool);
+}
+
+void *wimp_buffer_get(unsigned bytes)
+{
+  void *b = area_get(&buffers, bytes);
+
+  if (wimp_heap_watching)
+    (void)wimp_heap_check("a window buffer given");
+  return b;
+}
+
+void wimp_buffer_free(void *block)
+{
+  /* A buffer the scaler may still be reading waits for it (c.planes). */
+  if (wimp_planes_defer_free(block))
+    return;
+  wimp_buffer_free_now(block);
+}
+
+void wimp_buffer_free_now(void *block)
+{
+  if (wimp_heap_watching)
+    (void)wimp_heap_check("before a window buffer is freed");
+  area_free(&buffers, block);
+  if (wimp_heap_watching)
+    (void)wimp_heap_check("a window buffer freed");
+}
+
+_kernel_oserror *wimp_buffers_describe(void)
+{
+  _kernel_oserror *e = area_describe(&buffers);
+
+  return e != NULL ? e : area_describe(&pool);
+}
+
+bool wimp_buffer_holds(const void *block)
+{
+  return area_holds(&buffers, block);
+}
+
+bool wimp_pool_holds(const void *block)
+{
+  return area_holds(&pool, block);
+}
+
+_kernel_oserror *wimp_buffer_error(void)
+{
+  return &no_room;
+}
+
+void *wimp_pool_get(unsigned bytes)
+{
+  return area_get(&pool, bytes);
+}
+
+void wimp_pool_free(void *block)
+{
+  area_free(&pool, block);
+}
+
+_kernel_oserror *wimp_pool_error(void)
+{
+  return &no_sprites;
+}
+
+void wimp_buffers_info(unsigned *total, unsigned *largest, unsigned *free_bytes)
+{
+  long most = 0, free_now = 0;
+
+  *total = buffers.heap_bytes;
+  *largest = 0;
+  *free_bytes = 0;
+  if (buffers.heap == NULL)
+    return;
+  if (_swix(OS_Heap, _INR(0, 1) | _OUTR(2, 3), 1L, buffers.heap, &most, &free_now) == NULL) {
+    *largest = (unsigned)most;
+    *free_bytes = (unsigned)free_now;
+  }
+}

@@ -1,0 +1,284 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* setup.c: !BTSetup, Bluetooth's plug-in for !Configure, made as 5.30's
+ * plug-ins are (SystemRes.Configure2.PlugIns, WindSetup for one): an
+ * application that !Configure lists by its Messages' _ConfigText,
+ * _ConfigHelp and _ConfigSprite (Config2Main c.Plugin) and starts with
+ * "-openat x y" (Config2Main c.WimpE), whose window has its settings
+ * and Default, Cancel and Set along the foot; Set applies them and
+ * quits, Cancel quits, closing the window quits.  It works on its own
+ * too, double-clicked.
+ *
+ * Its settings: Bluetooth on or off (Bluetooth_Power, kept in
+ * Choices:Bluetooth.Power), and the paired devices, any of which can be
+ * marked to be forgotten (Bluetooth_Forget on Set). */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "stdio.h"
+#include "swis.h"
+
+#define TASK_WORD 0x4B534154L
+#define DIR       "Resources:$.Resources.Bluetooth.!BTSetup"
+
+#define Bluetooth_Devices 0x81D02
+#define Bluetooth_Forget  0x81D04
+#define Bluetooth_Power   0x81D08
+
+#define Open_Window_Request  2
+#define Close_Window_Request 3
+#define Mouse_Click          6
+#define User_Message         17
+#define User_Message_Recorded 18
+#define Message_Quit         0x000u
+#define Message_HelpRequest  0x502u
+#define Message_HelpReply    0x503u
+
+enum { I_ON = 0, I_HEAD, I_ROW0, I_FORGET = 8, I_DEFAULT, I_CANCEL, I_SET, I_ON_LABEL };
+#define ROWS  6
+#define ENTRY 64
+
+static messages_t messages = MESSAGES_INIT(DIR ".Messages");
+static int32_t    task, window;
+static int32_t    block[64];
+static uint8_t    addrs[ROWS][6];
+static bool       used[ROWS], forget[ROWS];
+static int        chosen = -1;
+
+static char *text(const char *token_default, char *buf, size_t size)
+{
+  return messages_text(&messages, token_default, buf, size, NULL);
+}
+
+static void give_up(const char *what, _kernel_oserror *e)
+{
+  printf("BTSetup: %s: %s\n", what, e != NULL ? e->errmess : "failed");
+  if (task != 0)
+    (void)_swix(Wimp_CloseDown, _INR(0, 1), (long)task, TASK_WORD);
+  exit(1);
+}
+
+static void set_state(int icon, uint32_t eor, uint32_t clear)
+{
+  int32_t st[4] = { window, icon, (int32_t)eor, (int32_t)clear };
+  (void)_swix(Wimp_SetIconState, _IN(1), st);
+}
+
+static bool selected(int icon)
+{
+  int32_t st[10] = { window, icon };
+  if (_swix(Wimp_GetIconState, _IN(1), st) != NULL)
+    return false;
+  return (st[6] & (1 << 21)) != 0;
+}
+
+static void set_text(int icon, const char *s)
+{
+  int32_t st[10] = { window, icon };
+  char   *buf;
+
+  if (_swix(Wimp_GetIconState, _IN(1), st) != NULL)
+    return;
+  buf = (char *)(uintptr_t)(uint32_t)st[7];
+  snprintf(buf, (size_t)st[9], "%s", s);
+  set_state(icon, 0, 0);
+}
+
+/* The settings as they are now (and what Default goes back to: on, and
+ * nothing to forget). */
+static void read_settings(bool defaults)
+{
+  static uint8_t buf[ROWS * ENTRY];
+  long           n = 0, on = 1;
+  char           line[100], none[40];
+
+  if (!defaults)
+    (void)_swix(Bluetooth_Power, _IN(0) | _OUT(0), -1L, &on);
+  set_state(I_ON, on ? 1u << 21 : 0, 1u << 21);
+  memset(used, 0, sizeof used);
+  memset(forget, 0, sizeof forget);
+  if (_swix(Bluetooth_Devices, _INR(1, 2) | _OUT(0), buf, (long)sizeof buf, &n) != NULL)
+    n = 0;
+  for (int i = 0; i < ROWS; i++) {
+    if (i < n) {
+      const uint8_t *e = buf + i * ENTRY;
+      memcpy(addrs[i], e, 6);
+      used[i] = true;
+      snprintf(line, sizeof line, "%02X:%02X:%02X:%02X:%02X:%02X  %s", e[5], e[4], e[3], e[2],
+               e[1], e[0], (const char *)e + 16);
+    } else {
+      line[0] = '\0';
+      if (i == 0 && n == 0)
+        snprintf(line, sizeof line, "%s", text("None:None (pair one from !Bluetooth)", none, sizeof none));
+    }
+    set_text(I_ROW0 + i, line);
+    set_state(I_ROW0 + i, 0, (1u << 21) | (1u << 22));
+  }
+  chosen = -1;
+  set_state(I_FORGET, 1u << 22, 1u << 22);
+}
+
+static void apply(void)
+{
+  (void)_swix(Bluetooth_Power, _IN(0), selected(I_ON) ? 1L : 0L);
+  for (int i = 0; i < ROWS; i++)
+    if (used[i] && forget[i])
+      (void)_swix(Bluetooth_Forget, _IN(0), addrs[i]);
+}
+
+static void click(void)
+{
+  int icon = block[4], buttons = block[2];
+
+  if (block[3] != window)
+    return;
+  if (icon == I_ON || icon == I_ON_LABEL)
+    set_state(I_ON, 1u << 21, 0);           /* toggle */
+  else if (icon >= I_ROW0 && icon < I_ROW0 + ROWS && used[icon - I_ROW0]) {
+    if (chosen >= 0)
+      set_state(I_ROW0 + chosen, 0, 1u << 21);
+    chosen = icon - I_ROW0;
+    set_state(icon, 1u << 21, 1u << 21);
+    set_state(I_FORGET, 0, 1u << 22);
+  } else if (icon == I_FORGET && chosen >= 0) {
+    forget[chosen] = !forget[chosen];
+    set_state(I_ROW0 + chosen, forget[chosen] ? 1u << 22 : 0, 1u << 22);   /* greyed: to go */
+  } else if (icon == I_DEFAULT) {
+    read_settings(true);
+  } else if (icon == I_CANCEL) {
+    if (buttons & 1)                         /* Adjust: back to as it is, open */
+      read_settings(false);
+    else
+      task = task < 0 ? task : -task;       /* quit */
+  } else if (icon == I_SET) {
+    apply();
+    if (buttons & 1)
+      read_settings(false);
+    else
+      task = -task;
+  }
+}
+
+static void help_request(void)
+{
+  struct {
+    uint32_t size, sender, my_ref, your_ref, action;
+    char     text[236];
+  } reply;
+  const char *token;
+  char        line[236];
+  int         icon = block[9];
+
+  if (block[8] != window)
+    return;
+  token = icon == I_ON || icon == I_ON_LABEL ? "HOn:Bluetooth is on when this is ticked.|M\\Sturn it on or off." :
+          icon >= I_ROW0 && icon < I_ROW0 + ROWS ? "HRow:A device this machine is paired with.|M\\Schoose it." :
+          icon == I_FORGET ? "HForget:\\Smark the chosen device to be forgotten when you choose Set." :
+          icon == I_DEFAULT ? "HDefault:\\Sput the settings back to Bluetooth on, nothing forgotten." :
+          icon == I_CANCEL ? "HCancel:\\Sclose this window without changing anything." :
+          icon == I_SET ? "HSet:\\Smake these settings and close this window." :
+          "HWindow:This window sets up Bluetooth.";
+  text(token, line, sizeof line);
+  memset(&reply, 0, sizeof reply);
+  reply.action = Message_HelpReply;
+  snprintf(reply.text, sizeof reply.text, "%s", line);
+  reply.size = (uint32_t)((20 + strlen(reply.text) + 4) & ~3u);
+  reply.your_ref = (uint32_t)block[2];
+  (void)_swix(Wimp_SendMessage, _INR(0, 2), (long)User_Message, &reply, (long)block[1]);
+}
+
+int main(int argc, char *argv[])
+{
+  static const int32_t wanted[] = { Message_HelpRequest, Message_Quit };
+  _kernel_oserror     *e;
+  long                 version = 0, handle = 0, wb = 0, ib = 0, pos = 0;
+  char                *def, *ind, name[40];
+  int                  x = -1, y = -1;
+
+  if (argc >= 4 && strcmp(argv[1], "-openat") == 0) {
+    x = atoi(argv[2]);
+    y = atoi(argv[3]);
+  }
+  (void)_swix(OS_CLI, _IN(0), "IconSprites " DIR ".!Sprites");
+  text("_TaskName:Bluetooth Setup", name, sizeof name);
+  if ((e = _swix(Wimp_Initialise, _INR(0, 3) | _OUTR(0, 1), 380L, TASK_WORD, name, wanted,
+                 &version, &handle)) != NULL)
+    give_up("Wimp_Initialise", e);
+  task = (int32_t)handle;
+  if ((e = _swix(Wimp_OpenTemplate, _IN(1), DIR ".Templates")) != NULL)
+    give_up("Wimp_OpenTemplate", e);
+  if ((e = _swix(Wimp_LoadTemplate, _INR(1, 6) | _OUT(1) | _OUT(2), 0L, 0L, 0L, -1L, "Setup", 0L,
+                 &wb, &ib)) != NULL)
+    give_up("Wimp_LoadTemplate", e);
+  def = malloc((size_t)wb);
+  ind = malloc((size_t)ib);
+  if (def == NULL || ind == NULL)
+    give_up("no memory", NULL);
+  if ((e = _swix(Wimp_LoadTemplate, _INR(1, 6), def, ind, ind + ib, -1L, "Setup", pos)) != NULL)
+    give_up("Wimp_LoadTemplate", e);
+  (void)_swix(Wimp_CloseTemplate, 0);
+  if ((e = _swix(Wimp_CreateWindow, _IN(1) | _OUT(0), def, &handle)) != NULL)
+    give_up("Wimp_CreateWindow", e);
+  window = (int32_t)handle;
+  read_settings(false);
+
+  /* Open where !Configure asked, top left at x, y; or where it was made. */
+  block[0] = window;
+  (void)_swix(Wimp_GetWindowState, _IN(1), block);
+  if (x >= 0 && y >= 0) {
+    int32_t w = block[3] - block[1], h = block[4] - block[2];
+    block[1] = x;
+    block[4] = y;
+    block[3] = x + w;
+    block[2] = y - h;
+  }
+  block[7] = -1;
+  (void)_swix(Wimp_OpenWindow, _IN(1), block);
+
+  while (task > 0) {
+    long reason = 0;
+    if ((e = _swix(Wimp_Poll, _INR(0, 1) | _OUT(0), 1L, block, &reason)) != NULL)
+      give_up("Wimp_Poll", e);
+    switch (reason) {
+    case Open_Window_Request:
+      (void)_swix(Wimp_OpenWindow, _IN(1), block);
+      break;
+    case Close_Window_Request:
+      task = -task;
+      break;
+    case Mouse_Click:
+      click();
+      break;
+    case User_Message:
+    case User_Message_Recorded:
+      if ((uint32_t)block[4] == Message_Quit)
+        task = -task;
+      else if ((uint32_t)block[4] == Message_HelpRequest)
+        help_request();
+      break;
+    default:
+      break;
+    }
+  }
+  (void)_swix(Wimp_CloseDown, _INR(0, 1), (long)-task, TASK_WORD);
+  return 0;
+}

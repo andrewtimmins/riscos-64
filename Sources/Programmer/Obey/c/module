@@ -1,0 +1,388 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: *Obey, which runs a file of * commands.
+ *
+ * What the 32-bit module does, line for line (Programmer.Obey s.Obey,
+ * from loop1):
+ *
+ *   - set Obey$Dir to the directory the file is in, so that a file can
+ *     name what sits beside it;
+ *   - read a line, stopping at any control character;
+ *   - put the parameters into it with OS_SubstituteArgs, which is where
+ *     %0 to %9 and %*0 to %*9 are understood;
+ *   - with -v, write "Obey: " and the line;
+ *   - run it with OS_CLI.
+ *
+ * A line starting with | is a comment, which is not this module's doing
+ * but the command line interpreter's, and so is not here.
+ *
+ * A program started part-way through the file.  On 32-bit RISC OS the
+ * Obey's exit handler becomes the application's, so when the application
+ * ends the file goes on from the next line (s.Obey, MyExitHandler, loop1);
+ * after reading each line s.Obey checks for the end of the file (get_eof,
+ * s.Obey:950-967) and, on the last line, closes the file and marks the
+ * file dead, so that a program started from that line takes its caller's
+ * place and the Obey is let go (its Service_NewApplication handler,
+ * s.Obey:240-316).  Here the same: before running a line that is not the
+ * last, OS_Process 13 tells the kernel that this thread has more to run,
+ * and a program the line starts is waited for instead of taking the
+ * task's place; the last line is run with the file closed and without
+ * it, so that its program takes the place of whoever ran the file
+ * (Kernel c.process, process_chains).  One file within another counts
+ * too: a program started from the last line of an inner file is still
+ * waited for while the outer one has lines left, as s.Obey's handler
+ * walks up only through dead blocks.
+ *
+ * *Obey alone stops every obey file running, after the line that gave
+ * it (s.Obey, Obey_Code: R1 = 0 goes to exithandler, "remove all current
+ * blocks"), and does nothing with none running.  An application's !Run
+ * relies on it: NetSurf's runs KickNS, which, finding NetSurf already
+ * running, has the next line run "Obey" alone, so that the rest of !Run,
+ * which would start a second NetSurf, is not run.  The blocks s.Obey
+ * removes are the ones running in the foreground, which on 32-bit RISC OS
+ * is the one context there is; here it is the thread the command runs in,
+ * so each thread's files are its own (running_t below), and an Obey
+ * alone in one task does not stop another's !Boot.
+ *
+ * What is not here yet: -c's cache, and the exit handler's ending with
+ * OS_Exit when the program it waited for used OS_Exit (wk_fl_useexit).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "ObeyHdr.h"
+
+#define LINE_MAX 1024u
+
+static _kernel_oserror no_memory = { 0x448, "Not enough memory to run an obey file" };
+
+/* The obey files running, by thread: how deep, and whether an *Obey alone
+ * has asked them all to stop.  A slot is the thread's while depth is not
+ * 0.  The module is SMP-safe, so the table is taken with a spin lock; it
+ * is held only to find or change a slot. */
+#define RUNNING_SLOTS 32u
+
+typedef struct {
+  long     thread;
+  unsigned depth;
+  bool     cancelled;
+} running_t;
+
+static running_t running[RUNNING_SLOTS];
+static int       running_lock;
+
+static void running_take(void)
+{
+  while (__atomic_exchange_n(&running_lock, 1, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&running_lock, __ATOMIC_RELAXED) != 0)
+      __asm__ volatile("yield");
+}
+
+static void running_give(void)
+{
+  __atomic_store_n(&running_lock, 0, __ATOMIC_RELEASE);
+}
+
+static long thread_self(void)
+{
+  long id = 0;
+
+  (void)_swix(OS_Thread, _IN(0) | _OUT(0), 4L, &id);    /* Self */
+  return id;
+}
+
+/* This thread's slot, made if make; NULL if it has none (or no room, in
+ * which case its files run as before, without being stoppable). */
+static running_t *running_find(long thread, bool make)
+{
+  running_t *free_slot = NULL;
+
+  for (unsigned i = 0; i < RUNNING_SLOTS; i++) {
+    if (running[i].depth != 0 && running[i].thread == thread)
+      return &running[i];
+    if (running[i].depth == 0 && free_slot == NULL)
+      free_slot = &running[i];
+  }
+  if (!make || free_slot == NULL)
+    return NULL;
+  free_slot->thread = thread;
+  free_slot->cancelled = false;
+  return free_slot;
+}
+
+/* A file starting on this thread, and one ending. */
+static void running_enter(long thread)
+{
+  running_t *r;
+
+  running_take();
+  if ((r = running_find(thread, true)) != NULL)
+    r->depth++;
+  running_give();
+}
+
+static void running_leave(long thread)
+{
+  running_t *r;
+
+  running_take();
+  if ((r = running_find(thread, false)) != NULL && --r->depth == 0)
+    r->cancelled = false;
+  running_give();
+}
+
+/* Has *Obey alone stopped this thread's files? */
+static bool running_cancelled(long thread)
+{
+  running_t *r;
+  bool       c = false;
+
+  running_take();
+  if ((r = running_find(thread, false)) != NULL)
+    c = r->cancelled;
+  running_give();
+  return c;
+}
+
+/* *Obey alone: every file this thread is running stops after its line. */
+static void running_cancel(long thread)
+{
+  running_t *r;
+
+  running_take();
+  if ((r = running_find(thread, false)) != NULL)
+    r->cancelled = true;
+  running_give();
+}
+
+/* Obey$Dir: the file's directory, which is its canonical name up to the
+ * last dot (s.Obey:780-816).  Set before the first line runs and put
+ * back afterwards, so that one obey file running another leaves the
+ * variable as the outer one had it. */
+static _kernel_oserror *read_var(const char *name, char *value, size_t size, bool *there)
+{
+  uint64_t got = 0;
+
+  *there = false;
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), name, value, (long)size - 1, 0L, 3L,
+            &got) != NULL)
+    return NULL;                        /* not there is not an error */
+  value[got < size ? got : size - 1] = '\0';
+  *there = true;
+  return NULL;
+}
+
+static void set_var(const char *name, const char *value, bool there)
+{
+  if (there)
+    (void)_swix(OS_SetVarVal, _INR(0, 4), name, value, (long)strlen(value), 0L, 0L);
+  else
+    (void)_swix(OS_SetVarVal, _INR(0, 4), name, value, -1L, 0L, 0L);
+}
+
+/* The file's canonical name, so that Obey$Dir does not depend on what
+ * the current directory becomes while the file runs. */
+static _kernel_oserror *canonical(const char *name, char *out, size_t size)
+{
+  int64_t spare = 0;
+
+  return _swix(OS_FSControl, _INR(0, 5) | _OUT(5), 37L, name, out, 0L, 0L, (long)size,
+               &spare);
+}
+
+/* One line of the file, up to a control character; false at the end. */
+static bool read_line(unsigned handle, char *line, size_t size, bool *ended)
+{
+  size_t   n = 0;
+  uint64_t byte = 0, flags = 0;
+
+  *ended = false;
+  for (;;) {
+    if (_swix(OS_BGet, _IN(1) | _OUT(0) | _OUT(_FLAGS), (long)handle, &byte, &flags) != NULL) {
+      *ended = true;
+      return false;
+    }
+    if ((flags & (1ull << 29)) != 0) {  /* C set: the end of the file */
+      *ended = true;
+      line[n] = '\0';
+      return n != 0;
+    }
+    if (byte == '\t')
+      byte = ' ';
+    if (byte < ' ') {
+      line[n] = '\0';
+      return true;
+    }
+    if (n + 1 < size)
+      line[n++] = (char)byte;
+  }
+}
+
+/* The buffers, which are far too big for a stack: a module's command runs
+ * on whatever stack the caller had, and the kernel's own threads have a
+ * few pages each.  Taking 5 KB of locals overflowed the * prompt's stack
+ * the first time !Boot ran. */
+typedef struct {
+  char name[256], full[256], dir[256], was[256];
+  char line[LINE_MAX], expanded[LINE_MAX];
+} obey_buffers_t;
+
+_kernel_oserror *obey_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  obey_buffers_t  *b;
+  const char      *at = args, *parameters;
+  long             thread = thread_self();
+  bool             verbose = false, had_dir = false, ended = false, entered = false;
+  uint64_t         handle = 0;
+  size_t           n;
+  _kernel_oserror *e;
+
+  (void)cmd_no;
+  (void)pw;
+
+  /* *Obey on its own: s.Obey tests R1, the number of parameters, before
+   * anything else (Obey_Code), so "*Obey -v" is not this. */
+  if (argc == 0) {
+    running_cancel(thread);
+    return NULL;
+  }
+
+  if ((b = malloc(sizeof *b)) == NULL)
+    return &no_memory;
+
+  while (*at == ' ')
+    at++;
+  while (at[0] == '-' && (at[1] == 'v' || at[1] == 'V' || at[1] == 'c' || at[1] == 'C')) {
+    verbose = verbose || at[1] == 'v' || at[1] == 'V';
+    at += 2;
+    while (*at == ' ')
+      at++;
+  }
+  if ((unsigned char)*at < ' ') {
+    free(b);
+    return NULL;
+  }
+
+  for (n = 0; (unsigned char)at[n] > ' ' && n < sizeof b->name - 1; n++)
+    b->name[n] = at[n];
+  b->name[n] = '\0';
+  parameters = at + n;
+  while (*parameters == ' ')
+    parameters++;
+
+  if ((e = canonical(b->name, b->full, sizeof b->full)) != NULL) {
+    free(b);
+    return e;
+  }
+  /* &4F: for reading, an error if it is not there or is a directory,
+   * and no path variable (FileSwitch c.osfind, the OS_Find bits). */
+  if ((e = _swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4FL, b->full, &handle)) != NULL) {
+    free(b);
+    return e;
+  }
+
+  {
+    char *dot;
+
+    snprintf(b->dir, sizeof b->dir, "%s", b->full);
+    dot = strrchr(b->dir, '.');
+    if (dot != NULL)
+      *dot = '\0';
+  }
+  (void)read_var("Obey$Dir", b->was, sizeof b->was, &had_dir);
+  set_var("Obey$Dir", b->dir, true);
+  running_enter(thread);
+  entered = true;
+
+  e = NULL;
+  while (e == NULL && read_line((unsigned)handle, b->line, sizeof b->line, &ended)) {
+    uint64_t written = sizeof b->expanded, eof = 0;
+    bool     last = ended;
+
+    /* The last line?  OS_Args 5, as s.Obey's get_eof, after the line and
+     * its terminator have been read; then the file is closed before the
+     * line runs (s.Obey:955-967). */
+    if (!last && _swix(OS_Args, _INR(0, 1) | _OUT(2), 5L, (long)handle, &eof) == NULL &&
+        eof != 0)
+      last = true;
+    if (last) {
+      (void)_swix(OS_Find, _INR(0, 1), 0L, (long)handle);
+      handle = 0;
+      ended = true;
+      /* The file is dead from here, as s.Obey marks its block, so the
+       * thread's count goes now: a program the line starts takes the
+       * caller's place, and this may not be returned to. */
+      if (entered) {
+        running_leave(thread);
+        entered = false;
+      }
+    }
+
+    /* OS_SubstituteArgs32 with R5 bit 31, "don't append unsubstituted
+     * args" (s.Obey:933-944): a parameter the line does not name is not
+     * put on its end.  Without it every line of !WinEd.!Run, started
+     * by Alias$@RunType_FEC with a file's name, had that name on its end,
+     * and "Set WinEd$Dir <Obey$Dir>" set the directory and the file. */
+    e = _swix(OS_SubstituteArgs32, _INR(0, 5) | _OUT(2), parameters, b->expanded,
+              (long)sizeof b->expanded, b->line, (long)strlen(b->line), 0x80000000L,
+              &written);
+    if (e != NULL)
+      break;
+    b->expanded[written < sizeof b->expanded ? written : sizeof b->expanded - 1] = '\0';
+    if (verbose) {
+      (void)_swix(OS_Write0, _IN(0), "Obey: ");
+      (void)_swix(OS_Write0, _IN(0), b->expanded);
+      (void)_swix(OS_NewLine, 0);
+    }
+    if (!last)
+      (void)_swix(OS_Process, _INR(0, 1), 13L, 1L);    /* CarryOn: more to run after it */
+    e = _swix(OS_CLI, _IN(0), b->expanded);
+    if (!last)
+      (void)_swix(OS_Process, _INR(0, 1), 13L, 0L);
+    if (ended || running_cancelled(thread))
+      break;
+  }
+  if (entered)
+    running_leave(thread);
+
+  /* The error is copied before anything else is called: it may be in the
+   * thread's own error block (Kernel c.oserror, swi_error), which the
+   * next SWI to fail writes over, whatever that one is. */
+  if (e != NULL) {
+    static _kernel_oserror kept;
+
+    kept.errnum = e->errnum;
+    snprintf(kept.errmess, sizeof kept.errmess, "%s", e->errmess);
+    e = &kept;
+  }
+  if (handle != 0)
+    (void)_swix(OS_Find, _INR(0, 1), 0L, (long)handle);
+  if (had_dir)
+    set_var("Obey$Dir", b->was, true);
+  else
+    (void)_swix(OS_SetVarVal, _INR(0, 4), "Obey$Dir", "", -1L, 0L, 0L);
+  free(b);
+  return e;
+}

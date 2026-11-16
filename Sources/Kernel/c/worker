@@ -1,0 +1,306 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Modules' worker threads, OS_Worker (h.worker).
+ *
+ * A worker is a thread of the kernel's, with no task, and a record here
+ * for its handle.  It waits for a wake, calls its routine, and waits
+ * again; a stop ends it once its routine has returned, and whoever
+ * stopped it frees the record.  Everything here is under one spinlock,
+ * never held while a routine runs. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "cpu.h"
+#include "kmessages.h"
+#include "log.h"
+#include "modcall.h"
+#include "module.h"
+#include "sched.h"
+#include "spinlock.h"
+#include "stdio.h"
+#include "string.h"
+#include "swi.h"
+#include "swihandlers.h"
+#include "thread.h"
+#include "worker.h"
+
+/* WORKER_LEVEL (h.worker) is the time-shared level programs run at
+ * (c.process), so that a module's work takes its turn with theirs; a
+ * worker started with OS_Worker 3 runs above them, for work that has a
+ * deadline (the splash's copy at a VSync, Video.Render.VDU c.splash). */
+
+typedef struct worker {
+  struct worker *next;
+  uint32_t       handle;
+  thread_t      *thread;
+  uint64_t       routine, r12;
+  bool           wanted;          /* woken, its routine not yet called for it */
+  bool           waiting;         /* blocked, waiting for a wake */
+  bool           stopping;        /* asked to end; no longer listed */
+  bool           ended;           /* its routine will not be called again */
+  thread_t      *stopper;         /* waiting for it to end */
+} worker_t;
+
+static spinlock_t lock = SPINLOCK_INIT;
+static worker_t  *workers;
+static uint32_t   next_handle = 1;
+static unsigned   count;
+
+static const os_error_t *no_worker(uint32_t handle)
+{
+  char number[16];
+
+  snprintf(number, sizeof number, "%u", handle);
+  return kernel_error(0x4BA, "NoWorker:There is no worker %0", number);
+}
+
+/* With the lock held: the listed worker with that handle, or NULL. */
+static worker_t *find(uint32_t handle)
+{
+  for (worker_t *w = workers; w != NULL; w = w->next)
+    if (w->handle == handle)
+      return w;
+  return NULL;
+}
+
+/* With the lock held: off the list. */
+static void unlist(worker_t *w)
+{
+  for (worker_t **p = &workers; *p != NULL; p = &(*p)->next)
+    if (*p == w) {
+      *p = w->next;
+      count--;
+      break;
+    }
+}
+
+static void worker_thread(void *arg)
+{
+  worker_t *w = arg;
+  uint64_t  daif, state;
+
+  for (;;) {
+    uint64_t regs[13];
+
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&lock);
+    if (w->stopping)
+      break;
+    if (!w->wanted) {
+      w->waiting = true;
+      thread_self()->state = THREAD_BLOCKED;
+      thread_self()->waits_for = "a wake (OS_Worker 1)";
+      spinlock_release(&lock, state);
+      sched_block();
+      thread_self()->waits_for = NULL;
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      continue;
+    }
+    w->wanted = false;
+    spinlock_release(&lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    memset(regs, 0, sizeof regs);
+    regs[0] = w->handle;
+    regs[12] = w->r12;
+    (void)module_entry(w->routine, regs);
+  }
+  /* Asked to stop, with the lock held: ended, and its stopper woken,
+   * which frees the record; nothing here touches it after.  With no
+   * stopper (its own module's finalisation ran on it: workers_module_
+   * gone), it frees the record itself. */
+  w->ended = true;
+  {
+    thread_t *stopper = w->stopper;
+
+    if (stopper != NULL)
+      sched_wake(stopper);
+    spinlock_release(&lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    if (stopper == NULL)
+      system_heap_free(w);
+  }
+}
+
+const os_error_t *worker_start(uint64_t routine, uint64_t r12, const char *name, int cpu,
+                               unsigned level, uint32_t *handle)
+{
+  worker_t *w;
+  thread_t *t;
+  uint64_t  state;
+
+  if (routine == 0 || !module_code_is_smp_safe(routine))
+    return kernel_error(0x4B8, "WorkerNotModule:OS_Worker is for SMP-safe modules");
+  if ((cpu != THREAD_ANY_CPU && (cpu < 0 || cpu >= CPU_MAX || !cpu_block((unsigned)cpu)->online)) ||
+      level < WORKER_LEVEL || level > WORKER_LEVEL_MOST)
+    return kernel_error(0x4B9, "WorkerBadReason:Bad OS_Worker call");
+  w = system_heap_claim(sizeof *w);
+  if (w == NULL)
+    return kernel_error(0x4BB, "WorkerNoThreads:Not enough memory for another worker");
+  memset(w, 0, sizeof *w);
+  w->routine = routine;
+  w->r12 = r12;
+  t = thread_build_in(NULL, name != NULL && name[0] != '\0' ? name : "worker", worker_thread, w,
+                      level, cpu);
+  if (t == NULL) {
+    system_heap_free(w);
+    return kernel_error(0x4BB, "WorkerNoThreads:Not enough memory for another worker");
+  }
+  w->thread = t;
+  state = spinlock_acquire(&lock);
+  w->handle = next_handle++;
+  if (next_handle == 0)
+    next_handle = 1;
+  w->next = workers;
+  workers = w;
+  count++;
+  *handle = w->handle;
+  spinlock_release(&lock, state);
+  sched_enqueue(t);
+  return NULL;
+}
+
+const os_error_t *worker_wake(uint32_t handle)
+{
+  uint64_t  state = spinlock_acquire(&lock);
+  worker_t *w = find(handle);
+
+  if (w != NULL) {
+    w->wanted = true;
+    if (w->waiting) {
+      w->waiting = false;
+      sched_wake(w->thread);
+    }
+  }
+  spinlock_release(&lock, state);
+  return w != NULL ? NULL : no_worker(handle);
+}
+
+const os_error_t *worker_stop(uint32_t handle)
+{
+  uint64_t  daif, state;
+  worker_t *w;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&lock);
+  w = find(handle);
+  if (w == NULL || w->thread == thread_self()) {
+    spinlock_release(&lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    return w == NULL ? no_worker(handle)
+                     : kernel_error(0x4BC, "WorkerStopSelf:A worker cannot stop itself");
+  }
+  /* Off the list first, so that nothing wakes it or stops it again. */
+  unlist(w);
+  w->stopping = true;
+  if (w->waiting) {
+    w->waiting = false;
+    sched_wake(w->thread);
+  }
+  /* Its routine returns, or it was waiting: then it ends.  The RISC OS
+   * lock is let go while this waits (c.sched, sched_block), as a module's
+   * finalisation, which holds it, may be what stops it. */
+  while (!w->ended) {
+    thread_self()->state = THREAD_BLOCKED;
+    thread_self()->waits_for = "a worker to end (OS_Worker 2)";
+    w->stopper = thread_self();
+    spinlock_release(&lock, state);
+    sched_block();
+    thread_self()->waits_for = NULL;
+    state = spinlock_acquire(&lock);
+  }
+  spinlock_release(&lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  system_heap_free(w);
+  return NULL;
+}
+
+void workers_module_gone(uint64_t base, uint64_t size, uint64_t r12, bool any_r12)
+{
+  for (;;) {
+    uint64_t    state = spinlock_acquire(&lock), routine = 0, offset = 0;
+    uint32_t    handle = 0;
+    const char *title = "a module";
+    unsigned    n = 0;
+
+    for (worker_t *w = workers; w != NULL && handle == 0; w = w->next)
+      if (w->routine >= base && w->routine < base + size && (any_r12 || w->r12 == r12)) {
+        handle = w->handle;
+        routine = w->routine;
+      }
+    spinlock_release(&lock, state);
+    if (handle == 0)
+      return;
+    if (module_name_address(routine, &title, &offset))
+      while (n < 32 && (unsigned char)title[n] > ' ')
+        n++;
+    klog("modules: %.*s: finalised with worker %u still started; the kernel stops it before "
+         "the code goes", (int)(n != 0 ? n : 8), n != 0 ? title : "a module", handle);
+    if (worker_stop(handle) != NULL) {
+      klog("modules: worker %u is the thread finalising its own module: it cannot be waited "
+           "for, and is left to end as its routine returns", handle);
+      state = spinlock_acquire(&lock);
+      for (worker_t *w = workers; w != NULL; w = w->next)
+        if (w->handle == handle) {
+          unlist(w);
+          w->stopping = true;
+          break;
+        }
+      spinlock_release(&lock, state);
+    }
+  }
+}
+
+unsigned workers_count(void)
+{
+  return __atomic_load_n(&count, __ATOMIC_RELAXED);
+}
+
+/* OS_Worker (&8D): R0 the reason. */
+const os_error_t *swi_worker(swi_t *s)
+{
+  if ((s->frame->spsr & 0xF) == 0)
+    return kernel_error(0x4B8, "WorkerNotModule:OS_Worker is for SMP-safe modules");
+  switch ((uint32_t)s->r[0]) {
+  case 0:                                 /* Start, at programs' level */
+  case 3: {                               /* Start, at the level in R5 */
+    char        name[24];
+    const char *from = (const char *)(uintptr_t)s->r[3];
+    uint32_t    handle = 0;
+    unsigned    n = 0;
+    const os_error_t *e;
+
+    if (from != NULL)
+      for (; n < sizeof name - 1 && (unsigned char)from[n] >= ' '; n++)
+        name[n] = from[n];
+    name[n] = '\0';
+    e = worker_start(s->r[1], s->r[2], name, (int)(int32_t)s->r[4],
+                     (uint32_t)s->r[0] == 3 ? (unsigned)s->r[5] : WORKER_LEVEL, &handle);
+    if (e == NULL)
+      s->r[0] = handle;
+    return e;
+  }
+  case 1:
+    return worker_wake((uint32_t)s->r[1]);
+  case 2:
+    return worker_stop((uint32_t)s->r[1]);
+  default:
+    return kernel_error(0x4B9, "WorkerBadReason:Bad OS_Worker call");
+  }
+}

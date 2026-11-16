@@ -1,0 +1,361 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* planes: what the display shows over the framestore, put into the copy
+ * the viewer is sent.
+ *
+ * On the Pi a window being dragged is not in the framestore: the Wimp
+ * hands it to the VideoCore's scaler as a plane of its own, above the
+ * framestore and below the pointer, and moves it by writing its position
+ * (Desktop.Wimp c.planes; HAL.HAL_BCM2837 c.hvs, HAL_VideoHVS reasons 4
+ * and 5).  The monitor shows it; the framestore never has it.  So the
+ * planes in force are read from the HAL's own record of them
+ * (HAL_VideoHVS reason 6, Kernel h.halapi) and drawn over the copy, bottom
+ * to top, as the display composes them; nothing is put in the
+ * framestore.  The pointer is not one of them: the viewer is sent it
+ * with the Cursor pseudo-encoding (c.screen).
+ *
+ * A plane's pixels are in VideoCore memory laid out as the framestore's,
+ * mapped once with OS_Memory 13 (as the Wimp maps them) and read a word
+ * at a time, since the mapping is Device memory.  They do not change
+ * while the plane is shown (the record's generation says when they do),
+ * so they are read once into a copy of their own and each move is drawn
+ * from that.  A move restores the copy from the framestore where the
+ * plane was and draws it where it is, and both places are compared with
+ * what the viewer has (c.screen). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "vnc.h"
+
+/* Kernel h.halapi: HAL_VideoHVS reason 6 and its block. */
+#define EntryNo_HAL_VideoHVS 131
+#define HVS_PLANES_READ      6L
+typedef struct {
+  uint32_t bus, bytes, pitch, width, height;
+  int32_t  x, y;
+  uint32_t generation;
+  uint32_t format, src_width, src_height, cb, cr, cpitch;
+  uint64_t logical;
+} shown_t;
+
+/* One pixel of a YUV 4:2:0 plane (format 1), BT.601 limited range, as
+ * the HVS's own conversion (SCALER_CSC*_ITR_R_601_5), to the screen's
+ * order: &xRGB if rgb (ModeFlags bit 14), else RISC OS's &xBGR. */
+static uint32_t yuv_rgb(int y, int cb, int cr, bool rgb)
+{
+  int c = y - 16, d = cb - 128, e = cr - 128;
+  int r = (298 * c + 409 * e + 128) >> 8, g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+  int b = (298 * c + 516 * d + 128) >> 8;
+
+  r = r < 0 ? 0 : r > 255 ? 255 : r;
+  g = g < 0 ? 0 : g > 255 ? 255 : g;
+  b = b < 0 ? 0 : b > 255 ? 255 : b;
+  return rgb ? (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b
+             : (uint32_t)b << 16 | (uint32_t)g << 8 | (uint32_t)r;
+}
+typedef struct {
+  uint32_t count, seq;
+  shown_t  plane[PLANES_MOST];
+} planes_t;
+
+/* Mappings made, kept: OS_Memory 13 gives a new address every call. */
+#define MAPS 16u
+static struct {
+  uint32_t                 bus, bytes;
+  const volatile uint32_t *at;
+} maps[MAPS];
+
+/* Each plane's pixels as last read, and where they were last drawn into
+ * cur (on: some of it is there). */
+static struct {
+  bool      have;
+  uint32_t  bus, width, height, generation;
+  uint32_t *px;
+} pic[PLANES_MOST];
+static struct {
+  bool     on;
+  int      x, y;
+  unsigned w, h;
+  uint32_t generation;
+} drawn[PLANES_MOST];
+static unsigned ndrawn;
+static uint32_t seq_seen;
+static bool     seq_known;
+static bool     stale;                   /* cur may have lost a plane: all drawn again */
+
+static bool read_planes(planes_t *p)
+{
+  long ok = 0;
+
+  memset(p, 0, sizeof *p);
+  if (_swix(OS_Hardware, _INR(0, 2) | _INR(8, 9) | _OUT(0), HVS_PLANES_READ,
+            (long)sizeof *p, p, 0L, (long)EntryNo_HAL_VideoHVS, &ok) != NULL || ok != 1) {
+    memset(p, 0, sizeof *p);
+    return false;
+  }
+  if (p->count > PLANES_MOST)
+    p->count = PLANES_MOST;
+  return true;
+}
+
+static const volatile uint32_t *mapped(uint32_t bus, uint32_t bytes)
+{
+  long at = 0;
+
+  for (unsigned i = 0; i < MAPS; i++)
+    if (maps[i].at != NULL && maps[i].bus == bus && maps[i].bytes >= bytes)
+      return maps[i].at;
+  for (unsigned i = 0; i < MAPS; i++)
+    if (maps[i].at == NULL) {
+      /* The bus address's alias bits off, as the Wimp does (c.planes). */
+      if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)(bus & 0x3FFFFFFFu),
+                (long)bytes, &at) != NULL || at == 0)
+        return NULL;
+      maps[i].bus = bus;
+      maps[i].bytes = bytes;
+      maps[i].at = (const volatile uint32_t *)(uintptr_t)at;
+      return maps[i].at;
+    }
+  return NULL;
+}
+
+/* Plane i's pixels, read if they are not the ones held and fetch says
+ * they may be (not inside the bracket: a big window takes a while). */
+static const uint32_t *pixels(unsigned i, const shown_t *q, bool fetch)
+{
+  const volatile uint32_t *from;
+
+  if (pic[i].have && pic[i].bus == q->bus && pic[i].width == q->width &&
+      pic[i].height == q->height && pic[i].generation == q->generation)
+    return pic[i].px;
+  if (!fetch)
+    return NULL;
+  if (q->format == 1) {
+    /* Scaled to the size shown, nearest pixel: what the monitor shows
+     * within a pixel of the HVS's filter. */
+    const volatile uint8_t *yp, *cb, *cr;
+    uint32_t                cbytes = q->cpitch * (q->src_height / 2u);
+    long                    flags = 0;
+    bool                    rgb;
+
+    (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 0L, &flags);
+    rgb = ((unsigned long)flags & (1u << 14)) != 0;
+    if (q->width == 0 || q->height == 0 || q->src_width < 2u || q->src_height < 2u ||
+        (yp = (const volatile uint8_t *)mapped(q->bus, q->pitch * q->src_height)) == NULL ||
+        (cb = (const volatile uint8_t *)mapped(q->cb, cbytes)) == NULL ||
+        (cr = (const volatile uint8_t *)mapped(q->cr, cbytes)) == NULL)
+      return NULL;
+    free(pic[i].px);
+    pic[i].have = false;
+    if ((pic[i].px = malloc((size_t)q->width * q->height * 4u)) == NULL)
+      return NULL;
+    for (uint32_t y = 0; y < q->height; y++) {
+      uint32_t sy = (uint32_t)((uint64_t)y * q->src_height / q->height);
+
+      for (uint32_t x = 0; x < q->width; x++) {
+        uint32_t sx = (uint32_t)((uint64_t)x * q->src_width / q->width);
+
+        pic[i].px[(size_t)y * q->width + x] =
+            yuv_rgb(yp[(size_t)sy * q->pitch + sx], cb[(size_t)(sy / 2u) * q->cpitch + sx / 2u],
+                    cr[(size_t)(sy / 2u) * q->cpitch + sx / 2u], rgb);
+      }
+    }
+    pic[i].have = true;
+    pic[i].bus = q->bus;
+    pic[i].width = q->width;
+    pic[i].height = q->height;
+    pic[i].generation = q->generation;
+    return pic[i].px;
+  }
+  /* A window plane (format 2) is in the shared address space, where the
+   * Wimp's buffers are, and is read there; its words are &xBGR, turned
+   * round for an &xRGB screen.  Anything else is mapped by bus address. */
+  if (q->width == 0 || q->height == 0 || (q->pitch & 3u) != 0 || q->width * 4u > q->pitch ||
+      (uint64_t)q->pitch * (q->height - 1u) + q->width * 4u > q->bytes)
+    return NULL;
+  if (q->format == 2 && q->logical != 0)
+    from = (const volatile uint32_t *)(uintptr_t)q->logical;
+  else if ((from = mapped(q->bus, q->bytes)) == NULL)
+    return NULL;
+  free(pic[i].px);
+  pic[i].have = false;
+  if ((pic[i].px = malloc((size_t)q->width * q->height * 4u)) == NULL)
+    return NULL;
+  for (uint32_t y = 0; y < q->height; y++) {
+    const volatile uint32_t *row = from + (size_t)y * (q->pitch / 4u);
+    uint32_t                *to = pic[i].px + (size_t)y * q->width;
+
+    if (q->format == 2 && vnc_screen.rgb_order)
+      for (uint32_t x = 0; x < q->width; x++) {
+        uint32_t v = row[x];
+
+        to[x] = (v & 0xFF00FF00u) | ((v & 0xFFu) << 16) | ((v >> 16) & 0xFFu);
+      }
+    else
+      for (uint32_t x = 0; x < q->width; x++)
+        to[x] = row[x];
+  }
+  pic[i].have = true;
+  pic[i].bus = q->bus;
+  pic[i].width = q->width;
+  pic[i].height = q->height;
+  pic[i].generation = q->generation;
+  return pic[i].px;
+}
+
+/* Part of plane i, the part inside the box (inclusive, screen pixels from
+ * the top left), drawn into cur. */
+static void draw(unsigned i, int bx0, int by0, int bx1, int by1)
+{
+  screen_t *s = &vnc_screen;
+  int       x0 = drawn[i].x, y0 = drawn[i].y;
+  int       x1 = x0 + (int)drawn[i].w - 1, y1 = y0 + (int)drawn[i].h - 1;
+
+  if (x0 < bx0) x0 = bx0;
+  if (y0 < by0) y0 = by0;
+  if (x1 > bx1) x1 = bx1;
+  if (y1 > by1) y1 = by1;
+  for (int y = y0; y <= y1 && x0 <= x1; y++)
+    memcpy(s->cur + ((size_t)y * s->width + (size_t)x0) * 4u,
+           pic[i].px + (size_t)(y - drawn[i].y) * drawn[i].w + (size_t)(x0 - drawn[i].x),
+           (size_t)(x1 - x0 + 1) * 4u);
+}
+
+static bool box_of(unsigned i, pbox_t *b)
+{
+  const screen_t *s = &vnc_screen;
+  int x0 = drawn[i].x, y0 = drawn[i].y;
+  int x1 = x0 + (int)drawn[i].w - 1, y1 = y0 + (int)drawn[i].h - 1;
+
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > (int)s->width - 1) x1 = (int)s->width - 1;
+  if (y1 > (int)s->height - 1) y1 = (int)s->height - 1;
+  if (x0 > x1 || y0 > y1)
+    return false;
+  b->x0 = (unsigned)x0;
+  b->y0 = (unsigned)y0;
+  b->x1 = (unsigned)x1;
+  b->y1 = (unsigned)y1;
+  return true;
+}
+
+void planes_forget(void)
+{
+  ndrawn = 0;
+  stale = false;
+  seq_known = false;
+}
+
+void planes_free(void)
+{
+  for (unsigned i = 0; i < PLANES_MOST; i++) {
+    free(pic[i].px);
+    pic[i].px = NULL;
+    pic[i].have = false;
+  }
+  planes_forget();
+}
+
+void planes_prepare(void)
+{
+  static planes_t p;   /* 4.6 KB: off the worker's stack (one worker) */
+
+  if (vnc_screen.bytes != 4 || !read_planes(&p))
+    return;
+  for (unsigned i = 0; i < p.count; i++)
+    (void)pixels(i, &p.plane[i], true);
+}
+
+bool planes_news(void)
+{
+  static planes_t p;   /* 4.6 KB: off the worker's stack (one worker) */
+
+  if (vnc_screen.bytes != 4 || !read_planes(&p))
+    return false;
+  return !seq_known || p.seq != seq_seen;
+}
+
+unsigned planes_compose(planes_restore_fn *restore, bool boxed, const pbox_t *box,
+                        pbox_t touched[2 * PLANES_MOST])
+{
+  const screen_t *s = &vnc_screen;
+  static planes_t p;   /* off the worker's stack */
+  unsigned        n = 0, now = 0;
+  bool            same;
+  struct { int x, y; unsigned w, h; uint32_t generation; } want[PLANES_MOST];
+
+  if (s->bytes != 4 || !read_planes(&p))
+    p.count = 0;
+  for (unsigned i = 0; i < p.count; i++) {
+    const shown_t *q = &p.plane[i];
+
+    if (pixels(now, q, false) == NULL) {
+      /* Not read yet (planes_prepare comes next time): this one left as
+       * it is, and the record not taken as seen. */
+      stale = true;
+      return 0;
+    }
+    want[now].x = q->x;
+    want[now].y = q->y;
+    want[now].w = q->width;
+    want[now].h = q->height;
+    want[now].generation = q->generation;
+    now++;
+  }
+  seq_seen = p.seq;
+  seq_known = true;
+  same = !stale && now == ndrawn;
+  stale = false;
+  for (unsigned i = 0; i < now && same; i++)
+    same = drawn[i].x == want[i].x && drawn[i].y == want[i].y && drawn[i].w == want[i].w &&
+           drawn[i].h == want[i].h && drawn[i].generation == want[i].generation;
+  if (same) {
+    /* Only what the framestore's box has just covered drawn again. */
+    if (boxed)
+      for (unsigned i = 0; i < ndrawn; i++)
+        draw(i, (int)box->x0, (int)box->y0, (int)box->x1, (int)box->y1);
+    return 0;
+  }
+  /* Where they were, the framestore again; where they are, the planes. */
+  for (unsigned i = 0; i < ndrawn; i++)
+    if (box_of(i, &touched[n])) {
+      restore(touched[n].x0, touched[n].y0, touched[n].x1, touched[n].y1);
+      n++;
+    }
+  for (unsigned i = 0; i < now; i++) {
+    drawn[i].on = true;
+    drawn[i].x = want[i].x;
+    drawn[i].y = want[i].y;
+    drawn[i].w = want[i].w;
+    drawn[i].h = want[i].h;
+    drawn[i].generation = want[i].generation;
+  }
+  ndrawn = now;
+  for (unsigned i = 0; i < ndrawn; i++)
+    if (box_of(i, &touched[n])) {
+      draw(i, 0, 0, (int)s->width - 1, (int)s->height - 1);
+      n++;
+    }
+  return n;
+}

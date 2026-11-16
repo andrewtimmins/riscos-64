@@ -1,0 +1,748 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* hourglass.c: the busy pointer, a port of 5.30's Hourglass
+ * (Video.Render.Hourglass s.Module), routine for routine:
+ *
+ *   hourglass_start      HourglassStart, and HourglassOn with StartupDelay
+ *   hourglass_off        HourglassOff
+ *   hourglass_smash      HourglassSmash
+ *   hg_tick, hg_work     MyTickRoutine (below)
+ *   setup_pointer        SetupPointer
+ *   fill_hourglass       FillHourglass
+ *   setup_leds           SetupLEDs
+ *   setup_percentage     SetupPercentage and SetupChar
+ *   program_pointer      ProgramPointer
+ *   set_colour           SetColour
+ *   init_pointer_info    InitialisePointerInfo
+ *   restore_pointer      RestorePointer
+ *   read_pointer_colours ReadPointerColours
+ *   hg_palettev          MyPaletteVRoutine
+ *
+ * The shape is drawn in pointer colours 1 (cyan) and 3 (blue), which it
+ * sets with OS_Word 12 while it shows and puts back as they were when it
+ * goes, and it is defined alternately as pointer shapes 3 and 4, a new
+ * one each frame, so that the one being shown is never the one being
+ * redefined.  The shape the pointer was on before is put back too.
+ *
+ * Where it differs, and why.  5.30 does all of MyTickRoutine on TickerV,
+ * in the interrupt, one processor at a time with its SWIs.  Here a
+ * ticker (OS_CallEvery, Kernel c.ticker) runs on a timer thread and must
+ * never wait, and everything that touches the pointer waits on the
+ * display driver's lock (OS_Word 21, OS_Byte 106, OS_Word 12; 05/11/2026:
+ * "the ticker Hourglass+&388 waited (for a sleep)").  So:
+ *
+ *   - the ticker only counts HourglassTimer down, under the module's spin
+ *     lock, and when it runs out wakes the module's worker (OS_Worker,
+ *     Kernel h.worker), which does the frame;
+ *   - the worker is the only thread that touches the pointer: the shape,
+ *     which shape is selected, the colours, PaletteV, and putting them
+ *     back.  Off and Smash change the count and wake it; it puts the
+ *     pointer back.  So no two threads ever program the pointer at once,
+ *     with no lock held across a SWI;
+ *   - the SWIs, the ticker, PaletteV and the worker share the module's
+ *     state under one spin lock, held only for a few loads and stores with
+ *     interrupts masked, never across a call: the module is SMP-safe.
+ *
+ * The one thing a program could see is that the pointer comes back a
+ * moment after the last Hourglass_Off returns, when the worker next runs,
+ * rather than before; RestorePointer already allows for someone else
+ * having changed the pointer meanwhile ("someone else had changed the
+ * pointer - switch it back"), and PaletteV still catches colours set in
+ * between. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "string.h"
+#include "swis.h"
+
+#include "HourglassHdr.h"
+
+#define PaletteV               0x23L
+#define OsWord_WritePalette    12L
+#define OsWord_DefinePointer   21L
+#define OsByte_Wait            19L
+#define OsByte_SelectPointer   106L
+#define OsByte_LastResetType   253L
+#define Service_Error          0x06
+#define Service_Reset          0x27
+
+#define BIGNUM         0x3FFFFFFF  /* bignum: "a large number to put into PercentageDepth" */
+
+/* The shape and where it goes (s.Module). */
+#define HG_X           4
+#define HG_Y           2
+#define HG_SIZE        16
+#define ACTIVE_X       (HG_X + (HG_SIZE >> 1))
+#define ACTIVE_Y       (HG_Y + (HG_SIZE >> 1))
+#define UPDATE_DELAY   15          /* centiseconds a frame */
+#define STARTUP_DELAY  33
+#define PIXELS_PER_BYTE 4
+#define BYTES_PER_LINE 6
+#define HEIGHT_IN_PIXELS 30
+#define DATA_SIZE      ((BYTES_PER_LINE * HEIGHT_IN_PIXELS + 3) & ~3)
+#define PERC_X         0
+#define PERC_Y         21
+#define CHAR_WIDTH     8
+#define CHAR_HEIGHT    9
+#define DEFAULT_COLOUR1 0x00FFFF00u /* cyan, &00BBGGRR */
+#define DEFAULT_COLOUR3 0x00FF0000u /* blue */
+
+/* HourglassShape: six bytes a line, four pixels a byte (the leftmost in
+ * the low bits), two bits a pixel: 0 transparent, 1 colour 1, 3 colour 3. */
+static const uint8_t shape[20][BYTES_PER_LINE] = {
+  { 0x00, 0x55, 0x55, 0x55, 0x55, 0x00 },
+  { 0x00, 0x55, 0x55, 0x55, 0x55, 0x00 },
+  { 0x00, 0x55, 0x55, 0x55, 0x55, 0x00 },
+  { 0x00, 0xFD, 0xFF, 0xFF, 0x7F, 0x00 },
+  { 0x00, 0x74, 0x55, 0x55, 0x1D, 0x00 },
+  { 0x00, 0xD0, 0x55, 0x55, 0x07, 0x00 },
+  { 0x00, 0x40, 0x57, 0xD5, 0x01, 0x00 },
+  { 0x00, 0x00, 0x5D, 0x75, 0x00, 0x00 },
+  { 0x00, 0x00, 0x74, 0x1D, 0x00, 0x00 },
+  { 0x00, 0x00, 0xD0, 0x07, 0x00, 0x00 },
+  { 0x00, 0x00, 0xD0, 0x07, 0x00, 0x00 },
+  { 0x00, 0x00, 0xF4, 0x1F, 0x00, 0x00 },
+  { 0x00, 0x00, 0xFD, 0x7F, 0x00, 0x00 },
+  { 0x00, 0x40, 0xFF, 0xFF, 0x01, 0x00 },
+  { 0x00, 0xD0, 0xFF, 0xFF, 0x07, 0x00 },
+  { 0x00, 0xF4, 0xFF, 0xFF, 0x1F, 0x00 },
+  { 0x00, 0xFD, 0xFF, 0xFF, 0x7F, 0x00 },
+  { 0x00, 0x55, 0x55, 0x55, 0x55, 0x00 },
+  { 0x00, 0x55, 0x55, 0x55, 0x55, 0x00 },
+  { 0x00, 0x55, 0x55, 0x55, 0x55, 0x00 },
+};
+
+/* ShapeDiffs0 to ShapeDiffs5: value and offset pairs, applied one frame
+ * after another to what the last left, each list ending with a zero word. */
+static const uint8_t diffs0[] = {
+  0x74, 0x19, 0x55, 0x1A, 0x55, 0x1B, 0x1D, 0x1C, 0x55, 0x20, 0x55, 0x21,
+  0x57, 0x26, 0xD5, 0x27, 0x5D, 0x2C, 0x75, 0x2D, 0x74, 0x32, 0x1D, 0x33,
+  0xF4, 0x44, 0x1F, 0x45, 0xFD, 0x4A, 0x7F, 0x4B, 0xFF, 0x50, 0xFF, 0x51,
+  0xFF, 0x56, 0xFF, 0x57, 0xF4, 0x5B, 0xFF, 0x5C, 0xFF, 0x5D, 0x1F, 0x5E,
+  0x00, 0x00, 0x00, 0x00,
+};
+static const uint8_t diffs1[] = {
+  0xF4, 0x19, 0xFF, 0x1A, 0xFF, 0x1B, 0x1F, 0x1C, 0x7F, 0x5C, 0xFD, 0x5D,
+  0x00, 0x00, 0x00, 0x00,
+};
+static const uint8_t diffs2[] = {
+  0xFF, 0x20, 0xFF, 0x21, 0x7F, 0x56, 0xFD, 0x57, 0x5F, 0x5C, 0xF5, 0x5D,
+  0x00, 0x00, 0x00, 0x00,
+};
+static const uint8_t diffs3[] = {
+  0xFF, 0x26, 0xFF, 0x27, 0x7F, 0x50, 0xFD, 0x51, 0x5F, 0x56, 0xF5, 0x57,
+  0x57, 0x5C, 0xD5, 0x5D, 0x00, 0x00, 0x00, 0x00,
+};
+static const uint8_t diffs4[] = {
+  0xFD, 0x2C, 0x7F, 0x2D, 0x7D, 0x4A, 0x7D, 0x4B, 0x5F, 0x50, 0xF5, 0x51,
+  0x57, 0x56, 0xD5, 0x57, 0x55, 0x5C, 0x55, 0x5D, 0x00, 0x00, 0x00, 0x00,
+};
+static const uint8_t diffs5[] = {
+  0xF4, 0x32, 0x1F, 0x33, 0x74, 0x44, 0x1D, 0x45, 0x5D, 0x4A, 0x75, 0x4B,
+  0x57, 0x50, 0xD5, 0x51, 0x55, 0x56, 0x55, 0x57, 0x74, 0x5B, 0x1D, 0x5E,
+  0x00, 0x00, 0x00, 0x00,
+};
+
+static const uint8_t *const diff_table[6] = {
+  diffs0, diffs1, diffs2, diffs3, diffs4, diffs5 };
+
+/* ChDefNumbers and ChDefPercent: eight pixels by nine; ChDefSpace is
+ * five zero words, transparent. */
+static const uint8_t digits[10][18] = {
+  { 0x55,0x55,0xF5,0x5F,0x7D,0x7D,0x7D,0x7D,0x7D,0x7D,0x7D,0x7D,0x7D,0x7D,0xF5,0x5F,0x55,0x55 },
+  { 0x55,0x55,0xD5,0x57,0xF5,0x57,0xD5,0x57,0xD5,0x57,0xD5,0x57,0xD5,0x57,0xFD,0x7F,0x55,0x55 },
+  { 0x55,0x55,0xF5,0x5F,0x7D,0x7D,0x55,0x7D,0x55,0x5F,0xD5,0x57,0xF5,0x55,0xFD,0x7F,0x55,0x55 },
+  { 0x55,0x55,0xF5,0x5F,0x7D,0x7D,0x55,0x7D,0xD5,0x5F,0x55,0x7D,0x7D,0x7D,0xF5,0x5F,0x55,0x55 },
+  { 0x55,0x55,0x55,0x5F,0xD5,0x5F,0xF5,0x5F,0x7D,0x5F,0xFD,0x7F,0x55,0x5F,0x55,0x5F,0x55,0x55 },
+  { 0x55,0x55,0xFD,0x7F,0x7D,0x55,0xFD,0x5F,0x55,0x7D,0x55,0x7D,0x7D,0x7D,0xF5,0x5F,0x55,0x55 },
+  { 0x55,0x55,0xD5,0x5F,0xF5,0x55,0x7D,0x55,0xFD,0x5F,0x7D,0x7D,0x7D,0x7D,0xF5,0x5F,0x55,0x55 },
+  { 0x55,0x55,0xFD,0x7F,0x55,0x7D,0x55,0x5F,0xD5,0x57,0xF5,0x55,0xF5,0x55,0xF5,0x55,0x55,0x55 },
+  { 0x55,0x55,0xF5,0x5F,0x7D,0x7D,0x7D,0x7D,0xF5,0x5F,0x7D,0x7D,0x7D,0x7D,0xF5,0x5F,0x55,0x55 },
+  { 0x55,0x55,0xF5,0x5F,0x7D,0x7D,0x7D,0x7D,0xF5,0x7F,0x55,0x7D,0x55,0x5F,0xF5,0x57,0x55,0x55 },
+};
+static const uint8_t per_cent[18] = {
+  0x55,0x55,0x7D,0x55,0x7D,0x7D,0x55,0x5F,0xD5,0x57,0xF5,0x55,0x7D,0x7D,0x55,0x7D,0x55,0x55 };
+static const uint8_t space[18];
+
+/* The workspace (s.Module, ^ 0, wp).  The first group is shared, under
+ * the lock; the second is the worker's alone. */
+static volatile uint32_t lock_word;
+static uint32_t return_colour1, return_colour3;  /* ReturnColours */
+static uint32_t next_colour1, next_colour3;      /* NextHColours */
+static uint32_t current_colour1, current_colour3; /* CurrentColours */
+static int      hourglass_timer;
+static int      hourglass_depth;
+static int      percentage_depth;
+static uint8_t  new_percentage;
+static uint8_t  new_leds;
+static unsigned generation;            /* one more each time it goes on from off */
+static bool     frame_due;             /* the ticker's timer ran out */
+static unsigned long worker;           /* OS_Worker handle */
+static bool     on_ticker;
+static void    *private_word;
+
+static uint8_t  data[DATA_SIZE];       /* the worker's from here down */
+static uint8_t  old_percentage, old_leds;
+static uint8_t  return_pointer;
+static uint8_t  hourglass_state;
+static uint8_t  pointer_number = 3;    /* Block_PointerNumber: 3 and 4 by turns */
+static bool     pointer_dirty = true;  /* PointerDirty: shape not set up */
+static bool     on_palettev;
+static unsigned set_up_for;            /* the generation InitialisePointerInfo was done for */
+
+/* The module's lock: interrupts masked while it is held, so that the
+ * holder cannot be preempted by the ticker on its own processor. */
+static uint64_t lock(void)
+{
+  uint64_t daif;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  while (__atomic_exchange_n(&lock_word, 1, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&lock_word, __ATOMIC_RELAXED) != 0)
+      ;
+  return daif;
+}
+
+static void unlock(uint64_t daif)
+{
+  __atomic_store_n(&lock_word, 0, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+static void wake(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+static void palettev(bool claim)
+{
+  if (claim == on_palettev)
+    return;
+  if (claim)
+    (void)_swix(OS_Claim, _INR(0, 2), PaletteV, hg_palettev_entry, private_word);
+  else
+    (void)_swix(OS_Release, _INR(0, 2), PaletteV, hg_palettev_entry, private_word);
+  on_palettev = claim;
+}
+
+static void set_colour(long colour, uint32_t bbggrr)
+{
+  uint8_t block[5];
+
+  block[0] = (uint8_t)colour;
+  block[1] = 25;
+  block[2] = (uint8_t)bbggrr;
+  block[3] = (uint8_t)(bbggrr >> 8);
+  block[4] = (uint8_t)(bbggrr >> 16);
+  (void)_swix(OS_Word, _INR(0, 1), OsWord_WritePalette, block);
+}
+
+/* ReadPointerColours and InitialisePointerInfo, by the worker. */
+static void init_pointer_info(void)
+{
+  uint64_t c1 = 0, c3 = 0, daif;
+  bool     got1, got3;
+
+  got1 = _swix(OS_ReadPalette, _INR(0, 1) | _OUT(2), 1L, 25L, &c1) == NULL;
+  got3 = _swix(OS_ReadPalette, _INR(0, 1) | _OUT(2), 3L, 25L, &c3) == NULL;
+  daif = lock();
+  if (got1)
+    current_colour1 = (uint32_t)c1 >> 8;
+  if (got3)
+    current_colour3 = (uint32_t)c3 >> 8;
+  return_colour1 = current_colour1;
+  return_colour3 = current_colour3;
+  unlock(daif);
+  palettev(true);
+  return_pointer = 1;               /* "mustn't read current pointer number here" */
+  pointer_dirty = true;
+  old_leds = 0;
+}
+
+static void restore_pointer(void)
+{
+  uint64_t was = 0, daif;
+  uint32_t r1, r3, c1, c3;
+
+  if (_swix(OS_Byte, _INR(0, 1) | _OUT(1), OsByte_SelectPointer, (long)return_pointer,
+            &was) == NULL && (was & 0xFF) < 3)
+    (void)_swix(OS_Byte, _INR(0, 1), OsByte_SelectPointer, (long)(was & 0xFF));
+  palettev(false);
+  daif = lock();
+  r1 = return_colour1;
+  r3 = return_colour3;
+  c1 = current_colour1;
+  c3 = current_colour3;
+  current_colour1 = r1;
+  current_colour3 = r3;
+  unlock(daif);
+  if (c1 != r1 || c3 != r3)
+    (void)_swix(OS_Byte, _IN(0), OsByte_Wait);
+  if (c1 != r1)
+    set_colour(1, r1);
+  if (c3 != r3)
+    set_colour(3, r3);
+}
+
+static void setup_pointer(void)
+{
+  old_percentage = 0xFF;
+  memset(data, 0, sizeof data);
+  memcpy(data, shape, sizeof shape);
+  hourglass_state = 0;
+  pointer_dirty = false;
+}
+
+static void fill_hourglass(void)
+{
+  const uint8_t *d;
+
+  if (++hourglass_state == 6)
+    hourglass_state = 0;
+  /* Word by word, each two pairs, the second pair first, until a word
+   * that is zero. */
+  for (d = diff_table[hourglass_state];
+       d[0] != 0 || d[1] != 0 || d[2] != 0 || d[3] != 0; d += 4) {
+    data[d[3]] = d[2];
+    data[d[1]] = d[0];
+  }
+}
+
+static void setup_leds(uint8_t leds)
+{
+  uint8_t *at = data + HG_X / PIXELS_PER_BYTE + (HG_Y - 1) * BYTES_PER_LINE;
+  uint8_t  v;
+
+  if (old_leds == leds)
+    return;
+  old_leds = leds;
+  v = (leds & 1) != 0 ? 0xFF : 0x55;
+  memset(at, v, 4);
+  at += (HG_SIZE + 1) * BYTES_PER_LINE;
+  v = (leds & 2) != 0 ? 0xFF : 0x55;
+  memset(at, v, 4);
+}
+
+static void setup_char(uint8_t *at, const uint8_t *def)
+{
+  for (unsigned row = 0; row < CHAR_HEIGHT; row++) {
+    at[0] = def[0];
+    at[1] = def[1];
+    def += 2;
+    at += BYTES_PER_LINE;
+  }
+}
+
+static void setup_percentage(uint8_t percentage)
+{
+  uint8_t *at = data + PERC_X / PIXELS_PER_BYTE + PERC_Y * BYTES_PER_LINE;
+  unsigned p = percentage;
+
+  if (old_percentage == percentage)
+    return;
+  old_percentage = percentage;
+  if (p >= 100) {
+    setup_char(at, space);
+    setup_char(at + CHAR_WIDTH / PIXELS_PER_BYTE, space);
+    setup_char(at + 2 * (CHAR_WIDTH / PIXELS_PER_BYTE), space);
+    return;
+  }
+  setup_char(at, digits[p / 10]);
+  setup_char(at + CHAR_WIDTH / PIXELS_PER_BYTE, digits[p % 10]);
+  setup_char(at + 2 * (CHAR_WIDTH / PIXELS_PER_BYTE), per_cent);
+}
+
+static void program_pointer(void)
+{
+  /* OSWord15Block: reason, shape, width in bytes, height, active point,
+   * and the word pointing at the data (Video.Render.VDU c.modes reads
+   * the word at offset 6, unaligned). */
+  uint8_t  block[10];
+  uint64_t where = (uint64_t)(uintptr_t)data;
+  uint32_t at = (uint32_t)where;
+  uint64_t was = 0, daif;
+  uint32_t n1, n3, c1, c3;
+
+  pointer_number ^= 3 ^ 4;
+  if ((where >> 32) == 0) {
+    block[0] = 0;                       /* OWPointerAndMouse_SetPointerShape */
+    block[1] = pointer_number;
+    block[2] = BYTES_PER_LINE;
+    block[3] = HEIGHT_IN_PIXELS;
+    block[4] = ACTIVE_X;
+    block[5] = ACTIVE_Y;
+    memcpy(block + 6, &at, 4);
+    (void)_swix(OS_Word, _INR(0, 1), OsWord_DefinePointer, block);
+  }
+
+  daif = lock();
+  n1 = next_colour1;
+  n3 = next_colour3;
+  c1 = current_colour1;
+  c3 = current_colour3;
+  unlock(daif);
+  if (c1 != n1 || c3 != n3) {
+    (void)_swix(OS_Byte, _IN(0), OsByte_Wait);
+    palettev(false);
+    if (c1 != n1)
+      set_colour(1, n1);
+    if (c3 != n3)
+      set_colour(3, n3);
+    palettev(true);
+    daif = lock();
+    current_colour1 = n1;
+    current_colour3 = n3;
+    unlock(daif);
+  }
+
+  if (_swix(OS_Byte, _INR(0, 1) | _OUT(1), OsByte_SelectPointer, (long)pointer_number,
+            &was) == NULL && (was & 0xFF) < 3)
+    return_pointer = (uint8_t)(was & 0xFF);
+}
+
+/* MyTickRoutine's counting, every centisecond while the hourglass is on:
+ * "decrement timer; if now zero, reset timer; if wasn't zero before,
+ * store back; exit if not zero now", so a timer of zero never runs out.
+ * The rest of it is the worker's. */
+_kernel_oserror *hg_tick(_kernel_swi_regs *r, void *pw)
+{
+  uint64_t daif;
+  bool     due = false;
+
+  (void)r;
+  (void)pw;
+  daif = lock();
+  if (hourglass_depth > 0 && hourglass_timer != 0 && --hourglass_timer == 0) {
+    hourglass_timer = UPDATE_DELAY;
+    frame_due = due = true;
+  }
+  unlock(daif);
+  if (due)
+    wake();
+  return NULL;
+}
+
+/* The worker, each time it is woken: the pointer put back if the
+ * hourglass has gone (or gone and come again), set up for a new showing,
+ * and the frame, if one is due: MyTickRoutine's SetupPointer,
+ * FillHourglass, SetupPercentage, SetupLEDs and ProgramPointer. */
+_kernel_oserror *hg_work(_kernel_swi_regs *r, void *pw)
+{
+  uint64_t daif;
+  int      depth;
+  unsigned gen;
+  bool     due;
+  uint8_t  percentage, leds;
+
+  (void)r;
+  (void)pw;
+  daif = lock();
+  depth = hourglass_depth;
+  gen = generation;
+  due = frame_due;
+  frame_due = false;
+  percentage = new_percentage;
+  leds = new_leds;
+  unlock(daif);
+
+  /* HourglassOff's "have we set up shape yet? yes - undo it", here for
+   * a showing that has ended, or been replaced by a new one. */
+  if (set_up_for != 0 && (depth == 0 || gen != set_up_for)) {
+    if (!pointer_dirty)
+      restore_pointer();
+    else
+      palettev(false);
+    set_up_for = 0;
+  }
+  if (depth == 0)
+    return NULL;
+  if (set_up_for != gen) {
+    init_pointer_info();                /* HourglassStart's, for this showing */
+    set_up_for = gen;
+  }
+  if (!due)
+    return NULL;
+  if (pointer_dirty)
+    setup_pointer();
+  fill_hourglass();
+  setup_percentage(percentage);
+  setup_leds(leds);
+  program_pointer();
+  return NULL;
+}
+
+/* MyPaletteVRoutine: anyone else setting pointer colour 1 or 3 while the
+ * hourglass is on sets what it goes back to. */
+int hg_palettev(_kernel_swi_regs *r, void *pw)
+{
+  uint64_t reason = r->r[4], daif;
+
+  (void)pw;
+  if (reason == 2) {                    /* set palette entry */
+    uint32_t c = (uint32_t)r->r[2] >> 8;
+
+    if (r->r[1] != 25)
+      return 1;
+    daif = lock();
+    if (r->r[0] == 1)
+      return_colour1 = current_colour1 = c;
+    if (r->r[0] == 3)
+      return_colour3 = current_colour3 = c;
+    unlock(daif);
+    return 1;
+  }
+  if (reason == 8) {                    /* write palette entries */
+    const uint32_t *list = (const uint32_t *)(uintptr_t)r->r[0];
+    const uint32_t *colours = (const uint32_t *)(uintptr_t)r->r[2];
+    uint32_t        n = (uint32_t)r->r[1] & 0x00FFFFFFu;
+
+    if (((uint32_t)r->r[1] >> 24) != 25 || list == NULL)
+      return 1;
+    for (uint32_t i = 0; i < n; i++) {
+      uint32_t c = colours[i] >> 8;
+
+      daif = lock();
+      if (list[i] == 1)
+        return_colour1 = current_colour1 = c;
+      if (list[i] == 3)
+        return_colour3 = current_colour3 = c;
+      unlock(daif);
+    }
+  }
+  return 1;
+}
+
+/* --- the SWIs -------------------------------------------------------------- */
+
+static _kernel_oserror *hourglass_start(int delay)
+{
+  uint64_t daif = lock();
+  bool     first;
+
+  hourglass_depth++;
+  if (hourglass_depth == 1 || (unsigned)delay <= (unsigned)hourglass_timer)
+    hourglass_timer = delay;
+  first = hourglass_depth == 1;
+  if (first) {
+    /* InitialisePointerInfo's part that a later SWI can see: "NextH =
+     * Default" and the lights off, at once, so that an Hourglass_Colours
+     * or Hourglass_LEDs just after this keeps; reading the colours to go
+     * back to and claiming PaletteV are the worker's. */
+    generation = generation + 1 == 0 ? 1 : generation + 1;
+    frame_due = false;
+    next_colour1 = DEFAULT_COLOUR1;
+    next_colour3 = DEFAULT_COLOUR3;
+    new_leds = 0;
+  }
+  unlock(daif);
+  if (!first)
+    return NULL;
+  wake();                               /* InitialisePointerInfo */
+  if (!on_ticker) {
+    _kernel_oserror *e = _swix(OS_CallEvery, _INR(0, 2), 0L, hg_tick_entry, private_word);
+
+    if (e != NULL)
+      return e;
+    on_ticker = true;
+  }
+  return NULL;
+}
+
+/* Under the lock: true if it has gone. */
+static bool off_locked(void)
+{
+  if (hourglass_depth == percentage_depth) {
+    new_percentage = 0xFF;
+    percentage_depth = BIGNUM;
+  }
+  if (hourglass_depth == 0)
+    return false;
+  return --hourglass_depth == 0;
+}
+
+/* The ticker stays on (it only counts while the depth is above zero), so
+ * an Off and a Start from two threads cannot leave it claimed twice or
+ * not at all; it is removed at finalisation. */
+static void hourglass_off(void)
+{
+  uint64_t daif = lock();
+  bool     gone = off_locked();
+
+  unlock(daif);
+  if (gone)
+    wake();                             /* RestorePointer */
+}
+
+static void hourglass_smash(void)
+{
+  uint64_t daif = lock();
+  bool     gone = false;
+
+  if (hourglass_depth != 0) {
+    hourglass_depth = 1;
+    percentage_depth = BIGNUM;
+    gone = off_locked();
+  }
+  unlock(daif);
+  if (gone)
+    wake();
+}
+
+_kernel_oserror *hg_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  uint64_t daif;
+
+  (void)pw;
+  switch (swi_offset) {
+    case 0:                             /* Hourglass_On */
+      return hourglass_start(STARTUP_DELAY);
+    case 1:                             /* Hourglass_Off */
+      hourglass_off();
+      return NULL;
+    case 2:                             /* Hourglass_Smash */
+      hourglass_smash();
+      return NULL;
+    case 3:                             /* Hourglass_Start */
+      return hourglass_start((int)r->r[0]);
+    case 4:                             /* Hourglass_Percentage */
+      daif = lock();
+      if (hourglass_depth < percentage_depth)
+        percentage_depth = hourglass_depth;
+      if (hourglass_depth <= percentage_depth)
+        new_percentage = (uint8_t)r->r[0];
+      if (new_percentage >= 100)
+        percentage_depth = BIGNUM;
+      unlock(daif);
+      return NULL;
+    case 5: {                           /* Hourglass_LEDs */
+      uint8_t was;
+
+      daif = lock();
+      was = new_leds;
+      new_leds = (uint8_t)(r->r[0] ^ (r->r[1] & was));
+      unlock(daif);
+      r->r[0] = was;
+      return NULL;
+    }
+    case 6: {                           /* Hourglass_Colours */
+      uint32_t was1, was3;
+
+      daif = lock();
+      was1 = next_colour1;
+      was3 = next_colour3;
+      if ((uint32_t)r->r[0] != 0xFFFFFFFFu)
+        next_colour1 = (uint32_t)r->r[0];
+      if ((uint32_t)r->r[1] != 0xFFFFFFFFu)
+        next_colour3 = (uint32_t)r->r[1];
+      unlock(daif);
+      r->r[0] = was1;
+      r->r[1] = was3;
+      return NULL;
+    }
+    default:
+      return (_kernel_oserror *)_swix(OS_GenerateError, _IN(0), NULL);
+  }
+}
+
+/* --- the module ------------------------------------------------------------ */
+
+static void initialise_workspace(void)
+{
+  uint64_t daif = lock();
+
+  percentage_depth = BIGNUM;
+  hourglass_depth = 0;
+  unlock(daif);
+}
+
+_kernel_oserror *hg_init(const char *tail, int podule_base, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)tail;
+  (void)podule_base;
+  private_word = pw;
+  initialise_workspace();
+  next_colour1 = DEFAULT_COLOUR1;
+  next_colour3 = DEFAULT_COLOUR3;
+  e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, hg_work_entry, pw, "Hourglass", -1L,
+            &worker);
+  if (e != NULL)
+    worker = 0;
+  return e;
+}
+
+_kernel_oserror *hg_final(int fatal, int podule_base, void *pw)
+{
+  (void)fatal;
+  (void)podule_base;
+  (void)pw;
+  hourglass_smash();
+  if (on_ticker)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), hg_tick_entry, private_word);
+  on_ticker = false;
+  /* The worker stopped (waiting for it if it is running), then the
+   * pointer put back here, as RestorePointer would have; and off
+   * PaletteV, which the original leaves claimed, since a vector into a
+   * module that has gone is not survivable here. */
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  if (set_up_for != 0 && !pointer_dirty)
+    restore_pointer();
+  set_up_for = 0;
+  palettev(false);
+  return NULL;
+}
+
+/* Service_Error: all errors turn off the hourglass.  Service_Reset: a
+ * soft reset starts the workspace again. */
+void hg_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  uint64_t type = 0;
+
+  (void)r;
+  (void)pw;
+  if (service == Service_Error) {
+    hourglass_smash();
+    return;
+  }
+  if (service == Service_Reset &&
+      _swix(OS_Byte, _INR(0, 2) | _OUT(1), OsByte_LastResetType, 0L, 255L, &type) == NULL &&
+      type == 0)
+    initialise_workspace();
+}
+
+/* *HOn and *HOff. */
+_kernel_oserror *hg_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)args;
+  (void)argc;
+  (void)pw;
+  if (cmd_no == 1)
+    return _swix(Hourglass_Smash, 0);
+  e = _swix(Wimp_SetPointerShape, _INR(0, 1), 1L, -1L);
+  if (e == NULL)
+    e = _swix(Hourglass_On, 0);
+  return e;
+}

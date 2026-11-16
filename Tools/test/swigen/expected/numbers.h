@@ -26,5 +26,7 @@
 /* TestModule: chunk &CFF00 */
 #undef TestModule_Enter
 #define TestModule_Enter 0x000CFF00
+#undef TestModule_Reasoned
+#define TestModule_Reasoned 0x000CFF01
 
 #endif

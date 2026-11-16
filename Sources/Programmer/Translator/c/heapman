@@ -1,0 +1,654 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* heapman.c: OS_Heap for 32-bit code, a port of 5.30's heap manager
+ * (Kernel s.HeapMan) run on the caller's own memory (ruled 04/11/2026:
+ * the kernel's heap stays native, and what a translated program needs
+ * that native code does not is the translator's).
+ *
+ * Why a port, not a conversion of the kernel's answers: a 32-bit
+ * program's heap is its memory, and 32-bit code sees 5.30's rules in it
+ * through every reason.  Blocks are multiples of 4 bytes, the header
+ * word included (s.HeapMan:628-629), not the kernel's 16; a free block is
+ * never left smaller than its 8-byte link and size, and a fit within 8
+ * bytes takes the whole free block (minheapfragsize, s.HeapMan:105-120,
+ * 650-658); the first block is at 16, after the descriptor (hpdsize,
+ * s.HeapMan:74, 489); ExtendBlock grows into the free block before as
+ * well as after (s.HeapMan:1340-1460).  The Toolbox grows its dynamic
+ * area by exactly what 5.30 would need (Toolbox c.memory, extend_heap,
+ * "req - (da_size-heapbase) + 4", reading the descriptor's base word
+ * itself), which the kernel's 16-byte blocks never fitted.  A converted
+ * answer cannot make a heap the kernel laid out have 5.30's block sizes,
+ * so the heap is 5.30's throughout: every heap in the 32-bit world is
+ * made and worked on here, the task's (c.heap) and the shared area's
+ * (c.area) included, and nothing native touches one.
+ *
+ * Offsets are from the descriptor, as s.HeapMan keeps them; the free list
+ * is in address order from the descriptor's free word (offset 4), a link
+ * being an offset from its own node, 0 the end.  5.30 runs a heap call
+ * with interrupts off; here it runs holding the 32-bit world's lock
+ * (h.area), which is what serialises 32-bit code.
+ *
+ * Two changes, both for memory that is the program's: the descriptor and
+ * the heap's last byte are validated, as the kernel's heap does, rather
+ * than the whole range (s.HeapMan:414-442 asks OS_ValidateAddress for
+ * all of it, which here would page in a whole heap at every call); and a
+ * used block whose size word is 0 is "not a heap block" rather than a
+ * scan that never ends (FindHeapBlock, s.HeapMan:1680-1690).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "riscos.h"
+#include "string.h"
+#include "swis.h"
+
+#include "area.h"
+#include "translator.h"
+
+#define HPDMAGIC   0u
+#define HPDFREE    4u
+#define HPDBASE    8u
+#define HPDEND     12u
+#define HPDSIZE    16u                    /* s.HeapMan:74 */
+#define FREBLKSIZE 8u                     /* frelink, fresize: s.HeapMan:102-105 */
+#define MINHEAPFRAGSIZE 8u                /* s.HeapMan:120 */
+#define MAGIC      0x70616548u            /* "Heap", magic_heap_descriptor */
+
+/* The kernel's errors (hdr.NewErrors; Kernel Resources.UK.Messages:59-67),
+ * looked up as s.HeapMan's TranslateError does. */
+static messages_t kernel_messages = MESSAGES_INIT("Resources:$.Resources.Kernel.Messages");
+
+static uint32_t fail(translator_t *t, uint32_t number, const char *token_default)
+{
+  char text[252];
+
+  return bridge_error(t, number, messages_text(&kernel_messages, token_default, text, sizeof text,
+                                               NULL));
+}
+
+#define BAD_REASON(t) fail(t, 0x180, "HeapBadReason:Bad reason code")
+#define FAIL_INIT(t)  fail(t, 0x181, "HeapFailInit:Can't initialise heap")
+#define BAD_DESC(t)   fail(t, 0x182, "BadDesc:Bad heap descriptor")
+#define BAD_LINK(t)   fail(t, 0x183, "BadLink:Heap overwritten")
+#define FAIL_ALLOC(t) fail(t, 0x184, "HeapFailAlloc:Not enough memory (in heap)")
+#define NOT_BLOCK(t)  fail(t, 0x185, "NotABlock:Not a heap block")
+#define BAD_EXTEND(t) fail(t, 0x186, "BadExtend:Not enough memory (to extend heap)")
+#define EXCESSIVE(t)  fail(t, 0x187, "ExcessiveShrink:Can't shrink heap any further")
+
+/* A word of the 32-bit world, by its address. */
+static inline uint32_t rd(uint32_t a)
+{
+  uint32_t v;
+  memcpy(&v, ptr32(a), 4);
+  return v;
+}
+
+static inline void wr(uint32_t a, uint32_t v)
+{
+  memcpy(ptr32(a), &v, 4);
+}
+
+/* OS_ValidateAddress on [start, end): true if there is memory there. */
+static bool there(uint32_t start, uint32_t end)
+{
+  long r[10];
+
+  riscos_clear_regs(r);
+  r[0] = (long)start;
+  r[1] = (long)end;
+  return (riscos_swi(XOS_Bit | OS_ValidateAddress, r) & (RISCOS_FLAG_V | RISCOS_FLAG_C)) == 0;
+}
+
+/* ValidateHpdSubr (s.HeapMan:414-442). */
+static bool valid(uint32_t hpd)
+{
+  uint32_t end;
+
+  if (!there(hpd, hpd + HPDSIZE + FREBLKSIZE) || (hpd & 3) != 0 || rd(hpd + HPDMAGIC) != MAGIC)
+    return false;
+  end = rd(hpd + HPDEND);
+  return end != 0 && there(hpd + end - 1, hpd + end);
+}
+
+/* ---- InitHeap, DescribeHeap (s.HeapMan:455-576) ------------------------- */
+
+static uint32_t init_heap(translator_t *t, uint32_t r[10])
+{
+  uint32_t hpd = r[1], size = r[3];
+
+  if ((int32_t)size < (int32_t)(HPDSIZE + FREBLKSIZE) || !there(hpd, hpd + HPDSIZE + FREBLKSIZE) ||
+      !there(hpd + size - 1, hpd + size))
+    return FAIL_INIT(t);
+  wr(hpd + HPDMAGIC, MAGIC);
+  wr(hpd + HPDFREE, 0);
+  wr(hpd + HPDBASE, HPDSIZE);
+  wr(hpd + HPDEND, size);
+  return 0;
+}
+
+static uint32_t describe_heap(translator_t *t, uint32_t r[10])
+{
+  uint32_t hpd = r[1], base, tp, bp;
+
+  if (!valid(hpd))
+    return BAD_DESC(t);
+  base = rd(hpd + HPDBASE);
+  r[2] = rd(hpd + HPDEND) - base;         /* the unused area at base to end */
+  r[3] = r[2];
+  tp = HPDFREE;
+  for (bp = rd(hpd + HPDFREE);; bp = rd(hpd + tp)) {
+    if ((int32_t)bp < 0)
+      return BAD_LINK(t);
+    if (bp == 0)
+      break;
+    tp += bp;
+    if (tp >= base)
+      return BAD_LINK(t);                 /* points outside allocated memory */
+    bp = rd(hpd + tp + 4);
+    if (bp > r[2])
+      r[2] = bp;
+    r[3] += bp;
+  }
+  if ((int32_t)r[2] > 0)
+    r[2] -= 4;                            /* max block claimable */
+  return 0;
+}
+
+/* ---- GetArea (s.HeapMan:578-722) ----------------------------------------- */
+
+/* The block of need bytes (header included) at the top of the heap, or
+ * from the free list; its offset, or 0 if it does not fit. */
+static uint32_t get_area(uint32_t hpd, uint32_t need)
+{
+  uint32_t addr = HPDFREE, tp, rest, base;
+
+  for (;;) {
+    tp = rd(hpd + addr);
+    if (tp == 0)
+      break;
+    addr += tp;
+    if (rd(hpd + addr + 4) < need)
+      continue;
+    rest = rd(hpd + addr + 4) - need;
+    /* No tiny free block left behind: a fit within minheapfragsize
+     * takes the whole block. */
+    if (rest != 0 && rest < MINHEAPFRAGSIZE + 1) {
+      need += rest;
+      rest = 0;
+    }
+    if ((int32_t)rest >= (int32_t)FREBLKSIZE) {
+      wr(hpd + addr + 4, rest);           /* the end of the free block is given */
+      addr += rest;
+    } else {
+      uint32_t link = rd(hpd + addr);     /* an exact fit: unlinked */
+      need += rest;
+      if (link != 0)
+        link += tp;
+      wr(hpd + addr - tp, link);
+    }
+    wr(hpd + addr, need);
+    return addr;
+  }
+  base = rd(hpd + HPDBASE);
+  if ((uint64_t)base + need > rd(hpd + HPDEND))
+    return 0;
+  wr(hpd + HPDBASE, base + need);
+  wr(hpd + base, need);
+  return base;
+}
+
+static uint32_t get_block(translator_t *t, uint32_t r[10])
+{
+  uint32_t hpd = r[1], o;
+
+  if (!valid(hpd)) {
+    r[2] = 0;
+    return BAD_DESC(t);
+  }
+  if ((int32_t)r[3] <= 0 || (o = get_area(hpd, (r[3] + 3 + 4) & ~3u)) == 0) {
+    r[2] = 0;
+    return FAIL_ALLOC(t);
+  }
+  r[2] = hpd + o + 4;
+  return 0;
+}
+
+/* ---- GetAreaAligned (s.HeapMan:776-1057), in addresses ------------------- */
+
+static uint32_t get_aligned(translator_t *t, uint32_t r[10])
+{
+  uint32_t hpd = r[1], size, bp, alignrel, bd, addr, tp, fend, work, lr;
+
+  if (!valid(hpd)) {
+    r[2] = 0;
+    return BAD_DESC(t);
+  }
+  if ((int32_t)r[3] <= 0)
+    goto failed;
+  size = (r[3] + 3) & ~3u;                /* excluding the header */
+  bp = r[2] - 1;
+  if ((bp & r[2]) != 0)
+    goto failed;                          /* must be a power of 2 */
+  if ((int32_t)bp < 3)
+    bp = 3;                               /* the minimum alignment is 4 */
+  alignrel = r[0] == 7 ? 0 : r[5] - hpd;
+  if ((alignrel & 3) != 0)
+    goto failed;
+  bd = r[4] - 1;
+  if ((bd & r[4]) != 0)
+    goto failed;
+  addr = hpd + HPDFREE;
+  if (bd != 0xFFFFFFFFu && (bd < bp || r[4] < size))
+    goto failed;                          /* a boundary is at least the alignment and the size */
+
+  for (;;) {
+    tp = rd(addr);
+    if (tp == 0)
+      break;
+    addr += tp;
+    fend = rd(addr + 4) + addr;           /* the end of the free block */
+    work = addr + 4 + bp + alignrel;
+    addr += alignrel;
+    for (;;) {
+      work &= ~bp;                        /* the user block, in alignment space */
+      lr = work - addr;
+      if (lr != 4 && (int32_t)lr < (int32_t)(FREBLKSIZE + 4)) {
+        work += bp << 1;                  /* no room for a free block before it */
+        continue;
+      }
+      work -= alignrel;
+      addr -= alignrel;
+      if (fend < work + size)
+        break;                            /* not big enough */
+      if (bd != 0xFFFFFFFFu && (((work + alignrel) & bd) + size - 1) > bd) {
+        work = ((work + alignrel) + bd) & ~bd;      /* crosses a boundary */
+        addr += alignrel;
+        continue;
+      }
+      {
+        uint32_t need = size + 4, gap;
+
+        work -= 4;                        /* the block's start */
+        gap = fend - (work + need);
+        if ((int32_t)gap < (int32_t)FREBLKSIZE) {
+          need += gap;                    /* no room for a free block after it */
+        } else {
+          uint32_t after = fend - gap, link = rd(addr);
+          wr(after + 4, gap);
+          if (link != 0)
+            link = link + addr - after;
+          wr(after, link);
+          wr(addr, after - addr);
+        }
+        if (work != addr) {
+          wr(addr + 4, work - addr);      /* the free block shrinks to what is before */
+        } else {
+          uint32_t link = rd(addr);       /* nothing before: the free block goes */
+          if (link != 0)
+            link += tp;
+          wr(addr - tp, link);
+        }
+        wr(work, need);
+        r[2] = work + 4;
+        return 0;
+      }
+    }
+  }
+
+  /* From the top of the heap: addr is the last free block, or the head. */
+  work = rd(hpd + HPDBASE) + hpd + alignrel;
+  tp = work + 4 + bp;
+  for (;;) {
+    uint32_t gap;
+
+    tp &= ~bp;
+    gap = tp - work;
+    if (gap != 4 && (int32_t)gap < (int32_t)(FREBLKSIZE + 4)) {
+      tp += bp << 1;
+      continue;
+    }
+    if (bd != 0xFFFFFFFFu && ((tp & bd) + size - 1) > bd) {
+      tp = (tp + bd) & ~bd;
+      continue;
+    }
+    break;
+  }
+  tp -= alignrel;
+  work -= alignrel;
+  {
+    uint32_t top = tp + size - hpd;
+    if ((uint64_t)tp + size - hpd > 0x7FFFFFFFu || (int32_t)top > (int32_t)rd(hpd + HPDEND))
+      goto failed;
+    tp -= 4;
+    wr(tp, size + 4);
+    wr(hpd + HPDBASE, top);
+  }
+  if (tp != work) {
+    wr(work + 4, tp - work);              /* the gap before it is the last free block */
+    wr(work, 0);
+    wr(addr, work - addr);
+  }
+  r[2] = tp + 4;
+  return 0;
+
+failed:
+  r[2] = 0;
+  return FAIL_ALLOC(t);
+}
+
+/* ---- FindHeapBlock, FreeChunkWithConcatenation (s.HeapMan:1600-1868) ---- */
+
+/* The used block whose data is at block: its offset, with tp the free
+ * node before it (HPDFREE if none) and work the one before that; 0 and
+ * the error if it is not one. */
+static uint32_t find_heap_block(translator_t *t, uint32_t hpd, uint32_t block, uint32_t *tp_out,
+                                uint32_t *work_out, uint32_t *error)
+{
+  uint32_t a, tp = HPDFREE, work = HPDFREE, next, bp;
+
+  if (!valid(hpd)) {
+    *error = BAD_DESC(t);
+    return 0;
+  }
+  a = block - hpd - 4;
+  for (;;) {
+    uint32_t link = rd(hpd + tp);
+    if (link == 0) {
+      next = rd(hpd + HPDBASE);
+      break;
+    }
+    next = link + tp;
+    if (next > a)
+      break;
+    work = tp;
+    tp = next;
+  }
+  bp = tp == HPDFREE ? HPDSIZE : tp + rd(hpd + tp + 4);
+  while ((int32_t)bp < (int32_t)next) {
+    uint32_t size;
+    if (bp == a) {
+      *tp_out = tp;
+      *work_out = work;
+      *error = 0;
+      return a;
+    }
+    if ((size = rd(hpd + bp)) == 0)
+      break;
+    bp += size;
+  }
+  *error = NOT_BLOCK(t);
+  return 0;
+}
+
+static void free_chunk(uint32_t hpd, uint32_t o, uint32_t tp, uint32_t work)
+{
+  uint32_t size = rd(hpd + o), next = rd(hpd + tp) + tp;
+
+  if (next == o + size) {
+    /* Joined to the free block after it, which leaves the list. */
+    uint32_t link = rd(hpd + next);
+    wr(hpd + o, rd(hpd + next + 4) + size);
+    if (link != 0)
+      link = next + link - tp;
+    wr(hpd + tp, link);
+  }
+  if (tp != HPDFREE && rd(hpd + tp + 4) + tp == o) {
+    /* Joined to the one before it; if that now reaches base, base comes
+     * down, and it was the last free block. */
+    size = rd(hpd + o) + rd(hpd + tp + 4);
+    wr(hpd + tp + 4, size);
+    if (rd(hpd + HPDBASE) == size + tp) {
+      wr(hpd + HPDBASE, rd(hpd + HPDBASE) - size);
+      wr(hpd + work, 0);
+    }
+    return;
+  }
+  size = rd(hpd + o);
+  if (rd(hpd + HPDBASE) == size + o) {
+    wr(hpd + HPDBASE, rd(hpd + HPDBASE) - size);
+    return;
+  }
+  {
+    uint32_t link = rd(hpd + tp);
+    wr(hpd + o + 4, size);
+    if (link != 0)
+      link = link - o + tp;
+    wr(hpd + o, link);
+    wr(hpd + tp, o - tp);
+  }
+}
+
+static uint32_t free_block(translator_t *t, uint32_t r[10])
+{
+  uint32_t tp, work, error, o = find_heap_block(t, r[1], r[2], &tp, &work, &error);
+
+  if (o != 0)
+    free_chunk(r[1], o, tp, work);
+  return error;
+}
+
+/* ---- ExtendBlock (s.HeapMan:1112-1478) ----------------------------------- */
+
+/* The block at o moves down into the free block tp, left bytes of which
+ * stay free, growing by change (hack_preceder, copy_backwards and
+ * CopyBackwardsInSafeZone). */
+static uint32_t into_preceding(uint32_t hpd, uint32_t o, uint32_t tp, uint32_t work,
+                               uint32_t left, uint32_t change)
+{
+  uint32_t old_size = rd(hpd + o), nb;
+
+  if ((int32_t)left >= (int32_t)FREBLKSIZE) {
+    wr(hpd + tp + 4, left);
+  } else {
+    uint32_t link = rd(hpd + tp);         /* the free block goes */
+    change += left;
+    left = 0;
+    if (link != 0)
+      link = link + tp - work;
+    wr(hpd + work, link);
+  }
+  nb = left + tp;
+  wr(hpd + nb, old_size + change);
+  /* Copied upwards, word by word, as the destination is below. */
+  for (uint32_t k = 4; k < old_size; k += 4)
+    wr(hpd + nb + k, rd(hpd + o + k));
+  return hpd + nb + 4;
+}
+
+static uint32_t extend_block(translator_t *t, uint32_t r[10])
+{
+  uint32_t hpd = r[1], tp, work, error, o, change, size, end, bp, avail;
+  bool     at_base;
+
+  if ((o = find_heap_block(t, hpd, r[2], &tp, &work, &error)) == 0)
+    return error;
+  change = (r[3] + 3) & ~3u;
+  if (change == 0)
+    return 0;
+
+  if ((int32_t)change < 0) {
+    uint32_t by = -change;
+    size = rd(hpd + o) - by;              /* what is left of the block */
+    if ((int32_t)size <= 4) {
+      r[2] = 0xFFFFFFFFu;                 /* freed: the pointer made really naff */
+      free_chunk(hpd, o, tp, work);
+      return 0;
+    }
+    /* Four bytes go only if a free block, or base, follows. */
+    if ((int32_t)by <= 4) {
+      uint32_t next = rd(hpd + tp);
+      int32_t  gap;
+      next = next != 0 ? next + tp : rd(hpd + HPDBASE);
+      gap = (int32_t)(next - o - by);
+      if (gap > (int32_t)size)
+        return 0;                         /* a used block follows: not shrunk */
+      if (gap < (int32_t)size)
+        return BAD_LINK(t);               /* the next free block is before this one */
+    }
+    wr(hpd + o, size);
+    wr(hpd + o + size, by);
+    free_chunk(hpd, o + size, tp, work);
+    return 0;
+  }
+
+  /* MakeBlockBigger: into what follows, a free block or the top. */
+  end = rd(hpd + o) + o;
+  bp = rd(hpd + tp);
+  bp = bp != 0 ? bp + tp : rd(hpd + HPDBASE);
+  if (end == bp) {
+    at_base = bp == rd(hpd + HPDBASE);
+    avail = at_base ? (rd(hpd + HPDEND) - bp) & ~3u : rd(hpd + bp + 4);
+    if ((int32_t)avail >= (int32_t)change) {
+      size = rd(hpd + o) + change;
+      wr(hpd + o, size);
+      if (at_base) {
+        wr(hpd + HPDBASE, size + o);
+        return 0;
+      }
+      avail -= change;
+      if ((int32_t)avail > 4) {
+        /* SplitFreeBlockForExtend */
+        uint32_t link = rd(hpd + tp) + change, nf = link + tp, next = rd(hpd + bp);
+        wr(hpd + tp, link);
+        wr(hpd + nf + 4, avail);
+        if (next != 0)
+          next -= change;
+        wr(hpd + nf, next);
+        return 0;
+      }
+      if (avail == 4)
+        wr(hpd + o, size + 4);            /* no room for a free block: 4 more */
+      {
+        uint32_t link = rd(hpd + bp);
+        if (link != 0)
+          link = link + bp - tp;
+        wr(hpd + tp, link);
+      }
+      return 0;
+    }
+    /* try_add_preceding_block: what follows and the free block before. */
+    if (tp != HPDFREE && rd(hpd + tp + 4) + tp == o) {
+      uint32_t still = change - avail;
+      int32_t  left = (int32_t)(rd(hpd + tp + 4) - still);
+      if (left >= 0) {
+        if (at_base) {
+          wr(hpd + HPDBASE, ((rd(hpd + HPDEND) - bp) & ~3u) + bp);
+        } else {
+          uint32_t link = rd(hpd + bp);
+          if (link != 0)
+            link = link + bp - tp;
+          wr(hpd + tp, link);
+        }
+        r[2] = into_preceding(hpd, o, tp, work, (uint32_t)left, change);
+        return 0;
+      }
+    }
+  } else if (tp != HPDFREE && rd(hpd + tp + 4) + tp == o) {
+    /* try_preceding_block: into the free block before. */
+    int32_t left = (int32_t)(rd(hpd + tp + 4) - change);
+    if (left >= 0) {
+      r[2] = into_preceding(hpd, o, tp, work, (uint32_t)left, change);
+      return 0;
+    }
+  }
+
+  /* ReallocateInSafeZone: a new block, the data copied, the old freed. */
+  {
+    uint32_t old_size = rd(hpd + o), n, old = r[2];
+    if ((n = get_area(hpd, (change + old_size - 4 + 3 + 4) & ~3u)) == 0)
+      return FAIL_ALLOC(t);
+    memmove(ptr32(hpd + n + 4), ptr32(old), old_size - 4);
+    if ((o = find_heap_block(t, hpd, old, &tp, &work, &error)) == 0)
+      return error;
+    free_chunk(hpd, o, tp, work);
+    r[2] = hpd + n + 4;
+    return 0;
+  }
+}
+
+/* ---- ExtendHeap, ReadBlockSize (s.HeapMan:1480-1580) --------------------- */
+
+static uint32_t extend_heap(translator_t *t, uint32_t r[10])
+{
+  uint32_t hpd = r[1], end, base;
+
+  if (!valid(hpd)) {
+    r[3] = 0;
+    return BAD_DESC(t);
+  }
+  if ((int32_t)r[3] < 0)
+    r[3] += 3;                            /* rounded towards 0 */
+  r[3] &= ~3u;
+  end = rd(hpd + HPDEND) + r[3];
+  base = rd(hpd + HPDBASE);
+  if ((int32_t)base > (int32_t)end) {
+    r[3] = rd(hpd + HPDEND) - base;       /* what it could change by */
+    wr(hpd + HPDEND, base);
+    return EXCESSIVE(t);
+  }
+  if (end == 0 || !there(hpd + end - 1, hpd + end)) {
+    r[3] = 0;
+    return BAD_EXTEND(t);
+  }
+  wr(hpd + HPDEND, end);
+  return 0;
+}
+
+static uint32_t read_block_size(translator_t *t, uint32_t r[10])
+{
+  uint32_t tp, work, error, o = find_heap_block(t, r[1], r[2], &tp, &work, &error);
+
+  if (o != 0)
+    r[3] = rd(r[1] + o);
+  return error;
+}
+
+/* ---- OS_Heap ------------------------------------------------------------- */
+
+uint32_t heapman_own(translator_t *t, uint32_t r[10])
+{
+  uint32_t error;
+
+  switch (r[0]) {
+  case 0:  error = init_heap(t, r);       break;
+  case 1:  error = describe_heap(t, r);   break;
+  case 2:  error = get_block(t, r);       break;
+  case 3:  error = free_block(t, r);      break;
+  case 4:  error = extend_block(t, r);    break;
+  case 5:  error = extend_heap(t, r);     break;
+  case 6:  error = read_block_size(t, r); break;
+  case 7:
+  case 8:  error = get_aligned(t, r);     break;
+  default: error = BAD_REASON(t);         break;
+  }
+  return error;
+}
+
+uint32_t heapman(translator_t *t, uint32_t r[10])
+{
+  uint32_t error;
+
+  area_lock(t);
+  error = heapman_own(t, r);
+  area_unlock(t);
+  return error;
+}

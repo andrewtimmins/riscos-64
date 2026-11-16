@@ -1,0 +1,460 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The interfaces: net.c.if, net.c.if_module and net.c.if_loop of the
+ * original.  Each DCI 4 driver's unit becomes an interface named by the
+ * driver (dib_name and dib_unit: "ej0"), for which this claims IP
+ * (&0800) and ARP (&0806) frames with the driver's Filter SWI
+ * (if_module's protocol_claim); the loopback is lo0, 127.0.0.1.
+ *
+ * Received frames come to inet_rx, the DCI receive handler, which may be
+ * called from an interrupt on any CPU and so may not take the stack's
+ * lock: it copies the frame onto a ring, asks for the stack's worker
+ * (inet_softnet, the original's schednetisr and setsoftnet, which ran
+ * ipintr from a transient callback as soon as the receive handler had
+ * returned) and returns.  if_poll, under the lock, in that worker or the
+ * ticker, takes them off and hands them to ip_input or arp_input
+ * (ether_input).  If the ring is full or another CPU is filling it at
+ * that moment, the frame is dropped and counted, as a full receive queue
+ * dropped them (IF_DROP).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "inet.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#define ETHERTYPE_IP  0x0800u
+#define ETHERTYPE_ARP 0x0806u
+
+ifnet_t  ifnets[IFNETS];
+ifnet_t *loif;
+static void *private_word;
+
+static void if_start_all(void);
+
+/* --- the receive ring ----------------------------------------------------- */
+
+#define RX_SLOTS 64u
+
+typedef struct {
+  volatile int full;
+  ifnet_t     *ifp;
+  unsigned     type;
+  unsigned     len;
+  uint8_t      data[1536];
+} rx_slot_t;
+
+static rx_slot_t   *ring;
+static unsigned     rx_head, rx_tail;
+static volatile int rx_held;
+static unsigned     rx_dropped;
+
+/* The loopback's queue (if_loop's looutput puts the packet on ipintrq). */
+static pkt_t *loq, *loq_tail;
+
+static ifnet_t *if_for_dib(const dib_t *dib)
+{
+  for (unsigned i = 0; i < IFNETS; i++)
+    if (ifnets[i].used && !ifnets[i].gone && ifnets[i].dib != NULL &&
+        ifnets[i].dib->dib_swibase == dib->dib_swibase &&
+        ifnets[i].dib->dib_unit == dib->dib_unit)
+      return &ifnets[i];
+  return NULL;
+}
+
+/* The DCI receive handler (if_module's rxf_handler): the chain is the
+ * receive header, then the frame after its Ethernet header. */
+void inet_rx(dib_t *dib, dci_buf_t *chain, void *pw)
+{
+  const RxHdr *rx;
+  rx_slot_t   *s;
+  ifnet_t     *ifp = NULL;
+  unsigned     len = 0;
+
+  (void)pw;
+  if (ring == NULL || chain == NULL || chain->length < sizeof(RxHdr))
+    return;
+  rx = chain->data;
+  for (unsigned i = 0; i < IFNETS; i++)
+    if (ifnets[i].used && ifnets[i].dib == dib)
+      ifp = &ifnets[i];
+  if (ifp == NULL || (ifp->flags & IFF_UP) == 0)
+    return;
+  if (__atomic_exchange_n(&rx_held, 1, __ATOMIC_ACQUIRE) != 0) {
+    rx_dropped++;
+    return;
+  }
+  s = &ring[rx_head % RX_SLOTS];
+  if (__atomic_load_n(&s->full, __ATOMIC_ACQUIRE)) {
+    rx_dropped++;
+    __atomic_store_n(&rx_held, 0, __ATOMIC_RELEASE);
+    return;
+  }
+  for (const dci_buf_t *b = chain->next; b != NULL; b = b->next) {
+    size_t n = b->length;
+    if (len + n > sizeof s->data)
+      n = sizeof s->data - len;
+    memcpy(s->data + len, b->data, n);
+    len += (unsigned)n;
+  }
+  s->ifp = ifp;
+  s->type = rx->rx_frame_type;
+  s->len = len;
+  __atomic_store_n(&s->full, 1, __ATOMIC_RELEASE);
+  rx_head++;
+  __atomic_store_n(&rx_held, 0, __ATOMIC_RELEASE);
+  inet_softnet();
+}
+
+/* ether_input, for each frame on the ring, and the loopback's queue. */
+void if_poll(void)
+{
+  if_start_all();
+  for (unsigned n = 0; n < RX_SLOTS && ring != NULL; n++) {
+    rx_slot_t *s = &ring[rx_tail % RX_SLOTS];
+    pkt_t     *p;
+    if (!__atomic_load_n(&s->full, __ATOMIC_ACQUIRE))
+      break;
+    p = pkt_get();
+    if (p != NULL) {
+      memcpy(p->data, s->data, s->len);
+      p->len = s->len;
+    }
+    {
+      ifnet_t *ifp = s->ifp;
+      unsigned type = s->type;
+      __atomic_store_n(&s->full, 0, __ATOMIC_RELEASE);
+      rx_tail++;
+      if (p == NULL) {
+        ifp->ierrors++;
+        continue;
+      }
+      ifp->ipackets++;
+      ifp->ibytes += (unsigned)p->len;
+      inet_changed();
+      if (type == ETHERTYPE_IP)
+        ip_input(ifp, p);
+      else if (type == ETHERTYPE_ARP)
+        arp_input(ifp, p);
+      else
+        pkt_free(p);
+    }
+  }
+  while (loq != NULL) {
+    pkt_t *p = loq;
+    loq = p->next;
+    if (loq == NULL)
+      loq_tail = NULL;
+    p->next = NULL;
+    loif->ipackets++;
+    loif->ibytes += (unsigned)p->len;
+    inet_changed();
+    ip_input(loif, p);
+  }
+}
+
+/* looutput */
+void if_loop_output(pkt_t *p)
+{
+  loif->opackets++;
+  loif->obytes += (unsigned)p->len;
+  p->next = NULL;
+  if (loq_tail != NULL)
+    loq_tail->next = p;
+  else
+    loq = p;
+  loq_tail = p;
+  inet_softnet();                         /* schednetisr(NETISR_IP) */
+}
+
+/* if_snd: frames the driver had no room for (its Transmit said ENOBUFS:
+ * every transmit buffer busy).  They wait here, in order, and if_start
+ * sends them as the driver makes room, as the original's IF_ENQUEUE and
+ * if_start do; ifqmaxlen (50) of them, then IF_DROP. */
+#define IFQ_MAXLEN 50u
+#define EIO_IF     5                    /* EIO: the driver refused the frame */
+
+typedef struct {
+  pkt_t   *head, *tail;
+  unsigned len;
+} ifqueue_t;
+
+static ifqueue_t if_snd[IFNETS];
+
+static int transmit(ifnet_t *ifp, pkt_t *p)
+{
+  dci_buf_t        b = { NULL, p->data, p->len };
+  _kernel_oserror *e;
+
+  e = _swix(ifp->dib->dib_swibase + DCI4Transmit, _INR(0, 4), (long)TX_PROTOSDATA,
+            (long)ifp->dib->dib_unit, (long)p->type, &b, p->dest);
+  if (e == NULL) {
+    ifp->opackets++;
+    ifp->obytes += (unsigned)p->len + 14u;
+    return 0;
+  }
+  return (e->errnum & 0xFF) == ENOBUFS ? ENOBUFS : EIO_IF;
+}
+
+static void ifq_flush(ifqueue_t *q)
+{
+  pkt_free_list(q->head);
+  q->head = q->tail = NULL;
+  q->len = 0;
+}
+
+/* if_start: send what is waiting, until the driver is full again. */
+static void if_start(ifnet_t *ifp)
+{
+  ifqueue_t *q = &if_snd[ifp - ifnets];
+
+  if (ifp->dib == NULL || ifp->gone || (ifp->flags & IFF_UP) == 0) {
+    ifp->oerrors += q->len;
+    ifq_flush(q);
+    return;
+  }
+  while (q->head != NULL) {
+    pkt_t *p = q->head;
+    int    e = transmit(ifp, p);
+    if (e == ENOBUFS)
+      return;
+    if (e != 0)
+      ifp->oerrors++;
+    q->head = p->next;
+    if (q->head == NULL)
+      q->tail = NULL;
+    q->len--;
+    p->next = NULL;
+    pkt_free(p);
+  }
+}
+
+static void if_start_all(void)
+{
+  for (unsigned i = 0; i < IFNETS; i++)
+    if (if_snd[i].head != NULL)
+      if_start(&ifnets[i]);
+}
+
+/* The driver's Transmit SWI (if_module's protocol transmit): the packet
+ * is the frame after its header; the driver copies it (TX_PROTOSDATA).
+ * When it has no room the frame joins if_snd. */
+int if_output_frame(ifnet_t *ifp, unsigned type, const uint8_t dest[6], pkt_t *p)
+{
+  ifqueue_t *q = &if_snd[ifp - ifnets];
+  int        e;
+
+  if (ifp->dib == NULL || ifp->gone || (ifp->flags & IFF_UP) == 0) {
+    pkt_free(p);
+    return ENETDOWN;
+  }
+  p->type = (uint16_t)type;
+  memcpy(p->dest, dest, 6);
+  if (q->head != NULL)
+    if_start(ifp);                        /* keep the order */
+  e = q->head == NULL ? transmit(ifp, p) : ENOBUFS;
+  if (e == 0) {
+    pkt_free(p);
+    return 0;
+  }
+  if (e == ENOBUFS && q->len < IFQ_MAXLEN) {
+    p->next = NULL;
+    if (q->tail != NULL)
+      q->tail->next = p;
+    else
+      q->head = p;
+    q->tail = p;
+    q->len++;
+    return 0;
+  }
+  ifp->oerrors++;                         /* IF_DROP, or the driver failed */
+  pkt_free(p);
+  return ENOBUFS;
+}
+
+/* --- interfaces coming and going ------------------------------------------ */
+
+static bool claim(ifnet_t *ifp, unsigned type, bool release)
+{
+  return _swix(ifp->dib->dib_swibase + DCI4Filter, _INR(0, 6),
+               (long)(release ? FILTER_RELEASE : FILTER_CLAIM), (long)ifp->dib->dib_unit,
+               (long)(FRMLVL_E2SPECIFIC << 16 | type), (long)ADDRLVL_NORMAL,
+               (long)ERRLVL_NO_ERRORS, private_word, inet_rx) == NULL;
+}
+
+/* if_module's interface attach for one driver unit.  Called without the
+ * stack's lock: it takes the lock only while it changes the stack's
+ * state, and calls the driver's SWIs and issues Service_InternetStatus
+ * with it free.  Those can need the RISC OS lock, and a ticker holding
+ * that one may be waiting for this lock in a socket SWI (08/11/2026:
+ * VNCServer's and RemoteDebug's tickers, as wl0 came up, stopped every
+ * timer thread). */
+static void attach(dib_t *dib)
+{
+  ifnet_t *ifp = NULL;
+  char     line[160];
+  long     mtu = 1500;
+
+  (void)_swix(dib->dib_swibase + DCI4GetNetworkMTU, _INR(0, 1) | _OUT(2), 0L,
+              (long)dib->dib_unit, &mtu);
+  inet_lock();
+  if (if_for_dib(dib) != NULL) {
+    inet_unlock();
+    return;
+  }
+  for (unsigned i = 0; i < IFNETS && ifp == NULL; i++)
+    if (!ifnets[i].used)
+      ifp = &ifnets[i];
+  if (ifp == NULL) {
+    inet_unlock();
+    return;
+  }
+  memset(ifp, 0, sizeof *ifp);
+  ifp->used = true;                         /* the slot is ours; not up yet */
+  ifp->dib = dib;
+  snprintf(ifp->name, sizeof ifp->name, "%s%u", (const char *)dib->dib_name, dib->dib_unit);
+  memcpy(ifp->mac, dib->dib_address, 6);
+  ifp->mtu = (unsigned)mtu;
+  inet_unlock();
+  if (!claim(ifp, ETHERTYPE_IP, false) || !claim(ifp, ETHERTYPE_ARP, false)) {
+    snprintf(line, sizeof line, "Internet: %s would not give its IP and ARP frames", ifp->name);
+    inet_log(line);
+    inet_lock();
+    ifp->used = false;
+    inet_unlock();
+    return;
+  }
+  inet_lock();
+  ifp->flags = IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_SIMPLEX | IFF_MULTICAST;
+  inet_unlock();
+  snprintf(line, sizeof line,
+           "Internet: interface %s is up: %s, %s, MTU %u, %02X:%02X:%02X:%02X:%02X:%02X",
+           ifp->name, (const char *)dib->dib_module, (const char *)dib->dib_location, ifp->mtu,
+           ifp->mac[0], ifp->mac[1], ifp->mac[2], ifp->mac[3], ifp->mac[4], ifp->mac[5]);
+  inet_log(line);
+  inet_status(InternetStatus_InterfaceUpDown, ifp);
+}
+
+static void detach(ifnet_t *ifp)
+{
+  char line[60];
+
+  ifp->gone = true;
+  ifq_flush(&if_snd[ifp - ifnets]);
+  ifp->flags &= ~(unsigned)(IFF_UP | IFF_RUNNING);
+  ifp->addr = 0;
+  route_if_changed(ifp);
+  ifp->used = false;
+  snprintf(line, sizeof line, "Internet: interface %s has gone", ifp->name);
+  inet_log(line);
+}
+
+void if_driver_status(dib_t *dib, int status)
+{
+  ifnet_t *ifp;
+
+  if (dib == NULL)
+    return;
+  if (status == DCIDRIVER_STARTING) {
+    attach(dib);                            /* takes the lock itself */
+    return;
+  }
+  inet_lock();
+  if (status == DCIDRIVER_DYING && (ifp = if_for_dib(dib)) != NULL)
+    detach(ifp);
+  inet_unlock();
+}
+
+void if_init(void *pw)
+{
+  chaindib_t *chain = NULL;
+
+  private_word = pw;
+  ring = calloc(RX_SLOTS, sizeof *ring);
+  /* lo0, as loattach makes it, with 127.0.0.1 as in_ifinit gives it. */
+  loif = &ifnets[0];
+  memset(loif, 0, sizeof *loif);
+  loif->used = true;
+  strcpy(loif->name, "lo0");
+  loif->flags = IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_MULTICAST;
+  loif->mtu = 16384;
+  if_set_address(loif, 0x7F000001u, 0xFF000000u, 0);
+  inet_log("Internet: interface lo0 is up: the loopback, 127.0.0.1");
+
+  /* Every driver already started (if_module's protocol_init). */
+  if (_swix(OS_ServiceCall, _INR(0, 1) | _OUT(0), 0L, (long)Service_EnumerateNetworkDrivers,
+            &chain) != NULL)
+    chain = NULL;
+  while (chain != NULL) {
+    chaindib_t *next = chain->chd_next;
+    attach(chain->chd_dib);
+    (void)_swix(OS_Module, _INR(0, 2), 7L, 0L, chain);
+    chain = next;
+  }
+}
+
+void if_final(void)
+{
+  for (unsigned i = 0; i < IFNETS; i++)
+    if (ifnets[i].used && ifnets[i].dib != NULL && !ifnets[i].gone) {
+      (void)claim(&ifnets[i], ETHERTYPE_IP, true);
+      (void)claim(&ifnets[i], ETHERTYPE_ARP, true);
+      ifnets[i].flags &= ~(unsigned)IFF_UP;
+    }
+}
+
+ifnet_t *if_by_name(const char *name)
+{
+  for (unsigned i = 0; i < IFNETS; i++)
+    if (ifnets[i].used && !ifnets[i].gone && strcmp(ifnets[i].name, name) == 0)
+      return &ifnets[i];
+  return NULL;
+}
+
+ifnet_t *if_for_address(uint32_t addr)
+{
+  for (unsigned i = 0; i < IFNETS; i++)
+    if (ifnets[i].used && !ifnets[i].gone && ifnets[i].addr == addr && addr != 0)
+      return &ifnets[i];
+  return NULL;
+}
+
+/* in_ifinit: the address, the netmask (the class's if none is given),
+ * the broadcast address, and the route to the network. */
+void if_set_address(ifnet_t *ifp, uint32_t addr, uint32_t mask, uint32_t broadcast)
+{
+  if (mask == 0 && addr != 0)
+    mask = (addr >> 31) == 0 ? 0xFF000000u : (addr >> 30) == 2 ? 0xFFFF0000u : 0xFFFFFF00u;
+  ifp->addr = addr;
+  ifp->netmask = mask;
+  ifp->broadcast = broadcast != 0 ? broadcast : (addr | ~mask);
+  route_if_changed(ifp);
+  if ((ifp->flags & IFF_LOOPBACK) == 0)
+    inet_status(InternetStatus_AddressChanged, ifp);
+}
+
+unsigned if_rx_dropped(void);
+unsigned if_rx_dropped(void)
+{
+  return rx_dropped;
+}

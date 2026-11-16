@@ -1,0 +1,380 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Finding devices (h.inquiry), as hci_sync.c and hci_event.c do it for
+ * BR/EDR discovery:
+ *
+ *   - HCI_Inquiry with the General Inquiry Access Code &9E8B33 (hci.h
+ *     LAP "giac"), a length in 1.28 s units, no limit on responses
+ *     (hci_inquiry_sync);
+ *   - the results by Inquiry Result, Inquiry Result with RSSI and
+ *     Extended Inquiry Result, since the inquiry mode is set to extended
+ *     at start (c.bcm; hci_event.c hci_inquiry_result_evt,
+ *     hci_inquiry_result_with_rssi_evt, hci_extended_inquiry_result_evt);
+ *     an extended result's data is searched for the complete or short
+ *     local name (EIR_NAME_COMPLETE &09, EIR_NAME_SHORT &08, eir.h);
+ *   - once the inquiry is complete, a Remote Name Request for each device
+ *     without a name, one at a time (hci_event.c hci_resolve_next_name,
+ *     with the page scan repetition mode and clock offset the result
+ *     gave), until all have one or failed. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bt.h"
+#include "hci.h"
+#include "inquiry.h"
+#include "store.h"
+#include "string.h"
+
+#define EIR_NAME_SHORT    0x08u
+#define EIR_NAME_COMPLETE 0x09u
+
+static found_t   found[FOUND_MAX];
+static unsigned  count;
+static volatile bool inquiring, resolving;
+static int       asking = -1;               /* the device whose name is being asked */
+static uint64_t  inquiry_until;             /* when Inquiry Complete is overdue */
+static unsigned  result_events, complete_events;
+static int       last_status;
+static uint64_t  asked_at;
+static bt_lock_t lock;
+
+void inquiry_reset(void)
+{
+  bt_lock(&lock);
+  count = 0;
+  inquiring = resolving = false;
+  asking = -1;
+  bt_unlock(&lock);
+}
+
+unsigned inquiry_count(void)
+{
+  return count;
+}
+
+const found_t *inquiry_found(unsigned i)
+{
+  return i < count ? &found[i] : NULL;
+}
+
+const found_t *inquiry_find(const bdaddr_t *a)
+{
+  for (unsigned i = 0; i < count; i++)
+    if (bt_addr_equal(&found[i].addr, a))
+      return &found[i];
+  return NULL;
+}
+
+bool inquiry_busy(void)
+{
+  return inquiring || resolving;
+}
+
+/* The radio check: a passive LE scan (HCI_OP_LE_SET_SCAN_PARAM &200B,
+ * type 0 passive, interval and window &10 x 0.625 ms, public address,
+ * accept all; HCI_OP_LE_SET_SCAN_ENABLE &200C), counting the different
+ * addresses whose LE Advertising Reports come (LE Meta event &3E,
+ * subevent 2).  Phones, televisions and watches advertise all the time,
+ * whether or not anything is discoverable, so this says whether the
+ * receiver hears anything at all. */
+#define LE_HEARD 64
+static uint8_t  le_heard[LE_HEARD][6];
+static unsigned le_count, le_reports;
+static int8_t   le_best = -127;
+
+int inquiry_le_listen(unsigned seconds, unsigned *reports, int *best_rssi)
+{
+  static const uint8_t param[7] = { 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00 };
+  uint8_t  on[2] = { 1, 0 }, off[2] = { 0, 0 };
+  uint64_t until;
+
+  bt_lock(&lock);
+  le_count = le_reports = 0;
+  le_best = -127;
+  bt_unlock(&lock);
+  if (hci_cmd_sync(0x200Bu, param, sizeof param, NULL, 0, NULL, 2000) != 0 ||
+      hci_cmd_sync(0x200Cu, on, sizeof on, NULL, 0, NULL, 2000) != 0)
+    return -1;
+  until = bt_now_us() + (uint64_t)seconds * 1000000u;
+  while (bt_now_us() < until) {
+    hci_pump();
+    bt_sleep_us(20000u);
+  }
+  (void)hci_cmd_sync(0x200Cu, off, sizeof off, NULL, 0, NULL, 2000);
+  *reports = le_reports;
+  *best_rssi = le_best;
+  return (int)le_count;
+}
+
+static void le_report(const uint8_t *e, size_t n)
+{
+  unsigned num = n >= 2 ? e[1] : 0;
+  size_t   i = 2;
+
+  for (unsigned k = 0; k < num && i + 9 <= n; k++) {
+    const uint8_t *addr = e + i + 2;
+    size_t         len = e[i + 8];
+    bool           seen = false;
+    if (i + 9 + len + 1 > n)
+      break;
+    le_reports++;
+    if ((int8_t)e[i + 9 + len] > le_best)
+      le_best = (int8_t)e[i + 9 + len];
+    for (unsigned j = 0; j < le_count; j++)
+      if (memcmp(le_heard[j], addr, 6) == 0)
+        seen = true;
+    if (!seen && le_count < LE_HEARD)
+      memcpy(le_heard[le_count++], addr, 6);
+    i += 9 + len + 1;
+  }
+}
+
+void inquiry_counts(unsigned *results, unsigned *completes, int *status)
+{
+  *results = result_events;
+  *completes = complete_events;
+  *status = last_status;
+}
+
+bool inquiry_start(unsigned seconds)
+{
+  uint8_t  p[5] = { 0x33, 0x8B, 0x9E, 0, 0 };   /* GIAC, least significant first */
+  unsigned units = (seconds * 100u + 127u) / 128u;
+  int      status;
+
+  if (units < 1) units = 1;
+  if (units > 0x30) units = 0x30;
+  p[3] = (uint8_t)units;
+  p[4] = 0;                                 /* unlimited responses */
+  bt_lock(&lock);
+  count = 0;
+  asking = -1;
+  inquiring = true;
+  resolving = false;
+  bt_unlock(&lock);
+  result_events = complete_events = 0;
+  /* Inquiry_Length units of 1.28 s; Inquiry Complete is due then.  Ten
+   * seconds more and it is taken as lost, so nothing waits for ever on a
+   * controller that has stopped answering (the window's Scan button). */
+  inquiry_until = bt_now_us() + (uint64_t)units * 1280000u + 10000000u;
+  status = hci_cmd_sync(HCI_OP_INQUIRY, p, sizeof p, NULL, 0, NULL, 2000);
+  last_status = status;
+  if (status != 0) {
+    inquiring = false;
+    bt_log("Inquiry %s (HCI status %d)", status < 0 ? "not answered" : "refused", status);
+    return false;
+  }
+  return true;
+}
+
+/* The entry for a device, made if new; with the lock. */
+static found_t *entry(const uint8_t *addr)
+{
+  for (unsigned i = 0; i < count; i++)
+    if (memcmp(found[i].addr.b, addr, 6) == 0)
+      return &found[i];
+  if (count == FOUND_MAX)
+    return NULL;
+  memset(&found[count], 0, sizeof found[count]);
+  memcpy(found[count].addr.b, addr, 6);
+  return &found[count++];
+}
+
+static void name_from_eir(found_t *f, const uint8_t *eir, size_t n)
+{
+  size_t i = 0;
+
+  while (i < n) {
+    size_t len = eir[i];
+    if (len == 0 || i + 1 + len > n)
+      break;
+    if (eir[i + 1] == EIR_NAME_COMPLETE || (eir[i + 1] == EIR_NAME_SHORT && !f->has_name)) {
+      size_t c = len - 1 < sizeof f->name - 1 ? len - 1 : sizeof f->name - 1;
+      memcpy(f->name, eir + i + 2, c);
+      f->name[c] = '\0';
+      f->has_name = c > 0;
+    }
+    i += 1 + len;
+  }
+}
+
+static void ask_next(void)
+{
+  uint8_t p[10];
+
+  if (asking >= 0 && bt_now_us() - asked_at < 12000000u)
+    return;                                 /* one at a time, until it answers or is late */
+  asking = -1;
+  for (unsigned i = 0; i < count; i++)
+    if (!found[i].has_name && !found[i].name_asked) {
+      found[i].name_asked = true;
+      asking = (int)i;
+      asked_at = bt_now_us();
+      memcpy(p, found[i].addr.b, 6);
+      p[6] = found[i].psrm;
+      p[7] = 0;
+      put16(p + 8, found[i].clock_offset);     /* as hci_resolve_name passes it */
+      (void)hci_cmd(HCI_OP_REMOTE_NAME_REQ, p, sizeof p);
+      return;
+    }
+  resolving = false;
+}
+
+void inquiry_after_pump(void)
+{
+  if (inquiring && bt_now_us() > inquiry_until) {
+    bt_log("Inquiry Complete never came: the inquiry is given up");
+    inquiring = false;
+    resolving = true;
+  }
+  if (!resolving)
+    return;
+  bt_lock(&lock);
+  ask_next();
+  bt_unlock(&lock);
+}
+
+void inquiry_event(uint8_t code, const uint8_t *e, size_t n)
+{
+  bt_lock(&lock);
+  switch (code) {
+  case HCI_EV_INQUIRY_COMPLETE:
+    complete_events++;
+    if (n >= 1 && e[0] != 0)
+      bt_log("Inquiry Complete with HCI status &%02X", e[0]);
+    inquiring = false;
+    resolving = true;
+    ask_next();
+    break;
+  case HCI_EV_INQUIRY_RESULT: {
+    result_events++;             /* num, then each: bdaddr, psrm, 2 reserved, cod, clock */
+    unsigned num = n >= 1 ? e[0] : 0;
+    for (unsigned i = 0; i < num && 1 + 14 * (i + 1) <= n; i++) {
+      const uint8_t *r = e + 1 + 14 * i;
+      found_t       *f = entry(r);
+      if (f == NULL)
+        break;
+      f->psrm = r[6];
+      memcpy(f->cod, r + 9, 3);
+      f->clock_offset = get16(r + 12);
+    }
+    break;
+  }
+  case HCI_EV_INQUIRY_RESULT_WITH_RSSI: {
+    result_events++;   /* each: bdaddr, psrm, reserved, cod, clock, rssi */
+    unsigned num = n >= 1 ? e[0] : 0;
+    for (unsigned i = 0; i < num && 1 + 14 * (i + 1) <= n; i++) {
+      const uint8_t *r = e + 1 + 14 * i;
+      found_t       *f = entry(r);
+      if (f == NULL)
+        break;
+      f->psrm = r[6];
+      memcpy(f->cod, r + 8, 3);
+      f->clock_offset = get16(r + 11);
+      f->rssi = (int8_t)r[13];
+      f->has_rssi = true;
+    }
+    break;
+  }
+  case HCI_EV_EXTENDED_INQUIRY_RESULT: {
+    result_events++;    /* one: bdaddr, psrm, reserved, cod, clock, rssi, eir 240 */
+    if (n >= 15) {
+      const uint8_t *r = e + 1;
+      found_t       *f = entry(r);
+      if (f == NULL)
+        break;
+      f->psrm = r[6];
+      memcpy(f->cod, r + 8, 3);
+      f->clock_offset = get16(r + 11);
+      f->rssi = (int8_t)r[13];
+      f->has_rssi = true;
+      name_from_eir(f, r + 14, n - 15);
+    }
+    break;
+  }
+  case 0x3Eu:                               /* LE Meta: subevent, then its data */
+    if (n >= 1 && e[0] == 0x02u)
+      le_report(e, n);
+    break;
+  case HCI_EV_REMOTE_NAME: {                /* status, bdaddr, name 248 */
+    if (n >= 7) {
+      found_t *f = NULL;
+      for (unsigned i = 0; i < count; i++)
+        if (memcmp(found[i].addr.b, e + 1, 6) == 0)
+          f = &found[i];
+      if (f != NULL && e[0] == 0) {
+        size_t c = 0;
+        while (c < n - 7 && c < sizeof f->name - 1 && e[7 + c] != 0)
+          c++;
+        memcpy(f->name, e + 7, c);
+        f->name[c] = '\0';
+        f->has_name = c > 0;
+      }
+      if (e[0] == 0) {
+        bdaddr_t a;
+        char     name[48];
+        size_t   c = 0;
+        memcpy(a.b, e + 1, 6);
+        while (c < n - 7 && c < sizeof name - 1 && e[7 + c] != 0)
+          c++;
+        memcpy(name, e + 7, c);
+        name[c] = '\0';
+        bt_unlock(&lock);
+        store_note(&a, NULL, name);
+        bt_lock(&lock);
+      }
+      if (asking >= 0 && f == &found[asking])
+        asking = -1;
+      if (resolving)
+        ask_next();
+    }
+    break;
+  }
+  default:
+    break;
+  }
+  bt_unlock(&lock);
+}
+
+/* Assigned Numbers, "Class of Device": bits 8 to 12 the major class; for
+ * a peripheral (5), bits 6 and 7 of the minor say keyboard and pointing
+ * device. */
+const char *inquiry_class_text(const uint8_t cod[3])
+{
+  unsigned v = (unsigned)cod[0] | (unsigned)cod[1] << 8 | (unsigned)cod[2] << 16;
+  unsigned major = (v >> 8) & 0x1Fu, minor = (v >> 2) & 0x3Fu;
+
+  switch (major) {
+  case 1: return "computer";
+  case 2: return "phone";
+  case 3: return "network access point";
+  case 4: return "audio/video";
+  case 5:
+    if ((minor & 0x30u) == 0x30u) return "keyboard and mouse";
+    if (minor & 0x10u) return "keyboard";
+    if (minor & 0x20u) return "mouse";
+    return "peripheral";
+  case 6: return "imaging";
+  case 7: return "wearable";
+  case 8: return "toy";
+  case 9: return "health";
+  case 0: return "miscellaneous";
+  default: return "uncategorised";
+  }
+}

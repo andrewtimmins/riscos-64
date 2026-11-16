@@ -31,10 +31,16 @@ WORK     := work
 IMAGE    := $(WORK)/kernel8.img
 ROMLINK  := $(TOOLS)/$(WORK)/bin/romlink
 
-# Where the firmware loads kernel8.img; the kernel goes 64 KB after the HAL
-# (Kernel Docs.HAL.Entries, and h.halapi).
+# Where the firmware loads kernel8.img; the kernel goes after the HAL
+# (Kernel Docs.HAL.Entries, and h.halapi).  192 KB of room: the HAL needs
+# a page the VideoCore can read for the pointer's pixels, and 64 KB left
+# it a few hundred bytes short (HAL c.mailbox, the spare page); 96 KB ran
+# out when the HVS planes (c.hvs) and the pointer lock came together
+# (06/11: the HAL ran to &18A70), and 128 KB when the HAL came to drive
+# HDMI itself (06/11: &224A0); 256 KB when the window planes, HDMI audio
+# and the Wi-Fi and Bluetooth bring-up came together (08/11: &304E0).
 BASE     := 0x80000
-KOFFSET  := 0x10000
+KOFFSET  := 0x40000
 
 QEMU     ?= qemu-system-aarch64
 # A keyboard and a mouse, because the board has them: the SoC's one USB
@@ -51,7 +57,7 @@ KERNEL_FAULTS := brk undefined alignment null readonly noexec nonx baderror svci
 HAL_FAULTS    := alignment
 FAULT_TESTS   := $(addprefix kernel-,$(KERNEL_FAULTS)) $(addprefix hal-,$(HAL_FAULTS))
 
-.PHONY: all components run test clean
+.PHONY: all components run test clean image
 
 all: $(IMAGE)
 
@@ -62,22 +68,140 @@ all: $(IMAGE)
 # c.testmodules).
 FILESW   := ../../Sources/FileSys/FileSwitch
 RESFS    := ../../Sources/FileSys/ResourceFS
+RESFILER := ../../Sources/FileSys/ResFiler
 MSGTRANS := ../../Sources/Internat/MsgTrans
+# The Territory Manager and the UK territory, after MessageTrans as in
+# 32-bit RISC OS's ROM (BuildSys Components.ROOL.BCM2835:44-47).
+TERRMGR  := ../../Sources/Internat/Territory/TerritoryManager
+TERRUK   := ../../Sources/Internat/Territory/TerritoryModule
 RAMFS    := ../../Sources/FileSys/RAMFS
-DEBUGGER := ../../Sources/Utilities/Debugger
+# The pipe filing system (BuildSys Components.ROOL.BCM2835:99), with the
+# other filing systems here.
+PIPEFS   := ../../Sources/FileSys/PipeFS
+# Free, the free space display, with the filing systems as in 32-bit RISC
+# OS's ROM (BuildSys Components.ROOL.BCM2835Pico:75, after ADFS and RamFS
+# and before SCSIFS and SDFS): FATFS registers with it when it starts, as
+# SDFS does, so Free has to be there first.
+FREE     := ../../Sources/Desktop/Free
+DEBUGGER := ../../Sources/Programmer/Debugger
+REMOTEDBG := ../../Sources/Programmer/RemoteDebug
+OBEY     := ../../Sources/Programmer/Obey
+BOOTCMDS := ../../Sources/Programmer/BootCmds
+SQUASH   := ../../Sources/Programmer/Squash
+TRANSLATOR := ../../Sources/Programmer/Translator
 TERMINAL := ../../Sources/Utilities/Terminal
-VDU      := ../../Sources/Utilities/VDU
+VDU      := ../../Sources/Video/Render/VDU
+SPREXTEND := ../../Sources/Video/Render/SprExtend
+HOURGLASS := ../../Sources/Video/Render/Hourglass
+SCRBLANK := ../../Sources/Video/Render/ScrBlank
+COLOURS  := ../../Sources/Video/Render/Colours
+DRAW     := ../../Sources/Video/Render/Draw
+FONTS    := ../../Sources/Video/Render/Fonts/FontManager
+WIMP     := ../../Sources/Desktop/Wimp
+DRAGASPR := ../../Sources/Desktop/DragASprite
+DRAGANOBJ := ../../Sources/Desktop/DragAnObject
+TASKWIN  := ../../Sources/Desktop/TaskWindow
+FILER    := ../../Sources/Desktop/Filer
+FILERSWIS := ../../Sources/Desktop/FilerSWIs
+FILERACT := ../../Sources/Desktop/FilerAct
+SHELLCLI := ../../Sources/Desktop/ShellCLI
+SWITCHER := ../../Sources/Desktop/Switcher
+PINBOARD := ../../Sources/Desktop/Pinboard
+DISPLAY  := ../../Sources/Video/UserI/Display
+DESKTOP  := ../../Sources/Desktop/Desktop
+DEMO     := ../../Sources/Desktop/Demo
+# PerfTest is built here but not put in the ROM: it is *RMLoaded for a
+# measurement (Sources.Utilities.PerfTest ReadMe).
+PERFTEST := ../../Sources/Utilities/PerfTest
+BCMVIDEO := ../../Sources/Video/HWSupport/BCMVideo
+# The VideoCore's scaler and 3D block (Doc.Plans.GPU): after the display
+# driver, so that *HVS reports on a display that is there.
+VIDEOCORE := ../../Sources/Video/HWSupport/VideoCore
+# PCI's memory SWIs (PCI_RAMAlloc: contiguous, uncached), then VCHIQ, the
+# VideoCore's message queues, which takes its slots from them: as 5.30's
+# BCM2835 ROM has them (BuildSys Components.ROOL.BCM2835: PCI, VCHIQ).
+PCI      := ../../Sources/HWSupport/PCI
+VCHIQ    := ../../Sources/HWSupport/VCHIQ
+# V3D, the 3D block for programs (Linux's vc4 kernel side, Doc.Plans.
+# Compositor 5.4): after PCI, whose PCI_RAMAlloc gives its buffer objects.
+V3D      := ../../Sources/Video/HWSupport/V3D
+# The sound system, after VCHIQ, whose "AUDS" service BCMSound talks to,
+# in 5.30's ROM order (BuildSys Components.ROOL.BCM2835:69 BCMSound, then
+# 111-114 SoundDMA_HAL, SoundControl, SoundChannels, SoundScheduler, and
+# 124-126 the voices): each finds the one before it as it starts
+# (Sources.HWSupport.Sound Common h.soundsys).  HDMIAudio, sound on the
+# monitor through the HAL's HDMI encoder (RiscOS-64's; BCMSound keeps the
+# jack), goes first: SoundDMA tries the controllers it finds oldest first,
+# so the monitor is used when it takes audio and the jack otherwise.
+SOUND    := ../../Sources/HWSupport/Sound
+SOUNDMODS := $(SOUND)/HDMIAudio/$(WORK)/HDMIAudio \
+             $(SOUND)/BCMSound/$(WORK)/BCMSound $(SOUND)/SoundDMA/$(WORK)/SoundDMA \
+             $(SOUND)/SoundControl/$(WORK)/SoundControl $(SOUND)/SoundChannels/$(WORK)/SoundChannels \
+             $(SOUND)/SoundScheduler/$(WORK)/SoundScheduler $(SOUND)/WaveSynth/$(WORK)/WaveSynth \
+             $(SOUND)/StringLib/$(WORK)/StringLib $(SOUND)/Percussion/$(WORK)/Percussion
+# MMAL, VCHIQ's first client (*MMALDecode), is built here but not put in
+# the ROM: it is *RMLoaded for a decode, as PerfTest is for a measurement.
+MMAL     := ../../Sources/HWSupport/MMAL
+# ScreenModes before the display driver, so that it hears the driver
+# arrive (Service_DisplayChanged), as Video.UserI.ScrModes c.ScrModes
+# (service_displaychanged) says it must be.
+SCRMODES := ../../Sources/Video/UserI/ScrModes
 USB      := ../../Sources/HWSupport/USB
+# Bluetooth, after USB, whose key map it builds again (Doc.Interface.Bluetooth).
+BLUETOOTH := ../../Sources/HWSupport/Bluetooth
 SDCARD   := ../../Sources/HWSupport/SDCard
 FATFS    := ../../Sources/FileSys/FATFS
 ADFS     := ../../Sources/FileSys/ADFS
+# Networking: TCP/IP, then its DHCP client and DNS resolver.  The USB
+# Ethernet drivers are in the USB module, which comes first, so that the
+# Internet module finds them when it asks (Service_EnumerateNetworkDrivers).
+# The Pi 3B+'s wireless chip (Doc.Interface.Networking, "Wi-Fi"), a DCI 4
+# driver like the USB module's, so before the stack too.  It brings the
+# chip up as it initialises, and comes before Bluetooth (the other half
+# of the same chip) as Linux orders them on the Pi, brcmfmac then hci_bcm:
+# WL_ON is cycled before BT_ON goes high, so no Bluetooth link is dropped
+# (13/11/2026).  It carries !WiFi in Apps.
+WIFI     := ../../Sources/Networking/WiFi
+INTERNET := ../../Sources/Networking/Internet
+DHCP     := ../../Sources/Networking/DHCP
+RESOLVER := ../../Sources/Networking/Resolver
+# DrawFile, before the network as in 32-bit RISC OS's ROM (BuildSys
+# Components.ROOL.BCM2835:139, after ColourPicker and before BootCommands
+# and Internet): it needs the Draw module, the Font Manager and
+# ColourTrans only when it is called.
+DRAWFILE := ../../Sources/Video/Render/DrawFile
+# MimeMap, after the resolver as in 32-bit RISC OS's ROM (BuildSys
+# Components.ROOL.BCM2835:144-149).
+MIMEMAP  := ../../Sources/Networking/MimeMap
+# NetTime is built here but not put in the ROM: as on 5.30, it is loaded
+# by the boot sequence's Choices:Boot.Tasks.TimeSetup (RMEnsure NetTime
+# 0.39 ... RMLoad System:Modules.Network.NetTime), after the line that
+# sets NetTime$Server, so that it starts with its server known.
+NETTIME  := ../../Sources/Networking/NetTime
+# The VNC server, after the stack whose sockets it uses (and which it
+# needs only once it is started, by *VNCServer Start).
+VNCSERVER := ../../Sources/Networking/VNCServer
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
-            $(MSGTRANS)/$(WORK)/MessageTrans $(RAMFS)/$(WORK)/RAMFS \
-            $(TERMINAL)/$(WORK)/Terminal $(VDU)/$(WORK)/VDU \
-            $(DEBUGGER)/$(WORK)/Debugger $(USB)/$(WORK)/USB \
+            $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
+            $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(FREE)/$(WORK)/Free \
+            $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator \
+            $(TERMINAL)/$(WORK)/Terminal $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(BCMVIDEO)/$(WORK)/BCMVideo $(VIDEOCORE)/$(WORK)/VideoCore \
+            $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(SOUNDMODS) \
+            $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
+            $(WIMP)/$(WORK)/Wimp $(DRAGASPR)/$(WORK)/DragASprite \
+            $(DRAGANOBJ)/$(WORK)/DragAnObject $(TASKWIN)/$(WORK)/TaskWindow \
+            $(FILER)/$(WORK)/Filer $(FILERSWIS)/$(WORK)/FilerSWIs $(FILERACT)/$(WORK)/FilerAct $(RESFILER)/$(WORK)/ResFiler \
+            $(SWITCHER)/$(WORK)/Switcher \
+            $(PINBOARD)/$(WORK)/Pinboard $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display \
+            $(DESKTOP)/$(WORK)/Desktop \
+            $(DEMO)/$(WORK)/WimpDemo \
+            $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB \
+            $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth \
+            $(DRAWFILE)/$(WORK)/DrawFile \
+            $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
+            $(VNCSERVER)/$(WORK)/VNCServer \
             $(SDCARD)/$(WORK)/SDCard $(FATFS)/$(WORK)/FATFS $(ADFS)/$(WORK)/ADFS \
-            $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP \
-            $(KERNEL)/test/$(WORK)/TestApp
+            $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
 components:
 	@$(MAKE) -s -C $(TOOLS)
@@ -86,20 +210,85 @@ components:
 	@$(MAKE) -s -C $(FILESW)
 	@$(MAKE) -s -C $(RESFS)
 	@$(MAKE) -s -C $(MSGTRANS)
+	@$(MAKE) -s -C $(TERRMGR)
+	@$(MAKE) -s -C $(TERRUK)
 	@$(MAKE) -s -C $(RAMFS)
+	@$(MAKE) -s -C $(PIPEFS)
+	@$(MAKE) -s -C $(FREE)
+	@$(MAKE) -s -C $(OBEY)
+	@$(MAKE) -s -C $(BOOTCMDS)
+	@$(MAKE) -s -C $(SQUASH)
+	@$(MAKE) -s -C $(TRANSLATOR)
 	@$(MAKE) -s -C $(TERMINAL)
 	@$(MAKE) -s -C $(VDU)
+	@$(MAKE) -s -C $(SPREXTEND)
+	@$(MAKE) -s -C $(HOURGLASS)
+	@$(MAKE) -s -C $(SCRBLANK)
+	@$(MAKE) -s -C $(SCRMODES)
+	@$(MAKE) -s -C $(BCMVIDEO)
+	@$(MAKE) -s -C $(VIDEOCORE)
+	@$(MAKE) -s -C $(PCI)
+	@$(MAKE) -s -C $(VCHIQ)
+	@$(MAKE) -s -C $(V3D)
+	@for m in HDMIAudio BCMSound SoundDMA SoundControl SoundChannels SoundScheduler WaveSynth StringLib Percussion; do \
+	  $(MAKE) -s -C $(SOUND)/$$m || exit 1; done
+	@$(MAKE) -s -C $(MMAL)
+	@$(MAKE) -s -C $(COLOURS)
+	@$(MAKE) -s -C $(DRAW)
+	@$(MAKE) -s -C $(FONTS)
+	@$(MAKE) -s -C $(WIMP)
+	@$(MAKE) -s -C $(DRAGASPR)
+	@$(MAKE) -s -C $(DRAGANOBJ)
+	@$(MAKE) -s -C $(TASKWIN)
+	@$(MAKE) -s -C $(FILER)
+	@$(MAKE) -s -C $(FILERSWIS)
+	@$(MAKE) -s -C $(FILERACT)
+	@$(MAKE) -s -C $(RESFILER)
+	@$(MAKE) -s -C $(SWITCHER)
+	@$(MAKE) -s -C $(PINBOARD)
+	@$(MAKE) -s -C $(SHELLCLI)
+	@$(MAKE) -s -C $(DISPLAY)
+	@$(MAKE) -s -C $(DESKTOP)
+	@$(MAKE) -s -C $(DEMO)
+	@$(MAKE) -s -C $(PERFTEST)
 	@$(MAKE) -s -C $(USB)
+	@$(MAKE) -s -C $(BLUETOOTH)
+	@$(MAKE) -s -C $(DRAWFILE)
+	@$(MAKE) -s -C $(WIFI)
+	@$(MAKE) -s -C $(INTERNET)
+	@$(MAKE) -s -C $(DHCP)
+	@$(MAKE) -s -C $(RESOLVER)
+	@$(MAKE) -s -C $(MIMEMAP)
+	@$(MAKE) -s -C $(NETTIME)
+	@$(MAKE) -s -C $(VNCSERVER)
 	@$(MAKE) -s -C $(SDCARD)
 	@$(MAKE) -s -C $(FATFS)
 	@$(MAKE) -s -C $(ADFS)
 	@$(MAKE) -s -C $(DEBUGGER)
+	@$(MAKE) -s -C $(REMOTEDBG)
+	@$(MAKE) -s -C ../../Sources/HWSupport/GPIO
+	@$(MAKE) -s -C ../../Sources/Programmer/TryBoot
 	@$(MAKE) -s -C $(HAL)
 
 $(IMAGE): components
 	@mkdir -p $(WORK)
 	$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/hal.elf@0 $(KERNEL)/$(WORK)/kernel.elf@$(KOFFSET) \
 	           -m $(MODULES)
+
+MODULES  += ../../Sources/HWSupport/GPIO/$(WORK)/GPIO
+
+# The same ROM without the Desktop module, for the tests that drive the *
+# prompt.  Those type a hundred commands at it and check every line that
+# comes back; a desktop started on top of the prompt is not part of what
+# they are testing, and it writes to the same console.  The shipped image
+# boots into the desktop; this one has no *Desktop to run, so it stops at
+# the prompt.
+MODULES_NO_DESKTOP := $(filter-out $(DESKTOP)/$(WORK)/Desktop,$(MODULES))
+
+$(WORK)/test-prompt/kernel8.img: components
+	@mkdir -p $(dir $@)
+	@$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/hal.elf@0 \
+	            $(KERNEL)/$(WORK)/kernel.elf@$(KOFFSET) -m $(MODULES_NO_DESKTOP) > /dev/null
 
 # $(WORK)/test-<name>/kernel8.img for each fault test.
 $(WORK)/test-kernel-%/kernel8.img: components
@@ -114,20 +303,29 @@ $(WORK)/test-hal-%/kernel8.img: components
 	@$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/test-$*/hal.elf@0 \
 	            $(KERNEL)/$(WORK)/kernel.elf@$(KOFFSET) -m $(MODULES) > /dev/null
 
+# A card image for testers, from Tools.pi.mkimage.list: work/RiscOS-64-
+# <version>-<date>.img and .img.xz (Doc.Testing.CardImage).
+# gmake image [CARD_VERSION=<v>] [CARD_SIZE=<MiB>]
+CARD_VERSION ?= dev
+CARD_SIZE    ?= 896
+image: all
+	python3 ../../Tools/pi/mkimage --version $(CARD_VERSION) --size $(CARD_SIZE)
+
 run: $(IMAGE)
 	$(QEMU) $(QEMUARGS) -kernel $(IMAGE) -serial mon:stdio
 
-test: $(IMAGE) $(foreach t,$(FAULT_TESTS),$(WORK)/test-$(t)/kernel8.img)
+test: $(IMAGE) $(WORK)/test-prompt/kernel8.img \
+      $(foreach t,$(FAULT_TESTS),$(WORK)/test-$(t)/kernel8.img)
 	@$(MAKE) -s -C $(KERNEL) reference-check
-	@TIMEOUT=600 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS)" sh test/boot $(IMAGE) test/boot.expected \
-	  test/boot.input
-	@QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS)" sh test/boot $(IMAGE) test/escape.pattern \
-	  test/escape.input
+	@TIMEOUT=600 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS)" sh test/boot \
+	  $(WORK)/test-prompt/kernel8.img test/boot.expected test/boot.input
+	@QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS)" sh test/boot \
+	  $(WORK)/test-prompt/kernel8.img test/escape.pattern test/escape.input
 	# The USB keyboard and mouse, which cannot be worked down the serial
 	# line: the input switches to QEMU's monitor (Ctrl-A c) and presses
 	# keys and moves the mouse on the emulated ones, then switches back and
 	# asks the OS what it saw (*Echo, *USBInfo).
-	@MONITOR=1 TIMEOUT=300 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS)" sh test/boot $(IMAGE) \
+	@MONITOR=1 TIMEOUT=300 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS)" sh test/boot $(WORK)/test-prompt/kernel8.img \
 	  test/devices.pattern test/devices.input
 	# The discs: an SD card with a FAT16 volume on it, made here rather
 	# than by the host's tools so that the same image comes out on any
@@ -136,18 +334,32 @@ test: $(IMAGE) $(foreach t,$(FAULT_TESTS),$(WORK)/test-$(t)/kernel8.img)
 	# real program is run off it.
 	@python3 test/mkcard $(WORK)/card.img $(KERNEL)/test/$(WORK)/TestProg > /dev/null
 	@TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
-	  -drive file=$(WORK)/card.img,if=sd,format=raw" sh test/boot $(IMAGE) \
+	  -drive file=$(WORK)/card.img,if=sd,format=raw" sh test/boot $(WORK)/test-prompt/kernel8.img \
 	  test/fatfs.pattern test/fatfs.input
 	# The card the OS has just written to, read back by something that is
 	# not the OS: our reader agreeing with our writer proves only that they
 	# agree with each other.
 	@python3 test/checkcard $(WORK)/card.img
+	# The boot: the same card with a !Boot on it, booted by the shipped
+	# image rather than the one without a desktop, so that what is tested
+	# is the whole of it: the configuration read back from
+	# !Boot.Loader.CMOS, !Boot run by the kernel's boot action because the
+	# machine is configured to boot, Obey running its lines, and Desktop
+	# at the end of it starting the desktop (Doc.Interface.Boot).  Then
+	# *SelfTest at the kernel's prompt with the desktop up, which is the
+	# only place the font self-test's check that Message_FontChanged
+	# redraws the screen can run (Kernel c.testfont); the pattern asks for
+	# that self-test's line only.
+	@python3 test/mkcard $(WORK)/bootcard.img $(KERNEL)/test/$(WORK)/TestProg --boot > /dev/null
+	@TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
+	  -drive file=$(WORK)/bootcard.img,if=sd,format=raw" sh test/boot $(IMAGE) \
+	  test/bootcard.pattern test/bootcard.input
 	# The same again on exFAT, which is the other format the one module
 	# reads and writes: a different table, a different way of saying what
 	# is free, and entry sets instead of entries.
 	@python3 test/mkexcard $(WORK)/excard.img $(KERNEL)/test/$(WORK)/TestProg > /dev/null
 	@TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
-	  -drive file=$(WORK)/excard.img,if=sd,format=raw" sh test/boot $(IMAGE) \
+	  -drive file=$(WORK)/excard.img,if=sd,format=raw" sh test/boot $(WORK)/test-prompt/kernel8.img \
 	  test/exfat.pattern test/exfat.input
 	@python3 test/checkexcard $(WORK)/excard.img
 	# ADFS, which is RISC OS's own, in the four shapes that cover it: an
@@ -161,7 +373,7 @@ test: $(IMAGE) $(foreach t,$(FAULT_TESTS),$(WORK)/test-$(t)/kernel8.img)
 	  python3 test/mkadfs $(WORK)/$$img.img $$fmt $(KERNEL)/test/$(WORK)/TestProg \
 	    > /dev/null; \
 	  TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
-	    -drive file=$(WORK)/$$img.img,if=sd,format=raw" sh test/boot $(IMAGE) \
+	    -drive file=$(WORK)/$$img.img,if=sd,format=raw" sh test/boot $(WORK)/test-prompt/kernel8.img \
 	    test/adfs-$$fmt.pattern test/adfs-$$fmt.input; \
 	  python3 test/checkadfs $(WORK)/$$img.img $$fmt; \
 	done

@@ -1,0 +1,542 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Resolver (cmhg.ResolverHdr): DNS lookups of IPv4 addresses, A records
+ * over UDP, written to the 32-bit Resolver's interface (the module is a
+ * binary in the tree, Networking.ResolverBlob, so there is no source to
+ * port; its Messages file gives the errors and *ResolverConfig).
+ *
+ *   Resolver_GetHostByName  R1 = name; out R0 = 0 or an error number,
+ *                           R1 = a struct hostent.  It waits.
+ *   Resolver_GetHost        R0 = name; out R0 = 0, EINPROGRESS (36) while
+ *                           the lookup goes on, or an error number;
+ *                           R1 = a struct hostent when R0 is 0.
+ *   Resolver_GetCache       R0 = name; out as GetHost, from the cache only.
+ *   Resolver_CacheControl   R0 = 0 to empty the cache.
+ *
+ * The struct hostent is LP64's: h_name, h_aliases, h_addrtype, h_length,
+ * h_addr_list, in memory that stays until the entry is thrown out of the
+ * cache.  The servers are Inet$Resolvers, numbers separated by spaces
+ * (DHCP sets it), each asked in turn, twice round, two seconds each; a
+ * name with no dot gets Inet$LocalDomain added.  Answers are kept for
+ * their TTL.  Dotted numbers and "localhost" are answered at once.
+ *
+ * A lookup that does not wait is carried on by a callback that a ticker
+ * adds every tenth of a second, through the Socket SWIs.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "ResolverHdr.h"
+
+#define Socket_Creat    0x41200
+#define Socket_Recvfrom 0x41206
+#define Socket_Sendto   0x41209
+#define Socket_Close    0x41210
+#define Socket_Ioctl    0x41212
+#define FIONBIO         0x8004667Eu
+
+#define EINPROGRESS 36
+#define ETIMEDOUT   60
+#define ENOENT      2
+#define EINVAL      22
+#define ENOMEM      12
+
+#define ENTRIES   32
+#define SERVERS   3
+#define ADDRS     8
+#define TRY_CS    200u
+#define ROUNDS    2u
+
+typedef struct {
+  char    *h_name;
+  char   **h_aliases;
+  int      h_addrtype, h_length;
+  char   **h_addr_list;
+} hostent_t;
+
+typedef struct {
+  bool          used, done;
+  int           status;                  /* 0, EINPROGRESS or an error */
+  char          name[128];               /* as asked */
+  char          qname[160];              /* as sent */
+  char          canon[128];
+  uint8_t       addr[ADDRS][4];
+  char         *addr_ptrs[ADDRS + 1];
+  char         *alias_ptrs[1];
+  hostent_t     he;
+  unsigned long expires;
+  uint16_t      id;
+  unsigned      tries;
+  unsigned long sent_at;
+  unsigned long used_at;
+} entry_t;
+
+static entry_t      cache[ENTRIES];
+static uint32_t     servers[SERVERS];
+static unsigned     nservers;
+static char         domain[64];
+static long         sock = -1;
+static volatile int held, callback_pending;
+static bool         ticking;
+static uint16_t     next_id = 0x5200;
+
+extern void resolver_tick_entry(void);
+extern void resolver_callback_entry(void);
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+static unsigned long now_cs(void)
+{
+  long t = 0;
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+static bool dotted(const char *s, uint8_t out[4])
+{
+  for (int part = 0; part < 4; part++) {
+    unsigned n = 0, digits = 0;
+    while (*s >= '0' && *s <= '9' && digits < 4)
+      n = n * 10 + (unsigned)(*s++ - '0'), digits++;
+    if (digits == 0 || n > 255)
+      return false;
+    out[part] = (uint8_t)n;
+    if (part < 3 && *s++ != '.')
+      return false;
+  }
+  return *s == 0;
+}
+
+static void readvar(const char *name, char *to, size_t size)
+{
+  long len = 0;
+
+  to[0] = 0;
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), name, to, (long)size - 1, 0L, 0L, &len) != NULL)
+    len = 0;
+  if (len < 0 || len >= (long)size)
+    len = 0;
+  to[len] = 0;
+}
+
+/* *ResolverConfig: Inet$Resolvers and Inet$LocalDomain read again. */
+static void configure(void)
+{
+  char  list[128];
+  char *p = list;
+
+  readvar("Inet$Resolvers", list, sizeof list);
+  readvar("Inet$LocalDomain", domain, sizeof domain);
+  nservers = 0;
+  while (*p != 0 && nservers < SERVERS) {
+    char    word[20];
+    size_t  n = 0;
+    uint8_t a[4];
+    while (*p == ' ' || *p == ',')
+      p++;
+    while (*p != 0 && *p != ' ' && *p != ',' && n < sizeof word - 1)
+      word[n++] = *p++;
+    word[n] = 0;
+    if (n != 0 && dotted(word, a))
+      servers[nservers++] = (uint32_t)a[0] << 24 | (uint32_t)a[1] << 16 | (uint32_t)a[2] << 8 | a[3];
+  }
+}
+
+static void make_hostent(entry_t *e, unsigned naddrs)
+{
+  for (unsigned i = 0; i < naddrs; i++)
+    e->addr_ptrs[i] = (char *)e->addr[i];
+  e->addr_ptrs[naddrs] = NULL;
+  e->alias_ptrs[0] = NULL;
+  e->he.h_name = e->canon;
+  e->he.h_aliases = e->alias_ptrs;
+  e->he.h_addrtype = 2;
+  e->he.h_length = 4;
+  e->he.h_addr_list = e->addr_ptrs;
+}
+
+static entry_t *find(const char *name)
+{
+  for (unsigned i = 0; i < ENTRIES; i++)
+    if (cache[i].used && strcmp(cache[i].name, name) == 0) {
+      if (cache[i].done && cache[i].status == 0 && now_cs() > cache[i].expires) {
+        cache[i].used = false;
+        return NULL;
+      }
+      return &cache[i];
+    }
+  return NULL;
+}
+
+static entry_t *new_entry(const char *name)
+{
+  entry_t *e = NULL;
+
+  for (unsigned i = 0; i < ENTRIES && e == NULL; i++)
+    if (!cache[i].used)
+      e = &cache[i];
+  if (e == NULL) {                         /* the least recently used, if finished */
+    for (unsigned i = 0; i < ENTRIES; i++)
+      if (cache[i].done && (e == NULL || cache[i].used_at < e->used_at))
+        e = &cache[i];
+    if (e == NULL)
+      return NULL;
+  }
+  memset(e, 0, sizeof *e);
+  e->used = true;
+  strncpy(e->name, name, sizeof e->name - 1);
+  strncpy(e->canon, name, sizeof e->canon - 1);
+  if (strchr(name, '.') == NULL && domain[0] != 0)
+    snprintf(e->qname, sizeof e->qname, "%s.%s", name, domain);
+  else
+    strncpy(e->qname, name, sizeof e->qname - 1);
+  e->used_at = now_cs();
+  return e;
+}
+
+static void open_socket(void)
+{
+  int one = 1;
+
+  if (sock >= 0)
+    return;
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 2L, 0L, &sock) != NULL) {
+    sock = -1;
+    return;
+  }
+  (void)_swix(Socket_Ioctl, _INR(0, 2), sock, (long)FIONBIO, &one);
+}
+
+/* A query for the entry's name, type A, recursion desired, to the
+ * server its try number picks. */
+static void send_query(entry_t *e)
+{
+  uint8_t  q[300], sa[16];
+  size_t   at = 12;
+  const char *p = e->qname;
+  uint32_t server;
+
+  if (nservers == 0 || sock < 0) {
+    e->done = true;
+    e->status = nservers == 0 ? ENOENT : ENOMEM;
+    return;
+  }
+  server = servers[e->tries % nservers];
+  e->id = next_id++;
+  memset(q, 0, 12);
+  q[0] = (uint8_t)(e->id >> 8);
+  q[1] = (uint8_t)e->id;
+  q[2] = 0x01;                             /* RD */
+  q[5] = 1;                                /* one question */
+  while (*p != 0 && at < sizeof q - 8) {
+    const char *dot = strchr(p, '.');
+    size_t      n = dot != NULL ? (size_t)(dot - p) : strlen(p);
+    if (n == 0 || n > 63)
+      break;
+    q[at++] = (uint8_t)n;
+    memcpy(q + at, p, n);
+    at += n;
+    p += n;
+    if (*p == '.')
+      p++;
+  }
+  q[at++] = 0;
+  q[at++] = 0; q[at++] = 1;                /* A */
+  q[at++] = 0; q[at++] = 1;                /* IN */
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[3] = 53;
+  sa[4] = (uint8_t)(server >> 24); sa[5] = (uint8_t)(server >> 16);
+  sa[6] = (uint8_t)(server >> 8); sa[7] = (uint8_t)server;
+  (void)_swix(Socket_Sendto, _INR(0, 5), sock, q, (long)at, 0L, sa, 16L);
+  e->sent_at = now_cs();
+  e->tries++;
+}
+
+/* A name in a message, skipped (compression pointers included). */
+static size_t skip_name(const uint8_t *m, size_t len, size_t at)
+{
+  while (at < len) {
+    if (m[at] == 0)
+      return at + 1;
+    if ((m[at] & 0xC0) == 0xC0)
+      return at + 2;
+    at += 1u + m[at];
+  }
+  return len;
+}
+
+/* The answers: every A record, the lowest TTL kept. */
+static void answer(const uint8_t *m, size_t len)
+{
+  uint16_t id;
+  unsigned rcode, qd, an;
+  size_t   at = 12;
+  entry_t *e = NULL;
+  unsigned naddrs = 0;
+  uint32_t ttl = 86400;
+
+  if (len < 12)
+    return;
+  id = (uint16_t)(m[0] << 8 | m[1]);
+  for (unsigned i = 0; i < ENTRIES; i++)
+    if (cache[i].used && !cache[i].done && cache[i].id == id)
+      e = &cache[i];
+  if (e == NULL)
+    return;
+  rcode = m[3] & 15u;
+  qd = (unsigned)(m[4] << 8 | m[5]);
+  an = (unsigned)(m[6] << 8 | m[7]);
+  for (unsigned i = 0; i < qd; i++)
+    at = skip_name(m, len, at) + 4;
+  for (unsigned i = 0; i < an && at + 10 <= len; i++) {
+    unsigned type, rdlen;
+    uint32_t t;
+    at = skip_name(m, len, at);
+    if (at + 10 > len)
+      break;
+    type = (unsigned)(m[at] << 8 | m[at + 1]);
+    t = (uint32_t)m[at + 4] << 24 | (uint32_t)m[at + 5] << 16 | (uint32_t)m[at + 6] << 8 | m[at + 7];
+    rdlen = (unsigned)(m[at + 8] << 8 | m[at + 9]);
+    at += 10;
+    if (type == 1 && rdlen == 4 && at + 4 <= len && naddrs < ADDRS) {
+      memcpy(e->addr[naddrs++], m + at, 4);
+      if (t < ttl)
+        ttl = t;
+    }
+    at += rdlen;
+  }
+  e->done = true;
+  if (naddrs != 0) {
+    make_hostent(e, naddrs);
+    e->status = 0;
+    e->expires = now_cs() + (ttl < 60 ? 60 : ttl) * 100u;
+  } else
+    e->status = rcode == 3 || rcode == 0 ? ENOENT : ETIMEDOUT;
+}
+
+/* The lookups in progress carried on: answers read, queries resent. */
+static void process(void)
+{
+  uint8_t m[512];
+  long    got = 0;
+
+  open_socket();
+  while (sock >= 0 &&
+         _swix(Socket_Recvfrom, _INR(0, 5) | _OUT(0), sock, m, (long)sizeof m, 0L, NULL, NULL,
+               &got) == NULL && got > 0)
+    answer(m, (size_t)got);
+  for (unsigned i = 0; i < ENTRIES; i++) {
+    entry_t *e = &cache[i];
+    if (!e->used || e->done)
+      continue;
+    if (e->tries == 0 || now_cs() - e->sent_at >= TRY_CS) {
+      if (e->tries >= ROUNDS * (nservers != 0 ? nservers : 1)) {
+        e->done = true;
+        e->status = ETIMEDOUT;
+      } else
+        send_query(e);
+    }
+  }
+}
+
+_kernel_oserror *resolver_callback(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *resolver_callback(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  __atomic_store_n(&callback_pending, 0, __ATOMIC_RELEASE);
+  lock();
+  process();
+  unlock();
+  return NULL;
+}
+
+_kernel_oserror *resolver_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *resolver_tick(_kernel_swi_regs *r, void *pw)
+{
+  bool busy = false;
+
+  (void)r;
+  for (unsigned i = 0; i < ENTRIES; i++)
+    busy |= cache[i].used && !cache[i].done;
+  if (busy && __atomic_exchange_n(&callback_pending, 1, __ATOMIC_ACQ_REL) == 0)
+    if (_swix(OS_AddCallBack, _INR(0, 1), resolver_callback_entry, pw) != NULL)
+      callback_pending = 0;
+  return NULL;
+}
+
+/* A lookup started or answered: the status, and the hostent if 0. */
+static int lookup(const char *name, bool start, hostent_t **he)
+{
+  entry_t *e;
+  uint8_t  a[4];
+
+  *he = NULL;
+  if (name == NULL || name[0] == 0)
+    return EINVAL;
+  e = find(name);
+  if (e == NULL && (dotted(name, a) || strcmp(name, "localhost") == 0)) {
+    if ((e = new_entry(name)) == NULL)
+      return ENOMEM;
+    if (strcmp(name, "localhost") == 0)
+      a[0] = 127, a[1] = 0, a[2] = 0, a[3] = 1;
+    memcpy(e->addr[0], a, 4);
+    make_hostent(e, 1);
+    e->done = true;
+    e->status = 0;
+    e->expires = ~0ul;
+  }
+  if (e == NULL) {
+    if (!start)
+      return ENOENT;
+    if ((e = new_entry(name)) == NULL)
+      return ENOMEM;
+    process();
+  }
+  e->used_at = now_cs();
+  if (!e->done)
+    return EINPROGRESS;
+  if (e->status != 0) {
+    int s = e->status;
+    e->used = false;                        /* a failure is not kept */
+    return s;
+  }
+  *he = &e->he;
+  return 0;
+}
+
+_kernel_oserror *resolver_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  (void)cmd_tail;
+  (void)podule_base;
+  configure();
+  if (_swix(OS_CallEvery, _INR(0, 2), 9L, resolver_tick_entry, pw) == NULL)
+    ticking = true;
+  return NULL;
+}
+
+_kernel_oserror *resolver_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), resolver_tick_entry, pw);
+  (void)_swix(OS_RemoveCallBack, _INR(0, 1), resolver_callback_entry, pw);
+  if (sock >= 0)
+    (void)_swix(Socket_Close, _IN(0), sock);
+  sock = -1;
+  return NULL;
+}
+
+_kernel_oserror *resolver_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  static _kernel_oserror bad = { 0x816000, "Bad parameters to Resolver SWI" };
+  hostent_t *he = NULL;
+  int        status;
+
+  (void)pw;
+  switch (swi_offset) {
+  case 0: {                                 /* GetHostByName: waits */
+    unsigned long until = now_cs() + (ROUNDS * SERVERS + 1) * TRY_CS;
+    lock();
+    configure();
+    status = lookup((const char *)r->r[1], true, &he);
+    unlock();
+    while (status == EINPROGRESS && now_cs() < until) {
+      for (volatile int i = 0; i < 20000; i++)
+        ;
+      lock();
+      process();
+      status = lookup((const char *)r->r[1], false, &he);
+      unlock();
+    }
+    r->r[0] = status;
+    r->r[1] = (long)he;
+    return NULL;
+  }
+  case 1:                                   /* GetHost */
+  case 2:                                   /* GetCache */
+    lock();
+    if (nservers == 0)
+      configure();
+    /* An answer that has come is read now, not at the next tick: a
+     * program asking again and again otherwise waited up to a tenth of a
+     * second for each name (06/11/2026). */
+    if (swi_offset == 1)
+      process();
+    status = lookup((const char *)r->r[0], swi_offset == 1, &he);
+    unlock();
+    r->r[0] = status;
+    r->r[1] = (long)he;
+    return NULL;
+  case 3:                                   /* CacheControl */
+    lock();
+    if (r->r[0] == 0)
+      for (unsigned i = 0; i < ENTRIES; i++)
+        if (cache[i].done)
+          cache[i].used = false;
+    unlock();
+    return NULL;
+  default:
+    return &bad;
+  }
+}
+
+_kernel_oserror *resolver_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char line[120];
+
+  (void)arg_string;
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  lock();
+  configure();
+  unlock();
+  {
+    size_t at = (size_t)snprintf(line, sizeof line, "Resolver: %u name server%s", nservers,
+                                 nservers == 1 ? "" : "s");
+    for (unsigned i = 0; i < nservers && at < sizeof line - 20; i++)
+      at += (size_t)snprintf(line + at, sizeof line - at, "%s%u.%u.%u.%u", i == 0 ? ": " : ", ",
+                             (unsigned)(servers[i] >> 24), (unsigned)(servers[i] >> 16 & 255),
+                             (unsigned)(servers[i] >> 8 & 255), (unsigned)(servers[i] & 255));
+    if (domain[0] != 0 && at < sizeof line - 20)
+      snprintf(line + at, sizeof line - at, "; local domain %s", domain);
+  }
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+  return NULL;
+}

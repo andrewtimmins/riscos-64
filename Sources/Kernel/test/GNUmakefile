@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# The kernel's test modules, TestLegacy, TestSMP and TestApp, which the
-# kernel's self-test calls (c.testmodules), built as any module is: cmhg,
+# The kernel's test modules, TestLegacy and TestSMP, which the
+# kernel's self-test calls (c.testmodules), and TestPDriver, which the
+# DrawFile self-test declares fonts to (c.testdrawfile), built as any
+# module is: cmhg,
 # the C library, GNU ld with Tools.mk.module/ld, then modlink; and
 # TestProg, a program, built as any program is (Tools.mk.program/ld).
 # Images.BCM2837 puts the modules in the image as ROM modules, and
-# TestLegacy carries TestProg, TestSMP and TestApp as files.
+# TestLegacy carries TestProg and TestSMP as files, and the !TestApp
+# application.
 #
 #   gmake          build them all, in work
 #   gmake clean
@@ -29,8 +32,8 @@ BIN      := $(TOOLS)/work/bin
 CLIB     := ../../Lib/CLib
 WORK     := work
 OBJ      := $(WORK)/o
-MODULES  := TestLegacy TestSMP TestApp
-PROGRAMS := TestProg TestDyn TestInterp
+MODULES  := TestLegacy TestSMP TestPDriver
+PROGRAMS := TestProg TestApp TestDyn TestInterp
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(CLIB)/$(WORK)/inc
 
@@ -68,10 +71,18 @@ $(OBJ)/testlegacy.o: c/testlegacy $(OBJ)/TestLegacyHdr.h | libraries
 $(OBJ)/testsmp.o: c/testsmp $(OBJ)/TestSMPHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
-$(OBJ)/testapp.o: c/testapp $(OBJ)/TestAppHdr.h | libraries
+$(OBJ)/testpdriver.o: c/testpdriver $(OBJ)/TestPDriverHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
-$(OBJ)/testprog.o: c/testprog | libraries
+$(OBJ)/testapp.o: c/testapp | libraries
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# TestProg calls TestSMP's SWIs by name, from SWIs as swigen makes them.
+$(OBJ)/testswis.h: SWIs | tools
+	@mkdir -p $(OBJ)
+	$(BIN)/swigen -n $@ SWIs
+
+$(OBJ)/testprog.o: c/testprog $(OBJ)/testswis.h | libraries
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
@@ -81,10 +92,10 @@ $(WORK)/TestProg: $(OBJ)/testprog.o $(PROGRAM_LD) $(LIBRARIES)
 	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/testprog.o \
 	      $(LIBRARIES) $(LIBGCC)
 
-# TestLegacy carries TestProg and copies of TestSMP and TestApp as files,
-# typed by their names' suffixes (Tools.resgen), for the self-tests to run
-# and load (TestProg without its debugging information):
-# Resources:$.Resources.Test.TestProg (&E1F), .TestSMP and .TestApp (&FFA).
+# TestLegacy carries TestProg and a copy of TestSMP as files, typed by
+# their names' suffixes (Tools.resgen), for the self-tests to run and
+# load (TestProg without its debugging information):
+# Resources:$.Resources.Test.TestProg (&E1F) and .TestSMP (&FFA).
 $(WORK)/TestProg,e1f: $(WORK)/TestProg
 	$(CROSS)strip -o $@ $<
 
@@ -117,16 +128,30 @@ $(WORK)/TestDyn,e1f: $(WORK)/TestDyn
 
 RES_NAME  := TestLegacy
 RES_FILES :=
+# TestLegacy carries the test files and the !TestApp application, which
+# is what puts an application in Resources:$$.Apps for the Apps icon on
+# the icon bar to show (FileSys.ResFiler).  An application directory is
+# its files: ResourceFS has no directories of its own, and a directory
+# there exists because something in it does.
 RES_EXTRA := $(WORK)/TestProg,e1f Resources.Test.TestProg \
              $(WORK)/TestSMP,ffa Resources.Test.TestSMP \
-             $(WORK)/TestApp,ffa Resources.Test.TestApp \
+             $(WORK)/TestPDriver,ffa Resources.Test.TestPDriver \
              $(WORK)/TestInterp Resources.Test.TestInterp \
-             $(WORK)/TestDyn,e1f Resources.Test.TestDyn
+             $(WORK)/TestDyn,e1f Resources.Test.TestDyn \
+             $(WORK)/TestApp,e1f Resources.Test.!TestApp.TestApp \
+             Resources/Apps/!Run,feb Resources.Test.!TestApp.!Run \
+             Resources/Apps/!Boot,feb Resources.Test.!TestApp.!Boot \
+             $(WORK)/!Sprites,ff9 Resources.Test.!TestApp.!Sprites
+# !TestApp is a test fixture (c.testprocesses, c.testfiler and the card
+# boot tests run it), so it stays in the ROM, but under Resources.Test
+# where the Apps window does not show it: Andy, 12/11/2026, "can we not
+# have these in rom/firmware but on the sd card instead" was about the
+# Apps window.  The card carries a user copy as $.Apps.!TestApp.
 include $(TOOLS)/mk/resources.mk
 
 # Named, so they are never taken as intermediate files (.SECONDARY above),
 # which make would not remake once gone.
-all: $(RES_SOURCES)
+all: $(RES_SOURCES) $(WORK)/TestApp,e1f $(WORK)/!Sprites,ff9
 
 # Floating point, which TestApp checks: assembled apart from the C, which
 # is -mgeneral-regs-only as all the tree's is.
@@ -139,14 +164,33 @@ $(WORK)/TestLegacy.elf: $(OBJ)/TestLegacyHdr.o $(OBJ)/testlegacy.o $(OBJ)/resour
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJ)/TestLegacyHdr.o \
 	      $(OBJ)/testlegacy.o $(OBJ)/resources.s.o $(LIBRARIES) $(LIBGCC)
 
-$(WORK)/TestApp.elf: $(OBJ)/TestAppHdr.o $(OBJ)/testapp.o $(OBJ)/testappfp.o \
-                     $(TOOLS)/mk/module.ld $(LIBRARIES)
-	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJ)/TestAppHdr.o \
+# TestApp, a program: an application, not a module.  It is built like
+# any other program and shipped as !TestApp, with the !Run and !Boot that
+# make an application directory an application.
+$(WORK)/TestApp: $(OBJ)/testapp.o $(OBJ)/testappfp.o $(PROGRAM_LD) $(LIBRARIES)
+	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ \
 	      $(OBJ)/testapp.o $(OBJ)/testappfp.o $(LIBRARIES) $(LIBGCC)
+
+$(WORK)/TestApp,e1f: $(WORK)/TestApp
+	$(CROSS)strip -o $@ $<
+
+# The application's icon, made here rather than kept as a binary in the
+# tree, so that what is in it can be read (Resources.Apps.mksprites).
+$(WORK)/!Sprites,ff9: Resources/Apps/mksprites
+	@mkdir -p $(WORK)
+	python3 $< $@
 
 $(WORK)/TestSMP.elf: $(OBJ)/TestSMPHdr.o $(OBJ)/testsmp.o $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJ)/TestSMPHdr.o \
 	      $(OBJ)/testsmp.o $(LIBRARIES) $(LIBGCC)
+
+# TestPDriver, only ever a file in TestLegacy (above), never a ROM module:
+# a printer driver's chunk in the ROM would tell every program there is a
+# printer.
+$(WORK)/TestPDriver.elf: $(OBJ)/TestPDriverHdr.o $(OBJ)/testpdriver.o $(TOOLS)/mk/module.ld \
+                         $(LIBRARIES)
+	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJ)/TestPDriverHdr.o \
+	      $(OBJ)/testpdriver.o $(LIBRARIES) $(LIBGCC)
 
 $(WORK)/%: $(WORK)/%.elf | tools
 	$(BIN)/modlink -o $@ $<

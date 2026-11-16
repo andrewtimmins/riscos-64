@@ -33,6 +33,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "kernel.h"
 #include "sdcard.h"
@@ -50,6 +51,7 @@
 
 static volatile uint8_t *regs;
 static uint32_t          base_clock;
+static uint32_t          sdclk;          /* what set_clock last gave the card, Hz */
 static sdcard_t          card;
 
 static uint32_t read32(unsigned at)
@@ -57,9 +59,43 @@ static uint32_t read32(unsigned at)
   return *(const volatile uint32_t *)(regs + at);
 }
 
+/* The BCM2835's controller loses a register write that comes within two
+ * SD clock cycles of the one before it (the 32-bit HAL's WriteRegister,
+ * HAL_BCM2835 s.SDIO: "we have to leave 2 SDCLK cycles between each
+ * SDHCI register write, except for those to the data port").  Each
+ * write waits for that gap, counted on the generic counter as the
+ * original's CalcTimings counts it: 2 * (counter / SDCLK) rounded up,
+ * plus one for the tick already partly gone.  Without it the second
+ * clear of the interrupt register at the start of every write was lost,
+ * so the buffer-ready bit stayed set and the second block of a
+ * multi-block write was pushed before the controller had room for it. */
+static uint64_t last_write;
+static uint64_t write_gap;
+
+static uint64_t counter(void)
+{
+  uint64_t v;
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+  return v;
+}
+
+static void set_write_gap(uint32_t clk)
+{
+  uint64_t hz;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+  if (clk == 0)
+    clk = 1;
+  write_gap = (2 * hz + clk - 1) / clk + 1;
+}
+
 static void write32(unsigned at, uint32_t value)
 {
+  if (at != SDHCI_DATA)
+    while (counter() - last_write < write_gap)
+      ;
   *(volatile uint32_t *)(regs + at) = value;
+  if (at != SDHCI_DATA)
+    last_write = counter();
 }
 
 static _kernel_oserror timed_out = { 0x4F0, "SD: the card controller did not answer" };
@@ -68,26 +104,79 @@ static _kernel_oserror failed    = { 0x4F2, "SD: the card refused a command" };
 static _kernel_oserror bad_read  = { 0x4F3, "SD: a read from the card failed" };
 static _kernel_oserror bad_write = { 0x4F4, "SD: a write to the card failed" };
 
+/* Centiseconds from the generic timer, the counter OS_ReadMonotonicTime
+ * is made from, without a SWI on every turn of a wait (as c.sdhost's;
+ * 05/11/2026).  Only differences are used. */
+static long now_cs(void)
+{
+  uint64_t f, c;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(c) : : "memory");
+  return f >= 100u ? (long)(c / (f / 100u)) : 0;
+}
+
 /* Roughly this many centiseconds, for the waits the card needs. */
 static void wait_centiseconds(unsigned cs)
 {
   long start = 0, now = 0;
 
-  if (_swix(OS_ReadMonotonicTime, _OUT(0), &start) != NULL)
-    return;
+  start = now_cs();
   do {
-    if (_swix(OS_ReadMonotonicTime, _OUT(0), &now) != NULL)
-      return;
+    now = now_cs();
   } while ((unsigned long)(now - start) < cs);
 }
 
+/* Waits are by the clock, not by a count of register reads: a card that is
+ * programming the block before takes tens of milliseconds, sometimes
+ * hundreds, before it will take the next, and a count of reads that was
+ * plenty for the emulator was 50 to 100 ms on the board, which is why
+ * every multi-block write failed there while single blocks worked.  The
+ * SD specification allows 250 ms for a write and 100 ms for a read; a
+ * second covers both with room. */
+#define WRITE_WAIT_CS 300u
+#define WAIT_CS 10u
+
 static bool wait_for(unsigned at, uint32_t bits, bool set)
 {
-  for (unsigned i = 0; i < TRIES; i++)
+  long start = 0, now = 0;
+
+  for (unsigned i = 0; i < 10000; i++)
     if (((read32(at) & bits) != 0) == set)
       return true;
-  return false;
+  start = now_cs();
+  for (;;) {
+    if (((read32(at) & bits) != 0) == set)
+      return true;
+    now = now_cs();
+    if ((unsigned long)(now - start) >= WAIT_CS)
+      return false;
+  }
 }
+
+/* The same, for the interrupt register: any of the bits in wanted. */
+static long waited_cs;                  /* how long the last wait took */
+
+static uint32_t wait_interrupt_for(uint32_t wanted, unsigned limit_cs)
+{
+  long     start = 0, now = 0;
+  uint32_t state = 0;
+
+  waited_cs = 0;
+  for (unsigned i = 0; i < 10000; i++)
+    if (((state = read32(SDHCI_INTERRUPT)) & wanted) != 0)
+      return state;
+  start = now_cs();
+  for (;;) {
+    now = now_cs();
+    waited_cs = now - start;
+    if (((state = read32(SDHCI_INTERRUPT)) & wanted) != 0)
+      return state;
+    if ((unsigned long)waited_cs >= limit_cs)
+      return state;
+  }
+}
+
 
 /* --- commands ------------------------------------------------------------- */
 
@@ -115,12 +204,25 @@ static _kernel_oserror *command(unsigned index, uint32_t argument, uint32_t flag
     if ((state & (INT_CMD_DONE | INT_ERR)) != 0)
       break;
   }
-  if ((state & INT_CMD_DONE) == 0) {
+  if ((state & INT_CMD_DONE) == 0 || (state & INT_ERROR_MASK) != 0) {
+    /* Said aloud once the card is known: a command the controller or
+     * the card refused is the one failure the data path cannot explain.
+     * During identification refusals are expected (CMD8 from a card
+     * older than version 2, CMD55 and ACMD41 while it powers up) and
+     * are not said. */
+    char line[160];
+    if (card.present)
+    snprintf(line, sizeof line,
+             "SD: command %u with &%08X did not complete: INTERRUPT &%08X, STATUS &%08X, RESP0 &%08X",
+             index, (unsigned)argument, (unsigned)state, (unsigned)read32(SDHCI_STATUS),
+             (unsigned)read32(SDHCI_RESP0));
+    if (card.present) {
+      _swix(OS_Write0, _IN(0), line);
+      _swix(OS_NewLine, 0);
+    }
     write32(SDHCI_INTERRUPT, INT_ALL);
-    return (state & INT_CTO_ERR) != 0 ? &no_card : &timed_out;
-  }
-  if ((state & INT_ERROR_MASK) != 0) {
-    write32(SDHCI_INTERRUPT, INT_ALL);
+    if ((state & INT_CMD_DONE) == 0)
+      return (state & INT_CTO_ERR) != 0 ? &no_card : &timed_out;
     return &failed;
   }
   write32(SDHCI_INTERRUPT, INT_CMD_DONE);
@@ -164,6 +266,9 @@ static _kernel_oserror *set_clock(uint32_t wanted)
   if (base_clock / (divisor * 2) > wanted)
     divisor = 0x3FF;
 
+  /* A long gap between writes while the clock is being changed, as the
+   * original's SetSDCLK (MIN_SDCLK), then the gap the new clock needs. */
+  set_write_gap(400000);
   control = read32(SDHCI_CONTROL1);
   control &= ~(CONTROL1_CLK_EN | CONTROL1_CLK_FREQ8(0xFF) | CONTROL1_CLK_FREQ_MS2(0x300));
   write32(SDHCI_CONTROL1, control);
@@ -176,6 +281,8 @@ static _kernel_oserror *set_clock(uint32_t wanted)
     return &timed_out;
   write32(SDHCI_CONTROL1, read32(SDHCI_CONTROL1) | CONTROL1_CLK_EN);
   wait_centiseconds(1);
+  sdclk = base_clock / (divisor * 2);
+  set_write_gap(sdclk);
   return NULL;
 }
 
@@ -231,6 +338,8 @@ static _kernel_oserror *reset_controller(void)
   write32(SDHCI_IRPT_MASK, INT_ALL);
   return set_clock(400000);               /* cards are identified slowly */
 }
+
+static bool switch_to_high_speed(void);
 
 static _kernel_oserror *identify(void)
 {
@@ -308,6 +417,22 @@ static _kernel_oserror *identify(void)
     write32(SDHCI_CONTROL0, read32(SDHCI_CONTROL0) | CONTROL0_HCTL_DWIDTH);
   (void)set_clock(25000000);
 
+  /* Then 50 MHz if the card can switch to high speed, as the original's
+   * probe does after the bus width; a card that cannot, or a switch that
+   * fails, stays at 25 MHz.  The card is marked present first so that
+   * the status block is read through the same checks as a sector. */
+  card.present = true;
+  if (switch_to_high_speed()) {
+    card.high_speed = true;
+    if (set_clock(50000000) != NULL) {
+      /* Should not happen; the card is in high speed mode but 25 MHz is
+       * inside what that mode allows, so drop back to it. */
+      card.high_speed = false;
+      (void)set_clock(25000000);
+    }
+  }
+  card.clock = sdclk;
+
   card.present = true;
   return NULL;
 }
@@ -319,6 +444,26 @@ static _kernel_oserror *identify(void)
 static uint32_t address_of(uint64_t sector)
 {
   return card.high_capacity ? (uint32_t)sector : (uint32_t)(sector * 512);
+}
+
+/* After a data transfer that did not complete: the command and data
+ * lines are reset and a multi-block transfer is told to stop, as every
+ * SDHCI driver does on an error (the original SDIODriver's reset path in
+ * c.op, "goto reset"), so that the next command finds the controller
+ * idle.  Without this the DAT line stayed inhibited and every read after
+ * a failed write on a Pi 3B+ reported "could not be read". */
+#ifndef CMD_STOP_TRANSMISSION
+#define CMD_STOP_TRANSMISSION 12u  /* CMD12, ends a multi-block transfer */
+#endif
+static void recover(uint32_t count)
+{
+  write32(SDHCI_INTERRUPT, INT_ALL);
+  write32(SDHCI_CONTROL1, read32(SDHCI_CONTROL1) | CONTROL1_SRST_CMD | CONTROL1_SRST_DATA);
+  (void)wait_for(SDHCI_CONTROL1, CONTROL1_SRST_CMD | CONTROL1_SRST_DATA, false);
+  if (count > 1)
+    (void)command(CMD_STOP_TRANSMISSION, 0,
+                  CMDTM_RSPNS_48BUSY | CMDTM_CRCCHK_EN | CMDTM_IXCHK_EN, NULL);
+  write32(SDHCI_INTERRUPT, INT_ALL);
 }
 
 static _kernel_oserror *transfer(uint64_t sector, uint32_t count, void *buffer, bool write)
@@ -352,15 +497,19 @@ static _kernel_oserror *transfer(uint64_t sector, uint32_t count, void *buffer, 
     uint32_t want = write ? INT_WRITE_RDY : INT_READ_RDY;
     uint32_t state = 0;
 
-    for (unsigned i = 0; i < TRIES; i++) {
-      state = read32(SDHCI_INTERRUPT);
-      if ((state & (want | INT_ERR)) != 0)
-        break;
-    }
-    if ((state & want) == 0)
-      return write ? &bad_write : &bad_read;
-    if ((state & INT_ERROR_MASK) != 0) {
-      write32(SDHCI_INTERRUPT, INT_ALL);
+    state = wait_interrupt_for(want | INT_ERR, write ? WRITE_WAIT_CS : WAIT_CS);
+    if ((state & want) == 0 || (state & INT_ERROR_MASK) != 0) {
+      /* Which block, and what the controller said: the board's answer to
+       * why a multi-block write fails where a single block does not. */
+      char line[160];
+      snprintf(line, sizeof line,
+               "SD: %s of block %u of %u at sector %llu stopped: INTERRUPT &%08X, STATUS &%08X, "
+               "RESP0 &%08X", write ? "write" : "read", block + 1, (unsigned)count,
+               (unsigned long long)sector, (unsigned)state, (unsigned)read32(SDHCI_STATUS),
+               (unsigned)read32(SDHCI_RESP0));
+      _swix(OS_Write0, _IN(0), line);
+      _swix(OS_NewLine, 0);
+      recover(count);
       return write ? &bad_write : &bad_read;
     }
     write32(SDHCI_INTERRUPT, want);
@@ -374,15 +523,149 @@ static _kernel_oserror *transfer(uint64_t sector, uint32_t count, void *buffer, 
   }
 
   /* The transfer as a whole, which for several blocks includes the stop
-   * the controller sent itself. */
-  for (unsigned i = 0; i < TRIES; i++) {
-    uint32_t state = read32(SDHCI_INTERRUPT);
-    if ((state & (INT_DATA_DONE | INT_ERR)) != 0) {
-      write32(SDHCI_INTERRUPT, INT_ALL);
-      return (state & INT_DATA_DONE) != 0 ? NULL : (write ? &bad_write : &bad_read);
+   * the controller sent itself.  A write ends only when the card has
+   * finished programming, which it says by holding DAT0 low: the SD
+   * specification allows 250 ms, and a Pi 3B+'s card was seen to take
+   * more than 100 ms on a single sector, so a write is given 3 s, and
+   * the first few slow ones are reported with their time. */
+  {
+    static unsigned slow_said;
+    uint32_t state = wait_interrupt_for(INT_DATA_DONE | INT_ERR, write ? WRITE_WAIT_CS : WAIT_CS);
+    if (write && (state & INT_DATA_DONE) != 0 && waited_cs >= 5 && slow_said < 4) {
+      char line[120];
+      slow_said++;
+      snprintf(line, sizeof line, "SD: write of %u blocks at sector %llu took %ld cs",
+               (unsigned)count, (unsigned long long)sector, waited_cs);
+      _swix(OS_Write0, _IN(0), line);
+      _swix(OS_NewLine, 0);
     }
+    if ((state & INT_DATA_DONE) == 0 || (state & INT_ERROR_MASK) != 0) {
+      char line[160];
+      snprintf(line, sizeof line,
+               "SD: %s of %u blocks at sector %llu did not finish: INTERRUPT &%08X, STATUS &%08X",
+               write ? "write" : "read", (unsigned)count, (unsigned long long)sector,
+               (unsigned)state, (unsigned)read32(SDHCI_STATUS));
+      _swix(OS_Write0, _IN(0), line);
+      _swix(OS_NewLine, 0);
+    }
+    if ((state & INT_DATA_DONE) != 0 && (state & INT_ERROR_MASK) == 0) {
+      write32(SDHCI_INTERRUPT, INT_ALL);
+      return NULL;
+    }
+    recover(count);
+    return write ? &bad_write : &bad_read;
   }
-  return write ? &bad_write : &bad_read;
+}
+
+/* --- high speed ----------------------------------------------------------- */
+
+/* CMD6, SWITCH_FUNC, and what it answers with: a 64-byte status block
+ * on the data lines (SDIODriver h.cardreg and c.probe).  The block is
+ * big-endian, so a bit of it is found as the original's GET_CMD6_BYTE
+ * finds it: byte (512 - bit) / 8 - 1. */
+#define SWITCH_FUNC_MODE_CHECK     (0u << 31)
+#define SWITCH_FUNC_MODE_SWITCH    (1u << 31)
+#define SWITCH_FUNC_FG1RESULT      376u      /* function group 1's result, 4 bits */
+#define SWITCH_FUNC_FG1RESULT_MASK 0xFu
+#define SWITCH_FUNC_FG1INFO0_BYTE  400u      /* group 1's supported functions */
+#define SWITCH_FUNC_FG1INFO1_BYTE  408u
+#define ACCESS_MODE_SDR12          0u
+#define ACCESS_MODE_SDR25          1u        /* high speed, 50 MHz */
+#define ACCESS_MODE_NO_CHANGE      15u
+#define SWITCH_FUNCTION_TIMEOUT    100u      /* cs, as the original's */
+#define CMD6_BYTE(buffer, bit)     ((uint32_t)(buffer)[(512u - (bit)) / 8u - 1u])
+
+/* CSD_CCC is CSD bits 95 to 84; class 10 (switch) is bit 94, which is
+ * RESP2 bit 22 in the layout sectors_from_csd describes. */
+#define CSD_CCC_SWITCH(csd)        (((csd)[2] >> 22) & 1u)
+
+/* One command that answers with a short block on the data lines, read a
+ * word at a time as transfer reads a sector. */
+static _kernel_oserror *read_short_block(unsigned index, uint32_t argument, unsigned bytes,
+                                         uint8_t *to)
+{
+  _kernel_oserror *e;
+  uint32_t         state;
+
+  write32(SDHCI_BLKSIZECNT, (1u << 16) | bytes);
+  e = command(index, argument,
+              CMDTM_ISDATA | CMDTM_RSPNS_48 | CMDTM_CRCCHK_EN | CMDTM_IXCHK_EN |
+              CMDTM_DAT_DIR_READ, NULL);
+  if (e != NULL)
+    return e;
+  state = wait_interrupt_for(INT_READ_RDY | INT_ERR, WAIT_CS);
+  if ((state & INT_READ_RDY) == 0 || (state & INT_ERROR_MASK) != 0) {
+    recover(1);
+    return &bad_read;
+  }
+  write32(SDHCI_INTERRUPT, INT_READ_RDY);
+  for (unsigned i = 0; i < bytes; i += 4) {
+    uint32_t w = read32(SDHCI_DATA);
+    memcpy(to + i, &w, 4);
+  }
+  state = wait_interrupt_for(INT_DATA_DONE | INT_ERR, WAIT_CS);
+  if ((state & INT_DATA_DONE) == 0 || (state & INT_ERROR_MASK) != 0) {
+    recover(1);
+    return &bad_read;
+  }
+  write32(SDHCI_INTERRUPT, INT_ALL);
+  return NULL;
+}
+
+/* Is the card able to run at 50 MHz, and if so switch it there: the SD
+ * memory card part of SDIODriver c.probe's high speed negotiation, cut to
+ * the one mode this controller can use.  Whether the card knows CMD6 is
+ * taken from the CSD's command classes, which is what the original
+ * falls back on when it has no SCR.  The check (mode 0) says which access
+ * modes group 1 supports; if SDR25 is one, the switch (mode 1) is asked
+ * for until the card reports it done or a second has passed, as the
+ * original does, because some cards take more than one go.  Returns
+ * true if the card is now in high speed mode.
+ *
+ * The controller's high speed enable bit (CONTROL0 HCTL_HS_EN, the
+ * original's HC1_HSE) is deliberately not set: the original's notes
+ * (c.probe, "Deal with the high-speed enable bit") found the BCM2835
+ * corrupts writes on some cards with it, and Linux's driver for this
+ * controller sets SDHCI_QUIRK_NO_HISPD_BIT.  Only the clock changes. */
+static bool switch_to_high_speed(void)
+{
+  uint8_t          buffer[64];
+  uint32_t         info, result = ACCESS_MODE_SDR12;
+  long             start = 0, now = 0;
+  _kernel_oserror *e;
+
+  if (!CSD_CCC_SWITCH(card.csd))
+    return false;
+  e = read_short_block(CMD_SWITCH_FUNC, SWITCH_FUNC_MODE_CHECK | 0xFFFFFFu, sizeof buffer,
+                       buffer);
+  if (e != NULL)
+    return false;
+  info = CMD6_BYTE(buffer, SWITCH_FUNC_FG1INFO1_BYTE) << 8 |
+         CMD6_BYTE(buffer, SWITCH_FUNC_FG1INFO0_BYTE);
+  /* The original's sanity check: SDR12 and "no change" are always there. */
+  if ((((1u << ACCESS_MODE_SDR12) | (1u << ACCESS_MODE_NO_CHANGE)) & ~info) != 0)
+    return false;
+  if ((info & (1u << ACCESS_MODE_SDR25)) == 0)
+    return false;
+
+  start = now_cs();
+  for (;;) {
+    e = read_short_block(CMD_SWITCH_FUNC,
+                         SWITCH_FUNC_MODE_SWITCH | 0xFFFFF0u | ACCESS_MODE_SDR25,
+                         sizeof buffer, buffer);
+    if (e != NULL)
+      return false;
+    result = CMD6_BYTE(buffer, SWITCH_FUNC_FG1RESULT) & SWITCH_FUNC_FG1RESULT_MASK;
+    if (result == ACCESS_MODE_SDR25)
+      break;
+    now = now_cs();
+    if ((unsigned long)(now - start) > SWITCH_FUNCTION_TIMEOUT)
+      return false;
+  }
+  /* Eight clocks before anything else (the original's POST_SWITCH_DELAY,
+   * 8 cycles at 400 kHz, 20 us); a centisecond covers it. */
+  wait_centiseconds(1);
+  return true;
 }
 
 /* --- what the rest of the module uses ------------------------------------- */
@@ -391,6 +674,7 @@ _kernel_oserror *sdhci_start(uint64_t at, uint32_t clock)
 {
   regs = (volatile uint8_t *)(uintptr_t)at;
   base_clock = clock;
+  set_write_gap(400000);
   {
     _kernel_oserror *e = reset_controller();
     return e != NULL ? e : identify();

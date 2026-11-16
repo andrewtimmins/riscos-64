@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 CLIB     := ../../Lib/CLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := sd sdhci
+SOURCES  := sd sdhci sdhost bcmdma
 OBJECTS  := $(OBJ)/SDHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc

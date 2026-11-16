@@ -32,11 +32,11 @@ INC      := $(WORK)/inc
 EXPORT   := $(WORK)/export
 
 C_SOURCES := start hal cpu ram pages mmu exception spinlock console log riscoslock \
-             swi oserror output clock stacks thread sched irq tick smp ipi heap area vspace module devices \
-             input osbyte cli commands supervisor process environment \
-             memcheck mutex vectors filing vfscore vfserror vfsfile block osvfs elf osprocess osthread futex osclock deadline timers ticker tasktimers osdebug debugpoints terminal osdescriptor ospath pipe epoll vm osvm pagecache fork convert swiname events upcall sysinfo confirm printer prettyprint readargs datetime heapsort callback dynamicarea memory screen mouse vdu sigqueue signal sigframe ossignal taskgroups kmessages \
-             sysvars sysvarboot gstrans substargs evaluate varcommands taskcommands \
-             testswis testthreads testmodules testprocesses testfiles testspecial testmessages testvars testrun testtasks testprogthreads testsignals testtimers testdebug testconvert testplatform testpretty testreadargs testdatetime testheapsort testcallback testdynamicarea testmemory teststring testscreen
+             swi oserror output clock stacks thread sched irq tick smp ipi profile heap area area32 vspace module devices \
+             input inkeytran osbyte cmos configure cli commands execspool supervisor process environment \
+             memcheck mutex vectors aborttrap filing vfscore vfserror vfsfile loaderdisc trytidy block blockcache osvfs elf osprocess osthread futex osclock deadline timers ticker worker tasktimers osdebug debugpoints watch terminal osdescriptor ospath pipe pty epoll filelocks random vm osvm pagecache fork convert swiname events upcall sysinfo confirm printer prettyprint readargs datetime rtcword intervaltimer heapsort callback dynamicarea memory screen mouse mousebuf inputword vdu sigqueue signal sigframe ossignal taskgroups kmessages \
+             bootscreen sysvars sysvarboot gstrans substargs evaluate varcommands reboot watchdog taskcommands \
+             testswis testthreads testmodules testprocesses testfiles testspecial testmountpoint testmessages testvars testrun testtasks testprogthreads testsignals testtimers testdebug testconvert testplatform testpretty testreadargs testdatetime testheapsort testcallback testaborttrap testpicture testcolour testhourglass testdragasprite testdragan testtaskwindow testfilerswis testshellcli testexec testdynamicarea testmemory teststring testscreen testplot testpinboard testmouse testpointer testsprite testspritedata testvdu5 testblock testfont testdraw testfiler testsplash testvideo testconsole testsquash testsquashdata testusage testfree testmimemap testmimemapdata testfontpath testdrawfile testdrawfiledata teststack testv3d testbluetooth
 S_SOURCES := header mmu switch secondary modcall user testsort testhandler
 
 # A test build: its own objects and ELF, and c.testfault.

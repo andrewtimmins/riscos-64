@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 CLIB     := ../../Lib/CLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module fat dir name time exfat exdir exname
+SOURCES  := module fat dir name time exfat exdir exname free
 OBJECTS  := $(OBJ)/FATFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc

@@ -1,0 +1,98 @@
+/* Directories and names: listing, the current directory, making,
+ * removing, renaming and linking, on OS_Path and OS_Descriptor 19
+ * (Doc.Interface.Programs, "Files and I/O"). */
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include "syscall.h"
+#include "riscos.h"
+
+enum {
+	P_CURRENT = 5, P_MKDIRAT = 8, P_REMOVEAT = 9, P_RENAMEAT = 10, P_LINK = 11,
+	P_SYMLINK = 12, P_READLINK = 13,
+};
+
+#define D_READDIRECTORY 19   /* OS_Descriptor 19: getdents64's records */
+
+static long dirfd_of(long fd)
+{
+	return fd == AT_FDCWD ? -1 : fd;
+}
+
+static long path(long reason, long r1, long r2, long r3, long r6, long r7, long *out)
+{
+	long r[10], e;
+	__riscos_regs(r);
+	r[0] = reason; r[1] = r1; r[2] = r2; r[3] = r3; r[6] = r6; r[7] = r7;
+	if ((e = __riscos_call(OS_Path, r)) < 0) return e;
+	if (out) *out = r[0];
+	return 0;
+}
+
+static long current(char *buffer, size_t size)
+{
+	char where[4096];
+	size_t length;
+	long e;
+
+	if ((e = path(P_CURRENT, 0, (long)where, sizeof where, 0, 0, NULL)) < 0) return e;
+	length = strnlen(where, sizeof where);
+	if (length + 1 > size) return -ERANGE;
+	memcpy(buffer, where, length + 1);
+	return (long)length + 1;
+}
+
+hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, long f)
+{
+	long r[10], err;
+
+	(void)f;
+	switch (n) {
+	case SYS_getdents64:
+		if (RISCOS_IS_SOCKET(a)) return -ENOTDIR;
+		__riscos_regs(r);
+		r[0] = D_READDIRECTORY; r[1] = a; r[2] = b; r[3] = c;
+		if ((err = __riscos_call(OS_Descriptor, r)) < 0) return err;
+		return r[0];
+	case SYS_getcwd:
+		return current((char *)a, (size_t)b);
+	case SYS_chdir:
+		return path(P_CURRENT, 1, a, 0, 0, 0, NULL);
+	case SYS_fchdir:
+		/* The current directory is set by name; a descriptor has none
+		 * the kernel gives back. */
+		return -ENOSYS;
+	case SYS_mkdirat:
+		return path(P_MKDIRAT, b, c & 07777, 0, dirfd_of(a), 0, NULL);
+	case SYS_unlinkat:
+		/* Remove takes a file or an empty directory alike; AT_REMOVEDIR
+		 * only says which the caller expects. */
+		if (c & ~AT_REMOVEDIR) return -EINVAL;
+		return path(P_REMOVEAT, b, 0, 0, dirfd_of(a), 0, NULL);
+	case SYS_renameat:
+		return path(P_RENAMEAT, b, d, 0, dirfd_of(a), dirfd_of(c), NULL);
+	case SYS_renameat2:
+		if (e != 0) return -EINVAL;           /* RENAME_NOREPLACE and the rest */
+		return path(P_RENAMEAT, b, d, 0, dirfd_of(a), dirfd_of(c), NULL);
+	case SYS_linkat:
+		if (e & ~AT_SYMLINK_FOLLOW) return -EINVAL;
+		if (e & AT_SYMLINK_FOLLOW) return -ENOSYS;   /* the kernel never follows */
+		return path(P_LINK, b, d, 0, dirfd_of(a), dirfd_of(c), NULL);
+	case SYS_symlinkat:
+		return path(P_SYMLINK, a, c, 0, 0, dirfd_of(b), NULL);
+	case SYS_readlinkat: {
+		long got;
+		if (d <= 0) return -EINVAL;
+		if ((err = path(P_READLINK, b, c, d, dirfd_of(a), 0, &got)) < 0) return err;
+		return got;
+	}
+	case SYS_mknodat:
+		/* Devices and FIFOs on a disc: not in the VFS. */
+		return -ENOSYS;
+	default:
+		return -ENOSYS;
+	}
+}

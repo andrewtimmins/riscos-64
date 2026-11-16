@@ -1,0 +1,97 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# ScreenModes (Video.UserI.ScrModes): *LoadModeFile, *SaveModeFile and
+# the modes a monitor definition file or an EDID block describes, given
+# to the OS through Service_ModeExtension and its neighbours.  Built as
+# any module is (cmhg, the C library, GNU ld with Tools.mk.module/ld,
+# then modlink), from the original's four C files, with its Messages and
+# CmdHelp given to ResourceFS as Resources.ScreenMode.Messages, where the
+# original's build puts them (Makefile, RESFSDIR).
+#
+#   gmake          build work/ScreenModes
+#   gmake clean
+
+include ../../../../Tools/mk/aarch64.mk
+
+TOOLS    := ../../../../Tools
+BIN      := $(TOOLS)/work/bin
+CLIB     := ../../../Lib/CLib
+WORK     := work
+OBJ      := $(WORK)/o
+
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ)/inc -I$(OBJ) -I$(CLIB)/$(WORK)/inc
+
+LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+
+OBJECTS  := ScrModes tables mdfsupport edidsupport
+HEADERS  := defs edidmemory edidsupport errors mdfsupport modex monitors tables
+
+.PHONY: all libraries tools clean FORCE
+.SECONDARY:
+
+all: $(WORK)/ScreenModes
+
+libraries: $(LIBRARIES)
+
+$(LIBRARIES): FORCE
+	@$(MAKE) -s -C $(patsubst %/$(WORK)/,%,$(dir $@))
+
+tools:
+	@$(MAKE) -s -C $(TOOLS)
+
+FORCE:
+
+$(OBJ)/ScrModesHdr.s $(OBJ)/ScrModesHdr.h &: cmhg/ScrModesHdr VersionNum | tools libraries
+	@mkdir -p $(OBJ)
+	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/ScrModesHdr.s -d $(OBJ)/ScrModesHdr.h cmhg/ScrModesHdr
+
+$(OBJ)/ScrModesHdr.o: $(OBJ)/ScrModesHdr.s
+	$(AS) -o $@ $<
+
+# The headers in h/ are included as "modex.h" and so on, as the
+# original's are.
+$(OBJ)/inc/%.h: h/%
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(OBJ)/%.o: c/% $(OBJ)/ScrModesHdr.h $(addprefix $(OBJ)/inc/,$(addsuffix .h,$(HEADERS))) | libraries
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# The Messages in ResourceFS are the original's Messages with its CmdHelp
+# after them, as 32-bit RISC OS's build puts them together (BuildSys
+# Makefiles.CModule, resources_cmdhelp: FAPPEND Messages CmdHelp).
+$(WORK)/Messages: Resources/UK/Messages Resources/UK/CmdHelp
+	@mkdir -p $(WORK)
+	cat Resources/UK/Messages Resources/UK/CmdHelp > $@
+
+RES_NAME  := ScreenMode
+RES_FILES :=
+RES_EXTRA := $(WORK)/Messages Resources.ScreenMode.Messages
+include $(TOOLS)/mk/resources.mk
+
+$(WORK)/ScreenModes.elf: $(OBJ)/ScrModesHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(OBJECTS))) \
+                         $(OBJ)/resources.s.o $(TOOLS)/mk/module.ld $(LIBRARIES)
+	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ \
+	      $(OBJ)/ScrModesHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(OBJECTS))) \
+	      $(OBJ)/resources.s.o $(LIBRARIES) $(LIBGCC)
+
+$(WORK)/ScreenModes: $(WORK)/ScreenModes.elf | tools
+	$(BIN)/modlink -o $@ $<
+
+-include $(wildcard $(OBJ)/*.d)
+
+clean:
+	rm -rf $(WORK)

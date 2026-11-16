@@ -1,0 +1,566 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The A2DP source (h.a2dp): the sink's audio as a sound controller
+ * device of SoundDMA's, beside the jack's (BCMSound) and the monitor's
+ * (HDMIAudio), shaped as HDMIAudio is (API 3, synchronous, stereo
+ * reversed, one channel out, no mixer; HWSupport.Sound HDMIAudio
+ * c.module):
+ *
+ *   - the device is added (OS_Hardware OSHW_DeviceAdd) once a sink's
+ *     stream is configured, with the one sampling rate the stream has,
+ *     and chosen as the default controller (Sound_SelectDefaultController,
+ *     as pulseaudio's module-switch-on-connect moves the default sink to
+ *     a headset that connects); removed when the stream goes, so SoundDMA
+ *     goes back to the controller before (Service_Hardware);
+ *   - SoundDMA's buffers (16-bit stereo words, the first channel in the
+ *     low half, as HDMIAudio and BCMSound take them) are asked for by this
+ *     module's second worker at the stream's pace: buffer k when the
+ *     clock reaches the start plus (k - 1) buffer periods, so one buffer
+ *     is always in hand (the latency is one SoundDMA buffer plus the
+ *     sink's own); each is encoded (c.sbc) and sent in media packets of
+ *     as many frames as the transport channel's MTU takes, at most 15
+ *     (A2DP 4.3.4), the RTP timestamp counting the samples;
+ *   - Sound_Enable (CustomDMAEnable) starts the stream (AVDTP Start),
+ *     disabling (PreDisable) suspends it (AVDTP Suspend), as a2dp.c and
+ *     its transport do when playback starts and stops;
+ *   - after pairing an audio device (class of device major 4), its
+ *     audio is connected at once (bluetoothd connects the profiles of a
+ *     device that was paired by the user); a bonded sink that connects
+ *     by itself is taken as acceptor (c.avdtp);
+ *   - reconnection as plugins/policy.c: a sink lost to a link timeout
+ *     (HCI reason &08) is connected again after 1, 2, 4, 8, 16, 32 and
+ *     64 s (default_intervals, default_attempts 7), each attempt a
+ *     connection, the link secured, then AVDTP. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "a2dp.h"
+#include "avdtp.h"
+#include "avrcp.h"
+#include "bt.h"
+#include "conn.h"
+#include "hci.h"
+#include "kernel.h"
+#include "pair.h"
+#include "sbc.h"
+#include "soundsys.h"
+#include "stdio.h"
+#include "store.h"
+#include "string.h"
+#include "swis.h"
+
+#define HALDeviceID_AudC_BluetoothA2DP 10u  /* after HDMIAudio's 9 */
+#define LOCATION (HALDeviceBus_Sys + HALDeviceSysBus_AHB + 0x100u)
+
+/* Buffers kept in flight ahead of the wall clock: SoundDMA's are small
+ * (1024 bytes, 5.8 ms at 44.1 kHz) and one ahead stalled 46 times in
+ * 21 s on the board (13/11/2026); eight (46 ms) streamed but stuttered
+ * while !WiFi was scanning on the same chip (14/11/2026): a Wi-Fi scan
+ * holds the radio for its dwell on each channel and the chip's own
+ * coexistence lets Bluetooth wait (brcmfmac sets nothing for A2DP:
+ * btcoex.c only tunes SCO parameters around DHCP), so the stream needs
+ * more in hand than a dwell; twenty-four is 139 ms.  Ours. */
+#define AHEAD 24u
+
+/* plugins/policy.c */
+static const unsigned reconnect_intervals[] = { 1, 2, 4, 8, 16, 32, 64 };
+#define RECONNECT_ATTEMPTS 7u
+
+static struct {
+  bool         used;
+  bdaddr_t     addr;
+  avdtp_sbc_t  cfg;
+  int          state;
+  bool         device_added, selected;
+} sink;
+
+static audio_device_t audio;
+static audio_rate_t   rate_table[1];
+static char           device_id[40];
+
+/* SoundDMA's buffers and callback (CustomDMAEnable). */
+static uint8_t               *buffers[2];
+static uint32_t               buff_size;
+static void                  *dma_param;
+static audio_dma_callback_fn *dma_callback;
+static volatile uint32_t      running, in_callback;
+
+static unsigned long worker_id;
+static void         *pw_saved;
+
+/* The encoder, and PCM left over between buffers. */
+static sbc_enc_t enc;
+static int16_t   carry[2 * 128 * 2];
+static unsigned  carried;                   /* PCM frames in carry */
+static uint32_t  timestamp;
+static struct {
+  uint64_t buffers, frames, packets, underruns, fill_ns_max, enables, disables, starts, starts_ok, work_runs;
+  /* the stutter's instruments (14/11/2026): where the time goes per buffer */
+  uint64_t fill_us_sum, fill_us_max, encode_us_sum, encode_us_max, send_us_sum, send_us_max;
+  uint64_t credit_waits, credit_wait_us_max, credit_wait_us_sum, late, late_us_max, send_fail;
+  uint64_t period_buffers, period_start;
+} stats;
+
+static struct {
+  bool     used;
+  bdaddr_t addr;
+  unsigned attempt;
+  uint64_t due;
+} reconnect;
+
+static void wake_worker(void)
+{
+  if (worker_id != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker_id);
+}
+
+/* --- the device ----------------------------------------------------------- */
+
+static int audio_activate(hal_device_t *d)
+{
+  (void)d;
+  return sink.used && sink.state >= AVDTP_CONFIGURED;
+}
+
+static void audio_null_dev(hal_device_t *d) { (void)d; }
+static int  audio_sleep(hal_device_t *d, int state) { (void)d; (void)state; return 0; }
+static void audio_null(audio_device_t *d) { (void)d; }
+
+static void audio_pre_disable(audio_device_t *d)
+{
+  (void)d;
+  stats.disables++;
+  __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+  while (__atomic_load_n(&in_callback, __ATOMIC_SEQ_CST))
+    bt_sleep_us(1000);
+  (void)avdtp_stream_suspend(&sink.addr);
+}
+
+static void audio_set_rate(audio_device_t *d, uint32_t index)
+{
+  (void)d;
+  (void)index;                              /* one rate: the stream's */
+}
+
+static _kernel_oserror *audio_custom_dma_enable(audio_device_t *d, uint32_t size, void *buffer0,
+                                                void *buffer1, void *param,
+                                                audio_dma_callback_fn *callback)
+{
+  (void)d;
+  buff_size = size & ~3u;
+  buffers[0] = buffer0;
+  buffers[1] = buffer1;
+  dma_param = param;
+  dma_callback = callback;
+  carried = 0;
+  stats.enables++;
+  __atomic_store_n(&running, 1u, __ATOMIC_SEQ_CST);
+  stats.starts++;
+  if (avdtp_stream_start(&sink.addr))
+    stats.starts_ok++;
+  wake_worker();
+  return NULL;
+}
+
+static void device_add(void)
+{
+  unsigned hz = sbc_frequency_hz(sink.cfg.frequency);
+
+  if (sink.device_added)
+    return;
+  memset(&audio, 0, sizeof audio);
+  audio.dev.type = HALDeviceType_Audio + HALDeviceAudio_AudC;
+  audio.dev.id = HALDeviceID_AudC_BluetoothA2DP;
+  audio.dev.location = LOCATION;
+  audio.dev.version = 3u << 16;
+  audio.dev.description = "Bluetooth A2DP audio controller";
+  audio.dev.activate = audio_activate;
+  audio.dev.deactivate = audio_null_dev;
+  audio.dev.reset = audio_null_dev;
+  audio.dev.sleep = audio_sleep;
+  audio.dev.device = -1;
+  audio.mixer = NULL;
+  audio.channels_out = 1;
+  audio.pre_disable = audio_pre_disable;
+  audio.post_disable = audio_null;
+  rate_table[0].frequency = hz * 1024u;
+  rate_table[0].period = (uint8_t)((1000000u + hz / 2u) / hz);
+  audio.num_rates = 1;
+  audio.rate_table = rate_table;
+  audio.set_rate = audio_set_rate;
+  audio.custom_dma_enable = audio_custom_dma_enable;
+  audio.flags = AudioFlag_StereoReverse | AudioFlag_Synchronous;
+  audio.min_buff_size = 256 * 4;
+  if (_swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceAdd) != NULL) {
+    bt_log("A2DP: the sound device could not be added");
+    return;
+  }
+  sink.device_added = true;
+  snprintf(device_id, sizeof device_id, "SoundDMA#HAL_%04X_%08X", HALDeviceID_AudC_BluetoothA2DP,
+           LOCATION);
+  bt_log("A2DP: sound device %s added, %u Hz", device_id, hz);
+}
+
+static void device_remove(void)
+{
+  if (!sink.device_added)
+    return;
+  __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+  (void)_swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceRemove);
+  sink.device_added = false;
+  sink.selected = false;
+  bt_log("A2DP: sound device removed");
+}
+
+static void device_select(void)
+{
+  _kernel_oserror *e;
+
+  if (sink.selected || !sink.device_added)
+    return;
+  if ((e = _swix(Sound_SelectDefaultController, _IN(0), device_id)) != NULL) {
+    bt_log("A2DP: Sound_SelectDefaultController: %s", e->errmess);
+    return;
+  }
+  sink.selected = true;
+  bt_log("A2DP: %s is the sound controller now (*Audio chooses otherwise)", device_id);
+}
+
+/* --- the encoder and sender (the worker) ------------------------------------ */
+
+/* A media packet, once the controller has an ACL buffer to spare beyond
+ * it: signalling answered from inside the pump (c.avdtp) must never
+ * find every buffer taken by the stream, since the pump cannot take the
+ * Number Of Completed Packets event back while it waits. */
+static void send_packet(const uint8_t *frames, size_t n, unsigned nframes)
+{
+  uint64_t t0 = bt_now_us(), until = t0 + 500000u, waited;
+
+  while (hci_acl_free() < 2 && __atomic_load_n(&running, __ATOMIC_SEQ_CST) && bt_now_us() < until) {
+    hci_pump();
+    bt_sleep_us(1000);
+  }
+  waited = bt_now_us() - t0;
+  if (waited > 1500) {
+    stats.credit_waits++;
+    stats.credit_wait_us_sum += waited;
+    if (waited > stats.credit_wait_us_max)
+      stats.credit_wait_us_max = waited;
+  }
+  if (avdtp_send_media(&sink.addr, frames, n, nframes, timestamp))
+    stats.packets++;
+  else
+    stats.send_fail++;
+}
+
+static void send_buffer(const uint8_t *pcm, unsigned bytes)
+{
+  unsigned per = sbc_frame_samples(&enc), flen = sbc_frame_length(&enc), mtu = avdtp_media_mtu(&sink.addr);
+  unsigned per_packet, nch = enc.channels;
+  const uint32_t *w = (const uint32_t *)(const void *)pcm;
+  unsigned frames_in = bytes / 4, i = 0;
+  static uint8_t packet[1100];
+  unsigned in_packet = 0, packet_len = 0;
+
+  if (mtu > sizeof packet)                  /* what one L2CAP frame of ours carries */
+    mtu = sizeof packet;
+  per_packet = mtu > 13 ? (mtu - 13) / flen : 0;
+  if (per_packet > 15)
+    per_packet = 15;
+  if (per_packet == 0)
+    return;
+  while (i < frames_in || carried >= per) {
+    /* fill the carry to one SBC frame of PCM */
+    while (carried < per && i < frames_in) {
+      uint32_t v = w[i++];
+      if (nch == 2) {
+        carry[2 * carried] = (int16_t)(v & 0xFFFFu);
+        carry[2 * carried + 1] = (int16_t)(v >> 16);
+      } else {
+        carry[carried] = (int16_t)(((int)(int16_t)(v & 0xFFFFu) + (int)(int16_t)(v >> 16)) / 2);
+      }
+      carried++;
+    }
+    if (carried < per)
+      break;
+    {
+      uint64_t t = bt_now_us();
+      (void)sbc_encode_frame(&enc, carry, packet + 13 + packet_len);
+      t = bt_now_us() - t;
+      stats.encode_us_sum += t;
+      if (t > stats.encode_us_max)
+        stats.encode_us_max = t;
+    }
+    carried = 0;
+    packet_len += flen;
+    in_packet++;
+    stats.frames++;
+    if (in_packet == per_packet) {
+      uint64_t t = bt_now_us();
+      send_packet(packet + 13, packet_len, in_packet);
+      t = bt_now_us() - t;
+      stats.send_us_sum += t;
+      if (t > stats.send_us_max)
+        stats.send_us_max = t;
+      timestamp += in_packet * per;
+      in_packet = 0;
+      packet_len = 0;
+    }
+  }
+  if (in_packet != 0) {
+    uint64_t t = bt_now_us();
+    send_packet(packet + 13, packet_len, in_packet);
+    t = bt_now_us() - t;
+    stats.send_us_sum += t;
+    if (t > stats.send_us_max)
+      stats.send_us_max = t;
+    timestamp += in_packet * per;
+  }
+}
+
+void a2dp_work(void)
+{
+  uint64_t t0, period_us;
+  unsigned k = 0, idx = 0;
+
+  stats.work_runs++;
+  if (!__atomic_load_n(&running, __ATOMIC_SEQ_CST) || sink.state != AVDTP_STREAMING ||
+      dma_callback == NULL || buff_size < 4)
+    return;
+  sbc_enc_init(&enc, sink.cfg.frequency, sink.cfg.blocks, sink.cfg.subbands, sink.cfg.mode,
+               sink.cfg.allocation, sink.cfg.bitpool);
+  carried = 0;
+  period_us = (uint64_t)(buff_size / 4) * 1000000u / sbc_frequency_hz(sink.cfg.frequency);
+  t0 = bt_now_us();
+  bt_log("A2DP: streaming: buffers of %u bytes every %u us, %u in flight, frames of %u bytes", buff_size,
+         (unsigned)period_us, AHEAD, sbc_frame_length(&enc));
+  while (__atomic_load_n(&running, __ATOMIC_SEQ_CST) && sink.state == AVDTP_STREAMING) {
+    uint64_t now = bt_now_us(), due = t0 + (k < AHEAD ? 0 : (k - AHEAD) * period_us), t1;
+    if (now < due) {
+      bt_sleep_us(due - now > period_us ? period_us : due - now);
+      continue;
+    }
+    if (now > due + period_us) {            /* late: the sink's buffer is being eaten into */
+      stats.late++;
+      if (now - due > stats.late_us_max)
+        stats.late_us_max = now - due;
+    }
+    if (now > due + 2 * AHEAD * period_us) { /* far behind (the link stalled): start the clock again */
+      stats.underruns++;
+      t0 = now;
+      k = 0;
+    }
+    /* every 5 s of streaming, where the time went (the stutter's instruments) */
+    if (stats.period_start == 0)
+      stats.period_start = now;
+    if (now - stats.period_start >= 5000000u) {
+      uint64_t b = stats.buffers - stats.period_buffers;
+      bt_log("A2DP: %llu buffers in 5 s: fill avg %llu max %llu us, encode avg %llu max %llu us (per frame), "
+             "send avg %llu max %llu us; credit waits %llu (max %llu us); late %llu (worst %llu us); "
+             "restarts %llu; send failures %llu; ACL free %u",
+             (unsigned long long)b, (unsigned long long)(b ? stats.fill_us_sum / b : 0),
+             (unsigned long long)stats.fill_us_max,
+             (unsigned long long)(stats.frames ? stats.encode_us_sum / stats.frames : 0),
+             (unsigned long long)stats.encode_us_max,
+             (unsigned long long)(stats.packets ? stats.send_us_sum / stats.packets : 0),
+             (unsigned long long)stats.send_us_max, (unsigned long long)stats.credit_waits,
+             (unsigned long long)stats.credit_wait_us_max, (unsigned long long)stats.late,
+             (unsigned long long)stats.late_us_max, (unsigned long long)stats.underruns,
+             (unsigned long long)stats.send_fail, hci_acl_free());
+      stats.period_start = now;
+      stats.period_buffers = stats.buffers;
+      stats.fill_us_sum = stats.fill_us_max = stats.encode_us_sum = stats.encode_us_max = 0;
+      stats.send_us_sum = stats.send_us_max = stats.credit_wait_us_max = stats.late_us_max = 0;
+    }
+    __atomic_store_n(&in_callback, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&running, __ATOMIC_SEQ_CST)) {
+      __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+      break;
+    }
+    t1 = bt_now_us();
+    dma_callback(idx, dma_param);
+    t1 = bt_now_us() - t1;
+    stats.fill_us_sum += t1;
+    if (t1 > stats.fill_us_max)
+      stats.fill_us_max = t1;
+    send_buffer(buffers[idx], buff_size);
+    __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+    stats.buffers++;
+    idx ^= 1u;
+    k++;
+  }
+  bt_log("A2DP: stream stopped: %llu buffers, %llu frames, %llu packets, %llu restarts",
+         (unsigned long long)stats.buffers, (unsigned long long)stats.frames,
+         (unsigned long long)stats.packets, (unsigned long long)stats.underruns);
+}
+
+/* --- the sink's stream (from c.avdtp) ------------------------------------- */
+
+void a2dp_stream_state(const bdaddr_t *a, int state)
+{
+  const avdtp_sbc_t *cfg;
+
+  if (sink.used && !bt_addr_equal(&sink.addr, a))
+    return;                                 /* one sink at a time */
+  if (!sink.used) {
+    if (state == AVDTP_IDLE)
+      return;
+    memset(&sink, 0, sizeof sink);
+    sink.used = true;
+    sink.addr = *a;
+  }
+  sink.state = state;
+  if (state >= AVDTP_CONFIGURED && (cfg = avdtp_config(a)) != NULL) {
+    sink.cfg = *cfg;
+    {
+      paired_t *p = store_find(a);
+      if (p != NULL && !(p->hid & HID_A2DP_SINK))
+        store_note_hid(a, (uint8_t)(p->hid | HID_A2DP_SINK));
+    }
+    device_add();
+    device_select();
+    /* bluetoothd connects the sink's AVRCP itself after A2DP (policy) */
+    if (!avrcp_connected(a))
+      (void)avrcp_connect(conn_by_addr(a));
+  }
+  if (state == AVDTP_OPEN && __atomic_load_n(&running, __ATOMIC_SEQ_CST))
+    (void)avdtp_stream_start(a);
+  if (state == AVDTP_STREAMING)
+    wake_worker();
+  if (state == AVDTP_STREAMING || state == AVDTP_OPEN || state == AVDTP_IDLE)
+    avrcp_play_status(a, state == AVDTP_STREAMING);
+  if (state == AVDTP_IDLE) {
+    device_remove();
+    sink.used = false;
+  }
+}
+
+bool a2dp_connect(conn_t *c)
+{
+  return avdtp_connect(c);
+}
+
+const char *a2dp_text(const bdaddr_t *a)
+{
+  paired_t *p = store_find(a);
+
+  if (p == NULL || !(p->hid & HID_A2DP_SINK))
+    return "";
+  if (!sink.used || !bt_addr_equal(&sink.addr, a))
+    return "audio sink";
+  switch (sink.state) {
+  case AVDTP_STREAMING: return "audio streaming";
+  case AVDTP_OPEN:      return "audio open";
+  case AVDTP_IDLE:      return "audio sink";
+  default:              return "audio connecting";
+  }
+}
+
+/* --- reconnection (plugins/policy.c) --------------------------------------- */
+
+void a2dp_connected(conn_t *c)
+{
+  if (reconnect.used && c->outgoing && bt_addr_equal(&reconnect.addr, &c->addr))
+    conn_secure(c);
+}
+
+void a2dp_secured(conn_t *c, bool ok)
+{
+  if (!reconnect.used || !bt_addr_equal(&reconnect.addr, &c->addr))
+    return;
+  if (ok && avdtp_connect(c))
+    reconnect.used = false;
+}
+
+void a2dp_disconnected(conn_t *c, uint8_t reason)
+{
+  paired_t *p = store_find(&c->addr);
+  char      t[BDADDR_TEXT];
+
+  avdtp_disconnected(c);
+  if (p == NULL || !(p->hid & HID_A2DP_SINK))
+    return;
+  /* disconnect_cb: only a link timeout (MGMT_DEV_DISCONN_TIMEOUT) is reconnected */
+  if (reason != 0x08)
+    return;
+  reconnect.used = true;
+  reconnect.addr = c->addr;
+  reconnect.attempt = 0;
+  reconnect.due = bt_now_us() + (uint64_t)reconnect_intervals[0] * 1000000u;
+  bt_addr_text(&c->addr, t);
+  bt_log("A2DP: %s lost (timeout): reconnecting at 1, 2, 4, 8, 16, 32, 64 s", t);
+}
+
+void a2dp_after_pump(void)
+{
+  avdtp_after_pump();
+  if (reconnect.used && bt_now_us() >= reconnect.due) {
+    char t[BDADDR_TEXT];
+    bt_addr_text(&reconnect.addr, t);
+    if (conn_by_addr(&reconnect.addr) != NULL) {
+      reconnect.due = bt_now_us() + 1000000u;   /* connecting: look again */
+      return;
+    }
+    if (reconnect.attempt >= RECONNECT_ATTEMPTS) {
+      bt_log("A2DP: %s did not come back in 7 attempts", t);
+      reconnect.used = false;
+      return;
+    }
+    bt_log("A2DP: reconnecting %s, attempt %u of %u", t, reconnect.attempt + 1, RECONNECT_ATTEMPTS);
+    (void)conn_connect(&reconnect.addr);
+    reconnect.due = bt_now_us() +
+                    (uint64_t)reconnect_intervals[reconnect.attempt < 6 ? reconnect.attempt + 1 : 6] * 1000000u;
+    reconnect.attempt++;
+  }
+}
+
+void a2dp_info(void (*out)(const char *format, ...))
+{
+  char t[BDADDR_TEXT];
+
+  if (sink.used)
+    bt_addr_text(&sink.addr, t);
+  out("  A2DP sink %s state %d; device %s%s (%s); running %u; enables %llu disables %llu; Start asked %llu "
+      "sent %llu; worker runs %llu, buffers %llu, frames %llu, packets %llu, restarts %llu; buffer %u bytes",
+      sink.used ? t : "none", sink.state, sink.device_added ? "added" : "not added",
+      sink.selected ? ", selected" : "", device_id[0] ? device_id : "-",
+      (unsigned)__atomic_load_n(&running, __ATOMIC_SEQ_CST), (unsigned long long)stats.enables,
+      (unsigned long long)stats.disables, (unsigned long long)stats.starts,
+      (unsigned long long)stats.starts_ok, (unsigned long long)stats.work_runs,
+      (unsigned long long)stats.buffers, (unsigned long long)stats.frames,
+      (unsigned long long)stats.packets, (unsigned long long)stats.underruns, buff_size);
+  avdtp_info(out);
+}
+
+/* --- the module ------------------------------------------------------------ */
+
+void a2dp_start(void *pw, unsigned long worker)
+{
+  pw_saved = pw;
+  worker_id = worker;
+  avdtp_start();
+  avrcp_start();
+}
+
+void a2dp_stop(void)
+{
+  __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+  device_remove();
+  worker_id = 0;
+}

@@ -1,0 +1,591 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* ScreenBlanker (cmhg.ScrBlankHdr), ported from 32-bit RISC OS's
+ * (Video.Render.ScrBlank s.ScrBlank, 2.34).
+ *
+ * A ticker, five times a second (TicksPerSec), reads where the mouse is
+ * (OS_Word 21, 4) and counts down; a key going down (EventV,
+ * Event_Keyboard), a byte into the keyboard buffer (InsV), and with
+ * *BlankTime -W a character written (WrchV) start it again.  When it
+ * runs out the screen is blanked: Service_ScreenBlanking first, so that
+ * a screen saver may do it instead, else PaletteV 6 (the VDU's
+ * PV_BlankScreen, GraphicsV SetBlank); then Service_ScreenBlanked from a
+ * callback.  Moving or typing shows it again, with Service_ScreenRestored.
+ * The delay is the configured BlankTime (CMOS Misc1CMOS, &BC, bits 3 to
+ * 5, BlankTimes), *BlankTime, or ScreenBlanker_Control 3; flashing
+ * (Control 2) and standby (8 and 9) are the original's.  The Stork
+ * portable's dimming (6 and 7, *DimTime) is not built, as in 5.30's
+ * build (LCDSupport false).
+ *
+ * Here the ticker runs in the kernel's timer thread and the vectors on
+ * whichever CPU raised them, so the state is under a spin lock, and the
+ * service calls, the vector call and the callback are made without it. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "resourcefiles.h"
+#include "stdio.h"
+#include "swis.h"
+
+#include "ScrBlankHdr.h"
+
+#define TICKS_PER_SEC        5u
+#define TICK_DELTA           (100u / TICKS_PER_SEC)  /* centiseconds a tick */
+#define MIN_FLASH_ON_TICKS   2u
+#define MIN_FLASH_OFF_TICKS  2u
+#define MIN_NORM_ON_TICKS    (5u * TICKS_PER_SEC)
+
+#define WRCHV                0x03u    /* Kernel hdr.RISCOS:237-271 */
+#define EVENTV               0x10u
+#define INSV                 0x14u
+#define PALETTEV             0x23u
+#define PALETTEV_BLANK       6u       /* hdr.PaletteV, paletteV_BlankScreen */
+#define EVENT_KEYBOARD       11u
+#define KEYNO_LID_CLOSED     0x210u   /* hdr.Keyboard:227 */
+#define MISC1_CMOS           0xBCu    /* hdr.CMOS:460 */
+#define SERVICE_RESET        0x27u
+#define SERVICE_SCREEN_BLANKED  0x7Au /* hdr.Services:136-182 */
+#define SERVICE_SCREEN_RESTORED 0x7Bu
+#define SERVICE_SCREEN_BLANKING 0xA9u
+
+enum { NOT_BLANKED = 0, BLANKED = 1, STANDBY = 2, EXTERNAL = 3 };
+
+/* The ScreenBlankerReason_ codes (hdr.ScrBlank). */
+enum {
+  R_BLANK = 0, R_UNBLANK, R_FLASH, R_SET_TIMEOUT, R_READ_TIMEOUT, R_READ_TIMEOUT2,
+  R_SET_DIM_TIME, R_READ_DIM_TIME, R_STRICT_BLANK, R_STRICT_UNBLANK, R_REREAD_TIMEOUT
+};
+
+/* BlankTimes (s.ScrBlank:707-714), centiseconds, by CMOS code. */
+static const uint32_t blank_times[8] = {
+  0, 30 * 100, 60 * 100, 2 * 60 * 100, 5 * 60 * 100, 10 * 60 * 100, 15 * 60 * 100, 30 * 60 * 100
+};
+
+/* The workspace (s.ScrBlank:112-140). */
+static uint32_t timer, time_on, time_off, norm_on_time, last_mouse, blanked;
+static uint32_t flash_flags, delay_cancel, next_service;
+static bool     wrchv_claimed;
+static void    *private_word;
+
+static volatile uint32_t lock_word;
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&lock_word, 1, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&lock_word, __ATOMIC_RELAXED) != 0)
+      ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&lock_word, 0, __ATOMIC_RELEASE);
+}
+
+extern const void *Resources(void);
+
+static messages_t messages = MESSAGES_INIT("Resources:$.Resources.ScrBlanker.Messages");
+
+static uint32_t cs_to_ticks(uint32_t cs)
+{
+  return cs / TICK_DELTA;
+}
+
+/* What the lock's holder decided to do once it lets go. */
+typedef enum { DO_NOTHING, DO_OFF, DO_STANDBY, DO_ON } screen_do_t;
+
+/* TurnScreenOff (s.ScrBlank:1193-1243): kind BLANKED lets a screen saver
+ * claim Service_ScreenBlanking and do it; then Service_ScreenBlanked. */
+static void screen_off(uint32_t kind)
+{
+  uint32_t now = kind;
+
+  if (kind == BLANKED) {
+    long claimed = 1;
+    if (_swix(OS_ServiceCall, _IN(1) | _OUT(1), (long)SERVICE_SCREEN_BLANKING, &claimed) != NULL)
+      return;
+    if (claimed == 0)
+      now = EXTERNAL;
+  }
+  if (now != EXTERNAL &&
+      _swix(OS_CallAVector, _IN(0) | _IN(4) | _IN(9), 1L, (long)PALETTEV_BLANK,
+            (long)PALETTEV) != NULL)
+    return;
+  lock();
+  blanked = now;
+  next_service = SERVICE_SCREEN_BLANKED;
+  unlock();
+  (void)_swix(OS_RemoveCallBack, _INR(0, 1), sb_callback_entry, private_word);
+  (void)_swix(OS_AddCallBack, _INR(0, 1), sb_callback_entry, private_word);
+}
+
+/* TurnScreenOn (s.ScrBlank:1245-1287). */
+static void screen_on(void)
+{
+  uint32_t was;
+
+  lock();
+  was = blanked;
+  unlock();
+  if (was != EXTERNAL &&
+      _swix(OS_CallAVector, _IN(0) | _IN(4) | _IN(9), 0L, (long)PALETTEV_BLANK,
+            (long)PALETTEV) != NULL)
+    return;
+  lock();
+  blanked = NOT_BLANKED;
+  next_service = SERVICE_SCREEN_RESTORED;
+  unlock();
+  (void)_swix(OS_RemoveCallBack, _INR(0, 1), sb_callback_entry, private_word);
+  (void)_swix(OS_AddCallBack, _INR(0, 1), sb_callback_entry, private_word);
+}
+
+static void act(screen_do_t what)
+{
+  if (what == DO_OFF)
+    screen_off(BLANKED);
+  else if (what == DO_STANDBY)
+    screen_off(STANDBY);
+  else if (what == DO_ON)
+    screen_on();
+}
+
+/* CancelFlash (s.ScrBlank:937-947), under the lock: true if flashing may
+ * stop, or is not happening (the original's EQ). */
+static bool cancel_flash(void)
+{
+  if (time_off == 0)
+    return true;
+  if (delay_cancel != 0)
+    return false;
+  flash_flags = 0;
+  time_off = 0;
+  time_on = norm_on_time;
+  return true;
+}
+
+/* Action (s.ScrBlank:960-975): something was typed. */
+static void user_action(void)
+{
+  screen_do_t what = DO_NOTHING;
+
+  lock();
+  if (blanked != STANDBY && cancel_flash()) {
+    timer = time_on;
+    if (blanked != NOT_BLANKED)
+      what = DO_ON;
+  }
+  unlock();
+  act(what);
+}
+
+/* Go_Blank and Go_Standby (s.ScrBlank:244-262), under the lock. */
+static screen_do_t go_blank(screen_do_t kind)
+{
+  delay_cancel = flash_flags = time_off = timer = 0;
+  time_on = norm_on_time;
+  return kind;
+}
+
+/* Go_Unblank and Go_Online (:264-282), under the lock. */
+static screen_do_t go_unblank(bool online)
+{
+  if (!online && blanked == STANDBY)
+    return DO_NOTHING;
+  delay_cancel = flash_flags = time_off = 0;
+  time_on = timer = norm_on_time;
+  return DO_ON;
+}
+
+/* Go_SetTimeout (:330-338), under the lock: cs 0 is never. */
+static screen_do_t set_timeout(uint32_t cs)
+{
+  uint32_t ticks = 0;
+
+  if (cs != 0) {
+    ticks = cs_to_ticks(cs);
+    if (ticks < MIN_NORM_ON_TICKS)
+      ticks = MIN_NORM_ON_TICKS;
+  }
+  norm_on_time = ticks;
+  return go_unblank(false);
+}
+
+static uint32_t configured_cs(void)
+{
+  long value = 0;
+
+  if (_swix(OS_Byte, _INR(0, 1) | _OUT(2), 161L, (long)MISC1_CMOS, &value) != NULL)
+    value = 0;
+  return blank_times[((uint32_t)value >> 3) & 7u];
+}
+
+static uint32_t misc1(void)
+{
+  long value = 0;
+
+  if (_swix(OS_Byte, _INR(0, 1) | _OUT(2), 161L, (long)MISC1_CMOS, &value) != NULL)
+    return 0;
+  return (uint32_t)value;
+}
+
+static void claim_wrchv(void)
+{
+  bool claim;
+
+  lock();
+  claim = !wrchv_claimed;
+  wrchv_claimed = true;
+  unlock();
+  if (claim && _swix(OS_Claim, _INR(0, 2), (long)WRCHV, sb_wrchv_entry, private_word) != NULL) {
+    lock();
+    wrchv_claimed = false;
+    unlock();
+  }
+}
+
+static void release_wrchv(void)
+{
+  bool release;
+
+  lock();
+  release = wrchv_claimed;
+  wrchv_claimed = false;
+  unlock();
+  if (release)
+    (void)_swix(OS_Release, _INR(0, 2), (long)WRCHV, sb_wrchv_entry, private_word);
+}
+
+/* ClaimVectorsAndStuff (s.ScrBlank:716-800). */
+static _kernel_oserror *claim_all(void)
+{
+  _kernel_oserror *e;
+  uint32_t         ticks = cs_to_ticks(configured_cs());
+
+  lock();
+  last_mouse = 0;
+  blanked = NOT_BLANKED;
+  delay_cancel = flash_flags = time_off = 0;
+  timer = norm_on_time = time_on = ticks;
+  unlock();
+  /* WorkRoundCallEveryBug: OS_CallEvery calls every R0 + 1. */
+  if ((e = _swix(OS_CallEvery, _INR(0, 2), (long)TICK_DELTA - 1, sb_tick_entry,
+                 private_word)) != NULL)
+    return e;
+  if ((misc1() >> 3) & 8u)
+    claim_wrchv();
+  if ((e = _swix(OS_Claim, _INR(0, 2), (long)EVENTV, sb_eventv_entry, private_word)) == NULL) {
+    if ((e = _swix(OS_Claim, _INR(0, 2), (long)INSV, sb_insv_entry, private_word)) == NULL) {
+      (void)_swix(OS_Byte, _INR(0, 1), 14L, (long)EVENT_KEYBOARD);
+      return NULL;
+    }
+    (void)_swix(OS_Release, _INR(0, 2), (long)EVENTV, sb_eventv_entry, private_word);
+  }
+  (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), sb_tick_entry, private_word);
+  release_wrchv();
+  return e;
+}
+
+static void release_all(void)
+{
+  (void)_swix(OS_Byte, _INR(0, 1), 13L, (long)EVENT_KEYBOARD);
+  release_wrchv();
+  (void)_swix(OS_Release, _INR(0, 2), (long)INSV, sb_insv_entry, private_word);
+  (void)_swix(OS_Release, _INR(0, 2), (long)EVENTV, sb_eventv_entry, private_word);
+  (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), sb_tick_entry, private_word);
+  (void)_swix(OS_RemoveCallBack, _INR(0, 1), sb_callback_entry, private_word);
+}
+
+_kernel_oserror *sb_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)cmd_tail;
+  (void)podule_base;
+  private_word = pw;
+  resourcefiles_register(Resources());
+  if ((e = claim_all()) != NULL)
+    resourcefiles_deregister(Resources());
+  return e;
+}
+
+/* Finish (:802-830): "Ensure screen is on when module dies". */
+_kernel_oserror *sb_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  release_all();
+  user_action();
+  messages_close(&messages);
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+/* Service_Reset: claimed again after a soft reset (ReclaimVectorsAndStuff,
+ * :832-840), as the vectors were lost. */
+void sb_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service, r, Resources());
+  if ((unsigned)service == SERVICE_RESET) {
+    long kind = 0;
+    if (_swix(OS_Byte, _INR(0, 2) | _OUT(1), 0xFDL, 0L, 0xFFL, &kind) == NULL && kind == 0) {
+      release_all();
+      (void)claim_all();
+    }
+  }
+}
+
+/* CallBackHandler (:1176-1191): the service the last change needs. */
+_kernel_oserror *sb_callback(_kernel_swi_regs *r, void *pw)
+{
+  uint32_t flags, service;
+
+  (void)r;
+  (void)pw;
+  lock();
+  flags = flash_flags;
+  service = next_service;
+  unlock();
+  if (service != 0)
+    (void)_swix(OS_ServiceCall, _INR(0, 1), (long)flags, (long)service);
+  return NULL;
+}
+
+/* Tick (:977-1066). */
+_kernel_oserror *sb_tick(_kernel_swi_regs *r, void *pw)
+{
+  uint8_t     buffer[8] = { 4 };
+  uint32_t    mouse;
+  screen_do_t what = DO_NOTHING;
+
+  (void)r;
+  (void)pw;
+  lock();
+  if (blanked == STANDBY) {
+    unlock();
+    return NULL;
+  }
+  unlock();
+  (void)_swix(OS_Word, _INR(0, 1), 21L, buffer);
+  mouse = (uint32_t)buffer[1] | (uint32_t)buffer[2] << 8 | (uint32_t)buffer[3] << 16 |
+          (uint32_t)buffer[4] << 24;
+  lock();
+  if (blanked == NOT_BLANKED) {
+    if (mouse != last_mouse) {
+      last_mouse = mouse;
+      if (cancel_flash()) {
+        timer = time_on;                  /* "action from user => timer=max" */
+        unlock();
+        return NULL;
+      }
+    }
+    if (timer != 0 && --timer == 0) {
+      if (delay_cancel != 0)
+        delay_cancel--;
+      timer = time_off;                   /* the off period, 0 unless flashing */
+      what = DO_OFF;
+    }
+  } else {
+    bool on = false;
+
+    if (mouse != last_mouse) {
+      last_mouse = mouse;
+      on = cancel_flash();
+    }
+    if (!on && timer != 0 && --timer == 0)
+      on = true;
+    if (on) {
+      timer = time_on;
+      what = DO_ON;
+    }
+  }
+  unlock();
+  act(what);
+  return NULL;
+}
+
+/* EventAction (:952-958): a key going down, but not the lid closing. */
+int sb_eventv(_kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (r->r[0] == EVENT_KEYBOARD && r->r[1] == 1 && (uint32_t)r->r[2] != KEYNO_LID_CLOSED)
+    user_action();
+  return 1;
+}
+
+/* INSVAction (:948-950): a byte into the keyboard buffer. */
+int sb_insv(_kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (r->r[1] == 0)
+    user_action();
+  return 1;
+}
+
+/* Action, for every character written, after *BlankTime -W. */
+int sb_wrchv(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  user_action();
+  return 1;
+}
+
+static _kernel_oserror *bad_swi(void)
+{
+  return messages_error(&messages, 0x1E6, "BadSWI:SWI value out of range for module %0",
+                        "ScreenBlanker", NULL);
+}
+
+/* SWIDecode (:197-236). */
+_kernel_oserror *sb_swi(int number, _kernel_swi_regs *r, void *pw)
+{
+  screen_do_t what = DO_NOTHING;
+  uint32_t    cs;
+
+  (void)pw;
+  if (number != 0)
+    return bad_swi();
+  switch (r->r[0]) {
+    case R_BLANK:
+      lock();
+      what = go_blank(DO_OFF);
+      unlock();
+      break;
+    case R_STRICT_BLANK:
+      lock();
+      what = go_blank(DO_STANDBY);
+      unlock();
+      break;
+    case R_UNBLANK:
+    case R_STRICT_UNBLANK:
+      lock();
+      what = go_unblank(r->r[0] == R_STRICT_UNBLANK);
+      unlock();
+      break;
+    case R_FLASH: {
+      /* Go_Flash (:298-325): R1 on and R2 off in centiseconds, R3 the
+       * cycles before a wakeup may stop it, R4 the flags. */
+      uint32_t on = cs_to_ticks((uint32_t)r->r[1]), off = cs_to_ticks((uint32_t)r->r[2]);
+      lock();
+      if (blanked == STANDBY) {
+        unlock();
+        return NULL;
+      }
+      delay_cancel = (uint32_t)r->r[3];
+      flash_flags = (uint32_t)r->r[4];
+      time_on = timer = on < MIN_FLASH_ON_TICKS ? MIN_FLASH_ON_TICKS : on;
+      time_off = off < MIN_FLASH_OFF_TICKS ? MIN_FLASH_OFF_TICKS : off;
+      unlock();
+      what = DO_ON;
+      break;
+    }
+    case R_SET_TIMEOUT:
+      lock();
+      what = set_timeout((uint32_t)r->r[1]);
+      unlock();
+      break;
+    case R_READ_TIMEOUT:
+      lock();
+      r->r[1] = (long)(norm_on_time / TICKS_PER_SEC);
+      unlock();
+      break;
+    case R_READ_TIMEOUT2:
+      lock();
+      r->r[1] = (long)(norm_on_time * TICK_DELTA);
+      unlock();
+      break;
+    case R_REREAD_TIMEOUT:
+      cs = configured_cs();
+      lock();
+      what = set_timeout(cs);
+      unlock();
+      break;
+    default:
+      return bad_swi();
+  }
+  act(what);
+  return NULL;
+}
+
+/* *BlankTime [-W|-O] [<seconds>] (:400-640): with nothing, says what it
+ * is set to. */
+_kernel_oserror *sb_command(const char *tail, int argc, int cmd_no, void *pw)
+{
+  char        text[96], number[16];
+  const char *params[4] = { number, NULL, NULL, NULL };
+  const char *p = tail;
+
+  (void)cmd_no;
+  (void)pw;
+  if (argc == 0) {
+    uint32_t cs;
+    bool     w;
+    lock();
+    cs = norm_on_time * TICK_DELTA;
+    w = wrchv_claimed;
+    unlock();
+    snprintf(number, sizeof number, "%u", (unsigned)(cs / 100));
+    messages_text(&messages, cs == 0 ? "Off:BlankingTime : Off"
+                             : w ? "WTm:BlankingTime : %0 seconds WriteCV Claimed"
+                                 : "Tm:BlankingTime : %0 seconds",
+                  text, sizeof text, params);
+    (void)_swix(OS_Write0, _IN(0), text);
+    (void)_swix(OS_NewLine, 0);
+    return NULL;
+  }
+  for (;;) {
+    while (*p == ' ')
+      p++;
+    if ((unsigned char)*p < ' ')
+      return NULL;
+    if (*p >= '0' && *p <= '9') {
+      /* OS_ReadUnsigned, at most 2^18 seconds ("ca. 3 days"). */
+      long             value = 0;
+      const char      *end = p;
+      _kernel_oserror *e = _swix(OS_ReadUnsigned, _INR(0, 2) | _OUT(1) | _OUT(2),
+                                 (long)(1u << 29), p, (long)(1u << 18), &end, &value);
+      screen_do_t      what;
+      if (e != NULL)
+        return e;
+      lock();
+      what = set_timeout((uint32_t)value * 100u);
+      unlock();
+      act(what);
+      p = end;
+      continue;
+    }
+    {
+      char c = (char)(*p++ | 0x20);
+      if (c == '-')
+        continue;
+      if (c == 'w') {
+        claim_wrchv();
+        continue;
+      }
+      if (c == 'o') {
+        release_wrchv();
+        continue;
+      }
+      return messages_error(&messages, 0xDC, "Err:Syntax: *BlankTime [W|O] [Time]", NULL, NULL);
+    }
+  }
+}

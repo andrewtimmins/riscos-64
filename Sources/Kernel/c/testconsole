@@ -1,0 +1,341 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The self-test for the console's liveness against the VDU driver
+ * (c.console, Video.Render.VDU c.vdu; Doc.Memories
+ * the-console-lock-is-the-inner-one).
+ *
+ * The rule it holds the two to: the console's lock is the inner one, and
+ * the display driver's entry under it never waits for the driver's own
+ * lock.  The machine stopped twice in one day on 09/10/2026 because it
+ * did: a CPU holding the console's lock, with interrupts masked, spun for
+ * the VDU's lock while the VDU's holder was inside a SWI that could not
+ * finish without the console (a klog from a heap growing, or a sleep in
+ * a filing system).
+ *
+ * So two threads on two CPUs do the two halves of that at once, for
+ * about a second each: one writes the kernel log at full speed, which
+ * takes the console's lock with interrupts masked and, with the log on
+ * the screen, enters the VDU driver under it; the other holds the VDU's
+ * lock over and over through the SWIs that take it for their whole
+ * length (OS_WriteN of VDU 24, and OS_SpriteOp 52), with its output
+ * switched to a sprite of its own and then to the screen.  The thread
+ * that started them waits for both, with a limit, and says which one did
+ * not come back.  It is run with the log on the screen and with it off.
+ *
+ * A machine that stops here does not get as far as saying so: every CPU
+ * is masked and spinning.  That is what Images.BCM2837 test/boot's dump
+ * on a timeout is for; this test is what makes the window wide.
+ *
+ * The log lines are a fixed number, not a second's worth: the boot test
+ * compares the log line by line, so how many lines a second holds on a
+ * given host cannot be in it.  After them the logging thread goes on
+ * entering the console with its port output off, which is the same path
+ * under the same lock, until its second is up.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "clock.h"
+#include "console.h"
+#include "cpu.h"
+#include "kernel.h"
+#include "log.h"
+#include "screen.h"
+#include "selftest.h"
+#include "stdio.h"
+#include "swis.h"
+#include "thread.h"
+
+#define LOG_LINES   50u                 /* each pass: the fixed part, see above */
+#define BUSY_CS     100u                /* about a second, each thread */
+#define PATIENCE_CS 500u                /* the limit on waiting for both */
+
+static unsigned checks, failures;
+
+static void check(int ok, const char *what)
+{
+  checks++;
+  if (ok) {
+    klog("self-test: ok: %s", what);
+  } else {
+    failures++;
+    klog("self-test: FAILED: %s", what);
+  }
+}
+
+/* What the two threads share with the one that starts them.  go holds
+ * both back until both exist, so that the log line each one's stack
+ * makes is in the same place in the log every time. */
+/* Each flag holds the number of the pass its thread finished, not just
+ * that it did: a thread that missed one pass's limit and finished during
+ * the next must not be taken for the next pass's. */
+static unsigned go, logger_done, drawer_done;
+static unsigned pass_number;
+static unsigned drawer_errors, drawer_passes;
+static char     drawer_error[96];
+
+/* The drawer's own sprite area: a target to switch output to, and a
+ * brush to plot, into it and onto the screen. */
+static uint32_t area[4096];             /* 16 KB */
+
+static void wait_for_go(void)
+{
+  while (__atomic_load_n(&go, __ATOMIC_ACQUIRE) == 0)
+    thread_sleep(1);
+}
+
+/* The log at full speed: the console's lock, interrupts masked, and the
+ * VDU driver entered under it when the log is on the screen. */
+static void logger(void *arg)
+{
+  unsigned mine = (unsigned)(uintptr_t)arg;
+  uint64_t until;
+
+  wait_for_go();
+  until = clock_centiseconds() + BUSY_CS;
+  for (unsigned i = 1; i <= LOG_LINES; i++)
+    klog("self-test: console: line %u of %u, written as fast as the log goes, from the "
+         "logging thread", i, LOG_LINES);
+  /* The same lock and the same driver entry, without the port, for the
+   * rest of the second (see the top of this file). */
+  console_writes_to_port(0);
+  while (clock_centiseconds() < until) {
+    static const char line[] = "console self-test: the logging thread, still writing\r\n";
+
+    (void)_swix(OS_WriteN, _INR(0, 1), line, (long)(sizeof line - 1));
+  }
+  console_writes_to_port(1);
+  __atomic_store_n(&logger_done, mine, __ATOMIC_RELEASE);
+}
+
+/* VDU 24, the graphics window, as OS_WriteN sends it: one SWI, one run
+ * for the driver (h.screen, put_run). */
+static _kernel_oserror *window(int left, int bottom, int right, int top)
+{
+  uint8_t seq[9];
+  int     v[4] = { left, bottom, right, top };
+
+  seq[0] = 24;
+  for (unsigned i = 0; i < 4; i++) {
+    seq[1 + 2 * i] = (uint8_t)(v[i] & 0xFF);
+    seq[2 + 2 * i] = (uint8_t)((v[i] >> 8) & 0xFF);
+  }
+  return _swix(OS_WriteN, _INR(0, 1), seq, 9L);
+}
+
+static void note(_kernel_oserror *e, const char *what)
+{
+  if (e == NULL)
+    return;
+  if (drawer_errors++ == 0)
+    snprintf(drawer_error, sizeof drawer_error, "%s: %s", what, e->errmess);
+}
+
+/* The VDU's lock, taken and let go as fast as the SWIs go: into its own
+ * sprite, then onto the screen, a pass at a time. */
+static void drawer(void *arg)
+{
+  const screen_t *s = screen();
+  unsigned        mine = (unsigned)(uintptr_t)arg;
+  uint64_t        until;
+  int             wide = (int)s->width * 2, tall = (int)s->height * 2;
+  int32_t         which[7] = { 0x80, 0x81, 0x82, 0x83, 0x88, 0x89, -1 };
+  int32_t         was[6] = { 0, 0, 0, 0, 0, 0 };
+
+  /* The screen's graphics window and origin as they were, to be put
+   * back (OS_ReadVduVariables 128 to 131, in pixels with y up, and 136
+   * and 137, in OS units). */
+  note(_swix(OS_ReadVduVariables, _INR(0, 1), which, was), "reading the graphics window");
+
+  wait_for_go();
+  console_writes_to_port(0);              /* VDU sequences mean nothing to the port */
+  until = clock_centiseconds() + BUSY_CS;
+  while (clock_centiseconds() < until) {
+    long old[4] = { 0, 0, 0, 0 };
+    _kernel_oserror *e;
+
+    /* Output to the target sprite, a window in it, the brush plotted. */
+    e = _swix(OS_SpriteOp, _INR(0, 3) | _OUTR(0, 3), 256L + 60L, area, "target", 0L,
+              &old[0], &old[1], &old[2], &old[3]);
+    note(e, "switching output to a sprite");
+    if (e == NULL) {
+      note(window(0, 0, 62, 62), "VDU 24 in the sprite");
+      note(_swix(OS_SpriteOp, _INR(0, 7), 256L + 52L, area, "brush", 8L, 8L, 0L, 0L, 0L),
+           "OS_SpriteOp 52 into the sprite");
+      note(_swix(OS_SpriteOp, _INR(0, 3), old[0], old[1], old[2], old[3]),
+           "switching output back");
+    }
+    /* And the same on the screen.  The brush is plotted twice with the
+     * EOR action (OS_SpriteOp 52, R5 = 3), which leaves the screen as it
+     * found it. */
+    note(window(wide / 2, tall / 2, wide / 2 + 63, tall / 2 + 63), "VDU 24 on the screen");
+    for (unsigned twice = 0; twice < 2; twice++)
+      note(_swix(OS_SpriteOp, _INR(0, 7), 256L + 52L, area, "brush", (long)(wide / 2),
+                 (long)(tall / 2), 3L, 0L, 0L),
+           "OS_SpriteOp 52 onto the screen");
+    /* The window as it was: pixels to OS units, less the origin. */
+    note(window((int)was[0] * 2 - (int)was[4], (int)was[1] * 2 - (int)was[5],
+                (int)was[2] * 2 - (int)was[4], (int)was[3] * 2 - (int)was[5]),
+         "VDU 24 back to the window it was");
+    drawer_passes++;
+  }
+  console_writes_to_port(1);
+  __atomic_store_n(&drawer_done, mine, __ATOMIC_RELEASE);
+}
+
+/* One pass: both threads, on two CPUs other than this one where there
+ * are, and a bounded wait for both. */
+static void pass(bool log_on_screen)
+{
+  unsigned  cpus = cpu_online_count();
+  int       logger_cpu = cpus > 1 ? 1 : 0, drawer_cpu = cpus > 2 ? 2 : 0;
+  uint64_t  deadline;
+  bool      logged, drew;
+  char      what[160];
+
+  __atomic_store_n(&go, 0, __ATOMIC_RELEASE);
+  pass_number++;
+  drawer_errors = drawer_passes = 0;
+  drawer_error[0] = 0;
+  console_log_to_screen(log_on_screen ? 1 : 0);
+  klog("self-test: the log %s the screen; a thread logging on CPU %d and one drawing on "
+       "CPU %d, about a second each", log_on_screen ? "on" : "off", logger_cpu, drawer_cpu);
+  thread_create("console logger", logger, (void *)(uintptr_t)pass_number, 1, logger_cpu);
+  thread_create("console drawer", drawer, (void *)(uintptr_t)pass_number, 1, drawer_cpu);
+  __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+
+  deadline = clock_centiseconds() + PATIENCE_CS;
+  do {
+    thread_sleep(1);
+    logged = __atomic_load_n(&logger_done, __ATOMIC_ACQUIRE) == pass_number;
+    drew = __atomic_load_n(&drawer_done, __ATOMIC_ACQUIRE) == pass_number;
+  } while (!(logged && drew) && clock_centiseconds() < deadline);
+
+  if (logged && drew) {
+    check(1, "both threads came back within 5 seconds");
+  } else {
+    snprintf(what, sizeof what, "both threads came back within 5 seconds: the %s did not",
+             !logged && !drew ? "logging thread and the drawing thread"
+             : !logged        ? "logging thread"
+                              : "drawing thread");
+    check(0, what);
+  }
+  if (drawer_errors != 0) {
+    snprintf(what, sizeof what, "every SWI the drawing thread made worked: %u did not, the "
+             "first %s", drawer_errors, drawer_error);
+    check(0, what);
+  } else {
+    check(drew && drawer_passes > 0, "every SWI the drawing thread made worked");
+  }
+}
+
+/* Task 7.4: the kernel's log never follows a thread's output
+ * redirection.  This thread switches its output to the target sprite, as
+ * the Font Manager or Draw would to fill one, and logs a line with the
+ * log on the screen, as the RMA growing would: the sprite must be as it
+ * was, and the line is in the serial log for the boot test to find.
+ * RiscOS-64's own, as the log is. */
+static void log_into_sprite(void)
+{
+  static uint8_t   before[8192];
+  const uint8_t   *sprite = (const uint8_t *)area + area[2];
+  uint32_t         size = *(const uint32_t *)sprite;
+  long             old[4] = { 0, 0, 0, 0 };
+  bool             same;
+  _kernel_oserror *e;
+
+  if (size > sizeof before) {
+    check(0, "the target sprite fits the test's copy of it");
+    return;
+  }
+  console_log_to_screen(1);
+  e = _swix(OS_SpriteOp, _INR(0, 3) | _OUTR(0, 3), 256L + 60L, area, "target", 0L,
+            &old[0], &old[1], &old[2], &old[3]);
+  if (e != NULL) {
+    check(0, "output switched to a sprite for the log check");
+    return;
+  }
+  memcpy(before, sprite, size);
+  klog("self-test: console: a line logged while this thread's output is a sprite");
+  same = memcmp(before, sprite, size) == 0;
+  (void)_swix(OS_SpriteOp, _INR(0, 3), old[0], old[1], old[2], old[3]);
+  check(same, "a line logged with this thread's output switched to a sprite left the "
+        "sprite as it was");
+}
+
+unsigned selftest_console(void)
+{
+  const screen_t *s = screen();
+  int             log_was = console_log_on_screen();
+  int             hidden_was;
+
+  checks = failures = 0;
+  if (!s->present || screen_driver() == NULL) {
+    klog("self-test: there is no screen driver, so the console has nothing to wait for");
+    klog("self-test: console: %u checks, %u failed", checks, failures);
+    return 0;
+  }
+
+  /* The drawer's area: an empty one, a 32 by 32 target and an 8 by 8
+   * brush in the screen's own depth: OS_SpriteOp 15 with R3 no palette,
+   * R4 and R5 the size and R6 the mode in use, as OS_Byte 135 gives it. */
+  area[0] = sizeof area;
+  {
+    uint64_t mode = 0;
+
+    (void)_swix(OS_Byte, _INR(0, 1) | _OUT(2), 135L, 0L, &mode);
+    check(_swix(OS_SpriteOp, _INR(0, 1), 256L + 9L, area) == NULL &&
+          _swix(OS_SpriteOp, _INR(0, 6), 256L + 15L, area, "target", 0L, 32L, 32L,
+                (long)mode) == NULL &&
+          _swix(OS_SpriteOp, _INR(0, 6), 256L + 15L, area, "brush", 0L, 8L, 8L,
+                (long)mode) == NULL,
+          "a sprite area of the test's own, with a target and a brush in it");
+  }
+
+  {
+    uint64_t before[5], after[5];
+
+    (void)console_screen_counts(before);
+    /* The log handed to the screen driver for the first pass, even under
+     * the boot screen, which keeps it off (c.bootscreen): the driver's
+     * lock and queue are what this test is about.  Under the splash the
+     * driver then throws the text away rather than draw it over the
+     * splash (h.screen, boot_hide). */
+    hidden_was = console_hide_log(0);
+    pass(true);
+    pass(false);
+    log_into_sprite();
+    console_log_to_screen(log_was);
+    (void)console_hide_log(hidden_was);
+    (void)console_screen_counts(after);
+    /* The rule the test is about, as the driver counts it: no wait for
+     * its lock was made with interrupts masked while both threads ran. */
+    check(after[3] == before[3],
+          "no wait for the VDU's lock was made with interrupts masked meanwhile");
+    /* And what the console did with the screen, since boot (*CPUs says
+     * the same): a measurement, not a check. */
+    klog("self-test: console: %u checks, %u failed; since boot %lu bytes missed the "
+         "screen, the VDU queued %lu runs and %lu bytes and refused %lu, with %lu "
+         "masked waits", checks, failures, (unsigned long)console_screen_lost_count(),
+         (unsigned long)after[0], (unsigned long)after[1], (unsigned long)after[2],
+         (unsigned long)after[3]);
+  }
+  return failures;
+}

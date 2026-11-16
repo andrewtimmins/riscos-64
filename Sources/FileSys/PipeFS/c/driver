@@ -1,0 +1,505 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The pipe filing system's format driver (h.pipefs), ported from 32-bit
+ * RISC OS's PipeFS (FileSys.PipeFS s.PipeFS).
+ *
+ * A pipe is a file whose bytes go once: what is written is put at the end
+ * of a buffer that wraps, and what is read is taken from its start and is
+ * then gone, wherever the reader's or the writer's pointer is
+ * (PipeFS_GetByte and PipeFS_PutByte take readPTR and writePTR, never the
+ * file's PTR).  Its length, as FileSwitch sees it, is every byte written
+ * since it was made (PipeFile_Ext), so a reader that starts at 0 reaches
+ * the end when it has had them all.  The buffer grows when it is full and
+ * nothing can wait (tryextend, ensuresize): it starts at PipeFS_BufferSize
+ * and grows by that.
+ *
+ * A pipe goes when it is closed by both ends after it has been written and
+ * read, and is empty (PipeFS_Close, deletepipe), so a writer can close it
+ * and a reader find it afterwards, which is how the Boot plug-ins hand
+ * their lists to Install_Merge (SystemRes.Configure2 PlugIns.
+ * Config2PluginBootxxxx c.List, List_Write).
+ *
+ * Waiting.  A reader that finds a pipe empty while it is still open for
+ * writing, or not written yet, asked for UpCall_Sleep, which only the
+ * TaskWindow answered; elsewhere it was given "Pipe filing system requires
+ * TaskWindow support" (get_eof).  The kernel calls an object's reads and
+ * writes one at a time (vfs.h), so a reader waiting here would keep the
+ * writer out: it is given the error, as it would be without a task
+ * window.  A writer never waits: with nothing to wait for it the buffer
+ * grows (tryextend).
+ *
+ * Directories.  32-bit PipeFS keeps whole names and has no directories of
+ * its own; here one made with *CDir is a directory, so that Pipe:$.A.B can
+ * be made after it, and the kernel finds names a component at a time.
+ * *Rename and *Access are refused, as they were (PipeFS_FSFunc,
+ * NotSupportedError).
+ *
+ * The kernel's locking (vfs.h) leaves close, which takes a pipe out of its
+ * directory, alongside directory operations, so the lists are kept under
+ * a spin lock of the driver's own (Doc.Memories.modules-have-no-threads). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "vfs.h"
+
+#include "pipefs.h"
+
+#define PIPEFS_BUFFER_SIZE 0x100u          /* PipeFS_BufferSize */
+
+/* A pipe or a directory; an ino is its address. */
+typedef struct pipe_object {
+  struct pipe_object *next;          /* the disc's, every object */
+  struct pipe_object *parent;        /* the directory it is in; NULL for $ */
+  bool                directory;
+  bool                removed;       /* out of its directory: freed at forget */
+  char               *name;
+  uint32_t            load, exec, access;
+  uint64_t            ext;           /* PipeFile_Ext: bytes written since it was made */
+  uint8_t            *buffer;        /* wrapstart, for size bytes */
+  uint64_t            size;
+  uint64_t            start;         /* readPTR, as an offset into it */
+  uint64_t            count;         /* PipeFile_Size: bytes waiting to be read */
+  unsigned            readers, writers;
+  bool                not_read, not_written;   /* notread, notwritten */
+} pipe_object_t;
+
+#define OBJECT(ino) ((pipe_object_t *)(uintptr_t)(ino))
+#define INO(o)      ((uint64_t)(uintptr_t)(o))
+
+static messages_t messages = MESSAGES_INIT("Resources:$.Resources.PipeFS.Messages");
+
+void pipefs_close_messages(void)
+{
+  messages_close(&messages);
+}
+
+static volatile uint32_t lock_word;
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&lock_word, 1, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&lock_word, __ATOMIC_RELAXED) != 0)
+      ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&lock_word, 0, __ATOMIC_RELEASE);
+}
+
+static int compare(const char *a, const char *b)
+{
+  int ca, cb;
+
+  do {
+    ca = (unsigned char)*a++;
+    cb = (unsigned char)*b++;
+    if (ca >= 'A' && ca <= 'Z')
+      ca += 'a' - 'A';
+    if (cb >= 'A' && cb <= 'Z')
+      cb += 'a' - 'A';
+  } while (ca == cb && ca != 0);
+  return ca - cb;
+}
+
+static _kernel_oserror *not_supported(void)
+{
+  return messages_error(&messages, (int)ErrorNumber_PipeFS_NotSupported,
+                        "BadFSOp:Bad operation on Pipe:", NULL, NULL);
+}
+
+static _kernel_oserror *no_memory(void)
+{
+  static _kernel_oserror e = { 0x101, "Not enough memory for the pipe" };
+  return &e;
+}
+
+/* A pipe's buffer ready for need more bytes: grown, the waiting bytes
+ * moved to its start (ensuresize). */
+static bool ensure(pipe_object_t *o, uint64_t need)
+{
+  uint64_t size;
+  uint8_t *b;
+
+  if (o->count + need <= o->size)
+    return true;
+  size = o->size != 0 ? o->size : PIPEFS_BUFFER_SIZE;
+  while (size < o->count + need)
+    size += PIPEFS_BUFFER_SIZE;
+  if ((b = malloc(size)) == NULL)
+    return false;
+  for (uint64_t i = 0; i < o->count; i++)
+    b[i] = o->buffer[(o->start + i) % o->size];
+  free(o->buffer);
+  o->buffer = b;
+  o->size = size;
+  o->start = 0;
+  return true;
+}
+
+/* Out of its directory (deletepipe); freed when the kernel forgets it. */
+static void take_out(pipe_object_t *o)
+{
+  o->removed = true;
+}
+
+static _kernel_oserror *pipe_lookup(void *disc, uint64_t dir, const char *name, uint64_t *ino)
+{
+  pipefs_disc_t *d = disc;
+
+  *ino = 0;
+  lock();
+  for (pipe_object_t *o = d->root; o != NULL; o = o->next)
+    if (o->parent == OBJECT(dir) && !o->removed && compare(o->name, name) == 0) {
+      *ino = INO(o);
+      break;
+    }
+  unlock();
+  return NULL;
+}
+
+static _kernel_oserror *pipe_get_attr(void *disc, uint64_t ino, vfs_attr_t *attr)
+{
+  pipe_object_t *o = OBJECT(ino);
+
+  (void)disc;
+  memset(attr, 0, sizeof *attr);
+  lock();
+  attr->kind = o->directory ? VFS_DIRECTORY : VFS_FILE;
+  attr->access = o->access;
+  attr->load = o->load;
+  attr->exec = o->exec;
+  attr->size = o->directory ? 0 : o->ext;
+  unlock();
+  return NULL;
+}
+
+/* fsfile_WriteInfo and its parts (PipeFS_File): a file's load, exec and
+ * attributes. */
+static _kernel_oserror *pipe_set_attr(void *disc, uint64_t ino, const vfs_attr_t *attr)
+{
+  pipe_object_t *o = OBJECT(ino);
+
+  (void)disc;
+  lock();
+  if (!o->directory) {
+    o->load = attr->load;
+    o->exec = attr->exec;
+    o->access = attr->access;
+  }
+  unlock();
+  return NULL;
+}
+
+/* getpipe (s.PipeFS:1046-1140): load and exec &DEADDEAD unless given,
+ * read and write access, empty, not yet written or read. */
+static _kernel_oserror *pipe_create(void *disc, uint64_t dir, const char *name,
+                                    const vfs_attr_t *attr, uint64_t *ino)
+{
+  pipefs_disc_t *d = disc;
+  pipe_object_t *o = calloc(1, sizeof *o);
+  size_t         n = strlen(name);
+
+  if (o == NULL || (o->name = malloc(n + 1)) == NULL) {
+    free(o);
+    return no_memory();
+  }
+  memcpy(o->name, name, n + 1);
+  o->parent = OBJECT(dir);
+  o->directory = attr->kind == VFS_DIRECTORY;
+  o->load = attr->load;
+  o->exec = attr->exec;
+  o->access = o->directory ? 0 : (attr->access != 0 ? attr->access
+                                                    : VFS_ACCESS_READ | VFS_ACCESS_WRITE);
+  o->not_read = o->not_written = !o->directory;
+  lock();
+  o->next = d->root->next;
+  d->root->next = o;
+  unlock();
+  *ino = INO(o);
+  return NULL;
+}
+
+/* fsfile_Delete (s.PipeFS:668-681): refused while the pipe is open. */
+static _kernel_oserror *pipe_remove(void *disc, uint64_t dir, const char *name, uint64_t ino)
+{
+  pipe_object_t   *o = OBJECT(ino);
+  _kernel_oserror *e = NULL;
+
+  (void)disc;
+  (void)dir;
+  (void)name;
+  lock();
+  if (o->readers != 0 || o->writers != 0)
+    e = messages_error(&messages, (int)ErrorNumber_PipeFS_FileOpen, "M01:Pipe open", NULL, NULL);
+  else
+    take_out(o);
+  unlock();
+  return e;
+}
+
+static _kernel_oserror *pipe_rename(void *disc, uint64_t ino, uint64_t from_dir,
+                                    const char *from, uint64_t to_dir, const char *to)
+{
+  (void)disc;
+  (void)ino;
+  (void)from_dir;
+  (void)from;
+  (void)to_dir;
+  (void)to;
+  return not_supported();
+}
+
+static _kernel_oserror *pipe_read_dir(void *disc, uint64_t dir, uint64_t *index,
+                                      vfs_entry_t *entry, bool *end)
+{
+  pipefs_disc_t *d = disc;
+  uint64_t       k = 0;
+
+  *end = true;
+  lock();
+  for (pipe_object_t *o = d->root; o != NULL; o = o->next) {
+    if (o->parent != OBJECT(dir) || o->removed)
+      continue;
+    if (k++ < *index)
+      continue;
+    memset(entry, 0, sizeof *entry);
+    entry->attr.kind = o->directory ? VFS_DIRECTORY : VFS_FILE;
+    entry->attr.access = o->access;
+    entry->attr.load = o->load;
+    entry->attr.exec = o->exec;
+    entry->attr.size = o->directory ? 0 : o->ext;
+    strncpy(entry->name, o->name, VFS_NAME_MAX);
+    entry->name[VFS_NAME_MAX] = 0;
+    *index = k;
+    *end = false;
+    break;
+  }
+  unlock();
+  return NULL;
+}
+
+/* PipeFS_GetByte, for as many bytes as are waiting: taken from the start,
+ * whatever offset says.  Empty and still to be written: get_eof. */
+static _kernel_oserror *pipe_read(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                  void *buffer, uint64_t length, uint64_t *done)
+{
+  pipe_object_t *o = OBJECT(ino);
+  uint8_t       *to = buffer;
+  uint64_t       n;
+
+  (void)disc;
+  (void)data;
+  (void)offset;
+  lock();
+  if (o->count == 0 && length != 0 && (o->writers != 0 || o->not_written)) {
+    unlock();
+    *done = 0;
+    return messages_error(&messages, (int)ErrorNumber_PipeFS_NoBlocking,
+                          "M00:Pipe filing system requires TaskWindow support", NULL, NULL);
+  }
+  n = length < o->count ? length : o->count;
+  for (uint64_t i = 0; i < n; i++)
+    to[i] = o->buffer[(o->start + i) % o->size];
+  if (n != 0) {
+    o->start = (o->start + n) % o->size;
+    o->count -= n;
+  }
+  unlock();
+  *done = n;
+  return NULL;
+}
+
+/* PipeFS_PutByte, for every byte: put at the end, whatever offset says,
+ * the buffer grown when it is full (tryextend). */
+static _kernel_oserror *pipe_write(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                   const void *buffer, uint64_t length)
+{
+  pipe_object_t *o = OBJECT(ino);
+  const uint8_t *from = buffer;
+
+  (void)disc;
+  (void)data;
+  (void)offset;
+  lock();
+  if (!ensure(o, length)) {
+    unlock();
+    return no_memory();
+  }
+  for (uint64_t i = 0; i < length; i++)
+    o->buffer[(o->start + o->count + i) % o->size] = from[i];
+  o->count += length;
+  o->ext += length;
+  unlock();
+  return NULL;
+}
+
+/* fsfile_Create's and OS_Find's empty file (s.PipeFS:697-725): no bytes
+ * waiting and none written; another length leaves the pipe as it is,
+ * since its length is what has been written. */
+static _kernel_oserror *pipe_truncate(void *disc, uint64_t ino, uint64_t size)
+{
+  pipe_object_t *o = OBJECT(ino);
+
+  (void)disc;
+  if (size != 0)
+    return NULL;
+  lock();
+  o->start = o->count = o->ext = 0;
+  o->not_written = true;
+  unlock();
+  return NULL;
+}
+
+static _kernel_oserror *pipe_space(void *disc, uint64_t *free_bytes, uint64_t *size)
+{
+  uint64_t largest = 0, total = 0;
+
+  (void)disc;
+  (void)_swix(OS_Module, _IN(0) | _OUTR(2, 3), 5, &largest, &total);
+  *free_bytes = total;
+  *size = total;
+  return NULL;
+}
+
+static void object_free(pipe_object_t *o)
+{
+  free(o->buffer);
+  free(o->name);
+  free(o);
+}
+
+static void pipe_forget(void *disc, uint64_t ino)
+{
+  pipefs_disc_t *d = disc;
+  pipe_object_t *o = OBJECT(ino), **p;
+
+  lock();
+  if (!o->removed || o == d->root) {
+    unlock();
+    return;
+  }
+  for (p = &d->root->next; *p != NULL; p = &(*p)->next)
+    if (*p == o) {
+      *p = o->next;
+      break;
+    }
+  unlock();
+  object_free(o);
+}
+
+/* A handle on a pipe (OS_Find): for reading or for writing, which close
+ * is given back. */
+static _kernel_oserror *pipe_open(void *disc, uint64_t ino, unsigned flags, const char *special,
+                                  void **data)
+{
+  pipe_object_t *o = OBJECT(ino);
+
+  (void)disc;
+  (void)special;
+  /* Update is a write handle, as fsopen_Update is (PipeFS_Open,
+   * openforupdate): only a handle for reading alone is the reader's. */
+  flags = (flags & VFS_OPEN_WRITE) ? VFS_OPEN_WRITE : (flags & VFS_OPEN_READ);
+  lock();
+  if (flags & VFS_OPEN_READ)
+    o->readers++;
+  if (flags & VFS_OPEN_WRITE)
+    o->writers++;
+  unlock();
+  *data = (void *)(uintptr_t)flags;
+  return NULL;
+}
+
+/* PipeFS_Close (s.PipeFS:1152-1185): a reader closing has read it, a
+ * writer closing has written it; a pipe closed by both after both, with
+ * nothing waiting, is deleted. */
+static void pipe_close(void *disc, uint64_t ino, void *data)
+{
+  pipe_object_t *o = OBJECT(ino);
+  unsigned       flags = (unsigned)(uintptr_t)data;
+
+  (void)disc;
+  lock();
+  if ((flags & VFS_OPEN_READ) && o->readers != 0 && --o->readers == 0)
+    o->not_read = o->not_written = false;
+  if ((flags & VFS_OPEN_WRITE) && o->writers != 0 && --o->writers == 0)
+    o->not_written = false;
+  if (o->readers == 0 && o->writers == 0 && !o->not_read && !o->not_written && o->count == 0)
+    take_out(o);
+  unlock();
+}
+
+const vfs_driver_t pipefs_driver = {
+  .version   = VFS_DRIVER_VERSION,
+  .name      = "PipeFS",
+  .fs        = "Pipe",
+  .fs_number = PIPEFS_NUMBER,
+  .lookup    = pipe_lookup,
+  .get_attr  = pipe_get_attr,
+  .set_attr  = pipe_set_attr,
+  .create    = pipe_create,
+  .remove    = pipe_remove,
+  .rename    = pipe_rename,
+  .read_dir  = pipe_read_dir,
+  .read      = pipe_read,
+  .write     = pipe_write,
+  .truncate  = pipe_truncate,
+  .space     = pipe_space,
+  .forget    = pipe_forget,
+  .open      = pipe_open,
+  .close     = pipe_close,
+};
+
+pipefs_disc_t *pipefs_disc_new(void)
+{
+  pipefs_disc_t *d = calloc(1, sizeof *d);
+
+  if (d == NULL)
+    return NULL;
+  if ((d->root = calloc(1, sizeof *d->root)) == NULL) {
+    free(d);
+    return NULL;
+  }
+  d->root->directory = true;
+  if ((d->root->name = malloc(2)) == NULL) {
+    free(d->root);
+    free(d);
+    return NULL;
+  }
+  memcpy(d->root->name, "$", 2);
+  return d;
+}
+
+void pipefs_disc_free(pipefs_disc_t *d)
+{
+  pipe_object_t *o, *next;
+
+  if (d == NULL)
+    return;
+  for (o = d->root; o != NULL; o = next) {
+    next = o->next;
+    object_free(o);
+  }
+  free(d);
+}

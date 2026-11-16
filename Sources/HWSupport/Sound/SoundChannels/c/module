@@ -1,0 +1,1111 @@
+/*
+ * Copyright 1996 Acorn Computers Ltd
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* SoundChannels: level 1 of the sound system, eight channels and up to
+ * 32 voices, RISC OS 5.30's module (HWSupport.Sound.Sound1 s.Sound1,
+ * "s.Sound1" below) in C, SWI by SWI and command by command: Sound_Volume
+ * to Sound_WriteControlBlock, *Volume, *Voices, *ChannelVoice, *Sound,
+ * *Tuning, *Configure SoundDefault; Level1Fill, which SoundDMA calls for
+ * each buffer and which calls each channel's voice; the log tables; the
+ * pitch table and automatic tuning.
+ *
+ * Ours: 5.30's state is at a fixed address (SoundLevel1Base), and its
+ * SWIs run with interrupts off while the fill runs from an interrupt.
+ * Here the state is this module's, and the SWIs and the fill (on the
+ * audio device's thread) share a spin lock, which the fill lets go of
+ * while a voice fills, as 5.30 lets interrupts in for it.  Voices are C
+ * (h.soundsys sound_voice_t): a voice generator that is not, such as a
+ * 32-bit program's, is refused.  Removing a voice waits until no fill is
+ * using it. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "SoundChannelsHdr.h"
+#include "soundsys.h"
+
+const void *Resources(void);
+
+#define MESSAGES_FILE "Resources:$.Resources.SoundChann.Messages"
+
+/* Hdr:NewErrors. */
+#define ErrorNumber_BadSoundParameter     0x20000
+#define ErrorNumber_BadSoundChannel       0x20001
+#define ErrorNumber_BadSoundVoice         0x20005
+#define ErrorNumber_IllegalVoice          0x20008
+#define ErrorNumber_AutoTuningUnavailable 0x2000B
+#define ErrorNumber_NoSuchSWI             0x1E6
+
+#define SoundCMOS 0x94                    /* hdr.CMOS */
+#define AUTO      0x4F545541u             /* "AUTO" */
+
+/* s.Sound1's constants. */
+#define BBCPitchInc16  (65536 * 4096 / 48)          /* << 16 for accuracy */
+#define BBCPitchBase   (0x4000 - (53 * 4096 / 48))  /* offset from middle C */
+#define DefMasterPitch (0xAAB0 - 0x4000)            /* 66E >> 5 = 261.625525 Hz! */
+#define Reference_freq 0x82D01134u                  /* middle C, minus 4 octaves, << 27 */
+#define AmpTableSize   256
+#define LogTableSize   8192
+
+/* PitchTab: (2^(x/256))<<30, for x from 0 to 256. */
+static const uint32_t pitch_tab[257] = {
+#include "pitchtab.h"
+};
+
+/* The level 1 segment (hdr.Sound SoundLevel1Base): what SoundDMA calls,
+ * and what Sound_ReadControlBlock reads by channel. */
+typedef struct {
+  sound_level1_t  level1;                 /* SoundLevel1FillPtr */
+  const uint8_t  *log_table;              /* SoundLevel1LogTable */
+  const uint8_t  *amp_table;              /* SoundLevel1AmpTable */
+  uint8_t         nchannels;              /* SoundLevel1NChannels */
+  uint8_t         max_amp;                /* SoundLevel1MaxAmp */
+  uint8_t         nvoices;                /* SoundLevel1NVoices */
+  uint8_t         reserved;
+  uint32_t        master_pitch;           /* SoundLevel1MasterPitch */
+  uint32_t        queue;                  /* SoundLevel1Queue */
+  sound_voice_t  *voices[1 + SOUND_MAX_VOICES];   /* SoundLevel1VoiceTable */
+  sound_sccb_t    channels[SOUND_PHYS_CHANNELS];  /* SoundLevel1ChannelTable */
+  uint8_t         beyond[4];              /* Sound_ReadControlBlock reads a word at 254 */
+} segment_t;
+
+static segment_t seg;
+static uint8_t   log_table[LogTableSize];
+static uint8_t   amp_table[AmpTableSize];
+static char     *local_names[1 + SOUND_MAX_VOICES];   /* LocalNameArray */
+static uint32_t  auto_tune_flag;          /* AutoTuneFlag */
+static uint32_t  buffers_per_5cs;         /* BuffersPer5cs, 20.12 fixed point */
+static uint64_t  messages[4];
+static bool      messages_open;
+static void     *private_word;
+static volatile uint32_t filling;         /* Level1Fill is running */
+
+/* --- the lock ---------------------------------------------------------------- */
+
+static volatile uint32_t lock_word;
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&lock_word, 1u, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&lock_word, __ATOMIC_RELAXED) != 0)
+      sound_cpu_relax();
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&lock_word, 0u, __ATOMIC_RELEASE);
+}
+
+static uint64_t now_ns(void)
+{
+  return sound_now_ns();
+}
+
+static void wait_fill(void)
+{
+  uint64_t end = now_ns() + 500000000u;
+
+  while (__atomic_load_n(&filling, __ATOMIC_ACQUIRE) != 0 && now_ns() < end)
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&filling, 1L, 10000000L);
+}
+
+/* --- errors and messages ---------------------------------------------------------- */
+
+static _kernel_oserror *error(uint32_t number, const char *token, const char *fallback)
+{
+  static _kernel_oserror fixed;
+  struct {
+    uint32_t number;
+    char     token[8];
+  } block;
+
+  block.number = number;
+  strncpy(block.token, token, sizeof block.token - 1);
+  block.token[sizeof block.token - 1] = 0;
+  if (messages_open) {
+    _kernel_oserror *e = _swix(MessageTrans_ErrorLookup, _INR(0, 3), &block, messages, 0L, 0L);
+    if (e != NULL && e->errnum == (int)number)
+      return e;
+  }
+  fixed.errnum = (int)number;
+  strncpy(fixed.errmess, fallback, sizeof fixed.errmess - 1);
+  return &fixed;
+}
+
+static _kernel_oserror *bad_parameter(void)
+{
+  return error(ErrorNumber_BadSoundParameter, "M00", "Sound command parameters not recognised");
+}
+
+static _kernel_oserror *bad_channel(void)
+{
+  return error(ErrorNumber_BadSoundChannel, "M01", "Channel number must be in the range 1-8");
+}
+
+static _kernel_oserror *bad_voice(void)
+{
+  return error(ErrorNumber_BadSoundVoice, "M02", "Sound voice must be in the range 0-32");
+}
+
+static _kernel_oserror *illegal_voice(void)
+{
+  return error(ErrorNumber_IllegalVoice, "M07", "Illegal voice index");
+}
+
+/* message_writes: a token's text, to the first control character. */
+static _kernel_oserror *message_writes(const char *token)
+{
+  uint64_t         text = 0;
+  _kernel_oserror *e;
+
+  if (!messages_open)
+    return NULL;
+  if ((e = _swix(MessageTrans_Lookup, _INR(0, 7) | _OUT(2), messages, token, 0L, 0L, 0L, 0L,
+                 0L, 0L, &text)) != NULL)
+    return e;
+  for (const char *p = (const char *)(uintptr_t)text; (unsigned char)*p >= 32; p++)
+    if ((e = _swix(OS_WriteC, _IN(0), (long)*p)) != NULL)
+      return e;
+  return NULL;
+}
+
+/* --- tables (s.Sound1 BuildLogTable, VIDC20's branch) ------------------------------- */
+
+static void build_log_table(void)
+{
+  int32_t  atten = 0x7F - (seg.max_amp & 0x7F);   /* make attenuation */
+  uint8_t *pos = log_table, *neg = log_table + LogTableSize;
+  int32_t  amp = 0;
+  uint32_t per_step = 1;
+
+  *pos++ = 0;                             /* 0 is special case */
+  for (;;) {
+    for (int step = 15; step >= 0; step--) {
+      int32_t  r0;
+      uint32_t n = per_step;
+      amp += 2;
+      if (amp > 0xFE)
+        amp = 0xFE;                       /* fix overflow */
+      r0 = amp - 2 * atten;
+      if (r0 < 0)
+        r0 = 0;                           /* underflow correct */
+      do {
+        *pos++ = (uint8_t)r0;             /* pos entry */
+        *--neg = (uint8_t)(r0 | 1);       /* neg entry */
+        if (pos >= neg)
+          goto amp_lut;
+      } while (--n != 0);
+    }
+    per_step <<= 1;                       /* double bytes/step */
+  }
+amp_lut:
+  for (int32_t i = 0; i < 256; i++) {
+    int32_t r0 = i - 2 * atten;
+    amp_table[i] = (uint8_t)(r0 < 0 ? 0 : r0);
+  }
+}
+
+/* --- pitch ------------------------------------------------------------------------ */
+
+static inline uint32_t ror32(uint32_t v, unsigned n)
+{
+  return (v >> n) | (v << (32 - n));
+}
+
+/* The octave to the bottom, the top eight bits of the fraction index the
+ * table, and the octave EOR mask gives the shift (s.Sound1 SoundShared
+ * label 50 uses &1F, SoundPitch &F). */
+static uint32_t pitch_increment(uint32_t pitch, uint32_t eor)
+{
+  uint32_t r = ror32(pitch, 12) & ~0x00FF0000u;   /* force to word index */
+  uint32_t frac = pitch_tab[r >> 24];
+  uint32_t shift = (r ^ eor) & 0xFFu;
+
+  return shift >= 32 ? 0 : frac >> shift;
+}
+
+/* --- automatic tuning (s.Sound1 AutoTune) ------------------------------------------- */
+
+static void auto_tune(uint32_t rate, uint32_t buffer_size)
+{
+  uint32_t r0, r1, r2, r3, lr;
+  const uint32_t *p;
+
+  if (auto_tune_flag == 0)
+    return;
+  /* buffers per 5 cs: rate / (5 * buffer size), rounded */
+  r3 = buffer_size * 5;
+  if (r3 != 0)
+    buffers_per_5cs = (rate + (r3 >> 1)) / r3;
+
+  r1 = Reference_freq;
+  r2 = rate;
+  r0 = r2 != 0 ? (uint32_t)__builtin_clz(r2) : 32;
+  r2 = r0 < 32 ? r2 << r0 : 0;
+  r3 = 0;
+  lr = 31;
+  if (r2 > r1) {                          /* Reference_freq >= R2 > Reference_freq*0.5 */
+    r2 >>= 1;
+    r0 -= 1;
+  }
+  do {                                    /* a 31-bit fraction, the numerator shifted */
+    uint32_t c = r1 >= r2;
+    if (c)
+      r1 -= r2;
+    r3 = r3 + r3 + c;
+    lr--;
+    r1 <<= 1;
+  } while (lr != 0);
+
+  /* binary search PitchTab */
+  p = pitch_tab;
+  for (r2 = 128; r2 != 0; r2 >>= 1)
+    if ((int32_t)p[r2] < (int32_t)r3)
+      p += r2;
+  r0 = (r0 << 12) + (uint32_t)(p - pitch_tab) * 16;
+  /* the bottom 4 bits by linear interpolation, rounded (* 16.5) */
+  r1 = p[0];
+  r2 = p[1] - r1;
+  r3 -= r1;
+  r3 = r3 + (r3 << 5);
+  r0 += (r3 / r2) >> 1;
+  if ((int32_t)r0 <= 0)
+    r0 = 1;                               /* 1 is the lowest value the user can set */
+  if ((int32_t)r0 >= 0x8000)
+    r0 = 0x7FFF;
+  seg.master_pitch = r0;
+}
+
+static void service_sound(uint32_t reason, uint64_t r2)
+{
+  (void)_swix(OS_ServiceCall, _INR(0, 2), (long)reason, (long)Service_Sound, (long)r2);
+}
+
+/* SoundTuning: R0 0 read, a new master pitch, or "AUTO" with R1 0 read,
+ * 1 off, 2 on; out R0 and R1 as s.Sound1 says. */
+static _kernel_oserror *sound_tuning(uint32_t *r0, uint32_t *r1)
+{
+  if (*r0 != AUTO) {
+    uint32_t value = *r0 & 0xFFFFu, old = seg.master_pitch;
+    if (value != 0 && auto_tune_flag != 1)
+      seg.master_pitch = value;
+    *r0 = old;
+    return NULL;
+  }
+  {
+    uint32_t want = *r1, current = auto_tune_flag + 1;
+
+    *r1 = current;
+    if (want == 0 || want == current) {   /* just checking, or no change */
+      *r0 = current;
+      return NULL;
+    }
+    if (want == 1) {                      /* disabling */
+      auto_tune_flag = 0;
+      buffers_per_5cs = 5u << 12;
+      *r0 = 1;
+      service_sound(Service_SoundAutoTune, 1);
+      return NULL;
+    }
+    {
+      /* "Must check if it's supported" */
+      long rsi = 0, features = 0, size = 0, period = 0, mode = 0, rate = 0;
+
+      if (_swix(Sound_ReadSysInfo, _IN(0) | _OUTR(0, 1), (long)Sound_RSI_Features, &rsi,
+                &features) != NULL)
+        features = 0;
+      if (rsi == Sound_RSI_Features || (features & Sound_RSI_Feature_Service8910) == 0) {
+        *r0 = 1;
+        return NULL;
+      }
+      if (_swix(Sound_Configure, _INR(0, 4) | _OUTR(1, 2), 0L, 0L, 0L, 0L, 0L, &size,
+                &period) != NULL)
+        return NULL;
+      if (_swix(Sound_Mode, _IN(0) | _OUT(0), 0L, &mode) == NULL && mode == 1) {
+        (void)_swix(Sound_SampleRate, _IN(0) | _OUT(2), 1L, &rate);
+      } else if (period != 0) {
+        rate = (long)((1024u * 1000000u) / (uint32_t)period);   /* from the period */
+      }
+      auto_tune_flag = 1;
+      auto_tune((uint32_t)rate, (uint32_t)size);
+      *r0 = 2;
+      service_sound(Service_SoundAutoTune, 2);
+      return NULL;
+    }
+  }
+}
+
+/* --- voices ------------------------------------------------------------------------ */
+
+static bool voice_ok(uint64_t v)
+{
+  return sound_native_code(v) && ((const sound_voice_t *)(uintptr_t)v)->magic == SOUND_VOICE_MAGIC;
+}
+
+static _kernel_oserror *attach_voice(uint32_t channel, uint32_t voice, uint32_t *previous);
+
+/* CheckAttachments: every channel that had this voice number gets it. */
+static void check_attachments(uint32_t slot)
+{
+  for (uint32_t ch = SOUND_PHYS_CHANNELS; ch >= 1; ch--)
+    if (seg.channels[ch - 1].voice_index == slot) {
+      uint32_t previous;
+      seg.channels[ch - 1].voice_index = 0;   /* so we don't call its free entry */
+      (void)attach_voice(ch, slot, &previous);
+    }
+}
+
+/* CheckRemovals: the voice's free entry for every channel it is on. */
+static void check_removals(uint32_t slot)
+{
+  for (uint32_t ch = SOUND_PHYS_CHANNELS; ch >= 1; ch--)
+    if (seg.channels[ch - 1].voice_index == slot) {
+      uint32_t previous;
+      (void)attach_voice(ch, 0, &previous);   /* detach the voice */
+      seg.channels[ch - 1].voice_index = (uint8_t)slot;   /* but keep the number */
+    }
+}
+
+/* AttachVoice: R0 channel 1-8, R1 voice (0 to detach); out R1 the old. */
+static _kernel_oserror *attach_voice(uint32_t channel, uint32_t voice, uint32_t *previous)
+{
+  uint32_t       ch = channel - 1;
+  sound_voice_t *v;
+
+  if (ch >= SOUND_PHYS_CHANNELS) {
+    *previous = 0;
+    return bad_channel();
+  }
+  *previous = seg.channels[ch].voice_index;   /* get last voice */
+  seg.channels[ch].voice_index = 0;           /* mark detached */
+  if (voice > SOUND_MAX_VOICES) {
+    *previous = 0;
+    return bad_voice();
+  }
+  v = seg.voices[*previous];
+  if (v != NULL)
+    v->free(v, ch);                       /* force detach */
+  if (voice == 0)
+    return NULL;
+  seg.channels[ch].voice_index = (uint8_t)voice;
+  v = seg.voices[voice];
+  if (v == NULL)
+    return NULL;
+  if (v->instantiate(v, ch) == ch) {
+    seg.channels[ch].flags = SoundChannelForceFlush;
+    return NULL;
+  }
+  seg.channels[ch].voice_index = 0;       /* mark channel failed to attach */
+  return bad_voice();
+}
+
+static const char *voice_title(const sound_voice_t *v)
+{
+  return v != NULL ? v->title : NULL;
+}
+
+/* install_change: copy the local name (to its first control character). */
+static _kernel_oserror *set_local_name(uint32_t slot, const char *name)
+{
+  size_t n = 0;
+  char  *copy;
+
+  while ((unsigned char)name[n] > 31)
+    n++;
+  copy = realloc(local_names[slot], n + 1);
+  if (copy == NULL)
+    return _kernel_last_oserror();
+  memcpy(copy, name, n);
+  copy[n] = 0;
+  local_names[slot] = copy;
+  return NULL;
+}
+
+static _kernel_oserror *install_voice(_kernel_swi_regs *r)
+{
+  uint32_t r0 = (uint32_t)r->r[0];
+  int32_t  slot = (int32_t)r->r[1];
+  uint64_t generator;
+
+  if (slot > (int32_t)SOUND_MAX_VOICES || slot < 0)
+    return illegal_voice();
+  if (slot != 0) {                        /* "next" slot is always an install (Maestro) */
+    if (r0 == 3) {
+      _kernel_oserror *e;
+      if (r->r[3] == 0)
+        return NULL;
+      if ((e = set_local_name((uint32_t)slot, (const char *)(uintptr_t)r->r[3])) != NULL)
+        return e;
+      r->r[0] = r->r[2] == 0 ? 3 : 1;
+      return NULL;
+    }
+    if (r0 == 0 || r0 == 2) {             /* inquiry */
+      const char *title = voice_title(seg.voices[slot]);
+      if (r0 == 0) {
+        r->r[0] = (long)(uintptr_t)title;
+        return NULL;
+      }
+      r->r[2] = (long)(uintptr_t)title;
+      r->r[3] = (long)(uintptr_t)(local_names[slot] != NULL ? local_names[slot] : title);
+      return NULL;
+    }
+    if (seg.voices[slot] != NULL) {       /* already allocated: fail */
+      r->r[0] = (long)(uintptr_t)voice_title(seg.voices[slot]);
+      r->r[1] = 0;
+      return NULL;
+    }
+  } else {
+    for (slot = 1; slot <= (int32_t)SOUND_MAX_VOICES; slot++)
+      if (seg.voices[slot] == NULL)
+        break;
+    if (slot > (int32_t)SOUND_MAX_VOICES) {
+      r->r[1] = 0;
+      return NULL;
+    }
+  }
+  /* insert here */
+  generator = r0 == 1 ? (uint64_t)r->r[2] : (uint64_t)r->r[0];
+  if (generator != 0 && !voice_ok(generator))
+    return bad_voice();
+  seg.voices[slot] = (sound_voice_t *)(uintptr_t)generator;
+  if (generator != 0)
+    ((sound_voice_t *)(uintptr_t)generator)->index = (uint32_t)slot;
+  check_attachments((uint32_t)slot);
+  r->r[1] = slot;
+  if (r0 != 1)
+    return NULL;
+  r->r[0] = 1;
+  if (r->r[3] != 0) {
+    _kernel_oserror *e = set_local_name((uint32_t)slot, (const char *)(uintptr_t)r->r[3]);
+    if (e != NULL)
+      return e;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *remove_voice(_kernel_swi_regs *r)
+{
+  uint32_t       slot = (uint32_t)r->r[1];
+  sound_voice_t *v;
+
+  if (slot == 0 || slot > SOUND_MAX_VOICES)
+    return illegal_voice();
+  v = seg.voices[slot];
+  if (v == NULL) {
+    r->r[0] = (long)(uintptr_t)"NullVoice";
+    return NULL;
+  }
+  check_removals(slot);
+  free(local_names[slot]);
+  local_names[slot] = NULL;
+  r->r[0] = (long)(uintptr_t)v->title;
+  seg.voices[slot] = NULL;                /* deallocate voice */
+  return NULL;
+}
+
+static _kernel_oserror *attach_named_voice(uint32_t channel, const char *name)
+{
+  uint32_t previous;
+
+  if (channel == 0 || channel >= SOUND_PHYS_CHANNELS + 1)
+    return bad_channel();
+  while (*name == ' ')
+    name++;
+  for (uint32_t v = 1; v <= SOUND_MAX_VOICES; v++) {
+    const char *t = voice_title(seg.voices[v]), *s = name;
+    if (t == NULL)
+      continue;
+    for (;;) {
+      char c = *s++;
+      if ((unsigned char)c <= ' ')        /* "Make life easier for clients" */
+        c = 0;
+      if (*t != c)
+        break;
+      if (c == 0)
+        return attach_voice(channel, v, &previous);
+      t++;
+    }
+  }
+  return bad_voice();
+}
+
+/* --- Sound_Control (s.Sound1 SoundShared) ---------------------------------------- */
+
+static bool sound_suppressed(void)
+{
+  long value = 0;
+
+  (void)_swix(OS_Byte, _INR(0, 2) | _OUT(1), 210L, 0L, 255L, &value);   /* @FX210 */
+  return value != 0;
+}
+
+static void sound_control(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
+{
+  uint32_t      ch = (r0 & 0x0F) - 1, kind;
+  sound_sccb_t *c;
+  uint8_t       f;
+
+  if (ch >= SOUND_PHYS_CHANNELS)
+    return;
+  if (sound_suppressed())                 /* FX210 ~0 -> Nob off sound */
+    return;
+  c = &seg.channels[ch];
+
+  /* r1 amp processing */
+  kind = (r1 >> 8) & 0xFF;
+  if (kind == 0 || kind == 0xFF) {        /* emulation of amp/(env !) */
+    int32_t a = (int32_t)(int16_t)(r1 & 0xFFFF);
+    if (a > 0)
+      return;                             /* ENVELOPE! */
+    if (a == 0)
+      r1 = 0;                             /* but mute 0 amp! */
+    else
+      r1 = ((((uint32_t)(a - 1)) & 0x0F) << 2) ^ 0x7F;   /* accept -1 to -16; make 7 bit */
+  } else if (kind != 1) {
+    return;                               /* otherwise unrecognised */
+  }
+
+  lock();
+  c->amp_gate = (uint8_t)(r1 & 0x7F);
+
+  /* r2 pitch: < 256 BBC, >= &8000 the value itself, else 15-bit pitch */
+  if ((int32_t)r2 < 0x8000) {
+    if ((int32_t)r2 < 256)
+      r2 = (uint32_t)(((uint32_t)r2 * (uint32_t)BBCPitchInc16) >> 16) + BBCPitchBase;
+    r2 = pitch_increment(r2 + seg.master_pitch, 0x1F);
+  }
+  c->pitch = (c->pitch & 0xFFFF0000u) | (r2 & 0xFFFFu);  /* merge, preserving phase */
+
+  /* duration; 0 falls through */
+  if (r3 == 0xFF) {
+    r3 = 0x7FFFFFFFu;                     /* forever! */
+  } else if (r3 != 0) {
+    uint64_t product = (uint64_t)r3 * buffers_per_5cs;
+    uint32_t hi = (uint32_t)(product >> 32), lo = (uint32_t)product;
+    r3 = hi >= (1u << 19) ? 0x7FFFFFFFu : (lo >> 12) | (hi << 20);
+  }
+  if (r3 != 0)
+    c->duration = r3;
+
+  f = c->flags & 0x1F;                    /* mark as changed */
+  if ((r1 & 0x7F) == 0)
+    f |= SoundChannelGateOff;
+  if ((r1 & 0x80) == 0)
+    f |= SoundChannelGateOn;              /* +SoundChannelGateOff */
+  else
+    f |= SoundChannelUpdate;
+  c->flags = f;
+  unlock();
+}
+
+/* --- Level1Fill ------------------------------------------------------------------ */
+
+static void flush_channel(uint8_t *p, const uint8_t *end, uint32_t interleave)
+{
+  /* four at a time, as Level1FlushLoop */
+  do {
+    for (int i = 0; i < 4; i++) {
+      *p = 0;
+      p += interleave;
+    }
+  } while (p < end);
+}
+
+static void level1_fill(sound_level1_t *level1, uint8_t *base, uint8_t *end, uint32_t interleave,
+                        uint32_t period, uint32_t config)
+{
+  (void)level1;
+  __atomic_store_n(&filling, 1u, __ATOMIC_SEQ_CST);
+  seg.nchannels = (uint8_t)interleave;   /* update active channel count */
+  for (uint32_t ch = 0; ch < interleave && ch < SOUND_PHYS_CHANNELS; ch++) {
+    sound_sccb_t        *c = &seg.channels[ch];
+    uint8_t              flags, r0;
+    sound_voice_t       *v = NULL;
+    sound_voice_fill_fn *entry = NULL;
+    sound_voice_call_t   call;
+
+    lock();
+    flags = c->flags;
+    if ((int32_t)config < 0) {            /* flush pending if Level0 change */
+      flags |= SoundChannelFlush2;
+      flags &= (uint8_t)~SoundChannelFlush1;
+    }
+    if (flags >= SoundChannelActive) {    /* not Quiet, so fill */
+      uint8_t vi = c->voice_index;
+      if (vi < SOUND_MAX_VOICES)
+        v = seg.voices[vi];
+      if (v == NULL)
+        flags = SoundChannelFlush2;       /* fix error: force flush only once */
+    }
+    if (v == NULL) {
+      if ((flags & SoundChannelFlushPending) == 0) {
+        unlock();
+        continue;                         /* flushed */
+      }
+      flags -= SoundChannelFlush1;        /* decrement flush count */
+      c->flags = flags;
+      unlock();
+      flush_channel(base + ch, end, interleave);
+      continue;
+    }
+    /* priority encode the entry: GateOff over GateOn over Update over Active */
+    if (flags & SoundChannelActive)
+      entry = v->fill;
+    if (flags & SoundChannelUpdate)
+      entry = v->update;
+    if (flags & SoundChannelGateOn)
+      entry = v->gate_on;
+    if (flags & SoundChannelGateOff)
+      entry = v->gate_off;
+    unlock();
+
+    if (entry == NULL) {                  /* Reserved alone: 5.30 enters at Fill */
+      entry = v->fill;
+    }
+    call.base = base + ch;
+    call.end = end;
+    call.interleave = interleave;
+    call.period = period;
+    call.channel = ch;
+    call.config = (int32_t)config;
+    call.sccb = c;
+    call.log_table = log_table;
+    call.amp_table = amp_table;
+    r0 = (uint8_t)entry(v, &call);
+
+    lock();
+    flags = c->flags;                     /* patch up flags in case pending OFF and ON! */
+    if (flags & SoundChannelGateOff)
+      flags &= (uint8_t)~SoundChannelGateOff;
+    else if (flags & SoundChannelGateOn)
+      flags &= (uint8_t)~(SoundChannelGateOn + 3);
+    else
+      flags = 0;                          /* otherwise only use return flags */
+    c->flags = flags | r0;
+    unlock();
+  }
+  __atomic_store_n(&filling, 0u, __ATOMIC_SEQ_CST);
+  (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&filling, 0x7FFFFFFFL);
+}
+
+/* --- SWIs ------------------------------------------------------------------------ */
+
+_kernel_oserror *channels_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  _kernel_oserror *e = NULL;
+
+  (void)pw;
+  switch (swi_offset) {
+  case 0: {                               /* Sound_Volume */
+    uint32_t old = seg.max_amp, v = (uint32_t)r->r[0] & 0x7F;
+    if (v != 0) {
+      lock();
+      seg.max_amp = (uint8_t)v;
+      build_log_table();
+      unlock();
+    }
+    r->r[0] = (long)old;
+    return NULL;
+  }
+  case 1:                                 /* Sound_SoundLog */
+    r->r[0] = log_table[(uint32_t)r->r[0] >> 19];
+    return NULL;
+  case 2:                                 /* Sound_LogScale */
+    r->r[0] = amp_table[(uint32_t)r->r[0] & 0xFF];
+    return NULL;
+  case 3:                                 /* Sound_InstallVoice */
+    lock();
+    e = install_voice(r);
+    unlock();
+    return e;
+  case 4:                                 /* Sound_RemoveVoice */
+    lock();
+    e = remove_voice(r);
+    unlock();
+    wait_fill();
+    return e;
+  case 5: {                               /* Sound_AttachVoice */
+    uint32_t previous = 0;
+    lock();
+    e = attach_voice((uint32_t)r->r[0], (uint32_t)r->r[1], &previous);
+    unlock();
+    r->r[1] = (long)previous;
+    return e;
+  }
+  case 6:                                 /* Sound_ControlPacked: as the OS_Word 7 block */
+    sound_control((uint32_t)r->r[0] & 0xFFFF, (uint32_t)((int32_t)(uint32_t)r->r[0] >> 16),
+                  (uint32_t)r->r[1] & 0xFFFF, (uint32_t)r->r[1] >> 16 & 0xFFFF);
+    return NULL;
+  case 7: {                               /* Sound_Tuning */
+    uint32_t r0 = (uint32_t)r->r[0], r1 = (uint32_t)r->r[1];
+    e = sound_tuning(&r0, &r1);
+    r->r[0] = (long)r0;
+    r->r[1] = (long)r1;
+    return e;
+  }
+  case 8: {                               /* Sound_Pitch */
+    uint32_t p = (uint32_t)r->r[0];
+    if ((int32_t)p < 0x8000)
+      r->r[0] = (long)pitch_increment(p + seg.master_pitch, 0xF);
+    return NULL;
+  }
+  case 9:                                 /* Sound_Control */
+    sound_control((uint32_t)r->r[0], (uint32_t)r->r[1], (uint32_t)r->r[2], (uint32_t)r->r[3]);
+    return NULL;
+  case 10:                                /* Sound_AttachNamedVoice */
+    lock();
+    e = attach_named_voice((uint32_t)r->r[0], (const char *)(uintptr_t)r->r[1]);
+    unlock();
+    return e;
+  case 11:                                /* Sound_ReadControlBlock */
+  case 12: {                              /* Sound_WriteControlBlock */
+    uint32_t ch = (uint32_t)r->r[0] - 1, offset = (uint32_t)r->r[1];
+    uint32_t old;
+    uint8_t *p;
+    if (offset >= SOUND_SCCB_SIZE - 1 || ch >= SOUND_PHYS_CHANNELS) {
+      r->r[0] = 0;                        /* error: R0 = 0, V clear */
+      return NULL;
+    }
+    p = (uint8_t *)&seg.channels[ch] + offset;
+    lock();
+    memcpy(&old, p, 4);
+    if (swi_offset == 12) {
+      uint32_t w = (uint32_t)r->r[2];
+      memcpy(p, &w, 4);
+    }
+    unlock();
+    r->r[2] = (long)old;
+    return NULL;
+  }
+  default: {
+    struct {
+      uint32_t number;
+      char     token[8];
+    } block = { ErrorNumber_NoSuchSWI, "BadSWI" };
+    return _swix(MessageTrans_ErrorLookup, _INR(0, 4), &block, 0L, 0L, 0L, "SoundChannels");
+  }
+  }
+}
+
+/* --- commands ------------------------------------------------------------------- */
+
+static _kernel_oserror *read_unsigned(const char **s, uint32_t flags, uint32_t limit, uint32_t *v)
+{
+  long             next = 0, value = 0;
+  _kernel_oserror *e = _swix(OS_ReadUnsigned, _INR(0, 2) | _OUTR(1, 2), (long)flags, *s,
+                             (long)limit, &next, &value);
+  if (e == NULL) {
+    *s = (const char *)(uintptr_t)next;
+    *v = (uint32_t)value;
+  }
+  return e;
+}
+
+#define NO_BAD_TERMINATORS (10u | (4u << 29))      /* 10 + (2_100 :SHL: 29) */
+
+static _kernel_oserror *voices_command(void)
+{
+  _kernel_oserror *e;
+
+  if ((e = message_writes("M03")) != NULL || (e = _swix(OS_NewLine, 0)) != NULL)
+    return e;
+  for (uint32_t v = 1; v <= SOUND_MAX_VOICES; v++) {
+    char number[20];
+    if (seg.voices[v] == NULL)
+      continue;
+    for (uint32_t ch = 0; ch < SOUND_PHYS_CHANNELS; ch++)
+      if ((e = _swix(OS_WriteC, _IN(0),
+                     seg.channels[ch].voice_index == v ? (long)('1' + ch) : (long)' ')) != NULL)
+        return e;
+    (void)_swix(OS_WriteC, _IN(0), (long)' ');
+    (void)_swix(OS_WriteC, _IN(0), (long)' ');
+    if (v <= 9)
+      (void)_swix(OS_WriteC, _IN(0), (long)' ');   /* Extra space if less than 10 */
+    snprintf(number, sizeof number, "%u", (unsigned)v);
+    (void)_swix(OS_Write0, _IN(0), number);
+    (void)_swix(OS_Write0, _IN(0), "   ");
+    (void)_swix(OS_Write0, _IN(0), seg.voices[v]->title);
+    if ((e = _swix(OS_NewLine, 0)) != NULL)
+      return e;
+  }
+  if ((e = message_writes("M04")) != NULL)
+    return e;
+  return _swix(OS_NewLine, 0);
+}
+
+static _kernel_oserror *tuning_command(const char *s, int argc)
+{
+  uint32_t v = 0, r0, r1;
+  char     sign;
+
+  if (argc == 2) {                        /* AutoTuning_Code */
+    uint32_t word = 0, r2, r3;
+    for (int i = 0; i < 4; i++)
+      word |= (uint32_t)(uint8_t)s[i] << (8 * i);
+    if ((word & ~0x20202020u) != AUTO)
+      return bad_parameter();
+    s += 4;
+    while (*s == ' ')
+      s++;
+    if ((unsigned char)*s < ' ')
+      return bad_parameter();
+    r2 = (uint8_t)*s++;
+    r3 = (uint8_t)*s++;
+    if (r3 > ' ') {
+      r2 |= r3 << 8;
+      r3 = (uint8_t)*s++;
+      if (r3 > ' ') {
+        r2 |= r3 << 16;
+        r3 = (uint8_t)*s++;
+        if (r3 > ' ')
+          return bad_parameter();
+      }
+    }
+    r2 &= ~0x20202020u;
+    if (r2 == 0x00004E4Fu)                /* "ON" */
+      r1 = 2;
+    else if (r2 == 0x0046464Fu)           /* "OFF" */
+      r1 = 1;
+    else
+      return bad_parameter();
+    r0 = AUTO;
+    v = r1;
+    (void)sound_tuning(&r0, &r1);
+    if (r0 != v)
+      return error(ErrorNumber_AutoTuningUnavailable, "M08", "Automatic tuning unavailable");
+    return NULL;
+  }
+  sign = *s;
+  if (sign == '-' || sign == '+')
+    s++;
+  if (read_unsigned(&s, NO_BAD_TERMINATORS, 0, &v) != NULL || (v >> 14) != 0)
+    return bad_parameter();
+  r0 = 0;
+  r1 = 0;
+  (void)sound_tuning(&r0, &r1);           /* no need to call the SWI! */
+  if (v == 0)
+    r0 = DefMasterPitch;
+  else
+    r0 += sign == '-' ? (uint32_t)-(int32_t)v : v;   /* offset by given amount */
+  (void)sound_tuning(&r0, &r1);
+  return NULL;
+}
+
+static _kernel_oserror *sound_default_command(const char *arg)
+{
+  long cmos = 0;
+
+  if (arg == arg_CONFIGURE_SYNTAX) {
+    _kernel_oserror *e = message_writes("M05");
+    return e != NULL ? e : _swix(OS_NewLine, 0);
+  }
+  if (arg == arg_STATUS) {
+    _kernel_oserror *e = message_writes("M06");
+    char             text[40];
+    if (e != NULL)
+      return e;
+    if ((e = _swix(OS_Byte, _INR(0, 1) | _OUT(2), 161L, (long)SoundCMOS, &cmos)) != NULL)
+      return e;
+    snprintf(text, sizeof text, "%c %c %u", (int)('0' + ((cmos >> 7) & 1)),
+             (int)('0' + ((cmos & 0x70) >> 4)), (unsigned)((cmos & 0x0F) + 1));
+    (void)_swix(OS_Write0, _IN(0), text);
+    return _swix(OS_NewLine, 0);
+  }
+  {
+    const char *s = arg;
+    uint32_t    speaker, loud, voice;
+
+    if (read_unsigned(&s, 10u | (4u << 29), 1, &speaker) != NULL ||
+        read_unsigned(&s, 10u | (5u << 29), 7, &loud) != NULL ||
+        read_unsigned(&s, 10u | (5u << 29), 16, &voice) != NULL)
+      return configure_BAD_OPTION;
+    if (voice == 0)
+      return configure_BAD_OPTION;
+    while (*s == ' ')
+      s++;
+    if ((unsigned char)*s > ' ')
+      return configure_BAD_OPTION;        /* junk on EOL */
+    return _swix(OS_Byte, _INR(0, 2), 162L, (long)SoundCMOS,
+                 (long)((speaker << 7) | (loud << 4) | (voice - 1)));
+  }
+}
+
+_kernel_oserror *channels_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  const char *s = arg_string;
+  uint32_t    a, b, c, d, previous;
+  _kernel_oserror *e;
+
+  (void)pw;
+  switch (cmd_no) {
+  case CMD_Volume:
+    if (read_unsigned(&s, NO_BAD_TERMINATORS, 0, &a) != NULL || a == 0 || a >= 128)
+      return bad_parameter();
+    return _swix(Sound_Volume, _IN(0), (long)a);
+  case CMD_Voices:
+    return voices_command();
+  case CMD_ChannelVoice:
+    if (read_unsigned(&s, NO_BAD_TERMINATORS, 0, &a) != NULL)
+      return bad_parameter();
+    if (a == 0 || a >= SOUND_PHYS_CHANNELS + 1)
+      return bad_channel();
+    if (read_unsigned(&s, NO_BAD_TERMINATORS, 0, &b) == NULL) {
+      lock();
+      e = attach_voice(a, b, &previous);
+      unlock();
+      return e;
+    }
+    /* "Try string if number fails" */
+    lock();
+    e = attach_named_voice(a, s);
+    unlock();
+    return e;
+  case CMD_Sound:
+    if (read_unsigned(&s, NO_BAD_TERMINATORS, 0, &a) != NULL)
+      return bad_parameter();
+    if (a == 0 || a >= SOUND_PHYS_CHANNELS + 1)
+      return bad_channel();
+    if (read_unsigned(&s, NO_BAD_TERMINATORS, 0, &b) != NULL ||
+        read_unsigned(&s, NO_BAD_TERMINATORS, 0, &c) != NULL ||
+        read_unsigned(&s, NO_BAD_TERMINATORS, 0, &d) != NULL)
+      return bad_parameter();
+    return _swix(Sound_Control, _INR(0, 3), (long)a, (long)b, (long)c, (long)d);
+  case CMD_Tuning:
+    return tuning_command(s, argc);
+  case CMD_SoundDefault:
+    return sound_default_command(arg_string);
+  default:
+    return NULL;
+  }
+}
+
+/* --- the module ------------------------------------------------------------------ */
+
+/* SetSpeaker: from SoundCMOS's bit 7. */
+static uint32_t set_speaker(void)
+{
+  long cmos = 0;
+
+  (void)_swix(OS_Byte, _INR(0, 1) | _OUT(2), 161L, (long)SoundCMOS, &cmos);
+  (void)_swix(Sound_Speaker, _IN(0), (long)(((uint32_t)cmos >> 7) + 1));
+  return (uint32_t)cmos;
+}
+
+static void tuning_on(void)
+{
+  uint32_t r0 = AUTO, r1 = 2;
+  (void)sound_tuning(&r0, &r1);
+}
+
+_kernel_oserror *channels_init(const char *tail, int podule, void *pw)
+{
+  uint32_t cmos;
+
+  (void)tail;
+  (void)podule;
+  private_word = pw;
+  resourcefiles_register(Resources());
+  messages_open = _swix(MessageTrans_OpenFile, _INR(0, 2), messages, MESSAGES_FILE, 0L) == NULL;
+
+  memset(&seg, 0, sizeof seg);
+  seg.level1.fill = level1_fill;
+  seg.queue = SOUND_NIL;
+  for (uint32_t ch = 0; ch < SOUND_PHYS_CHANNELS; ch++)
+    seg.channels[ch].flags = 3;           /* &03000000: flush channel */
+  seg.master_pitch = DefMasterPitch;
+  seg.log_table = log_table;
+  seg.amp_table = amp_table;
+
+  cmos = set_speaker();
+  seg.channels[0].voice_index = (uint8_t)((cmos & 0x0F) + 1);   /* 0..15 -> voice 1..16 */
+  {
+    uint32_t loud = cmos & 0x70;          /* 0..7 -> &01..&7F */
+    seg.max_amp = (uint8_t)(loud | (loud >> 3) | 0x01);
+  }
+  build_log_table();
+
+  auto_tune_flag = 0;
+  buffers_per_5cs = 5u << 12;
+  tuning_on();
+  (void)_swix(Sound_Configure, _INR(0, 4), 0L, 0L, 0L, &seg, 0L);   /* install Level1 */
+  service_sound(Service_SoundLevel1Alive, 0);
+  return NULL;
+}
+
+_kernel_oserror *channels_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  for (uint32_t i = 0; i <= SOUND_MAX_VOICES; i++) {
+    free(local_names[i]);
+    local_names[i] = NULL;
+  }
+  service_sound(Service_SoundLevel1Dying, 0);
+  (void)_swix(Sound_Configure, _INR(0, 4), 0L, 0L, 0L, (long)SOUND_NIL, 0L);
+  wait_fill();
+  (void)_swix(OS_RemoveCallBack, _INR(0, 1), channels_reregister_entry, pw);
+  if (messages_open) {
+    messages_open = false;
+    (void)_swix(MessageTrans_CloseFile, _IN(0), messages);
+  }
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+/* Reregister, on a callback after Service_SoundLevel0Alive. */
+_kernel_oserror *channels_reregister(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *channels_reregister(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  (void)set_speaker();
+  /* Toggle auto tuning on/off, for when level 0 (re)starts */
+  if (auto_tune_flag == 1) {
+    auto_tune_flag = 0;
+    tuning_on();
+  }
+  (void)_swix(Sound_Configure, _INR(0, 4), 0L, 0L, 0L, &seg, 0L);
+  return NULL;
+}
+
+void channels_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  resourcefiles_service(service_number, r, Resources());
+  if (service_number == Service_ResourceFSStarting && !messages_open)
+    messages_open = _swix(MessageTrans_OpenFile, _INR(0, 2), messages, MESSAGES_FILE, 0L) == NULL;
+  if (service_number == Service_Reset) {  /* Flush out all channels */
+    lock();
+    for (uint32_t ch = 0; ch < SOUND_PHYS_CHANNELS; ch++)
+      seg.channels[ch].flags = SoundChannelForceFlush;
+    unlock();
+    return;
+  }
+  if (service_number == Service_Sound) {
+    if ((uint32_t)r->r[0] == Service_SoundConfigChanging)
+      auto_tune((uint32_t)r->r[2], (uint32_t)r->r[3]);
+    else if ((uint32_t)r->r[0] == Service_SoundLevel0Alive)
+      (void)_swix(OS_AddCallBack, _INR(0, 1), channels_reregister_entry, pw);
+  }
+}

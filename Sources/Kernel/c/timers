@@ -16,37 +16,137 @@
 
 /* The kernel's timers (h.timers).
  *
- * One list of timers that are set, soonest first, and one of those whose
- * time has come, for the timer thread, in the order they came due: both
- * under one lock, which is never held while a timer's routine runs. */
+ * A queue for each CPU: the timers that are set, soonest first, and those
+ * whose time has come, for that CPU's timer thread, in the order they
+ * came due: both under the queue's lock, which is never held while a
+ * timer's routine runs.  No two queues' locks are ever held at once. */
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include "clock.h"
+#include "console.h"
+#include "cpu.h"
 #include "deadline.h"
+#include "hal.h"
 #include "log.h"
+#include "module.h"
+#include "riscoslock.h"
 #include "sched.h"
 #include "spinlock.h"
+#include "memmap.h"
+#include "stacks.h"
+#include "stdio.h"
 #include "thread.h"
 #include "timers.h"
 
 /* Where a timer is; apart from that, its routine may be running. */
 #define TIMER_NOWHERE 0u
-#define TIMER_SET     1u          /* on the list of those set */
-#define TIMER_DUE     2u          /* on the timer thread's list */
+#define TIMER_SET     1u          /* on its queue's list of those set */
+#define TIMER_DUE     2u          /* on its queue's list for its thread */
 
-static spinlock_t lock = SPINLOCK_INIT;
-static ktimer_t  *set;            /* soonest first */
-static ktimer_t  *due, **due_tail = &due;
-static thread_t  *worker;         /* the timer thread */
-static bool       worker_idle;    /* blocked, waiting for a timer */
+typedef struct {
+  spinlock_t lock;
+  ktimer_t  *set;                 /* soonest first */
+  ktimer_t  *due, **due_tail;
+  thread_t  *worker;              /* the CPU's timer thread, or NULL */
+  bool       worker_idle;         /* blocked, waiting for a timer */
+  unsigned   cpu;
+  /* What the thread is running, for timers_watch: since when (0: none),
+   * the fire routine, and the module routine it has called (timers_note).
+   * Written by the thread, read at interrupt time, without the lock. */
+  volatile uint64_t running_since;
+  volatile uint64_t running_fire;
+  volatile uint64_t running_routine;
+  uint64_t   next_report;         /* CPU 0's tick only */
+  /* A wait inside a ticker's routine (timers_waiting): what for, said by
+   * the thread once the routine returns. */
+  bool        waited;
+  const char *waited_for;
+  uint64_t    waited_routine;     /* running_routine when it waited: c.ticker
+                                   * notes 0 again before the thread looks */
+} queue_t;
 
-/* With the lock held: off whichever list it is on. */
-static void unlink(ktimer_t *timer)
+static queue_t queues[CPU_MAX];
+
+/* The routines whose wait has been said (TIMERS_SAID), with how many of
+ * their calls waited, and every call that waited. */
+static spinlock_t said_lock = SPINLOCK_INIT;
+static struct {
+  uint64_t routine, waits;
+} said[TIMERS_SAID];
+static unsigned   said_count;
+static uint64_t   waits;
+
+static void queues_init(void)
 {
-  ktimer_t **list = timer->where == TIMER_SET ? &set : timer->where == TIMER_DUE ? &due : NULL;
+  for (unsigned n = 0; n < CPU_MAX; n++)
+    if (queues[n].due_tail == NULL) {
+      queues[n].due_tail = &queues[n].due;
+      queues[n].cpu = n;
+    }
+}
+
+bool timers_cpu_ready(unsigned n)
+{
+  return n < CPU_MAX && __atomic_load_n(&queues[n].worker, __ATOMIC_ACQUIRE) != NULL;
+}
+
+unsigned timers_cpus(void)
+{
+  unsigned count = 0;
+
+  for (unsigned n = 0; n < CPU_MAX; n++)
+    if (timers_cpu_ready(n))
+      count++;
+  return count;
+}
+
+/* The queue a timer is on, giving it the caller's CPU's if it has none
+ * yet; CPU 0's for a CPU with no timer thread. */
+static queue_t *queue_of(ktimer_t *timer)
+{
+  unsigned q = __atomic_load_n(&timer->queue, __ATOMIC_ACQUIRE);
+
+  if (q == 0) {
+    unsigned n = cpu_self()->number;
+
+    q = (timers_cpu_ready(n) ? n : 0) + 1;
+    __atomic_store_n(&timer->queue, q, __ATOMIC_RELEASE);
+  }
+  return &queues[q - 1];
+}
+
+void timers_place(ktimer_t *timer, unsigned n)
+{
+  __atomic_store_n(&timer->queue, (timers_cpu_ready(n) ? n : 0) + 1, __ATOMIC_RELEASE);
+}
+
+int timers_cpu_of(const ktimer_t *timer)
+{
+  unsigned q = __atomic_load_n(&timer->queue, __ATOMIC_ACQUIRE);
+
+  return q == 0 ? -1 : (int)q - 1;
+}
+
+/* The calling thread's queue, if it is a timer thread. */
+static queue_t *own_queue(void)
+{
+  thread_t *self = thread_self();
+  unsigned  n;
+
+  if (self == NULL || !self->no_wait)
+    return NULL;
+  n = cpu_self()->number;
+  return n < CPU_MAX && queues[n].worker == self ? &queues[n] : NULL;
+}
+
+/* With q's lock held: off whichever of q's lists it is on. */
+static void unlink(queue_t *q, ktimer_t *timer)
+{
+  ktimer_t **list = timer->where == TIMER_SET ? &q->set : timer->where == TIMER_DUE ? &q->due
+                                                                                     : NULL;
 
   if (list != NULL)
     for (ktimer_t **p = list; *p != NULL; p = &(*p)->next)
@@ -55,9 +155,9 @@ static void unlink(ktimer_t *timer)
         break;
       }
   if (timer->where == TIMER_DUE) {
-    due_tail = &due;
-    for (ktimer_t *t = due; t != NULL; t = t->next)
-      due_tail = &t->next;
+    q->due_tail = &q->due;
+    for (ktimer_t *t = q->due; t != NULL; t = t->next)
+      q->due_tail = &t->next;
   }
   timer->next = NULL;
   timer->where = TIMER_NOWHERE;
@@ -65,126 +165,547 @@ static void unlink(ktimer_t *timer)
 
 void timers_add(ktimer_t *timer, uint64_t when)
 {
-  uint64_t   state = spinlock_acquire(&lock);
+  queue_t   *q = queue_of(timer);
+  uint64_t   state = spinlock_acquire(&q->lock);
   ktimer_t **p;
   bool       first;
 
-  unlink(timer);
+  unlink(q, timer);
   timer->when = when;
-  for (p = &set; *p != NULL && (*p)->when <= when; p = &(*p)->next)
+  for (p = &q->set; *p != NULL && (*p)->when <= when; p = &(*p)->next)
     ;
   timer->next = *p;
   *p = timer;
   timer->where = TIMER_SET;
-  first = p == &set;
-  spinlock_release(&lock, state);
+  first = p == &q->set;
+  spinlock_release(&q->lock, state);
   if (first)
     deadline_changed(when);
 }
 
 bool timers_remove(ktimer_t *timer)
 {
+  queue_t *q;
+
+  if (timers_cpu_of(timer) < 0)
+    return false;                         /* never set */
+  q = queue_of(timer);
   for (;;) {
-    uint64_t state = spinlock_acquire(&lock);
+    uint64_t state = spinlock_acquire(&q->lock);
     bool     was = timer->where != TIMER_NOWHERE;
 
-    unlink(timer);
-    /* Its routine is running, on the timer thread: wait for it to return,
-     * unless this is that routine. */
-    if (timer->running && !timers_in_thread()) {
-      spinlock_release(&lock, state);
+    unlink(q, timer);
+    /* Its routine is running, on its queue's timer thread: wait for it to
+     * return, unless this is that thread (the routine itself, or another
+     * of the queue's, which cannot be running at the same time). */
+    if (timer->running && thread_self() != q->worker) {
+      unsigned held;
+
+      spinlock_release(&q->lock, state);
+      /* Without the RISC OS lock while it waits, as a sleep is
+       * (c.sched, sched_block): a ticker routine runs on a timer thread
+       * under that lock (c.ticker, tick), so a holder removing one whose
+       * routine is queued for the lock must let the routine have it and
+       * finish, or the two wait for each other for ever.  A yield on its
+       * own keeps the lock. */
+      held = riscos_lock_drop();
       thread_yield();
+      riscos_lock_retake(held);
       continue;
     }
-    spinlock_release(&lock, state);
+    spinlock_release(&q->lock, state);
     return was;
   }
 }
 
 bool timers_next(uint64_t *when)
 {
-  uint64_t state = spinlock_acquire(&lock);
-  bool     any = set != NULL;
+  bool any = false;
 
-  if (any)
-    *when = set->when;
-  spinlock_release(&lock, state);
+  for (unsigned n = 0; n < CPU_MAX; n++) {
+    queue_t *q = &queues[n];
+    uint64_t state;
+
+    if (q->worker == NULL && q->set == NULL)
+      continue;
+    state = spinlock_acquire(&q->lock);
+    if (q->set != NULL && (!any || q->set->when < *when)) {
+      *when = q->set->when;
+      any = true;
+    }
+    spinlock_release(&q->lock, state);
+  }
   return any;
 }
 
 void timers_expire(void)
 {
-  uint64_t  now = clock_monotonic_ns(), state = spinlock_acquire(&lock);
-  bool      moved = false;
-  thread_t *wake = NULL;
+  uint64_t now = clock_monotonic_ns();
 
-  while (set != NULL && set->when <= now) {
-    ktimer_t *timer = set;
-    set = timer->next;
-    timer->next = NULL;
-    timer->where = TIMER_DUE;
-    *due_tail = timer;
-    due_tail = &timer->next;
-    moved = true;
+  for (unsigned n = 0; n < CPU_MAX; n++) {
+    queue_t  *q = &queues[n];
+    uint64_t  state;
+    bool      moved = false;
+
+    if (q->worker == NULL)
+      continue;
+    state = spinlock_acquire(&q->lock);
+    while (q->set != NULL && q->set->when <= now) {
+      ktimer_t *timer = q->set;
+      q->set = timer->next;
+      timer->next = NULL;
+      timer->where = TIMER_DUE;
+      *q->due_tail = timer;
+      q->due_tail = &timer->next;
+      moved = true;
+    }
+    /* Woken where it is pinned: an IPI takes it there if that is
+     * another CPU (c.sched, sched_wake). */
+    if (moved && q->worker_idle) {
+      q->worker_idle = false;
+      sched_wake(q->worker);
+    }
+    spinlock_release(&q->lock, state);
   }
-  if (moved && worker_idle && worker != NULL) {
-    worker_idle = false;
-    wake = worker;
-  }
-  if (wake != NULL)
-    sched_wake(wake);
-  spinlock_release(&lock, state);
 }
 
 bool timers_in_thread(void)
 {
-  return worker != NULL && thread_self() == worker;
+  return own_queue() != NULL;
 }
 
-/* Each timer whose time has come, in the order they came due: its routine
- * is run with the lock let go. */
+void timers_note(uint64_t routine)
+{
+  queue_t *q = own_queue();
+
+  if (q != NULL)
+    q->running_routine = routine;
+}
+
+void timers_waiting(void)
+{
+  queue_t *q = own_queue();
+
+  if (q != NULL && q->running_routine != 0 && !q->waited) {
+    q->waited = true;
+    q->waited_for = thread_self()->waits_for;
+    q->waited_routine = q->running_routine;
+  }
+}
+
+uint64_t timers_waits(uint64_t routine)
+{
+  uint64_t state, n = 0;
+
+  if (routine == 0)
+    return __atomic_load_n(&waits, __ATOMIC_RELAXED);
+  state = spinlock_acquire(&said_lock);
+  for (unsigned i = 0; i < said_count; i++)
+    if (said[i].routine == routine)
+      n = said[i].waits;
+  spinlock_release(&said_lock, state);
+  return n;
+}
+
+/* --- a routine that does not come back: said on the port ------------------ */
+
+static void say(const char *s)
+{
+  while (*s != '\0')
+    hal_debug_tx(*s++);
+}
+
+static void say_hex(uint64_t v)
+{
+  int shift = 60;
+
+  hal_debug_tx('&');
+  while (shift > 0 && ((v >> shift) & 0xF) == 0)
+    shift -= 4;
+  for (; shift >= 0; shift -= 4)
+    hal_debug_tx("0123456789ABCDEF"[(v >> shift) & 0xF]);
+}
+
+static void say_decimal(uint64_t v)
+{
+  char buffer[24];
+  int  n = 0;
+
+  do
+    buffer[n++] = (char)('0' + v % 10);
+  while ((v /= 10) != 0 && n < (int)sizeof buffer);
+  while (n > 0)
+    hal_debug_tx(buffer[--n]);
+}
+
+/* An address as the module it is in and the offset from its base, the
+ * kernel's own, or the address alone. */
+static void say_where(uint64_t a)
+{
+  const char *title;
+  uint64_t    offset;
+
+  if (module_name_address(a, &title, &offset)) {
+    for (unsigned i = 0; i < 32 && (unsigned char)title[i] > ' '; i++)
+      hal_debug_tx(title[i]);
+    hal_debug_tx('+');
+    say_hex(offset);
+    return;
+  }
+  say_hex(a);
+}
+
+/* What a timer thread waits on, if it is blocked: what its blocking point
+ * said (h.thread, waits_for) and the module return addresses on its
+ * stack, which name the routine that waits (as *Threads, c.commands). */
+static void say_waiting(const thread_t *t)
+{
+  uint64_t lo, hi, fp;
+  unsigned named = 0;
+
+  if (t == NULL || t->state != THREAD_BLOCKED || t->on_cpu)
+    return;
+  say("timers: it is waiting for ");
+  if (t->waits_for != NULL) {
+    say(t->waits_for);
+    if (t->waits_on != 0) {
+      say(" ");
+      if (t->waits_on < 0x10000u)
+        say_decimal(t->waits_on);           /* a task's id */
+      else
+        say_where(t->waits_on);
+    }
+  } else
+    say("something that did not say what");
+  say(", from");
+  lo = STACKS_BASE + (uint64_t)t->stack_slot * STACK_SLOT;
+  hi = lo + STACK_SIZE;
+  fp = t->context[10];
+  for (unsigned i = 0; i < 16 && named < 4 && fp >= lo && fp + 16 <= hi && (fp & 7) == 0; i++) {
+    const uint64_t *frame = (const uint64_t *)(uintptr_t)fp;
+    const char     *title;
+    uint64_t        offset;
+
+    if (module_name_address(frame[1], &title, &offset)) {
+      say(" ");
+      say_where(frame[1]);
+      named++;
+    }
+    if (frame[0] <= fp)
+      break;
+    fp = frame[0];
+  }
+  if (named == 0)
+    say(" the kernel");
+  say("\r\n");
+}
+
+/* Every thread that waits, once for each time a timer thread is stuck
+ * (watch, below): what it waits for and the module return addresses on
+ * its stack, as *Threads gives them, and who holds the RISC OS lock.  A
+ * stuck timer thread waits for a lock whose holder waits for another
+ * (07/11/2026: the Wimp's lock held for 127 s while every CPU's timer
+ * thread waited for the RISC OS lock, with nothing to say which thread
+ * held what); by then the network is down and *Threads cannot be asked,
+ * so it goes to the port.  Threads are copied out under their table's
+ * spinlock (thread_get) into one buffer, which `dumping' keeps to one
+ * CPU at a time. */
+static thread_t dump_copy;
+static bool     dumping, dumped;
+
+static void say_frames(const thread_t *t)
+{
+  uint64_t lo = STACKS_BASE + (uint64_t)t->stack_slot * STACK_SLOT, hi = lo + STACK_SIZE;
+  uint64_t fp = t->context[10];
+
+  say(" at ");
+  say_where(t->context[12]);
+  for (unsigned i = 0; i < 24 && t->stack_slot >= 0 && fp >= lo && fp + 16 <= hi && (fp & 7) == 0;
+       i++) {
+    const uint64_t *frame = (const uint64_t *)(uintptr_t)fp;
+
+    say(" ");
+    say_where(frame[1]);
+    if (frame[0] <= fp)
+      break;
+    fp = frame[0];
+  }
+}
+
+/* A running thread: where its CPU's last interrupt (its tick, at most a
+ * tick ago, since its CPU still takes them) found it (cpu_t, irq_pc;
+ * c.irq), and the frame records from there when that was on its stack. */
+static void say_running(const thread_t *t)
+{
+  const cpu_t *c = t->cpu >= 0 ? cpu_block((unsigned)t->cpu) : NULL;
+  uint64_t     lo = STACKS_BASE + (uint64_t)t->stack_slot * STACK_SLOT, hi = lo + STACK_SIZE;
+  uint64_t     fp;
+
+  if (c == NULL)
+    return;
+  fp = c->irq_fp;
+  say(" at ");
+  say_where(c->irq_pc);
+  say(", X30 ");
+  say_where(c->irq_lr);
+  for (unsigned i = 0; i < 24 && t->stack_slot >= 0 && fp >= lo && fp + 16 <= hi && (fp & 7) == 0;
+       i++) {
+    const uint64_t *frame = (const uint64_t *)(uintptr_t)fp;
+
+    say(" ");
+    say_where(frame[1]);
+    if (frame[0] <= fp)
+      break;
+    fp = frame[0];
+  }
+}
+
+static void say_threads(void)
+{
+  unsigned waiting = 0, held = 0, holder;
+  uint64_t at = 0;
+
+  if (__atomic_exchange_n(&dumping, true, __ATOMIC_ACQUIRE))
+    return;
+  holder = riscos_lock_owner(&waiting, &held, &at);
+  say("timers: the RISC OS lock is ");
+  if (holder == 0)
+    say("free");
+  else {
+    say("held by thread ");
+    say_hex(holder);
+    say(", ");
+    say_decimal(held);
+    say(" deep, taken at ");
+    say_where(at);
+  }
+  say("; ");
+  say_decimal(waiting);
+  say(" waiting.  The threads that wait or run:\r\n");
+  for (unsigned i = 0; i < thread_slots(); i++) {
+    const thread_t *t = &dump_copy;
+
+    if (!thread_get(i, &dump_copy) || t->state == THREAD_READY || t->state == THREAD_DEAD)
+      continue;
+    if (t->state == THREAD_RUNNING && !t->on_cpu)
+      continue;                             /* an idle thread */
+    say("  thread ");
+    say_hex(t->id);
+    say(" ");
+    say(t->name);
+    if (t->state == THREAD_RUNNING) {
+      say(": running on CPU ");
+      say_decimal((uint64_t)t->cpu);
+      say_running(t);
+    } else {
+      say(t->state == THREAD_SLEEPING ? ": sleeping" : ": blocked");
+      if (t->waits_for != NULL) {
+        say(" for ");
+        say(t->waits_for);
+        say(" ");
+        say_where(t->waits_on);
+      }
+      say_frames(t);
+    }
+    say("\r\n");
+  }
+  /* Again at the end: other CPUs' reports can cut into the first. */
+  if (holder != 0) {
+    say("timers: the RISC OS lock's holder: thread ");
+    say_hex(holder);
+    say("\r\n");
+  }
+  __atomic_store_n(&dumping, false, __ATOMIC_RELEASE);
+}
+
+/* The same report, for c.watchdog (the RISC OS lock held too long) and
+ * anything else that sees work stop while every CPU still ticks: why
+ * first, then every thread. */
+void timers_say_threads(const char *why)
+{
+  console_drain();
+  say("\r\n");
+  if (why != NULL)
+    say(why);
+  say("\r\n");
+  say_threads();
+}
+
+static void watch(queue_t *q, uint64_t now, uint64_t step)
+{
+  uint64_t since = __atomic_load_n(&q->running_since, __ATOMIC_ACQUIRE);
+
+  if (since == 0) {
+    q->next_report = 0;
+    return;
+  }
+  if (now < since + step || (q->next_report != 0 && now < q->next_report))
+    return;
+  q->next_report = now + step;
+  /* Straight to the port, as the spin report is (c.spinlock): klog takes
+   * a lock, and this is the tick, with interrupts masked.  What was
+   * logged before it goes first, without the console's lock (c.console). */
+  console_drain();
+  say("\r\ntimers: CPU ");
+  say_decimal(q->cpu);
+  say("'s timer thread has been in one routine for ");
+  say_decimal((now - since) / 1000000000u);
+  say(" s (");
+  say_hex(q->running_fire);
+  if (q->running_routine != 0) {
+    say(", a ticker, module routine ");
+    say_hex(q->running_routine);
+    say(", ");
+    say_where(q->running_routine);
+  }
+  say("); every other ticker and timer on that CPU waits for it\r\n");
+  say_waiting(q->worker);
+  if (!dumped && now >= since + 2 * step) {
+    dumped = true;
+    say_threads();
+  }
+}
+
+void timers_watch(void)
+{
+  uint64_t now = clock_monotonic_ns(), step = (uint64_t)TIMERS_REPORT_S * 1000000000u;
+
+  bool stuck = false;
+
+  for (unsigned n = 0; n < CPU_MAX; n++)
+    if (queues[n].worker != NULL) {
+      watch(&queues[n], now, step);
+      if (__atomic_load_n(&queues[n].running_since, __ATOMIC_ACQUIRE) != 0 &&
+          now >= __atomic_load_n(&queues[n].running_since, __ATOMIC_ACQUIRE) + step)
+        stuck = true;
+    }
+  if (!stuck)
+    dumped = false;                       /* the next time one is stuck, said again */
+}
+
+/* A ticker's routine that waited (timers_waiting), once it has returned:
+ * counted, and said the first time for that routine. */
+static void said_wait(queue_t *q, uint64_t routine)
+{
+  const char *title = NULL, *what = q->waited_for;
+  uint64_t    offset = 0, state;
+  bool        first = true;
+
+  q->waited = false;
+  __atomic_add_fetch(&waits, 1, __ATOMIC_RELAXED);
+  state = spinlock_acquire(&said_lock);
+  for (unsigned i = 0; i < said_count && first; i++)
+    if (said[i].routine == routine) {
+      said[i].waits++;
+      first = false;
+    }
+  if (first && said_count < TIMERS_SAID) {
+    said[said_count].routine = routine;
+    said[said_count++].waits = 1;
+  } else
+    first = false;
+  spinlock_release(&said_lock, state);
+  if (!first)
+    return;
+  if (module_name_address(routine, &title, &offset)) {
+    unsigned n = 0;
+
+    while (n < 32 && (unsigned char)title[n] > ' ')
+      n++;
+    klog("timers: CPU %u: the ticker %.*s+&%lX waited (for %s): a ticker must not wait, as "
+         "5.30 calls it at interrupt time (s.TickEvents), and every other one on this CPU "
+         "waited behind it", q->cpu, (int)n, title, (unsigned long)offset,
+         what != NULL ? what : "a sleep");
+  } else
+    klog("timers: CPU %u: the ticker at &%lX waited (for %s): a ticker must not wait, as "
+         "5.30 calls it at interrupt time (s.TickEvents), and every other one on this CPU "
+         "waited behind it", q->cpu, (unsigned long)routine, what != NULL ? what : "a sleep");
+}
+
+/* Each timer of the queue whose time has come, in the order they came
+ * due: its routine is run with the lock let go. */
 static void timer_thread(void *arg)
 {
-  (void)arg;
+  queue_t *q = arg;
+
+  thread_self()->no_wait = true;          /* its callbacks go to c.callback's thread */
   for (;;) {
-    uint64_t  daif, state;
+    uint64_t  daif, state, routine;
     ktimer_t *timer;
 
     __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
-    state = spinlock_acquire(&lock);
-    timer = due;
+    state = spinlock_acquire(&q->lock);
+    timer = q->due;
     if (timer == NULL) {
-      worker_idle = true;
+      q->worker_idle = true;
       thread_self()->state = THREAD_BLOCKED;
-      spinlock_release(&lock, state);
+      spinlock_release(&q->lock, state);
       sched_block();
       __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
       continue;
     }
-    due = timer->next;
-    if (due == NULL)
-      due_tail = &due;
+    q->due = timer->next;
+    if (q->due == NULL)
+      q->due_tail = &q->due;
     timer->next = NULL;
     timer->where = TIMER_NOWHERE;
     timer->running = true;
-    spinlock_release(&lock, state);
+    spinlock_release(&q->lock, state);
     __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
 
+    q->running_routine = 0;
+    q->running_fire = (uint64_t)(uintptr_t)timer->fire;
+    __atomic_store_n(&q->running_since, clock_monotonic_ns(), __ATOMIC_RELEASE);
     timer->fire(timer);                   /* which may set it again */
+    __atomic_store_n(&q->running_since, 0, __ATOMIC_RELEASE);
+    routine = q->waited ? q->waited_routine : q->running_routine;
 
-    state = spinlock_acquire(&lock);
+    state = spinlock_acquire(&q->lock);
     timer->running = false;
-    spinlock_release(&lock, state);
+    spinlock_release(&q->lock, state);
+    if (q->waited)
+      said_wait(q, routine);
   }
+}
+
+static bool start_one(unsigned n)
+{
+  char      name[24];
+  thread_t *t;
+
+  snprintf(name, sizeof name, "timers %u", n);
+  t = thread_create(name, timer_thread, &queues[n], THREAD_PRIORITIES - 1, (int)n);
+  if (t == NULL)
+    return false;
+  __atomic_store_n(&queues[n].worker, t, __ATOMIC_RELEASE);
+  return true;
 }
 
 void timers_start(void)
 {
-  worker = thread_create("timers", timer_thread, NULL, THREAD_PRIORITIES - 1, 0);
-  if (worker == NULL) {
-    klog("timers: no thread for the timers: none will go off");
+  queues_init();
+  if (!start_one(0)) {
+    klog("timers: no thread for CPU 0's timers: none will go off");
     return;
   }
-  klog("timers: the timer thread, on CPU 0 at the highest priority, does what each "
-       "timer asks when its time comes, never at interrupt time");
+  klog("timers: CPU 0's timer thread, pinned there at the highest priority, does what each "
+       "of its timers asks when its time comes, never at interrupt time");
+}
+
+void timers_start_cpus(void)
+{
+  unsigned made = 1;
+
+  for (unsigned n = 1; n < CPU_MAX; n++) {
+    if (!cpu_block(n)->online)
+      continue;
+    if (start_one(n))
+      made++;
+    else
+      klog("timers: no thread for CPU %u's timers: its tickers go to CPU 0's", n);
+  }
+  klog("timers: %u timer threads, one pinned to each CPU at the highest priority, each "
+       "with its own queue; the soonest timer of all is set in CPU 0's virtual timer, whose "
+       "interrupt wakes each CPU's thread for its own (an IPI to another CPU); OS_CallEvery "
+       "and OS_CallAfter put each module's tickers on one CPU, the least loaded", made);
 }

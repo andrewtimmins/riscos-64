@@ -1,0 +1,1394 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* redraw.c: the compositor, and the redraw a task is asked for.
+ *
+ * This is where rule 4 of Doc.Interface.Desktop is kept.  A task never
+ * draws on the screen.  Wimp_RedrawWindow points the calling thread's
+ * output at the window's buffer and sets the origin so that the task,
+ * drawing in screen coordinates exactly as it would on a 32-bit machine,
+ * lands in the right place in the buffer.  The last Wimp_GetRectangle
+ * points the thread's output back at the screen.  The Wimp then puts the
+ * buffers on the screen, back to front.
+ *
+ * So two tasks redrawing at once write to two different places and never
+ * to the same pixel, which is what makes a pre-emptive desktop possible
+ * at all.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "buffers.h"
+#include "kernel.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "wimp.h"
+#include "planes.h"
+
+/* OS_SpriteOp's reasons (Programmer.HdrSrc hdr.Sprite). */
+#define OP_PUT_USER       34u
+#define OP_PUT_SCALED     52u
+
+/* A window buffer's sprite mode word: 32 bits a pixel, 90 dots an inch
+ * (c.window, SPRITE_MODE_32BPP). */
+#define BUFFER_MODE (1L | (90L << 1) | (90L << 14) | (6L << 27))
+
+/* The block ColourTrans_SelectTable gives for a 32K table, by
+ * Doc.Interface.ABI's rule 1 (Video.Render.Colours c.colours,
+ * select_table): 24 bytes, word aligned. */
+static uint32_t blit_block[6];
+static bool     blit_table;
+#define OP_SWITCH_OUTPUT  60u
+#define OP_SAVE_AREA_SIZE 62u
+#define USER_AREA        256u
+#define BY_POINTER       512u
+
+/* The Wimp draws with VDU codes, which are characters, which go to the
+ * console, which is the screen and the port both.  A window title drawn
+ * four times a second is then four lines of the log a second, which is
+ * unreadable and slow enough to hold the desktop up.
+ *
+ * So the port is turned off around the Wimp's own drawing and turned
+ * back on after: what a task writes with printf still reaches the log,
+ * and the * prompt still echoes what is typed at it, because neither of
+ * those is between these two calls (Sources.Kernel SWIs, OS_Screen
+ * Writes).
+ *
+ * The right answer, when there is time for it, is for OS_WriteC to reach
+ * the VDU driver without going through the log at all. */
+static long was_writing = 1;
+
+static void quiet(void)
+{
+  (void)_swix(OS_Screen, _INR(0, 1) | _OUT(0), 4L, 0L, &was_writing);
+}
+
+static void loud(void)
+{
+  (void)_swix(OS_Screen, _INR(0, 1), 4L, was_writing);
+}
+
+/* What the screen is, read once a composite. */
+static wimp_box_t screen_box;
+static bool       screen_known;
+
+/* What of the screen has to be put together again, as a list of
+ * rectangles (c.region).  One bounding box was what this used to be, and
+ * it is why the desktop flickered: anything that changed anywhere made
+ * the box the whole screen, and the whole screen was put together again
+ * from the backdrop up. */
+static wimp_region_t damage = REGION_NONE;
+
+void wimp_screen_box(wimp_box_t *b)
+{
+  if (!screen_known) {
+    /* XWindLimit and YWindLimit are the last pixel, XEigFactor and
+     * YEigFactor how many OS units one pixel is (Kernel.hdr.VduExt). */
+    uint32_t ask[5] = { 11u, 12u, 4u, 5u, 0xFFFFFFFFu };
+    uint32_t got[4] = { 1279u, 1023u, 1u, 1u };
+
+    (void)_swix(OS_ReadVduVariables, _INR(0, 1), ask, got);
+    screen_box.x0 = 0;
+    screen_box.y0 = 0;
+    screen_box.x1 = (int32_t)(got[0] + 1) << got[2];
+    screen_box.y1 = (int32_t)(got[1] + 1) << got[3];
+    screen_known = true;
+    wimp_region_mode_changed();
+    wimp_pages_forget();                  /* the banks too (c.pages) */
+  }
+  *b = screen_box;
+}
+
+/* The screen has changed shape, so what was worked out about it is
+ * wrong.  Said before anything is laid out against it. */
+void wimp_screen_forget(void)
+{
+  screen_known = false;
+}
+
+void wimp_mark_screen(const wimp_box_t *b)
+{
+  wimp_region_add(&damage, b);
+}
+
+wimp_region_t wimp_screen_damage(void)
+{
+  return damage;
+}
+
+/* The block copies of int_blockcopy_all (s.Wimp02:7441-7699), for c.open:
+ * the graphics window the whole screen ("defaultwindow") and the cursors
+ * off, as round the compositor's own blits, then for each rectangle the
+ * source's corners with two OS_Plot 4s and the copy with OS_Plot 190
+ * ("Plot 4,x0,y0", "Plot 4,x1,y1" less a pixel, "Plot 190,cx0,cy0"),
+ * which the VDU carries out as BlockCopyMove (Video.Render.VDU
+ * c.blockcopy).  Always on the screen: the thread's output is the screen
+ * whenever the opens are flushed. */
+static void clip_screen(const wimp_box_t *b);
+
+bool wimp_screen_copy_begin(void)
+{
+  wimp_box_t screen;
+
+  /* The screen is the compositor's while it blits without the lock; the
+   * copies are left out then rather than waited for (wimp_screen_try). */
+  if (!wimp_screen_try())
+    return false;
+  wimp_screen_box(&screen);
+  /* Onto the page not shown, as the composite's blits are: a window
+   * moved on the shown page and then painted round would be seen half
+   * done (c.pages). */
+  wimp_pages_begin();
+  quiet();
+  clip_screen(&screen);
+  (void)_swix(OS_RemoveCursors, 0);
+  return true;
+}
+
+void wimp_screen_copy(const wimp_box_t *to, int32_t xoffset, int32_t yoffset)
+{
+  const wimp_tools_t *t = wimp_tools();
+  (void)_swix(OS_Plot, _INR(0, 2), 4L, (long)(to->x0 - xoffset), (long)(to->y0 - yoffset));
+  (void)_swix(OS_Plot, _INR(0, 2), 4L, (long)(to->x1 - xoffset - t->dx),
+              (long)(to->y1 - yoffset - t->dy));
+  (void)_swix(OS_Plot, _INR(0, 2), 190L, (long)to->x0, (long)to->y0);
+  wimp_pages_wrote(to);
+}
+
+void wimp_screen_copy_end(void)
+{
+  (void)_swix(OS_RestoreCursors, 0);
+  (void)_swix(OS_WriteC, _IN(0), 26L);
+  loud();
+  wimp_screen_release();
+}
+
+/* --- the redraw a task does ---------------------------------------------- */
+
+/* Point this thread's output at a window's buffer, with the origin set
+ * so that the window's own screen coordinates land in it.  The buffer's
+ * bottom left is the outline's bottom left, so the origin is minus
+ * that. */
+static _kernel_oserror *output_to(wimp_win_t *w, void *save)
+{
+  wimp_box_t       outline = wimp_win_outline(w);
+  void            *area = wimp_win_area(w);
+  void            *sprite = wimp_win_sprite(w);
+  _kernel_oserror *e;
+
+  if (area == NULL || sprite == NULL)
+    return NULL;
+  e = _swix(OS_SpriteOp, _INR(0, 3), (long)(USER_AREA | BY_POINTER | OP_SWITCH_OUTPUT),
+            area, sprite, save);
+  if (e != NULL)
+    return e;
+  /* VDU 29: the graphics origin, in OS units, as one OS_WriteN, which
+   * the VDU queue collects as the original's does (Kernel
+   * s.vdu.vdudriver:384-523): one SWI for the sequence. */
+  {
+    uint8_t vdu[5] = { 29, (uint8_t)((-outline.x0) & 0xFF),
+                       (uint8_t)(((-outline.x0) >> 8) & 0xFF),
+                       (uint8_t)((-outline.y0) & 0xFF),
+                       (uint8_t)(((-outline.y0) >> 8) & 0xFF) };
+
+    (void)_swix(OS_WriteN, _INR(0, 1), vdu, (long)sizeof vdu);
+  }
+  /* The character size is left as switching output to the sprite puts
+   * it, 8 by 8 pixels.  It was set to 16 by 32 OS units here, on the
+   * belief that a task redraws on 32-bit RISC OS with the size the Wimp
+   * sets at a mode change (s.Wimp02:2333); measured on RISC OS 5.30
+   * (RPCEmu OS-530, 06/11/2026) a task finds GCharSizeY and GCharSpaceY
+   * 8, and Edit's text is 8 pixels tall, where here it was 16 and its
+   * lines twice as far apart (RISC_OSLib txtar__setmode,
+   * sysfontheight = dy * GCharSpaceY).  The Wimp's own system-font text
+   * sets the size for itself as it paints (c.paint, wimp_text and
+   * wimp_text_true; s.Wimp04:2455). */
+  return NULL;
+}
+
+void wimp_set16x32chars(void)
+{
+  const wimp_tools_t *t = wimp_tools();
+  int                 cx = 16 / (t->dx > 0 ? t->dx : 2);
+  int                 cy = 32 / (t->dy > 0 ? t->dy : 2);
+  uint8_t             size[10] = { 23, 17, 7, 6, (uint8_t)cx, 0, (uint8_t)cy, 0, 0, 0 };
+
+  (void)_swix(OS_WriteN, _INR(0, 1), size, (long)sizeof size);
+}
+
+static void output_to_screen(void)
+{
+  (void)_swix(OS_SpriteOp, _INR(0, 3), (long)OP_SWITCH_OUTPUT, 0L, 0L, 0L);
+}
+
+_kernel_oserror *wimp_output_to_window(wimp_win_t *w)
+{
+  _kernel_oserror *e = output_to(w, NULL);
+
+  if (e == NULL)
+    quiet();
+  return e;
+}
+
+void wimp_output_to_screen(void)
+{
+  output_to_screen();
+  loud();
+}
+
+/* How long the Wimp's own half of a window takes to paint into its
+ * buffer, and how many times it has been painted: one paint is one call
+ * of wimp_paint_furniture, for one rectangle, with output switched to
+ * the window's buffer.  Beside the composite's own cost (composite_us
+ * below), so that *TaskInfo says what the furniture costs on its own
+ * (Doc.DesktopReview, section 1). */
+static uint64_t      furniture_us;
+static unsigned long furniture_paints;
+
+/* The monotonic clock in nanoseconds, read from the generic timer as the
+ * kernel's own clock reads it (Sources.Kernel c.clock,
+ * clock_monotonic_ns), rather than by OS_Clock: the compositor times
+ * itself under the Wimp's lock, and a SWI there is time the lock is
+ * held. */
+static uint64_t clock_ns(void)
+{
+  uint64_t f, c;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(c) : : "memory");
+  if (f == 0)
+    return 0;
+  return c / f * 1000000000u + c % f * 1000000000u / f;
+}
+
+static void paint_furniture(wimp_win_t *w, bool frame_only)
+{
+  uint64_t began = clock_ns(), now;
+
+  if (frame_only)
+    wimp_paint_frame(w);
+  else
+    wimp_paint_furniture(w);
+  now = clock_ns();
+  if (now > began)
+    furniture_us += (now - began) / 1000u;  /* ns to us */
+  furniture_paints++;
+}
+
+void wimp_furniture_cost(uint64_t *us, unsigned long *paints)
+{
+  *us = furniture_us;
+  *paints = furniture_paints;
+}
+
+/* The graphics window, in the window's own screen coordinates, clipped
+ * to the window's outline. */
+static void clip_to(wimp_win_t *w, const wimp_box_t *b)
+{
+  wimp_box_t outline = wimp_win_outline(w);
+  wimp_box_t c = *b;
+
+  if (c.x0 < outline.x0) c.x0 = outline.x0;
+  if (c.y0 < outline.y0) c.y0 = outline.y0;
+  if (c.x1 > outline.x1) c.x1 = outline.x1;
+  if (c.y1 > outline.y1) c.y1 = outline.y1;
+  if (c.x1 <= c.x0 || c.y1 <= c.y0)
+    return;
+  /* VDU 24, four pairs of bytes: left, bottom, right, top, inclusive;
+   * one OS_WriteN for the sequence. */
+  {
+    int32_t v[4] = { c.x0, c.y0, c.x1 - 1, c.y1 - 1 };
+    uint8_t vdu[9] = { 24 };
+
+    for (unsigned i = 0; i < 4; i++) {
+      vdu[1 + 2 * i] = (uint8_t)(v[i] & 0xFF);
+      vdu[2 + 2 * i] = (uint8_t)((v[i] >> 8) & 0xFF);
+    }
+    (void)_swix(OS_WriteN, _INR(0, 1), vdu, (long)sizeof vdu);
+  }
+}
+
+/* The pixels of the rectangles handed to tasks to redraw, which is what
+ * a scroll or a change of an icon costs the task (*TaskInfo). */
+static uint64_t handed_pixels;
+
+uint64_t wimp_handed_pixels(void)
+{
+  return handed_pixels;
+}
+
+/* The next rectangle of a redraw, handed to the task.  32-bit RISC OS
+ * takes the head off windowrects and gives it over, and says there are
+ * no more when the list is empty (s.Wimp02, int_get_rectangle, "delete
+ * top rectangle from list and return it to the user").
+ *
+ * Each one is cut down to the work area first: the furniture is the
+ * Wimp's and a task clipped only to the outline draws over its own
+ * title bar and scroll bars. */
+static void hand_over(wimp_win_t *w, int32_t *block, uint64_t *more)
+{
+  wimp_box_t work = wimp_win_work(w);
+
+  for (;;) {
+    wimp_box_t area;
+
+    if (!wimp_region_take(&w->handing, &area)) {
+      *more = 0;
+      return;
+    }
+
+    if (area.x0 < work.x0) area.x0 = work.x0;
+    if (area.y0 < work.y0) area.y0 = work.y0;
+    if (area.x1 > work.x1) area.x1 = work.x1;
+    if (area.y1 > work.y1) area.y1 = work.y1;
+    if (area.x1 <= area.x0 || area.y1 <= area.y0)
+      continue;                                 /* nothing of it in the work area */
+
+    clip_to(w, &area);
+    w->drawing = area;
+    /* "remove caret if nec." before an UpdateWindow's rectangle is
+     * handed over; it is put back when the task has drawn it
+     * (s.Wimp02:10042-10044; wimp_redraw_next). */
+    if (w->updating)
+      wimp_force_caret(w);
+    /* "set up appropriate graphics window and set appropriate colours"
+     * (s.Wimp02:10051-10056): the work area's foreground and
+     * background, for every rectangle, a redraw's and an update's. */
+    wimp_set_work_colours(w);
+    handed_pixels += (uint64_t)((area.x1 - area.x0) / 2) *
+                     (uint64_t)((area.y1 - area.y0) / 2);
+    block[1] = w->def.visible_x0;
+    block[2] = w->def.visible_y0;
+    block[3] = w->def.visible_x1;
+    block[4] = w->def.visible_y1;
+    block[5] = w->def.scroll_x;
+    block[6] = w->def.scroll_y;
+    block[7] = area.x0;
+    block[8] = area.y0;
+    block[9] = area.x1;
+    block[10] = area.y1;
+    *more = 1;
+    return;
+  }
+}
+
+/* The end of a redraw: the buffer is finished, output goes back to the
+ * screen, and what was drawn is marked for the compositor. */
+static void redraw_done(wimp_win_t *w)
+{
+  w->redrawing = false;
+  output_to_screen();
+  loud();
+  /* A buffer replaced during this redraw (h.wimp, held_area): what the
+   * task drew after the replacement went into it and not the window's,
+   * so the window is drawn again whole. */
+  if (w->held_area != NULL) {
+    wimp_box_t outline = wimp_win_outline(w);
+
+    wimp_win_buffer_retire(w->held_area);
+    w->held_area = NULL;
+    wimp_win_damage(w, &outline);
+  }
+  /* An open that waited for this redraw to end (h.wimp, pending_open):
+   * done now, with the buffer whole, and composited by whoever next
+   * puts the screen together. */
+  if (w->has_pending_open) {
+    w->has_pending_open = false;
+    if (w->pending_nested)
+      (void)wimp_win_open_nested(w, w->pending_open, w->pending_parent, w->pending_align);
+    else
+      (void)wimp_win_open(w, w->pending_open);
+  }
+  for (int at = wimp_region_first(w->handed); at != REGION_NONE;
+       at = wimp_region_next(at))
+    wimp_mark_window(w, wimp_region_box(at));
+  wimp_region_clear(&w->handed);
+}
+
+/* Wimp_RedrawWindow and Wimp_UpdateWindow: start a redraw.  R1 points at
+ * a block whose first word is the window handle; the rest comes back
+ * filled in (hdr.WimpSpace, wimp_redrawstr).  R0 is 1 if there is a
+ * rectangle to draw and 0 if there is nothing to do. */
+_kernel_oserror *wimp_redraw_start(int32_t *block, bool whole, uint64_t *more)
+{
+  wimp_win_t      *w = wimp_win_find(block[0]);
+  _kernel_oserror *e;
+  wimp_region_t    clear = REGION_NONE;
+
+  *more = 0;
+  /* int_flush_opens first, as SWIWimp_RedrawWindow and
+   * SWIWimp_UpdateWindow do: the rectangles are where the window is
+   * now. */
+  wimp_open_flush();
+  if (w == NULL)
+    return NULL;
+  /* The original draws an indirected icon from its buffer every time it
+   * draws it (s.Wimp02, int_get_rectangle, drawusericons), so a task may
+   * write a new string into the buffer and call Wimp_UpdateWindow over
+   * the icon, which is how the Toolbox's DisplayField_SetValue shows its
+   * value (Toolbox.Window gadgets c.display, update_window), and a
+   * Configure plug-in's display field kept its template's text.  The
+   * buffer is in the calling task's address space, which is the one
+   * current here when the task owns the window: the copies the Wimp
+   * paints from are taken again from it now, a closed window's too, which
+   * a task sets up before it opens it (Help Setup's font name). */
+  wimp_win_hold_texts(w);
+  if (!w->open)
+    return NULL;
+
+  wimp_region_clear(&w->handing);
+  if (whole) {
+    /* Wimp_RedrawWindow: what the Wimp marked invalid, and nothing
+     * else.  Taken off the window now, so that anything invalidated
+     * while the task is drawing is waiting for it next time. */
+    w->handing = w->invalid;
+    w->invalid = REGION_NONE;
+    /* What the compositor left for this redraw to clear (h.wimp, kept),
+     * no longer kept: it is the task's to draw again now. */
+    wimp_region_copy(&clear, w->kept);
+    wimp_region_intersect(&clear, w->handing);
+    wimp_region_subtract_region(&w->kept, w->handing);
+  } else {
+    /* Wimp_UpdateWindow: the box the task gave, which is in work area
+     * coordinates, put where it is on the screen. */
+    int32_t    ox = w->def.visible_x0 - w->def.scroll_x;
+    int32_t    oy = w->def.visible_y1 - w->def.scroll_y;
+    wimp_box_t b = { ox + block[1], oy + block[2], ox + block[3], oy + block[4] };
+
+    wimp_region_add(&w->handing, &b);
+  }
+  if (wimp_region_empty(w->handing)) {
+    wimp_region_clear(&clear);
+    return NULL;                          /* nothing waiting */
+  }
+  wimp_region_copy(&w->handed, w->handing);
+
+  if ((e = wimp_win_buffer(w)) != NULL) {
+    wimp_region_clear(&clear);
+    return e;
+  }
+  /* The task's own output state in the buffer is kept in a save area
+   * (h.wimp, save_area), new for each redraw: its first word 0 is an
+   * area not yet written (Kernel s.vdu.vdugrafl:62-67), so the switch
+   * starts from a fresh state as it always has, and a switch of the
+   * task's own to a sprite and back returns to the origin and graphics
+   * window it was handed. */
+  if (w->save_area == NULL) {
+    long size = 0;
+
+    if (_swix(OS_SpriteOp, _INR(0, 2) | _OUT(3),
+              (long)(USER_AREA | BY_POINTER | OP_SAVE_AREA_SIZE), wimp_win_area(w),
+              wimp_win_sprite(w), &size) == NULL && size > 0)
+      w->save_area = wimp_buffer_get((unsigned)size);
+  }
+  if (w->save_area != NULL)
+    *(uint32_t *)w->save_area = 0;
+  if ((e = output_to(w, w->save_area)) != NULL) {
+    wimp_region_clear(&clear);
+    return e;
+  }
+  quiet();
+
+  /* The Wimp's own half of the window: the frame, the title, the scroll
+   * bars and the icons, drawn once for each rectangle of the redraw and
+   * inside it, which is what 32-bit RISC OS does (s.Wimp02,
+   * redrawoutlp).  Drawing it over the whole window instead would rub
+   * out everything the task drew outside the rectangles, because here it
+   * is a buffer that keeps what was put in it. */
+  if (whole && w->damaged) {
+    for (int at = wimp_region_first(w->handing); at != REGION_NONE;
+         at = wimp_region_next(at)) {
+      wimp_box_t piece = *wimp_region_box(at);
+
+      if (!wimp_furniture_meets(w, &piece))
+        continue;
+      clip_to(w, &piece);                 /* and to the window, which it does */
+      wimp_clip_limit(&piece);
+      paint_furniture(w, true);
+    }
+    wimp_clip_limit(NULL);
+    w->damaged = false;
+  }
+  /* int_get_rectangle's clear of each rectangle to the work area's
+   * background (s.Wimp02:10011-10026), where the compositor did not paint
+   * it ahead of the task because the task's pixels were still there
+   * (h.wimp, kept).  The icons go over what the task draws, as for every
+   * rectangle (wimp_redraw_next). */
+  for (int at = wimp_region_first(clear); at != REGION_NONE; at = wimp_region_next(at)) {
+    wimp_box_t piece = *wimp_region_box(at);
+
+    clip_to(w, &piece);
+    wimp_clip_limit(&piece);
+    wimp_paint_work_back(w);
+  }
+  wimp_clip_limit(NULL);
+  wimp_region_clear(&clear);
+
+  /* "use VDU 5 mode throughout" (s.Wimp02, int_redraw_window): the
+   * task's text goes to the graphics cursor in its rectangles.  After
+   * the switch to the buffer, which starts the buffer's own output in
+   * VDU 4 as a switch to a sprite does, and after the Wimp's own half,
+   * whose system font text puts VDU 4 back when it is done.  Still
+   * quiet, as the first rectangle's graphics window is (hand_over): they
+   * are drawing for the buffer, and a task whose standard output is a
+   * file would otherwise send them there (Kernel c.output).  The bracket
+   * ends with the redraw (redraw_done). */
+  (void)_swix(OS_WriteC, _IN(0), 5L);
+  w->redrawing = true;
+  w->updating = !whole;
+  hand_over(w, block, more);
+  if (*more == 0)
+    redraw_done(w);
+  return NULL;
+}
+
+/* Wimp_GetRectangle: the next rectangle, or none. */
+_kernel_oserror *wimp_redraw_next(int32_t *block, uint64_t *more)
+{
+  wimp_win_t *w = wimp_win_find(block[0]);
+
+  *more = 0;
+  if (w == NULL || !w->redrawing)
+    return NULL;
+  (void)_swix(OS_WriteC, _IN(0), 5L);     /* "just in case" (s.Wimp02, int_get_rectangle) */
+  /* "draw icons if wanted (for previous)": the work area's icons go over
+   * what the task drew in the rectangle it has finished, as 32-bit RISC
+   * OS draws them (s.Wimp02, int_get_rectangle, drawusericons), so that
+   * a task that clears its rectangle (the Pinboard's backdrop) does not
+   * rub them out. */
+  {
+    wimp_box_t done = w->drawing;
+
+    wimp_clip_limit(&done);
+    /* The task's own thread, in its own redraw: a sprite in its own
+     * area, in its application space, can be read here and nowhere else
+     * (c.paint, plotting), which is what ResEd's palette and a game's own
+     * sprites in its icons are (s.Wimp04, iconsprite, which plots from the
+     * window's area with the task paged in). */
+    if (w->owner != NULL && w->owner == wimp_task_calling())
+      wimp_paint_plotting(true);
+    wimp_paint_work_icons(w);
+    wimp_paint_plotting(false);
+    wimp_clip_limit(NULL);
+    /* "put caret back" (s.Wimp02:9891, forcecaret). */
+    clip_to(w, &done);
+    wimp_force_caret(w);
+  }
+  hand_over(w, block, more);
+  if (*more == 0)
+    redraw_done(w);
+  return NULL;
+}
+
+/* checkredrawhandle (s.Wimp02:9836), which Wimp_Poll calls before it
+ * looks for anything to return (s.Wimp03:665): "sensitive routines
+ * should set redrawhandle back to null".  The original's redraw state
+ * lives for one poll, so a task that leaves its redraw loop before the
+ * last Wimp_GetRectangle (the Filer's c.dir does) has the rest of its
+ * rectangles dropped, as windowrects is there, and not the window left
+ * marked as being redrawn for ever, never painted again and its thread's
+ * output still in the buffer.  Here the end is redraw_done's: the output
+ * back to the screen and the port, and what was drawn put out. */
+void wimp_redraw_abandon(wimp_task_t *t)
+{
+  for (wimp_win_t *w = wimp_win_stack(); w != NULL; w = w->next)
+    if (w->owner == t && w->redrawing) {
+      wimp_region_clear(&w->handing);
+      redraw_done(w);
+    }
+}
+
+/* --- the compositor ------------------------------------------------------- */
+
+/* One window's buffer onto the screen.  OS_SpriteOp 34 plots a sprite by
+ * its bottom left in OS units, which is exactly where the outline's
+ * bottom left is, so no arithmetic is needed beyond saying where. */
+/* How many times the screen has been put together, how long it took and
+ * how many pixels went down, so that what the desktop spends on drawing
+ * is measured rather than guessed (*TaskInfo reports it). */
+static uint64_t composite_us, composite_pixels, composite_began;
+
+/* The desktop, back to front, into whatever has changed.  The backdrop
+ * first, then every open window from the back forwards, so that a window
+ * in front covers what is behind it.
+ *
+ * Painter's algorithm, with one dirty rectangle.  A desktop that put
+ * only what changed on the screen would keep a list of rectangles and
+ * work out which windows meet each; this does the simple thing, and the
+ * dirty rectangle keeps it from being the whole screen every time. */
+/* How many times the screen has been put together, and how many times
+ * the question was asked, so that *TaskInfo can say whether the desktop
+ * is redrawing itself when nothing has changed.  Counting is cheaper
+ * than guessing. */
+static unsigned long composites, composite_asked;
+
+void wimp_composite_counts(unsigned long *done, unsigned long *asked)
+{
+  *done = composites;
+  *asked = composite_asked;
+}
+
+void wimp_composite_count(uint64_t pixels)
+{
+  composite_pixels += pixels;
+}
+
+void wimp_composite_cost(uint64_t *us, uint64_t *pixels)
+{
+  *us = composite_us;
+  *pixels = composite_pixels;
+}
+
+/* When the last composite to put anything on the screen ended, on the
+ * monotonic clock (clock_ns), for a timing that has to know when the
+ * screen stopped changing (*TaskInfo -counts; Utilities.PerfTest). */
+static uint64_t composite_ended;
+
+/* Nothing for the compositor or a task to do: no damage on the screen, no
+ * open waiting to be flushed, and no shown window out of date, being
+ * redrawn or owed a redraw by its task; and how many windows are open.
+ * Under the lock.  For a timing that has to know when what it asked for
+ * is on the screen (*TaskInfo -counts; Utilities.PerfTest). */
+/* Nothing waits to be put on the screen: for the planes' per-frame check
+ * (c.planes), which compares the screen with what the compositor would
+ * make of it. */
+bool wimp_screen_settled(void)
+{
+  return wimp_region_empty(damage) && !wimp_open_pending();
+}
+
+bool wimp_composite_idle(unsigned *open)
+{
+  bool idle = wimp_region_empty(damage) && !wimp_open_pending() && !wimp_planes_pending();
+
+  *open = 0;
+  for (wimp_win_t *w = wimp_win_stack(); w != NULL; w = w->next) {
+    if (!wimp_win_shown(w))
+      continue;
+    (*open)++;
+    if (w->damaged || w->redrawing || !wimp_region_empty(w->invalid))
+      idle = false;
+  }
+  return idle;
+}
+
+uint64_t wimp_composite_ended(void)
+{
+  return __atomic_load_n(&composite_ended, __ATOMIC_ACQUIRE);
+}
+
+/* The graphics window, in screen coordinates. */
+static void clip_screen(const wimp_box_t *b)
+{
+  int32_t v[4] = { b->x0, b->y0, b->x1 - 1, b->y1 - 1 };
+  uint8_t vdu[9] = { 24 };
+
+  /* VDU 24 as one OS_WriteN. */
+  for (unsigned i = 0; i < 4; i++) {
+    vdu[1 + 2 * i] = (uint8_t)(v[i] & 0xFF);
+    vdu[2 + 2 * i] = (uint8_t)((v[i] >> 8) & 0xFF);
+  }
+  (void)_swix(OS_WriteN, _INR(0, 1), vdu, (long)sizeof vdu);
+}
+
+static bool meets(const wimp_box_t *a, const wimp_box_t *b, wimp_box_t *out)
+{
+  out->x0 = a->x0 > b->x0 ? a->x0 : b->x0;
+  out->y0 = a->y0 > b->y0 ? a->y0 : b->y0;
+  out->x1 = a->x1 < b->x1 ? a->x1 : b->x1;
+  out->y1 = a->y1 < b->y1 ? a->y1 : b->y1;
+  return out->x1 > out->x0 && out->y1 > out->y0;
+}
+
+/* The screen, while the compositor puts buffers on it with the Wimp's
+ * lock let go (Doc.DesktopReview, section 5: the blits were the longest
+ * thing held under it).  One compositor at a time has it; another that
+ * finds it taken does not wait but says composite_again, and the holder
+ * goes round once more when it is done, so nothing marked meanwhile is
+ * left on the screen out of date.  Never waited for while the Wimp's lock
+ * is held, which is what keeps the two from deadlocking: the opening of
+ * windows only tries it for its block copies (c.open), and does without
+ * them when it is taken.  RiscOS-64's own, as the buffers are. */
+static volatile int screen_lock;
+static bool         composite_again;
+
+bool wimp_screen_try(void)
+{
+  return __atomic_exchange_n(&screen_lock, 1, __ATOMIC_SEQ_CST) == 0;
+}
+
+/* The screen let go by the vblank worker (c.pages), which had it from
+ * the composite whose frame it copied.  A composite that found it taken
+ * meanwhile said composite_again and stopped, with no holder of its own
+ * to go round again, so the thread waiting for input is woken to make it
+ * (as c.keys kick).  Without the Wimp's lock.  composite_pass sets
+ * composite_again before its second try, so one of the two sees the
+ * other. */
+void wimp_screen_handback(void)
+{
+  __atomic_store_n(&screen_lock, 0, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&composite_again, __ATOMIC_SEQ_CST)) {
+    __atomic_fetch_add(&wimp_input_word, 1u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, &wimp_input_word, 0x7FFFFFFFL);
+  }
+}
+
+void wimp_screen_release(void)
+{
+  __atomic_store_n(&screen_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* What the blits are, worked out under the lock and carried out without
+ * it: a window's buffer at its outline's bottom left, clipped to a piece
+ * of the screen, or the backdrop where area is NULL.  Only the holder of
+ * the screen uses it.  What does not fit waits for the next composite. */
+#define BLIT_MAX 512
+
+typedef struct {
+  void      *area, *sprite;
+  int32_t    x, y;
+  wimp_box_t piece;
+} blit_t;
+
+static blit_t   blits[BLIT_MAX];
+static unsigned blit_count;
+
+/* A buffer let go while the blits are running is freed when they are
+ * done: until then the compositor may be reading it.  The plan has this
+ * as a count on the window; the blits hold only the buffer, never the
+ * window, so it is kept for the buffer.  As many as are let go are held:
+ * a task with eighty windows closed by another task mid-blit lets go of
+ * eighty at once, so the list is a chain of blocks from the RMA, the
+ * first of them static.  If no block can be had, the buffer is not freed
+ * at all, which loses its memory but never has a blit read a freed one.
+ * Under the lock. */
+#define RETIRED_BLOCK 62
+
+typedef struct retired_block {
+  struct retired_block *next;
+  unsigned              count;
+  void                 *area[RETIRED_BLOCK];
+} retired_block_t;
+
+static bool            blitting;
+static retired_block_t retired;           /* the first block, never freed */
+static unsigned        retired_now, retired_most;
+
+void wimp_win_buffer_retire(void *area)
+{
+  retired_block_t *b = &retired;
+
+  if (area == NULL)
+    return;
+  if (!blitting) {
+    wimp_buffer_free(area);
+    return;
+  }
+  while (b->count == RETIRED_BLOCK) {
+    if (b->next == NULL) {
+      b->next = malloc(sizeof *b->next);
+      if (b->next == NULL)
+        return;                           /* kept for ever rather than freed early */
+      b->next->next = NULL;
+      b->next->count = 0;
+    }
+    b = b->next;
+  }
+  b->area[b->count++] = area;
+  if (++retired_now > retired_most)
+    retired_most = retired_now;
+}
+
+/* Everything held back, freed once the blits are done, and the extra
+ * blocks given back.  Under the lock. */
+static void retired_free(void)
+{
+  retired_block_t *b = &retired;
+
+  while (b != NULL) {
+    retired_block_t *next = b->next;
+
+    while (b->count > 0)
+      wimp_buffer_free(b->area[--b->count]);
+    if (b != &retired)
+      free(b);
+    b = next;
+  }
+  retired.next = NULL;
+  retired_now = 0;
+}
+
+/* The most buffers held back during one run of the blits (*TaskInfo). */
+unsigned wimp_retired_most(void)
+{
+  return retired_most;
+}
+
+static void blit_add(wimp_win_t *w, const wimp_box_t *piece, wimp_region_t *later)
+{
+  if (blit_count >= BLIT_MAX) {
+    wimp_region_add(later, piece);         /* next time */
+    return;
+  }
+  if (w != NULL) {
+    wimp_box_t outline = wimp_win_outline(w);
+
+    blits[blit_count].area = wimp_win_area(w);
+    blits[blit_count].sprite = wimp_win_sprite(w);
+    blits[blit_count].x = outline.x0;
+    blits[blit_count].y = outline.y0;
+  } else {
+    blits[blit_count].area = NULL;
+  }
+  blits[blit_count].piece = *piece;
+  blit_count++;
+}
+
+static bool composite_pass(void);
+
+/* A pass that ends before it takes the screen, after the window opens it
+ * flushed have put block copies on the page not shown: that page shown
+ * all the same, or the copies would wait there unseen (c.pages).  Never
+ * waits for the screen; if another compositor has it, nothing of ours
+ * can be pending, because the copies are only made while the screen is
+ * free (wimp_screen_copy_begin). */
+static void pages_settle(void)
+{
+  if (!wimp_pages_pending() || !wimp_screen_try())
+    return;
+  if (!wimp_pages_show())
+    wimp_screen_release();
+}
+
+/* checkredrawhandle's half that puts the screen right, with the blits
+ * outside the lock (composite_pass).  Called with the Wimp's lock held,
+ * and returns with it held; the lock is let go in between, so a caller
+ * must look again at anything it found before the call. */
+_kernel_oserror *wimp_composite(void)
+{
+  for (unsigned rounds = 0; rounds < 4 && composite_pass(); rounds++)
+    ;
+  return NULL;
+}
+
+/* One composite.  True if it ran and somebody asked for another while it
+ * did. */
+static bool composite_pass(void)
+{
+  wimp_region_t left = REGION_NONE;
+  wimp_region_t later = REGION_NONE;
+  wimp_region_t painted = REGION_NONE;
+  wimp_win_t   *w;
+  int           at;
+  bool          work = false;
+
+  composite_asked++;
+  /* A menu warning out: the owner's answer goes on the screen with the
+   * level the pointer left, in one frame (c.menu, wimp_menu_holding).
+   * Before the opens are flushed, whose block copies are a frame of
+   * their own once shown (c.pages). */
+  if (wimp_menu_holding())
+    return false;
+  /* checkredrawhandle's int_flush_opens: whatever has been opened, moved,
+   * scrolled or closed since the last time is settled before anything is
+   * put on the screen (c.open). */
+  wimp_open_flush();
+  /* The rectangle pool ran out and something was dropped (c.region,
+   * errnorects): BPR_startintelligentredraw (s.Wimp01, s.Wimp03:670-680),
+   * the lists started again and the whole screen invalidated
+   * (BPR_invalidatewholescreen), which is every window's whole buffer to
+   * be drawn again and the whole screen put out. */
+  if (wimp_region_overflowed()) {
+    wimp_box_t whole;
+
+    wimp_region_clear(&damage);
+    wimp_planes_overflowed();
+    for (w = wimp_win_stack(); w != NULL; w = w->next) {
+      wimp_region_clear(&w->invalid);
+      wimp_region_clear(&w->kept);
+    }
+    wimp_screen_box(&whole);
+    wimp_mark_screen(&whole);
+    for (w = wimp_win_stack(); w != NULL; w = w->next)
+      if (w->open)
+        wimp_win_damage(w, &whole);
+  }
+  /* A command window has the screen: the desktop is still all there in
+   * its buffers, and painting it now would write over what the command
+   * is printing (c.command). */
+  if (wimp_command_window_active() || wimp_screen_foreign()) {
+    /* Nor may any window be a plane over it (c.planes); everything is
+     * put together again when it goes (c.command). */
+    if (wimp_planes_listed())
+      wimp_planes_drop();
+    pages_settle();
+    return false;
+  }
+  /* Which windows the VideoCore's scaler shows as planes this time, and
+   * what that leaves the framestore to put right (c.planes). */
+  wimp_planes_choose();
+  /* There are two reasons to be here: part of the screen has changed, or
+   * part of a window's buffer has.  The second is what sends a task its
+   * redraw, so it is looked at even when nothing on the screen is
+   * waiting. */
+  for (w = wimp_win_stack(); w != NULL && !work; w = w->next)
+    work = wimp_win_shown(w) && w->damaged && !w->redrawing;
+  if (!work && wimp_region_empty(damage)) {
+    /* Planes moved, raised or redrawn and nothing for the framestore:
+     * the new set made, and given the HAL after any block copies the
+     * opens left on the page not shown (c.planes).  With the screen, as
+     * every set is made, so that the vblank's copy has the last one
+     * given before the next is made. */
+    if (wimp_planes_pending()) {
+      if (!wimp_screen_try()) {
+        __atomic_store_n(&composite_again, true, __ATOMIC_SEQ_CST);
+        if (!wimp_screen_try())
+          return false;
+      }
+      composite_again = false;
+      wimp_planes_sync(damage);
+      if (!wimp_pages_show()) {
+        wimp_planes_send_now();
+        wimp_screen_release();
+      }
+      __atomic_store_n(&composite_ended, clock_ns(), __ATOMIC_RELEASE);
+      return composite_again;
+    }
+    pages_settle();
+    return false;
+  }
+  if (!wimp_screen_try()) {
+    /* The holder goes round again; or, when the holder is the vblank
+     * worker, it wakes the input waiter to (wimp_screen_handback).  Said
+     * before trying once more, so that a worker letting go now sees it. */
+    __atomic_store_n(&composite_again, true, __ATOMIC_SEQ_CST);
+    if (!wimp_screen_try())
+      return false;
+  }
+  composite_again = false;
+  composites++;
+  {
+    /* To the nanosecond: OS_ReadMonotonicTime counts in centiseconds,
+     * and a composite takes less than one of them, so timing with it
+     * measures nothing (clock_ns, the monotonic clock). */
+    composite_began = clock_ns();
+  }
+
+  /* A window whose buffer is out of date and whose task is not in the
+   * middle of redrawing it: the Wimp draws its own half now.  That is
+   * what makes a window with WF_AUTOREDRAW appear without its task doing
+   * anything, and it is the only thing that draws the icon bar.
+   *
+   * It is done before the cursor comes off and before the screen's clip
+   * is set, because it draws into buffers and not onto the screen. */
+  quiet();
+  for (w = wimp_win_stack(); w != NULL; w = w->next) {
+    bool          painted_any = false;
+    wimp_region_t paint = REGION_NONE;
+
+    /* A child whose parent is closed is not on the screen, and is not
+     * asked to redraw until it is (s.Wimp01:6993, "parent closed => so
+     * is child"). */
+    if (!wimp_win_shown(w) || !w->damaged || w->redrawing)
+      continue;
+    /* What the Wimp paints now: everything invalid, except what a task
+     * was asked to redraw over pixels the buffer still has (h.wimp,
+     * kept).  Those stay as they are, on the screen and in a plane, until
+     * the task's Wimp_RedrawWindow clears them (wimp_redraw_start), as
+     * 5.30 leaves them on its screen. */
+    wimp_region_copy(&paint, w->invalid);
+    if ((w->def.flags & WF_AUTOREDRAW) == 0 && w->owner != NULL)
+      wimp_region_subtract_region(&paint, w->kept);
+    /* Nothing of the Wimp's half in any of the rectangles (a task's own
+     * work area, with no background and no icons there): no output
+     * switched at all (c.paint, wimp_furniture_meets). */
+    {
+      bool any = false;
+
+      for (at = wimp_region_first(paint); at != REGION_NONE && !any;
+           at = wimp_region_next(at))
+        any = wimp_furniture_meets(w, wimp_region_box(at));
+      if (!any)
+        goto painted;
+    }
+    if (output_to(w, NULL) != NULL) {
+      wimp_region_clear(&paint);
+      continue;
+    }
+    /* Only where it is out of date, and clipped to each rectangle, which
+     * is what 32-bit RISC OS does when it draws a window's border once
+     * for each rectangle of a redraw (s.Wimp02, redrawoutlp).  A buffer
+     * keeps what was put in it, so painting over the whole window would
+     * rub out everything the task drew outside the rectangles. */
+    for (at = wimp_region_first(paint); at != REGION_NONE;
+         at = wimp_region_next(at)) {
+      wimp_box_t piece = *wimp_region_box(at);
+
+      if (!wimp_furniture_meets(w, &piece))
+        continue;
+      clip_to(w, &piece);
+      wimp_clip_limit(&piece);
+      paint_furniture(w, false);
+      /* forcecaret, for a window the Wimp draws all of: no task redraw
+       * follows to put the caret back (s.Wimp02, int_get_rectangle). */
+      if ((w->def.flags & WF_AUTOREDRAW) != 0) {
+        clip_to(w, &piece);
+        wimp_force_caret(w);
+      }
+    }
+    wimp_clip_limit(NULL);
+    output_to_screen();
+    painted_any = true;
+  painted:
+    wimp_region_clear(&paint);
+    /* A window whose task redraws its own work area is told to: the
+     * furniture is drawn, the work area is the task's.  What it owes is
+     * in w->invalid, and the compositor leaves that part of the screen
+     * alone until it has been paid. */
+    if ((w->def.flags & WF_AUTOREDRAW) == 0 && w->owner != NULL) {
+      /* What it owes is the work area only.  The furniture outside it,
+       * the border, the title bar and the scroll bars, has just been
+       * painted into the buffer and is current, so it goes on the
+       * screen in this composite and is no longer the task's: the
+       * original draws it in the task's own Wimp_RedrawWindow before the
+       * first rectangle (s.Wimp02:8207, redrawoutlp) and hands the task
+       * only the work area (s.Wimp02:9851, int_get_rectangle), so a
+       * window resized smaller, with nothing new in its work area, came
+       * out once from here and a second time when the empty redraw
+       * ended (redraw_done).  Its work area's background is in the
+       * buffer too, for a strip a move or a resize has uncovered, which
+       * the composite this belongs to puts out with the rest of the
+       * window (c.open marks it); the task's redraw then replaces that
+       * background, as it replaces the background the original clears
+       * each rectangle to (s.Wimp02:10011-10026, "old Wimp does this in
+       * Redraw_Window"). */
+      wimp_box_t    work_area = wimp_win_work(w);
+      wimp_region_t outside = REGION_NONE;
+
+      if (painted_any) {
+        wimp_region_copy(&outside, w->invalid);
+        wimp_region_subtract(&outside, &work_area);
+        for (at = wimp_region_first(outside); at != REGION_NONE;
+             at = wimp_region_next(at))
+          wimp_mark_window(w, wimp_region_box(at));
+        wimp_region_clear(&outside);
+        wimp_region_intersect_box(&w->invalid, &work_area);
+      }
+      /* Its task is woken to poll, and the poll gives it the Redraw: one,
+       * however many times the window was invalidated before it came to
+       * look (c.task, wimp_task_redraw_due; s.Wimp03, pollredrawlp).
+       * Nothing left in the work area, nothing to ask for. */
+      w->damaged = false;
+      if (!wimp_region_empty(w->invalid))
+        wimp_task_wake(w->owner);
+    } else {
+      /* The Wimp draws all of this one, so its buffer is current now and
+       * exactly what was invalid goes on the screen. */
+      for (at = wimp_region_first(w->invalid); at != REGION_NONE;
+           at = wimp_region_next(at))
+        wimp_mark_window(w, wimp_region_box(at));
+      w->damaged = false;
+      wimp_region_clear(&w->invalid);
+      wimp_region_clear(&w->kept);
+    }
+  }
+  loud();
+
+
+  if (wimp_region_empty(damage)) {
+    bool kept;
+
+    wimp_planes_sync(damage);             /* the planes' new set (c.planes) */
+    kept = wimp_pages_show();             /* block copies only, if anything */
+    if (!kept) {
+      wimp_planes_send_now();
+      wimp_screen_release();
+    }
+    return composite_again;               /* buffers only: nothing to put out */
+  }
+  blit_count = 0;
+
+  /* Front to back, keeping what is still uncovered.  Each window is put
+   * on the screen only where the damage has not already been painted by
+   * a window in front of it, so no pixel is written twice; whatever is
+   * left when the windows run out is the backdrop.
+   *
+   * 32-bit RISC OS works the same way round and for the same reason: its
+   * subwindowrect takes each window above out of the rectangle list
+   * before it asks for a redraw of what is left (s.Wimp01).  The
+   * difference here is only that a window arrives as a buffer to be
+   * blitted rather than as a task to be asked. */
+  for (at = wimp_region_first(damage); at != REGION_NONE;
+       at = wimp_region_next(at))
+    wimp_region_add(&left, wimp_region_box(at));
+
+  for (w = wimp_win_stack(); w != NULL && !wimp_region_empty(left); w = w->next) {
+    wimp_box_t outline;
+
+    if (!wimp_win_shown(w) || wimp_win_area(w) == NULL || wimp_win_sprite(w) == NULL)
+      continue;
+    /* A child is put on the screen only inside its parents, as the
+     * original clips it to them (visible_knockout); the list has it in
+     * front of its parent, so the parent fills in round it. */
+    if (!wimp_win_seen(w, &outline))
+      continue;
+    /* A window the scaler shows as a plane is not put in the framestore:
+     * its own pixels are cleaned for the scaler, and the framestore
+     * behind it is left out of date until a plane moves off it
+     * (c.planes). */
+    if (wimp_planes_is(w)) {
+      if (wimp_planes_tracing())
+        wimp_log("Wimp: planes: %lu ms: composite %lu: window &%X a live plane, left", wimp_planes_ms(),
+                 composites, (unsigned)w->handle);
+      wimp_planes_walk(w, &outline, &left);
+      continue;
+    }
+    /* A window whose task still owes the Wimp part of its buffer is not
+     * put on the screen at all this time round: what is in the buffer is
+     * half of a redraw, and putting that out and then the finished
+     * version a moment later is exactly what a flicker is.  The screen
+     * under it waits with it, because it is covered by it anyway. */
+    if (wimp_win_owing(w)) {
+      if (wimp_planes_tracing())
+        wimp_log("Wimp: planes: %lu ms: composite %lu: window &%X owes a redraw, later", wimp_planes_ms(),
+                 composites, (unsigned)w->handle);
+      for (at = wimp_region_first(left); at != REGION_NONE;
+           at = wimp_region_next(at)) {
+        wimp_box_t piece;
+
+        if (meets(wimp_region_box(at), &outline, &piece))
+          wimp_region_add(&later, &piece);
+      }
+      wimp_region_subtract(&left, &outline);
+      continue;
+    }
+    {
+      unsigned pieces = 0;
+
+      for (at = wimp_region_first(left); at != REGION_NONE;
+           at = wimp_region_next(at)) {
+        wimp_box_t piece;
+
+        if (!meets(wimp_region_box(at), &outline, &piece))
+          continue;
+        blit_add(w, &piece, &later);
+        pieces++;
+      }
+      if (pieces != 0 && wimp_planes_tracing())
+        wimp_log("Wimp: planes: %lu ms: composite %lu: window &%X blitted, %u pieces (plane %d live %d)",
+                 wimp_planes_ms(), composites, (unsigned)w->handle, pieces, (int)w->plane,
+                 (int)w->plane_live);
+    }
+    /* Opaque, so nothing behind it shows through where it is. */
+    wimp_region_subtract(&left, &outline);
+  }
+
+  /* The backdrop.  A darker grey than a window's furniture, so that a
+   * window's edge is where the desktop stops and not a guess: RISC OS
+   * distinguishes the two by their borders alone, which works on a
+   * monitor and not in a screenshot. */
+  for (at = wimp_region_first(left); at != REGION_NONE;
+       at = wimp_region_next(at))
+    blit_add(NULL, wimp_region_box(at), &later);
+  wimp_region_clear(&left);
+
+  /* What this composite puts right, kept for the menu and the drag box
+   * below; anything marked from now on is the next composite's. */
+  painted = damage;
+  damage = later;
+  later = REGION_NONE;
+
+  /* Everything from here to the end of the pass goes on the page not
+   * shown, and is shown at once when it is complete (c.pages). */
+  wimp_pages_begin();
+  for (at = wimp_region_first(painted); at != REGION_NONE; at = wimp_region_next(at))
+    wimp_pages_wrote(wimp_region_box(at));
+
+  /* The blits, with the lock let go: the buffers are read and the screen
+   * written, and nothing of the Wimp's lists is touched.  A buffer freed
+   * meanwhile waits for this to finish (wimp_win_buffer_retire). */
+  blitting = true;
+  wimp_unlock();
+  quiet();
+  /* A screen of 256 colours or fewer has a palette, and a buffer of 32
+   * bits a pixel goes onto it through a 32K table (SprExtend
+   * preparettr_src16bpp: "Dest is <=8bpp: we must have a 32K style
+   * table"), which ColourTrans makes for the screen's palette as it is
+   * now (s.Tables32K) and keeps; asked for once a composite, because a
+   * program may change the palette with VDU 19 at any time. */
+  {
+    long log2bpp = 5, size = 0;
+
+    blit_table = false;
+    if (_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 9L, &log2bpp) == NULL &&
+        log2bpp <= 3 &&
+        _swix(ColourTrans_SelectTable, _INR(0, 5) | _OUT(4), (long)BUFFER_MODE, -1L, -1L,
+              -1L, blit_block, 0L, &size) == NULL && size != 0)
+      blit_table = true;
+  }
+  (void)_swix(OS_RemoveCursors, 0);
+  for (unsigned i = 0; i < blit_count; i++) {
+    clip_screen(&blits[i].piece);
+    if (blits[i].area != NULL) {
+      /* What is counted is what is written: the plot is clipped to the
+       * piece, and the driver copies only that (Video.Render.VDU
+       * c.sprite, the run of bytes on each row). */
+      composite_pixels += (uint64_t)((blits[i].piece.x1 - blits[i].piece.x0) / 2) *
+                          (uint64_t)((blits[i].piece.y1 - blits[i].piece.y0) / 2);
+      if (blit_table)
+        (void)_swix(OS_SpriteOp, _INR(0, 7),
+                    (long)(USER_AREA | BY_POINTER | OP_PUT_SCALED), blits[i].area,
+                    blits[i].sprite, (long)blits[i].x, (long)blits[i].y, 0L, 0L,
+                    blit_block);
+      else
+        (void)_swix(OS_SpriteOp, _INR(0, 5),
+                    (long)(USER_AREA | BY_POINTER | OP_PUT_USER), blits[i].area,
+                    blits[i].sprite, (long)blits[i].x, (long)blits[i].y, 0L);
+    } else {
+      wimp_rect(&blits[i].piece, WIMP_GREY4);
+    }
+  }
+  /* The cursors back before the lock is taken again: the bracket holds
+   * the VDU's lock, and a thread holding the Wimp's that draws anything
+   * waits for the VDU's, so waiting for the Wimp's inside the bracket is
+   * a deadlock (the order is the Wimp's lock, then the VDU's:
+   * Doc.DesktopReview, section 5). */
+  (void)_swix(OS_RestoreCursors, 0);
+  /* The graphics window back to the whole screen (VDU 26 puts both
+   * windows back and does not move the origin), and the time taken, both
+   * before the lock is taken again. */
+  (void)_swix(OS_WriteC, _IN(0), 26L);
+  loud();
+  {
+    uint64_t now = clock_ns();
+
+    if (now > composite_began)
+      composite_us += (now - composite_began) / 1000u;  /* ns to us */
+    __atomic_store_n(&composite_ended, now, __ATOMIC_RELEASE);
+  }
+  wimp_lock();
+  blitting = false;
+  retired_free();
+  /* What a program wrote straight onto the screen over a window that was
+   * a plane goes back over it; anything painted since is the window
+   * drawn over it (c.planes). */
+  wimp_planes_painted(painted, damage);
+
+  /* The cursors back before the menu and the drag box.  32-bit RISC OS
+   * has no bracket at all: its Wimp never calls OS_RemoveCursors, and
+   * icontext's Font_Paint runs with the cursors as they are, the Font
+   * Manager taking them off round its own writes (s.Wimp04, icontext;
+   * FontManager s.Fonts01, SWIFont_Paint).  The bracket stays round the
+   * blits and the backdrop, which only copy and fill, but what follows
+   * paints text and calls a task's own drag routines, and the bracket
+   * holds the VDU's lock, under which nothing may read a file or grow a
+   * dynamic area: a Font_Paint that has to make characters does both
+   * (Doc.Interface.Gaps, section 14).  That is done above, before the
+   * lock is taken again. */
+
+  /* The menu last, because a menu is over everything, including the
+   * window that put it up (c.menu).  Then the drag box, which is over
+   * even the menu: it is the thing the person is holding (c.input).
+   * Both are drawn once for each damaged rectangle, clipped to it.
+   *
+   * Everything except the dialogue box a menu item opened.  That is a
+   * window of the menu's own and goes in front of it, which 32-bit RISC
+   * OS gets from the window stack, its menus being windows too and the
+   * dialogue the one opened last (s.Wimp05, createsubmenu).  Ours is
+   * already on the top of the stack and has been put on the screen with
+   * the other windows, so all that is needed is to keep the menu out of
+   * it. */
+  /* Neither is looked at when there is no menu up and no drag box, so
+   * that this part, which is under the lock, costs nothing then. */
+  if (wimp_menu_up()) {
+    wimp_win_t   *dbox = wimp_menu_dialogue();
+    wimp_region_t over = REGION_NONE;
+
+    quiet();
+
+    for (at = wimp_region_first(painted); at != REGION_NONE;
+         at = wimp_region_next(at))
+      wimp_region_add(&over, wimp_region_box(at));
+    if (dbox != NULL && dbox->open) {
+      wimp_box_t outline = wimp_win_outline(dbox);
+
+      wimp_region_subtract(&over, &outline);
+    }
+    for (at = wimp_region_first(over); at != REGION_NONE;
+         at = wimp_region_next(at)) {
+      const wimp_box_t *piece = wimp_region_box(at);
+
+      clip_screen(piece);
+      /* Every clip the menu sets for itself, for the tool sprites it
+       * tiles its title bar out of, kept inside the rectangle being
+       * painted: the same limit the window furniture is drawn under. */
+      wimp_clip_limit(piece);
+      wimp_menu_paint(piece);
+      wimp_clip_limit(NULL);
+    }
+    wimp_region_clear(&over);
+    (void)_swix(OS_WriteC, _IN(0), 26L);
+    loud();
+  }
+  {
+    wimp_box_t drag;
+
+    if (wimp_drag_showing(&drag)) {
+      quiet();
+      for (at = wimp_region_first(painted); at != REGION_NONE;
+           at = wimp_region_next(at)) {
+        clip_screen(wimp_region_box(at));
+        wimp_drag_paint();
+      }
+      (void)_swix(OS_WriteC, _IN(0), 26L);
+      loud();
+    } else {
+      wimp_drag_painted_over(painted);    /* the last box rubbed out? (c.input) */
+    }
+  }
+  wimp_region_clear(&painted);
+  /* The frame is complete: the blits, the backdrop, the menu and the drag
+   * box are all on the page not shown and cleaned out of the cache.  It
+   * is shown now, and the other made the same (c.pages). */
+  {
+    bool kept;
+
+    /* The planes' new set, given the HAL once this frame is on the page
+     * shown, so a window given back to the compositor is never missing
+     * for a frame (c.planes, c.pages). */
+    wimp_planes_sync(damage);
+    kept = wimp_pages_show();             /* the screen goes with it to the vblank */
+    if (!kept) {
+      wimp_planes_send_now();
+      wimp_screen_release();
+    }
+  }
+  return composite_again;
+}
+
+/* Everything on the screen is out of date: a mode change, or a window
+ * stack that moved. */
+void wimp_composite_all(void)
+{
+  wimp_box_t screen;
+
+  screen_known = false;
+  wimp_screen_box(&screen);
+  wimp_mark_screen(&screen);
+}

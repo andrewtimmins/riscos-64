@@ -29,7 +29,7 @@ CLIB     := ../../Lib/CLib
 WORK     := work
 INC      := $(WORK)/inc
 
-C_SOURCES := boot init board mailbox uart log entries exception irq serial timer smp video
+C_SOURCES := boot init board mailbox uart log crumb entries exception irq serial timer smp video cmos iic watchdog storage gpio hvs hdmi videocore ddc edid fwclk crtc vc4mode random
 S_SOURCES := start entries
 
 # A test build: its own objects and ELF, and c.testfault.
@@ -39,6 +39,19 @@ ifneq ($(TEST_FAULT),)
   TESTFLAGS := -DHAL_TEST_FAULT -DHAL_TEST_FAULT_$(TEST_FAULT)
 else
   BUILD    := $(WORK)
+endif
+# The HAL takes the display from the firmware and drives it itself (h.hvs,
+# h.hdmi, h.crtc), as Linux's vc4 driver does; passed on Andy's monitor
+# 06/11/2026.  HVS_FIRMWARE=1 (in the environment, so it reaches this from
+# Images.BCM2837) leaves the display to the firmware instead.  Clean-build
+# when switching it.
+ifneq ($(HVS_FIRMWARE),)
+  TESTFLAGS += -DHVS_FIRMWARE
+endif
+# THDMI_STRESS=N (environment, diagnostic only): probe the HDMI connector N
+# more times while taking the display (c.hvs).  Clean-build when switching it.
+ifneq ($(THDMI_STRESS),)
+  TESTFLAGS += -DTHDMI_STRESS=$(THDMI_STRESS)
 endif
 OBJ      := $(BUILD)/o
 OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .s.o,$(S_SOURCES)) $(addsuffix .o,$(C_SOURCES)))

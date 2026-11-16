@@ -1,0 +1,531 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The Internet module (cmhg.InetHdr): riscos.c.module of the original.
+ * It starts the interfaces (the loopback, then every DCI driver that
+ * answers Service_EnumerateNetworkDrivers), keeps the stack going with a
+ * centisecond ticker (the original's timeouts, OS_CallEvery), takes in
+ * received frames as soon as they arrive in a worker of its own (the
+ * original's softnet, run from callb_handler, a transient callback that
+ * setsoftnet asked for as each frame came in: here OS_Worker, whose
+ * thread runs without the RISC OS lock, as the stack's SWIs do; 06/11/2026,
+ * when the ticker alone took them in, every frame waited for the next
+ * centisecond and a ping took 1 to 10 ms), turns the socket
+ * SWIs' BSD errors into error blocks (inet_error: &20E00 plus the error,
+ * with the original's messages), and answers Service_DCIDriverStatus.
+ *
+ * The stack has one lock, inet_lock, a spin lock, which is what splnet
+ * was: a SWI, a command and the ticker each take it while they are in
+ * the stack.  It is never taken by the DCI receive handler, which may
+ * run in an interrupt and only fills a ring (c.if).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "inet.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "InetHdr.h"
+
+extern void inet_tick_entry(void);
+extern void inet_work_entry(void);
+
+static void          *private_word;
+static volatile int   stack_held;
+static bool           ticking;
+static unsigned long  worker;           /* the softnet worker's handle; 0 none */
+static volatile int   softnet_wanted;   /* the original's callbackflag */
+static volatile int   softnet_deferred; /* the worker found the lock held */
+
+/* Sleepers (inet_sleep, the original's tsleep and wakeup): a word in the
+ * module's workspace, in the shared space, that a sleeper waits on with
+ * OS_Futex &100 (Doc.Interface.Programs, "Synchronisation") and that
+ * inet_unlock moves on and wakes (&101) when something has happened under
+ * the lock (inet_changed: a frame taken in, the protocol timers run)
+ * while anyone sleeps.  The original's sleeper waited for its own event's
+ * wakeup in UpCall 6 or Portable_Idle; here every sleeper looks again,
+ * since what it waits for is its own condition, which it tests itself. */
+static volatile uint32_t sleep_word;
+static volatile int      sleepers;
+static volatile int      changed;
+/* A socket's readiness changed under the lock (inet_socket_changed):
+ * the kernel's event queues, which a program's poll and select wait on
+ * with the sockets in them (OS_Descriptor 20, registered at
+ * initialisation), are told once as the lock is let go, with
+ * OS_Descriptor 21, so that one change costs one call however many
+ * sockets it touched. */
+static volatile int      queues_changed;
+static bool              source_registered;
+bool                  ipforwarding;
+
+/* Who took the lock, and when (07/11/2026, for the board's freeze under
+ * network load: inet_tick says on the serial port a lock held for
+ * HELD_REPORT_CS, and where it was taken). */
+#define HELD_REPORT_CS 1000ul
+static void *volatile         held_by;
+static volatile unsigned long held_since;
+
+static void took(void *at)
+{
+  held_by = at;
+  held_since = inet_now();
+}
+
+/* The debug port's character routine (OS_ReadSysInfo 11), for what is
+ * said when a lock is held or waited for too long; NULL if there is none. */
+static void (*debug_put(void))(long c)
+{
+  static void (*put)(long c);
+
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return NULL;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  return put;
+}
+
+static void debug_line(const char *line)
+{
+  void (*put)(long c) = debug_put();
+
+  if (put == NULL)
+    return;
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+/* A wait for the lock that does not end is said by the waiter itself,
+ * after 2 s and every 2 s after, as the kernel's spinlocks are (Kernel
+ * h.spinlock): who has it and since when, then every thread.  The
+ * ticker's held_watch (below) cannot say it when the waiter is a timer
+ * thread, as on 14/11/2026 (VNCServer's ticker, with the RISC OS lock,
+ * spun here for ever and every timer thread waited behind it). */
+#define WAIT_REPORT_CS 200ul
+
+void inet_lock(void)
+{
+  unsigned long began = 0, next = 0;
+
+  while (__atomic_exchange_n(&stack_held, 1, __ATOMIC_ACQUIRE) != 0) {
+    unsigned long now;
+
+    if (began == 0) {
+      began = inet_now();
+      next = began + WAIT_REPORT_CS;
+      continue;
+    }
+    now = inet_now();
+    if ((long)(now - next) >= 0) {
+      char line[160];
+
+      snprintf(line, sizeof line, "Internet: waited %lu s for the stack's lock, from &%lX; held "
+               "since %lu cs ago, taken at &%lX",
+               (now - began) / 100, (unsigned long)(uintptr_t)__builtin_return_address(0),
+               now - held_since, (unsigned long)(uintptr_t)held_by);
+      debug_line(line);
+      (void)_swix(OS_Debug, _INR(0, 1), 12L, "Internet: what every thread waits for:");
+      next = now + WAIT_REPORT_CS;
+    }
+  }
+  took(__builtin_return_address(0));
+}
+
+/* From the ticker: a lock held too long said once, through the debug
+ * port's routine (OS_ReadSysInfo 11), then every thread (OS_Debug 12). */
+static void held_watch(void)
+{
+  static bool          said;
+  static unsigned long said_since;
+  char                 line[120];
+  unsigned long        since = held_since;
+
+  if (__atomic_load_n(&stack_held, __ATOMIC_ACQUIRE) == 0 || inet_now() - since < HELD_REPORT_CS)
+    return;
+  if (said && said_since == since)
+    return;
+  said = true;
+  said_since = since;
+  snprintf(line, sizeof line, "Internet: the stack's lock has been held for %lu s, taken at &%lX",
+           (inet_now() - since) / 100, (unsigned long)(uintptr_t)held_by);
+  debug_line(line);
+  (void)_swix(OS_Debug, _INR(0, 1), 12L, "Internet: what every thread waits for:");
+}
+
+/* Event_Internet SocketAsync waiting for the lock to go (inet_async_event):
+ * a bit and the port for each socket. */
+static volatile uint32_t async_pending[(SOCKTABSIZE + 31) / 32];
+static uint16_t          async_port[SOCKTABSIZE];
+
+void inet_async_event(int id, uint16_t port)
+{
+  if (id < 0 || id >= SOCKTABSIZE)
+    return;
+  async_port[id] = port;
+  __atomic_fetch_or(&async_pending[id / 32], 1u << (id % 32), __ATOMIC_RELEASE);
+}
+
+void inet_unlock(void)
+{
+  __atomic_store_n(&stack_held, 0, __ATOMIC_RELEASE);
+  /* The worker came while the lock was held: it is asked again now. */
+  if (__atomic_load_n(&softnet_deferred, __ATOMIC_ACQUIRE) != 0 &&
+      __atomic_exchange_n(&softnet_deferred, 0, __ATOMIC_ACQ_REL) != 0)
+    inet_softnet();
+  /* wakeup: the sleepers look again. */
+  if (__atomic_load_n(&sleepers, __ATOMIC_ACQUIRE) != 0 &&
+      __atomic_exchange_n(&changed, 0, __ATOMIC_ACQ_REL) != 0) {
+    __atomic_add_fetch(&sleep_word, 1u, __ATOMIC_ACQ_REL);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, &sleep_word, 0x7FFFFFFFL);
+  }
+  /* And the kernel's event queues, for the sockets in them. */
+  if (__atomic_exchange_n(&queues_changed, 0, __ATOMIC_ACQ_REL) != 0)
+    (void)_swix(OS_Descriptor, _IN(0), 21L);
+  /* Event_Internet (19), R1 SocketAsync (1), R2 the socket, R3 its local
+   * port (lib.c.unixenv:180-192): made without the lock, as the original
+   * made it from the stack's interrupt-time code, so that a claimant may
+   * call the stack. */
+  for (unsigned w = 0; w < sizeof async_pending / sizeof async_pending[0]; w++) {
+    uint32_t bits = __atomic_exchange_n(&async_pending[w], 0u, __ATOMIC_ACQ_REL);
+    while (bits != 0) {
+      unsigned b = (unsigned)__builtin_ctz(bits);
+      unsigned id = w * 32 + b;
+      bits &= bits - 1;
+      (void)_swix(OS_GenerateEvent, _INR(0, 3), 19L, 1L, (long)id, (long)async_port[id]);
+    }
+  }
+}
+
+unsigned long inet_now(void)
+{
+  long now = 0;
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
+  return (unsigned long)now;
+}
+
+/* A line for the serial log only, as the Wimp's wimp_log (Desktop.Wimp
+ * c.task) and VNCServer's vnc_log write theirs: through the debug port's
+ * routine, which OS_ReadSysInfo 11 gives to modules, so that it reaches
+ * the port and never the screen (08/11/2026: written with OS_Write0, the
+ * lines of a module working in the background were drawn over the
+ * desktop). */
+void inet_log(const char *text)
+{
+  static void (*put)(long c);
+
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = text; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+void inet_say(const char *line)
+{
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+}
+
+/* Service_InternetStatus (&B0), R0 the reason, R2 the interface's name,
+ * R3 its dib (the original's in.c and if.c raise it). */
+void inet_status(unsigned reason, ifnet_t *ifp)
+{
+  (void)_swix(OS_ServiceCall, _INR(0, 4), (long)reason, (long)Service_InternetStatus,
+              ifp != NULL ? ifp->name : "", ifp != NULL ? ifp->dib : NULL, 0L);
+}
+
+/* --- packets: a pool, as the mbufs were MbufManager's -------------------- */
+
+#define PKTS 160u
+
+static pkt_t   *pool;
+static pkt_t   *free_pkts;
+static unsigned free_n;
+
+pkt_t *pkt_get(void)
+{
+  pkt_t *p = free_pkts;
+
+  if (p == NULL)
+    return NULL;
+  free_pkts = p->next;
+  free_n--;
+  p->next = NULL;
+  p->data = p->buf + PKT_HEAD;
+  p->len = 0;
+  p->from = 0;
+  p->from_port = 0;
+  return p;
+}
+
+void pkt_free(pkt_t *p)
+{
+  if (p == NULL)
+    return;
+  p->next = free_pkts;
+  free_pkts = p;
+  free_n++;
+}
+
+void pkt_free_list(pkt_t *p)
+{
+  while (p != NULL) {
+    pkt_t *next = p->next;
+    pkt_free(p);
+    p = next;
+  }
+}
+
+unsigned pkt_free_count(void)
+{
+  return free_n;
+}
+
+/* --- addresses as text -------------------------------------------------------- */
+
+char *inet_ntoa_r(uint32_t a, char *buf)
+{
+  snprintf(buf, 16, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16 & 255),
+           (unsigned)(a >> 8 & 255), (unsigned)(a & 255));
+  return buf;
+}
+
+bool inet_aton_(const char *s, uint32_t *a, const char **end)
+{
+  uint32_t v = 0;
+
+  for (int part = 0; part < 4; part++) {
+    unsigned n = 0, digits = 0;
+    while (*s >= '0' && *s <= '9' && digits < 4) {
+      n = n * 10 + (unsigned)(*s++ - '0');
+      digits++;
+    }
+    if (digits == 0 || n > 255)
+      return false;
+    v = v << 8 | n;
+    if (part < 3) {
+      if (*s != '.')
+        return false;
+      s++;
+    }
+  }
+  if (*s != 0 && *s != ' ' && *s != ':' && *s != '/' && *s != '\r' && *s != '\n')
+    return false;
+  *a = v;
+  if (end != NULL)
+    *end = s;
+  return true;
+}
+
+/* --- the ticker: callb_handler and the protocols' timeouts ------------------- */
+
+void inet_poll_locked(void)
+{
+  static unsigned long last_arp;
+
+  if_poll();
+  tcp_timer();
+  if (inet_now() - last_arp >= 100) {
+    last_arp = inet_now();
+    arp_timer();
+  }
+}
+
+void inet_changed(void)
+{
+  __atomic_store_n(&changed, 1, __ATOMIC_RELEASE);
+}
+
+void inet_socket_changed(void)
+{
+  __atomic_store_n(&changed, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&queues_changed, 1, __ATOMIC_RELEASE);
+}
+
+/* tsleep, under the lock: it is let go, the caller sleeps until
+ * something has happened (inet_unlock's wake) or for at most cs
+ * centiseconds, and it is taken again.  The word is read and the sleeper
+ * counted before the lock goes, so a wake in between is not missed (the
+ * wait finds the word moved on).  INET_CANNOT if this thread cannot
+ * sleep: one with no task, a module's worker or a ticker, for which
+ * OS_Futex Wait is NotProgram; the caller then waits as it did before.
+ * INET_INTERRUPTED if the wait was ended for the calling task's sake: it
+ * is being killed (*Kill, *Kill -Force, the Task Manager's Force Quit,
+ * *Translate -reset), stopped or signalled, or its thread cancelled; the
+ * kernel's futex wait says "Interrupted" (&459) or "Cancelled" (&465)
+ * (Doc.Interface.Programs rule 5), and the caller ends its wait as the
+ * original's tsleep did with PCATCH, EINTR (12/11/2026: 52 kills of
+ * NetSurf in a select were lost, the wait looking only at Escape). */
+int inet_sleep(unsigned long cs)
+{
+  uint32_t         seen = __atomic_load_n(&sleep_word, __ATOMIC_ACQUIRE);
+  _kernel_oserror *e;
+
+  __atomic_add_fetch(&sleepers, 1, __ATOMIC_ACQ_REL);
+  inet_unlock();
+  e = _swix(OS_Futex, _INR(0, 3), 0x100L, &sleep_word, (long)seen,
+            (long)cs * 10000000L);
+  __atomic_sub_fetch(&sleepers, 1, __ATOMIC_ACQ_REL);
+  inet_lock();
+  if (e == NULL)
+    return INET_SLEPT;
+  return e->errnum == 0x459 || e->errnum == 0x465 ? INET_INTERRUPTED : INET_CANNOT;
+}
+
+/* setsoftnet: the worker asked for, once until it has run (callbackflag),
+ * from the DCI receive handler and the loopback, on any CPU, in an
+ * interrupt's thread too: OS_Worker 1 does not wait. */
+void inet_softnet(void)
+{
+  unsigned long w = __atomic_load_n(&worker, __ATOMIC_ACQUIRE);
+
+  if (w == 0 || __atomic_exchange_n(&softnet_wanted, 1, __ATOMIC_ACQ_REL) != 0)
+    return;
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, w);
+}
+
+/* callb_handler and softnet: the flag down first, so that a frame that
+ * comes in from here on asks again, then what is on the ring and the
+ * loopback's queue taken in (and if_snd's frames sent), under the lock.
+ * The lock is only tried for, as the ticker tries it: its holder may be
+ * a thread this one would spin against.  Found held, the holder's
+ * inet_unlock asks for the worker again (softnet_deferred, set before
+ * the try, so that a holder letting go in between is not missed). */
+_kernel_oserror *inet_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *inet_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  __atomic_store_n(&softnet_wanted, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&softnet_deferred, 1, __ATOMIC_RELEASE);
+  if (__atomic_exchange_n(&stack_held, 1, __ATOMIC_ACQUIRE) != 0)
+    return NULL;
+  took(__builtin_return_address(0));
+  __atomic_store_n(&softnet_deferred, 0, __ATOMIC_RELEASE);
+  if_poll();
+  inet_unlock();
+  return NULL;
+}
+
+_kernel_oserror *inet_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *inet_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  /* Nothing waits on the lock from here: if a SWI has the stack, the
+   * next tick does the work. */
+  if (__atomic_exchange_n(&stack_held, 1, __ATOMIC_ACQUIRE) != 0) {
+    held_watch();
+    return NULL;
+  }
+  took(__builtin_return_address(0));
+  inet_poll_locked();
+  inet_unlock();
+  return NULL;
+}
+
+/* --- the module ---------------------------------------------------------- */
+
+_kernel_oserror *inet_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  (void)cmd_tail;
+  (void)podule_base;
+  private_word = pw;
+  pool = calloc(PKTS, sizeof *pool);
+  if (pool == NULL)
+    return _kernel_last_oserror();
+  for (unsigned i = 0; i < PKTS; i++)
+    pkt_free(&pool[i]);
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, inet_work_entry, pw, "Internet", -1L,
+            &worker) != NULL)
+    worker = 0;                           /* the ticker alone takes frames in */
+  /* The sockets as descriptors 64 to 64 + SOCKTABSIZE - 1 of every task,
+   * beyond the kernel's own 64 (OS_Descriptor &4C2), for a program's poll
+   * and select over sockets and the kernel's descriptors in one wait
+   * (Kernel h.descriptor; the C library's riscos64 sys_poll.c). */
+  source_registered = _swix(OS_Descriptor, _INR(0, 4), 20L, 64L, (long)SOCKTABSIZE,
+                            socket_ready, pw) == NULL;
+  if (!source_registered)
+    inet_log("Internet: the kernel refused the sockets as descriptors (OS_Descriptor 20)");
+  if_init(pw);           /* no lock: attach takes it as it needs (c.if); no ticker yet */
+  if (_swix(OS_CallEvery, _INR(0, 2), 0L, inet_tick_entry, pw) == NULL)
+    ticking = true;
+  return NULL;
+}
+
+_kernel_oserror *inet_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  if (source_registered)                  /* the sockets are nobody's descriptors now */
+    (void)_swix(OS_Descriptor, _INR(0, 4), 20L, 64L, 0L, 0L, 0L);
+  source_registered = false;
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), inet_tick_entry, pw);
+  ticking = false;
+  if (worker != 0) {
+    unsigned long w = worker;
+    __atomic_store_n(&worker, 0ul, __ATOMIC_RELEASE);   /* nothing asks for it again */
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, w);
+  }
+  inet_lock();
+  if_final();
+  inet_unlock();
+  /* The pool stays: a driver may be part way through handing a frame
+   * to the ring, which is in the pool's module workspace. */
+  return NULL;
+}
+
+/* Service_DCIDriverStatus: R0 the dib, R2 0 starting or 1 dying. */
+void inet_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number != Service_DCIDriverStatus)
+    return;
+  if_driver_status((dib_t *)r->r[0], (int)r->r[2]);   /* locks as it needs (c.if) */
+}
+
+/* --- the SWIs -------------------------------------------------------------- */
+
+_kernel_oserror *inet_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  return socket_swi(swi_offset, r);
+}
+
+extern _kernel_oserror *inet_commands(int cmd_no, const char *arg_string, int argc);
+
+_kernel_oserror *inet_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  (void)pw;
+  return inet_commands(cmd_no, arg_string, argc);
+}

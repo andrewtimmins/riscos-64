@@ -1,0 +1,437 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* shutdown.c: leaving the desktop and shutting the machine down, ported
+ * from 32-bit RISC OS's Switcher (Desktop.Switcher s.Switcher, 5.30):
+ * goshutdown, goexit, continuequit, goquitit, done_prequit,
+ * messagereceived_rtn, doshutdown, restart, powerdown and exitanddie.
+ *
+ * The sequence, and each step's chance to stop it:
+ *
+ *   1  goshutdown: Service_ShutDown, which a module may claim to stop it.
+ *   2  goexit: if SaveDesk$File is set, the desktop is saved there first
+ *      (c.savebox), and the rest carries on when that is done.
+ *   3  goquitit: one recorded Message_PreQuit to everybody, flags word 0
+ *      for "the desktop is being quit".  A task with work to save
+ *      acknowledges it, and the message never comes back; that task may
+ *      start the shutdown again later with Ctrl-Shift-F12.
+ *   4  done_prequit: it came back unanswered (reason 19), so nobody
+ *      objected: one recorded Message_Quit to everybody.
+ *   5  that came back too, so everybody else has gone: doshutdown.
+ *      Exit desktop ends here, with this task going as well.
+ *   6  doshutdown: the PostDesk scripts, *ShutDown as a task (which
+ *      closes every file on every filing system), this task's icon,
+ *      window and menu gone, the window that says the machine may be
+ *      switched off, and Service_ShutDownComplete.
+ *   7  then, on a machine whose power the OS controls (OS_ReadSysInfo 8,
+ *      bit 3), the power goes off five seconds later unless Restart is
+ *      clicked; on any other machine the window stays until it is.
+ *
+ * A Raspberry Pi has no software control of its power: 5.30's own HAL
+ * says so (HAL_BCM2835 s.Top, HAL_PlatformInfo, "no soft off", bit 3 clear
+ * with bit 3 in the mask), and so does this kernel (c.sysinfo).  So the
+ * window here is "shutdown", "The computer is now ready to be switched
+ * off", with Restart; "powrdown" and the countdown are for a machine
+ * that can.
+ *
+ * The flags are TaskManager_Shutdown's (hdr.Switcher): 0 from the menus
+ * and the keyboard, or what the caller of the SWI gave (c.module).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "swis.h"
+#include "switcher.h"
+
+/* s.Switcher's constants. */
+#define POWER_DOWN_DELAY   500           /* PowerDownDelay, centiseconds */
+#define POWER_DOWN_FEATURE (1u << 3)     /* PowerDownFeature, OS_ReadSysInfo 8 */
+#define POWER_DOWN_MAGIC   0x46464F26L   /* PowerDownMagic, OS_Reset "&OFF" */
+#define BIGNUM             0x10000000L   /* bignum */
+
+/* "values to put into shutdownflag". */
+enum { FLG_NOTHING = 0, FLG_EXIT = 1, FLG_SHUTDOWN = 2 };
+
+/* "state flags", in the top two bits of FileSwitchCMOS
+ * (SwitcherShutdownCMOSBits, Programmer.HdrSrc hdr.CMOS). */
+#define FILESWITCH_CMOS        0x1Cu
+#define SHUTDOWN_CMOS_BITS     (3u << 6)
+#define STATE_SHUTDOWNFAILED   (1u << 6)
+#define STATE_SHUTDOWNCOMPLETE (2u << 6)
+
+typedef struct {
+  uint32_t size, sender, my_ref, your_ref, action;
+  uint32_t data[4];
+} message_t;
+
+static uint32_t shutdownflags;           /* TaskManager_Shutdown's flags */
+static int      shutdownflag = FLG_NOTHING;
+static uint32_t prequitref, quitref;
+static int32_t  quitreceiver;            /* 0 for everybody */
+static bool     soft_poweroff;
+static int32_t  h_shutdown;
+static bool     shutdown_dbox;           /* the window is on the screen */
+static bool     powerdown_pending;       /* the five seconds are running */
+static long     powerdown_at;
+static bool     dying;
+
+/* The task's start (s.Switcher, "detect various kernel features" and the
+ * template loading after it): whether the power is the OS's to turn
+ * off, and the window that says what happens next, "powrdown" (the
+ * five second warning) if it is and "shutdown" if it is not. */
+void shutdown_init(void)
+{
+  long  flags = 0, mask = 0;
+  void *block;
+  char *space;
+  long  out = 0;
+
+  if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(1, 2), 8L, &flags, &mask) != NULL)
+    flags = 0;
+  soft_poweroff = ((uint32_t)flags & (uint32_t)mask & POWER_DOWN_FEATURE) != 0;
+  if (switcher_load_window(soft_poweroff ? "powrdown" : "shutdown", &block, &space) != NULL)
+    return;
+  if (_swix(Wimp_CreateWindow, _IN(1) | _OUT(0), block, &out) == NULL)
+    h_shutdown = (int32_t)out;
+}
+
+bool shutdown_soft_poweroff(void)
+{
+  return soft_poweroff;
+}
+
+/* writestate: the shutdown's state in CMOS, for a portable that wants to
+ * know next time whether the last one finished (shutdownbit_ModifyStateCMOS). */
+static void writestate(uint32_t state)
+{
+  long value = 0;
+
+  if (_swix(OS_Byte, _INR(0, 1) | _OUT(2), 161L, (long)FILESWITCH_CMOS, &value) != NULL)
+    return;
+  value = (long)(((uint32_t)value & ~SHUTDOWN_CMOS_BITS) | state);
+  (void)_swix(OS_Byte, _INR(0, 2), 162L, (long)FILESWITCH_CMOS, value);
+}
+
+/* exitanddie: the appointment with the power is cancelled and this task
+ * goes (c.switcher ends its loop). */
+static void exitanddie(void)
+{
+  powerdown_pending = false;
+  dying = true;
+}
+
+bool shutdown_dying(void)
+{
+  return dying;
+}
+
+/* decodemenu: whatever is chosen from a menu, "default action if used"
+ * is to leave the desktop. */
+void shutdown_menu_chosen(void)
+{
+  shutdownflag = FLG_EXIT;
+}
+
+/* explicitsave: a save asked for in the save box is just a save, with
+ * nothing to carry on with afterwards. */
+void shutdown_explicit_save(void)
+{
+  shutdownflag = FLG_NOTHING;
+}
+
+/* goquitit: one recorded Message_PreQuit, to everybody (R2 0, flags 0,
+ * "desktop being quitted") or to one task (flags 1, "just this task").
+ * With shutdownbit_NoPreQuit it is sent to this task instead, which
+ * gives it back at once.  Its my_ref is the field of the block the Wimp
+ * filled in, which is what sendmessage keeps ("remember myref field"). */
+static void goquitit(int32_t to)
+{
+  message_t ask;
+
+  quitreceiver = to;
+  memset(&ask, 0, sizeof ask);
+  ask.size = 24;
+  ask.action = Message_PreQuit;
+  ask.data[0] = to != 0 ? 1u : 0u;
+  if ((shutdownflags & SHUTDOWNBIT_NO_PREQUIT) != 0)
+    to = switcher_task;
+  if (_swix(Wimp_SendMessage, _INR(0, 2), 18L, &ask, (long)to) == NULL)
+    prequitref = ask.my_ref;
+}
+
+/* Task '<name>' then Quit (gotask): that task alone is asked. */
+void shutdown_quit_task(int32_t task)
+{
+  goquitit(task);
+}
+
+/* continuequit: after the auto-save, or straight from goexit. */
+void shutdown_continue(void)
+{
+  if (shutdownflag == FLG_NOTHING)
+    return;
+  goquitit(0);
+}
+
+/* goexit: SaveDesk$File, if it is set, is where the desktop is saved
+ * first, with auto-save on; the save carries on with continuequit when
+ * it finishes (c.savebox, savebox_done). */
+void shutdown_exit(void)
+{
+  char name[256];
+  long length = 0;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "SaveDesk$File", name,
+            (long)sizeof name - 1, 0L, 3L, &length) != NULL ||
+      length < 0 || length >= (long)sizeof name) {
+    shutdown_continue();
+    return;
+  }
+  name[length] = 0;
+  if (savebox_autosave(name) != NULL)
+    return;                               /* abortsavedesk: it stops here */
+}
+
+/* goshutdown: Shutdown from either menu, Ctrl-Shift-F12, and
+ * TaskManager_Shutdown. */
+void shutdown_go(void)
+{
+  long r1 = Service_ShutDown;
+
+  shutdownflag = FLG_SHUTDOWN;
+  if ((shutdownflags & SHUTDOWNBIT_MODIFY_STATE_CMOS) != 0)
+    writestate(STATE_SHUTDOWNFAILED);     /* "shutdown started" */
+  if (_swix(OS_ServiceCall, _IN(1) | _OUT(1), r1, &r1) == NULL && r1 == 0)
+    return;                               /* "Service claimed, don't shut down" */
+  shutdown_exit();
+}
+
+/* TaskManager_Shutdown, through c.module, which starts this task with
+ * its flags: Message_Shutdown first if asked for, then goshutdown (the
+ * null event after "lastshutdown = state_exit"). */
+void shutdown_by_swi(uint32_t flags)
+{
+  shutdownflags = flags;
+  if ((flags & SHUTDOWNBIT_SEND_SHUTDOWN_MESSAGE) != 0) {
+    message_t m;
+
+    memset(&m, 0, sizeof m);
+    m.size = 4 * 7;
+    m.action = Message_Shutdown;
+    m.data[0] = 0;                        /* "reserved flags" */
+    (void)_swix(Wimp_SendMessage, _INR(0, 2), 17L, &m, 0L);
+  }
+  shutdown_go();
+}
+
+/* key_quitall, for a key pressed at the keyboard: with the window up,
+ * this task goes; otherwise the shutdown starts.
+ *
+ * A task that stopped the PreQuit starts the shutdown again by sending
+ * this key to us, and the original tells the two apart by the sender's
+ * handle in R2 from Wimp_Poll, which this Wimp does not give; so both
+ * are taken as a key pressed, which starts the sequence again from
+ * Service_ShutDown rather than from the PreQuit. */
+void shutdown_key(void)
+{
+  if (shutdown_dbox) {
+    exitanddie();
+    return;
+  }
+  shutdown_go();
+}
+
+/* done_prequit: nobody objected.  Message_Quit, recorded to everybody so
+ * that it comes back when they have all had it, or to the one task. */
+static void done_prequit(void)
+{
+  message_t quit;
+
+  memset(&quit, 0, sizeof quit);
+  quit.size = 20;
+  quit.action = Message_Quit;
+  if (_swix(Wimp_SendMessage, _INR(0, 2), quitreceiver == 0 ? 18L : 17L, &quit,
+            (long)quitreceiver) == NULL)
+    quitref = quit.my_ref;
+}
+
+/* centre_window: the window's state, moved to the middle of the screen
+ * and to the front.  The screen's size is in OS units, the pixels
+ * shifted by each eigen factor (get_screen_size). */
+static bool centre_window(int32_t handle, int32_t *state)
+{
+  long xeig = 1, yeig = 1, xlim = 0, ylim = 0;
+  int32_t sx, sy, half;
+
+  if (_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 4L, &xeig) != NULL ||
+      _swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 5L, &yeig) != NULL ||
+      _swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 11L, &xlim) != NULL ||
+      _swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 12L, &ylim) != NULL)
+    return false;
+  sx = (int32_t)((xlim + 1) << xeig);
+  sy = (int32_t)((ylim + 1) << yeig);
+  state[0] = handle;
+  if (_swix(Wimp_GetWindowState, _IN(1), state) != NULL)
+    return false;
+  state[7] = -1;                          /* "open at top" */
+  half = (int32_t)((uint32_t)(state[3] - state[1]) >> 1);
+  state[1] = (int32_t)((uint32_t)sx >> 1) - half;
+  state[3] = (int32_t)((uint32_t)sx >> 1) + half;
+  half = (int32_t)((uint32_t)(state[4] - state[2]) >> 1);
+  state[2] = (int32_t)((uint32_t)sy >> 1) - half;
+  state[4] = (int32_t)((uint32_t)sy >> 1) + half;
+  return true;
+}
+
+/* restart: "on RISC OS 3.5 and above, do simple reset". */
+void shutdown_restart(void)
+{
+  (void)_swix(OS_Reset, _IN(0), 0L);
+}
+
+/* powerdown: "turn off". */
+static void powerdown(void)
+{
+  (void)_swix(OS_Reset, _IN(0), POWER_DOWN_MAGIC);
+}
+
+/* The PostDesk scripts: run before *ShutDown, "so the drive isn't left
+ * mounted", if Choices:Boot.PostDesk is a directory. */
+static void postdesk(void)
+{
+  long type = 0;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0), 17L, "Choices:Boot.PostDesk", &type) != NULL ||
+      type != 2)
+    return;
+  if (_swix(OS_CLI, _IN(0), "Set Alias$BootObey Obey -c %*0") != NULL)
+    return;
+  (void)_swix(OS_CLI, _IN(0), "WimpTask Repeat BootObey Choices:Boot.PostDesk -type Obey");
+  (void)_swix(OS_CLI, _IN(0), "Unset Alias$BootObey");
+}
+
+/* doshutdown: everybody else has gone. */
+static void doshutdown(void)
+{
+  (void)_swix(Hourglass_On, 0);
+  if ((shutdownflags & SHUTDOWNBIT_NO_POSTDESK_SCRIPTS) == 0)
+    postdesk();
+  (void)_swix(OS_CLI, _IN(0), "WimpTask ShutDown");      /* errors ignored */
+
+  switcher_remove_icon();
+  if (display_open && display_window != 0) {
+    int32_t close[1] = { display_window };
+
+    (void)_swix(Wimp_CloseWindow, _IN(1), close);
+    display_open = false;
+  }
+  (void)_swix(Wimp_CreateMenu, _IN(1), -1L);
+  (void)_swix(Hourglass_Off, 0);
+
+  if ((shutdownflags & SHUTDOWNBIT_MODIFY_STATE_CMOS) != 0)
+    writestate(STATE_SHUTDOWNCOMPLETE);
+
+  if ((shutdownflags & (SHUTDOWNBIT_EXIT_TO_COMMAND_PROMPT | SHUTDOWNBIT_EXIT_AND_POWER_OFF |
+                        SHUTDOWNBIT_EXIT_AND_RESTART)) == 0 && h_shutdown != 0) {
+    int32_t state[9];
+
+    if (centre_window(h_shutdown, state) &&
+        _swix(Wimp_OpenWindow, _IN(1), state) == NULL)
+      (void)_swix(Wimp_SetCaretPosition, _INR(0, 5), (long)h_shutdown, -1L, BIGNUM,
+                  BIGNUM, 0L, 0L);
+    shutdown_dbox = true;
+  }
+  (void)_swix(OS_ServiceCall, _IN(1), (long)Service_ShutDownComplete);
+
+  if ((shutdownflags & SHUTDOWNBIT_EXIT_TO_COMMAND_PROMPT) != 0) {
+    exitanddie();                         /* doexitbits */
+    return;
+  }
+  if ((shutdownflags & SHUTDOWNBIT_EXIT_AND_RESTART) != 0) {
+    shutdown_restart();                   /* "instant restart with no prompt" */
+    return;
+  }
+  if (!soft_poweroff)
+    return;                               /* "Cannae powerdoon, so reloop" */
+  if ((shutdownflags & SHUTDOWNBIT_EXIT_AND_POWER_OFF) != 0) {
+    powerdown();                          /* "instant power off with no prompt" */
+    return;
+  }
+  /* The five seconds: OS_CallAfter in the original, a time this task
+   * polls for here, since a program has no ticker event of its own
+   * (c.switcher polls with nulls until it). */
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &powerdown_at);
+  powerdown_at += POWER_DOWN_DELAY;
+  powerdown_pending = true;
+}
+
+/* A recorded message of ours came back unanswered (messagereceived_rtn). */
+void shutdown_bounced(const int32_t *message)
+{
+  uint32_t action = (uint32_t)message[4], ref = (uint32_t)message[2];
+
+  if (action == Message_PreQuit && ref == prequitref && prequitref != 0) {
+    prequitref = 0;
+    done_prequit();                       /* "end of the PreQuit phase" */
+    return;
+  }
+  if (action != Message_Quit || ref != quitref || quitref == 0)
+    return;                               /* "ignore ALL BUT my own message" */
+  quitref = 0;
+  if (shutdownflag == FLG_SHUTDOWN)
+    doshutdown();
+  else
+    exitanddie();                         /* doexitbits */
+}
+
+/* Message_Quit for this task: its own broadcast is ignored ("ignore my
+ * own message"), anybody else's ends it. */
+void shutdown_quit_received(const int32_t *message)
+{
+  if ((uint32_t)message[2] == quitref && quitref != 0)
+    return;
+  exitanddie();
+}
+
+/* The window: a click on it, or Return in it, restarts. */
+int32_t shutdown_window_handle(void)
+{
+  return h_shutdown;
+}
+
+/* For c.switcher's poll: when the power is to go off, or -1. */
+long shutdown_powerdown_due(void)
+{
+  return powerdown_pending ? powerdown_at : -1L;
+}
+
+void shutdown_tick(void)
+{
+  long now = 0;
+
+  if (!powerdown_pending)
+    return;
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
+  if (now - powerdown_at >= 0) {
+    powerdown_pending = false;
+    powerdown();
+  }
+}

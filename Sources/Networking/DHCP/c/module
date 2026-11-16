@@ -1,0 +1,887 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* DHCP (cmhg.DHCPHdr): the DHCP client, ported from the 32-bit DHCP
+ * module (Networking.DHCP: c.dhcp's state machine, c.packets' message
+ * building and option search, c.interfaces' *DHCPInfo, c.module's SWIs).
+ *
+ * The states and their meaning are the original's and RFC 2131's: INIT
+ * sends a DHCPDISCOVER and goes to SELECTING; the first DHCPOFFER is
+ * taken and a DHCPREQUEST sent (REQUESTING); a DHCPACK binds the
+ * interface (BOUND): its address and netmask set (SIOCSIFADDR,
+ * SIOCSIFNETMASK), the default route to the first router (SIOCADDRT),
+ * the name servers put in Inet$Resolvers and the domain in
+ * Inet$LocalDomain for the Resolver.  At T1 the lease is renewed from
+ * the server (RENEWING), at T2 from anyone (REBINDING), and at its end
+ * the interface goes back to INIT.  Requests are sent again after 4, 8,
+ * 16, 32 and 64 seconds, as the original's backoff does.
+ *
+ * The original is started by *DHCPExecute in !Internet's boot files.
+ * There is no !Internet here yet, so every Ethernet interface found when
+ * this module starts, or that appears later (Service_DCIDriverStatus),
+ * is put under DHCP's control at once, as *DHCPExecute -e would.
+ *
+ * The link: an interface may be there before its link is (wl0 exists
+ * from boot and has a link once a network is joined; a cable may be
+ * plugged in later).  Once a second the driver's link status is read
+ * (DCI 4 Stats, st_link_status ST_STATUS_OK), and an interface not yet
+ * bound whose link has just come up starts again from INIT, so the
+ * DHCPDISCOVER goes at once rather than at the end of a backoff of up
+ * to 64 s.  That is what dhcpcd does on a carrier-up (dhcpcd.c
+ * dhcpcd_handlecarrier: dhcp_start); the original has no link handling
+ * because every interface it met had its link at boot.  A bound
+ * interface keeps its lease over a link that goes and comes back.
+ *
+ * Its broadcasts (DHCPDISCOVER, and DHCPREQUEST while selecting, requesting
+ * and rebinding) go through the Internet module's SIOCGWHOIAMD, as the
+ * original's sockets_transmit sends every message (c.sockets
+ * sockets_direct_transmit; Internet whoami.c if_sdhcpreq): the message
+ * named with its interface, sent out of that interface from ciaddr:68
+ * to 255.255.255.255:67.  A socket's sendto to the limited broadcast
+ * cannot say which interface, and the stack's rule (the first) sent ej0's
+ * discover out of wl0 when the wireless interface existed first
+ * (13/11/2026).  A renewal, unicast to the server, goes through the
+ * socket as before.
+ *
+ * It talks to the stack otherwise only through the Socket SWIs, from a callback:
+ * a ticker every tenth of a second adds the callback (the original's
+ * callafter and callback pair), so that nothing here runs in the
+ * kernel's timer thread but the adding.
+ *
+ * Not ported: DHCPINFORM (DHCP_Inform returns an error), the private
+ * address fallback (-p), Service_InternetStatus voting (c.voting), and
+ * the SIOCGWHOIAM ioctls the original used to send before the interface
+ * had an address (a broadcast from 0.0.0.0 goes out of the Internet
+ * module directly).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dci.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "DHCPHdr.h"
+
+#define Socket_Creat      0x41200
+#define Socket_Bind       0x41201
+#define Socket_Recvfrom   0x41206
+#define Socket_Sendto     0x41209
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define Socket_Ioctl      0x41212
+
+#define FIONBIO        0x8004667Eu
+#define SIOCSIFADDR    0x8020690Cu
+#define SIOCSIFNETMASK 0x80206916u
+#define SIOCADDRT      0x8040720Au
+#define SIOCDELRT      0x8040720Bu
+#define SIOCGWHOIAMD   0xC2446929u             /* Internet h.inet: IOCC(IOC_INOUT, 'i', 41, 580) */
+
+#define ST_STATUS_OK   (1u << 0)               /* DCI 4 st_link_status: the link is up */
+
+#define dhcperror_BASE 0x816C00
+
+enum { dhcpstate_INIT, dhcpstate_SELECTING, dhcpstate_REQUESTING, dhcpstate_BOUND,
+       dhcpstate_RENEWING, dhcpstate_REBINDING, dhcpstate_INITREBOOT, dhcpstate_REBOOTING,
+       dhcpstate_ABANDON };
+
+static const char *const state_names[] = {
+  "INIT", "SELECTING", "REQUESTING", "BOUND", "RENEWING", "REBINDING", "INITREBOOT",
+  "REBOOTING", "ABANDON"
+};
+
+#define DHCPDISCOVER 1
+#define DHCPOFFER    2
+#define DHCPREQUEST  3
+#define DHCPDECLINE  4
+#define DHCPACK      5
+#define DHCPNAK      6
+
+#define OPTION_SUBNET_MASK  1
+#define OPTION_ROUTER       3
+#define OPTION_DNS          6
+#define OPTION_HOSTNAME     12
+#define OPTION_DOMAIN       15
+#define OPTION_REQUESTED_IP 50
+#define OPTION_LEASE_TIME   51
+#define OPTION_MESSAGE_TYPE 53
+#define OPTION_SERVER_ID    54
+#define OPTION_PARAMS       55
+#define OPTION_MAX_SIZE     57
+#define OPTION_T1           58
+#define OPTION_T2           59
+#define OPTION_CLIENT_ID    61
+#define OPTION_END          255
+
+#define INFINITE 0xFFFFFFFFu
+
+/* The DHCP message, as RFC 2131 lays it out (the original's struct DHCP). */
+typedef struct {
+  uint8_t  op, htype, hlen, hops;
+  uint32_t xid;
+  uint16_t secs, flags;
+  uint32_t ciaddr, yiaddr, siaddr, giaddr;     /* network order */
+  uint8_t  chaddr[16];
+  char     sname[64];
+  char     file[128];
+  uint8_t  options[312];
+} __attribute__((packed)) dhcp_msg_t;
+
+typedef struct {
+  bool          used;
+  char          name[16];
+  uint8_t       mac[6];
+  unsigned      swibase, unit;                 /* the driver's DCI SWIs, for Stats */
+  bool          link_known, link_up;           /* the last link look */
+  unsigned long next_look;                     /* when to look at the link again */
+  int           state;
+  uint32_t      xid;
+  uint32_t      offered, server;              /* host order */
+  unsigned long next_send;                     /* centiseconds; 0 none */
+  unsigned      backoff;                       /* seconds */
+  unsigned long started, bound_at;
+  uint32_t      lease, t1, t2;                 /* seconds */
+  dhcp_msg_t    binding;                       /* the last ACK (GetState, GetOption) */
+  dhcp_msg_t    offer;
+} dhcp_if_t;
+
+#define IFACES 4
+static dhcp_if_t    ifaces[IFACES];
+static void        *private_word;
+static long         sock = -1;
+static volatile int callback_pending;
+static volatile int held;
+static bool         ticking;
+
+extern void dhcp_tick_entry(void);
+extern void dhcp_callback_entry(void);
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+static unsigned long now_cs(void)
+{
+  long t = 0;
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+/* A line for the serial log only, as the Wimp's wimp_log (Desktop.Wimp
+ * c.task) and VNCServer's vnc_log write theirs: through the debug port's
+ * routine, which OS_ReadSysInfo 11 gives to modules, so that it reaches
+ * the port and never the screen (08/11/2026: the lease's lines, written
+ * with OS_Write0 as an interface came up, were drawn over the desktop). */
+static void log_line(const char *text)
+{
+  static void (*put)(long c);
+
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = text; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+static void say(const char *line)
+{
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+}
+
+static char *ntoa(uint32_t a, char *b)
+{
+  snprintf(b, 16, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16 & 255),
+           (unsigned)(a >> 8 & 255), (unsigned)(a & 255));
+  return b;
+}
+
+static uint32_t be32(const uint8_t *p)
+{
+  return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static uint32_t swap32(uint32_t x)
+{
+  return x << 24 | (x & 0xFF00u) << 8 | (x >> 8 & 0xFF00u) | x >> 24;
+}
+
+/* dhcp_find_option: an option in a message, or NULL; the pointer is at
+ * its code byte. */
+static const uint8_t *find_option(const dhcp_msg_t *m, unsigned code)
+{
+  const uint8_t *o = m->options + 4;
+  const uint8_t *end = m->options + sizeof m->options;
+
+  if (be32(m->options) != 0x63825363u)
+    return NULL;
+  while (o < end && *o != OPTION_END) {
+    if (*o == 0) {
+      o++;
+      continue;
+    }
+    if (o + 1 >= end || o + 2 + o[1] > end)
+      return NULL;
+    if (*o == code)
+      return o;
+    o += 2 + o[1];
+  }
+  return NULL;
+}
+
+static uint32_t option_addr(const dhcp_msg_t *m, unsigned code)
+{
+  const uint8_t *o = find_option(m, code);
+  return o != NULL && o[1] >= 4 ? be32(o + 2) : 0;
+}
+
+/* --- sending ------------------------------------------------------------- */
+
+static void sendto_server(dhcp_if_t *di, const dhcp_msg_t *m, size_t len, uint32_t to)
+{
+  uint8_t sa[16];
+
+  if (to == 0xFFFFFFFFu) {
+    /* struct ifdhcpreq: struct ifreq (the name, the flags), then the whole
+     * BOOTP packet (548 bytes). */
+    static struct { char name[16]; uint8_t ifru[16]; dhcp_msg_t packet; } req;
+    (void)len;
+    memset(&req, 0, sizeof req);
+    strncpy(req.name, di->name, sizeof req.name - 1);
+    req.packet = *m;
+    (void)_swix(Socket_Ioctl, _INR(0, 2), sock, (long)SIOCGWHOIAMD, &req);
+    return;
+  }
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = 0;
+  sa[3] = 67;
+  sa[4] = (uint8_t)(to >> 24);
+  sa[5] = (uint8_t)(to >> 16);
+  sa[6] = (uint8_t)(to >> 8);
+  sa[7] = (uint8_t)to;
+  (void)di;
+  (void)_swix(Socket_Sendto, _INR(0, 5), sock, m, (long)len, 0L, sa, 16L);
+}
+
+/* packets.c: a message of this type, with the options the original
+ * puts in each. */
+static void send_message(dhcp_if_t *di, unsigned type)
+{
+  dhcp_msg_t m;
+  uint8_t   *o;
+  static const uint8_t params[] = { OPTION_SUBNET_MASK, OPTION_ROUTER, OPTION_DNS,
+                                    OPTION_HOSTNAME, OPTION_DOMAIN, 28, OPTION_LEASE_TIME,
+                                    OPTION_SERVER_ID, OPTION_T1, OPTION_T2 };
+  bool       renewing = di->state == dhcpstate_RENEWING || di->state == dhcpstate_REBINDING;
+
+  memset(&m, 0, sizeof m);
+  m.op = 1;
+  m.htype = 1;
+  m.hlen = 6;
+  m.xid = di->xid;
+  m.secs = (uint16_t)(((now_cs() - di->started) / 100) << 8 | ((now_cs() - di->started) / 100) >> 8);
+  m.flags = 0;
+  if (renewing)
+    m.ciaddr = swap32(di->offered);
+  memcpy(m.chaddr, di->mac, 6);
+  o = m.options;
+  *o++ = 0x63; *o++ = 0x82; *o++ = 0x53; *o++ = 0x63;
+  *o++ = OPTION_MESSAGE_TYPE; *o++ = 1; *o++ = (uint8_t)type;
+  *o++ = OPTION_CLIENT_ID; *o++ = 7; *o++ = 1;
+  memcpy(o, di->mac, 6);
+  o += 6;
+  *o++ = OPTION_MAX_SIZE; *o++ = 2; *o++ = 0x02; *o++ = 0x40;     /* 576 */
+  if (type == DHCPREQUEST && !renewing) {
+    *o++ = OPTION_REQUESTED_IP; *o++ = 4;
+    *o++ = (uint8_t)(di->offered >> 24); *o++ = (uint8_t)(di->offered >> 16);
+    *o++ = (uint8_t)(di->offered >> 8); *o++ = (uint8_t)di->offered;
+    *o++ = OPTION_SERVER_ID; *o++ = 4;
+    *o++ = (uint8_t)(di->server >> 24); *o++ = (uint8_t)(di->server >> 16);
+    *o++ = (uint8_t)(di->server >> 8); *o++ = (uint8_t)di->server;
+  }
+  *o++ = OPTION_PARAMS; *o++ = sizeof params;
+  memcpy(o, params, sizeof params);
+  o += sizeof params;
+  *o++ = OPTION_END;
+  sendto_server(di, &m, sizeof m - sizeof m.options + (size_t)(o - m.options) < 300
+                            ? 300 : sizeof m - sizeof m.options + (size_t)(o - m.options),
+                di->state == dhcpstate_RENEWING ? di->server : 0xFFFFFFFFu);
+}
+
+static void set_state(dhcp_if_t *di, int state)
+{
+  di->state = state;
+  di->backoff = 4;
+  di->next_send = now_cs();
+}
+
+/* --- binding the interface ------------------------------------------------- */
+
+typedef struct { char name[16]; uint8_t addr[16]; } ifreq_t;
+
+static void ifreq_addr(ifreq_t *r, const char *name, uint32_t a)
+{
+  memset(r, 0, sizeof *r);
+  strncpy(r->name, name, sizeof r->name - 1);
+  r->addr[0] = 16;
+  r->addr[1] = 2;
+  r->addr[4] = (uint8_t)(a >> 24);
+  r->addr[5] = (uint8_t)(a >> 16);
+  r->addr[6] = (uint8_t)(a >> 8);
+  r->addr[7] = (uint8_t)a;
+}
+
+static void setvar(const char *name, const char *value)
+{
+  (void)_swix(OS_SetVarVal, _INR(0, 4), name, value, (long)strlen(value), 0L, 4L);
+}
+
+/* dhcp_bind: the address, the netmask, the route, the name servers. */
+static void bind_interface(dhcp_if_t *di, const dhcp_msg_t *ack)
+{
+  ifreq_t        req;
+  uint32_t       mask = option_addr(ack, OPTION_SUBNET_MASK);
+  uint32_t       router = option_addr(ack, OPTION_ROUTER);
+  const uint8_t *dns = find_option(ack, OPTION_DNS), *dom = find_option(ack, OPTION_DOMAIN);
+  const uint8_t *lt = find_option(ack, OPTION_LEASE_TIME);
+  char           line[200], a[16], b[16], servers[80] = "";
+
+  di->offered = swap32(ack->yiaddr);
+  di->binding = *ack;
+  di->lease = lt != NULL && lt[1] >= 4 ? be32(lt + 2) : INFINITE;
+  {
+    const uint8_t *o1 = find_option(ack, OPTION_T1), *o2 = find_option(ack, OPTION_T2);
+    di->t1 = o1 != NULL && o1[1] >= 4 ? be32(o1 + 2) : (di->lease == INFINITE ? INFINITE : di->lease / 2);
+    di->t2 = o2 != NULL && o2[1] >= 4 ? be32(o2 + 2) : (di->lease == INFINITE ? INFINITE : di->lease / 8 * 7);
+  }
+  di->bound_at = now_cs();
+  if (di->state != dhcpstate_RENEWING && di->state != dhcpstate_REBINDING) {
+    ifreq_addr(&req, di->name, di->offered);
+    (void)_swix(Socket_Ioctl, _INR(0, 2), sock, (long)SIOCSIFADDR, &req);
+    if (mask != 0) {
+      ifreq_addr(&req, di->name, mask);
+      (void)_swix(Socket_Ioctl, _INR(0, 2), sock, (long)SIOCSIFNETMASK, &req);
+    }
+    if (router != 0) {
+      /* struct ortentry, LP64: rt_hash, rt_dst, rt_gateway, flags */
+      uint8_t rt[64];
+      memset(rt, 0, sizeof rt);
+      rt[8] = 16; rt[9] = 2;
+      rt[24] = 16; rt[25] = 2;
+      rt[28] = (uint8_t)(router >> 24); rt[29] = (uint8_t)(router >> 16);
+      rt[30] = (uint8_t)(router >> 8); rt[31] = (uint8_t)router;
+      rt[40] = 0x3;                     /* RTF_UP | RTF_GATEWAY */
+      (void)_swix(Socket_Ioctl, _INR(0, 2), sock, (long)SIOCDELRT, rt);
+      (void)_swix(Socket_Ioctl, _INR(0, 2), sock, (long)SIOCADDRT, rt);
+    }
+    if (dns != NULL) {
+      size_t at = 0;
+      for (unsigned i = 0; i + 4 <= dns[1] && at + 17 < sizeof servers; i += 4)
+        at += (size_t)snprintf(servers + at, sizeof servers - at, "%s%s", at != 0 ? " " : "",
+                               ntoa(be32(dns + 2 + i), a));
+      setvar("Inet$Resolvers", servers);
+    }
+    if (dom != NULL && dom[1] != 0) {
+      char d[64];
+      size_t n = dom[1] < sizeof d - 1 ? dom[1] : sizeof d - 1;
+      memcpy(d, dom + 2, n);
+      d[n] = 0;
+      setvar("Inet$LocalDomain", d);
+    }
+    snprintf(line, sizeof line, "DHCP: %s: bound to %s, netmask %s, for %u seconds",
+             di->name, ntoa(di->offered, a), ntoa(mask, b), (unsigned)di->lease);
+    log_line(line);
+    snprintf(line, sizeof line, "DHCP: %s: router %s, name servers %s", di->name,
+             router != 0 ? ntoa(router, a) : "none", servers[0] ? servers : "none");
+    log_line(line);
+  } else {
+    snprintf(line, sizeof line, "DHCP: %s: lease on %s renewed for %u seconds", di->name,
+             ntoa(di->offered, a), (unsigned)di->lease);
+    log_line(line);
+  }
+  di->state = dhcpstate_BOUND;
+  di->next_send = 0;
+}
+
+/* --- receiving ---------------------------------------------------------------- */
+
+static void receive(void)
+{
+  dhcp_msg_t m;
+  long       got = 0;
+  char       line[120], a[16], b[16];
+
+  for (;;) {
+    memset(&m, 0, sizeof m);
+    if (_swix(Socket_Recvfrom, _INR(0, 5) | _OUT(0), sock, &m, (long)sizeof m, 0L, NULL, NULL,
+              &got) != NULL || got <= 0)
+      return;
+    if (got < 240 || m.op != 2)
+      continue;
+    for (unsigned i = 0; i < IFACES; i++) {
+      dhcp_if_t     *di = &ifaces[i];
+      const uint8_t *t;
+      if (!di->used || m.xid != di->xid || memcmp(m.chaddr, di->mac, 6) != 0)
+        continue;
+      t = find_option(&m, OPTION_MESSAGE_TYPE);
+      if (t == NULL)
+        continue;
+      if (t[2] == DHCPOFFER && di->state == dhcpstate_SELECTING) {
+        di->offered = swap32(m.yiaddr);
+        di->server = option_addr(&m, OPTION_SERVER_ID);
+        di->offer = m;
+        snprintf(line, sizeof line, "DHCP: %s: offered %s by %s", di->name,
+                 ntoa(di->offered, a), ntoa(di->server, b));
+        log_line(line);
+        set_state(di, dhcpstate_REQUESTING);
+      } else if (t[2] == DHCPACK && (di->state == dhcpstate_REQUESTING ||
+                                     di->state == dhcpstate_RENEWING ||
+                                     di->state == dhcpstate_REBINDING)) {
+        if (option_addr(&m, OPTION_SERVER_ID) != 0)
+          di->server = option_addr(&m, OPTION_SERVER_ID);
+        bind_interface(di, &m);
+      } else if (t[2] == DHCPNAK && di->state != dhcpstate_BOUND) {
+        snprintf(line, sizeof line, "DHCP: %s: refused by %s, starting again", di->name,
+                 ntoa(option_addr(&m, OPTION_SERVER_ID), a));
+        log_line(line);
+        di->xid = (uint32_t)now_cs() * 2654435761u;
+        set_state(di, dhcpstate_INIT);
+      }
+    }
+  }
+}
+
+/* The driver's link, once a second: up or down from its Stats. */
+static void look_at_link(dhcp_if_t *di, unsigned long now)
+{
+  dci_stats_t st;
+  bool        up;
+  char        line[80];
+
+  if (di->swibase == 0 || now < di->next_look)
+    return;
+  di->next_look = now + 100;
+  memset(&st, 0, sizeof st);
+  if (_swix(di->swibase + DCI4Stats, _INR(0, 2), 1L, (long)di->unit, &st) != NULL)
+    return;
+  up = (st.st_link_status & ST_STATUS_OK) != 0;
+  if (di->link_known && up && !di->link_up && di->state != dhcpstate_BOUND &&
+      di->state != dhcpstate_RENEWING && di->state != dhcpstate_REBINDING) {
+    snprintf(line, sizeof line, "DHCP: %s: the link came up; asking now", di->name);
+    log_line(line);
+    di->xid = (uint32_t)now * 2654435761u;
+    set_state(di, dhcpstate_INIT);
+  }
+  di->link_known = true;
+  di->link_up = up;
+}
+
+/* The timers: what to send, and when the lease runs out. */
+static void timers(void)
+{
+  unsigned long now = now_cs();
+
+  for (unsigned i = 0; i < IFACES; i++) {
+    dhcp_if_t *di = &ifaces[i];
+    if (!di->used)
+      continue;
+    look_at_link(di, now);
+    if (di->state == dhcpstate_BOUND || di->state == dhcpstate_RENEWING ||
+        di->state == dhcpstate_REBINDING) {
+      unsigned long secs = (now - di->bound_at) / 100;
+      if (di->lease != INFINITE && secs >= di->lease) {
+        log_line("DHCP: the lease has run out; starting again");
+        set_state(di, dhcpstate_INIT);
+      } else if (di->t2 != INFINITE && secs >= di->t2 && di->state != dhcpstate_REBINDING)
+        set_state(di, dhcpstate_REBINDING);
+      else if (di->t1 != INFINITE && secs >= di->t1 && di->state == dhcpstate_BOUND)
+        set_state(di, dhcpstate_RENEWING);
+    }
+    if (di->state == dhcpstate_INIT) {
+      di->started = now;
+      di->state = dhcpstate_SELECTING;
+      di->backoff = 4;
+      di->next_send = now;
+    }
+    if (di->next_send != 0 && now >= di->next_send) {
+      unsigned type = di->state == dhcpstate_SELECTING ? DHCPDISCOVER : DHCPREQUEST;
+      /* No link: nothing is sent (dhcpcd waits for the carrier); the
+       * link coming up starts the interface again (look_at_link). */
+      if (di->link_known && !di->link_up && di->state != dhcpstate_RENEWING) {
+        di->next_send = now + 100;
+        continue;
+      }
+      if (di->state == dhcpstate_REQUESTING && di->backoff > 32) {
+        set_state(di, dhcpstate_INIT);      /* no answer: start again */
+        continue;
+      }
+      send_message(di, type);
+      di->next_send = now + di->backoff * 100u;
+      if (di->backoff < 64)
+        di->backoff *= 2;
+    }
+  }
+}
+
+static void open_socket(void)
+{
+  uint8_t sa[16];
+  int     one = 1;
+
+  if (sock >= 0)
+    return;
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 2L, 0L, &sock) != NULL) {
+    sock = -1;
+    return;
+  }
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[3] = 68;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), sock, 0xFFFFL, 0x20L /* SO_BROADCAST */, &one, 4L);
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), sock, 0xFFFFL, 0x04L /* SO_REUSEADDR */, &one, 4L);
+  (void)_swix(Socket_Ioctl, _INR(0, 2), sock, (long)FIONBIO, &one);
+  if (_swix(Socket_Bind, _INR(0, 2), sock, sa, 16L) != NULL) {
+    (void)_swix(Socket_Close, _IN(0), sock);
+    sock = -1;
+  }
+}
+
+/* The callback: everything happens here. */
+_kernel_oserror *dhcp_callback(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *dhcp_callback(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  __atomic_store_n(&callback_pending, 0, __ATOMIC_RELEASE);
+  lock();
+  open_socket();
+  if (sock >= 0) {
+    receive();
+    timers();
+  }
+  unlock();
+  return NULL;
+}
+
+_kernel_oserror *dhcp_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *dhcp_tick(_kernel_swi_regs *r, void *pw)
+{
+  bool any = false;
+
+  (void)r;
+  for (unsigned i = 0; i < IFACES; i++)
+    any |= ifaces[i].used;
+  if (any && __atomic_exchange_n(&callback_pending, 1, __ATOMIC_ACQ_REL) == 0)
+    if (_swix(OS_AddCallBack, _INR(0, 1), dhcp_callback_entry, pw) != NULL)
+      callback_pending = 0;
+  return NULL;
+}
+
+/* --- interfaces ------------------------------------------------------------- */
+
+static dhcp_if_t *find(const char *name)
+{
+  for (unsigned i = 0; i < IFACES; i++)
+    if (ifaces[i].used && strcmp(ifaces[i].name, name) == 0)
+      return &ifaces[i];
+  return NULL;
+}
+
+/* Put an interface under DHCP's control (dhcp_swi_execute). */
+static dhcp_if_t *control(const char *name, const uint8_t mac[6], unsigned swibase,
+                          unsigned unit)
+{
+  dhcp_if_t *di = find(name);
+  char       line[80];
+
+  if (di != NULL)
+    return di;
+  for (unsigned i = 0; i < IFACES && di == NULL; i++)
+    if (!ifaces[i].used)
+      di = &ifaces[i];
+  if (di == NULL)
+    return NULL;
+  memset(di, 0, sizeof *di);
+  strncpy(di->name, name, sizeof di->name - 1);
+  memcpy(di->mac, mac, 6);
+  di->swibase = swibase;
+  di->unit = unit;
+  di->xid = ((uint32_t)now_cs() * 2654435761u) ^ ((uint32_t)mac[4] << 8 | mac[5]);
+  di->state = dhcpstate_INIT;
+  di->used = true;
+  snprintf(line, sizeof line, "DHCP: %s is under DHCP's control", di->name);
+  log_line(line);
+  return di;
+}
+
+/* An interface by name, from the drivers (Service_EnumerateNetworkDrivers),
+ * for its hardware address and its driver's SWIs. */
+static bool driver_mac(const char *name, uint8_t mac[6], unsigned *swibase, unsigned *unit)
+{
+  chaindib_t *chain = NULL;
+  bool        found = false;
+
+  if (_swix(OS_ServiceCall, _INR(0, 1) | _OUT(0), 0L, (long)Service_EnumerateNetworkDrivers,
+            &chain) != NULL)
+    return false;
+  while (chain != NULL) {
+    chaindib_t *next = chain->chd_next;
+    char        n[16];
+    snprintf(n, sizeof n, "%s%u", (const char *)chain->chd_dib->dib_name,
+             chain->chd_dib->dib_unit);
+    if (!found && (name == NULL ? true : strcmp(n, name) == 0)) {
+      memcpy(mac, chain->chd_dib->dib_address, 6);
+      if (swibase != NULL)
+        *swibase = chain->chd_dib->dib_swibase;
+      if (unit != NULL)
+        *unit = chain->chd_dib->dib_unit;
+      if (name == NULL) {
+        lock();
+        (void)control(n, mac, chain->chd_dib->dib_swibase, chain->chd_dib->dib_unit);
+        unlock();
+      } else
+        found = true;
+    }
+    (void)_swix(OS_Module, _INR(0, 2), 7L, 0L, chain);
+    chain = next;
+  }
+  return found;
+}
+
+_kernel_oserror *dhcp_initialise(const char *cmd_tail, int podule_base, void *pw)
+{
+  uint8_t mac[6];
+
+  (void)cmd_tail;
+  (void)podule_base;
+  private_word = pw;
+  (void)driver_mac(NULL, mac, NULL, NULL);  /* every interface there now */
+  if (_swix(OS_CallEvery, _INR(0, 2), 9L, dhcp_tick_entry, pw) == NULL)
+    ticking = true;
+  return NULL;
+}
+
+_kernel_oserror *dhcp_finalise(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), dhcp_tick_entry, pw);
+  (void)_swix(OS_RemoveCallBack, _INR(0, 1), dhcp_callback_entry, pw);
+  if (sock >= 0)
+    (void)_swix(Socket_Close, _IN(0), sock);
+  sock = -1;
+  return NULL;
+}
+
+void dhcp_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number == Service_DCIDriverStatus && r->r[2] == DCIDRIVER_STARTING) {
+    const dib_t *dib = (const dib_t *)r->r[0];
+    char         n[16];
+    snprintf(n, sizeof n, "%s%u", (const char *)dib->dib_name, dib->dib_unit);
+    lock();
+    (void)control(n, dib->dib_address, dib->dib_swibase, dib->dib_unit);
+    unlock();
+  }
+}
+
+/* --- the SWIs ------------------------------------------------------------------ */
+
+static _kernel_oserror *error(unsigned n)
+{
+  static _kernel_oserror e[4] = {
+    { dhcperror_BASE + 0, "No such interface under DHCP control" },
+    { dhcperror_BASE + 1, "Illegal option (must be 1..254)" },
+    { dhcperror_BASE + 2, "Option not present" },
+    { dhcperror_BASE + 3, "Option not added" }
+  };
+  return &e[n];
+}
+
+static _kernel_oserror *execute(long flags, const char *name)
+{
+  uint8_t    mac[6];
+  unsigned   swibase = 0, unit = 0;
+  dhcp_if_t *di;
+
+  if (!driver_mac(name, mac, &swibase, &unit))
+    return error(0);
+  lock();
+  di = control(name, mac, swibase, unit);
+  if (di != NULL && (flags & 1) != 0 && di->state != dhcpstate_BOUND)
+    set_state(di, dhcpstate_INIT);
+  unlock();
+  if (di == NULL)
+    return error(0);
+  if ((flags & 4) != 0) {                   /* -b: until it is bound */
+    unsigned long until = now_cs() + 3000;
+    while (di->state != dhcpstate_BOUND && now_cs() < until) {
+      unsigned long f = 0;
+      (void)_swix(OS_ReadEscapeState, _OUT(_FLAGS), &f);
+      if ((f & _C) != 0) {
+        static _kernel_oserror esc = { 17, "Escape" };
+        (void)_swix(OS_Byte, _IN(0), 126L);
+        return &esc;
+      }
+      dhcp_callback(NULL, private_word);
+    }
+  }
+  return NULL;
+}
+
+_kernel_oserror *dhcp_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  dhcp_if_t *di;
+
+  (void)pw;
+  switch (swi_offset) {
+  case 0:                                   /* Version */
+    r->r[0] = Module_VersionNumber;
+    return NULL;
+  case 1:                                   /* Execute */
+    return execute(r->r[0], (const char *)r->r[1]);
+  case 2:                                   /* GetState */
+  case 3: {                                 /* GetOption */
+    const uint8_t *o = NULL;
+    size_t         n;
+    if ((di = find((const char *)r->r[1])) == NULL)
+      return error(0);
+    if (swi_offset == 3) {
+      if (r->r[2] <= 0 || r->r[2] >= 255)
+        return error(1);
+      if ((o = find_option(&di->binding, (unsigned)r->r[2])) == NULL)
+        return error(2);
+    }
+    n = swi_offset == 2 ? sizeof di->binding : o[1];
+    if (r->r[3] != 0 && r->r[4] > 0)
+      memcpy((void *)r->r[3], swi_offset == 2 ? (const void *)&di->binding : o + 2,
+             (size_t)r->r[4] < n ? (size_t)r->r[4] : n);
+    r->r[4] -= (long)n;
+    r->r[2] = di->state;
+    return NULL;
+  }
+  case 4:                                   /* SetOption */
+    return error(3);
+  case 5:                                   /* Inform */
+  default:
+    return error(0);
+  }
+}
+
+/* --- the commands ------------------------------------------------------------ */
+
+static void info(const dhcp_if_t *di)
+{
+  char line[120], a[16];
+
+  say("");
+  snprintf(line, sizeof line, "Interface     : %s", di->name);
+  say(line);
+  snprintf(line, sizeof line, "State         : %s", state_names[di->state]);
+  say(line);
+  if (di->state == dhcpstate_BOUND || di->state == dhcpstate_RENEWING ||
+      di->state == dhcpstate_REBINDING) {
+    unsigned long secs = (now_cs() - di->bound_at) / 100;
+    snprintf(line, sizeof line, "IP address    : %s", ntoa(di->offered, a));
+    say(line);
+    snprintf(line, sizeof line, "DHCP server   : %s", ntoa(di->server, a));
+    say(line);
+    if (di->lease == INFINITE)
+      say("Lease expires @ Never (infinite lease)");
+    else {
+      snprintf(line, sizeof line, "Renew lease   @ in %lu seconds",
+               di->t1 > secs ? di->t1 - secs : 0);
+      say(line);
+      snprintf(line, sizeof line, "Rebind lease  @ in %lu seconds",
+               di->t2 > secs ? di->t2 - secs : 0);
+      say(line);
+      snprintf(line, sizeof line, "Lease expires @ in %lu seconds",
+               di->lease > secs ? di->lease - secs : 0);
+      say(line);
+    }
+  }
+}
+
+_kernel_oserror *dhcp_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char  words[6][32];
+  int   n = 0;
+  long  flags = 1;
+  const char *name = NULL;
+
+  (void)pw;
+  (void)argc;
+  while (*arg_string >= ' ' && n < 6) {
+    int len = 0;
+    while (*arg_string == ' ')
+      arg_string++;
+    if (*arg_string < ' ')
+      break;
+    while (*arg_string > ' ' && len < 31)
+      words[n][len++] = *arg_string++;
+    words[n++][len] = 0;
+    while (*arg_string > ' ')
+      arg_string++;
+  }
+  if (cmd_no == CMD_DHCPInfo) {
+    bool any = false;
+    for (unsigned i = 0; i < IFACES; i++)
+      if (ifaces[i].used && (n == 0 || strcmp(words[0], ifaces[i].name) == 0)) {
+        info(&ifaces[i]);
+        any = true;
+      }
+    if (!any && n != 0)
+      return error(0);
+    return NULL;
+  }
+  for (int i = 0; i < n; i++) {
+    if (strcmp(words[i], "-b") == 0)
+      flags |= 4;
+    else if (strcmp(words[i], "-w") == 0)
+      flags |= 2;
+    else if (strcmp(words[i], "-p") == 0)
+      flags |= 8;
+    else if (strcmp(words[i], "-e") != 0)
+      name = words[i];
+  }
+  if (name == NULL)
+    return error(0);
+  return execute(flags, name);
+}

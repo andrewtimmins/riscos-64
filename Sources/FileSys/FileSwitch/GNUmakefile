@@ -25,8 +25,9 @@ BIN      := $(TOOLS)/work/bin
 CLIB     := ../../Lib/CLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module commands vfscall fserror memory fsdirs fspath filetype fsobject \
-            openfile fscat convert osfile osfind osargs osbytes osgbpb fscontrol variables run
+SOURCES  := module commands vfscall fserror memory fsdirs fspath filetype fsobject fsutils \
+            openfile fscat convert osfile osfind osargs osbytes osgbpb fscontrol variables run \
+            bootopt upcall
 OBJECTS  := $(OBJ)/FileSwitchHdr.o $(OBJ)/resources.s.o $(OBJ)/vectors.s.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 

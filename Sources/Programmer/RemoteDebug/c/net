@@ -1,0 +1,1392 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* net: RemoteDebug over TCP, so that a board with an Ethernet port is
+ * worked from the host without the serial line (Andy, 28/10/2026:
+ * "modify RemoteDebug to allow network connections").  RiscOS-64's own.
+ *
+ *   *RemoteDebug Listen [<port>]        listen (5400 if no port is given)
+ *   *RemoteDebug Allow <addr>[/<bits>]  let connections in from there
+ *   *RemoteDebug Allow None             let none in again
+ *   *RemoteDebug Off                    stop listening, drop the connections
+ *   *RemoteDebug                        say what it is doing
+ *
+ * Off until asked, and with nothing allowed until asked: a connection
+ * from an address not in the list is closed as soon as it is accepted.
+ * Up to CONNS connections at once, so that a second can *Kill what a
+ * first is waiting for; one more is told it is busy and closed.
+ *
+ * The protocol is lines ending in LF (a CR before it is dropped), each
+ * answered before the next is read on that connection
+ * (Sources.Programmer.RemoteDebug ReadMe has it in full):
+ *
+ *   CMD <command line>      DATA <n>, n bytes it printed, then OK or ERR
+ *   PUT <path> <type> <n>   then n bytes; OK <crc> or ERR
+ *   GET <path>              DATA <n>, the bytes, then OK <crc> or ERR
+ *   STAT <path>             OK <object type> <length> <file type> or ERR
+ *   SHOT                    the screen as *ScreenShot makes it, as GET
+ *   MOUSE, MOUSETO, CLICK, KEY   the * commands of those names, as CMD
+ *   QUIT                    OK, then the connection is closed
+ *
+ * where ERR is "ERR &<number> <message>" and a CRC is CRC-32 (zlib's) in
+ * eight hex digits.
+ *
+ * The sockets (non-blocking, Socket_Ioctl FIONBIO) are served by a
+ * worker of the module's own (OS_Worker, Kernel h.worker), as VNCServer's
+ * are.  A ticker (OS_CallEvery, every centisecond while listening) is held
+ * to 5.30's rule for one (Kernel s.TickEvents, ProcessTickEventChain:
+ * called from the timer interrupt), which is that it must not wait, so it
+ * only notices work (a connection waiting, a socket readable, an answer
+ * to send, a command ended or out of time; has_work) and wakes the
+ * worker; Service_ProcessEnded wakes it too.  Everything else, filing
+ * calls, OS_Process, the heap and the waits in Socket_Select, is the
+ * worker's (05/11/2026: the ticker that did it all waited for a kernel
+ * mutex at 133 s and 274 s, and the board hung at 20:49; before that a
+ * CMD ran in OS_CLI on the timer thread):
+ *
+ *   - CMD, SHOT, MOUSE, MOUSETO, CLICK and KEY each run in a task of
+ *     their own (OS_Process 1, in the background, detached and in a group
+ *     of their own, as *Spawn starts a command; Doc.Interface.Programs),
+ *     as "<command> { > RAM::RamDisc0.$.RDOut<n> }", so the task's own
+ *     redirection captures what it prints, as *Spool would.  The kernel's
+ *     Service_ProcessEnded (R2 the task, R3 its error) says it has ended,
+ *     and the next tick sends what it printed back.  A command still
+ *     running after CMD_LIMIT_CS is ended (*Kill -Force), and so is one
+ *     whose connection goes.
+ *   - What is said on the console (a connection taken, a PUT done) goes
+ *     out from a transient callback, which the kernel runs on its
+ *     callback thread, where it may wait (Kernel c.callback).
+ *   - GET, PUT and STAT are the worker's: filing system calls wait.
+ *
+ * While a file goes either way the worker keeps at it for up to BURST
+ * centiseconds, waiting in Socket_Select (which runs the stack while it
+ * waits, c.socket sowait) for the next segment or room for one, so the
+ * transfer is not held to one socket buffer a tick.
+ *
+ * The module's own spin lock (held) guards the listener and the
+ * connections against *RemoteDebug, which now runs in a command's task;
+ * the worker holds it while it serves, and the ticker only ever tries it
+ * (a tick that finds it held does nothing), so the timer thread never
+ * spins on a thread that may not be running.
+ * Service_ProcessEnded takes no lock: it finds its connection by the task
+ * id each one publishes (conn_t task), and leaves the news in a ring as
+ * well, for a task that ends before its starter has published the id. */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "services.h"
+#include "zmodem.h"
+
+#define Socket_Creat      0x41200
+#define Socket_Bind       0x41201
+#define Socket_Listen     0x41202
+#define Socket_Accept     0x41203
+#define Socket_Recv       0x41205
+#define Socket_Send       0x41208
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define Socket_Select     0x41211
+#define Socket_Ioctl      0x41212
+
+#define AF_INET       2L
+#define SOCK_STREAM   1L
+#define SOL_SOCKET    0xFFFFL
+#define SO_REUSEADDR  0x0004L
+#define FIONBIO       0x8004667EL      /* IOCC(IOC_IN, 'f', 126, 4), Internet h.inet */
+#define INET_ERRORS   0x20E00          /* the Internet module's errors: this plus errno */
+#define EWOULDBLOCK   35
+
+#define PROCESS_START      1L          /* OS_Process reasons (Doc.Interface.Programs) */
+#define PROCESS_KILL       3L
+#define PROCESS_IDENTIFY   5L
+#define PROCESS_BACKGROUND 2L
+#define PROCESS_ATTR_GROUP    1u       /* a group of its own when +4 is 0 */
+#define PROCESS_ATTR_DETACHED 16u      /* nobody waits for it (Kernel h.process) */
+
+#define DEFAULT_PORT  5400u
+#define CONNS         4u               /* connections at once */
+#define ALLOWS        8u
+#define LINE_MOST     1024u
+#define CHUNK         16384u           /* the Internet module's socket buffer (SB_BYTES) */
+#define BURST         2u               /* centiseconds a tick keeps at a transfer */
+#define PUT_BUFFER    (256u * 1024u)   /* a PUT is written in pieces this big: a
+                                          card took 16 KB writes at a quarter of
+                                          *Copy's rate */
+#define GET_BUFFER    PUT_BUFFER       /* and a GET read in pieces as big (06/11/2026:
+                                          read 16 KB at a time, the card's
+                                          kernel came at 2 MB/s, a RAM disc
+                                          file at 6.5 MB/s, and *Copy from the
+                                          card ran at 7 MB/s) */
+/* A command's time: under Tools.pi.rd's own wait for an answer (TIMEOUT,
+ * 120 s), so that the host hears why rather than timing out. */
+#define CMD_LIMIT_CS  10000ul
+#define ENDED_RING    16u              /* the last tasks to end, for a start that loses the race */
+#define NOTES         8u               /* lines waiting to be said */
+#define NOTE_MOST     160u
+
+#define CAPTURE       "RAM::RamDisc0.$.RDOut"
+#define SHOTFILE      "RAM::RamDisc0.$.RDShot"
+
+extern void rd_tick_entry(void);
+extern void rd_work_entry(void);
+extern void rd_callback_entry(void);
+
+static _kernel_oserror syntax  = { 0x4B0, "Syntax: *RemoteDebug [Listen [<port>] | Allow <address>[/<bits>] | Allow None | Off]" };
+static _kernel_oserror bad_addr = { 0x4B0, "*RemoteDebug Allow takes an address as a.b.c.d, with /bits if a network" };
+static _kernel_oserror full    = { 0x4B3, "*RemoteDebug Allow has no room for another address" };
+static _kernel_oserror no_tick = { 0x4B3, "RemoteDebug could not start its ticker" };
+static _kernel_oserror no_worker = { 0x4B3, "RemoteDebug could not start its worker thread" };
+static _kernel_oserror short_file = { 0x4B2, "The file ended before its length" };
+static _kernel_oserror not_found  = { 0xD6, "Not found" };
+static _kernel_oserror bad_put    = { 0x4B0, "PUT <path> <type> <length>" };
+static _kernel_oserror too_long   = { 0x4B0, "The line is too long" };
+static _kernel_oserror unknown    = { 0x4B0, "Unknown request: CMD, PUT, GET, STAT, SHOT, MOUSE, MOUSETO, CLICK, KEY or QUIT" };
+
+typedef struct {
+  uint32_t addr, mask;                  /* a.b.c.d as (a << 24) | ... */
+} allow_t;
+
+typedef enum { FREE, OPEN, ORPHAN } conn_use_t;   /* ORPHAN: gone, its command still running */
+
+/* One connection's state.  task, ended and end are the only fields the
+ * service handler touches. */
+typedef struct {
+  conn_use_t       use;
+  unsigned         index;
+  long             sock;
+  uint32_t         peer;
+  enum { IN_LINE, IN_PUT, IN_TASK } state;
+  char             line[LINE_MOST];
+  size_t           line_len;
+  bool             line_long;
+  uint8_t          inbuf[CHUNK];
+  size_t           in_at, in_len;
+  bool             closing;           /* QUIT: close once the answer is out */
+
+  long             put_handle;
+  uint64_t         put_left, put_total;
+  uint32_t         put_crc;
+  unsigned         put_type;
+  char             put_path[256], put_error[300];
+  unsigned long    put_start;
+  uint8_t         *put_buf;           /* PUT_BUFFER bytes gathered before each write */
+  size_t           put_buf_len;
+
+  uint8_t          out[CHUNK + 512];
+  size_t           out_at, out_len;
+  uint8_t         *get_buf;           /* GET_BUFFER bytes read ahead of out, or NULL */
+  size_t           get_at, get_len;
+  long             src_handle;
+  uint64_t         src_left;
+  uint32_t         src_crc;
+  bool             src_crc_trailer;   /* GET and SHOT end with their CRC, CMD with its result */
+  char             trailer[300];
+  char             src_delete[48];    /* a file of RemoteDebug's own, deleted once sent */
+
+  /* The command running for it, in a task of its own. */
+  volatile unsigned task;             /* its id, published for the service handler; 0 none */
+  volatile unsigned ended;            /* set to the id by the service handler as it ends */
+  _kernel_oserror  end;               /* and the error it ended with, if end_failed */
+  volatile bool    end_failed;
+  bool             shot;              /* a SHOT: send the screenshot, not the output */
+  bool             timed_out;         /* ended for running too long */
+  unsigned long    task_start;
+  char             capture[48], shotfile[48];
+} conn_t;
+
+static void         *private_word;
+static volatile int  held;              /* the module's spin lock */
+static volatile int  in_tick;           /* the ticker is running */
+static bool          ticking;
+static unsigned long worker;            /* its handle, while started; 0 none */
+static long          listener = -1;
+static unsigned      port = DEFAULT_PORT;
+static allow_t       allow[ALLOWS];
+static unsigned      allows;
+static unsigned long connections, refusals;
+static conn_t        conns[CONNS];
+
+/* The last tasks to end (Service_ProcessEnded), for a command whose task
+ * ends before its starter has published the id (start_task). */
+typedef struct {
+  volatile unsigned id;
+  bool              failed;
+  _kernel_oserror   error;
+} ended_t;
+static ended_t       ended_ring[ENDED_RING];
+static volatile unsigned ended_next;
+
+/* Lines to say on the console, from the ticker to the callback: one
+ * writer (the ticker) and one reader at a time (note_pending). */
+static char          notes[NOTES][NOTE_MOST];
+static volatile unsigned notes_head, notes_tail;
+static volatile int  note_pending;
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+static unsigned long now_cs(void)
+{
+  long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+static bool would_block(const _kernel_oserror *e)
+{
+  return e != NULL && (e->errnum & ~0xFF) == INET_ERRORS && (e->errnum & 0x7F) == EWOULDBLOCK;
+}
+
+static char *dotted(uint32_t a, char *buf)
+{
+  sprintf(buf, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16) & 0xFFu,
+          (unsigned)(a >> 8) & 0xFFu, (unsigned)a & 0xFFu);
+  return buf;
+}
+
+static bool allowed(uint32_t a)
+{
+  for (unsigned i = 0; i < allows; i++)
+    if ((a & allow[i].mask) == allow[i].addr)
+      return true;
+  return false;
+}
+
+/* A command's task ended, and every task in its group with it, as
+ * *Kill -Force would end each (OS_Process 3, R2 bit 0): the task is in a
+ * group of its own (start_task), and a 32-bit program it runs is a task
+ * of its own in that group (the translator's), which ending the first
+ * alone left stopped.  By OS_Process 4 (Enumerate: the group at +64),
+ * since OS_Signal's group send is a program's and the ticker is none. */
+static void kill_task(unsigned id)
+{
+  uint8_t info[72];
+  long    after = 0, found = 0;
+
+  (void)_swix(OS_Process, _INR(0, 2), PROCESS_KILL, (long)id, 1L);
+  for (unsigned n = 0; n < 1000; n++) {
+    uint32_t group;
+
+    if (_swix(OS_Process, _INR(0, 2) | _OUT(0), 4L, after, info, &found) != NULL || found <= 0)
+      break;
+    memcpy(&group, info + 64, 4);
+    if (group == id && (unsigned)found != id)
+      (void)_swix(OS_Process, _INR(0, 2), PROCESS_KILL, found, 1L);
+    after = found;
+  }
+}
+
+/* --- saying things, from a callback ---------------------------------------- */
+
+/* A line for the serial log only, as the Wimp's wimp_log (Desktop.Wimp
+ * c.task) and VNCServer's vnc_log write theirs: through the debug port's
+ * routine, which OS_ReadSysInfo 11 gives to modules, so that it reaches
+ * the port and never the screen (08/11/2026: written with OS_Write0, the
+ * lines of a module working in the background were drawn over the
+ * desktop). */
+static void log_line(const char *text)
+{
+  static void (*put)(long c);
+
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = text; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+
+/* A line for the console, from the ticker, which must not write to it
+ * (OS_Write0 goes through WrchV, and so to anything that claims it); a
+ * full queue drops it. */
+static void note(const char *text)
+{
+  unsigned head = __atomic_load_n(&notes_head, __ATOMIC_RELAXED);
+
+  if (head - __atomic_load_n(&notes_tail, __ATOMIC_ACQUIRE) < NOTES) {
+    snprintf(notes[head % NOTES], NOTE_MOST, "%s", text);
+    __atomic_store_n(&notes_head, head + 1, __ATOMIC_RELEASE);
+  }
+  if (__atomic_exchange_n(&note_pending, 1, __ATOMIC_ACQ_REL) == 0 &&
+      _swix(OS_AddCallBack, _INR(0, 1), rd_callback_entry, private_word) != NULL)
+    __atomic_store_n(&note_pending, 0, __ATOMIC_RELEASE);
+}
+
+_kernel_oserror *rd_callback(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rd_callback(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  for (;;) {
+    while (__atomic_load_n(&notes_tail, __ATOMIC_RELAXED) !=
+           __atomic_load_n(&notes_head, __ATOMIC_ACQUIRE)) {
+      unsigned tail = notes_tail;
+      char     text[NOTE_MOST];
+
+      memcpy(text, notes[tail % NOTES], sizeof text);
+      __atomic_store_n(&notes_tail, tail + 1, __ATOMIC_RELEASE);
+      log_line(text);
+    }
+    __atomic_store_n(&note_pending, 0, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&notes_tail, __ATOMIC_SEQ_CST) ==
+            __atomic_load_n(&notes_head, __ATOMIC_SEQ_CST) ||
+        __atomic_exchange_n(&note_pending, 1, __ATOMIC_ACQ_REL) != 0)
+      return NULL;
+  }
+}
+
+/* --- the answer going out ------------------------------------------------ */
+
+static void queue(conn_t *c, const void *p, size_t n)
+{
+  if (c->out_at != 0 && c->out_at == c->out_len)
+    c->out_at = c->out_len = 0;
+  if (n > sizeof c->out - c->out_len) {   /* only ever a short line after a chunk */
+    memmove(c->out, c->out + c->out_at, c->out_len - c->out_at);
+    c->out_len -= c->out_at;
+    c->out_at = 0;
+  }
+  if (n > sizeof c->out - c->out_len)
+    n = sizeof c->out - c->out_len;
+  memcpy(c->out + c->out_len, p, n);
+  c->out_len += n;
+}
+
+static void queue_text(conn_t *c, const char *s)
+{
+  queue(c, s, strlen(s));
+}
+
+static void error_line(char *buf, size_t size, const _kernel_oserror *e)
+{
+  snprintf(buf, size, "ERR &%X %s\n", (unsigned)e->errnum, e->errmess);
+}
+
+static void queue_error(conn_t *c, const _kernel_oserror *e)
+{
+  char text[300];
+
+  error_line(text, sizeof text, e);
+  queue_text(c, text);
+}
+
+/* A file to send after "DATA <n>": its bytes go out a chunk at a time
+ * (refill), and then the trailer. */
+static void send_file(conn_t *c, long handle, uint64_t length, bool crc_trailer,
+                      const char *fixed)
+{
+  char text[40];
+
+  snprintf(text, sizeof text, "DATA %lu\n", (unsigned long)length);
+  queue_text(c, text);
+  c->src_handle = handle;
+  c->src_left = length;
+  c->src_crc = 0;
+  c->src_crc_trailer = crc_trailer;
+  c->src_delete[0] = '\0';
+  snprintf(c->trailer, sizeof c->trailer, "%s", fixed != NULL ? fixed : "");
+}
+
+/* RemoteDebug's own RAM:: files go once their bytes have gone, so that
+ * RAMFS gives their space back (a 32 bit shot of 1920 by 1080 is 8 MB of
+ * RMA, and each connection had its own, kept for ever). */
+static void forget(const char *path)
+{
+  if (path[0] != '\0')
+    (void)_swix(OS_File, _INR(0, 1), 6L, path);
+}
+
+static void wake(void);
+
+/* The next chunk into out: from get_buf, which is read from the file a
+ * GET_BUFFER at a time (a CHUNK at a time into out if there was no room
+ * for it), and the trailer once the last of it has gone. */
+static void refill(conn_t *c)
+{
+  _kernel_oserror *e = NULL;
+
+  c->out_at = c->out_len = 0;
+  if (c->get_at == c->get_len && c->src_left > 0) {
+    uint8_t *to;
+    size_t   room;
+    long     want, unread = 0;
+
+    if (c->get_buf == NULL)
+      c->get_buf = malloc(GET_BUFFER);
+    to = c->get_buf != NULL ? c->get_buf : c->out;
+    room = c->get_buf != NULL ? GET_BUFFER : CHUNK;
+    want = c->src_left > room ? (long)room : (long)c->src_left;
+    c->get_at = c->get_len = 0;
+    e = _swix(OS_GBPB, _INR(0, 3) | _OUT(3), 4L, c->src_handle, to, want, &unread);
+    if (e == NULL) {
+      size_t got = (size_t)(want - unread);
+      c->src_crc = crc32_add(c->src_crc, to, got);
+      c->src_left -= got;
+      if (c->get_buf != NULL)
+        c->get_len = got;
+      else
+        c->out_len = got;
+      if (got == 0)
+        e = &short_file;
+    }
+  }
+  if (e == NULL && c->get_at < c->get_len) {
+    size_t n = c->get_len - c->get_at > CHUNK ? CHUNK : c->get_len - c->get_at;
+    memcpy(c->out, c->get_buf + c->get_at, n);
+    c->out_len = n;
+    c->get_at += n;
+  }
+  if (e != NULL || (c->src_left == 0 && c->get_at == c->get_len)) {
+    char text[300];
+
+    (void)_swix(OS_Find, _INR(0, 1), 0L, c->src_handle);
+    c->src_handle = 0;
+    free(c->get_buf);
+    c->get_buf = NULL;
+    c->get_at = c->get_len = 0;
+    forget(c->src_delete);
+    c->src_delete[0] = '\0';
+    if (e != NULL) {
+      /* The length was promised: the rest is made up with zeros so the
+       * host stays in step, and the error says the bytes are wrong. */
+      static const uint8_t zero[512];
+      while (c->src_left > 0) {
+        size_t n = c->src_left > sizeof zero ? sizeof zero : (size_t)c->src_left;
+        if (n > sizeof c->out - c->out_len)
+          break;
+        queue(c, zero, n);
+        c->src_left -= n;
+      }
+      error_line(text, sizeof text, e);
+    } else if (c->src_crc_trailer)
+      snprintf(text, sizeof text, "OK %08X\n", (unsigned)c->src_crc);
+    else
+      snprintf(text, sizeof text, "%s", c->trailer);
+    queue_text(c, text);
+  }
+}
+
+static bool answering(const conn_t *c)
+{
+  return c->out_at < c->out_len || c->src_handle != 0;
+}
+
+/* --- the requests -------------------------------------------------------- */
+
+/* The next word of *p, up to a space; *p moves past it and the spaces
+ * after. */
+static size_t word(const char **p, char *to, size_t size)
+{
+  size_t n = 0;
+
+  while (**p == ' ')
+    (*p)++;
+  while (**p > ' ') {
+    if (n < size - 1)
+      to[n++] = **p;
+    (*p)++;
+  }
+  to[n] = '\0';
+  while (**p == ' ')
+    (*p)++;
+  return n;
+}
+
+/* The news of a task's end, if the ring has it (the service handler puts
+ * it there before it looks for the connection, and start_task publishes
+ * the id before it looks here: one of the two always sees the other). */
+static bool ended_early(conn_t *c, unsigned id)
+{
+  for (unsigned i = 0; i < ENDED_RING; i++)
+    if (__atomic_load_n(&ended_ring[i].id, __ATOMIC_SEQ_CST) == id) {
+      if (ended_ring[i].failed) {
+        c->end = ended_ring[i].error;
+        c->end_failed = true;
+      }
+      return true;
+    }
+  return false;
+}
+
+/* The command line in a task of its own, in the background and detached,
+ * in a group of its own, its output into the connection's capture file. */
+static void start_task(conn_t *c, const char *command, bool shot)
+{
+  char             line[LINE_MOST + 64];
+  uint32_t         attr[6] = { PROCESS_ATTR_GROUP | PROCESS_ATTR_DETACHED, 0, 0, 0, 0, 0 };
+  long             id = 0, code = 0;
+  _kernel_oserror *e;
+
+  /* A file of its own for each command, not each connection: a file a
+   * command left open (a program it started still writing, say) made the
+   * next command on that connection fail "This file is already open"
+   * (&117C2, 11:49 05/11/2026). */
+  static unsigned commands;
+  unsigned        n = ++commands;
+
+  snprintf(c->capture, sizeof c->capture, CAPTURE "%u", n);
+  snprintf(c->shotfile, sizeof c->shotfile, SHOTFILE "%u", n);
+  if (shot)
+    snprintf(line, sizeof line, "ScreenShot %s { > %s }", c->shotfile, c->capture);
+  else
+    /* 5.30's OS_CLI keeps everything before the "{" (s.Oscli:215-222),
+     * so the space before it is the command's own: *Set X abc through
+     * here sets "abc " (12:08 05/11/2026).  It cannot go: OS_Process 1
+     * takes the program's name up to a space, and "Tasks{" was not found
+     * (12:50 05/11/2026). */
+    snprintf(line, sizeof line, "%s { > %s }", command, c->capture);
+  c->shot = shot;
+  c->timed_out = false;
+  c->end_failed = false;
+  __atomic_store_n(&c->ended, 0u, __ATOMIC_SEQ_CST);
+  e = _swix(OS_Process, _INR(0, 4) | _OUTR(0, 1), PROCESS_START, line, PROCESS_BACKGROUND, 0L,
+            attr, &code, &id);
+  if (e != NULL || id <= 0) {
+    queue_text(c, "DATA 0\n");
+    if (e != NULL)
+      queue_error(c, e);
+    else
+      queue_text(c, "OK\n");
+    return;
+  }
+  c->task_start = now_cs();
+  c->state = IN_TASK;
+  __atomic_store_n(&c->task, (unsigned)id, __ATOMIC_SEQ_CST);
+  if (ended_early(c, (unsigned)id))
+    __atomic_store_n(&c->ended, (unsigned)id, __ATOMIC_SEQ_CST);
+}
+
+/* Its task has ended: what it printed, then OK or its error. */
+static void task_done(conn_t *c)
+{
+  static _kernel_oserror too_slow = { 0x4B5, "" };
+  char             text[300];
+  long             handle = 0, extent = 0;
+  unsigned         id = c->task;
+
+  __atomic_store_n(&c->task, 0u, __ATOMIC_SEQ_CST);
+  c->state = IN_LINE;
+  if (c->use == ORPHAN) {
+    forget(c->capture);
+    forget(c->shotfile);
+    c->use = FREE;
+    return;
+  }
+  if (c->timed_out) {
+    snprintf(too_slow.errmess, sizeof too_slow.errmess,
+             "RemoteDebug ended task %u: the command ran for more than %lu s", id,
+             CMD_LIMIT_CS / 100);
+    error_line(text, sizeof text, &too_slow);
+  } else if (c->end_failed)
+    error_line(text, sizeof text, &c->end);
+  else
+    strcpy(text, "OK\n");
+  if (c->shot) {
+    if (c->timed_out || c->end_failed) {
+      forget(c->capture);
+      forget(c->shotfile);
+      queue_text(c, text);              /* ERR instead of DATA */
+      return;
+    }
+    if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4FL, c->shotfile, &handle) != NULL ||
+        handle == 0) {
+      queue_error(c, &not_found);
+      return;
+    }
+    (void)_swix(OS_Args, _INR(0, 1) | _OUT(2), 2L, handle, &extent);
+    send_file(c, handle, (uint64_t)extent, true, NULL);
+    snprintf(c->src_delete, sizeof c->src_delete, "%s", c->shotfile);
+    forget(c->capture);
+    return;
+  }
+  if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4FL, c->capture, &handle) != NULL)
+    handle = 0;
+  if (handle != 0)
+    (void)_swix(OS_Args, _INR(0, 1) | _OUT(2), 2L, handle, &extent);
+  if (handle != 0 && extent <= 0) {
+    (void)_swix(OS_Find, _INR(0, 1), 0L, handle);
+    handle = 0;
+  }
+  if (handle == 0) {
+    forget(c->capture);
+    queue_text(c, "DATA 0\n");
+    queue_text(c, text);
+    return;
+  }
+  send_file(c, handle, (uint64_t)extent, false, text);
+  snprintf(c->src_delete, sizeof c->src_delete, "%s", c->capture);
+}
+
+/* Each tick, for a connection with a command running: its end, or its
+ * time up. */
+static void watch_task(conn_t *c)
+{
+  unsigned id = __atomic_load_n(&c->task, __ATOMIC_ACQUIRE);
+
+  if (id == 0)
+    return;
+  if (__atomic_load_n(&c->ended, __ATOMIC_ACQUIRE) == id) {
+    task_done(c);
+    return;
+  }
+  if (!c->timed_out && now_cs() - c->task_start >= CMD_LIMIT_CS) {
+    char text[NOTE_MOST];
+
+    c->timed_out = true;
+    kill_task(id);
+    snprintf(text, sizeof text, "RemoteDebug: task %u ran for more than %lu s: ended", id,
+             CMD_LIMIT_CS / 100);
+    note(text);
+  }
+}
+
+static void do_get(conn_t *c, const char *path)
+{
+  long             handle = 0, extent = 0;
+  _kernel_oserror *e;
+
+  if ((e = _swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4FL, path, &handle)) != NULL) {
+    queue_error(c, e);
+    return;
+  }
+  if (handle == 0) {
+    queue_error(c, &not_found);
+    return;
+  }
+  if ((e = _swix(OS_Args, _INR(0, 1) | _OUT(2), 2L, handle, &extent)) != NULL) {
+    (void)_swix(OS_Find, _INR(0, 1), 0L, handle);
+    queue_error(c, e);
+    return;
+  }
+  if (extent == 0) {
+    (void)_swix(OS_Find, _INR(0, 1), 0L, handle);
+    queue_text(c, "DATA 0\nOK 00000000\n");
+    return;
+  }
+  send_file(c, handle, (uint64_t)extent, true, NULL);
+}
+
+static void do_stat(conn_t *c, const char *path)
+{
+  long             type = 0, load = 0, exec = 0, length = 0, attr = 0;
+  char             text[80];
+  _kernel_oserror *e = _swix(OS_File, _INR(0, 1) | _OUT(0) | _OUTR(2, 5), 17L, path, &type,
+                             &load, &exec, &length, &attr);
+
+  (void)exec;
+  (void)attr;
+  if (e != NULL) {
+    queue_error(c, e);
+    return;
+  }
+  snprintf(text, sizeof text, "OK %ld %lu %03X\n", type, (unsigned long)length,
+           ((unsigned long)load & 0xFFF00000u) == 0xFFF00000u
+               ? (unsigned)(((unsigned long)load >> 8) & 0xFFFu) : 0xFFFu + 1u);
+  queue_text(c, text);
+}
+
+static void put_write(conn_t *c, const uint8_t *p, size_t n);
+
+static void put_finish(conn_t *c)
+{
+  char text[300];
+
+  if (c->put_buf != NULL) {
+    put_write(c, c->put_buf, c->put_buf_len);
+    free(c->put_buf);
+    c->put_buf = NULL;
+    c->put_buf_len = 0;
+  }
+  if (c->put_handle != 0) {
+    _kernel_oserror *e = _swix(OS_Find, _INR(0, 1), 0L, c->put_handle);
+    c->put_handle = 0;
+    if (e == NULL)
+      e = _swix(OS_File, _INR(0, 2), 18L, c->put_path, (long)c->put_type);
+    if (e != NULL && c->put_error[0] == '\0')
+      error_line(c->put_error, sizeof c->put_error, e);
+  }
+  if (c->put_error[0] != '\0')
+    queue_text(c, c->put_error);
+  else {
+    unsigned long cs = now_cs() - c->put_start;
+    snprintf(text, sizeof text, "OK %08X\n", (unsigned)c->put_crc);
+    queue_text(c, text);
+    snprintf(text, sizeof text, "RemoteDebug: %lu bytes to %s, type &%03X, CRC-32 &%08X, "
+             "in %lu.%02lu s", (unsigned long)c->put_total, c->put_path, c->put_type,
+             (unsigned)c->put_crc, cs / 100, cs % 100);
+    note(text);
+  }
+  c->state = IN_LINE;
+}
+
+static void do_put(conn_t *c, const char *args)
+{
+  const char      *p = args;
+  char             type[16], length[24], *end = NULL;
+  _kernel_oserror *e;
+
+  word(&p, c->put_path, sizeof c->put_path);
+  word(&p, type, sizeof type);
+  word(&p, length, sizeof length);
+  c->put_type = (unsigned)strtoul(type, &end, 16) & 0xFFFu;
+  c->put_total = c->put_left = strtoull(length, &end, 10);
+  if (c->put_path[0] == '\0' || length[0] == '\0' || *end != '\0') {
+    queue_error(c, &bad_put);
+    return;
+  }
+  c->put_crc = 0;
+  c->put_error[0] = '\0';
+  c->put_handle = 0;
+  c->put_start = now_cs();
+  e = _swix(OS_Find, _INR(0, 1) | _OUT(0), 0x8FL, c->put_path, &c->put_handle);
+  if (e == NULL && c->put_handle == 0)
+    e = &not_found;
+  if (e != NULL) {
+    if (c->put_handle != 0)
+      (void)_swix(OS_Find, _INR(0, 1), 0L, c->put_handle);
+    c->put_handle = 0;
+    error_line(c->put_error, sizeof c->put_error, e);   /* the bytes are still read, and dropped */
+  }
+  c->put_buf_len = 0;
+  if (c->put_handle != 0 && c->put_left > 0)
+    c->put_buf = malloc(PUT_BUFFER);    /* if not, each piece is written as it comes */
+  c->state = IN_PUT;
+  if (c->put_left == 0)
+    put_finish(c);
+}
+
+static void put_write(conn_t *c, const uint8_t *p, size_t n)
+{
+  if (c->put_handle != 0 && n > 0) {
+    _kernel_oserror *e = _swix(OS_GBPB, _INR(0, 3), 2L, c->put_handle, p, (long)n);
+    if (e != NULL) {
+      error_line(c->put_error, sizeof c->put_error, e);
+      (void)_swix(OS_Find, _INR(0, 1), 0L, c->put_handle);
+      c->put_handle = 0;
+    }
+  }
+}
+
+static void put_bytes(conn_t *c, const uint8_t *p, size_t n)
+{
+  c->put_crc = crc32_add(c->put_crc, p, n);
+  c->put_left -= n;
+  if (c->put_buf == NULL)
+    put_write(c, p, n);
+  else {
+    while (n > 0) {
+      size_t take = PUT_BUFFER - c->put_buf_len < n ? PUT_BUFFER - c->put_buf_len : n;
+      memcpy(c->put_buf + c->put_buf_len, p, take);
+      c->put_buf_len += take;
+      p += take;
+      n -= take;
+      if (c->put_buf_len == PUT_BUFFER) {
+        put_write(c, c->put_buf, c->put_buf_len);
+        c->put_buf_len = 0;
+      }
+    }
+  }
+  if (c->put_left == 0)
+    put_finish(c);
+}
+
+static bool verb(const char *text, const char *name, const char **rest)
+{
+  size_t n = strlen(name);
+
+  for (size_t i = 0; i < n; i++)
+    if ((text[i] & ~0x20) != name[i])
+      return false;
+  if (text[n] != ' ' && text[n] != '\0')
+    return false;
+  *rest = text + n;
+  while (**rest == ' ')
+    (*rest)++;
+  return true;
+}
+
+static void request(conn_t *c, char *text)
+{
+  const char *rest;
+  char        path[256], command[LINE_MOST + 16];
+
+  if (verb(text, "CMD", &rest))
+    start_task(c, rest, false);
+  else if (verb(text, "PUT", &rest))
+    do_put(c, rest);
+  else if (verb(text, "GET", &rest)) {
+    word(&rest, path, sizeof path);
+    do_get(c, path);
+  } else if (verb(text, "STAT", &rest)) {
+    word(&rest, path, sizeof path);
+    do_stat(c, path);
+  } else if (verb(text, "SHOT", &rest))
+    start_task(c, NULL, true);
+  else if (verb(text, "MOUSETO", &rest) || verb(text, "MOUSE", &rest) ||
+           verb(text, "CLICK", &rest) || verb(text, "KEY", &rest)) {
+    /* The * command of the same name (c.input), as CMD would run it. */
+    size_t n = (size_t)(rest - text);
+    while (n > 0 && text[n - 1] == ' ')
+      n--;
+    snprintf(command, sizeof command, "%.*s %s", (int)n, text, rest);
+    start_task(c, command, false);
+  } else if (verb(text, "QUIT", &rest)) {
+    queue_text(c, "OK\n");
+    c->closing = true;
+  } else if (text[0] != '\0')
+    queue_error(c, &unknown);
+}
+
+/* What came in, a line or the bytes of a PUT, as far as can be taken
+ * before an answer has to go out. */
+static void consume(conn_t *c)
+{
+  while (c->in_at < c->in_len && c->use == OPEN && c->state != IN_TASK && !answering(c) &&
+         !c->closing) {
+    if (c->state == IN_PUT) {
+      size_t n = c->in_len - c->in_at;
+      if (n > c->put_left)
+        n = (size_t)c->put_left;
+      c->in_at += n;
+      put_bytes(c, c->inbuf + c->in_at - n, n);
+      continue;
+    }
+    {
+      char ch = (char)c->inbuf[c->in_at++];
+      if (ch == '\n') {
+        if (c->line_len > 0 && c->line[c->line_len - 1] == '\r')
+          c->line_len--;
+        c->line[c->line_len] = '\0';
+        if (c->line_long)
+          queue_error(c, &too_long);
+        else
+          request(c, c->line);
+        c->line_len = 0;
+        c->line_long = false;
+      } else if (c->line_len < sizeof c->line - 1)
+        c->line[c->line_len++] = ch;
+      else
+        c->line_long = true;
+    }
+  }
+}
+
+/* --- the connections ---------------------------------------------------- */
+
+/* The connection closed.  A command still running for it is ended if
+ * kill is true (its peer has gone, from the ticker), and the slot is kept
+ * until it has (ORPHAN), so that its news is not taken for another's. */
+static void drop(conn_t *c, bool kill)
+{
+  unsigned id;
+
+  if (c->use != OPEN)
+    return;
+  if (c->src_handle != 0)
+    (void)_swix(OS_Find, _INR(0, 1), 0L, c->src_handle);
+  if (c->put_handle != 0)
+    (void)_swix(OS_Find, _INR(0, 1), 0L, c->put_handle);
+  c->src_handle = c->put_handle = 0;
+  forget(c->src_delete);
+  c->src_delete[0] = '\0';
+  free(c->put_buf);
+  c->put_buf = NULL;
+  c->put_buf_len = 0;
+  free(c->get_buf);
+  c->get_buf = NULL;
+  c->get_at = c->get_len = 0;
+  if (c->sock >= 0)
+    (void)_swix(Socket_Close, _IN(0), c->sock);
+  c->sock = -1;
+  id = __atomic_load_n(&c->task, __ATOMIC_ACQUIRE);
+  if (id == 0) {
+    c->use = FREE;
+    return;
+  }
+  c->use = ORPHAN;
+  if (kill) {
+    char text[NOTE_MOST];
+    kill_task(id);
+    snprintf(text, sizeof text, "RemoteDebug: the connection went; task %u ended", id);
+    note(text);
+  }
+}
+
+static void accept_one(void)
+{
+  uint8_t          sa[16];
+  int              salen = sizeof sa;
+  long             s = -1, one = 1;
+  char             a[16], text[120];
+  uint32_t         from;
+  conn_t          *c = NULL;
+  _kernel_oserror *e;
+
+  memset(sa, 0, sizeof sa);
+  e = _swix(Socket_Accept, _INR(0, 2) | _OUT(0), listener, sa, &salen, &s);
+  if (e != NULL || s < 0)
+    return;
+  (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one);
+  from = (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7];
+  for (unsigned i = 0; i < CONNS && c == NULL; i++)
+    if (conns[i].use == FREE)
+      c = &conns[i];
+  if (!allowed(from) || c == NULL) {
+    const char *why = c == NULL ? "ERR &4B2 RemoteDebug is busy with other connections\n"
+                                : "ERR &4B4 RemoteDebug does not allow connections from there\n";
+    long sent = 0;
+    (void)_swix(Socket_Send, _INR(0, 3) | _OUT(0), s, why, (long)strlen(why), 0L, &sent);
+    (void)_swix(Socket_Close, _IN(0), s);
+    refusals++;
+    snprintf(text, sizeof text, "RemoteDebug: refused a connection from %s (%s)",
+             dotted(from, a), c == NULL ? "busy" : "not allowed");
+    note(text);
+    return;
+  }
+  c->use = OPEN;
+  c->sock = s;
+  c->peer = from;
+  connections++;
+  c->state = IN_LINE;
+  c->line_len = 0;
+  c->line_long = false;
+  c->in_at = c->in_len = 0;
+  c->out_at = c->out_len = 0;
+  c->closing = false;
+  queue_text(c, "RemoteDebug ready\n");
+  snprintf(text, sizeof text, "RemoteDebug: connection %u from %s", c->index, dotted(from, a));
+  note(text);
+}
+
+/* Socket_Select on the connection for up to a centisecond: whether it
+ * can be read (or written, if write). */
+static bool wait_for(const conn_t *c, bool write)
+{
+  uint8_t set[16];
+  int64_t tv[2] = { 0, 10000 };       /* a centisecond */
+  long    found = 0;
+
+  memset(set, 0, sizeof set);
+  set[c->sock / 8] |= (uint8_t)(1u << (c->sock % 8));
+  if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), c->sock + 1, write ? NULL : set,
+            write ? set : NULL, NULL, tv, &found) != NULL)
+    return false;
+  return found > 0;
+}
+
+static void serve(conn_t *c)
+{
+  unsigned long start = now_cs();
+
+  while (c->use == OPEN) {
+    bool             progress = false;
+    _kernel_oserror *e;
+
+    if (c->out_at < c->out_len) {
+      long sent = 0;
+      e = _swix(Socket_Send, _INR(0, 3) | _OUT(0), c->sock, c->out + c->out_at,
+                (long)(c->out_len - c->out_at), 0L, &sent);
+      if (e != NULL && !would_block(e)) {
+        drop(c, true);
+        return;
+      }
+      if (e == NULL && sent > 0) {
+        c->out_at += (size_t)sent;
+        progress = true;
+      }
+    }
+    if (c->out_at == c->out_len) {
+      c->out_at = c->out_len = 0;
+      if (c->src_handle != 0) {
+        refill(c);
+        progress = true;
+      } else if (c->closing) {
+        drop(c, true);
+        return;
+      }
+    }
+    if (!answering(c) && c->in_at == c->in_len) {
+      long got = 0;
+      e = _swix(Socket_Recv, _INR(0, 3) | _OUT(0), c->sock, c->inbuf, (long)sizeof c->inbuf,
+                0L, &got);
+      if (e != NULL && !would_block(e)) {
+        drop(c, true);
+        return;
+      }
+      if (e == NULL && got == 0) {     /* the other end has closed */
+        drop(c, true);
+        return;
+      }
+      if (e == NULL && got > 0) {
+        c->in_at = 0;
+        c->in_len = (size_t)got;
+        progress = true;
+      }
+    }
+    consume(c);
+    if (c->use != OPEN || c->state == IN_TASK)
+      return;
+    /* The share used up: the worker goes round again at once (a wake
+     * while it runs is one more call), so that the other connections
+     * get their turn without the transfer waiting for the next tick
+     * (06/11/2026: it waited up to a centisecond in every three).  Idle:
+     * until the next tick. */
+    if (now_cs() - start >= BURST) {
+      if (answering(c) || c->state == IN_PUT)
+        wake();
+      return;
+    }
+    if (!progress) {
+      bool transfer = answering(c) || c->state == IN_PUT;
+      if (!transfer || !wait_for(c, answering(c)))
+        return;
+    }
+  }
+}
+
+/* Socket_Select on one socket with a zero time, which does not wait:
+ * whether it has something to read (a connection, for the listener), or
+ * has been closed.  An error says yes: the worker finds out what. */
+static bool readable(long sock)
+{
+  uint8_t set[16];
+  int64_t tv[2] = { 0, 0 };
+  long    found = 0;
+
+  memset(set, 0, sizeof set);
+  set[sock / 8] |= (uint8_t)(1u << (sock % 8));
+  if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), sock + 1, set, NULL, NULL, tv,
+            &found) != NULL)
+    return true;
+  return found > 0;
+}
+
+/* Whether the worker has something to do, from the ticker: nothing here
+ * waits.  A command's end is news, and so is its time being up. */
+static bool has_work(void)
+{
+  if (listener >= 0 && readable(listener))
+    return true;
+  for (unsigned i = 0; i < CONNS; i++) {
+    const conn_t *c = &conns[i];
+    unsigned      id = __atomic_load_n(&c->task, __ATOMIC_ACQUIRE);
+
+    if (c->use == FREE)
+      continue;
+    if (id != 0 && (__atomic_load_n(&c->ended, __ATOMIC_ACQUIRE) == id ||
+                    (!c->timed_out && now_cs() - c->task_start >= CMD_LIMIT_CS)))
+      return true;
+    if (c->use != OPEN)
+      continue;
+    if (answering(c) || c->closing ||
+        (c->in_at < c->in_len && c->state != IN_TASK) ||
+        (c->in_at == c->in_len && readable(c->sock)))
+      return true;
+  }
+  return false;
+}
+
+static void wake(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+/* The ticker: the worker woken while there is anything to watch, and the
+ * worker looks for work itself (rd_work, has_work).  The ticker must not
+ * ask the Internet module about the sockets: it runs holding the RISC OS
+ * lock, and the Internet module, holding its own lock, can be waiting for
+ * that one (08/11/2026: a *WiFiScan through this module brought wl0 up
+ * while this ticker sat in a socket call: every timer thread stopped). */
+_kernel_oserror *rd_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rd_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (__atomic_exchange_n(&in_tick, 1, __ATOMIC_ACQUIRE) != 0)
+    return NULL;
+  if (listener >= 0)
+    wake();
+  __atomic_store_n(&in_tick, 0, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+/* The worker, each time it is woken: a connection taken, and each one
+ * served. */
+_kernel_oserror *rd_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rd_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  lock();
+  if (!has_work()) {
+    unlock();
+    return NULL;
+  }
+  if (listener >= 0)
+    accept_one();
+  for (unsigned i = 0; i < CONNS; i++) {
+    conn_t *c = &conns[i];
+    if (c->use == FREE)
+      continue;
+    watch_task(c);
+    if (c->use == OPEN)
+      serve(c);
+  }
+  unlock();
+  return NULL;
+}
+
+/* Service_ProcessEnded: R2 the task, R3 the error it ended with or 0.  On
+ * the ending thread; no lock is taken (above). */
+void net_task_ended(unsigned id, const _kernel_oserror *e)
+{
+  unsigned k = __atomic_fetch_add(&ended_next, 1u, __ATOMIC_RELAXED) % ENDED_RING;
+
+  __atomic_store_n(&ended_ring[k].id, 0u, __ATOMIC_SEQ_CST);
+  ended_ring[k].failed = e != NULL;
+  if (e != NULL)
+    ended_ring[k].error = *e;
+  __atomic_store_n(&ended_ring[k].id, id, __ATOMIC_SEQ_CST);
+  for (unsigned i = 0; i < CONNS; i++) {
+    conn_t *c = &conns[i];
+    if (__atomic_load_n(&c->task, __ATOMIC_SEQ_CST) == id) {
+      if (e != NULL) {
+        c->end = *e;
+        c->end_failed = true;
+      }
+      __atomic_store_n(&c->ended, id, __ATOMIC_SEQ_CST);
+      wake();
+    }
+  }
+}
+
+/* --- *RemoteDebug -------------------------------------------------------- */
+
+/* Every connection closed; their commands go on until they end or their
+ * time is up (the command doing this may be one of them). */
+static void stop_listening(void)
+{
+  for (unsigned i = 0; i < CONNS; i++)
+    drop(&conns[i], false);
+  if (listener >= 0)
+    (void)_swix(Socket_Close, _IN(0), listener);
+  listener = -1;
+}
+
+static _kernel_oserror *listen_on(unsigned p)
+{
+  long             s = -1, one = 1;
+  uint8_t          sa[16];
+  _kernel_oserror *e;
+
+  stop_listening();
+  if ((e = _swix(Socket_Creat, _INR(0, 2) | _OUT(0), AF_INET, SOCK_STREAM, 0L, &s)) != NULL)
+    return e;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_REUSEADDR, &one, 4L);
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = (uint8_t)AF_INET;
+  sa[2] = (uint8_t)(p >> 8);
+  sa[3] = (uint8_t)p;
+  if ((e = _swix(Socket_Bind, _INR(0, 2), s, sa, 16L)) != NULL ||
+      (e = _swix(Socket_Listen, _INR(0, 1), s, (long)CONNS)) != NULL ||
+      (e = _swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one)) != NULL) {
+    (void)_swix(Socket_Close, _IN(0), s);
+    return e;
+  }
+  listener = s;
+  port = p;
+  if (worker == 0 &&
+      _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, rd_work_entry, private_word, "RemoteDebug",
+            -1L, &worker) != NULL) {
+    worker = 0;
+    stop_listening();
+    return &no_worker;
+  }
+  if (!ticking) {
+    if (_swix(OS_CallEvery, _INR(0, 2), 0L, rd_tick_entry, private_word) != NULL) {
+      stop_listening();
+      return &no_tick;
+    }
+    ticking = true;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *add_allow(const char *text)
+{
+  unsigned v[4], bits = 32, n = 0;
+  const char *p = text;
+  char *end;
+
+  if ((text[0] | 0x20) == 'n' && (text[1] | 0x20) == 'o' && (text[2] | 0x20) == 'n' &&
+      (text[3] | 0x20) == 'e' && text[4] <= ' ') {
+    allows = 0;
+    return NULL;
+  }
+  for (n = 0; n < 4; n++) {
+    v[n] = (unsigned)strtoul(p, &end, 10);
+    if (end == p || v[n] > 255)
+      return &bad_addr;
+    p = end;
+    if (n < 3) {
+      if (*p != '.')
+        return &bad_addr;
+      p++;
+    }
+  }
+  if (*p == '/') {
+    bits = (unsigned)strtoul(p + 1, &end, 10);
+    if (end == p + 1 || bits > 32)
+      return &bad_addr;
+    p = end;
+  }
+  if (*p > ' ')
+    return &bad_addr;
+  if (allows >= ALLOWS)
+    return &full;
+  allow[allows].mask = bits == 0 ? 0 : 0xFFFFFFFFu << (32 - bits);
+  allow[allows].addr = (v[0] << 24 | v[1] << 16 | v[2] << 8 | v[3]) & allow[allows].mask;
+  allows++;
+  return NULL;
+}
+
+static void status(void)
+{
+  char text[160], a[16];
+
+  if (listener >= 0)
+    snprintf(text, sizeof text, "RemoteDebug: listening on port %u", port);
+  else
+    snprintf(text, sizeof text, "RemoteDebug: not listening (*RemoteDebug Listen)");
+  say(text);
+  if (allows == 0)
+    say("RemoteDebug: no address is allowed to connect (*RemoteDebug Allow)");
+  for (unsigned i = 0; i < allows; i++) {
+    unsigned bits = 0;
+    for (uint32_t m = allow[i].mask; m != 0; m <<= 1)
+      bits++;
+    snprintf(text, sizeof text, "RemoteDebug: allowed from %s/%u", dotted(allow[i].addr, a), bits);
+    say(text);
+  }
+  for (unsigned i = 0; i < CONNS; i++) {
+    const conn_t *c = &conns[i];
+    unsigned      task = c->task;
+    if (c->use == FREE)
+      continue;
+    if (c->use == OPEN)
+      snprintf(text, sizeof text, "RemoteDebug: connection %u to %s%s", i, dotted(c->peer, a),
+               task != 0 ? ", a command running" : "");
+    else
+      snprintf(text, sizeof text, "RemoteDebug: connection %u gone, its command still running", i);
+    if (task != 0)
+      snprintf(text + strlen(text), sizeof text - strlen(text), " (task %u)", task);
+    say(text);
+  }
+  snprintf(text, sizeof text, "RemoteDebug: %lu connections taken, %lu refused", connections,
+           refusals);
+  say(text);
+}
+
+_kernel_oserror *cmd_remotedebug(const char *tail)
+{
+  const char      *p = tail;
+  char             w[24], arg[40];
+  _kernel_oserror *e = NULL;
+  bool             show = false;
+
+  word(&p, w, sizeof w);
+  word(&p, arg, sizeof arg);
+  for (char *q = w; *q != '\0'; q++)
+    *q = (char)(*q & ~0x20);
+  lock();
+  if (w[0] == '\0')
+    show = true;
+  else if (strcmp(w, "LISTEN") == 0) {
+    char *end = NULL;
+    unsigned long n = arg[0] != '\0' ? strtoul(arg, &end, 10) : DEFAULT_PORT;
+    if (n == 0 || n > 65535 || (end != NULL && *end != '\0'))
+      e = &syntax;
+    else if ((e = listen_on((unsigned)n)) == NULL)
+      show = true;
+  } else if (strcmp(w, "ALLOW") == 0 && arg[0] != '\0')
+    e = add_allow(arg);
+  else if (strcmp(w, "OFF") == 0)
+    stop_listening();
+  else
+    e = &syntax;
+  unlock();
+  if (show)
+    status();
+  return e;
+}
+
+void net_initialise(void *pw)
+{
+  private_word = pw;
+  for (unsigned i = 0; i < CONNS; i++) {
+    conns[i].index = i;
+    conns[i].sock = -1;
+  }
+}
+
+/* The module going: the connections closed, and every command still
+ * running for one ended, but the one doing this, if it is one. */
+void net_finalise(void)
+{
+  long self = 0;
+
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), rd_tick_entry, private_word);
+  ticking = false;
+  /* Without the lock: Stop waits for a routine that is running, which may
+   * be waiting for it. */
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  (void)_swix(OS_RemoveCallBack, _INR(0, 1), rd_callback_entry, private_word);
+  (void)_swix(OS_Process, _IN(0) | _OUT(0), PROCESS_IDENTIFY, &self);
+  lock();
+  for (unsigned i = 0; i < CONNS; i++) {
+    unsigned id = conns[i].task;
+    if (id != 0 && (long)id != self)
+      kill_task(id);
+  }
+  stop_listening();
+  unlock();
+}

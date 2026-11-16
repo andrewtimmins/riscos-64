@@ -1,0 +1,594 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* The boot screen (Sources.Kernel c.bootscreen and h.screen,
+ * boot_progress and boot_error): the logo, "RISC OS" in an outline font
+ * (c.name) and the kernel's version in the system font, all centred, a progress bar at the foot, the
+ * stage under the bar, and above it the log's error lines in red, newest at the
+ * bottom.
+ *
+ * This is RiscOS-64's own design, not a port: 32-bit RISC OS has no boot
+ * screen, so there is no original routine to follow.  It is kept small on
+ * purpose.  Nothing above the VDU exists while it is up (no Font Manager,
+ * no sprites, no Window Manager), so it draws with this module's own
+ * primitives only: the system font's shapes (c.font) and rectangle fills
+ * (c.vdu, vdu_fill), into the framestore, each cleaned out of the cache
+ * as every write here is.
+ *
+ * The kernel calls both entries from a thread with interrupts enabled and
+ * without the console held, so they take the module's lock as anything
+ * that draws does, and do nothing under it but draw (Doc.Memories.the-
+ * console-lock-is-the-inner-one).  A screen in the middle of a mode
+ * change is not ready, and is left alone.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "font.h"
+#include "kernel.h"
+#include "logo.h"
+#include "name.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "vdu.h"
+
+/* The error lines kept for repainting: more than fit under the bar on
+ * any screen this draws on. */
+#define ERRORS_KEPT 32u
+#define ERROR_MOST  128u
+
+static char     errors[ERRORS_KEPT][ERROR_MOST];
+static unsigned errors_in;
+
+/* The layout, in pixels.  None of it is the original's, there being no
+ * original: the bar half the screen's width and two characters tall, a
+ * line of text for each ten pixels. */
+#define NAME_GAP    28u            /* above and below the name */
+#define BAR_HEIGHT  16u
+#define BAR_GAP     3u              /* outline and the space inside it */
+#define LINE_HEIGHT 10u
+#define MARGIN      16u
+
+/* One string in the system font at x, y (its top left), each pixel of
+ * the font scale by scale pixels; the space around the ink is left as it
+ * is, because the whole screen was just cleared. */
+static void text(const screen_t *s, unsigned x, unsigned y, unsigned scale, const char *str,
+                 size_t most, uint32_t colour)
+{
+  for (size_t n = 0; str[n] != '\0' && n < most; n++, x += FONT_WIDTH * scale) {
+    const uint8_t *shape = font_shape((unsigned char)str[n]);
+
+    if (shape == NULL)
+      continue;
+    for (unsigned row = 0; row < FONT_HEIGHT; row++)
+      for (unsigned col = 0; col < FONT_WIDTH; col++)
+        if (shape[row] & (0x80u >> col))
+          vdu_fill(s, x + col * scale, y + row * scale, scale, scale, colour);
+  }
+}
+
+/* The same, centred across the screen. */
+static void centred(const screen_t *s, unsigned y, unsigned scale, const char *str,
+                    uint32_t colour)
+{
+  size_t   length = strlen(str);
+  unsigned wide = (unsigned)length * FONT_WIDTH * scale;
+
+  if (wide > s->width) {
+    length = s->width / (FONT_WIDTH * scale);
+    wide = (unsigned)length * FONT_WIDTH * scale;
+  }
+  text(s, (s->width - wide) / 2, y, scale, str, length, colour);
+}
+
+/* The name's height drawn at every step'th pixel. */
+static unsigned name_height_of(unsigned step)
+{
+  return (name_height + step - 1) / step;
+}
+
+/* The name (c.name) centred across the screen with its top at y: each
+ * grey byte its own shade over the black, a run of one shade at a time,
+ * every step'th pixel of the bitmap. */
+static void name(const screen_t *s, unsigned y, unsigned step)
+{
+  unsigned wide = (name_width + step - 1) / step;
+  unsigned high = name_height_of(step);
+  unsigned x0 = s->width > wide ? (s->width - wide) / 2 : 0;
+
+  for (unsigned ny = 0; ny < high; ny++) {
+    const uint8_t *row = name_pixels + (size_t)ny * step * name_width;
+    for (unsigned x = 0; x < wide && x0 + x < s->width;) {
+      unsigned run = 1;
+      uint8_t v = row[x * step];
+
+      while (x + run < wide && row[(x + run) * step] == v)
+        run++;
+      if (v != 0)
+        vdu_fill(s, x0 + x, y + ny, run, 1, vdu_pixel(s, v, v, v));
+      x += run;
+    }
+  }
+}
+
+/* The cog's turn: degrees so far, and sine and cosine in 16.16 fixed
+ * point from a quarter-wave table (no floating point in a module). */
+#define SPIN_STEP 6u
+static unsigned logo_angle;
+
+/* Only what changes is repainted at each report: the cog, the bar's
+ * fill, the stage line, and the error box when it has grown.  The whole
+ * splash is painted at the first report, and again after a self-test
+ * has borrowed the screen (vdu_splash_hide), since it draws over it
+ * (Andy, 10/11/2026: "the splash screen flickers like crazy"). */
+static bool     splash_full = true;
+static unsigned errors_drawn;
+
+/* The cog is never turned on the screen itself (10/11/2026: drawn there
+ * row by row while the display read the same rows, each turn tore and
+ * flickered).  Each turn is composed here, off the screen, side by side
+ * pixels as vdu_pixel gives them, and the finished frame is copied to the
+ * framestore in one pass straight after a VSync, before the scan comes
+ * down to it.  The VSync (vdu_splash_vsync, on GraphicsV) arrives on the
+ * kernel's legacy interrupt thread with interrupts off, so it only wakes
+ * the splash's worker (vdu_splash_copy, OS_Worker 3 at level 33, above
+ * programs and below the callbacks and timers), which copies with
+ * interrupts on; 0.8 ms a frame with them off broke testthreads' wake
+ * time (12/11/2026).  A report that arrives while the last turn is still
+ * waiting does not turn the cog again, so it turns at the display's
+ * rate at most, and no turn is composed over one not yet shown: one
+ * that waits too long (no VSync, or none that could show it) or meets a
+ * cleared screen is shown at once instead.  The frame and the worker are
+ * made at the first report and go when the splash ends (vdu_splash_end);
+ * without them, or before any VSync has come (no driver that sends them
+ * yet), each turn is drawn at once.  The frame is only touched under the
+ * module's lock; the worker only tries it. */
+static uint32_t *frame;                   /* logo_width squared at most */
+static bool      frame_waiting;           /* composed, not yet shown */
+static unsigned  frame_x0, frame_y0, frame_side;
+static uint8_t  *frame_base;              /* the screen it was composed for */
+static unsigned  frame_width, frame_height, frame_depth;
+static uint64_t  frame_since;             /* counter when it was composed */
+static bool      splash_started, splash_claimed;
+static long      splash_worker;           /* OS_Worker handle, or 0 */
+static volatile uint64_t splash_vsyncs;   /* seen on GraphicsV while claimed */
+static volatile uint64_t vsync_at;        /* counter at the last of them */
+
+/* The latest a copy may start after its VSync: the interrupt comes at the
+ * start of the vertical front porch, the cog's top is a quarter of the
+ * screen down at the least (239 lines of 1125 at 1080p, 4 ms), and the
+ * copy takes 0.8 ms; a copy that cannot start by then waits for the next
+ * VSync rather than tear. */
+#define COPY_LATEST_US 2000u
+void *vdu_splash_pw;                      /* the module's, for the claim (c.vdu) */
+
+/* What the splash costs, for the line the kernel logs at the hand-over
+ * (vdu_splash_end): the reports' repaints on the reporting thread, the
+ * copies at VSync on the interrupt's thread, in counter ticks. */
+static uint64_t st_repaints, st_paint_ticks, st_paint_most, st_turns, st_held_back;
+static uint64_t st_vsync_copies, st_copy_ticks, st_direct_copies;
+static uint64_t st_delay_ticks, st_delay_most, st_dropped, st_missed;
+
+/* The generic timer's count, from which HAL_CounterRead is worked out
+ * (HAL c.timer): read here directly, because HAL_CounterRead wraps at
+ * timer 0's period and a repaint can be longer than that. */
+static uint64_t counter(void)
+{
+  uint64_t c;
+
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(c) : : "memory");
+  return c;
+}
+
+static uint64_t counter_rate(void)
+{
+  uint64_t f;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f;
+}
+
+/* The composed frame onto the screen, a row at a time, each row cleaned
+ * out of the cache by vdu_put_row: under the lock, on the screen it was
+ * composed for, or not at all (a mode change since: counted, and false). */
+static bool frame_show(const screen_t *s, bool at_vsync)
+{
+  uint64_t t0 = counter();
+
+  frame_waiting = false;
+  if (frame == NULL)
+    return false;
+  if (s->base != frame_base || s->width != frame_width || s->height != frame_height ||
+      s->depth != frame_depth) {
+    st_dropped++;
+    return false;
+  }
+  for (unsigned ly = 0; ly < frame_side; ly++)
+    vdu_put_row(s, frame_x0, frame_y0 + ly, frame + (size_t)ly * frame_side, frame_side);
+  if (at_vsync) {
+    st_vsync_copies++;
+    st_copy_ticks += counter() - t0;
+  } else {
+    st_direct_copies++;
+  }
+  return true;
+}
+static const int32_t sin_quarter[91] = { 0, 1144, 2287, 3430, 4572, 5712, 6850, 7987, 9121, 10252, 11380, 12505, 13626, 14742, 15855, 16962, 18064, 19161, 20252, 21336, 22415, 23486, 24550, 25607, 26656, 27697, 28729, 29753, 30767, 31772, 32768, 33754, 34729, 35693, 36647, 37590, 38521, 39441, 40348, 41243, 42126, 42995, 43852, 44695, 45525, 46341, 47143, 47930, 48703, 49461, 50203, 50931, 51643, 52339, 53020, 53684, 54332, 54963, 55578, 56175, 56756, 57319, 57865, 58393, 58903, 59396, 59870, 60326, 60764, 61183, 61584, 61966, 62328, 62672, 62997, 63303, 63589, 63856, 64104, 64332, 64540, 64729, 64898, 65048, 65177, 65287, 65376, 65446, 65496, 65526, 65536 };
+
+static int32_t sin16(unsigned deg)
+{
+  deg %= 360u;
+  if (deg <= 90u) return sin_quarter[deg];
+  if (deg <= 180u) return sin_quarter[180u - deg];
+  if (deg <= 270u) return -sin_quarter[deg - 180u];
+  return -sin_quarter[360u - deg];
+}
+
+static int32_t cos16(unsigned deg)
+{
+  return sin16(deg + 90u);
+}
+
+/* The bitmap's pixel under destination column x (every step'th pixel),
+ * for a row at v (16.16, from the centre), turned back by the angle whose
+ * cosine and sine are cs and sn: black (palette entry of the background)
+ * outside the bitmap. */
+static uint8_t logo_pixel_at(unsigned x, int32_t v, unsigned step, int32_t cs, int32_t sn,
+                             int32_t half)
+{
+  int32_t u = (int32_t)(x * step) * 65536 + step * 32768 - half;
+  int64_t su = ((int64_t)u * cs + (int64_t)v * sn) >> 16;
+  int64_t sv = ((int64_t)v * cs - (int64_t)u * sn) >> 16;
+  int32_t sx = (int32_t)((su + half) >> 16), sy = (int32_t)((sv + half) >> 16);
+
+  if (sx < 0 || sy < 0 || sx >= (int32_t)logo_width || sy >= (int32_t)logo_height)
+    return logo_pixels[0];
+  return logo_pixels[(size_t)sy * logo_width + (size_t)sx];
+}
+
+static void paint(const screen_t *s, unsigned done, unsigned total, const char *version,
+                  const char *stage)
+{
+  uint32_t black = vdu_pixel(s, 0, 0, 0);
+  uint32_t white = vdu_pixel(s, 255, 255, 255);
+  uint32_t grey = vdu_pixel(s, 160, 160, 160);
+  uint32_t red = vdu_pixel(s, 255, 0, 0);
+  unsigned bar_width = s->width / 2;
+  unsigned bar_x = (s->width - bar_width) / 2;
+  /* The bar at the foot of the screen with the stage under it, the
+   * error box above the bar; the logo, the name and the version
+   * centred in the space above (Andy, 08 Nov 2026: "logo text version
+   * then at the bottom of the screen the status bar and self test
+   * text"). */
+  unsigned bar_y = s->height - 2 * MARGIN - BAR_HEIGHT - 12 - FONT_HEIGHT;
+  unsigned inside = bar_width - 2 * BAR_GAP;
+  /* The name big, in an outline font (c.name, made by mkname; Andy, 08
+   * Nov 2026: "big and horizontally centered", "in an outline font"):
+   * full size from 900 lines, every other pixel below that. */
+  unsigned name_step = s->height >= 900 ? 1u : 2u;
+  unsigned name_high = name_height_of(name_step);
+  unsigned rest = NAME_GAP + name_high + NAME_GAP + FONT_HEIGHT;
+  unsigned room = bar_y - 2 * MARGIN;
+  unsigned step = 0, side = 0, y;
+  unsigned top, rows, shown, columns;
+  bool     full;
+
+  if (s->height < 200 || s->width < 200)
+    return;                               /* nothing sensible fits */
+  full = splash_full;
+  splash_full = false;
+  if (full)
+    vdu_fill(s, 0, 0, s->width, s->height, black);
+
+  /* The logo full size where the screen has the room, at half size
+   * where it does not, none where not even that fits: every other pixel
+   * of the bitmap, which is drawn at 320 so that the big one is not
+   * blocky (Andy, 27 Oct 2026: "a lot bigger please"). */
+  if (room >= logo_height + rest)
+    step = 1;
+  else if (room >= logo_height / 2 + rest)
+    step = 2;
+  if (step != 0)
+    side = logo_height / step;
+  y = (bar_y - (side + rest)) / 2;
+  bool turned = false;
+
+  if (step != 0 && frame != NULL && frame_waiting) {
+    /* The last turn is still waiting for its VSync: this report does not
+     * turn the cog again.  On a screen just cleared, or when no VSync has
+     * shown it for a twentieth of a second (none comes, or the screen is
+     * lent), it is shown now; if it was for another mode, a new turn is
+     * composed below instead. */
+    if (full || counter() - frame_since >= counter_rate() / 20u)
+      turned = frame_show(s, false);
+    else {
+      st_held_back++;
+      turned = true;
+    }
+  }
+  if (step != 0 && !turned) {
+    uint32_t colours[256];
+    unsigned x0 = (s->width - side) / 2, y0 = y;
+    uint32_t row[320];                    /* one row, when there is no frame */
+    /* The cog turns while the boot goes on (Andy, 10/11/2026: "make the
+     * splashscreen cog rotate/spin whilst the system is booting"): each
+     * repaint turns it SPIN_STEP degrees, and each pixel drawn is the
+     * bitmap's pixel found by turning the other way about its centre
+     * (nearest pixel; 16.16 fixed point, the module has no floating
+     * point).  It is composed into the frame, which is shown at the next
+     * VSync (splash_vsync). */
+    int32_t  cs = cos16(logo_angle), sn = sin16(logo_angle);
+    int32_t  half = (int32_t)logo_width * 32768;   /* 160.0 in 16.16 */
+
+    for (unsigned i = 0; i < 256; i++)
+      colours[i] = vdu_pixel(s, logo_palette[i][0], logo_palette[i][1], logo_palette[i][2]);
+    for (unsigned ly = 0; ly < side; ly++) {
+      int32_t   v = (int32_t)(ly * step) * 65536 + step * 32768 - half;
+      uint32_t *out = frame != NULL ? frame + (size_t)ly * side : row;
+
+      for (unsigned x = 0; x < side; x++)
+        out[x] = colours[logo_pixel_at(x, v, step, cs, sn, half)];
+      if (frame == NULL)
+        vdu_put_row(s, x0, y0 + ly, row, side);
+    }
+    logo_angle = (logo_angle + SPIN_STEP) % 360u;
+    st_turns++;
+    if (frame != NULL) {
+      frame_x0 = x0;
+      frame_y0 = y0;
+      frame_side = side;
+      frame_base = s->base;
+      frame_width = s->width;
+      frame_height = s->height;
+      frame_depth = s->depth;
+      frame_since = counter();
+      frame_waiting = true;
+      /* The whole screen was just cleared, or no VSync has come yet:
+       * shown now, there being nothing on the screen to tear, or no
+       * VSync to wait for. */
+      if (full || splash_vsyncs == 0)
+        (void)frame_show(s, false);
+    }
+  }
+  if (step != 0)
+    y += side;
+  y += NAME_GAP;
+  if (full)
+    name(s, y, name_step);
+  y += name_high + NAME_GAP;
+  if (full && version != NULL)
+    centred(s, y, 1, version, grey);
+  y += FONT_HEIGHT;
+
+  /* The bar: a one-pixel outline, a gap, and the part done filled. */
+  if (full) {
+    vdu_fill(s, bar_x, bar_y, bar_width, 1, white);
+    vdu_fill(s, bar_x, bar_y + BAR_HEIGHT - 1, bar_width, 1, white);
+    vdu_fill(s, bar_x, bar_y, 1, BAR_HEIGHT, white);
+    vdu_fill(s, bar_x + bar_width - 1, bar_y, 1, BAR_HEIGHT, white);
+  }
+  if (total != 0 && done != 0)
+    vdu_fill(s, bar_x + BAR_GAP, bar_y + BAR_GAP,
+             (unsigned)((uint64_t)inside * (done > total ? total : done) / total),
+             BAR_HEIGHT - 2 * BAR_GAP, white);
+  vdu_fill(s, bar_x, bar_y + BAR_HEIGHT + 12, bar_width, FONT_HEIGHT, black);
+  if (stage != NULL)
+    centred(s, bar_y + BAR_HEIGHT + 12, 1, stage, grey);
+
+  /* The errors, in a box above the bar of the bar's width and centre,
+   * outlined in red with white text: as many of the newest as fit
+   * between the version and the bar, the newest at the bottom, so the
+   * box scrolls as they come (Andy, 27 Oct 2026).  No box while there
+   * is nothing to put in it. */
+  if ((full || errors_in != errors_drawn) && errors_in != 0 &&
+      bar_y > y + 2 * MARGIN + 2 * (BAR_GAP + 2) + LINE_HEIGHT) {
+    unsigned box_bottom = bar_y - MARGIN;
+    unsigned box_height, box_top;
+
+    errors_drawn = errors_in;
+    vdu_fill(s, bar_x, y + MARGIN, bar_width, box_bottom - (y + MARGIN), black);
+
+    rows = (box_bottom - (y + MARGIN) - 2 * (BAR_GAP + 2)) / LINE_HEIGHT;
+    shown = errors_in < ERRORS_KEPT ? errors_in : ERRORS_KEPT;
+    if (shown > rows)
+      shown = rows;
+    /* The box is as tall as the lines it shows, and grows upwards. */
+    box_height = shown * LINE_HEIGHT + 2 * (BAR_GAP + 2);
+    box_top = box_bottom - box_height;
+    top = box_top + BAR_GAP + 2;
+    vdu_fill(s, bar_x, box_top, bar_width, 1, red);
+    vdu_fill(s, bar_x, box_top + box_height - 1, bar_width, 1, red);
+    vdu_fill(s, bar_x, box_top, 1, box_height, red);
+    vdu_fill(s, bar_x + bar_width - 1, box_top, 1, box_height, red);
+    columns = (bar_width - 2 * (BAR_GAP + 2)) / FONT_WIDTH;
+    for (unsigned i = 0; i < shown; i++) {
+      unsigned which = errors_in - shown + i;
+
+      text(s, bar_x + BAR_GAP + 2, top + i * LINE_HEIGHT, 1, errors[which % ERRORS_KEPT],
+           columns, white);
+    }
+  }
+}
+
+void vdu_splash_progress(void *handle, unsigned done, unsigned total, const char *version,
+                         const char *stage)
+{
+  workspace_t *w = handle;
+
+  /* The frame and the VSync claim, at the first report: outside the
+   * lock, as malloc and OS_Claim may grow the RMA, which logs (h.vdu). */
+  if (!splash_started) {
+    splash_started = true;
+    frame = malloc((size_t)logo_width * logo_height * sizeof *frame);
+    if (frame != NULL && vdu_splash_pw != NULL &&
+        _swix(OS_Worker, _INR(0, 5) | _OUT(0), 3L, vdu_splash_copy_entry, vdu_splash_pw,
+              "VDU splash", -1L, 33L, &splash_worker) != NULL)
+      splash_worker = 0;
+    if (splash_worker != 0 &&
+        _swix(OS_Claim, _INR(0, 2), (long)GraphicsV, vdu_splash_vsync_entry,
+              vdu_splash_pw) == NULL)
+      splash_claimed = true;
+    if (!splash_claimed) {
+      if (splash_worker != 0)
+        (void)_swix(OS_Worker, _INR(0, 1), 2L, splash_worker);
+      splash_worker = 0;
+      free(frame);                        /* drawn straight to the screen instead */
+      frame = NULL;
+    }
+  }
+  vdu_lock();
+  if (w != NULL && w->ready && w->s.device && (w->s.depth == 32 || w->s.depth == 16)) {
+    uint64_t t0 = counter(), t;
+
+    vdu_cursors_remove();
+    paint(&w->s, done, total, version, stage);
+    vdu_cursors_restore();
+    t = counter() - t0;
+    st_repaints++;
+    st_paint_ticks += t;
+    if (t > st_paint_most)
+      st_paint_most = t;
+  }
+  vdu_unlock();
+}
+
+/* GraphicsV, claimed while the splash is up: at a VSync (GraphicsV 1,
+ * R4 the display << 24 | 1, from the display driver's interrupt, on the
+ * kernel's legacy interrupt thread with interrupts off), the time noted
+ * and the worker woken if a turn waits; nothing else here, as nothing
+ * long may run with interrupts off.  Always passed on (1): the kernel
+ * counts VSyncs at the bottom of the vector, and every other GraphicsV
+ * call is the drivers'. */
+int vdu_splash_vsync(_kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (((unsigned)r->r[4] & 0xFFFFu) != 1u)
+    return 1;
+  vsync_at = counter();
+  splash_vsyncs++;
+  if (frame_waiting && splash_worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, splash_worker);
+  return 1;
+}
+
+/* The worker (OS_Worker 3, level 33), woken at a VSync: the turn waiting
+ * copied to the screen with interrupts on, if the lock is free and it is
+ * still early enough in the frame (COPY_LATEST_US); if not, the next
+ * VSync wakes it again.  How long after the VSync each copy started is
+ * counted. */
+_kernel_oserror *vdu_splash_copy(_kernel_swi_regs *r, void *pw)
+{
+  workspace_t *w = vdu_ws;
+  uint64_t     delay = counter() - vsync_at;
+
+  (void)r;
+  (void)pw;
+  if (!frame_waiting)
+    return NULL;
+  if (delay > counter_rate() * COPY_LATEST_US / 1000000u || !vdu_trylock()) {
+    st_missed++;
+    return NULL;
+  }
+  if (frame_waiting && vdu_splash_hiding && w != NULL && w->ready && w->s.device &&
+      frame_show(&w->s, true)) {
+    st_delay_ticks += delay;
+    if (delay > st_delay_most)
+      st_delay_most = delay;
+  }
+  vdu_unlock();
+  return NULL;
+}
+
+/* The splash has ended (h.screen, boot_end): the claim given back and
+ * the frame freed, outside the lock, once nothing can be waiting to be
+ * shown; and what it cost, in nanoseconds: out[0] the repaints, [1] their
+ * time in all, [2] the longest, [3] the turns, [4] the reports that came
+ * while a turn waited for its VSync, [5] the copies at a VSync, [6] their
+ * time in all, [7] the copies made at once, [8] the VSyncs seen on
+ * GraphicsV, [9] the VSync copies' start after their VSync in all, [10]
+ * the latest of those, [11] turns dropped for a mode change, [12] wakes
+ * that found the lock busy or came too late to copy. */
+void vdu_splash_end(void *handle, uint64_t out[13])
+{
+  uint32_t *was;
+  uint64_t  f = counter_rate();
+
+  (void)handle;
+  vdu_lock();
+  frame_waiting = false;
+  was = frame;
+  frame = NULL;
+  vdu_unlock();
+  if (splash_claimed) {
+    (void)_swix(OS_Release, _INR(0, 2), (long)GraphicsV, vdu_splash_vsync_entry,
+                vdu_splash_pw);
+    splash_claimed = false;
+  }
+  if (splash_worker != 0) {
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, splash_worker);   /* waits for a copy */
+    splash_worker = 0;
+  }
+  free(was);
+  if (f == 0)
+    f = 1;
+  out[0] = st_repaints;
+  out[1] = st_paint_ticks * 1000000000u / f;
+  out[2] = st_paint_most * 1000000000u / f;
+  out[3] = st_turns;
+  out[4] = st_held_back;
+  out[5] = st_vsync_copies;
+  out[6] = st_copy_ticks * 1000000000u / f;
+  out[7] = st_direct_copies;
+  out[8] = splash_vsyncs;
+  out[9] = st_delay_ticks * 1000000000u / f;
+  out[10] = st_delay_most * 1000000000u / f;
+  out[11] = st_dropped;
+  out[12] = st_missed;
+}
+
+bool vdu_splash_hiding;
+
+/* Set and cleared under the lock, as draw_run reads it under the lock:
+ * a run queued before the change is drawn, or not, by the rule in force
+ * when it is drawn. */
+void vdu_splash_hide(void *handle, int hide)
+{
+  (void)handle;
+  vdu_lock();
+  /* The kernel says hide at every report (c.bootscreen, report), so only
+   * a change from shown to hidden means the screen was lent and must be
+   * painted again in full.  Until 12/11/2026 every report set it, and
+   * every report cleared the whole screen and drew all of it again:
+   * the cog's turn was never left waiting for a VSync. */
+  if (hide && !vdu_splash_hiding)
+    splash_full = true;                     /* the screen was lent: paint all of it back */
+  vdu_splash_hiding = hide != 0;
+  vdu_unlock();
+}
+
+void vdu_splash_error(void *handle, const char *line)
+{
+  (void)handle;
+  vdu_lock();
+  strncpy(errors[errors_in % ERRORS_KEPT], line, ERROR_MOST - 1);
+  errors[errors_in % ERRORS_KEPT][ERROR_MOST - 1] = '\0';
+  errors_in++;
+  vdu_unlock();
+}

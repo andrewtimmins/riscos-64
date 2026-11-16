@@ -1,0 +1,292 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* watchdog.c: the watchdog, Alt-Break, ported from the 5.30 Wimp
+ * (Desktop.Wimp s.Watchdog; installed by s.Wimp02:373-389, initfirsttask,
+ * and released by s.Wimp02:2571-2586 and s.Wimp01:4937-4953; its state
+ * s.Wimp01:1548-1553, cleared by s.Wimp01:3913 and 3922).  Options as the
+ * 5.30 build sets them: NewErrorSystem on, WatchdogTimer, SnapShot and
+ * NCErrorBox off.
+ *
+ * What a person sees is 5.30's: Alt and Break together, without Ctrl or
+ * Shift, bring up a box from the Window Manager, category 5 (user1),
+ * error number &050DEAD0, "Press Stop to terminate <task>." (KillApp, or
+ * KillProg while the command window is active), with the buttons "Stop",
+ * "Cancel" and "Next Task" (Watchdog, from the Wimp's own Messages).
+ * Stop closes the task down with Wimp_CloseDown (R1 "TASK"), Cancel does
+ * nothing, Next Task asks again about the next task by slot, and after
+ * the last slot the box goes.  Wimp_SetWatchdogState turns it off and on.
+ *
+ * The key comes as 5.30's does: the Wimp claims EventV and enables
+ * Event_Keyboard (OS_Byte 14, 11), and the handler looks for key down
+ * (R1 1) of low-level key 15, Break, then reads Alt, Ctrl and Shift with
+ * OS_Byte 121.  Here every key reaches EventV from KeyV (the USB keyboard
+ * driver calls KeyV for each, and the kernel's KeyV handler raises
+ * Event_Keyboard: Kernel c.mousebuf, mouse_key_vector), so the key is
+ * seen however stuck the desktop's tasks are, as on 5.30.
+ *
+ * What is ours:
+ *
+ *  - 5.30 asks from a transient callback, which runs in whatever task was
+ *    interrupted, and Wimp_ReportError then polls the mouse with the
+ *    machine stopped.  Here the kernel's callback thread is one nothing
+ *    may keep waiting for a person (OS_Process 15), so the handler wakes
+ *    a worker of the Wimp's own (OS_Worker) and the worker asks with
+ *    Wimp_ReportError and waits for the answer.  The box is the Wimp's
+ *    own window, drawn by the compositor (c.errorbox): no task draws it,
+ *    so a task that is stuck, or holds the cooperative turn, cannot stop
+ *    it appearing or being answered.
+ *  - "The current task", 5.30's taskhandle when the key went down, is
+ *    here the cooperative task holding the turn (the one that can stop
+ *    the desktop by not polling); with none, the task that owns the
+ *    caret's window; with neither, the first task by slot.
+ *  - Stop is Wimp_CloseDown of the task, as 5.30's for any task but the
+ *    current one.  For a cooperative task it ends the program at once
+ *    (c.wimp, Wimp_CloseDown: OS_Process 3), as 5.30's OS_Exit of the
+ *    current task does; a pre-emptive task holds nobody up, and finds it
+ *    has gone at its next call to the Wimp.  The print job is aborted
+ *    first when the task is the current one (printjobrunning).
+ *  - Break makes no escape condition here (5.30's kernel makes one,
+ *    s.PMF.key DoBreakKey, which the watchdog clears with OS_Byte 124), so
+ *    there is none to clear.
+ *  - The handler and the worker live as long as the module, not from the
+ *    first task to the last; with no desktop the handler does nothing.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "string.h"
+#include "swis.h"
+#include "wimp.h"
+
+#define EVENTV          0x10L
+#define EVENT_KEYBOARD  11L
+#define KEY_BREAK       15u                 /* hdr.Keyboard, KeyNo_Break */
+
+/* s.Watchdog: the error number ("user1") and Wimp_ReportError's flags,
+ * new type (256) and category 5 (512 + 2048). */
+#define WATCHDOG_ERROR  0x050DEAD0u
+#define WATCHDOG_FLAGS  (256L + 2048L + 512L)
+
+/* The answers: 1 OK (the text form), 3 Stop, 4 Cancel, 5 Next Task. */
+#define ANSWER_OK       1L
+#define ANSWER_STOP     3L
+#define ANSWER_NEXT     5L
+
+#define TASK_WORD       0x4B534154L          /* "TASK" */
+
+extern void wimp_event_entry(void);
+extern void wimp_watchdog_entry(void);
+
+static messages_t messages = MESSAGES_INIT("Resources:$.Resources.Wimp.Messages");
+
+static void    *private_word;
+static uint32_t worker;
+static bool     claimed;
+
+/* watchdogarea: a box is up or about to be. */
+static bool     active;
+/* watchdogcodew: off, and the key that turned it off. */
+static bool     off;
+static uint32_t off_key;
+/* watchdogtask and watchdogtaskno: the task asked about (0: the current
+ * one, found by the worker) and the slot Next Task has reached (-1: none
+ * yet). */
+static int32_t  target;
+static int      taskno;
+
+static bool key_down(long internal)
+{
+  long r1 = 0;
+
+  if (_swix(OS_Byte, _INR(0, 1) | _OUT(1), 121L, internal ^ 0x80L, &r1) != NULL)
+    return false;
+  return (r1 & 0xFF) == 0xFF;
+}
+
+/* BreakWatchdogHandler: on EventV, passing every event on. */
+int wimp_event(_kernel_swi_regs *r, void *pw);
+int wimp_event(_kernel_swi_regs *r, void *pw)
+{
+  bool expected = false;
+
+  (void)pw;
+  if (r->r[0] != EVENT_KEYBOARD || r->r[1] != 1 || (unsigned)r->r[2] != KEY_BREAK)
+    return 1;
+  if (!wimp_running || __atomic_load_n(&off, __ATOMIC_ACQUIRE) || worker == 0 ||
+      __atomic_load_n(&active, __ATOMIC_ACQUIRE))
+    return 1;
+  /* Alt; not Ctrl ("only Break"), not Shift. */
+  if (!key_down(2) || key_down(1) || key_down(0))
+    return 1;
+  if (!__atomic_compare_exchange_n(&active, &expected, true, false, __ATOMIC_ACQ_REL,
+                                   __ATOMIC_ACQUIRE))
+    return 1;
+  target = 0;
+  taskno = -1;
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, (long)worker);
+  return 1;
+}
+
+/* The current task, as above.  Under the lock. */
+static wimp_task_t *current(void)
+{
+  wimp_task_t *t = wimp_coop_holder();
+
+  if (t == NULL && wimp_caretdata[0] != -1) {
+    wimp_win_t *w = wimp_win_find(wimp_caretdata[0]);
+
+    if (w != NULL)
+      t = w->owner;
+  }
+  if (t == NULL) {
+    for (int slot = 0; slot < (int)WIMP_MAX_TASKS && t == NULL; slot++)
+      t = wimp_task_in_slot(slot);
+  }
+  return t;
+}
+
+/* printjobrunning: the current task's print job, if it has one. */
+static void abort_print_job(void)
+{
+  long job = 0;
+
+  if (_swix(PDriver_CurrentJob, _OUT(0), &job) == NULL && job != 0)
+    (void)_swix(PDriver_AbortJob, _IN(0), job);
+}
+
+/* watchdogcallback: one box, and what its answer means; again for Next
+ * Task. */
+_kernel_oserror *wimp_watchdog(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *wimp_watchdog(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  while (__atomic_load_n(&active, __ATOMIC_ACQUIRE)) {
+    static _kernel_oserror err;
+    static char    buttons[64];
+    const char    *params[4] = { NULL, NULL, NULL, NULL };
+    char           name[sizeof ((wimp_task_t *)0)->name];
+    wimp_task_t   *t;
+    int32_t        handle = 0;
+    bool           is_current = false;
+    long           answer = 0;
+
+    wimp_lock();
+    t = target != 0 ? wimp_task_find(target) : current();
+    if (t != NULL) {
+      handle = t->handle;
+      memcpy(name, t->name, sizeof name);
+      name[sizeof name - 1] = '\0';
+    } else {
+      strcpy(name, "Unknown");              /* notaskname */
+    }
+    wimp_unlock();
+
+    params[0] = name;
+    err.errnum = (int)WATCHDOG_ERROR;
+    messages_text(&messages, wimp_command_window_active()
+                               ? "KillProg:Press the return key to stop the program or"
+                               : "KillApp:Press Stop to terminate %0.",
+                  err.errmess, sizeof err.errmess, params);
+    messages_text(&messages, "Watchdog:Stop,Cancel,Next Task", buttons, sizeof buttons,
+                  NULL);
+    if (_swix(Wimp_ReportError, _INR(0, 5) | _OUT(1), &err, WATCHDOG_FLAGS,
+              "Window Manager", 0L, 1L, buttons, &answer) != NULL)
+      answer = 0;
+
+    if (answer == ANSWER_NEXT) {
+      wimp_task_t *next = NULL;
+
+      /* taskloop: the next slot with a task in it. */
+      wimp_lock();
+      while (next == NULL && ++taskno < (int)WIMP_MAX_TASKS)
+        next = wimp_task_in_slot(taskno);
+      if (next != NULL)
+        target = next->handle;
+      wimp_unlock();
+      if (next != NULL)
+        continue;
+    }
+
+    /* watchdognext: the watchdog is free again whatever the answer. */
+    __atomic_store_n(&active, false, __ATOMIC_RELEASE);
+    if ((answer != ANSWER_STOP && answer != ANSWER_OK) || handle == 0)
+      break;
+    wimp_lock();
+    t = wimp_task_find(handle);
+    is_current = t != NULL && t == current();
+    wimp_unlock();
+    if (t == NULL)
+      break;
+    if (is_current)
+      abort_print_job();
+    wimp_log("Wimp: watchdog: Stop of task &%x '%s'", (unsigned)handle, name);
+    (void)_swix(Wimp_CloseDown, _INR(0, 1), (long)handle, TASK_WORD);
+    break;
+  }
+  return NULL;
+}
+
+/* Wimp_SetWatchdogState (s.Watchdog, SWIWimp_SetWatchdogState): R0 = 0
+ * turns it off with the key in R1, if it is on; anything else turns it
+ * on again, given the same key. */
+void wimp_watchdog_state(uint32_t on, uint32_t key)
+{
+  if (on == 0) {
+    if (!off) {
+      off_key = key;
+      __atomic_store_n(&off, true, __ATOMIC_RELEASE);
+    }
+  } else if (off && off_key == key) {
+    __atomic_store_n(&off, false, __ATOMIC_RELEASE);
+  }
+}
+
+void wimp_watchdog_init(void *pw)
+{
+  private_word = pw;
+  off = false;
+  active = false;
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, wimp_watchdog_entry, pw, "Wimp watchdog",
+            -1L, &worker) != NULL) {
+    worker = 0;
+    wimp_log("Wimp: no watchdog worker: Alt-Break does nothing");
+    return;
+  }
+  if (_swix(OS_Claim, _INR(0, 2), EVENTV, wimp_event_entry, pw) != NULL) {
+    wimp_log("Wimp: EventV not claimed: Alt-Break does nothing");
+    return;
+  }
+  claimed = true;
+  (void)_swix(OS_Byte, _INR(0, 1), 14L, EVENT_KEYBOARD);
+  wimp_log("Wimp: watchdog on Alt-Break (EventV, Event_Keyboard)");
+}
+
+/* The event is left enabled, as s.Wimp01:4945-4950 leaves it ("[ false"). */
+void wimp_watchdog_final(void)
+{
+  if (claimed)
+    (void)_swix(OS_Release, _INR(0, 2), EVENTV, wimp_event_entry, private_word);
+  claimed = false;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, (long)worker);
+  worker = 0;
+}

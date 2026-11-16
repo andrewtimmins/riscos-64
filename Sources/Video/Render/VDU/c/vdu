@@ -1,0 +1,1767 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* VDU (cmhg.VDUHdr): text on the screen.
+ *
+ * The kernel asks the HAL what display there is, maps the framestore and
+ * says what shape it is (OS_Screen, Sources.Kernel h.screen); this puts
+ * characters in it.  It registers as the kernel's VDU driver, and from
+ * then on everything written to the console is written to the screen as
+ * well, so the boot log and the * prompt are on the monitor and on the
+ * serial port both.
+ *
+ * This file is the text side: the system font (h.font), a cursor that
+ * moves, a line that wraps, a screen that scrolls, the control codes a
+ * line of text needs, and the pixels every other part draws through.
+ * The variables are in c.vars, the drawing in c.plot, and the SWIs the
+ * kernel passes out on VduV in c.swis (Doc.Interface.Graphics).
+ *
+ * SMP-safe: its state is under a lock of its own.  The kernel calls put
+ * with the console held, on whichever CPU is writing, so it must not
+ * wait and must not write to the console itself.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "font.h"
+#include "kernel.h"
+#include "vdu.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "VDUHdr.h"
+
+workspace_t *vdu_ws;                      /* one screen, so one of these */
+
+/* --- keeping the display in step with the cache -------------------------- */
+
+/* The framestore is cached (Sources.Kernel c.mmu, ATTR_SCREEN), because
+ * a driver reads the screen as much as it writes it: scrolling moves it,
+ * OS_ReadPoint asks what is at a pixel, sprites are grabbed off it, and
+ * the pointer saves what it covers.  On real hardware scrolling took a
+ * second and a half a line, and an uncached framestore was half of why;
+ * the other half was memcpy and memmove moving a byte at a time, which
+ * they no longer do (Sources.Lib CLib c.string).  The self-test measures
+ * both and says so in the boot log, so a machine where this is slow
+ * again says which half it is.
+ *
+ * The price is that the VideoCore reads the framestore out of memory and
+ * knows nothing of the ARM's caches, so whatever has been written has to
+ * be cleaned out to memory before it can be shown. */
+static bool pending;
+
+/* The data cache line, in bytes: read once when the module starts
+ * (vdu_init), not on every clean, which was a system register read for
+ * every pixel drawn. */
+static unsigned vdu_cache_line = 4;      /* the smallest there is, until vdu_init */
+
+/* The cache line, out of CTR_EL0: its DminLine is the log2 of the line
+ * in words. */
+static unsigned cache_line(void)
+{
+  uint64_t ctr;
+
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  return 4u << ((ctr >> 16) & 0xFu);
+}
+
+/* Clean what has been written out to memory, so that the VideoCore reads
+ * what is there and not what was there.  Clean, not invalidate: the
+ * display only ever reads.
+ *
+ * What has been written to the screen is cleaned out of the cache as it
+ * is written, a run at a time, and the barrier is left until the end.
+ *
+ * It used to keep the lowest and highest byte touched and clean
+ * everything between them at the end.  That is every line of the screen
+ * as soon as anything near the top and anything near the bottom has
+ * changed, which during a drag is twice the work of the drawing itself:
+ * measured at 28% of the time a composite takes. */
+static void dirty(const void *from, uint64_t bytes)
+{
+  uint64_t at = (uint64_t)(uintptr_t)from;
+  uint64_t end = at + bytes;
+  unsigned line = vdu_cache_line;
+
+  for (at &= ~(uint64_t)(line - 1); at < end; at += line)
+    __asm__ volatile("dc cvac, %0" : : "r"(at) : "memory");
+  pending = true;
+}
+
+static void flush(void)
+{
+  if (!pending)
+    return;
+  __asm__ volatile("dsb sy" : : : "memory");
+  pending = false;
+}
+
+/* Its own state, under a lock of its own (h.vdu). */
+static volatile int held;
+
+/* Who holds it: the CPU (MPIDR_EL1's Aff0) and where it was taken from,
+ * cleared on release.  Nothing reads it; a hung machine's monitor can. */
+volatile uint64_t vdu_lock_holder[2];
+
+/* And which thread, for vdu_settle: a thread that already holds the lock
+ * and writes to the console must not wait for the lock it holds; and for
+ * vdu_lock, which lets the thread holding the lock take it again. */
+static volatile uint64_t holder_thread;
+
+/* How many times the holder has the lock: vdu_lock by the thread that
+ * already holds it adds one and vdu_unlock takes one off, and only the
+ * last lets it go (h.vdu, vdu_lock).  So an OS_RemoveCursors, which now
+ * keeps the lock until its OS_RestoreCursors (c.swis), can be followed
+ * by the VDU's own SWIs from the same thread: they nest instead of
+ * waiting for themselves.  Read and written only by the holder. */
+volatile uint64_t vdu_lock_nest;
+
+static inline void holder(uint64_t from)
+{
+  uint64_t mpidr;
+
+  __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+  vdu_lock_holder[0] = mpidr & 0xFF;
+  vdu_lock_holder[1] = from;
+  holder_thread = _kernel_thread_handle();
+}
+
+/* --- runs that came while the lock was held --------------------------------
+ *
+ * The console's lock is the inner one (Doc.Memories.the-console-lock-is-
+ * the-inner-one): the kernel enters vdu_put_run holding it, with
+ * interrupts masked, and nothing may wait there.  So when this module's
+ * lock is busy the run is not drawn by its writer but kept here, and
+ * whoever holds the lock draws it before letting go (vdu_unlock), and
+ * whoever takes the lock draws it before anything else (taken), so that
+ * a writer's runs and its SWIs reach the screen in the order it made
+ * them.
+ *
+ * One queue, in the order the runs came, rather than one for each CPU.
+ * Every run is added under the console's lock, which puts them all in one
+ * order already, and a thread whose run was queued on one CPU may be on
+ * another by the time it writes again: with a queue for each CPU,
+ * drained in CPU order, its second run could be drawn before its first.
+ *
+ * Each run keeps the workspace it was written for (vdu_cur, which is the
+ * writer's and is read without the lock), because the thread that draws
+ * it is not the one that wrote it.  Bounded: a run either fits whole or
+ * is refused whole, so that a refused run offered again later cannot have
+ * another writer's bytes land in the middle of one of its VDU sequences;
+ * the kernel's writer then waits for room with its interrupts enabled
+ * (Sources.Kernel c.console, console_write).
+ *
+ * Its own small lock masks interrupts and is held across nothing but a
+ * copy in or out, never across drawing, so an interrupt on the CPU that
+ * is drawing can still queue a run. */
+#define QUEUE_BYTES 16384u
+#define QUEUE_RUNS  512u
+
+typedef struct {
+  workspace_t *w;                         /* where the bytes go */
+  uint32_t     length;
+} queued_run_t;
+
+static struct {
+  volatile int  lock;
+  queued_run_t  run[QUEUE_RUNS];
+  unsigned      first_run, runs;          /* a ring of runs */
+  uint8_t       byte[QUEUE_BYTES];
+  unsigned      first_byte, bytes;        /* a ring of their bytes */
+  volatile int  drawing;                  /* a run taken out and not yet drawn */
+} queue;
+
+/* What a stopped machine's monitor reads, and *CPUs prints (the driver's
+ * counts entry, Sources.Kernel h.screen): runs queued, bytes queued,
+ * bytes put_run refused because the queue was full, calls of vdu_lock
+ * made with interrupts masked (which the rule says there are none of;
+ * one here is a caller to find), and sleeps in vdu_lock that OS_Clock 3
+ * refused (Doc.Memories.the-console-lock-is-the-inner-one). */
+volatile uint64_t vdu_queue_counts[5];
+
+static uint64_t queue_lock(void)
+{
+  uint64_t daif;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  while (__atomic_exchange_n(&queue.lock, 1, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&queue.lock, __ATOMIC_RELAXED) != 0)
+      ;
+  return daif;
+}
+
+static void queue_unlock(uint64_t daif)
+{
+  __atomic_store_n(&queue.lock, 0, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+static bool queue_empty(void)
+{
+  return __atomic_load_n(&queue.runs, __ATOMIC_SEQ_CST) == 0;
+}
+
+/* A run, whole or not at all; how much was taken, n or 0.  Whole,
+ * because the console offers a refused run again later (console_write),
+ * and a run split here would have other writers' runs queued between its
+ * halves: with both on the screen, their bytes would become the missing
+ * parameters of its VDU sequence.  The console never hands over more
+ * than CONSOLE_PIECE at a time, far less than the queue holds. */
+static size_t queue_add(workspace_t *w, const uint8_t *bytes, size_t n)
+{
+  uint64_t daif = queue_lock();
+  size_t   take = QUEUE_BYTES - queue.bytes >= n ? n : 0;
+
+  if (take > 0) {
+    queued_run_t *last = queue.runs > 0
+        ? &queue.run[(queue.first_run + queue.runs - 1) % QUEUE_RUNS] : NULL;
+
+    if (last != NULL && last->w == w) {
+      last->length += (uint32_t)take;     /* the same writer's target: one run */
+    } else if (queue.runs < QUEUE_RUNS) {
+      queue.run[(queue.first_run + queue.runs) % QUEUE_RUNS].w = w;
+      queue.run[(queue.first_run + queue.runs) % QUEUE_RUNS].length = (uint32_t)take;
+      __atomic_store_n(&queue.runs, queue.runs + 1, __ATOMIC_SEQ_CST);
+      vdu_queue_counts[0]++;
+    } else {
+      take = 0;
+    }
+    for (size_t i = 0; i < take; i++)
+      queue.byte[(queue.first_byte + queue.bytes + i) % QUEUE_BYTES] = bytes[i];
+    queue.bytes += (unsigned)take;
+    vdu_queue_counts[1] += take;
+  }
+  if (take < n)
+    vdu_queue_counts[2] += n - take;
+  queue_unlock(daif);
+  return take;
+}
+
+/* Up to most bytes of the oldest run, out of the queue: how many, and
+ * where they go in *w.  drawing is set before the queue can look empty,
+ * so that vdu_settle does not take an empty queue for a drawn one. */
+static size_t queue_take(workspace_t **w, uint8_t *out, size_t most)
+{
+  uint64_t      daif = queue_lock();
+  queued_run_t *r;
+  size_t        k;
+
+  if (queue.runs == 0) {
+    queue_unlock(daif);
+    return 0;
+  }
+  __atomic_store_n(&queue.drawing, 1, __ATOMIC_SEQ_CST);
+  r = &queue.run[queue.first_run];
+  k = r->length < most ? r->length : most;
+  *w = r->w;
+  for (size_t i = 0; i < k; i++)
+    out[i] = queue.byte[(queue.first_byte + i) % QUEUE_BYTES];
+  queue.first_byte = (unsigned)((queue.first_byte + k) % QUEUE_BYTES);
+  queue.bytes -= (unsigned)k;
+  r->length -= (uint32_t)k;
+  if (r->length == 0) {
+    queue.first_run = (queue.first_run + 1) % QUEUE_RUNS;
+    __atomic_store_n(&queue.runs, queue.runs - 1, __ATOMIC_SEQ_CST);
+  }
+  queue_unlock(daif);
+  return k;
+}
+
+static void draw_run(workspace_t *w, const uint8_t *bytes, size_t n);
+
+/* Everything queued, drawn in order, with the lock held.  The copy out is
+ * a piece at a time so that the queue's own lock, which masks interrupts,
+ * is never held while anything is drawn. */
+static void drain(void)
+{
+  uint8_t      piece[256];
+  workspace_t *w = NULL;
+  size_t       k;
+
+  while ((k = queue_take(&w, piece, sizeof piece)) > 0)
+    draw_run(w, piece, k);
+  __atomic_store_n(&queue.drawing, 0, __ATOMIC_SEQ_CST);
+}
+
+/* The lock has just been taken: whatever was queued while somebody else
+ * had it goes first, so that it is drawn before anything this holder
+ * does (the order a writer's runs and its SWIs were made in), and a
+ * pointer shape asked for without the lock is put in place (c.pointer,
+ * vdu_pointer_request). */
+static void taken(uint64_t from)
+{
+  holder(from);
+  drain();
+  vdu_pointer_apply();
+}
+
+bool vdu_queue_waiting(void)
+{
+  return !queue_empty();
+}
+
+/* The driver's counts (Sources.Kernel h.screen, screen_driver_t.counts). */
+static void vdu_counts(void *handle, uint64_t out[5])
+{
+  (void)handle;
+  for (unsigned i = 0; i < 5; i++)
+    out[i] = vdu_queue_counts[i];
+}
+
+/* Whether the caller's interrupts are enabled (DAIF.I, bit 7, clear). */
+static bool interrupts_on(void)
+{
+  uint64_t daif;
+
+  __asm__ volatile("mrs %0, daif" : "=r"(daif));
+  return (daif & (1u << 7)) == 0;
+}
+
+void vdu_lock(void)
+{
+  unsigned spun = 0;
+  bool     on = interrupts_on();
+  uint64_t self = _kernel_thread_handle();
+
+  /* The holder taking it again: one more level, and nothing drawn.  What
+   * was queued meanwhile waits for the outermost vdu_unlock, so that
+   * nothing is drawn in the middle of a bracket a caller holds round its
+   * own writes to the screen (the Font Manager's, c.swis).  A context
+   * with no thread (handle 0), or with interrupts masked (an exception
+   * taken on the holder's CPU, which carries the holder's handle), is
+   * never taken for the holder: it spins and is counted as before. */
+  if (self != 0 && on && __atomic_load_n(&held, __ATOMIC_ACQUIRE) != 0 &&
+      holder_thread == self) {
+    vdu_lock_nest++;
+    return;
+  }
+
+  /* Never with interrupts masked: that is the rule this lock lives by
+   * (Doc.Memories.the-console-lock-is-the-inner-one).  The kernel's
+   * console entry and the pointer ticker only try it, and OS_Byte 106,
+   * which arrives masked, never waits for it (c.swis, vdu_service).  A
+   * masked call is counted, so that a new one shows in *CPUs and in a
+   * stopped machine's dump rather than as a silent spin. */
+  if (!on)
+    vdu_queue_counts[3]++;
+  /* A spin, then a sleep, as wimp_lock spins and then sleeps
+   * (Desktop.Wimp c.task): the holder runs with interrupts enabled and
+   * can be descheduled, and a spinner that never gives the CPU up can
+   * keep it from finishing.  OS_Clock 3, 0.1 ms on the monotonic clock,
+   * which a kernel thread may use; OS_Thread 5 (Yield) is for programs
+   * and does nothing for anyone else.  A sleep refused (the thread is
+   * being stopped) is counted, and the spin carries on. */
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    if (++spun >= 256u) {
+      spun = 0;
+      if (on && _swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, 100000L) != NULL)
+        vdu_queue_counts[4]++;
+    }
+  vdu_lock_nest = 1;
+  taken((uint64_t)(uintptr_t)__builtin_return_address(0));
+}
+
+/* Never recursive: the console's entry and the ticker try it from
+ * wherever they are, and a holder's own console output is queued and
+ * drawn by its outermost vdu_unlock, as anyone else's is. */
+bool vdu_trylock(void)
+{
+  if (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    return false;
+  vdu_lock_nest = 1;
+  taken((uint64_t)(uintptr_t)__builtin_return_address(0));
+  return true;
+}
+
+/* Something outside this module has written to the framestore with the
+ * lock held, and cleaned the lines itself (the Font Manager, between
+ * OS_RemoveCursors and OS_RestoreCursors): the barrier that makes the
+ * cleaning complete is the outermost vdu_unlock's (flush), as for what
+ * this module writes. */
+void vdu_flush_pending(void)
+{
+  pending = true;
+}
+
+/* How many levels of the lock OS_RemoveCursors has taken that its
+ * OS_RestoreCursors has not given back (c.swis).  Only the lock's holder
+ * reads or writes it, under the lock, so it is the holder's own count. */
+unsigned vdu_bracket_levels;
+
+/* The lock let go of, every level and OS_RemoveCursors's bracket, if the
+ * calling thread holds it: for Service_ProcessEnded, issued on the thread
+ * whose task has ended, which may have ended inside one of this module's
+ * SWIs (a fault on the caller's block: the kernel ends the task there and
+ * the SWI never returns) or between an OS_RemoveCursors and its
+ * OS_RestoreCursors.  As the Window Manager lets its own go (Desktop.Wimp
+ * c.task, wimp_unlock_if_ended_holder); otherwise every later caller
+ * waits for a thread that has gone (12/11/2026, Impression Publisher).
+ * True if it was held. */
+bool vdu_unlock_if_ended_holder(void)
+{
+  uint64_t self = _kernel_thread_handle();
+
+  if (self == 0 || __atomic_load_n(&held, __ATOMIC_ACQUIRE) == 0 || holder_thread != self)
+    return false;
+  vdu_bracket_levels = 0;
+  vdu_lock_nest = 1;
+  vdu_unlock();
+  return true;
+}
+
+/* Every level let go and taken back to the same depth (h.vdu): for a
+ * mode change by a thread holding OS_RemoveCursors's bracket, which lets
+ * the lock go round GraphicsV and Service_ModeChange (c.modes).  The
+ * bracket's count goes with the levels and comes back with them, so that
+ * another thread's OS_RestoreCursors in the gap, with no OS_RemoveCursors
+ * of its own, gives back nothing (c.swis). */
+uint64_t vdu_lock_release_all(void)
+{
+  uint64_t depth = vdu_lock_nest | ((uint64_t)vdu_bracket_levels << 32);
+
+  vdu_bracket_levels = 0;
+  vdu_lock_nest = 1;
+  vdu_unlock();
+  return depth;
+}
+
+void vdu_lock_retake(uint64_t depth)
+{
+  vdu_lock();
+  vdu_lock_nest = depth & 0xFFFFFFFFu;
+  vdu_bracket_levels = (unsigned)(depth >> 32);
+}
+
+void vdu_unlock(void)
+{
+  /* An inner level: one fewer, and the lock kept. */
+  if (vdu_lock_nest > 1) {
+    vdu_lock_nest--;
+    return;
+  }
+  vdu_lock_nest = 0;
+  /* What was queued while this was held is drawn before the lock goes,
+   * and the queue is looked at again after it has gone: a run queued
+   * between the drain and the release found the lock busy and left its
+   * bytes for the holder, and its writer's own try (vdu_put_run) may have
+   * come before the release.  One of the two sees the other, because
+   * both sides put a full barrier between their write and their read. */
+  for (;;) {
+    drain();
+    flush();
+    vdu_lock_holder[0] = vdu_lock_holder[1] = 0;
+    holder_thread = 0;
+    __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (queue_empty() && !vdu_pointer_requested()) {
+      /* A display that draws its own pointer is told of a new shape
+       * now, with the lock let go, if this caller's interrupts allow an
+       * outcall at all; otherwise the next unlock or the ticker does it
+       * (c.pointer, vdu_pointer_tell).  The palette entries that have
+       * changed go to the display the same way (c.palette). */
+      if (interrupts_on()) {
+        if (vdu_set_pal_pending())
+          vdu_set_pal_flush();
+        vdu_pointer_tell();
+        if (vdu_palette_unsent())
+          vdu_palette_push();
+      }
+      return;
+    }
+    if (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+      return;                             /* its new holder draws it */
+    vdu_lock_nest = 1;
+    holder((uint64_t)(uintptr_t)__builtin_return_address(0));
+    vdu_pointer_apply();
+  }
+}
+
+/* The kernel's settle (Sources.Kernel h.screen): back once everything
+ * queued so far is drawn.  Called with interrupts enabled and the
+ * console not held, so it may wait for the lock; taking it draws the
+ * queue, and a holder that is drawing it lets go only once it has.
+ *
+ * A thread already holding the lock that writes to the console is not
+ * made to wait for itself.  It holds it between SWIs, never inside this
+ * module's drawing (nothing here writes to the console with the lock
+ * held), and that is OS_RemoveCursors's bracket (c.swis): a program that
+ * takes the cursors off and then sets a graphics window with VDU 24 and
+ * plots must find the window set, as on RISC OS.  So what is queued is
+ * drawn now, in the order it came, its own run with it; anything else
+ * queued meanwhile would otherwise wait for its outermost
+ * OS_RestoreCursors. */
+/* After a writer's run has been drawn (h.screen, written): the mode
+ * change a VDU 22 in it asked for, made here, on the writer's thread with
+ * interrupts enabled and nothing held, its error going back as the
+ * writing SWI's, as SYN's goes back from OS_WriteC (VduBadExit,
+ * s.vdu.vdudriver:615-621). */
+static const void *vdu_written(void *handle)
+{
+  (void)handle;
+  return vdu_mode_run_pending();
+}
+
+static void vdu_settle(void *handle)
+{
+  (void)handle;
+  if (queue_empty() && __atomic_load_n(&queue.drawing, __ATOMIC_SEQ_CST) == 0)
+    return;
+  if (__atomic_load_n(&held, __ATOMIC_RELAXED) != 0 &&
+      holder_thread == _kernel_thread_handle() && holder_thread != 0) {
+    drain();
+    return;
+  }
+  vdu_lock();
+  vdu_unlock();
+}
+
+/* For a screen this module cannot draw on. */
+static _kernel_oserror bad_depth = { 0x4DA,
+    "VDU: this display has a depth the VDU driver cannot draw on" };
+
+/* White on black, which is what a RISC OS machine starts up as. */
+#define COLOUR_WHITE 0xFFFFFFFFu
+#define COLOUR_BLACK 0x00000000u
+
+/* --- pixels -------------------------------------------------------------- */
+
+/* Bytes written to the framestore, cleaned out to memory. */
+void vdu_dirty(const screen_t *s, const void *from, uint64_t bytes)
+{
+  if (s->device)
+    dirty(from, bytes);
+}
+
+/* A pixel of this target, from red, green and blue. */
+uint32_t vdu_pixel(const screen_t *s, uint32_t r, uint32_t g, uint32_t b)
+{
+  /* At eight bits a pixel the pixel is a palette entry: the display's
+   * nearest (c.palette). */
+  if (s->depth == 8)
+    return vdu_palette_nearest(r, g, b);
+  /* Shallower, only ever a sprite output is switched to: the nearest
+   * entry of the depth's default palette, which is what a sprite with no
+   * palette of its own means by its colour numbers (c.palette,
+   * vdu_palette_default_entry).  Nothing in the driver asks for a colour
+   * this way below eight bits, where a GCOL is the colour number itself
+   * (c.plot, setcol10), so this is here for completeness only. */
+  if (s->depth < 8) {
+    unsigned l2 = vdu_log2bpp(s->depth), best = 0;
+    uint32_t best_d = 0xFFFFFFFFu;
+
+    for (unsigned i = 0; i < (1u << s->depth); i++) {
+      uint32_t e = vdu_palette_default_entry(l2, i);
+      int32_t  dr = (int32_t)((e >> 8) & 0xFFu) - (int32_t)r;
+      int32_t  dg = (int32_t)((e >> 16) & 0xFFu) - (int32_t)g;
+      int32_t  db = (int32_t)((e >> 24) & 0xFFu) - (int32_t)b;
+      uint32_t d = (uint32_t)(dr * dr + dg * dg + db * db);
+
+      if (d < best_d) {
+        best_d = d;
+        best = i;
+      }
+    }
+    return best;
+  }
+  if (s->order == 0) {                    /* blue first */
+    uint32_t t = r;
+    r = b;
+    b = t;
+  }
+  if (s->depth == 16)
+    return (r >> 3) << 11 | (g >> 2) << 5 | (b >> 3);
+  return r << 16 | g << 8 | b;
+}
+
+/* One pixel.  Below eight bits a pixel the pixel is a field of its word
+ * (h.vdu, vdu_pixel_word), read, changed and written back. */
+void vdu_put_pixel(const screen_t *s, unsigned x, unsigned y, uint32_t colour)
+{
+  uint8_t *at;
+
+  if (s->depth < 8) {
+    unsigned  shift;
+    uint32_t  mask, *word;
+
+    if (!vdu_depth_drawn(s->depth))
+      return;
+    word = vdu_pixel_word(s, x, y, &shift, &mask);
+    *word = (*word & ~mask) | ((colour << shift) & mask);
+    if (s->device)
+      dirty(word, 4);
+    return;
+  }
+  at = s->base + (int64_t)y * s->step + (int64_t)x * (s->depth / 8);
+  if (s->depth == 32)
+    *(volatile uint32_t *)at = colour;
+  else if (s->depth == 16)
+    *(volatile uint16_t *)at = (uint16_t)colour;
+  else if (s->depth == 8)
+    *(volatile uint8_t *)at = (uint8_t)colour;
+  /* Cleaned after the store, not before it: a clean before the write
+   * leaves the new value in the cache, and the display, which reads
+   * memory, may show the old one (as c.hline does it). */
+  if (s->device)
+    dirty(at, s->depth / 8);
+}
+
+/* What is at a pixel, for OS_ReadPoint. */
+uint32_t vdu_get_pixel(const screen_t *s, unsigned x, unsigned y)
+{
+  const uint8_t *at;
+
+  if (s->depth < 8) {
+    unsigned  shift;
+    uint32_t  mask;
+    uint32_t *word;
+
+    if (!vdu_depth_drawn(s->depth))
+      return 0;
+    word = vdu_pixel_word(s, x, y, &shift, &mask);
+    return (*(const volatile uint32_t *)word & mask) >> shift;
+  }
+  at = s->base + (int64_t)y * s->step + (int64_t)x * (s->depth / 8);
+  if (s->depth == 32)
+    return *(const volatile uint32_t *)at;
+  if (s->depth == 16)
+    return *(const volatile uint16_t *)at;
+  if (s->depth == 8)
+    return *(const volatile uint8_t *)at;
+  return 0;
+}
+
+/* Eight bytes, through a pointer the compiler assumes nothing about:
+ * aligned for the stores, which go to the framestore's eight-byte
+ * boundaries, and on any byte for the loads, which come from a sprite's
+ * rows in ordinary memory, where an unaligned load is one load. */
+typedef uint64_t dword_t __attribute__((may_alias));
+typedef uint64_t udword_t __attribute__((may_alias, aligned(1)));
+
+/* n words of one colour, from a word boundary.  The framestore is
+ * cached, so a store is to the cache either way; what costs is the
+ * number of stores, and a 32 bit loop is twice as many as this.  Up to
+ * an eight-byte boundary a word at a time, then four doublewords a
+ * turn, which the compiler pairs into STPs, then what is left. */
+void vdu_fill_words(uint32_t *at, uint64_t n, uint32_t colour)
+{
+  uint64_t two = (uint64_t)colour << 32 | colour;
+  dword_t *d;
+
+  if (n > 0 && ((uintptr_t)at & 7u) != 0) {
+    *at++ = colour;
+    n--;
+  }
+  d = (dword_t *)(void *)at;
+  for (; n >= 8; n -= 8, d += 4) {
+    d[0] = two;
+    d[1] = two;
+    d[2] = two;
+    d[3] = two;
+  }
+  for (; n >= 2; n -= 2)
+    *d++ = two;
+  if (n != 0)
+    *(uint32_t *)(void *)d = colour;
+}
+
+/* A row of pixels copied, for a sprite put 1:1 (c.putscaled,
+ * row_block_move) and for the block copy (c.blockcopy).  The CLib's memcpy goes eight bytes at a time only
+ * when both ends meet an eight-byte boundary together, and copies a
+ * byte at a time otherwise: a window at an odd pixel on a 32 bit screen
+ * is four bytes out of step with its buffer, so half the places a
+ * window can be were copied a byte at a time.  Here the destination is
+ * brought to its boundary with halfword and word stores and the source
+ * is read with unaligned loads, which ordinary memory allows; a sprite
+ * is never in device memory. */
+__attribute__((target("no-strict-align")))
+void vdu_copy_row(uint8_t *out, const uint8_t *in, uint64_t bytes)
+{
+  dword_t *d;
+
+  /* A row of eight-bit pixels can start and end on any byte (the block
+   * copy's, c.blockcopy): a byte first to bring the destination to a
+   * halfword, and one last, below. */
+  if (bytes >= 1 && ((uintptr_t)out & 1u) != 0) {
+    *out++ = *in++;
+    bytes--;
+  }
+  if (bytes >= 2 && ((uintptr_t)out & 2u) != 0) {
+    *(uint16_t *)(void *)out = *(const uint16_t *)(const void *)in;
+    out += 2;
+    in += 2;
+    bytes -= 2;
+  }
+  if (bytes >= 4 && ((uintptr_t)out & 4u) != 0) {
+    *(uint32_t *)(void *)out = *(const uint32_t *)(const void *)in;
+    out += 4;
+    in += 4;
+    bytes -= 4;
+  }
+  d = (dword_t *)(void *)out;
+  for (; bytes >= 32; bytes -= 32, d += 4, in += 32) {
+    const udword_t *s = (const udword_t *)(const void *)in;
+    uint64_t        a = s[0], b = s[1], c = s[2], e = s[3];
+
+    d[0] = a;
+    d[1] = b;
+    d[2] = c;
+    d[3] = e;
+  }
+  for (; bytes >= 8; bytes -= 8, in += 8)
+    *d++ = *(const udword_t *)(const void *)in;
+  out = (uint8_t *)d;
+  if (bytes >= 4) {
+    *(uint32_t *)(void *)out = *(const uint32_t *)(const void *)in;
+    out += 4;
+    in += 4;
+    bytes -= 4;
+  }
+  if (bytes >= 2) {
+    *(uint16_t *)(void *)out = *(const uint16_t *)(const void *)in;
+    out += 2;
+    in += 2;
+    bytes -= 2;
+  }
+  if (bytes >= 1)
+    *out = *in;
+}
+
+/* A row moved within the same memory, where the two may overlap: the
+ * block copy's (c.blockcopy), which moves a window by any number of
+ * pixels.  memmove goes eight bytes at a time only when both ends agree
+ * on an eight-byte boundary, so a window moved by an odd number of
+ * pixels at 32 bits a pixel was moved a byte at a time.  Forwards is
+ * vdu_copy_row, which reads each 32 bytes before it writes them and so
+ * is safe while the destination is below the source; backwards, the
+ * same from the end.  Ordinary memory only, as vdu_copy_row: the
+ * framestore is mapped as normal memory (Sources.Kernel c.mmu,
+ * ATTR_SCREEN). */
+__attribute__((target("no-strict-align")))
+void vdu_move_row(uint8_t *out, const uint8_t *in, uint64_t bytes)
+{
+  if (out <= in || out >= in + bytes) {
+    vdu_copy_row(out, in, bytes);
+    return;
+  }
+  out += bytes;
+  in += bytes;
+  while (bytes > 0 && ((uintptr_t)out & 7u) != 0) {
+    *--out = *--in;
+    bytes--;
+  }
+  for (; bytes >= 32; bytes -= 32) {
+    const udword_t *s;
+    dword_t        *d;
+    uint64_t        a, b, c, e;
+
+    out -= 32;
+    in -= 32;
+    s = (const udword_t *)(const void *)in;
+    d = (dword_t *)(void *)out;
+    a = s[0];
+    b = s[1];
+    c = s[2];
+    e = s[3];
+    d[3] = e;
+    d[2] = c;
+    d[1] = b;
+    d[0] = a;
+  }
+  for (; bytes >= 8; bytes -= 8) {
+    out -= 8;
+    in -= 8;
+    *(dword_t *)(void *)out = *(const udword_t *)(const void *)in;
+  }
+  while (bytes-- > 0)
+    *--out = *--in;
+}
+
+/* A run of one colour: clearing, and the gaps in a character.  A row at
+ * a time, not a pixel at a time: clearing a 1024 by 768 screen is
+ * 786,432 pixels, and going through vdu_put_pixel for each of them is
+ * 786,432 bounds checks, depth tests and marks of the changed range for
+ * what is one run of bytes on each of 768 rows. */
+void vdu_fill(const screen_t *s, unsigned x, unsigned y, unsigned width,
+                 unsigned height, uint32_t colour)
+{
+  unsigned bytes = s->depth / 8;
+  unsigned right, bottom;
+
+  if (!vdu_depth_drawn(s->depth) || width == 0 || height == 0)
+    return;
+  if (x >= s->width || y >= s->height)
+    return;
+  right = x + width > s->width ? s->width : x + width;
+  bottom = y + height > s->height ? s->height : y + height;
+  if (s->depth < 8) {
+    /* Below a byte a pixel, a sprite's: the run's first and last words
+     * masked to the pixels it covers and the words between stored whole,
+     * as NewHLine does (c.hline), with the colour replicated across the
+     * word (SetCol10, c.ecf). */
+    unsigned l2 = vdu_log2bpp(s->depth), xs = 5u - l2;
+    uint32_t word = colour & ((1u << s->depth) - 1u);
+
+    for (unsigned shift = s->depth; shift < 32; shift <<= 1)
+      word |= word << shift;
+    for (unsigned row = y; row < bottom; row++) {
+      uint32_t *base = (uint32_t *)(void *)(s->base + (int64_t)row * s->step);
+      unsigned  w0 = x >> xs, w1 = (right - 1u) >> xs;
+      uint32_t  lmask = 0xFFFFFFFFu << ((x << l2) & 31u);
+      uint32_t  rmask = (uint32_t)~(~(uint64_t)0 << ((((right - 1u) << l2) & 31u) + s->depth));
+
+      if (w0 == w1) {
+        base[w0] = (base[w0] & ~(lmask & rmask)) | (word & lmask & rmask);
+      } else {
+        base[w0] = (base[w0] & ~lmask) | (word & lmask);
+        for (unsigned i = w0 + 1u; i < w1; i++)
+          base[i] = word;
+        base[w1] = (base[w1] & ~rmask) | (word & rmask);
+      }
+      if (s->device)
+        dirty(base + w0, (uint64_t)(w1 - w0 + 1u) * 4u);
+    }
+    return;
+  }
+  for (unsigned row = y; row < bottom; row++) {
+    uint8_t *at = s->base + (int64_t)row * s->step + (int64_t)x * bytes;
+
+    if (s->depth == 32) {
+      vdu_fill_words((uint32_t *)(void *)at, right - x, colour);
+    } else if (s->depth == 8) {
+      /* Four pixels a word: up to a word boundary a byte at a time, then
+       * words, then what is left. */
+      uint8_t *p = at;
+      unsigned n = right - x;
+      uint32_t word = (colour & 0xFFu) * 0x01010101u;
+
+      while (n > 0 && ((uintptr_t)p & 3u) != 0) {
+        *p++ = (uint8_t)colour;
+        n--;
+      }
+      vdu_fill_words((uint32_t *)(void *)p, n / 4u, word);
+      p += n & ~3u;
+      for (unsigned i = 0; i < (n & 3u); i++)
+        p[i] = (uint8_t)colour;
+    } else {
+      /* Two pixels a word: an odd pixel at either end on its own. */
+      uint16_t *p = (uint16_t *)(void *)at;
+      unsigned  n = right - x;
+
+      if (n > 0 && ((uintptr_t)p & 2u) != 0) {
+        *p++ = (uint16_t)colour;
+        n--;
+      }
+      vdu_fill_words((uint32_t *)(void *)p, n / 2u,
+                     (colour & 0xFFFFu) << 16 | (colour & 0xFFFFu));
+      if ((n & 1u) != 0)
+        p[n - 1] = (uint16_t)colour;
+    }
+    /* After the row is written, not before: the clean has to follow the
+     * stores or the display can be shown what was there (c.hline). */
+    if (s->device)
+      dirty(at, (uint64_t)(right - x) * bytes);
+  }
+}
+
+/* A row of pixels, each its own colour as vdu_pixel gives them: the
+ * splash's turning cog is composed off the screen and copied with this a
+ * row at a time straight after a VSync (c.splash), so the screen never
+ * shows it half drawn (10/11/2026: drawn on the screen, it flickered). */
+void vdu_put_row(const screen_t *s, unsigned x, unsigned y, const uint32_t *colours, unsigned n)
+{
+  unsigned bytes = s->depth / 8;
+  uint8_t *at;
+
+  if (!vdu_depth_drawn(s->depth) || n == 0 || x >= s->width || y >= s->height)
+    return;
+  if (x + n > s->width)
+    n = s->width - x;
+  if (s->depth < 8) {
+    for (unsigned i = 0; i < n; i++)
+      vdu_put_pixel(s, x + i, y, colours[i]);
+    return;
+  }
+  at = s->base + (int64_t)y * s->step + (int64_t)x * bytes;
+  if (s->depth == 32) {
+    uint32_t *p = (uint32_t *)(void *)at;
+    for (unsigned i = 0; i < n; i++)
+      p[i] = colours[i];
+  } else if (s->depth == 8) {
+    for (unsigned i = 0; i < n; i++)
+      at[i] = (uint8_t)colours[i];
+  } else {
+    uint16_t *p = (uint16_t *)(void *)at;
+    for (unsigned i = 0; i < n; i++)
+      p[i] = (uint16_t)colours[i];
+  }
+  if (s->device)
+    dirty(at, (uint64_t)n * bytes);
+}
+
+/* --- the text screen ----------------------------------------------------- */
+
+/* One character in the character grid, at the text cursor: the whole
+ * cell, ink in the text foreground and the rest in the background, a row
+ * at a time through the same expansion VDU 5 uses (c.vdu5; Kernel
+ * s.vdu.vduwrch, TimWrch and Wrch32bit / Wrch16bit). */
+static void draw_character(workspace_t *w, unsigned c)
+{
+  vdu5_char(w, c, (int)(w->x * FONT_WIDTH), (int)(w->y * FONT_HEIGHT), NULL, false);
+}
+
+/* Everything up a line, and the bottom line cleared: three megabytes on
+ * a 1024 by 768 screen, moved by memmove and cleaned out to memory
+ * afterwards.  Both of those move eight bytes at a time (Sources.Lib
+ * CLib c.string), which is what makes this bearable at all; a screen
+ * that scrolls often will want the hardware's help instead, which is
+ * what the VideoCore's virtual offset is for (a later slice). */
+/* SetClipBoxToFullScreen (Kernel s.vdu.vduswis:1456-1475): the changed
+ * box (OS_ChangedBox) becomes the whole screen, as the original makes it
+ * for a scroll (s.vdu.vduwrch:1515-1516) and a clear (s.vdu.vdugrafk:
+ * 375-377), which move or fill more than any one character. */
+static void changed_box_full(workspace_t *w)
+{
+  if (vdu_box_on()) {
+    vdu_note_changed(0, 0);
+    vdu_note_changed((int)w->s.width - 1, (int)w->s.height - 1);
+  }
+}
+
+static void scroll(workspace_t *w)
+{
+  const screen_t *s = &w->s;
+  uint64_t        line = (uint64_t)FONT_HEIGHT * s->pitch;
+  uint64_t        kept = (uint64_t)s->rows * FONT_HEIGHT * s->pitch - line;
+
+  changed_box_full(w);
+
+  /* Only the framestore is scrolled by moving it: a sprite being drawn
+   * into is never scrolled by the Wimp, and writing a slower move that
+   * nothing uses would be writing it for nothing.  Say what is not
+   * done: the text in a sprite rolls round instead of scrolling. */
+  if (!s->device) {
+    vdu_fill(s, 0, (s->rows - 1) * FONT_HEIGHT, s->width, FONT_HEIGHT, w->background);
+    return;
+  }
+  memmove(s->base, s->base + line, (size_t)kept);
+  /* Cleaned after the move, as every write is (vdu_put_pixel). */
+  dirty(s->base, kept);
+  vdu_fill(s, 0, (s->rows - 1) * FONT_HEIGHT, s->width, FONT_HEIGHT, w->background);
+}
+
+static void newline(workspace_t *w)
+{
+  w->x = 0;
+  if (++w->y >= w->s.rows) {
+    w->y = w->s.rows - 1;
+    scroll(w);
+  }
+}
+
+static void advance(workspace_t *w)
+{
+  if (++w->x >= w->s.columns)
+    newline(w);
+}
+
+/* One place left, up to the end of the line above if there is one. */
+static void back(workspace_t *w)
+{
+  if (w->x > 0)
+    w->x--;
+  else if (w->y > 0) {
+    w->y--;
+    w->x = w->s.columns - 1;
+  }
+}
+
+/* One character at the graphics cursor, for VDU 5: at the cursor's
+ * position rather than in the character grid, in the graphics
+ * foreground, and the cursor moves on by a character's width. */
+void vdu_char_at_graphics(unsigned c)
+{
+  workspace_t *w = vdu_cur();
+
+  if (w == NULL || !w->ready)
+    return;
+  /* Where the cursor is, to the pixel.  It is not snapped to the
+   * character grid: VDU 5 puts a character where it is asked to, which
+   * is what lets a window manager draw text anywhere in a window
+   * (Kernel s.vdu.vdu5).  Snapping it to the grid was what made a task
+   * window's text land in the wrong place as the window scrolled.  The
+   * character is drawn in the graphics foreground and its action, the
+   * FgEcfOraEor pairs (Vdu5DoChar, vdu5:71; c.ecf), and clipped to the
+   * graphics window (c.vdu5); then the cursor moves on by a character's
+   * width (Vdu5Wrch, vdu5:62, PostCharMove). */
+  {
+    int px = (w->gx + w->origin_x) >> EIG_X;
+    int py = (int)w->s.height - 1 - ((w->gy + w->origin_y) >> EIG_Y);
+
+    vdu5_char(w, c, px, py, &w->fg, true);
+  }
+  w->gx += (w->vdu5_space_x > 0 ? w->vdu5_space_x : (int)FONT_WIDTH) << EIG_X;
+}
+
+/* How many bytes follow each control code (Kernel s.vdu.vdudriver:567,
+ * VduQTb), so that a code which takes parameters collects them before it
+ * acts. */
+static const uint8_t wants[32] = {
+  0, 1, 0, 0, 0, 0, 0, 0,   /*  0 to  7 */
+  0, 0, 0, 0, 0, 0, 0, 0,   /*  8 to 15 */
+  0, 1, 2, 5, 0, 0, 1, 9,   /* 16 to 23 */
+  8, 5, 0, 0, 4, 4, 0, 2,   /* 24 to 31 */
+};
+
+/* Two bytes of the queue as a signed 16-bit number, which is how VDU 24,
+ * 25 and 29 give coordinates. */
+static int queued_word(const workspace_t *w, unsigned at)
+{
+  return (int)(int16_t)((uint16_t)w->queue[at] | (uint16_t)w->queue[at + 1] << 8);
+}
+
+static void act_on_queue(workspace_t *w);
+
+/* --- the bell -------------------------------------------------------------
+ *
+ * VDU 7 makes the sound OS_Byte 211 to 214 describe, through OS_Word 7
+ * (Kernel s.vdu.vduwrch:3264, BEL).  The console calls this module with
+ * its lock held and interrupts masked, where nothing may wait or call a
+ * module's SWI (vdu_put_run), so a BEL is counted here and made by a
+ * worker of this module's (OS_Worker, which may be woken from there),
+ * one sound for each BEL written. */
+static volatile uint32_t bell_count;
+static long              bell_worker;
+
+static void vdu_bell_ring(void)
+{
+  __atomic_add_fetch(&bell_count, 1u, __ATOMIC_RELEASE);
+  if (bell_worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, bell_worker);
+}
+
+/* BEL's block: SOUND &HFSC, A, P, D (vduwrch:3266 to 3297). */
+static void bell_sound(void)
+{
+  long    channel = 0, info = 0, freq = 0, dur = 0;
+  uint8_t block[8];
+  int32_t amp;
+
+  (void)_swix(OS_Byte, _INR(0, 2) | _OUT(1), 211L, 0L, 255L, &channel);  /* BELLchannel */
+  (void)_swix(OS_Byte, _INR(0, 2) | _OUT(1), 212L, 0L, 255L, &info);     /* BELLinfo */
+  (void)_swix(OS_Byte, _INR(0, 2) | _OUT(1), 213L, 0L, 255L, &freq);     /* BELLfreq */
+  (void)_swix(OS_Byte, _INR(0, 2) | _OUT(1), 214L, 0L, 255L, &dur);      /* BELLdur */
+  block[0] = (uint8_t)channel;                      /* copy channel */
+  block[1] = (uint8_t)(info & 7);                   /* bit 2 is H, bits 0,1 S */
+  if (block[1] & 4)
+    block[1] ^= 4 ^ 0x10;                           /* put H into bit 4 */
+  amp = ((int32_t)(int8_t)(uint8_t)info >> 3) + 1;  /* shift down, sign extending */
+  block[2] = (uint8_t)amp;                          /* lo-byte of env/vol */
+  block[3] = (uint8_t)((uint32_t)amp >> 8);         /* hi-byte of env/vol */
+  block[4] = (uint8_t)freq;                         /* pitch */
+  block[5] = 0;
+  block[6] = (uint8_t)dur;                          /* duration */
+  block[7] = 0;
+  (void)_swix(OS_Word, _INR(0, 1), 7L, block);
+}
+
+_kernel_oserror *vdu_bell(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *vdu_bell(_kernel_swi_regs *r, void *pw)
+{
+  uint32_t n;
+
+  (void)r;
+  (void)pw;
+  while ((n = __atomic_load_n(&bell_count, __ATOMIC_ACQUIRE)) != 0) {
+    if (!__atomic_compare_exchange_n(&bell_count, &n, n - 1, false, __ATOMIC_ACQUIRE,
+                                     __ATOMIC_ACQUIRE))
+      continue;
+    bell_sound();
+  }
+  return NULL;
+}
+
+/* One character, as the console writes it (Kernel s.vdu.vdudriver:428
+ * onwards).  A control code either acts at once or collects the bytes
+ * that follow it. */
+static void character(workspace_t *w, int c)
+{
+  /* VDU 27 said the next byte is a character whatever it looks like. */
+  if (w->literal) {
+    w->literal = false;
+    if (c >= 32) {
+      draw_character(w, (unsigned)c);
+      advance(w);
+    }
+    return;
+  }
+
+  /* Collecting the bytes a control code asked for. */
+  if (w->wanted != 0) {
+    w->queue[w->queued++] = (uint8_t)c;
+    if (--w->wanted == 0)
+      act_on_queue(w);
+    return;
+  }
+
+  if (c < 32 && wants[c] != 0) {
+    w->code = (unsigned)c;
+    w->queued = 0;
+    w->wanted = wants[c];
+    return;
+  }
+
+  switch (c) {
+    case 4:                               /* characters at the text cursor */
+      w->at_graphics = false;
+      return;
+    case 5:                               /* characters at the graphics cursor */
+      w->at_graphics = true;
+      return;
+    case 6:                               /* the VDU is enabled again */
+      w->disabled = false;
+      return;
+    case 7:                               /* the bell (vdu_bell) */
+      vdu_bell_ring();
+      return;
+    case 8:                               /* backspace */
+      back(w);
+      return;
+    case 9:                               /* tab, to the next multiple of 8 */
+      do
+        advance(w);
+      while (w->x % 8 != 0);
+      return;
+    case 10:                              /* line feed */
+      if (++w->y >= w->s.rows) {
+        w->y = w->s.rows - 1;
+        scroll(w);
+      }
+      return;
+    case 11:                              /* the cursor up a line */
+      if (w->y > 0)
+        w->y--;
+      return;
+    case 12:                              /* clear the screen */
+      changed_box_full(w);
+      vdu_fill(&w->s, 0, 0, w->s.width, w->s.height, w->background);
+      w->x = w->y = 0;
+      return;
+    case 13:                              /* carriage return */
+      w->x = 0;
+      return;
+    case 14:                              /* paged mode: nothing waits yet */
+    case 15:
+      return;
+    case 16:                              /* CLG: clear the graphics window */
+      vdu_clear_graphics();
+      return;
+    case 20:                              /* the colours a machine starts with */
+      /* VDU20 (Kernel s.vdu.vduwrch:114-126): the display's default
+       * palette (PalInit, PaletteV 5, which is this module's: c.palette),
+       * then DefaultColours for the output (c.plot). */
+      vdu_palette_default(vdu_palette_greyscale());
+      vdu_default_colours(w);
+      return;
+    case 21:                              /* the VDU is disabled until VDU 6 */
+      w->disabled = true;
+      return;
+    case 26:                              /* both windows back to the whole screen */
+      w->graphics.left = 0;
+      w->graphics.top = 0;
+      w->graphics.right = (int)w->s.width - 1;
+      w->graphics.bottom = (int)w->s.height - 1;
+      w->text.left = 0;
+      w->text.top = 0;
+      w->text.right = (int)w->s.columns - 1;
+      w->text.bottom = (int)w->s.rows - 1;
+      __atomic_store_n(&w->origin_x, 0, __ATOMIC_RELAXED);   /* read without the lock */
+      __atomic_store_n(&w->origin_y, 0, __ATOMIC_RELAXED);
+      w->x = w->y = 0;
+      return;
+    case 27:                              /* the next byte is a character */
+      w->literal = true;
+      return;
+    case 30:                              /* the cursor home */
+      w->x = (unsigned)w->text.left;
+      w->y = (unsigned)w->text.top;
+      return;
+    case 127:
+      /* Delete: back one, put a space there, and stay where it is
+       * (Kernel s.vdu.vdudriver:431, s.vdu.vduwrch:2296, Delete).  It is
+       * what the line editor echoes when a key is rubbed out, over the
+       * serial line and on the screen alike, so without it a backspace
+       * draws whatever the font has at 127 instead of rubbing anything
+       * out. */
+      back(w);
+      draw_character(w, ' ');
+      return;
+    default:
+      break;
+  }
+  if (c < 32)
+    return;
+  if (w->disabled)
+    return;
+  if (w->at_graphics) {
+    vdu_char_at_graphics((unsigned)c);
+    return;
+  }
+  draw_character(w, (unsigned)c);
+  advance(w);
+}
+
+/* A control code whose parameters have all arrived. */
+static void act_on_queue(workspace_t *w)
+{
+  switch (w->code) {
+    case 1:                               /* to the printer, which there is not */
+      return;
+    case 17:                              /* COLOUR n: the text colour (TCOL) */
+      vdu_tcol(w, w->queue[0]);
+      return;
+    case 18:                              /* GCOL action, colour (GCol) */
+      vdu_gcol(w, w->queue[0], w->queue[1]);
+      return;
+    case 19:                              /* the palette: colour, type, r, g, b */
+      /* DC3 and SetPal (Kernel s.vdu.vdupalette:76-133), straight into
+       * the display's palette: 16 to 18 a colour, 24 the border, below
+       * 16 a BBC colour (c.palette).  A pointer colour (25) goes along
+       * PaletteV, as SetPal sends every one (CallSetPalette), once the
+       * lock is let go: the Hourglass claims PaletteV to hear the
+       * pointer colours set while it shows, so that it puts those back
+       * and not the ones it found (s.Module, MyPaletteVRoutine); the
+       * Wimp sets them with VDU 19 (c.paint). */
+      if ((w->queue[1] & 0x7Fu) == 25u)
+        vdu_set_pal_later(w->queue);
+      else
+        vdu_set_pal(w->queue, false);
+      return;
+    case 22:                              /* MODE (SYN, s.vdu.vdudriver:603-621) */
+      /* Asked for here and made by the writer as its SWI ends
+       * (vdu_written, c.modes vdu_mode_pending): a mode change goes out
+       * through GraphicsV and services, which cannot be called where a
+       * run is drawn. */
+      vdu_mode_pending(w->queue[0]);
+      return;
+    case 23:                              /* cursor and character definition */
+      /* 23,6 is the dot pattern for dotted lines, LineStyle through the
+       * ETB table (Kernel s.vdu.vdudriver:1768; c.plot).  23,0 works the
+       * cursor, which this driver does not show; the character
+       * definitions want a font in RAM, which comes with OS_SpriteOp's
+       * slice.  The bytes of the others are taken so that nothing after
+       * them is read as a control code, which is the part that would
+       * corrupt a screen. */
+      if (w->queue[0] == 6u)
+        vdu_line_style(w, &w->queue[1]);
+      /* 23,2 to 5: an ECF pattern; 23,11: the mode's default ones
+       * (Kernel s.vdu.vdudriver:1764-1773, ComplexEcfPattern and
+       * DefaultEcfPattern, s.vdu.vduplot:554-735).  Paint fills a
+       * sprite's masked pixels with ECF 4 (Apps.Paint c.PSprite,
+       * psprite_ecf).  23,12 to 15, the simple patterns, are not here. */
+      if (w->queue[0] >= 2u && w->queue[0] <= 5u)
+        vdu_define_ecf(w, w->queue[0] - 1u, &w->queue[1]);
+      if (w->queue[0] == 11u)
+        vdu_default_ecf_pattern(w);
+      /* 23,17,4,t: BBC compatible ECFs if t is 0, native ones if not
+       * (s.vdu.vdu23:145-146). */
+      if (w->queue[0] == 17u && w->queue[1] == 4u)
+        w->bbc_ecfs = w->queue[2];
+      /* 23,17,0 to 3: the tints; 23,17,5: the text colours swapped
+       * (s.vdu.vdu23, Vdu23_17). */
+      if (w->queue[0] == 17u && w->queue[1] <= 3u)
+        vdu_tint(w, w->queue[1], w->queue[2]);
+      if (w->queue[0] == 17u && w->queue[1] == 5u)
+        vdu_swap_text_colours(w);
+      /* 23,17,7: VDU 5's character size (flags bit 1) and spacing (bit
+       * 2), in pixels, each 1 to 64 (s.vdu.vdu23, Vdu23_17_7). */
+      if (w->queue[0] == 17u && w->queue[1] == 7u) {
+        unsigned flags = w->queue[2];
+        int      x = queued_word(w, 3), y = queued_word(w, 5);
+
+        if (x < 1 || x > 64 || y < 1 || y > 64)
+          return;
+        if ((flags & 2u) != 0) {
+          w->vdu5_size_x = x;
+          w->vdu5_size_y = y;
+        }
+        if ((flags & 4u) != 0) {
+          w->vdu5_space_x = x;
+          w->vdu5_space_y = y;
+        }
+      }
+      return;
+    case 24:                              /* the graphics window, in OS units */
+      vdu_graphics_window(queued_word(w, 0), queued_word(w, 2), queued_word(w, 4),
+                          queued_word(w, 6));
+      return;
+    case 25:                              /* PLOT code, x, y */
+      (void)vdu_plot(w->queue[0], queued_word(w, 1), queued_word(w, 3));
+      return;
+    case 28:                              /* the text window, in characters */
+      if (w->queue[0] <= w->queue[2] && w->queue[3] <= w->queue[1] &&
+          w->queue[2] < w->s.columns && w->queue[1] < w->s.rows) {
+        w->text.left = w->queue[0];
+        w->text.bottom = w->queue[1];
+        w->text.right = w->queue[2];
+        w->text.top = w->queue[3];
+        w->x = (unsigned)w->text.left;
+        w->y = (unsigned)w->text.top;
+      }
+      return;
+    case 29:                              /* the graphics origin, in OS units */
+      vdu_origin(queued_word(w, 0), queued_word(w, 2));
+      return;
+    case 31:                              /* TAB(x, y) */
+      if (w->queue[0] < w->s.columns && w->queue[1] < w->s.rows) {
+        w->x = w->queue[0];
+        w->y = w->queue[1];
+      }
+      return;
+    default:
+      return;
+  }
+}
+
+/* Whether this byte is the one that completes a VDU sequence, so that
+ * the sequence is acted on now: a byte VDU 27 made literal, the last of
+ * the bytes a control code is collecting, or anything that is not the
+ * start of a code that collects some (vdudriver:378-381 and 445-450). */
+static bool completes(const workspace_t *w, int c)
+{
+  if (w->literal)
+    return true;
+  if (w->wanted != 0)
+    return w->wanted == 1;
+  return !(c < 32 && wants[c] != 0);
+}
+
+/* A run of bytes drawn into w, with the lock held: by the writer that
+ * found the lock free (vdu_put_run), or by the lock's holder for a writer
+ * that did not (drain).  The original's VDU queue is fed the same way:
+ * OS_WriteN hands it every byte in the one SWI, a control code collects
+ * the bytes that follow it, and the sequence is acted on once its last
+ * byte has arrived (Kernel s.vdu.vdudriver:384-523), whichever call
+ * brought that byte.  So a run may hold several sequences, or the start
+ * of one that the next run finishes, and the queue in the workspace
+ * carries it over.
+ *
+ * Everything that draws asks vdu_cur where output goes, and for a queued
+ * run the answer is the writer's and not the drawer's: vdu_cur is told
+ * so for the length of the run (c.output, vdu_cur_draw_for).
+ *
+ * The screen is looked at here, under the lock, and not only where the
+ * run came in: a mode change marks it not ready and lets the lock go
+ * while the display driver replaces the framestore (c.modes), and a run
+ * queued before that must not be drawn into the old one. */
+static void draw_run(workspace_t *w, const uint8_t *bytes, size_t n)
+{
+  if (w == NULL || !w->ready)
+    return;
+  /* The boot screen is up (c.splash): what is written to the screen is
+   * not drawn, so that nothing a module or a self-test prints lands on the
+   * splash.  Output switched to a sprite is drawn as ever, because the
+   * self-tests draw into sprites and read them back. */
+  if (vdu_splash_hiding && w == vdu_ws)
+    return;
+  vdu_cur_draw_for(w);
+  for (size_t i = 0; i < n; i++) {
+    /* The pointer off once for each complete VDU sequence, as the
+     * original's dispatcher takes PreWrchCursor only when a sequence is
+     * about to be acted on (Kernel s.vdu.vdudriver:384-396 for the last
+     * byte of a queued one, 456-462 for a control code on its own,
+     * 517-523 for a character), never for a byte that only joins the
+     * queue; and only when output is the screen, because a sprite cannot
+     * draw over a pointer that is on the screen (c.pointer). */
+    bool bracket = w == vdu_ws && completes(w, bytes[i]);
+
+    if (bracket)
+      vdu_cursors_remove();
+    character(w, bytes[i]);
+    if (bracket)
+      vdu_cursors_restore();
+  }
+  vdu_cur_draw_for(NULL);
+}
+
+/* What the kernel calls, with the console held and interrupts masked
+ * (Sources.Kernel c.console, console_put_run): a run of bytes, as much of
+ * one writing SWI as one locked stretch holds.  It never waits, which is
+ * the rule (Doc.Memories.the-console-lock-is-the-inner-one): with the
+ * lock free it draws the run, after whatever was queued before it; with
+ * the lock busy it queues the run for the holder and returns.
+ *
+ * A thread that has switched its output to a sprite writes there, as it
+ * does on 32-bit RISC OS: the characters go where the thread's output
+ * goes and not where the console's does (h.vdu, vdu_cur).  That is found
+ * once for the run, without the lock and without a SWI, and kept with
+ * the run if it is queued.
+ *
+ * It says how many bytes it took: fewer than n only when the queue is
+ * full, and the kernel's writer then waits for room with its interrupts
+ * enabled (c.console, console_write). */
+static size_t vdu_put_run(void *handle, const uint8_t *bytes, size_t n)
+{
+  workspace_t *w;
+  size_t       took;
+
+  if (handle == NULL || !((workspace_t *)handle)->ready || n == 0)
+    return n;
+  w = vdu_cur();
+  if (vdu_trylock()) {                    /* drains the queue first */
+    draw_run(w, bytes, n);
+    vdu_unlock();
+    return n;
+  }
+  took = queue_add(w, bytes, n);
+  /* The holder may have let go between the try and the add, and looked
+   * at the queue before the add: then nobody would draw this run.  So
+   * try again; one of this and the holder's look after its release sees
+   * the other (vdu_unlock). */
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (vdu_trylock())
+    vdu_unlock();
+  return took;
+}
+
+/* The kernel's log (Sources.Kernel h.screen, put_log_run): put_run, but
+ * always onto the screen, whatever the calling thread's output is
+ * switched to.  RiscOS-64's own, as the log is (Task 7.4): a thread
+ * filling a sprite that grows the RMA, and so logs a line, must find its
+ * sprite as it left it, and the line on the screen and the port. */
+static size_t vdu_put_log_run(void *handle, const uint8_t *bytes, size_t n)
+{
+  workspace_t *w = (workspace_t *)handle;
+  size_t       took;
+
+  if (w == NULL || !w->ready || n == 0)
+    return n;
+  if (vdu_trylock()) {                    /* drains the queue first */
+    draw_run(w, bytes, n);
+    vdu_unlock();
+    return n;
+  }
+  took = queue_add(w, bytes, n);
+  /* As vdu_put_run: the holder may have let go between the try and the
+   * add. */
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (vdu_trylock())
+    vdu_unlock();
+  return took;
+}
+
+/* The graphics origin of the calling thread's output, for the kernel's
+ * mouse (Sources.Kernel h.screen, screen_driver_t.origin), which the
+ * 32-bit kernel reads as OrgX and OrgY from the VDU's workspace.  Without
+ * the lock, which the kernel may not wait for (it asks from the mouse
+ * driver's ticker): two words read as they are. */
+static void vdu_origin_read(void *handle, int32_t out[2])
+{
+  const workspace_t *w = vdu_cur();
+
+  (void)handle;
+  out[0] = w != NULL ? __atomic_load_n(&w->origin_x, __ATOMIC_RELAXED) : 0;
+  out[1] = w != NULL ? __atomic_load_n(&w->origin_y, __ATOMIC_RELAXED) : 0;
+}
+
+/* SetMouseRectangle (Kernel s.vdu.vdupointer:211-238), called on a change
+ * of mode: the mouse's bounding box made the screen and the mouse put in
+ * the middle of it, which empties its buffer.  The mouse is the kernel's
+ * here (Sources.Kernel h.mousebuf), so this module gives it the display's
+ * XWindLimit, YWindLimit, XEigFactor and YEigFactor with OS_Screen 9 and
+ * the kernel does the rest, with no graphics origin, as the original does
+ * (SetMousePosnRegs, vdupointer:229-231).  Without the lock. */
+void vdu_mouse_rectangle(void)
+{
+  const workspace_t *w = vdu_ws;
+
+  if (w == NULL)
+    return;
+  (void)_swix(OS_Screen, _INR(0, 4), 9L, (long)w->s.width - 1, (long)w->s.height - 1,
+              (long)EIG_X, (long)EIG_Y);
+}
+
+/* The table the kernel keeps (screen_driver_t, Sources.Kernel h.screen). */
+static struct {
+  uint64_t    size;                                      /* sizeof this block */
+  const char *name;
+  void       *handle;
+  size_t    (*put_run)(void *handle, const uint8_t *bytes, size_t n);
+  void      (*pointer)(void *handle, uint64_t out[3]);   /* OS_Screen 7 */
+  void      (*settle)(void *handle);                     /* the queue drawn */
+  void      (*counts)(void *handle, uint64_t out[5]);    /* *CPUs */
+  void      (*origin)(void *handle, int32_t out[2]);     /* the mouse's OrgX, OrgY */
+  void      (*boot_progress)(void *handle, unsigned done, unsigned total,
+                             const char *version, const char *stage);   /* c.splash */
+  void      (*boot_error)(void *handle, const char *line);
+  void      (*boot_hide)(void *handle, int hide);
+  size_t    (*put_log_run)(void *handle, const uint8_t *bytes, size_t n);
+  void      (*boot_end)(void *handle, uint64_t out[13]);
+  const void *(*written)(void *handle);
+} driver = { sizeof driver, "VDU", NULL, vdu_put_run, vdu_pointer_state, vdu_settle,
+             vdu_counts, vdu_origin_read, vdu_splash_progress, vdu_splash_error,
+             vdu_splash_hide, vdu_put_log_run, vdu_splash_end, vdu_written };
+
+/* --- the module ---------------------------------------------------------- */
+
+/* The screen a display driver has given us, taken up: the workspace is
+ * set to what that screen is, the screen is cleared so that what follows
+ * is on a known background, and the kernel is told that what goes to the
+ * console goes here from now on.
+ *
+ * This is the whole of what starting a driver does to this module.
+ * Before it, there is no screen here and the kernel's own console
+ * carries the boot log; after it, every pixel is this module's
+ * (Doc.Interface.Graphics, stage 2).
+ *
+ * The caller holds the module's lock.  It arrives through OS_ScreenMode,
+ * which the SWI dispatcher already took the lock for, and the lock is
+ * not recursive; taking it again here stopped the machine dead the first
+ * time a driver started. */
+/* A fresh output state for a target (h.vdu).  Everything that says where
+ * output goes and what it looks like, and nothing that belongs to the
+ * display itself: the palette is the screen's, and so is the pointer.
+ * Used for the screen when a driver starts and for a sprite when a
+ * thread switches its output to one, which is why it does not clear what
+ * it is given: a window buffer being drawn into keeps what is already
+ * there. */
+void vdu_workspace_init(workspace_t *w, const screen_t *s)
+{
+  uint32_t features = w->features;
+  bool     ready = w->ready;
+
+  memset(w, 0, sizeof *w);
+  w->s = *s;
+  w->features = features;
+  w->ready = ready;
+  /* The colours DefaultColours gives (c.plot), which a mode change and a
+   * switch of output to a sprite both reach (Kernel s.vdu.vduwrch:108:
+   * "DefaultColours called by mode change and SwitchOutputToSprite"),
+   * and the whole of the target as both windows (VDU 26's state). */
+  vdu_default_colours(w);
+  /* The ECF origin at the bottom left (Kernel s.vdu.vdugrafl:418-427),
+   * then the mode's patterns (DefaultEcfPattern, vdugrafl:465). */
+  w->ecf_yoffset = w->s.height & 7u;
+  w->ecf_shift = 0;
+  vdu_default_ecf_pattern(w);
+  w->graphics.left = 0;
+  w->graphics.top = 0;
+  w->graphics.right = (int)w->s.width - 1;
+  w->graphics.bottom = (int)w->s.height - 1;
+  w->text.left = 0;
+  w->text.top = 0;
+  w->text.right = (int)w->s.columns - 1;
+  w->text.bottom = (int)w->s.rows - 1;
+  w->x = 0;
+  w->y = 0;
+  /* The dot pattern, DefaultLineStyle, as the original's new output
+   * state sets it (Kernel s.vdu.vdugrafl:466; c.plot).  A sprite's own
+   * pattern comes back instead when output is switched with a save area
+   * that has it (vdugrafl:629 and 648; c.output, unpack). */
+  vdu_default_line_style(w);
+}
+
+/* Whether the kernel has this module as its VDU driver (OS_Screen 1 has
+ * succeeded and 2 has not been called since), under the lock. */
+static bool registered;
+
+_kernel_oserror *vdu_screen_start(const screen_t *s, uint32_t features)
+{
+  workspace_t     *w = vdu_ws;
+  _kernel_oserror *e;
+
+  if (w == NULL)
+    return &bad_depth;
+  if (!vdu_screen_depth(s->depth))
+    return &bad_depth;
+
+  vdu_modes_reset();                      /* the driver's mode, not one changed to (c.modes) */
+  vdu_workspace_init(w, s);
+  w->s.device = true;                     /* the framestore, so it is cleaned */
+  w->s.step = (int32_t)w->s.pitch;        /* its first row is the one at the top */
+  w->features = features;
+  /* The display's default palette (PalInit, Kernel s.vdu.vdupalette:34),
+   * then the default colours, which at eight bits may look it up. */
+  vdu_palette_default(false);
+  vdu_default_colours(w);
+  vdu_banks_init(w);                      /* one bank of the framestore (c.banks) */
+  vdu_fill(&w->s, 0, 0, w->s.width, w->s.height, w->background);
+  w->ready = true;
+  driver.handle = w;
+
+  /* The kernel is told outside the lock.  Registering is what makes it
+   * write the console through this module, and the first thing it writes
+   * is a line saying so; that goes to vdu_put_run, which takes the lock this
+   * call is already holding.  Letting go of it for the one call is
+   * better than making the lock recursive for one caller, and nothing
+   * can go wrong in the gap: the screen is set up and cleared by now, so
+   * anything that draws in it draws correctly. */
+  vdu_unlock();
+  e = _swix(OS_Screen, _INR(0, 1), 1L, &driver);
+  /* The mouse's box made this screen (SetMouseRectangle, as the 32-bit
+   * VDU's mode change does, s.vdu.vdudriver:963), once the kernel can ask
+   * this module for the origin. */
+  if (e == NULL)
+    vdu_mouse_rectangle();
+  /* A hardware pointer is the driver's to draw; without one this module
+   * draws its own into the framestore, which is rule 4.  Either way the
+   * ticker follows the mouse (for a hardware pointer it tells the driver
+   * where; c.pointer, vdu_pointer_tick).  It is started in the same gap,
+   * because OS_CallEvery claims from the kernel's heap and the lock is
+   * never held across anything that can log
+   * (Doc.Memories.the-console-lock-is-the-inner-one). */
+  if (e == NULL)
+    vdu_pointer_start();                  /* whichever pointer (c.modes) */
+  vdu_lock();
+  if (e != NULL) {
+    w->ready = false;
+    return e;
+  }
+  registered = true;
+  return NULL;
+}
+
+/* The screen given back: the kernel takes the console again, so the
+ * machine keeps talking.  The caller holds the lock, as for starting. */
+void vdu_screen_stop(void)
+{
+  workspace_t *w = vdu_ws;
+
+  /* Whether the kernel has this module as its driver, not whether the
+   * screen is ready: `ready` is clear for the length of a mode change
+   * (c.modes), and a stop then must still give the console back. */
+  if (w == NULL || !registered)
+    return;
+  vdu_pointer_stop();
+  vdu_unlock();                           /* as for starting, above */
+  vdu_pointer_halt();                     /* the ticker, outside the lock as well */
+  (void)_swix(OS_Screen, _INR(0, 1), 2L, &driver);
+  vdu_lock();
+  registered = false;
+  w->ready = false;
+  memset(&w->s, 0, sizeof w->s);
+}
+
+/* The module starts with no screen.  It has the graphics SWIs from this
+ * moment, because a program may ask what the screen is before there is
+ * one and should be told there is none rather than meet a module that
+ * is not there; what it does not have is anywhere to draw, until a
+ * driver says so. */
+_kernel_oserror *vdu_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)cmd_tail;
+  (void)podule_base;
+  vdu_cache_line = cache_line();
+  vdu5_init();                            /* the text expansion tables (c.vdu5) */
+  vdu_ws = malloc(sizeof *vdu_ws);
+  if (vdu_ws == NULL)
+    return _kernel_last_oserror();
+  memset(vdu_ws, 0, sizeof *vdu_ws);
+  *(workspace_t **)pw = vdu_ws;
+  vdu_splash_pw = pw;                     /* for the splash's VSync claim (c.splash) */
+
+  if ((e = vdu_swis_start()) != NULL) {
+    free(vdu_ws);
+    vdu_ws = NULL;
+    *(workspace_t **)pw = NULL;
+    return e;
+  }
+  /* PaletteV's owner, as the 32-bit kernel's MOSPaletteV is (c.palette). */
+  if ((e = vdu_palette_start(pw)) != NULL) {
+    vdu_swis_stop();
+    free(vdu_ws);
+    vdu_ws = NULL;
+    *(workspace_t **)pw = NULL;
+    return e;
+  }
+  /* The bell's worker; without one, VDU 7 is silent and nothing else. */
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, vdu_bell_entry, pw, "VDU bell", -1L,
+            &bell_worker) != NULL)
+    bell_worker = 0;
+  return NULL;
+}
+
+_kernel_oserror *vdu_final(int fatal, int podule, void *pw)
+{
+  workspace_t *w = *(workspace_t **)pw;
+
+  (void)fatal;
+  (void)podule;
+  if (bell_worker != 0) {
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, bell_worker);
+    bell_worker = 0;
+  }
+  vdu_shown_final();                      /* an 8 bpp mode's worker and claim (c.shown) */
+  if (w != NULL) {
+    vdu_lock();
+    vdu_screen_stop();
+    vdu_unlock();
+    vdu_palette_stop(pw);
+    vdu_swis_stop();
+    free(w);
+    *(workspace_t **)pw = NULL;
+    vdu_ws = NULL;
+  }
+  return NULL;
+}
+
+/* *ScreenInfo: what the screen is, for someone at the prompt.
+ * *Pointer [n]: the pointer's shape, 0 for none, as RISC OS's does. */
+_kernel_oserror *vdu_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  workspace_t *w = *(workspace_t **)pw;
+  char         line[200];
+
+  if (w == NULL)
+    return NULL;
+  if (cmd_no == 1) {
+    unsigned shape = 1;                   /* *Pointer on its own turns it on */
+
+    if (argc > 0) {
+      shape = 0;
+      for (const char *p = arg_string; *p >= '0' && *p <= '9'; p++)
+        shape = shape * 10 + (unsigned)(*p - '0');
+    }
+    vdu_lock();
+    vdu_pointer_select(shape);
+    vdu_unlock();                         /* tells a hardware pointer (c.pointer) */
+    return NULL;
+  }
+  (void)arg_string;
+  (void)argc;
+  snprintf(line, sizeof line,
+           "Screen: %u by %u pixels, %u bits each, %u by %u characters",
+           (unsigned)w->s.width, (unsigned)w->s.height, (unsigned)w->s.depth,
+           (unsigned)w->s.columns, (unsigned)w->s.rows);
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+  snprintf(line, sizeof line, "Framestore: %u KB at &%lX, the system font is %u by %u",
+           (unsigned)(w->s.size / 1024), (unsigned long)(uintptr_t)w->s.base,
+           FONT_WIDTH, FONT_HEIGHT);
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+  vdu_shown_info(line, sizeof line);      /* an 8 bpp mode's fills (c.shown) */
+  if (line[0] != 0) {
+    _swix(OS_Write0, _IN(0), line);
+    _swix(OS_NewLine, 0);
+  }
+  return NULL;
+}

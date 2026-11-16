@@ -1,0 +1,337 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The wireless chip as a DCI 4 network driver, "wl0" (h.wifi): the
+ * Internet module's side of the module.  The shape is HWSupport.USB
+ * c.ether's (the original EtherUSB's c.net): one dib, Service_Enumerate-
+ * NetworkDrivers and Service_DCIDriverStatus, the eight DCI SWIs at the
+ * start of the module's chunk (&81CC0 + DCI4Version and on), the filters
+ * sorted as net_receive sorts them.  A frame to send goes to the chip on
+ * SDPCM channel 2 behind its BCDC header (c.bcdc bcdc_send_data, brcmfmac
+ * brcmf_proto_bcdc_hdrpush); a frame from the chip comes here from c.bcdc
+ * (brcmf_rx_frame), on the module's worker.
+ *
+ * The chip is an Ethernet device to the host: the firmware does the 802.11
+ * framing, as brcmfmac's netdev is an ether_setup one.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dci.h"
+#include "kernel.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "wifi.h"
+
+#define WIFI_SWI_BASE     0x81CC0u
+#define SPECIFIC_FILTERS  8u
+#define ETHER_HDR_LEN     14u
+#define ETHER_MTU         1500u
+#define ETHER_MAX_LEN     1518u
+
+typedef struct {
+  bool           used;
+  unsigned       type;
+  unsigned       err_level;
+  dci_handler_t *handler;
+  void          *pw;
+} filter_t;
+
+static dib_t         dib;
+static bool          started, link_up;
+static uint8_t       mac[6];
+static unsigned      mtu = ETHER_MTU;
+static filter_t      specific[SPECIFIC_FILTERS], sink, monitor, ieee;
+static unsigned      tx_frames, tx_bytes, tx_errors, rx_frames, rx_bytes, unwanted, tx_refused;
+static volatile int  held;
+static uint8_t       tx_buf[ETHER_MAX_LEN + 8];
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+static _kernel_oserror bad_unit = { DCI4ERRORBLOCK + 0x13, "No such WiFi unit" };
+static _kernel_oserror in_use   = { DCI4ERRORBLOCK + 0x30, "That frame type is claimed already" };
+static _kernel_oserror no_room  = { DCI4ERRORBLOCK + 0x37, "WiFi: no room to send the frame" };
+static _kernel_oserror too_big  = { DCI4ERRORBLOCK + 0x28, "WiFi: the frame is too big" };
+static _kernel_oserror down     = { DCI4ERRORBLOCK + 0x32, "WiFi: no network is joined" };
+static _kernel_oserror bad_swi  = { 0x1E6, "Unknown WiFi operation" };
+
+static void driver_status(long status)
+{
+  (void)_swix(OS_ServiceCall, _INR(0, 3), &dib, (long)Service_DCIDriverStatus, status,
+              (long)DCIVERSION);
+}
+
+/* The chip is up: wl0 exists from now on. */
+void dci_start(const uint8_t address[6])
+{
+  if (started)
+    return;
+  memcpy(mac, address, 6);
+  memset(&dib, 0, sizeof dib);
+  dib.dib_swibase = WIFI_SWI_BASE;
+  dib.dib_name = (unsigned char *)"wl";
+  dib.dib_unit = 0;
+  dib.dib_address = mac;
+  dib.dib_module = (unsigned char *)"WiFi";
+  dib.dib_location = (unsigned char *)"BCM43455 on the SDIO bus";
+  dib.dib_inquire = INQ_MULTICAST | INQ_HWADDRVALID | INQ_HASSTATS;
+  started = true;
+  wifi_say("WiFi: wl0 is the wireless chip, MAC address %02X:%02X:%02X:%02X:%02X:%02X", mac[0],
+           mac[1], mac[2], mac[3], mac[4], mac[5]);
+  driver_status(DCIDRIVER_STARTING);
+}
+
+void dci_stop(void)
+{
+  if (!started)
+    return;
+  driver_status(DCIDRIVER_DYING);
+  started = false;
+}
+
+void dci_link(bool up)
+{
+  if (up != link_up)
+    wifi_say("WiFi: wl0 link %s", up ? "up" : "down");
+  link_up = up;
+}
+
+/* net_receive (c.ether ether_receive) */
+void dci_receive(const uint8_t *frame, uint32_t length)
+{
+  filter_t  f = { 0 };
+  unsigned  type;
+  RxHdr     rx;
+  dci_buf_t first, second;
+
+  if (!started || length < ETHER_HDR_LEN)
+    return;
+  type = (unsigned)frame[12] << 8 | frame[13];
+  if (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0) {
+    __atomic_add_fetch(&unwanted, 1, __ATOMIC_RELAXED);
+    return;
+  }
+  rx_frames++;
+  rx_bytes += length;
+  if (type > 1500) {
+    if (monitor.used)
+      f = monitor;
+    else {
+      for (unsigned i = 0; i < SPECIFIC_FILTERS; i++)
+        if (specific[i].used && specific[i].type == type) {
+          f = specific[i];
+          break;
+        }
+      if (!f.used && sink.used)
+        f = sink;
+    }
+  } else if (ieee.used)
+    f = ieee;
+  if (!f.used)
+    unwanted++;
+  unlock();
+  if (!f.used)
+    return;
+  memset(&rx, 0, sizeof rx);
+  memcpy(rx.rx_dst_addr, frame, 6);
+  memcpy(rx.rx_src_addr, frame + 6, 6);
+  rx.rx_frame_type = type;
+  first.next = &second;
+  first.data = &rx;
+  first.length = sizeof rx;
+  second.next = NULL;
+  second.data = (void *)(uintptr_t)(frame + ETHER_HDR_LEN);
+  second.length = length - ETHER_HDR_LEN;
+  f.handler(&dib, &first, f.pw);
+}
+
+static _kernel_oserror *filter(_kernel_swi_regs *r)
+{
+  unsigned  flags = (unsigned)r->r[0];
+  unsigned  level = GET_FRAMELEVEL(r->r[2]), type = GET_FRAMETYPE(r->r[2]);
+  filter_t *slot = NULL;
+  _kernel_oserror *e = NULL;
+
+  lock();
+  switch (level) {
+  case FRMLVL_E2SINK:    slot = &sink; break;
+  case FRMLVL_E2MONITOR: slot = &monitor; break;
+  case FRMLVL_IEEE:      slot = &ieee; break;
+  case FRMLVL_E2SPECIFIC:
+    for (unsigned i = 0; i < SPECIFIC_FILTERS && slot == NULL; i++)
+      if (specific[i].used && specific[i].type == type)
+        slot = &specific[i];
+    if (slot == NULL && (flags & FILTER_RELEASE) == 0)
+      for (unsigned i = 0; i < SPECIFIC_FILTERS && slot == NULL; i++)
+        if (!specific[i].used)
+          slot = &specific[i];
+    break;
+  default:
+    break;
+  }
+  if (slot == NULL)
+    e = (flags & FILTER_RELEASE) != 0 ? NULL : &in_use;
+  else if ((flags & FILTER_RELEASE) != 0) {
+    if (slot->used && slot->pw == (void *)r->r[5])
+      slot->used = false;
+  } else if (slot->used)
+    e = &in_use;
+  else {
+    slot->used = true;
+    slot->type = type;
+    slot->err_level = (unsigned)r->r[4];
+    slot->pw = (void *)r->r[5];
+    slot->handler = (dci_handler_t *)r->r[6];
+  }
+  unlock();
+  return e;
+}
+
+/* Transmit: R0 flags, R1 unit, R2 frame type, R3 the chain, R4 the
+ * destination, R5 the source if TX_FAKESOURCE.  The bus is the module's
+ * to share: wifi_bus_try (c.module) says whether it could be had. */
+static _kernel_oserror *transmit(_kernel_swi_regs *r)
+{
+  const dci_buf_t *b;
+  const uint8_t   *src = ((unsigned)r->r[0] & TX_FAKESOURCE) != 0 ? (const uint8_t *)r->r[5] : mac;
+  size_t           length = ETHER_HDR_LEN;
+  _kernel_oserror *e;
+
+  if (!link_up) {
+    __atomic_add_fetch(&tx_refused, 1, __ATOMIC_RELAXED);
+    return &down;
+  }
+  if (!wifi_bus_take(50)) {
+    tx_errors++;
+    return &no_room;
+  }
+  memcpy(tx_buf, (const void *)r->r[4], 6);
+  memcpy(tx_buf + 6, src, 6);
+  tx_buf[12] = (uint8_t)(r->r[2] >> 8);
+  tx_buf[13] = (uint8_t)r->r[2];
+  for (b = (const dci_buf_t *)r->r[3]; b != NULL; b = b->next) {
+    if (length + b->length > ETHER_MAX_LEN - 4) {
+      wifi_bus_give();
+      tx_errors++;
+      return &too_big;
+    }
+    memcpy(tx_buf + length, b->data, b->length);
+    length += b->length;
+  }
+  while (length < 60)
+    tx_buf[length++] = 0;
+  e = bcdc_send_data(tx_buf, (uint32_t)length);
+  wifi_bus_give();
+  if (e == NULL) {
+    tx_frames++;
+    tx_bytes += (unsigned)length;
+    return NULL;
+  }
+  tx_errors++;
+  return &no_room;
+}
+
+_kernel_oserror *dci_swi(int offset, _kernel_swi_regs *r)
+{
+  if (offset == DCI4Version) {
+    r->r[1] = DCIVERSION;
+    return NULL;
+  }
+  if (offset > DCI4MulticastRequest)
+    return &bad_swi;
+  if (!started || r->r[1] != 0)
+    return &bad_unit;
+  switch (offset) {
+  case DCI4Inquire:
+    r->r[2] = dib.dib_inquire;
+    return NULL;
+  case DCI4GetNetworkMTU:
+    r->r[2] = mtu;
+    return NULL;
+  case DCI4SetNetworkMTU:
+    if (r->r[2] < 576 || r->r[2] > (long)ETHER_MTU)
+      return &too_big;
+    mtu = (unsigned)r->r[2];
+    return NULL;
+  case DCI4Transmit:
+    return transmit(r);
+  case DCI4Filter:
+    return filter(r);
+  case DCI4Stats:
+    if ((r->r[0] & 1) == 0)
+      memset((void *)r->r[2], 0xFF, sizeof(dci_stats_t));
+    else {
+      dci_stats_t *s = (dci_stats_t *)r->r[2];
+      memset(s, 0, sizeof *s);
+      s->st_link_status = link_up ? 3u : 0u;
+      s->st_tx_frames = tx_frames;
+      s->st_tx_bytes = tx_bytes;
+      s->st_tx_general_errors = tx_errors;
+      s->st_rx_frames = rx_frames;
+      s->st_rx_bytes = rx_bytes;
+      s->st_unwanted_frames = unwanted;
+    }
+    return NULL;
+  case DCI4MulticastRequest:
+    return NULL;             /* the firmware passes every multicast up (mpc, allmulti default) */
+  default:
+    return &bad_swi;
+  }
+}
+
+void dci_service(int service, _kernel_swi_regs *r)
+{
+  chaindib_t *c = NULL;
+
+  if (service != Service_EnumerateNetworkDrivers || !started)
+    return;
+  if (_swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6L, (long)sizeof *c, &c) != NULL || c == NULL)
+    return;
+  c->chd_next = (chaindib_t *)r->r[0];
+  c->chd_dib = &dib;
+  r->r[0] = (long)c;
+}
+
+void dci_counts(unsigned *tx, unsigned *refused, unsigned *rx)
+{
+  *tx = tx_frames;
+  *refused = tx_refused;
+  *rx = rx_frames;
+}
+
+void dci_info(void)
+{
+  if (!started)
+    return;
+  wifi_say("wl0:       link %s, MTU %u; sent %u frames (%u bytes, %u errors, %u refused with no "
+           "link), received %u (%u bytes, %u unwanted)", link_up ? "up" : "down", mtu, tx_frames,
+           tx_bytes, tx_errors, tx_refused, rx_frames, rx_bytes, unwanted);
+}

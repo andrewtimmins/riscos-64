@@ -1,0 +1,70 @@
+/* __riscos_syscall: musl's Linux system calls, each sent to the family
+ * that does it with RiscOS-64's SWIs (ReadMe, "The system calls").  A
+ * call no family does answers -ENOSYS, as Linux does for a call it does
+ * not have. */
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include "syscall.h"
+#include "riscos.h"
+
+hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, long f)
+{
+	switch (n) {
+	case SYS_read: case SYS_write: case SYS_readv: case SYS_writev: case SYS_pread64:
+	case SYS_pwrite64: case SYS_preadv: case SYS_preadv2: case SYS_pwritev: case SYS_pwritev2:
+	case SYS_lseek: case SYS_close: case SYS_dup: case SYS_dup3: case SYS_fcntl:
+	case SYS_fstat: case SYS_newfstatat: case SYS_openat: case SYS_ftruncate: case SYS_truncate:
+	case SYS_fsync: case SYS_fdatasync: case SYS_syncfs: case SYS_sync: case SYS_ioctl:
+	case SYS_pipe2: case SYS_faccessat: case SYS_faccessat2: case SYS_fchmodat:
+	case SYS_fchmodat2: case SYS_fchownat: case SYS_fchmod: case SYS_fchown:
+	case SYS_utimensat: case SYS_umask: case SYS_eventfd2: case SYS_timerfd_create:
+	case SYS_timerfd_settime: case SYS_timerfd_gettime: case SYS_signalfd4:
+	case SYS_fadvise64:
+		return __riscos_sys_file(n, a, b, c, d, e, f);
+	case SYS_getdents64: case SYS_getcwd: case SYS_chdir: case SYS_fchdir: case SYS_mkdirat:
+	case SYS_unlinkat: case SYS_renameat: case SYS_renameat2: case SYS_linkat:
+	case SYS_symlinkat: case SYS_readlinkat: case SYS_mknodat:
+		return __riscos_sys_dir(n, a, b, c, d, e, f);
+	case SYS_mmap: case SYS_munmap: case SYS_mprotect: case SYS_msync: case SYS_madvise:
+	case SYS_brk: case SYS_mlock: case SYS_mlock2: case SYS_munlock: case SYS_mlockall:
+	case SYS_munlockall:
+		return __riscos_sys_memory(n, a, b, c, d, e, f);
+	case SYS_exit: case SYS_set_tid_address: case SYS_gettid: case SYS_futex:
+	case SYS_sched_yield: case SYS_sched_setscheduler: case SYS_sched_setparam:
+	case SYS_sched_getscheduler: case SYS_sched_getparam: case SYS_sched_get_priority_max:
+	case SYS_sched_get_priority_min: case SYS_sched_getaffinity: case SYS_sched_setaffinity:
+	case SYS_getcpu: case SYS_prctl:
+		return __riscos_sys_thread(n, a, b, c, d, e, f);
+	case SYS_rt_sigaction: case SYS_rt_sigprocmask: case SYS_rt_sigpending:
+	case SYS_rt_sigsuspend: case SYS_rt_sigtimedwait: case SYS_sigaltstack:
+	case SYS_rt_sigreturn: case SYS_kill: case SYS_tkill: case SYS_tgkill:
+	case SYS_rt_sigqueueinfo:
+		return __riscos_sys_signal(n, a, b, c, d, e, f);
+	case SYS_clock_gettime: case SYS_clock_getres: case SYS_clock_settime:
+	case SYS_settimeofday: case SYS_clock_nanosleep: case SYS_nanosleep:
+	case SYS_timer_create: case SYS_timer_settime: case SYS_timer_gettime:
+	case SYS_timer_getoverrun: case SYS_timer_delete: case SYS_setitimer: case SYS_getitimer:
+	case SYS_times: case SYS_getrusage:
+		return __riscos_sys_time(n, a, b, c, d, e, f);
+	case SYS_exit_group: case SYS_getpid: case SYS_getppid: case SYS_clone: case SYS_execve:
+	case SYS_wait4: case SYS_setpgid: case SYS_getpgid: case SYS_getsid: case SYS_setsid:
+		return __riscos_sys_process(n, a, b, c, d, e, f);
+	case SYS_socket: case SYS_socketpair: case SYS_bind: case SYS_listen: case SYS_accept:
+	case SYS_accept4: case SYS_connect: case SYS_getsockname: case SYS_getpeername:
+	case SYS_sendto: case SYS_recvfrom: case SYS_sendmsg: case SYS_recvmsg:
+	case SYS_shutdown: case SYS_setsockopt: case SYS_getsockopt:
+		return __riscos_sys_socket(n, a, b, c, d, e, f);
+	case SYS_ppoll: case SYS_pselect6: case SYS_epoll_create1: case SYS_epoll_ctl:
+	case SYS_epoll_pwait:
+		return __riscos_sys_poll(n, a, b, c, d, e, f);
+	case SYS_uname: case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid:
+	case SYS_getresuid: case SYS_getresgid: case SYS_setuid: case SYS_setgid:
+	case SYS_setfsuid: case SYS_setfsgid: case SYS_setreuid: case SYS_setregid:
+	case SYS_setresuid: case SYS_setresgid: case SYS_getgroups: case SYS_setgroups:
+	case SYS_prlimit64: case SYS_getrlimit: case SYS_setrlimit: case SYS_getrandom:
+		return __riscos_sys_system(n, a, b, c, d, e, f);
+	default:
+		return -ENOSYS;
+	}
+}

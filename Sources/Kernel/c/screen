@@ -20,20 +20,184 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "clock.h"
+#include "cmos.h"
 #include "hal.h"
+#include "inputword.h"
 #include "halapi.h"
 #include "kmessages.h"
 #include "log.h"
 #include "memmap.h"
 #include "mmu.h"
+#include "mousebuf.h"
 #include "pages.h"
+#include "console.h"
 #include "screen.h"
 #include "swi.h"
 #include "swihandlers.h"
+#include "string.h"
 #include "thread.h"
+#include "vectors.h"
 
 static screen_t                the_screen;
 static const screen_driver_t  *driver;      /* the VDU driver, if one has registered */
+/* How much of SCREEN_BASE is mapped now, so that a mode change can give
+ * the old mapping back before it makes a new one. */
+static uint64_t                mapped_bytes;
+
+/* Vinit as the display last took it, and how many times it has moved
+ * (OS_Screen 11), for the self-test of the screen banks (c.testvideo). */
+static uint64_t vinit_offset, vinit_count;
+
+void screen_vinit(uint64_t *offset, uint64_t *count)
+{
+  *offset = __atomic_load_n(&vinit_offset, __ATOMIC_RELAXED);
+  *count = __atomic_load_n(&vinit_count, __ATOMIC_RELAXED);
+}
+
+/* An eight bit mode on a display with no palette format (h.halapi,
+ * hal_video_t shown_base): the 32 bit buffer the display shows, mapped at
+ * SCREEN_SHOWN_BASE, which OS_Screen 18 fills from the bank on show
+ * through the palette.  0 bytes when the framestore is what is shown. */
+static uint64_t shown_bytes;
+static uint32_t shown_pitch;
+static uint64_t shown_ns_last, shown_ns_most, shown_frames;
+
+static void shown_map(const hal_video_t *v)
+{
+  if (shown_bytes != 0)
+    mmu_unmap(SCREEN_SHOWN_BASE, shown_bytes);
+  shown_bytes = 0;
+  shown_pitch = 0;
+  if (v == NULL || v->shown_base == 0 || v->shown_size == 0)
+    return;
+  shown_bytes = ((uint64_t)v->shown_size + PAGE_SIZE - 1) & ~((uint64_t)PAGE_SIZE - 1);
+  mmu_map_screen("the 32 bpp buffer an 8 bpp mode is shown through", SCREEN_SHOWN_BASE,
+                 v->shown_base & ~((uint64_t)PAGE_SIZE - 1), shown_bytes);
+  shown_pitch = v->shown_pitch;
+  klog("screen: an 8 bpp mode on a display with no palette format: shown through a 32 bpp "
+       "buffer of &%lX bytes at &%09lX, filled from the bank on show through the palette "
+       "(OS_Screen 18)", (unsigned long)v->shown_size, (unsigned long)v->shown_base);
+  memset((void *)(uintptr_t)SCREEN_SHOWN_BASE, 0, v->shown_size);
+  for (uint64_t a = 0; a < shown_bytes; a += 64)
+    __asm__ volatile("dc cvac, %0" : : "r"(SCREEN_SHOWN_BASE + a) : "memory");
+  __asm__ volatile("dsb sy" : : : "memory");
+}
+
+/* OS_Screen 18: the bank on show of an eight bit framestore, through
+ * table (256 words, each the 32 bit pixel its colour number is shown as,
+ * in the order the display was given: the_screen.order), into the buffer
+ * the display shows.  The framestore is read through the kernel's cached
+ * mapping after cleaning and invalidating it, because translated
+ * programs write it through their own mapping, which is not cached
+ * (h.memmap, SCREEN32_BASE).  Returns false if there is no such buffer. */
+static bool shown_fill(const uint32_t *table)
+{
+  uint64_t       start = clock_monotonic_ns(), took;
+  uint64_t       offset = __atomic_load_n(&vinit_offset, __ATOMIC_RELAXED);
+  const uint8_t *from;
+  uint8_t       *to = (uint8_t *)(uintptr_t)SCREEN_SHOWN_BASE;
+  uint32_t       w = the_screen.width, h = the_screen.height;
+
+  if (shown_bytes == 0 || !the_screen.present || the_screen.depth != 8 || table == NULL)
+    return false;
+  if (offset + (uint64_t)the_screen.pitch * h > the_screen.size)
+    offset = 0;
+  from = the_screen.base + offset;
+  for (uint32_t y = 0; y < h; y++) {
+    const uint8_t *src = from + (uint64_t)y * the_screen.pitch;
+    uint32_t      *dst = (uint32_t *)(void *)(to + (uint64_t)y * shown_pitch);
+    uint64_t       a0 = (uint64_t)(uintptr_t)src & ~63ull, a1 = (uint64_t)(uintptr_t)(src + w);
+
+    for (uint64_t a = a0; a < a1; a += 64)
+      __asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+    __asm__ volatile("dsb sy" : : : "memory");
+    for (uint32_t x = 0; x < w; x++)
+      dst[x] = table[src[x]];
+    for (uint64_t a = (uint64_t)(uintptr_t)dst & ~63ull; a < (uint64_t)(uintptr_t)(dst + w);
+         a += 64)
+      __asm__ volatile("dc cvac, %0" : : "r"(a) : "memory");
+  }
+  __asm__ volatile("dsb sy" : : : "memory");
+  took = clock_monotonic_ns() - start;
+  __atomic_store_n(&shown_ns_last, took, __ATOMIC_RELAXED);
+  if (took > __atomic_load_n(&shown_ns_most, __ATOMIC_RELAXED))
+    __atomic_store_n(&shown_ns_most, took, __ATOMIC_RELAXED);
+  __atomic_add_fetch(&shown_frames, 1, __ATOMIC_RELAXED);
+  return true;
+}
+
+/* The translated tasks' screen (h.memmap, SCREEN32_BASE): the bank the
+ * display shows, from offset in the framestore, one screen's worth, as
+ * 5.30 gives a 32-bit program the screen it can see (ruled 04/11/2026).
+ * Moved when the display moves (OS_Screen 11) and when the mode changes,
+ * so it follows the bank on show; the kernel's own mapping does not move. */
+static uint64_t screen32_bytes;
+
+static void screen32_follow(uint64_t offset)
+{
+  uint64_t one = (uint64_t)the_screen.pitch * the_screen.height;
+
+  if (!the_screen.present || offset >= the_screen.size) {
+    screen32_bytes = 0;
+    mmu_screen32_set(0, 0);
+    return;
+  }
+  if (one == 0 || one > the_screen.size - offset)
+    one = the_screen.size - offset;
+  /* Whole pages: the framestore starts on one (the VideoCore aligns it)
+   * and a bank is pitch times height, which on this machine is too. */
+  screen32_bytes = (one + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+  if (screen32_bytes > SCREEN32_SIZE)
+    screen32_bytes = SCREEN32_SIZE;
+  mmu_screen32_set((the_screen.physical + offset) & ~(uint64_t)(PAGE_SIZE - 1),
+                   screen32_bytes);
+}
+
+/* The soft copy of MEMC1's control register (OS_UpdateMEMC), which 5.30
+ * keeps in its public workspace (hdr.PublicWS, MEMC_CR_SoftCopy) for
+ * programs that still ask.  Zero until the first mode, which sets bit 10,
+ * video DMA (s.vdu.vdudriver:939-947). */
+#define MEMC_VIDEO_DMA (1u << 10)
+static uint32_t memc_soft_copy;
+
+const os_error_t *swi_update_memc(swi_t *s)
+{
+  uint32_t set = (uint32_t)s->r[0] & (uint32_t)s->r[1];
+  uint32_t old = __atomic_load_n(&memc_soft_copy, __ATOMIC_RELAXED), now;
+  uint32_t which[2] = { 0xC0u, 0xFFFFFFFFu }, gv[1] = { 0xFFFFFFFFu };
+  uint64_t regs[10], nzcv = 0;
+
+  /* SSETMEMC (s.ExtraSWIs:80-99): the bits asked for, and the top 12 bits
+   * forced to &036, MEMC1's own address, "for compatibility with old
+   * programs". */
+  do {
+    now = ((old & ~(uint32_t)s->r[1]) | set);
+    now = (now & ~0xFFF00000u) | 0x03600000u;
+  } while (!__atomic_compare_exchange_n(&memc_soft_copy, &old, now, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+  s->r[0] = old;
+
+  /* "Here, we only mimic action of bit 10 to control video/cursor DMA"
+   * (:104-122): GraphicsV SetBlank, R0 1 to blank, R1 0, to the current
+   * driver (CurrentGraphicsVDriver, which the VDU driver keeps: VDU
+   * variable &C0, through VduV as OS_ReadVduVariables goes). */
+  memset(regs, 0, sizeof regs);
+  regs[0] = (uint64_t)(uintptr_t)which;
+  regs[1] = (uint64_t)(uintptr_t)gv;
+  regs[9] = 0x31;                         /* OS_ReadVduVariables */
+  if (!vector_call(VduV, regs, &nzcv) || (int32_t)gv[0] < 0)
+    return NULL;
+  if (((old ^ now) & MEMC_VIDEO_DMA) != 0)
+    klog("screen: OS_UpdateMEMC turns video DMA %s, so the display is %s",
+         (now & MEMC_VIDEO_DMA) != 0 ? "on" : "off",
+         (now & MEMC_VIDEO_DMA) != 0 ? "shown" : "blanked");
+  memset(regs, 0, sizeof regs);
+  regs[0] = (now & MEMC_VIDEO_DMA) != 0 ? 0 : 1;
+  regs[4] = ((uint64_t)gv[0] << 24) | 4u;   /* GraphicsV_SetBlank */
+  (void)vector_call(GraphicsV, regs, &nzcv);
+  return NULL;
+}
 
 const screen_t *screen(void)
 {
@@ -60,6 +224,7 @@ void screen_start(void)
    * in: the VideoCore aligns it, but the kernel does not depend on that. */
   rounded = ((uint64_t)v.size + PAGE_SIZE - 1) & ~((uint64_t)PAGE_SIZE - 1);
   mmu_map_screen("the screen", SCREEN_BASE, v.base & ~((uint64_t)PAGE_SIZE - 1), rounded);
+  mapped_bytes = rounded;
 
   the_screen.present = true;
   the_screen.base = (uint8_t *)(uintptr_t)SCREEN_BASE + (v.base & (PAGE_SIZE - 1));
@@ -78,6 +243,83 @@ void screen_start(void)
        "memory; a VDU driver cleans what it writes, since the VideoCore only reads it",
        (unsigned long)v.size, (unsigned long)v.base,
        (unsigned long)(uintptr_t)the_screen.base);
+  __atomic_or_fetch(&memc_soft_copy, MEMC_VIDEO_DMA, __ATOMIC_RELAXED);
+  screen32_follow(0);
+  klog("screen: translated tasks see the bank on show at &%08lX, &%lX bytes, not cached "
+       "(h.memmap, SCREEN32_BASE)", (unsigned long)SCREEN32_BASE,
+       (unsigned long)screen32_bytes);
+}
+
+/* Ask the HAL for a display of a different shape, map what it gives, and
+ * say what it is now.  The framestore moves: the VideoCore allocates a
+ * new one, so the old mapping goes and a new one takes its place at the
+ * same address.  SCREEN_BASE does not change, which is what lets a
+ * driver keep a pointer to the screen across a mode change as long as it
+ * reads the shape again (h.screen).
+ *
+ * Nothing may be drawing while this runs.  The caller is the VDU driver,
+ * which has marked its screen not ready before calling, so nothing it is
+ * given is drawn until it has read the new shape; the kernel writes to
+ * the screen only through that driver (h.console). */
+const os_error_t *screen_set_mode(unsigned width, unsigned height, unsigned depth,
+                                  const hal_video_timing_t *timing)
+{
+  hal_video_t       v;
+  uint64_t          rounded;
+  const os_error_t *e = NULL;
+
+  if (!the_screen.present)
+    return kernel_error(0x4D8, "NoScreen:This machine has no display");
+  if (!hal_has(EntryNo_HAL_VideoSetMode))
+    return kernel_error(0x4DA,
+        "NoModeChange:This machine's firmware will not change the screen mode");
+
+  /* The log is left as it is.  It used to be taken off the screen for
+   * the length of this, because the caller held the VDU's lock and a
+   * klog from here came back into the VDU and waited for it (05/10/2026).
+   * Since 09/10/2026 the VDU lets go of its lock before it calls the
+   * display driver, having cleared its "ready" flag, and its console
+   * entry never waits for anything: a log line written here is not drawn,
+   * because there is no screen to draw it on, and the port has it
+   * (Doc.Memories.the-console-lock-is-the-inner-one).  Turning the log
+   * off here also raced the desktop turning it off for itself
+   * (OS_Screen 3), and could leave it on under the Wimp. */
+  if (!hal_video_set_mode(width, height, depth, timing, &v) || v.pitch == 0 ||
+      v.height == 0 || v.size == 0) {
+    e = kernel_error(0x4DB,
+        "ModeRefused:The firmware would not give a display of that size");
+    goto out;
+  }
+
+  if (mapped_bytes != 0)
+    mmu_unmap(SCREEN_BASE, mapped_bytes);
+  mmu_screen32_set(0, 0);                /* the old framestore goes */
+  shown_map(NULL);                       /* and the buffer an 8 bpp one was shown through */
+  rounded = ((uint64_t)v.size + PAGE_SIZE - 1) & ~((uint64_t)PAGE_SIZE - 1);
+  mmu_map_screen("the screen", SCREEN_BASE, v.base & ~((uint64_t)PAGE_SIZE - 1),
+                 rounded);
+  mapped_bytes = rounded;
+
+  the_screen.base = (uint8_t *)(uintptr_t)SCREEN_BASE + (v.base & (PAGE_SIZE - 1));
+  the_screen.physical = v.base;
+  the_screen.size = v.size;
+  the_screen.width = v.width;
+  the_screen.height = v.height;
+  the_screen.pitch = v.pitch;
+  the_screen.depth = v.depth;
+  the_screen.order = v.order;
+  shown_map(&v);
+  __atomic_store_n(&vinit_offset, 0, __ATOMIC_RELAXED);   /* shown from its top */
+  __atomic_or_fetch(&memc_soft_copy, MEMC_VIDEO_DMA, __ATOMIC_RELAXED);
+  screen32_follow(0);
+
+  klog("screen: the mode is now %u by %u, %u bits for each pixel, %u bytes for each "
+       "row; the framestore is &%lX bytes at &%09lX",
+       (unsigned)v.width, (unsigned)v.height, (unsigned)v.depth, (unsigned)v.pitch,
+       (unsigned long)v.size, (unsigned long)v.base);
+
+out:
+  return e;
 }
 
 const screen_driver_t *screen_driver(void)
@@ -85,11 +327,24 @@ const screen_driver_t *screen_driver(void)
   return __atomic_load_n(&driver, __ATOMIC_ACQUIRE);
 }
 
+void screen_origin(int32_t *x, int32_t *y)
+{
+  const screen_driver_t *d = screen_driver();
+  int32_t                out[2] = { 0, 0 };
+
+  if (d != NULL && d->size >= offsetof(screen_driver_t, origin) + sizeof d->origin &&
+      d->origin != NULL)
+    d->origin(d->handle, out);
+  *x = out[0];
+  *y = out[1];
+}
+
 const os_error_t *screen_register(const screen_driver_t *d)
 {
   const screen_driver_t *none = NULL;
 
-  if (d == NULL || d->put == NULL)
+  if (d == NULL || d->size < offsetof(screen_driver_t, counts) + sizeof d->counts ||
+      d->size > SCREEN_DRIVER_MOST || d->put_run == NULL)
     return kernel_error(0x4A1, "BadDriver:Not a VDU driver this kernel knows");
   if (!the_screen.present)
     return kernel_error(0x4D8, "NoScreen:This machine has no display");
@@ -112,7 +367,66 @@ const os_error_t *screen_deregister(const screen_driver_t *d)
   return NULL;
 }
 
+/* --- the monitor type ------------------------------------------------------
+ *
+ * The configured MonitorType is a field of VduCMOS (&85, bits 2 to 6;
+ * Programmer.HdrSrc hdr.CMOS, MonitorTypeBits and MonitorTypeShift),
+ * read as *Configure reads it (Kernel s.Arthur3, Read_Configd_MonitorType
+ * and ReadMultiField): a value above EDID (16), the largest valid one,
+ * is Auto and reads as -1.  The current type starts as the configured
+ * one, as s.PMF.osinit:284-287 sets it, and is changed by OS_ScreenMode 3
+ * (reason 12 above). */
+#define VDU_CMOS            0x85u
+#define MONITOR_TYPE_SHIFT  2u
+#define MONITOR_TYPE_MASK   0x1Fu
+#define MONITOR_TYPE_EDID   16
+
+int32_t screen_configured_monitor_type(void)
+{
+  unsigned field = (cmos_read(VDU_CMOS) >> MONITOR_TYPE_SHIFT) & MONITOR_TYPE_MASK;
+
+  return field > MONITOR_TYPE_EDID ? -1 : (int32_t)field;
+}
+
+/* INT32_MIN until something reads or sets it: CMOS is not loaded from
+ * the card (cmos_load) until after the kernel starts, and the type the
+ * machine boots with is the one configured when it is first wanted. */
+static int32_t current_monitor_type = INT32_MIN;
+
+int32_t screen_monitor_type(void)
+{
+  int32_t now = __atomic_load_n(&current_monitor_type, __ATOMIC_ACQUIRE);
+
+  if (now == INT32_MIN) {
+    int32_t configured = screen_configured_monitor_type();
+
+    (void)__atomic_compare_exchange_n(&current_monitor_type, &now, configured, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    now = __atomic_load_n(&current_monitor_type, __ATOMIC_ACQUIRE);
+  }
+  return now;
+}
+
+void screen_set_monitor_type(int32_t type)
+{
+  __atomic_store_n(&current_monitor_type, type, __ATOMIC_RELEASE);
+}
+
+/* A VIDC list type 3 (Kernel hdr.VIDCList in the 32-bit source), the
+ * words before its control list, for OS_Screen 16. */
+typedef struct {
+  uint32_t type;                          /* 3 */
+  uint32_t depth;                         /* log2 of the bits for each pixel */
+  uint32_t h_sync_width, h_back_porch, h_left_border, h_display_size;
+  uint32_t h_right_border, h_front_porch;
+  uint32_t v_sync_width, v_back_porch, v_top_border, v_display_size;
+  uint32_t v_bottom_border, v_front_porch;
+  uint32_t pixel_rate;                    /* kHz */
+  uint32_t sync_polarity;                 /* SyncPol_ */
+} vidc_list3_t;
+
 /* OS_Screen (&8B): for modules, not programs, as OS_Terminal is.  The
+
  * kernel maps the framestore and says what shape it is; the drawing is a
  * VDU driver's (h.screen). */
 const os_error_t *swi_screen(swi_t *s)
@@ -123,6 +437,262 @@ const os_error_t *swi_screen(swi_t *s)
     return screen_register((const screen_driver_t *)(uintptr_t)s->r[1]);
   if (s->r[0] == 2)
     return screen_deregister((const screen_driver_t *)(uintptr_t)s->r[1]);
+  if (s->r[0] == 3) {
+    /* Whether the log is drawn on the screen.  R1 is 0 to stop, 1 to
+     * start and -1 to ask; R0 comes back as it was.  What OS_WriteC
+     * writes is not affected: that is how the desktop draws. */
+    uint64_t was = (uint64_t)console_log_on_screen();
+
+    if ((int64_t)s->r[1] >= 0)
+      console_log_to_screen(s->r[1] != 0 ? 1 : 0);
+    s->r[0] = was;
+    return NULL;
+  }
+  if (s->r[0] == 4) {
+    /* Whether what a program writes reaches the port.  R1 is 0 to stop,
+     * 1 to start and -1 to ask; R0 comes back as it was.  The log always
+     * reaches the port, whatever this says. */
+    uint64_t was = (uint64_t)console_writing_to_port();
+
+    if ((int64_t)s->r[1] >= 0)
+      console_writes_to_port(s->r[1] != 0 ? 1 : 0);
+    s->r[0] = was;
+    return NULL;
+  }
+  if (s->r[0] == 18) {
+    /* An eight bit mode on a display with no palette format: R1 the
+     * table of 256 32 bit pixels (shown_fill).  Out R0 1 if filled, 0 if
+     * this mode has no such buffer; R1 the nanoseconds it took, R2 the
+     * longest so far, R3 how many fills.  RiscOS-64's own reason, for the
+     * VDU's worker at the VSync (Video.Render.VDU c.shown). */
+    /* R1 0 only asks whether this mode has such a buffer (R0 1 or 0). */
+    if (s->r[1] == 0)
+      s->r[0] = shown_bytes != 0 && the_screen.depth == 8 ? 1u : 0u;
+    else
+      s->r[0] = shown_fill((const uint32_t *)(uintptr_t)s->r[1]) ? 1u : 0u;
+    s->r[1] = __atomic_load_n(&shown_ns_last, __ATOMIC_RELAXED);
+    s->r[2] = __atomic_load_n(&shown_ns_most, __ATOMIC_RELAXED);
+    s->r[3] = __atomic_load_n(&shown_frames, __ATOMIC_RELAXED);
+    return NULL;
+  }
+  if (s->r[0] == 6) {
+    /* The pointer, when the display draws it itself: R1 the reason (0 is
+     * there one, 1 set the shape, 2 put it somewhere, 3 what it was last
+     * told, into the block at R4, for the self-test), R2 width, R3
+     * height, R4 the pixels, R5 x, R6 y.  It goes straight to the HAL,
+     * which asks the display hardware (h.halapi, hal_video_pointer_fn).
+     * A machine whose display cannot do it answers 0, and the VDU module
+     * then draws the pointer itself (Video.Render.VDU c.pointer). */
+    s->r[0] = (uint64_t)(unsigned)hal_video_pointer(
+        (unsigned)s->r[1], (unsigned)s->r[2], (unsigned)s->r[3],
+        (const void *)(uintptr_t)s->r[4], (int)(int64_t)s->r[5],
+        (int)(int64_t)s->r[6]);
+    return NULL;
+  }
+  if (s->r[0] == 7) {
+    /* The VDU driver's software pointer, through its optional entry
+     * (h.screen, screen_driver_t.pointer): out R0 1 if it is drawn on the
+     * screen now, R1 how many times it has been taken off the screen by
+     * a bracket, R2 1 if the display draws a hardware pointer instead
+     * (and then R0 and R1 are 0).  A driver without the entry, or no
+     * driver at all, has no answer to give. */
+    const screen_driver_t *d = screen_driver();
+    uint64_t               out[3] = { 0, 0, 0 };
+
+    if (d == NULL || d->pointer == NULL)
+      return kernel_error(0x4D9, "BadScreenReason:Bad OS_Screen call");
+    d->pointer(d->handle, out);
+    s->r[0] = out[0];
+    s->r[1] = out[1];
+    s->r[2] = out[2];
+    return NULL;
+  }
+  if (s->r[0] == 8) {
+    /* Where the mouse is, for the pointer to follow: R0 x, R1 y, in OS
+     * units from the bottom left of the screen, not the graphics origin,
+     * and never from the buffer (h.mousebuf).  The 32-bit VDU's VSync
+     * routine reads the kernel's MouseX and MouseY directly
+     * (s.vdu.vdupointer, UpdatePointer:343-350); the VDU driver is a
+     * module here, and OS_Mouse would take the button changes out of the
+     * buffer that the desktop is waiting to read. */
+    int32_t x, y, box[4];
+
+    mouse_position(&x, &y);
+    mouse_box(box);
+    s->r[0] = (uint64_t)(int64_t)x;
+    s->r[1] = (uint64_t)(int64_t)y;
+    /* And the box it is kept in, left, bottom, right, top, the same way:
+     * there is no other way to read it back (OS_Word 21,1 only sets it). */
+    for (unsigned i = 0; i < 4; i++)
+      s->r[2 + i] = (uint64_t)(int64_t)box[i];
+    return NULL;
+  }
+  if (s->r[0] == 9) {
+    /* SetMouseRectangle, which the VDU driver calls after a change of
+     * mode, as the 32-bit VDU calls it (s.vdu.vdudriver:963): R1 and R2
+     * the display's XWindLimit and YWindLimit, R3 and R4 its XEigFactor
+     * and YEigFactor.  The box becomes the display and the mouse goes to
+     * its centre, with no graphics origin (h.mousebuf). */
+    if (s->r[3] > 8 || s->r[4] > 8 || (int64_t)s->r[1] < 0 || (int64_t)s->r[2] < 0 ||
+        s->r[1] > 0xFFFF || s->r[2] > 0xFFFF)
+      return kernel_error(0x4D9, "BadScreenReason:Bad OS_Screen call");
+    mouse_set_rectangle((int32_t)s->r[1], (int32_t)s->r[2], (unsigned)s->r[3],
+                        (unsigned)s->r[4]);
+    return NULL;
+  }
+  if (s->r[0] == 10) {
+    /* The word a desktop waits on for input: R1 its address, in the
+     * shared space, or 0 for none (h.inputword).  RiscOS-64's own. */
+    if (!input_word_set((uint32_t *)(uintptr_t)s->r[1]))
+      return kernel_error(0x4D9, "BadScreenReason:Bad OS_Screen call");
+    return NULL;
+  }
+  if (s->r[0] == 11) {
+    /* GraphicsV 6's work for a display driver (Programmer.HdrSrc
+     * hdr.GraphicsV, SetDMAAddress): R1 the DMA address generator,
+     * GVDAG_ (0 Vinit, where the display starts; 3 Vrender, where the OS
+     * draws), R2 the byte in the framestore it is to point at, counted
+     * from the framestore's start.  It goes to the HAL as a physical
+     * address (HAL_VideoSetDAG, entry 47), which is what the 32-bit
+     * kernel's SetVinit hands GraphicsV (s.vdu.vduwrch:2246-2259,
+     * TrueVideoPhysAddr plus the offset).  RiscOS-64's own reason: the
+     * driver is a module and knows the framestore only by where the
+     * kernel mapped it.  R0 comes back 1 if the display took it.
+     * Nothing is logged: the screen banks change on every composite. */
+    if (!the_screen.present)
+      return kernel_error(0x4D8, "NoScreen:This machine has no display");
+    if (s->r[1] > 3 || s->r[2] >= the_screen.size)
+      return kernel_error(0x4D9, "BadScreenReason:Bad OS_Screen call");
+    s->r[0] = (uint64_t)(unsigned)hal_video_set_dag((unsigned)s->r[1],
+                                                    the_screen.physical + s->r[2]);
+    if (s->r[0] != 0 && s->r[1] == 0) {
+      if (__atomic_exchange_n(&vinit_offset, s->r[2], __ATOMIC_RELAXED) != s->r[2])
+        screen32_follow(s->r[2]);         /* the bank on show moved */
+      __atomic_add_fetch(&vinit_count, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+  }
+  if (s->r[0] == 15) {
+    /* GraphicsV 4's work for a display driver (Programmer.HdrSrc
+     * hdr.GraphicsV, SetBlank): R1 1 to blank the display, 0 to show it,
+     * R2 the DPMS state.  It goes to the HAL (HAL_VideoSetBlank, entry
+     * 44), as the 32-bit kernel's GVHAL_SetBlank hands it on
+     * (s.vdu.vdugrafhal:72-77).  RiscOS-64's own reason, as 11 and 13
+     * are.  R0 comes back 1 if the display took it. */
+    if (!the_screen.present)
+      return kernel_error(0x4D8, "NoScreen:This machine has no display");
+    s->r[0] = (uint64_t)(unsigned)hal_video_set_blank((unsigned)s->r[1] & 1u,
+                                                      (unsigned)s->r[2]);
+    return NULL;
+  }
+  if (s->r[0] == 12) {
+    /* The current monitor type, which the 32-bit kernel keeps in the VDU
+     * driver's workspace (CurrentMonitorType) and OS_ReadSysInfo 1 reads
+     * from there (s.Middle:1289).  The VDU driver is a module here and
+     * OS_ReadSysInfo the kernel's, so the kernel keeps it, and the VDU's
+     * OS_ScreenMode 3 (SelectMonitorType) sets it through this reason.
+     * R1 the new type, or -1 to restore the configured one, as reason 3
+     * takes it (s.vdu.vduswis:1971-1982), or -2 to leave it; R0 comes
+     * back as the type now.  RiscOS-64's own reason. */
+    int64_t want = (int64_t)s->r[1];
+
+    if (want == -1)
+      screen_set_monitor_type(screen_configured_monitor_type());
+    else if (want != -2)
+      screen_set_monitor_type((int32_t)want);
+    s->r[0] = (uint64_t)(int64_t)screen_monitor_type();
+    return NULL;
+  }
+  if (s->r[0] == 13) {
+    /* GraphicsV 10 and 11's work for a display driver (Programmer.HdrSrc
+     * hdr.GraphicsV, WritePaletteEntry and WritePaletteEntries): R1 the
+     * type (0 normal, 1 border, 2 pointer), R2 the first entry, R3 how
+     * many, R4 the &BBGGRRSS words.  It goes to the HAL, as the 32-bit
+     * kernel's GVHAL_WritePaletteEntries hands it on
+     * (s.vdu.vdugrafhal:140-145).  RiscOS-64's own reason, as 11 is: the
+     * driver is a module and the mailbox is the HAL's.  R0 comes back 1
+     * if the display took them. */
+    if (!the_screen.present)
+      return kernel_error(0x4D8, "NoScreen:This machine has no display");
+    if (s->r[1] > 2 || s->r[2] > 255 || s->r[3] == 0 || s->r[3] > 256 - s->r[2] ||
+        s->r[4] == 0)
+      return kernel_error(0x4D9, "BadScreenReason:Bad OS_Screen call");
+    s->r[0] = (uint64_t)(unsigned)hal_video_write_palette(
+        (unsigned)s->r[1], (const uint32_t *)(uintptr_t)s->r[4], (unsigned)s->r[2],
+        (unsigned)s->r[3]);
+    return NULL;
+  }
+  if (s->r[0] == 16) {
+    /* GraphicsV 2 and 19's work for a display driver whose display the
+     * ARM drives (Programmer.HdrSrc hdr.GraphicsV, SetMode and VetMode2):
+     * R1 a VIDC list type 3 (Kernel hdr.VIDCList), R2 0 to set the mode
+     * it describes, 1 only to ask whether it could be.  Setting answers
+     * as reason 5 does; asking answers R0 1 or 0.  The timings go to the
+     * HAL whole (HAL_VideoSetMode, h.halapi hal_video_timing_t), where
+     * reason 5 gives only the size and depth.  RiscOS-64's own. */
+    const vidc_list3_t *list = (const vidc_list3_t *)(uintptr_t)s->r[1];
+    hal_video_timing_t  t;
+    const os_error_t   *e;
+
+    if (list == NULL || list->type != 3 || list->depth > 5 || s->r[2] > 1)
+      return kernel_error(0x4D9, "BadScreenReason:Bad OS_Screen call");
+    t = (hal_video_timing_t){
+      list->pixel_rate, list->h_sync_width, list->h_back_porch, list->h_left_border,
+      list->h_display_size, list->h_right_border, list->h_front_porch, list->v_sync_width,
+      list->v_back_porch, list->v_top_border, list->v_display_size, list->v_bottom_border,
+      list->v_front_porch, list->sync_polarity, s->r[2] != 0 ? HAL_VIDEO_TIMING_VET : 0u };
+    if (s->r[2] != 0) {
+      hal_video_t unused;
+
+      s->r[0] = (uint64_t)(unsigned)hal_video_set_mode(list->h_display_size,
+                                                      list->v_display_size, 1u << list->depth,
+                                                      &t, &unused);
+      return NULL;
+    }
+    e = screen_set_mode(list->h_display_size, list->v_display_size, 1u << list->depth, &t);
+    if (e != NULL)
+      return e;
+    s->r[0] = (uint64_t)(uintptr_t)the_screen.base;
+    s->r[1] = the_screen.size;
+    s->r[2] = the_screen.width;
+    s->r[3] = the_screen.height;
+    s->r[4] = the_screen.pitch;
+    s->r[5] = the_screen.depth;
+    s->r[6] = the_screen.order;
+    return NULL;
+  }
+  if (s->r[0] == 17) {
+    /* GraphicsV 14's work for a display driver (hdr.GraphicsV, IICOp),
+     * for the one device it is asked about, the monitor's EDID at &A0/&A1:
+     * R1 the byte to start at, R2 a buffer, R3 how many bytes.  R0 comes
+     * back as how many were read, or -1 if the monitor did not answer
+     * (HAL_VideoEDID, entry 128).  RiscOS-64's own. */
+    if (s->r[2] == 0 || s->r[3] > 0x10000u || s->r[1] > 0xFFFFu)
+      return kernel_error(0x4D9, "BadScreenReason:Bad OS_Screen call");
+    s->r[0] = (uint64_t)(int64_t)hal_video_edid((uint32_t)s->r[1],
+                                                (uint8_t *)(uintptr_t)s->r[2],
+                                                (uint32_t)s->r[3]);
+    return NULL;
+  }
+  if (s->r[0] == 5) {
+    /* Set the mode: R1 width, R2 height, R3 bits for each pixel.  The
+     * VDU driver calls it; what it means for everything already drawn is
+     * the driver's and the desktop's to sort out (Video.Render.VDU
+     * c.modes). */
+    const os_error_t *e = screen_set_mode((unsigned)s->r[1], (unsigned)s->r[2],
+                                          (unsigned)s->r[3], NULL);
+
+    if (e != NULL)
+      return e;
+    s->r[0] = (uint64_t)(uintptr_t)the_screen.base;
+    s->r[1] = the_screen.size;
+    s->r[2] = the_screen.width;
+    s->r[3] = the_screen.height;
+    s->r[4] = the_screen.pitch;
+    s->r[5] = the_screen.depth;
+    s->r[6] = the_screen.order;
+    return NULL;
+  }
   if (s->r[0] != 0)
     return kernel_error(0x4D9, "BadScreenReason:Bad OS_Screen call");
   if (!the_screen.present)

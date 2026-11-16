@@ -1,0 +1,371 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The HCI core (h.hci).  What Linux spreads over hci_core.c, hci_sync.c
+ * and hci_event.c, reduced to what a host with one controller and a few
+ * connections needs:
+ *
+ *   - commands go through one queue, and only while the controller has
+ *     said it has room (the Num_HCI_Command_Packets of every Command
+ *     Complete and Command Status, hci_event.c hci_cmd_complete_evt:
+ *     "if (ev->ncmd) atomic_set(&hdev->cmd_cnt, 1)"); one is allowed at
+ *     the start, as hci_core.c starts cmd_cnt at 1;
+ *   - a waiter (hci_cmd_sync, __hci_cmd_sync) is matched by opcode to
+ *     the Command Complete or Command Status that answers it;
+ *   - ACL data goes out while the controller has buffers (Read Buffer
+ *     Size; Number Of Completed Packets gives them back, hci_event.c
+ *     hci_num_comp_pkts_evt);
+ *   - every other event goes to the part that owns it.
+ *
+ * Whoever parses holds the pump's try lock; the others go round again a
+ * millisecond later, so the parse is never two threads at once and
+ * nobody waits on it with a lock held. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bt.h"
+#include "conn.h"
+#include "h4.h"
+#include "hci.h"
+#include "inquiry.h"
+#include "l2cap.h"
+#include "le.h"
+#include "pair.h"
+#include "string.h"
+#include "uart.h"
+#include "bcm.h"
+
+void bt_hardware(void (*out)(const char *format, ...));
+
+#define QUEUE    32u
+#define WAITERS  4u
+#define SEND_TIMEOUT_US 200000u
+
+typedef struct {
+  uint16_t opcode;
+  uint8_t  n;
+  uint8_t  p[255];
+} queued_t;
+
+typedef struct {
+  volatile int done;                        /* 0 waiting, 1 answered */
+  uint16_t     opcode;
+  bool         used;
+  int          status;
+  uint8_t     *reply;
+  size_t       most, got;
+} waiter_t;
+
+static bt_lock_t pump_lock, queue_lock, waiter_lock, acl_lock;
+static queued_t  queue[QUEUE];
+static unsigned  q_head, q_tail;            /* in at head, out at tail */
+static volatile int credits = 1;
+static waiter_t  waiters[WAITERS];
+static unsigned  acl_mtu = 0, acl_free = 0;
+static unsigned  le_mtu = 0, le_free = 0;   /* the LE buffers, if the chip has its own */
+static uint64_t  n_events, n_commands, n_acl_in, n_acl_out;
+
+void hci_reset_state(void)
+{
+  bt_lock(&queue_lock);
+  q_head = q_tail = 0;
+  credits = 1;
+  bt_unlock(&queue_lock);
+  h4_reset();
+}
+
+void hci_set_acl_limits(unsigned mtu, unsigned packets)
+{
+  bt_lock(&acl_lock);
+  acl_mtu = mtu;
+  acl_free = packets;
+  bt_unlock(&acl_lock);
+}
+
+unsigned hci_acl_mtu(void)
+{
+  return acl_mtu != 0 ? acl_mtu : 1021u;
+}
+
+unsigned hci_acl_free(void)
+{
+  return acl_free;
+}
+
+void hci_set_le_acl_limits(unsigned mtu, unsigned packets)
+{
+  bt_lock(&acl_lock);
+  le_mtu = mtu;
+  le_free = packets;
+  bt_unlock(&acl_lock);
+}
+
+void hci_counts(uint64_t *events, uint64_t *commands, uint64_t *acl_in, uint64_t *acl_out)
+{
+  *events = n_events;
+  *commands = n_commands;
+  *acl_in = n_acl_in;
+  *acl_out = n_acl_out;
+}
+
+bool hci_cmd(uint16_t opcode, const void *params, size_t n)
+{
+  bool ok = false;
+
+  if (n > 255)
+    return false;
+  bt_lock(&queue_lock);
+  if ((q_head + 1) % QUEUE != q_tail) {
+    queued_t *q = &queue[q_head];
+    q->opcode = opcode;
+    q->n = (uint8_t)n;
+    if (n != 0)
+      memcpy(q->p, params, n);
+    q_head = (q_head + 1) % QUEUE;
+    ok = true;
+  }
+  bt_unlock(&queue_lock);
+  if (!ok)
+    bt_log("command queue full: %04X dropped", (unsigned)opcode);
+  return ok;
+}
+
+/* Queued commands out while the controller has room: called by whoever
+ * holds the pump. */
+static void send_queued(void)
+{
+  for (;;) {
+    queued_t q;
+    uint8_t  pkt[4 + 255];
+
+    bt_lock(&queue_lock);
+    if (q_tail == q_head || __atomic_load_n(&credits, __ATOMIC_ACQUIRE) <= 0) {
+      bt_unlock(&queue_lock);
+      return;
+    }
+    q = queue[q_tail];
+    q_tail = (q_tail + 1) % QUEUE;
+    credits--;
+    bt_unlock(&queue_lock);
+    pkt[0] = H4_COMMAND;
+    put16(pkt + 1, q.opcode);
+    pkt[3] = q.n;
+    memcpy(pkt + 4, q.p, q.n);
+    if (!uart_send(pkt, 4u + q.n, SEND_TIMEOUT_US))
+      bt_log("command %04X could not be sent (the chip is not taking bytes)",
+             (unsigned)q.opcode);
+    n_commands++;
+  }
+}
+
+/* The answer to a waiter, if one waits for this opcode. */
+static void answer(uint16_t opcode, int status, const uint8_t *p, size_t n)
+{
+  bt_lock(&waiter_lock);
+  for (unsigned i = 0; i < WAITERS; i++) {
+    waiter_t *w = &waiters[i];
+
+    if (w->used && !w->done && w->opcode == opcode) {
+      size_t c = n < w->most ? n : w->most;
+      if (c != 0 && w->reply != NULL)
+        memcpy(w->reply, p, c);
+      w->got = c;
+      w->status = status;
+      __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
+      break;
+    }
+  }
+  bt_unlock(&waiter_lock);
+}
+
+static void event(const uint8_t *p, size_t n)
+{
+  uint8_t        code = p[0];
+  const uint8_t *e = p + 2;
+  size_t         len = n - 2;
+
+  n_events++;
+  switch (code) {
+  case HCI_EV_CMD_COMPLETE:                 /* ncmd, opcode, return parameters */
+    if (len >= 3) {
+      __atomic_store_n(&credits, e[0] != 0 ? 1 : 0, __ATOMIC_RELEASE);
+      answer(get16(e + 1), len >= 4 ? e[3] : 0, e + 3, len - 3);
+      conn_command_done(get16(e + 1), len >= 4 ? e[3] : 0, e + 3, len - 3);
+    }
+    break;
+  case HCI_EV_CMD_STATUS:                   /* status, ncmd, opcode */
+    if (len >= 4) {
+      __atomic_store_n(&credits, e[1] != 0 ? 1 : 0, __ATOMIC_RELEASE);
+      answer(get16(e + 2), e[0], e, 1);
+      conn_command_status(get16(e + 2), e[0]);
+    }
+    break;
+  case HCI_EV_NUM_COMP_PKTS: {              /* count, then handle and packets each */
+    unsigned handles = len >= 1 ? e[0] : 0, done = 0, done_le = 0;
+    for (unsigned i = 0; i < handles && 1u + 4u * i + 4u <= len; i++) {
+      if (le_mtu != 0 && le_is_handle(get16(e + 1 + 4 * i)))
+        done_le += get16(e + 1 + 4 * i + 2);
+      else
+        done += get16(e + 1 + 4 * i + 2);
+    }
+    bt_lock(&acl_lock);
+    acl_free += done;
+    le_free += done_le;
+    bt_unlock(&acl_lock);
+    break;
+  }
+  case HCI_EV_HARDWARE_ERROR:
+    bt_log("the controller reports hardware error &%02X", len >= 1 ? e[0] : 0);
+    break;
+  case HCI_EV_INQUIRY_COMPLETE:
+  case HCI_EV_INQUIRY_RESULT:
+  case HCI_EV_INQUIRY_RESULT_WITH_RSSI:
+  case HCI_EV_EXTENDED_INQUIRY_RESULT:
+  case HCI_EV_REMOTE_NAME:
+  case 0x3Eu:                               /* HCI_EV_LE_META: subevent, then its data */
+    inquiry_event(code, e, len);
+    if (len >= 1)
+      le_event(e[0], e + 1, len - 1);
+    break;
+  case HCI_EV_PIN_CODE_REQ:
+  case HCI_EV_LINK_KEY_REQ:
+  case HCI_EV_LINK_KEY_NOTIFY:
+  case HCI_EV_IO_CAPA_REQUEST:
+  case HCI_EV_IO_CAPA_REPLY:
+  case HCI_EV_USER_CONFIRM_REQUEST:
+  case HCI_EV_USER_PASSKEY_REQUEST:
+  case HCI_EV_SIMPLE_PAIR_COMPLETE:
+  case HCI_EV_USER_PASSKEY_NOTIFY:
+    pair_event(code, e, len);
+    break;
+  default:
+    conn_event(code, e, len);
+    break;
+  }
+}
+
+static void packet(uint8_t type, const uint8_t *p, size_t n)
+{
+  if (type == H4_EVENT && n >= 2)
+    event(p, n);
+  else if (type == H4_ACL && n >= 4) {
+    n_acl_in++;
+    l2cap_acl_in((uint16_t)(get16(p) & 0x0FFFu), (unsigned)(get16(p) >> 12) & 3u, p + 4, n - 4);
+  }
+}
+
+void hci_pump(void)
+{
+  uint8_t chunk[512];
+  size_t  n;
+
+  if (!bt_trylock(&pump_lock))
+    return;
+  while ((n = uart_read(chunk, sizeof chunk)) != 0)
+    h4_feed(chunk, n, packet);
+  send_queued();
+  bt_unlock(&pump_lock);
+  conn_after_pump();
+}
+
+int hci_cmd_sync(uint16_t opcode, const void *params, size_t n, uint8_t *reply, size_t most,
+                 size_t *got, unsigned timeout_ms)
+{
+  waiter_t *w = NULL;
+  uint64_t  until;
+  int       status = -1;
+
+  bt_lock(&waiter_lock);
+  for (unsigned i = 0; i < WAITERS; i++)
+    if (!waiters[i].used) {
+      w = &waiters[i];
+      w->used = true;
+      w->done = 0;
+      w->opcode = opcode;
+      w->reply = reply;
+      w->most = most;
+      w->got = 0;
+      w->status = -1;
+      break;
+    }
+  bt_unlock(&waiter_lock);
+  if (w == NULL)
+    return -1;
+  if (hci_cmd(opcode, params, n)) {
+    until = bt_now_us() + (uint64_t)timeout_ms * 1000u;
+    for (;;) {
+      hci_pump();
+      if (__atomic_load_n(&w->done, __ATOMIC_ACQUIRE)) {
+        status = w->status;
+        break;
+      }
+      if (bt_now_us() > until)
+        break;
+      bt_sleep_us(1000);
+    }
+  }
+  /* A controller that was answering and has stopped: what the hardware
+   * looks like, in the log, at most every ten seconds. */
+  if (status < 0 && bcm.state == BT_READY) {
+    static uint64_t said;
+    if (bt_now_us() - said > 10000000u) {
+      said = bt_now_us();
+      bt_log("command &%04X not answered in %u ms; the hardware:", (unsigned)opcode, timeout_ms);
+      bt_hardware(bt_log);
+    }
+  }
+  if (got != NULL)
+    *got = w->got;
+  bt_lock(&waiter_lock);
+  w->used = false;
+  bt_unlock(&waiter_lock);
+  return status;
+}
+
+bool hci_acl(uint16_t handle, unsigned flags, const uint8_t *p, size_t n)
+{
+  uint8_t  pkt[5 + 1024];
+  uint64_t until = bt_now_us() + 2000000u;
+
+  bool     le = le_mtu != 0 && le_is_handle(handle);
+
+  if (n > 1024 || (!le && acl_mtu != 0 && n > acl_mtu) || (le && n > le_mtu))
+    return false;
+  for (;;) {
+    bool      ok = false;
+    unsigned *pool = le ? &le_free : &acl_free;
+    bt_lock(&acl_lock);
+    if (*pool > 0) {
+      (*pool)--;
+      ok = true;
+    }
+    bt_unlock(&acl_lock);
+    if (ok)
+      break;
+    if (bt_now_us() > until)
+      return false;
+    hci_pump();
+    bt_sleep_us(1000);
+  }
+  pkt[0] = H4_ACL;
+  put16(pkt + 1, (unsigned)handle | (flags & 3u) << 12);
+  put16(pkt + 3, (unsigned)n);
+  memcpy(pkt + 5, p, n);
+  n_acl_out++;
+  return uart_send(pkt, 5 + n, SEND_TIMEOUT_US);
+}

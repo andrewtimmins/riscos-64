@@ -1,0 +1,1419 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* host.c: what the kernel asks of 32-bit modules, and the host task that
+ * does it (OS_Module32, Sources.Kernel h.module).
+ *
+ * The kernel runs no 32-bit code (Doc.Interface.Desktop, rule 6), so for
+ * what only 32-bit code can do it calls the handler here (registered with
+ * OS_Module32 1 as the module starts), in whatever thread asked: the *
+ * prompt, a native program, an Obey file, or a translated task whose
+ * OS_CLI went to the OS.  The handler is AArch64 code in this SMP-safe
+ * module, and runs none of the 32-bit code itself: it hands the work to a
+ * translated task and waits for it, which lets go of the RISC OS lock
+ * while it waits (Sources.Kernel h.sched).
+ *
+ *   - Load, Kill and a command go to the host task: one translated task,
+ *     started the first time it is needed and kept, which maps the
+ *     shared area and runs each piece of 32-bit code under the 32-bit
+ *     lock, the command's tail copied into the area (mod32_command).  A
+ *     translated caller that holds the lock lends it to the host for the
+ *     time it waits, so a module's command that loads another does not
+ *     wait for itself.
+ *   - Entering a module (OS_Module 2, which is what *BASIC does) makes a
+ *     task of it: for a native caller, a new translated task, waited for
+ *     as a program run from the prompt or an Obey file is; for a
+ *     translated caller, the caller itself, once the SWI is back
+ *     (host_take_enter).
+ *
+ * The requests are in this module's statics, which every task sees at the
+ * same address (Doc.Interface.ABI: a module's writable data is shared,
+ * and readable and writable at EL0), with shared futexes on their words.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "riscos.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+#include "arm.h"
+#include "area.h"
+#include "translator.h"
+
+#include "TranslatorHdr.h"
+
+#define FUTEX_WAIT_SHARED 0x100L
+#define FUTEX_WAKE_SHARED 0x101L
+#define WAIT_NS           100000000L        /* 0.1 s, then look again */
+#define HOST_START_TRIES  200u              /* 20 s for the host to start */
+
+#define REASON_COMMAND 0u
+#define REASON_KILL    1u
+#define REASON_LOAD    2u
+#define REASON_ENTER   3u
+#define REASON_SERVICE 4u
+#define REASON_VECTOR  5u
+
+/* One request at a time; the reply in the same block. */
+static struct {
+  uint32_t busy;                            /* futex: a caller has the block */
+  uint32_t posted, done;                    /* futexes: the request's number, and the last done */
+  uint32_t kick;                            /* futex the host waits on: bumped with each post */
+  uint32_t ready;                           /* futex: the host is waiting for work */
+  uint32_t host;                            /* the host task's id, or 0 */
+  uint32_t abandoned;                       /* a request whose caller stopped waiting */
+  uint32_t lender;                          /* that caller, if it lent the host its lock */
+  uint32_t resetting;                       /* *Translate -reset is under way (host_reset) */
+  uint32_t reason, base, code, count;
+  char     file[256];
+  char     text[1024];                      /* the environment, or the tail */
+  uint32_t regs[10];                        /* a service call's registers, in and out */
+  long     redirect_in, redirect_out;        /* a command's caller's redirection */
+  uint32_t caller;                           /* a command's caller, whose console it writes */
+  /* The reply. */
+  uint32_t result;
+  bool     failed, enter;
+  uint32_t enter_base;
+  char     enter_tail[256];
+  _kernel_oserror error;
+} rq;
+
+/* The translated tasks, by id: an enter the handler leaves for one of
+ * them, and whether it may lend the host its lock. */
+#define TASKS 32u
+static struct {
+  uint32_t      pid;
+  translator_t *t;                          /* its own, valid in its address space only */
+  bool          enter;
+  uint32_t enter_base;
+  char     enter_tail[256];
+} tasks[TASKS];
+static uint32_t tasks_next;
+
+
+static _kernel_oserror no_host = { 0x1E5, "The translator's host task could not be started" };
+static _kernel_oserror nested = { 0x1E5, "A 32-bit module's code asked the host for what "
+                                         "only the host could do" };
+
+/* NULL, or why the wait could not be made: the caller is being stopped
+ * or has a signal to take (Sources.Kernel SWIs, OS_Futex: "Interrupted"),
+ * and every wait it makes ends at once until it is back in its own code.
+ * A loop that waits again regardless spins; hang36 (07/11/2026) was a
+ * *Tasks killed in here, spinning with the RISC OS lock held. */
+static _kernel_oserror *futex_wait(uint32_t *w, uint32_t value)
+{
+  long r[10];
+  riscos_clear_regs(r);
+  r[0] = FUTEX_WAIT_SHARED;
+  r[1] = (long)(uintptr_t)w;
+  r[2] = (long)value;
+  r[3] = WAIT_NS;
+  if (riscos_swi(XOS_Bit | OS_Futex, r) & RISCOS_FLAG_V)
+    return (_kernel_oserror *)r[0];
+  return NULL;
+}
+
+static void futex_wait_ns(uint32_t *w, uint32_t value, long ns)
+{
+  long r[10];
+  riscos_clear_regs(r);
+  r[0] = FUTEX_WAIT_SHARED;
+  r[1] = (long)(uintptr_t)w;
+  r[2] = (long)value;
+  r[3] = ns;
+  (void)riscos_swi(XOS_Bit | OS_Futex, r);
+}
+
+static void futex_wake(uint32_t *w)
+{
+  long r[10];
+  riscos_clear_regs(r);
+  r[0] = FUTEX_WAKE_SHARED;
+  r[1] = (long)(uintptr_t)w;
+  r[2] = 0x7FFFFFFF;
+  (void)riscos_swi(XOS_Bit | OS_Futex, r);
+}
+
+/* Whether the caller may wait (OS_Process 15): not the kernel's timer
+ * thread or a legacy interrupt thread, whose routines 5.30 calls at
+ * interrupt time, where a 32-bit service or vector handler ran there and
+ * then; nor a thread holding a lock another task's code may want
+ * (OS_Process 18: the Window Manager's), which the host, running 32-bit
+ * module code, may be waiting for (hang36, 07/11/2026).  Such a caller is never made to wait for the host: a service call
+ * goes to the host to make later (later_post), and a vector is passed on
+ * (tr_vector).  Waiting here was how one host busy with a 32-bit task
+ * stopped every ticker on the machine. */
+static bool caller_may_wait(void)
+{
+  long r[10];
+  riscos_clear_regs(r);
+  r[0] = 15;                                /* OS_Process 15: MayWait */
+  if (riscos_swi(XOS_Bit | OS_Process, r) & RISCOS_FLAG_V)
+    return true;
+  return r[0] != 0;
+}
+
+/* Service calls from a caller that may not wait, for the host to offer
+ * the 32-bit modules when it next looks (host_main): claimed slot by slot
+ * (state 0 free, 1 being written, 2 ready), so any number of such callers
+ * may post at once.  The caller sees the call not claimed, as it would if
+ * no 32-bit module wanted it. */
+#define LATER 16u
+static struct {
+  uint32_t state;
+  uint32_t regs[10];
+} later[LATER];
+static uint32_t later_lost;
+
+static void later_post(const uint32_t regs[10])
+{
+  for (unsigned k = 0; k < LATER; k++) {
+    uint32_t none = 0;
+    if (__atomic_compare_exchange_n(&later[k].state, &none, 1u, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED)) {
+      memcpy(later[k].regs, regs, sizeof later[k].regs);
+      __atomic_store_n(&later[k].state, 2u, __ATOMIC_RELEASE);
+      __atomic_add_fetch(&rq.kick, 1u, __ATOMIC_ACQ_REL);
+      futex_wake(&rq.kick);
+      return;
+    }
+  }
+  __atomic_add_fetch(&later_lost, 1u, __ATOMIC_RELAXED);
+}
+
+static void later_run(translator_t *t)
+{
+  for (unsigned k = 0; k < LATER; k++)
+    if (__atomic_load_n(&later[k].state, __ATOMIC_ACQUIRE) == 2u) {
+      uint32_t regs[10];
+      memcpy(regs, later[k].regs, sizeof regs);
+      __atomic_store_n(&later[k].state, 0u, __ATOMIC_RELEASE);
+      mod32_service(t, regs);
+    }
+}
+
+static uint32_t caller_id(void)
+{
+  long r[10];
+  riscos_clear_regs(r);
+  r[0] = 5;                                 /* OS_Process 5: Identify */
+  if (riscos_swi(XOS_Bit | OS_Process, r) & RISCOS_FLAG_V)
+    return 0;
+  return (uint32_t)r[0];
+}
+
+static int task_slot(uint32_t pid)
+{
+  for (unsigned k = 0; k < TASKS; k++)
+    if (pid != 0 && tasks[k].pid == pid)
+      return (int)k;
+  return -1;
+}
+
+void host_register(translator_t *t)
+{
+  int k = task_slot(t->pid);
+
+  if (k < 0) {
+    k = (int)(__atomic_fetch_add(&tasks_next, 1, __ATOMIC_ACQ_REL) % TASKS);
+    tasks[k].pid = t->pid;
+  }
+  tasks[k].t = t;
+  tasks[k].enter = false;
+}
+
+uint32_t host_id(void)
+{
+  return rq.host;
+}
+
+bool host_take_enter(translator_t *t)
+{
+  int k = task_slot(t->pid);
+
+  if (k < 0 || !tasks[k].enter)
+    return false;
+  tasks[k].enter = false;
+  t->enter_base = tasks[k].enter_base;
+  memcpy(t->enter_tail, tasks[k].enter_tail, sizeof t->enter_tail);
+  t->enter_pending = true;
+  return true;
+}
+
+/* A task of its own for a native caller, waited for (OS_Process 1, how
+ * 1), as a program run from the prompt or from an Obey file is. */
+static _kernel_oserror *run_task(const char *command)
+{
+  long r[10];
+
+  riscos_clear_regs(r);
+  r[0] = 1;
+  r[1] = (long)command;
+  r[2] = 1;
+  if (riscos_swi(XOS_Bit | OS_Process, r) & RISCOS_FLAG_V) {
+    /* The task's error is in this thread's error block (Kernel
+     * c.oserror), which the next SWI to fail writes over: copied, so that
+     * what the caller reports is the task's error. */
+    static _kernel_oserror kept;
+    const _kernel_oserror *from = (const _kernel_oserror *)r[0];
+
+    kept.errnum = from->errnum;
+    snprintf(kept.errmess, sizeof kept.errmess, "%s", from->errmess);
+    return &kept;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *enter_for(uint32_t pid, uint32_t base, const char *tail)
+{
+  int  k = task_slot(pid);
+  char command[300];
+
+  if (k >= 0) {
+    /* A translated caller becomes the module itself, when the SWI that
+     * asked is back (c.bridge). */
+    size_t n = 0;
+    while (n < sizeof tasks[k].enter_tail - 1 && (unsigned char)tail[n] >= ' ') {
+      tasks[k].enter_tail[n] = tail[n];
+      n++;
+    }
+    tasks[k].enter_tail[n] = 0;
+    tasks[k].enter_base = base;
+    tasks[k].enter = true;
+    return NULL;
+  }
+  {
+    /* Translator$Trace, if it is set, names a file for the trace of a
+     * module entered this way (*Translate -tracefile), which no run
+     * action can ask for: *BASIC64 -quit from an application's !Run. */
+    char trace[128] = "";
+    long r[10];
+
+    riscos_clear_regs(r);
+    r[0] = (long)"Translator$Trace";
+    r[1] = (long)trace;
+    r[2] = sizeof trace - 1;
+    r[4] = 3;
+    if ((riscos_swi(XOS_Bit | OS_ReadVarVal, r) & RISCOS_FLAG_V) == 0 && r[2] > 0 &&
+        r[2] < (long)sizeof trace) {
+      trace[r[2]] = 0;
+      snprintf(command, sizeof command, "Translate -tracefile %s -enter &%08X %s", trace, base,
+               tail);
+    } else {
+      snprintf(command, sizeof command, "Translate -enter &%08X %s", base, tail);
+    }
+  }
+  for (char *p = command; *p != 0; p++)
+    if ((unsigned char)*p < ' ')
+      *p = 0;
+  return run_task(command);
+}
+
+/* The host, started if it is not there, and waited for until it is
+ * ready for work. */
+static bool host_ensure(void)
+{
+  if (rq.host != 0 && __atomic_load_n(&rq.ready, __ATOMIC_ACQUIRE) != 0 &&
+      translator_task_alive(rq.host))
+    return true;
+  {
+    struct { uint32_t flags, group; uint64_t mask, signals; } attributes;
+    long r[10];
+    memset(&attributes, 0, sizeof attributes);
+    attributes.flags = 16u;                 /* nobody waits for it (PROCESS_ATTR_DETACHED) */
+    __atomic_store_n(&rq.ready, 0u, __ATOMIC_RELEASE);
+    rq.host = 0;
+    riscos_clear_regs(r);
+    r[0] = 1;
+    r[1] = (long)"Translate -host";
+    r[2] = 2;                               /* in the background */
+    r[4] = (long)&attributes;
+    if (riscos_swi(XOS_Bit | OS_Process, r) & RISCOS_FLAG_V)
+      return false;
+  }
+  for (unsigned k = 0; k < HOST_START_TRIES; k++) {
+    if (__atomic_load_n(&rq.ready, __ATOMIC_ACQUIRE) != 0)
+      return true;
+    futex_wait(&rq.ready, 0);
+  }
+  return false;
+}
+
+/* Hand a request to the host and wait for it to be done. */
+static _kernel_oserror *ask_host(uint32_t pid, uint32_t reason, uint32_t base, uint32_t code,
+                                 uint32_t count, const char *file, const char *text,
+                                 uint32_t *result)
+{
+  static _kernel_oserror  reply;
+  uint32_t                none = 0, number;
+  bool                    lent = false;
+  area_t                 *a = area();
+  _kernel_oserror        *e = NULL;
+
+  /* A caller that may not wait (above) waits neither for the block nor
+   * for the host. */
+  if (!caller_may_wait()) {
+    static _kernel_oserror cannot = { 0x1E5, "The translator's host cannot be waited for "
+                                             "here (a ticker, an interrupt handler, or the "
+                                             "holder of a lock others' code may want)" };
+    if (reason == REASON_SERVICE && result != NULL) {
+      if (__atomic_load_n(&rq.host, __ATOMIC_ACQUIRE) != 0)  /* none: no 32-bit module yet */
+        later_post(result);
+      return NULL;
+    }
+    return &cannot;
+  }
+  /* While the 32-bit world is restarted (host_reset) its modules are
+   * going: an error, as a module that has died gives its callers. */
+  if (__atomic_load_n(&rq.resetting, __ATOMIC_ACQUIRE) != 0) {
+    static _kernel_oserror going = { 0x1E5, "The 32-bit modules are being restarted "
+                                            "(*Translate -reset)" };
+    if (reason == REASON_SERVICE && result != NULL)
+      return NULL;                          /* not claimed, as by no module */
+    return &going;
+  }
+  /* The host never waits for itself (host_handler does its own work):
+   * it would wait for the block its own requester holds. */
+  if (pid != 0 && pid == __atomic_load_n(&rq.host, __ATOMIC_ACQUIRE))
+    return &nested;
+  while (!__atomic_compare_exchange_n(&rq.busy, &none, 1u, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE)) {
+    /* Being stopped (a task's own Service_ProcessEnded is issued on its
+     * ending thread, where every wait fails at once): it waits no more,
+     * having asked for nothing; a service call goes to the host to make
+     * later, as for a caller that may not wait. */
+    if ((e = futex_wait(&rq.busy, 1)) != NULL) {
+      if (reason == REASON_SERVICE && result != NULL) {
+        later_post(result);
+        return NULL;
+      }
+      return e;
+    }
+    none = 0;
+  }
+  if (!host_ensure()) {
+    e = &no_host;
+    goto out;
+  }
+  if (pid == rq.host) {
+    e = &nested;
+    goto out;
+  }
+  if ((reason == REASON_SERVICE || reason == REASON_VECTOR) && result != NULL)
+    memcpy(rq.regs, result, sizeof rq.regs);
+  rq.reason = reason;
+  /* A command's output goes where its caller's does, as on 5.30, where
+   * the module's code runs in the caller (OS_CLI's own redirection,
+   * *Spool, a task window): the caller's redirection handles, read here
+   * in its thread, are the host's while it runs the command
+   * (do_request). */
+  rq.redirect_in = rq.redirect_out = 0;
+  rq.caller = pid;
+  if (reason == REASON_COMMAND) {
+    long x[10];
+    riscos_clear_regs(x);
+    x[0] = -1;
+    x[1] = -1;
+    (void)riscos_swi(XOS_Bit | OS_ChangeRedirection, x);
+    rq.redirect_in = x[0];
+    rq.redirect_out = x[1];
+  }
+  rq.base = base;
+  rq.code = code;
+  rq.count = count;
+  snprintf(rq.file, sizeof rq.file, "%s", file != NULL ? file : "");
+  {
+    size_t n = 0;
+    while (text != NULL && n < sizeof rq.text - 1 && (unsigned char)text[n] >= ' ') {
+      rq.text[n] = text[n];
+      n++;
+    }
+    rq.text[n] = 0;
+  }
+  /* A translated caller holding the 32-bit lock lends it to the host
+   * while it waits (it is in the area, which a translated caller has). */
+  if (task_slot(pid) >= 0 && __atomic_load_n(&a->owner, __ATOMIC_ACQUIRE) == pid) {
+    __atomic_store_n(&a->owner, rq.host, __ATOMIC_RELEASE);
+    lent = true;
+  }
+  number = __atomic_add_fetch(&rq.posted, 1, __ATOMIC_ACQ_REL);
+  __atomic_add_fetch(&rq.kick, 1u, __ATOMIC_ACQ_REL);
+  futex_wake(&rq.kick);
+  for (;;) {
+    uint32_t d = __atomic_load_n(&rq.done, __ATOMIC_ACQUIRE);
+    _kernel_oserror *w;
+    if (d == number)
+      break;
+    if (!translator_task_alive(rq.host)) {
+      rq.host = 0;
+      e = &no_host;
+      break;
+    }
+    if ((w = futex_wait(&rq.done, d)) != NULL) {
+      /* Being stopped: it stops waiting, and the host, when it has done
+       * the request, lets go of the block and gives back a lent lock
+       * itself (request_done).  Unless the request was done meanwhile,
+       * which whichever of the two takes the request back first sees. */
+      uint32_t was = number;
+      __atomic_store_n(&rq.lender, lent ? pid : 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&rq.abandoned, number, __ATOMIC_RELEASE);
+      if (__atomic_load_n(&rq.done, __ATOMIC_ACQUIRE) == number &&
+          __atomic_compare_exchange_n(&rq.abandoned, &was, 0u, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE))
+        break;
+      /* A service call is still offered, by the host; to this caller it
+       * is one nobody claimed (a task's own Service_ProcessEnded, on its
+       * ending thread, is how this is reached). */
+      return reason == REASON_SERVICE ? NULL : w;
+    }
+  }
+  if (lent)
+    __atomic_store_n(&a->owner, pid, __ATOMIC_RELEASE);
+  if (e == NULL) {
+    if (rq.failed) {
+      reply = rq.error;
+      e = &reply;
+    } else if (reason == REASON_SERVICE && result != NULL)
+      memcpy(result, rq.regs, sizeof rq.regs);
+    else if (reason == REASON_VECTOR && result != NULL) {
+      memcpy(result, rq.regs, sizeof rq.regs);
+      result[10] = rq.result;
+    }
+    else if (result != NULL)
+      *result = rq.result;
+    if (e == NULL && rq.enter) {
+      uint32_t enter_base = rq.enter_base;
+      char     tail[256];
+      memcpy(tail, rq.enter_tail, sizeof tail);
+      __atomic_store_n(&rq.busy, 0u, __ATOMIC_RELEASE);
+      futex_wake(&rq.busy);
+      return enter_for(pid, enter_base, tail);
+    }
+  }
+out:
+  __atomic_store_n(&rq.busy, 0u, __ATOMIC_RELEASE);
+  futex_wake(&rq.busy);
+  return e;
+}
+
+/* A service call the OS made, offered to the 32-bit modules after the
+ * native ones (Sources.Kernel c.module, foreign_service): by a translated
+ * caller itself, in its own thread, with the 32-bit lock it holds, as
+ * the bridge offers 32-bit code's own (mod32_service), so that the module
+ * sees the task that made the call as its current one, as on 5.30 (the
+ * Toolbox's Service_WimpCloseDown frees that task's objects); by the host
+ * for anyone else.  The registers go as 32-bit words and come back
+ * widened as the bridge widens them (c.bridge, signed_input). */
+static _kernel_oserror *service(uint32_t pid, uint64_t *regs)
+{
+  uint32_t r32[10];
+  int      k = task_slot(pid);
+  _kernel_oserror *e = NULL;
+
+  for (unsigned i = 0; i < 10; i++)
+    r32[i] = (uint32_t)regs[i];
+  /* The host's own service calls too, in its own thread (host_itself). */
+  if (k >= 0 && tasks[k].t != NULL)
+    mod32_service(tasks[k].t, r32);
+  else if ((e = ask_host(pid, REASON_SERVICE, 0, 0, 0, NULL, NULL, r32)) != NULL)
+    return e;
+  for (unsigned i = 0; i <= 8; i++)
+    regs[i] = r32[i] >= 0xFFFFF000u ? (uint64_t)(int64_t)(int32_t)r32[i] : (uint64_t)r32[i];
+  return NULL;
+}
+
+/* The kernel's call (Sources.Kernel c.module, foreign_call), through
+ * host_entry: r[0] the reason, r[1] the module, r[2] to r[4] as the
+ * reason says; r[0] back is the result. */
+void host_selftest_holding(bool *may_wait, bool *came_back)
+{
+  long     r[10];
+  uint32_t none = 0, regs[10] = { 0 };     /* R1 0: a service nobody is offered */
+
+  riscos_clear_regs(r);
+  r[0] = 18;                                /* OS_Process 18: Holding */
+  r[1] = 1;
+  (void)riscos_swi(XOS_Bit | OS_Process, r);
+  *may_wait = caller_may_wait();
+  *came_back = false;
+  /* Only if it may not wait: otherwise the call below would wait for the
+   * block for as long as this test holds it, which is for ever. */
+  if (!*may_wait && __atomic_compare_exchange_n(&rq.busy, &none, 1u, false, __ATOMIC_ACQ_REL,
+                                                __ATOMIC_ACQUIRE)) {
+    *came_back = ask_host(caller_id(), REASON_SERVICE, 0, 0, 0, NULL, NULL, regs) == NULL &&
+                 __atomic_load_n(&rq.busy, __ATOMIC_ACQUIRE) == 1u;
+    __atomic_store_n(&rq.busy, 0u, __ATOMIC_RELEASE);
+    futex_wake(&rq.busy);
+  }
+  riscos_clear_regs(r);
+  r[0] = 18;
+  r[1] = 0;
+  (void)riscos_swi(XOS_Bit | OS_Process, r);
+}
+
+/* The host itself asking: its own native SWI, made for 32-bit code it is
+ * running, came back to the kernel, which calls the 32-bit modules
+ * through here.  It does the work itself, in its own thread with its own
+ * translator, as any translated caller does its services.  It asked
+ * itself before, through the request block: hang36, 07/11/2026, the host
+ * loading a module for *RMLoad (the block that caller's) ran a callback
+ * ResourceFS had set as its SWI returned, whose Service_ResourceFSStarted
+ * came here and waited for the block, so for itself; everybody who then
+ * wanted a 32-bit module, the Window Manager's switch of output to a
+ * window among them (Service_SwitchingOutputToSprite), waited with it. */
+static _kernel_oserror *host_itself(translator_t *t, uint64_t r[5])
+{
+  switch (r[0]) {
+  case REASON_COMMAND: {
+    /* The host's own enter is its requester's to do (do_request): a
+     * command run inside one cannot be entered as well. */
+    mod32_t *m = mod32_at((uint32_t)r[1]);
+    bool     pending = t->enter_pending;
+    uint32_t error;
+    if (m == NULL) {
+      static _kernel_oserror gone = { 0x102, "Module not found" };
+      return &gone;
+    }
+    t->enter_pending = false;
+    error = mod32_command(t, m, (uint32_t)r[2], (const char *)(uintptr_t)r[3], (uint32_t)r[4]);
+    if (t->enter_pending) {
+      t->enter_pending = pending;
+      return &nested;
+    }
+    t->enter_pending = pending;
+    return error != 0 ? (_kernel_oserror *)ptr32(error) : NULL;
+  }
+  case REASON_KILL: {
+    mod32_t *m = mod32_at((uint32_t)r[1]);
+    return m != NULL ? mod32_kill(t, m, false) : NULL;
+  }
+  case REASON_LOAD: {
+    mod32_t         *m;
+    _kernel_oserror *e = mod32_load(t, (const char *)(uintptr_t)r[2],
+                                    (const char *)(uintptr_t)r[3], &m);
+    r[0] = e == NULL ? m->base : 0;
+    return e;
+  }
+  case REASON_SERVICE:
+    return service(t->pid, (uint64_t *)(uintptr_t)r[2]);
+  default:
+    return &nested;
+  }
+}
+
+_kernel_oserror *host_handler(uint64_t r[5]);
+_kernel_oserror *host_handler(uint64_t r[5])
+{
+  uint32_t pid = caller_id(), result = 0;
+  _kernel_oserror *e;
+
+  if (pid != 0 && pid == __atomic_load_n(&rq.host, __ATOMIC_ACQUIRE)) {
+    int k = task_slot(pid);
+    if (k >= 0 && tasks[k].t != NULL)
+      return host_itself(tasks[k].t, r);
+  }
+  switch (r[0]) {
+  case REASON_COMMAND:
+    return ask_host(pid, REASON_COMMAND, (uint32_t)r[1], (uint32_t)r[2], (uint32_t)r[4], NULL,
+                    (const char *)(uintptr_t)r[3], NULL);
+  case REASON_KILL: {
+    /* A translated caller finalises the module itself, in its own
+     * thread, as it is offered services (above): were the host to do it,
+     * a module whose finalisation calls the Wimp would wait for the
+     * Wimp's lock while the lock's holder waited for the host (a service
+     * call from inside a Wimp SWI), as Impression Style's ABI did on Quit
+     * (07/11/2026). */
+    int k = task_slot(pid);
+    if (k >= 0 && tasks[k].t != NULL) {
+      mod32_t *m = mod32_at((uint32_t)r[1]);
+      return m != NULL ? mod32_kill(tasks[k].t, m, false) : NULL;
+    }
+    return ask_host(pid, REASON_KILL, (uint32_t)r[1], 0, 0, NULL, NULL, NULL);
+  }
+  case REASON_LOAD:
+    e = ask_host(pid, REASON_LOAD, 0, 0, 0, (const char *)(uintptr_t)r[2],
+                 (const char *)(uintptr_t)r[3], &result);
+    r[0] = result;
+    return e;
+  case REASON_ENTER:
+    return enter_for(pid, (uint32_t)r[1], (const char *)(uintptr_t)r[2]);
+  case REASON_SERVICE:
+    return service(pid, (uint64_t *)(uintptr_t)r[2]);
+  default:
+    return &nested;
+  }
+}
+
+/* The kernel's register-level entry (module_entry: X0 to X4 in, X12 the
+ * value registered; V set and X0 an error, or X0 the result). */
+__asm__(".text\n"
+        ".global host_entry\n"
+        ".type host_entry, %function\n"
+        "host_entry:\n"
+        "  stp x29, x30, [sp, #-64]!\n"
+        "  mov x29, sp\n"
+        "  stp x0, x1, [sp, #16]\n"
+        "  stp x2, x3, [sp, #32]\n"
+        "  str x4, [sp, #48]\n"
+        "  add x0, sp, #16\n"
+        "  bl host_handler\n"
+        "  cbnz x0, 1f\n"
+        "  ldr x0, [sp, #16]\n"
+        "  msr nzcv, xzr\n"
+        "  ldp x29, x30, [sp], #64\n"
+        "  ret\n"
+        "1:\n"
+        "  mov x1, #0x10000000\n"
+        "  msr nzcv, x1\n"
+        "  ldp x29, x30, [sp], #64\n"
+        "  ret\n");
+
+/* ---- The host task ----------------------------------------------------- */
+
+static void reply_error(const _kernel_oserror *e)
+{
+  rq.failed = true;
+  rq.error.errnum = e->errnum;
+  snprintf(rq.error.errmess, sizeof rq.error.errmess, "%s", e->errmess);
+}
+
+/* A vector's 32-bit claimant called (Kernel s.ArthurSWIs, CallVector):
+ * in SVC mode, R12 its value, LR the way on to the next claimant, and the
+ * caller's return address on the stack, which a claimant pulls into PC to
+ * take the call (LDMFD R13!, {PC}, the trap TRAP_VECTOR_CLAIM here).
+ * Holding the 32-bit world's lock, as every piece of 32-bit module code
+ * is run.  Returns 0 to pass the call on, or 2 with the claimant's N, Z,
+ * C and V in bits 31 to 28 (VECTOR_CLAIM_FLAGS). */
+static uint32_t run_vector(translator_t *t, uint32_t address, uint32_t r12, uint32_t r[10])
+{
+  arm_cpu_t saved, *c = &t->cpu;
+  uint32_t  regs[13] = { 0 }, depth, outcome;
+
+  area_lock(t);
+  depth = area()->depth;
+  saved = t->cpu;
+  for (unsigned k = 0; k < 10; k++)
+    regs[k] = r[k];
+  regs[12] = r12;
+  arm_set_mode(c, ARM_MODE_SVC);
+  /* A 26-bit module's claimant runs as 26-bit code (c.bridge,
+   * bridge_code_is_26), with R14 holding SVC26's mode and V clear, so
+   * that its MOVS PC, R14 passes the call on in SVC26; the claim's
+   * LDMFD R13!, {PC} loads the PC alone (DDI 0100E A8.3). */
+  arm_set_26bit(c, bridge_code_is_26(t, address));
+  if (c->r26)
+    c->cpsr &= ~ARM_PSR_V;
+  for (unsigned k = 0; k < 13; k++)
+    c->r[k] = regs[k];
+  c->r[13] -= 4;
+  *(uint32_t *)ptr32(c->r[13]) = bridge_trap_address(t, TRAP_VECTOR_CLAIM);
+  c->r[14] = c->r26 ? arm_r15(c, bridge_trap_address(t, TRAP_CALL_RETURN))
+                    : bridge_trap_address(t, TRAP_CALL_RETURN);
+  c->pc = address;
+  c->stop = false;
+  t->vector_claimed = false;
+  t->calls++;
+  arm_run(c);
+  t->calls--;
+  for (unsigned k = 0; k < 10; k++)
+    r[k] = c->r[k];
+  outcome = t->vector_claimed ? (2u | (c->cpsr & 0xF0000000u)) : 0u;
+  saved.steps = c->steps;
+  t->cpu = saved;
+  area_relock(t, area_unlock_all(t) != 0 ? depth : 0);
+  area_unlock(t);
+  return outcome;
+}
+
+static void do_request(translator_t *t)
+{
+  mod32_t         *m;
+  _kernel_oserror *e;
+
+  rq.failed = false;
+  rq.enter = false;
+  rq.result = 0;
+  switch (rq.reason) {
+  case REASON_LOAD:
+    if ((e = mod32_load(t, rq.file, rq.text, &m)) != NULL)
+      reply_error(e);
+    else
+      rq.result = m->base;
+    break;
+  case REASON_KILL:
+    if ((m = mod32_at(rq.base)) != NULL && (e = mod32_kill(t, m, false)) != NULL)
+      reply_error(e);
+    break;
+  case REASON_SERVICE:
+    mod32_service(t, rq.regs);
+    break;
+  case REASON_VECTOR: {
+    area_vector_t *v = &area()->vectors[rq.base];
+    rq.result = run_vector(t, v->address, v->r12, rq.regs);
+    break;
+  }
+  case REASON_COMMAND: {
+    uint32_t error;
+    if ((m = mod32_at(rq.base)) == NULL) {
+      static _kernel_oserror gone = { 0x102, "Module not found" };
+      reply_error(&gone);
+      break;
+    }
+    t->enter_pending = false;
+    {
+      long x[10];
+      riscos_clear_regs(x);
+      x[0] = rq.redirect_in;
+      x[1] = rq.redirect_out;
+      (void)riscos_swi(XOS_Bit | OS_ChangeRedirection, x);
+      /* And the caller's standard input and output (OS_Process 19): on
+       * 5.30 the command runs in the caller, so a task window's claims
+       * on WrchV and RdchV see the caller's domain and take what it
+       * prints and reads (Desktop.TaskWindow s.Taskman, FindOwner);
+       * here the host runs it, and *BASIC in a task window printed on
+       * the screen until the host said whose console it was writing
+       * (ttw1, 14/11/2026). */
+      riscos_clear_regs(x);
+      x[0] = 19;
+      x[1] = (long)rq.caller;
+      (void)riscos_swi(XOS_Bit | OS_Process, x);
+      error = mod32_command(t, m, rq.code, rq.text, rq.count);
+      riscos_clear_regs(x);
+      x[0] = 19;
+      x[1] = 0;
+      (void)riscos_swi(XOS_Bit | OS_Process, x);
+      riscos_clear_regs(x);
+      x[0] = 0;
+      x[1] = 0;
+      (void)riscos_swi(XOS_Bit | OS_ChangeRedirection, x);
+    }
+    if (t->enter_pending) {
+      t->enter_pending = false;
+      rq.enter = true;
+      rq.enter_base = t->enter_base;
+      memcpy(rq.enter_tail, t->enter_tail, sizeof rq.enter_tail);
+    } else if (error != 0)
+      reply_error(ptr32(error));
+    break;
+  }
+  default:
+    break;
+  }
+}
+
+/* ---- Ticker events for 32-bit code ------------------------------------------
+ *
+ * 5.30's OS_CallAfter and OS_CallEvery (Kernel s.TickEvents): the routine
+ * is called after R0+1 centiseconds ("compensate for n+1 bug"), for
+ * CallEvery again every R0+1, in SVC mode with R12 the value given,
+ * returning with MOV PC, LR, until OS_RemoveTickerEvent takes every
+ * event with that routine and R12 away.  5.30 calls them from the timer
+ * interrupt (ProcessTickEventChain); here the host task calls them, as it
+ * runs every other piece of 32-bit module code that has no translated
+ * caller, holding the 32-bit world's lock.  So only a routine in the
+ * shared 32-bit module area can be one: a program's own code is in its
+ * own task, which the host cannot run. */
+
+static uint32_t monotonic(void)
+{
+  long r[10];
+  riscos_clear_regs(r);
+  (void)riscos_swi(XOS_Bit | OS_ReadMonotonicTime, r);
+  return (uint32_t)r[0];
+}
+
+uint32_t host_ticker_add(translator_t *t, bool every, uint32_t r[10])
+{
+  area_t  *a = area();
+  uint32_t now = monotonic();
+  unsigned k;
+
+  /* "reject 0 and >= &FFFFFC00" (TickTockCommon). */
+  if (r[0] + 1024u <= 1024u)
+    return bridge_error(t, 0x1E5, "Invalid time interval");       /* BadTime, hdr.NewErrors */
+  if (r[1] < AREA_BASE || r[1] >= AREA_BASE + AREA_SIZE)
+    return bridge_error(t, 0x1E6, "A ticker routine in a program's own memory is not "
+                                  "available to 32-bit code yet");
+  area_lock(t);
+  for (k = 0; k < AREA_TICKERS && a->tickers[k].address != 0; k++)
+    ;
+  if (k == AREA_TICKERS) {
+    area_unlock(t);
+    return bridge_error(t, 0x1E3, "System heap full");            /* SysHeapFull, as 5.30's node claim */
+  }
+  a->tickers[k].r12 = r[2];
+  a->tickers[k].every = every ? r[0] + 1u : 0u;
+  a->tickers[k].due = now + r[0] + 1u;
+  a->tickers[k].seq = a->ticker_seq++;
+  __atomic_store_n(&a->tickers[k].address, r[1], __ATOMIC_RELEASE);
+  area_unlock(t);
+  /* The host waits until the soonest is due: told there is a new one. */
+  if (!host_ensure())
+    return bridge_error(t, no_host.errnum, no_host.errmess);
+  __atomic_add_fetch(&rq.kick, 1u, __ATOMIC_ACQ_REL);
+  futex_wake(&rq.kick);
+  return 0;
+}
+
+void host_ticker_remove(translator_t *t, uint32_t r[10])
+{
+  area_t *a = area();
+
+  area_lock(t);
+  for (unsigned k = 0; k < AREA_TICKERS; k++)
+    if (a->tickers[k].address == r[0] && a->tickers[k].r12 == r[1])
+      a->tickers[k].address = 0;
+  area_unlock(t);
+}
+
+/* Call each event that is due, in 5.30's order; the ticks until the next
+ * one is due, or WAIT_NS's worth if there is none. */
+static void run_callbacks(translator_t *t);
+
+static long run_tickers(translator_t *t)
+{
+  area_t *a = area();
+
+  run_callbacks(t);
+  for (;;) {
+    uint32_t now = monotonic(), regs[13];
+    int      best = -1;
+    long     wait = WAIT_NS;
+
+    area_lock(t);
+    for (unsigned k = 0; k < AREA_TICKERS; k++) {
+      const area_ticker_t *e = &a->tickers[k];
+      if (e->address == 0)
+        continue;
+      if ((int32_t)(now - e->due) >= 0) {
+        if (best < 0 || (int32_t)(e->due - a->tickers[best].due) < 0 ||
+            (e->due == a->tickers[best].due && (int32_t)(e->seq - a->tickers[best].seq) < 0))
+          best = (int)k;
+      } else if ((long)(e->due - now) * 10000000L < wait) {
+        wait = (long)(e->due - now) * 10000000L;
+      }
+    }
+    if (best < 0) {
+      area_unlock(t);
+      return wait;
+    }
+    {
+      area_ticker_t *e = &a->tickers[best];
+      uint32_t       address = e->address, depth = a->depth;
+
+      memset(regs, 0, sizeof regs);
+      regs[12] = e->r12;
+      /* "de-link from chain", and a CallEvery is put back R0+1 ticks on
+       * (InsertTickerEvent after the call; its place is the same). */
+      if (e->every != 0) {
+        e->due += e->every;
+        e->seq = a->ticker_seq++;
+      } else {
+        e->address = 0;
+      }
+      (void)bridge_call(t, address, ARM_MODE_SVC, regs);
+      area_relock(t, area_unlock_all(t) != 0 ? depth : 0);
+      area_unlock(t);
+    }
+  }
+}
+
+/* Where the host's loop runs from, for host_recover: its stack pointer
+ * as the loop was entered, its 32-bit CPU as it was idle, and whether a
+ * request is being done. */
+static uint64_t   loop_sp;
+static arm_cpu_t  idle_cpu;
+static bool       in_request;
+
+static _Noreturn void host_loop(translator_t *t);
+
+/* A request done: its caller told.  One whose caller stopped waiting
+ * (ask_host) has the block let go of here, and the 32-bit world's lock,
+ * if it was lent, given back to that caller. */
+static void request_done(uint32_t number)
+{
+  uint32_t was = number;
+
+  __atomic_store_n(&rq.done, number, __ATOMIC_RELEASE);
+  futex_wake(&rq.done);
+  if (__atomic_compare_exchange_n(&rq.abandoned, &was, 0u, false, __ATOMIC_ACQ_REL,
+                                  __ATOMIC_ACQUIRE)) {
+    uint32_t lender = __atomic_exchange_n(&rq.lender, 0u, __ATOMIC_ACQ_REL);
+    uint32_t host = rq.host;
+    area_t  *a = area();
+
+    if (lender != 0)
+      (void)__atomic_compare_exchange_n(&a->owner, &host, lender, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE);
+    __atomic_store_n(&rq.busy, 0u, __ATOMIC_RELEASE);
+    futex_wake(&rq.busy);
+  }
+}
+
+/* A fault in 32-bit module code the host was running (the error handler,
+ * c.bridge native_error_entry): on 5.30 a module that aborts in its
+ * initialisation, a SWI or a service takes the machine's error path and
+ * the caller gets the error, and the other modules go on.  So here the
+ * request it was doing ends with that error, the 32-bit world's lock and
+ * the CPU are as they were when the host was idle, and the host goes on
+ * from its loop, with its stack as the loop had it: the interpreter's
+ * frames are abandoned (05/11/2026: a romlinked DrawFile faulted in its
+ * initialisation, the host ended, and every 32-bit load after it failed).
+ * What the faulting code had claimed in the 32-bit module area is not
+ * given back: nothing says what it was. */
+_Noreturn void host_recover(translator_t *t, const char *text)
+{
+  long r[10];
+
+  (void)area_unlock_all(t);
+  t->depth = 0;
+  t->calls = 0;
+  t->cpu = idle_cpu;
+  riscos_clear_regs(r);
+  r[0] = (long)(uintptr_t)"Translator: the host task caught a fault in 32-bit module code "
+                          "and goes on: ";
+  (void)riscos_swi(XOS_Bit | OS_Write0, r);
+  r[0] = (long)(uintptr_t)text;
+  (void)riscos_swi(XOS_Bit | OS_Write0, r);
+  (void)riscos_swi(XOS_Bit | OS_NewLine, r);
+  if (in_request) {
+    _kernel_oserror e;
+
+    e.errnum = 0x80000002;
+    snprintf(e.errmess, sizeof e.errmess, "%s", text);
+    rq.result = 0;
+    rq.enter = false;
+    reply_error(&e);
+    in_request = false;
+    request_done(__atomic_load_n(&rq.posted, __ATOMIC_ACQUIRE));
+  }
+  __asm__ volatile("mov sp, %0\n\tmov x0, %1\n\tb host_loop_entry"
+                   : : "r"(loop_sp), "r"(t) : "x0", "memory");
+  __builtin_unreachable();
+}
+
+__attribute__((used)) static _Noreturn void host_loop_entry(translator_t *t)
+{
+  host_loop(t);
+}
+
+_Noreturn void host_main(translator_t *t)
+{
+  t->host = true;
+  rq.host = t->pid;
+  idle_cpu = t->cpu;
+  __asm__ volatile("mov %0, sp" : "=r"(loop_sp));
+  loop_sp &= ~(uint64_t)15;                 /* host_main's frame is above it */
+  __atomic_store_n(&rq.ready, 1u, __ATOMIC_RELEASE);
+  futex_wake(&rq.ready);
+  host_loop(t);
+}
+
+static _Noreturn void host_loop(translator_t *t)
+{
+  for (;;) {
+    uint32_t kick = __atomic_load_n(&rq.kick, __ATOMIC_ACQUIRE);
+    uint32_t done = __atomic_load_n(&rq.done, __ATOMIC_ACQUIRE);
+    uint32_t posted = __atomic_load_n(&rq.posted, __ATOMIC_ACQUIRE);
+    later_run(t);
+    if (posted == done) {
+      futex_wait_ns(&rq.kick, kick, run_tickers(t));
+      continue;
+    }
+    in_request = true;
+    do_request(t);
+    in_request = false;
+    request_done(posted);
+  }
+}
+
+/* ---- Software vectors for 32-bit code ---------------------------------------
+ *
+ * OS_Claim, OS_AddToVector and OS_Release from 32-bit code (Kernel
+ * s.ArthurSWIs: ClaimSysVec, AddToVector, ReleaseSysVec).  Each claim is
+ * an entry in the area and a native claim of the same vector by
+ * tr_vector, with the entry as R12, so the claimants keep the order 5.30
+ * gives them, native and 32-bit together: the newest first for OS_Claim,
+ * at the end for OS_AddToVector.  OS_Claim of a routine and R12 already
+ * there takes the old claim off first, as ClaimSysVec does.  As for
+ * tickers, only a routine in the shared 32-bit module area can be one.
+ * When the vector is called, the claimant runs in the caller's own thread
+ * if the caller is a translated task, as services are (c.host, service),
+ * and in the host task otherwise. */
+
+static int vector_find(uint32_t vector, uint32_t address, uint32_t r12)
+{
+  area_t *a = area();
+
+  for (unsigned k = 0; k < AREA_VECTORS; k++)
+    if (a->vectors[k].address == address && a->vectors[k].vector == vector &&
+        a->vectors[k].r12 == r12)
+      return (int)k;
+  return -1;
+}
+
+uint32_t host_vector_claim(translator_t *t, bool add_to_end, uint32_t r[10])
+{
+  area_t *a = area();
+  long    x[10];
+  int     k;
+
+  if (r[1] < AREA_BASE || r[1] >= AREA_BASE + AREA_SIZE)
+    return bridge_error(t, 0x1E6, "A vector routine in a program's own memory is not "
+                                  "available to 32-bit code yet");
+  area_lock(t);
+  if (!add_to_end && (k = vector_find(r[0], r[1], r[2])) >= 0) {
+    riscos_clear_regs(x);
+    x[0] = (long)a->vectors[k].vector;
+    x[1] = (long)(uintptr_t)tr_vector_entry;
+    x[2] = (long)(uintptr_t)&a->vectors[k];
+    (void)riscos_swi(XOS_Bit | OS_Release, x);
+  } else {
+    for (k = 0; k < (int)AREA_VECTORS && a->vectors[k].address != 0; k++)
+      ;
+    if (k == (int)AREA_VECTORS) {
+      area_unlock(t);
+      return bridge_error(t, 0x1E3, "System heap full");          /* as ClaimSysVec's node claim */
+    }
+    a->vectors[k].vector = r[0];
+    a->vectors[k].r12 = r[2];
+    __atomic_store_n(&a->vectors[k].address, r[1], __ATOMIC_RELEASE);
+  }
+  riscos_clear_regs(x);
+  x[0] = (long)r[0];
+  x[1] = (long)(uintptr_t)tr_vector_entry;
+  x[2] = (long)(uintptr_t)&a->vectors[k];
+  if (riscos_swi(XOS_Bit | (add_to_end ? OS_AddToVector : OS_Claim), x) & RISCOS_FLAG_V) {
+    a->vectors[k].address = 0;
+    area_unlock(t);
+    return bridge_error(t, ((const _kernel_oserror *)x[0])->errnum,
+                        ((const _kernel_oserror *)x[0])->errmess);
+  }
+  area_unlock(t);
+  return 0;
+}
+
+uint32_t host_vector_release(translator_t *t, uint32_t r[10])
+{
+  area_t *a = area();
+  long    x[10];
+  int     k;
+
+  area_lock(t);
+  if ((k = vector_find(r[0], r[1], r[2])) < 0) {
+    area_unlock(t);
+    return bridge_error(t, 0x1B6, "Bad vector release");          /* BadClaimNum, hdr.NewErrors */
+  }
+  riscos_clear_regs(x);
+  x[0] = (long)a->vectors[k].vector;
+  x[1] = (long)(uintptr_t)tr_vector_entry;
+  x[2] = (long)(uintptr_t)&a->vectors[k];
+  (void)riscos_swi(XOS_Bit | OS_Release, x);
+  a->vectors[k].address = 0;
+  area_unlock(t);
+  return 0;
+}
+
+/* The native claim (cmhg.TranslatorHdr, vector-handlers): pw is the
+ * entry.  R0 to R9 go to the claimant as 32-bit words and come back
+ * widened as the bridge widens them. */
+int tr_vector(_kernel_swi_regs *r, void *pw)
+{
+  area_vector_t *v = pw;
+  uint32_t       r32[11], pid = caller_id(), outcome;
+  int            k = task_slot(pid);
+
+  if (__atomic_load_n(&v->address, __ATOMIC_ACQUIRE) == 0)
+    return VECTOR_PASSON;
+  for (unsigned i = 0; i < 10; i++)
+    r32[i] = (uint32_t)r->r[i];
+  if (k >= 0 && tasks[k].t != NULL)
+    outcome = run_vector(tasks[k].t, v->address, v->r12, r32);
+  else {
+    r32[10] = 0;
+    if (ask_host(pid, REASON_VECTOR, (uint32_t)(v - area()->vectors), 0, 0, NULL, NULL,
+                 r32) != NULL)
+      return VECTOR_PASSON;
+    outcome = r32[10];
+  }
+  if ((outcome & 3u) != 2u)
+    return VECTOR_PASSON;
+  for (unsigned i = 0; i < 10; i++)
+    r->r[i] = r32[i] >= 0xFFFFF000u ? (long)(int32_t)r32[i] : (long)r32[i];
+  return VECTOR_CLAIM_FLAGS(outcome);
+}
+
+/* ---- Transient callbacks for 32-bit code -------------------------------------
+ *
+ * 5.30's OS_AddCallBack and OS_RemoveCallBack (Kernel s.Kernel,
+ * AddCallBack and RemoveCallBack): the routine is called once, in SVC
+ * mode with R12 the value given, when the OS is next idle (the callback
+ * chain is run on the way back to user mode); RemoveCallBack takes off
+ * the first one with that routine and R12 not yet called.  Here the host
+ * task calls them, as it calls the tickers, in the order they were added,
+ * as soon as it is woken.  As for tickers, only a routine in the shared
+ * 32-bit module area can be one. */
+
+uint32_t host_callback_add(translator_t *t, uint32_t r[10])
+{
+  area_t  *a = area();
+  unsigned k;
+
+  if (r[0] < AREA_BASE || r[0] >= AREA_BASE + AREA_SIZE)
+    return bridge_error(t, 0x1E6, "A callback routine in a program's own memory is not "
+                                  "available to 32-bit code yet");
+  area_lock(t);
+  for (k = 0; k < AREA_CALLBACKS && a->callbacks[k].address != 0; k++)
+    ;
+  if (k == AREA_CALLBACKS) {
+    area_unlock(t);
+    return bridge_error(t, 0x1E3, "System heap full");            /* as AddCallBack's node claim */
+  }
+  a->callbacks[k].r12 = r[1];
+  a->callbacks[k].seq = a->callback_seq++;
+  __atomic_store_n(&a->callbacks[k].address, r[0], __ATOMIC_RELEASE);
+  area_unlock(t);
+  if (!host_ensure())
+    return bridge_error(t, no_host.errnum, no_host.errmess);
+  __atomic_add_fetch(&rq.kick, 1u, __ATOMIC_ACQ_REL);
+  futex_wake(&rq.kick);
+  return 0;
+}
+
+void host_callback_remove(translator_t *t, uint32_t r[10])
+{
+  area_t *a = area();
+  int     first = -1;
+
+  area_lock(t);
+  for (unsigned k = 0; k < AREA_CALLBACKS; k++)
+    if (a->callbacks[k].address == r[0] && a->callbacks[k].r12 == r[1] &&
+        (first < 0 || (int32_t)(a->callbacks[k].seq - a->callbacks[first].seq) < 0))
+      first = (int)k;
+  if (first >= 0)
+    a->callbacks[first].address = 0;
+  area_unlock(t);
+}
+
+static void run_callbacks(translator_t *t)
+{
+  area_t *a = area();
+
+  for (;;) {
+    uint32_t regs[13], address, depth;
+    int      first = -1;
+
+    area_lock(t);
+    for (unsigned k = 0; k < AREA_CALLBACKS; k++)
+      if (a->callbacks[k].address != 0 &&
+          (first < 0 || (int32_t)(a->callbacks[k].seq - a->callbacks[first].seq) < 0))
+        first = (int)k;
+    if (first < 0) {
+      area_unlock(t);
+      return;
+    }
+    /* Off the chain before it is called, so that it may add itself again. */
+    address = a->callbacks[first].address;
+    memset(regs, 0, sizeof regs);
+    regs[12] = a->callbacks[first].r12;
+    a->callbacks[first].address = 0;
+    depth = a->depth;
+    (void)bridge_call(t, address, ARM_MODE_SVC, regs);
+    area_relock(t, area_unlock_all(t) != 0 ? depth : 0);
+    area_unlock(t);
+  }
+}
+
+/* ---- Restarting the 32-bit world (*Translate -reset) -------------------------
+ *
+ * RiscOS-64's own (Andy, 11/11/2026: "restart the 26/32bit environment"):
+ * 5.30 has one 32-bit world, the machine's, and restarting it was a
+ * reboot.  Here it is the translated tasks and the shared area, so it can
+ * be started again without one: every translated task but the host is
+ * ended at once (OS_Process 3, as *Kill -Force), whatever it was doing,
+ * spinning, waiting or holding the area's lock, and when they have gone
+ * the host is ended the same way (a task that will not end is named in
+ * the error, and the host and the modules are left working); then the 32-bit modules' vector claims are let go of and their entries
+ * leave the kernel's chain (OS_Module32 3), without their finalisation,
+ * whose code may be what was stuck; the area is emptied, to be laid out
+ * again by the next task to attach (c.area, area_attach); and
+ * *Translate -boot loads the ROM's 32-bit modules again.  Meanwhile a
+ * native caller of a 32-bit module's SWI or command gets an error
+ * (ask_host), and after it, until a module is loaded again, the kernel's
+ * "SWI not known", as for a module that has died. */
+
+#define RESET_LOOKS 50u                     /* 50 looks 0.1 s apart: 5 s for them to end */
+
+/* The translated tasks still there (OS_Process 4, flags bit 3: Kernel
+ * h.process PROCESS_FLAG_AREA32) other than spare, each told to end at
+ * once if kill; whether the caller is one; and the first one's id and
+ * name, for the error if it will not end. */
+typedef struct {
+  uint32_t id;
+  char     name[32];
+} reset_left_t;
+
+static unsigned translated_tasks(bool kill, uint32_t me, uint32_t spare, bool *me_too,
+                                 reset_left_t *first)
+{
+  uint8_t  block[72];
+  long     r[10], walk = 0;
+  unsigned n = 0;
+
+  for (;;) {
+    uint32_t id, state, flags;
+    riscos_clear_regs(r);
+    r[0] = 4;
+    r[1] = walk;
+    r[2] = (long)(uintptr_t)block;
+    if ((riscos_swi(XOS_Bit | OS_Process, r) & RISCOS_FLAG_V) || r[0] == 0)
+      return n;
+    walk = r[0];
+    id = (uint32_t)r[0];
+    memcpy(&state, block + 8, 4);
+    memcpy(&flags, block + 12, 4);
+    if (state == 2u || (flags & 8u) == 0)
+      continue;
+    if (id == me) {
+      if (me_too != NULL)
+        *me_too = true;
+      continue;
+    }
+    if (id == spare)
+      continue;
+    if (n == 0 && first != NULL) {
+      first->id = id;
+      memcpy(first->name, block + 24, sizeof first->name);   /* name[32] at +24 */
+      first->name[sizeof first->name - 1] = 0;
+    }
+    n++;
+    if (kill) {
+      riscos_clear_regs(r);
+      r[0] = 3;                             /* OS_Process 3: Kill, bit 0 at once */
+      r[1] = (long)id;
+      r[2] = 1;
+      (void)riscos_swi(XOS_Bit | OS_Process, r);
+    }
+  }
+}
+
+/* Kill the translated tasks but me and spare, and look every 0.1 s for
+ * RESET_LOOKS looks until they have gone: how many are left, the first
+ * of them in *first. */
+static unsigned end_translated_tasks(uint32_t me, uint32_t spare, reset_left_t *first)
+{
+  unsigned left = translated_tasks(true, me, spare, NULL, first);
+
+  for (unsigned k = 0; k < RESET_LOOKS && left != 0; k++) {
+    futex_wait_ns(&rq.resetting, 1u, WAIT_NS);
+    left = translated_tasks(true, me, spare, NULL, first);
+  }
+  return left;
+}
+
+_kernel_oserror *host_reset(void)
+{
+  static _kernel_oserror translated = { 0x1E5, "*Translate -reset ends every translated "
+                                               "task: it is not for one of them" };
+  static _kernel_oserror busy = { 0x1E5, "The 32-bit modules are being restarted already" };
+  static _kernel_oserror stuck;
+  area_t   *a = area();
+  uint32_t  me = caller_id(), none = 0, host;
+  bool      me_too = false;
+  unsigned  left;
+  reset_left_t first;
+  long      r[10];
+  _kernel_oserror *e;
+
+  (void)translated_tasks(false, me, 0, &me_too, NULL);
+  if (me_too)
+    return &translated;
+  if (!__atomic_compare_exchange_n(&rq.resetting, &none, 1u, false, __ATOMIC_ACQ_REL,
+                                   __ATOMIC_ACQUIRE))
+    return &busy;
+  /* The ordinary tasks first, the host left running: one ending may
+   * still need a 32-bit module's service or vector, which the host runs.
+   * One that will not end is named, and the host and the modules are
+   * left as they were, so that 26/32-bit programs still start (11/11/2026:
+   * the host went with the rest, NetSurf would not end, and nothing
+   * 32-bit could start again until a reboot). */
+  host = __atomic_load_n(&rq.host, __ATOMIC_ACQUIRE);
+  memset(&first, 0, sizeof first);
+  if ((left = end_translated_tasks(me, host, &first)) == 0 && host != 0) {
+    memset(&first, 0, sizeof first);
+    left = end_translated_tasks(me, 0, &first);  /* now the host */
+  }
+  if (left != 0) {
+    stuck.errnum = 0x1E5;
+    snprintf(stuck.errmess, sizeof stuck.errmess,
+             "%s (task %u)%s did not end within 5 seconds: the 32-bit modules were not "
+             "restarted", first.name[0] != 0 ? first.name : "A translated task",
+             (unsigned)first.id, left > 1 ? " and others" : "");
+    __atomic_store_n(&rq.resetting, 0u, __ATOMIC_RELEASE);
+    return &stuck;
+  }
+  /* nothing printed: from the Task Manager it would land on the desktop; the kernel logs each end and removal */
+  if (__atomic_load_n(&a->state, __ATOMIC_ACQUIRE) == 2u && a->magic == AREA_MAGIC) {
+    for (unsigned k = 0; k < AREA_VECTORS; k++)
+      if (a->vectors[k].address != 0) {
+        riscos_clear_regs(r);
+        r[0] = (long)a->vectors[k].vector;
+        r[1] = (long)(uintptr_t)tr_vector_entry;
+        r[2] = (long)(uintptr_t)&a->vectors[k];
+        (void)riscos_swi(XOS_Bit | OS_Release, r);
+        a->vectors[k].address = 0;
+      }
+    for (unsigned k = 0; k < AREA_RESFILES; k++)
+      if (a->resfiles[k] != 0) {
+        riscos_clear_regs(r);
+        r[0] = (long)a->resfiles[k];
+        (void)riscos_swi(XOS_Bit | ResourceFS_DeregisterFiles, r);
+        a->resfiles[k] = 0;
+      }
+    for (unsigned k = 0; k < AREA_MODULES; k++)
+      if (a->modules[k].base != 0) {
+        riscos_clear_regs(r);
+        r[0] = 3;                           /* OS_Module32 3: Remove */
+        r[1] = (long)a->modules[k].base;
+        (void)riscos_swi(XOS_Bit | OS_Module32, r);
+      }
+  }
+  /* The area, empty: the next task to attach lays it out (state 0). */
+  memset(a, 0, sizeof *a);
+  /* The host's request block, the tasks and the later services: nobody
+   * is left to own any of them. */
+  rq.busy = rq.posted = rq.done = rq.kick = rq.ready = rq.host = 0;
+  rq.abandoned = rq.lender = 0;
+  memset(tasks, 0, sizeof tasks);
+  tasks_next = 0;
+  memset(later, 0, sizeof later);
+  __atomic_store_n(&rq.resetting, 0u, __ATOMIC_RELEASE);
+  futex_wake(&rq.busy);
+  /* A task of its own, waited for (OS_Process 1, how 1), whoever the
+   * caller is: the * prompt, or the Task Manager's thread. */
+  riscos_clear_regs(r);
+  r[0] = 1;
+  r[1] = (long)"Translate -boot";
+  r[2] = 1;
+  e = (riscos_swi(XOS_Bit | OS_Process, r) & RISCOS_FLAG_V) ? (_kernel_oserror *)r[0] : NULL;
+  return e;
+}

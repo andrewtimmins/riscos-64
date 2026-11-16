@@ -1,0 +1,974 @@
+/*
+ * Copyright (c) 2012, RISC OS Open Ltd
+ * Copyright 2026 RISC OS Developments Ltd
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *     * Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *     * Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions and the following disclaimer in the
+ *       documentation and/or other materials provided with the distribution.
+ *     * Neither the name of RISC OS Open Ltd nor the names of its contributors
+ *       may be used to endorse or promote products derived from this software
+ *       without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/* BCMSound: the Pi's audio, HDMI and the 3.5 mm jack, through the
+ * VideoCore's audio service ("AUDS", version 2, at least 1) over VCHIQ:
+ * RISC OS 5.30's module (HWSupport.Sound.BCMSound s.Module, "s.Module"
+ * below) in C.  It is a HAL audio controller device (hdr.AudioDevice)
+ * and a mixer device (hdr.MixerDevice), added to the kernel's device list
+ * with OS_Hardware 2, which SoundDMA and SoundControl find there.
+ *
+ * What is 5.30's, exactly:
+ *   - the messages and their order: OPEN as it starts; CLOSE, OPEN and
+ *     CONFIG (2 channels, the rate in Hz, 16 bits) for a new rate, CLOSE
+ *     first because new firmware needs it (s.Module AudioSetRate, firmware
+ *     issue 97); START, then a WRITE of a buffer's size followed by the
+ *     buffer as a bulk transfer, for each buffer; STOP; CONTROL with the
+ *     gain for the mixer; CLOSE as it goes;
+ *   - the bookkeeping of what the VideoCore says it has played: each
+ *     COMPLETE gives bytes, which make whole buffers, and each whole
+ *     buffer is one more to send (s.Module VCHIQCallback);
+ *   - how many go before any comes back: enough for 50 ms, rounded up to
+ *     an even count and at least two, two more at 8 and 16 kHz
+ *     (AudioCustomDMAEnable);
+ *   - the rates (AudioRateTable), the smallest buffer (256 * 4 bytes),
+ *     stereo reversed (AudioFlag_StereoReverse), and the mixer: one
+ *     channel, the system volume, -1638 to +64 (dB * 16), its gain sent
+ *     as 1/256 dB the other way round, 1 for 0, 52428 for muted, to
+ *     the destination.
+ *
+ * The destination is not 5.30's, because the HDMI output is not the
+ * firmware's here.  5.30 sends AUDIO_DEST_AUTO (OutputControl is {FALSE}
+ * in s.GetAll), so the firmware plays to HDMI when the monitor takes
+ * audio, driving the HDMI block itself, which on 5.30 is the firmware's.
+ * Here the HAL owns HDMI and the HVS (the firmware is told
+ * NOTIFY_DISPLAY_DONE; HAL c.hdmi, c.hvs), and the firmware's audio
+ * reaching into HDMI blacked the monitor (au1, 08/11/2026 00:12, Andy).
+ * So this is Linux's arrangement under its own HDMI driver (vc4-kms):
+ * the VideoCore's audio service is the headphone jack only (Linux
+ * snd_bcm2835 with enable_hdmi=0 makes only "bcm2835 Headphones", whose
+ * prepare sends CONTROL with dest 1, AUDIO_DEST_HEADPHONES, before CONFIG
+ * and START: bcm2835-pcm.c snd_bcm2835_pcm_prepare, bcm2835-vchiq.c
+ * bcm2835_audio_set_ctls).  CONTROL with the jack goes after every OPEN,
+ * before anything else.  Sound on HDMI is then the HDMI driver's, as
+ * vc4_hdmi's audio is on Linux: the HAL sets up the encoder's MAI
+ * (HAL_HDMIAudio) and the HDMIAudio module feeds it by DMA.
+ *
+ * What is ours: 5.30 sends from an RTSupport routine and blocks on a
+ * mutex; here everything that talks to the VideoCore is done by one
+ * worker of this module's (OS_Worker), in the order it was asked for,
+ * from a queue.  That is also because nothing may wait for the VideoCore
+ * while holding the RISC OS lock, which VCHIQ's doorbell needs (VCHIQ
+ * c.module, the self-test's note) and which a ROM module's initialisation
+ * and many of SoundDMA's callers hold.  The device is synchronous (API 3,
+ * AudioFlag_Synchronous): for each buffer the VideoCore has played the
+ * worker asks SoundDMA to fill the next one, there and then, and sends
+ * it; 5.30's asked SoundDMA from the VCHIQ callback and sent from its RT
+ * routine.  And what is sent is first copied into a ring of 32 buffers
+ * of uncached memory, because VCHIQ's bulk transfer is read by the
+ * VideoCore some time after it is queued, when SoundDMA may already be
+ * filling the same buffer again (5.30's sent SoundDMA's two buffers as
+ * they were).
+ *
+ * *BCMSoundStats and *BCMSoundCapture are ours: the counts that show
+ * sound going out with nothing missed (the VideoCore's starved flag, bit
+ * 30 of COMPLETE's count, s.Module:652), and a copy of the stream as it
+ * went, to be compared with what it should have been. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "BCMSoundHdr.h"
+#include "soundsys.h"
+
+/* --- VCHIQ (h.vchi, as MMAL's c.mmal has them) ---------------------------- */
+
+#define VCHI_FLAGS_BLOCK_UNTIL_QUEUED 0x4
+#define CB_MSG_AVAILABLE              1
+
+typedef struct {
+  struct { uint32_t version, version_min; } version;
+  int32_t  service_id;
+  void    *connection;
+  uint32_t rx_fifo_size, tx_fifo_size;
+  void   (*callback)(void *param, int reason, void *handle);
+  void    *callback_param;
+  int32_t  want_unaligned_bulk_rx, want_unaligned_bulk_tx, want_crc;
+} service_creation_t;
+
+/* The audio service's messages (s.Module, VC_AUDIO_MSG_T): a type and up
+ * to 16 bytes. */
+enum {
+  VC_AUDIO_MSG_TYPE_RESULT,
+  VC_AUDIO_MSG_TYPE_COMPLETE,
+  VC_AUDIO_MSG_TYPE_CONFIG,
+  VC_AUDIO_MSG_TYPE_CONTROL,
+  VC_AUDIO_MSG_TYPE_OPEN,
+  VC_AUDIO_MSG_TYPE_CLOSE,
+  VC_AUDIO_MSG_TYPE_START,
+  VC_AUDIO_MSG_TYPE_STOP,
+  VC_AUDIO_MSG_TYPE_WRITE
+};
+
+typedef struct {
+  int32_t  type;
+  uint32_t data[4];
+} vc_audio_msg_t;
+
+#define AUDIO_DEST_AUTO       0
+#define AUDIO_DEST_HEADPHONES 1           /* s.Module; Linux vc_vchi_audioserv_defs.h */
+
+/* The mixer's limits (s.Module MIN_GAIN, MAX_GAIN, MUTE_GAIN). */
+#define MIN_GAIN  (-1638)                 /* RISC OS units: dB * 16 */
+#define MAX_GAIN  (4 * 16)
+#define MUTE_GAIN (26214 * 2)             /* VideoCore units */
+
+/* AudioRateTable: the frequency (Hz * 1024) and the period (us). */
+static const audio_rate_t rates[] = {
+  { 8000 * 1024, 125, { 0 } },            /*  8kHz     (125usec)  AC97/6 */
+  { 11025 * 1024, 91, { 0 } },            /* 11.025kHz (~91 usec) CD/4 */
+  { 12000 * 1024, 83, { 0 } },            /* 12kHz     (~83 usec) AC97/4 */
+  { 16000 * 1024, 63, { 0 } },            /* 16kHz     (~63 usec) AC97/3 */
+  { 22050 * 1024, 45, { 0 } },            /* 22.05kHz  (~45 usec) CD/2 */
+  { 24000 * 1024, 42, { 0 } },            /* 24kHz     (~42 usec) AC97/2 */
+  { 32000 * 1024, 31, { 0 } },            /* 32kHz     (~31 usec) AC97*2/3 */
+  { 44100 * 1024, 23, { 0 } },            /* 44.1kHz   (~23 usec) CD/1 */
+  { 48000 * 1024, 21, { 0 } },            /* 48kHz     (~21 usec) AC97/1 */
+};
+#define NUM_RATES (sizeof rates / sizeof rates[0])
+
+/* --- state ------------------------------------------------------------------ */
+
+static audio_device_t audio;
+static mixer_device_t mixer;
+static bool           audio_added, mixer_added;
+
+static long          worker;
+static void         *instance, *service;
+static bool          connected;
+
+/* SoundDMA's buffers and callback, from CustomDMAEnable. */
+static uint8_t               *buffers[2];
+static uint32_t               buff_size;
+static void                  *dma_param;
+static audio_dma_callback_fn *dma_callback;
+
+/* Running: whether SoundDMA thinks sound is running, and so whether its
+ * callback may be called (s.Module Running).  in_callback is set by the
+ * worker before it looks at running and cleared after the call, so that
+ * PreDisable, which clears running and then waits for in_callback to be
+ * clear, knows the callback will not be called again. */
+static volatile uint32_t running, in_callback;
+
+/* IdleBytes and IdleBuffers (s.Module): bytes played of a buffer not yet
+ * whole, written only by the VCHIQ callback; and buffers the VideoCore
+ * has finished with, which are buffers to send. */
+static uint32_t          idle_bytes;
+static volatile uint32_t idle_buffers;
+static uint32_t          buff_index;      /* BuffIndex: the next of SoundDMA's to fill */
+static uint32_t          sample_rate;     /* SampleRate, Hz */
+
+/* A RESULT's value, and a futex word that becomes 1 when one comes. */
+static volatile uint32_t got_result;
+static int32_t           result;
+
+static mixer_state_t mix_settings;        /* MixSettings: OutputControl {FALSE}, one channel */
+
+/* The ring the stream is sent from (uncached; see the top). */
+#define RING_SLOTS     32u
+#define RING_SLOT_SIZE 8192u              /* SoundDMABufferSize * 2: oversampled */
+static uint8_t *ring;
+
+/* --- what is asked of the worker -------------------------------------------- */
+
+enum { CMD_CONNECT, CMD_SET_RATE, CMD_START, CMD_STOP, CMD_CONTROL, CMD_CLOSE };
+
+typedef struct {
+  volatile uint32_t ready;
+  uint32_t          kind;
+  uint32_t          arg[2];
+} command_t;
+
+#define COMMANDS 64u
+static command_t         commands[COMMANDS];
+static volatile uint32_t commands_in, commands_out;
+static volatile uint32_t closed;          /* futex word: CMD_CLOSE done */
+
+/* --- counts (*BCMSoundStats) ------------------------------------------------- */
+
+typedef struct {
+  uint64_t msgs_sent, msgs_received, results, result_timeouts, completes, starved;
+  uint64_t bytes_consumed, buffers_sent, bytes_sent, fills, wakes, send_errors;
+  uint64_t commands_lost, fill_ns_total, fill_ns_max, start_ns, starts;
+  uint32_t ahead_min, ahead_max;          /* buffers sent and not yet played */
+} stats_t;
+
+static stats_t stats;
+static uint64_t sent_total, played_total;  /* in buffers, since the last START */
+
+/* The capture (*BCMSoundCapture). */
+static uint8_t          *capture;
+static volatile uint32_t capture_size, capture_used;
+static uint32_t          capture_allocated;
+
+static void *pw_saved;
+
+/* --- helpers ------------------------------------------------------------------ */
+
+static uint64_t now_ns(void)
+{
+  return sound_now_ns();
+}
+
+static void futex_wake(volatile uint32_t *word)
+{
+  (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)word, 0x7FFFFFFFL);
+}
+
+/* Wait, for at most ms, while *word holds value; true if it changed. */
+static bool futex_wait_while(volatile uint32_t *word, uint32_t value, unsigned ms)
+{
+  uint64_t end = now_ns() + (uint64_t)ms * 1000000u;
+
+  while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == value) {
+    uint64_t t = now_ns();
+    if (t >= end)
+      return false;
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)word, (long)value,
+                (long)(end - t < 100000000u ? end - t : 100000000u));
+  }
+  return true;
+}
+
+static void wake_worker(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+static void post(uint32_t kind, uint32_t a0, uint32_t a1)
+{
+  uint32_t   slot = __atomic_fetch_add(&commands_in, 1u, __ATOMIC_ACQ_REL);
+  command_t *c;
+
+  if (slot - __atomic_load_n(&commands_out, __ATOMIC_ACQUIRE) >= COMMANDS) {
+    stats.commands_lost++;
+    return;
+  }
+  c = &commands[slot % COMMANDS];
+  c->kind = kind;
+  c->arg[0] = a0;
+  c->arg[1] = a1;
+  __atomic_store_n(&c->ready, 1u, __ATOMIC_RELEASE);
+  wake_worker();
+}
+
+/* --- talking to the VideoCore (the worker's) ------------------------------------ */
+
+static _kernel_oserror *msg_queue(vc_audio_msg_t *m)
+{
+  _kernel_oserror *e = _swix(VCHIQ_MsgQueue, _INR(0, 3), service, m, (long)sizeof *m,
+                             (long)VCHI_FLAGS_BLOCK_UNTIL_QUEUED);
+  if (e == NULL)
+    stats.msgs_sent++;
+  else
+    stats.send_errors++;
+  return e;
+}
+
+/* SendWithResult (s.Module): the message, then its RESULT's value.  5.30
+ * spins with interrupts on until it comes; here the worker waits for it,
+ * for at most a second. */
+static int32_t send_with_result(vc_audio_msg_t *m)
+{
+  __atomic_store_n(&got_result, 0u, __ATOMIC_RELEASE);
+  if (msg_queue(m) != NULL)
+    return -1;
+  if (!futex_wait_while(&got_result, 0u, 1000)) {
+    stats.result_timeouts++;
+    return -1;
+  }
+  return result;
+}
+
+static void service_use(void)
+{
+  (void)_swix(VCHIQ_ServiceUse, _IN(0), service);
+}
+
+static void service_release(void)
+{
+  (void)_swix(VCHIQ_ServiceRelease, _IN(0), service);
+}
+
+/* VCHIQCallback (s.Module), on VCHIQ's slot handler thread. */
+static void vchiq_callback(void *param, int reason, void *handle)
+{
+  vc_audio_msg_t m;
+  long           size = 0;
+
+  (void)param;
+  (void)handle;
+  if (reason != CB_MSG_AVAILABLE)
+    return;
+  if (_swix(VCHIQ_MsgDequeue, _INR(0, 3) | _OUT(2), service, &m, (long)sizeof m, 0L, &size) !=
+      NULL)
+    return;
+  stats.msgs_received++;
+  if (m.type == VC_AUDIO_MSG_TYPE_RESULT) {
+    result = (int32_t)m.data[0];
+    stats.results++;
+    __atomic_store_n(&got_result, 1u, __ATOMIC_RELEASE);
+    futex_wake(&got_result);
+    return;
+  }
+  if (m.type != VC_AUDIO_MSG_TYPE_COMPLETE)
+    return;
+  stats.completes++;
+  /* "r0 contains the number of bytes consumed by this message, with bit
+   * 30 acting as a 'audio starved' flag ... it means there'll be noise
+   * on the output" (s.Module:648-653). */
+  if (m.data[0] & 0x40000000u)
+    stats.starved++;
+  if (!__atomic_load_n(&running, __ATOMIC_ACQUIRE))
+    return;
+  {
+    /* MOV r0,r0,LSL #8; MOVS r2,r0,ASR #8: the count with its top byte
+     * gone, sign extended from bit 23; a negative one counts as as many
+     * bytes as there are idle buffers ("treat as one buffer being
+     * returned?"), as 5.30 does. */
+    int32_t  bytes = (int32_t)(m.data[0] << 8) >> 8;
+    uint32_t was = __atomic_load_n(&idle_buffers, __ATOMIC_ACQUIRE);
+    uint32_t total, whole = 0;
+
+    if (bytes < 0)
+      bytes = (int32_t)was;
+    stats.bytes_consumed += (uint32_t)bytes;
+    total = idle_bytes + (uint32_t)bytes;
+    while (buff_size != 0 && total >= buff_size) {
+      total -= buff_size;
+      whole++;
+    }
+    idle_bytes = total;
+    if (whole != 0) {
+      __atomic_add_fetch(&idle_buffers, whole, __ATOMIC_ACQ_REL);
+      played_total += whole;
+      wake_worker();
+    }
+  }
+}
+
+static uint32_t vc_gain(mixer_state_t st);
+
+/* CONTROL: the current volume, to the jack (see the top). */
+static void control_jack(void)
+{
+  vc_audio_msg_t m;
+
+  memset(&m, 0, sizeof m);
+  m.type = VC_AUDIO_MSG_TYPE_CONTROL;
+  m.data[0] = vc_gain(mix_settings);
+  m.data[1] = AUDIO_DEST_HEADPHONES;
+  (void)send_with_result(&m);
+}
+
+static void do_connect(void)
+{
+  service_creation_t setup;
+  vc_audio_msg_t     m;
+
+  if (_swix(VCHIQ_Initialise, _IN(0) | _OUT(0), 0L, &instance) != NULL)
+    return;
+  if (_swix(VCHIQ_Connect, _INR(0, 2), 0L, 0L, instance) != NULL) {
+    (void)_swix(VCHIQ_Disconnect, _IN(0), instance);
+    return;
+  }
+  memset(&setup, 0, sizeof setup);
+  setup.version.version = 2;
+  setup.version.version_min = 1;
+  setup.service_id = 0x41554453;          /* 'AUDS' */
+  setup.callback = vchiq_callback;
+  if (_swix(VCHIQ_ServiceOpen, _INR(0, 1) | _OUT(0), instance, &setup, &service) != NULL) {
+    (void)_swix(VCHIQ_Disconnect, _IN(0), instance);
+    return;
+  }
+  /* Open audio service */
+  memset(&m, 0, sizeof m);
+  m.type = VC_AUDIO_MSG_TYPE_OPEN;
+  (void)msg_queue(&m);
+  control_jack();
+  /* Finished with the service for now */
+  service_release();
+  connected = true;
+}
+
+/* AudioSetRate (s.Module): close and open again, then CONFIG. */
+static void do_set_rate(uint32_t index)
+{
+  vc_audio_msg_t m;
+
+  service_use();
+  memset(&m, 0, sizeof m);
+  m.type = VC_AUDIO_MSG_TYPE_CLOSE;
+  (void)send_with_result(&m);
+  memset(&m, 0, sizeof m);
+  m.type = VC_AUDIO_MSG_TYPE_OPEN;
+  (void)msg_queue(&m);
+  control_jack();
+  sample_rate = rates[index].frequency >> 10;
+  memset(&m, 0, sizeof m);
+  m.type = VC_AUDIO_MSG_TYPE_CONFIG;
+  m.data[0] = 2;                          /* channels */
+  m.data[1] = sample_rate;
+  m.data[2] = 16;                         /* bits */
+  (void)send_with_result(&m);             /* "TODO - do something with result!" */
+  service_release();
+}
+
+/* AudioCustomDMAEnable's messages (s.Module): START, and the buffers to
+ * send before anything comes back. */
+static void do_start(void)
+{
+  vc_audio_msg_t m;
+  uint32_t       n = 0;
+  int32_t        r2 = (int32_t)sample_rate;
+  uint32_t       r1 = buff_size * 5;      /* SampleRate*0.05/(BuffSize/4) -> SampleRate/(BuffSize*5) */
+
+  service_use();
+  memset(&m, 0, sizeof m);
+  m.type = VC_AUDIO_MSG_TYPE_START;
+  (void)msg_queue(&m);
+  /* "Hack - 8kHz seems to need extra?  16kHz also needs extra" */
+  if (sample_rate == 8000 || sample_rate == 16000)
+    n += 2;
+  do {
+    r2 -= (int32_t)r1;
+    n++;                                  /* "Always round up buffer count" */
+  } while (r2 > 0);
+  if (n & 1)                              /* "multiple of two ... in sync with SoundDMA" */
+    n++;
+  if (n < 2)
+    n = 2;
+  buff_index = 0;
+  sent_total = played_total = 0;
+  stats.ahead_min = UINT32_MAX;
+  stats.ahead_max = 0;
+  stats.starts++;
+  stats.start_ns = now_ns();
+  __atomic_store_n(&idle_buffers, n, __ATOMIC_RELEASE);
+  service_release();
+}
+
+static void do_stop(void)
+{
+  vc_audio_msg_t m;
+
+  service_use();
+  memset(&m, 0, sizeof m);
+  m.type = VC_AUDIO_MSG_TYPE_STOP;
+  (void)msg_queue(&m);
+  service_release();
+}
+
+static void do_control(uint32_t gain, uint32_t dest)
+{
+  vc_audio_msg_t m;
+
+  service_use();
+  memset(&m, 0, sizeof m);
+  m.type = VC_AUDIO_MSG_TYPE_CONTROL;
+  m.data[0] = gain;
+  m.data[1] = dest;
+  (void)send_with_result(&m);             /* "TODO - do something with result!" */
+  service_release();
+}
+
+static void do_close(void)
+{
+  vc_audio_msg_t m;
+
+  service_use();
+  memset(&m, 0, sizeof m);
+  m.type = VC_AUDIO_MSG_TYPE_CLOSE;
+  (void)send_with_result(&m);
+  (void)_swix(VCHIQ_ServiceClose, _IN(0), service);
+  (void)_swix(VCHIQ_Disconnect, _IN(0), instance);
+  connected = false;
+}
+
+/* BufferCallback (s.Module), for each buffer the VideoCore has played:
+ * here SoundDMA fills it first (synchronous), and it goes from the ring. */
+static void send_buffers(void)
+{
+  bool used = false;
+
+  for (;;) {
+    uint32_t n = __atomic_load_n(&idle_buffers, __ATOMIC_ACQUIRE), idx, ahead;
+    uint8_t *slot;
+    uint64_t t0, t;
+    vc_audio_msg_t m;
+
+    if (n == 0)
+      break;
+    if (!__atomic_compare_exchange_n(&idle_buffers, &n, n - 1, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+      continue;
+    __atomic_store_n(&in_callback, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&running, __ATOMIC_SEQ_CST)) {
+      __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+      futex_wake(&in_callback);
+      __atomic_store_n(&idle_buffers, 0u, __ATOMIC_RELEASE);   /* "Clear our pollword" */
+      break;
+    }
+    if (!used) {
+      service_use();
+      used = true;
+    }
+    idx = buff_index;
+    buff_index ^= 1;
+    t0 = now_ns();
+    dma_callback(idx, dma_param);
+    t = now_ns() - t0;
+    __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+    futex_wake(&in_callback);
+    stats.fills++;
+    stats.fill_ns_total += t;
+    if (t > stats.fill_ns_max)
+      stats.fill_ns_max = t;
+
+    slot = ring + (sent_total % RING_SLOTS) * RING_SLOT_SIZE;
+    memcpy(slot, buffers[idx], buff_size);
+    {
+      uint32_t used_now = __atomic_load_n(&capture_used, __ATOMIC_ACQUIRE);
+      uint32_t size = __atomic_load_n(&capture_size, __ATOMIC_ACQUIRE);
+      if (capture != NULL && used_now < size) {
+        uint32_t take = size - used_now < buff_size ? size - used_now : buff_size;
+        memcpy(capture + used_now, buffers[idx], take);
+        __atomic_store_n(&capture_used, used_now + take, __ATOMIC_RELEASE);
+      }
+    }
+    /* Let the audio service know some data is coming */
+    memset(&m, 0, sizeof m);
+    m.type = VC_AUDIO_MSG_TYPE_WRITE;
+    m.data[0] = buff_size;
+    if (msg_queue(&m) != NULL)
+      continue;
+    /* Now write the data */
+    if (_swix(VCHIQ_BulkQueueTransmit, _INR(0, 4), service, slot, (long)buff_size,
+              (long)VCHI_FLAGS_BLOCK_UNTIL_QUEUED, 0L) != NULL) {
+      stats.send_errors++;
+      continue;
+    }
+    sent_total++;
+    stats.buffers_sent++;
+    stats.bytes_sent += buff_size;
+    ahead = (uint32_t)(sent_total - played_total);
+    if (ahead < stats.ahead_min)
+      stats.ahead_min = ahead;
+    if (ahead > stats.ahead_max)
+      stats.ahead_max = ahead;
+  }
+  if (used)
+    service_release();
+}
+
+_kernel_oserror *bcmsound_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *bcmsound_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  stats.wakes++;
+  for (;;) {
+    uint32_t   out = __atomic_load_n(&commands_out, __ATOMIC_ACQUIRE);
+    command_t *c = &commands[out % COMMANDS];
+
+    if (out == __atomic_load_n(&commands_in, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE))
+      break;
+    if (c->kind == CMD_CONNECT)
+      do_connect();
+    else if (!connected)
+      ;                                   /* nothing to talk to */
+    else if (c->kind == CMD_SET_RATE)
+      do_set_rate(c->arg[0]);
+    else if (c->kind == CMD_START)
+      do_start();
+    else if (c->kind == CMD_STOP)
+      do_stop();
+    else if (c->kind == CMD_CONTROL)
+      do_control(c->arg[0], c->arg[1]);
+    if (c->kind == CMD_CLOSE) {
+      if (connected)
+        do_close();
+      __atomic_store_n(&closed, 1u, __ATOMIC_RELEASE);
+      futex_wake(&closed);
+    }
+    __atomic_store_n(&c->ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&commands_out, out + 1, __ATOMIC_RELEASE);
+  }
+  if (connected)
+    send_buffers();
+  return NULL;
+}
+
+/* --- the audio device (s.Module, "Audio device") --------------------------------- */
+
+static int audio_activate(hal_device_t *d)
+{
+  (void)d;
+  return 1;
+}
+
+static void audio_deactivate(hal_device_t *d)
+{
+  (void)d;
+}
+
+static void audio_reset(hal_device_t *d)
+{
+  (void)d;
+}
+
+static int audio_sleep(hal_device_t *d, int state)
+{
+  (void)d;
+  (void)state;
+  return 0;
+}
+
+static void audio_null(audio_device_t *d)
+{
+  (void)d;
+}
+
+/* AudioPreDisable: not running, the worker out of SoundDMA's callback,
+ * then STOP. */
+static void audio_pre_disable(audio_device_t *d)
+{
+  (void)d;
+  __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+  (void)futex_wait_while(&in_callback, 1u, 500);
+  post(CMD_STOP, 0, 0);
+}
+
+static void audio_set_rate(audio_device_t *d, uint32_t index)
+{
+  (void)d;
+  if (index < NUM_RATES)
+    post(CMD_SET_RATE, index, 0);
+}
+
+static _kernel_oserror *audio_custom_dma_enable(audio_device_t *d, uint32_t size, void *buffer0,
+                                                void *buffer1, void *param,
+                                                audio_dma_callback_fn *callback)
+{
+  (void)d;
+  buff_size = size <= RING_SLOT_SIZE ? size : RING_SLOT_SIZE;
+  buffers[0] = buffer0;
+  buffers[1] = buffer1;
+  dma_param = param;
+  dma_callback = callback;
+  idle_bytes = 0;
+  __atomic_store_n(&idle_buffers, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&running, 1u, __ATOMIC_SEQ_CST);
+  post(CMD_START, 0, 0);
+  return NULL;
+}
+
+/* --- the mixer device (s.Module, "Mixer device") --------------------------------- */
+
+static mixer_features_t mixer_get_features(mixer_device_t *m, uint32_t channel)
+{
+  mixer_features_t f = { 0, MixerCategory_System };   /* "Just say it's the system volume" */
+
+  (void)m;
+  (void)channel;
+  return f;
+}
+
+static void mixer_set_mix(mixer_device_t *m, uint32_t channel, mixer_state_t state)
+{
+  int32_t  gain = state.gain;
+  uint32_t vc;
+
+  (void)m;
+  if (channel != 0)
+    return;
+  /* Clamp to within range */
+  if (gain > MAX_GAIN)
+    gain = MAX_GAIN;
+  if (gain < MIN_GAIN)
+    gain = MIN_GAIN;
+  /* Check against stored values */
+  if (mix_settings.mute == state.mute && mix_settings.gain == gain)
+    return;                               /* No change, ignore */
+  mix_settings.mute = state.mute;
+  mix_settings.gain = gain;
+  vc = vc_gain(mix_settings);
+  post(CMD_CONTROL, vc, AUDIO_DEST_HEADPHONES);
+}
+
+/* To videocore units: RSB #0, LSL #4; 0 is 1 ("Setting a gain of 0
+ * doesn't result in a change! Bug or feature?"); muted is MUTE_GAIN. */
+static uint32_t vc_gain(mixer_state_t st)
+{
+  uint32_t vc = (uint32_t)(-st.gain) << 4;
+
+  if (vc == 0)
+    vc = 1;
+  if (st.mute != 0)
+    vc = MUTE_GAIN;
+  return vc;
+}
+
+static mixer_state_t mixer_get_mix(mixer_device_t *m, uint32_t channel)
+{
+  (void)m;
+  (void)channel;
+  return mix_settings;
+}
+
+static void mixer_get_mix_limits(mixer_device_t *m, uint32_t channel, mixer_limits_t *l)
+{
+  (void)m;
+  (void)channel;
+  l->mingain = MIN_GAIN;
+  l->maxgain = MAX_GAIN;
+  l->step = 1;
+}
+
+static int mixer_activate(hal_device_t *d)
+{
+  (void)d;
+  return 1;
+}
+
+/* --- the module --------------------------------------------------------------------- */
+
+static void devices_set_up(void)
+{
+  memset(&audio, 0, sizeof audio);
+  audio.dev.type = HALDeviceType_Audio + HALDeviceAudio_AudC;
+  audio.dev.id = HALDeviceID_AudC_VCHIQ;
+  audio.dev.location = HALDeviceBus_Sys + HALDeviceSysBus_AHB;   /* "Arbitrary choice" */
+  audio.dev.version = 3u << 16;           /* API 3.0 (5.30's is 2.0: see the top) */
+  audio.dev.description = "VCHIQ audio service controller";
+  audio.dev.activate = audio_activate;
+  audio.dev.deactivate = audio_deactivate;
+  audio.dev.reset = audio_reset;
+  audio.dev.sleep = audio_sleep;
+  audio.dev.device = -1;
+  audio.mixer = &mixer;
+  audio.channels_out = 1;
+  audio.pre_disable = audio_pre_disable;
+  audio.post_disable = audio_null;
+  audio.num_rates = NUM_RATES;
+  audio.rate_table = rates;
+  audio.set_rate = audio_set_rate;
+  audio.custom_dma_enable = audio_custom_dma_enable;
+  audio.flags = AudioFlag_StereoReverse | AudioFlag_Synchronous;
+  /* "This appears to the the smallest buffer size we can safely use at
+   * all frequencies" */
+  audio.min_buff_size = 256 * 4;
+
+  memset(&mixer, 0, sizeof mixer);
+  mixer.dev.type = HALDeviceType_Audio + HALDeviceAudio_Mixer;
+  mixer.dev.id = HALDeviceID_Mixer_VCHIQ;
+  mixer.dev.location = HALDeviceBus_Sys + HALDeviceSysBus_AHB;
+  mixer.dev.version = 1;                  /* API 0.1 */
+  mixer.dev.description = "VCHIQ audio service mixer";
+  mixer.dev.activate = mixer_activate;
+  mixer.dev.deactivate = audio_deactivate;
+  mixer.dev.reset = audio_reset;
+  mixer.dev.sleep = audio_sleep;
+  mixer.dev.device = -1;
+  mixer.ctrlr = &audio;
+  mixer.nchannels = 1;
+  mixer.get_features = mixer_get_features;
+  mixer.set_mix = mixer_set_mix;
+  mixer.get_mix = mixer_get_mix;
+  mixer.get_mix_limits = mixer_get_mix_limits;
+}
+
+_kernel_oserror *bcmsound_init(const char *tail, int podule, void *pw)
+{
+  _kernel_oserror *e;
+  uint64_t         physical = 0;
+
+  (void)tail;
+  (void)podule;
+  pw_saved = pw;
+  if ((e = _swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), (long)(RING_SLOTS * RING_SLOT_SIZE),
+                 4096L, 0L, &ring, &physical)) != NULL)
+    return e;
+  if ((e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, bcmsound_work_entry, pw, "BCMSound",
+                 -1L, &worker)) != NULL)
+    return e;
+  post(CMD_CONNECT, 0, 0);
+  devices_set_up();
+  /* Register */
+  if ((e = _swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceAdd)) != NULL)
+    goto fail;
+  audio_added = true;
+  if ((e = _swix(OS_Hardware, _IN(0) | _IN(8), &mixer, (long)OSHW_DeviceAdd)) != NULL)
+    goto fail;
+  mixer_added = true;
+  return NULL;
+
+fail:
+  if (audio_added)
+    (void)_swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceRemove);
+  audio_added = false;
+  (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  return e;
+}
+
+_kernel_oserror *bcmsound_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  /* Release devices. SoundDMA will stop sound if necessary. */
+  if (audio_added)
+    (void)_swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceRemove);
+  if (mixer_added)
+    (void)_swix(OS_Hardware, _IN(0) | _IN(8), &mixer, (long)OSHW_DeviceRemove);
+  audio_added = mixer_added = false;
+  __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+  /* Send close message & wait for response, for as long as is safe: the
+   * worker's CLOSE needs VCHIQ's doorbell, which needs the RISC OS lock
+   * our caller may hold. */
+  post(CMD_CLOSE, 0, 0);
+  (void)futex_wait_while(&closed, 0u, 500);
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  free(capture);
+  capture = NULL;
+  capture_allocated = capture_size = 0;
+  return NULL;
+}
+
+/* --- the commands -------------------------------------------------------------------- */
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char    line[200];
+  va_list args;
+
+  va_start(args, fmt);
+  vsnprintf(line, sizeof line, fmt, args);
+  va_end(args);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+static void show_stats(void)
+{
+  stats_t  s = stats;
+  uint64_t secs = s.start_ns != 0 ? (now_ns() - s.start_ns) / 1000000000u : 0;
+
+  say("BCMSound: %s, %s; rate %u Hz, buffer %u bytes, %u idle",
+      connected ? "connected" : "not connected", running ? "running" : "stopped",
+      (unsigned)sample_rate, (unsigned)buff_size, (unsigned)idle_buffers);
+  say("  messages sent %llu, received %llu (RESULT %llu, COMPLETE %llu), result timeouts %llu",
+      (unsigned long long)s.msgs_sent, (unsigned long long)s.msgs_received,
+      (unsigned long long)s.results, (unsigned long long)s.completes,
+      (unsigned long long)s.result_timeouts);
+  say("  buffers sent %llu (%llu bytes), played %llu bytes, starved %llu, send errors %llu",
+      (unsigned long long)s.buffers_sent, (unsigned long long)s.bytes_sent,
+      (unsigned long long)s.bytes_consumed, (unsigned long long)s.starved,
+      (unsigned long long)s.send_errors);
+  say("  buffers ahead of the VideoCore: least %u, most %u; starts %llu, %llu s since the last",
+      s.ahead_min == UINT32_MAX ? 0u : (unsigned)s.ahead_min, (unsigned)s.ahead_max,
+      (unsigned long long)s.starts, (unsigned long long)secs);
+  say("  fills %llu, longest %llu us, average %llu us; worker wakes %llu, commands lost %llu",
+      (unsigned long long)s.fills, (unsigned long long)(s.fill_ns_max / 1000u),
+      (unsigned long long)(s.fills != 0 ? s.fill_ns_total / s.fills / 1000u : 0),
+      (unsigned long long)s.wakes, (unsigned long long)s.commands_lost);
+  if (capture != NULL)
+    say("  capture: %u of %u bytes", (unsigned)capture_used, (unsigned)capture_size);
+}
+
+_kernel_oserror *bcmsound_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char args[256];
+  size_t n = 0;
+
+  (void)pw;
+  while (arg_string[n] >= ' ' && n < sizeof args - 1) {
+    args[n] = arg_string[n];
+    n++;
+  }
+  args[n] = 0;
+  if (cmd_no == CMD_BCMSoundStats) {
+    show_stats();
+    if (argc == 1 && strncmp(args, "-reset", 6) == 0) {
+      uint32_t s = sent_total > played_total ? (uint32_t)(sent_total - played_total) : 0;
+      memset(&stats, 0, sizeof stats);
+      stats.ahead_min = s;
+      stats.ahead_max = s;
+      stats.start_ns = now_ns();
+    }
+    return NULL;
+  }
+  if (cmd_no == CMD_BCMSoundCapture) {
+    if (argc == 2 && (args[0] == 'S' || args[0] == 's')) {
+      const char *name = args + 4;
+      while (*name == ' ')
+        name++;
+      if (capture == NULL)
+        return NULL;
+      return _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, name, 0xFFDL, capture,
+                   capture + __atomic_load_n(&capture_used, __ATOMIC_ACQUIRE));
+    }
+    {
+      unsigned secs = (unsigned)atoi(args);
+      uint32_t size;
+
+      if (secs == 0 || secs > 120)
+        secs = 1;
+      size = (sample_rate != 0 ? sample_rate : 48000) * 4u * secs;
+      /* The worker may be writing the old one: it is kept if it is big
+       * enough, and otherwise left, never freed under the worker. */
+      __atomic_store_n(&capture_size, 0u, __ATOMIC_SEQ_CST);
+      if (size > capture_allocated) {
+        uint8_t *bigger = malloc(size);
+        if (bigger == NULL)
+          return NULL;
+        capture = bigger;
+        capture_allocated = size;
+      }
+      __atomic_store_n(&capture_used, 0u, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&capture_size, size, __ATOMIC_SEQ_CST);
+      say("BCMSound: capturing %u bytes", (unsigned)capture_size);
+    }
+  }
+  return NULL;
+}

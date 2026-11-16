@@ -1,0 +1,1682 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Modes, the changed box, screen memory, and OS_Word's VDU reasons
+ * (h.vdu).
+ *
+ * The mode is the shape of the framestore, and on this machine that is
+ * something the firmware is asked for rather than something the ARM
+ * programs: the VideoCore owns the display (HAL h.video).  So changing
+ * mode is OS_Screen 5, which asks the HAL, maps the new framestore and
+ * says what shape it is; this module then builds its workspace again and
+ * tells the rest of the OS with Service_ModeChange.
+ *
+ * The modes offered are a list of sizes every monitor and every emulator
+ * will show, at the two depths this driver draws in (h.vdu: 16 and 32
+ * bits), and each one is put to the display driver (GraphicsV 19,
+ * VetMode2) before it is listed, so what is offered is what that display
+ * says it can show.  The firmware still has the last word, and a mode it
+ * will not give fails when it is chosen.
+ *
+ * A mode is also a string: "X1280 Y1024 C16M F60" and the rest of the
+ * syntax 32-bit RISC OS parses in its kernel (s.vdu.vduswis,
+ * ScreenMode_ModeStringToSpecifier).  That is OS_ScreenMode 13, 14 and
+ * 15 here, ported from it, because it is what *WimpMode, the Display
+ * Manager's writable field and a good deal of other software hand over.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "font.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+#include "vdu.h"
+
+static _kernel_oserror one_mode = { 0x4EB,
+    "VDU: there is no mode of that size and depth" };
+static _kernel_oserror no_change = { 0x4F0,
+    "VDU: the mode could not be changed" };
+static _kernel_oserror bad_reason = { 0x4EC, "VDU: bad OS_ScreenMode reason code" };
+
+/* Set, with the lock held, for as long as a mode change has let the lock
+ * go to ask the display driver (set_from_list).  Everything that
+ * reads or changes the mode waits for it to clear (vdu_lock_steady). */
+static bool changing;
+
+/* How long a reader waits for a mode change to finish: 2 seconds, in
+ * centiseconds (Doc.Interface.Gaps). */
+#define STEADY_CS 200
+
+_kernel_oserror *vdu_lock_steady(void)
+{
+  long start = -1;
+
+  /* The lock, once no mode change is under way.  A mode change lets the
+   * lock go while the driver works (set_from_list), because the lock
+   * is never held across GraphicsV (Doc.Memories.the-console-lock-is-the-
+   * inner-one); in that gap the screen is not ready and the mode is not
+   * yet described.  A caller here asks about the mode or changes it, so
+   * it waits, as it waited for the lock before: outside the lock,
+   * sleeping 1 ms at a time on OS_Clock 3, which these SWIs may do
+   * because they run with interrupts enabled (Sources.Kernel SWIs).  The
+   * wait is bounded, and gives the mode change's own error when it runs
+   * out, rather than an answer about a screen that is not there. */
+  for (;;) {
+    long now = 0;
+
+    vdu_lock();
+    if (!changing)
+      return NULL;
+    vdu_unlock();
+    (void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
+    if (start < 0)
+      start = now;
+    else if (now - start >= STEADY_CS)
+      return &no_change;
+    (void)_swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, 1000000L);   /* 1 ms */
+  }
+}
+static _kernel_oserror no_screen_da = { 0x4ED,
+    "VDU: the screen is the firmware's, and is not claimed and released here" };
+static _kernel_oserror bad_word = { 0x4EE, "VDU: bad OS_Word reason code" };
+static _kernel_oserror not_ours = { 0x4EF,
+    "VDU: that OS_Word is the pointing device driver's, and there is no call to "
+    "reach it yet" };
+
+/* The mode selector a program is given back (Kernel hdr.VduExt,
+ * ModeSelector_Flags onwards): flags, x, y, the log2 of the bits for
+ * each pixel, the frame rate, then pairs of mode variable and value
+ * ending in -1. */
+typedef struct {
+  uint32_t flags, x, y, depth, rate, terminator;
+} mode_selector_t;
+
+/* KernelModeSelector (Kernel s.vdu.vdudriver:741-779): two blocks a
+ * selector mode's selector is copied into, used in turn, so that the
+ * ModeNo a program read before a mode change (OS_Byte 135, OS_ScreenMode
+ * 1) still describes that mode after one more: Hopper reads it, changes
+ * to mode 13 and hands it back to Wimp_SetMode when it ends (Apps.
+ * Diversions.Hopper c.hopper:644-753).  ModeNo itself (mode_no) is a mode
+ * number for a numbered mode, or the address of one of these; 0 until
+ * the first mode change, when the mode in use is described from the
+ * framestore's shape into the first block (describe_screen). */
+#define SELECTOR_MOST                40u   /* words of a selector copied here */
+static uint32_t kernel_mode_selector[2][SELECTOR_MOST];
+static uint64_t mode_no;
+
+/* The screen's mode variables (h.vdu): what the mode change set, square
+ * pixels until one has. */
+mode_vars_t vdu_mode = { .xeigfactor = 1, .yeigfactor = 1 };
+/* The mode flags a pixel format carries (Kernel hdr.VduExt,
+ * ModeFlag_*).  ModeFlag_64k is the same bit as ModeFlag_FullPalette,
+ * read with a log2bpp of 4 to mean 565 rather than 555; that is not a
+ * mistake here, it is what the header says. */
+#define MODE_FLAG_FULL_PALETTE  (1u << 7)
+#define MODE_FLAG_64K           (1u << 7)
+#define MODE_FLAG_GREY          (1u << 9)
+#define MODE_FLAG_FORMAT_MASK   (0xFu << 12)
+#define MODE_FLAG_FAMILY_MASK   (3u << 12)
+#define MODE_FLAG_SUB_MASK      (0xCu << 12)
+#define MODE_FLAG_SUB_RGB       (4u << 12)
+#define MODE_FLAG_SUB_ALPHA     (8u << 12)
+
+/* The modes this driver offers.  Sizes a monitor or an emulator will
+ * show, in the order a person would want them listed, each at 32 bits a
+ * pixel and at 16.  The firmware has the last word: one it will not give
+ * fails when it is chosen, which is better than leaving it out of the
+ * list on a machine where it would have worked. */
+static const struct {
+  uint16_t width, height;
+} mode_sizes[] = {
+  {  640,  480 }, {  800,  600 }, { 1024,  768 }, { 1280,  720 },
+  { 1280, 1024 }, { 1366,  768 }, { 1600, 1200 }, { 1920, 1080 }
+};
+static const uint8_t mode_depths[] = { 32, 16, 8 };
+
+#define MODE_COUNT (sizeof mode_sizes / sizeof mode_sizes[0] * \
+                    sizeof mode_depths / sizeof mode_depths[0])
+
+/* Would the display show this?  Every mode offered and every mode vetted
+ * is put to the driver, so the list is what the display says it can do
+ * rather than what this module hopes (c.driver, GraphicsV 19). */
+static bool mode_is_possible(const mode_selector_t *m);
+
+static void fill_one(mode_selector_t *m, unsigned index)
+{
+  unsigned size = index / (sizeof mode_depths / sizeof mode_depths[0]);
+  unsigned depth = index % (sizeof mode_depths / sizeof mode_depths[0]);
+
+  m->flags = 1;
+  m->x = mode_sizes[size].width;
+  m->y = mode_sizes[size].height;
+  m->depth = mode_depths[depth] == 32 ? 5u : mode_depths[depth] == 16 ? 4u : 3u;
+  m->rate = 60;
+  m->terminator = 0xFFFFFFFFu;
+}
+
+/* log2 of a power of two. */
+static uint32_t log2_of(uint32_t v)
+{
+  uint32_t n = 0;
+
+  while (v > 1) {
+    v >>= 1;
+    n++;
+  }
+  return n;
+}
+
+/* The frame rate of the mode in use: 0, not known, for the mode the
+ * firmware left the display in (the kernel never asked for it, so there
+ * is no rate it was asked at) until a mode is set from a list with
+ * timings, then that list's (pixel rate over the total pixels in a
+ * frame, rounded), so a change of frame rate alone is a change of mode,
+ * as it is on 5.30.  It was 60 before 13/11/2026, invented: the selector
+ * OS_ScreenMode 1 gave for the boot mode then said F60, and against the
+ * monitor file the board has (BCMVideo's RPIMon, whose 1920 x 1080 is
+ * 150 MHz with no blanking, 72 Hz) ScreenModes refused it, as 5.30's
+ * does with a rate that does not match (c.ScrModes,
+ * service_modeextension), so nothing could put the boot mode back. */
+static uint32_t current_rate;
+
+/* ModeNo before any mode change: the mode the screen came up in, as a
+ * selector in the first block, described from the framestore's shape,
+ * with the NColour and ModeFlags an eight bit mode says (the 256 colours
+ * of a full palette; a bare depth of 3 would be read as 64, as Kernel
+ * s.vdu.vduswis RMVMS_NColour reads it). */
+static void describe_screen(const workspace_t *w)
+{
+  uint32_t *b = kernel_mode_selector[0];
+
+  if (mode_no != 0)
+    return;
+  b[0] = 1;                               /* a valid mode selector */
+  b[1] = w->s.width;
+  b[2] = w->s.height;
+  b[3] = log2_of(w->s.depth);
+  /* -1, any rate, where the rate is not known: what a mode string
+   * without an F term gives (ScreenMode_ModeStringToSpecifier,
+   * s.vdu.vduswis), never a rate the kernel did not ask for. */
+  b[4] = current_rate != 0 ? current_rate : 0xFFFFFFFFu;
+  b[5] = 0xFFFFFFFFu;
+  if (b[3] == 3) {
+    b[5] = 0;                             /* ModeFlags */
+    b[6] = MODE_FLAG_FULL_PALETTE;
+    b[7] = 3;                             /* NColour */
+    b[8] = 255;
+    b[9] = 0xFFFFFFFFu;
+  }
+  mode_no = (uint64_t)(uintptr_t)b;
+}
+
+/* A driver started: the mode is its, not one this module changed to
+ * (c.vdu, vdu_screen_start). */
+void vdu_modes_reset(void)
+{
+  mode_no = 0;
+  memset(&vdu_mode, 0, sizeof vdu_mode);
+  vdu_mode.xeigfactor = 1;
+  vdu_mode.yeigfactor = 1;
+}
+
+/* Is this the mode in use?  A number if it is ModeNo (shadow bit aside);
+ * a selector if ModeNo is a selector and it asks for the size, depth and
+ * frame rate there are.  5.30 changes mode whatever (ModeChangeSub);
+ * this one leaves a mode that is already there alone, which is what lets
+ * the Window Manager put its mode back on every task's end
+ * (Desktop.Wimp) without the screen being cleared each time. */
+static bool is_the_mode(const workspace_t *w, uint64_t mode)
+{
+  const mode_selector_t *m;
+
+  describe_screen(w);
+  if (mode < 256)
+    return mode_no < 256 && (mode & 0x7Fu) == mode_no;
+  if (mode_no < 256)
+    return false;
+  m = (const mode_selector_t *)(uintptr_t)mode;
+  return m->x == w->s.width && m->y == w->s.height &&
+         m->depth == log2_of(w->s.depth) &&
+         (m->rate == 0xFFFFFFFFu || (current_rate != 0 && m->rate == current_rate));
+}
+
+/* What a mode of this depth is on this machine when the selector does
+ * not say: eight bits has a full palette, sixteen is 565 (ModeFlag_64k,
+ * which is the same bit), thirty-two is neither. */
+static uint32_t default_flags(uint32_t depth)
+{
+  if (depth == 3)
+    return MODE_FLAG_FULL_PALETTE;
+  if (depth == 4)
+    return MODE_FLAG_64K;
+  return 0;
+}
+
+/* The value of one mode variable in a selector's list, or `missing` when
+ * the list does not set it (Kernel hdr.VduExt: the pairs after the frame
+ * rate, ending in -1). */
+static uint32_t selector_var(const mode_selector_t *m, int32_t which,
+                             uint32_t missing)
+{
+  const int32_t *at = (const int32_t *)&m->terminator;
+
+  while (*at != -1) {
+    if (at[0] == which)
+      return (uint32_t)at[1];
+    at += 2;
+  }
+  return missing;
+}
+
+/* The VIDC list type 3 a driver is given, built from a mode selector
+ * (h.vdu, and Doc.Interface.Graphics, "Describing a mode").  Turning the
+ * one into the other is the VDU module's job on any RISC OS machine; on
+ * this one there are no timings to work out, so it is the sizes, the
+ * depth, the frame rate and the two control list entries a driver reads.
+ */
+static void build_vidc_list(vidc_list_t *list, const mode_selector_t *m)
+{
+  uint32_t ncolour, flags;
+
+  memset(list, 0, sizeof *list);
+  list->type = 3;
+  list->depth = m->depth;
+  list->h_display_size = m->x;
+  list->v_display_size = m->y;
+  /* The frame rate is a rate, not a pixel rate: the VideoCore works the
+   * timings out.  -1 in a selector means "whatever the display likes",
+   * and that is passed on as 0. */
+  list->pixel_rate = 0;
+
+  /* NColour and ModeFlags come from the selector when it says, and from
+   * the depth when it does not, as the kernel's own specifier-to-string
+   * does (s.vdu.vduswis, after %FT10).  The default at sixteen bits is
+   * this machine's: the framestore is 565, which is ModeFlag_64k and
+   * C64K, and not the 555 a bare log2bpp of 4 would otherwise mean
+   * (Video.HWSupport.BCMVideo s.BCMVideo:1298 says the same of the Pi). */
+  flags = selector_var(m, 0, default_flags(m->depth));
+  ncolour = selector_var(m, 3, m->depth >= 5 ? 0xFFFFFFFFu
+                                             : (1u << (1u << m->depth)) - 1u);
+  list->control[0] = 15;                  /* ControlList_NColour */
+  list->control[1] = (int32_t)ncolour;
+  list->control[2] = 16;                  /* ControlList_ModeFlags */
+  list->control[3] = (int32_t)flags;
+  list->control[4] = CONTROL_TERMINATOR;
+}
+
+static bool mode_is_possible(const mode_selector_t *m)
+{
+  vidc_list_t list;
+
+  if (m->depth < 3 || m->depth > 5)
+    return false;                         /* 8, 16 and 32 bits are what is drawn */
+  build_vidc_list(&list, m);
+  return vdu_driver_vets(&list);
+}
+
+/* --- the modes other modules know -----------------------------------------
+ *
+ * On 32-bit RISC OS a mode selector becomes a VIDC list by
+ * Service_ModeExtension, which the kernel offers with the current
+ * monitor type and which the module that knows the monitor answers
+ * (Kernel s.vdu.vdudriver, OfferModeExtension; s.vdu.vduswis,
+ * FindOKMode): ScreenModes, for a monitor a file or an EDID block
+ * describes (monitor type 7), with real timings; the kernel's own
+ * built-in modes (s.vdu.legacymodes) for the Acorn monitor types.  A
+ * numbered mode nobody claims is offered as Service_ModeTranslation, and
+ * the modes there are listed by Service_EnumerateScreenModes.  This is
+ * that mechanism.  Each service is issued without the lock: the module
+ * that answers asks the display driver through GraphicsV and reads the
+ * VDU variables, which take the lock themselves.
+ *
+ * This module's own list (mode_sizes) stands where the built-in modes
+ * stand: it answers when nobody else does and the monitor type is not 7.
+ * For type 7 it does not, because a monitor described by a file has the
+ * file's modes and no others, as on 32-bit RISC OS, where
+ * s.vdu.legacymodes answers no modes for type 7 either. */
+#define Service_ModeExtension        0x50
+#define Service_ModeTranslation      0x51
+#define Service_EnumerateScreenModes 0x8D
+#define Service_ModeFileChanged      0x94  /* Programmer.HdrSrc hdr.Services */
+#define MONITOR_FILE                 7     /* Video.UserI.ScrModes h.monitors */
+
+/* The memory bandwidth and the framestore size a mode may need, which the
+ * kernel passes in R4 and R5 (GetBandwidthAndSize).  Neither is known
+ * here: the VideoCore allocates the framestore and sets the rate, so the
+ * driver's vet decides, as ScreenModes leaves it to on a HAL machine
+ * (c.ScrModes, restrict_bandwidth). */
+#define NO_LIMIT 0x7FFFFFFFL
+
+/* The current monitor type, as the kernel's ReadMonitorType reads it
+ * (s.vdu.vduswis:906): OS_ReadSysInfo 1, R1. */
+static long monitor_type(void)
+{
+  long mode = 0, type = -1, sync = 0;
+
+  if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 2), 1L, &mode, &type, &sync) != NULL)
+    return -1;
+  return (long)(int32_t)type;
+}
+
+/* A copy of a selector with its NColour and ModeFlags said, so that
+ * whoever answers Service_ModeExtension is asked for the pixel format
+ * this machine means by the depth (default_flags: sixteen bits is 565)
+ * rather than the one a bare depth means on another machine.  False if
+ * it does not fit. */
+static bool selector_said(const mode_selector_t *m, uint32_t *out, unsigned words)
+{
+  const int32_t *at = (const int32_t *)&m->terminator;
+  unsigned       n = 5;
+  bool           ncolour = false, flags = false;
+
+  memcpy(out, m, 5 * sizeof(uint32_t));
+  while (*at != -1) {
+    if (n + 2 + 5 > words)               /* the pair, two more and the end */
+      return false;
+    if (at[0] == 3)
+      ncolour = true;
+    if (at[0] == 0)
+      flags = true;
+    out[n++] = (uint32_t)at[0];
+    out[n++] = (uint32_t)at[1];
+    at += 2;
+  }
+  if (!ncolour) {
+    out[n++] = 3;
+    out[n++] = m->depth >= 5 ? 0xFFFFFFFFu : (1u << (1u << m->depth)) - 1u;
+  }
+  if (!flags) {
+    out[n++] = 0;
+    out[n++] = default_flags(m->depth);
+  }
+  out[n] = 0xFFFFFFFFu;
+  return true;
+}
+
+/* Service_ModeExtension issued (s.vdu.vdudriver:1683-1689): R2 the mode
+ * number or selector, R3 the monitor type.  The VIDC list the claimant
+ * returns is copied at once: it is the claimant's, and the next offer may
+ * overwrite it.  A selector goes with its NColour and ModeFlags said
+ * (selector_said). */
+static bool issue_mode_extension(uint64_t mode, long type, vidc_list_t *list)
+{
+  _kernel_swi_regs r;
+  const uint32_t  *got;
+  unsigned         n;
+  uint32_t         said[SELECTOR_MOST];
+
+  if (mode >= 256) {
+    if (!selector_said((const mode_selector_t *)(uintptr_t)mode, said, SELECTOR_MOST))
+      return false;
+    mode = (uint64_t)(uintptr_t)said;
+  }
+  memset(&r, 0, sizeof r);
+  r.r[1] = Service_ModeExtension;
+  r.r[2] = (long)mode;
+  r.r[3] = type;
+  r.r[4] = NO_LIMIT;
+  r.r[5] = NO_LIMIT;
+  if (_kernel_swi(OS_ServiceCall, &r, &r) != NULL || r.r[1] != 0 || r.r[3] == 0)
+    return false;
+  got = (const uint32_t *)(uintptr_t)r.r[3];
+  memset(list, 0, sizeof *list);
+  memcpy(list, got, offsetof(vidc_list_t, control));
+  got += offsetof(vidc_list_t, control) / sizeof(uint32_t);
+  for (n = 0; n + 2 < sizeof list->control / sizeof list->control[0] &&
+              got[n] != 0xFFFFFFFFu; n += 2) {
+    list->control[n] = (int32_t)got[n];
+    list->control[n + 1] = (int32_t)got[n + 1];
+  }
+  list->control[n] = CONTROL_TERMINATOR;
+  return list->type == 3;
+}
+
+/* The kernel's own claimant, which on 32-bit RISC OS sees the service
+ * first (c.legacymodes), then everybody else. */
+static bool offer_once(uint64_t mode, long type, vidc_list_t *list)
+{
+  return legacy_mode_extension(mode, type, list) || issue_mode_extension(mode, type, list);
+}
+
+/* OfferModeExtension (s.vdu.vdudriver:1666-1729): the VIDC list for a
+ * mode number or selector on this monitor type.  A sprite mode word is
+ * not offered.  A known numbered mode nobody claims is offered again as
+ * the selector of its size, at its frame rate and then at any.  A
+ * selector nobody claims, on a monitor no file describes, is given this
+ * module's own list (build_vidc_list), as before numbered modes came
+ * (RiscOS-64's: the VideoCore makes its own timings).  Vetted with the
+ * display driver. */
+bool vdu_offer_mode_extension(uint64_t mode, long type, vidc_list_t *list)
+{
+  uint32_t sel[6];
+
+  if (mode >= 256 && (mode & 3u) != 0)
+    return false;
+  if (offer_once(mode, type, list))
+    return true;
+  if (type == -1)
+    return false;
+  if (mode >= 256) {
+    if (type == MONITOR_FILE)
+      return false;
+    build_vidc_list(list, (const mode_selector_t *)(uintptr_t)mode);
+    return list->depth >= 3 && list->depth <= 5 && vdu_driver_vets(list);
+  }
+  if (mode >= LEGACY_MODES)
+    return false;
+  legacy_number_to_selector((unsigned)mode, legacy_frame_rate((unsigned)mode), sel);
+  if (offer_once((uint64_t)(uintptr_t)sel, type, list))
+    return true;
+  sel[4] = 0xFFFFFFFFu;
+  return offer_once((uint64_t)(uintptr_t)sel, type, list);
+}
+
+/* Service_ModeTranslation (s.vdu.vduswis, FindOKMode:876-893): R2 the
+ * mode, R3 the monitor type; a claimant gives back the mode to use
+ * instead in R2, a number or a selector, which is copied into out when it
+ * is a selector.  The kernel's own answer (c.legacymodes) comes first. */
+static bool translate_mode(uint64_t mode, long type, uint32_t *out, unsigned words,
+                           uint64_t *substitute)
+{
+  _kernel_swi_regs r;
+  const int32_t   *at;
+  unsigned         n = 5;
+
+  if (legacy_mode_translation((unsigned)mode, type, out, substitute))
+    return true;
+  memset(&r, 0, sizeof r);
+  r.r[1] = Service_ModeTranslation;
+  r.r[2] = (long)mode;
+  r.r[3] = type;
+  if (_kernel_swi(OS_ServiceCall, &r, &r) != NULL || r.r[1] != 0)
+    return false;
+  if ((uint64_t)r.r[2] < 256) {
+    *substitute = (uint64_t)r.r[2];
+    return true;
+  }
+  memcpy(out, (const void *)(uintptr_t)r.r[2], 5 * sizeof(uint32_t));
+  at = (const int32_t *)(uintptr_t)r.r[2] + 5;
+  while (*at != -1 && n + 2 < words) {
+    out[n++] = (uint32_t)at[0];
+    out[n++] = (uint32_t)at[1];
+    at += 2;
+  }
+  out[n] = 0xFFFFFFFFu;
+  *substitute = (uint64_t)(uintptr_t)out;
+  return true;
+}
+
+/* ErrorBlock_ModeNotAvailable (Programmer.HdrSrc hdr.NewErrors:330, &1ED). */
+static _kernel_oserror mode_not_available = { 0x1ED, "Screen mode not available" };
+
+/* A mode's variables (PushModeInfo): a numbered mode's from Vwstab, a
+ * selector's as GenerateModeSelectorVars makes them. */
+static bool mode_vars_of(uint64_t mode, mode_vars_t *v)
+{
+  if (mode < 256)
+    return vdu_numbered_mode_vars((unsigned)mode, v);
+  return vdu_selector_vars((const uint32_t *)(uintptr_t)mode, v);
+}
+
+/* What this driver draws: 8, 16 and 32 bits a pixel, one pixel to a
+ * character cell column (Log2BPC = Log2BPP: double-pixel modes, mode 10,
+ * are not drawn here yet). */
+static bool drawable(const vidc_list_t *list, const mode_vars_t *v)
+{
+  return list->depth >= 3 && list->depth <= 5 && v->log2bpc == v->log2bpp;
+}
+
+/* FindOKMode (s.vdu.vduswis:833-899), then PushModeInfo for what it found
+ * (ModeChangeSub, s.vdu.vdudriver:648-656): the mode to use for this
+ * one on this monitor, its VIDC list and its variables; or "Screen mode
+ * not available".  block is where a substitute selector is kept, which
+ * the caller keeps for as long as it uses the answer.  Without the lock:
+ * the services and GraphicsV are called. */
+static _kernel_oserror *find_ok_mode(uint64_t mode, uint64_t *use, vidc_list_t *list,
+                                     mode_vars_t *vars, uint32_t *block)
+{
+  long     type = monitor_type();
+  uint64_t m = mode < 256 ? (mode & ~(uint64_t)0x80u) : mode;   /* the shadow bit off */
+  uint64_t sub = 0;
+
+  if (vdu_offer_mode_extension(m, type, list) && vdu_driver_vets(list) &&
+      mode_vars_of(m, vars) && drawable(list, vars)) {
+    *use = m;
+    return NULL;
+  }
+  if (m >= 256 || !translate_mode(m, type, block, SELECTOR_MOST, &sub))
+    return &mode_not_available;
+  if (vdu_offer_mode_extension(sub, type, list) && vdu_driver_vets(list) &&
+      mode_vars_of(sub, vars) && drawable(list, vars)) {
+    *use = sub;
+    return NULL;
+  }
+  return &mode_not_available;
+}
+
+/* Change the mode: the display driver is asked, through GraphicsV, and
+ * what comes back is a framestore of a new shape in a new place
+ * (c.driver).  This module then builds its workspace again for it and
+ * tells the rest of the OS.
+ *
+ * Everything that was on the screen is gone.  That is what a mode change
+ * has always meant on a RISC OS machine, and it is why Service_ModeChange
+ * exists: the desktop redraws itself when it hears it (Desktop.Wimp).
+ *
+ * Called with the module's lock held, and returns with it held; it lets
+ * go of it while the driver is asked and while the OS is told.  The lock
+ * is never held across GraphicsV or a service call (Doc.Memories.the-
+ * console-lock-is-the-inner-one): the call goes out to the driver, into
+ * the kernel and down to the firmware, and logs on the way, and the
+ * kernel's log comes back here as characters to draw. */
+static _kernel_oserror *set_from_list(const vidc_list_t *wanted, const mode_vars_t *vars,
+                                      uint64_t use)
+{
+  workspace_t     *w = vdu_ws;
+  vidc_list_t      list;
+  screen_t         s;
+  unsigned         generation;
+  uint64_t         depth;
+  _kernel_oserror *e;
+
+  if (w == NULL || !w->ready)
+    return &no_change;
+  if (wanted->depth < 3 || wanted->depth > 5)
+    return &one_mode;                     /* 8, 16 and 32 bits are what is drawn */
+
+  /* The list was made before the lock was taken, by whoever claimed
+   * Service_ModeExtension or by build_vidc_list (find_ok_mode). */
+  list = *wanted;
+
+  /* The pointer is drawn into the framestore by this module, so it is
+   * taken off before the framestore goes away and put back after: the
+   * bracket, as the dispatcher takes one round anything that draws
+   * (c.swis), and the pixels it saved forgotten.  Taken off, not turned
+   * off: a mode change does not stop the desktop wanting a pointer
+   * (c.pointer, vdu_pointer_pause). */
+  vdu_cursors_remove();
+  vdu_pointer_pause();
+
+  /* There is no screen from here until the new one is built, and saying
+   * so is the "no" path the memory note asks for: anything that would
+   * draw on the screen looks at `ready`, under the lock (c.vdu, draw_run,
+   * and every SWI), and does nothing, without waiting for anything.  So
+   * the lock can go while the driver is asked.  A run the console hands
+   * over in the meantime is dropped from the screen, which is the truth
+   * of it, and the port has it. */
+  w->ready = false;
+  changing = true;
+  generation = vdu_driver_generation();
+  /* Let go of every level, not one: a caller holding OS_RemoveCursors's
+   * bracket (c.swis) holds the lock more than once, and GraphicsV and
+   * the service call below are never made with it held.  Other threads
+   * reach the screen in the gap, as on RISC OS the cursors being off
+   * never stopped anything (Doc.Interface.Gaps, 14); the bracket's
+   * levels are taken back after. */
+  depth = vdu_lock_release_all();
+  vdu_pointer_halt();
+  e = vdu_driver_set_mode(&list, &s);
+  vdu_lock_retake(depth);
+
+  changing = false;
+
+  /* Nothing that reads or changes the mode, nor the display driver being
+   * started or stopped, can have happened while the lock was let go:
+   * each of those waits for `changing` to clear (vdu_lock_steady), and a
+   * second mode change is one of them.  The driver count is looked at
+   * all the same, as a guard: if it moved, what that did stands and this
+   * change is not laid over it. */
+  if (generation != vdu_driver_generation()) {
+    vdu_cursors_restore();
+    return e != NULL ? e : &no_change;
+  }
+  if (e != NULL) {
+    w->ready = true;
+    vdu_cursors_restore();
+    depth = vdu_lock_release_all();
+    /* As on the way out below: the ticker again, whichever pointer. */
+    vdu_pointer_start();
+    vdu_lock_retake(depth);
+    return e;
+  }
+
+  if (list.pixel_rate != 0) {
+    uint64_t total = (uint64_t)(list.h_sync_width + list.h_back_porch + list.h_left_border +
+                                list.h_display_size + list.h_right_border + list.h_front_porch) *
+                     (list.v_sync_width + list.v_back_porch + list.v_top_border +
+                      list.v_display_size + list.v_bottom_border + list.v_front_porch);
+
+    if (total != 0)
+      current_rate = (uint32_t)(((uint64_t)list.pixel_rate * 1000u + total / 2u) / total);
+  }
+  /* The mode's own variables (PushModeInfo): its eig factors (EIG_X and
+   * EIG_Y, h.vdu), NColour 63 for a numbered mode's 256 colours, and its
+   * text size where the framestore holds it (a gap mode's 25 rows of 10
+   * pixels are drawn here as 25 of 8: no gap modes in this driver). */
+  vdu_mode = *vars;
+  s.ncolour = s.depth == 8 && vars->ncolour == 63u ? 63u : 0u;
+  if (vars->scrrcol + 1u <= s.width / FONT_WIDTH)
+    s.columns = vars->scrrcol + 1u;
+  if (vars->scrbrow + 1u <= s.height / FONT_HEIGHT)
+    s.rows = vars->scrbrow + 1u;
+  vdu_workspace_init(w, &s);
+  w->s.device = true;
+  w->s.step = (int32_t)w->s.pitch;
+  /* ModeNo (s.vdu.vdudriver:734-780): the number, or the selector copied
+   * into whichever KernelModeSelector block is not the one in use, unless
+   * it is one of them already. */
+  if (use < 256) {
+    mode_no = use;
+  } else {
+    uint32_t       *to;
+    const uint32_t *from = (const uint32_t *)(uintptr_t)use;
+    unsigned        n = 0;
+
+    if (from == kernel_mode_selector[0] || from == kernel_mode_selector[1]) {
+      to = (uint32_t *)(uintptr_t)use;
+    } else {
+      to = mode_no == (uint64_t)(uintptr_t)kernel_mode_selector[0] ? kernel_mode_selector[1]
+                                                                   : kernel_mode_selector[0];
+      for (n = 0; n < 5; n++)
+        to[n] = from[n];
+      while (n + 2 < SELECTOR_MOST && from[n] != 0xFFFFFFFFu) {
+        to[n] = from[n];
+        to[n + 1] = from[n + 1];
+        n += 2;
+      }
+      to[n] = 0xFFFFFFFFu;
+    }
+    mode_no = (uint64_t)(uintptr_t)to;
+  }
+  /* The new mode's default palette (PalInit, from the mode change:
+   * Kernel s.vdu.vdudriver, ModeChangeSub), greys where the mode asks
+   * for them (G256: ModeFlag_GreyscalePalette), and the default colours
+   * again, which at eight bits a pixel may look the palette up. */
+  {
+    bool grey = false;
+
+    unsigned dpms = 0;                    /* "DPMSState = 0 if not specified in list" */
+
+    for (unsigned i = 0; i + 1 < sizeof list.control / sizeof list.control[0] &&
+                         list.control[i] != CONTROL_TERMINATOR; i += 2) {
+      if (list.control[i] == CONTROL_MODE_FLAGS)
+        grey = ((uint32_t)list.control[i + 1] & (1u << 9)) != 0;
+      /* ScreenBlankDPMSState from the list (s.vdu.vdudriver:997-1009). */
+      if (list.control[i] == CONTROL_DPMS_STATE)
+        dpms = (unsigned)list.control[i + 1] & 3u;
+    }
+    vdu_palette_default(grey);
+    vdu_palette_set_dpms(dpms);
+  }
+  vdu_default_colours(w);
+  vdu_banks_init(w);                      /* both banks 1 again (c.banks) */
+  vdu_fill(&w->s, 0, 0, w->s.width, w->s.height, w->background);
+  w->ready = true;
+  vdu_cursors_restore();
+
+  /* Said outside the lock: whoever answers the service will call back
+   * into this module to draw (Desktop.Wimp redraws the whole screen).
+   * The pointer's ticker starts in the same gap (c.pointer).  Every
+   * level let go, as round the driver above: the Wimp answers the
+   * service by taking its own lock, and a thread that holds the Wimp's
+   * lock may be waiting for this one. */
+  depth = vdu_lock_release_all();
+  /* The ticker runs whichever pointer there is: for one the display
+   * draws, it is what tells the display where the mouse has got to, as
+   * the original's VsyncCall polls the pointer and calls UpdatePointer
+   * for either kind (Kernel s.vdu.vducursoft:349-363, s.vdu.vdupointer:
+   * 396-414).  Starting it only for a pointer this module draws left a
+   * hardware pointer where it was at the boot's first mode change. */
+  vdu_pointer_start();
+  /* An 8 bpp mode on a display with no palette format: the buffer it is
+   * shown through filled from now on (c.shown). */
+  vdu_shown_mode_changed();
+  /* The mouse's box made the new screen, before the OS is told, as the
+   * original's mode change does (s.vdu.vdudriver:963-966). */
+  vdu_mouse_rectangle();
+  (void)_swix(OS_ServiceCall, _IN(1), 0x46L);   /* Service_ModeChange */
+  vdu_lock_retake(depth);
+  return NULL;
+}
+
+/* --- mode strings (OS_ScreenMode 13, 14 and 15) ---------------------------
+ *
+ * "X1280 Y1024 C16M F60", and the rest of the syntax the 32-bit kernel
+ * parses in ScreenMode_ModeStringToSpecifier (s.vdu.vduswis).  This is a
+ * port of it: the same letters, the same pixel format table, the same
+ * rule that a string must say X, Y and a colour depth between them, and
+ * the same error when it does not.
+ *
+ * Two parts of that syntax are refused here rather than parsed.  T, a
+ * teletext mode, is a mode of a kind this driver does not have: there is
+ * no teletext rendering in it at all, and accepting the string would
+ * mean promising something that cannot be drawn.  A leading mode number
+ * other than 0 is refused for the same reason: this machine has no
+ * numbered modes (OS_ScreenMode 0 says so), and 0 means the mode in use,
+ * which is what a string of modifiers alone is measured against.
+ */
+
+/* The pixel formats a mode string can name, as the kernel's own table
+ * has them (s.vdu.vduswis, pixelformat_list): the number of colours, the
+ * mode flags that go with it, the log2 of the bits for each pixel, and
+ * the name.  The order is the kernel's, because the first entry that
+ * matches is the one a specifier is written back as. */
+typedef struct {
+  uint32_t    ncolour, flags, depth;
+  const char *name;
+} pixel_format_t;
+
+static const pixel_format_t pixel_formats[] = {
+  {          1, 0,                                      0, "C2"   },
+  {          3, 0,                                      1, "C4"   },
+  {         15, 0,                                      2, "C16"  },
+  {         63, 0,                                      3, "C64"  },
+  {        255, MODE_FLAG_FULL_PALETTE,                 3, "C256" },
+  {       4095, 0,                                      4, "C4K"  },
+  {      65535, 0,                                      4, "C32K" },
+  {      65535, MODE_FLAG_64K,                          4, "C64K" },
+  { 0xFFFFFFFF, 0,                                      5, "C16M" },
+  {          1, MODE_FLAG_GREY,                         0, "G2"   },
+  {          3, MODE_FLAG_GREY,                         1, "G4"   },
+  {         15, MODE_FLAG_GREY,                         2, "G16"  },
+  {        255, MODE_FLAG_FULL_PALETTE | MODE_FLAG_GREY, 3, "G256" },
+  {   16777215, 0,                                      6, "G16M" }
+};
+#define FORMAT_COUNT (sizeof pixel_formats / sizeof pixel_formats[0])
+
+static _kernel_oserror bad_string = { 0x4F1,
+    "VDU: bad mode string" };
+static _kernel_oserror no_room = { 0x4F2,
+    "VDU: there is not enough room for the mode" };
+
+/* A selector being built: the fixed words, then the variable list, with
+ * what is left of the caller's buffer counted down as it is written. */
+typedef struct {
+  uint32_t *at;                           /* the selector itself */
+  int32_t  *vars;                         /* where the next pair goes */
+  long      left;                         /* bytes still free */
+} building_t;
+
+static bool set_var(building_t *b, int32_t which, uint32_t value)
+{
+  int32_t *at = (int32_t *)(b->at + 5);
+
+  while (at != b->vars) {
+    if (at[0] == which) {
+      at[1] = (int32_t)value;
+      return true;
+    }
+    at += 2;
+  }
+  if (b->left < 8)
+    return false;
+  b->left -= 8;
+  *b->vars++ = which;
+  *b->vars++ = (int32_t)value;
+  return true;
+}
+
+static uint32_t get_var(const building_t *b, int32_t which, uint32_t missing)
+{
+  const int32_t *at = (const int32_t *)(b->at + 5);
+
+  while (at != b->vars) {
+    if (at[0] == which)
+      return (uint32_t)at[1];
+    at += 2;
+  }
+  return missing;
+}
+
+static char upper(char c)
+{
+  return c >= 'a' && c <= 'z' ? (char)(c - 'a' + 'A') : c;
+}
+
+/* A decimal number, as OS_ReadUnsigned reads one: at least one digit,
+ * and the pointer left on whatever stopped it. */
+static bool read_number(const char **at, uint32_t *out)
+{
+  const char *p = *at;
+  uint32_t    v = 0;
+  unsigned    digits = 0;
+
+  while (*p >= '0' && *p <= '9') {
+    v = v * 10u + (uint32_t)(*p++ - '0');
+    digits++;
+  }
+  if (digits == 0)
+    return false;
+  *at = p;
+  *out = v;
+  return true;
+}
+
+/* C and G: the number of colours, with the letter after it telling 4
+ * thousand from 4 colours and 16 million from 16 (s.vdu.vduswis,
+ * strtospec_get_colours). */
+static const pixel_format_t *read_format(const char **at, bool greys)
+{
+  uint32_t    colours;
+  const char *p = *at;
+  char        suffix;
+  const char *want = NULL;
+
+  if (!read_number(&p, &colours))
+    return NULL;
+  suffix = upper(*p);
+
+  if (!greys) {
+    switch (colours) {
+      case 2:   want = "C2"; break;
+      case 4:   want = (suffix == 'K' || suffix == 'T') ? "C4K" : "C4"; break;
+      case 16:  want = suffix == 'M' ? "C16M" : "C16"; break;
+      case 32:  want = (suffix == 'K' || suffix == 'T') ? "C32K" : NULL; break;
+      case 64:  want = (suffix == 'K' || suffix == 'T') ? "C64K" : "C64"; break;
+      case 256: want = "C256"; break;
+      default:  return NULL;
+    }
+  } else {
+    switch (colours) {
+      case 2:   want = "G2"; break;
+      case 4:   want = "G4"; break;
+      case 16:  want = suffix == 'M' ? "G16M" : "G16"; break;
+      case 256: want = "G256"; break;
+      default:  return NULL;
+    }
+  }
+  if (want == NULL)
+    return NULL;
+  /* The suffix is eaten only when it was the one being looked for. */
+  if ((suffix == 'K' || suffix == 'T') &&
+      (want[strlen(want) - 1] == 'K'))
+    p++;
+  else if (suffix == 'M' && want[strlen(want) - 1] == 'M')
+    p++;
+  *at = p;
+
+  for (unsigned i = 0; i < FORMAT_COUNT; i++)
+    if (strcmp(pixel_formats[i].name, want) == 0)
+      return &pixel_formats[i];
+  return NULL;
+}
+
+/* L: the order the colour components are in, and whether the spare byte
+ * is alpha (s.vdu.vduswis, strtospec_get_layout).  "LTRGB", "LABGR",
+ * "LARGB" and "LTBGR" are the four it writes. */
+static bool read_layout(const char **at, uint32_t *sub)
+{
+  const char *p = *at;
+  char        first, second, third;
+
+  *sub = 0;
+  /* Four letters, all of them there: the original checks each is a
+   * printing character before it uses it, and so does this, because the
+   * string may simply end. */
+  for (unsigned i = 0; i < 4; i++)
+    if ((unsigned char)p[i] < 32)
+      return false;
+  first = upper(*p++);
+  if (first == 'A')
+    *sub |= MODE_FLAG_SUB_ALPHA;
+  else if (first != 'T')
+    return false;
+  first = upper(*p++);
+  second = upper(*p++);
+  third = upper(*p++);
+  if (second != 'G')
+    return false;
+  if ((first ^ third) != ('R' ^ 'B'))
+    return false;
+  if (first == 'R')
+    *sub |= MODE_FLAG_SUB_RGB;
+  else if (first != 'B')
+    return false;
+  *at = p;
+  return true;
+}
+
+/* OS_ScreenMode 13: R1 the string, R2 the block to fill in, R3 its size.
+ */
+static _kernel_oserror *mode_string_to_selector(const char *string,
+                                                uint32_t *out, long size)
+{
+  const workspace_t *w = vdu_ws;
+  const char        *at = string;
+  building_t         b;
+  bool               got_x = false, got_y = false, got_colours = false,
+                     got_layout = false;
+
+  if (string == NULL || out == NULL)
+    return &bad_string;
+  /* Room for the fixed words and a list terminator at the very least. */
+  if (size < (long)(6 * sizeof(uint32_t)))
+    return &no_room;
+
+  b.at = out;
+  b.vars = (int32_t *)(out + 5);
+  b.left = size - (long)(5 * sizeof(uint32_t)) - 4;   /* the terminator's word */
+
+  out[0] = 1;                             /* ModeSelectorFlags_ValidFormat */
+  out[1] = out[2] = out[3] = out[4] = 0xFFFFFFFFu;
+
+  while (*at == ' ' || *at == ',')
+    at++;
+
+  /* A leading number is a mode number: on this machine only 0, the mode
+   * in use, which the rest of the string then modifies. */
+  if (*at >= '0' && *at <= '9') {
+    uint32_t number = 0;
+
+    if (!read_number(&at, &number))
+      return &bad_string;
+    if (number != 0 || w == NULL || !w->ready)
+      return &one_mode;
+    out[1] = w->s.width;
+    out[2] = w->s.height;
+    out[3] = log2_of(w->s.depth);
+    if (!set_var(&b, 3, w->s.depth >= 32 ? 0xFFFFFFFFu
+                                         : (1u << w->s.depth) - 1u) ||
+        !set_var(&b, 0, 0))
+      return &no_room;
+  }
+
+  for (;;) {
+    char c;
+
+    while (*at == ' ' || *at == ',')
+      at++;
+    if (*at == 0 || (unsigned char)*at < 32)
+      break;
+    c = upper(*at++);
+
+    switch (c) {
+      case 'X':
+        if (got_x || !read_number(&at, &out[1]))
+          return &bad_string;
+        got_x = true;
+        break;
+
+      case 'Y':
+        if (got_y || !read_number(&at, &out[2]))
+          return &bad_string;
+        got_y = true;
+        break;
+
+      case 'F':
+        if (!read_number(&at, &out[4]))
+          return &bad_string;
+        break;
+
+      case 'E': {
+        /* EX and EY: how many OS units to a pixel, as a log2. */
+        char      which;
+        uint32_t  value = 0;
+
+        if ((unsigned char)*at < 32)
+          return &bad_string;
+        which = upper(*at++);
+        if ((which != 'X' && which != 'Y') || !read_number(&at, &value) ||
+            value > 3)
+          return &bad_string;
+        if (!set_var(&b, which == 'X' ? 4 : 5, value))
+          return &no_room;
+        break;
+      }
+
+      case 'C':
+      case 'G': {
+        const pixel_format_t *f;
+        uint32_t              flags;
+
+        if (got_colours)
+          return &bad_string;
+        if ((f = read_format(&at, c == 'G')) == NULL)
+          return &bad_string;
+        got_colours = true;
+        out[3] = f->depth;
+        /* The flags of the format go in, keeping anything a layout has
+         * already set, and the mode is forced into the RGB family. */
+        flags = get_var(&b, 0, 0);
+        flags &= ~(uint32_t)(MODE_FLAG_FULL_PALETTE | MODE_FLAG_64K |
+                             MODE_FLAG_GREY);
+        flags |= f->flags;
+        if ((flags & MODE_FLAG_FAMILY_MASK) != 0)
+          flags &= ~(uint32_t)MODE_FLAG_FORMAT_MASK;
+        if (!set_var(&b, 3, f->ncolour) || !set_var(&b, 0, flags))
+          return &no_room;
+        break;
+      }
+
+      case 'L': {
+        uint32_t sub = 0, flags;
+
+        if (got_layout || !read_layout(&at, &sub))
+          return &bad_string;
+        got_layout = true;
+        flags = get_var(&b, 0, 0);
+        if ((flags & MODE_FLAG_FAMILY_MASK) != 0)
+          return &bad_string;             /* a layout is an RGB thing */
+        flags = (flags & ~(uint32_t)MODE_FLAG_SUB_MASK) | sub;
+        if (!set_var(&b, 0, flags))
+          return &no_room;
+        break;
+      }
+
+      default:
+        return &bad_string;               /* T, and anything not a letter */
+    }
+  }
+
+  /* X, Y and a depth: a string that leaves any of them unsaid is not a
+   * mode (s.vdu.vduswis, strtospec_done). */
+  if (out[1] == 0xFFFFFFFFu || out[2] == 0xFFFFFFFFu || out[3] == 0xFFFFFFFFu)
+    return &bad_string;
+  *b.vars = -1;
+  return NULL;
+}
+
+/* One string written into the caller's buffer, counting the length
+ * whether it fits or not (s.vdu.vduswis, spectostr_writestr). */
+static void write_string(char *out, long size, long *at, const char *what)
+{
+  if (*at != 0) {
+    if (*at < size)
+      out[*at] = ' ';
+    (*at)++;
+  }
+  while (*what != 0) {
+    if (*at < size)
+      out[*at] = *what;
+    (*at)++;
+    what++;
+  }
+}
+
+static void write_number(char *out, long size, long *at, const char *before,
+                         uint32_t value)
+{
+  char digits[16];
+  unsigned n = 0;
+
+  write_string(out, size, at, before);
+  if (value == 0)
+    digits[n++] = '0';
+  while (value != 0 && n < sizeof digits - 1) {
+    digits[n++] = (char)('0' + value % 10u);
+    value /= 10u;
+  }
+  while (n-- != 0) {
+    if (*at < size)
+      out[*at] = digits[n];
+    (*at)++;
+  }
+}
+
+/* OS_ScreenMode 14: R1 the selector, R2 the buffer, R3 its size; R3 comes
+ * back 0 when it fitted, or minus the length it needed. */
+static _kernel_oserror *mode_selector_to_string(const mode_selector_t *m,
+                                                char *out, long size,
+                                                long *needed)
+{
+  uint32_t              flags, ncolour;
+  const pixel_format_t *found = NULL;
+  long                  at = 0;
+
+  if (m == NULL || out == NULL || (m->flags & 1u) == 0)
+    return &bad_string;
+
+  write_number(out, size, &at, "X", m->x);
+  write_number(out, size, &at, "Y", m->y);
+
+  flags = selector_var(m, 0, default_flags(m->depth));
+  ncolour = selector_var(m, 3, m->depth >= 5 ? 0xFFFFFFFFu
+                                             : (1u << (1u << m->depth)) - 1u);
+  if ((flags & MODE_FLAG_FAMILY_MASK) != 0)
+    return &bad_string;                   /* not an RGB mode: no string for it */
+
+  for (unsigned i = 0; i < FORMAT_COUNT; i++)
+    if (pixel_formats[i].ncolour == ncolour &&
+        pixel_formats[i].depth == m->depth &&
+        pixel_formats[i].flags == (flags & (MODE_FLAG_FULL_PALETTE |
+                                            MODE_FLAG_64K | MODE_FLAG_GREY))) {
+      found = &pixel_formats[i];
+      break;
+    }
+  if (found == NULL)
+    return &bad_string;
+  write_string(out, size, &at, found->name);
+
+  if ((flags & MODE_FLAG_SUB_MASK) != 0)
+    write_string(out, size, &at,
+                 (flags & MODE_FLAG_SUB_MASK) == MODE_FLAG_SUB_RGB   ? "LTRGB" :
+                 (flags & MODE_FLAG_SUB_MASK) == MODE_FLAG_SUB_ALPHA ? "LABGR" :
+                                                                       "LARGB");
+
+  {
+    uint32_t eig = selector_var(m, 4, 0xFFFFFFFFu);
+
+    if (eig != 0xFFFFFFFFu)
+      write_number(out, size, &at, "EX", eig);
+    eig = selector_var(m, 5, 0xFFFFFFFFu);
+    if (eig != 0xFFFFFFFFu)
+      write_number(out, size, &at, "EY", eig);
+  }
+  if (m->rate != 0xFFFFFFFFu)
+    write_number(out, size, &at, "F", m->rate);
+
+  if (at < size)
+    out[at] = 0;
+  at++;
+  *needed = at > size ? -at : 0;
+  return NULL;
+}
+
+/* A mode change, with the lock held: the mode to use, its VIDC list and
+ * its variables, which find_ok_mode found before the lock was taken. */
+static bool same_mode;                    /* the last select_locked found it already there */
+
+static _kernel_oserror *select_locked(uint64_t use, const vidc_list_t *list,
+                                      const mode_vars_t *vars)
+{
+  const workspace_t *w = vdu_ws;
+
+  same_mode = false;
+  if (w == NULL || !w->ready)
+    return &one_mode;
+  if (is_the_mode(w, use)) {
+    same_mode = true;
+    return NULL;                          /* already it: nothing to do */
+  }
+  return set_from_list(list, vars, use);
+}
+
+/* Service_PreModeChange and Service_ModeChanging (Programmer.HdrSrc
+ * hdr.Services:91 and 151). */
+#define Service_PreModeChange 0x4D
+#define Service_ModeChanging  0x89
+
+/* ModeChangeSub (Kernel s.vdu.vdudriver:623-780), for OS_ScreenMode 0 and
+ * 15 and VDU 22: Service_PreModeChange, which a claimant may answer
+ * instead (R0 0, or an error); FindOKMode and the mode's variables; then
+ * Service_ModeChanging and the change itself.  A substitute FindOKMode
+ * gives is used without a word, as 5.30 uses it; "Screen mode not
+ * available" when there is none.  Without the lock. */
+_kernel_oserror *vdu_mode_change(uint64_t mode)
+{
+  static uint32_t   blocks[4][SELECTOR_MOST];
+  static uint32_t   next;
+  uint32_t         *block = blocks[__atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) % 4];
+  _kernel_swi_regs  r;
+  vidc_list_t       list;
+  mode_vars_t       vars;
+  uint64_t          use = 0;
+  _kernel_oserror  *e;
+
+  memset(&r, 0, sizeof r);
+  r.r[1] = Service_PreModeChange;
+  r.r[2] = (long)mode;
+  if (_kernel_swi(OS_ServiceCall, &r, &r) == NULL && r.r[1] == 0)
+    return r.r[0] != 0 ? (_kernel_oserror *)(uintptr_t)r.r[0] : NULL;
+  mode = (uint64_t)r.r[2];                /* "put mode (possibly changed) in R0" */
+  if ((e = find_ok_mode(mode, &use, &list, &vars, block)) != NULL) {
+    printf("VDU: mode %s&%lX: %s\n", mode < 256 ? "" : "selector at ", (unsigned long)mode,
+           e->errmess);
+    return e;
+  }
+  (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_ModeChanging, (long)use);
+  if ((e = vdu_lock_steady()) != NULL)
+    return e;
+  e = select_locked(use, &list, &vars);
+  vdu_unlock();
+  if (e == NULL && use < 256)
+    printf("VDU: mode %u%s: %u by %u, %u bpp, eig %u,%u, NColour %u\n", (unsigned)use,
+           use != (mode & ~(uint64_t)0x80u) ? " (the substitute)" : "",
+           (unsigned)(vars.xwindlimit + 1u), (unsigned)(vars.ywindlimit + 1u),
+           1u << vars.log2bpp, (unsigned)vars.xeigfactor, (unsigned)vars.yeigfactor,
+           (unsigned)vars.ncolour);
+  return e;
+}
+
+/* VDU 22 (SYN, s.vdu.vdudriver:603-621): the mode change cannot be made
+ * where the byte is drawn, which may be with the console held and
+ * interrupts masked (c.vdu, put_run), so the byte only asks for it, and
+ * the writer makes it on its way out of the writing SWI (c.vdu,
+ * vdu_written), where the error goes back to it as OS_WriteC's. */
+static uint32_t pending_mode;             /* the mode + 1, or 0 */
+
+void vdu_mode_pending(unsigned mode)
+{
+  __atomic_store_n(&pending_mode, mode + 1u, __ATOMIC_RELEASE);
+}
+
+_kernel_oserror *vdu_mode_run_pending(void)
+{
+  uint32_t m = __atomic_exchange_n(&pending_mode, 0u, __ATOMIC_ACQ_REL);
+
+  _kernel_oserror *e;
+
+  if (m == 0)
+    return NULL;
+  e = vdu_mode_change(m - 1u);
+  /* MODE n in the mode there already is: the screen cleared and the
+   * windows reset, as a mode change leaves them (VDU 12 and 26, which is
+   * what VDU 22 did here before numbered modes); the display is not
+   * asked for anything. */
+  if (e == NULL && same_mode) {
+    (void)_swix(OS_WriteC, _IN(0), 26L);
+    (void)_swix(OS_WriteC, _IN(0), 12L);
+  }
+  return e;
+}
+
+/* The current mode's specifier, what OS_ScreenMode 1 gives (ModeNo,
+ * which OS_Byte 135 gives in R2: Kernel s.vdu.vduwrch DoOSBYTE87). */
+uint64_t vdu_mode_specifier(void)
+{
+  uint64_t m;
+
+  vdu_lock();
+  if (vdu_ws != NULL && vdu_ws->ready)
+    describe_screen(vdu_ws);
+  m = mode_no;
+  vdu_unlock();
+  return m;
+}
+
+/* The reasons that need the screen, with the lock held. */
+static _kernel_oserror *screen_mode_locked(uint64_t *r)
+{
+  const workspace_t *w = vdu_ws;
+
+  if (w == NULL || !w->ready)
+    return &one_mode;
+  describe_screen(w);
+
+  switch ((unsigned)r[0]) {
+    case 1:                               /* what the mode is now: ModeNo */
+      r[1] = mode_no;
+      return NULL;
+
+
+    case 7:                               /* how many screen banks (c.banks) */
+      /* ScreenModeReason_CountScreenBanks (Kernel hdr.VduExt:158), which
+       * RISC OS 5.30 leaves unanswered (s.vdu.vduswis:1862); ours has
+       * always answered it, and now answers it truly. */
+      r[1] = w->banks != 0 ? w->banks : 1u;
+      return NULL;
+
+    case 8:                               /* show a bank */
+    case 9:                               /* draw into a bank */
+      return r[1] <= 1 ? NULL : &one_mode;
+
+    default:
+      /* Reasons 3 to 6 and 10 to 15 wait on modes, which is stage 3
+       * (Doc.Interface.Graphics). */
+      return &bad_reason;
+  }
+}
+
+/* This module's own modes for Service_EnumerateScreenModes, which it
+ * gives when nobody has claimed the service and the monitor type is not
+ * 7, as the kernel's built-in modes are given on 32-bit RISC OS
+ * (s.vdu.legacymodes, HandleServiceEnumerateScreenModes): the registers
+ * are the service's, counted the same way, each mode named "X x Y" as
+ * those are, in a format 0 block when its pixel format is one a depth
+ * alone means and a format 1 block, with NColour and ModeFlags, when it
+ * is not (sixteen bits here is 565, ModeFlag_64k). */
+static void own_modes(_kernel_swi_regs *s)
+{
+  for (unsigned index = 0; index < MODE_COUNT; index++) {
+    mode_selector_t one;
+    char            name[24];
+    unsigned        nlen, entrysize;
+    bool            format1;
+
+    fill_one(&one, index);
+    if (!mode_is_possible(&one))
+      continue;                           /* the display will not show it */
+    if (s->r[2] > 0) {
+      s->r[2]--;                          /* skipping, in a partial enumeration */
+      continue;
+    }
+    snprintf(name, sizeof name, "%u x %u", (unsigned)one.x, (unsigned)one.y);
+    nlen = (unsigned)strlen(name);
+    format1 = default_flags(one.depth) != (one.depth == 3 ? MODE_FLAG_FULL_PALETTE : 0u);
+    entrysize = 24u + ((nlen + 1u + 3u) & ~3u) + (format1 ? 8u : 0u);
+    if (s->r[6] != 0) {
+      uint32_t *b = (uint32_t *)(uintptr_t)s->r[6];
+      char     *at;
+
+      if (s->r[7] < (long)entrysize) {
+        s->r[1] = 0;                      /* out of room: claimed */
+        return;
+      }
+      b[0] = entrysize;
+      b[1] = format1 ? 1u | (1u << 1) : 1u;   /* bit 0, then the format in bits 1-7 */
+      b[2] = one.x;
+      b[3] = one.y;
+      if (format1) {
+        b[4] = one.depth >= 5 ? 0xFFFFFFFFu : (1u << (1u << one.depth)) - 1u;
+        b[5] = default_flags(one.depth);
+        b[6] = one.depth;
+        b[7] = one.rate;
+        at = (char *)&b[8];
+      } else {
+        b[4] = one.depth;
+        b[5] = one.rate;
+        at = (char *)&b[6];
+      }
+      memset(at, 0, (nlen + 1u + 3u) & ~3u);
+      memcpy(at, name, nlen);
+      s->r[6] += entrysize;
+    }
+    s->r[7] -= entrysize;
+    s->r[2]--;
+  }
+}
+
+/* OS_ScreenMode 2, EnumerateModes (s.vdu.vduswis:1934-1956): R2 the
+ * number of modes to skip, R6 the block or 0 to count, R7 its size; out
+ * R1 0 if the block filled, R2, R6 and R7 moved on.  It is
+ * Service_EnumerateScreenModes with the monitor type, the bandwidth and
+ * the framestore size, answered by whoever knows the monitor, and by this
+ * module's own modes after them (own_modes). */
+static _kernel_oserror *enumerate_modes(uint64_t *r)
+{
+  _kernel_swi_regs s;
+  _kernel_oserror *e;
+  long             type = monitor_type();
+  bool             ready;
+
+  if ((e = vdu_lock_steady()) != NULL)
+    return e;
+  ready = vdu_ws != NULL && vdu_ws->ready;
+  vdu_unlock();
+  if (!ready)
+    return &one_mode;
+  memset(&s, 0, sizeof s);
+  s.r[1] = Service_EnumerateScreenModes;
+  s.r[2] = (long)r[2];
+  s.r[3] = type;
+  s.r[4] = NO_LIMIT;
+  s.r[5] = NO_LIMIT;
+  s.r[6] = (long)r[6];
+  s.r[7] = (long)r[7];
+  if ((e = _kernel_swi(OS_ServiceCall, &s, &s)) != NULL)
+    return e;
+  if (s.r[1] != 0 && type != MONITOR_FILE)
+    own_modes(&s);
+  r[1] = (uint64_t)s.r[1];
+  r[2] = (uint64_t)s.r[2];
+  r[6] = (uint64_t)s.r[6];
+  r[7] = (uint64_t)s.r[7];
+  return NULL;
+}
+
+/* OS_ScreenMode (Kernel hdr.VduExt, ScreenModeReason_*).  Called without
+
+ * the module's lock (c.swis): the reasons that ask the display driver
+ * anything do it through GraphicsV, and the lock is never held across
+ * that (Doc.Memories.the-console-lock-is-the-inner-one), so each reason
+ * takes the lock for the part that reads or writes this module's state
+ * and no more. */
+_kernel_oserror *vdu_screen_mode(uint64_t *r)
+{
+  _kernel_oserror *e;
+
+  /* The driver reasons work before there is a screen, because they are
+   * how a screen comes to exist, and so do the two that only read and
+   * write mode strings, which touch nothing of this module's. */
+  switch ((unsigned)r[0]) {
+    case 13:
+      return mode_string_to_selector((const char *)(uintptr_t)r[1],
+                                     (uint32_t *)(uintptr_t)r[2], (long)r[3]);
+
+    case 14: {
+      long needed = 0;
+
+      e = mode_selector_to_string((const mode_selector_t *)(uintptr_t)r[1],
+                                  (char *)(uintptr_t)r[2], (long)r[3], &needed);
+      if (e == NULL)
+        r[3] = (uint64_t)needed;
+      return e;
+    }
+
+    case 64: return vdu_driver_register(r);
+    case 65: return vdu_driver_start(r);
+    case 66: return vdu_driver_stop(r);
+    case 67: return vdu_driver_deregister(r);
+    case 68: return vdu_driver_enumerate(r);
+
+    case 0:                               /* select a mode */
+    case 15: {                            /* select a mode by its string */
+      /* ScreenMode_SelectMode (s.vdu.vduswis:1896-1910): ModeChangeSub
+       * (vdu_mode_change).  A string is turned into a selector and then
+       * chosen, which is what the 32-bit kernel does with it as well
+       * (ScreenMode_SelectModeByString). */
+      uint32_t block[SELECTOR_MOST];
+      uint64_t mode = r[1];
+
+      if ((unsigned)r[0] == 15) {
+        e = mode_string_to_selector((const char *)(uintptr_t)r[1], block,
+                                    (long)sizeof block);
+        if (e != NULL)
+          return e;
+        mode = (uint64_t)(uintptr_t)block;
+      }
+      return vdu_mode_change(mode);
+    }
+
+    case 2:
+      return enumerate_modes(r);
+
+    case 3: {
+      /* SelectMonitorType (s.vdu.vduswis:1971-1982): R1 the type, -1 to
+       * restore the configured one.  The kernel keeps it, because
+       * OS_ReadSysInfo 1 is the kernel's (Sources.Kernel c.screen,
+       * OS_Screen 12); the display manager is told that the modes there
+       * are have changed, as the original tells it. */
+      long now = 0;
+
+      if ((e = _swix(OS_Screen, _INR(0, 1) | _OUT(0), 12L, (long)(int32_t)r[1], &now)) != NULL)
+        return e;
+      (void)_swix(OS_ServiceCall, _IN(1), (long)Service_ModeFileChanged);
+      return NULL;
+    }
+
+    default:
+      break;
+  }
+
+  /* The mode read or changed once any change already under way is done
+   * (vdu_lock_steady): a second mode change waits for the first. */
+  if ((e = vdu_lock_steady()) != NULL)
+    return e;
+  e = screen_mode_locked(r);
+  vdu_unlock();
+  return e;
+}
+
+/* OS_CheckModeValid (SWICheckModeValid, s.vdu.vduswis:752-811): R0 the
+ * mode.  FindOKMode's substitute in R1; R0 is that substitute, or -1 if
+ * it differs from the mode asked for ("silly"), and C is set for that
+ * (c.swis); no mode at all: R0 -1, R1 -2.  The memory check (R0 -2) has
+ * nothing to check: the display driver's framestore is variable
+ * (GVDisplayFeature_VariableFramestore, "treat as unlimited").  A
+ * substitute selector is one of a ring, so that two callers at once each
+ * keep their own.  Without the lock: GraphicsV and the services are
+ * called. */
+_kernel_oserror *vdu_check_mode_valid(uint64_t *r)
+{
+  static uint32_t  translated[4][SELECTOR_MOST];
+  static uint32_t  next;
+  uint32_t        *block = translated[__atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) % 4];
+  vidc_list_t      list;
+  mode_vars_t      vars;
+  uint64_t         use = 0, asked = r[0];
+  bool             ready;
+  _kernel_oserror *e;
+
+  if ((e = vdu_lock_steady()) != NULL)
+    return e;
+  ready = vdu_ws != NULL && vdu_ws->ready;
+  vdu_unlock();
+  if (!ready)
+    return &one_mode;
+  if (find_ok_mode(asked, &use, &list, &vars, block) != NULL) {
+    r[0] = (uint64_t)-1;                  /* no such mode */
+    r[1] = (uint64_t)-2;                  /* and no substitute */
+    return NULL;
+  }
+  if (asked < 256)
+    asked &= ~(uint64_t)0x80u;            /* the shadow bit is not a difference */
+  r[1] = use;
+  r[0] = use == asked ? use : (uint64_t)-1;
+  return NULL;
+}
+
+/* OS_ChangedBox: R0 = 0 off, 1 on, 2 reset it to nothing, -1 just read.
+ * Out: R0 the state it was in, R1 a block of five words: the flag, then
+ * the left, bottom, right and top edges in pixels (Kernel s.vdu.vduswis:
+ * 1408 to 1422). */
+_kernel_oserror *vdu_changed_box(uint64_t *r)
+{
+  workspace_t   *w = vdu_ws;
+  static uint32_t block[5];
+  unsigned       was;
+
+  if (w == NULL || !w->ready)
+    return &one_mode;
+  was = w->box_on ? 1 : 0;
+  switch ((unsigned)r[0]) {
+    case 0: w->box_on = false; break;
+    case 1: w->box_on = true; break;
+    case 2:
+      w->box_left = 1;                    /* left past right: a null box */
+      w->box_right = 0;
+      break;
+    default: break;                       /* anything else only reads */
+  }
+  block[0] = w->box_on ? 1 : 0;
+  block[1] = (uint32_t)w->box_left;
+  /* Kept with y up, in the pixels of whatever output each plot went to
+   * (c.plot, vdu_note_changed). */
+  block[2] = (uint32_t)w->box_bottom;
+  block[3] = (uint32_t)w->box_right;
+  block[4] = (uint32_t)w->box_top;
+  r[0] = was;
+  r[1] = (uint64_t)(uintptr_t)block;
+  return NULL;
+}
+
+/* OS_ClaimScreenMemory: on RISC OS this claims and releases space in the
+ * screen's dynamic area.  The framestore here belongs to the firmware
+ * and the kernel maps it whole (Sources.Kernel h.screen); there is
+ * nothing to claim from.  Refused rather than answered with an address
+ * that would be the screen itself. */
+_kernel_oserror *vdu_claim_screen_memory(uint64_t *r)
+{
+  (void)r;
+  return &no_screen_da;
+}
+
+/* --- OS_Word's VDU reasons ------------------------------------------------ */
+
+/* Two bytes of a block as a signed 16-bit number. */
+static int word_at(const uint8_t *b, unsigned at)
+{
+  return (int)(int16_t)((uint16_t)b[at] | (uint16_t)b[at + 1] << 8);
+}
+
+static void put_word(uint8_t *b, unsigned at, int value)
+{
+  b[at] = (uint8_t)value;
+  b[at + 1] = (uint8_t)((unsigned)value >> 8);
+}
+
+_kernel_oserror *vdu_word(unsigned reason, uint8_t *block)
+{
+  const workspace_t *w = vdu_ws;
+
+  if (w == NULL || !w->ready)
+    return &one_mode;
+  if (block == NULL)
+    return &bad_word;
+
+  switch (reason) {
+    case 9: {                             /* read a point (s.PMF.osword:226) */
+      uint32_t colour = 0, tint = 0, off = 0;
+      (void)vdu_read_point(word_at(block, 0), word_at(block, 2), &colour, &tint, &off);
+      block[4] = (uint8_t)(off != 0 ? 0xFF : colour);
+      return NULL;
+    }
+
+    case 10: {                            /* read a character definition */
+      unsigned c = block[0];
+      const uint8_t *shape = font_shape(c);
+      if (shape == NULL)
+        memset(block + 1, 0, 8);
+      else
+        memcpy(block + 1, shape, 8);
+      return NULL;
+    }
+
+    /* 11 and 12, the palette, go through PaletteV without the lock, and
+     * never reach here (c.swis, c.palette). */
+
+    case 13:                              /* the last two graphics cursors */
+      put_word(block, 0, w->older_gx);
+      put_word(block, 2, w->older_gy);
+      put_word(block, 4, w->old_gx);
+      put_word(block, 6, w->old_gy);
+      return NULL;
+
+    case 21:                              /* the pointer and the mouse */
+      switch (block[0]) {
+        case 0: {                         /* define a pointer shape */
+          /* The block is the shape number, its width in bytes at two
+           * bits a pixel, its height in rows, the active point, and a
+           * word pointing at the image (Video.Render.SprExtend
+           * Sources.SprOp, which builds exactly this block). */
+          const uint8_t *data;
+          uint32_t       at;
+
+          memcpy(&at, block + 6, 4);
+          data = (const uint8_t *)(uintptr_t)at;
+          vdu_pointer_define(block[1], block[2], block[3], block[4], block[5],
+                             data);
+          return NULL;
+        }
+        /* 1 to 4, the mouse's bounding box, its multipliers, where it is
+         * and reading where it is, never arrive: the mouse is the
+         * kernel's, and the kernel answers them before OS_Word 21 reaches
+         * this module (Sources.Kernel c.mousebuf). */
+        case 5:                           /* move the pointer on its own */
+        case 6:                           /* read where the pointer is */
+          return &not_ours;
+        default:
+          return &bad_word;
+      }
+
+    default:
+      return &bad_word;
+  }
+}

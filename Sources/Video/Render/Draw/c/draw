@@ -1,0 +1,802 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* Draw (cmhg.DrawHdr): the module, its SWIs, DrawV, and ProcessPath:
+ * s.Draw ported, routine for routine.
+ *
+ * Every SWI is a DrawV reason (s.Draw:296-304, mySWIhandler): the SWI
+ * calls the vector, this module's claimant answers it, and the SWIs other
+ * than ProcessPath are turned into ProcessPath calls that go through the
+ * vector again (changetoprocesspath), so that a third party on DrawV,
+ * such as a printer driver, sees every one.
+ *
+ * What differs from the original, and why:
+ *
+ *  - The workspace is the call's own, on its stack, not the module's
+ *    (s.Draw:213-420): several threads draw at once here.  So there is
+ *    nothing to give back on Service_Reset, which this OS does not issue
+ *    anyway, and the edge table is freed at the end of every call rather
+ *    than reused.
+ *  - The clipping buffer of Draw_FillClipped and Draw_StrokeClipped
+ *    (clipagainst and its sizes) is kept for the calling thread, in a
+ *    small table, because those SWIs make two ProcessPath calls through
+ *    the vector and the buffer has to outlast the first.
+ *  - The fill's memory is all claimed before the cursors are taken off
+ *    (c.output says why); processpath does not take them off itself.
+ *  - The IRQ check (IRQsema, s.Draw:1108-1116) has nothing to read: this
+ *    kernel has no IRQsema, and a device interrupt here runs in a thread
+ *    that does not call Draw.
+ *  - Addresses in blocks are 8 bytes (Doc.Interface.ABI, "Blocks and
+ *    structures in memory", rule 1): a continuation element's address,
+ *    and the path and matrix pointers of a clip description block.
+ *  - R7 is an address, all 64 bits of it.  The PRM's legacy form, a
+ *    bounding box address with bit 31 set, is not part of the 64-bit
+ *    interface (every RMA address has bit 31 set); a bounding box is
+ *    asked for with R1 bits 25 and 26.
+ *  - Where the original returns with V set but R0 overwritten (a cap
+ *    error in process_thicken's capinit and capoff, s.DrProcess:447-460;
+ *    Draw_FillClipped pulling R0 to R3 over its result, s.Draw:716), the
+ *    error is given.
+ *  - R0 after a fill, a stroke or a bounding box is 0; the original's
+ *    holds a leftover coordinate, which the PRM calls corrupted.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "module.h"
+#include "resourcefiles.h"
+#include "string.h"
+#include "swis.h"
+
+#include "DrawHdr.h"
+#include "draw.h"
+
+/* Its own files (Tools.mk.resources/mk): Resources.Draw.Messages. */
+extern const void *Resources(void);
+
+static messages_t messages = MESSAGES_INIT("Resources:$.Resources.Draw.Messages");
+
+/* CopyError (s.DrInter:37-50): the error, its text from the Messages
+ * file. */
+_kernel_oserror *draw_error(int number, const char *token_default)
+{
+  return messages_error(&messages, number, token_default, NULL, NULL);
+}
+
+/* --- the clipping buffers ---------------------------------------------------- */
+
+/* One for each thread inside a clipped call, claimed from the RMA when it
+ * starts and given back when it ends, on a list under a spin lock (a
+ * module has no mutex).  The original keeps one buffer in its workspace
+ * and never loses it; here a claim that fails is an error, the RMA's own,
+ * rather than a clipping buffer that silently records nothing.  A thread
+ * killed inside a clipped call leaves its record on the list until the
+ * module goes. */
+typedef struct clipnode {
+  struct clipnode *next;
+  uint64_t         thread;
+  clip_t           clip;
+} clipnode_t;
+
+static clipnode_t      *clip_list;
+static volatile uint32_t clip_lock;
+
+static void lock_clips(void)
+{
+  while (__atomic_exchange_n(&clip_lock, 1u, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock_clips(void)
+{
+  __atomic_store_n(&clip_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static clipnode_t *find_clip(uint64_t self)
+{
+  clipnode_t *n;
+
+  lock_clips();
+  for (n = clip_list; n != NULL && n->thread != self; n = n->next)
+    ;
+  unlock_clips();
+  return n;
+}
+
+_kernel_oserror *draw_clip_for_thread(bool make, clip_t **out)
+{
+  uint64_t         self = _kernel_thread_handle();
+  clipnode_t      *n = find_clip(self);
+  void            *block = NULL;
+  _kernel_oserror *err;
+
+  *out = n != NULL ? &n->clip : NULL;
+  if (n != NULL || !make)
+    return NULL;
+  if ((err = _swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6L, (long)sizeof(clipnode_t),
+                   &block)) != NULL)
+    return err;
+  n = block;
+  memset(n, 0, sizeof *n);
+  n->thread = self;
+  lock_clips();
+  n->next = clip_list;
+  clip_list = n;
+  unlock_clips();
+  *out = &n->clip;
+  return NULL;
+}
+
+static void clip_release(void)
+{
+  uint64_t     self = _kernel_thread_handle();
+  clipnode_t **at, *n = NULL;
+
+  lock_clips();
+  for (at = &clip_list; *at != NULL; at = &(*at)->next)
+    if ((*at)->thread == self) {
+      n = *at;
+      *at = n->next;
+      break;
+    }
+  unlock_clips();
+  if (n == NULL)
+    return;
+  if (n->clip.against != NULL)
+    (void)_swix(OS_Module, _INR(0, 2), 7L, 0L, n->clip.against);
+  (void)_swix(OS_Module, _INR(0, 2), 7L, 0L, n);
+}
+
+/* Every record given back, for the module's finalisation. */
+static void clip_release_all(void)
+{
+  clipnode_t *n;
+
+  lock_clips();
+  n = clip_list;
+  clip_list = NULL;
+  unlock_clips();
+  while (n != NULL) {
+    clipnode_t *next = n->next;
+
+    if (n->clip.against != NULL)
+      (void)_swix(OS_Module, _INR(0, 2), 7L, 0L, n->clip.against);
+    (void)_swix(OS_Module, _INR(0, 2), 7L, 0L, n);
+    n = next;
+  }
+}
+
+/* --- the errors (s.Draw:1422-1480) -------------------------------------------- */
+
+static _kernel_oserror *reservedbitsnotzero(void)
+{
+  return draw_error(ERR_RESERVEDDRAWBITS, "M02:Reserved bits not zero");
+}
+
+static _kernel_oserror *invalidpointer(void)
+{
+  return draw_error(ERR_INVALIDDRAWADDRESS, "M03:Invalid address");
+}
+
+static _kernel_oserror *badpath(void)
+{
+  return draw_error(ERR_BADPATHELEMENT, "M04:Bad path element");
+}
+
+static _kernel_oserror *sequencing(void)
+{
+  return draw_error(ERR_BADPATHSEQUENCE, "M05:Path elements out of order");
+}
+
+static _kernel_oserror *unimplemented(void)
+{
+  return draw_error(ERR_UNIMPLEMENTEDDRAW, "M12:Facility not in this version of Draw");
+}
+
+/* --- ProcessPath (s.Draw:1003-1420) -------------------------------------------- */
+
+/* The VDU variables a fill reads (vduvarsspec, s.Draw:1483-1493): the
+ * graphics window, the origin, the eigen factors, HLineAddr and
+ * ModeFlags. */
+static const uint32_t vduvarsspec[] = { 0x80, 0x81, 0x82, 0x83, 0x88, 0x89, 4, 5, 0xA6, 0,
+                                        0xFFFFFFFFu };
+
+/* closeopensubpath (s.Draw:1349-1365): an open subpath, started with a
+ * move (not a special move), closed with a line when the flags ask. */
+static _kernel_oserror *closeopensubpath(draw_ws_t *ws, el_t *e)
+{
+  if ((ws->flags & F_CLOSEOPENSUBPATHS) == 0 || ws->subpathtype != ET_MOVETO)
+    return NULL;
+  e->nx = ws->subpathstart[0];
+  e->ny = ws->subpathstart[1];
+  e->type = ET_CLOSEWITHLINE;
+  return ws->routine[0](ws, 0, e);
+}
+
+/* restorecursors (s.Draw:1371-1390), what is left of it: the cursors are
+ * taken off and put back round the scan conversion (c.output), so here
+ * only the OS's changed box is updated, after a fill, whether or not an
+ * error came. */
+static void restorecursors(draw_ws_t *ws, bool filling)
+{
+  if (filling && ws->changedboxaddr != NULL && (ws->changedboxaddr[0] & 1u) != 0)
+    updatechangedbox(ws);
+}
+
+/* processpath: the list of routines built, a startpath sent down it, then
+ * each element of the path, checked for sequence, the subpath's start
+ * kept for the closing elements, and an endpath last. */
+static _kernel_oserror *processpath(uint64_t *r)
+{
+  draw_ws_t        ws;
+  routine_t       *list[8];
+  unsigned         n = 8;
+  uint32_t         flags = (uint32_t)r[1];
+  uint64_t         r7 = r[7];
+  bool             filling = false;
+  el_t             e;
+  _kernel_oserror *err = NULL;
+
+  memset(&ws, 0, sizeof ws);
+  ws.inputptr = r[0];
+  ws.flags = flags;
+  ws.matrix = r[2];
+  ws.flatness = (int32_t)r[3];
+  ws.thickness = (int32_t)r[4];
+  ws.joinsandcaps = r[5];
+  ws.dashptr = r[6];
+  ws.outputtype = r7;
+
+  if ((flags & ~FILLSTYLEMASK & ~FLAGSMASK) != 0)
+    return reservedbitsnotzero();
+  if (((r[0] | r[2] | r[6]) & 3u) != 0)
+    return invalidpointer();
+
+  /* The output routine. */
+  if ((flags & F_R7ISTHIRTYTWOBIT) != 0) {
+    if ((flags & F_R7ISBOUNDINGBOX) != 0)
+      goto outputboundingbox;
+  } else {
+    /* The original goes on to take R7 with bit 31 set as a bounding box
+     * at R7 AND &7FFFFFFF (s.Draw:1162-1167).  Not here: for a 64-bit
+     * caller R7 is an address, all of it, and the RMA is at &90000000,
+     * where every buffer has bit 31 set.  A bounding box is asked for
+     * with R1 bits 25 and 26 (Doc.Interface.Graphics, "Draw"); a 32-bit
+     * program's R7 is the translator's to convert. */
+    if ((flags & F_R7ISBOUNDINGBOX) != 0)
+      return reservedbitsnotzero();
+  }
+  switch (r7) {
+    case DRAWSPEC_INSITU:
+      if (((flags & F_THICKEN) != 0 && r[4] != 0) ||
+          (flags & (F_CLOSEOPENSUBPATHS | F_FLATTEN | F_REFLATTEN)) != 0 || r[6] != 0)
+        return draw_error(ERR_MAYEXPANDPATH, "M06:Operation may change path length");
+      list[--n] = out_replace;
+      break;
+    case DRAWSPEC_COUNT:
+      list[--n] = out_count;
+      break;
+    case DRAWSPEC_FILL:
+    case DRAWSPEC_FILLBYSUBPATHS: {
+      /* outputbyfilling */
+      long     state = 0;
+      uint32_t *block = NULL;
+      uint32_t values[12];
+
+      if ((err = _swix(OS_ChangedBox, _IN(0) | _OUTR(0, 1), -1L, &state, &block)) != NULL)
+        return err;
+      ws.changedboxaddr = block;
+      if ((state & 1) != 0)
+        initbox(&ws);
+      list[--n] = r7 == DRAWSPEC_FILL ? out_fill : out_subpaths;
+      if ((err = _swix(OS_ReadVduVariables, _INR(0, 1), vduvarsspec, values)) != NULL)
+        return err;
+      ws.lcol = (int32_t)values[0];
+      ws.brow = (int32_t)values[1];
+      ws.rcol = (int32_t)values[2];
+      ws.trow = (int32_t)values[3];
+      ws.orgx = (int32_t)values[4];
+      ws.orgy = (int32_t)values[5];
+      ws.xfactor = (int32_t)values[6];
+      ws.yfactor = (int32_t)values[7];
+      ws.hline = (hline_t *)(uintptr_t)((uint64_t)values[8] | (uint64_t)values[9] << 32);
+      ws.modeflags = values[10];
+      filling = true;
+      if ((ws.modeflags & 1u) != 0 || ws.hline == NULL) {
+        restorecursors(&ws, filling);
+        return draw_error(ERR_DRAWNEEDSGRAPHICSMODE, "M11:Draw can only plot to graphics modes");
+      }
+      if ((flags & (F_BUFFER | F_MASK)) != 0 &&
+          (err = draw_clip_for_thread((flags & F_BUFFER) != 0, &ws.clip)) != NULL)
+        return err;
+      list[--n] = process_longedgeprotect;
+      break;
+    }
+    default:
+      if ((r7 & 3u) != 0)
+        return invalidpointer();
+      list[--n] = out_path;
+      break;
+  }
+  goto outputroutineknown;
+
+outputboundingbox:
+  if ((r7 & 3u) != 0)
+    return invalidpointer();
+  ws.outputtype = r7;
+  list[--n] = out_box;
+
+outputroutineknown:
+  if ((flags & F_FLOATINGPOINT) != 0)
+    list[--n] = process_float;
+  if (r[2] != 0)
+    list[--n] = process_transform;
+  if ((flags & F_REFLATTEN) != 0)
+    list[--n] = process_flatten;
+  if ((flags & F_THICKEN) != 0) {
+    if (r[4] == 0) {
+      list[--n] = process_zerothicken;
+    } else {
+      if ((r[5] & 3u) != 0) {
+        restorecursors(&ws, filling);
+        return invalidpointer();
+      }
+      list[--n] = process_thicken;
+    }
+  }
+  if (r[6] != 0)
+    list[--n] = process_dash;
+  if ((flags & F_FLATTEN) != 0)
+    list[--n] = process_flatten;
+  ws.routines = 8 - n;
+  for (unsigned i = 0; i < ws.routines; i++)
+    ws.routine[i] = list[n + i];
+  ws.userspacewinding = 1;
+
+  /* A startpath down the list, with no current subpath. */
+  memset(&e, 0, sizeof e);
+  e.ox = (int32_t)r[0];
+  e.oy = (int32_t)r[1];
+  e.type = ET_STARTPATH;
+  ws.subpathtype = ET_ENDPATH;
+  if ((err = ws.routine[0](&ws, 0, &e)) != NULL)
+    goto finish;
+
+  for (;;) {                                         /* mainprocessingloop */
+    const uint32_t *in = (const uint32_t *)(uintptr_t)ws.inputptr;
+    unsigned        type = in[0] & 0xFFu;
+
+    switch (type) {
+      case ET_ENDPATH:                               /* pathfinished */
+        if ((err = closeopensubpath(&ws, &e)) != NULL)
+          goto finish;
+        e.type = ET_ENDPATH;
+        err = ws.routine[0](&ws, 0, &e);
+        goto finish;
+
+      case ET_CONTINUE: {                            /* changeaddress */
+        uintptr_t field = (uintptr_t)(in + 1);
+
+        if ((field & 7u) != 0)
+          field += 4;                                /* the address is 8 bytes, aligned */
+        ws.inputptr = *(const uint64_t *)field;
+        continue;
+      }
+
+      case ET_MOVETO:
+      case ET_SPECIALMOVETO:                         /* startsubpath */
+        if ((err = closeopensubpath(&ws, &e)) != NULL)
+          goto finish;
+        e.type = type;
+        e.nx = (int32_t)in[1];
+        e.ny = (int32_t)in[2];
+        ws.inputptr += 12;
+        ws.subpathstart[0] = e.nx;
+        ws.subpathstart[1] = e.ny;
+        ws.subpathtype = type;
+        break;
+
+      case ET_CLOSEWITHGAP:
+      case ET_CLOSEWITHLINE:                         /* endsubpath */
+        ws.inputptr += 4;
+        e.nx = ws.subpathstart[0];
+        e.ny = ws.subpathstart[1];
+        if (ws.subpathtype == ET_ENDPATH) {
+          err = sequencing();
+          goto finish;
+        }
+        ws.subpathtype = ET_ENDPATH;                 /* nocurrentsubpath */
+        e.type = type;
+        break;
+
+      case ET_BEZIERTO:
+        e.c1x = (int32_t)in[1];
+        e.c1y = (int32_t)in[2];
+        e.c2x = (int32_t)in[3];
+        e.c2y = (int32_t)in[4];
+        in += 4;
+        /* fall through */
+      case ET_GAPTO:
+      case ET_LINETO:
+        e.nx = (int32_t)in[1];
+        e.ny = (int32_t)in[2];
+        ws.inputptr = (uint64_t)(uintptr_t)(in + 3);
+        if (ws.subpathtype == ET_ENDPATH) {
+          err = sequencing();
+          goto finish;
+        }
+        e.type = type;
+        break;
+
+      default:
+        err = badpath();
+        goto finish;
+    }
+    /* passdownelement */
+    if ((err = ws.routine[0](&ws, 0, &e)) != NULL)
+      goto finish;
+  }
+
+finish:
+  restorecursors(&ws, filling);
+  out_fill_freeworkspace(&ws);
+  if (err == NULL)
+    r[0] = ws.result;
+  return err;
+}
+
+/* --- the other reasons (s.Draw:600-1001) ------------------------------------- */
+
+/* changetoprocesspath (s.Draw:987-1001): the call, now a ProcessPath (or
+ * ProcessPathFP, which is not implemented), down DrawV again. */
+static _kernel_oserror *changetoprocesspath(uint64_t *r)
+{
+  long             out = 0;
+  _kernel_oserror *err;
+
+  err = _swix(OS_CallAVector, _INR(0, 9) | _OUT(0), (long)r[0], (long)r[1], (long)r[2],
+              (long)r[3], (long)r[4], (long)r[5], (long)r[6], (long)r[7], (long)(r[8] & 1u),
+              (long)DrawV, &out);
+  if (err == NULL)
+    r[0] = (uint64_t)out;
+  return err;
+}
+
+/* fill (s.Draw:640-658): the default style, then ProcessPath closing and
+ * flattening, filling normally. */
+static _kernel_oserror *fill(uint64_t *r)
+{
+  uint32_t style = (uint32_t)r[1];
+
+  if (style == 0)
+    style = F_FULLINTERIOR | F_INTERIORBDRY;
+  if ((style & ~FILLSTYLEMASK) != 0)
+    return reservedbitsnotzero();
+  r[1] = style | F_CLOSEOPENSUBPATHS | F_FLATTEN;
+  r[6] = 0;
+  r[7] = DRAWSPEC_FILL;
+  return changetoprocesspath(r);
+}
+
+/* stroke (s.Draw:906-932): flattened and thickened, re-flattened if the
+ * line has width; a thin line's default style is its boundary, a thick
+ * one's its interior; R1's top bit asks for the whole path in one fill
+ * rather than a subpath at a time. */
+static _kernel_oserror *stroke(uint64_t *r)
+{
+  uint32_t style = (uint32_t)r[1], with, deflt;
+  bool     zero = ((uint32_t)r[4] << (r[8] & 1u)) == 0;
+
+  with = F_FLATTEN | F_THICKEN;
+  if (!zero)
+    with |= F_REFLATTEN;
+  deflt = zero ? F_INTERIORBDRY | F_EXTERIORBDRY : F_FULLINTERIOR | F_INTERIORBDRY;
+  r[7] = (int32_t)style >= 0 ? DRAWSPEC_FILLBYSUBPATHS : DRAWSPEC_FILL;
+  style &= ~0x80000000u;
+  if (style == 0)
+    style = deflt;
+  if ((style & ~FILLSTYLEMASK) != 0)
+    return reservedbitsnotzero();
+  r[1] = style | with;
+  return changetoprocesspath(r);
+}
+
+/* strokepath (s.Draw:940-951): the outline as a path, or its length. */
+static _kernel_oserror *strokepath(uint64_t *r)
+{
+  if ((r[1] & 3u) != 0)
+    return invalidpointer();
+  r[7] = r[1] != 0 ? r[1] : DRAWSPEC_COUNT;
+  r[1] = F_FLATTEN | F_THICKEN;
+  if (((uint32_t)r[4] << (r[8] & 1u)) != 0)
+    r[1] |= F_REFLATTEN;
+  return changetoprocesspath(r);
+}
+
+/* flattenpath (s.Draw:959-972): Beziers to lines, untransformed. */
+static _kernel_oserror *flattenpath(uint64_t *r)
+{
+  if ((r[1] & 3u) != 0)
+    return invalidpointer();
+  r[7] = r[1] != 0 ? r[1] : DRAWSPEC_COUNT;
+  r[3] = r[2];
+  r[1] = F_FLATTEN;
+  if ((r[8] & 1u) != 0)
+    r[1] |= F_FLOATINGPOINT;
+  r[2] = 0;
+  r[6] = 0;
+  return changetoprocesspath(r);
+}
+
+/* transformpath (s.Draw:980-989): through the matrix, to a buffer or in
+ * situ. */
+static _kernel_oserror *transformpath(uint64_t *r)
+{
+  if ((r[1] & 3u) != 0)
+    return invalidpointer();
+  r[7] = r[1];
+  if (((uint32_t)r[3] & ~F_FLOATINGPOINT) != 0 || (r[3] >> 32) != 0)
+    return reservedbitsnotzero();
+  r[1] = r[3];
+  r[6] = 0;
+  return changetoprocesspath(r);
+}
+
+/* A clip description block (Docs.Clipping): the path, its style and its
+ * matrix, the two addresses 8 bytes each (Doc.Interface.ABI, rule 1). */
+typedef struct {
+  uint64_t path;
+  uint32_t style;
+  uint32_t pad;
+  uint64_t matrix;
+} clipblock_t;
+
+static uint32_t default_fill_style(uint32_t style)
+{
+  return style == 0 ? F_FULLINTERIOR | F_INTERIORBDRY : style;
+}
+
+/* The clipping path filled into this thread's buffer, plotting nothing
+ * (fillclipped and strokeclipped, s.Draw:690-716 and 791-812).  The
+ * original then sorts the buffer (clipped_sort, s.Draw:718-748), with a
+ * comparison (clip_sorter, s.Draw:833-845) that loads the two Y values
+ * and then compares the two pointers (CMP r1,r0), so the sort orders the
+ * entries by descending address and, with the shuffle flag set, reverses
+ * the buffer.  That is left out: the masking pass (s.DrOutput:1771-1840)
+ * reads the whole buffer for every run, and every HLine it makes uses the
+ * same OR and EOR pair, so the order of the entries cannot change a
+ * pixel.  The ProcessPath call's own error, as the original's, is not
+ * looked at; a buffer that cannot be had is an error. */
+static _kernel_oserror *fill_clip_buffer(const uint64_t *r, const clipblock_t *b)
+{
+  uint64_t         c[10];
+  clip_t          *clip;
+  _kernel_oserror *err = draw_clip_for_thread(true, &clip);
+
+  if (err != NULL)
+    return err;
+  clip->used = 0;
+  clip->count = 0;
+  memcpy(c, r, sizeof c);
+  c[0] = b->path;
+  c[1] = default_fill_style(b->style) | F_CLOSEOPENSUBPATHS | F_FLATTEN | F_BUFFER;
+  c[2] = b->matrix;
+  c[6] = 0;
+  c[7] = DRAWSPEC_FILL;
+  (void)changetoprocesspath(c);
+  return NULL;
+}
+
+/* fillclipped (s.Draw:660-716): R4 the clip description block.  The
+ * original pulls the caller's R0 to R3 back over the result, so R0 is
+ * the path's address afterwards; on an error that would lose the error,
+ * and here the error is given. */
+static _kernel_oserror *fillclipped(uint64_t *r)
+{
+  const clipblock_t *b = (const clipblock_t *)(uintptr_t)r[4];
+  uint32_t           style = default_fill_style((uint32_t)r[1]);
+  uint64_t           c[10];
+  _kernel_oserror   *err;
+
+  if ((style & ~FILLSTYLEMASK) != 0)
+    return reservedbitsnotzero();
+  if ((default_fill_style(b->style) & ~FILLSTYLEMASK) != 0)
+    return reservedbitsnotzero();
+  if ((err = fill_clip_buffer(r, b)) != NULL) {
+    clip_release();
+    return err;
+  }
+  memcpy(c, r, sizeof c);
+  c[1] = style | F_CLOSEOPENSUBPATHS | F_FLATTEN | F_MASK;
+  c[6] = 0;
+  c[7] = DRAWSPEC_FILL;
+  err = changetoprocesspath(c);
+  clip_release();
+  return err;
+}
+
+/* strokeclipped (s.Draw:750-833): R7 the clip description block; then a
+ * stroke, masked. */
+static _kernel_oserror *strokeclipped(uint64_t *r)
+{
+  const clipblock_t *b = (const clipblock_t *)(uintptr_t)r[7];
+  uint32_t           style = (uint32_t)r[1], with, deflt;
+  bool               zero;
+  _kernel_oserror   *err;
+
+  if ((default_fill_style(b->style) & ~FILLSTYLEMASK) != 0)
+    return reservedbitsnotzero();
+  if ((err = fill_clip_buffer(r, b)) != NULL) {
+    clip_release();
+    return err;
+  }
+
+  zero = ((uint32_t)r[4] << (r[8] & 1u)) == 0;
+  with = F_FLATTEN | F_THICKEN;
+  if (!zero)
+    with |= F_REFLATTEN;
+  deflt = zero ? F_INTERIORBDRY | F_EXTERIORBDRY : F_FULLINTERIOR | F_INTERIORBDRY;
+  r[7] = (int32_t)style >= 0 ? DRAWSPEC_FILLBYSUBPATHS : DRAWSPEC_FILL;
+  style &= ~0x80000000u;
+  if (style == 0)
+    style = deflt;
+  if ((style & ~FILLSTYLEMASK) != 0) {
+    clip_release();
+    return reservedbitsnotzero();
+  }
+  r[1] = style | with | F_MASK;
+  err = changetoprocesspath(r);
+  clip_release();
+  return err;
+}
+
+/* defaultroutine (s.Draw:605-630): the reason's routine.  The FP reasons
+ * share the fixed point routines, and come to ProcessPathFP, which is
+ * not implemented. */
+static _kernel_oserror *defaultroutine(uint64_t *r)
+{
+  switch ((unsigned)r[8]) {
+    case 0:  return processpath(r);
+    case 1:  return unimplemented();
+    case 2:
+    case 3:  return fill(r);
+    case 4:
+    case 5:  return stroke(r);
+    case 6:
+    case 7:  return strokepath(r);
+    case 8:
+    case 9:  return flattenpath(r);
+    case 10:
+    case 11: return transformpath(r);
+    case 12:
+    case 13: return fillclipped(r);
+    case 14:
+    case 15: return strokeclipped(r);
+    default:
+      return draw_error(ERR_BADDRAWREASONCODE, "M01:Bad Draw_ProcessPath reason code");
+  }
+}
+
+/* --- DrawV ----------------------------------------------------------------------- */
+
+/* The claimant's entry, which can give an error: cmhg's vector veneers
+ * cannot (Tools.cmhg), so this is SpriteExtend's (Video.Render.SprExtend
+ * s.vector), always claiming.  A claimant is entered with X30 the
+ * address to pass the call on at and the sixteen bytes at SP where to
+ * return if it claims (Sources.Kernel h.modcall). */
+__asm__(
+    "        .text\n"
+    "        .balign 4\n"
+    "        .type   draw_vector_entry, %function\n"
+    "draw_vector_entry:\n"
+    "        stp     x29, x30, [sp, #-160]!\n"
+    "        mov     x29, sp\n"
+    "        stp     x10, x11, [sp, #16]\n"
+    "        stp     x12, x13, [sp, #32]\n"
+    "        stp     x14, x15, [sp, #48]\n"
+    "        stp     x0, x1, [sp, #64]\n"
+    "        stp     x2, x3, [sp, #80]\n"
+    "        stp     x4, x5, [sp, #96]\n"
+    "        stp     x6, x7, [sp, #112]\n"
+    "        stp     x8, x9, [sp, #128]\n"
+    "        add     x0, sp, #64\n"
+    "        bl      draw_vector_handler\n"
+    "        mov     x16, x0\n"
+    "        ldp     x0, x1, [sp, #64]\n"
+    "        ldp     x2, x3, [sp, #80]\n"
+    "        ldp     x4, x5, [sp, #96]\n"
+    "        ldp     x6, x7, [sp, #112]\n"
+    "        ldp     x8, x9, [sp, #128]\n"
+    "        mov     x17, xzr\n"
+    "        cbz     x16, 1f\n"
+    "        mov     x0, x16\n"
+    "        orr     x17, x17, #(1 << 28)\n"
+    "1:      ldp     x10, x11, [sp, #16]\n"
+    "        ldp     x12, x13, [sp, #32]\n"
+    "        ldp     x14, x15, [sp, #48]\n"
+    "        ldp     x29, x30, [sp], #160\n"
+    "        msr     nzcv, x17\n"
+    "        ldr     x30, [sp], #16\n"
+    "        ret\n"
+    "        .size   draw_vector_entry, . - draw_vector_entry\n");
+
+extern void draw_vector_entry(void);
+_kernel_oserror *draw_vector_handler(uint64_t *r);
+
+/* R0 to R9 as the vector was called; the reason in R8. */
+__attribute__((visibility("hidden"))) _kernel_oserror *draw_vector_handler(uint64_t *r)
+{
+  return defaultroutine(r);
+}
+
+/* --- the module ------------------------------------------------------------------ */
+
+/* mySWIhandler (s.Draw:296-304): the SWI's number in the chunk is the
+ * reason, and the call goes along DrawV; R0 comes back and the rest are
+ * the caller's. */
+_kernel_oserror *draw_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  long             out = 0;
+  _kernel_oserror *err;
+
+  (void)pw;
+  if (swi_offset < 0 || (unsigned)swi_offset >= DRAW_REASONS)
+    return __module_bad_swi("Draw");
+  err = _swix(OS_CallAVector, _INR(0, 9) | _OUT(0), r->r[0], r->r[1], r->r[2], r->r[3],
+              r->r[4], r->r[5], r->r[6], r->r[7], (long)swi_offset, (long)DrawV, &out);
+  if (err == NULL)
+    r->r[0] = out;
+  return err;
+}
+
+/* initialise (s.Draw:457-508): DrawV claimed, and the module's files
+ * given to ResourceFS. */
+_kernel_oserror *draw_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  _kernel_oserror *err;
+
+  (void)cmd_tail;
+  (void)podule_base;
+  (void)pw;
+  if ((err = _swix(OS_Claim, _INR(0, 2), (long)DrawV, draw_vector_entry, 0L)) != NULL)
+    return err;
+  resourcefiles_register(Resources());
+  return NULL;
+}
+
+/* finalise (s.Draw:510-543): DrawV let go, the messages closed. */
+_kernel_oserror *draw_final(int fatal, int podule_base, void *pw)
+{
+  (void)fatal;
+  (void)podule_base;
+  (void)pw;
+  (void)_swix(OS_Release, _INR(0, 2), (long)DrawV, draw_vector_entry, 0L);
+  clip_release_all();
+  messages_close(&messages);
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void draw_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service_number, r, Resources());
+}

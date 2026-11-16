@@ -1,0 +1,358 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* dragan.c: dragging whatever a routine can draw, ported from 32-bit
+ * RISC OS's DragAnObject (Desktop.DragAnObj s.DragAnObj).
+ *
+ * DragASprite drags a sprite.  This drags anything a caller can draw:
+ * an icon through Wimp_PlotIcon, a toolbox gadget, a Draw file.  The
+ * caller gives a box and a way of drawing into it, either a SWI number
+ * or the address of a routine, and gets back the same drag.
+ *
+ * The trick, and it is the whole module, is how the mask is worked out.
+ * A renderer draws what it likes and says nothing about which pixels it
+ * touched, so the drag would be a solid rectangle unless somebody finds
+ * out.  So it is drawn twice, into two sprites of the same size: one
+ * cleared to all bits zero and one to all bits one.  A pixel the
+ * renderer did not touch is still 0 in the first and still all ones in
+ * the second; a pixel it did touch is the same colour in both.  Every
+ * pixel that is not "0 here and all ones there" is part of the object,
+ * and that is the mask.  Then the first sprite, now with a mask, is
+ * handed to DragASprite_Start and the second is thrown away.
+ *
+ * That is the original's method exactly.  What is different is the way
+ * the renderer is called: the 32-bit module has three code paths for it
+ * (a SWI, a routine in SVC mode, and a routine in USR mode), with a long
+ * comment in the source about how the middle one never did what it was
+ * meant to.  Here a module and a program are in the one address space
+ * and there are no banked registers to put back, so there is one path
+ * and the two mode bits are accepted and ignored.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "dragan.h"
+
+#include "DragAnObjectHdr.h"
+
+/* The sprite both areas hold.  The original calls it "0", and the name
+ * is passed on to DragASprite_Start, so it stays that. */
+#define NAME "0"
+
+static _kernel_oserror no_room  = { 0x1B6, "DragAnObject: no room to draw the object in" };
+static _kernel_oserror bad_box  = { 0x1B7, "DragAnObject: that is not a box to drag" };
+static _kernel_oserror bad_swi  = { 0x1E6, "DragAnObject: unknown SWI" };
+
+/* --- the two sprites ------------------------------------------------------ */
+
+static dao_sprite_t *first_of(dao_area_t *a)
+{
+  return (dao_sprite_t *)((uint8_t *)a + a->first);
+}
+
+static unsigned depth_of(uint32_t mode)
+{
+  unsigned type = (mode >> 27) & 0xFu;
+
+  if (type == 15u)
+    type = (mode >> 20) & 0x7Fu;
+  switch (type) {
+    case 1: return 1;
+    case 2: return 2;
+    case 3: return 4;
+    case 4: return 8;
+    case 5: return 16;
+    case 6: return 32;
+    default: return 8;
+  }
+}
+
+static unsigned pixels_across(const dao_sprite_t *s, unsigned depth)
+{
+  return ((s->width + 1u) * 32u - s->first_bit - (31u - s->last_bit)) / depth;
+}
+
+static unsigned row_bytes(const dao_sprite_t *s)
+{
+  return (s->width + 1u) * 4u;
+}
+
+static unsigned mask_row_bytes(const dao_sprite_t *s, unsigned depth)
+{
+  return ((pixels_across(s, depth) + 31u) / 32u) * 4u;
+}
+
+/* One pixel of the image, as a number of `depth' bits.  The same
+ * arithmetic the driver uses (Video.Render.VDU c.sprite, image_pixel):
+ * rows run from the top down and the first pixel of a row starts at
+ * first_bit of its first word. */
+static uint32_t image_pixel(const dao_sprite_t *s, unsigned depth, unsigned x,
+                            unsigned y)
+{
+  const uint8_t *row = (const uint8_t *)s + s->image + (uint64_t)y * row_bytes(s);
+  uint64_t       bit = (uint64_t)s->first_bit + (uint64_t)x * depth;
+
+  switch (depth) {
+    case 32: return ((const uint32_t *)row)[bit / 32];
+    case 16: return ((const uint16_t *)row)[bit / 16];
+    case 8:  return row[bit / 8];
+    default: {
+      uint8_t  byte = row[bit / 8];
+      unsigned shift = (unsigned)(bit % 8);
+
+      return (byte >> shift) & ((1u << depth) - 1u);
+    }
+  }
+}
+
+static void set_mask_pixel(dao_sprite_t *s, unsigned depth, unsigned x, unsigned y,
+                           bool solid)
+{
+  uint8_t *row = (uint8_t *)s + s->mask + (uint64_t)y * mask_row_bytes(s, depth);
+
+  if (solid)
+    row[x / 8] |= (uint8_t)(1u << (x % 8));
+  else
+    row[x / 8] &= (uint8_t)~(1u << (x % 8));
+}
+
+/* Every word of a sprite's image set to the same value, which is how the
+ * two backgrounds are made: one of zeros and one of ones. */
+static void fill_image(dao_sprite_t *s, uint32_t with)
+{
+  uint8_t  *at = (uint8_t *)s + s->image;
+  uint32_t  end = s->mask != s->image ? s->mask : s->next;
+  uint32_t  bytes = end - s->image;
+
+  for (uint32_t i = 0; i + 4 <= bytes; i += 4)
+    memcpy(at + i, &with, 4);
+}
+
+/* A sprite area of our own holding one sprite the size of the box, taken
+ * off the screen so that it is in the screen's own mode and the drag can
+ * be plotted straight back.  With a mask when one is asked for. */
+static _kernel_oserror *make_area(const int32_t *box, bool want_mask,
+                                  dao_area_t **out)
+{
+  uint32_t         ex = 1, ey = 1, bpp = 5;
+  uint32_t         wide, tall, line, bytes;
+  dao_area_t      *a;
+  _kernel_oserror *e;
+
+  (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 4L, &ex);
+  (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 5L, &ey);
+  (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 9L, &bpp);
+
+  wide = (uint32_t)(box[2] - box[0]) >> ex;
+  tall = (uint32_t)(box[3] - box[1]) >> ey;
+  if (wide == 0 || tall == 0)
+    return &bad_box;
+  /* Bits a row, rounded up to a whole number of words.  A pixel either
+   * way of slack, because the grab rounds the box out to whole pixels
+   * and the sprite that comes back may be one bigger than the sum
+   * here. */
+  wide += 1;
+  tall += 1;
+  line = ((wide << bpp) + 31u) / 32u * 4u;
+  bytes = line * tall;
+  if (want_mask)
+    bytes += ((wide + 31u) / 32u) * 4u * tall;
+  bytes += 16u + 44u + 64u;               /* the area block, the header, slack */
+
+  if ((a = malloc(bytes)) == NULL)
+    return &no_room;
+  /* The size and the first sprite's offset, which ClearSprites keeps
+   * (s.DragAnObj:219-221, saEnd and saFirst = 16): left as malloc gave
+   * it, a first offset that happened to fall inside the area left less
+   * room than the sum above, and GetSprite failed "not enough room". */
+  a->end = bytes;
+  a->first = sizeof *a;
+  if ((e = _swix(OS_SpriteOp, _INR(0, 1), 256L + 9L, a)) != NULL ||
+      (e = _swix(OS_SpriteOp, _INR(0, 7), 256L + 16L, a, NAME, 0L /* no palette */,
+                 (long)box[0], (long)box[1], (long)box[2], (long)box[3])) != NULL ||
+      (want_mask &&
+       (e = _swix(OS_SpriteOp, _INR(0, 2), 256L + 29L, a, NAME)) != NULL)) {
+    free(a);
+    return e;
+  }
+  *out = a;
+  return NULL;
+}
+
+/* --- the renderer --------------------------------------------------------- */
+
+/* A routine the caller gave.  The first four words of its parameter
+ * block are its arguments, as they are in the original (only a1 to a4
+ * under the ARM procedure call standard, and the same four here). */
+typedef void dao_render_t(uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+
+/* After switching output to a sprite the VDU 5 character size goes back
+ * to the kernel's default, and the Wimp draws text expecting its own.
+ * Wimp_PlotIcon is the commonest renderer of all, so the size is set to
+ * what the Wimp wants before anything is drawn: VDU 23,17,7,6,x;y;0,0
+ * with x and y in OS units (s.DragAnObj, setupvduvars). */
+static void font_size_for_the_wimp(void)
+{
+  uint32_t ex = 1, ey = 1;
+  uint8_t  out[10];
+  uint16_t x, y;
+
+  (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 4L, &ex);
+  (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 5L, &ey);
+  x = (uint16_t)(16u >> ex);
+  y = (uint16_t)(32u >> ey);
+  out[0] = 23; out[1] = 17; out[2] = 7; out[3] = 6;
+  out[4] = (uint8_t)x; out[5] = (uint8_t)(x >> 8);
+  out[6] = (uint8_t)y; out[7] = (uint8_t)(y >> 8);
+  out[8] = 0; out[9] = 0;
+  (void)_swix(OS_WriteN, _INR(0, 1), out, 10L);
+}
+
+static void render(uint32_t flags, uint64_t what, const uint64_t *params)
+{
+  if ((flags & DAO_FUNCTION) != 0) {
+    dao_render_t *f = (dao_render_t *)(uintptr_t)what;
+
+    if (f != NULL && params != NULL)
+      f(params[0], params[1], params[2], params[3]);
+    else if (f != NULL)
+      f(0, 0, 0, 0);
+    return;
+  }
+  {
+    _kernel_swi_regs r;
+
+    memset(&r, 0, sizeof r);
+    if (params != NULL)
+      for (unsigned i = 0; i < 10; i++)
+        r.r[i] = (long)params[i];
+    (void)_kernel_swi((int)what, &r, &r);
+  }
+}
+
+/* The object drawn into one of the two sprites. */
+static _kernel_oserror *draw_into(dao_area_t *a, uint32_t flags, uint64_t what,
+                                  const uint64_t *params)
+{
+  _kernel_swi_regs in, out;
+  _kernel_oserror *e;
+
+  memset(&in, 0, sizeof in);
+  in.r[0] = 256 + 60;                     /* SwitchOutputToSprite */
+  in.r[1] = (long)(uintptr_t)a;
+  in.r[2] = (long)(uintptr_t)NAME;
+  in.r[3] = 0;                            /* no save area */
+  if ((e = _kernel_swi(OS_SpriteOp, &in, &out)) != NULL)
+    return e;
+
+  font_size_for_the_wimp();
+  render(flags, what, params);
+
+  /* Whatever happened, the output goes back where it was: reason 60
+   * hands back in R1 to R3 what to give it to undo the switch. */
+  in.r[0] = out.r[0];
+  in.r[1] = out.r[1];
+  in.r[2] = out.r[2];
+  in.r[3] = out.r[3];
+  return _kernel_swi(OS_SpriteOp, &in, &out);
+}
+
+/* The mask, from the two drawings.  A pixel that is zero in the one
+ * drawn over zeros and all ones in the one drawn over ones was never
+ * touched, so it is not part of the object (s.DragAnObj, writemask). */
+static void build_mask(dao_area_t *zeros, dao_area_t *ones)
+{
+  dao_sprite_t *a = first_of(zeros), *b = first_of(ones);
+  unsigned      depth = depth_of(a->mode);
+  unsigned      wide = pixels_across(a, depth);
+  unsigned      tall = a->height + 1u;
+  uint32_t      all = depth >= 32 ? 0xFFFFFFFFu : (1u << depth) - 1u;
+
+  if (a->mask == a->image)
+    return;
+  if (pixels_across(b, depth_of(b->mode)) < wide || b->height + 1u < tall)
+    return;
+  for (unsigned y = 0; y < tall; y++)
+    for (unsigned x = 0; x < wide; x++) {
+      bool untouched = image_pixel(a, depth, x, y) == 0 &&
+                       image_pixel(b, depth, x, y) == all;
+
+      set_mask_pixel(a, depth, x, y, !untouched);
+    }
+}
+
+/* --- the SWIs ------------------------------------------------------------- */
+
+static _kernel_oserror *dao_start(_kernel_swi_regs *r)
+{
+  uint32_t         flags = (uint32_t)r->r[0];
+  uint64_t         what = (uint64_t)r->r[1];
+  const uint64_t  *params = (const uint64_t *)(uintptr_t)r->r[2];
+  const int32_t   *box = (const int32_t *)(uintptr_t)r->r[3];
+  dao_area_t      *zeros = NULL, *ones = NULL;
+  _kernel_oserror *e;
+
+  if (box == NULL)
+    return &bad_box;
+  if ((e = make_area(box, true, &zeros)) != NULL)
+    return e;
+  if ((e = make_area(box, false, &ones)) != NULL) {
+    free(zeros);
+    return e;
+  }
+
+  fill_image(first_of(zeros), 0u);
+  fill_image(first_of(ones), 0xFFFFFFFFu);
+
+  if ((e = draw_into(zeros, flags, what, params)) == NULL)
+    e = draw_into(ones, flags, what, params);
+  if (e != NULL) {
+    free(zeros);
+    free(ones);
+    return e;
+  }
+
+  build_mask(zeros, ones);
+  free(ones);
+
+  /* The top half of the flags word is this module's, so it is taken off
+   * before DragASprite sees it.  DragASprite copies the sprite, so the
+   * area can go the moment the call comes back. */
+  e = _swix(DragASprite_Start, _INR(0, 4), (long)(flags & ~DAO_OURS), zeros,
+            NAME, box, (long)r->r[4]);
+  free(zeros);
+  return e;
+}
+
+_kernel_oserror *dao_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (swi_offset) {
+    case 0:                             /* DragAnObject_Start */
+      return dao_start(r);
+    case 1:                             /* DragAnObject_Stop */
+      return _swix(DragASprite_Stop, 0);
+    default:
+      return &bad_swi;
+  }
+}

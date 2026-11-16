@@ -1,0 +1,143 @@
+/* Memory: mmap and the rest, on OS_VM, in the task's private range
+ * (Doc.Interface.Programs, "Memory").  OS_VM gives addresses (Reserve)
+ * and memory for them (Commit) in two steps; mmap is both at once. */
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <sys/mman.h>
+#include "syscall.h"
+#include "riscos.h"
+
+enum { VM_RESERVE = 0, VM_RELEASE = 1, VM_COMMIT = 2, VM_DECOMMIT = 3, VM_PROTECT = 4,
+       VM_QUERY = 5, VM_MAPFILE = 6, VM_SYNC = 7 };
+
+/* OS_VM's protections are Linux's: 1 read, 2 write, 4 execute. */
+#define PROTECTIONS (PROT_READ | PROT_WRITE | PROT_EXEC)
+
+static long vm(long reason, long r1, long r2, long r3, long r4, long r5, long r6, long out[10])
+{
+	long r[10], e;
+	__riscos_regs(r);
+	r[0] = reason; r[1] = r1; r[2] = r2; r[3] = r3; r[4] = r4; r[5] = r5; r[6] = r6;
+	if ((e = __riscos_call(OS_VM, r)) < 0) return e;
+	if (out) for (int i = 0; i < 10; i++) out[i] = r[i];
+	return 0;
+}
+
+static long map(long where, long length, long protect, long flags, long fd, long offset)
+{
+	long out[10], e, fixed = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0;
+
+	if (length <= 0) return -EINVAL;
+	if (protect & ~PROTECTIONS) return -EINVAL;
+	if ((flags & MAP_TYPE) != MAP_SHARED && (flags & MAP_TYPE) != MAP_PRIVATE &&
+	    (flags & MAP_TYPE) != MAP_SHARED_VALIDATE)
+		return -EINVAL;
+	/* MAP_FIXED takes the place of whatever was there, as Linux's does;
+	 * MAP_FIXED_NOREPLACE fails instead (OS_VM's Taken, EEXIST). */
+	if ((flags & MAP_FIXED) && !(flags & MAP_FIXED_NOREPLACE))
+		(void)vm(VM_RELEASE, where, length, 0, 0, 0, 0, NULL);
+	if (!(flags & MAP_ANONYMOUS)) {
+		if (offset & 4095) return -EINVAL;
+		if (RISCOS_IS_SOCKET(fd)) return -ENODEV;
+		if ((e = vm(VM_MAPFILE, where, length, protect, fd, offset,
+		            (fixed ? 1 : 0) | ((flags & MAP_TYPE) != MAP_PRIVATE ? 2 : 0), out)) < 0)
+			return e;
+		return out[0];
+	}
+	/* Memory shared with the children a fork makes: OS_VM's anonymous
+	 * memory is the task's own, copied on a write after a fork. */
+	if ((flags & MAP_TYPE) != MAP_PRIVATE) return -ENOSYS;
+	if ((e = vm(VM_RESERVE, where, length, fixed, 0, 0, 0, out)) < 0) return e;
+	/* PROT_NONE stays reserved and uncommitted, which is what a guard is. */
+	if (protect != PROT_NONE &&
+	    (e = vm(VM_COMMIT, out[0], length, protect, 0, 0, 0, NULL)) < 0) {
+		(void)vm(VM_RELEASE, out[0], length, 0, 0, 0, 0, NULL);
+		return e;
+	}
+	return out[0];
+}
+
+/* Applies a protection run by run, as OS_VM's Query gives them: a
+ * reserved run is given memory (Commit), a committed one has its
+ * protection changed (Protect, which keeps what is in it), and PROT_NONE
+ * on a reserved run leaves it as it is. */
+static long protect_range(unsigned long at, unsigned long length, long protect)
+{
+	unsigned long end = at + length;
+	long q[10], e;
+
+	if (protect & ~PROTECTIONS) return -EINVAL;
+	while (at < end) {
+		unsigned long run_end;
+		if ((e = vm(VM_QUERY, (long)at, 0, 0, 0, 0, 0, q)) < 0) return e;
+		if (q[0] == 0) return -ENOMEM;            /* free: not mapped */
+		run_end = (unsigned long)q[2] + (unsigned long)q[3];
+		if (run_end > end || run_end <= at) run_end = end;
+		if (q[0] == 1) {
+			if (protect != PROT_NONE &&
+			    (e = vm(VM_COMMIT, (long)at, (long)(run_end - at), protect, 0, 0, 0, NULL)) < 0)
+				return e;
+		} else if ((e = vm(VM_PROTECT, (long)at, (long)(run_end - at), protect, 0, 0, 0,
+		                   NULL)) < 0)
+			return e;
+		at = run_end;
+	}
+	return 0;
+}
+
+/* MADV_DONTNEED: the pages read as zero afterwards, so they are given
+ * back and committed again with the protection they had. */
+static long dont_need(unsigned long at, unsigned long length)
+{
+	unsigned long end = at + length;
+	long q[10], e;
+
+	while (at < end) {
+		unsigned long run_end;
+		if ((e = vm(VM_QUERY, (long)at, 0, 0, 0, 0, 0, q)) < 0) return e;
+		if (q[0] == 0) return -ENOMEM;
+		run_end = (unsigned long)q[2] + (unsigned long)q[3];
+		if (run_end > end || run_end <= at) run_end = end;
+		if (q[0] == 2) {
+			if ((e = vm(VM_DECOMMIT, (long)at, (long)(run_end - at), 0, 0, 0, 0, NULL)) < 0)
+				return e;
+			if ((e = vm(VM_COMMIT, (long)at, (long)(run_end - at), q[4], 0, 0, 0, NULL)) < 0)
+				return e;
+		}
+		at = run_end;
+	}
+	return 0;
+}
+
+hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, long f)
+{
+	switch (n) {
+	case SYS_mmap:
+		return map(a, b, c, d, e, f);
+	case SYS_munmap:
+		if (a & 4095) return -EINVAL;
+		return vm(VM_RELEASE, a, b, 0, 0, 0, 0, NULL);
+	case SYS_mprotect:
+		if (a & 4095) return -EINVAL;
+		return protect_range((unsigned long)a, (unsigned long)b, c);
+	case SYS_msync:
+		return vm(VM_SYNC, a, b, 0, 0, 0, 0, NULL);
+	case SYS_madvise:
+		if (c == MADV_DONTNEED) return dont_need((unsigned long)a, (unsigned long)b);
+		return 0;                         /* advice: nothing else changes what is read */
+	case SYS_brk:
+		/* No break: application space is RISC OS's.  musl's malloc
+		 * takes 0 as "none" and uses mmap. */
+		return 0;
+	case SYS_mlock:
+	case SYS_mlock2:
+	case SYS_munlock:
+	case SYS_mlockall:
+	case SYS_munlockall:
+		return 0;                         /* nothing is ever paged out */
+	default:
+		/* mremap, mincore, remap_file_pages, membarrier and the rest. */
+		return -ENOSYS;
+	}
+}

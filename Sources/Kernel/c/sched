@@ -33,6 +33,7 @@
 #include "spinlock.h"
 #include "thread.h"
 #include "timer.h"
+#include "timers.h"
 
 typedef struct {
   spinlock_t lock;
@@ -145,11 +146,30 @@ void sched_enqueue(thread_t *t)
   }
 }
 
+/* Wakes that found the thread not BLOCKED, and did nothing: a waker
+ * with a stale pointer, or two wakers for one wait.  Each of them used to
+ * put the thread in a run queue a second time (or a sleeper in one while
+ * still on the sleep list), which links it to itself, and the next walk of
+ * that queue, under its lock with interrupts masked, never ends: every
+ * other CPU then spins on that lock, and the machine stops without a word
+ * (the self-test hangs on the Pi 3B+, November 2026).  Read by a monitor. */
+volatile uint64_t sched_stray_wakes;
+
 void sched_wake(thread_t *t)
 {
-  cpu_t *c = cpu_self();
+  cpu_t         *c = cpu_self();
+  thread_state_t blocked = THREAD_BLOCKED;
 
-  t->state = THREAD_READY;
+  /* Only a BLOCKED thread is woken, and only once: whoever moves it from
+   * BLOCKED to READY puts it in a run queue.  A RUNNING one has not yet
+   * said it waits, and looks again under its own lock before it does; a
+   * READY one is already queued; a SLEEPING one belongs to the sleep list
+   * (sched_wake_sleeper); a DEAD one is being reaped. */
+  if (!__atomic_compare_exchange_n(&t->state, &blocked, THREAD_READY, false, __ATOMIC_ACQ_REL,
+                                   __ATOMIC_ACQUIRE)) {
+    __atomic_add_fetch(&sched_stray_wakes, 1, __ATOMIC_RELAXED);
+    return;
+  }
   if (t->affinity == THREAD_ANY_CPU)
     t->cpu = (int)c->number;
   sched_enqueue(t);
@@ -164,7 +184,10 @@ void sched_wake(thread_t *t)
  * other legacy code (h.riscoslock). */
 void sched_block(void)
 {
-  unsigned held = riscos_lock_drop();
+  unsigned held;
+
+  timers_waiting();                     /* a ticker's routine must not (h.timers) */
+  held = riscos_lock_drop();
   schedule();
   riscos_lock_retake(held);
 }
@@ -244,15 +267,36 @@ void schedule(void)
   next->cpu = (int)c->number;
   next->switches++;
   {
-    /* Each thread's CPU time (OS_Clock). */
+    /* Each thread's CPU time (OS_Clock, OS_Process 16), and this CPU's:
+     * the time since its last switch was busy, or idle if it was the
+     * idle thread that ran (h.cpu).  One counter read, a few adds and
+     * stores to this CPU's own block and the two threads', and two store
+     * barriers around the CPU's part so that another CPU reading it
+     * (sched_cpu_usage) sees all of it or none: no lock, and nothing
+     * written that another CPU writes. */
     uint64_t now = timer_count();
     if (prev->ran_since != 0)
       prev->cpu_ticks += now - prev->ran_since;
     prev->ran_since = 0;
     next->ran_since = now;
+    __atomic_store_n(&c->usage_seq, c->usage_seq + 1, __ATOMIC_RELAXED);
+    __asm__ volatile("dmb ishst" : : : "memory");
+    if (c->running_idle)
+      c->idle_ticks += now - c->accounted_at;
+    else
+      c->busy_ticks += now - c->accounted_at;
+    c->accounted_at = now;
+    c->running_idle = next == c->idle;
+    __asm__ volatile("dmb ishst" : : : "memory");
+    __atomic_store_n(&c->usage_seq, c->usage_seq + 1, __ATOMIC_RELAXED);
   }
   c->current = next;
   c->switches++;
+  /* The thread's handle where module code at EL1 can read it without a
+   * SWI (CLib h.kernel, _kernel_thread_handle): every thread, with a
+   * program or not, and a new thread starts with it too, since it is
+   * written before the switch that first runs it (h.thread). */
+  thread_handle_set(next);
   /* A program's thread: its floating point and SIMD, and its address
    * space, which kernel threads leave as they find it. */
   /* Its EL0 registers too, which exceptions and switches do not touch:
@@ -320,8 +364,9 @@ void sched_tick(void)
 
   while (sleepers != NULL && sleepers->wake_at <= now) {
     thread_t *t = sleepers;
-    sleepers = t->next;
-    t->state = THREAD_READY;
+    sleepers = t->sleep_next;
+    t->sleep_next = NULL;
+    __atomic_store_n(&t->state, THREAD_READY, __ATOMIC_RELEASE);
     sched_enqueue(t);
   }
   spinlock_release(&sleep_lock, state);
@@ -346,24 +391,33 @@ void sched_wake_due(void)
 
   while (sleepers != NULL && sleepers->wake_at <= now) {
     thread_t *t = sleepers;
-    sleepers = t->next;
-    t->state = THREAD_READY;
+    sleepers = t->sleep_next;
+    t->sleep_next = NULL;
+    __atomic_store_n(&t->state, THREAD_READY, __ATOMIC_RELEASE);
     sched_enqueue(t);
   }
   spinlock_release(&sleep_lock, state);
 }
 
-/* With sleep_lock held: t onto the sleep list, soonest first; whether it
- * is now the soonest, when the hardware deadline is to be set again. */
+/* With sleep_lock held: t (the caller, RUNNING or just made BLOCKED) onto
+ * the sleep list, soonest first; whether it is now the soonest, when the
+ * hardware deadline is to be set again.  Already woken (READY): it does
+ * not join, and its sched_block returns at once, as for any wake that
+ * comes before the waiter blocks. */
 static bool join_sleepers(thread_t *t, uint64_t wake_at)
 {
-  thread_t **p;
+  thread_t     **p;
+  thread_state_t was = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
 
+  do {
+    if (was != THREAD_RUNNING && was != THREAD_BLOCKED)
+      return false;
+  } while (!__atomic_compare_exchange_n(&t->state, &was, THREAD_SLEEPING, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
   t->wake_at = wake_at;
-  t->state = THREAD_SLEEPING;
-  for (p = &sleepers; *p != NULL && (*p)->wake_at <= wake_at; p = &(*p)->next)
+  for (p = &sleepers; *p != NULL && (*p)->wake_at <= wake_at; p = &(*p)->sleep_next)
     ;
-  t->next = *p;
+  t->sleep_next = *p;
   *p = t;
   return p == &sleepers;
 }
@@ -378,6 +432,7 @@ void sched_sleep(uint64_t wake_at)
    * list and giving up the CPU. */
   __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
   t = thread_self();
+  timers_waiting();                     /* a ticker's routine must not (h.timers) */
   state = spinlock_acquire(&sleep_lock);
   first = join_sleepers(t, wake_at);
   spinlock_release(&sleep_lock, state);
@@ -442,14 +497,15 @@ bool sched_wake_sleeper(thread_t *t)
   uint64_t state = spinlock_acquire(&sleep_lock);
   bool     found = false;
 
-  for (thread_t **p = &sleepers; *p != NULL; p = &(*p)->next)
+  for (thread_t **p = &sleepers; *p != NULL; p = &(*p)->sleep_next)
     if (*p == t) {
-      *p = t->next;
+      *p = t->sleep_next;
+      t->sleep_next = NULL;
       found = true;
       break;
     }
   if (found) {
-    t->state = THREAD_READY;
+    __atomic_store_n(&t->state, THREAD_READY, __ATOMIC_RELEASE);
     sched_enqueue(t);
   }
   spinlock_release(&sleep_lock, state);
@@ -470,6 +526,41 @@ void sched_start_cpu(thread_t *current, thread_t *idle)
   cpu_t *c = cpu_self();
   c->current = current;
   c->idle = idle;
+  /* Its time is counted from here (h.cpu): the boot thread's or the idle
+   * thread's, whichever it is running. */
+  c->accounted_at = timer_count();
+  c->running_idle = current == idle;
+  current->ran_since = c->accounted_at;
+  thread_handle_set(current);       /* the boot or idle thread's, at reset UNKNOWN */
+}
+
+void sched_cpu_usage(unsigned n, uint64_t *busy, uint64_t *idle)
+{
+  const cpu_t *c = cpu_block(n);
+  uint64_t     b, i, at, now;
+  uint32_t     seq;
+  bool         idling;
+
+  /* As written at the switch (schedule): read again if the CPU was
+   * writing, or wrote while this read. */
+  do {
+    while (((seq = __atomic_load_n(&c->usage_seq, __ATOMIC_ACQUIRE)) & 1u) != 0)
+      ;
+    b = c->busy_ticks;
+    i = c->idle_ticks;
+    at = c->accounted_at;
+    idling = c->running_idle;
+    __asm__ volatile("dmb ishld" : : : "memory");
+  } while (__atomic_load_n(&c->usage_seq, __ATOMIC_RELAXED) != seq);
+  now = timer_count();
+  if (at != 0 && now > at) {
+    if (idling)
+      i += now - at;
+    else
+      b += now - at;
+  }
+  *busy = b;
+  *idle = i;
 }
 
 void sched_idle(void *arg)

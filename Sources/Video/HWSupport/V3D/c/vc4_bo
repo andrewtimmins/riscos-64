@@ -1,0 +1,704 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Buffer objects, as Linux v6.18's drivers/gpu/drm/vc4/vc4_bo.c makes
+ * them: the same mechanism, function for function, written here because
+ * vc4_bo.c is GPL-2.0-only.
+ *
+ * A BO is a run of memory the V3D can read and write: physically
+ * contiguous and not cached, from PCI_RAMAlloc (HWSupport.PCI), where
+ * Linux has dma_alloc_wc (drm_gem_dma_create); page-sized and page
+ * aligned, as there.  Its bus address is the physical address with the
+ * VideoCore's uncached alias added (c.riscos, v3d_ram_alloc).
+ *
+ *   - The kernel's cache (vc4_bo_get_from_cache, vc4_free_object,
+ *     vc4_bo_cache_free_old): a freed BO is kept on a list of its size in
+ *     pages and on a time list, and given again to the kernel's own next
+ *     allocation of that size (command lists, never a task's, which must
+ *     be zeroed: vc4_create_bo_ioctl); one kept a second is freed, by the
+ *     cache worker (Linux's bo_cache.time_timer and time_work).  When
+ *     memory runs out the cache is emptied and the allocation tried again.
+ *   - Handles: each task's BOs (drm_gem_handle_create), a handle naming
+ *     one BO of the task that made it; DRM_IOCTL_GEM_CLOSE drops it, and a
+ *     task's handles go when it ends (vc4_close_file, as DRM's file
+ *     release), as does its claim on the binner memory (vc4_grab_bin_bo).
+ *   - References: the handle's, and one for each job using the BO
+ *     (drm_gem_object_get/put); the last put frees it (vc4_free_object).
+ *   - usecnt (vc4_bo_inc_usecnt, vc4_bo_dec_usecnt) as Linux's; madvise
+ *     and its purgeable pool are not ported, so every BO is WILLNEED.
+ *   - Shader BOs: copied in and validated (vc4_validate_shader) when
+ *     made, and never mapped (vc4_gem_object_mmap refuses them).  But the
+ *     PCI pool is in the shared space, mapped read-write for every task
+ *     (Kernel c.dynamicarea: the access bits give read-write or
+ *     read-only-executable, nothing privileged), so a task that knows a
+ *     shader BO's address could still write it after validation.  Linux
+ *     keeps it out of every process's reach; here that needs memory a
+ *     task cannot see, which the kernel does not yet give. */
+
+#include "vc4_drv.h"
+
+#define PAGE_SIZE 4096u
+
+/* The BOs that have handles, by handle (the idr Linux keeps per file). */
+#define MAX_HANDLES 4096u
+static struct vc4_bo *handles[MAX_HANDLES];
+static uint32_t       next_handle = 1;
+
+static struct vc4_file *files;
+
+static const char *const bo_type_names[] = {
+	"kernel",
+	"V3D",
+	"V3D shader",
+	"dumb",
+	"binner",
+	"RCL",
+	"BCL",
+	"kernel BO cache",
+};
+
+static void vc4_bo_set_label(struct drm_gem_object *gem_obj, int label)
+{
+	struct vc4_bo *bo = to_vc4_bo(gem_obj);
+	struct vc4_dev *vc4 = &vc4_device;
+
+	if (label != -1) {
+		vc4->bo_labels[label].num_allocated++;
+		vc4->bo_labels[label].size_allocated += gem_obj->size;
+	}
+	if (bo->label != -1) {
+		vc4->bo_labels[bo->label].num_allocated--;
+		vc4->bo_labels[bo->label].size_allocated -= gem_obj->size;
+	}
+	bo->label = label;
+}
+
+static uint32_t bo_page_index(size_t size)
+{
+	return (uint32_t)(size / PAGE_SIZE) - 1;
+}
+
+static void vc4_bo_destroy(struct vc4_bo *bo)
+{
+	struct drm_gem_object *obj = &bo->base.base;
+
+	vc4_bo_set_label(obj, -1);
+
+	if (bo->validated_shader) {
+		kfree(bo->validated_shader->uniform_addr_offsets);
+		kfree(bo->validated_shader->texture_samples);
+		kfree(bo->validated_shader);
+		bo->validated_shader = NULL;
+	}
+
+	if (bo->base.vaddr) {
+		if (bo->kernel_only)
+			v3d_kram_free(bo->base.vaddr);
+		else
+			v3d_ram_free(bo->base.vaddr);
+	}
+	kfree(bo);
+}
+
+static void vc4_bo_remove_from_cache(struct vc4_bo *bo)
+{
+	list_del(&bo->unref_head);
+	list_del(&bo->size_head);
+}
+
+static struct list_head *vc4_get_cache_list_for_size(size_t size)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	uint32_t page_index = bo_page_index(size);
+
+	if (vc4->bo_cache.size_list_size <= page_index) {
+		uint32_t new_size = max(vc4->bo_cache.size_list_size * 2,
+					page_index + 1);
+		struct list_head *new_list;
+		uint32_t i;
+
+		new_list = kmalloc_array(new_size, sizeof(struct list_head),
+					 GFP_KERNEL);
+		if (!new_list)
+			return NULL;
+
+		/* Rebase the old cached BO lists to their new list
+		 * head locations.
+		 */
+		for (i = 0; i < vc4->bo_cache.size_list_size; i++) {
+			struct list_head *old_list =
+				&vc4->bo_cache.size_list[i];
+
+			if (list_empty(old_list))
+				INIT_LIST_HEAD(&new_list[i]);
+			else
+				list_replace(old_list, &new_list[i]);
+		}
+		/* And initialize the brand new BO list heads. */
+		for (i = vc4->bo_cache.size_list_size; i < new_size; i++)
+			INIT_LIST_HEAD(&new_list[i]);
+
+		kfree(vc4->bo_cache.size_list);
+		vc4->bo_cache.size_list = new_list;
+		vc4->bo_cache.size_list_size = new_size;
+	}
+
+	return &vc4->bo_cache.size_list[page_index];
+}
+
+static void vc4_bo_cache_purge(void)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+
+	mutex_lock(&vc4->bo_lock);
+	while (!list_empty(&vc4->bo_cache.time_list)) {
+		struct vc4_bo *bo = list_last_entry(&vc4->bo_cache.time_list,
+						    struct vc4_bo, unref_head);
+		vc4_bo_remove_from_cache(bo);
+		vc4_bo_destroy(bo);
+	}
+	mutex_unlock(&vc4->bo_lock);
+}
+
+static struct vc4_bo *vc4_bo_get_from_cache(uint32_t size, enum vc4_kernel_bo_type type)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	uint32_t page_index = bo_page_index(size);
+	struct vc4_bo *bo = NULL;
+
+	mutex_lock(&vc4->bo_lock);
+	if (page_index >= vc4->bo_cache.size_list_size)
+		goto out;
+
+	if (list_empty(&vc4->bo_cache.size_list[page_index]))
+		goto out;
+
+	bo = list_first_entry(&vc4->bo_cache.size_list[page_index],
+			      struct vc4_bo, size_head);
+	vc4_bo_remove_from_cache(bo);
+	bo->refcount = 1;
+	INIT_LIST_HEAD(&bo->unref_head);
+
+out:
+	if (bo)
+		vc4_bo_set_label(&bo->base.base, type);
+	mutex_unlock(&vc4->bo_lock);
+	return bo;
+}
+
+/* drm_gem_dma_create: the object and its memory, kernel-only (c.riscos)
+ * for all but a task's own BOs.  A kernel-only run is cleaned and
+ * invalidated from the ARM's caches before the V3D may write it. */
+static struct vc4_bo *drm_gem_dma_create(struct drm_device *dev, size_t size,
+					 bool kernel_only)
+{
+	struct vc4_bo *bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+
+	if (!bo)
+		return NULL;
+	bo->kernel_only = kernel_only;
+	bo->base.vaddr = kernel_only ? v3d_kram_alloc(size, &bo->base.dma_addr)
+				     : v3d_ram_alloc(size, &bo->base.dma_addr);
+	if (bo->base.vaddr && kernel_only)
+		v3d_dcache_clean_inv(bo->base.vaddr, size);
+	if (!bo->base.vaddr) {
+		kfree(bo);
+		return NULL;
+	}
+	bo->base.base.dev = dev;
+	bo->base.base.size = size;
+	bo->refcount = 1;
+	bo->label = -1;
+	INIT_LIST_HEAD(&bo->unref_head);
+	INIT_LIST_HEAD(&bo->size_head);
+	return bo;
+}
+
+struct vc4_bo *vc4_bo_create(struct drm_device *dev, size_t unaligned_size,
+			     bool allow_unzeroed, enum vc4_kernel_bo_type type)
+{
+	size_t size = roundup(unaligned_size, PAGE_SIZE);
+	/* A task's own BOs, which it maps, are in PCI_RAMAlloc's pool; the
+	 * rest, which the V3D reads as checked or the driver alone writes,
+	 * are kernel-only, and only they are cached for reuse. */
+	bool kernel_only = type != VC4_BO_TYPE_V3D && type != VC4_BO_TYPE_DUMB;
+	struct vc4_bo *bo;
+
+	if (size == 0)
+		return ERR_PTR(-EINVAL);
+
+	/* First, try to get a vc4_bo from the kernel BO cache. */
+	bo = kernel_only ? vc4_bo_get_from_cache((uint32_t)size, type) : NULL;
+	if (bo) {
+		if (!allow_unzeroed)
+			memset(bo->base.vaddr, 0, bo->base.base.size);
+		v3d_dcache_clean_inv(bo->base.vaddr, bo->base.base.size);
+		return bo;
+	}
+
+	bo = drm_gem_dma_create(dev, size, kernel_only);
+	if (!bo) {
+		/*
+		 * If we've run out of DMA memory, kill the cache of
+		 * DMA allocations we've got laying around and try again.
+		 */
+		vc4_bo_cache_purge();
+		bo = drm_gem_dma_create(dev, size, kernel_only);
+	}
+
+	if (!bo) {
+		v3d_log("Failed to allocate %u bytes of contiguous memory (PCI_RAMAlloc)",
+			(unsigned)size);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	/* Memory from the pool is not cleared: a BO a task will see is. */
+	if (!allow_unzeroed) {
+		memset(bo->base.vaddr, 0, size);
+		if (kernel_only)
+			v3d_dcache_clean(bo->base.vaddr, size);
+	}
+
+	/* By default, BOs do not support the MADV ioctl. This will be enabled
+	 * only on BOs that are exposed to userspace (V3D, V3D_SHADER and DUMB
+	 * BOs).
+	 */
+	bo->madv = __VC4_MADV_NOTSUPP;
+
+	mutex_lock(&vc4_device.bo_lock);
+	vc4_bo_set_label(&bo->base.base, type);
+	mutex_unlock(&vc4_device.bo_lock);
+
+	return bo;
+}
+
+/* Called with bo_lock held: frees what has been cached a second or more;
+ * true if something younger is left, for the worker to come back for. */
+static bool vc4_bo_cache_free_old(void)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	uint64_t now = v3d_now_ns();
+
+	while (!list_empty(&vc4->bo_cache.time_list)) {
+		struct vc4_bo *bo = list_last_entry(&vc4->bo_cache.time_list,
+						    struct vc4_bo, unref_head);
+		if (now - bo->free_time < 1000000000ull)
+			return true;
+
+		vc4_bo_remove_from_cache(bo);
+		vc4_bo_destroy(bo);
+	}
+	return false;
+}
+
+/* Called on the last userspace/kernel unreference of the BO.  Returns
+ * it to the BO cache if possible, otherwise frees it.
+ */
+static void vc4_free_object(struct vc4_bo *bo)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	struct list_head *cache_list;
+	bool cached = false;
+
+	mutex_lock(&vc4->bo_lock);
+
+	/* A task's own BO is not cached: its memory is in the pool tasks
+	 * map, and the cache serves the driver's kernel-only BOs. */
+	cache_list = bo->kernel_only ? vc4_get_cache_list_for_size(bo->base.base.size) : NULL;
+	if (!cache_list) {
+		vc4_bo_destroy(bo);
+		goto out;
+	}
+
+	if (bo->validated_shader) {
+		kfree(bo->validated_shader->uniform_addr_offsets);
+		kfree(bo->validated_shader->texture_samples);
+		kfree(bo->validated_shader);
+		bo->validated_shader = NULL;
+	}
+
+	/* Reset madv and usecnt before adding the BO to the cache. */
+	bo->madv = __VC4_MADV_NOTSUPP;
+	bo->usecnt = 0;
+	bo->handle = 0;
+	bo->owner = 0;
+
+	bo->free_time = v3d_now_ns();
+	list_add(&bo->size_head, cache_list);
+	list_add(&bo->unref_head, &vc4->bo_cache.time_list);
+
+	vc4_bo_set_label(&bo->base.base, VC4_BO_TYPE_KERNEL_CACHE);
+
+	cached = vc4_bo_cache_free_old();
+
+out:
+	mutex_unlock(&vc4->bo_lock);
+	if (cached)
+		v3d_worker_wake(vc4->bo_cache_time_work);
+}
+
+/* The cache worker: Linux's bo_cache.time_timer, a second, and time_work. */
+static volatile uint32_t cache_sleep;
+
+void vc4_bo_cache_time_work(void)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	bool more;
+
+	do {
+		uint64_t until = v3d_now_ns() + 1000000000ull, now;
+
+		while ((now = v3d_now_ns()) < until)
+			v3d_futex_wait(&cache_sleep, 0u, (int64_t)(until - now));
+		mutex_lock(&vc4->bo_lock);
+		more = vc4_bo_cache_free_old();
+		mutex_unlock(&vc4->bo_lock);
+	} while (more);
+}
+
+void drm_gem_object_get(struct drm_gem_object *obj)
+{
+	__atomic_add_fetch(&to_vc4_bo(obj)->refcount, 1u, __ATOMIC_ACQ_REL);
+}
+
+void drm_gem_object_put(struct drm_gem_object *obj)
+{
+	struct vc4_bo *bo;
+
+	if (!obj)
+		return;
+	bo = to_vc4_bo(obj);
+	if (__atomic_sub_fetch(&bo->refcount, 1u, __ATOMIC_ACQ_REL) == 0)
+		vc4_free_object(bo);
+}
+
+/* drm_gem_object_lookup: the task's own BO by handle, with a reference. */
+struct drm_gem_object *drm_gem_object_lookup(uint32_t task, uint32_t handle)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	struct vc4_bo *bo = NULL;
+
+	mutex_lock(&vc4->bo_lock);
+	if (handle != 0 && handle < MAX_HANDLES && handles[handle] != NULL &&
+	    handles[handle]->owner == task) {
+		bo = handles[handle];
+		drm_gem_object_get(&bo->base.base);
+	}
+	mutex_unlock(&vc4->bo_lock);
+	return bo ? &bo->base.base : NULL;
+}
+
+/* drm_gem_handle_create: the handle holds a reference of its own. */
+static int drm_gem_handle_create(struct vc4_file *file_priv, struct drm_gem_object *obj,
+				 uint32_t *handlep)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	struct vc4_bo *bo = to_vc4_bo(obj);
+	uint32_t h;
+
+	mutex_lock(&vc4->bo_lock);
+	for (h = 0; h < MAX_HANDLES - 1; h++) {
+		uint32_t i = next_handle;
+
+		next_handle = next_handle + 1 < MAX_HANDLES ? next_handle + 1 : 1;
+		if (handles[i] == NULL) {
+			handles[i] = bo;
+			bo->handle = i;
+			bo->owner = file_priv->task;
+			drm_gem_object_get(obj);
+			mutex_unlock(&vc4->bo_lock);
+			*handlep = i;
+			return 0;
+		}
+	}
+	mutex_unlock(&vc4->bo_lock);
+	return -ENOSPC;
+}
+
+int vc4_gem_close_ioctl(struct drm_device *dev, uint32_t handle, struct vc4_file *file_priv)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	struct vc4_bo *bo = NULL;
+
+	(void)dev;
+	mutex_lock(&vc4->bo_lock);
+	if (handle != 0 && handle < MAX_HANDLES && handles[handle] != NULL &&
+	    handles[handle]->owner == file_priv->task) {
+		bo = handles[handle];
+		handles[handle] = NULL;
+	}
+	mutex_unlock(&vc4->bo_lock);
+	if (!bo)
+		return -EINVAL;
+	drm_gem_object_put(&bo->base.base);
+	return 0;
+}
+
+int vc4_bo_inc_usecnt(struct vc4_bo *bo)
+{
+	switch (bo->madv) {
+	case VC4_MADV_WILLNEED:
+	case __VC4_MADV_NOTSUPP:
+		__atomic_add_fetch(&bo->usecnt, 1u, __ATOMIC_ACQ_REL);
+		return 0;
+	case VC4_MADV_DONTNEED:
+		/* We shouldn't use a BO marked as purgeable if at least
+		 * someone else retained its content by incrementing usecnt.
+		 * Luckily the BO hasn't been purged yet, but something wrong
+		 * is happening here. Just throw an error instead of
+		 * authorizing this use case.
+		 */
+	case __VC4_MADV_PURGED:
+		/* We can't use a purged BO. */
+	default:
+		/* Invalid madv value. */
+		return -EINVAL;
+	}
+}
+
+void vc4_bo_dec_usecnt(struct vc4_bo *bo)
+{
+	__atomic_sub_fetch(&bo->usecnt, 1u, __ATOMIC_ACQ_REL);
+}
+
+static int vc4_grab_bin_bo(struct vc4_dev *vc4, struct vc4_file *vc4file)
+{
+	if (!vc4->v3d)
+		return -ENODEV;
+
+	if (vc4file->bin_bo_used)
+		return 0;
+
+	return vc4_v3d_bin_bo_get(vc4, &vc4file->bin_bo_used);
+}
+
+int vc4_create_bo_ioctl(struct drm_device *dev, void *data, struct vc4_file *file_priv)
+{
+	struct drm_vc4_create_bo *args = data;
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+	struct vc4_bo *bo = NULL;
+	int ret;
+
+	ret = vc4_grab_bin_bo(vc4, file_priv);
+	if (ret)
+		return ret;
+
+	/*
+	 * We can't allocate from the BO cache, because the BOs don't
+	 * get zeroed, and that might leak data between users.
+	 */
+	bo = vc4_bo_create(dev, args->size, false, VC4_BO_TYPE_V3D);
+	if (IS_ERR(bo))
+		return PTR_ERR(bo);
+
+	bo->madv = VC4_MADV_WILLNEED;
+
+	ret = drm_gem_handle_create(file_priv, &bo->base.base, &args->handle);
+	drm_gem_object_put(&bo->base.base);
+
+	return ret;
+}
+
+/* Not an offset for mmap (there is no device node to map): the BO is in
+ * the shared space already, so its address there, and its bus address,
+ * are what a task needs.  offset holds the address; the bus address is
+ * given back by the SWI (c.module). */
+int vc4_mmap_bo_ioctl(struct drm_device *dev, void *data, struct vc4_file *file_priv)
+{
+	struct drm_vc4_mmap_bo *args = data;
+	struct drm_gem_object *gem_obj;
+	struct vc4_bo *bo;
+
+	(void)dev;
+	gem_obj = drm_gem_object_lookup(file_priv->task, args->handle);
+	if (!gem_obj) {
+		DRM_DEBUG("Failed to look up GEM BO %d\n", args->handle);
+		return -EINVAL;
+	}
+	bo = to_vc4_bo(gem_obj);
+
+	/* vc4_gem_object_mmap: */
+	if (bo->validated_shader) {
+		DRM_DEBUG("mmapping of shader BOs not allowed.\n");
+		drm_gem_object_put(gem_obj);
+		return -EINVAL;
+	}
+
+	args->offset = (uint64_t)(uintptr_t)bo->base.vaddr;
+	args->flags = bo->base.dma_addr;   /* RiscOS-64: the bus address, back */
+
+	drm_gem_object_put(gem_obj);
+	return 0;
+}
+
+int
+vc4_create_shader_bo_ioctl(struct drm_device *dev, void *data,
+			   struct vc4_file *file_priv)
+{
+	struct drm_vc4_create_shader_bo *args = data;
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+	struct vc4_bo *bo = NULL;
+	int ret;
+
+	if (args->size == 0)
+		return -EINVAL;
+
+	if (args->size % sizeof(u64) != 0)
+		return -EINVAL;
+
+	if (args->flags != 0) {
+		DRM_INFO("Unknown flags set: 0x%08x\n", args->flags);
+		return -EINVAL;
+	}
+
+	if (args->pad != 0) {
+		DRM_INFO("Pad set: 0x%08x\n", args->pad);
+		return -EINVAL;
+	}
+
+	if (args->data == 0)
+		return -EFAULT;
+
+	ret = vc4_grab_bin_bo(vc4, file_priv);
+	if (ret)
+		return ret;
+
+	bo = vc4_bo_create(dev, args->size, true, VC4_BO_TYPE_V3D_SHADER);
+	if (IS_ERR(bo))
+		return PTR_ERR(bo);
+
+	bo->madv = VC4_MADV_WILLNEED;
+
+	memcpy(bo->base.vaddr, (const void *)(uintptr_t)args->data, args->size);
+	/* Clear the rest of the memory from allocating from the BO
+	 * cache.
+	 */
+	memset(bo->base.vaddr + args->size, 0,
+	       bo->base.base.size - args->size);
+
+	bo->validated_shader = vc4_validate_shader(&bo->base);
+	if (!bo->validated_shader) {
+		ret = -EINVAL;
+		goto fail;
+	}
+
+	/* What was validated, the copy in kernel-only memory, is what the
+	 * V3D will run: written back from the ARM's caches for it. */
+	v3d_dcache_clean(bo->base.vaddr, bo->base.base.size);
+
+	/* We have to create the handle after validation, to avoid
+	 * races for users to do doing things like mmap the shader BO.
+	 */
+	ret = drm_gem_handle_create(file_priv, &bo->base.base, &args->handle);
+
+fail:
+	drm_gem_object_put(&bo->base.base);
+
+	return ret;
+}
+
+/* The DRM file of a task: made on its first call, gone when it ends. */
+struct vc4_file *vc4_file_for(uint32_t task, bool make);
+struct vc4_file *vc4_file_for(uint32_t task, bool make)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	struct vc4_file *f;
+
+	mutex_lock(&vc4->bo_lock);
+	for (f = files; f != NULL; f = f->next)
+		if (f->task == task)
+			break;
+	if (f == NULL && make) {
+		f = kzalloc(sizeof(*f), GFP_KERNEL);
+		if (f != NULL) {
+			f->task = task;
+			f->next = files;
+			files = f;
+		}
+	}
+	mutex_unlock(&vc4->bo_lock);
+	return f;
+}
+
+/* vc4_close (vc4_drv.c) and DRM's handle release: every handle the task
+ * holds is dropped, and its claim on the binner memory. */
+void vc4_close_file(struct drm_device *dev, struct vc4_file *file)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+	struct vc4_file **p;
+
+	for (uint32_t h = 1; h < MAX_HANDLES; h++) {
+		struct vc4_bo *bo = NULL;
+
+		mutex_lock(&vc4->bo_lock);
+		if (handles[h] != NULL && handles[h]->owner == file->task) {
+			bo = handles[h];
+			handles[h] = NULL;
+		}
+		mutex_unlock(&vc4->bo_lock);
+		if (bo)
+			drm_gem_object_put(&bo->base.base);
+	}
+
+	if (file->bin_bo_used)
+		vc4_v3d_bin_bo_put(vc4);
+
+	mutex_lock(&vc4->bo_lock);
+	for (p = &files; *p != NULL; p = &(*p)->next)
+		if (*p == file) {
+			*p = file->next;
+			break;
+		}
+	mutex_unlock(&vc4->bo_lock);
+	kfree(file);
+}
+
+int vc4_bo_cache_init(struct drm_device *dev)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+
+	mutex_init(&vc4->bo_lock);
+	INIT_LIST_HEAD(&vc4->bo_cache.time_list);
+	return 0;
+}
+
+/* vc4_bo_stats_print, one line a type that has any. */
+void vc4_bo_stats(char *line, size_t size)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	size_t at = 0;
+
+	line[0] = 0;
+	mutex_lock(&vc4->bo_lock);
+	for (int i = 0; i < VC4_BO_TYPE_COUNT && at + 1 < size; i++) {
+		if (vc4->bo_labels[i].num_allocated == 0)
+			continue;
+		at += (size_t)snprintf(line + at, size - at, "%s%s %d (%uK)", at ? ", " : "",
+				       bo_type_names[i], (int)vc4->bo_labels[i].num_allocated,
+				       (unsigned)(vc4->bo_labels[i].size_allocated / 1024u));
+	}
+	mutex_unlock(&vc4->bo_lock);
+	if (at == 0)
+		snprintf(line, size, "none");
+}
+
+/* Every task's file closed: the module going. */
+void vc4_close_all_files(struct drm_device *dev);
+void vc4_close_all_files(struct drm_device *dev)
+{
+	while (files != NULL)
+		vc4_close_file(dev, files);
+}

@@ -18,55 +18,173 @@
  *
  * With the MMU and caches off, as at boot, memory is coherent with the
  * VideoCore, so the buffer needs no cache maintenance; the barriers order
- * it against the mailbox registers.  Only then: the VideoCore is given the
- * buffer's physical address, which is not where the HAL sees it once the
- * MMU is on, so after HAL_Init this refuses, until the HAL can ask the
- * kernel for physical addresses and clean the caches (a later milestone).
+ * it against the mailbox registers.  The VideoCore is given the buffer's
+ * physical address, which is where the HAL sees it then.
+ *
+ * Once the MMU is on, neither holds: the HAL sees the buffer at a virtual
+ * address the VideoCore knows nothing about, and the buffer is cached, so
+ * what the ARM wrote may still be in a cache when the VideoCore reads the
+ * memory.  Both are dealt with once, in mailbox_start: the kernel is
+ * asked to map the buffer's own physical page as device memory, which is
+ * uncached, and the message is written through that mapping instead.  The
+ * physical address is known because the HAL knows how far it was moved
+ * when it was relocated (c.init).
+ *
+ * That is what lets the screen mode be changed while the machine is
+ * running: a mode change is a message to the VideoCore like any other
+ * (h.video).
  */
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "barrier.h"
 #include "bcm2837.h"
 #include "init.h"
 #include "log.h"
+#include "crumb.h"
 #include "mailbox.h"
 
-#define WORDS 64
+/* A page: the message is never more than one, and the largest is the
+ * palette's, 256 entries and their tag (c.video, video_write_palette). */
+#define WORDS 1024
 
-static volatile uint32_t buffer[WORDS] __attribute__((aligned(16)));
+/* The message.  Aligned to a page so that the uncached alias of it is a
+ * page of its own: mapping it in brings nothing else along, and nothing
+ * else is made uncached by accident. */
+static volatile uint32_t buffer[WORDS] __attribute__((aligned(4096)));
+
+/* A page the VideoCore may read as well, for the pointer's pixels: it has
+ * to be somewhere with a physical address and no cache over it, and this
+ * is the one place the HAL already has both (video_pointer_shape). */
+static volatile uint32_t spare[1024] __attribute__((aligned(4096)));
+static volatile uint32_t *spare_at = spare;
+static uint32_t           spare_bus;
+
+/* Where the message is written, and the address the VideoCore is given
+ * for it.  Before the MMU is on these are the buffer itself and its own
+ * address; afterwards they are the uncached alias and the same physical
+ * address, which is what makes both work the same way. */
+static volatile uint32_t *message = buffer;
+static uint32_t           message_bus;
+
+/* Called by HAL_Init, with the kernel's MapInIO and how far the HAL was
+ * moved when it was relocated: physical is virtual less that.  Without
+ * this the mailbox stops working when the MMU comes on. */
+void mailbox_start(void *(*map_in_io)(unsigned flags, uint64_t address,
+                                      uint64_t size), uint64_t delta)
+{
+  uint64_t physical = (uint64_t)(uintptr_t)buffer - delta;
+  void    *alias;
+
+  if (map_in_io == NULL)
+    return;
+  alias = map_in_io(0, physical, 4096);
+  if (alias == NULL) {
+    hlog("mailbox: the buffer could not be mapped uncached; the mailbox is now "
+         "closed");
+    return;
+  }
+  message = (volatile uint32_t *)alias;
+  message_bus = ((uint32_t)physical & ~BUS_UNCACHED) | BUS_UNCACHED;
+  {
+    uint64_t spare_physical = (uint64_t)(uintptr_t)spare - delta;
+    void    *spare_alias = map_in_io(0, spare_physical, 4096);
+
+    if (spare_alias != NULL) {
+      spare_at = (volatile uint32_t *)spare_alias;
+      spare_bus = ((uint32_t)spare_physical & ~BUS_UNCACHED) | BUS_UNCACHED;
+    }
+  }
+  hlog("mailbox: the message buffer is at &%08X, reached uncached at &%lX",
+       (unsigned)physical, (unsigned long)(uintptr_t)alias);
+}
 
 /* Send whatever is in the buffer, and wait for the VideoCore to give it
  * back.  The reply carries the buffer's own address, so a reply meant for
  * another channel or another buffer is ignored rather than mistaken for
  * this one's. */
-static void send(void)
+static uint64_t counter(void)
 {
-  uint32_t bus = ((uint32_t)(uintptr_t)buffer & ~BUS_UNCACHED) | BUS_UNCACHED;
+  uint64_t t;
 
+  __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t));
+  return t;
+}
+
+/* False if the VideoCore did not take the message or answer it within a
+ * second: Linux's rpi_firmware_transaction waits HZ for the reply
+ * (wait_for_completion_timeout) and says "Firmware transaction timeout";
+ * waiting for ever here stopped a boot on 07/11 with nothing logged. */
+static bool send(void)
+{
+  uint32_t bus = message_bus != 0
+               ? message_bus
+               : (((uint32_t)(uintptr_t)buffer & ~BUS_UNCACHED) | BUS_UNCACHED);
+  uint64_t f, end;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  end = counter() + f;
   barrier_dsb();
   while (mmio_read(MAILBOX_BASE + MAILBOX_STATUS) & MAILBOX_FULL)
-    ;
+    if (counter() >= end)
+      return false;
   mmio_write(MAILBOX_BASE + MAILBOX_WRITE, bus | MAILBOX_PROPERTY);
 
   for (;;) {
     uint32_t reply;
     while (mmio_read(MAILBOX_BASE + MAILBOX_STATUS) & MAILBOX_EMPTY)
-      ;
+      if (counter() >= end)
+        return false;
     reply = mmio_read(MAILBOX_BASE + MAILBOX_READ);
     if ((reply & 0xF) == MAILBOX_PROPERTY && (reply & ~0xFu) == bus)
       break;
   }
   barrier_dsb();
+  return true;
 }
+
+static bool     properties(const mailbox_tag_t *tags, unsigned count);
+
+/* One message at a time.  There is one buffer and one channel, and the
+ * HAL is called on any CPU: the display driver's pointer calls come from
+ * whichever thread moves the pointer or changes its shape, at the same
+ * moment as each other and as anything else that asks the VideoCore
+ * something.  Two messages written into the buffer at once are one
+ * garbled message, and a reply taken by the wrong CPU is lost.  32-bit
+ * RISC OS had one CPU and its callers' interrupts off.  Held with
+ * interrupts masked, so that nothing on this CPU can come back in. */
+static volatile uint32_t lock_word;
 
 bool mailbox_properties(const mailbox_tag_t *tags, unsigned count)
 {
+  uint64_t daif;
+  bool     ok;
+
+  /* Before HAL_Init the MMU is off and there is no exclusive monitor: an
+   * atomic is a data abort (DFSC &35; c.hvs, lock).  Only CPU 0 runs
+   * then, so there is nothing to lock against. */
+  if (!hal_initialised)
+    return properties(tags, count);
+  __asm__ volatile("mrs %0, daif" : "=r"(daif));
+  __asm__ volatile("msr daifset, #3" : : : "memory");
+  while (__atomic_exchange_n(&lock_word, 1u, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&lock_word, __ATOMIC_RELAXED) != 0)
+      ;
+  ok = properties(tags, count);
+  __atomic_store_n(&lock_word, 0u, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  return ok;
+}
+
+static bool properties(const mailbox_tag_t *tags, unsigned count)
+{
   unsigned at = 5, i, t;
 
-  if (hal_initialised) {
-    hlog("mailbox: refused: the mailbox cannot be used with the MMU on yet");
+  if (hal_initialised && message_bus == 0) {
+    hlog("mailbox: refused: the MMU is on and the buffer has no uncached "
+         "mapping");
     return false;
   }
 
@@ -79,33 +197,65 @@ bool mailbox_properties(const mailbox_tag_t *tags, unsigned count)
                     ? tags[t].request_words : tags[t].response_words;
     if (at + 3 + values + 1 > WORDS)
       return false;
-    buffer[at++] = tags[t].tag;
-    buffer[at++] = values * 4;
-    buffer[at++] = 0;
+    message[at++] = tags[t].tag;
+    message[at++] = values * 4;
+    message[at++] = 0;
     for (i = 0; i < values; i++)
-      buffer[at++] = i < tags[t].request_words ? tags[t].words[i] : 0;
+      message[at++] = i < tags[t].request_words ? tags[t].words[i] : 0;
   }
-  buffer[at++] = 0;                   /* the end tag */
-  buffer[0] = at * 4;
-  buffer[1] = 0;                      /* a request */
+  message[at++] = 0;                   /* the end tag */
+  message[0] = at * 4;
+  message[1] = 0;                      /* a request */
 
-  send();
-
-  if (buffer[1] != 0x80000000u)
+  crumb(CRUMB_MBOX, count != 0 ? tags[0].tag : 0u);
+  if (!send()) {
+    hlog("mailbox: firmware transaction timeout (tag &%X): no reply within a second",
+         count != 0 ? (unsigned)tags[0].tag : 0u);
     return false;
+  }
+
+  crumb(CRUMB_MBOX_REPLY, message[1] >> 16);
+  if (message[1] != 0x80000000u) {
+    if (hal_initialised)
+      hlog("mailbox: tag &%X: the firmware answered &%08X (code word &%08X, value &%08X &%08X)",
+           count != 0 ? (unsigned)tags[0].tag : 0u, (unsigned)message[1], (unsigned)message[4],
+           (unsigned)message[5], (unsigned)message[6]);
+    return false;
+  }
   /* Each tag answered has bit 31 of its request code set, and the rest of
    * that word is how many bytes it wrote. */
   at = 2;
   for (t = 0; t < count; t++) {
     unsigned values = tags[t].request_words > tags[t].response_words
                     ? tags[t].request_words : tags[t].response_words;
-    if ((buffer[at + 2] & 0x80000000u) == 0)
+    if ((message[at + 2] & 0x80000000u) == 0) {
+      if (hal_initialised)
+        hlog("mailbox: tag &%X not answered (code word &%08X)", (unsigned)tags[t].tag,
+             (unsigned)message[at + 2]);
       return false;
+    }
     for (i = 0; i < tags[t].response_words; i++)
-      tags[t].words[i] = buffer[at + 3 + i];
+      tags[t].words[i] = message[at + 3 + i];
     at += 3 + values;
   }
   return true;
+}
+
+/* The spare page, for a caller that has to give the VideoCore an address
+ * rather than a value: what it writes there, and what the VideoCore
+ * calls it. */
+volatile uint32_t *mailbox_spare(unsigned *words)
+{
+  if (words != NULL)
+    *words = 1024u;
+  return spare_at;
+}
+
+uint32_t mailbox_spare_bus(void)
+{
+  return spare_bus != 0 ? spare_bus
+                        : (((uint32_t)(uintptr_t)spare & ~BUS_UNCACHED) |
+                           BUS_UNCACHED);
 }
 
 bool mailbox_property(uint32_t tag, uint32_t *words, unsigned request_words,

@@ -1,0 +1,748 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* pages.c: the compositor's two pages.  RiscOS-64's own use of the
+ * original's interface: 32-bit RISC OS's Wimp draws straight onto the
+ * screen being shown and never uses the screen banks; this one composes
+ * each frame on the bank that is not shown and then shows it, so that a
+ * frame appears whole (Doc.Interface.Desktop).
+ *
+ * The banks are the VDU's and are the original's (Video.Render.VDU
+ * c.banks): OS_Byte 112 picks the bank the VDU draws into and OS_Byte
+ * 113 the one the display shows (Kernel s.vdu.vdu23:1236-1336), with
+ * ScreenStart, DisplayStart and TotalScreenSize to say where they are.
+ * Nothing here knows how a display is moved from one to the other.
+ *
+ * The scheme.  Between composites the VDU draws into the bank being
+ * shown, so the console, a command window and anything else that writes
+ * to the screen land where they can be seen, and the two banks hold the
+ * same picture.  A composite that is about to write to the screen
+ * (wimp_pages_begin) points the VDU at the other bank, the back page;
+ * everything the composite writes, the block copies of windows that have
+ * moved, the buffers, the backdrop, the menu and the drag box, goes
+ * there and its rectangles are kept (wimp_pages_wrote).  At the end
+ * (wimp_pages_show) what was written is copied from the back page onto
+ * the page shown, which never changes: a program writing straight into
+ * screen memory writes the page shown, as on 32-bit RISC OS, and a flip
+ * would take that off the screen (06/11/2026).  Only the rectangles
+ * written are copied, which is the damage.
+ *
+ * The copy is made with the cursors off (OS_RemoveCursors), because the
+ * software pointer is drawn on the shown page and must not be copied
+ * into the other; the bracket also keeps the VDU's lock, so no other
+ * thread draws into either page meanwhile.  It writes the framestore
+ * directly, after reading the VDU variables, between the two calls, which
+ * is the Font Manager's way of reaching the screen (ledger ruling, Task
+ * 2.2), and cleans each row out of the cache as the VDU does (Video.
+ * Render.VDU c.vdu, dirty).
+ *
+ * With one bank (a display driver whose framestore holds one screen)
+ * none of this does anything and the compositor draws on the screen
+ * being shown, as before.
+ *
+ * Everything here is called with the Wimp's lock held and the screen
+ * held (c.redraw, wimp_screen_try). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+#include "wimp.h"
+#include "planes.h"
+
+/* The VDU variables read (Kernel hdr.VduExt): ScreenStart, an address and
+ * so two words (Doc.Interface.ABI), then TotalScreenSize, ScreenSize,
+ * LineLength, Log2BPP, XWindLimit, YWindLimit, XEigFactor, YEigFactor. */
+#define VAR_SCREENSTART      148u
+#define VAR_TOTALSCREENSIZE  150u
+
+static struct {
+  bool          known;                    /* read since the last mode change */
+  unsigned      banks;                    /* how many screens the framestore holds */
+  uint8_t      *first;                    /* bank 1 */
+  uint32_t      size;                     /* ScreenSize, one bank */
+  uint32_t      pitch;                    /* LineLength */
+  unsigned      bytes;                    /* in a pixel */
+  int32_t       width, height;            /* in pixels */
+  unsigned      xeig, yeig;
+  unsigned      shown;                    /* the bank on the display, from 1 */
+  bool          vsync;                    /* the driver raises VSync (DisplayFeatures) */
+  bool          composing;                /* the VDU is drawing into the other */
+  wimp_region_t written;                  /* what the composite has put there */
+} pages = { .written = REGION_NONE };
+
+/* *TaskInfo's counters. */
+static unsigned long flips;
+static uint64_t      copied, copy_us, flip_us;
+
+/* The tearing check (Doc.Plans.Compositor, phase 2: "no tearing").  A
+ * measurement and nothing else: the line the display is scanning out
+ * is read before and after each rectangle is copied onto the page shown
+ * (the HVS's SCALER_DISPSTATX for channel 1, HDMI: LINE in bits 0 to 11
+ * and FRCNT in 17:12, Linux vc4_regs.h; h.bcm2837 HVS_DISPSTAT), and a
+ * copy during which the scan passed through the rows it was writing is
+ * one the monitor may have shown half done.  The registers are mapped
+ * with OS_Memory 13 as c.planes maps what it needs; on a machine without
+ * them, nothing is counted. */
+#define HVS_PHYS        0x3F400000u
+#define HVS_DISPSTAT1   0x58u
+static volatile uint32_t *hvs_regs;
+static bool               hvs_tried;
+static unsigned long      tear_copies, tear_frames, tear_checked;
+static unsigned long      tear_coarse, tear_coarse_frames;
+static uint32_t           beam_lines;         /* the largest LINE seen, plus one */
+
+static bool beam(uint32_t *line, uint32_t *frame)
+{
+  long at = 0;
+
+  if (!hvs_tried) {
+    hvs_tried = true;
+    if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)HVS_PHYS, 0x100L, &at) == NULL)
+      hvs_regs = (volatile uint32_t *)(uintptr_t)at;
+  }
+  if (hvs_regs == NULL)
+    return false;
+  {
+    uint32_t v = hvs_regs[HVS_DISPSTAT1 / 4u];
+
+    if ((v >> 30) != 2u)                  /* not running */
+      return false;
+    *line = v & 0xFFFu;
+    *frame = (v >> 12) & 0x3Fu;
+    if (*line + 1u > beam_lines)
+      beam_lines = *line + 1u;
+  }
+  return true;
+}
+
+/* The generic timer in nanoseconds, as c.redraw's clock_ns. */
+static uint64_t clock_ns(void)
+{
+  uint64_t f, c;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(c) : : "memory");
+  if (f == 0)
+    return 0;
+  return c / f * 1000000000u + c % f * 1000000000u / f;
+}
+
+/* OS_Byte 250 or 251: the bank chosen, 0 for the default, which is 1. */
+static unsigned bank_variable(unsigned which)
+{
+  long value = 0;
+
+  (void)_swix(OS_Byte, _INR(0, 2) | _OUT(1), (long)which, 0L, 255L, &value);
+  return (value & 0xFF) != 0 ? (unsigned)(value & 0xFF) : 1u;
+}
+
+static void driver_bank(unsigned bank)
+{
+  (void)_swix(OS_Byte, _INR(0, 1), 112L, (long)bank);
+}
+
+/* What the banks are, read once a mode.  Between composites the VDU's
+ * bank is the shown one, so ScreenStart is that bank's start. */
+static void read_banks(void)
+{
+  uint32_t ask[] = { VAR_SCREENSTART, VAR_TOTALSCREENSIZE, 7u, 6u, 9u, 11u, 12u,
+                     4u, 5u, 0xFFFFFFFFu };
+  uint32_t got[10] = { 0 };
+  unsigned driver;
+
+  if (pages.known)
+    return;
+  pages.known = true;
+  pages.banks = 1;
+  if (_swix(OS_ReadVduVariables, _INR(0, 1), ask, got) != NULL)
+    return;
+  driver = bank_variable(0xFAu);
+  pages.shown = bank_variable(0xFBu);
+  pages.size = got[3];
+  pages.pitch = got[4];
+  pages.bytes = got[5] >= 3u ? 1u << (got[5] - 3u) : 0u;
+  pages.width = (int32_t)got[6] + 1;
+  pages.height = (int32_t)got[7] + 1;
+  pages.xeig = got[8];
+  pages.yeig = got[9];
+  if (pages.size == 0 || pages.bytes == 0 || pages.pitch == 0)
+    return;
+  pages.first = (uint8_t *)(uintptr_t)((uint64_t)got[0] | (uint64_t)got[1] << 32) -
+                (uint64_t)(driver - 1u) * pages.size;
+  pages.banks = got[2] / pages.size;
+  /* Whether the driver raises VSync: GraphicsV 8, DisplayFeatures, bit 4
+   * NoVsyncIRQ (Programmer.HdrSrc hdr.GraphicsV), on the current driver
+   * (VduExt_CurrentGraphicsVDriver, &C0). */
+  pages.vsync = false;
+  {
+    uint32_t         var[2] = { 0xC0u, 0xFFFFFFFFu }, driver_no[2] = { 0, 0 };
+    _kernel_swi_regs regs;
+
+    memset(&regs, 0, sizeof regs);
+    if (_swix(OS_ReadVduVariables, _INR(0, 1), var, driver_no) == NULL) {
+      regs.r[4] = (long)(((unsigned long)driver_no[0] & 0xFFu) << 24 | 8u);
+      regs.r[9] = 0x2A;
+      if (_kernel_swi(OS_CallAVector, &regs, &regs) == NULL && regs.r[4] == 0)
+        pages.vsync = ((unsigned long)regs.r[0] & (1u << 4)) == 0;
+    }
+  }
+  /* A mode change puts both banks back to 1 (s.vdu.vdudriver:869-875),
+   * so a composite this thought was under way is not. */
+  if (driver == pages.shown) {
+    pages.composing = false;
+    wimp_region_clear(&pages.written);
+  }
+  /* Two are used: the shown page and one other.  Should the VDU's be
+   * apart when the desktop starts, it is put on the shown one. */
+  if (pages.banks >= 2 && driver != pages.shown && !pages.composing)
+    driver_bank(pages.shown);
+}
+
+/* The screen has changed shape: read it again before the next page. */
+static void job_forget(void);
+
+void wimp_pages_forget(void)
+{
+  pages.known = false;
+  job_forget();                           /* a copy waiting for the vblank is for the old screen */
+  wimp_planes_forget();                   /* the screen they were over has gone (c.planes) */
+}
+
+/* The bank that is not shown. */
+static unsigned back_bank(void)
+{
+  return pages.shown == 1 ? 2u : 1u;
+}
+
+void wimp_pages_begin(void)
+{
+  read_banks();
+  if (pages.banks < 2 || pages.composing)
+    return;
+  driver_bank(back_bank());
+  pages.composing = true;
+}
+
+void wimp_pages_wrote(const wimp_box_t *b)
+{
+  if (pages.composing)
+    wimp_region_add(&pages.written, b);
+}
+
+bool wimp_pages_pending(void)
+{
+  return pages.composing;
+}
+
+/* --- the copy onto the page shown, at vblank -------------------------------
+ *
+ * Doc.Plans.Compositor 5.2: "one composition per frame into the next
+ * page, committed at vblank".  The page shown never changes (above), so
+ * the commit is the copy, and a copy the scan passes through is seen
+ * half done: 171 of 1541 on the rig before this (cmp5).  So the copy is
+ * not made where the composite ends but at the next vertical blank, by a
+ * worker of the module's own (OS_Worker, as Hourglass's) woken from the
+ * Wimp's claim of GraphicsV, whose reason 1 BCMVideo raises from the
+ * pixel valve's interrupt (tkms2; VideoCore's *VSyncTest watches it the
+ * same way).  The composite's hold of the screen (c.redraw,
+ * wimp_screen_try) goes with the job and the worker lets it go, so
+ * nothing waits under the Wimp's lock: a composite meanwhile finds the
+ * screen taken, as it always could, and is made again when the worker
+ * is done (wimp_screen_handback).
+ *
+ * The rectangles of one frame are copied with one front, a row of all of
+ * them at a time from the topmost row down: a copy runs at about 500 rows
+ * a ms and the scan at 65 lines a ms (1080 in a 60th of a second), so a
+ * front started above the scan, or in the blanking, stays ahead of it to
+ * the bottom, which one rectangle after another would not (two windows
+ * side by side).  If the vblank's work came late and the scan is already
+ * among the frame's rows, the frame waits for the next vblank, once.
+ * Without a vblank (DisplayFeatures' NoVsyncIRQ, the firmware's display)
+ * the copy is made at once, as before.  Questions and rulings:
+ * .sdd reports tear-report.md (07/11/2026). */
+
+typedef struct {
+  int32_t x0, x1, top, bottom;            /* pixels, bottom and x1 exclusive */
+} span_t;
+
+#define JOB_MAX 512
+
+static struct {
+  uint8_t *from, *to;
+  uint32_t pitch;
+  unsigned bytes;
+  int32_t  height;
+  int32_t  top, bottom;                   /* of them all */
+  unsigned gen;                           /* mode_gen when handed over */
+  bool     planes_after;                  /* the window planes' new set is given once copied */
+  unsigned n;
+  span_t   r[JOB_MAX];
+} job;
+
+static int               job_state;       /* 1: waiting for the vblank */
+static bool              job_waited;      /* it has let one vblank go */
+static unsigned long     worker;          /* OS_Worker handle */
+static bool              gv_claimed;
+static uint32_t          vsyncs, mode_gen;
+static unsigned long     at_vblank, waited_one, late_anyway, at_once, dropped, overflow;
+static uint32_t          start_late;      /* furthest into the picture a copy began */
+static unsigned long     gv_late;         /* vblanks reaching GraphicsV with the scan past line 64 */
+static uint32_t          gv_worst;
+
+extern void wimp_vblank_entry(void);
+extern void wimp_gv_entry(void);
+
+static bool to_span(const wimp_box_t *b, span_t *s)
+{
+  s->x0 = b->x0 >> pages.xeig;
+  s->x1 = ((b->x1 - 1) >> pages.xeig) + 1;
+  s->top = pages.height - 1 - ((b->y1 - 1) >> pages.yeig);
+  s->bottom = pages.height - (b->y0 >> pages.yeig);
+  if (s->x0 < 0) s->x0 = 0;
+  if (s->x1 > pages.width) s->x1 = pages.width;
+  if (s->top < 0) s->top = 0;
+  if (s->bottom > pages.height) s->bottom = pages.height;
+  return s->x1 > s->x0 && s->bottom > s->top;
+}
+
+/* Topmost first, and the rows they cover between them. */
+static void job_order(void)
+{
+  for (unsigned i = 1; i < job.n; i++) {
+    span_t   s = job.r[i];
+    unsigned j = i;
+
+    while (j > 0 && job.r[j - 1].top > s.top) {
+      job.r[j] = job.r[j - 1];
+      j--;
+    }
+    job.r[j] = s;
+  }
+  job.top = job.n > 0 ? job.r[0].top : 0;
+  job.bottom = 0;
+  for (unsigned i = 0; i < job.n; i++)
+    if (job.r[i].bottom > job.bottom)
+      job.bottom = job.r[i].bottom;
+}
+
+/* The tearing check for one frame's copy, from the scan read before (l0,
+ * f0) and after (l1, f1).  coarse: the scan was among a rectangle's rows
+ * at any time during the copy (cmp5's count).  torn: the scan was at or
+ * past the copy front inside a rectangle, the front and the scan each
+ * taken to move evenly between the two readings, so that it read a row
+ * the copy had not reached while rows above it had been: what a monitor
+ * shows as a tear.  The frame's length in lines is the largest LINE seen. */
+static void job_measure(uint32_t l0, uint32_t f0, uint32_t l1, uint32_t f1)
+{
+  uint32_t frames = (f1 - f0) & 0x3Fu;
+  int64_t  v = (int64_t)beam_lines > job.height ? (int64_t)beam_lines : job.height;
+  int64_t  q0 = frames == 1u ? (int64_t)l0 - v : (int64_t)l0, q1 = l1;
+  bool     any = false, any_coarse = false;
+
+  for (unsigned i = 0; i < job.n; i++) {
+    const span_t *s = &job.r[i];
+    bool          coarse, torn = false;
+
+    if (f0 == f1 && l1 >= l0)
+      coarse = (int32_t)l0 < s->bottom && (int32_t)l1 >= s->top;
+    else
+      coarse = (int32_t)l0 < s->bottom || (int32_t)l1 >= s->top || frames > 1u;
+    if (frames > 1u) {
+      torn = true;
+    } else {
+      for (int64_t k = 0; k <= 64 && !torn; k++) {
+        int64_t q = q0 + (q1 - q0) * k / 64;
+        int64_t c = job.top + (int64_t)(job.bottom - job.top) * k / 64;
+
+        torn = q >= s->top && q < s->bottom && q >= c;
+      }
+    }
+    tear_checked++;
+    if (coarse) {
+      tear_coarse++;
+      any_coarse = true;
+    }
+    if (torn) {
+      tear_copies++;
+      any = true;
+    }
+  }
+  if (any)
+    tear_frames++;
+  if (any_coarse)
+    tear_coarse_frames++;
+}
+
+/* The frame's rectangles from the back page onto the page shown, a row
+ * of each at a time, each row cleaned out of the cache once written.
+ * Inside the cursors' bracket. */
+static void job_copy(void)
+{
+  uint64_t began = clock_ns(), line, ctr;
+  uint32_t l0 = 0, f0 = 0, l1 = 0, f1 = 0;
+  bool     measured;
+  unsigned first = 0;
+
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  line = 4u << ((ctr >> 16) & 0xFu);      /* DminLine, as the VDU reads it */
+  measured = beam(&l0, &f0);
+  for (int32_t y = job.top; y < job.bottom; y++) {
+    for (unsigned i = first; i < job.n && job.r[i].top <= y; i++) {
+      const span_t *s = &job.r[i];
+      uint64_t      at, bytes, c;
+
+      if (y >= s->bottom) {
+        if (i == first)
+          first++;
+        continue;
+      }
+      at = (uint64_t)y * job.pitch + (uint64_t)s->x0 * job.bytes;
+      bytes = (uint64_t)(s->x1 - s->x0) * job.bytes;
+      memcpy(job.to + at, job.from + at, (size_t)bytes);
+      for (c = (uint64_t)(uintptr_t)(job.to + at) & ~(line - 1);
+           c < (uint64_t)(uintptr_t)(job.to + at + bytes); c += line)
+        __asm__ volatile("dc cvac, %0" : : "r"(c) : "memory");
+    }
+  }
+  __asm__ volatile("dsb sy" : : : "memory");
+  if (measured && beam(&l1, &f1))
+    job_measure(l0, f0, l1, f1);
+  for (unsigned i = 0; i < job.n; i++)
+    copied += (uint64_t)(job.r[i].x1 - job.r[i].x0) * (uint64_t)(job.r[i].bottom - job.r[i].top);
+  copy_us += (clock_ns() - began) / 1000u;
+}
+
+/* The worker, woken at each vblank while a frame waits, and on a mode
+ * change.  Without the Wimp's lock: it has the screen, which the job
+ * brought, and the VDU's lock inside the bracket. */
+_kernel_oserror *wimp_vblank(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *wimp_vblank(_kernel_swi_regs *r, void *pw)
+{
+  uint32_t l = 0, f = 0;
+
+  (void)r;
+  (void)pw;
+  if (__atomic_load_n(&job_state, __ATOMIC_ACQUIRE) != 1) {
+    wimp_planes_vblank();                 /* the window planes' frame (c.planes) */
+    return NULL;
+  }
+  (void)_swix(OS_RemoveCursors, 0);
+  if (job.gen != __atomic_load_n(&mode_gen, __ATOMIC_ACQUIRE)) {
+    dropped++;                            /* the screen it was for has gone */
+    wimp_log("Wimp: pages: a frame's copy of %u rectangles dropped (the screen was forgotten)",
+             job.n);
+  } else {
+    bool known = beam(&l, &f), active = known && (int32_t)l < job.height;
+    bool inside = active && (int32_t)l >= job.top && (int32_t)l < job.bottom;
+
+    if (inside && !job_waited) {
+      job_waited = true;                  /* too late for this one: the next */
+      waited_one++;
+      (void)_swix(OS_RestoreCursors, 0);
+      return NULL;
+    }
+    if (inside)
+      late_anyway++;                      /* the second vblank late too: copied anyway */
+    else
+      at_vblank++;
+    if (active && l > start_late)
+      start_late = l;
+    job_copy();
+  }
+  (void)_swix(OS_RestoreCursors, 0);
+  /* The planes' new set after the frame they no longer cover is on the
+   * page shown, so no window is missing for a frame (c.planes). */
+  if (job.planes_after && job.gen == __atomic_load_n(&mode_gen, __ATOMIC_ACQUIRE))
+    wimp_planes_send();
+  job.planes_after = false;
+  job_waited = false;
+  __atomic_store_n(&job_state, 0, __ATOMIC_RELEASE);
+  wimp_screen_handback();
+  wimp_planes_vblank();
+  return NULL;
+}
+
+/* GraphicsV, passed on always: reason 1 is the vblank (BCMVideo's
+ * VSync_Handler, R4 = display<<24 | 1), reason 2 a mode being set. */
+int wimp_gv(_kernel_swi_regs *r, void *pw);
+int wimp_gv(_kernel_swi_regs *r, void *pw)
+{
+  unsigned reason = (unsigned)r->r[4] & 0xFFFFu;
+
+  (void)pw;
+  if (reason == 1u) {
+    uint32_t l, f;
+
+    __atomic_add_fetch(&vsyncs, 1u, __ATOMIC_RELEASE);
+    /* Where the scan is when the vblank reaches the Wimp: a measurement
+     * only, for *TaskInfo (how late the interrupt thread delivers it). */
+    if (hvs_regs != NULL && beam(&l, &f)) {
+      if (l >= 64u)
+        gv_late++;
+      if (l > gv_worst)
+        gv_worst = l;
+    }
+  }
+  else if (reason == 2u)
+    __atomic_add_fetch(&mode_gen, 1u, __ATOMIC_RELEASE);
+  else
+    return 1;
+  if ((__atomic_load_n(&job_state, __ATOMIC_ACQUIRE) == 1 || wimp_planes_want_vblank()) &&
+      worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, (long)worker);
+  return 1;
+}
+
+static void job_forget(void)
+{
+  __atomic_add_fetch(&mode_gen, 1u, __ATOMIC_RELEASE);
+  if (__atomic_load_n(&job_state, __ATOMIC_ACQUIRE) == 1 && worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, (long)worker);
+}
+
+void wimp_pages_init(void *pw)
+{
+  uint32_t l, f;
+
+  (void)beam(&l, &f);                     /* the HVS mapped once, here */
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, wimp_vblank_entry, pw, "Wimp vblank", -1L,
+            &worker) != NULL) {
+    worker = 0;
+    printf("Wimp: no vblank worker: copies to the shown page are made at once\n");
+    return;
+  }
+  if (_swix(OS_Claim, _INR(0, 2), 0x2AL, wimp_gv_entry, pw) == NULL)
+    gv_claimed = true;
+  printf("Wimp: copies to the shown page start at the vblank (GraphicsV %s)\n",
+         gv_claimed ? "claimed" : "not claimed: at once");
+}
+
+void wimp_pages_final(void *pw)
+{
+  if (gv_claimed)
+    (void)_swix(OS_Release, _INR(0, 2), 0x2AL, wimp_gv_entry, pw);
+  gv_claimed = false;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, (long)worker);
+  worker = 0;
+}
+
+/* The composite is complete on the back page: it goes onto the page
+ * shown, at the next vblank if there is one.  True if the screen went
+ * with it, to be let go by the worker; false if the caller still has it
+ * and lets it go. */
+bool wimp_pages_show(void)
+{
+  unsigned   back;
+  wimp_box_t b;
+
+  if (!pages.composing)
+    return false;
+  pages.composing = false;
+  back = back_bank();
+  driver_bank(pages.shown);               /* the VDU back on the shown page */
+  if (wimp_region_empty(pages.written))
+    return false;
+  flips++;
+  /* What the composite wrote, from the back page onto the page shown; the
+   * page shown is never changed otherwise.  What a program writes
+   * straight into screen memory (OS_ReadVduVariables' ScreenStart; the
+   * translated tasks' screen, Kernel c.screen screen32_follow) and what
+   * the VDU draws there between composites go onto the page shown and
+   * that alone, as on 32-bit RISC OS's one screen (Doc.Plans.Compositor,
+   * section 4; the rig's direct writer, 06/11/2026). */
+  job.from = pages.first + (uint64_t)(back - 1u) * pages.size;
+  job.to = pages.first + (uint64_t)(pages.shown - 1u) * pages.size;
+  job.pitch = pages.pitch;
+  job.bytes = pages.bytes;
+  job.height = pages.height;
+  job.n = 0;
+  while (wimp_region_take(&pages.written, &b)) {
+    if (job.n == JOB_MAX) {               /* more than a frame holds: this lot now */
+      overflow++;
+      job_order();
+      (void)_swix(OS_RemoveCursors, 0);
+      job_copy();
+      (void)_swix(OS_RestoreCursors, 0);
+      job.n = 0;
+    }
+    if (to_span(&b, &job.r[job.n]))
+      job.n++;
+  }
+  wimp_region_clear(&pages.written);
+  if (job.n == 0)
+    return false;
+  job_order();
+  if (pages.vsync && gv_claimed && worker != 0 &&
+      __atomic_load_n(&vsyncs, __ATOMIC_ACQUIRE) != 0) {
+    job.gen = __atomic_load_n(&mode_gen, __ATOMIC_ACQUIRE);
+    job.planes_after = wimp_planes_take_send();
+    job_waited = false;
+    __atomic_store_n(&job_state, 1, __ATOMIC_RELEASE);
+    return true;
+  }
+  at_once++;
+  (void)_swix(OS_RemoveCursors, 0);
+  job_copy();
+  (void)_swix(OS_RestoreCursors, 0);
+  return false;
+}
+
+/* The two pages, for the planes' per-frame check (c.planes): false unless
+ * there are two of 32 bits a pixel and nothing is on its way from one to
+ * the other.  Under the Wimp's lock with the screen held. */
+bool wimp_pages_frames(const uint8_t **shown, const uint8_t **back, uint32_t *pitch,
+                       int32_t *width, int32_t *height)
+{
+  read_banks();
+  if (pages.banks < 2 || pages.composing || pages.bytes != 4u ||
+      __atomic_load_n(&job_state, __ATOMIC_ACQUIRE) != 0)
+    return false;
+  *shown = pages.first + (uint64_t)(pages.shown - 1u) * pages.size;
+  *back = pages.first + (uint64_t)(back_bank() - 1u) * pages.size;
+  *pitch = pages.pitch;
+  *width = pages.width;
+  *height = pages.height;
+  return true;
+}
+
+/* Pixels put on the page being composed, at x, y (pixels from the top
+ * left), n of them, and counted as written so they are shown with the
+ * frame: what a program wrote straight onto the screen over a window that
+ * was a plane, put back over the window as 32-bit RISC OS would have it
+ * (c.planes).  Inside the cursors' bracket, as the copy is. */
+void wimp_pages_put(int32_t x, int32_t y, const uint32_t *px, unsigned n)
+{
+  wimp_box_t b;
+  uint8_t   *row;
+  uint64_t   line, ctr;
+
+  if (!pages.composing || pages.bytes != 4u || y < 0 || y >= pages.height || x < 0 ||
+      x + (int32_t)n > pages.width || n == 0)
+    return;
+  row = pages.first + (uint64_t)(back_bank() - 1u) * pages.size + (uint64_t)y * pages.pitch +
+        (uint64_t)x * 4u;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  line = 4u << ((ctr >> 16) & 0xFu);
+  memcpy(row, px, (size_t)n * 4u);
+  for (uint64_t c = (uint64_t)(uintptr_t)row & ~(line - 1); c < (uint64_t)(uintptr_t)(row + n * 4u);
+       c += line)
+    __asm__ volatile("dc cvac, %0" : : "r"(c) : "memory");
+  __asm__ volatile("dsb sy" : : : "memory");
+  b.x0 = x << pages.xeig;
+  b.x1 = (x + (int32_t)n) << pages.xeig;
+  b.y0 = (pages.height - 1 - y) << pages.yeig;
+  b.y1 = (pages.height - y) << pages.yeig;
+  wimp_region_add(&pages.written, &b);
+}
+
+void wimp_pages_tearing(unsigned long *checked, unsigned long *copies, unsigned long *frames)
+{
+  *checked = tear_checked;
+  *copies = tear_copies;
+  *frames = tear_frames;
+}
+
+void wimp_pages_vblank_late(unsigned long *vblanks, unsigned long *late, unsigned long *worst)
+{
+  *vblanks = vsyncs;
+  *late = gv_late;
+  *worst = gv_worst;
+}
+
+void wimp_pages_vblank_counts(unsigned long c[9])
+{
+  c[0] = tear_coarse;
+  c[1] = tear_coarse_frames;
+  c[2] = at_vblank;
+  c[3] = waited_one;
+  c[4] = late_anyway;
+  c[5] = at_once;
+  c[6] = dropped;
+  c[7] = overflow;
+  c[8] = (unsigned long)start_late | (unsigned long)beam_lines << 16;
+}
+
+void wimp_pages_counts(unsigned *banks, unsigned *shown, unsigned long *flipped,
+                       uint64_t *pixels, uint64_t *us, uint64_t *flipping_us)
+{
+  *flipping_us = flip_us;
+  *banks = pages.known ? pages.banks : 0;
+  *shown = pages.shown;
+  *flipped = flips;
+  *pixels = copied;
+  *us = copy_us;
+}
+
+/* --- for a window shown as a plane (c.planes) ----------------------------- */
+
+/* A box in OS units as display pixels, top left first: x, y, width,
+ * height.  False if the screen is not one this knows. */
+bool wimp_pages_pixels(const wimp_box_t *b, int32_t *x, int32_t *y, uint32_t *w,
+                       uint32_t *h)
+{
+  int32_t x0, x1, top, bottom;
+
+  read_banks();
+  if (pages.size == 0 || pages.bytes == 0)
+    return false;
+  x0 = b->x0 >> pages.xeig;
+  x1 = ((b->x1 - 1) >> pages.xeig) + 1;
+  top = pages.height - 1 - ((b->y1 - 1) >> pages.yeig);
+  bottom = pages.height - (b->y0 >> pages.yeig);
+  if (x1 <= x0 || bottom <= top)
+    return false;
+  *x = x0;
+  *y = top;
+  *w = (uint32_t)(x1 - x0);
+  *h = (uint32_t)(bottom - top);
+  return true;
+}
+
+/* The shown bank's pixels in a box, which must be all on the screen,
+ * copied row by row to `to`, pitch apart.  The bytes of a pixel. */
+unsigned wimp_pages_grab(const wimp_box_t *b, volatile uint8_t *to, uint32_t pitch)
+{
+  int32_t  x, y;
+  uint32_t w, h;
+  uint8_t *shown;
+
+  if (!wimp_pages_pixels(b, &x, &y, &w, &h) || x < 0 || y < 0 ||
+      x + (int32_t)w > pages.width || y + (int32_t)h > pages.height ||
+      pages.first == NULL)
+    return 0;
+  shown = pages.first + (uint64_t)(pages.shown - 1u) * pages.size;
+  for (uint32_t row = 0; row < h; row++) {
+    const uint64_t *from = (const uint64_t *)(const void *)(shown +
+                           (uint64_t)(y + (int32_t)row) * pages.pitch +
+                           (uint64_t)x * pages.bytes);
+    volatile uint64_t *dst = (volatile uint64_t *)(volatile void *)(to +
+                             (uint64_t)row * pitch);
+    uint32_t words = w * pages.bytes / 8u;
+
+    for (uint32_t i = 0; i < words; i++)
+      dst[i] = from[i];
+    if ((w * pages.bytes) % 8u != 0)
+      ((volatile uint32_t *)(volatile void *)dst)[words * 2u] =
+          ((const uint32_t *)(const void *)from)[words * 2u];
+  }
+  return pages.bytes;
+}

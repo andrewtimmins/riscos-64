@@ -1,0 +1,364 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The PL011 for Bluetooth (h.uart).
+ *
+ * The pins are Linux's for the Pi 3B+ (bcm2837-rpi-3-b-plus.dts &uart0:
+ * uart0_ctsrts_gpio30, uart0_gpio32, gpclk2_gpio43; bcm283x.dtsi): GPIO
+ * 30 and 31 (CTS0, RTS0) and 32 and 33 (TXD0, RXD0) to ALT3, with 30 and
+ * 33 pulled up and 31 and 32 not, and GPIO 43 to ALT0, GPCLK2, the
+ * chip's 32 kHz sleep clock, which the firmware runs.  They are set
+ * through the HAL's GPIO entry, which is the one that holds the lock on
+ * the function select registers.
+ *
+ * The registers are the PL011's (ARM PrimeCell UART TRM; by 32-bit RISC
+ * OS's names, HAL_BCM2835 hdr.UART), driven as Linux's amba-pl011.c
+ * drives them: FIFOs on, eight bits, the receive FIFO's interrupt at half
+ * full and its timeout (UART011_IFLS_RX4_8), hardware flow control with
+ * CR's RTSEN and CTSEN (pl011_set_termios with CRTSCTS), the divisor in
+ * 64ths from the UART's clock (pl011_set_termios: "quot = DIV_ROUND_CLOSEST
+ * (port->uartclk * 4, baud)").  RTS follows the receive FIFO's level, so
+ * the chip stops when the FIFO is half full, and the interrupt empties it
+ * into a ring of 64 KB for whoever parses (c.hci).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bt.h"
+#include "kernel.h"
+#include "swis.h"
+#include "uart.h"
+
+#include "BluetoothHdr.h"
+
+#define PERIPHERALS  0x3F000000u
+#define UART0        0x201000u                /* hdr.BCM2835 UART_Base */
+#define UART_SIZE    0x1000u
+#define UART_DEVICE  57L                      /* iDev_GPU_Uart */
+#define CLOCK_UART   2u                       /* the firmware's clock id */
+#define TAG_CLOCK_RATE 0x00030002u
+
+#define DR    0x00u
+#define RSR   0x04u
+#define FR    0x18u
+#define   FR_CTS  (1u << 0)
+#define   FR_BUSY (1u << 3)
+#define   FR_RXFE (1u << 4)
+#define   FR_TXFF (1u << 5)
+#define   FR_TXFE (1u << 7)
+#define IBRD  0x24u
+#define FBRD  0x28u
+#define LCRH  0x2Cu
+#define   LCRH_FEN  (1u << 4)
+#define   LCRH_8BIT (3u << 5)
+#define CR    0x30u
+#define   CR_UARTEN (1u << 0)
+#define   CR_TXE    (1u << 8)
+#define   CR_RXE    (1u << 9)
+#define   CR_RTS    (1u << 11)
+#define   CR_RTSEN  (1u << 14)
+#define   CR_CTSEN  (1u << 15)
+#define IFLS  0x34u
+#define   IFLS_RX4_8 (2u << 3)                /* UART011_IFLS_RX4_8 */
+#define   IFLS_TX4_8 (2u << 0)
+#define IMSC  0x38u
+#define   INT_RX  (1u << 4)
+#define   INT_RT  (1u << 6)
+#define   INT_OE  (1u << 10)
+#define MIS   0x40u
+#define ICR   0x44u
+#define   DR_OE   (1u << 11)
+
+/* Kernel h.halapi. */
+#define EntryNo_HAL_IRQEnable  1
+#define EntryNo_HAL_IRQDisable 2
+#define EntryNo_HAL_GPIO       129
+#define HAL_GPIO_WRITE_MODE     7
+#define HAL_GPIO_PULL_CONTROL   8
+#define HAL_GPIO_PULL_DIRECTION 9
+#define FSEL_ALT0 4L
+#define FSEL_ALT3 7L
+
+#define RING 65536u
+
+static volatile uint32_t *regs;
+static bool               claimed, opened;
+static uint32_t           clock_hz, rate;
+static uint8_t            ring[RING];
+static volatile size_t    head, tail;          /* in at head (the interrupt), out at tail */
+static uint64_t           count_in, count_out, count_overrun;
+static bt_lock_t          irq_lock;            /* the interrupt and uart_flush */
+static bt_lock_t          tx_lock;             /* one packet out at a time */
+
+static uint32_t rd(uint32_t off)
+{
+  uint32_t v = regs[off / 4];
+  __asm__ volatile("dmb sy" : : : "memory");
+  return v;
+}
+
+static void wr(uint32_t off, uint32_t v)
+{
+  __asm__ volatile("dmb sy" : : : "memory");
+  regs[off / 4] = v;
+}
+
+static void pin(unsigned gpio, long mode)
+{
+  (void)bt_hal(EntryNo_HAL_GPIO, HAL_GPIO_WRITE_MODE, (long)(gpio >> 5), (long)(gpio & 31u),
+               mode, 0L);
+}
+
+/* HAL_GPIO's pulls take a port's bits: the sense first, then whether. */
+static void pull(unsigned gpio, int up_down_off)
+{
+  long bit = 1L << (gpio & 31u), port = (long)(gpio >> 5);
+
+  if (up_down_off != 0)
+    (void)bt_hal(EntryNo_HAL_GPIO, HAL_GPIO_PULL_DIRECTION, port, bit, up_down_off > 0 ? bit : 0L,
+                 0L);
+  (void)bt_hal(EntryNo_HAL_GPIO, HAL_GPIO_PULL_CONTROL, port, bit, up_down_off != 0 ? bit : 0L, 0L);
+}
+
+/* What the FIFO holds, into the ring; with the lock. */
+static void drain_fifo(void)
+{
+  while (!(rd(FR) & FR_RXFE)) {
+    uint32_t d = rd(DR);
+    size_t   h = head, next = (h + 1) % RING;
+
+    if (d & DR_OE)
+      count_overrun++;
+    if (next == tail) {
+      count_overrun++;                     /* the ring is full: nobody is parsing */
+      continue;
+    }
+    ring[h] = (uint8_t)d;
+    __atomic_store_n(&head, next, __ATOMIC_RELEASE);
+    count_in++;
+  }
+}
+
+int uart_irq_handler(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  uint64_t daif;
+
+  if (regs == NULL)
+    return VECTOR_PASSON;
+  /* With interrupts masked while held (bt_lock_irq, c.os): this runs on
+   * the legacy interrupt thread, and a holder pre-empted on this CPU by
+   * it (uart_flush on a stream restart, uart_read's drain) could never
+   * let go while it spun here (15/11/2026, kmerge113). */
+  daif = bt_lock_irq(&irq_lock);
+  drain_fifo();
+  wr(ICR, INT_RX | INT_RT | INT_OE);
+  bt_unlock_irq(&irq_lock, daif);
+  bt_wake();
+  return VECTOR_CLAIM;
+}
+
+uint32_t uart_clock(void)
+{
+  return clock_hz;
+}
+
+uint32_t uart_rate(void)
+{
+  return rate;
+}
+
+static void idle(void)
+{
+  uint64_t until = bt_now_us() + 100000u;
+
+  while ((!(rd(FR) & FR_TXFE) || (rd(FR) & FR_BUSY)) && bt_now_us() < until)
+    ;
+}
+
+bool uart_set_rate(uint32_t baud)
+{
+  uint32_t quot, cr;
+
+  if (regs == NULL || clock_hz == 0 || baud == 0)
+    return false;
+  quot = (uint32_t)(((uint64_t)clock_hz * 4u + baud / 2u) / baud);   /* 64ths */
+  if (quot < 64u)                          /* IBRD must be at least 1 */
+    return false;
+  idle();
+  cr = rd(CR);
+  wr(CR, cr & ~CR_UARTEN);
+  wr(FBRD, quot & 63u);
+  wr(IBRD, quot >> 6);
+  wr(LCRH, LCRH_8BIT | LCRH_FEN);           /* latches the divisor */
+  wr(CR, cr);
+  rate = baud;
+  return true;
+}
+
+_kernel_oserror *uart_open(void)
+{
+  static _kernel_oserror nomap = { 0x81D00, "Bluetooth: the PL011 could not be mapped" };
+  uint32_t               w[2] = { CLOCK_UART, 0 };
+  void                  *at = NULL;
+
+  if (opened)
+    return NULL;
+  if (regs == NULL) {
+    if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)(PERIPHERALS + UART0), (long)UART_SIZE,
+              &at) != NULL || at == NULL)
+      return &nomap;
+    regs = (volatile uint32_t *)at;
+  }
+  opened = true;
+  if (bt_property(TAG_CLOCK_RATE, w, 1, 2))
+    clock_hz = w[1];
+
+  wr(CR, 0);
+  wr(IMSC, 0);
+  wr(ICR, 0x7FFu);
+
+  pin(30, FSEL_ALT3);
+  pin(31, FSEL_ALT3);
+  pin(32, FSEL_ALT3);
+  pin(33, FSEL_ALT3);
+  pin(43, FSEL_ALT0);
+  pull(30, +1);
+  pull(31, 0);
+  pull(32, 0);
+  pull(33, +1);
+  pull(43, 0);
+
+  head = tail = 0;
+  wr(LCRH, LCRH_8BIT | LCRH_FEN);
+  wr(IFLS, IFLS_RX4_8 | IFLS_TX4_8);
+  (void)uart_set_rate(115200u);
+  wr(CR, CR_UARTEN | CR_TXE | CR_RXE | CR_RTSEN | CR_CTSEN);
+  if (_swix(OS_ClaimDeviceVector, _INR(0, 2), UART_DEVICE, uart_irq_entry, bt_pw) == NULL) {
+    claimed = true;
+    wr(IMSC, INT_RX | INT_RT | INT_OE);
+    (void)bt_hal(EntryNo_HAL_IRQEnable, UART_DEVICE, 0L, 0L, 0L, 0L);
+  }
+  bt_log("PL011 on GPIO 30-33 (ALT3, RTS/CTS), clock %u Hz, %u baud, interrupt %s",
+         (unsigned)clock_hz, (unsigned)rate, claimed ? "claimed" : "NOT claimed");
+  return NULL;
+}
+
+void uart_close(void)
+{
+  if (regs == NULL || !opened)
+    return;
+  opened = false;
+  wr(IMSC, 0);
+  if (claimed) {
+    (void)bt_hal(EntryNo_HAL_IRQDisable, UART_DEVICE, 0L, 0L, 0L, 0L);
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), UART_DEVICE, uart_irq_entry, bt_pw);
+    claimed = false;
+  }
+  wr(CR, 0);
+}
+
+bool uart_send(const uint8_t *p, size_t n, uint64_t timeout_us)
+{
+  uint64_t until = bt_now_us() + timeout_us;
+
+  if (regs == NULL)
+    return false;
+  bt_lock(&tx_lock);
+  for (size_t i = 0; i < n; i++) {
+    while (rd(FR) & FR_TXFF)
+      if (bt_now_us() > until) {
+        bt_unlock(&tx_lock);
+        return false;
+      }
+    wr(DR, p[i]);
+    count_out++;
+  }
+  bt_unlock(&tx_lock);
+  return true;
+}
+
+size_t uart_read(uint8_t *p, size_t n)
+{
+  size_t   got = 0, t = tail;
+  uint64_t daif;
+
+  /* The interrupt may be late or on another CPU; what the FIFO holds is
+   * taken here too, under the same lock, held as the handler holds it. */
+  if (regs != NULL) {
+    daif = bt_lock_irq(&irq_lock);
+    drain_fifo();
+    bt_unlock_irq(&irq_lock, daif);
+  }
+  while (got < n && t != __atomic_load_n(&head, __ATOMIC_ACQUIRE)) {
+    p[got++] = ring[t];
+    t = (t + 1) % RING;
+  }
+  __atomic_store_n(&tail, t, __ATOMIC_RELEASE);
+  return got;
+}
+
+void uart_flush(void)
+{
+  uint64_t daif = bt_lock_irq(&irq_lock);
+
+  if (regs != NULL)
+    while (!(rd(FR) & FR_RXFE))
+      (void)rd(DR);
+  tail = head;
+  bt_unlock_irq(&irq_lock, daif);
+}
+
+/* hci_uart_set_flow_control(hu, enable) through serdev: enable means
+ * flow control off and RTS deasserted (hci_serdev.c:
+ * serdev_device_set_flow_control(!enable), set_rts(!enable)).  Here on
+ * is the normal state: automatic RTS and CTS. */
+void uart_flow(bool on)
+{
+  uint32_t cr;
+
+  if (regs == NULL)
+    return;
+  cr = rd(CR);
+  if (on)
+    cr |= CR_RTSEN | CR_CTSEN | CR_RTS;
+  else
+    cr &= ~(CR_RTSEN | CR_CTSEN | CR_RTS);
+  wr(CR, cr);
+}
+
+/* The registers as they are, for the hardware report (c.diag): FR (bit
+ * 0 is CTS, set while the chip lets us send), CR, RIS and RSR. */
+bool uart_registers(uint32_t *fr, uint32_t *cr, uint32_t *ris, uint32_t *rsr)
+{
+  if (regs == NULL)
+    return false;
+  *fr = rd(FR);
+  *cr = rd(CR);
+  *ris = rd(0x3Cu);
+  *rsr = rd(RSR);
+  return true;
+}
+
+void uart_counts(uint64_t *in, uint64_t *out, uint64_t *overruns)
+{
+  *in = count_in;
+  *out = count_out;
+  *overruns = count_overrun;
+}

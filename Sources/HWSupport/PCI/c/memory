@@ -1,0 +1,314 @@
+/*
+ * Copyright 2002 Tematic Ltd
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* PCI: the memory part of RISC OS 5.30's PCI module (HWSupport.PCI
+ * s.Memory), in C, for a machine with no PCI bus (cmhg.PCIHdr).
+ *
+ * PCI_RAMAlloc gives memory from one pool that is physically contiguous
+ * and not cached, for drivers whose hardware reads and writes it: VCHIQ's
+ * slots and page lists, MMAL's buffers.  As 5.30's: on the first call a
+ * run of pages is found with OS_Memory 12 (RecommendPage, "DMA-able"),
+ * 32 MB aligned to 4 MB, halved until one is found, down to 32 KB, and
+ * reserved with OS_Memory 23; a dynamic area is made, not cacheable and
+ * growing by specific pages, whose PreGrow handler names the next pages
+ * of that run and answers "RESV" so it may have the reserved ones; it
+ * holds an OS_Heap, and each claim is OS_Heap 8 (GetSkewAligned) relative
+ * to the run's physical address, so alignment and boundary hold for the
+ * bus address; when the heap is full the area grows by what the claim
+ * needs and the claim is tried again.
+ *
+ * The address returned in R1 is 5.30's "PCI address", the physical one:
+ * a driver for the VideoCore adds its own bus offset.  On a machine
+ * whose RAM is all reachable by its devices (this one: everything below
+ * 1 GB), RecommendPage's "DMA-able" asks nothing more. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+#include "PCIHdr.h"
+
+#define PAGE_SIZE           4096u
+#define HEAP_GET_SKEW       8          /* OS_Heap 8, HeapReason_GetSkewAligned */
+#define HEAP_INIT           0
+#define HEAP_FREE           3
+#define HEAP_FAIL_ALLOC     0x184      /* ErrorNumber_HeapFail_Alloc */
+#define DA_NOT_CACHEABLE    (1u << 5)
+#define DA_SPECIFIC_PAGES   (1u << 8)
+#define DA_RESV             0x56534552u  /* DAHandler_RESV, "RESV" */
+#define MEM_RECOMMEND_DMA   (12u + 256u) /* OS_Memory 12, region must be DMA-able */
+#define MEM_RESERVE         23u
+#define MEM_UNRESERVE       (23u + 256u)
+
+/* 5.30's errors (s.Errors; ErrorBase_PCI &813300). */
+static _kernel_oserror no_pci_bus = { 0x813303, "No PCI bus declared" };
+static _kernel_oserror unknown_handler = { 0x1C9, "Unknown dynamic area handler call" };
+
+static void    *pw_saved;
+
+/* An error with the step it came from, so a driver that cannot start
+ * says why. */
+static _kernel_oserror step_error;
+
+static _kernel_oserror *at_step(const char *step, _kernel_oserror *e)
+{
+  if (e == NULL)
+    return NULL;
+  step_error.errnum = e->errnum;
+  snprintf(step_error.errmess, sizeof step_error.errmess, "PCI_RAMAlloc: %s: %s", step,
+           e->errmess);
+  return &step_error;
+}
+static uint8_t *base_log;               /* mempool_base_log */
+static uint64_t base_phys;              /* mempool_base_phys */
+static uint64_t base_ppn;               /* mempool_base_ppn */
+static uint64_t max_size;               /* mempool_max_size */
+static long     da_number;              /* mempool_da_number */
+static bool     reserved;               /* osmemory23_supported */
+
+/* The area's handler (s.Memory DynAreaHandler): PreGrow names the pages,
+ * the next ones of the run after what the area has, and answers RESV;
+ * PostGrow and PostShrink write the area's new size as the heap's end;
+ * PreShrink allows no shrink below what the heap has used. */
+_kernel_oserror *pci_area(_kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (r->r[0]) {
+  case 0: {                              /* PreGrow */
+    uint64_t *block = (uint64_t *)(uintptr_t)r->r[1];
+    uint64_t  page = base_ppn + (uint64_t)r->r[4] / PAGE_SIZE;
+
+    for (long i = 0; i < r->r[2]; i++)
+      block[i] = page + (uint64_t)i;
+    r->r[0] = reserved ? (long)DA_RESV : 0;
+    return NULL;
+  }
+  case 1:                                /* PostGrow */
+  case 3:                                /* PostShrink */
+    if (base_log != NULL)
+      ((volatile uint32_t *)(void *)base_log)[3] = (uint32_t)r->r[4];
+    return NULL;
+  case 2: {                              /* PreShrink */
+    uint64_t most;
+    if (base_log == NULL)
+      return NULL;
+    most = (uint64_t)r->r[4] - ((volatile uint32_t *)(void *)base_log)[2];
+    if ((uint64_t)r->r[3] > most)
+      r->r[3] = (long)most;
+    r->r[3] &= ~(long)(r->r[5] - 1);
+    ((volatile uint32_t *)(void *)base_log)[3] = (uint32_t)(r->r[4] - r->r[3]);
+    return NULL;
+  }
+  default:
+    return &unknown_handler;
+  }
+}
+
+static void kill_area(void)
+{
+  if (reserved)
+    (void)_swix(OS_Memory, _INR(0, 2), (long)MEM_UNRESERVE, (long)base_ppn,
+                (long)(max_size / PAGE_SIZE));
+  reserved = false;
+  if (da_number != 0)
+    (void)_swix(OS_DynamicArea, _INR(0, 1), 1L, da_number);
+  da_number = 0;
+  base_log = NULL;
+}
+
+/* s.Memory InitDA. */
+static _kernel_oserror *init_area(void)
+{
+  _kernel_oserror *e = NULL;
+  long             size = 32 * 1024 * 1024, align = 22, ppn = 0, number = 0, base = 0;
+  uint64_t         entry[3];
+
+  for (;;) {
+    e = _swix(OS_Memory, _INR(0, 2) | _OUT(3), (long)MEM_RECOMMEND_DMA, size, align, &ppn);
+    if (e == NULL)
+      break;
+    size >>= 1;
+    align -= 1;
+    if ((size & (16 * 1024)) != 0)
+      return at_step("OS_Memory 12", e);
+  }
+  base_ppn = (uint64_t)ppn;
+  max_size = (uint64_t)size;
+
+  /* Reserved so that they are there when the area grows into them. */
+  reserved = _swix(OS_Memory, _INR(0, 2), (long)MEM_RESERVE, ppn, size / (long)PAGE_SIZE) == NULL;
+
+  /* The run's physical address, from its first page's number. */
+  entry[0] = base_ppn;
+  entry[1] = entry[2] = 0;
+  e = at_step("OS_Memory 64", _swix(OS_Memory, _INR(0, 2), 64L | (1L << 8) | (1L << 13), entry, 1L));
+  if (e != NULL)
+    goto fail;
+  base_phys = entry[2];
+
+  /* Not cacheable, specific pages, read-write; R5 the run's size, R6
+   * the handler, R7 its R12. */
+  e = _swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3), 0L, -1L, (long)PAGE_SIZE, -1L,
+            (long)(DA_NOT_CACHEABLE | DA_SPECIFIC_PAGES), size, pci_area_entry, pw_saved,
+            "PCI shared memory", &number, &base);
+  if ((e = at_step("OS_DynamicArea 0", e)) != NULL)
+    goto fail;
+  da_number = number;
+  base_log = (uint8_t *)(uintptr_t)base;
+  e = at_step("OS_Heap 0", _swix(OS_Heap, _INR(0, 1) | _IN(3), (long)HEAP_INIT, base, (long)PAGE_SIZE));
+  if (e != NULL)
+    goto fail;
+  return NULL;
+
+fail:
+  kill_area();
+  return e;
+}
+
+/* s.Memory RAMAlloc: R0 size, R1 alignment (0 none), R2 boundary (0 none)
+ * -> R0 logical address, R1 physical. */
+static _kernel_oserror *ram_alloc(_kernel_swi_regs *r)
+{
+  long             size = r->r[0], alignment = r->r[1], boundary = r->r[2], block = 0;
+  _kernel_oserror *e;
+
+  if (base_log == NULL && (e = init_area()) != NULL)
+    return e;
+  e = _swix(OS_Heap, _INR(0, 5) | _OUT(2), (long)HEAP_GET_SKEW, (long)(uintptr_t)base_log,
+            alignment, size, boundary, (long)base_phys, &block);
+  if (e != NULL && e->errnum == HEAP_FAIL_ALLOC) {
+    /* Grow by what this claim needs at the heap's end, with room for a
+     * free block and the used block's header, aligned and kept within
+     * its boundary as the claim will be (s.Memory, "Grow heap"). */
+    uint32_t *hpd = (uint32_t *)(void *)base_log;
+    uint64_t  end_phys = base_phys + hpd[2] + 12;   /* heap base offset */
+    uint64_t  a = alignment < 4 ? 4 : (uint64_t)alignment;
+    uint64_t  need;
+
+    end_phys = (end_phys + a - 1) & ~(a - 1);
+    if (boundary > 0) {
+      uint64_t b = (uint64_t)boundary - 1;
+      if ((end_phys & b) + (uint64_t)size - 1 > b)
+        end_phys = (end_phys + b) & ~b;
+    }
+    /* And the block's own size word and rounding at its end, which
+     * 5.30's sum leaves to its 12 bytes before: this heap rounds a block
+     * to 16 bytes with a 4-byte header (Kernel h.heap), so 32 more. */
+    need = end_phys + (uint64_t)size - base_phys + 32;
+    if (need > hpd[3]) {
+      e = _swix(OS_ChangeDynamicArea, _INR(0, 1), da_number, (long)(need - hpd[3]));
+      if (e != NULL)
+        return at_step("OS_ChangeDynamicArea", e);
+    }
+    e = _swix(OS_Heap, _INR(0, 5) | _OUT(2), (long)HEAP_GET_SKEW, (long)(uintptr_t)base_log,
+              alignment, size, boundary, (long)base_phys, &block);
+  }
+  if (e != NULL) {
+    uint32_t *hpd = (uint32_t *)(void *)base_log;
+    char      step[80];
+    snprintf(step, sizeof step, "OS_Heap 8 (heap &%X to &%X, wanted %ld aligned %ld)",
+             (unsigned)hpd[2], (unsigned)hpd[3], size, alignment);
+    return at_step(step, e);
+  }
+  r->r[0] = block;
+  r->r[1] = (long)(base_phys + ((uint64_t)block - (uint64_t)(uintptr_t)base_log));
+  return NULL;
+}
+
+/* s.Memory RAMFree: R0 the logical address. */
+static _kernel_oserror *ram_free(_kernel_swi_regs *r)
+{
+  if (base_log == NULL)
+    return NULL;
+  return _swix(OS_Heap, _INR(0, 2), (long)HEAP_FREE, (long)(uintptr_t)base_log, r->r[0]);
+}
+
+/* The pool's lock.  The SWIs are called from any thread at once (the
+ * module is SMP-safe) and OS_Heap does not lock a heap of a module's own,
+ * so each call holds this: a futex mutex (Drepper, "Futexes are tricky",
+ * mutex 2) on a word in this module's workspace, in the shared space,
+ * waited on shared and for at most a second at a time, since a caller
+ * may be a thread with no task (Doc.Interface.Programs, OS_Futex). */
+static volatile uint32_t pool_lock;
+
+static void lock(void)
+{
+  uint32_t c = 0;
+
+  if (__atomic_compare_exchange_n(&pool_lock, &c, 1u, false, __ATOMIC_ACQUIRE,
+                                  __ATOMIC_RELAXED))
+    return;
+  if (c != 2)
+    c = __atomic_exchange_n(&pool_lock, 2u, __ATOMIC_ACQUIRE);
+  while (c != 0) {
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&pool_lock, 2L, 1000000000L);
+    c = __atomic_exchange_n(&pool_lock, 2u, __ATOMIC_ACQUIRE);
+  }
+}
+
+static void unlock(void)
+{
+  if (__atomic_fetch_sub(&pool_lock, 1u, __ATOMIC_RELEASE) != 1) {
+    __atomic_store_n(&pool_lock, 0u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&pool_lock, 1L);
+  }
+}
+
+_kernel_oserror *pci_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)pw;
+  switch (swi_offset) {
+  case PCI_RAMAlloc - PCI_00:
+    lock();
+    e = ram_alloc(r);
+    unlock();
+    return e;
+  case PCI_RAMFree - PCI_00:
+    lock();
+    e = ram_free(r);
+    unlock();
+    return e;
+  default:
+    return &no_pci_bus;
+  }
+}
+
+_kernel_oserror *pci_init(const char *tail, int podule, void *pw)
+{
+  (void)tail;
+  (void)podule;
+  pw_saved = pw;
+  return NULL;
+}
+
+/* The pool goes with the module, as 5.30's KillDA does; a driver still
+ * holding memory from it must have gone first (5.30 makes no check). */
+_kernel_oserror *pci_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  kill_area();
+  return NULL;
+}

@@ -27,10 +27,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "console.h"
+#include "descriptor.h"
 #include "kmessages.h"
 #include "log.h"
 #include "input.h"
 #include "memcheck.h"
+#include "process.h"
+#include "pty.h"
+#include "spinlock.h"
 #include "string.h"
 #include "swi.h"
 #include "swihandlers.h"
@@ -51,6 +56,141 @@ void terminal_start(void)
 const terminal_driver_t *terminal_now(void)
 {
   return __atomic_load_n(&now, __ATOMIC_ACQUIRE);
+}
+
+/* --- the terminals ---------------------------------------------------------
+ *
+ * Terminal 0 is the console and is always there.  Every other one is a
+ * pseudo-terminal: a terminal of the same driver's with a program on the
+ * far end instead of a keyboard and a screen (h.pty).  The driver keeps
+ * the modes and does the editing for each of them; what is kept here is
+ * only which is which, what is on the far end, and whose group has it. */
+
+typedef struct {
+  bool        used;
+  void       *handle;             /* the driver's own, for this terminal */
+  struct pty *transport;
+  unsigned    pgid;               /* its foreground group */
+} instance_t;
+
+static instance_t  terminal[TERMINALS];
+static spinlock_t  terminals = SPINLOCK_INIT;
+
+unsigned terminal_count(void)
+{
+  unsigned n = 1;                         /* the console is always one */
+
+  for (unsigned i = 1; i < TERMINALS; i++)
+    if (__atomic_load_n(&terminal[i].used, __ATOMIC_ACQUIRE))
+      n++;
+  return n;
+}
+
+bool terminal_open(struct pty *transport, unsigned *id)
+{
+  const terminal_driver_t *t = terminal_now();
+  uint64_t state;
+  unsigned which = 0;
+
+  if (t->open == NULL)
+    return false;                         /* this driver has only the one */
+  state = spinlock_acquire(&terminals);
+  for (unsigned i = 1; i < TERMINALS && which == 0; i++)
+    if (!terminal[i].used) {
+      terminal[i].used = true;
+      terminal[i].transport = transport;
+      terminal[i].handle = NULL;
+      terminal[i].pgid = 0;
+      which = i;
+    }
+  spinlock_release(&terminals, state);
+  if (which == 0)
+    return false;
+  /* The driver is called with no lock held: making a terminal may claim
+   * memory, and a driver's entries are never called under the kernel's
+   * locks (h.terminal). */
+  terminal[which].handle = t->open(which);
+  if (terminal[which].handle == NULL) {
+    state = spinlock_acquire(&terminals);
+    terminal[which].used = false;
+    terminal[which].transport = NULL;
+    spinlock_release(&terminals, state);
+    return false;
+  }
+  if (id != NULL)
+    *id = which;
+  return true;
+}
+
+void terminal_close(unsigned id)
+{
+  const terminal_driver_t *t = terminal_now();
+  void    *handle;
+  uint64_t state;
+
+  if (id == 0 || id >= TERMINALS)
+    return;
+  state = spinlock_acquire(&terminals);
+  handle = terminal[id].handle;
+  terminal[id].used = false;
+  terminal[id].handle = NULL;
+  terminal[id].transport = NULL;
+  terminal[id].pgid = 0;
+  spinlock_release(&terminals, state);
+  if (handle != NULL && t->close != NULL)
+    t->close(handle);
+}
+
+void *terminal_handle(unsigned id)
+{
+  if (id == 0 || id >= TERMINALS)
+    return terminal_now()->handle;
+  return __atomic_load_n(&terminal[id].handle, __ATOMIC_ACQUIRE);
+}
+
+struct pty *terminal_transport(unsigned id)
+{
+  if (id == 0 || id >= TERMINALS)
+    return NULL;
+  return terminal[id].transport;
+}
+
+unsigned terminal_of(struct process *p)
+{
+  if (p == NULL)
+    return 0;
+  return descriptor_terminal(p);
+}
+
+void terminal_output(unsigned id, const unsigned char *bytes, uint64_t n)
+{
+  struct pty *transport = terminal_transport(id);
+
+  if (transport != NULL) {
+    pty_write(transport, bytes, n);
+    return;
+  }
+  /* In pieces, as c.output writes them, each a run for the display
+   * driver under one acquisition of the console's lock, and any waiting
+   * for the driver done after it is let go (c.console, console_write: the
+   * console's lock is the inner one). */
+  console_write(bytes, (size_t)n, console_may_wait());
+}
+
+unsigned terminal_foreground(unsigned id)
+{
+  if (id == 0 || id >= TERMINALS)
+    return process_foreground_group();
+  return __atomic_load_n(&terminal[id].pgid, __ATOMIC_RELAXED);
+}
+
+void terminal_set_foreground(unsigned id, unsigned group)
+{
+  if (id == 0 || id >= TERMINALS) {
+    process_set_foreground_group(group);
+    return;
+  }
+  __atomic_store_n(&terminal[id].pgid, group, __ATOMIC_RELAXED);
 }
 
 /* c.input gives the kernel's own driver as it starts. */
@@ -87,15 +227,28 @@ const os_error_t *terminal_deregister(unsigned handle)
   return NULL;
 }
 
+/* The console's port borrowed for a binary transfer (OS_Terminal 10 to
+ * 15; the RemoteDebug module's ZMODEM, Sources.Programmer.RemoteDebug):
+ * which module has it, and the rate it had before the transfer changed
+ * it, so RawEnd can put it back.  One borrower at a time; the raw path
+ * itself is the console's (c.console, console_raw_begin). */
+static bool     raw_borrowed;
+static unsigned raw_rate_was;
+
 /* OS_Terminal: 0 Register (R1 the driver's table) -> R0 a handle; 1
- * Deregister (R1 the handle). */
+ * Deregister (R1 the handle); 2 to 8 the one terminal a driver is
+ * working on, named by its id; 10 to 15 the port borrowed raw for a
+ * transfer (Sources.Kernel SWIs). */
 const os_error_t *swi_terminal(swi_t *s)
 {
   terminal_driver_t driver;
   unsigned          handle = 0;
   const os_error_t *e;
 
-  if ((s->frame->spsr & 0xF) == 0)
+  /* Reason 9 only says which terminal the caller is on, which is its own
+   * business and no use to anything else; every other reason works on the
+   * terminal itself and is a driver's. */
+  if ((s->frame->spsr & 0xF) == 0 && (uint32_t)s->r[0] != 9)
     return kernel_error(0x4A0, "TermNotPriv:OS_Terminal is for modules, not programs");
   switch ((uint32_t)s->r[0]) {
   case 0:
@@ -109,7 +262,24 @@ const os_error_t *swi_terminal(swi_t *s)
   case 1:
     return terminal_deregister((unsigned)s->r[1]);
   case 2: {                                /* ReadByte, for a driver */
-    int c = input_read((int64_t)s->r[1]);
+    unsigned    which = (unsigned)s->r[2];
+    struct pty *transport = terminal_transport(which);
+    int         c;
+
+    if (transport != NULL) {
+      /* A pseudo-terminal: what was typed comes from whoever holds the
+       * far end.  Only the foreground group may read it, as only the
+       * foreground group may read the keyboard. */
+      process_t *p = process_io();        /* a host reads as its caller (OS_Process 19) */
+
+      if (p != NULL && terminal_foreground(which) != 0 &&
+          p->pgid != terminal_foreground(which))
+        c = -2;
+      else
+        c = pty_read_byte(transport, (int64_t)s->r[1]);
+    } else {
+      c = input_read((int64_t)s->r[1]);
+    }
     if (c == -2)                           /* the keyboard is another group's */
       s->r[0] = (uint64_t)(int64_t)-(int)TERMINAL_NOT_FOREGROUND;
     else if (c == -27)
@@ -132,15 +302,116 @@ const os_error_t *swi_terminal(swi_t *s)
       input_set_escape((s->r[2] & 1) != 0);
       return NULL;
     }
-  case 6:                                  /* Ready: is a character waiting? */
-    s->r[0] = input_ready() ? 1 : 0;
+  case 6: {                                /* Ready: is a character waiting? */
+    struct pty *transport = terminal_transport((unsigned)s->r[1]);
+
+    s->r[0] = (transport != NULL ? pty_byte_waiting(transport) : input_ready()) ? 1 : 0;
     return NULL;
-  case 4:                                  /* Flush what has been typed */
-    input_flush();
+  }
+  case 4: {                                /* Flush what has been typed */
+    struct pty *transport = terminal_transport((unsigned)s->r[1]);
+
+    if (transport != NULL)
+      pty_flush(transport);
+    else
+      input_flush();
     return NULL;
-  case 5:                                  /* Wake whatever waits for a key */
-    input_interrupt();
+  }
+  case 5: {                                /* Wake whatever waits for a key */
+    struct pty *transport = terminal_transport((unsigned)s->r[1]);
+
+    if (transport == NULL)
+      input_interrupt();
+    return NULL;                           /* a pipe's waiters are woken by it */
+  }
+  case 7: {                                /* Write: bytes out to a terminal */
+    if (!memcheck(s, s->r[2], s->r[3], false))
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    terminal_output((unsigned)s->r[1], (const unsigned char *)(uintptr_t)s->r[2],
+                    s->r[3]);
     return NULL;
+  }
+  case 9:                                  /* Which terminal is the caller on? */
+    s->r[0] = terminal_of(process_self());
+    return NULL;
+  case 8:                                  /* Foreground: read or set a group */
+    if ((uint32_t)s->r[2] == 0) {
+      s->r[0] = terminal_foreground((unsigned)s->r[1]);
+    } else {
+      unsigned was = terminal_foreground((unsigned)s->r[1]);
+
+      terminal_set_foreground((unsigned)s->r[1], (unsigned)s->r[3]);
+      s->r[0] = was;
+    }
+    return NULL;
+  case 10:                                 /* RawBegin: the port borrowed for a transfer */
+    if (raw_borrowed)
+      return kernel_error(0x4A8, "TermRawInUse:The port is already carrying a transfer");
+    if (!console_raw_begin())
+      return kernel_error(0x4A7, "TermNoPort:There is no serial port to borrow");
+    raw_borrowed = true;
+    raw_rate_was = 0;
+    klog("terminal: the port carries a raw transfer (OS_Terminal 10); the log is held until it ends");
+    return NULL;
+  case 11: {                               /* RawEnd: the port the console's again */
+    size_t held = 0, lost = 0;
+
+    if (!raw_borrowed)
+      return kernel_error(0x4A9, "TermNotRaw:The port is not carrying a transfer");
+    /* A rate the transfer changed and did not put back goes back here,
+     * so a module that gave up early cannot leave the console at the
+     * wrong speed. */
+    if (raw_rate_was != 0) {
+      (void)console_raw_rate(raw_rate_was);
+      raw_rate_was = 0;
+    }
+    console_raw_end(&held, &lost);
+    raw_borrowed = false;
+    s->r[0] = held;
+    s->r[1] = lost;
+    klog("terminal: the port is the console's again: %lu bytes of log held, %lu of them lost",
+         (unsigned long)held, (unsigned long)lost);
+    return NULL;
+  }
+  case 12:                                 /* RawRead: a byte, or -2 none, -5 escape */
+    if (!raw_borrowed)
+      return kernel_error(0x4A9, "TermNotRaw:The port is not carrying a transfer");
+    s->r[0] = (uint64_t)(int64_t)console_raw_read((unsigned)s->r[1]);
+    return NULL;
+  case 13:                                 /* RawWrite: bytes to the port as they are */
+    if (!raw_borrowed)
+      return kernel_error(0x4A9, "TermNotRaw:The port is not carrying a transfer");
+    if (!memcheck(s, s->r[1], s->r[2], false))
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    console_raw_write((const unsigned char *)(uintptr_t)s->r[1], s->r[2]);
+    return NULL;
+  case 14:                                 /* RawPurge: what has arrived, thrown away */
+    if (!raw_borrowed)
+      return kernel_error(0x4A9, "TermNotRaw:The port is not carrying a transfer");
+    console_raw_purge();
+    return NULL;
+  case 15: {                               /* RawRate: the port's rate for the transfer */
+    unsigned baud = (unsigned)s->r[1], was;
+
+    if (!raw_borrowed)
+      return kernel_error(0x4A9, "TermNotRaw:The port is not carrying a transfer");
+    if (baud == 0) {
+      /* Put back the rate the port had before the first change, or only
+       * say what it is now if nothing was changed. */
+      was = raw_rate_was != 0 ? console_raw_rate(raw_rate_was) : console_raw_rate(0);
+      raw_rate_was = 0;
+      s->r[0] = was;
+      return NULL;
+    }
+    was = console_raw_rate(0);
+    if (was == 0 || baud < 1200 || baud > 4000000)
+      return kernel_error(0x4AA, "TermBadRate:The serial port cannot be set to that rate");
+    if (raw_rate_was == 0)
+      raw_rate_was = was;
+    (void)console_raw_rate(baud);
+    s->r[0] = was;
+    return NULL;
+  }
   default:
     return kernel_error(0x4A4, "TermBadReason:Bad OS_Terminal call");
   }

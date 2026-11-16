@@ -1,0 +1,811 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* bcmvideo.c (cmhg.BCMVideoHdr): the display driver for the Pi, on
+ * GraphicsV (h.bcmvideo, Doc.Interface.Graphics).
+ *
+ * The ARM does not drive this display.  The VideoCore does, and every
+ * one of the things a display driver normally does by programming a
+ * video controller is done here by asking the VideoCore through the
+ * firmware's property mailbox, which the HAL owns (HAL.HAL_BCM2837
+ * c.video, with the kernel's OS_Screen between the two).
+ *
+ * That is the same division 32-bit RISC OS makes in its own BCMVideo
+ * (Video.HWSupport.BCMVideo): GraphicsV on top, messages to the
+ * VideoCore underneath.  What differs is how the messages are sent.
+ * That driver uses VCHIQ and the firmware's Dispmanx compositor, which
+ * is a subsystem of its own and needs firmware an emulator does not run;
+ * the property mailbox offers the same things directly, so that is what
+ * this uses:
+ *
+ *   the shape of the display   ask for one, and be told what was given
+ *   the framestore             where the pixels are
+ *   the pointer                the VideoCore draws it over the picture
+ *
+ * It claims GraphicsV and registers itself with OS_ScreenMode 64.  What
+ * a mode change means for everything already on the screen is the VDU
+ * module's and the desktop's to sort out, as on any machine
+ * (Video.Render.VDU c.modes).
+ *
+ * The reason numbers and their registers are RISC OS 5's, read out of
+ * Programmer.HdrSrc hdr.GraphicsV and Kernel.Docs.GraphicsV in the
+ * 32-bit source rather than remembered.
+ *
+ * Not here yet, and each wants more of the firmware: the monitor's EDID,
+ * so that the modes offered are what the monitor says it can show rather
+ * than what the firmware will accept; overlays; and V3D, which is a
+ * driver of its own.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bcmvideo.h"
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+#include "BCMVideoHdr.h"
+
+bcm_screen_t bcm_screen;
+
+/* GPU mode changes: 5.30's switch (s.BCMVideo:56-60, GPUMode, and
+ * BuiltinMDF = not GPUMode).  Off here (the coordinator's ruling (R),
+ * 13/11/2026), as 5.30 builds BCMVideo where the GPU cannot be asked for
+ * HDMI timings: a VIDC list's timings are never sent ("If GPU mode
+ * changes aren't available, we don't care what the VIDC list says",
+ * s.GPUMode:96-98), every framestore is shown scaled on the mode the
+ * display is running, and the monitor is described by the built-in mode
+ * file RPIMon (s.BCMVideo:333-336, 615-618) rather than by its EDID.  On:
+ * a list with timings the encoder can send is a modeset of the display to
+ * them, one it cannot send is shown scaled, and ScreenModes reads the
+ * EDID as the CMOS's MonitorType says. */
+#define GPU_MODE    0
+#define BUILTIN_MDF (!GPU_MODE)
+
+const void *Resources(void);
+
+static bool claimed;                      /* GraphicsV is ours */
+static bool        last_set;              /* a mode has been set through GV_SETMODE */
+static vidc_list_t last_timings;          /* and its list's timings */
+static bool registered;                   /* OS_ScreenMode 64 took us */
+static unsigned our_number;               /* the display number we were given */
+
+/* The vertical sync interrupt: 5.30's VSync_Handler (s.BCMVideo), on the
+ * HAL's flyback device (RISC OS 5's HAL_VideoFlybackDevice, entry 38) as
+ * the kernel's own HAL-driven VDU claims it (Kernel s.vdu.vdugrafhal,
+ * VduGrafHAL_VsyncIRQ): -1 while the firmware has the display, when the
+ * original's VSyncAvailable is 0 and the OS times itself. */
+#define EntryNo_HAL_IRQEnable          1
+#define EntryNo_HAL_IRQDisable         2
+#define EntryNo_HAL_IRQClear           3
+#define EntryNo_HAL_VideoFlybackDevice 38
+static int      vsync_device = -1;        /* claimed, or -1 */
+static uint64_t vsyncs;                   /* VSync events sent */
+
+static long hal(long entry, long a0)
+{
+  long result = -1;
+
+  if (_swix(OS_Hardware, _IN(0) | _INR(8, 9) | _OUT(0), a0, 0L, entry, &result) != NULL)
+    return -1;
+  return result;
+}
+
+/* The names this driver answers ReadInfo with. */
+static const char module_name[] = "BCMVideo";
+static const char driver_name[] = "VideoCore";
+static const char hardware_name[] = "Broadcom VideoCore IV";
+
+
+/* --- GraphicsV ------------------------------------------------------------ */
+
+extern void bcm_graphics_entry(void);
+
+/* --- the pointer ----------------------------------------------------------- */
+
+/* Whether the display will draw the pointer itself, asked once: the
+ * kernel passes it to the HAL, which asks the firmware
+ * (OS_Screen 6, and HAL.HAL_BCM2837 c.video). */
+static bool hardware_pointer(void)
+{
+  long answer = 0;
+
+  if (_swix(OS_Screen, _INR(0, 1) | _OUT(0), 6L, 0L, &answer) != NULL)
+    return false;
+  return answer != 0;
+}
+
+/* The pointer's colours, as GraphicsV gives them: entries 1 to 3 of the
+ * pointer palette, &BBGGRRSS (hdr.GraphicsV, GVPaletteType_Pointer),
+ * written by GV_WRITE_PALETTE(S) with type 2 as the original's
+ * CurPalette, which then says the image must be made again
+ * (s.GraphicsV, GV_WritePaletteEntry, HWPPalDirty). */
+static uint32_t pointer_palette[4] = {
+    0x00000000u,                          /* 0 is transparent */
+    0xFFFFFFFFu, 0xFF000000u, 0xFFFFFFFFu };
+static bool pointer_palette_dirty = true; /* HWPPalDirty: "just to make sure initial image gets sent" */
+
+/* A RISC OS pointer shape turned into what the display wants: two bits a
+ * pixel becomes ARGB, with 0 transparent (Kernel Docs.GraphicsV, the
+ * notes under "Update pointer"). */
+#define POINTER_SIDE 32u
+static uint32_t pointer_argb[POINTER_SIDE * POINTER_SIDE];
+
+/* The shape block GraphicsV 5 is given (Doc.Interface.Graphics): the
+ * width in bytes and the height as 32-bit RISC OS has them, then the
+ * buffer's address both ways round, widened to 64 bits because an
+ * address on this machine does not fit in a word. */
+typedef struct {
+  uint8_t  width;                         /* in bytes, not pixels */
+  uint8_t  height;
+  uint8_t  padding[6];
+  uint64_t logical;
+  uint64_t physical;
+} shape_t;
+
+/* The last shape given, so that a palette change can make the image
+ * again from it, as HWP_Update does from R3 when only HWPPalDirty is set
+ * (the kernel gives the shape on every call there; the VDU module gives
+ * it here only with bit 1, and keeps the buffer). */
+static shape_t last_shape;
+static int32_t last_x = -1, last_y = -1;
+static bool    last_shown;
+
+/* HWP_Update's image loop (s.HWPointer): every pixel through the
+ * palette, &BBGGRRSS byte-reversed to ARGB with alpha 255; "to avoid
+ * fringing caused by alpha blending, we fill all transparent pixels with
+ * the value of the last non-transparent pixel (just with an alpha of 0
+ * instead of 1)", starting from entry 1; and the rows below the shape
+ * are that colour, transparent. */
+static void make_image(const shape_t *shape)
+{
+  const uint8_t *bits = (const uint8_t *)(uintptr_t)shape->logical;
+  unsigned       across = shape->width * 4u;   /* 4 pixels to a byte */
+  unsigned       down = shape->height;
+  uint32_t       last = __builtin_bswap32(pointer_palette[1]);
+  unsigned       at = 0;
+
+  if (across > POINTER_SIDE) across = POINTER_SIDE;
+  if (down > POINTER_SIDE) down = POINTER_SIDE;
+  for (unsigned row = 0; row < down; row++)
+    for (unsigned col = 0; col < POINTER_SIDE; col++) {
+      unsigned entry = col < across
+                           ? (bits[row * shape->width + col / 4u] >> ((col % 4u) * 2u)) & 3u
+                           : 0u;
+
+      if (entry != 0)
+        last = __builtin_bswap32(pointer_palette[entry]) | 0xFF000000u;
+      else
+        last &= ~0xFF000000u;
+      pointer_argb[at++] = last;
+    }
+  last &= ~0xFF000000u;
+  while (at < POINTER_SIDE * POINTER_SIDE)
+    pointer_argb[at++] = last;
+}
+
+static int update_pointer(uint32_t flags, int32_t x, int32_t y,
+                          const void *shape_at)
+{
+  const shape_t *shape = (const shape_t *)shape_at;
+  bool           image = false;
+
+  if ((flags & 2u) != 0 && shape != NULL && shape->logical != 0) {
+    last_shape = *shape;
+    image = true;
+  }
+  /* HWPPalDirty taken and cleared in one go: a palette write on another
+   * CPU between a test and a clear would otherwise be lost, and the
+   * image left in the old colours (GV_WritePaletteEntry sets it after
+   * the entry, below; the VDU module then tells the pointer again). */
+  if (__atomic_exchange_n(&pointer_palette_dirty, false, __ATOMIC_ACQ_REL) &&
+      last_shape.logical != 0)
+    image = true;
+  if (image) {
+    make_image(&last_shape);
+    (void)_swix(OS_Screen, _INR(0, 6), 6L, 1L, (long)POINTER_SIDE, (long)POINTER_SIDE,
+                pointer_argb, 0L, 0L);
+  }
+  /* Where it is, and whether it shows at all: not sent again when
+   * neither has changed and the image has not ("bail out if there's no
+   * position update"). */
+  if (image || x != last_x || y != last_y || ((flags & 1u) != 0) != last_shown) {
+    (void)_swix(OS_Screen, _INR(0, 6), 6L, 2L, (long)((flags & 1u) != 0 ? 1 : 0),
+                0L, 0L, (long)x, (long)y);
+    last_x = x;
+    last_y = y;
+    last_shown = (flags & 1u) != 0;
+  }
+  return 0;                               /* claimed */
+}
+
+/* An eight bit mode's control list, as the original vets it
+ * (s.BCMVideo:1270-1307): NColour, where it is given, must be 255, and
+ * ModeFlags, where it is given, exactly ModeFlag_FullPalette, which is
+ * the one eight bit format the VideoCore has (GV_PIXEL_FORMATS).  Other
+ * depths are vetted as they were. */
+static bool vet_eight_bits(const vidc_list_t *list)
+{
+  if (list->depth != 3u)
+    return true;
+  const int32_t *at = list->control;
+
+  /* The list ends at -1; no list has more than a few dozen pairs. */
+  for (unsigned n = 0; n < 64 && at[0] != -1; n++, at += 2) {
+    if (at[0] == 15 && (uint32_t)at[1] != 255u)
+      return false;                       /* ControlList_NColour */
+    if (at[0] == 16 && (uint32_t)at[1] != 0x80u)
+      return false;                       /* ControlList_ModeFlags */
+  }
+  return true;
+}
+
+/* The vector: the reason is in the low 24 bits of R4 and the display
+ * number in the top 8.  A claimant that answers returns 0; one that does
+ * not returns 1 and the call goes on down to whoever else is there.
+ *
+ * Several reasons say "answered" by putting 0 in R4, which is how the
+ * caller tells an answer from a call nobody took (Video.UserI.ScrModes
+ * in the 32-bit source reads it exactly that way). */
+int bcm_graphics(_kernel_swi_regs *r, void *pw);
+int bcm_graphics(_kernel_swi_regs *r, void *pw)
+{
+  /* Bits 16 to 23 are the head or overlay (Video.Render.VideoOverlay
+   * doc.GraphicsV), masked out as GraphicsV_Handler does (s.GraphicsV). */
+  unsigned reason = (unsigned)r->r[4] & 0xFFFFu;
+  unsigned display = ((unsigned)r->r[4] >> 24) & 0xFFu;
+
+  (void)pw;
+  if (display != our_number || !bcm_screen.present)
+    return 1;                             /* not this driver's */
+
+  if (reason >= GV_CREATE_OVERLAY && reason <= GV_SET_OVERLAY_ZORDER)
+    return gv_overlay(reason, r);
+  switch (reason) {
+  case GV_DISPLAY_FEATURES:
+    /* What this driver can do: where the pixels are, and the pointer if
+     * the display hardware will draw it.  VSync events when the pixel
+     * valve's interrupt is ours (bcm_vsync), as the original's
+     * VSyncAvailable; otherwise GVDisplayFeature_NoVsyncIRQ and the OS
+     * times itself. */
+    r->r[0] = GV_FEATURE_SEPARATE_FRAME | (vsync_device < 0 ? GV_FEATURE_NO_VSYNC : 0u) |
+              (hardware_pointer() ? GV_FEATURE_HARDWARE_POINTER : 0u);
+    /* The depths a mode may have, 2^n bits a pixel, bit n: the three
+     * this driver accepts in VetMode2 and sets in SetMode, not only the
+     * one running now, which are the original's 8, 16 and 32 (s.GraphicsV,
+     * GV_DisplayFeatures). */
+    r->r[1] = (1u << 3) | (1u << 4) | (1u << 5);
+    r->r[2] = 16;                         /* what a buffer must be aligned to */
+    r->r[4] = 0;
+    return 0;
+
+  case GV_UPDATE_POINTER:
+    /* The pointer: R0 flags (bit 0 on, bit 1 the shape has changed), R1
+     * and R2 where it is, R3 the shape (Kernel Docs.GraphicsV, "Update
+     * pointer").  The shape is RISC OS's: two bits a pixel, padded out
+     * to 32 across, with 0 meaning transparent and 1 to 3 the pointer
+     * palette.  The display wants ARGB, so it is turned into that here
+     * and handed over (c.pointer). */
+    return update_pointer((uint32_t)r->r[0], (int32_t)r->r[1], (int32_t)r->r[2],
+                          (const void *)(uintptr_t)r->r[3]);
+
+  case GV_PIXEL_FORMATS: {
+    /* The pixel formats there are, as NColour, ModeFlags and Log2BPP
+     * words (hdr.GraphicsV, the GraphicsV_PixelFormats list format; the
+     * original's own list is s.GraphicsV, PixelFormats).  Eight bits is
+     * the original's first, NColour 255 with a full palette, which the
+     * VideoCore keeps (GV_WRITE_PALETTES below).  Sixteen bits is
+     * 565, ModeFlag_64k, and thirty-two is the usual &xBGR, each in both
+     * orders: the firmware gives one order whichever is asked for, the
+     * VDU module draws in the order it was given and says which in
+     * ModeFlags, so a mode asked for in either order is shown.  That a
+     * program asking for &xBGR may be given &xRGB is said in
+     * Doc.Interface.Graphics. */
+    static const uint32_t formats[][3] = {
+      { 255u,        0x80u,          3u },  /* ModeFlag_FullPalette: 256 colours, a palette */
+      { 65535u,      0x80u,          4u },  /* ModeFlag_64k */
+      { 65535u,      0x80u | 0x4000u, 4u }, /* ModeFlag_64k + DataFormatSub_RGB */
+      { 0xFFFFFFFFu, 0u,             5u },
+      { 0xFFFFFFFFu, 0x4000u,        5u }   /* ModeFlag_DataFormatSub_RGB */
+    };
+
+    r->r[0] = (long)(uintptr_t)formats;
+    r->r[1] = (long)(sizeof formats / sizeof formats[0]);
+    r->r[4] = 0;
+    return 0;
+  }
+
+  case GV_SET_BLANK:
+    /* GV_SetBlank (s.GraphicsV:149-156): R0 bit 0 set to blank, R1 the
+     * DPMS state.  The original keeps the state and sends it to the
+     * VideoCore at its next half-VSync (s.BCMVideo, MergeUpdate, tag
+     * FBBlank); the mailbox is the HAL's here, reached through the kernel
+     * (OS_Screen 15, HAL_VideoSetBlank), and sent now.  Answered (R4 = 0)
+     * as the original. */
+    (void)_swix(OS_Screen, _INR(0, 2), 15L, (long)((uint32_t)r->r[0] & 1u),
+                (long)(uint32_t)r->r[1]);
+    r->r[4] = 0;
+    return 0;
+
+  case GV_SET_DMA_ADDRESS:
+
+    /* GV_SetDMAAddress (s.GraphicsV:171-187): R0 which address
+     * generator, R1 the address.  Vrender is kept, as the original keeps
+     * it in vdu_init; Vinit is where the display starts, and is SetVinit
+     * (s.BCMVideo:1446-1477): the address as a row of the framestore,
+     * clamped to the rows there are below the display's height, and sent
+     * only if it moved.  The address is in the same space as reason 9's
+     * answer, which is the kernel's mapping of the framestore, so the
+     * kernel turns the row back into a physical address for the HAL
+     * (OS_Screen 11).  Answered either way (R4 = 0), as the original. */
+    if ((unsigned)r->r[0] == GVDAG_VRENDER) {
+      bcm_screen.vrender = (uint64_t)r->r[1];
+    } else if ((unsigned)r->r[0] == GVDAG_VINIT && bcm_screen.pitch != 0) {
+      uint64_t at = (uint64_t)r->r[1];
+      uint64_t row = at > bcm_screen.base ? (at - bcm_screen.base) / bcm_screen.pitch : 0;
+      uint64_t last = bcm_screen.size / bcm_screen.pitch > bcm_screen.height
+                          ? bcm_screen.size / bcm_screen.pitch - bcm_screen.height
+                          : 0;
+
+      if (row > last)
+        row = last;                       /* "Clamp" */
+      if (row != bcm_screen.yoff) {       /* "Same as current?" */
+        long took = 0;
+
+        if (_swix(OS_Screen, _INR(0, 2) | _OUT(0), 11L, 0L,
+                  (long)(row * bcm_screen.pitch), &took) == NULL && took != 0)
+          bcm_screen.yoff = (uint32_t)row;
+      }
+    }
+    r->r[4] = 0;
+    return 0;
+
+  case GV_FRAMESTORE:
+    /* Where the pixels are.  The address is the one the ARM uses, which
+     * is what the kernel mapped: this machine's framestore belongs to
+     * the VideoCore and the ARM reaches it through a mapping, so there
+     * is no useful physical address to give. */
+    r->r[0] = (long)bcm_screen.base;
+    r->r[1] = (long)bcm_screen.size;
+    r->r[4] = 0;                           /* an external framestore */
+    return 0;
+
+  case GV_READ_INFO: {
+    /* R0 says which item is wanted (hdr.GraphicsV, GVReadInfo_). */
+    switch ((unsigned)r->r[0]) {
+    case 0:                                /* the driver's version */
+      r->r[1] = 0x00010000;                /* 1.00, as BCD times &10000 */
+      break;
+    case 1: r->r[1] = (long)(uintptr_t)module_name; break;
+    case 2: r->r[1] = (long)(uintptr_t)driver_name; break;
+    case 3: r->r[1] = (long)(uintptr_t)hardware_name; break;
+    case 5: {
+      /* RI_MaxOverlays (s.GraphicsV): the word copied into the buffer at
+       * R1, R2 its size, R2 left as the room there was less 4. */
+      uint32_t max = GV_MAX_OVERLAYS;
+      uint8_t *to = (uint8_t *)(uintptr_t)r->r[1];
+      long     room = r->r[2];
+
+      for (long i = 0; i < 4 && i < room; i++)
+        to[i] = (uint8_t)(max >> (8 * i));
+      r->r[2] = room - 4;
+      break;
+    }
+    default:
+      return 1;                            /* an item this driver has not got */
+    }
+    r->r[4] = 0;
+    return 0;
+  }
+
+  case GV_VET_MODE2: {
+    /* Can this mode be shown, and where would its framestore be?  R0
+     * points at a VIDC list type 3 (h.bcmvideo), of which this driver
+     * reads the display sizes and the depth, as the 32-bit BCMVideo does
+     * in its own VetMode2.
+     *
+     * The VideoCore decides, not this driver: it is asked for a shape
+     * and gives what it can.  So any sensible shape at a depth this
+     * driver can be given is allowed through here, and GV_SETMODE finds
+     * out for certain.  Refusing everything but the mode already
+     * running, which is what a driver for a fixed framestore does, is
+     * what stopped the display manager changing anything on this
+     * machine.
+     *
+     * "Unknown" is the honest answer about the framestore: the VideoCore
+     * owns it and moves it when the mode changes, which is the case
+     * VetMode2 was added for. */
+    const vidc_list_t *list = (const vidc_list_t *)(uintptr_t)r->r[0];
+
+    long        could = 0;
+    vidc_list_t scaled;
+
+    if (!GPU_MODE && list != NULL && list->type == 3) {
+      /* No GPU mode changes: the size and depth only, shown scaled. */
+      scaled = *list;
+      scaled.pixel_rate = 0;
+      (void)_swix(OS_Screen, _INR(0, 2) | _OUT(0), 16L, (long)(uintptr_t)&scaled, 1L, &could);
+    } else if (list != NULL && list->type == 3 &&
+        _swix(OS_Screen, _INR(0, 2) | _OUT(0), 16L, (long)(uintptr_t)list, 1L, &could) == NULL &&
+        could == 0 && list->pixel_rate != 0) {
+      /* Timings the encoder cannot send (a numbered mode's PAL list at
+       * 8 MHz, Kernel s.vdu.vdumodes): the framestore shown scaled on
+       * the mode running, as 5.30's BCMVideo does with GPU mode changes
+       * unavailable ("we don't care what the VIDC list says",
+       * s.GPUMode:96-98; the framebuffer is HorizDisplaySize by
+       * VertiDisplaySize, scaled by Dispmanx, s.BCMVideo:1024-1142). */
+      scaled = *list;
+      scaled.pixel_rate = 0;
+      could = 0;
+      (void)_swix(OS_Screen, _INR(0, 2) | _OUT(0), 16L, (long)(uintptr_t)&scaled, 1L, &could);
+    }
+    if (list == NULL || list->type != 3 || !vet_eight_bits(list)) {
+      r->r[0] = GV_MODE_UNSUPPORTED;
+    } else if (list->h_display_size != 0u && list->h_display_size <= 4096u &&
+               /* no smaller limit, as 5.30's VetModeFromVIDCList has none
+                * (s.BCMVideo:1307-1330): CGA modes are 200 rows */
+               list->v_display_size != 0u && list->v_display_size <= 2160u &&
+               (list->depth == 3u || list->depth == 4u || list->depth == 5u) &&
+               /* and the display itself: where the HAL drives it, the
+                * timings must be ones its encoder can send (OS_Screen 16,
+                * asking only), or the framestore is shown scaled (above);
+                * where the firmware does, it decides */
+               could != 0) {
+      r->r[0] = GV_FRAMESTORE_UNKNOWN;
+    } else {
+      r->r[0] = GV_MODE_UNSUPPORTED;
+    }
+    r->r[4] = 0;
+    return 0;
+  }
+
+  case GV_IICOP: {
+    /* GV_IICOp (s.GraphicsV:325-385): reads of the EDID only, device &A1,
+     * block by block.  R0 bits 0 to 15 the offset, 16 to 23 the device;
+     * R1 the buffer, R2 how many bytes.  Out R0 0 or an IIC status
+     * (IICStatus_NoACK 2, IICStatus_Error 5), R1 moved on past what was
+     * read, R2 how many were not. */
+    uint32_t offset = (uint32_t)r->r[0] & 0xFFFFu;
+    long     got = -1;
+
+    if ((((uint32_t)r->r[0] >> 16) & 0xFFu) != 0xA1u) {
+      r->r[0] = 2;                         /* "Only reads of EDID please" */
+      r->r[4] = 0;
+      return 0;
+    }
+    if (r->r[2] != 0 &&
+        _swix(OS_Screen, _INR(0, 3) | _OUT(0), 17L, (long)offset, r->r[1], r->r[2], &got) != NULL)
+      got = -2;
+    if (r->r[2] == 0) {
+      r->r[0] = 0;
+    } else if (got < 0) {
+      r->r[0] = got == -1 ? 2 : 5;
+    } else {
+      r->r[1] += got;
+      r->r[2] -= got;
+      r->r[0] = r->r[2] == 0 ? 0 : 2;
+    }
+    r->r[4] = 0;
+    return 0;
+  }
+
+  case GV_SETMODE: {
+    /* Ask the VideoCore for a display of this shape.  R0 points at the
+     * VIDC list; the kernel does the asking, because it is the
+     * kernel that has to map whatever framestore comes back and forget
+     * the old one (OS_Screen 5, Kernel c.screen).
+     *
+     * What comes back is kept here, so that the framestore and features
+     * reasons answer about the display that is now running. */
+    const vidc_list_t *list = (const vidc_list_t *)(uintptr_t)r->r[0];
+    long base = 0, size = 0, width = 0, height = 0, pitch = 0;
+    unsigned want_depth;
+
+    if (list == NULL || list->type != 3)
+      return 1;                            /* not a mode this driver knows */
+    want_depth = list->depth;
+    if (list->h_display_size == bcm_screen.width &&
+        list->v_display_size == bcm_screen.height &&
+        (1u << want_depth) == bcm_screen.depth &&
+        (!last_set || (list->pixel_rate == last_timings.pixel_rate &&
+                       list->h_sync_width == last_timings.h_sync_width &&
+                       list->h_back_porch == last_timings.h_back_porch &&
+                       list->h_front_porch == last_timings.h_front_porch &&
+                       list->v_sync_width == last_timings.v_sync_width &&
+                       list->v_back_porch == last_timings.v_back_porch &&
+                       list->v_front_porch == last_timings.v_front_porch &&
+                       list->sync_polarity == last_timings.sync_polarity))) {
+      r->r[4] = 0;
+      return 0;                            /* already showing it */
+    }
+    /* The whole list goes to the kernel (OS_Screen 16): where the HAL
+     * drives the display it sets the list's timings, as a RISC OS 5
+     * driver programs its video controller from them; where the
+     * firmware does, the size and depth are what it is asked for. */
+    {
+      /* Timings the encoder cannot send are shown scaled on the mode
+       * running, as VetMode2 above said they would be. */
+      long        could = 0;
+      vidc_list_t scaled = *list;
+
+      if (!GPU_MODE) {
+        scaled.pixel_rate = 0;               /* no GPU mode changes: never the timings */
+      } else if (list->pixel_rate != 0 &&
+          _swix(OS_Screen, _INR(0, 2) | _OUT(0), 16L, (long)(uintptr_t)list, 1L, &could) ==
+              NULL &&
+          could == 0) {
+        scaled.pixel_rate = 0;
+        printf("BCMVideo: %u by %u: the encoder cannot send this mode's timings (%u kHz); "
+               "the framestore is shown scaled on the mode running\n",
+               (unsigned)list->h_display_size, (unsigned)list->v_display_size,
+               (unsigned)list->pixel_rate);
+      }
+      if (_swix(OS_Screen, _INR(0, 2) | _OUTR(0, 4), 16L, (long)(uintptr_t)&scaled, 0L, &base,
+                &size, &width, &height, &pitch) != NULL)
+        return 1;                            /* the display would not */
+    }
+    bcm_screen.base = (uint64_t)base;
+    bcm_screen.size = (uint32_t)size;
+    bcm_screen.width = (uint32_t)width;
+    bcm_screen.height = (uint32_t)height;
+    bcm_screen.pitch = (uint32_t)pitch;
+    bcm_screen.depth = 1u << want_depth;
+    bcm_screen.yoff = 0;                   /* the HAL shows a new one from its top */
+    last_timings = *list;                  /* the words up to the control list */
+    last_set = true;
+    r->r[4] = 0;
+    return 0;
+  }
+
+  case GV_WRITE_PALETTE:
+  case GV_WRITE_PALETTES:
+    /* GV_WritePaletteEntry and GV_WritePaletteEntries (s.GraphicsV:240-
+     * 303): R0 the type, then for one entry R1 the colour as &BBGGRRSS
+     * and R2 its number, and for several R1 the block, R2 the first and
+     * R3 how many.  At eight bits a pixel the normal palette is the
+     * VideoCore's, set through the kernel (OS_Screen 13, which hands it
+     * to the HAL's mailbox; the original's SetPalette, s.BCMVideo:1483).
+     * At other depths the original takes the same entries as a gamma
+     * table (SetGamma), which the firmware's own framestore here has
+     * none of, so that is not answered and the VDU module goes on as
+     * before.  The pointer's colours are kept for the image made for the
+     * VideoCore (above). */
+    if ((unsigned)r->r[0] == 2u) {
+      /* GVPaletteType_Pointer: into CurPalette, and the image made
+       * again at the next update (s.GraphicsV, GV_WritePaletteEntry and
+       * GV_WritePaletteEntries, label 50). */
+      if (reason == GV_WRITE_PALETTE) {
+        if ((uint64_t)r->r[2] < 4u)
+          pointer_palette[r->r[2]] = (uint32_t)r->r[1];
+      } else {
+        const uint32_t *from = (const uint32_t *)(uintptr_t)r->r[1];
+
+        for (uint64_t i = 0; i < (uint64_t)r->r[3]; i++)
+          if ((uint64_t)r->r[2] + i < 4u)
+            pointer_palette[r->r[2] + i] = from[i];
+      }
+      __atomic_store_n(&pointer_palette_dirty, true, __ATOMIC_RELEASE);
+      r->r[4] = 0;
+      return 0;
+    }
+    if ((unsigned)r->r[0] != 0 || bcm_screen.depth != 8)
+      return 1;
+    if (reason == GV_WRITE_PALETTE) {
+      uint32_t colour = (uint32_t)r->r[1];
+
+      if (_swix(OS_Screen, _INR(0, 4), 13L, 0L, (long)(uint32_t)r->r[2], 1L,
+                &colour) != NULL)
+        return 1;
+    } else {
+      if ((unsigned)r->r[3] == 0) {
+        r->r[4] = 0;                       /* "Zero palette entries" */
+        return 0;
+      }
+      if (_swix(OS_Screen, _INR(0, 4), 13L, 0L, (long)(uint32_t)r->r[2],
+                (long)(uint32_t)r->r[3], (long)r->r[1]) != NULL)
+        return 1;
+    }
+    r->r[4] = 0;
+    return 0;
+
+  case GV_READ_PALETTE:
+    /* GV_ReadPaletteEntry (s.GraphicsV:305-323): R1 the colour the VDU
+     * module keeps for an entry, &BBGGRRSS, given back as the display
+     * will really show it.  "Under the hood, the firmware uses dispmanx
+     * to implement the default framebuffer, and dispmanx is limited to
+     * 16 bit palette entries (565 format)": each gun's top bits are
+     * copied down into the bits 565 drops, as the original does. */
+    if ((unsigned)r->r[0] != 0 || bcm_screen.depth != 8)
+      return 1;
+    {
+      uint32_t c = (uint32_t)r->r[1], t;
+
+      t = c & 0xE0000000u;               /* blue: five bits kept */
+      c = (c & ~0x07000000u) | (t >> 5);
+      t = c & 0x00C00000u;               /* green: six */
+      c = (c & ~0x00030000u) | (t >> 6);
+      t = c & 0x0000E000u;               /* red: five */
+      c = (c & ~0x00000700u) | (t >> 5);
+      r->r[1] = c;
+    }
+    r->r[4] = 0;
+    return 0;
+
+  default:
+    return 1;                              /* not this driver's business */
+  }
+}
+
+/* VSync_Handler (s.BCMVideo): the interrupt cleared, and the VSync event
+ * sent to the OS along GraphicsV with this driver's number, R4 =
+ * display << 24 | GraphicsV_VSync.  HAL_IRQClear of the flyback device
+ * clears it at the pixel valve and makes any commit waiting for the
+ * vblank (HAL.HAL_BCM2837 c.crtc and c.hvs), so a program woken by the
+ * event finds the flip it asked for already given to the display. */
+int bcm_vsync(_kernel_swi_regs *r, void *pw);
+int bcm_vsync(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  (void)hal(EntryNo_HAL_IRQClear, vsync_device);
+  vsyncs++;
+  (void)_swix(OS_CallAVector, _IN(4) | _IN(9), (long)((our_number << 24) | GV_VSYNC),
+              (long)GraphicsV);
+  return 0;
+}
+
+/* --- the module ----------------------------------------------------------- */
+
+static void say(const char *line)
+{
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+_kernel_oserror *bcm_init(const char *cmd_tail, int podule_base, void *pw);
+_kernel_oserror *bcm_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  _kernel_oserror *e;
+  long             base = 0, size = 0, width = 0, height = 0, pitch = 0, depth = 0,
+                   order = 0;
+  long             number = 0;
+  char             line[160];
+
+  (void)cmd_tail;
+  (void)podule_base;
+  (void)pw;
+
+  /* What the firmware left running.  The kernel asked the HAL for it
+   * before the MMU was on and has it mapped (OS_Screen). */
+  e = _swix(OS_Screen, _IN(0) | _OUTR(0, 6), 0L, &base, &size, &width, &height,
+            &pitch, &depth, &order);
+  if (e != NULL) {
+    say("BCMVideo: this machine has no framestore the firmware set up");
+    return NULL;                          /* not an error: there is just no display */
+  }
+  bcm_screen.base = (uint64_t)base;
+  bcm_screen.size = (uint32_t)size;
+  bcm_screen.width = (uint32_t)width;
+  bcm_screen.height = (uint32_t)height;
+  bcm_screen.pitch = (uint32_t)pitch;
+  bcm_screen.depth = (uint32_t)depth;
+  bcm_screen.order = (uint32_t)order;
+  bcm_screen.present = true;
+
+  if ((e = _swix(OS_Claim, _INR(0, 2), (long)GraphicsV, bcm_graphics_entry, 0L)) != NULL) {
+    say("BCMVideo: GraphicsV could not be claimed, so there is no driver");
+    return e;
+  }
+  claimed = true;
+
+  /* Offer the driver to the OS, and be told which display it is. */
+  e = _swix(OS_ScreenMode, _INR(0, 1) | _OUT(0), 64L, module_name, &number);
+  if (e != NULL) {
+    say("BCMVideo: the OS would not register the driver");
+    (void)_swix(OS_Release, _INR(0, 2), (long)GraphicsV, bcm_graphics_entry, 0L);
+    claimed = false;
+    return e;
+  }
+  our_number = (unsigned)number;
+  registered = true;
+
+  /* The built-in mode file, after the driver is registered (s.BCMVideo:
+   * 607-618, BuiltinMDF): RPIMon, carried as this module's own resource
+   * (Resources.BCMVideo.RPIMon, from 5.30's BCMVideo Resources). */
+  if (BUILTIN_MDF) {
+    resourcefiles_register(Resources());
+    if ((e = _swix(OS_CLI, _IN(0), "LoadModeFile Resources:Resources.BCMVideo.RPIMon")) != NULL) {
+      snprintf(line, sizeof line, "BCMVideo: the built-in mode file RPIMon did not load: %s",
+               e->errmess);
+      say(line);
+    } else {
+      say("BCMVideo: the built-in mode file RPIMon is the monitor's description (no GPU mode "
+          "changes: every mode shown scaled)");
+    }
+  }
+
+  /* The VSync interrupt, if the display has one, claimed, cleared and
+   * enabled (Kernel s.vdu.vdugrafhal:217-229), before the driver starts. */
+  {
+    extern void bcm_vsync_entry(void);
+    long device = hal(EntryNo_HAL_VideoFlybackDevice, -1L);
+
+    if (device >= 0 &&
+        _swix(OS_ClaimDeviceVector, _INR(0, 2), device, bcm_vsync_entry, 0L) == NULL) {
+      vsync_device = (int)device;
+      (void)hal(EntryNo_HAL_IRQClear, device);
+      (void)hal(EntryNo_HAL_IRQEnable, device);
+    }
+  }
+
+  snprintf(line, sizeof line,
+           "BCMVideo: display %u, %u by %u, %u bits for each pixel, %s first; "
+           "modes from the VideoCore, pointer %s, VSync %s",
+           our_number, (unsigned)bcm_screen.width, (unsigned)bcm_screen.height,
+           (unsigned)bcm_screen.depth, bcm_screen.order != 0 ? "red" : "blue",
+           hardware_pointer() ? "drawn by the VideoCore"
+                              : "drawn by the VDU module",
+           vsync_device >= 0 ? "from the pixel valve's interrupt" : "none (the OS times itself)");
+  say(line);
+
+  /* Make it the one in use, which is what puts the screen behind the
+   * vector rather than behind the kernel. */
+  if ((e = _swix(OS_ScreenMode, _INR(0, 1), 65L, number)) != NULL)
+    say("BCMVideo: the driver registered but could not be started");
+  return NULL;
+}
+
+_kernel_oserror *bcm_final(int fatal, int podule, void *pw);
+_kernel_oserror *bcm_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (registered) {
+    (void)_swix(OS_ScreenMode, _INR(0, 1), 66L, (long)our_number);   /* stop */
+    (void)_swix(OS_ScreenMode, _INR(0, 1), 67L, (long)our_number);   /* deregister */
+    registered = false;
+  }
+  gv_overlay_final();
+  if (vsync_device >= 0) {
+    extern void bcm_vsync_entry(void);
+
+    (void)hal(EntryNo_HAL_IRQDisable, vsync_device);
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)vsync_device, bcm_vsync_entry, 0L);
+    vsync_device = -1;
+  }
+  if (claimed) {
+    (void)_swix(OS_Release, _INR(0, 2), (long)GraphicsV, bcm_graphics_entry, 0L);
+    claimed = false;
+  }
+  if (BUILTIN_MDF)
+    resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+/* ResourceFS restarting: RPIMon registered again (Service_ResourceFSStarting). */
+void bcm_service(int service_number, _kernel_swi_regs *r, void *pw);
+void bcm_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (BUILTIN_MDF)
+    resourcefiles_service(service_number, r, Resources());
+}

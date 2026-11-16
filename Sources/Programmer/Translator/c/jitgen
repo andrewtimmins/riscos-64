@@ -1,0 +1,1336 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* jitgen.c: a basic block of 32-bit ARM code made into AArch64 (h.jitgen;
+ * ReadMe, "The JIT").
+ *
+ * What each instruction does is the interpreter's (c.arm), which is cited
+ * to the ARM ARM (DDI 0406C) and is the reference; the instruction classes
+ * are decoded on the same bits as its table (c.arm classify), so the JIT
+ * and the interpreter never disagree about which instruction a word is.
+ * Anything not translated here is left to the interpreter: the block ends
+ * before it (gen returns NO, having written nothing).  A case of an
+ * instruction that is translated but not this time (a computed branch to
+ * an odd address, a halfword at an odd address) leaves through a stub to
+ * the interpreter at that instruction before anything is written, and the
+ * interpreter does it.
+ *
+ * Only the 32-bit configuration is translated (c.jit does not run blocks
+ * otherwise), so R15 read is always the instruction's address plus 8, and
+ * a write of R15 is BXWritePC (c.arm bx_write_pc). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "a64.h"
+#include "jitgen.h"
+
+#define X0  0u
+#define X16 16u
+#define X17 17u
+#define X25 25u
+#define X26 26u
+#define X27 27u
+#define X28 28u
+#define ZR  A64_ZR
+
+#define STUBS_MAX (3u * JITGEN_MAX)
+
+/* gen's answers. */
+enum { NO, OK, END };
+
+/* The shifter's carry out, for a logical instruction with S (A8.4.2):
+ * the C flag as it is, 0, 1, or bit 0 of W28. */
+enum { C_SAME, C_ZERO, C_ONE, C_REG };
+
+enum { STUB_INTERPRET, STUB_CODE, STUB_LIMIT };
+
+typedef struct {
+  uint32_t *branch;           /* the branch to the stub, to be pointed at it */
+  unsigned  kind;
+  uint32_t  pc;               /* the instruction */
+  unsigned  done;             /* instructions done when it is taken */
+  unsigned  reg;              /* STUB_CODE: the register with the address written */
+  unsigned  size;             /* and the bytes */
+} stub_t;
+
+typedef struct {
+  const jitgen_env_t *env;
+  a64_t              *e;
+  uint32_t            pc;     /* the instruction being translated */
+  unsigned            index;  /* its index in the block */
+  stub_t              stubs[STUBS_MAX];
+  unsigned            nstubs;
+  bool                bad;    /* out of stubs or slots */
+  bool                stubs_out; /* this instruction wanted more stubs than are left */
+  bool                in_instruction; /* one stub is kept back for the block's exit */
+  unsigned            steps_base; /* instructions already counted into X24 (after an inline SWI) */
+} gen_t;
+
+static inline uint32_t ror32(uint32_t v, unsigned n)
+{
+  n &= 31;
+  return n == 0 ? v : v >> n | v << (32 - n);
+}
+
+static inline unsigned hreg(unsigned n)
+{
+  return JIT_HREG(n);
+}
+
+static inline void put(gen_t *g, uint32_t word)
+{
+  a64(g->e, word);
+}
+
+/* A branch to a stub that leaves the block (emitted at its end). */
+static void to_stub(gen_t *g, uint32_t branch, unsigned kind, unsigned done, unsigned reg,
+                    unsigned size)
+{
+  stub_t *s;
+
+  /* One stub is kept back for the block's own exit (exit_direct's limit
+   * check): an instruction that would take it ends the block before
+   * itself (instruction), rather than failing the whole block, which
+   * left runs of stores and LDM/STMs to the interpreter one at a time
+   * (Impression Style's unpacker, 11/11/2026). */
+  if (g->nstubs + (g->in_instruction ? 1u : 0u) >= STUBS_MAX) {
+    g->stubs_out = true;
+    g->bad = true;
+    return;
+  }
+  s = &g->stubs[g->nstubs++];
+  s->branch = g->e->p;
+  s->kind = kind;
+  s->pc = g->pc;
+  s->done = done;
+  s->reg = reg;
+  s->size = size;
+  put(g, branch);
+}
+
+/* The instruction goes to the interpreter if bit of register r is set
+ * (an interworking branch, an odd halfword address): nothing has been
+ * written yet. */
+static void interpret_if_bit(gen_t *g, unsigned r, unsigned bit)
+{
+  to_stub(g, a64_tbnz(r, bit, 0), STUB_INTERPRET, g->index, 0, 0);
+}
+
+static void steps(gen_t *g, unsigned done)
+{
+  if (done > g->steps_base)
+    put(g, a64_add_x_imm(JIT_R_STEPS, JIT_R_STEPS, done - g->steps_base));
+}
+
+static void branch_to(gen_t *g, const uint32_t *target, bool link);
+
+/* SVC (A8.8.228) in the block: the SWI stub (c.jit) runs it through the
+ * hook and comes back to the next instruction when it may, so a run of
+ * SWIs (Impression Style's start-up: 683k of its 720k interpreter
+ * hand-offs) stays in one block.  X24 is brought up to date first and
+ * reloaded after: the stub counts the SWI. */
+static int swi_inline(gen_t *g, uint32_t i)
+{
+  if (g->env->swi == NULL || g->env->check || (i >> 28) != A64_AL)
+    return NO;                              /* a conditional SVC's count would be skipped with it */
+  steps(g, g->index);
+  a64_mov32(g->e, JIT_R_PC, g->pc);
+  a64_mov32(g->e, JIT_R_EXTRA, i & 0xFFFFFFu);
+  branch_to(g, g->env->swi, true);
+  g->steps_base = g->index + 1;
+  return OK;
+}
+
+static void branch_to(gen_t *g, const uint32_t *target, bool link)
+{
+  int64_t words = a64_words_to(g->e, target);
+
+  if (words < -(1 << 25) || words >= (1 << 25)) {
+    g->bad = true;
+    return;
+  }
+  put(g, link ? a64_bl((int32_t)words) : a64_b((int32_t)words));
+}
+
+/* With a limit (h.jitgen limited): back to the dispatcher at target (or
+ * at W0, for a computed branch) once X24 has reached it. */
+static void limit_check(gen_t *g, uint32_t target, bool computed)
+{
+  stub_t *s;
+
+  if (!g->env->limited)
+    return;
+  put(g, a64_ldr_x_imm(X16, JIT_R_JIT, g->env->limit));
+  put(g, a64_sub_x(X16, X16, JIT_R_STEPS));
+  to_stub(g, a64_tbnz(X16, 63, 0), STUB_LIMIT, 0, computed ? X0 : ZR, 0);
+  if (g->nstubs != 0) {
+    s = &g->stubs[g->nstubs - 1];
+    s->pc = target;
+  }
+}
+
+/* Leave for guest address target through a slot of its own. */
+static void exit_direct(gen_t *g, uint32_t target, unsigned done)
+{
+  jit_slot_t *slot = g->env->slot(g->env->ctx, target);
+  uint64_t    at = (uint64_t)(uintptr_t)slot;
+
+  if (slot == NULL) {
+    g->bad = true;
+    return;
+  }
+  steps(g, done);
+  limit_check(g, target, false);
+  put(g, a64_adrp(X17, a64_here(g->e), at));
+  put(g, a64_add_x_imm(X17, X17, at & 0xFFF));
+  put(g, a64_ldr_x_imm(X16, X17, 0));
+  put(g, a64_br(X16));
+}
+
+/* Leave for the guest address in W0, whose low two bits are clear. */
+static void exit_indirect(gen_t *g, unsigned done)
+{
+  steps(g, done);
+  limit_check(g, 0, true);
+  branch_to(g, g->env->indirect, false);
+}
+
+/* W0 is a value written to R15 (BXWritePC): bit 0 set is Thumb, the
+ * interpreter's; otherwise the branch, with bits 1:0 clear. */
+static void exit_bx(gen_t *g)
+{
+  unsigned immr, imms;
+
+  (void)a64_bitmask32(0xFFFFFFFCu, &immr, &imms);
+  put(g, a64_log_imm(A64_AND, X0, X0, immr, imms));
+  exit_indirect(g, g->index + 1);
+}
+
+/* Guest register n as an operand: R15 is the instruction's address plus
+ * 8 (A2.3.1), made in scratch. */
+static unsigned operand(gen_t *g, unsigned n, unsigned scratch)
+{
+  if (n == 15) {
+    /* In the 26-bit configuration the PC alone, its PSR bits 0 (c.arm
+     * reg: Rn of a data-processing instruction, the base of a load or
+     * store; ADR and LDR Rt, [PC, #n]). */
+    a64_mov32(g->e, scratch, g->env->r26 ? (g->pc + 8) & 0x03FFFFFCu : g->pc + 8);
+    return scratch;
+  }
+  return hreg(n);
+}
+
+/* A value in W0 written to R15 with the PSR in the 26-bit configuration
+ * (c.arm arm_write_r15: MOVS PC, R14, LDMFD SP!, {..., PC}^): in User26
+ * only N, Z, C and V change (write_psr26), and that is what is done
+ * here; a privileged mode's write (I, F and the mode too) is the
+ * interpreter's, found at run time from the CPSR's mode bits. */
+static void psr26_check(gen_t *g)           /* before anything of the instruction is done */
+{
+  unsigned immr, imms;
+
+  put(g, a64_ldr_w_imm(X17, JIT_R_CTX, g->env->cpsr_off));
+  (void)a64_bitmask32(0xFu, &immr, &imms);
+  put(g, a64_log_imm(A64_AND, X17, X17, immr, imms));
+  to_stub(g, a64_cbnz(X17, 0), STUB_INTERPRET, g->index, 0, 0);
+}
+
+static void exit_psr26(gen_t *g)
+{
+  unsigned immr, imms;
+
+  (void)a64_bitmask32(0xF0000000u, &immr, &imms);
+  put(g, a64_log_imm(A64_AND, X16, X0, immr, imms));
+  put(g, a64_msr_nzcv(X16));
+  (void)a64_bitmask32(0x03FFFFFCu, &immr, &imms);
+  put(g, a64_log_imm(A64_AND, X0, X0, immr, imms));
+  exit_indirect(g, g->index + 1);
+}
+
+/* A value in W0 written to R15 without the PSR in the 26-bit
+ * configuration (c.arm bx_write_pc: MOV PC, R14, LDMFD SP!, {..., PC}):
+ * bits 25:2, the PSR as it is. */
+static void exit_pc26(gen_t *g)
+{
+  unsigned immr, imms;
+
+  (void)a64_bitmask32(0x03FFFFFCu, &immr, &imms);
+  put(g, a64_log_imm(A64_AND, X0, X0, immr, imms));
+  exit_indirect(g, g->index + 1);
+}
+
+/* "check": the store of size bytes at the address in W(r) is logged
+ * before it is made. */
+static void log_store(gen_t *g, unsigned r, unsigned size)
+{
+  if (!g->env->check)
+    return;
+  if (r != X26)
+    put(g, a64_mov(X26, r));
+  put(g, a64_movz(X27, size, 0));
+  branch_to(g, g->env->log, true);
+}
+
+/* After a store of size bytes at the address in W(r): if code was
+ * translated from the 16 bytes there (the code map, c.jit), leave at the
+ * next instruction to have it thrown away.  at is the register whose 16
+ * bytes are looked up (r, or another word's address for a store that
+ * reaches into the next 16). */
+static void code_check(gen_t *g, unsigned at, unsigned r, unsigned size)
+{
+  put(g, a64_lsr(X17, at, JIT_GRANULE));
+  put(g, a64_ldst_uxtw(A64_LDRB, X17, JIT_R_CODEMAP, X17, false));
+  to_stub(g, a64_cbnz(X17, 0), STUB_CODE, g->index + 1, r, size);
+}
+
+/* ---- N, Z and C for the logical instructions -------------------------- */
+
+/* N and Z from W(result), C as carry says, V as it was (A8.8.13 and the
+ * other logical instructions with S): AArch64's ANDS clears C and V, so
+ * the flags are put together and written with MSR. */
+static void logical_flags(gen_t *g, unsigned result, int carry)
+{
+  unsigned immr, imms;
+
+  put(g, a64_mrs_nzcv(X25));
+  put(g, a64_log_sr(A64_ANDS, false, ZR, result, result, A64_LSL, 0));
+  put(g, a64_mrs_nzcv(X27));
+  put(g, a64_lsr(X25, X25, 28));
+  if (carry == C_SAME) {
+    put(g, a64_bfi(X27, X25, 28, 2));                     /* C and V as they were */
+  } else {
+    put(g, a64_bfi(X27, X25, 28, 1));                     /* V as it was */
+    if (carry == C_ONE) {
+      (void)a64_bitmask32(0x20000000u, &immr, &imms);
+      put(g, a64_log_imm(A64_ORR, X27, X27, immr, imms));
+    } else if (carry == C_REG)
+      put(g, a64_bfi(X27, X28, 29, 1));
+  }
+  put(g, a64_msr_nzcv(X27));
+}
+
+/* ---- Data processing (A5.2.1, A5.2.3) ----------------------------------- */
+
+enum { AND, EOR, SUB, RSB, ADD, ADC, SBC, RSC, TST, TEQ, CMP, CMN, ORR, MOV, BIC, MVN };
+
+typedef struct {
+  bool     imm;               /* a constant, value */
+  uint32_t value;
+  unsigned reg, shift, amount;/* else W(reg) shifted, as AArch64's shifted-register forms */
+  int      carry;             /* the shifter's carry out */
+} op2_t;
+
+/* The immediate's shift (A8.4.1) of a constant, with its carry out. */
+static uint32_t shift_const(uint32_t v, unsigned type, unsigned amount, int *carry)
+{
+  switch (type) {
+  case 0:
+    if (amount == 0) {
+      *carry = C_SAME;
+      return v;
+    }
+    *carry = (v >> (32 - amount)) & 1 ? C_ONE : C_ZERO;
+    return v << amount;
+  case 1:
+    if (amount == 0) {
+      *carry = v >> 31 ? C_ONE : C_ZERO;
+      return 0;
+    }
+    *carry = (v >> (amount - 1)) & 1 ? C_ONE : C_ZERO;
+    return v >> amount;
+  case 2:
+    if (amount == 0) {
+      *carry = v >> 31 ? C_ONE : C_ZERO;
+      return (uint32_t)((int32_t)v >> 31);
+    }
+    *carry = (v >> (amount - 1)) & 1 ? C_ONE : C_ZERO;
+    return (uint32_t)((int32_t)v >> amount);
+  default:                                  /* ROR; RRX is not asked for */
+    *carry = (v >> (amount - 1)) & 1 ? C_ONE : C_ZERO;
+    return ror32(v, amount);
+  }
+}
+
+/* The register-shifted register form (A5.2.2; c.arm shift_reg): Rm
+ * shifted by the bottom byte of Rs, into W16, its carry out into W28.
+ * The shift is made 64 bits wide so that 32 and more come out as A8.4.2
+ * has them: LSL and LSR shift by up to 63 (all of 32 to 255 give 0, and
+ * so does 63), ASR by up to 63 (the sign), with the carry the bit next
+ * past the result; ROR is modulo 32 and its carry the result's bit 31.
+ * R15 as any of them is UNPREDICTABLE: the interpreter's. */
+static int operand2_register_shift(gen_t *g, uint32_t i, bool carry, op2_t *o)
+{
+  unsigned rm = i & 15, rs = (i >> 8) & 15, type = (i >> 5) & 3;
+  unsigned h = hreg(rm);
+  uint32_t *zero, *big;
+
+  if (rm == 15 || rs == 15 || ((i >> 16) & 15) == 15 || ((i >> 12) & 15) == 15)
+    return NO;
+  if (carry) {                              /* an amount of 0: C as it is */
+    put(g, a64_mrs_nzcv(X28));
+    put(g, a64_ubfx(X28, X28, 29, 1));
+  }
+  put(g, a64_ubfm(X17, hreg(rs), 0, 7));    /* UXTB W17, Rs */
+  if (type != 3) {
+    put(g, a64_lsr(X27, X17, 6));           /* 64 to 255 as 63 */
+    big = g->e->p;
+    put(g, a64_cbz(X27, 0));
+    put(g, a64_movz(X17, 63, 0));
+    if (!a64_patch(big, g->e->p))
+      g->bad = true;
+  }
+  switch (type) {
+  case 0:                                   /* LSL: the result low, the carry bit 32 */
+    put(g, a64_lslv_x(X0, h, X17));
+    put(g, a64_mov(X16, X0));
+    break;
+  case 1:                                   /* LSR: Rm in the top half; the carry bit 31 */
+    put(g, a64_ubfm_x(X0, h, 32, 31));      /* LSL X0, Xm, #32 */
+    put(g, a64_lsrv_x(X0, X0, X17));
+    put(g, a64_ubfm_x(X16, X0, 32, 63));    /* LSR X16, X0, #32 */
+    break;
+  case 2:                                   /* ASR: the same, signed */
+    put(g, a64_sbfm_x(X0, h, 0, 31));       /* SXTW */
+    put(g, a64_ubfm_x(X0, X0, 32, 31));     /* LSL #32 */
+    put(g, a64_asrv_x(X0, X0, X17));
+    put(g, a64_ubfm_x(X16, X0, 32, 63));
+    put(g, a64_mov(X16, X16));
+    break;
+  default:                                  /* ROR, modulo 32 */
+    put(g, a64_rorv(X16, h, X17));
+    break;
+  }
+  if (carry) {
+    zero = g->e->p;
+    put(g, a64_cbz(X17, 0));
+    if (type == 0)
+      put(g, a64_ubfm_x(X28, X0, 32, 32));  /* UBFX X28, X0, #32, #1 */
+    else if (type == 3)
+      put(g, a64_ubfx(X28, X16, 31, 1));
+    else
+      put(g, a64_ubfx(X28, X0, 31, 1));
+    if (!a64_patch(zero, g->e->p))
+      g->bad = true;
+  }
+  o->imm = false;
+  o->reg = X16;
+  o->shift = A64_LSL;
+  o->amount = 0;
+  o->carry = C_REG;
+  return OK;
+}
+
+/* The second operand (A5.2.1 "shifter operand"; c.arm op_dp_imm and
+ * op_dp_reg), with the carry out made into W28 if carry is wanted. */
+static int operand2(gen_t *g, uint32_t i, bool imm_form, bool carry, op2_t *o)
+{
+  unsigned rm, type, amount, h;
+
+  if (!imm_form && (i & 0x10))
+    return operand2_register_shift(g, i, carry, o);
+  if (imm_form) {                           /* ARMExpandImm_C (A5.2.4) */
+    unsigned rotation = 2 * ((i >> 8) & 15);
+    o->imm = true;
+    o->value = ror32(i & 0xFF, rotation);
+    o->carry = rotation == 0 ? C_SAME : (o->value >> 31) ? C_ONE : C_ZERO;
+    return OK;
+  }
+  rm = i & 15;
+  type = (i >> 5) & 3;
+  amount = (i >> 7) & 31;
+  if (rm == 15) {
+    if (type == 3 && amount == 0)
+      return NO;                            /* RRX of R15: C goes in; the interpreter's */
+    o->imm = true;
+    o->value = shift_const(g->pc + 8, type, amount, &o->carry);
+    return OK;
+  }
+  h = hreg(rm);
+  o->imm = false;
+  o->reg = h;
+  o->shift = A64_LSL;
+  o->amount = 0;
+  o->carry = C_SAME;
+  switch (type) {
+  case 0:                                   /* LSL */
+    if (amount != 0) {
+      o->amount = amount;
+      o->carry = C_REG;
+      if (carry)
+        put(g, a64_ubfx(X28, h, 32 - amount, 1));
+    }
+    break;
+  case 1:                                   /* LSR; 0 means 32 */
+    o->carry = C_REG;
+    if (amount != 0) {
+      o->shift = A64_LSR;
+      o->amount = amount;
+      if (carry)
+        put(g, a64_ubfx(X28, h, amount - 1, 1));
+    } else {
+      if (carry)
+        put(g, a64_ubfx(X28, h, 31, 1));
+      o->imm = true;
+      o->value = 0;
+    }
+    break;
+  case 2:                                   /* ASR; 0 means 32 */
+    o->carry = C_REG;
+    if (amount != 0) {
+      o->shift = A64_ASR;
+      o->amount = amount;
+      if (carry)
+        put(g, a64_ubfx(X28, h, amount - 1, 1));
+    } else {
+      if (carry)
+        put(g, a64_ubfx(X28, h, 31, 1));
+      put(g, a64_asr(X16, h, 31));
+      o->reg = X16;
+    }
+    break;
+  default:                                  /* ROR; 0 means RRX */
+    o->carry = C_REG;
+    if (amount != 0) {
+      o->shift = A64_ROR;
+      o->amount = amount;
+      if (carry)
+        put(g, a64_ubfx(X28, h, amount - 1, 1));
+    } else {
+      if (carry)
+        put(g, a64_ubfx(X28, h, 0, 1));
+      put(g, a64_mrs_nzcv(X16));            /* C:Rm>>1 */
+      put(g, a64_ubfx(X16, X16, 29, 1));
+      put(g, a64_extr(X16, X16, h, 1));
+      o->reg = X16;
+    }
+    break;
+  }
+  return OK;
+}
+
+/* The operand in a register of its own, unshifted (in W16 if it has to be
+ * made). */
+static unsigned op2_register(gen_t *g, const op2_t *o)
+{
+  if (o->imm) {
+    a64_mov32(g->e, X16, o->value);
+    return X16;
+  }
+  if (o->amount == 0)
+    return o->reg;
+  put(g, a64_log_sr(A64_ORR, false, X16, ZR, o->reg, o->shift, o->amount));
+  return X16;
+}
+
+/* ADD, SUB, CMP, CMN and with S: one AArch64 instruction (NZCV are
+ * ARM's, C being NOT borrow for both). */
+static void add_sub(gen_t *g, bool sub, bool s, unsigned rd, unsigned ra, const op2_t *o)
+{
+  if (o->imm) {
+    uint32_t v = o->value;
+    if (v < 0x1000u)
+      put(g, a64_addsub_imm(sub, s, rd, ra, v, false));
+    else if ((v & 0xFFFu) == 0 && v < 0x1000000u)
+      put(g, a64_addsub_imm(sub, s, rd, ra, v >> 12, true));
+    else if (!s && (0u - v) < 0x1000u)
+      put(g, a64_addsub_imm(!sub, false, rd, ra, 0u - v, false));
+    else {
+      a64_mov32(g->e, X16, v);
+      put(g, a64_addsub_sr(sub, s, rd, ra, X16, A64_LSL, 0));
+    }
+  } else if (o->shift == A64_ROR) {
+    put(g, a64_ror(X16, o->reg, o->amount));
+    put(g, a64_addsub_sr(sub, s, rd, ra, X16, A64_LSL, 0));
+  } else
+    put(g, a64_addsub_sr(sub, s, rd, ra, o->reg, o->shift, o->amount));
+}
+
+static int data_processing(gen_t *g, uint32_t i, bool imm_form)
+{
+  unsigned op = (i >> 21) & 15, rn = (i >> 16) & 15, rd = (i >> 12) & 15;
+  bool     s = (i >> 20) & 1;
+  bool     test = op >= TST && op <= CMN;
+  bool     logical = op == AND || op == EOR || op == TST || op == TEQ || op == ORR || op == MOV ||
+                     op == BIC || op == MVN;
+  unsigned ra = ZR, dest;
+  op2_t    o;
+  bool     psr26 = rd == 15 && !test && s && g->env->r26;
+
+  if (rd == 15 && !test && s && !g->env->r26)
+    return NO;                              /* SUBS PC, LR and the rest: exception returns */
+  if (psr26) {
+    s = false;                              /* the flags come from the value (exit_psr26) */
+    psr26_check(g);
+  }
+  if (operand2(g, i, imm_form, s && logical, &o) != OK)
+    return NO;
+  if (op != MOV && op != MVN)
+    ra = operand(g, rn, X17);
+  /* The result: a test's goes nowhere (W0 for the logical ones, whose N
+   * and Z are made from it), a write of R15 to W0 for the branch. */
+  if (test)
+    dest = logical ? X0 : ZR;
+  else if (rd == 15)
+    dest = X0;
+  else
+    dest = hreg(rd);
+
+  switch (op) {
+  case ADD:
+  case CMN:
+    add_sub(g, false, s, dest, ra, &o);
+    break;
+  case SUB:
+  case CMP:
+    add_sub(g, true, s, dest, ra, &o);
+    break;
+  case RSB:
+    put(g, a64_addsub_sr(true, s, dest, op2_register(g, &o), ra, A64_LSL, 0));
+    break;
+  case ADC:
+    put(g, a64_adc(false, s, dest, ra, op2_register(g, &o)));
+    break;
+  case SBC:
+    put(g, a64_adc(true, s, dest, ra, op2_register(g, &o)));
+    break;
+  case RSC:
+    put(g, a64_adc(true, s, dest, op2_register(g, &o), ra));
+    break;
+  default: {                                /* the logical ones */
+    unsigned opc = op == EOR || op == TEQ ? A64_EOR : op == ORR || op == MOV || op == MVN ? A64_ORR
+                                                                                    : A64_AND;
+    bool     invert = op == BIC || op == MVN;
+    unsigned immr, imms;
+    if (op == MOV || op == MVN)
+      ra = ZR;
+    if (o.imm) {
+      uint32_t v = invert ? ~o.value : o.value;
+      if (op == MOV || op == MVN)
+        a64_mov32(g->e, dest, v);
+      else if (a64_bitmask32(v, &immr, &imms))
+        put(g, a64_log_imm(opc, dest, ra, immr, imms));
+      else {
+        a64_mov32(g->e, X16, v);
+        put(g, a64_log_sr(opc, false, dest, ra, X16, A64_LSL, 0));
+      }
+    } else
+      put(g, a64_log_sr(opc, invert, dest, ra, o.reg, o.shift, o.amount));
+    if (s)
+      logical_flags(g, dest, o.carry);
+    break;
+  }
+  }
+  if (rd == 15 && !test) {                  /* ALUWritePC (A2.3.1): a branch */
+    if (psr26)
+      exit_psr26(g);
+    else if (g->env->r26)
+      exit_pc26(g);
+    else {
+      interpret_if_bit(g, X0, 0);
+      exit_bx(g);
+    }
+    return END;
+  }
+  return OK;
+}
+
+/* MOVW, MOVT (A8.8.102, A8.8.106). */
+static int move_wide(gen_t *g, uint32_t i, bool top)
+{
+  unsigned rd = (i >> 12) & 15, imm16 = ((i >> 4) & 0xF000) | (i & 0xFFF);
+
+  if (rd == 15)
+    return NO;
+  put(g, top ? a64_movk(hreg(rd), imm16, 1) : a64_movz(hreg(rd), imm16, 0));
+  return OK;
+}
+
+/* ---- Miscellaneous (A5.2.12) -------------------------------------------- */
+
+/* BX, BXJ (as BX), BLX (register): c.arm op_bx and op_blx_reg. */
+static int branch_exchange(gen_t *g, uint32_t i, bool link)
+{
+  unsigned rm = i & 15;
+
+  if (rm == 15 || g->env->r26)
+    return NO;                              /* 26-bit: a write of the PC alone (c.arm bx_write_pc) */
+  put(g, a64_mov(X0, hreg(rm)));            /* read before LR is written */
+  interpret_if_bit(g, X0, 0);
+  if (link)
+    a64_mov32(g->e, hreg(14), g->pc + 4);
+  exit_bx(g);
+  return END;
+}
+
+static int count_leading_zeros(gen_t *g, uint32_t i)
+{
+  unsigned rd = (i >> 12) & 15, rm = i & 15;
+
+  if (rd == 15 || rm == 15)
+    return NO;
+  put(g, a64_clz(hreg(rd), hreg(rm)));
+  return OK;
+}
+
+/* ---- Multiplies (A5.2.5): c.arm op_mul ---------------------------------- */
+
+static int multiply(gen_t *g, uint32_t i)
+{
+  unsigned op = (i >> 21) & 7, rdhi = (i >> 16) & 15, rdlo = (i >> 12) & 15;
+  unsigned m = (i >> 8) & 15, n = i & 15;
+  bool     s = (i >> 20) & 1;
+
+  if (rdhi == 15 || m == 15 || n == 15)
+    return NO;
+  switch (op) {
+  case 0:                                   /* MUL */
+    put(g, a64_madd(hreg(rdhi), hreg(n), hreg(m), ZR));
+    break;
+  case 1:                                   /* MLA */
+    if (rdlo == 15)
+      return NO;
+    put(g, a64_madd(hreg(rdhi), hreg(n), hreg(m), hreg(rdlo)));
+    break;
+  case 3:                                   /* MLS; with S, UNDEFINED */
+    if (rdlo == 15 || s)
+      return NO;
+    put(g, a64_msub(hreg(rdhi), hreg(n), hreg(m), hreg(rdlo)));
+    break;
+  case 4: case 5: case 6: case 7: {         /* UMULL, UMLAL, SMULL, SMLAL */
+    bool sgn = op >= 6, acc = op & 1;
+    if (s || rdlo == 15)
+      return NO;
+    if (acc) {
+      put(g, a64_ubfm_x(X17, hreg(rdhi), 32, 31));        /* LSL X17, Xhi, #32 */
+      put(g, a64_orr_x_sr(X17, X17, hreg(rdlo), 0));
+    }
+    put(g, sgn ? a64_smaddl(X16, hreg(n), hreg(m), acc ? X17 : ZR)
+               : a64_umaddl(X16, hreg(n), hreg(m), acc ? X17 : ZR));
+    put(g, a64_mov(hreg(rdlo), X16));
+    put(g, a64_ubfm_x(X16, X16, 32, 63));                 /* LSR X16, X16, #32 */
+    put(g, a64_mov(hreg(rdhi), X16));
+    return OK;
+  }
+  default:                                  /* UMAAL */
+    return NO;
+  }
+  if (s)                                    /* N and Z; C and V as they were (ARMv5 on) */
+    logical_flags(g, hreg(rdhi), C_SAME);
+  return OK;
+}
+
+/* ---- Loads and stores --------------------------------------------------- */
+
+/* The address of a load or store: the offset address (base plus or minus
+ * the offset) in W16 unless it is the base, and which register has the
+ * address the access is made at. */
+typedef struct {
+  unsigned base;              /* W(base): Rn's value */
+  unsigned offset_addr;       /* W(offset_addr): the base plus or minus the offset */
+  unsigned addr;              /* W(addr): where the access is */
+  bool     wback;             /* Rn takes offset_addr afterwards */
+} address_t;
+
+static void address(gen_t *g, uint32_t i, unsigned rn, bool reg_form, unsigned rm, unsigned type,
+                    unsigned amount, uint32_t imm, address_t *a)
+{
+  bool p = (i >> 24) & 1, u = (i >> 23) & 1, w = (i >> 21) & 1;
+
+  a->base = operand(g, rn, X17);
+  a->wback = !p || w;
+  if (!reg_form && imm == 0)
+    a->offset_addr = a->base;
+  else {
+    if (reg_form)
+      put(g, a64_addsub_sr(!u, false, X16, a->base, hreg(rm), type, amount));
+    else
+      put(g, a64_addsub_imm(!u, false, X16, a->base, imm, false));
+    a->offset_addr = X16;
+  }
+  a->addr = p ? a->offset_addr : a->base;
+  if (a->offset_addr == a->base)
+    a->wback = false;                       /* written back unchanged */
+}
+
+/* The address of a store, somewhere the writeback cannot change it, for
+ * the check after it. */
+static unsigned stable(gen_t *g, const address_t *a, unsigned rn)
+{
+  if ((a->wback && a->addr == hreg(rn)) || a->addr == X17) {
+    put(g, a64_mov(X26, a->addr));
+    return X26;
+  }
+  return a->addr;
+}
+
+static void writeback(gen_t *g, const address_t *a, unsigned rn)
+{
+  if (a->wback)
+    put(g, a64_mov(hreg(rn), a->offset_addr));
+}
+
+/* LDR, STR, LDRB, STRB (A5.3; c.arm load_store) and their unprivileged
+ * forms, which every mode makes as the plain ones here. */
+static int load_store(gen_t *g, uint32_t i, bool reg_form)
+{
+  bool      p = (i >> 24) & 1, b = (i >> 22) & 1, w = (i >> 21) & 1, l = (i >> 20) & 1;
+  unsigned  rn = (i >> 16) & 15, rt = (i >> 12) & 15, rm = i & 15;
+  unsigned  type = (i >> 5) & 3, amount = (i >> 7) & 31, immr, imms;
+  address_t a;
+
+  if (rn == 15 && (!p || w))
+    return NO;                              /* UNPREDICTABLE writeback of the PC */
+  if (reg_form) {
+    if (rm == 15)
+      return NO;
+    if (type == 3 || (type != 0 && amount == 0))
+      return NO;                            /* ROR, RRX, LSR #32, ASR #32: the interpreter's */
+  }
+  address(g, i, rn, reg_form, rm, type, amount, i & 0xFFF, &a);
+  (void)a64_bitmask32(0xFFFFFFFCu, &immr, &imms);
+
+  if (l) {
+    unsigned t = rt == 15 ? X0 : hreg(rt);
+    if (b)
+      put(g, a64_ldst_uxtw(A64_LDRB, t, JIT_R_MEM, a.addr, false));
+    else {
+      /* The aligned word, rotated right by 8 times the address's low two
+       * bits (v5 A4.1.23). */
+      put(g, a64_ubfm(X26, a.addr, 29, 1));               /* UBFIZ W26, Wa, #3, #2 */
+      put(g, a64_log_imm(A64_AND, X17, a.addr, immr, imms));
+      put(g, a64_ldst_uxtw(A64_LDRW, t, JIT_R_MEM, X17, false));
+      put(g, a64_rorv(t, t, X26));
+    }
+    if (rt == 15) {                         /* LoadWritePC */
+      interpret_if_bit(g, X0, 0);
+      writeback(g, &a, rn);
+      exit_bx(g);
+      return END;
+    }
+    if (rn != rt)                           /* the load wins if it is the base */
+      writeback(g, &a, rn);
+    return OK;
+  } else {
+    unsigned v = rt == 15 ? X25 : hreg(rt), at;
+    if (rt == 15)
+      a64_mov32(g->e, X25, g->pc + 8);      /* PCStoreValue */
+    if (b) {
+      at = stable(g, &a, rn);
+      log_store(g, at, 1);
+      put(g, a64_ldst_uxtw(A64_STRB, v, JIT_R_MEM, at, false));
+    } else {
+      at = X26;
+      put(g, a64_log_imm(A64_AND, X26, a.addr, immr, imms));     /* v5 A4.1.99 */
+      log_store(g, at, 4);
+      put(g, a64_ldst_uxtw(A64_STRW, v, JIT_R_MEM, at, false));
+    }
+    writeback(g, &a, rn);
+    code_check(g, at, at, b ? 1 : 4);
+    return OK;
+  }
+}
+
+/* LDRH, STRH, LDRSB, LDRSH, LDRD, STRD (A5.2.8; c.arm op_extra_ls). */
+static int extra_load_store(gen_t *g, uint32_t i)
+{
+  bool      imm = (i >> 22) & 1, l = (i >> 20) & 1;
+  unsigned  rn = (i >> 16) & 15, rt = (i >> 12) & 15, rm = i & 15, op2 = (i >> 5) & 3;
+  uint32_t  offset = ((i >> 4) & 0xF0) | (i & 15);
+  bool      p = (i >> 24) & 1, w = (i >> 21) & 1;
+  address_t a;
+
+  if (rn == 15 && (!p || w))
+    return NO;
+  if (!imm && rm == 15)
+    return NO;
+  if (rt == 15)
+    return NO;                              /* a load of the PC, or a store of it */
+  if (!l && op2 != 1 && ((rt & 1) || rt == 14))
+    return NO;                              /* LDRD, STRD: Rt even, Rt+1 not the PC */
+  address(g, i, rn, !imm, rm, A64_LSL, 0, offset, &a);
+
+  if (op2 == 1 || (l && op2 == 3)) {        /* the halfwords: at an odd address, bytes */
+    interpret_if_bit(g, a.addr, 0);
+    if (l) {
+      put(g, a64_ldst_uxtw(op2 == 1 ? A64_LDRH : A64_LDRSH, hreg(rt), JIT_R_MEM, a.addr, false));
+      if (rn != rt)
+        writeback(g, &a, rn);
+    } else {
+      unsigned at = stable(g, &a, rn);
+      log_store(g, at, 2);
+      put(g, a64_ldst_uxtw(A64_STRH, hreg(rt), JIT_R_MEM, at, false));
+      writeback(g, &a, rn);
+      code_check(g, at, at, 2);
+    }
+    return OK;
+  }
+  if (l && op2 == 2) {                      /* LDRSB */
+    put(g, a64_ldst_uxtw(A64_LDRSB, hreg(rt), JIT_R_MEM, a.addr, false));
+    if (rn != rt)
+      writeback(g, &a, rn);
+    return OK;
+  }
+  /* LDRD (op2 2) and STRD (op2 3): two words, which are made as they
+   * stand only at a word-aligned address. */
+  interpret_if_bit(g, a.addr, 0);
+  interpret_if_bit(g, a.addr, 1);
+  put(g, a64_mov(X28, a.addr));                           /* the second word not past 4 GB */
+  put(g, a64_add_x_imm(X28, X28, 4));
+  interpret_if_bit(g, X28, 32);
+  if (op2 == 2) {
+    put(g, a64_add_x_uxtw(X17, JIT_R_MEM, a.addr));
+    put(g, a64_ldp_w(X25, X27, X17, 0));
+    writeback(g, &a, rn);
+    put(g, a64_mov(hreg(rt), X25));
+    put(g, a64_mov(hreg(rt + 1), X27));
+  } else {
+    unsigned at = stable(g, &a, rn);
+    put(g, a64_add_x_uxtw(X17, JIT_R_MEM, at));
+    log_store(g, at, 8);
+    put(g, a64_stp_w(hreg(rt), hreg(rt + 1), X17, 0));
+    writeback(g, &a, rn);
+    code_check(g, at, at, 8);
+    code_check(g, X28, at, 8);
+  }
+  return OK;
+}
+
+/* LDM and STM without ^ (A5.5; c.arm op_ldm_stm). */
+static int load_store_multiple(gen_t *g, uint32_t i)
+{
+  bool     p = (i >> 24) & 1, u = (i >> 23) & 1, s = (i >> 22) & 1, w = (i >> 21) & 1;
+  bool     l = (i >> 20) & 1;
+  unsigned rn = (i >> 16) & 15, list = i & 0xFFFF, n = (unsigned)__builtin_popcount(list);
+  unsigned regs[16], dest[16], k, count = 0, immr, imms;
+  int      start;
+
+  /* With ^ in the 26-bit configuration, in User26 (psr26_check, before
+   * anything is written): LDM {..., PC}^ (exit_psr26), and LDM or STM
+   * without the PC, which are the User registers and in User mode the
+   * current ones, the base written back as the mode's (c.arm op_ldm_stm,
+   * "LDM (User registers)": Impression's LDMFD R13!, {...}^ pops).  STM
+   * {..., PC}^ (the PC and the PSR) and ^ in the 32-bit configuration
+   * stay the interpreter's. */
+  if ((s && !(g->env->r26 && (!(list & 0x8000u) || l))) || n == 0 || rn == 15)
+    return NO;
+  for (k = 0; k < 16; k++)
+    if (list & (1u << k))
+      regs[count++] = k;
+  /* The lowest register at the lowest address (A8.8.58 and the rest). */
+  start = u ? (p ? 4 : 0) : (p ? -(int)(4 * n) : -(int)(4 * n) + 4);
+  if (start >= 0)
+    put(g, a64_addsub_imm(false, false, X26, hreg(rn), (unsigned)start, false));
+  else
+    put(g, a64_addsub_imm(true, false, X26, hreg(rn), (unsigned)-start, false));
+  (void)a64_bitmask32(0xFFFFFFFCu, &immr, &imms);
+  put(g, a64_log_imm(A64_AND, X26, X26, immr, imms));
+  /* The last word's address, in X28: if the words go past 4 GB they wrap
+   * round to 0 (the interpreter's addresses are 32 bits), which the
+   * interpreter does. */
+  put(g, a64_add_x_imm(X28, X26, 4 * n - 4));
+  interpret_if_bit(g, X28, 32);
+  if (s)
+    psr26_check(g);                         /* LDM {..., PC}^: User26 only, before any load */
+  put(g, a64_add_x_uxtw(X17, JIT_R_MEM, X26));
+  if (w)                                    /* the base written back */
+    put(g, a64_addsub_imm(!u, false, X16, hreg(rn), 4 * n, false));
+
+  if (!l) {
+    log_store(g, X26, 4 * n);
+    if (list & 0x8000)
+      a64_mov32(g->e, X25, g->pc + 8);      /* PCStoreValue */
+    for (k = 0; k < count; k++)
+      dest[k] = regs[k] == 15 ? X25 : hreg(regs[k]);
+    for (k = 0; k < count; k++) {
+      if (k + 1 < count) {
+        put(g, a64_stp_w(dest[k], dest[k + 1], X17, (int)(4 * k)));
+        k++;
+      } else
+        put(g, a64_str_w_imm(dest[k], X17, 4 * k));
+    }
+    if (w)
+      put(g, a64_mov(hreg(rn), X16));
+    /* Every 16 bytes the words cover: the first word's, each 16 on, and
+     * the last word's. */
+    code_check(g, X26, X26, 4 * n);
+    for (unsigned off = 1u << JIT_GRANULE; off < 4 * n - 4; off += 1u << JIT_GRANULE) {
+      put(g, a64_addsub_imm(false, false, X28, X26, off, false));
+      code_check(g, X28, X26, 4 * n);
+    }
+    put(g, a64_addsub_imm(false, false, X28, X26, 4 * n - 4, false));
+    code_check(g, X28, X26, 4 * n);
+    return OK;
+  }
+  /* The PC into W0, the base (if loaded) into W25 until every load is
+   * done, so that a fault leaves the base as it was. */
+  for (k = 0; k < count; k++)
+    dest[k] = regs[k] == 15 ? X0 : regs[k] == rn ? X25 : hreg(regs[k]);
+  /* The PC first (it is the last word): an interworking branch goes to the
+   * interpreter before any register is written. */
+  if (list & 0x8000) {
+    put(g, a64_ldr_w_imm(X0, X17, 4 * (count - 1)));
+    if (!g->env->r26)
+      interpret_if_bit(g, X0, 0);
+    count--;
+  }
+  for (k = 0; k < count; k++) {
+    if (k + 1 < count) {
+      put(g, a64_ldp_w(dest[k], dest[k + 1], X17, (int)(4 * k)));
+      k++;
+    } else
+      put(g, a64_ldr_w_imm(dest[k], X17, 4 * k));
+  }
+  if (list & (1u << rn))
+    put(g, a64_mov(hreg(rn), X25));         /* the load wins over the writeback */
+  else if (w)
+    put(g, a64_mov(hreg(rn), X16));
+  if (list & 0x8000) {
+    if (s)
+      exit_psr26(g);
+    else if (g->env->r26)
+      exit_pc26(g);
+    else
+      exit_bx(g);
+    return END;
+  }
+  return OK;
+}
+
+/* ---- Branches (A5.5) ---------------------------------------------------- */
+
+static int branch(gen_t *g, uint32_t i)     /* B A8.8.18, BL A8.8.25 */
+{
+  int32_t  offset = (int32_t)(i << 8) >> 6;
+  uint32_t mask = g->env->r26 ? 0x03FFFFFCu : ~3u;  /* c.arm branch_write_pc, pc_mask */
+
+  if ((i & (1u << 24)) && g->env->r26) {
+    /* R14 is the PC and the PSR (c.arm psr26): N, Z, C and V from the
+     * flags, I and F (CPSR bits 7 and 6) at 27 and 26, the mode's low two
+     * bits at 1:0. */
+    put(g, a64_mrs_nzcv(X16));
+    put(g, a64_ldr_w_imm(X17, JIT_R_CTX, g->env->cpsr_off));
+    put(g, a64_ubfx(X0, X17, 6, 2));
+    put(g, a64_log_sr(A64_ORR, false, X16, X16, X0, A64_LSL, 26));
+    put(g, a64_ubfx(X17, X17, 0, 2));
+    put(g, a64_log_sr(A64_ORR, false, X16, X16, X17, A64_LSL, 0));
+    a64_mov32(g->e, hreg(14), (g->pc + 4) & mask);
+    put(g, a64_log_sr(A64_ORR, false, hreg(14), hreg(14), X16, A64_LSL, 0));
+  } else if (i & (1u << 24)) {
+    a64_mov32(g->e, hreg(14), g->pc + 4);
+  }
+  exit_direct(g, (g->pc + 8 + (uint32_t)offset) & mask, g->index + 1);
+  return END;
+}
+
+/* The 26-bit configuration: whether i may name R15 anywhere (as Rn, Rd,
+ * Rs or Rm, or in a register list), which the interpreter then runs,
+ * since R15 there is the PC and the PSR (DDI 0100E A8.2).  Erring on the
+ * side of yes: a field that is a shift or an immediate and happens to be
+ * 15 sends a harmless instruction to the interpreter too.  B and BL are
+ * translated (branch). */
+static bool names_r15_26(uint32_t i)
+{
+  unsigned op1 = (i >> 25) & 7, op = (i >> 21) & 15;
+  bool     rn = ((i >> 16) & 15) == 15, rd = ((i >> 12) & 15) == 15;
+  bool     test = op >= 8 && op <= 11;
+
+  switch (op1) {
+  case 0:
+    /* Rn is the PC alone (operand); Rm and Rs are the PC and the PSR,
+     * the interpreter's.  Rd: a plain write of the PC (exit_pc26) or
+     * one with the PSR (exit_psr26); a test with Rd 15 (TEQP and the
+     * rest, or the MRS/MSR space without S) is the interpreter's. */
+    if ((i & 0x10u) != 0)                   /* a register shift (Rs, and Rn is PC + 12), and
+                                             * the multiplies, SWP and the extra loads and stores */
+      return rn || rd || ((i >> 8) & 15) == 15 || (i & 15) == 15;
+    return (i & 15) == 15 || (rd && test);
+  case 1:
+    return rd && test;
+  case 2:
+    return rd;                              /* LDR PC and STR PC: the interpreter's */
+  case 3:
+    return rd || (i & 15) == 15;
+  case 4:
+    return rn || ((i & 0x8000u) != 0 && !(i & (1u << 20)));  /* STM {..., PC}: PC + PSR */
+  case 5:
+    return false;
+  case 7:
+    return (i & (1u << 24)) == 0;           /* SVC names no register; the coprocessors stay out */
+  default:
+    return true;
+  }
+}
+
+/* ---- Media (A5.4) ------------------------------------------------------- */
+
+/* SXTB, UXTB, SXTH, UXTH and their add forms, REV, REV16, RBIT (A5.4.3;
+ * c.arm op_pack).  Everything else there is the interpreter's. */
+static int pack(gen_t *g, uint32_t i)
+{
+  unsigned op1 = (i >> 20) & 7, op2 = (i >> 5) & 7, rn = (i >> 16) & 15, rd = (i >> 12) & 15;
+  unsigned rm = i & 15, rotation = 8 * ((i >> 10) & 3), src, to;
+
+  if (rd == 15 || rm == 15)
+    return NO;
+  if ((op2 & 1) == 0 && (op1 & 2))
+    return NO;                              /* SSAT, USAT */
+  if (op2 == 3 && (op1 == 2 || op1 == 3 || op1 == 6 || op1 == 7)) {
+    bool half = op1 & 1, sgn = (op1 & 4) == 0;
+    src = hreg(rm);
+    if (rotation != 0) {
+      put(g, a64_ror(X16, src, rotation));
+      src = X16;
+    }
+    to = rn == 15 ? hreg(rd) : X16;
+    put(g, sgn ? a64_sbfm(to, src, 0, half ? 15 : 7) : a64_ubfm(to, src, 0, half ? 15 : 7));
+    if (rn != 15)
+      put(g, a64_addsub_sr(false, false, hreg(rd), hreg(rn), X16, A64_LSL, 0));
+    return OK;
+  }
+  if (op1 == 3 && op2 == 1) {
+    put(g, a64_rev(hreg(rd), hreg(rm)));
+    return OK;
+  }
+  if (op1 == 3 && op2 == 5) {
+    put(g, a64_rev16(hreg(rd), hreg(rm)));
+    return OK;
+  }
+  if (op1 == 7 && op2 == 1) {
+    put(g, a64_rbit(hreg(rd), hreg(rm)));
+    return OK;
+  }
+  return NO;
+}
+
+/* SBFX, UBFX, BFC, BFI (c.arm op_media_rest); USAD8 and UDF are the
+ * interpreter's. */
+static int bit_field(gen_t *g, uint32_t i)
+{
+  unsigned op1 = (i >> 20) & 31, op2 = (i >> 5) & 7, rd = (i >> 12) & 15, rn = i & 15;
+  unsigned lsb = (i >> 7) & 31, field = (i >> 16) & 31;
+
+  if (rd == 15)
+    return NO;
+  if (((op1 & 0x1E) == 0x1A || (op1 & 0x1E) == 0x1E) && (op2 & 3) == 2) {
+    unsigned width = field + 1;
+    if (lsb + width > 32 || rn == 15)
+      return NO;
+    put(g, (op1 & 0x1E) == 0x1A ? a64_sbfm(hreg(rd), hreg(rn), lsb, lsb + width - 1)
+                                : a64_ubfm(hreg(rd), hreg(rn), lsb, lsb + width - 1));
+    return OK;
+  }
+  if ((op1 & 0x1E) == 0x1C && (op2 & 3) == 0) {
+    if (field < lsb)
+      return NO;
+    put(g, a64_bfi(hreg(rd), rn == 15 ? ZR : hreg(rn), lsb, field - lsb + 1));
+    return OK;
+  }
+  return NO;
+}
+
+/* ---- One instruction ---------------------------------------------------- */
+
+/* The classes as c.arm classify finds them, on bits 27:20 and 7:4. */
+static int body(gen_t *g, uint32_t i)
+{
+  unsigned op1 = (i >> 25) & 7, dp_op1 = (i >> 20) & 0x1F, low = (i >> 4) & 15;
+  bool     misc_space = (dp_op1 & 0x19) == 0x10;
+
+  switch (op1) {
+  case 0:
+    if (!misc_space && (low & 1) == 0)
+      return data_processing(g, i, false);
+    if (!misc_space && (low & 9) == 1)
+      return data_processing(g, i, false);  /* register-shifted register */
+    if (misc_space && (low & 8) == 0) {
+      unsigned mop = (dp_op1 >> 1) & 3, op2 = low & 7;
+      if ((op2 == 1 || op2 == 2) && mop == 1)
+        return branch_exchange(g, i, false);
+      if (op2 == 3 && mop == 1)
+        return branch_exchange(g, i, true);
+      if (op2 == 1 && mop == 3)
+        return count_leading_zeros(g, i);
+      return NO;                            /* MRS, MSR, the saturating adds, BKPT */
+    }
+    if (misc_space && (low & 9) == 8)
+      return NO;                            /* halfword multiplies */
+    if (low == 9)
+      return (dp_op1 & 0x10) == 0 ? multiply(g, i) : NO;  /* SWP, the exclusives */
+    if (low == 0xB || low == 0xD || low == 0xF)
+      return extra_load_store(g, i);
+    return NO;
+  case 1:
+    if (dp_op1 == 0x10)
+      return move_wide(g, i, false);
+    if (dp_op1 == 0x14)
+      return move_wide(g, i, true);
+    if ((dp_op1 & 0x1B) == 0x12 || misc_space)
+      return NO;                            /* MSR (immediate), the hints */
+    return data_processing(g, i, true);
+  case 2:
+    return load_store(g, i, false);
+  case 3:
+    if ((low & 1) == 0)
+      return load_store(g, i, true);
+    if ((dp_op1 & 0x18) == 0x08)
+      return pack(g, i);
+    if ((dp_op1 & 0x18) == 0x18)
+      return bit_field(g, i);
+    return NO;                              /* parallel add and subtract, signed multiplies */
+  case 4:
+    return load_store_multiple(g, i);
+  case 5:
+    return branch(g, i);
+  case 7:
+    if (i & (1u << 24))
+      return swi_inline(g, i);
+    return NO;                              /* the coprocessors */
+  default:
+    return NO;                              /* the coprocessors */
+  }
+}
+
+/* An instruction, with its condition (A8.3): a B.cond over it, the
+ * condition codes being ARM's.  NO leaves nothing written. */
+static int instruction(gen_t *g, uint32_t i)
+{
+  unsigned  cond = i >> 28, nstubs = g->nstubs;
+  uint32_t *start = g->e->p, *skip = NULL;
+  int       r;
+
+  if (cond == 15)
+    return NO;                              /* the unconditional space; NV in 26-bit code */
+  if (g->env->r26 && names_r15_26(i))
+    return NO;
+  if (cond != A64_AL) {
+    skip = g->e->p;
+    put(g, a64_bcond(cond ^ 1, 0));
+  }
+  g->in_instruction = true;
+  r = body(g, i);
+  if (r != NO && skip != NULL) {
+    if (!a64_patch(skip, g->e->p))
+      g->bad = true;
+    if (r == END)                           /* not taken: on to the next */
+      exit_direct(g, g->pc + 4, g->index + 1);
+  }
+  g->in_instruction = false;
+  if (g->stubs_out) {
+    /* Out of stubs at this instruction: the block ends before it, and
+     * the instruction starts the next block (jitgen_block, NO). */
+    g->stubs_out = false;
+    g->bad = false;
+    r = NO;
+  }
+  if (r == NO) {
+    g->e->p = start;
+    g->e->full = false;
+    g->nstubs = nstubs;
+    return NO;
+  }
+  return r;
+}
+
+bool jitgen_block(const jitgen_env_t *env, a64_t *e, uint32_t pc, const uint32_t *words,
+                  unsigned count, jitgen_out_t *out)
+{
+  static const unsigned budget = 3000;      /* words of code for the body, at most */
+  gen_t     g;
+  uint32_t *start = e->p;
+  unsigned  k;
+  bool      ended = false;
+
+  g.env = env;
+  g.e = e;
+  g.nstubs = 0;
+  g.bad = false;
+  g.stubs_out = false;
+  g.in_instruction = false;
+  g.steps_base = 0;
+  if (count > JITGEN_MAX)
+    count = JITGEN_MAX;
+  for (k = 0; k < count; k++) {
+    int r;
+    if ((unsigned)(e->p - start) > budget)
+      break;
+    g.pc = pc + 4 * k;
+    g.index = k;
+    out->off[k] = (uint16_t)(e->p - start);
+    r = instruction(&g, words[k]);
+    if (g.bad || e->full)
+      return false;
+    if (r == NO)
+      break;
+    if (r == END) {
+      k++;
+      ended = true;
+      break;
+    }
+  }
+  out->n = k;
+  if (k == 0)
+    return true;
+  g.pc = pc + 4 * k;
+  g.index = k;
+  if (!ended)                               /* on to an instruction of the next block */
+    exit_direct(&g, pc + 4 * k, k);
+  out->off[k] = (uint16_t)(e->p - start);
+  /* The stubs, each leaving for the dispatcher. */
+  for (unsigned s = 0; s < g.nstubs; s++) {
+    const stub_t *st = &g.stubs[s];
+    if (!a64_patch(st->branch, e->p)) {
+      g.bad = true;
+      break;
+    }
+    g.pc = st->pc;
+    steps(&g, st->done);
+    if (st->kind == STUB_INTERPRET) {
+      a64_mov32(e, JIT_R_PC, st->pc);
+      put(&g, a64_movz(JIT_R_REASON, JIT_EXIT_INTERP, 0));
+    } else if (st->kind == STUB_LIMIT) {
+      if (st->reg == X0)
+        put(&g, a64_mov(JIT_R_PC, X0));
+      else
+        a64_mov32(e, JIT_R_PC, st->pc);
+      put(&g, a64_movz(JIT_R_REASON, JIT_EXIT_INDIRECT, 0));
+    } else {
+      /* The address written first: st->reg is X26 for an STM and a word
+       * store, and X26 is JIT_R_PC, so writing the PC first handed the
+       * dispatcher the store's own address plus 4 as the address written.
+       * It then threw away the storing block and left the block at the
+       * address written stale (Impression Publisher's in-place unpacker,
+       * 11/11/2026: a stale block at &4D8AC, abort reading &1A65D800). */
+      put(&g, a64_mov(JIT_R_EXTRA, st->reg));
+      put(&g, a64_movz(JIT_R_EXTRA2, st->size, 0));
+      a64_mov32(e, JIT_R_PC, st->pc + 4);
+      put(&g, a64_movz(JIT_R_REASON, JIT_EXIT_CODE, 0));
+    }
+    branch_to(&g, env->exit, false);
+  }
+  return !g.bad && !e->full;
+}
+
+void jitgen_interpret(const jitgen_env_t *env, a64_t *e, uint32_t pc)
+{
+  int64_t words;
+
+  a64_mov32(e, JIT_R_PC, pc);
+  a64(e, a64_movz(JIT_R_REASON, JIT_EXIT_INTERP, 0));
+  words = a64_words_to(e, env->exit);
+  a64(e, a64_b((int32_t)words));
+}

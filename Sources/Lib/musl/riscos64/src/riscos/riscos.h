@@ -1,0 +1,130 @@
+/* RiscOS-64's system-call layer for musl: what its files share.
+ *
+ * Each Linux system call musl makes is done here with the SWIs of the
+ * kernel and the Internet module (ReadMe, "The system calls").  One
+ * concern per file: syscall.c dispatches, and each sys_*.c does one
+ * family.  Every function answers as Linux does: the result, or -errno. */
+
+#ifndef RISCOS_H
+#define RISCOS_H
+
+#include <features.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "swinums_os.h"          /* made by Tools.swigen from Sources.Kernel.SWIs */
+
+/* The X bit: an error comes back to the caller instead of going to the
+ * error handler (Doc.Interface.ABI, "SWIs"). */
+#define XOS_Bit 0x20000ul
+
+/* The flags a SWI returns: V set means R0 points to an error block. */
+#define RISCOS_V (1ul << 28)
+#define RISCOS_C (1ul << 29)
+
+/* The Internet module's SWIs: its chunk &41200, in the order of its CMHG
+ * decoding table (Sources.Networking.Internet cmhg.InetHdr, 5.30's). */
+#define Socket_Creat        0x41200
+#define Socket_Bind         0x41201
+#define Socket_Listen       0x41202
+#define Socket_Accept       0x41203
+#define Socket_Connect      0x41204
+#define Socket_Recv         0x41205
+#define Socket_Recvfrom     0x41206
+#define Socket_Send         0x41208
+#define Socket_Sendto       0x41209
+#define Socket_Shutdown     0x4120B
+#define Socket_Setsockopt   0x4120C
+#define Socket_Getsockopt   0x4120D
+#define Socket_Getpeername  0x4120E
+#define Socket_Getsockname  0x4120F
+#define Socket_Close        0x41210
+#define Socket_Select       0x41211
+#define Socket_Ioctl        0x41212
+#define Socket_Read         0x41213
+#define Socket_Write        0x41214
+#define Socket_Readv        0x41216
+#define Socket_Writev       0x41217
+#define Socket_Gettsize     0x41218
+
+/* A socket's descriptor: the Internet module's handle past the kernel's
+ * descriptors, of which a task has at most 64 (OS_Descriptor's TooMany,
+ * &4C2), so that one number names either and read, write, close and
+ * poll know which they have. */
+#define RISCOS_FD_LIMIT   64
+#define RISCOS_IS_SOCKET(fd) ((long)(fd) >= RISCOS_FD_LIMIT)
+#define RISCOS_SOCKET(fd)    ((long)(fd) - RISCOS_FD_LIMIT)
+
+/* Issues SWI number with R0 to R9 in and out of r; returns the flags. */
+hidden unsigned long __riscos_swi(unsigned long number, long r[10]);
+
+/* As __riscos_swi, for a cancellation point: cancel is the thread's
+ * cancel flag (src/thread/riscos64/swi_cp.s).  Acted on, with the thread
+ * masking cancellation (pthread_cond_wait's PTHREAD_CANCEL_MASKED), it
+ * returns RISCOS_CANCELLED instead of the flags, with __cancel's -ECANCELED
+ * in r[0], for __riscos_call to give back as the call's result. */
+hidden unsigned long __riscos_swi_cp(unsigned long number, long r[10], volatile int *cancel);
+#define RISCOS_CANCELLED 1ul    /* below NZCV: never a flags value */
+
+/* The calling thread's note of the cancel flag of the cancellation point
+ * it is in, or 0 (src/thread/riscos64/pthread_cancel.c). */
+hidden volatile int **__riscos_cp_slot(void);
+
+/* Set once the first thread's TLS is in place: its set_tid_address. */
+extern hidden int __riscos_tls_ready;
+
+/* The SWI with the X bit, R0 to R9 from r; -errno if it gave an error.
+ * In a cancellation point it goes through __riscos_swi_cp. */
+hidden long __riscos_call(unsigned long number, long r[10]);
+
+/* -errno for an error block the OS gave. */
+hidden long __riscos_error(const void *error);
+
+/* The errno the SWI definitions give an error number (swigen -e). */
+hidden int __riscos_errno_of_error(unsigned number);
+
+/* Ends the calling thread with value: clears *cleartid and wakes what
+ * waits on it, as Linux does for CLONE_CHILD_CLEARTID, then OS_Thread 1,
+ * without touching the stack once the word is clear.  cleartid may be 0. */
+hidden _Noreturn void __riscos_thread_end(volatile int *cleartid, long value);
+
+/* Releases a range of addresses (OS_VM 1), then ends the thread as
+ * __riscos_thread_end does: for a detached thread freeing its own stack. */
+hidden _Noreturn void __riscos_unmap_end(void *base, size_t size, volatile int *cleartid,
+                                         long value);
+
+/* The word the kernel would clear as the calling thread ends
+ * (set_tid_address, CLONE_CHILD_CLEARTID), one for each thread. */
+hidden volatile int **__riscos_cleartid(void);
+
+/* The calling thread's kernel id (OS_Thread 4). */
+hidden long __riscos_tid(void);
+
+/* The families. */
+hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, long f);
+hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, long f);
+hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, long f);
+hidden long __riscos_sys_thread(long n, long a, long b, long c, long d, long e, long f);
+hidden long __riscos_sys_signal(long n, long a, long b, long c, long d, long e, long f);
+hidden long __riscos_sys_time(long n, long a, long b, long c, long d, long e, long f);
+hidden long __riscos_sys_process(long n, long a, long b, long c, long d, long e, long f);
+hidden long __riscos_sys_socket(long n, long a, long b, long c, long d, long e, long f);
+hidden long __riscos_sys_poll(long n, long a, long b, long c, long d, long e, long f);
+hidden long __riscos_sys_system(long n, long a, long b, long c, long d, long e, long f);
+
+/* What sys_socket gives the file family for a socket's descriptor. */
+hidden long __riscos_socket_read(long fd, void *buffer, size_t length);
+hidden long __riscos_socket_write(long fd, const void *buffer, size_t length);
+hidden long __riscos_socket_close(long fd);
+hidden long __riscos_socket_ioctl(long fd, unsigned long request, void *arg);
+hidden long __riscos_socket_nonblock(long fd, int on);
+hidden long __riscos_socket_cloexec(long fd, int on);
+hidden void __riscos_socket_exec(void);
+
+/* A clear register block. */
+static inline void __riscos_regs(long r[10])
+{
+	for (int i = 0; i < 10; i++) r[i] = 0;
+}
+
+#endif

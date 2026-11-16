@@ -1,0 +1,121 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# WimpDemo: a program (Tools.mk.program/ld), carried as a file by a
+# module of its own (Tools.mk.resources/mk), as the Filer is.
+#
+#   gmake          build work/WimpDemo (the module) and work/DemoTask
+#   gmake clean
+
+include ../../../Tools/mk/aarch64.mk
+
+TOOLS    := ../../../Tools
+BIN      := $(TOOLS)/work/bin
+CLIB     := ../../Lib/CLib
+WORK     := work
+OBJ      := $(WORK)/o
+
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(CLIB)/$(WORK)/inc
+
+LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+
+.PHONY: all libraries tools clean FORCE
+.SECONDARY:
+
+all: $(WORK)/WimpDemo
+
+libraries: $(LIBRARIES)
+
+$(LIBRARIES): FORCE
+	@$(MAKE) -s -C $(patsubst %/$(WORK)/,%,$(dir $@))
+
+tools:
+	@$(MAKE) -s -C $(TOOLS)
+
+FORCE:
+
+$(OBJ)/DemoHdr.s $(OBJ)/DemoHdr.h &: cmhg/DemoHdr VersionNum | tools libraries
+	@mkdir -p $(OBJ)
+	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/DemoHdr.s -d $(OBJ)/DemoHdr.h cmhg/DemoHdr
+
+$(OBJ)/DemoHdr.o: $(OBJ)/DemoHdr.s
+	$(AS) -o $@ $<
+
+$(OBJ)/%.o: c/% $(OBJ)/DemoHdr.h | libraries
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# The Filer itself: an ELF program at &8000, entered at the C library's
+# _start.
+$(WORK)/DemoTask: $(OBJ)/wimpdemo.o $(PROGRAM_LD) $(LIBRARIES)
+	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/wimpdemo.o \
+	      $(LIBRARIES) $(LIBGCC)
+
+# Without its debugging information, and typed &E1F by its name, which is
+# what makes *Run run it (Tools.resgen).
+$(WORK)/WimpDemo,e1f: $(WORK)/DemoTask
+	$(CROSS)strip -o $@ $<
+
+# The template file the template task loads, made here (mktemplates) so
+# that what is in it is written down and not a binary nobody can read.
+$(WORK)/Templates: mktemplates
+	@mkdir -p $(WORK)
+	@python3 mktemplates $@ > /dev/null
+
+$(WORK)/TmplTask: $(OBJ)/tmpldemo.o $(PROGRAM_LD) $(LIBRARIES)
+	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/tmpldemo.o \
+	      $(LIBRARIES) $(LIBGCC)
+
+$(WORK)/TmplDemo,e1f: $(WORK)/TmplTask
+	$(CROSS)strip -o $@ $<
+
+# !Example, an application as a user meets one: an icon on the icon bar,
+# a window from its Templates, a menu with a Program info window on it,
+# and Quit.  Its window templates and its icon sprite are made by
+# mkexample so that both are written down and not binaries.
+$(WORK)/ExampleTask: $(OBJ)/example.o $(PROGRAM_LD) $(LIBRARIES)
+	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/example.o \
+	      $(LIBRARIES) $(LIBGCC)
+
+$(WORK)/Example,e1f: $(WORK)/ExampleTask
+	$(CROSS)strip -o $@ $<
+
+$(WORK)/ExTemplates $(WORK)/ExSprites,ff9 &: mkexample
+	@mkdir -p $(WORK)
+	@python3 mkexample $(WORK)/ExTemplates $(WORK)/ExSprites,ff9 > /dev/null
+
+RES_NAME  := WimpDemo
+RES_FILES :=
+RES_EXTRA := $(WORK)/WimpDemo,e1f Resources.WimpDemo.WimpDemo \
+             $(WORK)/TmplDemo,e1f Resources.WimpDemo.TmplDemo \
+             $(WORK)/Templates Resources.WimpDemo.Templates
+# !Example is no longer carried in the ROM (Andy, 12/11/2026: "can we not
+# have these in rom/firmware but on the sd card instead"): it is built here
+# and goes on the card as $.Apps.!Example (Images.BCM2837, the card image).
+include $(TOOLS)/mk/resources.mk
+
+all: $(RES_SOURCES) $(WORK)/Example,e1f $(WORK)/ExSprites,ff9 $(WORK)/ExTemplates
+
+$(WORK)/WimpDemo.elf: $(OBJ)/DemoHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o \
+                   $(TOOLS)/mk/module.ld $(LIBRARIES)
+	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ \
+	      $(OBJ)/DemoHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o $(LIBRARIES) $(LIBGCC)
+
+$(WORK)/WimpDemo: $(WORK)/WimpDemo.elf | tools
+	$(BIN)/modlink -o $@ $<
+
+-include $(wildcard $(OBJ)/*.d)
+
+clean:
+	rm -rf $(WORK)

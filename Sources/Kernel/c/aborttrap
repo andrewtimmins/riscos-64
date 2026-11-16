@@ -1,0 +1,252 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* aborttrap.c: OS_AbortTrap (&67), ported from 32-bit RISC OS's
+ * (Kernel aborttrap.c.atmem: aborttrap_swi, handler_find_by_base,
+ * handler_find_by_limit and mem_access_via_aborttrap).
+ *
+ * The list is kept sorted by base address, and each entry carries the
+ * highest limit of itself and everything before it, so that a search can
+ * stop early; that is the limit_hwm field there and here.  A fault in a
+ * registered range asks the handler to map the memory in rather than
+ * killing the program.
+ *
+ * The one deliberate difference: the 32-bit kernel rebuilds the whole
+ * array under a reader/writer lock on every registration, because it
+ * cannot allocate with the lock held.  This keeps a fixed table and a
+ * spin lock, because a handler list that can fail to grow in the middle
+ * of a fault is worse than one with a limit.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "aborttrap.h"
+#include "kmessages.h"
+#include "memcheck.h"
+#include "modcall.h"
+#include "process.h"
+#include "spinlock.h"
+#include "swi.h"
+#include "swihandlers.h"
+
+/* How many ranges may be registered at once.  Each is one module saying
+ * "this part of memory is mine to fetch"; a machine with more than this
+ * many is doing something the 32-bit kernel never saw either. */
+#define HANDLERS_MAX 32u
+
+typedef struct {
+  uint64_t base, limit;                   /* inclusive, as the original's are */
+  uint64_t limit_hwm;                     /* the highest limit up to here */
+  uint64_t routine, r12;
+} handler_t;
+
+static spinlock_t lock = SPINLOCK_INIT;
+static handler_t  handlers[HANDLERS_MAX];
+static unsigned   count;                  /* read without the lock: see below */
+
+bool aborttrap_any(void)
+{
+  return __atomic_load_n(&count, __ATOMIC_RELAXED) != 0;
+}
+
+/* Where a base would go, keeping the list sorted. */
+static unsigned find_by_base(uint64_t base)
+{
+  unsigned at = 0;
+
+  while (at < count && handlers[at].base < base)
+    at++;
+  return at;
+}
+
+/* The first entry that could cover address: the first whose running
+ * highest limit reaches it (atmem, handler_find_by_limit). */
+static unsigned find_by_limit(uint64_t address)
+{
+  unsigned at = 0;
+
+  while (at < count && handlers[at].limit_hwm < address)
+    at++;
+  return at;
+}
+
+/* Rebuild the running highest limits from where they first change. */
+static void refresh_hwm(unsigned from)
+{
+  for (unsigned at = from; at < count; at++)
+    handlers[at].limit_hwm = at > 0 && handlers[at - 1].limit_hwm > handlers[at].limit
+                                 ? handlers[at - 1].limit_hwm
+                                 : handlers[at].limit;
+}
+
+/* Call one handler.  X0 the reason and its flags, X1 the buffer, X2 the
+ * address, X3 the length, X12 its workspace; V set means X0 is an error
+ * (s.atcontext, aborttrap_call_handler). */
+static const os_error_t *call(const handler_t *h, uint64_t flags, void *buffer,
+                              uint64_t address, uint64_t length)
+{
+  uint64_t regs[10] = { 0 };
+  uint64_t nzcv;
+
+  regs[0] = flags;
+  regs[1] = (uint64_t)(uintptr_t)buffer;
+  regs[2] = address;
+  regs[3] = length;
+  nzcv = vector_entry(h->routine, h->r12, regs);
+  if ((nzcv & (1ull << 28)) != 0)         /* V: it refused, with an error */
+    return (const os_error_t *)(uintptr_t)regs[0];
+  return NULL;
+}
+
+/* --- what the fault path asks ---------------------------------------------- */
+
+bool aborttrap_map(uint64_t address, bool write, bool execute, bool privileged)
+{
+  handler_t one;
+  uint64_t  flags = ABORTTRAP_MEMMAP;
+  uint64_t  state;
+  unsigned  at;
+  bool      found = false;
+
+  if (!aborttrap_any())
+    return false;
+  /* Ask for at least the permission the access needed. */
+  if (privileged)
+    flags |= execute ? ABORTTRAP_MEMMAP_PRIV_X
+                     : (write ? ABORTTRAP_MEMMAP_PRIV_W : ABORTTRAP_MEMMAP_PRIV_R);
+  else
+    flags |= execute ? ABORTTRAP_MEMMAP_USER_X
+                     : (write ? ABORTTRAP_MEMMAP_USER_W : ABORTTRAP_MEMMAP_USER_R);
+
+  state = spinlock_acquire(&lock);
+  for (at = find_by_limit(address); at < count; at++) {
+    if (handlers[at].base > address)
+      break;                              /* past it: nobody covers this */
+    if (handlers[at].limit >= address) {
+      one = handlers[at];
+      found = true;
+      break;
+    }
+  }
+  spinlock_release(&lock, state);
+  if (!found)
+    return false;
+  /* Outside the lock: the handler is a module's code and may register or
+   * deregister ranges of its own while it runs. */
+  return call(&one, flags, NULL, address, 1) == NULL;
+}
+
+const os_error_t *aborttrap_access(void *buffer, uint64_t address, uint64_t length,
+                                   bool write, bool privileged)
+{
+  uint8_t *to = buffer;
+  uint64_t flags = (write ? ABORTTRAP_STORE : ABORTTRAP_LOAD) |
+                   (privileged ? ABORTTRAP_PRIVILEGED : 0u);
+
+  while (length > 0) {
+    handler_t one;
+    uint64_t  state, chunk;
+    unsigned  at;
+    bool      found = false;
+
+    state = spinlock_acquire(&lock);
+    for (at = find_by_limit(address); at < count; at++) {
+      if (handlers[at].base > address)
+        break;
+      if (handlers[at].limit >= address) {
+        one = handlers[at];
+        found = true;
+        break;
+      }
+    }
+    spinlock_release(&lock, state);
+    if (!found)
+      return kernel_error(0x1EA, "BadParameters:Bad parameters");
+    chunk = one.limit + 1 - address;
+    if (chunk > length)
+      chunk = length;
+    {
+      const os_error_t *e = call(&one, flags, to, address, chunk);
+
+      if (e != NULL)
+        return e;
+    }
+    to += chunk;
+    address += chunk;
+    length -= chunk;
+  }
+  return NULL;
+}
+
+/* --- the SWI ---------------------------------------------------------------- */
+
+/* OS_AbortTrap: R0 the reason, R1 the base, R2 the limit (exclusive, as
+ * the 32-bit kernel takes it and then makes inclusive), R3 the routine,
+ * R4 its workspace. */
+const os_error_t *swi_abort_trap(swi_t *s)
+{
+  unsigned reason = (unsigned)s->r[0];
+  uint64_t base = s->r[1];
+  uint64_t limit = s->r[2] - 1;           /* "Adjust range to be inclusive" */
+  uint64_t routine = s->r[3], r12 = s->r[4];
+  uint64_t state;
+  unsigned at;
+
+  if (reason != ABORTTRAP_REGISTER && reason != ABORTTRAP_DEREGISTER)
+    return kernel_error(0x1EA, "BadParameters:Bad parameters");
+  if (s->r[2] <= base || routine == 0)
+    return kernel_error(0x1EA, "BadParameters:Bad parameters");
+  /* Only a module: the routine is called from the fault path, where a
+   * program's code has no business being. */
+  if ((s->frame->spsr & 0xF) == 0)
+    return kernel_error(0x4A0, "NotPrivileged:Only a module may trap aborts");
+
+  state = spinlock_acquire(&lock);
+  if (reason == ABORTTRAP_REGISTER) {
+    if (count >= HANDLERS_MAX) {
+      spinlock_release(&lock, state);
+      return kernel_error(0x1D3, "NoRoomForAbortTrap:No room for another abort trap");
+    }
+    at = find_by_base(base);
+    memmove(&handlers[at + 1], &handlers[at], (count - at) * sizeof handlers[0]);
+    handlers[at].base = base;
+    handlers[at].limit = limit;
+    handlers[at].routine = routine;
+    handlers[at].r12 = r12;
+    __atomic_store_n(&count, count + 1, __ATOMIC_RELAXED);
+    refresh_hwm(at);
+    spinlock_release(&lock, state);
+    return NULL;
+  }
+
+  /* Deregister: the one that matches in every field (atmem, "Find the
+   * exact entry to remove"). */
+  for (at = find_by_base(base); at < count && handlers[at].base == base; at++)
+    if (handlers[at].limit == limit && handlers[at].routine == routine &&
+        handlers[at].r12 == r12) {
+      memmove(&handlers[at], &handlers[at + 1],
+              (count - at - 1) * sizeof handlers[0]);
+      __atomic_store_n(&count, count - 1, __ATOMIC_RELAXED);
+      refresh_hwm(at);
+      spinlock_release(&lock, state);
+      return NULL;
+    }
+  spinlock_release(&lock, state);
+  return kernel_error(0x1EA, "BadParameters:Bad parameters");
+}

@@ -1,0 +1,567 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The sampling profiler (h.profile; Doc.Kernel.Architecture, "Profiling").
+ *
+ * Each CPU's samples go into a buffer of its own, written only by that
+ * CPU at interrupt time, so taking one needs no lock: the count is
+ * published after the sample with a release store.  A report is made
+ * once every CPU has stopped (each says so by catching up with
+ * profile_generation), from a table that counts the samples by place. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "clock.h"
+#include "cli.h"
+#include "cpu.h"
+#include "hal.h"
+#include "image.h"
+#include "kmessages.h"
+#include "memmap.h"
+#include "module.h"
+#include "output.h"
+#include "pages.h"
+#include "process.h"
+#include "profile.h"
+#include "sched.h"
+#include "string.h"
+#include "thread.h"
+#include "tick.h"
+
+/* 64K samples a CPU, 1 MB each: a minute at 1000 a second.  What comes
+ * after a buffer is full is counted as lost, not recorded. */
+#define SAMPLES_PER_CPU 65536u
+#define DEFAULT_RATE    1000u
+/* The most a second: a sample costs an interrupt, and at 10 kHz that is
+ * already a few per cent of each CPU, which a profile should not be. */
+#define MAX_RATE        10000u
+/* Places counted at once in a report (24 bytes each). */
+#define TABLE_SIZE      65536u
+#define NAMES           64u
+#define TOP             40u
+
+#define KEY_THREAD      0x80000000u   /* a kernel thread's id, not a task's */
+#define KEY_NONE        0xFFFFFFFFu
+#define F_EL0           1u            /* a program's code, at EL0 */
+#define F_IDLE          2u            /* the CPU's idle thread */
+
+typedef struct {
+  uint64_t pc;
+  uint32_t key;                       /* the task's id, or KEY_THREAD | thread id */
+  uint32_t flags;
+} sample_t;
+
+typedef struct {
+  uint32_t key;
+  char     name[28];
+} name_t;
+
+typedef struct {
+  sample_t         *samples;
+  volatile uint32_t count;
+  uint32_t          lost;
+  uint32_t          last_key;
+  uint32_t          names_used;
+  name_t            names[NAMES];
+} buffer_t;
+
+typedef struct {
+  uint64_t pc;
+  uint32_t key;
+  uint16_t cpu, flags;
+  uint32_t count, used;
+} place_t;
+
+volatile unsigned    profile_generation;
+profile_cpu_t        profile_cpus[CPU_MAX];
+
+static buffer_t      buffers[CPU_MAX];
+static place_t      *table;
+static uint32_t      table_lost;
+static unsigned      wanted_every;    /* written before profile_generation moves */
+static unsigned      rate;
+static bool          running;
+static uint64_t      began_ns, ended_ns;
+
+/* --- at interrupt time -------------------------------------------------- */
+
+static void note_name(buffer_t *b, uint32_t key, const thread_t *t)
+{
+  const char *name;
+  name_t     *n;
+
+  for (uint32_t i = 0; i < b->names_used; i++)
+    if (b->names[i].key == key)
+      return;
+  if (b->names_used >= NAMES || t == NULL)
+    return;
+  name = t->process != NULL ? t->process->name : t->name;
+  n = &b->names[b->names_used];
+  n->key = key;
+  strncpy(n->name, name, sizeof n->name - 1);
+  n->name[sizeof n->name - 1] = 0;
+  b->names_used++;
+}
+
+static void sample(cpu_t *c)
+{
+  buffer_t       *b = &buffers[c->number];
+  const thread_t *t = c->current;
+  uint32_t        i = b->count, key, flags = 0;
+  sample_t       *s;
+
+  if (b->samples == NULL || i >= SAMPLES_PER_CPU) {
+    b->lost++;
+    return;
+  }
+  /* SPSR_EL1.M[3:0] is 0 for EL0, in either state. */
+  if ((c->irq_spsr & 0xFu) == 0)
+    flags |= F_EL0;
+  if (t == NULL)
+    key = KEY_NONE;
+  else if (t->process != NULL)
+    key = t->process->id;
+  else
+    key = KEY_THREAD | t->id;
+  if (t != NULL && t == c->idle)
+    flags |= F_IDLE;
+  s = &b->samples[i];
+  s->pc = c->irq_pc;
+  s->key = key;
+  s->flags = flags;
+  __atomic_store_n(&b->count, i + 1, __ATOMIC_RELEASE);
+  if (key != b->last_key) {
+    note_name(b, key, t);
+    b->last_key = key;
+  }
+}
+
+bool profile_interrupt(cpu_t *c)
+{
+  profile_cpu_t *p = &profile_cpus[c->number];
+  unsigned       generation = __atomic_load_n(&profile_generation, __ATOMIC_ACQUIRE);
+
+  /* A Start or a Stop this CPU has not acted on: its timer changed over
+   * here, where only it can set it, and this interrupt counted as the
+   * tick (one tick early at a Stop, at most a sample period). */
+  if (p->seen != generation) {
+    unsigned every = __atomic_load_n(&wanted_every, __ATOMIC_RELAXED);
+
+    if (every != p->every)
+      tick_divide(every != 0 ? every : 1);
+    p->every = every;
+    p->left = every;
+    if (every != 0)
+      sample(c);
+    __atomic_store_n(&p->seen, generation, __ATOMIC_RELEASE);
+    return true;
+  }
+  if (p->every == 0)
+    return true;
+  sample(c);
+  if (--p->left != 0)
+    return false;
+  p->left = p->every;
+  return true;
+}
+
+/* --- starting and stopping ---------------------------------------------- */
+
+/* Every online CPU caught up with the generation: each does at its next
+ * interrupt, within a tick, so a tenth of a second is ample. */
+static bool all_caught_up(void)
+{
+  unsigned generation = __atomic_load_n(&profile_generation, __ATOMIC_ACQUIRE);
+
+  for (unsigned tries = 0; tries < 100; tries++) {
+    bool all = true;
+
+    for (unsigned n = 0; n < CPU_MAX; n++)
+      if (cpu_block(n)->online &&
+          __atomic_load_n(&profile_cpus[n].seen, __ATOMIC_ACQUIRE) != generation)
+        all = false;
+    if (all)
+      return true;
+    sched_sleep(clock_monotonic_ns() + 1000000u);
+  }
+  return false;
+}
+
+static void change(unsigned every)
+{
+  __atomic_store_n(&wanted_every, every, __ATOMIC_RELAXED);
+  __atomic_add_fetch(&profile_generation, 1, __ATOMIC_RELEASE);
+}
+
+static const os_error_t *stop(void)
+{
+  if (!running)
+    return NULL;
+  change(0);
+  ended_ns = clock_monotonic_ns();
+  running = false;
+  if (!all_caught_up())
+    return kernel_error(0x4D7, "ProfStop:A CPU has not stopped sampling");
+  return NULL;
+}
+
+static const os_error_t *start(unsigned r)
+{
+  unsigned          every = r / TICKS_PER_SECOND;
+  const os_error_t *e;
+
+  if (r < TICKS_PER_SECOND || r > MAX_RATE || r % TICKS_PER_SECOND != 0 ||
+      tick_period() == 0 || tick_period() % every != 0)
+    return kernel_error(0x4D3, "ProfRate:The rate must be a multiple of 100 a second, "
+                        "up to 10000, that divides the tick's period exactly");
+  if ((e = stop()) != NULL)
+    return e;
+  for (unsigned n = 0; n < CPU_MAX; n++) {
+    buffer_t *b = &buffers[n];
+
+    if (!cpu_block(n)->online)
+      continue;
+    if (b->samples == NULL) {
+      uint64_t pa = pages_alloc(SAMPLES_PER_CPU * sizeof(sample_t) / PAGE_SIZE);
+
+      if (pa == 0)
+        return kernel_error(0x4D4, "ProfMem:No room for the profiler's samples");
+      b->samples = phys_to_virt(pa);
+    }
+    b->count = 0;
+    b->lost = 0;
+    b->names_used = 0;
+    b->last_key = KEY_NONE - 1;
+  }
+  rate = r;
+  began_ns = clock_monotonic_ns();
+  running = true;
+  change(every);
+  if (!all_caught_up())
+    return kernel_error(0x4D7, "ProfStart:A CPU has not started sampling");
+  return NULL;
+}
+
+/* --- the report ---------------------------------------------------------- */
+
+typedef struct {
+  const char *image;                  /* kernel, HAL, a module's title, program */
+  uint64_t    offset;
+} where_t;
+
+static where_t where(uint64_t pc, uint32_t flags)
+{
+  uintptr_t hal_start = 0, hal_end = 0;
+  where_t   w = { "unknown", pc };
+
+  if ((flags & F_EL0) != 0) {
+    w.image = "program";
+    return w;
+  }
+  if (pc >= (uintptr_t)__image_start && pc < (uintptr_t)__image_end) {
+    w.image = "kernel";
+    w.offset = pc - (uintptr_t)__image_start;
+    return w;
+  }
+  hal_image(&hal_start, &hal_end);
+  if (pc >= hal_start && pc < hal_end) {
+    w.image = "HAL";
+    w.offset = pc - hal_start;
+    return w;
+  }
+  (void)module_name_address(pc, &w.image, &w.offset);
+  return w;
+}
+
+static const char *name_of(uint32_t key)
+{
+  if (key == KEY_NONE)
+    return "(no thread)";
+  for (unsigned n = 0; n < CPU_MAX; n++)
+    for (uint32_t i = 0; i < buffers[n].names_used; i++)
+      if (buffers[n].names[i].key == key)
+        return buffers[n].names[i].name;
+  return "?";
+}
+
+static void table_clear(void)
+{
+  memset(table, 0, TABLE_SIZE * sizeof *table);
+  table_lost = 0;
+}
+
+/* One more sample at this place; raw keeps CPU and task apart. */
+static void table_add(const sample_t *s, unsigned cpu, bool raw)
+{
+  uint32_t key = raw ? s->key : 0, flags = s->flags & F_EL0;
+  uint16_t c = raw ? (uint16_t)cpu : 0;
+  uint64_t h = (s->pc >> 2) * 0x9E3779B97F4A7C15ull ^ ((uint64_t)key << 7) ^ c;
+
+  for (uint32_t i = 0, at = (uint32_t)(h >> 48) % TABLE_SIZE; i < TABLE_SIZE / 2;
+       i++, at = (at + 1) % TABLE_SIZE) {
+    place_t *p = &table[at];
+
+    if (!p->used) {
+      p->used = 1;
+      p->pc = s->pc;
+      p->key = key;
+      p->cpu = c;
+      p->flags = (uint16_t)flags;
+      p->count = 1;
+      return;
+    }
+    if (p->pc == s->pc && p->key == key && p->cpu == c && p->flags == flags) {
+      p->count++;
+      return;
+    }
+  }
+  table_lost++;
+}
+
+static unsigned tenths(uint64_t part, uint64_t whole)
+{
+  return whole == 0 ? 0 : (unsigned)(part * 1000u / whole);
+}
+
+/* Counts by a small key: tasks, or images by name. */
+typedef struct {
+  uintptr_t key;
+  uint64_t  count;
+} tally_t;
+
+#define TALLY 128u
+
+static void tally(tally_t *t, unsigned *used, uintptr_t key)
+{
+  for (unsigned i = 0; i < *used; i++)
+    if (t[i].key == key) {
+      t[i].count++;
+      return;
+    }
+  if (*used < TALLY) {
+    t[*used].key = key;
+    t[*used].count = 1;
+    (*used)++;
+  }
+}
+
+static void tally_sort(tally_t *t, unsigned used)
+{
+  for (unsigned i = 1; i < used; i++)
+    for (unsigned j = i; j > 0 && t[j].count > t[j - 1].count; j--) {
+      tally_t x = t[j];
+
+      t[j] = t[j - 1];
+      t[j - 1] = x;
+    }
+}
+
+/* Images are told apart by name: a module's title is in its own memory,
+ * so the same title from two samples is the same pointer. */
+static uintptr_t image_key(const char *image)
+{
+  return (uintptr_t)image;
+}
+
+static void report_raw(void)
+{
+  output_printf("# profile %u %lu\n", rate, (unsigned long)((ended_ns - began_ns) / 1000000u));
+  for (unsigned n = 0; n < CPU_MAX; n++)
+    for (uint32_t i = 0; i < buffers[n].names_used; i++)
+      output_printf("N %08x %s\n", (unsigned)buffers[n].names[i].key, buffers[n].names[i].name);
+  for (unsigned n = 0; n < CPU_MAX; n++) {
+    buffer_t *b = &buffers[n];
+    uint32_t  count = __atomic_load_n(&b->count, __ATOMIC_ACQUIRE);
+
+    if (!cpu_block(n)->online || b->samples == NULL)
+      continue;
+    output_printf("C %u %u %u\n", n, (unsigned)count, (unsigned)b->lost);
+    /* Idle samples are counted, not placed: they are all the idle loop. */
+    {
+      uint32_t idle = 0;
+
+      for (uint32_t i = 0; i < count; i++)
+        if ((b->samples[i].flags & F_IDLE) != 0)
+          idle++;
+      output_printf("I %u %u\n", n, (unsigned)idle);
+    }
+    table_clear();
+    for (uint32_t i = 0; i < count; i++)
+      if ((b->samples[i].flags & F_IDLE) == 0)
+        table_add(&b->samples[i], n, true);
+    for (uint32_t i = 0; i < TABLE_SIZE; i++) {
+      place_t *p = &table[i];
+      where_t  w;
+
+      if (!p->used)
+        continue;
+      w = where(p->pc, p->flags);
+      output_printf("S %u %08x %s %lx %u\n", n, (unsigned)p->key, w.image,
+                    (unsigned long)w.offset, (unsigned)p->count);
+    }
+    if (table_lost != 0)
+      output_printf("L %u %u\n", n, (unsigned)table_lost);
+  }
+}
+
+static void report(void)
+{
+  static tally_t tasks[TALLY], images[TALLY];   /* off the caller's stack */
+  uint64_t       busy = 0;
+  unsigned       tasks_used = 0, images_used = 0;
+
+  output_printf("Profile: %u samples a second on each CPU, for %lu ms\n", rate,
+                (unsigned long)((ended_ns - began_ns) / 1000000u));
+  output_printf("CPU  Samples   Idle   Busy  At EL0   Lost\n");
+  for (unsigned n = 0; n < CPU_MAX; n++) {
+    buffer_t *b = &buffers[n];
+    uint32_t  count = __atomic_load_n(&b->count, __ATOMIC_ACQUIRE), idle = 0, el0 = 0;
+    unsigned  t;
+
+    if (!cpu_block(n)->online || b->samples == NULL)
+      continue;
+    for (uint32_t i = 0; i < count; i++) {
+      const sample_t *s = &b->samples[i];
+
+      if ((s->flags & F_IDLE) != 0) {
+        idle++;
+        continue;
+      }
+      if ((s->flags & F_EL0) != 0)
+        el0++;
+      tally(tasks, &tasks_used, s->key);
+      tally(images, &images_used, image_key(where(s->pc, s->flags).image));
+    }
+    busy += count - idle;
+    t = tenths(idle, count);
+    output_printf("%3u %8u %4u.%u%% %4u.%u%% %7u %6u\n", n, (unsigned)count, t / 10, t % 10,
+                  (1000 - (count != 0 ? t : 1000)) / 10, (1000 - (count != 0 ? t : 1000)) % 10,
+                  (unsigned)el0, (unsigned)b->lost);
+  }
+  if (busy == 0) {
+    output_printf("Every sample was idle.\n");
+    return;
+  }
+  tally_sort(tasks, tasks_used);
+  output_printf("By task, of %lu busy samples:\n", (unsigned long)busy);
+  for (unsigned i = 0; i < tasks_used; i++) {
+    unsigned t = tenths(tasks[i].count, busy);
+    uint32_t key = (uint32_t)tasks[i].key;
+
+    if (key != KEY_NONE && (key & KEY_THREAD) != 0)
+      output_printf("%8lu %4u.%u%%  kernel thread %u, %s\n", (unsigned long)tasks[i].count,
+                    t / 10, t % 10, (unsigned)(key & ~KEY_THREAD), name_of(key));
+    else
+      output_printf("%8lu %4u.%u%%  task %u, %s\n", (unsigned long)tasks[i].count, t / 10,
+                    t % 10, (unsigned)key, name_of(key));
+  }
+  tally_sort(images, images_used);
+  output_printf("By image:\n");
+  for (unsigned i = 0; i < images_used; i++) {
+    unsigned t = tenths(images[i].count, busy);
+
+    output_printf("%8lu %4u.%u%%  %s\n", (unsigned long)images[i].count, t / 10, t % 10,
+                  (const char *)images[i].key);
+  }
+  /* The busiest places, on every CPU together. */
+  table_clear();
+  for (unsigned n = 0; n < CPU_MAX; n++) {
+    buffer_t *b = &buffers[n];
+    uint32_t  count = __atomic_load_n(&b->count, __ATOMIC_ACQUIRE);
+
+    if (b->samples == NULL)
+      continue;
+    for (uint32_t i = 0; i < count; i++)
+      if ((b->samples[i].flags & F_IDLE) == 0)
+        table_add(&b->samples[i], n, false);
+  }
+  output_printf("The %u busiest places (Tools.pi.profsym names the functions):\n", TOP);
+  for (unsigned k = 0; k < TOP; k++) {
+    place_t *best = NULL;
+    where_t  w;
+    unsigned t;
+
+    for (uint32_t i = 0; i < TABLE_SIZE; i++)
+      if (table[i].used && table[i].count != 0 && (best == NULL || table[i].count > best->count))
+        best = &table[i];
+    if (best == NULL)
+      break;
+    w = where(best->pc, best->flags);
+    t = tenths(best->count, busy);
+    output_printf("%8u %4u.%u%%  %s+&%lX\n", (unsigned)best->count, t / 10, t % 10, w.image,
+                  (unsigned long)w.offset);
+    best->count = 0;
+  }
+}
+
+/* --- *Profile ------------------------------------------------------------ */
+
+#define SYNTAX "ProfSyn:Syntax: *Profile Start [<rate>] | Stop | Report [-Raw]"
+
+const os_error_t *cmd_profile(const char *tail, unsigned count)
+{
+  const char       *after;
+  const os_error_t *e;
+
+  (void)count;
+  while (*tail == ' ')
+    tail++;
+  if (cli_match(tail, "Start", &after)) {
+    unsigned r = 0;
+
+    while (*after == ' ')
+      after++;
+    while (*after >= '0' && *after <= '9' && r <= MAX_RATE)
+      r = r * 10u + (unsigned)(*after++ - '0');
+    if ((e = start(r != 0 ? r : DEFAULT_RATE)) != NULL)
+      return e;
+    output_printf("Profile: sampling every CPU %u times a second, room for %u s\n", rate,
+                  SAMPLES_PER_CPU / rate);
+    return NULL;
+  }
+  if (cli_match(tail, "Stop", &after))
+    return stop();
+  if (cli_match(tail, "Report", &after)) {
+    bool raw = false;
+
+    while (*after == ' ')
+      after++;
+    if (*after == '-') {
+      if (!cli_match(after + 1, "Raw", &after))
+        return kernel_error(0xDC, SYNTAX);
+      raw = true;
+    }
+    if ((e = stop()) != NULL)
+      return e;
+    if (rate == 0)
+      return kernel_error(0x4D6, "ProfNone:There is no profile: *Profile Start first");
+    if (table == NULL) {
+      uint64_t pa = pages_alloc((TABLE_SIZE * sizeof *table + PAGE_SIZE - 1) / PAGE_SIZE);
+
+      if (pa == 0)
+        return kernel_error(0x4D4, "ProfMem:No room for the profiler's samples");
+      table = phys_to_virt(pa);
+    }
+    if (raw)
+      report_raw();
+    else
+      report();
+    return NULL;
+  }
+  return kernel_error(0xDC, SYNTAX);
+}

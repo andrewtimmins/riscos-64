@@ -1,0 +1,1089 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* font.c: the Font Manager (cmhg.FontHdr).
+ *
+ * RISC OS's outline fonts, at RISC OS's SWI numbers
+ * (Programmer.HdrSrc hdr.SWIs, FontSWI_Base).  The files it reads are
+ * RISC OS's own, unchanged (c.outlines), and what it draws with is a
+ * scanline fill sampled four times each way, so the edges are grey
+ * rather than jagged (c.raster).
+ *
+ * How a character reaches the screen.  Each is made once at a size and
+ * kept in the font cache (c.cache), RISC OS's own, as four-bit steps
+ * between the background and the foreground, and Font_Paint writes it
+ * into the frame store itself, through a sixteen-entry colour table, as
+ * 32-bit RISC OS's does (c.paint, s.Fonts02 paintchars; c.blend,
+ * s.Blending).
+ *
+ * What is built: every SWI of 5.30's (the scans in c.scan, the font
+ * string calls in c.fields, Font_DecodeMenu in c.listfonts, and from
+ * 12/11/2026 Font_MakeBitmap in c.bitmap).
+ *
+ * SMP-safe: the font table, the cache and the colours are under a spin
+ * lock of the module's own, held for one SWI but never across malloc,
+ * OS_File, OS_ChangeDynamicArea or anything that can wait: a font's
+ * files are read and freed with the lock let go, the cache lets it go
+ * to change its area's size, and the painter lets it go to read the
+ * VDU's variables and to take the screen (c.paint).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "font.h"
+#include "resourcefiles.h"
+#include "kernel.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "FontHdr.h"
+
+/* a / b rounded towards minus infinity, b > 0 (s.Fonts02, divide). */
+static int32_t floor_div(int32_t a, int32_t b)
+{
+  int32_t q = a / b;
+
+  return (a % b != 0 && a < 0) ? q - 1 : q;
+}
+
+/* The SWIs, in the order of the decoding table (hdr.Font). */
+enum {
+  F_CacheAddr = 0, F_FindFont, F_LoseFont, F_ReadDefn, F_ReadInfo, F_StringWidth,
+  F_Paint, F_Caret, F_ConverttoOS, F_Converttopoints, F_SetFont, F_CurrentFont,
+  F_FutureFont, F_FindCaret, F_CharBBox, F_ReadScaleFactor, F_SetScaleFactor,
+  F_ListFonts, F_SetFontColours, F_SetPalette, F_ReadThresholds, F_SetThresholds,
+  F_FindCaretJ, F_StringBBox, F_ReadColourTable, F_MakeBitmap, F_UnCacheFile,
+  F_SetFontMax, F_ReadFontMax, F_ReadFontPrefix, F_SwitchOutputToBuffer,
+  F_ReadFontMetrics, F_DecodeMenu, F_ScanString, F_SetColourTable, F_CurrentRGB,
+  F_FutureRGB, F_ReadEncodingFilename, F_FindField, F_ApplyFields, F_LookupFont,
+  F_EnumerateCharacters
+};
+
+static font_t   fonts[FONTS];
+static bool     busy[FONTS];               /* a slot whose files are being read or freed */
+static unsigned current;                   /* the handle Font_SetFont chose */
+static volatile int lock_word;
+
+/* How many paints are using each slot's font, and whether it was lost
+ * while they were (font_paint_claim, h.font). */
+static unsigned painters[FONTS];
+static bool     lost[FONTS];
+
+/* The original's numbers and texts (s.Errors; hdr.NewErrors). */
+/* The same in 64 bits, for Font_ReadInfo's box. */
+static int64_t floor_div64(int64_t a, int64_t b)
+{
+  int64_t q = a / b;
+
+  return (a % b != 0 && a < 0) ? q - 1 : q;
+}
+
+static _kernel_oserror bad_swi = { 0x1E6, "SWI not known" };           /* FontNoSuchSWI */
+/* A SWI this Font Manager does not have yet answers as one it does not
+ * know (FontNoSuchSWI), the text saying which it is. */
+static _kernel_oserror not_here = { 0x1E6,
+    "Font: that call is not in this Font Manager yet" };
+/* RiscOS-64's own: a call this Font Manager does not have yet is said
+ * on the serial line, once for each, so that what a program asked for is
+ * known without tracing it (Impression Style's "Font: that call is not
+ * in this Font Manager yet", 08/11/2026).  Written through the debug
+ * port's routine, OS_ReadSysInfo 11, as the Wimp's wimp_log is. */
+static void say_not_here(unsigned what, const char *which)
+{
+  static uint64_t said;
+  static void   (*put)(long c);
+  char           line[96];
+
+  if (what < 64) {
+    if ((said & (1ull << what)) != 0)
+      return;
+    said |= 1ull << what;
+  }
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  (void)snprintf(line, sizeof line, "FontManager: not here yet: %s (SWI &%X)\n", which,
+                 0x40080u + (what & 63u));
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+}
+static _kernel_oserror bad_handle = { 0x208, "Undefined font handle" };  /* FontNoFont */
+static _kernel_oserror too_many = { 0x20D, "No more font handles" };     /* FontNoHandles */
+static _kernel_oserror bad_char = { 0x214, "Character code out of range" };  /* FontBadCharCode */
+
+/* Who holds the lock, for Service_ProcessEnded (font_service). */
+static volatile uint64_t lock_holder;
+
+void font_lock(void)
+{
+  while (__atomic_exchange_n(&lock_word, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  lock_holder = _kernel_thread_handle();
+}
+
+void font_unlock(void)
+{
+  lock_holder = 0;
+  __atomic_store_n(&lock_word, 0, __ATOMIC_RELEASE);
+}
+
+#define lock   font_lock
+#define unlock font_unlock
+
+/* --- the fonts ------------------------------------------------------------ */
+
+static font_t *by_handle(unsigned handle)
+{
+  if (handle == 0)
+    handle = current;
+  if (handle < 1 || handle > FONTS || !fonts[handle - 1].in_use)
+    return NULL;
+  return &fonts[handle - 1];
+}
+
+font_t *font_find(unsigned handle)
+{
+  return by_handle(handle);
+}
+
+unsigned font_current(void)
+{
+  return current;
+}
+
+void font_set_current(unsigned handle)
+{
+  current = handle;
+}
+
+/* A paint's hold on a font (h.font): while any paint holds it, a
+ * Font_LoseFont only marks it lost, and the slot stays busy so that
+ * Font_FindFont cannot hand it to another font. */
+font_t *font_paint_claim(unsigned handle)
+{
+  font_t *f = by_handle(handle);
+
+  if (f != NULL)
+    painters[f - fonts]++;
+  return f;
+}
+
+void font_paint_release(font_t *f)
+{
+  unsigned slot = (unsigned)(f - fonts);
+  font_t   closing;
+
+  if (painters[slot] == 0 || --painters[slot] != 0 || !lost[slot])
+    return;
+  /* The last paint holding a font that was lost meanwhile finishes the
+   * Font_LoseFont: the cache's blocks, then the files with the lock let
+   * go, then the slot. */
+  lost[slot] = false;
+  font_cache_lose(f);
+  closing = *f;
+  unlock();
+  font_close_files(&closing);
+  lock();
+  busy[slot] = false;
+}
+
+static _kernel_oserror reserved_bits = { 0x213, "Reserved fields must be zero" };
+
+
+/* --- Font_CharBBox --------------------------------------------------------
+ *
+ * SWIFont_CharBBox (s.Fonts01:5213-5440): R0 the font, R1 the character,
+ * R2 bit 4 clear for the box in millipoints from the metrics, set for the
+ * box in OS units from the pixels.  Out R1 to R4, x0, y0 inclusive and
+ * x1, y1 exclusive.  The Font Manager has no floating point here, so its
+ * matrices (s.Font_Arith, getrendermatrix: worked out in floating point,
+ * then matrix_fix) are worked out as exact fractions and rounded once,
+ * which is what matrix_fix's INTRND does to the floating value. */
+
+static _kernel_oserror bad_number = { 0x20A, "Font handle out of range" };  /* FontBadFontNumber */
+
+/* round(n / d), d > 0, halves away from 0 (INTRND). */
+static int64_t round_div(int64_t n, int64_t d)
+{
+  return n >= 0 ? (2 * n + d) / (2 * d) : -((2 * -n + d) / (2 * d));
+}
+
+/* A fixed point matrix (mat_ and mat_coordshift, s.Fonts01). */
+typedef struct {
+  int32_t m[6];
+  int     shift;
+} fixmat_t;
+
+/* matrix_fix of the matrix "design units, through the font's matrix,
+ * at its size" (getrendermatrix step 2, the bbox matrix: 1000/designsize
+ * * derived * font matrix * size/16), and with res (step 3, the render
+ * matrix) also through the resolution, dpi << 9 / 72000.  Each linear
+ * entry is m/65536 * xn/xd; an offset, in thousandths of an em, e * on/od. */
+static void make_matrix(const font_t *f, bool res, fixmat_t *out)
+{
+  int64_t design = f->design != 0 ? f->design : 1000;
+  int64_t m[4] = { 65536, 0, 0, 65536 }, e[2] = { 0, 0 };
+  int64_t n[2], d[2], on[2], od[2];
+  int     shift = 0;
+
+  if (f->matrixed) {
+    for (unsigned i = 0; i < 4; i++)
+      m[i] = f->matrix[i];
+    e[0] = f->matrix[4];
+    e[1] = f->matrix[5];
+  }
+  for (unsigned a = 0; a < 2; a++) {
+    int64_t size = a == 0 ? f->x_size : f->y_size;
+
+    n[a] = size * 1000;                   /* 1000/designsize * size/16 */
+    d[a] = 16 * design;
+    on[a] = size * (design == 500 ? 2 : 1);   /* matrix_double after the offsets */
+    od[a] = 16;
+    if (res) {
+      int64_t dpi = a == 0 ? f->x_dpi : f->y_dpi;
+
+      n[a] *= dpi * 512;
+      d[a] *= 72000;
+      on[a] *= dpi * 512;
+      od[a] *= 72000;
+    }
+  }
+  /* The coordinate shift: how far past 15 bits the largest of the four
+   * reaches (matrix_fix: exponent - &80 - 15). */
+  for (unsigned i = 0; i < 4; i++) {
+    unsigned a = (i == 0 || i == 2) ? 0 : 1;   /* XX, XY by x; YX, YY by y */
+    int64_t  num = (m[i] < 0 ? -m[i] : m[i]) * n[a], den = 65536 * d[a];
+    int      bits = 0;
+
+    if (num == 0)
+      continue;
+    while (num >= den) {                  /* |v| >= 2^bits */
+      den *= 2;
+      bits++;
+    }
+    if (bits - 15 > shift)
+      shift = bits - 15;
+  }
+  for (unsigned i = 0; i < 4; i++) {
+    unsigned a = (i == 0 || i == 2) ? 0 : 1;
+
+    out->m[i] = (int32_t)round_div(m[i] * n[a], d[a] << shift);
+  }
+  out->m[4] = (int32_t)round_div(e[0] * on[0], od[0]);
+  out->m[5] = (int32_t)round_div(e[1] * on[1], od[1]);
+  out->shift = shift;
+}
+
+/* transformpt (s.Font_Arith): pixels << 9, or millipoints. */
+static void transform_pt(const fixmat_t *t, int32_t *x, int32_t *y)
+{
+  int64_t px = (int32_t)((uint32_t)*x << t->shift), py = (int32_t)((uint32_t)*y << t->shift);
+
+  *x = (int32_t)(uint32_t)(((px * t->m[0] + py * t->m[2]) >> 16) + t->m[4]);
+  *y = (int32_t)(uint32_t)(((px * t->m[1] + py * t->m[3]) >> 16) + t->m[5]);
+}
+
+/* transformbox (s.Fonts01:4695): the two corners if the matrix only
+ * scales up, else the box of all four. */
+static void transform_box_fixed(const fixmat_t *t, int32_t b[4])
+{
+  if ((t->m[1] | t->m[2]) == 0 && (t->m[0] | t->m[3]) >= 0) {
+    transform_pt(t, &b[0], &b[1]);
+    transform_pt(t, &b[2], &b[3]);
+    return;
+  }
+  {
+    int32_t xs[4] = { b[0], b[0], b[2], b[2] }, ys[4] = { b[1], b[3], b[1], b[3] };
+
+    for (unsigned i = 0; i < 4; i++)
+      transform_pt(t, &xs[i], &ys[i]);
+    b[0] = b[2] = xs[0];
+    b[1] = b[3] = ys[0];
+    for (unsigned i = 1; i < 4; i++) {
+      if (xs[i] < b[0]) b[0] = xs[i];
+      if (xs[i] >= b[2]) b[2] = xs[i];
+      if (ys[i] < b[1]) b[1] = ys[i];
+      if (ys[i] >= b[3]) b[3] = ys[i];
+    }
+  }
+}
+
+/* getoutlines_metricsbbox: the outline's box through the bbox matrix. */
+void font_outline_mpt_box(const font_t *f, unsigned internal, int32_t b[4])
+{
+  fixmat_t t;
+
+  if (font_char_bbox_design(f, internal, b) != 1)
+    b[0] = b[1] = b[2] = b[3] = 0;        /* "null char has no bounding box" */
+  make_matrix(f, false, &t);
+  transform_box_fixed(&t, b);
+}
+
+/* The outline chunk's flag word (version 7 on), for pp_4xposns and
+ * pp_4yposns (getoutlinebbox). */
+static uint32_t outline_chunk_flags(const font_t *f, unsigned code)
+{
+  uint32_t chunk = code / 32u, at;
+
+  if (f->outlines == NULL || f->outlines[5] < 7 || chunk >= f->chunks)
+    return 0;
+  at = f->outlines[f->chunk_area + 4 * chunk] |
+       (uint32_t)f->outlines[f->chunk_area + 4 * chunk + 1] << 8 |
+       (uint32_t)f->outlines[f->chunk_area + 4 * chunk + 2] << 16 |
+       (uint32_t)f->outlines[f->chunk_area + 4 * chunk + 3] << 24;
+  if (at + 4 > f->outlines_bytes)
+    return 0;
+  return f->outlines[at] | (uint32_t)f->outlines[at + 1] << 8;
+}
+
+_kernel_oserror *font_charbbox(_kernel_swi_regs *r)
+{
+  uint32_t handle = (uint32_t)r->r[0], code = (uint32_t)r->r[1], flags = (uint32_t)r->r[2];
+  int32_t  b[4] = { 0, 0, 0, 0 };
+  unsigned internal;
+  font_t  *f;
+
+  if (handle >= 256)
+    return &bad_number;
+  if (code >= 0x80000000u)
+    return &bad_char;
+  if ((flags & ~0x10u) != 0)              /* paint_osunits only */
+    return &reserved_bits;
+  if (handle == 0)
+    return &bad_number;                   /* getfontheaderptr */
+  f = by_handle(handle);
+  if (f == NULL)
+    return &bad_handle;                   /* errnometricsdata */
+
+  internal = font_map_strict(f, code);    /* mapchar_R1 */
+  if (internal == FONT_NO_GLYPH)
+    goto out;                             /* return_nullbbox */
+
+  if ((flags & 0x10u) == 0) {
+    /* bboxmetrics: the IntMetrics file's box scaled by size/16
+     * (scalewidth, rounding down), else the outline's own box through
+     * the bbox matrix (getoutlines_metricsbbox). */
+    bool null;
+
+    if (font_metrics_bbox(f, internal, b, &null)) {
+      uint32_t mx = font_metrics_size(f, false), my = font_metrics_size(f, true);
+
+      if (null) {
+        b[0] = b[1] = b[2] = b[3] = 0;
+        goto out;
+      }
+      if (mx == 0) mx = 16;
+      if (my == 0) my = 16;
+      for (unsigned i = 0; i < 4; i++)
+        b[i] = (int32_t)floor_div64((int64_t)b[i] * (i & 1 ? f->y_size : f->x_size),
+                                    i & 1 ? my : mx);
+    } else {
+      fixmat_t t;
+
+      if (font_char_bbox_design(f, internal, b) != 1)
+        b[0] = b[1] = b[2] = b[3] = 0;    /* "null char has no bounding box" */
+      make_matrix(f, false, &t);
+      transform_box_fixed(&t, b);
+    }
+    goto out;
+  }
+
+  /* Pixels, in OS units.  The rendered character if its chunk is cached
+   * (bbox_fromdisc, getpixelsbbox), else the outline's box through the
+   * render matrix with two pixels all round (bbox_fromoutlines,
+   * getbbox, scaleoutlinebbox). */
+  {
+    uint32_t cflags = 0;
+    long     ex = 1, ey = 1;
+
+    if (font_cache_has_chunk(f, internal, &cflags)) {
+      font_t            *held = font_paint_claim(f->handle);
+      const font_char_t *ch = held != NULL ? font_cache_char(held, internal, 0, 0) : NULL;
+
+      if (ch != NULL && ch->w != 0 && ch->h != 0) {
+        b[0] = ch->x;
+        b[1] = ch->y;
+        b[2] = ch->x + ch->w;
+        b[3] = ch->y + ch->h;
+        if ((cflags & 1u) != 0) b[2]++;   /* pp_4xposns */
+        if ((cflags & 2u) != 0) b[3]++;   /* pp_4yposns */
+      }
+      if (held != NULL)
+        font_paint_release(held);
+    } else {
+      int      kind = font_char_bbox_design(f, internal, b);
+      fixmat_t t;
+      int32_t  edge = f->monochrome ? 1 : 2;
+
+      if (kind == 1) {
+        uint32_t of = outline_chunk_flags(f, internal);
+
+        if (b[2] < b[0] || b[3] < b[1])
+          b[0] = b[1] = b[2] = b[3] = 0;
+        make_matrix(f, true, &t);
+        transform_box_fixed(&t, b);
+        for (unsigned i = 0; i < 4; i++)
+          b[i] = (b[i] + 256) >> 9;
+        b[0] -= edge;
+        b[1] -= edge;
+        b[2] += edge;
+        b[3] += edge;
+        if ((of & 1u) != 0) b[2]++;
+        if ((of & 2u) != 0) b[3]++;
+      } else
+        b[0] = b[1] = b[2] = b[3] = 0;
+    }
+    /* scalepixtoOS */
+    (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 4L, &ex);
+    (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 5L, &ey);
+    if (ex < 0 || ex > 4) ex = 1;
+    if (ey < 0 || ey > 4) ey = 1;
+    b[0] = (int32_t)((uint32_t)b[0] << ex);
+    b[2] = (int32_t)((uint32_t)b[2] << ex);
+    b[1] = (int32_t)((uint32_t)b[1] << ey);
+    b[3] = (int32_t)((uint32_t)b[3] << ey);
+  }
+out:
+  r->r[1] = (uint64_t)(int64_t)b[0];
+  r->r[2] = (uint64_t)(int64_t)b[1];
+  r->r[3] = (uint64_t)(int64_t)b[2];
+  r->r[4] = (uint64_t)(int64_t)b[3];
+  return NULL;
+}
+
+/* --- finding and losing ------------------------------------------------- */
+
+/* Font_FindFont: R1 the name, R2 and R3 the size in sixteenths of a
+ * point, R4 and R5 the resolution.  Entered and left with the lock held;
+ * the files are read with it let go, the slot kept meanwhile. */
+static _kernel_oserror *find_font(_kernel_swi_regs *r)
+{
+  const char      *name = (const char *)(uintptr_t)r->r[1];
+  font_t           opened;
+  unsigned         slot;
+  _kernel_oserror *e;
+
+  /* The same font at the same size and resolution is the same handle,
+   * its usage counted (s.Fonts01, SWIFont_FindFont and hdr_usage): every
+   * task that asks for the desktop's own Homerton.Medium at 12 points
+   * shares it, and a Font_LoseFont takes one use away and not the font. */
+  {
+    uint32_t xs = (uint32_t)(r->r[2] != 0 ? r->r[2] : 192);
+    uint32_t ys = (uint32_t)(r->r[3] != 0 ? r->r[3] : 192);
+    uint32_t xd = (uint32_t)(r->r[4] != 0 ? r->r[4] : 90);
+    uint32_t yd = (uint32_t)(r->r[5] != 0 ? r->r[5] : 90);
+
+    for (slot = 0; slot < FONTS; slot++) {
+      const font_t *f = &fonts[slot];
+      const char   *a = f->name, *b = name != NULL ? name : "Homerton.Medium";
+
+      if (!f->in_use || busy[slot] || f->x_size != xs || f->y_size != ys ||
+          f->x_dpi != xd || f->y_dpi != yd)
+        continue;
+      while (*a != 0 && (unsigned char)*b >= ' ' &&
+             (*a | 0x20) == (*b | 0x20))
+        a++, b++;
+      if (*a == 0 && (unsigned char)*b < ' ') {
+        fonts[slot].uses++;
+        r->r[0] = slot + 1;
+        current = slot + 1;               /* "STRVCB R0,currentfont" */
+        font_future.font = (uint8_t)(slot + 1);
+        return NULL;
+      }
+    }
+  }
+  for (slot = 0; slot < FONTS && (fonts[slot].in_use || busy[slot]); slot++)
+    ;
+  if (slot == FONTS)
+    return &too_many;
+  busy[slot] = true;
+  unlock();
+
+  memset(&opened, 0, sizeof opened);
+  snprintf(opened.name, sizeof opened.name, "%s", name != NULL ? name : "Homerton.Medium");
+  opened.handle = slot + 1;
+  opened.x_size = (uint32_t)(r->r[2] != 0 ? r->r[2] : 192);
+  opened.y_size = (uint32_t)(r->r[3] != 0 ? r->r[3] : 192);
+  opened.x_dpi = (uint32_t)(r->r[4] != 0 ? r->r[4] : 90);
+  opened.y_dpi = (uint32_t)(r->r[5] != 0 ? r->r[5] : 90);
+  opened.ucs = font_encoding_is_utf8(opened.name);
+  e = font_open_files(&opened, opened.name);
+  if (e == NULL)
+    font_outlines_ink(&opened);            /* measured once, now the outlines are here */
+
+  lock();
+  busy[slot] = false;
+  if (e != NULL)
+    return e;
+  opened.in_use = true;
+  opened.uses = 1;
+  fonts[slot] = opened;
+  r->r[0] = slot + 1;
+  current = slot + 1;
+  font_future.font = (uint8_t)(slot + 1);
+  return NULL;
+}
+
+/* Font_LoseFont: R0 the handle.  The font's characters go from the
+ * cache, then its files are freed with the lock let go. */
+static _kernel_oserror *lose_font(_kernel_swi_regs *r)
+{
+  font_t  *f = by_handle((unsigned)r->r[0]);
+  font_t   closing;
+  unsigned slot;
+
+  /* "no error if font not known" (s.Fonts01, SWIFont_LoseFont), and a
+   * font still used by another Font_FindFont stays (hdr_usage). */
+  if (f == NULL || (unsigned)r->r[0] == 0)
+    return NULL;
+  if (f->uses > 1) {
+    f->uses--;
+    return NULL;
+  }
+  slot = (unsigned)(f - fonts);
+  f->in_use = false;
+  busy[slot] = true;
+  if (current == f->handle)
+    current = 0;
+  /* A paint is using it: that paint finishes this when it is done
+   * (font_paint_release), and the slot stays busy until then. */
+  if (painters[slot] != 0) {
+    lost[slot] = true;
+    return NULL;
+  }
+  font_cache_lose(f);
+  closing = *f;
+  unlock();
+  font_close_files(&closing);
+  lock();
+  busy[slot] = false;
+  return NULL;
+}
+
+/* --- Font_UnCacheFile ------------------------------------------------------
+ *
+ * SWIFont_UnCacheFile (s.Fonts01:6381): R1 a file's full name, as Font$Path
+ * makes it, R2 1 to read it again after, 0 not yet.  Every open font
+ * whose IntMetrics or Outlines file that is loses its characters from the
+ * cache (uncache_fontdata, tryuncache); with R2 1, its files are read
+ * again, so that a font file replaced between the two calls is the one
+ * used.  A font a paint is using at the time keeps its files until the
+ * next call.  Entered without the lock. */
+static bool same_file(const char *dir, const char *leaf, const char *name)
+{
+  size_t n = strlen(dir);
+
+  for (size_t i = 0; i < n; i++, name++)
+    if ((*name | 0x20) != (dir[i] | 0x20) || *name == 0)
+      return false;
+  for (; *leaf != 0; leaf++, name++)
+    if ((*name | 0x20) != (*leaf | 0x20) || *name == 0)
+      return false;
+  return *name == 0;
+}
+
+static _kernel_oserror *uncache_file(_kernel_swi_regs *r)
+{
+  const char *in = (const char *)(uintptr_t)r->r[1];
+  char        name[256];
+  size_t      n = 0;
+  bool        recache = (uint32_t)r->r[2] != 0;
+  bool        reread[FONTS];
+
+  while (*in == ' ')                      /* "skip leading spaces" */
+    in++;
+  while ((unsigned char)in[n] > ' ' && n + 1 < sizeof name) {
+    name[n] = in[n];
+    n++;
+  }
+  name[n] = 0;
+  memset(reread, 0, sizeof reread);
+  lock();
+  for (unsigned slot = 0; slot < FONTS; slot++) {
+    font_t *f = &fonts[slot];
+
+    if (!f->in_use || busy[slot])
+      continue;
+    if (!same_file(f->pathname, f->met_leaf, name) && !same_file(f->pathname2, f->out_leaf, name))
+      continue;
+    font_cache_lose(f);
+    reread[slot] = recache && painters[slot] == 0;
+  }
+  unlock();
+  for (unsigned slot = 0; slot < FONTS; slot++) {
+    font_t           opened, old;
+    _kernel_oserror *e;
+
+    if (!reread[slot])
+      continue;
+    lock();
+    if (!fonts[slot].in_use || busy[slot] || painters[slot] != 0) {
+      unlock();
+      continue;
+    }
+    opened = fonts[slot];                 /* name, sizes, handle, uses */
+    busy[slot] = true;
+    unlock();
+    opened.outlines = opened.metrics = NULL;
+    opened.outlines_bytes = opened.metrics_bytes = 0;
+    opened.matrixed = false;
+    e = font_open_files(&opened, opened.name);
+    if (e == NULL)
+      font_outlines_ink(&opened);
+    lock();
+    busy[slot] = false;
+    if (e != NULL || painters[slot] != 0 || !fonts[slot].in_use) {
+      unlock();
+      if (e == NULL)
+        font_close_files(&opened);
+      continue;                           /* keep the files it had */
+    }
+    old = fonts[slot];
+    font_cache_lose(&fonts[slot]);
+    opened.uses = fonts[slot].uses;
+    fonts[slot] = opened;
+    unlock();
+    font_close_files(&old);
+  }
+  return NULL;
+}
+
+/* The SWIs refused as not here, by number, for *FontInfo: the serial
+ * line is not always being read. */
+static uint64_t refused;
+
+/* --- the SWI handler ------------------------------------------------------ */
+
+_kernel_oserror *font_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  _kernel_oserror *e = NULL;
+  font_t          *f;
+
+  (void)pw;
+  /* The colour SWIs read the VDU's variables before they take the lock
+   * (h.font, font_setpalette). */
+  switch (swi_offset) {
+    case F_SetPalette:      return font_setpalette(r);
+    case F_SetColourTable:  return font_setcolourtable(r);
+    case F_ReadColourTable: return font_readcolourtable(r);
+    /* It reads message files, so it is not done holding the lock. */
+    case F_ListFonts:       return font_listfonts(r);
+    case F_DecodeMenu:      return font_decodemenu(r);
+    /* These read files or ask the filing system, the lock let go. */
+    case F_ReadFontPrefix:  return font_readfontprefix(r);
+    case F_ReadEncodingFilename: return font_readencodingfilename(r);
+    case F_UnCacheFile:     return uncache_file(r);
+    case F_LookupFont:      return font_lookupfont(r);
+    /* It finds and loses fonts and writes a file (c.bitmap). */
+    case F_MakeBitmap:      return font_makebitmap(r);
+    /* It reads the VDU's variables and takes the screen (c.paint). */
+    case F_Caret:           return font_caret(r);
+    default:                break;
+  }
+  lock();
+  switch (swi_offset) {
+    case F_FindFont:
+      e = find_font(r);
+      break;
+
+    case F_LoseFont:
+      e = lose_font(r);
+      break;
+
+    case F_ReadDefn: {
+      /* s.Fonts01, SWIFont_ReadDefn: R0 the handle.  R3 "FULL": the
+       * identifier as "\F<font>" and "\E<encoding>" if it has one (a
+       * "\f" name only where a territory gives one, which none here does;
+       * no "\M", as no font here has a matrix), 0-terminated in R1, or
+       * with R1 0 the size it needs in R2.  Otherwise the font's
+       * identifier, terminated as it was given.  Then the sizes in R2 to
+       * R5, the age 0 (R6, "always 0!") and the usage count (R7). */
+      char        id[48], enc[48];
+      const char *n;
+      size_t      k = 0, j = 0;
+
+      f = by_handle((unsigned)r->r[0]);
+      if ((unsigned)r->r[0] == 0 || f == NULL) {
+        e = &bad_handle;
+        break;
+      }
+      n = f->name;
+      if (n[0] == '\\' && (n[1] == 'F' || n[1] == 'f'))
+        n += 2;
+      while ((unsigned char)n[k] > ' ' && n[k] != '\\' && k + 1 < sizeof id) {
+        id[k] = n[k];
+        k++;
+      }
+      id[k] = 0;
+      enc[0] = 0;
+      for (const char *q = n; *q != 0; q++)
+        if (q[0] == '\\' && q[1] == 'E') {
+          for (q += 2; (unsigned char)q[j] > ' ' && q[j] != '\\' && j + 1 < sizeof enc; j++)
+            enc[j] = q[j];
+          enc[j] = 0;
+          break;
+        }
+      if ((uint32_t)r->r[3] == 0x4C4C5546u) {             /* "FULL" */
+        char full[104];
+        snprintf(full, sizeof full, "\\F%s%s%s", id, enc[0] != 0 ? "\\E" : "", enc);
+        if (r->r[1] == 0) {
+          r->r[2] = strlen(full) + 1;
+          break;
+        }
+        memcpy((char *)(uintptr_t)r->r[1], full, strlen(full) + 1);
+      } else if (r->r[1] != 0) {
+        memcpy((char *)(uintptr_t)r->r[1], id, k);
+        ((char *)(uintptr_t)r->r[1])[k] = 13;
+      }
+      r->r[2] = f->x_size;
+      r->r[3] = f->y_size;
+      r->r[4] = f->x_dpi;
+      r->r[5] = f->y_dpi;
+      r->r[6] = 0;
+      r->r[7] = f->uses;
+      break;
+    }
+
+    case F_EnumerateCharacters: {
+      /* R0 the handle, 0 for the current font; R1 the code, 0 to start
+       * (s.Fonts01, SWIFont_EnumerateCharacters: BadCharCode above
+       * 2^31). */
+      int64_t next = -1, internal = -1;
+
+      if ((uint32_t)r->r[1] > 0x80000000u) {
+        e = &bad_char;
+        break;
+      }
+      f = by_handle((unsigned)r->r[0] != 0 ? (unsigned)r->r[0] : current);
+      if (f == NULL) {
+        e = &bad_handle;
+        break;
+      }
+      font_enumerate(f, (uint32_t)r->r[1], &next, &internal);
+      r->r[1] = (uint64_t)next;
+      r->r[2] = (uint64_t)internal;
+      break;
+    }
+
+    case F_ReadInfo:
+      f = by_handle((unsigned)r->r[0]);
+      if (f == NULL) {
+        e = &bad_handle;
+        break;
+      }
+      /* The font's bounding box in OS units (PRM 3-437): the box in the
+       * font file's header, scaled to this mode's pixels and shifted up
+       * to OS units (s.Fonts01, SWIFont_ReadInfo: the slave header's
+       * hdr4_boxx0, "already multiplied by x/ymag", then scalepixtoOS;
+       * the box made by s.Fonts04 computebox).  Each coordinate is the
+       * pixel it falls in: Homerton Medium at twelve point on a mode of
+       * two OS units a pixel is -4.65 to 14.16 pixels up, so -10 to 28,
+       * which is what RISC OS 5.30 gives (RPCEmu, measured 27/10/2026).
+       * An OS unit is a 180th of an inch, so an em is
+       * size * 180 / (16 * 72) of them, and a design unit that over the
+       * font's design size. */
+      {
+        long    ex = 1, ey = 1;
+        int64_t design = (int64_t)(f->design == 0 ? 1000u : f->design);
+        int64_t dx, dy;
+
+        (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 4L, &ex);
+        (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 5L, &ey);
+        if (ex < 0 || ex > 4) ex = 1;
+        if (ey < 0 || ey > 4) ey = 1;
+        dx = 16 * 72 * design << ex;      /* design units * size * 180 per pixel */
+        dy = 16 * 72 * design << ey;
+        r->r[1] = (uint64_t)(floor_div64((int64_t)f->bb_x0 * f->x_size * 180, dx) << ex);
+        r->r[2] = (uint64_t)(floor_div64((int64_t)f->bb_y0 * f->y_size * 180, dy) << ey);
+        r->r[3] = (uint64_t)(floor_div64((int64_t)f->bb_x1 * f->x_size * 180, dx) << ex);
+        r->r[4] = (uint64_t)(floor_div64((int64_t)f->bb_y1 * f->y_size * 180, dy) << ey);
+      }
+      break;
+
+    case F_StringWidth:
+      e = font_stringwidth(r);
+      break;
+
+    case F_ScanString:
+      e = font_scanstring(r);
+      break;
+
+    case F_FindCaret:
+      e = font_findcaret(r, false);
+      break;
+
+    case F_FindCaretJ:
+      e = font_findcaret(r, true);
+      break;
+
+    case F_FutureFont:
+      font_futurefont(r);
+      break;
+
+    case F_CurrentRGB:
+      e = font_currentrgb(r);
+      break;
+
+    case F_FutureRGB:
+      e = font_futurergb(r);
+      break;
+
+    case F_ReadThresholds:
+      font_readthresholds(r);
+      break;
+
+    case F_SetThresholds:
+      e = font_setthresholds(r);
+      break;
+
+    case F_ReadFontMetrics:
+      e = font_readfontmetrics(r);
+      break;
+
+    case F_SwitchOutputToBuffer:
+      e = font_switchoutput(r);
+      break;
+
+    case F_FindField:
+      font_findfield(r);
+      break;
+
+    case F_ApplyFields:
+      e = font_applyfields(r);
+      break;
+
+    case F_Paint:
+      e = font_paint(r);
+      break;
+
+    case F_SetFont:
+      /* SWIFont_SetFont (s.Fonts01:5100): 0 or 256 up is out of range;
+       * any other handle becomes the current and the future font as it
+       * is (5.30 is built without checkhandles, s.Fonts01:521). */
+      if ((uint32_t)r->r[0] == 0 || (uint32_t)r->r[0] >= 256) {
+        e = &bad_number;
+        break;
+      }
+      current = (unsigned)r->r[0];
+      font_future.font = (uint8_t)r->r[0];
+      break;
+
+    case F_CurrentFont:
+      font_currentfont(r);
+      break;
+
+    case F_SetFontColours:
+      e = font_setfontcolours(r);
+      break;
+
+    case F_ReadScaleFactor:
+      font_readscalefactor(r);
+      break;
+
+    case F_SetScaleFactor:
+      font_setscalefactor(r);
+      break;
+
+    /* Millipoints and OS units, which is 400 millipoints to an OS unit
+     * at the resolution this screen has. */
+    case F_ConverttoOS: {
+      /* Whole pixels, rounded down and not towards 0, then scaled up by
+       * the mode's eigen factors (s.Fonts01:5053, calcxcoord; s.Fonts02
+       * dividex, "rounds down (not towards 0)"), so the answer is always
+       * on a pixel boundary. */
+      long xeig = 1, yeig = 1;
+
+      (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 4L, &xeig);
+      (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 5L, &yeig);
+      r->r[1] = (uint64_t)(int64_t)(floor_div((int32_t)r->r[1], 400 << xeig) << xeig);
+      r->r[2] = (uint64_t)(int64_t)(floor_div((int32_t)r->r[2], 400 << yeig) << yeig);
+      break;
+    }
+
+    case F_Converttopoints:
+      r->r[1] = (uint64_t)(int64_t)((int32_t)r->r[1] * 400);
+      r->r[2] = (uint64_t)(int64_t)((int32_t)r->r[2] * 400);
+      break;
+
+    case F_CharBBox:
+      e = font_charbbox(r);
+      break;
+
+    case F_StringBBox:
+      e = font_stringbbox(r);
+      break;
+
+    case F_CacheAddr:
+      font_cache_addr(r);
+      break;
+
+    case F_SetFontMax:
+      font_cache_setmax(r);
+      break;
+
+    case F_ReadFontMax:
+      font_cache_readmax(r);
+      break;
+
+    default:
+      if (swi_offset <= F_EnumerateCharacters) {
+        say_not_here((unsigned)swi_offset, "this Font SWI");
+        refused |= 1ull << (unsigned)swi_offset;
+        e = &not_here;
+      } else
+        e = &bad_swi;
+      break;
+  }
+  unlock();
+  return e;
+}
+
+/* --- the module ----------------------------------------------------------- */
+
+/* Font$Path and Font$Prefix as 32-bit RISC OS leaves them at start: the
+ * ROMFonts module sets Font$Path to its fonts after <Font$Prefix>. unless
+ * something else has set it (ROMFonts s.ROMFonts, ROMFonts_Init), and
+ * Font$Prefix to " " to pre-empt !Fonts; then the Font Manager's own
+ * "IF "<Font$Path>"="" THEN SetMacro Font$Path <Font$Prefix>." and the
+ * font cache's file type (hdr.FileTypes, FileType_FontCache_Name "Cache")
+ * and run and load actions (s.Fonts01:3498-3511, 3540-3544).  This module carries the ROM fonts itself, in
+ * Resources:$.Resources.Fonts (c.outlines, path_for), so that is the
+ * element ROMFonts' Resources:$.Fonts. stands for.  !BootBoot and other
+ * 5.30 programs test Font$Path to see that !Fonts has been seen. */
+static void font_path_start(void)
+{
+  static const char path[] = "<Font$Prefix>.,Resources:$.Resources.Fonts.";
+  char  value[256];
+  long  length = 0, type = 0;
+  bool  set;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2) | _OUT(4), "Font$Path", value,
+            (long)sizeof value - 1, 0L, 2L /* VarType_Macro: not expanded */, &length,
+            &type) != NULL)
+    set = true;                           /* not there: set the new one */
+  else {
+    value[length] = 0;
+    set = type == 2 && strcmp(value, "<Font$Prefix>.") == 0;
+  }
+  if (set &&
+      _swix(OS_SetVarVal, _INR(0, 4), "Font$Path", path, (long)strlen(path), 0L, 2L) == NULL &&
+      /* "returns R2=0 if doesn't exist": not there at all */
+      _swix(OS_ReadVarVal, _INR(0, 4), "Font$Prefix", value, (long)sizeof value - 1, 0L,
+            3L) != NULL)
+    (void)_swix(OS_SetVarVal, _INR(0, 4), "Font$Prefix", " ", 1L, 0L, 0L);
+  (void)_swix(OS_CLI, _IN(0), "IF \"<Font$Path>\"=\"\" THEN SetMacro Font$Path <Font$Prefix>.");
+  (void)_swix(OS_CLI, _IN(0), "Set File$Type_FCF Cache");
+  (void)_swix(OS_CLI, _IN(0), "Set Alias$@RunType_FCF LoadFontCache ");
+  (void)_swix(OS_CLI, _IN(0), "Set Alias$@LoadType_FCF LoadFontCache ");
+}
+
+const void *Resources(void);
+
+_kernel_oserror *font_init(const char *tail, int podule_base, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)tail;
+  (void)podule_base;
+  if ((e = font_cache_start(pw)) != NULL)
+    return e;
+  resourcefiles_register(Resources());
+  font_path_start();
+  return NULL;
+}
+
+_kernel_oserror *font_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  lock();
+  for (unsigned i = 0; i < FONTS; i++)
+    if (fonts[i].in_use) {
+      font_t closing = fonts[i];
+
+      fonts[i].in_use = false;
+      unlock();
+      font_close_files(&closing);
+      lock();
+    }
+  current = 0;
+  unlock();
+  font_cache_stop();
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void font_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  /* A task that ended inside one of these SWIs (a fault on the caller's
+   * block: the kernel ends it there and the SWI never returns), on its
+   * own thread: the lock let go, as the Window Manager and the VDU let
+   * theirs go (Desktop.Wimp c.task, wimp_unlock_if_ended_holder). */
+  if (service_number == Service_ProcessEnded) {
+    uint64_t self = _kernel_thread_handle();
+    if (self != 0 && __atomic_load_n(&lock_word, __ATOMIC_ACQUIRE) != 0 && lock_holder == self)
+      font_unlock();
+    return;
+  }
+  resourcefiles_service(service_number, r, Resources());
+}
+
+/* *FontInfo: what fonts are open and what this Font Manager can do; and
+ * the Font$Path commands (c.fontpath). */
+_kernel_oserror *font_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  char line[160];
+
+  (void)pw;
+  switch (cmd_no) {
+  case CMD_FontInstall: return font_install_command(args, argc);
+  case CMD_FontLibrary: return font_library_command(args, argc);
+  case CMD_FontRemove:  return font_remove_command(args, argc);
+  default:              break;
+  }
+  if (refused != 0) {
+    snprintf(line, sizeof line, "  SWIs refused as not here yet (offsets from &40080): &%llX",
+             (unsigned long long)refused);
+    (void)_swix(OS_Write0, _IN(0), line);
+    (void)_swix(OS_NewLine, 0);
+  }
+  lock();
+  for (unsigned i = 0; i < FONTS; i++) {
+    if (!fonts[i].in_use)
+      continue;
+    snprintf(line, sizeof line,
+             "  %u  %-24s %u by %u sixteenths of a point at %u by %u dpi, "
+             "design %u", i + 1, fonts[i].name, fonts[i].x_size, fonts[i].y_size,
+             fonts[i].x_dpi, fonts[i].y_dpi, fonts[i].design);
+    unlock();
+    (void)_swix(OS_Write0, _IN(0), line);
+    (void)_swix(OS_NewLine, 0);
+    lock();
+  }
+  unlock();
+  return NULL;
+}

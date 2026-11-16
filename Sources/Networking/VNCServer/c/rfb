@@ -1,0 +1,758 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* rfb: the Remote Framebuffer Protocol, version 3.8, RFC 6143, on the
+ * one connection c.net has accepted.  Section numbers are the RFC's.
+ *
+ *   7.1.1  ProtocolVersion: "RFB 003.008\n" both ways.  A viewer that
+ *          answers 3.3 or 3.7 is spoken to in that version, and any other
+ *          as 3.3, as 7.1.1 and Appendix A say a server may.
+ *   7.1.2  Security: one type offered, 2 (VNC Authentication); never 1,
+ *          None.  3.3 has the server name it (a word) instead.
+ *   7.2.2  VNC Authentication: a 16 byte challenge, the response DES of
+ *          it keyed by the password (c.des).
+ *   7.1.3  SecurityResult: 0, or 1 with the reason (3.8 only), and the
+ *          connection closed.
+ *   7.3    ClientInit (the shared flag: there is one connection anyway)
+ *          and ServerInit: the screen's size, its pixel format, a name.
+ *   7.5    SetPixelFormat, SetEncodings, FramebufferUpdateRequest,
+ *          KeyEvent, PointerEvent and ClientCutText from the viewer;
+ *   7.6    FramebufferUpdate and SetColourMapEntries to it.
+ *
+ * An update is sent only when the viewer has asked for one (7.5.3): an
+ * incremental request is answered once something in it has changed,
+ * and not before; a request that is not incremental is answered with
+ * all of its rectangle.  The rectangles are the tiles that differ from
+ * what the viewer was last sent (c.screen), joined along each row of
+ * tiles, each in the first of Raw and ZRLE the viewer lists.  Before them
+ * go the pseudo-rectangles: DesktopSize (7.8.2) when the mode has
+ * changed, and Cursor (7.8.1) when the pointer has.  A big update is
+ * encoded a rectangle at a time, so that one tick never holds the timer
+ * thread for a whole screen.
+ *
+ * CopyRect (7.7.2) is accepted from the list but never sent: nothing
+ * tells this module that a part of the screen has moved rather than
+ * changed (a window dragged is OS_Plot 190, the VDU's BlockCopyMove,
+ * which notes only the changed box).  ClientCutText is read and
+ * dropped: there is no clipboard here to put it on yet. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "kernel.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "vnc.h"
+
+#define MOST_ENCODINGS 64u                 /* read from SetEncodings; the rest skipped */
+#define OUT_HIGH       (1024u * 1024u)     /* no more encoding while this much waits */
+
+typedef enum { R_VERSION, R_SECURITY, R_AUTH, R_INIT, R_NORMAL } state_t;
+
+typedef struct {
+  unsigned x, y, w, h;
+} rect_t;
+
+struct rfb {
+  uint32_t  peer;
+  char      peer_text[16];
+  state_t   state;
+  unsigned  minor;                         /* 3, 7 or 8 */
+  uint8_t   challenge[16];
+
+  /* What is being gathered: a message of need bytes into hold. */
+  uint8_t   hold[24];
+  size_t    held, need;
+  unsigned  encodings_left;                /* SetEncodings: 4 bytes each still to come */
+  unsigned  encodings_seen;
+  uint32_t  cut_left;                      /* ClientCutText: bytes still to drop */
+
+  pixfmt_t  fmt;
+  int32_t   encoding;                      /* Raw or ZRLE */
+  bool      zrle, cursor_ok, desktop_ok;
+  bool      chose;                         /* encoding set from the list */
+
+  /* The viewer's framebuffer, as it was told. */
+  unsigned  width, height;
+
+  /* Requests (7.5.3): unioned until an update starts on them. */
+  bool      want;
+  unsigned  rx0, ry0, rx1, ry1;            /* exclusive right and bottom */
+
+  /* An update under way. */
+  bool      updating;
+  rect_t   *rects;
+  unsigned  nrects, next, rect_most;
+  unsigned  ax0, ay0, ax1, ay1;            /* the request it answers */
+
+  deflate_t *z;
+  bool      cursor_sent;
+  cursor_t  cursor;                        /* the one last sent */
+  unsigned  palette_sent;                  /* the palette_seq last sent, at 8 bits */
+  bool      size_pending;                  /* DesktopSize to send */
+  unsigned long updates;
+};
+
+static void put_format(buffer_t *out, const pixfmt_t *f)
+{
+  buffer_u8(out, f->bpp);
+  buffer_u8(out, f->depth);
+  buffer_u8(out, f->big_endian ? 1 : 0);
+  buffer_u8(out, f->true_colour ? 1 : 0);
+  buffer_u16(out, f->red_max);
+  buffer_u16(out, f->green_max);
+  buffer_u16(out, f->blue_max);
+  buffer_u8(out, f->red_shift);
+  buffer_u8(out, f->green_shift);
+  buffer_u8(out, f->blue_shift);
+  buffer_u8(out, 0);
+  buffer_u8(out, 0);
+  buffer_u8(out, 0);
+}
+
+static unsigned be16(const uint8_t *p)
+{
+  return (unsigned)p[0] << 8 | p[1];
+}
+
+static uint32_t be32(const uint8_t *p)
+{
+  return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+rfb_t *rfb_open(uint32_t peer, buffer_t *out)
+{
+  rfb_t *c = calloc(1, sizeof *c);
+
+  if (c == NULL)
+    return NULL;
+  c->z = malloc(sizeof *c->z);
+  if (c->z == NULL) {
+    free(c);
+    return NULL;
+  }
+  deflate_init(c->z);
+  c->peer = peer;
+  vnc_dotted(peer, c->peer_text);
+  c->state = R_VERSION;
+  c->need = 12;
+  c->encoding = ENCODING_RAW;
+  buffer_put(out, "RFB 003.008\n", 12);
+  return c;
+}
+
+void rfb_close(rfb_t *c)
+{
+  if (c == NULL)
+    return;
+  input_release();
+  screen_close();
+  free(c->rects);
+  free(c->z);
+  free(c);
+}
+
+void rfb_describe(const rfb_t *c, char *version, size_t vsize, char *state, size_t ssize)
+{
+  static const char *const names[] = { "agreeing a version", "choosing security",
+                                       "authenticating", "starting", "running" };
+
+  snprintf(version, vsize, "3.%u", c->minor != 0 ? c->minor : 8u);
+  if (c->state == R_NORMAL)
+    snprintf(state, ssize, "%ux%u, %s, %lu updates", c->width, c->height,
+             c->encoding == ENCODING_ZRLE ? "ZRLE" : "Raw", c->updates);
+  else
+    snprintf(state, ssize, "%s", names[c->state]);
+}
+
+/* --- the handshake (7.1 to 7.3) ---------------------------------------- */
+
+static void send_challenge(rfb_t *c, buffer_t *out)
+{
+  des_challenge(c->challenge);
+  buffer_put(out, c->challenge, 16);
+  c->state = R_AUTH;
+  c->need = 16;
+}
+
+static bool on_version(rfb_t *c, buffer_t *out, const char **why)
+{
+  const uint8_t *v = c->hold;
+  unsigned       major, minor;
+
+  if (memcmp(v, "RFB ", 4) != 0 || v[7] != '.' || v[11] != '\n') {
+    *why = "not RFB";
+    return false;
+  }
+  major = (unsigned)(v[4] - '0') * 100 + (unsigned)(v[5] - '0') * 10 + (unsigned)(v[6] - '0');
+  minor = (unsigned)(v[8] - '0') * 100 + (unsigned)(v[9] - '0') * 10 + (unsigned)(v[10] - '0');
+  c->minor = major == 3 && minor >= 8 ? 8u : major == 3 && minor == 7 ? 7u : 3u;
+  if (c->minor == 3) {
+    buffer_u32(out, 2);                   /* the server names it: VNC Authentication */
+    send_challenge(c, out);
+  } else {
+    buffer_u8(out, 1);                    /* one type, */
+    buffer_u8(out, 2);                    /* VNC Authentication */
+    c->state = R_SECURITY;
+    c->need = 1;
+  }
+  return true;
+}
+
+static bool refuse(rfb_t *c, buffer_t *out, const char *reason, const char **why)
+{
+  buffer_u32(out, 1);                     /* SecurityResult: failed */
+  if (c->minor == 8) {
+    buffer_u32(out, (uint32_t)strlen(reason));
+    buffer_put(out, reason, strlen(reason));
+  }
+  *why = reason;
+  return false;
+}
+
+static bool on_auth(rfb_t *c, buffer_t *out, const char **why)
+{
+  uint8_t  password[8], expect[16];
+  unsigned differ = 0;
+
+  if (!vnc_password(password))
+    return refuse(c, out, "No password is set", why);
+  des_vnc_response(password, c->challenge, expect);
+  memset(password, 0, sizeof password);
+  for (unsigned i = 0; i < 16; i++)
+    differ |= (unsigned)(expect[i] ^ c->hold[i]);
+  if (differ != 0) {
+    vnc_log("LAuthBad:VNCServer: %0 gave a wrong password, closed", c->peer_text, NULL, NULL);
+    return refuse(c, out, "Authentication failed", why);
+  }
+  {
+    char v[8];
+
+    snprintf(v, sizeof v, "3.%u", c->minor);
+    vnc_log("LAuthOK:VNCServer: %0 gave the password (RFB %1)", c->peer_text, v, NULL);
+  }
+  buffer_u32(out, 0);                     /* SecurityResult: OK */
+  c->state = R_INIT;
+  c->need = 1;
+  return true;
+}
+
+static void send_colour_map(rfb_t *c, buffer_t *out)
+{
+  const screen_t *s = &vnc_screen;
+
+  /* SetColourMapEntries (7.6.2): all 256, each gun 16 bits. */
+  buffer_u8(out, 1);
+  buffer_u8(out, 0);
+  buffer_u16(out, 0);
+  buffer_u16(out, 256);
+  for (unsigned i = 0; i < 256; i++) {
+    uint32_t e = s->palette[i];
+
+    buffer_u16(out, ((e >> 8) & 0xFFu) * 257u);
+    buffer_u16(out, ((e >> 16) & 0xFFu) * 257u);
+    buffer_u16(out, ((e >> 24) & 0xFFu) * 257u);
+  }
+  c->palette_sent = s->palette_seq;
+}
+
+static bool on_init(rfb_t *c, buffer_t *out, const char **why)
+{
+  static const char name[] = "RISC OS";
+  const screen_t   *s = &vnc_screen;
+  _kernel_oserror  *e = screen_open();
+  char              shape[48];
+
+  if (e != NULL) {
+    *why = e->errmess;
+    return false;
+  }
+  screen_native_format(&c->fmt);
+  c->width = s->width;
+  c->height = s->height;
+  if (!buffer_room(out, 24 + sizeof name + 256 * 6 + 6)) {
+    *why = "no memory";
+    return false;
+  }
+  buffer_u16(out, c->width);
+  buffer_u16(out, c->height);
+  put_format(out, &c->fmt);
+  buffer_u32(out, sizeof name - 1);
+  buffer_put(out, name, sizeof name - 1);
+  /* The colour map goes with the first update, if the viewer is still
+   * using one then, not here: most viewers ask for true colour before
+   * their first request, and libvncclient (Remmina's) does not read
+   * SetColourMapEntries at all, so one sent unasked put it out of step
+   * (its rfbproto.c has the reading commented out). */
+  c->state = R_NORMAL;
+  c->need = 1;
+  snprintf(shape, sizeof shape, "%ux%u at %u bits a pixel", s->width, s->height, s->bytes * 8);
+  vnc_log("LInit:VNCServer: %0 shown %1", c->peer_text, shape, NULL);
+  return true;
+}
+
+/* --- the viewer's messages (7.5) ----------------------------------------- */
+
+static unsigned clamp(unsigned v, unsigned most)
+{
+  return v > most ? most : v;
+}
+
+static bool on_set_pixel_format(rfb_t *c, const char **why)
+{
+  const uint8_t *p = c->hold + 4;
+  pixfmt_t       f;
+
+  f.bpp = p[0];
+  f.depth = p[1];
+  f.big_endian = p[2] != 0;
+  f.true_colour = p[3] != 0;
+  f.red_max = be16(p + 4);
+  f.green_max = be16(p + 6);
+  f.blue_max = be16(p + 8);
+  f.red_shift = p[10];
+  f.green_shift = p[11];
+  f.blue_shift = p[12];
+  if ((f.bpp != 8 && f.bpp != 16 && f.bpp != 32) ||
+      (f.true_colour && (f.red_shift >= f.bpp || f.green_shift >= f.bpp ||
+                         f.blue_shift >= f.bpp || f.red_max == 0 || f.green_max == 0 ||
+                         f.blue_max == 0 || f.red_max > 255 || f.green_max > 255 ||
+                         f.blue_max > 255))) {
+    *why = "a pixel format that is not RFB's";
+    return false;
+  }
+  if (!f.true_colour && (vnc_screen.bytes != 1 || f.bpp != 8)) {
+    char bits[8];
+
+    snprintf(bits, sizeof bits, "%u", vnc_screen.bytes * 8);
+    vnc_log("LFormat:VNCServer: %0 asked for a colour map, which a screen of %1 bits a pixel "
+            "has none of; closed", c->peer_text, bits, NULL);
+    *why = "a colour map";
+    return false;
+  }
+  c->fmt = f;
+  c->palette_sent = 0;                    /* sent with the next update if it is a map */
+  c->cursor_sent = false;                 /* its pixels are in the format */
+  return true;
+}
+
+static void on_encoding(rfb_t *c, int32_t e)
+{
+  if (e == ENCODING_ZRLE || e == ENCODING_RAW) {
+    if (!c->chose) {
+      c->encoding = e;
+      c->chose = true;
+    }
+    if (e == ENCODING_ZRLE)
+      c->zrle = true;
+  } else if (e == ENCODING_CURSOR) {
+    c->cursor_ok = true;
+  } else if (e == ENCODING_DESKTOPSIZE) {
+    c->desktop_ok = true;
+  }
+}
+
+static void mark_forced(unsigned x0, unsigned y0, unsigned x1, unsigned y1)
+{
+  screen_t *s = &vnc_screen;
+
+  if (!s->known || x1 <= x0 || y1 <= y0)
+    return;
+  for (unsigned ty = y0 / TILE; ty <= (y1 - 1) / TILE && ty < s->tiles_y; ty++)
+    for (unsigned tx = x0 / TILE; tx <= (x1 - 1) / TILE && tx < s->tiles_x; tx++)
+      s->dirty[ty * s->tiles_x + tx] = 1;
+}
+
+static void on_update_request(rfb_t *c)
+{
+  const uint8_t *p = c->hold;
+  unsigned       w = clamp(c->width, vnc_screen.width), h = clamp(c->height, vnc_screen.height);
+  unsigned       x0 = clamp(be16(p + 2), w), y0 = clamp(be16(p + 4), h);
+  unsigned       x1 = clamp(x0 + be16(p + 6), w), y1 = clamp(y0 + be16(p + 8), h);
+
+  if (p[1] == 0)
+    mark_forced(x0, y0, x1, y1);
+  if (!c->want) {
+    c->rx0 = x0; c->ry0 = y0; c->rx1 = x1; c->ry1 = y1;
+  } else {
+    if (x0 < c->rx0) c->rx0 = x0;
+    if (y0 < c->ry0) c->ry0 = y0;
+    if (x1 > c->rx1) c->rx1 = x1;
+    if (y1 > c->ry1) c->ry1 = y1;
+  }
+  c->want = true;
+}
+
+/* A whole message is in hold: act on it. */
+static bool on_message(rfb_t *c, const char **why)
+{
+  const uint8_t *p = c->hold;
+
+  switch (p[0]) {
+    case 0:                               /* SetPixelFormat (7.5.1) */
+      if (!on_set_pixel_format(c, why))
+        return false;
+      break;
+    case 2:                               /* SetEncodings (7.5.2): the list follows */
+      c->encodings_left = be16(p + 2);
+      c->encodings_seen = 0;
+      c->chose = false;
+      c->zrle = c->cursor_ok = c->desktop_ok = false;
+      c->encoding = ENCODING_RAW;
+      c->cursor_sent = false;
+      break;
+    case 3:                               /* FramebufferUpdateRequest (7.5.3) */
+      on_update_request(c);
+      break;
+    case 4:                               /* KeyEvent (7.5.4) */
+      input_key(be32(p + 4), p[1] != 0);
+      break;
+    case 5:                               /* PointerEvent (7.5.5) */
+      input_pointer(p[1], be16(p + 2), be16(p + 4));
+      break;
+    case 6:                               /* ClientCutText (7.5.6): the text follows */
+      c->cut_left = be32(p + 4);
+      break;
+    default:
+      break;
+  }
+  c->need = 1;
+  return true;
+}
+
+/* How long each message is, by its type (7.5). */
+static size_t message_length(unsigned type)
+{
+  switch (type) {
+    case 0: return 20;
+    case 2: return 4;
+    case 3: return 10;
+    case 4: return 8;
+    case 5: return 6;
+    case 6: return 8;
+    default: return 0;
+  }
+}
+
+bool rfb_input(rfb_t *c, const uint8_t *p, size_t n, buffer_t *out, const char **why)
+{
+  while (n > 0) {
+    /* What is streamed rather than gathered: the encodings and the text. */
+    if (c->encodings_left > 0) {
+      size_t take = 4 - c->held;
+
+      if (take > n)
+        take = n;
+      memcpy(c->hold + c->held, p, take);
+      c->held += take;
+      p += take;
+      n -= take;
+      if (c->held == 4) {
+        if (c->encodings_seen++ < MOST_ENCODINGS)
+          on_encoding(c, (int32_t)be32(c->hold));
+        c->held = 0;
+        c->encodings_left--;
+      }
+      continue;
+    }
+    if (c->cut_left > 0) {
+      size_t take = c->cut_left < n ? c->cut_left : n;
+
+      c->cut_left -= (uint32_t)take;
+      p += take;
+      n -= take;
+      continue;
+    }
+    {
+      size_t take = c->need - c->held;
+
+      if (take > n)
+        take = n;
+      memcpy(c->hold + c->held, p, take);
+      c->held += take;
+      p += take;
+      n -= take;
+    }
+    if (c->state == R_NORMAL && c->held == 1 && c->need == 1) {
+      size_t length = message_length(c->hold[0]);
+
+      if (length == 0) {
+        *why = "a message RFB does not have";
+        return false;
+      }
+      c->need = length;
+      if (c->held < c->need)
+        continue;
+    }
+    if (c->held < c->need)
+      continue;
+    c->held = 0;
+    switch (c->state) {
+      case R_VERSION:
+        if (!on_version(c, out, why))
+          return false;
+        break;
+      case R_SECURITY:
+        if (c->hold[0] != 2)
+          return refuse(c, out, "Only VNC Authentication is offered", why);
+        send_challenge(c, out);
+        break;
+      case R_AUTH:
+        if (!on_auth(c, out, why))
+          return false;
+        break;
+      case R_INIT:
+        if (!on_init(c, out, why))
+          return false;
+        break;
+      case R_NORMAL:
+        if (!on_message(c, why))
+          return false;
+        break;
+    }
+  }
+  return true;
+}
+
+/* --- updates (7.6.1) ------------------------------------------------------ */
+
+/* The tiles that differ, inside the request, joined along each row of
+ * tiles into rectangles. */
+static bool gather(rfb_t *c)
+{
+  const screen_t *s = &vnc_screen;
+  unsigned        most = s->tiles_x * s->tiles_y;
+
+  if (c->rect_most < most) {
+    rect_t *r = realloc(c->rects, most * sizeof *r);
+
+    if (r == NULL)
+      return false;
+    c->rects = r;
+    c->rect_most = most;
+  }
+  c->nrects = 0;
+  if (c->ax1 <= c->ax0 || c->ay1 <= c->ay0)
+    return true;
+  for (unsigned ty = c->ay0 / TILE; ty <= (c->ay1 - 1) / TILE; ty++) {
+    unsigned tx = c->ax0 / TILE;
+
+    while (tx <= (c->ax1 - 1) / TILE) {
+      unsigned start;
+
+      if (!s->dirty[ty * s->tiles_x + tx]) {
+        tx++;
+        continue;
+      }
+      start = tx;
+      while (tx <= (c->ax1 - 1) / TILE && s->dirty[ty * s->tiles_x + tx])
+        tx++;
+      {
+        unsigned x0 = start * TILE, y0 = ty * TILE;
+        unsigned x1 = tx * TILE, y1 = (ty + 1) * TILE;
+        rect_t  *r = &c->rects[c->nrects++];
+
+        if (x0 < c->ax0) x0 = c->ax0;
+        if (y0 < c->ay0) y0 = c->ay0;
+        if (x1 > c->ax1) x1 = c->ax1;
+        if (y1 > c->ay1) y1 = c->ay1;
+        r->x = x0;
+        r->y = y0;
+        r->w = x1 - x0;
+        r->h = y1 - y0;
+      }
+    }
+  }
+  return true;
+}
+
+/* A rectangle sent: what the viewer has is now cur there, and a tile
+ * wholly inside it is no longer dirty. */
+static void sent(const rect_t *r)
+{
+  screen_t *s = &vnc_screen;
+
+  for (unsigned y = r->y; y < r->y + r->h; y++) {
+    size_t at = ((size_t)y * s->width + r->x) * s->bytes;
+
+    memcpy(s->shadow + at, s->cur + at, (size_t)r->w * s->bytes);
+  }
+  for (unsigned ty = r->y / TILE; ty <= (r->y + r->h - 1) / TILE; ty++)
+    for (unsigned tx = r->x / TILE; tx <= (r->x + r->w - 1) / TILE; tx++) {
+      unsigned left = tx * TILE, top = ty * TILE;
+      unsigned right = left + TILE < s->width ? left + TILE : s->width;
+      unsigned bottom = top + TILE < s->height ? top + TILE : s->height;
+
+      if (left >= r->x && top >= r->y && right <= r->x + r->w && bottom <= r->y + r->h)
+        s->dirty[ty * s->tiles_x + tx] = 0;
+    }
+}
+
+static unsigned long now_cs(void)
+{
+  long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+/* The screen has changed shape: its copies made again, and the viewer
+ * told if it can be (DesktopSize); a viewer that cannot keeps its size
+ * and is sent what fits. */
+static bool mode_change(rfb_t *c, buffer_t *out, const char **why)
+{
+  _kernel_oserror *e = screen_open();
+  const screen_t  *s = &vnc_screen;
+
+  if (e != NULL) {
+    *why = e->errmess;
+    return false;
+  }
+  if (!c->fmt.true_colour && s->bytes != 1) {
+    char bits[8];
+
+    snprintf(bits, sizeof bits, "%u", s->bytes * 8);
+    vnc_log("LFormat:VNCServer: %0 asked for a colour map, which a screen of %1 bits a pixel "
+            "has none of; closed", c->peer_text, bits, NULL);
+    *why = "a colour map";
+    return false;
+  }
+  if (c->desktop_ok && (s->width != c->width || s->height != c->height))
+    c->size_pending = true;
+  c->cursor_sent = false;
+  c->palette_sent = 0;
+  (void)out;
+  return true;
+}
+
+static bool start_update(rfb_t *c, buffer_t *out)
+{
+  const screen_t *s = &vnc_screen;
+  cursor_t        now;
+  bool            send_cursor = false;
+  unsigned        pseudo = 0;
+
+  screen_palette_check();
+  screen_refresh();
+  if (!c->fmt.true_colour && c->palette_sent != s->palette_seq) {
+    send_colour_map(c, out);
+    mark_forced(0, 0, s->width, s->height);
+  }
+  if (c->size_pending) {
+    /* The new size, and then all of it (7.8.2). */
+    c->width = s->width;
+    c->height = s->height;
+    c->rx0 = c->ry0 = 0;
+    c->rx1 = c->width;
+    c->ry1 = c->height;
+    mark_forced(0, 0, s->width, s->height);
+    pseudo++;
+  }
+  if (c->cursor_ok && screen_cursor(&now) &&
+      (!c->cursor_sent || now.seq != c->cursor.seq ||
+       memcmp(now.colour, c->cursor.colour, sizeof now.colour) != 0)) {
+    send_cursor = true;
+    pseudo++;
+  }
+  c->ax0 = c->rx0;
+  c->ay0 = c->ry0;
+  c->ax1 = clamp(c->rx1, clamp(c->width, s->width));
+  c->ay1 = clamp(c->ry1, clamp(c->height, s->height));
+  if (!gather(c))
+    return false;
+  if (c->nrects == 0 && pseudo == 0)
+    return true;                          /* nothing yet: the request waits */
+  c->want = false;
+  if (!buffer_room(out, 4 + 12 + 12 + 32 * 32 * 4 + 32 * 4))
+    return false;
+  buffer_u8(out, 0);                      /* FramebufferUpdate */
+  buffer_u8(out, 0);
+  buffer_u16(out, c->nrects + pseudo);
+  if (c->size_pending) {
+    buffer_u16(out, 0);
+    buffer_u16(out, 0);
+    buffer_u16(out, c->width);
+    buffer_u16(out, c->height);
+    buffer_u32(out, (uint32_t)ENCODING_DESKTOPSIZE);
+    c->size_pending = false;
+  }
+  if (send_cursor) {
+    if (!encode_cursor(out, &c->fmt, &now))
+      return false;
+    c->cursor = now;
+    c->cursor_sent = true;
+  }
+  c->updating = true;
+  c->next = 0;
+  c->updates++;
+  return true;
+}
+
+bool rfb_has_work(const rfb_t *c)
+{
+  if (c == NULL || c->state != R_NORMAL)
+    return false;                         /* the handshake moves on what comes in */
+  if (c->updating || screen_mode_changed())
+    return true;
+  if (!c->want)
+    return false;
+  if (c->size_pending || screen_news())
+    return true;
+  {
+    unsigned seq;
+
+    return c->cursor_ok && screen_cursor_seq(&seq) && (!c->cursor_sent || seq != c->cursor.seq);
+  }
+}
+
+bool rfb_work(rfb_t *c, buffer_t *out, unsigned long until_cs, const char **why)
+{
+  if (c->state != R_NORMAL)
+    return true;
+  if (!c->updating) {
+    if (screen_mode_changed() && !mode_change(c, out, why))
+      return false;
+    if (!c->want)
+      return true;
+    if (!start_update(c, out)) {
+      *why = "no memory";
+      return false;
+    }
+  }
+  while (c->updating) {
+    const rect_t *r;
+    bool          ok;
+
+    if (c->next == c->nrects) {
+      c->updating = false;
+      break;
+    }
+    if (out->len - out->at > OUT_HIGH || (long)(now_cs() - until_cs) >= 0)
+      break;
+    r = &c->rects[c->next++];
+    ok = c->encoding == ENCODING_ZRLE ? encode_zrle(out, &c->fmt, c->z, r->x, r->y, r->w, r->h)
+                                      : encode_raw(out, &c->fmt, r->x, r->y, r->w, r->h);
+    if (!ok) {
+      *why = "no memory";
+      return false;
+    }
+    sent(r);
+  }
+  return true;
+}

@@ -1,0 +1,1089 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The HDMI encoder (h.hdmi): vc4_hdmi.c and vc4_hdmi_phy.c, BCM2835
+ * variant, function by function; each says which it is. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bcm2837.h"
+#include "edid.h"
+#include "fwclk.h"
+#include "halapi.h"
+#include "hdmi.h"
+#include "crumb.h"
+#include "init.h"
+#include "log.h"
+#include "mailbox.h"
+#include "storage.h"
+
+#define HSM_MIN_CLOCK_FREQ  120000000u
+#define MAX_PIXEL_CLOCK     162000000u    /* bcm2835_variant.max_pixel_clock */
+#define HDMI_14_MAX_TMDS_CLK 340000000u
+
+/* --- registers, and Linux's wait_for and delays ----------------------------- */
+
+static uint32_t hdmi_rd(uint32_t reg) { return mmio_read(HDMI_BASE + reg); }
+static void hdmi_wr(uint32_t reg, uint32_t v) { mmio_write(HDMI_BASE + reg, v); }
+static uint32_t hd_rd(uint32_t reg) { return mmio_read(HD_BASE + reg); }
+static void hd_wr(uint32_t reg, uint32_t v) { mmio_write(HD_BASE + reg, v); }
+
+static uint64_t now(void)
+{
+  uint64_t t;
+
+  __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t));
+  return t;
+}
+
+static uint64_t us_ticks(uint64_t us)
+{
+  uint64_t f;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f / 1000000u * us;
+}
+
+static void udelay(uint32_t us)
+{
+  uint64_t end = now() + us_ticks(us);
+
+  while (now() < end)
+    ;
+}
+
+/* wait_for(COND, MS) (vc4_drv.h): true if (reg & mask) == want within
+ * ms milliseconds. */
+static bool wait_for(uint32_t base, uint32_t reg, uint32_t mask, uint32_t want, uint32_t ms)
+{
+  uint64_t end = now() + us_ticks((uint64_t)ms * 1000u);
+
+  for (;;) {
+    if ((mmio_read(base + reg) & mask) == want)
+      return true;
+    if (now() >= end)
+      return (mmio_read(base + reg) & mask) == want;
+  }
+}
+
+/* --- the encoder's state ---------------------------------------------------- */
+
+static fwclk_t pixel_clock = { .id = CLOCK_PIXEL, .minimize = true, .critical = true };
+static fwclk_t hsm_clock = { .id = CLOCK_HSM, .minimize = true, .min_rate = HSM_MIN_CLOCK_FREQ };
+static unsigned usage;                    /* pm_runtime's usage count */
+static bool     resumed;
+static bool     domain_on;                /* the genpd's status: what we asked the firmware */
+
+static vc4_mode_t saved_mode;             /* saved_adjusted_mode */
+static edid_t     sink;                   /* connector->display_info, from the EDID */
+static uint64_t   tmds_char_rate;
+static bool       is_limited_range;
+static uint8_t    avi_vic;
+
+/* The connector state's infoframes, packed (hdmi_infoframe_pack). */
+typedef struct {
+  bool    set;
+  uint8_t type;
+  uint8_t len;
+  uint8_t buf[HDMI_PACKET_SIZE];
+} infoframe_t;
+static infoframe_t avi_new, spd_new, hdmi_new;
+static infoframe_t avi_old, spd_old, hdmi_old;
+
+static hdmi_state_t told;
+
+/* The audio infoframe (connector->hdmi.infoframes.audio): set by
+ * Prepare, and written again by every modeset's update_infoframes
+ * (drm_hdmi_state_helper.c:1030-1035).  Below, with the rest of audio. */
+static infoframe_t audio_infoframe;
+static void audio_encoder_on(void);
+static void audio_encoder_off(void);
+
+/* While the display is first taken (h.hdmi, hdmi_trace), each step of
+ * runtime PM is logged: a boot in about twenty stopped silently between
+ * "HDMI bound" and the connector's detect (07/11), and a stall on an
+ * unclocked register logs nothing itself. */
+static bool trace;
+
+void hdmi_trace(bool on)
+{
+  trace = on;
+}
+
+/* --- power: the firmware's domain, and runtime PM --------------------------- */
+
+/* rpi_firmware_set_power, new interface (SET_DOMAIN_STATE). */
+static void domain(bool on)
+{
+  uint32_t words[2] = { POWER_DOMAIN_HDMI, on ? 1u : 0u };
+  bool     ok;
+
+  ok = mailbox_property(TAG_SET_DOMAIN_STATE, words, 2, 2);
+  crumb(on ? CRUMB_DOMAIN_ON : CRUMB_DOMAIN_OFF, ok ? words[1] : 0xFFFFu);
+  if (!ok)
+    hlog("display: the firmware did not answer SET_DOMAIN_STATE for HDMI (%s)",
+         on ? "on" : "off");
+}
+
+/* vc4_hdmi_reset */
+static void hdmi_reset(void)
+{
+  crumb(CRUMB_RESET, 0);
+  hd_wr(HD_M_CTL, HD_M_SW_RST);
+  udelay(1);
+  hd_wr(HD_M_CTL, 0);
+  hd_wr(HD_M_CTL, HD_M_ENABLE);
+  crumb(CRUMB_RESET_HD, 0);
+  hdmi_wr(HDMI_SW_RESET_CONTROL, HDMI_SW_RESET_HDMI | HDMI_SW_RESET_FORMAT_DETECT);
+  hdmi_wr(HDMI_SW_RESET_CONTROL, 0);
+  crumb(CRUMB_RESET_SW, 0);
+}
+
+/* vc4_hdmi_runtime_resume (CEC's part left out). */
+static bool runtime_resume(void)
+{
+  uint32_t rate;
+
+  if (!fwclk_prepare(&hsm_clock)) {
+    crumb(CRUMB_HSM_ON, 0xDEAD);
+    return false;
+  }
+  crumb(CRUMB_HSM_ON, 0);
+  if (trace)
+    hlog("display: runtime resume: HSM clock prepared");
+  /* "Whenever the RaspberryPi boots without an HDMI monitor plugged in,
+   * the firmware won't have initialized the HSM clock rate and it will
+   * be reported as 0.  If we try to access a register of the controller
+   * in such a case, it will lead to a silent CPU stall." */
+  rate = fwclk_get_rate(&hsm_clock);
+  crumb(CRUMB_HSM_RATE, rate / 1000000u);
+  if (rate == 0) {
+    fwclk_unprepare(&hsm_clock);
+    return false;
+  }
+  (void)fwclk_prepare(&hsm_clock);        /* audio_clock is hsm_clock */
+  if (trace)
+    hlog("display: runtime resume: HSM at %u Hz; resetting the encoder", (unsigned)rate);
+  hdmi_reset();
+  if (trace)
+    hlog("display: runtime resume: encoder reset");
+  hdmi_wr(HDMI_RAM_PACKET_CONFIG, HDMI_RAM_PACKET_ENABLE);
+  crumb(CRUMB_RESUMED, 0);
+  return true;
+}
+
+/* vc4_hdmi_runtime_suspend */
+static void runtime_suspend(void)
+{
+  hdmi_wr(HDMI_RAM_PACKET_CONFIG, 0);
+  crumb(CRUMB_SUSPENDED, 0);
+  fwclk_unprepare(&hsm_clock);            /* audio_clock */
+  (void)fwclk_set_min_rate(&hsm_clock, 0, NULL);
+  fwclk_unprepare(&hsm_clock);
+}
+
+/* genpd_power_on and genpd_power_off (drivers/pmdomain/core.c): the
+ * firmware is asked only when the domain's state changes. */
+static void genpd_power_on(void)
+{
+  if (domain_on)
+    return;
+  domain(true);
+  domain_on = true;
+  if (trace)
+    hlog("display: runtime PM: HDMI power domain on");
+}
+
+static void genpd_power_off(void)
+{
+  if (!domain_on)
+    return;
+  domain(false);
+  domain_on = false;
+}
+
+/* platform_probe's dev_pm_domain_attach(dev, PD_FLAG_ATTACH_POWER_ON)
+ * (drivers/base/platform.c:1371), __genpd_dev_pm_attach's genpd_power_on
+ * (drivers/pmdomain/core.c:3229-3231): the HDMI device is probed, and its
+ * power domain turned on, before vc4_drm_bind tells the firmware
+ * NOTIFY_DISPLAY_DONE.  Runtime PM is not enabled until vc4_hdmi_bind, so
+ * nothing turns it off before then (genpd_power_off counts a device whose
+ * runtime PM is disabled as not suspended, core.c:988-996). */
+void hdmi_probe(void)
+{
+  crumb(CRUMB_PROBE, 0);
+  genpd_power_on();
+}
+
+/* pm_runtime_resume_and_get: the domain on (genpd_runtime_resume), then
+ * resume. */
+static bool pm_get(void)
+{
+  if (usage++ != 0)
+    return resumed;
+  crumb(CRUMB_PM_GET, 0);
+  genpd_power_on();
+  resumed = runtime_resume();
+  return resumed;
+}
+
+/* pm_runtime_put: suspend, then the domain off (genpd) when nothing
+ * else in it is in use. */
+static void pm_put(void)
+{
+  if (usage == 0 || --usage != 0)
+    return;
+  crumb(CRUMB_PM_PUT, 0);
+  if (resumed)
+    runtime_suspend();
+  resumed = false;
+  genpd_power_off();
+  if (trace)
+    hlog("display: runtime PM: HDMI suspended, power domain off");
+}
+
+/* --- bind, detect, modes ------------------------------------------------------ */
+
+static bool hpd_connected(void)
+{
+  /* GPIO_ACTIVE_LOW: the line low means a monitor is there. */
+  return (mmio_read(GPIO_BASE + GPIO_GPLEV0) & (1u << HDMI_HPD_GPIO)) == 0;
+}
+
+/* devm_gpiod_get_optional(dev, "hpd", GPIOD_IN): GPIO 28 an input. */
+static void hpd_gpio_input(void)
+{
+  uint32_t sel = mmio_read(GPIO_BASE + GPIO_GPFSEL2);
+
+  sel &= ~(7u << ((HDMI_HPD_GPIO - 20u) * 3u));
+  mmio_write(GPIO_BASE + GPIO_GPFSEL2, sel);
+}
+
+bool hdmi_hpd_line(void)
+{
+  hpd_gpio_input();
+  return hpd_connected();
+}
+
+bool hdmi_bind(void)
+{
+  bool ok;
+
+  crumb(CRUMB_BIND, 0);
+  /* vc4_hdmi_init_resources: the "pixel" and "hdmi" clocks; the clock
+   * driver registered them first (raspberrypi_clk_register). */
+  if (!fwclk_register(&pixel_clock) || !fwclk_register(&hsm_clock)) {
+    hlog("display: the firmware did not describe the HDMI clocks (ids %u and %u)",
+         (unsigned)CLOCK_PIXEL, (unsigned)CLOCK_HSM);
+    return false;
+  }
+  hlog("display: firmware clocks: pixel (id %u) %u to %u Hz, now %u Hz; HSM (id %u) %u to %u "
+       "Hz, now %u Hz", (unsigned)CLOCK_PIXEL, (unsigned)pixel_clock.min_rate,
+       (unsigned)pixel_clock.max_rate, (unsigned)fwclk_get_rate(&pixel_clock),
+       (unsigned)CLOCK_HSM, (unsigned)hsm_clock.min_rate, (unsigned)hsm_clock.max_rate,
+       (unsigned)fwclk_get_rate(&hsm_clock));
+  /* The DDC adapter: i2c2's probe. */
+  crumb(CRUMB_BIND_CLKS, 0);
+  /* The DDC adapter: of_find_i2c_adapter_by_node (vc4_hdmi.c:3208-3221);
+   * i2c2 was probed once, before the display was taken (c.hvs). */
+  hpd_gpio_input();
+  crumb(CRUMB_HPD, 0);
+  /* "We need to have the device powered up at this point to call our
+   * reset hook and for the CEC init." */
+  ok = pm_get();
+  pm_put();
+  crumb(CRUMB_BOUND, ok);
+  return ok;
+}
+
+#ifdef THDMI_STRESS
+/* Diagnostic only (thdmi): what the firmware says of the HDMI domain and
+ * the HSM clock, as breadcrumbs 0900 (domain state), 0901 (HSM state),
+ * 0902 (HSM rate, MHz). */
+void hdmi_diag(void)
+{
+  uint32_t w[2] = { POWER_DOMAIN_HDMI, 0 }, c[2] = { CLOCK_HSM, 0 }, r[2] = { CLOCK_HSM, 0 };
+
+  crumb(0x0900, mailbox_property(0x00030030u, w, 2, 2) ? w[1] : 0xFFFFu);
+  crumb(0x0901, mailbox_property(TAG_CLOCK_STATE, c, 2, 2) ? c[1] : 0xFFFFu);
+  crumb(0x0902, mailbox_property(TAG_CLOCK_RATE, r, 1, 2) ? r[1] / 1000000u : 0xFFFFu);
+}
+#endif
+
+/* vc4_hdmi_connector_detect_ctx (vc4_hdmi.c:399-437): powered, the
+ * hotplug line read and, through vc4_hdmi_handle_hotplug and
+ * drm_atomic_helper_connector_hdmi_update (drm_hdmi_state_helper.c:
+ * 1137-1166), the EDID read over DDC, all before pm_runtime_put.  If the
+ * power cannot be had: status unknown, nothing read ("Failed to retain
+ * HDMI power domain").
+ *
+ * One difference: Linux reads no EDID while the line says disconnected,
+ * and finds the monitor at its next connector poll (10 s, the GPIO
+ * hotplug line is polled).  The monitor pulses the line after the
+ * encoder's power cycle at the end of bind (1 boot in 8 measured, thdmi
+ * 07/11), and the HAL has no poll, so the EDID is read here, powered,
+ * whatever the line says. */
+hdmi_status_t hdmi_detect(edid_t *e)
+{
+  hdmi_status_t status = HDMI_DISCONNECTED;
+
+  *e = (edid_t){ 0 };
+  if (!pm_get()) {
+    pm_put();
+    crumb(CRUMB_DETECTED, 0xFFFFu);
+    return HDMI_UNKNOWN;
+  }
+  if (hpd_connected())
+    status = HDMI_CONNECTED;
+  crumb(CRUMB_DETECTED, status == HDMI_CONNECTED);
+  crumb(CRUMB_EDID, 0);
+  (void)edid_get(e);
+  crumb(CRUMB_EDID_DONE, e->blocks);
+  pm_put();
+  told.hpd = status == HDMI_CONNECTED;
+  return status;
+}
+
+bool hdmi_mode_valid(const vc4_mode_t *m)
+{
+  uint64_t clock = (uint64_t)m->clock * 1000u * ((m->flags & MODE_FLAG_DBLCLK) != 0 ? 2u : 1u);
+
+  if (clock > MAX_PIXEL_CLOCK || clock > HDMI_14_MAX_TMDS_CLK)
+    return false;                         /* MODE_CLOCK_HIGH */
+  if ((m->flags & MODE_FLAG_DBLSCAN) != 0)
+    return false;                         /* vc4_crtc_mode_valid */
+  if (m->hdisplay > 2048u || m->vdisplay > 2048u)
+    return false;                         /* vc4_kms_load: max_width, max_height */
+  return m->hdisplay != 0 && m->vdisplay != 0 && m->htotal > m->hdisplay &&
+         m->vtotal > m->vdisplay;
+}
+
+/* --- infoframes (drm_hdmi_state_helper.c, drm_edid.c, hdmi.c) ---------------- */
+
+/* hdmi_infoframe_set_checksum */
+static void checksum(uint8_t *b, unsigned len)
+{
+  uint8_t sum = 0;
+
+  for (unsigned i = 0; i < len; i++)
+    sum += b[i];
+  b[3] = (uint8_t)(256u - sum);
+}
+
+/* hdmi_generate_avi_infoframe: drm_hdmi_avi_infoframe_from_display_mode,
+ * _quant_range, _colorimetry and _bars, packed by
+ * hdmi_avi_infoframe_pack_only. */
+static void generate_avi(void)
+{
+  uint8_t *p = avi_new.buf, *d = p + 4;
+  uint8_t  vic = 0, picture_aspect, quant, ycc_quant;
+  bool     limited_default = edid_default_limited(&saved_mode);
+
+  avi_new = (infoframe_t){ .set = false, .type = 0x82, .len = 4 + 13 };
+  /* drm_mode_cea_vic: no HDMI VIC (all of those are 4K, above this
+   * encoder's clock), so the CTA match. */
+  vic = edid_match_cea_mode(&saved_mode);
+  picture_aspect = (uint8_t)saved_mode.picture_aspect_ratio;
+  if (picture_aspect == PICTURE_ASPECT_NONE && vic != 0)
+    picture_aspect = (uint8_t)edid_cea_aspect(vic);
+  if (picture_aspect > PICTURE_ASPECT_16_9) {
+    if (vic == 0 || picture_aspect != edid_cea_aspect(vic))
+      return;                             /* -EINVAL: no AVI infoframe */
+    picture_aspect = PICTURE_ASPECT_NONE;
+  }
+  avi_vic = edid_vic_for_avi(&sink, vic);
+  quant = is_limited_range ? 1u : 2u;     /* HDMI_QUANTIZATION_RANGE_LIMITED, _FULL */
+  if (!(sink.rgb_quant_range_selectable || (is_limited_range == limited_default)))
+    quant = 0;                            /* _DEFAULT */
+  ycc_quant = (!sink.hdmi2 || is_limited_range) ? 0u : 1u;
+  p[0] = 0x82;
+  p[1] = 2;
+  p[2] = 13;
+  p[3] = 0;
+  /* colorspace RGB (0), scan mode underscan (2), active aspect "picture"
+   * (8), so data byte 1 bit 4 */
+  d[0] = (uint8_t)((0u << 5) | 2u | (1u << 4));
+  d[1] = (uint8_t)((0u << 6) | ((picture_aspect & 3u) << 4) | 8u);
+  d[2] = (uint8_t)((0u << 4) | ((quant & 3u) << 2) | 0u);
+  d[3] = avi_vic & 0x7Fu;
+  d[4] = (uint8_t)(((ycc_quant & 3u) << 6) | (0u << 4) |
+                   ((saved_mode.flags & MODE_FLAG_DBLCLK) != 0 ? 1u : 0u));
+  for (unsigned i = 5; i < 13; i++)
+    d[i] = 0;                             /* no bars */
+  checksum(p, avi_new.len);
+  avi_new.set = true;
+}
+
+/* hdmi_generate_spd_infoframe: "Broadcom", "Videocore" (vc4_hdmi_connector_init),
+ * source PC. */
+static void generate_spd(void)
+{
+  static const char vendor[] = "Broadcom", product[] = "Videocore";
+  uint8_t *p = spd_new.buf;
+
+  spd_new = (infoframe_t){ .set = false, .type = 0x83, .len = 4 + 25 };
+  p[0] = 0x83;
+  p[1] = 1;
+  p[2] = 25;
+  for (unsigned i = 0; i < sizeof vendor - 1u && i < 8u; i++)
+    p[4 + i] = (uint8_t)vendor[i];
+  for (unsigned i = 0; i < sizeof product - 1u && i < 16u; i++)
+    p[4 + 8 + i] = (uint8_t)product[i];
+  p[4 + 24] = 9;                          /* HDMI_SPD_SDI_PC */
+  checksum(p, spd_new.len);
+  spd_new.set = true;
+}
+
+/* hdmi_generate_hdmi_vendor_infoframe: only for a sink that takes them;
+ * no HDMI VIC and no 3D, so length 4 and video format 0. */
+static void generate_hdmi_vendor(void)
+{
+  uint8_t *p = hdmi_new.buf;
+
+  hdmi_new = (infoframe_t){ .set = false, .type = 0x81, .len = 4 + 4 };
+  if (!sink.has_hdmi_infoframe)
+    return;
+  p[0] = 0x81;
+  p[1] = 1;
+  p[2] = 4;
+  p[4] = 0x03;                            /* the HDMI OUI */
+  p[5] = 0x0C;
+  p[6] = 0x00;
+  p[7] = 0u << 5;
+  checksum(p, hdmi_new.len);
+  hdmi_new.set = true;
+}
+
+/* vc4_hdmi_stop_packet */
+static bool stop_packet(uint8_t type, bool poll)
+{
+  uint32_t packet_id = type - 0x80u;
+
+  hdmi_wr(HDMI_RAM_PACKET_CONFIG, hdmi_rd(HDMI_RAM_PACKET_CONFIG) & ~(1u << packet_id));
+  if (poll)
+    return wait_for(HDMI_BASE, HDMI_RAM_PACKET_STATUS, 1u << packet_id, 0, 100);
+  return true;
+}
+
+/* vc4_hdmi_write_infoframe */
+static bool write_infoframe(const infoframe_t *f)
+{
+  uint32_t packet_id = f->type - 0x80u;
+  uint32_t packet_reg = HDMI_RAM_PACKET_START + HDMI_PACKET_STRIDE * packet_id;
+  uint32_t packet_reg_next = HDMI_RAM_PACKET_START + HDMI_PACKET_STRIDE * (packet_id + 1u);
+  uint8_t  buffer[HDMI_PACKET_STRIDE] = { 0 };
+
+  if (f->len > HDMI_PACKET_SIZE)
+    return false;
+  for (unsigned i = 0; i < f->len; i++)
+    buffer[i] = f->buf[i];
+  if ((hdmi_rd(HDMI_RAM_PACKET_CONFIG) & HDMI_RAM_PACKET_ENABLE) == 0)
+    hlog("display: packet RAM has to be on to store the packet");
+  if (!stop_packet(f->type, true)) {
+    hlog("display: failed to wait for infoframe &%02X to go idle", (unsigned)f->type);
+    return false;
+  }
+  for (unsigned i = 0; i < f->len; i += 7) {
+    hdmi_wr(packet_reg, (uint32_t)buffer[i + 0] << 0 | (uint32_t)buffer[i + 1] << 8 |
+                        (uint32_t)buffer[i + 2] << 16);
+    packet_reg += 4;
+    if (packet_reg >= packet_reg_next)
+      break;
+    hdmi_wr(packet_reg, (uint32_t)buffer[i + 3] << 0 | (uint32_t)buffer[i + 4] << 8 |
+                        (uint32_t)buffer[i + 5] << 16 | (uint32_t)buffer[i + 6] << 24);
+    packet_reg += 4;
+  }
+  /* "clear remainder of packet ram as it's included in the infoframe and
+   * triggers a checksum error on hdmi analyser" */
+  for (; packet_reg < packet_reg_next; packet_reg += 4)
+    hdmi_wr(packet_reg, 0);
+  hdmi_wr(HDMI_RAM_PACKET_CONFIG, hdmi_rd(HDMI_RAM_PACKET_CONFIG) | (1u << packet_id));
+  if (!wait_for(HDMI_BASE, HDMI_RAM_PACKET_STATUS, 1u << packet_id, 1u << packet_id, 100)) {
+    hlog("display: failed to wait for infoframe &%02X to start", (unsigned)f->type);
+    return false;
+  }
+  return true;
+}
+
+/* write_or_clear_infoframe */
+static void write_or_clear(infoframe_t *old, const infoframe_t *new)
+{
+  if (new->set)
+    (void)write_infoframe(new);
+  else if (old->set)
+    (void)stop_packet(old->type, true);   /* vc4_hdmi_clear_infoframe */
+  *old = *new;
+}
+
+/* drm_atomic_helper_connector_hdmi_update_infoframes (no HDR):
+ * drm_hdmi_state_helper.c:1010-1060.  The audio infoframe goes after the
+ * AVI's, whenever Prepare has set one (:1030-1035). */
+static void update_infoframes(void)
+{
+  if (!sink.is_hdmi)
+    return;
+  write_or_clear(&avi_old, &avi_new);
+  if (audio_infoframe.set)
+    (void)write_infoframe(&audio_infoframe);
+  write_or_clear(&spd_old, &spd_new);
+  if (sink.has_hdmi_infoframe)
+    write_or_clear(&hdmi_old, &hdmi_new);
+}
+
+/* --- the mode ------------------------------------------------------------------ */
+
+void hdmi_atomic_mode_set(const vc4_mode_t *m, const edid_t *e)
+{
+  saved_mode = *m;
+  vc4mode_set_crtcinfo(&saved_mode);      /* vc4_hdmi_encoder_atomic_check */
+  sink = *e;
+  /* hdmi_compute_config: 8 bits a channel, RGB: the TMDS character rate
+   * is the pixel clock (drm_hdmi_compute_mode_clock). */
+  tmds_char_rate = (uint64_t)saved_mode.clock * 1000u *
+                   ((saved_mode.flags & MODE_FLAG_DBLCLK) != 0 ? 2u : 1u);
+  /* hdmi_is_limited_range: RGB, "Broadcast RGB" automatic. */
+  is_limited_range = sink.is_hdmi && edid_default_limited(&saved_mode);
+  /* hdmi_generate_infoframes */
+  avi_new.set = spd_new.set = hdmi_new.set = false;
+  avi_vic = 0;
+  if (sink.is_hdmi) {
+    generate_avi();
+    generate_spd();
+    generate_hdmi_vendor();
+  }
+  told.limited = is_limited_range;
+  told.is_hdmi = sink.is_hdmi;
+  told.vic = avi_vic;
+}
+
+/* vc4_hdmi_phy_init */
+static void phy_init(void)
+{
+  hdmi_wr(HDMI_TX_PHY_RESET_CTL, 0xFu << 16);
+  hdmi_wr(HDMI_TX_PHY_RESET_CTL, 0);
+}
+
+/* vc4_hdmi_phy_disable */
+static void phy_disable(void)
+{
+  hdmi_wr(HDMI_TX_PHY_RESET_CTL, 0xFu << 16);
+}
+
+/* vc4_hdmi_set_timings */
+static void set_timings(const vc4_mode_t *mode)
+{
+  bool     hsync_pos = (mode->flags & MODE_FLAG_PHSYNC) != 0;
+  bool     vsync_pos = (mode->flags & MODE_FLAG_PVSYNC) != 0;
+  uint32_t interlaced = (mode->flags & MODE_FLAG_INTERLACE) != 0 ? 1u : 0u;
+  uint32_t pixel_rep = (mode->flags & MODE_FLAG_DBLCLK) != 0 ? 2u : 1u;
+  uint32_t verta = HDMI_VERTA_VSP(mode->crtc_vsync_end - mode->crtc_vsync_start) |
+                   HDMI_VERTA_VFP(mode->crtc_vsync_start - mode->crtc_vdisplay) |
+                   HDMI_VERTA_VAL(mode->crtc_vdisplay);
+  uint32_t vertb = HDMI_VERTB_VSPO(0) |
+                   HDMI_VERTB_VBP(mode->crtc_vtotal - mode->crtc_vsync_end + interlaced);
+  uint32_t vertb_even = HDMI_VERTB_VSPO(0) |
+                        HDMI_VERTB_VBP(mode->crtc_vtotal - mode->crtc_vsync_end);
+  uint32_t reg;
+
+  hdmi_wr(HDMI_HORZA, (vsync_pos ? HDMI_HORZA_VPOS : 0u) | (hsync_pos ? HDMI_HORZA_HPOS : 0u) |
+                      HDMI_HORZA_HAP(mode->hdisplay * pixel_rep));
+  hdmi_wr(HDMI_HORZB, HDMI_HORZB_HBP((mode->htotal - mode->hsync_end) * pixel_rep) |
+                      HDMI_HORZB_HSP((mode->hsync_end - mode->hsync_start) * pixel_rep) |
+                      HDMI_HORZB_HFP((mode->hsync_start - mode->hdisplay) * pixel_rep));
+  hdmi_wr(HDMI_VERTA0, verta);
+  hdmi_wr(HDMI_VERTA1, verta);
+  hdmi_wr(HDMI_VERTB0, vertb_even);
+  hdmi_wr(HDMI_VERTB1, vertb);
+  reg = hdmi_rd(HDMI_MISC_CONTROL);
+  reg &= ~HDMI_MISC_CONTROL_PIXEL_REP_MASK;
+  reg |= (pixel_rep - 1u) & HDMI_MISC_CONTROL_PIXEL_REP_MASK;
+  hdmi_wr(HDMI_MISC_CONTROL, reg);
+}
+
+/* vc4_hdmi_csc_setup */
+static void csc_setup(void)
+{
+  uint32_t csc_ctl = HD_CSC_CTL_ORDER_BGR;
+
+  if (is_limited_range) {
+    /* "CEA VICs other than #1 requre limited range RGB output unless
+     * overridden by an AVI infoframe.  Apply a colorspace conversion to
+     * squash 0-255 down to 16-235." */
+    csc_ctl |= HD_CSC_CTL_ENABLE;
+    csc_ctl |= HD_CSC_CTL_RGB2YCC;
+    csc_ctl |= HD_CSC_CTL_MODE_CUSTOM;
+    hd_wr(HD_CSC_12_11, (0x000u << 16) | 0x000u);
+    hd_wr(HD_CSC_14_13, (0x100u << 16) | 0x6E0u);
+    hd_wr(HD_CSC_22_21, (0x6E0u << 16) | 0x000u);
+    hd_wr(HD_CSC_24_23, (0x100u << 16) | 0x000u);
+    hd_wr(HD_CSC_32_31, (0x000u << 16) | 0x6E0u);
+    hd_wr(HD_CSC_34_33, (0x100u << 16) | 0x000u);
+  }
+  /* "The RGB order applies even when CSC is disabled." */
+  hd_wr(HD_CSC_CTL, csc_ctl);
+}
+
+/* vc4_hdmi_recenter_fifo */
+static void recenter_fifo(void)
+{
+  uint32_t drift = hdmi_rd(HDMI_FIFO_CTL) & HDMI_FIFO_VALID_WRITE_MASK;
+
+  hdmi_wr(HDMI_FIFO_CTL, drift & ~HDMI_FIFO_CTL_RECENTER);
+  hdmi_wr(HDMI_FIFO_CTL, drift | HDMI_FIFO_CTL_RECENTER);
+  udelay(1000);                           /* usleep_range(1000, 1100) */
+  hdmi_wr(HDMI_FIFO_CTL, drift & ~HDMI_FIFO_CTL_RECENTER);
+  hdmi_wr(HDMI_FIFO_CTL, drift | HDMI_FIFO_CTL_RECENTER);
+  if (!wait_for(HDMI_BASE, HDMI_FIFO_CTL, HDMI_FIFO_CTL_RECENTER_DONE,
+                HDMI_FIFO_CTL_RECENTER_DONE, 1))
+    hlog("display: timeout waiting for VC4_HDMI_FIFO_CTL_RECENTER_DONE");
+}
+
+/* vc4_hdmi_encoder_pre_crtc_configure */
+void hdmi_pre_crtc_configure(void)
+{
+  uint64_t hsm_rate;
+  uint32_t asked = 0;
+
+  if (!pm_get()) {
+    hlog("display: failed to retain power domain (the HSM clock has no rate)");
+    pm_put();
+    return;
+  }
+  /* "HDMI state machine (HSM) clock must be faster than pixel clock,
+   * infinitesimally faster ... leave a 1% margin between both clocks" */
+  hsm_rate = tmds_char_rate / 100u * 101u;
+  if (hsm_rate < HSM_MIN_CLOCK_FREQ)
+    hsm_rate = HSM_MIN_CLOCK_FREQ;
+  if (!fwclk_set_min_rate(&hsm_clock, (uint32_t)hsm_rate, &asked))
+    hlog("display: failed to set HSM clock rate");
+  told.hsm_asked = asked;
+  told.hsm_got = fwclk_get_rate(&hsm_clock);
+  if (!fwclk_set_rate(&pixel_clock, (uint32_t)tmds_char_rate, &asked))
+    hlog("display: failed to set pixel clock rate");
+  told.pixel_asked = asked;
+  told.pixel_got = fwclk_get_rate(&pixel_clock);
+  if (!fwclk_prepare(&pixel_clock))
+    hlog("display: failed to turn on pixel clock");
+  /* No pixel_bvb_clock on BCM2835 (clk_set_min_rate(NULL) does nothing). */
+  phy_init();
+  hdmi_wr(HDMI_SCHEDULER_CONTROL, hdmi_rd(HDMI_SCHEDULER_CONTROL) |
+                                  HDMI_SCHEDULER_MANUAL_FORMAT |
+                                  HDMI_SCHEDULER_IGNORE_VSYNC_PREDICTS);
+  set_timings(&saved_mode);
+  hlog("display: HDMI clocks: pixel asked %u Hz, firmware gives %u Hz; HSM asked %u Hz, "
+       "gives %u Hz", (unsigned)told.pixel_asked, (unsigned)told.pixel_got,
+       (unsigned)told.hsm_asked, (unsigned)told.hsm_got);
+}
+
+/* vc4_hdmi_encoder_pre_crtc_enable */
+void hdmi_pre_crtc_enable(void)
+{
+  csc_setup();
+  hdmi_wr(HDMI_FIFO_CTL, HDMI_FIFO_CTL_MASTER_SLAVE_N);
+}
+
+/* vc4_hdmi_encoder_post_crtc_enable */
+void hdmi_post_crtc_enable(void)
+{
+  bool hsync_pos = (saved_mode.flags & MODE_FLAG_PHSYNC) != 0;
+  bool vsync_pos = (saved_mode.flags & MODE_FLAG_PVSYNC) != 0;
+  bool ok;
+
+  hd_wr(HD_VID_CTL, (hd_rd(HD_VID_CTL) & ~(HD_VID_CTL_VSYNC_LOW | HD_VID_CTL_HSYNC_LOW)) |
+                    HD_VID_CTL_ENABLE | HD_VID_CTL_CLRRGB | HD_VID_CTL_UNDERFLOW_ENABLE |
+                    HD_VID_CTL_FRAME_COUNTER_RESET | HD_VID_CTL_BLANK_INSERT_EN |
+                    (vsync_pos ? 0u : HD_VID_CTL_VSYNC_LOW) |
+                    (hsync_pos ? 0u : HD_VID_CTL_HSYNC_LOW));
+  hd_wr(HD_VID_CTL, hd_rd(HD_VID_CTL) & ~HD_VID_CTL_BLANKPIX);
+  if (sink.is_hdmi) {
+    hdmi_wr(HDMI_SCHEDULER_CONTROL, hdmi_rd(HDMI_SCHEDULER_CONTROL) | HDMI_SCHEDULER_MODE_HDMI);
+    ok = wait_for(HDMI_BASE, HDMI_SCHEDULER_CONTROL, HDMI_SCHEDULER_HDMI_ACTIVE,
+                  HDMI_SCHEDULER_HDMI_ACTIVE, 1000);
+    if (!ok)
+      hlog("display: timeout waiting for VC4_HDMI_SCHEDULER_CONTROL_HDMI_ACTIVE");
+  } else {
+    hdmi_wr(HDMI_SCHEDULER_CONTROL, hdmi_rd(HDMI_SCHEDULER_CONTROL) & ~HDMI_SCHEDULER_MODE_HDMI);
+    ok = wait_for(HDMI_BASE, HDMI_SCHEDULER_CONTROL, HDMI_SCHEDULER_HDMI_ACTIVE, 0, 1000);
+    if (!ok)
+      hlog("display: timeout waiting for !VC4_HDMI_SCHEDULER_CONTROL_HDMI_ACTIVE");
+  }
+  if (sink.is_hdmi)
+    update_infoframes();
+  recenter_fifo();
+  /* vc4_hdmi_enable_scrambling: never needed below 340 MHz. */
+  audio_encoder_on();
+}
+
+/* vc4_hdmi_encoder_post_crtc_disable */
+void hdmi_post_crtc_disable(void)
+{
+  audio_encoder_off();
+  hdmi_wr(HDMI_RAM_PACKET_CONFIG, HDMI_RAM_PACKET_ENABLE);
+  hd_wr(HD_VID_CTL, hd_rd(HD_VID_CTL) | HD_VID_CTL_CLRRGB);
+  udelay(1000);                           /* mdelay(1) */
+  hd_wr(HD_VID_CTL, hd_rd(HD_VID_CTL) & ~HD_VID_CTL_ENABLE);
+}
+
+/* vc4_hdmi_encoder_post_crtc_powerdown */
+void hdmi_post_crtc_powerdown(void)
+{
+  hd_wr(HD_VID_CTL, hd_rd(HD_VID_CTL) | HD_VID_CTL_BLANKPIX);
+  phy_disable();
+  fwclk_unprepare(&pixel_clock);          /* critical: the core keeps it on */
+  pm_put();
+}
+
+uint32_t hdmi_frames(void)
+{
+  return hd_rd(HD_FRAME_COUNT);
+}
+
+void hdmi_state(hdmi_state_t *s)
+{
+  *s = told;
+}
+
+/* --- audio (vc4_hdmi.c:1822-2140, the BCM2835 variant) --------------------------
+ *
+ * Linux's HDMI codec callbacks, which ALSA's hdmi-codec calls as a stream
+ * starts (startup), is given its rate (prepare) and ends (shutdown), here
+ * called by the HDMIAudio module through HAL_HDMIAudio.  The samples
+ * themselves are the module's: IEC958 subframes it has the DMA engine
+ * move into HD_MAI_DATA on the encoder's DREQ (17), as ALSA's dmaengine
+ * PCM does on Linux (vc4_hdmi_audio_init, vc4_hdmi.c:2268-2281).
+ *
+ * What is not Linux's, and why:
+ *   - Linux runs these with the encoder's mutex held, and its register
+ *     writes under hw_lock.  Here one lock, audio_lock, does both; it is
+ *     held with interrupts on, because writing an infoframe waits up to
+ *     a frame for the packet RAM, and no interrupt handler takes it.
+ *   - Linux's vc4_hdmi audio may only touch the encoder while the device
+ *     is there (drm_dev_enter).  Here the encoder's registers may only be
+ *     touched while it is powered and clocked: from the end of
+ *     post_crtc_enable to the start of post_crtc_disable (audio_live); a
+ *     register of the encoder read with its clock off stalls the CPU
+ *     (runtime_resume's note).  Outside that, Startup and Prepare
+ *     return 0 and change nothing.
+ *   - A modeset suspends the encoder (pm_put), and runtime_resume
+ *     resets it (hdmi_reset), which loses the MAI's setup; on Linux an
+ *     ALSA stream does not survive that either, and is prepared again by
+ *     its user.  Here the stream is the desktop's beep, so the encoder
+ *     does it itself: if a stream was started and prepared as the
+ *     encoder went off, the same Startup and Prepare register writes
+ *     are made again as it comes back (audio_encoder_on), with N, CTS
+ *     and the MAI clock for the new pixel and HSM clocks. */
+
+static volatile uint32_t audio_lock_word;
+static bool     audio_live;               /* the encoder powered, its registers safe */
+static bool     audio_streaming;          /* vc4_hdmi->audio.streaming */
+static bool     audio_prepared;
+static uint32_t audio_rate, audio_channels;
+
+static void audio_lock(void)
+{
+  if (!hal_initialised)
+    return;
+  while (__atomic_exchange_n(&audio_lock_word, 1u, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&audio_lock_word, __ATOMIC_RELAXED) != 0)
+      ;
+}
+
+static void audio_unlock(void)
+{
+  if (hal_initialised)
+    __atomic_store_n(&audio_lock_word, 0u, __ATOMIC_RELEASE);
+}
+
+/* rational_best_approximation (lib/math/rational.c:35-107): the fraction
+ * n/d nearest given_n/given_d with n <= max_n and d <= max_d. */
+static void rational_best_approximation(uint64_t given_n, uint64_t given_d, uint64_t max_n,
+                                        uint64_t max_d, uint64_t *best_n, uint64_t *best_d)
+{
+  uint64_t n = given_n, d = given_d, n0 = 0, d1 = 0, n1 = 1, d0 = 1;
+
+  for (;;) {
+    uint64_t dp, a;
+
+    if (d == 0)
+      break;
+    /* "Find next term in continued fraction, 'a', via Euclidean
+     * algorithm." */
+    dp = d;
+    a = n / d;
+    d = n % d;
+    n = dp;
+    /* "Calculate the current rational approximation (aka convergent),
+     * n2/d2, using the term just found and the two prior approximations." */
+    {
+      uint64_t n2 = n0 + a * n1, d2 = d0 + a * d1;
+
+      /* "If the current convergent exceeds the maxes, then return either
+       * the previous convergent or the largest semi-convergent, the final
+       * term of which is found below as 't'." */
+      if (n2 > max_n || d2 > max_d) {
+        uint64_t t = UINT64_MAX;
+
+        if (d1 != 0)
+          t = (max_d - d0) / d1;
+        if (n1 != 0 && (max_n - n0) / n1 < t)
+          t = (max_n - n0) / n1;
+        /* "This tests if the semi-convergent is closer than the previous
+         * convergent.  If d1 is zero there is no previous convergent as
+         * this is the 1st iteration, so always choose the semi-convergent." */
+        if (d1 == 0 || 2u * t > a || (2u * t == a && d0 * dp > d1 * d)) {
+          n1 = n0 + t * n1;
+          d1 = d0 + t * d1;
+        }
+        break;
+      }
+      n0 = n1;
+      n1 = n2;
+      d0 = d1;
+      d1 = d2;
+    }
+  }
+  *best_n = n1;
+  *best_d = d1;
+}
+
+/* vc4_hdmi_audio_set_mai_clock (vc4_hdmi.c:1823-1850): the MAI's sample
+ * clock, a fraction of the audio clock, which is the HSM clock
+ * (vc4_hdmi_init_resources: audio_clock = hsm_clock).  clk_get_rate
+ * gives the rate last set, so the one the firmware gave the modeset. */
+static void audio_set_mai_clock(uint32_t samplerate)
+{
+  uint64_t n, m;
+
+  rational_best_approximation(told.hsm_got, samplerate, HD_MAI_SMP_N_MAX, HD_MAI_SMP_M_MAX,
+                              &n, &m);
+  hd_wr(HD_MAI_SMP, (uint32_t)(n << 8) | (uint32_t)(m - 1u));   /* VC4_HD_MAI_SMP_N, _M */
+}
+
+/* vc4_hdmi_set_n_cts (vc4_hdmi.c:1852-1879) */
+static void audio_set_n_cts(uint32_t samplerate)
+{
+  uint32_t n = 128u * samplerate / 1000u, cts;
+  uint64_t tmp = (uint64_t)saved_mode.crtc_clock * 1000u * n;
+
+  cts = (uint32_t)(tmp / (128u * (uint64_t)samplerate));
+  hdmi_wr(HDMI_CRP_CFG, HDMI_CRP_CFG_EXTERNAL_CTS_EN | HDMI_CRP_CFG_N(n));
+  /* "We could get slightly more accurate clocks in some cases by
+   * providing a CTS_1 value.  The two CTS values are alternated between
+   * based on the period fields" */
+  hdmi_wr(HDMI_CTS_0, cts);
+  hdmi_wr(HDMI_CTS_1, cts);
+}
+
+/* vc4_hdmi_phy_rng_enable and _disable (vc4_hdmi_phy.c:199-219) */
+static void phy_rng(bool on)
+{
+  uint32_t v = hdmi_rd(HDMI_TX_PHY_CTL_0);
+
+  hdmi_wr(HDMI_TX_PHY_CTL_0, on ? v & ~HDMI_TX_PHY_RNG_PWRDN : v | HDMI_TX_PHY_RNG_PWRDN);
+}
+
+/* sample_rate_to_mai_fmt (vc4_hdmi.c:1989-2029; vc4_regs.h:777-794) */
+static uint32_t sample_rate_to_mai_fmt(uint32_t rate)
+{
+  static const uint32_t rates[] = { 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100,
+                                    48000, 64000, 88200, 96000, 128000, 176400, 192000 };
+
+  for (uint32_t i = 0; i < sizeof rates / sizeof rates[0]; i++)
+    if (rates[i] == rate)
+      return i + 1u;
+  return 0;                               /* VC4_HDMI_MAI_SAMPLE_RATE_NOT_INDICATED */
+}
+
+/* vc4_hdmi_channel_map (vc4_hdmi.c:1779-1789) */
+static uint32_t channel_map(uint32_t channel_mask)
+{
+  uint32_t map = 0;
+
+  for (uint32_t i = 0; i < 8; i++)
+    if ((channel_mask & (1u << i)) != 0)
+      map |= i << (3u * i);
+  return map;
+}
+
+/* Startup's register writes (vc4_hdmi_audio_startup, vc4_hdmi.c:1902-1942). */
+static void audio_startup_regs(void)
+{
+  hd_wr(HD_MAI_CTL, HD_MAI_CTL_RESET | HD_MAI_CTL_FLUSH | HD_MAI_CTL_DLATE |
+                    HD_MAI_CTL_ERRORE | HD_MAI_CTL_ERRORF);
+  phy_rng(true);
+}
+
+/* The audio infoframe, as hdmi-codec gives it (hdmi_codec_prepare,
+ * hdmi-codec.c:519-568: hdmi_audio_infoframe_init, so coding type,
+ * sample size and frequency "refer to stream header", and the channel
+ * allocation hdmi_codec_get_ch_alloc_table_idx finds, 0 for FL/FR),
+ * packed by hdmi_audio_infoframe_pack_only (hdmi.c:391-450): type 0x84,
+ * version 1, 10 bytes. */
+static void audio_generate_infoframe(uint32_t channels)
+{
+  uint8_t *p = audio_infoframe.buf;
+
+  audio_infoframe = (infoframe_t){ .set = false, .type = 0x84, .len = 4 + 10 };
+  p[0] = 0x84;
+  p[1] = 1;
+  p[2] = 10;
+  p[4] = (uint8_t)((0u << 4) | ((channels >= 2 ? channels - 1u : 0u) & 7u));
+  p[5] = (uint8_t)((0u << 2) | 0u);
+  p[6] = 0;
+  p[7] = 0;                               /* channel allocation: FL, FR */
+  p[8] = (uint8_t)(0u << 3);
+  checksum(p, audio_infoframe.len);
+  audio_infoframe.set = true;
+}
+
+/* Prepare's register writes (vc4_hdmi_audio_prepare, vc4_hdmi.c:2038-2140),
+ * up to the infoframe. */
+static void audio_prepare_regs(uint32_t sample_rate, uint32_t channels)
+{
+  uint32_t channel_mask = (1u << channels) - 1u;   /* GENMASK(channels - 1, 0) */
+
+  audio_set_mai_clock(sample_rate);
+  hd_wr(HD_MAI_CTL, HD_MAI_CTL_CHNUM(channels) | HD_MAI_CTL_WHOLSMP | HD_MAI_CTL_CHALIGN |
+                    HD_MAI_CTL_ENABLE);
+  hd_wr(HD_MAI_FMT, HDMI_MAI_FORMAT_SAMPLE_RATE(sample_rate_to_mai_fmt(sample_rate)) |
+                    HDMI_MAI_FORMAT_AUDIO_FORMAT(HDMI_MAI_FORMAT_PCM));
+  /* VC4_GEN_4's MAI threshold */
+  hd_wr(HD_MAI_THR, HD_MAI_THR_PANICHIGH(0x8) | HD_MAI_THR_PANICLOW(0x8) |
+                    HD_MAI_THR_DREQHIGH(0x6) | HD_MAI_THR_DREQLOW(0x8));
+  hdmi_wr(HDMI_MAI_CONFIG, HDMI_MAI_CONFIG_BIT_REVERSE | HDMI_MAI_CONFIG_FORMAT_REVERSE |
+                           (channel_mask & 0xFFFFu));
+  hdmi_wr(HDMI_MAI_CHANNEL_MAP, channel_map(channel_mask));
+  /* "The B frame identifier should match the value used by alsa-lib (8)" */
+  hdmi_wr(HDMI_AUDIO_PACKET_CONFIG, HDMI_AUDIO_PACKET_ZERO_DATA_ON_SAMPLE_FLAT |
+                                    HDMI_AUDIO_PACKET_ZERO_DATA_ON_INACTIVE_CHANNELS |
+                                    HDMI_AUDIO_PACKET_B_FRAME_IDENTIFIER(0x8) |
+                                    HDMI_AUDIO_PACKET_CEA_MASK(channel_mask));
+  audio_set_n_cts(sample_rate);
+}
+
+/* vc4_hdmi_audio_reset (vc4_hdmi.c:1944-1964) */
+static void audio_reset(void)
+{
+  audio_streaming = false;
+  if (!stop_packet(0x84, false))          /* HDMI_INFOFRAME_TYPE_AUDIO */
+    hlog("display: failed to stop audio infoframe");
+  hd_wr(HD_MAI_CTL, HD_MAI_CTL_RESET);
+  hd_wr(HD_MAI_CTL, HD_MAI_CTL_ERRORF);
+  hd_wr(HD_MAI_CTL, HD_MAI_CTL_FLUSH);
+}
+
+/* The encoder is on: its registers may be touched, and a stream that was
+ * running as it went off is set up again (see above).  The audio
+ * infoframe has just been written by update_infoframes. */
+static void audio_encoder_on(void)
+{
+  audio_lock();
+  audio_live = true;
+  if (audio_streaming && sink.is_hdmi) {
+    audio_startup_regs();
+    if (audio_prepared)
+      audio_prepare_regs(audio_rate, audio_channels);
+    hlog("display: HDMI audio set up again after the modeset (%u Hz, %u channels)",
+         (unsigned)audio_rate, (unsigned)audio_channels);
+  }
+  audio_unlock();
+}
+
+static void audio_encoder_off(void)
+{
+  audio_lock();
+  audio_live = false;
+  audio_unlock();
+}
+
+hal_hdmi_audio_fn HAL_HDMIAudio;
+
+intptr_t HAL_HDMIAudio(uintptr_t reason, uintptr_t a2, uintptr_t a3)
+{
+  intptr_t result = 0;
+
+  audio_lock();
+  switch (reason) {
+  case HAL_HDMI_AUDIO_INFO: {
+    hal_hdmi_audio_t *i = (hal_hdmi_audio_t *)a2;
+    unsigned          ch;
+
+    if (i == NULL)
+      break;
+    ch = storage_dma_spare();
+    /* vc4_hdmi_audio_can_stream (vc4_hdmi.c:1886-1900), and the encoder on */
+    i->can_stream = audio_live && sink.is_hdmi;
+    i->has_audio = sink.has_audio;
+    /* "Get the physical address of VC4_HD_MAI_DATA" (vc4_hdmi.c:2268-2281):
+     * the HD block is <0x7e808000 0x100> (bcm2835-common.dtsi:126-127). */
+    i->mai_data_bus = BUS_PERIPHERALS + HD_BASE + HD_MAI_DATA;
+    i->dreq = HDMI_AUDIO_DREQ;
+    i->dma_channel = ch;
+    /* Channels 0 to 10 have GPU interrupts 16 to 26, 11 to 14 share 27
+     * (bcm2835-common.dtsi:14-31); a GPU interrupt is its HAL device. */
+    i->dma_device = ch == HAL_STORAGE_NO_DMA ? 0xFFFFFFFFu : ch <= 10u ? 16u + ch : 27u;
+    i->dma_base = ch == HAL_STORAGE_NO_DMA
+                      ? 0
+                      : (uint64_t)BCM2837_PERIPHERALS + DMA_BASE + DMA_CH_STRIDE * ch;
+    i->dma_offset = BUS_UNCACHED;
+    result = 1;
+    break;
+  }
+  case HAL_HDMI_AUDIO_STARTUP:
+    /* vc4_hdmi_audio_startup (vc4_hdmi.c:1902-1942) */
+    if (!audio_live || !sink.is_hdmi)
+      break;
+    audio_streaming = true;
+    audio_prepared = false;
+    audio_startup_regs();
+    result = 1;
+    break;
+  case HAL_HDMI_AUDIO_PREPARE: {
+    /* vc4_hdmi_audio_prepare (vc4_hdmi.c:2038-2140) */
+    uint32_t rate = (uint32_t)a2, channels = (uint32_t)a3;
+
+    if (!audio_live || !sink.is_hdmi || rate == 0 || channels == 0 || channels > 8)
+      break;
+    audio_prepare_regs(rate, channels);
+    /* drm_atomic_helper_connector_hdmi_update_audio_infoframe
+     * (drm_hdmi_state_helper.c:1076-1100) */
+    audio_generate_infoframe(channels);
+    (void)write_infoframe(&audio_infoframe);
+    audio_rate = rate;
+    audio_channels = channels;
+    audio_prepared = true;
+    result = 1;
+    break;
+  }
+  case HAL_HDMI_AUDIO_SHUTDOWN:
+    /* vc4_hdmi_audio_shutdown (vc4_hdmi.c:1966-1987) */
+    if (audio_live) {
+      hd_wr(HD_MAI_CTL, HD_MAI_CTL_DLATE | HD_MAI_CTL_ERRORE | HD_MAI_CTL_ERRORF);
+      phy_rng(false);
+      audio_reset();
+    }
+    audio_streaming = false;
+    audio_prepared = false;
+    result = 1;
+    break;
+  default:
+    break;
+  }
+  audio_unlock();
+  return result;
+}

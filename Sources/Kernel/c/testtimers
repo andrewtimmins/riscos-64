@@ -18,7 +18,8 @@
  * timers and interval timers (OS_Clock 4 to 8), through TestProg
  * (Sources.Kernel.test c.testprog), and RISC OS's ticker events
  * (OS_CallAfter, OS_CallEvery, OS_RemoveTickerEvent), with a routine of
- * the self-test's own, as a module's would be called. */
+ * the self-test's own, as a module's would be called; the timer thread on
+ * each CPU, a ticker that waits, and modules' workers (OS_Worker). */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -26,11 +27,18 @@
 
 #include "kernel.h"
 #include "log.h"
+#include "clock.h"
+#include "cpu.h"
 #include "process.h"
+#include "riscoslock.h"
 #include "selftest.h"
 #include "stdio.h"
 #include "swis.h"
+#include "testswis.h"
 #include "thread.h"
+#include "ticker.h"
+#include "timers.h"
+#include "worker.h"
 
 #define PROG "Resources:$.Resources.Test.TestProg"
 
@@ -118,6 +126,289 @@ static void tickers(void)
   check(e == NULL && ticks_b == 1, e, "OS_RemoveTickerEvent removed only the one with its R12");
 }
 
+/* Removing a timer, holding the RISC OS lock, while its routine waits
+ * for that lock on the timer thread (c.timers, timers_remove).  That is
+ * what OS_RemoveTickerEvent does for a ticker (c.ticker): its routine,
+ * tick, runs a module's routine under the RISC OS lock.  A timer of the
+ * test's own whose routine takes the lock as tick does is used rather
+ * than a ticker, because the case only arises when the timer thread
+ * reaches this routine first: with a ticker, another module's (the
+ * pointer's, every 2 cs) is usually due first and waits for the lock
+ * instead, and the ticker is then taken off the due list without running,
+ * which tests nothing.  This timer is set due at once, with the lock
+ * already held, and the test watches for it to be running before it
+ * removes it; it tries again, up to ten times, if the timer thread was
+ * busy with something else.  A thread of the test's own does it, on CPU
+ * 0, the timer thread's, holding the lock and spinning, not sleeping (a
+ * sleep would let the lock go); this thread waits for it, bounded, so
+ * that a regression fails the check rather than stopping the self-test. */
+#define REMOVE_TRIES 10u
+
+static ktimer_t          held_timer;
+static volatile unsigned held_fired, remover_done, remover_tries, remover_caught;
+static volatile unsigned remover_ran;
+
+static void held_fire(ktimer_t *timer)
+{
+  (void)timer;
+  riscos_lock_acquire();                /* as c.ticker's tick */
+  __atomic_add_fetch(&held_fired, 1, __ATOMIC_RELAXED);
+  riscos_lock_release();
+}
+
+static void remover(void *arg)
+{
+  (void)arg;
+  held_timer.fire = held_fire;
+  for (unsigned i = 0; i < REMOVE_TRIES && remover_caught == 0; i++) {
+    uint64_t until;
+    bool     running;
+
+    remover_tries++;
+    held_fired = 0;
+    riscos_lock_acquire();
+    timers_add(&held_timer, clock_monotonic_ns());
+    until = clock_centiseconds() + 5;
+    while (!__atomic_load_n(&held_timer.running, __ATOMIC_ACQUIRE) &&
+           clock_centiseconds() < until)
+      ;                                 /* due, and waiting for the lock */
+    running = __atomic_load_n(&held_timer.running, __ATOMIC_ACQUIRE);
+    (void)timers_remove(&held_timer);   /* waits for the routine if running */
+    if (running) {
+      remover_caught++;
+      remover_ran = held_fired;         /* it had the lock, and returned */
+    }
+    riscos_lock_release();
+    thread_sleep(2);
+  }
+  __atomic_store_n(&remover_done, 1, __ATOMIC_RELEASE);
+}
+
+static void remove_holding_the_lock(void)
+{
+  uint64_t deadline;
+  char     what[220];
+
+  remover_done = remover_tries = remover_caught = remover_ran = 0;
+  thread_create("timer remover", remover, NULL, 1, 0);
+  deadline = clock_centiseconds() + 300;
+  while (__atomic_load_n(&remover_done, __ATOMIC_ACQUIRE) == 0 &&
+         clock_centiseconds() < deadline)
+    thread_sleep(1);
+  snprintf(what, sizeof what, "removing a timer with the RISC OS lock held while its "
+           "routine waits for the lock comes back (%s), the routine having had the lock "
+           "and run (%u times; caught running in %u of %u tries)",
+           remover_done != 0 ? "it did" : "it did not", remover_ran, remover_caught,
+           remover_tries);
+  check(remover_done != 0 && remover_caught == 1 && remover_ran == 1, NULL, what);
+}
+
+/* --- a timer thread on each CPU -------------------------------------------- */
+
+#define ON_TIME_NS 10000000u      /* a centisecond: a ticker's unit */
+
+static ktimer_t          cpu_timer[CPU_MAX];
+static volatile int      cpu_ran_on[CPU_MAX];
+static volatile bool     cpu_in_thread[CPU_MAX];
+static volatile uint64_t cpu_late[CPU_MAX];
+static volatile unsigned cpu_fired[CPU_MAX];
+
+static void cpu_fire(ktimer_t *timer)
+{
+  unsigned n = (unsigned)(timer - cpu_timer);
+
+  cpu_late[n] = clock_monotonic_ns() - timer->when;
+  cpu_ran_on[n] = (int)cpu_self()->number;
+  cpu_in_thread[n] = timers_in_thread();
+  __atomic_add_fetch(&cpu_fired[n], 1, __ATOMIC_RELEASE);
+}
+
+static volatile int tick_cpu = -1;
+
+static void tick_where(void)
+{
+  tick_cpu = (int)cpu_self()->number;
+}
+
+static void every_cpu(void)
+{
+  unsigned cpus = timers_cpus(), on_time = 0, right = 0, n;
+  uint64_t worst = 0;
+  char     what[200];
+  _kernel_oserror *e;
+  int      given;
+
+  snprintf(what, sizeof what, "a timer thread on each of the %u CPUs online (%u)",
+           cpu_online_count(), cpus);
+  check(cpus == cpu_online_count(), NULL, what);
+  for (n = 0; n < CPU_MAX; n++) {
+    cpu_ran_on[n] = -1;
+    cpu_in_thread[n] = false;
+    cpu_fired[n] = 0;
+    if (!timers_cpu_ready(n))
+      continue;
+    (void)timers_remove(&cpu_timer[n]);
+    cpu_timer[n].fire = cpu_fire;
+    timers_place(&cpu_timer[n], n);
+    timers_add(&cpu_timer[n], clock_monotonic_ns() + 5000000u);      /* 5 ms */
+  }
+  thread_sleep(5);
+  for (n = 0; n < CPU_MAX; n++) {
+    if (!timers_cpu_ready(n))
+      continue;
+    if (cpu_fired[n] == 1 && cpu_ran_on[n] == (int)n && cpu_in_thread[n])
+      right++;
+    if (cpu_fired[n] == 1 && cpu_late[n] < ON_TIME_NS)
+      on_time++;
+    if (cpu_fired[n] == 1 && cpu_late[n] > worst)
+      worst = cpu_late[n];
+    if (cpu_fired[n] != 1 || cpu_ran_on[n] != (int)n)
+      klog("self-test: CPU %u's timer went off %u times, on CPU %d", n, cpu_fired[n],
+           cpu_ran_on[n]);
+  }
+  snprintf(what, sizeof what, "a timer on each CPU's queue went off once, on that CPU, in "
+           "its timer thread (%u of %u)", right, cpus);
+  check(right == cpus, NULL, what);
+  snprintf(what, sizeof what, "and each within a centisecond of its time (%u of %u; the "
+           "latest %lu us late)", on_time, cpus, (unsigned long)(worst / 1000u));
+  check(on_time == cpus, NULL, what);
+
+  /* A ticker is given a CPU with a timer thread, and called there. */
+  tick_cpu = -1;
+  e = _swix(OS_CallAfter, _INR(0, 2), 2L, tick_where, 6L);
+  given = ticker_cpu((uint64_t)(uintptr_t)tick_where, 6);
+  thread_sleep(10);
+  snprintf(what, sizeof what, "OS_CallAfter's routine was given CPU %d's timer thread, and "
+           "called there (on CPU %d)", given, tick_cpu);
+  check(e == NULL && given >= 0 && timers_cpu_ready((unsigned)given) && tick_cpu == given, e,
+        what);
+}
+
+/* --- a ticker that waits -------------------------------------------------- */
+
+static volatile unsigned waited_ran;
+
+static void tick_waits(void)
+{
+  thread_sleep(1);                      /* which a ticker must not do */
+  __atomic_add_fetch(&waited_ran, 1, __ATOMIC_RELEASE);
+}
+
+static void ticker_that_waits(void)
+{
+  uint64_t         before = timers_waits((uint64_t)(uintptr_t)tick_waits);
+  _kernel_oserror *e;
+
+  waited_ran = 0;
+  e = _swix(OS_CallAfter, _INR(0, 2), 1L, tick_waits, 7L);
+  thread_sleep(10);
+  check(e == NULL && waited_ran == 1 &&
+            timers_waits((uint64_t)(uintptr_t)tick_waits) == before + 1, e,
+        "a ticker whose routine slept was noticed waiting, and said (\"a ticker must not "
+        "wait\", above, the first time)");
+}
+
+/* --- modules' workers ------------------------------------------------------ */
+
+static volatile unsigned work_runs, work_inside, work_slept;
+static volatile uint64_t work_handle;
+static volatile int      work_thread;
+static volatile bool     work_sleep;
+
+/* Called as a module's routine is: X0 the handle. */
+static void work(uint64_t handle)
+{
+  __atomic_store_n(&work_inside, 1, __ATOMIC_RELEASE);
+  work_handle = handle;
+  work_thread = (int)thread_self()->id;
+  if (work_sleep) {
+    thread_sleep(5);                    /* a worker may wait */
+    __atomic_add_fetch(&work_slept, 1, __ATOMIC_RELAXED);
+  }
+  __atomic_add_fetch(&work_runs, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&work_inside, 0, __ATOMIC_RELEASE);
+}
+
+static void workers(void)
+{
+  unsigned         count = workers_count();
+  long             handle = 0, runs = 0, runs0 = 0;
+  bool             inside_at_stop;
+  _kernel_oserror *e;
+  char             what[200];
+
+  work_runs = work_slept = 0;
+  work_sleep = false;
+  work_thread = -1;
+  e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, work, 0L, "self-test worker", -1L, &handle);
+  check(e == NULL && handle != 0 && workers_count() == count + 1, e,
+        "OS_Worker 0 started a worker");
+  if (e != NULL)
+    return;
+  thread_sleep(3);
+  check(work_runs == 0, NULL, "its routine was not called until it was woken");
+  e = _swix(OS_Worker, _INR(0, 1), 1L, handle);
+  thread_sleep(3);
+  snprintf(what, sizeof what, "OS_Worker 1 woke it: its routine ran once, with its handle in "
+           "X0, on a thread of its own (%d, not the caller's %u)", work_thread,
+           thread_self()->id);
+  check(e == NULL && work_runs == 1 && work_handle == (uint64_t)handle && work_thread >= 0 &&
+            (unsigned)work_thread != thread_self()->id, e, what);
+
+  /* Three wakes while it sleeps: one more call after, not three. */
+  work_runs = 0;
+  work_sleep = true;
+  e = _swix(OS_Worker, _INR(0, 1), 1L, handle);
+  thread_sleep(1);
+  if (e == NULL)
+    e = _swix(OS_Worker, _INR(0, 1), 1L, handle);
+  if (e == NULL)
+    e = _swix(OS_Worker, _INR(0, 1), 1L, handle);
+  if (e == NULL)
+    e = _swix(OS_Worker, _INR(0, 1), 1L, handle);
+  thread_sleep(20);
+  snprintf(what, sizeof what, "its routine slept, as a worker may, and wakes meanwhile made "
+           "one call more, not one each (%u calls, %u slept)", work_runs, work_slept);
+  check(e == NULL && work_runs == 2 && work_slept == 2, e, what);
+
+  /* Stopped while its routine sleeps: Stop waits for it. */
+  e = _swix(OS_Worker, _INR(0, 1), 1L, handle);
+  thread_sleep(1);
+  inside_at_stop = __atomic_load_n(&work_inside, __ATOMIC_ACQUIRE) != 0;
+  if (e == NULL)
+    e = _swix(OS_Worker, _INR(0, 1), 2L, handle);
+  snprintf(what, sizeof what, "OS_Worker 2, given while its routine slept (%s), came back "
+           "once the routine had returned, and the worker was gone",
+           inside_at_stop ? "it was" : "it had not started");
+  check(e == NULL && inside_at_stop && work_inside == 0 && workers_count() == count, e, what);
+  e = _swix(OS_Worker, _INR(0, 1), 1L, handle);
+  check(e != NULL && e->errnum == 0x4BA, e, "and a wake of it after was refused (&4BA)");
+  e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, 0L, 0L, "", -1L, &handle);
+  check(e != NULL && e->errnum == 0x4B8, NULL,
+        "a routine in no SMP-safe module's code was refused (&4B8)");
+
+  /* One its module leaves going: stopped by the kernel as the module
+   * goes, after its finalisation (TestSMP_StartWorker); then TestSMP
+   * is started again from the ROM, as the modules test leaves it. */
+  _swix(TestSMP_Read, _OUT(3), &runs0);
+  e = _swix(TestSMP_StartWorker, _OUT(0), &handle);
+  if (e == NULL)
+    e = _swix(OS_Worker, _INR(0, 1), 1L, handle);
+  thread_sleep(3);
+  _swix(TestSMP_Read, _OUT(3), &runs);
+  check(e == NULL && runs == runs0 + 1 && workers_count() == count + 1, e,
+        "TestSMP started a worker, which ran when woken");
+  if (e != NULL)
+    return;
+  e = _swix(OS_Module, _INR(0, 1), 4L, "TestSMP");
+  check(e == NULL && workers_count() == count, e,
+        "deleting TestSMP, whose finalisation left its worker going, stopped the worker");
+  e = _swix(OS_Worker, _INR(0, 1), 1L, handle);
+  check(e != NULL && e->errnum == 0x4BA, NULL, "its handle went with it (&4BA)");
+  e = _swix(OS_Module, _INR(0, 1), 3L, "TestSMP");
+  check(e == NULL, e, "TestSMP started again from the ROM");
+}
+
 unsigned selftest_timers(void)
 {
   unsigned processes = process_count();
@@ -139,6 +430,10 @@ unsigned selftest_timers(void)
   mode("abstimer", "a timer set at a date and time went off when the clock (OS_Clock 2) was "
                    "set to it, as TIMER_ABSTIME asks");
   tickers();
+  remove_holding_the_lock();
+  every_cpu();
+  ticker_that_waits();
+  workers();
   check(process_count() == processes, NULL, "every task was let go");
   klog("self-test: %u checks, %u failed", checks, failures);
   return failures;

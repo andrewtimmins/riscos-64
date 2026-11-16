@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 CLIB     := ../../Lib/CLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := usb transfer device hub poll keyboard keymap mouse storage
+SOURCES  := usb hcd usbdi hub keyboard keymap mouse storage ether cdce lan78xx
 OBJECTS  := $(OBJ)/USBHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc
@@ -41,6 +41,7 @@ all: $(WORK)/USB
 
 headers:
 	$(call link_headers,$(WORK)/inc)
+	$(call link_headers,$(WORK)/inc,../../Networking/DCI)
 
 libraries: $(LIBRARIES)
 

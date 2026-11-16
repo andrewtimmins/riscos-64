@@ -37,13 +37,13 @@ all: $(WORK)/TestMod.dump reject swigen resgen
 	diff -u expected $<
 	@echo "cmhg and modlink: TestMod as expected"
 
-SWIGEN_OUT := numbers.h handlers.h table.c reference errnos.c
+SWIGEN_OUT := numbers.h handlers.h table.c reference errnos.c veneers.h
 
 $(WORK)/swigen/numbers.h: swigen/Test $(BIN)/swigen
 	@mkdir -p $(WORK)/swigen
 	$(BIN)/swigen -n $(WORK)/swigen/numbers.h -H $(WORK)/swigen/handlers.h \
 	              -t $(WORK)/swigen/table.c -r $(WORK)/swigen/reference \
-	              -e $(WORK)/swigen/errnos.c swigen/Test
+	              -e $(WORK)/swigen/errnos.c -o $(WORK)/swigen/veneers.h swigen/Test
 
 swigen: $(WORK)/swigen/numbers.h
 	@for f in $(SWIGEN_OUT); do diff -u swigen/expected/$$f $(WORK)/swigen/$$f || exit 1; done

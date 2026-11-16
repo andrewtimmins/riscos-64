@@ -1,0 +1,878 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* colours.c: ColourTrans's SWIs (cmhg.ColoursHdr).
+ *
+ * The thirty-six SWIs of 32-bit ColourTrans, at its numbers and with its
+ * registers (Programmer.HdrSrc hdr.SWIs, ColourTransSWI_Base; the names
+ * and their order from Video.Render.Colours s.Header, SWItable).  A
+ * program written for a 32-bit machine should find all of them where it
+ * left them.
+ *
+ * What it does is much smaller than the 32-bit module, and deliberately
+ * so.  That module spends its length on palettes of 256 entries, dither
+ * patterns, a cache and a calibration model, because the screens it was
+ * written for had sixteen or 256 colours and a colour had to be found
+ * rather than worked out.  A screen here is 16 or 32 bits a pixel, where
+ * the answer is a shift and an or, so the work is in getting the
+ * interface right rather than in the arithmetic (c.mode).
+ *
+ * SMP-safe: it keeps nothing between calls except the calibration,
+ * under a spin lock of its own; the font colours are the Font Manager's
+ * (set_font_colours).  A module has no
+ * mutex (OS_Futex is for programs), so it is an atomic word held for as
+ * long as a few stores take.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "colours.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+#include "ColoursHdr.h"
+
+/* The SWIs, in the order of the decoding table. */
+#define CT_SELECT_TABLE          0
+#define CT_SELECT_GCOL_TABLE     1
+#define CT_RETURN_GCOL           2
+#define CT_SET_GCOL              3
+#define CT_RETURN_COLOUR_NUMBER  4
+#define CT_RETURN_GCOL_FOR_MODE  5
+#define CT_RETURN_NUMBER_FOR_MODE 6
+#define CT_RETURN_OPP_GCOL       7
+#define CT_SET_OPP_GCOL          8
+#define CT_RETURN_OPP_NUMBER     9
+#define CT_RETURN_OPP_GCOL_MODE  10
+#define CT_RETURN_OPP_NUM_MODE   11
+#define CT_GCOL_TO_NUMBER        12
+#define CT_NUMBER_TO_GCOL        13
+#define CT_RETURN_FONT_COLOURS   14
+#define CT_SET_FONT_COLOURS      15
+#define CT_INVALIDATE_CACHE      16
+#define CT_SET_CALIBRATION       17
+#define CT_READ_CALIBRATION      18
+#define CT_CONVERT_DEVICE_COLOUR 19
+#define CT_CONVERT_DEVICE_PALETTE 20
+#define CT_RGB_TO_CIE            21
+#define CT_CIE_TO_RGB            22
+#define CT_WRITE_CALIBRATION     23
+#define CT_RGB_TO_HSV            24
+#define CT_HSV_TO_RGB            25
+#define CT_RGB_TO_CMYK           26
+#define CT_CMYK_TO_RGB           27
+#define CT_READ_PALETTE          28
+#define CT_WRITE_PALETTE         29
+#define CT_SET_COLOUR            30
+#define CT_MISC_OP               31
+#define CT_WRITE_LOADINGS        32
+#define CT_SET_TEXT_COLOUR       33
+#define CT_SET_OPP_TEXT_COLOUR   34
+#define CT_GENERATE_TABLE        35
+
+/* The flags R3 carries to the Set calls (s.MainSWIs, setgcflag_*). */
+#define SET_BACKGROUND (1u << 7)
+#define SET_PATTERN    (1u << 8)
+#define SET_TEXT       (1u << 9)
+
+/* OS_SetColour's flags (Sources.Kernel SWIs, &61). */
+#define OS_SET_BACKGROUND (1u << 4)
+#define OS_SET_TEXT       (1u << 7)
+
+static _kernel_oserror bad_swi = { 0x1E6, "ColourTrans: SWI not known" };
+static _kernel_oserror not_here = { 0x1A1,
+    "ColourTrans: that call is not in this ColourTrans yet" };
+static _kernel_oserror no_memory = { 0x1A2,
+    "ColourTrans: there is no room for a 32K table" };
+/* ErrorBlock_CTBadDepth and CTBuffOver (hdr.NewErrors:837-838, &A00
+ * onwards). */
+static _kernel_oserror bad_depth = { 0xA07, "Not supported in this display depth" };
+static _kernel_oserror buffer_overflow = { 0xA06, "Buffer too small to read palette into" };
+
+/* --- the little that is kept between calls -------------------------------- */
+
+static volatile int lock_word;
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&lock_word, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&lock_word, 0, __ATOMIC_RELEASE);
+}
+
+/* The calibration, as ColourTrans_SetCalibration left it.  Nothing uses
+ * it; it is kept so that reading back what was written works. */
+static uint32_t calibration[12];
+static bool     calibrated;
+
+/* --- the colour calls ----------------------------------------------------- */
+
+/* A mode number or -1 in a register, as the 32-bit module reads one: a
+ * word, sign extended, unless it is an address (a mode selector or a
+ * sprite area), which is kept whole. */
+static int64_t mode_arg(uint64_t r)
+{
+  if (r >> 32 != 0 && (int32_t)(uint32_t)r != -1)
+    return (int64_t)r;
+  return (int64_t)(int32_t)(uint32_t)r;
+}
+
+/* A palette in a register: -1 the current one, 0 the default, or the
+ * address of a block of &BBGGRR00 words. */
+static int64_t palette_arg(uint64_t r)
+{
+  if ((int32_t)(uint32_t)r == -1 && r >> 32 == 0)
+    return -1;
+  if ((int64_t)r == -1)
+    return -1;
+  return (int64_t)r;
+}
+
+/* Every Return* call is the same shape: a physical colour in, a colour
+ * number out, in some mode.  GCOL and colour number are the same thing
+ * in a mode with a full palette, which is every mode this driver has;
+ * they differ only in the 256-colour modes of a VIDC, where a GCOL is
+ * the colour and the tint apart (s.MainSWIs, ReturnGCOL_Code). */
+static _kernel_oserror *return_colour(_kernel_swi_regs *r, bool for_mode, bool opp)
+{
+  ct_mode_t        m;
+  uint32_t         physical = (uint32_t)r->r[0];
+  _kernel_oserror *e;
+
+  e = for_mode ? ct_mode_by_number(mode_arg(r->r[1]), &m)
+               : ct_current_mode(&m);
+  if (e != NULL)
+    return e;
+  /* R2 of the ForMode calls is the palette: -1 the current one, 0 the
+   * mode's default, or a block (ReturnColourNumberForMode_Code). */
+  if (for_mode)
+    m.palette = palette_arg(r->r[2]);
+  if (opp && m.depth <= 8) {
+    /* GetWorstColour: the furthest entry of the palette (c.palettes). */
+    ct_palette_t p;
+
+    if ((e = ct_palette_of(&m, m.palette, &p)) != NULL)
+      return e;
+    r->r[0] = ct_palette_worst(&p, physical);
+    return NULL;
+  }
+  if (opp)
+    physical = ct_opposite(physical);
+  r->r[0] = ct_to_device(&m, physical);
+  return NULL;
+}
+
+/* ColourTrans_SetGCOL and SetOppGCOL: work the colour out, then set it
+ * with OS_SetColour, which is what the 32-bit module does rather than
+ * sending VDU sequences (s.MainSWIs, usesetcolour). */
+static _kernel_oserror *set_gcol(_kernel_swi_regs *r, bool opp)
+{
+  ct_mode_t        m;
+  uint32_t         flags = (uint32_t)r->r[3];
+  uint32_t         action = (uint32_t)r->r[4] & 0xFu;
+  uint32_t         physical = (uint32_t)r->r[0];
+  uint64_t         os_flags;
+  _kernel_oserror *e;
+
+  if ((e = ct_current_mode(&m)) != NULL)
+    return e;
+  if (opp)
+    physical = ct_opposite(physical);
+  r->r[0] = ct_to_device(&m, physical);
+  os_flags = action;
+  if ((flags & SET_BACKGROUND) != 0)
+    os_flags |= OS_SET_BACKGROUND;
+  if ((flags & SET_TEXT) != 0)
+    os_flags |= OS_SET_TEXT;
+  if ((e = _swix(OS_SetColour, _INR(0, 1), (long)os_flags, (long)r->r[0])) != NULL)
+    return e;
+  r->r[2] = m.log2bpp;
+  r->r[3] = flags & SET_BACKGROUND;
+  return NULL;
+}
+
+/* ColourTrans_ReturnFontColours (s.FontColour, ReturnFontColours_Code
+ * and ReturnFontColours_Alt): R0 the font, R1 and R2 the background and
+ * foreground as physical colours, R3 the most colours between; out R1 to
+ * R3 for Font_SetFontColours.  In a mode of 8 bits a pixel or more the
+ * Font Manager is given the colours themselves, as a pseudo-palette
+ * entry (returnfontcolours_8bpp, Font_SetPalette with R6 = "True"),
+ * entry R2 & 15; asked only to return them (keep), the Font Manager's
+ * own colours are put back after.  Below 8 bits the colours have to be
+ * found in the palette (returnfontcolours_slow), which no mode this
+ * driver has needs, so it is refused by name. */
+static _kernel_oserror *return_font_colours(_kernel_swi_regs *r, bool set)
+{
+  ct_mode_t        m;
+  long             handle = (long)(int32_t)(uint32_t)r->r[0];
+  long             bg = (long)(uint32_t)r->r[1], fg = (long)(uint32_t)r->r[2];
+  long             offset = (long)(int32_t)(uint32_t)r->r[3];
+  long             was[4] = { 0, 0, 0, 0 };
+  _kernel_oserror *e;
+
+  if (handle <= -1)
+    handle = 0;                           /* early RISCOS_Lib passes -1 (buginRISCOSLib) */
+  if ((e = ct_current_mode(&m)) != NULL)
+    return e;
+  if (m.log2bpp < 3)
+    return &not_here;
+  if (!set && _swix(Font_CurrentFont, _OUTR(0, 3), &was[0], &was[1], &was[2], &was[3]) != NULL)
+    set = true;                           /* nothing to put back */
+  e = _swix(Font_SetPalette, _INR(0, 6), handle, bg, fg & 15, offset, bg, fg,
+            0x65757254L);                 /* "True": all 24 bits */
+  if (!set)
+    (void)_swix(Font_SetFontColours, _INR(0, 3), 0L, was[1], was[2], was[3]);
+  if (e != NULL)
+    return e;
+  r->r[0] = (uint64_t)handle;
+  r->r[2] = (uint64_t)(fg & 15);
+  return NULL;
+}
+
+/* ColourTrans_SetFontColours (s.FontColour, SetFontColours_Code): the
+ * colours worked out as ReturnFontColours does, setting them, then the
+ * Font Manager told what they really are (Font_SetColourTable with no
+ * table), or, if it cannot be, Font_SetFontColours with what came back,
+ * as RISC OS 2 did. */
+static _kernel_oserror *set_font_colours(_kernel_swi_regs *r)
+{
+  long             bg = (long)(uint32_t)r->r[1], fg = (long)(uint32_t)r->r[2];
+  long             offset = (long)(int32_t)(uint32_t)r->r[3];
+  _kernel_oserror *e;
+
+  if ((e = return_font_colours(r, true)) != NULL)
+    return e;
+  if (_swix(Font_SetColourTable, _INR(0, 4), (long)r->r[0], 0L, bg, fg, offset) == NULL)
+    return NULL;
+  return _swix(Font_SetFontColours, _INR(0, 3), (long)r->r[0], (long)r->r[1],
+               (long)r->r[2], (long)r->r[3]);
+}
+
+/* ColourTrans_SetTextColour and SetOppTextColour: R0 the physical
+ * colour, R3 the flags; out R0 the colour number (s.MainSWIs,
+ * settextcolour). */
+static _kernel_oserror *set_text_colour(_kernel_swi_regs *r, bool opp)
+{
+  ct_mode_t        m;
+  uint32_t         physical = (uint32_t)r->r[0];
+  uint64_t         os_flags = OS_SET_TEXT;
+  _kernel_oserror *e;
+
+  if ((e = ct_current_mode(&m)) != NULL)
+    return e;
+  if (opp)
+    physical = ct_opposite(physical);
+  r->r[0] = ct_to_device(&m, physical);
+  if (((uint32_t)r->r[3] & SET_BACKGROUND) != 0)
+    os_flags |= OS_SET_BACKGROUND;
+  return _swix(OS_SetColour, _INR(0, 1), (long)os_flags, (long)r->r[0]);
+}
+
+/* ColourTrans_SetColour: R0 is already a colour number for this mode, so
+ * there is nothing to work out (s.MainSWIs, SetColour_Code). */
+static _kernel_oserror *set_colour(_kernel_swi_regs *r)
+{
+  uint32_t flags = (uint32_t)r->r[3];
+  uint64_t os_flags = (uint32_t)r->r[4] & 0xFu;
+
+  if ((flags & SET_BACKGROUND) != 0)
+    os_flags |= OS_SET_BACKGROUND;
+  if ((flags & SET_TEXT) != 0)
+    os_flags |= OS_SET_TEXT;
+  return _swix(OS_SetColour, _INR(0, 1), (long)os_flags, (long)r->r[0]);
+}
+
+/* ColourTrans_SelectTable and GenerateTable (s.MainSWIs:429-946): a
+ * table taking every colour number of one mode to the nearest in
+ * another.  R0 the source mode, R1 its palette (-1 current, 0 default, or
+ * a block), R2 the destination mode, R3 its palette, R4 where the table
+ * goes, or 0 to be told how large it has to be, which comes back in R4.
+ *
+ * Between two modes that both have a full palette of 16 or 32 bits
+ * there is no table: 32-bit ColourTrans stopped generating one for 16
+ * and 32 bits a pixel because it would have 65,536 or four thousand
+ * million entries and the answer is arithmetic anyway (s.Header,
+ * 29-Mar-93).  Size 0 is the answer, and the caller plots without one.
+ *
+ * Into a mode of eight bits a pixel or fewer a source of eight bits or
+ * fewer has a byte for each of its colours, the destination's nearest
+ * (selecttable_loop); a source of 16 or 32 bits has a 32K table
+ * (selecttable_notable to make32Ktable), and what goes in R4 is the block
+ * that says where it is: "32K." or "32K+", the table's address, and the
+ * guard again, laid out by Doc.Interface.ABI's rule 1 (the guard at 0,
+ * the address at 8, the guard at 16; 24 bytes, where the 32-bit block is
+ * 12), which is what the VDU's sprite plotter reads (Video.Render.VDU
+ * c.ttr). */
+#define WORD_32K     0x2E4B3233u            /* "32K." */
+#define WORD_32KPLUS 0x2B4B3233u            /* "32K+" */
+#define BLOCK_32K    24u
+
+/* Is R0 a sprite area (s.MainSWIs, "From Medusa"): not -1, not an old
+ * mode number below 256, not a sprite mode word (bit 0 set), and the
+ * first word it points at has bit 0 clear (a mode selector's has it set);
+ * &8000 and 256, "used accidentally by wimp" and "used by Draw module",
+ * are taken as sprites too. */
+static bool is_sprite_area(uint64_t r0)
+{
+  if ((int64_t)r0 == -1 || (int32_t)(uint32_t)r0 == -1 || r0 < 256)
+    return false;
+  if (r0 == 0x8000u || r0 == 256u)
+    return true;
+  if ((r0 & 3u) != 0)
+    return false;
+  return (*(const uint32_t *)(uintptr_t)r0 & 1u) == 0;
+}
+
+/* DecodeSprite (s.MainSWIs): a sprite's mode word, and its palette, as
+ * the source of a table.  R1 is the sprite if R5 bit 0 is set, otherwise
+ * its name in the area at R0.  A sprite with a palette (its image after
+ * the 44-byte header) gives that palette, its first flash state of each
+ * pair; one without gives the current palette if R5 bit 1 is set
+ * ("use current instead of default"), otherwise the mode's default. */
+static _kernel_oserror *sprite_source(_kernel_swi_regs *r, uint32_t flags, ct_mode_t *from,
+                                      uint32_t *palette)
+{
+  const uint8_t   *sprite;
+  uint32_t         image, mode;
+  _kernel_oserror *e;
+
+  if ((flags & 1u) != 0)
+    sprite = (const uint8_t *)(uintptr_t)r->r[1];
+  else {
+    long found = 0;
+    if ((e = _swix(OS_SpriteOp, _INR(0, 2) | _OUT(2), 0x100L + 24, r->r[0], r->r[1],
+                   &found)) != NULL)
+      return e;
+    sprite = (const uint8_t *)(uintptr_t)found;
+  }
+  image = *(const uint32_t *)(const void *)(sprite + 32);    /* spImage */
+  mode = *(const uint32_t *)(const void *)(sprite + 40);     /* spMode */
+  if ((e = ct_mode_by_number((int64_t)mode, from)) != NULL)
+    return e;
+  if (image > 44 && from->depth <= 8) {
+    unsigned n = (image - 44) / 8, colours = 1u << from->depth;
+    const uint32_t *pairs = (const uint32_t *)(const void *)(sprite + 44);
+
+    for (unsigned i = 0; i < colours; i++)
+      palette[i] = i < n ? pairs[2 * i] : 0;
+    from->palette = (int64_t)(uintptr_t)palette;
+  } else
+    from->palette = (flags & 2u) != 0 ? -1 : 0;
+  return NULL;
+}
+
+/* The flags of R5 (s.MainSWIs, tableflag_*), the return formats in its
+ * top byte (returnop_*), and the colour numbers of the brain damaged 256
+ * colour modes as GCOLs (cntogtable, s.MainSWIs:1021-1027: the tint in
+ * the bottom two bits, the colour's top bits from this). */
+#define TABLE_SPRITE_POINTER  (1u << 0)
+#define TABLE_USE_CURRENT     (1u << 1)
+#define TABLE_TRANSFER_FUNC   (1u << 2)
+#define TABLE_GCOL_NUMBERS    (1u << 3)
+#define TABLE_NEW_STYLE       (1u << 4)
+#define TABLE_ALLOWED         (0xFF000000u | 0x1Fu)
+#define RETURN_PIXTRANS       0u
+#define RETURN_PHYSICAL_RGB   1u
+#define RETURN_MAX            2u
+
+static _kernel_oserror bad_flags = { 0xA05, "Reserved fields must be zero" };   /* CTBadFlags */
+
+static const uint8_t cntogtable[64] = {
+  0x00, 0x01, 0x10, 0x11, 0x02, 0x03, 0x12, 0x13, 0x04, 0x05, 0x14, 0x15,
+  0x06, 0x07, 0x16, 0x17, 0x08, 0x09, 0x18, 0x19, 0x0A, 0x0B, 0x1A,
+  0x1B, 0x0C, 0x0D, 0x1C, 0x1D, 0x0E, 0x0F, 0x1E, 0x1F, 0x20, 0x21,
+  0x30, 0x31, 0x22, 0x23, 0x32, 0x33, 0x24, 0x25, 0x34, 0x35,
+  0x26, 0x27, 0x36, 0x37, 0x28, 0x29, 0x38, 0x39, 0x2A, 0x2B,
+  0x3A, 0x3B, 0x2C, 0x2D, 0x3C, 0x3D, 0x2E, 0x2F, 0x3E, 0x3F
+};
+
+/* SelectTable reads R5 only when R0 is a sprite area (SelectTable_Code,
+ * s.MainSWIs:478-524: "MOV R11,#0 ... will be loaded from R5 after mode
+ * tests"); GenerateTable always does (GenerateTable_Code:441-447); and
+ * SelectGCOLTable is GenerateTable with tableflag_GCOLnumbers alone
+ * (SelectGCOLTable_Code:947-956).  Either way reserved flags are refused
+ * before anything is looked at.
+ *
+ * The table (selecttable_loop and ret_PixTrans, s.MainSWIs:747-912): for
+ * a destination of more than eight bits a pixel, unless R5 bit 4 asks
+ * for a new style table, "the backwards compatibility hack": the table
+ * is made for mode 21 and its default palette, as GCOL numbers, one byte
+ * a colour, so that a program that sized its buffer for one byte a
+ * colour, as everything before 16 bits a pixel could, gets one byte a
+ * colour (Patience's 256-byte PixTrans%, which four bytes a colour ran
+ * over into BASIC's variables).  The VDU's sprite plotter turns such a
+ * table into the destination's pixels (Video.Render.VDU c.ttr,
+ * convertGCOLtable).  GCOL numbers are only ever made at eight bits a
+ * pixel ("CMP R2,#3; BICNE R11,R11,#tableflag_GCOLnumbers").
+ *
+ * Departure, as before and kept: a new style table at 16 bits a pixel
+ * has a word for each colour here, where the original stores two bytes
+ * and SprExtend repacks them into words (preparettr_handlewidetrans);
+ * this VDU reads words at both depths (c.ttr).  The transfer function
+ * (bit 2) calls a routine at an address, which a translated program's
+ * cannot be from here, so it is refused rather than ignored. */
+static _kernel_oserror *select_table(_kernel_swi_regs *r, int which)
+{
+  uint32_t         sprite_palette[256];     /* the call's own: the module is SMP-safe */
+  ct_mode_t        from, to;
+  uint8_t         *table = (uint8_t *)(uintptr_t)r->r[4];
+  bool             sprite = is_sprite_area(r->r[0]);
+  uint32_t         flags, format, bytes;
+  unsigned         entries;
+  _kernel_oserror *e;
+
+  if (which == CT_SELECT_GCOL_TABLE)
+    flags = TABLE_GCOL_NUMBERS;
+  else if (which == CT_GENERATE_TABLE || sprite)
+    flags = (uint32_t)r->r[5];
+  else
+    flags = 0;
+  if ((flags & ~TABLE_ALLOWED) != 0)
+    return &bad_flags;
+  format = flags >> 24;
+  if (format >= RETURN_MAX)
+    return &bad_flags;                    /* "check to see if its kosher" */
+  if ((flags & TABLE_TRANSFER_FUNC) != 0)
+    return &not_here;
+
+  if (sprite) {
+    if ((e = sprite_source(r, flags, &from, sprite_palette)) != NULL)
+      return e;
+  } else {
+    if ((e = ct_mode_by_number(mode_arg(r->r[0]), &from)) != NULL)
+      return e;
+    from.palette = palette_arg(r->r[1]);
+    /* A mode number, selector or sprite mode word with a palette of the
+     * caller's goes to build_colours (selecttable_normal), whose
+     * build_colours2 takes an eight-bit mode without ModeFlag_FullPalette,
+     * and any sprite mode word ("MOVLS R4,#0 ;Not setting FullPalette"),
+     * as brain damaged: buildfasttable reads the sixteen base entries and
+     * makes the rest from the tint bits, so whatever follows them is never
+     * read.  A sprite area's palette is the sprite's own (sprite_source,
+     * DecodeSprite).  RISC OS 5.30 and 4.39 in RPCEmu both give the same
+     * table whatever follows the sixteen (08/11/2026); Impression's splash
+     * passes sixteen entries copied from its sprite, and reading 256 drew
+     * it in wrong colours. */
+    if (from.depth == 8 && from.palette != 0 && from.palette != -1 &&
+        (!from.full_palette || (r->r[0] >= 256 && (r->r[0] & 1u) != 0))) {
+      ct_palette_fast256((const uint32_t *)(uintptr_t)from.palette, sprite_palette);
+      from.palette = (int64_t)(uintptr_t)sprite_palette;
+    }
+  }
+  if ((e = ct_mode_by_number(mode_arg(r->r[2]), &to)) != NULL)
+    return e;
+  to.palette = palette_arg(r->r[3]);
+
+  if (from.depth >= 16) {
+    ct_palette_t   p;
+    const uint8_t *k;
+    bool           plus = false;
+
+    if (to.depth > 8) {
+      r->r[4] = 0;
+      return NULL;
+    }
+    if (table == NULL) {
+      r->r[4] = BLOCK_32K;
+      return NULL;
+    }
+    if ((e = ct_palette_of(&to, to.palette, &p)) != NULL)
+      return e;
+    k = ct_table32k(p.c, p.entries,
+                    from.depth == 16 && (from.flags & 0x80u) != 0 ? CT_32K_FROM_565
+                                                                  : CT_32K_FROM_32,
+                    from.colours >= 0xFFFFu ? 0xFFFFu : from.colours,
+                    from.depth == 16 ? (from.flags & 0x80u) : 0u, &plus);
+    if (k == NULL)
+      return &no_memory;
+    memset(table, 0, BLOCK_32K);
+    *(uint32_t *)(void *)table = plus ? WORD_32KPLUS : WORD_32K;
+    *(const uint8_t **)(void *)(table + 8) = k;
+    *(uint32_t *)(void *)(table + 16) = plus ? WORD_32KPLUS : WORD_32K;
+    r->r[4] = BLOCK_32K;
+    return NULL;
+  }
+
+  /* The destination's depth: GCOL numbers only at eight bits; above
+   * eight, mode 21 and its default palette unless a new style table was
+   * asked for (s.MainSWIs:744-763). */
+  if (to.log2bpp != 3)
+    flags &= ~TABLE_GCOL_NUMBERS;
+  if (to.log2bpp > 3 && (flags & TABLE_NEW_STYLE) == 0) {
+    if ((e = ct_mode_by_number(21, &to)) != NULL)
+      return e;
+    to.palette = 0;
+    flags |= TABLE_GCOL_NUMBERS;
+  }
+  /* "the offset for each the pixtrans values": a byte at eight bits and
+   * fewer, a word above (the departure above); four bytes each for the
+   * physical palette. */
+  entries = 1u << from.depth;
+  bytes = format == RETURN_PHYSICAL_RGB ? 4u : to.depth > 8 ? 4u : 1u;
+  if (table == NULL) {
+    r->r[4] = entries * bytes;            /* "STREQ R10,[SP,#CallerR4]" */
+    return NULL;
+  }
+  {
+    ct_palette_t src, dst;
+    bool         have_src = false, have_dst = false;
+
+    if (ct_palette_of(&from, from.palette, &src) == NULL)
+      have_src = true;
+    if (to.depth <= 8 && ct_palette_of(&to, to.palette, &dst) == NULL)
+      have_dst = true;
+    for (unsigned i = 0; i < entries; i++) {
+      uint32_t physical = have_src ? src.c[i] : ct_from_device(&from, i);
+      uint32_t c;
+
+      if (format == RETURN_PHYSICAL_RGB) {  /* ret_PhysicalRGB */
+        ((uint32_t *)(void *)table)[i] = physical;
+        continue;
+      }
+      if (to.depth > 8) {
+        ((uint32_t *)(void *)table)[i] = ct_to_device(&to, physical);
+        continue;
+      }
+      c = have_dst ? ct_palette_best(&dst, physical) : ct_to_device(&to, physical);
+      if ((flags & TABLE_GCOL_NUMBERS) != 0)  /* ret_PixTrans, through cntogtable */
+        c = (c & 3u) | (uint32_t)cntogtable[(c >> 2) & 63u] << 2;
+      table[i] = (uint8_t)c;
+    }
+  }
+  return NULL;
+}
+
+/* ColourTrans_ReadPalette (s.Palettes:72-225): R0 the mode (-1 the
+ * current one), R1 the palette (-1 the current one, 0 the default), R2
+ * the buffer or 0 to be told its size in R3, R3 its size, R4 bit 1 for
+ * both flash states.  A sprite (R0 an area, or R4 bit 0) is still to
+ * do.  Out R2 moved past what was written and R3 what is left. */
+static _kernel_oserror *read_palette(_kernel_swi_regs *r)
+{
+  ct_mode_t        m;
+  ct_palette_t     p;
+  uint32_t         flags = (uint32_t)r->r[4];
+  uint32_t        *out = (uint32_t *)(uintptr_t)r->r[2];
+  int64_t          mode = mode_arg(r->r[0]);
+  unsigned         size;
+  _kernel_oserror *e;
+
+  if ((flags & ~3u) != 0)
+    return &not_here;
+  if ((flags & 1u) != 0 || (mode >= 256 && (mode & 1) == 0))
+    return &not_here;
+  if ((e = ct_mode_by_number(mode, &m)) != NULL)
+    return e;
+  if (m.depth > 8)
+    return &bad_depth;
+  size = (1u << m.depth) * 4u * ((flags & 2u) != 0 ? 2u : 1u);
+  if (out == NULL) {
+    r->r[3] = size;
+    return NULL;
+  }
+  if ((long)r->r[3] < (long)size)
+    return &buffer_overflow;
+  if ((e = ct_palette_of(&m, palette_arg(r->r[1]), &p)) != NULL)
+    return e;
+  for (unsigned i = 0; i < p.entries; i++) {
+    *out++ = p.c[i];
+    if ((flags & 2u) != 0)
+      *out++ = p.c[i];                    /* nothing flashes here */
+  }
+  r->r[2] = (uint64_t)(uintptr_t)out;
+  r->r[3] -= size;
+  return NULL;
+}
+
+/* --- the colour models ---------------------------------------------------- */
+
+/* Hue, saturation and value, each as a 32-bit fraction of a turn or of
+ * one, which is how ColourTrans gives them (s.NewModels). */
+static void rgb_to_hsv(uint32_t physical, uint32_t *h, uint32_t *s, uint32_t *v)
+{
+  uint32_t r = CT_RED(physical), g = CT_GREEN(physical), b = CT_BLUE(physical);
+  uint32_t most = r > g ? (r > b ? r : b) : (g > b ? g : b);
+  uint32_t least = r < g ? (r < b ? r : b) : (g < b ? g : b);
+  uint32_t span = most - least;
+  uint32_t sixth = 0xFFFFFFFFu / 6u;
+  uint32_t hue;
+
+  *v = most * 0x01010101u;
+  *s = most == 0 ? 0 : (uint32_t)(((uint64_t)span << 32) / (most + 1u));
+  if (span == 0) {
+    *h = 0;
+    return;
+  }
+  if (most == r)
+    hue = (uint32_t)((int64_t)sixth * ((int32_t)g - (int32_t)b) / (int32_t)span);
+  else if (most == g)
+    hue = 2u * sixth +
+          (uint32_t)((int64_t)sixth * ((int32_t)b - (int32_t)r) / (int32_t)span);
+  else
+    hue = 4u * sixth +
+          (uint32_t)((int64_t)sixth * ((int32_t)r - (int32_t)g) / (int32_t)span);
+  *h = hue;
+}
+
+static uint32_t hsv_to_rgb(uint32_t h, uint32_t s, uint32_t v)
+{
+  uint32_t sixth = 0xFFFFFFFFu / 6u;
+  uint32_t sector = sixth == 0 ? 0 : h / sixth;
+  uint32_t within = sixth == 0 ? 0 : h % sixth;
+  uint32_t value = v >> 24;
+  uint32_t least = (uint32_t)(((uint64_t)value * (0xFFFFFFFFu - s)) >> 32);
+  uint32_t rise = least + (uint32_t)(((uint64_t)(value - least) * within) / sixth);
+  uint32_t fall = value - (rise - least);
+
+  switch (sector) {
+    case 0:  return CT_RGB(value, rise, least);
+    case 1:  return CT_RGB(fall, value, least);
+    case 2:  return CT_RGB(least, value, rise);
+    case 3:  return CT_RGB(least, fall, value);
+    case 4:  return CT_RGB(rise, least, value);
+    default: return CT_RGB(value, least, fall);
+  }
+}
+
+/* Cyan, magenta, yellow and black, each 0 to &FFFFFFFF.  The simple
+ * conversion, with no ink model: what ColourTrans does without a
+ * calibration (s.NewModels). */
+static void rgb_to_cmyk(uint32_t physical, uint32_t *c, uint32_t *m, uint32_t *y,
+                        uint32_t *k)
+{
+  uint32_t r = CT_RED(physical), g = CT_GREEN(physical), b = CT_BLUE(physical);
+  uint32_t most = r > g ? (r > b ? r : b) : (g > b ? g : b);
+
+  *k = (255u - most) * 0x01010101u;
+  if (most == 0) {
+    *c = *m = *y = 0;
+    return;
+  }
+  *c = ((most - r) * 255u / most) * 0x01010101u;
+  *m = ((most - g) * 255u / most) * 0x01010101u;
+  *y = ((most - b) * 255u / most) * 0x01010101u;
+}
+
+static uint32_t cmyk_to_rgb(uint32_t c, uint32_t m, uint32_t y, uint32_t k)
+{
+  uint32_t white = 255u - (k >> 24);
+
+  return CT_RGB(white - (uint32_t)(((uint64_t)white * (c >> 24)) / 255u),
+                white - (uint32_t)(((uint64_t)white * (m >> 24)) / 255u),
+                white - (uint32_t)(((uint64_t)white * (y >> 24)) / 255u));
+}
+
+/* --- the SWI handler ------------------------------------------------------ */
+
+_kernel_oserror *ct_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  ct_mode_t        m;
+  _kernel_oserror *e;
+
+  (void)pw;
+  switch (swi_offset) {
+    case CT_SELECT_TABLE:
+    case CT_GENERATE_TABLE:
+    /* SelectGCOLTable is GenerateTable with GCOL numbers asked for
+     * (s.MainSWIs:947-956, SelectGCOLTable_Code). */
+    case CT_SELECT_GCOL_TABLE: return select_table(r, swi_offset);
+
+    case CT_RETURN_GCOL:
+    case CT_RETURN_COLOUR_NUMBER:    return return_colour(r, false, false);
+    case CT_RETURN_OPP_GCOL:
+    case CT_RETURN_OPP_NUMBER:       return return_colour(r, false, true);
+    case CT_RETURN_GCOL_FOR_MODE:
+    case CT_RETURN_NUMBER_FOR_MODE:  return return_colour(r, true, false);
+    case CT_RETURN_OPP_GCOL_MODE:
+    case CT_RETURN_OPP_NUM_MODE:     return return_colour(r, true, true);
+
+    case CT_SET_GCOL:         return set_gcol(r, false);
+    case CT_SET_OPP_GCOL:     return set_gcol(r, true);
+    case CT_SET_TEXT_COLOUR:  return set_text_colour(r, false);
+    case CT_SET_OPP_TEXT_COLOUR: return set_text_colour(r, true);
+    case CT_SET_COLOUR:       return set_colour(r);
+
+    /* The two are the same number in every mode with a full palette,
+     * and this driver has no other (s.MainSWIs, ReturnGCOL_Code). */
+    case CT_GCOL_TO_NUMBER:
+    case CT_NUMBER_TO_GCOL:
+      if ((e = ct_current_mode(&m)) != NULL)
+        return e;
+      if (!m.full_palette)
+        return &not_here;
+      return NULL;
+
+    case CT_RETURN_FONT_COLOURS:
+      return return_font_colours(r, false);
+
+    case CT_SET_FONT_COLOURS:
+      return set_font_colours(r);
+
+    /* Nothing is cached, so there is nothing to throw away; the call is
+     * answered rather than refused because programs make it and it has
+     * never been allowed to fail (c.mode). */
+    case CT_INVALIDATE_CACHE:
+      return NULL;
+
+    case CT_SET_CALIBRATION:
+      lock();
+      if (r->r[0] == 0) {
+        calibrated = false;
+      } else {
+        memcpy(calibration, (const void *)(uintptr_t)r->r[0], sizeof calibration);
+        calibrated = true;
+      }
+      unlock();
+      return NULL;
+
+    case CT_READ_CALIBRATION:
+      lock();
+      if (r->r[0] != 0 && calibrated)
+        memcpy((void *)(uintptr_t)r->r[0], calibration, sizeof calibration);
+      r->r[1] = calibrated ? 1 : 0;
+      unlock();
+      return NULL;
+
+    /* A device colour and a physical colour, both ways round.  R0 is the
+     * mode, R3 the colour. */
+    case CT_CONVERT_DEVICE_COLOUR:
+      if ((e = ct_mode_by_number((int64_t)(int32_t)(uint32_t)r->r[0], &m)) != NULL)
+        return e;
+      r->r[3] = ct_from_device(&m, (uint32_t)r->r[3]);
+      return NULL;
+
+    case CT_RGB_TO_HSV: {
+      uint32_t h, s, v;
+
+      rgb_to_hsv((uint32_t)r->r[0], &h, &s, &v);
+      r->r[0] = h;
+      r->r[1] = s;
+      r->r[2] = v;
+      return NULL;
+    }
+
+    case CT_HSV_TO_RGB:
+      r->r[0] = hsv_to_rgb((uint32_t)r->r[0], (uint32_t)r->r[1], (uint32_t)r->r[2]);
+      return NULL;
+
+    case CT_RGB_TO_CMYK: {
+      uint32_t c, mm, y, k;
+
+      rgb_to_cmyk((uint32_t)r->r[0], &c, &mm, &y, &k);
+      r->r[0] = c;
+      r->r[1] = mm;
+      r->r[2] = y;
+      r->r[3] = k;
+      return NULL;
+    }
+
+    case CT_CMYK_TO_RGB:
+      r->r[0] = cmyk_to_rgb((uint32_t)r->r[0], (uint32_t)r->r[1], (uint32_t)r->r[2],
+                            (uint32_t)r->r[3]);
+      return NULL;
+
+    case CT_READ_PALETTE:
+      return read_palette(r);
+
+    case CT_WRITE_PALETTE:
+      /* Writing a palette is still to do; at 16 bits a pixel and above
+       * there is none to write (s.Palettes, writepalette_baddepth). */
+      if ((e = ct_current_mode(&m)) != NULL)
+        return e;
+      if (m.depth > 8)
+        return &bad_depth;
+      return &not_here;
+
+    /* MiscOp 2 asks what kind of calibration table there is; 0 means
+     * none, which is the truth (s.MainSWIs:1252). */
+    case CT_MISC_OP:
+      if (r->r[0] == 2) {
+        r->r[0] = 0;
+        return NULL;
+      }
+      return &not_here;
+
+    /* Still to do, and said so rather than answered wrongly: the CIE
+     * model and its two conversions, device palettes, and writing a
+     * calibration or a set of loadings to a file. */
+    case CT_CONVERT_DEVICE_PALETTE:
+    case CT_RGB_TO_CIE:
+    case CT_CIE_TO_RGB:
+    case CT_WRITE_CALIBRATION:
+    case CT_WRITE_LOADINGS:
+      return &not_here;
+
+    default:
+      return &bad_swi;
+  }
+}
+
+/* --- the module ----------------------------------------------------------- */
+
+_kernel_oserror *ct_init(const char *tail, int podule_base, void *pw)
+{
+  (void)tail;
+  (void)podule_base;
+  (void)pw;
+  return NULL;
+}
+
+_kernel_oserror *ct_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  ct_tables_free();
+  return NULL;
+}
+
+/* *ColourInfo: what the screen looks like to ColourTrans, for someone at
+ * the prompt who is wondering why a colour came out wrong. */
+_kernel_oserror *ct_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  ct_mode_t        m;
+  char             line[140];
+  _kernel_oserror *e;
+
+  (void)args;
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  if ((e = ct_current_mode(&m)) != NULL)
+    return e;
+  snprintf(line, sizeof line,
+           "Colours: %u bits for each pixel, %s, %s palette, largest colour "
+           "number &%lX",
+           m.depth, m.red_first ? "red in the low byte" : "blue in the low byte",
+           m.full_palette ? "a full" : "a looked-up", (unsigned long)m.colours);
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+  snprintf(line, sizeof line,
+           "White (&FFFFFF00) is colour number &%lX, and red (&0000FF00) is &%lX",
+           (unsigned long)ct_to_device(&m, 0xFFFFFF00u),
+           (unsigned long)ct_to_device(&m, 0x0000FF00u));
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+  return NULL;
+}

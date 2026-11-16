@@ -1,0 +1,146 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Bluetooth, the Pi 3B+'s BCM43455 Bluetooth and a host stack
+# (Doc.Interface.Bluetooth): a module, built as any module is (cmhg, the
+# C library, GNU ld with Tools.mk.module/ld, then modlink), with its
+# Messages, the chip's patch and its licence in ResourceFS.  The key map
+# is the USB driver's (HWSupport.USB c.keymap), built again here.
+#
+#   gmake          build work/Bluetooth
+#   gmake test     the host's own tests of the parts that need no chip
+#   gmake clean
+
+include ../../../Tools/mk/aarch64.mk
+
+TOOLS    := ../../../Tools
+BIN      := $(TOOLS)/work/bin
+CLIB     := ../../Lib/CLib
+USB      := ../USB
+WORK     := work
+OBJ      := $(WORK)/o
+SOURCES  := module os uart h4 hci bcm conn inquiry pair store l2cap sdp hid keyboard mouse selftest diag crypto le smp gatt hog sbc avdtp a2dp avrcp
+OBJECTS  := $(OBJ)/BluetoothHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
+            $(OBJ)/keymap.o $(OBJ)/resources.s.o
+
+SOUND    := ../Sound/Common
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(CLIB)/$(WORK)/inc -I$(WORK)/usbinc -I$(WORK)/soundinc
+
+LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+
+.PHONY: all headers libraries tools clean test FORCE
+.SECONDARY:
+
+all: $(WORK)/Bluetooth
+
+headers:
+	$(call link_headers,$(WORK)/inc)
+	$(call link_headers,$(WORK)/usbinc,$(USB))
+	$(call link_headers,$(WORK)/soundinc,$(SOUND))
+
+libraries: $(LIBRARIES)
+
+$(LIBRARIES): FORCE
+	@$(MAKE) -s -C $(patsubst %/$(WORK)/,%,$(dir $@))
+
+tools:
+	@$(MAKE) -s -C $(TOOLS)
+
+FORCE:
+
+$(OBJ)/BluetoothHdr.s $(OBJ)/BluetoothHdr.h &: cmhg/BluetoothHdr VersionNum | tools libraries
+	@mkdir -p $(OBJ)
+	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/BluetoothHdr.s -d $(OBJ)/BluetoothHdr.h cmhg/BluetoothHdr
+
+$(OBJ)/BluetoothHdr.o: $(OBJ)/BluetoothHdr.s
+	$(AS) -o $@ $<
+
+$(OBJ)/%.o: c/% $(OBJ)/BluetoothHdr.h | libraries headers
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+$(OBJ)/keymap.o: $(USB)/c/keymap $(OBJ)/BluetoothHdr.h | libraries headers
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# The Messages in ResourceFS are the Messages with the CmdHelp after
+# them (BuildSys Makefiles.CModule, resources_cmdhelp), as VNCServer's.
+$(WORK)/Messages: Resources/UK/Messages Resources/UK/CmdHelp
+	@mkdir -p $(WORK)
+	cat Resources/UK/Messages Resources/UK/CmdHelp > $@
+
+# !Bluetooth, the desktop's front end (Desktop.front): a program, linked
+# at &8000 and entered at the C library's _start, stripped and typed &E1F
+# by its name (Tools.resgen), with its Templates and sprites made by
+# Desktop.mkres, all in ResourceFS as Apps.!Bluetooth, which is where the
+# Apps icon shows it.
+$(OBJ)/front.o: Desktop/front.c $(OBJ)/BluetoothHdr.h | libraries headers
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(WORK)/FrontTask: $(OBJ)/front.o $(PROGRAM_LD) $(LIBRARIES)
+	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/front.o \
+	      $(LIBRARIES) $(LIBGCC)
+
+$(WORK)/Front,e1f: $(WORK)/FrontTask
+	$(CROSS)strip -o $@ $<
+
+$(OBJ)/setup.o: Desktop/setup.c $(OBJ)/BluetoothHdr.h | libraries headers
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(WORK)/SetupTask: $(OBJ)/setup.o $(PROGRAM_LD) $(LIBRARIES)
+	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/setup.o \
+	      $(LIBRARIES) $(LIBGCC)
+
+$(WORK)/Setup,e1f: $(WORK)/SetupTask
+	$(CROSS)strip -o $@ $<
+
+$(WORK)/Templates $(WORK)/Sprites,ff9 &: Desktop/mkres
+	@mkdir -p $(WORK)
+	@python3 Desktop/mkres $(WORK)/Templates $(WORK)/Sprites,ff9 > /dev/null
+
+RES_NAME  := Bluetooth
+RES_FILES :=
+RES_EXTRA := $(WORK)/Messages Resources.Bluetooth.Messages \
+             firmware/BCM4345C0.hcd Resources.Bluetooth.BCM4345C0 \
+             firmware/LICENCE.cypress Resources.Bluetooth.Licence \
+             $(WORK)/Front,e1f Apps.!Bluetooth.!RunImage \
+             Desktop/!Run,feb Apps.!Bluetooth.!Run \
+             Desktop/!Boot,feb Apps.!Bluetooth.!Boot \
+             $(WORK)/Sprites,ff9 Apps.!Bluetooth.!Sprites \
+             $(WORK)/Templates Apps.!Bluetooth.Templates \
+             Desktop/Messages Apps.!Bluetooth.Messages \
+             $(WORK)/Setup,e1f Resources.Bluetooth.!BTSetup.!RunImage \
+             Desktop/!BTRun,feb Resources.Bluetooth.!BTSetup.!Run \
+             Desktop/!BTBoot,feb Resources.Bluetooth.!BTSetup.!Boot \
+             $(WORK)/Sprites,ff9 Resources.Bluetooth.!BTSetup.!Sprites \
+             $(WORK)/Templates Resources.Bluetooth.!BTSetup.Templates \
+             Desktop/SetupMessages Resources.Bluetooth.!BTSetup.Messages
+include $(TOOLS)/mk/resources.mk
+
+all: $(RES_SOURCES)
+
+$(WORK)/Bluetooth.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
+	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJECTS) $(LIBRARIES) \
+	      $(LIBGCC)
+
+$(WORK)/Bluetooth: $(WORK)/Bluetooth.elf | tools
+	$(BIN)/modlink -o $@ $<
+
+# The host's tests (test/): H4 framing, L2CAP signalling and HID reports
+# through the real sources, with the OS's calls replaced.
+test:
+	@$(MAKE) -s -C test
+
+-include $(wildcard $(OBJ)/*.d)
+
+clean:
+	rm -rf $(WORK)

@@ -1,0 +1,43 @@
+- [64-bit only](riscos-64-is-64-bit-only.md) — 26/09/2026: C rewrite, AArch64 only, SMP + threads at the core with RISC OS single-thread compat layer, vanilla GNU + own tools in-tree, Pi 3 first, 26/32-bit apps via one translator everywhere (no native AArch32)
+- [Library layering](library-layering.md) — 27/09/2026: one CLib (RISC OS interface part uses no standard C, checked; standard C on it); Lib/AArch64 = kernel/HAL machine layer; one concern per file
+- [Boot shows everything](boot-shows-everything.md) — every boot step logged over serial, nothing started or skipped silently
+- [Run every test after shared changes](run-every-test-after-shared-changes.md) — clean-rebuild and run all suites after touching Tools/mk, linker scripts or libraries
+- Older RiscOS-64 memories (FileCore decisions, verify against original source, OS-BUILD rules) live in ~/.claude/projects/-Users-Andy-Projects-riscos-64-RiscOS-64/memory/
+- [HAL and kernel are ours](hal-and-kernel-are-ours.md) — HAL interface and kernel internals need not follow 32-bit RISC OS; compatibility is at SWIs/modules
+- [Storage: Linux-style VFS](storage-linux-style-vfs.md) — kernel has only the VFS core (OS_VFS); FileSwitch module via file vectors; drivers are modules; no FileCore
+- [Drivers are SMP-safe modules](drivers-are-smp-safe-modules.md) — 27/09/2026: format/block drivers, FileSwitch and RAMFS are SMP-safe modules, never kernel
+- [Modules carry own resources](modules-carry-own-resources.md) — 27/09/2026: each module registers its own ResourceFS files; no central Messages module
+- [SDK is stock GNU plus the tree](sdk-is-stock-gnu-plus-tree.md) — 27/09/2026: aarch64 GCC + specs file, CLib, headers, swigen OSLib-style headers, our tools; no SharedCLibrary module for native code
+- [Tasks model](tasks-model.md) — 27/09/2026: programs are tasks; chain keeps id (exec); { & }/*Spawn; *Tasks/*Kill; full program interface in Doc/Interface/Programs, POSIX must be kernel services
+- [Signals are Linux-shaped](signals-are-linux-shaped.md) — 27/09/2026: OS_Signal copies Linux's AArch64 layouts so musl needs no translation; Escape and *Kill keep RISC OS behaviour by default
+- [Debugger is a module](debugger-is-a-module.md) — 27/09/2026: own SMP-safe module (RISC OS commands + GDB stub) on kernel OS_Debug &89; after step 3; *Continue is the Debugger's
+- [Deadlines in hardware](deadlines-in-hardware.md) — 27/09/2026: step 3; deadlines in monotonic ns, soonest in CPU 0's virtual timer (HAL timer 4, the kernel's); timer work in a thread
+- [Modules have no threads](modules-have-no-threads.md) — 27/09/2026: OS_Thread/OS_Futex are programs-only; a module uses OS_CallEvery (kernel timer thread) and an atomic spin lock
+- [Terminal is a module](terminal-is-a-module.md) — 27/09/2026: console as a driver module on OS_Terminal; kernel keeps the port (klog needs it) and a built-in fallback; VINTR is OS_Byte 220
+- [POSIX files on one VFS](posix-files-on-one-vfs.md) — 27/09/2026: OS_Descriptor/OS_Path beside FileSwitch on one VFS; /FSNAME/DiscName; mode and RISC OS access derived, not duplicated
+- [Self-tests run twice](self-tests-run-twice.md) — every kernel self-test runs at boot and again from the * prompt; make each check idempotent
+- [Desktop is pre-emptive by default](desktop-preemptive-by-default.md) — 01/10/2026: native tasks pre-emptive, cooperative only for translated 32-bit; Wimp and the render modules are ours in C; worklist in Doc/Interface/Desktop
+- [The desktop is running](desktop-is-running.md) — 01/10/2026: Wimp, ColourTrans, universal Filer and the two-models demo all work in QEMU; no translator, so nothing 32-bit runs
+- [Check the screen, not the code](check-the-screen-not-the-code.md) — for graphics, screendump QEMU and read the pixels; how to drive the monitor and mouse from a script
+- [Font Manager reads RISC OS's fonts](font-manager-reads-riscos-fonts.md) — 02/10/2026: real outline fonts render; the encoding, composite and caching traps
+- [Regenerate boot.expected from the main boot](regenerate-boot-expected-from-the-main-boot.md) — every later test overwrites work/boot.untimed; and never regenerate by copying a log, it destroys the ~1000 wildcard lines
+- [The desktop and the prompt share one console](the-desktop-and-the-prompt-share-one-console.md) — 02/10/2026: boots into the desktop; console state the Wimp touches must be per thread, and the CLI tests use a ROM without the boot sequence
+- [Port the mechanism, not the name](port-the-mechanism-not-the-name.md) — the contract is the published interface (commands, SWIs, services, messages, formats, module titles); the insides are ours to arrange
+- [How far the desktop is from the original](how-far-the-desktop-is-from-the-original.md) — measured 02/10/2026: 15-25% as a shell, nothing as somewhere RISC OS software runs; templates first
+- [Boot is RISC OS shaped](boot-sequence-is-riscos-shaped.md) — 02/10/2026: HAL CMOS, *Configure/*Status/*Opt, !Boot on the card through a new Obey module, Desktop as the configured language
+- [Kernel stacks are 32 KB](kernel-stacks-are-32k.md) — nested * commands need them; the guard is 32 KB and the vectors test bit 15; module commands run on the caller's stack
+- [Test against the original's files](test-against-the-originals-files.md) — our reader agreeing with our writer proves nothing; real Templates/Messages from the 32-bit tree found eight bugs
+- [Measure, don't describe](measure-dont-describe.md) — crop both images and count pixels when Andy says something looks wrong; prose finds nothing
+- [Don't kill QEMU while the suite runs](dont-kill-qemu-while-the-suite-runs.md) — a pkill for a screenshot kills gmake test; exit 144 means killed, not failed
+- [The task manager is ported](taskmanager-is-ported.md) — 02/10/2026: real port of the Switcher on its own Templates and Messages; the display window has no icons, rows are plotted
+- [RISC OS reference screenshots](riscos-reference-screenshots.md) — four URLs Andy gave of a real desktop; they settle what the source cannot
+- [Reimplement from the original, no guesswork](reimplement-from-the-original-no-guesswork.md) — 03/10/2026 standing instruction: read the 32-bit source first, never invent constants, test once; we are behind
+- [Wimp metrics come from the tool sprites](wimp-metrics-come-from-the-tool-sprites.md) — 03/10/2026: damage region, furniture sizes and ptr_default, each measured from the named 32-bit file; icon bar is 132
+- [Icons and menus are sprite driven](icons-and-menus-are-sprite-driven.md) — 03/10/2026: border validation R0-R7, menu rows are 3 icons, tick/arrow sprites &80/&89, menu width measured, shallow sprites use the Wimp palette
+- [Font_ReadInfo is the ink box](font-readinfo-is-the-ink-box.md) — 03/10/2026: return the box the glyphs occupy, not the Outlines design bbox; it is what every vertically centred thing in the desktop is placed by
+- [Tool sprites restore the clip](tool-sprites-restore-the-clip.md) — anything borrowing the Wimp's tool sprites outside a window must set the restore clip and a clip limit, or it draws over everything
+- [The desktop takes the keyboard](the-prompt-still-wins-the-keyboard.md) — 04/10/2026: the Wimp claims the console's foreground while anything has the caret and the kernel's * prompt yields; F12 is deliberately not there
+- [The console lock is the inner one](the-console-lock-is-the-inner-one.md) — never hold it while entering the display driver; how to read a stopped machine's PC and LR back to a line of C
+- [Modes change through the VideoCore driver](modes-change-through-the-videocore-driver.md) — 05/10/2026: BCMVideo replaces FirmwareFB; *WimpMode and the Display Manager change the mode through GraphicsV; never narrow a GraphicsV register; C64K looks wrong in QEMU only
+- [Drive the UI before handing it over](drive-the-ui-before-handing-it-over.md) — click it in QEMU and measure the screen changed before saying it works; how to aim QEMU's relative mouse and read the pointer back with *USBInfo
+- [A wrong SWI reason is silent](a-wrong-swi-reason-is-silent.md) — OS_Thread 4 is Self, not Sleep: the call succeeds and does nothing; QEMU at ~400% CPU means a spin that meant to sleep

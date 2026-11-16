@@ -22,6 +22,8 @@
 
 #include "kmessages.h"
 #include "area.h"
+#include "cli.h"
+#include "area32.h"
 #include "clock.h"
 #include "cpu.h"
 #include "environment.h"
@@ -36,6 +38,8 @@
 #include "mmu.h"
 #include "pages.h"
 #include "process.h"
+#include "module.h"
+#include "services.h"
 #include "riscoslock.h"
 #include "sched.h"
 #include "debug.h"
@@ -43,6 +47,7 @@
 #include "ospath.h"
 #include "epoll.h"
 #include "pipe.h"
+#include "filelocks.h"
 #include "signal.h"
 #include "terminal.h"
 #include "tasktimers.h"
@@ -171,6 +176,13 @@ unsigned process_count(void)
 
 static void reap_detached(void);
 
+process_t *process_io(void)
+{
+  thread_t *t = thread_self();
+
+  return t != NULL && t->io_for != NULL ? t->io_for : process_self();
+}
+
 process_t *process_create(const char *name, const char *command, uint64_t size, unsigned id,
                           const os_error_t **e)
 {
@@ -203,7 +215,11 @@ process_t *process_create(const char *name, const char *command, uint64_t size, 
   }
   spinlock_release(&ids, state);
   snprintf(p->name, sizeof p->name, "%s", name);
-  p->limit = APP_BASE + (size != 0 ? size : APP_DEFAULT_SIZE);
+  /* Application space ends where the 32-bit module area starts, which is
+   * in every address space (h.area32). */
+  if (size == 0 || size > APP_DEFAULT_SIZE)
+    size = APP_DEFAULT_SIZE;
+  p->limit = APP_BASE + size;
   p->environment = env;
   p->lock = (spinlock_t)SPINLOCK_INIT;
   signal_task_init(p);
@@ -259,7 +275,7 @@ bool process_page_in(process_t *p, uint64_t far)
   uint64_t page = far & ~(uint64_t)(PAGE_SIZE - 1), pa;
   int      r;
 
-  if (p == NULL || page < APP_BASE || page >= p->limit)
+  if (p == NULL || !APP_SPACE(p, page))
     return false;
   pa = pages_alloc(1);
   if (pa == 0)
@@ -285,22 +301,37 @@ bool process_cow(process_t *p, uint64_t far)
    * is its protection, a program's code among them, faults as it should.
    *
    * If nothing else holds it any more, no copy is needed: it is simply
-   * this task's again. */
+   * this task's again.
+   *
+   * Another thread of the task may be doing the same for the same page,
+   * or have just done it: what is there is looked at again, and changed,
+   * in one step under the map lock (mmu_space_cow_replace), and if it
+   * has changed the access is simply tried again.  Writable now, or gone
+   * (released meanwhile), it is tried again too, and faults afresh if it
+   * must. */
   if ((pa = mmu_space_page(&p->space, page, &writable)) == 0 || writable)
-    return false;
-  if (!mmu_space_is_cow(&p->space, page))
-    return false;
-  if (pages_holders(pa) <= 1)
-    return mmu_space_uncow(&p->space, page) == 0;
+    return true;
+  if (!mmu_space_is_cow(&p->space, page)) {
+    /* Not to be copied: read-only by its protection, unless another
+     * thread put its copy there between the two looks. */
+    uint64_t now = mmu_space_page(&p->space, page, &writable);
+    return now != pa || writable;
+  }
+  if (pages_holders(pa) <= 1) {
+    (void)mmu_space_uncow(&p->space, page, pa);
+    return true;
+  }
   if ((fresh = pages_alloc(1)) == 0)
     return false;
+  /* Read-only in every space that holds it, so it cannot change while it
+   * is copied; if this task's hold on it went meanwhile, the replace
+   * below finds it gone and the copy is not used. */
   memcpy(phys_to_virt(fresh), phys_to_virt(pa), PAGE_SIZE);
-  mmu_space_unmap(&p->space, page, PAGE_SIZE);
-  pages_free(pa, 1);                    /* one fewer holder of the old one */
-  if (mmu_space_map(&p->space, page, fresh, MMU_USER_DATA) != 0) {
+  if (mmu_space_cow_replace(&p->space, page, pa, fresh) != 0) {
     pages_free(fresh, 1);
-    return false;
+    return true;
   }
+  pages_free(pa, 1);                    /* one fewer holder of the old one */
   return true;
 }
 
@@ -311,9 +342,13 @@ bool process_touch(process_t *p, uint64_t far, bool write, bool execute)
    * task's, and the fault is a fault. */
   if (far >= VM_BASE)
     return vm_fault(p, far, write, execute);
-  if (execute || p == NULL)
+  if (execute)
     return false;
-  if (far < APP_BASE || far >= p->limit)
+  if (area32_touch(far))
+    return true;
+  if (p == NULL)
+    return false;
+  if (!APP_SPACE(p, far))
     return false;
   /* Something is there already: either another thread of this task has
    * just mapped it, and the access need only be tried again, or it is a
@@ -331,6 +366,7 @@ bool process_touch(process_t *p, uint64_t far, bool write, bool execute)
 void process_end(process_t *p, int64_t code, const os_error_t *e)
 {
   uint64_t state = spinlock_acquire(&p->lock);
+  bool     first = !p->ended;
 
   if (!p->ended) {
     p->exit_code = code;
@@ -345,13 +381,71 @@ void process_end(process_t *p, int64_t code, const os_error_t *e)
     p->kill = PROCESS_KILL_END;         /* every other thread of it ends too */
   spinlock_release(&p->lock, state);
   process_interrupt(p, NULL);
+  /* Service_ProcessEnded, R2 the task's id (Lib.CLib h.services;
+   * Doc.Interface.Programs, "When a task ends"): whoever keeps something
+   * for a task hears it has gone, here on the ending thread where they
+   * may wait, before its files are closed.  The Window Manager closes any
+   * Wimp task the program left behind, as 32-bit RISC OS's Wimp does from
+   * the exit handler it puts into the task (s.Wimp02).  Not for a task
+   * that has handed its id to a successor (OS_Process chaining): the id
+   * is still there. */
+  /* A command line's redirection, if it ended inside one (*Kill of a
+   * task waiting in "<command> { > <file> }"): closed, as the command
+   * line would have closed it on its way out (c.cli, redirection_end;
+   * s.Oscli RemoveOscliCharJobs), and before the service, so that
+   * whoever hears of the end (RemoteDebug, for a CMD's output) finds the
+   * file closed. */
+  if (first && p == process_self() && (p->redirect_in != 0 || p->redirect_out != 0))
+    cli_redirection_end();
+  /* And its exec and spool files, for the same reason: a handle nobody
+   * will use again (c.output).  32-bit RISC OS has no task to end, and
+   * its exec file outlives a program for the supervisor to read on from
+   * (s.Wimp07:1100-1130 reads the rest of one after a task's exit); here
+   * the prompt's exec file is the prompt's own, not this task's. */
+  if (first && p == process_self() && (p->exec_file != 0 || p->spool_file != 0))
+    output_exec_spool_end();
+  if (first && p->successor == NULL) {
+    uint64_t r[10] = { 0 };
+    r[1] = Service_ProcessEnded;
+    r[2] = p->id;
+    /* R3: the error it ended with, or 0: Wimp_StartTask gives its
+     * caller the error of a command that failed before its task polled,
+     * as 32-bit RISC OS's, which runs the command with OS_CLI, does
+     * (Desktop.Wimp s.Wimp07, SWIWimp_StartTask). */
+    r[3] = p->failed ? (uint64_t)(uintptr_t)&p->error : 0;
+    module_service(r);
+  }
+  /* Its open files go now, on this thread, and not when it is reaped.  A
+   * task that has ended but not been waited for still holds them
+   * otherwise, so the other end of a pipe it was writing to never
+   * reaches its end, and a parent waiting to read the last of a child's
+   * output waits for ever while waiting to reap it: each holds what the
+   * other needs.  POSIX closes a task's files when it ends, and so does
+   * this.  Here, and not as the last thread is reaped, because that
+   * happens inside the scheduler (process_thread_gone). */
+  descriptors_free(p);
   (void)riscos_lock_drop();
   thread_exit();
 }
 
+/* A program started as its caller would be takes the calling task's
+ * place (FileSwitch s.FSControl:304-440, a new application taking over
+ * application space), unless an Obey file on the calling thread has more
+ * lines to run after this one (h.thread, carry_on).  Then, as on 32-bit
+ * RISC OS, where that Obey's exit handler is the application's and the
+ * file goes on when the application ends (Programmer.Obey s.Obey,
+ * MyExitHandler, and its Service_NewApplication handler, which lets go of
+ * only the files that are on their last line), it is waited for instead
+ * (launch). */
 process_t *process_chains(process_how_t how)
 {
-  return how == PROCESS_AS_CALLER ? process_self() : NULL;
+  thread_t *t = thread_self();
+
+  if (how != PROCESS_AS_CALLER)
+    return NULL;
+  if (t != NULL && t->carry_on != 0)
+    return NULL;
+  return process_self();
 }
 
 void process_thread_gone(process_t *p)
@@ -372,6 +466,18 @@ void process_thread_gone(process_t *p)
     sched_wake(w);
   spinlock_release(&p->lock, state);
   if (ended) {
+    /* Its open files are not closed here.  This runs inside the
+     * scheduler, on whichever thread switched in, with interrupts
+     * masked (c.sched, sched_finish calls thread_reap): closing a file
+     * means filing system work, waking a pipe's waiters means taking the
+     * run queue's lock, and neither can be done from there.  They are
+     * closed in process_end instead, on the thread that is ending, where
+     * waiting is allowed, and process_free is the backstop.
+     *
+     * The first version of this did free them here, and the machine
+     * hung now and then in the middle of the self-tests with nothing
+     * printed: a thread that had just died was closing a file from
+     * inside the scheduler. */
     /* Whoever waits for a child of its parent's looks again, and the
      * parent is told (h.signal). */
     process_wake_child_waiters();
@@ -434,9 +540,12 @@ const os_error_t *process_wait(process_t *p, int64_t *code, unsigned how, bool *
         break;
       }
       thread_self()->state = THREAD_BLOCKED;
+      thread_self()->waits_for = "a task to end";
+      thread_self()->waits_on = p->id;
       p->waiter = thread_self();
       spinlock_release(&p->lock, state);
       sched_block();
+      thread_self()->waits_for = NULL;
       __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
     }
     p->waiter = NULL;
@@ -472,6 +581,15 @@ const os_error_t *process_wait(process_t *p, int64_t *code, unsigned how, bool *
 const os_error_t *process_start_line(const char *line, process_how_t how, const char *env,
                                      unsigned *id, int64_t *code, bool *ran, bool *claimed)
 {
+  return process_start_line_on(line, how, env, THREAD_ANY_CPU, NULL, id, code, ran,
+                               claimed);
+}
+
+const os_error_t *process_start_line_on(const char *line, process_how_t how,
+                                        const char *env, int affinity, process_t **out,
+                                        unsigned *id, int64_t *code, bool *ran,
+                                        bool *claimed)
+{
   thread_t         *t = thread_self();
   uint64_t          r[10] = { 0 };
   const os_error_t *e;
@@ -483,27 +601,33 @@ const os_error_t *process_start_line(const char *line, process_how_t how, const 
   t->launch.done = false;
   t->launch.id = 0;
   t->launch.code = 0;
+  t->launch.affinity = affinity;
+  t->launch.process = NULL;
+  t->launch.starting = false;             /* OS_Process 0 sets it (c.osprocess) */
   r[0] = 4;                               /* Run: R1 alone, as on 32-bit RISC OS */
   r[1] = (uint64_t)(uintptr_t)line;
   e = filing_call(FSCV, r, claimed);
   *id = t->launch.id;
   *code = t->launch.code;
   *ran = t->launch.done;
+  if (out != NULL)
+    *out = t->launch.process;
   t->launch = saved;
   return e;
 }
 
 const os_error_t *process_env_copy(swi_t *s, uint64_t addr, char **out, size_t *size)
 {
-  size_t n = 0;
-  char  *copy;
+  size_t            n = 0;
+  char             *copy;
+  memcheck_window_t w = MEMCHECK_WINDOW_NONE;
 
   *out = NULL;
   *size = 0;
   /* Up to the empty string that ends it, a byte at a time as the caller
    * may read it. */
   for (;;) {
-    if (n >= PROCESS_ENV_MAX || !memcheck(s, addr + n, 1, false))
+    if (n >= PROCESS_ENV_MAX || !memcheck_byte(s, &w, addr + n))
       return kernel_error(0x453, "ProcBadEnv:Bad environment block");
     if (((const char *)(uintptr_t)addr)[n] == 0 &&
         (n == 0 || ((const char *)(uintptr_t)addr)[n - 1] == 0))
@@ -516,6 +640,74 @@ const os_error_t *process_env_copy(swi_t *s, uint64_t addr, char **out, size_t *
   memcpy(copy, (const char *)(uintptr_t)addr, n);
   *out = copy;
   *size = n;
+  return NULL;
+}
+
+/* The top of what a task may address: its own space, below the kernel's
+ * (c.osdebug uses the same bound). */
+#define USER_TOP (1ull << 47)
+
+/* Bytes from one task's memory to another's, a page at a time through
+ * the kernel's own mapping of them, since neither task's space is this
+ * CPU's.  The same walk the debugger does to read a task it has stopped
+ * (c.osdebug, copy_task_memory), for the same reason.
+ *
+ * Either side may be NULL, and then its address is the kernel's own:
+ * that is how a module reaches into a task it is not running in the
+ * middle of.  The Window Manager needs it for a menu, whose block stays
+ * in the task that made it and is read again when the pointer reaches a
+ * submenu, by which time another task is running (Desktop.Wimp c.menu).
+ * 32-bit RISC OS does the same thing by paging that task's slot back in
+ * (s.Wimp05, go_openmenu); we have a space each, so the kernel fetches
+ * the bytes instead.  A privileged caller could read its own memory
+ * without asking, so only the task's side is checked.
+ *
+ * A page that is not there is an error and not a silent nothing:
+ * application space is paged in as it is touched, so a page the task has
+ * never used holds nothing to copy, and a caller that asked for it has
+ * the address wrong. */
+const os_error_t *process_copy_memory(process_t *from, uint64_t at,
+                                      process_t *to, uint64_t into, uint64_t bytes)
+{
+  while (bytes != 0) {
+    uint64_t from_page = at & ~(uint64_t)(PAGE_SIZE - 1);
+    uint64_t to_page = into & ~(uint64_t)(PAGE_SIZE - 1);
+    uint64_t from_off = at - from_page, to_off = into - to_page;
+    uint64_t n = PAGE_SIZE - (from_off > to_off ? from_off : to_off);
+    bool     writable = false;
+    const char *source;
+    char       *target;
+
+    if (n > bytes)
+      n = bytes;
+    if ((from != NULL && at >= USER_TOP) || (to != NULL && into >= USER_TOP))
+      return kernel_error(0x4E1, "VMBadRange:&%0 is not in this task's private range",
+                          "address");
+    if (from == NULL)
+      source = (const char *)(uintptr_t)at;
+    else {
+      uint64_t pa = mmu_space_page(process_space(from), from_page, &writable);
+
+      if (pa == 0)
+        return kernel_error(0x4E1, "VMBadRange:&%0 is not in this task's private range",
+                            "address");
+      source = (const char *)phys_to_virt(pa) + from_off;
+    }
+    if (to == NULL)
+      target = (char *)(uintptr_t)into;
+    else {
+      uint64_t pa = mmu_space_page(process_space(to), to_page, &writable);
+
+      if (pa == 0)
+        return kernel_error(0x4E1, "VMBadRange:&%0 is not in this task's private range",
+                            "address");
+      target = (char *)phys_to_virt(pa) + to_off;
+    }
+    memcpy(target, source, (size_t)n);
+    at += n;
+    into += n;
+    bytes -= n;
+  }
   return NULL;
 }
 
@@ -572,12 +764,23 @@ static void reap_detached(void)
     uint64_t   state = spinlock_acquire(&ids);
     process_t *p = all;
 
-    while (p != NULL && !(p->detached && is_ended(p) && p->waiter == NULL))
+    while (p != NULL && !(p->detached && is_ended(p) && p->waiter == NULL && !p->reaping))
       p = p->next_all;
+    /* Claimed under the lock: process_free lets go of the lock while it
+     * waits for the task's pins, and another CPU's reaper found the same
+     * task in that gap and freed it too (the page tables of the second
+     * free were already gone: a Pi 3B+ stopped in free_tree while the
+     * desktop started). */
+    if (p != NULL)
+      p->reaping = true;
     spinlock_release(&ids, state);
     if (p == NULL)
       return;
-    klog("processes: %u, %s: ended, with nobody to wait for it", p->id, p->name);
+    if (p->failed)
+      klog("processes: %u, %s: ended with error &%X (%s), with nobody to wait for it", p->id,
+           p->name, (unsigned)p->error.errnum, p->error.errmess);
+    else
+      klog("processes: %u, %s: ended, with nobody to wait for it", p->id, p->name);
     process_free(p);
   }
 }
@@ -589,24 +792,48 @@ static const os_error_t *no_task(unsigned id)
   return kernel_error(0x455, "NoTask:There is no task %0", number);
 }
 
-const os_error_t *process_launch(process_t *p, uint64_t pc, uint64_t x0, uint64_t x12,
-                                 process_how_t how, int64_t *code, unsigned *id)
+/* The one launch: at pc at EL0 (a program), or, when entry is given, at
+ * entry in the kernel (a task that runs a command line, process_launch_at).
+ * Everything about how the task sits among the others is the same. */
+static const os_error_t *launch(process_t *p, uint64_t pc, uint64_t x0, uint64_t x12,
+                                void (*entry)(void *), void *arg, process_how_t how,
+                                int64_t *code, unsigned *id)
 {
   process_t        *caller = process_chains(how);
   bool              chain = caller != NULL;
   const os_error_t *e;
 
   *code = 0;
-  if (how == PROCESS_AS_CALLER && caller == NULL)
+  if (how == PROCESS_AS_CALLER && caller == NULL) {
+    if (process_self() != NULL)           /* an Obey file goes on after it */
+      klog("processes: %u, %s: waited for by %u, whose Obey file has more to run", p->id,
+           p->name, process_self()->id);
     how = PROCESS_WAIT;
+  }
   p->parent = process_self() != NULL ? process_self()->id : 0;
   /* Its signals: a chain keeps the task's, as POSIX's exec does; one
    * started by a program keeps what that program ignores. */
   signal_inherit(p, process_self(), chain);
+  /* Its resource limits and current directory: its caller's, as POSIX's
+   * fork and exec keep them. */
+  process_limits_inherit(p, process_self());
+  if (process_self() != NULL && p->cwd == NULL)
+    (void)path_fork(p, process_self());
   /* Its descriptors: a chain keeps what is open, apart from
-   * close-on-exec; any other task starts with the terminal alone. */
+   * close-on-exec (POSIX's exec), and so does a task started by another
+   * task (posix_spawn's child): its standard input and output are its
+   * starter's, a task window's terminal included.  Until 14/11/2026
+   * (ttw2) it started with the console alone, so *BASIC typed in a task
+   * window, which the Translator runs as a task of its own ("Translate
+   * -enter", Programmer.Translator c.module), printed its banner on the
+   * screen and was stopped by SIGTTIN reading the console; on 5.30 it
+   * runs in the window's own task and its output is the window's
+   * (Desktop.TaskWindow s.Taskman, FindOwner).  A task the kernel
+   * starts (the boot, the * prompt, the listener) has the console. */
   if (chain && caller != NULL)
     descriptors_exec(p, caller);
+  else if (process_self() != NULL)
+    descriptors_exec(p, process_self());
   else
     (void)descriptors_start(p);
   if (process_self() != NULL) {
@@ -629,6 +856,8 @@ const os_error_t *process_launch(process_t *p, uint64_t pc, uint64_t x0, uint64_
         p->pgid = p->id;
       } else if ((at->flags & PROCESS_ATTR_GROUP) != 0)
         p->pgid = at->pgroup != 0 ? at->pgroup : p->id;
+      if ((at->flags & PROCESS_ATTR_DETACHED) != 0)
+        p->detached = true;
       if ((at->flags & PROCESS_ATTR_MASK) != 0)
         p->start_mask = at->mask & ~SIGNAL_UNBLOCKABLE;
       if ((at->flags & PROCESS_ATTR_DEFAULTS) != 0)
@@ -648,13 +877,52 @@ const os_error_t *process_launch(process_t *p, uint64_t pc, uint64_t x0, uint64_
     tasktimers_inherit(p, caller);        /* its interval timers go on (POSIX exec) */
   } else if (how == PROCESS_BACKGROUND)
     p->background = true;
-  if ((e = process_start(p, pc, x0, x12, THREAD_ANY_CPU)) != NULL) {
+  /* On the CPU the kernel's caller asked for, if one did: a program
+   * cannot ask, and a thread with no preference runs anywhere
+   * (h.thread, the launch record's affinity). */
+  {
+    /* Under starting, not pending, which OS_Process 0 takes before it
+     * gets here: under pending the self-test's "two on CPU 3" ran on any
+     * CPU (h.thread, the launch record).  Taken, so that nothing started
+     * while this one is waited for runs there too. */
+    thread_t *t = thread_self();
+    bool      asked = t != NULL && t->launch.starting;
+    int       affinity = asked ? t->launch.affinity : THREAD_ANY_CPU;
+
+    if (t != NULL)
+      t->launch.starting = false;
+    e = entry != NULL ? process_start_at(p, entry, arg) : process_start(p, pc, x0, x12, affinity);
+    /* What was started, handed back to a kernel caller of
+     * process_start_line_on that means to wait for it itself (the
+     * self-test's pairs, c.testprocesses).  Under starting, not pending,
+     * which OS_Process 0 has already taken: under pending this never
+     * happened and the self-test lost every app it started.  Here, after
+     * process_start, and not where c.environment made it: one that fails
+     * to start is freed just below, and handing that back gave its caller
+     * a freed process to wait for.  Only one in the background: one
+     * waited for is freed before this returns, and a chain's successor
+     * is its caller's. */
+    if (asked && e == NULL && how == PROCESS_BACKGROUND && !chain)
+      t->launch.process = p;
+  }
+  if (e != NULL) {
     process_free(p);
     return e;
   }
   *id = p->id;
   if (chain) {
+    unsigned asked_kill;
     caller->successor = p;
+    /* A *Kill that reached the task while it was handing over (before
+     * successor was set, so to the caller) is the successor's: the id is
+     * the same task.  Lost, a translated task killed as it started went
+     * on running (*TranslateTest's SpinLock waiter, 11/11/2026). */
+    asked_kill = caller->kill;
+    if (asked_kill == PROCESS_KILL_ASK || asked_kill == PROCESS_KILL_FORCE) {
+      klog("processes: %u, %s: killed as it took %s's place: the kill is its",
+           p->id, p->name, caller->name);
+      (void)process_kill(p->id, asked_kill == PROCESS_KILL_FORCE);
+    }
     if (caller->kill < PROCESS_KILL_END)
       caller->kill = PROCESS_KILL_END;
     process_interrupt(caller, NULL);    /* its other threads end too */
@@ -680,6 +948,18 @@ const os_error_t *process_launch(process_t *p, uint64_t pc, uint64_t x0, uint64_
     }
     return why;
   }
+}
+
+const os_error_t *process_launch(process_t *p, uint64_t pc, uint64_t x0, uint64_t x12,
+                                 process_how_t how, int64_t *code, unsigned *id)
+{
+  return launch(p, pc, x0, x12, NULL, NULL, how, code, id);
+}
+
+const os_error_t *process_launch_at(process_t *p, void (*entry)(void *), void *arg,
+                                    process_how_t how, int64_t *code, unsigned *id)
+{
+  return launch(p, 0, 0, 0, entry, arg, how, code, id);
 }
 
 /* *Fg: task id, one of the prompt's, back to the foreground: continued,
@@ -848,8 +1128,12 @@ void process_interrupt(process_t *p, struct thread *t)
   debug_interrupt(p, t);                  /* stopped at a debug event */
   process_wake_child_waiters();           /* for a child's news */
   pipe_interrupt(p, t);                   /* on a pipe */
+  filelock_interrupt(p, t);               /* for a record lock */
   epoll_interrupt(p, t);                  /* on an event queue */
-  terminal_now()->interrupt(terminal_now()->handle);   /* for a key */
+  /* For a key: the console's, for the reason given in c.signal's rouse.
+   * A wait on a terminal of a task's own is a wait on a pipe, which
+   * pipe_interrupt above has woken. */
+  terminal_now()->interrupt(terminal_handle(0));
 }
 
 void process_returning(exception_frame_t *frame, bool from_swi)
@@ -878,15 +1162,38 @@ void process_returning(exception_frame_t *frame, bool from_swi)
     osthread_cancel_now(frame);
   /* Escape, for a task that takes it as SIGINT: to its group, once.  Any
    * other task keeps the escape condition and its escape handler. */
-  if (terminal_now()->escape(terminal_now()->handle) &&
-      p->pgid == process_foreground_group() && signal_escape_is_sigint(p) &&
-      terminal_now()->take_escape(terminal_now()->handle)) {
-    signal_info_t info;
-    memset(&info, 0, sizeof info);
-    info.signo = SIGINT;
-    info.code = SI_KERNEL;
-    (void)process_signal(p->pgid, true, &info);
+  /* The terminal this task is on, and that terminal's foreground group:
+   * Ctrl-C in a task window must reach the command in that window and
+   * nothing else (h.terminal). */
+  /* The program's own conditions first, and the console's escape
+   * condition read where it is kept, as 5.30's SWI exit tests a flag in
+   * the kernel's workspace: this runs on the way out of every SWI with
+   * interrupts masked.  It used to ask the terminal driver first, whose
+   * console answer is an OS_Terminal 3 SWI back into the kernel's
+   * input_escape (Utilities.Terminal c.terminal, port_escape): a module
+   * call and a nested SVC on every SWI from every program (12/11/2026,
+   * tperf: 1.27 us of a 3.17 us OS_ReadMonotonicTime).  A pseudo-
+   * terminal's condition is its driver's own, and is still asked for. */
+  if (signal_escape_is_sigint(p)) {
+    unsigned which = terminal_of(p);
+    unsigned front = terminal_foreground(which);
+
+    if (front == 0 ? p->pgid == process_foreground_group() : p->pgid == front) {
+      void *handle = terminal_handle(which);
+      bool  on = which == 0 ? input_escape() : terminal_now()->escape(handle);
+
+      if (on && terminal_now()->take_escape(handle)) {
+        signal_info_t info;
+        memset(&info, 0, sizeof info);
+        info.signo = SIGINT;
+        info.code = SI_KERNEL;
+        (void)process_signal(p->pgid, true, &info);
+      }
+    }
   }
+  /* A callback the program asked for with OS_SetCallBack, before any
+   * signal: RISC OS enters it on the way back to the program. */
+  environment_callback(frame);
   signal_deliver(frame, from_swi);
 }
 
@@ -1011,11 +1318,28 @@ const os_error_t *process_wait_child(int64_t want, unsigned options, process_wai
   }
 }
 
+/* What process_enumerate wants of a process's threads: the first one's
+ * CPU, whether it has any, and whether none of them is running or ready. */
+typedef struct {
+  int  cpu;
+  bool any, waiting;
+} enumerate_threads_t;
+
+static void enumerate_thread(thread_t *t, void *arg)
+{
+  enumerate_threads_t *et = arg;
+
+  if (!et->any)
+    et->cpu = t->cpu;
+  et->any = true;
+  if (t->state == THREAD_RUNNING || t->state == THREAD_READY)
+    et->waiting = false;
+}
+
 bool process_enumerate(unsigned after, process_info_t *info)
 {
   uint64_t   state;
   process_t *p, *best = NULL;
-  thread_t   t;
   bool       waiting = true, any_thread = false;
 
   reap_detached();
@@ -1034,7 +1358,8 @@ bool process_enumerate(unsigned after, process_info_t *info)
   info->session = best->sid;
   info->flags = (best->background ? PROCESS_FLAG_BACKGROUND : 0u) |
                 (best->detached ? PROCESS_FLAG_DETACHED : 0u) |
-                (best->pgid == process_foreground_group() ? PROCESS_FLAG_FOREGROUND : 0u);
+                (best->pgid == process_foreground_group() ? PROCESS_FLAG_FOREGROUND : 0u) |
+                (best->area32 ? PROCESS_FLAG_AREA32 : 0u);
   info->memory = best->pages * PAGE_SIZE;
   info->return_code = (int32_t)best->exit_code;
   snprintf(info->name, sizeof info->name, "%s", best->name);
@@ -1044,19 +1369,66 @@ bool process_enumerate(unsigned after, process_info_t *info)
   p = best;
   spinlock_release(&ids, state);
 
-  /* Its threads, by pointer only: p is not looked into again. */
-  info->cpu = -1;
-  for (unsigned i = 0; i < thread_slots(); i++)
-    if (thread_get(i, &t) && t.process == p) {
-      if (!any_thread)
-        info->cpu = t.cpu;
-      any_thread = true;
-      if (t.state == THREAD_RUNNING || t.state == THREAD_READY)
-        waiting = false;
-    }
+  /* Its threads, by pointer only: p is not looked into again.  One walk
+   * of the thread table under its lock (thread_each_of), where a copy of
+   * every slot, each under the lock with interrupts masked, made one call
+   * cost the whole table: Wimp_StartTask's wait, which walks the process
+   * list every centisecond while a 32-bit task starts, spent 1.3 to 1.6 s
+   * of the Filer's time in here starting NetSurf (06/11/2026). */
+  {
+    enumerate_threads_t et = { -1, false, true };
+
+    thread_each_of(p, enumerate_thread, &et);
+    info->cpu = et.cpu;
+    any_thread = et.any;
+    waiting = et.waiting;
+  }
   if (info->state == PROCESS_STATE_RUNNING && any_thread && waiting)
     info->state = PROCESS_STATE_WAITING;
   return true;
+}
+
+unsigned process_usage_begin(process_usage_t *out, unsigned max, unsigned *total)
+{
+  uint64_t state;
+  unsigned n = 0, all_tasks = 0;
+
+  reap_detached();
+  state = spinlock_acquire(&ids);
+  for (process_t *p = all; p != NULL; p = p->next_all) {
+    unsigned at;
+
+    if (p->successor != NULL)
+      continue;                           /* chained: its successor stands for it */
+    all_tasks++;
+    if (n == max)
+      continue;
+    /* In the order of their ids, as OS_Process 4 gives them. */
+    for (at = n; at > 0 && out[at - 1].id > p->id; at--)
+      out[at] = out[at - 1];
+    memset(&out[at], 0, sizeof out[at]);
+    p->pins++;
+    out[at].process = p;
+    out[at].id = p->id;
+    out[at].parent = p->parent;
+    out[at].abi = p->abi != 0 ? p->abi : 64;
+    out[at].state = is_ended(p) ? PROCESS_STATE_ENDED
+                    : p->stopped ? PROCESS_STATE_STOPPED
+                                 : PROCESS_STATE_RUNNING;
+    out[at].app_bytes = p->pages * PAGE_SIZE;
+    out[at].vm_bytes = __atomic_load_n(&p->vm.mapped, __ATOMIC_RELAXED);
+    snprintf(out[at].name, sizeof out[at].name, "%s", p->name);
+    n++;
+  }
+  spinlock_release(&ids, state);
+  *total = all_tasks;
+  return n;
+}
+
+void process_usage_end(process_usage_t *list, unsigned count)
+{
+  for (unsigned i = 0; i < count; i++)
+    process_unpin(list[i].process);
 }
 
 void process_report_ended(void)

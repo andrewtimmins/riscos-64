@@ -1,0 +1,610 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: Free's module half, ported from s.ModHead, s.SWIS and the
+ * list routines of s.StartLoop (CallEntry, AddEntry, RemoveEntry).
+ *
+ * It claims the workspace, gives the SWIs and the * commands, answers the
+ * services and sits on UpCallV, as s.ModHead does.  The Wimp task is a
+ * program this module carries in ResourceFS (c.startloop), because a Wimp
+ * task polls and a module has no thread of its own
+ * (Doc.Interface.Programs); the two share the workspace, which is in the
+ * RMA and which the program finds as this module's private word
+ * (OS_Module 18, h.free).
+ *
+ * The entries the original adds for itself at Init are ADFS (8), RamFS
+ * (23), SCSIFS (26), NetFS (5), NFS (33) and PCCardFS (89).  ADFS and
+ * RAMFS are here (c.adfs, c.ramfs).  The other four filing systems are
+ * not, and each of their entries asks its own filing system's SWIs
+ * (SCSIFS_DescribeDisc, NetFS_ReadFSHandle and the rest), so they are
+ * not registered: Free answers "Unknown filing system" for them, as the
+ * original does for any filing system with no entry.  FATFS, which is
+ * what SDFS and SCSIFS are to 5.30, registers itself with Free_Register
+ * when it starts, as SDFS does (FileSys.SDFS.SDFS c.module; here
+ * FileSys.FATFS c.free).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+#include "free.h"
+#include "FreeHdr.h"
+
+const void *Resources(void);
+
+/* s.callentry */
+_kernel_oserror *free_call_entry(_kernel_swi_regs *r, void *entry, void *r12,
+                                 uint32_t *flags);
+
+#define UpCallV              0x1Du        /* Kernel h.vectors */
+#define UpCall_ModifyingFile 3u           /* hdr.UpCall */
+#define Service_MemoryMoved  0x4Eu        /* hdr.Services */
+
+/* hdr.UpCall:35-48 */
+#define upfsfile_Save          0x000u
+#define upfsfile_Delete        0x006u
+#define upfsfile_Create        0x007u
+#define upfsfile_CreateDir     0x008u
+#define upfsopen_CreateUpdate  0x101u
+#define upfsclose              0x103u
+#define upfsargs_EnsureSize    0x200u
+
+/* hdr.FSNumbers */
+#define fsnumber_adfs  8u
+#define fsnumber_ramfs 23u
+
+static free_ws_t *ws;
+
+static messages_t messages = MESSAGES_INIT("Free:Messages");
+
+/* --- the filing systems' entries (s.StartLoop, AddEntry to CallEntry) ---- */
+
+/* s.Free: "Linked block structure for FS entry points".  The module's
+ * own: only it calls them. */
+typedef struct fs_block {
+  struct fs_block *fs_next;
+  struct fs_block *fs_prev;
+  uint32_t         fs_number;
+  void            *fs_entry;
+  void            *fs_r12;
+} fs_block_t;
+
+static fs_block_t       *fs_list;
+static volatile uint32_t fs_lock;          /* round fs_list: SWIs on any CPU */
+
+static void fs_list_lock(void)
+{
+  while (__atomic_exchange_n(&fs_lock, 1u, __ATOMIC_ACQUIRE) != 0)
+    __asm__ volatile("yield");
+}
+
+static void fs_list_unlock(void)
+{
+  __atomic_store_n(&fs_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static _kernel_oserror *unknown_fs(void)
+{
+  return messages_error(&messages, 0, "UnkFS:Unknown filing system", NULL, NULL);
+}
+
+/* AddEntry: "Add the FS entry in r0 for the FS number in r1 to the
+ * list", at its head. */
+static _kernel_oserror *AddEntry(void *entry, uint32_t number, void *r12)
+{
+  fs_block_t *b = free_rma_claim(sizeof *b);
+
+  if (b == NULL)
+    return _swix(OS_Module, _IN(0) | _IN(3), 6L, (long)sizeof *b);   /* its error */
+  b->fs_number = number;
+  b->fs_entry = entry;
+  b->fs_r12 = r12;
+  b->fs_prev = NULL;
+  fs_list_lock();
+  b->fs_next = fs_list;
+  if (fs_list != NULL)
+    fs_list->fs_prev = b;
+  fs_list = b;
+  fs_list_unlock();
+  return NULL;
+}
+
+/* RemoveEntry: the entry with this number, address and R12 unlinked and
+ * freed; nothing if there is none. */
+static void RemoveEntry(uint32_t number, void *entry, void *r12)
+{
+  fs_block_t *b;
+
+  fs_list_lock();
+  for (b = fs_list; b != NULL; b = b->fs_next)
+    if (b->fs_number == number && b->fs_entry == entry && b->fs_r12 == r12)
+      break;
+  if (b != NULL) {
+    if (b->fs_prev != NULL)
+      b->fs_prev->fs_next = b->fs_next;
+    else
+      fs_list = b->fs_next;
+    if (b->fs_next != NULL)
+      b->fs_next->fs_prev = b->fs_prev;
+  }
+  fs_list_unlock();
+  free_rma_free(b);
+}
+
+static void free_fs_list(void)
+{
+  fs_block_t *b;
+
+  fs_list_lock();
+  b = fs_list;
+  fs_list = NULL;
+  fs_list_unlock();
+  while (b != NULL) {
+    fs_block_t *next = b->fs_next;
+
+    free_rma_free(b);
+    b = next;
+  }
+}
+
+/* CallEntry: "Call the FS entry by the FS number in r1", R0 to R9 as
+ * the reason has them.  The entry is copied out of the list and called
+ * outside the lock, because it asks its filing system, which takes as
+ * long as that takes. */
+static _kernel_oserror *CallEntry(_kernel_swi_regs *r, uint32_t *flags)
+{
+  fs_block_t *b;
+  void       *entry = NULL, *r12 = NULL;
+
+  *flags = 0;
+  fs_list_lock();
+  for (b = fs_list; b != NULL; b = b->fs_next)
+    if (b->fs_number == (uint32_t)r->r[1]) {
+      entry = b->fs_entry;
+      r12 = b->fs_r12;
+      break;
+    }
+  fs_list_unlock();
+  if (entry == NULL)
+    return unknown_fs();
+  return free_call_entry(r, entry, r12, flags);
+}
+
+/* --- the task ------------------------------------------------------------ */
+
+/* The poll word set, and the task told.  The Wimp here has no poll word
+ * (Wimp_Poll's pollword_enable), so the event it would give,
+ * Pollword_NonZero (13), is posted to the task with Wimp_SendMessage
+ * instead, as the Pinboard does (Desktop.Pinboard c.bufferi,
+ * pb_poll_word_set).  Never under the lock. */
+static void wake_task(void)
+{
+  int32_t task = __atomic_load_n(&ws->mytaskhandle, __ATOMIC_ACQUIRE);
+
+  if (task > 0) {
+    uint32_t block[64];
+
+    memset(block, 0, sizeof block);
+    block[0] = (uint32_t)(uintptr_t)&ws->poll_word;
+    block[1] = ws->poll_word;
+    (void)_swix(Wimp_SendMessage, _INR(0, 2), 13L, block, (long)task);
+  }
+}
+
+/* --- s.ModHead: Init, Die and the services ------------------------------- */
+
+static _kernel_oserror *claim_upcallv(void *pw)
+{
+  return _swix(OS_Claim, _INR(0, 2), (long)UpCallV, free_upcall_entry, pw);
+}
+
+_kernel_oserror *free_init(const char *tail, int podule_base, void *pw)
+{
+  uint64_t length = 0;
+
+  (void)tail;
+  (void)podule_base;
+  if (*(void **)pw != NULL)
+    ws = *(void **)pw;
+  if (ws == NULL) {
+    ws = free_rma_claim(sizeof *ws);
+    if (ws == NULL)
+      return _swix(OS_Module, _IN(0) | _IN(3), 6L, (long)sizeof *ws);  /* its error */
+    memset(ws, 0, sizeof *ws);
+    ws->magic = FREE_WS_MAGIC;
+  }
+  /* *(uint64_t *)pw is the private word OS_Module 18 gives back, which
+   * is how the task finds this workspace. */
+  *(void **)pw = ws;
+  resourcefiles_register(Resources());
+
+  ws->windows_ptr = NULL;
+  ws->mytaskhandle = 0;
+  ws->launching = 0;
+
+  (void)claim_upcallv(pw);
+
+  /* "Add entry points that are in this module" */
+  (void)AddEntry((void *)free_adfs_entry, fsnumber_adfs, pw);
+  (void)AddEntry((void *)free_ramfs_entry, fsnumber_ramfs, pw);
+
+  /* "initialise Free$Path if not already done" */
+  (void)_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Free$Path", 0L, -1L, 0L, 3L, &length);
+  if (length == 0)
+    (void)_swix(OS_SetVarVal, _INR(0, 4), "Free$Path", "Resources:$.Resources.Free.",
+                27L, 0L, 0L);
+  return NULL;
+}
+
+/* Die: the task closed down, UpCallV let go of, both lists freed, the
+ * messages closed and the files out of ResourceFS.  "don't refuse to
+ * die". */
+_kernel_oserror *free_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  if (ws == NULL)
+    return NULL;
+  if (ws->mytaskhandle > 0)
+    (void)_swix(Wimp_CloseDown, _INR(0, 1), (long)ws->mytaskhandle, 0x4B534154L);
+  (void)_swix(OS_Release, _INR(0, 2), (long)UpCallV, free_upcall_entry, pw);
+  free_list(ws);
+  free_fs_list();
+  messages_close(&messages);
+  resourcefiles_deregister(Resources());
+  ws->magic = 0;
+  ws = NULL;
+  return NULL;
+}
+
+/* The command the desktop is given back to start the task with
+ * (s.ModHead, Freecommand, the start of the help table). */
+static char start_command[] = "Desktop_Free";
+
+void free_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  resourcefiles_service(service_number, r, Resources());
+  if (ws == NULL)
+    return;
+  switch (service_number) {
+    /* svc_startwimp: "Claimed by setting task_handle to -1, but only if
+     * 0 to start with". */
+    case Service_StartWimp:
+      if (ws->mytaskhandle == 0) {
+        ws->mytaskhandle = -1;
+        r->r[0] = (uint64_t)(uintptr_t)start_command;
+        r->r[1] = 0;
+      }
+      break;
+
+    /* svc_startedwimp: "If task handle=-1 then start up failed, so reset
+     * to 0".  Here the task is a program that may still be on its way to
+     * Wimp_Initialise when the desktop says it has started everybody, so
+     * it is left alone while launching says so (c.startloop clears it),
+     * as the Pinboard does. */
+    case Service_StartedWimp:
+      if (ws->mytaskhandle == -1 && ws->launching == 0)
+        ws->mytaskhandle = 0;
+      break;
+
+    /* svc_reset: the Wimp has gone; the windows go with it, and UpCallV
+     * is claimed again. */
+    case Service_Reset:
+      free_list(ws);
+      ws->mytaskhandle = 0;
+      (void)claim_upcallv(pw);
+      break;
+
+    /* svc_memorymoved: "check if RAM disc removed".  Every RAMFS window
+     * is marked to be deleted if dynamic area 5, the RAM disc, is empty,
+     * and to be brought up to date otherwise.  The RAM disc here is not
+     * area 5 (FileSys.RAMFS c.module: it is in the RMA), so the read
+     * fails, R1 is left holding the service number as the original's
+     * would be, and the windows are brought up to date. */
+    case Service_MemoryMoved: {
+      uint64_t size = Service_MemoryMoved;
+      bool     marked = false;
+
+      (void)_swix(OS_ReadDynamicArea, _IN(0) | _OUT(1), 5L, &size);
+      free_lock(ws);
+      for (free_window_t *w = ws->windows_ptr; w != NULL; w = w->next_ptr)
+        if (w->window_fs == fsnumber_ramfs) {
+          uint32_t mark = size == 0 ? WINDOW_DELETE : WINDOW_UPDATE;
+
+          w->window_update = mark;
+          ws->poll_word = mark;
+          marked = true;
+        }
+      free_unlock(ws);
+      if (marked)
+        wake_task();
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
+/* --- the commands -------------------------------------------------------- */
+
+/* Start the task: not with *Spawn, which makes it the child of whoever
+ * typed the command, but as a task of its own with nobody to wait for it
+ * (OS_Process Start, attribute bit 4, PROCESS_ATTR_DETACHED), as the
+ * Pinboard starts its own. */
+static _kernel_oserror *start_task(const char *path)
+{
+  struct {
+    uint32_t flags, group;
+    uint64_t mask, signals;
+  } attributes;
+
+  memset(&attributes, 0, sizeof attributes);
+  attributes.flags = 16u;
+  return _swix(OS_Process, _INR(0, 4), 1L, path, 2L, 0L, &attributes);
+}
+
+/* Desktop_Free_Code: "only enter modules if after a Service_StartWimp";
+ * otherwise ErrorBlock_CantStartFree, "UseDesk", with the module's
+ * title.  Where the original enters the module as the current
+ * application, this starts the program. */
+static _kernel_oserror *Desktop_Free_Code(void)
+{
+  static const struct {
+    uint32_t number;
+    char     token[8];
+  } CantStartFree = { 0, "UseDesk" };
+  _kernel_oserror *e;
+
+  if (ws->mytaskhandle == -1) {
+    ws->launching = 1;
+    e = start_task("Resources:$.Resources.Free.Free");
+    if (e != NULL)
+      ws->launching = 0;
+    return e;
+  }
+  return _swix(MessageTrans_ErrorLookup, _INR(0, 4), &CantStartFree, 0L, 0L, 0L, "Free");
+}
+
+/* ShowFree_Code: *ShowFree -FS <filing system> <device>.  The filing
+ * system's number, the device's name from its entry, and then the
+ * window for that device marked to be opened at the front, or a new one
+ * made for it, and the task told. */
+static _kernel_oserror *ShowFree_Code(const char *tail)
+{
+  uint64_t         args[0x100 / 8];
+  char             dataarea[0x100];
+  uint64_t         number = 0, info = 0;
+  _kernel_oserror *e;
+  _kernel_swi_regs r;
+  uint32_t         flags;
+  size_t           length;
+  free_window_t   *w, *made;
+
+  if (ws->mytaskhandle <= 0)
+    return messages_error(&messages, 0, "NotRun:Free task not running, use *Desktop", NULL,
+                          NULL);
+  /* OS_ReadArgs gives a word of 64 bits for each argument here
+   * (Sources.Kernel c.readargs). */
+  memset(args, 0, sizeof args);
+  if ((e = _swix(OS_ReadArgs, _INR(0, 3), "FS/A/K,Device", tail, args,
+                 (long)sizeof args)) != NULL)
+    return e;
+  if ((e = _swix(OS_FSControl, _INR(0, 2) | _OUTR(1, 2), 13L, args[0], 0L, &number,
+                 &info)) != NULL)
+    return e;
+  if (info == 0)
+    return unknown_fs();
+
+  /* "[r2] -> Name r0 = length of name." */
+  memset(&r, 0, sizeof r);
+  r.r[0] = FreeReason_GetName;
+  r.r[1] = number;
+  r.r[2] = (long)(uintptr_t)dataarea;
+  r.r[3] = (long)args[1];
+  if ((e = CallEntry(&r, &flags)) != NULL)
+    return e;
+  dataarea[sizeof dataarea - 1] = 0;
+  length = (size_t)(uint32_t)r.r[0];
+  if (length == 0 || length > sizeof dataarea)
+    length = strlen(dataarea) + 1;
+
+  /* "See if we already have a window open for this device." */
+  free_lock(ws);
+  for (w = ws->windows_ptr; w != NULL; w = w->next_ptr)
+    if (w->window_fs == (uint32_t)number && free_stricmp(w->window_device, dataarea)) {
+      /* "Mark window for update & open at front." */
+      w->window_update = WINDOW_OPEN_AT_FRONT;
+      ws->poll_word = WINDOW_OPEN_AT_FRONT;
+      free_unlock(ws);
+      wake_task();
+      return NULL;
+    }
+  free_unlock(ws);
+
+  /* create_window: "Window not found, create new window block", the
+   * length of the name more. */
+  if ((made = free_rma_claim(sizeof *made + length)) == NULL)
+    return _swix(OS_Module, _IN(0) | _IN(3), 6L, (long)(sizeof *made + length));
+  made->window_handle = -1;                 /* "Not created yet" */
+  made->window_update = WINDOW_OPEN_AT_FRONT;
+  made->window_fs = (uint32_t)number;
+  made->window_namelength = (uint32_t)length;
+  made->window_discname = NULL;
+  memcpy(made->window_device, dataarea, length);
+  made->window_device[length - 1] = 0;
+  made->prev_ptr = NULL;
+  free_lock(ws);
+  made->next_ptr = ws->windows_ptr;
+  if (ws->windows_ptr != NULL)
+    ws->windows_ptr->prev_ptr = made;
+  ws->windows_ptr = made;
+  ws->poll_word = WINDOW_OPEN_AT_FRONT;
+  free_unlock(ws);
+  wake_task();
+  return NULL;
+}
+
+_kernel_oserror *free_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  (void)argc;
+  (void)pw;
+  if (ws == NULL)
+    return NULL;
+  switch (cmd_no) {
+    case CMD_Desktop_Free: return Desktop_Free_Code();
+    case CMD_ShowFree:     return ShowFree_Code(arg_string);
+    default:               return NULL;
+  }
+}
+
+/* --- s.SWIS ------------------------------------------------------------- */
+
+_kernel_oserror *free_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (ws == NULL)
+    return error_BAD_SWI;
+  switch (swi_offset) {
+    /* Free_Register: R0 the filing system's number, R1 the routine to
+     * call, R2 the R12 to call it with.  Registers preserved. */
+    case Free_Register - Free_00:
+      return AddEntry((void *)(uintptr_t)r->r[1], (uint32_t)r->r[0],
+                      (void *)(uintptr_t)r->r[2]);
+
+    /* Free_DeRegister: the same three, which must all match. */
+    case Free_DeRegister - Free_00:
+      RemoveEntry((uint32_t)r->r[0], (void *)(uintptr_t)r->r[1], (void *)(uintptr_t)r->r[2]);
+      return NULL;
+
+    /* Free_CallEntry (ours): R0 the reason, R1 the filing system's
+     * number, R2 and R3 (and the rest) as the reason has them; the entry
+     * called with them and its registers and its N, Z and C handed back.
+     * The task's way of calling CallEntry (h.free). */
+    case Free_CallEntry - Free_00: {
+      uint32_t         flags = 0;
+      _kernel_oserror *e = CallEntry(r, &flags);
+
+      if (e != NULL)
+        return e;
+      return swi_FLAG_RETURN(_N | _Z | _C, flags);
+    }
+
+    default:
+      return error_BAD_SWI;
+  }
+}
+
+/* --- UpCall_handler ----------------------------------------------------- */
+
+/* The windows on filing system fs that are not marked already, each
+ * marked if its filing system's entry says the file is on its device
+ * (FreeReason_ComparePath, R6 the special field as the upcall gave it).
+ * True if any was. */
+static bool mark_windows(const _kernel_swi_regs *r, uint32_t fs, const char *name)
+{
+  bool marked = false;
+
+  free_lock(ws);
+  for (free_window_t *w = ws->windows_ptr; w != NULL; w = w->next_ptr) {
+    _kernel_swi_regs c;
+    uint32_t         flags = 0;
+
+    if (w->window_fs != fs || w->window_update != 0)
+      continue;
+    c = *r;
+    c.r[0] = FreeReason_ComparePath;
+    c.r[1] = fs;
+    c.r[2] = (long)(uintptr_t)name;
+    c.r[3] = (long)(uintptr_t)w->window_device;
+    if (CallEntry(&c, &flags) != NULL)
+      break;
+    /* "Match - mark window needing update and set poll_word" */
+    if ((flags & _Z) != 0) {
+      w->window_update = WINDOW_UPDATE;
+      ws->poll_word = WINDOW_UPDATE;
+      marked = true;
+    }
+  }
+  free_unlock(ws);
+  return marked;
+}
+
+/* "On UpCall 3, mark all related windows as needing update": a file
+ * saved, deleted, created, a directory created, a file opened for
+ * output, closed, or extended.  The window's filing system must be the
+ * one being changed, the window not already marked, and the filing
+ * system's entry must say the file is on the window's device.  Always
+ * passed on.
+ *
+ * The lock is held across the entries' ComparePath, which ask
+ * FileSwitch the disc's name (c.describe): FileSwitch holds none of its
+ * own while it issues the upcall (FileSys.FileSwitch h.lock), and
+ * nothing else that takes this lock calls a filing system while it
+ * holds it. */
+int free_upcall(_kernel_swi_regs *r, void *pw)
+{
+  unsigned reason;
+  uint32_t fs;
+  bool     marked;
+
+  (void)pw;
+  if (r->r[0] != UpCall_ModifyingFile || ws == NULL)
+    return 1;
+  reason = (unsigned)r->r[9];
+  if (reason != upfsfile_Save && reason != upfsfile_Delete && reason != upfsfile_Create &&
+      reason != upfsfile_CreateDir && reason != upfsopen_CreateUpdate &&
+      reason != upfsclose && reason != upfsargs_EnsureSize)
+    return 1;
+  fs = (uint32_t)r->r[8] & 0xFFu;
+
+  if (reason == upfsclose || reason == upfsargs_EnsureSize) {
+    /* "Close or Ensure size then we want to get the filename for the
+     * file": "Read buffer size and round up to a word", then the name,
+     * then "Skip past the 1st ':' in <FS>::<disc>.$....." */
+    long spare = 0;
+
+    if (_swix(OS_Args, _INR(0, 2) | _IN(5) | _OUT(5), 7L, (long)r->r[1], 0L, 0L,
+              &spare) != NULL)
+      return 1;
+    {
+      size_t      size = (size_t)((3 + 1 - spare) & ~3L);
+      char        path[size];
+      const char *name;
+
+      if (_swix(OS_Args, _INR(0, 2) | _IN(5), 7L, (long)r->r[1], path, (long)size) != NULL)
+        return 1;
+      path[size - 1] = 0;
+      if ((name = strchr(path, ':')) == NULL)
+        return 1;
+      marked = mark_windows(r, fs, name + 1);
+    }
+  } else {
+    marked = mark_windows(r, fs, (const char *)(uintptr_t)r->r[1]);
+  }
+  if (marked)
+    wake_task();
+  return 1;
+}

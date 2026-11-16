@@ -1,0 +1,370 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* *Watch: a watchpoint on memory for every thread (h.watch). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cli.h"
+#include "clock.h"
+#include "cpu.h"
+#include "debug.h"
+#include "kmessages.h"
+#include "log.h"
+#include "output.h"
+#include "process.h"
+#include "spinlock.h"
+#include "string.h"
+#include "thread.h"
+#include "watch.h"
+
+#define SYNTAX "Syntax: *Watch [<address> [<size>] [-Read|-Any] | -Off [<n>] | " \
+               "-Peek <address> [<bytes>] | -Hit <n>]"
+
+typedef struct {
+  bool     armed;
+  int      slot;                 /* the CPU's watchpoint (c.debugpoints) */
+  unsigned kind;                 /* DEBUG_POINT_WRITE, _READ or _EITHER */
+  uint64_t address, size;        /* the bytes asked for */
+  uint64_t hits;
+} watch_t;
+
+typedef struct {
+  volatile bool done;            /* filled in */
+  unsigned      watch, cpu, thread, task;
+  bool          el0, old_known, insn_known;
+  char          name[24];
+  uint32_t      insn;
+  uint64_t      when, far, elr, sp, spsr, old;
+  uint64_t      x[31];
+} hit_t;
+
+#define WATCHES DEBUG_WATCHPOINTS
+#define HITS    16
+
+static spinlock_t        lock = SPINLOCK_INIT;
+static watch_t           watches[WATCHES];
+static hit_t             hits[HITS];
+static volatile unsigned hit_count;   /* every one, kept or not */
+
+/* Whether the kernel can read va now: the MMU asked (AT S1E1R), so that
+ * neither a hit nor *Watch -Peek ever faults on what it looks at. */
+static bool readable(uint64_t va)
+{
+  uint64_t par, daif;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #3" : "=r"(daif) : : "memory");
+  __asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1" : "=r"(par) : "r"(va) : "memory");
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  return (par & 1) == 0;
+}
+
+static bool covers(const watch_t *w, uint64_t far, uint64_t slack)
+{
+  return w->armed && far + slack >= w->address && far < w->address + w->size + slack;
+}
+
+bool watch_hit(exception_frame_t *frame)
+{
+  bool      el0 = (frame->spsr & 0xF) == 0;
+  uint64_t  far = frame->far;
+  int       found = -1;
+  unsigned  n;
+  thread_t *t;
+
+  /* The address an access reports may be anywhere in the bytes it
+   * touches (a pair, a DC ZVA), so a near miss is ours too. */
+  for (unsigned i = 0; i < WATCHES && found < 0; i++)
+    if (covers(&watches[i], far, 0))
+      found = (int)i;
+  for (unsigned i = 0; i < WATCHES && found < 0; i++)
+    if (covers(&watches[i], far, 64))
+      found = (int)i;
+  if (found < 0) {
+    if (el0)
+      return false;                       /* a thread's own, for its debugger */
+    /* At EL1 only ours match: one taken off since this CPU loaded it. */
+    for (unsigned i = 0; i < WATCHES && found < 0; i++)
+      if (watches[i].armed)
+        found = (int)i;
+    if (found < 0) {
+      debug_every_load();
+      return true;
+    }
+  }
+  n = __atomic_fetch_add(&hit_count, 1, __ATOMIC_ACQ_REL);
+  watches[found].hits++;
+  if (n < HITS) {
+    hit_t *h = &hits[n];
+
+    t = thread_self();
+    h->watch = (unsigned)found;
+    h->cpu = cpu_self()->number;
+    h->thread = t != NULL ? t->id : 0;
+    h->task = t != NULL && t->process != NULL ? t->process->id : 0;
+    memset(h->name, 0, sizeof h->name);
+    if (t != NULL)
+      memcpy(h->name, t->name, sizeof h->name - 1);
+    h->el0 = el0;
+    h->when = clock_monotonic_ns();
+    h->far = far;
+    h->elr = frame->elr;
+    h->sp = frame->sp;
+    h->spsr = frame->spsr;
+    memcpy(h->x, frame->x, sizeof h->x);
+    /* What is there now, before the access is tried again, and the
+     * instruction that made it. */
+    h->old_known = readable(far & ~7ull);
+    if (h->old_known)
+      memcpy(&h->old, (const void *)(uintptr_t)(far & ~7ull), 8);
+    h->insn_known = readable(frame->elr);
+    if (h->insn_known)
+      memcpy(&h->insn, (const void *)(uintptr_t)frame->elr, 4);
+    __atomic_store_n(&h->done, true, __ATOMIC_RELEASE);
+  }
+  /* Off, so that the access completes when it is tried again; once is
+   * enough to name the writer. */
+  if (watches[found].armed) {
+    watches[found].armed = false;
+    debug_every_clear((unsigned)watches[found].slot);
+  }
+  debug_every_load();
+  return true;
+}
+
+/* A number: &hex, 0xhex or decimal; *s moves past it. */
+static bool number(const char **s, uint64_t *value)
+{
+  const char *c = *s;
+  uint64_t    v = 0;
+  unsigned    base = 10, digits = 0;
+
+  while (*c == ' ')
+    c++;
+  if (*c == '&') {
+    base = 16;
+    c++;
+  } else if (c[0] == '0' && (c[1] == 'x' || c[1] == 'X')) {
+    base = 16;
+    c += 2;
+  }
+  for (;; c++, digits++) {
+    unsigned d;
+    if (*c >= '0' && *c <= '9')
+      d = (unsigned)(*c - '0');
+    else if (base == 16 && *c >= 'a' && *c <= 'f')
+      d = (unsigned)(*c - 'a' + 10);
+    else if (base == 16 && *c >= 'A' && *c <= 'F')
+      d = (unsigned)(*c - 'A' + 10);
+    else
+      break;
+    v = v * base + d;
+  }
+  if (digits == 0)
+    return false;
+  *s = c;
+  *value = v;
+  return true;
+}
+
+static const char *kind_name(unsigned kind)
+{
+  return kind == DEBUG_POINT_READ ? "reads" : kind == DEBUG_POINT_EITHER ? "reads and writes"
+                                                                         : "writes";
+}
+
+/* The value and control registers (ARM ARM D13.3.11-12): enabled, at EL1
+ * and EL0 (PAC 0b11, HMC 0, SSC 0), loads or stores (LSC), and either the
+ * bytes of one double word (BAS) or a naturally aligned power of two from
+ * 8 bytes to 2 GB (MASK, with BAS all ones). */
+static const os_error_t *arm(uint64_t address, uint64_t size, unsigned kind)
+{
+  uint64_t lsc = kind == DEBUG_POINT_WRITE ? 2u : kind == DEBUG_POINT_READ ? 1u : 3u;
+  uint64_t value, control = 1u | (3u << 1) | (lsc << 3);
+  uint64_t state;
+  int      slot = -1, w = -1;
+
+  if (size >= 1 && size <= 8 && (size & (size - 1)) == 0 && (address & 7) + size <= 8) {
+    value = address & ~7ull;
+    control |= (((1ull << size) - 1) << (address & 7)) << 5;
+  } else if (size > 8 && size <= (1ull << 31) && (size & (size - 1)) == 0 &&
+             (address & (size - 1)) == 0) {
+    value = address;
+    control |= (0xFFull << 5) | ((uint64_t)__builtin_ctzll(size) << 24);
+  } else
+    return kernel_error(0x4EB, "WatchSize:A watch is 1, 2, 4 or 8 bytes within a double word, "
+                               "or a power of two from 16 bytes to 2 GB aligned to its size");
+  /* Watch w has the CPU's watchpoint from the top down (c.debugpoints),
+   * known before it is set, so that a hit at once finds it. */
+  state = spinlock_acquire(&lock);
+  for (unsigned i = 0; i < debug_watchpoints_available() && w < 0; i++)
+    if (!watches[i].armed && !debug_every_has(debug_watchpoints_available() - 1 - i))
+      w = (int)i;
+  if (w >= 0) {
+    slot = (int)debug_watchpoints_available() - 1 - w;
+    watches[w].slot = slot;
+    watches[w].kind = kind;
+    watches[w].address = address;
+    watches[w].size = size;
+    watches[w].hits = 0;
+    __atomic_store_n(&watches[w].armed, true, __ATOMIC_RELEASE);
+  }
+  spinlock_release(&lock, state);
+  if (w < 0)
+    return kernel_error(0x4EA, "WatchNone:The CPU has no watchpoint left");
+  if (!debug_every_set((unsigned)slot, value, control)) {
+    watches[w].armed = false;
+    return kernel_error(0x4EA, "WatchNone:The CPU has no watchpoint left");
+  }
+  klog("watch: %d on &%llX, %llu bytes, %s, for every thread (CPU watchpoint %d)", w,
+       (unsigned long long)address, (unsigned long long)size, kind_name(kind), slot);
+  output_printf("Watch %d: &%llX, %llu bytes, %s, for every thread\n", w,
+                (unsigned long long)address, (unsigned long long)size, kind_name(kind));
+  return NULL;
+}
+
+static void off(int which)
+{
+  for (unsigned i = 0; i < WATCHES; i++)
+    if ((which < 0 || (unsigned)which == i) && watches[i].armed) {
+      watches[i].armed = false;
+      debug_every_clear((unsigned)watches[i].slot);
+      output_printf("Watch %u off\n", i);
+    }
+}
+
+static void peek(uint64_t address, uint64_t bytes)
+{
+  address &= ~7ull;
+  if (bytes > 512)
+    bytes = 512;
+  for (uint64_t a = address; a < address + bytes; a += 8) {
+    if ((a - address) % 32 == 0)
+      output_printf("%s&%016llX:", a == address ? "" : "\n", (unsigned long long)a);
+    if (readable(a)) {
+      uint64_t v;
+      memcpy(&v, (const void *)(uintptr_t)a, 8);
+      output_printf(" %016llX", (unsigned long long)v);
+    } else
+      output_string(" ----------------");
+  }
+  output_newline();
+}
+
+static void show_hit(unsigned n, bool registers)
+{
+  const hit_t *h = &hits[n];
+  unsigned     rt, rt2;
+
+  if (!__atomic_load_n(&h->done, __ATOMIC_ACQUIRE))
+    return;
+  rt = h->insn & 31u;
+  rt2 = (h->insn >> 10) & 31u;
+  output_printf("Hit %u: watch %u, %llu.%06llu s, CPU %u, thread %u \"%s\", task %u, at EL%u\n"
+                "  PC &%llX  X30 &%llX  SP &%llX  address &%llX\n",
+                n, h->watch, (unsigned long long)(h->when / 1000000000u),
+                (unsigned long long)(h->when / 1000u % 1000000u), h->cpu, h->thread, h->name,
+                h->task, h->el0 ? 0u : 1u, (unsigned long long)h->elr,
+                (unsigned long long)h->x[30], (unsigned long long)h->sp,
+                (unsigned long long)h->far);
+  if (h->insn_known)
+    output_printf("  instruction &%08X: X%u &%llX, X%u &%llX (Rt, Rt2 if a pair)\n", h->insn,
+                  rt, rt == 31 ? 0ull : (unsigned long long)h->x[rt], rt2,
+                  rt2 == 31 ? 0ull : (unsigned long long)h->x[rt2]);
+  if (h->old_known)
+    output_printf("  double word at &%llX before: &%016llX\n",
+                  (unsigned long long)(h->far & ~7ull), (unsigned long long)h->old);
+  if (registers)
+    for (unsigned i = 0; i < 31; i++)
+      output_printf("  X%-2u &%016llX%s", i, (unsigned long long)h->x[i],
+                    i % 3 == 2 || i == 30 ? "\n" : "");
+}
+
+static void list(void)
+{
+  unsigned count = __atomic_load_n(&hit_count, __ATOMIC_ACQUIRE);
+
+  for (unsigned i = 0; i < WATCHES; i++)
+    if (watches[i].size != 0) {
+      output_printf("Watch %u: &%llX, %llu bytes, %s, %s, %llu hit%s; now:", i,
+                    (unsigned long long)watches[i].address,
+                    (unsigned long long)watches[i].size, kind_name(watches[i].kind),
+                    watches[i].armed ? "on" : "off", (unsigned long long)watches[i].hits,
+                    watches[i].hits == 1 ? "" : "s");
+      if (readable(watches[i].address & ~7ull)) {
+        uint64_t v;
+        memcpy(&v, (const void *)(uintptr_t)(watches[i].address & ~7ull), 8);
+        output_printf(" &%016llX\n", (unsigned long long)v);
+      } else
+        output_string(" not mapped\n");
+    }
+  for (unsigned n = 0; n < count && n < HITS; n++)
+    show_hit(n, false);
+  if (count > HITS)
+    output_printf("%u more hits not kept\n", count - HITS);
+  if (count == 0)
+    output_string("No hits\n");
+}
+
+const os_error_t *cmd_watch(const char *tail, unsigned count)
+{
+  const char *after;
+  uint64_t    address, size = 8, n;
+  unsigned    kind = DEBUG_POINT_WRITE;
+
+  (void)count;
+  while (*tail == ' ')
+    tail++;
+  if ((unsigned char)*tail < ' ') {
+    list();
+    return NULL;
+  }
+  if (*tail == '-') {
+    if (cli_match(tail + 1, "Off", &after)) {
+      off(number(&after, &n) ? (int)n : -1);
+      return NULL;
+    }
+    if (cli_match(tail + 1, "Peek", &after) && number(&after, &address)) {
+      if (!number(&after, &n))
+        n = 64;
+      peek(address, n);
+      return NULL;
+    }
+    if (cli_match(tail + 1, "Hit", &after) && number(&after, &n) && n < HITS) {
+      show_hit((unsigned)n, true);
+      return NULL;
+    }
+    return kernel_error(0xDC, SYNTAX);
+  }
+  after = tail;
+  if (!number(&after, &address))
+    return kernel_error(0xDC, SYNTAX);
+  (void)number(&after, &size);
+  while (*after == ' ')
+    after++;
+  if (*after == '-') {
+    if (cli_match(after + 1, "Read", &after))
+      kind = DEBUG_POINT_READ;
+    else if (cli_match(after + 1, "Any", &after))
+      kind = DEBUG_POINT_EITHER;
+    else
+      return kernel_error(0xDC, SYNTAX);
+  }
+  return arm(address, size, kind);
+}

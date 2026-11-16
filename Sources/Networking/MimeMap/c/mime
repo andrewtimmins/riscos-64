@@ -1,0 +1,1030 @@
+/*
+ * Copyright (c) 2014, RISC OS Open Ltd
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *     * Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *     * Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions and the following disclaimer in the
+ *       documentation and/or other materials provided with the distribution.
+ *     * Neither the name of RISC OS Open Ltd nor the names of its contributors
+ *       may be used to endorse or promote products derived from this software
+ *       without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/* mime.c: MimeMap, ported from 32-bit RISC OS's Networking.MimeMap c.mime
+ * (0.19): the mapping file's lines read as the original reads them, the
+ * same lookups in the same order, the same SWI (MimeMap_Translate,
+ * &50B00, its formats in h.mime), commands and errors.  What differs here,
+ * and why:
+ *
+ *   - The file is read whole through OS_Find and OS_GBPB and taken a line
+ *     at a time as fgets takes it (at most MAX_LINE - 1 characters, the
+ *     newline kept), because the C library's fopen here takes POSIX names
+ *     and the file is named as RISC OS names files (<Inet$MimeMappings>,
+ *     normally InetDBase:MimeMap).  The original's strtok is a tokeniser
+ *     of the module's own with the same rules (next_token), since several
+ *     threads may be in the module at once.
+ *   - The module is SMP-safe.  The list is reference counted: a lookup
+ *     takes the current list with a spin lock held for a few instructions
+ *     only, and a list a reread has replaced is freed by the last caller
+ *     still using it.  Nothing is written to a caller's memory, printed or
+ *     asked of another module with the lock held.
+ *   - Registers are 64 bits (Doc.Interface.ABI): R0 and R2 (the formats)
+ *     and R1 for MMM_TYPE_RISCOS (a file type) are 32-bit values, and R3
+ *     for MMM_TYPE_RISCOS out is zero-extended; the buffers are addresses.
+ *     For MMM_TYPE_DOT_EXTNS, [R3] is a pointer to the entry's array of
+ *     pointers, 64 bits each; a 32-bit caller is given an array of 32-bit
+ *     pointers to copies of the strings by the Translator's bridge
+ *     (Programmer.Translator c.bridge), which it can read.
+ *   - The wildcarded file type's answer is made in the caller's frame,
+ *     not in one static entry.
+ *   - The Messages are always in ResourceFS (Doc.Interface.Desktop,
+ *     modules carry their own resources); before MessageTrans has them
+ *     an error is its English (the C library's messages.h). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ctype.h"
+#include "kernel.h"
+#include "messages.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "MimeMapHdr.h"
+#include "mime.h"
+
+const void *Resources(void);
+
+#define FSControl_ReadFileType       18   /* hdr.FSNumbers and Interface.HighFSI */
+#define FSControl_FileTypeFromString 31
+#define OSFind_OpenIn                0x40
+#define open_nopath                  0x03
+#define open_nodir                   0x04
+#define open_mustopen                0x08
+#define OSFile_ReadInfo              5
+#define object_file                  1
+
+/* A list read from the file, and how many callers are using it. */
+typedef struct
+{
+	mimeentry_t *head;
+	unsigned     users;
+} mimelist_t;
+
+static mimelist_t       *current;          /* NULL: not read */
+static uint32_t          last_load, last_exec;
+static volatile int      lock_word;
+static messages_t        messages = MESSAGES_INIT("Resources:$.Resources.MimeMap.Messages");
+
+/* The English of each error, for before MessageTrans has the file. */
+static const char *const error_text[] =
+{
+	"E00:Cannot open MIME mapping file",
+	"E01:Unrecognised parameter",
+	"E02:No MIME mapping found",
+};
+
+static void lock(void)
+{
+	while (__atomic_exchange_n(&lock_word, 1, __ATOMIC_ACQUIRE) != 0)
+		while (__atomic_load_n(&lock_word, __ATOMIC_RELAXED) != 0)
+			;
+}
+
+static void unlock(void)
+{
+	__atomic_store_n(&lock_word, 0, __ATOMIC_RELEASE);
+}
+
+/*
+ * International support functions
+ */
+static const char *intl_lookup(const char *token_default, char *string, size_t size)
+{
+	return messages_text(&messages, token_default, string, size, NULL);
+}
+
+static _kernel_oserror *intl_error(uint32_t which)
+{
+	return messages_error(&messages, (int)(which + ErrorBase_ANTMimeMap), error_text[which],
+	                      NULL, NULL);
+}
+
+/*
+ * String support functions
+ */
+static int16_t stricmp(const char *a, const char *b)
+{
+	while (*a && *b && (toupper((unsigned char)*a) == toupper((unsigned char)*b)))
+	{
+		a++;
+		b++;
+	}
+
+	return (int16_t)(*a - *b);
+}
+
+static char *dupe_string(const char *s)
+{
+	char *dupe;
+
+	dupe = malloc(strlen(s) + 1);
+	if (dupe != NULL)
+	{
+		strcpy(dupe, s);
+	}
+
+	return dupe;
+}
+
+/* strtok's rules: skip the delimiters, take what follows up to the next
+ * one, which is overwritten with a terminator; NULL when nothing is
+ * left.  s is the string the first time, then NULL with *save kept. */
+static char *next_token(char *s, const char *delims, char **save)
+{
+	char *end;
+
+	if (s == NULL)
+	{
+		s = *save;
+	}
+	if (s == NULL)
+	{
+		return NULL;
+	}
+	s += strspn(s, delims);
+	if (*s == 0)
+	{
+		*save = NULL;
+		return NULL;
+	}
+	end = s + strcspn(s, delims);
+	if (*end != 0)
+	{
+		*end++ = 0;
+		*save = end;
+	}
+	else
+	{
+		*save = NULL;
+	}
+	return s;
+}
+
+/*
+ * Module functions
+ */
+static bool mime_flags_ok(const mimeentry_t *entry, mimeflag_t flags)
+{
+	if ((flags & MAPPING_HAS_VALID_MIME) &&
+	    ((entry->major[0] == '*') || (entry->minor[0] == '*')))
+	{
+		return false;
+	}
+
+	if ((flags & MAPPING_HAS_VALID_DOT_EXTN) &&
+	    (entry->num_exts == 0))
+	{
+		return false;
+	}
+
+	if ((flags & MAPPING_HAS_VALID_RISCOS) &&
+	    ((entry->filetype == MAPPING_FILETYPE_WILDCARDED) ||
+	     (entry->filetype == MAPPING_FILETYPE_INVALID)))
+	{
+		return false;
+	}
+
+	return true;
+}
+
+static void mime_print_mimeentry_t(const mimeentry_t *entry)
+{
+	char text[48];
+
+	printf("%s: %s/%s, ", intl_lookup("Mt:MIME type", text, sizeof text), entry->major,
+	       entry->minor);
+	printf("%s: &%03X\n", intl_lookup("Rt:RISC OS file type", text, sizeof text),
+	       entry->filetype);
+	if (entry->num_exts && (entry->exts != NULL))
+	{
+		size_t i;
+
+		printf("%s:\n", intl_lookup("Ex:Extensions", text, sizeof text));
+		for (i = 0; i < entry->num_exts; i++)
+		{
+			printf("\t%s", entry->exts[i]);
+		}
+		printf("\n");
+	}
+}
+
+static void mime_free_mimeentry_t(mimeentry_t *entry)
+{
+	if (entry->major != NULL)
+	{
+		free(entry->major);
+	}
+	if (entry->minor != NULL)
+	{
+		free(entry->minor);
+	}
+	if (entry->exts != NULL)
+	{
+		size_t i;
+
+		for (i = 0; i < entry->num_exts; i++)
+		{
+			if (entry->exts[i] != NULL)
+			{
+				free(entry->exts[i]);
+			}
+		}
+		free(entry->exts);
+	}
+
+	/* And drop the structure itself */
+	free(entry);
+}
+
+static void mime_free_list(mimelist_t *list)
+{
+	mimeentry_t *entry, *temp;
+
+	for (entry = list->head; entry; )
+	{
+		temp = entry->next;
+		mime_free_mimeentry_t(entry);
+		entry = temp;
+	}
+	free(list);
+}
+
+/* The current list, for a caller to use until list_release. */
+static mimelist_t *list_take(void)
+{
+	mimelist_t *list;
+
+	lock();
+	list = current;
+	if (list != NULL)
+	{
+		list->users++;
+	}
+	unlock();
+	return list;
+}
+
+static void list_release(mimelist_t *list)
+{
+	bool drop;
+
+	if (list == NULL)
+	{
+		return;
+	}
+	lock();
+	drop = (--list->users == 0) && (list != current);
+	unlock();
+	if (drop)
+	{
+		mime_free_list(list);
+	}
+}
+
+/* The new list in place of the current one, which goes when its last
+ * user has finished with it. */
+static void list_replace(mimelist_t *list)
+{
+	mimelist_t *old;
+	bool        drop;
+
+	lock();
+	old = current;
+	current = list;
+	drop = (old != NULL) && (old->users == 0);
+	unlock();
+	if (drop)
+	{
+		mime_free_list(old);
+	}
+}
+
+/* The file, whole, terminated: OS_Find (OpenIn, no path, not a directory,
+ * must exist) and OS_GBPB 4. */
+static char *load_file(const char *name, size_t *length)
+{
+	long  fh = 0, extent = 0, unread = 0;
+	char *data;
+
+	if ((_swix(OS_Find, _INR(0, 2) | _OUT(0),
+	           (long)(OSFind_OpenIn | open_nopath | open_nodir | open_mustopen), name, 0L,
+	           &fh) != NULL) || (fh == 0))
+	{
+		return NULL;
+	}
+	data = NULL;
+	if ((_swix(OS_Args, _INR(0, 1) | _OUT(2), 2L, fh, &extent) == NULL) && (extent >= 0))
+	{
+		data = malloc((size_t)extent + 1);
+	}
+	if ((data != NULL) && (extent > 0) &&
+	    (_swix(OS_GBPB, _INR(0, 3) | _OUT(3), 4L, fh, data, extent, &unread) != NULL))
+	{
+		free(data);
+		data = NULL;
+	}
+	(void)_swix(OS_Find, _INR(0, 1), 0L, fh);
+	if (data != NULL)
+	{
+		*length = (size_t)(extent - unread);
+		data[*length] = 0;
+	}
+	return data;
+}
+
+/* fgets on the file in memory: at most size - 1 characters, up to and
+ * including a newline; NULL at the end. */
+static char *next_line(char *buffer, int size, const char *data, size_t length, size_t *at)
+{
+	int n = 0;
+
+	if (*at >= length)
+	{
+		return NULL;
+	}
+	while ((n < size - 1) && (*at < length))
+	{
+		char c = data[(*at)++];
+
+		buffer[n++] = c;
+		if (c == '\n')
+		{
+			break;
+		}
+	}
+	buffer[n] = 0;
+	return buffer;
+}
+
+static _kernel_oserror *mime_read_file(const char *name)
+{
+	_kernel_oserror *err;
+	mimelist_t *list;
+	mimeentry_t *entry, *list_end = NULL;
+	char buffer[MAX_LINE];
+	char *data;
+	size_t i, length = 0, at = 0;
+
+	data = load_file(name, &length);
+	if (data == NULL)
+	{
+		return intl_error(ERR_BAD_FILE);
+	}
+
+	/* Drop the current list, now we're sure the file exists */
+	list = malloc(sizeof(*list));
+	if (list == NULL)
+	{
+		free(data);
+		return NULL;
+	}
+	list->head = NULL;
+	list->users = 0;
+
+	while (next_line(buffer, MAX_LINE, data, length, &at) != NULL)
+	{
+		char *p, *type, *ext, *save = NULL;
+		char *major, *minor;
+		char *exts[MAX_EXTS];
+
+		p = buffer;
+
+		/* Trim leading spaces */
+		while (isspace((unsigned char)*p))
+		{
+			p++;
+		}
+
+		/* Ignore comment lines */
+		if (*p == '#')
+		{
+			continue;
+		}
+
+		/* Split */
+		major = next_token(p, "/", &save);
+		minor = next_token(NULL, " \t", &save);
+		type  = next_token(NULL, " \t\n", &save);
+		ext   = next_token(NULL, " \t\n", &save);
+
+		/* Make sure the minimun number of columns were specified */
+		if ((major == NULL) || (minor == NULL) || (type == NULL))
+		{
+			continue;
+		}
+
+		/* Add this as a new entry to the list */
+		entry = malloc(sizeof(*entry));
+		if (entry == NULL)
+		{
+			break;
+		}
+
+		entry->major = dupe_string(major);
+		entry->minor = dupe_string(minor);
+		entry->num_exts = 0;
+		entry->exts = NULL;
+		entry->next = NULL;
+
+		if (list_end != NULL)
+		{
+			/* List already exists case, append */
+			list_end->next = entry;
+			list_end = entry;
+		}
+		else
+		{
+			/* List creation case */
+			list->head = list_end = entry;
+		}
+
+		if (type[0] == '*')
+		{
+			entry->filetype = MAPPING_FILETYPE_WILDCARDED;
+		}
+		else
+		{
+			long value = 0;
+
+			/* Assume the tokeniser gave the type in the first column */
+			err = _swix(OS_FSControl, _INR(0,1) | _OUT(2),
+			            (long)FSControl_FileTypeFromString, type,
+			            &value);
+
+			if ((err != NULL) && (ext != NULL) && (ext[0] != '.'))
+			{
+				/* Try next column if it's not a dotted extension */
+				err = _swix(OS_FSControl, _INR(0,1) | _OUT(2),
+				            (long)FSControl_FileTypeFromString, ext,
+				            &value);
+
+				/* So there's no dotted extension */
+				ext = NULL;
+			}
+
+			if (err != NULL)
+			{
+				entry->filetype = MAPPING_FILETYPE_INVALID;
+			}
+			else
+			{
+				entry->filetype = (uint32_t)value;
+			}
+		}
+
+		i = 0;
+		do
+		{
+			if ((ext != NULL) && (ext[0] == '.'))
+			{
+				/* Another dotted extension to remember */
+				exts[i++] = dupe_string(&ext[1]);
+			}
+
+			/* Optionally more dotted extensions */
+			ext = next_token(NULL, " \t\n", &save);
+		} while ((i < MAX_EXTS) && (ext != NULL));
+
+		entry->num_exts = i;
+
+		/* Count of pointers now known */
+		entry->exts = NULL;
+		if (i)
+		{
+			entry->exts = malloc(i * sizeof(char *));
+			if (entry->exts)
+			{
+				memcpy(entry->exts, exts, i * sizeof(char *));
+			}
+			else
+			{
+				entry->num_exts = 0;
+			}
+		}
+	}
+
+	free(data);
+	list_replace(list);
+
+	return NULL;
+}
+
+static _kernel_oserror *mime_read_file_if_changed(const char *name)
+{
+	_kernel_oserror *err;
+	long object = 0, load = 0, exec = 0;
+	bool changed;
+
+	err = _swix(OS_File, _INR(0,1) | _OUT(0) | _OUTR(2,3),
+	            (long)OSFile_ReadInfo, name,
+	            &object, &load, &exec);
+	if ((err != NULL) || (object != object_file))
+	{
+		return intl_error(ERR_BAD_FILE);
+	}
+
+	lock();
+	changed = ((uint32_t)load != last_load) || ((uint32_t)exec != last_exec);
+	last_load = (uint32_t)load;
+	last_exec = (uint32_t)exec;
+	unlock();
+	if (changed)
+	{
+		return mime_read_file(MAPPING_FILE);
+	}
+
+	return NULL;
+}
+
+static _kernel_oserror *mime_read_file_if_not_inited(const char *name)
+{
+	mimelist_t *list = list_take();
+	bool empty = (list == NULL) || (list->head == NULL);
+
+	list_release(list);
+	if (empty)
+	{
+		return mime_read_file(name);
+	}
+
+	return NULL;
+}
+
+static const mimeentry_t *mime_lookup_by_mime(const mimelist_t *list, const char *mime,
+                                              mimeflag_t flags)
+{
+	const mimeentry_t *entry;
+	char *major, *minor, *save = NULL;
+	char buffer[MAX_LINE];
+
+	strncpy(buffer, mime, MAX_LINE); buffer[MAX_LINE - 1] = 0;
+	major = next_token(buffer, "/", &save);
+	minor = next_token(NULL, " \t\r\n", &save);
+
+	if ((major == NULL) || (minor == NULL))
+	{
+		return NULL;
+	}
+
+	for (entry = list->head; entry != NULL; entry = entry->next)
+	{
+		if (mime_flags_ok(entry, flags))
+		{
+			if (entry->major[0] == '*')
+			{
+				/* Wildcarded major matches absolutely anything.
+				 * There should only be one of these in the
+				 * mapping as the 'catch all' entry.
+				 */
+				return entry;
+			}
+			if (stricmp(major, entry->major) == 0)
+			{
+				/* Matched major */
+				if ((entry->minor[0] == '*') || (stricmp(minor, entry->minor) == 0))
+				{
+					/* Wildcarded minor or match minor -> match! */
+					return entry;
+				}
+			}
+		}
+	}
+
+	return NULL;
+}
+
+/* result: the entry, or for a wildcarded type an entry made for the
+ * answer (the original's static one). */
+static const mimeentry_t *mime_lookup_by_ft(const mimelist_t *list, uint32_t filetype,
+                                            mimeflag_t flags, mimeentry_t *result)
+{
+	const mimeentry_t *entry;
+
+	for (entry = list->head; entry != NULL; entry = entry->next)
+	{
+		if ((flags == MAPPING_HAS_VALID_RISCOS) || mime_flags_ok(entry, flags))
+		{
+			if (entry->filetype == filetype)
+			{
+				return entry;
+			}
+			if (entry->filetype == MAPPING_FILETYPE_WILDCARDED)
+			{
+				/* Matched any, fake up a MIME list entry for the return */
+				*result = *entry;
+				result->filetype = filetype;
+
+				return result;
+			}
+		}
+	}
+
+	return NULL;
+}
+
+static const mimeentry_t *mime_lookup_by_ftname(const mimelist_t *list, const char *type,
+                                                mimeflag_t flags, mimeentry_t *result)
+{
+	long value = 0;
+	_kernel_oserror *err;
+
+	err = _swix(OS_FSControl, _INR(0,1) | _OUT(2),
+	        (long)FSControl_FileTypeFromString, type,
+	        &value);
+	if (err != NULL)
+	{
+		return NULL;
+	}
+	else
+	{
+		return mime_lookup_by_ft(list, (uint32_t)value, flags, result);
+	}
+}
+
+static const mimeentry_t *mime_lookup_by_ext(const mimelist_t *list, const char *ext,
+                                             mimeflag_t flags)
+{
+	const mimeentry_t *entry;
+
+	if (ext[0] == '.')
+	{
+		ext++;
+	}
+
+	for (entry = list->head; entry != NULL; entry = entry->next)
+	{
+		size_t i;
+
+		for (i = 0; i < entry->num_exts; i++)
+		{
+			if (mime_flags_ok(entry, flags) &&
+			    (stricmp(ext, entry->exts[i]) == 0))
+			{
+				return entry;
+			}
+		}
+	}
+
+	return NULL;
+}
+
+/* The caller's string, copied (at most MAX_LINE - 1 characters), so that
+ * nothing of the caller's is read twice. */
+static void copy_in(char *to, const char *from)
+{
+	size_t n = 0;
+
+	while ((n < MAX_LINE - 1) && (from[n] != 0))
+	{
+		to[n] = from[n];
+		n++;
+	}
+	to[n] = 0;
+}
+
+/* SWI MimeMap_Translate
+ * => R0 = input format
+ *    R1 = input buffer pointer (or actual value for input type MMM_TYPE_RISCOS)
+ *    R2 = output format
+ *    R3 = output buffer pointer (or undefined for output type MMM_TYPE_RISCOS)
+ * <= R0 = error and V set, else preserved
+ *    R3 = output value for MMM_TYPE_RISCOS, else preserved
+ *    R4 = number of extensions returned for output format MMM_TYPE_DOT_EXTNS, else preserved
+ */
+static _kernel_oserror *mime_translate_swi(_kernel_swi_regs *r)
+{
+	mimeflag_t   flags;
+	const mimeentry_t *entry = NULL;
+	mimeentry_t  result;
+	mimelist_t  *list;
+	uint32_t     in = (uint32_t)r->r[0], out = (uint32_t)r->r[2];
+	char         input[MAX_LINE];
+	char         answer[MAX_LINE];
+	uint32_t     filetype = 0;
+	char       **exts = NULL;
+	size_t       num_exts = 0;
+
+	mime_read_file_if_not_inited(MAPPING_FILE);
+
+	switch(out)
+	{
+		case MMM_TYPE_RISCOS:
+		case MMM_TYPE_RISCOS_STRING:
+			flags = MAPPING_HAS_VALID_RISCOS;
+			break;
+
+		case MMM_TYPE_MIME:
+			flags = MAPPING_HAS_VALID_MIME;
+			break;
+
+		case MMM_TYPE_DOT_EXTN:
+			flags = MAPPING_HAS_VALID_DOT_EXTN;
+			break;
+
+		default:
+			flags = MAPPING_HAS_NO_CHECKS;
+			break;
+	}
+
+	switch (in)
+	{
+		case MMM_TYPE_RISCOS:
+			break;
+
+		case MMM_TYPE_RISCOS_STRING:
+		case MMM_TYPE_MIME:
+		case MMM_TYPE_DOT_EXTN:
+			copy_in(input, (const char *)(uintptr_t)r->r[1]);
+			break;
+
+		case MMM_TYPE_DOT_EXTNS:
+		default:
+			/* Nonsensical as an input format */
+			return intl_error(ERR_BAD_REASON);
+	}
+
+	list = list_take();
+	if (list != NULL)
+	{
+		switch(in)
+		{
+			case MMM_TYPE_RISCOS:
+				entry = mime_lookup_by_ft(list, (uint32_t)r->r[1], flags, &result);
+				break;
+
+			case MMM_TYPE_RISCOS_STRING:
+				entry = mime_lookup_by_ftname(list, input, flags, &result);
+				break;
+
+			case MMM_TYPE_MIME:
+				entry = mime_lookup_by_mime(list, input, flags);
+				break;
+
+			case MMM_TYPE_DOT_EXTN:
+				entry = mime_lookup_by_ext(list, input, flags);
+				break;
+		}
+	}
+
+	if (entry == NULL)
+	{
+		list_release(list);
+		return intl_error(ERR_LOOKUP_FAILED);
+	}
+
+	/* What the answer needs from the entry, while the list is ours. */
+	filetype = entry->filetype;
+	answer[0] = 0;
+	if (out == MMM_TYPE_MIME)
+	{
+		snprintf(answer, sizeof answer, "%s/%s", entry->major, entry->minor);
+	}
+	else if ((out == MMM_TYPE_DOT_EXTN) && (entry->num_exts != 0))
+	{
+		snprintf(answer, sizeof answer, "%s", entry->exts[0]);
+	}
+	exts = entry->exts;
+	num_exts = entry->num_exts;
+	list_release(list);
+
+	switch(out)
+	{
+		case MMM_TYPE_RISCOS:
+			r->r[3] = (long)filetype;
+			break;
+
+		case MMM_TYPE_RISCOS_STRING:
+			{
+				long  value[2] = { 0, 0 };
+				char  type[12];
+
+				if (_swix(OS_FSControl, _IN(0) | _IN(2) | _OUTR(2,3),
+				          (long)FSControl_ReadFileType, (long)filetype,
+				          &value[0], &value[1]) == NULL)
+				{
+					/* Shorten to a C string, or 8 characters */
+					for (unsigned k = 0; k < 4; k++)
+					{
+						type[k] = (char)((uint32_t)value[0] >> (8 * k));
+						type[4 + k] = (char)((uint32_t)value[1] >> (8 * k));
+					}
+					type[8] = ' ';
+					*strchr(type, ' ') = 0;
+					strcpy((char *)(uintptr_t)r->r[3], type);
+				}
+				else
+				{
+					/* No name, give hex */
+					sprintf((char *)(uintptr_t)r->r[3], "&%03X", filetype);
+				}
+			}
+			break;
+
+		case MMM_TYPE_MIME:
+		case MMM_TYPE_DOT_EXTN:
+			strcpy((char *)(uintptr_t)r->r[3], answer);
+			break;
+
+		case MMM_TYPE_DOT_EXTNS:
+			*(char ***)(uintptr_t)r->r[3] = exts;
+			r->r[4] = (long)num_exts;
+			break;
+	}
+
+	return NULL;
+}
+
+_kernel_oserror *mime_init(const char *cmd_tail, int podule_base, void *pw)
+{
+	(void)cmd_tail;
+	(void)podule_base;
+	(void)pw;
+
+	/* Wipe static state */
+	current = NULL;
+	last_load = last_exec = 0;
+
+	resourcefiles_register(Resources());
+
+	/* Try loading a mapping, silently fail if not there */
+	(void)mime_read_file_if_changed(MAPPING_FILE);
+
+	return NULL;
+}
+
+_kernel_oserror *mime_final(int fatal, int podule, void *pw)
+{
+	mimelist_t *list;
+
+	(void)fatal;
+	(void)podule;
+	(void)pw;
+
+	lock();
+	list = current;
+	current = NULL;
+	unlock();
+	if (list != NULL)
+	{
+		mime_free_list(list);
+	}
+
+	messages_close(&messages);
+	resourcefiles_deregister(Resources());
+
+	return NULL;
+}
+
+/* *MimeMap with no argument lists every mapping; with one, the mapping
+ * for a hex type (&xxx), a dotted extension, a MIME type or a type's
+ * name, in that order of trying. */
+static _kernel_oserror *mime_map_command(const char *arg_string, int argc)
+{
+	const mimeentry_t *entry;
+	mimeentry_t result;
+	mimelist_t *list;
+	char copy[MAX_LINE];
+	char *save = NULL;
+	size_t n = 0;
+
+	mime_read_file_if_not_inited(MAPPING_FILE);
+	list = list_take();
+	if (argc == 0)
+	{
+		/* Show all mappings */
+		for (entry = (list != NULL) ? list->head : NULL; entry != NULL; entry = entry->next)
+		{
+			mime_print_mimeentry_t(entry);
+		}
+		list_release(list);
+		return NULL;
+	}
+
+	/* The tail ends at a control character. */
+	while ((n < MAX_LINE - 1) && ((unsigned char)arg_string[n] >= ' '))
+	{
+		copy[n] = arg_string[n];
+		n++;
+	}
+	copy[n] = 0;
+
+	entry = NULL;
+	if (list != NULL)
+	{
+		if (copy[0] == '.')
+		{
+			/* Dotted extension entered */
+			char *ext = next_token(&copy[1], " \t\r\n", &save);
+
+			entry = (ext != NULL) ? mime_lookup_by_ext(list, ext, MAPPING_HAS_NO_CHECKS) : NULL;
+		}
+		else if (copy[0] == '&')
+		{
+			char *p;
+			uint32_t value;
+
+			/* Hex filetype entered */
+			p = next_token(&copy[1], " \t\r\n", &save);
+			value = (p != NULL) ? (uint32_t)strtoul(p, &p, 16) : 0;
+			entry = mime_lookup_by_ft(list, value, MAPPING_HAS_NO_CHECKS, &result);
+		}
+		else
+		{
+			char *word = next_token(copy, " \t\r\n", &save);
+
+			if (word == NULL)
+			{
+				entry = NULL;
+			}
+			else if (strchr(word, '/'))
+			{
+				/* MIME type entered */
+				entry = mime_lookup_by_mime(list, word, MAPPING_HAS_NO_CHECKS);
+			}
+			else
+			{
+				/* Last ditch attempt as a filetype name */
+				entry = mime_lookup_by_ftname(list, word, MAPPING_HAS_NO_CHECKS, &result);
+			}
+		}
+	}
+	if (entry != NULL)
+	{
+		/* Got a match for the type deduced */
+		mime_print_mimeentry_t(entry);
+		list_release(list);
+		return NULL;
+	}
+	list_release(list);
+	return intl_error(ERR_LOOKUP_FAILED);
+}
+
+_kernel_oserror *mime_cli_handler(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+	(void)pw;
+
+	switch (cmd_no)
+	{
+		case CMD_MimeMap:
+			return mime_map_command(arg_string, argc);
+
+		case CMD_ReadMimeMap:
+			return mime_read_file_if_changed(MAPPING_FILE);
+	}
+
+	return NULL;
+}
+
+_kernel_oserror *mime_swi_handler(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+	(void)pw;
+
+	switch (swi_offset)
+	{
+		case MimeMap_Translate - MimeMap_00:
+			return mime_translate_swi(r);
+
+		default:
+			return error_BAD_SWI;
+	}
+}
+
+void mime_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+	(void)pw;
+
+	/* Reregister the messages */
+	resourcefiles_service(service_number, r, Resources());
+}

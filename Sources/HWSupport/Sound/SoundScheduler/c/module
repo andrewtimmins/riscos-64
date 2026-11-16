@@ -1,0 +1,691 @@
+/*
+ * Copyright 1996 Acorn Computers Ltd
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* SoundScheduler: level 2 of the sound system, the queue of things to do
+ * at a beat and the tempo, RISC OS 5.30's module (HWSupport.Sound.Sound2
+ * s.Sound2, "s.Sound2" below) in C: Sound_QInit to Sound_QInterface,
+ * *Tempo and *QSound, and the dispatcher SoundDMA calls before each
+ * buffer.
+ *
+ * The queue is 5.30's to the element: a wheel of 256 time slots, each a
+ * chain of buckets with a time relative to the one before and a list of
+ * events, every bucket and event taken from a free stack carved from an
+ * 8 KB area of 16-byte elements (so Sound_QFree and "queue full" come out
+ * as on 5.30).  Here the elements are numbered rather than addressed (an
+ * event's code pointer needs 8 bytes), and a spin lock stands where 5.30
+ * turns interrupts off; it is never held while an event is dispatched.
+ * An event's code must be native (h.soundsys sound_native_code): one
+ * that is not, a 32-bit program's, is dropped. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "SoundSchedulerHdr.h"
+#include "soundsys.h"
+
+const void *Resources(void);
+
+#define MESSAGES_FILE "Resources:$.Resources.SoundSched.Messages"
+
+#define ErrorNumber_BadSoundParameter 0x20000
+#define ErrorNumber_BadSoundChannel   0x20001
+#define ErrorNumber_NoSuchSWI         0x1E6
+#define Event_Sound                   12
+#define AUTO                          0x4F545541u
+
+/* s.Sound2's sizes. */
+#define QDataSize     8192
+#define DefaultTempo  0x1000
+#define NBuckets      256
+#define QWrap         NBuckets
+#define TimeBucketEnd 1072                /* 11 words, QSPARE, 256 links: (16 - (1036 MOD 16)) */
+#define ELEMENTS      ((QDataSize - TimeBucketEnd) / 16)   /* 445 */
+#define QFullError    (-1)
+
+#define NIL UINT32_MAX                    /* SoundSystemNIL, as an element number */
+
+/* An element: a bucket (link, time, head, tail) or an event (link, the
+ * control word, data 0 and 1), or free (link).  The wheel's slots are
+ * elements too, whose link alone is used: element numbers ELEMENTS and
+ * up are the 256 slots. */
+typedef struct {
+  uint32_t link;                          /* BucketLink, EventLink, FreeLink */
+  uint32_t time;                          /* BucketTime */
+  uint32_t head, tail;                    /* BucketHead, BucketTail */
+  uint64_t sched;                         /* EventSched: R1 */
+  uint32_t data0, data1;                  /* EventData0, EventData1 */
+} element_t;
+
+static element_t elements[ELEMENTS + NBuckets];
+#define SLOT(n) (ELEMENTS + (n))
+
+/* The header (s.Sound2 QCodePtr to FreeStack). */
+static sound_level2_t level2;             /* QCodePtr */
+static uint32_t q_size = QDataSize;       /* QSize */
+static int32_t  q_tempo_in_cs;            /* QTempoInCS */
+static uint32_t q_tempo;                  /* QTempo: tempo low 16, phase high */
+static int32_t  q_last;                   /* QLast */
+static uint32_t q_beat_count;             /* QBeatCount */
+static uint32_t q_beat;                   /* QBeat */
+static int32_t  q_depth;                  /* QDepth */
+static int32_t  time_slot;                /* TimeSlot: -ve in the middle of a QInit */
+static uint32_t free_stack;               /* FreeStack */
+
+static uint64_t messages[4];
+static bool     messages_open;
+static uint64_t dropped;                  /* events whose code was not native */
+
+/* --- the lock ---------------------------------------------------------------- */
+
+static volatile uint32_t lock_word;
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&lock_word, 1u, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&lock_word, __ATOMIC_RELAXED) != 0)
+      sound_cpu_relax();
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&lock_word, 0u, __ATOMIC_RELEASE);
+}
+
+static _kernel_oserror *error(uint32_t number, const char *token, const char *fallback)
+{
+  static _kernel_oserror fixed;
+  struct {
+    uint32_t number;
+    char     token[8];
+  } block;
+
+  block.number = number;
+  strncpy(block.token, token, sizeof block.token - 1);
+  block.token[sizeof block.token - 1] = 0;
+  if (messages_open) {
+    _kernel_oserror *e = _swix(MessageTrans_ErrorLookup, _INR(0, 3), &block, messages, 0L, 0L);
+    if (e != NULL && e->errnum == (int)number)
+      return e;
+  }
+  fixed.errnum = (int)number;
+  strncpy(fixed.errmess, fallback, sizeof fixed.errmess - 1);
+  return &fixed;
+}
+
+/* --- the tempo (s.Sound2 RecalcTempo) ------------------------------------------ */
+
+/* The QTempo value for tempo in cs, the buffer's size and the rate
+ * (Hz/1024, or 0 to use the period): QTempoInCS*bufsize*1024*100/rate,
+ * or *period/10000; clamped to &F000. */
+static uint32_t tempo_for(int32_t in_cs, uint32_t bufsize, uint32_t numerator, uint32_t rate)
+{
+  uint64_t product = (uint64_t)(uint32_t)((uint32_t)in_cs * bufsize) * numerator;
+  uint64_t result = rate != 0 ? product / rate : 0;
+
+  return result >= 0xF000 ? 0xF000 : (uint32_t)result;
+}
+
+static void set_tempo_low(uint32_t value)
+{
+  q_tempo = (q_tempo & 0xFFFF0000u) | (value & 0xFFFFu);   /* preserving phase */
+}
+
+/* RecalcTempo from label 01: state is the auto tuning state (2 on). */
+static void recalc_from_state(uint32_t state)
+{
+  long     mode = 0, rate = 0, size = 0, period = 0;
+  uint32_t value;
+
+  if (state != 2)
+    goto fallback;
+  if (_swix(Sound_Mode, _IN(0) | _OUT(0), 0L, &mode) != NULL || mode != 1)
+    rate = 0;
+  else
+    (void)_swix(Sound_SampleRate, _IN(0) | _OUT(2), 1L, &rate);
+  if (_swix(Sound_Configure, _INR(0, 4) | _OUTR(1, 2), 0L, 0L, 0L, 0L, 0L, &size, &period) !=
+          NULL ||
+      (size | period) == 0)
+    goto fallback;
+  lock();
+  if (rate != 0)
+    value = tempo_for(q_tempo_in_cs, (uint32_t)size, 1024 * 100, (uint32_t)rate);
+  else
+    value = tempo_for(q_tempo_in_cs, (uint32_t)size, (uint32_t)period, 10000);
+  set_tempo_low(value);
+  unlock();
+  return;
+fallback:
+  /* "Just fall back to the assumption that 1 buffer = 1 cs" */
+  lock();
+  set_tempo_low((uint32_t)q_tempo_in_cs);
+  unlock();
+}
+
+static void recalc_tempo(void)
+{
+  long r0 = AUTO, r1 = 0;
+
+  if (_swix(Sound_Tuning, _INR(0, 1) | _OUTR(0, 1), (long)AUTO, 0L, &r0, &r1) != NULL) {
+    recalc_from_state(0);
+    return;
+  }
+  if (r1 == 0) {
+    /* a SoundChannels that does not know "AUTO" set the tuning to &5541:
+     * restore it (s.Sound2 label 80) */
+    (void)_swix(Sound_Tuning, _IN(0), r0);
+    recalc_from_state(0);
+    return;
+  }
+  recalc_from_state((uint32_t)r0);
+}
+
+/* RecalcTempoService: Service_SoundConfigChanging, R2 rate, R3 size. */
+static void recalc_tempo_service(uint32_t rate, uint32_t size)
+{
+  long r0 = 0, r1 = 0;
+
+  if (_swix(Sound_Tuning, _INR(0, 1) | _OUTR(0, 1), (long)AUTO, 0L, &r0, &r1) != NULL ||
+      r1 == 0 || r0 != 2) {
+    if (r1 == 0)
+      (void)_swix(Sound_Tuning, _IN(0), r0);
+    recalc_from_state(0);
+    return;
+  }
+  lock();
+  set_tempo_low(tempo_for(q_tempo_in_cs, size, 1024 * 100, rate));
+  unlock();
+}
+
+/* --- the queue -------------------------------------------------------------------- */
+
+/* SoundQInit, with the lock held; nested is the TimeSlot it found. */
+static void q_init_locked(void)
+{
+  int32_t previous = time_slot;
+
+  time_slot = -1;
+  for (uint32_t i = 0; i < NBuckets; i++)
+    elements[SLOT(i)].link = NIL;
+  /* the free stack: the first element's link NIL, each above linked to
+   * the one below, the top one first */
+  elements[0].link = NIL;
+  for (uint32_t i = 1; i < ELEMENTS; i++)
+    elements[i].link = i - 1;
+  free_stack = ELEMENTS - 1;
+  q_tempo = DefaultTempo;                 /* Wipe phase value */
+  q_tempo_in_cs = DefaultTempo;
+  if (previous >= 0)
+    time_slot = 0;
+  q_last = 0;
+  q_beat_count = 0;
+  q_beat = 0;
+  q_depth = 0;
+}
+
+static void q_init(void)
+{
+  lock();
+  q_init_locked();
+  unlock();
+  recalc_tempo();
+}
+
+/* SoundQFullInit: whether or not inside a QInit. */
+static void q_full_init(void)
+{
+  lock();
+  time_slot = 0;
+  q_init_locked();
+  unlock();
+  recalc_tempo();
+}
+
+/* Get3Elements: three elements off the free stack, or false (queue full). */
+static bool get3(uint32_t *first)
+{
+  uint32_t a = free_stack, b, c, d;
+
+  if (a == NIL || (b = elements[a].link) == NIL || (c = elements[b].link) == NIL ||
+      (d = elements[c].link) == NIL)
+    return false;
+  free_stack = d;
+  *first = a;
+  return true;
+}
+
+/* SoundQSchedule: R0 the time (from beat 0; -ve to use the last), R1 the
+ * control (0 a sound, &0Fxxxxxx a SWI, else code), R2 and R3 its data;
+ * out 0, or -1 if the queue is full. */
+static int32_t q_schedule(int32_t r0, uint64_t r1, uint32_t r2, uint32_t r3)
+{
+  uint32_t r4, r5, r6, r7, r8, wraps = 0;
+
+  if (time_slot < 0)
+    return QFullError;                    /* the foreground is doing a QInit */
+  if (r0 < 0)
+    r0 = q_last;
+  else
+    q_last = r0;
+  r0 -= (int32_t)q_beat;                  /* synchronisation to BEAT=0 */
+  if (r0 < 0)
+    r0 = 0;
+  r6 = (uint32_t)r0;
+  while (r6 >= QWrap) {
+    r6 -= QWrap;
+    wraps++;
+  }
+  r4 = (uint32_t)time_slot + r6;
+  if (r4 >= QWrap)
+    r4 -= QWrap;
+  r5 = SLOT(r4);
+  for (;;) {
+    r6 = elements[r5].link;
+    if (r6 == NIL) {                      /* MakeBucket */
+      if (!get3(&r7))
+        return QFullError;
+      break;
+    }
+    r4 = elements[r6].time;
+    if (wraps > r4) {                     /* try the next bucket */
+      wraps -= r4;
+      r5 = r6;
+      continue;
+    }
+    if (wraps < r4) {                     /* split: a bucket before this one */
+      if (!get3(&r7))
+        return QFullError;
+      elements[r6].time = r4 - wraps;
+      break;
+    }
+    /* InsertEvent: into r6, one element */
+    r8 = free_stack;
+    r7 = elements[r8].link;
+    if (r7 == NIL)
+      return QFullError;
+    free_stack = r7;
+    goto init_event;
+  }
+  /* InitBucket: r7 the first of three */
+  r8 = elements[r7].link;                 /* the second, as the null event */
+  elements[r7].head = r8;
+  elements[r7].tail = r8;
+  elements[r7].time = wraps;
+  elements[r7].link = r6;                 /* chain in to bucket list */
+  elements[r5].link = r7;
+  r8 = elements[r8].link;                 /* the third, the event */
+  r6 = r7;
+init_event:
+  elements[r8].link = NIL;
+  elements[r8].sched = r1;
+  elements[r8].data0 = r2;
+  elements[r8].data1 = r3;
+  r7 = elements[r6].tail;                 /* at the end of the bucket's list */
+  elements[r6].tail = r8;
+  elements[r7].link = r8;
+  q_depth++;
+  return 0;
+}
+
+/* SoundQRemove: R0 the advance; out R0 >= 0 and the event in R1 to R3, or
+ * R0 < 0 when there are no more (and the slot has advanced). */
+static int32_t q_remove(int32_t r0, uint64_t *r1, uint32_t *r2, uint32_t *r3, bool *beat_event)
+{
+  uint32_t r4 = (uint32_t)time_slot, r5, r6, r7, r8;
+
+  if (time_slot < 0)
+    return -1;
+  for (;;) {
+    r5 = SLOT(r4);
+    for (;;) {
+      r6 = elements[r5].link;
+      if (r6 == NIL)
+        break;                            /* AdvanceSlot */
+      r7 = elements[r6].time;
+      if (r7 != 0) {                      /* DecrementBuckets, only if R0 not 0 */
+        if (r0 != 0)
+          elements[r6].time = r7 - 1;
+        break;
+      }
+      /* RemoveEvent from r6 */
+      r7 = elements[r6].head;
+      r8 = elements[r7].link;
+      if (r8 != NIL) {
+        if (elements[r6].tail == r8)
+          elements[r6].tail = r7;         /* only 1 */
+        elements[r7].link = elements[r8].link;
+        q_depth--;
+        *r1 = elements[r8].sched;
+        *r2 = elements[r8].data0;
+        *r3 = elements[r8].data1;
+        elements[r8].link = free_stack;   /* return storage */
+        free_stack = r8;
+        return r0;
+      }
+      /* RemoveBucket: the dummy and the bucket back to the stack */
+      {
+        uint32_t next = elements[r6].link;
+        elements[r7].link = free_stack;
+        elements[r6].link = r7;
+        free_stack = r6;
+        elements[r5].link = next;
+      }
+    }
+    /* AdvanceSlot, for all but R0 = 0 */
+    r0--;
+    if (r0 < 0)
+      return r0;
+    if (q_last - 1 >= 0)
+      q_last--;
+    if (q_beat_count != 0) {
+      q_beat++;
+      if (q_beat >= q_beat_count) {
+        if (q_beat == q_beat_count)
+          *beat_event = true;             /* Sound Tempo Event */
+        q_beat = 0;
+      }
+    }
+    r4++;
+    if (r4 >= QWrap)
+      r4 -= QWrap;
+    time_slot = (int32_t)r4;
+  }
+}
+
+typedef void sched_code_fn(uint64_t r0, uint64_t r1, uint64_t r2, uint64_t r3);
+
+/* SoundQDispatch_Body: the tempo's ticks this buffer, each event due. */
+static void q_dispatch(void)
+{
+  int32_t r0;
+
+  lock();
+  q_tempo &= ~0xF0000000u;
+  q_tempo += q_tempo << 16;
+  r0 = (int32_t)(q_tempo >> 28);
+  unlock();
+  for (;;) {
+    uint64_t r1 = 0;
+    uint32_t r2 = 0, r3 = 0;
+    bool     beat = false;
+    int32_t  r4;
+
+    lock();
+    r0 = q_remove(r0, &r1, &r2, &r3, &beat);
+    unlock();
+    if (beat)
+      (void)_swix(OS_GenerateEvent, _INR(0, 2), (long)Event_Sound, 2L, 0L);   /* Level2 event */
+    if (r0 < 0)
+      return;
+    r4 = r0;
+    if (r1 == 0) {                        /* SOUND: r2, r3 packed as per osword */
+      (void)_swix(Sound_Control, _INR(0, 3), (long)(r2 & 0xFFFF),
+                  (long)(int32_t)((int32_t)r2 >> 16), (long)(r3 & 0xFFFF), (long)(r3 >> 16));
+    } else if ((r1 & 0x0F000000u) == 0x0F000000u) {   /* a SWI, with R0 and R1 */
+      _kernel_swi_regs regs;
+      memset(&regs, 0, sizeof regs);
+      regs.r[0] = (long)r2;
+      regs.r[1] = (long)r3;
+      (void)_kernel_swi((int)((r1 & ~0xFF000000ull) | 0x20000u), &regs, &regs);   /* OS_CallASWI */
+    } else if ((r1 & SOUND_NIL) == 0) {   /* code */
+      if (sound_native_code(r1))
+        ((sched_code_fn *)(uintptr_t)r1)((uint64_t)r0, r1, r2, r3);
+      else
+        dropped++;
+    }
+    r0 = r4;
+  }
+}
+
+static void level2_dispatch(sound_level2_t *l2)
+{
+  (void)l2;
+  q_dispatch();
+}
+
+/* --- the external entries (SoundQInterface) ---------------------------------------- */
+
+static int64_t q_schedule_external(int64_t r0, uint64_t r1, uint64_t r2, uint64_t r3)
+{
+  int32_t result;
+
+  lock();
+  result = q_schedule((int32_t)r0, r1, (uint32_t)r2, (uint32_t)r3);
+  unlock();
+  return result;
+}
+
+static int64_t q_beat_swi(int32_t r0)
+{
+  int32_t old;
+
+  if (r0 == 0)
+    return (int64_t)q_beat;               /* read current beat */
+  if (r0 == -1)
+    return (int64_t)q_beat_count;         /* read current beat limit */
+  old = (int32_t)q_beat_count;
+  if ((int32_t)((uint32_t)r0 + 1u) >= 0) {   /* CMN r0,#1: still MI if negative */
+    q_beat_count = (uint32_t)r0 & 0xFFFFu;
+  } else {
+    q_beat_count = 0;
+    q_beat = 0;
+  }
+  return old;
+}
+
+static int64_t q_beat_external(int64_t r0)
+{
+  int64_t result;
+
+  lock();
+  result = q_beat_swi((int32_t)r0);
+  unlock();
+  return result;
+}
+
+/* --- SWIs ------------------------------------------------------------------------- */
+
+_kernel_oserror *sched_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (swi_offset) {
+  case 0:                                 /* Sound_QInit */
+    q_init();
+    r->r[0] = 0;
+    return NULL;
+  case 1:                                 /* Sound_QSchedule */
+    r->r[0] = (long)q_schedule_external((int32_t)r->r[0], (uint64_t)r->r[1], (uint64_t)r->r[2],
+                                        (uint64_t)r->r[3]);
+    return NULL;
+  case 2: {                               /* Sound_QRemove */
+    uint64_t r1 = 0;
+    uint32_t r2 = 0, r3 = 0;
+    bool     beat = false;
+    int32_t  r0;
+    lock();
+    r0 = q_remove((int32_t)r->r[0], &r1, &r2, &r3, &beat);
+    unlock();
+    if (beat)
+      (void)_swix(OS_GenerateEvent, _INR(0, 2), (long)Event_Sound, 2L, 0L);
+    r->r[0] = r0;
+    if (r0 >= 0) {
+      r->r[1] = (long)r1;
+      r->r[2] = (long)r2;
+      r->r[3] = (long)r3;
+    }
+    return NULL;
+  }
+  case 3: {                               /* Sound_QFree */
+    int32_t slots = (int32_t)((q_size - TimeBucketEnd) >> 6);   /* 64 bytes each worst! */
+    r->r[0] = slots - q_depth;
+    return NULL;
+  }
+  case 4:                                 /* Sound_QSDispatch */
+    q_dispatch();
+    return NULL;
+  case 5: {                               /* Sound_QTempo */
+    int32_t v = (int32_t)r->r[0], old;
+    bool    changed = false;
+    lock();
+    old = q_tempo_in_cs;
+    if (v != 0 && v < 0x10000) {
+      q_tempo_in_cs = v;
+      changed = true;
+    }
+    unlock();
+    if (changed)
+      recalc_tempo();
+    r->r[0] = (long)((uint32_t)old & 0xFFFFu);   /* return previous value */
+    return NULL;
+  }
+  case 6:                                 /* Sound_QBeat */
+    r->r[0] = (long)q_beat_external((int32_t)r->r[0]);
+    return NULL;
+  case 7:                                 /* Sound_QInterface */
+    r->r[0] = (long)(uintptr_t)&level2;
+    r->r[1] = (long)(uintptr_t)q_schedule_external;
+    r->r[2] = (long)(uintptr_t)q_beat_external;
+    return NULL;
+  default: {
+    struct {
+      uint32_t number;
+      char     token[8];
+    } block = { ErrorNumber_NoSuchSWI, "BadSWI" };
+    return _swix(MessageTrans_ErrorLookup, _INR(0, 4), &block, 0L, 0L, 0L, "SoundScheduler");
+  }
+  }
+}
+
+/* --- commands --------------------------------------------------------------------- */
+
+static _kernel_oserror *read_unsigned(const char **s, uint32_t *v)
+{
+  long             next = 0, value = 0;
+  _kernel_oserror *e = _swix(OS_ReadUnsigned, _INR(0, 2) | _OUTR(1, 2), (long)(10u | (4u << 29)),
+                             *s, 0L, &next, &value);   /* No bad terminators please */
+  if (e == NULL) {
+    *s = (const char *)(uintptr_t)next;
+    *v = (uint32_t)value;
+  }
+  return e;
+}
+
+_kernel_oserror *sched_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  const char *s = arg_string;
+  uint32_t    ch, amp, pitch, dur, ticks;
+
+  (void)argc;
+  (void)pw;
+  if (cmd_no == CMD_Tempo) {
+    if (read_unsigned(&s, &ch) != NULL)
+      return error(ErrorNumber_BadSoundParameter, "M00", "Sound command parameters not recognised");
+    if ((ch >> 16) == 0)
+      return _swix(Sound_QTempo, _IN(0), (long)ch);
+    return NULL;
+  }
+  if (cmd_no == CMD_QSound) {
+    if (read_unsigned(&s, &ch) != NULL)
+      return error(ErrorNumber_BadSoundParameter, "M00", "Sound command parameters not recognised");
+    if (ch - 1 >= SOUND_PHYS_CHANNELS)
+      return error(ErrorNumber_BadSoundChannel, "M01", "Channel number must be in the range 1-8");
+    if (read_unsigned(&s, &amp) != NULL || read_unsigned(&s, &pitch) != NULL ||
+        read_unsigned(&s, &dur) != NULL || read_unsigned(&s, &ticks) != NULL)
+      return error(ErrorNumber_BadSoundParameter, "M00", "Sound command parameters not recognised");
+    (void)_swix(Sound_QSchedule, _INR(0, 3), (long)ticks, 0L,
+                (long)((ch & 0xFFFF) | (amp << 16)), (long)((pitch & 0xFFFF) | (dur << 16)));
+  }
+  return NULL;
+}
+
+/* --- the module ------------------------------------------------------------------- */
+
+_kernel_oserror *sched_init(const char *tail, int podule, void *pw)
+{
+  (void)tail;
+  (void)podule;
+  (void)pw;
+  resourcefiles_register(Resources());
+  messages_open = _swix(MessageTrans_OpenFile, _INR(0, 2), messages, MESSAGES_FILE, 0L) == NULL;
+  level2.dispatch = level2_dispatch;
+  q_size = QDataSize;
+  q_full_init();
+  (void)_swix(Sound_Configure, _INR(0, 4), 0L, 0L, 0L, 0L, &level2);   /* install Level2 */
+  (void)_swix(OS_ServiceCall, _INR(0, 1), (long)Service_SoundLevel2Alive, (long)Service_Sound);
+  return NULL;
+}
+
+_kernel_oserror *sched_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  if (messages_open) {
+    messages_open = false;
+    (void)_swix(MessageTrans_CloseFile, _IN(0), messages);
+  }
+  (void)_swix(OS_ServiceCall, _INR(0, 1), (long)Service_SoundLevel2Dying, (long)Service_Sound);
+  (void)_swix(Sound_Configure, _INR(0, 4), 0L, 0L, 0L, 0L, (long)SOUND_NIL);   /* remove Level2 */
+  q_full_init();
+  (void)_swix(OS_RemoveCallBack, _INR(0, 1), sched_reregister_entry, pw);
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+_kernel_oserror *sched_reregister(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *sched_reregister(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  (void)_swix(Sound_Configure, _INR(0, 4), 0L, 0L, 0L, 0L, &level2);
+  return NULL;
+}
+
+void sched_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  resourcefiles_service(service_number, r, Resources());
+  if (service_number == Service_ResourceFSStarting && !messages_open)
+    messages_open = _swix(MessageTrans_OpenFile, _INR(0, 2), messages, MESSAGES_FILE, 0L) == NULL;
+  if (service_number == Service_Reset) {
+    q_full_init();                        /* Reinitialise the queue on reset */
+    return;
+  }
+  if (service_number != Service_Sound)
+    return;
+  switch ((uint32_t)r->r[0]) {
+  case Service_SoundConfigChanging:
+    recalc_tempo_service((uint32_t)r->r[2], (uint32_t)r->r[3]);
+    break;
+  case Service_SoundAutoTune:
+    recalc_from_state((uint32_t)r->r[2]);
+    break;
+  case Service_SoundLevel1Dying:
+    recalc_tempo();
+    break;
+  case Service_SoundLevel0Alive:
+    (void)_swix(OS_AddCallBack, _INR(0, 1), sched_reregister_entry, pw);
+    break;
+  default:
+    break;
+  }
+}

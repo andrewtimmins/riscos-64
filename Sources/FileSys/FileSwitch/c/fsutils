@@ -1,0 +1,594 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* fsutils.c: *Copy, *Wipe and *Count, which are OS_FSControl 26, 27 and
+ * 28 (FileSys.FileSwitch s.FSUtils CopyEntry, s.FSUtils2 WipeEntry,
+ * s.FSUtils3 CountEntry).
+ *
+ * The three are one walk over a wildcarded name with a different thing
+ * done at each object, which is why the original shares Util_CommonStart
+ * and the option bitset between them.  The walk is depth first for a
+ * wipe (a directory goes after its contents) and breadth first for a
+ * copy (a directory is made before anything goes in it), which is the
+ * only structural difference between them.
+ *
+ * The options are the original's, and so are the letters the commands
+ * take for them (s.FSCommands, SussCopyOptions, SussWipeOptions and
+ * SussCountOptions).
+ *
+ * The Filer had its own copy of all this for a while, because this was
+ * not here; that is gone now and it calls these commands, as 32-bit
+ * RISC OS's Filer does.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "fsdirs.h"
+#include "fserror.h"
+#include "fsobject.h"
+#include "fspath.h"
+#include "fsutils.h"
+#include "kernel.h"
+#include "swis.h"
+#include "vfscall.h"
+
+/* The buffer a copy moves bytes through when the caller gave none.  The
+ * original takes what it can get from the RMA, the Wimp and, with Q,
+ * application space; this asks for a sensible block and falls back
+ * (s.FSUtils, Util_CommonStart). */
+#define BUFFER_WANTED 0x10000u
+#define BUFFER_LEAST  0x400u
+
+typedef struct {
+  uint32_t flags;
+  uint64_t start, end;              /* the date range, in centiseconds */
+  uint8_t *buffer;
+  size_t   size;
+  bool     own_buffer;
+  bool     quit;                    /* the person pressed Escape or quit */
+  /* What a count counted. */
+  uint64_t bytes;
+  uint32_t files;
+} util_t;
+
+/* A file's stamp as one number, so that a date range and "newer" are
+ * comparisons (load and exec hold a five-byte centisecond count when the
+ * top twelve bits of load are set). */
+static uint64_t stamp_of(const vfs_attr_t *a)
+{
+  if ((a->load & 0xFFF00000u) != 0xFFF00000u)
+    return 0;
+  return ((uint64_t)(a->load & 0xFFu) << 32) | a->exec;
+}
+
+static bool in_date_range(const util_t *u, const vfs_attr_t *a)
+{
+  uint64_t when;
+
+  if ((u->flags & UTIL_DATELIMIT) == 0)
+    return true;
+  when = stamp_of(a);
+  return when >= u->start && when <= u->end;
+}
+
+static void say(const util_t *u, const char *what, const char *name)
+{
+  if ((u->flags & (UTIL_VERBOSE | UTIL_PRINTOK)) != (UTIL_VERBOSE | UTIL_PRINTOK))
+    return;
+  printf("%s %s\n", what, name);
+}
+
+/* "Delete directory fred? " and the rest: OS_Confirm waits for the yes
+ * or the no of this territory, and Escape stops the whole thing
+ * (s.FSUtils, Util_Confirm). */
+static bool confirmed(util_t *u, const char *what, const char *name)
+{
+  long key = 0, flags = 0;
+
+  if ((u->flags & UTIL_CONFIRM) == 0 || (u->flags & UTIL_PRINTOK) == 0)
+    return true;
+  printf("%s %s? ", what, name);
+  fflush(stdout);
+  if (_swix(OS_Confirm, _OUT(0) | _OUT(_FLAGS), &key, &flags) != NULL) {
+    u->quit = true;
+    return false;
+  }
+  if (key == 27) {                  /* Escape */
+    printf("\n");
+    u->quit = true;
+    return false;
+  }
+  printf("%c\n", (int)key);
+  /* Z set means it was the yes key (OS_Confirm's own note). */
+  return (flags & (1L << 30)) != 0;
+}
+
+/* --- walking --------------------------------------------------------------- */
+
+/* What to do with one object.  full is its whole name, leaf its name in
+ * its directory, and attr what it is. */
+typedef _kernel_oserror *(*act_fn)(util_t *u, const char *full, const char *leaf,
+                                   const vfs_attr_t *attr, void *with);
+
+static _kernel_oserror *walk_one(util_t *u, const char *full, const char *leaf,
+                                 const vfs_attr_t *attr, act_fn before, act_fn after,
+                                 void *with, unsigned depth);
+
+/* Everything in a directory, one at a time.  The directory is read into
+ * a list of names first: acting on an object while the directory is
+ * being read would move what has not been read yet, which is how a wipe
+ * used to miss files. */
+static _kernel_oserror *walk_children(util_t *u, const char *full, act_fn before,
+                                      act_fn after, void *with, unsigned depth)
+{
+  fs_path_t       *p = NULL;
+  _kernel_oserror *e;
+  vfs_entry_t     *entry = NULL;
+  char            *names = NULL;
+  size_t           used = 0, room = 4096;
+  uint64_t         index = 0;
+  bool             got = true;
+
+  if ((e = fs_path_new(full, FSPATH_WILD_FIRST, &p)) != NULL)
+    return e;
+  entry = malloc(sizeof *entry);
+  names = malloc(room);
+  if (entry == NULL || names == NULL || p->node == NULL) {
+    free(entry);
+    free(names);
+    fs_path_free(p);
+    return entry == NULL || names == NULL ? fs_error(FSError_NoMemory) : NULL;
+  }
+  while (e == NULL && got) {
+    if ((e = vfs_read_dir(p->node, &index, entry, &got)) != NULL || !got)
+      break;
+    {
+      size_t n = strlen(entry->name) + 1;
+
+      if (used + n + 1 > room) {
+        char *bigger = realloc(names, room * 2);
+
+        if (bigger == NULL) {
+          e = fs_error(FSError_NoMemory);
+          break;
+        }
+        names = bigger;
+        room *= 2;
+      }
+      memcpy(names + used, entry->name, n);
+      used += n;
+    }
+  }
+  if (names != NULL)
+    names[used] = 0;                /* a second zero ends the list */
+  fs_path_free(p);
+  free(entry);
+
+  for (const char *at = names; e == NULL && at != NULL && *at != 0 && !u->quit;
+       at += strlen(at) + 1) {
+    char            *below = malloc(FSDIR_PATH_MAX);
+    vfs_attr_t       attr;
+
+    if (below == NULL) {
+      e = fs_error(FSError_NoMemory);
+      break;
+    }
+    snprintf(below, FSDIR_PATH_MAX, "%s.%s", full, at);
+    if ((e = fs_object_info(below, &attr, NULL, 0)) == NULL &&
+        attr.kind != VFS_NOT_FOUND)
+      e = walk_one(u, below, at, &attr, before, after, with, depth + 1);
+    free(below);
+  }
+  free(names);
+  return e;
+}
+
+static _kernel_oserror *walk_one(util_t *u, const char *full, const char *leaf,
+                                 const vfs_attr_t *attr, act_fn before, act_fn after,
+                                 void *with, unsigned depth)
+{
+  _kernel_oserror *e = NULL;
+
+  if (u->quit)
+    return NULL;
+  if (before != NULL && (e = before(u, full, leaf, attr, with)) != NULL)
+    return e;
+  if (attr->kind == VFS_DIRECTORY && (u->flags & UTIL_RECURSE) != 0 && depth < 64)
+    e = walk_children(u, full, before, after, with, depth);
+  if (e == NULL && after != NULL && !u->quit)
+    e = after(u, full, leaf, attr, with);
+  return e;
+}
+
+/* The top of a walk: the name may be wildcarded in its last part, in
+ * which case every match is taken (s.FSUtils, the WildObject routines). */
+static _kernel_oserror *walk(util_t *u, const char *spec, act_fn before, act_fn after,
+                             void *with)
+{
+  fs_path_t       *p = NULL;
+  _kernel_oserror *e;
+
+  if ((e = fs_path_new(spec, FSPATH_WILD_KEEP, &p)) != NULL)
+    return e;
+  if (!p->wild) {
+    if (p->node == NULL) {
+      char name[FSDIR_PATH_MAX];
+
+      snprintf(name, sizeof name, "%s", p->path);
+      fs_path_free(p);
+      return fs_error(FSError_NotFound, name);
+    }
+    {
+      char       full[FSDIR_PATH_MAX];
+      char       leaf[VFS_NAME_MAX + 1];
+      vfs_attr_t attr = p->attr;
+
+      snprintf(full, sizeof full, "%s", p->path);
+      snprintf(leaf, sizeof leaf, "%s", p->leaf);
+      fs_path_free(p);
+      return walk_one(u, full, leaf, &attr, before, after, with, 0);
+    }
+  }
+  /* Wildcarded: every name in the directory that matches. */
+  {
+    vfs_entry_t *entry = malloc(sizeof *entry);
+    char        *names = malloc(4096);
+    char         parent[FSDIR_PATH_MAX];
+    char         pattern[VFS_NAME_MAX + 1];
+    size_t       used = 0, room = 4096;
+    uint64_t     index = 0;
+    bool         got = true;
+    char        *dot;
+
+    if (entry == NULL || names == NULL) {
+      free(entry);
+      free(names);
+      fs_path_free(p);
+      return fs_error(FSError_NoMemory);
+    }
+    snprintf(pattern, sizeof pattern, "%s", p->leaf);
+    snprintf(parent, sizeof parent, "%s", p->path);
+    dot = strrchr(parent, '.');
+    if (dot != NULL)
+      *dot = 0;
+    while (e == NULL && got) {
+      if ((e = vfs_read_dir(p->dir, &index, entry, &got)) != NULL || !got)
+        break;
+      if (!fs_wild_match(pattern, entry->name))
+        continue;
+      {
+        size_t n = strlen(entry->name) + 1;
+
+        if (used + n + 1 > room) {
+          char *bigger = realloc(names, room * 2);
+
+          if (bigger == NULL) { e = fs_error(FSError_NoMemory); break; }
+          names = bigger;
+          room *= 2;
+        }
+        memcpy(names + used, entry->name, n);
+        used += n;
+      }
+    }
+    names[used] = 0;
+    fs_path_free(p);
+    free(entry);
+    for (const char *at = names; e == NULL && *at != 0 && !u->quit;
+         at += strlen(at) + 1) {
+      char       full[FSDIR_PATH_MAX];
+      vfs_attr_t attr;
+
+      snprintf(full, sizeof full, "%s.%s", parent, at);
+      if ((e = fs_object_info(full, &attr, NULL, 0)) == NULL &&
+          attr.kind != VFS_NOT_FOUND)
+        e = walk_one(u, full, at, &attr, before, after, with, 0);
+    }
+    free(names);
+    return e;
+  }
+}
+
+/* --- count ------------------------------------------------------------------ */
+
+static _kernel_oserror *count_one(util_t *u, const char *full, const char *leaf,
+                                  const vfs_attr_t *attr, void *with)
+{
+  (void)leaf;
+  (void)with;
+  if (attr->kind == VFS_DIRECTORY)
+    return NULL;
+  if (!in_date_range(u, attr))
+    return NULL;
+  if (!confirmed(u, "Count", full))
+    return NULL;
+  u->files++;
+  u->bytes += attr->size;
+  say(u, "Counting", full);
+  return NULL;
+}
+
+_kernel_oserror *fs_count(const char *name, uint32_t flags, uint64_t start, uint64_t end,
+                          uint64_t *bytes, uint32_t *files)
+{
+  util_t           u;
+  _kernel_oserror *e;
+
+  memset(&u, 0, sizeof u);
+  u.flags = flags;
+  u.start = start;
+  u.end = end;
+  e = walk(&u, name, count_one, NULL, NULL);
+  if (bytes != NULL)
+    *bytes = u.bytes;
+  if (files != NULL)
+    *files = u.files;
+  return e;
+}
+
+/* --- wipe -------------------------------------------------------------------- */
+
+/* A directory goes after everything in it, which is why this is the
+ * walk's "after" and not its "before". */
+static _kernel_oserror *wipe_one(util_t *u, const char *full, const char *leaf,
+                                 const vfs_attr_t *attr, void *with)
+{
+  (void)leaf;
+  (void)with;
+  if (attr->kind != VFS_DIRECTORY && !in_date_range(u, attr))
+    return NULL;
+  /* A directory is only removed when its contents were, which is what
+   * recursing asks for; without R an attempt on a directory is the
+   * filing system's to refuse. */
+  if (!confirmed(u, attr->kind == VFS_DIRECTORY ? "Delete directory" : "Delete", full))
+    return NULL;
+  if ((attr->access & VFS_ACCESS_LOCKED) != 0) {
+    if ((u->flags & UTIL_FORCE) == 0)
+      return fs_disc_error(0, FSDiscError_Locked);
+    {
+      _kernel_oserror *e = fs_object_set(full, FS_SET_ACCESS, 0, 0,
+                                         attr->access & ~(uint32_t)VFS_ACCESS_LOCKED);
+
+      if (e != NULL)
+        return e;
+    }
+  }
+  say(u, "Deleting", full);
+  return fs_object_delete(full, true, NULL);
+}
+
+_kernel_oserror *fs_wipe(const char *name, uint32_t flags, uint64_t start, uint64_t end)
+{
+  util_t u;
+
+  memset(&u, 0, sizeof u);
+  u.flags = flags;
+  u.start = start;
+  u.end = end;
+  return walk(&u, name, NULL, wipe_one, NULL);
+}
+
+/* --- copy --------------------------------------------------------------------- */
+
+typedef struct {
+  char   from_root[FSDIR_PATH_MAX];   /* the name the walk started at */
+  char   to_root[FSDIR_PATH_MAX];     /* where it is going */
+  bool   into;                        /* the destination is a directory to go in */
+} copy_t;
+
+/* Where an object ends up: the destination, with whatever of the source
+ * name came below the root hung on it. */
+static void destination_of(const copy_t *c, const char *full, char *out, size_t size)
+{
+  size_t root = strlen(c->from_root);
+
+  if (strncmp(full, c->from_root, root) == 0 && (full[root] == '.' || full[root] == 0))
+    snprintf(out, size, "%s%s", c->to_root, full + root);
+  else
+    snprintf(out, size, "%s", c->to_root);
+}
+
+/* One file's bytes, through the buffer. */
+static _kernel_oserror *copy_bytes(util_t *u, const char *from, const char *to,
+                                   const vfs_attr_t *attr)
+{
+  long             in = 0, out = 0;
+  _kernel_oserror *e;
+  uint64_t         left = attr->size;
+
+  if ((e = _swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4CL, from, &in)) != NULL)
+    return e;
+  if (in == 0)
+    return fs_error(FSError_NotFound, from);
+  if ((e = _swix(OS_Find, _INR(0, 1) | _OUT(0), 0x8CL, to, &out)) != NULL || out == 0) {
+    (void)_swix(OS_Find, _INR(0, 1), 0L, in);
+    return e != NULL ? e : fs_error(FSError_NotFound, to);
+  }
+  while (left > 0 && e == NULL) {
+    size_t want = left > u->size ? u->size : (size_t)left;
+    long   not_read = 0, not_written = 0;
+
+    e = _swix(OS_GBPB, _INR(0, 3) | _OUT(3), 4L, in, u->buffer, (long)want,
+              &not_read);
+    if (e == NULL && (size_t)not_read != 0 && (size_t)not_read == want)
+      e = fs_error(FSError_NotFound, from);   /* nothing came back */
+    if (e == NULL)
+      e = _swix(OS_GBPB, _INR(0, 3) | _OUT(3), 2L, out, u->buffer,
+                (long)(want - (size_t)not_read), &not_written);
+    if (e == NULL && not_written != 0)
+      e = fs_error(FSError_NoMemory);
+    left -= want - (size_t)not_read;
+    if (not_read != 0)
+      break;                           /* short read: the file ended early */
+  }
+  (void)_swix(OS_Find, _INR(0, 1), 0L, in);
+  (void)_swix(OS_Find, _INR(0, 1), 0L, out);
+  return e;
+}
+
+static _kernel_oserror *copy_one(util_t *u, const char *full, const char *leaf,
+                                 const vfs_attr_t *attr, void *with)
+{
+  copy_t          *c = with;
+  char             to[FSDIR_PATH_MAX];
+  vfs_attr_t       there;
+  _kernel_oserror *e;
+
+  (void)leaf;
+  destination_of(c, full, to, sizeof to);
+
+  if (attr->kind == VFS_DIRECTORY) {
+    if (!confirmed(u, "Copy directory", full))
+      return NULL;
+    say(u, "Creating directory", to);
+    return fs_object_create_dir(to);
+  }
+  if ((u->flags & UTIL_STRUCTUREONLY) != 0)
+    return NULL;
+  if (!in_date_range(u, attr))
+    return NULL;
+
+  if ((e = fs_object_info(to, &there, NULL, 0)) != NULL)
+    return e;
+  if (there.kind != VFS_NOT_FOUND) {
+    /* Newer: leave it alone unless the source is the later of the two. */
+    if ((u->flags & UTIL_NEWER) != 0 && stamp_of(attr) <= stamp_of(&there))
+      return NULL;
+    if ((u->flags & UTIL_FORCE) == 0 && (there.access & VFS_ACCESS_LOCKED) != 0)
+      return fs_disc_error(0, FSDiscError_Locked);
+  }
+  if (!confirmed(u, "Copy", full))
+    return NULL;
+  say(u, "Copying", full);
+
+  if ((e = copy_bytes(u, full, to, attr)) != NULL)
+    return e;
+  /* The type and the date, then the access, unless A said not to. */
+  if ((u->flags & UTIL_RESTAMP) != 0)
+    e = fs_object_set_type(to, -1);
+  else
+    e = fs_object_set(to, FS_SET_LOAD | FS_SET_EXEC, attr->load, attr->exec, 0);
+  if (e == NULL && (u->flags & UTIL_NOATTR) == 0)
+    e = fs_object_set(to, FS_SET_ACCESS, 0, 0, attr->access);
+  if (e == NULL && (u->flags & UTIL_DELETESRC) != 0) {
+    say(u, "Deleting", full);
+    e = fs_object_delete(full, false, NULL);
+  }
+  return e;
+}
+
+/* A move's directories go once their contents have gone. */
+static _kernel_oserror *copy_after(util_t *u, const char *full, const char *leaf,
+                                   const vfs_attr_t *attr, void *with)
+{
+  (void)leaf;
+  (void)with;
+  if (attr->kind != VFS_DIRECTORY || (u->flags & UTIL_DELETESRC) == 0)
+    return NULL;
+  return fs_object_delete(full, false, NULL);
+}
+
+_kernel_oserror *fs_copy(const char *from, const char *to, uint32_t flags,
+                         uint64_t start, uint64_t end, void *buffer, size_t size)
+{
+  util_t           u;
+  copy_t           c;
+
+  _kernel_oserror *e;
+  fs_path_t       *p = NULL;
+
+  memset(&u, 0, sizeof u);
+  memset(&c, 0, sizeof c);
+  u.flags = flags;
+  u.start = start;
+  u.end = end;
+  if (buffer != NULL && size >= BUFFER_LEAST) {
+    u.buffer = buffer;
+    u.size = size;
+  } else {
+    u.size = BUFFER_WANTED;
+    while ((u.buffer = malloc(u.size)) == NULL && u.size > BUFFER_LEAST)
+      u.size /= 2;
+    if (u.buffer == NULL)
+      return fs_error(FSError_NoMemory);
+    u.own_buffer = true;
+  }
+
+  /* Both ends are canonicalised first, so that the names put together
+   * below are the real ones and not what the caller typed.
+   *
+   * Where each object ends up is "the destination, plus whatever of the
+   * source's name came below the root", and the destination's leafname
+   * says what the root is (s.FSUtils, CopyWildObject):
+   *
+   *   Copy a.b c.d        c.d is the new name, whether or not a directory
+   *                       of that name is there already (then a recursive
+   *                       copy goes into it):  root a.b -> c.d
+   *   Copy a.* c.*        each keeps its own name:  root a -> c
+   *   Copy a.b c.*        the same, for the one:    root a -> c
+   *
+   * A wildcard in the destination other than a leafname of "*" is
+   * "Inappropriate use of wildcard characters in destination name", and
+   * so is a wildcarded source with a destination that is not "*" (BadCopy,
+   * &B1).  RISC OS 5.30's !Boot relies on the first rule: SetChoices makes
+   * <Choices>.Boot and then copies Choices:Boot onto it. */
+  {
+    const char *dot = strrchr(to, '.');
+    const char *leaf = dot != NULL ? dot + 1 : to;
+    char        dest[sizeof c.to_root];
+    bool        star = leaf[0] == '*' && (unsigned char)leaf[1] <= ' ';
+
+    if (!star && strpbrk(leaf, "*#") != NULL) {
+      if (u.own_buffer)
+        free(u.buffer);
+      return fs_error(FSError_BadCopy);
+    }
+    snprintf(dest, sizeof dest, "%.*s", star ? (int)(dot != NULL ? dot - to : 0) : (int)strlen(to),
+             to);
+    if (star && dest[0] == 0)
+      snprintf(dest, sizeof dest, "@");
+    c.into = star;
+    if ((e = fs_path_new(dest, FSPATH_WILD_FIRST, &p)) == NULL) {
+      snprintf(c.to_root, sizeof c.to_root, "%s", p->path);
+      fs_path_free(p);
+    }
+  }
+  if (e == NULL && (e = fs_path_new(from, FSPATH_WILD_KEEP, &p)) == NULL) {
+    snprintf(c.from_root, sizeof c.from_root, "%s", p->path);
+    if (p->wild && !c.into) {
+      fs_path_free(p);
+      if (u.own_buffer)
+        free(u.buffer);
+      return fs_error(FSError_BadCopy);
+    }
+    if (c.into) {
+      char *last = strrchr(c.from_root, '.');
+
+      if (last != NULL)
+        *last = 0;                      /* the root is the parent */
+    }
+    fs_path_free(p);
+  }
+  if (e == NULL)
+    e = walk(&u, from, copy_one, copy_after, &c);
+  if (u.own_buffer)
+    free(u.buffer);
+  return e;
+}

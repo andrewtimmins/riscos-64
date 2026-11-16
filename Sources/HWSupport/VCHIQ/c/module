@@ -1,0 +1,493 @@
+/*
+ * Copyright (c) 2012, RISC OS Open Ltd
+ * Copyright 2026 RISC OS Developments Ltd
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *     * Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *     * Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions and the following disclaimer in the
+ *       documentation and/or other materials provided with the distribution.
+ *     * Neither the name of RISC OS Open Ltd nor the names of its contributors
+ *       may be used to endorse or promote products derived from this software
+ *       without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/* VCHIQ: the ARM side of the VideoCore's message queues, as RISC OS
+ * 5.30's module (HWSupport.VCHIQ c.cmodule), whose core is Linux's
+ * (vc04_services/interface/vchiq_arm, as 5.30 has it).
+ *
+ * Starting, as 5.30's does: the slot memory, TOTAL_SLOTS slots of 4 KB
+ * from PCI_RAMAlloc (physically contiguous, not cached); vchiq_init_slots
+ * and vchiq_init_state, which start the three kthreads (slot handler,
+ * recycler, sync); the doorbell's interrupt claimed and let in; and the
+ * VideoCore told where the slots are.  5.30's HAL device (HAL_BCM2835
+ * s.VCHIQ) did the last by writing the mailbox's channel 3 itself; the
+ * HAL here keeps the mailbox, so the same message goes as Linux's driver
+ * sends it, the firmware property VCHIQ_INIT (&48010, one word, the
+ * slots' bus address in, 0 back for success: Linux
+ * drivers/staging/vc04_services/interface/vchiq_arm/vchiq_arm.c,
+ * vchiq_platform_init; include/soc/bcm2835/raspberrypi-firmware.h),
+ * through HAL_VideoCoreProperty.  The doorbells are the mailbox block's
+ * (5.30 hdr.BCM2835 MB_DBell0, MB_DBell2): the VideoCore rings doorbell 0
+ * (the ARM's interrupt 64+2, iDev_ARM_DBell0), which reading clears, bit
+ * 2 set if it was rung; the ARM rings doorbell 2 by writing it.
+ *
+ * Then the self-test, at start and from *VCHIQTest: a VCHI instance, the
+ * firmware's general command service ("GCMD", the service vcgencmd uses:
+ * Raspberry Pi userland interface/vmcs_host/vc_vchi_gencmd.c, a command
+ * as a string and a reply of a 32-bit status and a string) opened, and
+ * "version" and "codec_enabled" for the codecs sent; each reply logged.
+ *
+ * 5.30's cannot be killed ("The linux sources don't appear to provide any
+ * termination code for the driver"), and neither can this. */
+
+#include <stdarg.h>
+
+#include "swis.h"
+
+#include "globals.h"
+#include "VCHIQHdr.h"
+
+#include "interface/vchiq_arm/vchiq_core.h"
+#include "interface/vchi/vchi.h"
+
+#define TOTAL_SLOTS (VCHIQ_SLOT_ZERO_SLOTS + 2 * 32)
+
+#define EntryNo_HAL_IRQEnable          1
+#define EntryNo_HAL_IRQClear           3
+#define EntryNo_HAL_VideoCoreProperty  132
+
+#define BCM2837_MAILBOX  0x3F00B000u     /* HAL h.bcm2837: peripherals + MAILBOX_BASE */
+#define MB_DBELL0        0x840u          /* 5.30 hdr.BCM2835: MB_Base + MB_DBell0 */
+#define MB_DBELL2        0x848u          /* MB_Base + MB_DBell2 */
+#define DEVICE_DBELL0    66              /* 5.30 iDev_ARM_DBell0, 64+2 */
+#define DOORBELL_RUNG    0x4u            /* Linux ARM_DS_ACTIVE */
+#define TAG_VCHIQ_INIT   0x00048010u     /* RPI_FIRMWARE_VCHIQ_INIT */
+
+void    *our_private_word;
+uint32_t vchiq_arm_to_vc_offset = 0xC0000000u;   /* HAL h.bcm2837 BUS_UNCACHED */
+
+static volatile uint8_t *mailbox;
+static VCHIQ_STATE_T     vchiq_state;
+static bool              started;
+static unsigned long     doorbells, doorbells_rung;
+
+static _kernel_oserror error_no_kill = { 0x81F504, "VCHIQ cannot be killed" };
+static _kernel_oserror error_slots = { 0x81F502, "vchiq_init_slots failed" };
+static _kernel_oserror error_state = { 0x81F503, "vchiq_init_state failed" };
+static _kernel_oserror error_init = { 0x81F501,
+    "VCHIQ: the VideoCore did not take the slots (property VCHIQ_INIT)" };
+static _kernel_oserror error_not_started = { 0x81F500, "No VCHIQ device found" };
+
+/* --- the log ring ---------------------------------------------------------- */
+
+#define LOG_LINES 128
+#define LOG_WIDTH 120
+static char       log_ring[LOG_LINES][LOG_WIDTH];
+static unsigned   log_next, log_count, log_total;
+static spinlock_t log_lock;
+
+void vchiq_log(const char *line)
+{
+  spin_lock(&log_lock);
+  strncpy(log_ring[log_next], line, LOG_WIDTH - 1);
+  log_ring[log_next][LOG_WIDTH - 1] = 0;
+  log_next = (log_next + 1) % LOG_LINES;
+  if (log_count < LOG_LINES)
+    log_count++;
+  log_total++;
+  spin_unlock(&log_lock);
+}
+
+static void say(const char *line)
+{
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+}
+
+static void sayf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void sayf(const char *fmt, ...)
+{
+  char    line[200];
+  va_list args;
+
+  va_start(args, fmt);
+  vsnprintf(line, sizeof line, fmt, args);
+  va_end(args);
+  say(line);
+  vchiq_log(line);
+}
+
+/* The self-test's lines: to the log ring only, since it runs in a worker
+ * (below), whose output has no window to go to. */
+static void report(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void report(const char *fmt, ...)
+{
+  char    line[200];
+  va_list args;
+
+  va_start(args, fmt);
+  vsnprintf(line, sizeof line, fmt, args);
+  va_end(args);
+  vchiq_log(line);
+}
+
+static long hal(long entry, long a0, long a1, long a2, long a3)
+{
+  long result = 0;
+
+  if (_swix(OS_Hardware, _INR(0, 3) | _INR(8, 9) | _OUT(0), a0, a1, a2, a3, 0L, entry,
+            &result) != NULL)
+    return 0;
+  return result;
+}
+
+/* --- memory: PCI_RAMAlloc ---------------------------------------------- */
+
+void *vchiq_ram_alloc(size_t size, size_t alignment, uint64_t *physical)
+{
+  long logical = 0, phys = 0;
+
+  _kernel_oserror *e = _swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), (long)size,
+                             (long)alignment, 0L, &logical, &phys);
+  if (e != NULL) {
+    vchiq_log(e->errmess);
+    if (!started)
+      say(e->errmess);
+    return NULL;
+  }
+  *physical = (uint64_t)phys;
+  return (void *)logical;
+}
+
+void vchiq_ram_free(void *logical)
+{
+  (void)_swix(PCI_RAMFree, _IN(0), (long)(uintptr_t)logical);
+}
+
+/* --- the doorbells --------------------------------------------------------- */
+
+void vchiq_vc_doorbell(void)
+{
+  __asm__ volatile("dsb sy" ::: "memory");
+  *(volatile uint32_t *)(mailbox + MB_DBELL2) = 0;
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* 5.30 c.cmodule remote_event_signal. */
+void remote_event_signal(REMOTE_EVENT_T *event)
+{
+  wmb();
+  event->fired = 1;
+  dsb(sy);
+  if (event->armed)
+    vchiq_vc_doorbell();
+}
+
+int vchiq_doorbell_handler(_kernel_swi_regs *r, void *pw);
+int vchiq_doorbell_handler(_kernel_swi_regs *r, void *pw)
+{
+  uint32_t status;
+
+  (void)r;
+  (void)pw;
+  __asm__ volatile("dsb sy" ::: "memory");
+  status = *(volatile uint32_t *)(mailbox + MB_DBELL0);     /* read, and so cleared */
+  __asm__ volatile("dsb sy" ::: "memory");
+  hal(EntryNo_HAL_IRQClear, DEVICE_DBELL0, 0, 0, 0);
+  doorbells++;
+  if ((status & DOORBELL_RUNG) != 0) {
+    doorbells_rung++;
+    remote_event_pollall(&vchiq_state);
+  }
+  return VECTOR_CLAIM;
+}
+
+/* vchiq_kern_lib's. */
+VCHIQ_STATE_T *vchiq_get_state(void);
+VCHIQ_STATE_T *vchiq_get_state(void)
+{
+  return started ? &vchiq_state : NULL;
+}
+
+/* --- the self-test: the general command service ---------------------------- */
+
+typedef struct {
+  struct semaphore available;
+} gencmd_t;
+
+static void gencmd_callback(void *param, const VCHI_CALLBACK_REASON_T reason, void *handle)
+{
+  gencmd_t *g = param;
+
+  (void)handle;
+  if (reason == VCHI_CALLBACK_MSG_AVAILABLE)
+    up(&g->available);
+}
+
+/* A bounded wait for the callback: at most seconds; a wake ends it at
+ * once (the semaphore's shared futex, c.riscos). */
+static bool wait_for(struct semaphore *s, unsigned seconds)
+{
+  uint64_t freq, start, now;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+  __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(start));
+  for (;;) {
+    if (down_trylock(s) == 0)
+      return true;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
+    if (now - start >= freq * seconds)
+      return false;
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&s->count, 0L, 100000000L);
+  }
+}
+
+/* The message's bytes, for vchi_msg_queue: dest is where the whole
+ * message starts (vchiq_core copy_message_data). */
+static ssize_t copy_vector(void *context, void *dest, size_t offset, size_t maxsize)
+{
+  const VCHI_MSG_VECTOR_T *v = context;
+
+  memcpy((char *)dest + offset, (const char *)v->vec_base + offset, maxsize);
+  return (ssize_t)maxsize;
+}
+
+static int gencmd(VCHI_SERVICE_HANDLE_T service, gencmd_t *g, const char *command,
+                  char *reply, size_t size)
+{
+  uint8_t           buffer[1024];
+  uint32_t          got = 0;
+  int32_t           status;
+  uint64_t          freq, t0, t1;
+  VCHI_MSG_VECTOR_T v;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+  __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t0));
+  v.vec_base = command;
+  v.vec_len = (int32_t)strlen(command) + 1;
+  status = vchi_msg_queue(service, copy_vector, &v, (uint32_t)v.vec_len);
+  if (status != 0) {
+    snprintf(reply, size, "(could not be sent: %d)", (int)status);
+    return -1;
+  }
+  if (!wait_for(&g->available, 3)) {
+    snprintf(reply, size, "(no reply in 3 s)");
+    return -1;
+  }
+  status = vchi_msg_dequeue(service, buffer, sizeof buffer - 1, &got, VCHI_FLAGS_NONE);
+  __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t1));
+  if (status != 0 || got < 4) {
+    snprintf(reply, size, "(reply not read: %d, %u bytes)", (int)status, (unsigned)got);
+    return -1;
+  }
+  buffer[got] = 0;
+  snprintf(reply, size, "status %d, %u us: %s",
+           (int)((uint32_t)buffer[0] | (uint32_t)buffer[1] << 8 | (uint32_t)buffer[2] << 16 |
+                 (uint32_t)buffer[3] << 24),
+           (unsigned)((t1 - t0) * 1000000u / freq), (const char *)buffer + 4);
+  return 0;
+}
+
+static void self_test(void)
+{
+  static const char *const commands[] = {
+    "version", "codec_enabled H264", "codec_enabled MPG2", "codec_enabled WVC1",
+    "codec_enabled MJPG", "get_mem gpu", "get_mem arm"
+  };
+  VCHI_INSTANCE_T       instance = NULL;
+  VCHI_SERVICE_HANDLE_T service = NULL;
+  gencmd_t              g;
+  SERVICE_CREATION_T    setup;
+  char                  reply[200];
+  unsigned              passed = 0, failed = 0;
+
+  if (!started) {
+    report("VCHIQ: self-test: the VideoCore was not started");
+    return;
+  }
+  sema_init(&g.available, 0);
+  if (vchi_initialise(&instance, our_private_word) != 0 ||
+      vchi_connect(NULL, 0, instance) != 0) {
+    report("VCHIQ: self-test: no VCHI instance, or it would not connect");
+    return;
+  }
+  memset(&setup, 0, sizeof setup);
+  setup.version.version = 1;                 /* VC_GENCMD_VER */
+  setup.version.version_min = 1;
+  setup.service_id = MAKE_FOURCC("GCMD");
+  setup.callback = gencmd_callback;
+  setup.callback_param = &g;
+  if (vchi_service_open(instance, &setup, &service) != 0) {
+    report("VCHIQ: self-test: the GCMD service would not open; 0 passed, 1 failed");
+    vchi_disconnect(instance);
+    return;
+  }
+  report("VCHIQ: self-test: the GCMD service opened");
+  passed++;
+  for (unsigned i = 0; i < sizeof commands / sizeof commands[0]; i++) {
+    int r = gencmd(service, &g, commands[i], reply, sizeof reply);
+    report("VCHIQ: \"%s\": %s", commands[i], reply);
+    if (r == 0)
+      passed++;
+    else
+      failed++;
+  }
+  vchi_service_close(service);
+  vchi_disconnect(instance);
+  report("VCHIQ: self-test: %u passed, %u failed; doorbell interrupts %lu, %lu rung", passed,
+       failed, doorbells, doorbells_rung);
+}
+
+/* The self-test runs in a worker of its own, never where it was asked
+ * for: the doorbell's handler runs on the kernel's legacy interrupt
+ * thread holding the RISC OS lock (Kernel c.devices), and a ROM module's
+ * initialisation holds that lock (Kernel c.module), so a test that waited
+ * for the VideoCore there would wait for ever. */
+static unsigned long     test_worker;
+static volatile uint32_t test_runs;       /* finished runs, a futex word */
+
+_kernel_oserror *vchiq_test(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *vchiq_test(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  self_test();
+  __atomic_add_fetch(&test_runs, 1u, __ATOMIC_RELEASE);
+  (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&test_runs, 8L);
+  return NULL;
+}
+
+static void show_log_from(unsigned from_count, unsigned total)
+{
+  char line[LOG_WIDTH];
+
+  for (unsigned i = from_count; i < total; i++) {
+    spin_lock(&log_lock);
+    memcpy(line, log_ring[i % LOG_LINES], LOG_WIDTH);
+    spin_unlock(&log_lock);
+    say(line);
+  }
+}
+
+/* --- the module ------------------------------------------------------------ */
+
+_kernel_oserror *vchiq_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  _kernel_oserror   *e;
+  long               at = 0;
+  void              *slot_mem;
+  uint64_t           slot_phys = 0;
+  int                slot_mem_size = TOTAL_SLOTS * VCHIQ_SLOT_SIZE;
+  VCHIQ_SLOT_ZERO_T *slot_zero;
+  uint32_t           words[1];
+
+  (void)cmd_tail;
+  (void)podule_base;
+  our_private_word = pw;
+
+  e = _swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)BCM2837_MAILBOX, 0x1000L, &at);
+  if (e != NULL)
+    return e;
+  mailbox = (volatile uint8_t *)(uintptr_t)at;
+
+  slot_mem = vchiq_ram_alloc((size_t)slot_mem_size, VCHIQ_SLOT_SIZE, &slot_phys);
+  if (slot_mem == NULL) {
+    sayf("VCHIQ: no slot memory (PCI_RAMAlloc)");
+    return &error_slots;
+  }
+  slot_zero = vchiq_init_slots(slot_mem, slot_mem_size);
+  if (slot_zero == NULL)
+    return &error_slots;
+  if (vchiq_init_state(&vchiq_state, slot_zero, 0) != VCHIQ_SUCCESS)
+    return &error_state;
+
+  e = _swix(OS_ClaimDeviceVector, _INR(0, 2), (long)DEVICE_DBELL0, vchiq_doorbell_entry, pw);
+  if (e != NULL)
+    return e;
+  hal(EntryNo_HAL_IRQEnable, DEVICE_DBELL0, 0, 0, 0);
+
+  /* The VideoCore told where the slots are: their bus address. */
+  words[0] = (uint32_t)(slot_phys + vchiq_arm_to_vc_offset);
+  if (hal(EntryNo_HAL_VideoCoreProperty, (long)TAG_VCHIQ_INIT, (long)(uintptr_t)words, 1L, 1L) != 1
+      || words[0] != 0) {
+    sayf("VCHIQ: the firmware refused VCHIQ_INIT (&%08X back)", (unsigned)words[0]);
+    return &error_init;
+  }
+  started = true;
+  (void)_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, vchiq_test_entry, pw, "VCHIQ test", -1L,
+              &test_worker);
+  sayf("VCHIQ: %d slots of %u bytes at &%lX (bus &%08lX), the VideoCore told; "
+       "doorbell interrupt %d", (int)TOTAL_SLOTS, (unsigned)VCHIQ_SLOT_SIZE,
+       (unsigned long)(uintptr_t)slot_mem,
+       (unsigned long)(slot_phys + vchiq_arm_to_vc_offset), DEVICE_DBELL0);
+  if (test_worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, (long)test_worker);
+  return NULL;
+}
+
+_kernel_oserror *vchiq_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (!started)
+    return NULL;
+  return &error_no_kill;
+}
+
+_kernel_oserror *vchiq_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  (void)arg_string;
+  (void)argc;
+  (void)pw;
+  switch (cmd_no) {
+  case CMD_VCHIQTest: {
+    uint32_t runs = __atomic_load_n(&test_runs, __ATOMIC_ACQUIRE);
+    unsigned from;
+    if (!started || test_worker == 0)
+      return &error_not_started;
+    spin_lock(&log_lock);
+    from = log_total;
+    spin_unlock(&log_lock);
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, (long)test_worker);
+    for (unsigned i = 0; i < 60 && __atomic_load_n(&test_runs, __ATOMIC_ACQUIRE) == runs; i++)
+      (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&test_runs, (long)runs,
+                  500000000L);
+    show_log_from(from, log_total);
+    return NULL;
+  }
+  case CMD_VCHIQLog: {
+    char     line[LOG_WIDTH];
+    unsigned first, count;
+    spin_lock(&log_lock);
+    count = log_count;
+    first = (log_next + LOG_LINES - count) % LOG_LINES;
+    spin_unlock(&log_lock);
+    for (unsigned i = 0; i < count; i++) {
+      spin_lock(&log_lock);
+      memcpy(line, log_ring[(first + i) % LOG_LINES], LOG_WIDTH);
+      spin_unlock(&log_lock);
+      say(line);
+    }
+    return NULL;
+  }
+  default:
+    return NULL;
+  }
+}

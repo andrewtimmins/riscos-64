@@ -1,0 +1,2277 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* The HVS driven from the ARM (h.hvs). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "barrier.h"
+#include "bcm2837.h"
+#include "halapi.h"
+#include "crtc.h"
+#include "ddc.h"
+#include "edid.h"
+#include "hdmi.h"
+#include "hvs.h"
+#include "init.h"
+#include "crumb.h"
+#include "log.h"
+#include "mailbox.h"
+#include "video.h"
+
+/* --- the lock --------------------------------------------------------------- */
+
+/* Flips come from whichever thread composes the desktop, pointer moves
+ * from whichever moves the mouse, planes from the Wimp: any CPU.  Held
+ * with interrupts masked.  Before HAL_Init the MMU is off and there is
+ * no exclusive monitor (an atomic is a data abort, DFSC &35); only CPU 0
+ * runs then. */
+static volatile uint32_t lock_word;
+
+static uint64_t lock(void)
+{
+  uint64_t daif;
+
+  __asm__ volatile("mrs %0, daif" : "=r"(daif));
+  __asm__ volatile("msr daifset, #3" : : : "memory");
+  if (!hal_initialised)
+    return daif;
+  while (__atomic_exchange_n(&lock_word, 1u, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&lock_word, __ATOMIC_RELAXED) != 0)
+      ;
+  return daif;
+}
+
+static void unlock(uint64_t daif)
+{
+  if (hal_initialised)
+    __atomic_store_n(&lock_word, 0u, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+static uint64_t ticks(void)
+{
+  uint64_t t;
+
+  __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t));
+  return t;
+}
+
+static uint64_t ms_ticks(uint32_t ms)
+{
+  uint64_t f;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f / 1000u * ms;
+}
+
+static inline uint32_t hvs_read(uint32_t reg)
+{
+  return mmio_read(HVS_BASE + reg);
+}
+
+static inline void hvs_write(uint32_t reg, uint32_t value)
+{
+  mmio_write(HVS_BASE + reg, value);
+}
+
+static inline void dlist_write(uint32_t word, uint32_t value)
+{
+  mmio_write(HVS_BASE + HVS_DLIST + 4u * (word % HVS_DLIST_WORDS), value);
+}
+
+/* Three agreeing reads (h.hvs: single reads of list memory are not to be
+ * trusted while the HVS scans).  For the read-back proof only. */
+static uint32_t dlist_read_sure(uint32_t word)
+{
+  for (unsigned tries = 0; tries < 64u; tries++) {
+    uint32_t a = mmio_read(HVS_BASE + HVS_DLIST + 4u * (word % HVS_DLIST_WORDS));
+    uint32_t b = mmio_read(HVS_BASE + HVS_DLIST + 4u * (word % HVS_DLIST_WORDS));
+    uint32_t c = mmio_read(HVS_BASE + HVS_DLIST + 4u * (word % HVS_DLIST_WORDS));
+
+    if (a == b && b == c)
+      return a;
+  }
+  return 0xDEADDEADu;
+}
+
+/* --- what is shown ---------------------------------------------------------- */
+
+#define CHANNEL 1u                       /* HVS channel 1 feeds pixel valve 2, HDMI */
+
+static bool        owned;
+static vc4_mode_t  cur_mode;             /* the mode the pipeline runs (the CRTC's) */
+static edid_t      sink;                 /* the monitor's EDID, as hdmi_detect read it */
+static uint32_t    disp_w, disp_h;
+
+/* The framestore: ours, VideoCore memory from Allocate Memory, flags
+ * DIRECT (the &C0000000 alias, which the firmware's framebuffer had too). */
+static uint32_t fb_handle, fb_bus, fb_bytes;
+/* An eight bit mode: the HVS is given no palette format here (the
+ * coordinator's ruling (a), 13/11/2026), so the framestore the OS draws
+ * in is eight bits and the plane shows a 32 bit buffer of the same width
+ * and height, which the OS fills through the palette once a frame
+ * (Kernel c.screen, OS_Screen 18).  0 when the depth is 16 or 32. */
+static uint32_t conv_handle, conv_bus, conv_bytes;
+static uint32_t fb_w, fb_h, fb_pitch, fb_depth, fb_row;
+/* The word order of a 32 bpp framestore, as video_t's: 1 red in bits 16
+ * to 23 (&xRGB), 0 red in 0 to 7 (RISC OS's standard &xBGR, TBGR).  The
+ * HVS is told to match (vc4_plane.c hvs_formats: XRGB8888 is order ABGR,
+ * XBGR8888 order ARGB), so whatever order the framestore has is shown
+ * right. */
+static uint32_t fb_order = 0;
+
+static uint32_t order32(void)
+{
+  return fb_order != 0 ? HVS_ORDER_ABGR : HVS_ORDER_ARGB;
+}
+static bool     blanked;
+
+/* The pointer: two buffers, so a new shape is never written into the one
+ * being scanned. */
+#define POINTER_SIDE HAL_VIDEO_POINTER_SIDE
+static volatile uint32_t pointer_pages[2][1024] __attribute__((aligned(4096)));
+static volatile uint32_t *pointer_px[2] = { pointer_pages[0], pointer_pages[1] };
+static uint32_t          pointer_bus[2];
+static unsigned          pointer_cur;
+static bool              pointer_have, pointer_shown;
+static uint32_t          pointer_w, pointer_h, pointer_hx, pointer_hy;
+static int32_t           pointer_x, pointer_y;
+
+/* The Wimp's window plane (reason 4), and the video plane (reason 7). */
+static bool     wplane_on;
+static uint32_t wplane_bus, wplane_bytes, wplane_pitch, wplane_w, wplane_h;
+static int32_t  wplane_x, wplane_y;
+static uint32_t wplane_generation, plane_seq;
+
+static bool           video_on;
+static hal_hvs_video_t video_plane;
+static uint32_t        video_generation;
+
+/* The Wimp's window planes (reason 13), bottom to top, and the numbers of
+ * the sets: the last taken, the one in the list given to the HVS, the
+ * one in the list armed and not yet seen live, and the one last seen
+ * live (reason 14). */
+static hal_hvs_window_t windows[HAL_HVS_WINDOWS];
+static uint32_t         window_count;
+static uint32_t         window_sets, window_refused;
+static uint32_t         win_seq_asked, win_seq_committed, win_seq_armed, win_seq_live;
+
+static hal_hvs_t counts;
+
+/* --- planes, as vc4_plane.c's vc4_plane_mode_set writes them (VC4_GEN_4) ---- */
+
+/* A plane to put in the list. */
+typedef struct {
+  uint32_t format, order, planes, cpp;   /* cpp of plane 0; chroma planes are one byte */
+  uint32_t bus[3], pitch[3];
+  uint32_t src_w, src_h;                 /* the source rectangle, pixels of plane 0 */
+  uint32_t src_x, src_y;                 /* where in the buffer it starts */
+  int32_t  x, y;                         /* where it goes on the display */
+  uint32_t w, h;                         /* and its size there */
+  uint32_t alpha;                        /* HVS_POS2_ALPHA_ */
+  uint32_t hsub, vsub;                   /* chroma subsampling, 0 taken as 1 (RGB) */
+  uint32_t ccpp;                         /* bytes a chroma sample: 1, or 2 for CbCr pairs */
+} plane_t;
+
+/* The line buffer memory (LBM): 48K words of two pixels on VC4_GEN_4
+ * (vc4_hvs.c, drm_mm_init(&hvs->lbm_mm, 0, 48 * 1024)), given out as
+ * each list is built to the planes it scales vertically, as vc4_plane.c's
+ * vc4_plane_allocate_lbm does from vc4_lbm_size.  Lists switch only at a
+ * frame's start, so a new list may reuse what the old one used. */
+#define LBM_WORDS (48u * 1024u)
+static uint32_t lbm_next;
+
+enum { SCALE_NONE, SCALE_TPZ, SCALE_PPF };
+
+/* vc4_get_scaling_mode, src in 16.16. */
+static unsigned scaling(uint32_t src, uint32_t dst)
+{
+  if (dst == src >> 16)
+    return SCALE_NONE;
+  if (src <= (1u << 16))
+    return SCALE_TPZ;
+  if (3u * dst >= 2u * (src >> 16))
+    return SCALE_PPF;
+  return SCALE_TPZ;
+}
+
+/* vc4_get_scl_field */
+static uint32_t scl_field(unsigned xs, unsigned ys)
+{
+  switch (xs << 2 | ys) {
+    case SCALE_PPF << 2 | SCALE_PPF:   return 0;  /* SCALER_CTL0_SCL_H_PPF_V_PPF */
+    case SCALE_TPZ << 2 | SCALE_PPF:   return 1;
+    case SCALE_PPF << 2 | SCALE_TPZ:   return 2;
+    case SCALE_TPZ << 2 | SCALE_TPZ:   return 3;
+    case SCALE_PPF << 2 | SCALE_NONE:  return 4;
+    case SCALE_NONE << 2 | SCALE_PPF:  return 5;
+    case SCALE_NONE << 2 | SCALE_TPZ:  return 6;
+    case SCALE_TPZ << 2 | SCALE_NONE:  return 7;
+    default:                           return 0;
+  }
+}
+
+/* The two filter kernels Linux uploads (vc4_hvs.c,
+ * mitchell_netravali_1_3_1_3_kernel and nearest_neighbour_kernel, each
+ * VC4_LINEAR_PHASE_KERNEL of 16 coefficients, 6 words, written out as 11
+ * by vc4_hvs_upload_linear_kernel), at fixed words past the 32 Linux
+ * leaves for the bootloader (HVS_BOOTLOADER_DLIST_END). */
+#define PPF_WORD(c0, c1, c2) ((((uint32_t)(c0) & 0x1FFu) << 0) | (((uint32_t)(c1) & 0x1FFu) << 9) | \
+                              (((uint32_t)(c2) & 0x1FFu) << 18))
+#define KERNEL_MITCHELL 32u
+#define KERNEL_NEAREST  43u
+#define KERNEL_WORDS    11u
+#define RING_START      64u
+#define RING_END        HVS_DLIST_WORDS
+
+static void upload_kernels(void)
+{
+  static const uint32_t mitchell[6] = {
+    PPF_WORD(0, -2, -6), PPF_WORD(-8, -10, -8), PPF_WORD(-3, 2, 18),
+    PPF_WORD(50, 82, 119), PPF_WORD(155, 187, 213), PPF_WORD(227, 227, 0) };
+  static const uint32_t nearest[6] = {
+    PPF_WORD(0, 0, 0), PPF_WORD(0, 0, 0), PPF_WORD(0, 0, 1),
+    PPF_WORD(1, 1, 1), PPF_WORD(255, 255, 255), PPF_WORD(255, 255, 0) };
+
+  for (uint32_t i = 0; i < KERNEL_WORDS; i++) {
+    dlist_write(KERNEL_MITCHELL + i, i < 6u ? mitchell[i] : mitchell[KERNEL_WORDS - i - 1u]);
+    dlist_write(KERNEL_NEAREST + i, i < 6u ? nearest[i] : nearest[KERNEL_WORDS - i - 1u]);
+  }
+}
+
+/* vc4_write_ppf: src in 16.16, dst in pixels, xy the 16.16 start. */
+static uint32_t ppf_word(uint32_t src, uint32_t dst, uint32_t xy, bool chroma)
+{
+  uint32_t scale = src / dst;
+  int32_t  offset, offset2, phase;
+
+  if (chroma) {
+    offset = (int32_t)((xy & 0x1FFFFu) >> (16 - 6) >> 1);
+    offset += -(1 << 6 >> 2);
+  } else {
+    offset = (int32_t)((xy & 0xFFFFu) >> (16 - 6));
+    offset += -(1 << 6 >> 1);
+    scale &= ~1u;
+  }
+  offset2 = (int32_t)(src - dst * scale);
+  offset2 >>= 16 - 6;
+  phase = offset + (offset2 >> 1);
+  if (phase >= 1 << 6)
+    phase = (1 << 6) - 1;
+  return (1u << 30) |                                  /* SCALER_PPF_AGC */
+         ((scale << 8) & 0x01FFFF00u) |                /* SCALER_PPF_SCALE 24:8 */
+         ((uint32_t)phase & 0x7Fu);                    /* SCALER_PPF_IPHASE 6:0 */
+}
+
+/* vc4_write_tpz: two words. */
+static void tpz_words(uint32_t src, uint32_t dst, uint32_t out[2])
+{
+  uint32_t scale, recip;
+
+  if ((dst << 16) < src) {
+    scale = src / dst;
+    recip = 0xFFFFFFFFu / scale;
+  } else {
+    scale = (1u << 16) + 1u;
+    recip = (1u << 16) - 1u;
+  }
+  out[0] = (scale << 8) & 0x1FFFFF00u;                 /* SCALER_TPZ0_SCALE 28:8 */
+  out[1] = recip & 0xFFFFu;                            /* SCALER_TPZ1_RECIP */
+}
+
+/* Clip a plane to the display, as drm_atomic_helper_check_plane_state
+ * does for vc4: the part off the display is taken off the source too, in
+ * proportion.  False if nothing is left. */
+static bool clip(plane_t *p)
+{
+  int64_t x0 = p->x, y0 = p->y, x1 = (int64_t)p->x + p->w, y1 = (int64_t)p->y + p->h;
+  int64_t cx0 = x0 < 0 ? 0 : x0, cy0 = y0 < 0 ? 0 : y0;
+  int64_t cx1 = x1 > (int64_t)disp_w ? (int64_t)disp_w : x1;
+  int64_t cy1 = y1 > (int64_t)disp_h ? (int64_t)disp_h : y1;
+  uint64_t sx0, sy0, sx1, sy1;
+
+  if (p->w == 0 || p->h == 0 || cx1 <= cx0 || cy1 <= cy0)
+    return false;
+  sx0 = (uint64_t)(cx0 - x0) * p->src_w / p->w;
+  sx1 = (uint64_t)(cx1 - x0) * p->src_w / p->w;
+  sy0 = (uint64_t)(cy0 - y0) * p->src_h / p->h;
+  sy1 = (uint64_t)(cy1 - y0) * p->src_h / p->h;
+  if (sx1 <= sx0 || sy1 <= sy0)
+    return false;
+  if (p->planes > 1) {                                 /* to a whole chroma sample */
+    sx0 -= sx0 % (p->hsub != 0 ? p->hsub : 1u);
+    sy0 -= sy0 % (p->vsub != 0 ? p->vsub : 1u);
+  }
+  p->src_x += (uint32_t)sx0;
+  p->src_y += (uint32_t)sy0;
+  p->src_w = (uint32_t)(sx1 - sx0);
+  p->src_h = (uint32_t)(sy1 - sy0);
+  p->x = (int32_t)cx0;
+  p->y = (int32_t)cy0;
+  p->w = (uint32_t)(cx1 - cx0);
+  p->h = (uint32_t)(cy1 - cy0);
+  return true;
+}
+
+/* The words of one plane (vc4_plane_mode_set, gen 4, linear, no
+ * rotation), into out; returns how many, 0 if it is wholly off the
+ * display.  At most 32. */
+#define PLANE_MOST 32u
+static uint32_t plane_words(plane_t p, uint32_t out[PLANE_MOST])
+{
+  unsigned xs[2], ys[2];
+  bool     unity, yuv = p.planes > 1, any, any_ppf;
+  uint32_t n = 0, scl0, scl1, tpz[2];
+  uint32_t src_w16[2], src_h16[2];
+
+  uint32_t hsub, vsub;
+
+  if (!clip(&p))
+    return 0;
+  hsub = p.hsub != 0 ? p.hsub : 1u;
+  vsub = p.vsub != 0 ? p.vsub : 1u;
+  src_w16[0] = p.src_w << 16;
+  src_h16[0] = p.src_h << 16;
+  xs[0] = scaling(src_w16[0], p.w);
+  ys[0] = scaling(src_h16[0], p.h);
+  unity = xs[0] == SCALE_NONE && ys[0] == SCALE_NONE;
+  if (yuv) {
+    src_w16[1] = src_w16[0] / hsub;
+    src_h16[1] = src_h16[0] / vsub;
+    xs[1] = scaling(src_w16[1], p.w);
+    ys[1] = scaling(src_h16[1], p.h);
+    if (xs[1] == SCALE_NONE)
+      xs[1] = SCALE_PPF;                 /* "YUV conversion requires that horizontal
+                                            scaling be enabled on the UV plane" */
+    if (ys[1] == SCALE_NONE)
+      ys[1] = SCALE_PPF;
+    scl0 = scl_field(xs[1], ys[1]);
+    scl1 = scl_field(xs[0], ys[0]);
+  } else {
+    xs[1] = ys[1] = SCALE_NONE;
+    scl0 = scl1 = scl_field(xs[0], ys[0]);
+  }
+  if (unity)
+    scl0 = scl1 = 0;
+
+  out[n++] = HVS_CTL0_VALID | HVS_CTL0_EXPAND_ROUND | HVS_CTL0_ORDER(p.order) | p.format |
+             (unity ? HVS_CTL0_UNITY : 0u) | HVS_CTL0_SCL0(scl0) | HVS_CTL0_SCL1(scl1);
+  out[n++] = HVS_POS0_ALPHA(0xFF) | HVS_POS0_XY(p.x, p.y);
+  if (!unity)
+    out[n++] = HVS_POS1_SIZE(p.w, p.h);
+  out[n++] = p.alpha | HVS_POS2_SIZE(p.src_w, p.src_h);
+  out[n++] = HVS_CONTEXT;                              /* position word 3 */
+  for (uint32_t i = 0; i < p.planes; i++) {
+    uint32_t cpp = i == 0 ? p.cpp : p.ccpp, hs = i == 0 ? 1u : hsub, vs = i == 0 ? 1u : vsub;
+
+    out[n++] = p.bus[i] + p.src_y / vs * p.pitch[i] + p.src_x / hs * cpp;
+  }
+  for (uint32_t i = 0; i < p.planes; i++)
+    out[n++] = HVS_CONTEXT;                            /* pointer context words */
+  for (uint32_t i = 0; i < p.planes; i++)
+    out[n++] = p.pitch[i] & 0xFFFFu;                   /* SCALER_SRC_PITCH */
+  if (yuv) {
+    /* BT.601 limited range (SCALER_CSC0/1/2_ITR_R_601_5), Linux's default. */
+    out[n++] = 0x00F00000u;
+    out[n++] = 0xE73304A8u;
+    out[n++] = 0x00066604u;
+  }
+  any = xs[0] != SCALE_NONE || ys[0] != SCALE_NONE || xs[1] != SCALE_NONE ||
+        ys[1] != SCALE_NONE;
+  any_ppf = xs[0] == SCALE_PPF || ys[0] == SCALE_PPF || xs[1] == SCALE_PPF ||
+            ys[1] == SCALE_PPF;
+  if (any) {
+    if (ys[0] != SCALE_NONE || ys[1] != SCALE_NONE) {
+      /* vc4_lbm_size, VC4_GEN_4: pixels a line times 8 (RGB, TPZ down)
+       * or 16, rounded up to 64 bytes, in words of two pixels. */
+      uint32_t ppl = xs[0] == SCALE_TPZ ? p.w : p.src_w;
+      uint32_t lbm = ppl * (!yuv && ys[0] == SCALE_TPZ ? 8u : 16u);
+
+      lbm = (lbm + 63u) / 64u * 64u / 2u;
+      if (lbm_next + lbm > LBM_WORDS)
+        return 0;                                      /* no room: not shown */
+      out[n++] = lbm_next;
+      lbm_next += lbm;
+    }
+    /* Channel 1 (Cb/Cr) first for YUV, then channel 0
+     * (vc4_write_scaling_parameters). */
+    for (int c = yuv ? 1 : 0; c >= 0; c--) {
+      uint32_t sw = src_w16[c], sh = src_h16[c];
+      uint32_t sx = (p.src_x << 16) / (c != 0 ? hsub : 1u), sy = (p.src_y << 16) / (c != 0 ? vsub : 1u);
+
+      if (xs[c] == SCALE_PPF)
+        out[n++] = ppf_word(sw, p.w, sx, c != 0);
+      if (ys[c] == SCALE_PPF) {
+        out[n++] = ppf_word(sh, p.h, sy, c != 0);
+        out[n++] = HVS_CONTEXT;
+      }
+      if (xs[c] == SCALE_TPZ) {
+        tpz_words(sw, p.w, tpz);
+        out[n++] = tpz[0];
+        out[n++] = tpz[1];
+      }
+      if (ys[c] == SCALE_TPZ) {
+        tpz_words(sh, p.h, tpz);
+        out[n++] = tpz[0];
+        out[n++] = tpz[1];
+        out[n++] = HVS_CONTEXT;
+      }
+    }
+    if (any_ppf)
+      for (unsigned k = 0; k < 4; k++)
+        out[n++] = KERNEL_MITCHELL;                    /* SCALER_PPF_KERNEL_OFFSET */
+  }
+  out[0] |= HVS_CTL0_SIZE_SET(n);
+  return n;
+}
+
+/* --- the list memory (vc4_hvs.c: dlist allocation and stale entries) ------- */
+
+/* A list given up is "stale" (vc4_hvs_mark_dlist_entry_stale): it is
+ * kept until the channel's frame counter reaches the frame after the one
+ * it was replaced in, or the channel stops (vc4_hvs_dlist_free_work).
+ * Linux sweeps from the frame's end interrupt; this sweeps before every
+ * new list is placed, which is when the room is wanted. */
+#define OLD_MOST 64u
+typedef struct {
+  uint32_t start, words;
+  uint8_t  target_frame_count;
+} old_t;
+static old_t    olds[OLD_MOST];
+static unsigned old_first, old_count;
+static uint32_t ring_next = RING_START;
+static uint32_t cur_start, cur_words, cur_planes;
+#define LIST_MOST ((5u + HAL_HVS_OVERLAYS + HAL_HVS_WINDOWS) * PLANE_MOST + 1u)
+static uint32_t shadow[LIST_MOST];          /* the list in force, word for word */
+static bool     async_word[LIST_MOST];      /* words an async update may write in place */
+static bool     programmed;                 /* the channel was given this list (dlist_programmed) */
+
+/* Commits at vertical blank.  Linux's vc4 makes one atomic commit a
+ * frame: a page flip waits for the vblank that shows the last one
+ * (vc4_crtc_handle_page_flip sends its event when SCALER_DISPLACTx is
+ * the new list), and nothing a commit replaced is freed before then.
+ * Here flips and pointer moves asked for while the pixel valve's vblank
+ * interrupt is being serviced are noted and committed once, from that
+ * interrupt (hvs_handle_vblank), whatever the number asked for in the
+ * frame; the HVS takes the new list at the next frame's start.  Without
+ * the interrupt they are committed at once, as before, and the HVS still
+ * takes them only at a frame's start.  A mode change, a plane taken away
+ * and a framestore replaced commit at once and wait for the list to be
+ * live before anything it no longer shows is freed (wait_live). */
+static bool             vbl_live;          /* vblanks are being serviced */
+static uint64_t         vbl_last;          /* ticks at the last one */
+static bool             vbl_want;          /* a commit is due at the next */
+static bool             vbl_in;            /* committing from the vblank */
+static bool             armed;             /* a list given, not yet seen live */
+static uint32_t         armed_start, armed_vbl;
+static uint32_t         frame_flips;       /* flips asked for since the last vblank */
+static hal_hvs_vblank_t vstat = { .line_min = 0xFFFFFFFFu };
+
+/* vc4_hvs_get_fifo_frame_count, channel 1 on VC4_GEN_4: SCALER_DISPSTAT1
+ * FRCNT1. */
+static uint8_t frame_counter(void)
+{
+  return (uint8_t)HVS_DISPSTAT_FRCNT(hvs_read(HVS_DISPSTAT1));
+}
+
+/* vc4_hvs_frcnt_lte: six-bit sequence numbers (RFC 1982). */
+static bool frcnt_lte(uint8_t cnt1, uint8_t cnt2)
+{
+  return (int8_t)((uint8_t)(cnt1 << 2) - (uint8_t)(cnt2 << 2)) <= 0;
+}
+
+/* vc4_hvs_check_channel_active */
+static bool channel_active(void)
+{
+  return (hvs_read(HVS_DISPCTRL(CHANNEL)) & HVS_DISPCTRL_ENABLE) != 0;
+}
+
+/* vc4_hvs_dlist_free_work */
+static void sweep(void)
+{
+  uint8_t frcnt = frame_counter();
+  bool    active = channel_active();
+
+  while (old_count != 0) {
+    const old_t *o = &olds[old_first];
+
+    if (active && !frcnt_lte(o->target_frame_count, frcnt))
+      break;
+    old_first = (old_first + 1u) % OLD_MOST;
+    old_count--;
+  }
+}
+
+static bool overlaps(uint32_t a, uint32_t an, uint32_t b, uint32_t bn)
+{
+  return a < b + bn && b < a + an;
+}
+
+static bool room_at(uint32_t at, uint32_t n)
+{
+  if (at + n > RING_END)
+    return false;
+  if (cur_words != 0 && overlaps(at, n, cur_start, cur_words))
+    return false;
+  for (unsigned i = 0; i < old_count; i++) {
+    const old_t *o = &olds[(old_first + i) % OLD_MOST];
+
+    if (overlaps(at, n, o->start, o->words))
+      return false;
+  }
+  return true;
+}
+
+/* vc4_hvs_alloc_dlist_entry's search: where n words can go now, or
+ * RING_END if nowhere. */
+static uint32_t find_room(uint32_t n)
+{
+  sweep();
+  if (old_count == OLD_MOST)
+    return RING_END;
+  if (room_at(ring_next, n))
+    return ring_next;
+  if (room_at(RING_START, n))
+    return RING_START;
+  return RING_END;
+}
+
+/* vc4_hvs_mark_dlist_entry_stale, or straight back if never programmed. */
+static void mark_stale(uint32_t start, uint32_t words)
+{
+  old_t *o;
+
+  if (words == 0 || !programmed)
+    return;
+  o = &olds[(old_first + old_count) % OLD_MOST];
+  o->start = start;
+  o->words = words;
+  o->target_frame_count = (uint8_t)((frame_counter() + 1u) & 0x3Fu);
+  old_count++;
+}
+
+/* vc4_hvs_install_dlist */
+static void install_dlist(void)
+{
+  programmed = true;
+  hvs_write(HVS_DISPLIST(CHANNEL), cur_start);
+}
+
+/* vc4_hvs_atomic_flush for channel 1: the planes' words copied into list
+ * memory the HVS is not reading, the background fill (black, "leave it
+ * enabled always"), and, if the channel is running, the list given to it
+ * (it takes it at the start of the next frame).  Under the lock. */
+static void commit(const uint32_t *words, uint32_t n, uint32_t planes, const bool *async)
+{
+  uint32_t at = find_room(n), old_start = cur_start, old_words = cur_words;
+  bool     running = programmed && channel_active();
+
+  if (at == RING_END) {
+    /* Linux frees every stale entry at once here ("we've seen this fail
+     * for reasons currently unknown"); this waits for the frames to pass
+     * instead, at most 40 ms, so no list the HVS may read is written. */
+    uint64_t until = ticks() + ms_ticks(40);
+
+    counts.changed++;
+    while ((at = find_room(n)) == RING_END && ticks() < until)
+      ;
+    if (at == RING_END)
+      return;
+  }
+  for (uint32_t i = 0; i < n; i++) {
+    dlist_write(at + i, words[i]);
+    shadow[i] = words[i];
+    async_word[i] = async[i];
+  }
+  barrier_dsb();
+  hvs_write(HVS_DISPBKGND(CHANNEL), (hvs_read(HVS_DISPBKGND(CHANNEL)) & ~HVS_DISPBKGND_FILL_MASK) |
+                                    HVS_DISPBKGND_FILL);
+  cur_start = at;
+  cur_words = n;
+  cur_planes = planes;
+  ring_next = at + n;
+  win_seq_committed = win_seq_asked;
+  if (running) {
+    install_dlist();
+    barrier_dsb();
+    mark_stale(old_start, old_words);
+    if (armed)
+      vstat.superseded++;
+    armed = true;
+    armed_start = at;
+    armed_vbl = vstat.vblanks;
+    win_seq_armed = win_seq_committed;
+  }
+  if (vbl_in)
+    vstat.at_vblank++;
+  else
+    vstat.at_once++;
+  counts.finds++;                        /* lists written */
+}
+
+/* vc4_plane_atomic_async_update and vc4_plane_async_set_fb: when the new
+ * list differs from the one in force only in words an async update may
+ * write (a plane's position word 0, its source size word and its first
+ * pointer), those words are written into the live list in place, as
+ * Linux does for the cursor and for page flips.  Anything else is a
+ * commit.  Under the lock. */
+static bool async_update(const uint32_t *words, uint32_t n)
+{
+  if (!programmed || !channel_active() || n != cur_words)
+    return false;
+  for (uint32_t i = 0; i < n; i++)
+    if (words[i] != shadow[i] && !async_word[i])
+      return false;
+  for (uint32_t i = 0; i < n; i++)
+    if (words[i] != shadow[i]) {
+      dlist_write(cur_start + i, words[i]);
+      shadow[i] = words[i];
+    }
+  barrier_dsb();
+  win_seq_committed = win_seq_asked;
+  return true;
+}
+
+/* One plane appended to the list being built, its async words marked
+ * (pos0 offset, pos2 offset, ptr0 offset, as vc4_plane_mode_set records
+ * them). */
+static uint32_t add_plane(const plane_t *p, uint32_t *words, bool *async, uint32_t n,
+                          uint32_t *planes)
+{
+  uint32_t k = plane_words(*p, &words[n]);
+
+  if (k == 0)
+    return n;
+  for (uint32_t i = 0; i < k; i++)
+    async[n + i] = false;
+  if (p->planes == 1) {
+    bool unity = (words[n] & HVS_CTL0_UNITY) != 0;
+    uint32_t pos2 = unity ? 2u : 3u;
+
+    async[n + 1] = true;                 /* pos0 */
+    async[n + pos2] = true;              /* pos2 */
+    async[n + pos2 + 2u] = true;         /* ptr0 */
+  }
+  (*planes)++;
+  return n + k;
+}
+
+/* The overlays (GraphicsV 20 to 28 through BCMVideo; HAL_VideoHVS 11
+ * and 12): planes in VideoCore memory, each with its format, source
+ * rectangle and place in framestore pixels, and a layer: below 0 under
+ * the framestore (which then blends by its own alpha, a mode with
+ * ModeFlag_DataFormatSub_Alpha), otherwise over it and under the pointer;
+ * a higher layer is nearer the front, equal layers by number. */
+static hal_hvs_overlay_t ovl[HAL_HVS_OVERLAYS];
+static bool              ovl_on[HAL_HVS_OVERLAYS];
+static uint32_t          ovl_refused;          /* overlays left out of a list (no LBM) */
+
+/* An overlay's format as the HVS has it (vc4_plane.c hvs_formats). */
+static bool ovl_plane(const hal_hvs_overlay_t *o, plane_t *p)
+{
+  *p = (plane_t){ 0 };
+  p->alpha = HVS_POS2_ALPHA_FIXED;
+  p->planes = 1;
+  switch (o->format) {
+    case HAL_HVS_OVL_RGB565:                   /* DRM RGB565 */
+      p->format = HVS_FORMAT_RGB565;
+      p->order = HVS_ORDER_XRGB;
+      p->cpp = 2;
+      break;
+    case HAL_HVS_OVL_ABGR:                     /* RISC OS &ABGR: DRM ABGR8888 */
+      p->alpha = HVS_POS2_ALPHA_PIPELINE;
+      /* fall through */
+    case HAL_HVS_OVL_TBGR:                     /* DRM XBGR8888 */
+      p->format = HVS_FORMAT_RGBA8888;
+      p->order = HVS_ORDER_ARGB;
+      p->cpp = 4;
+      break;
+    case HAL_HVS_OVL_ARGB:                     /* DRM ARGB8888 */
+      p->alpha = HVS_POS2_ALPHA_PIPELINE;
+      /* fall through */
+    case HAL_HVS_OVL_TRGB:                     /* DRM XRGB8888 */
+      p->format = HVS_FORMAT_RGBA8888;
+      p->order = HVS_ORDER_ABGR;
+      p->cpp = 4;
+      break;
+    case HAL_HVS_OVL_YUV420:                   /* DRM YUV420: Y, Cb, Cr */
+      p->format = HVS_FORMAT_YUV420_3PLANE;
+      p->order = HVS_ORDER_XYCBCR;
+      p->planes = 3;
+      p->cpp = p->ccpp = 1;
+      p->hsub = p->vsub = 2;
+      break;
+    case HAL_HVS_OVL_YUV422:                   /* DRM YUV422 */
+      p->format = HVS_FORMAT_YUV422_3PLANE;
+      p->order = HVS_ORDER_XYCBCR;
+      p->planes = 3;
+      p->cpp = p->ccpp = 1;
+      p->hsub = 2;
+      p->vsub = 1;
+      break;
+    case HAL_HVS_OVL_NV12:                     /* DRM NV12: Y, then CbCr pairs */
+      p->format = HVS_FORMAT_YUV420_2PLANE;
+      p->order = HVS_ORDER_XYCBCR;
+      p->planes = 2;
+      p->cpp = 1;
+      p->ccpp = 2;
+      p->hsub = p->vsub = 2;
+      break;
+    default:
+      return false;
+  }
+  for (uint32_t i = 0; i < p->planes; i++) {
+    p->bus[i] = o->bus[i];
+    p->pitch[i] = o->pitch[i];
+  }
+  p->src_x = o->src_x;
+  p->src_y = o->src_y;
+  p->src_w = o->src_w;
+  p->src_h = o->src_h;
+  return true;
+}
+
+/* The overlays of one side of the framestore, back to front, appended. */
+static uint32_t add_overlays(bool below, int32_t fx, int32_t fy, uint32_t fw, uint32_t fh,
+                             uint32_t *words, bool *async, uint32_t n, uint32_t *planes)
+{
+  bool done[HAL_HVS_OVERLAYS] = { false };
+
+  for (;;) {
+    int best = -1;
+
+    for (int i = 0; i < (int)HAL_HVS_OVERLAYS; i++)
+      if (ovl_on[i] && !done[i] && (ovl[i].layer < 0) == below &&
+          (best < 0 || ovl[i].layer < ovl[best].layer))
+        best = i;
+    if (best < 0)
+      return n;
+    done[best] = true;
+    {
+      const hal_hvs_overlay_t *o = &ovl[best];
+      plane_t                  p;
+      uint32_t                 before = n;
+
+      if (!ovl_plane(o, &p) || o->src_w == 0 || o->src_h == 0 || o->w == 0 || o->h == 0)
+        continue;
+      /* From framestore pixels to the display's, as the framestore is
+       * shown (5.30's Overlay_TransformPos, XScale and XOffset). */
+      p.x = fx + (int32_t)((int64_t)o->x * (int64_t)fw / (int64_t)fb_w);
+      p.y = fy + (int32_t)((int64_t)o->y * (int64_t)fh / (int64_t)fb_h);
+      p.w = (uint32_t)((uint64_t)o->w * fw / fb_w);
+      p.h = (uint32_t)((uint64_t)o->h * fh / fb_h);
+      n = add_plane(&p, words, async, n, planes);
+      if (n == before && p.w != 0 && p.h != 0)
+        ovl_refused++;
+    }
+  }
+}
+
+/* A window plane (reason 13) as a plane of the list: vc4_plane.c's
+ * hvs_formats (lines 42-65), DRM_FORMAT_XBGR8888 (RISC OS's TBGR) is
+ * HVS_PIXEL_FORMAT_RGBA8888 in HVS_PIXEL_ORDER_ARGB and XRGB8888 the same
+ * in ABGR; fixed alpha, as the framestore's. */
+static plane_t window_plane(const hal_hvs_window_t *w)
+{
+  plane_t p = { 0 };
+
+  p.format = HVS_FORMAT_RGBA8888;
+  p.order = w->order == HAL_HVS_WINDOW_XRGB ? HVS_ORDER_ABGR : HVS_ORDER_ARGB;
+  p.planes = 1;
+  p.cpp = 4;
+  p.bus[0] = w->bus;
+  p.pitch[0] = w->pitch;
+  p.src_w = p.w = w->width;
+  p.src_h = p.h = w->height;
+  p.x = w->x;
+  p.y = w->y;
+  p.alpha = HVS_POS2_ALPHA_FIXED;
+  return p;
+}
+
+/* The list for what is in force now, bottom to top, then committed, or
+ * written in place if allowed and possible.  Under the lock (so the
+ * list being built may be static: 29 planes' words are too many for an
+ * interrupt's stack). */
+static void rebuild_async(bool allow_async)
+{
+  static uint32_t words[LIST_MOST];
+  static bool     async[LIST_MOST];
+  uint32_t        n = 0, planes = 0;
+  plane_t         p;
+
+  lbm_next = 0;
+  if (!blanked) {
+    /* The framestore, shown at the display's size, or scaled to fit it
+     * keeping its shape and centred, on black. */
+    bool any_below = false;
+
+    for (unsigned i = 0; i < HAL_HVS_OVERLAYS; i++)
+      if (ovl_on[i] && ovl[i].layer < 0)
+        any_below = true;
+    p = (plane_t){ 0 };
+    p.format = fb_depth == 16 ? HVS_FORMAT_RGB565 : HVS_FORMAT_RGBA8888;
+    p.order = fb_depth == 16 ? HVS_ORDER_XRGB : order32();
+    p.planes = 1;
+    p.cpp = fb_depth / 8u;
+    p.bus[0] = fb_bus + fb_row * fb_pitch;
+    p.pitch[0] = fb_pitch;
+    if (fb_depth == 8) {
+      /* The 32 bit buffer the OS fills from the bank on show (conv_bus):
+       * the bank is chosen by the filling, so the plane shows row 0. */
+      p.cpp = 4;
+      p.bus[0] = conv_bus;
+      p.pitch[0] = fb_w * 4u;
+    }
+    p.src_w = fb_w;
+    p.src_h = fb_h;
+    /* Its own alpha when overlays are under it (5.30: Z-order overlays
+     * only in a mode with alpha, seen through it). */
+    p.alpha = any_below && fb_depth == 32 ? HVS_POS2_ALPHA_PIPELINE : HVS_POS2_ALPHA_FIXED;
+    if (fb_w == disp_w && fb_h == disp_h) {
+      p.w = disp_w;
+      p.h = disp_h;
+    } else if ((uint64_t)fb_w * disp_h >= (uint64_t)fb_h * disp_w) {
+      p.w = disp_w;
+      p.h = (uint32_t)((uint64_t)fb_h * disp_w / fb_w);
+    } else {
+      p.h = disp_h;
+      p.w = (uint32_t)((uint64_t)fb_w * disp_h / fb_h);
+    }
+    p.x = (int32_t)(disp_w - p.w) / 2;
+    p.y = (int32_t)(disp_h - p.h) / 2;
+    {
+      int32_t  fx = p.x, fy = p.y;
+      uint32_t fw = p.w, fh = p.h;
+
+      n = add_overlays(true, fx, fy, fw, fh, words, async, n, &planes);
+      n = add_plane(&p, words, async, n, &planes);
+      /* The Wimp's window plane, unscaled, laid out as the framestore. */
+      if (wplane_on) {
+        p = (plane_t){ 0 };
+        p.format = HVS_FORMAT_RGBA8888;
+        p.order = order32();
+        p.planes = 1;
+        p.cpp = 4;
+        p.bus[0] = wplane_bus;
+        p.pitch[0] = wplane_pitch;
+        p.src_w = p.w = wplane_w;
+        p.src_h = p.h = wplane_h;
+        p.x = wplane_x;
+        p.y = wplane_y;
+        p.alpha = HVS_POS2_ALPHA_FIXED;
+        n = add_plane(&p, words, async, n, &planes);
+      }
+      /* The Wimp's window planes, bottom to top, unscaled. */
+      for (uint32_t i = 0; i < window_count; i++) {
+        p = window_plane(&windows[i]);
+        n = add_plane(&p, words, async, n, &planes);
+      }
+      /* The video plane: YUV 4:2:0 in three planes, scaled. */
+      if (video_on) {
+        p = (plane_t){ 0 };
+        p.format = HVS_FORMAT_YUV420_3PLANE;
+        p.order = HVS_ORDER_XYCBCR;
+        p.planes = 3;
+        p.cpp = 1;
+        for (unsigned i = 0; i < 3; i++) {
+          p.bus[i] = video_plane.bus[i];
+          p.pitch[i] = video_plane.pitch[i];
+        }
+        p.src_w = video_plane.width;
+        p.src_h = video_plane.height;
+        p.x = video_plane.x;
+        p.y = video_plane.y;
+        p.w = video_plane.w;
+        p.h = video_plane.h;
+        p.alpha = HVS_POS2_ALPHA_FIXED;
+        p.hsub = p.vsub = 2;
+        p.ccpp = 1;
+        n = add_plane(&p, words, async, n, &planes);
+      }
+      n = add_overlays(false, fx, fy, fw, fh, words, async, n, &planes);
+    }
+    /* The pointer: ARGB, per-pixel alpha that is not premultiplied
+     * (DRM_MODE_BLEND_COVERAGE: SCALER_POS2_ALPHA_MODE_PIPELINE alone). */
+    if (pointer_have && pointer_shown) {
+      p = (plane_t){ 0 };
+      p.format = HVS_FORMAT_RGBA8888;
+      p.order = HVS_ORDER_ABGR;
+      p.planes = 1;
+      p.cpp = 4;
+      p.bus[0] = pointer_bus[pointer_cur];
+      p.pitch[0] = pointer_w * 4u;
+      p.src_w = p.w = pointer_w;
+      p.src_h = p.h = pointer_h;
+      p.x = pointer_x - (int32_t)pointer_hx;
+      p.y = pointer_y - (int32_t)pointer_hy;
+      p.alpha = HVS_POS2_ALPHA_PIPELINE;
+      n = add_plane(&p, words, async, n, &planes);
+    }
+  }
+  async[n] = false;
+  words[n++] = HVS_CTL0_END;
+  if (allow_async && async_update(words, n))
+    return;
+  commit(words, n, planes, async);
+}
+
+static void rebuild(void)
+{
+  rebuild_async(false);
+}
+
+/* Is the vblank interrupt being serviced, so that a commit asked for now
+ * will be made from it?  It must have come within the last 100 ms (six
+ * frames at 60 Hz, two at 24) on a running channel. */
+static bool vblank_running(void)
+{
+  return vbl_live && programmed && channel_active() && ticks() - vbl_last < ms_ticks(100);
+}
+
+/* A flip or a pointer move: committed at the next vblank if the
+ * interrupt is running, else now.  Under the lock. */
+static void request(bool flip)
+{
+  vstat.requests++;
+  if (flip) {
+    vstat.flips++;
+    frame_flips++;
+  }
+  if (vblank_running()) {
+    if (vbl_want)
+      vstat.coalesced++;
+    vbl_want = true;
+    return;
+  }
+  vbl_want = false;                      /* the vblank stopped: this commit has it all */
+  rebuild();
+}
+
+/* After a commit made at once: wait until the HVS reads the new list, or
+ * 50 ms (vc4's commit waits for flip_done before cleanup frees what the
+ * old state showed).  Without the lock. */
+static void wait_live(void)
+{
+  uint64_t start = ticks(), until = start + ms_ticks(50), f;
+  uint32_t want;
+  uint64_t daif = lock();
+  bool     running = programmed && channel_active();
+
+  want = cur_start;
+  unlock(daif);
+  if (!running)
+    return;
+  while (hvs_read(HVS_DISPLACT(CHANNEL)) != want && ticks() < until)
+    ;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  daif = lock();
+  vstat.waits++;
+  if ((ticks() - start) * 1000000u / f > vstat.wait_us_max)
+    vstat.wait_us_max = (uint32_t)((ticks() - start) * 1000000u / f);
+  unlock(daif);
+}
+
+/* --- the HVS itself (vc4_hvs.c) ---------------------------------------------- */
+
+/* vc4_hvs_hw_init, VC4_GEN_4. */
+static void hw_init(void)
+{
+  uint32_t dispctrl, reg;
+
+  dispctrl = hvs_read(HVS_DISPCTRL_ALL);
+  dispctrl |= HVS_DISPCTRL_ENABLE;
+  hvs_write(HVS_DISPCTRL_ALL, dispctrl);
+  reg = hvs_read(HVS_DISPECTRL);
+  reg &= ~HVS_DISPECTRL_DSP2_MUX_MASK;
+  hvs_write(HVS_DISPECTRL, reg | 0u);    /* DSP2_MUX 0 */
+  reg = hvs_read(HVS_DISPCTRL_ALL);
+  reg &= ~HVS_DISPCTRL_DSP3_MUX_MASK;
+  hvs_write(HVS_DISPCTRL_ALL, reg | HVS_DISPCTRL_DSP3_MUX(3));
+  reg = hvs_read(HVS_DISPEOLN);
+  reg &= ~HVS_DISPEOLN_DSP4_MUX_MASK;
+  hvs_write(HVS_DISPEOLN, reg | HVS_DISPEOLN_DSP4_MUX(3));
+  reg = hvs_read(HVS_DISPDITHER);
+  reg &= ~HVS_DISPDITHER_DSP5_MUX_MASK;
+  hvs_write(HVS_DISPDITHER, reg | HVS_DISPDITHER_DSP5_MUX(3));
+  dispctrl = hvs_read(HVS_DISPCTRL_ALL);
+  dispctrl |= HVS_DISPCTRL_DISPEIRQ(0) | HVS_DISPCTRL_DISPEIRQ(1) | HVS_DISPCTRL_DISPEIRQ(2);
+  dispctrl &= ~(HVS_DISPCTRL_DMAEIRQ | HVS_DISPCTRL_SLVWREIRQ | HVS_DISPCTRL_SLVRDEIRQ |
+                HVS_DISPCTRL_DSPEIEOF(0) | HVS_DISPCTRL_DSPEIEOF(1) | HVS_DISPCTRL_DSPEIEOF(2) |
+                HVS_DISPCTRL_DSPEIEOLN(0) | HVS_DISPCTRL_DSPEIEOLN(1) |
+                HVS_DISPCTRL_DSPEIEOLN(2) | HVS_DISPCTRL_DSPEISLUR(0) |
+                HVS_DISPCTRL_DSPEISLUR(1) | HVS_DISPCTRL_DSPEISLUR(2) | HVS_DISPCTRL_SCLEIRQ);
+  /* "Set AXI panic mode.  VC4 panics when < 2 lines in FIFO." */
+  dispctrl &= ~HVS_DISPCTRL_PANIC_MASK;
+  dispctrl |= HVS_DISPCTRL_PANIC(0, 2) | HVS_DISPCTRL_PANIC(1, 2) | HVS_DISPCTRL_PANIC(2, 2);
+  hvs_write(HVS_DISPCTRL_ALL, dispctrl);
+}
+
+/* vc4_hvs_cob_init, VC4_GEN_4: "Assign 3 lines to channels 1 & 2, and
+ * just over 4 lines to channel 0." */
+static void cob_init(void)
+{
+  const uint32_t cob_size = 20736, line_width = 2048, num_lines = 3;
+  uint32_t       reg, top;
+
+  reg = 0;
+  top = line_width * num_lines;
+  reg |= (top - 1u) << 16;
+  hvs_write(HVS_DISPBASE(2), reg);
+  reg = top;
+  top += line_width * num_lines;
+  reg |= (top - 1u) << 16;
+  hvs_write(HVS_DISPBASE(1), reg);
+  reg = top;
+  top = cob_size;
+  reg |= (top - 1u) << 16;
+  hvs_write(HVS_DISPBASE(0), reg);
+}
+
+/* vc4_hvs_lut_load with the linear LUT vc4_crtc_init makes ("lut_r[i] =
+ * i"): 256 writes of each of R, G and B at the channel's place. */
+static void lut_load(void)
+{
+  hvs_write(HVS_GAMADDR, HVS_GAMADDR_AUTOINC | (CHANNEL * 3u * 256u));
+  for (unsigned c = 0; c < 3; c++)
+    for (uint32_t i = 0; i < 256u; i++)
+      hvs_write(HVS_GAMDATA, i);
+}
+
+/* vc4_hvs_init_channel, VC4_GEN_4, not one-shot. */
+static void init_channel(const vc4_mode_t *mode)
+{
+  bool     interlace = (mode->flags & MODE_FLAG_INTERLACE) != 0;
+  uint32_t dispctrl, dispbkgndx;
+
+  hvs_write(HVS_DISPCTRL(CHANNEL), 0);
+  hvs_write(HVS_DISPCTRL(CHANNEL), HVS_DISPCTRL_RESET);
+  hvs_write(HVS_DISPCTRL(CHANNEL), 0);
+  /* "Turn on the scaler, which will wait for vstart to start
+   * compositing." */
+  dispctrl = HVS_DISPCTRL_ENABLE | HVS_DISPCTRL_SIZE(mode->hdisplay, mode->vdisplay);
+  dispbkgndx = hvs_read(HVS_DISPBKGND(CHANNEL));
+  dispbkgndx |= HVS_DISPBKGND_AUTOHS;
+  hvs_write(HVS_DISPCTRL(CHANNEL), dispctrl);
+  dispbkgndx &= ~HVS_DISPBKGND_GAMMA;
+  dispbkgndx &= ~HVS_DISPBKGND_INTERLACE;
+  hvs_write(HVS_DISPBKGND(CHANNEL), dispbkgndx | HVS_DISPBKGND_GAMMA |
+                                    (interlace ? HVS_DISPBKGND_INTERLACE : 0u));
+  /* "Reload the LUT, since the SRAMs would have been disabled if all
+   * CRTCs had SCALER_DISPBKGND_GAMMA unset at once." */
+  lut_load();
+}
+
+bool hvs_core_enabled(void)
+{
+  return (hvs_read(HVS_DISPCTRL_ALL) & HVS_DISPCTRL_ENABLE) != 0;
+}
+
+void hvs_atomic_enable(const vc4_mode_t *mode)
+{
+  uint64_t daif = lock();
+
+  install_dlist();
+  init_channel(mode);
+  unlock(daif);
+}
+
+/* __vc4_hvs_stop_channel */
+void hvs_stop_channel(void)
+{
+  uint64_t daif = lock();
+
+  if ((hvs_read(HVS_DISPCTRL(CHANNEL)) & HVS_DISPCTRL_ENABLE) != 0) {
+    hvs_write(HVS_DISPCTRL(CHANNEL), HVS_DISPCTRL_RESET);
+    hvs_write(HVS_DISPCTRL(CHANNEL), 0);
+    if ((hvs_read(HVS_DISPCTRL(CHANNEL)) & HVS_DISPCTRL_RESET) != 0 ||
+        HVS_DISPSTAT_MODE(hvs_read(HVS_DISPSTAT(CHANNEL))) != 0 ||
+        (hvs_read(HVS_DISPSTAT(CHANNEL)) & (HVS_DISPSTAT_FULL | HVS_DISPSTAT_EMPTY)) !=
+            HVS_DISPSTAT_EMPTY)
+      hlog("display: HVS channel 1 did not stop cleanly (DISPSTAT1 &%08X)",
+           (unsigned)hvs_read(HVS_DISPSTAT(CHANNEL)));
+  }
+  programmed = false;
+  unlock(daif);
+}
+
+void hvs_handle_vblank(void)
+{
+  uint64_t daif = lock();
+
+  vstat.vblanks++;
+  vbl_last = ticks();
+  vbl_live = true;
+  vstat.frames_flips[frame_flips < 2u ? frame_flips : 2u]++;
+  frame_flips = 0;
+  sweep();
+  /* vc4_crtc_handle_page_flip: the last commit is live once the HVS
+   * reads its list. */
+  if (armed && hvs_read(HVS_DISPLACT(CHANNEL)) == armed_start) {
+    if (vstat.vblanks - armed_vbl <= 1u)
+      vstat.done_1++;
+    else
+      vstat.done_more++;
+    armed = false;
+    win_seq_live = win_seq_armed;
+  }
+  if (vbl_want && programmed && channel_active()) {
+    uint32_t line = hvs_read(HVS_DISPSTAT(CHANNEL)) & 0xFFFu;   /* SCALER_DISPSTATX_LINE */
+
+    if (line < vstat.line_min)
+      vstat.line_min = line;
+    if (line > vstat.line_max)
+      vstat.line_max = line;
+    vbl_want = false;
+    vbl_in = true;
+    rebuild();
+    vbl_in = false;
+  }
+  unlock(daif);
+}
+
+/* --- taking the display ---------------------------------------------------- */
+
+/* VideoCore memory for a framestore: bytes, aligned to a page, the
+ * uncached alias.  Fills *handle and *bus; false if none. */
+static bool vc_allocate(uint32_t bytes, uint32_t *handle, uint32_t *bus)
+{
+  uint32_t words[3] = { bytes, 4096u, MEM_FLAG_DIRECT };
+
+  if (!mailbox_property(TAG_ALLOCATE_MEMORY, words, 3, 1) || words[0] == 0)
+    return false;
+  *handle = words[0];
+  words[0] = *handle;
+  if (!mailbox_property(TAG_LOCK_MEMORY, words, 1, 1) || words[0] == 0) {
+    words[0] = *handle;
+    (void)mailbox_property(TAG_RELEASE_MEMORY, words, 1, 1);
+    return false;
+  }
+  *bus = words[0];
+  return true;
+}
+
+static void vc_release(uint32_t handle)
+{
+  uint32_t words[1];
+
+  if (handle == 0)
+    return;
+  words[0] = handle;
+  (void)mailbox_property(TAG_UNLOCK_MEMORY, words, 1, 1);
+  words[0] = handle;
+  (void)mailbox_property(TAG_RELEASE_MEMORY, words, 1, 1);
+}
+
+static uint32_t pointer_bus_of(unsigned i, uint64_t delta)
+{
+  return (((uint32_t)((uintptr_t)pointer_pages[i] - delta)) & ~BUS_UNCACHED) | BUS_UNCACHED;
+}
+
+static void log_mode(const char *what, const vc4_mode_t *m)
+{
+  hlog("display: %s %ux%u, %u kHz, h %u %u %u %u, v %u %u %u %u, %s%s%s, %u Hz", what,
+       (unsigned)m->hdisplay, (unsigned)m->vdisplay, (unsigned)m->clock,
+       (unsigned)m->hdisplay, (unsigned)m->hsync_start, (unsigned)m->hsync_end,
+       (unsigned)m->htotal, (unsigned)m->vdisplay, (unsigned)m->vsync_start,
+       (unsigned)m->vsync_end, (unsigned)m->vtotal,
+       (m->flags & MODE_FLAG_PHSYNC) != 0 ? "+h" : "-h",
+       (m->flags & MODE_FLAG_PVSYNC) != 0 ? "+v" : "-v",
+       (m->flags & MODE_FLAG_INTERLACE) != 0 ? " interlaced" : "",
+       (unsigned)vc4mode_vrefresh(m));
+}
+
+/* The firmware's own copy of the EDID's first block (GET_EDID_BLOCK), to
+ * compare with ours: read before it lets go. */
+static bool firmware_edid(uint8_t out[EDID_LENGTH])
+{
+  uint32_t words[2 + EDID_LENGTH / 4u] = { 0 };
+
+  if (!mailbox_property(TAG_GET_EDID_BLOCK, words, 1, 2 + EDID_LENGTH / 4u) || words[1] != 0)
+    return false;
+  for (uint32_t i = 0; i < EDID_LENGTH; i++)
+    out[i] = (uint8_t)(words[2 + i / 4u] >> (8u * (i % 4u)));
+  return true;
+}
+
+/* A framestore of our own for a mode of w by h at depth bits, pages
+ * deep: VideoCore memory, cleared.  MMU off (boot) or on (mode change):
+ * cleared by the caller that can see it. */
+static bool framestore(uint32_t w, uint32_t h, uint32_t depth, uint32_t *handle, uint32_t *bus,
+                       uint32_t *pitch, uint32_t *bytes)
+{
+  *pitch = w * (depth / 8u);
+  *bytes = *pitch * h * VIDEO_PAGES;
+  return vc_allocate(*bytes, handle, bus);
+}
+
+/* drm_add_modes_noedid's preferred mode when the EDID cannot be read:
+ * 1024x768 at 60 Hz, the DMT timing (drm_edid.c drm_dmt_modes). */
+static const vc4_mode_t noedid_mode = {
+  .clock = 65000, .hdisplay = 1024, .hsync_start = 1048, .hsync_end = 1184, .htotal = 1344,
+  .vdisplay = 768, .vsync_start = 771, .vsync_end = 777, .vtotal = 806,
+  .flags = MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC };
+
+bool hvs_take(video_t *v)
+{
+  edid_t   *pre = &sink;
+  uint8_t   fw_block[EDID_LENGTH];
+  uint32_t  words[1], handle, bus, pitch, bytes, f0;
+  bool      same;
+  uint64_t  until;
+
+  if (!v->present || v->depth != 32)
+    return false;
+
+  /* Before the firmware is told anything: the monitor is there (the
+   * hotplug line) and its EDID reads over DDC, so a display taken can be
+   * driven.  Neither touches what the firmware is showing. */
+  ddc_init();
+  if (!hdmi_hpd_line()) {
+    hlog("display: the HDMI hotplug line (GPIO %u) says no monitor; the firmware keeps the "
+         "display", (unsigned)HDMI_HPD_GPIO);
+    return false;
+  }
+  if (!edid_get(pre) || !pre->have_preferred) {
+    hlog("display: the monitor's EDID did not read over DDC; the firmware keeps the display");
+    return false;
+  }
+  same = firmware_edid(fw_block);
+  if (same)
+    for (uint32_t i = 0; i < EDID_LENGTH; i++)
+      if (fw_block[i] != pre->data[i])
+        same = false;
+  hlog("display: EDID read over DDC (BSC2): %u block(s), %s, %s; block 0 %s the firmware's",
+       (unsigned)pre->blocks, pre->is_hdmi ? "an HDMI sink" : "a DVI sink",
+       pre->has_hdmi_infoframe ? "takes HDMI vendor infoframes" : "no HDMI vendor infoframes",
+       same ? "is byte for byte" : "differs from");
+  /* The EDID itself, 32 bytes a line, for the record (and for a mode
+   * file made of it: *LoadModeFile takes an EDID). */
+  for (uint32_t at = 0; at < pre->blocks * EDID_LENGTH; at += 32u) {
+    char     line[65];
+    static const char hex[] = "0123456789ABCDEF";
+
+    for (uint32_t i = 0; i < 32u; i++) {
+      line[2 * i] = hex[pre->data[at + i] >> 4];
+      line[2 * i + 1] = hex[pre->data[at + i] & 15u];
+    }
+    line[64] = 0;
+    hlog("display: EDID %03X %s", (unsigned)at, line);
+  }
+  log_mode("the EDID's preferred mode is", &pre->preferred);
+  if (!hdmi_mode_valid(&pre->preferred)) {
+    hlog("display: that mode is beyond this HDMI encoder (162 MHz, 2048 wide); the firmware "
+         "keeps the display");
+    return false;
+  }
+
+  /* vc4_drm_bind: the firmware told, then the HVS, HDMI and the CRTC
+   * bound, in that order. */
+  crumb_start();
+  crumb(CRUMB_START, 0);
+  /* The HDMI device's probe, which in Linux comes before vc4_drm_bind:
+   * its power domain attached and on (h.hdmi, hdmi_probe), so that the
+   * firmware letting go of the display does not leave it off. */
+  hdmi_probe();
+  hlog("display: HDMI power domain on (the HDMI device's probe, before vc4_drm_bind)");
+  (void)mailbox_property(TAG_NOTIFY_DISPLAY_DONE, words, 0, 0);
+  crumb(CRUMB_NOTIFIED, 0);
+  if ((hvs_read(HVS_DISPCTRL(CHANNEL)) & HVS_DISPCTRL_ENABLE) != 0) {
+    hlog("display: after NOTIFY_DISPLAY_DONE (&30066) the firmware still runs HVS channel 1; "
+         "it keeps the display");
+    return false;
+  }
+  hlog("display: told the firmware NOTIFY_DISPLAY_DONE (&30066), as Linux's vc4_drm_bind does");
+  owned = true;
+  counts.flags = HAL_HVS_ON;
+  /* vc4_hvs_bind */
+  hw_init();
+  upload_kernels();
+  cob_init();
+  crumb(CRUMB_HVS_INIT, 0);
+  /* vc4_hdmi_bind, vc4_crtc_bind */
+  /* Each step is a breadcrumb (h.crumb), logged once the display is
+   * taken: lines here would change the timing they describe. */
+  hdmi_trace(false);
+  if (!hdmi_bind())
+    hlog("display: HDMI did not come up (the HSM clock has no rate)");
+  else
+    hlog("display: HDMI bound (DDC adapter, hotplug line, powered and reset)");
+  crumb(CRUMB_CRTC_INIT, 0);
+  crtc_init();
+  crumb(CRUMB_CRTC_DONE, 0);
+  hlog("display: pixel valve 2's interrupts off and cleared (vc4_crtc_bind)");
+  /* The fbdev client's first commit: probe the connector (the EDID is
+   * read inside, while the encoder is powered), take the preferred mode. */
+  crumb(CRUMB_DETECT, 0);
+  {
+    hdmi_status_t st = hdmi_detect(&sink);
+
+    if (st != HDMI_UNKNOWN && sink.have_preferred && hdmi_mode_valid(&sink.preferred)) {
+      cur_mode = sink.preferred;
+      hlog("display: connector %s and its EDID read again, powered (vc4_hdmi_connector_detect)",
+           st == HDMI_CONNECTED ? "detected" : "said disconnected (the monitor's hotplug pulse)");
+    } else {
+      hlog("display: vc4_hdmi_connector_detect says %s%s; 1024x768 at 60 Hz, as "
+           "drm_add_modes_noedid", st == HDMI_UNKNOWN ? "unknown (the encoder could not be "
+           "powered)" : st == HDMI_DISCONNECTED ? "disconnected" : "connected",
+           st == HDMI_CONNECTED ? " but the EDID did not read again" : "");
+      sink = (edid_t){ 0 };
+      cur_mode = noedid_mode;
+    }
+  }
+#ifdef THDMI_STRESS
+  /* Diagnostic only (thdmi): the connector probed again and again, each
+   * a runtime PM get and put, to make a rare stall in them common. */
+  {
+    unsigned fails = 0;
+
+    hdmi_diag();
+    for (unsigned i = 0; i < THDMI_STRESS; i++) {
+      edid_t scratch;
+
+      if (hdmi_detect(&scratch) != HDMI_CONNECTED)
+        fails++;
+    }
+    hdmi_diag();
+    hlog("display: thdmi stress: %u detects, %u said disconnected", (unsigned)THDMI_STRESS,
+         fails);
+  }
+#endif
+  vc4mode_set_crtcinfo(&cur_mode);
+  disp_w = cur_mode.hdisplay;
+  disp_h = cur_mode.vdisplay;
+  crumb(CRUMB_MODE_SET, 0);
+  hdmi_atomic_mode_set(&cur_mode, &sink);
+  crumb(CRUMB_FB, 0);
+
+  /* Our own framestore at the mode's size: the firmware freed its own. */
+  if (!framestore(disp_w, disp_h, 32, &handle, &bus, &pitch, &bytes)) {
+    hlog("display: no VideoCore memory for a framestore of %ux%u; there is no display",
+         (unsigned)disp_w, (unsigned)disp_h);
+    v->present = false;
+    return true;
+  }
+  fb_handle = handle;
+  fb_bus = bus;
+  fb_bytes = bytes;
+  fb_w = disp_w;
+  fb_h = disp_h;
+  fb_pitch = pitch;
+  fb_depth = 32;
+  fb_order = 0;                          /* RISC OS's own 32 bpp: &TBGR, red in bits 0 to 7 */
+  fb_row = 0;
+  for (uint32_t i = 0; i < fb_bytes / 4u; i++)
+    ((volatile uint32_t *)(uintptr_t)(bus & ~BUS_UNCACHED))[i] = 0;   /* MMU and caches off */
+  pointer_bus[0] = pointer_bus_of(0, 0);
+  pointer_bus[1] = pointer_bus_of(1, 0);
+
+  /* vc4_atomic_commit_tail: the planes (vc4_hvs_atomic_flush), then the
+   * CRTC enabled (vc4_crtc_atomic_enable). */
+  {
+    uint64_t daif = lock();
+
+    rebuild();
+    unlock(daif);
+  }
+  crumb(CRUMB_ENABLE, 0);
+  crtc_atomic_enable(&cur_mode);
+  crumb(CRUMB_ENABLED, 0);
+
+  /* What happened, read back: the HDMI frame counter moving, the
+   * channel running, no underflow. */
+  f0 = hdmi_frames();
+  until = ticks() + ms_ticks(100);
+  while (ticks() < until)
+    ;
+  hlog("display: our list at word %u (%u words, %u plane(s)); HVS channel 1 %ux%u, DISPSTAT1 "
+       "&%08X, underflow %s; HDMI frames %u in 100 ms; framestore &%08X, %u KB, &TBGR",
+       (unsigned)cur_start, (unsigned)cur_words, (unsigned)cur_planes, (unsigned)disp_w,
+       (unsigned)disp_h, (unsigned)hvs_read(HVS_DISPSTAT(CHANNEL)),
+       (hvs_read(HVS_DISPSTAT_ALL) & HVS_DISPSTAT_EUFLOW(CHANNEL)) != 0 ? "yes" : "no",
+       (unsigned)(hdmi_frames() - f0), (unsigned)fb_bus, (unsigned)(fb_bytes / 1024u));
+  {
+    hdmi_state_t st;
+
+    hdmi_state(&st);
+    hlog("display: HDMI: %s, RGB %s range, AVI VIC %u", st.is_hdmi ? "HDMI" : "DVI",
+         st.limited ? "limited (16-235)" : "full", (unsigned)st.vic);
+  }
+
+  v->base = bus & ~(uint64_t)BUS_UNCACHED;
+  v->size = fb_bytes;
+  v->width = fb_w;
+  v->height = fb_h;
+  v->pitch = fb_pitch;
+  v->depth = 32;
+  v->order = fb_order;
+  v->yoffset = 0;
+  crumb_stop();
+  crumb_dump();
+  return true;
+}
+
+bool hvs_owned(void)
+{
+  return owned;
+}
+
+void hvs_map(void *(*map_in_io)(unsigned flags, uint64_t address, uint64_t size),
+             uint64_t delta)
+{
+  for (unsigned i = 0; i < 2; i++) {
+    uint64_t physical = (uint64_t)(uintptr_t)pointer_pages[i] - delta;
+    void    *alias = map_in_io != NULL ? map_in_io(0, physical, 4096) : NULL;
+
+    if (alias != NULL)
+      pointer_px[i] = (volatile uint32_t *)alias;
+    pointer_bus[i] = pointer_bus_of(i, delta);
+  }
+}
+
+bool hvs_mode_valid(const vc4_mode_t *m)
+{
+  return hdmi_mode_valid(m);
+}
+
+bool hvs_set_mode(video_t *v, uint32_t width, uint32_t height, uint32_t depth,
+                  const vc4_mode_t *timing)
+{
+  uint32_t   pitch, bytes, handle, bus, old;
+  vc4_mode_t want;
+  bool       modeset = false;
+  uint64_t   daif;
+
+  uint32_t   c_handle = 0, c_bus = 0, c_bytes = 0, c_old;
+
+  if (!owned || (depth != 32 && depth != 16 && depth != 8) || width == 0 || height == 0 ||
+      width > 2048u || height > 2048u)
+    return false;
+  if (timing != NULL) {
+    want = *timing;
+    vc4mode_set_crtcinfo(&want);
+    if (!hdmi_mode_valid(&want)) {
+      log_mode("refused (beyond the encoder):", &want);
+      return false;
+    }
+    modeset = !vc4mode_same(&want, &cur_mode);
+  }
+  if (!framestore(width, height, depth, &handle, &bus, &pitch, &bytes)) {
+    /* Not room for both: give the old one back first, showing nothing
+     * meanwhile. */
+    daif = lock();
+    blanked = true;
+    rebuild();
+    unlock(daif);
+    vc_release(fb_handle);
+    fb_handle = 0;
+    if (!framestore(width, height, depth, &handle, &bus, &pitch, &bytes)) {
+      hlog("display: no VideoCore memory for %ux%u at %u bpp", (unsigned)width,
+           (unsigned)height, (unsigned)depth);
+      if (framestore(fb_w, fb_h, fb_depth, &handle, &bus, &pitch, &bytes)) {
+        fb_handle = handle;
+        fb_bus = bus;
+      }
+      daif = lock();
+      blanked = false;
+      fb_row = 0;
+      rebuild();
+      unlock(daif);
+      return false;
+    }
+  }
+  if (depth == 8) {
+    /* The 32 bit buffer an eight bit mode is shown through (conv_bus),
+     * one frame, not pages: the filling picks the bank on show. */
+    c_bytes = width * 4u * height;
+    if (!vc_allocate(c_bytes, &c_handle, &c_bus)) {
+      hlog("display: no VideoCore memory for the %ux%u 32 bpp buffer an 8 bpp mode is shown "
+           "through", (unsigned)width, (unsigned)height);
+      vc_release(handle);
+      return false;
+    }
+  }
+  if (modeset) {
+    /* A full modeset, as drm_atomic_helper_commit_modeset_disables then
+     * _enables do it: the CRTC disabled, the new mode set on the
+     * encoder, the planes committed, the CRTC enabled. */
+    crtc_atomic_disable();
+    cur_mode = want;
+    disp_w = cur_mode.hdisplay;
+    disp_h = cur_mode.vdisplay;
+    hdmi_atomic_mode_set(&cur_mode, &sink);
+  }
+  daif = lock();
+  old = fb_handle;
+  fb_handle = handle;
+  fb_bus = bus;
+  fb_bytes = bytes;
+  fb_w = width;
+  fb_h = height;
+  fb_pitch = pitch;
+  fb_depth = depth;
+  c_old = conv_handle;
+  conv_handle = c_handle;
+  conv_bus = c_bus;
+  conv_bytes = c_bytes;
+  fb_row = 0;
+  blanked = false;
+  window_count = 0;                      /* laid out for the old mode: the Wimp's to give again */
+  rebuild();
+  unlock(daif);
+  if (modeset)
+    crtc_atomic_enable(&cur_mode);
+  wait_live();                           /* the old framestore unread before it goes */
+  vc_release(old);
+  if (c_old != 0)
+    vc_release(c_old);
+  v->present = true;
+  v->shown_base = c_handle != 0 ? (c_bus & ~(uint64_t)BUS_UNCACHED) : 0;
+  v->shown_size = c_bytes;
+  v->shown_pitch = c_handle != 0 ? width * 4u : 0;
+  v->base = bus & ~(uint64_t)BUS_UNCACHED;
+  v->size = bytes;
+  v->width = width;
+  v->height = height;
+  v->pitch = pitch;
+  v->depth = depth;
+  v->order = fb_order;
+  v->yoffset = 0;
+  if (modeset)
+    log_mode("modeset to", &cur_mode);
+  hlog("display: framestore %ux%u at %u bpp, %s on the display's %ux%u", (unsigned)width,
+       (unsigned)height, (unsigned)depth,
+       width == disp_w && height == disp_h ? "shown as it is" : "scaled to fit",
+       (unsigned)disp_w, (unsigned)disp_h);
+  return true;
+}
+
+bool hvs_flip(uint32_t row)
+{
+  uint64_t daif;
+
+  if (!owned)
+    return false;
+  daif = lock();
+  fb_row = row;
+  /* A flip is a commit, taken at the next frame's start: RISC OS's
+   * SetDMAAddress is synchronised (5.30's BCMVideo sends it at its next
+   * half-VSync), as a DRM page flip without DRM_MODE_PAGE_FLIP_ASYNC is. */
+  request(true);
+  counts.flips_direct++;
+  unlock(daif);
+  return true;
+}
+
+bool hvs_blank(bool blank)
+{
+  uint64_t daif;
+
+  if (!owned)
+    return false;
+  daif = lock();
+  if (blanked != blank)
+    hlog("display: %s (GraphicsV SetBlank)", blank ? "blanked" : "shown again");
+  blanked = blank;
+  rebuild();
+  unlock(daif);
+  return true;
+}
+
+bool hvs_pointer_shape(uint32_t width, uint32_t height, const uint32_t *argb,
+                       uint32_t hot_x, uint32_t hot_y)
+{
+  uint64_t daif;
+  unsigned next;
+
+  if (!owned || width == 0 || height == 0 || width > POINTER_SIDE || height > POINTER_SIDE ||
+      argb == NULL)
+    return false;
+  daif = lock();
+  next = pointer_have ? pointer_cur ^ 1u : 0u;
+  /* The other buffer is the shape before this one; the list naming it
+   * has been replaced at least a frame ago unless shapes come faster
+   * than frames, which they do not. */
+  for (uint32_t i = 0; i < width * height; i++)
+    pointer_px[next][i] = argb[i];
+  barrier_dsb();
+  pointer_cur = next;
+  pointer_w = width;
+  pointer_h = height;
+  pointer_hx = hot_x;
+  pointer_hy = hot_y;
+  pointer_have = true;
+  request(false);                        /* the cursor's update, at the next vblank */
+  unlock(daif);
+  return true;
+}
+
+bool hvs_pointer_at(int32_t x, int32_t y, bool shown)
+{
+  uint64_t daif;
+
+  if (!owned || !pointer_have)
+    return false;
+  daif = lock();
+  pointer_x = x;
+  pointer_y = y;
+  pointer_shown = shown;
+  request(false);                        /* the cursor's update, at the next vblank */
+  counts.moves_direct++;
+  if (shown)
+    counts.flags |= HAL_HVS_POINTER;
+  else
+    counts.flags &= ~HAL_HVS_POINTER;
+  unlock(daif);
+  return true;
+}
+
+void hvs_pointer_call(int32_t x, int32_t y, bool shown, bool refused)
+{
+  uint64_t daif = lock();
+
+  counts.pointer_calls++;
+  if (refused)
+    counts.pointer_refused++;
+  counts.pointer_x = x;
+  counts.pointer_y = y;
+  counts.pointer_shown = shown ? 1u : 0u;
+  if (!owned)
+    counts.moves_mailbox++;
+  unlock(daif);
+}
+
+/* --- VideoCore memory held ------------------------------------------------ */
+
+/* What driver modules hold of the VideoCore's memory: each Allocate
+ * Memory answered with a handle, until a Release Memory of that handle
+ * is answered 0.  The firmware gives no way to ask, so it is counted on
+ * its way through (c.videocore). */
+#define HELD_MAX 32u
+static uint32_t held_handle[HELD_MAX], held_size[HELD_MAX];
+static uint32_t held_bytes, held_count;
+
+void hvs_property_answered(uint32_t tag, uint32_t size, const uint32_t *words)
+{
+  uint64_t daif;
+
+  if (tag != TAG_ALLOCATE_MEMORY && tag != TAG_RELEASE_MEMORY)
+    return;
+  daif = lock();
+  if (tag == TAG_ALLOCATE_MEMORY && words[0] != 0) {
+    for (uint32_t i = 0; i < HELD_MAX; i++)
+      if (held_handle[i] == 0) {
+        held_handle[i] = words[0];
+        held_size[i] = size;
+        held_bytes += size;
+        held_count++;
+        break;
+      }
+  } else if (tag == TAG_RELEASE_MEMORY && words[0] == 0) {
+    for (uint32_t i = 0; i < HELD_MAX; i++)
+      if (held_handle[i] == size && size != 0) {
+        held_handle[i] = 0;
+        held_bytes -= held_size[i];
+        held_count--;
+        break;
+      }
+  }
+  unlock(daif);
+}
+
+/* --- the load on the display, as vc4's tracker counts it -------------------- */
+
+/* vc4_plane_calc_load (vc4_plane.c:976-1029) for one plane: bytes a
+ * second fetched (each source row once for each display row it is shown
+ * on, rounded up) and HVS cycles a second (four pixels a cycle unscaled,
+ * two scaled).  The display clips first, as vc4's does. */
+static void plane_load(plane_t p, uint64_t *membus, uint64_t *hvs)
+{
+  uint32_t hsub, vsub;
+  bool     scaled;
+
+  if (!clip(&p))
+    return;
+  hsub = p.hsub != 0 ? p.hsub : 1u;
+  vsub = p.vsub != 0 ? p.vsub : 1u;
+  scaled = p.src_w != p.w || p.src_h != p.h || p.planes > 1;
+  for (uint32_t i = 0; i < p.planes; i++) {
+    uint32_t w = i == 0 ? p.src_w : p.src_w / hsub, h = i == 0 ? p.src_h : p.src_h / vsub;
+    uint32_t cpp = i == 0 ? p.cpp : p.ccpp, vscale = (h + p.h - 1u) / p.h;
+
+    *membus += (uint64_t)w * h * vscale * cpp * vc4mode_vrefresh(&cur_mode);
+    *hvs += ((uint64_t)p.w * p.h * vc4mode_vrefresh(&cur_mode)) >> (scaled ? 1 : 2);
+  }
+}
+
+/* What everything but the window planes takes, and how many of the
+ * CRTC's overlay planes it holds.  Under the lock. */
+static void others_load(uint64_t *membus, uint64_t *hvs, uint32_t *overlay_planes)
+{
+  plane_t  p;
+  int32_t  fx, fy;
+  uint32_t fw, fh;
+
+  *membus = *hvs = 0;
+  *overlay_planes = 0;
+  if (!owned || blanked || fb_w == 0 || fb_h == 0)
+    return;
+  p = (plane_t){ 0 };
+  p.planes = 1;
+  p.cpp = fb_depth == 8 ? 4u : fb_depth / 8u;
+  p.src_w = fb_w;
+  p.src_h = fb_h;
+  if (fb_w == disp_w && fb_h == disp_h) {
+    p.w = disp_w;
+    p.h = disp_h;
+  } else if ((uint64_t)fb_w * disp_h >= (uint64_t)fb_h * disp_w) {
+    p.w = disp_w;
+    p.h = (uint32_t)((uint64_t)fb_h * disp_w / fb_w);
+  } else {
+    p.h = disp_h;
+    p.w = (uint32_t)((uint64_t)fb_w * disp_h / fb_h);
+  }
+  p.x = (int32_t)(disp_w - p.w) / 2;
+  p.y = (int32_t)(disp_h - p.h) / 2;
+  fx = p.x;
+  fy = p.y;
+  fw = p.w;
+  fh = p.h;
+  plane_load(p, membus, hvs);
+  if (wplane_on) {
+    p = (plane_t){ 0 };
+    p.planes = 1;
+    p.cpp = 4;
+    p.src_w = p.w = wplane_w;
+    p.src_h = p.h = wplane_h;
+    p.x = wplane_x;
+    p.y = wplane_y;
+    plane_load(p, membus, hvs);
+    (*overlay_planes)++;
+  }
+  if (video_on) {
+    p = (plane_t){ 0 };
+    p.planes = 3;
+    p.cpp = p.ccpp = 1;
+    p.hsub = p.vsub = 2;
+    p.src_w = video_plane.width;
+    p.src_h = video_plane.height;
+    p.x = video_plane.x;
+    p.y = video_plane.y;
+    p.w = video_plane.w;
+    p.h = video_plane.h;
+    plane_load(p, membus, hvs);
+    (*overlay_planes)++;
+  }
+  for (unsigned i = 0; i < HAL_HVS_OVERLAYS; i++) {
+    const hal_hvs_overlay_t *o = &ovl[i];
+
+    if (!ovl_on[i] || !ovl_plane(o, &p) || o->w == 0 || o->h == 0)
+      continue;
+    p.x = fx + (int32_t)((int64_t)o->x * (int64_t)fw / (int64_t)fb_w);
+    p.y = fy + (int32_t)((int64_t)o->y * (int64_t)fh / (int64_t)fb_h);
+    p.w = (uint32_t)((uint64_t)o->w * fw / fb_w);
+    p.h = (uint32_t)((uint64_t)o->h * fh / fb_h);
+    plane_load(p, membus, hvs);
+    (*overlay_planes)++;
+  }
+  /* The pointer: the cursor plane, its side square at most. */
+  *membus += (uint64_t)POINTER_SIDE * POINTER_SIDE * 4u * vc4mode_vrefresh(&cur_mode);
+  *hvs += ((uint64_t)POINTER_SIDE * POINTER_SIDE * vc4mode_vrefresh(&cur_mode)) >> 2;
+}
+
+#define MEMBUS_LIMIT ((1ull << 30) + (1ull << 29))   /* SZ_1G + SZ_512M, vc4_kms.c:748 */
+#define HVS_LIMIT    240000000ull                     /* vc4_kms.c:754 */
+#define CRTC_OVERLAY_PLANES 16u                       /* VC4_NUM_OVERLAY_PLANES, vc4_plane.c:2857 */
+
+/* Reason 13: a new set of window planes, if the display can take it.
+ * Under the lock. */
+static bool windows_set(const hal_hvs_windows_t *set)
+{
+  uint64_t membus, hvs;
+  uint32_t used, words = 0, out[PLANE_MOST];
+
+  if (set->count > HAL_HVS_WINDOWS)
+    return false;
+  others_load(&membus, &hvs, &used);
+  if (used + set->count > CRTC_OVERLAY_PLANES)
+    return false;
+  for (uint32_t i = 0; i < set->count; i++) {
+    const hal_hvs_window_t *w = &set->window[i];
+
+    /* SCALER_SRC_PITCH is 16 bits (vc4_regs.h SCALER_SRC_PITCH_MASK). */
+    if (w->width == 0 || w->height == 0 || w->pitch < w->width * 4u || w->pitch > 0xFFFFu ||
+        (w->bus & 3u) != 0 || (w->pitch & 3u) != 0)
+      return false;
+    plane_load(window_plane(w), &membus, &hvs);
+    words += plane_words(window_plane(w), out);
+  }
+  if (membus > MEMBUS_LIMIT || hvs > HVS_LIMIT ||
+      words + (5u + HAL_HVS_OVERLAYS) * PLANE_MOST + 1u > LIST_MOST)
+    return false;
+  for (uint32_t i = 0; i < set->count; i++)
+    windows[i] = set->window[i];
+  window_count = set->count;
+  win_seq_asked = set->seq;
+  plane_seq++;
+  return true;
+}
+
+/* Reason 15: the planes of the list the HVS reads, read back.  Under the
+ * lock. */
+/* A word of the list the HVS reads: read back from list memory (three
+ * agreeing reads) if asked, or else, when that list is the one last
+ * written, from the copy kept of it (shadow), so that the reads of list
+ * memory while the HVS scans it stay rare (h.hvs). */
+static uint32_t rb_word(uint32_t start, uint32_t i, bool hw)
+{
+  if (!hw && start == cur_start && i < cur_words)
+    return shadow[i];
+  return dlist_read_sure(start + i);
+}
+
+static void readback(hal_hvs_readback_t *r)
+{
+  uint32_t start = hvs_read(HVS_DISPLACT(CHANNEL)), at = 0;
+  bool     hw = r->hardware != 0;
+
+  *r = (hal_hvs_readback_t){ 0 };
+  r->list = start;
+  r->hardware = hw ? 1u : 0u;
+  r->seq = start == cur_start ? win_seq_committed : win_seq_live;
+  while (at < LIST_MOST && start + at < HVS_DLIST_WORDS && r->count < HAL_HVS_READBACK) {
+    uint32_t ctl0 = rb_word(start, at, hw), size = HVS_CTL0_SIZE(ctl0), pos0, pos2;
+    hal_hvs_readback_plane_t *q;
+    bool                      unity;
+
+    r->words++;
+    if ((ctl0 & HVS_CTL0_END) != 0 || size == 0)
+      break;
+    unity = (ctl0 & HVS_CTL0_UNITY) != 0;
+    q = &r->plane[r->count++];
+    q->ctl0 = ctl0;
+    q->unity = unity;
+    pos0 = rb_word(start, at + 1u, hw);
+    q->x = (int32_t)HVS_POS0_X(pos0);
+    q->y = (int32_t)HVS_POS0_Y(pos0);
+    if (unity) {
+      pos2 = rb_word(start, at + 2u, hw);
+      q->width = HVS_POS2_WIDTH(pos2);
+      q->height = HVS_POS2_HEIGHT(pos2);
+      q->pointer = rb_word(start, at + 4u, hw);
+      q->pitch = rb_word(start, at + 6u, hw) & 0xFFFFu;
+      r->words += 4u;
+    } else {
+      uint32_t pos1 = rb_word(start, at + 2u, hw);
+
+      q->width = HVS_POS2_WIDTH(pos1);                  /* SCALER_POS1_SCL_WIDTH/HEIGHT: */
+      q->height = HVS_POS2_HEIGHT(pos1);                /* the same fields as POS2's */
+      q->pointer = rb_word(start, at + 5u, hw);
+      r->words += 3u;
+    }
+    at += size;
+  }
+}
+
+/* --- HAL_VideoHVS ----------------------------------------------------------- */
+
+/* Read the list in force back (three agreeing reads a word) and compare
+ * it with what was written; and every plane's pointer words against the
+ * buffers that may be shown.  Under the lock. */
+static void check(hal_hvs_check_t *c)
+{
+  uint32_t at = 0, guard = 0;
+
+  *c = (hal_hvs_check_t){ 0 };
+  c->list = hvs_read(HVS_DISPLIST(CHANNEL));
+  c->list_expected = cur_start;
+  for (uint32_t i = 0; i < cur_words; i++) {
+    uint32_t got = dlist_read_sure(cur_start + i), want = shadow[i];
+
+    c->words++;
+    /* Position word 3 and the pointer context words are the HVS's own. */
+    if (want == HVS_CONTEXT)
+      continue;
+    if (got != want)
+      c->mismatched++;
+  }
+  /* Walk the planes: each pointer word must be in the framestore, the
+   * pointer's buffers, the Wimp's plane or the video plane. */
+  while (guard < cur_words) {
+    uint32_t ctl0 = shadow[at], size = HVS_CTL0_SIZE(ctl0), pw, np;
+    bool     unity = (ctl0 & HVS_CTL0_UNITY) != 0;
+
+    if ((ctl0 & HVS_CTL0_END) != 0 || size == 0)
+      break;
+    np = (ctl0 & 0xFu) == HVS_FORMAT_YUV420_3PLANE || (ctl0 & 0xFu) == HVS_FORMAT_YUV422_3PLANE
+             ? 3u
+             : (ctl0 & 0xFu) == HVS_FORMAT_YUV420_2PLANE ? 2u : 1u;
+    pw = cur_start + at + (unity ? 4u : 5u);
+    for (uint32_t i = 0; i < np; i++) {
+      uint32_t ptr = dlist_read_sure(pw + i);
+      bool     ok = false;
+
+      c->pointers++;
+      if (ptr >= fb_bus && ptr < fb_bus + fb_bytes)
+        ok = true;
+      if (conv_handle != 0 && ptr >= conv_bus && ptr < conv_bus + conv_bytes)
+        ok = true;
+      for (unsigned b = 0; b < 2; b++)
+        if (ptr >= pointer_bus[b] && ptr < pointer_bus[b] + 4096u)
+          ok = true;
+      if (wplane_on && ptr >= wplane_bus && ptr < wplane_bus + wplane_bytes)
+        ok = true;
+      for (uint32_t w = 0; w < window_count; w++)
+        if (ptr >= windows[w].buffer && ptr < windows[w].buffer + windows[w].bytes)
+          ok = true;
+      if (video_on)
+        for (unsigned v = 0; v < 3; v++)
+          if (ptr >= video_plane.bus[v] &&
+              ptr < video_plane.bus[v] + video_plane.pitch[v] * video_plane.height)
+            ok = true;
+      for (unsigned o = 0; o < HAL_HVS_OVERLAYS; o++)
+        if (ovl_on[o])
+          for (unsigned v = 0; v < 3; v++)
+            if (ovl[o].bus[v] != 0 && ptr >= ovl[o].bus[v] &&
+                ptr < ovl[o].bus[v] + ovl[o].pitch[v] * (ovl[o].src_y + ovl[o].src_h))
+              ok = true;
+      if (!ok)
+        c->pointers_bad++;
+      if (c->shown < 4)
+        c->pointer[c->shown++] = ptr;
+    }
+    guard += size;
+    at += size;
+  }
+  c->underflow = (hvs_read(HVS_DISPSTAT_ALL) & HVS_DISPSTAT_EUFLOW(CHANNEL)) != 0;
+  c->hdmi_frames = hdmi_frames();
+}
+
+int HAL_VideoHVS(uint32_t reason, uint32_t arg, hal_hvs_t *s)
+{
+  uint64_t daif;
+
+  switch (reason) {
+    case 0:
+      if (s == NULL)
+        return 0;
+      daif = lock();
+      *s = counts;
+      s->flags = counts.flags & (HAL_HVS_ON | HAL_HVS_POINTER);
+      if (owned && !blanked)
+        s->flags |= HAL_HVS_FOUND;
+      if (owned && fb_w == disp_w && fb_h == disp_h)
+        s->flags |= HAL_HVS_UNITY;
+      s->channel = CHANNEL;
+      s->list = cur_start;
+      s->planes = cur_planes;
+      s->width = disp_w;
+      s->height = disp_h;
+      s->list_planes = cur_planes;
+      s->list_words = cur_words;
+      s->list_size = HVS_DLIST_WORDS;
+      s->fb_bytes = owned ? fb_bytes : (video.present ? video.size : 0u);
+      s->held_bytes = held_bytes + (owned ? fb_bytes : 0u);
+      s->held_handles = held_count + (owned && fb_handle != 0 ? 1u : 0u);
+      s->frame = owned ? frame_counter() : 0u;
+      unlock(daif);
+      return 1;
+    case 1:
+      return 1;                          /* nothing to switch: ours or the firmware's */
+    case 2: {
+      /* Raw, for the record (single reads: they can be wrong, h.hvs). */
+      uint32_t *out = (uint32_t *)(void *)s;
+      static const uint16_t regs[10] = { 0x00, 0x04, 0x20, 0x24, 0x28, 0x2C, 0x30, 0x34,
+                                          0x38, 0x00 };
+      uint32_t at = 0;
+
+      if (out == NULL || arg < 4u * (HAL_HVS_DUMP_REGS + HAL_HVS_DUMP_WORDS))
+        return 0;
+      for (uint32_t i = 0; i < 9u; i++)
+        out[at++] = hvs_read(regs[i]);
+      out[at++] = 0;
+      for (uint32_t c = 0; c < HVS_CHANNELS; c++)
+        for (uint32_t r = 0; r < 4u; r++)
+          out[at++] = hvs_read(HVS_DISPCTRL(c) + 4u * r);
+      for (uint32_t w = 0; w < HAL_HVS_DUMP_WORDS; w++)
+        out[at++] = mmio_read(HVS_BASE + HVS_DLIST + 4u * w);
+      return (int)(4u * at);
+    }
+    case 3:
+      return 1;
+    case 4: {
+      const hal_hvs_plane_t *p = (const hal_hvs_plane_t *)(const void *)s;
+
+      if (p == NULL || p->bytes == 0 || p->pitch == 0 || !owned)
+        return 0;
+      daif = lock();
+      {
+        bool same = wplane_on && wplane_bus == p->bus && wplane_w == p->width &&
+                    wplane_h == p->height && wplane_pitch == p->pitch;
+
+        if (!same)
+          wplane_generation++;
+        plane_seq++;
+        if (same)
+          counts.plane_moves++;
+        else
+          counts.plane_builds++;
+        wplane_bus = p->bus;
+        wplane_bytes = p->bytes;
+        wplane_pitch = p->pitch;
+        wplane_w = p->width;
+        wplane_h = p->height;
+        wplane_x = p->x;
+        wplane_y = p->y;
+        wplane_on = true;
+        rebuild();
+      }
+      unlock(daif);
+      return 1;
+    }
+    case 5:
+      daif = lock();
+      if (wplane_on) {
+        wplane_on = false;
+        plane_seq++;
+        if (owned)
+          rebuild();
+      }
+      unlock(daif);
+      wait_live();                       /* the caller may free it now */
+      return 1;
+    case 6: {
+      hal_hvs_planes_t *out = (hal_hvs_planes_t *)(void *)s;
+
+      if (out == NULL || arg < sizeof *out)
+        return 0;
+      daif = lock();
+      *out = (hal_hvs_planes_t){ 0 };
+      out->seq = plane_seq;
+      if (wplane_on) {
+        hal_hvs_shown_t *q = &out->plane[out->count++];
+
+        q->bus = wplane_bus;
+        q->bytes = wplane_bytes;
+        q->pitch = wplane_pitch;
+        q->width = wplane_w;
+        q->height = wplane_h;
+        q->x = wplane_x;
+        q->y = wplane_y;
+        q->generation = wplane_generation;
+        q->src_width = wplane_w;
+        q->src_height = wplane_h;
+      }
+      for (uint32_t i = 0; i < window_count && out->count < HAL_HVS_PLANES; i++) {
+        hal_hvs_shown_t        *q = &out->plane[out->count++];
+        const hal_hvs_window_t *w = &windows[i];
+
+        q->bus = w->bus;
+        q->bytes = w->pitch * (w->height - 1u) + w->width * 4u;
+        q->pitch = w->pitch;
+        q->width = q->src_width = w->width;
+        q->height = q->src_height = w->height;
+        q->x = w->x;
+        q->y = w->y;
+        q->generation = w->generation;
+        q->format = w->order == HAL_HVS_WINDOW_XRGB ? 0u : 2u;
+        q->logical = w->logical;
+      }
+      if (video_on && out->count < HAL_HVS_PLANES) {
+        hal_hvs_shown_t *q = &out->plane[out->count++];
+
+        q->bus = video_plane.bus[0];
+        q->bytes = video_plane.pitch[0] * video_plane.height;
+        q->pitch = video_plane.pitch[0];
+        q->width = video_plane.w;
+        q->height = video_plane.h;
+        q->x = video_plane.x;
+        q->y = video_plane.y;
+        q->generation = video_generation;
+        q->format = 1;
+        q->src_width = video_plane.width;
+        q->src_height = video_plane.height;
+        q->cb = video_plane.bus[1];
+        q->cr = video_plane.bus[2];
+        q->cpitch = video_plane.pitch[1];
+      }
+      /* Overlays in YUV 4:2:0, three planes, as the video plane, below the
+       * pointer (format 1); the others are not described here yet. */
+      for (unsigned o = 0; o < HAL_HVS_OVERLAYS && out->count < HAL_HVS_PLANES; o++)
+        if (ovl_on[o] && ovl[o].format == HAL_HVS_OVL_YUV420 && ovl[o].layer >= 0 && fb_w != 0 &&
+            fb_h != 0) {
+          hal_hvs_shown_t *q = &out->plane[out->count++];
+
+          q->bus = ovl[o].bus[0] + ovl[o].src_y * ovl[o].pitch[0] + ovl[o].src_x;
+          q->bytes = ovl[o].pitch[0] * ovl[o].src_h;
+          q->pitch = ovl[o].pitch[0];
+          q->width = ovl[o].w;
+          q->height = ovl[o].h;
+          q->x = ovl[o].x;
+          q->y = ovl[o].y;
+          q->generation = plane_seq;
+          q->format = 1;
+          q->src_width = ovl[o].src_w;
+          q->src_height = ovl[o].src_h;
+          q->cb = ovl[o].bus[1] + ovl[o].src_y / 2u * ovl[o].pitch[1] + ovl[o].src_x / 2u;
+          q->cr = ovl[o].bus[2] + ovl[o].src_y / 2u * ovl[o].pitch[2] + ovl[o].src_x / 2u;
+          q->cpitch = ovl[o].pitch[1];
+        }
+      unlock(daif);
+      return 1;
+    }
+    case 7: {
+      const hal_hvs_video_t *v = (const hal_hvs_video_t *)(const void *)s;
+
+      if (v == NULL || !owned || v->width < 2u || v->height < 2u || v->w == 0 || v->h == 0 ||
+          v->width > 2048u || v->w > 2048u)
+        return 0;
+      daif = lock();
+      video_plane = *v;
+      video_on = true;
+      video_generation++;
+      plane_seq++;
+      rebuild();
+      unlock(daif);
+      return 1;
+    }
+    case 8:
+      daif = lock();
+      if (video_on) {
+        video_on = false;
+        plane_seq++;
+        if (owned)
+          rebuild();
+      }
+      unlock(daif);
+      wait_live();
+      return 1;
+    case 9: {
+      hal_hvs_check_t *c = (hal_hvs_check_t *)(void *)s;
+
+      if (c == NULL || arg < sizeof *c || !owned)
+        return 0;
+      daif = lock();
+      check(c);
+      unlock(daif);
+      return 1;
+    }
+    case 11: {
+      const hal_hvs_overlay_t *o = (const hal_hvs_overlay_t *)(const void *)s;
+      plane_t                  q;
+
+      if (o == NULL || !owned || o->id >= HAL_HVS_OVERLAYS || !ovl_plane(o, &q) ||
+          o->src_w > 2048u || o->src_h > 2048u || o->w > 4096u || o->h > 4096u)
+        return 0;
+      daif = lock();
+      ovl[o->id] = *o;
+      ovl_on[o->id] = true;
+      plane_seq++;
+      request(false);                    /* at the next vblank, as a flip */
+      unlock(daif);
+      return 1;
+    }
+    case 12:
+      if (arg >= HAL_HVS_OVERLAYS)
+        return 0;
+      daif = lock();
+      if (ovl_on[arg]) {
+        ovl_on[arg] = false;
+        plane_seq++;
+        if (owned)
+          rebuild();
+      }
+      unlock(daif);
+      wait_live();
+      return 1;
+    case 13: {
+      const hal_hvs_windows_t *set = (const hal_hvs_windows_t *)(const void *)s;
+      bool                     ok;
+
+      if (set == NULL || !owned || arg < offsetof(hal_hvs_windows_t, window) ||
+          arg < offsetof(hal_hvs_windows_t, window) + (uint64_t)set->count * sizeof set->window[0])
+        return 0;
+      daif = lock();
+      ok = windows_set(set);
+      if (ok) {
+        window_sets++;
+        request(false);                  /* one commit a frame, at the next vblank */
+      } else {
+        window_refused++;
+      }
+      unlock(daif);
+      return ok ? 1 : 0;
+    }
+    case 14: {
+      hal_hvs_limits_t *l = (hal_hvs_limits_t *)(void *)s;
+
+      if (l == NULL || arg < sizeof *l || !owned)
+        return 0;
+      daif = lock();
+      *l = (hal_hvs_limits_t){ 0 };
+      l->width = disp_w;
+      l->height = disp_h;
+      l->hz = vc4mode_vrefresh(&cur_mode);
+      l->windows_most = HAL_HVS_WINDOWS;
+      l->list_words = LIST_MOST;
+      l->sets = window_sets;
+      l->refused = window_refused;
+      l->shown = window_count;
+      l->planes_most = CRTC_OVERLAY_PLANES;
+      /* The last commit seen live now, if the vblank has not said so yet. */
+      if (armed && programmed && hvs_read(HVS_DISPLACT(CHANNEL)) == armed_start)
+        win_seq_live = win_seq_armed;
+      else if (!armed && !vbl_want && programmed && hvs_read(HVS_DISPLACT(CHANNEL)) == cur_start)
+        win_seq_live = win_seq_committed;
+      l->seq_asked = win_seq_asked;
+      l->seq_committed = win_seq_committed;
+      l->seq_live = win_seq_live;
+      l->membus_limit = MEMBUS_LIMIT;
+      l->hvs_limit = HVS_LIMIT;
+      others_load(&l->membus_used, &l->hvs_used, &l->planes_used);
+      unlock(daif);
+      return 1;
+    }
+    case 15: {
+      hal_hvs_readback_t *r = (hal_hvs_readback_t *)(void *)s;
+
+      if (r == NULL || arg < sizeof *r || !owned)
+        return 0;
+      daif = lock();
+      readback(r);
+      unlock(daif);
+      return 1;
+    }
+    case 10: {
+      hal_hvs_vblank_t *v = (hal_hvs_vblank_t *)(void *)s;
+
+      if (v == NULL || arg < sizeof *v || !owned)
+        return 0;
+      daif = lock();
+      *v = vstat;
+      v->live = vblank_running() ? 1u : 0u;
+      v->height = disp_h;
+      unlock(daif);
+      return 1;
+    }
+    default:
+      return 0;
+  }
+}

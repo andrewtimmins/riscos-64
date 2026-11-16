@@ -1,0 +1,646 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* V3D: the kernel side of Linux's vc4 driver for the VideoCore IV's 3D
+ * block (Doc.Plans.Compositor 5.4, phase 4), as a module: what a GLES
+ * driver (Mesa's vc4) needs below it.  The V3D has no MMU, so every
+ * command list and shader a program gives is checked before the block
+ * sees it (c.vc4_validate, c.vc4_validate_shaders), and the render list
+ * is the driver's own (c.vc4_render_cl).
+ *
+ * The SWIs, shaped like Linux's include/uapi/drm/vc4_drm.h (the ioctl's
+ * argument block where there is one, in the same layout); R0 is flags,
+ * 0, in each, for later use:
+ *
+ *   &81C80 V3D_GetParam        R1 param (DRM_VC4_PARAM_*) -> R0 value
+ *   &81C81 V3D_CreateBO        R1 size -> R0 handle (zeroed memory)
+ *   &81C82 V3D_MapBO           R1 handle -> R0 its address, in the
+ *                              shared space; R1 its bus address
+ *                              (DRM_VC4_MMAP_BO: there is no mmap)
+ *   &81C83 V3D_FreeBO          R1 handle (DRM_IOCTL_GEM_CLOSE)
+ *   &81C84 V3D_CreateShaderBO  R1 the code, R2 its size -> R0 handle;
+ *                              validated, and never mapped
+ *   &81C85 V3D_SubmitCL        R1 struct drm_vc4_submit_cl -> R0 seqno
+ *                              (and in the block)
+ *   &81C86 V3D_WaitSeqno       R1 seqno, R2 ns to wait (-1: no limit)
+ *                              -> R2 ns left
+ *   &81C87 V3D_WaitBO          R1 handle, R2 ns -> R2 ns left
+ *   &81C88 V3D_GetHangState    R1 struct drm_vc4_get_hang_state
+ *   &81C89 V3D_SelfTest        -> R0 checks passed, R1 failed
+ *
+ * A handle belongs to the task that made it (OS_Process 5), as a DRM
+ * handle to its file, and the task's handles go when it ends
+ * (Service_ProcessEnded).  Errors are &81C80 plus Linux's errno (EINVAL
+ * 22 is &81C96, ETIME 62 is &81CBE), with the driver's last log line,
+ * which says why a list was refused; *V3DLog shows the log.
+ *
+ * Starting: the registers mapped (HAL_V3DInfo, OS_Memory 13); the
+ * workers that are Linux's work items and timers; the interrupt claimed
+ * (OS_ClaimDeviceVector, GPU interrupt 10) and let in; then
+ * vc4_v3d_bind (c.vc4_v3d): powered, IDENT0 checked, interrupts on.  The
+ * self-test runs in a worker of its own, as VCHIQ's does (HWSupport.VCHIQ
+ * c.module): a ROM module's initialisation holds the RISC OS lock, which
+ * the interrupt's handler needs. */
+
+#include <stdarg.h>
+
+#include "kernel.h"
+#include "services.h"
+#include "swis.h"
+
+#include "vc4_drv.h"
+#include "V3DHdr.h"
+
+#define EntryNo_HAL_IRQEnable  1                  /* Kernel h.halapi */
+#define EntryNo_HAL_IRQDisable 2
+#define EntryNo_HAL_IRQClear   3
+#define EntryNo_HAL_V3DInfo    133
+
+#define ERROR_BASE 0x81C80u
+
+typedef struct {                                   /* Kernel h.halapi hal_v3d_t */
+	uint64_t base;
+	uint32_t size, device;
+} v3d_info_t;
+
+struct vc4_dev vc4_device;
+extern uint32_t v3d_last_tile_alloc;
+
+struct vc4_file *vc4_file_for(uint32_t task, bool make);
+void vc4_v3d_unbind(struct vc4_dev *vc4);
+void vc4_close_all_files(struct drm_device *dev);
+bool vc4_v3d_powered(void);
+unsigned v3d_log_total(void);
+bool v3d_log_line(unsigned n, char *line, size_t size);
+void v3d_self_test(unsigned *passed, unsigned *failed);
+
+static void   *private_word;
+static uint32_t device = ~0u;
+static bool     claimed, bound;
+static long     mapped;
+static uint32_t test_worker;
+static volatile uint32_t test_runs;      /* finished runs, a futex word */
+static unsigned test_passed, test_failed;
+
+static _kernel_oserror error_no_v3d = { (int)ERROR_BASE + ENODEV,
+					"V3D: the 3D block is not there or did not start (*V3DLog)" };
+
+static void say(const char *line)
+{
+	_swix(OS_Write0, _IN(0), line);
+	_swix(OS_NewLine, 0);
+}
+
+static void sayf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void sayf(const char *fmt, ...)
+{
+	char    line[200];
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(line, sizeof line, fmt, args);
+	va_end(args);
+	say(line);
+	v3d_log("%s", line);
+}
+
+static long hal(long entry, long a0, long a1, long a2, long a3)
+{
+	long result = 0;
+
+	if (_swix(OS_Hardware, _INR(0, 3) | _INR(8, 9) | _OUT(0), a0, a1, a2, a3, 0L, entry,
+		  &result) != NULL)
+		return 0;
+	return result;
+}
+
+/* --- errors ------------------------------------------------------------------ */
+
+static const char *errno_name(int e)
+{
+	switch (e) {
+	case EINVAL: return "invalid (EINVAL)";
+	case ENOMEM: return "out of memory (ENOMEM)";
+	case ENOENT: return "no such object (ENOENT)";
+	case ENODEV: return "no V3D (ENODEV)";
+	case EFAULT: return "bad address (EFAULT)";
+	case ENOSPC: return "no handles left (ENOSPC)";
+	case ETIME:  return "timed out (ETIME)";
+	case EINTR:  return "interrupted (EINTR)";
+	default:     return "error";
+	}
+}
+
+/* One error block a CPU would do, but a SWI's error is read by its caller
+ * after the SWI returns: one for each errno, rewritten each time. */
+static _kernel_oserror errors[128];
+
+static _kernel_oserror *v3d_error(int ret, unsigned log_before)
+{
+	unsigned         e = (unsigned)(-ret) & 127u;
+	_kernel_oserror *b = &errors[e];
+	char             last[160] = "";
+	unsigned         total = v3d_log_total();
+
+	if (total > log_before)
+		(void)v3d_log_line(total - 1, last, sizeof last);
+	b->errnum = (int)(ERROR_BASE + e);
+	snprintf(b->errmess, sizeof b->errmess, "V3D: %s%s%s", errno_name((int)e),
+		 last[0] ? ": " : "", last);
+	return b;
+}
+
+/* --- the SWIs ---------------------------------------------------------------- */
+
+_kernel_oserror *v3d_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+	struct drm_device *dev = &vc4_device.base;
+	struct vc4_file   *file;
+	unsigned           log_before = v3d_log_total();
+	int                ret = 0;
+
+	(void)pw;
+	if (swi_offset == V3D_SelfTest - V3D_00) {
+		uint32_t runs = __atomic_load_n(&test_runs, __ATOMIC_ACQUIRE);
+
+		if (!bound || test_worker == 0)
+			return &error_no_v3d;
+		v3d_worker_wake(test_worker);
+		for (unsigned i = 0; i < 60 && __atomic_load_n(&test_runs, __ATOMIC_ACQUIRE) == runs;
+		     i++)
+			v3d_futex_wait(&test_runs, runs, 500000000L);
+		r->r[0] = (long)test_passed;
+		r->r[1] = (long)test_failed;
+		return NULL;
+	}
+	if (!bound)
+		return &error_no_v3d;
+	if (swi_offset > V3D_SelfTest - V3D_00)
+		return error_BAD_SWI;
+	if (r->r[0] != 0)
+		return v3d_error(-EINVAL, log_before);
+
+	file = vc4_file_for(v3d_current_task(), true);
+	if (file == NULL)
+		return v3d_error(-ENOMEM, log_before);
+
+	switch (swi_offset) {
+	case V3D_GetParam - V3D_00: {
+		/* vc4_get_param_ioctl (vc4_drv.c). */
+		struct vc4_dev *vc4 = &vc4_device;
+
+		switch ((uint32_t)r->r[1]) {
+		case DRM_VC4_PARAM_V3D_IDENT0:
+			r->r[0] = (long)V3D_READ(V3D_IDENT0);
+			break;
+		case DRM_VC4_PARAM_V3D_IDENT1:
+			r->r[0] = (long)V3D_READ(V3D_IDENT1);
+			break;
+		case DRM_VC4_PARAM_V3D_IDENT2:
+			r->r[0] = (long)V3D_READ(V3D_IDENT2);
+			break;
+		case DRM_VC4_PARAM_SUPPORTS_BRANCHES:
+		case DRM_VC4_PARAM_SUPPORTS_ETC1:
+		case DRM_VC4_PARAM_SUPPORTS_THREADED_FS:
+		case DRM_VC4_PARAM_SUPPORTS_FIXED_RCL_ORDER:
+			r->r[0] = 1;
+			break;
+		case DRM_VC4_PARAM_SUPPORTS_MADVISE:
+		case DRM_VC4_PARAM_SUPPORTS_PERFMON:
+			r->r[0] = 0;        /* not ported */
+			break;
+		default:
+			DRM_DEBUG("Unknown parameter %d\n", (int)r->r[1]);
+			ret = -EINVAL;
+		}
+		break;
+	}
+
+	case V3D_CreateBO - V3D_00: {
+		struct drm_vc4_create_bo args = { .size = (uint32_t)r->r[1] };
+
+		if ((unsigned long)r->r[1] > 0xFFFFFFFFul)
+			ret = -EINVAL;
+		else
+			ret = vc4_create_bo_ioctl(dev, &args, file);
+		if (ret == 0)
+			r->r[0] = (long)args.handle;
+		break;
+	}
+
+	case V3D_MapBO - V3D_00: {
+		struct drm_vc4_mmap_bo args = { .handle = (uint32_t)r->r[1] };
+
+		ret = vc4_mmap_bo_ioctl(dev, &args, file);
+		if (ret == 0) {
+			r->r[0] = (long)args.offset;
+			r->r[1] = (long)args.flags;
+		}
+		break;
+	}
+
+	case V3D_FreeBO - V3D_00:
+		ret = vc4_gem_close_ioctl(dev, (uint32_t)r->r[1], file);
+		break;
+
+	case V3D_CreateShaderBO - V3D_00: {
+		struct drm_vc4_create_shader_bo args = {
+			.size = (uint32_t)r->r[2], .data = (uint64_t)r->r[1]
+		};
+
+		if ((unsigned long)r->r[2] > 0xFFFFFFFFul)
+			ret = -EINVAL;
+		else
+			ret = vc4_create_shader_bo_ioctl(dev, &args, file);
+		if (ret == 0)
+			r->r[0] = (long)args.handle;
+		break;
+	}
+
+	case V3D_SubmitCL - V3D_00: {
+		struct drm_vc4_submit_cl *args = (struct drm_vc4_submit_cl *)(uintptr_t)r->r[1];
+
+		if (args == NULL || ((uintptr_t)args & 7u) != 0) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = vc4_submit_cl_ioctl(dev, args, file);
+		if (ret == 0)
+			r->r[0] = (long)args->seqno;
+		break;
+	}
+
+	case V3D_WaitSeqno - V3D_00: {
+		struct drm_vc4_wait_seqno args = {
+			.seqno = (uint64_t)r->r[1], .timeout_ns = (uint64_t)r->r[2]
+		};
+
+		ret = vc4_wait_seqno_ioctl(dev, &args, file);
+		r->r[2] = (long)args.timeout_ns;
+		break;
+	}
+
+	case V3D_WaitBO - V3D_00: {
+		struct drm_vc4_wait_bo args = {
+			.handle = (uint32_t)r->r[1], .timeout_ns = (uint64_t)r->r[2]
+		};
+
+		ret = vc4_wait_bo_ioctl(dev, &args, file);
+		r->r[2] = (long)args.timeout_ns;
+		break;
+	}
+
+	case V3D_GetHangState - V3D_00:
+		if (r->r[1] == 0 || ((uintptr_t)r->r[1] & 7u) != 0)
+			ret = -EFAULT;
+		else
+			ret = vc4_get_hang_state_ioctl(dev, (void *)(uintptr_t)r->r[1], file);
+		break;
+
+	default:
+		return error_BAD_SWI;
+	}
+	return ret == 0 ? NULL : v3d_error(ret, log_before);
+}
+
+/* --- the interrupt ------------------------------------------------------------ */
+
+int v3d_irq_handler(_kernel_swi_regs *r, void *pw)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+
+	(void)r;
+	(void)pw;
+	if (!vc4_v3d_powered() || (V3D_READ(V3D_INTCTL) & V3D_READ(V3D_INTENA)) == 0)
+		return VECTOR_PASSON;
+	vc4_irq();
+	hal(EntryNo_HAL_IRQClear, (long)device, 0, 0, 0);
+	return VECTOR_CLAIM;
+}
+
+/* --- the workers ---------------------------------------------------------------- */
+
+_kernel_oserror *v3d_worker(_kernel_swi_regs *r, void *pw)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	uint32_t        w = (uint32_t)r->r[0];
+
+	(void)pw;
+	if (w == vc4->job_done_work)
+		vc4_job_done_work();
+	else if (w == vc4->overflow_mem_work)
+		vc4_overflow_mem_work();
+	else if (w == vc4->hangcheck_work)
+		vc4_hangcheck_work();
+	else if (w == vc4->bo_cache_time_work)
+		vc4_bo_cache_time_work();
+	else if (w == test_worker) {
+		unsigned passed = 0, failed = 0;
+
+		v3d_self_test(&passed, &failed);
+		test_passed = passed;
+		test_failed = failed;
+		__atomic_add_fetch(&test_runs, 1u, __ATOMIC_RELEASE);
+		v3d_futex_wake(&test_runs);
+	}
+	return NULL;
+}
+
+static uint32_t start_worker(const char *name)
+{
+	long handle = 0;
+
+	if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, v3d_worker_entry, private_word, name, -1L,
+		  &handle) != NULL)
+		return 0;
+	return (uint32_t)handle;
+}
+
+static void stop_worker(uint32_t *w)
+{
+	if (*w != 0)
+		(void)_swix(OS_Worker, _INR(0, 1), 2L, (long)*w);
+	*w = 0;
+}
+
+/* --- the module ------------------------------------------------------------------ */
+
+_kernel_oserror *v3d_init(const char *cmd_tail, int podule_base, void *pw)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	v3d_info_t      info;
+	_kernel_oserror *e;
+	int             ret;
+
+	(void)cmd_tail;
+	(void)podule_base;
+	private_word = pw;
+
+	vc4->gen = VC4_GEN_4;
+	vc4_gem_init(&vc4->base);
+	vc4_bo_cache_init(&vc4->base);
+	for (int i = 0; i < VC4_BO_TYPE_COUNT; i++)
+		vc4->bo_labels[i].num_allocated = 0;
+
+	memset(&info, 0, sizeof info);
+	if (hal(EntryNo_HAL_V3DInfo, (long)(uintptr_t)&info, 0L, 0L, 0L) != 1) {
+		sayf("V3D: this HAL knows of no 3D block (HAL_V3DInfo); the driver is idle");
+		return NULL;
+	}
+	e = _swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)info.base, (long)info.size, &mapped);
+	if (e != NULL || mapped == 0) {
+		sayf("V3D: the registers at &%lX could not be mapped; the driver is idle",
+		     (unsigned long)info.base);
+		return NULL;
+	}
+
+	vc4->job_done_work = start_worker("V3D job done");
+	vc4->overflow_mem_work = start_worker("V3D binner overflow");
+	vc4->hangcheck_work = start_worker("V3D hangcheck");
+	vc4->bo_cache_time_work = start_worker("V3D BO cache");
+	test_worker = start_worker("V3D self-test");
+	if (vc4->job_done_work == 0 || vc4->overflow_mem_work == 0 || vc4->hangcheck_work == 0 ||
+	    vc4->bo_cache_time_work == 0 || test_worker == 0) {
+		sayf("V3D: its workers could not be started (OS_Worker); the driver is idle");
+		goto fail_workers;
+	}
+
+	/* request_irq, before the block is powered and its interrupts on. */
+	device = info.device;
+	e = _swix(OS_ClaimDeviceVector, _INR(0, 2), (long)device, v3d_irq_entry, pw);
+	if (e != NULL) {
+		sayf("V3D: interrupt %u could not be claimed: %s; the driver is idle",
+		     (unsigned)device, e->errmess);
+		goto fail_workers;
+	}
+	claimed = true;
+	hal(EntryNo_HAL_IRQEnable, (long)device, 0, 0, 0);
+
+	vc4->v3d = (volatile uint32_t *)(uintptr_t)mapped;
+	ret = vc4_v3d_bind(vc4, info.base, info.size, info.device);
+	if (ret != 0) {
+		char last[160] = "";
+
+		(void)v3d_log_line(v3d_log_total() - 1, last, sizeof last);
+		sayf("V3D: not started (%d): %s", ret, last);
+		vc4->v3d = NULL;
+		goto fail_irq;
+	}
+	bound = true;
+	v3d_log("V3D: at bind ERRSTAT &%08X DBGE &%08X PCS &%08X BFC %u RFC %u",
+		(unsigned)V3D_READ(V3D_ERRSTAT), (unsigned)V3D_READ(V3D_DBGE),
+		(unsigned)V3D_READ(V3D_PCS), (unsigned)V3D_READ(V3D_BFC), (unsigned)V3D_READ(V3D_RFC));
+	sayf("V3D: at &%lX (mapped at &%lX), interrupt %u; powered (firmware domain 11), "
+	     "IDENT0 &%08X IDENT1 &%08X IDENT2 &%08X; SWIs &%X",
+	     (unsigned long)info.base, (unsigned long)mapped, (unsigned)device,
+	     (unsigned)V3D_READ(V3D_IDENT0), (unsigned)V3D_READ(V3D_IDENT1),
+	     (unsigned)V3D_READ(V3D_IDENT2), (unsigned)V3D_00);
+
+	/* The self-test, in its worker; its lines go to the log and the
+	 * boot log's last line is its result (c.selftest). */
+	v3d_worker_wake(test_worker);
+	return NULL;
+
+fail_irq:
+	hal(EntryNo_HAL_IRQDisable, (long)device, 0, 0, 0);
+	(void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)device, v3d_irq_entry, pw);
+	claimed = false;
+fail_workers:
+	stop_worker(&vc4->job_done_work);
+	stop_worker(&vc4->overflow_mem_work);
+	stop_worker(&vc4->hangcheck_work);
+	stop_worker(&vc4->bo_cache_time_work);
+	stop_worker(&test_worker);
+	return NULL;
+}
+
+_kernel_oserror *v3d_final(int fatal, int podule, void *pw)
+{
+	static _kernel_oserror busy = { (int)ERROR_BASE + EBUSY,
+					"V3D: jobs are queued, or programs hold buffer objects" };
+	struct vc4_dev *vc4 = &vc4_device;
+
+	(void)fatal;
+	(void)podule;
+	if (bound) {
+		bool idle;
+		unsigned long irqflags = 0;
+
+		spin_lock_irqsave(&vc4->job_lock, irqflags);
+		idle = list_empty(&vc4->bin_job_list) && list_empty(&vc4->render_job_list) &&
+		       list_empty(&vc4->job_done_list);
+		spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+		if (!idle)
+			return &busy;
+		/* Every task's handles and claim on the binner memory go
+		 * with the driver, as DRM's files with the device. */
+		vc4_close_all_files(&vc4->base);
+		if (vc4->bin_bo != NULL)
+			return &busy;
+		vc4_v3d_unbind(vc4);
+		bound = false;
+	}
+	stop_worker(&test_worker);
+	stop_worker(&vc4->job_done_work);
+	stop_worker(&vc4->overflow_mem_work);
+	stop_worker(&vc4->hangcheck_work);
+	stop_worker(&vc4->bo_cache_time_work);
+	if (claimed) {
+		hal(EntryNo_HAL_IRQDisable, (long)device, 0, 0, 0);
+		(void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)device, v3d_irq_entry, pw);
+		claimed = false;
+	}
+	vc4->v3d = NULL;
+	return NULL;
+}
+
+/* Service_ProcessEnded: the task's DRM file is closed. */
+void v3d_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+	struct vc4_file *file;
+
+	(void)pw;
+	if (service_number != Service_ProcessEnded || !bound)
+		return;
+	file = vc4_file_for((uint32_t)r->r[2], false);
+	if (file != NULL)
+		vc4_close_file(&vc4_device.base, file);
+}
+
+/* The block's state and the first binner slot's four tile lists (32
+ * bytes each, after the tile state page), as the last job left them: for
+ * *V3DInfo and the self-test. */
+void v3d_diag(void (*out)(const char *line));
+void v3d_diag(void (*out)(const char *line))
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	char            line[300];
+
+	snprintf(line, sizeof line,
+		 "  PCS &%08X BFC %u RFC %u ERRSTAT &%08X DBGE &%08X FDBGO &%08X FDBGB &%08X",
+		 (unsigned)V3D_READ(V3D_PCS), (unsigned)V3D_READ(V3D_BFC),
+		 (unsigned)V3D_READ(V3D_RFC), (unsigned)V3D_READ(V3D_ERRSTAT),
+		 (unsigned)V3D_READ(V3D_DBGE), (unsigned)V3D_READ(V3D_FDBGO),
+		 (unsigned)V3D_READ(V3D_FDBGB));
+	out(line);
+	snprintf(line, sizeof line,
+		 "  FDBGR &%08X FDBGS &%08X CT0CS &%08X CT1CS &%08X BPCA &%08X BPCS &%08X "
+		 "BPOA &%08X BPOS &%08X",
+		 (unsigned)V3D_READ(V3D_FDBGR), (unsigned)V3D_READ(V3D_FDBGS),
+		 (unsigned)V3D_READ(V3D_CTNCS(0)), (unsigned)V3D_READ(V3D_CTNCS(1)),
+		 (unsigned)V3D_READ(V3D_BPCA), (unsigned)V3D_READ(V3D_BPCS),
+		 (unsigned)V3D_READ(V3D_BPOA), (unsigned)V3D_READ(V3D_BPOS));
+	out(line);
+	if (vc4->bin_bo == NULL)
+		return;
+	{
+		/* The last job's slot (c.vc4_validate keeps where its tile
+		 * lists went): its tile state, then its four tile lists. */
+		
+		uint32_t       off = v3d_last_tile_alloc - vc4->bin_bo->base.dma_addr;
+		const uint8_t *base;
+
+		if (v3d_last_tile_alloc == 0 || off >= 16u * 1024u * 1024u)
+			return;
+		base = (const uint8_t *)vc4->bin_bo->base.vaddr + off - 4096u;
+		v3d_dcache_clean_inv(base, 4096u + 4u * 32u);
+		snprintf(line, sizeof line, "  last job's tile lists at bus &%08X",
+			 (unsigned)v3d_last_tile_alloc);
+		out(line);
+		/* The tile state (48 bytes a tile), then the first slot's four
+		 * tile lists (32 bytes each, after the tile state page). */
+		for (unsigned t = 0; t < 6; t++) {
+			const uint8_t *b = base + (t < 2 ? t * 32u : 4096u + (t - 2) * 32u);
+			size_t at = (size_t)snprintf(line, sizeof line, "  %s %u:",
+						     t < 2 ? "tile state" : "tile list", t < 2 ? t : t - 2);
+
+			for (unsigned i = 0; i < 32 && at + 4 < sizeof line; i++)
+				at += (size_t)snprintf(line + at, sizeof line - at, " %02X", b[i]);
+			out(line);
+		}
+	}
+}
+
+/* --- commands --------------------------------------------------------------------- */
+
+static void show_log_from(unsigned from)
+{
+	char     line[160];
+	unsigned total = v3d_log_total();
+
+	for (unsigned i = from; i < total; i++)
+		if (v3d_log_line(i, line, sizeof line))
+			say(line);
+}
+
+_kernel_oserror *v3d_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+
+	(void)arg_string;
+	(void)argc;
+	(void)pw;
+	switch (cmd_no) {
+	case CMD_V3DDriverTest: {
+		uint32_t runs = __atomic_load_n(&test_runs, __ATOMIC_ACQUIRE);
+		unsigned from = v3d_log_total();
+
+		if (!bound || test_worker == 0)
+			return &error_no_v3d;
+		v3d_worker_wake(test_worker);
+		for (unsigned i = 0; i < 60 && __atomic_load_n(&test_runs, __ATOMIC_ACQUIRE) == runs;
+		     i++)
+			v3d_futex_wait(&test_runs, runs, 500000000L);
+		show_log_from(from);
+		return NULL;
+	}
+	case CMD_V3DLog: {
+		unsigned total = v3d_log_total();
+
+		show_log_from(total > 128u ? total - 128u : 0u);
+		return NULL;
+	}
+	case CMD_V3DInfo: {
+		char line[200], bos[160];
+
+		if (!bound) {
+			say("V3D: not started (*V3DLog says why)");
+			return NULL;
+		}
+		vc4_bo_stats(bos, sizeof bos);
+		snprintf(line, sizeof line,
+			 "V3D: IDENT0 &%08X IDENT1 &%08X IDENT2 &%08X; %s",
+			 (unsigned)V3D_READ(V3D_IDENT0), (unsigned)V3D_READ(V3D_IDENT1),
+			 (unsigned)V3D_READ(V3D_IDENT2), vc4_v3d_powered() ? "powered" : "off");
+		say(line);
+		snprintf(line, sizeof line,
+			 "  jobs submitted %llu, finished %llu; interrupts %u (bin done %u, render done "
+			 "%u, binner out of memory %u); resets %u",
+			 (unsigned long long)vc4->emit_seqno,
+			 (unsigned long long)vc4->finished_seqno, (unsigned)vc4->irqs,
+			 (unsigned)vc4->irq_fldone, (unsigned)vc4->irq_frdone,
+			 (unsigned)vc4->irq_outomem, (unsigned)vc4->resets);
+		say(line);
+		snprintf(line, sizeof line, "  binner memory %s; buffer objects: %s",
+			 vc4->bin_bo != NULL ? "16 MB held" : "none", bos);
+		say(line);
+		v3d_diag(say);
+		return NULL;
+	}
+	default:
+		return NULL;
+	}
+}

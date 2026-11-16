@@ -1,0 +1,1212 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* WiFi (cmhg.WiFiHdr): the module.  Where the controller is comes from the
+ * HAL (OS_Hardware, HAL_StorageControllerInfo number 1, marked
+ * HAL_STORAGE_FLAG_SDIO_DEVICE); its registers are mapped with OS_Memory
+ * 13 as SDCard's are.  The chip is powered through the firmware's GPIO
+ * expander, WL_ON only (Linux bcm2837-rpi-3-b-plus.dts: wifi_pwrseq
+ * reset-gpios <&expgpio 1 GPIO_ACTIVE_LOW>; BT_ON, expander line 0, is the
+ * Bluetooth driver's and is never touched here), in the order Linux's
+ * mmc_pwrseq_simple and mmc_power_up give: held in reset, 10 ms, released,
+ * 10 ms (drivers/mmc/core/core.c power_delay_ms; pwrseq_simple.c).
+ *
+ * The firmware, its NVRAM and its regulatory blob are the module's own
+ * files in ResourceFS (Resources.WiFi), as every RiscOS-64 module carries
+ * its files (Lib.CLib h.resourcefiles); the NVRAM is reduced to what the
+ * chip wants as Linux's firmware.c brcmf_fw_nvram_strip does.
+ *
+ * The chip comes up in the module's initialisation, as brcmfmac brings
+ * it up when the SDIO function is probed at boot, and before the
+ * Bluetooth module initialises (WiFi is before Bluetooth in the ROM,
+ * Images.BCM2837 GNUmakefile), which is Linux's order on the Pi: brcmfmac
+ * (WL_REG_ON cycled, firmware loaded) and then hci_bcm (BT_REG_ON).  So
+ * no Bluetooth link is dropped by WL_ON being cycled (tbt2, 13/11/2026);
+ * the 300 ms it costs the boot are measured (08/11: up in 301-305 ms).
+ * wl0 then exists from boot.  The module's worker (OS_Worker "WiFi",
+ * Doc.Interface.Programs) is where the join policy runs (join_step): the
+ * strongest remembered network when the desktop starts
+ * (Service_StartWimp, when Choices: is set), the same network again when
+ * the link goes, and a join given up after wpa_supplicant's 10 s; a
+ * ticker only wakes it when timed work is due.  *WiFiOn still brings
+ * the chip up by hand if it did not come up; it then has Bluetooth off
+ * for the WL_ON cycle, as before.
+ */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "stdio.h"
+#include "string.h"
+#include "services.h"
+#include "swis.h"
+
+#include "WiFiHdr.h"
+#include "choices.h"
+#include "wifi.h"
+
+#ifndef VECTOR_CLAIM
+#define VECTOR_CLAIM 0
+#endif
+
+extern const void *Resources(void);
+static const char *state_name(int s);
+static void need_events(void);
+static bool irq_on;                       /* the card interrupt is on (interrupts_on) */
+bool join_selftest(void);
+bool join_dry_run(void);
+
+#define EntryNo_HAL_IRQEnable             1
+#define EntryNo_HAL_IRQDisable            2
+#define EntryNo_HAL_StorageControllerInfo 125
+#define EntryNo_HAL_VideoCoreProperty     132
+#define HAL_STORAGE_SDHCI            1u
+#define HAL_STORAGE_FLAG_SDIO_DEVICE 1u
+
+/* Linux include/soc/bcm2835/raspberrypi-firmware.h and
+ * drivers/gpio/gpio-raspberrypi-exp.c */
+#define RPI_FIRMWARE_GET_GPIO_CONFIG  0x00030043u
+#define RPI_FIRMWARE_SET_GPIO_CONFIG  0x00038043u
+#define RPI_FIRMWARE_GET_GPIO_STATE   0x00030041u
+#define RPI_FIRMWARE_SET_GPIO_STATE   0x00038041u
+#define RPI_EXP_GPIO_BASE             128u
+#define RPI_EXP_GPIO_DIR_OUT          1u
+#define EXPGPIO_WL_ON                 1u
+
+/* brcmfmac fwil.h, common.c, fwil_types.h */
+#define BRCMF_C_UP                    2u
+#define BRCMF_C_SET_INFRA             20u
+#define BRCMF_C_SET_SCAN_CHANNEL_TIME 185u
+#define BRCMF_C_SET_SCAN_UNASSOC_TIME 187u
+#define BRCMF_DEFAULT_SCAN_CHANNEL_TIME 40u
+#define BRCMF_DEFAULT_SCAN_UNASSOC_TIME 40u
+#define BRCMF_E_LAST                  147u    /* fweh.h: ULP, 146, is the last */
+#define BRCMF_E_IF                    54u
+#define MAX_CHUNK_LEN                 1400u
+#define DLOAD_HANDLER_VER             1u
+#define DLOAD_FLAG_VER_SHIFT          12
+#define DL_BEGIN                      0x0002u
+#define DL_END                        0x0004u
+#define DL_TYPE_CLM                   2u
+
+typedef struct {
+  uint32_t type, flags;
+  uint64_t base;
+  uint32_t size, device, clock;
+  uint32_t dma_channel;
+  uint64_t dma_base, bus_base, dma_offset;
+  uint32_t dreq, spare;
+} controller_info_t;
+
+bool wifi_verbose;
+
+static uint64_t regs_at;
+static uint32_t base_clock;
+static bool     found, up;
+static char     fw_version[160], clm_version[100];
+static uint8_t  mac[6];
+static bool     has_fwsup;
+static char     caps[256];
+static volatile int busy;
+static unsigned long worker;              /* OS_Worker handle, 0 none */
+static unsigned long interrupts, worker_runs;
+static long     irq_device = -1;          /* the Arasan's, claimed */
+static void    *private_word;
+static bool     ticking;
+extern void     wifi_work_entry(void);
+extern void     wifi_irq_entry(void);
+extern void     wifi_tick_entry(void);
+
+/* The worker's standing orders (c.module, "the worker"), set by whoever
+ * wants something and read by the worker; the ticker wakes it at due. */
+static volatile bool want_join;           /* join the strongest remembered network */
+static volatile long due;                 /* a time (cs) the worker has work at; 0 none */
+static long     rejoin_at;                /* when to join the profile's network again; 0 never */
+static unsigned failures;                 /* joins failed in a row (the backoff) */
+
+static _kernel_oserror err_nohw   = { 0x81CD4, "WiFi: this machine has no wireless chip the HAL describes" };
+static _kernel_oserror err_busy   = { 0x81CD5, "WiFi: the wireless chip is busy" };
+static _kernel_oserror err_files  = { 0x81CD6, "WiFi: the firmware files are not in Resources:$.Resources.WiFi" };
+static _kernel_oserror err_power  = { 0x81CD7, "WiFi: the firmware would not switch the wireless chip's power (WL_ON)" };
+static _kernel_oserror err_nomem  = { 0x81CD8, "WiFi: not enough memory for the firmware" };
+static _kernel_oserror err_test   = { 0x81CD9, "WiFi: a self-test failed" };
+static _kernel_oserror err_down   = { 0x81CDA, "WiFi: the wireless chip is not on (*WiFiOn)" };
+
+/* Whether a * command is running (wifi_command): its lines are its
+ * output, for the screen or task window it was typed in; at any other time
+ * the module is working in the background (bringing the chip up, a join,
+ * the network driver), and its lines go to the serial log only, through
+ * the debug port's routine (OS_ReadSysInfo 11, as the Wimp's wimp_log),
+ * never over the desktop (Andy, 08/11/2026). */
+static bool in_command;
+
+static void log_line(const char *text)
+{
+  static void (*put)(long c);
+
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = text; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+void wifi_say(const char *fmt, ...)
+{
+  char    line[256];
+  va_list a;
+  va_start(a, fmt);
+  vsnprintf(line, sizeof line, fmt, a);
+  va_end(a);
+  if (!in_command) {
+    log_line(line);
+    return;
+  }
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+}
+
+/* The bus: one command, one transfer, at a time, whoever asks (a command,
+ * a SWI, the Internet module's Transmit, the worker).  Taken with a
+ * limit, so nothing waits for ever on a scan that holds it. */
+bool wifi_bus_take(unsigned limit_cs)
+{
+  long start = wifi_now_cs();
+  for (;;) {
+    if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE) == 0)
+      return true;
+    if ((unsigned long)(wifi_now_cs() - start) >= limit_cs)
+      return false;
+  }
+}
+
+void wifi_bus_give(void)
+{
+  __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+}
+
+static bool lock(void)
+{
+  return wifi_bus_take(300);
+}
+
+static void unlock(void)
+{
+  wifi_bus_give();
+}
+
+static long hal(long entry, long a0, long a1, long a2, long a3)
+{
+  long result = 0;
+  if (_swix(OS_Hardware, _INR(0, 3) | _INR(8, 9) | _OUT(0), a0, a1, a2, a3, 0L, entry,
+            &result) != NULL)
+    return 0;
+  return result;
+}
+
+/* --- power ---------------------------------------------------------------- */
+
+static int wl_state(void)
+{
+  uint32_t w[2] = { RPI_EXP_GPIO_BASE + EXPGPIO_WL_ON, 0 };
+  if (hal(EntryNo_HAL_VideoCoreProperty, (long)RPI_FIRMWARE_GET_GPIO_STATE, (long)(uintptr_t)w,
+          2, 2) != 1 || w[0] != 0)
+    return -1;
+  return (int)w[1];
+}
+
+/* rpi_exp_gpio_dir_out then rpi_exp_gpio_set, for WL_ON only. */
+static _kernel_oserror *wl_on(bool on)
+{
+  uint32_t w[6];
+  long     r;
+
+  memset(w, 0, sizeof w);
+  w[0] = RPI_EXP_GPIO_BASE + EXPGPIO_WL_ON;
+  r = hal(EntryNo_HAL_VideoCoreProperty, (long)RPI_FIRMWARE_GET_GPIO_CONFIG, (long)(uintptr_t)w,
+          5, 5);
+  if (wifi_verbose)
+    wifi_say("WiFi: WL_ON (expander GPIO %u) config: answered %ld, &%X dir %u polarity %u term %u/%u",
+             RPI_EXP_GPIO_BASE + EXPGPIO_WL_ON, r, (unsigned)w[0], (unsigned)w[1], (unsigned)w[2],
+             (unsigned)w[3], (unsigned)w[4]);
+  if (r != 1 || w[0] != 0)
+    return &err_power;
+  /* Already an output (the firmware sets the expander up so): only its
+   * state is changed.  Otherwise made an output first, as
+   * rpi_exp_gpio_dir_out does. */
+  if (w[1] != RPI_EXP_GPIO_DIR_OUT) {
+    uint32_t polarity = w[2];
+    memset(w, 0, sizeof w);
+    w[0] = RPI_EXP_GPIO_BASE + EXPGPIO_WL_ON;
+    w[1] = RPI_EXP_GPIO_DIR_OUT;
+    w[2] = polarity;                           /* "Retain existing setting" */
+    w[5] = on ? 1u : 0u;
+    r = hal(EntryNo_HAL_VideoCoreProperty, (long)RPI_FIRMWARE_SET_GPIO_CONFIG,
+            (long)(uintptr_t)w, 6, 6);
+    if (r != 1 || w[0] != 0) {
+      wifi_say("WiFi: SET_GPIO_CONFIG answered %ld, &%X", r, (unsigned)w[0]);
+      return &err_power;
+    }
+  }
+  w[0] = RPI_EXP_GPIO_BASE + EXPGPIO_WL_ON;
+  w[1] = 0;
+  r = hal(EntryNo_HAL_VideoCoreProperty, (long)RPI_FIRMWARE_GET_GPIO_STATE, (long)(uintptr_t)w,
+          2, 2);
+  if (wifi_verbose)
+    wifi_say("WiFi: WL_ON state: answered %ld, &%X, state %u", r, (unsigned)w[0], (unsigned)w[1]);
+  w[0] = RPI_EXP_GPIO_BASE + EXPGPIO_WL_ON;
+  w[1] = on ? 1u : 0u;
+  r = hal(EntryNo_HAL_VideoCoreProperty, (long)RPI_FIRMWARE_SET_GPIO_STATE, (long)(uintptr_t)w,
+          2, 2);
+  /* This board's firmware acts on SET_GPIO_STATE but does not mark the tag
+   * answered (08/11/2026: the HAL logged "tag &38041 not answered" and
+   * GET_GPIO_STATE then read the new level), so the level is read back
+   * and that is what counts. */
+  if (r != 1 || w[0] != 0) {
+    int now = wl_state();
+    if (wifi_verbose)
+      wifi_say("WiFi: SET_GPIO_STATE not answered; WL_ON reads %d", now);
+    if (now != (on ? 1 : 0))
+      return &err_power;
+  }
+  return NULL;
+}
+
+/* --- files ------------------------------------------------------------------ */
+
+static _kernel_oserror *load(const char *leaf, uint8_t **data, uint32_t *len)
+{
+  char  path[96];
+  long  type = 0, length = 0;
+  uint8_t *p;
+
+  snprintf(path, sizeof path, "Resources:$.Resources.WiFi.%s", leaf);
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, path, &type, &length) != NULL ||
+      type != 1)
+    return &err_files;
+  p = malloc((size_t)length + 8);
+  if (p == NULL)
+    return &err_nomem;
+  if (_swix(OS_File, _INR(0, 3), 16L, path, p, 0L) != NULL) {
+    free(p);
+    return &err_files;
+  }
+  *data = p;
+  *len = (uint32_t)length;
+  return NULL;
+}
+
+/* brcmf_fw_nvram_strip with its parser (firmware.c brcmf_nvram_handle_idle,
+ * _key, _value, _comment): key=value entries, NUL after each, comments and
+ * blank lines gone; "boardrev=0xff" if there was none; padded to four
+ * bytes with a NUL; then the length token, words, with its complement in
+ * the top half. */
+static uint8_t *nvram_strip(const uint8_t *d, uint32_t n, uint32_t *out_len)
+{
+  enum { IDLE, KEY, VALUE, COMMENT } st = IDLE;
+  uint8_t *o = malloc(n + 16 + 32);
+  uint32_t ol = 0, pos = 0, entry = 0, pad, token;
+  bool     boardrev = false;
+
+  if (o == NULL)
+    return NULL;
+  while (pos < n) {
+    char c = (char)d[pos];
+    switch (st) {
+    case IDLE:
+      if (c == '\n') { st = COMMENT; break; }
+      if (c == '#') { st = COMMENT; break; }
+      if (c >= 0x20 && c < 0x7F && c != ' ') { entry = pos; st = KEY; break; }
+      pos++;
+      break;
+    case KEY:
+      if (c == '=') {
+        st = strncmp((const char *)d + entry, "RAW1", 4) == 0 ? COMMENT : VALUE;
+        if (strncmp((const char *)d + entry, "boardrev", 8) == 0)
+          boardrev = true;
+      } else if (!(c >= 0x20 && c < 0x7F) || c == '#' || c == ' ') {
+        st = COMMENT;
+        break;
+      }
+      pos++;
+      break;
+    case VALUE:
+      if (!(c >= 0x20 && c < 0x7F) || c == '#') {
+        memcpy(o + ol, d + entry, pos - entry);
+        ol += pos - entry;
+        o[ol++] = 0;
+        st = IDLE;
+        break;
+      }
+      pos++;
+      break;
+    case COMMENT:
+      while (pos < n && d[pos] != '\n')
+        pos++;
+      pos++;
+      st = IDLE;
+      break;
+    }
+  }
+  if (st == VALUE) {
+    memcpy(o + ol, d + entry, pos - entry);
+    ol += pos - entry;
+    o[ol++] = 0;
+  }
+  if (!boardrev) {
+    memcpy(o + ol, "boardrev=0xff", 14);
+    ol += 14;
+  }
+  pad = (ol + 1 + 3) & ~3u;
+  while (ol < pad)
+    o[ol++] = 0;
+  token = ol / 4;
+  token = (~token << 16) | (token & 0xFFFFu);
+  memcpy(o + ol, &token, 4);
+  *out_len = ol + 4;
+  return o;
+}
+
+/* --- bring-up ---------------------------------------------------------------- */
+
+/* After a join fails, when to try again: wpa_supplicant's
+ * wpas_auth_failed (wpa_supplicant.c): the network is held off for 10 s
+ * after the first failure, 20 after the second, 30 after the third, 60
+ * after any more.  A link that was up and went (deauth, disassoc, beacon
+ * loss) is joined again at once, as wpa_supplicant asks for a scan at
+ * once (wpa_supplicant_event_disassoc: wpa_supplicant_req_scan 0, 100000). */
+static long backoff_cs(unsigned count)
+{
+  return count > 3 ? 6000 : count == 3 ? 3000 : count == 2 ? 2000 : 1000;
+}
+
+static void on_event(const wifi_event_t *ev, const uint8_t *data)
+{
+  int before = join_state(), after;
+
+  scan_event(ev, data);
+  join_event(ev, data);
+  after = join_state();
+  if (after != before) {
+    long now = wifi_now_cs();
+    if (after == 2) {
+      failures = 0;
+      rejoin_at = 0;
+      wifi_say("WiFi: joined %s", join_ssid());
+    } else if (before == 2 && join_keep()) {
+      rejoin_at = now;
+      wifi_say("WiFi: the link to %s went (%s); joining again", join_ssid(), join_reason());
+    } else if (before == 1 && after == 3 && join_keep()) {
+      failures++;
+      rejoin_at = now + backoff_cs(failures);
+      wifi_say("WiFi: joining %s failed (%s); again in %ld s", join_ssid(), join_reason(),
+               (rejoin_at - now) / 100);
+    }
+    if (rejoin_at != 0)
+      due = rejoin_at;
+  }
+  dci_link(after == 2);
+}
+
+/* brcmf_c_download_blob for the CLM: chunks of 1400 with
+ * struct brcmf_dload_data_le in front. */
+static _kernel_oserror *clm_load(const uint8_t *data, uint32_t size)
+{
+  uint8_t         *chunk = malloc(12 + MAX_CHUNK_LEN);
+  uint16_t         flag = DL_BEGIN;
+  uint32_t         done = 0;
+  int32_t          st = 0;
+  _kernel_oserror *e = NULL;
+
+  if (chunk == NULL)
+    return &err_nomem;
+  while (done < size) {
+    uint32_t n = size - done > MAX_CHUNK_LEN ? MAX_CHUNK_LEN : size - done;
+    uint16_t f;
+    if (done + n == size)
+      flag |= DL_END;
+    f = (uint16_t)(flag | (DLOAD_HANDLER_VER << DLOAD_FLAG_VER_SHIFT));
+    chunk[0] = (uint8_t)f; chunk[1] = (uint8_t)(f >> 8);
+    chunk[2] = DL_TYPE_CLM; chunk[3] = 0;
+    chunk[4] = (uint8_t)n; chunk[5] = (uint8_t)(n >> 8); chunk[6] = 0; chunk[7] = 0;
+    memset(chunk + 8, 0, 4);
+    memcpy(chunk + 12, data + done, n);
+    e = bcdc_iovar_set("clmload", chunk, 12 + n, &st);
+    if (e != NULL || st != 0)
+      break;
+    flag &= (uint16_t)~DL_BEGIN;
+    done += n;
+  }
+  free(chunk);
+  if (e == NULL && st != 0) {
+    uint32_t status = 0;
+    int32_t  st2 = 0;
+    (void)bcdc_iovar_int_get("clmload_status", &status, &st2);
+    wifi_say("WiFi: clmload refused (%d), clmload_status %u", (int)st, (unsigned)status);
+  }
+  return e;
+}
+
+/* --- the chip's interrupt ----------------------------------------------- */
+
+/* The SDIO card interrupt (Linux brcmf_sdiod_intr_register: sdio_claim_irq
+ * on functions 1 and 2, which sets the master and both function bits of
+ * the CCCR's IENx, SDIO_CCCR_IENx &04) reaches the Arasan's line as
+ * INT_CARD (c.sdio).  Its handler masks the line and wakes the worker,
+ * which takes the bus, reads what the chip has (bcdc_poll, as
+ * brcmf_sdio_isr then brcmf_sdio_dpc do), and unmasks the line: the card
+ * interrupt is a level, so it comes again while anything is left. */
+#define SDIO_CCCR_IENx 0x04u
+
+int wifi_irq_handler(_kernel_swi_regs *r, void *pw);
+int wifi_irq_handler(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  /* The kernel unmasks the device after its handlers (Kernel c.irq), so
+   * the card's interrupt is taken off the line at the controller. */
+  sdio_card_interrupt(false);
+  interrupts++;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  return VECTOR_CLAIM;
+}
+
+
+static void join_step(void);
+
+_kernel_oserror *wifi_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *wifi_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  worker_runs++;
+  if (!up)
+    return NULL;
+  /* A scan or a command may have the bus for a few seconds: wait for it
+   * (a worker may), then service the chip and put the interrupt back. */
+  while (!wifi_bus_take(100))
+    if (!up)
+      return NULL;
+  if (irq_on) {
+    sdio_card_interrupt_ack();
+    bcdc_poll();
+    sdio_card_interrupt(true);
+  }
+  join_step();
+  wifi_bus_give();
+  return NULL;
+}
+
+/* Every second: the worker is woken if it has timed work due. */
+_kernel_oserror *wifi_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *wifi_tick(_kernel_swi_regs *r, void *pw)
+{
+  static unsigned ticks;
+  long d = due;
+  (void)r;
+  (void)pw;
+  if (d != 0 && wifi_now_cs() - d >= 0 && worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  /* The first two minutes after the module started, every ten seconds, a
+   * line for the serial log: whether the module is alive and what the
+   * Internet module is doing to wl0 (13/11/2026, after w4's boot). */
+  if (++ticks <= 120 && ticks % 10 == 0) {
+    unsigned tx = 0, refused = 0, rx = 0;
+    dci_counts(&tx, &refused, &rx);
+    wifi_say("WiFi: %u s: up %d, interrupt %s, interrupts %lu, worker runs %lu, network %s; wl0 "
+             "sent %u, refused %u (no link), received %u",
+             ticks, up ? 1 : 0, irq_on ? "on" : "off", interrupts, worker_runs,
+             state_name(join_state()), tx, refused, rx);
+  }
+  return NULL;
+}
+
+/* The remembered network to join at boot: the strongest in range when
+ * more than one is remembered (a scan, as !WiFi's list is sorted); the
+ * one, without a scan, when there is only one (the firmware's join scans
+ * for it itself, brcmf_cfg80211_connect's ext_join_params scan_le).
+ * None in range: the first, and the retries go round the list. */
+static unsigned next_remembered;
+
+static const choice_net_t *pick_remembered(void)
+{
+  if (choice_count == 0)
+    return NULL;
+  if (choice_count > 1 && scan_run(1000) == NULL)
+    for (unsigned i = 0; i < scan_count(); i++) {
+      const choice_net_t *c = choices_find(scan_entry(i)->ssid);
+      if (c != NULL)
+        return c;
+    }
+  return &choice_nets[next_remembered++ % (unsigned)choice_count];
+}
+
+/* The join policy, on the worker with the bus held.  What wpa_supplicant
+ * does for a configured network: connect when it starts, connect again
+ * after a disconnection, give up a connection that has not completed in
+ * 10 s (wpa_supplicant_req_auth_timeout), and hold off after failures
+ * (backoff_cs).  Nothing waits here: the firmware's events move the
+ * state (on_event), and the ticker brings the worker back at due. */
+#define JOIN_TIMEOUT_CS 1000
+
+static void join_step(void)
+{
+  long now = wifi_now_cs();
+  int  st = join_state();
+  _kernel_oserror *e;
+
+  due = 0;
+  if (want_join) {
+    want_join = false;
+    choices_load();
+    if (choice_autojoin && choice_count > 0 && st != 1 && st != 2) {
+      const choice_net_t *c;
+      need_events();
+      c = pick_remembered();
+      if (c != NULL) {
+        wifi_say("WiFi: joining the remembered network %s", c->ssid);
+        if ((e = join_start_pmk(c->ssid, c->pmk)) != NULL)
+          wifi_say("WiFi: %s", e->errmess);
+        st = join_state();
+      }
+    } else if (choice_count == 0)
+      wifi_say("WiFi: no remembered network (Choices:WiFi.Networks)");
+    else if (!choice_autojoin)
+      wifi_say("WiFi: AutoJoin is off (Choices:WiFi.Settings)");
+  }
+  if (st == 1 && now - join_started_cs() >= JOIN_TIMEOUT_CS) {
+    join_abandon("the join did not complete in 10 s");
+    failures++;
+    rejoin_at = now + backoff_cs(failures);
+    wifi_say("WiFi: joining %s gave up after 10 s; again in %ld s", join_ssid(),
+             (rejoin_at - now) / 100);
+    st = 3;
+  }
+  if ((st == 0 || st == 3) && join_keep() && rejoin_at != 0 && now - rejoin_at >= 0) {
+    rejoin_at = 0;
+    if (failures > 0 && choice_count > 1) {
+      /* Round the remembered list when the boot's network is not there. */
+      const choice_net_t *c = &choice_nets[next_remembered++ % (unsigned)choice_count];
+      wifi_say("WiFi: trying the remembered network %s", c->ssid);
+      e = join_start_pmk(c->ssid, c->pmk);
+    } else {
+      wifi_say("WiFi: joining %s again", join_ssid());
+      e = join_again();
+    }
+    if (e != NULL)
+      wifi_say("WiFi: %s", e->errmess);
+    st = join_state();
+  }
+  if (st == 1)
+    due = join_started_cs() + JOIN_TIMEOUT_CS;
+  else if ((st == 0 || st == 3) && join_keep() && rejoin_at != 0)
+    due = rejoin_at;
+  dci_link(st == 2);
+}
+
+static void interrupts_on(void)
+{
+  _kernel_oserror *e;
+
+  if (irq_on)
+    return;
+  if (worker == 0 &&
+      (e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, wifi_work_entry, private_word, "WiFi", -1L,
+                 &worker)) != NULL) {
+    wifi_say("WiFi: no worker (%s): frames are read only while waiting for an answer",
+             e->errmess);
+    worker = 0;
+    return;
+  }
+  if (sdio_rw_direct(true, 0, SDIO_CCCR_IENx, 0x07, NULL) != NULL) {
+    wifi_say("WiFi: the chip would not enable its interrupt (CCCR IENx)");
+    return;
+  }
+  if ((e = _swix(OS_ClaimDeviceVector, _INR(0, 2), irq_device, wifi_irq_entry, private_word)) !=
+      NULL) {
+    wifi_say("WiFi: interrupt %ld not claimed: %s", irq_device, e->errmess);
+    return;
+  }
+  sdio_card_interrupt(true);
+  hal(EntryNo_HAL_IRQEnable, irq_device, 0, 0, 0);
+  irq_on = true;
+  wifi_say("WiFi: the chip's interrupt is on (SDIO card interrupt, device %ld)", irq_device);
+}
+
+/* The chip's events are wanted (a scan, a join): the card interrupt goes
+ * on then, as it did on 08/11/2026 at the first *WiFiOn, not while the
+ * boot runs (w4, 13/11/2026: the machine's network died at about 54 s of
+ * a boot with the interrupt live from 11 s; the cause is not proven, so
+ * what the boot runs is kept as it was proven). */
+static void need_events(void)
+{
+  if (up && !irq_on)
+    interrupts_on();
+}
+
+static void interrupts_off(void)
+{
+  irq_on = false;
+  if (irq_device >= 0) {
+    hal(EntryNo_HAL_IRQDisable, irq_device, 0, 0, 0);
+    sdio_card_interrupt(false);
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), irq_device, wifi_irq_entry, private_word);
+  }
+  if (worker != 0) {
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+    worker = 0;
+  }
+}
+
+/* The Bluetooth half of the same chip (HWSupport.Bluetooth,
+ * Doc.Interface.Bluetooth).  On the Pi, Linux cycles WL_REG_ON with
+ * BT_REG_ON low: hci_bcm.c's bcm_serdev_probe powers Bluetooth off
+ * ("bcm_gpio_set_power(bcmdev, false)") and it stays off until hciuart
+ * opens it, after brcmfmac has been through the MMC power sequence
+ * (pwrseq_simple, wifi_pwrseq's reset-gpios = WL_ON) and its firmware has
+ * started.  Cycling WL_ON here with Bluetooth running left Bluetooth
+ * answering nothing, and a Bluetooth power cycle afterwards brought only
+ * Hardware Error events (board, 08/11/2026).  So the same order: Bluetooth
+ * off (Bluetooth_Power &100, not kept in its Choices) before WL_ON goes
+ * low, and on again once this has finished, whether it worked or not. */
+#define Bluetooth_Power 0x81D08
+static long bt_was_on;
+
+static void bluetooth_off_for_wlan(void)
+{
+  bt_was_on = 0;
+  if (_swix(Bluetooth_Power, _IN(0) | _OUT(0), -1L, &bt_was_on) != NULL)
+    bt_was_on = 0;                       /* no Bluetooth module */
+  if (bt_was_on) {
+    wifi_say("WiFi: Bluetooth off while the chip's WLAN half is reset and started");
+    (void)_swix(Bluetooth_Power, _IN(0), 0x100L);
+  }
+}
+
+static void bluetooth_back(void)
+{
+  if (bt_was_on) {
+    (void)_swix(Bluetooth_Power, _IN(0), 0x101L);
+    bt_was_on = 0;
+  }
+}
+
+static _kernel_oserror *bring_up_wlan(void);
+
+static _kernel_oserror *bring_up(void)
+{
+  _kernel_oserror *e;
+
+  bluetooth_off_for_wlan();
+  e = bring_up_wlan();
+  bluetooth_back();
+  return e;
+}
+
+static _kernel_oserror *bring_up_wlan(void)
+{
+  controller_info_t c;
+  long              n = 0, at = 0;
+  _kernel_oserror  *e;
+  uint8_t          *fw = NULL, *nv = NULL, *nvs = NULL, *clm = NULL;
+  uint32_t          fwlen = 0, nvlen = 0, nvslen = 0, clmlen = 0;
+  int32_t           st;
+  uint64_t          t0 = wifi_now_us();
+
+  if (!found) {
+    memset(&c, 0, sizeof c);
+    e = _swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), 1L, &c, 0L,
+              (long)EntryNo_HAL_StorageControllerInfo, &n);
+    if (e != NULL || n == 0 || c.type != HAL_STORAGE_SDHCI ||
+        (c.flags & HAL_STORAGE_FLAG_SDIO_DEVICE) == 0)
+      return &err_nohw;
+    e = _swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)c.base, (long)c.size, &at);
+    if (e != NULL)
+      return e;
+    regs_at = (uint64_t)at;
+    base_clock = c.clock;
+    irq_device = (long)c.device;
+    found = true;
+    if (wifi_verbose)
+      wifi_say("WiFi: the Arasan SDHCI at &%lX, mapped at &%lX, clock %u Hz", (unsigned long)c.base,
+               (unsigned long)at, (unsigned)c.clock);
+  }
+  up = false;
+
+  /* Power: reset held, then released (only WL_ON). */
+  if ((e = wl_on(false)) != NULL)
+    return e;
+  wifi_delay_us(10000);
+  if ((e = sdio_start(regs_at, base_clock)) != NULL)
+    return e;
+  if ((e = wl_on(true)) != NULL)
+    return e;
+  wifi_delay_us(10000);
+
+  if ((e = sdio_enumerate()) != NULL)
+    return e;
+  wifi_say("WiFi: SDIO card %04X:%04X (CCCR revision %u), 4-bit bus at %u Hz",
+           (unsigned)sdio_vendor(), (unsigned)sdio_device(), (unsigned)(sdio_cccr_revision() & 0xFu),
+           (unsigned)sdio_clock());
+  if ((e = chip_attach()) != NULL)
+    return e;
+  wifi_say("WiFi: chip BCM%04X revision %u, %u cores, RAM %u KB at &%X, PMU revision %u%s",
+           (unsigned)chip.chip, (unsigned)chip.chiprev, chip.ncores, (unsigned)(chip.ramsize / 1024),
+           (unsigned)chip.rambase, (unsigned)chip.pmurev, chip.sr_capable ? ", save-restore" : "");
+  if (wifi_verbose)
+    for (unsigned i = 0; i < chip.ncores; i++)
+      wifi_say("WiFi:   core &%03X revision %u at &%08X, wrapper &%08X", chip.core[i].id,
+               chip.core[i].rev, (unsigned)chip.core[i].base, (unsigned)chip.core[i].wrap);
+
+  if ((e = load("Firmware", &fw, &fwlen)) != NULL)
+    goto out;
+  if ((e = load("NVRAM", &nv, &nvlen)) != NULL)
+    goto out;
+  if ((nvs = nvram_strip(nv, nvlen, &nvslen)) == NULL) {
+    e = &err_nomem;
+    goto out;
+  }
+  if ((e = chip_download(fw, fwlen, nvs, nvslen)) != NULL)
+    goto out;
+  free(fw);
+  fw = NULL;
+  if ((e = chip_start_f2()) != NULL)
+    goto out;
+  wifi_say("WiFi: firmware (%u bytes) and NVRAM (%u bytes) loaded and the chip's ARM started; "
+           "frames on", (unsigned)fwlen, (unsigned)nvslen);
+
+  /* brcmf_c_preinit_dcmds, in its order */
+  bcdc_reset();
+  bcdc_set_event_handler(on_event);
+  bcdc_set_data_handler(dci_receive);
+  if ((e = bcdc_iovar_get("cur_etheraddr", mac, 6, &st)) != NULL)
+    goto out;
+  if (load("CLM", &clm, &clmlen) == NULL) {
+    if ((e = clm_load(clm, clmlen)) != NULL)
+      goto out;
+  }
+  memset(fw_version, 0, sizeof fw_version);
+  if ((e = bcdc_iovar_get("ver", fw_version, sizeof fw_version - 1, &st)) != NULL)
+    goto out;
+  {
+    char *nl = strchr(fw_version, '\n');
+    if (nl != NULL)
+      *nl = 0;
+  }
+  memset(clm_version, 0, sizeof clm_version);
+  if (bcdc_iovar_get("clmver", clm_version, sizeof clm_version - 1, &st) == NULL && st == 0)
+    for (char *p = clm_version; *p; p++)
+      if (*p == '\n')
+        *p = ' ';
+  if (st != 0)
+    snprintf(clm_version, sizeof clm_version, "not given by the firmware (status %d)", (int)st);
+  (void)bcdc_iovar_int_set("mpc", 1, &st);
+  {
+    uint8_t mask[(BRCMF_E_LAST + 7) / 8];
+    memset(mask, 0, sizeof mask);
+    (void)bcdc_iovar_get("event_msgs", mask, sizeof mask, &st);
+    /* the events this driver handles (brcmf_fweh_activate_events) */
+    static const uint8_t wanted[] = { 0, 3, 5, 6, 7, 11, 12, 16, 46, 54, 69 };
+    for (unsigned i = 0; i < sizeof wanted; i++)
+      mask[wanted[i] / 8] |= (uint8_t)(1u << (wanted[i] % 8));
+    if ((e = bcdc_iovar_set("event_msgs", mask, sizeof mask, &st)) != NULL)
+      goto out;
+    if (st != 0)
+      wifi_say("WiFi: event_msgs refused, firmware status %d", (int)st);
+  }
+  (void)bcdc_cmd_int_set(BRCMF_C_SET_SCAN_CHANNEL_TIME, BRCMF_DEFAULT_SCAN_CHANNEL_TIME, &st);
+  (void)bcdc_cmd_int_set(BRCMF_C_SET_SCAN_UNASSOC_TIME, BRCMF_DEFAULT_SCAN_UNASSOC_TIME, &st);
+  /* feature.c brcmf_feat_attach: "cap" and "sup_wpa" */
+  memset(caps, 0, sizeof caps);
+  (void)bcdc_iovar_get("cap", caps, sizeof caps - 1, &st);
+  {
+    uint32_t v = 0;
+    has_fwsup = bcdc_iovar_int_get("sup_wpa", &v, &st) == NULL && st == 0;
+  }
+  /* brcmf_config_dongle / brcmf_cfg80211_up: station, then up */
+  (void)bcdc_cmd_int_set(BRCMF_C_SET_INFRA, 1, &st);
+  if ((e = bcdc_cmd_int_set(BRCMF_C_UP, 1, &st)) != NULL)
+    goto out;
+  up = true;
+  wifi_say("WiFi: %s", fw_version);
+  dci_start(mac);
+  wifi_say("WiFi: MAC address %02X:%02X:%02X:%02X:%02X:%02X, up in %u ms", mac[0], mac[1], mac[2],
+           mac[3], mac[4], mac[5], (unsigned)((wifi_now_us() - t0) / 1000u));
+
+out:
+  free(fw);
+  free(nv);
+  free(nvs);
+  free(clm);
+  return e;
+}
+
+/* --- what the commands and SWIs do -------------------------------------------- */
+
+static _kernel_oserror *ensure_up(void)
+{
+  return up ? NULL : bring_up();
+}
+
+static void list_scan(void)
+{
+  unsigned n = scan_count();
+  wifi_say("%-32s  %-17s  %3s  %4s  %s", "Network", "BSSID", "Ch", "dBm", "Security");
+  for (unsigned i = 0; i < n; i++) {
+    const wifi_bss_t *b = scan_entry(i);
+    wifi_say("%-32s  %02X:%02X:%02X:%02X:%02X:%02X  %3u  %4d  %s",
+             b->ssid_len ? b->ssid : "(hidden)", b->bssid[0], b->bssid[1], b->bssid[2],
+             b->bssid[3], b->bssid[4], b->bssid[5], (unsigned)b->channel, (int)b->rssi,
+             b->security);
+  }
+  wifi_say("%u network%s", n, n == 1 ? "" : "s");
+}
+
+static const char *state_name(int s)
+{
+  static const char *const names[] = { "not joined", "joining", "joined", "join failed" };
+  return s >= 0 && s <= 3 ? names[s] : "?";
+}
+
+static void poll_join(void)
+{
+  if (up)
+    bcdc_poll();
+}
+
+static _kernel_oserror *command(const char *arg, int argc, int cmd_no, void *pw);
+static _kernel_oserror *start_front(void);
+
+/* WiFi_Status gives the addresses of its strings whole (R2, R3). */
+static bool status_selftest(void)
+{
+  _kernel_swi_regs r;
+
+  memset(&r, 0, sizeof r);
+  if (wifi_swi(WiFi_Status - WiFi_00, &r, private_word) != NULL)
+    return false;
+  return r.r[2] == (long)(uintptr_t)join_ssid() && r.r[3] == (long)(uintptr_t)join_reason();
+}
+
+_kernel_oserror *wifi_command(const char *arg, int argc, int cmd_no, void *pw)
+{
+  _kernel_oserror *e;
+  bool             was = in_command;
+
+  in_command = true;
+  e = command(arg, argc, cmd_no, pw);
+  in_command = was;
+  return e;
+}
+
+static _kernel_oserror *command(const char *arg, int argc, int cmd_no, void *pw)
+{
+  _kernel_oserror *e = NULL;
+  (void)pw;
+
+  wifi_verbose = argc > 0 && strncmp(arg, "-v", 2) == 0;
+  if (cmd_no == CMD_Desktop_WiFi)
+    return start_front();
+  if (cmd_no == CMD_WiFiTest && argc > 0 && strncmp(arg, "-drop", 5) == 0) {
+    /* The link dropped from this side (c.join join_drop): the log then
+     * shows the firmware's link-down event and the module joining again. */
+    if (!up || join_state() != 2) {
+      wifi_say("WiFi: nothing is joined to drop");
+      return NULL;
+    }
+    if (!lock())
+      return &err_busy;
+    e = join_drop();
+    unlock();
+    wifi_say("WiFi: the link to %s was dropped; the module should join it again (serial log)",
+             join_ssid());
+    return e;
+  }
+  if (cmd_no == CMD_WiFiTest) {
+    bool ok = join_selftest();
+    wifi_say("WiFi: PBKDF2-SHA1 PMK (IEEE 802.11 J.4.2 vector 1): %s", ok ? "passed" : "FAILED");
+    {
+      bool st = status_selftest();
+      wifi_say("WiFi: WiFi_Status gives its strings' 64-bit addresses: %s", st ? "passed" : "FAILED");
+      ok = ok && st;
+    }
+    if (up && lock()) {
+      bool fw = join_dry_run();
+      wifi_say("WiFi: the firmware took the WPA2-PSK set-up a join gives it (no join made): %s",
+               fw ? "passed" : "FAILED");
+      ok = ok && fw;
+      unlock();
+    }
+    return ok ? NULL : &err_test;
+  }
+  if (!lock())
+    return &err_busy;
+  switch (cmd_no) {
+  case CMD_WiFiOn:
+    e = bring_up();
+    need_events();
+    break;
+  case CMD_WiFiInfo:
+    if (!up) {
+      wifi_say("WiFi: the wireless chip is off (*WiFiOn starts it)");
+      break;
+    }
+    poll_join();
+    wifi_say("Chip:      BCM%04X revision %u, SDIO %04X:%04X at %u Hz", (unsigned)chip.chip,
+             (unsigned)chip.chiprev, (unsigned)sdio_vendor(), (unsigned)sdio_device(),
+             (unsigned)sdio_clock());
+    wifi_say("Firmware:  %s", fw_version);
+    wifi_say("CLM:       %s", clm_version);
+    wifi_say("MAC:       %02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4],
+             mac[5]);
+    wifi_say("Supplicant: %s", has_fwsup ? "the firmware's (sup_wpa)" : "none in this firmware");
+    wifi_say("Caps:      %s", caps);
+    dci_info();
+    wifi_say("Interrupts: %lu, worker runs %lu", interrupts, worker_runs);
+    sdio_report();
+    {
+      _kernel_oserror *ee = NULL;
+      wifi_say("Chip:      intstatus &%08X, hostintmask &%08X",
+               (unsigned)chip_readl(chip.sdio_base + 0x20, &ee),
+               (unsigned)chip_readl(chip.sdio_base + 0x24, &ee));
+    }
+    wifi_say("Network:   %s%s%s%s%s", state_name(join_state()), join_state() ? " (" : "",
+             join_state() ? join_ssid() : "", join_state() ? ")" : "",
+             join_reason()[0] ? join_reason() : "");
+    break;
+  case CMD_WiFiScan:
+    need_events();
+    if ((e = ensure_up()) == NULL && (need_events(), (e = scan_run(1000)) == NULL))
+      list_scan();
+    break;
+  case CMD_WiFiJoin: {
+    char ssid[40], pass[70];
+    const char *p = arg;
+    unsigned    i = 0;
+    while (*p == ' ')
+      p++;
+    if (*p == '"') {
+      p++;
+      while (*p && *p != '"' && i < sizeof ssid - 1)
+        ssid[i++] = *p++;
+      if (*p == '"')
+        p++;
+    } else {
+      while (*p > ' ' && i < sizeof ssid - 1)
+        ssid[i++] = *p++;
+    }
+    ssid[i] = 0;
+    while (*p == ' ')
+      p++;
+    i = 0;
+    while (*p >= ' ' && i < sizeof pass - 1)
+      pass[i++] = *p++;
+    while (i > 0 && pass[i - 1] == ' ')
+      i--;
+    pass[i] = 0;
+    if ((e = ensure_up()) == NULL && (need_events(), (e = join_start(ssid, pass[0] ? pass : NULL)) == NULL)) {
+      long start = wifi_now_cs();
+      while (join_state() == 1 && wifi_now_cs() - start < 1500)
+        bcdc_poll();
+      wifi_say("WiFi: %s %s%s%s", state_name(join_state()), ssid,
+               join_reason()[0] ? ": " : "", join_reason());
+    }
+    memset(pass, 0, sizeof pass);
+    break;
+  }
+  case CMD_WiFiLeave:
+    e = up ? join_leave() : &err_down;
+    break;
+  }
+  unlock();
+  return e;
+}
+
+/* --- SWIs (Doc.Interface.Networking, "Wi-Fi", "SWIs") -------------------------- */
+
+_kernel_oserror *wifi_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  _kernel_oserror *e = NULL;
+  (void)pw;
+
+  if (swi_offset < 8)
+    return dci_swi(swi_offset, r);
+  if (swi_offset == WiFi_Status - WiFi_00) {
+    /* Read-only, without the bus: !WiFi asks every second, and the bus
+     * may be the worker's for seconds at a time (a scan, a join). The
+     * firmware's events come on the interrupt, so nothing need be
+     * polled here. */
+    r->r[0] = up ? 1 : 0;
+    r->r[1] = join_state();
+    /* Whole 64-bit addresses: narrowed to int they came back
+     * sign-extended (&FFFFFFFF806C31B0 for RMA at &806C31B0), and !WiFi
+     * passing one to MessageTrans_Lookup stopped the kernel (08/11/2026). */
+    r->r[2] = (long)(uintptr_t)join_ssid();
+    r->r[3] = (long)(uintptr_t)join_reason();
+    return NULL;
+  }
+  if (!lock())
+    return &err_busy;
+  wifi_verbose = false;
+  switch (swi_offset) {
+  case WiFi_Scan - WiFi_00:
+    if ((e = ensure_up()) == NULL && (need_events(), (e = scan_run(1000)) == NULL))
+      r->r[0] = (int)scan_count();
+    break;
+  case WiFi_ScanEntry - WiFi_00: {
+    const wifi_bss_t *b = scan_entry((unsigned)r->r[0]);
+    if (b == NULL) {
+      r->r[0] = -1;
+      break;
+    }
+    if ((size_t)r->r[2] >= sizeof *b)
+      memcpy((void *)(intptr_t)r->r[1], b, sizeof *b);
+    r->r[2] = (int)sizeof *b;
+    break;
+  }
+  case WiFi_Join - WiFi_00:
+    if ((e = ensure_up()) == NULL && (need_events(), true))
+      e = (r->r[2] & 1) != 0
+              ? join_start_pmk((const char *)(intptr_t)r->r[0], (const uint8_t *)(intptr_t)r->r[1])
+              : join_start((const char *)(intptr_t)r->r[0], (const char *)(intptr_t)r->r[1]);
+    break;
+  case WiFi_Leave - WiFi_00:
+    e = up ? join_leave() : NULL;
+    break;
+  case WiFi_MakePMK - WiFi_00:
+    e = join_make_pmk((const char *)(intptr_t)r->r[0], (const char *)(intptr_t)r->r[1],
+                      (uint8_t *)(intptr_t)r->r[2]);
+    break;
+  case WiFi_On - WiFi_00:
+    e = ensure_up();
+    need_events();
+    break;
+  default:
+    e = &err_down;
+  }
+  unlock();
+  return e;
+}
+
+/* --- the module ----------------------------------------------------------------- */
+
+_kernel_oserror *wifi_init(const char *tail, int podule_base, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)tail;
+  (void)podule_base;
+  private_word = pw;
+  resourcefiles_register(Resources());
+  if (!join_selftest())
+    wifi_say("WiFi: self-test: PBKDF2-SHA1 gave the wrong PMK for IEEE 802.11 J.4.2 vectors 1 and 2");
+  if (!status_selftest())
+    wifi_say("WiFi: self-test: WiFi_Status gave its strings' addresses narrowed");
+  /* The worker, and the ticker that wakes it for timed work; then the
+   * chip, here and now, before the Bluetooth module starts (the comment
+   * at the top), so wl0 is there from boot. */
+  if ((e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, wifi_work_entry, pw, "WiFi", -1L,
+                 &worker)) != NULL) {
+    worker = 0;
+    wifi_say("WiFi: no worker (%s): the chip waits for *WiFiOn", e->errmess);
+    return NULL;
+  }
+  if (_swix(OS_CallEvery, _INR(0, 2), 99L, wifi_tick_entry, pw) == NULL)
+    ticking = true;
+  if (lock()) {
+    e = bring_up();
+    unlock();
+    if (e != NULL)
+      wifi_say("WiFi: the chip did not come up at module start: %s (*WiFiOn tries again)",
+               e->errmess);
+  }
+  return NULL;
+}
+
+_kernel_oserror *wifi_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), wifi_tick_entry, pw);
+  ticking = false;
+  dci_stop();
+  interrupts_off();
+  if (found) {
+    sdio_stop();
+  }
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+/* !WiFi starts with the desktop, as !Bluetooth does (Andy, 08/11/2026:
+ * "wifi should auto start with bluetooth (users expect both)"): the
+ * module offers *Desktop_WiFi once at Service_StartWimp, as a ROM module
+ * with a desktop task does (Desktop.Switcher's *Desktop_TaskManager).
+ * The same moment is the first at which Choices: is certainly set (the
+ * boot sequence sets it before *Desktop), so it is when the worker is
+ * told to join the strongest remembered network: before the desktop, in
+ * the background, as the Ethernet's DHCP is. */
+static bool offered;
+static const char start_command[] = "Desktop_WiFi";
+
+void wifi_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service == Service_StartWimp) {
+    if (!offered) {
+      offered = true;
+      r->r[0] = (uint64_t)(uintptr_t)start_command;
+      r->r[1] = 0;
+      want_join = true;
+      if (worker != 0)
+        (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+    }
+    return;
+  }
+  resourcefiles_service(service, r, Resources());
+  dci_service(service, r);
+}
+
+/* !WiFi as its !Run would start it, detached, in the background, as
+ * Bluetooth's start_front does: its directory, its icon sprites, then
+ * WiFiApp. */
+static _kernel_oserror *start_front(void)
+{
+  struct {
+    uint32_t flags, group;
+    uint64_t mask, signals;
+  } attributes;
+
+  memset(&attributes, 0, sizeof attributes);
+  attributes.flags = 16u;
+  (void)_swix(OS_SetVarVal, _INR(0, 4), "WiFi$Dir", "Resources:$.Apps.!WiFi", 22L, 0L, 0L);
+  (void)_swix(OS_CLI, _IN(0), "IconSprites Resources:$.Apps.!WiFi.!Sprites");
+  return _swix(OS_Process, _INR(0, 4), 1L, "Resources:$.Apps.!WiFi.WiFiApp", 2L, 0L, &attributes);
+}

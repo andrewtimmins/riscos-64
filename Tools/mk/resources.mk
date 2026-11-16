@@ -37,7 +37,12 @@ RES_SOURCES := $(addprefix Resources/UK/,$(RES_FILES)) \
 RES_PAIRS   := $(foreach f,$(RES_FILES),Resources/UK/$(f) Resources.$(RES_NAME).$(f)) \
                $(RES_EXTRA)
 
-$(OBJ)/resources.s: $(RES_SOURCES) $(BIN)/resgen
+# The including makefile too: RES_EXTRA's names are in it, and a name
+# changed there with no file changed left the old block in the module
+# (05/11/2026, the translator's Modules.32bit: "Directory not found").
+RES_MAKEFILE := $(firstword $(MAKEFILE_LIST))
+
+$(OBJ)/resources.s: $(RES_SOURCES) $(BIN)/resgen $(RES_MAKEFILE)
 	@mkdir -p $(OBJ)
 	$(BIN)/resgen Resources $@ $(RES_PAIRS)
 

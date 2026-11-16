@@ -1,0 +1,87 @@
+/* __clone on RiscOS-64: a thread is OS_Thread 0 (Create); anything else
+ * is a process, made by OS_Process 11 (Fork).
+ *
+ * Linux's clone starts the child at the instruction after the SVC on the
+ * stack it was given.  OS_Thread starts a thread at an address with one
+ * argument and its stack and TLS pointer, so the child starts in child()
+ * below, with what it needs on the top of its stack.  Threads are made
+ * detached: musl waits for a thread's end through the word the kernel
+ * would clear (CLONE_CHILD_CLEARTID), which __riscos_thread_end clears,
+ * never through OS_Thread 2 (Join).
+ *
+ * posix_spawn asks for CLONE_VM | CLONE_VFORK: a process sharing the
+ * caller's memory until it execs.  That is not something OS_Process does;
+ * a fork is, and does what posix_spawn needs, since its child tells the
+ * parent of a failed exec through a pipe and not through memory. */
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <sched.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include "pthread_impl.h"
+#include "syscall.h"
+#include "../../riscos/riscos.h"
+
+struct clone_start {
+	int (*func)(void *);
+	void *arg;
+	volatile int *ptid;      /* CLONE_PARENT_SETTID: the child stores its id too */
+	volatile int *ctid;      /* CLONE_CHILD_CLEARTID */
+};
+
+static _Noreturn void child(struct clone_start *s)
+{
+	struct clone_start c = *s;
+
+	if (c.ptid) *c.ptid = (int)__riscos_tid();
+	*__riscos_cleartid() = c.ctid;
+	{
+		long value = c.func(c.arg);
+		__riscos_thread_end(*__riscos_cleartid(), value);
+	}
+}
+
+hidden int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...)
+{
+	va_list ap;
+	volatile int *ptid, *ctid;
+	void *tls;
+	long r[10], e;
+
+	va_start(ap, arg);
+	ptid = va_arg(ap, volatile int *);
+	tls = va_arg(ap, void *);
+	ctid = va_arg(ap, volatile int *);
+	va_end(ap);
+
+	if (flags & CLONE_THREAD) {
+		uintptr_t top = (uintptr_t)stack & -(uintptr_t)16;
+		struct clone_start *s = (void *)((top - sizeof *s) & -(uintptr_t)16);
+
+		if (!(flags & CLONE_VM)) return -EINVAL;
+		s->func = func;
+		s->arg = arg;
+		s->ptid = (flags & CLONE_PARENT_SETTID) ? ptid : 0;
+		s->ctid = (flags & CLONE_CHILD_CLEARTID) ? ctid : 0;
+		__riscos_regs(r);
+		r[0] = 0;                               /* OS_Thread 0: Create */
+		r[1] = (long)child;
+		r[2] = (long)s;
+		r[3] = (long)s;                         /* the stack starts below the block */
+		r[4] = (flags & CLONE_SETTLS) ? (long)tls : 0;
+		r[5] = 1;                               /* detached */
+		r[6] = -1;                              /* the caller's priority */
+		r[7] = -1;                              /* any CPU */
+		if ((e = __riscos_call(OS_Thread, r)) < 0) return e;
+		if (flags & CLONE_PARENT_SETTID) *ptid = (int)r[0];
+		return (int)r[0];
+	}
+
+	__riscos_regs(r);
+	r[0] = 11;                                      /* OS_Process 11: Fork */
+	if ((e = __riscos_call(OS_Process, r)) < 0) return e;
+	if (r[0] == 0)
+		__syscall(SYS_exit_group, func(arg));
+	return (int)r[0];
+}

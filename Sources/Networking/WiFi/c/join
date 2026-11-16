@@ -1,0 +1,496 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Joining a network (h.wifi), with the chip's own supplicant doing the
+ * WPA2 four-way handshake, as Linux's brcmfmac does when the firmware has
+ * one (feature.c:349 BRCMF_FEAT_FWSUP, found by reading "sup_wpa"):
+ *
+ *   cfg80211.c brcmf_cfg80211_connect, in its order for WPA2-PSK:
+ *     "wpaie" (none: the firmware builds its own), brcmf_set_wpa_version
+ *     ("wpa_auth" WPA2_AUTH_PSK | WPA2_AUTH_UNSPECIFIED), brcmf_set_auth_type
+ *     ("auth" 0, open system), brcmf_set_wsec_mode ("wsec" AES_ENABLED),
+ *     brcmf_set_key_mgmt ("wpa_auth" WPA2_AUTH_PSK), "sup_wpa" 1, the PMK
+ *     (brcmf_set_pmk -> brcmf_set_wsec: BRCMF_C_SET_WSEC_PMK with struct
+ *     brcmf_wsec_pmk_le, the 32-byte key, flags 0), then "join" with struct
+ *     brcmf_ext_join_params_le (SSID, default scan, broadcast BSSID)
+ *   brcmf_notify_connect_status / brcmf_is_linkup: joined when the LINK
+ *     event says link up and, with the firmware supplicant, PSK_SUP has
+ *     said BRCMF_E_STATUS_FWSUP_COMPLETED
+ *   An open network: "wpa_auth" WPA_AUTH_DISABLED, "wsec" 0, "sup_wpa" 0.
+ *
+ * The PMK is what wpa_supplicant gives the kernel (NL80211_ATTR_PMK):
+ * PBKDF2-HMAC-SHA1 of the passphrase, salted with the SSID, 4096 rounds,
+ * 32 bytes (IEEE 802.11-2020 J.4.1; wpa_supplicant src/crypto/sha1-pbkdf2.c);
+ * SHA-1 as FIPS 180-4 defines it; HMAC as RFC 2104.  Self-tested against
+ * IEEE 802.11 J.4.2's first two vectors before use, and checked on the
+ * host against OpenSSL's PBKDF2 (13/11/2026: 60 random passphrase and
+ * SSID pairs, no difference).
+ *
+ * What was joined is kept as brcmfmac keeps vif->profile (the SSID and,
+ * through BRCMF_C_SET_WSEC_PMK, the PMK), so that the module can join it
+ * again when the link goes (c.module's join_step, which does what
+ * wpa_supplicant does after a disconnection: connect again).  *WiFiLeave
+ * and WiFi_Leave forget it, as brcmf_cfg80211_disconnect clears the
+ * connection, so nothing joins again behind the user's back.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "stdio.h"
+
+#include "wifi.h"
+
+#define BRCMF_C_DISASSOC        52u
+#define BRCMF_C_SET_WSEC_PMK    268u
+#define BRCMF_MFP_NONE          0u
+#define BRCMF_MFP_CAPABLE       1u
+#define BRCMF_MFP_REQUIRED      2u
+#define WPA_AUTH_DISABLED       0x0000u
+#define WPA2_AUTH_UNSPECIFIED   0x0040u
+#define WPA2_AUTH_PSK           0x0080u
+#define AES_ENABLED             0x0004u
+#define BRCMF_E_SET_SSID        0u
+#define BRCMF_E_DEAUTH          5u
+#define BRCMF_E_DEAUTH_IND      6u
+#define BRCMF_E_DISASSOC_IND    12u
+#define BRCMF_E_LINK            16u
+#define BRCMF_E_PSK_SUP         46u
+#define BRCMF_EVENT_MSG_LINK    0x01u
+#define BRCMF_E_STATUS_SUCCESS  0u
+#define BRCMF_E_STATUS_FWSUP_COMPLETED 6u
+#define PMK_LE_SIZE             (2 + 2 + 128)   /* struct brcmf_wsec_pmk_le */
+#define EXT_JOIN_SIZE           68u             /* offsetof assoc_le + offsetof chanspec_list */
+
+static int      state;                          /* 0 idle, 1 joining, 2 joined, 3 failed */
+static bool     use_fwsup, link_up, sup_done;
+static char     ssid[33];
+static char     reason[80];
+static long     started;                        /* when the join was asked for (cs) */
+
+/* brcmfmac's vif->profile: what was last joined, to join again. */
+static struct {
+  bool    keep;                                 /* something to go back to */
+  bool    open;
+  char    ssid[33];
+  uint8_t pmk[32];
+} profile;
+
+int join_state(void) { return state; }
+const char *join_ssid(void) { return ssid; }
+const char *join_reason(void) { return reason; }
+long join_started_cs(void) { return started; }
+bool join_keep(void) { return profile.keep; }
+
+/* --- SHA-1 (FIPS 180-4 6.1) ---------------------------------------------------- */
+
+typedef struct { uint32_t h[5]; uint64_t len; uint8_t buf[64]; unsigned n; } sha1_t;
+
+static uint32_t rol(uint32_t x, unsigned n) { return (x << n) | (x >> (32 - n)); }
+
+static void sha1_block(sha1_t *s, const uint8_t *p)
+{
+  uint32_t w[80], a, b, c, d, e;
+  for (unsigned t = 0; t < 16; t++)
+    w[t] = (uint32_t)p[4 * t] << 24 | (uint32_t)p[4 * t + 1] << 16 |
+           (uint32_t)p[4 * t + 2] << 8 | p[4 * t + 3];
+  for (unsigned t = 16; t < 80; t++)
+    w[t] = rol(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1);
+  a = s->h[0]; b = s->h[1]; c = s->h[2]; d = s->h[3]; e = s->h[4];
+  for (unsigned t = 0; t < 80; t++) {
+    uint32_t f, k, tmp;
+    if (t < 20)      { f = (b & c) | (~b & d);          k = 0x5A827999u; }
+    else if (t < 40) { f = b ^ c ^ d;                   k = 0x6ED9EBA1u; }
+    else if (t < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+    else             { f = b ^ c ^ d;                   k = 0xCA62C1D6u; }
+    tmp = rol(a, 5) + f + e + k + w[t];
+    e = d; d = c; c = rol(b, 30); b = a; a = tmp;
+  }
+  s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d; s->h[4] += e;
+}
+
+static void sha1_init(sha1_t *s)
+{
+  s->h[0] = 0x67452301u; s->h[1] = 0xEFCDAB89u; s->h[2] = 0x98BADCFEu;
+  s->h[3] = 0x10325476u; s->h[4] = 0xC3D2E1F0u;
+  s->len = 0;
+  s->n = 0;
+}
+
+static void sha1_add(sha1_t *s, const uint8_t *p, size_t n)
+{
+  s->len += n;
+  while (n > 0) {
+    unsigned take = 64 - s->n;
+    if (take > n)
+      take = (unsigned)n;
+    memcpy(s->buf + s->n, p, take);
+    s->n += take;
+    p += take;
+    n -= take;
+    if (s->n == 64) {
+      sha1_block(s, s->buf);
+      s->n = 0;
+    }
+  }
+}
+
+static void sha1_end(sha1_t *s, uint8_t out[20])
+{
+  uint64_t bits = s->len * 8;
+  uint8_t  pad = 0x80, zero = 0, l[8];
+  sha1_add(s, &pad, 1);
+  while (s->n != 56)
+    sha1_add(s, &zero, 1);
+  for (unsigned i = 0; i < 8; i++)
+    l[i] = (uint8_t)(bits >> (56 - 8 * i));
+  sha1_add(s, l, 8);
+  for (unsigned i = 0; i < 5; i++) {
+    out[4 * i] = (uint8_t)(s->h[i] >> 24);
+    out[4 * i + 1] = (uint8_t)(s->h[i] >> 16);
+    out[4 * i + 2] = (uint8_t)(s->h[i] >> 8);
+    out[4 * i + 3] = (uint8_t)s->h[i];
+  }
+}
+
+/* HMAC-SHA1 (RFC 2104), keys up to 64 bytes (a passphrase is at most 63). */
+static void hmac_sha1(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen,
+                      uint8_t out[20])
+{
+  uint8_t k[64], inner[20];
+  sha1_t  s;
+  memset(k, 0, sizeof k);
+  memcpy(k, key, klen);
+  for (unsigned i = 0; i < 64; i++)
+    k[i] ^= 0x36;
+  sha1_init(&s);
+  sha1_add(&s, k, 64);
+  sha1_add(&s, msg, mlen);
+  sha1_end(&s, inner);
+  for (unsigned i = 0; i < 64; i++)
+    k[i] ^= 0x36 ^ 0x5C;
+  sha1_init(&s);
+  sha1_add(&s, k, 64);
+  sha1_add(&s, inner, 20);
+  sha1_end(&s, out);
+}
+
+/* PBKDF2-HMAC-SHA1, 4096 rounds, 32 bytes (sha1-pbkdf2.c pbkdf2_sha1). */
+static void wpa_pmk(const char *pass, const uint8_t *salt, size_t slen, uint8_t pmk[32])
+{
+  size_t plen = strlen(pass);
+  for (uint32_t block = 1; block <= 2; block++) {
+    uint8_t m[36], u[20], t[20];
+    memcpy(m, salt, slen);
+    m[slen] = (uint8_t)(block >> 24);
+    m[slen + 1] = (uint8_t)(block >> 16);
+    m[slen + 2] = (uint8_t)(block >> 8);
+    m[slen + 3] = (uint8_t)block;
+    hmac_sha1((const uint8_t *)pass, plen, m, slen + 4, u);
+    memcpy(t, u, 20);
+    for (unsigned i = 1; i < 4096; i++) {
+      hmac_sha1((const uint8_t *)pass, plen, u, 20, u);
+      for (unsigned j = 0; j < 20; j++)
+        t[j] ^= u[j];
+    }
+    memcpy(pmk + 20 * (block - 1), t, block == 1 ? 20 : 12);
+  }
+}
+
+/* IEEE 802.11-2020 J.4.2, test vectors 1 ("password", SSID "IEEE") and 2
+ * ("ThisIsAPassword", SSID "ThisIsASSID"); both also given by OpenSSL's
+ * PBKDF2 (python3 hashlib.pbkdf2_hmac, 13/11/2026). */
+bool join_selftest(void)
+{
+  static const uint8_t want1[32] = {
+    0xf4, 0x2c, 0x6f, 0xc5, 0x2d, 0xf0, 0xeb, 0xef, 0x9e, 0xbb, 0x4b, 0x90, 0xb3, 0x8a, 0x5f, 0x90,
+    0x2e, 0x83, 0xfe, 0x1b, 0x13, 0x5a, 0x70, 0xe2, 0x3a, 0xed, 0x76, 0x2e, 0x97, 0x10, 0xa1, 0x2e };
+  static const uint8_t want2[32] = {
+    0x0d, 0xc0, 0xd6, 0xeb, 0x90, 0x55, 0x5e, 0xd6, 0x41, 0x97, 0x56, 0xb9, 0xa1, 0x5e, 0xc3, 0xe3,
+    0x20, 0x9b, 0x63, 0xdf, 0x70, 0x7d, 0xd5, 0x08, 0xd1, 0x45, 0x81, 0xf8, 0x98, 0x27, 0x21, 0xaf };
+  uint8_t pmk[32];
+  wpa_pmk("password", (const uint8_t *)"IEEE", 4, pmk);
+  if (memcmp(pmk, want1, 32) != 0)
+    return false;
+  wpa_pmk("ThisIsAPassword", (const uint8_t *)"ThisIsASSID", 11, pmk);
+  return memcmp(pmk, want2, 32) == 0;
+}
+
+/* --- the join ---------------------------------------------------------------------- */
+
+static _kernel_oserror err_ssid = { 0x81CD0, "WiFi: a network name is 1 to 32 characters" };
+static _kernel_oserror err_pass = { 0x81CD1, "WiFi: a WPA2 passphrase is 8 to 63 characters" };
+static _kernel_oserror err_fw   = { 0x81CD2, "WiFi: the wireless firmware refused to join" };
+static _kernel_oserror err_nosup= { 0x81CD3, "WiFi: this firmware has no supplicant of its own (sup_wpa)" };
+
+static _kernel_oserror *set_int(const char *name, uint32_t v)
+{
+  int32_t          st = 0;
+  _kernel_oserror *e = bcdc_iovar_int_set(name, v, &st);
+  if (e == NULL && st != 0) {
+    wifi_say("WiFi: \"%s\" %u refused, firmware status %d", name, (unsigned)v, (int)st);
+    return &err_fw;
+  }
+  return e;
+}
+
+/* The PMK for a network: what is kept for a remembered network, so that
+ * the passphrase itself need never be stored (wpa_supplicant's psk=). */
+_kernel_oserror *join_make_pmk(const char *want, const char *passphrase, uint8_t pmk[32])
+{
+  size_t n = strlen(want), pl = strlen(passphrase);
+  if (n == 0 || n > 32)
+    return &err_ssid;
+  if (pl < 8 || pl > 63)
+    return &err_pass;
+  wpa_pmk(passphrase, (const uint8_t *)want, n, pmk);
+  return NULL;
+}
+
+static const uint8_t *given_pmk;
+
+/* As join_start, with the PMK already worked out. */
+_kernel_oserror *join_start_pmk(const char *want, const uint8_t pmk[32])
+{
+  _kernel_oserror *e;
+  given_pmk = pmk;
+  e = join_start(want, "(PMK given)");
+  given_pmk = NULL;
+  return e;
+}
+
+_kernel_oserror *join_start(const char *want, const char *passphrase)
+{
+  size_t           n = strlen(want);
+  uint8_t          jp[EXT_JOIN_SIZE];
+  int32_t          st = 0;
+  uint32_t         sup = 0;
+  _kernel_oserror *e;
+
+  if (n == 0 || n > 32)
+    return &err_ssid;
+  if (passphrase != NULL && *passphrase != 0 && given_pmk == NULL) {
+    size_t pl = strlen(passphrase);
+    if (pl < 8 || pl > 63)
+      return &err_pass;
+  }
+  memcpy(ssid, want, n + 1);
+  reason[0] = 0;
+  link_up = sup_done = false;
+  use_fwsup = passphrase != NULL && *passphrase != 0;
+  started = wifi_now_cs();
+  memset(&profile, 0, sizeof profile);
+
+  (void)bcdc_iovar_set("wpaie", NULL, 0, &st);
+  if (use_fwsup) {
+    uint32_t mfp = BRCMF_MFP_NONE;
+    if (bcdc_iovar_int_get("sup_wpa", &sup, &st) != NULL || st != 0)
+      return &err_nosup;
+    if ((e = set_int("wpa_auth", WPA2_AUTH_PSK | WPA2_AUTH_UNSPECIFIED)) != NULL ||
+        (e = set_int("auth", 0)) != NULL || (e = set_int("wsec", AES_ENABLED)) != NULL)
+      return e;
+    /* brcmf_set_key_mgmt: "mfp" from the RSN capabilities of the network
+     * (REQUIRED for MFPR, CAPABLE for MFPC), taken here from the last
+     * scan's entry for the name, since the firmware builds the RSN
+     * element itself; a firmware without the iovar refuses it, which
+     * brcmfmac ignores too. */
+    for (unsigned i = 0; i < scan_count(); i++) {
+      const wifi_bss_t *b = scan_entry(i);
+      if (b->ssid_len == n && memcmp(b->ssid, want, n) == 0) {
+        mfp = b->mfpr ? BRCMF_MFP_REQUIRED : b->mfpc ? BRCMF_MFP_CAPABLE : BRCMF_MFP_NONE;
+        break;
+      }
+    }
+    (void)bcdc_iovar_int_set("mfp", mfp, &st);
+    if ((e = set_int("wpa_auth", WPA2_AUTH_PSK)) != NULL || (e = set_int("sup_wpa", 1)) != NULL)
+      return e;
+    {
+      uint8_t pmk_le[PMK_LE_SIZE];
+      memset(pmk_le, 0, sizeof pmk_le);
+      pmk_le[0] = 32;                           /* key_len, flags 0 */
+      if (given_pmk != NULL)
+        memcpy(pmk_le + 4, given_pmk, 32);
+      else
+        wpa_pmk(passphrase, (const uint8_t *)want, n, pmk_le + 4);
+      memcpy(profile.pmk, pmk_le + 4, 32);
+      e = bcdc_cmd(BRCMF_C_SET_WSEC_PMK, true, pmk_le, sizeof pmk_le, 0, &st);
+      memset(pmk_le, 0, sizeof pmk_le);
+      if (e != NULL)
+        return e;
+      if (st != 0)
+        return &err_fw;
+    }
+  } else {
+    if ((e = set_int("wpa_auth", WPA_AUTH_DISABLED)) != NULL || (e = set_int("auth", 0)) != NULL ||
+        (e = set_int("wsec", 0)) != NULL)
+      return e;
+    (void)set_int("sup_wpa", 0);
+    profile.open = true;
+  }
+  memcpy(profile.ssid, ssid, sizeof profile.ssid);
+
+  memset(jp, 0, sizeof jp);
+  jp[0] = (uint8_t)n;                           /* ssid_le.SSID_len */
+  memcpy(jp + 4, want, n);
+  jp[36] = 0xFF;                                /* scan_le.scan_type -1 */
+  memset(jp + 40, 0xFF, 16);                    /* nprobes, active, passive, home: -1 */
+  memset(jp + 56, 0xFF, 6);                     /* assoc_le.bssid: broadcast */
+  state = 1;
+  e = bcdc_iovar_set("join", jp, sizeof jp, &st);
+  if (e == NULL && st != 0)
+    e = &err_fw;
+  if (e != NULL)
+    state = 3;
+  else
+    profile.keep = true;
+  return e;
+}
+
+/* The same network again, from the profile (what wpa_supplicant does
+ * after a disconnection: the configured network is connected again). */
+_kernel_oserror *join_again(void)
+{
+  char    name[33];
+  uint8_t pmk[32];
+  bool    open = profile.open;
+  _kernel_oserror *e;
+
+  if (!profile.keep)
+    return NULL;
+  memcpy(name, profile.ssid, sizeof name);    /* join_start starts the profile afresh */
+  memcpy(pmk, profile.pmk, sizeof pmk);
+  e = open ? join_start(name, NULL) : join_start_pmk(name, pmk);
+  memset(pmk, 0, sizeof pmk);
+  return e;
+}
+
+/* brcmf_link_down's "WLC_DISASSOC to stop excess roaming", and the
+ * profile cleared as brcmf_cfg80211_disconnect clears the connection:
+ * the user's leave, nothing joins again. */
+_kernel_oserror *join_leave(void)
+{
+  int32_t st = 0;
+  state = 0;
+  link_up = sup_done = false;
+  memset(&profile, 0, sizeof profile);
+  return bcdc_cmd(BRCMF_C_DISASSOC, true, NULL, 0, 0, &st);
+}
+
+/* *WiFiTest -drop: the link dropped from this side, the profile kept, so
+ * that the firmware's events (LINK down, DEAUTH) and the module's joining
+ * again can be watched without reaching for the router's switch: the same
+ * BRCMF_C_DISASSOC the AP's own deauth is answered with in brcmf_link_down. */
+_kernel_oserror *join_drop(void)
+{
+  int32_t st = 0;
+  if (state != 2)
+    return NULL;
+  return bcdc_cmd(BRCMF_C_DISASSOC, true, NULL, 0, 0, &st);
+}
+
+/* A join that has not finished in time (wpa_supplicant's authentication
+ * timeout, wpa_supplicant.c wpa_supplicant_req_auth_timeout: 10 s; it
+ * then disconnects, brcmf_cfg80211_disconnect, BRCMF_C_DISASSOC) is
+ * given up as failed; the profile stays for the next try. */
+void join_abandon(const char *why)
+{
+  int32_t st = 0;
+  state = 3;
+  link_up = sup_done = false;
+  snprintf(reason, sizeof reason, "%s", why);
+  (void)bcdc_cmd(BRCMF_C_DISASSOC, true, NULL, 0, 0, &st);
+}
+
+void join_event(const wifi_event_t *ev, const uint8_t *data)
+{
+  (void)data;
+  switch (ev->type) {
+  case BRCMF_E_LINK:
+    link_up = (ev->flags & BRCMF_EVENT_MSG_LINK) != 0;
+    if (!link_up && state == 2) {
+      state = 0;
+      strcpy(reason, "link lost");
+    }
+    break;
+  case BRCMF_E_PSK_SUP:
+    if (ev->status == BRCMF_E_STATUS_FWSUP_COMPLETED)
+      sup_done = true;
+    else if (state == 1 && ev->status != 0) {
+      /* brcmfmac reports the supplicant's other states only for debugging;
+       * a timeout (7) means the handshake failed, most often a wrong
+       * passphrase. */
+      if (ev->status == 7) {
+        state = 3;
+        strcpy(reason, "the handshake timed out (wrong passphrase?)");
+      }
+    }
+    break;
+  case BRCMF_E_SET_SSID:
+    if (state == 1 && ev->status != BRCMF_E_STATUS_SUCCESS) {
+      state = 3;
+      strcpy(reason, "the network did not accept the join");
+    }
+    break;
+  case BRCMF_E_DEAUTH:
+  case BRCMF_E_DEAUTH_IND:
+  case BRCMF_E_DISASSOC_IND:
+    if (state == 1 || state == 2) {
+      state = state == 1 ? 3 : 0;
+      strcpy(reason, "the network sent us away");
+    }
+    break;
+  }
+  if (state == 1 && link_up && (!use_fwsup || sup_done))
+    state = 2;
+}
+
+/* *WiFiTest: what join_start gives the firmware for WPA2-PSK, without the
+ * join itself (so no network is touched): each iovar set and read back,
+ * the PMK accepted, then everything put back to open and the firmware
+ * supplicant off. */
+bool join_dry_run(void)
+{
+  static const struct { const char *name; uint32_t v; } steps[] = {
+    { "wpa_auth", WPA2_AUTH_PSK | WPA2_AUTH_UNSPECIFIED }, { "auth", 0 }, { "wsec", AES_ENABLED },
+    { "wpa_auth", WPA2_AUTH_PSK }, { "sup_wpa", 1 } };
+  bool     ok = true;
+  int32_t  st = 0;
+  uint32_t v = 0;
+  uint8_t  pmk_le[PMK_LE_SIZE];
+
+  for (unsigned i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+    if (set_int(steps[i].name, steps[i].v) != NULL ||
+        bcdc_iovar_int_get(steps[i].name, &v, &st) != NULL || st != 0 || v != steps[i].v) {
+      wifi_say("WiFi: dry run: \"%s\" %u read back as %u (status %d)", steps[i].name,
+               (unsigned)steps[i].v, (unsigned)v, (int)st);
+      ok = false;
+    }
+  }
+  memset(pmk_le, 0, sizeof pmk_le);
+  pmk_le[0] = 32;
+  wpa_pmk("password", (const uint8_t *)"IEEE", 4, pmk_le + 4);
+  if (bcdc_cmd(BRCMF_C_SET_WSEC_PMK, true, pmk_le, sizeof pmk_le, 0, &st) != NULL || st != 0) {
+    wifi_say("WiFi: dry run: BRCMF_C_SET_WSEC_PMK refused (status %d)", (int)st);
+    ok = false;
+  }
+  (void)set_int("sup_wpa", 0);
+  (void)set_int("wpa_auth", WPA_AUTH_DISABLED);
+  (void)set_int("wsec", 0);
+  return ok;
+}

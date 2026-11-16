@@ -1,0 +1,1296 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Sockets: sys.c.socket, sys.c.socket1 (the sockbuf and so* routines)
+ * and riscos.c.socket_swi of the original.  A socket is a slot in
+ * socktab, numbered from 0 as the original numbers them; the SWIs take
+ * and give the registers the original's sock_ent routines do.
+ *
+ * Addresses come in either 4.3BSD's shape (a 16-bit family first) or
+ * 4.4BSD's (a length byte, then the family), as the original's
+ * sockargs accepts; Accept, Recvfrom, Getpeername and Getsockname give
+ * the old shape and their _1 forms the new, as the original does.
+ *
+ * A call that has to wait (a blocking Accept, Connect, Recv, or a Send
+ * with the ring full) lets go of the stack's lock and sleeps (sowait,
+ * the original's sbwait and tsleep) until the stack has changed
+ * something, a signal, kill or cancellation ends the wait with EINTR,
+ * or Escape does.
+ *
+ * A program waiting on sockets and the kernel's descriptors together
+ * (poll, select, epoll) waits in the kernel's event queue, which holds
+ * the sockets as descriptors 64 + handle: this module is their source
+ * (OS_Descriptor 20, socket_ready) and tells the queues as anything
+ * changes (OS_Descriptor 21, through inet_socket_changed and
+ * inet_unlock), so nothing is polled.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "inet.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "InetHdr.h"
+
+socket_t *socktab[SOCKTABSIZE];
+
+/* --- rings (the sockbufs) ----------------------------------------------- */
+
+unsigned ring_space(const ring_t *r)
+{
+  return r->size - r->count;
+}
+
+unsigned ring_put(ring_t *r, const uint8_t *data, unsigned len)
+{
+  unsigned n = 0;
+
+  if (r->buf == NULL)
+    return 0;
+  if (len > ring_space(r))
+    len = ring_space(r);
+  while (n < len) {
+    unsigned at = (r->head + r->count) % r->size;
+    unsigned chunk = r->size - at;
+    if (chunk > len - n)
+      chunk = len - n;
+    memcpy(r->buf + at, data + n, chunk);
+    r->count += chunk;
+    n += chunk;
+  }
+  return n;
+}
+
+unsigned ring_peek_at(const ring_t *r, unsigned offset, uint8_t *to, unsigned len)
+{
+  unsigned n = 0;
+
+  if (r->buf == NULL || offset >= r->count)
+    return 0;
+  if (len > r->count - offset)
+    len = r->count - offset;
+  while (n < len) {
+    unsigned at = (r->head + offset + n) % r->size;
+    unsigned chunk = r->size - at;
+    if (chunk > len - n)
+      chunk = len - n;
+    memcpy(to + n, r->buf + at, chunk);
+    n += chunk;
+  }
+  return n;
+}
+
+void ring_drop(ring_t *r, unsigned len)
+{
+  if (len > r->count)
+    len = r->count;
+  r->head = (r->head + len) % (r->size != 0 ? r->size : 1);
+  r->count -= len;
+}
+
+unsigned ring_get(ring_t *r, uint8_t *to, unsigned len, bool peek)
+{
+  unsigned n = ring_peek_at(r, 0, to, len);
+  if (!peek)
+    ring_drop(r, n);
+  return n;
+}
+
+/* --- sockets ------------------------------------------------------------ */
+
+static socket_t *soalloc(unsigned type, unsigned proto)
+{
+  socket_t *so;
+  int       id = -1;
+
+  for (int i = 0; i < SOCKTABSIZE && id < 0; i++)
+    if (socktab[i] == NULL)
+      id = i;
+  if (id < 0)
+    return NULL;
+  so = calloc(1, sizeof *so);
+  if (so == NULL)
+    return NULL;
+  so->id = id;
+  so->type = type;
+  so->proto = proto;
+  if (type == SOCK_STREAM) {
+    so->rcv.buf = malloc(SB_BYTES);
+    so->snd.buf = malloc(SB_BYTES);
+    so->rcv.size = so->snd.size = SB_BYTES;
+    if (so->rcv.buf == NULL || so->snd.buf == NULL) {
+      free(so->rcv.buf);
+      free(so->snd.buf);
+      free(so);
+      return NULL;
+    }
+  }
+  so->used = true;
+  socktab[id] = so;
+  return so;
+}
+
+void sofree(socket_t *so)
+{
+  if (so == NULL)
+    return;
+  if (so->head != NULL && !so->accepted && so->head->qlen > 0)
+    so->head->qlen--;
+  /* A listener's waiting connections go with it. */
+  for (unsigned i = 0; i < SOCKTABSIZE; i++)
+    if (socktab[i] != NULL && socktab[i]->head == so) {
+      socket_t *child = socktab[i];
+      child->head = NULL;
+      if (child->tcb != NULL) {
+        tcp_close(child);
+      }
+    }
+  if (so->id >= 0 && so->id < SOCKTABSIZE && socktab[so->id] == so)
+    socktab[so->id] = NULL;
+  inet_socket_changed();                  /* its number is nobody's now (EPOLLNVAL) */
+  pkt_free_list(so->dq);
+  if (so->tcb != NULL)
+    tcp_detach(so);
+  free(so->rcv.buf);
+  free(so->snd.buf);
+  free(so);
+}
+
+socket_t *sonewconn(socket_t *head)
+{
+  socket_t *so;
+
+  if (head->qlen >= (head->backlog > 0 ? head->backlog : 1) * 3 / 2 + 1)
+    return NULL;
+  so = soalloc(SOCK_STREAM, IPPROTO_TCP);
+  if (so == NULL)
+    return NULL;
+  if (tcp_attach(so) != 0) {
+    sofree(so);
+    return NULL;
+  }
+  so->head = head;
+  so->options = head->options & ~(unsigned)SO_ACCEPTCONN;
+  so->nbio = head->nbio;
+  head->qlen++;
+  return so;
+}
+
+void sowakeup(socket_t *so)
+{
+  /* Waiters look again on their own (inet_socket_changed: the stack's
+   * sleepers, and the kernel's event queues once the lock is let go); a
+   * socket with SS_ASYNC set is signalled, which on RISC OS is
+   * Event_Internet 1, SocketAsync, with the socket and its local port
+   * (sys.c.socket1:353-365, lib.c.unixenv:150-193). */
+  inet_socket_changed();
+  if (so->async && so->id >= 0)
+    inet_async_event(so->id, so->lport);
+}
+
+void soisconnected(socket_t *so)
+{
+  sowakeup(so);
+}
+
+void soisdisconnected(socket_t *so, int error)
+{
+  so->error = error;
+  so->cantrecv = so->cantsend = true;
+  inet_socket_changed();
+}
+
+bool sbappend_dgram(socket_t *so, pkt_t *p, uint32_t from, uint16_t from_port)
+{
+  if (so->cantrecv || so->dq_count >= 32)
+    return false;
+  p->from = from;
+  p->from_port = from_port;
+  p->next = NULL;
+  if (so->dq_tail != NULL)
+    so->dq_tail->next = p;
+  else
+    so->dq = p;
+  so->dq_tail = p;
+  so->dq_count++;
+  sowakeup(so);                /* sbappendaddr's caller, udp_input, sorwakeup()s */
+  return true;
+}
+
+static pkt_t *dq_take(socket_t *so, bool peek)
+{
+  pkt_t *p = so->dq;
+
+  if (p == NULL || peek)
+    return p;
+  so->dq = p->next;
+  if (so->dq == NULL)
+    so->dq_tail = NULL;
+  so->dq_count--;
+  p->next = NULL;
+  return p;
+}
+
+static socket_t *getsock(long s)
+{
+  socket_t *so;
+
+  if (s < 0 || s >= SOCKTABSIZE)
+    return NULL;
+  so = socktab[s];
+  if (so == NULL || so->closed || (so->head != NULL && !so->accepted))
+    return NULL;
+  return so;
+}
+
+/* --- addresses ------------------------------------------------------------ */
+
+static int get_sockaddr(const void *name, long namelen, uint32_t *addr, uint16_t *port)
+{
+  const uint8_t *b = name;
+
+  if (name == NULL || namelen < 8)
+    return EINVAL;
+  /* 4.3BSD: a 16-bit family, little-endian; 4.4BSD: length, family. */
+  if (!(b[1] == AF_INET || (b[0] == AF_INET && b[1] == 0)))
+    return EAFNOSUPPORT;
+  *port = get16(b + 2);
+  *addr = get32(b + 4);
+  return 0;
+}
+
+static void put_sockaddr(void *name, int *namelen, uint32_t addr, uint16_t port, bool new_shape)
+{
+  uint8_t b[16];
+  int     n;
+
+  if (name == NULL || namelen == NULL)
+    return;
+  memset(b, 0, sizeof b);
+  if (new_shape) {
+    b[0] = 16;
+    b[1] = AF_INET;
+  } else
+    b[0] = AF_INET;
+  put16(b + 2, port);
+  put32(b + 4, addr);
+  n = *namelen < 16 ? *namelen : 16;
+  if (n > 0)
+    memcpy(name, b, (size_t)n);
+  *namelen = 16;
+}
+
+/* --- waiting ------------------------------------------------------------------ */
+
+static bool escape(void)
+{
+  unsigned long flags = 0;
+  (void)_swix(OS_ReadEscapeState, _OUT(_FLAGS), &flags);
+  if ((flags & _C) != 0) {
+    (void)_swix(OS_Byte, _IN(0), 126L);
+    return true;
+  }
+  return false;
+}
+
+/* sbwait: cond answers -1 for "not yet", otherwise the result.  A task's
+ * thread sleeps (inet_sleep, tsleep) until something has happened in the
+ * stack, a centisecond at most so that Escape and the time are looked at
+ * as often as the original's loop looked at them; a thread with no task
+ * (a module's worker) cannot sleep there, and lets go of the lock a
+ * moment instead, as before (06/11/2026: every waiter spun, a CPU each).
+ * A wait ends with EINTR for Escape, and for the calling task being
+ * killed, stopped or signalled (inet_sleep), as tsleep's PCATCH ended it
+ * for a signal on the original. */
+static int sowait(socket_t *so, int (*cond)(socket_t *), long timeo)
+{
+  unsigned long start = inet_now();
+  bool          can_sleep = true;
+
+  for (;;) {
+    int c = cond(so);
+    if (c >= 0)
+      return c;
+    if (so->nbio)
+      return EWOULDBLOCK;
+    if (timeo > 0 && (long)(inet_now() - start) >= timeo)
+      return EWOULDBLOCK;
+    if (escape())
+      return EINTR;
+    if (can_sleep) {
+      int slept = inet_sleep(1);
+      if (slept == INET_INTERRUPTED)
+        return EINTR;
+      can_sleep = slept == INET_SLEPT;
+    }
+    if (!can_sleep) {
+      inet_unlock();
+      for (volatile int i = 0; i < 4000; i++)
+        ;
+      inet_lock();
+    }
+    inet_poll_locked();
+  }
+}
+
+static int can_read(socket_t *so)
+{
+  if (so->type == SOCK_STREAM)
+    return so->rcv.count != 0 || so->cantrecv || so->error != 0 ? 0 : -1;
+  return so->dq != NULL || so->error != 0 ? 0 : -1;
+}
+
+static int can_write(socket_t *so)
+{
+  if (so->error != 0 || so->cantsend)
+    return 0;
+  if (so->type != SOCK_STREAM)
+    return 0;
+  return ring_space(&so->snd) != 0 ? 0 : -1;
+}
+
+static int connected(socket_t *so)
+{
+  if (so->error != 0)
+    return so->error;
+  if (so->tcb == NULL)
+    return ECONNREFUSED;
+  if (strcmp(tcp_state_name(so), "SYN_SENT") == 0)
+    return -1;
+  return 0;
+}
+
+static socket_t *accept_target;
+static int accept_ready(socket_t *head)
+{
+  for (unsigned i = 0; i < SOCKTABSIZE; i++) {
+    socket_t *so = socktab[i];
+    if (so != NULL && so->head == head && !so->accepted && so->tcb != NULL) {
+      const char *st = tcp_state_name(so);
+      if (strcmp(st, "SYN_RCVD") != 0 && strcmp(st, "CLOSED") != 0) {
+        accept_target = so;
+        return 0;
+      }
+    }
+  }
+  return head->error != 0 ? head->error : -1;
+}
+
+/* --- the calls ------------------------------------------------------------- */
+
+static int so_socket(_kernel_swi_regs *r, long *ret)
+{
+  long domain = r->r[0], type = r->r[1], proto = r->r[2];
+  socket_t *so;
+
+  if (domain != AF_INET)
+    return EAFNOSUPPORT;
+  if (type == SOCK_STREAM) {
+    if (proto != 0 && proto != IPPROTO_TCP)
+      return EPROTONOSUPPORT;
+    proto = IPPROTO_TCP;
+  } else if (type == SOCK_DGRAM) {
+    if (proto != 0 && proto != IPPROTO_UDP)
+      return EPROTONOSUPPORT;
+    proto = IPPROTO_UDP;
+  } else if (type != SOCK_RAW)
+    return ESOCKTNOSUPPORT;
+  so = soalloc((unsigned)type, (unsigned)proto);
+  if (so == NULL)
+    return ENOBUFS;
+  if (type == SOCK_STREAM && tcp_attach(so) != 0) {
+    sofree(so);
+    return ENOBUFS;
+  }
+  *ret = so->id;
+  return 0;
+}
+
+static int so_bind(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+  uint32_t  addr;
+  uint16_t  port;
+  int       e;
+
+  (void)ret;
+  if (so == NULL)
+    return EBADF;
+  if ((e = get_sockaddr((const void *)r->r[1], r->r[2], &addr, &port)) != 0)
+    return e;
+  if (so->lport != 0)
+    return EINVAL;
+  if (addr != 0 && addr != 0xFFFFFFFFu && if_for_address(addr) == NULL && (addr >> 24) != 127)
+    return EADDRNOTAVAIL;
+  if (port != 0 && so->type != SOCK_RAW && (so->options & (SO_REUSEADDR | SO_REUSEPORT)) == 0 &&
+      in_pcblookup_port(so->proto, addr, port))
+    return EADDRINUSE;
+  if (port == 0 && so->type != SOCK_RAW && (port = in_pcballoc_port(so->proto)) == 0)
+    return EADDRINUSE;
+  so->laddr = addr == 0xFFFFFFFFu ? 0 : addr;
+  so->lport = port;
+  return 0;
+}
+
+static int so_listen(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+
+  (void)ret;
+  if (so == NULL)
+    return EBADF;
+  if (so->type != SOCK_STREAM)
+    return EOPNOTSUPP;
+  if (so->lport == 0 && (so->lport = in_pcballoc_port(IPPROTO_TCP)) == 0)
+    return EADDRINUSE;
+  so->backlog = r->r[1] < 0 ? 0 : (int)r->r[1];
+  so->options |= SO_ACCEPTCONN;
+  return tcp_listen(so);
+}
+
+static int do_accept(_kernel_swi_regs *r, long *ret, bool new_shape)
+{
+  socket_t *head = getsock(r->r[0]), *so;
+  int       e;
+
+  if (head == NULL)
+    return EBADF;
+  if (!head->listening)
+    return EINVAL;
+  if ((e = sowait(head, accept_ready, 0)) != 0)
+    return e;
+  so = accept_target;
+  so->accepted = true;
+  so->head = NULL;
+  if (head->qlen > 0)
+    head->qlen--;
+  put_sockaddr((void *)r->r[1], (int *)r->r[2], so->faddr, so->fport, new_shape);
+  *ret = so->id;
+  return 0;
+}
+
+static int so_accept(_kernel_swi_regs *r, long *ret) { return do_accept(r, ret, false); }
+static int so_accept_1(_kernel_swi_regs *r, long *ret) { return do_accept(r, ret, true); }
+
+static int so_connect(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+  uint32_t  addr;
+  uint16_t  port;
+  int       e;
+
+  (void)ret;
+  if (so == NULL)
+    return EBADF;
+  if ((e = get_sockaddr((const void *)r->r[1], r->r[2], &addr, &port)) != 0)
+    return e;
+  if (addr == 0)
+    addr = 0x7F000001u;              /* in_pcbconnect: INADDR_ANY means here */
+  if (so->type != SOCK_STREAM) {
+    so->faddr = addr;
+    so->fport = port;
+    if (so->laddr == 0)
+      so->laddr = ip_source_for(addr);
+    if (so->type == SOCK_DGRAM && so->lport == 0)
+      so->lport = in_pcballoc_port(IPPROTO_UDP);
+    return 0;
+  }
+  if (so->tcb != NULL && strcmp(tcp_state_name(so), "CLOSED") != 0) {
+    return strcmp(tcp_state_name(so), "SYN_SENT") == 0 ? EALREADY : EISCONN;
+  }
+  if (port == 0)
+    return EADDRNOTAVAIL;
+  if (so->laddr == 0 && (so->laddr = ip_source_for(addr)) == 0)
+    return ENETUNREACH;
+  if (so->lport == 0 && (so->lport = in_pcballoc_port(IPPROTO_TCP)) == 0)
+    return EADDRINUSE;
+  so->faddr = addr;
+  so->fport = port;
+  so->error = 0;
+  if ((e = tcp_connect(so)) != 0)
+    return e;
+  if (so->nbio)
+    return EINPROGRESS;
+  e = sowait(so, connected, 0);
+  if (e == EWOULDBLOCK || e == EINTR)
+    return e;
+  so->error = 0;
+  return e;
+}
+
+/* soreceive: from is where to put the sender, or NULL. */
+static int soreceive(socket_t *so, uint8_t *buf, long len, long flags, void *from,
+                     int *fromlen, bool new_shape, long *ret)
+{
+  int e;
+
+  if (len < 0)
+    return EINVAL;
+  {
+    bool saved = so->nbio;
+    if ((flags & MSG_DONTWAIT) != 0)
+      so->nbio = true;
+    e = sowait(so, can_read, so->rcvtimeo);
+    so->nbio = saved;
+  }
+  if (e != 0)
+    return e;
+  if (so->type == SOCK_STREAM) {
+    if (so->rcv.count == 0) {
+      if (so->error != 0) {
+        e = so->error;
+        so->error = 0;
+        return e;
+      }
+      *ret = 0;                          /* the end */
+      return 0;
+    }
+    *ret = ring_get(&so->rcv, buf, (unsigned)len, (flags & MSG_PEEK) != 0);
+    put_sockaddr(from, fromlen, so->faddr, so->fport, new_shape);
+    if ((flags & MSG_PEEK) == 0)
+      tcp_rcvd(so);
+    return 0;
+  }
+  if (so->dq == NULL) {
+    e = so->error;
+    so->error = 0;
+    return e;
+  }
+  {
+    pkt_t *p = dq_take(so, (flags & MSG_PEEK) != 0);
+    size_t n = p->len < (size_t)len ? p->len : (size_t)len;
+    memcpy(buf, p->data, n);
+    put_sockaddr(from, fromlen, p->from, p->from_port, new_shape);
+    if ((flags & MSG_PEEK) == 0)
+      pkt_free(p);
+    *ret = (long)n;
+  }
+  return 0;
+}
+
+static int sosend(socket_t *so, const uint8_t *buf, long len, long flags, const void *to,
+                  long tolen, long *ret)
+{
+  uint32_t addr = so->faddr;
+  uint16_t port = so->fport;
+  int      e;
+
+  (void)flags;
+  if (len < 0)
+    return EINVAL;
+  if (so->type != SOCK_STREAM) {
+    if (to != NULL) {
+      if ((e = get_sockaddr(to, tolen, &addr, &port)) != 0)
+        return e;
+      if (so->faddr != 0)
+        return EISCONN;
+    } else if (so->faddr == 0)
+      return EDESTADDRREQ;
+    e = so->type == SOCK_DGRAM ? udp_output(so, buf, (size_t)len, addr, port)
+                               : raw_output(so, buf, (size_t)len, addr);
+    if (e == 0)
+      *ret = len;
+    return e;
+  }
+  if (so->tcb == NULL || so->cantsend) {
+    if (so->error != 0) {
+      e = so->error;
+      so->error = 0;
+      return e;
+    }
+    return so->tcb == NULL ? ENOTCONN : EPIPE;
+  }
+  {
+    const char *st = tcp_state_name(so);
+    if (strcmp(st, "ESTABLISHED") != 0 && strcmp(st, "CLOSE_WAIT") != 0)
+      return strcmp(st, "SYN_SENT") == 0 || strcmp(st, "SYN_RCVD") == 0 ? EWOULDBLOCK
+                                                                          : ENOTCONN;
+  }
+  {
+    long sent = 0;
+    while (sent < len) {
+      unsigned n = ring_put(&so->snd, buf + sent, (unsigned)(len - sent));
+      sent += n;
+      (void)tcp_send(so);
+      if (sent < len) {
+        e = sowait(so, can_write, so->sndtimeo);
+        if (e != 0) {
+          if (sent != 0)
+            break;
+          return e;
+        }
+        if (so->error != 0 || so->cantsend)
+          return sent != 0 ? (*ret = sent, 0) : EPIPE;
+      }
+    }
+    *ret = sent;
+  }
+  return 0;
+}
+
+static int so_recv(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+  if (so == NULL)
+    return EBADF;
+  return soreceive(so, (uint8_t *)r->r[1], r->r[2], r->r[3], NULL, NULL, false, ret);
+}
+
+static int do_recvfrom(_kernel_swi_regs *r, long *ret, bool new_shape)
+{
+  socket_t *so = getsock(r->r[0]);
+  if (so == NULL)
+    return EBADF;
+  return soreceive(so, (uint8_t *)r->r[1], r->r[2], r->r[3], (void *)r->r[4], (int *)r->r[5],
+                   new_shape, ret);
+}
+static int so_recvfrom(_kernel_swi_regs *r, long *ret) { return do_recvfrom(r, ret, false); }
+static int so_recvfrom_1(_kernel_swi_regs *r, long *ret) { return do_recvfrom(r, ret, true); }
+
+static int so_read(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+  if (so == NULL)
+    return EBADF;
+  return soreceive(so, (uint8_t *)r->r[1], r->r[2], 0, NULL, NULL, false, ret);
+}
+
+static int so_send(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+  if (so == NULL)
+    return EBADF;
+  return sosend(so, (const uint8_t *)r->r[1], r->r[2], r->r[3], NULL, 0, ret);
+}
+
+static int so_sendto(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+  if (so == NULL)
+    return EBADF;
+  return sosend(so, (const uint8_t *)r->r[1], r->r[2], r->r[3], (const void *)r->r[4], r->r[5],
+                ret);
+}
+
+static int so_write(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+  if (so == NULL)
+    return EBADF;
+  return sosend(so, (const uint8_t *)r->r[1], r->r[2], 0, NULL, 0, ret);
+}
+
+/* iovecs and msghdrs with LP64 sizes */
+typedef struct { void *base; size_t len; } iovec_t;
+typedef struct {
+  void *name; uint32_t namelen; iovec_t *iov; int iovlen; void *control; uint32_t controllen;
+  int flags;
+} msghdr_t;
+
+static int do_iov(socket_t *so, iovec_t *iov, long n, bool in, long flags, void *name,
+                  int *namelen, const void *to, long tolen, bool new_shape, long *ret)
+{
+  long total = 0;
+  int  e = 0;
+
+  for (long i = 0; i < n; i++) {
+    long got = 0;
+    if (iov[i].len == 0)
+      continue;
+    e = in ? soreceive(so, iov[i].base, (long)iov[i].len, flags, i == 0 ? name : NULL,
+                       i == 0 ? namelen : NULL, new_shape, &got)
+           : sosend(so, iov[i].base, (long)iov[i].len, flags, to, tolen, &got);
+    if (e != 0)
+      break;
+    total += got;
+    if (so->type != SOCK_STREAM || got < (long)iov[i].len)
+      break;
+    if (in)
+      flags |= MSG_DONTWAIT;
+  }
+  if (e != 0 && (total == 0 || e != EWOULDBLOCK))
+    return total != 0 ? (*ret = total, 0) : e;
+  *ret = total;
+  return 0;
+}
+
+static int so_readv(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+  if (so == NULL)
+    return EBADF;
+  return do_iov(so, (iovec_t *)r->r[1], r->r[2], true, 0, NULL, NULL, NULL, 0, false, ret);
+}
+
+static int so_writev(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+  if (so == NULL)
+    return EBADF;
+  return do_iov(so, (iovec_t *)r->r[1], r->r[2], false, 0, NULL, NULL, NULL, 0, false, ret);
+}
+
+static int do_recvmsg(_kernel_swi_regs *r, long *ret, bool new_shape)
+{
+  socket_t *so = getsock(r->r[0]);
+  msghdr_t *m = (msghdr_t *)r->r[1];
+  int       namelen, e;
+
+  if (so == NULL)
+    return EBADF;
+  namelen = (int)m->namelen;
+  e = do_iov(so, m->iov, m->iovlen, true, r->r[2], m->name, &namelen, NULL, 0, new_shape, ret);
+  m->namelen = (uint32_t)namelen;
+  m->controllen = 0;
+  return e;
+}
+static int so_recvmsg(_kernel_swi_regs *r, long *ret) { return do_recvmsg(r, ret, false); }
+static int so_recvmsg_1(_kernel_swi_regs *r, long *ret) { return do_recvmsg(r, ret, true); }
+
+static int so_sendmsg(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+  msghdr_t *m = (msghdr_t *)r->r[1];
+
+  if (so == NULL)
+    return EBADF;
+  return do_iov(so, m->iov, m->iovlen, false, r->r[2], NULL, NULL, m->name, m->namelen, false,
+                ret);
+}
+
+static int so_shutdown(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+  long      how = r->r[1];
+
+  (void)ret;
+  if (so == NULL)
+    return EBADF;
+  if (how < 0 || how > 2)
+    return EINVAL;
+  if (how != 1) {
+    so->cantrecv = true;
+    if (so->type == SOCK_STREAM)
+      ring_drop(&so->rcv, so->rcv.count);
+  }
+  if (how != 0) {
+    so->cantsend = true;
+    if (so->type == SOCK_STREAM)
+      tcp_shutdown(so);
+  }
+  inet_socket_changed();
+  return 0;
+}
+
+static long timeval_cs(const void *v)
+{
+  const int64_t *tv = v;
+  return (long)(tv[0] * 100 + tv[1] / 10000);
+}
+
+static int so_setsockopt(_kernel_swi_regs *r, long *ret)
+{
+  socket_t   *so = getsock(r->r[0]);
+  long        level = r->r[1], name = r->r[2];
+  const void *val = (const void *)r->r[3];
+  long        len = r->r[4];
+  int         on;
+
+  (void)ret;
+  if (so == NULL)
+    return EBADF;
+  if (level == IPPROTO_TCP) {
+    /* tcp_ctloutput: TCP_NODELAY turns Nagle off (TF_NODELAY). */
+    if (name != TCP_NODELAY)
+      return ENOPROTOOPT;
+    if (so->type != SOCK_STREAM || so->tcb == NULL)
+      return EINVAL;
+    if (val == NULL || len < 4)
+      return EINVAL;
+    tcp_set_nodelay(so, *(const int *)val != 0);
+    return 0;
+  }
+  if (level == IPPROTO_IP)
+    return 0;                             /* IP_TTL, IP_TOS and the rest: accepted */
+  if (level != SOL_SOCKET)
+    return ENOPROTOOPT;
+  if (val == NULL || len < 4)
+    return EINVAL;
+  on = *(const int *)val;
+  switch (name) {
+  case SO_DEBUG: case SO_REUSEADDR: case SO_KEEPALIVE: case SO_DONTROUTE: case SO_BROADCAST:
+  case SO_OOBINLINE: case SO_REUSEPORT:
+    if (on)
+      so->options |= (unsigned)name;
+    else
+      so->options &= ~(unsigned)name;
+    return 0;
+  case SO_LINGER: case SO_SNDBUF: case SO_RCVBUF:
+    return 0;
+  case SO_RCVTIMEO:
+    if (len < 16)
+      return EINVAL;
+    so->rcvtimeo = timeval_cs(val);
+    return 0;
+  case SO_SNDTIMEO:
+    if (len < 16)
+      return EINVAL;
+    so->sndtimeo = timeval_cs(val);
+    return 0;
+  default:
+    return ENOPROTOOPT;
+  }
+}
+
+static int so_getsockopt(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+  long      level = r->r[1], name = r->r[2];
+  int      *val = (int *)r->r[3], *lenp = (int *)r->r[4];
+
+  (void)ret;
+  if (so == NULL)
+    return EBADF;
+  if (level == IPPROTO_TCP) {
+    if (name != TCP_NODELAY)
+      return ENOPROTOOPT;
+    if (so->type != SOCK_STREAM || so->tcb == NULL || val == NULL || lenp == NULL || *lenp < 4)
+      return EINVAL;
+    *lenp = 4;
+    *val = tcp_get_nodelay(so);
+    return 0;
+  }
+  if (level != SOL_SOCKET)
+    return ENOPROTOOPT;
+  if (val == NULL || lenp == NULL || *lenp < 4)
+    return EINVAL;
+  *lenp = 4;
+  switch (name) {
+  case SO_ERROR:
+    *val = so->error;
+    so->error = 0;
+    return 0;
+  case SO_TYPE:
+    *val = (int)so->type;
+    return 0;
+  case SO_SNDBUF: case SO_RCVBUF:
+    *val = SB_BYTES;
+    return 0;
+  case SO_DEBUG: case SO_REUSEADDR: case SO_KEEPALIVE: case SO_DONTROUTE: case SO_BROADCAST:
+  case SO_OOBINLINE: case SO_REUSEPORT: case SO_ACCEPTCONN:
+    *val = (so->options & (unsigned)name) != 0;
+    return 0;
+  default:
+    return ENOPROTOOPT;
+  }
+}
+
+static int do_getname(_kernel_swi_regs *r, bool peer, bool new_shape)
+{
+  socket_t *so = getsock(r->r[0]);
+
+  if (so == NULL)
+    return EBADF;
+  if (peer && so->faddr == 0)
+    return ENOTCONN;
+  put_sockaddr((void *)r->r[1], (int *)r->r[2], peer ? so->faddr : so->laddr,
+               peer ? so->fport : so->lport, new_shape);
+  return 0;
+}
+static int so_getpeername(_kernel_swi_regs *r, long *ret) { (void)ret; return do_getname(r, true, false); }
+static int so_getsockname(_kernel_swi_regs *r, long *ret) { (void)ret; return do_getname(r, false, false); }
+static int so_getpeername_1(_kernel_swi_regs *r, long *ret) { (void)ret; return do_getname(r, true, true); }
+static int so_getsockname_1(_kernel_swi_regs *r, long *ret) { (void)ret; return do_getname(r, false, true); }
+
+static int so_close(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+
+  (void)ret;
+  if (so == NULL)
+    return EBADF;
+  so->closed = true;
+  inet_socket_changed();
+  if (so->type == SOCK_STREAM && so->tcb != NULL && !so->listening)
+    tcp_close(so);
+  else
+    sofree(so);
+  return 0;
+}
+
+/* --- the kernel's wait (OS_Descriptor 20, h.descriptor) --------------------- */
+
+/* What socket handle is ready for now, for a program's poll, select or
+ * epoll through the kernel's event queue, which holds the socket as
+ * descriptor 64 + handle beside the task's own descriptors: called by
+ * the kernel on the waiting thread, with no lock of the kernel's held.
+ * The answers are selscan's (below), which are the original's
+ * (riscos.c.socket_swi selscan, sys.c.socket soo_select), with the error
+ * and the ends as Linux's tcp_poll reports them, since that is what a
+ * program built for Linux's poll expects: EPOLLERR with a pending error,
+ * EPOLLHUP once neither direction is open (both shut down, or TCP
+ * closed), and a listener readable only for a connection to accept. */
+uint32_t socket_ready(unsigned handle, void *workspace)
+{
+  socket_t *so;
+  uint32_t  ready = 0;
+
+  (void)workspace;
+  inet_lock();
+  so = getsock((long)handle);
+  if (so == NULL)
+    ready = EPOLLNVAL;
+  else if (so->listening) {
+    if (accept_ready(so) == 0)
+      ready |= EPOLLIN;
+    if (so->error != 0)
+      ready |= EPOLLERR;
+  } else {
+    bool closed = so->type == SOCK_STREAM &&
+                  (so->tcb == NULL || strcmp(tcp_state_name(so), "CLOSED") == 0);
+    bool syn_sent = so->type == SOCK_STREAM && so->tcb != NULL && so->error == 0 &&
+                    strcmp(tcp_state_name(so), "SYN_SENT") == 0;
+    if (can_read(so) == 0)
+      ready |= EPOLLIN;
+    if (can_write(so) == 0 && !syn_sent)
+      ready |= EPOLLOUT;
+    if (so->error != 0)
+      ready |= EPOLLERR;
+    if ((so->cantrecv && so->cantsend) || closed)
+      ready |= EPOLLHUP;
+  }
+  inet_unlock();
+  return ready;
+}
+
+/* --- select ------------------------------------------------------------------ */
+
+static bool fd_isset(const uint8_t *set, int fd) { return set != NULL && (set[fd >> 3] >> (fd & 7) & 1) != 0; }
+static void fd_set_(uint8_t *set, int fd) { set[fd >> 3] |= (uint8_t)(1u << (fd & 7)); }
+
+/* One Socket_Select's sets, its own: sowait lets go of the stack's lock
+ * while it waits, so two callers' selects (a program's, a module's worker
+ * thread's, a ticker on another CPU's timer thread: Kernel h.timers) run
+ * at once, and sets shared between them, as these were until 05/11/2026,
+ * were each other's.  The waiter is first, as sowait hands selscan it. */
+typedef struct {
+  socket_t waiter;
+  int      nfds;
+  uint8_t *in[3];
+  uint8_t  out[3][SOCKTABSIZE / 8];
+  int      found;
+} select_t;
+
+static int selscan(socket_t *waiter)
+{
+  select_t *sel = (select_t *)(void *)waiter;
+  int       found = 0;
+
+  memset(sel->out, 0, sizeof sel->out);
+  for (int fd = 0; fd < sel->nfds && fd < SOCKTABSIZE; fd++) {
+    socket_t *so = getsock(fd);
+    if (so == NULL) {
+      /* A socket asked about that is not there: EBADF, as the original's
+       * selscan (riscos.c.socket_swi:1987-2016) gives. */
+      if (fd_isset(sel->in[0], fd) || fd_isset(sel->in[1], fd) || fd_isset(sel->in[2], fd))
+        return EBADF;
+      continue;
+    }
+    if (fd_isset(sel->in[0], fd)) {
+      bool ready = can_read(so) == 0 || (so->listening && accept_ready(so) == 0);
+      if (ready) {
+        fd_set_(sel->out[0], fd);
+        found++;
+      }
+    }
+    if (fd_isset(sel->in[1], fd)) {
+      bool ready = can_write(so) == 0 &&
+                   (so->type != SOCK_STREAM || strcmp(tcp_state_name(so), "SYN_SENT") != 0 ||
+                    so->error != 0);
+      if (so->type == SOCK_STREAM && !so->listening && so->tcb != NULL &&
+          strcmp(tcp_state_name(so), "SYN_SENT") == 0 && so->error == 0)
+        ready = false;
+      if (ready) {
+        fd_set_(sel->out[1], fd);
+        found++;
+      }
+    }
+  }
+  sel->found = found;
+  return found != 0 ? 0 : -1;
+}
+
+static int so_select(_kernel_swi_regs *r, long *ret)
+{
+  long        nfds = r->r[0];
+  const void *tv = (const void *)r->r[4];
+  long        timeo;
+  int         e;
+  select_t    sel;
+
+  if (nfds < 0)
+    return EINVAL;
+  memset(&sel, 0, sizeof sel);
+  sel.nfds = (int)(nfds > SOCKTABSIZE ? SOCKTABSIZE : nfds);
+  for (int i = 0; i < 3; i++)
+    sel.in[i] = (uint8_t *)r->r[1 + i];
+  /* The original's socketselect (riscos.c.socket_swi:1867-1918, and
+   * itimerfix, lib.c.unixenv:716-726): no
+   * timeval waits until something is ready; a bad one is EINVAL
+   * (itimerfix); {0, 0} only looks; any other wait is at least a tick
+   * ("avoid inadvertently sleeping forever"). */
+  timeo = 0;
+  if (tv != NULL) {
+    const int64_t *t = tv;
+    if (t[0] < 0 || t[0] > 100000000 || t[1] < 0 || t[1] >= 1000000)
+      return EINVAL;
+    timeo = timeval_cs(tv);
+    if (t[0] == 0 && t[1] == 0)
+      sel.waiter.nbio = true;
+    else if (timeo <= 0)
+      timeo = 1;
+  }
+  e = sowait(&sel.waiter, selscan, timeo);
+  if (e == EWOULDBLOCK)
+    e = 0, sel.found = 0;
+  if (e != 0)
+    return e;
+  for (int i = 0; i < 3; i++)
+    if (sel.in[i] != NULL) {
+      size_t bytes = ((size_t)sel.nfds + 7) / 8;
+      memcpy(sel.in[i], sel.out[i], bytes);
+    }
+  *ret = sel.found;
+  return 0;
+}
+
+/* --- ioctl ---------------------------------------------------------------- */
+
+static int so_ioctl(_kernel_swi_regs *r, long *ret)
+{
+  socket_t *so = getsock(r->r[0]);
+  uint32_t  cmd = (uint32_t)r->r[1];
+  void     *arg = (void *)r->r[2];
+  ifreq_t  *ifr = arg;
+  ifnet_t  *ifp = NULL;
+
+  (void)ret;
+  if (so == NULL)
+    return EBADF;
+  switch (cmd) {
+  case FIONBIO:
+    so->nbio = *(int *)arg != 0;
+    return 0;
+  case FIOASYNC:                /* kern.c.sys_socket:110-119 */
+    so->async = *(int *)arg != 0;
+    return 0;
+  case FIONREAD:
+    *(int *)arg = so->type == SOCK_STREAM ? (int)so->rcv.count
+                                          : (so->dq != NULL ? (int)so->dq->len : 0);
+    return 0;
+  case SIOCGIFCONF: {
+    struct { int len; uint8_t *buf; } *ifc = arg;
+    int at = 0;
+    for (unsigned i = 0; i < IFNETS; i++) {
+      ifreq_t req;
+      if (!ifnets[i].used || ifnets[i].gone || at + (int)sizeof req > ifc->len)
+        continue;
+      memset(&req, 0, sizeof req);
+      strncpy(req.ifr_name, ifnets[i].name, sizeof req.ifr_name - 1);
+      req.u.ifru_addr.sin_len = 16;
+      req.u.ifru_addr.sin_family = AF_INET;
+      req.u.ifru_addr.sin_addr = htonl_(ifnets[i].addr);
+      memcpy(ifc->buf + at, &req, sizeof req);
+      at += (int)sizeof req;
+    }
+    ifc->len = at;
+    return 0;
+  }
+  case SIOCADDRT:
+  case SIOCDELRT: {
+    const ortentry_t *rt = arg;
+    uint32_t dst = htonl_(rt->rt_dst.sin_addr), gw = htonl_(rt->rt_gateway.sin_addr);
+    uint32_t mask = (rt->rt_flags & RTF_HOST) != 0 ? 0xFFFFFFFFu : (dst == 0 ? 0 : 0xFFFFFF00u);
+    return cmd == SIOCADDRT ? route_add(dst, mask, gw, RTF_STATIC) : route_delete(dst, mask);
+  }
+  default:
+    break;
+  }
+  if ((cmd & 0xFF00u) != ('i' << 8))
+    return EOPNOTSUPP;
+  if ((ifp = if_by_name(ifr->ifr_name)) == NULL)
+    return ENXIO_IF;
+  switch (cmd) {
+  case SIOCGIFADDR:
+  case SIOCGIFNETMASK:
+  case SIOCGIFBRDADDR: {
+    uint32_t a = cmd == SIOCGIFADDR ? ifp->addr : cmd == SIOCGIFNETMASK ? ifp->netmask
+                                                                        : ifp->broadcast;
+    if (cmd == SIOCGIFADDR && a == 0)
+      return EADDRNOTAVAIL;
+    memset(&ifr->u, 0, sizeof ifr->u);
+    ifr->u.ifru_addr.sin_len = 16;
+    ifr->u.ifru_addr.sin_family = AF_INET;
+    ifr->u.ifru_addr.sin_addr = htonl_(a);
+    return 0;
+  }
+  case SIOCSIFADDR:
+    if_set_address(ifp, htonl_(ifr->u.ifru_addr.sin_addr), ifp->netmask == 0 ? 0 : ifp->netmask, 0);
+    return 0;
+  case SIOCSIFNETMASK:
+    if_set_address(ifp, ifp->addr, htonl_(ifr->u.ifru_addr.sin_addr), 0);
+    return 0;
+  case SIOCSIFBRDADDR:
+    ifp->broadcast = htonl_(ifr->u.ifru_addr.sin_addr);
+    return 0;
+  case SIOCGIFFLAGS:
+    ifr->u.ifru_flags = (short)ifp->flags;
+    return 0;
+  case SIOCSIFFLAGS:
+    ifp->flags = (ifp->flags & ~(unsigned)IFF_UP) | ((unsigned)ifr->u.ifru_flags & IFF_UP);
+    route_if_changed(ifp);
+    return 0;
+  case SIOCGWHOIAMD: {
+    /* The DHCP module's message, out of this interface (h.inet; the
+     * original's if_sdhcpreq): UDP 68 -> 67, from the packet's ciaddr (0
+     * before the client has an address) to the limited broadcast, the
+     * whole 548-byte BOOTP packet as the original sends it.  ifr_flags
+     * bit 1 set means no packet is wanted (the original's frame-claim
+     * housekeeping, which this stack has no need of). */
+    const uint8_t *packet = (const uint8_t *)arg + sizeof(ifreq_t);
+    uint32_t       ciaddr = (uint32_t)packet[12] << 24 | (uint32_t)packet[13] << 16 |
+                            (uint32_t)packet[14] << 8 | packet[15];
+    if (((unsigned)ifr->u.ifru_flags & 2u) != 0)
+      return 0;
+    return udp_output_if(ifp, ciaddr, 68, 0xFFFFFFFFu, 67, packet, 548);
+  }
+  default:
+    return EOPNOTSUPP;
+  }
+}
+
+static int so_gettsize(_kernel_swi_regs *r, long *ret) { (void)r; *ret = SOCKTABSIZE; return 0; }
+static int so_version(_kernel_swi_regs *r, long *ret) { (void)r; *ret = Module_VersionNumber; return 0; }
+static int so_notsupp(_kernel_swi_regs *r, long *ret) { (void)r; (void)ret; return EOPNOTSUPP; }
+
+typedef int swi_func_t(_kernel_swi_regs *r, long *ret);
+
+/* sock_ent, in the order of the SWI chunk */
+static swi_func_t *const sock_ent[] = {
+  so_socket, so_bind, so_listen, so_accept, so_connect, so_recv, so_recvfrom, so_recvmsg,
+  so_send, so_sendto, so_sendmsg, so_shutdown, so_setsockopt, so_getsockopt,
+  so_getpeername, so_getsockname, so_close, so_select, so_ioctl, so_read, so_write,
+  so_notsupp /* Stat */, so_readv, so_writev, so_gettsize, so_notsupp /* Sendtosm */,
+  so_notsupp /* Sysctl */, so_accept_1, so_recvfrom_1, so_recvmsg_1, so_sendmsg,
+  so_getpeername_1, so_getsockname_1, so_notsupp /* InternalLookup */, so_version
+};
+
+/* inet_error: the original's messages, by error number. */
+static const char *const errlist[] = {
+  "NONE", "Operation not permitted", "No such file or directory", "No such process",
+  "Interrupted system call", "Input/output error", "Device not configured",
+  "Argument list too long", "Exec format error", "Bad file descriptor", "No child processes",
+  "Resource deadlock avoided", "Cannot allocate memory", "Permission denied", "Bad address",
+  "Block device required", "Device busy", "File exists", "Cross-device link",
+  "Operation not supported by device", "Not a directory", "Is a directory",
+  "Invalid argument", "Too many open files in system", "Too many open files",
+  "Inappropriate ioctl for device", "Text file busy", "File too large",
+  "No space left on device", "Illegal seek", "Read-only file system", "Too many links",
+  "Broken pipe", "Numerical argument out of domain", "Result too large",
+  "Resource temporarily unavailable", "Operation now in progress",
+  "Operation already in progress", "Socket operation on non-socket",
+  "Destination address required", "Message too long", "Protocol wrong type for socket",
+  "Protocol not available", "Protocol not supported", "Socket type not supported",
+  "Operation not supported", "Protocol family not supported",
+  "Address family not supported by protocol family", "Address already in use",
+  "Can't assign requested address", "Network is down", "Network is unreachable",
+  "Network dropped connection on reset", "Software caused connection abort",
+  "Connection reset by peer", "No buffer space available", "Socket is already connected",
+  "Socket is not connected", "Can't send after socket shutdown",
+  "Too many references: can't splice", "Operation timed out", "Connection refused",
+  "Too many levels of symbolic links", "File name too long", "Host is down",
+  "No route to host"
+};
+
+static _kernel_oserror errblk[4];
+static unsigned        errcount;
+
+static _kernel_oserror *inet_error(int error)
+{
+  _kernel_oserror *e;
+
+  if (error <= 0)
+    return NULL;
+  errcount = (errcount + 1) & 3;
+  e = &errblk[errcount];
+  e->errnum = DCI4ERRORBLOCK + (error & 0x7F);
+  strncpy(e->errmess, error < (int)(sizeof errlist / sizeof errlist[0]) ? errlist[error]
+                                                                       : "Unknown error",
+          sizeof e->errmess - 1);
+  return e;
+}
+
+_kernel_oserror *socket_swi(int swi, _kernel_swi_regs *r)
+{
+  static _kernel_oserror bad = { 0x1E6, "Internet: invalid SWI number" };
+  long rval = 0;
+  int  error;
+
+  if (swi < 0 || swi >= (int)(sizeof sock_ent / sizeof sock_ent[0]))
+    return &bad;
+  inet_lock();
+  error = sock_ent[swi](r, &rval);
+  inet_unlock();
+  if (error == 0)
+    r->r[0] = rval;
+  return inet_error(error);
+}
+
+/* netstat's active sockets list (*InetStat). */
+void socket_show(bool all)
+{
+  char line[120], l[16], f[16];
+
+  inet_say("Active Internet connections" );
+  inet_say("Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)");
+  for (unsigned i = 0; i < SOCKTABSIZE; i++) {
+    socket_t *so = socktab[i];
+    char la[24], fa[24];
+    if (so == NULL)
+      continue;
+    if (!all && (so->listening || (so->type != SOCK_STREAM && so->faddr == 0)))
+      continue;
+    snprintf(la, sizeof la, "%s.%u", so->laddr != 0 ? inet_ntoa_r(so->laddr, l) : "*", so->lport);
+    if (so->lport == 0)
+      snprintf(la, sizeof la, "%s.*", so->laddr != 0 ? inet_ntoa_r(so->laddr, l) : "*");
+    if (so->faddr != 0)
+      snprintf(fa, sizeof fa, "%s.%u", inet_ntoa_r(so->faddr, f), so->fport);
+    else
+      strcpy(fa, "*.*");
+    snprintf(line, sizeof line, "%-5s %6u %6u  %-22s %-22s %s",
+             so->type == SOCK_STREAM ? "tcp" : so->type == SOCK_DGRAM ? "udp" : "ip",
+             so->type == SOCK_STREAM ? so->rcv.count : so->dq_count,
+             so->type == SOCK_STREAM ? so->snd.count : 0u, la, fa,
+             so->type == SOCK_STREAM ? tcp_state_name(so) : "");
+    inet_say(line);
+  }
+}

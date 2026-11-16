@@ -1,0 +1,309 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The VideoCore's DMA engine, one channel of it (h.bcmdma).
+ *
+ * Kept apart from the controller that uses it because nothing in it is
+ * the SD card's: it is the datasheet's control block format (BCM2835 ARM
+ * Peripherals, section 4) and the sequence the 32-bit HAL starts and
+ * stops a channel with (HAL.HAL_BCM2835 s.SDIO, OpPoll's "Start DMA"
+ * and Op_Errored's "Abort any ongoing DMA").
+ *
+ * The data goes through a bounce buffer rather than straight to the
+ * caller's memory, as the original's does (s.SDIO Transfer, between the
+ * scatter list and two banks): the caller's buffer is cached and
+ * scattered over pages nobody has looked up, where this one's pages' bus
+ * addresses are found once, here.
+ *
+ * The buffer and the control blocks are cached (until 05/11/2026 they
+ * were not, and copying a read out of uncached memory, a load at a time
+ * on the bus, was a fifth of the time a 6 MB file took to come off the
+ * card).  The engine does not look in the ARM's caches, so what it is to
+ * read is cleaned out to memory before it starts, the buffer it is to
+ * write is cleaned and invalidated first (no dirty line may be written
+ * back over what it puts there), and invalidated again once it has
+ * finished, before the ARM reads it (lines brought in meanwhile by
+ * speculation would be stale).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bcmdma.h"
+#include "kernel.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+/* The data cache over [p, p + n): op 0 cleans, 1 cleans and invalidates,
+ * 2 invalidates; to the point of coherency, which is where the engine
+ * reads and writes. */
+static void cache(const void *p, size_t n, int op)
+{
+  uint64_t ctr, line, a, end = (uint64_t)(uintptr_t)p + n;
+
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  line = 4u << ((ctr >> 16) & 0xFu);      /* DminLine */
+  for (a = (uint64_t)(uintptr_t)p & ~(line - 1); a < end; a += line) {
+    if (op == 0)
+      __asm__ volatile("dc cvac, %0" : : "r"(a) : "memory");
+    else if (op == 1)
+      __asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+    else
+      __asm__ volatile("dc ivac, %0" : : "r"(a) : "memory");
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static uint32_t reg(bcmdma_t *d, unsigned at)
+{
+  return *(volatile uint32_t *)(d->regs + at);
+}
+
+static void set_reg(bcmdma_t *d, unsigned at, uint32_t v)
+{
+  *(volatile uint32_t *)(d->regs + at) = v;
+}
+
+/* Where the kernel says a logical address really is (OS_Memory 64, as the
+ * USB driver finds its buffer's). */
+static _kernel_oserror *physical_of(void *logical, uint64_t *physical)
+{
+  static _kernel_oserror none = { 0x4F7,
+      "SD: the kernel would not say where the DMA buffer really is" };
+  uint64_t         entry[3] = { 0, (uint64_t)(uintptr_t)logical, 0 };
+  _kernel_oserror *e = _swix(OS_Memory, _INR(0, 2), 64L | (1L << 9) | (1L << 13), entry, 1L);
+
+  if (e != NULL)
+    return e;
+  if (entry[2] == 0)
+    return &none;
+  *physical = entry[2];
+  return NULL;
+}
+
+_kernel_oserror *bcmdma_claim(bcmdma_t *d, uint64_t regs, uint64_t dma_offset,
+                              size_t buffer_size, const char *name)
+{
+  static _kernel_oserror too_high = { 0x4F8,
+      "SD: the DMA buffer is where the DMA engine cannot reach it" };
+  _kernel_oserror *e;
+  long             at = 0, number = 0, base = 0;
+  size_t           pages = buffer_size / DMA_PAGE;
+  uint64_t         phys;
+
+  memset(d, 0, sizeof *d);
+  d->area = -1;
+  e = _swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)regs, (long)DMA_PAGE, &at);
+  if (e != NULL)
+    return e;
+  d->regs = (volatile uint8_t *)(uintptr_t)at;
+
+  d->page_bus = malloc(pages * sizeof *d->page_bus);
+  if (d->page_bus == NULL) {
+    static _kernel_oserror no_room = { 0x4F9, "SD: no room for the DMA page list" };
+    return &no_room;
+  }
+
+  /* Cached (flags 0, not bit 5): the transfers keep the caches right
+   * themselves (above). */
+  e = _swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3), 0L, -1L,
+            (long)(DMA_PAGE + buffer_size), -1L, 0L,
+            (long)(DMA_PAGE + buffer_size), 0L, 0L, name, &number, &base);
+  if (e != NULL)
+    return e;
+  d->area = (int)number;
+  d->cbs = (bcmdma_cb_t *)(uintptr_t)base;
+  d->buffer = (uint8_t *)(uintptr_t)base + DMA_PAGE;
+  d->buffer_size = buffer_size;
+
+  if ((e = physical_of(d->cbs, &phys)) != NULL)
+    return e;
+  if (phys + dma_offset > 0xFFFFFFFFu)
+    return &too_high;
+  d->cbs_bus = (uint32_t)(phys + dma_offset);
+  for (size_t i = 0; i < pages; i++) {
+    if ((e = physical_of(d->buffer + i * DMA_PAGE, &phys)) != NULL)
+      return e;
+    if (phys + dma_offset > 0xFFFFFFFFu)
+      return &too_high;
+    d->page_bus[i] = (uint32_t)(phys + dma_offset);
+  }
+
+  bcmdma_abort(d);
+  return NULL;
+}
+
+void bcmdma_release(bcmdma_t *d)
+{
+  if (d->regs != NULL)
+    bcmdma_abort(d);
+  if (d->area >= 0)
+    (void)_swix(OS_DynamicArea, _INR(0, 1), 1L, (long)d->area);
+  free(d->page_bus);
+  memset(d, 0, sizeof *d);
+  d->area = -1;
+}
+
+/* One control block a page, chained, then the channel started: reset it,
+ * give it the first block, and set ACTIVE while clearing END and INT, as
+ * s.SDIO OpPoll does ("ack INT/END while setting ACTIVE"). */
+static void start(bcmdma_t *d, uint32_t ti, uint32_t fifo, bool from_device, size_t bytes)
+{
+  unsigned n = 0;
+
+  for (size_t done = 0; done < bytes; done += DMA_PAGE, n++) {
+    bcmdma_cb_t *cb = &d->cbs[n];
+    size_t       len = bytes - done < DMA_PAGE ? bytes - done : DMA_PAGE;
+    uint32_t     mem = d->page_bus[done / DMA_PAGE];
+
+    cb->ti = ti;
+    cb->source_ad = from_device ? fifo : mem;
+    cb->dest_ad = from_device ? mem : fifo;
+    cb->txfr_len = (uint32_t)len;
+    cb->stride = 0;
+    cb->nextconbk = done + len < bytes ? d->cbs_bus + (n + 1) * (uint32_t)sizeof(bcmdma_cb_t)
+                                       : 0;
+    cb->reserved[0] = cb->reserved[1] = 0;
+  }
+  /* The blocks out to memory, and the data for a write; the buffer for a
+   * read cleaned and invalidated, so that nothing is written back over it
+   * while the engine fills it. */
+  cache(d->cbs, n * sizeof(bcmdma_cb_t), 0);
+  cache(d->buffer, bytes, from_device ? 1 : 0);
+  d->reading = from_device ? bytes : 0;
+
+  bcmdma_abort(d);
+  set_reg(d, DMACH_DEBUG, DMA_DEBUG_ERRORS);
+  set_reg(d, DMACH_CONBLK_AD, d->cbs_bus);
+  set_reg(d, DMACH_CS, DMA_CS_INT | DMA_CS_END | DMA_CS_ACTIVE);
+}
+
+/* Peripheral to memory: the source is the FIFO register, not stepped, and
+ * paced by its DREQ, the writes to memory 128 bits wide (s.SDIO, the read
+ * control blocks: PERMAP, SRC_DREQ, DEST_WIDTH, DEST_INC, and no
+ * WAIT_RESP; doc/sdhost: "writes to RAM should use 128-bit writes").
+ * DEST_WIDTH was once left off here on the belief that QEMU's engine
+ * refused it; QEMU's bcm2835_dma does not look at the width bits, and
+ * without it the real controller's FIFO overran on every read. */
+void bcmdma_start_from_device(bcmdma_t *d, uint32_t fifo, unsigned dreq, size_t bytes)
+{
+  start(d, DMA_TI_PERMAP(dreq) | DMA_TI_SRC_DREQ | (d->narrow_writes ? 0u : DMA_TI_DEST_WIDTH) |
+        DMA_TI_DEST_INC, fifo, true, bytes);
+}
+
+/* QEMU's engine (hw/dma/bcm2835_dma.c, 11.1.2) answers a control block
+ * with DEST_WIDTH set with its error bit and "128bit transfers not yet
+ * supported"; the real engine wants the wide writes (c.sdhost, the FIFO
+ * overran without them).  So the first refusal turns them off and the
+ * transfer is tried again narrow: once, and only after an error. */
+bool bcmdma_narrow(bcmdma_t *d)
+{
+  if (d->narrow_writes)
+    return false;
+  d->narrow_writes = true;
+  return true;
+}
+
+/* Whether the engine takes 128-bit writes at all, settled before any
+ * peripheral is involved: 64 bytes moved from the bounce buffer's first
+ * page to its second with DEST_WIDTH and no DREQ, which the real engine
+ * does without remark and QEMU's refuses with its error bit.  Found out
+ * here rather than on the first read of the card, because QEMU's SDHOST
+ * model keeps the refused read's words in its FIFO and the read tried
+ * again came back wrong.  True if the wide writes stay on. */
+bool bcmdma_probe_width(bcmdma_t *d)
+{
+  bcmdma_cb_t *cb = &d->cbs[0];
+  bool         ok = false;
+
+  if (d->buffer_size < 2 * DMA_PAGE)
+    return true;
+  memset(d->buffer, 0x5A, 64);
+  memset(d->buffer + DMA_PAGE, 0, 64);
+  cb->ti = DMA_TI_SRC_INC | DMA_TI_DEST_WIDTH | DMA_TI_DEST_INC;
+  cb->source_ad = d->page_bus[0];
+  cb->dest_ad = d->page_bus[1];
+  cb->txfr_len = 64;
+  cb->stride = 0;
+  cb->nextconbk = 0;
+  cb->reserved[0] = cb->reserved[1] = 0;
+  cache(cb, sizeof *cb, 0);
+  cache(d->buffer, 64, 0);
+  cache(d->buffer + DMA_PAGE, 64, 1);
+  d->reading = 0;
+  bcmdma_abort(d);
+  set_reg(d, DMACH_DEBUG, DMA_DEBUG_ERRORS);
+  set_reg(d, DMACH_CONBLK_AD, d->cbs_bus);
+  set_reg(d, DMACH_CS, DMA_CS_INT | DMA_CS_END | DMA_CS_ACTIVE);
+  for (unsigned i = 0; i < 1000000u; i++) {
+    bcmdma_state_t s = bcmdma_state(d);
+    if (s == BCMDMA_DONE) {
+      cache(d->buffer + DMA_PAGE, 64, 2);
+      ok = memcmp(d->buffer, d->buffer + DMA_PAGE, 64) == 0;
+      break;
+    }
+    if (s == BCMDMA_FAILED)
+      break;
+  }
+  bcmdma_abort(d);
+  if (!ok)
+    d->narrow_writes = true;
+  return ok;
+}
+
+/* Memory to peripheral: the original's write control blocks (PERMAP,
+ * SRC_INC, DEST_DREQ, WAIT_RESP). */
+void bcmdma_start_to_device(bcmdma_t *d, uint32_t fifo, unsigned dreq, size_t bytes)
+{
+  start(d, DMA_TI_PERMAP(dreq) | DMA_TI_SRC_INC | DMA_TI_DEST_DREQ | DMA_TI_WAIT_RESP,
+        fifo, false, bytes);
+}
+
+/* Done when the last block has ended and the channel is no longer active:
+ * END is set at the end of every block, so CONBLK_AD reading 0 (no next
+ * block) is what says the chain is over, as the original's OpPoll reads
+ * it. */
+bcmdma_state_t bcmdma_state(bcmdma_t *d)
+{
+  uint32_t cs = reg(d, DMACH_CS);
+
+  if ((cs & DMA_CS_ERROR) != 0)
+    return BCMDMA_FAILED;
+  if ((cs & DMA_CS_ACTIVE) == 0 && reg(d, DMACH_CONBLK_AD) == 0) {
+    /* What the engine wrote is in memory before the caller reads it, and
+     * nothing of the buffer left in the caches from before. */
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (d->reading != 0) {
+      cache(d->buffer, d->reading, 2);
+      d->reading = 0;
+    }
+    return BCMDMA_DONE;
+  }
+  return BCMDMA_RUNNING;
+}
+
+/* s.SDIO Op_Errored: "Abort any ongoing DMA", RESET with INT and END
+ * cleared, then wait for RESET to clear itself.  The wait is bounded:
+ * a channel that never comes out of reset is left to fail the next
+ * transfer, not to hang the machine. */
+void bcmdma_abort(bcmdma_t *d)
+{
+  set_reg(d, DMACH_CS, DMA_CS_RESET | DMA_CS_INT | DMA_CS_END);
+  for (unsigned i = 0; i < 1000000u && (reg(d, DMACH_CS) & DMA_CS_RESET) != 0; i++)
+    ;
+}

@@ -14,291 +14,337 @@
  * limitations under the License.
  */
 
-/* Hubs (h.hub).
+/* Hubs (h.hub): NetBSD's uhub.c as the original USBDriver has it
+ * (USBDriver dev.usb c.uhub: uhub_match, uhub_attach, uhub_explore,
+ * uhub_intr), on h.usbdi.
  *
- * A hub is an ordinary device that happens to have ports.  Everything
- * here is a control transfer to the hub, either to the hub itself or,
- * with USB_RECIP_OTHER, to one of its ports; the port numbers start at 1.
+ * A hub is worked through control requests to it, to the hub itself or,
+ * with USB_RECIP_OTHER, to one of its ports, counted from 1.  The order
+ * is USB's: a port is powered and left while the power comes good, then
+ * reset, and only then does the device on it answer, at address 0, so
+ * one port at a time is reset and its device addressed before the next
+ * (usbd_new_device does the addressing).
  *
- * The order matters and is USB's, not a choice: a port is powered, then
- * left alone while the power comes good, then asked whether anything is
- * connected, then reset, and only then does the device on it answer.  A
- * device answers to address 0 between its reset and its address being
- * set, so only one port may be in that state at a time: each port is
- * finished with before the next is touched.
- *
- * A device slower than the hub it is behind is reached through the hub's
- * transaction translator, which is what a split transaction is
- * (c.transfer).  This is where that is worked out: the translator for a
- * device is the nearest high-speed hub above it, which is this hub if
- * this hub is high speed and the device is not, and otherwise whatever
- * this hub itself is reached through.  On the Pi the soldered hub is
- * high speed and a keyboard is not, so this is the ordinary case on real
- * hardware, and one the emulator never takes: its hub runs at full
- * speed, so everything behind it matches and nothing is split.
+ * Which port changed comes in on the hub's interrupt pipe, a bit for
+ * each port (and bit 0 for the hub), at the hub's own interval; the
+ * callback only notes it and asks for an explore, which runs later from
+ * the module's callback, since a reset takes tens of milliseconds and a
+ * callback must not wait.
  */
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
-#include "device.h"
-#include "dwc2.h"
 #include "hub.h"
 #include "kernel.h"
-#include "stdio.h"
+#include "stdlib.h"
 #include "string.h"
 #include "swis.h"
-#include "transfer.h"
 #include "usb.h"
+#include "usbdi.h"
 
-/* USB addresses run from 1 to 127, and a hub may not be nested for ever:
- * USB allows five levels of them below the root. */
-#define ADDRESS_LAST 127u
-#define DEPTH_MAX      5u
+/* USB allows five levels of hub below the root (USB_HUB_MAX_DEPTH). */
+#define DEPTH_MAX 5u
+#define PORTS_MAX 15u
+#define HUBS_MAX  16u
 
-static void say(const char *line)
+/* How long a port is left after something is plugged in before it is
+ * reset: USB 2.0's debounce, 100 ms (NetBSD waits USB_PORT_POWERUP_DELAY,
+ * which RISC OS reads from USB$PortPowerUpDelay). */
+#define POWERUP_DELAY_CS 10u
+
+typedef struct {
+  usbd_device_t       *dev;
+  unsigned             ports;
+  usb_hub_descriptor_t desc;
+  usbd_pipe_t         *intr;
+  usbd_device_t       *child[PORTS_MAX + 1];
+  bool                 reattach[PORTS_MAX + 1];
+  volatile bool        explore;          /* its interrupt pipe said something changed */
+  bool                 used;
+  bool                 started;          /* its first explore is done */
+  unsigned             intrs, explores;  /* for *USBInfo */
+} uhub_softc_t;
+
+static uhub_softc_t hubs[HUBS_MAX];
+
+/* --- the hub's requests (usbdi_util.c) ----------------------------------- */
+
+static int port_feature(usbd_device_t *hub, unsigned port, unsigned feature, bool set)
 {
-  _swix(OS_Write0, _IN(0), line);
-  _swix(OS_NewLine, 0);
+  usb_setup_t req;
+
+  req.type = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_OTHER;
+  req.request = set ? USB_HUB_SET_FEATURE : USB_HUB_CLEAR_FEATURE;
+  req.value = (uint16_t)feature;
+  req.index = (uint16_t)port;
+  req.length = 0;
+  return usbd_do_request(hub, &req, NULL, NULL);
 }
 
-/* --- the hub's own requests ---------------------------------------------- */
-
-static int hub_descriptor(const usb_host_t *h, usb_device_t *hub,
-                          usb_hub_descriptor_t *to)
+static int port_status(usbd_device_t *hub, unsigned port, uint16_t *status, uint16_t *change)
 {
-  usb_setup_t setup;
-  unsigned    got = 0;
-  int         result;
-
-  setup.type = USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_DEVICE;
-  setup.request = USB_GET_DESCRIPTOR;
-  setup.value = (uint16_t)(USB_DESC_HUB << 8);
-  setup.index = 0;
-  setup.length = (uint16_t)sizeof *to;
-  memset(to, 0, sizeof *to);
-  result = usb_control(h, &hub->control, &setup, to, &got);
-  if (result == USB_OK && got < sizeof *to)
-    return USB_ERROR;
-  return result;
-}
-
-static int port_feature(const usb_host_t *h, usb_device_t *hub, unsigned port,
-                        unsigned feature, bool set)
-{
-  usb_setup_t setup;
-
-  setup.type = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_OTHER;
-  setup.request = set ? USB_HUB_SET_FEATURE : USB_HUB_CLEAR_FEATURE;
-  setup.value = (uint16_t)feature;
-  setup.index = (uint16_t)port;
-  setup.length = 0;
-  return usb_control(h, &hub->control, &setup, NULL, NULL);
-}
-
-int usb_hub_port_status(const usb_host_t *h, usb_device_t *hub, unsigned port,
-                        uint16_t *status, uint16_t *changed)
-{
-  usb_setup_t setup;
+  usb_setup_t req;
   uint16_t    answer[2] = { 0, 0 };
   unsigned    got = 0;
   int         result;
 
-  setup.type = USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_OTHER;
-  setup.request = USB_HUB_GET_STATUS;
-  setup.value = 0;
-  setup.index = (uint16_t)port;
-  setup.length = (uint16_t)sizeof answer;
-  result = usb_control(h, &hub->control, &setup, answer, &got);
-  if (result == USB_OK && got < sizeof answer)
-    result = USB_ERROR;
-  if (status != NULL)
-    *status = answer[0];
-  if (changed != NULL)
-    *changed = answer[1];
+  req.type = USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_OTHER;
+  req.request = USB_HUB_GET_STATUS;
+  req.value = 0;
+  req.index = (uint16_t)port;
+  req.length = (uint16_t)sizeof answer;
+  result = usbd_do_request(hub, &req, answer, &got);
+  if (result == USBD_NORMAL_COMPLETION && got < sizeof answer)
+    result = USBD_SHORT_XFER;
+  *status = answer[0];
+  *change = answer[1];
   return result;
 }
 
-/* --- starting a hub ------------------------------------------------------- */
-
-int usb_hub_start(const usb_host_t *h, usb_device_t *hub, unsigned *ports)
+/* usbd_reset_port: the hub does the reset and says when it has finished,
+ * which takes at least 10 ms; then the device is given its recovery
+ * time (USB_PORT_RESET_RECOVERY). */
+static int reset_port(usbd_device_t *hub, unsigned port)
 {
-  usb_hub_descriptor_t descriptor;
-  unsigned             good;
-  int                  result;
+  uint16_t status = 0, change = 0;
+  int      result = port_feature(hub, port, USB_PORT_RESET, true);
 
-  if (ports != NULL)
-    *ports = 0;
-
-  /* A hub does nothing until it is configured, and its descriptor cannot
-   * be read before that either. */
-  result = usb_set_configuration(h, hub, 1);
-  if (result != USB_OK)
+  if (result != USBD_NORMAL_COMPLETION)
     return result;
-
-  result = hub_descriptor(h, hub, &descriptor);
-  if (result != USB_OK)
-    return result;
-  if (descriptor.ports == 0 || descriptor.ports > 15)
-    return USB_ERROR;
-
-  /* Power every port, then wait once for all of them: the descriptor
-   * says how long this hub's power takes to come good, in 2 millisecond
-   * steps, and USB requires 100ms on top of that whatever it says. */
-  for (unsigned port = 1; port <= descriptor.ports; port++)
-    (void)port_feature(h, hub, port, USB_PORT_POWER, true);
-  good = (unsigned)descriptor.power_good * 2u;
-  usb_wait(good / 10u + 11u);
-
-  if (ports != NULL)
-    *ports = descriptor.ports;
-  return USB_OK;
-}
-
-int usb_hub_reset_port(const usb_host_t *h, usb_device_t *hub, unsigned port,
-                       bool *present, unsigned *speed)
-{
-  uint16_t status = 0, changed = 0;
-  int      result;
-
-  if (present != NULL)
-    *present = false;
-  if (speed != NULL)
-    *speed = DWC_SPEED_FULL;
-
-  result = usb_hub_port_status(h, hub, port, &status, &changed);
-  if (result != USB_OK)
-    return result;
-  if ((changed & USB_PORT_STS_CONNECTION) != 0)
-    (void)port_feature(h, hub, port, USB_C_PORT_CONNECTION, false);
-  if ((status & USB_PORT_STS_CONNECTION) == 0)
-    return USB_OK;                      /* nothing plugged in, which is not a fault */
-
-  result = port_feature(h, hub, port, USB_PORT_RESET, true);
-  if (result != USB_OK)
-    return result;
-
-  /* The hub does the reset itself and says when it has finished; it must
-   * be held for at least 50 milliseconds, so waiting a second for it to
-   * say so is a long way past generous. */
-  for (unsigned tries = 0; tries < 100; tries++) {
-    usb_wait(1);
-    result = usb_hub_port_status(h, hub, port, &status, &changed);
-    if (result != USB_OK)
+  for (unsigned tries = 0; tries < 10; tries++) {
+    usb_wait(2);
+    result = port_status(hub, port, &status, &change);
+    if (result != USBD_NORMAL_COMPLETION)
       return result;
-    if ((status & USB_PORT_STS_RESET) == 0 && (changed & USB_PORT_STS_RESET) != 0)
+    if ((status & USB_PORT_STS_CONNECTION) == 0)
+      return USBD_NORMAL_COMPLETION;      /* it went while being reset */
+    if ((change & USB_C_PORT_RESET_BIT) != 0 && (status & USB_PORT_STS_RESET) == 0)
       break;
   }
-  (void)port_feature(h, hub, port, USB_C_PORT_RESET, false);
-  usb_wait(2);                          /* USB gives the device 10ms to settle */
-
-  result = usb_hub_port_status(h, hub, port, &status, &changed);
-  if (result != USB_OK)
-    return result;
-  if ((status & USB_PORT_STS_ENABLE) == 0)
-    return USB_ERROR;
-
-  if (present != NULL)
-    *present = true;
-  if (speed != NULL)
-    *speed = (status & USB_PORT_STS_LOW_SPEED) != 0  ? DWC_SPEED_LOW
-           : (status & USB_PORT_STS_HIGH_SPEED) != 0 ? DWC_SPEED_HIGH
-                                                     : DWC_SPEED_FULL;
-  return USB_OK;
+  (void)port_feature(hub, port, USB_C_PORT_RESET, false);
+  /* A hub may also mark the enable the reset gave the port as a change
+   * (QEMU's hub does, and the Pi 3B+'s LAN7515 hub reported two such
+   * changes at every boot): the original's uhub_explore clears it
+   * silently when it next sees it, some hundreds of milliseconds later
+   * through the interrupt pipe, which put a "has changed" line of ours
+   * at a different place in the boot log every time.  It is this
+   * reset's own doing, so it is cleared here, now. */
+  if (port_status(hub, port, &status, &change) == USBD_NORMAL_COMPLETION &&
+      (change & USB_C_PORT_ENABLE_BIT) != 0 && (status & USB_PORT_STS_ENABLE) != 0)
+    (void)port_feature(hub, port, USB_C_PORT_ENABLE, false);
+  usb_wait(2);
+  return USBD_NORMAL_COMPLETION;
 }
 
-/* --- walking a hub -------------------------------------------------------- */
+/* --- exploring (uhub_explore) -------------------------------------------- */
 
-static const char *speed_name(unsigned speed)
+static void explore(uhub_softc_t *sc)
 {
-  return speed == DWC_SPEED_HIGH ? "high-speed"
-       : speed == DWC_SPEED_LOW  ? "low-speed" : "full-speed";
+  usbd_device_t *dev = sc->dev;
+  char           line[160];
+
+  for (unsigned port = 1; port <= sc->ports; port++) {
+    uint16_t status = 0, change = 0;
+    bool     reconnect = sc->reattach[port];
+    unsigned speed;
+
+    sc->reattach[port] = false;
+    if (dev->gone)
+      return;
+    if (port_status(dev, port, &status, &change) != USBD_NORMAL_COMPLETION)
+      continue;
+    if (change != 0 && sc->started) {
+      snprintf(line, sizeof line, "USB: port %u of device %u has changed (status &%04X, "
+               "change &%04X)", port, dev->address, (unsigned)status, (unsigned)change);
+      usb_say(line);
+    }
+
+    if ((change & USB_C_PORT_ENABLE_BIT) != 0) {
+      (void)port_feature(dev, port, USB_C_PORT_ENABLE, false);
+      if ((change & USB_PORT_STS_CONNECTION) == 0 && (status & USB_PORT_STS_ENABLE) == 0 &&
+          sc->child[port] != NULL) {
+        snprintf(line, sizeof line, "USB: port %u of device %u had an error, so it is "
+                 "started again", port, dev->address);
+        usb_say(line);
+        reconnect = true;
+      }
+    }
+    if ((change & USB_C_PORT_OVER_CURRENT_BIT) != 0) {
+      (void)port_feature(dev, port, USB_C_PORT_OVER_CURRENT, false);
+      snprintf(line, sizeof line, "USB: port %u of device %u is drawing too much current",
+               port, dev->address);
+      usb_say(line);
+    }
+    if (!reconnect && (change & USB_PORT_STS_CONNECTION) == 0)
+      continue;                           /* nothing has been plugged or unplugged */
+    if ((change & USB_PORT_STS_CONNECTION) != 0)
+      (void)port_feature(dev, port, USB_C_PORT_CONNECTION, false);
+
+    /* A change with a device there means it has gone, even if another is
+     * already in its place. */
+    if (sc->child[port] != NULL) {
+      usbd_disconnect(sc->child[port]);
+      sc->child[port] = NULL;
+    }
+    if ((status & USB_PORT_STS_CONNECTION) == 0)
+      continue;
+
+    usb_wait(POWERUP_DELAY_CS);
+    if (reset_port(dev, port) != USBD_NORMAL_COMPLETION) {
+      snprintf(line, sizeof line, "USB: port %u of device %u would not reset", port,
+               dev->address);
+      usb_say(line);
+      continue;
+    }
+    if (port_status(dev, port, &status, &change) != USBD_NORMAL_COMPLETION ||
+        (status & USB_PORT_STS_CONNECTION) == 0)
+      continue;
+    if ((status & USB_PORT_STS_ENABLE) == 0) {
+      snprintf(line, sizeof line, "USB: port %u of device %u was reset but is not enabled",
+               port, dev->address);
+      usb_say(line);
+      continue;
+    }
+    speed = (status & USB_PORT_STS_LOW_SPEED) != 0  ? USB_SPEED_LOW
+          : (status & USB_PORT_STS_HIGH_SPEED) != 0 ? USB_SPEED_HIGH
+                                                    : USB_SPEED_FULL;
+    if (usbd_new_device(dev, port, speed, &sc->child[port]) != USBD_NORMAL_COMPLETION) {
+      /* NetBSD disables a port whose device would not be addressed, so
+       * that it does not answer at address 0 while the next is. */
+      (void)port_feature(dev, port, USB_PORT_ENABLE, false);
+      sc->child[port] = NULL;
+    }
+  }
 }
 
-int usb_hub_explore(const usb_host_t *h, usb_device_t *hub, unsigned *next_address,
-                    unsigned depth, usb_found_fn found, void *context)
+void uhub_explore_pending(void)
 {
-  unsigned ports = 0;
-  char     line[160];
-  int      result;
+  for (unsigned i = 0; i < HUBS_MAX; i++)
+    if (hubs[i].used && hubs[i].explore && !hubs[i].dev->gone) {
+      hubs[i].explore = false;
+      hubs[i].explores++;
+      explore(&hubs[i]);
+    }
+}
 
-  if (depth > DEPTH_MAX) {
-    say("USB: hubs are nested deeper than USB allows, so the rest is left alone");
-    return USB_OK;
+/* uhub_intr: a bit for each port that has changed; the explore follows. */
+static void uhub_intr(usbd_xfer_t *xfer, void *priv, int status)
+{
+  uhub_softc_t *sc = priv;
+
+  (void)xfer;
+  if (status != USBD_NORMAL_COMPLETION)
+    return;
+  sc->explore = true;
+  sc->intrs++;
+  usb_needs_explore();
+}
+
+/* --- the driver ---------------------------------------------------------- */
+
+static bool uhub_match(usbd_device_t *dev)
+{
+  return dev->ddesc.device_class == USB_CLASS_HUB;
+}
+
+static bool uhub_attach(usbd_device_t *dev)
+{
+  uhub_softc_t *sc = NULL;
+  usb_setup_t   req;
+  unsigned      got = 0;
+  char          line[160];
+  int           result;
+
+  if (dev->depth > DEPTH_MAX) {
+    usb_say("USB: hubs are nested deeper than USB allows, so this one is left alone");
+    return false;
   }
+  for (unsigned i = 0; i < HUBS_MAX && sc == NULL; i++)
+    if (!hubs[i].used)
+      sc = &hubs[i];
+  if (sc == NULL || dev->interfaces == 0)
+    return false;
+  memset(sc, 0, sizeof *sc);
+  sc->dev = dev;
 
-  result = usb_hub_start(h, hub, &ports);
-  if (result != USB_OK) {
-    snprintf(line, sizeof line, "USB: the hub at address %u would not start: %s",
-             hub->address, usb_why(result));
-    say(line);
-    return result;
+  req.type = USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_DEVICE;
+  req.request = USB_GET_DESCRIPTOR;
+  req.value = (uint16_t)(USB_DESC_HUB << 8);
+  req.index = 0;
+  req.length = (uint16_t)sizeof sc->desc;
+  result = usbd_do_request(dev, &req, &sc->desc, &got);
+  if (result != USBD_NORMAL_COMPLETION || got < 7 || sc->desc.ports == 0) {
+    snprintf(line, sizeof line, "USB: device %u is a hub but would not describe itself: %s",
+             dev->address, usbd_errstr(result));
+    usb_say(line);
+    return false;
   }
-  snprintf(line, sizeof line, "USB: the hub at address %u has %u port%s",
-           hub->address, ports, ports == 1 ? "" : "s");
-  say(line);
+  sc->ports = sc->desc.ports > PORTS_MAX ? PORTS_MAX : sc->desc.ports;
+  sc->used = true;
+  dev->softc = sc;
+  dev->iface[0].softc = sc;
 
-  for (unsigned port = 1; port <= ports; port++) {
-    usb_device_t found_device;
-    bool         present = false;
-    unsigned     speed = DWC_SPEED_FULL;
-    unsigned     through = 0, through_port = 0;
-
-    result = usb_hub_reset_port(h, hub, port, &present, &speed);
-    if (result != USB_OK) {
-      snprintf(line, sizeof line, "USB: port %u of the hub at address %u would not "
-               "reset: %s", port, hub->address, usb_why(result));
-      say(line);
-      continue;
-    }
-    if (!present)
-      continue;
-
-    if (*next_address > ADDRESS_LAST) {
-      say("USB: there are more devices than USB has addresses, so the rest are "
-          "left alone");
-      return USB_OK;
-    }
-
-    /* Which hub translates for it.  A device slower than the hub it is
-     * on is reached through that hub; one that matches it is reached
-     * through whatever the hub itself is reached through, which is
-     * nothing at all unless a slow hub is hanging off a fast one. */
-    if (hub->speed == DWC_SPEED_HIGH && speed != DWC_SPEED_HIGH) {
-      through = hub->address;
-      through_port = port;
-    } else {
-      through = hub->hub;
-      through_port = hub->hub_port;
-    }
-
-    result = usb_address_device(h, speed, *next_address, through, through_port,
-                                &found_device);
-    if (result != USB_OK) {
-      snprintf(line, sizeof line, "USB: what is on port %u of the hub at address %u "
-               "would not say what it is: %s", port, hub->address, usb_why(result));
-      say(line);
-      continue;
-    }
-    (*next_address)++;
-
-    snprintf(line, sizeof line,
-             "USB: device %u on port %u is vendor &%04X product &%04X, USB %X.%02X, "
-             "class %u, %s%s",
-             found_device.address, port, (unsigned)found_device.descriptor.vendor,
-             (unsigned)found_device.descriptor.product,
-             (unsigned)(found_device.descriptor.usb >> 8),
-             (unsigned)(found_device.descriptor.usb & 0xFF),
-             (unsigned)found_device.descriptor.device_class, speed_name(speed),
-             through != 0 ? ", through a split" : "");
-    say(line);
-
-    if (found != NULL)
-      found(&found_device, hub, port, context);
-
-    if (found_device.descriptor.device_class == USB_CLASS_HUB)
-      (void)usb_hub_explore(h, &found_device, next_address, depth + 1, found, context);
+  /* Power every port, then wait once for all of them: the descriptor
+   * says how long this hub's power takes, in 2 ms steps, and USB adds
+   * 100 ms whatever it says (USB_EXTRA_POWER_UP_TIME). */
+  for (unsigned port = 1; port <= sc->ports; port++) {
+    (void)port_feature(dev, port, USB_PORT_POWER, true);
+    sc->reattach[port] = true;            /* each port is looked at once */
   }
-  return USB_OK;
+  usb_wait((unsigned)sc->desc.power_good * 2u / 10u + 11u);
+
+  {
+    const usb_endpoint_descriptor_t *e = usbd_find_endpoint(&dev->iface[0], UE_INTERRUPT,
+                                                            UE_DIR_IN);
+    snprintf(line, sizeof line, "USB: device %u is a hub with %u port%s%s", dev->address,
+             sc->ports, sc->ports == 1 ? "" : "s",
+             dev->tt_hub == 0 && dev->speed == USB_SPEED_HIGH ? ", and translates for slower devices"
+                                                             : "");
+    usb_say(line);
+    if (e != NULL &&
+        usbd_open_pipe_intr(&dev->iface[0], e->address, sc, (sc->ports + 8u) / 8u, uhub_intr,
+                            &sc->intr) != USBD_NORMAL_COMPLETION) {
+      snprintf(line, sizeof line, "USB: device %u's port changes cannot be read, so what is "
+               "plugged in later will not be seen", dev->address);
+      usb_say(line);
+    }
+  }
+  explore(sc);
+  sc->started = true;
+  return true;
+}
+
+static void uhub_detach(usbd_device_t *dev, void *softc)
+{
+  uhub_softc_t *sc = softc;
+
+  (void)dev;
+  if (sc == NULL)
+    return;
+  for (unsigned port = 1; port <= sc->ports; port++)
+    if (sc->child[port] != NULL) {
+      usbd_disconnect(sc->child[port]);
+      sc->child[port] = NULL;
+    }
+  sc->used = false;
+}
+
+const usbd_driver_t uhub_driver = {
+  "uhub", uhub_match, uhub_attach, NULL, NULL, uhub_detach
+};
+
+/* For *USBInfo: how often a hub's pipe has said something, and how often
+ * it has been explored since. */
+bool uhub_counts(const usbd_device_t *dev, unsigned *intrs, unsigned *explores)
+{
+  const uhub_softc_t *sc = dev->softc;
+
+  if (dev->driver != &uhub_driver || sc == NULL)
+    return false;
+  *intrs = sc->intrs;
+  *explores = sc->explores | (sc->explore ? 0x80000000u : 0);
+  return true;
 }

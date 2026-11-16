@@ -1,0 +1,115 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# The Switcher: the task manager, a program (Tools.mk.program/ld)
+# carried as a file by a module of its own (Tools.mk.resources/mk), which
+# also gives the TaskManager SWIs.
+#
+#   gmake          build work/Switcher (the module) and work/SwitcherTask
+#   gmake clean
+
+include ../../../Tools/mk/aarch64.mk
+
+TOOLS    := ../../../Tools
+BIN      := $(TOOLS)/work/bin
+CLIB     := ../../Lib/CLib
+WORK     := work
+OBJ      := $(WORK)/o
+
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(WORK)/inc -I$(OBJ) -I$(CLIB)/$(WORK)/inc
+
+LIBRARIES := $(CLIB)/$(WORK)/libclib.a
+
+.PHONY: all headers libraries tools clean FORCE
+.SECONDARY:
+
+all: $(WORK)/Switcher
+
+headers:
+	$(call link_headers,$(WORK)/inc)
+
+libraries: $(LIBRARIES)
+
+$(LIBRARIES): FORCE
+	@$(MAKE) -s -C $(patsubst %/$(WORK)/,%,$(dir $@))
+
+tools:
+	@$(MAKE) -s -C $(TOOLS)
+
+FORCE:
+
+$(OBJ)/SwitcherHdr.s $(OBJ)/SwitcherHdr.h &: cmhg/SwitcherHdr VersionNum | tools libraries
+	@mkdir -p $(OBJ)
+	$(BIN)/cmhg -I $(CLIB)/$(WORK)/inc -o $(OBJ)/SwitcherHdr.s -d $(OBJ)/SwitcherHdr.h cmhg/SwitcherHdr
+
+$(OBJ)/SwitcherHdr.o: $(OBJ)/SwitcherHdr.s
+	$(AS) -o $@ $<
+
+$(OBJ)/%.o: c/% $(OBJ)/SwitcherHdr.h | libraries headers
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# The Switcher itself: an ELF program at &8000, entered at the C library's
+# _start.
+# The task's parts, as the 32-bit Switcher's are: the display, the menu,
+# interactive help and the shutdown sequence each in a file of its own.
+TASK_OBJS := $(OBJ)/switcher.o $(OBJ)/display.o $(OBJ)/menus.o $(OBJ)/help.o \
+             $(OBJ)/savebox.o $(OBJ)/usage.o \
+             $(OBJ)/shutdown.o $(OBJ)/info.o
+
+$(WORK)/SwitcherTask: $(TASK_OBJS) $(PROGRAM_LD) $(LIBRARIES)
+	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(TASK_OBJS) \
+	      $(LIBRARIES) $(LIBGCC)
+
+# Without its debugging information, and typed &E1F by its name, which is
+# what makes *Run run it (Tools.resgen).
+$(WORK)/Switcher,e1f: $(WORK)/SwitcherTask
+	$(CROSS)strip -o $@ $<
+
+# The Templates and the Messages are 32-bit RISC OS's own, copied from
+# Desktop.Switcher Resources.UK unchanged: the windows this task opens
+# are the Task Manager's windows, drawn by whoever drew them, and the
+# text is the text a person has read on a RISC OS machine for thirty
+# years.  Porting the task manager means using them, not making
+# something that looks like them.
+#
+# RiscOS-64's own Usage window is added to them (c.usage): its window
+# goes into the Templates file here (mkusage), every one of the
+# original's entries kept byte for byte, and its menu item and help
+# lines are at the ends of their sections in Messages.
+$(WORK)/Templates,fec: mkusage Resources/UK/Templates,fec
+	@mkdir -p $(WORK)
+	@python3 mkusage Resources/UK/Templates,fec $@ > /dev/null
+
+RES_NAME  := Switcher
+RES_FILES :=
+RES_EXTRA := $(WORK)/Switcher,e1f Resources.Switcher.Switcher \
+             $(WORK)/Templates,fec Resources.Switcher.Templates \
+             Resources/UK/Messages Resources.Switcher.Messages
+include $(TOOLS)/mk/resources.mk
+
+all: $(RES_SOURCES)
+
+$(WORK)/Switcher.elf: $(OBJ)/SwitcherHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o \
+                   $(TOOLS)/mk/module.ld $(LIBRARIES)
+	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ \
+	      $(OBJ)/SwitcherHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o $(LIBRARIES) $(LIBGCC)
+
+$(WORK)/Switcher: $(WORK)/Switcher.elf | tools
+	$(BIN)/modlink -o $@ $<
+
+-include $(wildcard $(OBJ)/*.d)
+
+clean:
+	rm -rf $(WORK)

@@ -1,0 +1,756 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* zmodem: what *Receive (c.receive) and *Send (c.send) share of ZMODEM,
+ * the serial line as the way a new module or kernel reaches a board with
+ * no network and no spare card reader, and the way a screenshot comes
+ * back.  RiscOS-64's own (26/10/2026): 32-bit RISC OS has nothing like
+ * it, since a RISC OS machine has always had a disc to hand.
+ *
+ * It is ported from the ZMODEM specification (Chuck Forsberg, zmodem.txt)
+ * and from lrzsz's rz.c, sz.c and zm.c, the reference implementation:
+ * each routine below names the lrzsz routine it corresponds to, and
+ * every framing constant is the specification's (lrzsz zmodem.h).  The
+ * receiving half was the kernel's c.serialload until 27/10/2026, and is
+ * here as it was; the sending half (zsendline, zsbhdr, zsdata) is zm.c's
+ * sender side, written to the same shape.
+ *
+ * The port is borrowed from the console for the transfer (OS_Terminal 10
+ * to 15, Sources.Kernel c.terminal): its bytes come here raw, with no
+ * escape character, echo or line editing, and the log is held and sent
+ * after, since a log line in the middle of the stream could look like a
+ * header to sz.  An escape condition (a keyboard's) or five CANs from the
+ * other end stop it.
+ *
+ * With <baud> (921600, say) the port runs at that rate for the transfer:
+ * the "waiting for the sender" line goes at the rate it had, then the
+ * rate changes (HAL_UARTRate, through OS_Terminal 15), and it is put back
+ * before the held log is released, after a pause for the host to put its
+ * own back. */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "zmodem.h"
+
+/* --- The transfer's state (lrzsz's globals of the same names) --------- */
+
+int      Zctlesc;        /* control characters arrive escaped (ZSINIT) */
+int      Crc32r;         /* the last binary header, so its data, uses CRC-32 */
+int      Txfcs32;        /* the receiver takes CRC-32: binary headers and data go out with it */
+size_t   Rxcount;        /* bytes in the subpacket zrdata read */
+uint8_t  Rxhdr[4], Txhdr[4];
+uint8_t  secbuf[SUBPACKET + 1];
+unsigned zrpos_sent, bad_subpackets;
+uint32_t file_crc32;     /* of what has been written, in order */
+bool     busy;
+
+/* Every wait is bounded as a whole, not only byte by byte: a header, a
+ * subpacket and the answer to ZFIN must each be complete by wait_until
+ * (monotonic ns), so bytes that trickle in, noise on an idle line, say,
+ * cannot hold the receiver for ever. */
+static uint64_t wait_until;
+
+/* The monotonic clock, in nanoseconds (OS_Clock 0, clock 1). */
+static uint64_t clock_monotonic_ns(void)
+{
+  int64_t ns = 0;
+
+  (void)_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 1L, &ns);
+  return (uint64_t)ns;
+}
+
+void wait_begin(unsigned timeout_cs)
+{
+  wait_until = clock_monotonic_ns() + (uint64_t)timeout_cs * 10000000u;
+}
+
+/* Where the receiver was and what it was waiting for, for the line it
+ * gives when it gives up (cmd_receive). */
+const char *stage = "the sender's ZRQINIT or ZFILE";
+int         last_frame = -1;     /* the last header's type */
+int         last_error;           /* what the last wait returned */
+
+/* --- CRCs (lrzsz crctab.c) ------------------------------------------- */
+
+/* updcrc: CRC-16 CCITT, polynomial 0x1021, most significant bit first,
+ * in lrzsz's augmented form: the byte comes in at the bottom, so two
+ * zero bytes finish a CRC to send and a received one checks to 0. */
+unsigned updcrc(unsigned cp, unsigned crc)
+{
+  unsigned t = (crc >> 8) & 255;
+
+  t <<= 8;
+  for (unsigned k = 0; k < 8; k++)
+    t = (t & 0x8000u) ? (t << 1) ^ 0x1021u : t << 1;
+  return (t ^ (crc << 8) ^ cp) & 0xFFFFu;
+}
+
+/* UPDC32: CRC-32 as zlib's, reflected polynomial 0xEDB88320; a block and
+ * its own CRC (inverted, low byte first) leave 0xDEBB20E3. */
+uint32_t updc32(unsigned b, uint32_t c)
+{
+  c ^= b & 0xFFu;
+  for (unsigned k = 0; k < 8; k++)
+    c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+  return c;
+}
+
+/* A block a byte at a time through a table of updc32's eight steps for
+ * each byte value (zlib's crc32, which makes its table the same way):
+ * the same answer as updc32 on each byte, eight times fewer steps
+ * (06/11/2026: updc32 on every byte of a GET or PUT was 40 to 55% of the
+ * busy time of a transfer at 6 MB/s).  The table is made once, at
+ * initialisation (crc32_init), before any transfer can start. */
+static uint32_t crc_table[256];
+
+void crc32_init(void)
+{
+  for (unsigned b = 0; b < 256; b++)
+    crc_table[b] = updc32(b, 0);
+}
+
+uint32_t crc32_add(uint32_t crc, const uint8_t *p, size_t n)
+{
+  crc = ~crc;
+  while (n-- > 0)
+    crc = crc_table[(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
+  return ~crc;
+}
+
+/* --- The port ---------------------------------------------------------- */
+
+static _kernel_oserror no_port = { 0x4B2, "There is no serial port to transfer on" };
+static _kernel_oserror bad_rate = { 0x4B2, "The serial port cannot be set to that rate" };
+
+_kernel_oserror *zm_port_begin(unsigned long baud, unsigned *old_baud)
+{
+  _kernel_oserror *e;
+  uint64_t         was = 0;
+
+  *old_baud = 0;
+  if (_swix(OS_Terminal, _IN(0), 10L) != NULL)
+    return &no_port;
+  if (baud != 0) {
+    e = _swix(OS_Terminal, _INR(0, 1) | _OUT(0), 15L, (long)baud, &was);
+    if (e != NULL || was == 0) {
+      (void)_swix(OS_Terminal, _IN(0), 11L);
+      return &bad_rate;
+    }
+    *old_baud = (unsigned)was;
+  }
+  return NULL;
+}
+
+void zm_port_end(unsigned old_baud, size_t *held, size_t *lost)
+{
+  uint64_t h = 0, l = 0;
+
+  if (old_baud != 0) {
+    (void)_swix(OS_Terminal, _INR(0, 1), 15L, 0L);
+    /* For the host to set its own rate back: two seconds (OS_Clock 3 is
+     * Sleep, on the monotonic clock). */
+    (void)_swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, 2000000000L);
+  }
+  (void)_swix(OS_Terminal, _IN(0) | _OUTR(0, 1), 11L, &h, &l);
+  *held = (size_t)h;
+  *lost = (size_t)l;
+}
+
+/* READLINE_PF: a byte, or TIMEOUT, or ESCAPE. */
+int readline(unsigned timeout_cs)
+{
+  uint64_t now = clock_monotonic_ns();
+  uint64_t left;
+  int64_t  c = TIMEOUT;
+
+  if (now >= wait_until)
+    return TIMEOUT;
+  left = (wait_until - now + 9999999u) / 10000000u;   /* centiseconds, rounded up */
+  if (_swix(OS_Terminal, _INR(0, 1) | _OUT(0), 12L,
+            (long)(left < timeout_cs ? (unsigned)left : timeout_cs), &c) != NULL)
+    return ERROR;
+  return (int)c;
+}
+
+/* The port's bytes, as they are (OS_Terminal 13). */
+static void port_write(const unsigned char *p, size_t n)
+{
+  (void)_swix(OS_Terminal, _INR(0, 2), 13L, p, (long)n);
+}
+
+void sendline(int c)
+{
+  unsigned char b = (unsigned char)c;
+
+  port_write(&b, 1);
+}
+
+/* canit: ten CANs, then ten backspaces to rub them out at a terminal. */
+void canit(void)
+{
+  static const unsigned char canistr[] = {
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
+  };
+
+  port_write(canistr, sizeof canistr);
+}
+
+/* stohdr and rclhdr: a file position to and from a header, low byte
+ * first. */
+void stohdr(uint32_t pos)
+{
+  Txhdr[ZP0] = (uint8_t)pos;
+  Txhdr[ZP1] = (uint8_t)(pos >> 8);
+  Txhdr[ZP2] = (uint8_t)(pos >> 16);
+  Txhdr[ZP3] = (uint8_t)(pos >> 24);
+}
+
+uint32_t rclhdr(const uint8_t *hdr)
+{
+  return (uint32_t)hdr[ZP3] << 24 | (uint32_t)hdr[ZP2] << 16 | (uint32_t)hdr[ZP1] << 8 | hdr[ZP0];
+}
+
+void say(const char *text)
+{
+  _swix(OS_Write0, _IN(0), text);
+  _swix(OS_NewLine, 0);
+}
+
+/* --- Sending: zm.c ----------------------------------------------------- */
+
+/* zputhex: one byte as two lower case hex digits. */
+static void zputhex(unsigned c, unsigned char **p)
+{
+  static const char digits[] = "0123456789abcdef";
+
+  *(*p)++ = (unsigned char)digits[(c & 0xF0) >> 4];
+  *(*p)++ = (unsigned char)digits[c & 0x0F];
+}
+
+/* zshhdr: a hex header, the only kind a receiver sends: ZPAD ZPAD ZDLE
+ * ZHEX, the type and four bytes and the CRC-16 in hex, CR, LF with the
+ * top bit set, and XON except after ZFIN and ZACK.  Built whole and sent
+ * as one write. */
+void zshhdr(int type, const uint8_t *hdr)
+{
+  unsigned char  line[32], *p = line;
+  unsigned       crc;
+
+  *p++ = ZPAD; *p++ = ZPAD; *p++ = ZDLE; *p++ = ZHEX;
+  zputhex((unsigned)type, &p);
+  crc = updcrc((unsigned)type, 0);
+  for (unsigned n = 0; n < 4; n++) {
+    zputhex(hdr[n], &p);
+    crc = updcrc(hdr[n], crc);
+  }
+  crc = updcrc(0, updcrc(0, crc));
+  zputhex(crc >> 8, &p);
+  zputhex(crc, &p);
+  *p++ = 015;
+  *p++ = 0212;
+  if (type != ZFIN && type != ZACK)
+    *p++ = XON;
+  port_write(line, (size_t)(p - line));
+  if (type == ZRPOS)
+    zrpos_sent++;
+}
+
+/* A binary frame is built whole here and sent as one write when it is
+ * complete (flushmo), as the hex header is: a SWI for each byte would
+ * cost more than the byte.  A subpacket of SUBPACKET bytes escapes to at
+ * most twice that, and the frame end and CRC after it. */
+static unsigned char txline[2 * SUBPACKET + 32];
+static size_t        txfill;
+static int           lastsent;          /* the last byte sent: a CR after '@' is escaped */
+
+static void xsendline(int c)
+{
+  txline[txfill++] = (unsigned char)c;
+}
+
+static void flushmo(void)
+{
+  if (txfill != 0)
+    port_write(txline, txfill);
+  txfill = 0;
+}
+
+/* zsendline: a byte with ZMODEM's escapes put on: ZDLE itself, XON,
+ * XOFF and DLE with or without parity, and a CR after an '@' (which a
+ * Telenet-style network would take as a command); every control
+ * character when the receiver asked for that (Zctlesc). */
+static void zsendline(int c)
+{
+  /* Quick check for non control characters */
+  if (c & 0140) {
+    xsendline(lastsent = c);
+    return;
+  }
+  switch (c &= 0377) {
+    case ZDLE:
+      xsendline(ZDLE);
+      xsendline(lastsent = (c ^= 0100));
+      break;
+    case 015:
+    case 0215:
+      if (!Zctlesc && (lastsent & 0177) != '@')
+        goto sendit;
+      /* fall through */
+    case 020:
+    case 021:
+    case 023:
+    case 0220:
+    case 0221:
+    case 0223:
+      xsendline(ZDLE);
+      c ^= 0100;
+    sendit:
+      xsendline(lastsent = c);
+      break;
+    default:
+      if (Zctlesc && !(c & 0140)) {
+        xsendline(ZDLE);
+        c ^= 0100;
+      }
+      xsendline(lastsent = c);
+  }
+}
+
+/* zsbhdr (with zsbh32): a binary header, ZPAD ZDLE, then ZBIN32 and the
+ * type, four bytes and CRC-32 (inverted, low byte first), each escaped;
+ * or ZBIN and a CRC-16 if the receiver cannot take CRC-32.  Sent at once
+ * unless it is ZDATA, whose subpackets follow in the same write. */
+void zsbhdr(int type, const uint8_t *hdr)
+{
+  xsendline(ZPAD);
+  xsendline(ZDLE);
+  if (Txfcs32) {
+    uint32_t crc = 0xFFFFFFFFu;
+
+    xsendline(ZBIN32);
+    zsendline(type);
+    crc = updc32((unsigned)type, crc);
+    for (unsigned n = 0; n < 4; n++) {
+      crc = updc32(hdr[n], crc);
+      zsendline(hdr[n]);
+    }
+    crc = ~crc;
+    for (unsigned n = 0; n < 4; n++) {
+      zsendline((int)(crc & 0xFFu));
+      crc >>= 8;
+    }
+  } else {
+    unsigned crc;
+
+    xsendline(ZBIN);
+    zsendline(type);
+    crc = updcrc((unsigned)type, 0);
+    for (unsigned n = 0; n < 4; n++) {
+      zsendline(hdr[n]);
+      crc = updcrc(hdr[n], crc);
+    }
+    crc = updcrc(0, updcrc(0, crc));
+    zsendline((int)(crc >> 8));
+    zsendline((int)(crc & 0xFFu));
+  }
+  if (type != ZDATA)
+    flushmo();
+}
+
+/* zsdata (with zsda32): a data subpacket, the bytes escaped, ZDLE and
+ * the frame end (ZCRCE, ZCRCG, ZCRCQ or ZCRCW), then the CRC of the bytes
+ * and the frame end by the kind the header used; an XON after ZCRCW,
+ * since the receiver answers that one and may have sent XOFF. */
+void zsdata(const uint8_t *buf, size_t length, int frameend)
+{
+  if (Txfcs32) {
+    uint32_t crc = 0xFFFFFFFFu;
+
+    for (; length > 0; length--, buf++) {
+      int c = *buf & 0377;
+
+      if (c & 0140)
+        xsendline(lastsent = c);
+      else
+        zsendline(c);
+      crc = updc32((unsigned)c, crc);
+    }
+    xsendline(ZDLE);
+    xsendline(frameend);
+    crc = updc32((unsigned)frameend, crc);
+    crc = ~crc;
+    for (unsigned n = 0; n < 4; n++) {
+      zsendline((int)(crc & 0xFFu));
+      crc >>= 8;
+    }
+  } else {
+    unsigned crc = 0;
+
+    for (; length > 0; length--, buf++) {
+      zsendline(*buf);
+      crc = updcrc(*buf, crc);
+    }
+    xsendline(ZDLE);
+    xsendline(frameend);
+    crc = updcrc((unsigned)frameend, crc);
+    crc = updcrc(0, updcrc(0, crc));
+    zsendline((int)(crc >> 8));
+    zsendline((int)(crc & 0xFFu));
+  }
+  if (frameend == ZCRCW)
+    xsendline(XON);
+  flushmo();
+}
+
+/* --- Receiving: zm.c --------------------------------------------------- */
+
+/* noxrd7: a byte with its parity stripped, skipping XON and XOFF, and
+ * control characters when they are to arrive escaped. */
+int noxrd7(void)
+{
+  int c;
+
+  for (;;) {
+    if ((c = readline(RXTIMEOUT)) < 0)
+      return c;
+    switch (c &= 0177) {
+      case XON:
+      case XOFF:
+        continue;
+      default:
+        if (Zctlesc && !(c & 0140))
+          continue;
+        /* fall through */
+      case '\r':
+      case '\n':
+      case ZDLE:
+        return c;
+    }
+  }
+}
+
+/* zgethex (zgeth1): two hex digits, a byte. */
+int zgethex(void)
+{
+  int c, n;
+
+  if ((c = noxrd7()) < 0)
+    return c;
+  n = c - '0';
+  if (n > 9)
+    n -= ('a' - ':');
+  if (n & ~0xF)
+    return ERROR;
+  if ((c = noxrd7()) < 0)
+    return c;
+  c -= '0';
+  if (c > 9)
+    c -= ('a' - ':');
+  if (c & ~0xF)
+    return ERROR;
+  return c + (n << 4);
+}
+
+/* zdlread (with zdlread2): a byte, undoing ZDLE escapes; or GOTCRCx for
+ * the end of a subpacket, GOTCAN for CANs, ERROR for a bad escape. */
+int zdlread(void)
+{
+  int c;
+
+again:
+  if ((c = readline(RXTIMEOUT)) & 0140)
+    return c;                             /* not a control character: or < 0 */
+  switch (c) {
+    case ZDLE:
+      break;
+    case XON:
+    case XON | 0200:
+    case XOFF:
+    case XOFF | 0200:
+      goto again;
+    default:
+      if (Zctlesc && !(c & 0140))
+        goto again;
+      return c;
+  }
+again2:
+  if ((c = readline(RXTIMEOUT)) < 0)
+    return c;
+  if (c == CAN && (c = readline(RXTIMEOUT)) < 0)
+    return c;
+  if (c == CAN && (c = readline(RXTIMEOUT)) < 0)
+    return c;
+  if (c == CAN && (c = readline(RXTIMEOUT)) < 0)
+    return c;
+  switch (c) {
+    case CAN:
+      return GOTCAN;
+    case ZCRCE:
+    case ZCRCG:
+    case ZCRCQ:
+    case ZCRCW:
+      return c | GOTOR;
+    case ZRUB0:
+      return 0177;
+    case ZRUB1:
+      return 0377;
+    case XON:
+    case XON | 0200:
+    case XOFF:
+    case XOFF | 0200:
+      goto again2;
+    default:
+      if (Zctlesc && !(c & 0140))
+        goto again2;
+      if ((c & 0140) == 0100)
+        return c ^ 0100;
+      break;
+  }
+  return ERROR;                           /* "Bad escape sequence" */
+}
+
+/* zrdata and zrdat32: a data subpacket into buf, up to length bytes, by
+ * the CRC its header chose; the ZCRCx that ended it, with Rxcount set;
+ * or ERROR on a bad CRC or a subpacket too long, ZCAN, or what zdlread
+ * returned. */
+int zrdata(uint8_t *buf, size_t length)
+{
+  uint8_t  *end = buf + length, *start = buf;
+  uint32_t  crc32 = 0xFFFFFFFFu;
+  unsigned  crc = 0, d;
+  int       c;
+
+  Rxcount = 0;
+  wait_begin(RXTIMEOUT);
+  while (buf <= end) {
+    if ((c = zdlread()) & ~0377) {
+    crcfoo:
+      switch (c) {
+        case GOTCRCE:
+        case GOTCRCG:
+        case GOTCRCQ:
+        case GOTCRCW:
+          d = (unsigned)c;
+          c &= 0377;
+          if (Crc32r) {
+            crc32 = updc32((unsigned)c, crc32);
+            for (unsigned k = 0; k < 4; k++) {
+              if ((c = zdlread()) & ~0377)
+                goto crcfoo;
+              crc32 = updc32((unsigned)c, crc32);
+            }
+            if (crc32 != 0xDEBB20E3u)
+              return ERROR;               /* "Bad CRC" */
+          } else {
+            crc = updcrc((unsigned)c, crc);
+            for (unsigned k = 0; k < 2; k++) {
+              if ((c = zdlread()) & ~0377)
+                goto crcfoo;
+              crc = updcrc((unsigned)c, crc);
+            }
+            if (crc & 0xFFFFu)
+              return ERROR;               /* "Bad data CRC" */
+          }
+          Rxcount = (size_t)(buf - start);
+          return (int)d;
+        case GOTCAN:
+          return ZCAN;
+        default:
+          return c < 0 ? c : ERROR;       /* "Bad data subpacket" */
+      }
+    }
+    if (buf == end)
+      break;
+    *buf++ = (uint8_t)c;
+    if (Crc32r)
+      crc32 = updc32((unsigned)c, crc32);
+    else
+      crc = updcrc((unsigned)c, crc);
+  }
+  return ERROR;                           /* "Data subpacket too long" */
+}
+
+/* zrbhdr and zrbhdr32: a binary header's type and four bytes, after
+ * ZPAD ZDLE ZBIN (CRC-16) or ZBIN32 (CRC-32). */
+int zrbhdr(uint8_t *hdr, bool use32)
+{
+  int      c, type;
+  unsigned crc;
+  uint32_t crc32 = 0xFFFFFFFFu;
+
+  if ((c = zdlread()) & ~0377)
+    return c;
+  type = c;
+  crc = updcrc((unsigned)c, 0);
+  crc32 = updc32((unsigned)c, crc32);
+  for (unsigned n = 0; n < 4; n++) {
+    if ((c = zdlread()) & ~0377)
+      return c;
+    crc = updcrc((unsigned)c, crc);
+    crc32 = updc32((unsigned)c, crc32);
+    hdr[n] = (uint8_t)c;
+  }
+  for (unsigned n = 0; n < (use32 ? 4u : 2u); n++) {
+    if ((c = zdlread()) & ~0377)
+      return c;
+    crc = updcrc((unsigned)c, crc);
+    crc32 = updc32((unsigned)c, crc32);
+  }
+  if (use32 ? crc32 != 0xDEBB20E3u : (crc & 0xFFFFu) != 0)
+    return ERROR;                         /* "Bad CRC" */
+  Crc32r = use32;
+  return type;
+}
+
+/* zrhhdr: a hex header's type and four bytes, after ZPAD ZDLE ZHEX, and
+ * the CR and LF after it thrown away. */
+int zrhhdr(uint8_t *hdr)
+{
+  int      c, type;
+  unsigned crc;
+
+  if ((c = zgethex()) < 0)
+    return c;
+  type = c;
+  crc = updcrc((unsigned)c, 0);
+  for (unsigned n = 0; n < 4; n++) {
+    if ((c = zgethex()) < 0)
+      return c;
+    crc = updcrc((unsigned)c, crc);
+    hdr[n] = (uint8_t)c;
+  }
+  for (unsigned n = 0; n < 2; n++) {
+    if ((c = zgethex()) < 0)
+      return c;
+    crc = updcrc((unsigned)c, crc);
+  }
+  if (crc & 0xFFFFu)
+    return ERROR;                         /* "Bad CRC" */
+  c = readline(SHORTWAIT);
+  if (c == 015 || c == 0215)              /* throw away a possible CR/LF */
+    (void)readline(SHORTWAIT);
+  if (c == ESCAPE)
+    return ESCAPE;
+  Crc32r = 0;
+  return type;
+}
+
+/* zgethdr: the next header, skipping garbage up to GARBAGE bytes; its
+ * type, or ZCAN after five CANs, or ERROR, TIMEOUT, GCOUNT, ESCAPE. */
+int zgethdr_in(uint8_t *hdr, unsigned timeout_cs)
+{
+  int c, n = GARBAGE, cancount;
+
+  wait_begin(timeout_cs);
+startover:
+  cancount = 5;
+again:
+  switch (c = readline(RXTIMEOUT)) {
+    case RCDO:
+    case TIMEOUT:
+    case ESCAPE:
+      goto fifi;
+    case CAN:
+    gotcan:
+      if (--cancount <= 0) {
+        c = ZCAN;
+        goto fifi;
+      }
+      switch (c = readline(SHORTWAIT)) {
+        case TIMEOUT:
+          goto again;
+        case ZCRCW:
+          c = ERROR;
+          goto fifi;
+        case RCDO:
+        case ESCAPE:
+          goto fifi;
+        default:
+          break;
+        case CAN:
+          if (--cancount <= 0) {
+            c = ZCAN;
+            goto fifi;
+          }
+          goto again;
+      }
+      /* fall through */
+    default:
+    agn2:
+      if (--n == 0) {
+        c = GCOUNT;                       /* "Garbage count exceeded" */
+        goto fifi;
+      }
+      goto startover;
+    case ZPAD | 0200:
+    case ZPAD:
+      break;
+  }
+  cancount = 5;
+splat:
+  switch (c = noxrd7()) {
+    case ZPAD:
+      goto splat;
+    case RCDO:
+    case TIMEOUT:
+    case ESCAPE:
+      goto fifi;
+    default:
+      goto agn2;
+    case ZDLE:
+      break;
+  }
+  switch (c = noxrd7()) {
+    case RCDO:
+    case TIMEOUT:
+    case ESCAPE:
+      goto fifi;
+    case ZBIN:
+      c = zrbhdr(hdr, false);
+      break;
+    case ZBIN32:
+      c = zrbhdr(hdr, true);
+      break;
+    case ZHEX:
+      c = zrhhdr(hdr);
+      break;
+    case CAN:
+      goto gotcan;
+    default:
+      goto agn2;
+  }
+fifi:
+  if (c == GOTCAN)
+    c = ZCAN;
+  else if (c > 0377)
+    c = ERROR;                            /* a ZCRCx where a header byte was */
+  if (c >= 0)
+    last_frame = c;
+  else
+    last_error = c;
+  return c;
+}
+
+int zgethdr(uint8_t *hdr)
+{
+  return zgethdr_in(hdr, RXTIMEOUT);
+}

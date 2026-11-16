@@ -1,0 +1,721 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The LE Security Manager (h.smp), as the initiator, as net/bluetooth/
+ * smp.c runs it (Core Vol 3 Part H):
+ *
+ *   - Pairing Request (3.5.1): IO capability DisplayYesNo (this machine
+ *     shows six digits and takes a yes or no, as c.pair for BR/EDR),
+ *     no OOB, AuthReq bonding, MITM and Secure Connections
+ *     (build_pairing_cmd), key size 16, keys asked of the responder:
+ *     encryption key and identity key (SMP_DIST_ENC_KEY | SMP_DIST_ID_KEY);
+ *   - the method from the responder's IO capability (2.3.5.1, tables
+ *     gen_method and sc_method of smp.c, indexed [remote][local]):
+ *     Just Works, numeric comparison (the user compares), or a passkey
+ *     this machine shows and the device's keyboard types; a method that
+ *     needs typing here is refused (Pairing Failed, Authentication
+ *     Requirements);
+ *   - legacy pairing (2.3.5.5): Mconfirm = c1(TK, Mrand, preq, pres,
+ *     addresses), Pairing Confirm, their confirm, Pairing Random, their
+ *     random checked with c1, STK = s1(TK, Srand, Mrand), LE Enable
+ *     Encryption with the STK (EDIV and Rand 0), then the responder's
+ *     keys (3.6.1): Encryption Information (LTK), Central Identification
+ *     (EDIV, Rand), Identity Information (IRK), Identity Address;
+ *   - LE Secure Connections (2.3.5.6): LE Read Local P-256 Public Key,
+ *     Pairing Public Key both ways; Just Works and numeric comparison:
+ *     their Pairing Confirm Cb, our Pairing Random Na, their Nb, Cb
+ *     checked as f4(PKb, PKa, Nb, 0), Va = g2(PKa, PKb, Na, Nb) shown
+ *     for comparison; passkey entry: twenty rounds of f4 with the bit
+ *     (2.3.5.6.3); then LE Generate DHKey, MacKey and LTK by f5, DHKey
+ *     Check both ways by f6 (2.3.5.6.5), LE Enable Encryption with the
+ *     LTK (EDIV and Rand 0), then the identity keys;
+ *   - the bond kept (c.store): identity address (the one in Identity
+ *     Address Information, else the address connected to), LTK, EDIV,
+ *     Rand, key size, whether authenticated (not Just Works), IRK;
+ *   - later, the link encrypted with the kept LTK (LE Enable
+ *     Encryption; hci_le_start_enc as smp_conn_security does for a
+ *     known key);
+ *   - SMP_TIMEOUT 30 s on every step.
+ *
+ * Random numbers come from the controller (LE Rand, 7.8.23), fetched
+ * into a pool when a pairing is asked for (a command's context), since
+ * the pairing itself runs from event handlers, which cannot wait. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bcm.h"
+#include "bt.h"
+#include "crypto.h"
+#include "hci.h"
+#include "hog.h"
+#include "le.h"
+#include "pair.h"
+#include "smp.h"
+#include "stdio.h"
+#include "store.h"
+#include "string.h"
+
+#define CMD_PAIRING_REQ     0x01u
+#define CMD_PAIRING_RSP     0x02u
+#define CMD_PAIRING_CONFIRM 0x03u
+#define CMD_PAIRING_RANDOM  0x04u
+#define CMD_PAIRING_FAIL    0x05u
+#define CMD_ENCRYPT_INFO    0x06u
+#define CMD_CENTRAL_IDENT   0x07u
+#define CMD_IDENT_INFO      0x08u
+#define CMD_IDENT_ADDR_INFO 0x09u
+#define CMD_SIGN_INFO       0x0Au
+#define CMD_SECURITY_REQ    0x0Bu
+#define CMD_PUBLIC_KEY      0x0Cu
+#define CMD_DHKEY_CHECK     0x0Du
+
+#define IO_DISPLAY_ONLY     0x00u
+#define IO_DISPLAY_YESNO    0x01u
+#define IO_KEYBOARD_ONLY    0x02u
+#define IO_NO_INPUT_OUTPUT  0x03u
+#define IO_KEYBOARD_DISPLAY 0x04u
+
+#define AUTH_BONDING 0x01u
+#define AUTH_MITM    0x04u
+#define AUTH_SC      0x08u
+#define DIST_ENC_KEY 0x01u
+#define DIST_ID_KEY  0x02u
+#define DIST_SIGN    0x04u
+#define DIST_LINK_KEY 0x08u
+
+#define FAIL_PASSKEY_ENTRY  0x01u
+#define FAIL_AUTH_REQ       0x03u
+#define FAIL_CONFIRM        0x04u
+#define FAIL_NOT_SUPPORTED  0x05u
+#define FAIL_UNSPECIFIED    0x08u
+#define FAIL_DHKEY_CHECK    0x0Bu
+#define FAIL_NUMERIC_COMP   0x0Cu
+
+#define OP_LE_RAND               0x2018u
+#define OP_LE_READ_P256_PUBLIC   0x2025u
+#define OP_LE_GENERATE_DHKEY     0x2026u
+
+#define SMP_TIMEOUT_US 30000000u
+
+/* smp.c's methods */
+enum { JUST_WORKS, JUST_CFM, REQ_PASSKEY, CFM_PASSKEY, REQ_OOB, DSP_PASSKEY, OVERLAP };
+
+static const uint8_t gen_method[5][5] = {
+  { JUST_WORKS,  JUST_CFM,    REQ_PASSKEY, JUST_WORKS, REQ_PASSKEY },
+  { JUST_WORKS,  JUST_CFM,    REQ_PASSKEY, JUST_WORKS, REQ_PASSKEY },
+  { CFM_PASSKEY, CFM_PASSKEY, REQ_PASSKEY, JUST_WORKS, CFM_PASSKEY },
+  { JUST_WORKS,  JUST_CFM,    JUST_WORKS,  JUST_WORKS, JUST_CFM    },
+  { CFM_PASSKEY, CFM_PASSKEY, REQ_PASSKEY, JUST_WORKS, OVERLAP     },
+};
+static const uint8_t sc_method[5][5] = {
+  { JUST_WORKS,  JUST_CFM,    REQ_PASSKEY, JUST_WORKS, REQ_PASSKEY },
+  { JUST_WORKS,  CFM_PASSKEY, REQ_PASSKEY, JUST_WORKS, CFM_PASSKEY },
+  { DSP_PASSKEY, DSP_PASSKEY, REQ_PASSKEY, JUST_WORKS, DSP_PASSKEY },
+  { JUST_WORKS,  JUST_CFM,    JUST_WORKS,  JUST_WORKS, JUST_CFM    },
+  { DSP_PASSKEY, CFM_PASSKEY, REQ_PASSKEY, JUST_WORKS, CFM_PASSKEY },
+};
+
+enum {
+  ST_IDLE, ST_WAIT_RSP, ST_WAIT_PUBLIC_KEY, ST_WAIT_CONFIRM, ST_WAIT_RANDOM, ST_WAIT_USER,
+  ST_WAIT_DHKEY, ST_WAIT_DHKEY_CHECK, ST_WAIT_ENCRYPT, ST_WAIT_KEYS, ST_DONE
+};
+
+#define POOL 16 + 16 + 20 * 16              /* Mrand or Na, a passkey, twenty round nonces */
+
+static struct {
+  int       state;
+  leconn_t *c;
+  bool      sc, initiator_sent_random;
+  uint8_t   method;
+  uint8_t   preq[7], pres[7];
+  uint8_t   tk[16];                         /* legacy TK; SC: the LTK once made */
+  uint8_t   prnd[16], rrnd[16];             /* our random, theirs */
+  uint8_t   pcnf[16];                       /* their confirm */
+  uint8_t   local_pk[64], remote_pk[64], dhkey[32], mackey[16];
+  bool      have_local_pk, have_remote_pk;
+  uint32_t  passkey;
+  unsigned  round;                          /* passkey entry: 0 to 19 */
+  uint8_t   key_size, remote_key_dist;
+  lebond_t  bond;                           /* being filled */
+  uint64_t  since;
+  char      message[96];
+} s;
+
+static struct {
+  uint8_t  bytes[POOL];
+  unsigned used;
+  bool     filled;
+} pool;
+
+static struct {
+  int      kind;
+  uint32_t number;
+  bdaddr_t addr;
+} pending;
+
+static void send(uint8_t code, const uint8_t *p, size_t n)
+{
+  uint8_t f[65];
+
+  f[0] = code;
+  memcpy(f + 1, p, n);
+  (void)le_send(s.c, LE_CID_SMP, f, 1 + n);
+  s.since = bt_now_us();
+}
+
+static void fail(uint8_t reason, const char *why)
+{
+  char t[BDADDR_TEXT];
+
+  if (s.c != NULL) {
+    bt_addr_text(&s.c->peer.addr, t);
+    bt_log("SMP: pairing with %s failed: %s", t, why);
+    if (reason != 0)
+      send(CMD_PAIRING_FAIL, &reason, 1);
+  }
+  snprintf(s.message, sizeof s.message, "%s", why);
+  pending.kind = PAIR_NOTHING;
+  s.state = ST_IDLE;
+  hog_smp_done(s.c, false);
+  s.c = NULL;
+}
+
+static bool random_bytes(uint8_t *out, size_t n)
+{
+  if (!pool.filled || pool.used + n > sizeof pool.bytes)
+    return false;
+  memcpy(out, pool.bytes + pool.used, n);
+  pool.used += n;
+  return true;
+}
+
+/* LE Rand, eight bytes a call, until the pool is full: from a command's
+ * context only. */
+void smp_prepare(void)
+{
+  uint8_t r[9];
+  size_t  got = 0;
+
+  pool.used = 0;
+  pool.filled = false;
+  for (unsigned i = 0; i < sizeof pool.bytes; i += 8) {
+    if (hci_cmd_sync(OP_LE_RAND, NULL, 0, r, sizeof r, &got, 2000) != 0 || got < 9)
+      return;
+    memcpy(pool.bytes + i, r + 1, 8);
+  }
+  pool.filled = true;
+}
+
+int smp_pending(uint32_t *number, bdaddr_t *a)
+{
+  if (number != NULL)
+    *number = pending.number;
+  if (a != NULL)
+    *a = pending.addr;
+  return pending.kind;
+}
+
+bool smp_busy(const bdaddr_t *a)
+{
+  return s.state != ST_IDLE && s.c != NULL &&
+         (a == NULL || bt_addr_equal(&s.c->peer.addr, a) || bt_addr_equal(&s.c->identity.addr, a));
+}
+
+/* --- the addresses, as f5/f6 and c1 take them --------------------------- */
+
+static void our_address(uint8_t a[7])
+{
+  memcpy(a, bcm.addr.b, 6);
+  a[6] = LE_ADDR_PUBLIC;
+}
+
+static void their_address(uint8_t b[7])
+{
+  memcpy(b, s.c->peer.addr.b, 6);
+  b[6] = s.c->peer.type;
+}
+
+/* --- the start -------------------------------------------------------- */
+
+bool smp_pair(leconn_t *c)
+{
+  uint8_t req[6];
+
+  if (c == NULL || c->state != LE_UP || s.state != ST_IDLE)
+    return false;
+  if (!pool.filled) {
+    bt_log("SMP: no random numbers were fetched (smp_prepare): cannot pair");
+    return false;
+  }
+  memset(&s, 0, sizeof s);
+  s.c = c;
+  s.since = bt_now_us();
+  req[0] = IO_DISPLAY_YESNO;
+  req[1] = 0;                               /* OOB not present */
+  req[2] = AUTH_BONDING | AUTH_MITM | AUTH_SC;
+  req[3] = 16;                              /* max key size */
+  req[4] = 0;                               /* initiator distributes nothing */
+  req[5] = DIST_ENC_KEY | DIST_ID_KEY;      /* the responder's keys wanted */
+  /* preq and pres are the whole PDUs, opcode first, as c1 and f6 take
+   * them (smp.c: "smp->preq[0] = SMP_CMD_PAIRING_REQ") */
+  s.preq[0] = CMD_PAIRING_REQ;
+  memcpy(s.preq + 1, req, 6);
+  s.state = ST_WAIT_RSP;
+  snprintf(s.message, sizeof s.message, "pairing request sent");
+  send(CMD_PAIRING_REQ, req, 6);
+  return true;
+}
+
+bool smp_encrypt_with_stored(leconn_t *c)
+{
+  lebond_t *b = store_le_find(&c->identity.addr);
+
+  if (b == NULL)
+    return false;
+  return le_start_encryption(c, b->ltk, b->ediv, b->rand);
+}
+
+/* --- legacy ------------------------------------------------------------- */
+
+static void legacy_confirm(void)
+{
+  uint8_t a[7], b[7], cfm[16];
+
+  our_address(a);
+  their_address(b);
+  smp_c1(s.tk, s.prnd, s.preq, s.pres, a[6], a, b[6], b, cfm);
+  s.state = ST_WAIT_CONFIRM;
+  send(CMD_PAIRING_CONFIRM, cfm, 16);
+}
+
+static void legacy_random_in(void)
+{
+  uint8_t a[7], b[7], cfm[16], stk[16], zero[8];
+
+  our_address(a);
+  their_address(b);
+  smp_c1(s.tk, s.rrnd, s.preq, s.pres, a[6], a, b[6], b, cfm);
+  if (memcmp(cfm, s.pcnf, 16) != 0) {
+    fail(FAIL_CONFIRM, "confirm values do not match");
+    return;
+  }
+  smp_s1(s.tk, s.rrnd, s.prnd, stk);
+  memset(stk + s.key_size, 0, 16 - s.key_size);
+  memset(zero, 0, 8);
+  s.state = ST_WAIT_ENCRYPT;
+  snprintf(s.message, sizeof s.message, "confirmed; encrypting with the short term key");
+  (void)le_start_encryption(s.c, stk, 0, zero);
+}
+
+/* --- secure connections ------------------------------------------------- */
+
+static void sc_after_public_keys(void)
+{
+  if (s.method == DSP_PASSKEY) {
+    /* twenty rounds, each a Pairing Confirm from us first (sc_passkey_round) */
+    uint8_t cfm[16], r = (uint8_t)(0x80u | ((s.passkey >> s.round) & 1u));
+    if (!random_bytes(s.prnd, 16)) {
+      fail(FAIL_UNSPECIFIED, "out of random numbers");
+      return;
+    }
+    smp_f4(s.local_pk, s.remote_pk, s.prnd, r, cfm);
+    s.state = ST_WAIT_CONFIRM;
+    send(CMD_PAIRING_CONFIRM, cfm, 16);
+    return;
+  }
+  /* Just Works and numeric comparison: the responder confirms first */
+  s.state = ST_WAIT_CONFIRM;
+}
+
+static void sc_dhkey(void)
+{
+  s.state = ST_WAIT_DHKEY;
+  (void)hci_cmd(OP_LE_GENERATE_DHKEY, s.remote_pk, 64);
+}
+
+/* r for f6: the passkey as a 128-bit number, or 0 (sc_dhkey_check). */
+static void passkey_r(uint8_t r[16])
+{
+  memset(r, 0, 16);
+  if (s.method == DSP_PASSKEY || s.method == REQ_PASSKEY) {
+    r[0] = (uint8_t)s.passkey;
+    r[1] = (uint8_t)(s.passkey >> 8);
+    r[2] = (uint8_t)(s.passkey >> 16);
+    r[3] = (uint8_t)(s.passkey >> 24);
+  }
+}
+
+static void sc_dhkey_check(void)
+{
+  uint8_t a[7], b[7], r[16], io[3], e[16];
+
+  our_address(a);
+  their_address(b);
+  smp_f5(s.dhkey, s.prnd, s.rrnd, a, b, s.mackey, s.tk);
+  passkey_r(r);
+  memcpy(io, s.preq + 1, 3);                /* our IO capability, OOB flag, AuthReq */
+  smp_f6(s.mackey, s.prnd, s.rrnd, r, io, a, b, e);
+  s.state = ST_WAIT_DHKEY_CHECK;
+  send(CMD_DHKEY_CHECK, e, 16);
+}
+
+static void sc_random_in(void)
+{
+  uint8_t cfm[16];
+
+  if (s.method == DSP_PASSKEY) {
+    uint8_t r = (uint8_t)(0x80u | ((s.passkey >> s.round) & 1u));
+    smp_f4(s.remote_pk, s.local_pk, s.rrnd, r, cfm);
+    if (memcmp(cfm, s.pcnf, 16) != 0) {
+      fail(FAIL_PASSKEY_ENTRY, "passkey round failed: the digits typed were wrong");
+      return;
+    }
+    if (++s.round < 20) {
+      sc_after_public_keys();
+      return;
+    }
+    sc_dhkey();
+    return;
+  }
+  smp_f4(s.remote_pk, s.local_pk, s.rrnd, 0, cfm);
+  if (memcmp(cfm, s.pcnf, 16) != 0) {
+    fail(FAIL_CONFIRM, "confirm value does not match");
+    return;
+  }
+  if (s.method == CFM_PASSKEY) {            /* numeric comparison */
+    uint32_t v = smp_g2(s.local_pk, s.remote_pk, s.prnd, s.rrnd);
+    char     t[BDADDR_TEXT];
+    pending.kind = PAIR_COMPARE;
+    pending.number = v;
+    pending.addr = s.c->peer.addr;
+    s.state = ST_WAIT_USER;
+    bt_addr_text(&s.c->peer.addr, t);
+    bt_log("SMP: %s: numeric comparison %06u, waiting for the user", t, (unsigned)v);
+    snprintf(s.message, sizeof s.message, "does the device show %06u? (*BTConfirm Yes or No)",
+             (unsigned)v);
+    return;
+  }
+  sc_dhkey();
+}
+
+void smp_answer(bool yes)
+{
+  if (pending.kind != PAIR_COMPARE || s.state != ST_WAIT_USER)
+    return;
+  pending.kind = PAIR_NOTHING;
+  if (!yes) {
+    fail(FAIL_NUMERIC_COMP, "refused by the user");
+    return;
+  }
+  snprintf(s.message, sizeof s.message, "confirmed, finishing");
+  sc_dhkey();
+}
+
+/* --- the responder's keys ---------------------------------------------- */
+
+static void keys_done(void)
+{
+  char t[BDADDR_TEXT];
+
+  if (!s.bond.used) {                       /* no identity address given: the one connected to */
+    s.bond.addr = s.c->peer.addr;
+    s.bond.addr_type = s.c->peer.type;
+    s.bond.used = true;
+  }
+  s.c->identity.addr = s.bond.addr;
+  s.c->identity.type = s.bond.addr_type;
+  s.bond.key_size = s.key_size;
+  s.bond.authenticated = s.method != JUST_WORKS && s.method != JUST_CFM;
+  if (s.sc) {
+    memcpy(s.bond.ltk, s.tk, 16);
+    s.bond.ediv = 0;
+    memset(s.bond.rand, 0, 8);
+  }
+  store_le_keep(&s.bond);
+  bt_addr_text(&s.bond.addr, t);
+  bt_log("SMP: bonded with %s (%s, %s, key size %u%s)", t, s.sc ? "secure connections" : "legacy",
+         s.bond.authenticated ? "authenticated" : "unauthenticated", s.key_size,
+         s.bond.has_irk ? ", IRK kept" : "");
+  snprintf(s.message, sizeof s.message, "paired");
+  s.state = ST_DONE;
+  pending.kind = PAIR_NOTHING;
+  hog_smp_done(s.c, true);
+  s.state = ST_IDLE;
+  s.c = NULL;
+}
+
+static void encrypted_now(void)
+{
+  if (s.remote_key_dist == 0) {
+    keys_done();
+    return;
+  }
+  s.state = ST_WAIT_KEYS;
+  snprintf(s.message, sizeof s.message, "encrypted; receiving the device's keys");
+}
+
+/* --- PDUs in ------------------------------------------------------------ */
+
+void smp_in(leconn_t *c, const uint8_t *p, size_t n)
+{
+  if (n < 1)
+    return;
+  if (p[0] == CMD_SECURITY_REQ) {
+    /* A bonded device asking for encryption: the kept key; else a
+     * pairing if one was asked for (smp_cmd_security_req). */
+    if (store_le_find(&c->identity.addr) != NULL)
+      (void)smp_encrypt_with_stored(c);
+    else
+      bt_log("SMP: the device asks for security and no key is kept: pair it first");
+    return;
+  }
+  if (s.c != c) {
+    if (p[0] != CMD_PAIRING_FAIL) {
+      uint8_t f[2] = { CMD_PAIRING_FAIL, FAIL_NOT_SUPPORTED };
+      (void)le_send(c, LE_CID_SMP, f, 2);
+    }
+    return;
+  }
+  s.since = bt_now_us();
+  switch (p[0]) {
+  case CMD_PAIRING_FAIL:
+    fail(0, n >= 2 ? (p[1] == FAIL_AUTH_REQ ? "the device refuses our authentication requirements"
+                                             : "the device gave up") : "the device gave up");
+    break;
+  case CMD_PAIRING_RSP: {
+    uint8_t remote_io, auth;
+    if (n < 7 || s.state != ST_WAIT_RSP)
+      break;
+    memcpy(s.pres, p, 7);
+    remote_io = p[1];
+    auth = p[3];
+    s.key_size = p[4] < 16 ? p[4] : 16;
+    if (s.key_size < 7) {
+      fail(0x06u, "encryption key size too small");
+      break;
+    }
+    s.remote_key_dist = (uint8_t)(p[6] & (DIST_ENC_KEY | DIST_ID_KEY));
+    s.sc = (auth & AUTH_SC) != 0;
+    if (s.sc)
+      s.remote_key_dist &= (uint8_t)~DIST_ENC_KEY;   /* SMP_SC_NO_DIST: the LTK is computed */
+    if (remote_io > IO_KEYBOARD_DISPLAY)
+      s.method = JUST_CFM;
+    else if ((auth & AUTH_MITM) || (s.preq[3] & AUTH_MITM))
+      s.method = s.sc ? sc_method[remote_io][IO_DISPLAY_YESNO] : gen_method[remote_io][IO_DISPLAY_YESNO];
+    else
+      s.method = JUST_WORKS;
+    if (s.method == JUST_CFM)               /* "Don't confirm locally initiated pairing attempts" */
+      s.method = JUST_WORKS;
+    if (s.method == REQ_PASSKEY || s.method == OVERLAP || s.method == REQ_OOB) {
+      fail(FAIL_AUTH_REQ, "the device would have this machine type its passkey: not supported");
+      break;
+    }
+    if (!random_bytes(s.prnd, 16)) {
+      fail(FAIL_UNSPECIFIED, "out of random numbers");
+      break;
+    }
+    if (s.method == CFM_PASSKEY && !s.sc) { /* legacy: a passkey shown here, typed there */
+      uint8_t r[4];
+      char    t[BDADDR_TEXT];
+      (void)random_bytes(r, 4);
+      s.passkey = ((uint32_t)r[0] | (uint32_t)r[1] << 8 | (uint32_t)r[2] << 16 | (uint32_t)r[3] << 24) % 1000000u;
+      memset(s.tk, 0, 16);
+      put16(s.tk, (unsigned)(s.passkey & 0xFFFFu));
+      s.tk[2] = (uint8_t)(s.passkey >> 16);
+      pending.kind = PAIR_PASSKEY;
+      pending.number = s.passkey;
+      pending.addr = s.c->peer.addr;
+      bt_addr_text(&s.c->peer.addr, t);
+      bt_log("SMP: %s: passkey %06u to be typed on it", t, (unsigned)s.passkey);
+      snprintf(s.message, sizeof s.message, "type %06u on the device, then Return", (unsigned)s.passkey);
+    } else if (!s.sc) {
+      memset(s.tk, 0, 16);                  /* Just Works */
+    }
+    if (s.sc) {
+      if (s.method == DSP_PASSKEY) {
+        uint8_t r[4];
+        char    t[BDADDR_TEXT];
+        (void)random_bytes(r, 4);
+        s.passkey = ((uint32_t)r[0] | (uint32_t)r[1] << 8 | (uint32_t)r[2] << 16 | (uint32_t)r[3] << 24) % 1000000u;
+        pending.kind = PAIR_PASSKEY;
+        pending.number = s.passkey;
+        pending.addr = s.c->peer.addr;
+        bt_addr_text(&s.c->peer.addr, t);
+        bt_log("SMP: %s: passkey %06u to be typed on it", t, (unsigned)s.passkey);
+        snprintf(s.message, sizeof s.message, "type %06u on the device, then Return", (unsigned)s.passkey);
+      }
+      s.state = ST_WAIT_PUBLIC_KEY;
+      (void)hci_cmd(OP_LE_READ_P256_PUBLIC, NULL, 0);
+      break;
+    }
+    legacy_confirm();
+    break;
+  }
+  case CMD_PUBLIC_KEY:
+    if (n < 65 || !s.sc)
+      break;
+    memcpy(s.remote_pk, p + 1, 64);
+    s.have_remote_pk = true;
+    if (s.have_local_pk && s.state == ST_WAIT_PUBLIC_KEY)
+      sc_after_public_keys();
+    break;
+  case CMD_PAIRING_CONFIRM:
+    if (n < 17 || s.state != ST_WAIT_CONFIRM)
+      break;
+    memcpy(s.pcnf, p + 1, 16);
+    s.state = ST_WAIT_RANDOM;
+    send(CMD_PAIRING_RANDOM, s.prnd, 16);
+    break;
+  case CMD_PAIRING_RANDOM:
+    if (n < 17 || s.state != ST_WAIT_RANDOM)
+      break;
+    memcpy(s.rrnd, p + 1, 16);
+    if (s.sc)
+      sc_random_in();
+    else
+      legacy_random_in();
+    break;
+  case CMD_DHKEY_CHECK: {
+    uint8_t a[7], b[7], r[16], io[3], e[16], zero[8];
+    if (n < 17 || s.state != ST_WAIT_DHKEY_CHECK)
+      break;
+    our_address(a);
+    their_address(b);
+    passkey_r(r);
+    memcpy(io, s.pres + 1, 3);
+    smp_f6(s.mackey, s.rrnd, s.prnd, r, io, b, a, e);
+    if (memcmp(e, p + 1, 16) != 0) {
+      fail(FAIL_DHKEY_CHECK, "DHKey check failed");
+      break;
+    }
+    memset(zero, 0, 8);
+    memset(s.tk + s.key_size, 0, 16 - s.key_size);
+    s.state = ST_WAIT_ENCRYPT;
+    snprintf(s.message, sizeof s.message, "keys agreed; encrypting");
+    (void)le_start_encryption(s.c, s.tk, 0, zero);
+    break;
+  }
+  case CMD_ENCRYPT_INFO:
+    if (n < 17 || s.state != ST_WAIT_KEYS)
+      break;
+    memcpy(s.bond.ltk, p + 1, 16);
+    break;
+  case CMD_CENTRAL_IDENT:
+    if (n < 11 || s.state != ST_WAIT_KEYS)
+      break;
+    s.bond.ediv = get16(p + 1);
+    memcpy(s.bond.rand, p + 3, 8);
+    s.remote_key_dist &= (uint8_t)~DIST_ENC_KEY;
+    if (s.remote_key_dist == 0)
+      keys_done();
+    break;
+  case CMD_IDENT_INFO:
+    if (n < 17 || s.state != ST_WAIT_KEYS)
+      break;
+    memcpy(s.bond.irk, p + 1, 16);
+    s.bond.has_irk = true;
+    break;
+  case CMD_IDENT_ADDR_INFO: {
+    bdaddr_t id;
+    if (n < 8 || s.state != ST_WAIT_KEYS)
+      break;
+    memcpy(id.b, p + 2, 6);
+    /* smp_cmd_ident_addr_info: an empty address, or one that is not an
+     * identity address (public, or static random: top bits 11), is no
+     * identity: the IRK is dropped */
+    if ((id.b[0] | id.b[1] | id.b[2] | id.b[3] | id.b[4] | id.b[5]) == 0 ||
+        (p[1] == LE_ADDR_RANDOM && (id.b[5] & 0xC0u) != 0xC0u)) {
+      bt_log("SMP: ignoring IRK with no identity address");
+      s.bond.has_irk = false;
+    } else {
+      s.bond.addr = id;
+      s.bond.addr_type = p[1];
+      s.bond.used = true;
+    }
+    s.remote_key_dist &= (uint8_t)~DIST_ID_KEY;
+    if (s.remote_key_dist == 0)
+      keys_done();
+    break;
+  }
+  case CMD_SIGN_INFO:
+    break;
+  default:
+    break;
+  }
+}
+
+/* --- from c.le ----------------------------------------------------------- */
+
+void smp_le_connected(leconn_t *c)
+{
+  (void)c;
+}
+
+void smp_le_disconnected(leconn_t *c)
+{
+  if (s.c == c && s.state != ST_IDLE)
+    fail(0, "disconnected before the pairing finished");
+}
+
+void smp_le_encrypted(leconn_t *c, uint8_t status)
+{
+  if (s.c != c || s.state != ST_WAIT_ENCRYPT)
+    return;
+  if (status != 0) {
+    char m[64];
+    snprintf(m, sizeof m, "encryption failed (HCI status &%02X)", status);
+    fail(0, m);
+    return;
+  }
+  encrypted_now();
+}
+
+void smp_le_event(uint8_t subevent, const uint8_t *e, size_t n)
+{
+  if (s.c == NULL)
+    return;
+  if (subevent == 0x08u) {                  /* Read Local P-256 Public Key Complete: status, key */
+    if (n < 65 || e[0] != 0) {
+      fail(FAIL_UNSPECIFIED, "the chip would not make a P-256 key");
+      return;
+    }
+    memcpy(s.local_pk, e + 1, 64);
+    s.have_local_pk = true;
+    send(CMD_PUBLIC_KEY, s.local_pk, 64);
+    if (s.have_remote_pk && s.state == ST_WAIT_PUBLIC_KEY)
+      sc_after_public_keys();
+  } else if (subevent == 0x09u) {           /* Generate DHKey Complete: status, key */
+    if (n < 33 || e[0] != 0 || s.state != ST_WAIT_DHKEY) {
+      fail(FAIL_DHKEY_CHECK, "the chip would not compute the DHKey");
+      return;
+    }
+    memcpy(s.dhkey, e + 1, 32);
+    sc_dhkey_check();
+  }
+}
+
+void smp_after_pump(void)
+{
+  if (s.state != ST_IDLE && s.state != ST_DONE && bt_now_us() - s.since > SMP_TIMEOUT_US)
+    fail(0, "timed out (30 s)");
+}
+
+const char *smp_message(void)
+{
+  return s.message;
+}

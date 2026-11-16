@@ -46,12 +46,16 @@
 #include <stdint.h>
 
 #include "block.h"
+#include "blockcache.h"
 #include "area.h"
 #include "kmessages.h"
 #include "log.h"
+#include "module.h"
 #include "mutex.h"
+#include "services.h"
 #include "stdio.h"
 #include "string.h"
+#include "thread.h"
 #include "vfsfile.h"
 
 /* How many partitions are taken from one device.  MBR's four primaries
@@ -73,8 +77,15 @@ struct block_device {
   uint32_t              flags;
   uint32_t              partition;   /* 0 for the whole device */
   uint32_t              type;        /* as the partition table gives it */
-  unsigned              uses;        /* mounts and holders */
+  /* A whole device's: set once it is being removed, after which every
+   * read and write of it or its partitions is refused; and how many reads
+   * and writes are inside it, which block_remove waits to reach 0 before
+   * the device's memory goes. */
+  bool                  leaving;     /* block_remove has it: once only */
+  bool                  gone;
+  unsigned              busy;
   block_device_t       *next;
+  blockcache_dev_t      cache;       /* a whole device's sector cache (c.blockcache) */
 };
 
 static block_device_t *all;
@@ -88,10 +99,13 @@ static const os_error_t *block_error(unsigned number, const char *text)
 }
 
 #define ErrorNumber_BadBlockDriver 0x449
-#define ErrorNumber_BlockInUse     0x44A
 #define ErrorNumber_BadBlockRange  0x44B
 #define ErrorNumber_BlockReadOnly  0x44C
 #define ErrorNumber_TooManyBlocks  0x44D
+
+/* FileCore's DiscNotPresent (FileSys.FileCore hdr.FileCoreErr:125), as
+ * the kernel's own number: a read of a device that has been taken out. */
+#define ErrorNumber_BlockGone      0x4D5
 
 /* --- the list ------------------------------------------------------------- */
 
@@ -120,6 +134,8 @@ static unsigned free_number(const char *kind)
   return 100;
 }
 
+static const void *loop_read(void *handle, uint64_t sector, uint32_t count, void *to);
+
 static block_device_t *make(const block_driver_t *driver, block_device_t *whole,
                             const char *name, uint64_t start, uint64_t sectors,
                             uint32_t partition, uint32_t type)
@@ -138,6 +154,10 @@ static block_device_t *make(const block_driver_t *driver, block_device_t *whole,
   d->flags = driver->flags;
   d->partition = partition;
   d->type = type;
+  /* Every whole device but a loop goes through the cache: a loop's
+   * sectors are a file, whose own device is cached already. */
+  if (d->whole == d)
+    blockcache_init(&d->cache, driver, driver->read != loop_read);
   d->next = all;
   all = d;
   return d;
@@ -157,6 +177,31 @@ static const os_error_t *within(const block_device_t *d, uint64_t sector, uint32
   return NULL;
 }
 
+/* In and out of a device for one read or write: refused once it is
+ * going, and counted while inside, so that block_remove knows when the
+ * last one has left and its memory can go. */
+static bool enter(block_device_t *d)
+{
+  block_device_t *whole = d->whole;
+
+  __atomic_add_fetch(&whole->busy, 1u, __ATOMIC_ACQ_REL);
+  if (__atomic_load_n(&whole->gone, __ATOMIC_ACQUIRE)) {
+    __atomic_sub_fetch(&whole->busy, 1u, __ATOMIC_ACQ_REL);
+    return false;
+  }
+  return true;
+}
+
+static void leave(block_device_t *d)
+{
+  __atomic_sub_fetch(&d->whole->busy, 1u, __ATOMIC_ACQ_REL);
+}
+
+static const os_error_t *gone_error(void)
+{
+  return block_error(ErrorNumber_BlockGone, "DiscNotPresent:Disc not present");
+}
+
 const os_error_t *block_read(block_device_t *d, uint64_t sector, uint32_t count, void *to)
 {
   const os_error_t *e;
@@ -167,7 +212,11 @@ const os_error_t *block_read(block_device_t *d, uint64_t sector, uint32_t count,
     return e;
   if (count == 0)
     return NULL;
-  return d->driver->read(d->driver->handle, d->start + sector, count, to);
+  if (!enter(d))
+    return gone_error();
+  e = blockcache_read(&d->whole->cache, d->start + sector, count, to);
+  leave(d);
+  return e;
 }
 
 const os_error_t *block_write(block_device_t *d, uint64_t sector, uint32_t count,
@@ -183,7 +232,26 @@ const os_error_t *block_write(block_device_t *d, uint64_t sector, uint32_t count
     return e;
   if (count == 0)
     return NULL;
-  return d->driver->write(d->driver->handle, d->start + sector, count, from);
+  if (!enter(d))
+    return gone_error();
+  e = blockcache_write(&d->whole->cache, d->start + sector, count, from);
+  leave(d);
+  return e;
+}
+
+/* Write back what the cache holds for d's whole device, or for every
+ * device if d is NULL (OS_VFS 43, VFS_BlockFlush; OS_Reset; *Reboot). */
+const os_error_t *block_flush(block_device_t *d)
+{
+  const os_error_t *e;
+
+  if (d == NULL)
+    return blockcache_flush(NULL);
+  if (!enter(d))
+    return gone_error();
+  e = blockcache_flush(&d->whole->cache);
+  leave(d);
+  return e;
 }
 
 /* --- partition tables ----------------------------------------------------- */
@@ -348,6 +416,61 @@ const os_error_t *block_scan(block_device_t *whole)
 
 /* --- adding and removing -------------------------------------------------- */
 
+/* Telling the modules.  RISC OS has always announced hardware coming and
+ * going with a service call, and the 32-bit discs did it this way too:
+ * SCSIDriver issues Service_SCSIAttached and Service_SCSIDetached, and
+ * SCSIFS mounts or dismounts on them (FileSys.SCSIFS.SCSIFS s.ScsiFs05,
+ * ServiceAttachDetach; s.ScsiFs20, DoDismount); SDIODriver does the same
+ * with Service_SDIOUnitAttached and Service_SDIOUnitDetached, which SDFS
+ * answers (FileSys.SDFS.SDFS c.module, module_service).  Those name a
+ * SCSI id or an SDIO slot; what there is here is a block device, so the
+ * block layer has two of its own (h.services, Doc.Interface.Discs):
+ *
+ *   Service_BlockDeviceAdded    R2 the device, R3 the whole device
+ *   Service_BlockDeviceRemoved  R2 the device, R3 the whole device
+ *
+ * One for each device: the whole one first and then each partition in
+ * order when it comes, each partition and then the whole one when it
+ * goes.  R2 is what OS_VFS 34 and 35 give (VFS_BlockInfo names it), and
+ * R3 is R2 for a whole device.  They are issued from the thread that
+ * added or is removing the device and outside this layer's lock, so a
+ * format driver may read the device in the call, as mounting it needs.
+ * Removed comes before the device goes, while it can still be named;
+ * once the call returns nothing may be holding it. */
+static void announce(block_device_t *whole, uint32_t service)
+{
+  block_device_t *parts[PARTITIONS_MAX + 1];
+  unsigned        n = 0;
+
+  mutex_lock(&lock);
+  for (block_device_t *d = all; d != NULL && n < PARTITIONS_MAX + 1; d = d->next)
+    if (d->whole == whole)
+      parts[n++] = d;
+  mutex_unlock(&lock);
+
+  /* In partition order, the whole device being partition 0. */
+  for (unsigned i = 1; i < n; i++) {
+    block_device_t *d = parts[i];
+    unsigned        j = i;
+    while (j > 0 && parts[j - 1]->partition > d->partition) {
+      parts[j] = parts[j - 1];
+      j--;
+    }
+    parts[j] = d;
+  }
+
+  for (unsigned k = 0; k < n; k++) {
+    block_device_t *d = parts[service == Service_BlockDeviceRemoved ? n - 1 - k : k];
+    uint64_t        regs[10] = { 0 };
+
+    regs[1] = service;
+    regs[2] = (uint64_t)(uintptr_t)d;
+    regs[3] = (uint64_t)(uintptr_t)whole;
+    module_service(regs);
+  }
+}
+
+
 const os_error_t *block_add(const block_driver_t *driver, block_device_t **out)
 {
   block_device_t *d;
@@ -389,33 +512,69 @@ const os_error_t *block_add(const block_driver_t *driver, block_device_t **out)
   (void)block_scan(d);
   if (out != NULL)
     *out = d;
+  announce(d, Service_BlockDeviceAdded);
   return NULL;
 }
+
+/* How long the last reads and writes of a device that is going are
+ * waited for.  A USB transfer to a stick that has been pulled out is
+ * cancelled at once or times out (USB c.usbdi, usbd_transfer), so this
+ * is far more than is ever needed; past it the device's memory is kept
+ * rather than freed under somebody. */
+#define REMOVE_WAIT_CS 3000u
 
 const os_error_t *block_remove(block_device_t *whole)
 {
   block_device_t **at;
+  bool             known = false;
+  unsigned         waited = 0;
 
   if (whole == NULL)
     return NULL;
   mutex_lock(&lock);
   for (block_device_t *d = all; d != NULL; d = d->next)
-    if (d->whole == whole && d->uses != 0) {
-      mutex_unlock(&lock);
-      return block_error(ErrorNumber_BlockInUse,
-                         "BlockInUse:That device is in use");
+    if (d == whole && d->whole == d && !d->leaving) {
+      d->leaving = true;
+      known = true;
     }
+  mutex_unlock(&lock);
+  if (!known)
+    return block_error(ErrorNumber_BadBlockDriver, "BlockDriver:Not a block device");
+
+  /* Whatever is mounted on it lets go first (FATFS, ADFS), while the
+   * driver is still there: a stick taken out of the machine reads as an
+   * error by now, and one whose driver is being killed still reads. */
+  announce(whole, Service_BlockDeviceRemoved);
+  klog("block: %s removed", whole->name);
+
+  /* Nothing new gets in, and what is inside is waited for. */
+  __atomic_store_n(&whole->gone, true, __ATOMIC_RELEASE);
+  while (__atomic_load_n(&whole->busy, __ATOMIC_ACQUIRE) != 0 && waited < REMOVE_WAIT_CS) {
+    thread_sleep(1);
+    waited++;
+  }
+
+  /* What is waiting to be written goes now, while the driver is still
+   * there to take it; to a disc that has been taken out it fails, and
+   * the cache says what was lost. */
+  blockcache_forget(&whole->cache);
+
+  mutex_lock(&lock);
   at = &all;
   while (*at != NULL) {
     if ((*at)->whole == whole) {
       block_device_t *gone = *at;
       *at = gone->next;
-      (void)area_free(&area_system_heap, gone);
+      if (waited < REMOVE_WAIT_CS)
+        (void)area_free(&area_system_heap, gone);
     } else {
       at = &(*at)->next;
     }
   }
   mutex_unlock(&lock);
+  if (waited >= REMOVE_WAIT_CS)
+    klog("block: %s was still busy after %u cs; its memory is kept", whole->name,
+         REMOVE_WAIT_CS);
   return NULL;
 }
 
@@ -427,7 +586,7 @@ block_device_t *block_find(const char *name)
     return NULL;
   mutex_lock(&lock);
   for (d = all; d != NULL; d = d->next)
-    if (strcmp(d->name, name) == 0)
+    if (strcmp(d->name, name) == 0 && !d->whole->leaving)
       break;
   mutex_unlock(&lock);
   return d;
@@ -437,10 +596,19 @@ block_device_t *block_next(block_device_t *from)
 {
   block_device_t *d;
 
+  /* One that is being removed is not offered: whatever is looking for
+   * something to mount would only find it gone. */
   mutex_lock(&lock);
   d = from == NULL ? all : from->next;
+  while (d != NULL && d->whole->leaving)
+    d = d->next;
   mutex_unlock(&lock);
   return d;
+}
+
+block_device_t *block_whole(const block_device_t *d)
+{
+  return d == NULL ? NULL : d->whole;
 }
 
 void block_info(const block_device_t *d, block_info_t *info)

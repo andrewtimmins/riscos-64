@@ -1,0 +1,738 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: BootCommands, the commands RISC OS's !Boot is written in.
+ *
+ * A port of RISC OS 5.30's module (Programmer.BootCmds c.main and
+ * c.repeatcmd), routine by routine; each says which it is.  What differs,
+ * and why:
+ *
+ *   - *IfThere, *LoadCMOS and *SaveCMOS are the kernel's (Kernel
+ *     c.commands), so they are not here.
+ *   - *Repeat runs in the module.  The original runs a separate program,
+ *     Resources:$.Resources.BootCmds.Repeat, "since it is then running in
+ *     USR mode and handlers work"; a module command here already runs on
+ *     its caller's thread with the caller's handlers (Doc.Interface.
+ *     Programs), so the program's body (c.repeatcmd, main) is here as a
+ *     routine.  With -tasks it starts each command with Wimp_StartTask
+ *     from the caller, which is the task that ran *Repeat (*Filer_Boot of
+ *     !Boot from the Filer), where the original made itself a task first.
+ *     The progress bar (BootFX_BarUpdate) is not here: there is no
+ *     BootFX; the original ignores its errors too.
+ *   - Memory: a program's memory here is its own address space, paged in
+ *     as it is used, and the RMA grows as claims need it (Kernel c.area);
+ *     there is no free pool to move memory to or from.  So *FreePool,
+ *     *AppSlot and *ShrinkRMA have nothing to move, *AddToRMA has nothing
+ *     to add ahead of time, and *AppSize's move is attempted and its
+ *     failure ignored, as the original ignores it.  Each succeeds, which
+ *     is what !Boot.Utils.BootRun needs of them.
+ *   - *AddApp sees whether an application is already in Resources:$.Apps
+ *     with Territory_Collate, ignoring case, as the original does (an
+ *     error from it ends the command, as there).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "BootCmdsHdr.h"
+
+#define CLI_LIMIT      1024u            /* os_CLI_LIMIT_RO4 + 1 */
+#define NAME_LIMIT     256u             /* os_FILE_NAME_LIMIT + 1 */
+#define RES_APP_PATH   "Resources:$.Apps"
+#define X_ENVVAR       "X$Error"
+#define ERROR_BASE     0x81F300u        /* ErrorBase_BootCommands (hdr.NewErrors) */
+#define FLAG_C         (1ul << 29)
+
+enum { BC_ADD_APP, BC_APP_SIZE, BC_DO, BC_REPEAT, BC_SAFE_LOGON, BC_APP_PATH,
+       BC_PREP_PATH, BC_REM_PATH, BC_CANONICAL, BC_FREE_POOL, BC_SHRINK_RMA,
+       BC_ADD_TO_RMA, BC_APP_SLOT, BC_X };
+
+const void *Resources(void);
+
+static uint64_t messages[4];
+static bool     messages_open;
+
+/* main_error_lookup: a token from our Messages, with one parameter. */
+static _kernel_oserror *error_lookup(uint32_t number, const char *token, const char *p0)
+{
+  struct {
+    uint32_t number;
+    char     token[12];
+  } block;
+
+  block.number = number;
+  memset(block.token, 0, sizeof block.token);
+  strncpy(block.token, token, sizeof block.token - 1);
+  return _swix(MessageTrans_ErrorLookup, _INR(0, 4), &block,
+               messages_open ? messages : NULL, 0L, 0L, p0);
+}
+
+static int stricmp(const char *a, const char *b)
+{
+  for (;;) {
+    int x = (unsigned char)*a++, y = (unsigned char)*b++;
+
+    if (x >= 'A' && x <= 'Z')
+      x += 32;
+    if (y >= 'A' && y <= 'Z')
+      y += 32;
+    if (x != y || x == 0)
+      return x - y;
+  }
+}
+
+/* A size with an optional K or M after it, as App_Size reads it. */
+static _kernel_oserror *read_size(const char *tail, uint64_t *value)
+{
+  uint64_t         v = 0, end = 0;
+  _kernel_oserror *e;
+
+  while (*tail == ' ')
+    tail++;
+  if ((e = _swix(OS_ReadUnsigned, _INR(0, 1) | _OUT(1) | _OUT(2), 0L, tail, &end,
+                 &v)) != NULL)
+    return e;
+  switch (*(const char *)(uintptr_t)end) {
+  case 'm': case 'M':
+    v *= 1024;
+    /* fall through */
+  case 'k': case 'K':
+    v *= 1024;
+    break;
+  }
+  *value = v;
+  return NULL;
+}
+
+/* OS_File 23: the object's type, or 0 if it is not there. */
+static long object_type(const char *name)
+{
+  long type = 0;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0), 23L, name, &type) != NULL)
+    return 0;
+  return type;
+}
+
+/* --- *AddApp (c.main, Add_App) ------------------------------------------- */
+
+/* Register: one ResourceFS file, or only its size when file is NULL. */
+static unsigned file_size(const char *name, size_t data_size)
+{
+  return 20u + (unsigned)((strlen(name) + 1 + 3) & ~3u) + 4u +
+         (unsigned)((data_size + 3) & ~3u);
+}
+
+static unsigned put_file(uint8_t *at, const char *name, const char *data, uint32_t load,
+                         uint32_t exec)
+{
+  size_t   name_len = strlen(name), data_len = strlen(data);
+  unsigned size = file_size(name, data_len);
+  uint32_t w;
+  uint8_t *fd;
+
+  memset(at, 0, size);
+  w = size;                        memcpy(at, &w, 4);
+  memcpy(at + 4, &load, 4);
+  memcpy(at + 8, &exec, 4);
+  w = (uint32_t)data_len;          memcpy(at + 12, &w, 4);
+  w = 3;                           memcpy(at + 16, &w, 4);   /* owner read, write */
+  memcpy(at + 20, name, name_len);
+  fd = at + 20 + ((name_len + 1 + 3) & ~3u);
+  w = (uint32_t)data_len + 4;      memcpy(fd, &w, 4);
+  memcpy(fd + 4, data, data_len);
+  return size;
+}
+
+typedef struct {
+  char name[CLI_LIMIT], boot_name[CLI_LIMIT], help_name[CLI_LIMIT], run_name[CLI_LIMIT];
+  char boot_data[CLI_LIMIT], help_data[CLI_LIMIT], run_data[CLI_LIMIT], canon[CLI_LIMIT];
+  char dir_name[NAME_LIMIT], entry[NAME_LIMIT], application[NAME_LIMIT];
+  uint64_t args[CLI_LIMIT / 8];
+} add_app_t;
+
+static _kernel_oserror *add_app(const char *tail)
+{
+  add_app_t       *b = malloc(sizeof *b);
+  _kernel_oserror *e = NULL;
+  const char      *dir_concat = "%s.%s", *applications, *leaf_name;
+  const char      *leaf;
+  bool             quiet;
+  long             context = 0, found = 0;
+
+  if (b == NULL)
+    return error_lookup(ERROR_BASE + 2, "NoMem", NULL);
+  if ((e = _swix(OS_ReadArgs, _INR(0, 3), "applications/a", tail, b->args,
+                 (long)sizeof b->args)) != NULL)
+    goto finish;
+  applications = (const char *)(uintptr_t)b->args[0];
+
+  leaf = strrchr(applications, '.');
+  if (leaf == NULL)
+    leaf = strrchr(applications, ':');
+  if (leaf != NULL) {
+    snprintf(b->dir_name, sizeof b->dir_name, "%.*s", (int)(leaf - applications),
+             applications);
+    if (*leaf == ':') {
+      /* When dealing with paths, keep dir_name in path-like form */
+      dir_concat = "%s%s";
+      strcat(b->dir_name, ":");
+    }
+    leaf_name = leaf + 1;
+  } else {
+    strcpy(b->dir_name, "@");
+    leaf_name = applications;
+  }
+
+  /* Allow searches for wildcarded names to return no results */
+  quiet = strpbrk(leaf_name, "*#") != NULL;
+
+  /* Not for an application that is already in Resources:$.Apps, which
+   * would make a stub that refers to itself. */
+  if ((e = _swix(OS_FSControl, _INR(0, 5), 37L, b->dir_name, b->canon, 0L, 0L,
+                 (long)sizeof b->canon)) != NULL)
+    goto finish;
+  {
+    long result = 1;                    /* the original's context, reused */
+    e = _swix(Territory_Collate, _INR(0, 3) | _OUT(0), -1L, b->canon, RES_APP_PATH, 1L,
+              &result);
+    if (e != NULL || (int32_t)result == 0)
+      goto finish;
+  }
+
+  context = 0;
+  while (context != -1) {
+    e = _swix(OS_GBPB, _INR(0, 6) | _OUTR(3, 4), 9L, b->dir_name, b->entry, 1L, context,
+              (long)sizeof b->entry, leaf_name, &found, &context);
+    if (e != NULL && e->errnum == 0xD6)
+      break;                            /* reporting the leaf is more intuitive */
+    if (e != NULL)
+      goto finish;
+
+    if (found == 1) {
+      long     boot_type, help_type, sprites_type;
+      unsigned resource_size = 0, size;
+      uint8_t *list, *at;
+      uint8_t  now[5] = { 0 };
+      uint64_t now_at = 0;
+      uint32_t load, exec;
+
+      snprintf(b->application, sizeof b->application, dir_concat, b->dir_name, b->entry);
+      /* The argument canonicalised, or the names in ResourceFS are no use */
+      if ((e = _swix(OS_FSControl, _INR(0, 5), 37L, b->application, b->canon, 0L, 0L,
+                     (long)sizeof b->canon)) != NULL)
+        goto finish;
+      quiet = true;
+
+      /* A !Boot if there is a !Boot or a !Sprites already */
+      snprintf(b->name, sizeof b->name, "%s.!Boot", b->canon);
+      boot_type = object_type(b->name);
+      snprintf(b->name, sizeof b->name, "%s.!Sprites", b->canon);
+      sprites_type = object_type(b->name);
+      if (boot_type != 0)
+        snprintf(b->boot_data, sizeof b->boot_data, "/%s.!Boot %%*0\n", b->canon);
+      else if (sprites_type != 0)
+        snprintf(b->boot_data, sizeof b->boot_data, "IconSprites %s.!Sprites\n", b->canon);
+      if (boot_type != 0 || sprites_type != 0) {
+        snprintf(b->boot_name, sizeof b->boot_name, "Apps.%s.!Boot", b->entry);
+        resource_size += file_size(b->boot_name, strlen(b->boot_data));
+      }
+
+      /* A !Help if there is one already */
+      snprintf(b->name, sizeof b->name, "%s.!Help", b->canon);
+      help_type = object_type(b->name);
+      if (help_type != 0) {
+        snprintf(b->help_data, sizeof b->help_data, "Filer_Run %s.!Help\n", b->canon);
+        snprintf(b->help_name, sizeof b->help_name, "Apps.%s.!Help", b->entry);
+        resource_size += file_size(b->help_name, strlen(b->help_data));
+      }
+
+      /* Always a !Run */
+      snprintf(b->run_data, sizeof b->run_data, "/%s %%*0\n", b->canon);
+      snprintf(b->run_name, sizeof b->run_name, "Apps.%s.!Run", b->entry);
+      resource_size += file_size(b->run_name, strlen(b->run_data));
+      resource_size += 4;               /* the terminating word */
+
+      /* In the RMA: ResourceFS keeps the block, not a copy of it. */
+      if ((e = _swix(OS_Module, _INR(0, 3) | _OUT(2), 6L, 0L, 0L, (long)resource_size,
+                     &list)) != NULL)
+        goto finish;
+
+      /* Every one an Obey file stamped now */
+      (void)_swix(OS_GetEnv, _OUT(2), &now_at);
+      if (now_at != 0)
+        memcpy(now, (const void *)(uintptr_t)now_at, 5);
+      load = 0xFFF00000u | (0xFEBu << 8) | now[4];
+      exec = (uint32_t)now[0] | (uint32_t)now[1] << 8 | (uint32_t)now[2] << 16 |
+             (uint32_t)now[3] << 24;
+
+      at = list;
+      if (boot_type != 0 || sprites_type != 0)
+        at += put_file(at, b->boot_name, b->boot_data, load, exec);
+      if (help_type != 0)
+        at += put_file(at, b->help_name, b->help_data, load, exec);
+      at += put_file(at, b->run_name, b->run_data, load, exec);
+      size = 0;
+      memcpy(at, &size, 4);
+
+      if ((e = _swix(ResourceFS_RegisterFiles, _IN(0), list)) != NULL)
+        goto finish;
+    }
+  }
+  if (!quiet)                           /* the application is not in that directory */
+    e = _swix(OS_File, _INR(0, 2), 19L, leaf_name, 0L);
+
+finish:
+  free(b);
+  return e;
+}
+
+/* --- memory (c.main: App_Size, App_Slot, Add_To_RMA, Shrink_RMA, Free_Pool) */
+
+static _kernel_oserror *app_size(const char *tail)
+{
+  uint64_t         value, limit = 0, size = 0, max = 0;
+  int64_t          move;
+  _kernel_oserror *e;
+
+  if ((e = read_size(tail, &value)) != NULL)
+    return e;
+  if ((e = _swix(OS_GetEnv, _OUT(1), &limit)) != NULL)
+    return e;
+  /* The RMA moved by the difference between the application size and
+   * the value; not more than it can grow; whether it moves does not
+   * matter, "the attempt is the thing". */
+  move = (int64_t)(limit > 0x8000 ? limit - 0x8000 : 0) - (int64_t)value;
+  if (_swix(OS_ReadDynamicArea, _IN(0) | _OUTR(1, 2), 0x81L, &size, &max) == NULL &&
+      move > (int64_t)(max - size))
+    move = (int64_t)(max - size);
+  (void)_swix(OS_ChangeDynamicArea, _INR(0, 1), 1L, (long)move);
+  return NULL;
+}
+
+static _kernel_oserror *app_slot(const char *tail)
+{
+  uint64_t value;
+
+  /* The size is read, as the original reads it, so a bad one is still an
+   * error; with no free pool there is nothing to move it to or from. */
+  return read_size(tail, &value);
+}
+
+static _kernel_oserror *add_to_rma(const char *tail)
+{
+  uint64_t value;
+
+  return read_size(tail, &value);
+}
+
+/* --- *Do (c.main, Do) ------------------------------------------------------ */
+
+static _kernel_oserror *do_command(const char *tail)
+{
+  char            *buffer = malloc(CLI_LIMIT);
+  uint64_t         flags = 0;
+  _kernel_oserror *e;
+
+  if (buffer == NULL)
+    return error_lookup(ERROR_BASE + 2, "NoMem", NULL);
+  e = _swix(OS_GSTrans, _INR(0, 2) | _OUT(_FLAGS), tail, buffer, (long)CLI_LIMIT, &flags);
+  if (e == NULL && (flags & FLAG_C) != 0) {
+    static _kernel_oserror overflow = { 0x1E4, "BufOFlo" };
+    e = _swix(MessageTrans_ErrorLookup, _INR(0, 2), &overflow, 0L, 0L);
+  }
+  if (e == NULL)
+    e = _swix(OS_CLI, _IN(0), buffer);
+  free(buffer);
+  return e;
+}
+
+/* --- *Repeat (c.repeatcmd, main) ----------------------------------------- */
+
+typedef struct {
+  uint64_t args[(CLI_LIMIT + 14 * 8) / 8];
+  char     cmd[CLI_LIMIT];
+} repeat_t;
+
+static _kernel_oserror *repeat(const char *tail)
+{
+  enum { PROG_COMMAND, DIRECTORY, DIRECTORIES, APPLICATIONS, FILES, TYPE, TAIL, TASKS,
+         VERBOSE, SORT, CONT, PROGRESS };
+  repeat_t        *b = malloc(sizeof *b);
+  _kernel_oserror *e = NULL;
+  unsigned         bufclaim = 128, growth = 0;
+  size_t           max_buf;
+  char           **objects = NULL, *buffer, *buf_pos;
+  unsigned         obj_pos = 0, entries = 0;
+  long             context = 0, read = 0, file_type = 0;
+  bool             directories, applications, files;
+  const char      *command, *directory, *type, *rest;
+
+  if (b == NULL)
+    return error_lookup(ERROR_BASE + 2, "NoMem", NULL);
+  /* The program's own keywords less "prog", which was its name */
+  if ((e = _swix(OS_ReadArgs, _INR(0, 3),
+                 "command/a,directory/a,directories/s,applications/s,files/s,type/k,tail,"
+                 "tasks/s,verbose/s,sort/s,continue=stb/s,progress/k",
+                 tail, b->args, (long)sizeof b->args)) != NULL)
+    goto finish;
+  command = (const char *)(uintptr_t)b->args[PROG_COMMAND];
+  directory = (const char *)(uintptr_t)b->args[DIRECTORY];
+  directories = b->args[DIRECTORIES] != 0;
+  applications = b->args[APPLICATIONS] != 0;
+  files = b->args[FILES] != 0;
+  type = (const char *)(uintptr_t)b->args[TYPE];
+  rest = (const char *)(uintptr_t)b->args[TAIL];
+
+  if (!directories && !applications && !files && type == NULL)
+    files = directories = true;
+  if (type != NULL &&
+      (e = _swix(OS_FSControl, _INR(0, 1) | _OUT(2), 31L, type, &file_type)) != NULL)
+    goto finish;
+
+  /* Every directory entry in a buffer, and a pointer to each name */
+  max_buf = bufclaim * 32u;
+  objects = malloc(sizeof(char *) * bufclaim + max_buf);
+  if (objects == NULL) {
+    e = error_lookup(ERROR_BASE + 2, "NoMem", NULL);
+    goto finish;
+  }
+  buffer = buf_pos = (char *)(objects + bufclaim);
+  while (context != -1) {
+    e = _swix(OS_GBPB, _INR(0, 6) | _OUTR(3, 4), 12L, directory, buf_pos, 255L, context,
+              (long)max_buf, 0L, &read, &context);
+    entries += (unsigned)read;
+    if (e != NULL || entries > bufclaim) {
+      if (e != NULL || growth++ >= 8)
+        goto finish;
+      /* double the space and start again */
+      bufclaim *= 2;
+      max_buf = bufclaim * 32u;
+      free(objects);
+      objects = malloc(sizeof(char *) * bufclaim + max_buf);
+      if (objects == NULL) {
+        e = error_lookup(ERROR_BASE + 2, "NoMem", NULL);
+        goto finish;
+      }
+      buffer = buf_pos = (char *)(objects + bufclaim);
+      obj_pos = entries = 0;
+      read = context = 0;
+      continue;
+    }
+    while (read > 0) {
+      size_t ent_sz = (24 + strlen(buf_pos + 24) + 1 + 3) & ~(size_t)3;
+
+      objects[obj_pos++] = buf_pos + 24;
+      max_buf -= ent_sz;
+      buf_pos += ent_sz;
+      read--;
+    }
+  }
+  (void)buffer;
+
+  if (entries > 0 && b->args[SORT] != 0 &&
+      (e = _swix(OS_HeapSort32, _INR(0, 2), (long)entries, objects, 4L)) != NULL)
+    goto finish;
+
+  for (unsigned n = 0; n < entries; n++) {
+    const uint8_t *info = (const uint8_t *)objects[n] - 24;
+    uint32_t       load, obj_type, info_type;
+    const char    *name = objects[n];
+    bool           match;
+
+    memcpy(&load, info, 4);
+    memcpy(&obj_type, info + 16, 4);
+    memcpy(&info_type, info + 20, 4);
+    match = (obj_type == 1 && (files || (type != NULL && info_type == (uint32_t)file_type))) ||
+            (obj_type == 2 && (directories || (applications && name[0] == '!'))) ||
+            /* an image's file_type is always &1000 or &2000 */
+            (obj_type == 3 && ((files && directories) ||
+                               (type != NULL && ((load >> 8) & 0xFFF) == (uint32_t)file_type)));
+    if (!match)
+      continue;
+    if (rest == NULL)
+      snprintf(b->cmd, sizeof b->cmd, "%s %s.%s", command, directory, name);
+    else
+      snprintf(b->cmd, sizeof b->cmd, "%s %s.%s %s", command, directory, name, rest);
+
+    if (b->args[TASKS] != 0) {
+      if ((e = _swix(Wimp_StartTask, _IN(0), b->cmd)) != NULL)
+        goto finish;
+    } else {
+      bool had = getenv(X_ENVVAR) != NULL;
+
+      if (b->args[VERBOSE] != 0) {
+        (void)_swix(OS_Write0, _IN(0), "Repeat: ");
+        (void)_swix(OS_Write0, _IN(0), b->cmd);
+        (void)_swix(OS_NewLine, 0);
+      }
+      if ((e = _swix(OS_CLI, _IN(0), b->cmd)) != NULL) {
+        if (b->args[CONT] == 0)
+          goto finish;
+        /* In continue mode the error goes in X$Error, if it is not set,
+         * and the enumeration carries on */
+        if (!had)
+          (void)_swix(OS_SetVarVal, _INR(0, 4), X_ENVVAR, e->errmess,
+                      (long)strlen(e->errmess), 0L, 0L);
+        e = NULL;
+      }
+    }
+  }
+
+finish:
+  free(objects);
+  free(b);
+  return e;
+}
+
+/* --- *SafeLogon (c.main, Safe_Logon) ------------------------------------- */
+
+/* Only NetFS is ever logged on to, and only when it is the temporary
+ * filing system; there is no NetFS here, so this is always %Logon, which
+ * is what the original does whenever it cannot tell. */
+static _kernel_oserror *safe_logon(const char *tail)
+{
+  char            *buffer = malloc(CLI_LIMIT);
+  _kernel_oserror *e;
+  size_t           n = 0;
+
+  if (buffer == NULL)
+    return error_lookup(ERROR_BASE + 2, "NoMem", NULL);
+  while (tail[n] >= ' ')
+    n++;
+  snprintf(buffer, CLI_LIMIT, "%%Logon %.*s", (int)n, tail);
+  e = _swix(OS_CLI, _IN(0), buffer);
+  free(buffer);
+  return e;
+}
+
+/* xos_read_var_val_size: the variable's length as NOT its length (0 if it
+ * is not there) and its type, read whatever error comes back, as OSLib's
+ * veneer does: asking with R2 negative always ends in an error. */
+static void var_size(const char *name, int64_t *size, uint64_t *type)
+{
+  _kernel_swi_regs r;
+
+  memset(&r, 0, sizeof r);
+  r.r[0] = (long)(uintptr_t)name;
+  r.r[2] = -1;
+  (void)_kernel_swi(OS_ReadVarVal, &r, &r);
+  *size = (int32_t)r.r[2];
+  *type = (uint64_t)r.r[4];
+}
+
+/* --- *AppPath, *PrepPath, *RemPath (c.main, AppPrepRem_Path) ------------- */
+
+static _kernel_oserror *app_prep_rem_path(const char *tail, int which)
+{
+  uint64_t         args[CLI_LIMIT / 8];
+  _kernel_oserror *e;
+  const char      *varname, *element;
+  int64_t          existing = 0;
+  uint64_t         type = 0;
+  size_t           extra, len;
+  char            *editpath = NULL, *next, *comma;
+
+  if ((e = _swix(OS_ReadArgs, _INR(0, 3), "v/a,e/a", tail, args, (long)sizeof args)) != NULL)
+    return e;
+  varname = (const char *)(uintptr_t)args[0];
+  element = (const char *)(uintptr_t)args[1];
+
+  /* The existing value's size, which can be anything */
+  var_size(varname, &existing, &type);
+  if (existing == 0) {
+    if (which == BC_REM_PATH)          /* silent on removing from nothing */
+      return NULL;
+    which = BC_APP_PATH;
+  } else {
+    if (type != 0)                      /* os_VARTYPE_STRING only */
+      return error_lookup(ERROR_BASE + 3, "WantStr", NULL);
+    existing = ~existing;
+  }
+
+  extra = which != BC_REM_PATH ? strlen(element) + 1 : 0;
+  editpath = malloc((size_t)existing + 1 + extra);
+  if (editpath == NULL)
+    return error_lookup(ERROR_BASE + 2, "NoMem", NULL);
+  if (existing != 0) {
+    uint64_t got = 0;
+
+    if ((e = _swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), varname, editpath, (long)existing,
+                   0L, 0L, &got)) != NULL)
+      goto finish;
+    existing = (int64_t)got;
+  }
+  editpath[existing] = '\0';
+
+  /* Every element equal to the given one deleted */
+  next = editpath;
+  while (*next) {
+    comma = strchr(next, ',');
+    if (comma)
+      *comma = '\0';
+    len = strlen(next);
+    if (comma)
+      len++;
+    if (stricmp(next, element) == 0) {
+      if (!comma && next > editpath) {
+        next[-1] = '\0';                /* the last one: trim it */
+        break;
+      }
+      memmove(next, &next[len], strlen(&next[len]) + 1);
+    } else {
+      next += len;
+      if (comma)
+        *comma = ',';
+    }
+  }
+
+  if (which != BC_REM_PATH) {
+    len = strlen(editpath);
+    if (len == 0)
+      which = BC_APP_PATH;
+    if (which == BC_APP_PATH) {
+      if (len)
+        strcat(editpath, ",");
+      strcat(editpath, element);
+    } else {
+      memmove(&editpath[extra], editpath, strlen(editpath) + 1);
+      memcpy(editpath, element, extra - 1);
+      editpath[extra - 1] = ',';
+    }
+  }
+  e = _swix(OS_SetVarVal, _INR(0, 4), varname, editpath, (long)strlen(editpath), 0L, 0L);
+
+finish:
+  free(editpath);
+  return e;
+}
+
+/* --- *Canonical (c.main, Canonical) -------------------------------------- */
+
+static _kernel_oserror *canonical(const char *tail)
+{
+  uint64_t         args[CLI_LIMIT / 8], type = 0, len = 0;
+  int64_t          size = 0;
+  char            *buffer;
+  _kernel_oserror *e;
+  const char      *varname;
+
+  if ((e = _swix(OS_ReadArgs, _INR(0, 3), "v/a", tail, args, (long)sizeof args)) != NULL)
+    return e;
+  varname = (const char *)(uintptr_t)args[0];
+  var_size(varname, &size, &type);
+  if (size != 0 && type == 1)           /* a number */
+    return error_lookup(ERROR_BASE + 3, "WantStr", NULL);
+  if ((buffer = malloc(CLI_LIMIT)) == NULL)
+    return error_lookup(ERROR_BASE + 2, "NoMem", NULL);
+  if ((e = _swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), varname, buffer, (long)CLI_LIMIT - 1,
+                 0L, 0L, &len)) == NULL) {
+    char *out = malloc(CLI_LIMIT);
+
+    buffer[len] = '\0';
+    if (out == NULL)
+      e = error_lookup(ERROR_BASE + 2, "NoMem", NULL);
+    else if ((e = _swix(OS_FSControl, _INR(0, 5), 37L, buffer, out, 0L, 0L,
+                        (long)CLI_LIMIT)) == NULL)
+      e = _swix(OS_SetVarVal, _INR(0, 4), varname, out, (long)strlen(out), 0L, 0L);
+    free(out);
+  }
+  free(buffer);
+  return e;
+}
+
+/* --- *X (c.main, X) ------------------------------------------------------- */
+
+static _kernel_oserror *x_command(const char *tail)
+{
+  _kernel_oserror *e = _swix(OS_CLI, _IN(0), tail);
+
+  if (e != NULL) {
+    if (getenv(X_ENVVAR) == NULL)
+      e = _swix(OS_SetVarVal, _INR(0, 4), X_ENVVAR, e->errmess, (long)strlen(e->errmess),
+                0L, 0L);
+    else
+      e = NULL;
+  }
+  return e;
+}
+
+/* --- the module ----------------------------------------------------------- */
+
+_kernel_oserror *bootcmds_init(const char *tail, int podule, void *pw)
+{
+  (void)tail;
+  (void)podule;
+  (void)pw;
+  resourcefiles_register(Resources());
+  messages_open = _swix(MessageTrans_OpenFile, _INR(0, 2), messages,
+                        "Resources:$.Resources.BootCmds.Messages", 0L) == NULL;
+  return NULL;
+}
+
+_kernel_oserror *bootcmds_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (messages_open)
+    (void)_swix(MessageTrans_CloseFile, _IN(0), messages);
+  messages_open = false;
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void bootcmds_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service_number, r, Resources());
+  /* Our messages may have been opened before ResourceFS had them */
+  if (service_number == Service_ResourceFSStarting && !messages_open)
+    messages_open = _swix(MessageTrans_OpenFile, _INR(0, 2), messages,
+                          "Resources:$.Resources.BootCmds.Messages", 0L) == NULL;
+}
+
+_kernel_oserror *bootcmds_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  (void)argc;
+  (void)pw;
+  switch (cmd_no) {
+  case BC_ADD_APP:    return add_app(args);
+  case BC_APP_SIZE:   return app_size(args);
+  case BC_DO:         return do_command(args);
+  case BC_REPEAT:     return repeat(args);
+  case BC_SAFE_LOGON: return safe_logon(args);
+  case BC_APP_PATH:
+  case BC_PREP_PATH:
+  case BC_REM_PATH:   return app_prep_rem_path(args, cmd_no);
+  case BC_CANONICAL:  return canonical(args);
+  case BC_FREE_POOL:
+  case BC_SHRINK_RMA: return NULL;
+  case BC_ADD_TO_RMA: return add_to_rma(args);
+  case BC_APP_SLOT:   return app_slot(args);
+  case BC_X:          return x_command(args);
+  default:             return NULL;
+  }
+}

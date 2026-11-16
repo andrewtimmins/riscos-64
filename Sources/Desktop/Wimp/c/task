@@ -1,0 +1,1233 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* task.c: the tasks of the desktop, and the events waiting for each.
+ *
+ * On 32-bit RISC OS a Wimp task is a program in application space that
+ * the Wimp swaps in and out, and only one runs at a time.  Here a task
+ * is an ordinary OS task (Doc.Interface.Programs) with an address space
+ * of its own, and several run at once, so what the Wimp keeps for one is
+ * only what the desktop needs: who it is, what it is called, and the
+ * events it has not collected yet.
+ *
+ * Events are copied into the queue rather than delivered by pointer.
+ * The sender and the receiver are in different address spaces, and the
+ * sender may be on another CPU, or gone, by the time the receiver looks
+ * (Doc.Interface.Desktop, "Messages").
+ *
+ * Everything here runs under the Wimp's lock, which the SWI handler
+ * takes (c.wimp).
+ */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "wimp.h"
+
+static wimp_task_t *tasks;
+
+/* The events that cannot be masked (Open, Close, UserDrag, MenuSelect,
+ * Scroll), which are given whatever Wimp_Poll's mask says, as 32-bit
+ * RISC OS gives them. */
+static const uint32_t never_masked =
+    (1u << Wimp_EOpen) | (1u << Wimp_EClose) | (1u << Wimp_EDragBox) |
+    (1u << Wimp_EMenuSelect) | (1u << Wimp_EScroll);
+
+static unsigned     task_count;
+
+/* The task table (s.Wimp01:1610-1614, taskpointers and maxtasks): which
+ * task is in each of the 128 slots, NULL for task_unused.  A task's
+ * handle is its slot's index, as the original's is the offset of the
+ * slot's word in its workspace (:INDEX:taskpointers + 4 * n); here the
+ * offset is counted in a table whose first word is never a task, so that
+ * no index is 0, which is the Wimp's own handle as a sender.  Above it
+ * are the number bits, tasknumber (s.Wimp02:116-121), so a handle kept
+ * after its task has gone does not name the next task in the slot. */
+static wimp_task_t *slots[WIMP_MAX_TASKS];
+static uint32_t     tasknumber;
+
+#define INDEX_MASK  ((1u << WIMP_FLAG_VERSIONBIT) - 1u)
+#define TASK_UNUSED (1u << 31)            /* s.Wimp01, task_unused */
+
+static _kernel_oserror no_memory = { 0x1C0, "Wimp: not enough memory for a task" };
+static _kernel_oserror no_task_here = { 0x1C5, "Wimp: this task has not initialised" };
+static _kernel_oserror bad_message_list = { 0x1CB,
+    "Wimp: a list of messages must be a word-aligned list of words" };
+static _kernel_oserror too_many_messages = { 0x1C9,
+    "Wimp: a task may ask for 32 messages, and this one asked for more" };
+
+/* The Wimp's lock.  A module has no mutex of its own (OS_Futex is for
+ * programs), so this is an atomic word.
+ *
+ * It is not a plain spin, and that matters.  The longest thing held
+ * under it is compositing the screen, which is a megabyte of pixels; a
+ * desktop of four tasks all polling means three other CPUs spinning on
+ * it for the whole of that, and on a machine with more tasks than CPUs
+ * the holder may not be scheduled again while they do.  That is not a
+ * theoretical worry: it stopped the desktop dead the first time a third
+ * task was started.
+ *
+ * So after a short spin, which covers the ordinary case of a SWI that
+ * takes a few microseconds, the waiter sleeps and lets the holder
+ * finish.  The SWI runs on the calling task's own thread, so sleeping
+ * here sleeps that task and nothing else. */
+/* A ticket lock: each waiter takes the next number and the lock is
+ * handed on in that order.  It was a plain exchange, which is not fair:
+ * a task calling Wimp SWIs in a tight loop takes the word back the
+ * instant it lets it go, while a waiter that has gone to sleep for its
+ * tenth of a millisecond finds it taken every time it looks.  WinEd 3.27,
+ * translated and looping on TaskManager_EnumerateTasks (which asks the
+ * Wimp about every task under this lock), froze the Pi's desktop that
+ * way: the pointer, the Filer, every pre-emptive task, while the kernel
+ * and the network went on (28/10/2026).  A task that never polls may
+ * hold up other cooperative tasks and nothing else
+ * (Doc.Interface.Desktop, rule 3); with tickets it waits its turn
+ * behind them like anybody else. */
+static uint32_t lock_next;                /* the next ticket to give out */
+static uint32_t lock_serving;             /* the ticket that has the lock */
+static uint32_t lock_sleepers;            /* waiters asleep on lock_serving */
+
+/* OS_Futex's shared Wait and Wake (Sources.Kernel SWIs, OS_Futex &100,
+ * &101): the module's workspace is in the shared space. */
+#define FUTEX_WAIT_SHARED  0x100L
+#define FUTEX_WAKE_SHARED  0x101L
+#define LOCK_SLEEP_MOST_NS 10000000L      /* 10 ms, should a wake be missed */
+
+/* The generic timer's counter, which the kernel's own clock reads
+ * (Lib.AArch64 h.timer): how long a waiter has spun, without a SWI. */
+static uint64_t counter(void)
+{
+  uint64_t c;
+
+  __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(c) : : "memory");
+  return c;
+}
+
+/* Who has the lock and where it was taken, for the report a waiter makes
+ * when it has waited too long (below): a waiter sleeps, so a lock that is
+ * never let go stops every task's Wimp calls, the compositor and anything
+ * that asks the Wimp (RemoteDebug's *TaskInfo in the timer thread, and
+ * every ticker with it) without a word, which is what the 2 s spin report
+ * (Sources.Kernel h.spinlock) says for the kernel's own locks. */
+static volatile uint64_t lock_holder, lock_holder_pc;
+#define WIMP_LOCK_REPORT_S 2u
+
+/* The kernel told that this thread holds a lock another task's code may
+ * want (OS_Process 18, Holding): while it does, the translator offers a
+ * 32-bit module a service or a vector call this thread makes later, in
+ * its host, rather than wait for the host here, and transient callbacks
+ * are run by the kernel's callback thread rather than on this one
+ * (Sources.Kernel h.thread, holds).  Everything the Wimp calls under its
+ * lock that reaches other modules is covered so, the switch of output to
+ * a window's buffer above all (the VDU issues
+ * Service_SwitchingOutputToSprite).  It waited for the host, holding
+ * this lock, while the host's 32-bit module code waited for this lock:
+ * hang36, 07/11/2026. */
+static void holding(long on)
+{
+  (void)_swix(OS_Process, _INR(0, 1), 18L, on);
+}
+
+static void lock_taken(uint64_t pc)
+{
+  lock_holder = _kernel_thread_handle();
+  lock_holder_pc = pc;
+  holding(1);
+}
+
+/* Service calls that wait for the lock to be let go (wimp_service_unlocked):
+ * written under the lock, made by whoever lets go of it next, without it.
+ * A module's handler may call the Wimp, which would wait for itself. */
+#define UNLOCKED_SERVICES 8u
+static long     unlocked[UNLOCKED_SERVICES][5];
+static unsigned unlocked_count, unlocked_lost;
+
+void wimp_service_unlocked(const long r[5])
+{
+  if (unlocked_count == UNLOCKED_SERVICES) {
+    unlocked_lost++;
+    return;
+  }
+  memcpy(unlocked[unlocked_count++], r, sizeof unlocked[0]);
+}
+
+void wimp_lock(void)
+{
+  uint32_t ticket = __atomic_fetch_add(&lock_next, 1u, __ATOMIC_RELAXED);
+  uint64_t f, began = 0, limit, first, next_report;
+  uint64_t pc = (uint64_t)(uintptr_t)__builtin_return_address(0);
+  const _kernel_oserror *refused = NULL;    /* the sleep the kernel would not give */
+  bool dumped = false;                      /* the kernel's thread dump asked for, once */
+
+  if (__atomic_load_n(&lock_serving, __ATOMIC_ACQUIRE) == ticket) {
+    lock_taken(pc);
+    return;
+  }
+  /* A waiter spins for up to 50 microseconds before it sleeps.  With the
+   * blits outside the lock (c.redraw) what is held under it is a SWI or
+   * two, which a spin of 256 tries never covered: every overlap became a
+   * sleep of at least 0.1 ms, and the task that slept missed its tick.
+   * Fifty microseconds is still nothing beside a composite, which is
+   * what the sleep is for. */
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  limit = f / 20000u;                     /* 50 us in counter ticks */
+  first = counter();
+  next_report = first + f * WIMP_LOCK_REPORT_S;
+  for (;;) {
+    uint32_t serving = __atomic_load_n(&lock_serving, __ATOMIC_ACQUIRE);
+
+    if (serving == ticket) {
+      lock_taken(pc);
+      return;
+    }
+    if (f != 0 && counter() >= next_report) {
+      wimp_log("Wimp: thread &%lX has waited %lu s for the Wimp's lock, from &%lX; "
+               "thread &%lX has it, taken at &%lX (ticket %u of %u)%s%s",
+               (unsigned long)_kernel_thread_handle(),
+               (unsigned long)((counter() - first) / f), (unsigned long)pc,
+               (unsigned long)lock_holder, (unsigned long)lock_holder_pc,
+               (unsigned)serving, (unsigned)ticket,
+               refused != NULL ? "; it spins, its sleep refused: " : "",
+               refused != NULL ? refused->errmess : "");
+      next_report = counter() + f * WIMP_LOCK_REPORT_S;
+      /* At the third report the kernel's dump of every thread, once per
+       * wait: what the holder is doing, which these lines never say
+       * (14/11/2026, kmerge101: 14 s of them, then the watchdog's reset,
+       * and the holder never named). */
+      if (!dumped && counter() - first >= f * 3u * WIMP_LOCK_REPORT_S) {
+        dumped = true;
+        (void)_swix(OS_Debug, _INR(0, 1), 12L, "Wimp: what every thread waits for:");
+      }
+    }
+    if (began == 0)
+      began = counter();
+    /* Every waiter, next in line or not, sleeps after the same spin:
+     * the unlock wakes the sleepers, so a sleeping next no longer holds
+     * up everybody behind it as it did when it slept for a fixed time
+     * (next in line spun a millisecond for that reason, which was most
+     * of the Wimp's spinning in the 05/11/2026 profile). */
+    if (counter() - began >= limit) {
+      /* OS_Clock 3 is Sleep: the clock, the flags, then the nanoseconds
+       * (Sources.Kernel SWIs).  This asked OS_Thread 4, which is Self:
+       * it reads the caller's thread id and comes straight back, so the
+       * sleep this comment describes never happened and every waiter
+       * spun at full speed for as long as the holder took.  Four tasks
+       * and four CPUs hid it; a fifth task did not.  The sleep is short
+       * because the lock waits for whoever holds the next ticket, asleep
+       * or not. */
+      /* Asleep on the serving word until wimp_unlock moves it on
+       * (05/11/2026).  This was OS_Clock 3 for 20 us at a time, so a
+       * waiter woke 50,000 times a second to look, and the profile of a
+       * drag had wimp_lock and counter at 10% of every busy sample.
+       * Sleepers are counted first and the word read again after, so an
+       * unlock in between is either seen here or wakes the futex; the
+       * limit is only a backstop. */
+      /* A sleep the kernel refuses (OS_Futex's error: the thread's task
+       * has been told to end, or a signal waits for it) is not asked for
+       * again: the error came straight back, so the wait spun at full
+       * speed making a SWI, whose error the kernel looked up through
+       * MessageTrans, every 50 us (13/11/2026, the self-test's task on
+       * the Wimp's Service_ModeChange).  The waiter spins instead, and
+       * the 2 s report above says so and why. */
+      if (refused == NULL) {
+        __atomic_fetch_add(&lock_sleepers, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&lock_serving, __ATOMIC_SEQ_CST) == serving)
+          refused = _swix(OS_Futex, _INR(0, 3), FUTEX_WAIT_SHARED, &lock_serving,
+                          (long)serving, (long)LOCK_SLEEP_MOST_NS);
+        __atomic_fetch_sub(&lock_sleepers, 1u, __ATOMIC_SEQ_CST);
+        wimp_count(WIMP_COUNT_LOCK_SLEEPS);   /* a sleep taken waiting for the lock */
+      } else
+        __asm__ volatile("yield");
+      began = 0;
+    }
+  }
+}
+
+/* The lock if nobody has it or waits for it, without waiting: for the
+ * vblank worker (c.pages, c.planes), which must never wait under the
+ * screen it may hold.  True if taken; let go with wimp_unlock. */
+bool wimp_lock_try(void)
+{
+  uint32_t serving = __atomic_load_n(&lock_serving, __ATOMIC_ACQUIRE), expected = serving;
+
+  if (!__atomic_compare_exchange_n(&lock_next, &expected, serving + 1u, false, __ATOMIC_ACQ_REL,
+                                   __ATOMIC_RELAXED))
+    return false;
+  lock_taken((uint64_t)(uintptr_t)__builtin_return_address(0));
+  return true;
+}
+
+/* The lock let go of for a thread whose task has ended inside a Wimp
+ * SWI that took it: a fault in that SWI (a caller's block the Wimp could
+ * not read) ends the task there (Sources.Kernel c.environment,
+ * process_fault: "there is no way back into the program") and the SWI
+ * never returns to let go of it.  On 32-bit RISC OS such an abort is
+ * the caller's error and nothing is left held, because that Wimp has no
+ * lock; here every other task, the compositor and RemoteDebug's timer
+ * thread then waited for it for ever (04/11/2026, !Configure).  Called
+ * on the ending thread from Service_ProcessEnded, which no Wimp SWI
+ * issues while it holds the lock.  The pc it was taken at, or 0 if this
+ * thread did not hold it. */
+uint64_t wimp_unlock_if_ended_holder(void)
+{
+  uint64_t pc = lock_holder_pc;
+
+  if (lock_holder == 0 || lock_holder != _kernel_thread_handle())
+    return 0;
+  wimp_unlock();
+  return pc != 0 ? pc : 1;
+}
+
+void wimp_unlock(void)
+{
+  long     calls[UNLOCKED_SERVICES][5];
+  unsigned n = unlocked_count, lost = unlocked_lost;
+
+  if (n != 0) {
+    memcpy(calls, unlocked, n * sizeof unlocked[0]);
+    unlocked_count = 0;
+    unlocked_lost = 0;
+  }
+  lock_holder = 0;
+  lock_holder_pc = 0;
+  __atomic_store_n(&lock_serving, lock_serving + 1u, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&lock_sleepers, __ATOMIC_SEQ_CST) != 0)
+    (void)_swix(OS_Futex, _INR(0, 2), FUTEX_WAKE_SHARED, &lock_serving, 0x7FFFFFFFL);
+  holding(0);
+  for (unsigned k = 0; k < n; k++) {
+    _kernel_swi_regs s;
+    memset(&s, 0, sizeof s);
+    for (unsigned i = 0; i < 5; i++)
+      s.r[i] = calls[k][i];
+    (void)_kernel_swi(OS_ServiceCall, &s, &s);
+  }
+  if (lost != 0)
+    wimp_log("Wimp: %u service call(s) made under the lock were lost: more than %u waited "
+             "for it to be let go", lost, UNLOCKED_SERVICES);
+}
+
+/* --- waking a task in Wimp_Poll ------------------------------------------- */
+
+/* OS_Futex's reasons with &100 added, the shared form: keyed on the
+ * word's address, which in the shared space is the same in every task,
+ * so the thread that posts an event wakes the thread of the task it is
+ * for (Sources.Kernel SWIs, OS_Futex). */
+
+/* The input word (h.wimp): the kernel adds one to it for the mouse and
+ * the keyboard and wakes it (OS_Screen 10).  It is in this module's
+ * workspace, which is the shared space. */
+uint32_t     wimp_input_word;
+wimp_task_t *wimp_input_waiter;
+uint32_t     wimp_input_bumps;
+/* Or a thread waiting outside Wimp_Poll is (c.wimp,
+ * wimp_wait_outside_poll): the error box's caller. */
+const void  *wimp_input_outside;
+
+/* Not in the 32-bit Wimp, which never waits (s.Wimp03,
+ * triggercallbacks): it goes round its loop until there is something
+ * for some task.  Here a task's thread sleeps in Wimp_Poll on a word,
+ * and whatever gives it something to look at wakes it
+ * (Doc.Interface.Desktop, "Waiting for events").
+ *
+ * The thread waiting for input waits on the input word and not on its
+ * own, since one thread cannot wait on two words at once; so a task that
+ * is that thread (or, outside Wimp_Poll, wimp_input_outside: c.wimp,
+ * wimp_coop_regain) is woken through the input word, and wimp_input_bumps
+ * says how much of what is on that word is the Wimp's own and not input
+ * (c.wimp, poll). */
+void wimp_task_wake(wimp_task_t *t)
+{
+  if (t == NULL)
+    return;
+  __atomic_fetch_add(&t->wait_word, 1u, __ATOMIC_RELEASE);
+  if (!t->sleeping)
+    return;
+  if (t == wimp_input_waiter || (const void *)t == wimp_input_outside) {
+    wimp_input_bumps++;
+    __atomic_fetch_add(&wimp_input_word, 1u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), FUTEX_WAKE_SHARED, &wimp_input_word, 0x7FFFFFFFL);
+  } else {
+    (void)_swix(OS_Futex, _INR(0, 2), FUTEX_WAKE_SHARED, &t->wait_word, 1L);
+  }
+}
+
+/* Which OS task is making this call (OS_Process 5).  Every _OUT address
+ * takes a whole 64-bit register (CLib h.swis), so these are long. */
+static uint64_t calling_task(void)
+{
+  long task = 0, thread = 0;
+
+  (void)_swix(OS_Process, _IN(0) | _OUTR(0, 1), 5L, &task, &thread);
+  return (uint64_t)task;
+}
+
+wimp_task_t *wimp_task_find(int32_t handle)
+{
+  for (wimp_task_t *t = tasks; t != NULL; t = t->next)
+    if (t->handle == handle)
+      return t;
+  return NULL;
+}
+
+wimp_task_t *wimp_task_of_process(uint64_t task_id)
+{
+  for (wimp_task_t *t = tasks; t != NULL; t = t->next)
+    if (t->task_id == task_id)
+      return t;
+  return NULL;
+}
+
+/* The calling task, found by the thread making the call
+ * (_kernel_thread_handle, CLib h.kernel, which reads it from a register
+ * without a SWI): every task block records the thread that called
+ * Wimp_Initialise.  32-bit RISC OS knows the caller from taskhandle, the
+ * task it has paged in; a machine running several at once has to ask,
+ * and asking the kernel (OS_Process 5) was a SWI on every Wimp call and
+ * three on every Wimp_Poll.
+ *
+ * Another thread of the same program, which the Wimp has not been told
+ * about, is found by its OS task as before, so that a worker thread may
+ * still send a message or open a window for its task.  Only Wimp_Poll is
+ * stricter (wimp_task_polling). */
+wimp_task_t *wimp_task_calling(void)
+{
+  uint64_t me = _kernel_thread_handle();
+  uint64_t task;
+
+  for (wimp_task_t *t = tasks; t != NULL; t = t->next)
+    if (t->thread == me)
+      return t;
+  task = calling_task();
+  for (wimp_task_t *t = tasks; t != NULL; t = t->next)
+    if (t->task_id == task)
+      return t;
+  return NULL;
+}
+
+/* Wimp_Poll's caller: the thread that started the task and no other.  A
+ * task's events are taken by one loop; a second thread polling for the
+ * same task would take events the first is waiting for, and the original
+ * refuses a caller it cannot name as a task ("Wimp: this task has not
+ * initialised", s.Wimp03, SWIWimp_Poll and checktaskhandle), which is
+ * what this one is. */
+wimp_task_t *wimp_task_polling(void)
+{
+  uint64_t me = _kernel_thread_handle();
+
+  for (wimp_task_t *t = tasks; t != NULL; t = t->next)
+    if (t->thread == me)
+      return t;
+  return NULL;
+}
+
+unsigned wimp_task_count(void)
+{
+  return task_count;
+}
+
+wimp_task_t *wimp_task_first(void)
+{
+  return tasks;
+}
+
+/* The slot a handle names, 0 to 127, or -1 if its index part is not one
+ * (validtask, s.Wimp07:630-653, which compares the bits below
+ * flag_versionbit with every slot's index, "do this even if task is
+ * dead"). */
+static int slot_of(int32_t handle)
+{
+  uint32_t index = (uint32_t)handle & INDEX_MASK;
+
+  if ((index & 3u) != 0 || index < 4u || index > 4u * WIMP_MAX_TASKS)
+    return -1;
+  return (int)(index / 4u) - 1;
+}
+
+wimp_task_t *wimp_task_in_slot(int slot)
+{
+  for (wimp_task_t *t = tasks; t != NULL; t = t->next)
+    if (slot_of(t->handle) == slot)
+      return t;
+  return NULL;
+}
+
+bool wimp_task_valid(int32_t handle)
+{
+  return slot_of(handle) >= 0;
+}
+
+/* Who a message to this handle reaches, as returnmessage decides at the
+ * moment of delivery (s.Wimp07:122-145): nobody if the slot is unused
+ * ("if the task has died, don't send the message"), and nobody if the
+ * handle has number bits and they are not the task's ("if version bits
+ * set, ensure they are the same").  A handle without them reaches
+ * whoever is in the slot. */
+wimp_task_t *wimp_task_receiver(int32_t handle)
+{
+  int          n = slot_of(handle);
+  wimp_task_t *t = n >= 0 ? slots[n] : NULL;
+  uint32_t     number = (uint32_t)handle >> WIMP_FLAG_VERSIONBIT;
+
+  if (t == NULL)
+    return NULL;
+  if (number != 0 && number != (uint32_t)t->handle >> WIMP_FLAG_VERSIONBIT)
+    return NULL;
+  return t;
+}
+
+_kernel_oserror *wimp_task_new(const char *name, uint32_t version, bool cooperative,
+                               wimp_task_t **out)
+{
+  wimp_task_t  *t;
+  wimp_task_t **at = &tasks;
+  unsigned      n;
+
+  /* "find a spare task handle for the new task": the first unused slot
+   * from the start of the table, or "Too many tasks" (s.Wimp07:858-871,
+   * SWIWimp_StartTask, which is where the original picks the slot). */
+  for (n = 0; n < WIMP_MAX_TASKS && slots[n] != NULL; n++)
+    ;
+  if (n == WIMP_MAX_TASKS)
+    return &wimp_err_no_tasks;
+  if ((t = malloc(sizeof *t)) == NULL)
+    return &no_memory;
+  memset(t, 0, sizeof *t);
+  /* markinitialised (s.Wimp02:116-121): "increment version number
+   * (always)", "ensure top bit unset", "avoid 0!". */
+  tasknumber += 1u << WIMP_FLAG_VERSIONBIT;
+  tasknumber &= ~TASK_UNUSED;
+  if (tasknumber == 0)
+    tasknumber += 1u << WIMP_FLAG_VERSIONBIT;
+  t->handle = (int32_t)(4u * (n + 1u) | tasknumber);
+  slots[n] = t;
+  t->task_id = calling_task();
+  t->thread = _kernel_thread_handle();
+  t->version = version;
+  t->cooperative = cooperative;
+  if (name != NULL) {
+    size_t i = 0;
+
+    /* A task's name is terminated by a control character, as everything
+     * a Wimp task hands over is. */
+    while (i + 1 < sizeof t->name && (unsigned char)name[i] >= ' ') {
+      t->name[i] = name[i];
+      i++;
+    }
+    t->name[i] = 0;
+    t->name_end = (unsigned char)name[i] < ' ' ? name[i] : 0;
+  }
+  /* The list is kept in the table's order, which is the order the
+   * original goes round the tasks for a broadcast (s.Wimp07:111-117,
+   * "on to next task" up to maxtaskhandle). */
+  while (*at != NULL && slot_of((*at)->handle) < (int)n)
+    at = &(*at)->next;
+  t->next = *at;
+  *at = t;
+  task_count++;
+  *out = t;
+  return NULL;
+}
+
+void wimp_task_gone(wimp_task_t *t, const char *why)
+{
+  wimp_task_t **at = &tasks;
+
+  /* RiscOS-64's own, not ported: a desktop task that ends says why on the
+   * serial line, beside the kernel's "processes: ..., ended" line, which
+   * stays.  A Filer that went away during a hand test without a word is
+   * what asked for it (26/10/2026). */
+  if (t != NULL)
+    wimp_log("Wimp: task %s (&%X) ended: %s", t->name, (unsigned)t->handle,
+             why != NULL ? why : "no reason given");
+
+  /* Everything that keeps a pointer to a task is told before the block
+   * is freed.  A task that dies without closing down (a program that
+   * faults, or one that simply returns) must leave nothing of itself
+   * behind: what it leaves, the next task to touch it writes through. */
+  wimp_template_forget(t);               /* the file it may still have open */
+  wimp_win_delete_task(t);               /* its windows, and its icon bar icons */
+  wimp_menu_forget(t);                   /* a menu it had up */
+  wimp_drag_forget(t);                   /* a drag it was doing */
+  wimp_coop_forget(t);                   /* the cooperative turn */
+  wimp_message_forget(t);                /* recorded messages it was given or sent */
+  /* A thread still in Wimp_Poll for it is woken to find it gone, and the
+   * input is somebody else's to wait for (c.wimp, poll). */
+  wimp_task_wake(t);
+  wimp_input_hand_on(t);
+  while (*at != NULL && *at != t)
+    at = &(*at)->next;
+  if (*at == t) {
+    int n = slot_of(t->handle);
+
+    *at = t->next;
+    task_count--;
+    if (n >= 0 && slots[n] == t)
+      slots[n] = NULL;                    /* task_unused (s.Wimp02:2538) */
+    free(t);
+  }
+}
+
+/* One event onto a task's queue, a ring of 32, until the task polls for
+ * it.  A full ring refuses the newest event and counts it, and the next
+ * Wimp_Poll says so on the serial line (c.wimp, poll); except that an
+ * event that cannot be masked (Open, Close and the rest of never_masked)
+ * is never the one refused: the oldest maskable event makes room for it.
+ * Dropping the oldest regardless, which this once did, is how an Open or
+ * a Close went missing behind a run of Redraws.
+ *
+ * Pointer leaving and entering, and a click, are not queued for a task
+ * that has them masked: the original decides whether to send them from
+ * the mask when they happen (s.Wimp03:1873-1882, ptrleaving_bit and
+ * ptrentering_bit; notiniconbar, "TST R14,#buttonchange_bit").  Anything
+ * else masked is thrown away when the task polls (wimp_task_take). */
+bool wimp_task_post(wimp_task_t *t, uint32_t reason, const void *block, size_t bytes)
+{
+  return wimp_task_post_about(t, reason, block, bytes, MSH_WASTASK);
+}
+
+bool wimp_task_post_key(wimp_task_t *t, const int32_t *block, uint32_t about, int32_t hotkey)
+{
+  unsigned at;
+
+  if (!wimp_task_post_about(t, Wimp_EKey, block, 28, about))
+    return false;
+  at = (t->in + WIMP_MAX_EVENTS - 1u) % WIMP_MAX_EVENTS;
+  t->queue[at].hotkey = hotkey;
+  return true;
+}
+
+/* Open_Window_Request for a window the Wimp is moving: one waiting in the
+ * queue for the same window is brought up to date rather than another
+ * queued behind it, so that a task slower than the pointer is told only
+ * where the window is now (the original sends one a pass of its polling
+ * loop, s.Wimp03:4505-4530, and a task that has not polled sees one). */
+bool wimp_task_post_open(wimp_task_t *t, const int32_t *block)
+{
+  if (t == NULL || t->closing)
+    return false;
+  for (unsigned at = t->out; at != t->in; at = (at + 1u) % WIMP_MAX_EVENTS)
+    if (t->queue[at].reason == Wimp_EOpen &&
+        ((const int32_t *)t->queue[at].block)[0] == block[0]) {
+      memcpy(t->queue[at].block, block, 32);
+      return true;
+    }
+  return wimp_task_post(t, Wimp_EOpen, block, 32);
+}
+
+bool wimp_task_post_about(wimp_task_t *t, uint32_t reason, const void *block, size_t bytes,
+                          uint32_t about)
+{
+  wimp_event_t *e;
+  uint32_t      bit = reason < 32 ? (1u << reason) : 0;
+
+  if (t == NULL || t->closing)
+    return false;
+  if ((reason == Wimp_ELeaving || reason == Wimp_EEntering || reason == Wimp_EMouse) &&
+      (t->poll_mask & bit) != 0)
+    return false;
+  if ((t->in + 1u) % WIMP_MAX_EVENTS == t->out) {
+    unsigned at;
+
+    t->lost++;
+    if ((never_masked & bit) == 0) {
+      wimp_task_wake(t);                  /* to say so */
+      return false;
+    }
+    /* Room made by the oldest event that can be masked. */
+    for (at = t->out; at != t->in; at = (at + 1u) % WIMP_MAX_EVENTS) {
+      uint32_t b = t->queue[at].reason < 32 ? (1u << t->queue[at].reason) : 0;
+
+      if ((never_masked & b) == 0)
+        break;
+    }
+    if (at == t->in) {
+      wimp_task_wake(t);
+      return false;                       /* all of them unmaskable */
+    }
+    while (at != t->out) {
+      unsigned before = (at + WIMP_MAX_EVENTS - 1u) % WIMP_MAX_EVENTS;
+
+      t->queue[at] = t->queue[before];
+      at = before;
+    }
+    t->out = (t->out + 1u) % WIMP_MAX_EVENTS;
+  }
+  e = &t->queue[t->in];
+  e->reason = reason;
+  e->about = about;
+  e->hotkey = 0;
+  memset(e->block, 0, sizeof e->block);
+  if (block != NULL && bytes > 0)
+    memcpy(e->block, block, bytes > sizeof e->block ? sizeof e->block : bytes);
+  t->in = (t->in + 1u) % WIMP_MAX_EVENTS;
+  /* And its thread, if it is waiting in Wimp_Poll, is woken to collect
+   * it (Doc.Interface.Desktop, "Waiting for events"), unless the poll it
+   * is waiting in masks it out: then it will be thrown away when the task
+   * next polls with that mask, and waking the task now would only have it
+   * look and sleep. */
+  if ((t->poll_mask & bit) == 0 || (never_masked & bit) != 0)
+    wimp_task_wake(t);
+  return true;
+}
+
+/* byemessages (s.Wimp07:805-819): "mark any queued messages relating to
+ * windows/icons if window/icon deleted".  The original zeroes the
+ * receiver of every block in its one queue whose msb_handle is the
+ * window, or the icon bar icon with msh_iconbar, so that it is never
+ * delivered; here each task has a queue of its own, and what is queued
+ * about it comes out of all of them. */
+void wimp_task_bye(uint32_t about)
+{
+  /* Kept here rather than on the stack: each is 260 bytes, and this runs
+   * under the Wimp's lock, so one copy serves. */
+  static wimp_event_t bounced[WIMP_MAX_EVENTS];
+
+  for (wimp_task_t *t = tasks; t != NULL; t = t->next) {
+    unsigned to = t->out, n = 0;
+
+    for (unsigned at = t->out; at != t->in; at = (at + 1u) % WIMP_MAX_EVENTS) {
+      if (t->queue[at].about != about) {
+        if (to != at)
+          t->queue[to] = t->queue[at];
+        to = (to + 1u) % WIMP_MAX_EVENTS;
+      } else if (t->queue[at].reason == Wimp_EMessageRecorded) {
+        bounced[n++] = t->queue[at];
+      }
+    }
+    t->in = to;
+    /* A recorded message not delivered still goes back to its sender:
+     * returnmessage finds the receiver 0 and "mark 'return to sender'"
+     * (s.Wimp07:130-131, 186-196). */
+    for (unsigned i = 0; i < n; i++) {
+      int32_t      sender;
+      uint32_t     ref, size;
+      wimp_task_t *from;
+
+      memcpy(&sender, bounced[i].block + 4, sizeof sender);
+      memcpy(&ref, bounced[i].block + 8, sizeof ref);
+      memcpy(&size, bounced[i].block, sizeof size);
+      if (t->pending_ref == ref)
+        t->pending_ref = 0;
+      if ((from = wimp_task_find(sender)) != NULL)
+        (void)wimp_task_post(from, Wimp_EMessageAck, bounced[i].block,
+                             size > 0 && size <= 256 ? size : 256);
+    }
+  }
+}
+
+/* Input, which the original does not queue at all but finds when it
+ * looks at the pointer and the keyboard (s.Wimp03, lookatpointer and
+ * trykeys), after the redraws: pointer leaving and entering, a click and
+ * a key.  Here the pump has already queued it, so it is taken after the
+ * Redraw rather than before (c.wimp, poll). */
+static bool is_input(uint32_t reason)
+{
+  return reason == Wimp_ELeaving || reason == Wimp_EEntering || reason == Wimp_EMouse ||
+         reason == Wimp_EKey;
+}
+
+/* The next event for this task, from its queue: returnmessage
+ * (s.Wimp07:120-200).  An event the poll masks out, unless it is one that
+ * cannot be masked, is thrown away ("mark lower bits 0 ==> don't send
+ * it!", then postposting frees the block), and a Recorded message thrown
+ * away goes back to its sender as an Acknowledge ("mark 'return to
+ * sender'"), as the original's does.  With input false, the first event
+ * that is not input is taken and input is left where it is, for after
+ * the Redraw (s.Wimp03:544-546, returnmessage before check_redraw). */
+bool wimp_task_take(wimp_task_t *t, uint32_t mask, wimp_event_t *into, bool input)
+{
+  unsigned at = t->out;
+
+  while (at != t->in) {
+    wimp_event_t *e = &t->queue[at];
+    uint32_t      bit = e->reason < 32 ? (1u << e->reason) : 0;
+    bool          drop = (mask & bit) != 0 && (never_masked & bit) == 0;
+
+    if (!drop && !input && is_input(e->reason)) {
+      at = (at + 1u) % WIMP_MAX_EVENTS;   /* left for after the Redraw */
+      continue;
+    }
+    *into = *e;                           /* given, or kept for the bounce */
+    /* Out of the ring: the ones in front of it move up one. */
+    while (at != t->out) {
+      unsigned before = (at + WIMP_MAX_EVENTS - 1u) % WIMP_MAX_EVENTS;
+
+      t->queue[at] = t->queue[before];
+      at = before;
+    }
+    t->out = (t->out + 1u) % WIMP_MAX_EVENTS;
+    if (!drop) {
+      wimp_message_taken(t, into);        /* a recorded one: this task has it now */
+      return true;
+    }
+    /* A copy of a recorded broadcast that this task masks out is not
+     * bounced on its own: the original skips a task that masks it and
+     * goes on round the rest (s.Wimp07, returnmessage), so this task has
+     * simply finished with it (wimp_message_dropped). */
+    if (into->reason == Wimp_EMessageRecorded && !wimp_message_dropped(t, into)) {
+      int32_t      sender;
+      wimp_task_t *to;
+
+      memcpy(&sender, into->block + 4, sizeof sender);
+      if ((to = wimp_task_find(sender)) != NULL) {
+        uint32_t size;
+
+        memcpy(&size, into->block, sizeof size);
+        (void)wimp_task_post(to, Wimp_EMessageAck, into->block,
+                             size > 0 && size <= 256 ? size : 256);
+      }
+    }
+    at = t->out;                          /* and on from the front again */
+  }
+  return false;
+}
+
+/* Redraw_Window_Request, worked out when the task polls rather than
+ * queued: the frontmost of its windows that has something invalid in it
+ * and is not being redrawn now, unless the poll masks redraws out
+ * (s.Wimp03:682-817, pollredrawlp and tryreturnit, which walk the stack
+ * from the front with invalidouterportion and return the first window
+ * with anything in it; "check that task did not disable
+ * Redraw_Window_Request").  So a window gets one Redraw for however many
+ * times it was invalidated before its task came to poll, and another
+ * only if a poll finds it still invalid.  Windows the Wimp draws all of
+ * itself (WF_AUTOREDRAW) are the compositor's. */
+bool wimp_task_redraw_due(wimp_task_t *t, uint32_t mask, wimp_event_t *into)
+{
+  if ((mask & (1u << Wimp_ERedraw)) != 0)
+    return false;
+  for (wimp_win_t *w = wimp_win_stack(); w != NULL; w = w->next) {
+    if (w->owner != t || !w->open || w->redrawing ||
+        (w->def.flags & WF_AUTOREDRAW) != 0 || wimp_region_empty(w->invalid))
+      continue;
+    into->reason = Wimp_ERedraw;
+    memset(into->block, 0, sizeof into->block);
+    memcpy(into->block, &w->handle, sizeof w->handle);
+    return true;
+  }
+  return false;
+}
+
+/* How much memory a task is using, which is what the task manager shows
+ * in its bar.  The kernel knows: OS_Process 4 gives 72 bytes about the
+ * first task numbered above the one it is given, with the bytes paged in
+ * at +16 (Kernel SWIs, OS_Process Enumerate), so asking after the task's
+ * number less one describes the task itself, in one call. */
+uint64_t wimp_task_slot(const wimp_task_t *t)
+{
+  uint8_t  block[72];
+  uint64_t next = 0;
+
+  if (t == NULL || t->task_id == 0)
+    return 0;
+  if (_swix(OS_Process, _INR(0, 2) | _OUT(0), 4L, (long)(t->task_id - 1), block, &next) !=
+          NULL || next != t->task_id)
+    return 0;
+  return *(const uint64_t *)(block + 16);
+}
+
+/* A message action a task has asked for.  A task that has never given a
+ * list wants everything: that is what Wimp_Initialise with R3 = 0 means,
+ * and every program written before message lists existed depends on it
+ * (PRM 3-182).  Message_Quit is never filtered out, because a task that
+ * could refuse to be told to quit would be a task that cannot be made to
+ * go away. */
+bool wimp_task_wants(const wimp_task_t *t, uint32_t action)
+{
+  if (t == NULL)
+    return false;
+  if (!t->listed || action == Message_Quit)
+    return true;
+  for (unsigned i = 0; i < t->message_count; i++)
+    if (t->messages[i] == action)
+      return true;
+  return false;
+}
+
+/* Is there anybody at all to tell?  The Wimp asks this before it hands
+ * over work that it would otherwise have to do itself: iconising goes to
+ * the Pinboard when there is one and onto the icon bar when there is
+ * not (c.window). */
+bool wimp_task_anyone_wants(uint32_t action)
+{
+  for (const wimp_task_t *t = tasks; t != NULL; t = t->next)
+    if (t->listed && wimp_task_wants(t, action))
+      return true;
+  return false;
+}
+
+/* Wimp_Initialise's R3 list, and Wimp_AddMessages/Wimp_RemoveMessages.
+ * The list is words, ended by a zero. */
+_kernel_oserror *wimp_task_messages(wimp_task_t *t, const uint32_t *list, bool add)
+{
+  unsigned guard = 0;
+
+  if (t == NULL)
+    return &no_task_here;
+  if (list == NULL)                       /* R3 = 0: everything, as before */
+    return NULL;
+  /* A list is words, so an address that is not word aligned is not one.
+   * This is worth checking rather than trusting: a caller that passes
+   * R0 to R2 and leaves R3 to whatever was in the register hands this
+   * code a wild pointer, and walking it is a fault or worse.  The guard
+   * below stops a list that is never terminated. */
+  if (((uintptr_t)list & 3u) != 0)
+    return &bad_message_list;
+  if (add)
+    t->listed = true;
+  for (; *list != 0 && guard++ < WIMP_MAX_MESSAGES; list++) {
+    unsigned i;
+
+    for (i = 0; i < t->message_count; i++)
+      if (t->messages[i] == *list)
+        break;
+    if (add) {
+      if (i == t->message_count) {
+        if (t->message_count == WIMP_MAX_MESSAGES)
+          return &too_many_messages;
+        t->messages[t->message_count++] = *list;
+      }
+    } else if (i < t->message_count) {
+      t->messages[i] = t->messages[--t->message_count];
+    }
+  }
+  return NULL;
+}
+
+/* A message goes only to the tasks that want it; any other event goes to
+ * everybody.  The action is the word at block+16, which is block[4]. */
+/* A message sent to everybody.  The answer says how many tasks were
+ * given it, not counting whoever sent it, so that the caller can tell a
+ * broadcast nobody wanted from one somebody may act on. */
+unsigned wimp_task_broadcast(uint32_t reason, const void *block, size_t bytes)
+{
+  bool     message = reason == Wimp_EMessage || reason == Wimp_EMessageRecorded;
+  uint32_t action = 0;
+  uint32_t from = 0;
+  unsigned given = 0;
+
+  if (message && block != NULL && bytes >= 20) {
+    action = ((const uint32_t *)block)[4];
+    from = ((const uint32_t *)block)[1];
+  }
+  for (wimp_task_t *t = tasks; t != NULL; t = t->next)
+    if (!message || wimp_task_wants(t, action)) {
+      (void)wimp_task_post(t, reason, block, bytes);
+      if (!message || (uint32_t)t->handle != from)
+        given++;
+    }
+  return given;
+}
+
+/* RiscOS-64's own: a line for the serial log from the Wimp itself, which
+ * has no output of its own to write it to (a task's output is turned off
+ * at the port while the desktop runs, OS_Screen 4).  Written through the
+ * debug port's routine, which OS_ReadSysInfo 11 gives to modules for this
+ * (Sources.Kernel SWIs), so that it reaches the port whatever the console
+ * is doing. */
+void wimp_log(const char *format, ...)
+{
+  static void (*put)(long c);
+  char        line[256];
+  va_list     ap;
+
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  va_start(ap, format);
+  (void)vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+/* --- recorded messages ------------------------------------------------------ */
+
+/* Message references and recorded broadcasts, ported from 32-bit RISC
+ * OS's Wimp (s.Wimp07, SWIWimp_SendMessage and returnmessage).
+ *
+ * There, every user message (17, 18 or 19) is given the next reference
+ * in my_ref, and one whose your_ref names a message still queued deletes
+ * that message: it has been answered ("delete queued message if
+ * referenced by 'yourref' (it is being acknowledged)").  A recorded
+ * broadcast is one block handed to each task in turn; when the last task
+ * has had it and nobody has answered it, the block is marked "return to
+ * sender" and comes back as reason 19.
+ *
+ * Here the tasks run at once and each has a queue of its own, so the
+ * block is copied to every task that wants it at the moment it is sent,
+ * and what is kept is which of them have yet to finish with it.  A task
+ * has finished with a message when it polls again after taking it, which
+ * is the moment the original moves on to the next task; a task that
+ * answered it did so before that poll, and the answer has already
+ * deleted the record.  Only broadcasts are followed here: a recorded
+ * message sent to one task is followed by that task's pending_ref and
+ * recorded_ref (h.wimp; c.wimp, poll and Wimp_SendMessage), and the
+ * references themselves are given out by Wimp_SendMessage (c.wimp). */
+#define RECORDED_MAX 16u
+#define RECIPIENTS_MAX 64u
+
+typedef struct {
+  bool     used;
+  uint32_t my_ref;
+  int32_t  sender;                        /* task handle, 0 for none */
+  size_t   bytes;
+  uint8_t  block[256];
+  unsigned waiting;                       /* how many have yet to finish */
+  struct {
+    int32_t handle;
+    bool    taken;                        /* given it at its last poll */
+  } to[RECIPIENTS_MAX];
+} recorded_t;
+
+static recorded_t recorded[RECORDED_MAX];
+
+/* Gone round everybody: back to the sender as reason 19, unless the
+ * sender has gone too (s.Wimp07, returnmessage: "mark 'return to
+ * sender'"). */
+static void recorded_done(recorded_t *r)
+{
+  wimp_task_t *sender = r->sender != 0 ? wimp_task_find(r->sender) : NULL;
+
+  r->used = false;
+  if (sender != NULL)
+    (void)wimp_task_post(sender, Wimp_EMessageAck, r->block, r->bytes);
+}
+
+/* A message whose your_ref is this has been sent: the recorded message
+ * it answers is not coming back (s.Wimp07, doneackmess). */
+void wimp_message_answered(uint32_t your_ref)
+{
+  if (your_ref == 0)
+    return;
+  for (unsigned i = 0; i < RECORDED_MAX; i++)
+    if (recorded[i].used && recorded[i].my_ref == your_ref)
+      recorded[i].used = false;
+}
+
+/* A recorded broadcast: given to every task that wants it, and followed
+ * until each has polled again.  The answer is how many were given it.
+ * Nobody to give it to is the same as nobody answering, and it comes
+ * straight back. */
+unsigned wimp_message_broadcast_recorded(wimp_task_t *from, const void *block,
+                                         size_t bytes)
+{
+  const uint32_t *words = block;
+  recorded_t     *r = NULL;
+  unsigned        given = 0;
+
+  for (unsigned i = 0; i < RECORDED_MAX && r == NULL; i++)
+    if (!recorded[i].used)
+      r = &recorded[i];
+  if (r != NULL) {
+    memset(r, 0, sizeof *r);
+    r->my_ref = words[2];
+    r->sender = from != NULL ? from->handle : 0;
+    r->bytes = bytes > sizeof r->block ? sizeof r->block : bytes;
+    memcpy(r->block, block, r->bytes);
+  }
+  /* A task whose poll masks reason 18 is skipped, as the original skips
+   * it (s.Wimp07, returnmessage, "check whether this code is masked
+   * out"): it is not woken for it, so it would never finish with it. */
+  for (wimp_task_t *t = tasks; t != NULL; t = t->next)
+    if (wimp_task_wants(t, words[4]) &&
+        ((t->poll_mask & (1u << Wimp_EMessageRecorded)) == 0) &&
+        wimp_task_post(t, Wimp_EMessageRecorded, block, bytes)) {
+      given++;
+      if (r != NULL && r->waiting < RECIPIENTS_MAX) {
+        r->to[r->waiting].handle = t->handle;
+        r->to[r->waiting].taken = false;
+        r->waiting++;
+      }
+    }
+  if (r != NULL) {
+    r->used = true;
+    if (r->waiting == 0)
+      recorded_done(r);
+  } else if (given == 0 && from != NULL) {
+    (void)wimp_task_post(from, Wimp_EMessageAck, block, bytes);
+  }
+  return given;
+}
+
+/* Wimp_Poll is taking this event off the task's queue. */
+void wimp_message_taken(wimp_task_t *t, const wimp_event_t *e)
+{
+  uint32_t ref;
+
+  if (e->reason != Wimp_EMessageRecorded)
+    return;
+  memcpy(&ref, e->block + 8, sizeof ref);
+  for (unsigned i = 0; i < RECORDED_MAX; i++)
+    if (recorded[i].used && recorded[i].my_ref == ref)
+      for (unsigned j = 0; j < recorded[i].waiting; j++)
+        if (recorded[i].to[j].handle == t->handle)
+          recorded[i].to[j].taken = true;
+}
+
+/* One recipient has finished with a record. */
+static void recorded_drop(recorded_t *r, unsigned j)
+{
+  r->to[j] = r->to[--r->waiting];
+  if (r->waiting == 0)
+    recorded_done(r);
+}
+
+/* Wimp_Poll threw away, as masked, a copy of a recorded message given to
+ * this task: if it was a broadcast being followed, the task has finished
+ * with it and the answer is true; otherwise false, and the caller
+ * returns it to its sender as before. */
+bool wimp_message_dropped(wimp_task_t *t, const wimp_event_t *e)
+{
+  uint32_t ref;
+
+  memcpy(&ref, e->block + 8, sizeof ref);
+  for (unsigned i = 0; i < RECORDED_MAX; i++)
+    for (unsigned j = 0; recorded[i].used && j < recorded[i].waiting; j++)
+      if (recorded[i].my_ref == ref && recorded[i].to[j].handle == t->handle) {
+        recorded_drop(&recorded[i], j);
+        return true;
+      }
+  return false;
+}
+
+/* The task is polling: whatever recorded message it took last time, it
+ * has finished with. */
+void wimp_message_polled(wimp_task_t *t)
+{
+  for (unsigned i = 0; i < RECORDED_MAX; i++)
+    for (unsigned j = 0; recorded[i].used && j < recorded[i].waiting; j++)
+      if (recorded[i].to[j].handle == t->handle && recorded[i].to[j].taken) {
+        recorded_drop(&recorded[i], j);
+        break;
+      }
+}
+
+/* Take a recorded message off a task's queue before it sees it. */
+static void unqueue_recorded(wimp_task_t *t, uint32_t my_ref)
+{
+  unsigned to = t->out;
+
+  for (unsigned at = t->out; at != t->in; at = (at + 1u) % WIMP_MAX_EVENTS) {
+    uint32_t ref;
+
+    memcpy(&ref, t->queue[at].block + 8, sizeof ref);
+    if (t->queue[at].reason == Wimp_EMessageRecorded && ref == my_ref)
+      continue;
+    if (to != at)
+      t->queue[to] = t->queue[at];
+    to = (to + 1u) % WIMP_MAX_EVENTS;
+  }
+  t->in = to;
+}
+
+/* A recorded broadcast going round everybody waits for each task to
+ * poll after it is given it.  On 5.30 a cooperative task that does not
+ * poll holds up the whole desktop, so nobody notices a broadcast waiting
+ * for it; here the pre-emptive tasks go on, and a Filer double-click
+ * (a DataOpen, s.Clicks, opened only when it comes back) waited for as
+ * long as NetSurf laid out a page (06/11/2026).  So, while the
+ * cooperative half is stuck (c.wimp, wimp_coop_stuck: the task with the
+ * turn has not polled for 5.30's hourglass_delay), or one of them has
+ * waited that long for its error box's answer (wimp_coop_cannot_poll),
+ * the cooperative tasks that cannot poll and have not yet been given a
+ * broadcast are passed by, as 5.30 passes
+ * by a task that masks it (returnmessage): their copy is taken off their
+ * queue, so that none of them acts on a message that has already gone
+ * back to its sender, and the broadcast goes on round the rest.  One
+ * that has taken it is answering it and is still waited for.  The answer
+ * is the centiseconds until the holder will be stuck if t sent a
+ * broadcast still waiting for a cooperative task, or -1.  Under the
+ * Wimp's lock. */
+int32_t wimp_message_pass_stuck(wimp_task_t *t, uint32_t now)
+{
+  int32_t due = -1;
+
+  for (unsigned i = 0; i < RECORDED_MAX; i++) {
+    recorded_t *r = &recorded[i];
+
+    for (unsigned j = 0; r->used && j < r->waiting;) {
+      wimp_task_t *o = r->to[j].taken ? NULL : wimp_task_find(r->to[j].handle);
+      int32_t      until;
+
+      if (o == NULL || !o->cooperative) {
+        j++;
+        continue;
+      }
+      if (!wimp_coop_cannot_poll(o, now, &until)) {
+        if (r->sender == t->handle && until >= 0 && (due < 0 || until < due))
+          due = until;
+        j++;
+        continue;
+      }
+      wimp_log("Wimp: recorded &%X from %d passes by %s (%d), which cannot poll",
+               (unsigned)((const uint32_t *)r->block)[4], (int)r->sender, o->name,
+               (int)o->handle);
+      unqueue_recorded(o, r->my_ref);
+      recorded_drop(r, j);                /* may finish it: back to the sender */
+    }
+  }
+  return due;
+}
+
+bool wimp_message_describe(unsigned i, char *out, size_t size)
+{
+  const recorded_t *r;
+  uint32_t          action;
+  int               n;
+
+  if (i >= RECORDED_MAX || !recorded[i].used)
+    return false;
+  r = &recorded[i];
+  memcpy(&action, r->block + 16, sizeof action);
+  n = snprintf(out, size, "recorded &%X from %d, my_ref %u, waiting for",
+               (unsigned)action, (int)r->sender, (unsigned)r->my_ref);
+  for (unsigned j = 0; j < r->waiting && n > 0 && (size_t)n < size; j++)
+    n += snprintf(out + n, size - (size_t)n, " %d%s", (int)r->to[j].handle,
+                  r->to[j].taken ? " (taken)" : "");
+  return true;
+}
+
+/* A task that has gone will never poll again: it has finished with
+ * everything it was given, and what it sent is nobody's to return. */
+void wimp_message_forget(wimp_task_t *t)
+{
+  for (unsigned i = 0; i < RECORDED_MAX; i++) {
+    if (!recorded[i].used)
+      continue;
+    if (recorded[i].sender == t->handle)
+      recorded[i].sender = 0;
+    for (unsigned j = 0; recorded[i].used && j < recorded[i].waiting; j++)
+      if (recorded[i].to[j].handle == t->handle) {
+        recorded_drop(&recorded[i], j);
+        break;
+      }
+  }
+}
+

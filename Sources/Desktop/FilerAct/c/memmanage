@@ -1,0 +1,865 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* memmanage.c: Desktop.FilerAct c.memmanage (ARW's 0.07 of 1990 with
+ * JRS's rate measurement of 1992), the copying buffer.
+ *
+ * Theory, as the original states it: (1) read blocks (or all) of the
+ * source file(s) into a contiguous chunk of store, extending as
+ * necessary up to the limit; (2) write blocks to the destination
+ * file(s); (3) repeat until done.  The block sizes for reading and
+ * writing are each resized by the real time a block took, so that the
+ * window is brought up to date (and other tasks get in) about every
+ * time_quanta centiseconds; when the block has shrunk below
+ * SmallBlockSize and the transfer rate has fallen to two thirds of what
+ * it was at the initial size, time_quanta is doubled so that the block
+ * can grow again, at the cost of a lumpier response.  A file smaller
+ * than the read block is loaded in one go, and smaller than the write
+ * block is saved in one go.
+ *
+ * Where the original's buffer was the top of its Wimp slot, grown with
+ * Wimp_SlotSize and limited by the task's Next slot, this one is a
+ * malloc'd block grown with realloc (a program's memory here is its own
+ * address space, Doc.Interface.Programs, and Wimp_SlotSize changes
+ * nothing).  Every offset the original kept was relative to the
+ * buffer's base, so the base moving under a realloc changes nothing
+ * else.  The limit is the task's Next slot when the Wimp gives one, and
+ * otherwise Filer_Action_Memory_CopyRename, the least memory 5.30's
+ * Filer would start a copy with (hdr.FilerAct); the original's hook for
+ * the C heap growing into the buffer (_kernel_register_slotextend) has
+ * no counterpart, since the heap and the buffer no longer share a slot.
+ */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "chains.h"
+#include "memmanage.h"
+
+#define InitialBlockSize   4096
+#define SmallBlockSize     3072      /* check the transfer rate if the block shrinks below this */
+#define MinimumWorkingSize (InitialBlockSize * 3)
+#define NominalTimeQuanta  25        /* cs */
+#define MaxTimeQuanta      100
+#define TimeQuantaHysteresis 3
+
+/* The file headers are held in a doubly linked list. */
+typedef enum {
+  write_not_started,
+  write_f_tried_unlock,                 /* open/save failed - have tried to unlock it */
+  write_f_tried_cdirs,                  /* open/save failed - have tried to cdir it */
+  write_f_tried_both,                   /* open/save failed - have tried both */
+  write_openit,                         /* have created it, now open it */
+  write_truncateopen,                   /* have opened it, now truncate it */
+  write_blocks,                         /* next thing is writing blocks out */
+  write_closeit,                        /* next thing is to close it */
+  write_adjust_access,                  /* next thing is adjust the access */
+  write_adjust_info,                    /* next thing is adjust the info */
+  write_all_done                        /* and junk the fh */
+} write_activity;
+
+typedef struct {
+  chain_link     link;
+  char          *source_filename;
+  long           source_file_handle;
+  char          *destination_filename;
+  long           destination_file_handle;
+  uint32_t       size;
+  uint32_t       reload;
+  uint32_t       execute;
+  uint32_t       attributes;
+  int            objecttype;
+  bool           forceit;
+  uint32_t       read_to;
+  uint32_t       written_to;
+  write_activity write_state;
+  long           start_of_buffer;       /* offset into the buffer */
+  uint32_t       total_progress;
+  uint32_t       read_progress;
+  uint32_t       write_progress;
+} files_header;
+
+static chain_header files_chain;        /* all the files registered with memmanage */
+static long  application_max_size;      /* the most the buffer may grow to */
+static char *buffer_base_address;       /* the buffer */
+static long  buffer_alloc;              /* its size: the original's slot */
+static long  buffer_offset;             /* added to bottom, top and the offsets into it */
+static long  buffer_bottom;             /* offset to 1st used byte */
+static long  buffer_top;                /* offset to top free section */
+static long  buffer_end;                /* offset to end of buffer area */
+static long  src_block_size;
+static long  dest_block_size;
+static long  time_quanta = NominalTimeQuanta;
+static long  minimum_block_size = 512;
+
+bool  finished_obj_was_file;
+char *finished_obj_source_name;
+
+/* JRS 16/1/92: the transfer times at the initial block size, against
+ * which smaller blocks are judged. */
+#define timing_Reading 0
+#define timing_Writing 1
+#define timing_NAccumulated 4
+
+static struct {
+  long rate;                            /* from the accumulator and the block size */
+  long accumulator;
+  int  naccumulated;
+} timing[2];
+
+static void timing_init(void)
+{
+  for (int rw = 0; rw < 2; rw++) {
+    timing[rw].rate = 0;
+    timing[rw].accumulator = 0;
+    timing[rw].naccumulated = 0;
+  }
+}
+
+static long t__accumulatortorate(long accumulated_time, long blocksize)
+{
+  if (accumulated_time < 1)
+    accumulated_time = 1;               /* no div by zero */
+  return (blocksize << 8) / accumulated_time;
+}
+
+static void timing_accumulate(int rw, long t, long blocksize)
+{
+  assert(rw == timing_Reading || rw == timing_Writing);
+  assert(timing[rw].naccumulated < timing_NAccumulated);
+  timing[rw].naccumulated++;
+  timing[rw].accumulator += t;
+  if (timing[rw].naccumulated >= timing_NAccumulated) {
+    assert(timing[rw].rate == 0);
+    timing[rw].rate = t__accumulatortorate(timing[rw].accumulator, blocksize);
+  }
+}
+
+static bool timing_accumulating(int rw)
+{
+  return timing[rw].naccumulated < timing_NAccumulated;
+}
+
+/* Worse than two thirds of the rate at the initial block size? */
+static bool timing_poorrate(int rw, long t, long blocksize)
+{
+  return t__accumulatortorate(t * timing_NAccumulated, blocksize) < (2 * timing[rw].rate) / 3;
+}
+
+/* --- the buffer ------------------------------------------------------------ */
+
+static long application_current_size(void)
+{
+  return buffer_alloc;
+}
+
+/* Grow (or shrink) the buffer by amount; the amount actually changed by. */
+static long extend_application_slot(long amount)
+{
+  long  oldslot = buffer_alloc, newslot = oldslot + amount;
+  char *p;
+
+  if (amount == 0)
+    return 0;
+  if (newslot < 0)
+    newslot = 0;
+  if ((p = realloc(buffer_base_address, newslot > 0 ? (size_t)newslot : 1u)) == NULL)
+    return 0;
+  buffer_base_address = p;
+  buffer_alloc = newslot;
+  return newslot - oldslot;
+}
+
+/* Ensure that the top-to-end amount free is at least size. */
+static bool buffer_ensure(long size)
+{
+  if (buffer_end - buffer_top < size)
+    buffer_end += extend_application_slot(size - (buffer_end - buffer_top));
+  return buffer_end - buffer_top >= size;
+}
+
+/* Grow the buffer so that *size is available, within application_max_size,
+ * reducing *size to what can be had.  True if the full request could
+ * not be met. */
+static bool grow_buffer(long *size)
+{
+  bool answer = false;
+
+  if (*size + buffer_top + buffer_offset > application_max_size) {
+    *size = application_max_size - (buffer_top + buffer_offset);
+    answer = true;
+  }
+  answer = answer || !buffer_ensure(*size);
+  if (buffer_end - buffer_top < *size) {
+    *size = buffer_end - buffer_top;
+    answer = true;
+  }
+  return answer;
+}
+
+static os_error *close_file(long *handle)
+{
+  os_error *err = _swix(OS_Find, _INR(0, 1), 0L, *handle);
+  *handle = 0;                          /* even a failed close leaves it closed */
+  return err;
+}
+
+/* Creates the file to be the given size, dead, with read/write access
+ * only. */
+static os_error *create_file_dead(const char *filename, uint32_t size)
+{
+  os_error *err = osfile_create(filename, 0xdeaddeadu, 0xdeaddeadu, size);
+  if (err != NULL)
+    return err;
+  return osfile_write_attr(filename, read_attribute | write_attribute);
+}
+
+static os_error *create_directory(const char *dirname)
+{
+  return osfile_create_dir(dirname);
+}
+
+static os_error *write_catalogue_information(const char *filename, int objecttype,
+                                             uint32_t reload, uint32_t execute,
+                                             uint32_t attributes)
+{
+  if (objecttype == object_directory) {
+    /* Check if we're overwriting an image file's information from a
+     * directory. */
+    osfileinfo_t fileplace;
+    os_error *err = osfile_read_nopath(filename, &fileplace);
+    if (err != NULL)
+      return err;
+    if (fileplace.action != objecttype) {
+      /* Leave the filetype and user read/write bits alone. */
+      reload = (reload & ~0xFFF00u) | (fileplace.loadaddr & 0xFFF00u);
+      attributes = (attributes & ~3u) | (fileplace.end & 3u);
+    }
+  }
+  return osfile_write_info(filename, reload, execute, attributes);
+}
+
+static os_error *write_attributes(const char *filename, uint32_t attributes)
+{
+  return osfile_write_attr(filename, attributes);
+}
+
+/* Past the -fs-, fs:, :disc. and $ parts of a name: the first place a
+ * directory may need to be made. */
+static char *first_dirbreak(char *filename)
+{
+  char *trypos, *endpos;
+
+  if (filename[0] == '-') {
+    trypos = strchr(filename + 1, '-');
+    trypos = trypos != NULL ? trypos + 1 : filename + strlen(filename);
+  } else if (filename[0] != ':') {
+    trypos = strchr(filename, ':');
+    trypos = trypos == NULL ? filename : trypos + 1;
+  } else {
+    trypos = filename;
+  }
+  if (*trypos == ':') {
+    endpos = strchr(trypos, '.');
+    trypos = endpos == NULL ? trypos + strlen(trypos) : endpos + 1;
+  }
+  if (*trypos != 0) {
+    switch (*trypos) {
+      case '$': case '&': case '%': case '@': case '\\':
+        trypos++;
+        if (*trypos == '.')
+          trypos++;
+        __attribute__((fallthrough));   /* to skipping over the next component */
+      default:
+        endpos = strchr(trypos, '.');
+        trypos = endpos == NULL ? trypos + strlen(trypos) : endpos;
+        break;
+    }
+  }
+  return trypos;
+}
+
+static os_error *ensure_file_directories(char *filename)
+{
+  for (char *currpos = first_dirbreak(filename); currpos != NULL && *currpos != 0;
+       currpos = strchr(currpos + 1, '.')) {
+    os_error *err;
+    *currpos = 0;
+    err = create_directory(filename);
+    *currpos = '.';
+    if (err != NULL)
+      return err;
+  }
+  return NULL;
+}
+
+/* Both of fh's files closed, errors ignored.  A closed destination is
+ * left truncated at written_to, and dead. */
+static void ensure_files_closed(files_header *fh)
+{
+  if (fh->destination_file_handle != 0)
+    close_file(&fh->destination_file_handle);
+  if (fh->source_file_handle != 0)
+    close_file(&fh->source_file_handle);
+}
+
+/* Totally junk an fh: remove it from the files chain. */
+static void remove_fh(files_header *fh)
+{
+  chain_remove_link(&fh->link);
+  ensure_files_closed(fh);
+  if (fh->start_of_buffer + (long)(fh->read_to - fh->written_to) >= buffer_top) {
+    /* removing buffer at end */
+    if (fh->start_of_buffer < buffer_top)
+      buffer_top = fh->start_of_buffer;
+  } else {
+    /* removing buffer at start */
+    buffer_bottom += (long)(fh->read_to - fh->written_to);
+  }
+  free(fh->source_filename);
+  free(fh->destination_filename);
+  free(fh);
+}
+
+/* The forwards file, finished, off the chain, with its source's name
+ * and kind kept for the client. */
+static void remove_file_from_chain(void)
+{
+  chain_link   *link = files_chain.forwards;
+  files_header *fh;
+
+  if (link->forwards == NULL)
+    return;
+  fh = chain_link_Wrapper(link);
+  finished_obj_was_file = fh->objecttype != object_directory;
+  free(finished_obj_source_name);
+  finished_obj_source_name = fh->source_filename;
+  fh->source_filename = NULL;
+  remove_fh(fh);
+}
+
+static files_header *next_fh_to_read(void)
+{
+  for (chain_link *link = files_chain.forwards; link->forwards != NULL; link = link->forwards) {
+    files_header *fh = chain_link_Wrapper(link);
+    if (fh->objecttype != object_directory && (fh->read_to < fh->size || fh->source_file_handle != 0))
+      return fh;
+  }
+  return NULL;
+}
+
+static void skip_file(files_header *fh)
+{
+  if (fh != NULL)
+    remove_fh(fh);
+}
+
+/* The block sizes grow and shrink on time out. */
+static long grow(long block)
+{
+  if (block < 4096)
+    block = (block + 1024) & ~1023L;
+  else if (block < 16384)
+    block = (block + 4096) & ~4095L;
+  else
+    block = (block + (block >> 1)) & ~4095L;
+  return block;
+}
+
+static long shrink(long block)
+{
+  if (block < 4096)
+    block = (block - 256) & ~255L;
+  else if (block < 16384)
+    block = (block - 1024) & ~1023L;
+  else
+    block = (block - (block >> 2)) & ~1023L;
+  if (block < minimum_block_size)
+    block = minimum_block_size;
+  return block;
+}
+
+/* Every readable file's buffer that overhangs the top of the buffer is
+ * discarded. */
+static void truncate_overhanging_files(void)
+{
+  for (chain_link *link = files_chain.forwards; link->forwards != NULL; link = link->forwards) {
+    files_header *fh = chain_link_Wrapper(link);
+    if (fh->objecttype == object_directory)
+      continue;
+    if (fh->start_of_buffer >= buffer_top) {
+      fh->start_of_buffer = 0;          /* starts beyond the end */
+      fh->read_to = fh->written_to;
+    } else if (fh->start_of_buffer + (long)(fh->read_to - fh->written_to) > buffer_top) {
+      fh->read_to = (uint32_t)(buffer_top - (fh->start_of_buffer - (long)fh->written_to));
+    }
+  }
+}
+
+/* --- the interface ----------------------------------------------------------- */
+
+/* The slot set to size (Message_SetSlot). */
+void action_slot(long size)
+{
+  long size_change = size - application_current_size();
+
+  if (size_change > 0) {
+    buffer_end += extend_application_slot(size_change);
+  } else if (size_change < 0) {
+    /* Lower-bound the change so that MinimumWorkingSize is kept. */
+    if (buffer_end + buffer_offset + size_change < MinimumWorkingSize)
+      size_change = MinimumWorkingSize - buffer_end - buffer_offset;
+    if (buffer_top > buffer_end + size_change) {
+      /* Ensure the data is at the bottom of the buffer area. */
+      memmove(buffer_base_address, buffer_base_address + buffer_bottom + buffer_offset,
+              (size_t)(buffer_top - buffer_bottom));
+      buffer_end += buffer_bottom + buffer_offset;
+      buffer_offset -= buffer_bottom + buffer_offset;
+    }
+    size_change = extend_application_slot(size_change);
+    buffer_end += size_change;
+    if (buffer_top > buffer_end)
+      buffer_top = buffer_end;
+  }
+  truncate_overhanging_files();
+  application_max_size = buffer_offset + buffer_end;
+}
+
+os_error *init_memmanagement(void)
+{
+  long current = 0, next = 0;
+
+  chain_initialise_header(&files_chain);
+  /* The most the buffer may grow to: the task's Next slot when the Wimp
+   * gives one (5.30's limit, adjusted when the task manager's bar is
+   * dragged), otherwise the least a copy was ever started with. */
+  if (_swix(Wimp_SlotSize, _INR(0, 1) | _OUTR(0, 1), -1L, -1L, &current, &next) != NULL)
+    next = 0;
+  application_max_size = next > 0 ? next : current > 0 ? current : Filer_Action_Memory_CopyRename;
+  buffer_base_address = NULL;
+  buffer_alloc = 0;
+  buffer_offset = 0;
+  buffer_bottom = 0;
+  buffer_top = 0;
+  buffer_end = 0;
+  finished_obj_source_name = NULL;
+  return NULL;
+}
+
+/* Into a fit state for copying: a working buffer, or no copying. */
+os_error *init_for_copying(void)
+{
+  src_block_size = InitialBlockSize;
+  dest_block_size = InitialBlockSize;
+  timing_init();
+  if (buffer_ensure(MinimumWorkingSize)) {
+    if (application_max_size < application_current_size())
+      application_max_size = application_current_size();
+    return NULL;
+  }
+  return error(mb_slotsize_too_small);
+}
+
+/* Essential tidying up: any open files closed. */
+void closedown_memmanagement(void)
+{
+  for (chain_link *link = files_chain.forwards; link->forwards != NULL; link = link->forwards)
+    ensure_files_closed(chain_link_Wrapper(link));
+}
+
+os_error *add_file_to_chain(const char *destination, const char *source, uint32_t size,
+                            uint32_t reload, uint32_t execute, uint32_t attributes, int objecttype,
+                            bool forceit, bool *i_am_full, uint32_t progress, void **ref)
+{
+  files_header *fh = malloc(sizeof *fh);
+
+  if (fh != NULL) {
+    if ((fh->source_filename = malloc(strlen(source) + 1)) != NULL) {
+      if ((fh->destination_filename = malloc(strlen(destination) + 1)) != NULL) {
+        strcpy(fh->source_filename, source);
+        fh->source_file_handle = 0;
+        strcpy(fh->destination_filename, destination);
+        fh->destination_file_handle = 0;
+        fh->size = size;
+        fh->reload = reload;
+        fh->execute = execute;
+        fh->attributes = attributes;
+        fh->objecttype = objecttype;
+        fh->forceit = forceit;
+        fh->read_to = 0;
+        fh->written_to = 0;
+        fh->write_state = write_not_started;
+        fh->start_of_buffer = 0;
+        fh->total_progress = progress / 2;
+        fh->write_progress = fh->read_progress = fh->total_progress;
+        if (ref != NULL)
+          *ref = fh;
+        chain_insert_before_header(&fh->link, fh, &files_chain);
+        *i_am_full = false;
+        return NULL;
+      }
+      free(fh->source_filename);
+    }
+    free(fh);
+  }
+  *i_am_full = true;
+  return error(mb_malloc_failed);
+}
+
+void modify_chain_file_progress(void *ref, uint32_t progress)
+{
+  files_header *fh = ref;
+  if (fh != NULL)
+    fh->write_progress = fh->total_progress = progress;
+}
+
+os_error *read_a_block(bool *i_am_full, bool *need_another_file, bool *that_finished_a_file,
+                       uint32_t *progress)
+{
+  files_header *fh;
+  uint32_t      start_read_to;
+
+  *i_am_full = false;
+  *that_finished_a_file = false;
+  if ((fh = next_fh_to_read()) == NULL) {
+    *need_another_file = true;
+    return NULL;
+  }
+  *need_another_file = false;
+  start_read_to = fh->read_to;
+  if (fh->read_to < fh->size) {
+    long      size_needed, t;
+    os_error *err;
+
+    /* Upper bound to src_block_size and the amount left in the file. */
+    size_needed = fh->size - fh->read_to > (uint32_t)src_block_size ? src_block_size
+                                                                    : (long)(fh->size - fh->read_to);
+    /* Word-align the file pointer and the buffer address alike, for DMA
+     * on DMA-capable disc systems (eg Iyonix ADFS). */
+    if (fh->read_to == fh->written_to && (buffer_top & 3) != (long)(fh->read_to & 3)) {
+      long pad = (long)(((fh->read_to & 3) - (buffer_top & 3)) & 3);
+      *i_am_full = grow_buffer(&pad);
+      if (pad <= 0)
+        return NULL;
+      buffer_top += pad;
+    }
+    *i_am_full = grow_buffer(&size_needed);
+    if (size_needed <= 0)
+      return NULL;
+    if (fh->read_to == fh->written_to)
+      fh->start_of_buffer = buffer_top;
+    if (fh->source_file_handle == 0) {
+      long handle = 0;
+      if ((err = _swix(OS_Find, _INR(0, 1) | _OUT(0),
+                       (long)(open_read | open_nopath | open_nodir | open_mustopen),
+                       fh->source_filename, &handle)) != NULL)
+        return err;
+      fh->source_file_handle = handle;
+    }
+    t = cs_now();
+    if ((err = _swix(OS_GBPB, _INR(0, 4), 3L, fh->source_file_handle,
+                     buffer_base_address + buffer_offset + buffer_top, size_needed,
+                     (long)fh->read_to)) != NULL)
+      return err;
+    fh->read_to += (uint32_t)size_needed;
+    buffer_top += size_needed;
+    if (src_block_size == size_needed) {  /* only time full block transfers */
+      t = cs_now() - t;
+      if (timing_accumulating(timing_Reading)) {
+        assert(src_block_size == InitialBlockSize);
+        timing_accumulate(timing_Reading, t, src_block_size);
+      } else if (time_quanta < MaxTimeQuanta) {
+        if (src_block_size <= SmallBlockSize && timing_poorrate(timing_Reading, t, src_block_size))
+          time_quanta *= 2;             /* let the block grow again */
+        if (t < time_quanta - TimeQuantaHysteresis)
+          src_block_size = grow(src_block_size);
+        if (t > time_quanta + TimeQuantaHysteresis)
+          src_block_size = shrink(src_block_size);
+      }
+    }
+    if (fh->read_to >= fh->size)
+      if ((err = close_file(&fh->source_file_handle)) != NULL)
+        return err;
+  }
+  if (fh->read_to >= fh->size) {
+    *that_finished_a_file = true;
+    *progress = fh->read_progress;
+    if (next_fh_to_read() == NULL)
+      *need_another_file = true;
+  } else {
+    uint32_t b = fh->read_to - start_read_to;   /* bytes read this time */
+    uint64_t p = ((uint64_t)fh->total_progress * b) / fh->size;
+    fh->read_progress -= (uint32_t)p;
+    *progress = (uint32_t)p;
+  }
+  return NULL;
+}
+
+void skip_file_read(void)
+{
+  skip_file(next_fh_to_read());
+}
+
+static os_error *int_write_a_block(bool *i_am_empty, bool *that_finished_a_file, uint32_t *progress)
+{
+  files_header *fh;
+  os_error     *err = NULL;
+  long          amount_to_write;
+  uint32_t      start_written_to;
+  static bool   dont_set_dir_info;
+
+  *i_am_empty = false;
+  *that_finished_a_file = false;
+  if (files_chain.forwards->forwards == NULL) {
+    *i_am_empty = true;                 /* no more files to write */
+    return NULL;
+  }
+  fh = chain_link_Wrapper(files_chain.forwards);
+  /* No more buffer to write when there's more file to write? */
+  if (fh->objecttype != object_directory && fh->read_to - fh->written_to == 0 &&
+      fh->written_to < fh->size) {
+    *i_am_empty = true;
+    return NULL;
+  }
+  start_written_to = fh->written_to;
+  amount_to_write = fh->read_to - fh->written_to > (uint32_t)dest_block_size
+                        ? dest_block_size : (long)(fh->read_to - fh->written_to);
+  while (err == NULL &&
+         (fh->write_state == write_not_started || fh->write_state == write_f_tried_unlock ||
+          fh->write_state == write_f_tried_cdirs || fh->write_state == write_f_tried_both)) {
+    if (fh->objecttype == object_directory) {
+      err = create_directory(fh->destination_filename);
+      if (err == NULL)
+        fh->write_state = dont_set_dir_info ? write_adjust_access : write_adjust_info;
+    } else if (fh->size <= (uint32_t)amount_to_write) {
+      /* Optimised case - try save. */
+      const char *start = buffer_base_address + buffer_offset + fh->start_of_buffer;
+      err = osfile_save(fh->destination_filename, fh->reload, fh->execute, start, start + fh->size);
+      if (err == NULL) {
+        fh->written_to = fh->size;
+        fh->start_of_buffer += fh->size;
+        buffer_bottom += fh->size;
+        fh->write_state = write_adjust_access;
+      }
+    } else {
+      /* Sub-optimal case - open, GBPB, close. */
+      err = create_file_dead(fh->destination_filename, fh->size);
+      if (err == NULL)
+        fh->write_state = write_openit;
+    }
+    if (err != NULL) {
+      if ((err->errnum & FileError_Mask) == ErrorNumber_Locked && fh->forceit &&
+          fh->write_state != write_f_tried_unlock && fh->write_state != write_f_tried_both) {
+        /* We haven't tried unlocking yet - give it a go. */
+        (void)osfile_write_attr(fh->destination_filename, read_attribute | write_attribute);
+        err = NULL;
+        if (fh->write_state == write_not_started)
+          fh->write_state = write_f_tried_unlock;
+        else if (fh->write_state == write_f_tried_cdirs)
+          fh->write_state = write_f_tried_both;
+      } else if (((err->errnum & FileError_Mask) == ErrorNumber_NotFound ||
+                  err->errnum == ErrorNumber_CantOpenFile) &&
+                 fh->write_state != write_f_tried_cdirs && fh->write_state != write_f_tried_both) {
+        /* We haven't tried cdirs yet - give it a go. */
+        err = ensure_file_directories(fh->destination_filename);
+        if (err == NULL) {
+          if (fh->write_state == write_not_started)
+            fh->write_state = write_f_tried_cdirs;
+          else if (fh->write_state == write_f_tried_unlock)
+            fh->write_state = write_f_tried_both;
+        }
+      }
+    }
+  }
+  if (err == NULL && fh->write_state == write_openit) {
+    long handle = 0;
+    err = _swix(OS_Find, _INR(0, 1) | _OUT(0),
+                (long)(open_update | open_nopath | open_nodir | open_mustopen),
+                fh->destination_filename, &handle);
+    if (err == NULL) {
+      fh->write_state = write_truncateopen;
+      fh->destination_file_handle = handle;
+    }
+  }
+  if (err == NULL && fh->write_state == write_truncateopen) {
+    /* Extent 0 once open, so FileSwitch does not load before update. */
+    err = _swix(OS_Args, _INR(0, 2), (long)OSArgs_SetEXT, fh->destination_file_handle, 0L);
+    if (err == NULL)
+      fh->write_state = write_blocks;
+  }
+  if (err == NULL && fh->write_state == write_blocks) {
+    long t = cs_now();
+    err = _swix(OS_GBPB, _INR(0, 4), 1L, fh->destination_file_handle,
+                buffer_base_address + buffer_offset + fh->start_of_buffer, amount_to_write,
+                (long)fh->written_to);
+    if (err == NULL) {
+      if (dest_block_size == amount_to_write) {   /* only time full block transfers */
+        t = cs_now() - t;
+        if (timing_accumulating(timing_Writing)) {
+          assert(dest_block_size == InitialBlockSize);
+          timing_accumulate(timing_Writing, t, dest_block_size);
+        } else {
+          if (dest_block_size <= SmallBlockSize && timing_poorrate(timing_Writing, t, dest_block_size))
+            if (time_quanta < MaxTimeQuanta)
+              time_quanta *= 2;
+          if (t < time_quanta - TimeQuantaHysteresis)
+            dest_block_size = grow(dest_block_size);
+          if (t > time_quanta + TimeQuantaHysteresis)
+            dest_block_size = shrink(dest_block_size);
+        }
+      }
+      fh->written_to += (uint32_t)amount_to_write;
+      fh->start_of_buffer += amount_to_write;
+      buffer_bottom += amount_to_write;
+      if (fh->written_to >= fh->size)
+        fh->write_state = write_closeit;
+    }
+  }
+  if (err == NULL && fh->write_state == write_closeit) {
+    err = close_file(&fh->destination_file_handle);
+    fh->write_state = write_adjust_info;  /* closed either way */
+  }
+  if (err == NULL && fh->write_state == write_adjust_info) {
+    /* Always adjust the info as it's almost always wrong. */
+    err = write_catalogue_information(fh->destination_filename, fh->objecttype, fh->reload,
+                                      fh->execute, fh->attributes);
+    if (err != NULL && fh->objecttype == object_directory) {
+      /* Some FS's can't do this for a directory - back off to just
+       * doing the access permission. */
+      err = NULL;
+      dont_set_dir_info = true;
+      fh->write_state = write_adjust_access;
+    } else if (err == NULL) {
+      fh->write_state = write_all_done;
+    }
+  }
+  if (err == NULL && fh->write_state == write_adjust_access) {
+    err = write_attributes(fh->destination_filename, fh->attributes);
+    if (err == NULL)
+      fh->write_state = write_all_done;
+  }
+  if (err == NULL && fh->write_state == write_all_done) {
+    *that_finished_a_file = true;
+    *progress = fh->write_progress;
+    remove_file_from_chain();
+  } else {
+    uint32_t b;
+    uint64_t p;
+    if (err != NULL)
+      return err;
+    b = fh->written_to - start_written_to;      /* bytes written this time */
+    p = ((uint64_t)fh->total_progress * b) / fh->size;
+    fh->write_progress -= (uint32_t)p;
+    *progress = (uint32_t)p;
+  }
+  return err;
+}
+
+os_error *write_a_block(bool *i_am_empty, bool *that_finished_a_file, uint32_t *progress)
+{
+  os_error *err = int_write_a_block(i_am_empty, that_finished_a_file, progress);
+  if (*i_am_empty) {
+    buffer_end += buffer_offset;
+    buffer_offset = buffer_bottom = buffer_top = 0;
+  }
+  return err;
+}
+
+void skip_file_write(void)
+{
+  if (files_chain.forwards->forwards != NULL)
+    skip_file(chain_link_Wrapper(files_chain.forwards));
+}
+
+char *next_file_to_be_written(void)
+{
+  if (files_chain.forwards->forwards != NULL)
+    return ((files_header *)chain_link_Wrapper(files_chain.forwards))->destination_filename;
+  return NULL;
+}
+
+char *next_file_to_be_read(void)
+{
+  files_header *fh = next_fh_to_read();
+  return fh != NULL ? fh->source_filename : NULL;
+}
+
+void restart_file_read(void)
+{
+  files_header *fh = next_fh_to_read();
+  if (fh != NULL) {
+    ensure_files_closed(fh);
+    buffer_top -= fh->read_to;
+    if (buffer_top < 0)
+      buffer_bottom = buffer_top = buffer_offset = 0;
+    fh->read_to = 0;
+    fh->written_to = 0;
+    fh->write_state = write_not_started;
+  }
+}
+
+void restart_file_write(void)
+{
+  files_header *fh;
+
+  if (files_chain.forwards->forwards == NULL)
+    return;
+  fh = chain_link_Wrapper(files_chain.forwards);
+  /* Only restart the file if all of its contents so far are still in the
+   * buffer; otherwise reading from the start might write over another
+   * file's data, so do nothing (== retry). */
+  {
+    long file_start = fh->start_of_buffer - (long)fh->written_to;
+    if (file_start >= 0) {
+      ensure_files_closed(fh);
+      fh->start_of_buffer = file_start;
+      buffer_bottom -= fh->written_to;
+      fh->written_to = 0;
+      fh->write_state = write_not_started;
+    }
+  }
+}
+
+uint32_t bytes_left_to_read(void)
+{
+  files_header *fh = next_fh_to_read();
+  return fh != NULL ? fh->size - fh->read_to : 0;
+}
+
+uint32_t bytes_left_to_write(void)
+{
+  if (files_chain.forwards->forwards != NULL) {
+    files_header *fh = chain_link_Wrapper(files_chain.forwards);
+    return fh->size - fh->written_to;
+  }
+  return 0;
+}
+
+/* Faster: the window kept up to date once a second and no block smaller
+ * than 15K ("optimised for econet"); slower: a quarter second and 512. */
+void copy_go_faster(bool do_it)
+{
+  if (do_it) {
+    time_quanta = MaxTimeQuanta;
+    minimum_block_size = 15 * 1024;
+    if (src_block_size < minimum_block_size)
+      src_block_size = minimum_block_size;
+    if (dest_block_size < minimum_block_size)
+      dest_block_size = minimum_block_size;
+  } else {
+    time_quanta = NominalTimeQuanta;
+    minimum_block_size = 512;
+  }
+}

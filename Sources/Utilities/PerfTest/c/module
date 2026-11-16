@@ -1,0 +1,904 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: PerfTest, timed operations for measuring the desktop (ReadMe).
+ *
+ * Every time is read from the generic timer (CNTPCT_EL0 at CNTFRQ_EL0,
+ * as the kernel's monotonic clock and the Window Manager's compositor
+ * read it), so a time here and the compositor's own "when the last
+ * composite ended" (*TaskInfo -counts, Wimp$Composites) are on one clock.
+ * An operation that the desktop finishes in its own time (a directory
+ * display opening, the screen redrawn) is timed to the end of the last
+ * composite it caused: the Window Manager is watched until it has nothing
+ * waiting to be drawn (settle), and the time is from the start to the
+ * end of the last composite then.
+ *
+ * The commands run without the RISC OS lock (the module is SMP-safe), so
+ * that the waiting in them holds nothing the desktop needs. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "stdio.h"
+#include "swis.h"
+
+#include "PerfTestHdr.h"
+
+const void *Resources(void);
+
+#define MS_NS        1000000ull
+#define POLL_NS      (10u * MS_NS)
+#define LIMIT_NS     (30000u * MS_NS)     /* the most an operation may take */
+#define RESULT_NS    (120000u * MS_NS)    /* the most the Edit task may take */
+
+/* The sprites' size: a screen of 1024 by 768, at 32 bits a pixel, 90 dpi
+ * (PRM 5a-112: a new-format mode word, type 6 is 32 bpp). */
+#define SPRITE_W     1024
+#define SPRITE_H     768
+#define MODE_32BPP   ((6u << 27) | (90u << 14) | (90u << 1) | 1u)
+#define SPRITE_HDR   44u
+#define AREA_HDR     16u
+#define REPEATS      10
+
+static const char paragraph[] =
+  "The Window Manager puts each window on the screen from a buffer of its own, "
+  "so a window that moves need not be redrawn by its task, only copied again. "
+  "What this paragraph measures is the Font Manager: each line is one call of "
+  "Font_Paint, at twelve points, into a sprite of a thousand by seven hundred "
+  "pixels at thirty-two bits a pixel, which is what a document window in an "
+  "editor asks of it every time a part of the page comes into view.  The first "
+  "time round includes making the glyphs, and is given apart from the others.";
+
+static _kernel_oserror bad_op = { 0xDC, "Syntax: *PerfTest Filer [<dir>] | Redraw | Drag <x> <y> <dx> <dy> [<steps>] | Begin | End | Command <command> | Font [<font>] [<n>] | Sprite [<n>] | Edit [<application>] | SWIs [<n>] | Clock | Firmware" };
+static _kernel_oserror no_counts = { 0x4BD, "PerfTest needs a Window Manager whose *TaskInfo -counts gives seven numbers" };
+static _kernel_oserror no_begin = { 0x4BD, "PerfTest: *PerfTest Begin first" };
+static _kernel_oserror no_settle = { 0x4BD, "PerfTest: a key was not on the screen in 30 s" };
+static _kernel_oserror no_result = { 0x4BD, "PerfTest: the Edit timing gave no result in two minutes" };
+
+/* --- time and the compositor --------------------------------------------- */
+
+static uint64_t now_ns(void)
+{
+  uint64_t f, c;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(c) : : "memory");
+  if (f == 0)
+    return 0;
+  return c / f * 1000000000u + c % f * 1000000000u / f;
+}
+
+static void sleep_ns(uint64_t ns)
+{
+  (void)_swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, (long)ns);
+}
+
+typedef struct {
+  unsigned long done;                     /* composites */
+  uint64_t      us;                       /* spent in them */
+  uint64_t      ended;                    /* when the last ended, ns */
+  bool          idle;                     /* nothing waiting to be drawn */
+  unsigned long open;                     /* windows open */
+} counts_t;
+
+static _kernel_oserror *counts(counts_t *c)
+{
+  char             text[160], *p;
+  long             used = 0;
+  _kernel_oserror *e;
+
+  if ((e = _swix(OS_CLI, _IN(0), "TaskInfo -counts")) != NULL)
+    return e;
+  if ((e = _swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Wimp$Composites", text,
+                 (long)sizeof text - 1, 0L, 0L, &used)) != NULL)
+    return e;
+  if (used <= 0)
+    return &no_counts;
+  text[used] = 0;
+  c->done = strtoul(text, &p, 10);
+  (void)strtoul(p, &p, 10);               /* asked */
+  (void)strtoul(p, &p, 10);               /* pages flipped */
+  c->us = strtoull(p, &p, 10);
+  while (*p == ' ')
+    p++;
+  if (*p < '0' || *p > '9')
+    return &no_counts;
+  c->ended = strtoull(p, &p, 10);
+  while (*p == ' ')
+    p++;
+  if (*p < '0' || *p > '9')
+    return &no_counts;
+  c->idle = strtoul(p, &p, 10) != 0;
+  c->open = strtoul(p, NULL, 10);
+  return NULL;
+}
+
+/* Until what was asked for is on the screen: the Window Manager has
+ * nothing waiting to be drawn (no damage, no open to flush, no window out
+ * of date or owed a redraw by its task) twice running, POLL_NS apart, at
+ * least one composite has ended since since, and the number of windows
+ * open has gone the way open_change says (up, down, or either for 0)
+ * from open_before.  The time is from since to the end of the last
+ * composite then, which a caret flashing elsewhere does not keep going as
+ * waiting for the screen to be still did (05/11/2026: every operation
+ * came out at about 500 ms, the flash's period); and whether it got there
+ * within LIMIT_NS. */
+static _kernel_oserror *settle(uint64_t since, unsigned long open_before, int open_change,
+                               uint64_t *took, bool *settled)
+{
+  counts_t         c;
+  unsigned         idle_polls = 0;
+  _kernel_oserror *e;
+
+  *settled = false;
+  for (;;) {
+    bool done;
+
+    sleep_ns(POLL_NS);
+    if ((e = counts(&c)) != NULL)
+      return e;
+    done = c.idle && c.ended > since &&
+           (open_change == 0 || (open_change > 0 ? c.open > open_before : c.open < open_before));
+    idle_polls = done ? idle_polls + 1 : 0;
+    if (idle_polls >= 2) {
+      *settled = true;
+      break;
+    }
+    if (now_ns() - since >= LIMIT_NS)
+      break;
+  }
+  *took = c.ended > since ? c.ended - since : 0;
+  return NULL;
+}
+
+/* --- saying it ------------------------------------------------------------ */
+
+static void say(const char *format, ...)
+{
+  char    line[256];
+  va_list ap;
+
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+/* ns as milliseconds to three places. */
+static void ms(char *out, size_t size, uint64_t ns)
+{
+  snprintf(out, size, "%lu.%03lu", (unsigned long)(ns / MS_NS),
+           (unsigned long)(ns % MS_NS / 1000u));
+}
+
+static const char *skip(const char *s)
+{
+  while (*s == ' ')
+    s++;
+  return s;
+}
+
+/* The first word of s into out; s past it. */
+static const char *word(const char *s, char *out, size_t size)
+{
+  size_t n = 0;
+
+  s = skip(s);
+  while (*s > ' ' && n + 1 < size)
+    out[n++] = *s++;
+  out[n] = 0;
+  while (*s > ' ')
+    s++;
+  return skip(s);
+}
+
+/* --- the operations ------------------------------------------------------- */
+
+static _kernel_oserror *op_filer(const char *args)
+{
+  char             dir[200], command[240], a[24], b[24];
+  counts_t         c0, c1, c2;
+  uint64_t         t0, t1, open_ns, close_ns;
+  bool             s1, s2;
+  _kernel_oserror *e;
+
+  (void)word(args, dir, sizeof dir);
+  if (dir[0] == 0)
+    snprintf(dir, sizeof dir, "%s", "Resources:$.Apps");
+  if ((e = counts(&c0)) != NULL)
+    return e;
+  snprintf(command, sizeof command, "Filer_OpenDir %s", dir);
+  t0 = now_ns();
+  if ((e = _swix(OS_CLI, _IN(0), command)) != NULL)
+    return e;
+  if ((e = settle(t0, c0.open, 1, &open_ns, &s1)) != NULL || (e = counts(&c1)) != NULL)
+    return e;
+  snprintf(command, sizeof command, "Filer_CloseDir %s", dir);
+  t1 = now_ns();
+  if ((e = _swix(OS_CLI, _IN(0), command)) != NULL)
+    return e;
+  if ((e = settle(t1, c1.open, -1, &close_ns, &s2)) != NULL || (e = counts(&c2)) != NULL)
+    return e;
+  ms(a, sizeof a, open_ns);
+  ms(b, sizeof b, close_ns);
+  say("PerfTest Filer %s: open %s ms (%lu composites, %lu us in them), close %s ms "
+      "(%lu composites, %lu us)%s", dir, a, c1.done - c0.done,
+      (unsigned long)(c1.us - c0.us), b, c2.done - c1.done, (unsigned long)(c2.us - c1.us),
+      s1 && s2 ? "" : "; it did not finish in 30 s");
+  return NULL;
+}
+
+static _kernel_oserror *op_redraw(void)
+{
+  long             xeig = 1, yeig = 1, xwl = 0, ywl = 0;
+  counts_t         c0, c1;
+  uint64_t         t0, took;
+  bool             settled;
+  char             a[24];
+  _kernel_oserror *e;
+
+  (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 4L, &xeig);
+  (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 5L, &yeig);
+  (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 11L, &xwl);
+  (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 12L, &ywl);
+  if ((e = counts(&c0)) != NULL)
+    return e;
+  t0 = now_ns();
+  if ((e = _swix(Wimp_ForceRedraw, _INR(0, 4), -1L, 0L, 0L, (xwl + 1) << xeig,
+                 (ywl + 1) << yeig)) != NULL)
+    return e;
+  if ((e = settle(t0, 0, 0, &took, &settled)) != NULL || (e = counts(&c1)) != NULL)
+    return e;
+  ms(a, sizeof a, took);
+  say("PerfTest Redraw: %s ms (%lu composites, %lu us in them)%s", a, c1.done - c0.done,
+      (unsigned long)(c1.us - c0.us), settled ? "" : "; it did not finish in 30 s");
+  return NULL;
+}
+
+static counts_t begin_counts;
+static uint64_t begin_ns;
+
+static _kernel_oserror *op_begin(void)
+{
+  _kernel_oserror *e = counts(&begin_counts);
+
+  if (e == NULL)
+    begin_ns = now_ns();
+  return e;
+}
+
+static _kernel_oserror *op_end(void)
+{
+  counts_t         c;
+  uint64_t         end;
+  char             a[24], b[24];
+  _kernel_oserror *e;
+
+  if (begin_ns == 0)
+    return &no_begin;
+  if ((e = counts(&c)) != NULL)
+    return e;
+  end = now_ns();
+  ms(a, sizeof a, end - begin_ns);
+  ms(b, sizeof b, c.ended > begin_ns ? c.ended - begin_ns : 0);
+  say("PerfTest End: %s ms since Begin, the last composite ended at %s ms; %lu "
+      "composites, %lu us in them", a, b, c.done - begin_counts.done,
+      (unsigned long)(c.us - begin_counts.us));
+  begin_ns = 0;
+  return NULL;
+}
+
+/* A drag of whatever is under (x, y) by (dx, dy), in steps 10 ms apart,
+ * as a mouse reporting 100 times a second moves it, with RemoteDebug's
+ * *MouseTo and *Click (Programmer.RemoteDebug), timed from the press to
+ * the end of the last composite after the release. */
+static _kernel_oserror *op_drag(const char *args)
+{
+  long             v[5] = { 0, 0, 0, 0, 50 };
+  char            *p = (char *)skip(args), command[64], a[24], b[24];
+  counts_t         c0, c1;
+  uint64_t         t0, moved, took;
+  bool             settled;
+  _kernel_oserror *e;
+
+  for (unsigned i = 0; i < 5 && *p != 0; i++) {
+    v[i] = strtol(p, &p, 10);
+    p = (char *)skip(p);
+  }
+  if (v[4] <= 0 || v[4] > 1000)
+    v[4] = 50;
+  snprintf(command, sizeof command, "MouseTo %ld %ld", v[0], v[1]);
+  if ((e = _swix(OS_CLI, _IN(0), command)) != NULL)
+    return e;
+  sleep_ns(100u * MS_NS);
+  if ((e = counts(&c0)) != NULL)
+    return e;
+  t0 = now_ns();
+  if ((e = _swix(OS_CLI, _IN(0), "Click Select Hold")) != NULL)
+    return e;
+  for (long i = 1; i <= v[4] && e == NULL; i++) {
+    sleep_ns(10u * MS_NS);
+    snprintf(command, sizeof command, "MouseTo %ld %ld", v[0] + v[2] * i / v[4],
+             v[1] + v[3] * i / v[4]);
+    e = _swix(OS_CLI, _IN(0), command);
+  }
+  (void)_swix(OS_CLI, _IN(0), "Click Select Release");
+  if (e != NULL)
+    return e;
+  moved = now_ns() - t0;
+  if ((e = settle(t0, 0, 0, &took, &settled)) != NULL || (e = counts(&c1)) != NULL)
+    return e;
+  ms(a, sizeof a, moved);
+  ms(b, sizeof b, took);
+  say("PerfTest Drag: %ld steps in %s ms, the screen done at %s ms; %lu composites, %lu us "
+      "in them, %lu us each%s", v[4], a, b, c1.done - c0.done, (unsigned long)(c1.us - c0.us),
+      c1.done != c0.done ? (unsigned long)((c1.us - c0.us) / (c1.done - c0.done)) : 0UL,
+      settled ? "" : "; it did not finish in 30 s");
+  return NULL;
+}
+
+/* A click of button (Select, Menu or Adjust; twice if "Double" follows) at
+ * (x, y), timed from the press to the end of the last composite once the
+ * Window Manager is idle and the number of windows open has gone the way
+ * open_change says (1 up, -1 down, 0 either): a menu opening, a scroll
+ * arrow, an application started from its Filer icon. */
+static _kernel_oserror *op_click(const char *args)
+{
+  long             x, y, open_change = 0;
+  char            *p = (char *)skip(args), button[16] = "Select", command[64], a[24];
+  bool             twice = false, settled;
+  counts_t         c0, c1;
+  uint64_t         t0, took;
+  _kernel_oserror *e;
+
+  x = strtol(p, &p, 10);
+  y = strtol(skip(p), &p, 10);
+  p = (char *)skip(p);
+  if (*p != 0)
+    p = (char *)word(p, button, sizeof button);
+  if (*p != 0)
+    open_change = strtol(p, &p, 10);
+  twice = strcasecmp(skip(p), "Double") == 0;
+  snprintf(command, sizeof command, "MouseTo %ld %ld", x, y);
+  if ((e = _swix(OS_CLI, _IN(0), command)) != NULL)
+    return e;
+  sleep_ns(100u * MS_NS);
+  if ((e = counts(&c0)) != NULL)
+    return e;
+  snprintf(command, sizeof command, "Click %s", button);
+  t0 = now_ns();
+  if ((e = _swix(OS_CLI, _IN(0), command)) != NULL)
+    return e;
+  if (twice && (e = _swix(OS_CLI, _IN(0), command)) != NULL)
+    return e;
+  if ((e = settle(t0, c0.open, (int)open_change, &took, &settled)) != NULL ||
+      (e = counts(&c1)) != NULL)
+    return e;
+  ms(a, sizeof a, took);
+  say("PerfTest Click %s at %ld,%ld: %s ms (%lu composites, %lu us in them)%s", button, x, y,
+      a, c1.done - c0.done, (unsigned long)(c1.us - c0.us),
+      settled ? "" : "; it did not finish in 30 s");
+  return NULL;
+}
+
+/* Each character of the text typed on its own (RemoteDebug's *Key), into
+ * whatever has the caret, timed from the key to the end of the last
+ * composite once the Window Manager is idle again: the most and the mean. */
+static _kernel_oserror *op_keys(const char *args)
+{
+  const char      *p = skip(args);
+  char             command[32], a[24], b[24];
+  uint64_t         total = 0, most = 0;
+  unsigned long    n = 0, done = 0, us = 0;
+  _kernel_oserror *e;
+
+  for (; *p != 0; p++) {
+    counts_t c0, c1;
+    uint64_t t0, took;
+    bool     settled;
+
+    if ((e = counts(&c0)) != NULL)
+      return e;
+    snprintf(command, sizeof command, "Key \\x%02X", (unsigned)(unsigned char)*p);
+    t0 = now_ns();
+    if ((e = _swix(OS_CLI, _IN(0), command)) != NULL)
+      return e;
+    if ((e = settle(t0, 0, 0, &took, &settled)) != NULL || (e = counts(&c1)) != NULL)
+      return e;
+    if (!settled)
+      return &no_settle;
+    total += took;
+    most = took > most ? took : most;
+    done += c1.done - c0.done;
+    us += (unsigned long)(c1.us - c0.us);
+    n++;
+  }
+  if (n == 0)
+    return NULL;
+  ms(a, sizeof a, total / n);
+  ms(b, sizeof b, most);
+  say("PerfTest Keys: %lu keys, %s ms each on average, %s ms the most (%lu composites, %lu us "
+      "in them)", n, a, b, done, us);
+  return NULL;
+}
+
+static _kernel_oserror *op_command(const char *args)
+{
+  uint64_t         t0, t1;
+  char             a[24];
+  _kernel_oserror *e;
+
+  t0 = now_ns();
+  e = _swix(OS_CLI, _IN(0), args);
+  t1 = now_ns();
+  ms(a, sizeof a, t1 - t0);
+  say("PerfTest Command %s: %s ms%s%s", args, a, e != NULL ? ", error: " : "",
+      e != NULL ? e->errmess : "");
+  return NULL;
+}
+
+/* An error with the step it came from in front of it. */
+static _kernel_oserror *at_step(_kernel_oserror *e, const char *step)
+{
+  static _kernel_oserror said;
+
+  if (e == NULL || e == &said)
+    return e;
+  said.errnum = e->errnum;
+  snprintf(said.errmess, sizeof said.errmess, "%s: %s", step, e->errmess);
+  return &said;
+}
+
+/* An area of n sprites of SPRITE_W by SPRITE_H at 32 bpp, from the RMA. */
+static _kernel_oserror *make_area(unsigned n, int32_t **area)
+{
+  uint32_t         one = SPRITE_HDR + SPRITE_W * SPRITE_H * 4u;
+  uint32_t         size = AREA_HDR + n * one + 256u;
+  long             block = 0;
+  _kernel_oserror *e;
+
+  if ((e = _swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6L, (long)size, &block)) != NULL)
+    return e;
+  *area = (int32_t *)(uintptr_t)block;
+  (*area)[0] = (int32_t)size;
+  (*area)[2] = (int32_t)AREA_HDR;
+  return at_step(_swix(OS_SpriteOp, _INR(0, 1), 256L + 9, *area), "OS_SpriteOp 9");
+}
+
+static void free_area(int32_t *area)
+{
+  if (area != NULL)
+    (void)_swix(OS_Module, _IN(0) | _IN(2), 7L, area);
+}
+
+static _kernel_oserror *make_sprite(int32_t *area, const char *name)
+{
+  /* The PRM's registers: R3 the palette flag, R4 and R5 the size and R6
+   * the mode, here a 32 bits a pixel sprite mode word. */
+  return at_step(_swix(OS_SpriteOp, _INR(0, 6), 256L + 15, area, name, 0L, (long)SPRITE_W,
+                       (long)SPRITE_H, (long)MODE_32BPP), "OS_SpriteOp 15");
+}
+
+/* Output to the sprite; saved gets what to give back to OS_SpriteOp. */
+static _kernel_oserror *output_to(int32_t *area, const char *name, long saved[4])
+{
+  return at_step(_swix(OS_SpriteOp, _INR(0, 3) | _OUTR(0, 3), 256L + 60, area, name, 0L,
+                       &saved[0], &saved[1], &saved[2], &saved[3]), "OS_SpriteOp 60");
+}
+
+static void output_back(const long saved[4])
+{
+  (void)_swix(OS_SpriteOp, _INR(0, 3), saved[0], saved[1], saved[2], saved[3]);
+}
+
+static unsigned repeats(const char *s)
+{
+  long n = strtol(skip(s), NULL, 10);
+
+  return n > 0 && n <= 1000 ? (unsigned)n : REPEATS;
+}
+
+static _kernel_oserror *op_font(const char *args)
+{
+  char             font[64], first[24], each[24];
+  int32_t         *area = NULL;
+  long             handle = 0, saved[4];
+  uint64_t         t, first_ns = 0, rest_ns = 0;
+  unsigned         n;
+  _kernel_oserror *e;
+
+  args = word(args, font, sizeof font);
+  if (font[0] == 0 || (font[0] >= '0' && font[0] <= '9')) {
+    args = font[0] != 0 ? font : args;
+    snprintf(font, sizeof font, "%s", "Trinity.Medium");
+  }
+  n = repeats(args);
+  if ((e = make_area(1, &area)) != NULL)
+    return e;
+  if ((e = make_sprite(area, "page")) != NULL ||
+      (e = _swix(Font_FindFont, _INR(1, 5) | _OUT(0), font, 12L * 16, 12L * 16, 0L, 0L,
+                 &handle)) != NULL) {
+    free_area(area);
+    return e;
+  }
+  if ((e = output_to(area, "page", saved)) != NULL) {
+    (void)_swix(Font_LoseFont, _IN(0), handle);
+    free_area(area);
+    return e;
+  }
+  for (unsigned i = 0; i < n && e == NULL; i++) {
+    const char *p = paragraph;
+    int         y = 2 * SPRITE_H - 60;
+
+    t = now_ns();
+    /* About 76 characters a line, broken at a space. */
+    while (*p != 0 && e == NULL) {
+      char   line[96];
+      size_t len = strlen(p) < 76 ? strlen(p) : 76;
+
+      while (len < strlen(p) && len > 0 && p[len] != ' ')
+        len--;
+      memcpy(line, p, len);
+      line[len] = 0;
+      e = _swix(Font_Paint, _INR(0, 4), handle, line, (long)(1u << 4), 40L, (long)y);
+      p += len;
+      while (*p == ' ')
+        p++;
+      y -= 40;
+    }
+    t = now_ns() - t;
+    if (i == 0)
+      first_ns = t;
+    else
+      rest_ns += t;
+  }
+  output_back(saved);
+  (void)_swix(Font_LoseFont, _IN(0), handle);
+  free_area(area);
+  if (e != NULL)
+    return e;
+  ms(first, sizeof first, first_ns);
+  ms(each, sizeof each, n > 1 ? rest_ns / (n - 1) : first_ns);
+  say("PerfTest Font %s: a paragraph in %s ms the first time, %s ms each after (%u times)",
+      font, first, each, n);
+  return NULL;
+}
+
+static unsigned bpp_used = 32;
+
+static _kernel_oserror *op_sprite(const char *args)
+{
+  int32_t         *area = NULL;
+  long             saved[4], src = 0;
+  unsigned         n = repeats(args);
+  uint64_t         t, total = 0, best = UINT64_MAX;
+  char             each[24], fastest[24];
+  _kernel_oserror *e;
+
+  if ((e = make_area(2, &area)) != NULL)
+    return e;
+  if ((e = make_sprite(area, "src")) != NULL || (e = make_sprite(area, "dst")) != NULL ||
+      (e = _swix(OS_SpriteOp, _INR(0, 2) | _OUT(2), 256L + 24, area, "src", &src)) != NULL) {
+    free_area(area);
+    return e;
+  }
+  /* Something in every pixel of the one plotted: a gradient. */
+  {
+    const int32_t *h = (const int32_t *)(uintptr_t)src;
+    uint32_t      *px = (uint32_t *)(uintptr_t)(src + h[8]);
+    unsigned       words = (unsigned)h[4] + 1u, rows = (unsigned)h[5] + 1u;
+
+    bpp_used = words * 32u / SPRITE_W;
+    for (unsigned y = 0; y < rows; y++)
+      for (unsigned x = 0; x < words; x++)
+        px[y * words + x] = (x & 0xFFu) | ((y & 0xFFu) << 8) | (((x ^ y) & 0xFFu) << 16);
+  }
+  if ((e = output_to(area, "dst", saved)) != NULL) {
+    free_area(area);
+    return e;
+  }
+  for (unsigned i = 0; i < n && e == NULL; i++) {
+    t = now_ns();
+    e = _swix(OS_SpriteOp, _INR(0, 5), 256L + 34, area, "src", 0L, 0L, 0L);
+    t = now_ns() - t;
+    total += t;
+    if (t < best)
+      best = t;
+  }
+  output_back(saved);
+  free_area(area);
+  if (e != NULL)
+    return e;
+  ms(each, sizeof each, total / n);
+  ms(fastest, sizeof fastest, best);
+  say("PerfTest Sprite: %u by %u at %u bpp (the screen's) plotted in %s ms on average, %s ms "
+      "the fastest, %lu MB/s (%u times)", SPRITE_W, SPRITE_H, bpp_used, each, fastest,
+      (unsigned long)(best != 0 ? (uint64_t)SPRITE_W * SPRITE_H * bpp_used / 8u * 1000u / best
+                                : 0), n);
+  return NULL;
+}
+
+/* Moves of a 1024 by 768 32 bpp picture by one pixel and by two: with the
+ * C library's memmove, a row at a time (what the block copy and the
+ * Window Manager's buffer copies used before 05/11/2026), and with
+ * OS_Plot 190, the VDU's block copy, into a sprite. */
+static _kernel_oserror *op_move(void)
+{
+  int32_t         *area = NULL;
+  long             saved[4], dst = 0;
+  uint64_t         t[4];
+  char             a[4][24];
+  _kernel_oserror *e;
+
+  if ((e = make_area(1, &area)) != NULL)
+    return e;
+  if ((e = make_sprite(area, "dst")) != NULL ||
+      (e = _swix(OS_SpriteOp, _INR(0, 2) | _OUT(2), 256L + 24, area, "dst", &dst)) != NULL) {
+    free_area(area);
+    return e;
+  }
+  {
+    const int32_t *h = (const int32_t *)(uintptr_t)dst;
+    uint8_t       *px = (uint8_t *)(uintptr_t)(dst + h[8]);
+    size_t         row = ((size_t)h[4] + 1u) * 4u, rows = (size_t)h[5] + 1u;
+
+    for (unsigned k = 0; k < 2; k++) {
+      size_t   by = (k + 1u) * 4u;            /* one pixel, then two */
+      uint64_t t0 = now_ns();
+
+      for (size_t y = 0; y < rows; y++)
+        memmove(px + y * row + by, px + y * row, row - by);
+      t[k] = now_ns() - t0;
+    }
+  }
+  if ((e = output_to(area, "dst", saved)) != NULL) {
+    free_area(area);
+    return e;
+  }
+  for (unsigned k = 0; k < 2 && e == NULL; k++) {
+    uint64_t t0 = now_ns();
+    long     by = (long)(k + 1u) * 2;         /* OS units, at 2 a pixel */
+
+    (void)_swix(OS_Plot, _INR(0, 2), 4L, 0L, 0L);
+    (void)_swix(OS_Plot, _INR(0, 2), 4L, (long)SPRITE_W * 2 - 2 - by, (long)SPRITE_H * 2 - 2);
+    e = _swix(OS_Plot, _INR(0, 2), 190L, by, 0L);
+    t[2 + k] = now_ns() - t0;
+  }
+  output_back(saved);
+  free_area(area);
+  if (e != NULL)
+    return e;
+  for (unsigned k = 0; k < 4; k++)
+    ms(a[k], sizeof a[k], t[k]);
+  say("PerfTest Move: 1024 by 768 at 32 bpp, memmove by 1 pixel %s ms, by 2 %s ms; "
+      "OS_Plot 190 by 1 pixel %s ms, by 2 %s ms", a[0], a[1], a[2], a[3]);
+  return NULL;
+}
+
+/* The Edit timing is a desktop task's, since only a task can send another
+ * Message_Quit: the program in ResourceFS does it and leaves the result
+ * in PerfTest$Result, which this waits for. */
+static _kernel_oserror *op_edit(const char *args)
+{
+  char             command[256], text[200];
+  uint64_t         t0;
+  long             used = 0;
+  _kernel_oserror *e;
+
+  args = skip(args);
+  (void)_swix(OS_SetVarVal, _INR(0, 4), "PerfTest$Result", 0L, -1L, 0L, 0L);
+  snprintf(command, sizeof command, "Spawn Resources:$.Resources.PerfTest.EditTask %s",
+           *args != 0 ? args : "Resources:$.Resources.Translator.Test.!Edit");
+  if ((e = _swix(OS_CLI, _IN(0), command)) != NULL)
+    return e;
+  t0 = now_ns();
+  while (now_ns() - t0 < RESULT_NS) {
+    sleep_ns(50u * MS_NS);
+    used = 0;
+    if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "PerfTest$Result", text,
+              (long)sizeof text - 1, 0L, 0L, &used) == NULL && used > 0) {
+      text[used] = 0;
+      (void)_swix(OS_SetVarVal, _INR(0, 4), "PerfTest$Result", 0L, -1L, 0L, 0L);
+      say("PerfTest %s", text);
+      return NULL;
+    }
+  }
+  return &no_result;
+}
+
+/* SWIs [<n>]: n calls (1000000 if not given) of OS_ReadMonotonicTime and
+ * OS_Byte 161 from here, a module's code at EL1 (an SVC from EL1, which
+ * does not go through the way back to a program), timed on the generic
+ * timer: the kernel's SWI dispatch without a program's entry and exit
+ * (tperf, 12/11/2026; TestProg swis is the same from a program). */
+/* One SVC of SWI number (with the X bit) and nothing round it: the SWI's
+ * own cost, without the C library's _swix. */
+static inline long raw_swi(unsigned long number)
+{
+  register long          x0 __asm__("x0") = 0;
+  register unsigned long x10 __asm__("x10") = number;
+
+  __asm__ volatile("svc #0" : "+r"(x0) : "r"(x10)
+                   : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "memory", "cc");
+  return x0;
+}
+
+static _kernel_oserror *op_swis(const char *args)
+{
+  long     n = strtol(skip(args), NULL, 10), x = 0;
+  uint64_t t0, t1, t2, t3, r0, r1;
+  _kernel_oserror *e = NULL;
+
+  if (n <= 0)
+    n = 1000000;
+  r0 = now_ns();
+  for (long i = 0; i < n; i++)
+    (void)raw_swi(0x20042u);              /* XOS_ReadMonotonicTime */
+  r1 = now_ns();
+  t0 = now_ns();
+  for (long i = 0; i < n; i++)
+    (void)_swix(OS_ReadMonotonicTime, _OUT(0), &x);
+  t1 = now_ns();
+  for (long i = 0; i < n; i++)
+    (void)_swix(OS_Byte, _INR(0, 1) | _OUT(2), 161L, 0x10L, &x);
+  t2 = now_ns();
+  for (long i = 0; i < n; i++)
+    (void)_swix(Wimp_ReadSysInfo, _IN(0) | _OUT(0), 0L, &x);
+  t3 = now_ns();
+  say("PerfTest SWIs from EL1, %ld calls: OS_ReadMonotonicTime %lu ns (a bare SVC %lu ns), "
+      "OS_Byte 161 %lu ns, Wimp_ReadSysInfo 0 %lu ns", n, (unsigned long)((t1 - t0) / (uint64_t)n),
+      (unsigned long)((r1 - r0) / (uint64_t)n),
+      (unsigned long)((t2 - t1) / (uint64_t)n), (unsigned long)((t3 - t2) / (uint64_t)n));
+  return e;
+}
+
+/* Clock: the CPU's own clock, from its cycle counter (PMCCNTR_EL0, the
+ * performance monitors turned on for it: PMCR_EL0.E and PMCNTENSET_EL0
+ * bit 31) against the generic timer over 100 ms, with interrupts masked
+ * so that the thread stays on one CPU.  What the firmware set the ARM's
+ * clock to, measured rather than read from a log line the UART's own
+ * clock change garbles (tperf, 12/11/2026). */
+static _kernel_oserror *op_clock(void)
+{
+  uint64_t daif, c0, c1, t0, t1, pmcr;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #3" : "=r"(daif) : : "memory");
+  __asm__ volatile("mrs %0, pmcr_el0" : "=r"(pmcr));
+  __asm__ volatile("msr pmcr_el0, %0\n\tisb" : : "r"(pmcr | 1u) : "memory");
+  __asm__ volatile("msr pmcntenset_el0, %0\n\tisb" : : "r"(1ull << 31) : "memory");
+  t0 = now_ns();
+  __asm__ volatile("isb\n\tmrs %0, pmccntr_el0" : "=r"(c0));
+  do
+    t1 = now_ns();
+  while (t1 - t0 < 100u * MS_NS);
+  __asm__ volatile("isb\n\tmrs %0, pmccntr_el0" : "=r"(c1));
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  say("PerfTest Clock: %lu cycles in %lu us: %lu MHz", (unsigned long)(c1 - c0),
+      (unsigned long)((t1 - t0) / 1000u), (unsigned long)((c1 - c0) * 1000u / (t1 - t0)));
+  return NULL;
+}
+
+/* Firmware: what the VideoCore says about the ARM's clock and why it may
+ * be slower than asked (HAL_VideoCoreProperty, entry 132): the rate set,
+ * the rate measured, the most allowed, the temperature and the throttled
+ * bits (0 under-voltage, 1 frequency capped, 2 throttled, 3 soft
+ * temperature limit; 16 to 19 the same "has happened since boot"). */
+static long vc_tag(uint32_t tag, uint32_t a, uint32_t out[2])
+{
+  uint32_t w[2] = { a, 0 };
+  long     ok = 0;
+
+  if (_swix(OS_Hardware, _INR(0, 3) | _INR(8, 9) | _OUT(0), (long)tag, w, 1L, 2L, 0L,
+            132L, &ok) != NULL || ok == 0)
+    return 0;
+  out[0] = w[0];
+  out[1] = w[1];
+  return 1;
+}
+
+static _kernel_oserror *op_firmware(void)
+{
+  uint32_t set[2] = { 0 }, measured[2] = { 0 }, most[2] = { 0 }, temp[2] = { 0 },
+           throttled[2] = { 0 }, volts[2] = { 0 };
+
+  (void)vc_tag(0x00030002u, 3u, set);
+  (void)vc_tag(0x00030047u, 3u, measured);
+  (void)vc_tag(0x00030004u, 3u, most);
+  (void)vc_tag(0x00030006u, 0u, temp);
+  (void)vc_tag(0x00030046u, 0u, throttled);
+  (void)vc_tag(0x00030003u, 1u, volts);
+  say("PerfTest Firmware: ARM clock set %lu Hz, measured %lu Hz, most %lu Hz; temperature %lu "
+      "millidegrees; core voltage %lu uV; throttled &%lX",
+      (unsigned long)set[1], (unsigned long)measured[1], (unsigned long)most[1],
+      (unsigned long)temp[1], (unsigned long)volts[1], (unsigned long)throttled[0]);
+  return NULL;
+}
+
+/* --- the module ----------------------------------------------------------- */
+
+_kernel_oserror *perftest_init(const char *tail, int podule_base, void *pw)
+{
+  (void)tail;
+  (void)podule_base;
+  (void)pw;
+  resourcefiles_register(Resources());
+  return NULL;
+}
+
+_kernel_oserror *perftest_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void perftest_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service_number, r, Resources());
+}
+
+_kernel_oserror *perftest_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  char        op[16];
+  const char *rest;
+
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  rest = word(args, op, sizeof op);
+  if (strcasecmp(op, "Filer") == 0)
+    return op_filer(rest);
+  if (strcasecmp(op, "Redraw") == 0)
+    return op_redraw();
+  if (strcasecmp(op, "Begin") == 0)
+    return op_begin();
+  if (strcasecmp(op, "End") == 0)
+    return op_end();
+  if (strcasecmp(op, "Drag") == 0)
+    return op_drag(rest);
+  if (strcasecmp(op, "Command") == 0)
+    return op_command(rest);
+  if (strcasecmp(op, "Font") == 0)
+    return op_font(rest);
+  if (strcasecmp(op, "Sprite") == 0)
+    return op_sprite(rest);
+  if (strcasecmp(op, "Move") == 0)
+    return op_move();
+  if (strcasecmp(op, "Click") == 0)
+    return op_click(rest);
+  if (strcasecmp(op, "Keys") == 0)
+    return op_keys(rest);
+  if (strcasecmp(op, "Edit") == 0)
+    return op_edit(rest);
+  if (strcasecmp(op, "Firmware") == 0)
+    return op_firmware();
+  if (strcasecmp(op, "Clock") == 0)
+    return op_clock();
+  if (strcasecmp(op, "SWIs") == 0)
+    return op_swis(rest);
+  return &bad_op;
+}

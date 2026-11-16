@@ -1,0 +1,879 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* HDMIAudio: sound on the HDMI monitor, as Linux's vc4 KMS driver plays
+ * it, under the HAL's own HDMI encoder.
+ *
+ * On 5.30 the Pi's HDMI sound is the firmware's: BCMSound asks the
+ * VideoCore's audio service for AUDIO_DEST_AUTO and the firmware drives
+ * the HDMI block.  Here the HAL drives the HDMI block (the firmware is
+ * told NOTIFY_DISPLAY_DONE), and the firmware's audio reaching into it
+ * blacked the monitor (au1, 08/11/2026).  So this is Linux's
+ * arrangement: the encoder's audio input, the MAI, is set up by the HDMI
+ * driver (vc4_hdmi.c's codec callbacks, which are the HAL's here:
+ * HAL_HDMIAudio, HAL c.hdmi), and the samples are IEC958 subframes moved
+ * into its FIFO, HD_MAI_DATA, by the DMA engine on the encoder's DREQ, as
+ * ALSA's dmaengine PCM does (vc4_hdmi_audio_init, vc4_hdmi.c:2268-2307;
+ * bcm2835-dma.c's cyclic transfer).  BCMSound and the VideoCore's audio
+ * service keep the 3.5 mm jack.
+ *
+ * It is a HAL audio controller device for SoundDMA, API 3 and
+ * synchronous, as 5.30's HDMI audio controller is on the i.MX6
+ * (Video.HWSupport.IMXVideo s.Audio, "s.Audio" below): SoundDMA's
+ * buffers are 16-bit stereo, and each, once SoundDMA has filled it, is
+ * converted to IEC958 subframes for the encoder.  From s.Audio: the
+ * device's shape (stereo reversed, synchronous, no mixer, one channel
+ * out), its rates (AudioDevice_FullRateTable, as many as the monitor
+ * takes) and their periods, and that the first buffers are converted and
+ * queued before any is asked for (Audio_Enable).
+ *
+ * The rates are the three of CTA-861's "basic audio", which every sink
+ * whose EDID says it takes audio must play (the EDID_BASIC_AUDIO bit,
+ * drm_edid.c:6431, which the HAL reads): 32, 44.1 and 48 kHz.  s.Audio
+ * offers all of its seven that the monitor's short audio descriptors
+ * list (Audio_GenRateTable); the HAL does not read those yet.
+ *
+ * The subframes are alsa-lib's, as Linux's userspace sends them to this
+ * encoder (pcm_iec958.c iec958_subframe:105-130, with vc4-hdmi.conf's
+ * channel status, completed by snd_pcm_iec958_hw_params:369-437):
+ * the 16-bit sample in bits 12 to 27, the channel status bit in 30
+ * (the 24 bytes over 192 frames, least significant bit first), even
+ * parity over bits 4 to 30 in 31, and the preamble in 0 to 3: Z at the
+ * start of each block of 192 frames, X for the first channel otherwise,
+ * Y for the second (0x08, 0x02, 0x04, pcm_iec958.c:697).
+ *
+ * What is ours: one worker of this module's (OS_Worker) does the work:
+ * it asks the HAL to start and prepare the encoder, converts, and keeps
+ * the DMA engine's ring full; the DMA interrupt only counts the period
+ * played and wakes it.  The ring is KMAX periods of uncached memory
+ * (PCI_RAMAlloc), each with its control block, the last linked to the
+ * first, as bcm2835_dma_prep_dma_cyclic makes it (bcm2835-dma.c:
+ * 1055-1147); the worker keeps the periods the engine has not reached
+ * filled, about 40 ms ahead.  A period the engine reaches before the
+ * worker has filled it is an underrun: it plays what it held before, and
+ * is counted.  *HDMIAudioStats and *HDMIAudioCapture are ours. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "HDMIAudioHdr.h"
+#include "soundsys.h"
+
+/* --- the HAL (Kernel h.halapi) ---------------------------------------------- */
+
+#define EntryNo_HAL_IRQEnable  1
+#define EntryNo_HAL_IRQDisable 2
+#define EntryNo_HAL_IRQClear   3
+#define EntryNo_HAL_HDMIAudio  134
+
+#define HAL_HDMI_AUDIO_INFO     0
+#define HAL_HDMI_AUDIO_STARTUP  1
+#define HAL_HDMI_AUDIO_PREPARE  2
+#define HAL_HDMI_AUDIO_SHUTDOWN 3
+
+typedef struct {
+  uint32_t can_stream;
+  uint32_t has_audio;
+  uint32_t mai_data_bus;
+  uint32_t dreq;
+  uint32_t dma_channel;
+  uint32_t dma_device;
+  uint64_t dma_base;
+  uint64_t dma_offset;
+} hal_hdmi_audio_t;
+
+#define NO_CHANNEL 0xFFFFFFFFu
+
+/* Ours: the next audio controller ID after 5.30's (Kernel hdr.HALDevice:
+ * HALDeviceID_AudC_ES8316 is 8). */
+#define HALDeviceID_AudC_VC4HDMI 9u
+#define HALDeviceSysBus_AXI      (1u << 24)
+
+/* --- the DMA engine (bcm2835-dma.c:120-160) ------------------------------------ */
+
+#define DMA_CS        0x00u
+#define DMA_ADDR      0x04u               /* CONBLK_AD */
+#define DMA_TI        0x08u
+#define DMA_NEXTCB    0x1Cu
+#define DMA_DEBUG     0x20u
+
+#define DMA_ACTIVE    (1u << 0)
+#define DMA_END       (1u << 1)
+#define DMA_INT       (1u << 2)
+#define DMA_DREQ      (1u << 3)
+#define DMA_ERR       (1u << 8)
+#define DMA_ABORT     (1u << 30)
+#define DMA_RESET     (1u << 31)
+
+#define DMA_INT_EN    (1u << 0)
+#define DMA_WAIT_RESP (1u << 3)
+#define DMA_D_DREQ    (1u << 6)
+#define DMA_S_INC     (1u << 8)
+#define DMA_PER_MAP(x) (((x) & 31u) << 16)
+
+/* struct bcm2835_dma_cb (bcm2835-dma.c:62-71): 32 bytes, 32-aligned. */
+typedef struct {
+  uint32_t info, src, dst, length, stride, next, pad[2];
+} dma_cb_t;
+
+/* --- the ring ------------------------------------------------------------------ */
+
+/* SoundDMA's buffers are at most SoundDMABufferSize * 2 bytes, oversampled
+ * (SoundDMA h.sounddma; BCMSound's RING_SLOT_SIZE); a subframe is twice
+ * a 16-bit sample. */
+#define SRC_MAX    8192u
+#define SLOT_SIZE  (SRC_MAX * 2u)
+#define KMAX       16u
+#define AHEAD_NS   40000000u              /* how far ahead the ring is kept */
+
+static uint8_t   *ring;                   /* KMAX slots, then KMAX control blocks */
+static uint64_t   ring_phys;
+static dma_cb_t  *cbs;
+
+/* --- the device (s.Audio) -------------------------------------------------------- */
+
+#define AUDRATE(r) { (r) * 1024u, (uint8_t)((1000000u + (r) / 2u) / (r)), { 0 } }
+
+static const audio_rate_t rates[] = {
+  AUDRATE(32000), AUDRATE(44100), AUDRATE(48000),
+};
+#define NUM_RATES (sizeof rates / sizeof rates[0])
+
+static audio_device_t audio;
+static bool           audio_added, vector_claimed;
+static hal_hdmi_audio_t hal_info;       /* as at initialisation: the channel, DREQ, MAI */
+static volatile uint32_t *dma;            /* the channel's registers */
+
+static long  worker;
+static void *pw_saved;
+
+/* SoundDMA's buffers and callback, from CustomDMAEnable. */
+static uint8_t               *buffers[2];
+static uint32_t               buff_size;
+static void                  *dma_param;
+static audio_dma_callback_fn *dma_callback;
+static uint32_t               buff_index;
+
+/* running and in_callback, as BCMSound has them: PreDisable clears
+ * running, then waits until the worker is out of SoundDMA's callback. */
+static volatile uint32_t running, in_callback;
+
+static uint32_t sample_rate = 48000;      /* Hz */
+static bool     streaming;                /* the worker's: the HAL started and the engine running */
+static uint32_t periods;                  /* K: of the ring's slots, how many are used */
+
+/* Periods: produced is the worker's (filled, from the start), done the
+ * interrupt's (played to the end).  The engine is playing period done. */
+static volatile uint32_t produced, done;
+
+/* The channel status (24 bytes) and where in the block of 192 frames
+ * the next frame is (snd_pcm_iec958_t's status and counter). */
+static uint8_t  status[24];
+static uint32_t counter;
+
+/* --- what is asked of the worker -------------------------------------------------- */
+
+enum { CMD_START, CMD_STOP, CMD_SET_RATE };
+
+typedef struct {
+  volatile uint32_t ready;
+  uint32_t          kind;
+  uint32_t          arg;
+} command_t;
+
+#define COMMANDS 32u
+static command_t         commands[COMMANDS];
+static volatile uint32_t commands_in, commands_out;
+
+/* --- counts (*HDMIAudioStats) ----------------------------------------------------- */
+
+typedef struct {
+  uint64_t irqs, underruns, skipped, fills, wakes, starts, refused, commands_lost;
+  uint64_t fill_ns_total, fill_ns_max, start_ns;
+  uint32_t ahead_min, ahead_max, last_cs, last_debug;
+} stats_t;
+
+static stats_t stats;
+
+static uint8_t          *capture;
+static volatile uint32_t capture_size, capture_used;
+static uint32_t          capture_allocated;
+
+/* --- helpers ---------------------------------------------------------------------- */
+
+static uint64_t now_ns(void)
+{
+  return sound_now_ns();
+}
+
+static void dsb(void)
+{
+#ifdef __aarch64__
+  __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
+static long hal(long entry, long a0, long a1, long a2, long a3)
+{
+  long result = 0;
+
+  if (_swix(OS_Hardware, _INR(0, 3) | _INR(8, 9) | _OUT(0), a0, a1, a2, a3, 0L, entry,
+            &result) != NULL)
+    return 0;
+  return result;
+}
+
+static bool hal_info_read(hal_hdmi_audio_t *i)
+{
+  memset(i, 0, sizeof *i);
+  return hal(EntryNo_HAL_HDMIAudio, HAL_HDMI_AUDIO_INFO, (long)(uintptr_t)i, 0, 0) == 1;
+}
+
+static void futex_wake(volatile uint32_t *word)
+{
+  (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)word, 0x7FFFFFFFL);
+}
+
+static bool futex_wait_while(volatile uint32_t *word, uint32_t value, unsigned ms)
+{
+  uint64_t end = now_ns() + (uint64_t)ms * 1000000u;
+
+  while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == value) {
+    uint64_t t = now_ns();
+    if (t >= end)
+      return false;
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)word, (long)value,
+                (long)(end - t < 100000000u ? end - t : 100000000u));
+  }
+  return true;
+}
+
+static void wake_worker(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+static void post(uint32_t kind, uint32_t arg)
+{
+  uint32_t   slot = __atomic_fetch_add(&commands_in, 1u, __ATOMIC_ACQ_REL);
+  command_t *c;
+
+  if (slot - __atomic_load_n(&commands_out, __ATOMIC_ACQUIRE) >= COMMANDS) {
+    stats.commands_lost++;
+    return;
+  }
+  c = &commands[slot % COMMANDS];
+  c->kind = kind;
+  c->arg = arg;
+  __atomic_store_n(&c->ready, 1u, __ATOMIC_RELEASE);
+  wake_worker();
+}
+
+static uint32_t dma_rd(uint32_t reg)
+{
+  return dma[reg / 4u];
+}
+
+static void dma_wr(uint32_t reg, uint32_t v)
+{
+  dma[reg / 4u] = v;
+}
+
+/* --- IEC958 (alsa-lib pcm_iec958.c) ----------------------------------------------- */
+
+/* The channel status for a rate: vc4-hdmi.conf's AES0 to AES2 (consumer,
+ * no copyright; original, PCM coder), the rate in AES3 and the word
+ * length in AES4 as snd_pcm_iec958_hw_params fills them for 16-bit
+ * samples (pcm_iec958.c:369-437; asoundef.h). */
+static void status_for(uint32_t rate)
+{
+  uint8_t fs;
+
+  switch (rate) {
+  case 32000: fs = 0x03; break;           /* IEC958_AES3_CON_FS_32000 */
+  case 44100: fs = 0x00; break;           /* _44100 */
+  case 48000: fs = 0x02; break;           /* _48000 */
+  default:    fs = 0x01; break;           /* _NOTID */
+  }
+  memset(status, 0, sizeof status);
+  status[0] = 0x04;                       /* IEC958_AES0_CON_NOT_COPYRIGHT */
+  status[1] = 0x82;                       /* IEC958_AES1_CON_ORIGINAL | _PCM_CODER */
+  status[2] = 0x00;
+  status[3] = fs;
+  status[4] = 0x02;                       /* IEC958_AES4_CON_WORDLEN_20_16 */
+}
+
+/* iec958_subframe (pcm_iec958.c:105-130), for a 16-bit sample. */
+static uint32_t subframe(int16_t sample, unsigned channel)
+{
+  uint32_t data = (uint32_t)(int32_t)sample << 16;   /* as S32 */
+
+  data >>= 4;
+  data &= ~0xFu;
+  if ((status[counter >> 3] & (1u << (counter & 7u))) != 0)
+    data |= 0x40000000u;
+  if (__builtin_parity(data & 0x7FFFFFF0u))   /* bits 4 to 30 */
+    data |= 0x80000000u;
+  if (channel != 0)
+    data |= 0x04u;                        /* Y */
+  else if (counter == 0)
+    data |= 0x08u;                        /* Z */
+  else
+    data |= 0x02u;                        /* X */
+  return data;
+}
+
+/* A buffer of SoundDMA's (stereo reversed for us: the first channel in
+ * each word's low half) into subframes. */
+static void convert(const uint32_t *src, uint32_t *dst, uint32_t frames)
+{
+  for (uint32_t i = 0; i < frames; i++) {
+    uint32_t w = src[i];
+
+    dst[2 * i] = subframe((int16_t)(w & 0xFFFFu), 0);
+    dst[2 * i + 1] = subframe((int16_t)(w >> 16), 1);
+    counter = (counter + 1u) % 192u;
+  }
+}
+
+static uint32_t *slot_of(uint32_t period)
+{
+  return (uint32_t *)(void *)(ring + (period % periods) * SLOT_SIZE);
+}
+
+/* --- the DMA engine (bcm2835-dma.c) ------------------------------------------------ */
+
+/* bcm2835_dma_abort (bcm2835-dma.c:690-746, the 32-bit channel's part). */
+static void dma_abort(void)
+{
+  unsigned timeout = 10000;
+
+  /* "A zero control block address means the channel is idle." */
+  if (dma_rd(DMA_ADDR) == 0)
+    return;
+  /* "We need to clear the next DMA block pending" */
+  dma_wr(DMA_NEXTCB, 0);
+  /* "Abort the DMA, which needs to be enabled to complete" */
+  dma_wr(DMA_CS, dma_rd(DMA_CS) | DMA_ABORT | DMA_ACTIVE);
+  while ((dma_rd(DMA_CS) & DMA_ABORT) != 0 && --timeout != 0)
+    sound_cpu_relax();
+  /* "Write 0 to the active bit - Pause the DMA" */
+  dma_wr(DMA_CS, dma_rd(DMA_CS) & ~DMA_ACTIVE);
+  /* "Set CS back to default state and reset the DMA" */
+  dma_wr(DMA_CS, DMA_RESET);
+}
+
+/* bcm2835_dma_prep_dma_cyclic (bcm2835-dma.c:1055-1147), memory to the
+ * device, an interrupt each period: the control blocks, a loop. */
+static void dma_prepare(uint32_t period_bytes)
+{
+  uint32_t info = DMA_WAIT_RESP | DMA_PER_MAP(hal_info.dreq) | DMA_D_DREQ | DMA_S_INC |
+                  DMA_INT_EN;
+
+  for (uint32_t i = 0; i < periods; i++) {
+    dma_cb_t *cb = &cbs[i];
+    uint32_t  next = (i + 1u) % periods;
+
+    cb->info = info;
+    cb->src = (uint32_t)(ring_phys + (uint64_t)i * SLOT_SIZE + hal_info.dma_offset);
+    cb->dst = hal_info.mai_data_bus;
+    cb->length = period_bytes;
+    cb->stride = 0;
+    cb->next = (uint32_t)(ring_phys + KMAX * SLOT_SIZE + next * sizeof(dma_cb_t) +
+                          hal_info.dma_offset);
+    cb->pad[0] = cb->pad[1] = 0;
+  }
+  dsb();
+}
+
+/* bcm2835_dma_start_desc (bcm2835-dma.c:748-775): CS_FLAGS of DREQ 17
+ * are none. */
+static void dma_start(void)
+{
+  dma_wr(DMA_CS, DMA_RESET);
+  dma_wr(DMA_ADDR, (uint32_t)(ring_phys + KMAX * SLOT_SIZE + hal_info.dma_offset));
+  dma_wr(DMA_CS, DMA_ACTIVE);
+}
+
+/* The channel's interrupt (bcm2835_dma_callback, bcm2835-dma.c:777-821):
+ * channels 11 to 14 share one, so INT is looked at first; INT is
+ * cleared keeping the channel active.  Then the period is counted, and
+ * if the engine has gone on to one the worker has not filled, that is an
+ * underrun. */
+int hdmiaudio_irq(_kernel_swi_regs *r, void *pw);
+int hdmiaudio_irq(_kernel_swi_regs *r, void *pw)
+{
+  uint32_t cs, d;
+
+  (void)r;
+  (void)pw;
+  if (dma == NULL)
+    return VECTOR_PASSON;
+  cs = dma_rd(DMA_CS);
+  if ((cs & DMA_INT) == 0)
+    return VECTOR_PASSON;
+  dma_wr(DMA_CS, DMA_INT | DMA_ACTIVE);
+  dsb();
+  hal(EntryNo_HAL_IRQClear, (long)hal_info.dma_device, 0, 0, 0);
+  stats.irqs++;
+  d = __atomic_add_fetch(&done, 1u, __ATOMIC_ACQ_REL);
+  if ((int32_t)(__atomic_load_n(&produced, __ATOMIC_ACQUIRE) - d) <= 0)
+    stats.underruns++;
+  wake_worker();
+  return VECTOR_CLAIM;
+}
+
+/* --- the worker ------------------------------------------------------------------- */
+
+/* Fill the periods the engine has not reached, up to the ring's length
+ * ahead: SoundDMA fills its next buffer (synchronous), and it is
+ * converted into the period's slot. */
+static void fill(void)
+{
+  for (;;) {
+    uint32_t d = __atomic_load_n(&done, __ATOMIC_ACQUIRE), p = produced, idx, ahead;
+    uint64_t t0, t;
+
+    /* Late: the engine is playing period d, which was not filled; go on
+     * from the one after it. */
+    if ((int32_t)(p - (d + 1u)) < 0) {
+      stats.skipped += (uint32_t)(d + 1u - p);
+      p = d + 1u;
+      __atomic_store_n(&produced, p, __ATOMIC_RELEASE);
+    }
+    ahead = p - d;
+    if (ahead < stats.ahead_min)
+      stats.ahead_min = ahead;
+    if (ahead > stats.ahead_max)
+      stats.ahead_max = ahead;
+    if (ahead >= periods)
+      break;
+    __atomic_store_n(&in_callback, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&running, __ATOMIC_SEQ_CST)) {
+      __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+      futex_wake(&in_callback);
+      break;
+    }
+    idx = buff_index;
+    buff_index ^= 1;
+    t0 = now_ns();
+    dma_callback(idx, dma_param);
+    t = now_ns() - t0;
+    {
+      uint32_t used_now = __atomic_load_n(&capture_used, __ATOMIC_ACQUIRE);
+      uint32_t size = __atomic_load_n(&capture_size, __ATOMIC_ACQUIRE);
+      if (capture != NULL && used_now < size) {
+        uint32_t take = size - used_now < buff_size ? size - used_now : buff_size;
+        memcpy(capture + used_now, buffers[idx], take);
+        __atomic_store_n(&capture_used, used_now + take, __ATOMIC_RELEASE);
+      }
+    }
+    convert((const uint32_t *)(const void *)buffers[idx], slot_of(p), buff_size / 4u);
+    __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+    futex_wake(&in_callback);
+    dsb();
+    __atomic_store_n(&produced, p + 1u, __ATOMIC_RELEASE);
+    stats.fills++;
+    stats.fill_ns_total += t;
+    if (t > stats.fill_ns_max)
+      stats.fill_ns_max = t;
+  }
+}
+
+/* vc4_hdmi_audio_shutdown's caller's order (hdmi-codec: the DMA stopped
+ * by the trigger first, then shutdown). */
+static void do_stop(void)
+{
+  if (!streaming)
+    return;
+  dma_abort();
+  (void)hal(EntryNo_HAL_HDMIAudio, HAL_HDMI_AUDIO_SHUTDOWN, 0, 0, 0);
+  streaming = false;
+}
+
+/* hdmi-codec's startup, then prepare (the rate, two channels), then the
+ * trigger: the ring set up, the first periods converted from SoundDMA's
+ * buffers as they are (s.Audio Audio_Enable converts its two before it
+ * starts), and the engine started. */
+static void do_start(void)
+{
+  uint64_t period_ns;
+  uint32_t frames = buff_size / 4u;
+
+  do_stop();
+  if (frames == 0)
+    return;
+  if (hal(EntryNo_HAL_HDMIAudio, HAL_HDMI_AUDIO_STARTUP, 0, 0, 0) != 1 ||
+      hal(EntryNo_HAL_HDMIAudio, HAL_HDMI_AUDIO_PREPARE, (long)sample_rate, 2, 0) != 1) {
+    stats.refused++;
+    (void)hal(EntryNo_HAL_HDMIAudio, HAL_HDMI_AUDIO_SHUTDOWN, 0, 0, 0);
+    return;
+  }
+  period_ns = (uint64_t)frames * 1000000000u / sample_rate;
+  periods = (uint32_t)((AHEAD_NS + period_ns - 1u) / period_ns);
+  if (periods < 4u)
+    periods = 4u;
+  if (periods > KMAX)
+    periods = KMAX;
+  status_for(sample_rate);
+  counter = 0;
+  for (uint32_t i = 0; i < periods; i++)
+    convert((const uint32_t *)(const void *)buffers[i & 1u], slot_of(i), frames);
+  dma_prepare(frames * 8u);
+  __atomic_store_n(&done, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&produced, periods, __ATOMIC_RELEASE);
+  buff_index = 0;
+  stats.starts++;
+  stats.ahead_min = UINT32_MAX;
+  stats.ahead_max = 0;
+  if (stats.start_ns == 0)
+    stats.start_ns = now_ns();
+  dma_start();
+  streaming = true;
+}
+
+/* A new rate while running: prepare again (the MAI's clock, N and CTS,
+ * the infoframe) and the channel status. */
+static void do_set_rate(uint32_t rate)
+{
+  sample_rate = rate;
+  if (!streaming)
+    return;
+  if (hal(EntryNo_HAL_HDMIAudio, HAL_HDMI_AUDIO_PREPARE, (long)rate, 2, 0) != 1)
+    stats.refused++;
+  status_for(rate);
+}
+
+_kernel_oserror *hdmiaudio_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *hdmiaudio_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  stats.wakes++;
+  for (;;) {
+    uint32_t   out = __atomic_load_n(&commands_out, __ATOMIC_ACQUIRE);
+    command_t *c = &commands[out % COMMANDS];
+
+    if (out == __atomic_load_n(&commands_in, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE))
+      break;
+    if (c->kind == CMD_START)
+      do_start();
+    else if (c->kind == CMD_STOP)
+      do_stop();
+    else if (c->kind == CMD_SET_RATE)
+      do_set_rate(c->arg);
+    __atomic_store_n(&c->ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&commands_out, out + 1, __ATOMIC_RELEASE);
+  }
+  if (streaming) {
+    stats.last_cs = dma_rd(DMA_CS);
+    stats.last_debug = dma_rd(DMA_DEBUG);
+    fill();
+  }
+  return NULL;
+}
+
+/* --- the audio device (s.Audio) ----------------------------------------------------- */
+
+/* Only while the monitor is HDMI, its encoder on, and its EDID says it
+ * takes audio: otherwise SoundDMA goes on to the next controller, the
+ * jack's (BCMSound). */
+static int audio_activate(hal_device_t *d)
+{
+  hal_hdmi_audio_t now;
+
+  (void)d;
+  if (!hal_info_read(&now))
+    return 0;
+  return now.can_stream != 0 && now.has_audio != 0;
+}
+
+static void audio_deactivate(hal_device_t *d)
+{
+  (void)d;
+}
+
+static void audio_reset(hal_device_t *d)
+{
+  (void)d;
+}
+
+static int audio_sleep(hal_device_t *d, int state)
+{
+  (void)d;
+  (void)state;
+  return 0;
+}
+
+static void audio_null(audio_device_t *d)
+{
+  (void)d;
+}
+
+static void audio_pre_disable(audio_device_t *d)
+{
+  (void)d;
+  __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+  (void)futex_wait_while(&in_callback, 1u, 500);
+  post(CMD_STOP, 0);
+}
+
+/* AudioDevice_SetRate: the rate from the table. */
+static void audio_set_rate(audio_device_t *d, uint32_t index)
+{
+  (void)d;
+  if (index < NUM_RATES)
+    post(CMD_SET_RATE, rates[index].frequency >> 10);
+}
+
+static _kernel_oserror *audio_custom_dma_enable(audio_device_t *d, uint32_t size, void *buffer0,
+                                                void *buffer1, void *param,
+                                                audio_dma_callback_fn *callback)
+{
+  (void)d;
+  buff_size = size <= SRC_MAX ? size & ~3u : SRC_MAX;
+  buffers[0] = buffer0;
+  buffers[1] = buffer1;
+  dma_param = param;
+  dma_callback = callback;
+  __atomic_store_n(&running, 1u, __ATOMIC_SEQ_CST);
+  post(CMD_START, 0);
+  return NULL;
+}
+
+static void device_set_up(void)
+{
+  memset(&audio, 0, sizeof audio);
+  audio.dev.type = HALDeviceType_Audio + HALDeviceAudio_AudC;
+  audio.dev.id = HALDeviceID_AudC_VC4HDMI;
+  audio.dev.location = HALDeviceBus_Sys + HALDeviceSysBus_AXI;
+  audio.dev.version = 3u << 16;           /* API 3.0 */
+  audio.dev.description = "VC4 HDMI audio controller";
+  audio.dev.activate = audio_activate;
+  audio.dev.deactivate = audio_deactivate;
+  audio.dev.reset = audio_reset;
+  audio.dev.sleep = audio_sleep;
+  audio.dev.device = -1;                  /* the interrupt is ours, not SoundDMA's */
+  audio.mixer = NULL;
+  audio.channels_out = 1;
+  audio.pre_disable = audio_pre_disable;
+  audio.post_disable = audio_null;
+  audio.num_rates = NUM_RATES;
+  audio.rate_table = rates;
+  audio.set_rate = audio_set_rate;
+  audio.custom_dma_enable = audio_custom_dma_enable;
+  audio.flags = AudioFlag_StereoReverse | AudioFlag_Synchronous;
+  audio.min_buff_size = 256 * 4;          /* BCMSound's, so both play the same buffers */
+}
+
+/* --- the module ---------------------------------------------------------------------- */
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char    line[200];
+  va_list args;
+
+  va_start(args, fmt);
+  vsnprintf(line, sizeof line, fmt, args);
+  va_end(args);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+static _kernel_oserror error_no_hdmi = { 0x81B40, "HDMI audio needs the HAL's HDMI encoder" };
+static _kernel_oserror error_no_dma = { 0x81B41, "No DMA channel is free for HDMI audio" };
+
+_kernel_oserror *hdmiaudio_init(const char *tail, int podule, void *pw)
+{
+  _kernel_oserror *e;
+  long             at = 0;
+  uint64_t         page;
+
+  (void)tail;
+  (void)podule;
+  pw_saved = pw;
+  if (!hal_info_read(&hal_info))
+    return &error_no_hdmi;
+  if (hal_info.dma_channel == NO_CHANNEL)
+    return &error_no_dma;
+  page = hal_info.dma_base & ~(uint64_t)0xFFFu;
+  if ((e = _swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)page, 0x1000L, &at)) != NULL)
+    return e;
+  dma = (volatile uint32_t *)(uintptr_t)(at + (long)(hal_info.dma_base - page));
+  if ((e = _swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1),
+                 (long)(KMAX * SLOT_SIZE + KMAX * sizeof(dma_cb_t)), 4096L, 0L, &ring,
+                 &ring_phys)) != NULL)
+    return e;
+  cbs = (dma_cb_t *)(void *)(ring + KMAX * SLOT_SIZE);
+  memset(ring, 0, KMAX * SLOT_SIZE + KMAX * sizeof(dma_cb_t));
+  dma_abort();
+  if ((e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, hdmiaudio_work_entry, pw, "HDMIAudio",
+                 -1L, &worker)) != NULL)
+    goto fail;
+  if ((e = _swix(OS_ClaimDeviceVector, _INR(0, 2), (long)hal_info.dma_device,
+                 hdmiaudio_irq_entry, pw)) != NULL)
+    goto fail;
+  vector_claimed = true;
+  hal(EntryNo_HAL_IRQEnable, (long)hal_info.dma_device, 0, 0, 0);
+  device_set_up();
+  if ((e = _swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceAdd)) != NULL)
+    goto fail;
+  audio_added = true;
+  say("HDMIAudio: DMA channel %u (interrupt %u) to the MAI at &%08X, DREQ %u; monitor %s, %s",
+      (unsigned)hal_info.dma_channel, (unsigned)hal_info.dma_device,
+      (unsigned)hal_info.mai_data_bus, (unsigned)hal_info.dreq,
+      hal_info.can_stream ? "HDMI" : "not HDMI or off",
+      hal_info.has_audio ? "takes audio" : "says it takes no audio");
+  return NULL;
+
+fail:
+  if (vector_claimed)
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)hal_info.dma_device,
+                hdmiaudio_irq_entry, pw);
+  vector_claimed = false;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  (void)_swix(PCI_RAMFree, _IN(0), ring);
+  ring = NULL;
+  return e;
+}
+
+_kernel_oserror *hdmiaudio_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  /* SoundDMA stops sound if it is ours (Service_Hardware). */
+  if (audio_added)
+    (void)_swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceRemove);
+  audio_added = false;
+  __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+  (void)futex_wait_while(&in_callback, 1u, 500);
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  do_stop();
+  if (vector_claimed) {
+    hal(EntryNo_HAL_IRQDisable, (long)hal_info.dma_device, 0, 0, 0);
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)hal_info.dma_device,
+                hdmiaudio_irq_entry, pw);
+  }
+  vector_claimed = false;
+  if (ring != NULL)
+    (void)_swix(PCI_RAMFree, _IN(0), ring);
+  ring = NULL;
+  free(capture);
+  capture = NULL;
+  capture_allocated = capture_size = 0;
+  return NULL;
+}
+
+/* --- the commands -------------------------------------------------------------------- */
+
+static void show_stats(void)
+{
+  stats_t          s = stats;
+  uint64_t         secs = s.start_ns != 0 ? (now_ns() - s.start_ns) / 1000000000u : 0;
+  hal_hdmi_audio_t now;
+
+  (void)hal_info_read(&now);
+  say("HDMIAudio: monitor %s, %s; %s, %s; rate %u Hz, buffer %u bytes, ring %u periods",
+      now.can_stream ? "HDMI and on" : "not HDMI or off",
+      now.has_audio ? "takes audio" : "says it takes no audio",
+      running ? "running" : "stopped", streaming ? "streaming" : "not streaming",
+      (unsigned)sample_rate, (unsigned)buff_size, (unsigned)periods);
+  say("  periods played %u, filled %u; interrupts %llu, underruns %llu, skipped %llu",
+      (unsigned)done, (unsigned)produced, (unsigned long long)s.irqs,
+      (unsigned long long)s.underruns, (unsigned long long)s.skipped);
+  say("  periods ahead of the engine: least %u, most %u; starts %llu, %llu s since the first; "
+      "the HAL refused %llu",
+      s.ahead_min == UINT32_MAX ? 0u : (unsigned)s.ahead_min, (unsigned)s.ahead_max,
+      (unsigned long long)s.starts, (unsigned long long)secs, (unsigned long long)s.refused);
+  say("  fills %llu, longest %llu us, average %llu us; worker wakes %llu, commands lost %llu",
+      (unsigned long long)s.fills, (unsigned long long)(s.fill_ns_max / 1000u),
+      (unsigned long long)(s.fills != 0 ? s.fill_ns_total / s.fills / 1000u : 0),
+      (unsigned long long)s.wakes, (unsigned long long)s.commands_lost);
+  say("  DMA channel %u: CS &%08X, DEBUG &%08X%s", (unsigned)hal_info.dma_channel,
+      (unsigned)s.last_cs, (unsigned)s.last_debug,
+      (s.last_cs & DMA_ERR) != 0 ? " (error)" : "");
+  if (capture != NULL)
+    say("  capture: %u of %u bytes", (unsigned)capture_used, (unsigned)capture_size);
+}
+
+_kernel_oserror *hdmiaudio_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char   args[256];
+  size_t n = 0;
+
+  (void)pw;
+  while (arg_string[n] >= ' ' && n < sizeof args - 1) {
+    args[n] = arg_string[n];
+    n++;
+  }
+  args[n] = 0;
+  if (cmd_no == CMD_HDMIAudioStats) {
+    show_stats();
+    if (argc == 1 && strncmp(args, "-reset", 6) == 0) {
+      memset(&stats, 0, sizeof stats);
+      stats.ahead_min = UINT32_MAX;
+      stats.start_ns = now_ns();
+    }
+    return NULL;
+  }
+  if (cmd_no == CMD_HDMIAudioCapture) {
+    if (argc == 2 && (args[0] == 'S' || args[0] == 's')) {
+      const char *name = args + 4;
+      while (*name == ' ')
+        name++;
+      if (capture == NULL)
+        return NULL;
+      return _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, name, 0xFFDL, capture,
+                   capture + __atomic_load_n(&capture_used, __ATOMIC_ACQUIRE));
+    }
+    {
+      unsigned secs = (unsigned)atoi(args);
+      uint32_t size;
+
+      if (secs == 0 || secs > 120)
+        secs = 1;
+      size = sample_rate * 4u * secs;
+      /* Kept if big enough, otherwise left: never freed under the worker. */
+      __atomic_store_n(&capture_size, 0u, __ATOMIC_SEQ_CST);
+      if (size > capture_allocated) {
+        uint8_t *bigger = malloc(size);
+        if (bigger == NULL)
+          return NULL;
+        capture = bigger;
+        capture_allocated = size;
+      }
+      __atomic_store_n(&capture_used, 0u, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&capture_size, size, __ATOMIC_SEQ_CST);
+      say("HDMIAudio: capturing %u bytes", (unsigned)capture_size);
+    }
+  }
+  return NULL;
+}

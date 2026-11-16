@@ -1,0 +1,847 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* mod32.c: 32-bit modules, in the shared 32-bit module area (h.area).
+ *
+ * A 32-bit module is not translated into the middle of the OS
+ * (Doc.Interface.Desktop rule 6): it lives in the area, which every
+ * translated task maps at the same addresses, and its code is run by the
+ * interpreter in a translated task, holding the 32-bit world's lock: its
+ * SWIs and * commands in the task that calls them, its initialisation and
+ * finalisation in the one that loads or kills it (the host, c.host, for a
+ * native caller).  One copy serves every task, as one copy in the RMA
+ * serves every program on 32-bit RISC OS; the SharedCLibrary among them,
+ * so *RMEnsure SharedCLibrary finds it.  Each is added to the kernel's
+ * chain too (OS_Module32 2), so *Modules lists it, *RMEnsure sees its
+ * version, and its commands and SWI names are known.
+ *
+ * Its entries are called as the 32-bit kernel calls them (Kernel
+ * s.ModHand, CallInit, CallDie; s.Kernel ExtensionSWI; s.Oscli): in SVC
+ * mode, R12 the address of its private word.
+ *
+ * The module header (PRM 1-205): +0 start, +4 initialisation, +8
+ * finalisation, +&C service, +&10 title, +&14 help, +&18 commands, +&1C
+ * SWI chunk, +&20 SWI handler, +&24 SWI decoding table, +&28 decoding
+ * code, +&2C messages, +&30 the flags word's offset (bit 0: 32-bit).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "riscos.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "arm.h"
+#include "area.h"
+#include "jit.h"
+#include "translator.h"
+
+#define X_BIT 0x20000u
+
+/* The modules the translator loads if a program calls a SWI in their
+ * chunk before anything has loaded them (the boot loads both, c.host):
+ * from the translator's own resources (test.ReadMe). */
+static const struct {
+  uint32_t    chunk;
+  const char *title;
+  const char *file;
+} known[] = {
+  { 0x80680, "SharedCLibrary", "Resources:$.Resources.Translator.Modules.32bit.CLib" },
+};
+
+static inline uint32_t word(uint32_t a)
+{
+  return *(const uint32_t *)ptr32(a);
+}
+
+static char upper(char c)
+{
+  return c >= 'a' && c <= 'z' ? (char)(c - 32) : c;
+}
+
+mod32_t *mod32_find(const char *title, unsigned length)
+{
+  area_t *a = area();
+
+  for (unsigned k = 0; k < AREA_MODULES; k++) {
+    const char *m = a->modules[k].title;
+    unsigned    n = 0;
+    if (a->modules[k].base == 0)
+      continue;
+    while (n < length && m[n] != 0 && upper(m[n]) == upper(title[n]))
+      n++;
+    if (n == length && m[n] == 0)
+      return &a->modules[k];
+  }
+  return NULL;
+}
+
+mod32_t *mod32_at(uint32_t base)
+{
+  area_t *a = area();
+
+  for (unsigned k = 0; k < AREA_MODULES; k++)
+    if (base != 0 && a->modules[k].base == base)
+      return &a->modules[k];
+  return NULL;
+}
+
+_kernel_oserror *mod32_kill(translator_t *t, mod32_t *m, bool tell)
+{
+  uint32_t final, regs[13], cpsr, base = m->base;
+  long     r[10];
+
+  area_lock(t);
+  if (m->base != base || base == 0) {
+    area_unlock(t);
+    return NULL;
+  }
+  /* Its finalisation, fatal (s.ModHand CallDie): R10 1, R11 the
+   * instance, R12 its private word's address; it may refuse. */
+  final = word(base + 8) & 0x7FFFFFFFu;
+  if (final != 0) {
+    memset(regs, 0, sizeof regs);
+    regs[10] = 1;
+    regs[12] = addr32(&m->private_word);
+    if (t->trace)
+      trace_printf(t, "Translator: finalising %s\n", m->title);
+    cpsr = bridge_call(t, base + final, ARM_MODE_SVC, regs);
+    if (cpsr & ARM_PSR_V) {
+      const _kernel_oserror *e = ptr32(regs[0]);
+      area_unlock(t);
+      return translator_error(t, (uint32_t)e->errnum, e->errmess);
+    }
+  }
+  if (tell) {
+    riscos_clear_regs(r);
+    r[0] = 3;                                 /* OS_Module32 3: Remove */
+    r[1] = (long)base;
+    (void)riscos_swi(XOS_Bit | OS_Module32, r);
+  }
+  m->base = 0;
+  m->chunk = 0;
+  /* Its code goes from every task's JIT (c.jit, area_t code_gen). */
+  jit_area_changed(&t->cpu, base, m->size);
+  m->at = 0;
+  m->r26 = 0;
+  area_free(t, base);
+  area_unlock(t);
+  return NULL;
+}
+
+/* A squeezed module unsqueezed (Kernel s.UnSqueeze, CheckForSqueezedModule,
+ * which 32-bit RISC OS's kernel runs on every module it loads): when the
+ * init offset has its top bit set, the rest of it is the length of the
+ * encoded image, whose last five words are the decoded size, the encoded
+ * size, the tables' size and the number of "short" and "long" entries.
+ * The tables are expanded first, then the data decoded from its end
+ * backwards, two nibbles a byte, a word for each.  Returns false if the
+ * encoding runs outside the image. */
+#define SQ_NIBS_LONG  7
+#define SQ_MIN_SHORT  (2 + SQ_NIBS_LONG)
+#define SQ_MIN_LONG   2
+
+static uint32_t sq_word(const uint8_t *p)
+{
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static bool unsqueeze(const uint8_t *image, uint32_t length, uint8_t *out, uint32_t *table)
+{
+  uint32_t       end_at = sq_word(image + 4) & 0x7FFFFFFFu;
+  const uint8_t *end, *p, *data, *data_end;
+  uint32_t       decoded, encoded, tables, nshorts, nlongs, *shorts = table, *longs = table, *t;
+  uint8_t       *o;
+
+  if (end_at < 20 || end_at > length)
+    return false;
+  end = image + end_at - 20;
+  decoded = sq_word(end);
+  encoded = sq_word(end + 4);
+  tables = sq_word(end + 8);
+  nshorts = sq_word(end + 12);
+  nlongs = sq_word(end + 16);
+  if (tables > (uint32_t)(end - image) || encoded > (uint32_t)(end - image) - tables)
+    return false;
+  data_end = end - tables;                  /* R10 */
+  data = data_end - encoded;                /* R9 */
+
+  /* decodeTab: the shorts' table, then the longs' */
+  p = data_end;
+  t = table;
+  for (unsigned which = 0; which < 2; which++) {
+    int32_t  left = (int32_t)(which == 0 ? nshorts : nlongs);
+    uint32_t prev = 0xFFFFFFFFu;
+
+    if (which == 0)
+      shorts = t;
+    else
+      longs = t;
+    while (--left >= 0) {
+      uint32_t b = *p++;
+
+      if (b < 10) {
+        if (b == 0) {                       /* literal */
+          uint32_t v = (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;
+          p += 3;
+          if (which == 0)
+            v |= (uint32_t)*p++ << 24;
+          prev += v;
+          *t++ = prev;
+        } else {                            /* ones */
+          left -= (int32_t)b - 1;
+          while (b-- > 0)
+            *t++ = ++prev;
+        }
+      } else if (b < 92) {
+        prev += b - 10;
+        *t++ = prev;
+      } else if (b >= 174) {                /* twoMore */
+        uint32_t v = ((b - 174) << 16) | (uint32_t)p[0] | (uint32_t)p[1] << 8;
+        p += 2;
+        prev += v;
+        *t++ = prev;
+      } else {                              /* oneMore */
+        uint32_t v = ((uint32_t)(b - 92) << 8) | (uint32_t)*p++;
+        prev += v;
+        *t++ = prev;
+      }
+    }
+  }
+  /* decodePair: from the end of the data backwards */
+  o = out + decoded;
+  p = data_end;
+  while (p > data) {
+    uint32_t byte = *--p, w[2];
+
+    for (unsigned half = 0; half < 2; half++) {
+      uint32_t nib = half == 0 ? (byte & 15) : (byte >> 4);
+
+      if (nib >= SQ_MIN_SHORT) {
+        uint32_t idx = ((nib - SQ_MIN_SHORT) << 8) | *--p;
+        w[half] = shorts[idx];
+      } else if (nib >= SQ_MIN_LONG) {
+        uint32_t idx = ((nib - SQ_MIN_LONG) << 8) | *--p;
+        uint32_t hi = longs[idx];
+        w[half] = (hi << 8) | *--p;
+      } else if (nib == 0) {
+        w[half] = 0;
+      } else {                              /* a literal word */
+        uint32_t v = *--p;
+        v |= (uint32_t)*--p << 8;
+        v |= (uint32_t)*--p << 16;
+        v |= (uint32_t)*--p << 24;
+        w[half] = v;
+      }
+    }
+    if (o - out < 8)
+      return false;
+    o -= 8;                                 /* STMDB R8!, {R4, R5} */
+    memcpy(o, &w[0], 4);
+    memcpy(o + 4, &w[1], 4);
+  }
+  return o == out;
+}
+
+/* s.ModHand CheckHeader, from "Need to go through extra checks": a
+ * module is 32-bit when its SWI chunk is a chunk number (top byte and low
+ * six bits clear), its SWI handler, SWI decoding code, messages file and
+ * flags table offsets are word-aligned and inside it, its SWI name table
+ * inside it, and bit 0 (ModuleFlag_32bit) of the word its flags table
+ * offset points at is set.  Anything else is a 26-bit module, written
+ * before the flags word: RISC OS 5 refuses it (RMNot32bit) and 26-bit
+ * RISC OS runs it. */
+bool mod32_is_32bit(uint32_t base, uint32_t length)
+{
+  static const uint8_t aligned[] = { 0x20, 0x28, 0x2C, 0x30 };
+  uint32_t chunk, flags_at;
+
+  if (length < 0x34)
+    return false;
+  chunk = word(base + 0x1C);
+  if ((chunk & 0xFF000000u) != 0 || (chunk & 0x3Fu) != 0)
+    return false;
+  for (unsigned k = 0; k < sizeof aligned; k++) {
+    uint32_t v = word(base + aligned[k]);
+    if ((v & 3) != 0 || v >= length)
+      return false;
+  }
+  if (word(base + 0x24) >= length)
+    return false;
+  flags_at = word(base + 0x30);
+  return (word(base + flags_at) & 1u) != 0;
+}
+
+/* The checks of s.ModHand CheckHeader before "Need to go through extra
+ * checks", which are the whole of it for a module without a flags word:
+ * the command table, help and title offsets inside the module, and the
+ * service, finalisation (its top bit aside) and initialisation offsets
+ * word-aligned and inside it.  A 26-bit module that passes is run as one
+ * (Translator ReadMe, "26-bit modules"); one that fails is
+ * BadRMHeaderField. */
+static bool header_ok(uint32_t base, uint32_t length)
+{
+  uint32_t v;
+
+  if (length < 0x20)
+    return false;
+  for (unsigned at = 0x18; at >= 0x10; at -= 4)
+    if (word(base + at) >= length)
+      return false;
+  if (word(base + 0x10) == 0)
+    return false;
+  if ((v = word(base + 0x0C)) & 3 || v >= length)
+    return false;
+  if ((v = word(base + 0x08) & 0x7FFFFFFFu) & 3 || v >= length)
+    return false;
+  if ((v = word(base + 0x04)) & 3 || v >= length)
+    return false;
+  return true;
+}
+
+int mod32_kind(uint32_t base, uint32_t length)
+{
+  if (mod32_is_32bit(base, length))
+    return 32;
+  return header_ok(base, length) ? 26 : 0;
+}
+
+static _kernel_oserror *insert(translator_t *t, uint32_t base, uint32_t length, const char *env,
+                               mod32_t **out);
+
+_kernel_oserror *mod32_load(translator_t *t, const char *file, const char *env, mod32_t **out)
+{
+  long             r[10];
+  uint32_t         base, length;
+  _kernel_oserror *e = NULL;
+
+  *out = NULL;
+  riscos_clear_regs(r);
+  r[0] = 17;                                  /* OS_File 17: read its information */
+  r[1] = (long)file;
+  if (riscos_swi(XOS_Bit | OS_File, r) & RISCOS_FLAG_V)
+    return (_kernel_oserror *)r[0];
+  if (r[0] != 1)
+    return translator_error(t, 0xD6, "The 32-bit module was not found");
+  length = (uint32_t)r[4];
+  area_lock(t);
+  if ((base = area_claim(t, length + 4)) == 0) {
+    area_unlock(t);
+    return translator_error(t, 0x101, "No room in the 32-bit module area");
+  }
+  riscos_clear_regs(r);
+  r[0] = 16;                                  /* OS_File 16: load at R2 */
+  r[1] = (long)file;
+  r[2] = (long)base;
+  if (riscos_swi(XOS_Bit | OS_File, r) & RISCOS_FLAG_V) {
+    e = (_kernel_oserror *)r[0];
+    goto fail;
+  }
+  /* Squeezed: expanded into a block of its own, the squeezed one freed
+   * (s.ModHand:1945, CheckForSqueezedModule). */
+  if (length >= 0x34 && (word(base + 4) & 0x80000000u) != 0) {
+    uint32_t  end_at = word(base + 4) & 0x7FFFFFFFu, decoded, entries, plain;
+    uint32_t *table;
+
+    if (end_at < 20 || end_at > length) {
+      e = translator_error(t, 0x1E8, "The squeezed module is damaged");
+      goto fail;
+    }
+    decoded = word(base + end_at - 20);
+    entries = word(base + end_at - 8) + word(base + end_at - 4);
+    table = malloc((size_t)entries * 4 + 4);
+    if (table == NULL || decoded < 0x34 || (plain = area_claim(t, decoded + 4)) == 0) {
+      free(table);
+      e = translator_error(t, 0x101, "No room in the 32-bit module area");
+      goto fail;
+    }
+    if (!unsqueeze(ptr32(base), length, ptr32(plain), table)) {
+      free(table);
+      area_free(t, plain);
+      e = translator_error(t, 0x1E8, "The squeezed module is damaged");
+      goto fail;
+    }
+    free(table);
+    area_free(t, base);
+    base = plain;
+    length = decoded;
+  }
+  return insert(t, base, length, env, out);
+
+fail:
+  area_free(t, base);
+  area_unlock(t);
+  return e;
+}
+
+/* OS_Module 10 and 11 from 32-bit code (s.ModHand Module_AddArea and
+ * Module_CopyArea), for a block in the area, the 32-bit world's RMA.
+ * AddArea: the module at R1 is started where it is, its size the word
+ * before it, as a heap block's (ModuleIn_CheckForDuplicate: "R9 address,
+ * R9!-4 size"); a program that loads one itself, as Impression's
+ * !RunImage loads StreamSquash (RMStore.CCSquash), writes that word in
+ * front of it.  CopyArea: R2 bytes at R1 copied into a block of the area
+ * first.  Either with the null environment (crstring). */
+_kernel_oserror *mod32_add_area(translator_t *t, uint32_t base, mod32_t **out)
+{
+  *out = NULL;
+  /* Inside the area's heap, with the size word: anywhere else is not a
+   * block of the 32-bit world's RMA (NotMod, &100). */
+  if (base < AREA_BASE + AREA_HEAP + 4 || base >= AREA_BASE + AREA_SIZE ||
+      word(base - 4) > AREA_BASE + AREA_SIZE - base)
+    return translator_error(t, 0x100, "This is not a relocatable module");
+  area_lock(t);
+  return insert(t, base, word(base - 4), "", out);
+}
+
+_kernel_oserror *mod32_copy_area(translator_t *t, uint32_t from, uint32_t length, mod32_t **out)
+{
+  uint32_t base;
+
+  *out = NULL;
+  if (mod32_kind(from, length) == 0)
+    return translator_error(t, 0x10E, "Illegal header field in module");
+  area_lock(t);
+  if ((base = area_claim(t, length)) == 0) {
+    area_unlock(t);
+    return translator_error(t, 0x101, "No room in the 32-bit module area");
+  }
+  memmove(ptr32(base), ptr32(from), length);
+  return insert(t, base, length, "", out);
+}
+
+/* The module at base, length bytes, in a block of the area, started and
+ * added to the chain; called holding the lock, which it lets go of.  On
+ * a failure the block at base is freed, as s.ModHand Duplicate_Immortal
+ * frees it (an AddArea block that is not one the heap gave is refused by
+ * the heap, as 5.30's FindHeapBlock refuses it, and stays). */
+static _kernel_oserror *insert(translator_t *t, uint32_t base, uint32_t length, const char *env,
+                               mod32_t **out)
+{
+  long             r[10];
+  uint32_t         init, regs[13], cpsr, envblock = 0;
+  mod32_t         *m = NULL, *old;
+  const char      *title;
+  unsigned         n;
+  bool             r26;
+  _kernel_oserror *e = NULL;
+  area_t          *a = area();
+
+  /* A 32-bit module, as RISC OS 5's kernel decides (mod32_is_32bit), or
+   * a 26-bit one, written before the flags word, which 26-bit RISC OS
+   * runs and RISC OS 5 refuses with RMNot32bit: here it is run as 26-bit
+   * code beside the 32-bit ones (Translator ReadMe, "26-bit modules"). */
+  r26 = !mod32_is_32bit(base, length);
+  if (r26 && !header_ok(base, length)) {
+    /* BadRMHeaderField (hdr.NewErrors, &10E), Kernel
+     * Resources.UK.Messages. */
+    e = translator_error(t, 0x10E, "Illegal header field in module");
+    goto fail;
+  }
+  title = ptr32(base + word(base + 0x10));
+  for (n = 0; n < 31 && (unsigned char)title[n] > ' '; n++)
+    ;
+  /* *RMLoad replaces a module of the same title (s.ModHand:1621-1660),
+   * but a 26-bit one never replaces a 32-bit one: the 32-bit world's
+   * module serves every task, a 26-bit task's among them, so the 26-bit
+   * module is not loaded, the 32-bit one stands as what was loaded, and
+   * no error is given, as the kernel does for a 32-bit module over a
+   * native one (Kernel c.module, load_file).  The *RMEnsure that follows
+   * reads the 32-bit one's version. */
+  if ((old = mod32_find(title, n)) != NULL && r26 && old->r26 == 0) {
+    trace_printf(t, "Translator: not loading the 26-bit %.*s over the 32-bit one\n", (int)n,
+                 title);
+    area_free(t, base);
+    area_unlock(t);
+    *out = old;
+    return NULL;
+  }
+  if (old != NULL && (e = mod32_kill(t, old, true)) != NULL)
+    goto fail;
+  for (unsigned k = 0; k < AREA_MODULES && m == NULL; k++)
+    if (a->modules[k].base == 0)
+      m = &a->modules[k];
+  if (m == NULL) {
+    e = translator_error(t, 0x101, "Too many 32-bit modules");
+    goto fail;
+  }
+  /* The module's words are new code at base, for every task's JIT. */
+  jit_area_changed(&t->cpu, base, length);
+  memset(m, 0, sizeof *m);
+  memcpy(m->title, title, n);
+  m->size = length;
+  m->r26 = r26;
+  m->at = base;                             /* its code's kind (c.bridge) from here */
+  /* A SWI chunk is a 26-bit module's only if it is one: a module of
+   * RISC OS 2 and 3 may have no SWIs and anything at +&1C. */
+  m->chunk = word(base + 0x1C) & ~0x3Fu & ~X_BIT;
+  if (r26 && ((word(base + 0x1C) & 0xFF00003Fu) != 0 || word(base + 0x20) == 0 ||
+              word(base + 0x20) >= length))
+    m->chunk = 0;
+
+  /* Its initialisation (PRM 1-207; s.ModHand CallInit): SVC mode, R10 the
+   * environment string, R11 0 (not a podule, the first instance), R12
+   * the private word's address. */
+  init = word(base + 4);
+  if (init != 0) {
+    size_t k = 0;
+    while (env != NULL && (unsigned char)env[k] >= ' ')
+      k++;
+    if ((envblock = area_claim(t, (uint32_t)k + 1)) != 0) {
+      memcpy(ptr32(envblock), env != NULL ? env : "", k);
+      ((char *)ptr32(envblock))[k] = 0;
+    }
+    memset(regs, 0, sizeof regs);
+    regs[10] = envblock;
+    regs[12] = addr32(&m->private_word);
+    if (t->trace)
+      trace_printf(t, "Translator: initialising %s at &%08X\n", m->title, base + init);
+    cpsr = bridge_call(t, base + init, ARM_MODE_SVC, regs);
+    if (envblock != 0)
+      area_free(t, envblock);
+    if (cpsr & ARM_PSR_V) {
+      const _kernel_oserror *ie = ptr32(regs[0]);
+      e = translator_error(t, (uint32_t)ie->errnum, ie->errmess);
+      memset(m, 0, sizeof *m);
+      goto fail;
+    }
+  }
+  m->base = base;
+  /* Into the kernel's chain (OS_Module32 2). */
+  riscos_clear_regs(r);
+  r[0] = 2;
+  r[1] = (long)base;
+  r[2] = (long)length;
+  r[3] = (long)base;
+  r[4] = (long)m->private_word;
+  r[5] = r26 ? 1 : 0;                         /* bit 0: a 26-bit module */
+  if (riscos_swi(XOS_Bit | OS_Module32, r) & RISCOS_FLAG_V) {
+    const _kernel_oserror *ke = (const _kernel_oserror *)r[0];
+    e = translator_error(t, (uint32_t)ke->errnum, ke->errmess);
+    (void)mod32_kill(t, m, false);
+    area_unlock(t);
+    return e;
+  }
+  if (t->trace)
+    trace_printf(t, "Translator: %s module %s at &%08X, SWI chunk &%X\n", r26 ? "26-bit" : "32-bit",
+                 m->title, base, m->chunk);
+  area_unlock(t);
+  *out = m;
+  return NULL;
+
+fail:
+  jit_area_changed(&t->cpu, base, length);
+  area_free(t, base);
+  area_unlock(t);
+  return e;
+}
+
+mod32_t *mod32_for_swi(translator_t *t, uint32_t number)
+{
+  uint32_t chunk = number & ~0x3Fu & ~X_BIT;
+  area_t  *a = area();
+  mod32_t *m;
+
+  for (unsigned k = 0; k < AREA_MODULES; k++)
+    if (a->modules[k].base != 0 && a->modules[k].chunk == chunk)
+      return &a->modules[k];
+  for (unsigned k = 0; k < sizeof known / sizeof known[0]; k++)
+    if (known[k].chunk == chunk) {
+      _kernel_oserror *e;
+      area_lock(t);
+      m = mod32_find(known[k].title, (unsigned)strlen(known[k].title));
+      if (m == NULL && (e = mod32_load(t, known[k].file, "", &m)) != NULL)
+        trace_printf(t, "Translator: %s could not be loaded: %s\n", known[k].title, e->errmess);
+      area_unlock(t);
+      return m;
+    }
+  return NULL;
+}
+
+void mod32_swi(translator_t *t, mod32_t *m, uint32_t number)
+{
+  arm_cpu_t   *c = &t->cpu;
+  uint32_t     handler, base;
+  swi_frame_t *f;
+
+  area_lock(t);
+  base = m->base;
+  handler = base != 0 ? word(base + 0x20) : 0;
+  if (handler == 0 || t->depth >= FRAMES_MAX) {
+    area_unlock(t);
+    c->r[0] = bridge_error(t, 0x1E6, handler == 0 ? "SWI not known" : "SWIs nested too deeply");
+    if (number & X_BIT)
+      c->cpsr |= ARM_PSR_V;
+    else
+      bridge_raise(t, c->r[0], c->next);
+    return;
+  }
+  f = &t->frames[t->depth++];
+  f->number = number;
+  f->locked = true;
+  f->cpsr = c->cpsr;
+  f->r26 = c->r26;
+  f->return_pc = c->next;
+  f->r10 = c->r[10];
+  f->r11 = c->r[11];
+  f->r12 = c->r[12];
+  /* A module's handler runs in the configuration it was written for,
+   * whoever called it: a 32-bit module's in the 32-bit one, a 26-bit
+   * program's SWI too (h.arm), and swi_returned (c.bridge) puts the
+   * caller's back.  A 26-bit module's as 26-bit RISC OS's ExtensionSWI
+   * enters it (RISC OS 4.39's ROM at &0380075C, read from the image):
+   * SVC26, R11 the offset in the chunk, R12 the private word's address,
+   * R14 the way back with the caller's N, Z, C, I and F and SVC26's mode
+   * in it (ORR lr, lr, caller's bits 31:26), so that its MOVS PC, R14 or
+   * ORRS PC, R14, #V_bit returns in SVC26 with the caller's flags or V;
+   * the flags it comes back with are the caller's after it (BIC lr, lr,
+   * #&F0000000; ORR lr, lr, pc's NZCV), as swi_returned takes them. */
+  if (m->r26) {
+    arm_set_mode(c, ARM_MODE_SVC);
+    arm_set_26bit(c, true);
+    c->cpsr &= ~ARM_PSR_V;
+    c->r[14] = arm_r15(c, bridge_trap_address(t, TRAP_SWI_RETURN));
+  } else {
+    arm_set_26bit(c, false);
+    arm_set_mode(c, ARM_MODE_SVC);
+    c->spsr = f->cpsr;
+    c->cpsr &= ~ARM_PSR_V;
+    c->r[14] = t->trap_page + 4 * (TRAP_SWI_RETURN - TRAP_DEFAULT_HANDLER);
+  }
+  c->r[11] = number & 0x3F;
+  c->r[12] = addr32(&m->private_word);
+  c->next = base + handler;
+}
+
+uint32_t mod32_command(translator_t *t, mod32_t *m, uint32_t code, const char *tail,
+                       unsigned count)
+{
+  uint32_t regs[13], cpsr, block, error = 0;
+  size_t   n = 0;
+  unsigned depth;
+
+  while ((unsigned char)tail[n] >= ' ')
+    n++;
+  area_lock(t);
+  depth = area()->depth;
+  if (m->base == 0) {
+    area_unlock(t);
+    return bridge_error(t, 0x102, "Module not found");
+  }
+  /* The tail, copied into the area, so that it means the same to the
+   * module whichever task runs it; ended with a return, as OS_CLI gives
+   * it (s.Oscli). */
+  if ((block = area_claim(t, (uint32_t)n + 1)) == 0) {
+    area_unlock(t);
+    return bridge_error(t, 0x101, "No room in the 32-bit module area");
+  }
+  memcpy(ptr32(block), tail, n);
+  ((char *)ptr32(block))[n] = 13;
+  memset(regs, 0, sizeof regs);
+  regs[0] = block;
+  regs[1] = count;
+  regs[12] = addr32(&m->private_word);
+  if (t->trace)
+    trace_printf(t, "Translator: %s's command at &%08X, \"%.*s\"\n", m->title, m->base + code,
+                 (int)n, tail);
+  cpsr = bridge_call(t, m->base + code, ARM_MODE_SVC, regs);
+  /* An enter stops the call (mod32_enter): the lock goes back to where it
+   * was, whatever the frames the command left. */
+  area_relock(t, area_unlock_all(t) != 0 ? depth : 0);
+  if (!t->enter_pending && (cpsr & ARM_PSR_V)) {
+    const _kernel_oserror *e = ptr32(regs[0]);
+    error = bridge_error(t, (uint32_t)e->errnum, e->errmess);
+  }
+  area_free(t, block);
+  area_unlock(t);
+  return error;
+}
+
+/* Kernel c.cli, cli_match (s.Oscli:1141-1151): upper case, and the end
+ * of a command name at a space, a control character or one of these. */
+static char mapped(char c)
+{
+  unsigned char u = (unsigned char)c;
+  if (u <= ' ' || u == 127 || (u < 128 && strchr("\"$%&,:<>\\^|", u) != NULL))
+    return 0;
+  return upper(c);
+}
+
+static bool cli_match(const char *s, const char *name, const char **after)
+{
+  for (size_t i = 0;; i++) {
+    char in = mapped(s[i]);
+    bool name_ends = (unsigned char)name[i] <= ' ';
+    if (name_ends && in == 0) {
+      if (i == 0)
+        return false;
+      *after = s + i;
+      return true;
+    }
+    if (!name_ends && s[i] == '.' && i > 0) {
+      *after = s + i + 1;
+      return true;
+    }
+    if (name_ends || in == 0 || in != upper(name[i]))
+      return false;
+  }
+}
+
+/* The parameters after a command (s.Oscli:811-957). */
+static unsigned count_parameters(const char *s)
+{
+  unsigned n = 0;
+
+  while (*s == ' ')
+    s++;
+  while ((unsigned char)*s >= ' ') {
+    bool quoted = *s == '"';
+    n++;
+    if (quoted)
+      s++;
+    while ((unsigned char)*s >= ' ' && (quoted || *s != ' ')) {
+      if (*s == '"')
+        quoted = !quoted;
+      s++;
+    }
+    while (*s == ' ')
+      s++;
+  }
+  return n;
+}
+
+/* OS_ServiceCall reaches every module's service entry, in the chain's
+ * order, until one claims it (Kernel s.ModHand, CallService; PRM 1-209):
+ * entered at +&C in SVC mode with R1 the service, R0 and R2 to R8 its
+ * arguments, and R12 the private word's address.  The 32-bit modules are
+ * in the area and not in the kernel's chain, so the translator calls
+ * theirs, here, in the calling task, before the OS gives the call to the
+ * native modules (c.bridge).  Without it the Toolbox's
+ * Service_ToolboxTaskBorn never reached the Window module, whose create
+ * then said "Task, &1000018, does not exist", Toolbox_Initialise failed,
+ * and !Configure faulted on a template that was never loaded. */
+void mod32_service(translator_t *t, uint32_t r[10])
+{
+  area_t *a = area();
+
+  for (unsigned k = 0; k < AREA_MODULES && r[1] != 0; k++) {
+    mod32_t *m = &a->modules[k];
+    uint32_t base, entry, regs[13], depth;
+
+    area_lock(t);
+    depth = area()->depth;
+    base = m->base;
+    entry = base != 0 ? word(base + 0x0C) : 0;
+    if (entry == 0) {
+      area_unlock(t);
+      continue;
+    }
+    memset(regs, 0, sizeof regs);
+    for (unsigned i = 0; i <= 8; i++)
+      regs[i] = r[i];
+    regs[12] = addr32(&m->private_word);
+    (void)bridge_call(t, base + entry, ARM_MODE_SVC, regs);
+    area_relock(t, area_unlock_all(t) != 0 ? depth : 0);
+    area_unlock(t);
+    for (unsigned i = 0; i <= 8; i++)
+      r[i] = regs[i];
+    if (r[1] == 0 && t->trace)
+      trace_printf(t, "Translator: service claimed by %s\n", m->title);
+  }
+}
+
+bool mod32_cli(translator_t *t, const char *line, uint32_t *error)
+{
+  area_t     *a = area();
+  const char *p = line, *after = NULL;
+  char        alias[48];
+  long        r[10];
+  size_t      n = 0;
+
+  *error = 0;
+  /* As OS_CLI reads it (s.Oscli): leading spaces and stars; a | line is
+   * a comment, and a % one skips the aliases, which the OS does. */
+  while (*p == ' ' || *p == '*')
+    p++;
+  if ((unsigned char)*p < ' ' || *p == '|' || *p == '%' || *p == '/')
+    return false;
+  /* An alias of the name is the OS's to expand first. */
+  memcpy(alias, "Alias$", 6);
+  while (n < sizeof alias - 7 && mapped(p[n]) != 0 && p[n] != '.') {
+    alias[6 + n] = p[n];
+    n++;
+  }
+  alias[6 + n] = 0;
+  riscos_clear_regs(r);
+  r[0] = (long)alias;
+  r[2] = -1;
+  (void)riscos_swi(XOS_Bit | OS_ReadVarVal, r);
+  if (r[2] != 0)
+    return false;
+
+  for (unsigned k = 0; k < AREA_MODULES; k++) {
+    mod32_t *m = &a->modules[k];
+    uint32_t base = m->base, table;
+    if (base == 0 || (table = word(base + 0x18)) == 0)
+      continue;
+    for (uint32_t at = base + table; *(const char *)ptr32(at) != 0;) {
+      const char *name = ptr32(at);
+      uint32_t    entry = (at + (uint32_t)strlen(name) + 1 + 3) & ~3u;
+      uint32_t    code = word(entry), info = word(entry + 4);
+      at = entry + 16;
+      if (code == 0 || (info & 0xC0000000u) != 0 || !cli_match(p, name, &after))
+        continue;                 /* help only, a filing system's or a keyword */
+      {
+        unsigned count = count_parameters(after);
+        while (*after == ' ')
+          after++;
+        if (count < (info & 0xFF) || count > ((info >> 16) & 0xFF)) {
+          *error = bridge_error(t, 0xDC, "Invalid number of parameters");
+          return true;
+        }
+        *error = mod32_command(t, m, code, after, count);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void mod32_enter(translator_t *t, mod32_t *m, const char *tail)
+{
+  size_t n = 0;
+
+  if (t->calls > 0 || t->host) {
+    /* Inside a call from here: the call stops, and whoever made it does
+     * the enter once it is back (mod32_command, c.host). */
+    while (n < sizeof t->enter_tail - 1 && (unsigned char)tail[n] >= ' ') {
+      t->enter_tail[n] = tail[n];
+      n++;
+    }
+    t->enter_tail[n] = 0;
+    t->enter_base = m->base;
+    t->enter_pending = true;
+    t->cpu.stop = true;
+    return;
+  }
+  bridge_enter(t, m->base, tail);
+}

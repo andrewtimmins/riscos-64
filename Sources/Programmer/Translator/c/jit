@@ -1,0 +1,1364 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* jit.c: the JIT's memory, its dispatcher, throwing translations away,
+ * faults in translated code, and "check" (h.jit; ReadMe, "The JIT").
+ * c.jitgen makes the code.
+ *
+ * Everything is the task's, in its private range at JIT_BASE (OS_VM),
+ * since module statics are shared by every task (h.translator):
+ *
+ *   +0        the jit_t, read-write
+ *   +1 MB     the hash table: a word for each of 64K chains, block + 1
+ *   +2 MB     the jump cache (h.jitgen jit_jc_t)
+ *   +4 MB     the page table: a word for each 4 KB of the 4 GB, the
+ *             first block translated from that page + 1
+ *   +8 MB     the blocks' records
+ *   +16 MB    the exit slots (h.jitgen jit_slot_t)
+ *   +24 MB    the staging area, where a batch of blocks is made
+ *   +32 MB    the code area, 32 MB: the stubs, then the blocks
+ *   +64 MB    the code map: a byte for each 64 bytes of the 4 GB, 1 where
+ *             code was translated from them, which every guest store
+ *             looks at (256 MB, given memory as it is read)
+ *
+ * All of it is committed (given memory as it is touched, zeroed) and
+ * read-write but the code area, which is read-execute except while a
+ * block is copied into it. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "riscos.h"
+#include "signal.h"
+#include "stdio.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+
+#include "a64.h"
+#include "arm.h"
+#include "jit.h"
+#include "jitgen.h"
+
+enum { CAUSE_SWI, CAUSE_LDM_S, CAUSE_LDM_PC, CAUSE_PC_DP, CAUSE_LDR_PC, CAUSE_R15, CAUSE_BX,
+       CAUSE_MSR, CAUSE_COPRO, CAUSE_SWP, CAUSE_MEDIA, CAUSE_NV, CAUSE_OTHER, CAUSES };
+
+#define JIT_BASE    0x0000004000000000ull
+#define JIT_MAGIC   0x5449414Au           /* "JAIT" */
+
+#define OFF_HASH    0x00100000u
+#define OFF_JC      0x00200000u
+#define OFF_PAGES   0x00400000u
+#define OFF_BLOCKS  0x00800000u
+#define OFF_SLOTS   0x01000000u
+#define OFF_STAGING 0x01800000u           /* where a batch of blocks is made */
+#define OFF_CODE    0x02000000u
+#define OFF_CODEMAP 0x04000000u           /* a byte for each 16 bytes of the 4 GB */
+#define JIT_SIZE    0x14000000u
+
+#define HASH_BITS   16u
+#define CODE_SIZE   (OFF_CODEMAP - OFF_CODE)
+#define STUB_BYTES  0x1000u                /* the first page of the code area */
+#define BLOCK_WORDS 4096u                  /* the most one block's code takes (c.jitgen budget) */
+#define MAX_BLOCKS  ((OFF_SLOTS - OFF_BLOCKS) / sizeof(block_t))
+#define MAX_SLOTS   ((OFF_STAGING - OFF_SLOTS) / sizeof(jit_slot_t))
+#define BATCH       16u                    /* blocks made at once, for one change of protection */
+#define SLOTS_SPARE (2u * JITGEN_MAX + 8u) /* enough for any one block */
+
+#define VM_READ     1u
+#define VM_WRITE    2u
+#define VM_EXECUTE  4u
+#define VM_FIXED    1u
+
+/* "check": the stores a block makes, logged before each is made. */
+#define LOG_MAX     (2u * JITGEN_MAX)
+
+typedef struct {
+  uint32_t a;
+  uint32_t n;
+  uint8_t  old[64], now[64];
+} log_entry_t;
+
+typedef struct {
+  log_entry_t e[LOG_MAX];
+  unsigned    count;
+  bool        over;
+} store_log_t;
+
+typedef struct {
+  uint32_t pc;                /* the guest address it was made from */
+  uint32_t end;               /* and the end of its words */
+  uint32_t host;              /* its code: words from the code area's start */
+  uint32_t hash_next;         /* the next in its hash chain, + 1 */
+  uint32_t page_next;         /* the next from its page, + 1 */
+  uint32_t incoming;          /* the first slot linked to it, + 1 */
+  uint16_t n;                 /* guest instructions: 0 for one the interpreter runs */
+  uint8_t  dead;
+  uint8_t  r26;               /* made for the 26-bit configuration (h.jitgen r26) */
+  uint32_t orig;              /* its first guest word when it was made (tjit4: stale-code check) */
+  uint16_t off[JITGEN_MAX + 1];
+} block_t;
+
+struct jit;
+typedef uint32_t (*enter_t)(arm_cpu_t *c, struct jit *j, const uint32_t *host);
+
+typedef struct jit {
+  uint32_t           magic;
+  jit_mode_t         mode;
+  uint32_t          *code;               /* the code area */
+  uint32_t          *code_next;          /* where the next block goes */
+  uint32_t          *code_end;
+  uint32_t          *hash;
+  jit_jc_t          *jc;
+  uint32_t          *pages;
+  uint8_t           *codemap;            /* h.jitgen JIT_R_CODEMAP */
+  block_t           *blocks;
+  uint32_t           nblocks;
+  jit_slot_t        *slots;
+  uint32_t           nslots;
+  /* The stubs (c.jitgen h.jitgen_env_t), at the code area's start. */
+  enter_t            enter;
+  const uint32_t    *exit, *slot_stub, *indirect, *log, *swi;
+  int              (*swi_fn)(arm_cpu_t *c, uint32_t number, struct jit *j);
+  int              (*probe)(const void *at);   /* 1 if a byte at can be read */
+  const uint32_t    *probe_fail;
+  uint64_t           extra, extra2;      /* the exit's X27 and X28 */
+  void             (*log_fn)(arm_cpu_t *c, uint32_t a, uint32_t n);
+  uint32_t           gen;                /* goes up when everything is thrown away */
+  volatile uint32_t *shared_gen;         /* the shared area's (area_t code_gen) */
+  uint32_t           seen_shared_gen;
+  bool               handlers;           /* SIGSEGV and SIGBUS are ours */
+  bool               logging;            /* "check": the interpreter's stores are logged */
+  uint64_t           limit;
+  jit_stats_t        stats;
+  store_log_t        jlog, ilog;
+  uint32_t          *staging;            /* BATCH * BLOCK_WORDS */
+  uint32_t           id;                 /* the task's (OS_Process 5), for Translator$JITStats */
+  uint64_t           passes;             /* through the dispatcher */
+  uint64_t           exits[5];           /* by h.jitgen JIT_EXIT_..., [0] the interpreter's blocks */
+  uint64_t           batches;
+  uint64_t           syncs, area_flushes;  /* code changed by the OS; by another task */
+  /* Instructions the interpreter ran for this JIT, and why each was
+   * its (cause_of), for Translator$JITStats: what the JIT must cover
+   * next is whatever is largest here. */
+  uint64_t           interpreted;
+  uint64_t           causes[CAUSES];
+  uint64_t           swis_inline, swis_left;  /* SWIs run from translated code; of them, those that left for the dispatcher */
+  /* tjit4: the last code_written calls, for the abort dump. */
+  uint32_t           cw_a[32], cw_n[32], cw_killed[32];
+  uint32_t           cw_count;
+} jit_t;
+
+_Static_assert(sizeof(jit_t) < OFF_HASH, "the jit_t fits below the hash table");
+_Static_assert(BATCH * BLOCK_WORDS * 4 <= OFF_CODE - OFF_STAGING, "a batch fits the staging area");
+_Static_assert(offsetof(arm_cpu_t, r) == 0, "guest registers first");
+_Static_assert(offsetof(arm_cpu_t, memory) % 8 == 0 && offsetof(arm_cpu_t, steps) % 8 == 0 &&
+               offsetof(arm_cpu_t, steps) < 0x8000 && offsetof(arm_cpu_t, cpsr) % 4 == 0 &&
+               offsetof(arm_cpu_t, pc) % 4 == 0, "the stubs' LDR and STR reach arm_cpu_t");
+_Static_assert(offsetof(jit_t, limit) % 8 == 0 && offsetof(jit_t, limit) < 0x8000,
+               "the limit check's LDR reaches jit_t");
+_Static_assert(offsetof(jit_t, codemap) % 8 == 0 && offsetof(jit_t, jc) % 8 == 0 &&
+               offsetof(jit_t, extra) % 8 == 0 && offsetof(jit_t, extra2) % 8 == 0 &&
+               offsetof(jit_t, log_fn) % 8 == 0 && offsetof(jit_t, log_fn) < 0x8000,
+               "the stubs' LDR and STR reach jit_t");
+
+static inline jit_t *jit_of(const arm_cpu_t *c)
+{
+  return (jit_t *)c->jit;
+}
+
+/* Why the instruction at c->pc is the interpreter's (c.jitgen body and
+ * names_r15_26), for the histogram. */
+static const char *const cause_name[CAUSES] = {
+  "swi", "ldm/stm^", "ldm{pc}", "pc=dp", "ldr pc", "r15 operand", "bx",
+  "msr/mrs", "copro", "swp/excl", "media", "nv", "other"
+};
+
+static unsigned cause_of(const arm_cpu_t *c)
+{
+  uint32_t i = *(volatile const uint32_t *)(c->memory + (c->pc & ~3u));
+  unsigned op1 = (i >> 25) & 7, rn = (i >> 16) & 15, rd = (i >> 12) & 15;
+
+  if ((i >> 28) == 15)
+    return CAUSE_NV;
+  if ((i & 0x0F000000u) == 0x0F000000u)
+    return CAUSE_SWI;
+  switch (op1) {
+  case 0:
+  case 1:
+    if ((i & 0x0F9000F0u) == 0x01000000u || (i & 0x0FB00000u) == 0x03200000u)
+      return CAUSE_MSR;                     /* MRS, MSR (register and immediate) */
+    if ((i & 0x0FFFFFF0u) == 0x012FFF10u || (i & 0x0FFFFFF0u) == 0x012FFF30u)
+      return CAUSE_BX;
+    if ((i & 0x0FB000F0u) == 0x01000090u || (i & 0x0F8000F0u) == 0x01800090u)
+      return CAUSE_SWP;                     /* SWP, LDREX/STREX */
+    if (op1 == 0 && (i & 0x90u) == 0x90u)
+      return CAUSE_OTHER;                   /* multiplies and the extra loads */
+    if (rd == 15)
+      return CAUSE_PC_DP;
+    if (rn == 15 || (op1 == 0 && ((i & 15) == 15 || ((i & 0x10u) && ((i >> 8) & 15) == 15))))
+      return CAUSE_R15;
+    return CAUSE_OTHER;
+  case 2:
+  case 3:
+    if (op1 == 3 && (i & 0x10u))
+      return CAUSE_MEDIA;
+    if ((i & (1u << 20)) && rd == 15)
+      return CAUSE_LDR_PC;
+    if (rn == 15 || rd == 15)
+      return CAUSE_R15;
+    return CAUSE_OTHER;
+  case 4:
+    if (i & (1u << 22))
+      return CAUSE_LDM_S;
+    if (i & 0x8000u)
+      return CAUSE_LDM_PC;
+    return CAUSE_OTHER;
+  case 6:
+  case 7:
+    return CAUSE_COPRO;
+  default:
+    return CAUSE_OTHER;
+  }
+}
+
+/* ---- Memory (OS_VM) ----------------------------------------------------- */
+
+static bool vm(unsigned reason, uint64_t at, uint64_t size, unsigned flags)
+{
+  long r[10];
+
+  riscos_clear_regs(r);
+  r[0] = (long)reason;
+  r[1] = (long)at;
+  r[2] = (long)size;
+  r[3] = (long)flags;
+  return (riscos_swi(XOS_Bit | OS_VM, r) & RISCOS_FLAG_V) == 0;
+}
+
+/* The code area's pages over [from, to) writable, or executable. */
+static void code_protect(const uint32_t *from, const uint32_t *to, unsigned protect)
+{
+  uint64_t a = (uint64_t)(uintptr_t)from & ~0xFFFull;
+  uint64_t b = ((uint64_t)(uintptr_t)to + 0xFFFull) & ~0xFFFull;
+
+  (void)vm(4, a, b - a, protect);
+}
+
+/* ---- The stubs ---------------------------------------------------------- */
+
+static void log_store(arm_cpu_t *c, uint32_t a, uint32_t n);
+static int swi_from_jit(arm_cpu_t *c, uint32_t number, jit_t *j);
+static void publish(jit_t *j, const arm_cpu_t *c);
+
+/* The entry, the common exit, the slot stub, the jump cache lookup and the
+ * logging call, written at the start of the code area from the offsets
+ * the C code uses. */
+static void make_stubs(jit_t *j)
+{
+  a64_t    e = { j->code, j->code, j->code + STUB_BYTES / 4, 0, false };
+  unsigned immr, imms;
+  uint32_t *cbnz;
+
+  /* enter(c, j, host): the callee-saved registers kept; guest R0 to R14
+   * into W1 to W15, N, Z, C, V into NZCV. */
+  j->enter = (enter_t)(uintptr_t)e.p;
+  a64(&e, a64_stp_x_pre(29, 30, A64_SP, -96));
+  a64(&e, a64_stp_x(19, 20, A64_SP, 16));
+  a64(&e, a64_stp_x(21, 22, A64_SP, 32));
+  a64(&e, a64_stp_x(23, 24, A64_SP, 48));
+  a64(&e, a64_stp_x(25, 26, A64_SP, 64));
+  a64(&e, a64_stp_x(27, 28, A64_SP, 80));
+  a64(&e, a64_mov_x(JIT_R_CTX, 0));
+  a64(&e, a64_mov_x(JIT_R_JIT, 1));
+  a64(&e, a64_mov_x(16, 2));
+  a64(&e, a64_ldr_x_imm(JIT_R_MEM, JIT_R_CTX, offsetof(arm_cpu_t, memory)));
+  a64(&e, a64_ldr_x_imm(JIT_R_CODEMAP, JIT_R_JIT, offsetof(jit_t, codemap)));
+  a64(&e, a64_ldr_x_imm(JIT_R_JC, JIT_R_JIT, offsetof(jit_t, jc)));
+  a64(&e, a64_ldr_x_imm(JIT_R_STEPS, JIT_R_CTX, offsetof(arm_cpu_t, steps)));
+  a64(&e, a64_ldr_w_imm(0, JIT_R_CTX, offsetof(arm_cpu_t, cpsr)));
+  (void)a64_bitmask32(0xF0000000u, &immr, &imms);
+  a64(&e, a64_log_imm(A64_AND, 0, 0, immr, imms));
+  a64(&e, a64_msr_nzcv(0));
+  for (unsigned k = 0; k < 14; k += 2)
+    a64(&e, a64_ldp_w(JIT_HREG(k), JIT_HREG(k + 1), JIT_R_CTX, (int)(4 * k)));
+  a64(&e, a64_ldr_w_imm(JIT_HREG(14), JIT_R_CTX, 56));
+  a64(&e, a64_br(16));
+
+  /* exit: W25 why, W26 the guest PC, X27 and X28 for the dispatcher. */
+  j->exit = e.p;
+  for (unsigned k = 0; k < 14; k += 2)
+    a64(&e, a64_stp_w(JIT_HREG(k), JIT_HREG(k + 1), JIT_R_CTX, (int)(4 * k)));
+  a64(&e, a64_str_w_imm(JIT_HREG(14), JIT_R_CTX, 56));
+  a64(&e, a64_str_w_imm(JIT_R_PC, JIT_R_CTX, offsetof(arm_cpu_t, pc)));
+  a64(&e, a64_mrs_nzcv(0));
+  a64(&e, a64_ldr_w_imm(16, JIT_R_CTX, offsetof(arm_cpu_t, cpsr)));
+  (void)a64_bitmask32(0x0FFFFFFFu, &immr, &imms);
+  a64(&e, a64_log_imm(A64_AND, 16, 16, immr, imms));
+  a64(&e, a64_log_sr(A64_ORR, false, 16, 16, 0, A64_LSL, 0));
+  a64(&e, a64_str_w_imm(16, JIT_R_CTX, offsetof(arm_cpu_t, cpsr)));
+  a64(&e, a64_str_x_imm(JIT_R_STEPS, JIT_R_CTX, offsetof(arm_cpu_t, steps)));
+  a64(&e, a64_str_x_imm(JIT_R_EXTRA, JIT_R_JIT, offsetof(jit_t, extra)));
+  a64(&e, a64_str_x_imm(JIT_R_EXTRA2, JIT_R_JIT, offsetof(jit_t, extra2)));
+  a64(&e, a64_mov(0, JIT_R_REASON));
+  a64(&e, a64_ldp_x(19, 20, A64_SP, 16));
+  a64(&e, a64_ldp_x(21, 22, A64_SP, 32));
+  a64(&e, a64_ldp_x(23, 24, A64_SP, 48));
+  a64(&e, a64_ldp_x(25, 26, A64_SP, 64));
+  a64(&e, a64_ldp_x(27, 28, A64_SP, 80));
+  a64(&e, a64_ldp_x_post(29, 30, A64_SP, 96));
+  a64(&e, a64_ret());
+
+  /* A slot not linked yet: X17 is the slot. */
+  j->slot_stub = e.p;
+  a64(&e, a64_ldr_w_imm(JIT_R_PC, 17, offsetof(jit_slot_t, pc)));
+  a64(&e, a64_mov_x(JIT_R_EXTRA, 17));
+  a64(&e, a64_movz(JIT_R_REASON, JIT_EXIT_SLOT, 0));
+  a64(&e, a64_b((int32_t)a64_words_to(&e, j->exit)));
+
+  /* A computed branch to W0: the jump cache, or the dispatcher. */
+  j->indirect = e.p;
+  a64(&e, a64_ubfm_x(16, 0, 2, 2 + JIT_JC_BITS - 1));
+  a64(&e, a64_add_x_sr(16, JIT_R_JC, 16, 4));
+  a64(&e, a64_ldp_x(17, 16, 16, 0));
+  a64(&e, a64_eor_x(17, 17, 0));
+  cbnz = e.p;
+  a64(&e, a64_cbnz_x(17, 0));
+  a64(&e, a64_br(16));
+  (void)a64_patch(cbnz, e.p);
+  a64(&e, a64_mov(JIT_R_PC, 0));
+  a64(&e, a64_movz(JIT_R_REASON, JIT_EXIT_INDIRECT, 0));
+  a64(&e, a64_b((int32_t)a64_words_to(&e, j->exit)));
+
+  /* "check": log_store(c, W26, W27), everything kept. */
+  j->log = e.p;
+  a64(&e, a64_stp_x_pre(0, 1, A64_SP, -160));
+  for (unsigned k = 2; k < 18; k += 2)
+    a64(&e, a64_stp_x(k, k + 1, A64_SP, (int)(8 * k)));
+  a64(&e, a64_mrs_nzcv(16));
+  a64(&e, a64_stp_x(30, 16, A64_SP, 144));
+  a64(&e, a64_mov_x(0, JIT_R_CTX));
+  a64(&e, a64_mov(1, JIT_R_PC));
+  a64(&e, a64_mov(2, JIT_R_EXTRA));
+  a64(&e, a64_ldr_x_imm(16, JIT_R_JIT, offsetof(jit_t, log_fn)));
+  a64(&e, a64_blr(16));
+  a64(&e, a64_ldp_x(30, 16, A64_SP, 144));
+  a64(&e, a64_msr_nzcv(16));
+  for (unsigned k = 16; k >= 2; k -= 2)
+    a64(&e, a64_ldp_x(k, k + 1, A64_SP, (int)(8 * k)));
+  a64(&e, a64_ldp_x_post(0, 1, A64_SP, 160));
+  a64(&e, a64_ret());
+
+  /* A SWI from a block (c.jitgen swi_inline): W26 its address, W27 its
+   * number, X30 where to go on.  The guest state goes to the arm_cpu_t as
+   * at an exit, swi_from_jit runs the SWI (and may run anything: the
+   * bridge, another block), and if it says so the state is reloaded and
+   * the block goes on; else the block is left for the dispatcher at
+   * cpu->pc, as a computed branch. */
+  j->swi = e.p;
+  a64(&e, a64_stp_x_pre(29, 30, A64_SP, -16));
+  for (unsigned k = 0; k < 14; k += 2)
+    a64(&e, a64_stp_w(JIT_HREG(k), JIT_HREG(k + 1), JIT_R_CTX, (int)(4 * k)));
+  a64(&e, a64_str_w_imm(JIT_HREG(14), JIT_R_CTX, 56));
+  a64(&e, a64_str_w_imm(JIT_R_PC, JIT_R_CTX, offsetof(arm_cpu_t, pc)));
+  a64(&e, a64_mrs_nzcv(0));
+  a64(&e, a64_ldr_w_imm(16, JIT_R_CTX, offsetof(arm_cpu_t, cpsr)));
+  (void)a64_bitmask32(0x0FFFFFFFu, &immr, &imms);
+  a64(&e, a64_log_imm(A64_AND, 16, 16, immr, imms));
+  a64(&e, a64_log_sr(A64_ORR, false, 16, 16, 0, A64_LSL, 0));
+  a64(&e, a64_str_w_imm(16, JIT_R_CTX, offsetof(arm_cpu_t, cpsr)));
+  a64(&e, a64_str_x_imm(JIT_R_STEPS, JIT_R_CTX, offsetof(arm_cpu_t, steps)));
+  a64(&e, a64_mov_x(0, JIT_R_CTX));
+  a64(&e, a64_mov(1, JIT_R_EXTRA));
+  a64(&e, a64_mov_x(2, JIT_R_JIT));
+  a64(&e, a64_ldr_x_imm(16, JIT_R_JIT, offsetof(jit_t, swi_fn)));
+  a64(&e, a64_blr(16));
+  /* Back: the state as the SWI left it, into the registers. */
+  a64(&e, a64_ldr_x_imm(JIT_R_STEPS, JIT_R_CTX, offsetof(arm_cpu_t, steps)));
+  a64(&e, a64_ldr_w_imm(16, JIT_R_CTX, offsetof(arm_cpu_t, cpsr)));
+  (void)a64_bitmask32(0xF0000000u, &immr, &imms);
+  a64(&e, a64_log_imm(A64_AND, 16, 16, immr, imms));
+  a64(&e, a64_msr_nzcv(16));
+  for (unsigned k = 0; k < 14; k += 2)
+    a64(&e, a64_ldp_w(JIT_HREG(k), JIT_HREG(k + 1), JIT_R_CTX, (int)(4 * k)));
+  a64(&e, a64_ldr_w_imm(JIT_HREG(14), JIT_R_CTX, 56));
+  a64(&e, a64_ldp_x_post(29, 30, A64_SP, 16));
+  cbnz = e.p;
+  a64(&e, a64_cbnz(0, 0));
+  a64(&e, a64_ret());
+  (void)a64_patch(cbnz, e.p);
+  a64(&e, a64_ldr_w_imm(JIT_R_PC, JIT_R_CTX, offsetof(arm_cpu_t, pc)));
+  a64(&e, a64_movz(JIT_R_REASON, JIT_EXIT_INDIRECT, 0));
+  a64(&e, a64_b((int32_t)a64_words_to(&e, j->exit)));
+
+  /* probe(at): reads a byte; if that faults, on_fault goes on at
+   * probe_fail, so 0 means it cannot be read. */
+  j->probe = (int (*)(const void *))(uintptr_t)e.p;
+  a64(&e, a64_ldrb_imm(0, 0, 0));
+  a64(&e, a64_movz(0, 1, 0));
+  a64(&e, a64_ret());
+  j->probe_fail = e.p;
+  a64(&e, a64_movz(0, 0, 0));
+  a64(&e, a64_ret());
+
+  j->log_fn = log_store;
+  j->swi_fn = swi_from_jit;
+  j->code_next = j->code + STUB_BYTES / 4;
+}
+
+/* ---- Blocks ------------------------------------------------------------- */
+
+static inline uint32_t hash_of(uint32_t pc)
+{
+  return (pc >> 2) & ((1u << HASH_BITS) - 1);
+}
+
+static block_t *lookup(jit_t *j, uint32_t pc, bool r26)
+{
+  for (uint32_t k = j->hash[hash_of(pc)]; k != 0; k = j->blocks[k - 1].hash_next)
+    if (j->blocks[k - 1].pc == pc && j->blocks[k - 1].r26 == r26)
+      return &j->blocks[k - 1];
+  return NULL;
+}
+
+static inline uint32_t index_of(const jit_t *j, const block_t *b)
+{
+  return (uint32_t)(b - j->blocks);
+}
+
+static const uint32_t *host_of(const jit_t *j, const block_t *b)
+{
+  return j->code + b->host;
+}
+
+/* The code map's bytes for a block's words: set, or clear. */
+static void map_block(jit_t *j, const block_t *b, uint8_t v)
+{
+  for (uint32_t g = b->pc >> JIT_GRANULE; g <= (b->end - 1) >> JIT_GRANULE; g++)
+    j->codemap[g] = v;
+}
+
+/* Everything thrown away: the code area, the blocks, the slots, the
+ * tables. */
+static void flush(jit_t *j)
+{
+  for (uint32_t k = 0; k < j->nblocks; k++) {
+    j->pages[j->blocks[k].pc >> 12] = 0;
+    j->hash[hash_of(j->blocks[k].pc)] = 0;
+    if (j->blocks[k].n != 0)
+      map_block(j, &j->blocks[k], 0);
+  }
+  memset(j->jc, 0xFF, sizeof(jit_jc_t) << JIT_JC_BITS);
+  j->nblocks = 0;
+  j->nslots = 0;
+  j->code_next = j->code + STUB_BYTES / 4;
+  j->gen++;
+  j->stats.flushes++;
+}
+
+/* One block thrown away: nothing reaches it again. */
+static void kill_block(jit_t *j, block_t *b)
+{
+  uint32_t  me = index_of(j, b) + 1, *link;
+  jit_jc_t *jc;
+
+  if (b->dead)
+    return;
+  b->dead = 1;
+  for (link = &j->hash[hash_of(b->pc)]; *link != 0; link = &j->blocks[*link - 1].hash_next)
+    if (*link == me) {
+      *link = b->hash_next;
+      break;
+    }
+  for (link = &j->pages[b->pc >> 12]; *link != 0; link = &j->blocks[*link - 1].page_next)
+    if (*link == me) {
+      *link = b->page_next;
+      break;
+    }
+  /* Its 64-byte pieces of the code map, then those still holding the
+   * words of the blocks left on its page. */
+  if (b->n != 0) {
+    map_block(j, b, 0);
+    for (uint32_t k = j->pages[b->pc >> 12]; k != 0; k = j->blocks[k - 1].page_next)
+      map_block(j, &j->blocks[k - 1], 1);
+  }
+  for (uint32_t s = b->incoming; s != 0; s = j->slots[s - 1].next)
+    j->slots[s - 1].host = (uint64_t)(uintptr_t)j->slot_stub;
+  b->incoming = 0;
+  jc = &j->jc[(b->pc >> 2) & ((1u << JIT_JC_BITS) - 1)];
+  if (jc->tag == b->pc)
+    jc->tag = ~0ull;
+  j->stats.thrown_away++;
+}
+
+/* Code from the n bytes at a is thrown away. */
+static void code_written(jit_t *j, uint32_t a, uint32_t n)
+{
+  uint32_t first = a >> 12, last = (uint32_t)(((uint64_t)a + n - 1) >> 12), killed = 0;
+
+  if (n == 0)
+    return;
+  for (uint32_t page = first; page <= last && page < (1u << 20); page++) {
+    uint32_t k = j->pages[page];
+    while (k != 0) {
+      block_t *b = &j->blocks[k - 1];
+      k = b->page_next;
+      if (b->pc < a + n && a < b->end) {
+        kill_block(j, b);
+        killed++;
+      }
+    }
+  }
+  j->cw_a[j->cw_count & 31] = a;
+  j->cw_n[j->cw_count & 31] = n;
+  j->cw_killed[j->cw_count & 31] = killed;
+  j->cw_count++;
+}
+
+static jit_slot_t *new_slot(void *ctx, uint32_t pc)
+{
+  jit_t      *j = ctx;
+  jit_slot_t *s;
+
+  if (j->nslots >= MAX_SLOTS)
+    return NULL;
+  s = &j->slots[j->nslots++];
+  s->host = (uint64_t)(uintptr_t)j->slot_stub;
+  s->pc = pc;
+  s->next = 0;
+  return s;
+}
+
+static void link_slot(jit_t *j, jit_slot_t *s, block_t *b)
+{
+  s->host = (uint64_t)(uintptr_t)host_of(j, b);
+  s->next = b->incoming;
+  b->incoming = (uint32_t)(s - j->slots) + 1;
+}
+
+/* A block's record, put in the hash table, and (if translated) in its
+ * page's list and the code map. */
+static block_t *record(jit_t *j, uint32_t pc, const jitgen_out_t *out, const uint32_t *at)
+{
+  block_t *b = &j->blocks[j->nblocks++];
+
+  memset(b, 0, sizeof *b);
+  b->pc = pc;
+  b->n = (uint16_t)out->n;
+  b->end = pc + 4 * (out->n != 0 ? out->n : 1);
+  b->host = (uint32_t)(at - j->code);
+  if (out->n != 0)
+    memcpy(b->off, out->off, sizeof b->off);
+  b->hash_next = j->hash[hash_of(pc)];
+  j->hash[hash_of(pc)] = j->nblocks;
+  /* A block the interpreter runs is not in the page's list or the code
+   * map: it reads the word again each time, so a store there changes
+   * nothing of it (BASIC's SYS writes its SWI into SWICODE each time,
+   * Programmer.BASIC s.Stmt2 SYSCALL). */
+  if (out->n != 0) {
+    b->page_next = j->pages[pc >> 12];
+    j->pages[pc >> 12] = j->nblocks;
+    map_block(j, b, 1);
+  }
+  j->stats.blocks++;
+  return b;
+}
+
+/* The block for guest address pc, made, and with it up to BATCH - 1 of
+ * the blocks its direct exits go to on the same page, which are read as
+ * safely as its own words: every change of the code area's protection is
+ * two OS_VM calls, each a TLB invalidate and a cache clean for every page
+ * it covers, so a batch shares one pair.  Its words are read first (which
+ * may fault, before anything here has changed); the code is made in the
+ * staging area and copied into the code area; with "on", the batch's exit
+ * slots are linked to whatever blocks there now are for them. */
+static block_t *translate(jit_t *j, arm_cpu_t *c, uint32_t pc)
+{
+  uint32_t     queue[BATCH], words[JITGEN_MAX], slot0, page = pc & ~0xFFFu;
+  unsigned     nq = 0, taken = 0;
+  jitgen_env_t env;
+  uint32_t    *at0, *sp;
+  block_t     *first = NULL;
+
+  for (unsigned k = 0; k < (0x1000u - (pc & 0xFFFu)) / 4 && k < JITGEN_MAX; k++)
+    words[k] = *(volatile const uint32_t *)(c->memory + pc + 4 * k);
+  if (j->nblocks + BATCH > MAX_BLOCKS || j->nslots + BATCH * SLOTS_SPARE > MAX_SLOTS ||
+      j->code_end - j->code_next < (ptrdiff_t)(BATCH * BLOCK_WORDS))
+    flush(j);
+  env.exit = j->exit;
+  env.indirect = j->indirect;
+  env.log = j->log;
+  env.check = j->mode == JIT_CHECK;
+  env.limited = j->limit != 0;
+  env.limit = offsetof(jit_t, limit);
+  env.slot = new_slot;
+  env.ctx = j;
+  env.r26 = c->r26;
+  env.cpsr_off = offsetof(arm_cpu_t, cpsr);
+  env.swi = j->mode == JIT_ON ? j->swi : NULL;
+  at0 = j->code_next;
+  sp = j->staging;
+  slot0 = j->nslots;
+  queue[nq++] = pc;
+  while (taken < nq) {
+    uint32_t     p = queue[taken++], slots_before = j->nslots;
+    unsigned     count = (0x1000u - (p & 0xFFFu)) / 4;
+    jitgen_out_t out;
+    a64_t        e;
+    bool         ok;
+
+    if (p != pc) {
+      if (lookup(j, p, env.r26) != NULL)
+        continue;
+      for (unsigned k = 0; k < count && k < JITGEN_MAX; k++)
+        words[k] = *(volatile const uint32_t *)(c->memory + p + 4 * k);
+    }
+    if (count > JITGEN_MAX)
+      count = JITGEN_MAX;
+    e.p = e.start = sp;
+    e.end = sp + BLOCK_WORDS;
+    e.delta = (at0 + (sp - j->staging)) - sp;
+    e.full = false;
+    ok = jitgen_block(&env, &e, p, words, count, &out);
+    if (!ok || out.n == 0) {
+      /* Nothing translated, or it did not fit: the interpreter runs it.
+       * Slots taken by a block that did not fit are given back. */
+      j->nslots = slots_before;
+      e.p = sp;
+      e.full = false;
+      out.n = 0;
+      jitgen_interpret(&env, &e, p);
+      if (!ok)
+        j->stats.interpreted++;
+    }
+    {
+      block_t *b = record(j, p, &out, at0 + (sp - j->staging));
+      b->r26 = env.r26;
+      b->orig = *(volatile const uint32_t *)(c->memory + p);
+      if (first == NULL)
+        first = b;
+    }
+    sp += ((unsigned)(e.p - sp) + 3) & ~3u;
+    /* Its direct exits on this page, to be made too. */
+    for (uint32_t s = slots_before; s < j->nslots && nq < BATCH; s++) {
+      uint32_t t = j->slots[s].pc;
+      bool     queued = false;
+      if ((t & ~0xFFFu) != page || lookup(j, t, env.r26) != NULL)
+        continue;
+      for (unsigned q = 0; q < nq; q++)
+        queued = queued || queue[q] == t;
+      if (!queued)
+        queue[nq++] = t;
+    }
+  }
+  code_protect(at0, at0 + (sp - j->staging), VM_READ | VM_WRITE);
+  memcpy(at0, j->staging, 4 * (size_t)(sp - j->staging));
+  code_protect(at0, at0 + (sp - j->staging), VM_READ | VM_EXECUTE);
+  j->code_next = at0 + (sp - j->staging);
+  j->batches++;
+  if (j->mode == JIT_ON)
+    for (uint32_t s = slot0; s < j->nslots; s++) {
+      block_t *b = lookup(j, j->slots[s].pc, env.r26);
+      if (b != NULL)
+        link_slot(j, &j->slots[s], b);
+    }
+  return first;
+}
+
+/* ---- "check" ------------------------------------------------------------ */
+
+static void log_into(arm_cpu_t *c, store_log_t *l, uint32_t a, uint32_t n)
+{
+  jit_t       *j = jit_of(c);
+  log_entry_t *e;
+
+  if (l->count >= LOG_MAX || n > sizeof e->old) {
+    l->over = true;
+    return;
+  }
+  /* Memory that cannot be read is not logged: the store faults, in the
+   * translated code or the interpreter, as it would have. */
+  if (!j->probe((const void *)(c->memory + a)) || !j->probe((const void *)(c->memory + a + n - 1)))
+    return;
+  e = &l->e[l->count++];
+  e->a = a;
+  e->n = n;
+  memcpy(e->old, (const void *)(c->memory + a), n);
+}
+
+/* The translated code's stores (the log stub). */
+static void log_store(arm_cpu_t *c, uint32_t a, uint32_t n)
+{
+  log_into(c, &jit_of(c)->jlog, a, n);
+}
+
+static void report(jit_t *j, const char *line)
+{
+  long        r[10], handle;
+  char        name[200];
+  const char *var = "Translator$JITLog";
+
+  riscos_clear_regs(r);
+  r[0] = (long)var;
+  r[1] = (long)name;
+  r[2] = (long)sizeof name - 1;
+  if (riscos_swi(XOS_Bit | OS_ReadVarVal, r) & RISCOS_FLAG_V)
+    return;
+  name[r[2]] = 0;
+  riscos_clear_regs(r);
+  r[0] = 0xC3;                              /* OS_Find: open for update */
+  r[1] = (long)name;
+  if (riscos_swi(XOS_Bit | OS_Find, r) & RISCOS_FLAG_V) {
+    riscos_clear_regs(r);
+    r[0] = 0x83;                            /* or create it */
+    r[1] = (long)name;
+    if (riscos_swi(XOS_Bit | OS_Find, r) & RISCOS_FLAG_V)
+      return;
+  }
+  handle = r[0];
+  riscos_clear_regs(r);
+  r[0] = 2;                                 /* OS_Args 2: the extent; 1: the pointer there */
+  r[1] = handle;
+  (void)riscos_swi(XOS_Bit | OS_Args, r);
+  r[0] = 1;
+  (void)riscos_swi(XOS_Bit | OS_Args, r);
+  riscos_clear_regs(r);
+  r[0] = 2;                                 /* OS_GBPB 2: write at the pointer */
+  r[1] = handle;
+  r[2] = (long)line;
+  r[3] = (long)strlen(line);
+  (void)riscos_swi(XOS_Bit | OS_GBPB, r);
+  riscos_clear_regs(r);
+  r[1] = handle;
+  (void)riscos_swi(XOS_Bit | OS_Find, r);
+  (void)j;
+}
+
+static void set_check_variable(jit_t *j)
+{
+  char text[96];
+  long r[10];
+
+  snprintf(text, sizeof text, "%lu checked, %lu differed", (unsigned long)j->stats.checked,
+           (unsigned long)j->stats.differed);
+  if (j->stats.differed != 0)
+    snprintf(text + strlen(text), sizeof text - strlen(text), ", first at &%08X",
+             j->stats.first_difference);
+  riscos_clear_regs(r);
+  r[0] = (long)"Translator$JITCheck";
+  r[1] = (long)text;
+  r[2] = (long)strlen(text);
+  (void)riscos_swi(XOS_Bit | OS_SetVarVal, r);
+}
+
+/* What the byte at a would be after the translated code: what it wrote
+ * last there, else what was there before either ran. */
+static bool byte_after(const store_log_t *l, uint32_t a, uint8_t *v)
+{
+  bool found = false;
+
+  for (unsigned k = 0; k < l->count; k++)
+    if (a - l->e[k].a < l->e[k].n) {
+      *v = l->e[k].now[a - l->e[k].a];
+      found = true;
+    }
+  return found;
+}
+
+static bool byte_before(const store_log_t *l, uint32_t a, uint8_t *v)
+{
+  for (unsigned k = 0; k < l->count; k++)
+    if (a - l->e[k].a < l->e[k].n) {
+      *v = l->e[k].old[a - l->e[k].a];
+      return true;
+    }
+  return false;
+}
+
+/* The block run translated, then everything put back and the same
+ * instructions run by the interpreter; the interpreter's result stays. */
+static uint32_t check_block(jit_t *j, arm_cpu_t *c, const block_t *b)
+{
+  arm_cpu_t before = *c, after;
+  uint32_t  reason;
+  uint64_t  extra, extra2, todo;
+  char      line[256];
+  unsigned  differences = 0;
+  int       n;
+
+  j->jlog.count = 0;
+  j->jlog.over = false;
+  reason = j->enter(c, j, host_of(j, b));
+  after = *c;
+  extra = j->extra;
+  extra2 = j->extra2;
+  if (j->jlog.over)
+    return reason;                          /* too much to put back: the JIT's result stays */
+  for (unsigned k = 0; k < j->jlog.count; k++)
+    memcpy(j->jlog.e[k].now, (const void *)(c->memory + j->jlog.e[k].a), j->jlog.e[k].n);
+  for (unsigned k = j->jlog.count; k-- > 0;)
+    memcpy((void *)(c->memory + j->jlog.e[k].a), j->jlog.e[k].old, j->jlog.e[k].n);
+  *c = before;
+  todo = after.steps - before.steps;
+  j->ilog.count = 0;
+  j->ilog.over = false;
+  j->logging = true;
+  for (uint64_t k = 0; k < todo && !c->stop; k++)
+    arm_step(c);
+  j->logging = false;
+  j->extra = extra;
+  j->extra2 = extra2;
+  j->stats.checked++;
+
+  n = snprintf(line, sizeof line, "JIT check: block at &%08X, %u instructions:", b->pc, b->n);
+  for (unsigned k = 0; k < 15; k++)
+    if (c->r[k] != after.r[k]) {
+      differences++;
+      n += snprintf(line + n, sizeof line - (size_t)n, " R%u &%X not &%X", k, after.r[k], c->r[k]);
+    }
+  if (c->pc != after.pc || c->cpsr != after.cpsr || c->steps != after.steps) {
+    differences++;
+    n += snprintf(line + n, sizeof line - (size_t)n, " PC &%X CPSR &%X steps %lu, not &%X &%X %lu",
+                  after.pc, after.cpsr, (unsigned long)(after.steps - before.steps), c->pc,
+                  c->cpsr, (unsigned long)(c->steps - before.steps));
+  }
+  if (j->ilog.over)
+    differences++;
+  /* Every byte either wrote. */
+  for (int side = 0; side < 2 && n < (int)sizeof line - 40; side++) {
+    const store_log_t *l = side == 0 ? &j->jlog : &j->ilog;
+    for (unsigned k = 0; k < l->count; k++)
+      for (uint32_t x = 0; x < l->e[k].n; x++) {
+        uint32_t a = l->e[k].a + x;
+        uint8_t  live = *(const volatile uint8_t *)(c->memory + a), want;
+        if (!byte_after(&j->jlog, a, &want) && !byte_before(&j->ilog, a, &want))
+          continue;
+        if (live != want) {
+          differences++;
+          if (n < (int)sizeof line - 40)
+            n += snprintf(line + n, sizeof line - (size_t)n, " [&%X] &%02X not &%02X", a, want,
+                          live);
+        }
+      }
+  }
+  if (differences != 0) {
+    char words[200];
+    int  m = snprintf(words, sizeof words, "  words:");
+    if (j->stats.differed++ == 0)
+      j->stats.first_difference = b->pc;
+    snprintf(line + n, sizeof line - (size_t)n, "\n");
+    report(j, line);
+    for (unsigned k = 0; k < b->n && k < 16 && m < (int)sizeof words - 12; k++)
+      m += snprintf(words + m, sizeof words - (size_t)m, " %08X",
+                    *(volatile const uint32_t *)(c->memory + b->pc + 4 * k));
+    snprintf(words + m, sizeof words - (size_t)m, "\n");
+    report(j, words);
+    set_check_variable(j);
+  } else if ((j->stats.checked & 0xFFFF) == 0)
+    set_check_variable(j);
+  return reason;
+}
+
+/* ---- The interpreter's stores ------------------------------------------- */
+
+static void watch(arm_cpu_t *c, uint32_t a, unsigned n)
+{
+  jit_t *j = jit_of(c);
+
+  if (j->logging) {
+    /* "check": the interpreter is running a block again; what it
+     * throws away is the dispatcher's to do, after. */
+    log_into(c, &j->ilog, a, n);
+    return;
+  }
+  if (j->codemap[a >> JIT_GRANULE] != 0 ||
+      j->codemap[(uint32_t)((uint64_t)a + n - 1) >> JIT_GRANULE] != 0)
+    code_written(j, a, n);
+}
+
+/* ---- Faults ------------------------------------------------------------- */
+
+static void on_fault(int sig, siginfo_t *info, void *context);
+
+static void handlers(jit_t *j, bool ours)
+{
+  struct sigaction act;
+
+  memset(&act, 0, sizeof act);
+  if (ours) {
+    act.sa_sigaction = on_fault;
+    act.sa_flags = SA_SIGINFO;
+  } else
+    act.sa_handler = SIG_DFL;
+  (void)sigaction(SIGSEGV, &act, NULL);
+  (void)sigaction(SIGBUS, &act, NULL);
+  j->handlers = ours;
+}
+
+/* Back from the signal, in the task's own context: the bridge raises the
+ * error as for a fault in the interpreter (h.arm, fault). */
+static _Noreturn void fault_entry(arm_cpu_t *c, uint32_t number)
+{
+  c->hooks->fault(c, number);
+  for (;;)
+    ;
+}
+
+/* The block whose code holds host address at, if any. */
+static const block_t *block_at(const jit_t *j, uint64_t at)
+{
+  uint32_t lo = 0, hi = j->nblocks;
+  uint64_t base = (uint64_t)(uintptr_t)j->code;
+
+  if (at < base + STUB_BYTES || at >= (uint64_t)(uintptr_t)j->code_next)
+    return NULL;
+  while (hi - lo > 1) {
+    uint32_t mid = (lo + hi) / 2;
+    if (base + 4ull * j->blocks[mid].host <= at)
+      lo = mid;
+    else
+      hi = mid;
+  }
+  return hi > 0 ? &j->blocks[lo] : NULL;
+}
+
+static void on_fault(int sig, siginfo_t *info, void *context)
+{
+  jit_t         *j = (jit_t *)(uintptr_t)JIT_BASE;
+  ucontext_t    *uc = context;
+  mcontext_t    *m = &uc->uc_mcontext;
+  const block_t *b = j->magic == JIT_MAGIC ? block_at(j, m->pc) : NULL;
+  arm_cpu_t     *c;
+  uint32_t       words, k;
+
+  (void)sig;
+  (void)info;
+  if (j->magic == JIT_MAGIC && m->pc == (unsigned long)(uintptr_t)j->probe) {
+    m->pc = (unsigned long)(uintptr_t)j->probe_fail;
+    return;
+  }
+  if (b == NULL || b->n == 0) {
+    /* Not in translated code: as if the JIT had no handler.  The
+     * instruction faults again and the kernel gives the RISC OS error;
+     * the JIT puts its handlers back when it next runs. */
+    handlers(j, false);
+    return;
+  }
+  words = (uint32_t)((m->pc - (uint64_t)(uintptr_t)host_of(j, b)) / 4);
+  for (k = 0; k + 1 < b->n && b->off[k + 1] <= words; k++)
+    ;
+  c = (arm_cpu_t *)(uintptr_t)m->regs[JIT_R_CTX];
+  for (unsigned r = 0; r < 15; r++)
+    c->r[r] = (uint32_t)m->regs[JIT_HREG(r)];
+  c->cpsr = (c->cpsr & 0x0FFFFFFFu) | ((uint32_t)m->pstate & 0xF0000000u);
+  c->steps = m->regs[JIT_R_STEPS] + k;
+  c->pc = b->pc + 4 * k;
+  c->next = c->pc + 4;
+  m->regs[0] = (unsigned long)(uintptr_t)c;
+  m->regs[1] = 0x80000002u;                 /* abort on data transfer (hdr.NewErrors) */
+  m->pc = (unsigned long)(uintptr_t)fault_entry;
+}
+
+/* ---- A SWI from a block --------------------------------------------------- */
+
+/* The SWI at c->pc, run as arm_step would (c.arm op_svc: the hook with
+ * pc and next set).  0: the block may go on at the next instruction,
+ * which is so when the SWI returned there, ended nothing, changed no
+ * mode or configuration, and nothing translated was thrown away or
+ * changed meanwhile (an OS_File load of code, a module another task
+ * loaded, this block itself).  Anything else is the dispatcher's: 1. */
+static int swi_from_jit(arm_cpu_t *c, uint32_t number, jit_t *j)
+{
+  uint32_t pc = c->pc, after = (pc + 4) & c->pc_mask, mode = c->cpsr & ARM_PSR_MODE;
+  uint32_t gen = j->gen, shared = j->shared_gen != NULL ? *j->shared_gen : 0;
+  uint64_t thrown = j->stats.thrown_away;
+  bool     r26 = c->r26;
+
+  if ((++j->swis_inline & 0xFFFF) == 0)
+    publish(j, c);                          /* a task polling the Wimp never passes the dispatcher now */
+  c->next = after;
+  c->hooks->swi(c, number & 0xFFFFFFu);
+  c->pc = c->next;
+  c->steps++;
+  if (c->stop || c->pc != after || (c->cpsr & ARM_PSR_MODE) != mode || c->r26 != r26 ||
+      c->data26 || j->gen != gen || j->stats.thrown_away != thrown ||
+      (j->shared_gen != NULL && *j->shared_gen != shared) || j->mode != JIT_ON ||
+      (j->limit != 0 && c->steps >= j->limit)) {
+    j->swis_left++;
+    return 1;
+  }
+  return 0;
+}
+
+/* ---- The dispatcher ----------------------------------------------------- */
+
+
+/* What was translated from the shared area goes when another task
+ * changes code there (area_t code_gen). */
+static void area_check(jit_t *j)
+{
+  uint32_t now = *j->shared_gen;
+
+  if (now == j->seen_shared_gen)
+    return;
+  j->seen_shared_gen = now;
+  j->area_flushes++;
+  for (uint32_t k = 0; k < j->nblocks; k++)
+    if (!j->blocks[k].dead && j->blocks[k].pc >= 0x02000000u && j->blocks[k].pc < 0x03000000u)
+      kill_block(j, &j->blocks[k]);
+}
+
+/* Translator$JITStats_<task>, for the board: what the dispatcher has
+ * seen (ReadMe, "The JIT"). */
+static void publish(jit_t *j, const arm_cpu_t *c)
+{
+  char     text[512], name[40];
+  long     r[10];
+  int      n;
+  uint64_t steps = c->steps, translated = steps > j->interpreted ? steps - j->interpreted : 0;
+
+  snprintf(name, sizeof name, "Translator$JITStats_%u", j->id);
+  n = snprintf(text, sizeof text,
+           "%s: instructions %lu, translated %lu (%lu%%); passes %lu, blocks %lu in %lu batches, "
+           "flushes %lu, thrown away %lu, exits: slot %lu, computed %lu, interpreter %lu+%lu, "
+           "code written %lu; synchronised %lu, area changed %lu; interpreted because:",
+           j->mode == JIT_CHECK ? "check" : "on", (unsigned long)steps, (unsigned long)translated,
+           (unsigned long)(steps != 0 ? translated * 100 / steps : 0),
+           (unsigned long)j->passes, (unsigned long)j->stats.blocks, (unsigned long)j->batches,
+           (unsigned long)j->stats.flushes, (unsigned long)j->stats.thrown_away,
+           (unsigned long)j->exits[JIT_EXIT_SLOT], (unsigned long)j->exits[JIT_EXIT_INDIRECT],
+           (unsigned long)j->exits[0], (unsigned long)j->exits[JIT_EXIT_INTERP],
+           (unsigned long)j->exits[JIT_EXIT_CODE], (unsigned long)j->syncs,
+           (unsigned long)j->area_flushes);
+  for (unsigned k = 0; k < CAUSES && n < (int)sizeof text - 32; k++)
+    if (j->causes[k] != 0)
+      n += snprintf(text + n, sizeof text - (size_t)n, " %s %lu", cause_name[k],
+                    (unsigned long)j->causes[k]);
+  if (n < (int)sizeof text - 48)
+    n += snprintf(text + n, sizeof text - (size_t)n, "; swis in blocks %lu (left %lu)",
+                  (unsigned long)j->swis_inline, (unsigned long)j->swis_left);
+  if (j->mode == JIT_CHECK && n < (int)sizeof text - 48)
+    n += snprintf(text + n, sizeof text - (size_t)n, "; checked %lu, differed %lu",
+                  (unsigned long)j->stats.checked, (unsigned long)j->stats.differed);
+  riscos_clear_regs(r);
+  r[0] = (long)name;
+  r[1] = (long)text;
+  r[2] = (long)strlen(text);
+  (void)riscos_swi(XOS_Bit | OS_SetVarVal, r);
+}
+
+static void run(arm_cpu_t *c)
+{
+  jit_t      *j = jit_of(c);
+  jit_slot_t *link = NULL;
+  uint32_t    link_gen = 0;
+  bool        indirect = false;
+
+  /* Called from the kernel (EL1), in a native caller's thread: a vector
+   * claimant or a service run in the caller's own thread (c.host
+   * run_vector, service).  Translated code is the task's, executable at
+   * EL0 only (PXN at EL1: an instruction abort at the code area's start,
+   * 11/11/2026 with NetSurf), so the interpreter runs it.  The kernel's
+   * stacks are in the upper half, a task's in the lower. */
+  if ((uintptr_t)__builtin_frame_address(0) >> 63) {
+    uint64_t before = c->steps;
+    arm_interpret(c);
+    j->interpreted += c->steps - before;
+    return;
+  }
+  if (!j->handlers)
+    handlers(j, true);
+  j->logging = false;                       /* a fault may have left "check" half done */
+  while (!c->stop) {
+    block_t *b;
+    uint32_t reason;
+
+    if (j->limit != 0 && c->steps >= j->limit)
+      break;
+    if (c->data26) {
+      arm_step(c);                          /* address exceptions are the interpreter's */
+      j->interpreted++;
+      link = NULL;
+      indirect = false;
+      continue;
+    }
+    if (j->shared_gen != NULL)
+      area_check(j);
+    b = lookup(j, c->pc, c->r26);
+    if (b == NULL)
+      b = translate(j, c, c->pc);
+    if (j->mode == JIT_ON) {
+      if (link != NULL && link_gen == j->gen)
+        link_slot(j, link, b);
+      if (indirect) {
+        jit_jc_t *jc = &j->jc[(c->pc >> 2) & ((1u << JIT_JC_BITS) - 1)];
+        jc->tag = c->pc;
+        jc->host = (uint64_t)(uintptr_t)host_of(j, b);
+      }
+    }
+    link = NULL;
+    indirect = false;
+    if ((++j->passes & 0xFFFF) == 0)
+      publish(j, c);
+    if (b->n == 0) {
+      j->exits[0]++;
+      j->causes[cause_of(c)]++;
+      j->interpreted++;
+      arm_step(c);
+      continue;
+    }
+    reason = j->mode == JIT_CHECK ? check_block(j, c, b) : j->enter(c, j, host_of(j, b));
+    if (reason < 5)
+      j->exits[reason]++;
+    switch (reason) {
+    case JIT_EXIT_SLOT:
+      link = (jit_slot_t *)(uintptr_t)j->extra;
+      link_gen = j->gen;
+      break;
+    case JIT_EXIT_INDIRECT:
+      indirect = true;
+      break;
+    case JIT_EXIT_INTERP:
+      j->causes[cause_of(c)]++;
+      j->interpreted++;
+      arm_step(c);
+      break;
+    case JIT_EXIT_CODE:
+      code_written(j, (uint32_t)j->extra, (uint32_t)j->extra2);
+      break;
+    default:
+      break;
+    }
+  }
+}
+
+/* ---- The interface ------------------------------------------------------ */
+
+jit_mode_t jit_mode_from_variable(jit_mode_t def)
+{
+  long r[10];
+  char value[16];
+
+  riscos_clear_regs(r);
+  r[0] = (long)"Translator$JIT";
+  r[1] = (long)value;
+  r[2] = (long)sizeof value - 1;
+  if (riscos_swi(XOS_Bit | OS_ReadVarVal, r) & RISCOS_FLAG_V)
+    return def;
+  if (r[2] < 0 || r[2] >= (long)sizeof value)
+    return def;
+  value[r[2]] = 0;
+  /* What it says, without spaces round it. */
+  for (long k = r[2]; k > 0 && (unsigned char)value[k - 1] <= ' '; k--)
+    value[k - 1] = 0;
+  if (strcasecmp(value, "on") == 0)
+    return JIT_ON;
+  if (strcasecmp(value, "off") == 0)
+    return JIT_OFF;
+  if (strcasecmp(value, "check") == 0)
+    return JIT_CHECK;
+  return def;
+}
+
+/* The task's JIT, made the first time. */
+/* Why the last make failed, for Translator$JITFailed. */
+static void failed(const char *why)
+{
+  char text[96];
+  long r[10];
+
+  riscos_clear_regs(r);
+  r[0] = 5;                                 /* OS_Process 5: this task */
+  (void)riscos_swi(XOS_Bit | OS_Process, r);
+  snprintf(text, sizeof text, "task %ld: %s", r[0], why);
+  riscos_clear_regs(r);
+  r[0] = (long)"Translator$JITFailed";
+  r[1] = (long)text;
+  r[2] = (long)strlen(text);
+  (void)riscos_swi(XOS_Bit | OS_SetVarVal, r);
+}
+
+/* The task's JIT, made the first time, or made again (fresh, for a new
+ * program: a task that a program was chained into may still have the
+ * range of the one before, translated from code that is no longer
+ * there). */
+static jit_t *make(bool fresh)
+{
+  jit_t *j = (jit_t *)(uintptr_t)JIT_BASE;
+  long   r[10];
+
+  riscos_clear_regs(r);
+  r[0] = 5;                                 /* OS_VM 5: what is there */
+  r[1] = (long)JIT_BASE;
+  if (riscos_swi(XOS_Bit | OS_VM, r) & RISCOS_FLAG_V) {
+    char why[80];
+    snprintf(why, sizeof why, "OS_VM 5: %.60s", ((const _kernel_oserror *)r[0])->errmess);
+    failed(why);
+    return NULL;                            /* not a task */
+  }
+  if (!fresh && r[0] == 2 && j->magic == JIT_MAGIC)
+    return j;
+  if (r[0] != 0 && !vm(1, JIT_BASE, JIT_SIZE, 0)) {
+    failed("OS_VM could not release the range there was");
+    return NULL;
+  }
+  if (!vm(0, JIT_BASE, JIT_SIZE, VM_FIXED)) {
+    failed("OS_VM could not reserve the range");
+    return NULL;
+  }
+  if (!vm(2, JIT_BASE, OFF_CODE, VM_READ | VM_WRITE) ||
+      !vm(2, JIT_BASE + OFF_CODE, CODE_SIZE, VM_READ | VM_WRITE) ||
+      !vm(2, JIT_BASE + OFF_CODEMAP, JIT_SIZE - OFF_CODEMAP, VM_READ | VM_WRITE)) {
+    (void)vm(1, JIT_BASE, JIT_SIZE, 0);
+    failed("OS_VM could not commit the range");
+    return NULL;
+  }
+  j->code = (uint32_t *)(uintptr_t)(JIT_BASE + OFF_CODE);
+  j->code_end = j->code + CODE_SIZE / 4;
+  j->hash = (uint32_t *)(uintptr_t)(JIT_BASE + OFF_HASH);
+  j->jc = (jit_jc_t *)(uintptr_t)(JIT_BASE + OFF_JC);
+  j->pages = (uint32_t *)(uintptr_t)(JIT_BASE + OFF_PAGES);
+  j->codemap = (uint8_t *)(uintptr_t)(JIT_BASE + OFF_CODEMAP);
+  j->staging = (uint32_t *)(uintptr_t)(JIT_BASE + OFF_STAGING);
+  riscos_clear_regs(r);
+  r[0] = 5;                                 /* OS_Process 5: this task */
+  if ((riscos_swi(XOS_Bit | OS_Process, r) & RISCOS_FLAG_V) == 0)
+    j->id = (uint32_t)r[0];
+  j->blocks = (block_t *)(uintptr_t)(JIT_BASE + OFF_BLOCKS);
+  j->slots = (jit_slot_t *)(uintptr_t)(JIT_BASE + OFF_SLOTS);
+  memset(j->jc, 0xFF, sizeof(jit_jc_t) << JIT_JC_BITS);
+  make_stubs(j);
+  code_protect(j->code, j->code_end, VM_READ | VM_EXECUTE);
+  j->magic = JIT_MAGIC;
+  return j;
+}
+
+bool jit_attach(arm_cpu_t *c, jit_mode_t mode, volatile uint32_t *shared_gen, bool fresh)
+{
+  jit_t *j;
+
+  if (mode == JIT_OFF) {
+    c->runner = NULL;
+    c->store_watch = NULL;
+    c->jit = NULL;
+    return true;
+  }
+  if ((j = make(fresh)) == NULL)
+    return false;
+  if (j->mode != mode && j->nblocks != 0)
+    flush(j);                               /* "check" code logs its stores; "on" code does not */
+  j->mode = mode;
+  j->shared_gen = shared_gen;
+  if (shared_gen != NULL)
+    j->seen_shared_gen = *shared_gen;
+  c->jit = j;
+  c->runner = run;
+  c->store_watch = watch;
+  publish(j, c);                            /* Translator$JITStats_<task>: it has one */
+  return true;
+}
+
+void jit_task_ending(arm_cpu_t *c)
+{
+  jit_t *j = jit_of(c);
+
+  if (j == NULL || j->magic != JIT_MAGIC)
+    return;
+  publish(j, c);
+  if (j->mode == JIT_CHECK)
+    set_check_variable(j);
+}
+
+void jit_code_changed(arm_cpu_t *c, uint32_t a, uint32_t n)
+{
+  jit_t *j = jit_of(c);
+
+  if (j == NULL)
+    return;
+  j->syncs++;
+  if (n == 0)
+    flush(j);
+  else
+    code_written(j, a, n);
+  if (j->shared_gen != NULL && (n == 0 || (a < 0x03000000u && a + n > 0x02000000u))) {
+    __atomic_add_fetch(j->shared_gen, 1, __ATOMIC_SEQ_CST);
+    j->seen_shared_gen = *j->shared_gen;
+  }
+}
+
+void jit_area_changed(arm_cpu_t *c, uint32_t a, uint32_t n)
+{
+  jit_t *j = jit_of(c);
+
+  if (j == NULL)
+    return;
+  code_written(j, a, n);
+  if (j->shared_gen != NULL) {
+    __atomic_add_fetch(j->shared_gen, 1, __ATOMIC_SEQ_CST);
+    j->seen_shared_gen = *j->shared_gen;
+  }
+}
+
+void jit_set_limit(arm_cpu_t *c, uint64_t limit)
+{
+  jit_t *j = jit_of(c);
+
+  if (j != NULL)
+    j->limit = limit;
+}
+
+void jit_abort_info(const arm_cpu_t *c, char *out, unsigned n)
+{
+  const jit_t *j = jit_of(c);
+  uint32_t     pc = c->pc, cur, onpage = 0, found = 0, walk;
+  const block_t *cover = NULL, *exact;
+
+  if (j == NULL || j->magic != JIT_MAGIC) { if (n) out[0] = 0; return; }
+  cur = *(volatile const uint32_t *)(c->memory + (pc & ~3u));
+  exact = lookup((jit_t *)j, pc, c->r26);
+  for (uint32_t k = 0; k < j->nblocks; k++) {
+    const block_t *b = &j->blocks[k];
+    if (b->n != 0 && b->r26 == c->r26 && b->pc <= pc && pc < b->end) { cover = b; break; }
+  }
+  /* code_written's path: the page list.  Is the covering block on it? */
+  for (walk = j->pages[pc >> 12]; walk != 0 && onpage < 100000; walk = j->blocks[walk - 1].page_next) {
+    onpage++;
+    if (cover != NULL && &j->blocks[walk - 1] == cover) found = 1;
+  }
+  snprintf(out, n, "cm%u ex%u pl%u %s", j->codemap[pc >> JIT_GRANULE], exact != NULL, onpage,
+           cover == NULL ? "-" : found ? "on" : "OFF");
+  (void)cur;
+  if (cover)
+    snprintf(out + strlen(out), n - strlen(out), " blk %X..%X n%u d%u %s", cover->pc, cover->end,
+             cover->n, cover->dead,
+             cover->orig == *(volatile const uint32_t *)(c->memory + cover->pc) ? "fresh" : "STALE");
+  snprintf(out + strlen(out), n - strlen(out), "; cw %u:", j->cw_count);
+  for (uint32_t k = j->cw_count > 8 ? j->cw_count - 8 : 0; k < j->cw_count && strlen(out) + 24 < n; k++)
+    snprintf(out + strlen(out), n - strlen(out), " %X+%X/%u", j->cw_a[k & 31], j->cw_n[k & 31],
+             j->cw_killed[k & 31]);
+}
+
+bool jit_stats(const arm_cpu_t *c, jit_stats_t *out)
+{
+  const jit_t *j = jit_of(c);
+
+  if (j == NULL)
+    return false;
+  *out = j->stats;
+  return true;
+}

@@ -25,8 +25,10 @@
 #include "epoll.h"
 #include "cpu.h"
 #include "input.h"
+#include "inputword.h"
 #include "osbyte.h"
 #include "process.h"
+#include "modcall.h"
 #include "output.h"
 #include "kmessages.h"
 #include "sched.h"
@@ -101,12 +103,20 @@ static bool put(int c)
  * the buffer full, and is told. */
 bool input_insert(int c)
 {
-  uint64_t state = spinlock_acquire(&lock);
-  bool     woken = false, room = true;
+  uint64_t state;
+  bool     woken = false, room = true, escaped = false;
+
+  /* The key handler sees it first and may claim it (OS_InstallKeyHandler,
+   * below).  Outside the lock: the handler is a module's code and may do
+   * anything, including reading the buffer. */
+  if (input_key_claimed(c))
+    return true;
+  state = spinlock_acquire(&lock);
 
   if (c == osbyte_variable(OSBYTE_ESCAPE_CHAR) && osbyte_variable(OSBYTE_ESCAPE_ACTION) == 0) {
     if (!(osbyte_variable(OSBYTE_ESCAPE_BREAK) & 1)) {
       escape = true;
+      escaped = true;
       wake_all();
     }
   } else {
@@ -114,8 +124,12 @@ bool input_insert(int c)
     woken = room;
   }
   spinlock_release(&lock, state);
-  if (woken)
-    epoll_changed();                      /* a terminal descriptor is readable */
+  /* A terminal descriptor is readable: for a key, and for an escape,
+   * which input_ready counts as something to read (13/11/2026: a wait in
+   * an event queue on the console did not wake for Escape). */
+  if (woken || escaped)
+    epoll_changed();
+  input_word_wake();                      /* a key or an escape, for the desktop */
   return room;
 }
 
@@ -129,6 +143,7 @@ bool input_insert_plain(int c)
   spinlock_release(&lock, state);
   if (room)
     epoll_changed();
+  input_word_wake();                      /* h.inputword */
   return room;
 }
 
@@ -156,6 +171,31 @@ bool input_ready(void)
   return ready;
 }
 
+unsigned input_count(void)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  unsigned n = used();
+
+  spinlock_release(&lock, state);
+  return n;
+}
+
+int input_peek(bool remove)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  int      c = -1;
+
+  if (used() != 0) {
+    c = buffer[head];
+    if (remove) {
+      head = (head + 1) % INPUT_BUFFER_SIZE;
+      unstall();
+    }
+  }
+  spinlock_release(&lock, state);
+  return c;
+}
+
 bool input_escape(void)
 {
   return escape;
@@ -179,6 +219,8 @@ void input_set_escape(bool on)
   if (on)
     wake_all();
   spinlock_release(&lock, state);
+  if (on)
+    input_word_wake();                    /* h.inputword */
 }
 
 /* The escape condition first, then the buffer (s.PMF.key:1032 to 1067). */
@@ -190,6 +232,7 @@ int input_read(int64_t timeout)
     uint64_t   daif, state;
     int        c = -1;
     process_t *p = process_self();
+    process_t *io = process_io();         /* whose keyboard it is: a host's caller's */
 
     /* A task asked to stop reads an escape, and so gets back to its code,
      * where the kill is acted on (h.process). */
@@ -197,8 +240,15 @@ int input_read(int64_t timeout)
       return -ESCAPE;
     /* The keyboard is the foreground group's: a task outside it is sent
      * SIGTTIN, which stops it until it is brought forward (*Fg).  One
-     * that blocks or ignores SIGTTIN is told it cannot read. */
-    if (p != NULL && p->pgid != process_foreground_group()) {
+     * that blocks or ignores SIGTTIN is told it cannot read.
+     *
+     * Asking whether a key is waiting is not reading: a timeout of
+     * nothing is RISC OS's INKEY, which looks and comes straight back,
+     * and anything may do that.  It is how the Window Manager takes the
+     * keys for whichever window has the caret, and stopping it for it
+     * would stop every task on the desktop (Desktop.Wimp c.input,
+     * key_waiting).  A read that waits is a read and is gated. */
+    if (p != NULL && io != NULL && timeout != 0 && io->pgid != process_foreground_group()) {
       if (!signal_would_stop(p, SIGTTIN)) {
         if (timeout >= 0)
           return -1;
@@ -207,6 +257,26 @@ int input_read(int64_t timeout)
       signal_from_kernel(p, SIGTTIN);
       signal_park_if_stopped();
       continue;                           /* continued: the keyboard may be its now */
+    }
+    /* The * prompt reads with no task of its own, so the gate above never
+     * catches it, and a blocked reader is woken the moment a byte arrives:
+     * without this the prompt took every key typed at a machine whose
+     * desktop was waiting to be typed at, because it got there first.
+     *
+     * So the prompt gives the console up while anything else holds the
+     * foreground.  That is how the Window Manager takes the keyboard for
+     * whatever has the caret (Desktop.Wimp c.input, which claims it with
+     * OS_Terminal 8 and gives it back when the caret leaves), and it is
+     * the same rule the gate above puts on tasks.  The keys stay in the
+     * buffer meanwhile, for whoever does hold the foreground.
+     *
+     * A centisecond at a time rather than blocked, because what it is
+     * waiting for is the foreground changing and not a key. */
+    if (p == NULL && timeout != 0 && process_foreground_group() != 0) {
+      if (timeout >= 0 && clock_centiseconds() >= deadline)
+        return -1;
+      thread_sleep(1);
+      continue;
     }
     __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
     state = spinlock_acquire(&lock);
@@ -247,8 +317,71 @@ int input_read(int64_t timeout)
  * (h.terminal). */
 const os_error_t *swi_read_c(swi_t *s)
 {
-  const terminal_driver_t *t = terminal_now();
-  int                      c = t->read(t->handle, -1);
+  const terminal_driver_t *t;
+  int                      c;
+  unsigned                 from = output_redirect_in();
+
+  /* Input redirected to a file: the bytes come from it, and its end is
+   * an escape, which is what a caller reading until C is set expects
+   * (s.Oscli, ChangeRedirection). */
+  if (from != 0) {
+    uint64_t          r[10] = { 0 };
+    swi_t             call = { NULL, r, 0x0A, -1, -1, false };
+    const os_error_t *e;
+
+    r[1] = from;
+    if ((e = swi_b_get(&call)) != NULL)
+      return e;
+    /* OS_BGet sets C at the end of the file; it comes back in the flags
+     * the vector left, not in the handler's own carry (c.filing). */
+    if (call.nzcv >= 0 && ((uint64_t)call.nzcv & (1ull << 29)) != 0) {
+      s->r[0] = ESCAPE;
+      s->carry = 1;
+      return NULL;
+    }
+    s->r[0] = r[0] & 0xFF;
+    s->carry = 0;
+    return NULL;
+  }
+  /* Then the exec file, *Exec's (s.PMF.key:1008-1023): a byte from it,
+   * or at its end the file closed and the keyboard read instead.  The
+   * handle is zeroed before the close, "in case the CLOSE gets an
+   * error", so that nothing reads it again; an error from the close is
+   * this call's.  An error from the read closes the file the same way
+   * and is this call's, unless the close gives one of its own
+   * (ExecBadExit, :1086-1096).  The task's own exec file, or the
+   * prompt's (c.output, output_exec_handle). */
+  {
+    unsigned exec = output_exec_handle();
+
+    if (exec != 0) {
+      uint64_t          r[10] = { 0 };
+      swi_t             call = { NULL, r, 0x0A, -1, -1, false };
+      const os_error_t *e;
+
+      r[1] = exec;
+      if ((e = swi_b_get(&call)) != NULL) {
+        const os_error_t *closing;
+
+        output_set_exec(0);
+        closing = output_close_file(exec);
+        return closing != NULL ? closing : e;
+      }
+      if (call.nzcv >= 0 && ((uint64_t)call.nzcv & (1ull << 29)) != 0) {
+        output_set_exec(0);
+        if ((e = output_close_file(exec)) != NULL)
+          return e;
+      } else {
+        s->r[0] = r[0] & 0xFF;
+        s->carry = 0;
+        return NULL;
+      }
+    }
+  }
+  /* The terminal this task is on, which is the console unless its
+   * descriptors say otherwise (h.terminal, terminal_of). */
+  t = terminal_now();
+  c = t->read(terminal_handle(terminal_of(process_io())), -1);
 
   if (c == -(int)TERMINAL_NOT_FOREGROUND)
     return kernel_error(0x46C, "NotForeground:Only the foreground reads the keyboard");
@@ -267,18 +400,111 @@ const os_error_t *swi_read_c(swi_t *s)
  * echo nothing for characters not kept; bit 30: echo R4's low byte
  * instead) and echo character.  Out: R1 the length, C set on an escape
  * (s.Middle:44 to 156). */
+/* A byte echoed by OS_ReadLine, through OS_WriteC with the caller's own
+ * frame, so that it goes wherever the caller's output goes and waits for
+ * the screen as the caller may. */
+static const os_error_t *echo(const swi_t *s, int c)
+{
+  uint64_t r[10] = { (uint64_t)(c & 0xFF) };
+  swi_t    call = *s;
+
+  call.r = r;
+  call.number = 0;
+  call.carry = -1;
+  return swi_write_c(&call);
+}
+
+/* VecRdLine (s.Middle:60-156) when a file is feeding the input: the
+ * redirected input or the exec file.  32-bit RISC OS reads every line
+ * this way, a byte at a time through OS_ReadC, which is how a line typed
+ * into an exec file reaches *Exec's reader and a redirected program's
+ * OS_ReadLine reads its file; here the terminal collects a line itself
+ * for the keyboard (read_line below), so this is the same loop for the
+ * files.  Each byte echoed, DELETE and backspace take one back, CTRL-U
+ * the line, CR or LF ends it with a newline out, the buffer full beeps,
+ * a byte outside R2 to R3 is echoed but not kept (not echoed with R4 bit
+ * 31), R4 bit 30 echoes its low byte instead.  C set at the end if the
+ * escape condition is (EndReadLine).  The one thing not done is the
+ * VDU-queue test at :82-84, which prints and loops: that queue is the
+ * 32-bit VDU's, and this VDU has none to ask.  When the exec file ends
+ * part way through the line, OS_ReadC goes on with the keyboard, as it
+ * does there. */
+static const os_error_t *read_line_from_file(swi_t *s, uint64_t flags)
+{
+  const terminal_driver_t *t = terminal_now();
+  unsigned char           *buf = (unsigned char *)(uintptr_t)s->r[0];
+  uint64_t                 size = s->r[1], n = 0;
+  unsigned                 low = (unsigned)s->r[2] & 0xFF, high = (unsigned)s->r[3] & 0xFF;
+  const os_error_t        *e = NULL;
+
+  for (;;) {
+    uint64_t r[10] = { 0 };
+    swi_t    call = *s;
+    int      c;
+
+    call.r = r;
+    call.number = 4;
+    call.carry = -1;
+    if ((e = swi_read_c(&call)) != NULL)
+      break;
+    if (call.carry == 1)
+      break;                             /* escape */
+    c = (int)(r[0] & 0xFF);
+    if (c == 127 || c == 8) {
+      if (n == 0)
+        continue;
+      n--;
+      if ((e = echo(s, 127)) != NULL)
+        break;
+      continue;
+    }
+    if (c == 21) {
+      while (n > 0 && e == NULL) {
+        n--;
+        e = echo(s, 127);
+      }
+      if (e != NULL)
+        break;
+      continue;
+    }
+    if (c == 13 || c == 10) {
+      buf[n] = 13;
+      if ((e = echo(s, 10)) == NULL)
+        e = echo(s, 13);
+      break;
+    }
+    buf[n] = (unsigned char)c;
+    if (n >= size) {
+      if ((e = echo(s, 7)) != NULL)
+        break;
+      continue;
+    }
+    if ((unsigned)c >= low && (unsigned)c <= high)
+      n++;
+    else if (flags & (1ull << 31))
+      continue;
+    if ((e = echo(s, (flags & (1ull << 30)) ? (int)(flags & 0xFF) : c)) != NULL)
+      break;
+  }
+  s->r[1] = n;
+  s->carry = t->escape(terminal_handle(terminal_of(process_io()))) ? 1 : 0;
+  return e;
+}
+
 static const os_error_t *read_line(swi_t *s, uint64_t flags)
 {
   const terminal_driver_t *t = terminal_now();
   terminal_line_t          how;
   int64_t                  n;
 
+  if (output_redirect_in() != 0 || output_exec_handle() != 0)
+    return read_line_from_file(s, flags);
   how.buffer = (char *)(uintptr_t)s->r[0];
   how.size = s->r[1];
   how.lowest = (unsigned)s->r[2] & 0xFF;
   how.highest = (unsigned)s->r[3] & 0xFF;
   how.flags = flags;
-  n = t->read_line(t->handle, &how);
+  n = t->read_line(terminal_handle(terminal_of(process_io())), &how);
   if (n == -(int64_t)TERMINAL_NOT_FOREGROUND)
     return kernel_error(0x46C, "NotForeground:Only the foreground reads the keyboard");
   s->r[1] = (uint64_t)(n < 0 ? 0 : n);
@@ -421,10 +647,12 @@ void terminal_builtin(const terminal_driver_t *driver);
 
 void input_start(void)
 {
+  /* The kernel's own has one terminal, the console: no open and no
+   * close, so nothing can ask it for a second one (h.terminal). */
   static const terminal_driver_t kernel_terminal = {
     "the kernel's own", NULL, builtin_read,   builtin_read_line, builtin_escape,
     builtin_take_escape, builtin_set_escape,  builtin_ready,     builtin_control,
-    builtin_flush,       builtin_interrupt
+    builtin_flush,       builtin_interrupt,   NULL,              NULL
   };
 
   terminal_builtin(&kernel_terminal);
@@ -442,11 +670,66 @@ const os_error_t *swi_read_line_32(swi_t *s)
   return read_line(s, s->r[4]);
 }
 
-/* OS_ReadEscapeState: C set if there is an escape condition. */
+/* OS_ReadEscapeState: C set if there is an escape condition, and for a
+ * thread whose task is being killed (*Kill, *Kill -Force, Force Quit,
+ * *Translate -reset).  A module's loop that waits for something and
+ * looks at Escape to give up, as RISC OS's have always done, so gives up
+ * for a kill too, and the kill takes the task as the SWI returns
+ * (process_returning); without this a task in such a loop outlived every
+ * kill (12/11/2026, NetSurf in the Internet module's select).  The
+ * terminal's escape condition is not touched. */
 const os_error_t *swi_read_escape_state(swi_t *s)
 {
   const terminal_driver_t *t = terminal_now();
+  process_t               *p = process_self();
 
-  s->carry = t->escape(t->handle) ? 1 : 0;
+  s->carry = t->escape(terminal_handle(terminal_of(p))) ? 1 : 0;
+  if (p != NULL && __atomic_load_n(&p->kill, __ATOMIC_RELAXED) != PROCESS_KILL_NONE)
+    s->carry = 1;
   return NULL;
+}
+
+/* --- the key handler (OS_InstallKeyHandler) -------------------------------- */
+
+/* The routine offered each key before it reaches the buffer, and its
+ * workspace.  32-bit RISC OS calls this from the keyboard interrupt with
+ * a key number, because the keyboard driver is in its kernel; here the
+ * keyboard is a module that hands the kernel characters, so the handler
+ * is offered characters, which is the same mechanism at the only place
+ * this kernel has to offer it (s.PMF.key, InstallKeyHandler). */
+static uint64_t key_handler, key_handler_r12;
+
+const os_error_t *swi_install_key_handler(swi_t *s)
+{
+  if (s->r[0] == 1) {
+    /* The keyboard's id.  RISC OS's numbers name Acorn's own keyboards;
+     * a Pi's keyboard is USB and is none of them. */
+    s->r[0] = 0;
+    return NULL;
+  }
+  {
+    uint64_t was = __atomic_load_n(&key_handler, __ATOMIC_RELAXED);
+
+    if (s->r[0] != 0) {
+      __atomic_store_n(&key_handler, s->r[0], __ATOMIC_RELAXED);
+      __atomic_store_n(&key_handler_r12, s->r[12], __ATOMIC_RELAXED);
+    }
+    s->r[0] = was;
+  }
+  return NULL;
+}
+
+/* Offer a character to the handler: true if it claimed it, in which case
+ * it does not reach the buffer. */
+bool input_key_claimed(int c)
+{
+  uint64_t handler = __atomic_load_n(&key_handler, __ATOMIC_RELAXED);
+  uint64_t regs[10] = { 0 };
+
+  if (handler == 0)
+    return false;
+  regs[0] = (uint64_t)(unsigned)c;
+  /* C set means claimed, which is bit 29 of the flags it leaves. */
+  return (vector_entry(handler, __atomic_load_n(&key_handler_r12, __ATOMIC_RELAXED),
+                       regs) & (1ull << 29)) != 0;
 }

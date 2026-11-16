@@ -14,7 +14,13 @@
  * limitations under the License.
  */
 
-/* USB mass storage (h.storage).
+/* USB mass storage (h.storage): NetBSD's umass as the original USBDriver
+ * has it (USBDriver dev.usb umass: umass_match, umass_attach and the
+ * Bulk-Only Transport, umass_bbb_transfer), on h.usbdi.  It has a bulk
+ * pipe each way and sends each stage of a command as a transfer on one
+ * of them, waiting for it; a stage that stalls has its pipe's stall
+ * cleared (usbd_clear_endpoint_stall) and the status read after it, as
+ * umass_bbb_state does.
  *
  * A command goes out in a wrapper on the bulk OUT endpoint, the data
  * moves either way, and a status comes back on the bulk IN one.  Three
@@ -32,15 +38,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "device.h"
-#include "dwc2.h"
 #include "kernel.h"
 #include "stdio.h"
 #include "storage.h"
 #include "string.h"
 #include "swis.h"
-#include "transfer.h"
 #include "usb.h"
+#include "usbdi.h"
 #include "vfs.h"
 
 /* How many discs this module will take.  More than anyone plugs into a
@@ -52,10 +56,15 @@
  * disc enclosure rather longer. */
 #define READY_TRIES 100u
 
+/* How much of a command's data goes in one transfer: a bounce buffer
+ * the controller can reach, as the old single buffer was, but bigger. */
+#define CHUNK 16384u
+
 typedef struct {
   bool           used;
-  usb_host_t     host;
-  usb_endpoint_t in, out;
+  usbd_device_t *dev;
+  usbd_pipe_t   *in, *out;
+  usbd_xfer_t   *xfer;                    /* CHUNK bytes the controller may reach */
   unsigned       address;
   uint32_t       tag;
   uint64_t       sectors;
@@ -85,8 +94,35 @@ static void unlock(void)
 
 static void say(const char *line)
 {
-  _swix(OS_Write0, _IN(0), line);
-  _swix(OS_NewLine, 0);
+  usb_say(line);
+}
+
+/* One bulk transfer through the disc's bounce buffer, in pieces of CHUNK
+ * bytes; a short IN ends it.  *got is how much moved. */
+static int bulk(disc_t *d, usbd_pipe_t *pipe, void *data, unsigned bytes, bool in,
+                unsigned *got)
+{
+  uint8_t *at = data;
+  unsigned moved = 0;
+  int      status = USBD_NORMAL_COMPLETION;
+
+  while (moved < bytes) {
+    unsigned chunk = bytes - moved < CHUNK ? bytes - moved : CHUNK;
+
+    usbd_setup_xfer(d->xfer, pipe, NULL, chunk, USBD_SYNCHRONOUS | USBD_SHORT_XFER_OK,
+                    USBD_DEFAULT_TIMEOUT * 4u, NULL);
+    if (!in)
+      memcpy(d->xfer->buffer, at + moved, chunk);
+    status = usbd_transfer(d->xfer);
+    if (in && d->xfer->actual != 0)
+      memcpy(at + moved, d->xfer->buffer, d->xfer->actual);
+    moved += in ? d->xfer->actual : (status == USBD_NORMAL_COMPLETION ? chunk : 0);
+    if (status != USBD_NORMAL_COMPLETION || (in && d->xfer->actual < chunk))
+      break;
+  }
+  if (got != NULL)
+    *got = moved;
+  return status;
 }
 
 static _kernel_oserror stalled = { 0x4F7, "USB: the disc refused a command" };
@@ -114,25 +150,31 @@ static _kernel_oserror *scsi(disc_t *d, const uint8_t *command, unsigned command
   cbw.command_length = (uint8_t)command_length;
   memcpy(cbw.command, command, command_length);
 
-  result = usb_bulk(&d->host, &d->out, &cbw, sizeof cbw, false, NULL);
-  if (result != USB_OK)
+  result = bulk(d, d->out, &cbw, sizeof cbw, false, NULL);
+  if (result == USBD_STALLED)
+    (void)usbd_clear_endpoint_stall(d->out);
+  if (result != USBD_NORMAL_COMPLETION)
     return &io_failed;
 
   if (length != 0) {
-    result = usb_bulk(&d->host, in ? &d->in : &d->out, data, length, in, &got);
-    if (result == USB_STALLED) {
+    result = bulk(d, in ? d->in : d->out, data, length, in, &got);
+    if (result == USBD_STALLED) {
       /* A stall on the data stage is the device saying it will not do
-       * this one; the status still has to be read or the next command
-       * arrives out of step. */
-      (void)result;
-    } else if (result != USB_OK) {
+       * this one; the stall is cleared and the status still read, or
+       * the next command arrives out of step. */
+      (void)usbd_clear_endpoint_stall(in ? d->in : d->out);
+    } else if (result != USBD_NORMAL_COMPLETION) {
       return &io_failed;
     }
   }
 
   memset(&csw, 0, sizeof csw);
-  result = usb_bulk(&d->host, &d->in, &csw, sizeof csw, true, &got);
-  if (result != USB_OK || got < sizeof csw)
+  result = bulk(d, d->in, &csw, sizeof csw, true, &got);
+  if (result == USBD_STALLED) {
+    (void)usbd_clear_endpoint_stall(d->in);
+    result = bulk(d, d->in, &csw, sizeof csw, true, &got);
+  }
+  if (result != USBD_NORMAL_COMPLETION || got < sizeof csw)
     return &io_failed;
   if (csw.signature != CSW_SIGNATURE || csw.tag != cbw.tag)
     return &io_failed;
@@ -255,17 +297,25 @@ static const void *storage_write(void *handle, uint64_t sector, uint32_t count,
   return e;
 }
 
-/* --- finding one ---------------------------------------------------------- */
+/* --- the driver (umass_match, umass_attach) ----------------------------- */
 
-bool usb_storage_found(const usb_host_t *h, const usb_device_t *d)
+/* SCSI commands over the Bulk-Only Transport, and nothing else: the
+ * other subclasses are floppy drives and standards nobody made. */
+static bool umass_match(usbd_interface_t *iface)
 {
-  usb_device_t     device = *d;
-  usb_interface_t  found;
-  disc_t          *disc = NULL;
-  _kernel_oserror *e;
-  char             line[160];
-  long             handle = 0;
-  int              result;
+  return iface->idesc->interface_class == USB_CLASS_STORAGE &&
+         iface->idesc->interface_subclass == USB_STORAGE_SCSI &&
+         iface->idesc->interface_protocol == USB_STORAGE_BULK_ONLY;
+}
+
+static bool umass_attach(usbd_interface_t *iface)
+{
+  usbd_device_t                   *dev = iface->device;
+  const usb_endpoint_descriptor_t *ein = usbd_find_endpoint(iface, UE_BULK, UE_DIR_IN);
+  const usb_endpoint_descriptor_t *eout = usbd_find_endpoint(iface, UE_BULK, 0);
+  disc_t                          *disc = NULL;
+  char                             line[160];
+  long                             handle = 0;
 
   for (unsigned i = 0; i < DISCS; i++)
     if (!discs[i].used) {
@@ -274,41 +324,31 @@ bool usb_storage_found(const usb_host_t *h, const usb_device_t *d)
     }
   if (disc == NULL)
     return false;
-
-  /* SCSI commands over the Bulk-Only Transport, and nothing else: the
-   * other subclasses are floppy drives and standards nobody made. */
-  result = usb_find_interface(h, &device, USB_CLASS_STORAGE, USB_STORAGE_SCSI,
-                              USB_STORAGE_BULK_ONLY, &found);
-  if (result != USB_OK || !found.found)
-    return false;
-
-  if (usb_set_configuration(h, &device, found.configuration) != USB_OK) {
-    snprintf(line, sizeof line, "USB: the disc at address %u would not take its "
-             "configuration", d->address);
-    say(line);
-    return false;
-  }
-
-  memset(disc, 0, sizeof *disc);
-  disc->host = *h;
-  disc->address = d->address;
-  disc->in = found.in;
-  disc->out = found.out;
-  if (found.out.max_packet == 0 || found.in.max_packet == 0) {
+  if (ein == NULL || eout == NULL) {
     say("USB: that disc has no pair of bulk endpoints, so it cannot be used");
     return false;
   }
 
-  if ((e = wait_ready(disc)) != NULL) {
+  memset(disc, 0, sizeof *disc);
+  disc->dev = dev;
+  disc->address = dev->address;
+  disc->xfer = usbd_alloc_xfer(dev, CHUNK);
+  if (disc->xfer == NULL || usbd_open_pipe(iface, ein->address, &disc->in) != 0 ||
+      usbd_open_pipe(iface, eout->address, &disc->out) != 0) {
+    say("USB: there is no memory for that disc");
+    return false;
+  }
+
+  if (wait_ready(disc) != NULL) {
     snprintf(line, sizeof line, "USB: the disc at address %u never became ready",
-             d->address);
+             dev->address);
     say(line);
     return false;
   }
   (void)inquiry(disc);
-  if ((e = read_capacity(disc)) != NULL) {
+  if (read_capacity(disc) != NULL) {
     snprintf(line, sizeof line, "USB: the disc at address %u would not say how big it is",
-             d->address);
+             dev->address);
     say(line);
     return false;
   }
@@ -324,7 +364,7 @@ bool usb_storage_found(const usb_host_t *h, const usb_device_t *d)
   disc->driver.write = storage_write;
 
   snprintf(line, sizeof line, "USB: device %u is a disc: %s %s, %llu sectors of %u bytes",
-           d->address, disc->vendor, disc->product,
+           dev->address, disc->vendor, disc->product,
            (unsigned long long)disc->sectors, (unsigned)disc->sector_size);
   say(line);
 
@@ -335,8 +375,25 @@ bool usb_storage_found(const usb_host_t *h, const usb_device_t *d)
     return false;
   }
   disc->device = (void *)(uintptr_t)handle;
+  iface->softc = disc;
   return true;
 }
+
+static void umass_detach(usbd_device_t *dev, void *softc)
+{
+  disc_t *disc = softc;
+
+  (void)dev;
+  if (disc == NULL || !disc->used)
+    return;
+  if (disc->device != NULL)
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveBlock, disc->device);
+  disc->used = false;
+}
+
+const usbd_driver_t umass_driver = {
+  "umass", NULL, NULL, umass_match, umass_attach, umass_detach
+};
 
 void usb_storage_stop(void)
 {

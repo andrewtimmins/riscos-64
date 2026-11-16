@@ -1,0 +1,1031 @@
+/*
+ * Copyright © 2014 Broadcom
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+/* RiscOS-64: Linux v6.18's drivers/gpu/drm/vc4/vc4_gem.c, function by
+ * function, on RISC OS's primitives (h.linuxbits, c.riscos).  What
+ * differs, and why:
+ *
+ *   - Fences: Linux v6.18 puts a dma_fence in each BO's reservation
+ *     object (vc4_attach_fences) and DRM_VC4_WAIT_BO waits on it.  There
+ *     is no dma-buf sharing here, so each BO keeps the seqno of the last
+ *     job that read and that wrote it, as vc4 did before fences (Linux
+ *     4.4's vc4_update_bo_seqnos, vc4_wait_bo_ioctl), which waits for the
+ *     same thing.  vc4_lock_bo_reservations has nothing to lock.
+ *   - Syncobjs (in_sync, out_sync) and perfmons (perfmonid) are not
+ *     ported: a job naming one is refused with ENOENT, as Linux refuses a
+ *     handle it does not know.  Madvise is not ported (no purgeable pool).
+ *   - The hangcheck timer and the work items are OS_Workers (c.riscos):
+ *     the hangcheck worker sleeps 100 ms at a time while jobs are queued.
+ *   - Wake-ups (the wait queue's futex, a worker) are made after the job
+ *     lock is let go, since that lock masks interrupts.
+ *   - Hang state keeps each BO's handle, bus address and size when it is
+ *     saved, rather than a reference that hands a new handle out. */
+
+#include "vc4_drv.h"
+
+/* The hangcheck worker's own clock: it sleeps on this word, which nothing
+ * wakes, for the 100 ms Linux's timer waits (vc4_queue_hangcheck). */
+static volatile uint32_t hangcheck_sleep;
+
+/* Where the last job's bin and render lists were (bus addresses), which
+ * the self-test checks are in kernel-only memory. */
+uint32_t v3d_last_ct0ca, v3d_last_ct1ca;
+static volatile uint32_t hangcheck_queued;
+
+static void
+vc4_queue_hangcheck(struct drm_device *dev)
+{
+	(void)dev;
+	__atomic_store_n(&hangcheck_queued, 1u, __ATOMIC_RELEASE);
+	v3d_worker_wake(vc4_device.hangcheck_work);
+}
+
+struct vc4_hang_state {
+	struct drm_vc4_get_hang_state user_state;
+
+	u32 bo_count;
+	struct drm_vc4_get_hang_state_bo *bo;
+};
+
+static void
+vc4_free_hang_state(struct drm_device *dev, struct vc4_hang_state *state)
+{
+	(void)dev;
+	kfree(state->bo);
+	kfree(state);
+}
+
+int
+vc4_get_hang_state_ioctl(struct drm_device *dev, void *data,
+			 struct vc4_file *file_priv)
+{
+	struct drm_vc4_get_hang_state *get_state = data;
+	struct vc4_hang_state *kernel_state;
+	struct drm_vc4_get_hang_state *state;
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+	unsigned long irqflags = 0;
+	uint64_t user_bo;
+
+	(void)file_priv;
+	if (!vc4->v3d) {
+		DRM_DEBUG("VC4_GET_HANG_STATE with no VC4 V3D probed\n");
+		return -ENODEV;
+	}
+
+	spin_lock_irqsave(&vc4->job_lock, irqflags);
+	kernel_state = vc4->hang_state;
+	if (!kernel_state) {
+		spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+		return -ENOENT;
+	}
+	state = &kernel_state->user_state;
+
+	/* If the user's array isn't big enough, just return the
+	 * required array size.
+	 */
+	if (get_state->bo_count < state->bo_count) {
+		get_state->bo_count = state->bo_count;
+		spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+		return 0;
+	}
+
+	vc4->hang_state = NULL;
+	spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+
+	/* Save the user's BO pointer, so we don't stomp it with the memcpy. */
+	user_bo = get_state->bo;
+	memcpy(get_state, state, sizeof(*state));
+	get_state->bo = user_bo;
+	if (state->bo_count != 0 && user_bo != 0)
+		memcpy((void *)(uintptr_t)user_bo, kernel_state->bo,
+		       state->bo_count * sizeof(*kernel_state->bo));
+
+	vc4_free_hang_state(dev, kernel_state);
+	return 0;
+}
+
+static void
+vc4_save_hang_state(struct drm_device *dev)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+	struct drm_vc4_get_hang_state *state;
+	struct vc4_hang_state *kernel_state;
+	struct vc4_exec_info *exec[2];
+	struct vc4_bo *bo;
+	unsigned long irqflags = 0;
+	unsigned int i, j, k, unref_list_count;
+
+	kernel_state = kcalloc(1, sizeof(*kernel_state), GFP_KERNEL);
+	if (!kernel_state)
+		return;
+
+	state = &kernel_state->user_state;
+
+	spin_lock_irqsave(&vc4->job_lock, irqflags);
+	exec[0] = vc4_first_bin_job(vc4);
+	exec[1] = vc4_first_render_job(vc4);
+	if (!exec[0] && !exec[1]) {
+		spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+		kfree(kernel_state);
+		return;
+	}
+
+	/* Get the bos from both binner and renderer into hang state. */
+	state->bo_count = 0;
+	for (i = 0; i < 2; i++) {
+		if (!exec[i])
+			continue;
+
+		unref_list_count = 0;
+		list_for_each_entry(bo, &exec[i]->unref_list, unref_head)
+			unref_list_count++;
+		state->bo_count += exec[i]->bo_count + unref_list_count;
+	}
+
+	kernel_state->bo = kcalloc(state->bo_count,
+				   sizeof(*kernel_state->bo), GFP_ATOMIC);
+
+	if (!kernel_state->bo) {
+		spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+		kfree(kernel_state);
+		return;
+	}
+
+	k = 0;
+	for (i = 0; i < 2; i++) {
+		if (!exec[i])
+			continue;
+
+		for (j = 0; j < exec[i]->bo_count; j++) {
+			bo = to_vc4_bo(exec[i]->bo[j]);
+			kernel_state->bo[k].handle = bo->handle;
+			kernel_state->bo[k].paddr = bo->base.dma_addr;
+			kernel_state->bo[k++].size = (u32)bo->base.base.size;
+		}
+
+		list_for_each_entry(bo, &exec[i]->unref_list, unref_head) {
+			kernel_state->bo[k].handle = 0;
+			kernel_state->bo[k].paddr = bo->base.dma_addr;
+			kernel_state->bo[k++].size = (u32)bo->base.base.size;
+		}
+	}
+
+	if (exec[0])
+		state->start_bin = exec[0]->ct0ca;
+	if (exec[1])
+		state->start_render = exec[1]->ct1ca;
+
+	spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+
+	state->ct0ca = V3D_READ(V3D_CTNCA(0));
+	state->ct0ea = V3D_READ(V3D_CTNEA(0));
+
+	state->ct1ca = V3D_READ(V3D_CTNCA(1));
+	state->ct1ea = V3D_READ(V3D_CTNEA(1));
+
+	state->ct0cs = V3D_READ(V3D_CTNCS(0));
+	state->ct1cs = V3D_READ(V3D_CTNCS(1));
+
+	state->ct0ra0 = V3D_READ(V3D_CT00RA0);
+	state->ct1ra0 = V3D_READ(V3D_CT01RA0);
+
+	state->bpca = V3D_READ(V3D_BPCA);
+	state->bpcs = V3D_READ(V3D_BPCS);
+	state->bpoa = V3D_READ(V3D_BPOA);
+	state->bpos = V3D_READ(V3D_BPOS);
+
+	state->vpmbase = V3D_READ(V3D_VPMBASE);
+
+	state->dbge = V3D_READ(V3D_DBGE);
+	state->fdbgo = V3D_READ(V3D_FDBGO);
+	state->fdbgb = V3D_READ(V3D_FDBGB);
+	state->fdbgr = V3D_READ(V3D_FDBGR);
+	state->fdbgs = V3D_READ(V3D_FDBGS);
+	state->errstat = V3D_READ(V3D_ERRSTAT);
+
+	v3d_log("hang: bin &%08X..&%08X (CT0CS &%08X), render &%08X..&%08X (CT1CS &%08X), "
+		"ERRSTAT &%08X, DBGE &%08X, PCS &%08X",
+		(unsigned)state->ct0ca, (unsigned)state->ct0ea, (unsigned)state->ct0cs,
+		(unsigned)state->ct1ca, (unsigned)state->ct1ea, (unsigned)state->ct1cs,
+		(unsigned)state->errstat, (unsigned)state->dbge, (unsigned)V3D_READ(V3D_PCS));
+
+	spin_lock_irqsave(&vc4->job_lock, irqflags);
+	if (vc4->hang_state) {
+		spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+		vc4_free_hang_state(dev, kernel_state);
+	} else {
+		vc4->hang_state = kernel_state;
+		spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+	}
+}
+
+static void
+vc4_reset(struct drm_device *dev)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+
+	DRM_INFO("Resetting GPU.\n");
+	vc4->resets++;
+
+	mutex_lock(&vc4->power_lock);
+	if (vc4->power_refcount) {
+		/* Power the device off and back on the by dropping the
+		 * reference on runtime PM.
+		 */
+		vc4_v3d_power(vc4, false);
+		vc4_v3d_power(vc4, true);
+	}
+	mutex_unlock(&vc4->power_lock);
+
+	vc4_irq_reset(dev);
+
+	/* Rearm the hangcheck -- another job might have been waiting
+	 * for our hung one to get kicked off, and vc4_irq_reset()
+	 * would have started it.
+	 */
+	vc4_queue_hangcheck(dev);
+}
+
+static void
+vc4_reset_work(struct vc4_dev *vc4)
+{
+	vc4_save_hang_state(&vc4->base);
+	vc4_reset(&vc4->base);
+}
+
+/* Linux's vc4_hangcheck_elapsed: true if the timer should be armed again. */
+static bool
+vc4_hangcheck_elapsed(struct vc4_dev *vc4)
+{
+	uint32_t ct0ca, ct1ca;
+	unsigned long irqflags = 0;
+	struct vc4_exec_info *bin_exec, *render_exec;
+
+	spin_lock_irqsave(&vc4->job_lock, irqflags);
+
+	bin_exec = vc4_first_bin_job(vc4);
+	render_exec = vc4_first_render_job(vc4);
+
+	/* If idle, we can stop watching for hangs. */
+	if (!bin_exec && !render_exec) {
+		spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+		return false;
+	}
+
+	ct0ca = V3D_READ(V3D_CTNCA(0));
+	ct1ca = V3D_READ(V3D_CTNCA(1));
+
+	/* RiscOS-64: a job the block has finished whose interrupt is not yet
+	 * handled is not hung.  The handler runs on the kernel's interrupt
+	 * thread, which waits for the RISC OS lock, and a module's start or
+	 * a legacy SWI can hold that for longer than the 100 ms Linux allows
+	 * for an interrupt that its kernel takes at once. */
+	if (V3D_READ(V3D_INTCTL) & (V3D_INT_FLDONE | V3D_INT_FRDONE)) {
+		spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+		return true;
+	}
+
+	/* If we've made any progress in execution, rearm the timer
+	 * and wait.
+	 */
+	if ((bin_exec && ct0ca != bin_exec->last_ct0ca) ||
+	    (render_exec && ct1ca != render_exec->last_ct1ca)) {
+		if (bin_exec)
+			bin_exec->last_ct0ca = ct0ca;
+		if (render_exec)
+			render_exec->last_ct1ca = ct1ca;
+		spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+		return true;
+	}
+
+	spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+
+	/* We've gone too long with no progress, reset.  This has to
+	 * be done from a work struct, since resetting can sleep and
+	 * this timer hook isn't allowed to.
+	 */
+	v3d_log("hangcheck: no progress in 100 ms (CT0CA &%08X, CT1CA &%08X)", (unsigned)ct0ca,
+		(unsigned)ct1ca);
+	vc4_reset_work(vc4);
+	return true;
+}
+
+/* The hangcheck worker: each time it is woken, the timer runs while there
+ * is work: 100 ms, then the check, as Linux's mod_timer would. */
+void
+vc4_hangcheck_work(void)
+{
+	struct vc4_dev *vc4 = &vc4_device;
+	bool again;
+
+	do {
+		uint64_t until = v3d_now_ns() + 100000000ull;
+		uint64_t now;
+
+		__atomic_store_n(&hangcheck_queued, 0u, __ATOMIC_RELEASE);
+		while ((now = v3d_now_ns()) < until)
+			v3d_futex_wait(&hangcheck_sleep, 0u, (int64_t)(until - now));
+		again = vc4_hangcheck_elapsed(vc4) ||
+			__atomic_load_n(&hangcheck_queued, __ATOMIC_ACQUIRE) != 0;
+	} while (again);
+}
+
+static void
+submit_cl(struct drm_device *dev, uint32_t thread, uint32_t start, uint32_t end)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+
+	/* What the control list executor reads was written through an
+	 * uncached mapping: let those writes reach memory first. */
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	/* Set the current and end address of the control list.
+	 * Writing the end register is what starts the job.
+	 */
+	V3D_WRITE(V3D_CTNCA(thread), start);
+	V3D_WRITE(V3D_CTNEA(thread), end);
+}
+
+int
+vc4_wait_for_seqno(struct drm_device *dev, uint64_t seqno, uint64_t timeout_ns,
+		   bool interruptible)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+	int ret = 0;
+	uint64_t timeout_expire = 0;
+
+	(void)interruptible;
+	if (__atomic_load_n(&vc4->finished_seqno, __ATOMIC_ACQUIRE) >= seqno)
+		return 0;
+
+	if (timeout_ns == 0)
+		return -ETIME;
+
+	if (timeout_ns != ~0ull)
+		timeout_expire = v3d_now_ns() + timeout_ns;
+
+	for (;;) {
+		uint32_t word = __atomic_load_n(&vc4->job_wait_word, __ATOMIC_ACQUIRE);
+		int64_t  wait = 1000000000;
+
+		if (__atomic_load_n(&vc4->finished_seqno, __ATOMIC_ACQUIRE) >= seqno)
+			break;
+
+		if (timeout_ns != ~0ull) {
+			uint64_t now = v3d_now_ns();
+
+			if (now >= timeout_expire) {
+				ret = -ETIME;
+				break;
+			}
+			if (timeout_expire - now < (uint64_t)wait)
+				wait = (int64_t)(timeout_expire - now);
+		}
+		v3d_futex_wait(&vc4->job_wait_word, word, wait);
+	}
+
+	return ret;
+}
+
+static void
+vc4_flush_caches(struct drm_device *dev)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+
+	/* Flush the GPU L2 caches.  These caches sit on top of system
+	 * L3 (the 128kb or so shared with the CPU), and are
+	 * non-allocating in the L3.
+	 */
+	V3D_WRITE(V3D_L2CACTL,
+		  V3D_L2CACTL_L2CCLR);
+
+	V3D_WRITE(V3D_SLCACTL,
+		  VC4_SET_FIELD(0xf, V3D_SLCACTL_T1CC) |
+		  VC4_SET_FIELD(0xf, V3D_SLCACTL_T0CC) |
+		  VC4_SET_FIELD(0xf, V3D_SLCACTL_UCC) |
+		  VC4_SET_FIELD(0xf, V3D_SLCACTL_ICC));
+}
+
+static void
+vc4_flush_texture_caches(struct drm_device *dev)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+
+	V3D_WRITE(V3D_L2CACTL,
+		  V3D_L2CACTL_L2CCLR);
+
+	V3D_WRITE(V3D_SLCACTL,
+		  VC4_SET_FIELD(0xf, V3D_SLCACTL_T1CC) |
+		  VC4_SET_FIELD(0xf, V3D_SLCACTL_T0CC));
+}
+
+/* Sets the registers for the next job to be actually be executed in
+ * the hardware.
+ *
+ * The job_lock should be held during this.
+ */
+void
+vc4_submit_next_bin_job(struct drm_device *dev)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+	struct vc4_exec_info *exec;
+
+again:
+	exec = vc4_first_bin_job(vc4);
+	if (!exec)
+		return;
+
+	vc4_flush_caches(dev);
+
+	/* Either put the job in the binner if it uses the binner, or
+	 * immediately move it to the to-be-rendered queue.
+	 */
+	if (exec->ct0ca != exec->ct0ea) {
+		submit_cl(dev, 0, exec->ct0ca, exec->ct0ea);
+	} else {
+		struct vc4_exec_info *next;
+
+		vc4_move_job_to_render(dev, exec);
+		next = vc4_first_bin_job(vc4);
+
+		/* We can't start the next bin job if the previous job had a
+		 * different perfmon instance attached to it. The same goes
+		 * if one of them had a perfmon attached to it and the other
+		 * one doesn't.  (No perfmons here: every job matches.)
+		 */
+		if (next)
+			goto again;
+	}
+}
+
+void
+vc4_submit_next_render_job(struct drm_device *dev)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+	struct vc4_exec_info *exec = vc4_first_render_job(vc4);
+
+	if (!exec)
+		return;
+
+	/* A previous RCL may have written to one of our textures, and
+	 * our full cache flush at bin time may have occurred before
+	 * that RCL completed.  Flush the texture cache now, but not
+	 * the instructions or uniforms (since we don't write those
+	 * from an RCL).
+	 */
+	vc4_flush_texture_caches(dev);
+
+	submit_cl(dev, 1, exec->ct1ca, exec->ct1ea);
+}
+
+void
+vc4_move_job_to_render(struct drm_device *dev, struct vc4_exec_info *exec)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+	bool was_empty = list_empty(&vc4->render_job_list);
+
+	list_move_tail(&exec->head, &vc4->render_job_list);
+	if (was_empty)
+		vc4_submit_next_render_job(dev);
+}
+
+/* Linux 4.4's vc4_update_bo_seqnos, in place of vc4_attach_fences. */
+static void
+vc4_update_bo_seqnos(struct vc4_exec_info *exec, uint64_t seqno)
+{
+	struct vc4_bo *bo;
+	unsigned i;
+
+	for (i = 0; i < exec->bo_count; i++) {
+		bo = to_vc4_bo(exec->bo[i]);
+		bo->seqno = seqno;
+	}
+
+	list_for_each_entry(bo, &exec->unref_list, unref_head) {
+		bo->seqno = seqno;
+	}
+
+	for (i = 0; i < exec->rcl_write_bo_count; i++) {
+		bo = to_vc4_bo(&exec->rcl_write_bo[i]->base);
+		bo->write_seqno = seqno;
+	}
+}
+
+/* Queues a struct vc4_exec_info for execution.  If no job is
+ * currently executing, then submits it.
+ *
+ * Unlike most GPUs, our hardware only handles one command list at a
+ * time.  To queue multiple jobs at once, we'd need to edit the
+ * previous command list to have a jump to the new one at the end, and
+ * then bump the end address.  That's a change for a later date,
+ * though.
+ */
+static int
+vc4_queue_submit(struct drm_device *dev, struct vc4_exec_info *exec,
+		 uint64_t *seqno_out)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+	struct vc4_exec_info *renderjob;
+	uint64_t seqno;
+	unsigned long irqflags = 0;
+	bool started = false;
+
+	spin_lock_irqsave(&vc4->job_lock, irqflags);
+
+	seqno = ++vc4->emit_seqno;
+	exec->seqno = seqno;
+	*seqno_out = seqno;
+	v3d_last_ct0ca = exec->ct0ca;    /* RiscOS-64: for the self-test */
+	v3d_last_ct1ca = exec->ct1ca;
+
+	vc4_update_bo_seqnos(exec, seqno);
+
+	list_add_tail(&exec->head, &vc4->bin_job_list);
+
+	/* If no bin job was executing and if the render job (if any) has the
+	 * same perfmon as our job attached to it (or if both jobs don't have
+	 * perfmon activated), then kick ours off.  Otherwise, it'll get
+	 * started when the previous job's flush/render done interrupt occurs.
+	 */
+	renderjob = vc4_first_render_job(vc4);
+	(void)renderjob;
+	if (vc4_first_bin_job(vc4) == exec) {
+		vc4_submit_next_bin_job(dev);
+		started = true;
+	}
+
+	spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+
+	if (started)
+		vc4_queue_hangcheck(dev);
+
+	return 0;
+}
+
+/**
+ * vc4_cl_lookup_bos() - Sets up exec->bo[] with the GEM objects
+ * referenced by the job.
+ * @dev: DRM device
+ * @file_priv: DRM file for this fd
+ * @exec: V3D job being set up
+ *
+ * The command validator needs to reference BOs by their index within
+ * the submitted job's BO list.  This does the validation of the job's
+ * BO list and reference counting for the lifetime of the job.
+ */
+static int
+vc4_cl_lookup_bos(struct drm_device *dev,
+		  struct vc4_file *file_priv,
+		  struct vc4_exec_info *exec)
+{
+	struct drm_vc4_submit_cl *args = exec->args;
+	const uint32_t *handles = (const uint32_t *)(uintptr_t)args->bo_handles;
+	int ret = 0;
+	int i;
+
+	(void)dev;
+	exec->bo_count = args->bo_handle_count;
+
+	if (!exec->bo_count) {
+		/* See comment on bo_index for why we have to check
+		 * this.
+		 */
+		DRM_DEBUG("Rendering requires BOs to validate\n");
+		return -EINVAL;
+	}
+
+	if (handles == NULL || exec->bo_count > 0x10000u) {
+		DRM_DEBUG("BO handle array missing or too long\n");
+		return -EFAULT;
+	}
+
+	/* drm_gem_objects_lookup: every handle must be the task's own. */
+	exec->bo = kcalloc(exec->bo_count, sizeof(*exec->bo), GFP_KERNEL);
+	if (!exec->bo)
+		return -ENOMEM;
+	for (i = 0; i < (int)exec->bo_count; i++) {
+		exec->bo[i] = drm_gem_object_lookup(file_priv->task, handles[i]);
+		if (!exec->bo[i]) {
+			DRM_DEBUG("Failed to look up GEM BO %d: %u\n", i, (unsigned)handles[i]);
+			ret = -ENOENT;
+			goto fail_put_bo;
+		}
+	}
+
+	for (i = 0; i < (int)exec->bo_count; i++) {
+		ret = vc4_bo_inc_usecnt(to_vc4_bo(exec->bo[i]));
+		if (ret)
+			goto fail_dec_usecnt;
+	}
+
+	return 0;
+
+fail_dec_usecnt:
+	/* Decrease usecnt on acquired objects.
+	 * We cannot rely on  vc4_complete_exec() to release resources here,
+	 * because vc4_complete_exec() has no information about which BO has
+	 * had its ->usecnt incremented.
+	 * To make things easier we just free everything explicitly and set
+	 * exec->bo to NULL so that vc4_complete_exec() skips the 'BO release'
+	 * step.
+	 */
+	for (i-- ; i >= 0; i--)
+		vc4_bo_dec_usecnt(to_vc4_bo(exec->bo[i]));
+
+fail_put_bo:
+	/* Release any reference to acquired objects. */
+	for (i = 0; i < (int)exec->bo_count && exec->bo[i]; i++)
+		drm_gem_object_put(exec->bo[i]);
+
+	kvfree(exec->bo);
+	exec->bo = NULL;
+	return ret;
+}
+
+static int
+vc4_get_bcl(struct drm_device *dev, struct vc4_exec_info *exec)
+{
+	struct drm_vc4_submit_cl *args = exec->args;
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+	void *temp = NULL;
+	void *bin;
+	int ret = 0;
+	uint32_t bin_offset = 0;
+	uint32_t shader_rec_offset = roundup(bin_offset + args->bin_cl_size,
+					     16);
+	uint32_t uniforms_offset = shader_rec_offset + args->shader_rec_size;
+	uint32_t exec_size = uniforms_offset + args->uniforms_size;
+	uint32_t temp_size = exec_size + (sizeof(struct vc4_shader_state) *
+					  args->shader_rec_count);
+	struct vc4_bo *bo;
+
+	if (shader_rec_offset < args->bin_cl_size ||
+	    uniforms_offset < shader_rec_offset ||
+	    exec_size < uniforms_offset ||
+	    args->shader_rec_count >= (UINT_MAX /
+					  sizeof(struct vc4_shader_state)) ||
+	    temp_size < exec_size) {
+		DRM_DEBUG("overflow in exec arguments\n");
+		ret = -EINVAL;
+		goto fail;
+	}
+
+	/* Allocate space where we'll store the copied in user command lists
+	 * and shader records.
+	 *
+	 * We don't just copy directly into the BOs because we need to
+	 * read the contents back for validation, and I think the
+	 * bo->vaddr is uncached access.
+	 */
+	/* RiscOS-64: kvmalloc's memory is the kernel's; the RMA, where
+	 * malloc's is, is read-write for every task (Doc.Interface.ABI), so
+	 * a task could change the copy between its check and its use.  The
+	 * copy is made in kernel-only memory (c.riscos) instead. */
+	temp = v3d_kram_alloc(temp_size, NULL);
+	if (!temp) {
+		drm_err(dev, "Failed to allocate storage for copying "
+			"in bin/render CLs.\n");
+		ret = -ENOMEM;
+		goto fail;
+	}
+	bin = temp + bin_offset;
+	exec->shader_rec_u = temp + shader_rec_offset;
+	exec->uniforms_u = temp + uniforms_offset;
+	exec->shader_state = temp + exec_size;
+	exec->shader_state_size = args->shader_rec_count;
+
+	/* copy_from_user: the caller's own memory, read in its context. */
+	if ((args->bin_cl_size != 0 && args->bin_cl == 0) ||
+	    (args->shader_rec_size != 0 && args->shader_rec == 0) ||
+	    (args->uniforms_size != 0 && args->uniforms == 0)) {
+		ret = -EFAULT;
+		goto fail;
+	}
+	memcpy(bin, (const void *)(uintptr_t)args->bin_cl, args->bin_cl_size);
+	memcpy(exec->shader_rec_u, (const void *)(uintptr_t)args->shader_rec,
+	       args->shader_rec_size);
+	memcpy(exec->uniforms_u, (const void *)(uintptr_t)args->uniforms,
+	       args->uniforms_size);
+
+	bo = vc4_bo_create(dev, exec_size, true, VC4_BO_TYPE_BCL);
+	if (IS_ERR(bo)) {
+		drm_err(dev, "Couldn't allocate BO for binning\n");
+		ret = PTR_ERR(bo);
+		goto fail;
+	}
+	exec->exec_bo = &bo->base;
+
+	list_add_tail(&to_vc4_bo(&exec->exec_bo->base)->unref_head,
+		      &exec->unref_list);
+
+	exec->ct0ca = exec->exec_bo->dma_addr + bin_offset;
+
+	exec->bin_u = bin;
+
+	exec->shader_rec_v = exec->exec_bo->vaddr + shader_rec_offset;
+	exec->shader_rec_p = exec->exec_bo->dma_addr + shader_rec_offset;
+	exec->shader_rec_size = args->shader_rec_size;
+
+	exec->uniforms_v = exec->exec_bo->vaddr + uniforms_offset;
+	exec->uniforms_p = exec->exec_bo->dma_addr + uniforms_offset;
+	exec->uniforms_size = args->uniforms_size;
+
+	ret = vc4_validate_bin_cl(dev,
+				  exec->exec_bo->vaddr + bin_offset,
+				  bin,
+				  exec);
+	if (ret)
+		goto fail;
+
+	ret = vc4_validate_shader_recs(dev, exec);
+	if (ret)
+		goto fail;
+
+	if (exec->found_tile_binning_mode_config_packet) {
+		ret = vc4_v3d_bin_bo_get(vc4, &exec->bin_bo_used);
+		if (ret)
+			goto fail;
+	}
+
+fail:
+	if (temp)
+		v3d_kram_free(temp);
+	return ret;
+}
+
+static void
+vc4_complete_exec(struct drm_device *dev, struct vc4_exec_info *exec)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+	unsigned long irqflags = 0;
+	unsigned i;
+
+	if (exec->bo) {
+		for (i = 0; i < exec->bo_count; i++) {
+			struct vc4_bo *bo = to_vc4_bo(exec->bo[i]);
+
+			vc4_bo_dec_usecnt(bo);
+			drm_gem_object_put(exec->bo[i]);
+		}
+		kvfree(exec->bo);
+	}
+
+	while (!list_empty(&exec->unref_list)) {
+		struct vc4_bo *bo = list_first_entry(&exec->unref_list,
+						     struct vc4_bo, unref_head);
+		list_del(&bo->unref_head);
+		drm_gem_object_put(&bo->base.base);
+	}
+
+	/* Free up the allocation of any bin slots we used. */
+	spin_lock_irqsave(&vc4->job_lock, irqflags);
+	vc4->bin_alloc_used &= ~exec->bin_slots;
+	spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+
+	/* Release the reference on the binner BO if needed. */
+	if (exec->bin_bo_used)
+		vc4_v3d_bin_bo_put(vc4);
+
+	vc4_v3d_pm_put(vc4);
+
+	kfree(exec);
+}
+
+void
+vc4_job_handle_completed(struct vc4_dev *vc4)
+{
+	unsigned long irqflags = 0;
+
+	spin_lock_irqsave(&vc4->job_lock, irqflags);
+	while (!list_empty(&vc4->job_done_list)) {
+		struct vc4_exec_info *exec =
+			list_first_entry(&vc4->job_done_list,
+					 struct vc4_exec_info, head);
+		list_del(&exec->head);
+
+		spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+		vc4_complete_exec(&vc4->base, exec);
+		spin_lock_irqsave(&vc4->job_lock, irqflags);
+	}
+
+	spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+}
+
+/* Scheduled when any job has been completed, this walks the list of
+ * jobs that had completed and unrefs their BOs and frees their exec
+ * structs.
+ */
+void
+vc4_job_done_work(void)
+{
+	vc4_job_handle_completed(&vc4_device);
+}
+
+static int
+vc4_wait_for_seqno_ioctl_helper(struct drm_device *dev,
+				uint64_t seqno,
+				uint64_t *timeout_ns)
+{
+	uint64_t start = v3d_now_ns();
+	int ret = vc4_wait_for_seqno(dev, seqno, *timeout_ns, true);
+
+	/* RiscOS-64: the time left is given back whatever the outcome, so a
+	 * caller can see how long the wait took. */
+	if (*timeout_ns != ~0ull) {
+		uint64_t delta = v3d_now_ns() - start;
+
+		*timeout_ns = *timeout_ns >= delta ? *timeout_ns - delta : 0;
+	}
+
+	return ret;
+}
+
+int
+vc4_wait_seqno_ioctl(struct drm_device *dev, void *data,
+		     struct vc4_file *file_priv)
+{
+	struct drm_vc4_wait_seqno *args = data;
+
+	(void)file_priv;
+	return vc4_wait_for_seqno_ioctl_helper(dev, args->seqno,
+					       &args->timeout_ns);
+}
+
+/* Linux 4.4's vc4_wait_bo_ioctl: the last job that used the BO. */
+int
+vc4_wait_bo_ioctl(struct drm_device *dev, void *data,
+		  struct vc4_file *file_priv)
+{
+	int ret;
+	struct drm_vc4_wait_bo *args = data;
+	struct drm_gem_object *gem_obj;
+	struct vc4_bo *bo;
+
+	if (args->pad != 0)
+		return -EINVAL;
+
+	gem_obj = drm_gem_object_lookup(file_priv->task, args->handle);
+	if (!gem_obj) {
+		DRM_DEBUG("Failed to look up GEM BO %d\n", args->handle);
+		return -EINVAL;
+	}
+	bo = to_vc4_bo(gem_obj);
+
+	ret = vc4_wait_for_seqno_ioctl_helper(dev, bo->seqno,
+					      &args->timeout_ns);
+
+	drm_gem_object_put(gem_obj);
+	return ret;
+}
+
+/**
+ * vc4_submit_cl_ioctl() - Submits a job (frame) to the VC4.
+ * @dev: DRM device
+ * @data: ioctl argument
+ * @file_priv: DRM file for this fd
+ *
+ * This is the main entrypoint for userspace to submit a 3D frame to
+ * the GPU.  Userspace provides the binner command list (if
+ * applicable), and the kernel sets up the render command list to draw
+ * to the framebuffer described in the ioctl, using the command lists
+ * that the 3D engine's binner will produce.
+ */
+int
+vc4_submit_cl_ioctl(struct drm_device *dev, void *data,
+		    struct vc4_file *file_priv)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+	struct drm_vc4_submit_cl *args = data;
+	struct vc4_exec_info *exec;
+	uint64_t seqno = 0;
+	int ret = 0;
+
+	if (!vc4->v3d) {
+		DRM_DEBUG("VC4_SUBMIT_CL with no VC4 V3D probed\n");
+		return -ENODEV;
+	}
+
+	if ((args->flags & ~(VC4_SUBMIT_CL_USE_CLEAR_COLOR |
+			     VC4_SUBMIT_CL_FIXED_RCL_ORDER |
+			     VC4_SUBMIT_CL_RCL_ORDER_INCREASING_X |
+			     VC4_SUBMIT_CL_RCL_ORDER_INCREASING_Y)) != 0) {
+		DRM_DEBUG("Unknown flags: 0x%02x\n", args->flags);
+		return -EINVAL;
+	}
+
+	if (args->pad2 != 0) {
+		DRM_DEBUG("Invalid pad: 0x%08x\n", args->pad2);
+		return -EINVAL;
+	}
+
+	exec = kcalloc(1, sizeof(*exec), GFP_KERNEL);
+	if (!exec)
+		return -ENOMEM;
+
+	exec->dev = vc4;
+
+	ret = vc4_v3d_pm_get(vc4);
+	if (ret) {
+		kfree(exec);
+		return ret;
+	}
+
+	exec->args = args;
+	INIT_LIST_HEAD(&exec->unref_list);
+
+	ret = vc4_cl_lookup_bos(dev, file_priv, exec);
+	if (ret)
+		goto fail;
+
+	if (args->perfmonid) {
+		DRM_DEBUG("Perfmon %u: perfmons are not ported\n", (unsigned)args->perfmonid);
+		ret = -ENOENT;
+		goto fail;
+	}
+
+	if (args->in_sync || args->out_sync) {
+		DRM_DEBUG("Syncobjs are not ported\n");
+		ret = -ENOENT;
+		goto fail;
+	}
+
+	if (exec->args->bin_cl_size != 0) {
+		ret = vc4_get_bcl(dev, exec);
+		if (ret)
+			goto fail;
+	} else {
+		exec->ct0ca = 0;
+		exec->ct0ea = 0;
+	}
+
+	ret = vc4_get_rcl(dev, exec);
+	if (ret)
+		goto fail;
+
+	/* Clear this out of the struct we'll be putting in the queue,
+	 * since it's part of our stack.
+	 */
+	exec->args = NULL;
+
+	/* RiscOS-64: the validated bin list, shader records and uniforms and
+	 * the render list were written through the cached linear map of
+	 * kernel-only memory: written back for the V3D, which reads memory
+	 * uncached. */
+	{
+		struct vc4_bo *bo;
+
+		list_for_each_entry(bo, &exec->unref_list, unref_head)
+			v3d_dcache_clean(bo->base.vaddr, bo->base.base.size);
+	}
+
+	ret = vc4_queue_submit(dev, exec, &seqno);
+	if (ret)
+		goto fail;
+
+	/* Return the seqno for our job (Linux reads vc4->emit_seqno; the
+	 * job's own is kept, since exec may be complete and freed by now). */
+	args->seqno = seqno;
+
+	return 0;
+
+fail:
+	vc4_complete_exec(&vc4->base, exec);
+
+	return ret;
+}
+
+int vc4_gem_init(struct drm_device *dev)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
+
+	INIT_LIST_HEAD(&vc4->bin_job_list);
+	INIT_LIST_HEAD(&vc4->render_job_list);
+	INIT_LIST_HEAD(&vc4->job_done_list);
+	spin_lock_init(&vc4->job_lock);
+
+	mutex_init(&vc4->power_lock);
+	mutex_init(&vc4->bin_bo_lock);
+
+	return 0;
+}

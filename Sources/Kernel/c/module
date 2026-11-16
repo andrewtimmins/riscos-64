@@ -28,6 +28,7 @@
 #include <stdint.h>
 
 #include "area.h"
+#include "area32.h"
 #include "cache.h"
 #include "cpu.h"
 #include "filing.h"
@@ -38,7 +39,10 @@
 #include "modcall.h"
 #include "memmap.h"
 #include "mmu.h"
+#include "swis.h"
+#include "cmos.h"
 #include "module.h"
+#include "bootscreen.h"
 #include "pages.h"
 #include "process.h"
 #include "resourcefiles.h"
@@ -52,6 +56,8 @@
 #include "vectors.h"
 #include "version.h"
 #include "vspace.h"
+#include "watchdog.h"
+#include "worker.h"
 
 /* The module header: 32-bit offsets from the module's start
  * (Doc.Interface.ABI, "The header"). */
@@ -108,6 +114,10 @@ typedef struct rom_module {
   uint32_t           size;
   uint32_t           version;           /* BCD, 1.23 = &00012300 */
   unsigned           index;
+  /* Its title, copied into the RMA, which programs can read: the image
+   * is in the kernel's half, which they cannot, and OS_Module 19 and 20
+   * hand the title's address to whoever asks (enumerate_rom). */
+  const char        *title;
 } rom_module_t;
 
 typedef struct module {
@@ -121,6 +131,13 @@ typedef struct module {
   rom_module_t   *rom;                  /* the ROM module it came from */
   unsigned        calls;                /* SMP-safe SWIs in progress */
   bool            swis;                 /* its SWI chunk is registered */
+  /* A 32-bit module (OS_Module32, h.area32): where it really is, in the
+   * shared 32-bit module area, and 0 for every other.  base is then the
+   * kernel's copy of its image in the RMA, read for its title, help,
+   * commands and SWI names and never run: the translator runs it. */
+  uint32_t        foreign;
+  bool            foreign26;            /* and a 26-bit one (OS_Module32 2, R5 bit 0) */
+  bool            refused_32bit;        /* a 32-bit one of its title was refused */
 } module_t;
 
 typedef struct service {
@@ -161,13 +178,21 @@ static const utility_header_t utility_header = {
     0, 0, 0, offsetof(utility_header_t, messages), offsetof(utility_header_t, flags) },
   MF_AARCH64 | MF_SMPSAFE,
   "UtilityModule",
-  "MOS Utilities\t" KERNEL_VERSION " (" KERNEL_DATE ")",
+  "MOS Utilities\t" UTILITY_VERSION " (" KERNEL_DATE ")",
   "Resources:$.Resources.Kernel.Messages",
 };
 
 static rom_module_t  utility_rom;
 static module_t      utility;
 static incarnation_t utility_base;
+
+/* Where the header is given out (OS_Module 12, 18, 20 and 22's R3): a copy
+ * in the RMA, where programs read every other module's header, as 5.30's
+ * is in the ROM, readable by anyone.  The kernel's own memory is not
+ * readable from User mode, and a program reading UtilityModule's help
+ * string for the OS version (GCCSDK UnixLib unix/uname.c) faulted there.
+ * As the postfix below (postfix_for_caller). */
+static const utility_header_t *utility_given = &utility_header;
 
 static module_t     *chain;
 static rom_module_t *roms;
@@ -177,6 +202,10 @@ static service_t    *services;
 static unsigned      service_depth;
 static swi_node_t   *swi_table[SWI_BUCKETS];
 static spinlock_t    swi_lock = SPINLOCK_INIT;
+
+/* Who runs 32-bit modules: the translator's entry, which the kernel calls
+ * for what only it can do (OS_Module32 1). */
+static uint64_t foreign_entry, foreign_r12;
 
 static uint8_t  module_bitmap[MODULES_SIZE / PAGE_SIZE / 8];
 static vspace_t module_space = { "the module area", MODULES_BASE, MODULES_SIZE / PAGE_SIZE,
@@ -507,6 +536,11 @@ static const os_error_t *place(const uint8_t *src, module_t **out)
 /* Unmap a module, and free its memory and its node. */
 static void unplace(module_t *m)
 {
+  if (m->foreign != 0) {
+    (void)area_free(&area_rma, m->base);
+    system_heap_free(m);
+    return;
+  }
   mmu_unmap(m->va, m->pages * PAGE_SIZE);
   pages_free(m->head_pa, 1);
   pages_free(m->code_pa, (unsigned)m->code_pages);
@@ -525,6 +559,11 @@ static void swis_register(module_t *m)
   uint64_t    state;
 
   if (chunk == 0 || word(m->base, H_SWIENTRY) == 0)
+    return;
+  /* A 26-bit module's +&1C to +&24 are a chunk and its tables only if
+   * they are one (Translator ReadMe, "26-bit modules"). */
+  if (m->foreign26 && ((word(m->base, H_SWICHUNK) & 0xFF00003Fu) != 0 ||
+                       word(m->base, H_SWIENTRY) >= m->size || word(m->base, H_SWINAMES) >= m->size))
     return;
   n = system_heap_claim(sizeof *n);
   if (n == NULL)
@@ -617,7 +656,7 @@ bool module_swi_name(uint32_t number, char *out, size_t size)
   const char *at;
   uint32_t  offset;
 
-  if (m == NULL || (offset = word(m->base, H_SWINAMES)) == 0)
+  if (m == NULL || (offset = word(m->base, H_SWINAMES)) == 0 || offset >= m->size)
     return false;
   at = (const char *)m->base + offset;
   /* The prefix, then past it. */
@@ -658,7 +697,8 @@ bool module_swi_number(const char *name, uint32_t *number)
       const char *at;
       uint32_t    offset;
       size_t      prefix;
-      if (n->module == NULL || (offset = word(n->module->base, H_SWINAMES)) == 0)
+      if (n->module == NULL || (offset = word(n->module->base, H_SWINAMES)) == 0 ||
+          offset >= n->module->size)
         continue;
       at = (const char *)n->module->base + offset;
       prefix = strlen(at);
@@ -683,6 +723,15 @@ int module_swi(swi_t *s, const os_error_t **e)
 
   if (m == NULL)
     return 0;
+  if (m->foreign != 0) {
+    /* A 32-bit module's SWI from AArch64 code: the translator calls them
+     * for 32-bit code itself, and nothing converts a native caller's
+     * blocks yet (Sources.Programmer.Translator ReadMe). */
+    char title[40];
+    *e = swi_error(0x1E6, "SWI &%X is %s's, a 32-bit module, which only 32-bit code can call "
+                   "yet", (unsigned)(s->number & ~SWI_X_BIT), name(title_of(m), title, sizeof title));
+    return 1;
+  }
   if (m->flags & MF_SMPSAFE) {
     m = swi_owner(chunk, true);
     if (m == NULL || m->incarnations == NULL) {
@@ -757,6 +806,82 @@ static void services_remove(incarnation_t *inc)
     services_sweep();
 }
 
+static const os_error_t *foreign_call(uint64_t reason, uint32_t base, uint64_t x2, uint64_t x3,
+                                      uint64_t x4, uint64_t *x0);
+
+/* --- the 32-bit modules' half -------------------------------------------- */
+
+#define ARM32_NOP 0xE1A00000u              /* MOV R0,R0: a service table follows */
+
+/* Whether a 32-bit module in the chain takes this service: one whose
+ * table lists it, or one with no table, which is offered everything
+ * (s.ModHand, the Ursula service table, as services_add reads it here).
+ * Read from the kernel's copy of the module's image (foreign_add). */
+static bool foreign_wants(uint64_t service)
+{
+  for (module_t *m = chain; m != NULL; m = m->next) {
+    uint32_t entry;
+
+    if (m->foreign == 0 || (entry = word(m->base, H_SERVICE)) == 0 || entry + 4 > m->size)
+      continue;
+    if (word(m->base, entry) == ARM32_NOP && entry >= 4) {
+      uint32_t table = word(m->base, entry - 4);
+
+      if (table != 0 && table + 8 <= m->size) {
+        for (uint32_t at = table + 8; at + 4 <= m->size; at += 4) {
+          uint32_t n = word(m->base, at);
+
+          if (n == 0)
+            break;
+          if (n == (uint32_t)service)
+            return true;
+        }
+        continue;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+/* A register a 32-bit module can be handed: a 32-bit value, or a small
+ * negative one (as the translator's bridge widens them). */
+static bool fits_32(uint64_t v)
+{
+  return v <= 0xFFFFFFFFull || v >= 0xFFFFFFFFFFFFF000ull;
+}
+
+/* The service to the 32-bit modules, which are at the end of the chain,
+ * loaded after every ROM module: so after the native ones, in the order
+ * s.ModHand CallService goes down the chain, through the translator
+ * (OS_Module32 1, reason 4: R2 -> the ten registers, in and out), for
+ * every caller, 32-bit code's own OS_ServiceCall included (the handler
+ * offers it in that caller's thread); not one whose registers cannot be
+ * said in 32 bits; and not Service_ResourceFSStarting, whose R2 is a
+ * routine of ResourceFS's own, AArch64 code that 32-bit code cannot
+ * call. */
+static void foreign_service(uint64_t regs[10])
+{
+  if (foreign_entry == 0 || regs[1] == 0 || regs[1] == Service_ResourceFSStarting)
+    return;
+  for (unsigned k = 0; k <= 8; k++)
+    if (k != 1 && !fits_32(regs[k]))
+      return;
+  if (!foreign_wants(regs[1]))
+    return;
+  {
+    uint64_t          r0 = regs[0], number = regs[1];
+    const os_error_t *e = foreign_call(4, 0, (uint64_t)(uintptr_t)regs, 0, 0, NULL);
+
+    if (e != NULL)
+      klog("modules: service &%lX: the 32-bit modules could not be offered it: %s",
+           (unsigned long)number, e->errmess);
+    else if (regs[1] == 0 || regs[0] != r0)
+      klog("modules: service &%lX: a 32-bit module %s (R0 &%lX)", (unsigned long)number,
+           regs[1] == 0 ? "claimed it" : "changed R0", (unsigned long)regs[0]);
+  }
+}
+
 /* Kernel s.ArthurSWIs:754 to 1060: those whose table lists the service,
  * in the order they started, then those with no table; R1 = 0 claims.
  * R9 and above are the caller's. */
@@ -764,6 +889,10 @@ void module_service(uint64_t regs[10])
 {
   uint64_t service = regs[1];
 
+  /* The desktop is up (Desktop.Desktop c.module issues it once the Wimp
+   * has started every task): the boot has finished (c.watchdog). */
+  if (service == Service_StartedWimp)
+    watchdog_booted();
   /* UtilityModule's files, as its service handler would give them. */
   if (service == Service_ResourceFSStarting) {
     _kernel_swi_regs r;
@@ -799,6 +928,20 @@ void module_service(uint64_t regs[10])
         regs[1] = service;
     }
   }
+  /* The 32-bit modules after the native ones, as s.ModHand CallService
+   * goes down the chain, but not holding the RISC OS lock, at any depth
+   * (OS_ServiceCall is UNSAFE, so its caller's SWI holds it too): the
+   * translator may wait for its host task, which may wait for anything a
+   * module's code may want.  Holding it, a *Tasks that RemoteDebug ran
+   * (Service_NewApplication, as it started) and then killed while it
+   * waited spun in the translator with the lock, and every timer and
+   * interrupt thread stopped behind it (hang36, 07/11/2026).  A sleep
+   * lets go of it the same way (h.sched). */
+  if (regs[1] != 0) {
+    unsigned held = riscos_lock_drop();
+    foreign_service(regs);
+    riscos_lock_retake(held);
+  }
   if (--service_depth == 0)
     services_sweep();
   riscos_lock_release();
@@ -825,8 +968,12 @@ static incarnation_t *new_incarnation(const char *postfix)
 
   while ((unsigned char)postfix[n] > ' ')
     n++;
-  inc = system_heap_claim(sizeof *inc + n + 1);
-  if (inc == NULL)
+  /* In the RMA, not the system heap: OS_Module 12, 18 and 22 give R5
+   * pointing at the postfix, and a program, 32-bit code among them (the
+   * Screen plug-in keeps ScreenModes' base postfix), reads it there, as it
+   * read 5.30's system heap (s.ModHand:1117).  The system heap is the
+   * kernel's alone, above 4 GB. */
+  if (area_claim(&area_rma, sizeof *inc + n + 1, 0, 0, (void **)&inc) != NULL)
     return NULL;
   inc->next = NULL;
   inc->private_word = 0;
@@ -834,6 +981,31 @@ static incarnation_t *new_incarnation(const char *postfix)
   memcpy(inc->postfix, postfix, n);
   inc->postfix[n] = '\0';
   return inc;
+}
+
+static void incarnation_free(incarnation_t *inc)
+{
+  (void)area_free(&area_rma, inc);
+}
+
+/* Where R5 points for an instance: its postfix, or for the UtilityModule's
+ * own, which is the kernel's, an empty string in the RMA. */
+static uint64_t postfix_for_caller(incarnation_t *inc)
+{
+  static char *empty;
+
+  if (inc != &utility_base)
+    return (uint64_t)(uintptr_t)inc->postfix;
+  if (__atomic_load_n(&empty, __ATOMIC_ACQUIRE) == NULL) {
+    void *b = NULL;
+    if (area_claim(&area_rma, 16, 0, 0, &b) == NULL) {
+      ((char *)b)[0] = 0;
+      void *was = NULL;
+      if (!__atomic_compare_exchange_n(&empty, &was, b, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        (void)area_free(&area_rma, b);
+    }
+  }
+  return (uint64_t)(uintptr_t)empty;
 }
 
 static unsigned count_incarnations(const module_t *m)
@@ -852,6 +1024,48 @@ static void free_private_word(incarnation_t *inc)
     (void)area_free(&area_rma, (void *)(uintptr_t)inc->private_word);
   inc->private_word = 0;
 }
+
+/* Call the translator for a 32-bit module (OS_Module32): X0 the reason,
+ * X1 the module's 32-bit address, X2 to X4 as the reason says.  0
+ * Command (X2 its code's offset, X3 the tail, X4 the parameter count), 1
+ * Kill (finalise it), 2 Load (X2 the file, X3 the environment string; X0
+ * back is where it went), 3 Enter (X2 the tail).  Called with whatever
+ * the caller holds; the translator waits for a 32-bit task to do the
+ * work, and a wait lets go of the RISC OS lock (h.sched).  4 Service (X2
+ * -> the ten registers of a service call, which the 32-bit modules are
+ * offered, in and out; foreign_service). */
+static const os_error_t *foreign_call(uint64_t reason, uint32_t base, uint64_t x2, uint64_t x3,
+                                      uint64_t x4, uint64_t *x0)
+{
+  uint64_t regs[13] = { 0 };
+
+  if (foreign_entry == 0)
+    return kernel_error(ErrorNumber_NotMod, "No32Bit:32-bit modules need the translator, "
+                        "which is not running");
+  regs[0] = reason;
+  regs[1] = base;
+  regs[2] = x2;
+  regs[3] = x3;
+  regs[4] = x4;
+  regs[12] = foreign_r12;
+  if (module_entry(foreign_entry, regs) & FLAG_V)
+    return copy_error(regs[0], "the translator");
+  if (x0 != NULL)
+    *x0 = regs[0];
+  return NULL;
+}
+
+/* The module whose initialisation is running, which is not in the chain
+ * until it has succeeded (link_and_init): what it claims there (OS_Claim,
+ * a code variable) is judged by its own flags (module_code_is_smp_safe).
+ * Judged by the chain, every vector an SMP-safe module claimed as it
+ * started was taken for a legacy module's: the VDU's and SpriteExtend's
+ * VduV, FileSwitch's FileV and the rest were all called holding the RISC
+ * OS lock, so every VDU SWI from every thread queued for it behind the
+ * timer thread's tickers (04/11/2026: !SciCalc's error box, inside
+ * ColourTrans_ReturnFontColours, waited there holding the Wimp's lock,
+ * and the desktop stopped). */
+static module_t *initialising;
 
 /* Start an instance (s.ModHand:1935 to 2063). */
 static const os_error_t *call_init(module_t *m, incarnation_t *inc, const char *env)
@@ -873,12 +1087,20 @@ static const os_error_t *call_init(module_t *m, incarnation_t *inc, const char *
     regs[10] = (uint64_t)(uintptr_t)env;
     regs[11] = count_incarnations(m);        /* 0: the hardware, of which none */
     regs[12] = (uint64_t)(uintptr_t)&inc->private_word;
-    if (call_enabled((uint64_t)(uintptr_t)m->base + init, regs) & FLAG_V) {
-      const os_error_t *e = copy_error(regs[0], "the module's initialisation");
-      free_private_word(inc);
-      if (first)
-        swis_unregister(m);
-      return e;
+    {
+      module_t *was = initialising;
+      uint64_t  flags;
+
+      __atomic_store_n(&initialising, m, __ATOMIC_RELEASE);
+      flags = call_enabled((uint64_t)(uintptr_t)m->base + init, regs);
+      __atomic_store_n(&initialising, was, __ATOMIC_RELEASE);
+      if (flags & FLAG_V) {
+        const os_error_t *e = copy_error(regs[0], "the module's initialisation");
+        free_private_word(inc);
+        if (first)
+          swis_unregister(m);
+        return e;
+      }
     }
   }
   services_add(m, inc);
@@ -897,6 +1119,15 @@ static const os_error_t *call_final(module_t *m, incarnation_t *inc)
 
   if (m == &utility)
     return kernel_error(ErrorNumber_CantKill, "CantKill:Module is currently active");
+  if (m->foreign != 0) {
+    /* Finalised by the translator, in a 32-bit task (OS_Module32). */
+    const os_error_t *e = foreign_call(1, m->foreign, 0, 0, 0, NULL);
+    if (e != NULL)
+      return e;
+    if (last)
+      swis_unregister(m);
+    return NULL;
+  }
 
   for (incarnation_t *i = m->incarnations; i != NULL && i != inc; i = i->next)
     index++;
@@ -915,6 +1146,10 @@ static const os_error_t *call_final(module_t *m, incarnation_t *inc)
       return e;
     }
   }
+  /* Its workers, if it left any going, before its code goes (h.worker):
+   * this instance's, or all of the module's with its last. */
+  workers_module_gone((uint64_t)(uintptr_t)m->base, m->size,
+                      (uint64_t)(uintptr_t)&inc->private_word, last);
   free_private_word(inc);
   return NULL;
 }
@@ -944,7 +1179,7 @@ static const os_error_t *kill_incarnation(module_t *m, incarnation_t *inc, bool 
       break;
     }
   service_module(Service_ModulePostFinal, m, inc);
-  system_heap_free(inc);
+  incarnation_free(inc);
   if (m->incarnations == NULL) {
     name(title_of(m), title, sizeof title);
     unlink_module(m);
@@ -989,7 +1224,7 @@ static const os_error_t *link_and_init(const uint8_t *src, uint64_t size, const 
   inc->base = true;
   e = call_init(m, inc, env);
   if (e != NULL) {
-    system_heap_free(inc);
+    incarnation_free(inc);
     unplace(m);
     return e;
   }
@@ -1071,6 +1306,7 @@ static rom_module_t *rom_start_node(rom_module_t *r, module_t *prev, unsigned *f
     klog("modules: ROM module %u, %s: not started: error &%X, \"%s\"", r->index, title,
          (unsigned)e->errnum, e->errmess);
     (*failed)++;
+    bootscreen_module(r->index, nroms - 1, title);
     return r;
   }
   m->rom = r;
@@ -1078,6 +1314,9 @@ static rom_module_t *rom_start_node(rom_module_t *r, module_t *prev, unsigned *f
        (unsigned)(r->version >> 16), (unsigned)((r->version >> 8) & 0xFF),
        (unsigned long)(uintptr_t)m->base, (unsigned long)((m->size + 1023) >> 10),
        (m->flags & MF_SMPSAFE) ? "SMP-safe" : "legacy, under the RISC OS lock");
+  /* The boot screen's bar, which is RiscOS-64's own (c.bootscreen): this
+   * is one of the nroms - 1 modules after UtilityModule. */
+  bootscreen_module(r->index, nroms - 1, title);
   return r;
 }
 
@@ -1092,14 +1331,21 @@ unsigned module_start(void)
        "image", (unsigned long)MODULES_BASE, (unsigned long)(MODULES_SIZE >> 20),
        (unsigned long)rom_chain_pa, (unsigned long)rom_chain_end_pa);
   /* UtilityModule first: in the chain, started, as the kernel is. */
-  utility_rom.image = (const uint8_t *)&utility_header;
+  {
+    void *copy = NULL;
+    if (area_claim(&area_rma, sizeof utility_header, 0, 0, &copy) == NULL) {
+      memcpy(copy, &utility_header, sizeof utility_header);
+      utility_given = copy;
+    }
+  }
+  utility_rom.image = (const uint8_t *)utility_given;
   utility_rom.size = sizeof utility_header;
   utility_rom.version = version_of(utility_rom.image, sizeof utility_header);
   utility_rom.index = nroms++;
   *tail = &utility_rom;
   tail = &utility_rom.next;
   utility_base.base = true;
-  utility.base = (uint8_t *)(uintptr_t)&utility_header;
+  utility.base = (uint8_t *)(uintptr_t)utility_given;
   utility.size = sizeof utility_header;
   utility.flags = utility_header.flags;
   utility.incarnations = &utility_base;
@@ -1111,6 +1357,7 @@ unsigned module_start(void)
     if (r == NULL)
       break;
     r->next = NULL;
+    r->title = NULL;
     r->image = p + 4;
     r->size = len;
     r->version = version_of(r->image, len);
@@ -1118,6 +1365,19 @@ unsigned module_start(void)
     *tail = r;
     tail = &r->next;
     p = (const uint8_t *)(((uintptr_t)p + 4 + len + 3) & ~(uintptr_t)3);
+  }
+  for (rom_module_t *r = roms; r != NULL; r = r->next) {
+    const char *from = (const char *)r->image + word(r->image, H_TITLE);
+    size_t      n = 0;
+    void       *block = NULL;
+
+    while ((unsigned char)from[n] >= ' ')
+      n++;
+    if (area_claim(&area_rma, n + 1, 0, 0, &block) == NULL) {
+      memcpy(block, from, n);
+      ((char *)block)[n] = 0;
+      r->title = block;
+    }
   }
   klog("modules: %u ROM modules; starting each in turn, each holding the RISC OS lock",
        nroms);
@@ -1131,6 +1391,14 @@ unsigned module_start(void)
     while (last != NULL && last->next != NULL)
       last = last->next;
     rom_start_node(r, last, &failed);
+  }
+  /* Update territory in case it changed after ModuleInitForKbdScan
+   * (s.NewReset:663-666): CMOS &18 holds it encoded so that 0 is UK. */
+  {
+    unsigned           territory = cmos_read(0x18) ^ 1;
+    const os_error_t  *e = (const os_error_t *)_swix(Territory_Select, _IN(0), (long)territory);
+    klog("modules: territory %u (CMOS &18) selected with Territory_Select: %s", territory,
+         e == NULL ? "done" : e->errmess);
   }
   {
     uint64_t r[10] = { 0 };
@@ -1198,7 +1466,14 @@ static const os_error_t *rma_reason(swi_t *s)
       s->r[2] = (uint64_t)(uintptr_t)block;
       return NULL;
     case 7:
-      return area_free(&area_rma, (void *)(uintptr_t)s->r[2]);
+      e = area_free(&area_rma, (void *)(uintptr_t)s->r[2]);
+      /* Said where it came from, as OS_Heap's own refusal is (c.heap):
+       * the error is often reported far from the free. */
+      if (e != NULL)
+        klog("RMA: OS_Module 7 of &%lX refused (%s), from &%lX in %s",
+             (unsigned long)s->r[2], e->errmess, (unsigned long)s->frame->elr,
+             process_self() != NULL ? process_self()->name : "the kernel");
+      return e;
     case 13:
       block = (void *)(uintptr_t)s->r[2];
       e = area_extend(&area_rma, &block, (int64_t)s->r[3]);
@@ -1237,7 +1512,7 @@ static const os_error_t *get_names(swi_t *s, bool pointer)
     return kernel_error(ErrorNumber_NoMoreIncarnations, "NoMoreIncarnations:No more incarnations of that module");
   s->r[3] = (uint64_t)(uintptr_t)m->base;
   s->r[4] = pointer ? (uint64_t)(uintptr_t)&inc->private_word : inc->private_word;
-  s->r[5] = (uint64_t)(uintptr_t)inc->postfix;
+  s->r[5] = postfix_for_caller(inc);
   if (inc->next != NULL) {
     s->r[2]++;
   } else {
@@ -1271,7 +1546,7 @@ static const os_error_t *new_instance(const char *arg)
       return kernel_error(ErrorNumber_SysHeapFull, "SysHeapFull:The area of memory reserved for the system heap is full");
     e = call_init(m, fresh, env_after_name(p));
     if (e != NULL) {
-      system_heap_free(fresh);
+      incarnation_free(fresh);
       return e;
     }
     fresh->next = m->incarnations;           /* new instances are preferred */
@@ -1296,7 +1571,7 @@ static const os_error_t *new_instance(const char *arg)
     if (fresh != NULL) {
       fresh->next = started->incarnations->next;
       fresh->private_word = started->incarnations->private_word;
-      system_heap_free(started->incarnations);
+      incarnation_free(started->incarnations);
       started->incarnations = fresh;
     }
     return NULL;
@@ -1331,7 +1606,7 @@ static const os_error_t *rename_instance(const char *arg, const char *to)
   for (service_t *sv = services; sv != NULL; sv = sv->next)
     if (sv->incarnation == inc)
       sv->incarnation = fresh;
-  system_heap_free(inc);
+  incarnation_free(inc);
   return NULL;
 }
 
@@ -1347,11 +1622,62 @@ static const os_error_t *enumerate_rom(swi_t *s, bool info)
   if (r == NULL)
     return kernel_error(ErrorNumber_NoMoreModules, "NoMoreModules:No more modules");
   s->r[1]++;
-  s->r[3] = (uint64_t)(uintptr_t)(r->image + word(r->image, H_TITLE));
+  s->r[3] = r->title != NULL ? (uint64_t)(uintptr_t)r->title
+                             : (uint64_t)(uintptr_t)(r->image + word(r->image, H_TITLE));
   s->r[4] = rom_active(r) ? 1 : 0;
   if (info)
     s->r[6] = r->version;
   return NULL;
+}
+
+/* A 32-bit module's header: its flags word says 32-bit and not AArch64
+ * (Doc.Interface.ABI, "Modules"; PRM 5a, the module flags). */
+static bool is_32bit(const uint8_t *b, uint64_t size)
+{
+  uint32_t flags_at;
+
+  if (size < H_SIZE)
+    return false;
+  flags_at = word(b, H_FLAGS);
+  return flags_at != 0 && (flags_at & 3) == 0 && (uint64_t)flags_at + 4 <= size &&
+         (word(b, flags_at) & (MF_32BIT | MF_AARCH64)) == MF_32BIT;
+}
+
+/* A squeezed module (modsqz): its init offset has the top bit set, and
+ * what is left is the size of the squeezed image, whose last five words
+ * say how to expand it (Kernel s.UnSqueeze, CheckForSqueezedModule).
+ * Squeezing is 32-bit RISC OS's, from before AArch64 modules, and the
+ * flags word is inside the squeezed part, so such a module is the
+ * translator's: it expands it (c.mod32, as s.ModHand:1945 does in
+ * CallInit) and then says whether it is 32-bit. */
+static bool is_squeezed(const uint8_t *b, uint64_t size)
+{
+  uint32_t end_at;
+
+  if (size < 0x1C || (word(b, H_INIT) & 0x80000000u) == 0)
+    return false;
+  end_at = word(b, H_INIT) & 0x7FFFFFFFu;
+  return end_at >= 20 && end_at <= size && (end_at & 3) == 0 && word(b, H_TITLE) != 0 &&
+         word(b, H_TITLE) < size;
+}
+
+/* A 26-bit module, written before the flags word (PRM 5a, the module
+ * flags), which 26-bit RISC OS runs: a header whose title is inside it and
+ * whose flags word, if it has one, says neither AArch64 nor 32-bit.  The
+ * translator checks the rest of its header as s.ModHand CheckHeader does,
+ * and runs it as 26-bit code (Translator ReadMe, "26-bit modules"). */
+static bool is_26bit(const uint8_t *b, uint64_t size)
+{
+  uint32_t flags_at;
+
+  if (size < 0x20 || word(b, H_TITLE) == 0 || word(b, H_TITLE) >= size)
+    return false;
+  if (size < H_SIZE)
+    return true;
+  flags_at = word(b, H_FLAGS);
+  if (flags_at == 0 || (flags_at & 3) != 0 || (uint64_t)flags_at + 4 > size)
+    return true;
+  return (word(b, flags_at) & (MF_32BIT | MF_AARCH64)) == 0;
 }
 
 /* The reasons that change or read the chain, under the RISC OS lock. */
@@ -1412,6 +1738,50 @@ static const os_error_t *load_file(const char *line, module_t **out, const char 
     r[2] = (uint64_t)(uintptr_t)block;
     r[3] = 0;                             /* at R2 */
     e = filing_call(FileV, r, &claimed);
+    if (e == NULL && (is_32bit(block, size) || is_squeezed(block, size) || is_26bit(block, size))) {
+      /* A 32-bit or 26-bit module: the translator's to load, into the
+       * shared 32-bit module area, and to start, in a translated task; it
+       * then adds it to the chain (OS_Module32 2). */
+      uint64_t base = 0;
+      module_t *native = NULL;
+
+      /* Never over a native module of the same title (Doc.Interface.ABI,
+       * "32-bit modules beside native ones"): our native modules give the
+       * RISC OS 5.30 version of the interface they implement, so a boot
+       * sequence's *RMEnsure finds them; a *RMLoad that would replace one
+       * with 5.30's 32-bit module is refused quietly, said once in the
+       * log, and the native module stands as what was loaded. */
+      if (word(block, H_TITLE) != 0 && word(block, H_TITLE) < size) {
+        const char *title = (const char *)block + word(block, H_TITLE);
+        for (module_t *k = chain; k != NULL && native == NULL; k = k->next) {
+          const char *p = title;
+          if (k->foreign == 0 && title_matches(&p, title_of(k), '%') &&
+              (unsigned char)*p <= ' ')
+            native = k;
+        }
+      }
+      if (native != NULL) {
+        char title[64];
+        if (!native->refused_32bit) {
+          native->refused_32bit = true;
+          klog("modules: %s: not loading the 32-bit module of that title from %s over the "
+               "native one", name(title_of(native), title, sizeof title), file);
+        }
+        (void)area_free(&area_rma, block);
+        if (out != NULL)
+          *out = native;
+        return NULL;
+      }
+      (void)area_free(&area_rma, block);
+      e = foreign_call(2, 0, (uint64_t)(uintptr_t)file, (uint64_t)(uintptr_t)*after, 0, &base);
+      for (m = chain; e == NULL && m != NULL && m->foreign != (uint32_t)base; m = m->next)
+        ;
+      if (e == NULL && m == NULL)
+        e = kernel_error(ErrorNumber_NotMod, "NotMod:This is not a relocatable module");
+      if (out != NULL)
+        *out = m;
+      return e;
+    }
     if (e == NULL) {
       e = insert(block, size, *after, &m);
       if (e == NULL)
@@ -1442,6 +1812,8 @@ static const os_error_t *chain_reason(swi_t *s)
       e = load_file(arg, &m, &after);
       if (e != NULL || word(m->base, H_START) == 0)
         return e;
+      if (m->foreign != 0)
+        return foreign_call(3, m->foreign, (uint64_t)(uintptr_t)after, 0, 0, NULL);
       name(title_of(m), title, sizeof title);
       return process_run_module(title, (uint64_t)(uintptr_t)m->base + word(m->base, H_START),
                                 after, m->incarnations->private_word,
@@ -1458,6 +1830,8 @@ static const os_error_t *chain_reason(swi_t *s)
         return e;
       if (word(m->base, H_START) == 0)
         return NULL;
+      if (m->foreign != 0)
+        return foreign_call(3, m->foreign, s->r[2], 0, 0, NULL);
       name(title_of(m), title, sizeof title);
       /* A program of its own: waited for from the kernel (the prompt),
        * in its caller's place from a program (h.process).  While a thread
@@ -1468,6 +1842,9 @@ static const os_error_t *chain_reason(swi_t *s)
     }
     case 3: {                           /* ReInit */
       e = lookup(arg, &m, &prev, &inc, &postfix, &after);
+      if (e == NULL && m->foreign != 0)
+        return kernel_error(ErrorNumber_BadParameters, "No32BitReInit:A 32-bit module cannot be "
+                            "restarted yet: *RMKill it and *RMLoad it again");
       if (e != NULL && e->errnum == ErrorNumber_RMNotFound) {
         rom_module_t *r = rom_named(arg);
         module_t     *started;
@@ -1494,7 +1871,7 @@ static const os_error_t *chain_reason(swi_t *s)
         *at = inc->next;
         e = call_init(m, inc, skip_spaces(after));
         if (e != NULL) {
-          system_heap_free(inc);
+          incarnation_free(inc);
           if (m->incarnations == NULL) {
             unlink_module(m);
             unplace(m);
@@ -1534,8 +1911,37 @@ static const os_error_t *chain_reason(swi_t *s)
     case 10: {                          /* AddArea: a module in an RMA block */
       uint64_t size;
       void    *block = (void *)(uintptr_t)s->r[1];
+
+      /* A module of the title of a native one, from the 32-bit world's
+       * RMA (the shared 32-bit module area): refused quietly, as *RMLoad
+       * of one is (load_file; Doc.Interface.ABI), the native module
+       * standing.  RISC OS 5.30's !ThemeDefs does this: it copies the ROM
+       * TaskManager into the RMA, renames a sprite in the copy and
+       * inserts it (PROCpatchswitcher), which here would replace the
+       * native Task Manager with a copy of itself. */
+      if (s->r[1] >= AREA32_BASE && s->r[1] + H_SIZE <= AREA32_BASE + AREA32_SIZE &&
+          word(block, H_TITLE) != 0 && word(block, H_TITLE) < 256) {
+        const char *title = (const char *)block + word(block, H_TITLE);
+        for (module_t *k = chain; k != NULL; k = k->next) {
+          const char *q = title;
+          if (k->foreign == 0 && title_matches(&q, title_of(k), '%') &&
+              (unsigned char)*q <= ' ') {
+            char name_buf[64];
+            if (!k->refused_32bit) {
+              k->refused_32bit = true;
+              klog("modules: %s: not inserting the copy of it a 32-bit program gave "
+                   "OS_Module 10; the native module stands", name(title_of(k), name_buf,
+                                                                sizeof name_buf));
+            }
+            return NULL;
+          }
+        }
+      }
       if (heap_block_size((void *)(uintptr_t)area_rma.base, block, &size) != NULL)
         return kernel_error(ErrorNumber_NotMod, "NotMod:This is not a relocatable module");
+      if (is_32bit(block, size - HEAP_OVERHEAD))
+        return kernel_error(ErrorNumber_NotMod, "No32BitArea:A 32-bit module is loaded from a file, "
+                            "by *RMLoad");
       e = insert(block, size - HEAP_OVERHEAD, "\r", NULL);
       (void)area_free(&area_rma, block);  /* copied, or refused: freed either way */
       return e;
@@ -1578,7 +1984,7 @@ static const os_error_t *chain_reason(swi_t *s)
       s->r[2] = which;
       s->r[3] = (uint64_t)(uintptr_t)m->base;
       s->r[4] = inc->private_word;
-      s->r[5] = (uint64_t)(uintptr_t)inc->postfix;
+      s->r[5] = postfix_for_caller(inc);
       return NULL;
     }
     case 19:
@@ -1603,8 +2009,36 @@ static const os_error_t *chain_reason(swi_t *s)
  * (Sources.Kernel.SWIs). */
 const os_error_t *swi_module(swi_t *s)
 {
-  if (s->r[0] == 5 || s->r[0] == 6 || s->r[0] == 7 || s->r[0] == 13 || s->r[0] == 24)
-    return rma_reason(s);
+  if (s->r[0] == 5 || s->r[0] == 6 || s->r[0] == 7 || s->r[0] == 13 || s->r[0] == 24) {
+    /* Who made the RMA grow: the area's own line ("memory: ... the RMA")
+     * says how far, and this one who asked, so that a leak can be traced
+     * to the module (*Modules gives the bases) or program that has it. */
+    uint64_t          before = area_rma.size, reason = s->r[0], bytes = s->r[3];
+    const os_error_t *e = rma_reason(s);
+
+    /* Said as it passes each megabyte, not at each page: a RAM:: file of
+     * 8 MB grew it two thousand times, a line each.  The caller is named
+     * by its module (its title and offset) or task, not "the kernel" for
+     * every module's call. */
+    if (area_rma.size >> 20 != before >> 20 && area_rma.size > before) {
+      process_t  *p = process_self();
+      const char *title = NULL;
+      uint64_t    offset = 0;
+      char        who[48];
+
+      if (module_name_address(s->frame->elr, &title, &offset)) {
+        size_t n = 0;
+        while (n < 31 && (unsigned char)title[n] > ' ')
+          n++;
+        snprintf(who, sizeof who, "%.*s+&%lX", (int)n, title, (unsigned long)offset);
+      } else
+        snprintf(who, sizeof who, "%s", p != NULL ? p->name : "the kernel");
+      klog("RMA: grown to %lu KB, last by OS_Module %lu of %lu bytes, from &%lX in %s",
+           (unsigned long)(area_rma.size / 1024), (unsigned long)reason,
+           (unsigned long)bytes, (unsigned long)s->frame->elr, who);
+    }
+    return e;
+  }
   return chain_reason(s);
 }
 
@@ -1623,9 +2057,14 @@ const os_error_t *swi_service_call(swi_t *s)
 
 bool module_code_is_smp_safe(uint64_t address)
 {
+  module_t *init = __atomic_load_n(&initialising, __ATOMIC_ACQUIRE);
+
   if (address >= (uint64_t)(uintptr_t)__image_start &&
       address < (uint64_t)(uintptr_t)__image_end)
     return true;                      /* the kernel's own */
+  if (init != NULL && address >= (uint64_t)(uintptr_t)init->base &&
+      address < (uint64_t)(uintptr_t)init->base + init->size)
+    return (init->flags & MF_SMPSAFE) != 0;
   for (module_t *m = chain; m != NULL; m = m->next)
     if (address >= (uint64_t)(uintptr_t)m->base &&
         address < (uint64_t)(uintptr_t)m->base + m->size)
@@ -1633,7 +2072,172 @@ bool module_code_is_smp_safe(uint64_t address)
   return false;
 }
 
+bool module_name_address(uint64_t address, const char **title, uint64_t *offset)
+{
+  for (module_t *m = __atomic_load_n(&chain, __ATOMIC_ACQUIRE); m != NULL; m = m->next)
+    if (address >= (uint64_t)(uintptr_t)m->base &&
+        address < (uint64_t)(uintptr_t)m->base + m->size) {
+      *title = title_of(m);
+      *offset = address - (uint64_t)(uintptr_t)m->base;
+      return true;
+    }
+  return false;
+}
+
 const uint8_t *module_utility_base(void)
 {
-  return (const uint8_t *)&utility_header;
+  return (const uint8_t *)utility_given;
+}
+
+/* --- 32-bit modules (OS_Module32) -------------------------------------- */
+
+bool module_foreign_base(const void *base, uint32_t *base32)
+{
+  for (module_t *m = chain; m != NULL; m = m->next)
+    if (m->base == base) {
+      *base32 = m->foreign;
+      return m->foreign != 0;
+    }
+  return false;
+}
+
+bool module_foreign_26(const void *base)
+{
+  for (module_t *m = chain; m != NULL; m = m->next)
+    if (m->base == base)
+      return m->foreign != 0 && m->foreign26;
+  return false;
+}
+
+const os_error_t *module_foreign_command(const void *base, uint32_t code, const char *tail,
+                                         unsigned count)
+{
+  uint32_t base32 = 0;
+
+  if (!module_foreign_base(base, &base32))
+    return kernel_error(ErrorNumber_RMNotFound, "RMNotFound:Module not found");
+  return foreign_call(0, base32, code, (uint64_t)(uintptr_t)tail, count, NULL);
+}
+
+/* Add a 32-bit module the translator has loaded and started: a copy of
+ * its image is kept in the RMA, with its flags word saying 32-bit and
+ * SMP-safe (it runs under the translator's own lock, not the RISC OS
+ * lock), and it goes at the end of the chain, its SWI chunk registered. */
+static const os_error_t *foreign_add(const uint8_t *image, uint64_t size, uint32_t base32,
+                                     uint64_t private_word, bool r26)
+{
+  module_t      *m;
+  incarnation_t *inc;
+  void          *copy = NULL;
+  uint32_t       flags_at, flags;
+  module_t     **p;
+  char           title[40];
+
+  if (!(r26 ? is_26bit(image, size) : is_32bit(image, size)) || word(image, H_TITLE) == 0 ||
+      word(image, H_TITLE) >= size)
+    return kernel_error(ErrorNumber_NotMod, "NotMod:This is not a relocatable module");
+  for (m = chain; m != NULL; m = m->next)
+    if (m->foreign == base32)
+      return kernel_error(ErrorNumber_IncarnationExists, "IncarnationExists:Incarnation already exists");
+  if (area_claim(&area_rma, size, 0, 0, &copy) != NULL)
+    return kernel_error(ErrorNumber_MHNoRoom, "MHNoRoom:The area of memory reserved for "
+                        "relocatable modules is full");
+  m = system_heap_claim(sizeof *m);
+  inc = new_incarnation("Base");
+  if (m == NULL || inc == NULL) {
+    system_heap_free(m);
+    incarnation_free(inc);
+    (void)area_free(&area_rma, copy);
+    return kernel_error(ErrorNumber_SysHeapFull, "SysHeapFull:The area of memory reserved for the system heap is full");
+  }
+  memcpy(copy, image, size);
+  if (r26) {
+    /* The copy is kept as it is: a 26-bit module's +&2C and +&30 came
+     * after it was written and may be its title or help (BASICTrans's
+     * title is at +&2C), so nothing here reads them for it, and its SWI
+     * chunk counts only if it is one (swis_register). */
+    flags = MF_SMPSAFE;
+  } else {
+    flags_at = word(image, H_FLAGS);
+    flags = word(image, flags_at) | MF_SMPSAFE;
+    memcpy((uint8_t *)copy + flags_at, &flags, 4);
+  }
+  memset(m, 0, sizeof *m);
+  m->base = copy;
+  m->size = size;
+  m->flags = flags;
+  m->foreign = base32;
+  m->foreign26 = r26;
+  inc->base = true;
+  inc->private_word = private_word;
+  m->incarnations = inc;
+  swis_register(m);
+  for (p = &chain; *p != NULL; p = &(*p)->next)
+    ;
+  *p = m;
+  klog("modules: %s: a %s module at &%08X (%lu KB), run by the translator",
+       name(title_of(m), title, sizeof title), r26 ? "26-bit" : "32-bit", base32,
+       (unsigned long)((size + 1023) / 1024));
+  return NULL;
+}
+
+static const os_error_t *foreign_remove(uint32_t base32)
+{
+  char title[40];
+
+  for (module_t *m = chain; m != NULL; m = m->next)
+    if (m->foreign == base32) {
+      swis_unregister(m);
+      unlink_module(m);
+      klog("modules: %s: the 32-bit module is gone", name(title_of(m), title, sizeof title));
+      while (m->incarnations != NULL) {
+        incarnation_t *i = m->incarnations;
+        m->incarnations = i->next;
+        incarnation_free(i);
+      }
+      unplace(m);
+      return NULL;
+    }
+  return kernel_error(ErrorNumber_RMNotFound, "RMNotFound:Module not found");
+}
+
+/* OS_Module32 (Kernel.SWIs): the kernel's half of 32-bit modules. */
+const os_error_t *swi_module_32(swi_t *s)
+{
+  process_t *me = process_self();
+
+  switch (s->r[0]) {
+  case 0:                               /* MapArea */
+    if (me == NULL)
+      return kernel_error(0x4E0, "VMNotProgram:OS_Module32 0 is for programs");
+    area32_map(me);
+    s->r[0] = AREA32_BASE;
+    s->r[1] = AREA32_SIZE;
+    return NULL;
+  case 1:                               /* SetHandler */
+    /* In a module's code: the module may be starting, and not yet in the
+     * chain, so the module area is what is checked. */
+    if (s->r[1] != 0 && (s->r[1] < MODULES_BASE || s->r[1] >= MODULES_BASE + MODULES_SIZE))
+      return kernel_error(ErrorNumber_BadParameters, "BadParameters:Parameters not recognised");
+    foreign_entry = s->r[1];
+    foreign_r12 = s->r[2];
+    return NULL;
+  case 2:                               /* Add */
+    if (s->r[2] == 0 || s->r[2] > 0x1000000 || !mmu_accessible(s->r[1], 0) ||
+        !mmu_accessible(s->r[1] + s->r[2] - 1, 0) || s->r[3] < AREA32_BASE ||
+        s->r[3] >= AREA32_BASE + AREA32_SIZE)
+      return kernel_error(ErrorNumber_BadParameters, "BadParameters:Parameters not recognised");
+    return foreign_add((const uint8_t *)(uintptr_t)s->r[1], s->r[2], (uint32_t)s->r[3], s->r[4],
+                       (s->r[5] & 1) != 0);
+  case 3:                               /* Remove */
+    return foreign_remove((uint32_t)s->r[1]);
+  case 4:                               /* PageZero */
+    if (me == NULL || !me->area32)
+      return kernel_error(0x4E0, "VMNotProgram:OS_Module32 4 is for programs that have the area");
+    if (area32_page_zero(me) != NULL)
+      return kernel_error(0x184, "NoSpace:Not enough memory for page zero");
+    return NULL;
+  default:
+    return kernel_error(ErrorNumber_BadModuleReason, "BadModuleReason:Unknown OS_Module call");
+  }
 }

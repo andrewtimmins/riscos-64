@@ -1,0 +1,1301 @@
+/*
+ * Copyright 2010 Castle Technology Ltd
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* SoundDMA: level 0 of the sound system, RISC OS 5.30's HAL version
+ * (HWSupport.Sound.Sound0HAL s.Sound0, s.Sound0ARM and s.DeviceList; "s.
+ * Sound0" below), in C.  The SWIs (Sound_Configure to _ControllerInfo),
+ * the commands (*Audio, *Speaker, *Stereo, *SoundGain, *Configure
+ * SoundSystem), the services (Service_Sound 0, 1, 8, 9, 10) and what
+ * comes out are 5.30's, routine by routine; the Pi build of 5.30 is the
+ * ARM one (s.Version: UseNEON is :LNOT: NoARMA, false for the Pi's
+ * ARMv6 ROM; so no software mixer), with ARMv6's instructions (SSAT,
+ * PKHBT, SHADD16), whose arithmetic is what c.fill does.
+ *
+ * Ours: 5.30 keeps its state at a fixed address in the kernel's workspace
+ * (SoundLevel0Base) and fills buffers in an RTSupport routine with
+ * interrupts off, its SWIs also entered with interrupts off.  Here the
+ * state is this module's, under a spin lock, and buffers are filled on
+ * the audio device's own thread when it calls back (BCMSound's worker,
+ * a synchronous device: s.Sound0 CustomDMASync_Sync); the lock is held
+ * only to take a copy of what the fill needs, and a SWI that takes away
+ * something a fill may be using (a level 1 or 2 handler, the linear
+ * handler) waits until no fill is.  The device comes from the kernel's
+ * device list (OS_Hardware 4, Service_Hardware) as 5.30's does; this
+ * machine has no DMAManager, RTSupport or VFPSupport, so a device must
+ * have AudioCustomDMAEnable, and the services about those modules are not
+ * needed. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "SoundDMAHdr.h"
+#include "soundsys.h"
+#include "sounddma.h"
+
+const void *Resources(void);
+
+#define MESSAGES_FILE "Resources:$.Resources.SoundDMA.Messages"
+
+/* Hdr:NewErrors. */
+#define ErrorNumber_BuffOverflow      0x1E4
+#define ErrorNumber_BadParameters     0x1EA
+#define ErrorNumber_BadSoundParameter 0x20000
+#define ErrorNumber_BadSoundChannel   0x20001
+#define ErrorNumber_BadSoundStereo    0x20002
+#define ErrorNumber_BadSoundGain      0x20009
+#define ErrorNumber_NoSoundDevices    0x2000A
+#define ErrorNumber_BadSoundDevice    0x2000C
+#define ErrorNumber_SoundDevNotFound  0x2000D
+
+/* hdr.CMOS: PrintSoundCMOS (TutuCMOS, &84), bit 7 "Oversampled". */
+#define PrintSoundCMOS 0x84
+
+/* s.Sound0 constants. */
+#define SCRate        22050
+#define SCPeriod      (1000000 / SCRate)
+#define SCBufferLen   224
+#define SCLogChannel  0
+#define SCSoundGain   0
+#define MinOSPeriod   42
+#define MaxDeviceVersion 3                /* s.Version */
+#define MinDeviceVersion 1
+
+sounddma_t l0;                            /* Sound0Segment and SoundRMA */
+
+static uint64_t messages[4];
+static bool     messages_open;
+static bool     in_init;                  /* our own SWIs are not there yet */
+
+/* --- the lock ----------------------------------------------------------------- */
+
+static volatile uint32_t lock_word;
+
+void sounddma_lock(void)
+{
+  while (__atomic_exchange_n(&lock_word, 1u, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&lock_word, __ATOMIC_RELAXED) != 0)
+      sound_cpu_relax();
+}
+
+void sounddma_unlock(void)
+{
+  __atomic_store_n(&lock_word, 0u, __ATOMIC_RELEASE);
+}
+
+static uint64_t now_ns(void)
+{
+  return sound_now_ns();
+}
+
+/* Wait (for at most half a second) until no fill is in progress: after a
+ * handler a fill may be running has been taken away. */
+void sounddma_wait_fill(void)
+{
+  uint64_t end = now_ns() + 500000000u;
+
+  while (__atomic_load_n(&l0.filling, __ATOMIC_ACQUIRE) != 0 && now_ns() < end)
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&l0.filling, 1L, 10000000L);
+}
+
+/* --- errors --------------------------------------------------------------------- */
+
+static _kernel_oserror *error_lookup(uint32_t number, const char *token, const char *fallback,
+                                     bool global)
+{
+  static _kernel_oserror fixed;
+  struct {
+    uint32_t number;
+    char     token[12];
+  } block;
+
+  block.number = number;
+  strncpy(block.token, token, sizeof block.token - 1);
+  block.token[sizeof block.token - 1] = 0;
+  if (global || messages_open) {
+    _kernel_oserror *e = _swix(MessageTrans_ErrorLookup, _INR(0, 3), &block,
+                               global ? 0L : (long)(uintptr_t)messages, 0L, 0L);
+    if (e != NULL && e->errnum == (int)number)
+      return e;
+  }
+  fixed.errnum = (int)number;
+  strncpy(fixed.errmess, fallback, sizeof fixed.errmess - 1);
+  return &fixed;
+}
+
+#define ERR(n, tok, text) error_lookup(ErrorNumber_##n, tok, text, false)
+
+/* --- the device list (s.DeviceList) -------------------------------------------- */
+
+static device_entry_t *find_by_device(audio_device_t *d, device_entry_t **prev)
+{
+  device_entry_t *p = NULL;
+
+  for (device_entry_t *e = l0.device_list; e != NULL; p = e, e = e->next)
+    if (e->device == d) {
+      if (prev != NULL)
+        *prev = p;
+      return e;
+    }
+  return NULL;
+}
+
+/* DeviceList_FindByID: a space or control terminated ID. */
+static device_entry_t *find_by_id(const char *id)
+{
+  for (device_entry_t *e = l0.device_list; e != NULL; e = e->next) {
+    const char *a = id, *b = e->id;
+    for (;;) {
+      char c = *a++;
+      if ((unsigned char)c <= ' ')
+        c = 0;
+      if (c != *b++)
+        break;
+      if (c == 0)
+        return e;
+    }
+  }
+  return NULL;
+}
+
+/* DeviceList_Add: "SoundDMA#HAL_xxxx_yyyyyyyy" from the ID and Location. */
+static device_entry_t *device_list_add(audio_device_t *d)
+{
+  device_entry_t *e = malloc(sizeof *e);
+
+  if (e == NULL)
+    return NULL;
+  e->device = d;
+  snprintf(e->id, sizeof e->id, "SoundDMA#HAL_%04X_%08X", (unsigned)d->dev.id,
+           (unsigned)d->dev.location);
+  e->next = l0.device_list;
+  l0.device_list = e;
+  return e;
+}
+
+static void device_list_remove(audio_device_t *d)
+{
+  device_entry_t *prev = NULL, *e = find_by_device(d, &prev);
+
+  if (e == NULL)
+    return;
+  if (prev != NULL)
+    prev->next = e->next;
+  else
+    l0.device_list = e->next;
+  free(e);
+}
+
+static bool version_ok(const hal_device_t *d)
+{
+  return d->version < ((MaxDeviceVersion + 1u) << 16) && d->version >= (MinDeviceVersion << 16);
+}
+
+/* Initialise_DeviceList: OS_Hardware 4 for audio controllers we can drive. */
+static void device_list_initialise(void)
+{
+  long next = 0;
+
+  for (;;) {
+    audio_device_t *d = NULL;
+
+    if (_swix(OS_Hardware, _INR(0, 1) | _IN(8) | _OUTR(1, 2),
+              (long)((MaxDeviceVersion << 16) | HALDeviceType_Audio | HALDeviceAudio_AudC), next,
+              (long)OSHW_DeviceEnumerate, &next, &d) != NULL || next == -1)
+      return;
+    if (d->dev.version < (MinDeviceVersion << 16))
+      continue;
+    if (find_by_device(d, NULL) == NULL)
+      (void)device_list_add(d);
+  }
+}
+
+static void device_list_finalise(void)
+{
+  while (l0.device_list != NULL)
+    device_list_remove(l0.device_list->device);
+}
+
+/* --- configuration (s.Sound0 Sound0Config and the routines it calls) ------------ */
+
+static unsigned log2nchan(void)
+{
+  return (l0.config >> 24) & 3u;
+}
+
+static uint32_t buff_len(void)
+{
+  return l0.config & 0xFFFFu;
+}
+
+static uint8_t period_now(void)
+{
+  return (uint8_t)(l0.config >> 16);
+}
+
+static uint8_t flags_now(void)
+{
+  return (uint8_t)(l0.config >> 24);
+}
+
+static void set_flags(uint8_t f)
+{
+  l0.config = (l0.config & 0x00FFFFFFu) | ((uint32_t)f << 24);
+}
+
+/* process_oversample: in flags, samples per buffer, user-visible period,
+ * 1-based rate index; out the flags and the index to program. */
+static uint8_t process_oversample(uint8_t flags, uint32_t samples, uint32_t period,
+                                  uint32_t *index)
+{
+  audio_device_t *d = l0.device;
+  uint32_t        r4, r5;
+
+  flags &= (uint8_t)~DoOversample;        /* assuming not possible */
+  if ((flags & OversampleFlag) == 0)
+    return flags;
+  if (period < MinOSPeriod)               /* f too high */
+    return flags;
+  if (samples > SoundDMABufferSize / 8)   /* too big to handle double-length */
+    return flags;
+  if (d == NULL)
+    return flags;
+  r4 = d->rate_table[*index - 1].frequency;
+  r5 = *index;
+  for (;;) {
+    uint32_t lr;
+    r5++;
+    if (r5 > d->num_rates)
+      return flags;
+    lr = d->rate_table[r5 - 1].frequency;
+    if (r4 > lr >> 1)                     /* "Assume bottom bit of Fs*2 irrelevant" */
+      continue;
+    if (r4 < lr >> 1)
+      return flags;
+    break;
+  }
+  *index = r5;                            /* Select new rate index */
+  return flags | DoOversample;
+}
+
+/* WorkOutVIDCParams: the table's entry closest to the period asked for
+ * (periods fall as the index rises); out the period used. */
+static uint32_t work_out_params(uint32_t samples, uint32_t period)
+{
+  audio_device_t *d = l0.device;
+  uint32_t        lr = 1, n, index;
+  int32_t         r7, r8;
+  uint8_t         flags;
+
+  if (d == NULL)
+    return period_now();                  /* no device: the rate stays */
+  n = d->num_rates;
+  for (;;) {
+    uint32_t p = d->rate_table[lr - 1].period;
+    r7 = (int32_t)p - (int32_t)period;
+    if (r7 == 0)
+      break;
+    if (r7 > 0) {                         /* freq > entry: look at next */
+      if (lr == n)
+        break;
+      lr++;
+      continue;
+    }
+    /* freq < entry: the closer of this and the one before */
+    if (lr == 1)
+      break;
+    lr--;
+    r8 = (int32_t)period - (int32_t)d->rate_table[lr - 1].period;
+    if (r7 < r8)
+      break;
+    lr++;
+    break;
+  }
+  l0.cur_sr_value = d->rate_table[lr - 1].frequency;
+  l0.cur_sr_index = lr;
+  index = lr;
+  flags = process_oversample(flags_now(), samples, d->rate_table[lr - 1].period, &index);
+  set_flags(flags);
+  l0.cur_sr_index_os = index;
+  return d->rate_table[lr - 1].period;
+}
+
+static void service_sound(uint32_t reason, uint64_t r2, uint64_t r3)
+{
+  (void)_swix(OS_ServiceCall, _INR(0, 3), (long)reason, (long)Service_Sound, (long)r2,
+              (long)r3);
+}
+
+/* UpdateHALParams: the device told the rate and buffer, sound off and on
+ * round it, Service_SoundConfigChanging. */
+static void update_hal_params(void)
+{
+  audio_device_t *d = l0.device;
+  uint8_t         os;
+  uint32_t        len, index;
+
+  if (d == NULL)
+    return;
+  os = flags_now() & DoOversample;
+  len = buff_len();
+  if (os)
+    len <<= 1;
+  index = l0.cur_sr_index_os;
+  if (l0.hal_buff_len != len || l0.hal_sr_index != index) {
+    bool was_on = (l0.semaphore & 0x80000000u) == 0;
+
+    l0.hal_buff_len = (uint16_t)len;
+    l0.hal_sr_index = index;
+    l0.user_os_flag = os;
+    if (os)
+      len >>= 1;                          /* the non-oversampled size, for the service */
+    if (was_on && !in_init)
+      (void)sounddma_enable(1);           /* Sound off */
+    service_sound(Service_SoundConfigChanging, l0.cur_sr_value, len);
+    d->set_rate(d, index - 1);
+    if (was_on && !in_init)
+      (void)sounddma_enable(2);           /* Sound back on again */
+    return;
+  }
+  /* "if the user turned off oversampling at the same time as doubling the
+   * sample rate and buffer size then we'll have skipped out a required
+   * Service_SoundConfigChanging call" */
+  if (l0.user_os_flag == os)
+    return;
+  if (l0.user_os_flag < os)               /* LT: oversampling now on */
+    len >>= 1;
+  l0.user_os_flag = os;
+  service_sound(Service_SoundConfigChanging, l0.cur_sr_value, len);
+}
+
+/* ConvImages: 8 x 3 bits, channel 0 in bits 2:0, 1 = MAX L, 7 = MAX R. */
+static uint32_t conv_images(const uint8_t images[8])
+{
+  uint32_t r0 = 0;
+
+  for (int ch = 7; ch >= 0; ch--) {
+    uint32_t v = images[ch];
+    if (v < 0xE0)
+      v += 0x10;
+    v >>= 5;
+    if (v == 0)
+      v = 1;                              /* correct for min */
+    r0 = (r0 << 3) | v;
+  }
+  return r0;
+}
+
+/* Sound0Stereo, with the log2 of the channel count to replicate across. */
+static int32_t stereo(uint32_t channel, int32_t position, unsigned log2)
+{
+  uint32_t ch = channel - 1, r2, nchans = 1u << log2;
+  int32_t  old;
+
+  if (ch >= SOUND_PHYS_CHANNELS)
+    return -128;
+  r2 = (uint32_t)(position + 0x80);
+  old = (int32_t)l0.images[ch] - 0x80;
+  if (r2 == 0 || r2 >= 0x100)
+    return old;
+  for (uint32_t i = ch; i < 8; i += nchans)
+    l0.images[i] = (uint8_t)r2;
+  l0.images_c_n = conv_images(l0.images);
+  return old;
+}
+
+/* Sound0Config: R0 to R4 in, the old values out; 0 means no change. */
+static void configure(uint64_t r[5], bool init)
+{
+  uint32_t r0 = (uint32_t)r[0], r1 = (uint32_t)r[1], r2 = (uint32_t)r[2];
+  uint64_t r3 = r[3], r4 = r[4];
+  uint32_t log2, old_config, granularity, minimum;
+  audio_device_t *d = l0.device;
+  sound_level1_t *old1;
+  sound_level2_t *old2;
+
+  if (r0 == 0) {
+    log2 = log2nchan();
+  } else {
+    log2 = r0 - 1;                        /* 1=>0, 2=>1 FOR LOGS! */
+    if (log2 == 3)
+      log2 = 2;                           /* 2,3 => 2 */
+    else if (log2 > 3)
+      log2 = 3;                           /* 4,5,6,7 => 3 */
+  }
+
+  /* MUST UPDATE STEREO POSITIONS, for the new number of channels (not
+   * from initialisation, where the SWIs are not there yet). */
+  if (!init)
+    for (uint32_t ch = 1; ch <= (1u << log2); ch++)
+      (void)stereo(ch, stereo(ch, -128, log2), log2);
+
+  if (r1 == 0)
+    r1 = buff_len();
+  r1 <<= log2;                            /* scale for NChannels of 8bit data */
+  if (r1 > SoundDMABufferSize)
+    r1 = SoundDMABufferSize;
+  r1 >>= log2;                            /* back to per channel */
+
+  /* minimum buffer size and granularity */
+  minimum = 0;
+  granularity = 0;
+  if (d != NULL && d->dev.version >= (2u << 16)) {
+    minimum = d->min_buff_size;
+    granularity = d->buff_align;
+  }
+  if (minimum < 32)
+    minimum = 32;                         /* >= 32 bytes of data */
+  if (r1 < minimum >> 2)
+    r1 = minimum >> 2;
+  if (granularity == 0)
+    granularity = 16;
+  while (granularity & 0xF)
+    granularity <<= 1;
+  granularity >>= 2;                      /* in stereo sample pairs */
+  {
+    uint32_t q = r1 / granularity, rem = r1 % granularity;
+    if (rem != 0)
+      rem = granularity;                  /* round the remainder up */
+    r1 = granularity * q + rem;
+  }
+  if (r1 > SoundDMABufferSize >> 2)
+    r1 = (SoundDMABufferSize >> 2) / granularity * granularity;
+
+  if (r2 == 0)
+    r2 = period_now();
+  r2 = work_out_params(r1, r2);
+
+  if (r3 == 0)
+    r3 = (uint64_t)(uintptr_t)l0.level1;
+  if (r4 == 0)
+    r4 = (uint64_t)(uintptr_t)l0.level2;
+
+  old_config = l0.config;
+  r[0] = 1u << ((old_config >> 24) & 3u);
+  r[1] = old_config & 0xFFFFu;
+  r[2] = (old_config >> 16) & 0xFFu;
+  l0.config = r1 | (r2 << 16) | (log2 << 24) | (old_config & 0xFC000000u);
+  old1 = l0.level1;
+  old2 = l0.level2;
+  l0.level1 = (sound_level1_t *)(uintptr_t)r3;
+  l0.level2 = (sound_level2_t *)(uintptr_t)r4;
+  r[3] = (uint64_t)(uintptr_t)old1;
+  r[4] = (uint64_t)(uintptr_t)old2;
+}
+
+/* --- Sound_Enable (s.Sound0 Sound0Enable) ---------------------------------------- */
+
+static _kernel_oserror *try_initialise_device(device_entry_t *e);
+
+/* Initialise_Device: the first device on the list that starts. */
+static _kernel_oserror *initialise_device(void)
+{
+  _kernel_oserror *e = NULL;
+
+  if (l0.device != NULL)
+    return NULL;
+  if (l0.device_list == NULL)
+    return ERR(NoSoundDevices, "M04", "No sound controller devices found");
+  for (device_entry_t *d = l0.device_list; d != NULL; d = d->next)
+    if ((e = try_initialise_device(d)) == NULL)
+      return NULL;
+  return e;
+}
+
+uint32_t sounddma_enable_r(uint32_t r0, _kernel_oserror **error)
+{
+  uint32_t previous = (l0.semaphore & 0x80000000u) ? 1 : 2;
+  audio_device_t *d;
+
+  *error = NULL;
+  if (r0 < 1)
+    return previous;                      /* just return value */
+  l0.reenable_flag = 0;                   /* any state change request clears it */
+  if (r0 == 1) {
+    if (previous == 1)
+      return previous;
+    l0.semaphore = 0x80000000u;
+    d = l0.device;
+    if (d != NULL) {
+      d->pre_disable(d);
+      d->post_disable(d);
+    }
+    service_sound(Service_SoundDisabled, 0, 0);
+    l0.reset_pending = 1;
+    return previous;
+  }
+  if (previous == 2)
+    return previous;                      /* turning on when already on */
+  (void)sounddma_reenable_r(error);
+  return previous;
+}
+
+/* Sound0Reenable / the turn-on path (label 15): clear the semaphore, find
+ * the device, Service_SoundEnabled, and AudioCustomDMAEnable. */
+bool sounddma_reenable_r(_kernel_oserror **error)
+{
+  audio_device_t  *d;
+  _kernel_oserror *e;
+  uint32_t         size;
+
+  *error = NULL;
+  l0.semaphore = 0;
+  if ((e = initialise_device()) == NULL) {
+    d = l0.device;
+    if (d->dev.version < (2u << 16) || d->custom_dma_enable == NULL)
+      e = ERR(BadSoundDevice, "M06", "Sound controller device initialisation failed");
+  }
+  if (e != NULL) {
+    l0.semaphore = 0x80000000u;
+    *error = e;
+    return false;
+  }
+  service_sound(Service_SoundEnabled, 0, 0);
+  size = buff_len() * ((flags_now() & DoOversample) ? 8u : 4u);
+  l0.reset_pending = 0;
+  e = d->custom_dma_enable(d, size, l0.buffers[0], l0.buffers[1], &l0,
+                           (d->flags & AudioFlag_Synchronous) && d->dev.version >= (3u << 16)
+                               ? sounddma_sync : sounddma_async);
+  if (e != NULL) {
+    service_sound(Service_SoundDisabled, 0, 0);
+    l0.semaphore = 0x80000000u;
+    *error = e;
+    return false;
+  }
+  return true;
+}
+
+uint32_t sounddma_enable(uint32_t r0)
+{
+  _kernel_oserror *e;
+  return sounddma_enable_r(r0, &e);
+}
+
+/* --- devices (s.Sound0 TryInitialise_Device, Finalise_Device) ------------------- */
+
+static _kernel_oserror *try_initialise_device(device_entry_t *entry)
+{
+  audio_device_t *d = entry->device;
+  uint8_t         flags;
+
+  if (!d->dev.activate(&d->dev))
+    return ERR(BadSoundDevice, "M06", "Sound controller device initialisation failed");
+  l0.device = d;
+  /* our stereo reverse flag */
+  flags = flags_now() & (uint8_t)~DoReverse;
+  if (d->dev.version >= (2u << 16) && (d->flags & AudioFlag_StereoReverse))
+    flags |= DoReverse;
+  set_flags(flags);
+  l0.reset_pending = 0;                   /* allow reset callbacks */
+  /* "If HALSRIndex is -1, it means we previously lost a device and this is
+   * the new device that's replacing it": the closest rate to the old. */
+  if (l0.hal_sr_index == UINT32_MAX) {
+    uint32_t n = d->num_rates, cur = l0.cur_sr_value;
+    const audio_rate_t *p = d->rate_table + n;
+    uint64_t r[5] = { 0 };
+    uint32_t semaphore = l0.semaphore;
+
+    for (;;) {
+      p--;
+      if (!(p->frequency > cur && n > 1))
+        break;
+      n--;
+    }
+    r[2] = p->period;
+    l0.semaphore = 0x80000000u;           /* no Sound_Enable from within Sound_Config */
+    configure(r, false);
+    update_hal_params();
+    l0.semaphore = semaphore;
+  }
+  return NULL;
+}
+
+static void finalise_device(void)
+{
+  audio_device_t *d = l0.device;
+
+  if (d == NULL)
+    return;
+  l0.reset_pending = 1;
+  (void)sounddma_enable(1);               /* Ensure sound off */
+  l0.device = NULL;
+  l0.cur_sr_index = 1;                    /* claim the first rate while there is none */
+  l0.hal_sr_index = UINT32_MAX;           /* reprogram the device when one comes */
+  d->dev.deactivate(&d->dev);
+}
+
+/* PostFinal_DisableSound: sound off, and remember to turn it on again. */
+static void post_final_disable_sound(void)
+{
+  uint8_t flag = l0.reenable_flag;
+  uint32_t was = sounddma_enable(1);
+
+  l0.reenable_flag = (uint8_t)(flag | (was >> 1));
+}
+
+/* Try_Reinit. */
+static _kernel_oserror *try_reinit(void)
+{
+  _kernel_oserror *e;
+
+  if (l0.reenable_flag == 0)
+    return NULL;
+  if ((e = initialise_device()) != NULL)
+    return e;
+  (void)sounddma_enable_r(2, &e);
+  if (e == NULL)
+    l0.reenable_flag = 0;
+  return e;
+}
+
+/* --- SWIs ----------------------------------------------------------------------- */
+
+static _kernel_oserror *copy_str(const char *s, uint64_t buffer, uint64_t *length)
+{
+  uint32_t n = 0;
+
+  while ((unsigned char)s[n] >= 32)
+    n++;
+  n++;                                    /* the terminator */
+  if (buffer < 0x4000 || *length < n) {   /* "Basic sanity test" */
+    *length = n;
+    return error_lookup(ErrorNumber_BuffOverflow, "BufOFlo", "Buffer overflow", true);
+  }
+  *length = n;
+  memcpy((char *)(uintptr_t)buffer, s, n - 1);
+  ((char *)(uintptr_t)buffer)[n - 1] = 0;
+  return NULL;
+}
+
+static _kernel_oserror *copy_data(const void *data, uint32_t n, uint64_t buffer, uint64_t *length)
+{
+  if (buffer < 0x4000 || *length < n) {
+    *length = n;
+    return error_lookup(ErrorNumber_BuffOverflow, "BufOFlo", "Buffer overflow", true);
+  }
+  *length = n;
+  memcpy((void *)(uintptr_t)buffer, data, n);
+  return NULL;
+}
+
+static _kernel_oserror *bad_parameters(void)
+{
+  return error_lookup(ErrorNumber_BadParameters, "BadParm", "Bad parameters", true);
+}
+
+static _kernel_oserror *dev_not_found(void)
+{
+  return ERR(SoundDevNotFound, "M07", "Sound controller device not found");
+}
+
+/* Sound0SampleRate's SR_maptab. */
+static const audio_rate_t *rate_entry(uint32_t index)
+{
+  audio_device_t *d = l0.device;
+
+  if (index - 1 >= d->num_rates)
+    return NULL;
+  return &d->rate_table[index - 1];
+}
+
+static _kernel_oserror *swi_sample_rate(_kernel_swi_regs *r)
+{
+  audio_device_t *d = l0.device;
+  uint32_t        r0 = (uint32_t)r->r[0];
+  const audio_rate_t *p;
+
+  switch (r0) {
+  case 0:                                 /* NSR */
+    r->r[1] = d != NULL ? (long)d->num_rates : 1;
+    return NULL;
+  case 1:                                 /* current index and rate */
+    r->r[2] = (long)l0.cur_sr_value;
+    r->r[1] = (long)l0.cur_sr_index;
+    return NULL;
+  case 2:                                 /* the rate of index R1 */
+    if (d == NULL) {
+      r->r[2] = (long)l0.cur_sr_value;
+      return NULL;
+    }
+    if ((p = rate_entry((uint32_t)r->r[1])) == NULL)
+      break;
+    r->r[2] = (long)p->frequency;
+    return NULL;
+  case 3: {                               /* select index R1 */
+    uint32_t index = (uint32_t)r->r[1], os_index = index;
+    uint8_t  flags;
+
+    if (d == NULL) {
+      r->r[2] = (long)l0.cur_sr_value;
+      r->r[1] = (long)l0.cur_sr_index;
+      return NULL;
+    }
+    if ((p = rate_entry(index)) == NULL)
+      break;
+    sounddma_lock();
+    l0.config = (l0.config & ~0x00FF0000u) | ((uint32_t)p->period << 16);
+    flags = process_oversample(flags_now(), buff_len(), p->period, &os_index);
+    set_flags(flags);
+    l0.cur_sr_index_os = os_index;
+    r->r[1] = (long)l0.cur_sr_index;
+    l0.cur_sr_index = index;
+    r->r[2] = (long)l0.cur_sr_value;
+    l0.cur_sr_value = p->frequency;
+    sounddma_unlock();
+    r->r[0] = 3;
+    update_hal_params();
+    return NULL;
+  }
+  default:
+    break;
+  }
+  r->r[1] = 0;
+  r->r[2] = 0;
+  return bad_parameters();
+}
+
+static _kernel_oserror *swi_mode(_kernel_swi_regs *r)
+{
+  uint32_t r0 = (uint32_t)r->r[0];
+  uint8_t  flags;
+
+  sounddma_lock();
+  flags = flags_now();
+  if (r0 == 0) {
+    sounddma_unlock();
+    r->r[0] = 1;                          /* new system, 16-bit */
+    r->r[1] = 1 | ((flags & OversampleFlag) ? 1u << 4 : 0) | ((flags & DoMono) ? 1u << 5 : 0);
+    return NULL;
+  }
+  if (r0 == 1) {                          /* automatic oversampling */
+    uint32_t index = l0.cur_sr_index;
+    uint8_t  was = flags;
+
+    flags &= (uint8_t)~OversampleFlag;
+    if ((uint32_t)r->r[1] != 0)
+      flags |= OversampleFlag;
+    r->r[1] = (was & OversampleFlag) ? 1 : 0;
+    flags = process_oversample(flags, buff_len(), period_now(), &index);
+    set_flags(flags);
+    l0.cur_sr_index_os = index;
+    sounddma_unlock();
+    r->r[0] = 1;
+    update_hal_params();
+    return NULL;
+  }
+  if (r0 == 3) {                          /* mono */
+    uint8_t was = flags;
+    if ((uint32_t)r->r[1] != 0)
+      flags |= DoMono;
+    else
+      flags &= (uint8_t)~DoMono;
+    set_flags(flags);
+    sounddma_unlock();
+    r->r[1] = (was & DoMono) ? 1 : 0;
+    return NULL;
+  }
+  sounddma_unlock();
+  return NULL;                            /* 2 not implemented, others ignored */
+}
+
+static _kernel_oserror *swi_speaker(_kernel_swi_regs *r)
+{
+  audio_device_t *d = l0.device;
+  uint32_t        r0 = (uint32_t)r->r[0];
+  long            mute = 0, gain = 0;
+
+  if (d == NULL || d->mixer == NULL) {
+    r->r[0] = 2;                          /* no mixer: cannot control the speaker */
+    return NULL;
+  }
+  if (_swix(SoundCtrl_GetMix, _INR(0, 2) | _OUTR(3, 4), 0L, (long)MixerCategory_Speaker, 0L,
+            &mute, &gain) != NULL) {
+    r->r[0] = 2;                          /* no speaker channel: act as if no mixer */
+    return NULL;
+  }
+  r->r[0] = (mute & 1) ? 1 : 2;
+  if (r0 < 1)
+    return NULL;
+  return _swix(SoundCtrl_SetMix, _INR(0, 4), 0L, (long)MixerCategory_Speaker, 0L,
+               r0 == 1 ? 1L : 0L, gain);
+}
+
+static _kernel_oserror *swi_linear_handler(_kernel_swi_regs *r)
+{
+  uint32_t r0 = (uint32_t)r->r[0];
+  uint64_t old_code = (uint64_t)(uintptr_t)l0.lin16gen;
+  uint64_t old_r0 = (uint64_t)(uintptr_t)l0.lin16gen_r0;
+
+  if (r0 > 1)
+    return NULL;                          /* ignored, not even an error */
+  if (r0 == 1) {
+    uint64_t code = (uint64_t)r->r[1];
+    if (code != 0 && !sound_native_code(code))
+      return error_lookup(0xFC, "BadAddress", "Bad address", true);
+    sounddma_lock();
+    l0.lin16gen = (sounddma_linear_fn *)(uintptr_t)code;
+    l0.lin16gen_r0 = (void *)(uintptr_t)r->r[2];
+    sounddma_unlock();
+    sounddma_wait_fill();
+  }
+  r->r[1] = (long)old_code;
+  r->r[2] = old_code != 0 ? (long)old_r0 : -1L;
+  return NULL;
+}
+
+static _kernel_oserror *swi_read_sys_info(_kernel_swi_regs *r)
+{
+  uint32_t r0 = (uint32_t)r->r[0];
+
+  if (r0 == Sound_RSI_Features) {
+    r->r[0] = 0;
+    r->r[1] = Sound_RSI_Feature_Service8910 | Sound_RSI_Feature_ControllerSelection;
+    return NULL;
+  }
+  if (r0 == Sound_RSI_DefaultController) {
+    device_entry_t  *e = l0.device != NULL ? find_by_device(l0.device, NULL) : NULL;
+    uint64_t         length = (uint64_t)r->r[2];
+    _kernel_oserror *err;
+
+    if (e == NULL)
+      return dev_not_found();
+    err = copy_str(e->id, (uint64_t)r->r[1], &length);
+    r->r[2] = (long)length;
+    if (err == NULL)
+      r->r[0] = 0;
+    return err;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *select_default_controller(const char *id)
+{
+  device_entry_t  *e = find_by_id(id);
+  _kernel_oserror *err;
+
+  if (e == NULL)
+    return dev_not_found();
+  if (l0.device == e->device)
+    return NULL;                          /* already the active device */
+  if (l0.device != NULL) {
+    uint8_t flag;
+    post_final_disable_sound();
+    flag = l0.reenable_flag;
+    finalise_device();
+    l0.reenable_flag = flag;
+  }
+  if ((err = try_initialise_device(e)) != NULL)
+    return err;
+  return try_reinit();                    /* "we don't fall back to the old device" */
+}
+
+static _kernel_oserror *swi_enumerate_controllers(_kernel_swi_regs *r)
+{
+  const char      *from = (const char *)(uintptr_t)r->r[0];
+  device_entry_t  *e;
+  uint64_t         length = (uint64_t)r->r[2];
+  _kernel_oserror *err;
+
+  if (from == NULL || *from == 0)
+    e = l0.device_list;
+  else {
+    e = find_by_id(from);
+    e = e != NULL ? e->next : NULL;
+  }
+  err = copy_str(e != NULL ? e->id : "", (uint64_t)r->r[1], &length);
+  r->r[2] = (long)length;
+  if (err == NULL)
+    r->r[0] = 0;
+  return err;
+}
+
+static _kernel_oserror *swi_controller_info(_kernel_swi_regs *r)
+{
+  device_entry_t  *e = find_by_id((const char *)(uintptr_t)r->r[0]);
+  uint64_t         length = (uint64_t)r->r[2];
+  _kernel_oserror *err;
+
+  if (e == NULL)
+    return dev_not_found();
+  switch ((uint32_t)r->r[3]) {
+  case Sound_CtlrInfo_DisplayName: {
+    /* "HAL_Name_xxxx" from our messages, or the device's description */
+    char        token[16];
+    const char *name = e->device->dev.description;
+    uint64_t    found = 0;
+    snprintf(token, sizeof token, "HAL_Name_%04X", (unsigned)e->device->dev.id);
+    if (messages_open &&
+        _swix(MessageTrans_Lookup, _INR(0, 2) | _OUT(2), messages, token, 0L, &found) == NULL)
+      name = (const char *)(uintptr_t)found;
+    err = copy_str(name, (uint64_t)r->r[1], &length);
+    break;
+  }
+  case Sound_CtlrInfo_MixerDevice: {
+    uint64_t mixer = (uint64_t)(uintptr_t)e->device->mixer;
+    err = copy_data(&mixer, sizeof mixer, (uint64_t)r->r[1], &length);
+    break;
+  }
+  case Sound_CtlrInfo_SampleRates: {
+    uint32_t n = e->device->num_rates, rates[64];
+    if (n > 64)
+      n = 64;
+    for (uint32_t i = 0; i < n; i++)
+      rates[i] = e->device->rate_table[i].frequency;
+    err = copy_data(rates, n * 4, (uint64_t)r->r[1], &length);
+    break;
+  }
+  default:
+    return bad_parameters();
+  }
+  r->r[2] = (long)length;
+  if (err == NULL)
+    r->r[0] = 0;
+  return err;
+}
+
+_kernel_oserror *sounddma_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  _kernel_oserror *e = NULL;
+
+  (void)pw;
+  switch (swi_offset) {
+  case 0: {                               /* Sound_Configure */
+    uint64_t regs[5];
+    bool     handlers_changed;
+    for (int i = 0; i < 5; i++)
+      regs[i] = (uint64_t)r->r[i];
+    for (int i = 3; i < 5; i++)
+      if (regs[i] != 0 && (regs[i] & SOUND_NIL) == 0 && !sound_native_code(regs[i]))
+        return error_lookup(0xFC, "BadAddress", "Bad address", true);
+    sounddma_lock();
+    configure(regs, false);
+    handlers_changed = regs[3] != (uint64_t)(uintptr_t)l0.level1 ||
+                       regs[4] != (uint64_t)(uintptr_t)l0.level2;
+    sounddma_unlock();
+    if (handlers_changed)
+      sounddma_wait_fill();
+    update_hal_params();
+    for (int i = 0; i < 5; i++)
+      r->r[i] = (long)regs[i];
+    return NULL;
+  }
+  case 1: {                               /* Sound_Enable */
+    r->r[0] = (long)sounddma_enable_r((uint32_t)r->r[0], &e);
+    return e;
+  }
+  case 2: {                               /* Sound_Stereo */
+    sounddma_lock();
+    r->r[1] = (long)stereo((uint32_t)r->r[0], (int32_t)r->r[1], log2nchan());
+    sounddma_unlock();
+    return NULL;
+  }
+  case 3:
+    return swi_speaker(r);
+  case 4:
+    return swi_mode(r);
+  case 5:
+    return swi_linear_handler(r);
+  case 6:
+    return swi_sample_rate(r);
+  case 7:
+    return swi_read_sys_info(r);
+  case 8:
+    if ((e = select_default_controller((const char *)(uintptr_t)r->r[0])) == NULL)
+      r->r[0] = 0;
+    return e;
+  case 9:
+    return swi_enumerate_controllers(r);
+  case 10:
+    return swi_controller_info(r);
+  default:
+    return NULL;                          /* 5.30 returns from an unknown one */
+  }
+}
+
+/* --- commands ------------------------------------------------------------------- */
+
+static bool decode_on_off(const char *s, uint32_t *value)
+{
+  if (*s != 'O' && *s != 'o')
+    return false;
+  s++;
+  if (*s == 'N' || *s == 'n') {
+    s++;
+    if ((unsigned char)*s > ' ')
+      return false;
+    *value = 2;
+    return true;
+  }
+  if (*s != 'F' && *s != 'f')
+    return false;
+  s++;
+  if (*s != 'F' && *s != 'f' && *s != '.')
+    return false;
+  s++;
+  if ((unsigned char)*s > ' ')
+    return false;
+  *value = 1;
+  return true;
+}
+
+static _kernel_oserror *bad_parameter(void)
+{
+  return ERR(BadSoundParameter, "M00", "Sound command parameters not recognised");
+}
+
+static _kernel_oserror *read_unsigned(const char **s, uint32_t flags, uint32_t limit, uint32_t *v)
+{
+  long             next = 0, value = 0;
+  _kernel_oserror *e = _swix(OS_ReadUnsigned, _INR(0, 2) | _OUTR(1, 2), (long)flags, *s,
+                             (long)limit, &next, &value);
+  if (e == NULL) {
+    *s = (const char *)(uintptr_t)next;
+    *v = (uint32_t)value;
+  }
+  return e;
+}
+
+static void write_s(const char *s)
+{
+  (void)_swix(OS_Write0, _IN(0), s);
+}
+
+_kernel_oserror *sounddma_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  uint32_t v = 0, ch;
+  const char *s = arg_string;
+
+  (void)argc;
+  (void)pw;
+  switch (cmd_no) {
+  case CMD_Audio: {
+    device_entry_t *e = find_by_id(arg_string);
+    if (e != NULL)
+      return _swix(Sound_SelectDefaultController, _IN(0), arg_string);
+    if (!decode_on_off(arg_string, &v))
+      return bad_parameter();
+    return _swix(Sound_Enable, _IN(0), (long)v);
+  }
+  case CMD_Speaker:
+    if (!decode_on_off(arg_string, &v))
+      return bad_parameter();
+    return _swix(Sound_Speaker, _IN(0), (long)v);
+  case CMD_Stereo: {
+    char sign;
+    if (read_unsigned(&s, 10u | (4u << 29), 0, &ch) != NULL || ch - 1 >= SOUND_PHYS_CHANNELS)
+      return ERR(BadSoundChannel, "M01", "Channel number must be in the range 1-8");
+    while (*s == ' ')
+      s++;
+    sign = *s;
+    if (sign == '-' || sign == '+')
+      s++;
+    if (read_unsigned(&s, 10u | (4u << 29), 0, &v) != NULL || v > 127)
+      return ERR(BadSoundStereo, "M02", "Stereo position must be in the range -127 to +127");
+    return _swix(Sound_Stereo, _INR(0, 1), (long)ch, sign == '-' ? -(long)v : (long)v);
+  }
+  case CMD_SoundGain:
+    if (read_unsigned(&s, 10u | (4u << 29), 0, &v) != NULL)
+      return bad_parameter();
+    if (v > 7)
+      return ERR(BadSoundGain, "M03", "Gain value must be in the range 0-7");
+    l0.soundgain = (uint8_t)v;            /* compiled in on the next fill */
+    return NULL;
+  case CMD_SoundSystem: {
+    long cmos = 0;
+    if (arg_string == arg_CONFIGURE_SYNTAX) {
+      write_s("SoundSystem  ");
+      write_s("16bit [Oversampled] | <D>");
+      (void)_swix(OS_NewLine, 0);
+      return NULL;
+    }
+    if (arg_string == arg_STATUS) {
+      _kernel_oserror *e = _swix(OS_Byte, _INR(0, 1) | _OUT(2), 161L, (long)PrintSoundCMOS,
+                                 &cmos);
+      if (e != NULL)
+        return e;
+      write_s("SoundSystem  ");
+      write_s("16bit");
+      if (cmos & 0x80) {
+        (void)_swix(OS_WriteC, _IN(0), (long)' ');
+        write_s("Oversampled");
+      }
+      (void)_swix(OS_NewLine, 0);
+      return NULL;
+    }
+    {
+      /* "16bit" [ "Oversampled" ] | <0-7> */
+      static const char sixteen[] = "16bit", over[] = "Oversampled";
+      const char *p = arg_string;
+      uint32_t    value;
+      size_t      i;
+
+      for (i = 0; sixteen[i] != 0 && ((p[i] ^ sixteen[i]) & ~0x20) == 0; i++)
+        ;
+      if (sixteen[i] == 0 && (unsigned char)p[i] <= ' ') {
+        p += i;
+        while (*p == ' ')
+          p++;
+        if ((unsigned char)*p < ' ') {
+          value = 1;
+        } else {
+          for (i = 0; over[i] != 0 && ((p[i] ^ over[i]) & ~0x20) == 0; i++)
+            ;
+          if (over[i] != 0 || (unsigned char)p[i] > ' ')
+            return configure_BAD_OPTION;
+          value = 5;
+        }
+      } else {
+        _kernel_oserror *e = read_unsigned(&p, 10u | (1u << 31) | (1u << 29), 7, &value);
+        if (e != NULL)
+          return e;
+        while (*p == ' ')
+          p++;
+        if ((unsigned char)*p >= ' ')
+          return configure_TOO_MANY_PARAMS;
+      }
+      if (_swix(OS_Byte, _INR(0, 1) | _OUT(2), 161L, (long)PrintSoundCMOS, &cmos) != NULL)
+        return NULL;
+      cmos = (cmos & ~(7L << 5)) | (long)(value << 5);
+      return _swix(OS_Byte, _INR(0, 2), 162L, (long)PrintSoundCMOS, cmos);
+    }
+  }
+  default:
+    return NULL;
+  }
+}
+
+/* --- the module ----------------------------------------------------------------- */
+
+_kernel_oserror *sounddma_init(const char *tail, int podule, void *pw)
+{
+  long cmos = 0;
+
+  (void)tail;
+  (void)podule;
+  (void)pw;
+  resourcefiles_register(Resources());
+  messages_open = _swix(MessageTrans_OpenFile, _INR(0, 2), messages, MESSAGES_FILE, 0L) == NULL;
+  memset(&l0, 0, sizeof l0);
+  l0.buffers[0] = calloc(1, SoundDMABufferSize);
+  l0.buffers[1] = calloc(1, SoundDMABufferSize);
+  if (l0.buffers[0] == NULL || l0.buffers[1] == NULL) {
+    free(l0.buffers[0]);
+    free(l0.buffers[1]);
+    return _kernel_last_oserror();
+  }
+  /* ProtoS0S: "Semaphore off until we've found a device", the default
+   * config, no handlers, every channel central. */
+  l0.semaphore = 0x80000000u;
+  l0.config = SCBufferLen | ((uint32_t)SCPeriod << 16) | ((uint32_t)SCLogChannel << 24);
+  l0.level1 = (sound_level1_t *)(uintptr_t)SOUND_NIL;
+  l0.level2 = (sound_level2_t *)(uintptr_t)SOUND_NIL;
+  memset(l0.images, 0x80, sizeof l0.images);
+  l0.images_c_n = l0.images_c_h = conv_images(l0.images);
+  /* 16-bit sound control info from CMOS: bit 7 is oversampling */
+  (void)_swix(OS_Byte, _INR(0, 1) | _OUT(2), 161L, (long)PrintSoundCMOS, &cmos);
+  if (cmos & 0x80)
+    set_flags(flags_now() | OversampleFlag);
+  l0.cur_sr_value = SCRate * 1024;
+  device_list_initialise();
+  if (initialise_device() != NULL) {
+    l0.reenable_flag = 1;                 /* try again later */
+    l0.hal_sr_index = UINT32_MAX;
+  } else {
+    l0.semaphore = 0;                     /* so Sound0Reenable turns sound on */
+  }
+  l0.soundgain = l0.soundgain_c = SCSoundGain;
+  l0.images_c_c = l0.images_c_h;
+  l0.log2nchan_c = (uint8_t)log2nchan();
+  {
+    uint64_t r[5] = { 0, buff_len(), period_now(), 0, 0 };
+    in_init = true;
+    sounddma_lock();
+    configure(r, true);                   /* Sound0InitConfig */
+    sounddma_unlock();
+    update_hal_params();
+    if ((l0.semaphore & 0x80000000u) == 0) {
+      _kernel_oserror *e;
+      (void)sounddma_reenable_r(&e);      /* Sound0Reenable */
+    }
+    in_init = false;
+  }
+  service_sound(Service_SoundLevel0Alive, 0, 0);
+  return NULL;
+}
+
+_kernel_oserror *sounddma_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  service_sound(Service_SoundLevel0Dying, 0, 0);
+  finalise_device();
+  sounddma_wait_fill();
+  device_list_finalise();
+  if (messages_open) {
+    messages_open = false;
+    (void)_swix(MessageTrans_CloseFile, _IN(0), messages);
+  }
+  resourcefiles_deregister(Resources());
+  free(l0.buffers[0]);
+  free(l0.buffers[1]);
+  l0.buffers[0] = l0.buffers[1] = NULL;
+  return NULL;
+}
+
+/* Service_Hardware (s.Sound0 UService_Hardware) and ResourceFS. */
+void sounddma_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service_number, r, Resources());
+  if (service_number == Service_ResourceFSStarting && !messages_open)
+    messages_open = _swix(MessageTrans_OpenFile, _INR(0, 2), messages, MESSAGES_FILE, 0L) == NULL;
+  if (service_number == Service_Hardware) {
+    audio_device_t *d = (audio_device_t *)(uintptr_t)r->r[2];
+
+    if ((uint32_t)r->r[0] > 1)
+      return;
+    /* Only pay attention to audio controller devices, of a suitable API */
+    if (d->dev.type != (HALDeviceType_Audio | HALDeviceAudio_AudC) || !version_ok(&d->dev))
+      return;
+    if ((uint32_t)r->r[0] == 1) {         /* stopping */
+      if (l0.device == d) {
+        uint8_t flag;
+        post_final_disable_sound();
+        flag = l0.reenable_flag;
+        finalise_device();
+        l0.reenable_flag = flag;
+      }
+      device_list_remove(d);
+      return;
+    }
+    {
+      device_entry_t *e = device_list_add(d);
+      if (e == NULL || l0.device != NULL)
+        return;
+      if (try_initialise_device(e) == NULL)
+        (void)try_reinit();
+    }
+  }
+}

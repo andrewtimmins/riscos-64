@@ -21,12 +21,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "callback.h"
+#include "cli.h"
 #include "area.h"
+#include "clock.h"
+#include "cpu.h"
+#include "descriptor.h"
+#include "sched.h"
 #include "filing.h"
 #include "kmessages.h"
 #include "memcheck.h"
 #include "fork.h"
 #include "process.h"
+#include "stdio.h"
 #include "swi.h"
 #include "string.h"
 #include "swihandlers.h"
@@ -35,6 +42,209 @@
 #include "vfscore.h"
 
 _Static_assert(sizeof(process_info_t) == 72, "OS_Process 4's block is 72 bytes");
+
+/* OS_Process 16 (Usage)'s block (Doc.Interface.Programs, "Usage"): a
+ * header, a record for each CPU that is online, and a record for each
+ * task, as many as fit; modelled on Linux's /proc/stat and
+ * /proc/<pid>/stat.  Every time is in nanoseconds. */
+typedef struct {
+  uint32_t header_bytes, cpu_bytes, task_bytes;
+  uint32_t cpus, tasks, tasks_all;
+  uint64_t now_ns;                 /* the monotonic clock: since the machine started */
+  uint64_t kernel_ns;              /* the kernel's own threads, idle threads not among them */
+  uint32_t kernel_threads, threads, runnable, created;
+  uint64_t switches;               /* on every CPU (ctxt) */
+} usage_header_t;
+
+typedef struct {
+  uint32_t number, flags;          /* flags bit 0: online */
+  uint64_t busy_ns, idle_ns;       /* running threads; running its idle thread */
+  uint64_t switches, ipis, ticks;
+} usage_cpu_t;
+
+typedef struct {
+  uint32_t id, parent, abi, state; /* state: as OS_Process 4's */
+  uint32_t threads, runnable;      /* num_threads; of them running or ready */
+  uint64_t run_ns;                 /* every thread it has had, to now (utime + stime) */
+  uint64_t switches;
+  uint64_t app_bytes;              /* application space paged in: the task manager's */
+  uint64_t vm_bytes;               /* its private range given memory (OS_VM) */
+  char     name[32];
+} usage_task_t;
+
+_Static_assert(sizeof(usage_header_t) == 64, "OS_Process 16's header is 64 bytes");
+_Static_assert(sizeof(usage_cpu_t) == 48, "OS_Process 16's CPU record is 48 bytes");
+_Static_assert(sizeof(usage_task_t) == 88, "OS_Process 16's task record is 88 bytes");
+
+/* 16: Usage.  R1 the block, R2 its size -> R0 the bytes everything
+ * needs.  All of it is read at one moment, under the table of threads'
+ * lock (thread_usage), apart from the CPUs, which are read without a
+ * lock just before (sched_cpu_usage). */
+/* --- Resource limits (reason 17) ----------------------------------------- */
+
+#define LIMIT_INFINITY (~(uint64_t)0)
+
+void process_limit(const process_t *p, unsigned which, uint64_t *soft, uint64_t *hard)
+{
+  *soft = *hard = LIMIT_INFINITY;
+  if (which >= PROCESS_LIMITS)
+    return;
+  if (p != NULL && p->limits_kept) {
+    *soft = __atomic_load_n(&p->limits[which][0], __ATOMIC_ACQUIRE);
+    *hard = __atomic_load_n(&p->limits[which][1], __ATOMIC_ACQUIRE);
+  } else if (which == PROCESS_LIMIT_NOFILE) {
+    *soft = *hard = DESCRIPTORS;          /* the table's size */
+  }
+}
+
+void process_limits_inherit(process_t *child, const process_t *from)
+{
+  if (from == NULL || !from->limits_kept)
+    return;
+  memcpy(child->limits, from->limits, sizeof child->limits);
+  child->limits_kept = true;
+}
+
+/* R1 the limit (Linux's RLIMIT_ number), R2 0 to read or 1 to set, R3
+ * and R4 the soft and hard limits to set; out R3 and R4 what they are
+ * (were, when setting).  The caller's own, as Linux's setrlimit.  One
+ * user, 0, may raise as well as lower, as root may; but descriptors no
+ * further than the table holds.  The kernel enforces the descriptors'
+ * (OS_Descriptor and OS_Path refuse one past the soft limit); the rest it
+ * keeps for the program and its children to read. */
+static const os_error_t *limits(swi_t *s)
+{
+  process_t *me = process_self();
+  unsigned   which = (unsigned)s->r[1];
+  uint64_t   soft, hard, new_soft = s->r[3], new_hard = s->r[4];
+
+  if (me == NULL)
+    return kernel_error(0x453, "ProcBadReason:Bad OS_Process call");
+  if (which >= PROCESS_LIMITS || s->r[2] > 1)
+    return kernel_error(0x453, "ProcBadReason:Bad OS_Process call");
+  process_limit(me, which, &soft, &hard);
+  if (s->r[2] == 1) {
+    if (new_soft > new_hard)
+      return kernel_error(0x45E, "ProcLimitOrder:A soft limit cannot be above its hard limit");
+    if (which == PROCESS_LIMIT_NOFILE && new_hard != LIMIT_INFINITY && new_hard > DESCRIPTORS)
+      return kernel_error(0x45F, "ProcLimitHigh:No task can have more than that");
+    if (which == PROCESS_LIMIT_NOFILE && new_hard == LIMIT_INFINITY)
+      return kernel_error(0x45F, "ProcLimitHigh:No task can have more than that");
+    if (!me->limits_kept) {
+      for (unsigned k = 0; k < PROCESS_LIMITS; k++)
+        process_limit(me, k, &me->limits[k][0], &me->limits[k][1]);
+      __atomic_store_n(&me->limits_kept, true, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&me->limits[which][0], new_soft, __ATOMIC_RELEASE);
+    __atomic_store_n(&me->limits[which][1], new_hard, __ATOMIC_RELEASE);
+  }
+  s->r[3] = soft;
+  s->r[4] = hard;
+  return NULL;
+}
+
+static const os_error_t *usage(swi_t *s)
+{
+  uint8_t          *out = (uint8_t *)(uintptr_t)s->r[1];
+  uint64_t          size = s->r[2];
+  usage_header_t    h;
+  unsigned          cpus = 0, room, n, total = 0;
+  process_usage_t  *tasks = NULL;
+  thread_usage_t   *threads = NULL, kernel;
+
+  for (unsigned i = 0; i < CPU_MAX; i++)
+    if (cpu_block(i)->online)
+      cpus++;
+  if (size < sizeof h + cpus * sizeof(usage_cpu_t))
+    return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+  if (!memcheck(s, s->r[1], size, true))
+    return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+  room = (unsigned)((size - sizeof h - cpus * sizeof(usage_cpu_t)) / sizeof(usage_task_t));
+  if (room > 1024)
+    room = 1024;                          /* no more tasks than threads to run them */
+
+  memset(&h, 0, sizeof h);
+  h.header_bytes = sizeof h;
+  h.cpu_bytes = sizeof(usage_cpu_t);
+  h.task_bytes = sizeof(usage_task_t);
+  h.cpus = cpus;
+
+  /* The CPUs. */
+  n = 0;
+  for (unsigned i = 0; i < CPU_MAX; i++) {
+    const cpu_t *c = cpu_block(i);
+    usage_cpu_t  r;
+    uint64_t     busy = 0, idle = 0;
+
+    if (!c->online)
+      continue;
+    sched_cpu_usage(i, &busy, &idle);
+    memset(&r, 0, sizeof r);
+    r.number = c->number;
+    r.flags = 1;
+    r.busy_ns = clock_ticks_to_ns(busy);
+    r.idle_ns = clock_ticks_to_ns(idle);
+    r.switches = __atomic_load_n(&c->switches, __ATOMIC_RELAXED);
+    r.ipis = __atomic_load_n(&c->ipis, __ATOMIC_RELAXED);
+    r.ticks = __atomic_load_n(&c->ticks, __ATOMIC_RELAXED);
+    h.switches += r.switches;
+    memcpy(out + sizeof h + n * sizeof r, &r, sizeof r);
+    n++;
+  }
+
+  /* The tasks, pinned while their threads are summed. */
+  if (room > 0) {
+    tasks = system_heap_claim(room * sizeof *tasks);
+    threads = system_heap_claim(room * sizeof *threads);
+    if (tasks == NULL || threads == NULL) {
+      system_heap_free(tasks);
+      system_heap_free(threads);
+      return kernel_error(0x184, "NoSpace:Not enough memory to describe the tasks");
+    }
+  }
+  n = process_usage_begin(tasks, room, &total);
+  for (unsigned i = 0; i < n; i++) {
+    memset(&threads[i], 0, sizeof threads[i]);
+    threads[i].process = tasks[i].process;
+  }
+  memset(&kernel, 0, sizeof kernel);
+  thread_usage(threads, n, &kernel);
+  for (unsigned i = 0; i < n; i++) {
+    usage_task_t r;
+
+    memset(&r, 0, sizeof r);
+    r.id = tasks[i].id;
+    r.parent = tasks[i].parent;
+    r.abi = tasks[i].abi;
+    r.state = tasks[i].state;
+    if (r.state == PROCESS_STATE_RUNNING && threads[i].threads != 0 && threads[i].runnable == 0)
+      r.state = PROCESS_STATE_WAITING;
+    r.threads = threads[i].threads;
+    r.runnable = threads[i].runnable;
+    r.run_ns = clock_ticks_to_ns(threads[i].ticks);
+    r.switches = threads[i].switches;
+    r.app_bytes = tasks[i].app_bytes;
+    r.vm_bytes = tasks[i].vm_bytes;
+    memcpy(r.name, tasks[i].name, sizeof r.name);
+    memcpy(out + sizeof h + cpus * sizeof(usage_cpu_t) + i * sizeof r, &r, sizeof r);
+    h.runnable += r.runnable;
+  }
+  process_usage_end(tasks, n);
+  system_heap_free(tasks);
+  system_heap_free(threads);
+
+  h.tasks = n;
+  h.tasks_all = total;
+  h.now_ns = clock_monotonic_ns();
+  h.kernel_ns = clock_ticks_to_ns(kernel.ticks);
+  h.kernel_threads = kernel.threads;
+  h.runnable += kernel.runnable;
+  h.threads = thread_count();
+  h.created = thread_created();
+  memcpy(out, &h, sizeof h);
+  s->r[0] = sizeof h + cpus * sizeof(usage_cpu_t) + (uint64_t)total * sizeof(usage_task_t);
+  return NULL;
+}
 
 static bool from_program(const swi_t *s)
 {
@@ -71,9 +281,44 @@ static const os_error_t *start(swi_t *s)
    * what goes on is the kernel's own. */
   if (s->r[3] != 0 && (e = process_env_copy(s, s->r[3], &env, &env_size)) != NULL)
     return e;
+  /* A command line, not a program's name (the Wimp's StartTask: "Run
+   * <app>.!Run", "Desktop_Pinboard", "ShellCLI"): a task of its own that
+   * runs the line, with the attributes above honoured as a program's
+   * would be (c.cli, cli_start_command). */
+  if (cli_is_command((const char *)(uintptr_t)s->r[1])) {
+    e = cli_start_command((const char *)(uintptr_t)s->r[1], (process_how_t)(uint32_t)s->r[2],
+                          &id, &code);
+    system_heap_free(env);
+    s->r[0] = (uint64_t)code;
+    s->r[1] = id;
+    return e;
+  }
+  /* A / before a name runs it (s.Oscli:686-690, as c.cli's cli_run takes
+   * it): Wimp_StartTask of "/<app>.!RunImage" is the file's name without
+   * it, not a name beginning with one (which Run$Path would be tried
+   * in front of). */
+  {
+    const char *line = (const char *)(uintptr_t)s->r[1];
+
+    while (*line == ' ' || *line == '*')
+      line++;
+    if (*line == '/')
+      s->r[1] = (uint64_t)(uintptr_t)(line + 1);
+  }
   e = process_start_line((const char *)(uintptr_t)s->r[1], (process_how_t)(uint32_t)s->r[2],
                          env, &id, &code, &ran, &claimed);
   system_heap_free(env);
+  /* A file whose run action is a command (a BASIC program, &FFB: "BASIC
+   * -quit"; Wimp_StartTask of "WinEdRes:MultiError ..."), which FileSwitch
+   * will not start in the background itself (FileSwitch c.run,
+   * NotAProgram): a task that runs the line, as for a command. */
+  if (e != NULL && e->errnum == 0x44A && !ran) {
+    e = cli_start_command((const char *)(uintptr_t)s->r[1], (process_how_t)(uint32_t)s->r[2],
+                          &id, &code);
+    s->r[0] = (uint64_t)code;
+    s->r[1] = id;
+    return e;
+  }
   if (!claimed)
     return kernel_error(0x1E6, "NoFSVector:SWI %0 not known: no filing system has claimed its "
                         "vector", "OS_FSControl");
@@ -98,6 +343,10 @@ const os_error_t *swi_process(swi_t *s)
       thread_t     *t = thread_self();
       process_how_t how = PROCESS_AS_CALLER;
       const char   *env = NULL;
+      /* Where it runs and handing it back (h.thread, the launch record's
+       * starting) apply to this start alone, and outlive pending, which
+       * is taken here. */
+      t->launch.starting = t->launch.pending;
       if (t->launch.pending) {
         how = (process_how_t)t->launch.how;
         env = t->launch.env;
@@ -105,6 +354,7 @@ const os_error_t *swi_process(swi_t *s)
       }
       e = process_run_elf((vfs_node_t *)(uintptr_t)s->r[1], (const char *)(uintptr_t)s->r[2],
                           how, env, &code, &id);
+      t->launch.starting = false;
       t->launch.done = true;
       t->launch.id = id;
       t->launch.code = code;
@@ -177,6 +427,144 @@ const os_error_t *swi_process(swi_t *s)
     if (why != NULL)
       return why;
     s->r[0] = child;                       /* and the child is given 0 */
+    return NULL;
+  }
+  case 12: {                               /* CopyBetween */
+    process_t        *from = NULL, *to = NULL;
+    const os_error_t *why;
+
+    /* For modules: one task's memory is not another task's business, so
+     * only something of the system's may move it between them.  It is
+     * what the Window Manager's Wimp_TransferBlock is, and what the data
+     * transfer protocol's RAM transfer rests on (Desktop.Wimp).
+     *
+     * Either task may be 0, and that side is then the caller's own
+     * memory, which is how a module reads a task it is not running in
+     * the middle of: the Window Manager fetches a menu's block out of
+     * the task that made it long after that task went back to polling
+     * (Desktop.Wimp c.menu). */
+    if ((s->frame->spsr & 0xF) == 0)
+      return kernel_error(0x452, "ProcNotPriv:OS_Process 0 is for modules, not programs");
+    if (s->r[5] == 0)
+      return NULL;
+    if (s->r[1] != 0 && (from = process_pin((unsigned)s->r[1])) == NULL)
+      return kernel_error(0x455, "NoTask:There is no task %0", "that");
+    if (s->r[3] != 0 && (to = process_pin((unsigned)s->r[3])) == NULL) {
+      if (from != NULL)
+        process_unpin(from);
+      return kernel_error(0x455, "NoTask:There is no task %0", "that");
+    }
+    why = process_copy_memory(from, s->r[2], to, s->r[4], s->r[5]);
+    if (to != NULL)
+      process_unpin(to);
+    if (from != NULL)
+      process_unpin(from);
+    return why;
+  }
+  case 13: {                               /* CarryOn, for Obey */
+    /* R1 1: an Obey file on this thread has a line to run after the one
+     * it is about to run; 0: that line has been run.  Out: R0 how many
+     * such files there are now.  While there are any, a program the
+     * thread starts as its caller would is waited for rather than taking
+     * the task's place (c.process, process_chains), as 32-bit RISC OS's
+     * Obey goes on from its exit handler when the application ends
+     * (Programmer.Obey s.Obey, MyExitHandler).  For modules. */
+    thread_t *t = thread_self();
+    if (from_program(s))
+      return kernel_error(0x452, "ProcNotPriv:OS_Process 13 is for modules, not programs");
+    if (s->r[1] != 0)
+      t->carry_on++;
+    else if (t->carry_on != 0)
+      t->carry_on--;
+    s->r[0] = t->carry_on;
+    return NULL;
+  }
+  case 15:                                 /* MayWait */
+    /* Out: R0 1 if the calling thread may wait, 0 if it runs routines
+     * that must not (the timer thread's tickers, the legacy interrupt
+     * threads' handlers: 5.30 calls them at interrupt time, s.TickEvents
+     * ProcessTickEventChain), so that a module serving one (the
+     * translator's bridge to 32-bit code) defers rather than waits. */
+    s->r[0] = thread_self() != NULL && (thread_self()->no_wait || thread_self()->holds != 0)
+                ? 0 : 1;
+    /* R1: 1 on a thread that runs every module's routines in turn, the
+     * timer and interrupt threads and the callback thread, which nothing
+     * may keep waiting for a person (the Window Manager's error box). */
+    s->r[1] = (thread_self() != NULL && thread_self()->no_wait) ||
+              callback_is_worker(thread_self()) ? 1 : 0;
+    return NULL;
+  case 18: {                               /* Holding */
+    /* R1 1 as the caller takes a lock another task's code may want, 0
+     * as it lets go (h.thread, holds); out R0 how many it holds now. */
+    thread_t *t = thread_self();
+    if (t == NULL)
+      return kernel_error(0x453, "ProcBadReason:Bad OS_Process call");
+    if (s->r[1] != 0)
+      t->holds++;
+    else if (t->holds != 0)
+      t->holds--;
+    s->r[0] = t->holds;
+    return NULL;
+  }
+  case 19: {                               /* IOFor */
+    /* R1 the task whose standard input and output this thread's console
+     * reads and writes are from here on, 0 its own again; out R0 the
+     * task it was (0 its own).  For a host running another task's
+     * command (Programmer.Translator c.host, do_request): on 5.30 a
+     * module's * command runs in its caller, so what it prints goes
+     * where the caller's output does, a task window's included
+     * (Desktop.TaskWindow s.Taskman, FindOwner: the caller's domain);
+     * here the host runs it and says whose it is (h.thread, io_for). */
+    thread_t  *t = thread_self();
+    process_t *was, *now = NULL;
+    if (t == NULL)
+      return kernel_error(0x453, "ProcBadReason:Bad OS_Process call");
+    if (s->r[1] != 0 && (now = process_pin((unsigned)s->r[1])) == NULL)
+      return kernel_error(0x455, "NoTask:There is no task %0", (unsigned)s->r[1]);
+    was = t->io_for;
+    t->io_for = now;
+    s->r[0] = was != NULL ? was->id : 0;
+    if (was != NULL)
+      process_unpin(was);
+    return NULL;
+  }
+  case 16:                                 /* Usage */
+    return usage(s);
+  case 17:                                 /* Limits */
+    return limits(s);
+  case 14: {                               /* ABI */
+    /* R1 the task, 0 the caller; R2 0 to read, or 64, 32 or 26 to set the
+     * caller's own (a task sets only its own, as Linux's personality).
+     * Out: R0 the ABI, 64 for one never set, the kernel's threads among
+     * them. */
+    process_t *me = process_self(), *p;
+    unsigned   which = (unsigned)s->r[1], to = (unsigned)s->r[2];
+    char       number[16];
+
+    if (to != 0 && to != 64 && to != 32 && to != 26)
+      return kernel_error(0x453, "ProcBadReason:Bad OS_Process call");
+    if (which == 0 || (me != NULL && which == me->id)) {
+      if (me == NULL) {
+        if (to != 0 && to != 64)
+          return kernel_error(0x453, "ProcBadReason:Bad OS_Process call");
+        s->r[0] = 64;
+        return NULL;
+      }
+      if (to != 0)
+        __atomic_store_n(&me->abi, to, __ATOMIC_RELEASE);
+      to = __atomic_load_n(&me->abi, __ATOMIC_ACQUIRE);
+      s->r[0] = to != 0 ? to : 64;
+      return NULL;
+    }
+    if (to != 0)
+      return kernel_error(0x453, "ProcBadReason:Bad OS_Process call");
+    if ((p = process_pin(which)) == NULL) {
+      snprintf(number, sizeof number, "%u", which);
+      return kernel_error(0x455, "NoTask:There is no task %0", number);
+    }
+    to = __atomic_load_n(&p->abi, __ATOMIC_ACQUIRE);
+    process_unpin(p);
+    s->r[0] = to != 0 ? to : 64;
     return NULL;
   }
   default:

@@ -1,0 +1,759 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Broadcom's SDHOST, and the card on it (h.sdhost, h.sdcard, c.bcmdma).
+ *
+ * The other of the Pi's two card controllers, the one RISC OS 5 and Linux
+ * drive the card slot with on a Pi 3: it has no DMA of its own, but its
+ * FIFO is paced into the VideoCore's DMA engine by a DREQ, so a sector
+ * moves without the ARM touching it word by word.  The HAL puts the card
+ * on it, or not, and says so (HAL_StorageControllerInfo); c.sd chooses
+ * this or c.sdhci by what it says.
+ *
+ * Ported from two descriptions of the same hardware, which agree:
+ * the 32-bit HAL's (HAL.HAL_BCM2835 s.SDIO, the SDHOST_ routines, SlotReset,
+ * OpPoll and Op_Errored) and Linux's drivers/mmc/host/bcm2835.c (through
+ * U-Boot's port of it, drivers/mmc/bcm2835_sdhost.c, for the reset, clock
+ * and FSM sequences).  Which routine each piece comes from is said where
+ * it is.  The card's own protocol is c.sdhci's: the same commands in the
+ * same order, since a card does not care which controller asks.
+ *
+ * Nothing waits on an interrupt: as in c.sdhci the registers are watched,
+ * against the clock, and the module's lock (c.sd) keeps one command at a
+ * time.  So the controller's interrupt enables in SDHCFG are only what
+ * makes the status bits appear (BUSY_IRPT needs BUSY_IRPT_EN), and the
+ * interrupt line itself is never claimed.
+ *
+ * Data: whole sectors by DMA through c.bcmdma's bounce buffer, the whole
+ * of each transfer, as the 32-bit HAL does it with the read threshold at
+ * 2 (h.sdhost).  PIO only for the CMD6 status block (64 bytes, below the
+ * size worth a DMA).  Linux instead keeps the read threshold at 4 and
+ * reads the last FIFO_READ_THRESHOLD - 1 words by hand ("The block
+ * doesn't manage the FIFO DREQs properly for multi-block transfers");
+ * DRAIN_WORDS below keeps that shape, at 0.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bcmdma.h"
+#include "kernel.h"
+#include "sdcard.h"
+#include "sdhost.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+/* The bounce buffer: 128 KB, 256 sectors a command at most; the block
+ * layer's longer runs are taken in pieces of this. */
+#define BOUNCE_BYTES  (128u * 1024u)
+#define BOUNCE_SECTORS (BOUNCE_BYTES / 512u)
+
+/* Words of a read left to PIO: none, the original's way (Linux would
+ * have FIFO_READ_THRESHOLD - 1 here). */
+#define DRAIN_WORDS   0u
+
+/* Waits, in centiseconds, against OS_ReadMonotonicTime as c.sdhci's are:
+ * a command 10 ms (U-Boot's SDHST_TIMEOUT_MAX_USEC is 100 ms; a command
+ * itself is microseconds), a read 100 ms a piece plus its size, a write
+ * up to 3 s, as c.sdhci gives one, and the FSM's return to DATAMODE a
+ * second, as bcm2835_wait_transfer_complete's "Error out after ~1s". */
+#define CMD_WAIT_CS     10u
+#define READ_WAIT_CS    100u
+#define WRITE_WAIT_CS   300u
+#define FSM_WAIT_CS     100u
+
+/* Flags for command(): what kind of response, and what data goes with it. */
+#define R_NONE   0u
+#define R_48     1u
+#define R_136    2u
+#define R_48BUSY 3u
+#define R_MASK   3u
+#define R_NOCRC  (1u << 2)   /* the response has no CRC to check (R3) */
+#define D_READ   (1u << 3)
+#define D_WRITE  (1u << 4)
+
+static volatile uint8_t *regs;
+static uint32_t          max_clk;   /* what SDCDIV divides: the core clock */
+static uint32_t          hcfg;      /* SDHCFG as last written (Linux's host->hcfg) */
+static uint32_t          fifo_bus;  /* SDDATA as the DMA engine sees it */
+static unsigned          dreq;
+static bcmdma_t          dma;
+static bool              have_dma;
+static sdcard_t          card;
+
+static _kernel_oserror timed_out = { 0x4F0, "SD: the card controller did not answer" };
+static _kernel_oserror no_card   = { 0x4F1, "SD: there is no card in the slot" };
+static _kernel_oserror failed    = { 0x4F2, "SD: the card refused a command" };
+static _kernel_oserror bad_read  = { 0x4F3, "SD: a read from the card failed" };
+static _kernel_oserror bad_write = { 0x4F4, "SD: a write to the card failed" };
+
+static uint32_t read32(unsigned at)
+{
+  return *(const volatile uint32_t *)(regs + at);
+}
+
+static void write32(unsigned at, uint32_t v)
+{
+  *(volatile uint32_t *)(regs + at) = v;
+}
+
+static void say(const char *line)
+{
+  _swix(OS_Write0, _IN(0), line);
+  _swix(OS_NewLine, 0);
+}
+
+/* Centiseconds from the generic timer, the counter OS_ReadMonotonicTime
+ * is itself made from (Lib.AArch64 h.timer), read here without a SWI:
+ * the waits below look at it on every turn once they have gone round a
+ * thousand times, and a SWI a turn was most of what the CPU did while a
+ * DMA ran (05/11/2026 profile).  Only differences are used. */
+static long now_cs(void)
+{
+  uint64_t f, c;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(c) : : "memory");
+  return f >= 100u ? (long)(c / (f / 100u)) : 0;
+}
+
+static void wait_centiseconds(unsigned cs)
+{
+  long start = now_cs();
+  while ((unsigned long)(now_cs() - start) < cs)
+    ;
+}
+
+/* --- the FSM -------------------------------------------------------------- */
+
+/* Back to DATAMODE after a transfer (U-Boot's and Linux's
+ * bcm2835_wait_transfer_complete; s.SDIO Resume_FinalBlock).  A multi-block
+ * read leaves the controller in READWAIT, and a write may leave it in
+ * WRITESTART1, needing FORCE_DATA_MODE to be ready for the next command;
+ * with DMA the original also reads SDDATA once, "in order to properly
+ * flush it".
+ *
+ * A write is different: when the DMA ends the last words are still in the
+ * FIFO, and DATAMODE comes only once they are on the card and its busy is
+ * over.  The original waits for exactly that and kicks nothing ("for
+ * writes we can rely on the DATAMODE test above to pass when the final
+ * block interrupt has been received"); forcing DATAMODE on a WRITESTART1
+ * seen then could cut the last block short.  So a write only waits. */
+static bool wait_transfer_complete(unsigned limit_cs, bool write)
+{
+  long start = now_cs();
+
+  for (unsigned i = 0;; i++) {
+    uint32_t edm = read32(SDEDM);
+    uint32_t fsm = edm & SDEDM_FSM_MASK;
+
+    if (fsm == SDEDM_FSM_IDENTMODE || fsm == SDEDM_FSM_DATAMODE)
+      return true;
+    if (!write && (fsm == SDEDM_FSM_READWAIT || fsm == SDEDM_FSM_WRITESTART1 ||
+                   fsm == SDEDM_FSM_READDATA)) {
+      write32(SDEDM, edm | SDEDM_FORCE_DATA_MODE);
+      (void)read32(SDDATA);
+      return true;
+    }
+    if (i > 1000 && (unsigned long)(now_cs() - start) >= limit_cs)
+      return false;
+  }
+}
+
+/* After a failure: FSM forced back to DATAMODE, the FIFO flushed, every
+ * status bit cleared and any DMA stopped (s.SDIO Op_Errored). */
+static void recover(void)
+{
+  uint32_t edm = read32(SDEDM);
+  uint32_t fsm = edm & SDEDM_FSM_MASK;
+
+  if (fsm != SDEDM_FSM_IDENTMODE && fsm != SDEDM_FSM_DATAMODE)
+    write32(SDEDM, edm | SDEDM_FORCE_DATA_MODE);
+  (void)read32(SDDATA);
+  /* QEMU's model (hw/sd/bcm2835_sdhost.c, 11.1.2) keeps what was in its
+   * FIFO across the forced return to data mode and the next command, so a
+   * read tried again after a refused one began with the refused one's
+   * sixteen words and the card's partition table was never found.  The
+   * real controller's FIFO reads empty here, and its level says so, so
+   * this costs it nothing: read while the level says there is something. */
+  for (unsigned i = 0; i < 64 && SDEDM_FIFO_FILL(read32(SDEDM)) != 0; i++)
+    (void)read32(SDDATA);
+  write32(SDHSTS, SDHSTS_CLEAR_MASK);
+  if (have_dma)
+    bcmdma_abort(&dma);
+}
+
+/* --- commands ------------------------------------------------------------- */
+
+/* Wait for NEW_FLAG to clear: the controller has the response, or gave up. */
+static bool wait_command(uint32_t *sdcmd)
+{
+  long start = now_cs();
+
+  for (unsigned i = 0;; i++) {
+    *sdcmd = read32(SDCMD);
+    if ((*sdcmd & SDCMD_NEW_FLAG) == 0)
+      return true;
+    if (i > 1000 && (unsigned long)(now_cs() - start) >= CMD_WAIT_CS)
+      return false;
+  }
+}
+
+/* Set a command going, with blocks of data if it has some (Linux's
+ * bcm2835_send_command; s.SDIO Resume_Ready).  start_dma, if given, is
+ * called between writing SDCMD and waiting for the response, which is
+ * where the original starts its DMA. */
+static _kernel_oserror *send(unsigned index, uint32_t argument, unsigned flags,
+                             uint32_t blocks, uint32_t block_size)
+{
+  uint32_t sdcmd;
+
+  if (!wait_command(&sdcmd))
+    return &timed_out;
+  /* "Clear any error flags" */
+  if ((read32(SDHSTS) & SDHSTS_ERROR_MASK) != 0)
+    write32(SDHSTS, SDHSTS_CLEAR_MASK);
+
+  if ((flags & (D_READ | D_WRITE)) != 0) {
+    write32(SDHBCT, block_size);
+    write32(SDHBLC, blocks);
+  }
+  write32(SDARG, argument);
+
+  sdcmd = index & SDCMD_CMD_MASK;
+  switch (flags & R_MASK) {
+    case R_NONE:   sdcmd |= SDCMD_NO_RESPONSE; break;
+    case R_136:    sdcmd |= SDCMD_LONG_RESPONSE; break;
+    case R_48BUSY: sdcmd |= SDCMD_BUSYWAIT; break;
+    default:       break;
+  }
+  if ((flags & D_READ) != 0)
+    sdcmd |= SDCMD_READ_CMD;
+  if ((flags & D_WRITE) != 0)
+    sdcmd |= SDCMD_WRITE_CMD;
+  write32(SDCMD, sdcmd | SDCMD_NEW_FLAG);
+  return NULL;
+}
+
+/* The response, once NEW_FLAG has cleared (Linux's bcm2835_finish_command;
+ * s.SDIO Resume_WaitBusy and Resume_WaitResponse).  An R1b also waits for
+ * BUSY_IRPT, the end of the card's busy signal.  A long response is the
+ * card's 128 bits with its CRC in the low byte; it is given back as an
+ * SDHCI gives it, CRC taken off and the rest moved down eight bits
+ * (s.SDIO, "skip CRC/end-bit byte"), so that c.sdhci's reading of the CSD
+ * holds here too. */
+static _kernel_oserror *finish(unsigned index, uint32_t argument, unsigned flags,
+                               uint32_t *response)
+{
+  uint32_t sdcmd, sdhsts;
+
+  if (!wait_command(&sdcmd)) {
+    /* Logged since 14/11/2026: boots of kmerge104 and 105 lost writes at
+     * 55-57 s (Wi-Fi joining) with no line saying which wait gave up. */
+    if (card.present) {
+      char line[140];
+      snprintf(line, sizeof line,
+               "SD: command %u with &%08X: no response in %u cs: SDCMD &%08X, SDHSTS &%08X, SDEDM &%08X",
+               index, (unsigned)argument, (unsigned)CMD_WAIT_CS, (unsigned)sdcmd,
+               (unsigned)read32(SDHSTS), (unsigned)read32(SDEDM));
+      say(line);
+    }
+    recover();
+    return &timed_out;
+  }
+  if ((sdcmd & SDCMD_FAIL_FLAG) != 0) {
+    sdhsts = read32(SDHSTS);
+    write32(SDHSTS, SDHSTS_ERROR_MASK);
+    /* An R3 has no CRC, and the controller reports one as wrong (Linux
+     * ignores CRC7 on the op-cond command; s.SDIO only reports it when
+     * the command asked for a CRC check). */
+    if ((sdhsts & SDHSTS_CRC7_ERROR) == 0 || (flags & R_NOCRC) == 0 ||
+        (sdhsts & SDHSTS_CMD_TIME_OUT) != 0) {
+      if (card.present) {
+        char line[140];
+        snprintf(line, sizeof line,
+                 "SD: command %u with &%08X failed: SDHSTS &%08X, SDEDM &%08X",
+                 index, (unsigned)argument, (unsigned)sdhsts, (unsigned)read32(SDEDM));
+        say(line);
+      }
+      recover();
+      return (sdhsts & SDHSTS_CMD_TIME_OUT) != 0 ? &no_card : &failed;
+    }
+  }
+
+  if ((flags & R_MASK) == R_48BUSY) {
+    long start = now_cs();
+    unsigned i = 0;
+    while ((read32(SDHSTS) & SDHSTS_BUSY_IRPT) == 0) {
+      if (++i > 1000 && (unsigned long)(now_cs() - start) >= WRITE_WAIT_CS) {
+        char line[140];
+        snprintf(line, sizeof line,
+                 "SD: command %u with &%08X: busy for %u cs after its response: SDHSTS &%08X, SDEDM &%08X",
+                 index, (unsigned)argument, (unsigned)WRITE_WAIT_CS, (unsigned)read32(SDHSTS),
+                 (unsigned)read32(SDEDM));
+        say(line);
+        recover();
+        return &timed_out;
+      }
+    }
+    write32(SDHSTS, SDHSTS_BUSY_IRPT);
+  }
+
+  if (response != NULL) {
+    if ((flags & R_MASK) == R_136) {
+      uint32_t r[4];
+      for (unsigned i = 0; i < 4; i++)
+        r[i] = read32(SDRSP0 + 4 * i);
+      response[0] = (r[0] >> 8) | (r[1] << 24);
+      response[1] = (r[1] >> 8) | (r[2] << 24);
+      response[2] = (r[2] >> 8) | (r[3] << 24);
+      response[3] = r[3] >> 8;
+    } else if ((flags & R_MASK) != R_NONE) {
+      response[0] = read32(SDRSP0);
+    }
+  }
+  return NULL;
+}
+
+static _kernel_oserror *command(unsigned index, uint32_t argument, unsigned flags,
+                                uint32_t *response)
+{
+  _kernel_oserror *e = send(index, argument, flags, 0, 0);
+  return e != NULL ? e : finish(index, argument, flags, response);
+}
+
+static _kernel_oserror *app_command(unsigned index, uint32_t argument, unsigned flags,
+                                    uint32_t *response)
+{
+  _kernel_oserror *e = command(CMD_APP, card.address, R_48, NULL);
+  return e != NULL ? e : command(index, argument, flags, response);
+}
+
+/* --- the clock ------------------------------------------------------------ */
+
+/* Linux's bcm2835_set_clock: SDCDIV holds the divisor less 2, rounded so
+ * the card is never clocked above what was asked, and SDTOUT is set to
+ * half a second of the new clock ("Set the timeout to 500ms").  SLOW_CARD
+ * is kept set (bcm2835_set_ios, "Disable clever clock switching, to cope
+ * with fast core clocks"), so this one divisor is used in every mode. */
+static uint32_t set_clock(uint32_t wanted)
+{
+  uint32_t div = max_clk / wanted, clock;
+
+  if (div < 2)
+    div = 2;
+  if (max_clk / div > wanted)
+    div++;
+  div -= 2;
+  if (div > SDCDIV_MAX_CDIV)
+    div = SDCDIV_MAX_CDIV;
+  clock = max_clk / (div + 2);
+  write32(SDCDIV, div);
+  write32(SDTOUT, clock / 2);
+  return clock;
+}
+
+/* --- reset ---------------------------------------------------------------- */
+
+/* Linux's bcm2835_reset_internal, which s.SDIO SlotReset follows: power
+ * off, everything zeroed, a big timeout, the FIFO thresholds, 20 ms,
+ * power on, 20 ms, then the configuration.  The original then checks the
+ * FSM has gone to IDENTMODE (PollSlotReset). */
+static _kernel_oserror *reset_controller(void)
+{
+  uint32_t edm;
+
+  write32(SDVDD, SDVDD_POWER_OFF);
+  write32(SDCMD, 0);
+  write32(SDARG, 0);
+  write32(SDTOUT, 0xF00000u);          /* "a big enough value so we don't hit it" */
+  write32(SDCDIV, 0);
+  write32(SDHSTS, SDHSTS_CLEAR_MASK);
+  write32(SDHCFG, 0);
+  write32(SDHBCT, 0);
+  write32(SDHBLC, 0);
+  edm = read32(SDEDM);
+  edm &= ~((SDEDM_THRESHOLD_MASK << SDEDM_READ_THRESHOLD_SHIFT) |
+           (SDEDM_THRESHOLD_MASK << SDEDM_WRITE_THRESHOLD_SHIFT));
+  edm |= (FIFO_READ_THRESHOLD << SDEDM_READ_THRESHOLD_SHIFT) |
+         (FIFO_WRITE_THRESHOLD << SDEDM_WRITE_THRESHOLD_SHIFT);
+  write32(SDEDM, edm);
+  wait_centiseconds(2);                /* "Wait for FIFO threshold to populate" */
+  write32(SDVDD, SDVDD_POWER_ON);
+  wait_centiseconds(2);                /* "Wait for all components to go through power on cycle" */
+
+  /* BUSY_IRPT_EN always on, as Linux's bcm2835_add_host leaves it: the
+   * status bit an R1b is waited on by is only set with it. */
+  hcfg = SDHCFG_BUSY_IRPT_EN | SDHCFG_WIDE_INT_BUS | SDHCFG_SLOW_CARD;
+  write32(SDHCFG, hcfg);
+  (void)set_clock(400000);             /* identification is at 400 kHz */
+
+  if ((read32(SDEDM) & SDEDM_FSM_MASK) != SDEDM_FSM_IDENTMODE)
+    return &timed_out;
+  return NULL;
+}
+
+/* --- data ----------------------------------------------------------------- */
+
+/* Read n words from the FIFO as they arrive (U-Boot's
+ * bcm2835_transfer_block_pio; Linux's drain in bcm2835_dma_complete),
+ * watching SDEDM's fill level, and the errors meanwhile. */
+static bool pio_read(uint32_t *to, unsigned n, unsigned limit_cs)
+{
+  long start = now_cs();
+
+  while (n > 0) {
+    unsigned i = 0;
+    while (SDEDM_FIFO_FILL(read32(SDEDM)) == 0) {
+      if ((read32(SDHSTS) & (SDHSTS_CRC16_ERROR | SDHSTS_FIFO_ERROR |
+                             SDHSTS_REW_TIME_OUT)) != 0)
+        return false;
+      if (++i > 1000 && (unsigned long)(now_cs() - start) >= limit_cs)
+        return false;
+    }
+    *to++ = read32(SDDATA);
+    n--;
+  }
+  return true;
+}
+
+/* One run of whole sectors, at most BOUNCE_SECTORS of them (s.SDIO OpPoll
+ * with SDHOST_DMA, the states from Ready to Completed; Linux's
+ * bcm2835_request with DMA).  The blocks are described, the command
+ * sent, the DMA started behind it, its response waited for, then the DMA,
+ * then the FSM's return to DATAMODE, then for several blocks a CMD12, which
+ * this controller does not send by itself (s.SDIO, "we have to do them
+ * manually!"). */
+static _kernel_oserror *transfer(uint64_t sector, uint32_t count, uint8_t *buffer,
+                                 bool write)
+{
+  _kernel_oserror *e;
+  uint32_t         bytes = count * 512u;
+  uint32_t         dma_bytes = write ? bytes : bytes - DRAIN_WORDS * 4u;
+  unsigned         index = write ? (count > 1 ? CMD_WRITE_MULTIPLE : CMD_WRITE_SINGLE)
+                                 : (count > 1 ? CMD_READ_MULTIPLE : CMD_READ_SINGLE);
+  uint32_t         address = card.high_capacity ? (uint32_t)sector : (uint32_t)(sector * 512);
+  unsigned         limit = write ? WRITE_WAIT_CS : READ_WAIT_CS + count / 4u;
+  long             start;
+  const char      *where = NULL;
+
+  if (write)
+    memcpy(dma.buffer, buffer, bytes);
+
+  e = send(index, address, R_48 | (write ? D_WRITE : D_READ), count, 512);
+  if (e != NULL)
+    return e;
+  if (write)
+    bcmdma_start_to_device(&dma, fifo_bus, dreq, dma_bytes);
+  else
+    bcmdma_start_from_device(&dma, fifo_bus, dreq, dma_bytes);
+  e = finish(index, address, R_48, NULL);
+  if (e != NULL) {
+    bcmdma_abort(&dma);
+    return write ? &bad_write : &bad_read;
+  }
+
+  /* The DMA, watching the controller for errors meanwhile: on an error
+   * the controller stops raising DREQ and the channel would wait for ever.
+   * A data timeout once the DMA is over is spurious and ignored (s.SDIO
+   * Resume_Transfer, "remove spurious timeout errors generated after DMA
+   * completes"). */
+  start = now_cs();
+  for (unsigned i = 0;; i++) {
+    bcmdma_state_t s = bcmdma_state(&dma);
+    uint32_t       sts = read32(SDHSTS);
+    if (s == BCMDMA_DONE)
+      break;
+    if (s == BCMDMA_FAILED) {
+      where = "the DMA engine reported an error";
+      break;
+    }
+    if ((sts & (SDHSTS_CRC16_ERROR | SDHSTS_FIFO_ERROR | SDHSTS_REW_TIME_OUT)) != 0) {
+      where = "the controller reported an error";
+      break;
+    }
+    if (i > 1000 && (unsigned long)(now_cs() - start) >= limit) {
+      where = "the DMA did not finish";
+      break;
+    }
+  }
+
+  if (where == NULL && !write &&
+      !pio_read((uint32_t *)(void *)(buffer + dma_bytes), DRAIN_WORDS, READ_WAIT_CS))
+    where = "the last words did not arrive";
+
+  /* The data's own errors are read now, before the controller is helped
+   * back to data mode: that help ends with a dummy read of the FIFO
+   * (wait_transfer_complete), and on the real controller a read of an
+   * empty FIFO is itself a FIFO error.  The original never reads the
+   * status back after its kick; a check here that did made every
+   * multi-block read on a Pi 3B+ fail with SDHSTS &08 and the data
+   * already correctly in memory, while QEMU, whose FIFO never
+   * complains, passed. */
+  if (where == NULL && (read32(SDHSTS) & SDHSTS_CRC16_ERROR) != 0)
+    where = "the data's CRC was wrong";
+  if (where == NULL && (read32(SDHSTS) & SDHSTS_FIFO_ERROR) != 0)
+    where = "the controller's FIFO reported an error";
+
+  if (where == NULL && !wait_transfer_complete(write ? WRITE_WAIT_CS : FSM_WAIT_CS, write))
+    where = "the controller did not return to data mode";
+
+  if (where != NULL) {
+    char line[200];
+    bool engine = strcmp(where, "the DMA engine reported an error") == 0;
+
+    snprintf(line, sizeof line,
+             "SD: %s of %u blocks at sector %llu stopped, %s: SDHSTS &%08X, SDEDM &%08X, "
+             "DMA CS &%08X", write ? "write" : "read", (unsigned)count,
+             (unsigned long long)sector, where, (unsigned)read32(SDHSTS),
+             (unsigned)read32(SDEDM), (unsigned)*(volatile uint32_t *)(dma.regs + DMACH_CS));
+    say(line);
+    recover();
+    if (count > 1)
+      (void)command(CMD_STOP_TRANSMISSION, 0, R_48BUSY, NULL);
+    write32(SDHSTS, SDHSTS_CLEAR_MASK);
+    /* The engine itself refused a read: once, the 128-bit writes to
+     * memory are given up (c.bcmdma, bcmdma_narrow: QEMU's engine) and
+     * the same read is tried again. */
+    if (engine && !write && bcmdma_narrow(&dma)) {
+      say("SD: the DMA engine refused the transfer; trying 32-bit writes to memory");
+      return transfer(sector, count, buffer, write);
+    }
+    return write ? &bad_write : &bad_read;
+  }
+
+  if (count > 1) {
+    e = command(CMD_STOP_TRANSMISSION, 0, R_48BUSY, NULL);
+    if (e != NULL)
+      return write ? &bad_write : &bad_read;
+  }
+  write32(SDHSTS, SDHSTS_CLEAR_MASK);
+
+  if (!write)
+    memcpy(buffer, dma.buffer, dma_bytes);
+  return NULL;
+}
+
+static _kernel_oserror *transfer_all(uint64_t sector, uint32_t count, uint8_t *buffer,
+                                     bool write)
+{
+  if (!card.present)
+    return &no_card;
+  while (count > 0) {
+    uint32_t         n = count < BOUNCE_SECTORS ? count : BOUNCE_SECTORS;
+    _kernel_oserror *e = transfer(sector, n, buffer, write);
+    if (e != NULL)
+      return e;
+    sector += n;
+    count -= n;
+    buffer += n * 512u;
+  }
+  return NULL;
+}
+
+/* --- high speed ----------------------------------------------------------- */
+
+/* CMD6 and its 64-byte status block, as c.sdhci's switch_to_high_speed
+ * (SDIODriver c.probe), read by PIO: too short to be worth a DMA, and
+ * short reads are where this controller's DREQ is least to be trusted. */
+#define SWITCH_FUNC_MODE_CHECK     (0u << 31)
+#define SWITCH_FUNC_MODE_SWITCH    (1u << 31)
+#define SWITCH_FUNC_FG1RESULT      376u
+#define SWITCH_FUNC_FG1INFO0_BYTE  400u
+#define SWITCH_FUNC_FG1INFO1_BYTE  408u
+#define ACCESS_MODE_SDR12          0u
+#define ACCESS_MODE_SDR25          1u
+#define ACCESS_MODE_NO_CHANGE      15u
+#define SWITCH_FUNCTION_TIMEOUT    100u
+#define CMD6_BYTE(buffer, bit)     ((uint32_t)(buffer)[(512u - (bit)) / 8u - 1u])
+#define CSD_CCC_SWITCH(csd)        (((csd)[2] >> 22) & 1u)
+
+static _kernel_oserror *switch_func(uint32_t argument, uint8_t *to)
+{
+  uint32_t         words[16];
+  _kernel_oserror *e = send(CMD_SWITCH_FUNC, argument, R_48 | D_READ, 1, sizeof words);
+
+  if (e == NULL)
+    e = finish(CMD_SWITCH_FUNC, argument, R_48, NULL);
+  if (e != NULL)
+    return e;
+  if (!pio_read(words, 16, READ_WAIT_CS) || !wait_transfer_complete(FSM_WAIT_CS, false)) {
+    recover();
+    return &bad_read;
+  }
+  write32(SDHSTS, SDHSTS_CLEAR_MASK);
+  memcpy(to, words, sizeof words);
+  return NULL;
+}
+
+static bool switch_to_high_speed(void)
+{
+  uint8_t buffer[64];
+  uint32_t info;
+  long     start;
+
+  if (!CSD_CCC_SWITCH(card.csd))
+    return false;
+  if (switch_func(SWITCH_FUNC_MODE_CHECK | 0xFFFFFFu, buffer) != NULL)
+    return false;
+  info = CMD6_BYTE(buffer, SWITCH_FUNC_FG1INFO1_BYTE) << 8 |
+         CMD6_BYTE(buffer, SWITCH_FUNC_FG1INFO0_BYTE);
+  if ((((1u << ACCESS_MODE_SDR12) | (1u << ACCESS_MODE_NO_CHANGE)) & ~info) != 0)
+    return false;
+  if ((info & (1u << ACCESS_MODE_SDR25)) == 0)
+    return false;
+  start = now_cs();
+  for (;;) {
+    if (switch_func(SWITCH_FUNC_MODE_SWITCH | 0xFFFFF0u | ACCESS_MODE_SDR25, buffer) != NULL)
+      return false;
+    if ((CMD6_BYTE(buffer, SWITCH_FUNC_FG1RESULT) & 0xFu) == ACCESS_MODE_SDR25)
+      break;
+    if ((unsigned long)(now_cs() - start) > SWITCH_FUNCTION_TIMEOUT)
+      return false;
+  }
+  wait_centiseconds(1);                /* POST_SWITCH_DELAY, as c.sdhci */
+  return true;
+}
+
+/* --- bringing a card up --------------------------------------------------- */
+
+/* c.sdhci's sectors_from_csd, on the same SDHCI-shaped CSD (see finish). */
+static uint64_t sectors_from_csd(const uint32_t *csd)
+{
+  unsigned version = (csd[3] >> 22) & 3u;
+
+  if (version == 1)
+    return ((uint64_t)((csd[1] >> 8) & 0x3FFFFFu) + 1) * 1024;
+  {
+    uint32_t size = ((csd[2] & 3u) << 10) | (csd[1] >> 22);
+    uint32_t mult = (csd[1] >> 7) & 7u;
+    uint32_t len = (csd[2] >> 8) & 0xFu;
+    return ((uint64_t)size + 1) * ((uint64_t)1 << (mult + 2)) * ((uint64_t)1 << len) / 512;
+  }
+}
+
+/* The SD Physical Layer's identification, step for step as c.sdhci's
+ * identify does it. */
+static _kernel_oserror *identify(void)
+{
+  _kernel_oserror *e;
+  uint32_t         response[4] = { 0, 0, 0, 0 };
+  unsigned         tries;
+
+  memset(&card, 0, sizeof card);
+  if ((e = command(CMD_GO_IDLE, 0, R_NONE, NULL)) != NULL)
+    return e;
+  e = command(CMD_SEND_IF_COND, IF_COND_VOLTAGE | IF_COND_PATTERN, R_48, response);
+  card.version2 = e == NULL && (response[0] & 0xFF) == IF_COND_PATTERN;
+
+  for (tries = 0; tries < 200; tries++) {
+    e = app_command(ACMD_SEND_OP_COND, OP_COND_VOLTAGE | (card.version2 ? OP_COND_HCS : 0),
+                    R_48 | R_NOCRC, response);
+    if (e != NULL)
+      return e;
+    if ((response[0] & OP_COND_BUSY) != 0)
+      break;
+    wait_centiseconds(1);
+  }
+  if (tries == 200)
+    return &no_card;
+  card.high_capacity = (response[0] & OP_COND_HCS) != 0;
+
+  if ((e = command(CMD_ALL_SEND_CID, 0, R_136, card.cid)) != NULL)
+    return e;
+  if ((e = command(CMD_SEND_REL_ADDR, 0, R_48, response)) != NULL)
+    return e;
+  card.address = response[0] & 0xFFFF0000u;
+  if ((e = command(CMD_SEND_CSD, card.address, R_136, card.csd)) != NULL)
+    return e;
+  card.sectors = sectors_from_csd(card.csd);
+  if ((e = command(CMD_SELECT, card.address, R_48BUSY, NULL)) != NULL)
+    return e;
+  if (!card.high_capacity &&
+      (e = command(CMD_SET_BLOCKLEN, 512, R_48, NULL)) != NULL)
+    return e;
+
+  /* Four data lines (s.SDIO SDHOST_SetBusWidth, SDHCFG_WIDE_EXT_BUS),
+   * then 25 MHz, then 50 MHz if the card switches to high speed; the
+   * controller has no high speed bit of its own, only the clock. */
+  if (app_command(ACMD_SET_BUS_WIDTH, 2, R_48, NULL) == NULL) {
+    hcfg |= SDHCFG_WIDE_EXT_BUS;
+    write32(SDHCFG, hcfg);
+  }
+  card.clock = set_clock(25000000);
+  card.present = true;
+  if (switch_to_high_speed()) {
+    card.high_speed = true;
+    card.clock = set_clock(50000000);
+  }
+  return NULL;
+}
+
+/* --- what the rest of the module uses ------------------------------------- */
+
+_kernel_oserror *sdhost_start(uint64_t at, uint32_t clock, uint64_t dma_regs,
+                              uint64_t dma_offset, uint32_t fifo, unsigned dma_dreq)
+{
+  _kernel_oserror *e;
+
+  regs = (volatile uint8_t *)(uintptr_t)at;
+  max_clk = clock != 0 ? clock : 400000000u;   /* s.SDIO SDHOST_SetSDCLK's 400 MHz */
+  fifo_bus = fifo;
+  dreq = dma_dreq;
+  if ((e = reset_controller()) != NULL)
+    return e;
+  if ((e = identify()) != NULL)
+    return e;
+
+  /* The DMA channel and its buffer only once there is a card to use them
+   * on: identification needs neither, and an empty slot should cost no
+   * memory. */
+  if (!have_dma) {
+    if ((e = bcmdma_claim(&dma, dma_regs, dma_offset, BOUNCE_BYTES, "SD DMA")) != NULL) {
+      bcmdma_release(&dma);
+      card.present = false;
+      return e;
+    }
+    have_dma = true;
+    if (!bcmdma_probe_width(&dma))
+      say("SD: the DMA engine refuses 128-bit writes to memory (QEMU's does); 32-bit from here");
+  }
+  return NULL;
+}
+
+void sdhost_stop(void)
+{
+  if (have_dma)
+    bcmdma_release(&dma);
+  have_dma = false;
+}
+
+const sdcard_t *sdhost_card(void)
+{
+  return &card;
+}
+
+_kernel_oserror *sdhost_read(uint64_t sector, uint32_t count, void *to)
+{
+  return transfer_all(sector, count, to, false);
+}
+
+_kernel_oserror *sdhost_write(uint64_t sector, uint32_t count, const void *from)
+{
+  return transfer_all(sector, count, (void *)from, true);
+}

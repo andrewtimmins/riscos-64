@@ -1,0 +1,378 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* upcall.c: the Filer module's UpCall handler, which marks the viewers
+ * of a directory that is being changed as unsure, so that the task reads
+ * them again (Desktop.Filer s.UpCall: UpCall_Handler:20,
+ * UpCallNeedsPathname:68, UpCallMainPart:142, UpCall_MightBeRunImageInApp
+ * :216, UpCall_ModifyObject:260, UpCall_Paranoia:388, Ancestor_Exists:446
+ * and UpCall_DeleteObject:508, with less_upcall_paranoia and version >=
+ * 118 as s.Options and the 2.50 build have them; the strings are
+ * s.StrUtils strlen:27, strcmp:276, strcmpTS:314 and
+ * strncmp_excludingspaces:377, and s.PathMunge TryLeafStrip:59).
+ *
+ * FileSwitch issues UpCall_ModifyingFile for every change it makes
+ * (FileSys.FileSwitch h.upcall).  The original task claims UpCallV
+ * itself (s.GoFiler:94, s.ModStuff:347), because it is the module; here
+ * the task is a program (c.filer), and a program's code is not there to
+ * be called by whoever changes a file, so the module claims it, from
+ * start to end, and finds the viewers in the block it shares with the
+ * task (h.filerqueue).  The handler runs in the thread that made the
+ * change, on any CPU, so the viewers are read and marked under the
+ * block's lock, and the task is woken after it is let go.
+ *
+ * "We are never sure whether a file op worked or not, so can't reliably
+ * delete dirviewers etc." (s.UpCall:137-140): a viewer is only marked;
+ * the task reads its directory again at its next null (c.recache). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "string.h"
+#include "swis.h"
+
+#include "filercmd.h"
+
+#define UpCall_ModifyingFile   3u        /* hdr.UpCall:33-48 */
+#define upfsfile_Delete        0x006u
+#define upfsfile_CreateDir     0x008u
+#define upfsopen_CreateUpdate  0x101u
+#define upfsopen_Update        0x102u
+#define upfsclose              0x103u
+#define upfsargs_EnsureSize    0x200u
+#define upfsfunc_Rename        0x208u
+#define upfsfunc_Access        0x209u
+
+#define Wimp_EPollWord 13
+#define DELETE 0x7F
+
+/* --- s.StrUtils ------------------------------------------------------------- */
+
+/* strlen: up to a control character or delete. */
+static size_t str_length(const char *s)
+{
+  size_t n = 0;
+
+  while ((unsigned char)s[n] > ' ' - 1 && (unsigned char)s[n] != DELETE)
+    n++;
+  return n;
+}
+
+/* lower_case_table, for the characters a name has (ASCII; the
+ * original's is the territory's, which agrees on these). */
+static int lower(int c)
+{
+  return c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+
+/* One character as strcmp and strncmp read it: a control character,
+ * delete or the extra terminator (r6) is 0. */
+static int term(int c, int extra)
+{
+  if (c <= ' ' - 1 || c == extra || c == DELETE)
+    return 0;
+  return lower(c);
+}
+
+/* strcmp (r6 = space-1, so only control characters end a string) and
+ * strcmpTS (r6 the caller's, here '.'). */
+static bool str_equal(const char *a, const char *b, int extra)
+{
+  for (;;) {
+    int ca = term((unsigned char)*a++, extra), cb = term((unsigned char)*b++, extra);
+
+    if (ca != cb)
+      return false;
+    if (ca == 0)
+      return true;
+  }
+}
+
+/* strncmp_excludingspaces: the first span characters of a against b,
+ * both ending at a space or below.  false if they differ; otherwise
+ * *dest_finished says whether b ended there too (CS) or goes on (CC). */
+static bool strn_equal(const char *a, size_t span, const char *b, bool *dest_finished)
+{
+  while (span > 0) {
+    int ca = term((unsigned char)*a++, ' '), cb = term((unsigned char)*b++, ' ');
+
+    span--;
+    if (ca != cb)
+      return false;
+    if (ca == 0) {
+      *dest_finished = true;             /* "EQ,CS: both finished together" */
+      return true;
+    }
+  }
+  {
+    unsigned char c = (unsigned char)*b;
+
+    *dest_finished = c == DELETE || c <= ' ';
+  }
+  return true;
+}
+
+/* --- s.PathMunge ------------------------------------------------------------ */
+
+/* TryLeafStrip: the span of name up to its last '.', unless that has
+ * nothing before a ':' or is a root ($, & or %); false if no leaf can be
+ * taken off, *span unchanged. */
+static bool try_leaf_strip(const char *name, size_t *span)
+{
+  size_t at = *span;
+
+  while (at > 0) {
+    char c = name[--at];
+
+    if (c == ':')
+      return false;
+    if (c == '.') {
+      char next = name[at + 1];
+
+      if (next == '$' || next == '&' || next == '%')
+        return false;                     /* "Can go no further back if rooty" */
+      *span = at;
+      return true;
+    }
+  }
+  return false;
+}
+
+/* --- s.UpCall --------------------------------------------------------------- */
+
+/* What one call has found to do: whether anything was marked, which the
+ * caller wakes the task for. */
+typedef struct {
+  filerqueue_t *q;
+  unsigned      filesystem;               /* r8, the number */
+  bool          wake;
+} upcall_t;
+
+static void mark(upcall_t *u, filerqueue_viewer_t *v)
+{
+  v->unsure = 0xFF;                       /* "mark this dirviewer as dirty" */
+  /* "Poke the foreground application" */
+  if (filerqueue_poke(u->q, POLL_WORD_UPCALL_WAITING))
+    u->wake = true;
+}
+
+/* UpCall_ModifyObject (:260): every viewer on the filing system whose
+ * name matches the span of name, with the special field; with
+ * children, those below it too.  True if any matched. */
+static bool modify_object(upcall_t *u, const char *name, size_t span, bool children,
+                          const char *special)
+{
+  bool matched = false;
+
+  for (unsigned i = 0; i < FILERQUEUE_VIEWERS; i++) {
+    filerqueue_viewer_t *v = &u->q->viewer[i];
+    bool                 dest_finished = false;
+
+    if (!v->in_use || (v->filesystem & 0xFFu) != u->filesystem)
+      continue;
+    /* "MUST try the match even if dirviewer already dirty; paranoia
+     * depends on this muchly !!!" */
+    if (!strn_equal(name, span, v->stripname, &dest_finished))
+      continue;
+    if (!dest_finished && !children)
+      continue;                           /* "dest not finished, matched span" */
+    if (!str_equal(special != NULL ? special : "", v->special, ' ' - 1))
+      continue;
+    mark(u, v);
+    matched = true;
+  }
+  return matched;
+}
+
+/* UpCall_Paranoia (:388): every viewer on the filing system. */
+static void paranoia(upcall_t *u)
+{
+  for (unsigned i = 0; i < FILERQUEUE_VIEWERS; i++)
+    if (u->q->viewer[i].in_use && (u->q->viewer[i].filesystem & 0xFFu) == u->filesystem)
+      mark(u, &u->q->viewer[i]);
+}
+
+/* Ancestor_Exists (:446): a viewer on the filing system whose name
+ * matches name up to the first '.' (strcmpTS), with the special field. */
+static bool ancestor_exists(upcall_t *u, const char *name, const char *special)
+{
+  for (unsigned i = 0; i < FILERQUEUE_VIEWERS; i++) {
+    filerqueue_viewer_t *v = &u->q->viewer[i];
+
+    if (v->in_use && (v->filesystem & 0xFFu) == u->filesystem &&
+        str_equal(name, v->stripname, '.') &&
+        str_equal(special != NULL ? special : "", v->special, ' ' - 1))
+      return true;
+  }
+  return false;
+}
+
+/* UpCall_MightBeRunImageInApp (:216): a change to !App.!RunImage dirties
+ * the viewer showing !App too, its parent's parent. */
+static void might_be_runimage(upcall_t *u, const char *name, const char *special)
+{
+  size_t span = str_length(name);
+
+  if (!try_leaf_strip(name, &span))
+    return;
+  if (!str_equal(name + span + 1, "!RunImage", ' ' - 1))
+    return;
+  if (!try_leaf_strip(name, &span))       /* "Is there a leaf before the !RunImage ?" */
+    return;
+  if (name[span + 1] != '!')              /* "And does that leaf start with a ! ?" */
+    return;
+  (void)modify_object(u, name, span, false, special);
+}
+
+/* "Only go paranoid on objects with likely-to-be-badly-formed names ie
+ * those which don't start :, & or $" (:189-195, :530-536). */
+static void maybe_paranoid(upcall_t *u, const char *name)
+{
+  if (name[0] != ':' && name[0] != '&' && name[0] != '$')
+    paranoia(u);
+}
+
+/* UpCall_DeleteObject (:508). */
+static void delete_object(upcall_t *u, const char *name, const char *special)
+{
+  size_t span = str_length(name);
+
+  /* "Dirty the parent of this object and not its children" */
+  (void)try_leaf_strip(name, &span);
+  if (modify_object(u, name, span, false, special)) {
+    might_be_runimage(u, name, special);
+    /* "Dirty this object and its children" */
+    (void)modify_object(u, name, str_length(name), true, special);
+    return;
+  }
+  if (modify_object(u, name, str_length(name), true, special) ||   /* :523-525 */
+      ancestor_exists(u, name, special)) {
+    might_be_runimage(u, name, special);
+    return;
+  }
+  maybe_paranoid(u, name);
+}
+
+/* UpCallMainPart (:142): R1 the name, R2 the second for a rename, R6
+ * and R7 their special fields. */
+static void main_part(upcall_t *u, unsigned reason, const char *name, const char *special,
+                      const char *name2, const char *special2)
+{
+  size_t span;
+
+  if (name == NULL)
+    return;
+  if (reason == upfsfunc_Rename) {
+    /* "Rename is like a create dst/delete src" */
+    delete_object(u, name, special);
+    name = name2;
+    special = special2;
+  } else if (reason == upfsfile_Delete) {
+    delete_object(u, name, special);
+    return;
+  }
+  if (name == NULL)
+    return;
+  /* :177-198: "Dirty the parent of this object". */
+  span = str_length(name);
+  (void)try_leaf_strip(name, &span);
+  if (modify_object(u, name, span, false, special) || ancestor_exists(u, name, special)) {
+    /* "If no ancestor exists, then can't be a !RunImage which has an
+     * effect on a viewer." */
+    might_be_runimage(u, name, special);
+    return;
+  }
+  maybe_paranoid(u, name);
+}
+
+/* UpCallNeedsPathname (:68): a close or EnsureSize names the file by its
+ * handle, so its name is asked for (OS_Args 7), before the lock is
+ * taken, and read past the filing system, noting the special field. */
+static void needs_pathname(upcall_t *u, unsigned reason, uint64_t handle)
+{
+  char  path[FILERQUEUE_NAME + FILERQUEUE_SPECIAL];
+  long  spare = 0;
+  char *at, *special = NULL;
+
+  if (_swix(OS_Args, _INR(0, 2) | _IN(5) | _OUT(5), 7L, (long)handle, path,
+            (long)sizeof path, &spare) != NULL || spare <= 0)
+    return;                               /* "no luck; ignore" */
+  /* "XXX assumes there is at least one colon.  OSArgs_ReadPath should
+   * guarantee this." */
+  for (at = path; *at != 0 && *at != ':'; at++)
+    if (*at == '#' && special == NULL)    /* "only grok first #, just in case" */
+      special = at + 1;
+  if (*at != ':')
+    return;
+  *at++ = 0;                              /* "terminate any special field" */
+  filerqueue_lock(u->q);
+  main_part(u, reason, at, special, NULL, NULL);
+  filerqueue_unlock(u->q);
+}
+
+/* The poll word has gone from 0 to something: the event Wimp_Poll gives
+ * for that, R1+0 the word's address and R1+4 what it holds (PRM 3-128),
+ * posted to the task (h.filerqueue, poll_word). */
+void filer_wake_task(filerqueue_t *q)
+{
+  int32_t  task = __atomic_load_n(&q->task, __ATOMIC_ACQUIRE);
+  uint32_t block[64];
+
+  if (task <= 0)
+    return;
+  memset(block, 0, sizeof block);
+  block[0] = (uint32_t)(uintptr_t)&q->poll_word;
+  block[1] = __atomic_load_n(&q->poll_word, __ATOMIC_ACQUIRE);
+  (void)_swix(Wimp_SendMessage, _INR(0, 2), (long)Wimp_EPollWord, block, (long)task);
+}
+
+/* UpCall_Handler (:20), on UpCallV: only UpCall_ModifyingFile is looked
+ * at, and it is always passed on.  R9 says what is happening: the
+ * fsfile reasons up to CreateDir, OpenUp and OpenOut, rename and access
+ * carry a name; close and EnsureSize a handle; the rest are ignored. */
+int filer_upcall(_kernel_swi_regs *r, void *pw);
+int filer_upcall(_kernel_swi_regs *r, void *pw)
+{
+  upcall_t u;
+  unsigned reason;
+
+  (void)pw;
+  if (r->r[0] != UpCall_ModifyingFile)
+    return 1;                             /* "Pass it on" */
+  u.q = filer_queue;
+  if (u.q == NULL || u.q->magic != FILERQUEUE_MAGIC)
+    return 1;
+  u.filesystem = (unsigned)r->r[8] & 0xFFu;   /* "file system being modified" */
+  u.wake = false;
+  reason = (unsigned)r->r[9];
+
+  if (reason <= upfsfile_CreateDir || reason == upfsopen_CreateUpdate ||
+      reason == upfsopen_Update || reason == upfsfunc_Rename || reason == upfsfunc_Access) {
+    filerqueue_lock(u.q);
+    main_part(&u, reason, (const char *)(uintptr_t)r->r[1],
+              (const char *)(uintptr_t)r->r[6], (const char *)(uintptr_t)r->r[2],
+              (const char *)(uintptr_t)r->r[7]);
+    filerqueue_unlock(u.q);
+  } else if (reason == upfsclose || reason == upfsargs_EnsureSize) {
+    needs_pathname(&u, reason, r->r[1]);
+  }
+  if (u.wake)
+    filer_wake_task(u.q);
+  return 1;
+}

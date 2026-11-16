@@ -1,0 +1,305 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* HAL_GPIO (h.halapi, entry 129): the BCM2837's GPIO block, for the GPIO
+ * module (HWSupport.GPIO) and anything else that drives the header pins.
+ *
+ * Each reason is a function of 32-bit RISC OS's GPIO HAL device (API 1.0,
+ * HAL_BCM2835 s.GPIO), ported routine by routine with the port number in
+ * place of the device: GPIOSetDataBits and its neighbours share
+ * GPIO_Data_Common, the mode calls GPIO_Mode_Common and the pull calls
+ * GPIO_Pull_Common, as there.  Two things differ.  The 32-bit device
+ * refuses a mode change on a pin its board's GPIOFreeToUse mask leaves
+ * out; here every pin of the block may be changed, because the GPIO
+ * module, which owns the policy, checks pins against its own tables (as
+ * the original module did, reaching the registers past the HAL), and the
+ * 3B+'s activity LED on GPIO 29 is outside that mask.  And
+ * GPIOEnumerate's pin tables are not ported: nothing here asks for them.
+ *
+ * Every read-modify-write is under one spin lock with interrupts off, as
+ * the 32-bit routines go atomic with PHPSEI: the module's SWIs and its
+ * flashing run on any CPU. */
+
+#include <stdint.h>
+
+#include "barrier.h"
+#include "bcm2837.h"
+#include "halapi.h"
+
+hal_gpio_fn HAL_GPIO;
+
+/* GPIOPORT: the pins the block has, per port (s.GPIO, GPIOPORT). */
+#define PORTS 2u
+static const uint32_t present[PORTS] = { 0xFFFFFFFFu, 0x003FFFFFu };
+
+/* Soft copies of the pull resistors, which cannot be read back.  The
+ * values are the reset state GPIO_InitDevices sets for the BCM2835 to
+ * BCM2837 (not the BCM2838's MII adjustment). */
+static uint32_t pull_enable[PORTS]    = { 0xCFFFFFFFu, 0x03FFCFFFu };
+static uint32_t pull_direction[PORTS] = { 0x000001FFu, 0x03FFC01Cu };
+
+static volatile uint32_t lock_word;
+
+static uint64_t lock(void)
+{
+  uint64_t daif;
+
+  __asm__ volatile("mrs %0, daif" : "=r"(daif));
+  __asm__ volatile("msr daifset, #3" : : : "memory");
+  while (__atomic_exchange_n(&lock_word, 1u, __ATOMIC_ACQUIRE) != 0)
+    ;
+  return daif;
+}
+
+static void unlock(uint64_t daif)
+{
+  __atomic_store_n(&lock_word, 0u, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+/* HAL_CounterDelay(50), which s.GPIO waits between the steps of a pull
+ * change ("guess"), on the generic timer. */
+static void delay_us(uint32_t us)
+{
+  uint64_t freq, start, now;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+  __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(start));
+  do
+    __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(now));
+  while (now - start < freq * us / 1000000u);
+}
+
+/* GPIO_Data_Common: read the register at reg for this port and, unless
+ * it is GPLev0, write bits to it; returns what was read, masked to the
+ * pins the port has. */
+static uint32_t data_common(unsigned port, uint32_t bits, uint32_t reg)
+{
+  uint32_t offset = GPIO_BASE + reg + 4u * port, was;
+
+  barrier_dsb();
+  was = mmio_read(offset) & present[port];
+  if (reg != GPIO_GPLEV0) {
+    mmio_write(offset, bits & present[port]);
+    barrier_dsb();
+  }
+  return was;
+}
+
+/* GPIO_Mode_Common: the function select of one pin, 3 bits each, ten
+ * pins to a register (the FuncSelectTable macro); mode -1 only reads.
+ * Returns the previous mode, or -1 for a pin the block does not have. */
+static intptr_t mode_common(unsigned port, uint32_t pin, intptr_t mode)
+{
+  uint32_t flat, reg, shift, was;
+  uint64_t daif;
+
+  if (pin >= 32u || !(present[port] & (1u << pin)))
+    return -1;
+  flat = pin + 32u * port;
+  reg = GPIO_BASE + GPIO_GPFSEL0 + 4u * (flat / 10u);
+  shift = 3u * (flat % 10u);
+  daif = lock();
+  was = mmio_read(reg);
+  if (mode != -1) {
+    barrier_dsb();
+    mmio_write(reg, (was & ~(7u << shift)) | (((uint32_t)mode & 7u) << shift));
+    barrier_dsb();
+  }
+  unlock(daif);
+  return (intptr_t)((was >> shift) & 7u);
+}
+
+/* GPIO_Pull_Common: put the whole port's resistors to the soft copies,
+ * in three passes through GPPUD and the port's clock register: off for
+ * those not enabled, then the pull-downs, then the pull-ups.  Called with
+ * the lock held. */
+static void pull_pass(uint32_t clk, uint32_t control, uint32_t pins)
+{
+  mmio_write(GPIO_BASE + GPIO_GPPUD, control);
+  delay_us(50);
+  mmio_write(clk, pins);
+  delay_us(50);
+}
+
+static void pull_common(unsigned port, uint32_t enable, uint32_t up)
+{
+  uint32_t clk = GPIO_BASE + GPIO_GPPUDCLK0 + 4u * port;
+
+  if (~enable != 0)
+    pull_pass(clk, 0u, ~enable);                /* 2_00: off */
+  if ((~up & enable) != 0)
+    pull_pass(clk, 1u, ~up & enable);           /* 2_01: pull down */
+  if ((up & enable) != 0)
+    pull_pass(clk, 2u, up & enable);            /* 2_10: pull up */
+  mmio_write(GPIO_BASE + GPIO_GPPUD, 0);
+  mmio_write(clk, 0);
+}
+
+/* GPIOPullControl. */
+static uint32_t pull_control(unsigned port, uint32_t pins, uint32_t enable)
+{
+  uint32_t was, now;
+  uint64_t daif = lock();
+
+  was = pull_enable[port];
+  now = (enable & pins) | (was & ~pins);
+  pull_enable[port] = now;
+  if (now != was)
+    pull_common(port, now, pull_direction[port]);
+  unlock(daif);
+  return was;
+}
+
+/* GPIOPullDirection: the hardware is only touched when the sense of an
+ * enabled resistor changes. */
+static uint32_t pull_set_direction(unsigned port, uint32_t pins, uint32_t up)
+{
+  uint32_t was, now, en;
+  uint64_t daif = lock();
+
+  was = pull_direction[port];
+  now = (up & pins) | (was & ~pins);
+  pull_direction[port] = now;
+  en = pull_enable[port];
+  if ((now & en) != (was & en))
+    pull_common(port, en, now);
+  unlock(daif);
+  return was;
+}
+
+/* GPIOToggleDataBits. */
+static void toggle(unsigned port, uint32_t bits)
+{
+  uint32_t level;
+  uint64_t daif;
+
+  if (bits == 0)
+    return;
+  daif = lock();
+  level = data_common(port, 0, GPIO_GPLEV0);
+  if (bits & level)
+    (void)data_common(port, bits & level, GPIO_GPCLR0);
+  if (bits & ~level)
+    (void)data_common(port, bits & ~level, GPIO_GPSET0);
+  unlock(daif);
+}
+
+/* GPIODataDirection: a pin's direction is its mode, input (2_000) or
+ * output (2_001), one pin at a time. */
+static uint32_t data_direction(unsigned port, uint32_t pins, uint32_t dir)
+{
+  uint32_t was = 0;
+
+  for (uint32_t pin = 0; pin < 32u; pin++) {
+    intptr_t mode = -1;
+
+    if (pins & (1u << pin))
+      mode = (dir & (1u << pin)) ? 0 : 1;
+    if (mode_common(port, pin, mode) == 0)
+      was |= 1u << pin;
+  }
+  return was;
+}
+
+/* GPIOEdgeControl: each enabled pin goes into exactly one of the four
+ * synchronous detect registers; returns the previous settings through
+ * the same pointers. */
+static void edge_control(unsigned port, uint32_t pins, uint32_t *enable,
+                         uint32_t *edge, uint32_t *rise)
+{
+  uint32_t base = GPIO_BASE + 4u * port;
+  uint32_t en = *enable, ed = *edge, ri = *rise;
+  uint32_t r, f, h, l;
+  uint64_t daif = lock();
+
+  r = mmio_read(base + GPIO_GPREN0);
+  f = mmio_read(base + GPIO_GPFEN0);
+  h = mmio_read(base + GPIO_GPHEN0);
+  l = mmio_read(base + GPIO_GPLEN0);
+  if (pins != 0) {
+    mmio_write(base + GPIO_GPREN0, (r & ~pins) | (en & ed & ri & pins));
+    mmio_write(base + GPIO_GPFEN0, (f & ~pins) | (en & ed & ~ri & pins));
+    mmio_write(base + GPIO_GPHEN0, (h & ~pins) | (en & ~ed & ri & pins));
+    mmio_write(base + GPIO_GPLEN0, (l & ~pins) | (en & ~ed & ~ri & pins));
+  }
+  unlock(daif);
+  *enable = r | f | h | l;
+  *edge = r | f;
+  *rise = r | h;
+}
+
+/* Detect: one of the six enables, pin by pin. */
+static const uint32_t detect_reg[6] = {
+  GPIO_GPREN0, GPIO_GPFEN0, GPIO_GPHEN0, GPIO_GPLEN0, GPIO_GPAREN0, GPIO_GPAFEN0
+};
+
+static intptr_t detect(unsigned port, uintptr_t which, uint32_t pins, uint32_t values)
+{
+  uint32_t reg, was;
+  uint64_t daif;
+
+  if (which >= 6u)
+    return -1;
+  reg = GPIO_BASE + detect_reg[which] + 4u * port;
+  pins &= present[port];
+  daif = lock();
+  was = mmio_read(reg);
+  if (pins != 0)
+    mmio_write(reg, (was & ~pins) | (values & pins));
+  unlock(daif);
+  return (intptr_t)was;
+}
+
+intptr_t HAL_GPIO(uintptr_t reason, uintptr_t port, uintptr_t a3, uintptr_t a4,
+                  uintptr_t a5, uintptr_t a6)
+{
+  if (reason == HAL_GPIO_PORTS)
+    return PORTS;
+  if (port >= PORTS)
+    return -1;
+  switch (reason) {
+  case HAL_GPIO_SET_DATA:
+    return data_common((unsigned)port, (uint32_t)a3, GPIO_GPSET0);
+  case HAL_GPIO_CLEAR_DATA:
+    return data_common((unsigned)port, (uint32_t)a3, GPIO_GPCLR0);
+  case HAL_GPIO_TOGGLE_DATA:
+    toggle((unsigned)port, (uint32_t)a3);
+    return 0;
+  case HAL_GPIO_READ_DATA:
+    return data_common((unsigned)port, 0, GPIO_GPLEV0);
+  case HAL_GPIO_DATA_DIRECTION:
+    return data_direction((unsigned)port, (uint32_t)a3, (uint32_t)a4);
+  case HAL_GPIO_READ_MODE:
+    return mode_common((unsigned)port, (uint32_t)a3, -1);
+  case HAL_GPIO_WRITE_MODE:
+    return mode_common((unsigned)port, (uint32_t)a3, (intptr_t)(a4 & 7u));
+  case HAL_GPIO_PULL_CONTROL:
+    return pull_control((unsigned)port, (uint32_t)a3, (uint32_t)a4);
+  case HAL_GPIO_PULL_DIRECTION:
+    return pull_set_direction((unsigned)port, (uint32_t)a3, (uint32_t)a4);
+  case HAL_GPIO_EDGE_CONTROL:
+    edge_control((unsigned)port, (uint32_t)a3, (uint32_t *)a4, (uint32_t *)a5,
+                 (uint32_t *)a6);
+    return 0;
+  case HAL_GPIO_EDGE_POLL:
+    return data_common((unsigned)port, (uint32_t)a3, GPIO_GPEDS0);
+  case HAL_GPIO_DETECT:
+    return detect((unsigned)port, a3, (uint32_t)a4, (uint32_t)a5);
+  default:
+    return -1;
+  }
+}
