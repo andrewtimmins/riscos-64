@@ -212,16 +212,29 @@ static long rwv(long fd, int write, const struct iovec *iov, long count)
 
 /* pread and pwrite: a seek, the transfer, and the place put back.  Not
  * atomic against another thread using the same descriptor (ReadMe). */
+/* pread, pwrite and their vectors: OS_Descriptor's ReadAt and WriteAt
+ * (22, 23), which leave the descriptor's position alone, so threads
+ * using one descriptor at positions of their own (musl's aio) do not
+ * move each other's.  Until 16/11/2026 this was Seek, Read, Seek back,
+ * which two threads interleaved. */
 static long prw(long fd, int write, const struct iovec *iov, long count, long offset)
 {
-	long was, e, n;
+	long total = 0, got, r[10];
 
 	if (RISCOS_IS_SOCKET(fd)) return -ESPIPE;
-	if ((e = descriptor(D_SEEK, fd, 0, SEEK_CUR, &was)) < 0) return e;
-	if ((e = descriptor(D_SEEK, fd, offset, SEEK_SET, NULL)) < 0) return e;
-	n = rwv(fd, write, iov, count);
-	(void)descriptor(D_SEEK, fd, was, SEEK_SET, NULL);
-	return n;
+	if (count < 0 || count > 1024) return -EINVAL;
+	if (offset < 0) return -EINVAL;
+	for (long i = 0; i < count; i++) {
+		if (iov[i].iov_len == 0) continue;
+		__riscos_regs(r);
+		r[0] = write ? 23 : 22; r[1] = fd; r[2] = (long)iov[i].iov_base;
+		r[3] = (long)iov[i].iov_len; r[4] = offset + total;
+		if ((got = __riscos_call(OS_Descriptor, r)) < 0) return total ? total : got;
+		got = r[0];
+		total += got;
+		if ((size_t)got < iov[i].iov_len) break;
+	}
+	return total;
 }
 
 static long duplicate(long fd, long to, long flags)
