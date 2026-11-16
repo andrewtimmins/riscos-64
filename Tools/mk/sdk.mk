@@ -24,8 +24,11 @@
 SDK_ROOT    := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))../../Sources/Lib/CLib)
 SDK_DIR     := $(SDK_ROOT)/work/sdk
 SDK_FLAGS   := -B$(SDK_DIR)/ -specs=riscos64.specs
+# -Wno-format-truncation: a program's snprintf into a Wimp block's fixed
+# field (a 12-byte menu title, an error's text) is meant to truncate;
+# KernelLib's -fno-builtin kept GCC from looking, and here it does.
 SDK_CFLAGS  := $(SDK_FLAGS) -MMD -MP -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow \
-               -Wstrict-prototypes
+               -Wstrict-prototypes -Wno-format-truncation
 SDK_LDFLAGS := $(SDK_FLAGS)
 SDK_LIBC    := $(SDK_DIR)/riscos64/lib/libc.a
 

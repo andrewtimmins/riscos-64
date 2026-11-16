@@ -12,13 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# The Resource Filer: a program carried by a module of its own, which is
-# the Filer's arrangement and for the same reason (Desktop.Filer).
+# The Resource Filer: a program built on CLib (Tools.mk.sdk/mk) carried
+# by a module of its own, on KernelLib, which is the Filer's arrangement
+# and for the same reason (Desktop.Filer).
 #
 #   gmake          build work/ResFiler (the module) and work/ResFilerTask
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -59,12 +61,16 @@ $(OBJ)/%.o: c/% $(OBJ)/ResFilerHdr.h | libraries headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
-# The task: an ELF program at &8000, entered at the C library's _start.
-TASK_OBJS := $(OBJ)/resfiler.o
+# The programs, on CLib (Tools.mk.sdk/mk).
+$(OBJ)/sdk/%.o: c/% $(OBJ)/ResFilerHdr.h $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
 
-$(WORK)/ResFilerTask: $(TASK_OBJS) $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(TASK_OBJS) \
-	      $(LIBRARIES) $(LIBGCC)
+# The task: an ELF program at &8000, entered at the C library's _start.
+TASK_OBJS := $(OBJ)/sdk/resfiler.o
+
+$(WORK)/ResFilerTask: $(TASK_OBJS) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # Without its debugging information, and typed &E1F by its name, which is
 # what makes *Run run it (Tools.resgen).
@@ -88,7 +94,7 @@ $(WORK)/ResFiler.elf: $(OBJ)/ResFilerHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o 
 $(WORK)/ResFiler: $(WORK)/ResFiler.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)
