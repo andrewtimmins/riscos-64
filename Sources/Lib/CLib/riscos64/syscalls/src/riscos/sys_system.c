@@ -57,7 +57,8 @@ static long name(struct utsname *u)
 }
 
 /* OS_Process 17 keeps each task's limits, by Linux's numbers, and keeps
- * them across fork and exec; it enforces RLIMIT_NOFILE and keeps the
+ * them across fork and exec; it enforces RLIMIT_NOFILE and RLIMIT_AS (OS_VM's
+ * addresses) and keeps the
  * rest for the program to read, as Linux keeps RLIMIT_RSS. */
 static long limits(long pid, long resource, const struct rlimit *new, struct rlimit *old)
 {
