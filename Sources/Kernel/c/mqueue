@@ -69,6 +69,7 @@ typedef struct message {
   struct message *next;
   unsigned        priority;
   uint64_t        length;
+  uint64_t        start;               /* a socket pair's stream: bytes read already */
   uint8_t         bytes[];
 } message_t;
 
@@ -97,6 +98,11 @@ typedef struct mqueue {
   bool           notify_signal;        /* SIGEV_SIGNAL; else SIGEV_NONE */
   int            notify_signo;
   uint64_t       notify_value;
+  /* One direction of a socket pair (socketpair, AF_UNIX): unnamed, held
+   * by bytes rather than messages, a stream or datagrams. */
+  bool           pair, stream;
+  int64_t        bytes, bytes_most;
+  bool           reader_gone, writer_gone;
 } mqueue_t;
 
 static spinlock_t lock = SPINLOCK_INIT;
@@ -185,6 +191,18 @@ uint32_t mqueue_ready(mqueue_t *q)
 {
   uint64_t state = spinlock_acquire(&lock);
   uint32_t ready = (q->count > 0 ? EPOLLIN : 0u) | (q->count < q->most ? EPOLLOUT : 0u);
+  spinlock_release(&lock, state);
+  return ready;
+}
+
+uint32_t mqueue_pair_ready(mqueue_t *rx, mqueue_t *tx)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  uint32_t ready = (rx->count > 0 || rx->writer_gone ? EPOLLIN : 0u) |
+                   (tx->reader_gone ? EPOLLOUT | EPOLLHUP
+                                    : tx->bytes < tx->bytes_most ? EPOLLOUT : 0u);
+  if (rx->writer_gone)
+    ready |= EPOLLHUP;
   spinlock_release(&lock, state);
   return ready;
 }
@@ -596,6 +614,240 @@ static const os_error_t *mq_notify(swi_t *s, process_t *me, mqueue_t *q)
   return e;
 }
 
+/* --- Socket pairs -------------------------------------------------------- */
+
+/* socketpair(AF_UNIX): two descriptors, each reading what the other
+ * writes, as two unnamed queues, one each way, held by bytes (Linux's
+ * default send buffer, 212992, which getsockopt's SO_SNDBUF gives).  A
+ * datagram pair keeps each write as one message, read whole or cut
+ * short; a stream pair is bytes, a read taking what there is.  A write
+ * waits for room, a read for something to read; once the other end has
+ * gone a read gives what is left and then the end of the file, and a
+ * write fails with EPIPE (and SIGPIPE for a stream). */
+#define PAIR_BUFFER 212992
+
+static mqueue_t *pair_queue(bool stream)
+{
+  mqueue_t *q = system_heap_claim(sizeof *q);
+
+  if (q == NULL)
+    return NULL;
+  memset(q, 0, sizeof *q);
+  q->pair = true;
+  q->stream = stream;
+  q->refs = 1;
+  q->most = INT64_MAX;
+  q->size = PAIR_BUFFER;
+  q->bytes_most = PAIR_BUFFER;
+  return q;
+}
+
+/* The last descriptor on an end has gone: the other end sees it. */
+void mqueue_pair_closed(mqueue_t *rx, mqueue_t *tx)
+{
+  uint64_t daif, state;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&lock);
+  rx->reader_gone = true;
+  tx->writer_gone = true;
+  wake_all(rx);
+  wake_all(tx);
+  spinlock_release(&lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  epoll_changed();
+}
+
+static const os_error_t *broken(bool stream)
+{
+  if (stream)
+    signal_from_kernel(process_self(), SIGPIPE);
+  return kernel_error(0x4C7, "PipeNoReader:Nothing is reading that pipe");
+}
+
+const os_error_t *mqueue_pair_write(mqueue_t *tx, uint64_t buffer, uint64_t length,
+                                    bool non_blocking, uint64_t *done)
+{
+  const os_error_t *e = NULL;
+  uint64_t          daif, state, sent = 0;
+
+  *done = 0;
+  if (!tx->stream && (int64_t)length > tx->bytes_most)
+    return kernel_error(0x4F9, "MQMessageSize:That message is longer than the queue's messages");
+  while (e == NULL && (sent < length || (length == 0 && sent == 0 && !tx->stream))) {
+    /* A datagram whole, a stream in pieces as room allows. */
+    uint64_t   piece = tx->stream ? length - sent : length;
+    message_t *m;
+    if (tx->stream && piece > (uint64_t)tx->bytes_most / 4)
+      piece = (uint64_t)tx->bytes_most / 4;
+    if ((m = system_heap_claim(sizeof *m + piece)) == NULL)
+      return sent != 0 ? NULL : kernel_error(0x184, "NoSpace:Not enough memory for a message");
+    memcpy(m->bytes, (const void *)(uintptr_t)(buffer + sent), piece);
+    m->length = piece;
+    m->start = 0;
+    m->priority = 0;
+    m->next = NULL;
+
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&lock);
+    for (;;) {
+      if (tx->reader_gone) {
+        e = (const os_error_t *)1;        /* broken, said below */
+        break;
+      }
+      if (tx->bytes + (int64_t)piece <= tx->bytes_most)
+        break;
+      if (non_blocking || (tx->stream && sent != 0)) {
+        e = (const os_error_t *)2;        /* would wait */
+        break;
+      }
+      if ((e = wait_on(tx, false, 0, &state, daif)) != NULL)
+        break;
+    }
+    if (e == NULL) {
+      message_t **at = &tx->first;
+      while (*at != NULL)
+        at = &(*at)->next;
+      *at = m;
+      tx->count++;
+      tx->bytes += (int64_t)piece;
+      wake_all(tx);
+      m = NULL;
+      sent += piece;
+    }
+    spinlock_release(&lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    if (m != NULL)
+      system_heap_free(m);
+    if (length == 0)
+      break;
+  }
+  if (sent != 0)
+    epoll_changed();
+  *done = sent;
+  if (e == (const os_error_t *)1)
+    return sent != 0 ? NULL : broken(tx->stream);
+  if (e == (const os_error_t *)2)
+    return sent != 0 ? NULL : kernel_error(0x4C8, "PipeFull:There is no room in that pipe yet");
+  return sent != 0 ? NULL : e;
+}
+
+const os_error_t *mqueue_pair_read(mqueue_t *rx, uint64_t buffer, uint64_t length,
+                                   bool non_blocking, uint64_t *done)
+{
+  const os_error_t *e = NULL;
+  uint64_t          daif, state, n;
+  message_t        *m = NULL;
+
+  *done = 0;
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&lock);
+  while (rx->count == 0) {
+    if (rx->writer_gone)
+      break;                              /* the end of the file */
+    if (non_blocking)
+      e = kernel_error(0x4C6, "PipeEmpty:There is nothing to read yet");
+    else
+      e = wait_on(rx, true, 0, &state, daif);
+    if (e != NULL)
+      break;
+  }
+  if (e == NULL && rx->count != 0) {
+    m = rx->first;
+    rx->first = m->next;
+    rx->count--;
+    rx->bytes -= (int64_t)(m->length - m->start);
+  }
+  spinlock_release(&lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  if (e != NULL || m == NULL)
+    return e;
+  n = m->length - m->start;
+  if (n > length)
+    n = length;
+  memcpy((void *)(uintptr_t)buffer, m->bytes + m->start, n);
+  *done = n;
+  if (rx->stream && m->start + n < m->length) {
+    /* The rest of it goes back where it was, at the front. */
+    m->start += n;
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&lock);
+    m->next = rx->first;
+    rx->first = m;
+    rx->count++;
+    rx->bytes += (int64_t)(m->length - m->start);
+    spinlock_release(&lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  } else {
+    system_heap_free(m);                  /* a datagram's rest is dropped */
+  }
+  /* Room for the writer. */
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&lock);
+  wake_all(rx);
+  spinlock_release(&lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  epoll_changed();
+  return NULL;
+}
+
+/* SocketPair: R1 1 a stream, 2 datagrams, with SOCK_NONBLOCK (&800) and
+ * SOCK_CLOEXEC (&80000) added; R0 and R1 out the two descriptors. */
+static const os_error_t *socket_pair(swi_t *s, process_t *me)
+{
+  unsigned          how = (unsigned)s->r[1], type = how & 0xFu, fd0 = 0, fd1 = 0;
+  bool              stream = type == 1;
+  mqueue_t         *ab, *ba;
+  open_file_t      *a, *b;
+  const os_error_t *e;
+  unsigned          flags = O_RDWR | (how & O_NONBLOCK);
+  bool              cloexec = (how & O_CLOEXEC) != 0;
+
+  if ((type != 1 && type != 2 && type != 5) || (how & ~(0xFu | O_NONBLOCK | O_CLOEXEC)))
+    return kernel_error(0x4F1, "MQBadReason:Bad OS_MessageQueue call");
+  ab = pair_queue(stream);
+  ba = pair_queue(stream);
+  a = descriptor_open_file(NULL, flags, 0);
+  b = descriptor_open_file(NULL, flags, 0);
+  if (ab == NULL || ba == NULL || a == NULL || b == NULL) {
+    system_heap_free(ab);
+    system_heap_free(ba);
+    system_heap_free(a);
+    system_heap_free(b);
+    return kernel_error(0x184, "NoSpace:Not enough memory for a socket pair");
+  }
+  __atomic_add_fetch(&queues, 2, __ATOMIC_RELAXED);
+  /* Each queue is held by both ends: one reads it, the other writes it.
+   * Both are on the list, unnamed, for mqueue_interrupt. */
+  ab->refs = ba->refs = 2;
+  {
+    uint64_t state = spinlock_acquire(&lock);
+    ab->next = all;
+    ba->next = ab;
+    all = ba;
+    spinlock_release(&lock, state);
+  }
+  a->kind = b->kind = DESCRIPTOR_SOCKPAIR;
+  a->mqueue = ba;                         /* a reads what b writes */
+  a->mqueue_peer = ab;
+  b->mqueue = ab;
+  b->mqueue_peer = ba;
+  a->terminal = b->terminal = type;       /* the socket's type, for SO_TYPE */
+  if ((e = descriptor_give(me, a, cloexec, &fd0)) != NULL) {
+    descriptor_drop(b);
+    descriptor_drop(a);
+    return e;
+  }
+  if ((e = descriptor_give(me, b, cloexec, &fd1)) != NULL) {
+    descriptor_drop(b);
+    descriptor_close(me, fd0);
+    return e;
+  }
+  s->r[0] = fd0;
+  s->r[1] = fd1;
+  return NULL;
+}
+
 const os_error_t *swi_message_queue(swi_t *s)
 {
   process_t        *me = process_self();
@@ -611,6 +863,17 @@ const os_error_t *swi_message_queue(swi_t *s)
     return mq_open(s, me);
   case 1:                                  /* Unlink */
     return mq_unlink(s);
+  case 6:                                  /* SocketPair */
+    return socket_pair(s, me);
+  case 7: {                                /* SocketInfo: getsockopt's answers */
+    int type = descriptor_socket_type(me, (unsigned)s->r[1]);
+    if (type < 0)
+      return kernel_error(0x4F7, "MQNotQueue:That descriptor is not a message queue");
+    s->r[0] = (uint64_t)type;             /* 0: open, but not a socket */
+    s->r[1] = PAIR_BUFFER;                /* SO_SNDBUF */
+    s->r[2] = PAIR_BUFFER;                /* SO_RCVBUF */
+    return NULL;
+  }
   case 2:                                  /* Send */
   case 3:                                  /* Receive */
   case 4:                                  /* Notify */

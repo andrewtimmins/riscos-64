@@ -112,6 +112,9 @@ hidden long __riscos_sys_socket(long n, long a, long b, long c, long d, long e, 
 hidden long __riscos_sys_poll(long n, long a, long b, long c, long d, long e, long f);
 hidden long __riscos_sys_system(long n, long a, long b, long c, long d, long e, long f);
 hidden long __riscos_sys_mqueue(long n, long a, long b, long c, long d, long e, long f);
+/* socketpair(AF_UNIX) and the socket calls on its ends (sys_unix.c);
+ * -ENOTSOCK for a kernel descriptor that is not one. */
+hidden long __riscos_unix_pair(long n, long a, long b, long c, long d, long e, long f);
 
 /* What sys_socket gives the file family for a socket's descriptor. */
 hidden long __riscos_socket_read(long fd, void *buffer, size_t length);
