@@ -90,6 +90,8 @@ BOOTCMDS := ../../Sources/Programmer/BootCmds
 SQUASH   := ../../Sources/Programmer/Squash
 TRANSLATOR := ../../Sources/Programmer/Translator
 TERMINAL := ../../Sources/Utilities/Terminal
+# Dash: POSIX's sh, /bin/sh, and *Sh (Sources.Utilities.Dash ReadMe).
+DASH     := ../../Sources/Utilities/Dash
 VDU      := ../../Sources/Video/Render/VDU
 SPREXTEND := ../../Sources/Video/Render/SprExtend
 HOURGLASS := ../../Sources/Video/Render/Hourglass
@@ -185,7 +187,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(FREE)/$(WORK)/Free \
             $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator \
-            $(TERMINAL)/$(WORK)/Terminal $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(BCMVIDEO)/$(WORK)/BCMVideo $(VIDEOCORE)/$(WORK)/VideoCore \
+            $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(BCMVIDEO)/$(WORK)/BCMVideo $(VIDEOCORE)/$(WORK)/VideoCore \
             $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(SOUNDMODS) \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
             $(WIMP)/$(WORK)/Wimp $(DRAGASPR)/$(WORK)/DragASprite \
@@ -220,6 +222,7 @@ components:
 	@$(MAKE) -s -C $(SQUASH)
 	@$(MAKE) -s -C $(TRANSLATOR)
 	@$(MAKE) -s -C $(TERMINAL)
+	@$(MAKE) -s -C $(DASH)
 	@$(MAKE) -s -C $(VDU)
 	@$(MAKE) -s -C $(SPREXTEND)
 	@$(MAKE) -s -C $(HOURGLASS)
