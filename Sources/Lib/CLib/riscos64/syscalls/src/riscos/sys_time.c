@@ -28,17 +28,20 @@ static long clock_call(long reason, long r1, long r2, long r3, long r4, long r5,
 	return 0;
 }
 
-/* Linux's clock ids as OS_Clock's: the same for 0, 1, 2, 3 and 7; the
- * raw and coarse ones are the clocks they are coarse or raw forms of. */
+/* Linux's clock ids as OS_Clock's: the same for 0, 1, 2, 3 and 7, and
+ * for another task's or thread's CPU clock (negative: ~id << 3 | bits,
+ * which -1 never is); the raw and coarse ones are the clocks they are
+ * coarse or raw forms of.  -1 for one OS_Clock does not have. */
 static long clock_of(long id)
 {
+	if (id < 0 && (int)id == id && (id & 3) != 3) return id;
 	switch (id) {
 	case CLOCK_REALTIME: case CLOCK_MONOTONIC: case CLOCK_PROCESS_CPUTIME_ID:
 	case CLOCK_THREAD_CPUTIME_ID: case CLOCK_BOOTTIME:
 		return id;
 	case CLOCK_MONOTONIC_RAW: case CLOCK_MONOTONIC_COARSE: return CLOCK_MONOTONIC;
 	case CLOCK_REALTIME_COARSE: return CLOCK_REALTIME;
-	default: return -1;                   /* another thread's or task's CPU clock, ALARM, TAI */
+	default: return -1;                   /* ALARM, TAI */
 	}
 }
 
@@ -149,12 +152,12 @@ hidden long __riscos_sys_time(long n, long a, long b, long c, long d, long e, lo
 	(void)e; (void)f;
 	switch (n) {
 	case SYS_clock_gettime:
-		if ((clock = clock_of(a)) < 0) return -EINVAL;
+		if ((clock = clock_of(a)) == -1) return -EINVAL;
 		if ((err = clock_call(C_READ, clock, 0, 0, 0, 0, out)) < 0) return err;
 		timespec_of(out[0], (struct timespec *)b);
 		return 0;
 	case SYS_clock_getres:
-		if ((clock = clock_of(a)) < 0) return -EINVAL;
+		if ((clock = clock_of(a)) == -1) return -EINVAL;
 		if ((err = clock_call(C_RESOLUTION, clock, 0, 0, 0, 0, out)) < 0) return err;
 		if (b) timespec_of(out[0], (struct timespec *)b);
 		return 0;
