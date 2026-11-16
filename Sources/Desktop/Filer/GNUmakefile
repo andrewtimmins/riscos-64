@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# The Filer: a program (Tools.mk.program/ld), carried as a file by a
-# module of its own (Tools.mk.resources/mk), which is how a program
+# The Filer: a program built on CLib (Tools.mk.sdk/mk; Doc.Plans.SDK, 6),
+# carried as a file by a module of its own, on KernelLib
+# (Tools.mk.resources/mk), which is how a program
 # reaches a machine with no disc.
 #
 #   gmake          build work/Filer (the module) and work/FilerTask
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -60,15 +62,19 @@ $(OBJ)/%.o: c/% $(OBJ)/FilerHdr.h | libraries headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# The programs, on CLib (Tools.mk.sdk/mk).
+$(OBJ)/sdk/%.o: c/% $(OBJ)/FilerHdr.h $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
+
 # The Filer itself: an ELF program at &8000, entered at the C library's
 # _start.
-TASK_OBJS := $(OBJ)/filer.o $(OBJ)/dir.o $(OBJ)/clicks.o $(OBJ)/menu.o $(OBJ)/action.o \
-             $(OBJ)/recache.o \
-             $(OBJ)/keys.o $(OBJ)/rename.o $(OBJ)/close.o $(OBJ)/cpm.o $(OBJ)/discmenu.o
+TASK_OBJS := $(OBJ)/sdk/filer.o $(OBJ)/sdk/dir.o $(OBJ)/sdk/clicks.o $(OBJ)/sdk/menu.o $(OBJ)/sdk/action.o \
+             $(OBJ)/sdk/recache.o \
+             $(OBJ)/sdk/keys.o $(OBJ)/sdk/rename.o $(OBJ)/sdk/close.o $(OBJ)/sdk/cpm.o $(OBJ)/sdk/discmenu.o
 
-$(WORK)/FilerTask: $(TASK_OBJS) $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(TASK_OBJS) \
-	      $(LIBRARIES) $(LIBGCC)
+$(WORK)/FilerTask: $(TASK_OBJS) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # Without its debugging information, and typed &E1F by its name, which is
 # what makes *Run run it (Tools.resgen).
@@ -94,7 +100,7 @@ $(WORK)/Filer.elf: $(OBJ)/FilerHdr.o $(OBJ)/module.o $(OBJ)/command.o $(OBJ)/upc
 $(WORK)/Filer: $(WORK)/Filer.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)

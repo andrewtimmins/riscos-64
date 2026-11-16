@@ -71,7 +71,7 @@ UPSTREAM := $(shell find upstream -type f)
 # The RISC OS layer.  KernelLib's RISC OS interface files are used where
 # they are, not copied: they call nothing but each other, so they build
 # on musl's headers unchanged, and there is one kernel.h in the tree.
-KERNELLIB_HEADERS := kernel swis riscos swinums messages
+KERNELLIB_HEADERS := kernel swis riscos swinums messages services vfs
 KERNELLIB_SOURCES := swi kernel swix messages
 OWN_HEADERS  := appspace filenames filetypes oserror
 OWN_SOURCES  := appspace filenames filetypes oserror

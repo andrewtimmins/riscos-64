@@ -24,11 +24,16 @@
 SDK_ROOT    := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))../../Sources/Lib/CLib)
 SDK_DIR     := $(SDK_ROOT)/work/sdk
 SDK_FLAGS   := -B$(SDK_DIR)/ -specs=riscos64.specs
-# -Wno-format-truncation: a program's snprintf into a Wimp block's fixed
-# field (a 12-byte menu title, an error's text) is meant to truncate;
-# KernelLib's -fno-builtin kept GCC from looking, and here it does.
+# -D_GNU_SOURCE: musl's headers declare only ISO C under -std=c11 unless
+# asked, and a program here uses POSIX's names (strnlen, unistd.h) as it
+# did on KernelLib, whose headers declared everything; the specs file
+# defines it for C++ already.  -fno-builtin, as KernelLib's programs
+# were compiled: GCC neither inlines the library's string functions nor
+# second-guesses a snprintf or strncpy into a Wimp block's fixed field
+# (a 12-byte menu title, an icon's validation string), which is meant to
+# truncate and would otherwise fail -Werror.
 SDK_CFLAGS  := $(SDK_FLAGS) -MMD -MP -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow \
-               -Wstrict-prototypes -Wno-format-truncation
+               -Wstrict-prototypes -D_GNU_SOURCE -fno-builtin
 SDK_LDFLAGS := $(SDK_FLAGS)
 SDK_LIBC    := $(SDK_DIR)/riscos64/lib/libc.a
 
