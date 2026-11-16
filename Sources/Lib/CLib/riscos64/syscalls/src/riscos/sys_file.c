@@ -65,8 +65,8 @@ static long dirfd_of(long fd)
 }
 
 /* OS_Path's 128-byte description (Kernel c.ospath path_stat_block) as
- * Linux's struct stat.  There is no device or inode number to give, so
- * both are 0 (ReadMe). */
+ * Linux's struct stat.  The object's number on its disc and its disc are
+ * at +88 and +96 (path_stat_identity), 0 for what is on no disc. */
 static void kstat_of(const unsigned char *b, struct kstat *st)
 {
 	uint32_t mode, links, uid, gid;
@@ -78,8 +78,13 @@ static void kstat_of(const unsigned char *b, struct kstat *st)
 	memcpy(&size, b + 8, 8);
 	memcpy(&uid, b + 32, 4);
 	memcpy(&gid, b + 36, 4);
+	uint64_t ino, dev;
 	memcpy(t, b + 40, sizeof t);
+	memcpy(&ino, b + 88, 8);
+	memcpy(&dev, b + 96, 8);
 	memset(st, 0, sizeof *st);
+	st->st_ino = ino;
+	st->st_dev = dev;
 	st->st_mode = mode;
 	st->st_nlink = links;
 	st->st_uid = uid;
