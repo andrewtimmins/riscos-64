@@ -27,6 +27,13 @@ static long process(long reason, long r1, long r2, long r3, long r4, long out[10
 	return 0;
 }
 
+hidden long __riscos_children_cpu_ns(void)
+{
+	long out[10];
+	if (process(PR_IDENTIFY, 0, 0, 0, 0, out) < 0) return 0;
+	return out[5];
+}
+
 static long wait_(long pid, int *status, long options, struct rusage *usage)
 {
 	long out[10], e, task, how = 1 << 4;   /* bit 4: the status, not the error */
@@ -45,7 +52,11 @@ static long wait_(long pid, int *status, long options, struct rusage *usage)
 	if (options & WNOWAIT) how |= 8;
 	if ((e = process(PR_WAIT, task, how, 0, 0, out)) < 0) return e;
 	if (status && out[0] != 0) *status = (int)out[2];
-	if (usage) memset(usage, 0, sizeof *usage);
+	if (usage) {
+		memset(usage, 0, sizeof *usage);
+		usage->ru_utime.tv_sec = out[3] / 1000000000;
+		usage->ru_utime.tv_usec = out[3] % 1000000000 / 1000;
+	}
 	return out[0];
 }
 

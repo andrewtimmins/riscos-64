@@ -101,6 +101,10 @@ hidden volatile int **__riscos_cleartid(void);
 hidden long __riscos_tid(void);
 
 /* The families. */
+/* The CPU time, in nanoseconds, of the caller's children it has waited
+ * for and of theirs (OS_Process 5's R5): times, getrusage. */
+hidden long __riscos_children_cpu_ns(void);
+
 hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, long f);
 hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, long f);
 hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, long f);
