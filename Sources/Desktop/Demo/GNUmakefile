@@ -12,13 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# WimpDemo: a program (Tools.mk.program/ld), carried as a file by a
-# module of its own (Tools.mk.resources/mk), as the Filer is.
+# WimpDemo: its programs, built on CLib (Tools.mk.sdk/mk; Doc.Plans.SDK,
+# 6), carried as files by a module of its own, on KernelLib
+# (Tools.mk.resources/mk), as the Filer is.
 #
 #   gmake          build work/WimpDemo (the module) and work/DemoTask
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -56,11 +58,15 @@ $(OBJ)/%.o: c/% $(OBJ)/DemoHdr.h | libraries
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# The programs, on CLib (Tools.mk.sdk/mk).
+$(OBJ)/sdk/%.o: c/% $(OBJ)/DemoHdr.h $(SDK_LIBC)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(OBJ) -x c -c -o $@ $<
+
 # The Filer itself: an ELF program at &8000, entered at the C library's
 # _start.
-$(WORK)/DemoTask: $(OBJ)/wimpdemo.o $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/wimpdemo.o \
-	      $(LIBRARIES) $(LIBGCC)
+$(WORK)/DemoTask: $(OBJ)/sdk/wimpdemo.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/wimpdemo.o
 
 # Without its debugging information, and typed &E1F by its name, which is
 # what makes *Run run it (Tools.resgen).
@@ -73,9 +79,8 @@ $(WORK)/Templates: mktemplates
 	@mkdir -p $(WORK)
 	@python3 mktemplates $@ > /dev/null
 
-$(WORK)/TmplTask: $(OBJ)/tmpldemo.o $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/tmpldemo.o \
-	      $(LIBRARIES) $(LIBGCC)
+$(WORK)/TmplTask: $(OBJ)/sdk/tmpldemo.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/tmpldemo.o
 
 $(WORK)/TmplDemo,e1f: $(WORK)/TmplTask
 	$(CROSS)strip -o $@ $<
@@ -84,9 +89,8 @@ $(WORK)/TmplDemo,e1f: $(WORK)/TmplTask
 # a window from its Templates, a menu with a Program info window on it,
 # and Quit.  Its window templates and its icon sprite are made by
 # mkexample so that both are written down and not binaries.
-$(WORK)/ExampleTask: $(OBJ)/example.o $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/example.o \
-	      $(LIBRARIES) $(LIBGCC)
+$(WORK)/ExampleTask: $(OBJ)/sdk/example.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/example.o
 
 $(WORK)/Example,e1f: $(WORK)/ExampleTask
 	$(CROSS)strip -o $@ $<
@@ -115,7 +119,7 @@ $(WORK)/WimpDemo.elf: $(OBJ)/DemoHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o \
 $(WORK)/WimpDemo: $(WORK)/WimpDemo.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)
