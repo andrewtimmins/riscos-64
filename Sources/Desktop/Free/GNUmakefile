@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Free: the free space display, a program (Tools.mk.program/ld) carried
-# as a file by a module of its own (Tools.mk.resources/mk), which also
-# gives the Free SWIs, *ShowFree and the filing systems' entries.
+# Free: the free space display, a program built on CLib (Tools.mk.sdk/mk;
+# Doc.Plans.SDK, 6) carried as a file by a module of its own, on KernelLib
+# (Tools.mk.resources/mk), which also gives the Free SWIs, *ShowFree and
+# the filing systems' entries.
 #
 #   gmake          build work/Free (the module) and work/FreeTask
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -64,13 +66,17 @@ $(OBJ)/%.o: c/% $(OBJ)/FreeHdr.h | libraries headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
-# The task: an ELF program at &8000, entered at the C library's _start.
-# s.StartLoop and s.Messages, with c.tail, which the module uses too.
-TASK_OBJS := $(OBJ)/startloop.o $(OBJ)/messages.o $(OBJ)/tail.o
+# The task: an ELF program at &8000, on CLib.  c.startloop and
+# c.messages, with c.tail, which the module uses too and so is built
+# twice, once for each library.
+TASK_OBJS := $(OBJ)/sdk/startloop.o $(OBJ)/sdk/messages.o $(OBJ)/sdk/tail.o
 
-$(WORK)/FreeTask: $(TASK_OBJS) $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(TASK_OBJS) \
-	      $(LIBRARIES) $(LIBGCC)
+$(OBJ)/sdk/%.o: c/% $(OBJ)/FreeHdr.h $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
+
+$(WORK)/FreeTask: $(TASK_OBJS) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # Without its debugging information, and typed &E1F by its name, which is
 # what makes *Run run it (Tools.resgen).
@@ -101,7 +107,7 @@ $(WORK)/Free.elf: $(MODULE_OBJS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 $(WORK)/Free: $(WORK)/Free.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)
