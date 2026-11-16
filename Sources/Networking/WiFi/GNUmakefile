@@ -21,6 +21,7 @@
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -63,17 +64,20 @@ $(OBJ)/WiFiHdr.o: $(OBJ)/WiFiHdr.s
 $(OBJ)/%.o: c/% h/wifi h/choices $(OBJ)/WiFiHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# The programs, on CLib (Tools.mk.sdk/mk).
+$(OBJ)/sdk/%.o: c/% h/wifi h/choices $(OBJ)/WiFiHdr.h $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
+
 # !WiFi, the desktop front end (c.app), in Apps as Desktop.Demo puts
-# !Example there: a program at &8000, its Templates and !Sprites made by
+# !Example there: a program at &8000 on CLib, its Templates and !Sprites made by
 # mkapp, its Messages, !Boot and !Run.
-$(WORK)/WiFiTask: $(OBJ)/app.o $(OBJ)/choices.o $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/app.o $(OBJ)/choices.o \
-	      $(LIBRARIES) $(LIBGCC)
+$(WORK)/WiFiTask: $(OBJ)/sdk/app.o $(OBJ)/sdk/choices.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/app.o $(OBJ)/sdk/choices.o
 
 # WiFiSetup, its Configure plug-in (c.setup), in !WiFi's directory.
-$(WORK)/SetupTask: $(OBJ)/setup.o $(OBJ)/choices.o $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/setup.o $(OBJ)/choices.o \
-	      $(LIBRARIES) $(LIBGCC)
+$(WORK)/SetupTask: $(OBJ)/sdk/setup.o $(OBJ)/sdk/choices.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/setup.o $(OBJ)/sdk/choices.o
 
 $(WORK)/WiFiSetup,e1f: $(WORK)/SetupTask
 	$(CROSS)strip -o $@ $<
@@ -112,7 +116,7 @@ $(WORK)/WiFi.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 $(WORK)/WiFi: $(WORK)/WiFi.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)
