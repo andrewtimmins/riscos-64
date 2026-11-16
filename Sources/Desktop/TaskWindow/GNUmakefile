@@ -13,14 +13,16 @@
 # limitations under the License.
 #
 # TaskWindow: a command-line program running in a window on the desktop.
-# A program (Tools.mk.program/ld) carried as a file by a module of its
-# own (Tools.mk.resources/mk), which also gives the *TaskWindow command
-# and the TaskWindow_TaskInfo SWI.
+# A program built on CLib (Tools.mk.sdk/mk; Doc.Plans.SDK, 6) carried as
+# a file by a module of its own, on KernelLib (Tools.mk.resources/mk),
+# which also gives the *TaskWindow command and the TaskWindow_TaskInfo
+# SWI.
 #
 #   gmake          build work/TaskWindow (the module) and work/TaskWindowTask
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -61,14 +63,18 @@ $(OBJ)/%.o: c/% $(OBJ)/TaskWindowHdr.h | libraries headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
-# The task itself: an ELF program at &8000, entered at the C library's
-# _start.  c.taskwin is the task and the command it runs; c.window is the
-# window it opens when no editor gives it one.
-TASK_OBJS := $(OBJ)/taskwin.o $(OBJ)/window.o
+# The programs, on CLib.
+$(OBJ)/sdk/%.o: c/% $(OBJ)/TaskWindowHdr.h $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
 
-$(WORK)/TaskWindowTask: $(TASK_OBJS) $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(TASK_OBJS) \
-	      $(LIBRARIES) $(LIBGCC)
+# The task itself: an ELF program at &8000, on CLib.  c.taskwin is the
+# task and the command it runs; c.window is the window it opens when no
+# editor gives it one.
+TASK_OBJS := $(OBJ)/sdk/taskwin.o $(OBJ)/sdk/window.o
+
+$(WORK)/TaskWindowTask: $(TASK_OBJS) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # Without its debugging information, and typed &E1F by its name, which is
 # what makes *Run run it (Tools.resgen).
@@ -80,11 +86,10 @@ $(WORK)/TaskWindow,e1f: $(WORK)/TaskWindowTask
 # windows of its own at all (its window is !Edit's).
 # The command line a window with no command of its own runs (c.cli): a
 # program like the window's own, carried in the same place.
-CLI_OBJS := $(OBJ)/cli.o
+CLI_OBJS := $(OBJ)/sdk/cli.o
 
-$(WORK)/CLITask: $(CLI_OBJS) $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(CLI_OBJS) \
-	      $(LIBRARIES) $(LIBGCC)
+$(WORK)/CLITask: $(CLI_OBJS) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(CLI_OBJS)
 
 $(WORK)/CLI,e1f: $(WORK)/CLITask
 	$(CROSS)strip -o $@ $<
@@ -106,7 +111,7 @@ $(WORK)/TaskWindow.elf: $(OBJ)/TaskWindowHdr.o $(OBJ)/module.o $(OBJ)/resources.
 $(WORK)/TaskWindow: $(WORK)/TaskWindow.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)
