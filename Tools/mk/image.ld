@@ -31,7 +31,7 @@
  * __image_relocs to __image_relocs_end is the relocation table, which
  * romlink rewrites as a count and then that many 32-bit offsets of 64-bit
  * words in the writable data, so the component can relocate itself again
- * when it moves (Sources.Lib.AArch64 h.relocate).
+ * when it moves (Sources.Arch.AArch64 h.relocate).
  */
 
 OUTPUT_FORMAT("elf64-littleaarch64")

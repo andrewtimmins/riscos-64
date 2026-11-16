@@ -25,7 +25,7 @@
 
 include ../../Tools/mk/aarch64.mk
 
-AARCH64  := ../Lib/AArch64
+AARCH64  := ../Arch/AArch64
 CLIB     := ../Lib/CLib
 WORK     := work
 INC      := $(WORK)/inc
