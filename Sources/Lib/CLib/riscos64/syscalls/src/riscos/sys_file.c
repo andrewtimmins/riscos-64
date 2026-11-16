@@ -22,7 +22,7 @@
 
 /* OS_Descriptor's reasons. */
 enum {
-	D_READ = 0, D_WRITE = 1, D_SEEK = 2, D_CLOSE = 3, D_DUPLICATE = 4, D_CONTROL = 5,
+	D_READ = 0, D_WRITE = 1, D_SEEK = 2, D_CLOSE = 3, D_DUPLICATE = 4, D_CONTROL = 5, D_SYNC = 24,
 	D_STAT = 6, D_TRUNCATE = 7, D_ISTERMINAL = 8, D_PIPE = 9, D_TIMERCREATE = 13,
 	D_TIMERSET = 14, D_SIGNALCREATE = 15, D_TERMINAL = 16, D_EVENTCREATE = 17,
 };
@@ -451,11 +451,16 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 	case SYS_fsync:
 	case SYS_fdatasync:
 	case SYS_syncfs:
-		/* A descriptor's writes go to the VFS as they are made; the
-		 * kernel has nothing of them held back to push. */
+		/* OS_Descriptor 24, Sync: a mapping's pages and the disc's
+		 * write-back cache (tapps4's block cache holds writes back for
+		 * up to a second).  Until 16/11/2026 this only checked the
+		 * descriptor, and fsync synced nothing. */
 		if (RISCOS_IS_SOCKET(a)) return -EINVAL;
-		return descriptor(D_CONTROL, a, 0, 0, NULL);
+		return descriptor(D_SYNC, a, 0, 0, NULL);
 	case SYS_sync:
+		/* Every disc's write-back cache (OS_Descriptor 24, R1 -1);
+		 * sync() itself has no way to say it failed. */
+		(void)descriptor(D_SYNC, -1, 0, 0, NULL);
 		return 0;
 	case SYS_ioctl:
 		return io_control(a, (unsigned long)b, (void *)c);
