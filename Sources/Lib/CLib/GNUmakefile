@@ -66,6 +66,16 @@ SPECS    := $(SDK)/riscos64.specs
 MUSL_CFLAGS := -O2 -ffixed-x18 -mno-outline-atomics
 
 SYSCALLS := $(shell find riscos64/syscalls -type f)
+
+# Before anything is built: our files that replace musl's (riscos64/OVERLAYS)
+# must each still be over the musl file they were taken from, and every
+# replacement must be listed (ReadMe, "Updating musl").  The messages come
+# from the script, to stderr.
+ifneq ($(MAKECMDGOALS),clean)
+ifneq ($(shell python3 -I riscos64/checkoverlays >&2 || echo failed),)
+$(error CLib: riscos64/OVERLAYS does not match upstream: see above)
+endif
+endif
 UPSTREAM := $(shell find upstream -type f)
 
 # The RISC OS layer.  KernelLib's RISC OS interface files are used where
