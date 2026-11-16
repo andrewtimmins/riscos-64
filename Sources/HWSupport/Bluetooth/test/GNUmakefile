@@ -6,7 +6,7 @@
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Iwork/inc -D_DEFAULT_SOURCE
-SRC     := h4 l2cap sdp inquiry hid crypto le smp gatt hog sbc avdtp avrcp
+SRC     := h4 l2cap sdp inquiry hid hidparse crypto le smp gatt hog sbc avdtp avrcp
 all: work/bttest
 	./work/bttest
 work/inc:
