@@ -92,11 +92,13 @@ $(WORK)/Switcher,e1f: $(WORK)/SwitcherTask
 #
 # RiscOS-64's own Usage window is added to them (c.usage): its window
 # goes into the Templates file here (mkusage), every one of the
-# original's entries kept byte for byte, and its menu item and help
-# lines are at the ends of their sections in Messages.
-$(WORK)/Templates,fec: mkusage Resources/UK/Templates,fec
+# original's entries kept byte for byte but one digit: the "RISC OS 5"
+# title of About the Operating System takes its major version from the
+# kernel's OS_VERSION (Kernel h.version), so it reads "RISC OS 8".  Its
+# menu item and help lines are at the ends of their sections in Messages.
+$(WORK)/Templates,fec: mkusage Resources/UK/Templates,fec ../../Kernel/h/version
 	@mkdir -p $(WORK)
-	@python3 mkusage Resources/UK/Templates,fec $@ > /dev/null
+	@python3 mkusage Resources/UK/Templates,fec $@ ../../Kernel/h/version > /dev/null
 
 RES_NAME  := Switcher
 RES_FILES :=
