@@ -27,7 +27,7 @@ WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module commands vfscall fserror memory fsdirs fspath filetype fsobject fsutils \
             openfile fscat convert osfile osfind osargs osbytes osgbpb fscontrol variables run \
-            bootopt upcall fsmodule
+            bootopt upcall fsmodule natives
 OBJECTS  := $(OBJ)/FileSwitchHdr.o $(OBJ)/resources.s.o $(OBJ)/vectors.s.o $(OBJ)/fsentry.s.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
