@@ -455,6 +455,9 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		 * write-back cache (tapps4's block cache holds writes back for
 		 * up to a second).  Until 16/11/2026 this only checked the
 		 * descriptor, and fsync synced nothing. */
+		/* R1 -1 is sync()'s every disc (OS_Descriptor 24): a
+		 * descriptor below 0 is none, EBADF (fsync 5-1 got success). */
+		if ((int)a < 0) return -EBADF;
 		if (RISCOS_IS_SOCKET(a)) return -EINVAL;
 		return descriptor(D_SYNC, a, 0, 0, NULL);
 	case SYS_sync:
