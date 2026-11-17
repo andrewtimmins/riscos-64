@@ -28,7 +28,8 @@ TRYBOOT  := ../../../Programmer/TryBoot
 .PHONY: all clean
 .SECONDARY:
 
-all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f $(WORK)/stubs
+all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
+     $(OUT)/!InetSetup/!RunImage,e1f $(WORK)/stubs
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -38,7 +39,8 @@ $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates &: mkres
+$(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
+$(WORK)/res/InetSetup/Templates &: mkres
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 define page
@@ -55,6 +57,7 @@ $(OUT)/!$(1)/!RunImage,e1f: $(WORK)/$(1).elf $(WORK)/res/$(1)/Templates $(1)/!Ru
 endef
 $(eval $(call page,BootLoader,bootloader))
 $(eval $(call page,UnixSetup,unixsetup))
+$(eval $(call page,InetSetup,network))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
 # The Wi-Fi and Bluetooth entries: the ROM programs' Messages and sprites,
