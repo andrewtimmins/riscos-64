@@ -481,7 +481,14 @@ class Writer(Disc):
                     self.take(z, frag, bits, fid)
                     self.cursor = z
                     return fid << 8
-        # Through several zones, starting where there is free space.
+        # Through several zones, starting where there is free space and
+        # going round past the last zone to the first: the driver joins an
+        # object's fragments from its home zone on, round to the zone before
+        # it (ADFS c.newmap, last_fragment and the object walk), so an
+        # object may take the zones before its home too.
+        def usable(frag, want):
+            return frag[1] if frag[1] <= want or frag[1] - want < least else want
+
         for start in range(self.nzones):
             z = (self.cursor + start) % self.nzones
             if not any(f[2] is None for f in self.zones[z]):
@@ -489,20 +496,27 @@ class Writer(Disc):
             fid = self.spare_id(z)
             if fid is None:
                 continue
+            free = sum(f[1] for zz in range(self.nzones) for f in self.zones[zz]
+                       if f[2] is None and f[1] >= least)
+            if free < bits:
+                raise Fail("the disc is full: %d bytes wanted, %d free"
+                           % (bits * self.bpmb, free * self.bpmb))
             want = bits
             zz = z
-            while want > 0:
-                for frag in self.zones[zz]:
+            for _ in range(self.nzones):
+                for frag in list(self.zones[zz]):
                     if frag[2] is None and want > 0:
-                        piece = frag[1] if frag[1] <= want or frag[1] - want < least else want
+                        piece = usable(frag, want)
                         if piece < least:
                             continue
                         self.take(zz, frag, piece, fid)
                         want -= piece
-                zz += 1
-                if zz >= self.nzones and want > 0:
-                    raise Fail("the disc is full")
-            self.cursor = zz - 1
+                if want <= 0:
+                    break
+                zz = (zz + 1) % self.nzones
+            if want > 0:
+                raise Fail("the disc is full")
+            self.cursor = zz
             return fid << 8
         raise Fail("the disc is full")
 
@@ -531,6 +545,7 @@ class Writer(Disc):
         sector = address & 0xFF
         skip = 0 if sector == 0 else (sector - 1) * SECTOR
         pos = offset + skip
+        data = memoryview(data)      # pieces without copies (a file may be 4 GB)
         for where, n in self.object_runs(address):
             if pos >= n:
                 pos -= n
@@ -552,6 +567,22 @@ class Writer(Disc):
             self.object_write(address, data)
         parent.add(name, GEntry(len(data), address, ftype, kind, mode, attributes,
                                 mtime_ns))
+        return address
+
+    def add_file_chunks(self, parent, name, size, chunks, ftype, mtime_ns,
+                        attributes=ATTR_R | ATTR_W | ATTR_PR, mode=0o100644, kind=KIND_FILE):
+        """add_file for a file given as pieces (an iterable of bytes, size
+        in all), so that a big one is never whole in memory."""
+        address = self.alloc(size)
+        done = 0
+        for piece in chunks:
+            if done + len(piece) > size:
+                raise Fail("%s: more than its %d bytes" % (name, size))
+            self.object_write(address, piece, done)
+            done += len(piece)
+        if done != size:
+            raise Fail("%s: %d bytes of %d" % (name, done, size))
+        parent.add(name, GEntry(size, address, ftype, kind, mode, attributes, mtime_ns))
         return address
 
     def add_dir(self, parent, name, mtime_ns, size=DIR_SIZE,
