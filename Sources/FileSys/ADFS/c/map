@@ -87,18 +87,21 @@ static _kernel_oserror *zone_read(const adfs_disc_t *d, uint32_t zone, uint8_t *
 }
 
 /* Bits out of a zone, counting the lowest bit of a byte first, which is
- * the order the map is written in. */
+ * the order the map is written in.  A byte at a time, not a bit: count is
+ * at most 21 (h.adfs, ADFS_ADDR_ID), so with the bits before it in the
+ * first byte that is at most four bytes, exactly the ones the bits are
+ * in. */
 static uint32_t bits_at(const uint8_t *zone, uint64_t at, unsigned count)
 {
-  uint32_t value = 0;
+  uint64_t value = 0;
+  uint64_t byte = at >> 3;
+  unsigned shift = (unsigned)(at & 7u);
 
-  for (unsigned i = 0; i < count; i++) {
-    uint64_t bit = at + i;
-
-    if ((zone[bit >> 3] >> (bit & 7u)) & 1u)
-      value |= 1u << i;
-  }
-  return value;
+  if (count == 0)
+    return 0;
+  for (unsigned have = 0; have < shift + count; have += 8)
+    value |= (uint64_t)zone[byte++] << have;
+  return (uint32_t)((value >> shift) & ((1ull << count) - 1u));
 }
 
 static bool bit_set(const uint8_t *zone, uint64_t at)
@@ -219,8 +222,9 @@ static bool looking(void *context, uint32_t id, uint64_t disc_offset, uint64_t b
   return false;
 }
 
-_kernel_oserror *adfs_object_at(const adfs_disc_t *d, uint32_t address, uint64_t offset,
-                                uint64_t *disc_offset, uint64_t *run, bool *past)
+static _kernel_oserror *object_at_walk(const adfs_disc_t *d, uint32_t address,
+                                       uint64_t offset, uint64_t *disc_offset,
+                                       uint64_t *run, bool *past)
 {
   *past = false;
   if (d->map == ADFS_OLD_MAP) {
@@ -276,6 +280,179 @@ _kernel_oserror *adfs_object_at(const adfs_disc_t *d, uint32_t address, uint64_t
     *run = look.run;
   }
   return NULL;
+}
+
+/* --- where objects are, kept ---------------------------------------------- */
+
+static void runs_lock(adfs_disc_t *d)
+{
+  while (__atomic_exchange_n(&d->runs_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void runs_unlock(adfs_disc_t *d)
+{
+  __atomic_store_n(&d->runs_held, 0, __ATOMIC_RELEASE);
+}
+
+/* The fragments of one id in a zone, added in order to what is known. */
+typedef struct {
+  adfs_runs_t *r;
+  bool         full;                      /* more than r can hold */
+} collect_t;
+
+static bool collecting(void *context, uint32_t id, uint64_t disc_offset, uint64_t bytes)
+{
+  collect_t *c = context;
+
+  if (id != c->r->id)
+    return false;
+  if (c->r->count == ADFS_RUN_FRAGS) {
+    c->full = true;
+    return true;
+  }
+  c->r->disc[c->r->count] = disc_offset;
+  c->r->bytes[c->r->count] = bytes;
+  c->r->count++;
+  return false;
+}
+
+/* Where the byte offset bytes into an object is, on a new map.  The same
+ * walk as object_at_walk, zone by zone from the object's home zone, but
+ * what each zone said of the object is kept (h.adfs, adfs_runs_t), and
+ * kept between calls for as long as the map is unchanged (map_gen), so
+ * that the next read of the object, or of the next piece of it, walks
+ * nothing.  FileCore walks its map in memory for every transfer too, but
+ * a word at a time in assembler; this walk is a bit at a time in C, and
+ * on the board it was a third of every open, read and close (17/11/2026).
+ * Of an object in more fragments than are kept, the first ones are kept
+ * and anything past them is walked for as before, from asked, the offset
+ * as the caller gave it; offset is it counted from the start of the
+ * object, past a shared object's earlier sectors. */
+static _kernel_oserror *object_at_kept(const adfs_disc_t *dc, uint32_t address,
+                                       uint64_t asked, uint64_t offset, uint32_t start_zone,
+                                       uint64_t *disc_offset, uint64_t *run, bool *past)
+{
+  adfs_disc_t *d = (adfs_disc_t *)dc;
+  uint32_t     id = ADFS_ADDR_ID(address);
+  uint64_t     gen = __atomic_load_n(&d->map_gen, __ATOMIC_ACQUIRE);
+  adfs_runs_t  r;
+  bool         known = false, walked = false;
+
+  __atomic_add_fetch(&adfs_cache_stats.run_finds, 1, __ATOMIC_RELAXED);
+  runs_lock(d);
+  for (unsigned i = 0; i < ADFS_RUNS; i++)
+    if (d->runs[i].id == id && d->runs[i].gen == gen) {
+      d->runs[i].used = ++d->runs_clock;
+      r = d->runs[i];
+      known = true;
+      break;
+    }
+  runs_unlock(d);
+  if (known)
+    __atomic_add_fetch(&adfs_cache_stats.run_hits, 1, __ATOMIC_RELAXED);
+  else {
+    memset(&r, 0, sizeof r);
+    r.id = id;
+    r.gen = gen;
+  }
+
+  for (;;) {
+    uint64_t seen = 0;
+    bool     found = false;
+
+    for (uint32_t i = 0; i < r.count && !found; i++) {
+      if (offset < seen + r.bytes[i]) {
+        *disc_offset = r.disc[i] + (offset - seen);
+        *run = r.bytes[i] - (offset - seen);
+        found = true;
+      }
+      seen += r.bytes[i];
+    }
+    if (found)
+      break;
+    if (r.capped) {
+      /* Past the fragments kept: walked for, as before. */
+      _kernel_oserror *e = object_at_walk(d, address, asked, disc_offset, run, past);
+
+      if (e != NULL || !walked)
+        return e;
+      break;
+    }
+    if (r.whole) {
+      *past = true;
+      *disc_offset = 0;
+      *run = 0;
+      break;
+    }
+    {
+      uint32_t         zone = (start_zone + r.zones) % d->zones;
+      uint8_t          map[SECTOR_MAX];
+      bool             stop = false;
+      collect_t        c = { &r, false };
+      _kernel_oserror *e = zone_read(d, zone, map);
+
+      if (e != NULL)
+        return e;
+      __atomic_add_fetch(&adfs_cache_stats.zone_walks, 1, __ATOMIC_RELAXED);
+      if ((e = zone_walk(d, zone, map, collecting, &c, &stop)) != NULL)
+        return e;
+      walked = true;
+      if (c.full) {
+        r.capped = true;                  /* the ones kept are still the first */
+        continue;
+      }
+      r.zones++;
+      if (r.zones >= d->zones)
+        r.whole = true;
+    }
+  }
+
+  if (walked) {
+    adfs_runs_t *slot = NULL;
+
+    runs_lock(d);
+    if (__atomic_load_n(&d->map_gen, __ATOMIC_ACQUIRE) == r.gen) {
+      for (unsigned i = 0; i < ADFS_RUNS && slot == NULL; i++)
+        if (d->runs[i].id == id)
+          slot = &d->runs[i];
+      for (unsigned i = 0; i < ADFS_RUNS && slot == NULL; i++)
+        if (d->runs[i].id == 0 || d->runs[i].gen != r.gen)
+          slot = &d->runs[i];
+      if (slot == NULL) {
+        slot = &d->runs[0];
+        for (unsigned i = 1; i < ADFS_RUNS; i++)
+          if (d->runs[i].used < slot->used)
+            slot = &d->runs[i];
+      }
+      r.used = ++d->runs_clock;
+      *slot = r;
+    }
+    runs_unlock(d);
+  }
+  return NULL;
+}
+
+_kernel_oserror *adfs_object_at(const adfs_disc_t *d, uint32_t address, uint64_t offset,
+                                uint64_t *disc_offset, uint64_t *run, bool *past)
+{
+  uint32_t id, sector, start_zone;
+
+  if (d->map == ADFS_OLD_MAP || d->zones == 0)
+    return object_at_walk(d, address, offset, disc_offset, run, past);
+  *past = false;
+  id = ADFS_ADDR_ID(address);
+  sector = ADFS_ADDR_SECTOR(address);
+  start_zone = d->ids_per_zone != 0 ? id / d->ids_per_zone : 0;
+  /* As object_at_walk: object 2 from the map zone, and a shared object's
+   * file from its sector within the object, counted from one. */
+  if (id == ADFS_ID_MAP)
+    start_zone = d->zones / 2u;
+  if (start_zone >= d->zones)
+    start_zone = 0;
+  return object_at_kept(d, address, offset,
+                        offset + (sector == 0 ? 0 : (uint64_t)(sector - 1u) * d->sector_size),
+                        start_zone, disc_offset, run, past);
 }
 
 _kernel_oserror *adfs_object_read(const adfs_disc_t *d, uint32_t address, uint64_t offset,
@@ -379,6 +556,10 @@ _kernel_oserror *adfs_object_write(const adfs_disc_t *d, uint32_t address,
                                    uint64_t length)
 {
   const uint8_t *at = buffer;
+
+  /* Whatever is kept of a directory in this object is older than the
+   * disc from here on (c.dircache). */
+  adfs_dircache_forget((adfs_disc_t *)d, address);
 
   while (length != 0) {
     uint64_t         where = 0, run = 0;
