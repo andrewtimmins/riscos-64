@@ -27,8 +27,8 @@ WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module commands vfscall fserror memory fsdirs fspath filetype fsobject fsutils \
             openfile fscat convert osfile osfind osargs osbytes osgbpb fscontrol variables run \
-            bootopt upcall
-OBJECTS  := $(OBJ)/FileSwitchHdr.o $(OBJ)/resources.s.o $(OBJ)/vectors.s.o \
+            bootopt upcall fsmodule
+OBJECTS  := $(OBJ)/FileSwitchHdr.o $(OBJ)/resources.s.o $(OBJ)/vectors.s.o $(OBJ)/fsentry.s.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -63,6 +63,10 @@ $(OBJ)/FileSwitchHdr.o: $(OBJ)/FileSwitchHdr.s
 	$(AS) -o $@ $<
 
 $(OBJ)/vectors.s.o: s/vectors
+	@mkdir -p $(OBJ)
+	$(AS) -o $@ $<
+
+$(OBJ)/fsentry.s.o: s/fsentry
 	@mkdir -p $(OBJ)
 	$(AS) -o $@ $<
 
