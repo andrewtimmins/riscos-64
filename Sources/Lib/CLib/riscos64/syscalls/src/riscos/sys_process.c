@@ -267,7 +267,6 @@ static long exec_depth(const char *path, char *const argv[], char *const envp[],
 		envat += length;
 	}
 	env[envat] = 0;
-	__riscos_socket_exec();
 	{
 		/* Start's attributes: argv whole (bit 6, at +32), and argv[0]
 		 * (bit 5, at +24), which the kernel uses for argv[0] itself. */

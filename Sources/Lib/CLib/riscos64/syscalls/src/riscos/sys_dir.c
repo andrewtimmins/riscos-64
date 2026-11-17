@@ -52,7 +52,6 @@ hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, lon
 	(void)f;
 	switch (n) {
 	case SYS_getdents64:
-		if (RISCOS_IS_SOCKET(a)) return -ENOTDIR;
 		__riscos_regs(r);
 		r[0] = D_READDIRECTORY; r[1] = a; r[2] = b; r[3] = c;
 		if ((err = __riscos_call(OS_Descriptor, r)) < 0) return err;

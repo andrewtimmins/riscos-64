@@ -1,6 +1,11 @@
 /* Sockets, on the Internet module's SWIs (Sources.Networking.Internet,
- * 5.30's interface).  A socket's descriptor is its handle past the
- * kernel's descriptors (riscos.h).
+ * 5.30's interface).  A socket is a descriptor like any other: the
+ * module's handle attached to the task's table as the lowest free
+ * descriptor (OS_Descriptor 25; Kernel h.descriptor; Doc/Plans/
+ * Descriptors), so dup, fork, close-on-exec, poll and select are the
+ * kernel's, and close is the kernel's only: the module closes the handle
+ * when the last descriptor on it goes.  A call on a socket asks the
+ * kernel which handle the descriptor is (OS_Descriptor 26).
  *
  * Linux's struct sockaddr_in is 4.3BSD's shape, a 16-bit family then the
  * port and address, which the module takes and gives through its
@@ -46,16 +51,7 @@
 #define BSD_FIONBIO       0x8004667Eul
 #define BSD_FIONREAD      0x4004667Ful
 
-#define SOCKETS 96                         /* the module's SOCKTABSIZE */
-
-/* Whether each socket was made non-blocking, for F_GETFL. */
-static unsigned char nonblocking[SOCKETS];
-
-/* Whether each is closed by exec (SOCK_CLOEXEC, FD_CLOEXEC).  A socket
- * is the Internet module's, not the kernel's, so the kernel's exec does
- * not see it; this library's exec closes these before it starts the new
- * program (__riscos_socket_exec). */
-static unsigned char close_on_exec[SOCKETS];
+enum { D_CONTROL = 5, D_ATTACH = 25, D_HANDLE = 26 };
 
 static long sock(unsigned long swi, long r0, long r1, long r2, long r3, long r4, long r5)
 {
@@ -66,10 +62,23 @@ static long sock(unsigned long swi, long r0, long r1, long r2, long r3, long r4,
 	return r[0];
 }
 
+hidden long __riscos_socket_handle(long fd, long *source)
+{
+	long r[10], e;
+	__riscos_regs(r);
+	r[0] = D_HANDLE; r[1] = fd;
+	if ((e = __riscos_call(OS_Descriptor, r)) < 0) return e;
+	if (source) *source = r[0];
+	return r[1];
+}
+
+/* The socket's handle, or -ENOTSOCK if fd is a descriptor of another
+ * kind, or of another module's. */
 static long handle(long fd)
 {
-	long h = RISCOS_SOCKET(fd);
-	return h >= 0 && h < SOCKETS ? h : -1;
+	long source = 0, h = __riscos_socket_handle(fd, &source);
+	if (h >= 0 && source != RISCOS_SOCKET_SOURCE) return -ENOTSOCK;
+	return h;
 }
 
 static long bsd_flags(long flags)
@@ -118,66 +127,38 @@ static long bsd_option(long level, long name, long *bsd_level)
 	}
 }
 
-hidden long __riscos_socket_nonblock(long fd, int on)
+/* Blocking or not: the socket's own (FIONBIO, which the module's calls
+ * heed) and the open file's O_NONBLOCK (OS_Descriptor 5's 6, F_GETFL),
+ * both shared by every descriptor on it, as Linux's open file
+ * description is. */
+static long set_nonblock(long fd, long h, int on)
 {
-	long h = handle(fd), e;
+	long r[10], e;
 	int value = on;
 
-	if (h < 0) return -EBADF;
-	if (on < 0) return nonblocking[h];
 	if ((e = sock(Socket_Ioctl, h, (long)BSD_FIONBIO, (long)&value, 0, 0, 0)) < 0) return e;
-	nonblocking[h] = (unsigned char)(on != 0);
-	return 0;
+	__riscos_regs(r);
+	r[0] = D_CONTROL; r[1] = fd; r[2] = 2;
+	if ((e = __riscos_call(OS_Descriptor, r)) < 0) return e;
+	r[3] = on ? (r[0] | O_NONBLOCK) : (r[0] & ~(long)O_NONBLOCK);
+	r[0] = D_CONTROL; r[1] = fd; r[2] = 6;
+	return __riscos_call(OS_Descriptor, r);
 }
 
-hidden long __riscos_socket_read(long fd, void *buffer, size_t length)
+hidden long __riscos_socket_rw(long source, long h, int write, void *buffer, size_t length)
 {
-	long h = handle(fd);
-	if (h < 0) return -EBADF;
-	return sock(Socket_Read, h, (long)buffer, (long)length, 0, 0, 0);
+	if (source != RISCOS_SOCKET_SOURCE) return -EOPNOTSUPP;
+	return sock(write ? Socket_Write : Socket_Read, h, (long)buffer, (long)length, 0, 0, 0);
 }
 
-hidden long __riscos_socket_write(long fd, const void *buffer, size_t length)
+hidden long __riscos_socket_ioctl(long fd, long h, unsigned long request, void *arg)
 {
-	long h = handle(fd);
-	if (h < 0) return -EBADF;
-	return sock(Socket_Write, h, (long)buffer, (long)length, 0, 0, 0);
-}
-
-hidden long __riscos_socket_close(long fd)
-{
-	long h = handle(fd), e;
-	if (h < 0) return -EBADF;
-	if ((e = sock(Socket_Close, h, 0, 0, 0, 0, 0)) < 0) return e;
-	nonblocking[h] = 0;
-	close_on_exec[h] = 0;
-	return 0;
-}
-
-hidden long __riscos_socket_cloexec(long fd, int on)
-{
-	long h = handle(fd);
-	if (h < 0) return -EBADF;
-	if (on < 0) return close_on_exec[h];
-	close_on_exec[h] = (unsigned char)(on != 0);
-	return 0;
-}
-
-hidden void __riscos_socket_exec(void)
-{
-	for (long h = 0; h < SOCKETS; h++)
-		if (close_on_exec[h]) (void)__riscos_socket_close(h + RISCOS_FD_LIMIT);
-}
-
-hidden long __riscos_socket_ioctl(long fd, unsigned long request, void *arg)
-{
-	long h = handle(fd), e;
+	long e;
 	int value;
 
-	if (h < 0) return -EBADF;
 	switch (request) {
 	case FIONBIO:
-		return __riscos_socket_nonblock(fd, *(int *)arg != 0);
+		return set_nonblock(fd, h, *(int *)arg != 0);
 	case FIONREAD:
 		if ((e = sock(Socket_Ioctl, h, (long)BSD_FIONREAD, (long)&value, 0, 0, 0)) < 0) return e;
 		*(int *)arg = value;
@@ -187,19 +168,33 @@ hidden long __riscos_socket_ioctl(long fd, unsigned long request, void *arg)
 	}
 }
 
+hidden long __riscos_socket_setfl(long fd, long h, long flags)
+{
+	return set_nonblock(fd, h, (flags & O_NONBLOCK) != 0);
+}
+
+/* A handle the module just made, attached as the lowest free descriptor;
+ * if there is none, the handle is closed and the call is EMFILE, as
+ * Linux's socket and accept are. */
 static long made(long h, long flags)
 {
-	long fd;
+	long r[10], e;
+	int value = 1;
+
 	if (h < 0) return h;
-	if (h >= SOCKETS) return -EMFILE;
-	fd = h + RISCOS_FD_LIMIT;
-	nonblocking[h] = 0;
-	close_on_exec[h] = (flags & SOCK_CLOEXEC) != 0;
-	if (flags & SOCK_NONBLOCK) {
-		long e = __riscos_socket_nonblock(fd, 1);
-		if (e < 0) { (void)__riscos_socket_close(fd); return e; }
+	if ((flags & SOCK_NONBLOCK) &&
+	    (e = sock(Socket_Ioctl, h, (long)BSD_FIONBIO, (long)&value, 0, 0, 0)) < 0) {
+		(void)sock(Socket_Close, h, 0, 0, 0, 0, 0);
+		return e;
 	}
-	return fd;
+	__riscos_regs(r);
+	r[0] = D_ATTACH; r[1] = RISCOS_SOCKET_SOURCE; r[2] = h;
+	r[3] = (flags & SOCK_NONBLOCK ? O_NONBLOCK : 0) | (flags & SOCK_CLOEXEC ? O_CLOEXEC : 0);
+	if ((e = __riscos_call(OS_Descriptor, r)) < 0) {
+		(void)sock(Socket_Close, h, 0, 0, 0, 0, 0);
+		return e;
+	}
+	return r[0];
 }
 
 /* sendmsg and recvmsg through one buffer: the module's msghdr is not
@@ -255,10 +250,8 @@ hidden long __riscos_sys_socket(long n, long a, long b, long c, long d, long e, 
 {
 	long h = -1, flags, level, name;
 
-	if (n != SYS_socket && n != SYS_socketpair && !RISCOS_IS_SOCKET(a))
-		return __riscos_unix_pair(n, a, b, c, d, e, f);
 	if (n != SYS_socket && n != SYS_socketpair && (h = handle(a)) < 0)
-		return -EBADF;
+		return h == -ENOTSOCK ? __riscos_unix_pair(n, a, b, c, d, e, f) : h;
 	switch (n) {
 	case SYS_socket:
 		if (a != AF_INET) return -EAFNOSUPPORT;
