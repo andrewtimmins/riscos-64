@@ -61,7 +61,7 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 	case SYS_ppoll: case SYS_pselect6: case SYS_epoll_create1: case SYS_epoll_ctl:
 	case SYS_epoll_pwait:
 		return __riscos_sys_poll(n, a, b, c, d, e, f);
-	case SYS_uname: case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid:
+	case SYS_sysinfo: case SYS_uname: case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid:
 	case SYS_getresuid: case SYS_getresgid: case SYS_setuid: case SYS_setgid:
 	case SYS_setfsuid: case SYS_setfsgid: case SYS_setreuid: case SYS_setregid:
 	case SYS_setresuid: case SYS_setresgid: case SYS_getgroups: case SYS_setgroups:

@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/sysinfo.h>
 #include <sys/utsname.h>
 #include "syscall.h"
 #include "riscos.h"
@@ -56,6 +57,36 @@ static long name(struct utsname *u)
 	return 0;
 }
 
+/* sysinfo: the RAM there is (OS_ReadMemMapInfo: the page size and the
+ * pages, OS_Memory 8's DRAM figure) and the RAM nobody has (the free pool,
+ * OS_ReadDynamicArea 6), in bytes, and the seconds since boot (OS_Clock,
+ * clock 7).  What musl's sysconf(_SC_PHYS_PAGES, _SC_AVPHYS_PAGES) and
+ * GCC's physmem_total read.  There is no swap and no high memory, so
+ * those are 0; load averages are not kept, and are 0 too. */
+static long system_info(struct sysinfo *info)
+{
+	long r[10], e;
+	uint64_t page, pages, free_bytes;
+
+	memset(info, 0, sizeof *info);
+	__riscos_regs(r);
+	if ((e = __riscos_call(OS_ReadMemMapInfo, r)) < 0) return e;
+	page = (uint64_t)r[0];
+	pages = (uint64_t)(uint32_t)r[1];
+	__riscos_regs(r);
+	r[0] = 6;                             /* the free pool */
+	if ((e = __riscos_call(OS_ReadDynamicArea, r)) < 0) return e;
+	free_bytes = (uint64_t)r[1];
+	__riscos_regs(r);
+	r[0] = 0; r[1] = 7;                   /* Read, CLOCK_BOOTTIME */
+	if ((e = __riscos_call(OS_Clock, r)) < 0) return e;
+	info->uptime = r[0] / 1000000000;
+	info->totalram = page * pages;
+	info->freeram = free_bytes;
+	info->mem_unit = 1;
+	return 0;
+}
+
 /* OS_Process 17 keeps each task's limits, by Linux's numbers, and keeps
  * them across fork and exec; it enforces RLIMIT_NOFILE and RLIMIT_AS (OS_VM's
  * addresses) and keeps the
@@ -78,6 +109,8 @@ hidden long __riscos_sys_system(long n, long a, long b, long c, long d, long e, 
 {
 	(void)e; (void)f;
 	switch (n) {
+	case SYS_sysinfo:
+		return system_info((struct sysinfo *)a);
 	case SYS_uname:
 		return name((struct utsname *)a);
 	case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid:
