@@ -342,6 +342,7 @@ typedef struct {
   unsigned              chunk, count;   /* count 0: free */
   descriptor_ready_fn   ready;
   descriptor_release_fn release;
+  descriptor_rw_fn      rw;             /* NULL: read and written through its SWIs */
   void                 *workspace;
   open_file_t          *attached;       /* through next_attached */
 } source_t;
@@ -377,7 +378,7 @@ static void source_unlink(source_t *src, open_file_t *open)
 const os_error_t *descriptor_source_register(unsigned chunk, unsigned count,
                                              descriptor_ready_fn ready,
                                              descriptor_release_fn release,
-                                             void *workspace)
+                                             descriptor_rw_fn rw, void *workspace)
 {
   uint64_t  state;
   source_t *free_slot = NULL;
@@ -399,6 +400,7 @@ const os_error_t *descriptor_source_register(unsigned chunk, unsigned count,
   free_slot->chunk = chunk;
   free_slot->ready = ready;
   free_slot->release = release;
+  free_slot->rw = rw;
   free_slot->workspace = workspace;
   free_slot->attached = NULL;
   __atomic_store_n(&free_slot->count, count, __ATOMIC_RELEASE);
@@ -426,6 +428,7 @@ const os_error_t *descriptor_source_remove(unsigned chunk)
   src->count = 0;
   src->ready = NULL;
   src->release = NULL;
+  src->rw = NULL;
   src->workspace = NULL;
   spinlock_release(&sources_lock, state);
   epoll_changed();                        /* its handles are EPOLLNVAL now: look again */
@@ -475,6 +478,19 @@ static void source_let_go(open_file_t *open)
   spinlock_release(&sources_lock, state);
   if (release != NULL)
     release(open->handle, workspace);
+}
+
+/* A source's read and write routine for open, or NULL; fetched under the
+ * lock and called with it let go, as ready() is. */
+static descriptor_rw_fn source_rw(const open_file_t *open, void **workspace)
+{
+  uint64_t         state = spinlock_acquire(&sources_lock);
+  source_t        *src = source_of(open->source);
+  descriptor_rw_fn rw = src != NULL && !open->detached ? src->rw : NULL;
+
+  *workspace = src != NULL ? src->workspace : NULL;
+  spinlock_release(&sources_lock, state);
+  return rw;
 }
 
 /* What a source's handle is ready for, asked of the source with no lock
@@ -985,11 +1001,10 @@ static const os_error_t *terminal_read(swi_t *s, unsigned which, uint64_t buffer
 }
 
 static const os_error_t *terminal_write(unsigned which, uint64_t buffer,
-                                        uint64_t length, uint64_t *done)
+                                        uint64_t length, bool non_blocking, uint64_t *done)
 {
-  terminal_output(which, (const unsigned char *)(uintptr_t)buffer, length);
-  *done = length;
-  return NULL;
+  return terminal_write_bytes(which, (const unsigned char *)(uintptr_t)buffer, length,
+                              !non_blocking, done);
 }
 
 /* The writing SWIs' way out to a task's standard output.  A task's
@@ -1045,7 +1060,7 @@ static void note_terminal(process_t *p)
 }
 
 bool descriptor_standard_out(struct process *p, const unsigned char *bytes,
-                             size_t n)
+                             size_t n, bool may_wait)
 {
   open_file_t *open;
   uint64_t     state;
@@ -1068,7 +1083,7 @@ bool descriptor_standard_out(struct process *p, const unsigned char *bytes,
     spinlock_release(&p->lock, state);
     if (which == 0)
       return false;
-    terminal_output(which, bytes, n);
+    terminal_output(which, bytes, n, may_wait);
     return true;
   }
   kind = open->kind;
@@ -1297,6 +1312,102 @@ static const os_error_t *poll_add_many(swi_t *s, process_t *me, struct epoll *wh
   return NULL;
 }
 
+/* Poll (reason 28): poll and select without a descriptor of their own.
+ * A queue made for the call needed one, so with every descriptor below
+ * the limit open (TestProg descriptors: 1023 a socket, then poll) the
+ * call failed EMFILE, which Linux's poll never does.  R1 records of 16
+ * bytes laid out as PollWait gives events (+0 what to wait for, then
+ * what it is ready for; +4 the descriptor, negative to pass over; +8 the
+ * caller's), R2 how many, R3 the most nanoseconds to wait (-1 for ever,
+ * 0 to look).  Each record's +0 comes back as what it is ready for (0
+ * for nothing; EPOLLNVAL &20 for a descriptor not open, which ends the
+ * call at once, as Linux's poll counts it ready); R0 is how many records
+ * have something.  The same descriptor twice is waited on once and both
+ * records hear of it. */
+static const os_error_t *poll_once(swi_t *s, process_t *me)
+{
+  uint64_t          count = s->r[2], ready = 0, added = 0;
+  uint8_t          *records = (uint8_t *)(uintptr_t)s->r[1];
+  struct epoll     *queue;
+  epoll_event_t    *events = NULL;
+  unsigned          got = 0;
+  const os_error_t *e = NULL;
+  bool              invalid = false;
+
+  if (count > descriptors_most(me))
+    return kernel_error(0x4C5, "DescBadReason:Bad OS_Descriptor call");
+  if (!memcheck(s, s->r[1], count * 16, true))
+    return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+  if ((queue = epoll_new(count != 0 ? (unsigned)count : 1u)) == NULL)
+    return no_room();
+  for (uint64_t i = 0; i < count && e == NULL; i++) {
+    uint32_t want, none = 0;
+    int32_t  fd;
+    uint64_t state;
+    bool     there;
+    const os_error_t *why;
+
+    memcpy(&want, records + i * 16, 4);
+    memcpy(&fd, records + i * 16 + 4, 4);
+    memcpy(records + i * 16, &none, 4);
+    if (fd < 0)
+      continue;
+    state = spinlock_acquire(&me->lock);
+    there = open_of(me, (unsigned)fd) != NULL;
+    spinlock_release(&me->lock, state);
+    if (!there) {
+      uint32_t nval = EPOLLNVAL;
+      memcpy(records + i * 16, &nval, 4);
+      invalid = true;
+      continue;
+    }
+    why = epoll_control(queue, EPOLL_ADD, (unsigned)fd, want, 0);
+    if (why != NULL && why->errnum == 0x4CA) {
+      /* There already: wait for what both records want. */
+      uint32_t before = epoll_events_of(queue, (unsigned)fd);
+      why = epoll_control(queue, EPOLL_MODIFY, (unsigned)fd, before | want, 0);
+    } else if (why == NULL)
+      added++;
+    e = why;
+  }
+  if (e == NULL && invalid) {
+    for (uint64_t i = 0; i < count; i++) {
+      uint32_t ev;
+      memcpy(&ev, records + i * 16, 4);
+      if (ev != 0)
+        ready++;
+    }
+  } else if (e == NULL) {
+    unsigned most = added != 0 ? (unsigned)added : 1u;
+    if ((events = system_heap_claim((uint64_t)most * sizeof events[0])) == NULL)
+      e = no_room();
+    else
+      e = epoll_wait(me, queue, events, most, (int64_t)s->r[3], &got);
+    for (unsigned k = 0; e == NULL && k < got; k++)
+      for (uint64_t i = 0; i < count; i++) {
+        uint32_t fd, ev;
+        memcpy(&fd, records + i * 16 + 4, 4);
+        if (fd != events[k].fd)
+          continue;
+        ev = events[k].events;
+        memcpy(records + i * 16, &ev, 4);
+      }
+    if (e == NULL)
+      for (uint64_t i = 0; i < count; i++) {
+        uint32_t ev;
+        memcpy(&ev, records + i * 16, 4);
+        if (ev != 0)
+          ready++;
+      }
+  }
+  system_heap_free(events);
+  epoll_free(queue);
+  if (e != NULL)
+    return e;
+  s->r[0] = ready;
+  return NULL;
+}
+
 const os_error_t *swi_descriptor(swi_t *s)
 {
   process_t        *me = process_self();
@@ -1327,6 +1438,7 @@ const os_error_t *swi_descriptor(swi_t *s)
     if ((e = descriptor_source_register((unsigned)s->r[6], (unsigned)s->r[2],
                                         (descriptor_ready_fn)(uintptr_t)s->r[3],
                                         (descriptor_release_fn)(uintptr_t)s->r[5],
+                                        (descriptor_rw_fn)(uintptr_t)s->r[7],
                                         (void *)(uintptr_t)s->r[4])) != NULL)
       return e;
     s->r[0] = (unsigned)s->r[6];
@@ -1371,15 +1483,35 @@ const os_error_t *swi_descriptor(swi_t *s)
       return kernel_error(0x4C4, "DescNoSeek:Only a file can be seeked");
     }
     if (kind == DESCRIPTOR_SOURCE) {
-      /* A module's handle: read and written through the module's own
-       * SWIs, so the caller is told which (R1 the handle, R2 the source)
-       * and files pay for no extra call (Doc/Plans/Descriptors). */
-      bool gone = __atomic_load_n(&open->detached, __ATOMIC_ACQUIRE);
+      /* A module's handle: read and written by the module's own routine
+       * (OS_Descriptor 20's R7), as its SWI would, so a socket's read and
+       * write cost one call, as before.  A source without one tells the
+       * caller which handle it is (R1 the handle, R2 the source), to use
+       * the module's SWIs, and files pay for no extra call.  Measured on
+       * kint17 17/11/2026: IsSource then Socket_Read made a UDP write and
+       * read pair 21.5 us against 9.4 us. */
+      descriptor_rw_fn rw;
+      void            *workspace;
+      bool             gone = __atomic_load_n(&open->detached, __ATOMIC_ACQUIRE);
+
       s->r[1] = open->handle;
       s->r[2] = open->source;
+      if (gone) {
+        spinlock_release(&me->lock, state);
+        return source_closed();
+      }
+      hold(open);
       spinlock_release(&me->lock, state);
-      return gone ? source_closed()
-                  : kernel_error(0x4ED, "DescIsSource:That descriptor is a module's handle");
+      if ((rw = source_rw(open, &workspace)) == NULL) {
+        let_go(open);
+        return kernel_error(0x4ED, "DescIsSource:That descriptor is a module's handle");
+      }
+      e = rw(open->handle, write, (void *)(uintptr_t)buffer, length, &done, workspace);
+      let_go(open);
+      if (e != NULL)
+        return e;
+      s->r[0] = done;
+      return NULL;
     }
     if (write && kind == DESCRIPTOR_FILE && (at > (uint64_t)INT64_MAX ||
                                              length > (uint64_t)INT64_MAX - at)) {
@@ -1448,7 +1580,8 @@ const os_error_t *swi_descriptor(swi_t *s)
     } else if (kind == DESCRIPTOR_EVENT) {
       e = event_io(me, open, write, buffer, length, &done);
     } else if (kind == DESCRIPTOR_TERMINAL) {
-      e = write ? terminal_write(open->terminal, buffer, length, &done)
+      e = write ? terminal_write(open->terminal, buffer, length,
+                                 (open->flags & O_NONBLOCK) != 0, &done)
                 : terminal_read(s, open->terminal, buffer, length, &done);
     } else if (kind == DESCRIPTOR_PTY) {
       bool now = (open->flags & O_NONBLOCK) != 0;
@@ -2063,6 +2196,8 @@ const os_error_t *swi_descriptor(swi_t *s)
     return open != NULL ? NULL : bad_descriptor(fd);
   case 19:                                 /* ReadDirectory */
     return read_directory(s, me, fd);
+  case 28:                                 /* Poll: poll and select, no descriptor taken */
+    return poll_once(s, me);
   case 25: {                               /* Attach: a source's handle as a descriptor */
     unsigned made = 0;
     if ((e = descriptor_source_attach(me, (unsigned)s->r[1], (unsigned)s->r[2],
