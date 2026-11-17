@@ -3,8 +3,9 @@
  * OS_Descriptor and OS_Path (Doc.Interface.Programs, "Files and I/O";
  * ReadMe, "The system calls").
  *
- * A descriptor below 64 is the kernel's; one from 64 is a socket of the
- * Internet module's (riscos.h), which sys_socket.c does. */
+ * Every descriptor is the kernel's, a socket too: one on a module's handle
+ * (OS_Descriptor 25), whose reads and writes the kernel hands back to be
+ * made through the module's SWIs (sys_socket.c). */
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -36,12 +37,16 @@ enum { P_OPENAT = 6, P_STATAT = 7, P_CHANGEMODE = 14, P_CHANGEOWNER = 15, P_SETT
 #define KNOWN_OPEN_FLAGS (O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK | \
                           O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
 
-/* What the kernel does not tell a program about its own descriptors and
- * Linux does: which are signalfds, whose reads are converted (below),
- * and each timerfd's clock, for TFD_TIMER_ABSTIME. */
-enum { KIND_PLAIN = 0, KIND_SIGNALFD, KIND_TIMERFD };
-static unsigned char fd_kind[RISCOS_FD_LIMIT];
-static unsigned char fd_clock[RISCOS_FD_LIMIT];
+/* What a descriptor is on, as OS_Descriptor 5's 2 gives it in R1 (Kernel
+ * h.descriptor DESCRIPTOR_), with a timer's clock in R2: a signalfd's
+ * reads are converted (below), and a timerfd's clock is for
+ * TFD_TIMER_ABSTIME.  The kernel keeps them, so dup, fork and exec carry
+ * them as they carry the descriptor. */
+enum { KIND_SIGNALFD = 6, KIND_SOURCE = 12 };
+
+/* OS_Descriptor's IsSource: a module's handle, R1 the handle, R2 its
+ * source (Kernel SWIs, &4ED). */
+#define ERROR_IS_SOURCE 0x4EDu
 
 static mode_t file_mask = 022;
 
@@ -104,12 +109,6 @@ static long stat_at(long dirfd, const char *name, struct kstat *st, long flags)
 	long r[10], e;
 
 	if ((flags & AT_EMPTY_PATH) && name != NULL && *name == 0) {
-		if (RISCOS_IS_SOCKET(dirfd)) {
-			memset(st, 0, sizeof *st);
-			st->st_mode = S_IFSOCK | 0777;
-			st->st_nlink = 1;
-			return 0;
-		}
 		if ((e = descriptor(D_STAT, dirfd, (long)block, 0, NULL)) < 0) return e;
 		kstat_of(block, st);
 		return 0;
@@ -133,7 +132,6 @@ static long open_at(long dirfd, const char *name, long flags, long mode)
 	r[3] = (flags & O_CREAT) ? (mode & ~file_mask & 07777) : 0;
 	r[6] = dirfd_of(dirfd);
 	if ((e = call(OS_Path, r)) < 0) return e;
-	if (r[0] >= 0 && r[0] < RISCOS_FD_LIMIT) fd_kind[r[0]] = KIND_PLAIN;
 	return r[0];
 }
 
@@ -185,19 +183,35 @@ static void signalfd_info(unsigned char *buffer)
 	memcpy(buffer, out, sizeof out);
 }
 
+/* What fd is on (KIND_), and a timer's clock. */
+static long kind_of(long fd, long *clock)
+{
+	long r[10], e;
+	__riscos_regs(r);
+	r[0] = D_CONTROL; r[1] = fd; r[2] = 2;
+	if ((e = call(OS_Descriptor, r)) < 0) return e;
+	if (clock) *clock = r[2];
+	return r[1];
+}
+
 static long rw(long fd, int write, void *buffer, size_t length)
 {
-	long done, e;
+	long r[10], e;
 
-	if (RISCOS_IS_SOCKET(fd))
-		return write ? __riscos_socket_write(fd, buffer, length)
-		             : __riscos_socket_read(fd, buffer, length);
-	if ((e = descriptor(write ? D_WRITE : D_READ, fd, (long)buffer, (long)length, &done)) < 0)
+	__riscos_regs(r);
+	r[0] = write ? D_WRITE : D_READ; r[1] = fd; r[2] = (long)buffer; r[3] = (long)length;
+	if ((e = call(OS_Descriptor, r)) < 0) {
+		/* A socket: through the module's SWIs, with the handle the
+		 * kernel gave (IsSource's R1 and R2). */
+		if (e == -EINVAL && *(const unsigned *)r[0] == ERROR_IS_SOURCE)
+			return __riscos_socket_rw(r[2], r[1], write, buffer, length);
 		return e;
-	if (!write && fd >= 0 && fd < RISCOS_FD_LIMIT && fd_kind[fd] == KIND_SIGNALFD &&
-	    done == 128)
+	}
+	/* Only a signalfd's read gives 128 bytes of the kernel's siginfo_t
+	 * that wants converting; a file's read of 128 asks once more. */
+	if (!write && r[0] == 128 && kind_of(fd, NULL) == KIND_SIGNALFD)
 		signalfd_info(buffer);
-	return done;
+	return r[0];
 }
 
 static long rwv(long fd, int write, const struct iovec *iov, long count)
@@ -227,7 +241,6 @@ static long prw(long fd, int write, const struct iovec *iov, long count, long of
 {
 	long total = 0, got, r[10];
 
-	if (RISCOS_IS_SOCKET(fd)) return -ESPIPE;
 	if (count < 0 || count > 1024) return -EINVAL;
 	if (offset < 0) return -EINVAL;
 	for (long i = 0; i < count; i++) {
@@ -243,33 +256,20 @@ static long prw(long fd, int write, const struct iovec *iov, long count, long of
 	return total;
 }
 
-static long duplicate(long fd, long to, long flags)
+/* dup, dup3 (to), and F_DUPFD (to -1, the lowest at or above least). */
+static long duplicate(long fd, long to, long least, long flags)
 {
 	long made, e;
 
-	if (RISCOS_IS_SOCKET(fd) || RISCOS_IS_SOCKET(to)) return -EINVAL;
-	if ((e = descriptor(D_DUPLICATE, fd, to, 0, &made)) < 0) return e;
+	if ((e = descriptor(D_DUPLICATE, fd, to, least, &made)) < 0) return e;
 	if (flags & O_CLOEXEC) (void)descriptor(D_CONTROL, made, 1, 1, NULL);
-	if (made >= 0 && made < RISCOS_FD_LIMIT && fd >= 0 && fd < RISCOS_FD_LIMIT) {
-		fd_kind[made] = fd_kind[fd];
-		fd_clock[made] = fd_clock[fd];
-	}
 	return made;
 }
 
 static long control(long fd, long command, long argument)
 {
-	long answer, e;
+	long answer, e, h, source;
 
-	if (RISCOS_IS_SOCKET(fd)) {
-		switch (command) {
-		case F_GETFD: return __riscos_socket_cloexec(fd, -1) ? FD_CLOEXEC : 0;
-		case F_SETFD: return __riscos_socket_cloexec(fd, (argument & FD_CLOEXEC) != 0);
-		case F_GETFL: return O_RDWR | (__riscos_socket_nonblock(fd, -1) ? O_NONBLOCK : 0);
-		case F_SETFL: return __riscos_socket_nonblock(fd, (argument & O_NONBLOCK) != 0);
-		default: return -EINVAL;
-		}
-	}
 	switch (command) {
 	case F_GETFD:
 		if ((e = descriptor(D_CONTROL, fd, 0, 0, &answer)) < 0) return e;
@@ -280,23 +280,18 @@ static long control(long fd, long command, long argument)
 		if ((e = descriptor(D_CONTROL, fd, 2, 0, &answer)) < 0) return e;
 		return answer & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC);
 	case F_SETFL:
-		/* The kernel keeps how a descriptor was opened and cannot change
-		 * it, so asking for a different O_APPEND or O_NONBLOCK fails. */
-		if ((e = descriptor(D_CONTROL, fd, 2, 0, &answer)) < 0) return e;
-		if ((answer ^ argument) & (O_APPEND | O_NONBLOCK)) return -EINVAL;
-		return 0;
+		/* O_APPEND and O_NONBLOCK, the open file's (OS_Descriptor 5's
+		 * 6), as Linux sets them; a socket's blocking is the module's
+		 * too, so it is told. */
+		if ((h = __riscos_socket_handle(fd, &source)) >= 0 && source == RISCOS_SOCKET_SOURCE)
+			return __riscos_socket_setfl(fd, h, argument);
+		if (h == -EBADF) return h;
+		return descriptor(D_CONTROL, fd, 6, argument, NULL);
 	case F_DUPFD:
-	case F_DUPFD_CLOEXEC: {
-		/* The lowest free at or above argument. */
-		long made = duplicate(fd, -1, command == F_DUPFD_CLOEXEC ? O_CLOEXEC : 0);
-		long held[RISCOS_FD_LIMIT], n = 0;
-		while (made >= 0 && made < argument && n < RISCOS_FD_LIMIT) {
-			held[n++] = made;
-			made = duplicate(fd, -1, command == F_DUPFD_CLOEXEC ? O_CLOEXEC : 0);
-		}
-		while (n > 0) (void)descriptor(D_CLOSE, held[--n], 0, 0, NULL);
-		return made;
-	}
+	case F_DUPFD_CLOEXEC:
+		/* The lowest free at or above argument (OS_Descriptor 4's R3). */
+		if (argument < 0) return -EINVAL;
+		return duplicate(fd, -1, argument, command == F_DUPFD_CLOEXEC ? O_CLOEXEC : 0);
 	case F_GETLK:
 		return descriptor(D_CONTROL, fd, 3, argument, NULL);
 	case F_SETLK:
@@ -317,10 +312,22 @@ static long terminal(long fd, long how, void *block)
 
 static long io_control(long fd, unsigned long request, void *arg)
 {
-	long r[10], e;
+	long r[10], e, h, source;
 
-	if (RISCOS_IS_SOCKET(fd)) return __riscos_socket_ioctl(fd, request, arg);
 	switch (request) {
+	case FIONBIO:
+	case FIONREAD:
+		/* A socket's are the module's; FIONBIO on anything else is
+		 * F_SETFL's O_NONBLOCK, as Linux's is. */
+		if ((h = __riscos_socket_handle(fd, &source)) >= 0) {
+			if (source != RISCOS_SOCKET_SOURCE) return -ENOTTY;
+			return __riscos_socket_ioctl(fd, h, request, arg);
+		}
+		if (h != -ENOTSOCK) return h;
+		if (request == FIONREAD) return -ENOTTY;
+		if ((e = descriptor(D_CONTROL, fd, 2, 0, &h)) < 0) return e;
+		return descriptor(D_CONTROL, fd, 6,
+		                  *(int *)arg ? (h | O_NONBLOCK) : (h & ~(long)O_NONBLOCK), NULL);
 	case TCGETS: return terminal(fd, 0, arg);
 	case TCSETS: case TCSETSW: case TCSETSF: return terminal(fd, 1, arg);
 	case TIOCGWINSZ: return terminal(fd, 2, arg);
@@ -367,7 +374,7 @@ static long set_times(long dirfd, const char *name, const struct timespec *times
 {
 	long r[10];
 
-	if (name == NULL && (dirfd == AT_FDCWD || RISCOS_IS_SOCKET(dirfd))) return -EBADF;
+	if (name == NULL && dirfd == AT_FDCWD) return -EBADF;
 	__riscos_regs(r);
 	r[0] = P_SETTIMES; r[1] = (long)name; r[2] = (long)times;
 	r[6] = dirfd_of(dirfd); r[7] = flags & AT_SYMLINK_NOFOLLOW;
@@ -382,7 +389,8 @@ static long timerfd_set(long fd, long flags, const struct itimerspec *new, struc
 	first = new->it_value.tv_sec * 1000000000 + new->it_value.tv_nsec;
 	interval = new->it_interval.tv_sec * 1000000000 + new->it_interval.tv_nsec;
 	if ((flags & TFD_TIMER_ABSTIME) && first != 0) {
-		long r[10], e, clock = fd >= 0 && fd < RISCOS_FD_LIMIT ? fd_clock[fd] : 0;
+		long r[10], e, clock = 0;
+		if ((e = kind_of(fd, &clock)) < 0) return e;
 		__riscos_regs(r);
 		r[0] = 0; r[1] = clock;
 		if ((e = call(OS_Clock, r)) < 0) return e;
@@ -421,20 +429,17 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		return d == -1 && n == SYS_pwritev2 ? rwv(a, 1, (const struct iovec *)b, c)
 		                                    : prw(a, 1, (const struct iovec *)b, c, d);
 	case SYS_lseek:
-		if (RISCOS_IS_SOCKET(a)) return -ESPIPE;
 		if (c < SEEK_SET || c > SEEK_END) return -EINVAL;
 		if ((err = descriptor(D_SEEK, a, b, c, &made)) < 0) return err;
 		return made;
 	case SYS_close:
-		if (RISCOS_IS_SOCKET(a)) return __riscos_socket_close(a);
-		if (a >= 0 && a < RISCOS_FD_LIMIT) fd_kind[a] = KIND_PLAIN;
 		return descriptor(D_CLOSE, a, 0, 0, NULL);
 	case SYS_dup:
-		return duplicate(a, -1, 0);
+		return duplicate(a, -1, 0, 0);
 	case SYS_dup3:
 		if (a == b) return -EINVAL;
 		if (c & ~O_CLOEXEC) return -EINVAL;
-		return duplicate(a, b, c);
+		return duplicate(a, b, 0, c);
 	case SYS_fcntl:
 		return control(a, b, c);
 	case SYS_fstat:
@@ -444,8 +449,9 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 	case SYS_openat:
 		return open_at(a, (const char *)b, c, d);
 	case SYS_ftruncate:
-		if (RISCOS_IS_SOCKET(a)) return -EINVAL;
-		return descriptor(D_TRUNCATE, a, b, 0, NULL);
+		/* Not a file (a pipe, a socket): Linux's EINVAL, not ESPIPE. */
+		err = descriptor(D_TRUNCATE, a, b, 0, NULL);
+		return err == -ESPIPE ? -EINVAL : err;
 	case SYS_truncate:
 		if ((made = open_at(AT_FDCWD, (const char *)a, O_WRONLY, 0)) < 0) return made;
 		err = descriptor(D_TRUNCATE, made, b, 0, NULL);
@@ -461,7 +467,6 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		/* R1 -1 is sync()'s every disc (OS_Descriptor 24): a
 		 * descriptor below 0 is none, EBADF (fsync 5-1 got success). */
 		if ((int)a < 0) return -EBADF;
-		if (RISCOS_IS_SOCKET(a)) return -EINVAL;
 		return descriptor(D_SYNC, a, 0, 0, NULL);
 	case SYS_sync:
 		/* Every disc's write-back cache (OS_Descriptor 24, R1 -1);
@@ -472,12 +477,7 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		return io_control(a, (unsigned long)b, (void *)c);
 	case SYS_pipe2:
 		if (b & ~(O_NONBLOCK | O_CLOEXEC)) return -EINVAL;
-		if ((err = descriptor(D_PIPE, (long)a, b, 0, NULL)) < 0) return err;
-		for (int i = 0; i < 2; i++) {
-			int fd = ((int *)a)[i];
-			if (fd >= 0 && fd < RISCOS_FD_LIMIT) fd_kind[fd] = KIND_PLAIN;
-		}
-		return 0;
+		return descriptor(D_PIPE, (long)a, b, 0, NULL);
 	case SYS_faccessat:
 		return access_at(a, (const char *)b, c, 0);
 	case SYS_faccessat2:
@@ -497,7 +497,8 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 	case SYS_fchown: {
 		/* OS_Path 14 and 15 with no name: the object the descriptor R6
 		 * is open on. */
-		if (RISCOS_IS_SOCKET(a)) return -EINVAL;
+		if ((err = kind_of(a, NULL)) < 0) return err;
+		if (err == KIND_SOURCE) return -EINVAL;
 		__riscos_regs(r);
 		r[0] = n == SYS_fchmod ? 14 : 15; r[1] = 0; r[2] = b; r[3] = c; r[6] = a;
 		return (err = __riscos_call(OS_Path, r)) < 0 ? err : 0;
@@ -511,15 +512,10 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 	}
 	case SYS_eventfd2:
 		if ((err = descriptor(D_EVENTCREATE, a, b, 0, &made)) < 0) return err;
-		if (made >= 0 && made < RISCOS_FD_LIMIT) fd_kind[made] = KIND_PLAIN;
 		return made;
 	case SYS_timerfd_create:
 		if (a != CLOCK_REALTIME && a != CLOCK_MONOTONIC && a != CLOCK_BOOTTIME) return -EINVAL;
 		if ((err = descriptor(D_TIMERCREATE, a, b, 0, &made)) < 0) return err;
-		if (made >= 0 && made < RISCOS_FD_LIMIT) {
-			fd_kind[made] = KIND_TIMERFD;
-			fd_clock[made] = (unsigned char)a;
-		}
 		return made;
 	case SYS_timerfd_settime:
 		return timerfd_set(a, b, (const struct itimerspec *)c, (struct itimerspec *)d);
@@ -529,7 +525,6 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		if (a != -1) return -ENOSYS;          /* changing one's set: not in the kernel */
 		if (c != 8) return -EINVAL;
 		if ((err = descriptor(D_SIGNALCREATE, *(const long *)b, d, 0, &made)) < 0) return err;
-		if (made >= 0 && made < RISCOS_FD_LIMIT) fd_kind[made] = KIND_SIGNALFD;
 		return made;
 	case SYS_fadvise64:
 		return 0;                             /* advice */
