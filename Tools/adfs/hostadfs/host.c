@@ -1,0 +1,214 @@
+/* ADFS's own C (Sources.FileSys.ADFS), run on the host against a G disc
+ * image, so that what the module writes is read back by something that
+ * is not it: Tools.adfs gdisc and checkg (Tools.adfs testgdriver runs
+ * this, then them).  The module's VFS operations are called as the kernel
+ * calls them, through c.module, which is included here so that its
+ * static operations can be reached; the SWIs it makes are answered below
+ * from the image file.
+ *
+ *   host <image>   does the steps in xattrs() and says what it did; exit
+ *                  status 0 if every operation succeeded and read back
+ */
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../../../Sources/FileSys/ADFS/c/module"
+
+/* --- the SWIs ADFS makes, from an image file ------------------------------- */
+
+_kernel_oserror *_swix(int swi, unsigned mask, ...)
+{
+  static _kernel_oserror failed = { 1, "host: the image could not be read or written" };
+  long    r[10] = { 0 };
+  long   *out[10] = { 0 };
+  va_list args;
+
+  va_start(args, mask);
+  for (int i = 0; i < 10; i++)
+    if (mask & (1u << i))
+      r[i] = va_arg(args, long);
+  for (int i = 0; i < 10; i++)
+    if (mask & (1u << (31 - i)))
+      out[i] = va_arg(args, long *);
+  va_end(args);
+
+  switch (swi) {
+  case OS_VFS:
+    if (r[0] == VFS_BlockRead || r[0] == VFS_BlockWrite) {
+      FILE *f = (FILE *)r[1];
+
+      if (fseek(f, r[2] * 512L, SEEK_SET) != 0)
+        return &failed;
+      if (r[0] == VFS_BlockRead) {
+        size_t got = fread((void *)r[4], 1, (size_t)r[3] * 512u, f);
+
+        memset((char *)r[4] + got, 0, (size_t)r[3] * 512u - got);   /* sparse end */
+      } else if (fwrite((const void *)r[4], 512, (size_t)r[3], f) != (size_t)r[3]) {
+        return &failed;
+      }
+    }
+    break;
+  case OS_Module:
+    if (r[0] == 6)
+      r[2] = (long)calloc(1, (size_t)r[3]);
+    else if (r[0] == 7)
+      free((void *)r[2]);
+    break;
+  case OS_Write0:
+    fputs((const char *)r[0], stdout);
+    break;
+  case OS_NewLine:
+    putchar('\n');
+    break;
+  default:
+    break;
+  }
+  for (int i = 0; i < 10; i++)
+    if (out[i] != NULL)
+      *out[i] = r[i];
+  return NULL;
+}
+
+/* --- the steps -------------------------------------------------------------- */
+
+static adfs_disc_t disc;
+static unsigned    failures;
+
+static void step(_kernel_oserror *e, const char *what)
+{
+  if (e != NULL)
+    failures++;
+  printf("host: %s: %s%s%s\n", e == NULL ? "ok" : "FAILED", what, e ? ": " : "",
+         e ? e->errmess : "");
+}
+
+static void want(int ok, const char *what)
+{
+  static _kernel_oserror no = { 2, "not as it should be" };
+
+  step(ok ? NULL : &no, what);
+}
+
+static uint64_t find(uint64_t dir, const char *name)
+{
+  uint64_t ino = 0;
+
+  (void)l_lookup(&disc, dir, name, &ino);
+  return ino;
+}
+
+static uint64_t make(uint64_t dir, const char *name, bool directory, const char *data)
+{
+  vfs_attr_t attr;
+  uint64_t   ino = 0;
+
+  memset(&attr, 0, sizeof attr);
+  attr.kind = directory ? VFS_DIRECTORY : VFS_FILE;
+  attr.access = VFS_ACCESS_READ | VFS_ACCESS_WRITE | VFS_ACCESS_PUBLIC_READ;
+  attr.load = 0xFFFFFF00u;
+  attr.exec = 0;
+  step(l_create(&disc, dir, name, &attr, &ino), name);
+  if (data != NULL)
+    step(l_write(&disc, ino, NULL, 0, data, strlen(data)), "its data");
+  return ino;
+}
+
+static void set(uint64_t ino, const char *name, const char *value, size_t length)
+{
+  char what[300];
+
+  snprintf(what, sizeof what, "set %s (%zu bytes)", name, length);
+  step(l_set_xattr(&disc, ino, name, value, length), what);
+}
+
+static bool has(uint64_t ino, const char *name, const char *value, size_t length)
+{
+  static char buffer[70000];
+  uint64_t    got = 0;
+  bool        found = false;
+
+  if (l_get_xattr(&disc, ino, name, buffer, sizeof buffer, &got, &found) != NULL)
+    return false;
+  return value == NULL ? !found : found && got == length && memcmp(buffer, value, length) == 0;
+}
+
+static void xattrs(void)
+{
+  static char big[65536];
+  char        list[200];
+  uint64_t    length = 0, x, f, g, plain, gone, linked;
+
+  memset(big, 'q', sizeof big);
+  x = make(ROOT_INO, "X", true, NULL);
+  f = make(x, "F", false, "the file F");
+  set(f, "user.a", "1", 1);
+  set(f, "user.b", big, sizeof big);
+  set(f, "user.a", "replaced", 8);
+  want(has(f, "user.a", "replaced", 8) && has(f, "user.b", big, sizeof big) &&
+       has(f, "user.none", NULL, 0), "F reads back both, and not one it has not");
+  step(l_list_xattr(&disc, f, list, sizeof list, &length), "list F");
+  want(length == 14 && memcmp(list, "user.a\0user.b\0", 14) == 0, "the list is both names");
+  set(x, "user.dir", "d", 1);
+  want(has(x, "user.dir", "d", 1), "the directory X reads back");
+
+  /* A link: F's attributes go into the node, and both names see them. */
+  step(l_link(&disc, ROOT_INO, "G", f), "link X.F as G");
+  linked = find(ROOT_INO, "G");
+  f = find(x, "F");
+  want(linked == f && ADFS_INO_IS_NODE(linked), "both names are the node now");
+  want(has(linked, "user.a", "replaced", 8) && has(f, "user.b", big, sizeof big),
+       "the node has F's attributes");
+  set(linked, "user.both", "via G", 5);
+  want(has(f, "user.both", "via G", 5), "set through G, seen through F");
+
+  /* Renamed in place and moved: the address after the name goes with it. */
+  plain = make(ROOT_INO, "Plain", false, "plain");
+  set(plain, "user.p", "pp", 2);
+  step(l_rename(&disc, plain, ROOT_INO, "Plain", ROOT_INO, "Renamed"), "rename Plain");
+  plain = find(ROOT_INO, "Renamed");
+  want(has(plain, "user.p", "pp", 2), "Renamed still has it");
+  step(l_rename(&disc, plain, ROOT_INO, "Renamed", x, "Moved"), "move Renamed into X");
+  plain = find(x, "Moved");
+  want(has(plain, "user.p", "pp", 2), "X.Moved still has it");
+  set(plain, "user.q", "qq", 2);
+  step(l_remove_xattr(&disc, plain, "user.p"), "remove user.p");
+  want(has(plain, "user.p", NULL, 0) && has(plain, "user.q", "qq", 2), "only user.q left");
+  step(l_remove_xattr(&disc, plain, "user.q"), "remove user.q, the last");
+  step(l_list_xattr(&disc, plain, list, sizeof list, &length), "list X.Moved");
+  want(length == 0, "none left");
+
+  /* Removed with attributes: the object goes with the file. */
+  gone = make(ROOT_INO, "Gone", false, "going");
+  set(gone, "user.g", big, 3000);
+  step(l_remove(&disc, ROOT_INO, "Gone", gone), "remove Gone");
+  g = make(ROOT_INO, "Kept", false, "kept");
+  set(g, "user.k", "k", 1);
+
+  /* The names before and after an entry with attributes still read. */
+  (void)make(ROOT_INO, "AAA", false, "first");
+  (void)make(ROOT_INO, "ZZZ", false, "last");
+  want(find(ROOT_INO, "AAA") != 0 && find(ROOT_INO, "ZZZ") != 0 &&
+       has(find(ROOT_INO, "Kept"), "user.k", "k", 1), "names round it still found");
+}
+
+int main(int argc, char *argv[])
+{
+  FILE *f;
+
+  if (argc < 2 || (f = fopen(argv[1], "r+b")) == NULL) {
+    fprintf(stderr, "host <image>\n");
+    return 2;
+  }
+  step(adfs_mount(f, &disc), "mount");
+  if (failures != 0 || disc.dir_format != ADFS_G_DIR) {
+    printf("host: FAILED: not a G disc\n");
+    return 1;
+  }
+  xattrs();
+  fclose(f);
+  printf("host: %u failed\n", failures);
+  return failures == 0 ? 0 : 1;
+}
