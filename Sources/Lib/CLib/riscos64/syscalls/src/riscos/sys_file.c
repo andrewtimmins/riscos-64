@@ -563,6 +563,12 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		return made;
 	case SYS_fadvise64:
 		return 0;                             /* advice */
+	case SYS_splice: case SYS_tee: case SYS_vmsplice:
+		/* No descriptor here moves data without a copy: EINVAL, what
+		 * Linux gives for a descriptor that cannot be spliced, so that a
+		 * program falls back to read and write.  GNU grep drains a pipe
+		 * into /dev/null with splice and took ENOSYS as an error. */
+		return -EINVAL;
 	default:
 		return -ENOSYS;
 	}
