@@ -21,7 +21,7 @@ include ../../../../Tools/mk/sdk.mk
 WORK     := work
 OBJ      := $(WORK)/o
 PROGRAMS := BootVars:bootvars SetChoices:setchoices HOn:hon HOff:hoff SysPaths:syspaths \
-            FontChange:fontchange Scrap:scrap
+            FontChange:fontchange Scrap:scrap IconChange:iconchange ClrMonitor:clrmonitor ThemeDefs:themedefs
 NAMES    := $(foreach p,$(PROGRAMS),$(firstword $(subst :, ,$(p))))
 
 .PHONY: all clean
