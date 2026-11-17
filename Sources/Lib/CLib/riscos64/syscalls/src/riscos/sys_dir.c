@@ -12,7 +12,7 @@
 
 enum {
 	P_CURRENT = 5, P_MKDIRAT = 8, P_REMOVEAT = 9, P_RENAMEAT = 10, P_LINK = 11,
-	P_SYMLINK = 12, P_READLINK = 13,
+	P_SYMLINK = 12, P_READLINK = 13, P_MAKENODE = 19,
 };
 
 #define D_READDIRECTORY 19   /* OS_Descriptor 19: getdents64's records */
@@ -90,8 +90,9 @@ hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, lon
 		return got;
 	}
 	case SYS_mknodat:
-		/* Devices and FIFOs on a disc: not in the VFS. */
-		return -ENOSYS;
+		/* FIFOs and files (OS_Path 19); devices, sockets and
+		 * directories are EPERM from the kernel. */
+		return path(P_MAKENODE, b, c, d, dirfd_of(a), 0, NULL);
 	default:
 		return -ENOSYS;
 	}

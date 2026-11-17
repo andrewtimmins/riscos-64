@@ -222,6 +222,7 @@ $(SDKDIR)/lib/libriscos.a: $(LAYER_OBJS)
 # SDK instead of KernelLib.
 
 tests: $(TESTOUT)/t_blend$(comma)e1f $(TESTOUT)/t_random$(comma)e1f $(TESTOUT)/portexec$(comma)e1f \
+       $(TESTOUT)/t_high$(comma)e1f \
        $(TESTOUT)/Example$(comma)e1f \
        $(addprefix $(TESTOUT)/posix/,$(addsuffix $(comma)e1f,$(POSIX_TESTS)))
 
@@ -236,6 +237,11 @@ $(TESTOUT)/portexec.elf: test/c/portexec $(SPECS) $(SDKDIR)/lib/libriscos.a
 $(TESTOUT)/t_random.elf: test/c/t_random $(SPECS) $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)
 	$(CC) $(CFLAGS) -x c -o $@ $<
+
+# t_high: a program linked above the 32-bit module area (-appspace-high).
+$(TESTOUT)/t_high.elf: test/c/t_high $(SPECS) $(SDKDIR)/lib/libriscos.a
+	@mkdir -p $(TESTOUT)
+	$(CC) $(CFLAGS) -appspace-high -x c -o $@ $<
 
 $(TESTOUT)/Example.elf: $(DEMO)/c/example $(SPECS) $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)

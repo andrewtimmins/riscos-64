@@ -48,9 +48,9 @@ PARK = (1000, 200)         # the pointer out of every crop (above the icon bar)
 DIR = "RAM::RamDisc0.$.RigW"
 TEXT = "".join("Line %03d: the quick brown fox jumps over the lazy dog %d\n" % (i, i * i)
                for i in range(1, 301))
-APPS = {"board": "FATFS::HardDisc.$.Apps", "emu": "HostFS::HostFS.$.Diversions"}
+APPS = {"board": "FatFS::HardDisc.$.Apps", "emu": "HostFS::HostFS.$.Diversions"}
 MODES = {"board": "X1920 Y1080 C16M", "emu": "X1024 Y768 C16M"}   # as each boots
-NETSURF = {"board": "FATFS::HardDisc.$.Apps.!NetSurf", "emu": "HostFS::HostFS.$.Apps.!NetSurf"}
+NETSURF = {"board": "FatFS::HardDisc.$.Apps.!NetSurf", "emu": "HostFS::HostFS.$.Apps.!NetSurf"}
 
 BY_HANDLE = """
 DIM B% 64

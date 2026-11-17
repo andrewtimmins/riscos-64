@@ -26,15 +26,15 @@ fi
 if [ $verified = 0 ]; then
   echo "RECEIVE NOT VERIFIED: $({ tr -d '\r' < $S/pi-during.log; tail -c +$((n0+1)) $L | tr -d '\r'; } | grep -a 'Receive:' | tail -1 | cut -c1-160)"; exit 1; fi
 echo "verified $bytes bytes, CRC $crc, in $(( $(date +%s) - t0 )) s"
-m=$(wc -c < $L); printf 'Copy FATFS::HardDisc.$.KERNEL8/IMG FATFS::HardDisc.$.KERNEL8/OLD ~CF\r' > /dev/ttyUSB0
+m=$(wc -c < $L); printf 'Copy FatFS::HardDisc.$.KERNEL8/IMG FatFS::HardDisc.$.KERNEL8/OLD ~CF\r' > /dev/ttyUSB0
 for i in $(seq 1 60); do sleep 2; tail -c +$((m+1)) $L | tr -d '\r' | grep -aq '^\*$\|could not' && break; done
-m=$(wc -c < $L); printf 'Copy RAM::RamDisc0.$.K FATFS::HardDisc.$.KERNEL8/IMG ~CF\r' > /dev/ttyUSB0
+m=$(wc -c < $L); printf 'Copy RAM::RamDisc0.$.K FatFS::HardDisc.$.KERNEL8/IMG ~CF\r' > /dev/ttyUSB0
 for i in $(seq 1 150); do sleep 2; tail -c +$((m+1)) $L | tr -d '\r' | grep -aq '^\*$\|could not' && break; done
 tail -c +$((m+1)) $L | tr -d '\r' | grep -aqiE 'could not|failed|full|no room|not found|error' && { echo "COPY FAILED: $(tail -c +$((m+1)) $L | tr -d '\r' | grep -aiE 'could not|failed|full|no room|not found|error|SD:' | head -2)"; exit 1; }
 # The file on the card must be the whole kernel: a card that was full (27/10,
 # three screenshots on a 48 MB partition) took a kernel cut short, and the
 # board did not boot.
-k=$(wc -c < $L); printf 'FileInfo FATFS::HardDisc.$.KERNEL8/IMG\r' > /dev/ttyUSB0; sleep 3
+k=$(wc -c < $L); printf 'FileInfo FatFS::HardDisc.$.KERNEL8/IMG\r' > /dev/ttyUSB0; sleep 3
 tail -c +$((k+1)) $L | tr -d '\r' | grep -av FileInfo | grep -aq "$(printf '%08X' $bytes)" || { echo "COPY NOT THE WHOLE KERNEL: $(tail -c +$((k+1)) $L | tr -d '\r' | grep -a 'KERNEL8' | head -1 | cut -c1-120)"; exit 1; }
 m=$(wc -c < $L); printf 'Reboot\r' > /dev/ttyUSB0
 until tail -c +$((m+1)) $L | grep -aq 'HAL_Init: USB power'; do sleep 2; done

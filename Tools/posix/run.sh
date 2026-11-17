@@ -10,7 +10,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$(cd "$1" && pwd); shift
 RD="timeout 120 $HERE/../pi/rd ${BOARD:-192.168.0.76}"
 LEDGER=/projects/riscos-64/.sdd/DesktopPort/progress.md
-R='FATFS::HardDisc.$.Scratch.POSIX'; P=/FATFS/HardDisc/Scratch/POSIX
+R='FatFS::HardDisc.$.Scratch.POSIX'; P=/FatFS/HardDisc/Scratch/POSIX
 TIMEOUT=${TIMEOUT:-30}
 mkdir -p "$OUT/results"
 exec 9>/projects/riscos-64/.sdd/DesktopPort/board.lock; flock 9
