@@ -290,6 +290,7 @@ MODULES  += ../../Sources/HWSupport/GPIO/$(WORK)/GPIO
 DESKBOOT := ../../Sources/SystemRes/DesktopBoot
 OSVER    := $(shell sed -n 's/^\#define OS_VERSION  *"\(.*\)"/\1/p' $(KERNEL)/h/version)
 boot: components
+	@$(MAKE) -s -C $(DESKBOOT)/Natives
 	@python3 -I $(TOOLS)/mkboot/mkboot --desktopboot $(DESKBOOT) --out '$(WORK)/disc/!Boot' \
 	   --zip $(ROOT)/../Reference/dl/HardDisc4.5.30.zip --nettime $(NETTIME)/$(WORK)/NetTime \
 	   --utility $(OSVER) --translator $(TRANSLATOR) --report $(WORK)/disc/rmensure \
