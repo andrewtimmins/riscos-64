@@ -488,9 +488,14 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		r[6] = dirfd_of(a); r[7] = e & AT_SYMLINK_NOFOLLOW;
 		return call(OS_Path, r);
 	case SYS_fchmod:
-	case SYS_fchown:
-		/* OS_Path changes a name's; there is no call for a descriptor's. */
-		return -ENOSYS;
+	case SYS_fchown: {
+		/* OS_Path 14 and 15 with no name: the object the descriptor R6
+		 * is open on. */
+		if (RISCOS_IS_SOCKET(a)) return -EINVAL;
+		__riscos_regs(r);
+		r[0] = n == SYS_fchmod ? 14 : 15; r[1] = 0; r[2] = b; r[3] = c; r[6] = a;
+		return (err = __riscos_call(OS_Path, r)) < 0 ? err : 0;
+	}
 	case SYS_utimensat:
 		return set_times(a, (const char *)b, (const struct timespec *)c, d);
 	case SYS_umask: {
