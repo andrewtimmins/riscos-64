@@ -21,12 +21,8 @@
 #include "syscall.h"
 #include "riscos.h"
 
-enum { D_CLOSE = 3, D_POLLCREATE = 10, D_POLLCONTROL = 11, D_POLLWAIT = 12 };
+enum { D_POLLCREATE = 10, D_POLLCONTROL = 11, D_POLLWAIT = 12, D_POLL = 28 };
 enum { P_LIMITS = 17 };
-
-/* PollControl's AddMany (R2 = 3): records laid out as PollWait's
- * events, one call for the whole set. */
-#define ADD_MANY 3
 
 /* Sets up to this many are copied on the stack; larger ones on the heap.
  * Linux's poll refuses a set beyond the task's soft RLIMIT_NOFILE with
@@ -62,16 +58,18 @@ static unsigned long open_most(void)
 	return (unsigned long)r[3];
 }
 
-/* poll: a queue made for the call, with every descriptor of the set in
- * it in one call (AddMany), sockets included; one wait; the events back
- * into the set.  The kernel's EPOLLIN, EPOLLOUT, EPOLLERR, EPOLLHUP and
- * EPOLLNVAL are POLLIN, POLLOUT, POLLERR, POLLHUP and POLLNVAL, the same
- * bits.  A descriptor that is not open is POLLNVAL and counted, as Linux
- * counts it; a negative one is passed over, as Linux passes it over. */
+/* poll: the whole set in one OS_Descriptor 28 (Poll), which waits
+ * without a descriptor of its own, so it works with every descriptor
+ * below the limit open, as Linux's does (a queue made for the call took
+ * one and failed EMFILE then: TestProg descriptors, 17/11/2026).  The
+ * kernel's EPOLLIN, EPOLLOUT, EPOLLERR, EPOLLHUP and EPOLLNVAL are POLLIN,
+ * POLLOUT, POLLERR, POLLHUP and POLLNVAL, the same bits.  A descriptor
+ * that is not open is POLLNVAL and counted, as Linux counts it; a
+ * negative one is passed over, as Linux passes it over. */
 static long poll_(struct pollfd *set, unsigned long count, long ns, const sigset_t *mask)
 {
 	struct record few[ON_STACK], *records = few;
-	long queue, got, ready = 0, e, added = 0, n = 0;
+	long e, ready = 0;
 	sigset_t was;
 
 	if (ns == -2) return -EINVAL;
@@ -79,43 +77,22 @@ static long poll_(struct pollfd *set, unsigned long count, long ns, const sigset
 		if (count > open_most()) return -EINVAL;
 		if ((records = malloc(count * sizeof *records)) == NULL) return -ENOMEM;
 	}
-	if ((e = descriptor(D_POLLCREATE, 0, 0, 0, 0, 0, &queue)) < 0) goto out;
-	for (unsigned long i = 0; i < count; i++) {
-		set[i].revents = 0;
-		if (set[i].fd < 0) continue;
-		records[n++] = (struct record){ (uint32_t)(set[i].events & (POLLIN | POLLOUT)),
-		                                (uint32_t)set[i].fd, i };
-	}
-	if (n != 0 && (e = descriptor(D_POLLCONTROL, queue, ADD_MANY, (long)records, n, 0, &added)) < 0)
-		goto closed;
-	/* Not open (or the same descriptor twice): EPOLLNVAL in the record. */
-	for (long i = 0; i < n; i++)
-		if (records[i].events == POLLNVAL) {
-			set[records[i].data].revents = POLLNVAL;
-			ready++;
+	for (unsigned long i = 0; i < count; i++)
+		records[i] = (struct record){ (uint32_t)(set[i].events & (POLLIN | POLLOUT)),
+		                              (uint32_t)set[i].fd, i };
+	/* ppoll's mask is set for the wait, not atomically with it. */
+	if (mask) __riscos_sys_signal(SYS_rt_sigprocmask, SIG_SETMASK, (long)mask, (long)&was, 8, 0, 0);
+	e = descriptor(D_POLL, (long)records, (long)count, ns, 0, 0, &ready);
+	if (mask) __riscos_sys_signal(SYS_rt_sigprocmask, SIG_SETMASK, (long)&was, 0, 8, 0, 0);
+	if (e == 0) {
+		ready = 0;
+		for (unsigned long i = 0; i < count; i++) {
+			set[i].revents = (short)(records[i].events &
+			                         (set[i].events | POLLERR | POLLHUP | POLLNVAL));
+			if (set[i].revents) ready++;
 		}
-	if (ready == 0) {
-		/* The events come back into the records, which are done with:
-		 * as many as were added can be ready. */
-		long room = added ? added : 1;
-		/* ppoll's mask is set for the wait, not atomically with it. */
-		if (mask) __riscos_sys_signal(SYS_rt_sigprocmask, SIG_SETMASK, (long)mask, (long)&was, 8, 0, 0);
-		e = descriptor(D_POLLWAIT, queue, (long)records, room, ns, 0, &got);
-		if (mask) __riscos_sys_signal(SYS_rt_sigprocmask, SIG_SETMASK, (long)&was, 0, 8, 0, 0);
-		if (e < 0) goto closed;
-		for (long i = 0; i < got; i++) {
-			unsigned long at = (unsigned long)records[i].data;
-			if (at < count) {
-				if (set[at].revents == 0) ready++;
-				set[at].revents |= (short)(records[i].events &
-				                           (set[at].events | POLLERR | POLLHUP | POLLNVAL));
-			}
-		}
+		e = ready;
 	}
-	e = ready;
-closed:
-	(void)descriptor(D_CLOSE, queue, 0, 0, 0, 0, NULL);
-out:
 	if (records != few) free(records);
 	return e;
 }
