@@ -146,8 +146,11 @@ static long dont_need(unsigned long at, unsigned long length)
 hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, long f)
 {
 	switch (n) {
-	case SYS_mmap:
+	case SYS_mmap: {
+		long locked = __riscos_mlock_map((unsigned long)b, d);   /* sys_mlock.c */
+		if (locked < 0) return locked;
 		return map(a, b, c, d, e, f);
+	}
 	case SYS_munmap:
 		if (a & 4095) return -EINVAL;
 		return vm(VM_RELEASE, a, b, 0, 0, 0, 0, NULL);
