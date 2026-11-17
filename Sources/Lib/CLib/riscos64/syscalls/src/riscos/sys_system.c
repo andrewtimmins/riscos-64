@@ -105,6 +105,70 @@ static long limits(long pid, long resource, const struct rlimit *new, struct rli
 	return 0;
 }
 
+/* A task's user and group ids (OS_Process 20 to 22; Kernel h.cred,
+ * Doc.Plans.Users): real, effective and saved, and up to 32 others, the
+ * task's own, every task the kernel starts being root's.  The kernel
+ * applies POSIX's rules for each call (Linux's, with the saved ids). */
+enum { PR_READIDS = 20, PR_SETIDS = 21, PR_SETGROUPS = 22 };
+enum { IDS_RES = 0, IDS_RE = 1, IDS_ONE = 2, IDS_GROUP = 4 };
+#define GROUPS_MAX 32
+
+/* The caller's ids into w (6 words, then the groups); the number of
+ * groups, or an error. */
+static long read_ids(unsigned w[6 + GROUPS_MAX])
+{
+	long r[10], e;
+	__riscos_regs(r);
+	r[0] = PR_READIDS; r[1] = 0; r[2] = (long)w; r[3] = (6 + GROUPS_MAX) * sizeof w[0];
+	if ((e = __riscos_call(OS_Process, r)) < 0) return e;
+	return r[0];
+}
+
+static long set_ids(long call, long real, long effective, long saved)
+{
+	long r[10];
+	__riscos_regs(r);
+	r[0] = PR_SETIDS; r[1] = call;
+	r[2] = (unsigned)real; r[3] = (unsigned)effective; r[4] = (unsigned)saved;
+	return __riscos_call(OS_Process, r);
+}
+
+/* getuid and the rest: which word, of the caller's six. */
+static long one_id(int which)
+{
+	unsigned w[6 + GROUPS_MAX];
+	long e = read_ids(w);
+	return e < 0 ? e : (long)w[which];
+}
+
+static long three_ids(int first, unsigned *a, unsigned *b, unsigned *c)
+{
+	unsigned w[6 + GROUPS_MAX];
+	long e = read_ids(w);
+	if (e < 0) return e;
+	*a = w[first]; *b = w[first + 1]; *c = w[first + 2];
+	return 0;
+}
+
+static long get_groups(long size, unsigned *list)
+{
+	unsigned w[6 + GROUPS_MAX];
+	long n = read_ids(w);
+	if (n < 0 || size == 0) return n;
+	if (size < n) return -EINVAL;
+	memcpy(list, w + 6, (size_t)n * sizeof w[0]);
+	return n;
+}
+
+static long set_groups(long count, const unsigned *list)
+{
+	long r[10];
+	if (count < 0 || count > GROUPS_MAX) return -EINVAL;
+	__riscos_regs(r);
+	r[0] = PR_SETGROUPS; r[1] = count; r[2] = (long)list;
+	return __riscos_call(OS_Process, r);
+}
+
 hidden long __riscos_sys_system(long n, long a, long b, long c, long d, long e, long f)
 {
 	(void)e; (void)f;
@@ -113,21 +177,31 @@ hidden long __riscos_sys_system(long n, long a, long b, long c, long d, long e, 
 		return system_info((struct sysinfo *)a);
 	case SYS_uname:
 		return name((struct utsname *)a);
-	case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid:
-		return 0;
-	case SYS_getresuid: case SYS_getresgid:
-		*(unsigned *)a = *(unsigned *)b = *(unsigned *)c = 0;
-		return 0;
-	case SYS_setuid: case SYS_setgid: case SYS_setfsuid: case SYS_setfsgid:
-		return a == 0 ? 0 : -EPERM;
-	case SYS_setreuid: case SYS_setregid:
-		return (a == 0 || a == -1) && (b == 0 || b == -1) ? 0 : -EPERM;
-	case SYS_setresuid: case SYS_setresgid:
-		return (a == 0 || a == -1) && (b == 0 || b == -1) && (c == 0 || c == -1) ? 0 : -EPERM;
+	case SYS_getuid: return one_id(0);
+	case SYS_geteuid: return one_id(1);
+	case SYS_getgid: return one_id(3);
+	case SYS_getegid: return one_id(4);
+	case SYS_getresuid:
+		return three_ids(0, (unsigned *)a, (unsigned *)b, (unsigned *)c);
+	case SYS_getresgid:
+		return three_ids(3, (unsigned *)a, (unsigned *)b, (unsigned *)c);
+	case SYS_setuid: return set_ids(IDS_ONE, a, -1, -1);
+	case SYS_setgid: return set_ids(IDS_ONE | IDS_GROUP, a, -1, -1);
+	case SYS_setreuid: return set_ids(IDS_RE, a, b, -1);
+	case SYS_setregid: return set_ids(IDS_RE | IDS_GROUP, a, b, -1);
+	case SYS_setresuid: return set_ids(IDS_RES, a, b, c);
+	case SYS_setresgid: return set_ids(IDS_RES | IDS_GROUP, a, b, c);
+	case SYS_setfsuid:
+		/* No filesystem ids: they are the effective ones, and setfsuid
+		 * changes nothing and gives them, as Linux does for a caller
+		 * that may not change them. */
+		return one_id(1);
+	case SYS_setfsgid:
+		return one_id(4);
 	case SYS_getgroups:
-		return 0;
+		return get_groups(a, (unsigned *)b);
 	case SYS_setgroups:
-		return a == 0 ? 0 : -EPERM;
+		return set_groups(a, (const unsigned *)b);
 	case SYS_prlimit64:
 		return limits(a, b, (const struct rlimit *)c, (struct rlimit *)d);
 	case SYS_getrlimit:

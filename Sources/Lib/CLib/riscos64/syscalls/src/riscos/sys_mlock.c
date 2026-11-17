@@ -8,12 +8,19 @@
  * and the locked ranges are kept, so that msync's MS_INVALIDATE is EBUSY
  * on them (POSIX: "Memory Locking", msync).  They are the task's own:
  * kept with the task's id, a Fork's child, which POSIX says does not
- * inherit them, finds them not its own and starts with none. */
+ * inherit them, finds them not its own and starts with none.
+ *
+ * A task that is not root (Kernel h.cred) locks within RLIMIT_MEMLOCK,
+ * as Linux's CAP_IPC_LOCK rule (mm/mlock.c, mm/mmap.c): none at all if it
+ * is 0 (EPERM), and ENOMEM for mlock and mlockall's MCL_CURRENT past it;
+ * a mapping that will be locked (MAP_LOCKED, or once MCL_FUTURE is set)
+ * past it is mmap's EAGAIN. */
 
 #define _GNU_SOURCE
 #include <errno.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include "syscall.h"
 #include "lock.h"
 #include "riscos.h"
@@ -140,6 +147,71 @@ static long add_all(void)
 	return 0;
 }
 
+/* The soft RLIMIT_MEMLOCK of a task that is not root, or RLIM_INFINITY
+ * for root, or for one with no limit. */
+static unsigned long lock_limit(void)
+{
+	struct rlimit rl;
+	if (__syscall(SYS_geteuid) == 0) return RLIM_INFINITY;
+	if (__syscall(SYS_prlimit64, 0, RLIMIT_MEMLOCK, 0, &rl) < 0) return RLIM_INFINITY;
+	return rl.rlim_cur;
+}
+
+/* Under the lock: the bytes the ranges hold. */
+static unsigned long locked_bytes(void)
+{
+	unsigned long n = 0;
+	for (unsigned i = 0; i < locked.count; i++)
+		n += locked.run[i].end - locked.run[i].base;
+	return n;
+}
+
+/* Under the lock: base to end's bytes that no range holds yet. */
+static unsigned long new_bytes(unsigned long base, unsigned long end)
+{
+	unsigned long n = end - base;
+	for (unsigned i = 0; i < locked.count; i++) {
+		unsigned long b = locked.run[i].base > base ? locked.run[i].base : base;
+		unsigned long e = locked.run[i].end < end ? locked.run[i].end : end;
+		if (e > b) n -= e - b;
+	}
+	return n;
+}
+
+/* Every byte mapped now: application space and the private range. */
+static long mapped_bytes(unsigned long *total)
+{
+	unsigned long at = VM_BASE, limit = app_limit();
+	long q[10], e;
+
+	*total = limit > APP_BASE ? limit - APP_BASE : 0;
+	while (at < VM_END) {
+		unsigned long end;
+		if ((e = query(at, q)) < 0) return e;
+		end = (unsigned long)q[2] + (unsigned long)q[3];
+		if (end <= at) break;
+		if (q[0] != 0) *total += end - at;
+		at = end;
+	}
+	return 0;
+}
+
+hidden long __riscos_mlock_map(unsigned long length, long flags)
+{
+	unsigned long limit = lock_limit(), have;
+	int future;
+
+	if (limit == RLIM_INFINITY) return 0;
+	LOCK(lock);
+	own();
+	future = locked.future;
+	have = locked_bytes();
+	UNLOCK(lock);
+	if (!(flags & MAP_LOCKED) && !future) return 0;
+	length = (length + PAGE - 1) & ~(PAGE - 1);
+	return have + length > limit ? -EAGAIN : 0;
+}
+
 hidden int __riscos_mlocked(unsigned long at, unsigned long length)
 {
 	unsigned long end = at + length;
@@ -156,7 +228,7 @@ hidden int __riscos_mlocked(unsigned long at, unsigned long length)
 
 hidden long __riscos_sys_mlock(long n, long a, long b, long c)
 {
-	unsigned long base = (unsigned long)a & ~(PAGE - 1), end;
+	unsigned long base = (unsigned long)a & ~(PAGE - 1), end, limit = RLIM_INFINITY;
 	long e = 0;
 
 	switch (n) {
@@ -168,10 +240,13 @@ hidden long __riscos_sys_mlock(long n, long a, long b, long c)
 		if (end < (unsigned long)a) return -ENOMEM;
 		end = (end + PAGE - 1) & ~(PAGE - 1);
 		if (end == base) return 0;
+		if (n != SYS_munlock && (limit = lock_limit()) == 0) return -EPERM;
 		if ((e = mapped(base, end)) < 0) return e;
 		LOCK(lock);
 		own();
 		if (n == SYS_munlock) remove_run(base, end);
+		else if (limit != RLIM_INFINITY && locked_bytes() + new_bytes(base, end) > limit)
+			e = -ENOMEM;
 		else e = add_run(base, end);
 		UNLOCK(lock);
 		return e;
@@ -180,6 +255,12 @@ hidden long __riscos_sys_mlock(long n, long a, long b, long c)
 		if (a == 0 || (a & ~(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)) ||
 		    !(a & (MCL_CURRENT | MCL_FUTURE)))
 			return -EINVAL;
+		if ((limit = lock_limit()) == 0) return -EPERM;
+		if ((a & MCL_CURRENT) && limit != RLIM_INFINITY) {
+			unsigned long total;
+			if ((e = mapped_bytes(&total)) < 0) return e;
+			if (total > limit) return -ENOMEM;
+		}
 		LOCK(lock);
 		own();
 		if (a & MCL_CURRENT) e = add_all();

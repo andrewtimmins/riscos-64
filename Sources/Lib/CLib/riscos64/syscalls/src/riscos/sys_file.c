@@ -28,7 +28,8 @@ enum {
 };
 
 /* OS_Path's reasons used here. */
-enum { P_OPENAT = 6, P_STATAT = 7, P_CHANGEMODE = 14, P_CHANGEOWNER = 15, P_SETTIMES = 16 };
+enum { P_OPENAT = 6, P_STATAT = 7, P_CHANGEMODE = 14, P_CHANGEOWNER = 15, P_SETTIMES = 16,
+       P_ACCESS = 18 };
 
 /* The flags OS_Path's Open and OS_Descriptor's makers know (Kernel
  * h.descriptor); they are Linux's AArch64 values. */
@@ -344,17 +345,19 @@ static long io_control(long fd, unsigned long request, void *arg)
 	}
 }
 
+/* faccessat and faccessat2: OS_Path 18, which checks the mode and owner
+ * Stat gives against the caller's real ids, or with AT_EACCESS its
+ * effective ones (Kernel h.cred), so musl's fork for AT_EACCESS is not
+ * needed: faccessat2 is tried first and answers. */
 static long access_at(long dirfd, const char *name, long mode, long flags)
 {
-	struct kstat st;
-	long e = stat_at(dirfd, name, &st, flags & AT_SYMLINK_NOFOLLOW);
+	long r[10];
 
-	if (e < 0) return e;
-	/* There is one user, so the owner's bits are the ones that count. */
-	if ((mode & R_OK) && !(st.st_mode & 0400)) return -EACCES;
-	if ((mode & W_OK) && !(st.st_mode & 0200)) return -EACCES;
-	if ((mode & X_OK) && !(st.st_mode & 0111)) return -EACCES;
-	return 0;
+	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EACCESS)) return -EINVAL;
+	__riscos_regs(r);
+	r[0] = P_ACCESS; r[1] = (long)name; r[2] = mode;
+	r[6] = dirfd_of(dirfd); r[7] = flags;
+	return call(OS_Path, r);
 }
 
 /* utimensat and futimens (a NULL name: the object fd is open on).
