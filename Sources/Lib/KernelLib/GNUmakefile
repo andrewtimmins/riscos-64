@@ -39,8 +39,12 @@ OS_ALLOWED := main
 # Standard C, and the C runtime.
 SOURCES  := string format sprintf stdout strtol qsort abs malloc assert abort \
             runtime start errno time threads mtx cnd once tss exit getenv signal fileio stdiofile termios mman posix \
-            bands
-OBJECTS  := $(OS_OBJECTS) $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/errnos.o
+            bands userdb
+OBJECTS  := $(OS_OBJECTS) $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/errnos.o \
+            $(OBJ)/crypt_sha512.o
+
+# sha512-crypt: musl's own source, unchanged (h.crypt; Doc.Plans.Users2, 4.2).
+MUSL_CRYPT := ../CLib/upstream/src/crypt/crypt_sha512.c
 
 # The OS's SWI numbers (swinums_os.h, -n) and each OS error's errno
 # (errnos.c, -e; Doc.Interface.Programs, rule 3) come from the kernel's SWI
@@ -67,6 +71,11 @@ $(INC)/swinums_os.h: $(OS_SWIS) $(SWIGEN)
 $(OBJ)/%.o: c/% | headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# musl's warnings are musl's: two its own build does not ask for.
+$(OBJ)/crypt_sha512.o: $(MUSL_CRYPT) | headers
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -Wno-sign-compare -Wno-missing-braces -c -o $@ $<
 
 $(SWIGEN): FORCE
 	@$(MAKE) -s -C $(TOOLS)
