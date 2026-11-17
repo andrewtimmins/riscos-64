@@ -25,8 +25,8 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := vdu vdu5 font vars palette plot ecf hline blockcopy tile pointer sprite ttr putscaled modes legacymodes shown swis driver banks output splash logo name
-OBJECTS  := $(OBJ)/VDUHdr.o $(OBJ)/vector.s.o \
+SOURCES  := vdu vdu5 font vars palette plot ecf hline blockcopy tile pointer sprite ttr putscaled modes legacymodes shown swis driver banks output splash splashlook
+OBJECTS  := $(OBJ)/VDUHdr.o $(OBJ)/vector.s.o $(OBJ)/splashart.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -35,7 +35,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/i
 # relinked when one of them has changed.
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools clean preview FORCE
 .SECONDARY:
 
 all: $(WORK)/VDU
@@ -66,6 +66,57 @@ $(OBJ)/vector.s.o: s/vector
 
 $(OBJ)/%.o: c/% $(OBJ)/VDUHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# --- the boot splash's art (c.splashlook, mksplash) ----------------------
+#
+# Made on the build machine, by the Font Manager's own outline code from
+# RISC OS's Trinity fonts and out of the Ursula theme's sprites, because
+# the splash is up long before the Font Manager or the sprite code can be
+# called (mksplash/c/mksplash; Doc.Interface.Boot, section 6).  The host
+# tool compiles the Font Manager's c.outlines, c.raster and c.encoding
+# against mksplash's own kernel.h and swis.h (mksplash/c/riscos); its
+# headers are kept apart from the module's, whose h.font is the system
+# font's.
+HOSTCC     ?= cc
+HOSTCFLAGS := -std=gnu11 -O2 -Wall -Wextra -Wno-format-truncation
+FONTMGR    := ../Fonts/FontManager
+KERNEL_H   := ../../../Kernel/h
+HOST       := $(WORK)/host
+SPLASH_FONTS   := $(FONTMGR)/Resources/UK/Fonts
+SPLASH_SPRITES := ../../../Desktop/Wimp/Resources/Ursula/Sprites22,ff9
+MKSPLASH_SRC   := mksplash/c/mksplash mksplash/c/riscos $(FONTMGR)/c/outlines \
+                  $(FONTMGR)/c/raster $(FONTMGR)/c/encoding
+HOST_HEADERS   := $(wildcard mksplash/h/*) h/splashlook $(FONTMGR)/h/font $(KERNEL_H)/version
+
+$(HOST)/inc/.made: $(HOST_HEADERS)
+	@mkdir -p $(HOST)/inc
+	@for h in $(HOST_HEADERS); do \
+	   ln -sf "$$(cd "$$(dirname "$$h")" && pwd)/$$(basename "$$h")" \
+	          "$(HOST)/inc/$$(basename "$$h").h"; \
+	 done
+	@touch $@
+
+$(HOST)/mksplash: $(MKSPLASH_SRC) $(HOST)/inc/.made
+	$(HOSTCC) $(HOSTCFLAGS) -I$(HOST)/inc $(foreach f,$(MKSPLASH_SRC),-x c $(f)) -o $@
+
+$(WORK)/splashart.c: $(HOST)/mksplash $(wildcard $(SPLASH_FONTS)/Trinity/*/*) $(SPLASH_SPRITES)
+	$(HOST)/mksplash $(SPLASH_FONTS) $(SPLASH_SPRITES) $@
+
+$(OBJ)/splashart.o: $(WORK)/splashart.c | libraries headers
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+# gmake preview: the splash drawn on the build machine by c.splashlook from
+# the same art, at PREVIEW_SIZE with PREVIEW_STATUS, into work/preview.ppm.
+PREVIEW_SIZE   ?= 1920 1080
+PREVIEW_STATUS ?= Starting modules: 12 of 33, FileSwitch
+
+$(HOST)/splashpreview: mksplash/c/preview c/splashlook $(WORK)/splashart.c $(HOST)/inc/.made
+	$(HOSTCC) $(HOSTCFLAGS) -I$(HOST)/inc -x c mksplash/c/preview -x c c/splashlook \
+	          -x c $(WORK)/splashart.c -o $@
+
+preview: $(HOST)/splashpreview
+	$(HOST)/splashpreview $(WORK)/preview.ppm $(PREVIEW_SIZE) 1 3 "$(PREVIEW_STATUS)"
 
 $(WORK)/VDU.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJECTS) $(LIBRARIES) \
