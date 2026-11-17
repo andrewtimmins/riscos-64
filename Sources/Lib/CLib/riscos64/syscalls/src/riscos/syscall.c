@@ -23,7 +23,7 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 	case SYS_fadvise64: case SYS_getxattr: case SYS_lgetxattr: case SYS_fgetxattr:
 	case SYS_setxattr: case SYS_lsetxattr: case SYS_fsetxattr: case SYS_listxattr:
 	case SYS_llistxattr: case SYS_flistxattr: case SYS_removexattr: case SYS_lremovexattr:
-	case SYS_fremovexattr:
+	case SYS_fremovexattr: case SYS_splice: case SYS_tee: case SYS_vmsplice:
 		return __riscos_sys_file(n, a, b, c, d, e, f);
 	case SYS_getdents64: case SYS_getcwd: case SYS_chdir: case SYS_fchdir: case SYS_mkdirat:
 	case SYS_unlinkat: case SYS_renameat: case SYS_renameat2: case SYS_linkat:
