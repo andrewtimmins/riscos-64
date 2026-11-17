@@ -13,7 +13,7 @@ $RD "PerfTest Drag 1100 820 -599 299 50" | grep -v "^Pointer at"
 $RD "Filer_CloseDir Resources:\$.Apps" >/dev/null; sleep 1
 $RD "PerfTest Redraw"
 $RD "PerfTest Command Cat Resources:\$.Resources" | tail -1
-$RD "PerfTest Command Copy FatFS::HardDisc.\$.Perf6M RAM::RamDisc0.\$.Perf6M ~CF" | tail -1
+$RD "PerfTest Command Copy ADFS::HardDisc.\$.Perf6M RAM::RamDisc0.\$.Perf6M ~CF" | tail -1
 $RD "PerfTest Font Trinity.Medium 10"
 $RD "PerfTest Sprite 10"
 $RD "PerfTest Edit"

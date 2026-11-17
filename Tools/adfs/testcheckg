@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""testcheckg: checkg's repairs, proved on deliberately damaged G discs.
+
+  testcheckg [workdir]
+
+Makes a small G disc on the host (Tools.adfs gdisc: directories, files,
+a file of two names through a link node, extended attributes on a file,
+a directory and the linked file), then for each kind of damage
+Doc.Interface.Discs, "The checker", says is mended: a copy of the disc,
+damaged; checkg without --repair must find it and change no byte;
+checkg --repair must mend it and the disc must then check good, with
+every file that should be left still there and the same.  Never a card:
+images only.  Exit status 0 when every case passes.
+"""
+import hashlib
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import gdisc  # noqa: E402
+
+MIB = 1024 * 1024
+CHECKG = os.path.join(HERE, "checkg")
+
+
+def make(path):
+    with open(path, "w+b") as f:
+        f.truncate(64 * MIB)
+        w = gdisc.Writer(f, 0)
+        w.format(64 * MIB // gdisc.SECTOR, "Damage")
+        root = w.root_dir
+        a = w.add_dir(root, "A", 0)
+        b = w.add_dir(a, "B", 0)
+        for i in range(20):
+            w.add_file(a, "File%02d" % i, bytes([i]) * (1000 * i + 1), 0xFFF, 0)
+        w.add_file(b, "Deep", b"deep" * 3000, 0xFFD, 0)
+        w.add_file(root, "Lost", b"lost" * 5000, 0xFFD, 0)
+        w.add_file(root, "Gone", b"gone" * 5000, 0xFFD, 0)
+        w.add_file(root, "Tagged", b"tagged", 0xFFF, 0)
+        w.add_xattrs(root.entries["Tagged"], {b"user.colour": b"red",
+                                              b"user.mime_type": b"text/plain"})
+        w.add_xattrs(root.entries["A"], {b"user.dir": b"yes"})
+        # A file of two names: a link node, and two kind 3 entries.
+        data = b"linked" * 400
+        addr = w.alloc(len(data))
+        w.object_write(addr, data)
+        node = w.alloc(80)
+        e = gdisc.GEntry(len(data), addr, 0xFFF, gdisc.KIND_FILE, 0o100644,
+                         gdisc.ATTR_R | gdisc.ATTR_W, 0, links=2)
+        xa = gdisc.xattr_encode({b"user.linked": b"both names"})
+        xaddr = w.alloc(len(xa))
+        w.object_write(xaddr, xa)
+        raw = bytearray(80)
+        raw[0:4] = b"Node"
+        struct.pack_into("<I", raw, 8, xaddr)
+        raw[16:80] = e.encode(0, 0)
+        struct.pack_into("<H", raw, 16 + 62, gdisc.FLAG_XATTR)
+        struct.pack_into("<I", raw, 4, gdisc.crc32c(bytes(raw)))
+        w.object_write(node, bytes(raw))
+        for parent, name in ((root, "One"), (b, "Two")):
+            parent.add(name, gdisc.GEntry(0, node, 0, gdisc.KIND_LINKED, 0, 0, 0, links=0))
+        w.finish()
+
+
+def checker(path, repair=False):
+    f = open(path, "r+b" if repair else "rb")
+    c = gdisc.Checker(f, 0).load()
+    c.check_map()
+    c.check_tree()
+    return f, c
+
+
+def entry_raw(c, dir_address, name):
+    """(directory bytes, entry offset in them) for name."""
+    size = struct.unpack_from("<I", c.object_read(dir_address, 32), 8)[0]
+    b = bytearray(c.object_read(dir_address, size))
+    entries_at = struct.unpack_from("<H", b, 2)[0]
+    count = struct.unpack_from("<I", b, 12)[0]
+    heap_at = entries_at + count * 64
+    for i in range(count):
+        at = entries_at + i * 64
+        name_at, nlen = struct.unpack_from("<IH", b, at + 56)
+        if b[heap_at + name_at:heap_at + name_at + nlen] == name.encode():
+            return b, at
+    raise gdisc.Fail("no %s" % name)
+
+
+def address_of(c, dir_address, name):
+    b, at = entry_raw(c, dir_address, name)
+    return struct.unpack_from("<I", b, at + 8)[0]
+
+
+def dir_named(c, path):
+    a = c.root
+    for part in path:
+        a = address_of(c, a, part)
+    return a
+
+
+def remove_entry(c, dir_address, name):
+    """An entry taken out of its directory as a crash half way through a
+    delete would: the directory written, the object not freed."""
+    b, at = entry_raw(c, dir_address, name)
+    i = (at - struct.unpack_from("<H", b, 2)[0]) // 64
+    c.drop = {dir_address: {i}}
+    c.strip = {}
+    c.rewrite_dir(dir_address, {i}, set())
+
+
+def free_in_map(c, address):
+    """An object marked free in both copies of the map, as if a delete had
+    freed it and the directory write had not happened."""
+    fid = (address >> 8) & 0x1FFFFF
+    c.claimed = {k: v for k, v in c.fragments.items() if k != fid}
+    c.claimed.update({1: [], 2: []})
+    c.lost = [fid]
+    c.unsure = []
+    c.notes = []
+    c.rewrite_map()
+
+
+def zone_with_free(c):
+    for z, frags in enumerate(c.zone_frags):
+        if sum(1 for f in frags if f[2] is None) >= 1:
+            return z
+    raise gdisc.Fail("no zone with free space")
+
+
+def write_zone(c, z, raw):
+    raw = bytearray(raw)
+    raw[0] = gdisc.zone_check(raw)
+    for copy in (0, 1):
+        c.write(c.map_start + copy * c.nzones * c.sector + z * c.sector, bytes(raw))
+
+
+def damage_free_chain_zero(c):
+    z = zone_with_free(c)
+    raw = bytearray(c.map[z * c.sector:(z + 1) * c.sector])
+    gdisc.put_bits(raw, 8, 0, c.free_bits)
+    write_zone(c, z, raw)
+
+
+def damage_free_chain_mid(c):
+    z = zone_with_free(c)
+    raw = bytearray(c.map[z * c.sector:(z + 1) * c.sector])
+    first = [f for f in c.zone_frags[z] if f[2] is None][0]
+    gdisc.put_bits(raw, 8, first[0] + 3 - 8, c.free_bits)  # into the middle of it
+    write_zone(c, z, raw)
+
+
+def damage_node_count(c, count):
+    node = address_of(c, c.root, "One")
+    raw = bytearray(c.object_read(node, 80))
+    struct.pack_into("<I", raw, 16 + 28, count)
+    struct.pack_into("<I", raw, 4, 0)
+    struct.pack_into("<I", raw, 4, gdisc.crc32c(bytes(raw)))
+    c.object_write(node, bytes(raw))
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            piece = f.read(MIB)
+            if not piece:
+                return h.hexdigest()
+            h.update(piece)
+
+
+def run(args):
+    p = subprocess.run([sys.executable, CHECKG] + args, capture_output=True, text=True)
+    return p.returncode, p.stdout
+
+
+def listing(path):
+    with open(path, "rb") as f:
+        c = gdisc.Checker(f, 0).load()
+        c.check_map()
+        return gdisc.disc_listing(c, True), c.free_bits_total * c.bpmb
+
+
+def listing_free(path):
+    with open(path, "rb") as f:
+        c = gdisc.Checker(f, 0).load()
+        c.check_map()
+        return None, c.free_bits_total * c.bpmb
+
+
+CASES = []
+
+
+def case(name, gone=(), more_free=False, attrs=None):
+    def wrap(fn):
+        CASES.append((name, fn, set(gone), more_free, attrs))
+        return fn
+    return wrap
+
+
+@case("lost object (an entry taken out, the object not freed)", gone={"Lost"},
+      more_free=True)
+def _lost(c):
+    remove_entry(c, c.root, "Lost")
+
+
+@case("lost directory with files in it", gone={"A.B", "A.B.Deep", "A.B.Two"},
+      more_free=True)
+def _lost_dir(c):
+    remove_entry(c, dir_named(c, ["A"]), "B")
+
+
+@case("entry leading to a freed object", gone={"Gone"})
+def _dangling(c):
+    free_in_map(c, address_of(c, c.root, "Gone"))
+
+
+@case("entry leading to a freed directory", gone={"A.B", "A.B.Deep", "A.B.Two"})
+def _dangling_dir(c):
+    free_in_map(c, dir_named(c, ["A", "B"]))
+
+
+@case("name of a linked file leading to a freed link node", gone={"One", "A.B.Two"})
+def _dangling_node(c):
+    free_in_map(c, address_of(c, c.root, "One"))
+
+
+@case("extended attributes freed under their file", attrs=("Tagged", {}))
+def _dangling_xattr(c):
+    b, at = entry_raw(c, c.root, "Tagged")
+    entries_at = struct.unpack_from("<H", b, 2)[0]
+    heap_at = entries_at + struct.unpack_from("<I", b, 12)[0] * 64
+    name_at, nlen = struct.unpack_from("<IH", b, at + 56)
+    free_in_map(c, struct.unpack_from("<I", b, heap_at + name_at + nlen)[0])
+
+
+@case("link count too high (5 for 2 names)")
+def _count_high(c):
+    damage_node_count(c, 5)
+
+
+@case("link count too low (1 for 2 names)")
+def _count_low(c):
+    damage_node_count(c, 1)
+
+
+@case("zone's free chain lost (link 0)")
+def _chain_zero(c):
+    damage_free_chain_zero(c)
+
+
+@case("zone's free chain into the middle of a fragment")
+def _chain_mid(c):
+    damage_free_chain_mid(c)
+
+
+@case("one copy of the map broken")
+def _copy(c):
+    raw = bytearray(c.map[0:c.sector])
+    raw[100] ^= 0x55
+    c.write(c.map_start + c.nzones * c.sector, bytes(raw))
+
+
+@case("everything at once", gone={"Lost", "Gone"}, more_free=True)
+def _all(c):
+    remove_entry(c, c.root, "Lost")
+    f2 = gdisc.Checker(c.f, 0).load()
+    f2.check_map()
+    f2.check_tree()
+    free_in_map(f2, address_of(f2, f2.root, "Gone"))
+    f3 = gdisc.Checker(c.f, 0).load()
+    f3.check_map()
+    f3.check_tree()
+    damage_node_count(f3, 7)
+    damage_free_chain_zero(f3)
+
+
+def main():
+    work = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="testcheckg")
+    os.makedirs(work, exist_ok=True)
+    good = os.path.join(work, "good.img")
+    make(good)
+    rc, out = run([good])
+    if rc != 0:
+        print(out)
+        print("testcheckg: FAILED: the undamaged disc does not check good")
+        return 1
+    before, free_before = listing(good)
+    print("testcheckg: undamaged disc good: %d objects, %d bytes free" %
+          (len(before), free_before))
+    rc, out = run([good, "--repair"])
+    if rc != 0 or "repaired" in out:
+        print(out)
+        print("testcheckg: FAILED: --repair changed a good disc")
+        return 1
+    failed = 0
+    for n, (name, damage, gone, more_free, attrs) in enumerate(CASES):
+        img = os.path.join(work, "case%02d.img" % n)
+        shutil.copyfile(good, img)
+        f, c = checker(img, True)
+        damage(c)
+        f.close()
+        problems = []
+        h = sha(img)
+        rc, out = run([img])
+        if rc == 0:
+            problems.append("checkg found nothing")
+        if sha(img) != h:
+            problems.append("checkg without --repair changed the image")
+        found = [x for x in out.splitlines() if "FAILED" in x]
+        rc2, out2 = run([img, "--repair"])
+        if rc2 != 0:
+            problems.append("--repair left it broken:\n" + out2)
+        rc3, out3 = run([img])
+        if rc3 != 0:
+            problems.append("a third check fails:\n" + out3)
+        after, free_after = listing(img)
+        want = {k: v for k, v in before.items() if k not in gone}
+        for k in sorted(set(want) | set(after)):
+            if k not in after:
+                problems.append("%s is missing after the repair" % k)
+            elif k not in want:
+                problems.append("%s is there and should not be" % k)
+            elif after[k] != want[k] and not (attrs and k == attrs[0]):
+                problems.append("%s differs after the repair" % k)
+        if attrs:
+            k, value = attrs
+            if after.get(k) is None or after[k][2] != value:
+                problems.append("%s's extended attributes are %r, not %r" %
+                                (k, after.get(k) and after[k][2], value))
+        if more_free and free_after <= free_before:
+            problems.append("no space came back (%d free, was %d)" % (free_after, free_before))
+        print("testcheckg: %-58s %s (%d found, %d repairs)" %
+              (name, "FAILED" if problems else "ok", len(found),
+               out2.count("repaired:")))
+        for p in problems:
+            print("testcheckg:     " + p)
+        failed += bool(problems)
+    # A directory that cannot be read: what is under it cannot be told
+    # from what is lost, so a repair frees nothing and lowers no count.
+    img = os.path.join(work, "unsure.img")
+    shutil.copyfile(good, img)
+    f, c = checker(img, True)
+    remove_entry(c, c.root, "Lost")
+    b_addr = dir_named(c, ["A", "B"])
+    size = struct.unpack_from("<I", c.object_read(b_addr, 32), 8)[0]
+    raw = bytearray(c.object_read(b_addr, size))
+    raw[size - 4] ^= 0xFF                    # written half way
+    c.object_write(b_addr, bytes(raw))
+    f.close()
+    _, free_was = listing_free(img)
+    rc2, out2 = run([img, "--repair"])
+    _, free_now = listing_free(img)
+    problems = []
+    if rc2 == 0:
+        problems.append("--repair says a disc with a broken directory is good")
+    if free_now != free_was:
+        problems.append("space was freed (%d, was %d) with a directory unread" %
+                        (free_now, free_was))
+    if "lost objects are left as they are" not in out2:
+        problems.append("it did not say why lost objects were left")
+    if "made 1" in out2:
+        problems.append("a link count was lowered with a directory unread")
+    print("testcheckg: %-58s %s" % ("broken directory: nothing freed, no count lowered",
+                                     "FAILED" if problems else "ok"))
+    for p in problems:
+        print("testcheckg:     " + p)
+    failed += bool(problems)
+    print("testcheckg: %d cases, %d failed" % (len(CASES) + 1, failed))
+    return 1 if failed else 0
+
+
+sys.exit(main())
