@@ -1,0 +1,78 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# The native Configure plug-ins (ReadMe): work/Configure/!<name>, for
+# !Boot.RO800Hook.Res.Configure (Tools.mkboot puts them there).
+
+include ../../../../Tools/mk/aarch64.mk
+include ../../../../Tools/mk/sdk.mk
+
+WORK     := work
+OBJ      := $(WORK)/o
+OUT      := $(WORK)/Configure
+WIFI     := ../../../Networking/WiFi
+BT       := ../../../HWSupport/Bluetooth
+TRYBOOT  := ../../../Programmer/TryBoot
+
+.PHONY: all clean
+.SECONDARY:
+
+all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f $(WORK)/stubs
+
+$(WORK)/inc/plugin.h: h/plugin
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(SDK_LIBC)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+
+$(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates &: mkres
+	@python3 -I mkres $(WORK)/res > /dev/null
+
+define page
+$(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/plugin.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $$@ $(OBJ)/$(2).o $(OBJ)/plugin.o
+
+$(OUT)/!$(1)/!RunImage,e1f: $(WORK)/$(1).elf $(WORK)/res/$(1)/Templates $(1)/!Run,feb $(1)/Messages
+	@mkdir -p $(OUT)/!$(1)
+	$(CROSS)strip -o $$@ $$<
+	cp $(1)/!Run,feb $(1)/Messages $(WORK)/res/$(1)/Templates $(WORK)/res/$(1)/CoSprite $(OUT)/!$(1)/
+	mv $(OUT)/!$(1)/CoSprite $(OUT)/!$(1)/CoSprite,ff9
+	mv $(OUT)/!$(1)/Templates $(OUT)/!$(1)/Templates,fec
+	mv $(OUT)/!$(1)/Messages $(OUT)/!$(1)/Messages,fff
+endef
+$(eval $(call page,BootLoader,bootloader))
+$(eval $(call page,UnixSetup,unixsetup))
+
+# The kernel's *TryBoot, which !BootLoader loads if it is not there.
+# The Wi-Fi and Bluetooth entries: the ROM programs' Messages and sprites,
+# so Configure lists them, and a !Run that starts the ROM's.
+$(WORK)/stubs: $(TRYBOOT)/$(WORK)/TryBoot WiFiSetup/!Run,feb BTSetup/!Run,feb \
+              $(WIFI)/Resources/Setup/Messages $(WIFI)/$(WORK)/Sprites,ff9 \
+              $(BT)/Desktop/SetupMessages $(BT)/$(WORK)/Sprites,ff9 $(OUT)/!BootLoader/!RunImage,e1f
+	@mkdir -p $(OUT)/!WiFiSetup $(OUT)/!BTSetup
+	cp $(TRYBOOT)/$(WORK)/TryBoot $(OUT)/!BootLoader/TryBoot,ffa
+	cp WiFiSetup/!Run,feb $(OUT)/!WiFiSetup/
+	cp $(WIFI)/Resources/Setup/Messages $(OUT)/!WiFiSetup/Messages,fff
+	cp $(WIFI)/$(WORK)/Sprites,ff9 $(OUT)/!WiFiSetup/CoSprite,ff9
+	cp BTSetup/!Run,feb $(OUT)/!BTSetup/
+	cp $(BT)/Desktop/SetupMessages $(OUT)/!BTSetup/Messages,fff
+	cp $(BT)/$(WORK)/Sprites,ff9 $(OUT)/!BTSetup/CoSprite,ff9
+	touch $@
+
+-include $(wildcard $(OBJ)/*.d)
+
+clean:
+	rm -rf $(WORK)
