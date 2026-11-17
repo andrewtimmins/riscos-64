@@ -1,0 +1,459 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* A task's POSIX credentials (h.cred; Doc.Plans.Users, step 1).  The
+ * rules are Linux's, which are POSIX's with the saved ids
+ * (kernel/sys.c, kernel/signal.c kill_ok_by_cred, fs/namei.c
+ * generic_permission and check_sticky, fs/attr.c chown_ok, chgrp_ok). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cred.h"
+#include "kmessages.h"
+#include "memcheck.h"
+#include "ospath.h"
+#include "process.h"
+#include "signal.h"
+#include "spinlock.h"
+#include "stdio.h"
+#include "string.h"
+#include "vfscore.h"
+
+#define NO_ID 0xFFFFFFFFu                 /* -1: leave it as it is */
+
+const os_error_t *cred_not_permitted(void)
+{
+  return kernel_error(0x46D, "ProcNotPermitted:Only root may do that");
+}
+
+const os_error_t *cred_denied(void)
+{
+  return kernel_error(0x46E, "ProcAccessDenied:Permission denied");
+}
+
+static const os_error_t *bad_reason(void)
+{
+  return kernel_error(0x453, "ProcBadReason:Bad OS_Process call");
+}
+
+void cred_get(process_t *p, cred_t *out)
+{
+  uint64_t state;
+
+  if (p == NULL) {
+    memset(out, 0, sizeof *out);
+    return;
+  }
+  state = spinlock_acquire(&p->lock);
+  *out = p->cred;
+  spinlock_release(&p->lock, state);
+}
+
+bool cred_root(process_t *p)
+{
+  return p == NULL || __atomic_load_n(&p->cred.euid, __ATOMIC_ACQUIRE) == 0;
+}
+
+/* Whether gid is c's real (or effective) group or one of its others. */
+static bool in_group(const cred_t *c, uint32_t gid, bool real)
+{
+  if ((real ? c->rgid : c->egid) == gid)
+    return true;
+  for (uint32_t i = 0; i < c->ngroups && i < CRED_GROUPS_MAX; i++)
+    if (c->groups[i] == gid)
+      return true;
+  return false;
+}
+
+static void put(process_t *p, const cred_t *c)
+{
+  uint64_t state = spinlock_acquire(&p->lock);
+  p->cred = *c;
+  spinlock_release(&p->lock, state);
+}
+
+void cred_fork(process_t *child, process_t *from)
+{
+  cred_t c;
+
+  cred_get(from, &c);
+  c.exec_set = 0;
+  put(child, &c);
+}
+
+void cred_inherit(process_t *child, process_t *from)
+{
+  cred_t   c;
+  uint32_t set = child->cred.exec_set, uid = child->cred.exec_uid, gid = child->cred.exec_gid;
+
+  cred_get(from, &c);
+  if ((set & CRED_EXEC_UID) != 0)
+    c.euid = uid;
+  if ((set & CRED_EXEC_GID) != 0)
+    c.egid = gid;
+  c.suid = c.euid;                         /* POSIX's exec: saved from effective */
+  c.sgid = c.egid;
+  c.exec_set = set;
+  c.exec_uid = uid;
+  c.exec_gid = gid;
+  put(child, &c);
+}
+
+/* An object's mode and owner, as stat gives them. */
+static void mode_owner(const vfs_attr_t *attr, uint32_t *mode, uint32_t *uid, uint32_t *gid)
+{
+  uint8_t block[STAT_SIZE];
+
+  path_stat_block(attr, block);
+  memcpy(mode, block + 0, 4);
+  memcpy(uid, block + 32, 4);
+  memcpy(gid, block + 36, 4);
+}
+
+const os_error_t *cred_may(process_t *p, const vfs_attr_t *attr, unsigned want, bool real)
+{
+  cred_t   c;
+  uint32_t mode, uid, gid, bits, who;
+
+  if (p == NULL)
+    return NULL;
+  cred_get(p, &c);
+  who = real ? c.ruid : c.euid;
+  if (who == 0 && (want & CRED_QUERY) == 0)
+    return NULL;                           /* root: the filing system decides, as before */
+  want &= CRED_READ | CRED_WRITE | CRED_RUN;
+  mode_owner(attr, &mode, &uid, &gid);
+  if (who == 0) {
+    /* access() for root: the owner's bits, which the filing system
+     * enforces for every caller, and run if anyone may. */
+    bits = (mode >> 6) & 6u;
+    if ((mode & 0111u) != 0)
+      bits |= CRED_RUN;
+  } else if (who == uid)
+    bits = (mode >> 6) & 7u;
+  else if (in_group(&c, gid, real))
+    bits = (mode >> 3) & 7u;
+  else
+    bits = mode & 7u;
+  return (want & ~bits) == 0 ? NULL : cred_denied();
+}
+
+const os_error_t *cred_may_node(process_t *p, vfs_node_t *n, unsigned want)
+{
+  vfs_attr_t        attr;
+  const os_error_t *e;
+
+  if (cred_root(p) || n == NULL)
+    return NULL;
+  if ((e = vfs_get_attr(n, &attr)) != NULL)
+    return e;
+  return cred_may(p, &attr, want, false);
+}
+
+const os_error_t *cred_sticky(process_t *p, vfs_node_t *dir, vfs_node_t *object)
+{
+  vfs_attr_t attr;
+  uint32_t   mode, uid, gid, euid;
+
+  if (cred_root(p) || dir == NULL || vfs_get_attr(dir, &attr) != NULL)
+    return NULL;
+  mode_owner(&attr, &mode, &uid, &gid);
+  if ((mode & 01000u) == 0)
+    return NULL;
+  euid = __atomic_load_n(&p->cred.euid, __ATOMIC_ACQUIRE);
+  if (uid == euid)
+    return NULL;                           /* the directory's owner */
+  if (object != NULL && vfs_get_attr(object, &attr) == NULL) {
+    mode_owner(&attr, &mode, &uid, &gid);
+    if (uid == euid)
+      return NULL;                         /* the object's */
+  }
+  return cred_not_permitted();
+}
+
+void cred_own_new(process_t *p, vfs_node_t *made)
+{
+  vfs_attr_t attr;
+  cred_t     c;
+
+  if (p == NULL || made == NULL || vfs_get_attr(made, &attr) != NULL ||
+      (attr.have & VFS_ATTR_OWNER) == 0)
+    return;
+  cred_get(p, &c);
+  if (attr.uid == c.euid && attr.gid == c.egid)
+    return;
+  attr.uid = c.euid;
+  attr.gid = c.egid;
+  attr.have = VFS_ATTR_OWNER;
+  (void)vfs_set_attr(made, &attr);
+}
+
+const os_error_t *cred_chmod(process_t *p, const vfs_attr_t *attr, uint32_t *mode)
+{
+  cred_t   c;
+  uint32_t was, uid, gid;
+
+  if (cred_root(p))
+    return NULL;
+  cred_get(p, &c);
+  mode_owner(attr, &was, &uid, &gid);
+  if (c.euid != uid)
+    return cred_not_permitted();
+  if ((*mode & 02000u) != 0 && !in_group(&c, gid, false))
+    *mode &= ~02000u;                      /* not its group: no set-group-ID */
+  return NULL;
+}
+
+const os_error_t *cred_chown(process_t *p, const vfs_attr_t *attr, uint32_t uid, uint32_t gid)
+{
+  cred_t   c;
+  uint32_t mode, owner, group;
+
+  if (cred_root(p))
+    return NULL;
+  cred_get(p, &c);
+  mode_owner(attr, &mode, &owner, &group);
+  if (uid != NO_ID && !(c.euid == owner && uid == owner))
+    return cred_not_permitted();
+  if (gid != NO_ID && !(c.euid == owner && (gid == group || in_group(&c, gid, false))))
+    return cred_not_permitted();
+  return NULL;
+}
+
+const os_error_t *cred_times(process_t *p, const vfs_attr_t *attr, unsigned how)
+{
+  cred_t   c;
+  uint32_t mode, uid, gid;
+
+  if (cred_root(p) || how == CRED_TIMES_OTHER)
+    return NULL;
+  cred_get(p, &c);
+  mode_owner(attr, &mode, &uid, &gid);
+  if (c.euid == uid)
+    return NULL;
+  if (how == CRED_TIMES_GIVEN)
+    return cred_not_permitted();
+  return cred_may(p, attr, CRED_WRITE, false);
+}
+
+const os_error_t *cred_exec(process_t *p, process_t *caller, vfs_node_t *n)
+{
+  vfs_attr_t        attr;
+  const os_error_t *e;
+
+  p->cred.exec_set = 0;
+  if (n != NULL && (e = vfs_get_attr(n, &attr)) == NULL) {
+    if (!cred_root(caller) && (e = cred_may(caller, &attr, CRED_RUN, false)) != NULL)
+      return e;
+    /* Set-user-ID and set-group-ID, where the format keeps a mode and an
+     * owner; set-group-ID only with the group's run bit, as Linux (without
+     * it the bit is not a request to change ids). */
+    if ((attr.have & (VFS_ATTR_MODE | VFS_ATTR_OWNER)) == (VFS_ATTR_MODE | VFS_ATTR_OWNER) &&
+        attr.kind == VFS_FILE) {
+      if ((attr.mode & 04000u) != 0) {
+        p->cred.exec_set |= CRED_EXEC_UID;
+        p->cred.exec_uid = attr.uid;
+      }
+      if ((attr.mode & 02010u) == 02010u) {
+        p->cred.exec_set |= CRED_EXEC_GID;
+        p->cred.exec_gid = attr.gid;
+      }
+    }
+  }
+  cred_inherit(p, caller);
+  return NULL;
+}
+
+bool cred_secure(process_t *p)
+{
+  cred_t c;
+
+  cred_get(p, &c);
+  return c.euid != c.ruid || c.egid != c.rgid;
+}
+
+bool cred_may_signal(process_t *from, process_t *to, int sig)
+{
+  cred_t a, b;
+
+  if (cred_root(from))
+    return true;
+  cred_get(from, &a);
+  cred_get(to, &b);
+  if (a.euid == b.suid || a.euid == b.ruid || a.ruid == b.suid || a.ruid == b.ruid)
+    return true;
+  return sig == SIGCONT && from->sid == to->sid;
+}
+
+bool cred_may_schedule(process_t *from, process_t *to)
+{
+  cred_t a, b;
+
+  if (cred_root(from))
+    return true;
+  cred_get(from, &a);
+  cred_get(to, &b);
+  return a.euid == b.euid || a.euid == b.ruid;
+}
+
+/* --- OS_Process 20 to 22 -------------------------------------------------- */
+
+/* 20: R1 the task (0 the caller), R2 a block or 0, R3 its size -> R0 the
+ * number of supplementary groups.  The block: +0 ruid, +4 euid, +8 suid,
+ * +12 rgid, +16 egid, +20 sgid, +24 the groups, as many as fit. */
+static const os_error_t *read_ids(swi_t *s)
+{
+  process_t *me = process_self(), *p = me;
+  cred_t     c;
+  uint32_t   words[6 + CRED_GROUPS_MAX];
+  uint64_t   size = s->r[3], n;
+  char       number[16];
+
+  if (s->r[1] != 0 && (me == NULL || (unsigned)s->r[1] != me->id)) {
+    if ((p = process_pin((unsigned)s->r[1])) == NULL) {
+      snprintf(number, sizeof number, "%u", (unsigned)s->r[1]);
+      return kernel_error(0x455, "NoTask:There is no task %0", number);
+    }
+  }
+  cred_get(p, &c);
+  if (p != me)
+    process_unpin(p);
+  words[0] = c.ruid;
+  words[1] = c.euid;
+  words[2] = c.suid;
+  words[3] = c.rgid;
+  words[4] = c.egid;
+  words[5] = c.sgid;
+  for (uint32_t i = 0; i < c.ngroups && i < CRED_GROUPS_MAX; i++)
+    words[6 + i] = c.groups[i];
+  n = (6u + c.ngroups) * 4u;
+  if (size > n)
+    size = n;
+  if (s->r[2] != 0 && size != 0) {
+    if (!memcheck(s, s->r[2], size, true))
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    memcpy((void *)(uintptr_t)s->r[2], words, (size_t)size);
+  }
+  s->r[0] = c.ngroups;
+  return NULL;
+}
+
+/* Whether id is one of c's three (real, effective, saved). */
+static bool in_set(uint32_t id, uint32_t r, uint32_t e, uint32_t sv)
+{
+  return id == r || id == e || id == sv;
+}
+
+/* 21: R1 bits 0 and 1 the call (0 setresuid, 1 setreuid, 2 setuid), bit 2
+ * the group ids; R2, R3, R4 real, effective, saved (-1 unchanged); for
+ * setuid R2 alone.  POSIX's rule for that call (Linux's, kernel/sys.c),
+ * applied as one step under the task's lock. */
+static const os_error_t *set_ids(swi_t *s)
+{
+  process_t *me = process_self();
+  unsigned   call = (unsigned)s->r[1] & 3u;
+  bool       group = (s->r[1] & 4u) != 0;
+  uint32_t   r = (uint32_t)s->r[2], e = (uint32_t)s->r[3], sv = (uint32_t)s->r[4];
+  uint32_t  *ids;
+  uint32_t   or, oe, os;
+  bool       root, ok = true;
+  uint64_t   state;
+
+  if (me == NULL || call == 3 || (s->r[1] & ~7u) != 0)
+    return bad_reason();
+  if (call == 2 && r == NO_ID)
+    return bad_reason();                   /* setuid(-1): EINVAL, as Linux */
+  state = spinlock_acquire(&me->lock);
+  root = me->cred.euid == 0;               /* privilege is euid 0, for groups too */
+  ids = group ? &me->cred.rgid : &me->cred.ruid;
+  or = ids[0];
+  oe = ids[1];
+  os = ids[2];
+  switch (call) {
+  case 2:                                  /* setuid, setgid */
+    if (root)
+      ids[0] = ids[1] = ids[2] = r;
+    else if (r == or || r == os)
+      ids[1] = r;
+    else
+      ok = false;
+    break;
+  case 1:                                  /* setreuid, setregid */
+    if (!root && ((r != NO_ID && r != or && r != oe) ||
+                  (e != NO_ID && !in_set(e, or, oe, os))))
+      ok = false;
+    else {
+      if (r != NO_ID)
+        ids[0] = r;
+      if (e != NO_ID)
+        ids[1] = e;
+      if (r != NO_ID || (e != NO_ID && e != or))
+        ids[2] = ids[1];
+    }
+    break;
+  default:                                 /* setresuid, setresgid */
+    if (!root && ((r != NO_ID && !in_set(r, or, oe, os)) ||
+                  (e != NO_ID && !in_set(e, or, oe, os)) ||
+                  (sv != NO_ID && !in_set(sv, or, oe, os))))
+      ok = false;
+    else {
+      if (r != NO_ID)
+        ids[0] = r;
+      if (e != NO_ID)
+        ids[1] = e;
+      if (sv != NO_ID)
+        ids[2] = sv;
+    }
+    break;
+  }
+  spinlock_release(&me->lock, state);
+  return ok ? NULL : cred_not_permitted();
+}
+
+/* 22: R1 the count (at most 32), R2 the list.  Root only. */
+static const os_error_t *set_groups(swi_t *s)
+{
+  process_t *me = process_self();
+  uint32_t   list[CRED_GROUPS_MAX];
+  uint64_t   n = s->r[1], state;
+
+  if (me == NULL || n > CRED_GROUPS_MAX)
+    return bad_reason();
+  if (!cred_root(me))
+    return cred_not_permitted();
+  if (n != 0) {
+    if (!memcheck(s, s->r[2], n * 4u, false))
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    memcpy(list, (const void *)(uintptr_t)s->r[2], (size_t)n * 4u);
+  }
+  state = spinlock_acquire(&me->lock);
+  me->cred.ngroups = (uint32_t)n;
+  memcpy(me->cred.groups, list, (size_t)n * 4u);
+  spinlock_release(&me->lock, state);
+  return NULL;
+}
+
+const os_error_t *cred_swi(swi_t *s)
+{
+  switch ((uint32_t)s->r[0]) {
+  case 20: return read_ids(s);
+  case 21: return set_ids(s);
+  case 22: return set_groups(s);
+  default: return bad_reason();
+  }
+}
