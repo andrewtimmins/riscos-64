@@ -178,6 +178,8 @@ typedef struct file {
   uint64_t extent, allocated;
   bool     extent_changed;
   bool     stamp;                      /* load and exec to give the close */
+  bool     closed;                     /* the entry's close done (fsmodule_close_now) */
+  unsigned fsw;                        /* FileSwitch's handle for it, 0: none */
   uint32_t load, exec;
   uint8_t *bounce;
 } file_t;
@@ -721,6 +723,7 @@ static _kernel_oserror *b_open(void *disc, uint64_t ino, unsigned flags, const c
       e = fs_error(FSError_FileNotFound, path);
   }
   if (e == NULL) {
+    f->fsw = (flags & VFS_OPEN_HANDLE_MASK) >> VFS_OPEN_HANDLE_SHIFT;
     f->ino = ino;
     f->write = (flags & VFS_OPEN_WRITE) != 0;
     f->handle = r.r[1];
@@ -758,11 +761,41 @@ static _kernel_oserror *b_open(void *disc, uint64_t ino, unsigned flags, const c
 }
 
 
+/* The entry's close for f, once: WriteRealExtentOnClose (s.StreamBits
+ * :1180), the extent the file was given, then the close, with R2 and R3
+ * the load and exec FileSwitch stamped it with while it was open
+ * (b_set_attr), else 0 so that it is not restamped.  The close's error
+ * is the closer's, as 5.30's OS_Find 0 gives it: SparkFS writes a file
+ * into its archive there. */
+static _kernel_oserror *close_entry(disc_t *d, file_t *f)
+{
+  fsregs_t         r;
+  _kernel_oserror *e = NULL, *c;
+
+  if (f->closed)
+    return NULL;
+  f->closed = true;
+  if (f->extent_changed && f->buffer != 0) {
+    memset(&r, 0, sizeof r);
+    r.r[0] = fsargs_SetEXT;
+    r.r[1] = f->handle;
+    r.r[2] = f->extent;
+    e = call(d->fs, E_ARGS, &r);
+  }
+  memset(&r, 0, sizeof r);
+  r.r[1] = f->handle;
+  if (f->stamp) {
+    r.r[2] = f->load;
+    r.r[3] = f->exec;
+  }
+  c = call(d->fs, E_CLOSE, &r);
+  return e != NULL ? e : c;
+}
+
 static void b_close(void *disc, uint64_t ino, void *data)
 {
-  disc_t  *d = disc;
-  file_t  *f = data;
-  fsregs_t r;
+  disc_t *d = disc;
+  file_t *f = data;
 
   (void)ino;
   if (f == NULL)
@@ -774,26 +807,58 @@ static void b_close(void *disc, uint64_t ino, void *data)
       break;
     }
   mtx_unlock(&d->lock);
-  /* WriteRealExtentOnClose (s.StreamBits:1180): the extent the file was
-   * given, then the close, with R2 and R3 the load and exec FileSwitch
-   * stamped it with while it was open (b_set_attr), else 0 so that it is
-   * not restamped. */
-  if (f->extent_changed && f->buffer != 0) {
-    memset(&r, 0, sizeof r);
-    r.r[0] = fsargs_SetEXT;
-    r.r[1] = f->handle;
-    r.r[2] = f->extent;
-    (void)call(d->fs, E_ARGS, &r);
-  }
-  memset(&r, 0, sizeof r);
-  r.r[1] = f->handle;
-  if (f->stamp) {
-    r.r[2] = f->load;
-    r.r[3] = f->exec;
-  }
-  (void)call(d->fs, E_CLOSE, &r);
+  (void)close_entry(d, f);             /* done already if FileSwitch closed it */
   free(f->bounce);
   free(f);
+}
+
+/* With records_lock: the disc with a file open under FileSwitch handle fsw,
+ * and that file, or NULL. */
+static disc_t *disc_with(unsigned fsw, file_t **found)
+{
+  disc_t *lists[2] = { images, NULL };
+
+  for (fscb_t *fs = records; fs != NULL; fs = fs->next)
+    if (fs->disc != NULL) {
+      disc_t *d = fs->disc;
+      mtx_lock(&d->lock);
+      for (file_t *f = d->open; f != NULL; f = f->next)
+        if (f->fsw == fsw && !f->closed) {
+          *found = f;
+          mtx_unlock(&d->lock);
+          return d;
+        }
+      mtx_unlock(&d->lock);
+    }
+  for (disc_t *d = lists[0]; d != NULL; d = d->next_image) {
+    mtx_lock(&d->lock);
+    for (file_t *f = d->open; f != NULL; f = f->next)
+      if (f->fsw == fsw && !f->closed) {
+        *found = f;
+        mtx_unlock(&d->lock);
+        return d;
+      }
+    mtx_unlock(&d->lock);
+  }
+  return NULL;
+}
+
+_kernel_oserror *fsmodule_close_now(unsigned fsw)
+{
+  disc_t *d;
+  file_t *f = NULL;
+
+  /* No filing system module declared: a native driver's file, at the
+   * cost of two loads (the native path stays as it was). */
+  if (fsw == 0 || (__atomic_load_n(&records, __ATOMIC_ACQUIRE) == NULL &&
+                   __atomic_load_n(&images, __ATOMIC_ACQUIRE) == NULL))
+    return NULL;
+  lock_take(&records_lock);
+  d = disc_with(fsw, &f);
+  lock_give(&records_lock);
+  /* Not under the lock: the module may call FileSwitch back.  The file
+   * stays on d's list, open to the VFS, until its close comes (b_close). */
+  return d != NULL ? close_entry(d, f) : NULL;
 }
 
 /* Buffered: whole buffers through getbytes (R1 handle, R2 memory, R3 the
@@ -1565,22 +1630,142 @@ static bool prefix_of(const char *prefix, const char *path)
   return path[n] == 0 || path[n] == '.';
 }
 
-unsigned fsmodule_close_images(const char *prefix)
+/* With records_lock: whether a file other than an image is open inside
+ * d.  FileSwitch_Service_CloseFile (s.FileSwBody:1443-1530) closes an
+ * image on the path only if every stream inside it is itself an image;
+ * one with a file of its own open is left, and the filing system writes
+ * it back later (17/11/2026: SparkFS's callback, after each change,
+ * issued the service while a file was open in the Zip; the image was
+ * closed under it, its handle went, and the close's write-back failed
+ * with "Channel", so nothing written reached the archive). */
+static bool busy_inside(disc_t *d)
+{
+  unsigned open = 0, images_inside = 0;
+
+  mtx_lock(&d->lock);
+  for (file_t *f = d->open; f != NULL; f = f->next)
+    open++;
+  mtx_unlock(&d->lock);
+  for (disc_t *c = images; c != NULL; c = c->next_image)
+    if (c != d && c->file_node != NULL && d->mount != NULL &&
+        vfs_node_mount(c->file_node) == d->mount)
+      images_inside++;
+  return open > images_inside;
+}
+
+/* Images on prefix's path (all, if it is NULL) closed; if busy_check,
+ * one with a file of its own open inside it is left (busy_inside). */
+static unsigned close_images_on(const char *prefix, bool busy_check)
 {
   unsigned closed = 0;
+  disc_t  *skip[64];
+  unsigned skipped = 0;
 
   for (;;) {
     disc_t *d;
     lock_take(&records_lock);
-    for (d = images; d != NULL && prefix != NULL && !prefix_of(prefix, d->path);
-         d = d->next_image)
-      ;
+    for (d = images; d != NULL; d = d->next_image) {
+      bool passed = false;
+      for (unsigned k = 0; k < skipped; k++)
+        passed = passed || skip[k] == d;
+      if (passed || (prefix != NULL && !prefix_of(prefix, d->path)))
+        continue;
+      if (busy_check && busy_inside(d)) {
+        if (skipped == sizeof skip / sizeof skip[0]) {
+          d = NULL;                     /* no room to note more: done */
+          break;
+        }
+        skip[skipped++] = d;
+        continue;
+      }
+      break;
+    }
     lock_give(&records_lock);
     if (d == NULL)
       return closed;
     close_image(d);
     closed++;
   }
+}
+
+unsigned fsmodule_close_images(const char *prefix)
+{
+  return close_images_on(prefix, prefix != NULL);
+}
+
+/* Service_CloseFile while FileSwitch is in the middle of a call (fsv_
+ * dispatch, on any thread): kept until no call is in progress, then done.
+ * On 5.30 the service comes from a filing system's callback (SparkFS's
+ * c.callback, after a change or when an archive has been idle), which
+ * the OS runs only when no SWI is in progress, so it never closed an
+ * image under a call that was using it.  Here the translator's host runs
+ * a 32-bit callback whenever it is idle, which may be between two entry
+ * calls of one OS_File (17/11/2026: *Create in a Zip gave "Channel" when
+ * the image was closed between them). */
+#define DEFERRED 8u
+static lock_t   ops_lock = LOCK_INIT;
+static unsigned ops_in_progress;
+static char     deferred[DEFERRED][256];
+static unsigned deferred_count;
+static bool     deferred_all;
+
+static unsigned deferred_any;              /* deferred_count != 0 || deferred_all */
+
+/* Atomics alone on the way through, so that a native filing system's
+ * calls (OS_BGet, OS_GBPB and the rest) pay two atomic adds; the lock only
+ * when a close has been kept back. */
+void fsmodule_call_begin(void)
+{
+  __atomic_add_fetch(&ops_in_progress, 1u, __ATOMIC_ACQ_REL);
+}
+
+void fsmodule_call_end(void)
+{
+  for (;;) {
+    char prefix[256];
+    bool all = false, have = false;
+
+    if (!__atomic_load_n(&deferred_any, __ATOMIC_ACQUIRE)) {
+      __atomic_sub_fetch(&ops_in_progress, 1u, __ATOMIC_ACQ_REL);
+      return;
+    }
+    lock_take(&ops_lock);
+    if (__atomic_load_n(&ops_in_progress, __ATOMIC_ACQUIRE) == 1 &&
+        (deferred_count > 0 || deferred_all)) {
+      if (deferred_all) {
+        all = true;
+        deferred_all = false;
+        deferred_count = 0;
+      } else
+        memcpy(prefix, deferred[--deferred_count], sizeof prefix);
+      if (deferred_count == 0 && !deferred_all)
+        __atomic_store_n(&deferred_any, 0u, __ATOMIC_RELEASE);
+      have = true;
+    } else
+      __atomic_sub_fetch(&ops_in_progress, 1u, __ATOMIC_ACQ_REL);
+    lock_give(&ops_lock);
+    if (!have)
+      return;
+    /* Still counted as a call, so that nothing else defers past it. */
+    (void)close_images_on(all ? NULL : prefix, true);
+  }
+}
+
+unsigned fsmodule_service_close_file(const char *prefix)
+{
+  bool defer;
+
+  lock_take(&ops_lock);
+  defer = __atomic_load_n(&ops_in_progress, __ATOMIC_ACQUIRE) > 0;
+  if (defer) {
+    if (prefix == NULL || deferred_count == DEFERRED)
+      deferred_all = true;
+    else
+      snprintf(deferred[deferred_count++], sizeof deferred[0], "%s", prefix);
+    __atomic_store_n(&deferred_any, 1u, __ATOMIC_RELEASE);
+  }
+  lock_give(&ops_lock);
+  return defer ? 0 : close_images_on(prefix, true);
 }
 
 void fsmodule_started(void)
