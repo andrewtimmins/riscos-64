@@ -37,7 +37,9 @@ static int ids_are(uid_t r, uid_t e, uid_t s, gid_t rg, gid_t eg, gid_t sg)
 static int in_child(int (*steps)(void))
 {
 	int status;
-	pid_t pid = fork();
+	pid_t pid;
+	fflush(stdout);                       /* or the child writes it again */
+	pid = fork();
 	if (pid < 0) return -1;
 	if (pid == 0) { fflush(stdout); _exit(steps()); }
 	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -2;
@@ -83,9 +85,11 @@ static pid_t root_child;
 
 static int kill_steps(void)
 {
-	if (seteuid(NOBODY) != 0) return 1;
+	/* Real and effective ids another user's (a matching real id alone
+	 * would let it signal, as Linux), the saved one root's. */
+	if (setresuid(NOBODY, NOBODY, 0) != 0) return 1;
 	if (kill(root_child, 0) == 0 || errno != EPERM) return 2;
-	if (setuid(0) != 0) return 3;              /* back through the real id */
+	if (setresuid(0, 0, 0) != 0) return 3;     /* back through the saved id */
 	if (kill(root_child, 0) != 0) return 4;
 	return 0;
 }
@@ -161,6 +165,7 @@ int main(int argc, char **argv)
 	printf("seteuid, setreuid, setresuid: %d\n", in_child(euid_steps));
 	printf("the gid calls and setgroups: %d\n", in_child(gid_steps));
 
+	fflush(stdout);
 	root_child = fork();
 	if (root_child == 0) { pause(); _exit(0); }
 	printf("kill another user's task: %d\n", in_child(kill_steps));
