@@ -71,9 +71,9 @@ $(OBJ)/%.o: c/% $(OBJ)/VDUHdr.h | libraries headers
 #
 # Made on the build machine, the text by the Font Manager's own outline
 # code from RISC OS's Trinity fonts, because the splash is up long before
-# the Font Manager can be called (mksplash/c/mksplash), and the Acorn
-# Computers logo scaled down from mksplash/Resources/AcornLogo.png with a
-# box filter (mksplash/mklogo; Doc.Interface.Boot, section 6).  Both at
+# the Font Manager can be called (mksplash/c/mksplash), and the RISC OS
+# cogwheel scaled down from mksplash/Resources/RISCOSCog.png with a box
+# filter (mksplash/mklogo; Doc.Interface.Boot, section 6).  Both at
 # SPLASH_ART_SCALE, art pixels to one of RISC OS 3's 640 by 480 screen
 # in 1/256: the board's, 1.5 at 1920 by 1080 (c.splashlook), so that on
 # the board the art is copied pixel for pixel; the logo
@@ -89,8 +89,8 @@ KERNEL_H   := ../../../Kernel/h
 HOST       := $(WORK)/host
 SPLASH_FONTS   := $(FONTMGR)/Resources/UK/Fonts
 SPLASH_ART_SCALE   := 384
-SPLASH_LOGO        := mksplash/Resources/AcornLogo.png
-SPLASH_LOGO_HEIGHT := 40
+SPLASH_LOGO        := mksplash/Resources/RISCOSCog.png
+SPLASH_LOGO_HEIGHT := 112
 MKSPLASH_SRC   := mksplash/c/mksplash mksplash/c/riscos $(FONTMGR)/c/outlines \
                   $(FONTMGR)/c/raster $(FONTMGR)/c/encoding
 HOST_HEADERS   := $(wildcard mksplash/h/*) h/splashlook $(FONTMGR)/h/font $(KERNEL_H)/version
