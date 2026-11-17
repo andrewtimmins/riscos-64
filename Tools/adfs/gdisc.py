@@ -960,6 +960,58 @@ class Checker(Disc):
         self.nodes[addr] = [1, links, where]
 
 
+def disc_listing(c):
+    """Every object on a checked disc: {RISC OS path below $: None for a
+    directory, else (file type, bytes)}, following link nodes."""
+    out = {}
+
+    def walk(address, prefix):
+        head = c.object_read(address, 32)
+        size = struct.unpack_from("<I", head, 8)[0]
+        b = c.object_read(address, size)
+        entries_at = struct.unpack_from("<H", b, 2)[0]
+        count = struct.unpack_from("<I", b, 12)[0]
+        heap_at = entries_at + count * 64
+        for i in range(count):
+            raw = b[entries_at + i * 64:entries_at + i * 64 + 64]
+            length, addr, tw = struct.unpack_from("<QII", raw, 0)
+            at, nlen = struct.unpack_from("<IH", raw, 56)
+            name = b[heap_at + at:heap_at + at + nlen].decode("utf-8")
+            path = prefix + name
+            kind = (tw >> 12) & 0xF
+            if kind == KIND_LINKED:
+                node = c.object_read(addr, 80)[16:]
+                length, addr, tw = struct.unpack_from("<QII", node, 0)
+                kind = (tw >> 12) & 0xF
+            if kind == KIND_DIR:
+                out[path] = None
+                walk(addr, path + ".")
+            else:
+                out[path] = (tw & 0xFFF, c.object_read(addr, length))
+
+    walk(c.root, "")
+    return out
+
+
+def host_listing(top):
+    """The same for a host directory, named as add_tree names things."""
+    out = {}
+
+    def walk(path, prefix):
+        for leaf in sorted(os.listdir(path)):
+            full = os.path.join(path, leaf)
+            name, ftype = riscos_name(leaf)
+            if os.path.isdir(full):
+                out[prefix + name] = None
+                walk(full, prefix + name + ".")
+            elif os.path.isfile(full):
+                with open(full, "rb") as h:
+                    out[prefix + name] = (ftype, h.read())
+
+    walk(top, "")
+    return out
+
+
 def partition(f, number):
     """Where MBR partition `number` (1 to 4) of a card image starts and
     how many sectors it has, and its type."""
