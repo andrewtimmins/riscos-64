@@ -5,7 +5,13 @@
  * read-only data and writable data as three segments, the TLS described
  * by PT_TLS; and with what musl and GCC's start and end files use kept:
  * .init and .fini (crti, crtn), the constructor and destructor arrays
- * (musl's __libc_start_init and exit), and the unwinding tables. */
+ * (musl's __libc_start_init and exit), and the unwinding tables.
+ *
+ * -appspace-high (riscos64.specs, which defines __riscos64_appspace_high)
+ * links it at &0300_0000 instead: the upper range of a native task's
+ * application space, above the shared 32-bit module area, to &8000_0000
+ * (Doc.Interface.Programs, "Memory"; Kernel h.process, APP_UPPER_BASE),
+ * for a program too big for the 32 MB below the area. */
 
 OUTPUT_FORMAT("elf64-littleaarch64")
 OUTPUT_ARCH(aarch64)
@@ -21,7 +27,7 @@ PHDRS
 
 SECTIONS
 {
-  . = 0x8000;
+  . = DEFINED(__riscos64_appspace_high) ? 0x3000000 : 0x8000;
 
   .init   : { KEEP(*(SORT_NONE(.init))) } :text
   .text   : { *(.text.unlikely .text.unlikely.*) *(.text.startup .text.startup.*)
