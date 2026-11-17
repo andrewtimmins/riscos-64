@@ -215,7 +215,7 @@ hidden long __riscos_sys_system(long n, long a, long b, long c, long d, long e, 
 		 * sethostname, setdomainname, syslog, reboot, mount, umount2,
 		 * swapon, swapoff, acct, chroot, pivot_root, capget, capset,
 		 * getpriority, setpriority, personality, quotactl, the module
-		 * calls, the xattr calls, inotify, fanotify, the System V IPC
+		 * calls, inotify, fanotify, the System V IPC
 		 * and message queue calls. */
 		return -ENOSYS;
 	}

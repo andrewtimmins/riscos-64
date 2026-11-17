@@ -30,7 +30,8 @@ enum {
 
 /* OS_Path's reasons used here. */
 enum { P_OPENAT = 6, P_STATAT = 7, P_CHANGEMODE = 14, P_CHANGEOWNER = 15, P_SETTIMES = 16,
-       P_ACCESS = 18 };
+       P_ACCESS = 18, P_GETXATTR = 20, P_SETXATTR = 21, P_LISTXATTR = 22,
+       P_REMOVEXATTR = 23 };
 
 /* The flags OS_Path's Open and OS_Descriptor's makers know (Kernel
  * h.descriptor); they are Linux's AArch64 values. */
@@ -381,6 +382,28 @@ static long set_times(long dirfd, const char *name, const struct timespec *times
 	return call(OS_Path, r);
 }
 
+/* The extended attribute calls, OS_Path 20 to 23 (Doc.Interface.Discs,
+ * "Extended attributes").  Each comes in three: by name (following a
+ * symbolic link), by name not following one (the l ones, R7
+ * AT_SYMLINK_NOFOLLOW), and by descriptor (the f ones, R1 0 and the
+ * descriptor in R6).  The kernel gives Linux's errors: ENODATA, ERANGE,
+ * E2BIG, ENOTSUP. */
+static long xattr(long reason, int how, long target, long a, long b, long c, long d)
+{
+	long r[10], e;
+
+	__riscos_regs(r);
+	r[0] = reason;
+	if (how == 'f') {
+		r[1] = 0; r[6] = target;
+	} else {
+		r[1] = target; r[6] = -1; r[7] = how == 'l' ? AT_SYMLINK_NOFOLLOW : 0;
+	}
+	r[2] = a; r[3] = b; r[4] = c; r[5] = d;
+	if ((e = call(OS_Path, r)) < 0) return e;
+	return reason == P_GETXATTR || reason == P_LISTXATTR ? r[0] : 0;
+}
+
 static long timerfd_set(long fd, long flags, const struct itimerspec *new, struct itimerspec *old)
 {
 	long first, interval;
@@ -505,6 +528,18 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 	}
 	case SYS_utimensat:
 		return set_times(a, (const char *)b, (const struct timespec *)c, d);
+	case SYS_getxattr:     return xattr(P_GETXATTR, 'p', a, b, c, d, 0);
+	case SYS_lgetxattr:    return xattr(P_GETXATTR, 'l', a, b, c, d, 0);
+	case SYS_fgetxattr:    return xattr(P_GETXATTR, 'f', a, b, c, d, 0);
+	case SYS_setxattr:     return xattr(P_SETXATTR, 'p', a, b, c, d, e);
+	case SYS_lsetxattr:    return xattr(P_SETXATTR, 'l', a, b, c, d, e);
+	case SYS_fsetxattr:    return xattr(P_SETXATTR, 'f', a, b, c, d, e);
+	case SYS_listxattr:    return xattr(P_LISTXATTR, 'p', a, b, c, 0, 0);
+	case SYS_llistxattr:   return xattr(P_LISTXATTR, 'l', a, b, c, 0, 0);
+	case SYS_flistxattr:   return xattr(P_LISTXATTR, 'f', a, b, c, 0, 0);
+	case SYS_removexattr:  return xattr(P_REMOVEXATTR, 'p', a, b, 0, 0, 0);
+	case SYS_lremovexattr: return xattr(P_REMOVEXATTR, 'l', a, b, 0, 0, 0);
+	case SYS_fremovexattr: return xattr(P_REMOVEXATTR, 'f', a, b, 0, 0, 0);
 	case SYS_umask: {
 		mode_t was = file_mask;
 		file_mask = (mode_t)a & 0777;
