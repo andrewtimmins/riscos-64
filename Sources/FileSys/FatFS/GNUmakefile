@@ -15,7 +15,7 @@
 # USB, the host controller driver: a module, built as any module is (cmhg,
 # the C library, GNU ld with Tools.mk.module/ld, then modlink).
 #
-#   gmake          build work/FATFS
+#   gmake          build work/FatFS
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
@@ -26,7 +26,7 @@ KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module fat dir name time exfat exdir exname free
-OBJECTS  := $(OBJ)/FATFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
+OBJECTS  := $(OBJ)/FatFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
@@ -37,7 +37,7 @@ LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
 
-all: $(WORK)/FATFS
+all: $(WORK)/FatFS
 
 headers:
 	$(call link_headers,$(WORK)/inc)
@@ -52,21 +52,21 @@ tools:
 
 FORCE:
 
-$(OBJ)/FATFSHdr.s $(OBJ)/FATFSHdr.h &: cmhg/FATFSHdr VersionNum | tools libraries
+$(OBJ)/FatFSHdr.s $(OBJ)/FatFSHdr.h &: cmhg/FatFSHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/FATFSHdr.s -d $(OBJ)/FATFSHdr.h cmhg/FATFSHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/FatFSHdr.s -d $(OBJ)/FatFSHdr.h cmhg/FatFSHdr
 
-$(OBJ)/FATFSHdr.o: $(OBJ)/FATFSHdr.s
+$(OBJ)/FatFSHdr.o: $(OBJ)/FatFSHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% $(OBJ)/FATFSHdr.h | libraries headers
+$(OBJ)/%.o: c/% $(OBJ)/FatFSHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
-$(WORK)/FATFS.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
+$(WORK)/FatFS.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJECTS) $(LIBRARIES) \
 	      $(LIBGCC)
 
-$(WORK)/FATFS: $(WORK)/FATFS.elf | tools
+$(WORK)/FatFS: $(WORK)/FatFS.elf | tools
 	$(BIN)/modlink -o $@ $<
 
 -include $(wildcard $(OBJ)/*.d)

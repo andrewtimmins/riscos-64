@@ -80,7 +80,7 @@ RAMFS    := ../../Sources/FileSys/RAMFS
 PIPEFS   := ../../Sources/FileSys/PipeFS
 # Free, the free space display, with the filing systems as in 32-bit RISC
 # OS's ROM (BuildSys Components.ROOL.BCM2835Pico:75, after ADFS and RamFS
-# and before SCSIFS and SDFS): FATFS registers with it when it starts, as
+# and before SCSIFS and SDFS): FatFS registers with it when it starts, as
 # SDFS does, so Free has to be there first.
 FREE     := ../../Sources/Desktop/Free
 DEBUGGER := ../../Sources/Programmer/Debugger
@@ -152,7 +152,7 @@ USB      := ../../Sources/HWSupport/USB
 # Bluetooth, after USB, whose key map it builds again (Doc.Interface.Bluetooth).
 BLUETOOTH := ../../Sources/HWSupport/Bluetooth
 SDCARD   := ../../Sources/HWSupport/SDCard
-FATFS    := ../../Sources/FileSys/FATFS
+FatFS    := ../../Sources/FileSys/FatFS
 ADFS     := ../../Sources/FileSys/ADFS
 # Networking: TCP/IP, then its DHCP client and DNS resolver.  The USB
 # Ethernet drivers are in the USB module, which comes first, so that the
@@ -202,7 +202,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DRAWFILE)/$(WORK)/DrawFile \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
             $(VNCSERVER)/$(WORK)/VNCServer \
-            $(SDCARD)/$(WORK)/SDCard $(FATFS)/$(WORK)/FATFS $(ADFS)/$(WORK)/ADFS \
+            $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(ADFS)/$(WORK)/ADFS \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
 components:
@@ -265,7 +265,7 @@ components:
 	@$(MAKE) -s -C $(NETTIME)
 	@$(MAKE) -s -C $(VNCSERVER)
 	@$(MAKE) -s -C $(SDCARD)
-	@$(MAKE) -s -C $(FATFS)
+	@$(MAKE) -s -C $(FatFS)
 	@$(MAKE) -s -C $(ADFS)
 	@$(MAKE) -s -C $(DEBUGGER)
 	@$(MAKE) -s -C $(REMOTEDBG)
@@ -333,7 +333,7 @@ test: $(IMAGE) $(WORK)/test-prompt/kernel8.img \
 	# The discs: an SD card with a FAT16 volume on it, made here rather
 	# than by the host's tools so that the same image comes out on any
 	# machine.  It is read through the SD driver, the block layer, the
-	# partition table, the FATFS driver, the VFS core and FileSwitch, and a
+	# partition table, the FatFS driver, the VFS core and FileSwitch, and a
 	# real program is run off it.
 	@python3 test/mkcard $(WORK)/card.img $(KERNEL)/test/$(WORK)/TestProg > /dev/null
 	@TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
