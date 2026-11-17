@@ -69,7 +69,6 @@ static long map(long where, long length, long protect, long flags, long fd, long
 		(void)vm(VM_RELEASE, where, length, 0, 0, 0, 0, NULL);
 	if (!(flags & MAP_ANONYMOUS)) {
 		if (offset & 4095) return -EINVAL;
-		if (RISCOS_IS_SOCKET(fd)) return -ENODEV;
 		if ((e = vm(VM_MAPFILE, where, length, protect, fd, offset,
 		            (fixed ? 1 : 0) | ((flags & MAP_TYPE) != MAP_PRIVATE ? 2 : 0), out)) < 0)
 			return e;

@@ -47,13 +47,10 @@
 #define Socket_Writev       0x41217
 #define Socket_Gettsize     0x41218
 
-/* A socket's descriptor: the Internet module's handle past the kernel's
- * descriptors, of which a task has at most 64 (OS_Descriptor's TooMany,
- * &4C2), so that one number names either and read, write, close and
- * poll know which they have. */
-#define RISCOS_FD_LIMIT   64
-#define RISCOS_IS_SOCKET(fd) ((long)(fd) >= RISCOS_FD_LIMIT)
-#define RISCOS_SOCKET(fd)    ((long)(fd) - RISCOS_FD_LIMIT)
+/* A socket is a descriptor of the task's own, on the Internet module's
+ * handle: the module's sockets are a source of descriptors named by its
+ * SWI chunk (OS_Descriptor 20 and 25 to 27; Kernel h.descriptor). */
+#define RISCOS_SOCKET_SOURCE 0x41200
 
 /* Issues SWI number with R0 to R9 in and out of r; returns the flags. */
 hidden unsigned long __riscos_swi(unsigned long number, long r[10]);
@@ -121,13 +118,14 @@ hidden long __riscos_sys_mqueue(long n, long a, long b, long c, long d, long e, 
 hidden long __riscos_unix_pair(long n, long a, long b, long c, long d, long e, long f);
 
 /* What sys_socket gives the file family for a socket's descriptor. */
-hidden long __riscos_socket_read(long fd, void *buffer, size_t length);
-hidden long __riscos_socket_write(long fd, const void *buffer, size_t length);
-hidden long __riscos_socket_close(long fd);
-hidden long __riscos_socket_ioctl(long fd, unsigned long request, void *arg);
-hidden long __riscos_socket_nonblock(long fd, int on);
-hidden long __riscos_socket_cloexec(long fd, int on);
-hidden void __riscos_socket_exec(void);
+/* The handle descriptor fd is on, and its source in *source; -ENOTSOCK
+ * (OS_Descriptor 26's &4EC) if it is not a module's handle. */
+hidden long __riscos_socket_handle(long fd, long *source);
+/* Read or write handle h of source, as OS_Descriptor's Read and Write
+ * said to (&4ED). */
+hidden long __riscos_socket_rw(long source, long h, int write, void *buffer, size_t length);
+hidden long __riscos_socket_ioctl(long fd, long h, unsigned long request, void *arg);
+hidden long __riscos_socket_setfl(long fd, long h, long flags);
 
 /* A clear register block. */
 static inline void __riscos_regs(long r[10])
