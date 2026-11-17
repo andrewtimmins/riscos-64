@@ -3,7 +3,7 @@
 # tests of OUT/areas/*.list not yet in OUT/results, packed SIZE (default 100)
 # to a batch in the order of OUT/areas.txt, so a session pays the board's fixed
 # cost once per batch and not once per area.
-OUT=$1; SIZE=${2:-100}; P=/FATFS/HardDisc/Scratch/POSIX
+OUT=$1; SIZE=${2:-100}; P=/FatFS/HardDisc/Scratch/POSIX
 rm -rf "$OUT/batches.old"; [ -d "$OUT/batches" ] && mv "$OUT/batches" "$OUT/batches.old"
 mkdir -p "$OUT/batches"
 cat "$OUT"/results/*.txt 2>/dev/null | awk '{print $1}' | sort -u > "$OUT/done.ids"

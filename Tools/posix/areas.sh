@@ -3,7 +3,7 @@
 # to run) and OUT/areas.txt (area, tests built to run), from build.sh's tests.txt
 # and build.txt.  The area is the interface's directory under
 # conformance/interfaces, else behavior_<dir>, functional_<dir> or stress_<dir>.
-OUT=$1; P=/FATFS/HardDisc/Scratch/POSIX
+OUT=$1; P=/FatFS/HardDisc/Scratch/POSIX
 rm -rf "$OUT/areas"; mkdir -p "$OUT/areas"
 awk -v P=$P -v ok="$OUT/build.txt" 'BEGIN{while((getline l < ok)>0){split(l,a," "); if(a[2]=="OK") good[a[1]]=1}}
 $2=="run" && ($1 in good){
