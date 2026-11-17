@@ -1,0 +1,1512 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* fsmodule.c: filing systems that are modules with entry points (h.fsmodule;
+ * Doc.Plans.AddFS).
+ *
+ * The records.  5.30 keeps a chain of fscbs, one for each filing system and
+ * one for each image filing system, each with the module's base, its R12
+ * and the entry addresses worked out from the information block (s.FSCtrl2
+ * AddFSEntry:216-390, AddImageFSEntry:394-470).  So does this, and each
+ * record is a VFS driver as well, with one table of operations (the
+ * bridge, below) for all of them, the record found from the disc.
+ *
+ * The bridge.  The VFS calls a driver by ino, one number for each object;
+ * a filing system module takes names.  Each disc keeps a table of the inos
+ * it has given out, each its parent's ino and its own leaf, so the name an
+ * entry is given is put together again from the table: "$.a.b" (or
+ * ":disc.$.a.b") for a filing system, "a.b" for what is in an image, ""
+ * for an image's root (s.Ensure:420-430, AssessDestinationForPathTail-
+ * ForDirRead: "r1 = path^ to pass to ifscb (a nul string)").
+ *
+ * Images.  When FileSwitch's walk meets a file whose type has an image
+ * filing system (h.fsmodule, fsmodule_enter_image), the file is opened for
+ * update, as an ordinary FileSwitch handle, and the image filing system is
+ * told with NewImage (21), R1 the handle, R2 the buffer size; R1 back is
+ * its handle for the image, given in R6 to every entry for what is in it
+ * (s.Ensure OpenMultiFSFile:200-260; s.LowLevel SortSpecialForFSEntry
+ * :462-480).  What is in it is a mount of its own, which no list of discs
+ * shows (VFS_MOUNT_IMAGE): it is reached only through the file. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "filetype.h"
+#include "fserror.h"
+#include "fsmodule.h"
+#include "kernel.h"
+#include "lock.h"
+#include "openfile.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+#include "vfs.h"
+#include "vfscall.h"
+
+/* hdr.LowFSI: the information block's words, and the IFS block's. */
+#define FS_NAME     0
+#define FS_STARTUP  1
+#define FS_OPEN     2                  /* to FS_FILE: the entries, in fscb order */
+#define FS_INFO     8
+#define FS_FUNC     9
+#define FS_GBPB     10
+#define FS_EXTRA    11
+#define IFS_INFO    0
+#define IFS_TYPE    1
+#define IFS_OPEN    2                  /* to IFS_FUNC: open, get, put, args, close, file, func */
+
+#define FSINFO_SPECIAL      (1u << 31)
+#define FSINFO_EXTRA        (1u << 17)
+#define FSINFO_READONLY     (1u << 16)
+#define FSINFO_NOLEN        (1u << 26)
+#define FSINFO_MULTIFS      (1u << 23)
+
+/* The entries, in the fscb's order. */
+enum { E_OPEN, E_GET, E_PUT, E_ARGS, E_CLOSE, E_FILE, E_FUNC, E_GBPB, E_COUNT };
+
+#define fsfile_WriteInfo          1
+#define fsfile_ReadInfo           5
+#define fsfile_Delete             6
+#define fsfile_Create             7
+#define fsfile_CreateDir          8
+#define fsfile_ReadInfoNoLen      9
+#define fsopen_ReadOnly           0
+#define fsopen_Update             2
+#define fsopen_UnbufferedGBPB     (1u << 28)
+#define fsargs_ReadPTR            0
+#define fsargs_SetPTR             1
+#define fsargs_ReadEXT            2
+#define fsargs_SetEXT             3
+#define fsargs_EnsureSize         7
+#define fsargs_WriteZeroes        8
+#define fsfunc_Rename             8
+#define fsfunc_ReadDirEntriesInfo 15
+#define fsfunc_ShutDown           16
+#define fsfunc_NewImage           21
+#define fsfunc_ImageClosing       22
+#define fsfunc_ReadFreeSpace      30
+
+/* hdr.LowFSI Max_BuffSize: the largest buffer a filing system may ask
+ * for, and the size FileSwitch's own files are given as (NewImage's R2). */
+#define MAX_BUFFSIZE 4096u
+/* How much a buffered transfer moves through the bounce buffer at once. */
+#define BOUNCE       (16u * MAX_BUFFSIZE)
+
+typedef struct {
+  uint64_t r[8];
+  uint64_t flags;                      /* NZCV after the call */
+} fsregs_t;
+
+#define FLAG_C (1ul << 29)
+
+/* s.fsentry: the entry called with X0 to X7 from r, X12 r12; r gets X0 to
+ * X7 and the flags back; the error if V was set. */
+extern _kernel_oserror *fsentry_call(uint64_t address, uint64_t r12, fsregs_t *r);
+
+typedef struct disc disc_t;
+
+typedef struct fscb {
+  struct fscb *next;
+  bool         image;                  /* an image filing system's (35) */
+  char         name[16];               /* a filing system's */
+  unsigned     number;
+  uint32_t     info, extra, type;      /* type: an image filing system's file type */
+  uint64_t     base, r12;
+  uint64_t     startup;                /* its banner, or 0, or -1 */
+  uint64_t     entry[E_COUNT];         /* 0: not provided */
+  vfs_driver_t driver;
+  bool         added;                  /* driver given to the VFS */
+  disc_t      *disc;                   /* a filing system's one mount */
+} fscb_t;
+
+/* An ino's entry: its parent's ino and its name in it. */
+typedef struct {
+  uint64_t parent;
+  char    *name;                       /* NULL: free */
+  unsigned children;                   /* entries whose parent this is */
+  bool     pseudo;                     /* "$" or ":disc": a directory FileSwitch made up */
+  int32_t  next;                       /* hash chain, -1 */
+} inode_t;
+
+#define HASH 256u
+
+struct disc {
+  fscb_t      *fs;
+  vfs_mount_t *mount;
+  bool         image;
+  uint64_t     image_handle;           /* the image filing system's, R6 */
+  unsigned     file;                   /* the image file's FileSwitch handle */
+  vfs_node_t  *file_node;              /* the image file's node, counted */
+  char        *path;                   /* the image file's canonical name */
+  disc_t      *next_image;
+  mtx_t        lock;                   /* the ino table */
+  inode_t       *inos;
+  unsigned     count, size;
+  int32_t      hash[HASH];
+};
+
+/* What open gave, for read, write and close. */
+typedef struct {
+  uint64_t handle;
+  uint32_t info;
+  uint64_t buffer;                     /* buffer size, 0: unbuffered */
+  uint64_t extent, allocated;
+  bool     extent_changed;
+  uint8_t *bounce;
+} file_t;
+
+static lock_t   records_lock = LOCK_INIT;
+static fscb_t  *records;
+static disc_t  *images;
+static unsigned image_serial;
+static uint64_t open_serial;
+/* Bit t: an image filing system has file type t (fsmodule_image_type). */
+static uint64_t image_types[4096 / 64];
+
+static const vfs_driver_t bridge;
+
+/* --- calling a filing system --------------------------------------------- */
+
+static _kernel_oserror *call(fscb_t *fs, unsigned which, fsregs_t *r)
+{
+  if (fs->entry[which] == 0)
+    return fs_error(FSError_UnsupportedFSEntry);
+  r->flags = 0;
+  return fsentry_call(fs->entry[which], fs->r12, r);
+}
+
+/* --- the ino table ------------------------------------------------------- */
+
+static unsigned hash_of(uint64_t parent, const char *name)
+{
+  unsigned h = (unsigned)parent * 31u;
+
+  for (; *name != 0; name++)
+    h = h * 33u + (unsigned)(*name >= 'A' && *name <= 'Z' ? *name + 32 : *name);
+  return h % HASH;
+}
+
+static bool same_name(const char *a, const char *b)
+{
+  for (;; a++, b++) {
+    int ca = (unsigned char)*a, cb = (unsigned char)*b;
+    ca += (ca >= 'A' && ca <= 'Z') ? 32 : 0;
+    cb += (cb >= 'A' && cb <= 'Z') ? 32 : 0;
+    if (ca != cb)
+      return false;
+    if (ca == 0)
+      return true;
+  }
+}
+
+/* With the disc's lock: the ino for name in parent, made if new; 0 if
+ * there is no memory. */
+static uint64_t ino_get(disc_t *d, uint64_t parent, const char *name, bool pseudo)
+{
+  unsigned h = hash_of(parent, name);
+  unsigned k;
+
+  for (int32_t i = d->hash[h]; i >= 0; i = d->inos[i].next)
+    if (d->inos[i].parent == parent && same_name(d->inos[i].name, name))
+      return (uint64_t)i + 1;
+  for (k = 1; k < d->count && d->inos[k].name != NULL; k++)
+    ;
+  if (k == d->count) {
+    if (d->count == d->size) {
+      unsigned size = d->size * 2;
+      inode_t   *more = realloc(d->inos, size * sizeof *more);
+      if (more == NULL)
+        return 0;
+      d->inos = more;
+      d->size = size;
+    }
+    d->count++;
+  }
+  if ((d->inos[k].name = malloc(strlen(name) + 1)) == NULL)
+    return 0;
+  strcpy(d->inos[k].name, name);
+  d->inos[k].parent = parent;
+  d->inos[k].children = 0;
+  d->inos[k].pseudo = pseudo;
+  d->inos[k].next = d->hash[h];
+  d->hash[h] = (int32_t)k;
+  d->inos[parent - 1].children++;
+  return (uint64_t)k + 1;
+}
+
+static void unhash(disc_t *d, unsigned k)
+{
+  unsigned h = hash_of(d->inos[k].parent, d->inos[k].name);
+
+  for (int32_t *p = &d->hash[h]; *p >= 0; p = &d->inos[*p].next)
+    if (*p == (int32_t)k) {
+      *p = d->inos[k].next;
+      break;
+    }
+}
+
+/* With the disc's lock: ino forgotten, and its parents with it while
+ * nothing else needs them. */
+static void ino_drop(disc_t *d, uint64_t ino)
+{
+  while (ino > 1 && ino <= d->count) {
+    unsigned k = (unsigned)ino - 1;
+    uint64_t parent = d->inos[k].parent;
+    if (d->inos[k].name == NULL || d->inos[k].children != 0)
+      return;
+    unhash(d, k);
+    free(d->inos[k].name);
+    d->inos[k].name = NULL;
+    d->inos[parent - 1].children--;
+    ino = parent;
+  }
+}
+
+/* With the disc's lock: ino's whole name, as the filing system is given it,
+ * with leaf after it if not NULL.  False if it will not fit. */
+static bool name_of(disc_t *d, uint64_t ino, const char *leaf, char *out, size_t size)
+{
+  uint64_t chain[64];
+  unsigned n = 0;
+  size_t   used = 0;
+
+  for (; ino > 1 && n < 64; ino = d->inos[ino - 1].parent)
+    chain[n++] = ino;
+  if (ino > 1)
+    return false;
+  out[0] = 0;
+  while (n > 0 || leaf != NULL) {
+    const char *part;
+    size_t      length;
+    if (n > 0)
+      part = d->inos[chain[--n] - 1].name;
+    else {
+      part = leaf;
+      leaf = NULL;
+    }
+    length = strlen(part);
+    if (used + length + 2 > size)
+      return false;
+    if (used != 0)
+      out[used++] = '.';
+    memcpy(out + used, part, length + 1);
+    used += length;
+  }
+  return true;
+}
+
+static _kernel_oserror *name_for(disc_t *d, uint64_t ino, const char *leaf, char *out,
+                                 size_t size)
+{
+  bool ok;
+
+  mtx_lock(&d->lock);
+  ok = name_of(d, ino, leaf, out, size);
+  mtx_unlock(&d->lock);
+  return ok ? NULL : fs_error(FSError_BadFileName, leaf != NULL ? leaf : "");
+}
+
+static bool is_pseudo(disc_t *d, uint64_t ino)
+{
+  bool pseudo;
+
+  if (ino == 1)
+    return true;
+  mtx_lock(&d->lock);
+  pseudo = ino <= d->count && d->inos[ino - 1].pseudo;
+  mtx_unlock(&d->lock);
+  return pseudo;
+}
+
+/* R6 for an entry: the image's handle, or no special field. */
+static uint64_t r6_of(disc_t *d)
+{
+  return d->image ? d->image_handle : 0;
+}
+
+static disc_t *disc_new(fscb_t *fs)
+{
+  disc_t *d = calloc(1, sizeof *d);
+
+  if (d == NULL)
+    return NULL;
+  d->size = 64;
+  if ((d->inos = calloc(d->size, sizeof *d->inos)) == NULL) {
+    free(d);
+    return NULL;
+  }
+  for (unsigned h = 0; h < HASH; h++)
+    d->hash[h] = -1;
+  d->inos[0].name = malloc(1);          /* ino 1: the root, "" */
+  if (d->inos[0].name == NULL) {
+    free(d->inos);
+    free(d);
+    return NULL;
+  }
+  d->inos[0].name[0] = 0;
+  d->inos[0].next = -1;
+  d->count = 1;
+  d->fs = fs;
+  mtx_init(&d->lock, mtx_plain);
+  return d;
+}
+
+static void disc_free(disc_t *d)
+{
+  for (unsigned k = 0; k < d->count; k++)
+    free(d->inos[k].name);
+  free(d->inos);
+  free(d->path);
+  mtx_destroy(&d->lock);
+  free(d);
+}
+
+/* --- the bridge: a VFS driver over the entries ---------------------------- */
+
+static void attr_from(uint64_t kind, const fsregs_t *r, vfs_attr_t *attr)
+{
+  memset(attr, 0, sizeof *attr);
+  /* An image (3) in what a filing system holds is a file to the VFS:
+   * FileSwitch makes it an image again by its type (as_riscos). */
+  attr->kind = kind == 2 ? VFS_DIRECTORY : VFS_FILE;
+  attr->load = (uint32_t)r->r[2];
+  attr->exec = (uint32_t)r->r[3];
+  attr->size = (uint32_t)r->r[4];
+  attr->access = (uint32_t)r->r[5] & 0xFFu;
+}
+
+static _kernel_oserror *read_info(disc_t *d, const char *name, fsregs_t *r)
+{
+  memset(r, 0, sizeof *r);
+  r->r[0] = (d->fs->info & FSINFO_NOLEN) ? fsfile_ReadInfoNoLen : fsfile_ReadInfo;
+  r->r[1] = (uint64_t)(uintptr_t)name;
+  r->r[6] = r6_of(d);
+  return call(d->fs, E_FILE, r);
+}
+
+static _kernel_oserror *b_lookup(void *disc, uint64_t dir, const char *name, uint64_t *ino)
+{
+  disc_t          *d = disc;
+  char            *path;
+  fsregs_t         r;
+  _kernel_oserror *e;
+
+  *ino = 0;
+  /* A filing system's root is the filing system: under it "$", or a disc
+   * ":name" and "$" under that, which FileSwitch walks itself (fspath). */
+  if (!d->image && (dir == 1 || is_pseudo(d, dir))) {
+    bool ok = dir == 1 ? (strcmp(name, "$") == 0 || name[0] == ':') : strcmp(name, "$") == 0;
+    if (!ok)
+      return NULL;
+    mtx_lock(&d->lock);
+    *ino = ino_get(d, dir, name, true);
+    mtx_unlock(&d->lock);
+    return *ino != 0 ? NULL : fs_error(FSError_NoMemory);
+  }
+  if ((path = malloc(1024)) == NULL)
+    return fs_error(FSError_NoMemory);
+  if ((e = name_for(d, dir, name, path, 1024)) == NULL &&
+      (e = read_info(d, path, &r)) == NULL && r.r[0] != 0) {
+    mtx_lock(&d->lock);
+    *ino = ino_get(d, dir, name, false);
+    mtx_unlock(&d->lock);
+    if (*ino == 0)
+      e = fs_error(FSError_NoMemory);
+  }
+  free(path);
+  return e;
+}
+
+static _kernel_oserror *b_get_attr(void *disc, uint64_t ino, vfs_attr_t *attr)
+{
+  disc_t          *d = disc;
+  char            *path;
+  fsregs_t         r;
+  _kernel_oserror *e;
+
+  if (is_pseudo(d, ino)) {
+    memset(attr, 0, sizeof *attr);
+    attr->kind = VFS_DIRECTORY;
+    attr->access = VFS_ACCESS_READ | VFS_ACCESS_WRITE;
+    return NULL;
+  }
+  if ((path = malloc(1024)) == NULL)
+    return fs_error(FSError_NoMemory);
+  if ((e = name_for(d, ino, NULL, path, 1024)) == NULL && (e = read_info(d, path, &r)) == NULL) {
+    if (r.r[0] == 0)
+      e = fs_error(FSError_NotFound, path);
+    else
+      attr_from(r.r[0], &r, attr);
+  }
+  free(path);
+  return e;
+}
+
+static _kernel_oserror *b_set_attr(void *disc, uint64_t ino, const vfs_attr_t *attr)
+{
+  disc_t          *d = disc;
+  char            *path;
+  fsregs_t         r;
+  _kernel_oserror *e;
+
+  if (is_pseudo(d, ino))
+    return NULL;
+  if ((path = malloc(1024)) == NULL)
+    return fs_error(FSError_NoMemory);
+  if ((e = name_for(d, ino, NULL, path, 1024)) == NULL) {
+    memset(&r, 0, sizeof r);
+    r.r[0] = fsfile_WriteInfo;
+    r.r[1] = (uint64_t)(uintptr_t)path;
+    r.r[2] = attr->load;
+    r.r[3] = attr->exec;
+    r.r[5] = attr->access;
+    r.r[6] = r6_of(d);
+    e = call(d->fs, E_FILE, &r);
+  }
+  free(path);
+  return e;
+}
+
+static _kernel_oserror *b_create(void *disc, uint64_t dir, const char *name,
+                                 const vfs_attr_t *attr, uint64_t *ino)
+{
+  disc_t          *d = disc;
+  char            *path;
+  fsregs_t         r;
+  _kernel_oserror *e;
+
+  *ino = 0;
+  if ((path = malloc(1024)) == NULL)
+    return fs_error(FSError_NoMemory);
+  if ((e = name_for(d, dir, name, path, 1024)) == NULL) {
+    memset(&r, 0, sizeof r);
+    r.r[0] = attr->kind == VFS_DIRECTORY ? fsfile_CreateDir : fsfile_Create;
+    r.r[1] = (uint64_t)(uintptr_t)path;
+    r.r[2] = attr->load;
+    r.r[3] = attr->exec;
+    r.r[4] = 0;                         /* Create: start and end; CreateDir: entries */
+    r.r[5] = 0;
+    r.r[6] = r6_of(d);
+    if ((e = call(d->fs, E_FILE, &r)) == NULL) {
+      mtx_lock(&d->lock);
+      *ino = ino_get(d, dir, name, false);
+      mtx_unlock(&d->lock);
+      if (*ino == 0)
+        e = fs_error(FSError_NoMemory);
+    }
+  }
+  free(path);
+  return e;
+}
+
+static _kernel_oserror *b_remove(void *disc, uint64_t dir, const char *name, uint64_t ino)
+{
+  disc_t          *d = disc;
+  char            *path;
+  fsregs_t         r;
+  _kernel_oserror *e;
+
+  (void)ino;
+  if ((path = malloc(1024)) == NULL)
+    return fs_error(FSError_NoMemory);
+  if ((e = name_for(d, dir, name, path, 1024)) == NULL) {
+    memset(&r, 0, sizeof r);
+    r.r[0] = fsfile_Delete;
+    r.r[1] = (uint64_t)(uintptr_t)path;
+    r.r[6] = r6_of(d);
+    e = call(d->fs, E_FILE, &r);
+  }
+  free(path);
+  return e;
+}
+
+static _kernel_oserror *b_rename(void *disc, uint64_t ino, uint64_t from_dir, const char *from,
+                                 uint64_t to_dir, const char *to)
+{
+  disc_t          *d = disc;
+  char            *a, *b;
+  fsregs_t         r;
+  _kernel_oserror *e;
+
+  if ((a = malloc(2048)) == NULL)
+    return fs_error(FSError_NoMemory);
+  b = a + 1024;
+  if ((e = name_for(d, from_dir, from, a, 1024)) == NULL &&
+      (e = name_for(d, to_dir, to, b, 1024)) == NULL) {
+    memset(&r, 0, sizeof r);
+    r.r[0] = fsfunc_Rename;
+    r.r[1] = (uint64_t)(uintptr_t)a;
+    r.r[2] = (uint64_t)(uintptr_t)b;
+    r.r[6] = r6_of(d);
+    r.r[7] = r6_of(d);
+    if ((e = call(d->fs, E_FUNC, &r)) == NULL && r.r[1] != 0)
+      e = fs_error(FSError_BadRename);    /* "R1 = 0 if renamed" (s.FSControl RenameEntry) */
+  }
+  if (e == NULL) {
+    /* The ino keeps its number, under its new name. */
+    char    *leaf = malloc(strlen(to) + 1);
+    unsigned k = (unsigned)ino - 1;
+    mtx_lock(&d->lock);
+    if (leaf != NULL && ino >= 2 && ino <= d->count && d->inos[k].name != NULL) {
+      unhash(d, k);
+      free(d->inos[k].name);
+      strcpy(leaf, to);
+      d->inos[k].name = leaf;
+      leaf = NULL;
+      d->inos[d->inos[k].parent - 1].children--;
+      d->inos[k].parent = to_dir;
+      d->inos[to_dir - 1].children++;
+      {
+        unsigned h = hash_of(to_dir, d->inos[k].name);
+        d->inos[k].next = d->hash[h];
+        d->hash[h] = (int32_t)k;
+      }
+    }
+    mtx_unlock(&d->lock);
+    free(leaf);
+  }
+  free(a);
+  return e;
+}
+
+/* The entry at *index, read by ReadDirEntriesInfo (15) one at a time:
+ * R3 1 wanted, R4 the filing system's own offset, -1 back when there are
+ * no more (hdr.LowFSI; PRM 2-543).  Each record: load, exec, length,
+ * attributes, object type, then the name, ended by a zero. */
+#define INDEX_END (~(uint64_t)0)
+
+static _kernel_oserror *b_read_dir(void *disc, uint64_t dir, uint64_t *index,
+                                   vfs_entry_t *entry, bool *end)
+{
+  disc_t          *d = disc;
+  char            *path;
+  uint32_t        *block;
+  fsregs_t         r;
+  _kernel_oserror *e;
+
+  *end = false;
+  if (*index == INDEX_END || (!d->image && dir == 1)) {
+    *end = true;
+    return NULL;
+  }
+  if ((path = malloc(1024 + 20 + VFS_NAME_MAX + 4)) == NULL)
+    return fs_error(FSError_NoMemory);
+  block = (uint32_t *)(void *)(path + 1024);
+  if ((e = name_for(d, dir, NULL, path, 1024)) != NULL) {
+    free(path);
+    return e;
+  }
+  for (;;) {
+    memset(&r, 0, sizeof r);
+    r.r[0] = fsfunc_ReadDirEntriesInfo;
+    r.r[1] = (uint64_t)(uintptr_t)path;
+    r.r[2] = (uint64_t)(uintptr_t)block;
+    r.r[3] = 1;
+    r.r[4] = (uint32_t)*index;
+    r.r[5] = 20 + VFS_NAME_MAX + 4;
+    r.r[6] = r6_of(d);
+    if ((e = call(d->fs, E_FUNC, &r)) != NULL)
+      break;
+    if ((uint32_t)r.r[3] != 0) {
+      fsregs_t info;
+      const char *name = (const char *)(block + 5);
+      info.r[2] = block[0];
+      info.r[3] = block[1];
+      info.r[4] = block[2];
+      info.r[5] = block[3];
+      attr_from(block[4], &info, &entry->attr);
+      snprintf(entry->name, sizeof entry->name, "%s", name);
+      *index = (int32_t)r.r[4] == -1 ? INDEX_END : (uint32_t)r.r[4];
+      break;
+    }
+    if ((int32_t)r.r[4] == -1) {
+      *end = true;
+      break;
+    }
+    *index = (uint32_t)r.r[4];              /* nothing this time, but more to come */
+  }
+  free(path);
+  return e;
+}
+
+static _kernel_oserror *b_open(void *disc, uint64_t ino, unsigned flags, const char *special,
+                               void **data)
+{
+  disc_t          *d = disc;
+  char            *path;
+  file_t          *f;
+  fsregs_t         r;
+  _kernel_oserror *e;
+
+  *data = NULL;
+  if (is_pseudo(d, ino))
+    return fs_error(FSError_IsADirectory, "$");
+  if ((path = malloc(1024)) == NULL || (f = calloc(1, sizeof *f)) == NULL) {
+    free(path);
+    return fs_error(FSError_NoMemory);
+  }
+  if ((e = name_for(d, ino, NULL, path, 1024)) == NULL) {
+    memset(&r, 0, sizeof r);
+    r.r[0] = (flags & VFS_OPEN_WRITE) ? fsopen_Update : fsopen_ReadOnly;
+    r.r[1] = (uint64_t)(uintptr_t)path;
+    /* R3: FileSwitch's handle for the file, which the VFS gives the
+     * driver no sight of; a number of FileSwitch's own, never reused. */
+    r.r[3] = __atomic_add_fetch(&open_serial, 1, __ATOMIC_RELAXED) & 0xFFFFFFu;
+    r.r[6] = d->image ? d->image_handle : (uint64_t)(uintptr_t)special;
+    if ((e = call(d->fs, E_OPEN, &r)) == NULL && r.r[1] == 0)
+      e = fs_error(FSError_FileNotFound, path);
+  }
+  if (e == NULL) {
+    f->handle = r.r[1];
+    f->info = (uint32_t)r.r[0];
+    f->buffer = (uint32_t)r.r[2];
+    f->extent = (uint32_t)r.r[3];
+    f->allocated = (uint32_t)r.r[4];
+    if (f->buffer > MAX_BUFFSIZE || (f->buffer & (f->buffer - 1)) != 0)
+      f->buffer = 0;                    /* "Bad buffer size": taken as unbuffered */
+    if (f->buffer != 0 && (f->bounce = malloc(BOUNCE)) == NULL) {
+      memset(&r, 0, sizeof r);
+      r.r[1] = f->handle;
+      (void)call(d->fs, E_CLOSE, &r);
+      e = fs_error(FSError_NoMemory);
+    }
+  }
+  free(path);
+  if (e != NULL) {
+    free(f);
+    return e;
+  }
+  if (f->buffer == 0) {
+    memset(&r, 0, sizeof r);
+    r.r[0] = fsargs_ReadEXT;
+    r.r[1] = f->handle;
+    if (call(d->fs, E_ARGS, &r) == NULL)
+      f->extent = (uint32_t)r.r[2];
+  }
+  *data = f;
+  return NULL;
+}
+
+static void b_close(void *disc, uint64_t ino, void *data)
+{
+  disc_t  *d = disc;
+  file_t  *f = data;
+  fsregs_t r;
+
+  (void)ino;
+  if (f == NULL)
+    return;
+  /* WriteRealExtentOnClose (s.StreamBits:1180): the extent the file was
+   * given, then the close, R2 and R3 0 so that it is not restamped:
+   * FileSwitch stamps a written file itself (openfile, stamp). */
+  if (f->extent_changed && f->buffer != 0) {
+    memset(&r, 0, sizeof r);
+    r.r[0] = fsargs_SetEXT;
+    r.r[1] = f->handle;
+    r.r[2] = f->extent;
+    (void)call(d->fs, E_ARGS, &r);
+  }
+  memset(&r, 0, sizeof r);
+  r.r[1] = f->handle;
+  (void)call(d->fs, E_CLOSE, &r);
+  free(f->bounce);
+  free(f);
+}
+
+/* Buffered: whole buffers through getbytes (R1 handle, R2 memory, R3 the
+ * count, R4 the offset, both multiples of the buffer size). */
+static _kernel_oserror *get_blocks(disc_t *d, file_t *f, uint64_t at, uint64_t length)
+{
+  fsregs_t r;
+
+  memset(&r, 0, sizeof r);
+  r.r[1] = f->handle;
+  r.r[2] = (uint64_t)(uintptr_t)f->bounce;
+  r.r[3] = length;
+  r.r[4] = at;
+  return call(d->fs, E_GET, &r);
+}
+
+static _kernel_oserror *put_blocks(disc_t *d, file_t *f, uint64_t at, uint64_t length)
+{
+  fsregs_t r;
+
+  memset(&r, 0, sizeof r);
+  r.r[1] = f->handle;
+  r.r[2] = (uint64_t)(uintptr_t)f->bounce;
+  r.r[3] = length;
+  r.r[4] = at;
+  return call(d->fs, E_PUT, &r);
+}
+
+static _kernel_oserror *set_ptr(disc_t *d, file_t *f, uint64_t at)
+{
+  fsregs_t r;
+
+  memset(&r, 0, sizeof r);
+  r.r[0] = fsargs_SetPTR;
+  r.r[1] = f->handle;
+  r.r[2] = at;
+  return call(d->fs, E_ARGS, &r);
+}
+
+static _kernel_oserror *b_read(void *disc, uint64_t ino, void *data, uint64_t offset,
+                               void *buffer, uint64_t length, uint64_t *done)
+{
+  disc_t          *d = disc;
+  file_t          *f = data;
+  uint8_t         *to = buffer;
+  _kernel_oserror *e = NULL;
+  fsregs_t         r;
+
+  (void)ino;
+  *done = 0;
+  if (f == NULL)
+    return fs_error(FSError_Channel);
+  if (offset >= f->extent)
+    return NULL;
+  if (length > f->extent - offset)
+    length = f->extent - offset;
+  if (f->buffer != 0) {
+    while (e == NULL && length > 0) {
+      uint64_t at = offset & ~(f->buffer - 1), skip = offset - at;
+      uint64_t span = (skip + length + f->buffer - 1) & ~(f->buffer - 1), n;
+      if (span > BOUNCE)
+        span = BOUNCE;
+      if ((e = get_blocks(d, f, at, span)) != NULL)
+        break;
+      n = span - skip < length ? span - skip : length;
+      memcpy(to, f->bounce + skip, n);
+      to += n;
+      offset += n;
+      length -= n;
+      *done += n;
+    }
+    return e;
+  }
+  /* Unbuffered: OS_GBPB 3's reason through the gbpb entry, if the file
+   * said it takes it, else a byte at a time (PRM 2-534). */
+  if ((f->info & fsopen_UnbufferedGBPB) && d->fs->entry[E_GBPB] != 0) {
+    memset(&r, 0, sizeof r);
+    r.r[0] = 3;
+    r.r[1] = f->handle;
+    r.r[2] = (uint64_t)(uintptr_t)to;
+    r.r[3] = length;
+    r.r[4] = offset;
+    if ((e = call(d->fs, E_GBPB, &r)) == NULL)
+      *done = length - (uint32_t)r.r[3];
+    return e;
+  }
+  if ((e = set_ptr(d, f, offset)) != NULL)
+    return e;
+  while (length-- > 0) {
+    memset(&r, 0, sizeof r);
+    r.r[1] = f->handle;
+    if ((e = call(d->fs, E_GET, &r)) != NULL || (r.flags & FLAG_C))
+      break;
+    *to++ = (uint8_t)r.r[0];
+    (*done)++;
+  }
+  return e;
+}
+
+static _kernel_oserror *ensure(disc_t *d, file_t *f, uint64_t size)
+{
+  fsregs_t         r;
+  _kernel_oserror *e;
+
+  if (size <= f->allocated)
+    return NULL;
+  memset(&r, 0, sizeof r);
+  r.r[0] = fsargs_EnsureSize;
+  r.r[1] = f->handle;
+  r.r[2] = size;
+  if ((e = call(d->fs, E_ARGS, &r)) == NULL)
+    f->allocated = (uint32_t)r.r[2] > size ? (uint32_t)r.r[2] : size;
+  return e;
+}
+
+static _kernel_oserror *b_write(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                const void *buffer, uint64_t length)
+{
+  disc_t          *d = disc;
+  file_t          *f = data;
+  const uint8_t   *from = buffer;
+  _kernel_oserror *e = NULL;
+  fsregs_t         r;
+
+  (void)ino;
+  if (f == NULL)
+    return fs_error(FSError_Channel);
+  if (offset + length > 0xFFFFFFFFu)
+    return fs_error(FSError_FileTooBig);
+  if (f->buffer == 0) {
+    if ((f->info & fsopen_UnbufferedGBPB) && d->fs->entry[E_GBPB] != 0) {
+      memset(&r, 0, sizeof r);
+      r.r[0] = 1;
+      r.r[1] = f->handle;
+      r.r[2] = (uint64_t)(uintptr_t)from;
+      r.r[3] = length;
+      r.r[4] = offset;
+      e = call(d->fs, E_GBPB, &r);
+    } else if ((e = set_ptr(d, f, offset)) == NULL) {
+      while (e == NULL && length-- > 0) {
+        memset(&r, 0, sizeof r);
+        r.r[0] = *from++;
+        r.r[1] = f->handle;
+        e = call(d->fs, E_PUT, &r);
+      }
+    }
+    return e;
+  }
+  /* Buffered, as FileSwitch's own buffers did it: the gap past the end
+   * zeroed (fsargs_WriteZeroes), space made (fsargs_EnsureSize), then a
+   * buffer at a time, a part of one read first. */
+  if ((e = ensure(d, f, offset + length)) != NULL)
+    return e;
+  if (offset > f->extent) {
+    memset(&r, 0, sizeof r);
+    r.r[0] = fsargs_WriteZeroes;
+    r.r[1] = f->handle;
+    r.r[2] = f->extent;
+    r.r[3] = offset - f->extent;
+    if ((e = call(d->fs, E_ARGS, &r)) != NULL)
+      return e;
+    f->extent = offset;
+    f->extent_changed = true;
+  }
+  while (e == NULL && length > 0) {
+    uint64_t at = offset & ~(f->buffer - 1), skip = offset - at;
+    uint64_t span = (skip + length + f->buffer - 1) & ~(f->buffer - 1), n;
+    if (span > BOUNCE)
+      span = BOUNCE;
+    n = span - skip < length ? span - skip : length;
+    if (skip != 0 || n % f->buffer != 0) {
+      if (at < f->extent)
+        e = get_blocks(d, f, at, span);
+      else
+        memset(f->bounce, 0, span);
+    }
+    if (e != NULL)
+      break;
+    memcpy(f->bounce + skip, from, n);
+    if ((e = put_blocks(d, f, at, span)) != NULL)
+      break;
+    from += n;
+    offset += n;
+    length -= n;
+    if (offset > f->extent) {
+      f->extent = offset;
+      f->extent_changed = true;
+    }
+  }
+  return e;
+}
+
+/* With the disc's object lock: the size of ino.  Through the file it is
+ * open on if it is, else opened for update for this alone. */
+static _kernel_oserror *b_truncate(void *disc, uint64_t ino, uint64_t size)
+{
+  disc_t          *d = disc;
+  void            *data;
+  file_t          *f;
+  fsregs_t         r;
+  _kernel_oserror *e;
+
+  if ((e = b_open(disc, ino, VFS_OPEN_READ | VFS_OPEN_WRITE, NULL, &data)) != NULL)
+    return e;
+  f = data;
+  memset(&r, 0, sizeof r);
+  r.r[0] = fsargs_SetEXT;
+  r.r[1] = f->handle;
+  r.r[2] = size;
+  e = call(d->fs, E_ARGS, &r);
+  f->extent_changed = false;
+  b_close(disc, ino, data);
+  return e;
+}
+
+static _kernel_oserror *b_space(void *disc, uint64_t *free_space, uint64_t *size)
+{
+  disc_t          *d = disc;
+  fsregs_t         r;
+  _kernel_oserror *e;
+
+  /* ReadFreeSpace is one of the multi-FS extensions (hdr.LowFSI). */
+  if (d->image || !(d->fs->info & FSINFO_MULTIFS))
+    return fs_error(FSError_UnsupportedFSEntry);
+  memset(&r, 0, sizeof r);
+  r.r[0] = fsfunc_ReadFreeSpace;
+  r.r[1] = (uint64_t)(uintptr_t)"$";
+  if ((e = call(d->fs, E_FUNC, &r)) == NULL) {
+    *free_space = (uint32_t)r.r[0];
+    *size = (uint32_t)r.r[2];
+  }
+  return e;
+}
+
+static void b_forget(void *disc, uint64_t ino)
+{
+  disc_t *d = disc;
+
+  mtx_lock(&d->lock);
+  ino_drop(d, ino);
+  mtx_unlock(&d->lock);
+}
+
+static const vfs_driver_t bridge = {
+  .version  = VFS_DRIVER_VERSION,
+  .flags    = 0,
+  .name     = "FileSwitch",
+  .lookup   = b_lookup,
+  .get_attr = b_get_attr,
+  .set_attr = b_set_attr,
+  .create   = b_create,
+  .remove   = b_remove,
+  .rename   = b_rename,
+  .read_dir = b_read_dir,
+  .read     = b_read,
+  .write    = b_write,
+  .truncate = b_truncate,
+  .space    = b_space,
+  .forget   = b_forget,
+  .open     = b_open,
+  .close    = b_close,
+};
+
+/* --- the records ---------------------------------------------------------- */
+
+static fscb_t *find_fs(const char *name)
+{
+  for (fscb_t *f = records; f != NULL; f = f->next)
+    if (!f->image && same_name(f->name, name))
+      return f;
+  return NULL;
+}
+
+static fscb_t *find_ifs(uint32_t type)
+{
+  for (fscb_t *f = records; f != NULL; f = f->next)
+    if (f->image && f->type == type)
+      return f;
+  return NULL;
+}
+
+bool fsmodule_image_type(uint32_t load, uint32_t exec)
+{
+  uint32_t type;
+
+  (void)exec;
+  if ((load & 0xFFF00000u) != 0xFFF00000u)
+    return false;
+  type = (load >> 8) & 0xFFFu;
+  return (__atomic_load_n(&image_types[type / 64], __ATOMIC_RELAXED) >> (type % 64)) & 1u;
+}
+
+static void set_image_type(uint32_t type, bool on)
+{
+  uint64_t bit = 1ull << (type % 64);
+
+  if (on)
+    __atomic_or_fetch(&image_types[type / 64], bit, __ATOMIC_RELEASE);
+  else
+    __atomic_and_fetch(&image_types[type / 64], ~bit, __ATOMIC_RELEASE);
+}
+
+/* The entries from the block: an offset of 0 is "not provided"; one that
+ * is not word aligned is refused, where 5.30 put its "hate" entry in its
+ * place (AddFSEntry:283-298), which gave UnalignedFSEntry on every call. */
+static _kernel_oserror *entries_from(fscb_t *f, uint64_t base, const uint32_t *offsets,
+                                     unsigned count)
+{
+  for (unsigned i = 0; i < count; i++) {
+    f->entry[i] = offsets[i] == 0 ? 0 : base + offsets[i];
+    if (f->entry[i] & 3u)
+      return fs_error(FSError_UnalignedFSEntry);
+  }
+  return NULL;
+}
+
+static _kernel_oserror *add_driver(fscb_t *f)
+{
+  _kernel_oserror *e;
+
+  f->driver = bridge;
+  f->driver.name = f->name;             /* for the log: "the SparkFS format driver added" */
+  f->driver.fs = f->image ? NULL : f->name;
+  f->driver.fs_number = f->number;
+  if ((e = _swix(OS_VFS, _INR(0, 1), VFS_AddDriver, &f->driver)) == NULL)
+    f->added = true;
+  return e;
+}
+
+static _kernel_oserror *mount_fs(fscb_t *f)
+{
+  _kernel_oserror *e;
+  uint64_t         m = 0;
+  unsigned         flags = VFS_MOUNT_NO_DISC_NAME;
+
+  if ((f->disc = disc_new(f)) == NULL)
+    return fs_error(FSError_NoMemory);
+  if (f->info & FSINFO_SPECIAL)
+    flags |= VFS_MOUNT_SPECIAL;
+  if (f->info & FSINFO_READONLY)
+    flags |= VFS_MOUNT_READ_ONLY;
+  e = _swix(OS_VFS, _INR(0, 7) | _OUT(0), VFS_Mount, &f->driver, f->disc, f->name, f->number,
+            f->name, (uint64_t)1, flags, &m);
+  if (e != NULL) {
+    disc_free(f->disc);
+    f->disc = NULL;
+    return e;
+  }
+  f->disc->mount = (vfs_mount_t *)(uintptr_t)m;
+  return NULL;
+}
+
+static void close_image(disc_t *d);
+
+/* A record taken away: its images closed, its files with them (the VFS's
+ * dismount of a disc that has gone: whatever still holds a node or a file
+ * on it gets "Disc not present" from then on, and the entries are never
+ * called again), its driver removed. */
+static void remove_record(fscb_t *f)
+{
+  if (f->image) {
+    for (;;) {
+      disc_t *d;
+      lock_take(&records_lock);
+      for (d = images; d != NULL && d->fs != f; d = d->next_image)
+        ;
+      lock_give(&records_lock);
+      if (d == NULL)
+        break;
+      close_image(d);
+    }
+  } else if (f->disc != NULL) {
+    (void)openfile_close_all(f->name);
+    (void)_swix(OS_VFS, _INR(0, 1), VFS_DismountGone, f->disc->mount);
+    disc_free(f->disc);
+    f->disc = NULL;
+  }
+  if (f->added)
+    (void)_swix(OS_VFS, _INR(0, 1), VFS_RemoveDriver, &f->driver);
+  free(f);
+}
+
+/* OS_FSControl 12: R1 the module's base, R2 the information block's
+ * offset in it, R3 R12's value.  The same name again updates the record,
+ * as 5.30 does; here by putting a new one in its place. */
+_kernel_oserror *fsmodule_add(fs_call_t *s)
+{
+  const uint32_t  *block = (const uint32_t *)(uintptr_t)(s->r[1] + (uint32_t)s->r[2]);
+  const char      *name;
+  fscb_t          *f, *old;
+  uint32_t         offsets[E_COUNT];
+  _kernel_oserror *e;
+  size_t           n;
+
+  if ((f = calloc(1, sizeof *f)) == NULL)
+    return fs_error(FSError_NoMemory);
+  name = (const char *)(uintptr_t)(s->r[1] + block[FS_NAME]);
+  for (n = 0; n < sizeof f->name - 1 && (unsigned char)name[n] > ' '; n++)
+    f->name[n] = name[n];
+  if (block[FS_NAME] == 0 || n == 0) {
+    free(f);
+    return fs_error(FSError_BadFileName, "");
+  }
+  f->base = s->r[1];
+  f->r12 = s->r[3];
+  f->info = block[FS_INFO];
+  f->number = f->info & 0xFFu;
+  f->extra = (f->info & FSINFO_EXTRA) ? block[FS_EXTRA] : 0;
+  f->startup = block[FS_STARTUP] == 0xFFFFFFFFu ? (uint64_t)-1
+             : block[FS_STARTUP] == 0 ? 0 : s->r[1] + block[FS_STARTUP];
+  for (unsigned i = 0; i < 6; i++)
+    offsets[i] = block[FS_OPEN + i];
+  offsets[E_FUNC] = block[FS_FUNC];
+  offsets[E_GBPB] = block[FS_GBPB];
+  if ((e = entries_from(f, f->base, offsets, E_COUNT)) != NULL) {
+    free(f);
+    return e;
+  }
+  lock_take(&records_lock);
+  old = find_fs(f->name);
+  if (old != NULL) {
+    for (fscb_t **p = &records; *p != NULL; p = &(*p)->next)
+      if (*p == old) {
+        *p = old->next;
+        break;
+      }
+  }
+  lock_give(&records_lock);
+  if (old != NULL)
+    remove_record(old);
+  if ((e = add_driver(f)) != NULL || (e = mount_fs(f)) != NULL) {
+    if (f->added)
+      (void)_swix(OS_VFS, _INR(0, 1), VFS_RemoveDriver, &f->driver);
+    free(f);
+    return e;
+  }
+  lock_take(&records_lock);
+  f->next = records;
+  records = f;
+  lock_give(&records_lock);
+  return NULL;
+}
+
+/* OS_FSControl 16: R1 the name; a number is refused (RemoveFSEntry
+ * :846-870). */
+_kernel_oserror *fsmodule_remove(fs_call_t *s)
+{
+  char    name[16];
+  size_t  n;
+  fscb_t *f;
+
+  if ((s->r[1] & ~(uint64_t)0xFF) == 0)
+    return fs_error(FSError_CantRemoveFSByNumber);
+  for (n = 0; n < sizeof name - 1 && ((const char *)(uintptr_t)s->r[1])[n] > ' '; n++)
+    name[n] = ((const char *)(uintptr_t)s->r[1])[n];
+  name[n] = 0;
+  lock_take(&records_lock);
+  if ((f = find_fs(name)) != NULL)
+    for (fscb_t **p = &records; *p != NULL; p = &(*p)->next)
+      if (*p == f) {
+        *p = f->next;
+        break;
+      }
+  lock_give(&records_lock);
+  if (f == NULL)
+    return fs_error(FSError_FSDoesntExist, name);
+  remove_record(f);
+  return NULL;
+}
+
+/* OS_FSControl 35: R1 the module's base, R2 the IFS block's offset, R3
+ * R12's value (AddImageFSEntry:394-470).  One record for each file type. */
+_kernel_oserror *fsmodule_add_image(fs_call_t *s)
+{
+  const uint32_t  *block = (const uint32_t *)(uintptr_t)(s->r[1] + (uint32_t)s->r[2]);
+  fscb_t          *f, *old;
+  uint32_t         offsets[E_COUNT] = { 0 };
+  _kernel_oserror *e;
+
+  if ((f = calloc(1, sizeof *f)) == NULL)
+    return fs_error(FSError_NoMemory);
+  f->image = true;
+  f->base = s->r[1];
+  f->r12 = s->r[3];
+  f->info = block[IFS_INFO];
+  f->number = 0;
+  f->type = block[IFS_TYPE] & 0xFFFu;
+  snprintf(f->name, sizeof f->name, "Image&%03X", (unsigned)f->type);
+  for (unsigned i = 0; i < 7; i++)
+    offsets[i] = block[IFS_OPEN + i];
+  if ((e = entries_from(f, f->base, offsets, E_COUNT)) != NULL ||
+      (e = add_driver(f)) != NULL) {
+    free(f);
+    return e;
+  }
+  lock_take(&records_lock);
+  old = find_ifs(f->type);
+  if (old != NULL)
+    for (fscb_t **p = &records; *p != NULL; p = &(*p)->next)
+      if (*p == old) {
+        *p = old->next;
+        break;
+      }
+  f->next = records;
+  records = f;
+  lock_give(&records_lock);
+  set_image_type(f->type, true);
+  if (old != NULL)
+    remove_record(old);
+  return NULL;
+}
+
+/* OS_FSControl 36: R1 the file type. */
+_kernel_oserror *fsmodule_remove_image(fs_call_t *s)
+{
+  fscb_t *f;
+
+  lock_take(&records_lock);
+  if ((f = find_ifs((uint32_t)s->r[1] & 0xFFFu)) != NULL)
+    for (fscb_t **p = &records; *p != NULL; p = &(*p)->next)
+      if (*p == f) {
+        *p = f->next;
+        break;
+      }
+  lock_give(&records_lock);
+  if (f == NULL)
+    return fs_error(FSError_UnknownFilingSystem);
+  set_image_type(f->type, false);
+  remove_record(f);
+  return NULL;
+}
+
+/* OS_FSControl 20: R1 the filing system's name or number -> R1 its
+ * module's base, R2 R12's value; R1 0 if the filing system has none
+ * (s.FSControl ReadModuleBaseEntry). */
+_kernel_oserror *fsmodule_module_base(fs_call_t *s)
+{
+  fscb_t *found = NULL;
+
+  lock_take(&records_lock);
+  for (fscb_t *f = records; f != NULL && found == NULL; f = f->next)
+    if (!f->image &&
+        ((s->r[1] & ~(uint64_t)0xFF) == 0 ? f->number == s->r[1]
+                                          : same_name(f->name, (const char *)(uintptr_t)s->r[1])))
+      found = f;
+  s->r[1] = found != NULL ? found->base : 0;
+  s->r[2] = found != NULL ? found->r12 : 0;
+  lock_give(&records_lock);
+  return NULL;
+}
+
+bool fsmodule_find_mount(const char *fs, vfs_mount_t **mount)
+{
+  vfs_mount_t *m = NULL;
+  char         name[16];
+  size_t       n;
+
+  if (__atomic_load_n(&records, __ATOMIC_ACQUIRE) == NULL)
+    return false;
+  for (n = 0; n < sizeof name - 1 && fs[n] != 0; n++)
+    name[n] = fs[n];
+  name[n] = 0;
+  lock_take(&records_lock);
+  {
+    fscb_t *f = find_fs(name);
+    if (f != NULL && f->disc != NULL)
+      m = f->disc->mount;
+  }
+  lock_give(&records_lock);
+  if (m == NULL)
+    return false;
+  *mount = vfs_find_mount(name, NULL);
+  return *mount != NULL;
+}
+
+bool fsmodule_is_fs_mount(vfs_mount_t *m)
+{
+  bool found = false;
+
+  /* Every path FileSwitch resolves asks this: with no filing system of a
+   * module's there, one load and nothing else (a native driver's path). */
+  if (__atomic_load_n(&records, __ATOMIC_ACQUIRE) == NULL)
+    return false;
+  lock_take(&records_lock);
+  for (fscb_t *f = records; f != NULL && !found; f = f->next)
+    found = !f->image && f->disc != NULL && f->disc->mount == m;
+  lock_give(&records_lock);
+  return found;
+}
+
+/* --- images ---------------------------------------------------------------- */
+
+static _kernel_oserror *root_of(disc_t *d, vfs_node_t **root)
+{
+  const char *fs, *disc;
+  unsigned    number;
+
+  return vfs_mount_info(d->mount, &fs, &disc, &number, root);
+}
+
+_kernel_oserror *fsmodule_enter_image(vfs_node_t *file, const vfs_attr_t *attr,
+                                      const char *path, vfs_node_t **root)
+{
+  uint32_t         type = (attr->load >> 8) & 0xFFFu;
+  disc_t          *d, *other;
+  fscb_t          *ifs;
+  fs_path_t       *p;
+  fsregs_t         r;
+  char             name[32];
+  uint64_t         m = 0;
+  _kernel_oserror *e;
+
+  *root = NULL;
+  lock_take(&records_lock);
+  for (d = images; d != NULL && d->file_node != file; d = d->next_image)
+    ;
+  ifs = find_ifs(type);
+  lock_give(&records_lock);
+  if (d != NULL)
+    return root_of(d, root);
+  if (ifs == NULL)
+    return fs_error(FSError_UnknownFilingSystem);
+  if ((d = disc_new(ifs)) == NULL || (p = calloc(1, sizeof *p)) == NULL ||
+      (d->path = malloc(strlen(path) + 1)) == NULL) {
+    if (d != NULL)
+      disc_free(d);
+    return fs_error(FSError_NoMemory);
+  }
+  strcpy(d->path, path);
+  d->image = true;
+
+  /* The file opened for update, a FileSwitch handle (OpenMultiFSFile:
+   * open_update :OR: open_mustopen :OR: open_nodir :OR: open_nopath). */
+  p->node = file;
+  p->attr = *attr;
+  p->attr.kind = VFS_FILE;
+  snprintf(p->path, sizeof p->path, "%s", path);
+  {
+    vfs_mount_t *mount = vfs_node_mount(file);
+    const char  *fs, *disc;
+    vfs_node_t  *mroot;
+    if (vfs_mount_info(mount, &fs, &disc, &p->number, &mroot) == NULL) {
+      snprintf(p->fs, sizeof p->fs, "%s", fs);
+      vfs_release_node(mroot);
+    }
+  }
+  e = openfile_open(p, true, true, false, &d->file);
+  free(p);
+  if (e != NULL) {
+    disc_free(d);
+    return e;
+  }
+  vfs_hold_node(file);
+  d->file_node = file;
+
+  /* NewImage: R1 the handle, R2 the buffer size; R1 back its handle. */
+  memset(&r, 0, sizeof r);
+  r.r[0] = fsfunc_NewImage;
+  r.r[1] = d->file;
+  r.r[2] = MAX_BUFFSIZE;
+  if ((e = call(ifs, E_FUNC, &r)) != NULL) {
+    (void)openfile_close(d->file);
+    vfs_release_node(file);
+    disc_free(d);
+    return e;
+  }
+  d->image_handle = r.r[1];
+
+  snprintf(name, sizeof name, "I%u", __atomic_add_fetch(&image_serial, 1, __ATOMIC_RELAXED));
+  e = _swix(OS_VFS, _INR(0, 7) | _OUT(0), VFS_Mount, &ifs->driver, d, "Image", 0, name,
+            (uint64_t)1, VFS_MOUNT_NO_DISC_NAME | VFS_MOUNT_IMAGE, &m);
+  if (e != NULL) {
+    memset(&r, 0, sizeof r);
+    r.r[0] = fsfunc_ImageClosing;
+    r.r[1] = d->image_handle;
+    (void)call(ifs, E_FUNC, &r);
+    (void)openfile_close(d->file);
+    vfs_release_node(file);
+    disc_free(d);
+    return e;
+  }
+  d->mount = (vfs_mount_t *)(uintptr_t)m;
+
+  /* Two threads may have opened the same image at once: the first in
+   * the list stays, the other is closed again. */
+  lock_take(&records_lock);
+  for (other = images; other != NULL && other->file_node != file; other = other->next_image)
+    ;
+  if (other == NULL) {
+    d->next_image = images;
+    images = d;
+  }
+  lock_give(&records_lock);
+  if (other != NULL) {
+    close_image(d);
+    d = other;
+  }
+  return root_of(d, root);
+}
+
+/* ImageClosing, then the file (s.StreamBits:1150-1170: ImageClosing comes
+ * before the file is closed; errors from it are ignored). */
+static void close_image(disc_t *d)
+{
+  fsregs_t r;
+  bool     listed = false;
+
+  lock_take(&records_lock);
+  for (disc_t **p = &images; *p != NULL; p = &(*p)->next_image)
+    if (*p == d) {
+      *p = d->next_image;
+      listed = true;
+      break;
+    }
+  lock_give(&records_lock);
+  (void)listed;
+  if (d->mount != NULL)
+    (void)_swix(OS_VFS, _INR(0, 1), VFS_DismountGone, d->mount);
+  memset(&r, 0, sizeof r);
+  r.r[0] = fsfunc_ImageClosing;
+  r.r[1] = d->image_handle;
+  (void)call(d->fs, E_FUNC, &r);
+  (void)openfile_close(d->file);
+  vfs_release_node(d->file_node);
+  disc_free(d);
+}
+
+static bool prefix_of(const char *prefix, const char *path)
+{
+  size_t n = strlen(prefix);
+
+  if (strlen(path) < n)
+    return false;
+  for (size_t i = 0; i < n; i++) {
+    int a = (unsigned char)prefix[i], b = (unsigned char)path[i];
+    a += (a >= 'A' && a <= 'Z') ? 32 : 0;
+    b += (b >= 'A' && b <= 'Z') ? 32 : 0;
+    if (a != b)
+      return false;
+  }
+  return path[n] == 0 || path[n] == '.';
+}
+
+unsigned fsmodule_close_images(const char *prefix)
+{
+  unsigned closed = 0;
+
+  for (;;) {
+    disc_t *d;
+    lock_take(&records_lock);
+    for (d = images; d != NULL && prefix != NULL && !prefix_of(prefix, d->path);
+         d = d->next_image)
+      ;
+    lock_give(&records_lock);
+    if (d == NULL)
+      return closed;
+    close_image(d);
+    closed++;
+  }
+}
+
+void fsmodule_started(void)
+{
+  (void)_swix(OS_ServiceCall, _IN(1), Service_FSRedeclare);
+}
+
+void fsmodule_final(void)
+{
+  (void)fsmodule_close_images(NULL);
+  for (;;) {
+    fscb_t *f;
+    lock_take(&records_lock);
+    if ((f = records) != NULL)
+      records = f->next;
+    lock_give(&records_lock);
+    if (f == NULL)
+      return;
+    if (f->image)
+      set_image_type(f->type, false);
+    remove_record(f);
+  }
+}

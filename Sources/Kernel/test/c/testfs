@@ -1,0 +1,780 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* testfs.c: TestFS, a native filing system module with entry points, for
+ * testing FileSwitch's OS_FSControl 12 and 35 (cmhg.TestFSHdr).
+ *
+ * PRIVATE TO OUR TEST BUILDS: filing system number 250 and image file
+ * type &0F0 are not RISC OS allocations; they are free in 5.30's
+ * hdr.FSNumbers and hdr.FileTypes, and this module is never built into a
+ * release image (Andy, 17/11/2026).
+ *
+ * As a filing system ("TestFS", 250) it keeps a tree in memory, its files
+ * buffered (512-byte buffers: getbytes and putbytes by whole buffers).  As
+ * the image filing system for &0F0 it reads an image file whole at
+ * NewImage, through the FileSwitch handle it is given, keeps the tree in
+ * memory, its files unbuffered (a byte at a time), and writes it back at
+ * ImageClosing.  An image is a list of records, each: kind, load, exec,
+ * attributes, length (words), the whole name ("a.b", ended by a zero and
+ * padded to a word), then the data, padded to a word.
+ *
+ * The entries are called as Doc.Interface.ABI's "Handlers registered with
+ * the kernel": X0 to X7 as R0 to R7, X12 R3 of the declaration.  The
+ * module is SMP-safe, so they come on any CPU at once: one mutex. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "TestFSHdr.h"
+
+#define TESTFS_NUMBER 250u               /* private to our test builds */
+#define TESTFS_TYPE   0x0F0u             /* private to our test builds */
+#define BUFFER        512u
+
+/* hdr.LowFSI's information words. */
+#define FSINFO_DONTUSELOAD (1u << 20)
+#define FSINFO_DONTUSESAVE (1u << 19)
+#define FSOPEN_WRITE       (1u << 31)
+#define FSOPEN_READ        (1u << 30)
+
+typedef struct node {
+  struct node *parent, *child, *sibling;
+  char        *name;
+  unsigned     kind;                     /* 1 file, 2 directory */
+  uint32_t     load, exec, attr;
+  uint8_t     *data;
+  uint32_t     size, allocated;
+} node_t;
+
+#define HANDLES 32u
+#define IMAGES  8u
+
+typedef struct {
+  node_t  *node;                         /* NULL: free */
+  uint32_t pointer;                      /* unbuffered files */
+  bool     write;
+} handle_t;
+
+static mtx_t    lock;
+static node_t   fs_root;                 /* "$" */
+static node_t   image_root[IMAGES];
+static int      image_file[IMAGES];       /* FileSwitch's handle, 0: free */
+static handle_t handles[HANDLES];
+static void    *private_word;
+
+typedef struct {
+  uint64_t r[8];
+  uint64_t flags;
+} regs_t;
+
+#define FLAG_C (1ul << 29)
+
+static _kernel_oserror not_found = { 0xD6, "Not found" };
+static _kernel_oserror no_memory = { 0x101, "No room in RMA" };
+static _kernel_oserror bad_handle = { 0xDE, "Channel" };
+static _kernel_oserror unsupported = { 0x40E, "Filing system does not support this "
+                                              "operation" };
+static _kernel_oserror not_empty = { 0xB4, "Directory not empty" };
+static _kernel_oserror exists = { 0xC4, "Already exists" };
+
+/* --- the trees ------------------------------------------------------------- */
+
+static bool same(const char *a, size_t n, const char *b)
+{
+  size_t i;
+
+  for (i = 0; i < n && b[i] != 0; i++) {
+    int ca = (unsigned char)a[i], cb = (unsigned char)b[i];
+    ca += (ca >= 'A' && ca <= 'Z') ? 32 : 0;
+    cb += (cb >= 'A' && cb <= 'Z') ? 32 : 0;
+    if (ca != cb)
+      return false;
+  }
+  return i == n && b[i] == 0;
+}
+
+/* The root a call is about: an image's (R6 its handle) or the filing
+ * system's. */
+static node_t *root_for(bool image, uint64_t r6)
+{
+  if (!image)
+    return &fs_root;
+  if (r6 == 0 || r6 > IMAGES || image_file[r6 - 1] == 0)
+    return NULL;
+  return &image_root[r6 - 1];
+}
+
+/* name's node in the tree, or NULL; *parent the directory it is or would
+ * be in, *leaf its last part.  A filing system's names start "$" (the
+ * root; no disc names), an image's are from its root ("" the root). */
+static node_t *find(node_t *root, bool image, const char *name, node_t **parent,
+                    const char **leaf)
+{
+  node_t     *dir = root, *n = root;
+  const char *p = name;
+
+  if (parent != NULL)
+    *parent = NULL;
+  if (leaf != NULL)
+    *leaf = "";
+  if (!image) {
+    if (p[0] != '$')
+      return NULL;
+    p++;
+    if (*p == '.')
+      p++;
+    else if (*p != 0)
+      return NULL;
+  }
+  while (*p != 0) {
+    const char *end = strchr(p, '.');
+    size_t      len = end != NULL ? (size_t)(end - p) : strlen(p);
+    if (n == NULL || n->kind != 2)
+      return NULL;
+    dir = n;
+    if (parent != NULL)
+      *parent = dir;
+    if (leaf != NULL)
+      *leaf = p;
+    for (n = dir->child; n != NULL && !same(p, len, n->name); n = n->sibling)
+      ;
+    p += len;
+    if (*p == '.') {
+      p++;
+      if (n == NULL && *p != 0) {
+        if (parent != NULL)
+          *parent = NULL;
+        return NULL;
+      }
+    }
+  }
+  return n;
+}
+
+static node_t *make(node_t *dir, const char *leaf, unsigned kind)
+{
+  node_t *n = calloc(1, sizeof *n);
+
+  if (n == NULL || (n->name = malloc(strlen(leaf) + 1)) == NULL) {
+    free(n);
+    return NULL;
+  }
+  strcpy(n->name, leaf);
+  n->kind = kind;
+  n->attr = kind == 1 ? 3u : 0u;
+  n->parent = dir;
+  n->sibling = dir->child;
+  dir->child = n;
+  return n;
+}
+
+static void unlink_node(node_t *n)
+{
+  for (node_t **p = &n->parent->child; *p != NULL; p = &(*p)->sibling)
+    if (*p == n) {
+      *p = n->sibling;
+      break;
+    }
+}
+
+static void free_tree(node_t *n)
+{
+  while (n->child != NULL) {
+    node_t *c = n->child;
+    n->child = c->sibling;
+    free_tree(c);
+    free(c->name);
+    free(c->data);
+    free(c);
+  }
+}
+
+static bool grow(node_t *n, uint32_t size)
+{
+  if (size > n->allocated) {
+    uint32_t want = (size + BUFFER - 1) & ~(BUFFER - 1);
+    uint8_t *d = realloc(n->data, want);
+    if (d == NULL)
+      return false;
+    memset(d + n->allocated, 0, want - n->allocated);
+    n->data = d;
+    n->allocated = want;
+  }
+  return true;
+}
+
+/* --- images: read and written through FileSwitch --------------------------- */
+
+static uint32_t word_at(const uint8_t *p)
+{
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static _kernel_oserror *image_read(node_t *root, int handle)
+{
+  long             extent = 0;
+  uint8_t         *all;
+  _kernel_oserror *e;
+  uint32_t         at = 0;
+
+  if ((e = _swix(OS_Args, _INR(0, 1) | _OUT(2), 2, handle, &extent)) != NULL)
+    return e;
+  if (extent == 0)
+    return NULL;
+  if ((all = malloc((size_t)extent)) == NULL)
+    return &no_memory;
+  if ((e = _swix(OS_GBPB, _INR(0, 4), 3, handle, all, extent, 0)) != NULL) {
+    free(all);
+    return e;
+  }
+  while (e == NULL && at + 20 <= (uint32_t)extent) {
+    uint32_t kind = word_at(all + at), load = word_at(all + at + 4), exec = word_at(all + at + 8);
+    uint32_t attr = word_at(all + at + 12), size = word_at(all + at + 16);
+    const char *whole = (const char *)all + at + 20;
+    size_t      len = strnlen(whole, (size_t)extent - at - 20);
+    node_t     *parent, *n;
+    const char *leaf;
+    at += 20 + (((uint32_t)len + 4) & ~3u);
+    if (at + size > (uint32_t)extent)
+      break;
+    if (find(root, true, whole, &parent, &leaf) == NULL && parent != NULL &&
+        (n = make(parent, leaf, kind)) != NULL) {
+      n->load = load;
+      n->exec = exec;
+      n->attr = attr;
+      if (kind == 1 && grow(n, size)) {
+        memcpy(n->data, all + at, size);
+        n->size = size;
+      }
+    }
+    at += (size + 3) & ~3u;
+  }
+  free(all);
+  return NULL;
+}
+
+static _kernel_oserror *image_write_tree(node_t *n, const char *prefix, int handle,
+                                         uint32_t *at)
+{
+  _kernel_oserror *e = NULL;
+
+  for (node_t *c = n->child; c != NULL && e == NULL; c = c->sibling) {
+    char     whole[256];
+    uint32_t head[5], len, pad = 0;
+    snprintf(whole, sizeof whole, "%s%s%s", prefix, prefix[0] != 0 ? "." : "", c->name);
+    len = ((uint32_t)strlen(whole) + 4) & ~3u;
+    head[0] = c->kind;
+    head[1] = c->load;
+    head[2] = c->exec;
+    head[3] = c->attr;
+    head[4] = c->kind == 1 ? c->size : 0;
+    if ((e = _swix(OS_GBPB, _INR(0, 4), 1, handle, head, 20, *at)) != NULL)
+      break;
+    *at += 20;
+    {
+      char name[256 + 4];
+      memset(name, 0, sizeof name);
+      strcpy(name, whole);
+      if ((e = _swix(OS_GBPB, _INR(0, 4), 1, handle, name, len, *at)) != NULL)
+        break;
+      *at += len;
+    }
+    if (c->kind == 1 && c->size != 0) {
+      if ((e = _swix(OS_GBPB, _INR(0, 4), 1, handle, c->data, c->size, *at)) != NULL)
+        break;
+      *at += c->size;
+      if (c->size & 3u) {
+        if ((e = _swix(OS_GBPB, _INR(0, 4), 1, handle, &pad, 4 - (c->size & 3u), *at)) != NULL)
+          break;
+        *at += 4 - (c->size & 3u);
+      }
+    }
+    if (c->kind == 2)
+      e = image_write_tree(c, whole, handle, at);
+  }
+  return e;
+}
+
+/* --- the entries ------------------------------------------------------------ */
+
+static _kernel_oserror *do_open(bool image, regs_t *r)
+{
+  node_t     *root = root_for(image, r->r[6]), *parent, *n;
+  const char *leaf;
+  unsigned    h;
+
+  if (root == NULL)
+    return &bad_handle;
+  n = find(root, image, (const char *)r->r[1], &parent, &leaf);
+  if (n == NULL && r->r[0] == 1 && parent != NULL && parent->kind == 2) {
+    if ((n = make(parent, leaf, 1)) == NULL)
+      return &no_memory;
+    n->load = 0xFFFFFD00u;
+  }
+  if (n == NULL || n->kind != 1) {
+    r->r[1] = 0;                         /* not found */
+    return NULL;
+  }
+  for (h = 0; h < HANDLES && handles[h].node != NULL; h++)
+    ;
+  if (h == HANDLES)
+    return &no_memory;
+  handles[h].node = n;
+  handles[h].pointer = 0;
+  handles[h].write = r->r[0] != 0;
+  r->r[0] = FSOPEN_READ | (r->r[0] != 0 ? FSOPEN_WRITE : 0);
+  r->r[1] = h + 1;
+  r->r[2] = image ? 0 : BUFFER;
+  r->r[3] = n->size;
+  r->r[4] = n->allocated;
+  return NULL;
+}
+
+static handle_t *handle_of(uint64_t h)
+{
+  return h >= 1 && h <= HANDLES && handles[h - 1].node != NULL ? &handles[h - 1] : NULL;
+}
+
+static _kernel_oserror *do_get(regs_t *r)
+{
+  handle_t *h = handle_of(r->r[1]);
+  node_t   *n;
+
+  if (h == NULL)
+    return &bad_handle;
+  n = h->node;
+  if (r->r[2] == 0) {                    /* unbuffered: a byte at the pointer */
+    if (h->pointer >= n->size) {
+      r->r[0] = 0;
+      r->flags |= FLAG_C;
+      return NULL;
+    }
+    r->r[0] = n->data[h->pointer++];
+    r->flags &= ~FLAG_C;
+    return NULL;
+  }
+  for (uint64_t i = 0; i < r->r[3]; i++) {
+    uint64_t at = r->r[4] + i;
+    ((uint8_t *)r->r[2])[i] = at < n->allocated ? n->data[at] : 0;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *do_put(regs_t *r)
+{
+  handle_t *h = handle_of(r->r[1]);
+  node_t   *n;
+
+  if (h == NULL)
+    return &bad_handle;
+  n = h->node;
+  if (r->r[2] == 0) {
+    if (!grow(n, h->pointer + 1))
+      return &no_memory;
+    n->data[h->pointer++] = (uint8_t)r->r[0];
+    if (h->pointer > n->size)
+      n->size = h->pointer;
+    return NULL;
+  }
+  if (!grow(n, (uint32_t)(r->r[4] + r->r[3])))
+    return &no_memory;
+  memcpy(n->data + r->r[4], (const void *)r->r[2], r->r[3]);
+  return NULL;
+}
+
+static _kernel_oserror *do_args(regs_t *r)
+{
+  handle_t *h = handle_of(r->r[1]);
+  node_t   *n;
+
+  if (h == NULL)
+    return &bad_handle;
+  n = h->node;
+  switch (r->r[0]) {
+  case 0: r->r[2] = h->pointer; return NULL;                         /* ReadPTR */
+  case 1: h->pointer = (uint32_t)r->r[2];                            /* SetPTR */
+          if (h->pointer > n->size) {
+            if (!grow(n, h->pointer))
+              return &no_memory;
+            n->size = h->pointer;
+          }
+          return NULL;
+  case 2: r->r[2] = n->size; return NULL;                            /* ReadEXT */
+  case 3: if (!grow(n, (uint32_t)r->r[2]))                           /* SetEXT */
+            return &no_memory;
+          if (r->r[2] < n->size)
+            memset(n->data + r->r[2], 0, n->size - r->r[2]);
+          n->size = (uint32_t)r->r[2];
+          return NULL;
+  case 4: r->r[2] = n->allocated; return NULL;                       /* ReadSize */
+  case 5: r->r[2] = h->pointer >= n->size ? 1 : 0; return NULL;      /* EOFCheck */
+  case 6: return NULL;                                               /* Flush */
+  case 7: if (!grow(n, (uint32_t)r->r[2]))                           /* EnsureSize */
+            return &no_memory;
+          r->r[2] = n->allocated;
+          return NULL;
+  case 8: if (!grow(n, (uint32_t)(r->r[2] + r->r[3])))               /* WriteZeroes */
+            return &no_memory;
+          memset(n->data + r->r[2], 0, r->r[3]);
+          return NULL;
+  case 9: r->r[2] = n->load; r->r[3] = n->exec; return NULL;         /* ReadLoadExec */
+  default: return &unsupported;
+  }
+}
+
+static _kernel_oserror *do_close(regs_t *r)
+{
+  handle_t *h = handle_of(r->r[1]);
+
+  if (h == NULL)
+    return &bad_handle;
+  if (r->r[2] != 0 || r->r[3] != 0) {
+    h->node->load = (uint32_t)r->r[2];
+    h->node->exec = (uint32_t)r->r[3];
+  }
+  h->node = NULL;
+  return NULL;
+}
+
+static void info_out(node_t *n, regs_t *r)
+{
+  if (n == NULL) {
+    r->r[0] = 0;
+    return;
+  }
+  r->r[0] = n->kind;
+  r->r[2] = n->load;
+  r->r[3] = n->exec;
+  r->r[4] = n->kind == 1 ? n->size : 0;
+  r->r[5] = n->attr;
+}
+
+static bool is_open(node_t *n)
+{
+  for (unsigned h = 0; h < HANDLES; h++)
+    if (handles[h].node == n)
+      return true;
+  return false;
+}
+
+static _kernel_oserror *do_file(bool image, regs_t *r)
+{
+  node_t     *root = root_for(image, r->r[6]), *parent, *n;
+  const char *leaf;
+
+  if (root == NULL)
+    return &bad_handle;
+  n = find(root, image, (const char *)r->r[1], &parent, &leaf);
+  switch (r->r[0]) {
+  case 5: case 9:                                                    /* ReadInfo */
+    info_out(n, r);
+    return NULL;
+  case 1: case 2: case 3: case 4:                                    /* WriteInfo... */
+    if (n == NULL)
+      return &not_found;
+    if (r->r[0] == 1 || r->r[0] == 2)
+      n->load = (uint32_t)r->r[2];
+    if (r->r[0] == 1 || r->r[0] == 3)
+      n->exec = (uint32_t)r->r[3];
+    if (r->r[0] == 1 || r->r[0] == 4)
+      n->attr = (uint32_t)r->r[5];
+    return NULL;
+  case 6:                                                            /* Delete */
+    info_out(n, r);
+    if (n == NULL || n == root)
+      return NULL;
+    if (n->kind == 2 && n->child != NULL)
+      return &not_empty;
+    if (is_open(n))
+      return &exists;
+    unlink_node(n);
+    free(n->name);
+    free(n->data);
+    free(n);
+    return NULL;
+  case 7: case 8:                                                    /* Create, CreateDir */
+    if (n != NULL && n->kind != (r->r[0] == 8 ? 2u : 1u))
+      return &exists;
+    if (n == NULL) {
+      if (parent == NULL || parent->kind != 2)
+        return &not_found;
+      if ((n = make(parent, leaf, r->r[0] == 8 ? 2 : 1)) == NULL)
+        return &no_memory;
+    }
+    n->load = (uint32_t)r->r[2];
+    n->exec = (uint32_t)r->r[3];
+    if (r->r[0] == 7) {
+      uint32_t size = (uint32_t)(r->r[5] - r->r[4]);
+      if (!grow(n, size))
+        return &no_memory;
+      memset(n->data, 0, size);
+      n->size = size;
+    }
+    return NULL;
+  default:
+    return &unsupported;
+  }
+}
+
+static _kernel_oserror *do_func(bool image, regs_t *r)
+{
+  node_t     *root, *n, *parent, *to_parent;
+  const char *leaf, *to_leaf;
+
+  switch (r->r[0]) {
+  case 8: {                                                          /* Rename */
+    if ((root = root_for(image, r->r[6])) == NULL)
+      return &bad_handle;
+    n = find(root, image, (const char *)r->r[1], &parent, &leaf);
+    if (n == NULL || n == root ||
+        find(root, image, (const char *)r->r[2], &to_parent, &to_leaf) != NULL ||
+        to_parent == NULL || to_parent->kind != 2) {
+      r->r[1] = 1;                                                   /* not renamed */
+      return NULL;
+    }
+    char *name = malloc(strlen(to_leaf) + 1);
+    if (name == NULL)
+      return &no_memory;
+    strcpy(name, to_leaf);
+    unlink_node(n);
+    free(n->name);
+    n->name = name;
+    n->parent = to_parent;
+    n->sibling = to_parent->child;
+    to_parent->child = n;
+    r->r[1] = 0;
+    return NULL;
+  }
+  case 15: {                                                         /* ReadDirEntriesInfo */
+    uint8_t *to = (uint8_t *)r->r[2];
+    uint32_t want = (uint32_t)r->r[3], start = (uint32_t)r->r[4], room = (uint32_t)r->r[5];
+    uint32_t index = 0, got = 0;
+    node_t  *c;
+    if ((root = root_for(image, r->r[6])) == NULL)
+      return &bad_handle;
+    n = find(root, image, (const char *)r->r[1], NULL, NULL);
+    if (n == NULL || n->kind != 2)
+      return &not_found;
+    for (c = n->child; c != NULL && index < start; c = c->sibling)
+      index++;
+    for (; c != NULL && got < want; c = c->sibling, index++) {
+      uint32_t size = 20 + (((uint32_t)strlen(c->name) + 4) & ~3u);
+      uint32_t w[5] = { c->load, c->exec, c->kind == 1 ? c->size : 0, c->attr, c->kind };
+      if (size > room)
+        break;
+      memcpy(to, w, 20);
+      memset(to + 20, 0, size - 20);
+      strcpy((char *)to + 20, c->name);
+      to += size;
+      room -= size;
+      got++;
+    }
+    r->r[3] = got;
+    r->r[4] = c == NULL ? (uint64_t)0xFFFFFFFFu : index;
+    return NULL;
+  }
+  case 21: {                                                         /* NewImage */
+    unsigned k;
+    _kernel_oserror *e;
+    if (!image)
+      return &unsupported;
+    for (k = 0; k < IMAGES && image_file[k] != 0; k++)
+      ;
+    if (k == IMAGES)
+      return &no_memory;
+    memset(&image_root[k], 0, sizeof image_root[k]);
+    image_root[k].kind = 2;
+    if ((e = image_read(&image_root[k], (int)r->r[1])) != NULL) {
+      free_tree(&image_root[k]);
+      return e;
+    }
+    image_file[k] = (int)r->r[1];
+    r->r[1] = k + 1;
+    return NULL;
+  }
+  case 22: {                                                         /* ImageClosing */
+    uint32_t at = 0;
+    _kernel_oserror *e;
+    if (!image || (root = root_for(true, r->r[1])) == NULL)
+      return &bad_handle;
+    e = image_write_tree(root, "", image_file[r->r[1] - 1], &at);
+    if (e == NULL)
+      e = _swix(OS_Args, _INR(0, 2), 3, image_file[r->r[1] - 1], at);
+    free_tree(root);
+    image_file[r->r[1] - 1] = 0;
+    return e;
+  }
+  default:
+    return &unsupported;
+  }
+}
+
+/* The entries: kind, then whether the call is the image filing system's. */
+_kernel_oserror *tf_entry(unsigned kind, regs_t *r);
+_kernel_oserror *tf_entry(unsigned kind, regs_t *r)
+{
+  bool             image = (kind & 16u) != 0;
+  _kernel_oserror *e;
+
+  mtx_lock(&lock);
+  switch (kind & 15u) {
+  case 0:  e = do_open(image, r); break;
+  case 1:  e = do_get(r); break;
+  case 2:  e = do_put(r); break;
+  case 3:  e = do_args(r); break;
+  case 4:  e = do_close(r); break;
+  case 5:  e = do_file(image, r); break;
+  case 6:  e = do_func(image, r); break;
+  default: e = &unsupported; break;
+  }
+  mtx_unlock(&lock);
+  return e;
+}
+
+__asm__(".text\n"
+        ".balign 4\n"
+        "tf_open:   mov w16, #0\n  b tf_common\n"
+        "tf_get:    mov w16, #1\n  b tf_common\n"
+        "tf_put:    mov w16, #2\n  b tf_common\n"
+        "tf_args:   mov w16, #3\n  b tf_common\n"
+        "tf_close:  mov w16, #4\n  b tf_common\n"
+        "tf_file:   mov w16, #5\n  b tf_common\n"
+        "tf_func:   mov w16, #6\n  b tf_common\n"
+        "tfi_open:  mov w16, #16\n  b tf_common\n"
+        "tfi_get:   mov w16, #17\n  b tf_common\n"
+        "tfi_put:   mov w16, #18\n  b tf_common\n"
+        "tfi_args:  mov w16, #19\n  b tf_common\n"
+        "tfi_close: mov w16, #20\n  b tf_common\n"
+        "tfi_file:  mov w16, #21\n  b tf_common\n"
+        "tfi_func:  mov w16, #22\n  b tf_common\n"
+        "tf_common:\n"
+        "  stp x29, x30, [sp, #-96]!\n"
+        "  mov x29, sp\n"
+        "  stp x0, x1, [sp, #16]\n"
+        "  stp x2, x3, [sp, #32]\n"
+        "  stp x4, x5, [sp, #48]\n"
+        "  stp x6, x7, [sp, #64]\n"
+        "  mrs x0, nzcv\n"
+        "  str x0, [sp, #80]\n"
+        "  mov w0, w16\n"
+        "  add x1, sp, #16\n"
+        "  bl tf_entry\n"
+        "  ldr x16, [sp, #80]\n"
+        "  and x16, x16, #0xE0000000\n"
+        "  cbz x0, 1f\n"
+        "  orr x16, x16, #0x10000000\n"
+        "  str x0, [sp, #16]\n"
+        "1:\n"
+        "  ldp x0, x1, [sp, #16]\n"
+        "  ldp x2, x3, [sp, #32]\n"
+        "  ldp x4, x5, [sp, #48]\n"
+        "  ldp x6, x7, [sp, #64]\n"
+        "  msr nzcv, x16\n"
+        "  ldp x29, x30, [sp], #96\n"
+        "  ret\n");
+
+extern const char __module_header[];
+extern const char tf_open[], tf_get[], tf_put[], tf_args[], tf_close[], tf_file[], tf_func[];
+extern const char tfi_open[], tfi_get[], tfi_put[], tfi_args[], tfi_close[], tfi_file[],
+                  tfi_func[];
+
+static uint32_t off(const void *p)
+{
+  return (uint32_t)((uintptr_t)p - (uintptr_t)__module_header);
+}
+
+static const char fs_name[] = "TestFS";
+static uint32_t   fs_block[11], ifs_block[9];
+
+static _kernel_oserror *declare(void)
+{
+  _kernel_oserror *e;
+
+  /* hdr.LowFSI FSHeader: name, startup text (none), open, get, put, args,
+   * close, file, information word, func, gbpb (none). */
+  fs_block[0] = off(fs_name);
+  fs_block[1] = 0;
+  fs_block[2] = off(tf_open);
+  fs_block[3] = off(tf_get);
+  fs_block[4] = off(tf_put);
+  fs_block[5] = off(tf_args);
+  fs_block[6] = off(tf_close);
+  fs_block[7] = off(tf_file);
+  fs_block[8] = TESTFS_NUMBER | FSINFO_DONTUSELOAD | FSINFO_DONTUSESAVE;
+  fs_block[9] = off(tf_func);
+  fs_block[10] = 0;
+  if ((e = _swix(OS_FSControl, _INR(0, 3), 12, __module_header, off(fs_block),
+                 private_word)) != NULL)
+    return e;
+  /* hdr.LowFSI IFS_: information word, file type, open, get, put, args,
+   * close, file, func. */
+  ifs_block[0] = 0;
+  ifs_block[1] = TESTFS_TYPE;
+  ifs_block[2] = off(tfi_open);
+  ifs_block[3] = off(tfi_get);
+  ifs_block[4] = off(tfi_put);
+  ifs_block[5] = off(tfi_args);
+  ifs_block[6] = off(tfi_close);
+  ifs_block[7] = off(tfi_file);
+  ifs_block[8] = off(tfi_func);
+  return _swix(OS_FSControl, _INR(0, 3), 35, __module_header, off(ifs_block), private_word);
+}
+
+_kernel_oserror *tf_init(const char *tail, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)tail;
+  (void)podule;
+  private_word = pw;
+  mtx_init(&lock, mtx_plain);
+  memset(&fs_root, 0, sizeof fs_root);
+  fs_root.kind = 2;
+  if ((e = declare()) != NULL) {
+    (void)_swix(OS_FSControl, _INR(0, 1), 16, fs_name);
+    mtx_destroy(&lock);
+  }
+  return e;
+}
+
+_kernel_oserror *tf_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  /* The image filing system first: its images are closed, written back. */
+  (void)_swix(OS_FSControl, _INR(0, 1), 36, TESTFS_TYPE);
+  (void)_swix(OS_FSControl, _INR(0, 1), 16, fs_name);
+  free_tree(&fs_root);
+  mtx_destroy(&lock);
+  return NULL;
+}
+
+void tf_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (service == 0x40)                   /* Service_FSRedeclare */
+    (void)declare();
+}

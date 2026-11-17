@@ -45,6 +45,7 @@
  * and readable and writable at EL0), with shared futexes on their words.
  */
 
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -72,6 +73,7 @@
 #define REASON_ENTER   3u
 #define REASON_SERVICE 4u
 #define REASON_VECTOR  5u
+#define REASON_FS      6u
 
 /* One request at a time; the reply in the same block. */
 static struct {
@@ -96,6 +98,17 @@ static struct {
   char     enter_tail[256];
   _kernel_oserror error;
 } rq;
+
+/* The ticker, callback or vector claim the host is running, for
+ * host_recover: kind 0 none, 1 a ticker, 2 a callback, 3 a claim (index
+ * the entry in the area's table). */
+#define RUNNING_NONE     0u
+#define RUNNING_TICKER   1u
+#define RUNNING_CALLBACK 2u
+#define RUNNING_VECTOR   3u
+static struct {
+  uint32_t kind, address, r12, index;
+} running;
 
 /* The translated tasks, by id: an enter the handler leaves for one of
  * them, and whether it may lend the host its lock. */
@@ -663,6 +676,43 @@ _kernel_oserror *host_handler(uint64_t r[5])
   }
 }
 
+/* For c.fsthunk: the caller's translator if it is a translated task (its
+ * own, which has the shared area), else NULL. */
+translator_t *host_caller_translator(void)
+{
+  int k = task_slot(caller_id());
+
+  return k >= 0 ? tasks[k].t : NULL;
+}
+
+_kernel_oserror *host_ask_fs(void)
+{
+  return ask_host(caller_id(), REASON_FS, 0, 0, 0, NULL, NULL, NULL);
+}
+
+/* c.fsthunk's staging block, one caller at a time. */
+static uint32_t stage_busy;
+
+_kernel_oserror *host_stage_lock(void)
+{
+  uint32_t none = 0;
+  _kernel_oserror *e;
+
+  while (!__atomic_compare_exchange_n(&stage_busy, &none, 1u, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE)) {
+    if ((e = futex_wait(&stage_busy, 1)) != NULL)
+      return e;
+    none = 0;
+  }
+  return NULL;
+}
+
+void host_stage_unlock(void)
+{
+  __atomic_store_n(&stage_busy, 0u, __ATOMIC_RELEASE);
+  futex_wake(&stage_busy);
+}
+
 /* The kernel's register-level entry (module_entry: X0 to X4 in, X12 the
  * value registered; V set and X0 an error, or X0 the result). */
 __asm__(".text\n"
@@ -768,9 +818,17 @@ static void do_request(translator_t *t)
     break;
   case REASON_VECTOR: {
     area_vector_t *v = &area()->vectors[rq.base];
+    running.kind = RUNNING_VECTOR;
+    running.address = v->address;
+    running.r12 = v->r12;
+    running.index = rq.base;
     rq.result = run_vector(t, v->address, v->r12, rq.regs);
+    running.kind = RUNNING_NONE;
     break;
   }
+  case REASON_FS:
+    fsthunk_host_run(t);
+    break;
   case REASON_COMMAND: {
     uint32_t error;
     if ((m = mod32_at(rq.base)) == NULL) {
@@ -930,7 +988,11 @@ static long run_tickers(translator_t *t)
       } else {
         e->address = 0;
       }
+      running.kind = RUNNING_TICKER;
+      running.address = address;
+      running.r12 = regs[12];
       (void)bridge_call(t, address, ARM_MODE_SVC, regs);
+      running.kind = RUNNING_NONE;
       area_relock(t, area_unlock_all(t) != 0 ? depth : 0);
       area_unlock(t);
     }
@@ -969,6 +1031,169 @@ static void request_done(uint32_t number)
   }
 }
 
+
+/* The translator's log lines are the host's to write, where its fault
+ * lines go (host_recover): a line made in another task, which may be a
+ * desktop task whose output would open a command window, is kept here
+ * for the host to write when it next wakes. */
+#define LOG_LINES 16u
+static struct {
+  uint32_t state;                           /* 0 free, 1 being written, 2 ready */
+  char     text[200];
+} log_lines[LOG_LINES];
+
+static void log_write(const char *text)
+{
+  long r[10];
+
+  riscos_clear_regs(r);
+  r[0] = (long)(uintptr_t)text;
+  (void)riscos_swi(XOS_Bit | OS_Write0, r);
+  (void)riscos_swi(XOS_Bit | OS_NewLine, r);
+}
+
+static void log_flush(void)
+{
+  for (unsigned k = 0; k < LOG_LINES; k++)
+    if (__atomic_load_n(&log_lines[k].state, __ATOMIC_ACQUIRE) == 2u) {
+      log_write(log_lines[k].text);
+      __atomic_store_n(&log_lines[k].state, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+void host_log(const char *format, ...)
+{
+  char    line[200];
+  va_list ap;
+
+  va_start(ap, format);
+  (void)vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  if (caller_id() == __atomic_load_n(&rq.host, __ATOMIC_ACQUIRE) && rq.host != 0) {
+    log_write(line);
+    return;
+  }
+  for (unsigned k = 0; k < LOG_LINES; k++) {
+    uint32_t none = 0;
+    if (__atomic_compare_exchange_n(&log_lines[k].state, &none, 1u, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED)) {
+      snprintf(log_lines[k].text, sizeof log_lines[k].text, "%s", line);
+      __atomic_store_n(&log_lines[k].state, 2u, __ATOMIC_RELEASE);
+      __atomic_add_fetch(&rq.kick, 1u, __ATOMIC_ACQ_REL);
+      futex_wake(&rq.kick);
+      return;
+    }
+  }
+}
+
+/* Whether address is in the code of a 32-bit module now loaded. */
+static bool in_loaded_module(uint32_t address)
+{
+  area_t *a = area();
+
+  for (unsigned k = 0; k < AREA_MODULES; k++)
+    if (a->modules[k].base != 0 && address >= a->modules[k].base &&
+        address - a->modules[k].base < a->modules[k].size)
+      return true;
+  return false;
+}
+
+/* With the area locked: vector claim k let go of, natively and here. */
+static void vector_drop(unsigned k)
+{
+  area_t *a = area();
+  long    x[10];
+
+  riscos_clear_regs(x);
+  x[0] = (long)a->vectors[k].vector;
+  x[1] = (long)(uintptr_t)tr_vector_entry;
+  x[2] = (long)(uintptr_t)&a->vectors[k];
+  (void)riscos_swi(XOS_Bit | OS_Release, x);
+  a->vectors[k].address = 0;
+}
+
+/* Everything 32-bit code registered with r12 as its R12 taken away:
+ * tickers, vector claims, callbacks and Wimp filters, each logged.  For
+ * a module whose initialisation failed or which was killed, r12 is its
+ * private word's address; 5.30 leaves such things for the module to undo
+ * (Kernel s.ModHand CallInit), and SparkFS's initialisation, failing,
+ * left a ticker and an UpCallV claim running in freed code (17/11/2026).
+ * Here the private word is an area entry that the next module loaded may
+ * be given, so nothing can rightly still be using it. */
+unsigned host_forget(translator_t *t, uint32_t r12, const char *title)
+{
+  area_t  *a = area();
+  unsigned n = 0;
+
+  area_lock(t);
+  for (unsigned k = 0; k < AREA_TICKERS; k++)
+    if (a->tickers[k].address != 0 && a->tickers[k].r12 == r12) {
+      host_log("Translator: %s left a ticker at &%08X (R12 &%08X); removed", title,
+               a->tickers[k].address, r12);
+      a->tickers[k].address = 0;
+      n++;
+    }
+  for (unsigned k = 0; k < AREA_VECTORS; k++)
+    if (a->vectors[k].address != 0 && a->vectors[k].r12 == r12) {
+      host_log("Translator: %s left a claim of vector &%X at &%08X (R12 &%08X); removed",
+               title, a->vectors[k].vector, a->vectors[k].address, r12);
+      vector_drop(k);
+      n++;
+    }
+  for (unsigned k = 0; k < AREA_CALLBACKS; k++)
+    if (a->callbacks[k].address != 0 && a->callbacks[k].r12 == r12) {
+      host_log("Translator: %s left a callback at &%08X (R12 &%08X); removed", title,
+               a->callbacks[k].address, r12);
+      a->callbacks[k].address = 0;
+      n++;
+    }
+  for (unsigned k = 0; k < 6; k++)
+    if (a->filters[k][0] != 0 && a->filters[k][1] == r12) {
+      host_log("Translator: %s left Wimp filter %u at &%08X (R12 &%08X); removed", title, k,
+               a->filters[k][0], r12);
+      a->filters[k][0] = a->filters[k][1] = 0;
+      n++;
+    }
+  area_unlock(t);
+  return n;
+}
+
+/* With the area locked, from host_recover: what the host was running
+ * when it faulted, if its routine is in no loaded module's code, taken
+ * away, logged once: it would fault again every period for ever (11:44
+ * to 11:56, 17/11/2026: SparkFS's ticker, 961 times). */
+static void drop_running_if_stale(void)
+{
+  area_t  *a = area();
+  uint32_t kind = running.kind;
+
+  running.kind = RUNNING_NONE;
+  if (kind == RUNNING_NONE || in_loaded_module(running.address))
+    return;
+  switch (kind) {
+  case RUNNING_TICKER:
+    for (unsigned k = 0; k < AREA_TICKERS; k++)
+      if (a->tickers[k].address == running.address && a->tickers[k].r12 == running.r12)
+        a->tickers[k].address = 0;
+    host_log("Translator: a ticker at &%08X (R12 &%08X), in no loaded module's code, "
+             "faulted; removed", running.address, running.r12);
+    break;
+  case RUNNING_VECTOR:
+    if (running.index < AREA_VECTORS && a->vectors[running.index].address == running.address &&
+        a->vectors[running.index].r12 == running.r12) {
+      host_log("Translator: a claim of vector &%X at &%08X (R12 &%08X), in no loaded "
+               "module's code, faulted; removed", a->vectors[running.index].vector,
+               running.address, running.r12);
+      vector_drop(running.index);
+    }
+    break;
+  default:                                   /* a callback is off the list already */
+    host_log("Translator: a callback at &%08X (R12 &%08X), in no loaded module's code, "
+             "faulted", running.address, running.r12);
+    break;
+  }
+}
+
 /* A fault in 32-bit module code the host was running (the error handler,
  * c.bridge native_error_entry): on 5.30 a module that aborts in its
  * initialisation, a SWI or a service takes the machine's error path and
@@ -988,6 +1213,9 @@ _Noreturn void host_recover(translator_t *t, const char *text)
   t->depth = 0;
   t->calls = 0;
   t->cpu = idle_cpu;
+  area_lock(t);
+  drop_running_if_stale();
+  area_unlock(t);
   riscos_clear_regs(r);
   r[0] = (long)(uintptr_t)"Translator: the host task caught a fault in 32-bit module code "
                           "and goes on: ";
@@ -1035,6 +1263,7 @@ static _Noreturn void host_loop(translator_t *t)
     uint32_t done = __atomic_load_n(&rq.done, __ATOMIC_ACQUIRE);
     uint32_t posted = __atomic_load_n(&rq.posted, __ATOMIC_ACQUIRE);
     later_run(t);
+    log_flush();
     if (posted == done) {
       futex_wait_ns(&rq.kick, kick, run_tickers(t));
       continue;
@@ -1237,7 +1466,11 @@ static void run_callbacks(translator_t *t)
     regs[12] = a->callbacks[first].r12;
     a->callbacks[first].address = 0;
     depth = a->depth;
+    running.kind = RUNNING_CALLBACK;
+    running.address = address;
+    running.r12 = regs[12];
     (void)bridge_call(t, address, ARM_MODE_SVC, regs);
+    running.kind = RUNNING_NONE;
     area_relock(t, area_unlock_all(t) != 0 ? depth : 0);
     area_unlock(t);
   }
