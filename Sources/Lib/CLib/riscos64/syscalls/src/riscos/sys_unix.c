@@ -1,8 +1,8 @@
 /* socketpair(AF_UNIX): a pair of the kernel's descriptors, each reading
  * what the other writes (OS_MessageQueue 6, Kernel c.mqueue), a stream
  * or datagrams.  The Internet module has no AF_UNIX; these are the
- * kernel's, numbered below RISCOS_FD_LIMIT, so read, write, close, poll
- * and fork treat them as any descriptor.  The socket calls a program
+ * kernel's own descriptors, so read, write, close, poll and fork treat
+ * them as any descriptor.  The socket calls a program
  * makes on them are here: send and recv are write and read, getsockopt
  * answers what the kernel says of the pair.  Named AF_UNIX sockets
  * (bind, connect to a path) are not made yet. */

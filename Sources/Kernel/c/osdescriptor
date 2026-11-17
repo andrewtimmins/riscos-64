@@ -87,6 +87,21 @@ static const os_error_t *too_large(void)
   return kernel_error(0x491, "DescTooLarge:A file is at most 2^63 bytes");
 }
 
+static const os_error_t *too_many(void)
+{
+  return kernel_error(0x4C2, "DescTooMany:This task has as many descriptors open as it may");
+}
+
+static const os_error_t *no_room(void)
+{
+  return kernel_error(0x184, "NoSpace:Not enough memory for a descriptor");
+}
+
+static const os_error_t *source_closed(void)
+{
+  return kernel_error(0x4EE, "DescSourceClosed:That descriptor's handle has been closed");
+}
+
 static const os_error_t *bad_descriptor(unsigned fd)
 {
   char number[16];
@@ -130,10 +145,14 @@ static void hold(open_file_t *open)
 /* One fewer descriptor on an open file, and on the last, its close.
  * Never with a task's lock held: the close reaches the file's driver,
  * which may wait, and may end the task (12/11/2026). */
+static void source_let_go(open_file_t *open);
+
 static void let_go(open_file_t *open)
 {
   if (open == NULL || __atomic_sub_fetch(&open->refs, 1, __ATOMIC_ACQ_REL) != 0)
     return;
+  if (open->kind == DESCRIPTOR_SOURCE)
+    source_let_go(open);                  /* the module closes the handle */
   if (open->file != NULL) {
     vfs_stamp(open->file);                /* if this task wrote it */
     (void)vfs_close(open->file);
@@ -184,14 +203,14 @@ static void mq_closed(const process_t *p, const open_file_t *open)
     mqueue_closed_by(open->mqueue, p->id);
 }
 
-/* How many descriptors p may have open: its soft RLIMIT_NOFILE, which
- * is the table's size unless it lowered it (OS_Process 17). */
+/* How many descriptors p may have open: its soft RLIMIT_NOFILE
+ * (OS_Process 17), which no task may set past DESCRIPTORS_MOST. */
 static unsigned descriptors_most(const process_t *p)
 {
   uint64_t soft, hard;
 
   process_limit(p, PROCESS_LIMIT_NOFILE, &soft, &hard);
-  return soft < DESCRIPTORS ? (unsigned)soft : DESCRIPTORS;
+  return soft < DESCRIPTORS_MOST ? (unsigned)soft : DESCRIPTORS_MOST;
 }
 
 /* A descriptor taken by an open still under way (descriptor_reserve). */
@@ -207,103 +226,312 @@ static open_file_t *entry_open(const descriptors_t *d, unsigned fd)
 /* With p's lock held: the open file a descriptor is on, or NULL. */
 static open_file_t *open_of(process_t *p, unsigned fd)
 {
-  if (p->descriptors == NULL || fd >= DESCRIPTORS)
+  if (p->descriptors == NULL || fd >= p->descriptors->size)
     return NULL;
   return entry_open(p->descriptors, fd);
 }
 
-/* --- Sources: a module's handles waited on beside the kernel's ------------ */
+/* A table of size entries, all free; NULL if there is no memory. */
+static descriptors_t *table_new(unsigned size)
+{
+  descriptors_t *d = system_heap_claim(sizeof *d);
 
-/* The sources (h.descriptor): few, and looked up on every look of a
- * queue that holds one of their handles, so a small table under its own
- * lock, and the routine called with the lock let go. */
+  if (d == NULL)
+    return NULL;
+  if ((d->entry = system_heap_claim((uint64_t)size * sizeof d->entry[0])) == NULL) {
+    system_heap_free(d);
+    return NULL;
+  }
+  memset(d->entry, 0, (size_t)size * sizeof d->entry[0]);
+  d->size = size;
+  return d;
+}
+
+static void table_free(descriptors_t *d)
+{
+  if (d != NULL) {
+    system_heap_free(d->entry);
+    system_heap_free(d);
+  }
+}
+
+/* With no lock held: p's table made at least need entries, doubling, as
+ * far as its soft limit (need is never past it).  The bigger array is
+ * claimed with the lock let go, since nothing allocates under a spinlock
+ * every reader of the table takes, and swapped in under it; the old one
+ * is freed after.  False if there is no memory, or no table. */
+static bool table_grow(process_t *p, unsigned need)
+{
+  for (;;) {
+    uint64_t       state = spinlock_acquire(&p->lock);
+    descriptors_t *d = p->descriptors;
+    unsigned       size = d != NULL ? d->size : 0, most = descriptors_most(p), grown;
+    descriptor_t  *bigger, *old = NULL;
+
+    spinlock_release(&p->lock, state);
+    if (d == NULL)
+      return false;
+    if (size >= need)
+      return true;
+    for (grown = size; grown < need; grown *= 2)
+      ;
+    if (grown > most)
+      grown = most > need ? most : need;
+    if ((bigger = system_heap_claim((uint64_t)grown * sizeof bigger[0])) == NULL)
+      return false;
+    memset(bigger, 0, (size_t)grown * sizeof bigger[0]);
+    state = spinlock_acquire(&p->lock);
+    if (p->descriptors == d && d->size == size) {
+      memcpy(bigger, d->entry, (size_t)size * sizeof bigger[0]);
+      old = d->entry;
+      d->entry = bigger;
+      d->size = grown;
+      bigger = NULL;
+    }
+    spinlock_release(&p->lock, state);
+    system_heap_free(bigger);             /* the table changed meanwhile: look again */
+    system_heap_free(old);
+  }
+}
+
+static void note_terminal(process_t *p);
+
+/* The lowest free descriptor of p at or above from, below its soft limit,
+ * given open (or RESERVED), the table grown if it is full. */
+static const os_error_t *take_lowest(process_t *p, unsigned from, open_file_t *open,
+                                     bool close_on_exec, unsigned *fd)
+{
+  for (;;) {
+    uint64_t       state = spinlock_acquire(&p->lock);
+    descriptors_t *d = p->descriptors;
+    unsigned       most, end, size;
+
+    if (d == NULL) {
+      spinlock_release(&p->lock, state);
+      return kernel_error(0x4C1, "DescNone:This task has no descriptors");
+    }
+    most = descriptors_most(p);
+    end = d->size < most ? d->size : most;
+    for (unsigned i = from; i < end; i++)
+      if (d->entry[i].open == NULL) {
+        d->entry[i].open = open;
+        d->entry[i].close_on_exec = close_on_exec;
+        if (i < 3 && open != RESERVED)
+          note_terminal(p);
+        spinlock_release(&p->lock, state);
+        *fd = i;
+        return NULL;
+      }
+    size = d->size;
+    spinlock_release(&p->lock, state);
+    if (from >= most || size >= most)
+      return too_many();
+    if (!table_grow(p, (from > size ? from : size) + 1))
+      return no_room();
+  }
+}
+
+/* --- Sources: a module's handles as a task's descriptors ----------------- */
+
+/* The sources (h.descriptor): few, so a small table under its own lock,
+ * each with the open files on its handles, and the module's routines
+ * called with the lock let go. */
 #define SOURCES 4u
 
 typedef struct {
-  unsigned            first, count;     /* count 0: free */
-  descriptor_ready_fn ready;
-  void               *workspace;
+  unsigned              chunk, count;   /* count 0: free */
+  descriptor_ready_fn   ready;
+  descriptor_release_fn release;
+  void                 *workspace;
+  open_file_t          *attached;       /* through next_attached */
 } source_t;
 
 static spinlock_t sources_lock = SPINLOCK_INIT;
 static source_t   sources[SOURCES];
 
-/* With sources_lock held: the source answering for fd, or NULL. */
-static source_t *source_of(unsigned fd)
+/* With sources_lock held: source chunk, or NULL. */
+static source_t *source_of(unsigned chunk)
 {
   for (unsigned i = 0; i < SOURCES; i++)
-    if (sources[i].count != 0 && fd >= sources[i].first &&
-        fd - sources[i].first < sources[i].count)
+    if (sources[i].count != 0 && sources[i].chunk == chunk)
       return &sources[i];
   return NULL;
 }
 
-const os_error_t *descriptor_source_register(unsigned first, unsigned count,
-                                             descriptor_ready_fn ready, void *workspace)
+static const os_error_t *source_not_there(void)
+{
+  return kernel_error(0x4DA, "SourceNotThere:No source answers for that descriptor");
+}
+
+/* With sources_lock held: open taken off its source's list. */
+static void source_unlink(source_t *src, open_file_t *open)
+{
+  for (open_file_t **at = &src->attached; *at != NULL; at = &(*at)->next_attached)
+    if (*at == open) {
+      *at = open->next_attached;
+      open->next_attached = NULL;
+      return;
+    }
+}
+
+const os_error_t *descriptor_source_register(unsigned chunk, unsigned count,
+                                             descriptor_ready_fn ready,
+                                             descriptor_release_fn release,
+                                             void *workspace)
 {
   uint64_t  state;
   source_t *free_slot = NULL;
 
-  if (first < DESCRIPTORS || count == 0 || first + count < first || ready == NULL)
-    return kernel_error(0x4D4, "SourceRange:A source's descriptors start at 64");
+  if (count == 0 || ready == NULL || release == NULL || (chunk & 0x3Fu) != 0)
+    return kernel_error(0x4C5, "DescBadReason:Bad OS_Descriptor call");
   state = spinlock_acquire(&sources_lock);
-  for (unsigned i = 0; i < SOURCES; i++) {
-    if (sources[i].count == 0) {
-      if (free_slot == NULL)
-        free_slot = &sources[i];
-    } else if (first < sources[i].first + sources[i].count && sources[i].first < first + count) {
-      spinlock_release(&sources_lock, state);
-      return kernel_error(0x4D6, "SourceThere:Another source answers for those descriptors");
-    }
+  if (source_of(chunk) != NULL) {
+    spinlock_release(&sources_lock, state);
+    return kernel_error(0x4D6, "SourceThere:Another source answers for those descriptors");
   }
+  for (unsigned i = 0; i < SOURCES && free_slot == NULL; i++)
+    if (sources[i].count == 0)
+      free_slot = &sources[i];
   if (free_slot == NULL) {
     spinlock_release(&sources_lock, state);
     return kernel_error(0x4D7, "SourceFull:No room for another source of descriptors");
   }
-  free_slot->first = first;
+  free_slot->chunk = chunk;
   free_slot->ready = ready;
+  free_slot->release = release;
   free_slot->workspace = workspace;
+  free_slot->attached = NULL;
   __atomic_store_n(&free_slot->count, count, __ATOMIC_RELEASE);
   spinlock_release(&sources_lock, state);
   return NULL;
 }
 
-const os_error_t *descriptor_source_remove(unsigned first)
+const os_error_t *descriptor_source_remove(unsigned chunk)
 {
   uint64_t  state = spinlock_acquire(&sources_lock);
-  source_t *src = source_of(first);
+  source_t *src = source_of(chunk);
 
-  if (src == NULL || src->first != first) {
+  if (src == NULL) {
     spinlock_release(&sources_lock, state);
-    return kernel_error(0x4DA, "SourceNotThere:No source answers for that descriptor");
+    return source_not_there();
+  }
+  /* Every descriptor still on one of its handles is detached: the module
+   * is going, and is never called about them again. */
+  while (src->attached != NULL) {
+    open_file_t *open = src->attached;
+    src->attached = open->next_attached;
+    open->next_attached = NULL;
+    __atomic_store_n(&open->detached, true, __ATOMIC_RELEASE);
   }
   src->count = 0;
   src->ready = NULL;
+  src->release = NULL;
   src->workspace = NULL;
   spinlock_release(&sources_lock, state);
   epoll_changed();                        /* its handles are EPOLLNVAL now: look again */
   return NULL;
 }
 
-/* What a source's handle fd is ready for, asked of the source with no
- * lock held; EPOLLNVAL when no source answers for fd. */
-static uint32_t source_ready(unsigned fd)
+const os_error_t *descriptor_source_detach(unsigned chunk, unsigned handle)
+{
+  uint64_t  state = spinlock_acquire(&sources_lock);
+  source_t *src = source_of(chunk);
+  bool      any = false;
+
+  if (src == NULL) {
+    spinlock_release(&sources_lock, state);
+    return source_not_there();
+  }
+  for (open_file_t **at = &src->attached; *at != NULL;) {
+    open_file_t *open = *at;
+    if (open->handle == handle) {
+      *at = open->next_attached;
+      open->next_attached = NULL;
+      __atomic_store_n(&open->detached, true, __ATOMIC_RELEASE);
+      any = true;
+    } else
+      at = &open->next_attached;
+  }
+  spinlock_release(&sources_lock, state);
+  if (any)
+    epoll_changed();                      /* EPOLLNVAL now */
+  return NULL;
+}
+
+/* The last descriptor on a source's handle has closed: unless the module
+ * closed it underneath, or went, the module closes it now. */
+static void source_let_go(open_file_t *open)
+{
+  uint64_t              state = spinlock_acquire(&sources_lock);
+  source_t             *src = source_of(open->source);
+  descriptor_release_fn release = NULL;
+  void                 *workspace = NULL;
+
+  if (src != NULL && !open->detached) {
+    source_unlink(src, open);
+    release = src->release;
+    workspace = src->workspace;
+  }
+  spinlock_release(&sources_lock, state);
+  if (release != NULL)
+    release(open->handle, workspace);
+}
+
+/* What a source's handle is ready for, asked of the source with no lock
+ * held; EPOLLNVAL once it is detached or its source has gone. */
+static uint32_t source_ready(const open_file_t *open)
 {
   uint64_t            state = spinlock_acquire(&sources_lock);
-  source_t           *src = source_of(fd);
-  descriptor_ready_fn ready = src != NULL ? src->ready : NULL;
+  source_t           *src = source_of(open->source);
+  descriptor_ready_fn ready = src != NULL && !open->detached ? src->ready : NULL;
   void               *workspace = src != NULL ? src->workspace : NULL;
-  unsigned            first = src != NULL ? src->first : 0;
 
   spinlock_release(&sources_lock, state);
   if (ready == NULL)
     return EPOLLNVAL;
-  return ready(fd - first, workspace);
+  return ready(open->handle, workspace);
 }
 
-bool descriptor_source_has(unsigned fd)
+const os_error_t *descriptor_source_attach(process_t *p, unsigned chunk, unsigned handle,
+                                           unsigned flags, unsigned *fd)
 {
-  return fd >= DESCRIPTORS && (source_ready(fd) & EPOLLNVAL) == 0;
+  uint64_t            state = spinlock_acquire(&sources_lock);
+  source_t           *src = source_of(chunk);
+  descriptor_ready_fn ready = src != NULL && handle < src->count ? src->ready : NULL;
+  void               *workspace = src != NULL ? src->workspace : NULL;
+  open_file_t        *open;
+  const os_error_t   *e;
+
+  spinlock_release(&sources_lock, state);
+  if (src == NULL)
+    return source_not_there();
+  if (ready == NULL || (ready(handle, workspace) & EPOLLNVAL) != 0)
+    return source_closed();
+  if ((open = descriptor_open_file(NULL, O_RDWR | (flags & O_NONBLOCK), 0)) == NULL)
+    return no_room();
+  open->kind = DESCRIPTOR_SOURCE;
+  open->source = chunk;
+  open->handle = handle;
+  state = spinlock_acquire(&sources_lock);
+  if ((src = source_of(chunk)) == NULL) {
+    spinlock_release(&sources_lock, state);
+    system_heap_free(open);
+    return source_not_there();
+  }
+  open->next_attached = src->attached;
+  src->attached = open;
+  spinlock_release(&sources_lock, state);
+  if ((e = take_lowest(p, 0, open, (flags & O_CLOEXEC) != 0, fd)) != NULL) {
+    /* Not given: the caller still has the handle, and closes it itself. */
+    state = spinlock_acquire(&sources_lock);
+    if ((src = source_of(chunk)) != NULL)
+      source_unlink(src, open);
+    open->detached = true;
+    spinlock_release(&sources_lock, state);
+    let_go(open);
+    return e;
+  }
+  return NULL;
 }
 
 /* What a descriptor is ready for now: looked at without the task's lock
@@ -315,8 +543,6 @@ uint32_t descriptor_ready(process_t *p, unsigned fd)
   uint64_t     state;
   open_file_t *open;
 
-  if (fd >= DESCRIPTORS)
-    return source_ready(fd);
   state = spinlock_acquire(&p->lock);
   open = open_of(p, fd);
   unsigned     kind;
@@ -331,7 +557,7 @@ uint32_t descriptor_ready(process_t *p, unsigned fd)
   pipe = open->pipe;
   count = open->count;                    /* DESCRIPTOR_EVENT, read under the lock */
   if (kind == DESCRIPTOR_PIPE || kind == DESCRIPTOR_PTY || kind == DESCRIPTOR_MQUEUE ||
-      kind == DESCRIPTOR_SOCKPAIR)
+      kind == DESCRIPTOR_SOCKPAIR || kind == DESCRIPTOR_SOURCE)
     hold(open);                         /* kept while its state is looked at */
   spinlock_release(&p->lock, state);
 
@@ -370,6 +596,11 @@ uint32_t descriptor_ready(process_t *p, unsigned fd)
   }
   case DESCRIPTOR_SOCKPAIR: {
     uint32_t ready = mqueue_pair_ready(open->mqueue, open->mqueue_peer);
+    let_go(open);
+    return ready;
+  }
+  case DESCRIPTOR_SOURCE: {
+    uint32_t ready = source_ready(open);
     let_go(open);
     return ready;
   }
@@ -516,20 +747,18 @@ const os_error_t *descriptor_directory(process_t *p, unsigned fd, vfs_node_t **n
   return NULL;
 }
 
-static void note_terminal(process_t *p);
 
 bool descriptors_start(process_t *p)
 {
-  descriptors_t *d = system_heap_claim(sizeof *d);
+  descriptors_t *d = table_new(DESCRIPTORS_START);
   open_file_t   *console;
 
   if (d == NULL)
     return false;
-  memset(d, 0, sizeof *d);
   /* 0, 1 and 2 are the terminal, as a task expects to find them: one
    * open file, three descriptors on it, as a shell's would be. */
   if ((console = descriptor_open_file(NULL, O_RDWR, 0)) == NULL) {
-    system_heap_free(d);
+    table_free(d);
     return false;
   }
   console->refs = 3;
@@ -564,27 +793,36 @@ void descriptors_free(process_t *p)
    * 12/11/2026, libxml2's runtest ending with hundreds of files written).
    * The table is no longer the task's, so nothing else can reach it. */
   filelock_release(p->id, NULL);          /* the task's locks go with it */
-  for (unsigned i = 0; i < DESCRIPTORS; i++)
+  for (unsigned i = 0; i < d->size; i++)
     if (entry_open(d, i) != NULL) {
       let_go(d->entry[i].open);
       d->entry[i].open = NULL;
     }
-  system_heap_free(d);
+  table_free(d);
 }
 
 bool descriptors_fork(process_t *child, process_t *parent)
 {
-  descriptors_t *d = system_heap_claim(sizeof *d);
+  descriptors_t *d = NULL;
   uint64_t       state;
+  unsigned       size = DESCRIPTORS_START;
 
-  if (d == NULL)
-    return false;
-  memset(d, 0, sizeof *d);
   /* The same open files, not copies: the child shares where each one is
-   * read and written from, as POSIX says a fork does. */
-  state = spinlock_acquire(&parent->lock);
+   * read and written from, as POSIX says a fork does.  Its table is the
+   * parent's size, claimed with no lock held, and claimed again if the
+   * parent's grew meanwhile. */
+  for (;;) {
+    if ((d = table_new(size)) == NULL)
+      return false;
+    state = spinlock_acquire(&parent->lock);
+    if (parent->descriptors == NULL || parent->descriptors->size <= size)
+      break;
+    size = parent->descriptors->size;
+    spinlock_release(&parent->lock, state);
+    table_free(d);
+  }
   if (parent->descriptors != NULL)
-    for (unsigned i = 0; i < DESCRIPTORS; i++)
+    for (unsigned i = 0; i < parent->descriptors->size; i++)
       if (entry_open(parent->descriptors, i) != NULL) {
         d->entry[i] = parent->descriptors->entry[i];
         hold(d->entry[i].open);
@@ -604,11 +842,10 @@ void descriptors_exec(process_t *p, process_t *from)
   /* What was open stays open, apart from close-on-exec (POSIX's exec).
    * The new task's own console descriptors go first. */
   descriptors_free(p);
-  p->descriptors = system_heap_claim(sizeof *d);
+  p->descriptors = table_new(d->size);
   if (p->descriptors == NULL)
     return;
-  memset(p->descriptors, 0, sizeof *d);
-  for (unsigned i = 0; i < DESCRIPTORS; i++)
+  for (unsigned i = 0; i < d->size; i++)
     if (entry_open(d, i) != NULL && !d->entry[i].close_on_exec) {
       p->descriptors->entry[i] = d->entry[i];
       hold(d->entry[i].open);
@@ -618,21 +855,7 @@ void descriptors_exec(process_t *p, process_t *from)
 
 const os_error_t *descriptor_reserve(process_t *p, unsigned *fd)
 {
-  uint64_t state = spinlock_acquire(&p->lock);
-
-  if (p->descriptors == NULL) {
-    spinlock_release(&p->lock, state);
-    return kernel_error(0x4C1, "DescNone:This task has no descriptors");
-  }
-  for (unsigned i = 0; i < descriptors_most(p); i++)
-    if (p->descriptors->entry[i].open == NULL) {
-      p->descriptors->entry[i].open = RESERVED;
-      spinlock_release(&p->lock, state);
-      *fd = i;
-      return NULL;
-    }
-  spinlock_release(&p->lock, state);
-  return kernel_error(0x4C2, "DescTooMany:A task may have 64 descriptors");
+  return take_lowest(p, 0, RESERVED, false, fd);
 }
 
 const os_error_t *descriptor_fill(process_t *p, unsigned fd, open_file_t *open,
@@ -640,7 +863,8 @@ const os_error_t *descriptor_fill(process_t *p, unsigned fd, open_file_t *open,
 {
   uint64_t state = spinlock_acquire(&p->lock);
 
-  if (p->descriptors == NULL || p->descriptors->entry[fd].open != RESERVED) {
+  if (p->descriptors == NULL || fd >= p->descriptors->size ||
+      p->descriptors->entry[fd].open != RESERVED) {
     spinlock_release(&p->lock, state);
     return kernel_error(0x4C1, "DescNone:This task has no descriptors");
   }
@@ -656,7 +880,8 @@ void descriptor_unreserve(process_t *p, unsigned fd)
 {
   uint64_t state = spinlock_acquire(&p->lock);
 
-  if (p->descriptors != NULL && p->descriptors->entry[fd].open == RESERVED)
+  if (p->descriptors != NULL && fd < p->descriptors->size &&
+      p->descriptors->entry[fd].open == RESERVED)
     p->descriptors->entry[fd].open = NULL;
   spinlock_release(&p->lock, state);
 }
@@ -664,24 +889,7 @@ void descriptor_unreserve(process_t *p, unsigned fd)
 const os_error_t *descriptor_give(process_t *p, open_file_t *open, bool close_on_exec,
                                   unsigned *fd)
 {
-  uint64_t state = spinlock_acquire(&p->lock);
-
-  if (p->descriptors == NULL) {
-    spinlock_release(&p->lock, state);
-    return kernel_error(0x4C1, "DescNone:This task has no descriptors");
-  }
-  for (unsigned i = 0; i < descriptors_most(p); i++)
-    if (p->descriptors->entry[i].open == NULL) {
-      p->descriptors->entry[i].open = open;
-      p->descriptors->entry[i].close_on_exec = close_on_exec;
-      if (i < 3)
-        note_terminal(p);
-      spinlock_release(&p->lock, state);
-      *fd = i;
-      return NULL;
-    }
-  spinlock_release(&p->lock, state);
-  return kernel_error(0x4C2, "DescTooMany:A task may have 64 descriptors");
+  return take_lowest(p, 0, open, close_on_exec, fd);
 }
 
 /* --- Reading and writing ------------------------------------------------- */
@@ -777,11 +985,10 @@ static const os_error_t *terminal_read(swi_t *s, unsigned which, uint64_t buffer
 }
 
 static const os_error_t *terminal_write(unsigned which, uint64_t buffer,
-                                        uint64_t length, uint64_t *done)
+                                        uint64_t length, bool non_blocking, uint64_t *done)
 {
-  terminal_output(which, (const unsigned char *)(uintptr_t)buffer, length);
-  *done = length;
-  return NULL;
+  return terminal_write_bytes(which, (const unsigned char *)(uintptr_t)buffer, length,
+                              !non_blocking, done);
 }
 
 /* The writing SWIs' way out to a task's standard output.  A task's
@@ -837,7 +1044,7 @@ static void note_terminal(process_t *p)
 }
 
 bool descriptor_standard_out(struct process *p, const unsigned char *bytes,
-                             size_t n)
+                             size_t n, bool may_wait)
 {
   open_file_t *open;
   uint64_t     state;
@@ -860,7 +1067,7 @@ bool descriptor_standard_out(struct process *p, const unsigned char *bytes,
     spinlock_release(&p->lock, state);
     if (which == 0)
       return false;
-    terminal_output(which, bytes, n);
+    terminal_output(which, bytes, n, may_wait);
     return true;
   }
   kind = open->kind;
@@ -1050,6 +1257,45 @@ static const os_error_t *record_lock(swi_t *s, process_t *me, open_file_t *open,
   return filelock_set(me->id, open->file->node, (unsigned)type, first, last, what == 5);
 }
 
+/* PollControl's AddMany (R2 = 3): R4 records of 16 bytes at R3, laid out
+ * as PollWait gives events (+0 the events wanted, +4 the descriptor, +8
+ * the value), each added to queue which, so that poll and select of a
+ * large set are one call, not one a descriptor.  A record whose
+ * descriptor is not open, or that the queue refuses (one there already),
+ * has its events set to EPOLLNVAL and is passed over; R0 is how many were
+ * added. */
+static const os_error_t *poll_add_many(swi_t *s, process_t *me, struct epoll *which)
+{
+  uint64_t count = s->r[4], added = 0;
+  uint8_t *records = (uint8_t *)(uintptr_t)s->r[3];
+
+  if (count > DESCRIPTORS_MOST || !memcheck(s, s->r[3], count * 16, true))
+    return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+  for (uint64_t i = 0; i < count; i++) {
+    uint32_t          events, fd;
+    uint64_t          data, state;
+    bool              there;
+    const os_error_t *e;
+
+    memcpy(&events, records + i * 16, 4);
+    memcpy(&fd, records + i * 16 + 4, 4);
+    memcpy(&data, records + i * 16 + 8, 8);
+    state = spinlock_acquire(&me->lock);
+    there = open_of(me, fd) != NULL;
+    spinlock_release(&me->lock, state);
+    e = there ? epoll_control(which, EPOLL_ADD, fd, events, data) : NULL;
+    if (e != NULL && e->errnum == 0x184)
+      return e;                           /* no memory: the call fails */
+    if (!there || e != NULL) {
+      events = EPOLLNVAL;
+      memcpy(records + i * 16, &events, 4);
+    } else
+      added++;
+  }
+  s->r[0] = added;
+  return NULL;
+}
+
 const os_error_t *swi_descriptor(swi_t *s)
 {
   process_t        *me = process_self();
@@ -1063,16 +1309,33 @@ const os_error_t *swi_descriptor(swi_t *s)
    * program's: the routine given is called in the kernel. */
   if ((uint32_t)s->r[0] == 20 || (uint32_t)s->r[0] == 21) {
     if ((s->frame->spsr & 0xF) == 0)
-      return kernel_error(0x4DF, "DescNotPriv:OS_Descriptor 20 and 21 are for modules, not programs");
+      return kernel_error(0x4DF, "DescNotPriv:OS_Descriptor 20, 21 and 27 are for modules, "
+                                 "not programs");
     if ((uint32_t)s->r[0] == 21) {         /* Changed */
       epoll_changed();
       return NULL;
     }
-    if (s->r[3] == 0)                      /* Source, with no routine: removed */
+    if ((unsigned)s->r[1] != 0) {          /* Source R1 with no routine: withdrawn */
+      if (s->r[3] != 0)
+        return kernel_error(0x4C5, "DescBadReason:Bad OS_Descriptor call");
       return descriptor_source_remove((unsigned)s->r[1]);
-    return descriptor_source_register((unsigned)s->r[1], (unsigned)s->r[2],
-                                      (descriptor_ready_fn)(uintptr_t)s->r[3],
-                                      (void *)(uintptr_t)s->r[4]);
+    }
+    /* Registered: named by the module's SWI chunk (R6), never the OS's 0. */
+    if ((unsigned)s->r[6] == 0)
+      return kernel_error(0x4C5, "DescBadReason:Bad OS_Descriptor call");
+    if ((e = descriptor_source_register((unsigned)s->r[6], (unsigned)s->r[2],
+                                        (descriptor_ready_fn)(uintptr_t)s->r[3],
+                                        (descriptor_release_fn)(uintptr_t)s->r[5],
+                                        (void *)(uintptr_t)s->r[4])) != NULL)
+      return e;
+    s->r[0] = (unsigned)s->r[6];
+    return NULL;
+  }
+  if ((uint32_t)s->r[0] == 27) {           /* Detach: a module's, from any thread */
+    if ((s->frame->spsr & 0xF) == 0)
+      return kernel_error(0x4DF, "DescNotPriv:OS_Descriptor 20, 21 and 27 are for modules, "
+                                 "not programs");
+    return descriptor_source_detach((unsigned)s->r[1], (unsigned)s->r[2]);
   }
   if (me == NULL)
     return kernel_error(0x4C3, "DescNotProgram:OS_Descriptor is for programs");
@@ -1105,6 +1368,17 @@ const os_error_t *swi_descriptor(swi_t *s)
     if (positioned && kind != DESCRIPTOR_FILE && kind != DESCRIPTOR_DEVICE) {
       spinlock_release(&me->lock, state);
       return kernel_error(0x4C4, "DescNoSeek:Only a file can be seeked");
+    }
+    if (kind == DESCRIPTOR_SOURCE) {
+      /* A module's handle: read and written through the module's own
+       * SWIs, so the caller is told which (R1 the handle, R2 the source)
+       * and files pay for no extra call (Doc/Plans/Descriptors). */
+      bool gone = __atomic_load_n(&open->detached, __ATOMIC_ACQUIRE);
+      s->r[1] = open->handle;
+      s->r[2] = open->source;
+      spinlock_release(&me->lock, state);
+      return gone ? source_closed()
+                  : kernel_error(0x4ED, "DescIsSource:That descriptor is a module's handle");
     }
     if (write && kind == DESCRIPTOR_FILE && (at > (uint64_t)INT64_MAX ||
                                              length > (uint64_t)INT64_MAX - at)) {
@@ -1173,7 +1447,8 @@ const os_error_t *swi_descriptor(swi_t *s)
     } else if (kind == DESCRIPTOR_EVENT) {
       e = event_io(me, open, write, buffer, length, &done);
     } else if (kind == DESCRIPTOR_TERMINAL) {
-      e = write ? terminal_write(open->terminal, buffer, length, &done)
+      e = write ? terminal_write(open->terminal, buffer, length,
+                                 (open->flags & O_NONBLOCK) != 0, &done)
                 : terminal_read(s, open->terminal, buffer, length, &done);
     } else if (kind == DESCRIPTOR_PTY) {
       bool now = (open->flags & O_NONBLOCK) != 0;
@@ -1297,8 +1572,8 @@ const os_error_t *swi_descriptor(swi_t *s)
     let_go(open);                          /* a last close, with the lock let go */
     return NULL;
   case 4: {                                /* Duplicate */
-    int64_t want = (int64_t)s->r[2];       /* -1: the lowest free */
-    unsigned made = 0;
+    int64_t      want = (int64_t)s->r[2];  /* -1: the lowest free at or above R3 */
+    unsigned     made = 0;
     open_file_t *replaced = NULL;          /* closed with the lock let go */
 
     state = spinlock_acquire(&me->lock);
@@ -1306,38 +1581,52 @@ const os_error_t *swi_descriptor(swi_t *s)
       spinlock_release(&me->lock, state);
       return bad_descriptor(fd);
     }
-    if (want >= 0) {
-      if ((uint64_t)want >= descriptors_most(me)) {
-        spinlock_release(&me->lock, state);
-        return bad_descriptor((unsigned)want);
+    hold(open);                            /* the new descriptor's, once it is made */
+    spinlock_release(&me->lock, state);
+    if (want < 0) {
+      /* dup and F_DUPFD: the lowest free at or above R3 (EINVAL past the
+       * limit, as Linux's F_DUPFD gives it). */
+      if (s->r[3] >= descriptors_most(me)) {
+        let_go(open);
+        return kernel_error(0x4C5, "DescBadReason:Bad OS_Descriptor call");
       }
-      if (me->descriptors->entry[want].open == RESERVED) {
-        spinlock_release(&me->lock, state);
-        return kernel_error(0x4EA, "DescReserved:That descriptor is being opened");
+      if ((e = take_lowest(me, (unsigned)s->r[3], open, false, &made)) != NULL) {
+        let_go(open);
+        return e;
       }
-      if (me->descriptors->entry[want].open != NULL) {
-        unlock_on_close(me, me->descriptors->entry[want].open);
-        replaced = me->descriptors->entry[want].open;
-      }
-      me->descriptors->entry[want].open = open;
-      me->descriptors->entry[want].close_on_exec = false;
-      hold(open);
-      made = (unsigned)want;
-      if (want < 3)
-        note_terminal(me);
-    } else {
-      unsigned i;
-      unsigned most = descriptors_most(me);
-      for (i = 0; i < most && me->descriptors->entry[i].open != NULL; i++)
-        ;
-      if (i == most) {
-        spinlock_release(&me->lock, state);
-        return kernel_error(0x4C2, "DescTooMany:A task may have 64 descriptors");
-      }
-      me->descriptors->entry[i].open = open;
-      hold(open);
-      made = i;
+      s->r[0] = made;
+      return NULL;
     }
+    /* dup2: that one, closing what was there; past the table's end, the
+     * table is grown to it first. */
+    if ((uint64_t)want >= descriptors_most(me)) {
+      let_go(open);
+      return bad_descriptor((unsigned)want);
+    }
+    if (!table_grow(me, (unsigned)want + 1)) {
+      let_go(open);
+      return no_room();
+    }
+    state = spinlock_acquire(&me->lock);
+    if (me->descriptors == NULL || (uint64_t)want >= me->descriptors->size) {
+      spinlock_release(&me->lock, state);
+      let_go(open);
+      return kernel_error(0x4C1, "DescNone:This task has no descriptors");
+    }
+    if (me->descriptors->entry[want].open == RESERVED) {
+      spinlock_release(&me->lock, state);
+      let_go(open);
+      return kernel_error(0x4EA, "DescReserved:That descriptor is being opened");
+    }
+    if (me->descriptors->entry[want].open != NULL) {
+      unlock_on_close(me, me->descriptors->entry[want].open);
+      replaced = me->descriptors->entry[want].open;
+    }
+    me->descriptors->entry[want].open = open;
+    me->descriptors->entry[want].close_on_exec = false;
+    made = (unsigned)want;
+    if (want < 3)
+      note_terminal(me);
     spinlock_release(&me->lock, state);
     mq_closed(me, replaced);
     let_go(replaced);
@@ -1360,6 +1649,16 @@ const os_error_t *swi_descriptor(swi_t *s)
       break;
     case 2:                                /* read how it was opened */
       s->r[0] = open->flags;
+      s->r[1] = open->kind;                /* and what it is on (DESCRIPTOR_) */
+      s->r[2] = open->clock;               /* and a timer's clock */
+      break;
+    case 6:                                /* set O_APPEND and O_NONBLOCK (F_SETFL) */
+      /* The open file's, shared by every descriptor on it, as Linux's
+       * F_SETFL sets the open file description's; the rest of R3 is
+       * passed over, as Linux passes over the access mode and creation
+       * flags. */
+      open->flags = (open->flags & ~(O_APPEND | O_NONBLOCK)) |
+                    ((unsigned)s->r[3] & (O_APPEND | O_NONBLOCK));
       break;
     case 3:                                /* GetLock (F_GETLK) */
     case 4:                                /* SetLock (F_SETLK) */
@@ -1413,6 +1712,7 @@ const os_error_t *swi_descriptor(swi_t *s)
       case DESCRIPTOR_DEVICE:   mode = 0020666u; break;   /* S_IFCHR, everyone's */
       case DESCRIPTOR_PIPE:     mode = 0010600u; break;   /* S_IFIFO */
       case DESCRIPTOR_SOCKPAIR: mode = 0140777u; break;   /* S_IFSOCK */
+      case DESCRIPTOR_SOURCE:   mode = 0140777u; break;   /* a socket, as the Internet's are */
       case DESCRIPTOR_FILE:     mode = 0100644u; break;   /* S_IFREG */
       default:                  mode = 0010600u; break;   /* the rest read alike */
       }
@@ -1518,6 +1818,7 @@ const os_error_t *swi_descriptor(swi_t *s)
     }
     open_timer->kind = DESCRIPTOR_TIMER;
     open_timer->timer = ft;
+    open_timer->clock = (unsigned)s->r[1];
     ft->open = open_timer;
     if ((e = descriptor_give(me, open_timer, ((unsigned)s->r[2] & O_CLOEXEC) != 0,
                              &made_fd)) != NULL) {
@@ -1629,10 +1930,15 @@ const os_error_t *swi_descriptor(swi_t *s)
     return NULL;
   }
   case 10: {                               /* PollCreate */
-    struct epoll *made = epoll_new();
+    uint64_t      soft, hard;
+    struct epoll *made;
     open_file_t  *open_epoll;
     unsigned      made_fd = 0;
 
+    /* It may hold as many as its maker may ever have open: its hard
+     * limit (Doc/Plans/Descriptors). */
+    process_limit(me, PROCESS_LIMIT_NOFILE, &soft, &hard);
+    made = epoll_new(hard < DESCRIPTORS_MOST ? (unsigned)hard : DESCRIPTORS_MOST);
     if (made == NULL)
       return kernel_error(0x184, "NoSpace:Not enough memory for an event queue");
     if ((open_epoll = descriptor_open_file(NULL, O_RDWR, 0)) == NULL) {
@@ -1651,10 +1957,8 @@ const os_error_t *swi_descriptor(swi_t *s)
   }
   case 11: {                               /* PollControl */
     struct epoll *which;
-    /* A source's handle (OS_Descriptor 20) is asked about before the
-     * task's lock is taken: the source has a lock of its own. */
-    bool          from_source = (unsigned)s->r[3] >= DESCRIPTORS &&
-                                descriptor_source_has((unsigned)s->r[3]);
+    bool          there;
+
     state = spinlock_acquire(&me->lock);
     if ((open = open_of(me, fd)) == NULL || open->kind != DESCRIPTOR_EPOLL) {
       spinlock_release(&me->lock, state);
@@ -1662,24 +1966,27 @@ const os_error_t *swi_descriptor(swi_t *s)
                           : kernel_error(0x4C9, "PollNotQueue:That is not an event queue");
     }
     which = open->epoll;
-    if (open_of(me, (unsigned)s->r[3]) == NULL && !from_source) {
-      spinlock_release(&me->lock, state);
-      return bad_descriptor((unsigned)s->r[3]);
-    }
-    e = epoll_control(which, (unsigned)s->r[2], (unsigned)s->r[3], (uint32_t)s->r[4],
-                      s->r[5]);
+    hold(open);                            /* the queue grows with no lock held */
     spinlock_release(&me->lock, state);
+    if ((uint32_t)s->r[2] == 3) {
+      e = poll_add_many(s, me, which);
+      let_go(open);
+      return e;
+    }
+    state = spinlock_acquire(&me->lock);
+    there = open_of(me, (unsigned)s->r[3]) != NULL;
+    spinlock_release(&me->lock, state);
+    e = there ? epoll_control(which, (unsigned)s->r[2], (unsigned)s->r[3], (uint32_t)s->r[4],
+                              s->r[5])
+              : bad_descriptor((unsigned)s->r[3]);
+    let_go(open);
     return e;
   }
   case 12: {                               /* PollWait */
-    epoll_event_t events[16];
-    struct epoll *which;
-    unsigned      most = (unsigned)s->r[3], got = 0;
+    epoll_event_t  few[16], *events = few;
+    struct epoll  *which;
+    unsigned       most = (unsigned)s->r[3], got = 0;
 
-    if (most > 16)
-      most = 16;
-    if (!memcheck(s, s->r[2], (uint64_t)most * sizeof events[0], true))
-      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
     state = spinlock_acquire(&me->lock);
     if ((open = open_of(me, fd)) == NULL || open->kind != DESCRIPTOR_EPOLL) {
       spinlock_release(&me->lock, state);
@@ -1689,13 +1996,27 @@ const os_error_t *swi_descriptor(swi_t *s)
     which = open->epoll;
     hold(open);
     spinlock_release(&me->lock, state);
+    /* No more than the queue holds can be ready; past 16 the events are
+     * gathered on the heap. */
+    if (most > epoll_size(which))
+      most = epoll_size(which);
+    if (!memcheck(s, s->r[2], (uint64_t)most * sizeof events[0], true)) {
+      let_go(open);
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    }
+    if (most > 16 && (events = system_heap_claim((uint64_t)most * sizeof events[0])) == NULL) {
+      let_go(open);
+      return kernel_error(0x184, "NoSpace:Not enough memory for an event queue");
+    }
     e = epoll_wait(me, which, events, most, (int64_t)s->r[4], &got);
     let_go(open);
-    if (e != NULL)
-      return e;
-    memcpy((void *)(uintptr_t)s->r[2], events, (size_t)got * sizeof events[0]);
-    s->r[0] = got;
-    return NULL;
+    if (e == NULL) {
+      memcpy((void *)(uintptr_t)s->r[2], events, (size_t)got * sizeof events[0]);
+      s->r[0] = got;
+    }
+    if (events != few)
+      system_heap_free(events);
+    return e;
   }
   case 9: {                                /* Pipe */
     struct pipe *made = pipe_new();
@@ -1742,6 +2063,33 @@ const os_error_t *swi_descriptor(swi_t *s)
     return open != NULL ? NULL : bad_descriptor(fd);
   case 19:                                 /* ReadDirectory */
     return read_directory(s, me, fd);
+  case 25: {                               /* Attach: a source's handle as a descriptor */
+    unsigned made = 0;
+    if ((e = descriptor_source_attach(me, (unsigned)s->r[1], (unsigned)s->r[2],
+                                      (unsigned)s->r[3], &made)) != NULL)
+      return e;
+    s->r[0] = made;
+    return NULL;
+  }
+  case 26:                                 /* Handle: which source's handle a descriptor is */
+    state = spinlock_acquire(&me->lock);
+    if ((open = open_of(me, fd)) == NULL) {
+      spinlock_release(&me->lock, state);
+      return bad_descriptor(fd);
+    }
+    if (open->kind != DESCRIPTOR_SOURCE) {
+      spinlock_release(&me->lock, state);
+      return kernel_error(0x4EC, "DescNotSource:That descriptor is not a module's handle");
+    }
+    if (__atomic_load_n(&open->detached, __ATOMIC_ACQUIRE)) {
+      spinlock_release(&me->lock, state);
+      return source_closed();
+    }
+    s->r[0] = open->source;
+    s->r[1] = open->handle;
+    s->r[2] = open->flags;
+    spinlock_release(&me->lock, state);
+    return NULL;
   default:
     return kernel_error(0x4C5, "DescBadReason:Bad OS_Descriptor call");
   }
