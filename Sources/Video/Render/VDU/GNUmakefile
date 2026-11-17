@@ -26,7 +26,7 @@ KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := vdu vdu5 font vars palette plot ecf hline blockcopy tile pointer sprite ttr putscaled modes legacymodes shown swis driver banks output splash splashlook
-OBJECTS  := $(OBJ)/VDUHdr.o $(OBJ)/vector.s.o $(OBJ)/splashart.o \
+OBJECTS  := $(OBJ)/VDUHdr.o $(OBJ)/vector.s.o $(OBJ)/splashart.o $(OBJ)/splashlogo.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -69,10 +69,15 @@ $(OBJ)/%.o: c/% $(OBJ)/VDUHdr.h | libraries headers
 
 # --- the boot splash's art (c.splashlook, mksplash) ----------------------
 #
-# Made on the build machine, by the Font Manager's own outline code from
-# RISC OS's Trinity fonts and out of the Ursula theme's sprites, because
-# the splash is up long before the Font Manager or the sprite code can be
-# called (mksplash/c/mksplash; Doc.Interface.Boot, section 6).  The host
+# Made on the build machine, the text by the Font Manager's own outline
+# code from RISC OS's Trinity fonts, because the splash is up long before
+# the Font Manager can be called (mksplash/c/mksplash), and the Acorn
+# Computers logo scaled down from mksplash/Resources/AcornLogo.png with a
+# box filter (mksplash/mklogo; Doc.Interface.Boot, section 6).  Both at
+# SPLASH_ART_SCALE, art pixels to one of RISC OS 3's 640 by 480 screen
+# in 1/256: the board's, 1.5 at 1920 by 1080 (c.splashlook), so that on
+# the board the art is copied pixel for pixel; the logo
+# SPLASH_LOGO_HEIGHT of those pixels tall.  The host
 # tool compiles the Font Manager's c.outlines, c.raster and c.encoding
 # against mksplash's own kernel.h and swis.h (mksplash/c/riscos); its
 # headers are kept apart from the module's, whose h.font is the system
@@ -83,7 +88,9 @@ FONTMGR    := ../Fonts/FontManager
 KERNEL_H   := ../../../Kernel/h
 HOST       := $(WORK)/host
 SPLASH_FONTS   := $(FONTMGR)/Resources/UK/Fonts
-SPLASH_SPRITES := ../../../Desktop/Wimp/Resources/Ursula/Sprites22,ff9
+SPLASH_ART_SCALE   := 384
+SPLASH_LOGO        := mksplash/Resources/AcornLogo.png
+SPLASH_LOGO_HEIGHT := 40
 MKSPLASH_SRC   := mksplash/c/mksplash mksplash/c/riscos $(FONTMGR)/c/outlines \
                   $(FONTMGR)/c/raster $(FONTMGR)/c/encoding
 HOST_HEADERS   := $(wildcard mksplash/h/*) h/splashlook $(FONTMGR)/h/font $(KERNEL_H)/version
@@ -99,8 +106,16 @@ $(HOST)/inc/.made: $(HOST_HEADERS)
 $(HOST)/mksplash: $(MKSPLASH_SRC) $(HOST)/inc/.made
 	$(HOSTCC) $(HOSTCFLAGS) -I$(HOST)/inc $(foreach f,$(MKSPLASH_SRC),-x c $(f)) -o $@
 
-$(WORK)/splashart.c: $(HOST)/mksplash $(wildcard $(SPLASH_FONTS)/Trinity/*/*) $(SPLASH_SPRITES)
-	$(HOST)/mksplash $(SPLASH_FONTS) $(SPLASH_SPRITES) $@
+$(WORK)/splashart.c: $(HOST)/mksplash $(wildcard $(SPLASH_FONTS)/Trinity/*/*) GNUmakefile
+	$(HOST)/mksplash $(SPLASH_FONTS) $@ $(SPLASH_ART_SCALE)
+
+$(WORK)/splashlogo.c: mksplash/mklogo $(SPLASH_LOGO) GNUmakefile
+	@mkdir -p $(WORK)
+	python3 mksplash/mklogo $(SPLASH_LOGO) $@ $(SPLASH_ART_SCALE) $(SPLASH_LOGO_HEIGHT)
+
+$(OBJ)/splashlogo.o: $(WORK)/splashlogo.c | libraries headers
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(OBJ)/splashart.o: $(WORK)/splashart.c | libraries headers
 	@mkdir -p $(OBJ)
@@ -111,9 +126,10 @@ $(OBJ)/splashart.o: $(WORK)/splashart.c | libraries headers
 PREVIEW_SIZE   ?= 1920 1080
 PREVIEW_STATUS ?= Starting modules: 12 of 33, FileSwitch
 
-$(HOST)/splashpreview: mksplash/c/preview c/splashlook $(WORK)/splashart.c $(HOST)/inc/.made
+$(HOST)/splashpreview: mksplash/c/preview c/splashlook $(WORK)/splashart.c $(WORK)/splashlogo.c \
+                       $(HOST)/inc/.made
 	$(HOSTCC) $(HOSTCFLAGS) -I$(HOST)/inc -x c mksplash/c/preview -x c c/splashlook \
-	          -x c $(WORK)/splashart.c -o $@
+	          -x c $(WORK)/splashart.c -x c $(WORK)/splashlogo.c -o $@
 
 preview: $(HOST)/splashpreview
 	$(HOST)/splashpreview $(WORK)/preview.ppm $(PREVIEW_SIZE) 1 3 "$(PREVIEW_STATUS)"
