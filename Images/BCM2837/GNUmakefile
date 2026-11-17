@@ -57,9 +57,9 @@ KERNEL_FAULTS := brk undefined alignment null readonly noexec nonx baderror svci
 HAL_FAULTS    := alignment
 FAULT_TESTS   := $(addprefix kernel-,$(KERNEL_FAULTS)) $(addprefix hal-,$(HAL_FAULTS))
 
-.PHONY: all components run test clean image
+.PHONY: all components run test clean image boot
 
-all: $(IMAGE)
+all: $(IMAGE) boot
 
 # The ROM modules, in the order they start, as 32-bit RISC OS's
 # (BuildSys Components.ROOL.BCM2835:37-71): FileSwitch, ResourceFS,
@@ -279,6 +279,21 @@ $(IMAGE): components
 	           -m $(MODULES)
 
 MODULES  += ../../Sources/HWSupport/GPIO/$(WORK)/GPIO
+
+# The card's !Boot (Doc.Plans.Boot): RISC OS 5.30's universal one, checked
+# byte for byte against the list of what 5.30 ships (and the zip, where
+# Reference has it), with RO800Hook, !System.800 (NetTime) and !Unix added,
+# and every *RMEnsure it runs at 8.00 checked against the ROM's modules,
+# the translator's and the 32-bit files it loads (Tools.mkboot).
+# work/disc/!Boot, for Tools.pi.mkimage.list; the check's table in
+# work/disc/rmensure.  UtilityModule's version is the kernel's OS_VERSION.
+DESKBOOT := ../../Sources/SystemRes/DesktopBoot
+OSVER    := $(shell sed -n 's/^\#define OS_VERSION  *"\(.*\)"/\1/p' $(KERNEL)/h/version)
+boot: components
+	@python3 -I $(TOOLS)/mkboot/mkboot --desktopboot $(DESKBOOT) --out '$(WORK)/disc/!Boot' \
+	   --zip $(ROOT)/../Reference/dl/HardDisc4.5.30.zip --nettime $(NETTIME)/$(WORK)/NetTime \
+	   --utility $(OSVER) --translator $(TRANSLATOR) --report $(WORK)/disc/rmensure \
+	   --modules $(MODULES)
 
 # The same ROM without the Desktop module, for the tests that drive the *
 # prompt.  Those type a hundred commands at it and check every line that
