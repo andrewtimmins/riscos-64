@@ -34,7 +34,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-MODULES  := TestLegacy TestSMP TestPDriver
+MODULES  := TestLegacy TestSMP TestPDriver TestFS
 PROGRAMS := TestProg TestApp TestDyn TestInterp
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
@@ -74,6 +74,9 @@ $(OBJ)/testsmp.o: c/testsmp $(OBJ)/TestSMPHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(OBJ)/testpdriver.o: c/testpdriver $(OBJ)/TestPDriverHdr.h | libraries
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+$(OBJ)/testfs.o: c/testfs $(OBJ)/TestFSHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
@@ -200,6 +203,14 @@ $(WORK)/TestPDriver.elf: $(OBJ)/TestPDriverHdr.o $(OBJ)/testpdriver.o $(TOOLS)/m
                          $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJ)/TestPDriverHdr.o \
 	      $(OBJ)/testpdriver.o $(LIBRARIES) $(LIBGCC)
+
+# TestFS, a filing system module with entry points (OS_FSControl 12 and
+# 35), only ever a file loaded by TestProg's addfs test: its filing system
+# number and image file type are private to our test builds (c.testfs), so
+# it is never in a release image nor carried by TestLegacy.
+$(WORK)/TestFS.elf: $(OBJ)/TestFSHdr.o $(OBJ)/testfs.o $(TOOLS)/mk/module.ld $(LIBRARIES)
+	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJ)/TestFSHdr.o \
+	      $(OBJ)/testfs.o $(LIBRARIES) $(LIBGCC)
 
 $(WORK)/%: $(WORK)/%.elf | tools
 	$(BIN)/modlink -o $@ $<
