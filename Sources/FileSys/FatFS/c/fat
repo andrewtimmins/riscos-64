@@ -174,6 +174,28 @@ _kernel_oserror *fat_mount(void *device, fat_volume_t *v)
     v->label[i] = 0;
   v->next_free = FAT_FIRST_CLUSTER;
 
+  /* FAT32's FSInfo sector: the free count and where to look next, taken
+   * as Linux takes them (fat_read_fsinfo) when both signatures are there,
+   * the count when it is no more than there are clusters, and the hint
+   * when it is a cluster.  A count of &FFFFFFFF is "unknown", which no
+   * volume has that many clusters for. */
+  if (v->type == FAT32 && v->fsinfo_sector != 0 && v->fsinfo_sector < v->reserved) {
+    uint8_t info[SECTOR_MAX];
+
+    if (fat_sector_read(v, v->fsinfo_sector, 1, info) == NULL &&
+        le32(info) == 0x41615252u && le32(info + 484) == 0x61417272u) {
+      uint32_t count = le32(info + 488), next = le32(info + 492);
+
+      if (count <= v->clusters) {
+        v->free_count = count;
+        v->free_known = true;
+      }
+      if (next >= FAT_FIRST_CLUSTER && next < v->clusters + FAT_FIRST_CLUSTER)
+        v->next_free = next;
+    }
+  }
+  v->count_at = FAT_FIRST_CLUSTER;
+
   return NULL;
 }
 
@@ -248,31 +270,109 @@ uint64_t fat_cluster_sector(const fat_volume_t *v, uint32_t cluster)
 
 /* --- reading a chain ------------------------------------------------------ */
 
-_kernel_oserror *fat_read_chain(const fat_volume_t *v, uint32_t first, uint64_t offset,
+/* --- where chains were walked to ------------------------------------------ */
+
+static void hints_lock(fat_volume_t *v)
+{
+  while (__atomic_exchange_n(&v->hints_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void hints_unlock(fat_volume_t *v)
+{
+  __atomic_store_n(&v->hints_held, 0, __ATOMIC_RELEASE);
+}
+
+/* The furthest cluster known of the chain from first that is not past
+ * cluster number want of it: *index and *cluster, or 0 and first. */
+static void hint_get(fat_volume_t *v, uint32_t first, uint32_t want, uint32_t *index,
+                     uint32_t *cluster)
+{
+  uint32_t gen = __atomic_load_n(&v->chain_gen, __ATOMIC_ACQUIRE);
+
+  *index = 0;
+  *cluster = first;
+  hints_lock(v);
+  for (unsigned i = 0; i < sizeof v->hints / sizeof v->hints[0]; i++)
+    if (v->hints[i].first == first && v->hints[i].gen == gen &&
+        v->hints[i].index <= want && v->hints[i].index >= *index) {
+      *index = v->hints[i].index;
+      *cluster = v->hints[i].cluster;
+    }
+  hints_unlock(v);
+}
+
+/* Cluster number index of the chain from first is cluster, as of gen. */
+static void hint_put(fat_volume_t *v, uint32_t first, uint32_t index, uint32_t cluster,
+                     uint32_t gen)
+{
+  unsigned slot = sizeof v->hints / sizeof v->hints[0];
+
+  hints_lock(v);
+  for (unsigned i = 0; i < sizeof v->hints / sizeof v->hints[0]; i++)
+    if (v->hints[i].first == first)
+      slot = i;
+  if (slot == sizeof v->hints / sizeof v->hints[0]) {
+    slot = v->hint_next;
+    v->hint_next = (v->hint_next + 1u) % (sizeof v->hints / sizeof v->hints[0]);
+  }
+  v->hints[slot].first = first;
+  v->hints[slot].index = index;
+  v->hints[slot].cluster = cluster;
+  v->hints[slot].gen = gen;
+  hints_unlock(v);
+}
+
+/* The cluster that holds byte offset of the chain from first, walked
+ * from the nearest hint; *past if the chain ends first. */
+static _kernel_oserror *cluster_of(fat_volume_t *v, uint32_t first, uint64_t offset,
+                                   uint32_t *cluster, bool *past)
+{
+  uint32_t want = (uint32_t)(offset / v->bytes_per_cluster);
+  uint32_t gen = __atomic_load_n(&v->chain_gen, __ATOMIC_ACQUIRE);
+  uint32_t index;
+
+  *past = false;
+  hint_get(v, first, want, &index, cluster);
+  while (index < want) {
+    uint32_t         next;
+    _kernel_oserror *e = fat_next_cluster(v, *cluster, &next);
+
+    if (e != NULL)
+      return e;
+    if (fat_is_end(v, next) || next < FAT_FIRST_CLUSTER) {
+      *past = true;
+      return NULL;
+    }
+    *cluster = next;
+    index++;
+  }
+  hint_put(v, first, index, *cluster, gen);
+  return NULL;
+}
+
+_kernel_oserror *fat_read_chain(fat_volume_t *v, uint32_t first, uint64_t offset,
                                 void *buffer, uint64_t length, uint64_t *done)
 {
   uint8_t  *at = buffer;
   uint32_t  cluster = first;
-  uint64_t  skip = offset;
+  uint64_t  skip = offset % v->bytes_per_cluster;
   uint64_t  moved = 0;
+  bool      past = false;
 
   *done = 0;
   if (first < FAT_FIRST_CLUSTER)
     return NULL;                          /* an empty file: nothing to read */
 
-  /* Walk to the cluster the offset is in.  A file is read in order, so
-   * this is the whole of the seeking there is; a cache of where a file
-   * got to would make a long file faster, and is not needed yet. */
-  while (skip >= v->bytes_per_cluster) {
-    uint32_t         next;
-    _kernel_oserror *e = fat_next_cluster(v, cluster, &next);
+  /* Walk to the cluster the offset is in, from where this chain was last
+   * walked to if that is no further on. */
+  {
+    _kernel_oserror *e = cluster_of(v, first, offset, &cluster, &past);
 
     if (e != NULL)
       return e;
-    if (fat_is_end(v, next) || next < FAT_FIRST_CLUSTER)
+    if (past)
       return NULL;                        /* past the end: nothing read */
-    cluster = next;
-    skip -= v->bytes_per_cluster;
   }
 
   while (length != 0) {
@@ -428,6 +528,10 @@ _kernel_oserror *fat_set_next(fat_volume_t *v, uint32_t cluster, uint32_t next)
  * alternative is keeping a count that has to be right, and a count that
  * is wrong is worse than no count at all.  It is written once, not once
  * an allocation. */
+/* (Linux leaves the sector alone until it writes it back, and so does not
+ * trust it at mount unless told to, "usefree": this trusts it, so it is
+ * marked unknown at the first change, and a machine that stops before
+ * the count is written back is counted again next time.) */
 static void fsinfo_unknown(fat_volume_t *v)
 {
   uint8_t sector[SECTOR_MAX];
@@ -467,6 +571,10 @@ static _kernel_oserror *alloc_locked(fat_volume_t *v, uint32_t after, uint32_t *
       if (after >= FAT_FIRST_CLUSTER && (e = fat_set_next(v, after, c)) != NULL)
         return e;
       v->next_free = c + 1 < last ? c + 1 : FAT_FIRST_CLUSTER;
+      if (v->free_known)
+        v->free_count--;
+      else if (c < v->count_at)
+        v->count_so_far--;
       fsinfo_unknown(v);
       *got = c;
       return NULL;
@@ -499,12 +607,60 @@ _kernel_oserror *fat_alloc_held(fat_volume_t *v, uint32_t after, uint32_t *got)
   return alloc_locked(v, after, got);
 }
 
+_kernel_oserror *fat_count_step(fat_volume_t *v, uint32_t step, bool *done)
+{
+  uint32_t         last = v->clusters + FAT_FIRST_CLUSTER;
+  _kernel_oserror *e = NULL;
+
+  fat_lock(v);
+  for (uint32_t n = 0; n < step && !v->free_known && v->count_at < last; n++) {
+    uint32_t next;
+
+    if ((e = fat_next_cluster(v, v->count_at, &next)) != NULL)
+      break;
+    if (next == FAT_FREE)
+      v->count_so_far++;
+    v->count_at++;
+  }
+  if (e == NULL && !v->free_known && v->count_at >= last) {
+    v->free_count = v->count_so_far;
+    v->free_known = true;
+  }
+  *done = v->free_known;
+  fat_unlock(v);
+  return e;
+}
+
+void fat_fsinfo_write(fat_volume_t *v)
+{
+  uint8_t sector[SECTOR_MAX];
+
+  if (v->type != FAT32 || v->fsinfo_sector == 0 || v->read_only || v->exfat)
+    return;
+  fat_lock(v);
+  if (fat_sector_read(v, v->fsinfo_sector, 1, sector) == NULL &&
+      le32(sector) == 0x41615252u && le32(sector + 484) == 0x61417272u) {
+    uint32_t count = v->free_known ? v->free_count : 0xFFFFFFFFu;
+
+    for (unsigned i = 0; i < 4; i++) {
+      sector[488 + i] = (uint8_t)(count >> (8 * i));
+      sector[492 + i] = (uint8_t)(v->next_free >> (8 * i));
+    }
+    if (fat_sector_write(v, v->fsinfo_sector, 1, sector) == NULL)
+      v->fsinfo_unknown = false;          /* the next change marks it again */
+  }
+  fat_unlock(v);
+}
+
 _kernel_oserror *fat_free_chain(fat_volume_t *v, uint32_t first)
 {
   uint32_t cluster = first;
 
   if (first < FAT_FIRST_CLUSTER)
     return NULL;
+  /* Every hint made before this is no longer to be trusted: a cluster of
+   * it may be about to be someone else's. */
+  __atomic_add_fetch(&v->chain_gen, 1u, __ATOMIC_ACQ_REL);
   fat_lock(v);
   for (uint32_t moved = 0; moved <= v->clusters; moved++) {
     uint32_t         next;
@@ -518,6 +674,10 @@ _kernel_oserror *fat_free_chain(fat_volume_t *v, uint32_t first)
       fat_unlock(v);
       return e;
     }
+    if (v->free_known)
+      v->free_count++;
+    else if (cluster < v->count_at)
+      v->count_so_far++;
     if (cluster < v->next_free)
       v->next_free = cluster;
     if (fat_is_end(v, next) || next < FAT_FIRST_CLUSTER)
@@ -570,6 +730,14 @@ static _kernel_oserror *extend_to(fat_volume_t *v, uint32_t *first, uint64_t byt
   fat_lock(v);
   cluster = *first;
   if (cluster >= FAT_FIRST_CLUSTER) {
+    uint32_t gen = __atomic_load_n(&v->chain_gen, __ATOMIC_ACQUIRE);
+    uint32_t from;
+
+    /* From the furthest point known: a chain is only ever walked to its
+     * end here, and remembering it is what keeps a write into a long
+     * file from walking the whole table. */
+    hint_get(v, *first, 0xFFFFFFFFu, &from, &cluster);
+    have = from;
     for (;;) {
       uint32_t next;
 
@@ -585,6 +753,8 @@ static _kernel_oserror *extend_to(fat_volume_t *v, uint32_t *first, uint64_t byt
         break;
       }
     }
+    if (e == NULL)
+      hint_put(v, *first, have - 1u, last, gen);
   }
   while (e == NULL && have < want) {
     uint32_t got;
@@ -630,16 +800,14 @@ _kernel_oserror *fat_write_chain(fat_volume_t *v, uint32_t *first, uint64_t offs
   if ((e = extend_to(v, first, offset + length, &added, &count)) != NULL)
     return e;
 
-  cluster = *first;
-  while (skip >= v->bytes_per_cluster) {
-    uint32_t next;
+  {
+    bool past = false;
 
-    if ((e = fat_next_cluster(v, cluster, &next)) != NULL)
+    if ((e = cluster_of(v, *first, offset, &cluster, &past)) != NULL)
       return e;
-    if (fat_is_end(v, next) || next < FAT_FIRST_CLUSTER)
+    if (past)
       return &bad_chain;                  /* extend_to should have made it longer */
-    cluster = next;
-    skip -= v->bytes_per_cluster;
+    skip = offset % v->bytes_per_cluster;
   }
 
   while (length != 0) {
@@ -759,8 +927,10 @@ _kernel_oserror *fat_chain_resize(fat_volume_t *v, uint32_t *first, uint64_t was
     fat_unlock(v);
     return e;
   }
-  if (!fat_is_end(v, rest) && rest >= FAT_FIRST_CLUSTER)
+  if (!fat_is_end(v, rest) && rest >= FAT_FIRST_CLUSTER) {
+    __atomic_add_fetch(&v->chain_gen, 1u, __ATOMIC_ACQ_REL);   /* see fat_free_chain */
     e = fat_set_next(v, cut, end_marker(v));
+  }
   else
     rest = 0;
   fat_unlock(v);
