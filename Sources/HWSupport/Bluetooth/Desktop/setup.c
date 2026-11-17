@@ -41,9 +41,9 @@
 #define TASK_WORD 0x4B534154L
 #define DIR       "Resources:$.Resources.Bluetooth.!BTSetup"
 
-#define Bluetooth_Devices 0x81D02
-#define Bluetooth_Forget  0x81D04
-#define Bluetooth_Power   0x81D08
+#define Bluetooth_Devices 0x81DC2
+#define Bluetooth_Forget  0x81DC4
+#define Bluetooth_Power   0x81DC8
 
 #define Open_Window_Request  2
 #define Close_Window_Request 3
