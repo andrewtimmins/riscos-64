@@ -19,6 +19,10 @@
 
 /* --- the SWIs ADFS makes, from an image file ------------------------------- */
 
+/* Every VFS_BlockRead and VFS_BlockWrite, counted, for Tools.adfs
+ * testgperf (hostadfs/perf.c). */
+unsigned long host_block_reads, host_block_writes;
+
 _kernel_oserror *_swix(int swi, unsigned mask, ...)
 {
   static _kernel_oserror failed = { 1, "host: the image could not be read or written" };
@@ -43,10 +47,13 @@ _kernel_oserror *_swix(int swi, unsigned mask, ...)
       if (fseek(f, r[2] * 512L, SEEK_SET) != 0)
         return &failed;
       if (r[0] == VFS_BlockRead) {
-        size_t got = fread((void *)r[4], 1, (size_t)r[3] * 512u, f);
+        size_t got;
+
+        host_block_reads++;
+        got = fread((void *)r[4], 1, (size_t)r[3] * 512u, f);
 
         memset((char *)r[4] + got, 0, (size_t)r[3] * 512u - got);   /* sparse end */
-      } else if (fwrite((const void *)r[4], 512, (size_t)r[3], f) != (size_t)r[3]) {
+      } else if (host_block_writes++, fwrite((const void *)r[4], 512, (size_t)r[3], f) != (size_t)r[3]) {
         return &failed;
       }
     }
@@ -194,6 +201,7 @@ static void xattrs(void)
        has(find(ROOT_INO, "Kept"), "user.k", "k", 1), "names round it still found");
 }
 
+#ifndef HOST_NO_MAIN
 int main(int argc, char *argv[])
 {
   FILE *f;
@@ -212,3 +220,4 @@ int main(int argc, char *argv[])
   printf("host: %u failed\n", failures);
   return failures == 0 ? 0 : 1;
 }
+#endif
