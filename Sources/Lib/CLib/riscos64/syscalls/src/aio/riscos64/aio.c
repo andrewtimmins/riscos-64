@@ -2,7 +2,10 @@
  * aio_cancel takes a request that is waiting its turn off its queue
  * and leaves one in progress to complete (AIO_NOTCANCELED), and waits
  * with the queue unlocked; musl's deadlocked on any queued request
- * (see cancel()).  close still cancels requests in progress. */
+ * (see cancel()).  close still cancels requests in progress.  A read
+ * or write on a descriptor that is not open fails as the request's own
+ * error (__aio_fail, which lio_listio uses too); an aio_reqprio other
+ * than 0 is EINVAL. */
 
 #include <aio.h>
 #include <pthread.h>
@@ -304,8 +307,82 @@ end:
 	return 0;
 }
 
+/* RiscOS-64: a read or write whose descriptor is found not open as it is
+ * submitted, or an
+ * lio_listio entry with no such operation: POSIX lets these be "detected
+ * asynchronously", so the request completes at once with return -1 and
+ * that error, notified as any other (sigevent; aio_suspend), and the
+ * submission succeeds, which is what Linux programs and the Open POSIX
+ * tests (aio_read 10-1, lio_listio 14-1) expect.  -1 and EAGAIN if a
+ * SIGEV_THREAD notification cannot be started. */
+struct fail_note {
+	void (*fn)(union sigval);
+	union sigval val;
+};
+
+static void *fail_thread(void *p)
+{
+	struct fail_note n = *(struct fail_note *)p;
+	free(p);
+	n.fn(n.val);
+	return 0;
+}
+
+hidden int __aio_fail(struct aiocb *cb, int err)
+{
+	struct sigevent sev = cb->aio_sigevent;
+
+	cb->__ret = -1;
+	a_store(&cb->__err, err);
+	if (a_swap(&__aio_fut, 0))
+		__wake(&__aio_fut, -1, 1);
+
+	if (sev.sigev_notify == SIGEV_SIGNAL) {
+		siginfo_t si = {
+			.si_signo = sev.sigev_signo,
+			.si_value = sev.sigev_value,
+			.si_code = SI_ASYNCIO,
+			.si_pid = getpid(),
+			.si_uid = getuid()
+		};
+		__syscall(SYS_rt_sigqueueinfo, si.si_pid, si.si_signo, &si);
+	}
+	if (sev.sigev_notify == SIGEV_THREAD) {
+		pthread_attr_t a;
+		pthread_t td;
+		struct fail_note *n = malloc(sizeof *n);
+		if (sev.sigev_notify_attributes)
+			a = *sev.sigev_notify_attributes;
+		else
+			pthread_attr_init(&a);
+		pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+		if (!n || (n->fn = sev.sigev_notify_function, n->val = sev.sigev_value,
+		           pthread_create(&td, &a, fail_thread, n))) {
+			free(n);
+			cb->__err = errno = EAGAIN;
+			return -1;
+		}
+	}
+	return 0;
+}
+
 static int submit(struct aiocb *cb, int op)
 {
+	/* RiscOS-64: a read or write's aiocb checked.  A bad descriptor
+	 * is the request's error (__aio_fail); an aio_reqprio out of range
+	 * is the call's, at once, as Linux's (both are allowed).
+	 * sysconf(_SC_AIO_PRIO_DELTA_MAX) is 0 (src/conf/sysconf.c), so 0
+	 * is the only aio_reqprio. */
+	if (op == LIO_READ || op == LIO_WRITE) {
+		if (cb->aio_fildes < 0 || fcntl(cb->aio_fildes, F_GETFD) < 0)
+			return __aio_fail(cb, EBADF);
+		if (cb->aio_reqprio != 0) {
+			cb->__ret = -1;
+			cb->__err = errno = EINVAL;
+			return -1;
+		}
+	}
+
 	int ret = 0;
 	pthread_attr_t a;
 	sigset_t allmask, origmask;
