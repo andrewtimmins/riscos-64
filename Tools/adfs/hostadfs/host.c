@@ -202,6 +202,64 @@ static void xattrs(void)
 }
 
 #ifndef HOST_NO_MAIN
+/* Dates: RISC OS's stamp and POSIX's mtime are one time (17/11/2026: a
+ * stamp set through set_attr was undone by the mtime read before it). */
+#define CS_1970 (25567ull * 8640000ull)
+
+static uint64_t stamp_of(uint64_t ino, int64_t *mtime)
+{
+  vfs_attr_t attr;
+
+  *mtime = -1;
+  if (l_get_attr(&disc, ino, &attr) != NULL)
+    return 0;
+  *mtime = attr.mtime;
+  return ((uint64_t)(attr.load & 0xFFu) << 32) | attr.exec;
+}
+
+/* As *Stamp, OS_File 9 and a stamp at close: what get_attr gave, with a
+ * new stamp, set back whole. */
+static void restamp(uint64_t ino, uint64_t cs)
+{
+  vfs_attr_t attr;
+
+  step(l_get_attr(&disc, ino, &attr), "read to restamp");
+  attr.load = (attr.load & 0xFFFFFF00u) | (uint32_t)(cs >> 32);
+  attr.exec = (uint32_t)cs;
+  step(l_set_attr(&disc, ino, &attr), "restamp");
+}
+
+static void dates(void)
+{
+  const int64_t chosen = 981173045123456789ll;
+  uint64_t      f = make(ROOT_INO, "Dated", false, "dated"), cs;
+  int64_t       mtime;
+  vfs_attr_t    attr;
+
+  cs = CS_1970 + 4000000000ull;
+  restamp(f, cs);
+  want(stamp_of(f, &mtime) == cs && (uint64_t)(mtime / 10000000) + CS_1970 == cs,
+       "a new stamp reads back, and mtime is the same time");
+  step(l_write(&disc, f, NULL, 0, "rewritten", 9), "rewrite it");
+  restamp(f, cs + 12345);
+  want(stamp_of(f, &mtime) == cs + 12345 && (uint64_t)(mtime / 10000000) + CS_1970 == cs + 12345,
+       "rewritten and stamped later: both later");
+  step(l_get_attr(&disc, f, &attr), "read for utimensat");
+  cs = (uint64_t)(chosen / 10000000) + CS_1970;
+  attr.mtime = attr.atime = attr.ctime = chosen;
+  attr.have = VFS_ATTR_TIMES;
+  attr.load = (attr.load & 0xFFFFFF00u) | (uint32_t)(cs >> 32);
+  attr.exec = (uint32_t)cs;
+  step(l_set_attr(&disc, f, &attr), "set as utimensat");
+  want(stamp_of(f, &mtime) == cs && mtime == chosen,
+       "utimensat's time: the stamp from it, mtime to the nanosecond");
+  step(l_get_attr(&disc, f, &attr), "read for chmod");
+  attr.mode = 0640;
+  attr.have = VFS_ATTR_MODE;
+  step(l_set_attr(&disc, f, &attr), "chmod");
+  want(stamp_of(f, &mtime) == cs && mtime == chosen, "a chmod leaves both as they were");
+}
+
 int main(int argc, char *argv[])
 {
   FILE *f;
@@ -216,6 +274,7 @@ int main(int argc, char *argv[])
     return 1;
   }
   xattrs();
+  dates();
   fclose(f);
   printf("host: %u failed\n", failures);
   return failures == 0 ? 0 : 1;
