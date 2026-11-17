@@ -55,14 +55,14 @@
 #define TASK_WORD   0x4B534154L
 #define DIR         "Resources:$.Apps.!Bluetooth"
 
-#define Bluetooth_State    0x81D00
-#define Bluetooth_Scan     0x81D01
-#define Bluetooth_Devices  0x81D02
-#define Bluetooth_Pair     0x81D03
-#define Bluetooth_Forget   0x81D04
-#define Bluetooth_Confirm  0x81D05
-#define Bluetooth_Pending  0x81D06
-#define Bluetooth_Watch    0x81D09
+#define Bluetooth_State    0x81DC0
+#define Bluetooth_Scan     0x81DC1
+#define Bluetooth_Devices  0x81DC2
+#define Bluetooth_Pair     0x81DC3
+#define Bluetooth_Forget   0x81DC4
+#define Bluetooth_Confirm  0x81DC5
+#define Bluetooth_Pending  0x81DC6
+#define Bluetooth_Watch    0x81DC9
 
 #define PollWord_NonZero     13
 #define POLLWORD_ENABLE      (1L << 22)   /* Wimp_Poll's mask: R3 is a poll word */
