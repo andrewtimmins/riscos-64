@@ -37,6 +37,7 @@ ZONE_BITS = SECTOR * 8
 BOOT_ADD = 0xC00 // SECTOR     # the boot block, in sectors
 BOOT_SIZE = 0x200
 DIR_SIZE = 2048                # a G directory's least size (c.gdir, LEAST)
+DIR_MOST = 1024 * 1024         # and its most (c.gdir, shape_ok)
 MAX_LINK_BITS = 21             # FileCore after 3.74 (HForm, MaxLinkBits%)
 MIN_LINK_BITS = 10
 MAX_FREE_LINK_BITS = 15
@@ -480,7 +481,14 @@ class Writer(Disc):
                     self.take(z, frag, bits, fid)
                     self.cursor = z
                     return fid << 8
-        # Through several zones, starting where there is free space.
+        # Through several zones, starting where there is free space and
+        # going round past the last zone to the first: the driver joins an
+        # object's fragments from its home zone on, round to the zone before
+        # it (ADFS c.newmap, last_fragment and the object walk), so an
+        # object may take the zones before its home too.
+        def usable(frag, want):
+            return frag[1] if frag[1] <= want or frag[1] - want < least else want
+
         for start in range(self.nzones):
             z = (self.cursor + start) % self.nzones
             if not any(f[2] is None for f in self.zones[z]):
@@ -488,20 +496,27 @@ class Writer(Disc):
             fid = self.spare_id(z)
             if fid is None:
                 continue
+            free = sum(f[1] for zz in range(self.nzones) for f in self.zones[zz]
+                       if f[2] is None and f[1] >= least)
+            if free < bits:
+                raise Fail("the disc is full: %d bytes wanted, %d free"
+                           % (bits * self.bpmb, free * self.bpmb))
             want = bits
             zz = z
-            while want > 0:
-                for frag in self.zones[zz]:
+            for _ in range(self.nzones):
+                for frag in list(self.zones[zz]):
                     if frag[2] is None and want > 0:
-                        piece = frag[1] if frag[1] <= want or frag[1] - want < least else want
+                        piece = usable(frag, want)
                         if piece < least:
                             continue
                         self.take(zz, frag, piece, fid)
                         want -= piece
-                zz += 1
-                if zz >= self.nzones and want > 0:
-                    raise Fail("the disc is full")
-            self.cursor = zz - 1
+                if want <= 0:
+                    break
+                zz = (zz + 1) % self.nzones
+            if want > 0:
+                raise Fail("the disc is full")
+            self.cursor = zz
             return fid << 8
         raise Fail("the disc is full")
 
@@ -530,6 +545,7 @@ class Writer(Disc):
         sector = address & 0xFF
         skip = 0 if sector == 0 else (sector - 1) * SECTOR
         pos = offset + skip
+        data = memoryview(data)      # pieces without copies (a file may be 4 GB)
         for where, n in self.object_runs(address):
             if pos >= n:
                 pos -= n
@@ -553,36 +569,71 @@ class Writer(Disc):
                                 mtime_ns))
         return address
 
-    def add_dir(self, parent, name, mtime_ns):
-        address = self.alloc(DIR_SIZE)
+    def add_file_chunks(self, parent, name, size, chunks, ftype, mtime_ns,
+                        attributes=ATTR_R | ATTR_W | ATTR_PR, mode=0o100644, kind=KIND_FILE):
+        """add_file for a file given as pieces (an iterable of bytes, size
+        in all), so that a big one is never whole in memory."""
+        address = self.alloc(size)
+        done = 0
+        for piece in chunks:
+            if done + len(piece) > size:
+                raise Fail("%s: more than its %d bytes" % (name, size))
+            self.object_write(address, piece, done)
+            done += len(piece)
+        if done != size:
+            raise Fail("%s: %d bytes of %d" % (name, done, size))
+        parent.add(name, GEntry(size, address, ftype, kind, mode, attributes, mtime_ns))
+        return address
+
+    def add_dir(self, parent, name, mtime_ns, size=DIR_SIZE,
+                attributes=ATTR_R | ATTR_W | ATTR_PR | ATTR_D, mode=0o040755):
+        """A directory of size bytes, as big as what will be put in it
+        makes it (GDir.size_for): the driver grows one in place and never
+        moves it (c.gdir, write_whole), so it is given its whole size
+        here, and its entry in the parent says that size."""
+        size = max(size, DIR_SIZE)
+        if size > DIR_MOST:
+            raise Fail("directory %s would be %d bytes; the driver reads none over %d"
+                       % (name, size, DIR_MOST))
+        address = self.alloc(size)
         d = GDir(name, address, parent.address)
+        d.room = self.object_size(size)
         self.dirs[address] = d
-        parent.add(name, GEntry(DIR_SIZE, address, 0, KIND_DIR, 0o040755,
-                                ATTR_R | ATTR_W | ATTR_PR | ATTR_D, mtime_ns))
+        parent.add(name, GEntry(size, address, 0, KIND_DIR, mode, attributes | ATTR_D,
+                                mtime_ns))
         return d
 
-    def add_tree(self, parent, path):
+    def add_tree(self, parent, path, meta=None):
         """A host directory, everything in it, as Tools.pi.mkimage.list
-        names things."""
-        for leaf in sorted(os.listdir(path)):
+        names things.  meta(host path, os.stat, is directory, file type)
+        gives (attributes, mode) where the default will not do."""
+        leaves = sorted(os.listdir(path))
+        for leaf in leaves:
             full = os.path.join(path, leaf)
             st = os.lstat(full)
             name, ftype = riscos_name(leaf)
             if os.path.isdir(full):
-                self.add_tree(self.add_dir(parent, name, st.st_mtime_ns), full)
+                extra = {}
+                if meta is not None:
+                    extra["attributes"], extra["mode"] = meta(full, st, True, None)
+                kids = [riscos_name(x)[0] for x in os.listdir(full)]
+                d = self.add_dir(parent, name, st.st_mtime_ns,
+                                 GDir.size_for(name, kids), **extra)
+                self.add_tree(d, full, meta)
             elif os.path.isfile(full):
+                extra = {}
+                if meta is not None:
+                    extra["attributes"], extra["mode"] = meta(full, st, False, ftype)
                 with open(full, "rb") as h:
-                    self.add_file(parent, name, h.read(), ftype, st.st_mtime_ns)
+                    self.add_file(parent, name, h.read(), ftype, st.st_mtime_ns, **extra)
 
     def finish(self):
         """Every directory written, then the map, both copies."""
         for d in self.dirs.values():
             block = d.encode()
-            if len(block) > self.object_size(DIR_SIZE) and d.address != self.root:
-                raise Fail("directory %s is too big for this tool to write" % d.name)
-            if d.address != self.root:
-                # Its entry in the parent says its size.
-                pass
+            if d.address != self.root and len(block) > d.room:
+                raise Fail("directory %s is %d bytes, more than the %d it was given"
+                           % (d.name, len(block), d.room))
             self.object_write(d.address, block)
         self.write_map()
 
@@ -614,15 +665,29 @@ class Writer(Disc):
         self.write(self.map_start + self.nzones * SECTOR, bytes(raw_all))
 
 
+# The extensions FatFS gives a type to when a name has no ",xxx" (FatFS
+# c.name, known[]), so that a name means on a G disc what it meant on FAT.
+FAT_KNOWN = {
+    "txt": 0xFFF, "text": 0xFFF,
+    "htm": 0xFAF, "html": 0xFAF,
+    "bmp": 0x69C, "gif": 0x695, "jpg": 0xC85, "jpeg": 0xC85,
+    "png": 0xB60, "pdf": 0xADF, "zip": 0xA91,
+    "wav": 0xFB1, "css": 0xF79, "xml": 0xF80,
+}
+
+
 def riscos_name(leaf):
-    """A host name as RISC OS's: ",xxx" is the file type (Data, &FFD, if
-    none), and "." is "/", as FatFS shows a FAT name (FatFS c.name)."""
-    ftype = 0xFFD
+    """A host name as RISC OS's, as FatFS shows a FAT name (FatFS c.name,
+    fat_type_of): ",xxx" is the file type; without one, an extension
+    FatFS knows gives it, else it is Data, &FFD; and "." is "/"."""
     if len(leaf) > 4 and leaf[-4] == "," and all(c in "0123456789abcdefABCDEF"
                                                   for c in leaf[-3:]):
-        ftype = int(leaf[-3:], 16)
-        leaf = leaf[:-4]
-    return leaf.replace(".", "/"), ftype
+        return leaf[:-4].replace(".", "/"), int(leaf[-3:], 16)
+    name = leaf.replace(".", "/")
+    ftype = 0xFFD
+    if "/" in name:
+        ftype = FAT_KNOWN.get(name.rsplit("/", 1)[1].lower(), 0xFFD)
+    return name, ftype
 
 
 class GEntry:
@@ -658,6 +723,15 @@ class GDir:
         self.address = address
         self.parent = parent if parent is not None else address
         self.entries = {}
+
+    @staticmethod
+    def size_for(name, names):
+        """The size the driver gives a G directory called name holding
+        names (c.gdir, write_whole): header, entries and heap, the tail,
+        to eight bytes, and never under LEAST."""
+        at = (32 + len(name.encode("utf-8")) + 7) & ~7
+        heap = sum(len(n.encode("utf-8")) for n in names)
+        return max(DIR_SIZE, (at + 64 * len(names) + heap + 8 + 7) & ~7)
 
     def add(self, name, entry):
         if name_key(name) in {name_key(n) for n in self.entries}:
