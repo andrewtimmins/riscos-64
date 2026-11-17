@@ -1,6 +1,8 @@
-/* musl's src/aio/aio.c for RiscOS-64, with one change, marked: aio_cancel
- * waits for the requests it cancels with the queue unlocked, since a
- * request cancelled while it waits its turn needs the lock to end. */
+/* musl's src/aio/aio.c for RiscOS-64, with changes marked RiscOS-64:
+ * aio_cancel takes a request that is waiting its turn off its queue
+ * and leaves one in progress to complete (AIO_NOTCANCELED), and waits
+ * with the queue unlocked; musl's deadlocked on any queued request
+ * (see cancel()).  close still cancels requests in progress. */
 
 #include <aio.h>
 #include <pthread.h>
@@ -59,7 +61,15 @@ struct aio_thread {
 	volatile int running;
 	int err, op;
 	ssize_t ret;
+	int state;	/* RiscOS-64: QUEUED, STARTED or CANCELLED, under q->lock */
 };
+
+/* RiscOS-64: where a request is.  QUEUED: waiting its turn behind an
+ * earlier write (a socket's, a pipe's or an O_APPEND file's queue is
+ * sequenced); STARTED: its read, write or sync has begun; CANCELLED:
+ * aio_cancel took it off while it was queued, and it ends with ECANCELED
+ * without starting. */
+enum { QUEUED, STARTED, CANCELLED };
 
 struct aio_queue {
 	int fd, seekable, append, ref, init;
@@ -238,6 +248,7 @@ static void *io_thread_func(void *ctx)
 	at.td = __pthread_self();
 	at.cb = cb;
 	at.prev = 0;
+	at.state = QUEUED;	/* RiscOS-64 */
 	if ((at.next = q->head)) at.next->prev = &at;
 	q->head = &at;
 
@@ -252,12 +263,22 @@ static void *io_thread_func(void *ctx)
 
 	/* Wait for sequenced operations. */
 	if (op!=LIO_READ && (op!=LIO_WRITE || q->append)) {
-		for (;;) {
+		/* RiscOS-64: until aio_cancel takes it off. */
+		while (at.state != CANCELLED) {
 			for (p=at.next; p && p->op!=LIO_WRITE; p=p->next);
 			if (!p) break;
 			pthread_cond_wait(&q->cond, &q->lock);
 		}
 	}
+
+	/* RiscOS-64: cancelled while queued, it ends here with the -1 and
+	 * ECANCELED it started with; cleanup() takes q->lock again, so it is
+	 * let go first, as for a request that ran. */
+	if (at.state == CANCELLED) {
+		pthread_mutex_unlock(&q->lock);
+		goto end;
+	}
+	at.state = STARTED;
 
 	pthread_mutex_unlock(&q->lock);
 
@@ -277,7 +298,7 @@ static void *io_thread_func(void *ctx)
 	}
 	at.ret = ret;
 	at.err = ret<0 ? errno : 0;
-	
+end:
 	pthread_cleanup_pop(1);
 
 	return 0;
@@ -361,10 +382,21 @@ int aio_error(const struct aiocb *cb)
 	return cb->__err & 0x7fffffff;
 }
 
-int aio_cancel(int fd, struct aiocb *cb)
+/* RiscOS-64: aio_cancel and close.  musl cancelled every request on the
+ * fd with pthread_cancel, waiting for each with q->lock held.  A request
+ * queued in pthread_cond_wait takes q->lock again before it can act on a
+ * cancellation, and its cleanup() locks it once more: the caller and the
+ * request each waited for the other, and the request for itself.  Here a
+ * queued request is taken off (CANCELLED, woken from its wait); one that
+ * has started is left to complete (AIO_NOTCANCELED, as POSIX allows for
+ * a request in progress) unless the fd is being closed, when it is
+ * cancelled as musl did so that it ends before the fd goes.  Each is
+ * waited for on its aiocb, the caller's, with q->lock let go, as
+ * aio_suspend waits; cleanup() wakes a waiter that has marked __err. */
+static int cancel(int fd, struct aiocb *cb, int closing)
 {
 	sigset_t allmask, origmask;
-	int ret = AIO_ALLDONE, e;
+	int ret = AIO_ALLDONE, e, any = 0, left = 0;
 	struct aio_thread *p;
 	struct aio_queue *q;
 	struct aiocb *wcb;
@@ -384,32 +416,28 @@ int aio_cancel(int fd, struct aiocb *cb)
 		goto done;
 	}
 
-	/* RiscOS-64: cancel every request while the queue is locked, as
-	 * musl does, but wait for them with it unlocked.  A request
-	 * cancelled in its pthread_cond_wait for an earlier write (a
-	 * socket or pipe queue is sequenced) takes q->lock again before
-	 * it can act on the cancellation and reach cleanup(), so musl's
-	 * wait with the lock held never ends. */
 	for (p = q->head; p; p = p->next) {
 		if (cb && cb != p->cb) continue;
-		/* Transition target from running to running-with-waiters */
-		if (a_cas(&p->running, 1, -1))
-			pthread_cancel(p->td);
+		if (p->state == QUEUED) {
+			p->state = CANCELLED;
+			any = 1;
+		} else if (p->state == STARTED && closing) {
+			/* Transition target from running to running-with-waiters */
+			if (a_cas(&p->running, 1, -1))
+				pthread_cancel(p->td);
+		} else if (p->state == STARTED && p->running) {
+			left = 1;
+		}
 	}
+	if (any) pthread_cond_broadcast(&q->cond);
 
-	/* RiscOS-64: wait for each on its aiocb, which is the caller's and
-	 * outlives the request, rather than on the request's aio_thread,
-	 * which is on its thread's stack and goes once q->lock is free;
-	 * cleanup() wakes a waiter that has marked __err, as for
-	 * aio_suspend.  The list is looked at again each time, locked. */
 	for (;;) {
 		for (p = q->head; p; p = p->next) {
 			if (cb && cb != p->cb) continue;
+			if (p->state == STARTED && p->running && !closing) continue;
 			if ((p->cb->__err & 0x7fffffff) == EINPROGRESS) break;
 		}
 		if (!p) break;
-		if (a_cas(&p->running, 1, -1))
-			pthread_cancel(p->td);
 		wcb = p->cb;
 		pthread_mutex_unlock(&q->lock);
 		a_cas(&wcb->__err, EINPROGRESS, EINPROGRESS|0x80000000);
@@ -418,6 +446,7 @@ int aio_cancel(int fd, struct aiocb *cb)
 		if (e == ECANCELED) ret = AIO_CANCELED;
 		pthread_mutex_lock(&q->lock);
 	}
+	if (left) ret = AIO_NOTCANCELED;
 
 	pthread_mutex_unlock(&q->lock);
 done:
@@ -425,10 +454,15 @@ done:
 	return ret;
 }
 
+int aio_cancel(int fd, struct aiocb *cb)
+{
+	return cancel(fd, cb, 0);
+}
+
 int __aio_close(int fd)
 {
 	a_barrier();
-	if (aio_fd_cnt) aio_cancel(fd, 0);
+	if (aio_fd_cnt) cancel(fd, 0, 1);	/* RiscOS-64 */
 	return fd;
 }
 
