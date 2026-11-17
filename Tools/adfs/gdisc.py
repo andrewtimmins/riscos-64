@@ -17,9 +17,9 @@ Three things, each the way something on RISC OS does it:
              copies of the map, then every object's space taken back
              until only the map, the boot block and the root are left),
              and what G adds: every directory's sequence numbers, CRC,
-             order and names, every link node's CRC and count.  It
-             repairs only what *CheckMap offers to, one copy of the map
-             with the other, and only when asked.
+             order and names, every link node's CRC and count, every
+             extended attribute object.  Only when asked, it mends what
+             Doc.Interface.Discs, "The checker", lists (Checker.repair).
 
 Python 3's standard library only.  Images are read and written in place
 with seek, so a disc of many gigabytes is a sparse file of a few
@@ -37,6 +37,7 @@ ZONE_BITS = SECTOR * 8
 BOOT_ADD = 0xC00 // SECTOR     # the boot block, in sectors
 BOOT_SIZE = 0x200
 DIR_SIZE = 2048                # a G directory's least size (c.gdir, LEAST)
+DIR_MOST = 1024 * 1024         # and its most (c.gdir, shape_ok)
 MAX_LINK_BITS = 21             # FileCore after 3.74 (HForm, MaxLinkBits%)
 MIN_LINK_BITS = 10
 MAX_FREE_LINK_BITS = 15
@@ -46,6 +47,11 @@ G_VERSION = 2                  # disc record +44: 1 is F+, 2 is G
 
 KIND_FILE, KIND_DIR, KIND_SYMLINK, KIND_LINKED = 0, 1, 2, 3
 ATTR_R, ATTR_W, ATTR_L, ATTR_D, ATTR_PR, ATTR_PW = 1, 2, 4, 8, 16, 32
+FLAG_XATTR = 1                 # entry +62 bit 0: it has extended attributes
+XATTR_HEAD = 16                # "XAtt", CRC, size, count
+XATTR_MOST = 128 * 1024        # an attribute object's most
+XATTR_NAME_MOST = 255
+XATTR_VALUE_MOST = 65536
 NS_1900_TO_1970 = 25567 * 8640000          # in centiseconds
 
 CRC_NIBBLE = [
@@ -480,7 +486,14 @@ class Writer(Disc):
                     self.take(z, frag, bits, fid)
                     self.cursor = z
                     return fid << 8
-        # Through several zones, starting where there is free space.
+        # Through several zones, starting where there is free space and
+        # going round past the last zone to the first: the driver joins an
+        # object's fragments from its home zone on, round to the zone before
+        # it (ADFS c.newmap, last_fragment and the object walk), so an
+        # object may take the zones before its home too.
+        def usable(frag, want):
+            return frag[1] if frag[1] <= want or frag[1] - want < least else want
+
         for start in range(self.nzones):
             z = (self.cursor + start) % self.nzones
             if not any(f[2] is None for f in self.zones[z]):
@@ -488,20 +501,27 @@ class Writer(Disc):
             fid = self.spare_id(z)
             if fid is None:
                 continue
+            free = sum(f[1] for zz in range(self.nzones) for f in self.zones[zz]
+                       if f[2] is None and f[1] >= least)
+            if free < bits:
+                raise Fail("the disc is full: %d bytes wanted, %d free"
+                           % (bits * self.bpmb, free * self.bpmb))
             want = bits
             zz = z
-            while want > 0:
-                for frag in self.zones[zz]:
+            for _ in range(self.nzones):
+                for frag in list(self.zones[zz]):
                     if frag[2] is None and want > 0:
-                        piece = frag[1] if frag[1] <= want or frag[1] - want < least else want
+                        piece = usable(frag, want)
                         if piece < least:
                             continue
                         self.take(zz, frag, piece, fid)
                         want -= piece
-                zz += 1
-                if zz >= self.nzones and want > 0:
-                    raise Fail("the disc is full")
-            self.cursor = zz - 1
+                if want <= 0:
+                    break
+                zz = (zz + 1) % self.nzones
+            if want > 0:
+                raise Fail("the disc is full")
+            self.cursor = zz
             return fid << 8
         raise Fail("the disc is full")
 
@@ -530,6 +550,7 @@ class Writer(Disc):
         sector = address & 0xFF
         skip = 0 if sector == 0 else (sector - 1) * SECTOR
         pos = offset + skip
+        data = memoryview(data)      # pieces without copies (a file may be 4 GB)
         for where, n in self.object_runs(address):
             if pos >= n:
                 pos -= n
@@ -553,36 +574,78 @@ class Writer(Disc):
                                 mtime_ns))
         return address
 
-    def add_dir(self, parent, name, mtime_ns):
-        address = self.alloc(DIR_SIZE)
+    def add_file_chunks(self, parent, name, size, chunks, ftype, mtime_ns,
+                        attributes=ATTR_R | ATTR_W | ATTR_PR, mode=0o100644, kind=KIND_FILE):
+        """add_file for a file given as pieces (an iterable of bytes, size
+        in all), so that a big one is never whole in memory."""
+        address = self.alloc(size)
+        done = 0
+        for piece in chunks:
+            if done + len(piece) > size:
+                raise Fail("%s: more than its %d bytes" % (name, size))
+            self.object_write(address, piece, done)
+            done += len(piece)
+        if done != size:
+            raise Fail("%s: %d bytes of %d" % (name, done, size))
+        parent.add(name, GEntry(size, address, ftype, kind, mode, attributes, mtime_ns))
+        return address
+
+    def add_xattrs(self, entry, attrs):
+        """Extended attributes for an entry already made (GEntry): an
+        attribute object of their own, its address after the name."""
+        block = xattr_encode(attrs)
+        entry.xattr = self.alloc(len(block))
+        self.object_write(entry.xattr, block)
+
+    def add_dir(self, parent, name, mtime_ns, size=DIR_SIZE,
+                attributes=ATTR_R | ATTR_W | ATTR_PR | ATTR_D, mode=0o040755):
+        """A directory of size bytes, as big as what will be put in it
+        makes it (GDir.size_for): the driver grows one in place and never
+        moves it (c.gdir, write_whole), so it is given its whole size
+        here, and its entry in the parent says that size."""
+        size = max(size, DIR_SIZE)
+        if size > DIR_MOST:
+            raise Fail("directory %s would be %d bytes; the driver reads none over %d"
+                       % (name, size, DIR_MOST))
+        address = self.alloc(size)
         d = GDir(name, address, parent.address)
+        d.room = self.object_size(size)
         self.dirs[address] = d
-        parent.add(name, GEntry(DIR_SIZE, address, 0, KIND_DIR, 0o040755,
-                                ATTR_R | ATTR_W | ATTR_PR | ATTR_D, mtime_ns))
+        parent.add(name, GEntry(size, address, 0, KIND_DIR, mode, attributes | ATTR_D,
+                                mtime_ns))
         return d
 
-    def add_tree(self, parent, path):
+    def add_tree(self, parent, path, meta=None):
         """A host directory, everything in it, as Tools.pi.mkimage.list
-        names things."""
-        for leaf in sorted(os.listdir(path)):
+        names things.  meta(host path, os.stat, is directory, file type)
+        gives (attributes, mode) where the default will not do."""
+        leaves = sorted(os.listdir(path))
+        for leaf in leaves:
             full = os.path.join(path, leaf)
             st = os.lstat(full)
             name, ftype = riscos_name(leaf)
             if os.path.isdir(full):
-                self.add_tree(self.add_dir(parent, name, st.st_mtime_ns), full)
+                extra = {}
+                if meta is not None:
+                    extra["attributes"], extra["mode"] = meta(full, st, True, None)
+                kids = [riscos_name(x)[0] for x in os.listdir(full)]
+                d = self.add_dir(parent, name, st.st_mtime_ns,
+                                 GDir.size_for(name, kids), **extra)
+                self.add_tree(d, full, meta)
             elif os.path.isfile(full):
+                extra = {}
+                if meta is not None:
+                    extra["attributes"], extra["mode"] = meta(full, st, False, ftype)
                 with open(full, "rb") as h:
-                    self.add_file(parent, name, h.read(), ftype, st.st_mtime_ns)
+                    self.add_file(parent, name, h.read(), ftype, st.st_mtime_ns, **extra)
 
     def finish(self):
         """Every directory written, then the map, both copies."""
         for d in self.dirs.values():
             block = d.encode()
-            if len(block) > self.object_size(DIR_SIZE) and d.address != self.root:
-                raise Fail("directory %s is too big for this tool to write" % d.name)
-            if d.address != self.root:
-                # Its entry in the parent says its size.
-                pass
+            if d.address != self.root and len(block) > d.room:
+                raise Fail("directory %s is %d bytes, more than the %d it was given"
+                           % (d.name, len(block), d.room))
             self.object_write(d.address, block)
         self.write_map()
 
@@ -614,15 +677,29 @@ class Writer(Disc):
         self.write(self.map_start + self.nzones * SECTOR, bytes(raw_all))
 
 
+# The extensions FatFS gives a type to when a name has no ",xxx" (FatFS
+# c.name, known[]), so that a name means on a G disc what it meant on FAT.
+FAT_KNOWN = {
+    "txt": 0xFFF, "text": 0xFFF,
+    "htm": 0xFAF, "html": 0xFAF,
+    "bmp": 0x69C, "gif": 0x695, "jpg": 0xC85, "jpeg": 0xC85,
+    "png": 0xB60, "pdf": 0xADF, "zip": 0xA91,
+    "wav": 0xFB1, "css": 0xF79, "xml": 0xF80,
+}
+
+
 def riscos_name(leaf):
-    """A host name as RISC OS's: ",xxx" is the file type (Data, &FFD, if
-    none), and "." is "/", as FatFS shows a FAT name (FatFS c.name)."""
-    ftype = 0xFFD
+    """A host name as RISC OS's, as FatFS shows a FAT name (FatFS c.name,
+    fat_type_of): ",xxx" is the file type; without one, an extension
+    FatFS knows gives it, else it is Data, &FFD; and "." is "/"."""
     if len(leaf) > 4 and leaf[-4] == "," and all(c in "0123456789abcdefABCDEF"
                                                   for c in leaf[-3:]):
-        ftype = int(leaf[-3:], 16)
-        leaf = leaf[:-4]
-    return leaf.replace(".", "/"), ftype
+        return leaf[:-4].replace(".", "/"), int(leaf[-3:], 16)
+    name = leaf.replace(".", "/")
+    ftype = 0xFFD
+    if "/" in name:
+        ftype = FAT_KNOWN.get(name.rsplit("/", 1)[1].lower(), 0xFFD)
+    return name, ftype
 
 
 class GEntry:
@@ -635,6 +712,7 @@ class GEntry:
         self.attributes = attributes
         self.mtime = mtime_ns
         self.links = links
+        self.xattr = 0                 # an attribute object's disc address, or 0
 
     def encode(self, name_at, name_length):
         e = bytearray(64)
@@ -643,7 +721,8 @@ class GEntry:
         struct.pack_into("<HHIII", e, 16, self.mode & 0xFFFF, self.attributes, 0, 0,
                          self.links)
         struct.pack_into("<qqq", e, 32, self.mtime, self.mtime, self.mtime)
-        struct.pack_into("<IHH", e, 56, name_at, name_length, 0)
+        struct.pack_into("<IHH", e, 56, name_at, name_length,
+                         FLAG_XATTR if self.xattr else 0)
         return bytes(e)
 
 
@@ -652,12 +731,69 @@ def name_key(name):
     return bytes(c + 32 if 65 <= c <= 90 else c for c in name.encode("utf-8"))
 
 
+def xattr_encode(attrs):
+    """An extended attribute object (Doc.Interface.Discs, "Extended
+    attributes") holding attrs, {name bytes: value bytes}."""
+    body = bytearray()
+    for name in sorted(attrs):
+        value = attrs[name]
+        if not 1 <= len(name) <= XATTR_NAME_MOST or len(value) > XATTR_VALUE_MOST:
+            raise Fail("an extended attribute %r of %d bytes" % (name, len(value)))
+        rec = struct.pack("<IHH", len(value), len(name), 0) + name + value
+        body += rec + bytes(-len(rec) & 3)
+    size = XATTR_HEAD + len(body)
+    if size > XATTR_MOST:
+        raise Fail("extended attributes of %d bytes, more than %d" % (size, XATTR_MOST))
+    b = bytearray(b"XAtt" + bytes(4) + struct.pack("<II", size, len(attrs))) + body
+    struct.pack_into("<I", b, 4, crc32c(bytes(b)))
+    return bytes(b)
+
+
+def xattr_decode(b):
+    """{name: value} from an attribute object, every rule checked."""
+    if len(b) < XATTR_HEAD or b[0:4] != b"XAtt":
+        raise Fail("not an attribute object")
+    size, count = struct.unpack_from("<II", b, 8)
+    if size != len(b) or size > XATTR_MOST:
+        raise Fail("an attribute object says it is %d bytes" % size)
+    z = bytearray(b)
+    struct.pack_into("<I", z, 4, 0)
+    if crc32c(bytes(z)) != struct.unpack_from("<I", b, 4)[0]:
+        raise Fail("its CRC does not match what is in it")
+    out, at, last = {}, XATTR_HEAD, None
+    for _ in range(count):
+        if at + 8 > size:
+            raise Fail("a record runs past its end")
+        vlen, nlen, zero = struct.unpack_from("<IHH", b, at)
+        end = at + 8 + nlen + vlen
+        if zero or not 1 <= nlen <= XATTR_NAME_MOST or vlen > XATTR_VALUE_MOST or end > size:
+            raise Fail("a record at +%d is not one" % at)
+        name = bytes(b[at + 8:at + 8 + nlen])
+        if last is not None and name <= last:
+            raise Fail("%r is out of order, or there twice" % name)
+        last = name
+        out[name] = bytes(b[at + 8 + nlen:end])
+        at = end + (-(end - at) & 3)
+    if at != size:
+        raise Fail("%d bytes after the last record" % (size - at))
+    return out
+
+
 class GDir:
     def __init__(self, name, address, parent=None):
         self.name = name
         self.address = address
         self.parent = parent if parent is not None else address
         self.entries = {}
+
+    @staticmethod
+    def size_for(name, names):
+        """The size the driver gives a G directory called name holding
+        names (c.gdir, write_whole): header, entries and heap, the tail,
+        to eight bytes, and never under LEAST."""
+        at = (32 + len(name.encode("utf-8")) + 7) & ~7
+        heap = sum(len(n.encode("utf-8")) for n in names)
+        return max(DIR_SIZE, (at + 64 * len(names) + heap + 8 + 7) & ~7)
 
     def add(self, name, entry):
         if name_key(name) in {name_key(n) for n in self.entries}:
@@ -674,6 +810,8 @@ class GDir:
             nb = n.encode("utf-8")
             table += self.entries[n].encode(len(heap), len(nb))
             heap += nb
+            if self.entries[n].xattr:
+                heap += struct.pack("<I", self.entries[n].xattr)
         heap_at = entries_at + len(table)
         size = max(DIR_SIZE, (heap_at + len(heap) + 8 + 7) & ~7)
         b = bytearray(size)
@@ -696,11 +834,37 @@ class GDir:
 # ---------------------------------------------------------------------------
 
 class Checker(Disc):
+    """The map and every directory, checked; and, when asked, mended.
+
+    What it mends (Andy's ruling 17/11/2026; Doc.Interface.Discs, "The
+    checker"), each the way that loses least:
+
+      - an entry leading to an object the map does not have (freed, or
+        never written): the entry is taken out of its directory;
+      - an extended attribute object the map does not have: the entry's
+        flag is cleared, so the object has no attributes;
+      - a link node whose count is not the number of names leading to
+        it: the count is made that number;
+      - objects in the map that nothing leads to (lost fragments), and
+        free chains that are wrong: every zone's free chain is written
+        again from what the tree uses, so that what nothing leads to is
+        free and the chain links every free fragment in order.
+
+    A directory or a link node it cannot read stops the second half of
+    that: what is under it cannot be told from what is lost, so nothing
+    is freed and no count is lowered, and it says so."""
+
     def __init__(self, f, base=0, size=None):
         super().__init__(f, base)
         self.errors = []
         self.notes = []
         self.size = size
+        self.unsure = []               # why lost objects cannot be told apart
+        self.drop = {}                 # directory address -> entry indices to take out
+        self.strip = {}                # directory address -> entry indices to clear XAttr in
+        self.node_count = {}           # node address -> the count to write
+        self.node_strip = set()        # nodes whose attribute object is gone
+        self.chains_bad = False
 
     def bad(self, what):
         self.errors.append(what)
@@ -760,6 +924,7 @@ class Checker(Disc):
             which = "second" if g1 else "first"
             if g1 and g2:
                 self.bad("the two copies of the map are each whole but differ")
+                self.chains_bad = True     # written again from the first, below
             else:
                 self.bad("the %s copy of the map is broken (*CheckMap: \"One copy of the map "
                          "is broken\")" % which)
@@ -772,12 +937,15 @@ class Checker(Disc):
         mp = one if g1 else two
         self.map = mp
         self.fragments = {}            # id -> [(zone, at, bits)]
+        self.zone_frags = []           # zone -> [(at, bits, id or None)]
         self.free_bits_total = 0
         for z in range(n):
             raw = mp[z * self.sector:(z + 1) * self.sector]
             frags, bad = zone_fragments(self, z, raw)
+            self.zone_frags.append(frags)
             for b in bad:
                 self.bad(b)
+                self.chains_bad = True
             for at, bits, fid in frags:
                 if fid is None:
                     self.free_bits_total += bits
@@ -810,9 +978,29 @@ class Checker(Disc):
                 break
         return bytes(out)
 
+    def object_write(self, address, data):
+        sector = address & 0xFF
+        pos = 0 if sector == 0 else (sector - 1) * self.sector
+        data = memoryview(data)
+        for where, n in self.runs(address):
+            if pos >= n:
+                pos -= n
+                continue
+            piece = min(n - pos, len(data))
+            self.write(where + pos, data[:piece])
+            data = data[piece:]
+            pos = 0
+            if not data:
+                return
+        if data:
+            raise Fail("an object is shorter than what is written to it")
+
     def object_bytes(self, address):
         fid = (address >> 8) & 0x1FFFFF
         return sum(bits for _, _, bits in self.fragments.get(fid, [])) * self.bpmb
+
+    def in_map(self, address):
+        return ((address >> 8) & 0x1FFFFF) in self.fragments
 
     def claim(self, address, length, what):
         """The space an object uses, taken back (CheckMap_Code: every
@@ -838,34 +1026,42 @@ class Checker(Disc):
         self.claimed = {}
         self.nodes = {}                # node address -> [names, links, what]
         self.counts = {"directories": 0, "files": 0, "symbolic links": 0, "link names": 0,
-                       "link nodes": 0, "bytes": 0}
+                       "link nodes": 0, "bytes": 0, "attribute objects": 0,
+                       "extended attributes": 0}
         seen = set()
         self.walk(self.root, self.root, "$", seen)
         for node, (names, links, what) in sorted(self.nodes.items()):
-            if names != links:
+            if links is not None and names != links:
                 self.bad("link node &%X (%s) says %d names lead to it and %d do" %
                          (node, what, links, names))
+                if names > links or not self.unsure:
+                    self.node_count[node] = names
         # What is left in the map must be the map, the boot block and the
         # root (CheckMap_Code, "Map inconsistent with directory tree").
         root_id = (self.root >> 8) & 0x1FFFFF
+        self.lost = []
         for fid in sorted(self.fragments):
             if fid in (1, 2, root_id) or fid in self.claimed:
                 continue
+            self.lost.append(fid)
             self.bad("object &%X is in the map and no directory leads to it "
                      "(*CheckMap: \"Map inconsistent with directory tree\")" % fid)
 
     def walk(self, address, parent, path, seen):
         if address in seen:
             self.bad("%s is reached twice: the tree has a loop" % path)
+            self.unsure.append("%s is reached twice" % path)
             return
         seen.add(address)
         head = self.object_read(address, 32)
         if head[4:8] != b"Andy":
             self.bad("%s is not a G directory" % path)
+            self.unsure.append("%s cannot be read" % path)
             return
         size = struct.unpack_from("<I", head, 8)[0]
-        if size < 40 or size > 1024 * 1024:
+        if size < 40 or size > DIR_MOST:
             self.bad("%s says it is %d bytes long" % (path, size))
+            self.unsure.append("%s cannot be read" % path)
             return
         if address != self.root:
             self.claim(address, size, path)
@@ -873,15 +1069,19 @@ class Checker(Disc):
         self.counts["directories"] += 1
         if len(b) != size:
             self.bad("%s is longer than its object" % path)
+            self.unsure.append("%s cannot be read" % path)
             return
         if b[0] != b[size - 4] or b[size - 8:size - 4] != b"Timm":
             self.bad("%s was written half way: its two sequence numbers or its tail "
                      "disagree" % path)
+            self.unsure.append("%s cannot be read" % path)
             return
         z = bytearray(b)
         struct.pack_into("<I", z, 24, 0)
-        if crc32c(bytes(z)) != struct.unpack_from("<I", b, 24)[0]:
+        crc_good = crc32c(bytes(z)) == struct.unpack_from("<I", b, 24)[0]
+        if not crc_good:
             self.bad("%s's CRC does not match what is in it" % path)
+            self.unsure.append("%s's CRC fails" % path)
         entries_at = struct.unpack_from("<H", b, 2)[0]
         count, names_size, parent_at = struct.unpack_from("<III", b, 12)
         name_length = struct.unpack_from("<H", b, 28)[0]
@@ -891,20 +1091,24 @@ class Checker(Disc):
         heap_at = entries_at + count * 64
         if heap_at + names_size + 8 > size:
             self.bad("%s's entries and names run past its end" % path)
+            self.unsure.append("%s cannot be read" % path)
             return
-        own = b[32:32 + name_length].decode("utf-8", "replace")
         if parent_at != parent:
             self.bad("%s says its parent is &%X and it is in &%X" % (path, parent_at, parent))
         last = None
+        heap_used = 0
         for i in range(count):
             raw = b[entries_at + i * 64:entries_at + i * 64 + 64]
             length, addr, tw = struct.unpack_from("<QII", raw, 0)
             mode, atts, uid, gid, links = struct.unpack_from("<HHIII", raw, 16)
-            name_at, nlen = struct.unpack_from("<IH", raw, 56)
+            name_at, nlen, flags = struct.unpack_from("<IHH", raw, 56)
             kind = (tw >> 12) & 0xF
-            if name_at + nlen > names_size or nlen == 0:
+            run = nlen + (4 if flags & FLAG_XATTR else 0)
+            if name_at + run > names_size or nlen == 0:
                 self.bad("an entry of %s has its name outside the heap" % path)
+                self.unsure.append("an entry of %s cannot be read" % path)
                 continue
+            heap_used += run
             name = b[heap_at + name_at:heap_at + name_at + nlen].decode("utf-8", "replace")
             where = path + "." + name
             key = name_key(name)
@@ -913,26 +1117,72 @@ class Checker(Disc):
             last = key
             if tw >> 16:
                 self.bad("%s has reserved type bits set" % where)
+            if flags & ~FLAG_XATTR:
+                self.bad("%s has reserved flag bits set" % where)
             if kind == KIND_LINKED:
-                if length or (tw & 0xFFF) or mode or atts or uid or gid or links:
+                if length or (tw & 0xFFF) or mode or atts or uid or gid or links or flags:
                     self.bad("%s is a name of a linked file with fields of its own" % where)
                 self.counts["link names"] += 1
+                if not self.in_map(addr):
+                    self.bad("%s leads to link node &%X, which the map does not have" %
+                             (where, (addr >> 8) & 0x1FFFFF))
+                    self.drop.setdefault(address, set()).add(i)
+                    continue
                 self.node(addr, where)
                 continue
             if links != 1:
                 self.bad("%s has links %d outside a link node" % (where, links))
+            if flags & FLAG_XATTR:
+                at = heap_at + name_at + nlen
+                xaddr = struct.unpack_from("<I", b, at)[0]
+                if not self.xattrs(xaddr, where):
+                    self.strip.setdefault(address, set()).add(i)
             if kind == KIND_DIR:
                 if not atts & ATTR_D:
                     self.bad("%s is a directory without the directory attribute" % where)
+                if not self.in_map(addr):
+                    self.bad("%s leads to object &%X, which the map does not have" %
+                             (where, (addr >> 8) & 0x1FFFFF))
+                    self.drop.setdefault(address, set()).add(i)
+                    continue
                 self.walk(addr, address, where, seen)
             elif kind in (KIND_FILE, KIND_SYMLINK):
                 if atts & ATTR_D:
                     self.bad("%s has the directory attribute and is not one" % where)
                 self.counts["files" if kind == KIND_FILE else "symbolic links"] += 1
                 self.counts["bytes"] += length
-                self.claim(addr, length, where)
+                if not self.claim(addr, length, where):
+                    self.drop.setdefault(address, set()).add(i)
             else:
                 self.bad("%s is of kind %d, which G does not have" % (where, kind))
+        if heap_used != names_size:
+            self.bad("%s's name heap holds %d bytes and its entries use %d" %
+                     (path, names_size, heap_used))
+
+    def xattrs(self, addr, where):
+        """An extended attribute object (Doc.Interface.Discs, "Extended
+        attributes"): claimed, and every record proved.  False if the map
+        does not have it, which a repair mends by clearing the flag."""
+        if not self.in_map(addr):
+            self.bad("%s's extended attributes are in object &%X, which the map does not "
+                     "have" % (where, (addr >> 8) & 0x1FFFFF))
+            return False
+        head = self.object_read(addr, XATTR_HEAD)
+        size = struct.unpack_from("<I", head, 8)[0]
+        if head[0:4] != b"XAtt" or size < XATTR_HEAD or size > XATTR_MOST:
+            self.bad("%s's extended attributes (&%X) are not an attribute object" %
+                     (where, addr))
+            self.claim(addr, XATTR_HEAD, "the extended attributes of " + where)
+            return True
+        self.claim(addr, size, "the extended attributes of " + where)
+        self.counts["attribute objects"] += 1
+        try:
+            recs = xattr_decode(self.object_read(addr, size))
+        except Fail as e:
+            self.bad("%s's extended attributes: %s" % (where, e))
+            return True
+        self.counts["extended attributes"] += len(recs)
+        return True
 
     def node(self, addr, where):
         if addr in self.nodes:
@@ -944,26 +1194,167 @@ class Checker(Disc):
         if raw[0:4] != b"Node" or crc32c(bytes(z)) != struct.unpack_from("<I", raw, 4)[0]:
             self.bad("%s leads to &%X, which is not a link node, or one whose CRC fails" %
                      (where, addr))
-            self.nodes[addr] = [1, 1, where]
+            self.unsure.append("the link node of %s cannot be read" % where)
+            self.claim(addr, 80, "the link node of " + where)
+            self.nodes[addr] = [1, None, where]
             return
         self.counts["link nodes"] += 1
         self.claim(addr, 80, "the link node of " + where)
         e = raw[16:80]
         length, data, tw = struct.unpack_from("<QII", e, 0)
         links = struct.unpack_from("<I", e, 28)[0]
+        flags = struct.unpack_from("<H", e, 62)[0]
         kind = (tw >> 12) & 0xF
         if kind not in (KIND_FILE, KIND_SYMLINK):
             self.bad("the link node of %s is of kind %d" % (where, kind))
         self.counts["files"] += 1
         self.counts["bytes"] += length
-        self.claim(data, length, "the file " + where + " leads to")
+        if not self.claim(data, length, "the file " + where + " leads to"):
+            self.unsure.append("the file %s leads to has gone" % where)
+        if flags & FLAG_XATTR:
+            if not self.xattrs(struct.unpack_from("<I", raw, 8)[0], where):
+                self.node_strip.add(addr)
+        elif any(raw[8:16]):
+            self.bad("the link node of %s has reserved bytes set" % where)
         self.nodes[addr] = [1, links, where]
 
+    # -- mending ---------------------------------------------------------------
+    def repair(self):
+        """What check_tree found that can be mended, mended, in the order
+        that loses least if it stops half way: entries first (a name taken
+        out leaves at worst a lost object, which the map pass frees),
+        counts next, the map last.  The disc must be checked again after:
+        checkg does."""
+        for address in sorted(set(self.drop) | set(self.strip)):
+            self.rewrite_dir(address, self.drop.get(address, set()),
+                             self.strip.get(address, set()))
+        for node in sorted(set(self.node_count) | self.node_strip):
+            raw = bytearray(self.object_read(node, 80))
+            if node in self.node_count:
+                was = struct.unpack_from("<I", raw, 16 + 28)[0]
+                struct.pack_into("<I", raw, 16 + 28, self.node_count[node])
+                self.notes.append("link node &%X: links %d made %d, the names that lead to "
+                                  "it" % (node, was, self.node_count[node]))
+            if node in self.node_strip:
+                flags = struct.unpack_from("<H", raw, 16 + 62)[0] & ~FLAG_XATTR
+                struct.pack_into("<H", raw, 16 + 62, flags)
+                raw[8:12] = bytes(4)
+                self.notes.append("link node &%X: its extended attributes had gone; the flag "
+                                  "is cleared" % node)
+            struct.pack_into("<I", raw, 4, 0)
+            struct.pack_into("<I", raw, 4, crc32c(bytes(raw)))
+            self.object_write(node, bytes(raw))
+        if self.lost or self.chains_bad:
+            self.rewrite_map()
 
-def disc_listing(c):
+    def rewrite_dir(self, address, drop, strip):
+        b = bytearray(self.object_read(address, struct.unpack_from(
+            "<I", self.object_read(address, 32), 8)[0]))
+        size = len(b)
+        entries_at = struct.unpack_from("<H", b, 2)[0]
+        count, names_size = struct.unpack_from("<II", b, 12)
+        heap_at = entries_at + count * 64
+        table, heap = bytearray(), bytearray()
+        kept = 0
+        name_length = struct.unpack_from("<H", b, 28)[0]
+        path = b[32:32 + name_length].decode("utf-8", "replace")
+        for i in range(count):
+            raw = bytearray(b[entries_at + i * 64:entries_at + i * 64 + 64])
+            name_at, nlen, flags = struct.unpack_from("<IHH", raw, 56)
+            name = bytes(b[heap_at + name_at:heap_at + name_at + nlen])
+            extra = bytes(b[heap_at + name_at + nlen:heap_at + name_at + nlen + 4]) \
+                if flags & FLAG_XATTR else b""
+            if i in drop:
+                self.notes.append("%s: the entry %s, which led to an object that had gone, "
+                                  "is taken out" % (path, name.decode("utf-8", "replace")))
+                continue
+            if i in strip:
+                flags &= ~FLAG_XATTR
+                extra = b""
+                self.notes.append("%s: %s's extended attributes had gone; the flag is "
+                                  "cleared" % (path, name.decode("utf-8", "replace")))
+            struct.pack_into("<IHH", raw, 56, len(heap), nlen, flags)
+            table += raw
+            heap += name + extra
+            kept += 1
+        out = bytearray(size)
+        out[0:entries_at] = b[0:entries_at]
+        out[entries_at:entries_at + len(table)] = table
+        out[entries_at + len(table):entries_at + len(table) + len(heap)] = heap
+        seq = (b[0] + 1) & 0xFF
+        out[0] = seq
+        struct.pack_into("<II", out, 12, kept, len(heap))
+        out[size - 8:size - 4] = b"Timm"
+        out[size - 4] = seq
+        struct.pack_into("<I", out, 24, 0)
+        struct.pack_into("<I", out, 24, crc32c(bytes(out)))
+        self.object_write(address, bytes(out))
+
+    def rewrite_map(self):
+        """Every zone's fragments written again with what the tree uses
+        kept and the rest free, adjacent free fragments joined, and the
+        free chain linking them in order (FileCore's: the zone's link at
+        bit 8, then each free fragment's first bits, each a distance on
+        to the next, 0 at the last).  Both copies, with each zone's check
+        byte; the cross-check bytes are left as they are."""
+        root_id = (self.root >> 8) & 0x1FFFFF
+        if self.unsure:
+            keep = None                # everything the map has now stays
+            if self.lost:
+                self.notes.append("lost objects are left as they are: " + self.unsure[0] +
+                                  (" (and %d more)" % (len(self.unsure) - 1)
+                                   if len(self.unsure) > 1 else ""))
+        else:
+            keep = set(self.claimed) | {1, 2, root_id}
+        out = bytearray()
+        freed = 0
+        for z in range(self.nzones):
+            raw = bytearray(self.map[z * self.sector:(z + 1) * self.sector])
+            frags = []
+            for at, bits, fid in self.zone_frags[z]:
+                if fid is not None and keep is not None and fid not in keep:
+                    freed += bits
+                    fid = None
+                if fid is None and frags and frags[-1][2] is None:
+                    frags[-1][1] += bits
+                else:
+                    frags.append([at, bits, fid])
+            if frags:
+                first = frags[0][0]
+                end = frags[-1][0] + frags[-1][1]
+                limit = self.sector * 8
+                for bit in range(first, min(end, limit)):
+                    raw[bit >> 3] &= ~(1 << (bit & 7)) & 0xFF
+                prev = 8
+                for at, bits, fid in frags:
+                    if fid is None:
+                        put_bits(raw, prev, at - prev, self.free_bits)
+                        prev = at
+                    else:
+                        put_bits(raw, at, fid, self.id_len)
+                    if at + bits - 1 < limit:
+                        set_bit(raw, at + bits - 1)
+                put_bits(raw, prev, 0, self.free_bits)
+            raw[0] = zone_check(raw)
+            out += raw
+        self.write(self.map_start, bytes(out))
+        self.write(self.map_start + self.nzones * self.sector, bytes(out))
+        if freed:
+            self.notes.append("%d lost objects freed, %d bytes" %
+                              (len(self.lost), freed * self.bpmb))
+        self.notes.append("every zone's free chain written again, both copies of the map")
+
+
+def disc_listing(c, xattrs=False):
     """Every object on a checked disc: {RISC OS path below $: None for a
-    directory, else (file type, bytes)}, following link nodes."""
+    directory, else (file type, bytes)}, following link nodes.  With
+    xattrs, a directory is ("dir", attributes) and a file (file type,
+    bytes, attributes), attributes {name: value}."""
     out = {}
+
+    def attrs_of(address):
+        head = c.object_read(address, XATTR_HEAD)
+        return xattr_decode(c.object_read(address, struct.unpack_from("<I", head, 8)[0]))
 
     def walk(address, prefix):
         head = c.object_read(address, 32)
@@ -975,17 +1366,25 @@ def disc_listing(c):
         for i in range(count):
             raw = b[entries_at + i * 64:entries_at + i * 64 + 64]
             length, addr, tw = struct.unpack_from("<QII", raw, 0)
-            at, nlen = struct.unpack_from("<IH", raw, 56)
+            at, nlen, flags = struct.unpack_from("<IHH", raw, 56)
             name = b[heap_at + at:heap_at + at + nlen].decode("utf-8")
             path = prefix + name
             kind = (tw >> 12) & 0xF
+            attrs = {}
+            if flags & FLAG_XATTR:
+                attrs = attrs_of(struct.unpack_from("<I", b, heap_at + at + nlen)[0])
             if kind == KIND_LINKED:
-                node = c.object_read(addr, 80)[16:]
+                whole = c.object_read(addr, 80)
+                node = whole[16:]
                 length, addr, tw = struct.unpack_from("<QII", node, 0)
                 kind = (tw >> 12) & 0xF
+                if struct.unpack_from("<H", node, 62)[0] & FLAG_XATTR:
+                    attrs = attrs_of(struct.unpack_from("<I", whole, 8)[0])
             if kind == KIND_DIR:
-                out[path] = None
+                out[path] = ("dir", attrs) if xattrs else None
                 walk(addr, path + ".")
+            elif xattrs:
+                out[path] = (tw & 0xFFF, c.object_read(addr, length), attrs)
             else:
                 out[path] = (tw & 0xFFF, c.object_read(addr, length))
 
