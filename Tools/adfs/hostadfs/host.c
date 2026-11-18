@@ -323,6 +323,42 @@ static void posix(void)
   step(l_truncate(&disc, f, 3), "Big as it was");
 }
 
+/* The root's owner, group and mode (18/11/2026: chown of $ was refused,
+ * the root having no entry to keep them in): root's 0755 before, then
+ * kept in the root's node, which the disc record leads to and a mount
+ * reads again (Doc.Interface.Discs, "The root"). */
+static void root(FILE *f)
+{
+  vfs_attr_t attr;
+
+  step(l_get_attr(&disc, ROOT_INO, &attr), "read $");
+  want((attr.have & VFS_ATTR_OWNER) != 0 && attr.uid == 0 && attr.gid == 0 &&
+       attr.mode == 0755 && disc.root_node == 0, "$ is root's 0755 with no node");
+  attr.uid = 1000;
+  attr.gid = 1000;
+  attr.have = VFS_ATTR_OWNER;
+  step(l_set_attr(&disc, ROOT_INO, &attr), "chown $ 1000:1000");
+  step(l_get_attr(&disc, ROOT_INO, &attr), "read $ again");
+  want(attr.uid == 1000 && attr.gid == 1000 && attr.mode == 0755 && disc.root_node != 0,
+       "$ is 1000:1000 0755, in a node");
+  attr.mode = 0750;
+  attr.have = VFS_ATTR_MODE;
+  step(l_set_attr(&disc, ROOT_INO, &attr), "chmod $ 0750");
+  attr.mode = 0755;
+  step(l_set_attr(&disc, ROOT_INO, &attr), "chmod $ 0755");
+  attr.have = 0;
+  want(l_set_attr(&disc, ROOT_INO, &attr) != NULL, "RISC OS's half of $ is still refused");
+  {
+    uint32_t node = disc.root_node;
+
+    adfs_unmount(&disc);
+    step(adfs_mount(f, &disc), "mount again");
+    step(l_get_attr(&disc, ROOT_INO, &attr), "read $ after the mount");
+    want(disc.root_node == node && attr.uid == 1000 && attr.gid == 1000 && attr.mode == 0755,
+         "$ is still 1000:1000 0755 after a mount");
+  }
+}
+
 int main(int argc, char *argv[])
 {
   FILE *f;
@@ -339,6 +375,7 @@ int main(int argc, char *argv[])
   xattrs();
   dates();
   posix();
+  root(f);
   fclose(f);
   printf("host: %u failed\n", failures);
   return failures == 0 ? 0 : 1;
