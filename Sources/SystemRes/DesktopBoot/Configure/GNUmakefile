@@ -29,8 +29,8 @@ TRYBOOT  := ../../../Programmer/TryBoot
 .SECONDARY:
 
 all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
-     $(OUT)/!UsersSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f $(WORK)/stubs \
-     $(WORK)/lockstub $(WORK)/iconsdone
+     $(OUT)/!LockSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f $(WORK)/stubs \
+     $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -44,21 +44,30 @@ $(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
 $(WORK)/res/UsersSetup/Templates $(WORK)/res/TaskWinSetup/Templates &: mkres
 	@python3 -I mkres $(WORK)/res > /dev/null
 
+# A page: its source directory (1), its C file (2) and the name it is
+# published under in RO800Hook.Res.Configure (3).
 define page
 $(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/plugin.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $$@ $(OBJ)/$(2).o $(OBJ)/plugin.o
 
-$(OUT)/!$(1)/!RunImage,e1f: $(WORK)/$(1).elf $(WORK)/res/$(1)/Templates $(1)/!Run,feb $(1)/Messages
-	@mkdir -p $(OUT)/!$(1)
+$(OUT)/!$(3)/!RunImage,e1f: $(WORK)/$(1).elf $(WORK)/res/$(1)/Templates $(1)/!Run,feb $(1)/Messages
+	@mkdir -p $(OUT)/!$(3)
 	$(CROSS)strip -o $$@ $$<
-	cp $(1)/!Run,feb $(1)/Messages $(WORK)/res/$(1)/Templates $(OUT)/!$(1)/
-	mv $(OUT)/!$(1)/Templates $(OUT)/!$(1)/Templates,fec
-	mv $(OUT)/!$(1)/Messages $(OUT)/!$(1)/Messages,fff
+	cp $(1)/!Run,feb $(1)/Messages $(WORK)/res/$(1)/Templates $(OUT)/!$(3)/
+	mv $(OUT)/!$(3)/Templates $(OUT)/!$(3)/Templates,fec
+	mv $(OUT)/!$(3)/Messages $(OUT)/!$(3)/Messages,fff
 endef
-$(eval $(call page,BootLoader,bootloader))
-$(eval $(call page,UnixSetup,unixsetup))
-$(eval $(call page,UsersSetup,userssetup))
-$(eval $(call page,TaskWinSetup,taskwinsetup))
+$(eval $(call page,BootLoader,bootloader,BootLoader))
+$(eval $(call page,UnixSetup,unixsetup,UnixSetup))
+# The Users page is published as !LockSetup.  5.30's Configure lists every
+# !* directory in each BootResources:Configure on the path and keeps the
+# first of a name (Config2Main c.Plugin, plugin_scan); it has no way to hide
+# one.  RO800Hook.Res comes first on 8.00's path (RO800Paths), so the Users
+# page, which does FSLock's job (Doc.Plans.Users2 3.6), takes Lock's place:
+# one Users icon and no Lock on 8.00, 5.30's Lock on older OSes, and the
+# shared RO500Hook untouched (Andy, 18/11: no Lock entry).
+$(eval $(call page,UsersSetup,userssetup,LockSetup))
+$(eval $(call page,TaskWinSetup,taskwinsetup,TaskWinSetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
 # The Wi-Fi and Bluetooth entries: the ROM programs' Messages and sprites,
@@ -77,26 +86,19 @@ $(WORK)/stubs: $(WORK)/OpenApp.elf $(TRYBOOT)/$(WORK)/TryBoot WiFiSetup/!Run,feb
 	cp BTSetup/Messages $(OUT)/!BTSetup/Messages,fff
 	touch $@
 
-# The !LockSetup entry that hides 5.30's (Doc.Plans.Boot 4): it opens
-# !UsersSetup, with its sprite.
-$(WORK)/lockstub: LockSetup/!Run,feb LockSetup/Messages $(OUT)/!UsersSetup/!RunImage,e1f
-	@mkdir -p $(OUT)/!LockSetup
-	cp LockSetup/!Run,feb $(OUT)/!LockSetup/
-	cp LockSetup/Messages $(OUT)/!LockSetup/Messages,fff
-	touch $@
-
 # The icons, to 5.30's standard (mkicons): each page's CoSprite, CoSprite22
-# and CoSprite11, over what mkres made, and the Users one for !LockSetup.
+# and CoSprite11, over what mkres made; the Users page's in !LockSetup.
 $(WORK)/icons/BootLoader/CoSprite11: mkicons
 	@python3 -I mkicons $(WORK)/icons > /dev/null
 
-$(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs $(WORK)/lockstub \
+$(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
-                   $(OUT)/!UsersSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f
-	for p in BootLoader UnixSetup UsersSetup WiFiSetup BTSetup TaskWinSetup; do \
+                   $(OUT)/!LockSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f
+	for p in BootLoader UnixSetup WiFiSetup BTSetup TaskWinSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done
+	rm -rf $(OUT)/!UsersSetup           # where an older build put the Users page
 	touch $@
 
 -include $(wildcard $(OBJ)/*.d)
