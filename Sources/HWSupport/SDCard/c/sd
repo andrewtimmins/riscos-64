@@ -108,14 +108,51 @@ static const void *sd_read(void *handle, uint64_t sector, uint32_t count, void *
   return e;
 }
 
+/* *SDTest's read-back: while it runs, every write the card takes is read
+ * back from the card at once and compared, so that what is checked is the
+ * card, not the block cache in front of it.  A write that does not read
+ * back is reported as failed, so the block layer writes it again. */
+#define VERIFY_SECTORS 256u
+static uint8_t  *verify_buffer;           /* under the lock; NULL when off */
+static uint64_t  verified_writes, verified_sectors, mismatches;
+
+static _kernel_oserror bad_readback = { 0x4F7, "SD: a write to the card did not read back the same" };
+
+static _kernel_oserror *read_back(uint64_t sector, uint32_t count, const uint8_t *from)
+{
+  while (count > 0) {
+    uint32_t         n = count < VERIFY_SECTORS ? count : VERIFY_SECTORS;
+    _kernel_oserror *e = on_sdhost ? sdhost_read(sector, n, verify_buffer)
+                                   : sdhci_read(sector, n, verify_buffer);
+    if (e != NULL)
+      return e;
+    if (memcmp(verify_buffer, from, n * 512u) != 0) {
+      char line[120];
+      mismatches++;
+      snprintf(line, sizeof line, "SD: %u sectors at %llu written but read back different",
+               (unsigned)n, (unsigned long long)sector);
+      say(line);
+      return &bad_readback;
+    }
+    verified_sectors += n;
+    sector += n;
+    count -= n;
+    from += n * 512u;
+  }
+  verified_writes++;
+  return NULL;
+}
+
 static const void *sd_write(void *handle, uint64_t sector, uint32_t count,
                             const void *from)
 {
-  const void *e;
+  _kernel_oserror *e;
 
   (void)handle;
   lock();
   e = on_sdhost ? sdhost_write(sector, count, from) : sdhci_write(sector, count, from);
+  if (e == NULL && verify_buffer != NULL)
+    e = read_back(sector, count, from);
   unlock();
   return e;
 }
@@ -267,15 +304,17 @@ _kernel_oserror *sd_final(int fatal, int podule, void *pw)
 }
 
 /* *SDInfo: what card there is, for someone at the prompt. */
+static _kernel_oserror *sd_test(const char *args);
+
 _kernel_oserror *sd_command(const char *arg_string, int argc, int cmd_no, void *pw)
 {
   const sdcard_t *card = card_info();
   char            line[140];
 
-  (void)arg_string;
   (void)argc;
-  (void)cmd_no;
   (void)pw;
+  if (cmd_no == CMD_SDTest)
+    return sd_test(arg_string);
   if (!card->present) {
     say("There is no SD card.");
     return NULL;
@@ -295,4 +334,139 @@ _kernel_oserror *sd_command(const char *arg_string, int argc, int cmd_no, void *
            (unsigned)card->cid[0]);
   say(line);
   return NULL;
+}
+
+/* *SDTest <file> [<MB> [<passes>]]: many large multi-block writes, each
+ * read back from the card (read_back above), through the filing system
+ * and the block cache as any program's writes go: the file is written
+ * a pass at a time in 64 KB pieces, each pass's pattern its own, closed
+ * (which writes the cache back, FileSwitch's sync on close), read back
+ * through the filing system and compared, and deleted at the end.  Only
+ * a file in a directory called Scratch is accepted: the test is for a
+ * card someone depends on, and must never touch their files. */
+#define TEST_PIECE (64u * 1024u)
+
+static uint32_t pattern_word(uint32_t pass, uint32_t at)
+{
+  uint32_t x = at * 2654435761u ^ (pass + 1) * 0x9E3779B9u;
+  x ^= x >> 15;
+  x *= 0x2C1B3C6Du;
+  x ^= x >> 12;
+  return x;
+}
+
+static void fill_piece(uint32_t *words, uint32_t pass, uint32_t first_word)
+{
+  for (uint32_t i = 0; i < TEST_PIECE / 4u; i++)
+    words[i] = pattern_word(pass, first_word + i);
+}
+
+static _kernel_oserror *test_pass(const char *file, uint32_t mb, uint32_t pass,
+                                  uint32_t *piece, uint32_t *got, uint32_t *wrong)
+{
+  _kernel_oserror *e;
+  int              h = 0;
+  uint32_t         pieces = mb * (1024u * 1024u / TEST_PIECE);
+
+  if ((e = _swix(OS_Find, _INR(0, 1) | _OUT(0), 0x8FL, file, &h)) != NULL)
+    return e;
+  for (uint32_t p = 0; p < pieces && e == NULL; p++) {
+    fill_piece(piece, pass, p * (TEST_PIECE / 4u));
+    e = _swix(OS_GBPB, _INR(0, 3), 2L, (long)h, piece, (long)TEST_PIECE);
+  }
+  {
+    _kernel_oserror *e2 = _swix(OS_Find, _INR(0, 1), 0L, (long)h);   /* the sync */
+    if (e == NULL)
+      e = e2;
+  }
+  if (e != NULL)
+    return e;
+
+  if ((e = _swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4FL, file, &h)) != NULL)
+    return e;
+  for (uint32_t p = 0; p < pieces && e == NULL; p++) {
+    fill_piece(piece, pass, p * (TEST_PIECE / 4u));
+    e = _swix(OS_GBPB, _INR(0, 3), 4L, (long)h, got, (long)TEST_PIECE);
+    if (e == NULL && memcmp(piece, got, TEST_PIECE) != 0)
+      (*wrong)++;
+  }
+  (void)_swix(OS_Find, _INR(0, 1), 0L, (long)h);
+  return e;
+}
+
+static _kernel_oserror *sd_test(const char *args)
+{
+  static _kernel_oserror syntax = { 0xDC, "Syntax: *SDTest <file in a Scratch directory> [<MB> [<passes>]]" };
+  static _kernel_oserror no_memory = { 0x4F8, "SD: no memory for the test" };
+  char             file[256];
+  unsigned         mb = 16, passes = 4, n = 0;
+  uint32_t        *piece, *got, wrong = 0;
+  uint8_t         *buffer;
+  _kernel_oserror *e = NULL;
+  uint64_t         writes0, sectors0, mismatches0;
+  char             line[200];
+
+  while (*args == ' ')
+    args++;
+  while (args[n] > ' ' && n < sizeof file - 1) {
+    file[n] = args[n];
+    n++;
+  }
+  file[n] = 0;
+  if (n == 0 || strstr(file, "Scratch.") == NULL)
+    return &syntax;
+  args += n;
+  {
+    char *end;
+    unsigned long v = strtoul(args, &end, 10);
+    if (end != args) {
+      mb = (unsigned)v;
+      args = end;
+      v = strtoul(args, &end, 10);
+      if (end != args)
+        passes = (unsigned)v;
+    }
+  }
+  if (mb == 0 || mb > 256 || passes == 0 || passes > 64)
+    return &syntax;
+
+  piece = malloc(TEST_PIECE);
+  got = malloc(TEST_PIECE);
+  buffer = malloc(VERIFY_SECTORS * 512u);
+  if (piece == NULL || got == NULL || buffer == NULL) {
+    free(piece);
+    free(got);
+    free(buffer);
+    return &no_memory;
+  }
+
+  lock();
+  verify_buffer = buffer;
+  writes0 = verified_writes;
+  sectors0 = verified_sectors;
+  mismatches0 = mismatches;
+  unlock();
+
+  for (unsigned p = 0; p < passes && e == NULL; p++)
+    e = test_pass(file, mb, p, piece, got, &wrong);
+
+  lock();
+  verify_buffer = NULL;
+  unlock();
+  (void)_swix(OS_File, _INR(0, 1), 6L, file);
+
+  snprintf(line, sizeof line,
+           "SDTest: %u MB written %u times to %s: %llu writes to the card (%llu MB) read back "
+           "from it, %llu different, %u pieces read back different through the filing system; %s",
+           mb, passes, file, (unsigned long long)(verified_writes - writes0),
+           (unsigned long long)((verified_sectors - sectors0) / 2048u),
+           (unsigned long long)(mismatches - mismatches0), (unsigned)wrong,
+           e != NULL ? e->errmess : (wrong == 0 && mismatches == mismatches0 ? "passed" : "FAILED"));
+  say(line);
+  say("SDTest: retries are in the log (\"SD: ... trying again\", \"block: ... trying again\") "
+      "and counted by *Cache");
+  free(piece);
+  free(got);
+  free(buffer);
+  return e;
 }
