@@ -26,6 +26,7 @@ enum {
 	D_READ = 0, D_WRITE = 1, D_SEEK = 2, D_CLOSE = 3, D_DUPLICATE = 4, D_CONTROL = 5, D_SYNC = 24,
 	D_STAT = 6, D_TRUNCATE = 7, D_ISTERMINAL = 8, D_PIPE = 9, D_TIMERCREATE = 13,
 	D_TIMERSET = 14, D_SIGNALCREATE = 15, D_TERMINAL = 16, D_EVENTCREATE = 17,
+	D_PTYNUMBER = 30,
 };
 
 /* OS_Path's reasons used here. */
@@ -332,6 +333,17 @@ static long io_control(long fd, unsigned long request, void *arg)
 	case TCSETS: case TCSETSW: case TCSETSF: return terminal(fd, 1, arg);
 	case TIOCGWINSZ: return terminal(fd, 2, arg);
 	case TIOCSWINSZ: return terminal(fd, 3, arg);
+	case TIOCGPTN: {
+		/* /dev/pts/<n>'s n, for ptsname (OS_Descriptor 30). */
+		long n;
+		if ((e = descriptor(D_PTYNUMBER, fd, 0, 0, &n)) < 0) return e;
+		*(int *)arg = (int)n;
+		return 0;
+	}
+	case TIOCSPTLCK:
+		/* Nothing locks a terminal end here: unlockpt has nothing to do,
+		 * once the descriptor is shown to be a pseudo-terminal's. */
+		return descriptor(D_PTYNUMBER, fd, 0, 0, &h);
 	case TIOCGPGRP:
 	case TIOCSPGRP: {
 		/* The console's foreground group (OS_Process 10), for the
