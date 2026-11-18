@@ -260,6 +260,58 @@ static void dates(void)
   want(stamp_of(f, &mtime) == cs && mtime == chosen, "a chmod leaves both as they were");
 }
 
+/* POSIX's names, FIFOs and lengths on G (17/11/2026: the tools' own test
+ * suites on the board could not make po/en@quot.header, a name with a
+ * control character in it, or a FIFO, and a 4 GB truncate was refused). */
+static void posix(void)
+{
+  vfs_attr_t attr;
+  vfs_entry_t entry;
+  uint64_t   ino = 0, f, index = 0;
+  bool       end = false, seen = false;
+
+  /* A POSIX "." arrives as "/"; every other byte but "." is a name's. */
+  (void)make(ROOT_INO, "en@quot/header", false, "quot");
+  (void)make(ROOT_INO, "a\001", false, "one");
+  (void)make(ROOT_INO, "x|y$z:w#*", false, "odd");
+  memset(&attr, 0, sizeof attr);
+  attr.kind = VFS_FILE;
+  attr.access = VFS_ACCESS_READ | VFS_ACCESS_WRITE;
+  want(l_create(&disc, ROOT_INO, "a.b", &attr, &ino) != NULL && ino == 0,
+       "a name with a full stop in it is refused (the VFS's separator)");
+  want(find(ROOT_INO, "EN@QUOT/HEADER") != 0, "en@quot/header found without regard to case");
+
+  /* A FIFO: kind 4, no data, its mode kept. */
+  memset(&attr, 0, sizeof attr);
+  attr.kind = VFS_FIFO;
+  attr.access = VFS_ACCESS_READ | VFS_ACCESS_WRITE;
+  attr.mode = 0640;
+  attr.have = VFS_ATTR_MODE;
+  attr.load = 0xFFFFFF00u;
+  step(l_create(&disc, ROOT_INO, "Pipe", &attr, &ino), "make the FIFO Pipe");
+  step(l_get_attr(&disc, ino, &attr), "read Pipe");
+  want(attr.kind == VFS_FIFO && attr.size == 0 && attr.mode == 0640,
+       "Pipe is a FIFO, empty, mode 0640");
+  while (!end && l_read_dir(&disc, ROOT_INO, &index, &entry, &end) == NULL)
+    if (!end && strcmp(entry.name, "Pipe") == 0)
+      seen = entry.attr.kind == VFS_FIFO;
+  want(seen, "Pipe is a FIFO in its directory too");
+  memset(&attr, 0, sizeof attr);
+  attr.kind = VFS_FIFO;
+  step(l_create(&disc, ROOT_INO, "Gone2", &attr, &ino), "make the FIFO Gone2");
+  step(l_remove(&disc, ROOT_INO, "Gone2", ino), "remove Gone2");
+
+  /* Past 4 GB: G's length is sixty-four bits, so what stops it is the
+   * space on this 64 MB disc (disc full, ENOSPC), never "File too big". */
+  f = make(ROOT_INO, "Big", false, "big");
+  {
+    _kernel_oserror *e = l_truncate(&disc, f, 0x100000000ull);
+
+    want(e != NULL && (e->errnum & 0xFFu) == 0xC6, "a 4 GB truncate on a 64 MB disc: disc full");
+  }
+  step(l_truncate(&disc, f, 3), "Big as it was");
+}
+
 int main(int argc, char *argv[])
 {
   FILE *f;
@@ -275,6 +327,7 @@ int main(int argc, char *argv[])
   }
   xattrs();
   dates();
+  posix();
   fclose(f);
   printf("host: %u failed\n", failures);
   return failures == 0 ? 0 : 1;

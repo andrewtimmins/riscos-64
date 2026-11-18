@@ -31,12 +31,12 @@ enum {
 /* OS_Path's reasons used here. */
 enum { P_OPENAT = 6, P_STATAT = 7, P_CHANGEMODE = 14, P_CHANGEOWNER = 15, P_SETTIMES = 16,
        P_ACCESS = 18, P_GETXATTR = 20, P_SETXATTR = 21, P_LISTXATTR = 22,
-       P_REMOVEXATTR = 23 };
+       P_REMOVEXATTR = 23, P_FILEMASK = 24 };
 
 /* The flags OS_Path's Open and OS_Descriptor's makers know (Kernel
  * h.descriptor); they are Linux's AArch64 values. */
 #define KNOWN_OPEN_FLAGS (O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK | \
-                          O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                          O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_PATH)
 
 /* What a descriptor is on, as OS_Descriptor 5's 2 gives it in R1 (Kernel
  * h.descriptor DESCRIPTOR_), with a timer's clock in R2: a signalfd's
@@ -48,8 +48,6 @@ enum { KIND_SIGNALFD = 6, KIND_SOURCE = 12 };
 /* OS_Descriptor's IsSource: a module's handle, R1 the handle, R2 its
  * source (Kernel SWIs, &4ED). */
 #define ERROR_IS_SOURCE 0x4EDu
-
-static mode_t file_mask = 022;
 
 static long call(unsigned long swi, long r[10])
 {
@@ -130,7 +128,8 @@ static long open_at(long dirfd, const char *name, long flags, long mode)
 	if ((flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL)) flags &= ~O_EXCL;
 	__riscos_regs(r);
 	r[0] = P_OPENAT; r[1] = (long)name; r[2] = flags & KNOWN_OPEN_FLAGS;
-	r[3] = (flags & O_CREAT) ? (mode & ~file_mask & 07777) : 0;
+	/* The kernel takes the task's umask from it (OS_Path 24). */
+	r[3] = (flags & O_CREAT) ? (mode & 07777) : 0;
 	r[6] = dirfd_of(dirfd);
 	if ((e = call(OS_Path, r)) < 0) return e;
 	return r[0];
@@ -540,11 +539,14 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 	case SYS_removexattr:  return xattr(P_REMOVEXATTR, 'p', a, b, 0, 0, 0);
 	case SYS_lremovexattr: return xattr(P_REMOVEXATTR, 'l', a, b, 0, 0, 0);
 	case SYS_fremovexattr: return xattr(P_REMOVEXATTR, 'f', a, b, 0, 0, 0);
-	case SYS_umask: {
-		mode_t was = file_mask;
-		file_mask = (mode_t)a & 0777;
-		return was;
-	}
+	case SYS_umask:
+		/* The task's, in the kernel (OS_Path 24), so that a program it
+		 * starts keeps it, as POSIX's exec does: a shell's umask 027
+		 * was lost by everything it ran. */
+		__riscos_regs(r);
+		r[0] = P_FILEMASK; r[1] = (long)(a & 0777);
+		if ((err = call(OS_Path, r)) < 0) return err;
+		return r[0];
 	case SYS_eventfd2:
 		if ((err = descriptor(D_EVENTCREATE, a, b, 0, &made)) < 0) return err;
 		return made;
