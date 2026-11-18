@@ -19,6 +19,7 @@
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -67,9 +68,29 @@ $(WORK)/Users.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 $(WORK)/Users: $(WORK)/Users.elf | tools
 	$(BIN)/modlink -o $@ $<
 
+# The log-in window (c.login): a program on CLib (Tools.mk.sdk/mk), carried
+# in ResourceFS as the Filer carries its own, with its Templates (mklogin).
+$(OBJ)/sdk/login.o: c/login $(SDK_LIBC)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -x c -c -o $@ $<
+
+$(WORK)/LoginTask: $(OBJ)/sdk/login.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/login.o
+
+$(WORK)/Login,e1f: $(WORK)/LoginTask
+	$(CROSS)strip -o $@ $<
+
+$(WORK)/Templates,fec: mklogin
+	@mkdir -p $(WORK)
+	python3 -I mklogin $@
+
 RES_NAME  := Users
 RES_FILES := Messages
+RES_EXTRA := $(WORK)/Login,e1f Resources.Users.Login \
+             $(WORK)/Templates,fec Resources.Users.Templates
 include $(TOOLS)/mk/resources.mk
+
+all: $(RES_SOURCES)
 
 -include $(wildcard $(OBJ)/*.d)
 
