@@ -29,8 +29,7 @@ TRYBOOT  := ../../../Programmer/TryBoot
 .SECONDARY:
 
 all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
-     $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!UsersSetup/!RunImage,e1f $(WORK)/stubs \
-     $(WORK)/lockstub
+     $(OUT)/!UsersSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/lockstub $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -40,8 +39,7 @@ $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
-$(WORK)/res/InetSetup/Templates &: mkres
+$(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates &: mkres
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # !UsersSetup's (tusersb, Doc.Plans.Users2 4.3): mkusers.
@@ -62,7 +60,6 @@ $(OUT)/!$(1)/!RunImage,e1f: $(WORK)/$(1).elf $(WORK)/res/$(1)/Templates $(1)/!Ru
 endef
 $(eval $(call page,BootLoader,bootloader))
 $(eval $(call page,UnixSetup,unixsetup))
-$(eval $(call page,InetSetup,network))
 $(eval $(call page,UsersSetup,userssetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
@@ -72,17 +69,14 @@ $(WORK)/OpenApp.elf: $(OBJ)/openapp.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/openapp.o
 
 $(WORK)/stubs: $(WORK)/OpenApp.elf $(TRYBOOT)/$(WORK)/TryBoot WiFiSetup/!Run,feb BTSetup/!Run,feb \
-              $(WIFI)/Resources/Setup/Messages $(WIFI)/$(WORK)/Sprites,ff9 \
-              $(BT)/Desktop/SetupMessages $(BT)/$(WORK)/Sprites,ff9 $(OUT)/!BootLoader/!RunImage,e1f
+              WiFiSetup/Messages BTSetup/Messages $(OUT)/!BootLoader/!RunImage,e1f
 	@mkdir -p $(OUT)/!WiFiSetup $(OUT)/!BTSetup
 	cp $(TRYBOOT)/$(WORK)/TryBoot $(OUT)/!BootLoader/TryBoot,ffa
 	cp WiFiSetup/!Run,feb $(OUT)/!WiFiSetup/
-	cp $(WIFI)/Resources/Setup/Messages $(OUT)/!WiFiSetup/Messages,fff
-	cp $(WIFI)/$(WORK)/Sprites,ff9 $(OUT)/!WiFiSetup/CoSprite,ff9
+	cp WiFiSetup/Messages $(OUT)/!WiFiSetup/Messages,fff
 	cp BTSetup/!Run,feb $(OUT)/!BTSetup/
 	$(CROSS)strip -o $(OUT)/!BTSetup/OpenApp,e1f $(WORK)/OpenApp.elf
-	cp $(BT)/Desktop/SetupMessages $(OUT)/!BTSetup/Messages,fff
-	cp $(BT)/$(WORK)/Sprites,ff9 $(OUT)/!BTSetup/CoSprite,ff9
+	cp BTSetup/Messages $(OUT)/!BTSetup/Messages,fff
 	touch $@
 
 # The !LockSetup entry that hides 5.30's (Doc.Plans.Boot 4): it opens
@@ -92,6 +86,20 @@ $(WORK)/lockstub: LockSetup/!Run,feb LockSetup/Messages $(OUT)/!UsersSetup/!RunI
 	cp LockSetup/!Run,feb $(OUT)/!LockSetup/
 	cp LockSetup/Messages $(OUT)/!LockSetup/Messages,fff
 	cp $(OUT)/!UsersSetup/CoSprite,ff9 $(OUT)/!LockSetup/CoSprite,ff9
+	touch $@
+
+# The icons, to 5.30's standard (mkicons): each page's CoSprite, CoSprite22
+# and CoSprite11, over what mkres made, and the Users one for !LockSetup.
+$(WORK)/icons/BootLoader/CoSprite11: mkicons
+	@python3 -I mkicons $(WORK)/icons > /dev/null
+
+$(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs $(WORK)/lockstub \
+                   $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
+                   $(OUT)/!UsersSetup/!RunImage,e1f
+	for p in BootLoader UnixSetup UsersSetup WiFiSetup BTSetup; do \
+	  for s in CoSprite CoSprite22 CoSprite11; do \
+	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
+	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done
 	touch $@
 
 -include $(wildcard $(OBJ)/*.d)
