@@ -92,7 +92,7 @@ $(WORK)/bin/%,e1f: $(OBJ)/sdk/%.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $(WORK)/$*.elf $<
 	$(CROSS)strip -o $@ $(WORK)/$*.elf
 
-all: $(WORK)/bin/passwd,e1f $(WORK)/bin/su,e1f
+all: $(WORK)/bin/passwd,e1f $(WORK)/bin/su,e1f $(WORK)/bin/usersmigrate,e1f
 
 RES_NAME  := Users
 RES_FILES := Messages
