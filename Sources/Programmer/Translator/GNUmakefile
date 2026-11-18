@@ -83,6 +83,7 @@ RES_EXTRA := test/CLib,ffa Resources.Translator.Modules.32bit.CLib \
              test/BASIC/Test,ffb Resources.Translator.Test.BASICTest \
              test/BASIC/WimpTest,ffb Resources.Translator.Test.BASICWimp \
              test/BASIC/QuitTask,ffb Resources.Translator.Test.QuitTask \
+             test/BASIC/Loop,ffb Resources.Translator.Test.BASICLoop \
              Resources/UK/CLib/Messages Resources.CLib.Messages \
              Resources/UK/RISC_OSLib/Messages Resources.RISC_OSLib.Messages \
              test/ARMTest,ff8 Resources.Translator.Test.ARMTest \
