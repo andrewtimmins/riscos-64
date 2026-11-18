@@ -29,7 +29,8 @@ TRYBOOT  := ../../../Programmer/TryBoot
 .SECONDARY:
 
 all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
-     $(OUT)/!InetSetup/!RunImage,e1f $(WORK)/stubs
+     $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!UsersSetup/!RunImage,e1f $(WORK)/stubs \
+     $(WORK)/lockstub
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -42,6 +43,10 @@ $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(SDK_LIBC)
 $(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
 $(WORK)/res/InetSetup/Templates &: mkres
 	@python3 -I mkres $(WORK)/res > /dev/null
+
+# !UsersSetup's (tusersb, Doc.Plans.Users2 4.3): mkusers.
+$(WORK)/res/UsersSetup/Templates: mkusers
+	@python3 -I mkusers $(WORK)/res > /dev/null
 
 define page
 $(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/plugin.o $(SDK_LIBC)
@@ -58,6 +63,7 @@ endef
 $(eval $(call page,BootLoader,bootloader))
 $(eval $(call page,UnixSetup,unixsetup))
 $(eval $(call page,InetSetup,network))
+$(eval $(call page,UsersSetup,userssetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
 # The Wi-Fi and Bluetooth entries: the ROM programs' Messages and sprites,
@@ -73,6 +79,15 @@ $(WORK)/stubs: $(TRYBOOT)/$(WORK)/TryBoot WiFiSetup/!Run,feb BTSetup/!Run,feb \
 	cp BTSetup/!Run,feb $(OUT)/!BTSetup/
 	cp $(BT)/Desktop/SetupMessages $(OUT)/!BTSetup/Messages,fff
 	cp $(BT)/$(WORK)/Sprites,ff9 $(OUT)/!BTSetup/CoSprite,ff9
+	touch $@
+
+# The !LockSetup entry that hides 5.30's (Doc.Plans.Boot 4): it opens
+# !UsersSetup, with its sprite.
+$(WORK)/lockstub: LockSetup/!Run,feb LockSetup/Messages $(OUT)/!UsersSetup/!RunImage,e1f
+	@mkdir -p $(OUT)/!LockSetup
+	cp LockSetup/!Run,feb $(OUT)/!LockSetup/
+	cp LockSetup/Messages $(OUT)/!LockSetup/Messages,fff
+	cp $(OUT)/!UsersSetup/CoSprite,ff9 $(OUT)/!LockSetup/CoSprite,ff9
 	touch $@
 
 -include $(wildcard $(OBJ)/*.d)
