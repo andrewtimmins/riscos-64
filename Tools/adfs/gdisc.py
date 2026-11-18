@@ -44,6 +44,7 @@ MAX_FREE_LINK_BITS = 15
 END_DEFECT = 1 << 29
 END_DEFECT_BIG = 1 << 30
 G_VERSION = 2                  # disc record +44: 1 is F+, 2 is G
+ROOT_NODE = 52                 # disc record +52: the root's link node, or 0
 
 KIND_FILE, KIND_DIR, KIND_SYMLINK, KIND_LINKED, KIND_FIFO = 0, 1, 2, 3, 4
 ATTR_R, ATTR_W, ATTR_L, ATTR_D, ATTR_PR, ATTR_PW = 1, 2, 4, 8, 16, 32
@@ -1030,6 +1031,12 @@ class Checker(Disc):
                        "extended attributes": 0}
         seen = set()
         self.walk(self.root, self.root, "$", seen)
+        # The root's own owner, group and mode, in a link node the map's
+        # disc record leads to (Doc.Interface.Discs, "The root").
+        self.root_node = struct.unpack_from("<I", self.map, 4 + ROOT_NODE)[0] \
+            if self.version == G_VERSION else 0
+        if self.root_node:
+            self.check_root_node(self.root_node)
         for node, (names, links, what) in sorted(self.nodes.items()):
             if links is not None and names != links:
                 self.bad("link node &%X (%s) says %d names lead to it and %d do" %
@@ -1186,6 +1193,21 @@ class Checker(Disc):
             return True
         self.counts["extended attributes"] += len(recs)
         return True
+
+    def check_root_node(self, addr):
+        raw = self.object_read(addr, 80)
+        z = bytearray(raw)
+        struct.pack_into("<I", z, 4, 0)
+        if raw[0:4] != b"Node" or crc32c(bytes(z)) != struct.unpack_from("<I", raw, 4)[0]:
+            self.bad("the disc record leads to &%X for the root's node, which is not a "
+                     "link node, or one whose CRC fails" % addr)
+        else:
+            kind = (struct.unpack_from("<I", raw, 16 + 12)[0] >> 12) & 0xF
+            if kind != KIND_DIR:
+                self.bad("the root's node &%X is of kind %d" % (addr, kind))
+            self.counts["link nodes"] += 1
+        if not self.claim(addr, 80, "the root's node"):
+            self.unsure.append("the root's node has gone")
 
     def node(self, addr, where):
         if addr in self.nodes:
