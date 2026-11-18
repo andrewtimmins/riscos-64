@@ -65,10 +65,16 @@ $(OBJ)/%.o: c/% $(OBJ)/WimpHdr.h | libraries headers
 
 RES_NAME  := Wimp
 RES_FILES :=
+# The WIMPSymbol font, where 5.30's Wimp registers it (s.Wimp08:2551-2556,
+# RegisterWIMPSymbolFont): Resources:$.Fonts, beside the ROM fonts.
 RES_EXTRA := Resources/UK/Sprites,ff9 Resources.Wimp.Sprites \
              Resources/UK/Tools,ff9 Resources.Wimp.Tools \
              Resources/UK/Templates,fec Resources.Wimp.Templates \
-             Resources/UK/Messages Resources.Wimp.Messages
+             Resources/UK/Messages Resources.Wimp.Messages \
+             Resources/UK/Fonts/WIMPSymbol/Encoding Fonts.WIMPSymbol.Encoding \
+             Resources/UK/Fonts/WIMPSymbol/f240x120,ff6 Fonts.WIMPSymbol.f240x120 \
+             Resources/UK/Fonts/WIMPSymbol/IntMetrics,ff6 Fonts.WIMPSymbol.IntMetrics \
+             Resources/UK/Fonts/WIMPSymbol/Outlines,ff6 Fonts.WIMPSymbol.Outlines
 include $(TOOLS)/mk/resources.mk
 
 all: $(RES_SOURCES)
