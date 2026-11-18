@@ -375,6 +375,12 @@ static long set_times(long dirfd, const char *name, const struct timespec *times
 	long r[10];
 
 	if (name == NULL && dirfd == AT_FDCWD) return -EBADF;
+	/* An empty name with AT_EMPTY_PATH is the descriptor's own object;
+	 * without it, ENOENT from the kernel, as Linux's. */
+	if (name != NULL && *name == 0 && (flags & AT_EMPTY_PATH)) {
+		if (dirfd == AT_FDCWD) return -EBADF;
+		name = NULL;
+	}
 	__riscos_regs(r);
 	r[0] = P_SETTIMES; r[1] = (long)name; r[2] = (long)times;
 	r[6] = dirfd_of(dirfd); r[7] = flags & AT_SYMLINK_NOFOLLOW;
@@ -506,14 +512,24 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		return access_at(a, (const char *)b, c, d);
 	case SYS_fchmodat:
 	case SYS_fchmodat2:
+		/* An empty name is ENOENT from the kernel, as Linux's, unless
+		 * AT_EMPTY_PATH asks for the descriptor's own object (R1 0). */
+		if (n == SYS_fchmodat2 && (d & AT_EMPTY_PATH) && b && !*(const char *)b) {
+			if (a == AT_FDCWD) return -EBADF;
+			b = 0;
+		}
 		__riscos_regs(r);
-		r[0] = P_CHANGEMODE; r[1] = b; r[2] = c & 07777; r[6] = dirfd_of(a);
+		r[0] = P_CHANGEMODE; r[1] = b; r[2] = c & 07777; r[6] = b ? dirfd_of(a) : a;
 		r[7] = n == SYS_fchmodat2 ? (d & AT_SYMLINK_NOFOLLOW) : 0;
 		return call(OS_Path, r);
 	case SYS_fchownat:
+		if ((e & AT_EMPTY_PATH) && b && !*(const char *)b) {
+			if (a == AT_FDCWD) return -EBADF;
+			b = 0;
+		}
 		__riscos_regs(r);
 		r[0] = P_CHANGEOWNER; r[1] = b; r[2] = (uint32_t)c; r[3] = (uint32_t)d;
-		r[6] = dirfd_of(a); r[7] = e & AT_SYMLINK_NOFOLLOW;
+		r[6] = b ? dirfd_of(a) : a; r[7] = e & AT_SYMLINK_NOFOLLOW;
 		return call(OS_Path, r);
 	case SYS_fchmod:
 	case SYS_fchown: {
