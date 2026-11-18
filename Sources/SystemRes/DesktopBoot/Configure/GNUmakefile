@@ -39,12 +39,9 @@ $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates &: mkres
+$(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
+$(WORK)/res/UsersSetup/Templates &: mkres
 	@python3 -I mkres $(WORK)/res > /dev/null
-
-# !UsersSetup's (tusersb, Doc.Plans.Users2 4.3): mkusers.
-$(WORK)/res/UsersSetup/Templates: mkusers
-	@python3 -I mkusers $(WORK)/res > /dev/null
 
 define page
 $(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/plugin.o $(SDK_LIBC)
@@ -53,8 +50,7 @@ $(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/plugin.o $(SDK_LIBC)
 $(OUT)/!$(1)/!RunImage,e1f: $(WORK)/$(1).elf $(WORK)/res/$(1)/Templates $(1)/!Run,feb $(1)/Messages
 	@mkdir -p $(OUT)/!$(1)
 	$(CROSS)strip -o $$@ $$<
-	cp $(1)/!Run,feb $(1)/Messages $(WORK)/res/$(1)/Templates $(WORK)/res/$(1)/CoSprite $(OUT)/!$(1)/
-	mv $(OUT)/!$(1)/CoSprite $(OUT)/!$(1)/CoSprite,ff9
+	cp $(1)/!Run,feb $(1)/Messages $(WORK)/res/$(1)/Templates $(OUT)/!$(1)/
 	mv $(OUT)/!$(1)/Templates $(OUT)/!$(1)/Templates,fec
 	mv $(OUT)/!$(1)/Messages $(OUT)/!$(1)/Messages,fff
 endef
@@ -85,7 +81,6 @@ $(WORK)/lockstub: LockSetup/!Run,feb LockSetup/Messages $(OUT)/!UsersSetup/!RunI
 	@mkdir -p $(OUT)/!LockSetup
 	cp LockSetup/!Run,feb $(OUT)/!LockSetup/
 	cp LockSetup/Messages $(OUT)/!LockSetup/Messages,fff
-	cp $(OUT)/!UsersSetup/CoSprite,ff9 $(OUT)/!LockSetup/CoSprite,ff9
 	touch $@
 
 # The icons, to 5.30's standard (mkicons): each page's CoSprite, CoSprite22
