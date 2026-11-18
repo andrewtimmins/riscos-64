@@ -70,10 +70,6 @@ $(WORK)/Users: $(WORK)/Users.elf | tools
 
 # The log-in window (c.login): a program on CLib (Tools.mk.sdk/mk), carried
 # in ResourceFS as the Filer carries its own, with its Templates (mklogin).
-$(OBJ)/sdk/login.o: c/login $(SDK_LIBC)
-	@mkdir -p $(OBJ)/sdk
-	$(CC) $(SDK_CFLAGS) -x c -c -o $@ $<
-
 $(WORK)/LoginTask: $(OBJ)/sdk/login.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/login.o
 
@@ -83,6 +79,20 @@ $(WORK)/Login,e1f: $(WORK)/LoginTask
 $(WORK)/Templates,fec: mklogin
 	@mkdir -p $(WORK)
 	python3 -I mklogin $@
+
+# passwd and su (c.passwd, c.su): programs on CLib for !Unix's bin, over
+# the Users SWIs, so neither is set-user-ID (Images.BCM2837's boot puts
+# them there).
+$(OBJ)/sdk/%.o: c/% $(SDK_LIBC)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -x c -c -o $@ $<
+
+$(WORK)/bin/%,e1f: $(OBJ)/sdk/%.o $(SDK_LIBC)
+	@mkdir -p $(WORK)/bin
+	$(CC) $(SDK_LDFLAGS) -o $(WORK)/$*.elf $<
+	$(CROSS)strip -o $@ $(WORK)/$*.elf
+
+all: $(WORK)/bin/passwd,e1f $(WORK)/bin/su,e1f
 
 RES_NAME  := Users
 RES_FILES := Messages

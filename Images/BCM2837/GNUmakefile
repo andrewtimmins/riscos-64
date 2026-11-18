@@ -301,6 +301,9 @@ boot: components
 	   --zip $(ROOT)/../Reference/dl/HardDisc4.5.30.zip --nettime $(NETTIME)/$(WORK)/NetTime \
 	   --utility $(OSVER) --translator $(TRANSLATOR) --report $(WORK)/disc/rmensure \
 	   --modules $(MODULES) $(if $(USR),--usr $(USR))
+	@# passwd and su, over the Users SWIs (Doc.Plans.Users2, 3.5), in !Unix's bin.
+	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/bin'
+	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
 
 # The same ROM without the Desktop module, for the tests that drive the *
 # prompt.  Those type a hundred commands at it and check every line that
