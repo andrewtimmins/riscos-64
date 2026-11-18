@@ -71,7 +71,8 @@ $(OBJ)/sdk/%.o: c/% $(OBJ)/TaskWindowHdr.h $(SDK_LIBC) | headers
 # The task itself: an ELF program at &8000, on CLib.  c.taskwin is the
 # task and the command it runs; c.window is the window it opens when no
 # editor gives it one.
-TASK_OBJS := $(OBJ)/sdk/taskwin.o $(OBJ)/sdk/window.o
+TASK_OBJS := $(OBJ)/sdk/taskwin.o $(OBJ)/sdk/window.o $(OBJ)/sdk/term.o $(OBJ)/sdk/vt.o \
+             $(OBJ)/sdk/config.o $(OBJ)/sdk/selftest.o
 
 $(WORK)/TaskWindowTask: $(TASK_OBJS) $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)

@@ -29,7 +29,8 @@ TRYBOOT  := ../../../Programmer/TryBoot
 .SECONDARY:
 
 all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
-     $(OUT)/!UsersSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/lockstub $(WORK)/iconsdone
+     $(OUT)/!UsersSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f $(WORK)/stubs \
+     $(WORK)/lockstub $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -40,7 +41,7 @@ $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(SDK_LIBC)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
 $(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
-$(WORK)/res/UsersSetup/Templates &: mkres
+$(WORK)/res/UsersSetup/Templates $(WORK)/res/TaskWinSetup/Templates &: mkres
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 define page
@@ -57,6 +58,7 @@ endef
 $(eval $(call page,BootLoader,bootloader))
 $(eval $(call page,UnixSetup,unixsetup))
 $(eval $(call page,UsersSetup,userssetup))
+$(eval $(call page,TaskWinSetup,taskwinsetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
 # The Wi-Fi and Bluetooth entries: the ROM programs' Messages and sprites,
@@ -90,7 +92,7 @@ $(WORK)/icons/BootLoader/CoSprite11: mkicons
 
 $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs $(WORK)/lockstub \
                    $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
-                   $(OUT)/!UsersSetup/!RunImage,e1f
+                   $(OUT)/!UsersSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f
 	for p in BootLoader UnixSetup UsersSetup WiFiSetup BTSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
