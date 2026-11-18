@@ -76,6 +76,10 @@
 #define User_Message         17
 #define User_Message_Recorded 18
 #define Message_Quit         0x000u
+/* 5.30's Configure plug-in message (ConfigLib h.misc, ConfigureChunk + 3):
+ * Configure's Bluetooth entry (!Boot.RO800Hook.Res.Configure.!BTSetup)
+ * sends it to this task, and it does what Select on the icon bar does. */
+#define Message_OpenConfigWindow 0x50D83u
 #define Message_HelpRequest  0x502u
 #define Message_HelpReply    0x503u
 
@@ -742,7 +746,8 @@ int main(void)
   _kernel_oserror *e;
   long             watched = 0;           /* Bluetooth_Watch's word */
   long             version = 0, handle = 0;
-  static const int32_t wanted[] = { Message_HelpRequest, Message_Quit };
+  static const int32_t wanted[] = { Message_HelpRequest, (int32_t)Message_OpenConfigWindow,
+                                    Message_Quit };
   char             name[32];
 
   (void)_swix(OS_CLI, _IN(0), "IconSprites " DIR ".!Sprites");
@@ -814,6 +819,12 @@ int main(void)
         going = false;
       else if ((uint32_t)block[4] == Message_HelpRequest)
         help_request();
+      else if ((uint32_t)block[4] == Message_OpenConfigWindow) {
+        open_front(devices_window);
+        devices_open = true;
+        refresh_state();
+        scan();
+      }
       break;
     default:
       break;

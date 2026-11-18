@@ -68,7 +68,10 @@ $(eval $(call page,UsersSetup,userssetup))
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
 # The Wi-Fi and Bluetooth entries: the ROM programs' Messages and sprites,
 # so Configure lists them, and a !Run that starts the ROM's.
-$(WORK)/stubs: $(TRYBOOT)/$(WORK)/TryBoot WiFiSetup/!Run,feb BTSetup/!Run,feb \
+$(WORK)/OpenApp.elf: $(OBJ)/openapp.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/openapp.o
+
+$(WORK)/stubs: $(WORK)/OpenApp.elf $(TRYBOOT)/$(WORK)/TryBoot WiFiSetup/!Run,feb BTSetup/!Run,feb \
               $(WIFI)/Resources/Setup/Messages $(WIFI)/$(WORK)/Sprites,ff9 \
               $(BT)/Desktop/SetupMessages $(BT)/$(WORK)/Sprites,ff9 $(OUT)/!BootLoader/!RunImage,e1f
 	@mkdir -p $(OUT)/!WiFiSetup $(OUT)/!BTSetup
@@ -77,6 +80,7 @@ $(WORK)/stubs: $(TRYBOOT)/$(WORK)/TryBoot WiFiSetup/!Run,feb BTSetup/!Run,feb \
 	cp $(WIFI)/Resources/Setup/Messages $(OUT)/!WiFiSetup/Messages,fff
 	cp $(WIFI)/$(WORK)/Sprites,ff9 $(OUT)/!WiFiSetup/CoSprite,ff9
 	cp BTSetup/!Run,feb $(OUT)/!BTSetup/
+	$(CROSS)strip -o $(OUT)/!BTSetup/OpenApp,e1f $(WORK)/OpenApp.elf
 	cp $(BT)/Desktop/SetupMessages $(OUT)/!BTSetup/Messages,fff
 	cp $(BT)/$(WORK)/Sprites,ff9 $(OUT)/!BTSetup/CoSprite,ff9
 	touch $@
