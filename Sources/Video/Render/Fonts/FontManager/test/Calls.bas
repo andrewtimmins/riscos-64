@@ -192,11 +192,11 @@ PROCdecodei(fi%,si%)
 NEXT
 NEXT
 PROCsync
-SYS "XFont_UnCacheFile",,"Resources:$.Resources.Fonts.Homerton.Medium.IntMetric0",0 TO e%;v%
+SYS "XFont_UnCacheFile",,"Resources:$.Fonts.Homerton.Medium.IntMetric0",0 TO e%;v%
 PROCsync
 PROCerr("uncache 0",v%,0,0,0,0)
 PROCsync
-SYS "XFont_UnCacheFile",,"Resources:$.Resources.Fonts.Homerton.Medium.IntMetric0",1 TO e%;v%
+SYS "XFont_UnCacheFile",,"Resources:$.Fonts.Homerton.Medium.IntMetric0",1 TO e%;v%
 PROCsync
 PROCerr("uncache 1",v%,0,0,0,0)
 PROCsync
