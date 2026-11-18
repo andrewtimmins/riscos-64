@@ -102,8 +102,20 @@ static long bsd_option(long level, long name, long *bsd_level)
 		return name == TCP_NODELAY ? TCP_NODELAY : -1;
 	}
 	if (level == IPPROTO_IP) {
+		/* Linux's numbers are not 4.4BSD's (netinet/in.h of each). */
 		*bsd_level = IPPROTO_IP;
-		return name;
+		switch (name) {
+		case IP_OPTIONS: return 1;
+		case IP_HDRINCL: return 2;
+		case IP_TOS: return 3;
+		case IP_TTL: return 4;
+		case IP_MULTICAST_IF: return 9;
+		case IP_MULTICAST_TTL: return 10;
+		case IP_MULTICAST_LOOP: return 11;
+		case IP_ADD_MEMBERSHIP: return 12;
+		case IP_DROP_MEMBERSHIP: return 13;
+		default: return -1;
+		}
 	}
 	if (level != SOL_SOCKET) return -1;
 	*bsd_level = BSD_SOL_SOCKET;

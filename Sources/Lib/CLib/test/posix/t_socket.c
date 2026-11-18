@@ -73,6 +73,22 @@ int main(int argc, char **argv)
 		CHECK(s < 0 && errno == EAFNOSUPPORT);
 		(void)to;
 	}
+	{
+		/* Linux's option numbers and answers (perl's t/io/socket):
+		 * IP_TTL reads back what was set; SO_SNDBUF reads back twice
+		 * what was set. */
+		int s = socket(AF_INET, SOCK_STREAM, 0), v = 0, ttl = 7, size = 32768;
+		socklen_t len = sizeof v;
+		CHECK(s >= 0);
+		CHECK(getsockopt(s, IPPROTO_IP, IP_TTL, &v, &len) == 0 && v == 64);
+		CHECK(setsockopt(s, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) == 0);
+		len = sizeof v;
+		CHECK(getsockopt(s, IPPROTO_IP, IP_TTL, &v, &len) == 0 && v == 7);
+		CHECK(setsockopt(s, SOL_SOCKET, SO_SNDBUF, &size, sizeof size) == 0);
+		len = sizeof v;
+		CHECK(getsockopt(s, SOL_SOCKET, SO_SNDBUF, &v, &len) == 0 && v == 65536);
+		close(s);
+	}
 	fetch(argv[2], atoi(argv[3]), "/hello.txt");
 	fetch(argv[2], atoi(argv[3]), "/random.bin");
 	return test_end("t_socket");
