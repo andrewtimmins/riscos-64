@@ -281,6 +281,17 @@ static void posix(void)
        "a name with a full stop in it is refused (the VFS's separator)");
   want(find(ROOT_INO, "EN@QUOT/HEADER") != 0, "en@quot/header found without regard to case");
 
+  /* A file and a directory made with a mode keep it exactly (the entry
+   * was made from RISC OS's access, which has no group). */
+  memset(&attr, 0, sizeof attr);
+  attr.kind = VFS_DIRECTORY;
+  attr.access = VFS_ACCESS_READ | VFS_ACCESS_WRITE;
+  attr.mode = 0750;
+  attr.have = VFS_ATTR_MODE;
+  step(l_create(&disc, ROOT_INO, "Moded", &attr, &ino), "make Moded, mode 0750");
+  step(l_get_attr(&disc, ino, &attr), "read Moded");
+  want(attr.kind == VFS_DIRECTORY && attr.mode == 0750, "Moded has mode 0750");
+
   /* A FIFO: kind 4, no data, its mode kept. */
   memset(&attr, 0, sizeof attr);
   attr.kind = VFS_FIFO;

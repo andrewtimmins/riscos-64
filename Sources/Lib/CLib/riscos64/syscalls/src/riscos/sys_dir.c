@@ -61,9 +61,9 @@ hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, lon
 	case SYS_chdir:
 		return path(P_CURRENT, 1, a, 0, 0, 0, NULL);
 	case SYS_fchdir:
-		/* The current directory is set by name; a descriptor has none
-		 * the kernel gives back. */
-		return -ENOSYS;
+		/* The directory a descriptor is open on (OS_Path 5, R1 2), by
+		 * the name the kernel kept when it was opened. */
+		return path(P_CURRENT, 2, a, 0, 0, 0, NULL);
 	case SYS_mkdirat:
 		return path(P_MKDIRAT, b, c & 07777, 0, dirfd_of(a), 0, NULL);
 	case SYS_unlinkat:
