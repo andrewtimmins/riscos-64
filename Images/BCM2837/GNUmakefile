@@ -87,6 +87,9 @@ DEBUGGER := ../../Sources/Programmer/Debugger
 REMOTEDBG := ../../Sources/Programmer/RemoteDebug
 OBEY     := ../../Sources/Programmer/Obey
 BOOTCMDS := ../../Sources/Programmer/BootCmds
+# Users: log-ins, accounts and homes (Doc.Plans.Users2), before the Desktop,
+# which asks it whether someone must log in.
+USERS    := ../../Sources/Programmer/Users
 SQUASH   := ../../Sources/Programmer/Squash
 TRANSLATOR := ../../Sources/Programmer/Translator
 TERMINAL := ../../Sources/Utilities/Terminal
@@ -186,7 +189,7 @@ VNCSERVER := ../../Sources/Networking/VNCServer
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(FREE)/$(WORK)/Free \
-            $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator \
+            $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(BCMVIDEO)/$(WORK)/BCMVideo $(VIDEOCORE)/$(WORK)/VideoCore \
             $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(SOUNDMODS) \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
@@ -219,6 +222,7 @@ components:
 	@$(MAKE) -s -C $(FREE)
 	@$(MAKE) -s -C $(OBEY)
 	@$(MAKE) -s -C $(BOOTCMDS)
+	@$(MAKE) -s -C $(USERS)
 	@$(MAKE) -s -C $(SQUASH)
 	@$(MAKE) -s -C $(TRANSLATOR)
 	@$(MAKE) -s -C $(TERMINAL)
@@ -298,6 +302,9 @@ boot: components
 	   --zip $(ROOT)/../Reference/dl/HardDisc4.5.30.zip --nettime $(NETTIME)/$(WORK)/NetTime \
 	   --utility $(OSVER) --translator $(TRANSLATOR) --report $(WORK)/disc/rmensure \
 	   --modules $(MODULES) $(if $(USR),--usr $(USR))
+	@# passwd and su, over the Users SWIs (Doc.Plans.Users2, 3.5), in !Unix's bin.
+	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/bin'
+	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
 
 # The same ROM without the Desktop module, for the tests that drive the *
 # prompt.  Those type a hundred commands at it and check every line that
