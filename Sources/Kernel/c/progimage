@@ -1,0 +1,609 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* A program's pages, mapped from its file as it touches them
+ * (h.progimage).
+ *
+ * Locks, outermost first: an image's own lock (its node and frozen
+ * pages, held across each fault's read so that freezing cannot come
+ * between a read and its mapping), then live_lock (the list of live
+ * images, every image's count, and which image a node's cache names),
+ * then the node's lock (h.pagecache).  kept_lock is taken alone, or before a
+ * node's lock.  None is a spinlock: a fault here may read the disc.
+ *
+ * What may read the disc on a fault is only code: a program's read-only
+ * data and the file's part of its writable data are put in when it is
+ * loaded (elf_load), from the cache, because the kernel reads those on a
+ * program's behalf (a SWI's string, its error block) at times it may not
+ * wait for a disc.  Code is fetched only by the program itself.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "cache.h"
+#include "kmessages.h"
+#include "log.h"
+#include "memmap.h"
+#include "mmu.h"
+#include "mutex.h"
+#include "pagecache.h"
+#include "pages.h"
+#include "process.h"
+#include "progimage.h"
+#include "string.h"
+#include "vfscore.h"
+
+#define AHEAD 32u                  /* pages read ahead on a miss: 128 KB */
+
+static mutex_t      live_lock = MUTEX_INIT;
+static progimage_t *live;
+
+/* --- Images ------------------------------------------------------------- */
+
+bool progimage_possible(struct vfs_node *n)
+{
+  const vfs_driver_t *d = n->mount->driver;
+
+  /* The cache calls the driver with no open-file data (c.pagecache), so
+   * a driver that keeps some cannot lend its pages; nor can one of
+   * streams, whose data is not there to be read twice. */
+  return d->open == NULL && (d->flags & VFS_DRIVER_STREAMS) == 0;
+}
+
+static bool same(const progimage_t *img, const progseg_t *seg, unsigned segments,
+                 uint64_t size)
+{
+  return img->segments == segments && img->size == size &&
+         memcmp(img->seg, seg, segments * sizeof *seg) == 0;
+}
+
+/* The image n's cache names, if any.  With live_lock held. */
+static progimage_t *image_of(struct vfs_node *n)
+{
+  progimage_t *img = NULL;
+
+  mutex_lock(&n->lock);
+  if (n->cache != NULL)
+    img = n->cache->image;
+  mutex_unlock(&n->lock);
+  return img;
+}
+
+static void freeze(progimage_t *img, bool read_all);
+
+progimage_t *progimage_get(struct vfs_node *n, const progseg_t *seg, unsigned segments,
+                           uint64_t size, const os_error_t **e)
+{
+  progimage_t *img, *old;
+  uint64_t     pa;
+
+  *e = NULL;
+  if (segments > PROGIMAGE_SEGMENTS)
+    return NULL;
+  for (;;) {
+    bool linked = false;
+
+    /* The node's cache is made by its first page, which the program's
+     * header is in anyway. */
+    if ((*e = pagecache_get_ahead(n, 0, AHEAD, &pa)) != NULL)
+      return NULL;
+    pagecache_release(n, 0);
+
+    mutex_lock(&live_lock);
+    if ((old = image_of(n)) != NULL) {
+      old->refs++;
+      if (same(old, seg, segments, size)) {
+        mutex_unlock(&live_lock);
+        return old;
+      }
+      /* Running from it, as something else: the file changed in a way
+       * nothing saw.  That one keeps what it had. */
+      mutex_unlock(&live_lock);
+      freeze(old, true);
+      progimage_put(old);
+      continue;
+    }
+    if ((img = system_heap_claim(sizeof *img)) == NULL) {
+      mutex_unlock(&live_lock);
+      *e = kernel_error(0x184, "NoSpace:Not enough memory for the program");
+      return NULL;
+    }
+    memset(img, 0, sizeof *img);
+    img->refs = 1;
+    img->lock = (mutex_t)MUTEX_INIT;
+    img->node = n;
+    img->size = size;
+    img->segments = segments;
+    memcpy(img->seg, seg, segments * sizeof *seg);
+    /* Named by the node's cache, which is how a write finds it to freeze
+     * it; if another image's freezing took the cache meanwhile, again. */
+    mutex_lock(&n->lock);
+    if (n->cache != NULL) {
+      n->cache->image = img;
+      linked = true;
+    }
+    mutex_unlock(&n->lock);
+    if (!linked) {
+      mutex_unlock(&live_lock);
+      system_heap_free(img);
+      continue;
+    }
+    vfs_node_hold(n);
+    img->next = live;
+    live = img;
+    mutex_unlock(&live_lock);
+    return img;
+  }
+}
+
+void progimage_hold(progimage_t *img)
+{
+  mutex_lock(&live_lock);
+  img->refs++;
+  mutex_unlock(&live_lock);
+}
+
+void progimage_put(progimage_t *img)
+{
+  struct vfs_node *n;
+
+  if (img == NULL)
+    return;
+  mutex_lock(&live_lock);
+  if (--img->refs != 0) {
+    mutex_unlock(&live_lock);
+    return;
+  }
+  for (progimage_t **p = &live; *p != NULL; p = &(*p)->next)
+    if (*p == img) {
+      *p = img->next;
+      break;
+    }
+  n = img->node;
+  if (n != NULL) {
+    mutex_lock(&n->lock);
+    if (n->cache != NULL && n->cache->image == img)
+      n->cache->image = NULL;
+    mutex_unlock(&n->lock);
+  }
+  mutex_unlock(&live_lock);
+  /* Nothing runs it now: its address spaces are gone (process_free puts
+   * it after mmu_space_destroy), so what it lent is nobody's. */
+  if (n != NULL)
+    vfs_node_put(n);
+  pagecache_free(img->frozen);
+  system_heap_free(img);
+}
+
+/* The file is changing under the image: read the rest of it and take its
+ * pages for the image's own.  read_all false when the disc has gone and
+ * nothing more can be read. */
+static void freeze(progimage_t *img, bool read_all)
+{
+  struct vfs_node *n;
+  uint64_t         got = 0, missing = 0;
+
+  mutex_lock(&img->lock);
+  n = img->node;
+  if (n == NULL) {
+    mutex_unlock(&img->lock);
+    return;                        /* frozen already */
+  }
+  if (read_all)
+    for (uint64_t index = 0; index * PAGE_SIZE < img->size; index++) {
+      uint64_t pa;
+      if (pagecache_get_ahead(n, index, AHEAD, &pa) != NULL) {
+        missing++;
+        continue;
+      }
+      pagecache_release(n, index);
+      got++;
+    }
+  mutex_lock(&live_lock);
+  img->frozen = pagecache_take(n);
+  img->node = NULL;
+  /* A node with no pages to take still names it: no longer. */
+  mutex_lock(&n->lock);
+  if (n->cache != NULL && n->cache->image == img)
+    n->cache->image = NULL;
+  mutex_unlock(&n->lock);
+  mutex_unlock(&live_lock);
+  mutex_unlock(&img->lock);
+  klog("files: a program's file changed while it ran: its %lu KB kept for it%s",
+       (unsigned long)(got * PAGE_SIZE / 1024),
+       missing != 0 || !read_all ? ", some of it unreadable" : "");
+  vfs_node_put(n);
+}
+
+/* The page index of img's file, from the cache, made runnable if code
+ * says so: its physical address, or 0. */
+static uint64_t image_page(progimage_t *img, uint64_t index, bool code)
+{
+  uint64_t pa = 0;
+
+  mutex_lock(&img->lock);
+  if (img->node != NULL) {
+    if (pagecache_get_ahead(img->node, index, AHEAD, &pa) != NULL)
+      pa = 0;
+    else {
+      pagecache_release(img->node, index);
+      if (code)
+        pagecache_runnable(img->node, index, AHEAD);
+    }
+  } else {
+    cached_page_t *c = pagecache_find(img->frozen, index);
+    if (c != NULL) {
+      pa = c->pa;
+      if (code && !c->runnable) {
+        uintptr_t at = (uintptr_t)phys_to_virt(pa);
+        cache_sync_instructions(at, at + PAGE_SIZE);
+        c->runnable = true;
+      }
+    }
+  }
+  mutex_unlock(&img->lock);
+  return pa;
+}
+
+/* length bytes of img's file from offset, into to. */
+static bool image_copy(progimage_t *img, uint64_t offset, uint8_t *to, uint64_t length)
+{
+  while (length != 0) {
+    uint64_t index = offset / PAGE_SIZE, within = offset % PAGE_SIZE;
+    uint64_t chunk = PAGE_SIZE - within, pa;
+    if (chunk > length)
+      chunk = length;
+    if ((pa = image_page(img, index, false)) == 0)
+      return false;
+    memcpy(to, (const uint8_t *)phys_to_virt(pa) + within, chunk);
+    to += chunk;
+    offset += chunk;
+    length -= chunk;
+  }
+  return true;
+}
+
+static const progseg_t *segment_at(const progimage_t *img, uint64_t page)
+{
+  for (unsigned i = 0; i < img->segments; i++)
+    if (page >= img->seg[i].first && page < img->seg[i].end)
+      return &img->seg[i];
+  return NULL;
+}
+
+/* Whether page of s is wholly the file's, at a page of it: one the cache
+ * can lend rather than one the task needs its own copy of. */
+static bool lendable(const progseg_t *s, uint64_t page)
+{
+  return s->kind != MMU_USER_DATA && page >= s->va && page + PAGE_SIZE <= s->file_end &&
+         ((s->offset + (page - s->va)) % PAGE_SIZE) == 0;
+}
+
+/* Put page of s into p: lent, or a copy of its own.  1 if it is there
+ * (or another thread put it there), 0 if it could not be. */
+static int populate(process_t *p, const progseg_t *s, uint64_t page)
+{
+  progimage_t *img = p->image;
+  uint64_t     pa;
+  int          r;
+
+  if (lendable(s, page)) {
+    if ((pa = image_page(img, (s->offset + (page - s->va)) / PAGE_SIZE,
+                         s->kind == MMU_USER_CODE)) == 0)
+      return 0;
+    r = mmu_space_map_lent(&p->space, page, pa, s->kind);
+  } else {
+    uint64_t from = page > s->va ? page : s->va;
+    uint64_t to = page + PAGE_SIZE < s->file_end ? page + PAGE_SIZE : s->file_end;
+    uint8_t *mem;
+    if ((pa = pages_alloc(1)) == 0)
+      return 0;
+    mem = phys_to_virt(pa);
+    memset(mem, 0, PAGE_SIZE);
+    if (from < to && !image_copy(img, s->offset + (from - s->va), mem + (from - page),
+                                 to - from)) {
+      pages_free(pa, 1);
+      return 0;
+    }
+    if (s->kind == MMU_USER_CODE)
+      cache_sync_instructions((uintptr_t)mem, (uintptr_t)mem + PAGE_SIZE);
+    r = mmu_space_map(&p->space, page, pa, s->kind);
+    if (r != 0)
+      pages_free(pa, 1);           /* another thread's, or no table */
+  }
+  if (r == 0)
+    __atomic_add_fetch(&p->pages, 1, __ATOMIC_RELAXED);
+  return r >= 0;
+}
+
+int progimage_fault(process_t *p, uint64_t far, bool write, bool execute)
+{
+  uint64_t         page = far & ~(uint64_t)(PAGE_SIZE - 1), there;
+  const progseg_t *s;
+  bool             writable;
+
+  if (p == NULL || p->image == NULL || (s = segment_at(p->image, page)) == NULL)
+    return -1;
+  if (write && s->kind != MMU_USER_DATA)
+    return 0;                      /* code and constants are not written */
+  if (execute && s->kind != MMU_USER_CODE)
+    return 0;
+  if ((there = mmu_space_page(&p->space, page, &writable)) != 0) {
+    /* Another thread of the task put it there meanwhile, or a write to a
+     * page a Fork shares (process_cow). */
+    if (write && !writable)
+      return process_cow(p, far) ? 1 : 0;
+    return 1;
+  }
+  /* Code, from the cache; or past the file's part of a writable segment,
+   * its bss, zeroed as the rest of application space is (process_page_in)
+   * and reading nothing. */
+  return populate(p, s, page);
+}
+
+uint64_t progimage_load(process_t *p)
+{
+  progimage_t *img = p->image;
+  uint64_t     before = __atomic_load_n(&p->pages, __ATOMIC_RELAXED);
+
+  /* What the kernel may read on the program's behalf: its read-only
+   * data, and the file's part of its writable data (the comment at the
+   * top). */
+  for (unsigned i = 0; i < img->segments; i++) {
+    const progseg_t *s = &img->seg[i];
+    if (s->kind == MMU_USER_CODE)
+      continue;
+    for (uint64_t page = s->first; page < s->end; page += PAGE_SIZE) {
+      if (s->kind == MMU_USER_DATA && page >= s->file_end)
+        break;                     /* bss: zeroed as it is touched */
+      if (!populate(p, s, page))
+        return ~0ull;
+    }
+  }
+  return __atomic_load_n(&p->pages, __ATOMIC_RELAXED) - before;
+}
+
+uint64_t progimage_premap(process_t *p)
+{
+  progimage_t     *img = p->image;
+  struct vfs_node *n;
+  uint64_t         mapped = 0;
+  uintptr_t        line = cache_dline();
+  bool             synced = false;
+
+  /* Code already in memory, mapped now rather than a fault at a time:
+   * the cache's table says which pages are there, and nothing is read. */
+  mutex_lock(&img->lock);
+  n = img->node;
+  if (n != NULL)
+    mutex_lock(&n->lock);
+  {
+    pagecache_t *pc = n != NULL ? n->cache : img->frozen;
+    for (unsigned i = 0; pc != NULL && i < img->segments; i++) {
+      const progseg_t *s = &img->seg[i];
+      if (s->kind != MMU_USER_CODE)
+        continue;
+      for (uint64_t page = s->first; page < s->end; page += PAGE_SIZE) {
+        cached_page_t *c;
+        if (!lendable(s, page) ||
+            (c = pagecache_find(pc, (s->offset + (page - s->va)) / PAGE_SIZE)) == NULL)
+          continue;
+        if (!c->runnable) {
+          for (uintptr_t a = (uintptr_t)phys_to_virt(c->pa), end = a + PAGE_SIZE; a < end;
+               a += line)
+            __asm__ volatile("dc cvau, %0" : : "r"(a) : "memory");
+          c->runnable = true;
+          synced = true;
+        }
+        if (mmu_space_map_lent(&p->space, page, c->pa, MMU_USER_CODE) == 0)
+          mapped++;
+      }
+    }
+  }
+  if (n != NULL)
+    mutex_unlock(&n->lock);
+  mutex_unlock(&img->lock);
+  if (synced)
+    __asm__ volatile("dsb ish\n\tic ialluis\n\tdsb ish\n\tisb" : : : "memory");
+  __atomic_add_fetch(&p->pages, mapped, __ATOMIC_RELAXED);
+  return mapped;
+}
+
+uint64_t progimage_own_page(process_t *p, uint64_t va)
+{
+  uint64_t         page = va & ~(uint64_t)(PAGE_SIZE - 1), pa, own;
+  const progseg_t *s;
+  bool             writable;
+
+  if (p == NULL || p->image == NULL || (s = segment_at(p->image, page)) == NULL)
+    return 0;
+  if ((pa = mmu_space_page(&p->space, page, &writable)) == 0) {
+    if (!populate(p, s, page))
+      return 0;
+    pa = mmu_space_page(&p->space, page, &writable);
+  }
+  if (pa == 0 || mmu_space_owned(&p->space, page))
+    return pa;
+  /* Lent: a copy of the task's own in its place, so what is written
+   * reaches this task and not every run of the program. */
+  if ((own = pages_alloc(1)) == 0)
+    return 0;
+  memcpy(phys_to_virt(own), phys_to_virt(pa), PAGE_SIZE);
+  mmu_space_unmap(&p->space, page, PAGE_SIZE);
+  if (mmu_space_map(&p->space, page, own, s->kind) != 0) {
+    pages_free(own, 1);
+    return 0;
+  }
+  return own;
+}
+
+void progimage_file_changing(struct vfs_node *n, bool remove)
+{
+  pagecache_t *pc = __atomic_load_n(&n->cache, __ATOMIC_ACQUIRE);
+  progimage_t *img;
+
+  if (remove)
+    progimage_unkeep(n);
+  if (pc == NULL || __atomic_load_n(&pc->image, __ATOMIC_RELAXED) == NULL)
+    return;                        /* nothing runs from it: the usual case */
+  mutex_lock(&live_lock);
+  if ((img = image_of(n)) != NULL)
+    img->refs++;
+  mutex_unlock(&live_lock);
+  if (img != NULL) {
+    freeze(img, true);
+    progimage_put(img);
+  }
+}
+
+void progimage_dismounting(struct vfs_mount *m, bool gone)
+{
+  progimage_t *img;
+
+  progimage_unkeep_mount(m);
+  for (;;) {
+    mutex_lock(&live_lock);
+    for (img = live; img != NULL; img = img->next)
+      if (img->node != NULL && img->node->mount == m)
+        break;
+    if (img != NULL)
+      img->refs++;
+    mutex_unlock(&live_lock);
+    if (img == NULL)
+      return;
+    freeze(img, !gone);
+    progimage_put(img);
+  }
+}
+
+/* --- The kept list ------------------------------------------------------ */
+
+/* Program files run recently, most recent first, each counted: their
+ * pages stay in the cache for the next run.  Within an eighth of the
+ * memory free when the first is kept and at most 128 MB (native GCC's
+ * driver, cc1, as, ld, make and the shell together want about 60), and
+ * always leaving 64 MB free. */
+#define KEPT_MOST    48u
+#define KEPT_CEILING (128ull * 1024 * 1024 / PAGE_SIZE)
+#define KEPT_FREE    (64ull * 1024 * 1024 / PAGE_SIZE)
+
+typedef struct {
+  struct vfs_node *node;
+  uint64_t         size;
+  uint32_t         load, exec;
+} kept_t;
+
+static mutex_t  kept_lock = MUTEX_INIT;
+static kept_t   kept[KEPT_MOST];
+static unsigned kept_count;
+static uint64_t kept_budget;
+
+void progimage_keep(struct vfs_node *n, uint64_t size, uint32_t load, uint32_t exec)
+{
+  struct vfs_node *gone[KEPT_MOST + 1];
+  unsigned         ngone = 0, at;
+  bool             changed = false;
+  uint64_t         total = 0;
+
+  mutex_lock(&kept_lock);
+  if (kept_budget == 0) {
+    kept_budget = pages_free_count() / 8;
+    if (kept_budget > KEPT_CEILING)
+      kept_budget = KEPT_CEILING;
+  }
+  for (at = 0; at < kept_count && kept[at].node != n; at++)
+    ;
+  if (at < kept_count) {
+    changed = kept[at].size != size || kept[at].load != load || kept[at].exec != exec;
+    memmove(&kept[1], &kept[0], at * sizeof kept[0]);
+  } else {
+    vfs_node_hold(n);
+    if (kept_count == KEPT_MOST)
+      gone[ngone++] = kept[--kept_count].node;
+    memmove(&kept[1], &kept[0], kept_count * sizeof kept[0]);
+    kept_count++;
+  }
+  kept[0] = (kept_t){ n, size, load, exec };
+  /* Within the budget, the least recently run going first; the one just
+   * run always stays. */
+  for (unsigned i = 0; i < kept_count; i++)
+    total += pagecache_pages(kept[i].node);
+  {
+    uint64_t free_then = pages_free_count();   /* counting what going will free */
+    while (kept_count > 1 && (total > kept_budget || free_then < KEPT_FREE)) {
+      struct vfs_node *last = kept[--kept_count].node;
+      uint64_t         had = pagecache_pages(last);
+      total -= had < total ? had : total;
+      free_then += had;
+      gone[ngone++] = last;
+    }
+  }
+  mutex_unlock(&kept_lock);
+  /* Its attributes say it changed, and the cache did not see it: what it
+   * holds of it is not to be trusted, unless a program is running from
+   * it (when the change would have frozen that program's image). */
+  if (changed)
+    pagecache_trim(n);
+  for (unsigned i = 0; i < ngone; i++)
+    vfs_node_put(gone[i]);
+}
+
+void progimage_unkeep(struct vfs_node *n)
+{
+  struct vfs_node *gone = NULL;
+
+  mutex_lock(&kept_lock);
+  for (unsigned i = 0; i < kept_count; i++)
+    if (kept[i].node == n) {
+      gone = n;
+      memmove(&kept[i], &kept[i + 1], (kept_count - i - 1) * sizeof kept[0]);
+      kept_count--;
+      break;
+    }
+  mutex_unlock(&kept_lock);
+  if (gone != NULL)
+    vfs_node_put(gone);
+}
+
+void progimage_unkeep_mount(struct vfs_mount *m)
+{
+  struct vfs_node *gone[KEPT_MOST];
+  unsigned         ngone = 0, to = 0;
+
+  mutex_lock(&kept_lock);
+  for (unsigned i = 0; i < kept_count; i++)
+    if (kept[i].node->mount == m)
+      gone[ngone++] = kept[i].node;
+    else
+      kept[to++] = kept[i];
+  kept_count = to;
+  mutex_unlock(&kept_lock);
+  for (unsigned i = 0; i < ngone; i++)
+    vfs_node_put(gone[i]);
+}
+
+void progimage_kept(unsigned *files, uint64_t *pages)
+{
+  mutex_lock(&kept_lock);
+  *files = kept_count;
+  *pages = 0;
+  for (unsigned i = 0; i < kept_count; i++)
+    *pages += pagecache_pages(kept[i].node);
+  mutex_unlock(&kept_lock);
+}
