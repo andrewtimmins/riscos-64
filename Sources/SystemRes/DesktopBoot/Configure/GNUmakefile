@@ -93,7 +93,7 @@ $(WORK)/icons/BootLoader/CoSprite11: mkicons
 $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs $(WORK)/lockstub \
                    $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
                    $(OUT)/!UsersSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f
-	for p in BootLoader UnixSetup UsersSetup TaskWinSetup WiFiSetup BTSetup; do \
+	for p in BootLoader UnixSetup UsersSetup WiFiSetup BTSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done
