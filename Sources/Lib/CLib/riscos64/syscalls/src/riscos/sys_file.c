@@ -36,7 +36,7 @@ enum { P_OPENAT = 6, P_STATAT = 7, P_CHANGEMODE = 14, P_CHANGEOWNER = 15, P_SETT
 /* The flags OS_Path's Open and OS_Descriptor's makers know (Kernel
  * h.descriptor); they are Linux's AArch64 values. */
 #define KNOWN_OPEN_FLAGS (O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK | \
-                          O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                          O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_PATH)
 
 /* What a descriptor is on, as OS_Descriptor 5's 2 gives it in R1 (Kernel
  * h.descriptor DESCRIPTOR_), with a timer's clock in R2: a signalfd's
