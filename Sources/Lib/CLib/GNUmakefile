@@ -173,6 +173,10 @@ $(SDK)/.headers: $(SDKDIR)/lib/libc.a $(addprefix $(KERNELLIB)/h/,$(KERNELLIB_HE
 	$(SWIGEN) -n $(SDKDIR)/include/swinums_os.h $(OS_SWIS)
 	touch $@
 
+# The specs take -pthread as a Linux GCC does (gnu-user.h): it defines
+# _REENTRANT, and the threads are in libc (musl's libpthread is empty).
+# aarch64-elf's driver does not know the option, but takes any switch a
+# spec names; OpenSSL, curl and Python's builds pass it.
 $(SPECS): riscos64/riscos64.specs $(SDK)/.headers
 	cp $< $@
 
