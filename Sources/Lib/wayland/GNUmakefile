@@ -23,8 +23,9 @@
 # and the protocols' C files and headers, made once on the host by
 # upstream's own wayland-scanner 1.23.1 (src/scanner.c, built with the
 # host's cc and expat) from upstream's protocol/wayland.xml and, in
-# riscos64/protocols, wayland-protocols 1.45's xdg-shell, viewporter and
-# xdg-decoration-unstable-v1:
+# riscos64/protocols, wayland-protocols 1.45's xdg-shell, viewporter,
+# xdg-decoration-unstable-v1 and, for Doc.Plans.Wayland's step 5,
+# fractional-scale-v1, presentation-time and linux-dmabuf-v1:
 #
 #   wayland-scanner server-header|client-header|private-code <xml> <out>
 #
@@ -37,9 +38,12 @@ PORT         := wayland
 PORT_SOURCES := $(addprefix upstream/src/,connection.c wayland-util.c wayland-os.c \
                 event-loop.c wayland-server.c wayland-shm.c wayland-client.c) \
                 $(addprefix riscos64/,wayland-protocol.c xdg-shell-protocol.c \
-                viewporter-protocol.c xdg-decoration-unstable-v1-protocol.c)
+                viewporter-protocol.c xdg-decoration-unstable-v1-protocol.c \
+                fractional-scale-v1-protocol.c presentation-time-protocol.c \
+                linux-dmabuf-v1-protocol.c)
 PROTOCOL_HEADERS := wayland-server-protocol.h wayland-client-protocol.h \
-                    $(foreach p,xdg-shell viewporter xdg-decoration-unstable-v1,\
+                    $(foreach p,xdg-shell viewporter xdg-decoration-unstable-v1 \
+                      fractional-scale-v1 presentation-time linux-dmabuf-v1,\
                       $(p)-server-protocol.h $(p)-client-protocol.h)
 PORT_HEADERS := $(foreach h,wayland-server.h wayland-server-core.h wayland-client.h \
                   wayland-client-core.h wayland-util.h,upstream/src/$(h)=$(h)) \

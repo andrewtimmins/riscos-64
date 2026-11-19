@@ -1,0 +1,804 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* ext.c: Doc.Plans.Wayland's step 5 protocols (section 11).
+ *
+ *   wp_viewporter v1          a surface's source rectangle and destination
+ *                             size, sent to the Wimp at each commit
+ *                             (Wimp_Extend 65, 9), which scales the blit.
+ *   wp_fractional_scale_v1 v1 preferred_scale: WaylandServer$Scale in
+ *                             120ths (default 120).  Logical coordinates
+ *                             are screen pixels times 120 / scale, for
+ *                             every client; at 120 nothing changes.
+ *   wp_presentation v1        clock CLOCK_MONOTONIC; feedback from the
+ *                             Wimp's Presented and Discarded (Commit's
+ *                             bit 1), the vblank's time, count, refresh.
+ *   zwp_linux_dmabuf_v1 v3    XRGB8888 and ARGB8888, LINEAR, one plane;
+ *                             the "dmabuf" a client passes is a file
+ *                             holding a V3D buffer object's global name
+ *                             (11.7: "V3DB", 1, name, size), shown by the
+ *                             Wimp by that name (Wimp_Extend 65, 10).
+ *
+ * All on the main thread, as the rest of the protocol (c.server).  Each
+ * surface's state here is found by its wl_resource and goes with it. */
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <wayland-server.h>
+#include "viewporter-server-protocol.h"
+#include "fractional-scale-v1-server-protocol.h"
+#include "presentation-time-server-protocol.h"
+#include "linux-dmabuf-v1-server-protocol.h"
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "ext.h"
+
+#define SURFACE_PRESENTED 8
+#define SURFACE_DISCARDED 9
+
+#define DRM_FORMAT_XRGB8888 0x34325258u    /* fourcc 'XR24' (drm_fourcc.h) */
+#define DRM_FORMAT_ARGB8888 0x34325241u    /* 'AR24' */
+#define DRM_FORMAT_MOD_LINEAR 0u
+
+/* --- the scale (11.3) --------------------------------------------------------- */
+
+static int32_t scale = 120;                /* 120ths */
+
+int32_t ext_logical(int32_t px)
+{
+  return scale == 120 ? px : (int32_t)(((int64_t)px * 120 + scale / 2) / scale);
+}
+
+int32_t ext_logical_fixed(int32_t px_fixed)
+{
+  return scale == 120 ? px_fixed : (int32_t)(((int64_t)px_fixed * 120) / scale);
+}
+
+static int32_t to_px(int32_t logical)
+{
+  return scale == 120 ? logical : (int32_t)(((int64_t)logical * scale + 60) / 120);
+}
+
+static void read_scale(void)
+{
+  char buf[16];
+  long len = 0;
+
+  memset(buf, 0, sizeof buf);
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "WaylandServer$Scale", buf,
+            (long)sizeof buf - 1, 0L, 0L, &len) == NULL && len > 0) {
+    long v;
+
+    buf[len < (long)sizeof buf ? len : (long)sizeof buf - 1] = 0;
+    v = strtol(buf, NULL, 10);
+    if (v >= 60 && v <= 480)
+      scale = (int32_t)v;
+  }
+  server_log("scale %d/120 (WaylandServer$Scale)", (int)scale);
+}
+
+/* --- each surface's state -------------------------------------------------------- */
+
+typedef struct ext_surface {
+  struct wl_list      link;
+  struct wl_resource *surface;
+  struct wl_listener  gone;
+  struct wl_resource *viewport, *fraction;
+  /* The viewport: pending and current (wl_fixed source, -1 width none;
+   * logical destination, -1 none). */
+  int32_t             src[4], dst[2];
+  bool                vp_changed;
+  int32_t             buf_w, buf_h;      /* the current buffer's size, 0 none */
+  bool                wimp_has_vp;       /* the Wimp has a viewport for it now */
+  /* Presentation feedback: asked for since the last commit, and given to
+   * the Wimp with a commit's serial. */
+  struct wl_list      feedback_pending, feedback_sent;
+} ext_surface_t;
+
+typedef struct {
+  struct wl_list      link;              /* in the surface's lists */
+  struct wl_resource *res;
+  uint32_t            serial;
+  ext_surface_t      *es;
+} feedback_t;
+
+static struct wl_list surfaces;
+
+static void feedback_free(feedback_t *f)
+{
+  wl_list_remove(&f->link);
+  wl_list_init(&f->link);
+  f->es = NULL;
+}
+
+static void surface_gone(struct wl_listener *l, void *data)
+{
+  ext_surface_t *es = wl_container_of(l, es, gone);
+  feedback_t    *f, *n;
+
+  (void)data;
+  if (es->viewport != NULL)
+    wl_resource_set_user_data(es->viewport, NULL);
+  if (es->fraction != NULL)
+    wl_resource_set_user_data(es->fraction, NULL);
+  wl_list_for_each_safe(f, n, &es->feedback_pending, link) {
+    wp_presentation_feedback_send_discarded(f->res);
+    wl_resource_destroy(f->res);
+  }
+  wl_list_for_each_safe(f, n, &es->feedback_sent, link) {
+    wp_presentation_feedback_send_discarded(f->res);
+    wl_resource_destroy(f->res);
+  }
+  wl_list_remove(&es->gone.link);
+  wl_list_remove(&es->link);
+  free(es);
+}
+
+static ext_surface_t *find(struct wl_resource *surface, bool make)
+{
+  ext_surface_t *es;
+
+  wl_list_for_each(es, &surfaces, link)
+    if (es->surface == surface)
+      return es;
+  if (!make || (es = calloc(1, sizeof *es)) == NULL)
+    return NULL;
+  es->surface = surface;
+  es->src[2] = es->src[3] = -1;
+  es->dst[0] = es->dst[1] = -1;
+  wl_list_init(&es->feedback_pending);
+  wl_list_init(&es->feedback_sent);
+  es->gone.notify = surface_gone;
+  wl_resource_add_destroy_listener(surface, &es->gone);
+  wl_list_insert(&surfaces, &es->link);
+  return es;
+}
+
+/* --- wp_viewporter (11.2) ------------------------------------------------------------ */
+
+static void viewport_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void viewport_gone(struct wl_resource *res)
+{
+  ext_surface_t *es = wl_resource_get_user_data(res);
+
+  if (es == NULL)
+    return;
+  /* "the surface's viewport is unset" at the next commit. */
+  es->viewport = NULL;
+  es->src[0] = es->src[1] = 0;
+  es->src[2] = es->src[3] = -1;
+  es->dst[0] = es->dst[1] = -1;
+  es->vp_changed = true;
+}
+
+static void viewport_set_source(struct wl_client *client, struct wl_resource *res, wl_fixed_t x,
+                                wl_fixed_t y, wl_fixed_t w, wl_fixed_t h)
+{
+  ext_surface_t *es = wl_resource_get_user_data(res);
+
+  (void)client;
+  if (es == NULL) {
+    wl_resource_post_error(res, WP_VIEWPORT_ERROR_NO_SURFACE, "the surface is gone");
+    return;
+  }
+  if (x == wl_fixed_from_int(-1) && y == wl_fixed_from_int(-1) &&
+      w == wl_fixed_from_int(-1) && h == wl_fixed_from_int(-1)) {
+    es->src[0] = es->src[1] = 0;
+    es->src[2] = es->src[3] = -1;
+  } else if (x < 0 || y < 0 || w <= 0 || h <= 0) {
+    wl_resource_post_error(res, WP_VIEWPORT_ERROR_BAD_VALUE, "a source of %f,%f %fx%f",
+                           wl_fixed_to_double(x), wl_fixed_to_double(y), wl_fixed_to_double(w),
+                           wl_fixed_to_double(h));
+    return;
+  } else {
+    es->src[0] = x;
+    es->src[1] = y;
+    es->src[2] = w;
+    es->src[3] = h;
+  }
+  es->vp_changed = true;
+}
+
+static void viewport_set_destination(struct wl_client *client, struct wl_resource *res,
+                                     int32_t w, int32_t h)
+{
+  ext_surface_t *es = wl_resource_get_user_data(res);
+
+  (void)client;
+  if (es == NULL) {
+    wl_resource_post_error(res, WP_VIEWPORT_ERROR_NO_SURFACE, "the surface is gone");
+    return;
+  }
+  if (w == -1 && h == -1) {
+    es->dst[0] = es->dst[1] = -1;
+  } else if (w <= 0 || h <= 0) {
+    wl_resource_post_error(res, WP_VIEWPORT_ERROR_BAD_VALUE, "a destination of %dx%d",
+                           (int)w, (int)h);
+    return;
+  } else {
+    es->dst[0] = w;
+    es->dst[1] = h;
+  }
+  es->vp_changed = true;
+}
+
+static const struct wp_viewport_interface viewport_impl = {
+  .destroy = viewport_destroy, .set_source = viewport_set_source,
+  .set_destination = viewport_set_destination
+};
+
+static void viewporter_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void viewporter_get(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                           struct wl_resource *surface)
+{
+  ext_surface_t      *es = find(surface, true);
+  struct wl_resource *v;
+
+  if (es == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  if (es->viewport != NULL) {
+    wl_resource_post_error(res, WP_VIEWPORTER_ERROR_VIEWPORT_EXISTS,
+                           "the surface already has a viewport");
+    return;
+  }
+  v = wl_resource_create(client, &wp_viewport_interface, 1, id);
+  if (v == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(v, &viewport_impl, es, viewport_gone);
+  es->viewport = v;
+}
+
+static const struct wp_viewporter_interface viewporter_impl = {
+  .destroy = viewporter_destroy, .get_viewport = viewporter_get
+};
+
+static void bind_viewporter(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+  struct wl_resource *res = wl_resource_create(client, &wp_viewporter_interface, (int)version, id);
+
+  (void)data;
+  if (res == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(res, &viewporter_impl, NULL, NULL);
+}
+
+/* --- wp_fractional_scale_v1 (11.3) -------------------------------------------------------- */
+
+static void fraction_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void fraction_gone(struct wl_resource *res)
+{
+  ext_surface_t *es = wl_resource_get_user_data(res);
+
+  if (es != NULL)
+    es->fraction = NULL;
+}
+
+static const struct wp_fractional_scale_v1_interface fraction_impl = {
+  .destroy = fraction_destroy
+};
+
+static void fractions_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void fractions_get(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                          struct wl_resource *surface)
+{
+  ext_surface_t      *es = find(surface, true);
+  struct wl_resource *f;
+
+  if (es == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  if (es->fraction != NULL) {
+    wl_resource_post_error(res, WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS,
+                           "the surface already has a fractional scale");
+    return;
+  }
+  f = wl_resource_create(client, &wp_fractional_scale_v1_interface, 1, id);
+  if (f == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(f, &fraction_impl, es, fraction_gone);
+  es->fraction = f;
+  wp_fractional_scale_v1_send_preferred_scale(f, (uint32_t)scale);
+}
+
+static const struct wp_fractional_scale_manager_v1_interface fractions_impl = {
+  .destroy = fractions_destroy, .get_fractional_scale = fractions_get
+};
+
+static void bind_fractions(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+  struct wl_resource *res =
+      wl_resource_create(client, &wp_fractional_scale_manager_v1_interface, (int)version, id);
+
+  (void)data;
+  if (res == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(res, &fractions_impl, NULL, NULL);
+}
+
+/* --- wp_presentation (11.4) ------------------------------------------------------------------ */
+
+static void feedback_gone(struct wl_resource *res)
+{
+  feedback_t *f = wl_resource_get_user_data(res);
+
+  feedback_free(f);
+  free(f);
+}
+
+static void presentation_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void presentation_feedback(struct wl_client *client, struct wl_resource *res,
+                                  struct wl_resource *surface, uint32_t id)
+{
+  ext_surface_t *es = find(surface, true);
+  feedback_t    *f = calloc(1, sizeof *f);
+
+  (void)res;
+  if (es == NULL || f == NULL) {
+    free(f);
+    wl_client_post_no_memory(client);
+    return;
+  }
+  f->res = wl_resource_create(client, &wp_presentation_feedback_interface, 1, id);
+  if (f->res == NULL) {
+    free(f);
+    wl_client_post_no_memory(client);
+    return;
+  }
+  f->es = es;
+  wl_resource_set_implementation(f->res, NULL, f, feedback_gone);
+  wl_list_insert(es->feedback_pending.prev, &f->link);
+}
+
+static const struct wp_presentation_interface presentation_impl = {
+  .destroy = presentation_destroy, .feedback = presentation_feedback
+};
+
+static void bind_presentation(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+  struct wl_resource *res = wl_resource_create(client, &wp_presentation_interface, (int)version, id);
+
+  (void)data;
+  if (res == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(res, &presentation_impl, NULL, NULL);
+  /* The Wimp's times are the counter's, which CLib's CLOCK_MONOTONIC is. */
+  wp_presentation_send_clock_id(res, CLOCK_MONOTONIC);
+}
+
+void ext_event(struct wl_resource *surface, const int32_t *b)
+{
+  ext_surface_t *es = surface != NULL ? find(surface, false) : NULL;
+  feedback_t    *f, *n;
+  uint32_t       serial = (uint32_t)b[2];
+
+  if (es == NULL)
+    return;
+  wl_list_for_each_safe(f, n, &es->feedback_sent, link) {
+    if (f->serial == serial && b[1] == SURFACE_PRESENTED) {
+      uint64_t ns = (uint64_t)(uint32_t)b[4] | (uint64_t)(uint32_t)b[5] << 32;
+      uint64_t sec = ns / 1000000000u, seq = (uint32_t)b[3];
+
+      wp_presentation_feedback_send_presented(f->res, (uint32_t)(sec >> 32), (uint32_t)sec,
+                                              (uint32_t)(ns % 1000000000u), (uint32_t)b[6],
+                                              (uint32_t)(seq >> 32), (uint32_t)seq,
+                                              (uint32_t)b[7]);
+      wl_resource_destroy(f->res);
+    } else if (f->serial == serial || (int32_t)(f->serial - serial) < 0) {
+      /* Discarded; or an older commit's, which can now never be shown. */
+      wp_presentation_feedback_send_discarded(f->res);
+      wl_resource_destroy(f->res);
+    }
+  }
+}
+
+/* --- commits ------------------------------------------------------------------------------- */
+
+bool ext_commit(struct wl_resource *surface, int32_t width, int32_t height, int32_t vp[6],
+                bool *vp_set, bool *present)
+{
+  ext_surface_t *es = find(surface, false);
+  bool           changed;
+
+  *vp_set = false;
+  *present = false;
+  if (es == NULL) {
+    /* No viewport and no feedback: only the scale can matter. */
+    if (scale == 120 || width <= 0 || (es = find(surface, true)) == NULL)
+      return true;
+  }
+  changed = es->vp_changed;
+  es->vp_changed = false;
+  if (width > 0) {
+    changed |= width != es->buf_w || height != es->buf_h;
+    es->buf_w = width;
+    es->buf_h = height;
+  } else if (width < 0) {
+    es->buf_w = es->buf_h = 0;
+  }
+  if (es->buf_w > 0) {
+    /* The protocol's rules, checked at the commit (viewporter.xml). */
+    if (es->src[2] > 0 &&
+        (es->src[0] + es->src[2] > wl_fixed_from_int(es->buf_w) ||
+         es->src[1] + es->src[3] > wl_fixed_from_int(es->buf_h))) {
+      wl_resource_post_error(es->viewport != NULL ? es->viewport : surface,
+                             WP_VIEWPORT_ERROR_OUT_OF_BUFFER,
+                             "the source rectangle extends outside the buffer");
+      return false;
+    }
+    if (es->dst[0] < 0 && es->src[2] > 0 &&
+        ((es->src[2] & 0xFF) != 0 || (es->src[3] & 0xFF) != 0)) {
+      wl_resource_post_error(es->viewport != NULL ? es->viewport : surface,
+                             WP_VIEWPORT_ERROR_BAD_SIZE,
+                             "a source of a fractional size and no destination");
+      return false;
+    }
+  }
+  if (changed && es->buf_w > 0) {
+    int32_t dw, dh;
+
+    /* The destination in screen pixels: the logical one, the source's
+     * size, or the buffer's, times the scale. */
+    if (es->dst[0] > 0) {
+      dw = es->dst[0];
+      dh = es->dst[1];
+    } else if (es->src[2] > 0) {
+      dw = wl_fixed_to_int(es->src[2]);
+      dh = wl_fixed_to_int(es->src[3]);
+    } else {
+      dw = es->buf_w;
+      dh = es->buf_h;
+    }
+    vp[0] = es->src[2] > 0 ? es->src[0] : 0;
+    vp[1] = es->src[2] > 0 ? es->src[1] : 0;
+    vp[2] = es->src[2] > 0 ? es->src[2] : -1;
+    vp[3] = es->src[2] > 0 ? es->src[3] : -1;
+    vp[4] = to_px(dw);
+    vp[5] = to_px(dh);
+    if (vp[2] < 0 && vp[4] == es->buf_w && vp[5] == es->buf_h)
+      vp[4] = vp[5] = -1;                 /* as the buffer is: no viewport */
+    /* Sent only if it changes what the Wimp has: none to none is nothing. */
+    *vp_set = es->wimp_has_vp || vp[2] >= 0 || vp[4] >= 0;
+    es->wimp_has_vp = vp[2] >= 0 || vp[4] >= 0;
+  }
+  *present = !wl_list_empty(&es->feedback_pending);
+  return true;
+}
+
+bool ext_shown_size(struct wl_resource *surface, int32_t *width, int32_t *height)
+{
+  ext_surface_t *es = find(surface, false);
+
+  if (es == NULL || es->buf_w <= 0)
+    return false;
+  if (es->dst[0] > 0) {
+    *width = to_px(es->dst[0]);
+    *height = to_px(es->dst[1]);
+  } else if (es->src[2] > 0) {
+    *width = to_px(wl_fixed_to_int(es->src[2]));
+    *height = to_px(wl_fixed_to_int(es->src[3]));
+  } else {
+    *width = to_px(es->buf_w);
+    *height = to_px(es->buf_h);
+  }
+  return true;
+}
+
+void ext_committed(struct wl_resource *surface, uint32_t serial)
+{
+  ext_surface_t *es = find(surface, false);
+  feedback_t    *f, *n;
+
+  if (es == NULL)
+    return;
+  wl_list_for_each_safe(f, n, &es->feedback_pending, link) {
+    f->serial = serial;
+    wl_list_remove(&f->link);
+    wl_list_insert(es->feedback_sent.prev, &f->link);
+  }
+}
+
+/* --- zwp_linux_dmabuf_v1 (11.7) --------------------------------------------------------------- */
+
+typedef struct {
+  struct wl_resource *res;
+  bool                used, have;
+  int                 fd;
+  uint32_t            offset, stride;
+  uint64_t            modifier;
+} params_t;
+
+#define V3DB_MAGIC 0x42443356u            /* "V3DB" */
+
+typedef struct {
+  long name, offset, width, height, stride, format, handle;
+  _kernel_oserror *e;
+  _kernel_oserror  error;
+} import_bo_t;
+
+static void import_bo_job(client_t *c, void *arg)
+{
+  import_bo_t     *j = arg;
+  _kernel_oserror *e;
+
+  (void)c;
+  e = _swix(Wimp_Extend, _INR(0, 7) | _OUT(0), 65L, 10L, j->name, j->offset, j->width, j->height,
+            j->stride, j->format, &j->handle);
+  if (e != NULL) {
+    j->error = *e;
+    j->e = &j->error;
+  }
+}
+
+static void params_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void params_gone(struct wl_resource *res)
+{
+  params_t *p = wl_resource_get_user_data(res);
+
+  if (p->have)
+    close(p->fd);
+  free(p);
+}
+
+static void params_add(struct wl_client *client, struct wl_resource *res, int32_t fd,
+                       uint32_t plane, uint32_t offset, uint32_t stride, uint32_t mod_hi,
+                       uint32_t mod_lo)
+{
+  params_t *p = wl_resource_get_user_data(res);
+
+  (void)client;
+  if (p->used) {
+    close(fd);
+    wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED, "already used");
+    return;
+  }
+  if (plane != 0) {
+    close(fd);
+    wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX,
+                           "plane %u: one plane only", (unsigned)plane);
+    return;
+  }
+  if (p->have) {
+    close(fd);
+    wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET, "plane 0 is set");
+    return;
+  }
+  p->have = true;
+  p->fd = fd;
+  p->offset = offset;
+  p->stride = stride;
+  p->modifier = (uint64_t)mod_hi << 32 | mod_lo;
+}
+
+/* The buffer, made: its Wimp buffer by the BO's name.  NULL and why. */
+static const char *make_buffer(params_t *p, struct wl_client *client, struct wl_resource *buffer,
+                               int32_t width, int32_t height, uint32_t format)
+{
+  static char why[300];
+  client_t   *c = server_client_of(client);
+  uint32_t    record[4];
+  import_bo_t j;
+
+  if (!p->have)
+    return "no plane was added";
+  if (p->modifier != DRM_FORMAT_MOD_LINEAR)
+    return "the modifier is not LINEAR";
+  if (format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ARGB8888)
+    return "the format is not XRGB8888 or ARGB8888";
+  if (width <= 0 || height <= 0 || p->stride < (uint32_t)width * 4u)
+    return "the size or stride is wrong";
+  if (pread(p->fd, record, sizeof record, 0) != (ssize_t)sizeof record || record[0] != V3DB_MAGIC ||
+      record[1] != 1)
+    return "the descriptor is not a V3D buffer object's record (Doc.Plans.Wayland 11.7)";
+  if ((uint64_t)p->offset + (uint64_t)p->stride * (uint32_t)(height - 1) + (uint32_t)width * 4u >
+      record[3])
+    return "the buffer is beyond the end of the buffer object";
+  memset(&j, 0, sizeof j);
+  j.name = (long)record[2];
+  j.offset = (long)p->offset;
+  j.width = width;
+  j.height = height;
+  j.stride = (long)p->stride;
+  j.format = format == DRM_FORMAT_ARGB8888 ? 1 : 0;
+  if (c == NULL || !server_call(c, import_bo_job, &j))
+    return "the client's task has gone";
+  if (j.e != NULL || j.handle == 0) {
+    snprintf(why, sizeof why, "the Wimp refused it: %s", j.e != NULL ? j.e->errmess : "no handle");
+    return why;
+  }
+  if (!server_buffer_adopt(c, buffer, (int32_t)j.handle, width, height,
+                           format == DRM_FORMAT_ARGB8888 ? WL_SHM_FORMAT_ARGB8888
+                                                         : WL_SHM_FORMAT_XRGB8888))
+    return "no memory";
+  server_log("client %s: a V3D buffer object (name &%X) as a %dx%d buffer", server_client_name(c),
+             (unsigned)record[2], (int)width, (int)height);
+  return NULL;
+}
+
+static void params_create(struct wl_client *client, struct wl_resource *res, int32_t width,
+                          int32_t height, uint32_t format, uint32_t flags)
+{
+  params_t           *p = wl_resource_get_user_data(res);
+  struct wl_resource *buffer;
+  const char         *why;
+
+  (void)flags;
+  if (p->used) {
+    wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED, "already used");
+    return;
+  }
+  p->used = true;
+  buffer = wl_resource_create(client, &wl_buffer_interface, 1, 0);
+  if (buffer == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  why = make_buffer(p, client, buffer, width, height, format);
+  if (why != NULL) {
+    server_log("linux-dmabuf: create failed: %s", why);
+    wl_resource_destroy(buffer);
+    zwp_linux_buffer_params_v1_send_failed(res);
+    return;
+  }
+  zwp_linux_buffer_params_v1_send_created(res, buffer);
+}
+
+static void params_create_immed(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                                int32_t width, int32_t height, uint32_t format, uint32_t flags)
+{
+  params_t           *p = wl_resource_get_user_data(res);
+  struct wl_resource *buffer;
+  const char         *why;
+
+  (void)flags;
+  if (p->used) {
+    wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED, "already used");
+    return;
+  }
+  p->used = true;
+  buffer = wl_resource_create(client, &wl_buffer_interface, 1, id);
+  if (buffer == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  why = make_buffer(p, client, buffer, width, height, format);
+  if (why != NULL) {
+    /* "the compositor ... may raise invalid_wl_buffer" for create_immed. */
+    wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_WL_BUFFER, "%s", why);
+  }
+}
+
+static const struct zwp_linux_buffer_params_v1_interface params_impl = {
+  .destroy = params_destroy, .add = params_add, .create = params_create,
+  .create_immed = params_create_immed
+};
+
+static void dmabuf_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void dmabuf_create_params(struct wl_client *client, struct wl_resource *res, uint32_t id)
+{
+  params_t *p = calloc(1, sizeof *p);
+
+  if (p == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  p->res = wl_resource_create(client, &zwp_linux_buffer_params_v1_interface,
+                              wl_resource_get_version(res), id);
+  if (p->res == NULL) {
+    free(p);
+    wl_client_post_no_memory(client);
+    return;
+  }
+  p->fd = -1;
+  wl_resource_set_implementation(p->res, &params_impl, p, params_gone);
+}
+
+static const struct zwp_linux_dmabuf_v1_interface dmabuf_impl = {
+  .destroy = dmabuf_destroy, .create_params = dmabuf_create_params
+};
+
+static void bind_dmabuf(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+  struct wl_resource *res = wl_resource_create(client, &zwp_linux_dmabuf_v1_interface, (int)version, id);
+  static const uint32_t formats[2] = { DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888 };
+
+  (void)data;
+  if (res == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(res, &dmabuf_impl, NULL, NULL);
+  for (unsigned i = 0; i < 2; i++) {
+    zwp_linux_dmabuf_v1_send_format(res, formats[i]);
+    if (version >= ZWP_LINUX_DMABUF_V1_MODIFIER_SINCE_VERSION)
+      zwp_linux_dmabuf_v1_send_modifier(res, formats[i], 0, (uint32_t)DRM_FORMAT_MOD_LINEAR);
+  }
+}
+
+/* --- the globals ------------------------------------------------------------------------------ */
+
+void ext_register(struct wl_display *display)
+{
+  long v3d = 0;
+
+  wl_list_init(&surfaces);
+  read_scale();
+  wl_global_create(display, &wp_viewporter_interface, 1, NULL, bind_viewporter);
+  wl_global_create(display, &wp_fractional_scale_manager_v1_interface, 1, NULL, bind_fractions);
+  wl_global_create(display, &wp_presentation_interface, 1, NULL, bind_presentation);
+  /* GPU buffers only when there is a V3D driver to have made them. */
+  if (_swix(0x81C80 /* V3D_GetParam */, _INR(0, 1) | _OUT(0), 0L, 0L, &v3d) == NULL && v3d != 0)
+    wl_global_create(display, &zwp_linux_dmabuf_v1_interface, 3, NULL, bind_dmabuf);
+  else
+    server_log("no V3D driver: no linux-dmabuf");
+}

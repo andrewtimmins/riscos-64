@@ -19,9 +19,13 @@
 # resolved output for evdev, pc105 and the layout), and the test clients:
 # weston 14.0.1's simple-shm and simple-damage (test/weston: those files of
 # the release, untouched, MIT; test/riscos64 what its meson would have
-# made, and the one Linux header they use).
+# made, and the one Linux header they use); and our own clients for
+# Doc.Plans.Wayland's step 5 (test/clients: wl-viewport, wl-fracscale,
+# wl-presentation, wl-alpha, wl-dmabuf).
 #
 #   gmake          build work/WaylandServer, and the clients in work/
+#   gmake hosttest c.ext's protocols on the host, against its libwayland
+#                  (test/host/ext-test.c), at scale 120 and 180
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
@@ -39,7 +43,7 @@ SDKLIB    := $(SDK_DIR)/riscos64/lib
 CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools ports clean FORCE
+.PHONY: all headers libraries tools ports clean hosttest FORCE
 .SECONDARY:
 
 all: $(WORK)/WaylandServer
@@ -76,11 +80,11 @@ $(OBJ)/module.o: c/module $(OBJ)/WaylandHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The server, on CLib.
-SERVER_CFLAGS := $(SDK_CFLAGS) -I$(WORK)/inc -Wno-unused-parameter
+SERVER_CFLAGS := $(SDK_CFLAGS) -I$(WORK)/inc -Ih -Wno-unused-parameter
 headers:
 	$(call link_headers,$(WORK)/inc)
 
-$(OBJ)/sdk/%.o: c/% h/keys $(SDK_LIBC) | ports headers
+$(OBJ)/sdk/%.o: c/% h/keys h/ext $(SDK_LIBC) | ports headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SERVER_CFLAGS) -x c -c -o $@ $<
 
@@ -89,7 +93,7 @@ $(OBJ)/sdk/keymap.o: s/keymap Resources/Keymaps/gb
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_FLAGS) -x assembler -c -o $@ $<
 
-SERVER_OBJS := $(OBJ)/sdk/server.o $(OBJ)/sdk/keys.o $(OBJ)/sdk/keymap.o
+SERVER_OBJS := $(OBJ)/sdk/server.o $(OBJ)/sdk/keys.o $(OBJ)/sdk/keymap.o $(OBJ)/sdk/ext.o
 $(WORK)/ServerTask: $(SERVER_OBJS) $(SDKLIB)/libwayland.a $(SDKLIB)/libffi.a
 	$(CC) $(SDK_LDFLAGS) -o $@ $(SERVER_OBJS) -lwayland -lffi
 
@@ -122,10 +126,12 @@ $(WORK)/simple-damage: $(OBJ)/weston/clients/simple-damage.o $(OBJ)/weston/share
 	$(CC) $(SDK_LDFLAGS) $(CONNECT_WRAP) -o $@ $(filter %.o,$^) -lwayland -lffi -lm
 
 # Our own test clients (test/clients), one file each, on CLib and libwayland.
-OUR_CLIENTS   := wl-stress wl-test wl-clip
+# wl-stress, wl-test, wl-clip, and step 5's (Doc.Plans.Wayland 11.9), each on wl-common.h.
+STEP5         := wl-viewport wl-fracscale wl-presentation wl-alpha wl-dmabuf
+OUR_CLIENTS   := wl-stress wl-test wl-clip $(STEP5)
 OWN_CFLAGS    := $(SDK_FLAGS) -MMD -MP -std=gnu11 -O2 -g -D_GNU_SOURCE -Wall -Wextra \
-                 -Wno-unused-parameter -Wno-missing-field-initializers
-$(OBJ)/clients/%.o: test/clients/%.c $(SDK_LIBC) | ports
+                 -Wno-unused-parameter -Wno-missing-field-initializers -Itest/clients
+$(OBJ)/clients/%.o: test/clients/%.c test/clients/wl-common.h $(SDK_LIBC) | ports
 	@mkdir -p $(dir $@)
 	$(CC) $(OWN_CFLAGS) -c -o $@ $<
 
@@ -155,6 +161,23 @@ $(WORK)/WaylandServer: $(WORK)/WaylandServer.elf | tools
 	$(BIN)/modlink -o $@ $<
 
 -include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d $(OBJ)/weston/*/*.d $(OBJ)/clients/*.d)
+
+# c.ext on the host (cc, the host's libwayland), with the Wimp, the V3D
+# and c.server's part played by the test.
+HOST_PROTOCOLS := $(addprefix $(WAYLAND)/riscos64/,viewporter-protocol.c \
+                  fractional-scale-v1-protocol.c presentation-time-protocol.c \
+                  linux-dmabuf-v1-protocol.c)
+$(WORK)/host/ext-test: test/host/ext-test.c c/ext h/ext test/host/inc/kernel.h \
+                       test/host/inc/swis.h $(HOST_PROTOCOLS)
+	@mkdir -p $(dir $@)inc
+	@cp h/ext $(dir $@)inc/ext.h
+	cc -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Itest/host/inc -I$(dir $@)inc \
+	   -I$(WAYLAND)/riscos64 -o $@ test/host/ext-test.c -x c c/ext -x none $(HOST_PROTOCOLS) \
+	   -lwayland-server -lwayland-client -lpthread
+
+hosttest: $(WORK)/host/ext-test
+	$(WORK)/host/ext-test
+	$(WORK)/host/ext-test 180
 
 clean:
 	rm -rf $(WORK)
