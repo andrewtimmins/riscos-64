@@ -1,0 +1,72 @@
+# host.mk: the server's protocol code on Linux, under the address and
+# undefined-behaviour sanitizers, with a fake Wimp (fakewimp.c) and real
+# Wayland clients on a real socket.  From the WaylandServer directory:
+#
+#   gmake test        (the GNUmakefile's: gmake -f test/host/host.mk test)
+#
+# libwayland is the vendored 1.23.1 (Sources.Lib.wayland), built here for
+# the host with the host's libffi.
+
+HOST     := work/host
+WL       := ../../Lib/wayland
+CC_HOST  ?= gcc
+SAN      := -fsanitize=address,undefined -fno-omit-frame-pointer
+WL_FLAGS := -include $(WL)/riscos64/config.h -I$(WL)/riscos64 -I$(WL)/upstream/src -I$(WL)/riscos64/protocols \
+            -I$(HOST)/inc -O1 -g -w $(shell pkg-config --cflags libffi)
+FLAGS    := -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -D_GNU_SOURCE $(SAN) \
+            -Itest/host/include -I$(WL)/riscos64 -I$(WL)/upstream/src -I$(HOST)/inc
+
+WL_COMMON := connection.c wayland-util.c wayland-os.c
+WL_SERVER := $(addprefix $(HOST)/wl/,$(WL_COMMON:.c=.o) event-loop.o wayland-server.o wayland-shm.o)
+WL_CLIENT := $(addprefix $(HOST)/wl/,$(WL_COMMON:.c=.o) wayland-client.o)
+WL_PROTO  := $(addprefix $(HOST)/wl/,wayland-protocol.o xdg-shell-protocol.o \
+               xdg-decoration-unstable-v1-protocol.o viewporter-protocol.o)
+
+.PHONY: test
+.SECONDARY:
+
+$(HOST)/inc/wayland-version.h: h/keys
+	@mkdir -p $(HOST)/inc
+	cp $(WL)/riscos64/wayland-version.h $@
+	cp h/keys $(HOST)/inc/keys.h
+
+# Upstream's sources include "../config.h": compiled from a copy beside one.
+$(HOST)/wlsrc/src/%.c: $(WL)/upstream/src/%.c
+	@mkdir -p $(HOST)/wlsrc/src
+	cp $(WL)/riscos64/config.h $(HOST)/wlsrc/config.h
+	cp $< $@
+
+$(HOST)/wl/%.o: $(HOST)/wlsrc/src/%.c $(HOST)/inc/wayland-version.h
+	@mkdir -p $(HOST)/wl
+	$(CC_HOST) $(WL_FLAGS) -c -o $@ $<
+
+$(HOST)/wl/%.o: $(WL)/riscos64/%.c
+	@mkdir -p $(HOST)/wl
+	$(CC_HOST) $(WL_FLAGS) -c -o $@ $<
+
+$(HOST)/server.o: c/server h/keys $(HOST)/inc/wayland-version.h
+	@mkdir -p $(HOST)
+	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
+
+$(HOST)/keys.o: c/keys h/keys $(HOST)/inc/wayland-version.h
+	@mkdir -p $(HOST)
+	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
+
+$(HOST)/keymap.o: s/keymap Resources/Keymaps/gb
+	@mkdir -p $(HOST)
+	$(CC_HOST) -x assembler -c -o $@ $<
+
+$(HOST)/fakewimp.o: test/host/fakewimp.c
+	@mkdir -p $(HOST)
+	$(CC_HOST) $(FLAGS) -c -o $@ $<
+
+$(HOST)/server: $(HOST)/server.o $(HOST)/keys.o $(HOST)/keymap.o $(HOST)/fakewimp.o $(WL_SERVER) $(WL_PROTO)
+	$(CC_HOST) $(SAN) -o $@ $^ $(shell pkg-config --libs libffi) -lpthread
+
+$(HOST)/%: test/clients/%.c $(WL_CLIENT) $(WL_PROTO) $(HOST)/inc/wayland-version.h
+	$(CC_HOST) $(FLAGS) -o $@ $< $(WL_CLIENT) $(WL_PROTO) $(shell pkg-config --libs libffi) -lpthread
+
+HOST_CLIENTS := $(HOST)/wl-stress
+
+test: $(HOST)/server $(HOST_CLIENTS)
+	@test/host/run $(HOST)

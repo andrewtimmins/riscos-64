@@ -1,0 +1,30 @@
+/* swis.h for the host test (test/host): _swix and the SWIs c.server
+ * calls, answered by fakewimp.c. */
+#ifndef swis_h
+#define swis_h
+#include "kernel.h"
+extern _kernel_oserror *_swix(int swi_no, unsigned int, ...);
+#define _IN(i)     (1U << (i))
+#define _INR(i,j)  (~0U << (i) ^ ~0U << ((j) + 1))
+#define _OUT(i)    (1U << (31 - (i)))
+#define _OUTR(i,j) (~0U >> (i) ^ ~0U >> ((j) + 1))
+#define OS_Byte              0x06
+#define OS_ReadModeVariable  0x35
+#define Wimp_Initialise      0x400C0
+#define Wimp_CreateWindow    0x400C1
+#define Wimp_DeleteWindow    0x400C3
+#define Wimp_OpenWindow      0x400C5
+#define Wimp_CloseWindow     0x400C6
+#define Wimp_Poll            0x400C7
+#define Wimp_GetWindowState  0x400CB
+#define Wimp_SetCaretPosition 0x400D2
+#define Wimp_CreateMenu      0x400D4
+#define Wimp_DragBox         0x400D0
+#define Wimp_ForceRedraw     0x400D1
+#define Wimp_CloseDown       0x400DD
+#define Wimp_GetWindowOutline 0x400E0
+#define Wimp_SendMessage     0x400E7
+#define Wimp_CreateSubMenu   0x400E8
+#define Wimp_TransferBlock   0x400F1
+#define Wimp_Extend          0x400FB
+#endif
