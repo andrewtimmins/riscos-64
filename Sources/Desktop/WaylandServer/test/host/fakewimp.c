@@ -280,7 +280,7 @@ static _kernel_oserror *extend65(long *r, long **out)
       if ((r[3] & 1) != 0)
         surface_event(w, 1, (int32_t)serial, (int32_t)now_ms(), 0);
       if ((r[3] & 2) != 0) {
-        /* Presented at once (Doc.Plans.Wayland 11.4), as at a vblank. */
+        /* Presented at once (Doc.Plans.Wayland 12.4), as at a vblank. */
         struct timespec ts;
         uint64_t        ns;
         int32_t         block[8];
@@ -302,9 +302,9 @@ static _kernel_oserror *extend65(long *r, long **out)
       return NULL;
     case 8:                               /* SetTaskUser */
       return NULL;
-    case 9:                               /* SetViewport (Doc.Plans.Wayland 11.2) */
+    case 9:                               /* SetViewport (Doc.Plans.Wayland 12.2) */
       return window_find((int32_t)r[2]) != NULL ? NULL : &err_bad;
-    case 10:                              /* ImportBO (11.7) */
+    case 10:                              /* ImportBO (12.7) */
       fake_buffers_live++;
       if (out[0] != NULL)
         *out[0] = next_buffer++;

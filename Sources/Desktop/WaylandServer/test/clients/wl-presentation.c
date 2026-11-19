@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-/* wl-presentation: wp_presentation (Doc.Plans.Wayland 11.4).  A white bar
+/* wl-presentation: wp_presentation (Doc.Plans.Wayland 12.4).  A white bar
  * moving across a 400 by 100 window, one step a frame, drawn on each frame
  * callback with presentation feedback asked for every commit.  Each second
  * it says how many frames were presented and discarded, the mean time

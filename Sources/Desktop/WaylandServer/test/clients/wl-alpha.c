@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-/* wl-alpha: ARGB8888 shown translucent (Doc.Plans.Wayland 11.5).  A 400
+/* wl-alpha: ARGB8888 shown translucent (Doc.Plans.Wayland 12.5).  A 400
  * by 300 buffer, premultiplied as Wayland's ARGB8888 is: clear corners
  * (alpha 0), a disc whose alpha falls from 255 in the middle to 0 at its
  * edge, and a band across it of half-alpha green.  With *WimpSurfaces

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-/* wl-common.h: what the step 5 test clients (Doc.Plans.Wayland 11.9) share:
+/* wl-common.h: what the step 5 test clients (Doc.Plans.Wayland 12.9) share:
  * the connection, the globals, one xdg toplevel and wl_shm buffers.  Each
  * client is one .c file that includes this once.  Plain libwayland-client;
  * they would build and run against any compositor. */

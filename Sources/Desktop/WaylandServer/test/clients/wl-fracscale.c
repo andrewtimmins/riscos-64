@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-/* wl-fracscale: wp_fractional_scale_v1 (Doc.Plans.Wayland 11.3).  Asks the
+/* wl-fracscale: wp_fractional_scale_v1 (Doc.Plans.Wayland 12.3).  Asks the
  * preferred scale, draws its buffer at 200 by 150 logical pixels times that
  * scale (a one-pixel checkerboard, sharp only if each buffer pixel is one
  * screen pixel), and sets the viewport's destination to 200 by 150 logical

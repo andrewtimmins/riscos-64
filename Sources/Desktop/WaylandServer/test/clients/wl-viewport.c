@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-/* wl-viewport: wp_viewporter (Doc.Plans.Wayland 11.2).  A 160 by 120 buffer
+/* wl-viewport: wp_viewporter (Doc.Plans.Wayland 12.2).  A 160 by 120 buffer
  * of four coloured quarters (red top left, green top right, blue bottom
  * left, yellow bottom right) with a white bar moving across it, shown in
  * turn every three seconds as:

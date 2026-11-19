@@ -126,7 +126,7 @@ $(WORK)/simple-damage: $(OBJ)/weston/clients/simple-damage.o $(OBJ)/weston/share
 	$(CC) $(SDK_LDFLAGS) $(CONNECT_WRAP) -o $@ $(filter %.o,$^) -lwayland -lffi -lm
 
 # Our own test clients (test/clients), one file each, on CLib and libwayland.
-# wl-stress, wl-test, wl-clip, and step 5's (Doc.Plans.Wayland 11.9), each on wl-common.h.
+# wl-stress, wl-test, wl-clip, and step 5's (Doc.Plans.Wayland 12.9), each on wl-common.h.
 STEP5         := wl-viewport wl-fracscale wl-presentation wl-alpha wl-dmabuf
 OUR_CLIENTS   := wl-stress wl-test wl-clip $(STEP5)
 OWN_CFLAGS    := $(SDK_FLAGS) -MMD -MP -std=gnu11 -O2 -g -D_GNU_SOURCE -Wall -Wextra \

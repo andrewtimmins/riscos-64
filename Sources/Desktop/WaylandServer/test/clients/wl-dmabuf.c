@@ -15,7 +15,7 @@
  */
 
 /* wl-dmabuf: zwp_linux_dmabuf_v1 with V3D buffer objects (Doc.Plans.Wayland
- * 11.7).  Two 256 by 256 BOs from the V3D driver (V3D_CreateBO, mapped with
+ * 12.7).  Two 256 by 256 BOs from the V3D driver (V3D_CreateBO, mapped with
  * V3D_MapBO: contiguous, uncached, the scaler can read them), each given a
  * global name (V3D_ExportBO) and passed to the compositor as the "dmabuf":
  * a memfd holding the record "V3DB", 1, the name, the size.  Each frame
