@@ -11,6 +11,7 @@
 #include <sys/prctl.h>
 #include "syscall.h"
 #include "futex.h"
+#include "pthread_impl.h"
 #include "riscos.h"
 
 enum { T_EXIT = 1, T_SELF = 4, T_YIELD = 5, T_SETSCHED = 9, T_READSCHED = 10, T_SETNAME = 11 };
@@ -19,22 +20,22 @@ enum { F_WOKEN = 0, F_NOT_EQUAL = 1, F_TIMED_OUT = 2 };
 
 /* The word Linux would clear and wake as each thread ends
  * (set_tid_address, CLONE_CHILD_CLEARTID).  musl hands it the thread
- * list's lock, whose clearing tells a joiner the thread has gone. */
-static __thread volatile int *cleartid;
-
+ * list's lock, whose clearing tells a joiner the thread has gone.  In the
+ * thread's descriptor (src/internal/pthread_impl.h, RiscOS-64), not
+ * __thread: libc.so is the dynamic loader and has no TLS of its own, and
+ * a __thread of it read a wrong slot (dlopen's first open faulted on the
+ * board, 19/11/2026). */
 hidden volatile int **__riscos_cleartid(void)
 {
-	return (volatile int **)&cleartid;
+	return &__pthread_self()->riscos_cleartid;
 }
 
 hidden int __riscos_tls_ready;
 
 /* The cancel flag of the cancellation point the thread is in, or 0. */
-static __thread volatile int *cp_word;
-
 hidden volatile int **__riscos_cp_slot(void)
 {
-	return (volatile int **)&cp_word;
+	return &__pthread_self()->riscos_cp_word;
 }
 
 static long thread(long reason, long r1, long r2, long r3, long r4, long out[10])
@@ -230,12 +231,12 @@ hidden long __riscos_sys_thread(long n, long a, long b, long c, long d, long e, 
 
 	switch (n) {
 	case SYS_exit:
-		__riscos_thread_end(cleartid, a);
+		__riscos_thread_end(*__riscos_cleartid(), a);
 	case SYS_set_tid_address:
 		/* musl's __init_tp calls it just after setting the thread
 		 * pointer, so from here TLS may be used (swi.c). */
 		__riscos_tls_ready = 1;
-		cleartid = (volatile int *)a;
+		*__riscos_cleartid() = (volatile int *)a;
 		return __riscos_tid();
 	case SYS_gettid:
 		return __riscos_tid();
