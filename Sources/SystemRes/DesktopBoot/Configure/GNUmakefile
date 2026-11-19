@@ -30,7 +30,7 @@ TRYBOOT  := ../../../Programmer/TryBoot
 
 all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!LockSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f $(OUT)/!SSHSetup/!RunImage,e1f \
-     $(OUT)/!ScrnSetup/!RunImage,e1f $(WORK)/stubs \
+     $(OUT)/!VNCSetup/!RunImage,e1f $(OUT)/!ScrnSetup/!RunImage,e1f $(WORK)/stubs \
      $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
@@ -43,7 +43,7 @@ $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(SDK_LIBC)
 
 $(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
 $(WORK)/res/UsersSetup/Templates $(WORK)/res/TaskWinSetup/Templates $(WORK)/res/SSHSetup/Templates \
-$(WORK)/res/DisplaySetup/Templates &: mkres
+$(WORK)/res/VNCSetup/Templates $(WORK)/res/DisplaySetup/Templates &: mkres
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -71,6 +71,7 @@ $(eval $(call page,UnixSetup,unixsetup,UnixSetup))
 $(eval $(call page,UsersSetup,userssetup,LockSetup))
 $(eval $(call page,TaskWinSetup,taskwinsetup,TaskWinSetup))
 $(eval $(call page,SSHSetup,sshsetup,SSHSetup))
+$(eval $(call page,VNCSetup,vncsetup,VNCSetup))
 # The screen and displays page is published as !ScrnSetup, in 5.30 Screen's
 # place on 8.00 as the Users page takes Lock's (above; Andy, 19/11/2026),
 # with 5.30 Screen's own icon, co_screen (HardDisc4 RO500Hook's !ScrnSetup
@@ -102,10 +103,11 @@ $(WORK)/icons/BootLoader/CoSprite11: mkicons
 $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
                    $(OUT)/!LockSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f \
-                   $(OUT)/!SSHSetup/!RunImage,e1f $(OUT)/!ScrnSetup/!RunImage,e1f
+                   $(OUT)/!SSHSetup/!RunImage,e1f $(OUT)/!VNCSetup/!RunImage,e1f \
+                   $(OUT)/!ScrnSetup/!RunImage,e1f
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!ScrnSetup/$$s,ff9" $(OUT)/!ScrnSetup/ || exit 1; done
-	for p in BootLoader UnixSetup WiFiSetup BTSetup TaskWinSetup SSHSetup; do \
+	for p in BootLoader UnixSetup WiFiSetup BTSetup TaskWinSetup SSHSetup VNCSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done
