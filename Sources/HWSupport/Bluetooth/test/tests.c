@@ -1662,6 +1662,89 @@ static void test_att_server(void)
   CHECK(att_serve(NULL, cmd, sizeof cmd, out, 23) == 0, "ATT server: a Write Command has no answer");
 }
 
+/* Report mode (hog-lib): a bonded mouse whose HID service has a report
+ * map (read in three pieces at ATT_MTU 23) and an input Report with its
+ * CCCD and Report Reference: the map read whole, notifications turned on
+ * for the input report, Protocol Mode written Report, and a notification
+ * on the Report read by the map into a pointer movement. */
+static void test_hog_report_mode(void)
+{
+  static const uint8_t map[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09,
+    0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02,
+    0x95, 0x01, 0x75, 0x05, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81,
+    0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xC0, 0xC0 };
+  leaddr_t       a = { { { 0x0A, 0xF4, 0x9D, 0xC0, 0x88, 0xE7 } }, 1 };
+  uint8_t        d[64];
+  const uint8_t *o;
+  size_t         n;
+  leconn_t      *c;
+
+  memset(&the_bond, 0, sizeof the_bond);
+  the_bond.used = true;
+  the_bond.addr = a.addr;
+  the_bond.addr_type = 1;
+  le_bonded = true;
+  sent_count = 0;
+  c = le_connection_complete(0x0050, &a);
+  CHECK(c != NULL, "HOG report mode: a bonded mouse connects");
+  le_encryption_changed(0x0050, 0, true);
+  d[0] = 0x03; put16(d + 1, 23);
+  le_in(c, LE_CID_ATT, d, 3);
+  d[0] = 0x11; d[1] = 6; put16(d + 2, 0x0010); put16(d + 4, 0x0020); put16(d + 6, 0x1812);
+  le_in(c, LE_CID_ATT, d, 8);
+  d[0] = 0x09; d[1] = 7; n = 2;
+  put16(d + n, 0x0011); d[n + 2] = 0x06; put16(d + n + 3, 0x0012); put16(d + n + 5, 0x2A4E); n += 7;
+  put16(d + n, 0x0013); d[n + 2] = 0x02; put16(d + n + 3, 0x0014); put16(d + n + 5, 0x2A4B); n += 7;
+  put16(d + n, 0x0015); d[n + 2] = 0x12; put16(d + n + 3, 0x0016); put16(d + n + 5, 0x2A4D); n += 7;
+  put16(d + n, 0x0019); d[n + 2] = 0x0E; put16(d + n + 3, 0x001A); put16(d + n + 5, 0x2A4D); n += 7;
+  le_in(c, LE_CID_ATT, d, n);
+  d[0] = 0x01; d[1] = 0x08; put16(d + 2, 0x001A); d[4] = 0x0A;
+  le_in(c, LE_CID_ATT, d, 5);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && n == 3 && o[0] == 0x0A && get16(o + 1) == 0x0014, "HOG report mode: Read the Report Map");
+  d[0] = 0x0B; memcpy(d + 1, map, 22);
+  le_in(c, LE_CID_ATT, d, 23);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && n == 5 && o[0] == 0x0C && get16(o + 3) == 22, "HOG report mode: Read Blob from 22");
+  d[0] = 0x0D; memcpy(d + 1, map + 22, 22);
+  le_in(c, LE_CID_ATT, d, 23);
+  d[0] = 0x0D; memcpy(d + 1, map + 44, sizeof map - 44);
+  le_in(c, LE_CID_ATT, d, 1 + sizeof map - 44);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && n == 5 && o[0] == 0x04 && get16(o + 1) == 0x0017 && get16(o + 3) == 0x0018,
+        "HOG report mode: the map whole; Find Information for the input Report's descriptors");
+  d[0] = 0x05; d[1] = 1; put16(d + 2, 0x0017); put16(d + 4, 0x2902); put16(d + 6, 0x0018); put16(d + 8, 0x2908);
+  le_in(c, LE_CID_ATT, d, 10);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && n == 3 && o[0] == 0x0A && get16(o + 1) == 0x0018, "HOG report mode: Read its Report Reference");
+  d[0] = 0x0B; d[1] = 1; d[2] = 1;
+  le_in(c, LE_CID_ATT, d, 3);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && o[0] == 0x04 && get16(o + 1) == 0x001B, "HOG report mode: then the output Report's descriptors");
+  d[0] = 0x05; d[1] = 1; put16(d + 2, 0x001B); put16(d + 4, 0x2908);
+  le_in(c, LE_CID_ATT, d, 6);
+  d[0] = 0x0B; d[1] = 1; d[2] = 2;
+  le_in(c, LE_CID_ATT, d, 3);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && n == 5 && o[0] == 0x12 && get16(o + 1) == 0x0017 && get16(o + 3) == 1,
+        "HOG report mode: notifications on for the input Report (its CCCD, found, not assumed)");
+  d[0] = 0x13;
+  sent_count = 0;
+  le_in(c, LE_CID_ATT, d, 1);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && n == 4 && o[0] == 0x52 && get16(o + 1) == 0x0012 && o[3] == 1,
+        "HOG report mode: Protocol Mode written Report");
+  CHECK(hog_row_state(&a.addr) == ROW_READY, "HOG report mode: ready");
+  mouse_moves = 0;
+  d[0] = 0x1B; put16(d + 1, 0x0016); d[3] = 1; d[4] = 5; d[5] = (uint8_t)-3;
+  le_in(c, LE_CID_ATT, d, 6);
+  CHECK(mouse_moves == 1 && moved_buttons == 1 && moved_dx == 5 && moved_dy == -3,
+        "HOG report mode: a Report notification (ID 1 put back) moves the pointer");
+  le_disconnected(0x0050, 0x08);
+  le_bonded = false;
+}
+
 int main(void)
 {
   test_crypto();
@@ -1687,6 +1770,7 @@ int main(void)
   test_le_reconnect();
   test_le_connect_ends();
   test_att_server();
+  test_hog_report_mode();
   printf("Bluetooth host tests: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }
