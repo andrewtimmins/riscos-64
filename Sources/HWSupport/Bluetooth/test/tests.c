@@ -1725,9 +1725,22 @@ static void test_hog_report_mode(void)
   the_bond.addr_type = 1;
   le_bonded = true;
   sent_count = 0;
+  cmd_count = 0;
   c = le_connection_complete(0x0050, &a);
   CHECK(c != NULL, "HOG report mode: a bonded mouse connects");
-  le_encryption_changed(0x0050, 0, true);
+  {
+    /* Its Security Request while the kept key's encryption is on its
+     * way, and again once it is on: no second LE Enable Encryption (a key
+     * refresh on a link carrying reports), as smp_cmd_security_req. */
+    unsigned starts = 0;
+    uint8_t  sr[2] = { 0x0B, 0x01 };
+    le_in(c, LE_CID_SMP, sr, 2);
+    le_encryption_changed(0x0050, 0, true);
+    le_in(c, LE_CID_SMP, sr, 2);
+    for (unsigned i = 0; i < cmd_count; i++)
+      starts += cmds[i] == 0x2019;
+    CHECK(starts == 1, "HOG report mode: a Security Request while encrypting or encrypted starts nothing");
+  }
   d[0] = 0x03; put16(d + 1, 23);
   le_in(c, LE_CID_ATT, d, 3);
   d[0] = 0x11; d[1] = 6; put16(d + 2, 0x0010); put16(d + 4, 0x0020); put16(d + 6, 0x1812);
@@ -1766,15 +1779,29 @@ static void test_hog_report_mode(void)
   d[0] = 0x0B; d[1] = 1; d[2] = 2;
   le_in(c, LE_CID_ATT, d, 3);
   o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && n == 3 && o[0] == 0x0A && get16(o + 1) == 0x0012,
+        "HOG report mode: Protocol Mode read before the CCCDs (hog-lib proto_mode_read_cb)");
+  /* A notification before it is ready (a keyboard woken by a key sends
+   * it at once): kept, and given to the OS when ready. */
+  mouse_moves = 0;
+  d[0] = 0x1B; put16(d + 1, 0x0016); d[3] = 1; d[4] = 2; d[5] = 2;
+  le_in(c, LE_CID_ATT, d, 6);
+  CHECK(mouse_moves == 0, "HOG report mode: a notification before ready is kept, not used yet");
+  sent_count = 0;
+  d[0] = 0x0B; d[1] = 0;                    /* Boot */
+  le_in(c, LE_CID_ATT, d, 2);
+  CHECK(sent_count == 2 && sent[0][2 + 4] == 0x52 && get16(sent[0] + 2 + 5) == 0x0012 &&
+        sent[0][2 + 7] == 1, "HOG report mode: Protocol Mode was Boot: Report written");
+  o = le_out(LE_CID_ATT, &n);
   CHECK(o != NULL && n == 5 && o[0] == 0x12 && get16(o + 1) == 0x0017 && get16(o + 3) == 1,
         "HOG report mode: notifications on for the input Report (its CCCD, found, not assumed)");
   d[0] = 0x13;
   sent_count = 0;
   le_in(c, LE_CID_ATT, d, 1);
-  o = le_out(LE_CID_ATT, &n);
-  CHECK(o != NULL && n == 4 && o[0] == 0x52 && get16(o + 1) == 0x0012 && o[3] == 1,
-        "HOG report mode: Protocol Mode written Report");
+  CHECK(sent_count == 0, "HOG report mode: nothing written after the CCCDs (no Protocol Mode last)");
   CHECK(hog_row_state(&a.addr) == ROW_READY, "HOG report mode: ready");
+  CHECK(mouse_moves == 1 && moved_dx == 2 && moved_dy == 2,
+        "HOG report mode: the notification from before ready given to the OS");
   mouse_moves = 0;
   d[0] = 0x1B; put16(d + 1, 0x0016); d[3] = 1; d[4] = 5; d[5] = (uint8_t)-3;
   le_in(c, LE_CID_ATT, d, 6);
