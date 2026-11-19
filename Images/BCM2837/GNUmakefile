@@ -155,6 +155,9 @@ MMAL     := ../../Sources/HWSupport/MMAL
 # (service_displaychanged) says it must be.
 SCRMODES := ../../Sources/Video/UserI/ScrModes
 USB      := ../../Sources/HWSupport/USB
+# The DisplayLink USB 2 display driver, after USB, whose client interface
+# it registers with (HWSupport.USB h.usbclient).  Not yet run on an adapter.
+DISPLAYLINK := ../../Sources/Video/HWSupport/DisplayLink
 # Bluetooth, after USB, whose key map it builds again (Doc.Interface.Bluetooth).
 BLUETOOTH := ../../Sources/HWSupport/Bluetooth
 SDCARD   := ../../Sources/HWSupport/SDCard
@@ -205,11 +208,11 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(PINBOARD)/$(WORK)/Pinboard $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display \
             $(DESKTOP)/$(WORK)/Desktop \
             $(DEMO)/$(WORK)/WimpDemo \
-            $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB \
+            $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB $(DISPLAYLINK)/$(WORK)/DisplayLink \
             $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth \
             $(DRAWFILE)/$(WORK)/DrawFile \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
-            $(VNCSERVER)/$(WORK)/VNCServer $(SSHSERVER)/$(WORK)/SSHServer \
+            $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(ADFS)/$(WORK)/ADFS \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
@@ -265,6 +268,7 @@ components:
 	@$(MAKE) -s -C $(DEMO)
 	@$(MAKE) -s -C $(PERFTEST)
 	@$(MAKE) -s -C $(USB)
+	@$(MAKE) -s -C $(DISPLAYLINK)
 	@$(MAKE) -s -C $(BLUETOOTH)
 	@$(MAKE) -s -C $(DRAWFILE)
 	@$(MAKE) -s -C $(WIFI)
