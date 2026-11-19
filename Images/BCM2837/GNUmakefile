@@ -305,8 +305,13 @@ MODULES  += ../../Sources/HWSupport/GPIO/$(WORK)/GPIO
 # the translator's and the 32-bit files it loads (Tools.mkboot).
 # work/disc/!Boot, for Tools.pi.mkimage.list; the check's table in
 # work/disc/rmensure.  UtilityModule's version is the kernel's OS_VERSION.
-# USR=<dir>: /usr for !Unix, tports' ports/mkusr <out>/usr, where built.
+# UNIXROOT=<dir>: !Unix from packages, a root that Sources.Ports.mkrepo
+# installed @base into (Sources/Ports/work/root; Doc.Plans.Packages 3.10):
+# its usr is !Unix, with the package database, and its etc and var the
+# Choices template; CLib's libc.so and ld-musl come from the clib package
+# there.  USR=<dir>: a /usr laid out by hand instead.
 USR      ?=
+UNIXROOT ?=
 DESKBOOT := ../../Sources/SystemRes/DesktopBoot
 OSVER    := $(shell sed -n 's/^\#define OS_VERSION  *"\(.*\)"/\1/p' $(KERNEL)/h/version)
 boot: components
@@ -315,7 +320,7 @@ boot: components
 	@python3 -I $(TOOLS)/mkboot/mkboot --desktopboot $(DESKBOOT) --out '$(WORK)/disc/!Boot' \
 	   --zip $(ROOT)/../Reference/dl/HardDisc4.5.30.zip --nettime $(NETTIME)/$(WORK)/NetTime \
 	   --utility $(OSVER) --translator $(TRANSLATOR) --report $(WORK)/disc/rmensure \
-	   --modules $(MODULES) $(if $(USR),--usr $(USR))
+	   --modules $(MODULES) $(if $(USR),--usr $(USR)) $(if $(UNIXROOT),--unixroot $(UNIXROOT))
 	@# passwd, su and sudo, over the Users SWIs (Doc.Plans.Users2, 3.5;
 	@# Doc.Plans.RunAs), in !Unix's bin.
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/bin'
@@ -325,8 +330,8 @@ boot: components
 	@# has no links; Doc.Plans.UnixEnv 1.3).  Our own programs are static.
 	@$(MAKE) -s -C $(CLIB) sdk
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/lib'
-	@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/ld-musl-aarch64.so.1,ffd'
-	@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/libc.so,ffd'
+	$(if $(UNIXROOT),,@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/ld-musl-aarch64.so.1,ffd')
+	$(if $(UNIXROOT),,@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/libc.so,ffd')
 
 # The same ROM without the Desktop module, for the tests that drive the *
 # prompt.  Those type a hundred commands at it and check every line that
