@@ -1,0 +1,81 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* stubs.c: what c.window calls outside itself, for the host test: the
+ * tool sizes are the board's (1920 by 1080, two OS units a pixel), the
+ * screen 3840 by 2160, regions and buffers nothing. */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "wimp.h"
+#include "buffers.h"
+
+_kernel_oserror wimp_err_bad_handle = { 0x288, "BadHandle" };
+_kernel_oserror wimp_err_bad_parent = { 0x2AA, "BadParent" };
+_kernel_oserror wimp_err_owner_window = { 0x29B, "OwnerWindow" };
+
+static wimp_tools_t tools = {
+  .dx = 2, .dy = 2, .xypixelsize = 2,
+  .title_height = 44, .vscroll_width = 44, .hscroll_height = 44,
+  .back_width = 44, .close_width = 44, .iconise_width = 44,
+  .left_width = 44, .right_width = 44, .up_height = 44, .down_height = 44,
+  .scroll_minlength = 32, .scroll_minxbar = 32, .scroll_minybar = 32,
+  .iconbar_height = 132,
+};
+const wimp_tools_t *wimp_tools(void) { return &tools; }
+const wimp_iconbar_def_t *wimp_tools_iconbar(void) { return NULL; }
+void *wimp_buffer_get(unsigned bytes) { return calloc(1, bytes ? bytes : 1); }
+void wimp_buffer_free(void *b) { free(b); }
+bool wimp_buffer_holds(const void *b) { (void)b; return true; }
+_kernel_oserror *wimp_buffer_error(void) { static _kernel_oserror e = { 0, "nomem" }; return &e; }
+_kernel_oserror *wimp_buffers_describe(void) { return NULL; }
+void wimp_win_buffer_retire(void *a) { free(a); }
+void wimp_caret_set(const int32_t *b) { (void)b; }
+void wimp_composite_all(void) {}
+bool wimp_config_iconbar_flipped(void) { return false; }
+void wimp_icon_drop_sprites(wimp_win_t *w) { (void)w; }
+void wimp_icon_hold_text(wimp_win_t *w, unsigned i) { (void)w; (void)i; }
+bool wimp_iconise_button(void) { return false; }
+void wimp_input_window_gone(wimp_win_t *w) { (void)w; }
+void wimp_log(const char *f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); }
+void wimp_mark_screen(const wimp_box_t *b) { (void)b; }
+void wimp_mark_window(wimp_win_t *w, const wimp_box_t *b) { (void)w; (void)b; }
+void wimp_nocaret(wimp_win_t *w) { (void)w; }
+void wimp_open_flush(void) {}
+void wimp_open_mark(wimp_win_t *w) { (void)w; }
+void wimp_region_add(wimp_region_t *r, const wimp_box_t *b) { (void)r; (void)b; }
+const wimp_box_t *wimp_region_box(int at) { static wimp_box_t b; (void)at; return &b; }
+void wimp_region_clear(wimp_region_t *r) { *r = REGION_NONE; }
+void wimp_region_copy(wimp_region_t *to, wimp_region_t from) { (void)from; *to = REGION_NONE; }
+bool wimp_region_empty(wimp_region_t r) { (void)r; return true; }
+int wimp_region_first(wimp_region_t r) { (void)r; return REGION_NONE; }
+void wimp_region_intersect_box(wimp_region_t *r, const wimp_box_t *b) { (void)r; (void)b; }
+int wimp_region_next(int at) { (void)at; return REGION_NONE; }
+void wimp_region_subtract(wimp_region_t *r, const wimp_box_t *b) { (void)r; (void)b; }
+void wimp_region_subtract_region(wimp_region_t *r, wimp_region_t l) { (void)r; (void)l; }
+bool wimp_region_take(wimp_region_t *r, wimp_box_t *o) { (void)r; (void)o; return false; }
+void wimp_region_translate(wimp_region_t r, int32_t x, int32_t y) { (void)r; (void)x; (void)y; }
+void wimp_screen_box(wimp_box_t *b) { b->x0 = 0; b->y0 = 0; b->x1 = 3840; b->y1 = 2160; }
+const void *wimp_sprites_bad_area(const char **w) { (void)w; return NULL; }
+bool wimp_task_anyone_wants(uint32_t a) { (void)a; return false; }
+unsigned wimp_task_broadcast(uint32_t r, const void *b, size_t n) { (void)r; (void)b; (void)n; return 0; }
+void wimp_task_bye(uint32_t a) { (void)a; }
+wimp_task_t *wimp_task_calling(void) { return NULL; }
+void wimp_task_wake(wimp_task_t *t) { (void)t; }
+unsigned wimp_text_width(const char *s) { return 16u * (unsigned)strlen(s); }
+uint32_t wimp_threed_flags(void) { return 0; }
+const char *wimp_valid_command(const char *v, char l) { (void)v; (void)l; return NULL; }
