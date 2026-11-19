@@ -37,7 +37,7 @@ LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
 
-all: $(WORK)/VNCServer
+all: $(WORK)/VNCServer $(WORK)/VNCDisplay
 
 headers:
 	$(call link_headers,$(WORK)/inc)
@@ -82,7 +82,33 @@ $(WORK)/VNCServer.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 $(WORK)/VNCServer: $(WORK)/VNCServer.elf | tools
 	$(BIN)/modlink -o $@ $<
 
+# VNCDisplay: the same sources with VNC_DISPLAY, c.display in place of
+# c.screen and c.planes (Doc.Plans.Displays, "The test driver"), in a
+# directory of their own; VNCServer's Messages, which it reads from
+# VNCServer's ResourceFS files.
+DOBJ     := $(WORK)/od
+DSOURCES := module net rfb display encode deflate des input pool
+DOBJECTS := $(DOBJ)/VNCDisplayHdr.o $(addprefix $(DOBJ)/,$(addsuffix .o,$(DSOURCES)))
+
+$(DOBJ)/VNCDisplayHdr.s $(DOBJ)/VNCDisplayHdr.h &: cmhg/VNCDisplayHdr VersionNum | tools libraries
+	@mkdir -p $(DOBJ)
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(DOBJ)/VNCDisplayHdr.s -d $(DOBJ)/VNCDisplayHdr.h cmhg/VNCDisplayHdr
+
+$(DOBJ)/VNCDisplayHdr.o: $(DOBJ)/VNCDisplayHdr.s
+	$(AS) -o $@ $<
+
+$(DOBJ)/%.o: c/% $(DOBJ)/VNCDisplayHdr.h | libraries headers
+	$(CC) $(CFLAGS) -DVNC_DISPLAY -I$(DOBJ) -x c -c -o $@ $<
+
+$(WORK)/VNCDisplay.elf: $(DOBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
+	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(DOBJECTS) $(LIBRARIES) \
+	      $(LIBGCC)
+
+$(WORK)/VNCDisplay: $(WORK)/VNCDisplay.elf | tools
+	$(BIN)/modlink -o $@ $<
+
 -include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(DOBJ)/*.d)
 
 clean:
 	rm -rf $(WORK)

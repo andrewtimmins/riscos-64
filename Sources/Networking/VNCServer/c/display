@@ -1,0 +1,578 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* display: VNCDisplay's screen, which is a display of its own
+ * (Doc.Plans.Displays, "The test driver").  VNCDisplay is VNCServer's
+ * sources built a second time with VNC_DISPLAY (GNUmakefile), with this
+ * file in place of c.screen: where VNCServer shows a viewer the primary
+ * display, VNCDisplay is a display driver whose only head has no scan-out,
+ * and whose picture is what a VNC viewer is sent.  It is the same shape a
+ * USB DisplayLink driver will be (Doc.Plans.Displays 3.4, 6.2): a
+ * framestore of its own that nothing reads by itself, given the
+ * rectangles that changed.
+ *
+ * As a driver (Doc.Interface.Graphics): OS_ScreenMode 64 at the module's
+ * start; OS_ScreenMode 65 when *VNCDisplay Start listens and 66 when it
+ * stops, so the display comes and goes with the server (a hot-plug).
+ * 5.30's StartDriver makes it current only if no driver is, so beside
+ * BCMVideo it is a further display, never the primary.  It answers, for
+ * its head 0 only:
+ *
+ *   GraphicsV 8   DisplayFeatures: NeedsDamage (bit 7, provisional), a
+ *                 pointer of its own (bit 1), no VSync (bit 4); 32 bpp
+ *   GraphicsV 9   its framestore
+ *   GraphicsV 18  ReadInfo
+ *   GraphicsV 35  HeadFeatures (provisional): connected and removable,
+ *                 its name, its mode as a VIDC list type 3
+ *   GraphicsV 19, 2  VetMode2 and SetMode: any size up to 2048 by 2048
+ *                 at 32 bpp; a new size is a new framestore
+ *   GraphicsV 33  Damage (provisional): the rectangles copied in at once
+ *                 (bit 0) from the pixels the Wimp composed
+ *   GraphicsV 5   UpdatePointer: the pointer, drawn into what is sent,
+ *                 since the viewer's own cursor is wherever the viewer's
+ *                 mouse is, not where the desktop's pointer is
+ *   GraphicsV 10, 11  the pointer's colours (type 2)
+ *
+ * Pixels are &00BBGGRR, the Wimp's buffers' format (sprite type 6). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "vnc.h"
+
+#define GV_SETMODE          2u
+#define GV_SET_BLANK        4u
+#define GV_UPDATE_POINTER   5u
+#define GV_DISPLAY_FEATURES 8u
+#define GV_FRAMESTORE       9u
+#define GV_WRITE_PALETTE   10u
+#define GV_WRITE_PALETTES  11u
+#define GV_READ_INFO       18u
+#define GV_VET_MODE2       19u
+#define GV_DAMAGE          33u              /* provisional (Doc.Plans.Displays 3.1) */
+#define GV_HEAD_FEATURES   35u              /* provisional */
+
+#define FEATURE_HARDWARE_POINTER (1u << 1)
+#define FEATURE_NO_VSYNC         (1u << 4)
+#define FEATURE_NEEDS_DAMAGE     (1u << 7)  /* provisional */
+
+#define DEFAULT_WIDTH  1280u
+#define DEFAULT_HEIGHT 1024u
+#define MOST           2048u
+
+screen_t vnc_screen;
+
+static const char module_name[] = "VNCDisplay";
+static const char head_name[] = "VNC display";
+
+/* A VIDC list type 3 (Kernel hdr.VIDCList): what GraphicsV 35 says the
+ * head is showing. */
+typedef struct {
+  uint32_t type, depth;
+  uint32_t hsw, hbp, hlb, hds, hrb, hfp;
+  uint32_t vsw, vbp, vtb, vds, vbb, vfp;
+  uint32_t pixel_rate, sync_polarity;
+  int32_t  control[2];
+} vidc3_t;
+
+static struct {
+  bool      registered, started;
+  unsigned  driver;                         /* OS_ScreenMode 64's */
+  uint8_t  *fb;                             /* the framestore, width * height * 4 */
+  unsigned  width, height;
+  vidc3_t   mode;
+  /* What changed since the last look, pixels from the top left,
+   * inclusive (left past right: nothing). */
+  int       dx0, dy0, dx1, dy1;
+  unsigned  seq;
+  /* The pointer: on, where its top left is, its shape and colours. */
+  bool      ptr_on, ptr_have;
+  int       px, py;
+  uint8_t   shape[32][32];                  /* 0 transparent, 1 to 3 */
+  uint32_t  colour[4];                      /* &BBGGRRxx */
+  int       drawn_x, drawn_y;               /* where cur has it, or -1000 */
+  bool      drawn;
+  volatile bool resized;
+} d = { .drawn_x = -1000, .colour = { 0, 0x00FFFF00u, 0x99000000u, 0x0000FF00u } };
+
+static volatile int held;
+
+static uint64_t lock(void)
+{
+  uint64_t daif;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #3" : "=r"(daif) : : "memory");
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  return daif;
+}
+
+static void unlock(uint64_t daif)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+static void damage(int x0, int y0, int x1, int y1)
+{
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > (int)d.width - 1) x1 = (int)d.width - 1;
+  if (y1 > (int)d.height - 1) y1 = (int)d.height - 1;
+  if (x0 > x1 || y0 > y1)
+    return;
+  if (d.dx0 > d.dx1) {
+    d.dx0 = x0; d.dy0 = y0; d.dx1 = x1; d.dy1 = y1;
+    return;
+  }
+  if (x0 < d.dx0) d.dx0 = x0;
+  if (y0 < d.dy0) d.dy0 = y0;
+  if (x1 > d.dx1) d.dx1 = x1;
+  if (y1 > d.dy1) d.dy1 = y1;
+}
+
+/* A framestore of this size, black; the old one given back. */
+static bool make_fb(unsigned width, unsigned height)
+{
+  uint8_t *fb = calloc((size_t)width * height, 4);
+  uint8_t *old;
+  uint64_t daif;
+
+  if (fb == NULL)
+    return false;
+  daif = lock();
+  old = d.fb;
+  d.fb = fb;
+  d.width = width;
+  d.height = height;
+  memset(&d.mode, 0, sizeof d.mode);
+  d.mode.type = 3;
+  d.mode.depth = 5;
+  d.mode.hds = width;
+  d.mode.vds = height;
+  d.mode.control[0] = -1;
+  d.dx0 = 0; d.dy0 = 0; d.dx1 = (int)width - 1; d.dy1 = (int)height - 1;
+  d.resized = true;
+  unlock(daif);
+  free(old);
+  return true;
+}
+
+/* --- the driver ------------------------------------------------------------ */
+
+void display_initialise(void)
+{
+  long number = -1;
+
+  if (!make_fb(DEFAULT_WIDTH, DEFAULT_HEIGHT))
+    return;
+  /* RegisterDriver: R1 the flags (0), R2 the module's title (Kernel
+   * s.vdu.vduswis:2833-2877). */
+  if (_swix(OS_ScreenMode, _INR(0, 2) | _OUT(0), 64L, 0L, module_name, &number) == NULL) {
+    d.driver = (unsigned)number;
+    d.registered = true;
+  }
+}
+
+void display_finalise(void)
+{
+  display_detach();
+  if (d.registered)
+    (void)_swix(OS_ScreenMode, _INR(0, 1), 67L, (long)d.driver);
+  d.registered = false;
+  free(d.fb);
+  d.fb = NULL;
+}
+
+/* *VNCDisplay Start: the head connected (StartDriver). */
+void display_attach(void)
+{
+  if (!d.registered || d.started)
+    return;
+  d.started = true;
+  if (_swix(OS_ScreenMode, _INR(0, 1), 65L, (long)d.driver) != NULL)
+    d.started = false;
+}
+
+/* *VNCDisplay Stop: gone (StopDriver). */
+void display_detach(void)
+{
+  if (!d.started)
+    return;
+  (void)_swix(OS_ScreenMode, _INR(0, 1), 66L, (long)d.driver);
+  d.started = false;
+}
+
+/* Where this display is on the canvas, OS units, and its eig factors:
+ * OS_ScreenMode 70 for the display that is this driver's head 0. */
+bool display_origin(long *x, long *y, unsigned *xeig, unsigned *yeig)
+{
+  long at = -1, next = -1, driver = -1;
+
+  while (_swix(OS_ScreenMode, _INR(0, 1) | _OUT(1) | _OUT(3), 69L, at, &next, &driver) == NULL &&
+         next >= 0) {
+    at = next;
+    if ((unsigned long)driver == d.driver) {
+      int32_t block[12];
+
+      if (_swix(OS_ScreenMode, _INR(0, 3), 70L, next, block, (long)sizeof block) != NULL)
+        return false;
+      *x = block[0];
+      *y = block[1];
+      *xeig = (unsigned)block[7];
+      *yeig = (unsigned)block[8];
+      return true;
+    }
+  }
+  return false;
+}
+
+int screen_graphicsv(_kernel_swi_regs *r)
+{
+  unsigned reason = (unsigned)r->r[4] & 0xFFFFu;
+  unsigned head = ((unsigned)r->r[4] >> 16) & 0xFFu;
+  uint64_t daif;
+
+  if (!d.registered || ((unsigned)r->r[4] >> 24) != d.driver || head != 0)
+    return 1;
+  switch (reason) {
+    case GV_DISPLAY_FEATURES:
+      r->r[0] = FEATURE_NEEDS_DAMAGE | FEATURE_HARDWARE_POINTER | FEATURE_NO_VSYNC;
+      r->r[1] = 1u << 5;                    /* 32 bits a pixel only */
+      r->r[2] = 16;
+      r->r[4] = 0;
+      return 0;
+
+    case GV_FRAMESTORE:
+      r->r[0] = (long)(uintptr_t)d.fb;
+      r->r[1] = (long)((size_t)d.width * d.height * 4u);
+      r->r[4] = 0;
+      return 0;
+
+    case GV_READ_INFO:
+      switch ((unsigned)r->r[0]) {
+        case 0: r->r[1] = 0x00010000; break;
+        case 1: r->r[1] = (long)(uintptr_t)module_name; break;
+        case 2: r->r[1] = (long)(uintptr_t)head_name; break;
+        case 3: r->r[1] = (long)(uintptr_t)"RFB 3.8 (RFC 6143)"; break;
+        default: return 1;
+      }
+      r->r[4] = 0;
+      return 0;
+
+    case GV_HEAD_FEATURES:
+      if (r->r[0] != 0)
+        return 1;
+      r->r[0] = 1 | 2;                      /* connected, removable */
+      r->r[1] = 0;
+      r->r[2] = (long)(uintptr_t)head_name;
+      r->r[3] = (long)(uintptr_t)&d.mode;
+      r->r[4] = 0;
+      return 0;
+
+    case GV_VET_MODE2: {
+      const vidc3_t *m = (const vidc3_t *)(uintptr_t)r->r[0];
+
+      r->r[0] = m != NULL && m->type == 3 && m->depth == 5 && m->hds >= 320 && m->vds >= 200 &&
+                m->hds <= MOST && m->vds <= MOST ? 2 : 0;   /* external framestore, or no */
+      r->r[4] = 0;
+      return 0;
+    }
+
+    case GV_SETMODE: {
+      const vidc3_t *m = (const vidc3_t *)(uintptr_t)r->r[0];
+
+      if (m != NULL && m->type == 3 && m->depth == 5 && m->hds >= 320 && m->vds >= 200 &&
+          m->hds <= MOST && m->vds <= MOST && (m->hds != d.width || m->vds != d.height))
+        (void)make_fb(m->hds, m->vds);
+      r->r[4] = 0;
+      return 0;
+    }
+
+    case GV_SET_BLANK:
+      r->r[4] = 0;
+      return 0;
+
+    case GV_DAMAGE: {
+      /* R0 flags (bit 0: copy now), R1 the rectangles (pixels from the
+       * top left, inclusive: x0, y0, x1, y1), R2 how many, R3 the pixels
+       * composed into, R5 their pitch. */
+      const int32_t *rect = (const int32_t *)(uintptr_t)r->r[1];
+      unsigned       n = (unsigned)r->r[2];
+      const uint8_t *from = (const uint8_t *)(uintptr_t)r->r[3];
+      size_t         pitch = (size_t)r->r[5];
+
+      daif = lock();
+      for (unsigned i = 0; i < n && from != NULL && d.fb != NULL; i++, rect += 4) {
+        int x0 = rect[0], y0 = rect[1], x1 = rect[2], y1 = rect[3];
+
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > (int)d.width - 1) x1 = (int)d.width - 1;
+        if (y1 > (int)d.height - 1) y1 = (int)d.height - 1;
+        if ((size_t)(x1 + 1) * 4u > pitch)
+          x1 = (int)(pitch / 4u) - 1;
+        for (int y = y0; y <= y1 && x0 <= x1; y++)
+          memcpy(d.fb + ((size_t)y * d.width + (size_t)x0) * 4u,
+                 from + (size_t)y * pitch + (size_t)x0 * 4u, (size_t)(x1 - x0 + 1) * 4u);
+        damage(x0, y0, x1, y1);
+      }
+      r->r[0] = ++d.seq;
+      unlock(daif);
+      r->r[4] = 0;
+      return 0;
+    }
+
+    case GV_UPDATE_POINTER: {
+      /* R0 bit 0 on, bit 1 a new shape; R1, R2 its top left in this
+       * display's pixels; R3 the shape: width in bytes, height, six bytes
+       * of padding, its address (Video.Render.VDU c.pointer). */
+      const struct {
+        uint8_t  width, height, padding[6];
+        uint64_t logical, physical;
+      }       *shape = (const void *)(uintptr_t)r->r[3];
+      unsigned flags = (unsigned)r->r[0];
+
+      daif = lock();
+      if ((flags & 2u) != 0 && shape != NULL && shape->logical != 0) {
+        const uint8_t *bits = (const uint8_t *)(uintptr_t)shape->logical;
+        unsigned       tall = shape->height > 32 ? 32u : shape->height;
+        unsigned       wide = shape->width > 8 ? 8u : shape->width;
+
+        memset(d.shape, 0, sizeof d.shape);
+        for (unsigned row = 0; row < tall; row++)
+          for (unsigned col = 0; col < wide * 4u; col++)
+            d.shape[row][col] = (uint8_t)((bits[row * shape->width + col / 4u] >>
+                                           ((col % 4u) * 2u)) & 3u);
+        d.ptr_have = true;
+      }
+      if (d.ptr_on)
+        damage(d.px, d.py, d.px + 31, d.py + 31);
+      d.ptr_on = (flags & 1u) != 0;
+      d.px = (int)r->r[1];
+      d.py = (int)r->r[2];
+      if (d.ptr_on)
+        damage(d.px, d.py, d.px + 31, d.py + 31);
+      unlock(daif);
+      r->r[4] = 0;
+      return 0;
+    }
+
+    case GV_WRITE_PALETTE:
+    case GV_WRITE_PALETTES:
+      if (r->r[0] != 2)
+        return 1;
+      daif = lock();
+      if (reason == GV_WRITE_PALETTE) {
+        if ((uint64_t)r->r[2] < 4u)
+          d.colour[r->r[2]] = (uint32_t)r->r[1];
+      } else {
+        const uint32_t *c = (const uint32_t *)(uintptr_t)r->r[1];
+
+        for (uint64_t i = 0; i < (uint64_t)r->r[3]; i++)
+          if ((uint64_t)r->r[2] + i < 4u)
+            d.colour[r->r[2] + i] = c[i];
+      }
+      if (d.ptr_on)
+        damage(d.px, d.py, d.px + 31, d.py + 31);
+      unlock(daif);
+      r->r[4] = 0;
+      return 0;
+
+    default:
+      return 1;
+  }
+}
+
+/* --- the screen, as c.rfb asks for it (h.vnc) ------------------------------- */
+
+_kernel_oserror *screen_open(void)
+{
+  screen_t *s = &vnc_screen;
+  uint64_t  daif;
+
+  screen_close();
+  daif = lock();
+  s->width = d.width;
+  s->height = d.height;
+  d.resized = false;
+  d.dx0 = 0; d.dy0 = 0; d.dx1 = (int)d.width - 1; d.dy1 = (int)d.height - 1;
+  unlock(daif);
+  s->bytes = 4;
+  s->rgb_order = false;
+  s->xeig = s->yeig = 1;
+  s->tiles_x = (s->width + TILE - 1) / TILE;
+  s->tiles_y = (s->height + TILE - 1) / TILE;
+  s->cur = calloc((size_t)s->width * s->height, 4);
+  s->shadow = calloc((size_t)s->width * s->height, 4);
+  s->dirty = calloc((size_t)s->tiles_x * s->tiles_y, 1);
+  if (s->cur == NULL || s->shadow == NULL || s->dirty == NULL) {
+    screen_close();
+    return vnc_error(3, "NoMem:VNCServer has no memory for the screen", NULL);
+  }
+  memset(s->dirty, 1, (size_t)s->tiles_x * s->tiles_y);
+  d.drawn = false;
+  s->known = true;
+  screen_refresh();
+  memset(s->dirty, 1, (size_t)s->tiles_x * s->tiles_y);
+  return NULL;
+}
+
+void screen_close(void)
+{
+  screen_t *s = &vnc_screen;
+
+  free(s->cur);
+  free(s->shadow);
+  free(s->dirty);
+  s->cur = s->shadow = s->dirty = NULL;
+  s->known = false;
+}
+
+bool screen_mode_changed(void)
+{
+  return __atomic_load_n(&d.resized, __ATOMIC_ACQUIRE);
+}
+
+void screen_note_mode_change(void)
+{
+}
+
+static uint32_t rgb_of(uint32_t c)     /* &BBGGRRxx to &00BBGGRR */
+{
+  return c >> 8;
+}
+
+/* What changed copied from the framestore into cur, the pointer drawn
+ * over it, and each tile it touched compared with what the viewer was
+ * sent. */
+void screen_refresh(void)
+{
+  screen_t *s = &vnc_screen;
+  int       x0, y0, x1, y1;
+  uint64_t  daif;
+
+  if (!s->known)
+    return;
+  daif = lock();
+  if (d.resized || d.width != s->width || d.height != s->height) {
+    unlock(daif);
+    return;                                 /* screen_mode_changed: opened again */
+  }
+  x0 = d.dx0; y0 = d.dy0; x1 = d.dx1; y1 = d.dy1;
+  d.dx0 = 1; d.dx1 = 0;
+  if (x0 <= x1) {
+    for (int y = y0; y <= y1; y++)
+      memcpy(s->cur + ((size_t)y * s->width + (size_t)x0) * 4u,
+             d.fb + ((size_t)y * s->width + (size_t)x0) * 4u, (size_t)(x1 - x0 + 1) * 4u);
+    /* The pointer, where it is now and if it is on. */
+    if (d.ptr_on && d.ptr_have) {
+      for (int row = 0; row < 32; row++)
+        for (int col = 0; col < 32; col++) {
+          int      x = d.px + col, y = d.py + row;
+          unsigned v = d.shape[row][col];
+
+          if (v == 0 || x < x0 || y < y0 || x > x1 || y > y1)
+            continue;
+          {
+            uint32_t p = rgb_of(d.colour[v]);
+            uint8_t *at = s->cur + ((size_t)y * s->width + (size_t)x) * 4u;
+
+            at[0] = (uint8_t)p;
+            at[1] = (uint8_t)(p >> 8);
+            at[2] = (uint8_t)(p >> 16);
+            at[3] = 0;
+          }
+        }
+    }
+  }
+  unlock(daif);
+  if (x0 > x1)
+    return;
+  for (unsigned ty = (unsigned)y0 / TILE; ty <= (unsigned)y1 / TILE; ty++)
+    for (unsigned tx = (unsigned)x0 / TILE; tx <= (unsigned)x1 / TILE; tx++) {
+      uint8_t *dt = &s->dirty[ty * s->tiles_x + tx];
+      unsigned left = tx * TILE, top = ty * TILE;
+      unsigned w = s->width - left < TILE ? s->width - left : TILE;
+      unsigned h = s->height - top < TILE ? s->height - top : TILE;
+
+      if (*dt)
+        continue;
+      for (unsigned y = top; y < top + h; y++) {
+        size_t at = ((size_t)y * s->width + left) * 4u;
+
+        if (memcmp(s->cur + at, s->shadow + at, (size_t)w * 4u) != 0) {
+          *dt = 1;
+          break;
+        }
+      }
+    }
+}
+
+void screen_native_format(pixfmt_t *f)
+{
+  memset(f, 0, sizeof *f);
+  f->true_colour = true;
+  f->bpp = 32;
+  f->depth = 24;
+  f->red_max = f->green_max = f->blue_max = 255;
+  f->green_shift = 8;
+  f->red_shift = 0;
+  f->blue_shift = 16;
+}
+
+void screen_rgb(const uint8_t *pixel, unsigned *r, unsigned *g, unsigned *b)
+{
+  *r = pixel[0];
+  *g = pixel[1];
+  *b = pixel[2];
+}
+
+bool screen_news(void)
+{
+  bool news;
+
+  if (!vnc_screen.known)
+    return false;
+  news = __atomic_load_n(&d.resized, __ATOMIC_ACQUIRE) ||
+         __atomic_load_n(&d.dx0, __ATOMIC_RELAXED) <= __atomic_load_n(&d.dx1, __ATOMIC_RELAXED);
+  return news;
+}
+
+/* The pointer is drawn into the picture (above), so the viewer is given
+ * no cursor of its own to draw. */
+bool screen_cursor_seq(unsigned *seq)
+{
+  *seq = 0;
+  return false;
+}
+
+bool screen_cursor(cursor_t *out)
+{
+  (void)out;
+  return false;
+}
+
+void screen_palette_check(void)
+{
+}
