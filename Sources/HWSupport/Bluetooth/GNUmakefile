@@ -100,7 +100,7 @@ $(WORK)/SetupTask: $(OBJ)/sdk/setup.o $(SDK_LIBC)
 $(WORK)/Setup,e1f: $(WORK)/SetupTask
 	$(CROSS)strip -o $@ $<
 
-$(WORK)/Templates $(WORK)/Sprites,ff9 &: Desktop/mkres $(wildcard Desktop/Art/*.png)
+$(WORK)/Templates $(WORK)/Sprites,ff9 &: Desktop/mkres $(wildcard Desktop/Art/*.png) ../../../Tools/mk/wimpgrid.py
 	@mkdir -p $(WORK)
 	@python3 Desktop/mkres $(WORK)/Templates $(WORK)/Sprites,ff9 > /dev/null
 

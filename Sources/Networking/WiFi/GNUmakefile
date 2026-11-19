@@ -85,7 +85,7 @@ $(WORK)/WiFiSetup,e1f: $(WORK)/SetupTask
 $(WORK)/WiFiApp,e1f: $(WORK)/WiFiTask
 	$(CROSS)strip -o $@ $<
 
-$(WORK)/Templates $(WORK)/Sprites,ff9 &: mkapp
+$(WORK)/Templates $(WORK)/Sprites,ff9 &: mkapp ../../../Tools/mk/wimpgrid.py
 	@mkdir -p $(WORK)
 	@python3 mkapp $(WORK)/Templates $(WORK)/Sprites,ff9 > /dev/null
 
