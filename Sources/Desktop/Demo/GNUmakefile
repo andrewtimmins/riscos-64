@@ -90,6 +90,13 @@ $(WORK)/SMPTask: $(OBJ)/sdk/smpdemo.o $(OBJ)/sdk/smpwork.o $(SDK_LIBC)
 $(WORK)/SMPDemo,e1f: $(WORK)/SMPTask
 	$(CROSS)strip -o $@ $<
 
+# The surface demo (*WimpDemo Surface): c.surfdemo.
+$(WORK)/SurfTask: $(OBJ)/sdk/surfdemo.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/surfdemo.o
+
+$(WORK)/SurfDemo,e1f: $(WORK)/SurfTask
+	$(CROSS)strip -o $@ $<
+
 $(WORK)/TmplTask: $(OBJ)/sdk/tmpldemo.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/tmpldemo.o
 
@@ -115,6 +122,7 @@ RES_FILES :=
 RES_EXTRA := $(WORK)/WimpDemo,e1f Resources.WimpDemo.WimpDemo \
              $(WORK)/TmplDemo,e1f Resources.WimpDemo.TmplDemo \
              $(WORK)/SMPDemo,e1f Resources.WimpDemo.SMPDemo \
+             $(WORK)/SurfDemo,e1f Resources.WimpDemo.SurfDemo \
              $(WORK)/Templates Resources.WimpDemo.Templates
 # !Example is no longer carried in the ROM (Andy, 12/11/2026: "can we not
 # have these in rom/firmware but on the sd card instead"): it is built here

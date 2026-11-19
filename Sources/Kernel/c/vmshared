@@ -1,0 +1,176 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* OS_VM 8 and 9: a file's pages mapped for privileged code (h.vm,
+ * Doc.Plans.Wayland 4).
+ *
+ * The Wimp reads the pixels a Wayland client put in a shared-memory file
+ * (wl_shm's pool, a memfd) from whichever task's SWI the compositor is
+ * running in, so the pages cannot be in any one task's private range.
+ * They are mapped here instead, in a region of the kernel's half of the
+ * address space (h.memmap, SHAREDMAP_BASE) that is the same in every
+ * address space and that no program can reach: read-write at EL1, never
+ * executable.  Each page is the page cache's page (c.pagecache), held
+ * with a reference so that it is never freed while mapped (truncating the
+ * file zeroes it and frees nothing), and the file's node is held too.
+ *
+ * A mapping is its maker's, not the task's whose descriptor it was: it
+ * lasts until OS_VM 9, whatever becomes of that task.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "descriptor.h"
+#include "kmessages.h"
+#include "memmap.h"
+#include "mmu.h"
+#include "pagecache.h"
+#include "pages.h"
+#include "process.h"
+#include "spinlock.h"
+#include "vfscore.h"
+#include "vm.h"
+#include "vspace.h"
+
+#define O_ACCMODE_BITS 3
+#define O_WRONLY_BITS  1
+
+typedef struct shared_map {
+  struct shared_map *next;
+  uint64_t           va;          /* the first page */
+  uint64_t           pages;
+  uint64_t           first;       /* the file's page index at va */
+  struct vfs_node   *node;
+  uint64_t           handle;
+} shared_map_t;
+
+static uint8_t      map_bitmap[SHAREDMAP_SIZE / PAGE_SIZE / 8];
+static vspace_t     map_space = { "files mapped for privileged code", SHAREDMAP_BASE,
+                                  SHAREDMAP_SIZE / PAGE_SIZE, map_bitmap, 0, SPINLOCK_INIT };
+static spinlock_t   maps_lock = SPINLOCK_INIT;
+static shared_map_t *maps;
+static uint64_t     next_handle = 1;
+
+/* The pages held so far let go, the addresses unmapped and given back. */
+static void undo(shared_map_t *m, uint64_t mapped)
+{
+  if (mapped != 0)
+    mmu_unmap(m->va, mapped * PAGE_SIZE);
+  for (uint64_t i = 0; i < mapped; i++)
+    pagecache_release(m->node, m->first + i);
+  vspace_free(&map_space, m->va, m->pages);
+  vfs_node_put(m->node);
+  system_heap_free(m);
+}
+
+const os_error_t *vm_map_shared(process_t *p, unsigned fd, uint64_t offset, uint64_t length,
+                                uint64_t *address, uint64_t *handle)
+{
+  struct vfs_node  *node = NULL;
+  shared_map_t     *m;
+  const os_error_t *e;
+  vfs_attr_t        attr;
+  int64_t           flags;
+  uint64_t          first, last, state;
+
+  if (length == 0 || offset + length < offset)
+    return kernel_error(0x4E6, "VMBadReason:Bad OS_VM call");
+  if ((e = descriptor_node(p, fd, &node)) != NULL)
+    return e;
+  flags = descriptor_flags(p, fd);
+  if (flags < 0 || (flags & O_ACCMODE_BITS) == O_WRONLY_BITS) {
+    vfs_node_put(node);
+    return kernel_error(0x492, "VMNoAccess:That descriptor is not open for that mapping");
+  }
+  if (node->mount->driver->open != NULL) {        /* as c.vm, mapping_allowed */
+    e = kernel_error(0x4E7, "VMNotMappable:%0 does not offer its files' pages",
+                     node->mount->fs);
+    vfs_node_put(node);
+    return e;
+  }
+  /* All of it inside the file as it is now. */
+  if ((e = vfs_get_attr(node, &attr)) != NULL || offset + length > attr.size) {
+    vfs_node_put(node);
+    return e != NULL ? e : kernel_error(0x4E1, "VMBadRange:&%0 is not in this task's "
+                                               "private range", offset + length);
+  }
+  first = offset / PAGE_SIZE;
+  last = (offset + length + PAGE_SIZE - 1) / PAGE_SIZE;
+  if ((m = system_heap_claim(sizeof *m)) == NULL) {
+    vfs_node_put(node);
+    return kernel_error(0x184, "NoSpace:Not enough memory");
+  }
+  m->pages = last - first;
+  m->first = first;
+  m->node = node;                                 /* the descriptor's count, now ours */
+  if ((m->va = vspace_alloc(&map_space, m->pages)) == 0) {
+    vfs_node_put(node);
+    system_heap_free(m);
+    return kernel_error(0x4E3, "VMNoRoom:There is no room in the private range for %0 "
+                               "bytes", length);
+  }
+  for (uint64_t i = 0; i < m->pages; i++) {
+    uint64_t pa = 0;
+
+    if (pagecache_get(node, first + i, &pa) != NULL || pa == 0) {
+      undo(m, i);
+      return kernel_error(0x184, "NoSpace:Not enough memory");
+    }
+    mmu_map_data(NULL, m->va + i * PAGE_SIZE, pa, PAGE_SIZE);
+  }
+  state = spinlock_acquire(&maps_lock);
+  m->handle = next_handle++;
+  m->next = maps;
+  maps = m;
+  spinlock_release(&maps_lock, state);
+  *address = m->va + (offset % PAGE_SIZE);
+  *handle = m->handle;
+  return NULL;
+}
+
+const os_error_t *vm_unmap_shared(uint64_t handle)
+{
+  uint64_t      state = spinlock_acquire(&maps_lock);
+  shared_map_t **at = &maps, *m;
+
+  while (*at != NULL && (*at)->handle != handle)
+    at = &(*at)->next;
+  m = *at;
+  if (m != NULL)
+    *at = m->next;
+  spinlock_release(&maps_lock, state);
+  if (m == NULL)
+    return kernel_error(0x4E4, "VMNotReserved:Those addresses are not reserved");
+  undo(m, m->pages);
+  return NULL;
+}
+
+/* How many mappings there are and how many pages they hold (the
+ * self-test, c.testmemory). */
+void vm_shared_count(uint64_t *count, uint64_t *pages)
+{
+  uint64_t state = spinlock_acquire(&maps_lock);
+
+  *count = *pages = 0;
+  for (const shared_map_t *m = maps; m != NULL; m = m->next) {
+    (*count)++;
+    *pages += m->pages;
+  }
+  spinlock_release(&maps_lock, state);
+}
