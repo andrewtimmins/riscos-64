@@ -18,8 +18,10 @@
 # repository's tester and makes !Unix for a card image (pkg --root).
 #
 #   gmake          work/pkg,e1f for the machine: CLib (Tools.mk.sdk/mk),
-#                  with libcurl, OpenSSL and liblzma as ports/mkunix stages
-#                  them (PORTS_STAGE, its <work>/stage)
+#                  with libcurl, OpenSSL, liblzma and zlib from a sysroot of
+#                  the ports' -dev packages: SYSROOT=<dir>, or work/sysroot
+#                  extracted from curl-dev, openssl-dev, xz-dev and zlib-dev
+#                  in PKGS (default ../work/pkgs, mkpkg's)
 #   gmake host     work/host/pkg, on the host's libcurl, libcrypto and liblzma
 #   gmake test     the host's unit tests (test/unit) and the transaction
 #                  tests (test/run: packages made and signed there, installed,
@@ -29,40 +31,64 @@
 include ../../../Tools/mk/aarch64.mk
 include ../../../Tools/mk/sdk.mk
 
-WORK      := work
+# PKG_WORK (where everything is made) and SYSROOT may come from the
+# environment, as the pkg recipe gives them: on the command line make would
+# pass them on to the SDK's own make as well.
+PKG_WORK  ?= work
+WORK      := $(PKG_WORK)
 OBJ       := $(WORK)/o
 SOURCES   := util control version manifest archive sig context db repo rpk resolve txn main
 LIBSRC    := $(filter-out main,$(SOURCES))
 HEADERS   := $(wildcard h/*)
 
-# Where ports/mkunix staged its libraries (<work>/stage): libcurl, libssl,
-# libcrypto, liblzma and libz, and their headers in usr/include.
-PORTS_STAGE ?=
+# The sysroot: usr/include and usr/lib holding libcurl, libssl, libcrypto,
+# liblzma and libz, as mkpkg's sysroot for a recipe holds its makedepends.
+# SYSROOT=<dir> uses one already made (the pkg recipe passes $sysroot);
+# otherwise work/sysroot is made from the -dev packages in PKGS.
+PKGS        ?= ../work/pkgs
+DEVPKGS     := curl-dev openssl-dev xz-dev zlib-dev
+ifeq ($(SYSROOT),)
+SYSROOT     := $(WORK)/sysroot
+SYSROOT_DEP := $(WORK)/sysroot/.made
+endif
 STAGE_LIBS  := curl ssl crypto lzma z
 
-.PHONY: all host test clean headers stage-check
+.PHONY: all host test clean headers sysroot-check
 .SECONDARY:
 
 all: $(WORK)/pkg,e1f
 
 headers:
 	@mkdir -p $(WORK)/inc
-	@for h in $(notdir $(HEADERS)); do ln -sf ../../h/$$h $(WORK)/inc/$$h.h; done
+	@for h in $(notdir $(HEADERS)); do ln -sf $(CURDIR)/h/$$h $(WORK)/inc/$$h.h; done
 
-stage-check:
-	@test -n "$(PORTS_STAGE)" -a -e "$(PORTS_STAGE)/usr/lib/liblzma.a" || \
-	  { echo "pkg: gmake PORTS_STAGE=<ports/mkunix work>/stage (it needs libcurl, OpenSSL and liblzma from there)"; exit 1; }
+# The newest package of each name in PKGS, extracted by rpk.py (which
+# checks every file against the package's Files as it writes it).
+newest = ls $(PKGS)/$(1)-[0-9]*.rpk 2>/dev/null | sort -V | tail -1
+
+$(WORK)/sysroot/.made: $(wildcard $(addprefix $(PKGS)/,$(addsuffix -[0-9]*.rpk,$(DEVPKGS))))
+	@for p in $(DEVPKGS); do test -n "$$($(call newest,$$p))" || \
+	  { echo "pkg: no $$p package in $(PKGS) (./mkpkg curl xz zlib, or gmake PKGS=<dir> or SYSROOT=<dir>)"; exit 1; }; done
+	rm -rf $(WORK)/sysroot
+	@mkdir -p $(WORK)/sysroot
+	@for p in $(DEVPKGS); do f=$$($(call newest,$$p)); echo "pkg: sysroot: $$(basename $$f)"; \
+	  python3 -I ../lib/rpk.py extract $$f $(WORK)/sysroot || exit 1; done
+	@touch $@
+
+sysroot-check: $(SYSROOT_DEP)
+	@test -e "$(SYSROOT)/usr/lib/liblzma.a" -a -e "$(SYSROOT)/usr/lib/libcurl.a" || \
+	  { echo "pkg: $(SYSROOT) has no liblzma.a or libcurl.a (curl-dev, openssl-dev, xz-dev, zlib-dev)"; exit 1; }
 
 # --- for the machine ---------------------------------------------------
 
-TCFLAGS := $(SDK_CFLAGS) -DPKG_RISCOS -I$(WORK)/inc -isystem $(PORTS_STAGE)/usr/include
+TCFLAGS := $(SDK_CFLAGS) -DPKG_RISCOS -I$(WORK)/inc -isystem $(SYSROOT)/usr/include
 
-$(OBJ)/%.o: c/% $(SDK_LIBC) | headers stage-check
+$(OBJ)/%.o: c/% $(SDK_LIBC) | headers sysroot-check
 	@mkdir -p $(OBJ)
 	$(CC) $(TCFLAGS) -x c -c -o $@ $<
 
-$(WORK)/pkg.elf: $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(SDK_LIBC) | stage-check
-	$(CC) $(SDK_LDFLAGS) -o $@ $(filter %.o,$^) -L$(PORTS_STAGE)/usr/lib \
+$(WORK)/pkg.elf: $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(SDK_LIBC) | sysroot-check
+	$(CC) $(SDK_LDFLAGS) -o $@ $(filter %.o,$^) -L$(SYSROOT)/usr/lib \
 	      $(addprefix -l,$(STAGE_LIBS))
 
 $(WORK)/pkg,e1f: $(WORK)/pkg.elf
