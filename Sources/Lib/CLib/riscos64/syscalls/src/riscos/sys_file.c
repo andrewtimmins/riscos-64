@@ -15,6 +15,8 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -33,7 +35,7 @@ enum {
 /* OS_Path's reasons used here. */
 enum { P_OPENAT = 6, P_STATAT = 7, P_CHANGEMODE = 14, P_CHANGEOWNER = 15, P_SETTIMES = 16,
        P_ACCESS = 18, P_GETXATTR = 20, P_SETXATTR = 21, P_LISTXATTR = 22,
-       P_REMOVEXATTR = 23, P_FILEMASK = 24 };
+       P_REMOVEXATTR = 23, P_FILEMASK = 24, P_SPACE = 25 };
 
 /* The flags OS_Path's Open and OS_Descriptor's makers know (Kernel
  * h.descriptor); they are Linux's AArch64 values. */
@@ -445,6 +447,63 @@ static long timerfd_set(long fd, long flags, const struct itimerspec *new, struc
 	return descriptor(D_TIMERSET, fd, first, interval, NULL);
 }
 
+/* statfs and fstatfs on OS_Path 25, Space (Kernel SWIs): the free space
+ * and size of the disc the object is on, the same the disc's driver gives
+ * FileSwitch's ReadFreeSpace64 (OS_FSControl 55), so there is nothing
+ * further to ask when it cannot say.  Blocks of 4 KB, all free ones
+ * available (no disc here keeps blocks back for root); no counts of
+ * files (FAT and ADFS have no inode table to count, as Linux's vfat
+ * gives 0).  What is on no disc (the root, /dev, a pipe, a socket) is a
+ * filing system of no size, as Linux's pseudo filing systems are; a disc
+ * whose driver cannot say is ENOSYS, as Linux's statfs is for a filing
+ * system with no statfs. */
+#define SPACE_BLOCK 4096u
+
+static unsigned long fs_magic(const char *fs)
+{
+	if (!strcmp(fs, "RAM")) return 0x01021994;       /* TMPFS_MAGIC: RAMFS is our tmpfs */
+	if (!strcmp(fs, "ADFS")) return 0xadf5;          /* ADFS_SUPER_MAGIC */
+	if (!strcmp(fs, "Proc")) return 0x9fa0;          /* PROC_SUPER_MAGIC */
+	if (!strcmp(fs, "Pipe")) return 0x50495045;      /* PIPEFS_MAGIC */
+	return 0x52495343;                               /* "RISC": any other filing system */
+}
+
+static long space(long fd, const char *name, struct statfs *st)
+{
+	unsigned char block[64];
+	uint64_t free_bytes, size, dev;
+	uint32_t flags, status;
+	char fs[17];
+	long r[10], err;
+
+	__riscos_regs(r);
+	r[0] = P_SPACE; r[1] = (long)name; r[2] = (long)block;
+	r[6] = name ? dirfd_of(fd) : fd;
+	if ((err = call(OS_Path, r)) < 0) return err;
+	memcpy(&free_bytes, block + 0, 8);
+	memcpy(&size, block + 8, 8);
+	memcpy(&flags, block + 16, 4);
+	memcpy(&status, block + 28, 4);
+	memcpy(fs, block + 32, 16);
+	fs[16] = 0;
+	memcpy(&dev, block + 48, 8);
+	*st = (struct statfs){ 0 };
+	st->f_bsize = SPACE_BLOCK;
+	st->f_frsize = SPACE_BLOCK;
+	st->f_namelen = 255;
+	st->f_flags = 0x20;                              /* ST_VALID, as Linux sets */
+	if (!(status & 2)) return 0;                     /* on no disc */
+	if (!(status & 1)) return -ENOSYS;
+	st->f_type = fs_magic(fs);
+	st->f_blocks = size / SPACE_BLOCK;
+	st->f_bfree = st->f_bavail = free_bytes / SPACE_BLOCK;
+	st->f_fsid.__val[0] = (int)(uint32_t)dev;
+	st->f_fsid.__val[1] = (int)(uint32_t)(dev >> 32);
+	if (flags & 1u) st->f_flags |= ST_RDONLY;        /* VFS_MOUNT_READ_ONLY */
+	if (flags & 0x20000000u) st->f_flags |= ST_NOSUID;   /* VFS_MOUNT_NOSUID */
+	return 0;
+}
+
 hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, long f)
 {
 	long r[10], made, err;
@@ -531,6 +590,12 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		 * sync() itself has no way to say it failed. */
 		(void)descriptor(D_SYNC, -1, 0, 0, NULL);
 		return 0;
+	case SYS_statfs:
+		if (!a) return -EFAULT;
+		return space(AT_FDCWD, (const char *)a, (struct statfs *)b);
+	case SYS_fstatfs:
+		if ((int)a < 0) return -EBADF;
+		return space(a, NULL, (struct statfs *)b);
 	case SYS_ioctl:
 		return io_control(a, (unsigned long)b, (void *)c);
 	case SYS_pipe2:
