@@ -84,6 +84,9 @@ UPSTREAM := $(shell find upstream -type f)
 KERNELLIB_HEADERS := kernel swis riscos swinums messages services vfs
 KERNELLIB_SOURCES := swi kernel swix messages
 OWN_HEADERS  := appspace filenames filetypes oserror osthread
+# Linux UAPI headers a port includes by name (include/linux/): constants
+# only, none of the kernel's calls.
+LINUX_HEADERS := input-event-codes.h
 OWN_SOURCES  := appspace filenames filetypes oserror osthread
 LAYER_OBJS   := $(addprefix $(OBJ)/kernellib_,$(addsuffix .o,$(KERNELLIB_SOURCES))) \
                 $(addprefix $(OBJ)/,$(addsuffix .o,$(OWN_SOURCES))) $(OBJ)/errnos.o
@@ -98,7 +101,7 @@ CFLAGS   := $(USE_SDK) -MMD -MP -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow \
 
 comma    := ,
 POSIX_TESTS := t_stdio t_malloc t_math t_printf t_setjmp t_dirent t_pthread t_time t_socket \
-               t_posix t_poll t_poll20 t_pollmix t_creds t_users t_unix t_statvfs
+               t_posix t_poll t_poll20 t_pollmix t_creds t_users t_unix t_statvfs t_fallocate
 
 .PHONY: all sdk tests ports clean install cxx FORCE
 .SECONDARY:
@@ -162,7 +165,7 @@ $(SDKDIR)/lib/libc.a: $(BUILD)/config.mak riscos64/riscos64.ld
 # Its headers beside musl's in the one directory.  A header of the layer
 # that musl also has would hide one of the two, so the build stops on one.
 $(SDK)/.headers: $(SDKDIR)/lib/libc.a $(addprefix $(KERNELLIB)/h/,$(KERNELLIB_HEADERS)) \
-                 $(addprefix riscos64/h/,$(OWN_HEADERS)) $(OS_SWIS) $(SWIGEN) GNUmakefile
+                 $(addprefix riscos64/h/,$(OWN_HEADERS)) $(addprefix riscos64/h/linux/,$(LINUX_HEADERS)) $(OS_SWIS) $(SWIGEN) GNUmakefile
 	@for h in $(KERNELLIB_HEADERS) $(OWN_HEADERS) swinums_os; do \
 	  if [ -e $(SDKDIR)/include/$$h.h ] && ! [ -e $@ ]; then \
 	    echo "CLib: musl has $$h.h too, which the RISC OS layer's would hide"; exit 1; \
@@ -170,6 +173,8 @@ $(SDK)/.headers: $(SDKDIR)/lib/libc.a $(addprefix $(KERNELLIB)/h/,$(KERNELLIB_HE
 	done
 	for h in $(KERNELLIB_HEADERS); do cp $(KERNELLIB)/h/$$h $(SDKDIR)/include/$$h.h; done
 	for h in $(OWN_HEADERS); do cp riscos64/h/$$h $(SDKDIR)/include/$$h.h; done
+	mkdir -p $(SDKDIR)/include/linux
+	for h in $(LINUX_HEADERS); do cp riscos64/h/linux/$$h $(SDKDIR)/include/linux/$$h; done
 	$(SWIGEN) -n $(SDKDIR)/include/swinums_os.h $(OS_SWIS)
 	touch $@
 

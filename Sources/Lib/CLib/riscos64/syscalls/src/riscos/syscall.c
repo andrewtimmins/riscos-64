@@ -14,7 +14,7 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 	case SYS_read: case SYS_write: case SYS_readv: case SYS_writev: case SYS_pread64:
 	case SYS_pwrite64: case SYS_preadv: case SYS_preadv2: case SYS_pwritev: case SYS_pwritev2:
 	case SYS_lseek: case SYS_close: case SYS_dup: case SYS_dup3: case SYS_fcntl:
-	case SYS_fstat: case SYS_newfstatat: case SYS_statfs: case SYS_fstatfs: case SYS_openat: case SYS_ftruncate: case SYS_truncate:
+	case SYS_fstat: case SYS_newfstatat: case SYS_statfs: case SYS_fstatfs: case SYS_openat: case SYS_ftruncate: case SYS_truncate: case SYS_fallocate:
 	case SYS_fsync: case SYS_fdatasync: case SYS_syncfs: case SYS_sync: case SYS_ioctl:
 	case SYS_pipe2: case SYS_faccessat: case SYS_faccessat2: case SYS_fchmodat:
 	case SYS_fchmodat2: case SYS_fchownat: case SYS_fchmod: case SYS_fchown:

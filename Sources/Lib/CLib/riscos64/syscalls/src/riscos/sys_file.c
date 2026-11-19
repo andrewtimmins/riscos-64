@@ -569,6 +569,22 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		/* Not a file (a pipe, a socket): Linux's EINVAL, not ESPIPE. */
 		err = descriptor(D_TRUNCATE, a, b, 0, NULL);
 		return err == -ESPIPE ? -EINVAL : err;
+	case SYS_fallocate: {
+		/* Mode 0 only (posix_fallocate): the file made at least off+len
+		 * long, as an ftruncate that only grows; the pages are given when
+		 * written, as for any file here.  Any other mode is EOPNOTSUPP,
+		 * Linux's answer for a filesystem without it, on which callers
+		 * (libwayland's cursor buffers, foot) fall back to ftruncate.
+		 * ENOSYS made them fail. */
+		struct kstat st;
+		if (b != 0) return -EOPNOTSUPP;
+		if (c < 0 || d <= 0) return -EINVAL;
+		if ((err = stat_at(a, "", &st, AT_EMPTY_PATH)) < 0) return err;
+		if (!S_ISREG(st.st_mode)) return S_ISFIFO(st.st_mode) ? -ESPIPE : -ENODEV;
+		if (c + d <= st.st_size) return 0;
+		err = descriptor(D_TRUNCATE, a, c + d, 0, NULL);
+		return err == -ESPIPE ? -ENODEV : err;
+	}
 	case SYS_truncate:
 		if ((made = open_at(AT_FDCWD, (const char *)a, O_WRONLY, 0)) < 0) return made;
 		err = descriptor(D_TRUNCATE, made, b, 0, NULL);
