@@ -149,6 +149,21 @@ static const struct xdg_toplevel_listener toplevel_listener = {
   .configure = toplevel_configure, .close = toplevel_close
 };
 
+/* -t <seconds>: stop after that long; --test (the host test, test/host/run):
+ * a short run that exits 0 only if what the client checks worked. */
+static bool wl_testing;
+
+static inline uint64_t wl_limit(int argc, char *argv[], uint64_t otherwise)
+{
+  if (argc > 2 && strcmp(argv[1], "-t") == 0)
+    return (uint64_t)atoi(argv[2]) * 1000000000u;
+  if (argc > 1 && strcmp(argv[1], "--test") == 0) {
+    wl_testing = true;
+    return 2000000000u;
+  }
+  return otherwise;
+}
+
 /* Connected, the globals bound, one toplevel with this title made and
  * configured (no buffer yet). */
 static void wl_start(const char *name, const char *title)

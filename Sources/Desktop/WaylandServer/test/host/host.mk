@@ -20,15 +20,18 @@ WL_COMMON := connection.c wayland-util.c wayland-os.c
 WL_SERVER := $(addprefix $(HOST)/wl/,$(WL_COMMON:.c=.o) event-loop.o wayland-server.o wayland-shm.o)
 WL_CLIENT := $(addprefix $(HOST)/wl/,$(WL_COMMON:.c=.o) wayland-client.o)
 WL_PROTO  := $(addprefix $(HOST)/wl/,wayland-protocol.o xdg-shell-protocol.o \
-               xdg-decoration-unstable-v1-protocol.o viewporter-protocol.o)
+               xdg-decoration-unstable-v1-protocol.o viewporter-protocol.o \
+               fractional-scale-v1-protocol.o presentation-time-protocol.o \
+               linux-dmabuf-v1-protocol.o)
 
 .PHONY: test
 .SECONDARY:
 
-$(HOST)/inc/wayland-version.h: h/keys
+$(HOST)/inc/wayland-version.h: h/keys h/ext
 	@mkdir -p $(HOST)/inc
 	cp $(WL)/riscos64/wayland-version.h $@
 	cp h/keys $(HOST)/inc/keys.h
+	cp h/ext $(HOST)/inc/ext.h
 
 # Upstream's sources include "../config.h": compiled from a copy beside one.
 $(HOST)/wlsrc/src/%.c: $(WL)/upstream/src/%.c
@@ -44,7 +47,7 @@ $(HOST)/wl/%.o: $(WL)/riscos64/%.c
 	@mkdir -p $(HOST)/wl
 	$(CC_HOST) $(WL_FLAGS) -c -o $@ $<
 
-$(HOST)/server.o: c/server h/keys $(HOST)/inc/wayland-version.h
+$(HOST)/server.o: c/server h/keys h/ext $(HOST)/inc/wayland-version.h
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
 
@@ -56,19 +59,28 @@ $(HOST)/keymap.o: s/keymap Resources/Keymaps/gb
 	@mkdir -p $(HOST)
 	$(CC_HOST) -x assembler -c -o $@ $<
 
+$(HOST)/ext.o: c/ext h/ext $(HOST)/inc/wayland-version.h
+	@mkdir -p $(HOST)
+	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
+
 $(HOST)/fakewimp.o: test/host/fakewimp.c
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -c -o $@ $<
 
 # Without PIE: the server's RAM transfer buffer and window titles must be
 # below 4 GB, as on RISC OS, for a message's 32-bit word to name them.
-$(HOST)/server: $(HOST)/server.o $(HOST)/keys.o $(HOST)/keymap.o $(HOST)/fakewimp.o $(WL_SERVER) $(WL_PROTO)
+$(HOST)/server: $(HOST)/server.o $(HOST)/keys.o $(HOST)/keymap.o $(HOST)/ext.o $(HOST)/fakewimp.o \
+                $(WL_SERVER) $(WL_PROTO)
 	$(CC_HOST) $(SAN) -no-pie -o $@ $^ $(shell pkg-config --libs libffi) -lpthread
 
-$(HOST)/%: test/clients/%.c $(WL_CLIENT) $(WL_PROTO) $(HOST)/inc/wayland-version.h
-	$(CC_HOST) $(FLAGS) -no-pie -o $@ $< $(WL_CLIENT) $(WL_PROTO) $(shell pkg-config --libs libffi) -lpthread
+$(HOST)/%: test/clients/%.c test/clients/wl-common.h $(WL_CLIENT) $(WL_PROTO) \
+           $(HOST)/inc/wayland-version.h
+	$(CC_HOST) $(FLAGS) -no-pie -Itest/clients -o $@ $< $(WL_CLIENT) $(WL_PROTO) $(shell pkg-config --libs libffi) -lpthread
 
-HOST_CLIENTS := $(HOST)/wl-stress $(HOST)/wl-test $(HOST)/wl-clip
+# Step 5's clients too (Doc.Plans.Wayland 12.9), but wl-dmabuf, which needs
+# the V3D driver.
+HOST_CLIENTS := $(HOST)/wl-stress $(HOST)/wl-test $(HOST)/wl-clip \
+                $(addprefix $(HOST)/,wl-viewport wl-fracscale wl-presentation wl-alpha)
 
 test: $(HOST)/server $(HOST_CLIENTS)
 	@test/host/run $(HOST)

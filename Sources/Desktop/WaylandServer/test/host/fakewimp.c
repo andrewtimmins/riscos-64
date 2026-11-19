@@ -4,7 +4,8 @@
  *
  * Each task is a thread (as on RISC OS); Wimp_Poll waits on the task's
  * queue.  A commit asking for a frame is answered by FrameDone at once,
- * a buffer replaced by BufferRelease; Wimp_SetCaretPosition gives
+ * a buffer replaced by BufferRelease, one asking for presentation feedback
+ * by Presented; Wimp_SetCaretPosition gives
  * Gain_Caret and Lose_Caret; Wimp_CreateMenu and Wimp_CreateSubMenu keep
  * a menu tree of windows, and Wimp_CreateMenu -1 or a new tree tells the
  * owner Message_MenusDeleted.  A broadcast message goes to every task. */
@@ -278,10 +279,35 @@ static _kernel_oserror *extend65(long *r, long **out)
       serial++;
       if ((r[3] & 1) != 0)
         surface_event(w, 1, (int32_t)serial, (int32_t)now_ms(), 0);
+      if ((r[3] & 2) != 0) {
+        /* Presented at once (Doc.Plans.Wayland 11.4), as at a vblank. */
+        struct timespec ts;
+        uint64_t        ns;
+        int32_t         block[8];
+
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        ns = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+        block[0] = w->handle;
+        block[1] = 8;
+        block[2] = (int32_t)serial;
+        block[3] = (int32_t)serial;
+        block[4] = (int32_t)(uint32_t)ns;
+        block[5] = (int32_t)(ns >> 32);
+        block[6] = 16666666;
+        block[7] = 7;
+        post(w->task, 64, block, 8);
+      }
       if (out[0] != NULL)
         *out[0] = serial;
       return NULL;
     case 8:                               /* SetTaskUser */
+      return NULL;
+    case 9:                               /* SetViewport (Doc.Plans.Wayland 11.2) */
+      return window_find((int32_t)r[2]) != NULL ? NULL : &err_bad;
+    case 10:                              /* ImportBO (11.7) */
+      fake_buffers_live++;
+      if (out[0] != NULL)
+        *out[0] = next_buffer++;
       return NULL;
     default:
       return NULL;

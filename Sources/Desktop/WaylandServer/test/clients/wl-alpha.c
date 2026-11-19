@@ -37,8 +37,7 @@ int main(int argc, char *argv[])
   shm_buffer_t b;
   uint64_t     start, limit = 0;
 
-  if (argc > 2 && strcmp(argv[1], "-t") == 0)
-    limit = (uint64_t)atoi(argv[2]) * 1000000000u;
+  limit = wl_limit(argc, argv, 0);
   wl_start("wl-alpha", "wl-alpha: ARGB8888");
   shm_buffer(&b, W, H, WL_SHM_FORMAT_ARGB8888);
   for (int y = 0; y < H; y++)

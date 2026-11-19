@@ -62,8 +62,7 @@ int main(int argc, char *argv[])
   unsigned n = 0, mode = 99;
   uint64_t start, limit = 0;
 
-  if (argc > 2 && strcmp(argv[1], "-t") == 0)
-    limit = (uint64_t)atoi(argv[2]) * 1000000000u;
+  limit = wl_limit(argc, argv, 0);
   wl_start("wl-viewport", "wl-viewport: wp_viewporter");
   if (wl.viewporter == NULL)
     wl_die("the compositor has no wp_viewporter");
@@ -74,7 +73,7 @@ int main(int argc, char *argv[])
   while (!wl.closed && (limit == 0 || now_ns() - start < limit)) {
     if (frame_due) {
       shm_buffer_t *b = buf[0].busy ? &buf[1] : &buf[0];
-      unsigned      m = (unsigned)((now_ns() - start) / 3000000000u) % 3u;
+      unsigned      m = (unsigned)((now_ns() - start) / (wl_testing ? 500000000u : 3000000000u)) % 3u;
 
       if (m != mode) {
         mode = m;
@@ -110,5 +109,5 @@ int main(int argc, char *argv[])
       break;
   }
   printf("wl-viewport: %u frames\n", n);
-  return 0;
+  return wl_testing && n < 3 ? 1 : 0;
 }

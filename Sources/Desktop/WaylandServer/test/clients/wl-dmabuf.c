@@ -112,8 +112,7 @@ int main(int argc, char *argv[])
   unsigned n = 0;
   uint64_t start, limit = 0;
 
-  if (argc > 2 && strcmp(argv[1], "-t") == 0)
-    limit = (uint64_t)atoi(argv[2]) * 1000000000u;
+  limit = wl_limit(argc, argv, 0);
   wl_start("wl-dmabuf", "wl-dmabuf: V3D buffer objects");
   if (wl.dmabuf == NULL)
     wl_die("the compositor has no zwp_linux_dmabuf_v1 (no V3D driver?)");

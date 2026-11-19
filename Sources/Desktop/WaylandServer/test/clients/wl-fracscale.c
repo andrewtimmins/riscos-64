@@ -45,8 +45,7 @@ int main(int argc, char *argv[])
   int32_t                        bw, bh;
   uint64_t                       start, limit = 0;
 
-  if (argc > 2 && strcmp(argv[1], "-t") == 0)
-    limit = (uint64_t)atoi(argv[2]) * 1000000000u;
+  limit = wl_limit(argc, argv, 0);
   wl_start("wl-fracscale", "wl-fracscale: wp_fractional_scale_v1");
   if (wl.fractions == NULL || wl.viewporter == NULL)
     wl_die("the compositor has no wp_fractional_scale_manager_v1 or wp_viewporter");

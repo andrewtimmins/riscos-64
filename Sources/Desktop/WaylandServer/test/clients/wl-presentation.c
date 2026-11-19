@@ -117,10 +117,9 @@ static void report(const char *when)
 int main(int argc, char *argv[])
 {
   unsigned n = 0;
-  uint64_t start, second, limit = 10u * 1000000000u;
+  uint64_t start, second, limit;
 
-  if (argc > 2 && strcmp(argv[1], "-t") == 0)
-    limit = (uint64_t)atoi(argv[2]) * 1000000000u;
+  limit = wl_limit(argc, argv, 10u * 1000000000u);
   wl_start("wl-presentation", "wl-presentation: wp_presentation");
   if (wl.presentation == NULL)
     wl_die("the compositor has no wp_presentation");
@@ -168,5 +167,5 @@ int main(int argc, char *argv[])
   discarded += total_discarded;
   skipped += total_skipped;
   report("the whole run");
-  return 0;
+  return wl_testing && presented == 0 ? 1 : 0;
 }
