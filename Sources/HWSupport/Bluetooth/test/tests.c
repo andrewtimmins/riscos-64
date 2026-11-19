@@ -32,6 +32,7 @@
 #include "inquiry.h"
 #include "l2cap.h"
 #include "store.h"
+#include "storeline.h"
 #include "crypto.h"
 #include "le.h"
 #include "smp.h"
@@ -829,8 +830,9 @@ static void test_le_pair_legacy_and_hog(void)
   c = le_connection_complete(0x0040, &a);
   CHECK(c != NULL && c->state == LE_UP, "LE: Connection Complete makes the link");
   o = le_out(LE_CID_SMP, &n);
-  CHECK(o != NULL && n == 7 && o[0] == 0x01 && o[1] == 0x01 && o[2] == 0 && o[3] == 0x0D && o[4] == 16 &&
-        o[5] == 0 && o[6] == 0x03, "SMP: Pairing Request: DisplayYesNo, bonding+MITM+SC, 16, keys enc+id");
+  CHECK(o != NULL && n == 7 && o[0] == 0x01 && o[1] == 0x01 && o[2] == 0 && o[3] == 0x2D && o[4] == 16 &&
+        o[5] == 0x05 && o[6] == 0x07,
+        "SMP: Pairing Request as Linux's: DisplayYesNo, bonding+MITM+SC+CT2, 16, gives enc+sign, asks enc+id+sign");
   memcpy(preq, o, 7);
   memcpy(pres, rsp, 7);
   le_in(c, LE_CID_SMP, rsp, 7);
@@ -992,7 +994,7 @@ static void test_le_pair_sc(void)
   smp_f5(dhkey, na, nb, ia, ra, mackey, ltk);
   memset(r, 0, 16);
   {
-    uint8_t io_a[3] = { 0x01, 0x00, 0x0D }, ea[16];
+    uint8_t io_a[3] = { 0x01, 0x00, 0x2D }, ea[16];
     smp_f6(mackey, na, nb, r, io_a, ia, ra, ea);
     CHECK(memcmp(o + 1, ea, 16) == 0, "SMP: SC: Ea = f6(MacKey, Na, Nb, 0, IOcapA, A, B)");
   }
@@ -1010,6 +1012,20 @@ static void test_le_pair_sc(void)
   le_in(c, LE_CID_SMP, d, 8);
   CHECK(bonds_kept == 1 && memcmp(the_bond.ltk, ltk, 16) == 0 && the_bond.ediv == 0 && the_bond.has_irk,
         "SMP: SC: the bond kept with the computed LTK, EDIV 0, and the IRK");
+  {
+    /* through the pairings file's line and back (c.storeline), as a
+     * restart reads it: the same LTK, EDIV and Rand 0, key size, MITM */
+    char     line[300];
+    lebond_t back;
+    uint8_t  zero[8] = { 0 };
+    size_t   len = store_le_line(&the_bond, line, sizeof line);
+    CHECK(len > 3 && strncmp(line, "LE ", 3) == 0 && store_le_parse(line + 3, &back) &&
+          bt_addr_equal(&back.addr, &the_bond.addr) && back.addr_type == the_bond.addr_type &&
+          memcmp(back.ltk, ltk, 16) == 0 && back.ediv == 0 && memcmp(back.rand, zero, 8) == 0 &&
+          back.key_size == the_bond.key_size && back.authenticated == the_bond.authenticated &&
+          back.has_irk && memcmp(back.irk, the_bond.irk, 16) == 0 && strcmp(back.name, the_bond.name) == 0,
+          "store: the SC bond's line read back whole (f5 LTK, EDIV 0, Rand 0, size, MITM, IRK)");
+  }
   le_disconnected(0x0041, 0x13);
 }
 
@@ -1044,12 +1060,35 @@ static void test_le_reconnect(void)
   cmd_count = 0;
   c = le_connection_complete(0x0042, &rpa);
   CHECK(c != NULL && bt_addr_equal(&c->identity.addr, &the_bond.addr), "LE: the link knows its identity");
-  CHECK(cmd_find(0x2019) >= 0 && memcmp(cmd_params[cmd_find(0x2019)] + 12, the_bond.ltk, 16) == 0,
-        "HOG: a bonded device is encrypted with the kept LTK");
+  CHECK(cmd_find(0x2019) >= 0 && memcmp(cmd_params[cmd_find(0x2019)] + 12, the_bond.ltk, 16) == 0 &&
+        memcmp(cmd_params[cmd_find(0x2019)] + 2, "\0\0\0\0\0\0\0\0\0\0", 10) == 0,
+        "HOG: a bonded SC device is encrypted with the kept LTK, Rand 0 and EDIV 0 (7.8.24)");
   le_encryption_changed(0x0042, 0, true);
   o = le_out(LE_CID_ATT, &n);
   CHECK(o != NULL && o[0] == 0x02, "HOG: then its HID service is found again (Exchange MTU)");
   le_disconnected(0x0042, 0x08);
+  /* the device has lost the bond: PIN or Key Missing, once, and it is
+   * not connected again until it is paired again */
+  fake_now += 2000000ull;
+  le_after_pump();
+  le_after_pump();                          /* the passive scan again */
+  ev[0] = 1; ev[1] = 0x00; ev[2] = 1; memcpy(ev + 3, rpa.addr.b, 6); ev[9] = 0; ev[10] = (uint8_t)-60;
+  le_event(0x02, ev, 11);                   /* it advertises: connected by its identity */
+  c = le_connection_complete(0x0043, &rpa);
+  CHECK(c != NULL && bt_addr_equal(&c->identity.addr, &the_bond.addr), "LE: the bonded device back");
+  le_encryption_changed(0x0043, 0x06, false);
+  CHECK(hog_bond_lost(&the_bond.addr), "HOG: Key Missing marks the bond lost");
+  le_disconnected(0x0043, 0x16);
+  CHECK(hog_row_state(&the_bond.addr) == ROW_LOST, "row: pairing lost: pair again");
+  cmd_count = 0;
+  fake_now += 2000000ull;
+  le_after_pump();
+  le_after_pump();
+  ev[0] = 1; ev[1] = 0x00; ev[2] = 1; memcpy(ev + 3, rpa.addr.b, 6); ev[9] = 0; ev[10] = (uint8_t)-60;
+  le_event(0x02, ev, 11);
+  CHECK(cmd_find(0x200D) < 0, "LE: a lost bond is not reconnected when it advertises");
+  hog_forget(&the_bond.addr);
+  CHECK(!hog_bond_lost(&the_bond.addr), "HOG: forgetting it (or pairing again) clears it");
   le_bonded = false;
 }
 

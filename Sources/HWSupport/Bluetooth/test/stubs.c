@@ -53,6 +53,21 @@ void bt_addr_text(const bdaddr_t *a, char out[BDADDR_TEXT])
   snprintf(out, BDADDR_TEXT, "%02X:%02X:%02X:%02X:%02X:%02X", a->b[5], a->b[4], a->b[3], a->b[2], a->b[1], a->b[0]);
 }
 bool bt_addr_equal(const bdaddr_t *a, const bdaddr_t *b) { return memcmp(a->b, b->b, 6) == 0; }
+/* As c.os's. */
+static int hexdigit(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+bool bt_addr_parse(const char *s, bdaddr_t *a)
+{
+  for (int i = 5; i >= 0; i--) {
+    int h = hexdigit((unsigned char)s[0]), l = h < 0 ? -1 : hexdigit((unsigned char)s[1]);
+    if (h < 0 || l < 0)
+      return false;
+    a->b[i] = (uint8_t)(h << 4 | l);
+    s += 2;
+    if (i > 0 && (*s == ':' || *s == '-'))
+      s++;
+  }
+  return *s <= ' ';
+}
 
 bool hci_acl(uint16_t handle, unsigned flags, const uint8_t *p, size_t n)
 {
