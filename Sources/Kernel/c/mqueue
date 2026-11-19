@@ -48,6 +48,9 @@
 #include "kmessages.h"
 #include "memcheck.h"
 #include "mqueue.h"
+#include "ospath.h"
+#include "cred.h"
+#include "vfscore.h"
 #include "osthread.h"
 #include "process.h"
 #include "sched.h"
@@ -70,6 +73,12 @@ typedef struct message {
   unsigned        priority;
   uint64_t        length;
   uint64_t        start;               /* a socket pair's stream: bytes read already */
+  /* An AF_UNIX socket's: descriptors passed with it (SCM_RIGHTS), each
+   * open file counted, given to the reader with the message's first
+   * bytes; and the sender's address, from_len bytes after the data. */
+  struct open_file **files;
+  unsigned        nfiles;
+  unsigned        from_len;
   uint8_t         bytes[];
 } message_t;
 
@@ -153,11 +162,24 @@ static void unlist(mqueue_t *q)
     }
 }
 
+/* A message's descriptors in flight, let go of: it is gone unread, or
+ * read by something that did not take them. */
+static void drop_files(message_t *m)
+{
+  for (unsigned i = 0; i < m->nfiles; i++)
+    descriptor_drop(m->files[i]);
+  system_heap_free(m->files);
+  m->files = NULL;
+  m->nfiles = 0;
+}
+
 static void free_queue(mqueue_t *q)
 {
   while (q->first != NULL) {
     message_t *m = q->first;
     q->first = m->next;
+    if (m->files != NULL)
+      drop_files(m);
     system_heap_free(m);
   }
   system_heap_free(q);
@@ -228,12 +250,12 @@ static bool interruption_due(thread_t *t)
          (t->cancel_pending && !t->cancel_disabled) || signal_pending_for_self();
 }
 
-/* With the lock held: every waiter on q taken off and readied. */
-static void wake_all(mqueue_t *q)
+/* With the lock held: every waiter on a list taken off and readied. */
+static void wake_list(waiter_t **list)
 {
-  while (q->waiting != NULL) {
-    waiter_t *w = q->waiting;
-    q->waiting = w->next;
+  while (*list != NULL) {
+    waiter_t *w = *list;
+    *list = w->next;
     w->result = WOKEN;
     if (w->timed)
       (void)sched_wake_sleeper(w->thread);
@@ -242,6 +264,29 @@ static void wake_all(mqueue_t *q)
   }
 }
 
+static void wake_all(mqueue_t *q)
+{
+  wake_list(&q->waiting);
+}
+
+static void interrupt_list(waiter_t **list, process_t *p, thread_t *t)
+{
+  for (waiter_t **w = list; *w != NULL;) {
+    waiter_t *it = *w;
+    if ((p != NULL && it->thread->process == p) || (t != NULL && it->thread == t)) {
+      *w = it->next;
+      it->result = INTERRUPTED;
+      if (it->timed)
+        (void)sched_wake_sleeper(it->thread);
+      else
+        sched_wake(it->thread);
+    } else
+      w = &it->next;
+  }
+}
+
+static void interrupt_sockets(process_t *p, thread_t *t);
+
 void mqueue_interrupt(process_t *p, thread_t *t)
 {
   uint64_t daif, state;
@@ -249,18 +294,8 @@ void mqueue_interrupt(process_t *p, thread_t *t)
   __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
   state = spinlock_acquire(&lock);
   for (mqueue_t *q = all; q != NULL; q = q->next)
-    for (waiter_t **w = &q->waiting; *w != NULL;) {
-      waiter_t *it = *w;
-      if ((p != NULL && it->thread->process == p) || (t != NULL && it->thread == t)) {
-        *w = it->next;
-        it->result = INTERRUPTED;
-        if (it->timed)
-          (void)sched_wake_sleeper(it->thread);
-        else
-          sched_wake(it->thread);
-      } else
-        w = &it->next;
-    }
+    interrupt_list(&q->waiting, p, t);
+  interrupt_sockets(p, t);
   spinlock_release(&lock, state);
   __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
 }
@@ -269,22 +304,23 @@ void mqueue_interrupt(process_t *p, thread_t *t)
  * (daif): waits on q until woken or until the monotonic deadline (0 for
  * none), and comes back with the lock taken again.  The caller looks
  * again at the queue.  NULL, or the reason the wait was given up. */
-static const os_error_t *wait_on(mqueue_t *q, bool receiving, uint64_t deadline,
-                                 uint64_t *state, uint64_t daif)
+static const os_error_t *wait_list(waiter_t **list, const void *on, const char *what,
+                                   bool receiving, uint64_t deadline, uint64_t *state,
+                                   uint64_t daif)
 {
   waiter_t w = { .thread = thread_self(), .timed = deadline != 0, .receiving = receiving,
                  .result = -1 };
 
   if (interruption_due(w.thread))
     return interrupted();
-  w.next = q->waiting;
-  q->waiting = &w;
+  w.next = *list;
+  *list = &w;
   if (w.timed)
     sched_sleep_prepare(deadline);
   else
     w.thread->state = THREAD_BLOCKED;
-  w.thread->waits_for = "a message queue";
-  w.thread->waits_on = (uint64_t)(uintptr_t)q;
+  w.thread->waits_for = what;
+  w.thread->waits_on = (uint64_t)(uintptr_t)on;
   spinlock_release(&lock, *state);
   sched_block();
   w.thread->waits_for = NULL;
@@ -292,12 +328,18 @@ static const os_error_t *wait_on(mqueue_t *q, bool receiving, uint64_t deadline,
   __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
   *state = spinlock_acquire(&lock);
   if (w.result < 0)                       /* its time came: still on the list */
-    for (waiter_t **p = &q->waiting; *p != NULL; p = &(*p)->next)
+    for (waiter_t **p = list; *p != NULL; p = &(*p)->next)
       if (*p == &w) {
         *p = w.next;
         break;
       }
   return w.result == INTERRUPTED ? interrupted() : NULL;
+}
+
+static const os_error_t *wait_on(mqueue_t *q, bool receiving, uint64_t deadline,
+                                 uint64_t *state, uint64_t daif)
+{
+  return wait_list(&q->waiting, q, "a message queue", receiving, deadline, state, daif);
 }
 
 /* A deadline on the date-and-time clock (mq_timedsend's), as one on the
@@ -491,6 +533,10 @@ static const os_error_t *mq_send(swi_t *s, process_t *me, mqueue_t *q, unsigned 
   m->length = length;
   m->priority = priority;
   m->next = NULL;
+  m->start = 0;
+  m->files = NULL;
+  m->nfiles = 0;
+  m->from_len = 0;
   deadline = monotonic_deadline((int64_t)s->r[5]);
 
   __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
@@ -675,35 +721,50 @@ void mqueue_pair_closed(mqueue_t *rx, mqueue_t *tx)
   epoll_changed();
 }
 
-static const os_error_t *broken(bool stream)
+static const os_error_t *broken(bool stream, bool signal)
 {
-  if (stream)
+  if (stream && signal)
     signal_from_kernel(process_self(), SIGPIPE);
   return kernel_error(0x4C7, "PipeNoReader:Nothing is reading that pipe");
 }
 
-const os_error_t *mqueue_pair_write(mqueue_t *tx, uint64_t buffer, uint64_t length,
-                                    bool non_blocking, uint64_t *done)
+/* Sends into tx, one way of a pair or an AF_UNIX datagram socket's way
+ * in: a datagram whole, a stream in pieces as room allows.  from (from_len
+ * bytes) is the sender's address, kept with each message for recvfrom;
+ * files (nfiles open files, each counted) go with the first piece, and
+ * *files_taken says whether they went (the caller lets go of them if
+ * not).  SIGPIPE on a stream whose reader has gone unless no_signal
+ * (MSG_NOSIGNAL). */
+static const os_error_t *pair_send(mqueue_t *tx, uint64_t buffer, uint64_t length,
+                                   bool non_blocking, bool no_signal, const uint8_t *from,
+                                   unsigned from_len, open_file_t **files, unsigned nfiles,
+                                   bool *files_taken, uint64_t *done)
 {
   const os_error_t *e = NULL;
   uint64_t          daif, state, sent = 0;
 
   *done = 0;
+  if (files_taken != NULL)
+    *files_taken = false;
   if (!tx->stream && (int64_t)length > tx->bytes_most)
     return kernel_error(0x4F9, "MQMessageSize:That message is longer than the queue's messages");
-  while (e == NULL && (sent < length || (length == 0 && sent == 0 && !tx->stream))) {
-    /* A datagram whole, a stream in pieces as room allows. */
+  while (e == NULL && (sent < length || (length == 0 && sent == 0))) {
     uint64_t   piece = tx->stream ? length - sent : length;
     message_t *m;
     if (tx->stream && piece > (uint64_t)tx->bytes_most / 4)
       piece = (uint64_t)tx->bytes_most / 4;
-    if ((m = system_heap_claim(sizeof *m + piece)) == NULL)
+    if ((m = system_heap_claim(sizeof *m + piece + from_len)) == NULL)
       return sent != 0 ? NULL : kernel_error(0x184, "NoSpace:Not enough memory for a message");
     memcpy(m->bytes, (const void *)(uintptr_t)(buffer + sent), piece);
+    if (from_len != 0)
+      memcpy(m->bytes + piece, from, from_len);
     m->length = piece;
     m->start = 0;
     m->priority = 0;
     m->next = NULL;
+    m->from_len = from_len;
+    m->files = NULL;
+    m->nfiles = 0;
 
     __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
     state = spinlock_acquire(&lock);
@@ -723,6 +784,12 @@ const os_error_t *mqueue_pair_write(mqueue_t *tx, uint64_t buffer, uint64_t leng
     }
     if (e == NULL) {
       message_t **at = &tx->first;
+      if (sent == 0 && nfiles != 0) {
+        m->files = files;
+        m->nfiles = nfiles;
+        if (files_taken != NULL)
+          *files_taken = true;
+      }
       while (*at != NULL)
         at = &(*at)->next;
       *at = m;
@@ -739,18 +806,43 @@ const os_error_t *mqueue_pair_write(mqueue_t *tx, uint64_t buffer, uint64_t leng
     if (length == 0)
       break;
   }
-  if (sent != 0)
+  if (e == NULL || sent != 0)
     epoll_changed();
   *done = sent;
   if (e == (const os_error_t *)1)
-    return sent != 0 ? NULL : broken(tx->stream);
+    return sent != 0 ? NULL : broken(tx->stream, !no_signal);
   if (e == (const os_error_t *)2)
     return sent != 0 ? NULL : kernel_error(0x4C8, "PipeFull:There is no room in that pipe yet");
   return sent != 0 ? NULL : e;
 }
 
-const os_error_t *mqueue_pair_read(mqueue_t *rx, uint64_t buffer, uint64_t length,
-                                   bool non_blocking, uint64_t *done)
+const os_error_t *mqueue_pair_write(mqueue_t *tx, uint64_t buffer, uint64_t length,
+                                    bool non_blocking, uint64_t *done)
+{
+  /* A stream's empty write sends nothing, as a pipe's does. */
+  if (length == 0 && tx->stream) {
+    *done = 0;
+    return NULL;
+  }
+  return pair_send(tx, buffer, length, non_blocking, false, NULL, 0, NULL, 0, NULL, done);
+}
+
+/* What a receive gives besides the bytes. */
+typedef struct {
+  uint8_t      *from;                  /* the sender's address, if wanted */
+  unsigned      from_most, from_len;
+  open_file_t **files;                 /* descriptors passed, if wanted */
+  unsigned      files_most, nfiles;
+  bool          truncated;             /* MSG_TRUNC: a datagram cut short */
+  bool          files_dropped;         /* MSG_CTRUNC: more descriptors than room */
+} receipt_t;
+
+/* Takes from rx: the next datagram, cut short to length, or what there is
+ * of a stream up to length.  Descriptors that came with the message go
+ * with its first bytes into r->files, or are let go of if there is no
+ * room for them. */
+static const os_error_t *pair_receive(mqueue_t *rx, uint64_t buffer, uint64_t length,
+                                      bool non_blocking, receipt_t *r, uint64_t *done)
 {
   const os_error_t *e = NULL;
   uint64_t          daif, state, n;
@@ -780,10 +872,32 @@ const os_error_t *mqueue_pair_read(mqueue_t *rx, uint64_t buffer, uint64_t lengt
   if (e != NULL || m == NULL)
     return e;
   n = m->length - m->start;
-  if (n > length)
+  if (n > length) {
     n = length;
+    if (r != NULL && !rx->stream)
+      r->truncated = true;
+  }
   memcpy((void *)(uintptr_t)buffer, m->bytes + m->start, n);
   *done = n;
+  if (r != NULL && r->from != NULL) {
+    unsigned k = m->from_len < r->from_most ? m->from_len : r->from_most;
+    memcpy(r->from, m->bytes + m->length, k);
+  }
+  if (r != NULL)
+    r->from_len = m->from_len;
+  if (m->files != NULL) {
+    unsigned i = 0;
+    if (r != NULL && r->files != NULL)
+      for (; i < m->nfiles && i < r->files_most; i++)
+        r->files[r->nfiles++] = m->files[i];
+    if (i < m->nfiles && r != NULL)
+      r->files_dropped = true;
+    for (; i < m->nfiles; i++)
+      descriptor_drop(m->files[i]);
+    system_heap_free(m->files);
+    m->files = NULL;
+    m->nfiles = 0;
+  }
   if (rx->stream && m->start + n < m->length) {
     /* The rest of it goes back where it was, at the front. */
     m->start += n;
@@ -806,6 +920,12 @@ const os_error_t *mqueue_pair_read(mqueue_t *rx, uint64_t buffer, uint64_t lengt
   __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
   epoll_changed();
   return NULL;
+}
+
+const os_error_t *mqueue_pair_read(mqueue_t *rx, uint64_t buffer, uint64_t length,
+                                   bool non_blocking, uint64_t *done)
+{
+  return pair_receive(rx, buffer, length, non_blocking, NULL, done);
 }
 
 /* SocketPair: R1 1 a stream, 2 datagrams, with SOCK_NONBLOCK (&800) and
@@ -865,6 +985,926 @@ static const os_error_t *socket_pair(swi_t *s, process_t *me)
   return NULL;
 }
 
+/* --- AF_UNIX sockets with names ------------------------------------------ */
+
+/* An AF_UNIX socket made by socket() (OS_MessageQueue 8; Doc.Plans.
+ * UnixEnv 5.6): bound to a name in the VFS (an object of kind VFS_SOCKET,
+ * on RAMFS and ADFS G) or in Linux's abstract space (a name starting with
+ * a zero byte, which is the kernel's alone), listening for connections,
+ * connected as a stream, or sending datagrams.  A stream connected is two
+ * of the pair queues above, as socketpair's are, so read, write, poll,
+ * fork and close need nothing new; its open file keeps its usock for its
+ * names, its peer's credentials and shutdown.  A datagram socket that is
+ * bound has a pair queue of its own as its way in, each message carrying
+ * its sender's address.  Descriptors are passed with a message
+ * (SCM_RIGHTS) as counted open files, given into the receiver's table
+ * when the message is read.
+ *
+ * Everything here is under the queues' lock.  A socket is counted by the
+ * open file that has it (one: a fork shares the open file) and by anyone
+ * who found it by its name and is using it; closing the open file
+ * unbinds it and refuses what was waiting to be accepted. */
+
+#define UN_PATH_MOST   108u            /* sun_path */
+#define UN_BACKLOG_MOST 4096u          /* SOMAXCONN */
+#define UN_FILES_MOST  253u            /* SCM_MAX_FD */
+
+typedef struct conn {
+  struct conn *next;
+  mqueue_t    *ab, *ba;                /* the connector to the acceptor, and back */
+  uint8_t      name[UN_PATH_MOST];     /* the connector's address */
+  unsigned     name_len;
+  unsigned     pid, uid, gid;          /* the connector's, for SO_PEERCRED */
+} conn_t;
+
+typedef struct usock {
+  struct usock *next;                  /* every bound socket, for connect and sendto */
+  unsigned      refs;                  /* the open file, and anyone using it meanwhile */
+  unsigned      type;                  /* 1 stream, 2 datagrams, 5 sequenced packets */
+  bool          listed, closed, listening, connected;
+  unsigned      backlog, npending;
+  conn_t       *pending;               /* waiting to be accepted, oldest first */
+  waiter_t     *waiting;               /* accept, and connect waiting for room */
+  mqueue_t     *rx;                    /* a bound datagram socket's way in */
+  struct usock *peer;                  /* a datagram socket's connect, counted */
+  vfs_node_t   *node;                  /* its name's object while bound, counted */
+  uint8_t       name[UN_PATH_MOST];    /* sun_path's bytes as Linux gives them back */
+  unsigned      name_len;              /* 0 unnamed; a path's counts its zero */
+  uint8_t       peer_name[UN_PATH_MOST];
+  unsigned      peer_len;
+  unsigned      pid, uid, gid;         /* a listener's own, given to who connects */
+  unsigned      peer_pid, peer_uid, peer_gid;
+} usock_t;
+
+static usock_t *socks;
+
+static const os_error_t *not_socket(void)
+{
+  return kernel_error(0x500, "SockNotSocket:That descriptor is not an AF_UNIX socket");
+}
+
+static const os_error_t *not_connected(void)
+{
+  return kernel_error(0x503, "SockNotConnected:That socket is not connected");
+}
+
+static const os_error_t *refused(void)
+{
+  return kernel_error(0x502, "SockRefused:Nothing is listening at that address");
+}
+
+static const os_error_t *bad_address(void)
+{
+  return kernel_error(0x505, "SockBadAddress:That is not an AF_UNIX address");
+}
+
+static usock_t *usock_new(unsigned type)
+{
+  usock_t *u = system_heap_claim(sizeof *u);
+
+  if (u != NULL) {
+    memset(u, 0, sizeof *u);
+    u->refs = 1;
+    u->type = type;
+  }
+  return u;
+}
+
+static void usock_unref(usock_t *u)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  bool     last = --u->refs == 0;
+
+  spinlock_release(&lock, state);
+  if (!last)
+    return;
+  if (u->peer != NULL)
+    usock_unref(u->peer);
+  system_heap_free(u);
+}
+
+static void interrupt_sockets(process_t *p, thread_t *t)
+{
+  for (usock_t *u = socks; u != NULL; u = u->next)
+    interrupt_list(&u->waiting, p, t);
+}
+
+/* The last open file on u has gone: it is unbound (its object stays on
+ * the disc, as Linux leaves it), what waited to be accepted sees the end
+ * of the file, and its datagrams go. */
+void usock_put(usock_t *u)
+{
+  uint64_t    daif, state;
+  conn_t     *pending;
+  mqueue_t   *rx;
+  vfs_node_t *node;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&lock);
+  u->closed = true;
+  if (u->listed) {
+    for (usock_t **p = &socks; *p != NULL; p = &(*p)->next)
+      if (*p == u) {
+        *p = u->next;
+        break;
+      }
+    u->listed = false;
+  }
+  pending = u->pending;
+  u->pending = NULL;
+  u->npending = 0;
+  rx = u->rx;
+  u->rx = NULL;
+  node = u->node;
+  u->node = NULL;
+  if (rx != NULL) {
+    rx->reader_gone = true;
+    wake_all(rx);
+  }
+  wake_list(&u->waiting);
+  spinlock_release(&lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  while (pending != NULL) {
+    conn_t *c = pending;
+    pending = c->next;
+    mqueue_pair_closed(c->ab, c->ba);     /* the end nobody accepted */
+    mqueue_put(c->ab);
+    mqueue_put(c->ba);
+    system_heap_free(c);
+  }
+  if (rx != NULL)
+    mqueue_put(rx);
+  if (node != NULL)
+    vfs_node_put(node);
+  epoll_changed();
+  usock_unref(u);
+}
+
+uint32_t usock_ready(usock_t *u)
+{
+  uint64_t state = spinlock_acquire(&lock);
+  uint32_t ready = 0;
+
+  if (u->listening)
+    ready = u->npending != 0 ? EPOLLIN : 0u;
+  else if (u->type == 2) {
+    if (u->rx != NULL && u->rx->count != 0)
+      ready |= EPOLLIN;
+    if (u->peer == NULL || (u->peer->rx != NULL && u->peer->rx->bytes < u->peer->rx->bytes_most))
+      ready |= EPOLLOUT;
+  } else
+    ready = EPOLLOUT | EPOLLHUP;          /* a stream not connected, as Linux's */
+  spinlock_release(&lock, state);
+  return ready;
+}
+
+/* An address from the caller: sun_family 1 (AF_UNIX), then a path ended
+ * by a zero or by the length, or a zero and an abstract name of the rest.
+ * name is the bytes Linux gives back (a path with its zero). */
+static const os_error_t *address_in(swi_t *s, uint64_t addr, uint64_t length,
+                                    uint8_t name[UN_PATH_MOST], unsigned *name_len)
+{
+  uint16_t family;
+  unsigned n;
+
+  if (length < 3 || length > 2 + UN_PATH_MOST || !memcheck(s, addr, length, false))
+    return bad_address();
+  memcpy(&family, (const void *)(uintptr_t)addr, 2);
+  if (family != 1)
+    return bad_address();
+  n = (unsigned)length - 2;
+  memcpy(name, (const void *)(uintptr_t)(addr + 2), n);
+  if (name[0] != 0) {
+    unsigned k = 0;
+    while (k < n && name[k] != 0)
+      k++;
+    if (k == UN_PATH_MOST)
+      return bad_address();               /* no room for its zero */
+    name[k] = 0;
+    n = k + 1;
+  }
+  *name_len = n;
+  return NULL;
+}
+
+/* An address to the caller's buffer of size bytes: as much as fits, and
+ * its whole length in *length, as getsockname's. */
+static const os_error_t *address_out(swi_t *s, uint64_t buffer, uint64_t size,
+                                     const uint8_t *name, unsigned name_len, uint64_t *length)
+{
+  uint8_t  block[2 + UN_PATH_MOST];
+  uint16_t family = 1;
+  uint64_t n = 2 + name_len;
+
+  memcpy(block, &family, 2);
+  memcpy(block + 2, name, name_len);
+  *length = n;
+  if (size == 0 || buffer == 0)
+    return NULL;
+  if (n > size)
+    n = size;
+  if (!memcheck(s, buffer, n, true))
+    return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+  memcpy((void *)(uintptr_t)buffer, block, n);
+  return NULL;
+}
+
+/* With the lock held: the bound socket of that name, counted. */
+static usock_t *bound_named(const uint8_t *name, unsigned name_len, vfs_node_t *node)
+{
+  for (usock_t *u = socks; u != NULL; u = u->next)
+    if (node != NULL ? u->node == node
+                     : u->node == NULL && u->name_len == name_len &&
+                         memcmp(u->name, name, name_len) == 0) {
+      u->refs++;
+      return u;
+    }
+  return NULL;
+}
+
+/* The socket an address names, counted: a path's object must be a
+ * socket node the caller may write (Linux's connect), an abstract name
+ * one bound now. */
+static const os_error_t *find_socket(process_t *me, const uint8_t *name, unsigned name_len,
+                                     usock_t **out)
+{
+  vfs_node_t       *node = NULL;
+  const os_error_t *e;
+  uint64_t          state;
+
+  *out = NULL;
+  if (name[0] != 0) {
+    path_t     found;
+    vfs_attr_t attr;
+    if ((e = path_find_at(PATH_AT_CURRENT, (const char *)name, 0, &found)) != NULL)
+      return e;
+    if (found.node == NULL) {
+      path_put(&found);
+      return kernel_error(0x50E, "SockNoName:There is no socket of that name");
+    }
+    node = found.node;
+    vfs_node_hold(node);
+    path_put(&found);
+    if ((e = vfs_get_attr(node, &attr)) == NULL && attr.kind != VFS_SOCKET)
+      e = refused();
+    if (e == NULL)
+      e = cred_may_node(me, node, CRED_WRITE);
+    if (e != NULL) {
+      vfs_node_put(node);
+      return e;
+    }
+  }
+  state = spinlock_acquire(&lock);
+  *out = bound_named(name, name_len, node);
+  spinlock_release(&lock, state);
+  if (node != NULL)
+    vfs_node_put(node);
+  return *out == NULL ? refused() : NULL;
+}
+
+/* The open file fd is on and its socket, counted both; NULL with an
+ * error if it is not an AF_UNIX socket. */
+static open_file_t *socket_of(process_t *me, unsigned fd, const os_error_t **e)
+{
+  open_file_t *open = descriptor_get(me, fd);
+
+  *e = NULL;
+  if (open == NULL) {
+    *e = kernel_error(0x4C2, "DescBad:That descriptor is not open");
+    return NULL;
+  }
+  if (open->usock == NULL && open->kind != DESCRIPTOR_SOCKPAIR) {
+    descriptor_drop(open);
+    *e = not_socket();
+    return NULL;
+  }
+  return open;
+}
+
+/* Socket: R1 1 a stream, 2 datagrams, 5 sequenced packets, with
+ * SOCK_NONBLOCK and SOCK_CLOEXEC; R0 out the descriptor. */
+static const os_error_t *un_socket(swi_t *s, process_t *me)
+{
+  unsigned          how = (unsigned)s->r[1], type = how & 0xFu, fd = 0;
+  open_file_t      *open;
+  usock_t          *u;
+  const os_error_t *e;
+
+  if ((type != 1 && type != 2 && type != 5) || (how & ~(0xFu | O_NONBLOCK | O_CLOEXEC)))
+    return kernel_error(0x4F1, "MQBadReason:Bad OS_MessageQueue call");
+  u = usock_new(type);
+  open = descriptor_open_file(NULL, O_RDWR | (how & O_NONBLOCK), 0);
+  if (u == NULL || open == NULL) {
+    system_heap_free(u);
+    system_heap_free(open);
+    return kernel_error(0x184, "NoSpace:Not enough memory for a socket");
+  }
+  open->kind = DESCRIPTOR_UNIXSOCK;
+  open->terminal = type;
+  open->usock = u;
+  if ((e = descriptor_give(me, open, (how & O_CLOEXEC) != 0, &fd)) != NULL) {
+    descriptor_drop(open);
+    return e;
+  }
+  s->r[0] = fd;
+  return NULL;
+}
+
+/* Bind: R1 the descriptor, R2 the address, R3 its length. */
+static const os_error_t *un_bind(swi_t *s, process_t *me)
+{
+  const os_error_t *e;
+  open_file_t      *open = socket_of(me, (unsigned)s->r[1], &e);
+  usock_t          *u, *other;
+  uint8_t           name[UN_PATH_MOST];
+  unsigned          name_len = 0;
+  vfs_node_t       *node = NULL;
+  mqueue_t         *rx = NULL;
+  uint64_t          state;
+
+  if (open == NULL)
+    return e;
+  u = open->usock;
+  if (u == NULL || open->kind != DESCRIPTOR_UNIXSOCK || u->name_len != 0)
+    e = kernel_error(0x509, "SockBound:That socket has an address already");
+  if (e == NULL)
+    e = address_in(s, s->r[2], s->r[3], name, &name_len);
+  if (e == NULL && name[0] != 0)
+    e = path_make_socket((const char *)name, &node);
+  if (e == NULL && u->type == 2 && (rx = pair_queue(false)) == NULL)
+    e = kernel_error(0x184, "NoSpace:Not enough memory for a socket");
+  if (e == NULL) {
+    if (rx != NULL)
+      __atomic_add_fetch(&queues, 1, __ATOMIC_RELAXED);
+    state = spinlock_acquire(&lock);
+    other = node == NULL ? bound_named(name, name_len, NULL) : NULL;
+    if (other != NULL || u->name_len != 0 || u->closed)
+      e = kernel_error(0x501, "SockAddrInUse:That address is in use");
+    else {
+      memcpy(u->name, name, name_len);
+      u->name_len = name_len;
+      u->node = node;
+      u->rx = rx;
+      if (rx != NULL) {
+        rx->next = all;                   /* on the list, for mqueue_interrupt */
+        all = rx;
+      }
+      u->next = socks;
+      socks = u;
+      u->listed = true;
+      node = NULL;
+      rx = NULL;
+    }
+    if (other != NULL)
+      other->refs--;                      /* never the last: it is listed */
+    spinlock_release(&lock, state);
+  }
+  if (rx != NULL)
+    mqueue_put(rx);
+  if (node != NULL)
+    vfs_node_put(node);
+  descriptor_drop(open);
+  return e;
+}
+
+/* Listen: R1 the descriptor, R2 the backlog. */
+static const os_error_t *un_listen(swi_t *s, process_t *me)
+{
+  const os_error_t *e;
+  open_file_t      *open = socket_of(me, (unsigned)s->r[1], &e);
+  usock_t          *u;
+  uint64_t          state;
+  int64_t           backlog = (int64_t)s->r[2];
+
+  if (open == NULL)
+    return e;
+  u = open->usock;
+  if (u == NULL || open->kind != DESCRIPTOR_UNIXSOCK || u->type == 2)
+    e = kernel_error(0x4F1, "MQBadReason:Bad OS_MessageQueue call");
+  else if (u->name_len == 0)
+    e = kernel_error(0x50C, "SockNotBound:That socket has no address to listen at");
+  if (e == NULL) {
+    state = spinlock_acquire(&lock);
+    u->listening = true;
+    u->backlog = backlog < 1 ? 1u : backlog > UN_BACKLOG_MOST ? UN_BACKLOG_MOST
+                                                               : (unsigned)backlog;
+    u->pid = me->id;
+    u->uid = me->cred.euid;
+    u->gid = me->cred.egid;
+    spinlock_release(&lock, state);
+  }
+  descriptor_drop(open);
+  return e;
+}
+
+/* Connect: R1 the descriptor, R2 the address, R3 its length. */
+static const os_error_t *un_connect(swi_t *s, process_t *me)
+{
+  const os_error_t *e;
+  open_file_t      *open = socket_of(me, (unsigned)s->r[1], &e);
+  usock_t          *u, *target = NULL;
+  uint8_t           name[UN_PATH_MOST];
+  unsigned          name_len = 0;
+  uint64_t          daif, state;
+  conn_t           *c = NULL;
+  mqueue_t         *ab = NULL, *ba = NULL;
+  usock_t          *old_peer = NULL;
+  bool              listed = false;
+
+  if (open == NULL)
+    return e;
+  u = open->usock;
+  if (open->kind == DESCRIPTOR_SOCKPAIR || (u != NULL && u->connected))
+    e = kernel_error(0x504, "SockConnected:That socket is connected already");
+  else if (u == NULL || u->listening)
+    e = kernel_error(0x4F1, "MQBadReason:Bad OS_MessageQueue call");
+  if (e == NULL)
+    e = address_in(s, s->r[2], s->r[3], name, &name_len);
+  if (e == NULL)
+    e = find_socket(me, name, name_len, &target);
+  if (e == NULL && target->type != u->type)
+    e = kernel_error(0x50A, "SockNoType:The socket at that address is of another type");
+  if (e == NULL && u->type == 2) {
+    /* Datagrams: where an unaddressed send goes, and whose alone are
+     * read. */
+    state = spinlock_acquire(&lock);
+    old_peer = u->peer;
+    u->peer = target;
+    memcpy(u->peer_name, target->name, target->name_len);
+    u->peer_len = target->name_len;
+    target = NULL;
+    spinlock_release(&lock, state);
+  } else if (e == NULL) {
+    if (!target->listening)
+      e = refused();
+    if (e == NULL) {
+      c = system_heap_claim(sizeof *c);
+      ab = pair_queue(true);
+      ba = pair_queue(true);
+      if (c == NULL || ab == NULL || ba == NULL)
+        e = kernel_error(0x184, "NoSpace:Not enough memory for a connection");
+    }
+    if (e == NULL) {
+      memset(c, 0, sizeof *c);
+      ab->stream = ba->stream = u->type == 1;
+      ab->refs = ba->refs = 2;            /* each end has both */
+      __atomic_add_fetch(&queues, 2, __ATOMIC_RELAXED);
+      c->ab = ab;
+      c->ba = ba;
+      memcpy(c->name, u->name, u->name_len);
+      c->name_len = u->name_len;
+      c->pid = me->id;
+      c->uid = me->cred.euid;
+      c->gid = me->cred.egid;
+      __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+      state = spinlock_acquire(&lock);
+      ab->next = all;
+      ba->next = ab;
+      all = ba;
+      listed = true;
+      /* Room in the backlog, waited for unless the socket does not wait. */
+      while (e == NULL && !target->closed && target->npending >= target->backlog) {
+        if ((open->flags & O_NONBLOCK) != 0)
+          e = kernel_error(0x507, "SockWouldWait:Not yet: the socket at that address is busy");
+        else
+          e = wait_list(&target->waiting, target, "an AF_UNIX socket", false, 0, &state,
+                        daif);
+      }
+      if (e == NULL && target->closed)
+        e = refused();
+      if (e == NULL) {
+        conn_t **at = &target->pending;
+        while (*at != NULL)
+          at = &(*at)->next;
+        *at = c;
+        target->npending++;
+        wake_list(&target->waiting);
+        /* This end: reads what the acceptor writes. */
+        memcpy(u->peer_name, target->name, target->name_len);
+        u->peer_len = target->name_len;
+        u->peer_pid = target->pid;
+        u->peer_uid = target->uid;
+        u->peer_gid = target->gid;
+        u->connected = true;
+        open->mqueue = ba;
+        open->mqueue_peer = ab;
+        __atomic_store_n(&open->kind, DESCRIPTOR_SOCKPAIR, __ATOMIC_RELEASE);
+        c = NULL;
+        ab = ba = NULL;
+      }
+      spinlock_release(&lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      epoll_changed();
+    }
+  }
+  if (listed && ab != NULL) {
+    /* Listed but never queued: both are ours alone. */
+    ab->refs = ba->refs = 1;
+    mqueue_put(ab);
+    mqueue_put(ba);
+  } else if (!listed) {
+    system_heap_free(ab);
+    system_heap_free(ba);
+  }
+  if (c != NULL)
+    system_heap_free(c);
+  if (target != NULL)
+    usock_unref(target);
+  if (old_peer != NULL)
+    usock_unref(old_peer);
+  descriptor_drop(open);
+  return e;
+}
+
+/* Accept: R1 the descriptor, R2 SOCK_NONBLOCK and SOCK_CLOEXEC for the new
+ * one, R3 a buffer for the connector's address (or 0), R4 its size; R0 out
+ * the new descriptor, R4 the address's whole length. */
+static const os_error_t *un_accept(swi_t *s, process_t *me)
+{
+  const os_error_t *e;
+  open_file_t      *open = socket_of(me, (unsigned)s->r[1], &e), *made = NULL;
+  usock_t          *u, *nu = NULL;
+  unsigned          how = (unsigned)s->r[2], fd = 0;
+  uint64_t          daif, state, length = 0;
+  conn_t           *c = NULL;
+
+  if (open == NULL)
+    return e;
+  u = open->usock;
+  if (how & ~(O_NONBLOCK | O_CLOEXEC))
+    e = kernel_error(0x4F1, "MQBadReason:Bad OS_MessageQueue call");
+  else if (u == NULL || open->kind != DESCRIPTOR_UNIXSOCK || !u->listening)
+    e = kernel_error(0x506, "SockNotListening:That socket is not listening");
+  if (e == NULL) {
+    nu = usock_new(u->type);
+    made = descriptor_open_file(NULL, O_RDWR | (how & O_NONBLOCK), 0);
+    if (nu == NULL || made == NULL)
+      e = kernel_error(0x184, "NoSpace:Not enough memory for a socket");
+  }
+  if (e == NULL) {
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&lock);
+    while (e == NULL && u->pending == NULL) {
+      if (u->closed)
+        e = kernel_error(0x506, "SockNotListening:That socket is not listening");
+      else if ((open->flags & O_NONBLOCK) != 0)
+        e = kernel_error(0x507, "SockWouldWait:Nothing to accept yet");
+      else
+        e = wait_list(&u->waiting, u, "an AF_UNIX socket", true, 0, &state, daif);
+    }
+    if (e == NULL) {
+      c = u->pending;
+      u->pending = c->next;
+      u->npending--;
+      wake_list(&u->waiting);             /* room for a connector */
+      memcpy(nu->name, u->name, u->name_len);
+      nu->name_len = u->name_len;
+    }
+    spinlock_release(&lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  }
+  if (e == NULL) {
+    memcpy(nu->peer_name, c->name, c->name_len);
+    nu->peer_len = c->name_len;
+    nu->peer_pid = c->pid;
+    nu->peer_uid = c->uid;
+    nu->peer_gid = c->gid;
+    nu->connected = true;
+    made->kind = DESCRIPTOR_SOCKPAIR;
+    made->terminal = u->type;
+    made->mqueue = c->ab;                 /* reads what the connector writes */
+    made->mqueue_peer = c->ba;
+    made->usock = nu;
+    nu = NULL;
+    system_heap_free(c);
+    epoll_changed();
+    e = address_out(s, s->r[3], s->r[4], made->usock->peer_name, made->usock->peer_len,
+                    &length);
+    if (e == NULL)
+      e = descriptor_give(me, made, (how & O_CLOEXEC) != 0, &fd);
+    if (e != NULL)
+      descriptor_drop(made);              /* the connector sees the end of it */
+    made = NULL;
+  }
+  if (made != NULL)
+    system_heap_free(made);
+  if (nu != NULL)
+    system_heap_free(nu);
+  descriptor_drop(open);
+  if (e != NULL)
+    return e;
+  s->r[0] = fd;
+  s->r[4] = length;
+  return NULL;
+}
+
+/* Name: R1 the descriptor, R2 0 its own address or 1 its peer's, R3 a
+ * buffer, R4 its size; R4 out the address's whole length. */
+static const os_error_t *un_name(swi_t *s, process_t *me)
+{
+  const os_error_t *e;
+  open_file_t      *open = socket_of(me, (unsigned)s->r[1], &e);
+  usock_t          *u;
+  uint8_t           name[UN_PATH_MOST];
+  unsigned          name_len = 0;
+  uint64_t          state, length = 0;
+
+  if (open == NULL)
+    return e;
+  u = open->usock;
+  state = spinlock_acquire(&lock);
+  if (s->r[2] == 0) {
+    if (u != NULL) {
+      memcpy(name, u->name, u->name_len);
+      name_len = u->name_len;
+    }
+  } else if (u != NULL && (u->connected || u->peer != NULL)) {
+    memcpy(name, u->peer_name, u->peer_len);
+    name_len = u->peer_len;
+  } else if (u != NULL || open->kind != DESCRIPTOR_SOCKPAIR)
+    e = not_connected();                  /* a socketpair's peer is unnamed */
+  spinlock_release(&lock, state);
+  if (e == NULL)
+    e = address_out(s, s->r[3], s->r[4], name, name_len, &length);
+  descriptor_drop(open);
+  if (e == NULL)
+    s->r[4] = length;
+  return e;
+}
+
+/* SendMsg: R1 the descriptor, R2 the bytes, R3 how many, R4 flags (1
+ * MSG_DONTWAIT, 2 MSG_NOSIGNAL), R5 an address to send to (or 0), R6 its
+ * length, R7 descriptors to pass (an array of 32-bit numbers, or 0), R8
+ * how many; R0 out the bytes sent. */
+static const os_error_t *un_sendmsg(swi_t *s, process_t *me)
+{
+  const os_error_t *e;
+  open_file_t      *open = socket_of(me, (unsigned)s->r[1], &e);
+  open_file_t     **files = NULL;
+  unsigned          nfiles = (unsigned)s->r[8];
+  usock_t          *u, *target = NULL;
+  mqueue_t         *tx = NULL;
+  uint8_t           name[UN_PATH_MOST], from[UN_PATH_MOST];
+  unsigned          name_len = 0, from_len = 0;
+  bool              taken = false, now;
+  uint64_t          done = 0, state;
+
+  if (open == NULL)
+    return e;
+  u = open->usock;
+  now = (s->r[4] & 1) != 0 || (open->flags & O_NONBLOCK) != 0;
+  if (!memcheck(s, s->r[2], s->r[3], false))
+    e = kernel_error(0x410, "CoreNotReadable:Outside the memory the caller may read");
+  if (e == NULL && nfiles != 0) {
+    if (nfiles > UN_FILES_MOST || !memcheck(s, s->r[7], (uint64_t)nfiles * 4, false))
+      e = kernel_error(0x50B, "SockTooMany:At most 253 descriptors go with a message");
+    else if ((files = system_heap_claim(nfiles * sizeof *files)) == NULL)
+      e = kernel_error(0x184, "NoSpace:Not enough memory for a message");
+    for (unsigned i = 0; e == NULL && i < nfiles; i++) {
+      uint32_t fd;
+      memcpy(&fd, (const void *)(uintptr_t)(s->r[7] + 4 * (uint64_t)i), 4);
+      if ((files[i] = descriptor_get(me, fd)) == NULL) {
+        e = kernel_error(0x4C2, "DescBad:That descriptor is not open");
+        nfiles = i;
+      }
+    }
+  }
+  if (u != NULL) {
+    state = spinlock_acquire(&lock);
+    memcpy(from, u->name, u->name_len);
+    from_len = u->name_len;
+    spinlock_release(&lock, state);
+  }
+  if (e == NULL) {
+    if (open->kind == DESCRIPTOR_SOCKPAIR)
+      tx = open->mqueue_peer;             /* connected: any address is ignored */
+    else if (u->type != 2)
+      e = not_connected();
+    else if (s->r[5] != 0) {
+      if ((e = address_in(s, s->r[5], s->r[6], name, &name_len)) == NULL)
+        e = find_socket(me, name, name_len, &target);
+    } else {
+      state = spinlock_acquire(&lock);
+      if ((target = u->peer) != NULL)
+        target->refs++;
+      spinlock_release(&lock, state);
+      if (target == NULL)
+        e = not_connected();
+    }
+    if (e == NULL && target != NULL) {
+      state = spinlock_acquire(&lock);
+      if (target->type != 2)
+        e = kernel_error(0x50A, "SockNoType:The socket at that address is of another type");
+      else if ((tx = target->rx) == NULL || tx->reader_gone)
+        e = refused();
+      else
+        tx->refs++;
+      spinlock_release(&lock, state);
+      if (e != NULL)
+        tx = NULL;
+    }
+  }
+  if (e == NULL)
+    e = pair_send(tx, s->r[2], s->r[3], now, (s->r[4] & 2) != 0, from, from_len, files,
+                  nfiles, &taken, &done);
+  if (target != NULL) {
+    if (tx != NULL)
+      mqueue_put(tx);
+    usock_unref(target);
+  }
+  if (!taken && files != NULL) {
+    for (unsigned i = 0; i < nfiles; i++)
+      descriptor_drop(files[i]);
+    system_heap_free(files);
+  }
+  descriptor_drop(open);
+  if (e == NULL)
+    s->r[0] = done;
+  return e;
+}
+
+/* RecvMsg: R1 the descriptor, R2 a buffer, R3 its size, R4 flags (1
+ * MSG_DONTWAIT, 4 MSG_CMSG_CLOEXEC), R5 a buffer for the sender's address
+ * (or 0), R6 its size, R7 room for the descriptors passed (32-bit numbers,
+ * or 0), R8 how many fit; R0 out the bytes, R6 the address's whole length
+ * (0 for none), R8 the descriptors given, R9 1 MSG_TRUNC, 2 MSG_CTRUNC. */
+static const os_error_t *un_recvmsg(swi_t *s, process_t *me)
+{
+  const os_error_t *e;
+  open_file_t      *open = socket_of(me, (unsigned)s->r[1], &e);
+  open_file_t      *files[UN_FILES_MOST];
+  uint8_t           from[UN_PATH_MOST];
+  receipt_t         r;
+  mqueue_t         *rx = NULL;
+  usock_t          *u;
+  uint64_t          done = 0, length = 0, state;
+  unsigned          given = 0, most = (unsigned)s->r[8];
+
+  if (open == NULL)
+    return e;
+  u = open->usock;
+  memset(&r, 0, sizeof r);
+  r.from = from;
+  r.from_most = sizeof from;
+  r.files = files;
+  r.files_most = s->r[7] == 0 ? 0 : most > UN_FILES_MOST ? UN_FILES_MOST : most;
+  if (!memcheck(s, s->r[2], s->r[3], true) ||
+      (r.files_most != 0 && !memcheck(s, s->r[7], (uint64_t)r.files_most * 4, true)))
+    e = kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+  if (e == NULL) {
+    if (open->kind == DESCRIPTOR_SOCKPAIR)
+      rx = open->mqueue;
+    else {
+      state = spinlock_acquire(&lock);
+      if (u->type == 2 && (rx = u->rx) != NULL)
+        rx->refs++;
+      spinlock_release(&lock, state);
+      if (rx == NULL)
+        e = not_connected();
+    }
+  }
+  if (e == NULL)
+    e = pair_receive(rx, s->r[2], s->r[3],
+                     (s->r[4] & 1) != 0 || (open->flags & O_NONBLOCK) != 0, &r, &done);
+  if (rx != NULL && open->kind != DESCRIPTOR_SOCKPAIR)
+    mqueue_put(rx);
+  /* The descriptors into this task's table, as many as it has room for. */
+  for (unsigned i = 0; i < r.nfiles; i++) {
+    unsigned fd;
+    if (descriptor_give(me, files[i], (s->r[4] & 4) != 0, &fd) != NULL) {
+      descriptor_drop(files[i]);
+      r.files_dropped = true;
+      continue;
+    }
+    memcpy((void *)(uintptr_t)(s->r[7] + 4 * (uint64_t)given), &fd, 4);
+    given++;
+  }
+  if (e == NULL && s->r[5] != 0 && open->kind != DESCRIPTOR_SOCKPAIR)
+    e = address_out(s, s->r[5], s->r[6], from,
+                    r.from_len < sizeof from ? r.from_len : (unsigned)sizeof from, &length);
+  else if (e == NULL && s->r[5] != 0 && u != NULL)
+    e = address_out(s, s->r[5], s->r[6], u->peer_name, u->peer_len, &length);
+  descriptor_drop(open);
+  if (e != NULL)
+    return e;
+  s->r[0] = done;
+  s->r[6] = length;
+  s->r[8] = given;
+  s->r[9] = (r.truncated ? 1u : 0u) | (r.files_dropped ? 2u : 0u);
+  return NULL;
+}
+
+/* Shutdown: R1 the descriptor, R2 0 reading, 1 writing, 2 both. */
+static const os_error_t *un_shutdown(swi_t *s, process_t *me)
+{
+  const os_error_t *e;
+  open_file_t      *open = socket_of(me, (unsigned)s->r[1], &e);
+  uint64_t          daif, state;
+  unsigned          how = (unsigned)s->r[2];
+
+  if (open == NULL)
+    return e;
+  if (how > 2)
+    e = kernel_error(0x4F1, "MQBadReason:Bad OS_MessageQueue call");
+  else if (open->kind != DESCRIPTOR_SOCKPAIR || open->mqueue == NULL)
+    e = not_connected();
+  if (e == NULL) {
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&lock);
+    if (how != 1) {
+      /* No more reading: reads give the end of the file, the peer's
+       * writes EPIPE. */
+      open->mqueue->reader_gone = true;
+      open->mqueue->writer_gone = true;
+      wake_all(open->mqueue);
+    }
+    if (how != 0) {
+      /* No more writing: the peer reads the end of the file, ours EPIPE. */
+      open->mqueue_peer->writer_gone = true;
+      open->mqueue_peer->reader_gone = true;
+      wake_all(open->mqueue_peer);
+    }
+    spinlock_release(&lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    epoll_changed();
+  }
+  descriptor_drop(open);
+  return e;
+}
+
+/* PeerCred: R1 the descriptor; R0 to R2 out the peer's pid, uid and gid
+ * (SO_PEERCRED): who connected, or the listener as it listened; a
+ * socketpair's own. */
+static const os_error_t *un_peercred(swi_t *s, process_t *me)
+{
+  const os_error_t *e;
+  open_file_t      *open = socket_of(me, (unsigned)s->r[1], &e);
+  usock_t          *u;
+
+  if (open == NULL)
+    return e;
+  u = open->usock;
+  if (u == NULL) {
+    s->r[0] = me->id;
+    s->r[1] = me->cred.euid;
+    s->r[2] = me->cred.egid;
+  } else if (!u->connected)
+    e = not_connected();
+  else {
+    s->r[0] = u->peer_pid;
+    s->r[1] = u->peer_uid;
+    s->r[2] = u->peer_gid;
+  }
+  descriptor_drop(open);
+  return e;
+}
+
+/* read and write on a socket not connected as a stream: a datagram
+ * socket's own way in, and its connect's peer. */
+const os_error_t *usock_io(usock_t *u, bool write, uint64_t buffer, uint64_t length,
+                           bool non_blocking, uint64_t *done)
+{
+  const os_error_t *e = NULL;
+  mqueue_t         *q = NULL;
+  usock_t          *peer = NULL;
+  uint8_t           from[UN_PATH_MOST];
+  unsigned          from_len;
+  uint64_t          state;
+
+  *done = 0;
+  state = spinlock_acquire(&lock);
+  from_len = u->name_len;
+  memcpy(from, u->name, from_len);
+  if (u->type == 2) {
+    if (write) {
+      if ((peer = u->peer) != NULL && (q = peer->rx) != NULL && !q->reader_gone)
+        q->refs++;
+      else
+        q = NULL;
+    } else if ((q = u->rx) != NULL)
+      q->refs++;
+  }
+  spinlock_release(&lock, state);
+  if (q == NULL)
+    return u->type == 2 && write && peer != NULL ? refused() : not_connected();
+  e = write ? pair_send(q, buffer, length, non_blocking, false, from, from_len, NULL, 0, NULL,
+                        done)
+            : pair_receive(q, buffer, length, non_blocking, NULL, done);
+  mqueue_put(q);
+  return e;
+}
+
+/* SocketInfo for an AF_UNIX socket: R3 out 1 if it is listening. */
+static bool un_listening(process_t *me, unsigned fd)
+{
+  open_file_t *open = descriptor_get(me, fd);
+  bool         listening = open != NULL && open->usock != NULL && open->usock->listening;
+
+  if (open != NULL)
+    descriptor_drop(open);
+  return listening;
+}
+
 const os_error_t *swi_message_queue(swi_t *s)
 {
   process_t        *me = process_self();
@@ -882,10 +1922,31 @@ const os_error_t *swi_message_queue(swi_t *s)
     return mq_unlink(s);
   case 6:                                  /* SocketPair */
     return socket_pair(s, me);
+  case 8:                                  /* Socket: AF_UNIX, with a name to come */
+    return un_socket(s, me);
+  case 9:                                  /* Bind */
+    return un_bind(s, me);
+  case 10:                                 /* Listen */
+    return un_listen(s, me);
+  case 11:                                 /* Accept */
+    return un_accept(s, me);
+  case 12:                                 /* Connect */
+    return un_connect(s, me);
+  case 13:                                 /* Name: getsockname, getpeername */
+    return un_name(s, me);
+  case 14:                                 /* SendMsg */
+    return un_sendmsg(s, me);
+  case 15:                                 /* RecvMsg */
+    return un_recvmsg(s, me);
+  case 16:                                 /* Shutdown */
+    return un_shutdown(s, me);
+  case 17:                                 /* PeerCred */
+    return un_peercred(s, me);
   case 7: {                                /* SocketInfo: getsockopt's answers */
     int type = descriptor_socket_type(me, (unsigned)s->r[1]);
     if (type < 0)
       return kernel_error(0x4F7, "MQNotQueue:That descriptor is not a message queue");
+    s->r[3] = un_listening(me, (unsigned)s->r[1]) ? 1 : 0;   /* SO_ACCEPTCONN */
     s->r[0] = (uint64_t)type;             /* 0: open, but not a socket */
     s->r[1] = PAIR_BUFFER;                /* SO_SNDBUF */
     s->r[2] = PAIR_BUFFER;                /* SO_RCVBUF */
