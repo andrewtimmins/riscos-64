@@ -80,6 +80,11 @@ $(WORK)/Templates,fec: mklogin
 	@mkdir -p $(WORK)
 	python3 -I mklogin $@
 
+# The window's pictures (mkpicture), drawn with Configure's mkicons.
+$(WORK)/Sprites,ff9: mkpicture ../../SystemRes/DesktopBoot/Configure/mkicons
+	@mkdir -p $(WORK)
+	python3 -I mkpicture $@
+
 # passwd and su (c.passwd, c.su): programs on CLib for !Unix's bin, over
 # the Users SWIs, so neither is set-user-ID (Images.BCM2837's boot puts
 # them there).
@@ -97,7 +102,8 @@ all: $(WORK)/bin/passwd,e1f $(WORK)/bin/su,e1f $(WORK)/bin/usersmigrate,e1f
 RES_NAME  := Users
 RES_FILES := Messages
 RES_EXTRA := $(WORK)/Login,e1f Resources.Users.Login \
-             $(WORK)/Templates,fec Resources.Users.Templates
+             $(WORK)/Templates,fec Resources.Users.Templates \
+             $(WORK)/Sprites,ff9 Resources.Users.Sprites
 include $(TOOLS)/mk/resources.mk
 
 all: $(RES_SOURCES)
