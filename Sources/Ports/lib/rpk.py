@@ -323,7 +323,15 @@ def tar_xz(out, members, mtime):
 
 
 def write_package(out_dir, fields, objs, conffile, scripts, key, mtime):
+    # The signature covers Control and Files only, so each script has its
+    # own line in Files (pkg refuses one not listed there).
+    objs = dict(objs)
+    for sname in scripts:
+        data = open(scripts[sname], "rb").read()
+        objs[".pkg/Scripts/" + sname] = {"kind": "f", "mode": 0o755, "type": "ffd", "size": len(data),
+                                         "sha": hashlib.sha256(data).hexdigest(), "script": True}
     files = files_text(objs, conffile)
+    objs = {p: o for p, o in objs.items() if not o.get("script")}
     fields["Installed-Size"] = str(sum(o["size"] for o in objs.values() if o["kind"] == "f"))
     control = control_text(fields)
     members = [(".pkg/Control", tarfile.REGTYPE, 0o644, control, None),
@@ -566,7 +574,7 @@ def verify(path, keys=None, quiet=False):
         want[e[1]] = e
     seen = set()
     for m in t.getmembers():
-        if m.name.startswith(".pkg/"):
+        if m.name in (".pkg/Control", ".pkg/Files", ".pkg/Signature"):
             continue
         e = want.get(m.name)
         seen.add(m.name)
@@ -596,6 +604,8 @@ def extract(path, root, keys=None):
     if not ok:
         raise Fail("%s does not verify" % path)
     for e in parse_files(files):
+        if e[1].startswith(".pkg/"):
+            continue                    # a script: pkg's, not the payload's
         dest = os.path.join(root, e[1])
         if e[0] == "d":
             os.makedirs(dest, exist_ok=True)
