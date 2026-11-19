@@ -762,7 +762,7 @@ static void le_in(leconn_t *c, uint16_t cid, const uint8_t *d, size_t n)
 
 static leconn_t *le_connection_complete(uint16_t handle, const leaddr_t *a)
 {
-  uint8_t e[19];
+  uint8_t e[18];                            /* 7.7.65.1: 18 bytes after the subevent code */
   memset(e, 0, sizeof e);
   e[0] = 0; put16(e + 1, handle); e[3] = 0; e[4] = a->type; memcpy(e + 5, a->addr.b, 6);
   put16(e + 11, 0x18); put16(e + 13, 0); put16(e + 15, 0x2A);
@@ -1563,6 +1563,188 @@ static void test_sdp_browse(void)
   l2cap_reset();
 }
 
+/* The connection attempt's ends: an LE Connection Complete exactly as
+ * 7.7.65.1 lays it out (18 bytes after the subevent code: what the
+ * BCM4345C0 sends, and what kint52 dropped for wanting 19), a Create
+ * Connection the chip refuses in its Command Status, and a 20 s attempt
+ * cancelled with nothing pending. */
+static void test_le_connect_ends(void)
+{
+  leaddr_t           a = { { { 0x0A, 0xF4, 0x9C, 0xC0, 0x88, 0xE7 } }, 1 };
+  uint8_t            e[18], p[LE_CREATE_CONN_LEN];
+  le_conn_complete_t cc;
+  bdaddr_t           got;
+
+  memset(e, 0, sizeof e);
+  put16(e + 1, 0x0040); e[4] = 1; memcpy(e + 5, a.addr.b, 6); put16(e + 15, 0x2A);
+  CHECK(le_parse_conn_complete(e, 18, &cc) && cc.status == 0 && cc.handle == 0x0040 && cc.peer.type == 1 &&
+        bt_addr_equal(&cc.peer.addr, &a.addr) && cc.timeout == 0x2A,
+        "LE: an 18-byte Connection Complete is read");
+  CHECK(!le_parse_conn_complete(e, 17, &cc), "LE: a 17-byte one is not");
+  le_create_conn_params(&a, p);
+  CHECK(p[5] == 1 && memcmp(p + 6, a.addr.b, 6) == 0 && p[12] == 0 && get16(p + 17) == 0 &&
+        (uint32_t)get16(p + 19) * 8u > (1u + get16(p + 17)) * get16(p + 15) * 2u,
+        "LE: Create Connection: random peer address, supervision timeout over twice the interval");
+
+  /* refused in the Command Status */
+  cmd_count = 0;
+  CHECK(hog_pair_start(&a), "HOG: a pairing starts");
+  CHECK(hog_row_state(&a.addr) == ROW_CONNECTING, "row: connecting, not connected, at the click");
+  le_command_status(0x200D, 0x0C);
+  CHECK(le_by_addr(&a.addr) == NULL && hog_job(&got, NULL, 0) == JOB_FAILED,
+        "LE: a refused Create Connection frees the attempt and fails the pairing");
+  CHECK(hog_row_state(&a.addr) == ROW_FAILED, "row: pairing failed");
+
+  /* the 20 s, a cancel, and no Connection Complete for it */
+  CHECK(hog_pair_start(&a), "HOG: a pairing starts again");
+  cmd_count = 0;
+  fake_now += 21000000ull;
+  le_after_pump();
+  CHECK(cmd_find(0x200E) >= 0, "LE: no answer in 20 s: Create Connection Cancel");
+  fake_now += 3000000ull;
+  le_after_pump();
+  CHECK(le_by_addr(&a.addr) == NULL && hog_job(NULL, NULL, 0) == JOB_FAILED,
+        "LE: a cancel nothing answers frees the attempt after 2 s");
+
+  /* and the cancel answered as the spec says: status &02 */
+  CHECK(hog_pair_start(&a), "HOG: a pairing starts a third time");
+  fake_now += 21000000ull;
+  le_after_pump();
+  memset(e, 0, sizeof e);
+  e[0] = 0x02;
+  le_event(0x01, e, sizeof e);
+  CHECK(le_by_addr(&a.addr) == NULL && hog_job(NULL, NULL, 0) == JOB_FAILED,
+        "LE: Connection Complete status &02 after the cancel ends the attempt");
+  fake_now += 3000000ull;
+  le_after_pump();
+}
+
+/* The GATT server (c.gatt att_serve): what a device discovering this
+ * machine is answered, and that every request is answered. */
+static void test_att_server(void)
+{
+  uint8_t out[64];
+  size_t  n;
+  static const uint8_t mtu[] = { 0x02, 0x00, 0x02 };
+  static const uint8_t group[] = { 0x10, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28 };
+  static const uint8_t chars[] = { 0x08, 0x01, 0x00, 0x05, 0x00, 0x03, 0x28 };
+  static const uint8_t name[] = { 0x0A, 0x03, 0x00 };
+  static const uint8_t past[] = { 0x04, 0x07, 0x00, 0xFF, 0xFF };
+  static const uint8_t write[] = { 0x12, 0x03, 0x00, 0x41 };
+  static const uint8_t multi[] = { 0x0E, 0x01, 0x00, 0x03, 0x00 };
+  static const uint8_t cmd[] = { 0x52, 0x03, 0x00, 0x41 };
+  static const uint8_t svc[] = { 0x06, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28, 0x00, 0x18 };
+  static const uint8_t badrange[] = { 0x08, 0x05, 0x00, 0x01, 0x00, 0x03, 0x28 };
+
+  n = att_serve(NULL, mtu, sizeof mtu, out, 23);
+  CHECK(n == 3 && out[0] == 0x03 && get16(out + 1) == 256, "ATT server: Exchange MTU answered, 256");
+  n = att_serve(NULL, group, sizeof group, out, 23);
+  CHECK(n == 14 && out[0] == 0x11 && out[1] == 6 && get16(out + 2) == 1 && get16(out + 4) == 5 &&
+        get16(out + 6) == 0x1800 && get16(out + 8) == 6 && get16(out + 12) == 0x1801,
+        "ATT server: primary services &1800 (1-5) and &1801 (6)");
+  n = att_serve(NULL, chars, sizeof chars, out, 23);
+  CHECK(n == 16 && out[0] == 0x09 && out[1] == 7 && get16(out + 2) == 2 && out[4] == 0x02 &&
+        get16(out + 5) == 3 && get16(out + 7) == 0x2A00 && get16(out + 14) == 0x2A01,
+        "ATT server: characteristics Device Name and Appearance");
+  n = att_serve(NULL, name, sizeof name, out, 23);
+  CHECK(n == 10 && out[0] == 0x0B && memcmp(out + 1, "RiscOS-64", 9) == 0, "ATT server: Device Name read");
+  n = att_serve(NULL, svc, sizeof svc, out, 23);
+  CHECK(n == 5 && out[0] == 0x07 && get16(out + 1) == 1 && get16(out + 3) == 5,
+        "ATT server: Find By Type Value finds &1800");
+  n = att_serve(NULL, past, sizeof past, out, 23);
+  CHECK(n == 5 && out[0] == 0x01 && out[1] == 0x04 && out[4] == 0x0A, "ATT server: past the end: Attribute Not Found");
+  n = att_serve(NULL, write, sizeof write, out, 23);
+  CHECK(n == 5 && out[0] == 0x01 && out[4] == 0x03, "ATT server: a write: Write Not Permitted");
+  n = att_serve(NULL, multi, sizeof multi, out, 23);
+  CHECK(n == 5 && out[0] == 0x01 && out[1] == 0x0E && out[4] == 0x06, "ATT server: Read Multiple: Request Not Supported");
+  n = att_serve(NULL, badrange, sizeof badrange, out, 23);
+  CHECK(n == 5 && out[0] == 0x01 && out[4] == 0x01, "ATT server: start after end: Invalid Handle");
+  CHECK(att_serve(NULL, cmd, sizeof cmd, out, 23) == 0, "ATT server: a Write Command has no answer");
+}
+
+/* Report mode (hog-lib): a bonded mouse whose HID service has a report
+ * map (read in three pieces at ATT_MTU 23) and an input Report with its
+ * CCCD and Report Reference: the map read whole, notifications turned on
+ * for the input report, Protocol Mode written Report, and a notification
+ * on the Report read by the map into a pointer movement. */
+static void test_hog_report_mode(void)
+{
+  static const uint8_t map[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09,
+    0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02,
+    0x95, 0x01, 0x75, 0x05, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81,
+    0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xC0, 0xC0 };
+  leaddr_t       a = { { { 0x0A, 0xF4, 0x9D, 0xC0, 0x88, 0xE7 } }, 1 };
+  uint8_t        d[64];
+  const uint8_t *o;
+  size_t         n;
+  leconn_t      *c;
+
+  memset(&the_bond, 0, sizeof the_bond);
+  the_bond.used = true;
+  the_bond.addr = a.addr;
+  the_bond.addr_type = 1;
+  le_bonded = true;
+  sent_count = 0;
+  c = le_connection_complete(0x0050, &a);
+  CHECK(c != NULL, "HOG report mode: a bonded mouse connects");
+  le_encryption_changed(0x0050, 0, true);
+  d[0] = 0x03; put16(d + 1, 23);
+  le_in(c, LE_CID_ATT, d, 3);
+  d[0] = 0x11; d[1] = 6; put16(d + 2, 0x0010); put16(d + 4, 0x0020); put16(d + 6, 0x1812);
+  le_in(c, LE_CID_ATT, d, 8);
+  d[0] = 0x09; d[1] = 7; n = 2;
+  put16(d + n, 0x0011); d[n + 2] = 0x06; put16(d + n + 3, 0x0012); put16(d + n + 5, 0x2A4E); n += 7;
+  put16(d + n, 0x0013); d[n + 2] = 0x02; put16(d + n + 3, 0x0014); put16(d + n + 5, 0x2A4B); n += 7;
+  put16(d + n, 0x0015); d[n + 2] = 0x12; put16(d + n + 3, 0x0016); put16(d + n + 5, 0x2A4D); n += 7;
+  put16(d + n, 0x0019); d[n + 2] = 0x0E; put16(d + n + 3, 0x001A); put16(d + n + 5, 0x2A4D); n += 7;
+  le_in(c, LE_CID_ATT, d, n);
+  d[0] = 0x01; d[1] = 0x08; put16(d + 2, 0x001A); d[4] = 0x0A;
+  le_in(c, LE_CID_ATT, d, 5);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && n == 3 && o[0] == 0x0A && get16(o + 1) == 0x0014, "HOG report mode: Read the Report Map");
+  d[0] = 0x0B; memcpy(d + 1, map, 22);
+  le_in(c, LE_CID_ATT, d, 23);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && n == 5 && o[0] == 0x0C && get16(o + 3) == 22, "HOG report mode: Read Blob from 22");
+  d[0] = 0x0D; memcpy(d + 1, map + 22, 22);
+  le_in(c, LE_CID_ATT, d, 23);
+  d[0] = 0x0D; memcpy(d + 1, map + 44, sizeof map - 44);
+  le_in(c, LE_CID_ATT, d, 1 + sizeof map - 44);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && n == 5 && o[0] == 0x04 && get16(o + 1) == 0x0017 && get16(o + 3) == 0x0018,
+        "HOG report mode: the map whole; Find Information for the input Report's descriptors");
+  d[0] = 0x05; d[1] = 1; put16(d + 2, 0x0017); put16(d + 4, 0x2902); put16(d + 6, 0x0018); put16(d + 8, 0x2908);
+  le_in(c, LE_CID_ATT, d, 10);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && n == 3 && o[0] == 0x0A && get16(o + 1) == 0x0018, "HOG report mode: Read its Report Reference");
+  d[0] = 0x0B; d[1] = 1; d[2] = 1;
+  le_in(c, LE_CID_ATT, d, 3);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && o[0] == 0x04 && get16(o + 1) == 0x001B, "HOG report mode: then the output Report's descriptors");
+  d[0] = 0x05; d[1] = 1; put16(d + 2, 0x001B); put16(d + 4, 0x2908);
+  le_in(c, LE_CID_ATT, d, 6);
+  d[0] = 0x0B; d[1] = 1; d[2] = 2;
+  le_in(c, LE_CID_ATT, d, 3);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && n == 5 && o[0] == 0x12 && get16(o + 1) == 0x0017 && get16(o + 3) == 1,
+        "HOG report mode: notifications on for the input Report (its CCCD, found, not assumed)");
+  d[0] = 0x13;
+  sent_count = 0;
+  le_in(c, LE_CID_ATT, d, 1);
+  o = le_out(LE_CID_ATT, &n);
+  CHECK(o != NULL && n == 4 && o[0] == 0x52 && get16(o + 1) == 0x0012 && o[3] == 1,
+        "HOG report mode: Protocol Mode written Report");
+  CHECK(hog_row_state(&a.addr) == ROW_READY, "HOG report mode: ready");
+  mouse_moves = 0;
+  d[0] = 0x1B; put16(d + 1, 0x0016); d[3] = 1; d[4] = 5; d[5] = (uint8_t)-3;
+  le_in(c, LE_CID_ATT, d, 6);
+  CHECK(mouse_moves == 1 && moved_buttons == 1 && moved_dx == 5 && moved_dy == -3,
+        "HOG report mode: a Report notification (ID 1 put back) moves the pointer");
+  le_disconnected(0x0050, 0x08);
+  le_bonded = false;
+}
+
 int main(void)
 {
   test_crypto();
@@ -1586,6 +1768,9 @@ int main(void)
   test_le_pair_legacy_and_hog();
   test_le_pair_sc();
   test_le_reconnect();
+  test_le_connect_ends();
+  test_att_server();
+  test_hog_report_mode();
   printf("Bluetooth host tests: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

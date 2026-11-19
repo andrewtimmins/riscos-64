@@ -35,7 +35,7 @@ KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 MODULES  := TestLegacy TestSMP TestPDriver TestFS
-PROGRAMS := TestProg TestApp TestDyn TestInterp
+PROGRAMS := TestProg TestApp TestDyn TestInterp TestPIE
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
@@ -139,6 +139,15 @@ $(WORK)/%,ffa: $(WORK)/%
 $(WORK)/TestDyn,e1f: $(WORK)/TestDyn
 	$(CROSS)strip -o $@ $<
 
+# TestPIE: the same program as TestDyn, linked position-independent, as a
+# dynamic program is: the linker gives it PT_PHDR, and TestInterp checks
+# that AT_PHDR is its headers where it was loaded (Doc.Plans.UnixEnv 1.2 a).
+$(WORK)/TestPIE: $(OBJ)/testdyn.o
+	$(LD) -pie -e _start -z max-page-size=4096 -o $@ $(OBJ)/testdyn.o
+
+$(WORK)/TestPIE,e1f: $(WORK)/TestPIE
+	$(CROSS)strip -o $@ $<
+
 RES_NAME  := TestLegacy
 RES_FILES :=
 # TestLegacy carries the test files and the !TestApp application, which
@@ -151,6 +160,7 @@ RES_EXTRA := $(WORK)/TestProg,e1f Resources.Test.TestProg \
              $(WORK)/TestPDriver,ffa Resources.Test.TestPDriver \
              $(WORK)/TestInterp Resources.Test.TestInterp \
              $(WORK)/TestDyn,e1f Resources.Test.TestDyn \
+             $(WORK)/TestPIE,e1f Resources.Test.TestPIE \
              $(WORK)/TestApp,e1f Resources.Test.!TestApp.TestApp \
              Resources/Apps/!Run,feb Resources.Test.!TestApp.!Run \
              Resources/Apps/!Boot,feb Resources.Test.!TestApp.!Boot \
