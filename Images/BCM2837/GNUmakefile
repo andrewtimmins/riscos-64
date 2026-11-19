@@ -90,6 +90,7 @@ BOOTCMDS := ../../Sources/Programmer/BootCmds
 # Users: log-ins, accounts and homes (Doc.Plans.Users2), before the Desktop,
 # which asks it whether someone must log in.
 USERS    := ../../Sources/Programmer/Users
+CLIB     := ../../Sources/Lib/CLib
 SQUASH   := ../../Sources/Programmer/Squash
 TRANSLATOR := ../../Sources/Programmer/Translator
 TERMINAL := ../../Sources/Utilities/Terminal
@@ -305,6 +306,13 @@ boot: components
 	@# passwd and su, over the Users SWIs (Doc.Plans.Users2, 3.5), in !Unix's bin.
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/bin'
 	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
+	@# /lib/ld-musl-aarch64.so.1, musl's libc.so, which is its own dynamic
+	@# loader, and libc.so, a second copy, for dynamically linked ports (FAT
+	@# has no links; Doc.Plans.UnixEnv 1.3).  Our own programs are static.
+	@$(MAKE) -s -C $(CLIB) sdk
+	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/lib'
+	@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/ld-musl-aarch64.so.1,ffd'
+	@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/libc.so,ffd'
 
 # The same ROM without the Desktop module, for the tests that drive the *
 # prompt.  Those type a hundred commands at it and check every line that
