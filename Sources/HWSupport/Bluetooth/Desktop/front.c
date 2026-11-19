@@ -98,14 +98,14 @@ enum { P_QUESTION = 0, P_DIGITS, P_YES, P_NO };
 #define ROW_TOP     0
 #define ROW_HEIGHT  44
 
-/* The List pane over the Devices window's frame (mkres: icon 7 at
- * 12,-484 to 1148,-100), its visible area inside the frame's border and
- * its scroll bar inside the frame's right edge, as !WiFi's (Andy,
- * 08/11/2026). */
-#define PANE_X0     16
-#define PANE_X1     1104
-#define PANE_TOP    (-104)
-#define PANE_BOTTOM (-480)
+/* The List pane over the Devices window's frame (mkres: icon 7, on
+ * 5.30's grid; mkres prints these), its visible area inside the frame's
+ * border and its scroll bar inside the frame's right edge, as !WiFi's
+ * (Andy, 08/11/2026). */
+#define PANE_X0     56
+#define PANE_X1     1076
+#define PANE_TOP    (-160)
+#define PANE_BOTTOM (-536)
 #define ENTRY       64
 
 static messages_t messages = MESSAGES_INIT(DIR ".Messages");
@@ -303,7 +303,8 @@ static void make_rows(void)
     uint32_t flags;
     uint32_t data[3];
   } ic;
-  static const int32_t x0[4] = { 8, 76, 560, 880 }, x1[4] = { 68, 550, 870, 1080 };
+  /* the columns under mkres's headings */
+  static const int32_t x0[4] = { 8, 76, 530, 850 }, x1[4] = { 68, 520, 840, PANE_X1 - PANE_X0 - 8 };
   int32_t extent[4] = { 0, -ROWS * ROW_HEIGHT - 8, PANE_X1 - PANE_X0, 0 };
 
   (void)_swix(Wimp_SetExtent, _INR(0, 1), (long)list_window, extent);

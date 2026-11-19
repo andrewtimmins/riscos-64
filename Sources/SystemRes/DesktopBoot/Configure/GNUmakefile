@@ -43,7 +43,7 @@ $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(SDK_LIBC)
 
 $(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
 $(WORK)/res/UsersSetup/Templates $(WORK)/res/TaskWinSetup/Templates $(WORK)/res/SSHSetup/Templates \
-$(WORK)/res/VNCSetup/Templates $(WORK)/res/DisplaySetup/Templates &: mkres
+$(WORK)/res/VNCSetup/Templates $(WORK)/res/DisplaySetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
