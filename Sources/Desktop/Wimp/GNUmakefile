@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := wimp config task message errors errorbox window open iconstate buffers paint redraw pages input caret keys menu sprites template region tools border textop command filter tiling planes measure watchdog
+SOURCES  := wimp config task message errors errorbox screenlock window open iconstate buffers paint redraw pages input caret keys menu sprites template region tools border textop command filter tiling planes measure watchdog
 OBJECTS  := $(OBJ)/WimpHdr.o $(OBJ)/resources.s.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
