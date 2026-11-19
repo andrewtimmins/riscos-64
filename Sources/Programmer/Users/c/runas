@@ -1,0 +1,447 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* runas.c: running a program as another account (Doc.Plans.RunAs).
+ *
+ * Users_RunAs, for *RunAs and the desktop's Run as: a new task, started
+ * with the account's ids (OS_Process Start's attribute bit 8, so that it
+ * never runs as its starter) and their Choices, scrap directory and
+ * PosixEnv$ variables as its own (bit 9), after that account's password,
+ * or an administrator's own: the rule *Su has (Doc.Plans.Users2, 3.5).
+ *
+ * Users_Sudo, for sudo: the calling task's own ids become the account's,
+ * if /etc/sudoers lets the caller (by its real uid, as sudo) run as them,
+ * after the caller's own password, never the target's, or a ticket: a
+ * successful sudo in the same session within timestamp_timeout minutes
+ * (sudo's tty tickets, keyed here by the session, which each task window
+ * and SSH log-in has of its own).  Session 0, the console's and the
+ * desktop's, which every desktop program shares, never keeps a ticket.
+ *
+ * Every decision is here, in the module, as root: the programs in front
+ * (sudo, su, the Run as window) only ask, so a program that calls the SWIs
+ * itself gains nothing.  Every attempt is said on the serial log. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+#include "userdb.h"
+
+#include "sudoers.h"
+#include "users.h"
+
+#define FAIL_DELAY_MS 2000u               /* account_authenticate's, pam_unix's */
+#define COMMAND_MAX   1000u
+#define OVERLAY_MAX   4096u
+
+#define ATTR_SESSION  2u                  /* Kernel h.process, PROCESS_ATTR_ */
+#define ATTR_DETACHED 16u
+#define ATTR_IDS      256u
+#define ATTR_VARS     512u
+
+/* --- the caller -------------------------------------------------------- */
+
+typedef struct {
+  account_t a;                            /* by real uid; root's for 0 */
+  bool      root;                         /* effective uid 0 */
+  uint32_t  ruid;
+  long      session;
+} caller_t;
+
+static void root_account(account_t *a)
+{
+  memset(a, 0, sizeof *a);
+  strcpy(a->name, "root");
+  strcpy(a->home, "/root");
+  strcpy(a->shell, "/bin/sh");
+}
+
+static bool caller_real(caller_t *c)
+{
+  uint32_t ids[6];
+  long     group = 0, session = 0;
+
+  memset(c, 0, sizeof *c);
+  if (_swix(OS_Process, _INR(0, 3), 20L, 0L, ids, (long)sizeof ids) != NULL)
+    return false;
+  c->ruid = ids[0];
+  c->root = ids[1] == 0;
+  if (_swix(OS_Process, _INR(0, 1) | _OUTR(0, 1), 8L, 0L, &group, &session) == NULL)
+    c->session = session;
+  if (c->ruid == 0) {
+    root_account(&c->a);
+    return true;
+  }
+  return account_find_uid(c->ruid, &c->a);
+}
+
+static bool find_target(const char *name, account_t *a)
+{
+  if (name == NULL || name[0] == '\0')
+    name = "root";
+  if (account_find(name, a))
+    return true;
+  if (strcmp(name, "root") == 0) {
+    root_account(a);
+    return true;
+  }
+  return false;
+}
+
+/* A command line as the log shows it: at most 160 characters, control
+ * characters as '?'. */
+static void printable(const char *in, char *out, size_t size)
+{
+  size_t n = 0;
+
+  for (; in != NULL && *in != '\0' && n + 4 < size && n < 160; in++)
+    out[n++] = (unsigned char)*in < ' ' || *in == 127 ? '?' : *in;
+  if (in != NULL && *in != '\0' && n + 4 < size) {
+    memcpy(out + n, "...", 3);
+    n += 3;
+  }
+  out[n] = '\0';
+}
+
+/* --- Users_RunAs ------------------------------------------------------- */
+
+const _kernel_oserror *runas_start(const char *name, const char *password, const char *command,
+                                   long *task)
+{
+  caller_t  c;
+  account_t target;
+  bool      admin;
+  uint32_t  ids[6 + GROUPS_MAX];
+  char     *vars, shown[200];
+  size_t    ids_size, vars_size;
+  long      id = 0;
+  const _kernel_oserror *e;
+  struct {
+    uint32_t flags, group;
+    uint64_t mask, defaults;
+    uint64_t argv0, argv;
+    uint64_t ids, ids_size, vars, spare;
+  } attr;
+
+  *task = 0;
+  if (command == NULL || command[0] == '\0' || strlen(command) > COMMAND_MAX)
+    return users_error(ERR_NOT_PERM, "BadCommand", NULL);
+  if (!caller_account(&c.a, &c.root))
+    return users_error(ERR_NOT_PERM, "NotPerm", NULL);
+  printable(command, shown, sizeof shown);
+  if (!find_target(name, &target)) {
+    users_sleep_ms(FAIL_DELAY_MS);
+    users_log("users: run as: %s asked to run as %s, who has no account", c.a.name,
+              name != NULL ? name : "root");
+    return users_error(ERR_BAD_PASS, "BadPass", NULL);
+  }
+  if (!c.root) {
+    /* The target's password; or, from an administrator, their own (with
+     * a password of their own: none is never enough). */
+    admin = account_in_wheel(c.a.name);
+    if (!account_verify(target.name, password, false) &&
+        !(admin && account_verify(c.a.name, password, true))) {
+      users_sleep_ms(FAIL_DELAY_MS);
+      users_log("users: run as: %s gave a wrong password to run as %s: %s", c.a.name,
+                target.name, shown);
+      return users_error(ERR_BAD_PASS, "BadPass", NULL);
+    }
+  }
+  if ((vars = malloc(OVERLAY_MAX)) == NULL)
+    return users_error(ERR_NOT_PERM, "NoMem", NULL);
+  vars_size = session_overlay(&target, vars, OVERLAY_MAX);
+  ids_size = session_ids(&target, ids);
+  memset(&attr, 0, sizeof attr);
+  /* A session of its own (it is not the caller's job, and the caller
+   * cannot signal it unless it may signal the account's tasks), nobody
+   * waiting for it, its ids and its own variables. */
+  attr.flags = ATTR_SESSION | ATTR_DETACHED | ATTR_IDS | (vars_size != 0 ? ATTR_VARS : 0u);
+  attr.ids = (uint64_t)(uintptr_t)ids;
+  attr.ids_size = ids_size;
+  attr.vars = (uint64_t)(uintptr_t)vars;
+  e = _swix(OS_Process, _INR(0, 4) | _OUT(1), 1L, command, 2L, 0L, &attr, &id);
+  free(vars);
+  if (e != NULL) {
+    users_log("users: run as: %s could not start %s as %s: %s", c.a.name, shown, target.name,
+              e->errmess);
+    return e;
+  }
+  *task = id;
+  users_log("users: run as: %s started %s as %s (uid %u), task %ld", c.a.name, shown,
+            target.name, (unsigned)target.uid, id);
+  return NULL;
+}
+
+/* --- tickets ------------------------------------------------------------ */
+
+#define TICKETS 32u
+
+static struct {
+  bool     used;
+  uint32_t uid;
+  long     session;
+  int64_t  at;                            /* monotonic ns of the last success */
+} tickets[TICKETS];
+static mtx_t     ticket_lock;
+static once_flag ticket_once = ONCE_FLAG_INIT;
+
+static void ticket_init(void)
+{
+  mtx_init(&ticket_lock, mtx_plain);
+}
+
+static int64_t now_ns(void)
+{
+  long ns = 0;
+
+  (void)_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 1L, &ns);
+  return ns;
+}
+
+static bool ticket_fresh(uint32_t uid, long session, unsigned minutes)
+{
+  bool    fresh = false;
+  int64_t now = now_ns();
+
+  if (session == 0 || minutes == 0)
+    return false;
+  call_once(&ticket_once, ticket_init);
+  mtx_lock(&ticket_lock);
+  for (unsigned i = 0; i < TICKETS; i++)
+    if (tickets[i].used && tickets[i].uid == uid && tickets[i].session == session) {
+      /* A clock that went back (it cannot: monotonic) or a ticket past
+       * its time is no ticket. */
+      fresh = now >= tickets[i].at && now - tickets[i].at < (int64_t)minutes * 60000000000ll;
+      if (!fresh)
+        tickets[i].used = false;
+      break;
+    }
+  mtx_unlock(&ticket_lock);
+  return fresh;
+}
+
+static void ticket_renew(uint32_t uid, long session, unsigned minutes)
+{
+  unsigned slot = TICKETS, oldest = 0;
+
+  if (session == 0 || minutes == 0)
+    return;
+  call_once(&ticket_once, ticket_init);
+  mtx_lock(&ticket_lock);
+  for (unsigned i = 0; i < TICKETS; i++) {
+    if (tickets[i].used && tickets[i].uid == uid && tickets[i].session == session) {
+      slot = i;
+      break;
+    }
+    if (!tickets[i].used && slot == TICKETS)
+      slot = i;
+    if (tickets[i].at < tickets[oldest].at)
+      oldest = i;
+  }
+  if (slot == TICKETS)
+    slot = oldest;
+  tickets[slot].used = true;
+  tickets[slot].uid = uid;
+  tickets[slot].session = session;
+  tickets[slot].at = now_ns();
+  mtx_unlock(&ticket_lock);
+}
+
+static void ticket_forget(uint32_t uid, long session, bool all)
+{
+  call_once(&ticket_once, ticket_init);
+  mtx_lock(&ticket_lock);
+  for (unsigned i = 0; i < TICKETS; i++)
+    if (tickets[i].used && tickets[i].uid == uid && (all || tickets[i].session == session))
+      tickets[i].used = false;
+  mtx_unlock(&ticket_lock);
+}
+
+/* --- /etc/sudoers -------------------------------------------------------- */
+
+typedef struct {
+  char *text;                             /* the file, or NULL: none (the default) */
+  bool  unsafe;                           /* someone other than root may change it */
+  bool  unreadable;                       /* there, but could not be read: nothing allowed */
+} policy_t;
+
+static const _kernel_oserror *do_policy(void *p)
+{
+  policy_t     *pol = p;
+  userdb_file_t f;
+  char          posix[128];
+  uint8_t       block[128];
+  uint32_t      mode = 0, uid = 0;
+
+  pol->text = NULL;
+  pol->unsafe = false;
+  memset(&f, 0, sizeof f);
+  if (userdb_load(USERDB_SUDOERS, &f) != NULL) {
+    pol->unreadable = true;
+    return NULL;
+  }
+  if (f.missing) {
+    userdb_free(&f);
+    return NULL;
+  }
+  /* sudo's own check: the file must be root's and nobody else's to write.
+   * On a format with no owners the mode is derived, root's, with no write
+   * for group or others (Kernel c.ospath), and passes. */
+  userdb_posix_path(USERDB_SUDOERS, posix, sizeof posix);
+  if (_swix(OS_Path, _INR(0, 2), 1L, posix, block) == NULL) {
+    memcpy(&mode, block, 4);
+    memcpy(&uid, block + 32, 4);
+    if (uid != 0 || (mode & 022u) != 0)
+      pol->unsafe = true;
+  }
+  if ((pol->text = malloc(f.size + 1)) != NULL) {
+    memcpy(pol->text, f.text, f.size);
+    pol->text[f.size] = '\0';
+  } else
+    pol->unreadable = true;
+  userdb_free(&f);
+  return NULL;
+}
+
+typedef struct {
+  const account_t *a;
+} group_ctx_t;
+
+static bool in_group(void *ctx, const char *group)
+{
+  return account_in_group(((group_ctx_t *)ctx)->a, group);
+}
+
+static void note(void *ctx, unsigned line, const char *what)
+{
+  (void)ctx;
+  users_log("users: sudo: /etc/sudoers line %u: %s; passed over", line, what);
+}
+
+/* --- Users_Sudo ----------------------------------------------------------- */
+
+const _kernel_oserror *runas_sudo(uint32_t flags, const char *name, const char *password,
+                                  const char *command, char *secure_path, size_t path_size,
+                                  uint32_t *out_flags)
+{
+  caller_t               c;
+  account_t              target;
+  policy_t               pol;
+  group_ctx_t            ctx;
+  sudoers_query_t        q;
+  sudoers_result_t       r;
+  uint32_t               ids[6 + GROUPS_MAX];
+  size_t                 ids_size;
+  char                   shown[200];
+  bool                   need;
+  const _kernel_oserror *e;
+
+  *out_flags = 0;
+  if (secure_path != NULL && path_size > 0)
+    secure_path[0] = '\0';
+  if (!caller_real(&c))
+    return users_error(ERR_NOT_PERM, "NotPerm", NULL);
+  if ((flags & (SUDO_FORGET | SUDO_FORGET_ALL)) != 0) {
+    ticket_forget(c.ruid, c.session, (flags & SUDO_FORGET_ALL) != 0);
+    return NULL;
+  }
+  printable(command, shown, sizeof shown);
+  if (!find_target(name, &target)) {
+    users_log("users: sudo: %s asked to run as %s, who has no account", c.a.name,
+              name != NULL ? name : "root");
+    return users_error(ERR_NOT_PERM, "NoUser", name);
+  }
+  memset(&pol, 0, sizeof pol);
+  (void)as_root(do_policy, &pol);
+  ctx.a = &c.a;
+  q.user = c.a.name;
+  q.target = target.name;
+  q.in_group = in_group;
+  q.note = note;
+  q.ctx = &ctx;
+  sudoers_check(pol.text, &q, &r);
+  free(pol.text);
+  if (secure_path != NULL && path_size > 0)
+    snprintf(secure_path, path_size, "%s", r.secure_path);
+  if (c.root)
+    need = false;                         /* root, as sudo: never asked */
+  else {
+    if (pol.unsafe) {
+      users_log("users: sudo: refused for %s: /etc/sudoers may be changed by someone other "
+                "than root", c.a.name);
+      return users_error(ERR_NOT_PERM, "SudoersUnsafe", NULL);
+    }
+    if (pol.unreadable) {
+      users_log("users: sudo: refused for %s: /etc/sudoers could not be read", c.a.name);
+      return users_error(ERR_NOT_PERM, "SudoersBad", "0");
+    }
+    if (!r.valid) {
+      char line[16];
+
+      snprintf(line, sizeof line, "%u", r.bad_line);
+      users_log("users: sudo: refused for %s: /etc/sudoers has a syntax error at line %u",
+                c.a.name, r.bad_line);
+      return users_error(ERR_NOT_PERM, "SudoersBad", line);
+    }
+    if (!r.allowed) {
+      users_log("users: sudo: %s is not allowed to run as %s: %s", c.a.name, target.name,
+                shown);
+      return users_error(ERR_NOT_PERM, "NotSudoer", c.a.name);
+    }
+    need = !r.nopasswd &&
+           !((flags & SUDO_TICKET) != 0 && ticket_fresh(c.ruid, c.session, r.timeout_minutes));
+  }
+  if ((flags & SUDO_LIST) != 0) {
+    *out_flags = need ? 2u : 0u;
+    return NULL;
+  }
+  if (need) {
+    if (password == NULL)
+      return users_error(ERR_NEED_PASS, "NeedPass", NULL);
+    if (!account_verify(c.a.name, password, true)) {
+      users_sleep_ms(FAIL_DELAY_MS);
+      users_log("users: sudo: %s gave a wrong password%s to run as %s: %s", c.a.name,
+                account_has_password(c.a.name) ? "" : " (the account has no password)",
+                target.name, shown);
+      if (!account_has_password(c.a.name))
+        return users_error(ERR_NOT_PERM, "NoOwnPass", NULL);
+      return users_error(ERR_BAD_PASS, "BadPass", NULL);
+    }
+  }
+  if (!c.root)
+    ticket_renew(c.ruid, c.session, r.timeout_minutes);
+  if ((flags & SUDO_VALIDATE) != 0) {
+    users_log("users: sudo: %s validated", c.a.name);
+    return NULL;
+  }
+  ids_size = session_ids(&target, ids);
+  if ((e = _swix(OS_Process, _INR(0, 3), 23L, 0L, ids, (long)ids_size)) != NULL) {
+    users_log("users: sudo: %s as %s: the ids could not be set: %s", c.a.name, target.name,
+              e->errmess);
+    return e;
+  }
+  *out_flags = 1u;
+  users_log("users: sudo: %s ran as %s (session %ld): %s", c.a.name, target.name, c.session,
+            shown);
+  return NULL;
+}
