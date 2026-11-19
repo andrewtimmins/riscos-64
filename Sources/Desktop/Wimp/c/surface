@@ -35,6 +35,15 @@
  * Everything here is under the Wimp's lock except two things: the blit,
  * which reads a held buffer's fixed fields and its pixels, and the key
  * ring, written by the EventV handler (c.watchdog) with atomics only.
+ *
+ * Step 5 (Doc.Plans.Wayland 11): a viewport (a source rectangle scaled to
+ * a destination size) latched at Commit; presentation feedback from the
+ * frame the vblank worker put on the page shown (c.pages); ARGB8888
+ * blended over what is behind (*WimpSurfaces Translucent On); a V3D
+ * buffer object shown by its global name (ImportBO); and a buffer the
+ * scaler can read given to c.planes as a plane of its own (*WimpPlanes
+ * Surfaces On), not released while a plane set that may still be read
+ * names it.
  */
 
 #include <stdbool.h>
@@ -42,6 +51,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "stdio.h"
 
 #include "kernel.h"
 #include "swis.h"
@@ -55,6 +66,8 @@
 #define VM_MAP_SHARED     8
 #define VM_UNMAP_SHARED   9
 #define FUTEX_WAKE_SHARED 0x101
+#define V3D_OpenBO        0x81C8B
+#define V3D_CloseBO       0x81C8C
 
 #define FORMAT_XRGB8888   0u
 #define FORMAT_ARGB8888   1u
@@ -78,9 +91,14 @@ struct wimp_sbuf {
   uint32_t     width, height, stride, format;
   void        *block;                    /* CreateBuffer's, from c.buffers */
   uint64_t     import;                   /* ImportBuffer's OS_VM 8 handle */
+  uint64_t     v3d_ref;                  /* ImportBO's: V3D_OpenBO's module reference */
+  uint32_t     bus;                      /* pixel (0,0) as the scaler reads it; 0: it cannot */
+  uint32_t     base_bus, bytes;          /* the whole of the memory, for the HAL */
+  bool         cached;                   /* cleaned for the scaler (CreateBuffer's are cached) */
   unsigned     holds;
   bool         owned;                    /* the owner still has the handle */
   bool         release_owed;             /* was current: released when idle */
+  bool         scaler_wait;              /* idle, but a plane set may still read it */
 };
 
 typedef struct wimp_surface {
@@ -94,12 +112,27 @@ typedef struct wimp_surface {
   uint32_t     serial;
   bool         frame_wanted;
   uint32_t     frame_serial;
+  /* The viewport (11.2): source in buffer pixels, 24.8, sw < 0 none;
+   * destination in screen pixels, dw < 0 none.  Pending until Commit. */
+  int32_t      vp[6], vp_pending[6];
+  bool         vp_set_pending;
+  /* Presentation (11.4): a commit waiting for a composite, then for its
+   * frame to be on the page shown. */
+  bool         present_wait, present_due;
+  uint32_t     present_serial, present_frame;
+  unsigned long present_after;           /* the composite that put it out comes after this */
 } wimp_surface_t;
 
 static wimp_sbuf_t    *buffers_list;
 static wimp_surface_t *surfaces;
 static int32_t         next_handle = 1;
 static unsigned long   frames_posted, keys_lost;
+
+/* *WimpSurfaces (Doc.Plans.Wayland 11.8). */
+static bool            viewports_on = true;
+static bool            translucent_on;
+static unsigned long   presented_posted, discarded_posted, scaled_blits, blended_blits;
+uint32_t               wimp_presents_due;
 
 static _kernel_oserror bad_buffer = { 0x1C4, "Wimp: no such surface buffer" };
 static _kernel_oserror bad_size   = { 0x1C4, "Wimp: a surface buffer's size, stride or "
@@ -140,7 +173,20 @@ static void buffer_free(wimp_sbuf_t *b)
     wimp_buffer_free(b->block);
   if (b->import != 0)
     (void)_swix(OS_VM_SWI, _INR(0, 1), (long)VM_UNMAP_SHARED, (long)b->import);
+  if (b->v3d_ref != 0)
+    (void)_swix(V3D_CloseBO, _INR(0, 1), 1L, (long)b->v3d_ref);
   free(b);
+}
+
+/* Freed, unless a plane set the HVS may still read names it: then when
+ * none does (wimp_surface_scaler_reap). */
+static void buffer_free_when_unread(wimp_sbuf_t *b)
+{
+  if (b->bus != 0 && wimp_planes_sbuf_held(b)) {
+    b->scaler_wait = true;
+    return;
+  }
+  buffer_free(b);
 }
 
 static void post(wimp_task_t *t, int32_t window, uint32_t type, const uint32_t *data,
@@ -178,6 +224,11 @@ static void post_coalesced(wimp_task_t *t, int32_t window, uint32_t type,
  * its owner has let go of it. */
 static void buffer_idle(wimp_sbuf_t *b)
 {
+  if (b->bus != 0 && wimp_planes_sbuf_held(b)) {
+    b->scaler_wait = true;                /* the scaler may still read it */
+    return;
+  }
+  b->scaler_wait = false;
   if (!b->owned) {
     buffer_free(b);
     return;
@@ -227,6 +278,10 @@ static _kernel_oserror *create_buffer(wimp_task_t *t, _kernel_swi_regs *r)
   }
   memset(b->block, 0, width * height * 4u);
   b->pixels = b->block;
+  b->bus = wimp_buffer_bus(b->block);    /* 0 where the scaler cannot read the buffers */
+  b->base_bus = b->bus;
+  b->bytes = width * height * 4u;
+  b->cached = BUFFERS_CACHED;
   b->width = width;
   b->height = height;
   b->stride = width * 4u;
@@ -278,6 +333,55 @@ static _kernel_oserror *import_buffer(wimp_task_t *t, _kernel_swi_regs *r)
   return NULL;
 }
 
+/* ImportBO (Doc.Plans.Wayland 11.7): a V3D buffer object by its global
+ * name, held as the Wimp's own reference (V3D_OpenBO R0 bit 0) so that it
+ * outlasts the task that asked.  Contiguous and uncached: the scaler can
+ * read it as it is. */
+static _kernel_oserror *import_bo(wimp_task_t *t, _kernel_swi_regs *r)
+{
+  static _kernel_oserror too_small = { 0x1C4, "Wimp: the buffer object is smaller than the "
+                                              "buffer described" };
+  uint64_t         offset = r->r[3];
+  uint32_t         width = (uint32_t)r->r[4], height = (uint32_t)r->r[5];
+  uint32_t         stride = (uint32_t)r->r[6], format = (uint32_t)r->r[7];
+  long             ref = 0, at = 0, bus = 0, size = 0;
+  _kernel_oserror *e;
+  wimp_sbuf_t     *b;
+
+  if (width == 0 || height == 0 || width > SIDE_MOST || height > SIDE_MOST || format > 1 ||
+      stride < width * 4u || (stride & 3u) != 0 || stride > SIDE_MOST * 16u || (offset & 3u) != 0)
+    return &bad_size;
+  if ((e = _swix(V3D_OpenBO, _INR(0, 1) | _OUTR(0, 3), 1L, (long)r->r[2], &ref, &at, &bus,
+                 &size)) != NULL)
+    return e;
+  if (offset + (uint64_t)stride * (height - 1u) + width * 4u > (uint64_t)(unsigned long)size ||
+      at == 0) {
+    (void)_swix(V3D_CloseBO, _INR(0, 1), 1L, ref);
+    return &too_small;
+  }
+  if ((b = calloc(1, sizeof *b)) == NULL) {
+    (void)_swix(V3D_CloseBO, _INR(0, 1), 1L, ref);
+    return &no_room;
+  }
+  b->pixels = (const uint8_t *)(uintptr_t)at + offset;
+  b->v3d_ref = (uint64_t)ref;
+  b->bus = (uint32_t)bus + (uint32_t)offset;
+  b->base_bus = (uint32_t)bus;
+  b->bytes = (uint32_t)size;
+  b->cached = false;
+  b->width = width;
+  b->height = height;
+  b->stride = stride;
+  b->format = format;
+  b->owner = t;
+  b->owned = true;
+  b->handle = next_handle++;
+  b->next = buffers_list;
+  buffers_list = b;
+  r->r[0] = (uint64_t)b->handle;
+  return NULL;
+}
+
 /* --- surfaces --------------------------------------------------------------- */
 
 static wimp_surface_t *surface_of(const wimp_win_t *w)
@@ -297,6 +401,8 @@ static wimp_surface_t *surface_make(wimp_win_t *w)
   if ((s = calloc(1, sizeof *s)) == NULL)
     return NULL;
   s->w = w;
+  s->vp[2] = s->vp[4] = -1;              /* no viewport */
+  s->vp_pending[2] = s->vp_pending[4] = -1;
   s->next = surfaces;
   surfaces = s;
   w->surface = s;
@@ -312,8 +418,55 @@ static void surface_drop(wimp_surface_t *s)
   if (*at == s)
     *at = s->next;
   buffer_uncurrent(s->current);
+  if (s->present_wait || s->present_due)
+    wimp_presents_due--;
   s->w->surface = NULL;
   free(s);
+}
+
+/* How the current buffer is shown (11.2): the source rectangle in 16.16
+ * and the destination's size, from the viewport when there is one (and
+ * viewports are on), clamped to the buffer. */
+static void view_size(const wimp_surface_t *s, uint32_t *sx, uint32_t *sy, uint32_t *sw,
+                      uint32_t *sh, uint32_t *dw, uint32_t *dh)
+{
+  const wimp_sbuf_t *b = s->current;
+  uint64_t           bw = (uint64_t)b->width << 16, bh = (uint64_t)b->height << 16;
+  uint64_t           x = 0, y = 0, w = bw, h = bh;
+  bool               src = viewports_on && s->vp[2] > 0 && s->vp[3] > 0;
+  bool               dst = viewports_on && s->vp[4] > 0 && s->vp[5] > 0;
+
+  if (src) {
+    x = (uint64_t)(uint32_t)(s->vp[0] < 0 ? 0 : s->vp[0]) << 8;
+    y = (uint64_t)(uint32_t)(s->vp[1] < 0 ? 0 : s->vp[1]) << 8;
+    w = (uint64_t)(uint32_t)s->vp[2] << 8;
+    h = (uint64_t)(uint32_t)s->vp[3] << 8;
+    if (x >= bw) x = bw - 0x10000u;
+    if (y >= bh) y = bh - 0x10000u;
+    if (x + w > bw) w = bw - x;
+    if (y + h > bh) h = bh - y;
+  }
+  *sx = (uint32_t)x;
+  *sy = (uint32_t)y;
+  *sw = (uint32_t)w;
+  *sh = (uint32_t)h;
+  if (dst) {
+    *dw = (uint32_t)s->vp[4];
+    *dh = (uint32_t)s->vp[5];
+  } else {
+    *dw = (uint32_t)((w + 0x8000u) >> 16);
+    *dh = (uint32_t)((h + 0x8000u) >> 16);
+  }
+  if (*dw == 0) *dw = 1;
+  if (*dh == 0) *dh = 1;
+  if (*dw > SIDE_MOST) *dw = SIDE_MOST;
+  if (*dh > SIDE_MOST) *dh = SIDE_MOST;
+}
+
+/* Is the current buffer blended (11.5). */
+static bool blended(const wimp_surface_t *s)
+{
+  return translucent_on && s->current != NULL && s->current->format == FORMAT_ARGB8888;
 }
 
 /* The box of the screen the current buffer covers, clipped to the visible
@@ -322,15 +475,17 @@ static bool covers(const wimp_surface_t *s, int32_t *left, int32_t *top, wimp_bo
 {
   const wimp_tools_t *tools = wimp_tools();
   wimp_box_t          work = wimp_win_work(s->w);
+  uint32_t            sx, sy, sw, sh, dw, dh;
 
   if (s->current == NULL)
     return false;
+  view_size(s, &sx, &sy, &sw, &sh, &dw, &dh);
   *left = work.x0;
   *top = work.y1;
   box->x0 = work.x0;
   box->y1 = work.y1;
-  box->x1 = work.x0 + (int32_t)s->current->width * tools->dx;
-  box->y0 = work.y1 - (int32_t)s->current->height * tools->dy;
+  box->x1 = work.x0 + (int32_t)dw * tools->dx;
+  box->y0 = work.y1 - (int32_t)dh * tools->dy;
   if (box->x1 > work.x1)
     box->x1 = work.x1;
   if (box->y0 < work.y0)
@@ -338,14 +493,15 @@ static bool covers(const wimp_surface_t *s, int32_t *left, int32_t *top, wimp_bo
   return box->x1 > box->x0 && box->y1 > box->y0;
 }
 
-bool wimp_surface_shows(const wimp_win_t *w, wimp_sbuf_t **b, int32_t *left, int32_t *top,
-                        wimp_box_t *box)
+bool wimp_surface_shows(const wimp_win_t *w, wimp_sview_t *v, wimp_box_t *box)
 {
   const wimp_surface_t *s = w->surface;
 
-  if (s == NULL || !covers(s, left, top, box))
+  if (s == NULL || !covers(s, &v->left, &v->top, box))
     return false;
-  *b = s->current;
+  v->b = s->current;
+  view_size(s, &v->sx, &v->sy, &v->sw, &v->sh, &v->dst_w, &v->dst_h);
+  v->blend = blended(s);
   return true;
 }
 
@@ -368,25 +524,135 @@ static void frame_done(wimp_surface_t *s)
   post_coalesced(s->w->owner, s->w->handle, SURFACE_FRAME, data, 3);
 }
 
+/* Presentation (11.4). */
+static void post_presented(wimp_surface_t *s, uint32_t serial, uint32_t seq, uint64_t ns,
+                           uint32_t refresh, uint32_t flags)
+{
+  uint32_t data[6];
+
+  data[0] = serial;
+  data[1] = seq;
+  data[2] = (uint32_t)ns;
+  data[3] = (uint32_t)(ns >> 32);
+  data[4] = refresh;
+  data[5] = flags;
+  presented_posted++;
+  post(s->w->owner, s->w->handle, SURFACE_PRESENTED, data, 6);
+}
+
+static void post_discarded(wimp_surface_t *s, uint32_t serial)
+{
+  uint32_t data[1] = { serial };
+
+  discarded_posted++;
+  post(s->w->owner, s->w->handle, SURFACE_DISCARDED, data, 1);
+}
+
+static unsigned long composite_number(void)
+{
+  unsigned long done = 0, asked = 0;
+
+  wimp_composite_counts(&done, &asked);
+  return done;
+}
+
 void wimp_surface_composited(void)
 {
-  for (wimp_surface_t *s = surfaces; s != NULL; s = s->next)
+  unsigned long now = composite_number();
+
+  for (wimp_surface_t *s = surfaces; s != NULL; s = s->next) {
     if (s->frame_wanted && shown(s))
       frame_done(s);
+    /* The commit waiting for presentation is in this frame if this
+     * composite began after it was made. */
+    if (s->present_wait && (long)(now - s->present_after) > 0) {
+      s->present_wait = false;
+      if (shown(s)) {
+        s->present_due = true;
+        s->present_frame = wimp_pages_next_frame();
+      } else {
+        post_discarded(s, s->present_serial);
+        wimp_presents_due--;
+      }
+    }
+  }
+}
+
+/* From the input pump: each commit whose frame is on the page shown. */
+void wimp_surface_present_pump(void)
+{
+  uint32_t frame, seq, refresh, flags;
+  uint64_t ns;
+
+  if (wimp_presents_due == 0)
+    return;
+  wimp_pages_presented(&frame, &seq, &ns, &refresh, &flags);
+  for (wimp_surface_t *s = surfaces; s != NULL; s = s->next)
+    if (s->present_due && (int32_t)(frame - s->present_frame) >= 0) {
+      s->present_due = false;
+      wimp_presents_due--;
+      post_presented(s, s->present_serial, seq, ns, refresh, flags);
+    }
+}
+
+/* Damage in buffer pixels to the screen through the view (11.2), rounded
+ * outwards. */
+static void damage_on(const wimp_surface_t *s, const wimp_box_t *d, int32_t left, int32_t top,
+                      wimp_box_t *on)
+{
+  const wimp_tools_t *tools = wimp_tools();
+  uint32_t            sx, sy, sw, sh, dw, dh;
+  int64_t             x0, x1, y0, y1;
+
+  view_size(s, &sx, &sy, &sw, &sh, &dw, &dh);
+  x0 = (((int64_t)d->x0 << 16) - sx) * dw;
+  x1 = (((int64_t)d->x1 << 16) - sx) * dw;
+  y0 = (((int64_t)d->y0 << 16) - sy) * dh;
+  y1 = (((int64_t)d->y1 << 16) - sy) * dh;
+  x0 = x0 < 0 ? -((-x0 + sw - 1) / sw) : x0 / sw;        /* floor */
+  y0 = y0 < 0 ? -((-y0 + sh - 1) / sh) : y0 / sh;
+  x1 = x1 <= 0 ? -(-x1 / sw) : (x1 + sw - 1) / sw;       /* ceiling */
+  y1 = y1 <= 0 ? -(-y1 / sh) : (y1 + sh - 1) / sh;
+  on->x0 = left + (int32_t)x0 * tools->dx;
+  on->x1 = left + (int32_t)x1 * tools->dx;
+  on->y1 = top - (int32_t)y0 * tools->dy;
+  on->y0 = top - (int32_t)y1 * tools->dy;
+}
+
+/* A plane's cached buffer cleaned to the point of coherency where the
+ * scaler reads it (rows y0 to y1 of the buffer). */
+static void clean_rows(const wimp_sbuf_t *b, uint32_t y0, uint32_t y1)
+{
+  uint64_t ctr, line;
+
+  if (!b->cached || b->bus == 0 || !wimp_planes_surfaces_on())
+    return;
+  if (y1 > b->height)
+    y1 = b->height;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  line = 4u << ((ctr >> 16) & 0xFu);
+  for (uint32_t y = y0; y < y1; y++) {
+    uintptr_t a = (uintptr_t)(b->pixels + (uint64_t)y * b->stride) & ~(uintptr_t)(line - 1u);
+    uintptr_t end = (uintptr_t)(b->pixels + (uint64_t)y * b->stride) + b->width * 4u;
+
+    for (; a < end; a += line)
+      __asm__ volatile("dc cvac, %0" : : "r"(a) : "memory");
+  }
+  __asm__ volatile("dsb sy" : : : "memory");
 }
 
 static _kernel_oserror *commit(wimp_surface_t *s, uint32_t flags, uint32_t *serial)
 {
-  const wimp_tools_t *tools = wimp_tools();
-  int32_t             left, top;
-  wimp_box_t          box, work = wimp_win_work(s->w);
-  bool                marked = false, resized = false;
+  int32_t    left, top;
+  wimp_box_t box, work = wimp_win_work(s->w);
+  bool       marked = false, resized = false, new_buffer = false;
 
   if (s->attach_pending) {
     wimp_sbuf_t *old = s->current;
 
     resized = old == NULL || s->pending == NULL || old->width != s->pending->width ||
               old->height != s->pending->height;
+    new_buffer = old != s->pending;
     s->current = s->pending;              /* its hold moves with it */
     s->pending = NULL;
     s->attach_pending = false;
@@ -395,20 +661,26 @@ static _kernel_oserror *commit(wimp_surface_t *s, uint32_t flags, uint32_t *seri
     else
       wimp_surface_unhold(old);           /* the same buffer again: one hold */
   }
+  if (s->vp_set_pending) {
+    /* A new viewport changes the size shown: the whole work area. */
+    if (memcmp(s->vp, s->vp_pending, sizeof s->vp) != 0)
+      resized = true;
+    memcpy(s->vp, s->vp_pending, sizeof s->vp);
+    s->vp_set_pending = false;
+  }
   s->serial++;
   *serial = s->serial;
   if (resized || s->damage_all) {
     /* The whole work area: the buffer, and the background round it. */
     wimp_mark_window(s->w, &work);
     marked = true;
+    if (s->current != NULL)
+      clean_rows(s->current, 0, s->current->height);
   } else if (s->damage_count > 0 && covers(s, &left, &top, &box)) {
     for (unsigned i = 0; i < s->damage_count; i++) {
       wimp_box_t d = s->damage[i], on;
 
-      on.x0 = left + d.x0 * tools->dx;
-      on.x1 = left + d.x1 * tools->dx;
-      on.y1 = top - d.y0 * tools->dy;
-      on.y0 = top - d.y1 * tools->dy;
+      damage_on(s, &d, left, top, &on);
       if (on.x0 < box.x0) on.x0 = box.x0;
       if (on.x1 > box.x1) on.x1 = box.x1;
       if (on.y0 < box.y0) on.y0 = box.y0;
@@ -417,8 +689,13 @@ static _kernel_oserror *commit(wimp_surface_t *s, uint32_t flags, uint32_t *seri
         wimp_mark_window(s->w, &on);
         marked = true;
       }
+      clean_rows(s->current, d.y0 < 0 ? 0u : (uint32_t)d.y0, d.y1 < 0 ? 0u : (uint32_t)d.y1);
     }
   }
+  /* A plane showing another buffer, or the same at another size, needs a
+   * new set (c.planes). */
+  if ((new_buffer || resized) && s->w->plane)
+    wimp_planes_moved(s->w);
   s->damage_count = 0;
   s->damage_all = false;
   if ((flags & 1u) != 0) {
@@ -427,6 +704,29 @@ static _kernel_oserror *commit(wimp_surface_t *s, uint32_t flags, uint32_t *seri
     /* Nothing to put on the screen: answered at once if it is shown. */
     if (!marked && shown(s))
       frame_done(s);
+  }
+  /* Presentation (11.4): a commit not yet put out by a composite is
+   * replaced by this one and never shown. */
+  if (s->present_wait && (marked || (flags & 2u) != 0)) {
+    s->present_wait = false;
+    wimp_presents_due--;
+    post_discarded(s, s->present_serial);
+  }
+  if ((flags & 2u) != 0) {
+    if (marked) {
+      s->present_wait = true;
+      s->present_serial = s->serial;
+      s->present_after = composite_number();
+      wimp_presents_due++;
+    } else if (shown(s)) {
+      uint32_t seq, refresh;
+      uint64_t ns;
+
+      wimp_pages_vsync_now(&seq, &ns, &refresh);
+      post_presented(s, s->serial, seq, ns, refresh, 0u);
+    } else {
+      post_discarded(s, s->serial);
+    }
   }
   if (marked)
     (void)wimp_composite();
@@ -462,7 +762,7 @@ _kernel_oserror *wimp_surface_swi(_kernel_swi_regs *r)
   _kernel_oserror *e;
 
   if (r->r[1] == 0) {                    /* Info */
-    r->r[0] = 1;
+    r->r[0] = 2;                          /* 2: viewports, presentation, ImportBO */
     r->r[1] = FORMATS;
     r->r[2] = SIDE_MOST;
     return NULL;
@@ -474,12 +774,27 @@ _kernel_oserror *wimp_surface_swi(_kernel_swi_regs *r)
       return create_buffer(t, r);
     case 2:
       return import_buffer(t, r);
+    case 10:                             /* ImportBO (11.7) */
+      return import_bo(t, r);
+    case 9:                              /* SetViewport (11.2) */
+      if ((e = own_window(t, (int32_t)r->r[2], &w)) != NULL)
+        return e;
+      if ((s = surface_make(w)) == NULL)
+        return &no_room;
+      for (unsigned i = 0; i < 6; i++)
+        s->vp_pending[i] = (int32_t)r->r[3 + i];
+      if (s->vp_pending[2] <= 0 || s->vp_pending[3] <= 0)
+        s->vp_pending[0] = s->vp_pending[1] = 0, s->vp_pending[2] = s->vp_pending[3] = -1;
+      if (s->vp_pending[4] <= 0 || s->vp_pending[5] <= 0)
+        s->vp_pending[4] = s->vp_pending[5] = -1;
+      s->vp_set_pending = true;
+      return NULL;
     case 3:                              /* DestroyBuffer */
       if ((b = buffer_find((int32_t)r->r[2], t)) == NULL)
         return &bad_buffer;
       b->owned = false;
       if (b->holds == 0)
-        buffer_free(b);
+        buffer_free_when_unread(b);
       return NULL;
     case 4:                              /* Attach */
       if ((e = own_window(t, (int32_t)r->r[2], &w)) != NULL)
@@ -571,15 +886,41 @@ _kernel_oserror *wimp_surface_swi(_kernel_swi_regs *r)
 #define MODEFLAG_64K    (1u << 7)
 #define MODEFLAG_RGB    (1u << 14)
 
-void wimp_surface_blit(const wimp_sbuf_t *b, int32_t left, int32_t top, const wimp_box_t *on)
+/* One premultiplied ARGB pixel over an 8-bit-a-channel one (11.5):
+ * c = s + d * (255 - a) / 255, each channel. */
+static inline uint32_t over(uint32_t src, uint32_t r, uint32_t g, uint32_t b, uint32_t *ro,
+                            uint32_t *go, uint32_t *bo)
+{
+  uint32_t a = src >> 24, k = 255u - a;
+  uint32_t x;
+
+  x = r * k + 128u;
+  r = (x + (x >> 8)) >> 8;
+  x = g * k + 128u;
+  g = (x + (x >> 8)) >> 8;
+  x = b * k + 128u;
+  b = (x + (x >> 8)) >> 8;
+  r += src >> 16 & 0xFFu;
+  g += src >> 8 & 0xFFu;
+  b += src & 0xFFu;
+  *ro = r > 255u ? 255u : r;
+  *go = g > 255u ? 255u : g;
+  *bo = b > 255u ? 255u : b;
+  return a;
+}
+
+void wimp_surface_blit(const wimp_sview_t *v, const wimp_box_t *on)
 {
   static const uint32_t ask[] = { VAR_SCREENSTART, 0u, 6u, 9u, 4u, 5u, 11u, 12u, 0x88u, 0x89u,
                                   0xFFFFFFFFu };
+  const wimp_sbuf_t *b = v->b;
   uint32_t got[12] = { 0 };
   uint8_t *base;
   uint32_t flags, pitch, log2bpp, xeig, yeig;
   int32_t  xlimit, ylimit, orgx, orgy;
-  int32_t  px0, px1, py0, py1, bx0, by_top;
+  int32_t  px0, px1, py0, py1, lpx, tpy;
+  bool     unity, blend = v->blend;
+  uint64_t xstep, ystep;
 
   if (_swix(OS_ReadVduVariables, _INR(0, 1), ask, got) != NULL)
     return;
@@ -597,61 +938,279 @@ void wimp_surface_blit(const wimp_sbuf_t *b, int32_t left, int32_t top, const wi
     return;                               /* 256 colours and fewer: not in v1 */
 
   /* The piece in the output's pixels, x across from the left and y up
-   * from the bottom, clipped to the output. */
+   * from the bottom, clipped to the output and to the destination. */
   px0 = (on->x0 + orgx) >> xeig;
   px1 = (on->x1 + orgx) >> xeig;
   py0 = (on->y0 + orgy) >> yeig;
   py1 = (on->y1 + orgy) >> yeig;
+  lpx = (v->left + orgx) >> xeig;          /* the destination's column 0 */
+  tpy = ((v->top + orgy) >> yeig) - 1;      /* its row 0, from the bottom */
   if (px0 < 0) px0 = 0;
   if (py0 < 0) py0 = 0;
   if (px1 > xlimit + 1) px1 = xlimit + 1;
   if (py1 > ylimit + 1) py1 = ylimit + 1;
-  /* And in the buffer's: its column 0 at left, its row 0 just under top. */
-  bx0 = px0 - ((left + orgx) >> xeig);
-  by_top = ((top + orgy) >> yeig) - 1;
-  if (bx0 < 0) {
-    px0 -= bx0;
-    bx0 = 0;
-  }
-  if (px1 - px0 + bx0 > (int32_t)b->width)
-    px1 = px0 + (int32_t)b->width - bx0;
-  if (px1 <= px0)
+  if (px0 < lpx) px0 = lpx;
+  if (px1 > lpx + (int32_t)v->dst_w) px1 = lpx + (int32_t)v->dst_w;
+  if (py1 > tpy + 1) py1 = tpy + 1;
+  if (py0 < tpy + 1 - (int32_t)v->dst_h) py0 = tpy + 1 - (int32_t)v->dst_h;
+  if (px1 <= px0 || py1 <= py0)
     return;
+  /* One buffer pixel to one screen pixel, or nearest-neighbour steps of
+   * the source over the destination, in 16.16 (11.2). */
+  unity = v->sw == v->dst_w << 16 && v->sh == v->dst_h << 16 && (v->sx & 0xFFFFu) == 0 &&
+          (v->sy & 0xFFFFu) == 0;
+  xstep = ((uint64_t)v->sw) / v->dst_w;
+  ystep = ((uint64_t)v->sh) / v->dst_h;
+  if (!unity)
+    scaled_blits++;
+  if (blend)
+    blended_blits++;
 
   for (int32_t py = py1 - 1; py >= py0; py--) {
-    int32_t         by = by_top - py;
-    const uint32_t *from;
+    uint32_t        ry = (uint32_t)(tpy - py), by;
+    const uint32_t *row;
     int32_t         n = px1 - px0;
+    uint32_t        rx0 = (uint32_t)(px0 - lpx);
+    uint64_t        x16 = v->sx + xstep / 2u + (uint64_t)rx0 * xstep;
+    uint32_t        bx0 = (v->sx >> 16) + rx0;
 
-    if (by < 0 || by >= (int32_t)b->height)
-      continue;
-    from = (const uint32_t *)(const void *)(b->pixels + (uint64_t)by * b->stride) + bx0;
+    by = unity ? (v->sy >> 16) + ry : (uint32_t)((v->sy + ystep / 2u + (uint64_t)ry * ystep) >> 16);
+    if (by >= b->height)
+      by = b->height - 1u;
+    row = (const uint32_t *)(const void *)(b->pixels + (uint64_t)by * b->stride);
     if (log2bpp == 5) {
       uint32_t *to = (uint32_t *)(void *)(base + (uint64_t)(ylimit - py) * pitch) + px0;
+      bool      rgb = (flags & MODEFLAG_RGB) != 0;
 
-      if ((flags & MODEFLAG_RGB) != 0) {
-        for (int32_t i = 0; i < n; i++)
-          to[i] = from[i] & 0x00FFFFFFu;
-      } else {
-        for (int32_t i = 0; i < n; i++) {
-          uint32_t p = from[i];
+      for (int32_t i = 0; i < n; i++) {
+        uint32_t bx = unity ? bx0 + (uint32_t)i : (uint32_t)((x16 + (uint64_t)i * xstep) >> 16);
+        uint32_t p, r, g, bl;
 
-          to[i] = (p & 0x0000FF00u) | (p >> 16 & 0xFFu) | (p & 0xFFu) << 16;
+        if (bx >= b->width)
+          bx = b->width - 1u;
+        p = row[bx];
+        if (blend && (p >> 24) != 0xFFu) {
+          uint32_t d = to[i], dr = rgb ? d >> 16 & 0xFFu : d & 0xFFu, dg = d >> 8 & 0xFFu;
+          uint32_t db = rgb ? d & 0xFFu : d >> 16 & 0xFFu;
+
+          (void)over(p, dr, dg, db, &r, &g, &bl);
+        } else {
+          r = p >> 16 & 0xFFu;
+          g = p >> 8 & 0xFFu;
+          bl = p & 0xFFu;
         }
+        to[i] = rgb ? r << 16 | g << 8 | bl : bl << 16 | g << 8 | r;
       }
     } else {
       uint16_t *to = (uint16_t *)(void *)(base + (uint64_t)(ylimit - py) * pitch) + px0;
       bool      rgb = (flags & MODEFLAG_RGB) != 0, six = (flags & MODEFLAG_64K) != 0;
 
       for (int32_t i = 0; i < n; i++) {
-        uint32_t p = from[i], r8 = p >> 16 & 0xFFu, g8 = p >> 8 & 0xFFu, b8 = p & 0xFFu;
-        uint32_t hi = rgb ? r8 : b8, lo = rgb ? b8 : r8;
+        uint32_t bx = unity ? bx0 + (uint32_t)i : (uint32_t)((x16 + (uint64_t)i * xstep) >> 16);
+        uint32_t p, r8, g8, b8, hi, lo;
 
+        if (bx >= b->width)
+          bx = b->width - 1u;
+        p = row[bx];
+        r8 = p >> 16 & 0xFFu;
+        g8 = p >> 8 & 0xFFu;
+        b8 = p & 0xFFu;
+        if (blend && (p >> 24) != 0xFFu) {
+          uint32_t d = to[i], dh, dg, dl;
+
+          if (six) {
+            dh = (d >> 11 & 0x1Fu) << 3;
+            dg = (d >> 5 & 0x3Fu) << 2;
+          } else {
+            dh = (d >> 10 & 0x1Fu) << 3;
+            dg = (d >> 5 & 0x1Fu) << 3;
+          }
+          dl = (d & 0x1Fu) << 3;
+          /* hi is red on an RGB screen, blue otherwise. */
+          (void)over(p, rgb ? dh : dl, dg, rgb ? dl : dh, &r8, &g8, &b8);
+        }
+        hi = rgb ? r8 : b8;
+        lo = rgb ? b8 : r8;
         to[i] = six ? (uint16_t)((hi >> 3) << 11 | (g8 >> 2) << 5 | lo >> 3)
                     : (uint16_t)((hi >> 3) << 10 | (g8 >> 3) << 5 | lo >> 3);
       }
     }
   }
+}
+
+/* --- translucency and planes (Doc.Plans.Wayland 11.5, 11.6) -------------------- */
+
+bool wimp_surface_translucent_shown(void)
+{
+  if (!translucent_on)
+    return false;
+  for (const wimp_surface_t *s = surfaces; s != NULL; s = s->next)
+    if (blended(s) && shown(s))
+      return true;
+  return false;
+}
+
+void wimp_surface_mark_translucent(void)
+{
+  if (!translucent_on)
+    return;
+  for (wimp_surface_t *s = surfaces; s != NULL; s = s->next) {
+    int32_t    left, top;
+    wimp_box_t box;
+
+    if (blended(s) && shown(s) && covers(s, &left, &top, &box))
+      wimp_mark_screen(&box);
+  }
+}
+
+bool wimp_surface_plane(const wimp_win_t *w, const wimp_box_t *clip, wimp_splane_t *p)
+{
+  const wimp_surface_t *s = w->surface;
+  const wimp_tools_t   *tools = wimp_tools();
+  const wimp_sbuf_t    *b;
+  int32_t               left, top;
+  wimp_box_t            box;
+  uint32_t              sx, sy, sw, sh, dw, dh, col, row;
+
+  if (s == NULL || (b = s->current) == NULL || b->bus == 0 || blended(s) ||
+      !covers(s, &left, &top, &box))
+    return false;
+  view_size(s, &sx, &sy, &sw, &sh, &dw, &dh);
+  /* Unscaled only (the HAL's window planes are unity), whole pixels. */
+  if (sw != dw << 16 || sh != dh << 16 || (sx & 0xFFFFu) != 0 || (sy & 0xFFFFu) != 0)
+    return false;
+  if (box.x0 < clip->x0) box.x0 = clip->x0;
+  if (box.y0 < clip->y0) box.y0 = clip->y0;
+  if (box.x1 > clip->x1) box.x1 = clip->x1;
+  if (box.y1 > clip->y1) box.y1 = clip->y1;
+  box.x0 = (box.x0 + 1) & ~1;
+  box.y0 = (box.y0 + 1) & ~1;
+  box.x1 &= ~1;
+  box.y1 &= ~1;
+  if (box.x1 <= box.x0 || box.y1 <= box.y0)
+    return false;
+  col = (sx >> 16) + (uint32_t)((box.x0 - left) / tools->dx);
+  row = (sy >> 16) + (uint32_t)((top - box.y1) / tools->dy);
+  p->b = s->current;
+  p->bus = b->bus + row * b->stride + col * 4u;
+  p->base = b->base_bus;
+  p->bytes = b->bytes;
+  p->pitch = b->stride;
+  p->box = box;
+  p->logical = (uint64_t)(uintptr_t)(b->pixels + (uint64_t)row * b->stride + col * 4u);
+  return true;
+}
+
+void wimp_surface_clean(wimp_sbuf_t *b)
+{
+  if (b != NULL)
+    clean_rows(b, 0, b->height);
+}
+
+void wimp_surface_scaler_reap(void)
+{
+  wimp_sbuf_t *b = buffers_list;
+
+  while (b != NULL) {
+    wimp_sbuf_t *next = b->next;
+
+    if (b->scaler_wait && b->holds == 0 && !wimp_planes_sbuf_held(b))
+      buffer_idle(b);                     /* released, or freed */
+    b = next;
+  }
+}
+
+static bool word_is(const char *a, const char *w)
+{
+  size_t n = strlen(w);
+
+  for (size_t i = 0; i < n; i++) {
+    char c = a[i];
+
+    if (c >= 'A' && c <= 'Z')
+      c = (char)(c - 'A' + 'a');
+    if (c != w[i])
+      return false;
+  }
+  return (unsigned char)a[n] <= ' ';
+}
+
+static const char *next_word(const char *a)
+{
+  while ((unsigned char)*a > ' ')
+    a++;
+  while (*a == ' ')
+    a++;
+  return a;
+}
+
+_kernel_oserror *wimp_surfaces_command(const char *args, int argc)
+{
+  static _kernel_oserror bad = { 0xDC, "Syntax: *WimpSurfaces [Viewports On|Off] "
+                                       "[Translucent On|Off]" };
+  unsigned      n_surfaces = 0, n_buffers = 0, n_translucent = 0, n_planes = 0;
+  unsigned long frames, lost;
+  char          line[200];
+
+  if (argc > 0) {
+    const char *a = args;
+
+    while (*a == ' ')
+      a++;
+    while (*a > ' ') {
+      const char *v = next_word(a);
+      bool        on;
+
+      if (word_is(v, "on"))
+        on = true;
+      else if (word_is(v, "off"))
+        on = false;
+      else
+        return &bad;
+      wimp_lock();
+      if (word_is(a, "viewports"))
+        viewports_on = on;
+      else if (word_is(a, "translucent"))
+        translucent_on = on;
+      else {
+        wimp_unlock();
+        return &bad;
+      }
+      /* Everything put together again with the new picture, by the
+       * desktop's own threads (as *WimpPlanes does). */
+      wimp_composite_all();
+      wimp_unlock();
+      __atomic_fetch_add(&wimp_input_word, 1u, __ATOMIC_RELEASE);
+      (void)_swix(OS_Futex, _INR(0, 2), FUTEX_WAKE_SHARED, &wimp_input_word, 0x7FFFFFFFL);
+      a = next_word(v);
+    }
+    return NULL;
+  }
+  wimp_lock();
+  for (const wimp_surface_t *s = surfaces; s != NULL; s = s->next) {
+    n_surfaces++;
+    if (blended(s))
+      n_translucent++;
+    if (s->w->plane)
+      n_planes++;
+  }
+  for (const wimp_sbuf_t *b = buffers_list; b != NULL; b = b->next)
+    n_buffers++;
+  frames = frames_posted;
+  lost = __atomic_load_n(&keys_lost, __ATOMIC_RELAXED);
+  wimp_unlock();
+  snprintf(line, sizeof line, "Viewports %s, translucent %s, surface planes %s (*WimpPlanes "
+           "Surfaces)", viewports_on ? "on" : "off", translucent_on ? "on" : "off",
+           wimp_planes_surfaces_on() ? "on" : "off");
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+  snprintf(line, sizeof line, "%u surfaces (%u translucent, %u planes), %u buffers; %lu "
+           "FrameDone, %lu Presented, %lu Discarded; %lu scaled and %lu blended blits; %lu "
+           "keys lost", n_surfaces, n_translucent, n_planes, n_buffers, frames,
+           presented_posted, discarded_posted, scaled_blits, blended_blits, lost);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+  return NULL;
 }
 
 /* --- input -------------------------------------------------------------------- */
@@ -698,6 +1257,7 @@ void wimp_surface_pump(void)
                                                                                      : -1;
   uint32_t    in = __atomic_load_n(&key_in, __ATOMIC_ACQUIRE);
 
+  wimp_surface_present_pump();            /* frames on the page shown (11.4) */
   __atomic_store_n(&key_focus, focus, __ATOMIC_RELEASE);
   while (key_out != in) {
     uint32_t data[3];
@@ -893,7 +1453,7 @@ void wimp_surface_task_gone(wimp_task_t *t)
       b->owned = false;
       b->release_owed = false;
       if (b->holds == 0)
-        buffer_free(b);
+        buffer_free_when_unread(b);
     }
     b = next;
   }
