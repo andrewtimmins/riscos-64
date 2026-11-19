@@ -1,0 +1,1045 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c (cmhg.DisplayLinkHdr): the DisplayLink USB 2 display driver.
+ *
+ * Three parts, each in this file's sections below:
+ *
+ *   USB      a class driver registered with the USB module through its
+ *            client interface (HWSupport.USB h.usbclient): it is offered
+ *            each vendor &17E9 interface of class &FF, claims the first,
+ *            opens its bulk OUT endpoint and two transfers.  Hot-plug is
+ *            USB's: attach and detach come from its worker.
+ *   GraphicsV a driver registered with OS_ScreenMode 64 and started with
+ *            65 (5.30's registers; 5.30's StartDriver makes it current only
+ *            if there is none, so it becomes a further display, never the
+ *            primary, Doc.Plans.Displays 2.4).  It answers for its driver
+ *            number, head 0, only.  The framestore is its own, in RAM, in a
+ *            dynamic area; the OS draws there and says what changed with
+ *            GraphicsV 33 (Doc.Plans.Displays 3.1, 3.4, provisional).
+ *   worker   the module's worker (OS_Worker) does everything slow: the
+ *            adapter's set-up (key, vendor descriptor, EDID, mode), and
+ *            every frame: the changed rows of the staging copy compared
+ *            with a shadow of what the adapter holds, the differences
+ *            compressed (c.dlproto, RLX) into a free transfer and sent.
+ *            When a frame's transfers have all completed it raises
+ *            GraphicsV 1 (VSync) for its driver: for a display with no
+ *            scan-out that means "ready for the next frame" (3.4).
+ *
+ * Locks: dl.lock (a C11 mutex) covers the staging copy, the dirty rows,
+ * the mode and every use of the USB device; it is held for one row or one
+ * control request at a time.  Transfer callbacks (the controller's
+ * interrupt) touch only atomics and wake the worker.  USB's own client
+ * lock is held by USB around attach and detach, which therefore do only
+ * what is quick and leave GraphicsV registration and release to the
+ * worker, so no service call is ever issued under USB's lock from here.
+ *
+ * One adapter at a time; a second is left alone and said so in the log.
+ *
+ * NOT YET RUN ON A REAL ADAPTER: the encoder is checked against the
+ * protocol's documentation and a model of the decoder (c.dltest), and
+ * the rest only compiles (ReadMe). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dlproto.h"
+#include "dltest.h"
+#include "kernel.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+#include "usb.h"
+#include "usbclient.h"
+#include "usbdi.h"
+
+#include "DisplayLinkHdr.h"
+
+/* --- constants ------------------------------------------------------------ */
+
+#define DL_VENDOR        0x17E9u
+#define TRANSFER         16384u     /* each bulk transfer; two of them (USB's DMA pool is 256 KB) */
+#define TRANSFERS        2u
+#define MAX_W            1920u
+#define MAX_H            1080u
+#define REFRESH_CS       100u       /* the slow whole-screen check, Doc.Plans.Displays 3.4 */
+
+#define GraphicsV        0x2Au
+#define GV_VSYNC             1u
+#define GV_SETMODE           2u
+#define GV_SET_BLANK         4u
+#define GV_DISPLAY_FEATURES  8u
+#define GV_FRAMESTORE        9u
+#define GV_IICOP             14u
+#define GV_PIXEL_FORMATS     17u
+#define GV_READ_INFO         18u
+#define GV_VET_MODE2         19u
+#define GV_DAMAGE            33u    /* provisional, Doc.Plans.Displays 3.1 */
+#define GV_FEATURE_NEEDS_DAMAGE (1u << 7)   /* provisional, ibid. */
+#define GV_VETMODE2_UNSUPPORTED 0u
+#define GV_VETMODE2_UNKNOWN     3u  /* hdr.GraphicsV GVVetMode2_Result_UnkFramestore */
+
+/* A VIDC list type 3 (Kernel hdr.VIDCList). */
+typedef struct {
+  uint32_t type, depth;
+  uint32_t h_sync_width, h_back_porch, h_left_border, h_display_size, h_right_border,
+           h_front_porch;
+  uint32_t v_sync_width, v_back_porch, v_top_border, v_display_size, v_bottom_border,
+           v_front_porch;
+  uint32_t pixel_rate;          /* kHz */
+  uint32_t sync_polarity;
+  int32_t  control[1];          /* index, value, ..., -1 */
+} vidc_list_t;
+#define CONTROL_NCOLOUR   15    /* hdr.VIDCList ControlList_NColour */
+#define CONTROL_MODEFLAGS 16    /* ControlList_ModeFlags */
+#define MODEFLAG_RGB      (4u << 12)   /* hdr.VduExt ModeFlag_DataFormatSub_RGB */
+
+/* --- state ---------------------------------------------------------------- */
+
+typedef struct {
+  mtx_t              lock;
+  bool               lock_made;
+
+  /* USB */
+  const usb_client_t *usb;
+  bool               usb_registered;
+  usbd_device_t     *dev;
+  usbd_interface_t  *iface;
+  usbd_pipe_t       *out;
+  usbd_xfer_t       *xfer[TRANSFERS];
+  volatile int       busy[TRANSFERS];
+  bool               gone;              /* detached: nothing more goes to dev */
+  uint8_t            edid[128];
+  bool               edid_ok;
+  uint32_t           pixel_limit;
+
+  /* display */
+  long               area;              /* the dynamic area, -1 none */
+  uint8_t           *area_base;
+  uint8_t           *fb;                /* the framestore the OS draws in */
+  uint16_t          *staging;           /* RGB565 copies of what changed */
+  uint16_t          *shadow;            /* what the adapter holds */
+  uint32_t          *row_lo, *row_hi;   /* each row's dirty span, lo > hi when clean */
+  dl_timing_t        mode;
+  unsigned           format;            /* DL_SRC_* */
+  unsigned           log2bpp;
+  uint32_t           pitch;             /* bytes in a framestore row */
+  bool               mode_valid;
+  unsigned           cursor;            /* the row the worker looks at next */
+  unsigned           dirty_rows;
+  unsigned           blank_level;
+
+  /* worker requests */
+  unsigned long      worker;
+  volatile int       want_setup, want_mode, want_blank, want_refresh, want_teardown;
+  bool               frame_open;        /* sent since the last VSync */
+  bool               composed;          /* GraphicsV 33 has given pixels of its own */
+  bool               ticking;
+
+  /* GraphicsV */
+  bool               claimed, registered;
+  unsigned           driver;
+  uint32_t           sequence;
+
+  /* counters */
+  uint64_t           frames, bytes, transfers, failures, damage_calls, rows_sent;
+} dl_t;
+
+static dl_t dl = { .area = -1 };
+static void *private_word;
+
+extern void dl_work_entry(void);
+extern void dl_tick_entry(void);
+extern void dl_graphics_entry(void);
+
+static void say(const char *line)
+{
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+static void lock(void)
+{
+  if (dl.lock_made)
+    (void)mtx_lock(&dl.lock);
+}
+
+static void unlock(void)
+{
+  if (dl.lock_made)
+    (void)mtx_unlock(&dl.lock);
+}
+
+static void wake(void)
+{
+  if (dl.worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, dl.worker);
+}
+
+/* --- the framestore ------------------------------------------------------- */
+
+/* One dynamic area, sized for the largest mode at 32 bits a pixel, holds
+ * the framestore, the staging copy, the shadow and the dirty spans. */
+static size_t area_bytes(void)
+{
+  size_t px = (size_t)MAX_W * MAX_H;
+  return px * 4 + px * 2 + px * 2 + (size_t)MAX_H * 8 + 4096;
+}
+
+static _kernel_oserror *area_make(void)
+{
+  long             number = -1, base = 0;
+  size_t           px = (size_t)MAX_W * MAX_H;
+  _kernel_oserror *e;
+
+  if (dl.area >= 0)
+    return NULL;
+  e = _swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3), 0L, -1L, (long)area_bytes(), -1L,
+            0L, (long)area_bytes(), 0L, -1L, "DisplayLink framestore", &number, &base);
+  if (e != NULL)
+    return e;
+  dl.area = number;
+  dl.area_base = (uint8_t *)(uintptr_t)base;
+  dl.fb = dl.area_base;
+  dl.staging = (uint16_t *)(dl.fb + px * 4);
+  dl.shadow = dl.staging + px;
+  dl.row_lo = (uint32_t *)(dl.shadow + px);
+  dl.row_hi = dl.row_lo + MAX_H;
+  return NULL;
+}
+
+static void area_free(void)
+{
+  if (dl.area >= 0)
+    (void)_swix(OS_DynamicArea, _INR(0, 1), 1L, dl.area);
+  dl.area = -1;
+  dl.area_base = NULL;
+  dl.fb = NULL;
+}
+
+/* Lock held.  A new mode: the framestore black, everything dirty, and a
+ * shadow that matches nothing, so the first frame paints every pixel. */
+static void mode_take(const dl_timing_t *t, unsigned format, unsigned log2bpp)
+{
+  size_t px = (size_t)t->hdisplay * t->vdisplay;
+
+  dl.mode = *t;
+  dl.format = format;
+  dl.log2bpp = log2bpp;
+  dl.pitch = t->hdisplay << (log2bpp - 3u);
+  memset(dl.fb, 0, (size_t)dl.pitch * t->vdisplay);
+  memset(dl.staging, 0, px * 2);
+  memset(dl.shadow, 0xFF, px * 2);
+  for (unsigned y = 0; y < t->vdisplay; y++) {
+    dl.row_lo[y] = 0;
+    dl.row_hi[y] = t->hdisplay - 1u;
+  }
+  dl.dirty_rows = t->vdisplay;
+  dl.cursor = 0;
+  dl.mode_valid = true;
+  dl.composed = false;
+  __atomic_store_n(&dl.want_mode, 1, __ATOMIC_RELEASE);
+}
+
+/* Lock held.  Rows y0..y1, columns x0..x1 of the source (the
+ * framestore, or pixels the compositor composed into, base and pitch)
+ * converted into the staging copy and marked dirty. */
+static void damage_from(const uint8_t *base, uint32_t pitch, unsigned format, unsigned x0,
+                        unsigned y0, unsigned x1, unsigned y1)
+{
+  unsigned bpp = format == DL_SRC_565_BGR || format == DL_SRC_565_RGB ? 2u : 4u;
+
+  if (!dl.mode_valid)
+    return;
+  if (x1 >= dl.mode.hdisplay)
+    x1 = dl.mode.hdisplay - 1u;
+  if (y1 >= dl.mode.vdisplay)
+    y1 = dl.mode.vdisplay - 1u;
+  if (x0 > x1 || y0 > y1)
+    return;
+  for (unsigned y = y0; y <= y1; y++) {
+    dl_convert(dl.staging + (size_t)dl.mode.hdisplay * y + x0,
+               base + (size_t)pitch * y + (size_t)x0 * bpp, x1 - x0 + 1u, format);
+    if (dl.row_lo[y] > dl.row_hi[y]) {
+      dl.row_lo[y] = x0;
+      dl.row_hi[y] = x1;
+      dl.dirty_rows++;
+    } else {
+      if (x0 < dl.row_lo[y])
+        dl.row_lo[y] = x0;
+      if (x1 > dl.row_hi[y])
+        dl.row_hi[y] = x1;
+    }
+  }
+}
+
+static void damage(unsigned x0, unsigned y0, unsigned x1, unsigned y1)
+{
+  damage_from(dl.fb, dl.pitch, dl.format, x0, y0, x1, y1);
+}
+
+/* --- USB transfers ------------------------------------------------------- */
+
+static void sent(usbd_xfer_t *xfer, void *priv, int status)
+{
+  unsigned i = (unsigned)(uintptr_t)priv;
+
+  (void)xfer;
+  if (status != USBD_NORMAL_COMPLETION)
+    __atomic_add_fetch(&dl.failures, 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&dl.busy[i], 0, __ATOMIC_RELEASE);
+  wake();
+}
+
+/* Lock held.  A free transfer, or -1. */
+static int free_xfer(void)
+{
+  for (unsigned i = 0; i < TRANSFERS; i++)
+    if (dl.xfer[i] != NULL && !__atomic_load_n(&dl.busy[i], __ATOMIC_ACQUIRE))
+      return (int)i;
+  return -1;
+}
+
+static bool all_idle(void)
+{
+  for (unsigned i = 0; i < TRANSFERS; i++)
+    if (__atomic_load_n(&dl.busy[i], __ATOMIC_ACQUIRE))
+      return false;
+  return true;
+}
+
+/* Lock held.  Transfer i, length bytes, handed over. */
+static void submit(unsigned i, unsigned length)
+{
+  if (dl.gone || dl.out == NULL || length == 0)
+    return;
+  __atomic_store_n(&dl.busy[i], 1, __ATOMIC_RELEASE);
+  dl.usb->setup_xfer(dl.xfer[i], dl.out, (void *)(uintptr_t)i, length, 0, 0, sent);
+  if (dl.usb->transfer(dl.xfer[i]) != USBD_IN_PROGRESS) {
+    __atomic_store_n(&dl.busy[i], 0, __ATOMIC_RELEASE);
+    dl.failures++;
+    return;
+  }
+  dl.transfers++;
+  dl.bytes += length;
+}
+
+/* --- the adapter's set-up (worker) ---------------------------------------- */
+
+static int vendor_request(unsigned type, unsigned request, unsigned value, unsigned index,
+                          void *data, unsigned length, unsigned *actual)
+{
+  usb_setup_t req = { (uint8_t)type, (uint8_t)request, (uint16_t)value, (uint16_t)index,
+                      (uint16_t)length };
+  return dl.usb->do_request(dl.dev, &req, data, actual);
+}
+
+/* Lock held. */
+static void read_edid(void)
+{
+  uint8_t  buf[64];
+  unsigned at = 0;
+
+  /* 63 bytes after a status byte each time (tubecable doc/lowlevel, "Read
+   * EDID"; doc/dldemo reads it as 63 + 63 + 2). */
+  dl.edid_ok = false;
+  while (at < 128) {
+    unsigned want = 128 - at > 63 ? 63 : 128 - at;
+    unsigned got = 0;
+    if (vendor_request(USB_DIR_IN | 0x40u, DL_REQ_EDID, at << 8, 0xA1, buf, want + 1u, &got) !=
+            USBD_NORMAL_COMPLETION || got < want + 1u)
+      return;
+    memcpy(dl.edid + at, buf + 1, want);
+    at += want;
+  }
+  dl.edid_ok = dl_edid_valid(dl.edid);
+}
+
+static void setup(void)
+{
+  uint8_t          desc[256];
+  unsigned         got = 0;
+  char             line[200];
+  long             number = 0;
+  _kernel_oserror *e;
+  dl_timing_t      t;
+
+  lock();
+  if (dl.gone || dl.dev == NULL) {
+    unlock();
+    return;
+  }
+  /* The null key: nothing in the bulk stream is scrambled. */
+  if (vendor_request(USB_DIR_OUT | 0x40u, DL_REQ_SET_KEY, 0, 0, (void *)dl_null_key, 16, NULL) !=
+      USBD_NORMAL_COMPLETION)
+    say("DisplayLink: the adapter refused the channel key; carrying on");
+  dl.pixel_limit = 0;
+  if (dl.usb->get_descriptor(dl.dev, DL_DESC_VENDOR, 0, desc, sizeof desc, &got) ==
+      USBD_NORMAL_COMPLETION)
+    dl.pixel_limit = dl_vendor_pixel_limit(desc, got);
+  if (dl.pixel_limit == 0)
+    dl.pixel_limit = DL_DEFAULT_PIXEL_LIMIT;
+  read_edid();
+  dl_choose_mode(dl.edid_ok ? dl.edid : NULL, dl.pixel_limit, &t);
+  if ((e = area_make()) != NULL) {
+    snprintf(line, sizeof line, "DisplayLink: no memory for the framestore: %s", e->errmess);
+    say(line);
+    unlock();
+    return;
+  }
+  mode_take(&t, DL_SRC_565_BGR, 4);
+  unlock();
+  snprintf(line, sizeof line,
+           "DisplayLink: adapter %04X:%04X \"%s\", pixel limit %u; monitor EDID %s; mode %u by "
+           "%u at %u kHz, 16 bits a pixel",
+           (unsigned)dl.dev->ddesc.vendor, (unsigned)dl.dev->ddesc.product, dl.dev->product,
+           (unsigned)dl.pixel_limit, dl.edid_ok ? "read" : "unreadable (VESA 1024x768 used)",
+           (unsigned)t.hdisplay, (unsigned)t.vdisplay, (unsigned)t.pixel_khz);
+  say(line);
+
+  /* GraphicsV, then a driver of the OS's (5.30's OS_ScreenMode 64, 65). */
+  if (!dl.claimed && _swix(OS_Claim, _INR(0, 2), (long)GraphicsV, dl_graphics_entry,
+                           private_word) == NULL)
+    dl.claimed = true;
+  if (dl.claimed && !dl.registered) {
+    e = _swix(OS_ScreenMode, _INR(0, 2) | _OUT(0), 64L, 0L, "DisplayLink", &number);
+    if (e != NULL) {
+      snprintf(line, sizeof line, "DisplayLink: the OS would not register the driver: %s",
+               e->errmess);
+      say(line);
+    } else {
+      dl.driver = (unsigned)number;
+      dl.registered = true;
+      if ((e = _swix(OS_ScreenMode, _INR(0, 1), 65L, number)) != NULL) {
+        snprintf(line, sizeof line, "DisplayLink: driver %u registered but not started: %s",
+                 dl.driver, e->errmess);
+        say(line);
+      } else {
+        snprintf(line, sizeof line, "DisplayLink: GraphicsV driver %u, head 0, no scan-out",
+                 dl.driver);
+        say(line);
+      }
+    }
+  }
+  if (!dl.ticking && _swix(OS_CallEvery, _INR(0, 2), (long)(REFRESH_CS - 1u), dl_tick_entry,
+                           private_word) == NULL)
+    dl.ticking = true;
+}
+
+static void teardown(void)
+{
+  if (dl.ticking) {
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), dl_tick_entry, private_word);
+    dl.ticking = false;
+  }
+  if (dl.registered) {
+    (void)_swix(OS_ScreenMode, _INR(0, 1), 66L, (long)dl.driver);   /* stop */
+    (void)_swix(OS_ScreenMode, _INR(0, 1), 67L, (long)dl.driver);   /* deregister */
+    dl.registered = false;
+  }
+  if (dl.claimed) {
+    (void)_swix(OS_Release, _INR(0, 2), (long)GraphicsV, dl_graphics_entry, private_word);
+    dl.claimed = false;
+  }
+  lock();
+  dl.mode_valid = false;
+  dl.dev = NULL;                          /* free for the next adapter */
+  dl.iface = NULL;
+  dl.gone = false;
+  unlock();
+  say("DisplayLink: the adapter has gone; its display with it");
+}
+
+/* --- the worker ------------------------------------------------------------ */
+
+/* Lock held.  Fills transfer i with commands from the dirty rows, from
+ * the cursor on.  Returns the bytes. */
+static unsigned fill(unsigned i)
+{
+  uint8_t *buf = dl.xfer[i]->buffer;
+  unsigned used = 0, w = dl.mode.hdisplay, h = dl.mode.vdisplay;
+
+  while (dl.dirty_rows != 0 && used + dl_rlx_bound(1) + 2u < TRANSFER) {
+    unsigned y = dl.cursor, next = 0;
+    uint32_t lo, hi;
+
+    if (dl.row_lo[y] > dl.row_hi[y]) {
+      dl.cursor = y + 1u < h ? y + 1u : 0;
+      continue;
+    }
+    lo = dl.row_lo[y];
+    hi = dl.row_hi[y];
+    used += (unsigned)dl_row(buf + used, TRANSFER - 2u - used, (uint32_t)(2u * w * y),
+                             dl.staging + (size_t)w * y, dl.shadow + (size_t)w * y, lo, hi,
+                             &next);
+    if (next <= hi) {
+      dl.row_lo[y] = next;                /* the rest of the row goes in the next transfer */
+      break;
+    }
+    dl.row_lo[y] = 1;
+    dl.row_hi[y] = 0;
+    dl.dirty_rows--;
+    dl.rows_sent++;
+    dl.cursor = y + 1u < h ? y + 1u : 0;
+  }
+  if (dl.dirty_rows == 0 && used != 0)
+    used += (unsigned)dl_flush(buf + used);   /* the end of a frame */
+  return used;
+}
+
+_kernel_oserror *dl_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *dl_work(_kernel_swi_regs *r, void *pw)
+{
+  bool vsync = false;
+
+  (void)r;
+  (void)pw;
+  if (__atomic_exchange_n(&dl.want_teardown, 0, __ATOMIC_ACQ_REL) != 0) {
+    teardown();
+    return NULL;
+  }
+  if (__atomic_exchange_n(&dl.want_setup, 0, __ATOMIC_ACQ_REL) != 0)
+    setup();
+
+  lock();
+  if (dl.gone || dl.dev == NULL || !dl.mode_valid) {
+    unlock();
+    return NULL;
+  }
+  /* A mode or a blank: register commands, alone, when nothing is in flight. */
+  if (__atomic_load_n(&dl.want_mode, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&dl.want_blank, __ATOMIC_ACQUIRE)) {
+    if (!all_idle()) {
+      unlock();
+      return NULL;                        /* the completion wakes us */
+    }
+    if (__atomic_exchange_n(&dl.want_mode, 0, __ATOMIC_ACQ_REL) != 0) {
+      unsigned n = (unsigned)dl_mode_commands(dl.xfer[0]->buffer, &dl.mode);
+      submit(0, n);
+    } else if (__atomic_exchange_n(&dl.want_blank, 0, __ATOMIC_ACQ_REL) != 0) {
+      unsigned n = (unsigned)dl_blank_commands(dl.xfer[0]->buffer, dl.blank_level);
+      submit(0, n);
+    }
+    unlock();
+    return NULL;
+  }
+  /* The slow check reads this driver's framestore, so only while nothing
+   * composes elsewhere: the compositor's pixels may go at any time. */
+  if (__atomic_exchange_n(&dl.want_refresh, 0, __ATOMIC_ACQ_REL) != 0 && !dl.composed)
+    damage(0, 0, dl.mode.hdisplay - 1u, dl.mode.vdisplay - 1u);
+
+  for (;;) {
+    int      i;
+    unsigned n;
+
+    if (dl.dirty_rows == 0)
+      break;
+    if ((i = free_xfer()) < 0)
+      break;                              /* a completion wakes us */
+    n = fill((unsigned)i);
+    if (n == 0)
+      break;
+    submit((unsigned)i, n);
+    dl.frame_open = true;
+  }
+  if (dl.dirty_rows == 0 && dl.frame_open && all_idle()) {
+    dl.frame_open = false;
+    dl.frames++;
+    vsync = dl.registered;
+  }
+  unlock();
+  /* The frame has gone: "send the next" (Doc.Plans.Displays 3.1, VSync). */
+  if (vsync)
+    (void)_swix(OS_CallAVector, _IN(4) | _IN(9), (long)((dl.driver << 24) | GV_VSYNC),
+                (long)GraphicsV);
+  return NULL;
+}
+
+/* The slow whole-screen check: anything written to the framestore that
+ * no GraphicsV 33 announced reaches the adapter within a second. */
+_kernel_oserror *dl_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *dl_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  __atomic_store_n(&dl.want_refresh, 1, __ATOMIC_RELEASE);
+  wake();
+  return NULL;
+}
+
+/* --- the USB class driver --------------------------------------------------- */
+
+static bool dl_match(usbd_interface_t *iface)
+{
+  return iface->device->ddesc.vendor == DL_VENDOR && iface->idesc->interface_class == 0xFFu;
+}
+
+static bool dl_attach(usbd_interface_t *iface)
+{
+  const usb_endpoint_descriptor_t *ep;
+  char                              line[160];
+  bool                              ok = true;
+
+  lock();
+  if (dl.dev != NULL) {
+    unlock();
+    snprintf(line, sizeof line, "DisplayLink: device %u left alone: one adapter at a time",
+             iface->device->address);
+    say(line);
+    return false;
+  }
+  ep = dl.usb->find_endpoint(iface, UE_BULK, 0);
+  if (ep == NULL || dl.usb->open_pipe(iface, ep->address, &dl.out) != USBD_NORMAL_COMPLETION) {
+    unlock();
+    say("DisplayLink: the adapter has no bulk OUT endpoint that would open");
+    return false;
+  }
+  for (unsigned i = 0; i < TRANSFERS; i++) {
+    dl.xfer[i] = dl.usb->alloc_xfer(iface->device, TRANSFER);
+    dl.busy[i] = 0;
+    if (dl.xfer[i] == NULL)
+      ok = false;
+  }
+  if (!ok) {
+    for (unsigned i = 0; i < TRANSFERS; i++)
+      if (dl.xfer[i] != NULL) {
+        dl.usb->free_xfer(dl.xfer[i]);
+        dl.xfer[i] = NULL;
+      }
+    dl.usb->close_pipe(dl.out);
+    dl.out = NULL;
+    unlock();
+    say("DisplayLink: no memory USB can reach for the adapter's transfers");
+    return false;
+  }
+  dl.dev = iface->device;
+  dl.iface = iface;
+  dl.gone = false;
+  iface->softc = &dl;
+  unlock();
+  snprintf(line, sizeof line, "DisplayLink: device %u claimed (%04X:%04X), bulk OUT endpoint %u",
+           iface->device->address, (unsigned)iface->device->ddesc.vendor,
+           (unsigned)iface->device->ddesc.product, (unsigned)(ep->address & 0x0Fu));
+  say(line);
+  __atomic_store_n(&dl.want_setup, 1, __ATOMIC_RELEASE);
+  wake();
+  return true;
+}
+
+/* USB's worker, with its client lock held: stop using the device now;
+ * the worker lets go of GraphicsV. */
+static void dl_detach(usbd_device_t *dev, void *softc)
+{
+  (void)softc;
+  lock();
+  if (dev != dl.dev) {
+    unlock();
+    return;
+  }
+  dl.gone = true;
+  if (dl.out != NULL) {
+    dl.usb->abort_pipe(dl.out);
+    dl.usb->close_pipe(dl.out);
+    dl.out = NULL;
+  }
+  for (unsigned i = 0; i < TRANSFERS; i++)
+    if (dl.xfer[i] != NULL) {
+      dl.usb->free_xfer(dl.xfer[i]);
+      dl.xfer[i] = NULL;
+      dl.busy[i] = 0;
+    }
+  unlock();
+  __atomic_store_n(&dl.want_teardown, 1, __ATOMIC_RELEASE);
+  wake();
+}
+
+static const usbd_driver_t dl_driver = {
+  "DisplayLink", NULL, NULL, dl_match, dl_attach, dl_detach
+};
+
+/* The USB module's client interface (h.usbclient), and our driver on it. */
+static void usb_connect(void)
+{
+  _kernel_swi_regs r;
+
+  if (dl.usb != NULL)
+    return;
+  memset(&r, 0, sizeof r);
+  r.r[0] = Service_USB_ClientInterface;
+  r.r[1] = Service_USB;
+  if (_kernel_swi(OS_ServiceCall, &r, &r) != NULL || r.r[1] != 0 || r.r[2] == 0 ||
+      r.r[3] < (long)USB_CLIENT_VERSION)
+    return;                               /* no USB yet: Starting will say */
+  dl.usb = (const usb_client_t *)(uintptr_t)r.r[2];
+  if (dl.usb->register_driver(&dl_driver) == USBD_NORMAL_COMPLETION) {
+    dl.usb_registered = true;
+    say("DisplayLink: waiting for an adapter on USB");
+  } else {
+    dl.usb = NULL;
+  }
+}
+
+/* --- GraphicsV -------------------------------------------------------------- */
+
+static void features(_kernel_swi_regs *r)
+{
+  r->r[0] = GV_FEATURE_NEEDS_DAMAGE;
+  r->r[1] = (1u << 4) | (1u << 5);       /* 16 and 32 bits a pixel */
+  r->r[2] = 16;
+  r->r[4] = 0;
+}
+
+/* Lock held. */
+static unsigned list_format(const vidc_list_t *list, bool *ok)
+{
+  uint32_t flags = 0;
+
+  for (const int32_t *c = list->control; c[0] != -1; c += 2)
+    if (c[0] == CONTROL_MODEFLAGS)
+      flags = (uint32_t)c[1];
+  *ok = list->type == 3 && (list->depth == 4 || list->depth == 5);
+  if (list->depth == 4)
+    return (flags & MODEFLAG_RGB) != 0 ? DL_SRC_565_RGB : DL_SRC_565_BGR;
+  return (flags & MODEFLAG_RGB) != 0 ? DL_SRC_8888_XRGB : DL_SRC_8888_XBGR;
+}
+
+static bool list_fits(const vidc_list_t *list)
+{
+  uint32_t w = list->h_display_size, h = list->v_display_size;
+
+  return w >= 640 && w <= MAX_W && h >= 480 && h <= MAX_H && w * h <= dl.pixel_limit &&
+         list->pixel_rate != 0 && (list->sync_polarity & 8u) == 0;   /* SyncPol_Interlace */
+}
+
+static void list_timing(const vidc_list_t *list, dl_timing_t *t)
+{
+  t->hdisplay = list->h_display_size;
+  t->hsync = list->h_sync_width;
+  t->hback = list->h_back_porch + list->h_left_border;
+  t->hfront = list->h_front_porch + list->h_right_border;
+  t->vdisplay = list->v_display_size;
+  t->vsync = list->v_sync_width;
+  t->vback = list->v_back_porch + list->v_top_border;
+  t->vfront = list->v_front_porch + list->v_bottom_border;
+  t->pixel_khz = list->pixel_rate;
+  t->interlaced = false;
+}
+
+int dl_graphics(_kernel_swi_regs *r, void *pw);
+int dl_graphics(_kernel_swi_regs *r, void *pw)
+{
+  unsigned reason = (unsigned)r->r[4] & 0xFFFFu;
+  unsigned head = ((unsigned)r->r[4] >> 16) & 0xFFu;
+  unsigned driver = ((unsigned)r->r[4] >> 24) & 0xFFu;
+
+  (void)pw;
+  if (!dl.registered || driver != dl.driver || head != 0)
+    return 1;
+
+  switch (reason) {
+  case GV_DISPLAY_FEATURES:
+    features(r);
+    return 0;
+
+  case GV_PIXEL_FORMATS: {
+    /* NColour, ModeFlags, Log2BPP (hdr.GraphicsV): 64K in both orders,
+     * 16M in both; the adapter is sent RGB565 whatever the source. */
+    static const uint32_t formats[][3] = {
+      { 65535u,      0x80u,                 4u },
+      { 65535u,      0x80u | MODEFLAG_RGB,  4u },
+      { 0xFFFFFFFFu, 0u,                    5u },
+      { 0xFFFFFFFFu, MODEFLAG_RGB,          5u }
+    };
+    r->r[0] = (long)(uintptr_t)formats;
+    r->r[1] = (long)(sizeof formats / sizeof formats[0]);
+    r->r[4] = 0;
+    return 0;
+  }
+
+  case GV_READ_INFO:
+    switch ((unsigned)r->r[0]) {
+    case 0: r->r[1] = 0x00000100; break;  /* 0.01 */
+    case 1: r->r[1] = (long)(uintptr_t)"DisplayLink"; break;
+    case 2: r->r[1] = (long)(uintptr_t)"DisplayLink USB 2"; break;
+    case 3: r->r[1] = (long)(uintptr_t)(dl.dev != NULL ? dl.dev->product : "DisplayLink"); break;
+    default: return 1;
+    }
+    r->r[4] = 0;
+    return 0;
+
+  case GV_VET_MODE2: {
+    const vidc_list_t *list = (const vidc_list_t *)(uintptr_t)r->r[0];
+    bool               ok = false;
+
+    if (list != NULL)
+      (void)list_format(list, &ok);
+    r->r[0] = (list != NULL && ok && list_fits(list)) ? GV_VETMODE2_UNKNOWN
+                                                      : GV_VETMODE2_UNSUPPORTED;
+    r->r[4] = 0;
+    return 0;
+  }
+
+  case GV_SETMODE: {
+    const vidc_list_t *list = (const vidc_list_t *)(uintptr_t)r->r[0];
+    bool               ok = false;
+    unsigned           format;
+    dl_timing_t        t;
+
+    if (list == NULL)
+      return 1;
+    format = list_format(list, &ok);
+    if (!ok || !list_fits(list) || dl.fb == NULL)
+      return 1;
+    list_timing(list, &t);
+    lock();
+    mode_take(&t, format, list->depth);
+    unlock();
+    wake();
+    r->r[4] = 0;
+    return 0;
+  }
+
+  case GV_FRAMESTORE:
+    /* The address the ARM uses: the framestore is RAM in our dynamic
+     * area, as BCMVideo answers with the kernel's mapping. */
+    r->r[0] = (long)(uintptr_t)dl.fb;
+    r->r[1] = dl.mode_valid ? (long)((size_t)dl.pitch * dl.mode.vdisplay) : 0L;
+    r->r[4] = 0;
+    return 0;
+
+  case GV_SET_BLANK: {
+    /* R0 bit 0 blank, R1 the DPMS state (0 on, 1 standby: hsync off,
+     * 2 suspend: vsync off, 3 off). */
+    static const uint8_t levels[4] = { DL_BLANK_BLANKED, DL_BLANK_HSYNC_OFF,
+                                       DL_BLANK_VSYNC_OFF, DL_BLANK_POWERDOWN };
+    unsigned dpms = (unsigned)r->r[1] & 3u;
+
+    dl.blank_level = ((unsigned)r->r[0] & 1u) != 0 ? levels[dpms] : DL_BLANK_ON;
+    __atomic_store_n(&dl.want_blank, 1, __ATOMIC_RELEASE);
+    wake();
+    r->r[4] = 0;
+    return 0;
+  }
+
+  case GV_IICOP: {
+    /* Reads of the EDID only (device &A1), from the copy read at set-up. */
+    uint32_t offset = (uint32_t)r->r[0] & 0xFFFFu;
+    uint8_t *to = (uint8_t *)(uintptr_t)r->r[1];
+    long     n = r->r[2];
+
+    if ((((uint32_t)r->r[0] >> 16) & 0xFFu) != 0xA1u || !dl.edid_ok) {
+      r->r[0] = 2;                        /* IICStatus_NoACK */
+      r->r[4] = 0;
+      return 0;
+    }
+    while (n > 0 && offset < 128) {
+      *to++ = dl.edid[offset++];
+      n--;
+    }
+    r->r[1] = (long)(uintptr_t)to;
+    r->r[2] = n;
+    r->r[0] = n == 0 ? 0 : 2;
+    r->r[4] = 0;
+    return 0;
+  }
+
+  case GV_DAMAGE: {
+    /* R0 flags (bit 0: copy now, the pixels are reused at once), R1 the
+     * rectangles, R2 how many: four words each, left and right columns
+     * and two rows counted from the top, inclusive, in either order; R3
+     * the pixels they are in and R5 their pitch, as the VDU's
+     * PresentDisplay passes them from the Wimp's compositor (a 32 bit
+     * sprite, &xBGR as every RISC OS 32 bit sprite), or R3 0 for this
+     * driver's own framestore.  Copied into the staging copy here
+     * whatever bit 0 says, so the pixels are free when this returns. */
+    const int32_t *rect = (const int32_t *)(uintptr_t)r->r[1];
+    long           count = r->r[2];
+    const uint8_t *base = (const uint8_t *)(uintptr_t)r->r[3];
+    uint32_t       pitch = (uint32_t)r->r[5];
+    unsigned       format = DL_SRC_8888_XBGR;
+
+    lock();
+    if (base == NULL || pitch == 0) {
+      base = dl.fb;
+      pitch = dl.pitch;
+      format = dl.format;
+    } else {
+      dl.composed = true;                 /* the compositor says everything: no slow check */
+    }
+    dl.damage_calls++;
+    for (long i = 0; i < count && rect != NULL; i++, rect += 4) {
+      int32_t x0 = rect[0], x1 = rect[2];
+      int32_t y0 = rect[1] < rect[3] ? rect[1] : rect[3];
+      int32_t y1 = rect[1] < rect[3] ? rect[3] : rect[1];
+      if (x1 < 0 || y1 < 0)
+        continue;
+      damage_from(base, pitch, format, (unsigned)(x0 < 0 ? 0 : x0), (unsigned)(y0 < 0 ? 0 : y0),
+                  (unsigned)x1, (unsigned)y1);
+    }
+    r->r[0] = (long)++dl.sequence;
+    unlock();
+    wake();
+    r->r[4] = 0;
+    return 0;
+  }
+
+  default:
+    return 1;
+  }
+}
+
+/* --- commands ----------------------------------------------------------------- */
+
+static unsigned self_test(void (*out)(const char *))
+{
+  size_t   bytes = dl_test_memory(320, 240);
+  void    *work = malloc(bytes);
+  unsigned failed;
+
+  if (work == NULL) {
+    out("DisplayLink test: no memory for the test frame");
+    return 1;
+  }
+  failed = dl_test_run(out, work, 320, 240);
+  free(work);
+  return failed;
+}
+
+/* At initialisation, only what failed and the total. */
+static void say_failures(const char *line)
+{
+  size_t n = strlen(line);
+
+  if ((n >= 6 && strcmp(line + n - 6, "FAILED") == 0) || strstr(line, " checks, ") != NULL)
+    say(line);
+}
+
+_kernel_oserror *dl_command(const char *arg_string, int argc, int cmd_no, void *pw);
+_kernel_oserror *dl_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char line[200];
+
+  (void)arg_string;
+  (void)argc;
+  (void)pw;
+  if (cmd_no == CMD_DisplayLinkTest) {
+    (void)self_test(say);
+    return NULL;
+  }
+  snprintf(line, sizeof line, "USB client interface: %s",
+           dl.usb_registered ? "registered" : "not found (no USB module?)");
+  say(line);
+  if (dl.dev == NULL) {
+    say("Adapter: none");
+    return NULL;
+  }
+  snprintf(line, sizeof line, "Adapter: device %u, %04X:%04X \"%s\", pixel limit %u",
+           dl.dev->address, (unsigned)dl.dev->ddesc.vendor, (unsigned)dl.dev->ddesc.product,
+           dl.dev->product, (unsigned)dl.pixel_limit);
+  say(line);
+  snprintf(line, sizeof line, "Monitor EDID: %s", dl.edid_ok ? "read" : "not read");
+  say(line);
+  if (dl.mode_valid) {
+    snprintf(line, sizeof line,
+             "Mode: %u by %u, %u kHz, framestore %u bits a pixel at &%lX, sent as RGB565",
+             (unsigned)dl.mode.hdisplay, (unsigned)dl.mode.vdisplay, (unsigned)dl.mode.pixel_khz,
+             1u << dl.log2bpp, (unsigned long)(uintptr_t)dl.fb);
+    say(line);
+  }
+  snprintf(line, sizeof line, "GraphicsV: %s, driver %u",
+           dl.registered ? "registered" : "not registered", dl.driver);
+  say(line);
+  snprintf(line, sizeof line,
+           "Sent: %lu frames, %lu rows, %lu transfers, %lu bytes; %lu failed; %lu damage calls",
+           (unsigned long)dl.frames, (unsigned long)dl.rows_sent, (unsigned long)dl.transfers,
+           (unsigned long)dl.bytes, (unsigned long)dl.failures, (unsigned long)dl.damage_calls);
+  say(line);
+  return NULL;
+}
+
+/* --- the module ------------------------------------------------------------- */
+
+void dl_service(int service_number, _kernel_swi_regs *r, void *pw);
+void dl_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number != Service_USB)
+    return;
+  switch ((unsigned)r->r[0]) {
+  case Service_USB_USBDriverStarting:
+    usb_connect();
+    break;
+  case Service_USB_USBDriverDying:
+    /* USB has detached us already (h.usbclient); its table goes with it. */
+    dl.usb = NULL;
+    dl.usb_registered = false;
+    break;
+  default:
+    break;
+  }
+}
+
+_kernel_oserror *dl_init(const char *cmd_tail, int podule_base, void *pw);
+_kernel_oserror *dl_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  _kernel_oserror *e;
+  unsigned         failed;
+
+  (void)cmd_tail;
+  (void)podule_base;
+  private_word = pw;
+  if (mtx_init(&dl.lock, mtx_plain) == thrd_success)
+    dl.lock_made = true;
+  failed = self_test(say_failures);
+  if (failed != 0)
+    say("DisplayLink: the encoder failed its self-test; no adapter will be driven");
+  if ((e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, dl_work_entry, pw, "DisplayLink", -1L,
+                 &dl.worker)) != NULL) {
+    dl.worker = 0;
+    return e;
+  }
+  if (failed == 0)
+    usb_connect();
+  return NULL;
+}
+
+_kernel_oserror *dl_final(int fatal, int podule, void *pw);
+_kernel_oserror *dl_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  /* USB detaches us (dl_detach), which asks the worker to let go. */
+  if (dl.usb != NULL && dl.usb_registered)
+    dl.usb->deregister_driver(&dl_driver);
+  dl.usb_registered = false;
+  dl.usb = NULL;
+  if (dl.worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, dl.worker);
+  dl.worker = 0;
+  if (__atomic_exchange_n(&dl.want_teardown, 0, __ATOMIC_ACQ_REL) != 0 || dl.registered ||
+      dl.claimed || dl.ticking)
+    teardown();
+  area_free();
+  if (dl.lock_made)
+    mtx_destroy(&dl.lock);
+  dl.lock_made = false;
+  return NULL;
+}
