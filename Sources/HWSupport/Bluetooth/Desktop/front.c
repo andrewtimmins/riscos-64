@@ -128,8 +128,11 @@ static int     shown_state = -1;
 static int     shown_pending = -1;
 static uint32_t shown_number;
 
+/* Entry byte 11 (Doc.Interface.Bluetooth): the link as it is. */
+enum { ROW_IDLE, ROW_CONNECTING, ROW_PAIRING, ROW_SETTING_UP, ROW_READY, ROW_FAILED };
+
 typedef struct {
-  uint8_t  addr[6], cod[3], flags;
+  uint8_t  addr[6], cod[3], flags, state;
   int8_t   rssi;
   char     name[48];
   bool     used;
@@ -188,6 +191,26 @@ static int32_t window_from_template(const char *name, bool dialogue)
   if ((e = _swix(Wimp_CreateWindow, _IN(1) | _OUT(0), window, &handle)) != NULL)
     give_up("Wimp_CreateWindow", e);
   return (int32_t)handle;
+}
+
+/* The pairing dialogue's six digits in an outline font at 32 point, so
+ * they can be read from across the desk: the icon made anti-aliased
+ * (flag bit 6) with the font's handle in bits 24 to 31 (PRM 3-102), its
+ * colours from its validation's F command.  Without the font the icon
+ * stays in the desktop font. */
+static void big_digits(void)
+{
+  long    font = 0;
+  int32_t st[4];
+
+  if (_swix(Font_FindFont, _INR(1, 5) | _OUT(0), "Homerton.Bold", 32L * 16, 32L * 16, 0L, 0L,
+            &font) != NULL || font <= 0 || font > 255)
+    return;
+  st[0] = pair_window;
+  st[1] = P_DIGITS;
+  st[2] = (int32_t)(((uint32_t)font << 24) | (1u << 6));
+  st[3] = (int32_t)0xFF000040u;
+  (void)_swix(Wimp_SetIconState, _IN(1), st);
 }
 
 /* An indirected icon's text, changed and redrawn (Wimp_SetIconState with
@@ -353,6 +376,7 @@ static void refresh_rows(void)
       memcpy(now[n].addr, buf + i * ENTRY, 6);
       memcpy(now[n].cod, buf + i * ENTRY + 6, 3);
       now[n].flags = buf[i * ENTRY + 9];
+      now[n].state = buf[i * ENTRY + 11];
       snprintf(now[n].name, sizeof now[n].name, "%s", (char *)buf + i * ENTRY + 16);
       now[n].used = true;
     }
@@ -368,6 +392,7 @@ static void refresh_rows(void)
       memcpy(now[n].addr, buf + i * ENTRY, 6);
       memcpy(now[n].cod, buf + i * ENTRY + 6, 3);
       now[n].flags = buf[i * ENTRY + 9];
+      now[n].state = buf[i * ENTRY + 11];
       now[n].rssi = (int8_t)buf[i * ENTRY + 10];
       snprintf(now[n].name, sizeof now[n].name, "%s", (char *)buf + i * ENTRY + 16);
       now[n].used = true;
@@ -381,7 +406,17 @@ static void refresh_rows(void)
     } else {
       addr_text(now[i].addr, a, sizeof a);
       snprintf(name, sizeof name, "%s", now[i].name[0] ? now[i].name : "?");
-      if (now[i].flags & 0x10u)
+      /* What the link is, as the module says it is (entry byte 11):
+       * "connected" only once the device is in use, never at the click. */
+      if (now[i].state == ROW_CONNECTING)
+        text("SConnecting:connecting...", st, sizeof st, NULL);
+      else if (now[i].state == ROW_PAIRING)
+        text("SPairing:pairing...", st, sizeof st, NULL);
+      else if (now[i].state == ROW_SETTING_UP)
+        text("SSetting:setting up...", st, sizeof st, NULL);
+      else if (now[i].state == ROW_FAILED)
+        text("SFailed:pairing failed", st, sizeof st, NULL);
+      else if (now[i].flags & 0x10u)
         text("SKeys:keyboard in use", st, sizeof st, NULL);
       else if (now[i].flags & 0x20u)
         text("SMouse:mouse in use", st, sizeof st, NULL);
@@ -426,7 +461,8 @@ static void refresh_rows(void)
 static void refresh_state(void)
 {
   long  state = 0, kind = 0, number = 0, job = 0;
-  char  line[120], digits[16];
+  const char *reason = NULL;
+  char  line[160], digits[16];
   bool  connected = false;
 
   if (_swix(Bluetooth_State, _OUT(0), &state) != NULL)
@@ -459,14 +495,16 @@ static void refresh_state(void)
       text("TScan:Looking for devices nearby...", line, sizeof line, NULL);
     else
       text("TReady:Choose Scan to look for devices, then a device and Pair", line, sizeof line, NULL);
-    if (_swix(Bluetooth_Pending, _OUT(0) | _OUT(1) | _OUT(3), &kind, &number, &job) == NULL &&
-        !busy && state == 2) {
+    if (_swix(Bluetooth_Pending, _OUT(0) | _OUT(1) | _OUT(3) | _OUT(4), &kind, &number, &job,
+              &reason) == NULL && !busy && state == 2) {
+      /* R4: what the pairing is doing, or why it failed. */
+      const char *why = reason != NULL && reason[0] != '\0' ? reason : "?";
       if (job == 1 && kind == 0)
-        text("TPairing:Pairing...", line, sizeof line, NULL);
+        text("TPairing:Pairing: %0", line, sizeof line, why);
       else if (job == 2)
         text("TPaired:Paired. A keyboard or mouse can be used now", line, sizeof line, NULL);
       else if (job == 3)
-        text("TPairFail:Pairing did not finish: *BTDevices says why", line, sizeof line, NULL);
+        text("TPairFail:Pairing failed: %0", line, sizeof line, why);
     }
     set_text(devices_window, I_STATUS, line);
     refresh_rows();
@@ -762,6 +800,7 @@ int main(void)
   devices_window = window_from_template("Devices", false);
   list_window = window_from_template("List", false);
   pair_window = window_from_template("Pair", true);
+  big_digits();
   info_window = window_from_template("ProgInfo", true);
   (void)_swix(Wimp_CloseTemplate, 0);
   make_rows();

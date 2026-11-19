@@ -1589,9 +1589,11 @@ static void test_le_connect_ends(void)
   /* refused in the Command Status */
   cmd_count = 0;
   CHECK(hog_pair_start(&a), "HOG: a pairing starts");
+  CHECK(hog_row_state(&a.addr) == ROW_CONNECTING, "row: connecting, not connected, at the click");
   le_command_status(0x200D, 0x0C);
   CHECK(le_by_addr(&a.addr) == NULL && hog_job(&got, NULL, 0) == JOB_FAILED,
         "LE: a refused Create Connection frees the attempt and fails the pairing");
+  CHECK(hog_row_state(&a.addr) == ROW_FAILED, "row: pairing failed");
 
   /* the 20 s, a cancel, and no Connection Complete for it */
   CHECK(hog_pair_start(&a), "HOG: a pairing starts again");
@@ -1615,6 +1617,49 @@ static void test_le_connect_ends(void)
         "LE: Connection Complete status &02 after the cancel ends the attempt");
   fake_now += 3000000ull;
   le_after_pump();
+}
+
+/* The GATT server (c.gatt att_serve): what a device discovering this
+ * machine is answered, and that every request is answered. */
+static void test_att_server(void)
+{
+  uint8_t out[64];
+  size_t  n;
+  static const uint8_t mtu[] = { 0x02, 0x00, 0x02 };
+  static const uint8_t group[] = { 0x10, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28 };
+  static const uint8_t chars[] = { 0x08, 0x01, 0x00, 0x05, 0x00, 0x03, 0x28 };
+  static const uint8_t name[] = { 0x0A, 0x03, 0x00 };
+  static const uint8_t past[] = { 0x04, 0x07, 0x00, 0xFF, 0xFF };
+  static const uint8_t write[] = { 0x12, 0x03, 0x00, 0x41 };
+  static const uint8_t multi[] = { 0x0E, 0x01, 0x00, 0x03, 0x00 };
+  static const uint8_t cmd[] = { 0x52, 0x03, 0x00, 0x41 };
+  static const uint8_t svc[] = { 0x06, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28, 0x00, 0x18 };
+  static const uint8_t badrange[] = { 0x08, 0x05, 0x00, 0x01, 0x00, 0x03, 0x28 };
+
+  n = att_serve(NULL, mtu, sizeof mtu, out, 23);
+  CHECK(n == 3 && out[0] == 0x03 && get16(out + 1) == 256, "ATT server: Exchange MTU answered, 256");
+  n = att_serve(NULL, group, sizeof group, out, 23);
+  CHECK(n == 14 && out[0] == 0x11 && out[1] == 6 && get16(out + 2) == 1 && get16(out + 4) == 5 &&
+        get16(out + 6) == 0x1800 && get16(out + 8) == 6 && get16(out + 12) == 0x1801,
+        "ATT server: primary services &1800 (1-5) and &1801 (6)");
+  n = att_serve(NULL, chars, sizeof chars, out, 23);
+  CHECK(n == 16 && out[0] == 0x09 && out[1] == 7 && get16(out + 2) == 2 && out[4] == 0x02 &&
+        get16(out + 5) == 3 && get16(out + 7) == 0x2A00 && get16(out + 14) == 0x2A01,
+        "ATT server: characteristics Device Name and Appearance");
+  n = att_serve(NULL, name, sizeof name, out, 23);
+  CHECK(n == 10 && out[0] == 0x0B && memcmp(out + 1, "RiscOS-64", 9) == 0, "ATT server: Device Name read");
+  n = att_serve(NULL, svc, sizeof svc, out, 23);
+  CHECK(n == 5 && out[0] == 0x07 && get16(out + 1) == 1 && get16(out + 3) == 5,
+        "ATT server: Find By Type Value finds &1800");
+  n = att_serve(NULL, past, sizeof past, out, 23);
+  CHECK(n == 5 && out[0] == 0x01 && out[1] == 0x04 && out[4] == 0x0A, "ATT server: past the end: Attribute Not Found");
+  n = att_serve(NULL, write, sizeof write, out, 23);
+  CHECK(n == 5 && out[0] == 0x01 && out[4] == 0x03, "ATT server: a write: Write Not Permitted");
+  n = att_serve(NULL, multi, sizeof multi, out, 23);
+  CHECK(n == 5 && out[0] == 0x01 && out[1] == 0x0E && out[4] == 0x06, "ATT server: Read Multiple: Request Not Supported");
+  n = att_serve(NULL, badrange, sizeof badrange, out, 23);
+  CHECK(n == 5 && out[0] == 0x01 && out[4] == 0x01, "ATT server: start after end: Invalid Handle");
+  CHECK(att_serve(NULL, cmd, sizeof cmd, out, 23) == 0, "ATT server: a Write Command has no answer");
 }
 
 int main(void)
@@ -1641,6 +1686,7 @@ int main(void)
   test_le_pair_sc();
   test_le_reconnect();
   test_le_connect_ends();
+  test_att_server();
   printf("Bluetooth host tests: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }
