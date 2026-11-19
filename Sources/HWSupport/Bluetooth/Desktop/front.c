@@ -129,7 +129,11 @@ static int     shown_pending = -1;
 static uint32_t shown_number;
 
 /* Entry byte 11 (Doc.Interface.Bluetooth): the link as it is. */
-enum { ROW_IDLE, ROW_CONNECTING, ROW_PAIRING, ROW_SETTING_UP, ROW_READY, ROW_FAILED };
+enum { ROW_IDLE, ROW_CONNECTING, ROW_PAIRING, ROW_SETTING_UP, ROW_READY, ROW_FAILED, ROW_LOST };
+
+/* Whether a row may be paired: not paired, or paired here but lost on the
+ * device's side. */
+#define PAIRABLE(r) (!((r).flags & 1u) || (r).state == ROW_LOST)
 
 typedef struct {
   uint8_t  addr[6], cod[3], flags, state;
@@ -140,7 +144,7 @@ typedef struct {
 
 static device_t rows[ROWS];
 static int      row_icons[ROWS][4];
-static char     row_sprite[ROWS][16], row_name[ROWS][48], row_addr[ROWS][20], row_state[ROWS][24];
+static char     row_sprite[ROWS][16], row_name[ROWS][48], row_addr[ROWS][20], row_state[ROWS][32];
 
 static char *text(const char *token_default, char *buf, size_t size, const char *p0)
 {
@@ -399,7 +403,7 @@ static void refresh_rows(void)
       n++;
     }
   for (int i = 0; i < ROWS; i++) {
-    char a[20], st[24], name[48];
+    char a[20], st[32], name[48];
     if (!now[i].used) {
       a[0] = st[0] = name[0] = '\0';
       snprintf(row_sprite[i], sizeof row_sprite[i], "%s", "");
@@ -416,6 +420,8 @@ static void refresh_rows(void)
         text("SSetting:setting up...", st, sizeof st, NULL);
       else if (now[i].state == ROW_FAILED)
         text("SFailed:pairing failed", st, sizeof st, NULL);
+      else if (now[i].state == ROW_LOST)
+        text("SLost:pairing lost: pair again", st, sizeof st, NULL);
       else if (now[i].flags & 0x10u)
         text("SKeys:keyboard in use", st, sizeof st, NULL);
       else if (now[i].flags & 0x20u)
@@ -454,7 +460,7 @@ static void refresh_rows(void)
       have_selection = false;
   }
   shade(devices_window, I_SCAN, busy != 0);
-  shade(devices_window, I_PAIR, selected < 0 || (rows[selected].flags & 1u));
+  shade(devices_window, I_PAIR, selected < 0 || !PAIRABLE(rows[selected]));
   shade(devices_window, I_FORGET, selected < 0 || !(rows[selected].flags & 1u));
 }
 
@@ -566,7 +572,7 @@ static void scan(void)
 static void pair(void)
 {
   _kernel_oserror *e;
-  if (selected < 0 || !rows[selected].used || (rows[selected].flags & 1u))
+  if (selected < 0 || !rows[selected].used || !PAIRABLE(rows[selected]))
     return;                                 /* shaded: none chosen, or paired already */
   if ((e = _swix(Bluetooth_Pair, _IN(0), rows[selected].addr)) != NULL)
     (void)_swix(Wimp_ReportError, _INR(0, 2), e, 1L, "Bluetooth");
@@ -619,7 +625,7 @@ static void make_menu(void)
 
 static void open_menu(int x)
 {
-  bool can_pair = selected >= 0 && rows[selected].used && !(rows[selected].flags & 1u);
+  bool can_pair = selected >= 0 && rows[selected].used && PAIRABLE(rows[selected]);
   bool can_forget = selected >= 0 && rows[selected].used && (rows[selected].flags & 1u);
 
   menu.item[2].icon_flags = 0x07000021u | (can_pair ? 0u : 1u << 22);
