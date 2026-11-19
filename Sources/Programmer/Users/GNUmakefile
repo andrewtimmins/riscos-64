@@ -26,14 +26,14 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module accounts session environ worker selftest
+SOURCES  := module accounts session environ worker selftest runas sudoers
 OBJECTS  := $(OBJ)/UsersHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools clean FORCE test-host
 .SECONDARY:
 
 all: $(WORK)/Users
@@ -76,6 +76,14 @@ $(WORK)/LoginTask: $(OBJ)/sdk/login.o $(SDK_LIBC)
 $(WORK)/Login,e1f: $(WORK)/LoginTask
 	$(CROSS)strip -o $@ $<
 
+# The Run as window (c.runaswin, Doc.Plans.RunAs), carried the same way;
+# its window is the Templates file's RunAs (mklogin).
+$(WORK)/RunAsTask: $(OBJ)/sdk/runaswin.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/runaswin.o
+
+$(WORK)/RunAs,e1f: $(WORK)/RunAsTask
+	$(CROSS)strip -o $@ $<
+
 $(WORK)/Templates,fec: mklogin
 	@mkdir -p $(WORK)
 	python3 -I mklogin $@
@@ -97,16 +105,29 @@ $(WORK)/bin/%,e1f: $(OBJ)/sdk/%.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $(WORK)/$*.elf $<
 	$(CROSS)strip -o $@ $(WORK)/$*.elf
 
-all: $(WORK)/bin/passwd,e1f $(WORK)/bin/su,e1f $(WORK)/bin/usersmigrate,e1f
+# sudo (c.sudo, Doc.Plans.RunAs) likewise, over Users_Sudo.
+all: $(WORK)/bin/passwd,e1f $(WORK)/bin/su,e1f $(WORK)/bin/sudo,e1f $(WORK)/bin/usersmigrate,e1f
 
 RES_NAME  := Users
 RES_FILES := Messages
 RES_EXTRA := $(WORK)/Login,e1f Resources.Users.Login \
+             $(WORK)/RunAs,e1f Resources.Users.RunAs \
              $(WORK)/Templates,fec Resources.Users.Templates \
              $(WORK)/Sprites,ff9 Resources.Users.Sprites
 include $(TOOLS)/mk/resources.mk
 
 all: $(RES_SOURCES)
+
+# The sudoers parser on the host (test/sudoers): gmake test-host.
+HOSTCC ?= cc
+test-host: $(WORK)/host/sudoers
+	$(WORK)/host/sudoers
+
+$(WORK)/host/sudoers: c/sudoers h/sudoers test/sudoers
+	@mkdir -p $(WORK)/host/inc
+	@ln -sf ../../../h/sudoers $(WORK)/host/inc/sudoers.h
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I$(WORK)/host/inc \
+	          -x c c/sudoers -x c test/sudoers -o $@
 
 -include $(wildcard $(OBJ)/*.d)
 
