@@ -313,9 +313,10 @@ boot: components
 	   --zip $(ROOT)/../Reference/dl/HardDisc4.5.30.zip --nettime $(NETTIME)/$(WORK)/NetTime \
 	   --utility $(OSVER) --translator $(TRANSLATOR) --report $(WORK)/disc/rmensure \
 	   --modules $(MODULES) $(if $(USR),--usr $(USR))
-	@# passwd and su, over the Users SWIs (Doc.Plans.Users2, 3.5), in !Unix's bin.
+	@# passwd, su and sudo, over the Users SWIs (Doc.Plans.Users2, 3.5;
+	@# Doc.Plans.RunAs), in !Unix's bin.
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/bin'
-	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
+	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f $(USERS)/$(WORK)/bin/sudo,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
 	@# /lib/ld-musl-aarch64.so.1, musl's libc.so, which is its own dynamic
 	@# loader, and libc.so, a second copy, for dynamically linked ports (FAT
 	@# has no links; Doc.Plans.UnixEnv 1.3).  Our own programs are static.
