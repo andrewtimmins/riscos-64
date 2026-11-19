@@ -1,0 +1,1026 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: SSHServer (Doc.Plans.SSH).
+ *
+ * The module owns the port and the policy; the protocol is a task's.
+ *
+ *   - A ticker (OS_CallEvery, every 10 centiseconds while listening)
+ *     only wakes the worker: it never calls the Internet module, as
+ *     RemoteDebug c.net's ticker never does (the Internet module, holding
+ *     its own lock, can be waiting for the RISC OS lock the ticker holds).
+ *   - The worker (OS_Worker) takes each connection waiting on the
+ *     listening socket (non-blocking), checks it against the allow list,
+ *     the refusals after failures and the session limits, says so on the
+ *     serial line, and starts the session task for it: dropbear in inetd
+ *     mode from this module's ResourceFS files, in the background,
+ *     detached, in a group of its own and with root's ids (OS_Process 1,
+ *     attribute bits 0, 4 and 7, as RemoteDebug starts a command), given
+ *     the socket's handle, which it attaches as its descriptors 0 and 1
+ *     (riscos64/session.c).  From then on the socket is the task's: it
+ *     closes when the task's last descriptor on it goes.
+ *   - The session task tells the module what happens (SSHServer_Event):
+ *     log lines, which go on the serial line with the session's number,
+ *     and each authentication that failed or succeeded, which is what the
+ *     per-address refusal is counted from.
+ *   - Service_ProcessEnded says a session, or the host key maker, ended.
+ *
+ * Files, all in /etc/ssh (<UnixFS$/etc>.ssh, Doc.Plans.Boot 3.5): the host
+ * keys and their fingerprints, made by the keygen script (Resources:$.
+ * SSHServer.keygen) the first time the server starts, and sshd_config,
+ * which the same script writes with the defaults if it is missing and
+ * *SSHServer Enable and Disable change.
+ *
+ * One spin lock (held) guards everything below against the worker, the
+ * commands, the SWI and the service call; nothing waits while holding it
+ * except the worker's own non-blocking socket calls. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "SSHServerHdr.h"
+
+const void *Resources(void);
+
+#define Socket_Creat      0x41200
+#define Socket_Bind       0x41201
+#define Socket_Listen     0x41202
+#define Socket_Accept     0x41203
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define Socket_Ioctl      0x41212
+
+#define AF_INET       2L
+#define SOCK_STREAM   1L
+#define SOL_SOCKET    0xFFFFL
+#define SO_REUSEADDR  0x0004L
+#define FIONBIO       0x8004667EL      /* IOCC(IOC_IN, 'f', 126, 4), Internet h.inet */
+
+#define PROCESS_START      1L          /* OS_Process reasons (Doc.Interface.Programs) */
+#define PROCESS_KILL       3L
+#define PROCESS_IDENTIFY   5L
+#define PROCESS_READ_IDS   20L
+#define PROCESS_BACKGROUND 2L
+#define PROCESS_ATTR_GROUP    1u       /* a group of its own when +4 is 0 */
+#define PROCESS_ATTR_DETACHED 16u      /* nobody waits for it */
+#define PROCESS_ATTR_ROOT     128u     /* root's ids, not the console's */
+
+#define GID_WHEEL      10u             /* administrators (Doc.Plans.Users2 4.1) */
+
+#ifndef RESDIR
+#define RESDIR    "SSHServer"                /* the programs, in ResourceFS (GNUmakefile) */
+#endif
+#define DROPBEAR  "/Resources:$." RESDIR ".dropbear"
+#define KEYGEN    "/Resources:$.bin.sh /Resources/" RESDIR "/keygen"
+#define ETC_SSH   "<UnixFS$/etc>.ssh."
+#define CONFIG    ETC_SSH "sshd_config"
+#define HOST_KEY  ETC_SSH "dropbear_ed25519_host_key"
+#define RSA_KEY   ETC_SSH "dropbear_rsa_host_key"
+#define PRINTS    ETC_SSH "fingerprints"
+
+#define SESSIONS_MOST 16u              /* the table; MaxSessions is the limit */
+#define ALLOWS        16u
+#define PENALTIES     32u
+#define PENALTY_CS    60000ul          /* 10 minutes (Doc.Plans.SSH 5) */
+#define PENALTY_FAILS 10u
+#define CONFIG_MOST   4096u
+
+static _kernel_oserror syntax = { 0x4B0, "Syntax: *SSHServer [Start [<port>] | Stop | Status | Enable | Disable | Boot | Allow <address>[/<bits>] | Allow None | Deny <address>[/<bits>] | Kill <session>]" };
+static _kernel_oserror bad_addr   = { 0x4B0, "*SSHServer Allow and Deny take an address as a.b.c.d, with /bits if a network" };
+static _kernel_oserror full       = { 0x4B3, "*SSHServer has no room for another address" };
+static _kernel_oserror no_tick    = { 0x4B3, "SSHServer could not start its ticker" };
+static _kernel_oserror no_worker  = { 0x4B3, "SSHServer could not start its worker thread" };
+static _kernel_oserror not_admin  = { 0x46D, "Only root or an administrator (group wheel) may change the SSH server" };
+static _kernel_oserror no_session = { 0x4B0, "There is no SSH session with that number (*SSHServer Status)" };
+static _kernel_oserror no_save    = { 0x4B2, "SSHServer could not write /etc/ssh/sshd_config" };
+
+typedef struct {
+  uint32_t addr, mask;                 /* a.b.c.d as (a << 24) | ... */
+  bool     deny;
+} rule_t;
+
+typedef struct {
+  bool          used;
+  unsigned      number;                /* "connection 3" */
+  unsigned      task;                  /* the session task, 0 until started */
+  uint32_t      peer;
+  unsigned      peer_port;
+  unsigned long start;
+  bool          authed;
+  unsigned      failures;
+  char          user[33];
+} session_t;
+
+typedef struct {
+  uint32_t      addr;
+  unsigned      fails;
+  unsigned long first, until;
+} penalty_t;
+
+static void          *private_word;
+static volatile int   held;
+static long           listener = -1;
+static unsigned       port = 22, worker;
+static bool           ticking, want_listen;
+static volatile unsigned keygen_task;
+static session_t      sessions[SESSIONS_MOST];
+static rule_t         rules[ALLOWS];
+static unsigned       nrules;
+static penalty_t      penalties[PENALTIES];
+static unsigned       next_number = 1;
+static unsigned long  taken, refused, failures_total, logins;
+
+/* sshd_config's settings (Doc.Plans.SSH 6). */
+static struct {
+  bool     enabled, passwords;
+  unsigned port, max_tries, max_sessions, max_startups;
+} conf;
+
+extern void ssh_tick_entry(void);
+extern void ssh_work_entry(void);
+
+/* KernelLib has no strcasecmp: case-blind comparisons, ASCII only. */
+static int ci_ncmp(const char *a, const char *b, size_t n)
+{
+  for (size_t i = 0; i < n; i++) {
+    int ca = a[i] >= 'A' && a[i] <= 'Z' ? a[i] + 32 : a[i];
+    int cb = b[i] >= 'A' && b[i] <= 'Z' ? b[i] + 32 : b[i];
+
+    if (ca != cb || ca == 0)
+      return ca - cb;
+  }
+  return 0;
+}
+
+static int ci_cmp(const char *a, const char *b)
+{
+  return ci_ncmp(a, b, (size_t)-1);
+}
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+static unsigned long now_cs(void)
+{
+  long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+/* A line on the serial line, as the kernel's own log writes them
+ * (OS_ReadSysInfo 11, as the Users module's users_log). */
+static void ssh_log(const char *format, ...)
+{
+  static void (*put)(long c);
+  char        line[400];
+  va_list     ap;
+
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  for (const char *c = "sshd: "; *c != 0; c++)
+    put((unsigned char)*c);
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+static char *dotted(uint32_t a, char *buf)
+{
+  snprintf(buf, 16, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16 & 255),
+           (unsigned)(a >> 8 & 255), (unsigned)(a & 255));
+  return buf;
+}
+
+/* Root, or in group wheel: the caller's ids (OS_Process 20, R1 0). */
+static bool caller_admin(void)
+{
+  uint32_t ids[6 + 32];
+
+  memset(ids, 0, sizeof ids);
+  if (_swix(OS_Process, _INR(0, 3), PROCESS_READ_IDS, 0L, ids, (long)sizeof ids) != NULL)
+    return false;
+  if (ids[1] == 0)
+    return true;
+  if (ids[4] == GID_WHEEL)
+    return true;
+  for (unsigned i = 6; i < sizeof ids / sizeof ids[0]; i++)
+    if (ids[i] == GID_WHEEL)
+      return true;
+  return false;
+}
+
+/* A task and everything in its group, *Kill -Force (RemoteDebug's
+ * kill_task: by OS_Process 4, the group at +64). */
+static void kill_task(unsigned id)
+{
+  uint8_t info[72];
+  long    after = 0, found = 0;
+
+  (void)_swix(OS_Process, _INR(0, 2), PROCESS_KILL, (long)id, 1L);
+  for (unsigned n = 0; n < 1000; n++) {
+    uint32_t group;
+
+    if (_swix(OS_Process, _INR(0, 2) | _OUT(0), 4L, after, info, &found) != NULL || found <= 0)
+      break;
+    memcpy(&group, info + 64, 4);
+    if (group == id && (unsigned)found != id)
+      (void)_swix(OS_Process, _INR(0, 2), PROCESS_KILL, found, 1L);
+    after = found;
+  }
+}
+
+/* --- files ----------------------------------------------------------------- */
+
+static bool file_exists(const char *name)
+{
+  long type = 0;
+
+  return _swix(OS_File, _INR(0, 1) | _OUT(0), 17L, name, &type) == NULL && type == 1;
+}
+
+/* A whole small file into buf, ended with 0; false if it is not there. */
+static bool load_text(const char *name, char *buf, size_t size)
+{
+  long type = 0, length = 0;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, name, &type, &length) != NULL ||
+      type != 1 || length < 0 || (size_t)length >= size)
+    return false;
+  if (_swix(OS_File, _INR(0, 3), 16L, name, buf, 0L) != NULL)
+    return false;
+  buf[length] = 0;
+  return true;
+}
+
+static bool yes(const char *v)
+{
+  return ci_ncmp(v, "yes", 3) == 0;
+}
+
+static _kernel_oserror *add_rule(const char *text, bool deny);
+
+static void read_config(void)
+{
+  static char text[CONFIG_MOST];
+  char       *p = text;
+
+  conf.enabled = false;
+  conf.passwords = true;
+  conf.port = 22;
+  conf.max_tries = 6;
+  conf.max_sessions = 8;
+  conf.max_startups = 3;
+  if (!load_text(CONFIG, text, sizeof text))
+    return;
+  nrules = 0;
+  while (*p != 0) {
+    char *line = p, *key, *value, *end;
+
+    while (*p != 0 && *p != '\n')
+      p++;
+    if (*p == '\n')
+      *p++ = 0;
+    while (*line == ' ' || *line == '\t')
+      line++;
+    if (*line == '#' || *line == 0)
+      continue;
+    key = line;
+    while (*line > ' ')
+      line++;
+    if (*line != 0)
+      *line++ = 0;
+    while (*line == ' ' || *line == '\t')
+      line++;
+    value = line;
+    for (end = value + strlen(value); end > value && (unsigned char)end[-1] <= ' '; )
+      *--end = 0;
+    if (ci_cmp(key, "Enabled") == 0)
+      conf.enabled = yes(value);
+    else if (ci_cmp(key, "Port") == 0 && atoi(value) > 0 && atoi(value) < 65536)
+      conf.port = (unsigned)atoi(value);
+    else if (ci_cmp(key, "PasswordAuthentication") == 0)
+      conf.passwords = yes(value);
+    else if (ci_cmp(key, "MaxAuthTries") == 0 && atoi(value) > 0)
+      conf.max_tries = (unsigned)atoi(value);
+    else if (ci_cmp(key, "MaxSessions") == 0 && atoi(value) > 0)
+      conf.max_sessions = (unsigned)atoi(value) < SESSIONS_MOST ? (unsigned)atoi(value)
+                                                                 : SESSIONS_MOST;
+    else if (ci_cmp(key, "MaxStartups") == 0 && atoi(value) > 0)
+      conf.max_startups = (unsigned)atoi(value);
+    else if (ci_cmp(key, "AllowFrom") == 0)
+      (void)add_rule(value, false);
+    else if (ci_cmp(key, "DenyFrom") == 0)
+      (void)add_rule(value, true);
+    else if (ci_cmp(key, "PermitRootLogin") == 0 || ci_cmp(key, "PubkeyAuthentication") == 0 ||
+             ci_cmp(key, "LoginGraceTime") == 0 || ci_cmp(key, "AllowTcpForwarding") == 0)
+      ;                                  /* fixed in this step (Doc.Plans.SSH 6) */
+    else
+      ssh_log("sshd_config: %s is not known here, ignored", key);
+  }
+}
+
+/* Enabled yes or no in sshd_config, the rest of the file kept. */
+static _kernel_oserror *set_enabled(bool on)
+{
+  static char text[CONFIG_MOST], out[CONFIG_MOST + 32];
+  char       *p = text;
+  size_t      n = 0;
+  bool        done = false;
+
+  if (!load_text(CONFIG, text, sizeof text))
+    text[0] = 0;
+  while (*p != 0) {
+    char  *line = p;
+    size_t len;
+
+    while (*p != 0 && *p != '\n')
+      p++;
+    len = (size_t)(p - line);
+    if (*p == '\n')
+      p++;
+    if (ci_ncmp(line, "Enabled", 7) == 0 && (line[7] == ' ' || line[7] == '\t')) {
+      if (!done)
+        n += (size_t)snprintf(out + n, sizeof out - n, "Enabled %s\n", on ? "yes" : "no");
+      done = true;
+      continue;
+    }
+    if (n + len + 2 >= sizeof out)
+      return &no_save;
+    memcpy(out + n, line, len);
+    n += len;
+    out[n++] = '\n';
+  }
+  if (!done)
+    n += (size_t)snprintf(out + n, sizeof out - n, "Enabled %s\n", on ? "yes" : "no");
+  if (_swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, CONFIG, 0xFFFL, out, out + n) != NULL)
+    return &no_save;
+  return NULL;
+}
+
+/* --- the policy -------------------------------------------------------------- */
+
+static _kernel_oserror *add_rule(const char *text, bool deny)
+{
+  unsigned    v[4], bits = 32, n;
+  const char *p = text;
+  char       *end;
+
+  if (ci_ncmp(text, "none", 4) == 0 && text[4] <= ' ') {
+    nrules = 0;
+    return NULL;
+  }
+  for (n = 0; n < 4; n++) {
+    v[n] = (unsigned)strtoul(p, &end, 10);
+    if (end == p || v[n] > 255)
+      return &bad_addr;
+    p = end;
+    if (n < 3) {
+      if (*p != '.')
+        return &bad_addr;
+      p++;
+    }
+  }
+  if (*p == '/') {
+    bits = (unsigned)strtoul(p + 1, &end, 10);
+    if (end == p + 1 || bits > 32)
+      return &bad_addr;
+    p = end;
+  }
+  if (*p > ' ')
+    return &bad_addr;
+  if (nrules >= ALLOWS)
+    return &full;
+  rules[nrules].mask = bits == 0 ? 0 : 0xFFFFFFFFu << (32 - bits);
+  rules[nrules].addr = (v[0] << 24 | v[1] << 16 | v[2] << 8 | v[3]) & rules[nrules].mask;
+  rules[nrules].deny = deny;
+  nrules++;
+  return NULL;
+}
+
+/* A deny that matches refuses; with any allow rule, one must match. */
+static bool allowed(uint32_t from)
+{
+  bool any_allow = false, matched = false;
+
+  for (unsigned i = 0; i < nrules; i++) {
+    bool hit = (from & rules[i].mask) == rules[i].addr;
+
+    if (rules[i].deny && hit)
+      return false;
+    if (!rules[i].deny) {
+      any_allow = true;
+      matched |= hit;
+    }
+  }
+  return !any_allow || matched;
+}
+
+static penalty_t *penalty_of(uint32_t addr, bool make)
+{
+  penalty_t *oldest = &penalties[0];
+
+  for (unsigned i = 0; i < PENALTIES; i++) {
+    if (penalties[i].fails != 0 && penalties[i].addr == addr)
+      return &penalties[i];
+    if (penalties[i].first < oldest->first || penalties[i].fails == 0)
+      oldest = &penalties[i];
+  }
+  if (!make)
+    return NULL;
+  memset(oldest, 0, sizeof *oldest);
+  oldest->addr = addr;
+  return oldest;
+}
+
+static bool penalised(uint32_t addr)
+{
+  penalty_t *p = penalty_of(addr, false);
+
+  return p != NULL && p->until != 0 && (long)(p->until - now_cs()) > 0;
+}
+
+static void count_failure(uint32_t addr)
+{
+  penalty_t    *p = penalty_of(addr, true);
+  unsigned long now = now_cs();
+  char          a[16];
+
+  if (p->fails == 0 || now - p->first > PENALTY_CS) {
+    p->fails = 0;
+    p->first = now;
+    p->until = 0;
+  }
+  p->fails++;
+  failures_total++;
+  if (p->fails == PENALTY_FAILS) {
+    p->until = now + PENALTY_CS;
+    ssh_log("%s refused for 10 minutes after %u failures", dotted(addr, a), p->fails);
+  }
+}
+
+/* --- listening ---------------------------------------------------------------- */
+
+static void stop_listening(void)
+{
+  if (listener >= 0) {
+    (void)_swix(Socket_Close, _IN(0), listener);
+    ssh_log("stopped listening on port %u", port);
+  }
+  listener = -1;
+}
+
+static _kernel_oserror *listen_on(unsigned p)
+{
+  long             s = -1, one = 1;
+  uint8_t          sa[16];
+  _kernel_oserror *e;
+
+  stop_listening();
+  if ((e = _swix(Socket_Creat, _INR(0, 2) | _OUT(0), AF_INET, SOCK_STREAM, 0L, &s)) != NULL)
+    return e;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_REUSEADDR, &one, 4L);
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = (uint8_t)AF_INET;
+  sa[2] = (uint8_t)(p >> 8);
+  sa[3] = (uint8_t)p;
+  if ((e = _swix(Socket_Bind, _INR(0, 2), s, sa, 16L)) != NULL ||
+      (e = _swix(Socket_Listen, _INR(0, 1), s, 8L)) != NULL ||
+      (e = _swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one)) != NULL) {
+    (void)_swix(Socket_Close, _IN(0), s);
+    ssh_log("could not listen on port %u: %s", p, e->errmess);
+    return e;
+  }
+  listener = s;
+  port = p;
+  ssh_log("listening on port %u", p);
+  return NULL;
+}
+
+static _kernel_oserror *start_threads(void)
+{
+  if (worker == 0 &&
+      _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, ssh_work_entry, private_word, "SSHServer",
+            -1L, &worker) != NULL) {
+    worker = 0;
+    return &no_worker;
+  }
+  if (!ticking) {
+    /* Every 10 centiseconds (R0 9: OS_CallEvery calls after R0 + 1). */
+    if (_swix(OS_CallEvery, _INR(0, 2), 9L, ssh_tick_entry, private_word) != NULL)
+      return &no_tick;
+    ticking = true;
+  }
+  return NULL;
+}
+
+static void wake(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+/* The host keys, made by the keygen script in a task of its own the first
+ * time (the RSA key takes a while on a Pi); listening starts when it ends. */
+static _kernel_oserror *start(unsigned p)
+{
+  uint32_t         attr[6] = { PROCESS_ATTR_GROUP | PROCESS_ATTR_DETACHED | PROCESS_ATTR_ROOT,
+                               0, 0, 0, 0, 0 };
+  long             id = 0, code = 0;
+  _kernel_oserror *e;
+
+  if ((e = start_threads()) != NULL)
+    return e;
+  port = p;
+  if (file_exists(HOST_KEY) && file_exists(RSA_KEY) && file_exists(CONFIG) &&
+      file_exists(PRINTS))
+    return listen_on(p);
+  if (keygen_task != 0)
+    return NULL;
+  ssh_log("making the host keys in /etc/ssh (the RSA one takes a while)");
+  e = _swix(OS_Process, _INR(0, 4) | _OUTR(0, 1), PROCESS_START, KEYGEN, PROCESS_BACKGROUND, 0L,
+            attr, &code, &id);
+  if (e != NULL || id <= 0) {
+    ssh_log("could not start the host key maker%s%s", e != NULL ? ": " : "",
+            e != NULL ? e->errmess : "");
+    return e;
+  }
+  want_listen = true;
+  __atomic_store_n(&keygen_task, (unsigned)id, __ATOMIC_SEQ_CST);
+  return NULL;
+}
+
+static unsigned count_sessions(bool waiting_only)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < SESSIONS_MOST; i++)
+    if (sessions[i].used && (!waiting_only || !sessions[i].authed))
+      n++;
+  return n;
+}
+
+static void refuse(long s, uint32_t from, unsigned from_port, const char *why)
+{
+  char a[16];
+
+  (void)_swix(Socket_Close, _IN(0), s);
+  refused++;
+  ssh_log("refused a connection from %s:%u (%s)", dotted(from, a), from_port, why);
+}
+
+static void accept_one(long s, uint32_t from, unsigned from_port)
+{
+  uint32_t         attr[6] = { PROCESS_ATTR_GROUP | PROCESS_ATTR_DETACHED | PROCESS_ATTR_ROOT,
+                               0, 0, 0, 0, 0 };
+  char             line[256], a[16];
+  long             id = 0, code = 0, zero = 0;
+  session_t       *c = NULL;
+  _kernel_oserror *e;
+
+  if (!allowed(from)) {
+    refuse(s, from, from_port, "not allowed");
+    return;
+  }
+  if (penalised(from)) {
+    refuse(s, from, from_port, "too many failures");
+    return;
+  }
+  if (count_sessions(false) >= conf.max_sessions) {
+    refuse(s, from, from_port, "MaxSessions");
+    return;
+  }
+  if (count_sessions(true) >= conf.max_startups) {
+    refuse(s, from, from_port, "MaxStartups: others are still logging in");
+    return;
+  }
+  for (unsigned i = 0; i < SESSIONS_MOST && c == NULL; i++)
+    if (!sessions[i].used)
+      c = &sessions[i];
+  if (c == NULL) {
+    refuse(s, from, from_port, "no room");
+    return;
+  }
+  /* The task's socket waits as a program's does; dropbear makes it
+   * non-blocking itself where it wants to. */
+  (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &zero);
+  memset(c, 0, sizeof *c);
+  c->used = true;
+  c->number = next_number++;
+  c->peer = from;
+  c->peer_port = from_port;
+  c->start = now_cs();
+  taken++;
+  ssh_log("connection %u from %s:%u", c->number, dotted(from, a), from_port);
+  snprintf(line, sizeof line, "%s %ld -i -w -T %u%s", DROPBEAR, s, conf.max_tries,
+           conf.passwords ? "" : " -s");
+  e = _swix(OS_Process, _INR(0, 4) | _OUTR(0, 1), PROCESS_START, line, PROCESS_BACKGROUND, 0L,
+            attr, &code, &id);
+  if (e != NULL || id <= 0) {
+    ssh_log("connection %u: could not start the session%s%s", c->number, e != NULL ? ": " : "",
+            e != NULL ? e->errmess : "");
+    (void)_swix(Socket_Close, _IN(0), s);
+    c->used = false;
+    return;
+  }
+  __atomic_store_n(&c->task, (unsigned)id, __ATOMIC_SEQ_CST);
+  /* A task that ended before its id was kept here was not seen by
+   * Service_ProcessEnded as ours: ask whether it is still there. */
+  {
+    uint32_t ids[6];
+
+    if (_swix(OS_Process, _INR(0, 3), PROCESS_READ_IDS, id, ids, (long)sizeof ids) != NULL) {
+      ssh_log("connection %u ended at once", c->number);
+      c->used = false;
+    }
+  }
+}
+
+static void accept_all(void)
+{
+  for (unsigned n = 0; n < 8 && listener >= 0; n++) {
+    uint8_t sa[16];
+    int     salen = sizeof sa;
+    long    s = -1;
+
+    memset(sa, 0, sizeof sa);
+    if (_swix(Socket_Accept, _INR(0, 2) | _OUT(0), listener, sa, &salen, &s) != NULL || s < 0)
+      return;
+    accept_one(s, (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7],
+               (unsigned)sa[2] << 8 | sa[3]);
+  }
+}
+
+/* --- the worker and the ticker ------------------------------------------- */
+
+static volatile unsigned ended_ring[16];
+static volatile unsigned ended_next;
+
+_kernel_oserror *ssh_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *ssh_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (listener >= 0)
+    wake();
+  return NULL;
+}
+
+static void reap(void)
+{
+  for (unsigned k = 0; k < 16; k++) {
+    unsigned id = __atomic_exchange_n(&ended_ring[k], 0u, __ATOMIC_SEQ_CST);
+
+    if (id == 0)
+      continue;
+    if (id == keygen_task) {
+      __atomic_store_n(&keygen_task, 0u, __ATOMIC_SEQ_CST);
+      if (file_exists(HOST_KEY) && file_exists(RSA_KEY)) {
+        ssh_log("host keys made");
+        if (want_listen)
+          (void)listen_on(port);
+      } else
+        ssh_log("the host keys could not be made; not listening");
+      want_listen = false;
+      continue;
+    }
+    for (unsigned i = 0; i < SESSIONS_MOST; i++) {
+      session_t *c = &sessions[i];
+
+      if (c->used && c->task == id) {
+        if (c->authed)
+          ssh_log("connection %u: %s logged out after %lu s", c->number, c->user,
+                  (now_cs() - c->start) / 100);
+        else
+          ssh_log("connection %u ended after %lu s, not logged in", c->number,
+                  (now_cs() - c->start) / 100);
+        c->used = false;
+      }
+    }
+  }
+}
+
+_kernel_oserror *ssh_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *ssh_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  lock();
+  reap();
+  if (listener >= 0)
+    accept_all();
+  unlock();
+  return NULL;
+}
+
+/* Service_ProcessEnded (R2 the task), on the ending thread: no lock, the
+ * id left in a ring for the worker. */
+static void task_ended(unsigned id)
+{
+  bool ours = id == __atomic_load_n(&keygen_task, __ATOMIC_SEQ_CST);
+
+  for (unsigned i = 0; i < SESSIONS_MOST && !ours; i++)
+    ours = __atomic_load_n(&sessions[i].task, __ATOMIC_SEQ_CST) == id;
+  if (!ours)
+    return;
+  ended_ring[__atomic_fetch_add(&ended_next, 1u, __ATOMIC_RELAXED) % 16] = id;
+  wake();
+}
+
+/* --- SSHServer_Event (the session task's news) ------------------------------ */
+
+static void copy_in(char *to, size_t size, const char *from)
+{
+  size_t n = 0;
+
+  if (from != NULL)
+    while (n + 1 < size && from[n] != 0) {
+      to[n] = from[n] >= ' ' ? from[n] : ' ';
+      n++;
+    }
+  to[n] = 0;
+}
+
+static _kernel_oserror *event(long kind, const char *text)
+{
+  char       copy[300];
+  long       self = 0;
+  session_t *c = NULL;
+
+  copy_in(copy, sizeof copy, text);
+  (void)_swix(OS_Process, _IN(0) | _OUT(0), PROCESS_IDENTIFY, &self);
+  lock();
+  for (unsigned i = 0; i < SESSIONS_MOST && c == NULL; i++)
+    if (sessions[i].used && (long)sessions[i].task == self)
+      c = &sessions[i];
+  switch (kind) {
+  case 0:                                /* a log line */
+    if (c != NULL)
+      ssh_log("connection %u: %s", c->number, copy);
+    else
+      ssh_log("task %ld: %s", self, copy);
+    break;
+  case 1:                                /* an authentication failed */
+    if (c != NULL) {
+      c->failures++;
+      count_failure(c->peer);
+    }
+    break;
+  case 2:                                /* authenticated */
+    if (c != NULL) {
+      c->authed = true;
+      copy_in(c->user, sizeof c->user, copy);
+      logins++;
+      ssh_log("connection %u: %s logged in", c->number, c->user);
+    }
+    break;
+  default:
+    break;
+  }
+  unlock();
+  return NULL;
+}
+
+_kernel_oserror *sshserver_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (swi_offset == 0)
+    return event(r->r[0], (const char *)(uintptr_t)r->r[1]);
+  return &syntax;
+}
+
+/* --- the command ----------------------------------------------------------- */
+
+static void status(void)
+{
+  static char prints[1024];
+  char        a[16];
+  unsigned    k = keygen_task;
+
+  if (listener >= 0)
+    printf("SSHServer: listening on port %u\n", port);
+  else if (k != 0)
+    printf("SSHServer: making the host keys (task %u), then listening on port %u\n", k, port);
+  else
+    printf("SSHServer: not listening (*SSHServer Start)\n");
+  printf("SSHServer: %s at boot (/etc/ssh/sshd_config Enabled), passwords %s, "
+         "root may not log in\n", conf.enabled ? "started" : "not started",
+         conf.passwords ? "accepted" : "refused");
+  printf("SSHServer: at most %u sessions, %u logging in at once, %u tries each\n",
+         conf.max_sessions, conf.max_startups, conf.max_tries);
+  if (nrules == 0)
+    printf("SSHServer: any address may connect\n");
+  for (unsigned i = 0; i < nrules; i++) {
+    unsigned bits = 0;
+
+    for (uint32_t m = rules[i].mask; m != 0; m <<= 1)
+      bits++;
+    printf("SSHServer: %s %s/%u\n", rules[i].deny ? "denied" : "allowed",
+           dotted(rules[i].addr, a), bits);
+  }
+  for (unsigned i = 0; i < SESSIONS_MOST; i++) {
+    const session_t *c = &sessions[i];
+
+    if (!c->used)
+      continue;
+    printf("SSHServer: session %u from %s:%u, %s, %lu s, task %u\n", c->number,
+           dotted(c->peer, a), c->peer_port, c->authed ? c->user : "logging in",
+           (now_cs() - c->start) / 100, c->task);
+  }
+  for (unsigned i = 0; i < PENALTIES; i++)
+    if (penalties[i].fails != 0 && penalties[i].until != 0 &&
+        (long)(penalties[i].until - now_cs()) > 0)
+      printf("SSHServer: %s refused for %lu s more\n", dotted(penalties[i].addr, a),
+             (penalties[i].until - now_cs()) / 100);
+  printf("SSHServer: %lu connections taken, %lu refused, %lu log-ins, %lu failed tries\n",
+         taken, refused, logins, failures_total);
+  if (load_text(PRINTS, prints, sizeof prints)) {
+    char *p = prints;
+
+    while (*p != 0) {
+      char *line = p;
+
+      while (*p != 0 && *p != '\n')
+        p++;
+      if (*p == '\n')
+        *p++ = 0;
+      if (*line != 0)
+        printf("SSHServer: host key %s\n", line);
+    }
+  }
+}
+
+static size_t word(const char **p, char *to, size_t size)
+{
+  size_t n = 0;
+
+  while (**p == ' ')
+    (*p)++;
+  while (**p > ' ') {
+    if (n + 1 < size)
+      to[n++] = **p;
+    (*p)++;
+  }
+  to[n] = 0;
+  return n;
+}
+
+static _kernel_oserror *command(const char *tail)
+{
+  const char      *p = tail;
+  char             w[24], arg[40];
+  _kernel_oserror *e = NULL;
+  bool             show = false;
+
+  word(&p, w, sizeof w);
+  word(&p, arg, sizeof arg);
+  if (w[0] == 0 || ci_cmp(w, "Status") == 0) {
+    lock();
+    read_config();
+    unlock();
+    status();
+    return NULL;
+  }
+  if (!caller_admin())
+    return &not_admin;
+  lock();
+  if (ci_cmp(w, "Start") == 0 || ci_cmp(w, "Boot") == 0) {
+    char         *end = NULL;
+    unsigned long n;
+
+    read_config();
+    n = arg[0] != 0 ? strtoul(arg, &end, 10) : conf.port;
+    if (n == 0 || n > 65535 || (end != NULL && *end != 0))
+      e = &syntax;
+    else if (ci_cmp(w, "Boot") == 0 && !conf.enabled && file_exists(CONFIG))
+      ssh_log("not started at boot (sshd_config: Enabled no)");
+    else if (ci_cmp(w, "Boot") == 0 && !file_exists(CONFIG))
+      ssh_log("not started at boot (no /etc/ssh/sshd_config: *SSHServer Enable)");
+    else
+      e = start((unsigned)n);
+  } else if (ci_cmp(w, "Stop") == 0) {
+    want_listen = false;
+    stop_listening();
+  } else if (ci_cmp(w, "Enable") == 0 || ci_cmp(w, "Disable") == 0) {
+    bool on = ci_cmp(w, "Enable") == 0;
+
+    if ((e = set_enabled(on)) == NULL) {
+      ssh_log("%s at boot", on ? "enabled: started" : "disabled: not started");
+      show = true;
+    }
+  } else if ((ci_cmp(w, "Allow") == 0 || ci_cmp(w, "Deny") == 0) && arg[0] != 0)
+    e = add_rule(arg, ci_cmp(w, "Deny") == 0);
+  else if (ci_cmp(w, "Kill") == 0 && arg[0] != 0) {
+    unsigned n = (unsigned)atoi(arg), id = 0;
+
+    for (unsigned i = 0; i < SESSIONS_MOST; i++)
+      if (sessions[i].used && sessions[i].number == n)
+        id = sessions[i].task;
+    if (id == 0)
+      e = &no_session;
+    else {
+      ssh_log("connection %u ended by *SSHServer Kill", n);
+      kill_task(id);
+    }
+  } else
+    e = &syntax;
+  if (show)
+    read_config();
+  unlock();
+  if (show)
+    status();
+  return e;
+}
+
+/* --- the module ------------------------------------------------------------- */
+
+_kernel_oserror *sshserver_init(const char *tail, int podule_base, void *pw)
+{
+  (void)tail;
+  (void)podule_base;
+  private_word = pw;
+  resourcefiles_register(Resources());
+  conf.port = 22;
+  conf.passwords = true;
+  conf.max_tries = 6;
+  conf.max_sessions = 8;
+  conf.max_startups = 3;
+  return NULL;
+}
+
+_kernel_oserror *sshserver_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), ssh_tick_entry, private_word);
+  ticking = false;
+  /* Without the lock: Stop waits for a routine that is running. */
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  lock();
+  stop_listening();
+  unlock();
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void sshserver_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number == Service_ProcessEnded)
+    task_ended((unsigned)r->r[2]);
+  else
+    resourcefiles_service(service_number, r, Resources());
+}
+
+_kernel_oserror *sshserver_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  return command(args);
+}
