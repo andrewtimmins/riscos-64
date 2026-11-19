@@ -288,7 +288,7 @@ static _kernel_oserror *extend65(long *r, long **out)
         clock_gettime(CLOCK_MONOTONIC, &ts);
         ns = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
         block[0] = w->handle;
-        block[1] = 8;
+        block[1] = 9;
         block[2] = (int32_t)serial;
         block[3] = (int32_t)serial;
         block[4] = (int32_t)(uint32_t)ns;

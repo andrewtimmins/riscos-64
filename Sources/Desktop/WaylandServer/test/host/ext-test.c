@@ -253,7 +253,7 @@ static void s_commit(struct wl_client *c, struct wl_resource *r)
    * refresh 16666666 ns, vsync | hw clock | hw completion; every third
    * commit Discarded. */
   memset(block, 0, sizeof block);
-  block[1] = last.serial % 3u == 0 ? 9 : 8;
+  block[1] = last.serial % 3u == 0 ? 10 : 9;
   block[2] = (int32_t)last.serial;
   block[3] = (int32_t)(1000u + last.serial);
   block[4] = (int32_t)(5000000123u & 0xFFFFFFFFu);
