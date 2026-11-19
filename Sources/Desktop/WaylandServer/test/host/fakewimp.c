@@ -62,6 +62,120 @@ unsigned long          fake_buffers_live, fake_windows_live;
 
 static _kernel_oserror err_bad = { 1, "fake Wimp: bad handle" };
 
+static void post(int t, int reason, const int32_t *block, unsigned words);
+
+/* --- a RISC OS program, for the clipboard (Doc.Plans.Wayland 7.6) ----------- *
+ *
+ * A task with no thread, answered here as its messages are posted: when a
+ * task of the server claims the clipboard it pastes it at once (a
+ * DataRequest broadcast; the holder's DataSave answered by RAMFetch; each
+ * RAMTransmit appended), then copies "RISC OS got: " and what it pasted
+ * (its own ClaimEntity), and answers a DataRequest with DataSave and each
+ * RAMFetch with Wimp_TransferBlock and RAMTransmit, a buffer of 8 bytes at
+ * a time so the server's fetch loops.  The server is built without PIE so
+ * its RAM buffer is below 4 GB, where a message's word can name it. */
+#define APP_CHUNK 8
+static int     app = -1, app_claims;
+static char    app_got[4096], app_has[4096];
+static size_t  app_got_n, app_has_n, app_sent;
+static int32_t app_save_ref, app_fetch_ref, app_request_ref;
+static char    app_buffer[APP_CHUNK];
+
+static void app_send(int to, int reason, int32_t *m)
+{
+  m[1] = tasks[app].handle;
+  m[2] = next_ref++;
+  if (to < 0) {
+    for (int i = 0; i < TASKS; i++)
+      if (tasks[i].used && i != app)
+        post(i, reason, m, (unsigned)m[0] / 4u);
+  } else {
+    post(to, reason, m, (unsigned)m[0] / 4u);
+  }
+}
+
+static int task_index(int32_t h)
+{
+  for (int i = 0; i < TASKS; i++)
+    if (tasks[i].used && tasks[i].handle == h)
+      return i;
+  return -1;
+}
+
+static void app_message(const int32_t *m)
+{
+  int32_t r[64];
+  int     from = task_index(m[1]);
+
+  memset(r, 0, sizeof r);
+  switch (m[4]) {
+    case 15:                              /* ClaimEntity: paste what was claimed */
+      if ((m[5] & 4) == 0 || ++app_claims == 1)
+        break;                            /* the first left alone: Wayland to Wayland */
+      app_got_n = 0;
+      r[0] = 48; r[4] = 16; r[5] = tasks[app].handle; r[6] = -1; r[9] = 4; r[10] = 0xFFF; r[11] = -1;
+      app_send(-1, 18, r);
+      app_request_ref = r[2];
+      break;
+    case 1:                               /* DataSave: fetch it by RAM */
+      if (m[3] != app_request_ref)
+        break;
+      r[0] = 28; r[3] = m[2]; r[4] = 6; r[5] = (int32_t)(uintptr_t)app_buffer; r[6] = APP_CHUNK;
+      app_send(from, 18, r);
+      app_fetch_ref = r[2];
+      break;
+    case 7:                               /* RAMTransmit: more of it */
+      if (m[3] != app_fetch_ref)
+        break;
+      if (app_got_n + (size_t)m[6] < sizeof app_got) {
+        memcpy(app_got + app_got_n, app_buffer, (size_t)m[6]);
+        app_got_n += (size_t)m[6];
+      }
+      if (m[6] == APP_CHUNK) {
+        r[0] = 28; r[3] = m[2]; r[4] = 6; r[5] = (int32_t)(uintptr_t)app_buffer; r[6] = APP_CHUNK;
+        app_send(from, 18, r);
+        app_fetch_ref = r[2];
+      } else {
+        /* All of it: copied back, prefixed, and the clipboard claimed. */
+        app_has_n = (size_t)snprintf(app_has, sizeof app_has, "RISC OS got: %.*s",
+                                     (int)app_got_n, app_got);
+        fprintf(stderr, "fake Wimp: the RISC OS program pasted \"%.*s\" and copies it back\n",
+                (int)app_got_n, app_got);
+        r[0] = 24; r[4] = 15; r[5] = 4;
+        app_send(-1, 17, r);
+      }
+      break;
+    case 16:                              /* DataRequest: ours to give, by DataSave */
+      if ((m[9] & 4) == 0 || app_has_n == 0)
+        break;
+      r[0] = 64; r[3] = m[2]; r[4] = 1; r[5] = m[5]; r[6] = m[6]; r[9] = (int32_t)app_has_n;
+      r[10] = 0xFFF;
+      strcpy((char *)&r[11], "Clip");
+      app_send(from, 17, r);
+      app_save_ref = r[2];
+      app_sent = 0;
+      break;
+    case 6:                               /* RAMFetch: the next part, into their buffer */
+      if (m[3] != app_save_ref && m[3] != app_fetch_ref)
+        break;
+      {
+        size_t n = app_has_n - app_sent;
+
+        if (n > (size_t)m[6])
+          n = (size_t)m[6];
+        memcpy((void *)(uintptr_t)(uint32_t)m[5], app_has + app_sent, n);
+        app_sent += n;
+        r[0] = 28; r[3] = m[2]; r[4] = 7; r[5] = m[5]; r[6] = (int32_t)n;
+        app_send(from, n == (size_t)m[6] ? 18 : 17, r);
+        app_fetch_ref = r[2];
+        app_save_ref = r[2];
+      }
+      break;
+    default:
+      break;
+  }
+}
+
 static uint32_t now_ms(void)
 {
   struct timespec ts;
@@ -72,9 +186,16 @@ static uint32_t now_ms(void)
 
 static void post(int t, int reason, const int32_t *block, unsigned words)
 {
-  task_t *k = &tasks[t];
+  task_t *k;
 
-  if (t < 0 || !k->used || k->in - k->out >= QUEUE)
+  if (t < 0)
+    return;
+  k = &tasks[t];
+  if (t == app && (reason == 17 || reason == 18)) {
+    app_message(block);
+    return;
+  }
+  if (!k->used || k->in - k->out >= QUEUE)
     return;
   k->q[k->in % QUEUE].reason = reason;
   memset(k->q[k->in % QUEUE].block, 0, sizeof k->q[0].block);
@@ -143,6 +264,12 @@ static _kernel_oserror *extend65(long *r, long **out)
       if ((w = window_find((int32_t)r[2])) == NULL)
         return &err_bad;
       if (w->attach_pending) {
+        /* The first buffer: the pointer comes in and the wheel turns one
+         * notch up, so the server's Enter and Axis are exercised. */
+        if (w->current == 0 && w->attached != 0) {
+          surface_event(w, 3, 10 << 8, 10 << 8, (int32_t)now_ms());
+          surface_event(w, 8, 0, 1, (int32_t)now_ms());
+        }
         if (w->current != 0 && w->current != w->attached)
           surface_event(w, 2, w->current, 0, 0);
         w->current = w->attached;
@@ -189,6 +316,15 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
           tasks[i].used = true;
           tasks[i].handle = 0x10000 * (i + 1) + 7;
           me = i;
+          if (app < 0) {                  /* the RISC OS program: the next slot */
+            for (int a = 0; a < TASKS; a++)
+              if (!tasks[a].used) {
+                tasks[a].used = true;
+                tasks[a].handle = 0x10000 * (a + 1) + 9;
+                app = a;
+                break;
+              }
+          }
           if (out[1] != NULL)
             *out[1] = tasks[i].handle;
           return NULL;
@@ -281,6 +417,15 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
 
       if ((w = window_find(b[0])) == NULL)
         return &err_bad;
+      if (r[2] == 0x4B534154L) {          /* "TASK": the nested form */
+        window_t *parent = window_find((int32_t)r[3]);
+
+        if (parent == NULL || parent->task != w->task)
+          return &err_bad;
+        fprintf(stderr, "fake Wimp: window &%X opened as a child of &%X at %d,%d\n",
+                (unsigned)w->handle, (unsigned)parent->handle, b[1] - parent->state[1],
+                parent->state[4] - b[4]);
+      }
       memcpy(w->state, b, 4 * 8);
       w->state[8] = 1 << 16;
       return NULL;
@@ -338,8 +483,14 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
     case Wimp_CreateSubMenu:
       if (menu_owner != me)
         return NULL;
-      if ((w = window_find((int32_t)r[1])) != NULL)
+      if ((w = window_find((int32_t)r[1])) != NULL) {
         w->state[8] = 1 << 16;
+        fprintf(stderr, "fake Wimp: window &%X opened as a submenu (a nested popup)\n",
+                (unsigned)w->handle);
+      }
+      return NULL;
+    case Wimp_TransferBlock:
+      memcpy((void *)(uintptr_t)r[3], (const void *)(uintptr_t)r[1], (size_t)r[4]);
       return NULL;
     case Wimp_Extend:
       if (r[0] == 65)

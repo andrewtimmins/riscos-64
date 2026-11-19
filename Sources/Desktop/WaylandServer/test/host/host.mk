@@ -12,8 +12,8 @@ WL       := ../../Lib/wayland
 CC_HOST  ?= gcc
 SAN      := -fsanitize=address,undefined -fno-omit-frame-pointer
 WL_FLAGS := -include $(WL)/riscos64/config.h -I$(WL)/riscos64 -I$(WL)/upstream/src -I$(WL)/riscos64/protocols \
-            -I$(HOST)/inc -O1 -g -w $(shell pkg-config --cflags libffi)
-FLAGS    := -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -D_GNU_SOURCE $(SAN) \
+            -I$(HOST)/inc -fno-pie -O1 -g -w $(shell pkg-config --cflags libffi)
+FLAGS    := -fno-pie -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -D_GNU_SOURCE $(SAN) \
             -Itest/host/include -I$(WL)/riscos64 -I$(WL)/upstream/src -I$(HOST)/inc
 
 WL_COMMON := connection.c wayland-util.c wayland-os.c
@@ -60,13 +60,15 @@ $(HOST)/fakewimp.o: test/host/fakewimp.c
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -c -o $@ $<
 
+# Without PIE: the server's RAM transfer buffer and window titles must be
+# below 4 GB, as on RISC OS, for a message's 32-bit word to name them.
 $(HOST)/server: $(HOST)/server.o $(HOST)/keys.o $(HOST)/keymap.o $(HOST)/fakewimp.o $(WL_SERVER) $(WL_PROTO)
-	$(CC_HOST) $(SAN) -o $@ $^ $(shell pkg-config --libs libffi) -lpthread
+	$(CC_HOST) $(SAN) -no-pie -o $@ $^ $(shell pkg-config --libs libffi) -lpthread
 
 $(HOST)/%: test/clients/%.c $(WL_CLIENT) $(WL_PROTO) $(HOST)/inc/wayland-version.h
-	$(CC_HOST) $(FLAGS) -o $@ $< $(WL_CLIENT) $(WL_PROTO) $(shell pkg-config --libs libffi) -lpthread
+	$(CC_HOST) $(FLAGS) -no-pie -o $@ $< $(WL_CLIENT) $(WL_PROTO) $(shell pkg-config --libs libffi) -lpthread
 
-HOST_CLIENTS := $(HOST)/wl-stress
+HOST_CLIENTS := $(HOST)/wl-stress $(HOST)/wl-test $(HOST)/wl-clip
 
 test: $(HOST)/server $(HOST_CLIENTS)
 	@test/host/run $(HOST)

@@ -9,6 +9,7 @@ extern _kernel_oserror *_swix(int swi_no, unsigned int, ...);
 #define _OUT(i)    (1U << (31 - (i)))
 #define _OUTR(i,j) (~0U >> (i) ^ ~0U >> ((j) + 1))
 #define OS_Byte              0x06
+#define OS_File              0x08
 #define OS_ReadModeVariable  0x35
 #define Wimp_Initialise      0x400C0
 #define Wimp_CreateWindow    0x400C1

@@ -122,7 +122,7 @@ $(WORK)/simple-damage: $(OBJ)/weston/clients/simple-damage.o $(OBJ)/weston/share
 	$(CC) $(SDK_LDFLAGS) $(CONNECT_WRAP) -o $@ $(filter %.o,$^) -lwayland -lffi -lm
 
 # Our own test clients (test/clients), one file each, on CLib and libwayland.
-OUR_CLIENTS   := wl-stress
+OUR_CLIENTS   := wl-stress wl-test wl-clip
 OWN_CFLAGS    := $(SDK_FLAGS) -MMD -MP -std=gnu11 -O2 -g -D_GNU_SOURCE -Wall -Wextra \
                  -Wno-unused-parameter -Wno-missing-field-initializers
 $(OBJ)/clients/%.o: test/clients/%.c $(SDK_LIBC) | ports
