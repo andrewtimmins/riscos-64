@@ -154,6 +154,10 @@ void bt_mouse_move(unsigned b, int32_t dx, int32_t dy, int32_t dz) { moved_butto
 uint8_t kept_desc[1024]; size_t kept_len; int desc_keeps;
 void store_descriptor_keep(const bdaddr_t *a, const uint8_t *d, size_t n) { (void)a; desc_keeps++; kept_len = d != NULL && n <= sizeof kept_desc ? n : 0; if (kept_len) memcpy(kept_desc, d, n); }
 size_t store_descriptor_load(const bdaddr_t *a, uint8_t *d, size_t size) { (void)a; if (kept_len == 0 || kept_len > size) return 0; memcpy(d, kept_desc, kept_len); return kept_len; }
+void store_blob_keep(const char *sub, const bdaddr_t *a, const void *d, size_t n) { (void)sub; (void)a; (void)d; (void)n; }
+size_t store_blob_load(const char *sub, const bdaddr_t *a, void *d, size_t size) { (void)sub; (void)a; (void)d; (void)size; return 0; }
+void hci_le_link_down(uint16_t handle) { (void)handle; }
+void hci_le_credits(unsigned *free_now, unsigned *total, unsigned *in_flight, uint16_t handle, uint32_t *returned) { (void)handle; *free_now = *total = *in_flight = 0; *returned = 0; }
 void hci_pump(void) {}
 
 /* --- for the LE files ---------------------------------------------------- */
