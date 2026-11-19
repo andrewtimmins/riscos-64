@@ -1,0 +1,1690 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* txn.c: transactions, the journal, recovery, scripts and triggers
+ * (txn.h). */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <fnmatch.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "context.h"
+#include "repo.h"
+#include "rpk.h"
+#include "txn.h"
+
+extern char **environ;
+
+/* --- the log --------------------------------------------------------- */
+
+void pkg_log(const char *fmt, ...)
+{
+  if (g.dry) return;
+  char *path = rp(logname());
+  char *dir = dir_name(path);
+  mkdirs(dir, 0755);
+  free(dir);
+  int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  free(path);
+  if (fd < 0) return;
+  char when[40];
+  now_text(when, sizeof when);
+  buf_t b = {0};
+  buf_printf(&b, "%s %s: ", when, user_name());
+  va_list a;
+  va_start(a, fmt);
+  int n = vsnprintf(NULL, 0, fmt, a);
+  va_end(a);
+  char *s = xmalloc((size_t)n + 1);
+  va_start(a, fmt);
+  vsnprintf(s, (size_t)n + 1, fmt, a);
+  va_end(a);
+  buf_adds(&b, s);
+  buf_addc(&b, '\n');
+  free(s);
+  if (write(fd, b.s, b.n) < 0) { /* the log is not worth stopping for */ }
+  close(fd);
+  buf_free(&b);
+}
+
+/* --- tests: kill pkg at a step (Doc.Plans.Packages 7.1) --------------- */
+
+static void crash_point(const char *where, unsigned long n)
+{
+  const char *c = getenv("PKG_TEST_CRASH");
+  if (!c) return;
+  size_t l = strlen(where);
+  if (strncmp(c, where, l)) return;
+  if (c[l] == 0 || (c[l] == ':' && strtoul(c + l + 1, NULL, 10) == n)) {
+    fflush(NULL);
+    raise(SIGKILL);
+  }
+}
+
+/* --- a set of strings ------------------------------------------------ */
+
+typedef struct {
+  char  **k;
+  void  **v;
+  size_t  cap, n;
+} map_t;
+
+static size_t hash(const char *s)
+{
+  size_t h = 1469598103934665603ull;
+  for (; *s; s++) h = (h ^ (unsigned char)*s) * 1099511628211ull;
+  return h;
+}
+
+static void map_put(map_t *m, const char *k, void *v);
+
+static void map_grow(map_t *m)
+{
+  map_t n = {0};
+  n.cap = m->cap ? m->cap * 2 : 1024;
+  n.k = xcalloc(n.cap, sizeof *n.k);
+  n.v = xcalloc(n.cap, sizeof *n.v);
+  for (size_t i = 0; i < m->cap; i++)
+    if (m->k[i]) {
+      map_put(&n, m->k[i], m->v[i]);
+      free(m->k[i]);
+    }
+  free(m->k);
+  free(m->v);
+  *m = n;
+}
+
+static void map_put(map_t *m, const char *k, void *v)
+{
+  if ((m->n + 1) * 2 > m->cap) map_grow(m);
+  size_t i = hash(k) & (m->cap - 1);
+  while (m->k[i]) {
+    if (!strcmp(m->k[i], k)) {
+      m->v[i] = v;
+      return;
+    }
+    i = (i + 1) & (m->cap - 1);
+  }
+  m->k[i] = xstrdup(k);
+  m->v[i] = v;
+  m->n++;
+}
+
+static void *map_get(const map_t *m, const char *k)
+{
+  if (!m->cap) return NULL;
+  size_t i = hash(k) & (m->cap - 1);
+  while (m->k[i]) {
+    if (!strcmp(m->k[i], k)) return m->v[i];
+    i = (i + 1) & (m->cap - 1);
+  }
+  return NULL;
+}
+
+static void map_free(map_t *m)
+{
+  for (size_t i = 0; i < m->cap; i++) free(m->k[i]);
+  free(m->k);
+  free(m->v);
+  memset(m, 0, sizeof *m);
+}
+
+/* --- steps ----------------------------------------------------------- */
+
+typedef struct {
+  char  t;
+  char *a, *b;
+} op_t;
+
+typedef struct {
+  op_t   *v;
+  size_t  n;
+} ops_t;
+
+static void op_add(ops_t *o, char t, const char *a, const char *b)
+{
+  o->v = xrealloc(o->v, (o->n + 1) * sizeof *o->v);
+  o->v[o->n].t = t;
+  o->v[o->n].a = xstrdup(a);
+  o->v[o->n].b = xstrdup(b ? b : "");
+  o->n++;
+}
+
+static void ops_free(ops_t *o)
+{
+  for (size_t i = 0; i < o->n; i++) {
+    free(o->v[i].a);
+    free(o->v[i].b);
+  }
+  free(o->v);
+  o->v = NULL;
+  o->n = 0;
+}
+
+typedef struct {
+  step_t       *st;
+  pkg_t        *newp;      /* from the package's own Control and Files */
+  manifest_t   *oldm;
+  unsigned char files_sha[32];
+  buf_t         script[SCRIPT_COUNT];
+  int           has_script[SCRIPT_COUNT];
+  char        **stage;     /* per new manifest entry: its staged name */
+  map_t         keep;      /* paths left alone (adopted, unchanged) */
+} item_t;
+
+typedef struct {
+  txn_t      *t;
+  item_t     *it;
+  size_t      n;
+  ops_t       ops, post;
+  strlist_t   stages;
+  unsigned long seq;
+  map_t       owner;       /* installed path -> pkg_t*, non-directories */
+  map_t       claimed;     /* path -> item_t*, new non-directories */
+  map_t       newdirs;     /* directories made by this transaction */
+  map_t       rewrite;     /* untouched packages losing paths (Replaces) */
+  strlist_t   changed;     /* payload paths changed, for triggers */
+  item_t     *cur;         /* while extracting */
+} tx_t;
+
+static char *stage_name(tx_t *x, const char *rel, const char *sub)
+{
+  const char *sd = stage_dir_for(rel);
+  if (!sl_has(&x->stages, sd)) sl_push(&x->stages, sd);
+  return xasprintf("%s/%s/%lu", sd, sub, ++x->seq);
+}
+
+static int make_stages(tx_t *x)
+{
+  static const char *const all[] = { "usr/lib/pkg/txn", "etc/pkg/txn", "var/cache/pkg/txn" };
+  /* pkg's own directories, outside the journal: they only ever grow. */
+  const char *own[3] = { "installed", "scripts", NULL };
+  for (int i = 0; own[i]; i++) {
+    char *rel = xasprintf("%s/%s", dbdir(), own[i]);
+    char *full = rp(rel);
+    mkdirs(full, 0755);
+    free(full);
+    free(rel);
+  }
+  char *ef = rp(etcdir());
+  mkdirs(ef, 0755);
+  free(ef);
+  for (int i = 0; i < 3; i++) {
+    const char *sd = g.user ? "usr/local/lib/pkg/txn" : all[i];
+    char *f = rp(sd);
+    rm_rf(f);
+    free(f);
+    for (int k = 0; k < 2; k++) {
+      char *rel = xasprintf("%s/%s", sd, k ? "o" : "n");
+      char *full = rp(rel);
+      int r = mkdirs(full, 0755);
+      if (r < 0) {
+        err("cannot make %s: %s", full, strerror(errno));
+        free(rel);
+        free(full);
+        return -1;
+      }
+      free(rel);
+      free(full);
+    }
+    if (!sl_has(&x->stages, sd)) sl_push(&x->stages, sd);
+    if (g.user) break;
+  }
+  return 0;
+}
+
+/* --- extraction into the staging directories --------------------------- */
+
+static int sink_file(void *ctx, const mentry_t *e)
+{
+  tx_t *x = ctx;
+  item_t *it = x->cur;
+  if (map_get(&it->keep, e->path)) return -1;
+  size_t idx = (size_t)(e - it->newp->files.e);
+  char *rel = disc_rel(e->path, e->kind, e->type);
+  char *st = stage_name(x, rel, "n");
+  free(rel);
+  char *full = rp(st);
+  int fd = open(full, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd < 0) {
+    err("cannot make %s: %s", full, strerror(errno));
+    free(full);
+    free(st);
+    return -2;
+  }
+  free(full);
+  it->stage[idx] = st;
+  return fd;
+}
+
+static int sink_done(void *ctx, const mentry_t *e, int fd)
+{
+  tx_t *x = ctx;
+  item_t *it = x->cur;
+  size_t idx = (size_t)(e - it->newp->files.e);
+  /* Not flushed one by one: the staging directories are synced together
+   * before the journal is written (step 4). */
+  int r = 0;
+  if (close(fd) < 0) r = -1;
+  char *full = rp(it->stage[idx]);
+  if (r == 0 && set_type(full, e->type) < 0) {
+    err("cannot give %s type &%03X: %s", full, e->type, strerror(errno));
+    r = -1;
+  }
+  if (r == 0 && chmod(full, e->mode) < 0) r = -1;
+  if (r < 0) err("cannot write %s: %s", full, strerror(errno));
+  free(full);
+  return r;
+}
+
+static int copy_file(const char *from, const char *to, unsigned mode)
+{
+  int in = open(from, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (in < 0) return -1;
+  int out = open(to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (out < 0) {
+    close(in);
+    return -1;
+  }
+  char b[65536];
+  int r = 0;
+  for (;;) {
+    ssize_t n = read(in, b, sizeof b);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      r = n < 0 ? -1 : 0;
+      break;
+    }
+    for (ssize_t o = 0; o < n;) {
+      ssize_t w = write(out, b + o, (size_t)(n - o));
+      if (w < 0 && errno == EINTR) continue;
+      if (w < 0) {
+        r = -1;
+        break;
+      }
+      o += w;
+    }
+    if (r) break;
+  }
+  close(in);
+  if (close(out) < 0) r = -1;
+  if (r == 0) r = chmod(to, mode);
+  return r;
+}
+
+/* Hard links: the staged file linked (or, where the filing system has
+ * none, copied) beside itself, so both renames keep them together. */
+static int stage_hardlinks(tx_t *x, item_t *it)
+{
+  manifest_t *m = &it->newp->files;
+  for (size_t i = 0; i < m->n; i++) {
+    mentry_t *e = &m->e[i];
+    if (e->kind != 'h' || map_get(&it->keep, e->path)) continue;
+    mentry_t *t = manifest_find(m, e->target);
+    size_t ti = (size_t)(t - m->e);
+    if (!it->stage[ti]) {
+      err("%s: the hard link %s has no file to link to", it->newp->name, e->path);
+      return -1;
+    }
+    char *rel = disc_rel(e->path, 'h', t->type);
+    char *st = stage_name(x, rel, "n");
+    free(rel);
+    char *from = rp(it->stage[ti]), *to = rp(st);
+    int r = link(from, to);
+    if (r < 0) {
+      r = copy_file(from, to, t->mode);
+      if (r == 0) r = set_type(to, t->type);
+    }
+    if (r < 0) err("cannot make %s: %s", to, strerror(errno));
+    free(from);
+    free(to);
+    it->stage[i] = st;
+    if (r < 0) return -1;
+  }
+  return 0;
+}
+
+/* --- checks on the disc ---------------------------------------------- */
+
+/* Every existing part of rel's directories is a real directory: pkg never
+ * writes through a symbolic link. */
+static int parents_ok(const char *rel)
+{
+  char *d = dir_name(rel);
+  int ok = 1;
+  while (*d && ok) {
+    char *full = rp(d);
+    struct stat st;
+    if (lstat(full, &st) == 0 && !S_ISDIR(st.st_mode)) {
+      err("%s is %s, not a directory; pkg will not write through it", full,
+          S_ISLNK(st.st_mode) ? "a symbolic link" : "a file");
+      ok = 0;
+    }
+    free(full);
+    char *up = dir_name(d);
+    free(d);
+    d = up;
+  }
+  free(d);
+  return ok;
+}
+
+static int file_sha(const char *rel, char out[65])
+{
+  char *full = rp(rel);
+  unsigned char h[32];
+  int r = sha_file(full, h, NULL);
+  free(full);
+  if (r == 0) hex_of(h, 32, out);
+  return r;
+}
+
+/* Directories above rel that are not there: made, in order. */
+static void ensure_parents(tx_t *x, const char *rel)
+{
+  char *d = dir_name(rel);
+  strlist_t need = {0};
+  while (*d) {
+    char *full = rp(d);
+    int there = exists_l(full) || map_get(&x->newdirs, d);
+    free(full);
+    if (there) break;
+    sl_push(&need, d);
+    char *up = dir_name(d);
+    free(d);
+    d = up;
+  }
+  free(d);
+  for (size_t i = need.n; i-- > 0;) {
+    op_add(&x->ops, 'D', need.v[i], "0755");
+    map_put(&x->newdirs, need.v[i], (void *)1);
+  }
+  sl_free(&need);
+}
+
+static void backup(tx_t *x, const char *rel)
+{
+  char *o = stage_name(x, rel, "o");
+  op_add(&x->ops, 'B', rel, o);
+  free(o);
+}
+
+static int disc_exists(const char *rel)
+{
+  char *full = rp(rel);
+  int e = exists_l(full);
+  free(full);
+  return e;
+}
+
+/* A package's mode for its directories, made by this transaction. */
+static void plan_dir(tx_t *x, const mentry_t *e)
+{
+  char *rel = map_path(e->path);
+  char *full = rp(rel);
+  if (!exists_l(full) && !map_get(&x->newdirs, rel)) {
+    ensure_parents(x, rel);
+    char mode[8];
+    snprintf(mode, sizeof mode, "%04o", e->mode);
+    op_add(&x->ops, 'D', rel, mode);
+    map_put(&x->newdirs, rel, (void *)1);
+  }
+  free(full);
+  free(rel);
+}
+
+/* An unowned object in the way, with --force-overwrite: kept in
+ * /var/cache/pkg/displaced, not deleted. */
+static void displace(tx_t *x, const char *rel)
+{
+  char *d = xasprintf("%s/displaced/%s", cachedir(), rel);
+  char *full = rp(d);
+  char *dir = dir_name(full);
+  mkdirs(dir, 0755);
+  free(dir);
+  rm_rf(full);
+  free(full);
+  op_add(&x->ops, 'K', rel, d);
+  free(d);
+}
+
+static int plan_item_files(tx_t *x, item_t *it)
+{
+  manifest_t *m = &it->newp->files;
+  for (size_t i = 0; i < m->n; i++) {
+    mentry_t *e = &m->e[i];
+    if (!mentry_payload(e)) continue;
+    if (e->kind == 'd') {
+      plan_dir(x, e);
+      continue;
+    }
+    int type = e->type;
+    if (e->kind == 'h') type = manifest_find(m, e->target)->type;
+    char *rel = disc_rel(e->path, e->kind, type);
+    if (!parents_ok(rel)) {
+      free(rel);
+      return -1;
+    }
+    ensure_parents(x, rel);
+    if (map_get(&it->keep, e->path)) {
+      free(rel);
+      continue;
+    }
+    int there = disc_exists(rel);
+    if (e->kind == 'c') {
+      mentry_t *old = it->oldm ? manifest_find(it->oldm, e->path) : NULL;
+      char cur[65] = "";
+      int have = there && file_sha(rel, cur) == 0;
+      int place = 0, pkgnew = 0;
+      if (!have) place = 1;
+      else if (!strcmp(cur, e->sha)) place = 0;               /* already this */
+      else if (x->t->fix) place = 0;                           /* the person's */
+      else if (old && old->kind == 'c' && !strcmp(old->sha, e->sha)) place = 0;
+      else if (old && old->kind == 'c' && !strcmp(cur, old->sha)) place = 1;
+      else pkgnew = 1;
+      if (place) {
+        if (there) backup(x, rel);
+        op_add(&x->ops, 'P', it->stage[i], rel);
+        sl_push(&x->changed, e->path);
+      } else if (pkgnew) {
+        char *nrel = xasprintf("%s.pkg-new", rel);
+        if (!parents_ok(nrel)) {
+          free(nrel);
+          free(rel);
+          return -1;
+        }
+        if (disc_exists(nrel)) backup(x, nrel);
+        op_add(&x->ops, 'P', it->stage[i], nrel);
+        msg("%s has been changed here, so it is kept; %s's new one is %s.pkg-new",
+            e->path, it->newp->name, e->path);
+        free(nrel);
+      }
+      free(rel);
+      continue;
+    }
+    if (there) {
+      char *full = rp(rel);
+      struct stat st;
+      lstat(full, &st);
+      free(full);
+      if (S_ISDIR(st.st_mode)) {
+        err("%s: %s is a directory here, where the package has a %s", it->newp->name, e->path,
+            e->kind == 'l' ? "link" : "file");
+        free(rel);
+        return -1;
+      }
+      pkg_t *o = map_get(&x->owner, e->path);
+      if (!o && !(it->oldm && manifest_find(it->oldm, e->path)) && g.force_overwrite &&
+          !x->t->adopt)
+        displace(x, rel);
+      else backup(x, rel);
+    }
+    if (e->kind == 'l') op_add(&x->ops, 'L', rel, e->target);
+    else op_add(&x->ops, 'P', it->stage[i], rel);
+    sl_push(&x->changed, e->path);
+    free(rel);
+  }
+  return 0;
+}
+
+/* What the old version had that the new one (and no other package in the
+ * transaction) has not: removed (moved to old/). */
+static void plan_item_removals(tx_t *x, item_t *it, const manifest_t *oldm,
+                               const manifest_t *newm, const char *name)
+{
+  for (size_t i = 0; i < oldm->n; i++) {
+    const mentry_t *e = &oldm->e[i];
+    if (!mentry_payload(e)) continue;
+    if (newm && manifest_find(newm, e->path)) continue;
+    if (e->kind == 'd') {
+      /* Removed after the commit, if empty and nobody else lists it. */
+      char *rel = map_path(e->path);
+      op_add(&x->post, 'R', rel, "");
+      free(rel);
+      continue;
+    }
+    if (map_get(&x->claimed, e->path)) continue;
+    int type = e->type;
+    if (e->kind == 'h') {
+      const mentry_t *t = manifest_find(oldm, e->target);
+      type = t ? t->type : 0xffd;
+    }
+    char *rel = disc_rel(e->path, e->kind, type);
+    if (!disc_exists(rel)) {
+      free(rel);
+      continue;
+    }
+    if (e->kind == 'c' && !g.purge) {
+      char cur[65];
+      if (file_sha(rel, cur) == 0 && strcmp(cur, e->sha)) {
+        msg("%s has been changed here, so it is kept (pkg remove --purge removes it)", e->path);
+        free(rel);
+        continue;
+      }
+    }
+    backup(x, rel);
+    sl_push(&x->changed, e->path);
+    free(rel);
+  }
+  (void)it;
+  (void)name;
+}
+
+/* --- the journal ----------------------------------------------------- */
+
+static char *journal_path(void)
+{
+  char *rel = xasprintf("%s/journal", dbdir());
+  char *p = rp(rel);
+  free(rel);
+  return p;
+}
+
+static void ops_text(buf_t *b, const ops_t *o)
+{
+  for (size_t i = 0; i < o->n; i++) {
+    char *a = esc(o->v[i].a), *c = esc(o->v[i].b);
+    buf_printf(b, "%c %s %s\n", o->v[i].t, a, *c ? c : "-");
+    free(a);
+    free(c);
+  }
+}
+
+static int journal_write(tx_t *x)
+{
+  buf_t b = {0};
+  buf_adds(&b, "pkg-journal 1\n");
+  ops_text(&b, &x->ops);
+  buf_adds(&b, "post\n");
+  ops_text(&b, &x->post);
+  for (size_t i = 0; i < x->stages.n; i++) {
+    char *s = esc(x->stages.v[i]);
+    buf_printf(&b, "X %s -\n", s);
+    free(s);
+  }
+  buf_adds(&b, "end\n");
+  char *j = journal_path();
+  char *tmp = xasprintf("%s.new", j);
+  int r = write_file_sync(tmp, b.s, b.n, 0644);
+  if (r == 0) r = rename(tmp, j);
+  if (r == 0) {
+    char *d = dir_name(j);
+    fsync_path(d);
+    free(d);
+  } else err("cannot write the journal %s: %s", j, strerror(errno));
+  free(tmp);
+  free(j);
+  buf_free(&b);
+  return r;
+}
+
+static int journal_append(const char *line)
+{
+  char *j = journal_path();
+  int fd = open(j, O_WRONLY | O_APPEND | O_CLOEXEC);
+  free(j);
+  if (fd < 0) return -1;
+  size_t n = strlen(line);
+  int r = write(fd, line, n) == (ssize_t)n ? 0 : -1;
+  if (xfsync(fd) < 0) r = -1;
+  close(fd);
+  return r;
+}
+
+/* --- doing and undoing a step ---------------------------------------- */
+
+static int do_op(const op_t *o)
+{
+  char *a = rp(o->a), *b = rp(o->b);
+  int r = 0;
+  switch (o->t) {
+  case 'D':
+    r = mkdir(a, 0700);
+    if (r == 0) r = chmod(a, (mode_t)strtoul(o->b, NULL, 8));
+    break;
+  case 'B':
+  case 'K':
+    r = rename(a, b);
+    break;
+  case 'P':
+    r = rename(a, b);
+    break;
+  case 'L':
+    r = symlink(o->b, a);
+    break;
+  }
+  if (r < 0) err("cannot %s %s: %s", o->t == 'D' ? "make" : o->t == 'L' ? "link" : "move",
+                 o->t == 'P' ? b : a, strerror(errno));
+  free(a);
+  free(b);
+  return r;
+}
+
+static void undo_op(const op_t *o)
+{
+  char *a = rp(o->a), *b = rp(o->b);
+  struct stat st;
+  switch (o->t) {
+  case 'D':
+    rmdir(a);
+    break;
+  case 'B':
+  case 'K':
+    if (exists_l(b) && !exists_l(a) && rename(b, a) < 0)
+      err("cannot put %s back: %s", a, strerror(errno));
+    break;
+  case 'P':
+    if (!exists_l(a) && exists_l(b) && rename(b, a) < 0)
+      err("cannot take %s away again: %s", b, strerror(errno));
+    break;
+  case 'L':
+    if (lstat(a, &st) == 0 && S_ISLNK(st.st_mode)) unlink(a);
+    break;
+  }
+  free(a);
+  free(b);
+}
+
+/* --- scripts and triggers -------------------------------------------- */
+
+static int run(char *const argv[], const char *out)
+{
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  if (out) {
+    posix_spawn_file_actions_addopen(&fa, 1, out, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+  }
+  pid_t pid;
+  int r = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
+  posix_spawn_file_actions_destroy(&fa);
+  if (r != 0) {
+    errno = r;
+    return -1;
+  }
+  int status;
+  while (waitpid(pid, &status, 0) < 0)
+    if (errno != EINTR) return -1;
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  return 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+}
+
+static int run_script(const char *script_rel, const char *name, const char *which,
+                      const char *newv, const char *oldv)
+{
+  char *full = rp(script_rel);
+  msg("running %s's %s script", name, which);
+  char *argv[] = { "/bin/sh", full, (char *)newv, (char *)oldv, NULL };
+  setenv("PKG_ROOT", *g.root ? g.root : "/", 1);
+  int r = run(argv, NULL);
+  if (r != 0) {
+    if (r < 0) err("cannot run %s's %s script: %s", name, which, strerror(errno));
+    else err("%s's %s script failed (exit %d)", name, which, r);
+  }
+  pkg_log("%s %s script: %s", name, which, r == 0 ? "done" : "failed");
+  free(full);
+  return r == 0 ? 0 : -1;
+}
+
+static int run_trigger(const char *cmd)
+{
+  msg("running %s", cmd);
+  char *log = rp(logname());
+  pkg_log("trigger: %s", cmd);
+  char *argv[] = { "/bin/sh", "-c", (char *)cmd, NULL };
+  int r = run(argv, log);
+  free(log);
+  if (r != 0) err("%s failed (exit %d); see /%s", cmd, r, logname());
+  return r == 0 ? 0 : -1;
+}
+
+static void set_half_configured(const char *name)
+{
+  pkg_t *p;
+  if (db_read(name, &p) < 0) return;
+  buf_t b = {0};
+  db_record_text(&b, p, "half-configured");
+  char *rel = xasprintf("%s/installed/%s", dbdir(), name);
+  save_file(rel, b.s, b.n);
+  free(rel);
+  buf_free(&b);
+  pkg_free(p);
+  free(p);
+  err("%s is marked half-configured; pkg fix %s runs it again once the problem is put right",
+      name, name);
+}
+
+/* Under --root: kept for the machine. */
+static void keep_pending(const op_t *o)
+{
+  if (o->t == 'S' && strstr(o->b, "\tpost-remove\t")) {
+    msg("a post-remove script is not run under --root");
+    return;
+  }
+  char *rel = xasprintf("%s/pending", dbdir());
+  char *full = rp(rel);
+  free(rel);
+  int fd = open(full, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  free(full);
+  if (fd < 0) return;
+  char *a = esc(o->a), *b = esc(o->b);
+  char *line = xasprintf("%c %s %s\n", o->t, a, *b ? b : "-");
+  if (write(fd, line, strlen(line)) < 0) { /* reported by the next run */ }
+  close(fd);
+  free(line);
+  free(a);
+  free(b);
+}
+
+static int post_one(const op_t *o)
+{
+  if (o->t == 'R') {
+    char *full = rp(o->a);
+    rmdir(full);
+    free(full);
+    return 0;
+  }
+  if (o->t == 'G') {
+    pkg_log("%s", o->a);
+    return 0;
+  }
+  if (!g.scripts) {
+    keep_pending(o);
+    return 0;
+  }
+  if (o->t == 'T') return run_trigger(o->a);
+  if (o->t == 'S') {
+    strlist_t f = {0};
+    sl_split(&f, o->b, "\t");
+    int r = 0;
+    if (f.n >= 2) {
+      char *full = rp(o->a);
+      int there = exists_l(full);
+      free(full);
+      if (there) {
+        r = run_script(o->a, f.v[0], f.v[1], f.n > 2 ? f.v[2] : "", f.n > 3 ? f.v[3] : "");
+        if (r < 0 && strcmp(f.v[1], "post-remove")) set_half_configured(f.v[0]);
+      }
+    }
+    sl_free(&f);
+    return r;
+  }
+  return 0;
+}
+
+/* --- recovery -------------------------------------------------------- */
+
+typedef struct {
+  ops_t     ops, post;
+  strlist_t stages;
+  int       complete, committed;
+  char     *done;
+} journal_t;
+
+static int parse_ops_line(const char *line, ops_t *o)
+{
+  strlist_t f = {0};
+  sl_split(&f, line, " ");
+  int r = -1;
+  if (f.n == 3 && strlen(f.v[0]) == 1) {
+    char *a = unesc(f.v[1]), *b = unesc(strcmp(f.v[2], "-") ? f.v[2] : "");
+    op_add(o, f.v[0][0], a, b);
+    free(a);
+    free(b);
+    r = 0;
+  }
+  sl_free(&f);
+  return r;
+}
+
+static int journal_read(journal_t *j)
+{
+  memset(j, 0, sizeof *j);
+  char *path = journal_path();
+  buf_t b = {0};
+  int r = read_file(path, &b, 256u << 20);
+  free(path);
+  if (r < 0) {
+    buf_free(&b);
+    return errno == ENOENT ? 0 : -1;
+  }
+  strlist_t lines = {0};
+  sl_split(&lines, b.s, "\n");
+  buf_free(&b);
+  int phase = 0;
+  for (size_t i = 0; i < lines.n; i++) {
+    const char *l = lines.v[i];
+    if (i == 0) {
+      if (strcmp(l, "pkg-journal 1")) {
+        sl_free(&lines);
+        return -1;
+      }
+      continue;
+    }
+    if (!strcmp(l, "post")) phase = 1;
+    else if (!strcmp(l, "end")) j->complete = 1;
+    else if (!strcmp(l, "commit")) j->committed = 1;
+    else if (!strncmp(l, "done ", 5)) {
+      size_t k = strtoul(l + 5, NULL, 10);
+      if (j->done && k < j->post.n) j->done[k] = 1;
+    } else if (l[0] == 'X' && l[1] == ' ') {
+      ops_t t = {0};
+      if (parse_ops_line(l, &t) == 0) sl_push(&j->stages, t.v[0].a);
+      ops_free(&t);
+    } else if (!j->complete && parse_ops_line(l, phase ? &j->post : &j->ops) < 0) {
+      sl_free(&lines);
+      return -1;
+    }
+    if (j->complete && !j->done) j->done = xcalloc(j->post.n + 1, 1);
+  }
+  sl_free(&lines);
+  return 1;
+}
+
+static void journal_free(journal_t *j)
+{
+  ops_free(&j->ops);
+  ops_free(&j->post);
+  sl_free(&j->stages);
+  free(j->done);
+}
+
+static void cleanup(const strlist_t *stages)
+{
+  for (size_t i = 0; i < stages->n; i++) {
+    char *f = rp(stages->v[i]);
+    rm_rf(f);
+    free(f);
+  }
+  char *j = journal_path();
+  unlink(j);
+  char *jn = xasprintf("%s.new", j);
+  unlink(jn);
+  free(jn);
+  free(j);
+}
+
+static int finish_post(const ops_t *post, char *done)
+{
+  int r = 0;
+  for (size_t i = 0; i < post->n; i++) {
+    if (done && done[i]) continue;
+    if (post_one(&post->v[i]) < 0) r = -1;
+    char line[32];
+    snprintf(line, sizeof line, "done %zu\n", i);
+    journal_append(line);
+    crash_point("post", i + 1);
+  }
+  return r;
+}
+
+int txn_recover(void)
+{
+  journal_t j;
+  int r = journal_read(&j);
+  if (r == 0) {
+    /* Killed before its journal was written: only staging to clear. */
+    static const char *const all[] = { "usr/lib/pkg/txn", "etc/pkg/txn", "var/cache/pkg/txn" };
+    for (int i = 0; i < 3 && !g.dry; i++) {
+      char *f = rp(g.user ? "usr/local/lib/pkg/txn" : all[i]);
+      if (exists_l(f)) {
+        vmsg("clearing %s, left by a pkg stopped before it changed anything", f);
+        rm_rf(f);
+      }
+      free(f);
+      if (g.user) break;
+    }
+    return 0;
+  }
+  char *path = journal_path();
+  if (r < 0) {
+    err("the journal %s cannot be read; nothing has been changed, and it is left for you to "
+        "look at", path);
+    free(path);
+    return -1;
+  }
+  if (g.dry) {
+    msg("an interrupted transaction would be %s first", j.committed ? "finished" : "undone");
+    free(path);
+    journal_free(&j);
+    return 0;
+  }
+  if (!j.complete) {
+    msg("an interrupted transaction had not started; clearing it");
+  } else if (!j.committed) {
+    msg("undoing an interrupted transaction (%zu steps)", j.ops.n);
+    for (size_t i = j.ops.n; i-- > 0;) undo_op(&j.ops.v[i]);
+    pkg_log("recover: undid an interrupted transaction");
+  } else {
+    msg("finishing an interrupted transaction");
+    /* The old objects are in the staging directories, removed below. */
+    finish_post(&j.post, j.done);
+    pkg_log("recover: finished an interrupted transaction");
+  }
+  cleanup(&j.stages);
+  if (!j.stages.n) {
+    /* An incomplete journal names no stages yet: the usual ones. */
+    strlist_t s = {0};
+    sl_push(&s, g.user ? "usr/local/lib/pkg/txn" : "usr/lib/pkg/txn");
+    if (!g.user) {
+      sl_push(&s, "etc/pkg/txn");
+      sl_push(&s, "var/cache/pkg/txn");
+    }
+    cleanup(&s);
+    sl_free(&s);
+  }
+  msg("recovered: pkg verify checks the result");
+  free(path);
+  journal_free(&j);
+  return 0;
+}
+
+int txn_pending(void)
+{
+  if (!g.scripts || g.dry) return 0;
+  char *rel = xasprintf("%s/pending", dbdir());
+  char *full = rp(rel);
+  free(rel);
+  buf_t b = {0};
+  if (read_file(full, &b, 16u << 20) < 0) {
+    buf_free(&b);
+    free(full);
+    return 0;
+  }
+  msg("running the scripts and triggers left by an install for this machine");
+  strlist_t lines = {0};
+  sl_split(&lines, b.s, "\n");
+  ops_t o = {0};
+  for (size_t i = 0; i < lines.n; i++) parse_ops_line(lines.v[i], &o);
+  /* Each trigger once. */
+  strlist_t seen = {0};
+  int r = 0;
+  for (size_t i = 0; i < o.n; i++) {
+    if (o.v[i].t == 'T') {
+      if (sl_has(&seen, o.v[i].a)) continue;
+      sl_push(&seen, o.v[i].a);
+    }
+    if (post_one(&o.v[i]) < 0) r = -1;
+  }
+  unlink(full);
+  sl_free(&seen);
+  ops_free(&o);
+  sl_free(&lines);
+  buf_free(&b);
+  free(full);
+  return r;
+}
+
+/* --- triggers -------------------------------------------------------- */
+
+/* "usr/share/man/<any> : makewhatis /usr/share/man", one per line. */
+static void plan_triggers(tx_t *x, const pkglist_t *final)
+{
+  strlist_t cmds = {0};
+  for (size_t i = 0; i < final->n; i++) {
+    const char *t = para_get(&final->v[i]->ctl, "Triggers");
+    if (!t || !*t) continue;
+    strlist_t lines = {0};
+    sl_split(&lines, t, "\n;");
+    for (size_t l = 0; l < lines.n; l++) {
+      char *colon = strstr(lines.v[l], " : ");
+      size_t skip = 3;
+      if (!colon) {
+        colon = strchr(lines.v[l], ':');
+        skip = 1;
+      }
+      if (!colon) continue;
+      *colon = 0;
+      const char *cmd = colon + skip;
+      while (*cmd == ' ') cmd++;
+      if (!*cmd || sl_has(&cmds, cmd)) continue;
+      strlist_t pats = {0};
+      sl_split(&pats, lines.v[l], " \t");
+      int hit = 0;
+      for (size_t p = 0; p < pats.n && !hit; p++) {
+        const char *pat = pats.v[p];
+        while (*pat == '/') pat++;
+        for (size_t c = 0; c < x->changed.n && !hit; c++)
+          if (fnmatch(pat, x->changed.v[c], 0) == 0) hit = 1;
+      }
+      if (hit) sl_push(&cmds, cmd);
+      sl_free(&pats);
+    }
+    sl_free(&lines);
+  }
+  for (size_t i = 0; i < cmds.n; i++) op_add(&x->post, 'T', cmds.v[i], "");
+  sl_free(&cmds);
+}
+
+/* --- the transaction ------------------------------------------------- */
+
+static int open_item(tx_t *x, item_t *it)
+{
+  step_t *st = it->st;
+  pkg_t *p = st->new;
+  if (!p->file && fetch_package(p) < 0) return -1;
+  rpk_t r;
+  char e[200];
+  if (rpk_open(&r, p->file, x->t->keys, g.allow_untrusted, e) < 0) {
+    err("%s", e);
+    return -1;
+  }
+  if (!r.is_signed) msg("%s is not signed by a trusted key; installing it as you asked",
+                        base_name(p->file));
+  it->newp = xcalloc(1, sizeof *it->newp);
+  if (pkg_from_para(it->newp, &r.ctl, e) < 0) {
+    err("%s: %s", base_name(p->file), e);
+    free(it->newp);
+    it->newp = NULL;
+    rpk_close(&r);
+    return -1;
+  }
+  if (strcmp(it->newp->name, p->name) || version_cmp(it->newp->version, p->version)) {
+    err("%s holds %s %s, not the %s %s its index lists", base_name(p->file), it->newp->name,
+        it->newp->version, p->name, p->version);
+    rpk_close(&r);
+    return -1;
+  }
+  it->newp->files = r.man;
+  memset(&r.man, 0, sizeof r.man);
+  sha_mem(r.files.s, r.files.n, it->files_sha);
+  for (int i = 0; i < SCRIPT_COUNT; i++) {
+    it->has_script[i] = r.has_script[i];
+    if (r.has_script[i]) buf_add(&it->script[i], r.script[i].s, r.script[i].n);
+  }
+  rpk_close(&r);
+  if (g.user && !it->newp->relocatable) {
+    err("%s is not Relocatable, so it cannot go in your /usr/local (it would look for its "
+        "files in /usr); an administrator can install it for the machine", p->name);
+    return -1;
+  }
+  if (!g.user)
+    for (size_t i = 0; i < it->newp->files.n; i++)
+      if (!strncmp(it->newp->files.e[i].path, "usr/local/", 10) ||
+          !strcmp(it->newp->files.e[i].path, "usr/local")) {
+        err("%s has files in /usr/local, which a machine-wide pkg never touches", p->name);
+        return -1;
+      }
+  /* pkg's own files are nobody's payload. */
+  static const char *const reserved[] = { "usr/lib/pkg", "etc/pkg/txn", "etc/pkg/world",
+                                          "etc/pkg/holds", "var/cache/pkg", "var/log/pkg.log",
+                                          NULL };
+  for (size_t i = 0; i < it->newp->files.n; i++) {
+    const char *f = it->newp->files.e[i].path;
+    for (int k = 0; reserved[k]; k++) {
+      size_t l = strlen(reserved[k]);
+      if (!strncmp(f, reserved[k], l) && (f[l] == 0 || f[l] == '/') &&
+          it->newp->files.e[i].kind != 'd') {
+        err("%s has /%s, which is pkg's own", p->name, f);
+        return -1;
+      }
+    }
+  }
+  if (it->st->old) it->oldm = &it->st->old->files;
+  it->stage = xcalloc(it->newp->files.n + 1, sizeof *it->stage);
+  return 0;
+}
+
+static item_t *item_of(tx_t *x, const char *name)
+{
+  for (size_t i = 0; i < x->n; i++) {
+    const char *n = x->it[i].st->new ? x->it[i].st->new->name : x->it[i].st->old->name;
+    if (!strcmp(n, name)) return &x->it[i];
+  }
+  return NULL;
+}
+
+static int replaces(const pkg_t *a, const pkg_t *b)
+{
+  for (size_t i = 0; i < a->replaces.n; i++)
+    if (pkg_satisfies(b, &a->replaces.g[i].alt[0])) return 1;
+  return 0;
+}
+
+/* Step 1: who owns what, and what is in the way. */
+static int check_paths(tx_t *x)
+{
+  const pkglist_t *inst = x->t->installed;
+  for (size_t i = 0; i < inst->n; i++)
+    for (size_t k = 0; k < inst->v[i]->files.n; k++) {
+      mentry_t *e = &inst->v[i]->files.e[k];
+      if (e->kind != 'd' && mentry_payload(e)) map_put(&x->owner, e->path, inst->v[i]);
+    }
+  int bad = 0;
+  for (size_t i = 0; i < x->n; i++) {
+    item_t *it = &x->it[i];
+    if (!it->newp) continue;
+    manifest_t *m = &it->newp->files;
+    for (size_t k = 0; k < m->n; k++) {
+      mentry_t *e = &m->e[k];
+      if (!mentry_payload(e)) continue;
+      if (e->kind == 'd') {
+        pkg_t *o = map_get(&x->owner, e->path);
+        if (o && strcmp(o->name, it->newp->name)) {
+          item_t *oi = item_of(x, o->name);
+          if (!oi || (oi->newp && manifest_find(&oi->newp->files, e->path))) {
+            err("%s: %s is a file of %s, but a directory in %s", it->newp->name, e->path,
+                o->name, it->newp->name);
+            bad++;
+          }
+        }
+        continue;
+      }
+      item_t *other = map_get(&x->claimed, e->path);
+      if (other && other != it) {
+        err("%s and %s both have %s", other->newp->name, it->newp->name, e->path);
+        bad++;
+        continue;
+      }
+      map_put(&x->claimed, e->path, it);
+      pkg_t *o = map_get(&x->owner, e->path);
+      if (o && strcmp(o->name, it->newp->name)) {
+        item_t *oi = item_of(x, o->name);
+        int freed = oi && (!oi->newp || !manifest_find(&oi->newp->files, e->path));
+        if (!freed) {
+          if (replaces(it->newp, o) && !oi) {
+            strlist_t *lose = map_get(&x->rewrite, o->name);
+            if (!lose) {
+              lose = xcalloc(1, sizeof *lose);
+              map_put(&x->rewrite, o->name, lose);
+            }
+            sl_push(lose, e->path);
+          } else {
+            err("%s: %s belongs to %s (installed); remove it first, or %s must say Replaces: "
+                "%s", it->newp->name, e->path, o->name, it->newp->name, o->name);
+            bad++;
+          }
+        }
+        continue;
+      }
+      if (o || (it->oldm && manifest_find(it->oldm, e->path))) continue;
+      /* Nobody's: a person's file or an old hand install. */
+      int type = e->type;
+      if (e->kind == 'h') type = manifest_find(m, e->target)->type;
+      char *rel = disc_rel(e->path, e->kind, type);
+      if (disc_exists(rel)) {
+        if (x->t->adopt && (e->kind == 'f' || e->kind == 'c')) {
+          char cur[65];
+          if (file_sha(rel, cur) == 0 && !strcmp(cur, e->sha)) {
+            map_put(&it->keep, e->path, (void *)1);
+            /* Its mode and type, if they differ, are put right. */
+            char *full = rp(rel);
+            struct stat st;
+            if (lstat(full, &st) == 0 && (st.st_mode & 07777) != e->mode)
+              chmod(full, e->mode);
+            if (g.types == TYPES_NATIVE && disc_type(full) != e->type) set_type(full, e->type);
+            free(full);
+          } else msg("%s differs from %s's; it is replaced", e->path, it->newp->name);
+        } else if (x->t->adopt && e->kind == 'l') {
+          char *full = rp(rel);
+          char buf[1100];
+          ssize_t n = readlink(full, buf, sizeof buf - 1);
+          if (n >= 0) {
+            buf[n] = 0;
+            if (!strcmp(buf, e->target)) map_put(&it->keep, e->path, (void *)1);
+          }
+          free(full);
+        } else if (e->kind == 'c') {
+          /* A configuration file already here: the person's (3.5). */
+        } else if (!g.force_overwrite) {
+          if (bad < 20)
+            err("%s: %s is already here and no package owns it (--force-overwrite replaces "
+                "it, keeping the old one in /%s/displaced)", it->newp->name, e->path,
+                cachedir());
+          bad++;
+        }
+      }
+      free(rel);
+    }
+  }
+  if (bad) err("nothing has been changed");
+  return bad ? -1 : 0;
+}
+
+static int check_space(tx_t *x)
+{
+  long long need = 0;
+  for (size_t i = 0; i < x->n; i++) {
+    if (x->it[i].newp) need += (long long)x->it[i].newp->isize;
+    if (x->it[i].st->old) need -= (long long)x->it[i].st->old->isize;
+  }
+  if (need <= 0) return 0;
+  char *top = rp(g.user ? "usr/local" : "usr");
+  struct statvfs sv;
+  int r = statvfs(top, &sv);
+  free(top);
+  if (r < 0) {
+    vmsg("the free space cannot be read here; carrying on");
+    return 0;
+  }
+  unsigned long long freeb = (unsigned long long)sv.f_bavail * sv.f_frsize;
+  if ((unsigned long long)need + (1u << 20) > freeb) {
+    err("this needs %lld KB more on the disc, and %llu KB are free", need / 1024, freeb / 1024);
+    return -1;
+  }
+  return 0;
+}
+
+static int extract_item(tx_t *x, item_t *it)
+{
+  rpk_t r;
+  char e[200];
+  if (rpk_open(&r, it->st->new->file, x->t->keys, g.allow_untrusted, e) < 0) {
+    err("%s", e);
+    return -1;
+  }
+  unsigned char h[32];
+  sha_mem(r.files.s, r.files.n, h);
+  if (memcmp(h, it->files_sha, 32)) {
+    err("%s changed while pkg was reading it", r.path);
+    rpk_close(&r);
+    return -1;
+  }
+  /* The entries are matched by position in the copy kept from step 2,
+   * which is the same text, so the same order. */
+  manifest_t keep = r.man;
+  r.man = it->newp->files;
+  x->cur = it;
+  rpk_sink_t s = { sink_file, sink_done, NULL, x };
+  vmsg("unpacking %s %s", it->newp->name, it->newp->version);
+  int rc = rpk_extract(&r, &s, e);
+  if (rc < 0) err("%s", e);
+  r.man = keep;
+  rpk_close(&r);
+  if (rc == 0) rc = stage_hardlinks(x, it);
+  return rc;
+}
+
+static int stage_text(tx_t *x, const char *dest_rel, const void *p, size_t n, char **out)
+{
+  char *st = stage_name(x, dest_rel, "n");
+  char *full = rp(st);
+  int r = write_file_sync(full, p, n, 0644);
+  if (r < 0) err("cannot write %s: %s", full, strerror(errno));
+  free(full);
+  *out = st;
+  return r;
+}
+
+/* Replaces the object at rel with the staged one (or just places it). */
+static void swap_in(tx_t *x, const char *staged, const char *rel)
+{
+  if (disc_exists(rel)) backup(x, rel);
+  op_add(&x->ops, 'P', staged, rel);
+}
+
+static int plan_records(tx_t *x, pkglist_t *final)
+{
+  for (size_t i = 0; i < x->n; i++) {
+    item_t *it = &x->it[i];
+    const char *name = it->newp ? it->newp->name : it->st->old->name;
+    char *rec = xasprintf("%s/installed/%s", dbdir(), name);
+    char *sdir = xasprintf("%s/scripts/%s", dbdir(), name);
+    if (it->newp) {
+      buf_t b = {0};
+      db_record_text(&b, it->newp, "installed");
+      char *st;
+      if (stage_text(x, rec, b.s, b.n, &st) < 0) {
+        buf_free(&b);
+        free(rec);
+        free(sdir);
+        return -1;
+      }
+      buf_free(&b);
+      int any = 0;
+      for (int k = 0; k < SCRIPT_COUNT; k++) any |= it->has_script[k];
+      if (disc_exists(sdir)) backup(x, sdir);
+      if (any) {
+        char *sd = stage_name(x, sdir, "n");
+        char *full = rp(sd);
+        mkdir(full, 0755);
+        for (int k = 0; k < SCRIPT_COUNT; k++)
+          if (it->has_script[k]) {
+            char *f = path_join(full, script_names[k]);
+            if (write_file_sync(f, it->script[k].s, it->script[k].n, 0755) < 0) {
+              err("cannot write %s: %s", f, strerror(errno));
+              free(f);
+              free(full);
+              free(sd);
+              free(st);
+              free(rec);
+              free(sdir);
+              return -1;
+            }
+            free(f);
+          }
+        free(full);
+        op_add(&x->ops, 'P', sd, sdir);
+        free(sd);
+      }
+      swap_in(x, st, rec);
+      free(st);
+    } else {
+      if (disc_exists(rec)) backup(x, rec);
+      if (disc_exists(sdir)) {
+        /* Kept in old/ until the end, for its post-remove script. */
+        char *o = stage_name(x, sdir, "o");
+        op_add(&x->ops, 'B', sdir, o);
+        char *s = xasprintf("%s/post-remove", o);
+        char *args = xasprintf("%s\tpost-remove\t\t%s", name, it->st->old->version);
+        op_add(&x->post, 'S', s, args);
+        free(s);
+        free(args);
+        free(o);
+      }
+    }
+    free(rec);
+    free(sdir);
+  }
+  /* Packages that lost paths to a Replaces. */
+  for (size_t i = 0; i < x->rewrite.cap; i++) {
+    if (!x->rewrite.k[i]) continue;
+    strlist_t *lose = x->rewrite.v[i];
+    pkg_t *o = pl_find(final, x->rewrite.k[i]);
+    if (o) {
+      manifest_t keep = o->files, n = {0};
+      n.e = xmalloc((keep.n + 1) * sizeof *n.e);
+      for (size_t k = 0; k < keep.n; k++)
+        if (!sl_has(lose, keep.e[k].path)) n.e[n.n++] = keep.e[k];
+      o->files = n;
+      buf_t b = {0};
+      db_record_text(&b, o, o->status ? o->status : "installed");
+      o->files = keep;
+      free(n.e);
+      char *rec = xasprintf("%s/installed/%s", dbdir(), o->name);
+      char *st;
+      if (stage_text(x, rec, b.s, b.n, &st) == 0) {
+        swap_in(x, st, rec);
+        free(st);
+      }
+      msg("%s takes %zu file%s over from %s", "a package", lose->n, lose->n == 1 ? "" : "s",
+          o->name);
+      free(rec);
+      buf_free(&b);
+    }
+    sl_free(lose);
+    free(lose);
+  }
+  const char *lists[2] = { "world", "holds" };
+  strlist_t *vals[2] = { x->t->world, x->t->holds };
+  for (int k = 0; k < 2; k++) {
+    if (!vals[k]) continue;
+    buf_t b = {0};
+    list_text(&b, vals[k]);
+    char *rel = xasprintf("%s/%s", etcdir(), lists[k]);
+    char *st;
+    if (stage_text(x, rel, b.s ? b.s : "", b.n, &st) < 0) {
+      free(rel);
+      buf_free(&b);
+      return -1;
+    }
+    swap_in(x, st, rel);
+    free(st);
+    free(rel);
+    buf_free(&b);
+  }
+  return 0;
+}
+
+static void plan_scripts_post(tx_t *x)
+{
+  for (size_t i = 0; i < x->n; i++) {
+    item_t *it = &x->it[i];
+    if (!it->newp) continue;
+    int which = SCRIPT_POST_INSTALL;
+    if (it->st->old && it->has_script[SCRIPT_POST_UPGRADE]) which = SCRIPT_POST_UPGRADE;
+    if (!it->has_script[which]) continue;
+    char *s = xasprintf("%s/scripts/%s/%s", dbdir(), it->newp->name, script_names[which]);
+    char *args = xasprintf("%s\t%s\t%s\t%s", it->newp->name, script_names[which],
+                           it->newp->version, it->st->old ? it->st->old->version : "");
+    op_add(&x->post, 'S', s, args);
+    free(s);
+    free(args);
+  }
+}
+
+/* Pre- scripts (5): the new package's pre-install, the old one's
+ * pre-remove.  One failing stops everything before anything changed. */
+static int run_pre(tx_t *x)
+{
+  for (size_t i = 0; i < x->n; i++) {
+    item_t *it = &x->it[i];
+    if (!g.scripts) {
+      if ((it->newp && it->has_script[SCRIPT_PRE_INSTALL]) || !it->newp)
+        vmsg("pre- scripts are not run under --root");
+      continue;
+    }
+    if (it->newp && it->has_script[SCRIPT_PRE_INSTALL]) {
+      /* From the staging directory: written there just now. */
+      char *rel = xasprintf("%s/n/pre-%s", stage_dir_for("usr/"), it->newp->name);
+      char *full = rp(rel);
+      int r = write_file_sync(full, it->script[SCRIPT_PRE_INSTALL].s,
+                              it->script[SCRIPT_PRE_INSTALL].n, 0755);
+      if (r == 0)
+        r = run_script(rel, it->newp->name, "pre-install", it->newp->version,
+                       it->st->old ? it->st->old->version : "");
+      free(full);
+      free(rel);
+      if (r < 0) return -1;
+    } else if (!it->newp) {
+      char *rel = xasprintf("%s/scripts/%s/pre-remove", dbdir(), it->st->old->name);
+      int r = 0;
+      if (disc_exists(rel))
+        r = run_script(rel, it->st->old->name, "pre-remove", "", it->st->old->version);
+      free(rel);
+      if (r < 0) return -1;
+    }
+  }
+  return 0;
+}
+
+static void print_plan(const plan_t *p)
+{
+  for (size_t i = 0; i < p->n; i++) {
+    const step_t *s = &p->s[i];
+    switch (s->act) {
+    case ACT_INSTALL:
+      msg("install %s %s", s->new->name, s->new->version);
+      break;
+    case ACT_REMOVE:
+      msg("remove %s %s", s->old->name, s->old->version);
+      break;
+    default:
+      msg("%s %s %s -> %s", act_text(s->act), s->new->name, s->old->version, s->new->version);
+    }
+  }
+}
+
+static void final_set(tx_t *x, pkglist_t *final)
+{
+  const pkglist_t *inst = x->t->installed;
+  for (size_t i = 0; i < inst->n; i++)
+    if (!item_of(x, inst->v[i]->name)) pl_add(final, inst->v[i]);
+  for (size_t i = 0; i < x->n; i++)
+    if (x->it[i].newp) pl_add(final, x->it[i].newp);
+}
+
+static void tx_free(tx_t *x)
+{
+  for (size_t i = 0; i < x->n; i++) {
+    item_t *it = &x->it[i];
+    if (it->newp) {
+      for (size_t k = 0; k < it->newp->files.n; k++) free(it->stage ? it->stage[k] : NULL);
+      pkg_free(it->newp);
+      free(it->newp);
+    }
+    free(it->stage);
+    for (int k = 0; k < SCRIPT_COUNT; k++) buf_free(&it->script[k]);
+    map_free(&it->keep);
+  }
+  free(x->it);
+  ops_free(&x->ops);
+  ops_free(&x->post);
+  sl_free(&x->stages);
+  sl_free(&x->changed);
+  map_free(&x->owner);
+  map_free(&x->claimed);
+  map_free(&x->newdirs);
+  map_free(&x->rewrite);
+}
+
+int txn_run(txn_t *t)
+{
+  tx_t x;
+  memset(&x, 0, sizeof x);
+  x.t = t;
+  int rc = -1;
+  if (!t->plan->n) {
+    if (g.dry) return 0;
+    int r = 0;
+    char *w = xasprintf("%s/world", etcdir()), *h = xasprintf("%s/holds", etcdir());
+    if (t->world) r |= list_save(w, t->world);
+    if (t->holds) r |= list_save(h, t->holds);
+    free(w);
+    free(h);
+    return r ? -1 : 0;
+  }
+  print_plan(t->plan);
+  if (g.dry) {
+    msg("-n: nothing has been changed");
+    return 0;
+  }
+  x.n = t->plan->n;
+  x.it = xcalloc(x.n, sizeof *x.it);
+  for (size_t i = 0; i < x.n; i++) x.it[i].st = &t->plan->s[i];
+
+  /* 2: fetch and open every package. */
+  for (size_t i = 0; i < x.n; i++)
+    if (x.it[i].st->new && open_item(&x, &x.it[i]) < 0) goto out;
+  /* 1: paths, space. */
+  if (check_paths(&x) < 0 || check_space(&x) < 0) goto out;
+  /* 3: unpack into the staging directories. */
+  if (make_stages(&x) < 0) goto out;
+  for (size_t i = 0; i < x.n; i++)
+    if (x.it[i].newp && extract_item(&x, &x.it[i]) < 0) goto unstage;
+  crash_point("stage", 0);
+  /* The steps, removals first (the plan has them first). */
+  pkglist_t final = {0};
+  final_set(&x, &final);
+  for (size_t i = 0; i < x.n; i++) {
+    item_t *it = &x.it[i];
+    if (it->newp) {
+      if (plan_item_files(&x, it) < 0) {
+        pl_free(&final, 0);
+        goto unstage;
+      }
+      if (it->oldm) plan_item_removals(&x, it, it->oldm, &it->newp->files, it->newp->name);
+    } else plan_item_removals(&x, it, &it->st->old->files, NULL, it->st->old->name);
+  }
+  /* A directory is removed only if no package left lists it. */
+  {
+    map_t still = {0};
+    for (size_t i = 0; i < final.n; i++)
+      for (size_t k = 0; k < final.v[i]->files.n; k++)
+        if (final.v[i]->files.e[k].kind == 'd') {
+          char *rel = map_path(final.v[i]->files.e[k].path);
+          map_put(&still, rel, (void *)1);
+          free(rel);
+        }
+    ops_t keep = {0};
+    /* Deepest first, so a tree empties from the bottom. */
+    for (size_t i = x.post.n; i-- > 0;)
+      if (x.post.v[i].t != 'R' || !map_get(&still, x.post.v[i].a))
+        op_add(&keep, x.post.v[i].t, x.post.v[i].a, x.post.v[i].b);
+    ops_free(&x.post);
+    x.post = keep;
+    map_free(&still);
+  }
+  if (plan_records(&x, &final) < 0) {
+    pl_free(&final, 0);
+    goto unstage;
+  }
+  plan_scripts_post(&x);
+  plan_triggers(&x, &final);
+  pl_free(&final, 0);
+  for (size_t i = 0; i < t->plan->n; i++) {
+    step_t *s = &t->plan->s[i];
+    char *l = s->act == ACT_INSTALL ? xasprintf("install %s %s", s->new->name, s->new->version)
+            : s->act == ACT_REMOVE ? xasprintf("remove %s %s", s->old->name, s->old->version)
+            : xasprintf("%s %s %s -> %s", act_text(s->act), s->new->name, s->old->version,
+                        s->new->version);
+    op_add(&x.post, 'G', l, "");
+    free(l);
+  }
+  /* 4: everything staged is on the disc, then the journal. */
+  for (size_t i = 0; i < x.stages.n; i++) {
+    char *sd = rp(x.stages.v[i]);
+    sync_tree(sd);
+    free(sd);
+  }
+  if (journal_write(&x) < 0) goto unstage;
+  crash_point("journal", 0);
+  /* 5: pre- scripts, then every step. */
+  if (run_pre(&x) < 0) {
+    err("nothing has been changed");
+    cleanup(&x.stages);
+    goto out;
+  }
+  for (size_t i = 0; i < x.ops.n; i++) {
+    if (do_op(&x.ops.v[i]) < 0) {
+      err("undoing what was done so far");
+      for (size_t k = i; k-- > 0;) undo_op(&x.ops.v[k]);
+      cleanup(&x.stages);
+      err("nothing has been changed");
+      goto out;
+    }
+    crash_point("op", i + 1);
+  }
+  /* 6: commit. */
+  {
+    char *top = rp(g.user ? "usr/local" : "usr");
+    sync_tree(top);
+    free(top);
+  }
+  if (journal_append("commit\n") < 0) {
+    err("cannot mark the journal committed; undoing");
+    for (size_t k = x.ops.n; k-- > 0;) undo_op(&x.ops.v[k]);
+    cleanup(&x.stages);
+    goto out;
+  }
+  crash_point("commit", 0);
+  /* 7: after. */
+  {
+    char *done = xcalloc(x.post.n + 1, 1);
+    int pr = finish_post(&x.post, done);
+    free(done);
+    cleanup(&x.stages);
+    rc = pr;
+    if (pr == 0) msg("done");
+  }
+  goto out;
+unstage:
+  cleanup(&x.stages);
+  err("nothing has been changed");
+out:
+  tx_free(&x);
+  return rc;
+}
