@@ -18,7 +18,7 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 	case SYS_fsync: case SYS_fdatasync: case SYS_syncfs: case SYS_sync: case SYS_ioctl:
 	case SYS_pipe2: case SYS_faccessat: case SYS_faccessat2: case SYS_fchmodat:
 	case SYS_fchmodat2: case SYS_fchownat: case SYS_fchmod: case SYS_fchown:
-	case SYS_utimensat: case SYS_umask: case SYS_eventfd2: case SYS_timerfd_create:
+	case SYS_utimensat: case SYS_umask: case SYS_flock: case SYS_eventfd2: case SYS_timerfd_create:
 	case SYS_timerfd_settime: case SYS_timerfd_gettime: case SYS_signalfd4:
 	case SYS_fadvise64: case SYS_getxattr: case SYS_lgetxattr: case SYS_fgetxattr:
 	case SYS_setxattr: case SYS_lsetxattr: case SYS_fsetxattr: case SYS_listxattr:
@@ -31,7 +31,7 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 		return __riscos_sys_dir(n, a, b, c, d, e, f);
 	case SYS_mmap: case SYS_munmap: case SYS_mprotect: case SYS_msync: case SYS_madvise:
 	case SYS_brk: case SYS_mlock: case SYS_mlock2: case SYS_munlock: case SYS_mlockall:
-	case SYS_munlockall:
+	case SYS_munlockall: case SYS_memfd_create:
 		return __riscos_sys_memory(n, a, b, c, d, e, f);
 	case SYS_exit: case SYS_set_tid_address: case SYS_gettid: case SYS_futex:
 	case SYS_sched_yield: case SYS_sched_setscheduler: case SYS_sched_setparam:

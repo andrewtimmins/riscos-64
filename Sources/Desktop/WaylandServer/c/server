@@ -1,0 +1,2195 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* server.c: the Wayland server (Doc.Plans.Wayland 5 and 6).
+ *
+ * One process, started and watched by the WaylandServer module.  The main
+ * thread runs libwayland's event loop and does all the protocol; each
+ * Wayland client has a thread of its own that is a Wimp task (so the task
+ * manager shows it, with the client's uid, and its windows are its own),
+ * which sleeps in Wimp_Poll and does two things: it hands each event to
+ * the main thread (a ring and an eventfd), and it makes, on the main
+ * thread's behalf, every Wimp call that must come from the task (a job,
+ * waited for: the Wimp names a window's owner by the calling thread).
+ *
+ * Wayland's objects become the Wimp's: a toplevel is a window with the
+ * Wimp's furniture (server-side decorations), a popup a window opened as
+ * a menu, a wl_shm buffer a surface buffer imported by its pool's
+ * descriptor (Wimp_Extend 65, 2), wl_surface.commit Wimp_Extend 65, 6,
+ * frame callbacks FrameDone, wl_buffer.release BufferRelease, and the
+ * pointer and keys the surface events.
+ *
+ * libwayland is used from the main thread only.  A client's thread
+ * touches nothing of libwayland's: what it posts is copied into its ring.
+ */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <wayland-server.h>
+#include "xdg-shell-server-protocol.h"
+#include "xdg-decoration-unstable-v1-server-protocol.h"
+
+#include "kernel.h"
+#include "osthread.h"
+#include "swis.h"
+
+#include "keys.h"
+
+#define TASK_WORD          0x4B534154L
+#define Wimp_EOpen         2
+#define Wimp_EClose        3
+#define Wimp_ELoseCaret    11
+#define Wimp_EGainCaret    12
+#define Wimp_EPollWord     13
+#define Wimp_EMessage      17
+#define Wimp_EMessageRec   18
+#define Wimp_ESurface      64
+#define Message_Quit       0
+#define Message_MenusDeleted 0x400C9
+
+#define SURFACE_FRAME      1u
+#define SURFACE_RELEASE    2u
+#define SURFACE_ENTER      3u
+#define SURFACE_LEAVE      4u
+#define SURFACE_MOTION     5u
+#define SURFACE_BUTTON     6u
+#define SURFACE_KEY        7u
+
+#define RING               128u
+#define RUNTIME_DIR        "/dev/shm/wayland"
+
+/* --- the log ----------------------------------------------------------------- */
+
+static void say(const char *format, ...)
+{
+  char    line[256];
+  va_list ap;
+
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  fprintf(stderr, "WaylandServer: %s\n", line);
+  /* And the serial line, as the desktop says what it does (OS_ReadSysInfo 11's
+   * debug port is the Wimp's; a program uses its stderr, which the module
+   * sends there). */
+}
+
+/* --- the screen ---------------------------------------------------------------- */
+
+static int32_t xeig = 1, yeig = 1, screen_w = 1920, screen_h = 1080;
+
+static void read_screen(void)
+{
+  long v = 0;
+
+  if (_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 4L, &v) == NULL) xeig = (int32_t)v;
+  if (_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 5L, &v) == NULL) yeig = (int32_t)v;
+  if (_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 11L, &v) == NULL) screen_w = (int32_t)v + 1;
+  if (_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 12L, &v) == NULL) screen_h = (int32_t)v + 1;
+}
+
+static uint32_t now_ms(void)
+{
+  struct timespec ts;
+
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint32_t)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
+}
+
+/* --- the objects ----------------------------------------------------------------- */
+
+static struct wl_display *display;
+
+enum { ROLE_NONE, ROLE_TOPLEVEL, ROLE_POPUP, ROLE_SUBSURFACE, ROLE_CURSOR };
+
+typedef struct client client_t;
+
+typedef struct {
+  struct wl_resource *res;
+  int                 fd;
+  int32_t             size;
+  unsigned            refs;              /* the pool and its buffers */
+} pool_t;
+
+typedef struct buffer {
+  struct wl_list      link;
+  struct wl_resource *res;
+  client_t           *c;
+  pool_t             *pool;
+  int32_t             offset, width, height, stride;
+  uint32_t            format;
+  int32_t             wimp;              /* the Wimp's handle, 0 until imported */
+} buffer_t;
+
+typedef struct surface {
+  struct wl_list      link;
+  struct wl_resource *res;
+  client_t           *c;
+  /* Pending (attach, damage, frame) and current. */
+  buffer_t           *pending;
+  bool                attached;
+  bool                damage_all;
+  unsigned            damage_count;
+  int32_t             damage[16][4];
+  struct wl_list      frames_pending, frames_committed;
+  int32_t             width, height;     /* the committed buffer's */
+  /* The role. */
+  int                 role;
+  struct wl_resource *xdg_surface, *xdg_toplevel, *xdg_popup;
+  struct surface     *parent;
+  int32_t             popup_x, popup_y, popup_w, popup_h;   /* relative to the parent */
+  bool                configured;        /* an xdg configure sent */
+  bool                acked;
+  int32_t             config_w, config_h;
+  bool                maximised;
+  int32_t             min_w, min_h;
+  char               *title;             /* in title_pool: below 4 GB (make_window) */
+  /* The Wimp's. */
+  int32_t             window;            /* 0 none */
+  bool                open;
+} surface_t;
+
+struct client {
+  struct wl_client   *client;
+  struct wl_listener  destroy, destroy_late;
+  osthread_t          thread;
+  bool                thread_made;
+  volatile int        state;             /* 0 starting, 1 running, 2 stopping, 3 gone */
+  volatile int32_t    task;
+  uint32_t            uid;
+  char                name[40];
+  osmutex_t           lock;
+  oscond_t            cond;
+  /* The job, run on the client's thread. */
+  void              (*job)(client_t *, void *);
+  void               *job_arg;
+  bool                job_pending, job_done;
+  uint32_t            pollword;
+  /* Events from the Wimp, for the main thread. */
+  struct {
+    uint32_t reason;
+    int32_t  block[8];
+  } ring[RING];
+  unsigned            in, out, lost;
+  int                 efd;
+  struct wl_event_source *source;
+  /* Its objects. */
+  struct wl_list      surfaces, buffers, pointers, keyboards;
+  surface_t          *pointer_on, *keyboard_on;
+  uint32_t            mods_depressed, mods_locked;
+};
+
+/* Window titles, which a window block names by a 32-bit address
+ * (hdr.WimpSpace's indirected title): in this program's own image, which
+ * is below 4 GB, not the heap, which may not be. */
+#define TITLES     256
+#define TITLE_SIZE 128
+static char title_pool[TITLES][TITLE_SIZE];
+static bool title_used[TITLES];
+static char title_spare[TITLE_SIZE];       /* when all are taken: shared */
+
+static char *title_take(void)
+{
+  for (unsigned i = 0; i < TITLES; i++)
+    if (!title_used[i]) {
+      title_used[i] = true;
+      title_pool[i][0] = 0;
+      return title_pool[i];
+    }
+  return title_spare;
+}
+
+static void title_give(char *t)
+{
+  for (unsigned i = 0; i < TITLES; i++)
+    if (t == title_pool[i])
+      title_used[i] = false;
+}
+
+/* --- the client's thread ---------------------------------------------------------- */
+
+static void ring_put(client_t *c, uint32_t reason, const int32_t *block, unsigned words)
+{
+  uint64_t one = 1;
+
+  osmutex_lock(&c->lock);
+  /* Motion is brought up to date in place: one at most waiting. */
+  if (reason == Wimp_ESurface && (uint32_t)block[1] == SURFACE_MOTION)
+    for (unsigned at = c->out; at != c->in; at++)
+      if (c->ring[at % RING].reason == reason &&
+          c->ring[at % RING].block[1] == (int32_t)SURFACE_MOTION &&
+          c->ring[at % RING].block[0] == block[0]) {
+        memcpy(c->ring[at % RING].block, block, sizeof c->ring[0].block);
+        osmutex_unlock(&c->lock);
+        return;
+      }
+  if (c->in - c->out >= RING) {
+    c->lost++;
+    osmutex_unlock(&c->lock);
+    return;
+  }
+  c->ring[c->in % RING].reason = reason;
+  memset(c->ring[c->in % RING].block, 0, sizeof c->ring[0].block);
+  memcpy(c->ring[c->in % RING].block, block, words * 4u);
+  c->in++;
+  osmutex_unlock(&c->lock);
+  (void)write(c->efd, &one, sizeof one);
+}
+
+static void run_job(client_t *c)
+{
+  void (*job)(client_t *, void *) = NULL;
+  void *arg = NULL;
+
+  osmutex_lock(&c->lock);
+  if (c->job_pending) {
+    job = c->job;
+    arg = c->job_arg;
+    c->job_pending = false;
+  }
+  osmutex_unlock(&c->lock);
+  if (job == NULL)
+    return;
+  job(c, arg);
+  osmutex_lock(&c->lock);
+  c->job_done = true;
+  oscond_broadcast(&c->cond);
+  osmutex_unlock(&c->lock);
+}
+
+static void client_thread(void *arg)
+{
+  client_t            *c = arg;
+  static const int32_t messages[] = { Message_MenusDeleted, 0 };
+  int32_t              block[64];
+  long                 handle = 0;
+
+  if (_swix(Wimp_Initialise, _INR(0, 3) | _OUT(1), 380L, TASK_WORD, c->name, messages,
+            &handle) != NULL) {
+    osmutex_lock(&c->lock);
+    c->state = 3;
+    oscond_broadcast(&c->cond);
+    osmutex_unlock(&c->lock);
+    return;
+  }
+  /* The task manager's User column: the client's, not the server's. */
+  (void)_swix(Wimp_Extend, _INR(0, 2), 65L, 8L, (long)c->uid);
+  osmutex_lock(&c->lock);
+  c->task = (int32_t)handle;
+  c->state = 1;
+  oscond_broadcast(&c->cond);
+  osmutex_unlock(&c->lock);
+
+  while (c->state == 1) {
+    long reason = 0;
+
+    run_job(c);
+    if (c->state != 1)
+      break;
+    if (_swix(Wimp_Poll, _INR(0, 1) | _OUT(0), 1L, block, &reason) != NULL)
+      break;
+    switch (reason) {
+      case Wimp_EOpen:
+        /* Opened at once, so a drag follows the pointer; the main thread
+         * hears the new size and configures the client. */
+        (void)_swix(Wimp_OpenWindow, _IN(1), block);
+        ring_put(c, (uint32_t)reason, block, 8);
+        break;
+      case Wimp_EClose:
+      case Wimp_ELoseCaret:
+      case Wimp_EGainCaret:
+        ring_put(c, (uint32_t)reason, block, 8);
+        break;
+      case Wimp_ESurface:
+        ring_put(c, (uint32_t)reason, block, 8);
+        break;
+      case Wimp_EMessage:
+      case Wimp_EMessageRec:
+        if (block[4] == Message_MenusDeleted || block[4] == Message_Quit) {
+          int32_t m[2] = { block[4], block[5] };
+
+          ring_put(c, Wimp_EMessage, m, 2);
+        }
+        break;
+      default:
+        break;                            /* PollWord: the job, at the top */
+    }
+  }
+  (void)_swix(Wimp_CloseDown, _INR(0, 1), (long)c->task, TASK_WORD);
+  osmutex_lock(&c->lock);
+  c->state = 3;
+  oscond_broadcast(&c->cond);
+  osmutex_unlock(&c->lock);
+}
+
+/* A job run on the client's thread, waited for.  False if the thread has
+ * gone (its task's windows and buffers went with it). */
+static bool call(client_t *c, void (*job)(client_t *, void *), void *arg)
+{
+  int32_t message[64];
+
+  if (c->state != 1)
+    return false;
+  osmutex_lock(&c->lock);
+  c->job = job;
+  c->job_arg = arg;
+  c->job_pending = true;
+  c->job_done = false;
+  osmutex_unlock(&c->lock);
+  /* Woken from Wimp_Poll (the poll word message, as c.smpdemo's thread
+   * wakes its task). */
+  memset(message, 0, sizeof message);
+  message[0] = (int32_t)(uintptr_t)&c->pollword;
+  message[1] = 1;
+  (void)_swix(Wimp_SendMessage, _INR(0, 2), (long)Wimp_EPollWord, message, (long)c->task);
+  osmutex_lock(&c->lock);
+  while (!c->job_done && c->state == 1)
+    (void)oscond_wait(&c->cond, &c->lock, 100000000);
+  osmutex_unlock(&c->lock);
+  return c->job_done;
+}
+
+/* --- jobs ---------------------------------------------------------------------------- */
+
+typedef struct {
+  _kernel_oserror *e;
+  long             r[8];
+  long             out[3];
+  const void      *block;
+} job_t;
+
+static _kernel_oserror job_error;
+
+static void keep(job_t *j, _kernel_oserror *e)
+{
+  if (e != NULL) {
+    job_error = *e;
+    j->e = &job_error;
+  }
+}
+
+static void job_swi(client_t *c, void *arg)
+{
+  job_t *j = arg;
+
+  (void)c;
+  keep(j, _swix((int)j->r[7], _INR(0, 6) | _OUTR(0, 2), j->r[0], j->r[1], j->r[2], j->r[3],
+                j->r[4], j->r[5], j->r[6], &j->out[0], &j->out[1], &j->out[2]));
+}
+
+/* Any SWI, by the client's task, R0 to R6 in and R0 to R2 out. */
+static _kernel_oserror *task_swi(client_t *c, int swi, long r0, long r1, long r2, long r3,
+                                 long r4, long r5, long r6, long *out0)
+{
+  job_t j = { NULL, { r0, r1, r2, r3, r4, r5, r6, swi }, { 0, 0, 0 }, NULL };
+
+  if (!call(c, job_swi, &j))
+    return NULL;
+  if (out0 != NULL)
+    *out0 = j.out[0];
+  return j.e;
+}
+
+/* The Wimp's window for a role: a toplevel with all the Wimp's furniture,
+ * a popup or a cursor with none. */
+static int32_t make_window(surface_t *s, int32_t w, int32_t h)
+{
+  int32_t block[22];
+  long    handle = 0;
+  bool    furniture = s->role == ROLE_TOPLEVEL;
+
+  memset(block, 0, sizeof block);
+  block[0] = 0;
+  block[1] = 0;
+  block[2] = w << xeig;
+  block[3] = h << yeig;
+  block[6] = -1;
+  block[7] = (int32_t)((1u << 4) | (1u << 31) |
+                       (furniture ? (1u << 1) | (1u << 24) | (1u << 25) | (1u << 26) |
+                                    (1u << 27) | (1u << 29) : 0u));
+  block[8] = (int32_t)0x01020107u;        /* title 7 on 2, work 7 on 1 */
+  block[9] = 0x000C0103;
+  block[10] = 0;
+  block[11] = -8192;
+  block[12] = 8192;
+  block[13] = 0;
+  block[14] = (int32_t)((1u << 0) | (1u << 3) | (1u << 4) | (1u << 8) | (7u << 24) | (2u << 28));
+  block[16] = 1;
+  block[17] = (s->min_w > 0 ? s->min_w << xeig : 64) | ((s->min_h > 0 ? s->min_h << yeig : 64) << 16);
+  block[18] = (int32_t)(uintptr_t)s->title;
+  block[19] = -1;
+  block[20] = TITLE_SIZE;
+  if (task_swi(s->c, Wimp_CreateWindow, 0, (long)(uintptr_t)block, 0, 0, 0, 0, 0, &handle) != NULL)
+    return 0;
+  return (int32_t)handle;
+}
+
+/* Opened with its work area's top left at x, y (OS units, from the bottom
+ * left), w by h pixels, in front. */
+static void open_window(surface_t *s, int32_t x, int32_t y, int32_t w, int32_t h)
+{
+  int32_t block[8];
+
+  block[0] = s->window;
+  block[1] = x;
+  block[2] = y - (h << yeig);
+  block[3] = x + (w << xeig);
+  block[4] = y;
+  block[5] = 0;
+  block[6] = 0;
+  block[7] = -1;
+  (void)task_swi(s->c, Wimp_OpenWindow, 0, (long)(uintptr_t)block, 0, 0, 0, 0, 0, NULL);
+  s->open = true;
+}
+
+/* Where a window's work area is now: its top left (OS units), its size in
+ * pixels.  False if it is not open. */
+static bool window_place(surface_t *s, int32_t *x, int32_t *y, int32_t *w, int32_t *h)
+{
+  int32_t state[9];
+
+  state[0] = s->window;
+  if (_swix(Wimp_GetWindowState, _IN(1), state) != NULL)
+    return false;
+  *x = state[1];
+  *y = state[4];
+  *w = (state[3] - state[1]) >> xeig;
+  *h = (state[4] - state[2]) >> yeig;
+  return (state[8] & (1 << 16)) != 0;
+}
+
+/* --- buffers ----------------------------------------------------------------------- */
+
+static void pool_unref(pool_t *p)
+{
+  if (--p->refs == 0) {
+    close(p->fd);
+    free(p);
+  }
+}
+
+static void buffer_gone(struct wl_resource *res)
+{
+  buffer_t *b = wl_resource_get_user_data(res);
+
+  if (b->wimp != 0)
+    (void)task_swi(b->c, Wimp_Extend, 65, 3, b->wimp, 0, 0, 0, 0, NULL);
+  {
+    surface_t *each;
+
+    wl_list_for_each(each, &b->c->surfaces, link)
+      if (each->pending == b)
+        each->pending = NULL;
+  }
+  wl_list_remove(&b->link);
+  pool_unref(b->pool);
+  free(b);
+}
+
+static void buffer_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static const struct wl_buffer_interface buffer_impl = { .destroy = buffer_destroy };
+
+typedef struct {
+  buffer_t        *b;
+  long             handle;
+  _kernel_oserror *e;
+} import_t;
+
+/* ImportBuffer, by the client's task: R2 the pool's descriptor (the
+ * server's, which is the task's process's), R7 the format. */
+static void import_job(client_t *c, void *arg)
+{
+  import_t        *imp = arg;
+  buffer_t        *b = imp->b;
+  _kernel_oserror *e;
+  long             format = b->format == WL_SHM_FORMAT_ARGB8888 ? 1 : 0;
+
+  (void)c;
+  e = _swix(Wimp_Extend, _INR(0, 7) | _OUT(0), 65L, 2L, (long)b->pool->fd, (long)b->offset,
+            (long)b->width, (long)b->height, (long)b->stride, format, &imp->handle);
+  if (e != NULL) {
+    job_error = *e;
+    imp->e = &job_error;
+  }
+}
+
+/* Imported on first use: false if the Wimp refused it. */
+static bool buffer_import(buffer_t *b)
+{
+  import_t imp = { b, 0, NULL };
+
+  if (b->wimp != 0)
+    return true;
+  if (!call(b->c, import_job, &imp))
+    return false;
+  if (imp.e != NULL || imp.handle == 0) {
+    say("client %s: a buffer could not be imported: %s", b->c->name,
+        imp.e != NULL ? imp.e->errmess : "no handle");
+    return false;
+  }
+  b->wimp = (int32_t)imp.handle;
+  return true;
+}
+
+static void pool_create_buffer(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                               int32_t offset, int32_t width, int32_t height, int32_t stride,
+                               uint32_t format)
+{
+  pool_t   *p = wl_resource_get_user_data(res);
+  client_t *c = wl_client_get_user_data(client);
+  buffer_t *b;
+
+  if (format != WL_SHM_FORMAT_ARGB8888 && format != WL_SHM_FORMAT_XRGB8888) {
+    wl_resource_post_error(res, WL_SHM_ERROR_INVALID_FORMAT, "format %u not offered", format);
+    return;
+  }
+  if (offset < 0 || width <= 0 || height <= 0 || stride < width * 4 || (stride & 3) != 0 ||
+      (int64_t)offset + (int64_t)stride * height > p->size) {
+    wl_resource_post_error(res, WL_SHM_ERROR_INVALID_STRIDE, "buffer outside the pool");
+    return;
+  }
+  if ((b = calloc(1, sizeof *b)) == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  b->res = wl_resource_create(client, &wl_buffer_interface, 1, id);
+  if (b->res == NULL) {
+    free(b);
+    wl_client_post_no_memory(client);
+    return;
+  }
+  b->c = c;
+  b->pool = p;
+  p->refs++;
+  b->offset = offset;
+  b->width = width;
+  b->height = height;
+  b->stride = stride;
+  b->format = format;
+  wl_list_insert(&c->buffers, &b->link);
+  wl_resource_set_implementation(b->res, &buffer_impl, b, buffer_gone);
+}
+
+static void pool_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void pool_resize(struct wl_client *client, struct wl_resource *res, int32_t size)
+{
+  pool_t *p = wl_resource_get_user_data(res);
+
+  (void)client;
+  if (size < p->size) {
+    wl_resource_post_error(res, WL_SHM_ERROR_INVALID_FD, "a pool cannot shrink");
+    return;
+  }
+  p->size = size;
+}
+
+static const struct wl_shm_pool_interface pool_impl = {
+  .create_buffer = pool_create_buffer, .destroy = pool_destroy, .resize = pool_resize
+};
+
+static void pool_gone(struct wl_resource *res)
+{
+  pool_unref(wl_resource_get_user_data(res));
+}
+
+static void shm_create_pool(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                            int32_t fd, int32_t size)
+{
+  pool_t *p;
+
+  if (size <= 0) {
+    close(fd);
+    wl_resource_post_error(res, WL_SHM_ERROR_INVALID_STRIDE, "pool size %d", size);
+    return;
+  }
+  if ((p = calloc(1, sizeof *p)) == NULL) {
+    close(fd);
+    wl_client_post_no_memory(client);
+    return;
+  }
+  p->fd = fd;
+  p->size = size;
+  p->refs = 1;
+  p->res = wl_resource_create(client, &wl_shm_pool_interface, wl_resource_get_version(res), id);
+  if (p->res == NULL) {
+    close(fd);
+    free(p);
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(p->res, &pool_impl, p, pool_gone);
+}
+
+static void shm_release(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static const struct wl_shm_interface shm_impl = {
+  .create_pool = shm_create_pool, .release = shm_release
+};
+
+static void bind_shm(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+  struct wl_resource *res = wl_resource_create(client, &wl_shm_interface, (int)version, id);
+
+  (void)data;
+  if (res == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(res, &shm_impl, NULL, NULL);
+  wl_shm_send_format(res, WL_SHM_FORMAT_ARGB8888);
+  wl_shm_send_format(res, WL_SHM_FORMAT_XRGB8888);
+}
+
+/* --- surfaces ------------------------------------------------------------------------ */
+
+static void callbacks_done(struct wl_list *list, uint32_t time)
+{
+  struct wl_resource *cb, *next;
+
+  wl_resource_for_each_safe(cb, next, list) {
+    wl_callback_send_done(cb, time);
+    wl_resource_destroy(cb);
+  }
+}
+
+static void surface_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void surface_attach(struct wl_client *client, struct wl_resource *res,
+                           struct wl_resource *buffer, int32_t x, int32_t y)
+{
+  surface_t *s = wl_resource_get_user_data(res);
+
+  (void)client;
+  (void)x;
+  (void)y;
+  s->pending = buffer != NULL ? wl_resource_get_user_data(buffer) : NULL;
+  s->attached = true;
+}
+
+static void surface_damage(struct wl_client *client, struct wl_resource *res, int32_t x,
+                           int32_t y, int32_t w, int32_t h)
+{
+  surface_t *s = wl_resource_get_user_data(res);
+
+  (void)client;
+  if (w <= 0 || h <= 0)
+    return;
+  if (s->damage_count == 16) {
+    s->damage_all = true;
+    return;
+  }
+  s->damage[s->damage_count][0] = x;
+  s->damage[s->damage_count][1] = y;
+  s->damage[s->damage_count][2] = x + w;
+  s->damage[s->damage_count][3] = y + h;
+  s->damage_count++;
+}
+
+static void surface_frame(struct wl_client *client, struct wl_resource *res, uint32_t id)
+{
+  surface_t          *s = wl_resource_get_user_data(res);
+  struct wl_resource *cb = wl_resource_create(client, &wl_callback_interface, 1, id);
+
+  if (cb == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(cb, NULL, NULL, NULL);
+  wl_list_insert(s->frames_pending.prev, wl_resource_get_link(cb));
+}
+
+static void surface_region(struct wl_client *client, struct wl_resource *res,
+                           struct wl_resource *region)
+{
+  (void)client;
+  (void)res;
+  (void)region;
+}
+
+static void send_configure(surface_t *s, int32_t w, int32_t h);
+
+/* Where a popup goes: its top left, OS units, from its parent's work area
+ * and the positioner's place. */
+static void popup_place(surface_t *s, int32_t *x, int32_t *y)
+{
+  int32_t px = 200, py = 800, pw, ph;
+
+  if (s->parent != NULL && s->parent->window != 0)
+    (void)window_place(s->parent, &px, &py, &pw, &ph);
+  *x = px + (s->popup_x << xeig);
+  *y = py - (s->popup_y << yeig);
+}
+
+typedef struct {
+  int32_t window;
+  long    buffer;                         /* 0 none, -1 not attached */
+  unsigned count;
+  int32_t boxes[16][4];
+  long    frame;
+} commit_t;
+
+static void commit_job(client_t *c, void *arg)
+{
+  commit_t *k = arg;
+
+  (void)c;
+  if (k->buffer != -1)
+    (void)_swix(Wimp_Extend, _INR(0, 3), 65L, 4L, (long)k->window, k->buffer);
+  (void)_swix(Wimp_Extend, _INR(0, 4), 65L, 5L, (long)k->window, (long)k->count,
+              k->count != 0 ? (long)(uintptr_t)k->boxes : 0L);
+  (void)_swix(Wimp_Extend, _INR(0, 3), 65L, 6L, (long)k->window, k->frame);
+}
+
+static void surface_commit(struct wl_client *client, struct wl_resource *res)
+{
+  surface_t *s = wl_resource_get_user_data(res);
+  buffer_t  *b = s->attached ? s->pending : NULL;
+  bool       new_size = false;
+  commit_t   k;
+
+  (void)client;
+  /* xdg: the first commit has no buffer, and is answered with a configure. */
+  if ((s->role == ROLE_TOPLEVEL || s->role == ROLE_POPUP) && !s->configured) {
+    send_configure(s, 0, 0);
+    s->attached = false;
+    return;
+  }
+  if (s->attached && b != NULL && !buffer_import(b)) {
+    wl_resource_post_error(b->res, WL_SHM_ERROR_INVALID_FD, "the pool cannot be shown");
+    return;
+  }
+  if (s->attached && b != NULL && (b->width != s->width || b->height != s->height)) {
+    s->width = b->width;
+    s->height = b->height;
+    new_size = true;
+  }
+  /* A role with nothing on the Wimp's side (a cursor, a subsurface in v1):
+   * the buffer is let go at once and frames answered. */
+  if (s->role == ROLE_NONE || s->role == ROLE_CURSOR || s->role == ROLE_SUBSURFACE) {
+    if (s->attached && b != NULL)
+      wl_buffer_send_release(b->res);
+    callbacks_done(&s->frames_pending, now_ms());
+    s->attached = false;
+    s->damage_count = 0;
+    s->damage_all = false;
+    return;
+  }
+  if (s->window == 0 && b != NULL) {
+    s->window = make_window(s, b->width, b->height);
+    if (s->window == 0) {
+      say("client %s: no window for a surface", s->c->name);
+      return;
+    }
+  }
+  if (s->window == 0)
+    return;
+  memset(&k, 0, sizeof k);
+  k.window = s->window;
+  k.buffer = s->attached ? (b != NULL ? b->wimp : 0) : -1;
+  k.count = s->damage_all ? 0 : s->damage_count;
+  memcpy(k.boxes, s->damage, sizeof k.boxes);
+  k.frame = wl_list_empty(&s->frames_pending) ? 0 : 1;
+  wl_list_insert_list(s->frames_committed.prev, &s->frames_pending);
+  wl_list_init(&s->frames_pending);
+  (void)call(s->c, commit_job, &k);
+  s->attached = false;
+  s->damage_count = 0;
+  s->damage_all = false;
+
+  /* Shown on the first buffer: a toplevel in the middle of the screen, a
+   * popup as a menu where the positioner says; then resized to each new
+   * buffer, its top left where it is. */
+  if (b != NULL && (!s->open || new_size)) {
+    int32_t x, y, w, h;
+
+    if (s->role == ROLE_POPUP) {
+      popup_place(s, &x, &y);
+      if (!s->open) {
+        (void)task_swi(s->c, Wimp_CreateMenu, 0, (long)s->window, x, y, 0, 0, 0, NULL);
+        s->open = true;
+      }
+    } else if (!s->open) {
+      x = ((screen_w - b->width) / 2) << xeig;
+      y = ((screen_h + b->height) / 2) << yeig;
+      open_window(s, x, y, b->width, b->height);
+      /* The keyboard, as a RISC OS program gives its new window the caret. */
+      (void)task_swi(s->c, Wimp_SetCaretPosition, s->window, -1, 0, 0, -1, -1, 0, NULL);
+    } else if (window_place(s, &x, &y, &w, &h)) {
+      open_window(s, x, y, b->width, b->height);
+    }
+  }
+}
+
+static void surface_transform(struct wl_client *client, struct wl_resource *res, int32_t t)
+{
+  (void)client;
+  (void)res;
+  (void)t;
+}
+
+static void surface_scale(struct wl_client *client, struct wl_resource *res, int32_t scale)
+{
+  (void)client;
+  if (scale != 1)
+    wl_resource_post_error(res, WL_SURFACE_ERROR_INVALID_SCALE, "scale 1 only");
+}
+
+static void surface_offset(struct wl_client *client, struct wl_resource *res, int32_t x, int32_t y)
+{
+  (void)client;
+  (void)res;
+  (void)x;
+  (void)y;
+}
+
+static const struct wl_surface_interface surface_impl = {
+  .destroy = surface_destroy, .attach = surface_attach, .damage = surface_damage,
+  .frame = surface_frame, .set_opaque_region = surface_region,
+  .set_input_region = surface_region, .commit = surface_commit,
+  .set_buffer_transform = surface_transform, .set_buffer_scale = surface_scale,
+  .damage_buffer = surface_damage, .offset = surface_offset
+};
+
+static void surface_unmap(surface_t *s)
+{
+  if (s->window != 0) {
+    int32_t d[1] = { s->window };
+
+    if (s->role == ROLE_POPUP && s->open)
+      (void)task_swi(s->c, Wimp_CreateMenu, 0, -1, 0, 0, 0, 0, 0, NULL);
+    (void)task_swi(s->c, Wimp_DeleteWindow, 0, (long)(uintptr_t)d, 0, 0, 0, 0, 0, NULL);
+  }
+  s->window = 0;
+  s->open = false;
+  s->width = s->height = 0;
+}
+
+static void surface_gone(struct wl_resource *res)
+{
+  surface_t *s = wl_resource_get_user_data(res);
+  struct wl_resource *cb, *next;
+
+  surface_unmap(s);
+  if (s->c->pointer_on == s)
+    s->c->pointer_on = NULL;
+  if (s->c->keyboard_on == s)
+    s->c->keyboard_on = NULL;
+  wl_resource_for_each_safe(cb, next, &s->frames_pending) wl_resource_destroy(cb);
+  wl_resource_for_each_safe(cb, next, &s->frames_committed) wl_resource_destroy(cb);
+  {
+    surface_t *each;
+
+    wl_list_for_each(each, &s->c->surfaces, link)
+      if (each->parent == s)
+        each->parent = NULL;
+  }
+  wl_list_remove(&s->link);
+  title_give(s->title);
+  free(s);
+}
+
+static void compositor_create_surface(struct wl_client *client, struct wl_resource *res,
+                                      uint32_t id)
+{
+  client_t  *c = wl_client_get_user_data(client);
+  surface_t *s = calloc(1, sizeof *s);
+
+  if (s == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  s->res = wl_resource_create(client, &wl_surface_interface, wl_resource_get_version(res), id);
+  if (s->res == NULL) {
+    free(s);
+    wl_client_post_no_memory(client);
+    return;
+  }
+  s->c = c;
+  wl_list_init(&s->frames_pending);
+  wl_list_init(&s->frames_committed);
+  s->title = title_take();
+  snprintf(s->title, TITLE_SIZE, "%s", c->name);
+  wl_list_insert(&c->surfaces, &s->link);
+  wl_resource_set_implementation(s->res, &surface_impl, s, surface_gone);
+}
+
+static void region_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void region_box(struct wl_client *client, struct wl_resource *res, int32_t x, int32_t y,
+                       int32_t w, int32_t h)
+{
+  (void)client;
+  (void)res;
+  (void)x;
+  (void)y;
+  (void)w;
+  (void)h;
+}
+
+static const struct wl_region_interface region_impl = {
+  .destroy = region_destroy, .add = region_box, .subtract = region_box
+};
+
+static void compositor_create_region(struct wl_client *client, struct wl_resource *res,
+                                     uint32_t id)
+{
+  struct wl_resource *r = wl_resource_create(client, &wl_region_interface, 1, id);
+
+  (void)res;
+  if (r == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(r, &region_impl, NULL, NULL);
+}
+
+static const struct wl_compositor_interface compositor_impl = {
+  .create_surface = compositor_create_surface, .create_region = compositor_create_region
+};
+
+static void bind_compositor(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+  struct wl_resource *res = wl_resource_create(client, &wl_compositor_interface, (int)version, id);
+
+  (void)data;
+  if (res == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(res, &compositor_impl, NULL, NULL);
+}
+
+/* --- subsurfaces (v1: accepted, not shown: Doc.Plans.Wayland 10, step 4) -------------- */
+
+static void subsurface_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void subsurface_position(struct wl_client *client, struct wl_resource *res, int32_t x,
+                                int32_t y)
+{
+  (void)client;
+  (void)res;
+  (void)x;
+  (void)y;
+}
+
+static void subsurface_place(struct wl_client *client, struct wl_resource *res,
+                             struct wl_resource *sibling)
+{
+  (void)client;
+  (void)res;
+  (void)sibling;
+}
+
+static void subsurface_sync(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  (void)res;
+}
+
+static const struct wl_subsurface_interface subsurface_impl = {
+  .destroy = subsurface_destroy, .set_position = subsurface_position,
+  .place_above = subsurface_place, .place_below = subsurface_place,
+  .set_sync = subsurface_sync, .set_desync = subsurface_sync
+};
+
+static void subcompositor_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void subcompositor_get(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                              struct wl_resource *surface, struct wl_resource *parent)
+{
+  surface_t          *s = wl_resource_get_user_data(surface);
+  struct wl_resource *r;
+
+  (void)parent;
+  if (s->role != ROLE_NONE) {
+    wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "surface has a role");
+    return;
+  }
+  r = wl_resource_create(client, &wl_subsurface_interface, 1, id);
+  if (r == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  s->role = ROLE_SUBSURFACE;
+  wl_resource_set_implementation(r, &subsurface_impl, s, NULL);
+}
+
+static const struct wl_subcompositor_interface subcompositor_impl = {
+  .destroy = subcompositor_destroy, .get_subsurface = subcompositor_get
+};
+
+static void bind_subcompositor(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+  struct wl_resource *res = wl_resource_create(client, &wl_subcompositor_interface, (int)version, id);
+
+  (void)data;
+  if (res == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(res, &subcompositor_impl, NULL, NULL);
+}
+
+/* --- xdg-shell ------------------------------------------------------------------------- */
+
+typedef struct {
+  int32_t w, h, ax, ay, aw, ah, dx, dy;
+  uint32_t anchor, gravity;
+} positioner_t;
+
+static void send_configure(surface_t *s, int32_t w, int32_t h)
+{
+  uint32_t serial = wl_display_next_serial(display);
+
+  if (s->role == ROLE_TOPLEVEL && s->xdg_toplevel != NULL) {
+    struct wl_array states;
+    uint32_t       *state;
+
+    wl_array_init(&states);
+    if (s->c->keyboard_on == s && (state = wl_array_add(&states, sizeof *state)) != NULL)
+      *state = XDG_TOPLEVEL_STATE_ACTIVATED;
+    if (s->maximised && (state = wl_array_add(&states, sizeof *state)) != NULL)
+      *state = XDG_TOPLEVEL_STATE_MAXIMIZED;
+    xdg_toplevel_send_configure(s->xdg_toplevel, w, h, &states);
+    wl_array_release(&states);
+  } else if (s->role == ROLE_POPUP && s->xdg_popup != NULL) {
+    xdg_popup_send_configure(s->xdg_popup, s->popup_x, s->popup_y, s->popup_w, s->popup_h);
+  }
+  if (s->xdg_surface != NULL)
+    xdg_surface_send_configure(s->xdg_surface, serial);
+  s->configured = true;
+  s->config_w = w;
+  s->config_h = h;
+}
+
+static void toplevel_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void toplevel_gone(struct wl_resource *res)
+{
+  surface_t *s = wl_resource_get_user_data(res);
+
+  if (s == NULL)
+    return;
+  surface_unmap(s);
+  s->xdg_toplevel = NULL;
+}
+
+static void toplevel_set_parent(struct wl_client *client, struct wl_resource *res,
+                                struct wl_resource *parent)
+{
+  (void)client;
+  (void)res;
+  (void)parent;
+}
+
+static void retitle_job(client_t *c, void *arg)
+{
+  surface_t *s = arg;
+  int32_t    outline[5];
+
+  (void)c;
+  outline[0] = s->window;
+  if (_swix(Wimp_GetWindowOutline, _IN(1), outline) == NULL)
+    (void)_swix(Wimp_ForceRedraw, _INR(0, 4), -1L, (long)outline[1], (long)outline[4] - 96,
+                (long)outline[3], (long)outline[4]);
+}
+
+static void toplevel_set_title(struct wl_client *client, struct wl_resource *res,
+                               const char *title)
+{
+  surface_t *s = wl_resource_get_user_data(res);
+
+  (void)client;
+  /* RISC OS's alphabet is Latin-1 here: UTF-8 beyond ASCII becomes '?'. */
+  {
+    size_t n = 0;
+
+    for (const unsigned char *p = (const unsigned char *)title; *p != 0 && n + 1 < TITLE_SIZE; p++) {
+      if (*p < 0x80)
+        s->title[n++] = (char)*p;
+      else if ((*p & 0xC0) == 0xC0)
+        s->title[n++] = '?';
+    }
+    s->title[n] = 0;
+  }
+  if (s->window != 0)
+    (void)call(s->c, retitle_job, s);
+}
+
+static void toplevel_set_app_id(struct wl_client *client, struct wl_resource *res, const char *id)
+{
+  (void)client;
+  (void)res;
+  (void)id;
+}
+
+static void toplevel_window_menu(struct wl_client *client, struct wl_resource *res,
+                                 struct wl_resource *seat, uint32_t serial, int32_t x, int32_t y)
+{
+  (void)client;
+  (void)res;
+  (void)seat;
+  (void)serial;
+  (void)x;
+  (void)y;
+}
+
+/* A client's own drag: the Wimp's drag of the window, type 1 to move and 2
+ * to resize (Wimp_DragBox), if a button is still down. */
+static void drag_window(surface_t *s, long type)
+{
+  int32_t block[10];
+
+  if (s->window == 0)
+    return;
+  memset(block, 0, sizeof block);
+  block[0] = s->window;
+  block[1] = (int32_t)type;
+  (void)task_swi(s->c, Wimp_DragBox, 0, (long)(uintptr_t)block, 0, 0, 0, 0, 0, NULL);
+}
+
+static void toplevel_move(struct wl_client *client, struct wl_resource *res,
+                          struct wl_resource *seat, uint32_t serial)
+{
+  (void)client;
+  (void)seat;
+  (void)serial;
+  drag_window(wl_resource_get_user_data(res), 1);
+}
+
+static void toplevel_resize(struct wl_client *client, struct wl_resource *res,
+                            struct wl_resource *seat, uint32_t serial, uint32_t edges)
+{
+  (void)client;
+  (void)seat;
+  (void)serial;
+  (void)edges;
+  drag_window(wl_resource_get_user_data(res), 2);
+}
+
+static void toplevel_max_size(struct wl_client *client, struct wl_resource *res, int32_t w, int32_t h)
+{
+  (void)client;
+  (void)res;
+  (void)w;
+  (void)h;
+}
+
+static void toplevel_min_size(struct wl_client *client, struct wl_resource *res, int32_t w, int32_t h)
+{
+  surface_t *s = wl_resource_get_user_data(res);
+
+  (void)client;
+  s->min_w = w;
+  s->min_h = h;
+}
+
+static void toplevel_set_maximized(struct wl_client *client, struct wl_resource *res)
+{
+  surface_t *s = wl_resource_get_user_data(res);
+
+  (void)client;
+  s->maximised = true;
+  send_configure(s, screen_w - 64, screen_h - 200);
+}
+
+static void toplevel_unset_maximized(struct wl_client *client, struct wl_resource *res)
+{
+  surface_t *s = wl_resource_get_user_data(res);
+
+  (void)client;
+  s->maximised = false;
+  send_configure(s, 0, 0);
+}
+
+static void toplevel_set_fullscreen(struct wl_client *client, struct wl_resource *res,
+                                    struct wl_resource *output)
+{
+  (void)client;
+  (void)output;
+  send_configure(wl_resource_get_user_data(res), 0, 0);
+}
+
+static void toplevel_unset_fullscreen(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  (void)res;
+}
+
+static void toplevel_set_minimized(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  (void)res;
+}
+
+static const struct xdg_toplevel_interface toplevel_impl = {
+  .destroy = toplevel_destroy, .set_parent = toplevel_set_parent,
+  .set_title = toplevel_set_title, .set_app_id = toplevel_set_app_id,
+  .show_window_menu = toplevel_window_menu, .move = toplevel_move,
+  .resize = toplevel_resize, .set_max_size = toplevel_max_size,
+  .set_min_size = toplevel_min_size, .set_maximized = toplevel_set_maximized,
+  .unset_maximized = toplevel_unset_maximized, .set_fullscreen = toplevel_set_fullscreen,
+  .unset_fullscreen = toplevel_unset_fullscreen, .set_minimized = toplevel_set_minimized
+};
+
+static void popup_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void popup_gone(struct wl_resource *res)
+{
+  surface_t *s = wl_resource_get_user_data(res);
+
+  if (s == NULL)
+    return;
+  surface_unmap(s);
+  s->xdg_popup = NULL;
+}
+
+static void popup_grab(struct wl_client *client, struct wl_resource *res,
+                       struct wl_resource *seat, uint32_t serial)
+{
+  (void)client;
+  (void)res;
+  (void)seat;
+  (void)serial;
+}
+
+static void popup_reposition(struct wl_client *client, struct wl_resource *res,
+                             struct wl_resource *positioner, uint32_t token)
+{
+  (void)client;
+  (void)res;
+  (void)positioner;
+  (void)token;
+}
+
+static const struct xdg_popup_interface popup_impl = {
+  .destroy = popup_destroy, .grab = popup_grab, .reposition = popup_reposition
+};
+
+static void xsurface_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void xsurface_gone(struct wl_resource *res)
+{
+  surface_t *s = wl_resource_get_user_data(res);
+
+  if (s != NULL)
+    s->xdg_surface = NULL;
+}
+
+static void xsurface_get_toplevel(struct wl_client *client, struct wl_resource *res, uint32_t id)
+{
+  surface_t *s = wl_resource_get_user_data(res);
+
+  if (s->role != ROLE_NONE) {
+    wl_resource_post_error(res, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, "already has a role");
+    return;
+  }
+  s->xdg_toplevel = wl_resource_create(client, &xdg_toplevel_interface, wl_resource_get_version(res), id);
+  if (s->xdg_toplevel == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  s->role = ROLE_TOPLEVEL;
+  wl_resource_set_implementation(s->xdg_toplevel, &toplevel_impl, s, toplevel_gone);
+}
+
+static void xsurface_get_popup(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                               struct wl_resource *parent, struct wl_resource *positioner)
+{
+  surface_t    *s = wl_resource_get_user_data(res);
+  positioner_t *p = wl_resource_get_user_data(positioner);
+  int32_t       x, y;
+
+  if (s->role != ROLE_NONE) {
+    wl_resource_post_error(res, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, "already has a role");
+    return;
+  }
+  s->xdg_popup = wl_resource_create(client, &xdg_popup_interface, wl_resource_get_version(res), id);
+  if (s->xdg_popup == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  s->role = ROLE_POPUP;
+  s->parent = parent != NULL ? wl_resource_get_user_data(parent) : NULL;
+  /* The anchor point on the anchor rectangle, then the popup put by its
+   * gravity against it (xdg_positioner; flips and slides later). */
+  x = p->ax + p->aw / 2;
+  y = p->ay + p->ah / 2;
+  switch (p->anchor) {
+    case XDG_POSITIONER_ANCHOR_TOP: y = p->ay; break;
+    case XDG_POSITIONER_ANCHOR_BOTTOM: y = p->ay + p->ah; break;
+    case XDG_POSITIONER_ANCHOR_LEFT: x = p->ax; break;
+    case XDG_POSITIONER_ANCHOR_RIGHT: x = p->ax + p->aw; break;
+    case XDG_POSITIONER_ANCHOR_TOP_LEFT: x = p->ax; y = p->ay; break;
+    case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT: x = p->ax; y = p->ay + p->ah; break;
+    case XDG_POSITIONER_ANCHOR_TOP_RIGHT: x = p->ax + p->aw; y = p->ay; break;
+    case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: x = p->ax + p->aw; y = p->ay + p->ah; break;
+    default: break;
+  }
+  switch (p->gravity) {
+    case XDG_POSITIONER_GRAVITY_TOP: x -= p->w / 2; y -= p->h; break;
+    case XDG_POSITIONER_GRAVITY_BOTTOM: x -= p->w / 2; break;
+    case XDG_POSITIONER_GRAVITY_LEFT: x -= p->w; y -= p->h / 2; break;
+    case XDG_POSITIONER_GRAVITY_RIGHT: y -= p->h / 2; break;
+    case XDG_POSITIONER_GRAVITY_TOP_LEFT: x -= p->w; y -= p->h; break;
+    case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT: x -= p->w; break;
+    case XDG_POSITIONER_GRAVITY_TOP_RIGHT: y -= p->h; break;
+    case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT: break;
+    default: x -= p->w / 2; y -= p->h / 2; break;
+  }
+  s->popup_x = x + p->dx;
+  s->popup_y = y + p->dy;
+  s->popup_w = p->w;
+  s->popup_h = p->h;
+  wl_resource_set_implementation(s->xdg_popup, &popup_impl, s, popup_gone);
+}
+
+static void xsurface_geometry(struct wl_client *client, struct wl_resource *res, int32_t x,
+                              int32_t y, int32_t w, int32_t h)
+{
+  (void)client;
+  (void)res;
+  (void)x;
+  (void)y;
+  (void)w;
+  (void)h;
+}
+
+static void xsurface_ack(struct wl_client *client, struct wl_resource *res, uint32_t serial)
+{
+  surface_t *s = wl_resource_get_user_data(res);
+
+  (void)client;
+  (void)serial;
+  s->acked = true;
+}
+
+static const struct xdg_surface_interface xsurface_impl = {
+  .destroy = xsurface_destroy, .get_toplevel = xsurface_get_toplevel,
+  .get_popup = xsurface_get_popup, .set_window_geometry = xsurface_geometry,
+  .ack_configure = xsurface_ack
+};
+
+static void positioner_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void positioner_gone(struct wl_resource *res)
+{
+  free(wl_resource_get_user_data(res));
+}
+
+static void pos_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h)
+{
+  positioner_t *p = wl_resource_get_user_data(r);
+
+  (void)c;
+  p->w = w;
+  p->h = h;
+}
+
+static void pos_rect(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w,
+                     int32_t h)
+{
+  positioner_t *p = wl_resource_get_user_data(r);
+
+  (void)c;
+  p->ax = x;
+  p->ay = y;
+  p->aw = w;
+  p->ah = h;
+}
+
+static void pos_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a)
+{
+  (void)c;
+  ((positioner_t *)wl_resource_get_user_data(r))->anchor = a;
+}
+
+static void pos_gravity(struct wl_client *c, struct wl_resource *r, uint32_t g)
+{
+  (void)c;
+  ((positioner_t *)wl_resource_get_user_data(r))->gravity = g;
+}
+
+static void pos_constraint(struct wl_client *c, struct wl_resource *r, uint32_t k)
+{
+  (void)c;
+  (void)r;
+  (void)k;
+}
+
+static void pos_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y)
+{
+  positioner_t *p = wl_resource_get_user_data(r);
+
+  (void)c;
+  p->dx = x;
+  p->dy = y;
+}
+
+static void pos_reactive(struct wl_client *c, struct wl_resource *r)
+{
+  (void)c;
+  (void)r;
+}
+
+static void pos_parent_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h)
+{
+  (void)c;
+  (void)r;
+  (void)w;
+  (void)h;
+}
+
+static void pos_parent_configure(struct wl_client *c, struct wl_resource *r, uint32_t serial)
+{
+  (void)c;
+  (void)r;
+  (void)serial;
+}
+
+static const struct xdg_positioner_interface positioner_impl = {
+  .destroy = positioner_destroy, .set_size = pos_size, .set_anchor_rect = pos_rect,
+  .set_anchor = pos_anchor, .set_gravity = pos_gravity,
+  .set_constraint_adjustment = pos_constraint, .set_offset = pos_offset,
+  .set_reactive = pos_reactive, .set_parent_size = pos_parent_size,
+  .set_parent_configure = pos_parent_configure
+};
+
+static void wm_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void wm_create_positioner(struct wl_client *client, struct wl_resource *res, uint32_t id)
+{
+  positioner_t       *p = calloc(1, sizeof *p);
+  struct wl_resource *r;
+
+  if (p == NULL || (r = wl_resource_create(client, &xdg_positioner_interface,
+                                           wl_resource_get_version(res), id)) == NULL) {
+    free(p);
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(r, &positioner_impl, p, positioner_gone);
+}
+
+static void wm_get_xdg_surface(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                               struct wl_resource *surface)
+{
+  surface_t *s = wl_resource_get_user_data(surface);
+
+  s->xdg_surface = wl_resource_create(client, &xdg_surface_interface, wl_resource_get_version(res), id);
+  if (s->xdg_surface == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(s->xdg_surface, &xsurface_impl, s, xsurface_gone);
+}
+
+static void wm_pong(struct wl_client *client, struct wl_resource *res, uint32_t serial)
+{
+  (void)client;
+  (void)res;
+  (void)serial;
+}
+
+static const struct xdg_wm_base_interface wm_impl = {
+  .destroy = wm_destroy, .create_positioner = wm_create_positioner,
+  .get_xdg_surface = wm_get_xdg_surface, .pong = wm_pong
+};
+
+static void bind_wm(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+  struct wl_resource *res = wl_resource_create(client, &xdg_wm_base_interface, (int)version, id);
+
+  (void)data;
+  if (res == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(res, &wm_impl, NULL, NULL);
+}
+
+/* --- xdg-decoration: always the Wimp's furniture ----------------------------------------- */
+
+static void decoration_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void decoration_mode(struct wl_client *client, struct wl_resource *res, uint32_t mode)
+{
+  (void)client;
+  (void)mode;
+  zxdg_toplevel_decoration_v1_send_configure(res, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+}
+
+static void decoration_unset(struct wl_client *client, struct wl_resource *res)
+{
+  decoration_mode(client, res, 0);
+}
+
+static const struct zxdg_toplevel_decoration_v1_interface decoration_impl = {
+  .destroy = decoration_destroy, .set_mode = decoration_mode, .unset_mode = decoration_unset
+};
+
+static void decoman_destroy(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static void decoman_get(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                        struct wl_resource *toplevel)
+{
+  struct wl_resource *r = wl_resource_create(client, &zxdg_toplevel_decoration_v1_interface,
+                                             wl_resource_get_version(res), id);
+
+  (void)toplevel;
+  if (r == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(r, &decoration_impl, NULL, NULL);
+  zxdg_toplevel_decoration_v1_send_configure(r, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+}
+
+static const struct zxdg_decoration_manager_v1_interface decoman_impl = {
+  .destroy = decoman_destroy, .get_toplevel_decoration = decoman_get
+};
+
+static void bind_decoman(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+  struct wl_resource *res = wl_resource_create(client, &zxdg_decoration_manager_v1_interface,
+                                               (int)version, id);
+
+  (void)data;
+  if (res == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(res, &decoman_impl, NULL, NULL);
+}
+
+/* --- the seat ------------------------------------------------------------------------------ */
+
+static int      keymap_fd = -1;
+static uint32_t keymap_size;
+
+static void resource_unlink(struct wl_resource *res)
+{
+  wl_list_remove(wl_resource_get_link(res));
+}
+
+static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res, uint32_t serial,
+                               struct wl_resource *surface, int32_t x, int32_t y)
+{
+  (void)client;
+  (void)res;
+  (void)serial;
+  (void)x;
+  (void)y;
+  if (surface != NULL) {
+    surface_t *s = wl_resource_get_user_data(surface);
+
+    if (s->role == ROLE_NONE)
+      s->role = ROLE_CURSOR;
+  }
+}
+
+static void pointer_release(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static const struct wl_pointer_interface pointer_impl = {
+  .set_cursor = pointer_set_cursor, .release = pointer_release
+};
+
+static void keyboard_release(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static const struct wl_keyboard_interface keyboard_impl = { .release = keyboard_release };
+
+static void seat_get_pointer(struct wl_client *client, struct wl_resource *res, uint32_t id)
+{
+  client_t           *c = wl_client_get_user_data(client);
+  struct wl_resource *r = wl_resource_create(client, &wl_pointer_interface,
+                                             wl_resource_get_version(res), id);
+
+  if (r == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_list_insert(&c->pointers, wl_resource_get_link(r));
+  wl_resource_set_implementation(r, &pointer_impl, NULL, resource_unlink);
+}
+
+static void seat_get_keyboard(struct wl_client *client, struct wl_resource *res, uint32_t id)
+{
+  client_t           *c = wl_client_get_user_data(client);
+  struct wl_resource *r = wl_resource_create(client, &wl_keyboard_interface,
+                                             wl_resource_get_version(res), id);
+
+  if (r == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_list_insert(&c->keyboards, wl_resource_get_link(r));
+  wl_resource_set_implementation(r, &keyboard_impl, NULL, resource_unlink);
+  if (keymap_fd >= 0)
+    wl_keyboard_send_keymap(r, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, keymap_fd, keymap_size);
+  if (wl_resource_get_version(r) >= WL_KEYBOARD_REPEAT_INFO_SINCE_VERSION) {
+    long delay = 32, rate = 8;
+
+    (void)_swix(OS_Byte, _INR(0, 2) | _OUT(1), 196L, 0L, 255L, &delay);
+    (void)_swix(OS_Byte, _INR(0, 2) | _OUT(1), 197L, 0L, 255L, &rate);
+    wl_keyboard_send_repeat_info(r, rate > 0 ? (int32_t)(100 / rate) : 0,
+                                 (int32_t)(delay * 10));
+  }
+}
+
+static void seat_get_touch(struct wl_client *client, struct wl_resource *res, uint32_t id)
+{
+  struct wl_resource *r = wl_resource_create(client, &wl_touch_interface,
+                                             wl_resource_get_version(res), id);
+
+  if (r == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(r, NULL, NULL, NULL);
+}
+
+static void seat_release(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static const struct wl_seat_interface seat_impl = {
+  .get_pointer = seat_get_pointer, .get_keyboard = seat_get_keyboard,
+  .get_touch = seat_get_touch, .release = seat_release
+};
+
+static void bind_seat(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+  struct wl_resource *res = wl_resource_create(client, &wl_seat_interface, (int)version, id);
+
+  (void)data;
+  if (res == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(res, &seat_impl, NULL, NULL);
+  wl_seat_send_capabilities(res, WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
+  if (version >= WL_SEAT_NAME_SINCE_VERSION)
+    wl_seat_send_name(res, "seat0");
+}
+
+/* --- outputs ------------------------------------------------------------------------------- */
+
+static void output_release(struct wl_client *client, struct wl_resource *res)
+{
+  (void)client;
+  wl_resource_destroy(res);
+}
+
+static const struct wl_output_interface output_impl = { .release = output_release };
+
+static void bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+  struct wl_resource *res = wl_resource_create(client, &wl_output_interface, (int)version, id);
+
+  (void)data;
+  if (res == NULL) {
+    wl_client_post_no_memory(client);
+    return;
+  }
+  wl_resource_set_implementation(res, &output_impl, NULL, NULL);
+  read_screen();
+  wl_output_send_geometry(res, 0, 0, 0, 0, WL_OUTPUT_SUBPIXEL_UNKNOWN, "RISC OS", "Display 0",
+                          WL_OUTPUT_TRANSFORM_NORMAL);
+  wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, screen_w, screen_h,
+                      60000);
+  if (version >= WL_OUTPUT_SCALE_SINCE_VERSION)
+    wl_output_send_scale(res, 1);
+  if (version >= WL_OUTPUT_NAME_SINCE_VERSION)
+    wl_output_send_name(res, "Display0");
+  if (version >= WL_OUTPUT_DESCRIPTION_SINCE_VERSION)
+    wl_output_send_description(res, "The primary display (OS_ScreenMode display 0)");
+  if (version >= WL_OUTPUT_DONE_SINCE_VERSION)
+    wl_output_send_done(res);
+}
+
+/* --- events from the Wimp -------------------------------------------------------------------- */
+
+static surface_t *surface_of_window(client_t *c, int32_t window)
+{
+  surface_t *s;
+
+  if (window == 0)
+    return NULL;
+  wl_list_for_each(s, &c->surfaces, link)
+    if (s->window == window)
+      return s;
+  return NULL;
+}
+
+static void send_modifiers(client_t *c, uint32_t serial)
+{
+  struct wl_resource *k;
+
+  wl_resource_for_each(k, &c->keyboards)
+    wl_keyboard_send_modifiers(k, serial, c->mods_depressed, 0, c->mods_locked, 0);
+}
+
+static void pointer_frame(client_t *c)
+{
+  struct wl_resource *p;
+
+  wl_resource_for_each(p, &c->pointers)
+    if (wl_resource_get_version(p) >= WL_POINTER_FRAME_SINCE_VERSION)
+      wl_pointer_send_frame(p);
+}
+
+static void on_surface_event(client_t *c, const int32_t *b)
+{
+  surface_t          *s = surface_of_window(c, b[0]);
+  struct wl_resource *r;
+  uint32_t            serial;
+
+  switch ((uint32_t)b[1]) {
+    case SURFACE_FRAME:
+      if (s != NULL)
+        callbacks_done(&s->frames_committed, (uint32_t)b[3]);
+      break;
+    case SURFACE_RELEASE: {
+      buffer_t *each;
+
+      wl_list_for_each(each, &c->buffers, link)
+        if (each->wimp == b[2]) {
+          wl_buffer_send_release(each->res);
+          break;
+        }
+      break;
+    }
+    case SURFACE_ENTER:
+      if (s == NULL)
+        break;
+      c->pointer_on = s;
+      serial = wl_display_next_serial(display);
+      wl_resource_for_each(r, &c->pointers)
+        if (wl_resource_get_client(r) == wl_resource_get_client(s->res))
+          wl_pointer_send_enter(r, serial, s->res, b[2], b[3]);
+      pointer_frame(c);
+      break;
+    case SURFACE_LEAVE:
+      if (c->pointer_on == NULL)
+        break;
+      serial = wl_display_next_serial(display);
+      wl_resource_for_each(r, &c->pointers)
+        wl_pointer_send_leave(r, serial, c->pointer_on->res);
+      pointer_frame(c);
+      c->pointer_on = NULL;
+      break;
+    case SURFACE_MOTION:
+      wl_resource_for_each(r, &c->pointers)
+        wl_pointer_send_motion(r, (uint32_t)b[4], b[2], b[3]);
+      pointer_frame(c);
+      break;
+    case SURFACE_BUTTON:
+      serial = wl_display_next_serial(display);
+      wl_resource_for_each(r, &c->pointers)
+        wl_pointer_send_button(r, serial, (uint32_t)b[4], (uint32_t)b[2],
+                               b[3] ? WL_POINTER_BUTTON_STATE_PRESSED
+                                    : WL_POINTER_BUTTON_STATE_RELEASED);
+      pointer_frame(c);
+      /* A press gives a toplevel the keyboard and brings it to the front,
+       * as a click in a RISC OS program's window usually does. */
+      if (b[3] && s != NULL && s->role == ROLE_TOPLEVEL && s->window != 0) {
+        int32_t x, y, w, h;
+
+        if (c->keyboard_on != s)
+          (void)task_swi(c, Wimp_SetCaretPosition, s->window, -1, 0, 0, -1, -1, 0, NULL);
+        if (window_place(s, &x, &y, &w, &h))
+          open_window(s, x, y, w, h);
+      }
+      break;
+    case SURFACE_KEY: {
+      unsigned code = keys_evdev((unsigned)b[2]);
+      uint32_t before_d = c->mods_depressed, before_l = c->mods_locked;
+
+      if (code == 0)
+        break;
+      keys_modifiers(code, b[3] != 0, &c->mods_depressed, &c->mods_locked);
+      serial = wl_display_next_serial(display);
+      wl_resource_for_each(r, &c->keyboards)
+        wl_keyboard_send_key(r, serial, (uint32_t)b[4], code,
+                             b[3] ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
+      if (before_d != c->mods_depressed || before_l != c->mods_locked)
+        send_modifiers(c, serial);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+static void on_event(client_t *c, uint32_t reason, const int32_t *b)
+{
+  surface_t          *s;
+  struct wl_resource *r;
+  struct wl_array     keys;
+
+  switch (reason) {
+    case Wimp_ESurface:
+      on_surface_event(c, b);
+      break;
+    case Wimp_EOpen: {
+      int32_t w = (b[3] - b[1]) >> xeig, h = (b[4] - b[2]) >> yeig;
+
+      s = surface_of_window(c, b[0]);
+      if (s != NULL && s->role == ROLE_TOPLEVEL && (w != s->width || h != s->height) &&
+          (w != s->config_w || h != s->config_h))
+        send_configure(s, w, h);
+      break;
+    }
+    case Wimp_EClose:
+      s = surface_of_window(c, b[0]);
+      if (s != NULL && s->xdg_toplevel != NULL)
+        xdg_toplevel_send_close(s->xdg_toplevel);
+      break;
+    case Wimp_EGainCaret:
+      s = surface_of_window(c, b[0]);
+      if (s == NULL)
+        break;
+      c->keyboard_on = s;
+      wl_array_init(&keys);
+      wl_resource_for_each(r, &c->keyboards)
+        wl_keyboard_send_enter(r, wl_display_next_serial(display), s->res, &keys);
+      wl_array_release(&keys);
+      send_modifiers(c, wl_display_next_serial(display));
+      if (s->role == ROLE_TOPLEVEL)
+        send_configure(s, s->config_w, s->config_h);
+      break;
+    case Wimp_ELoseCaret:
+      s = c->keyboard_on;
+      if (s == NULL)
+        break;
+      wl_resource_for_each(r, &c->keyboards)
+        wl_keyboard_send_leave(r, wl_display_next_serial(display), s->res);
+      c->keyboard_on = NULL;
+      if (s->role == ROLE_TOPLEVEL)
+        send_configure(s, s->config_w, s->config_h);
+      break;
+    case Wimp_EMessage:
+      if (b[0] == Message_MenusDeleted) {
+        wl_list_for_each(s, &c->surfaces, link)
+          if (s->role == ROLE_POPUP && s->open && s->xdg_popup != NULL) {
+            s->open = false;
+            xdg_popup_send_popup_done(s->xdg_popup);
+          }
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+static int on_client_events(int fd, uint32_t mask, void *data)
+{
+  client_t *c = data;
+  uint64_t  count;
+
+  (void)mask;
+  (void)read(fd, &count, sizeof count);
+  for (;;) {
+    uint32_t reason;
+    int32_t  block[8];
+
+    osmutex_lock(&c->lock);
+    if (c->out == c->in) {
+      osmutex_unlock(&c->lock);
+      break;
+    }
+    reason = c->ring[c->out % RING].reason;
+    memcpy(block, c->ring[c->out % RING].block, sizeof block);
+    c->out++;
+    osmutex_unlock(&c->lock);
+    on_event(c, reason, block);
+  }
+  wl_client_flush(c->client);
+  return 0;
+}
+
+/* --- clients --------------------------------------------------------------------------- */
+
+static void client_destroyed(struct wl_listener *listener, void *data)
+{
+  client_t *c = wl_container_of(listener, c, destroy);
+
+  (void)data;
+  /* Its task closes down, which takes its windows and buffers with it
+   * (the Wimp's wimp_task_gone); the objects' own destroy handlers that
+   * follow find the thread gone and touch nothing of the Wimp's. */
+  if (c->state == 1) {
+    int32_t message[64];
+
+    c->state = 2;
+    memset(message, 0, sizeof message);
+    message[0] = (int32_t)(uintptr_t)&c->pollword;
+    message[1] = 1;
+    (void)_swix(Wimp_SendMessage, _INR(0, 2), (long)Wimp_EPollWord, message, (long)c->task);
+  }
+  if (c->thread_made)
+    (void)osthread_join(&c->thread);
+  c->thread_made = false;
+  c->state = 3;
+  if (c->source != NULL)
+    wl_event_source_remove(c->source);
+  c->source = NULL;
+  say("client %s ended (%u events lost)", c->name, c->lost);
+}
+
+static void client_destroyed_late(struct wl_listener *listener, void *data)
+{
+  client_t *c = wl_container_of(listener, c, destroy_late);
+
+  (void)data;
+  close(c->efd);
+  free(c);
+}
+
+static void client_created(struct wl_listener *listener, void *data)
+{
+  struct wl_client *client = data;
+  client_t         *c = calloc(1, sizeof *c);
+  osthread_attr_t   attr = OSTHREAD_ATTR_DEFAULT;
+  pid_t             pid = 0;
+  uid_t             uid = 0;
+  gid_t             gid = 0;
+
+  (void)listener;
+  if (c == NULL) {
+    wl_client_destroy(client);
+    return;
+  }
+  wl_client_get_credentials(client, &pid, &uid, &gid);
+  c->client = client;
+  c->uid = (uint32_t)uid;
+  snprintf(c->name, sizeof c->name, "Wayland %d", (int)pid);
+  {
+    /* The client's program's name, from its OS task (OS_Process 2's
+     * name), when it has one. */
+    char path[64], name[64];
+    FILE *f;
+
+    snprintf(path, sizeof path, "/proc/%d/comm", (int)pid);
+    if ((f = fopen(path, "r")) != NULL) {
+      if (fgets(name, sizeof name, f) != NULL) {
+        name[strcspn(name, "\n")] = 0;
+        if (name[0] != 0)
+          snprintf(c->name, sizeof c->name, "%s (Wayland)", name);
+      }
+      fclose(f);
+    }
+  }
+  wl_list_init(&c->surfaces);
+  wl_list_init(&c->buffers);
+  wl_list_init(&c->pointers);
+  wl_list_init(&c->keyboards);
+  c->efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  wl_client_set_user_data(client, c, NULL);
+  c->destroy.notify = client_destroyed;
+  wl_client_add_destroy_listener(client, &c->destroy);
+  c->destroy_late.notify = client_destroyed_late;
+  wl_client_add_destroy_late_listener(client, &c->destroy_late);
+  if (c->efd < 0) {
+    wl_client_destroy(client);
+    return;
+  }
+  c->source = wl_event_loop_add_fd(wl_display_get_event_loop(display), c->efd,
+                                   WL_EVENT_READABLE, on_client_events, c);
+  attr.name = "WaylandServer client";
+  attr.detached = false;
+  if (osthread_create(&c->thread, &attr, client_thread, c) != NULL) {
+    say("client %s: no thread", c->name);
+    wl_client_destroy(client);
+    return;
+  }
+  c->thread_made = true;
+  osmutex_lock(&c->lock);
+  while (c->state == 0)
+    (void)oscond_wait(&c->cond, &c->lock, -1);
+  osmutex_unlock(&c->lock);
+  if (c->state != 1) {
+    say("client %s: no Wimp task (is the desktop running?)", c->name);
+    wl_client_destroy(client);
+    return;
+  }
+  say("client %s connected, uid %u, Wimp task &%X", c->name, c->uid, (unsigned)c->task);
+}
+
+static struct wl_listener created = { .notify = client_created };
+
+/* --- the keymap --------------------------------------------------------------------------- */
+
+static void keymap_load(const char *file)
+{
+  FILE  *f = fopen(file, "rb");
+  char  *text;
+  long   size;
+
+  if (f == NULL) {
+    say("no keymap at %s: keyboards will have none", file);
+    return;
+  }
+  fseek(f, 0, SEEK_END);
+  size = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (size <= 0 || (text = malloc((size_t)size + 1)) == NULL) {
+    fclose(f);
+    return;
+  }
+  if (fread(text, 1, (size_t)size, f) != (size_t)size) {
+    fclose(f);
+    free(text);
+    return;
+  }
+  fclose(f);
+  text[size] = 0;
+  /* In a file of its own, the way every compositor hands it over: each
+   * client maps it (the size counts the zero, as xkbcommon expects). */
+  keymap_fd = memfd_create("wayland-keymap", MFD_CLOEXEC);
+  if (keymap_fd < 0 || write(keymap_fd, text, (size_t)size + 1) != size + 1) {
+    say("the keymap could not be put in a file: errno %d", errno);
+    if (keymap_fd >= 0)
+      close(keymap_fd);
+    keymap_fd = -1;
+  } else {
+    keymap_size = (uint32_t)size + 1;
+  }
+  free(text);
+}
+
+/* --- main ----------------------------------------------------------------------------------- */
+
+int main(int argc, char *argv[])
+{
+  const char *keymap = argc > 1 ? argv[1] : "/Resources:$.Resources.WaylandServer.Keymaps.gb";
+  const char *socket_name;
+
+  read_screen();
+  keymap_load(keymap);
+  /* Where clients find the socket (Doc.Plans.Wayland 5.2): in memory,
+   * open to everyone, the clients' uids seen by SO_PEERCRED. */
+  (void)mkdir(RUNTIME_DIR, 0755);
+  (void)chmod(RUNTIME_DIR, 0755);
+  setenv("XDG_RUNTIME_DIR", RUNTIME_DIR, 1);
+  if ((display = wl_display_create()) == NULL) {
+    say("no display");
+    return 1;
+  }
+  if ((socket_name = wl_display_add_socket_auto(display)) == NULL) {
+    say("no socket in %s: errno %d", RUNTIME_DIR, errno);
+    return 1;
+  }
+  {
+    char path[128];
+
+    snprintf(path, sizeof path, "%s/%s", RUNTIME_DIR, socket_name);
+    (void)chmod(path, 0666);
+    say("listening on %s (WAYLAND_DISPLAY=%s), screen %dx%d", path, path, (int)screen_w,
+        (int)screen_h);
+  }
+  wl_display_add_client_created_listener(display, &created);
+  wl_global_create(display, &wl_compositor_interface, 5, NULL, bind_compositor);
+  wl_global_create(display, &wl_subcompositor_interface, 1, NULL, bind_subcompositor);
+  wl_global_create(display, &wl_shm_interface, 1, NULL, bind_shm);
+  wl_global_create(display, &xdg_wm_base_interface, 3, NULL, bind_wm);
+  wl_global_create(display, &zxdg_decoration_manager_v1_interface, 1, NULL, bind_decoman);
+  wl_global_create(display, &wl_seat_interface, 7, NULL, bind_seat);
+  wl_global_create(display, &wl_output_interface, 4, NULL, bind_output);
+  wl_display_run(display);
+  wl_display_destroy(display);
+  return 0;
+}

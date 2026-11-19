@@ -145,9 +145,41 @@ static long dont_need(unsigned long at, unsigned long length)
 	return 0;
 }
 
+/* memfd_create: a file in /dev/shm (RAMFS, in memory), made, unlinked and
+ * given back, as shared anonymous memory is above: an object nobody can
+ * name, as Linux's is.  MFD_CLOEXEC is honoured; MFD_ALLOW_SEALING is
+ * accepted, and sealing itself (F_ADD_SEALS) refused, which programs that
+ * ask for it (libwayland, Wayland clients) tolerate (Doc.Plans.Wayland 4). */
+static long memfd(const char *what, unsigned flags)
+{
+	static volatile int made;
+	char name[96];
+	long fd;
+	struct timespec ts;
+
+	if (flags & ~(unsigned)(MFD_CLOEXEC | MFD_ALLOW_SEALING)) return -EINVAL;
+	for (int tries = 0; ; tries++) {
+		int k = __atomic_add_fetch(&made, 1, __ATOMIC_RELAXED);
+		__riscos_sys_time(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&ts, 0, 0, 0, 0);
+		snprintf(name, sizeof name, "/dev/shm/memfd-%.32s-%ld-%d-%ld", what ? what : "",
+		         __riscos_tid(), k, (long)ts.tv_nsec);
+		for (char *p = name + 9; *p; p++)
+			if (*p == '/' || *p <= ' ') *p = '_';
+		fd = __riscos_sys_file(SYS_openat, AT_FDCWD, (long)name,
+		                       O_RDWR | O_CREAT | O_EXCL | ((flags & MFD_CLOEXEC) ? O_CLOEXEC : 0),
+		                       0600, 0, 0);
+		if (fd >= 0) break;
+		if (fd != -EEXIST || tries == 16) return fd == -EEXIST ? -ENOMEM : fd;
+	}
+	(void)__riscos_sys_dir(SYS_unlinkat, AT_FDCWD, (long)name, 0, 0, 0, 0);
+	return fd;
+}
+
 hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, long f)
 {
 	switch (n) {
+	case SYS_memfd_create:
+		return memfd((const char *)a, (unsigned)b);
 	case SYS_mmap: {
 		long locked = __riscos_mlock_map((unsigned long)b, d);   /* sys_mlock.c */
 		if (locked < 0) return locked;
