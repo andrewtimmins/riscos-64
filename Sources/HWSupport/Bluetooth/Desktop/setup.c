@@ -110,7 +110,7 @@ static void read_settings(bool defaults)
 {
   static uint8_t buf[ROWS * ENTRY];
   long           n = 0, on = 1;
-  char           line[100], none[40];
+  char           line[100], none[40], yours[24];
 
   if (!defaults)
     (void)_swix(Bluetooth_Power, _IN(0) | _OUT(0), -1L, &on);
@@ -124,8 +124,11 @@ static void read_settings(bool defaults)
       const uint8_t *e = buf + i * ENTRY;
       memcpy(addrs[i], e, 6);
       used[i] = true;
-      snprintf(line, sizeof line, "%02X:%02X:%02X:%02X:%02X:%02X  %s", e[5], e[4], e[3], e[2],
-               e[1], e[0], (const char *)e + 16);
+      /* Entry byte 12 bit 0: kept in the logged-in person's Choices, not
+       * the machine's (Doc.Interface.Bluetooth). */
+      snprintf(line, sizeof line, "%02X:%02X:%02X:%02X:%02X:%02X  %s%s%s", e[5], e[4], e[3], e[2],
+               e[1], e[0], (const char *)e + 16, (e[12] & 1u) ? "  " : "",
+               (e[12] & 1u) ? text("Yours:(yours only)", yours, sizeof yours) : "");
     } else {
       line[0] = '\0';
       if (i == 0 && n == 0)

@@ -33,6 +33,7 @@
 #include "l2cap.h"
 #include "store.h"
 #include "storeline.h"
+#include "storeset.h"
 #include "crypto.h"
 #include "le.h"
 #include "smp.h"
@@ -1811,6 +1812,162 @@ static void test_hog_report_mode(void)
   le_bonded = false;
 }
 
+/* --- where pairings are kept (c.storeset) ---------------------------------- */
+
+static unsigned moved_n;
+static void note_moved(const bdaddr_t *a, void *arg) { (void)a; (void)arg; moved_n++; }
+
+static bool text_has(const char *text, const char *addr)
+{
+  return strstr(text, addr) != NULL;
+}
+
+/* A system device (keyboard, mouse) is the machine's; a personal one
+ * (headphones) the person's; what was in the person's file before
+ * 19/11/2026 moves to the machine's, and leaves the person's only once
+ * the machine's has been read back with the same key. */
+static void test_store_places(void)
+{
+  static storeset_t s, back;
+  static char       text[4096], mtext[4096], utext[4096];
+  paired_t          p;
+  lebond_t          b;
+  unsigned          dirty;
+
+  memset(&p, 0, sizeof p);
+  p.cod[0] = 0x40; p.cod[1] = 0x25; p.cod[2] = 0x00;      /* 002540 keyboard */
+  CHECK(storeset_br_system(&p), "store: a BR/EDR keyboard (major class Peripheral) is a system device");
+  p.cod[0] = 0x04; p.cod[1] = 0x04; p.cod[2] = 0x24;      /* 240404 headphones */
+  CHECK(!storeset_br_system(&p), "store: headphones (major class Audio/Video) are not");
+  p.hid = HID_KNOWN | HID_A2DP_SINK;
+  CHECK(!storeset_br_system(&p), "store: an audio sink with its stream configured is not");
+  p.cod[0] = 0x0C; p.cod[1] = 0x42; p.cod[2] = 0x5A;      /* phone */
+  p.hid = 0;
+  CHECK(!storeset_br_system(&p), "store: a phone is not");
+  p.hid = HID_KNOWN | HID_NORMALLY_CONNECTABLE;
+  CHECK(storeset_br_system(&p), "store: a device whose HID record was read is");
+  memset(&b, 0, sizeof b);
+  b.appearance = 0x03C2;
+  CHECK(storeset_le_system(&b), "store: an LE mouse (appearance &03C2) is a system device");
+  b.appearance = 0x03C4;
+  CHECK(storeset_le_system(&b), "store: an LE gamepad (appearance &03C4) is");
+  b.appearance = 0x0941;
+  CHECK(!storeset_le_system(&b), "store: an LE earbud (appearance &0941) is not");
+  b.hid = HID_KNOWN;
+  CHECK(storeset_le_system(&b), "store: an LE device with a HID service found is");
+  CHECK(storeset_place(true, true) == STORE_MACHINE && storeset_place(false, false) == STORE_MACHINE &&
+        storeset_place(false, true) == STORE_USER,
+        "store: new pairings: system devices and anything at the log-in window the machine's, the rest the person's");
+
+  /* The board's files as they were: the machine's from 16/11 with the
+   * keyboard and headphones, the person's from 19/11 with the keyboard
+   * paired again (a new key), the mouse and an LE keyboard. */
+  memset(&s, 0, sizeof s);
+  snprintf(text, sizeof text,
+           "75:05:03:15:59:07 00112233445566778899AABBCCDDEEFF 4 402500 Bluetooth 3.0 Keyboard\n"
+           "00:16:94:2D:64:2A 0F0E0D0C0B0A09080706050403020100 4 040424 hid=36 HD 4.50BTNC\n");
+  dirty = storeset_read(&s, text, STORE_MACHINE);
+  CHECK(dirty == 0 && storeset_find(&s, &(bdaddr_t){ { 0x07, 0x59, 0x15, 0x03, 0x05, 0x75 } }) != NULL,
+        "store: the machine's file read, nothing to write");
+  snprintf(text, sizeof text,
+           "75:05:03:15:59:07 FFEEDDCCBBAA99887766554433221100 5 402500 hid=6 Bluetooth 3.0 Keyboard\n"
+           "DC:2C:26:B1:15:43 A0A1A2A3A4A5A6A7A8A9AAABACADAEAF 4 802500 BM30X mouse\n"
+           "CC:62:00:E0:96:9B B0B1B2B3B4B5B6B7B8B9BABBBCBDBEBF 4 0C425A HONOR Magic V5\n"
+           "LE 11:22:33:44:55:66 1 C0C1C2C3C4C5C6C7C8C9CACBCCCDCECF 0 0000000000000000 16 1 - 03C1 hid=12 LE Keyboard\n");
+  dirty = storeset_read(&s, text, STORE_USER);
+  dirty |= storeset_settle(&s);
+  CHECK(dirty & STORE_DIRTY_MACHINE, "store: log-in: the person's keyboard, mouse and LE keyboard to be moved");
+  {
+    paired_t *k = storeset_find(&s, &(bdaddr_t){ { 0x07, 0x59, 0x15, 0x03, 0x05, 0x75 } });
+    paired_t *m = storeset_find(&s, &(bdaddr_t){ { 0x43, 0x15, 0xB1, 0x26, 0x2C, 0xDC } });
+    paired_t *ph = storeset_find(&s, &(bdaddr_t){ { 0x9B, 0x96, 0xE0, 0x00, 0x62, 0xCC } });
+    lebond_t *lk = storeset_le_find(&s, &(bdaddr_t){ { 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 } });
+    CHECK(k != NULL && k->key[0] == 0xFF && k->where == (STORE_MACHINE | STORE_IN_USER),
+          "store: the keyboard paired again: the person's newer key wins, for the machine, kept in theirs until confirmed");
+    CHECK(m != NULL && m->where == (STORE_MACHINE | STORE_IN_USER), "store: the mouse moves to the machine's");
+    CHECK(lk != NULL && lk->where == (STORE_MACHINE | STORE_IN_USER), "store: the LE keyboard moves to the machine's");
+    CHECK(ph != NULL && ph->where == STORE_USER, "store: the phone stays the person's");
+  }
+  storeset_text(&s, STORE_MACHINE, mtext, sizeof mtext);
+  storeset_text(&s, STORE_USER, utext, sizeof utext);
+  CHECK(text_has(mtext, "75:05:03:15:59:07 FFEEDDCC") && text_has(mtext, "DC:2C:26:B1:15:43") &&
+        text_has(mtext, "LE 11:22:33:44:55:66") && text_has(mtext, "00:16:94:2D:64:2A") &&
+        !text_has(mtext, "CC:62:00:E0:96:9B"),
+        "store: the machine's file: keyboard (new key), mouse, LE keyboard, and the headphones it had; not the phone");
+  CHECK(text_has(utext, "75:05:03:15:59:07") && text_has(utext, "DC:2C:26:B1:15:43") &&
+        text_has(utext, "LE 11:22:33:44:55:66") && text_has(utext, "CC:62:00:E0:96:9B"),
+        "store: the person's file keeps the moved devices until the machine's reads back");
+
+  /* The machine's file read back, but with the mouse missing (a short
+   * write): the mouse stays in the person's file. */
+  memset(&back, 0, sizeof back);
+  {
+    char copy[4096], *m = strstr(mtext, "DC:2C:26:B1:15:43");
+    size_t before = (size_t)(m - mtext);
+    char  *after = strchr(m, '\n') + 1;
+    snprintf(copy, sizeof copy, "%.*s%s", (int)before, mtext, after);
+    (void)storeset_read(&back, copy, STORE_MACHINE);
+  }
+  moved_n = 0;
+  dirty = storeset_confirm(&s, &back, note_moved, NULL);
+  storeset_text(&s, STORE_USER, utext, sizeof utext);
+  CHECK(dirty == STORE_DIRTY_USER && moved_n == 2, "store: read back: the keyboard and LE keyboard confirmed");
+  CHECK(!text_has(utext, "75:05:03:15:59:07") && !text_has(utext, "LE 11:22:33:44:55:66") &&
+        text_has(utext, "DC:2C:26:B1:15:43") && text_has(utext, "CC:62:00:E0:96:9B"),
+        "store: the person's file: confirmed devices gone, the unconfirmed mouse and the phone kept");
+  memset(&back, 0, sizeof back);
+  (void)storeset_read(&back, mtext, STORE_MACHINE);
+  moved_n = 0;
+  (void)storeset_confirm(&s, &back, note_moved, NULL);
+  storeset_text(&s, STORE_USER, utext, sizeof utext);
+  CHECK(moved_n == 1 && !text_has(utext, "DC:2C:26:B1:15:43") && text_has(utext, "CC:62:00:E0:96:9B"),
+        "store: the next write confirms the mouse too; the person's file has only the phone");
+
+  /* Log-off: the phone put away, the machine's devices stay. */
+  CHECK(storeset_drop_user(&s) == 1, "store: log-off puts away one pairing (the phone)");
+  CHECK(storeset_find(&s, &(bdaddr_t){ { 0x9B, 0x96, 0xE0, 0x00, 0x62, 0xCC } }) == NULL &&
+        storeset_find(&s, &(bdaddr_t){ { 0x07, 0x59, 0x15, 0x03, 0x05, 0x75 } }) != NULL &&
+        storeset_le_find(&s, &(bdaddr_t){ { 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 } }) != NULL,
+        "store: at the log-in window: the keyboards and mouse still known, the phone not");
+
+  /* Log-in again with the old person's file (the moved lines already
+   * gone): nothing more to move; and a person's file still holding a
+   * machine device with the same key is confirmed and emptied. */
+  snprintf(text, sizeof text,
+           "CC:62:00:E0:96:9B B0B1B2B3B4B5B6B7B8B9BABBBCBDBEBF 4 0C425A HONOR Magic V5\n"
+           "DC:2C:26:B1:15:43 A0A1A2A3A4A5A6A7A8A9AAABACADAEAF 4 802500 BM30X mouse\n");
+  dirty = storeset_read(&s, text, STORE_USER);
+  dirty |= storeset_settle(&s);
+  CHECK(dirty == STORE_DIRTY_MACHINE &&
+        storeset_find(&s, &(bdaddr_t){ { 0x43, 0x15, 0xB1, 0x26, 0x2C, 0xDC } })->where == (STORE_MACHINE | STORE_IN_USER),
+        "store: a leftover copy of a machine device in the person's file: marked, removed once confirmed");
+
+  /* A device learnt to be HID after pairing (an LE bond made before its
+   * HID service was found) moves from the person's file to the machine's. */
+  memset(&s, 0, sizeof s);
+  snprintf(text, sizeof text,
+           "LE 11:22:33:44:55:77 1 D0D1D2D3D4D5D6D7D8D9DADBDCDDDEDF 0 0000000000000000 16 1 - 0000 hid=0 New\n");
+  (void)storeset_read(&s, text, STORE_USER);
+  CHECK(storeset_settle(&s) == 0, "store: an LE bond with nothing known of it stays the person's");
+  storeset_le_find(&s, &(bdaddr_t){ { 0x77, 0x55, 0x44, 0x33, 0x22, 0x11 } })->hid = HID_KNOWN;
+  CHECK(storeset_settle(&s) == STORE_DIRTY_MACHINE &&
+        storeset_le_find(&s, &(bdaddr_t){ { 0x77, 0x55, 0x44, 0x33, 0x22, 0x11 } })->where == (STORE_MACHINE | STORE_IN_USER),
+        "store: once its HID service is found it moves to the machine's");
+  /* A keyboard paired before !Boot set Choices: the file's older line for
+   * it does not replace the new key, and the file is written again. */
+  memset(&s, 0, sizeof s);
+  snprintf(text, sizeof text, "75:05:03:15:59:07 FFEEDDCCBBAA99887766554433221100 5 402500 Keyboard\n");
+  memset(&back, 0, sizeof back);
+  (void)storeset_read(&back, text, STORE_MACHINE);
+  s.pairs[0] = back.pairs[0];
+  s.pairs[0].key[0] = 0x11;
+  CHECK(storeset_read(&s, text, STORE_MACHINE) == STORE_DIRTY_MACHINE && s.pairs[0].key[0] == 0x11,
+        "store: a pairing made before the machine's file was read is kept over the file's");
+  CHECK(storeset_dirty_of(STORE_MACHINE | STORE_IN_USER) == (STORE_DIRTY_MACHINE | STORE_DIRTY_USER) &&
+        storeset_dirty_of(STORE_USER) == STORE_DIRTY_USER && storeset_dirty_of(STORE_MACHINE) == STORE_DIRTY_MACHINE,
+        "store: forgetting rewrites the file (or both files) the device was in");
+}
+
 int main(void)
 {
   test_crypto();
@@ -1837,6 +1994,7 @@ int main(void)
   test_le_connect_ends();
   test_att_server();
   test_hog_report_mode();
+  test_store_places();
   printf("Bluetooth host tests: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

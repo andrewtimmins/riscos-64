@@ -136,7 +136,7 @@ enum { ROW_IDLE, ROW_CONNECTING, ROW_PAIRING, ROW_SETTING_UP, ROW_READY, ROW_FAI
 #define PAIRABLE(r) (!((r).flags & 1u) || (r).state == ROW_LOST)
 
 typedef struct {
-  uint8_t  addr[6], cod[3], flags, state;
+  uint8_t  addr[6], cod[3], flags, state, kept;   /* kept: entry byte 12, bit 0 the person's own */
   int8_t   rssi;
   char     name[48];
   bool     used;
@@ -382,6 +382,7 @@ static void refresh_rows(void)
       memcpy(now[n].cod, buf + i * ENTRY + 6, 3);
       now[n].flags = buf[i * ENTRY + 9];
       now[n].state = buf[i * ENTRY + 11];
+      now[n].kept = buf[i * ENTRY + 12];
       snprintf(now[n].name, sizeof now[n].name, "%s", (char *)buf + i * ENTRY + 16);
       now[n].used = true;
     }
@@ -429,6 +430,8 @@ static void refresh_rows(void)
         text("SMouse:mouse in use", st, sizeof st, NULL);
       else if (now[i].flags & 2u)
         text("SConn:connected", st, sizeof st, NULL);
+      else if ((now[i].flags & 1u) && (now[i].kept & 1u))
+        text("SPairedU:paired: yours only", st, sizeof st, NULL);
       else if (now[i].flags & 1u)
         text("SPaired:paired", st, sizeof st, NULL);
       else
