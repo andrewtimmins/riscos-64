@@ -762,7 +762,7 @@ static void le_in(leconn_t *c, uint16_t cid, const uint8_t *d, size_t n)
 
 static leconn_t *le_connection_complete(uint16_t handle, const leaddr_t *a)
 {
-  uint8_t e[19];
+  uint8_t e[18];                            /* 7.7.65.1: 18 bytes after the subevent code */
   memset(e, 0, sizeof e);
   e[0] = 0; put16(e + 1, handle); e[3] = 0; e[4] = a->type; memcpy(e + 5, a->addr.b, 6);
   put16(e + 11, 0x18); put16(e + 13, 0); put16(e + 15, 0x2A);
@@ -1563,6 +1563,60 @@ static void test_sdp_browse(void)
   l2cap_reset();
 }
 
+/* The connection attempt's ends: an LE Connection Complete exactly as
+ * 7.7.65.1 lays it out (18 bytes after the subevent code: what the
+ * BCM4345C0 sends, and what kint52 dropped for wanting 19), a Create
+ * Connection the chip refuses in its Command Status, and a 20 s attempt
+ * cancelled with nothing pending. */
+static void test_le_connect_ends(void)
+{
+  leaddr_t           a = { { { 0x0A, 0xF4, 0x9C, 0xC0, 0x88, 0xE7 } }, 1 };
+  uint8_t            e[18], p[LE_CREATE_CONN_LEN];
+  le_conn_complete_t cc;
+  bdaddr_t           got;
+
+  memset(e, 0, sizeof e);
+  put16(e + 1, 0x0040); e[4] = 1; memcpy(e + 5, a.addr.b, 6); put16(e + 15, 0x2A);
+  CHECK(le_parse_conn_complete(e, 18, &cc) && cc.status == 0 && cc.handle == 0x0040 && cc.peer.type == 1 &&
+        bt_addr_equal(&cc.peer.addr, &a.addr) && cc.timeout == 0x2A,
+        "LE: an 18-byte Connection Complete is read");
+  CHECK(!le_parse_conn_complete(e, 17, &cc), "LE: a 17-byte one is not");
+  le_create_conn_params(&a, p);
+  CHECK(p[5] == 1 && memcmp(p + 6, a.addr.b, 6) == 0 && p[12] == 0 && get16(p + 17) == 0 &&
+        (uint32_t)get16(p + 19) * 8u > (1u + get16(p + 17)) * get16(p + 15) * 2u,
+        "LE: Create Connection: random peer address, supervision timeout over twice the interval");
+
+  /* refused in the Command Status */
+  cmd_count = 0;
+  CHECK(hog_pair_start(&a), "HOG: a pairing starts");
+  le_command_status(0x200D, 0x0C);
+  CHECK(le_by_addr(&a.addr) == NULL && hog_job(&got, NULL, 0) == JOB_FAILED,
+        "LE: a refused Create Connection frees the attempt and fails the pairing");
+
+  /* the 20 s, a cancel, and no Connection Complete for it */
+  CHECK(hog_pair_start(&a), "HOG: a pairing starts again");
+  cmd_count = 0;
+  fake_now += 21000000ull;
+  le_after_pump();
+  CHECK(cmd_find(0x200E) >= 0, "LE: no answer in 20 s: Create Connection Cancel");
+  fake_now += 3000000ull;
+  le_after_pump();
+  CHECK(le_by_addr(&a.addr) == NULL && hog_job(NULL, NULL, 0) == JOB_FAILED,
+        "LE: a cancel nothing answers frees the attempt after 2 s");
+
+  /* and the cancel answered as the spec says: status &02 */
+  CHECK(hog_pair_start(&a), "HOG: a pairing starts a third time");
+  fake_now += 21000000ull;
+  le_after_pump();
+  memset(e, 0, sizeof e);
+  e[0] = 0x02;
+  le_event(0x01, e, sizeof e);
+  CHECK(le_by_addr(&a.addr) == NULL && hog_job(NULL, NULL, 0) == JOB_FAILED,
+        "LE: Connection Complete status &02 after the cancel ends the attempt");
+  fake_now += 3000000ull;
+  le_after_pump();
+}
+
 int main(void)
 {
   test_crypto();
@@ -1586,6 +1640,7 @@ int main(void)
   test_le_pair_legacy_and_hog();
   test_le_pair_sc();
   test_le_reconnect();
+  test_le_connect_ends();
   printf("Bluetooth host tests: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }
