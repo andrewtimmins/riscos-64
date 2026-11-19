@@ -109,9 +109,9 @@ int riscos64_pty_allocate(int *ptyfd, int *ttyfd, char *namebuf, int namebuflen)
     return 0;
   *ptyfd = (int)pair[0];
   *ttyfd = (int)pair[1];
-  /* The kernel's terminals have numbers, not names in /dev; this is what
-   * SSH_TTY says. */
-  snprintf(namebuf, (size_t)namebuflen, "terminal%ld", which);
+  /* /dev/pts/<n> is the kernel's terminal n (Kernel c.osdescriptor,
+   * OS_Descriptor 30, PtyNumber): SSH_TTY and tty(1) agree. */
+  snprintf(namebuf, (size_t)namebuflen, "/dev/pts/%ld", which);
   return 1;
 }
 
