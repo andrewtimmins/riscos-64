@@ -69,8 +69,11 @@ static long map(long where, long length, long protect, long flags, long fd, long
 		(void)vm(VM_RELEASE, where, length, 0, 0, 0, 0, NULL);
 	if (!(flags & MAP_ANONYMOUS)) {
 		if (offset & 4095) return -EINVAL;
+		/* MAP_POPULATE is OS_VM's bit 2: the pages now, not as touched
+		 * (musl's loader asks it for a library's data). */
 		if ((e = vm(VM_MAPFILE, where, length, protect, fd, offset,
-		            (fixed ? 1 : 0) | ((flags & MAP_TYPE) != MAP_PRIVATE ? 2 : 0), out)) < 0)
+		            (fixed ? 1 : 0) | ((flags & MAP_TYPE) != MAP_PRIVATE ? 2 : 0) |
+		            ((flags & MAP_POPULATE) ? 4 : 0), out)) < 0)
 			return e;
 		return out[0];
 	}

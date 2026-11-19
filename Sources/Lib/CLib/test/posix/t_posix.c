@@ -1,7 +1,7 @@
 /* posix: what libc-test found missing (Sources.Lib.CLib ReadMe): "." and
  * "..", a relative chdir and getcwd, /tmp, /dev/null, /dev/zero and
  * /dev/shm, futimens with UTIME_NOW and UTIME_OMIT, setrlimit kept and
- * RLIMIT_NOFILE enforced, and SOCK_CLOEXEC. */
+ * RLIMIT_NOFILE enforced, SOCK_CLOEXEC, and MAP_POPULATE. */
 #include "common.h"
 #include <errno.h>
 #include <sys/mman.h>
@@ -160,6 +160,29 @@ int main(int argc, char **argv)
 	CHECK(s >= 0 && fcntl(s, F_GETFD) == 0);
 	if (s >= 0) close(s);
 	printf("cloexec: done\n");
+
+	/* MAP_POPULATE (OS_VM 6 R6 bit 2): a private writable mapping has its
+	 * own copy of each page before mmap returns, so a later write through
+	 * the descriptor is not seen in it; without the flag the page is
+	 * filled from the file when first touched, and is. */
+	for (int populate = 0; populate < 2; populate++) {
+		char *map;
+		fd = open("populate", O_RDWR | O_CREAT | O_TRUNC, 0644);
+		CHECK(fd >= 0 && write(fd, "abcdefgh", 8) == 8);
+		map = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+		           MAP_PRIVATE | (populate ? MAP_POPULATE : 0), fd, 0);
+		CHECK(map != MAP_FAILED);
+		CHECK(pwrite(fd, "Z", 1, 3) == 1);
+		if (map != MAP_FAILED) {
+			CHECK(map[0] == 'a' && map[3] == (populate ? 'd' : 'Z'));
+			map[0] = 'Q';
+			CHECK(pread(fd, buffer, 1, 0) == 1 && buffer[0] == 'a');
+			CHECK(munmap(map, 4096) == 0);
+		}
+		close(fd);
+		CHECK(unlink("populate") == 0);
+	}
+	printf("populate: done\n");
 
 	return test_end("t_posix");
 }
