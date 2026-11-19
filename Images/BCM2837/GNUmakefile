@@ -78,6 +78,8 @@ RAMFS    := ../../Sources/FileSys/RAMFS
 # The pipe filing system (BuildSys Components.ROOL.BCM2835:99), with the
 # other filing systems here.
 PIPEFS   := ../../Sources/FileSys/PipeFS
+# /proc (Doc.Plans.UnixEnv 2), POSIX names only.
+PROCFS   := ../../Sources/FileSys/ProcFS
 # Free, the free space display, with the filing systems as in 32-bit RISC
 # OS's ROM (BuildSys Components.ROOL.BCM2835Pico:75, after ADFS and RamFS
 # and before SCSIFS and SDFS): FatFS registers with it when it starts, as
@@ -188,7 +190,7 @@ NETTIME  := ../../Sources/Networking/NetTime
 VNCSERVER := ../../Sources/Networking/VNCServer
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
-            $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(FREE)/$(WORK)/Free \
+            $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
             $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(BCMVIDEO)/$(WORK)/BCMVideo $(VIDEOCORE)/$(WORK)/VideoCore \
             $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(SOUNDMODS) \
@@ -219,6 +221,7 @@ components:
 	@$(MAKE) -s -C $(TERRUK)
 	@$(MAKE) -s -C $(RAMFS)
 	@$(MAKE) -s -C $(PIPEFS)
+	@$(MAKE) -s -C $(PROCFS)
 	@$(MAKE) -s -C $(FREE)
 	@$(MAKE) -s -C $(OBEY)
 	@$(MAKE) -s -C $(BOOTCMDS)
