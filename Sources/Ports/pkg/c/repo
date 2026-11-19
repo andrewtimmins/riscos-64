@@ -1,0 +1,564 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* repo.c: repositories, signed indexes, fetching (repo.h). */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <curl/curl.h>
+
+#include "archive.h"
+#include "context.h"
+#include "repo.h"
+
+#define INDEX_MAX (64u << 20)     /* a fetched Index, compressed */
+#define INDEX_TEXT_MAX (512u << 20)
+#define PACKAGE_MAX (4ull << 30)
+
+/* --- repositories ---------------------------------------------------- */
+
+int repos_load(repolist_t *rl)
+{
+  memset(rl, 0, sizeof *rl);
+  char *rel = xasprintf("%s/repositories", etcdir());
+  strlist_t lines = {0};
+  int r = list_load(rel, &lines);
+  free(rel);
+  if (r == 0 && lines.n == 0 && g.user) {
+    /* A person's own list, else the machine's. */
+    char *path = xasprintf("%s/etc/pkg/repositories", g.root);
+    buf_t b = {0};
+    if (read_file_r(path, &b, 1u << 20) == 0) sl_split(&lines, b.s, "\n");
+    buf_free(&b);
+    free(path);
+    size_t j = 0;
+    for (size_t i = 0; i < lines.n; i++) {
+      char *s = lines.v[i];
+      while (*s == ' ' || *s == '\t') s++;
+      if (*s == '#' || !*s) free(lines.v[i]);
+      else lines.v[j++] = lines.v[i];
+    }
+    lines.n = j;
+  }
+  for (size_t i = 0; i < lines.n; i++) {
+    repo_t rp_ = {0};
+    sl_split(&rp_.urls, lines.v[i], " \t");
+    if (!rp_.urls.n) continue;
+    for (size_t k = 0; k < rp_.urls.n; k++) {
+      size_t n = strlen(rp_.urls.v[k]);
+      while (n > 1 && rp_.urls.v[k][n - 1] == '/') rp_.urls.v[k][--n] = 0;
+    }
+    unsigned char h[32];
+    sha_mem(rp_.urls.v[0], strlen(rp_.urls.v[0]), h);
+    char hx[65];
+    hex_of(h, 32, hx);
+    hx[16] = 0;
+    rp_.id = xstrdup(hx);
+    rl->r = xrealloc(rl->r, (rl->n + 1) * sizeof *rl->r);
+    rl->r[rl->n++] = rp_;
+  }
+  sl_free(&lines);
+  return r;
+}
+
+void repos_free(repolist_t *rl)
+{
+  for (size_t i = 0; i < rl->n; i++) {
+    free(rl->r[i].id);
+    free(rl->r[i].name);
+    sl_free(&rl->r[i].urls);
+    para_free(&rl->r[i].header);
+  }
+  free(rl->r);
+  memset(rl, 0, sizeof *rl);
+}
+
+void keys_load(keyring_t *k)
+{
+  char *rel = xasprintf("%s/keys", etcdir());
+  char *d = rp(rel);
+  keyring_load_dir(k, d);
+  free(d);
+  free(rel);
+  if (g.user) {
+    d = rp("etc/pkg/keys");
+    keyring_load_dir(k, d);
+    free(d);
+  }
+  d = rp("usr/share/pkg/keys");
+  keyring_load_dir(k, d);
+  free(d);
+}
+
+/* --- fetching -------------------------------------------------------- */
+
+static const char *file_url(const char *url)
+{
+  if (!strncmp(url, "file://", 7)) return url + 7;
+  if (!strncmp(url, "file:", 5)) return url + 5;
+  if (url[0] == '/') return url;
+  return NULL;
+}
+
+typedef struct {
+  int                 fd;
+  unsigned long long  got, limit;
+  int                 over;
+} sink_t;
+
+static size_t curl_write(char *p, size_t s, size_t n, void *u)
+{
+  sink_t *k = u;
+  size_t len = s * n;
+  if (k->got + len > k->limit) {
+    k->over = 1;
+    return 0;
+  }
+  size_t done = 0;
+  while (done < len) {
+    ssize_t w = write(k->fd, p + done, len - done);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      return 0;
+    }
+    done += (size_t)w;
+  }
+  k->got += len;
+  return len;
+}
+
+static int curl_ready;
+
+int fetch(const char *url, const char *dest, unsigned long long limit, char *errbuf)
+{
+  unlink(dest);
+  int fd = open(dest, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    snprintf(errbuf, 200, "cannot make %.120s: %s", dest, strerror(errno));
+    return -1;
+  }
+  const char *local = file_url(url);
+  int r = 0;
+  if (local) {
+    int in = open(local, O_RDONLY | O_CLOEXEC);
+    if (in < 0) {
+      snprintf(errbuf, 200, "%.120s: %s", local, strerror(errno));
+      r = -1;
+    } else {
+      sink_t k = { fd, 0, limit, 0 };
+      char tmp[65536];
+      for (;;) {
+        ssize_t n = read(in, tmp, sizeof tmp);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+          snprintf(errbuf, 200, "%.120s: %s", local, strerror(errno));
+          r = -1;
+          break;
+        }
+        if (n == 0) break;
+        if (curl_write(tmp, 1, (size_t)n, &k) != (size_t)n) {
+          snprintf(errbuf, 200, "%s", k.over ? "it is larger than it should be"
+                                             : "cannot write the copy");
+          r = -1;
+          break;
+        }
+      }
+      close(in);
+    }
+  } else if (!strncmp(url, "http://", 7) || !strncmp(url, "https://", 8)) {
+    if (!curl_ready) {
+      curl_global_init(CURL_GLOBAL_DEFAULT);
+      curl_ready = 1;
+    }
+    CURL *c = curl_easy_init();
+    if (!c) {
+      snprintf(errbuf, 200, "libcurl will not start");
+      r = -1;
+    } else {
+      sink_t k = { fd, 0, limit, 0 };
+      char cerr[CURL_ERROR_SIZE] = "";
+      curl_easy_setopt(c, CURLOPT_URL, url);
+      curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_write);
+      curl_easy_setopt(c, CURLOPT_WRITEDATA, &k);
+      curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
+      curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+      curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+      curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
+      curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#endif
+      curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 30L);
+      curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
+      curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 60L);
+      curl_easy_setopt(c, CURLOPT_ERRORBUFFER, cerr);
+      curl_easy_setopt(c, CURLOPT_USERAGENT, "pkg (RiscOS-64)");
+      curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+      CURLcode cc = curl_easy_perform(c);
+      if (cc != CURLE_OK) {
+        snprintf(errbuf, 200, "%.190s", k.over ? "it is larger than it should be"
+                                           : (*cerr ? cerr : curl_easy_strerror(cc)));
+        r = -1;
+      }
+      curl_easy_cleanup(c);
+    }
+  } else {
+    snprintf(errbuf, 200, "%.100s is not an http:, https: or file: URL", url);
+    r = -1;
+  }
+  if (xfsync(fd) < 0 && r == 0) {
+    snprintf(errbuf, 200, "cannot write %.120s: %s", dest, strerror(errno));
+    r = -1;
+  }
+  close(fd);
+  if (r < 0) unlink(dest);
+  return r;
+}
+
+/* --- indexes --------------------------------------------------------- */
+
+static char *index_dir(const repo_t *r)
+{
+  char *rel = xasprintf("%s/index/%s", cachedir(), r->id);
+  char *d = rp(rel);
+  free(rel);
+  return d;
+}
+
+typedef struct {
+  long long date, until;
+  para_t    header;
+  pkglist_t pkgs;
+} index_t;
+
+static void index_free(index_t *x)
+{
+  para_free(&x->header);
+  pl_free(&x->pkgs, 1);
+}
+
+/* raw: Index's bytes as fetched; sigb: Index.sig's.  Checked before a
+ * byte of the index is parsed. */
+static int index_check(repo_t *r, const buf_t *raw, const buf_t *sigb, const keyring_t *k,
+                       int want_pkgs, index_t *x, char *errbuf)
+{
+  memset(x, 0, sizeof *x);
+  unsigned char sig[64];
+  if (sig_parse((unsigned char *)sigb->s, sigb->n, sig) < 0) {
+    snprintf(errbuf, 200, "Index.sig is not a signature");
+    return -1;
+  }
+  if (!k->n) {
+    snprintf(errbuf, 200, "there are no trusted keys in /%s/keys", etcdir());
+    return -1;
+  }
+  int ki = sig_verify(k, sig, raw->s, raw->n);
+  if (ki < 0) {
+    snprintf(errbuf, 200, "the index's signature is not from a trusted key");
+    return -1;
+  }
+  buf_t text = {0};
+  const buf_t *t = raw;
+  if (xz_magic(raw->s, raw->n)) {
+    char e[160];
+    if (xz_decode_mem(raw->s, raw->n, &text, INDEX_TEXT_MAX, e) < 0) {
+      snprintf(errbuf, 200, "the index: %s", e);
+      buf_free(&text);
+      return -1;
+    }
+    t = &text;
+  }
+  size_t pos = 0;
+  char e[200];
+  int pr = para_parse(t->s, t->n, &pos, &x->header, e);
+  if (pr != 1) {
+    snprintf(errbuf, 200, "the index has no header: %.160s", pr < 0 ? e : "it is empty");
+    buf_free(&text);
+    return -1;
+  }
+  const char *name = para_get(&x->header, "Repository");
+  const char *date = para_get(&x->header, "Date");
+  const char *until = para_get(&x->header, "Valid-Until");
+  const char *key = para_get(&x->header, "Key");
+  if (!name || !date || (x->date = parse_iso_date(date)) < 0) {
+    snprintf(errbuf, 200, "the index's header has no Repository or Date");
+    goto bad;
+  }
+  x->until = until ? parse_iso_date(until) : -1;
+  if (until && x->until < 0) {
+    snprintf(errbuf, 200, "the index's Valid-Until is not a date");
+    goto bad;
+  }
+  if (key && strcasecmp(key, k->k[ki].fpr) != 0) {
+    snprintf(errbuf, 200, "the index names key %.16s but was signed by %.16s", key, k->k[ki].fpr);
+    goto bad;
+  }
+  free(r->name);
+  r->name = xstrdup(name);
+  para_copy(&r->header, &x->header);
+  if (want_pkgs) {
+    para_t p = {0};
+    for (;;) {
+      pr = para_parse(t->s, t->n, &pos, &p, e);
+      if (pr == 0) break;
+      if (pr < 0) {
+        snprintf(errbuf, 200, "the index: %.180s", e);
+        goto bad;
+      }
+      pkg_t *pk = xcalloc(1, sizeof *pk);
+      if (pkg_from_para(pk, &p, e) < 0) {
+        free(pk);
+        para_free(&p);
+        snprintf(errbuf, 200, "the index: %.180s", e);
+        goto bad;
+      }
+      if (!pk->filename || !pk->sha[0] || !pk->size) {
+        snprintf(errbuf, 200, "the index's %s has no Filename, Size or SHA256", pk->name);
+        pkg_free(pk);
+        free(pk);
+        para_free(&p);
+        goto bad;
+      }
+      /* Filename is relative to the repository and stays inside it. */
+      if (pk->filename[0] == '/' || strstr(pk->filename, "..") || strchr(pk->filename, '\\') ||
+          strstr(pk->filename, "://")) {
+        snprintf(errbuf, 200, "the index's %s has a bad Filename", pk->name);
+        pkg_free(pk);
+        free(pk);
+        para_free(&p);
+        goto bad;
+      }
+      pk->repo = r;
+      pl_add(&x->pkgs, pk);
+    }
+    para_free(&p);
+  }
+  buf_free(&text);
+  return 0;
+bad:
+  buf_free(&text);
+  index_free(x);
+  return -1;
+}
+
+static long long accepted_date(const char *name)
+{
+  char *rel = xasprintf("%s/accepted", dbdir());
+  strlist_t l = {0};
+  list_load(rel, &l);
+  free(rel);
+  char *en = esc(name);
+  long long d = -1;
+  for (size_t i = 0; i < l.n; i++) {
+    char *tab = strchr(l.v[i], ' ');
+    if (tab && (size_t)(tab - l.v[i]) == strlen(en) && !strncmp(l.v[i], en, strlen(en)))
+      d = strtoll(tab + 1, NULL, 10);
+  }
+  free(en);
+  sl_free(&l);
+  return d;
+}
+
+static int set_accepted(const char *name, long long date)
+{
+  char *rel = xasprintf("%s/accepted", dbdir());
+  strlist_t l = {0};
+  list_load(rel, &l);
+  char *en = esc(name);
+  strlist_t o = {0};
+  for (size_t i = 0; i < l.n; i++) {
+    char *tab = strchr(l.v[i], ' ');
+    if (!(tab && (size_t)(tab - l.v[i]) == strlen(en) && !strncmp(l.v[i], en, strlen(en))))
+      sl_push(&o, l.v[i]);
+  }
+  sl_push_own(&o, xasprintf("%s %lld", en, date));
+  int r = list_save(rel, &o);
+  free(en);
+  free(rel);
+  sl_free(&l);
+  sl_free(&o);
+  return r;
+}
+
+int repo_update(repo_t *r, const keyring_t *k)
+{
+  char *dir = index_dir(r);
+  if (mkdirs(dir, 0755) < 0) {
+    err("cannot make %s: %s", dir, strerror(errno));
+    free(dir);
+    return -1;
+  }
+  char *ti = path_join(dir, "Index.part"), *ts = path_join(dir, "Index.sig.part");
+  int ok = 0;
+  for (size_t m = 0; m < r->urls.n && !ok; m++) {
+    const char *base = r->urls.v[m];
+    char e[200];
+    char *ui = xasprintf("%s/Index", base), *us = xasprintf("%s/Index.sig", base);
+    msg("fetching %s", ui);
+    buf_t raw = {0}, sigb = {0};
+    index_t x;
+    if (fetch(ui, ti, INDEX_MAX, e) < 0 || fetch(us, ts, 4096, e) < 0) {
+      err("%s: %s", base, e);
+    } else if (read_file(ti, &raw, INDEX_MAX) < 0 || read_file(ts, &sigb, 4096) < 0) {
+      err("%s: cannot read what was fetched", base);
+    } else if (index_check(r, &raw, &sigb, k, 1, &x, e) < 0) {
+      err("%s: %s", base, e);
+    } else {
+      long long last = accepted_date(r->name);
+      time_t now = time(NULL);
+      if (x.date < last) {
+        err("the index for %s from %s is older than the one already read; a mirror is out of "
+            "date, try another", r->name, base);
+      } else if (x.until >= 0 && x.until < (long long)now && !g.allow_stale) {
+        err("the index for %s from %s is past its Valid-Until; if this machine's clock is "
+            "right the repository is stale (--allow-stale takes it)", r->name, base);
+      } else {
+        char *fi = path_join(dir, "Index"), *fs = path_join(dir, "Index.sig");
+        if (replace_file(ti, fi) == 0 && replace_file(ts, fs) == 0 &&
+            set_accepted(r->name, x.date) == 0) {
+          msg("%s: %zu packages, dated %s", r->name, x.pkgs.n,
+              para_get(&x.header, "Date"));
+          ok = 1;
+        } else err("cannot keep the index in %s: %s", dir, strerror(errno));
+        free(fi);
+        free(fs);
+      }
+      index_free(&x);
+    }
+    buf_free(&raw);
+    buf_free(&sigb);
+    free(ui);
+    free(us);
+  }
+  unlink(ti);
+  unlink(ts);
+  free(ti);
+  free(ts);
+  free(dir);
+  return ok ? 0 : -1;
+}
+
+int repos_available(repolist_t *rl, const keyring_t *k, pkglist_t *out)
+{
+  int r = 0;
+  for (size_t i = 0; i < rl->n; i++) {
+    repo_t *rr = &rl->r[i];
+    char *dir = index_dir(rr);
+    char *fi = path_join(dir, "Index"), *fs = path_join(dir, "Index.sig");
+    buf_t raw = {0}, sigb = {0};
+    if (read_file_r(fi, &raw, INDEX_MAX) < 0 || read_file_r(fs, &sigb, 4096) < 0) {
+      vmsg("%s has not been read yet; pkg update reads it", rr->urls.v[0]);
+    } else {
+      index_t x;
+      char e[200];
+      if (index_check(rr, &raw, &sigb, k, 1, &x, e) < 0) {
+        err("the kept index of %s: %s; pkg update reads it again", rr->urls.v[0], e);
+        r = -1;
+      } else {
+        for (size_t j = 0; j < x.pkgs.n; j++) pl_add(out, x.pkgs.v[j]);
+        x.pkgs.n = 0;
+        index_free(&x);
+      }
+    }
+    buf_free(&raw);
+    buf_free(&sigb);
+    free(fi);
+    free(fs);
+    free(dir);
+  }
+  return r;
+}
+
+int repos_group(const repolist_t *rl, const pkglist_t *avail, const char *group, strlist_t *out)
+{
+  char *field = xasprintf("Group-%s", group);
+  for (size_t i = 0; i < rl->n; i++) {
+    const char *v = para_get(&rl->r[i].header, field);
+    if (v) {
+      strlist_t w = {0};
+      sl_split(&w, v, " \t\n,");
+      for (size_t j = 0; j < w.n; j++)
+        if (!sl_has(out, w.v[j])) sl_push(out, w.v[j]);
+      sl_free(&w);
+    }
+  }
+  free(field);
+  for (size_t i = 0; i < avail->n; i++) {
+    const char *v = para_get(&avail->v[i]->ctl, "Groups");
+    if (!v) continue;
+    strlist_t w = {0};
+    sl_split(&w, v, " \t\n,");
+    if (sl_has(&w, group) && !sl_has(out, avail->v[i]->name)) sl_push(out, avail->v[i]->name);
+    sl_free(&w);
+  }
+  return out->n ? 0 : -1;
+}
+
+int fetch_package(pkg_t *p)
+{
+  char *rel = xasprintf("%s/packages", cachedir());
+  char *dir = rp(rel);
+  free(rel);
+  mkdirs(dir, 0755);
+  char *dest = path_join(dir, base_name(p->filename));
+  free(dir);
+  /* Already here, and right. */
+  unsigned char h[32];
+  unsigned long long size;
+  char hx[65];
+  if (sha_file(dest, h, &size) == 0) {
+    hex_of(h, 32, hx);
+    if (size == p->size && !strcmp(hx, p->sha)) {
+      free(p->file);
+      p->file = dest;
+      return 0;
+    }
+  }
+  char *part = xasprintf("%s.part", dest);
+  int ok = 0;
+  for (size_t m = 0; p->repo && m < p->repo->urls.n && !ok; m++) {
+    char *url = xasprintf("%s/%s", p->repo->urls.v[m], p->filename);
+    char e[200];
+    msg("fetching %s", url);
+    if (fetch(url, part, p->size, e) < 0) err("%s: %s", url, e);
+    else if (sha_file(part, h, &size) < 0) err("cannot read %s", part);
+    else {
+      hex_of(h, 32, hx);
+      if (size != p->size || strcmp(hx, p->sha))
+        err("%s is not the file the index lists (its size or sha256 differs); trying the "
+            "next mirror", url);
+      else if (replace_file(part, dest) < 0) err("cannot keep %s: %s", dest, strerror(errno));
+      else ok = 1;
+    }
+    free(url);
+  }
+  unlink(part);
+  free(part);
+  if (!ok) {
+    err("cannot fetch %s %s from any mirror", p->name, p->version);
+    free(dest);
+    return -1;
+  }
+  free(p->file);
+  p->file = dest;
+  return 0;
+}
