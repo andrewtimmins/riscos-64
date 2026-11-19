@@ -118,6 +118,8 @@ PINBOARD := ../../Sources/Desktop/Pinboard
 DISPLAY  := ../../Sources/Video/UserI/Display
 DESKTOP  := ../../Sources/Desktop/Desktop
 DEMO     := ../../Sources/Desktop/Demo
+# The Wayland server (Doc.Plans.Wayland), idle until *WaylandServer Start.
+WAYLAND  := ../../Sources/Desktop/WaylandServer
 # PerfTest is built here but not put in the ROM: it is *RMLoaded for a
 # measurement (Sources.Utilities.PerfTest ReadMe).
 PERFTEST := ../../Sources/Utilities/PerfTest
@@ -207,7 +209,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(SWITCHER)/$(WORK)/Switcher \
             $(PINBOARD)/$(WORK)/Pinboard $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display \
             $(DESKTOP)/$(WORK)/Desktop \
-            $(DEMO)/$(WORK)/WimpDemo \
+            $(DEMO)/$(WORK)/WimpDemo $(WAYLAND)/$(WORK)/WaylandServer \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB $(DISPLAYLINK)/$(WORK)/DisplayLink \
             $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth \
             $(DRAWFILE)/$(WORK)/DrawFile \
@@ -266,6 +268,7 @@ components:
 	@$(MAKE) -s -C $(DISPLAY)
 	@$(MAKE) -s -C $(DESKTOP)
 	@$(MAKE) -s -C $(DEMO)
+	@$(MAKE) -s -C $(WAYLAND)
 	@$(MAKE) -s -C $(PERFTEST)
 	@$(MAKE) -s -C $(USB)
 	@$(MAKE) -s -C $(DISPLAYLINK)

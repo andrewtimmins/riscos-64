@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
@@ -299,6 +300,10 @@ static long control(long fd, long command, long argument)
 		return descriptor(D_CONTROL, fd, 4, argument, NULL);
 	case F_SETLKW:
 		return descriptor(D_CONTROL, fd, 5, argument, NULL);
+	case F_ADD_SEALS: case F_GET_SEALS:
+		/* No sealing (memfd_create, sys_memory.c): what Linux gives for a
+		 * file that does not take seals. */
+		return -EINVAL;
 	default:
 		/* The open file description's own locks (F_OFD_*), and owners and
 		 * signals for I/O: not in the kernel. */
@@ -480,6 +485,19 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		if (a == b) return -EINVAL;
 		if (c & ~O_CLOEXEC) return -EINVAL;
 		return duplicate(a, b, 0, c);
+	case SYS_flock: {
+		/* flock as a lock on the whole file through the kernel's record
+		 * locks (F_SETLK, F_SETLKW): libwayland's server locks its socket's
+		 * lock file so (Doc.Plans.Wayland 5.2).  The difference, that a
+		 * flock belongs to the open file and a record lock to the task, is
+		 * not one a single holder sees. */
+		struct flock l = { 0 };
+		int op = (int)b & ~LOCK_NB;
+		l.l_type = op == LOCK_SH ? F_RDLCK : op == LOCK_EX ? F_WRLCK : op == LOCK_UN ? F_UNLCK : -1;
+		if (l.l_type == (short)-1) return -EINVAL;
+		l.l_whence = SEEK_SET;
+		return control(a, (b & LOCK_NB) || op == LOCK_UN ? F_SETLK : F_SETLKW, (long)&l);
+	}
 	case SYS_fcntl:
 		return control(a, b, c);
 	case SYS_fstat:

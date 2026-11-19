@@ -1,0 +1,892 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* surface.c: windows whose contents a program supplies (Doc.Plans.Wayland
+ * 3, Doc.Interface.Desktop "Windows whose contents a program supplies").
+ *
+ * A surface is a window with a buffer attached: its work area shows the
+ * buffer, pixel (0,0) at the work area's top left, read by the compositor
+ * where it is (c.redraw), never copied.  A buffer is the Wimp's memory
+ * (CreateBuffer, from the window buffers' area: the shared space) or a
+ * file's pages the caller passed by descriptor (ImportBuffer, mapped for
+ * the Wimp by OS_VM 8 in the kernel's half, where any task's SWI reaches
+ * them).
+ *
+ * Lifetimes (Doc.Plans.Wayland 3.4): a buffer has a count of holds, one
+ * for being current on a surface and one for each blit reading it.  The
+ * blits run with the lock let go, so a buffer replaced or destroyed
+ * meanwhile keeps its memory until they are done.  When the last hold
+ * goes, a buffer that was current is released to its owner
+ * (BufferRelease) and a destroyed one is freed.
+ *
+ * Everything here is under the Wimp's lock except two things: the blit,
+ * which reads a held buffer's fixed fields and its pixels, and the key
+ * ring, written by the EventV handler (c.watchdog) with atomics only.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "buffers.h"
+#include "planes.h"
+#include "surface.h"
+#include "wimp.h"
+
+#define OS_VM_SWI         0x86
+#define VM_MAP_SHARED     8
+#define VM_UNMAP_SHARED   9
+#define FUTEX_WAKE_SHARED 0x101
+
+#define FORMAT_XRGB8888   0u
+#define FORMAT_ARGB8888   1u
+#define FORMATS           3u
+#define SIDE_MOST         8192u
+#define DAMAGE_MOST       16u
+#define KEY_RING          64u
+
+#define BUTTON_ADJUST     1u
+#define BUTTON_MENU       2u
+#define BUTTON_SELECT     4u
+#define BTN_LEFT          0x110u
+#define BTN_RIGHT         0x111u
+#define BTN_MIDDLE        0x112u
+
+struct wimp_sbuf {
+  wimp_sbuf_t *next;
+  int32_t      handle;
+  wimp_task_t *owner;
+  const uint8_t *pixels;                 /* pixel (0,0), readable at EL1 */
+  uint32_t     width, height, stride, format;
+  void        *block;                    /* CreateBuffer's, from c.buffers */
+  uint64_t     import;                   /* ImportBuffer's OS_VM 8 handle */
+  unsigned     holds;
+  bool         owned;                    /* the owner still has the handle */
+  bool         release_owed;             /* was current: released when idle */
+};
+
+typedef struct wimp_surface {
+  struct wimp_surface *next;
+  wimp_win_t  *w;
+  wimp_sbuf_t *current, *pending;
+  bool         attach_pending;
+  unsigned     damage_count;
+  bool         damage_all;
+  wimp_box_t   damage[DAMAGE_MOST];       /* buffer pixels, top left origin */
+  uint32_t     serial;
+  bool         frame_wanted;
+  uint32_t     frame_serial;
+} wimp_surface_t;
+
+static wimp_sbuf_t    *buffers_list;
+static wimp_surface_t *surfaces;
+static int32_t         next_handle = 1;
+static unsigned long   frames_posted, keys_lost;
+
+static _kernel_oserror bad_buffer = { 0x1C4, "Wimp: no such surface buffer" };
+static _kernel_oserror bad_size   = { 0x1C4, "Wimp: a surface buffer's size, stride or "
+                                             "format is not one the Wimp shows" };
+static _kernel_oserror not_root   = { 0x298, "Illegal task handle" };
+static _kernel_oserror no_room    = { 0x1C4, "Wimp: no room for a surface buffer" };
+
+/* The monotonic clock in ms, from the generic timer: no SWI, so the EventV
+ * handler may read it too. */
+static uint32_t now_ms(void)
+{
+  uint64_t count, freq;
+
+  __asm__ volatile("mrs %0, cntvct_el0" : "=r"(count));
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+  return freq != 0 ? (uint32_t)(count / (freq / 1000u)) : 0u;
+}
+
+/* --- buffers ---------------------------------------------------------------- */
+
+static wimp_sbuf_t *buffer_find(int32_t handle, const wimp_task_t *owner)
+{
+  for (wimp_sbuf_t *b = buffers_list; b != NULL; b = b->next)
+    if (b->handle == handle && b->owned && b->owner == owner)
+      return b;
+  return NULL;
+}
+
+static void buffer_free(wimp_sbuf_t *b)
+{
+  wimp_sbuf_t **at = &buffers_list;
+
+  while (*at != NULL && *at != b)
+    at = &(*at)->next;
+  if (*at == b)
+    *at = b->next;
+  if (b->block != NULL)
+    wimp_buffer_free(b->block);
+  if (b->import != 0)
+    (void)_swix(OS_VM_SWI, _INR(0, 1), (long)VM_UNMAP_SHARED, (long)b->import);
+  free(b);
+}
+
+static void post(wimp_task_t *t, int32_t window, uint32_t type, const uint32_t *data,
+                 unsigned words)
+{
+  uint32_t block[8] = { 0 };
+
+  block[0] = (uint32_t)window;
+  block[1] = type;
+  for (unsigned i = 0; i < words && i < 6; i++)
+    block[2 + i] = data[i];
+  (void)wimp_task_post(t, Wimp_ESurface, block, sizeof block);
+}
+
+/* One event of this type for this window in the queue at most, brought up
+ * to date: FrameDone and PointerMotion. */
+static void post_coalesced(wimp_task_t *t, int32_t window, uint32_t type,
+                           const uint32_t *data, unsigned words)
+{
+  if (t == NULL || t->closing)
+    return;
+  for (unsigned at = t->out; at != t->in; at = (at + 1u) % WIMP_MAX_EVENTS) {
+    uint32_t *q = (uint32_t *)t->queue[at].block;
+
+    if (t->queue[at].reason == Wimp_ESurface && q[0] == (uint32_t)window && q[1] == type) {
+      for (unsigned i = 0; i < words && i < 6; i++)
+        q[2 + i] = data[i];
+      return;
+    }
+  }
+  post(t, window, type, data, words);
+}
+
+/* The last hold gone: released to its owner if it was current, freed if
+ * its owner has let go of it. */
+static void buffer_idle(wimp_sbuf_t *b)
+{
+  if (!b->owned) {
+    buffer_free(b);
+    return;
+  }
+  if (b->release_owed) {
+    uint32_t data[1] = { (uint32_t)b->handle };
+
+    b->release_owed = false;
+    post(b->owner, 0, SURFACE_RELEASE, data, 1);
+  }
+}
+
+void wimp_surface_hold(wimp_sbuf_t *b)
+{
+  if (b != NULL)
+    b->holds++;
+}
+
+void wimp_surface_unhold(wimp_sbuf_t *b)
+{
+  if (b != NULL && b->holds > 0 && --b->holds == 0)
+    buffer_idle(b);
+}
+
+/* No longer current on a surface: owed a release once the blits are done. */
+static void buffer_uncurrent(wimp_sbuf_t *b)
+{
+  if (b == NULL)
+    return;
+  b->release_owed = true;
+  wimp_surface_unhold(b);
+}
+
+static _kernel_oserror *create_buffer(wimp_task_t *t, _kernel_swi_regs *r)
+{
+  uint32_t     width = (uint32_t)r->r[2], height = (uint32_t)r->r[3];
+  uint32_t     format = (uint32_t)r->r[4];
+  wimp_sbuf_t *b;
+
+  if (width == 0 || height == 0 || width > SIDE_MOST || height > SIDE_MOST || format > 1)
+    return &bad_size;
+  if ((b = calloc(1, sizeof *b)) == NULL)
+    return &no_room;
+  if ((b->block = wimp_buffer_get(width * height * 4u)) == NULL) {
+    free(b);
+    return &no_room;
+  }
+  memset(b->block, 0, width * height * 4u);
+  b->pixels = b->block;
+  b->width = width;
+  b->height = height;
+  b->stride = width * 4u;
+  b->format = format;
+  b->owner = t;
+  b->owned = true;
+  b->handle = next_handle++;
+  b->next = buffers_list;
+  buffers_list = b;
+  r->r[0] = (uint64_t)b->handle;
+  r->r[1] = (uint64_t)(uintptr_t)b->block;
+  r->r[2] = b->stride;
+  return NULL;
+}
+
+static _kernel_oserror *import_buffer(wimp_task_t *t, _kernel_swi_regs *r)
+{
+  uint64_t         offset = r->r[3];
+  uint32_t         width = (uint32_t)r->r[4], height = (uint32_t)r->r[5];
+  uint32_t         stride = (uint32_t)r->r[6], format = (uint32_t)r->r[7];
+  uint64_t         address = 0, handle = 0;
+  _kernel_oserror *e;
+  wimp_sbuf_t     *b;
+
+  if (width == 0 || height == 0 || width > SIDE_MOST || height > SIDE_MOST || format > 1 ||
+      stride < width * 4u || (stride & 3u) != 0 || stride > SIDE_MOST * 16u)
+    return &bad_size;
+  /* The kernel checks the whole of it is inside the file as it is now. */
+  if ((e = _swix(OS_VM_SWI, _INR(0, 3) | _OUTR(0, 1), (long)VM_MAP_SHARED, (long)r->r[2],
+                 (long)offset, (long)((uint64_t)stride * (height - 1u) + width * 4u),
+                 &address, &handle)) != NULL)
+    return e;
+  if ((b = calloc(1, sizeof *b)) == NULL) {
+    (void)_swix(OS_VM_SWI, _INR(0, 1), (long)VM_UNMAP_SHARED, (long)handle);
+    return &no_room;
+  }
+  b->pixels = (const uint8_t *)(uintptr_t)address;
+  b->import = handle;
+  b->width = width;
+  b->height = height;
+  b->stride = stride;
+  b->format = format;
+  b->owner = t;
+  b->owned = true;
+  b->handle = next_handle++;
+  b->next = buffers_list;
+  buffers_list = b;
+  r->r[0] = (uint64_t)b->handle;
+  return NULL;
+}
+
+/* --- surfaces --------------------------------------------------------------- */
+
+static wimp_surface_t *surface_of(const wimp_win_t *w)
+{
+  for (wimp_surface_t *s = surfaces; s != NULL; s = s->next)
+    if (s->w == w)
+      return s;
+  return NULL;
+}
+
+static wimp_surface_t *surface_make(wimp_win_t *w)
+{
+  wimp_surface_t *s = surface_of(w);
+
+  if (s != NULL)
+    return s;
+  if ((s = calloc(1, sizeof *s)) == NULL)
+    return NULL;
+  s->w = w;
+  s->next = surfaces;
+  surfaces = s;
+  w->surface = s;
+  return s;
+}
+
+static void surface_drop(wimp_surface_t *s)
+{
+  wimp_surface_t **at = &surfaces;
+
+  while (*at != NULL && *at != s)
+    at = &(*at)->next;
+  if (*at == s)
+    *at = s->next;
+  buffer_uncurrent(s->current);
+  s->w->surface = NULL;
+  free(s);
+}
+
+/* The box of the screen the current buffer covers, clipped to the visible
+ * work area, and its top left corner. */
+static bool covers(const wimp_surface_t *s, int32_t *left, int32_t *top, wimp_box_t *box)
+{
+  const wimp_tools_t *tools = wimp_tools();
+  wimp_box_t          work = wimp_win_work(s->w);
+
+  if (s->current == NULL)
+    return false;
+  *left = work.x0;
+  *top = work.y1;
+  box->x0 = work.x0;
+  box->y1 = work.y1;
+  box->x1 = work.x0 + (int32_t)s->current->width * tools->dx;
+  box->y0 = work.y1 - (int32_t)s->current->height * tools->dy;
+  if (box->x1 > work.x1)
+    box->x1 = work.x1;
+  if (box->y0 < work.y0)
+    box->y0 = work.y0;
+  return box->x1 > box->x0 && box->y1 > box->y0;
+}
+
+bool wimp_surface_shows(const wimp_win_t *w, wimp_sbuf_t **b, int32_t *left, int32_t *top,
+                        wimp_box_t *box)
+{
+  const wimp_surface_t *s = w->surface;
+
+  if (s == NULL || !covers(s, left, top, box))
+    return false;
+  *b = s->current;
+  return true;
+}
+
+static bool shown(const wimp_surface_t *s)
+{
+  return wimp_win_shown(s->w) && wimp_screenlock_allows(s->w);
+}
+
+static void frame_done(wimp_surface_t *s)
+{
+  uint32_t data[3];
+  unsigned long vblanks = 0, late = 0, worst = 0;
+
+  wimp_pages_vblank_late(&vblanks, &late, &worst);
+  data[0] = s->frame_serial;
+  data[1] = now_ms();
+  data[2] = (uint32_t)vblanks;
+  s->frame_wanted = false;
+  frames_posted++;
+  post_coalesced(s->w->owner, s->w->handle, SURFACE_FRAME, data, 3);
+}
+
+void wimp_surface_composited(void)
+{
+  for (wimp_surface_t *s = surfaces; s != NULL; s = s->next)
+    if (s->frame_wanted && shown(s))
+      frame_done(s);
+}
+
+static _kernel_oserror *commit(wimp_surface_t *s, uint32_t flags, uint32_t *serial)
+{
+  const wimp_tools_t *tools = wimp_tools();
+  int32_t             left, top;
+  wimp_box_t          box, work = wimp_win_work(s->w);
+  bool                marked = false, resized = false;
+
+  if (s->attach_pending) {
+    wimp_sbuf_t *old = s->current;
+
+    resized = old == NULL || s->pending == NULL || old->width != s->pending->width ||
+              old->height != s->pending->height;
+    s->current = s->pending;              /* its hold moves with it */
+    s->pending = NULL;
+    s->attach_pending = false;
+    if (old != s->current)
+      buffer_uncurrent(old);
+    else
+      wimp_surface_unhold(old);           /* the same buffer again: one hold */
+  }
+  s->serial++;
+  *serial = s->serial;
+  if (resized || s->damage_all) {
+    /* The whole work area: the buffer, and the background round it. */
+    wimp_mark_window(s->w, &work);
+    marked = true;
+  } else if (s->damage_count > 0 && covers(s, &left, &top, &box)) {
+    for (unsigned i = 0; i < s->damage_count; i++) {
+      wimp_box_t d = s->damage[i], on;
+
+      on.x0 = left + d.x0 * tools->dx;
+      on.x1 = left + d.x1 * tools->dx;
+      on.y1 = top - d.y0 * tools->dy;
+      on.y0 = top - d.y1 * tools->dy;
+      if (on.x0 < box.x0) on.x0 = box.x0;
+      if (on.x1 > box.x1) on.x1 = box.x1;
+      if (on.y0 < box.y0) on.y0 = box.y0;
+      if (on.y1 > box.y1) on.y1 = box.y1;
+      if (on.x1 > on.x0 && on.y1 > on.y0) {
+        wimp_mark_window(s->w, &on);
+        marked = true;
+      }
+    }
+  }
+  s->damage_count = 0;
+  s->damage_all = false;
+  if ((flags & 1u) != 0) {
+    s->frame_wanted = true;
+    s->frame_serial = s->serial;
+    /* Nothing to put on the screen: answered at once if it is shown. */
+    if (!marked && shown(s))
+      frame_done(s);
+  }
+  if (marked)
+    (void)wimp_composite();
+  return NULL;
+}
+
+/* The caller's window, or an error. */
+static _kernel_oserror *own_window(wimp_task_t *t, int32_t handle, wimp_win_t **out)
+{
+  wimp_win_t *w = wimp_win_find(handle);
+
+  if (w == NULL)
+    return &wimp_err_bad_handle;
+  if (w->owner != t)
+    return &wimp_err_owner_window;
+  *out = w;
+  return NULL;
+}
+
+static bool caller_root(void)
+{
+  uint32_t ids[6];
+
+  return _swix(OS_Process, _INR(0, 3), 20L, 0L, ids, (long)sizeof ids) == NULL && ids[1] == 0;
+}
+
+_kernel_oserror *wimp_surface_swi(_kernel_swi_regs *r)
+{
+  wimp_task_t     *t = wimp_task_calling();
+  wimp_win_t      *w = NULL;
+  wimp_surface_t  *s;
+  wimp_sbuf_t     *b;
+  _kernel_oserror *e;
+
+  if (r->r[1] == 0) {                    /* Info */
+    r->r[0] = 1;
+    r->r[1] = FORMATS;
+    r->r[2] = SIDE_MOST;
+    return NULL;
+  }
+  if (t == NULL)
+    return &wimp_err_bad_task_handle;
+  switch (r->r[1]) {
+    case 1:
+      return create_buffer(t, r);
+    case 2:
+      return import_buffer(t, r);
+    case 3:                              /* DestroyBuffer */
+      if ((b = buffer_find((int32_t)r->r[2], t)) == NULL)
+        return &bad_buffer;
+      b->owned = false;
+      if (b->holds == 0)
+        buffer_free(b);
+      return NULL;
+    case 4:                              /* Attach */
+      if ((e = own_window(t, (int32_t)r->r[2], &w)) != NULL)
+        return e;
+      b = NULL;
+      if ((int32_t)r->r[3] != 0 && (b = buffer_find((int32_t)r->r[3], t)) == NULL)
+        return &bad_buffer;
+      if ((s = surface_make(w)) == NULL)
+        return &no_room;
+      if (s->attach_pending)
+        wimp_surface_unhold(s->pending);  /* attached and not committed: replaced */
+      s->pending = b;
+      wimp_surface_hold(b);
+      s->attach_pending = true;
+      return NULL;
+    case 5: {                            /* Damage */
+      const int32_t *boxes = (const int32_t *)(uintptr_t)r->r[4];
+      unsigned       count = (unsigned)r->r[3];
+
+      if ((e = own_window(t, (int32_t)r->r[2], &w)) != NULL)
+        return e;
+      if ((s = surface_make(w)) == NULL)
+        return &no_room;
+      if (count == 0 || boxes == NULL) {
+        s->damage_all = true;
+        return NULL;
+      }
+      for (unsigned i = 0; i < count; i++) {
+        wimp_box_t d = { boxes[i * 4], boxes[i * 4 + 1], boxes[i * 4 + 2], boxes[i * 4 + 3] };
+
+        if (d.x1 <= d.x0 || d.y1 <= d.y0)
+          continue;
+        if (s->damage_count == DAMAGE_MOST) {
+          /* More than are kept: the box round them all. */
+          wimp_box_t *u = &s->damage[DAMAGE_MOST - 1];
+
+          if (d.x0 < u->x0) u->x0 = d.x0;
+          if (d.y0 < u->y0) u->y0 = d.y0;
+          if (d.x1 > u->x1) u->x1 = d.x1;
+          if (d.y1 > u->y1) u->y1 = d.y1;
+        } else {
+          s->damage[s->damage_count++] = d;
+        }
+      }
+      return NULL;
+    }
+    case 6: {                            /* Commit */
+      uint32_t serial = 0;
+
+      if ((e = own_window(t, (int32_t)r->r[2], &w)) != NULL)
+        return e;
+      if ((s = surface_make(w)) == NULL)
+        return &no_room;
+      e = commit(s, (uint32_t)r->r[3], &serial);
+      r->r[0] = serial;
+      return e;
+    }
+    case 7:                              /* Detach */
+      if ((e = own_window(t, (int32_t)r->r[2], &w)) != NULL)
+        return e;
+      if ((s = surface_of(w)) != NULL) {
+        wimp_box_t work = wimp_win_work(w);
+
+        if (s->attach_pending)
+          wimp_surface_unhold(s->pending);
+        surface_drop(s);
+        if (wimp_win_shown(w)) {
+          wimp_win_damage(w, &work);
+          (void)wimp_composite();
+        }
+      }
+      return NULL;
+    case 8:                              /* SetTaskUser */
+      if (!caller_root())
+        return &not_root;
+      t->show_uid_set = (int64_t)r->r[2] >= 0;
+      t->show_uid = (uint32_t)r->r[2];
+      return NULL;
+    default:
+      return &bad_buffer;
+  }
+}
+
+/* --- the blit ----------------------------------------------------------------- */
+
+/* VDU variables, as OS_ReadVduVariables gives them (c.pages, read_banks:
+ * an address takes two words). */
+#define VAR_SCREENSTART 0x94u
+#define MODEFLAG_64K    (1u << 7)
+#define MODEFLAG_RGB    (1u << 14)
+
+void wimp_surface_blit(const wimp_sbuf_t *b, int32_t left, int32_t top, const wimp_box_t *on)
+{
+  static const uint32_t ask[] = { VAR_SCREENSTART, 0u, 6u, 9u, 4u, 5u, 11u, 12u, 0x88u, 0x89u,
+                                  0xFFFFFFFFu };
+  uint32_t got[12] = { 0 };
+  uint8_t *base;
+  uint32_t flags, pitch, log2bpp, xeig, yeig;
+  int32_t  xlimit, ylimit, orgx, orgy;
+  int32_t  px0, px1, py0, py1, bx0, by_top;
+
+  if (_swix(OS_ReadVduVariables, _INR(0, 1), ask, got) != NULL)
+    return;
+  base = (uint8_t *)(uintptr_t)((uint64_t)got[0] | (uint64_t)got[1] << 32);
+  flags = got[2];
+  pitch = got[3];
+  log2bpp = got[4];
+  xeig = got[5];
+  yeig = got[6];
+  xlimit = (int32_t)got[7];
+  ylimit = (int32_t)got[8];
+  orgx = (int32_t)got[9];
+  orgy = (int32_t)got[10];
+  if (base == NULL || pitch == 0 || (log2bpp != 5 && log2bpp != 4))
+    return;                               /* 256 colours and fewer: not in v1 */
+
+  /* The piece in the output's pixels, x across from the left and y up
+   * from the bottom, clipped to the output. */
+  px0 = (on->x0 + orgx) >> xeig;
+  px1 = (on->x1 + orgx) >> xeig;
+  py0 = (on->y0 + orgy) >> yeig;
+  py1 = (on->y1 + orgy) >> yeig;
+  if (px0 < 0) px0 = 0;
+  if (py0 < 0) py0 = 0;
+  if (px1 > xlimit + 1) px1 = xlimit + 1;
+  if (py1 > ylimit + 1) py1 = ylimit + 1;
+  /* And in the buffer's: its column 0 at left, its row 0 just under top. */
+  bx0 = px0 - ((left + orgx) >> xeig);
+  by_top = ((top + orgy) >> yeig) - 1;
+  if (bx0 < 0) {
+    px0 -= bx0;
+    bx0 = 0;
+  }
+  if (px1 - px0 + bx0 > (int32_t)b->width)
+    px1 = px0 + (int32_t)b->width - bx0;
+  if (px1 <= px0)
+    return;
+
+  for (int32_t py = py1 - 1; py >= py0; py--) {
+    int32_t         by = by_top - py;
+    const uint32_t *from;
+    int32_t         n = px1 - px0;
+
+    if (by < 0 || by >= (int32_t)b->height)
+      continue;
+    from = (const uint32_t *)(const void *)(b->pixels + (uint64_t)by * b->stride) + bx0;
+    if (log2bpp == 5) {
+      uint32_t *to = (uint32_t *)(void *)(base + (uint64_t)(ylimit - py) * pitch) + px0;
+
+      if ((flags & MODEFLAG_RGB) != 0) {
+        for (int32_t i = 0; i < n; i++)
+          to[i] = from[i] & 0x00FFFFFFu;
+      } else {
+        for (int32_t i = 0; i < n; i++) {
+          uint32_t p = from[i];
+
+          to[i] = (p & 0x0000FF00u) | (p >> 16 & 0xFFu) | (p & 0xFFu) << 16;
+        }
+      }
+    } else {
+      uint16_t *to = (uint16_t *)(void *)(base + (uint64_t)(ylimit - py) * pitch) + px0;
+      bool      rgb = (flags & MODEFLAG_RGB) != 0, six = (flags & MODEFLAG_64K) != 0;
+
+      for (int32_t i = 0; i < n; i++) {
+        uint32_t p = from[i], r8 = p >> 16 & 0xFFu, g8 = p >> 8 & 0xFFu, b8 = p & 0xFFu;
+        uint32_t hi = rgb ? r8 : b8, lo = rgb ? b8 : r8;
+
+        to[i] = six ? (uint16_t)((hi >> 3) << 11 | (g8 >> 2) << 5 | lo >> 3)
+                    : (uint16_t)((hi >> 3) << 10 | (g8 >> 3) << 5 | lo >> 3);
+      }
+    }
+  }
+}
+
+/* --- input -------------------------------------------------------------------- */
+
+/* The key ring: written by the EventV handler (one producer: EventV calls
+ * are made one at a time), read under the lock. */
+static struct {
+  uint32_t key, down, time;
+} key_ring[KEY_RING];
+static uint32_t key_in, key_out;
+static int32_t  key_focus = -1;           /* the surface window with the caret, or -1 */
+
+static bool key_writing;                  /* producers one at a time (two keyboards) */
+
+void wimp_surface_key_event(unsigned key, bool down)
+{
+  uint32_t in;
+
+  if (__atomic_load_n(&key_focus, __ATOMIC_ACQUIRE) == -1)
+    return;
+  while (__atomic_test_and_set(&key_writing, __ATOMIC_ACQUIRE))
+    __asm__ volatile("yield");
+  in = __atomic_load_n(&key_in, __ATOMIC_RELAXED);
+  if (in - __atomic_load_n(&key_out, __ATOMIC_ACQUIRE) >= KEY_RING) {
+    __atomic_clear(&key_writing, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&keys_lost, 1u, __ATOMIC_RELAXED);
+    return;
+  }
+  key_ring[in % KEY_RING].key = key;
+  key_ring[in % KEY_RING].down = down ? 1u : 0u;
+  key_ring[in % KEY_RING].time = now_ms();
+  __atomic_store_n(&key_in, in + 1u, __ATOMIC_RELEASE);
+  __atomic_clear(&key_writing, __ATOMIC_RELEASE);
+  /* The input pump woken, as the kernel wakes it for a key that goes into
+   * the buffer (a key coming up goes into none). */
+  __atomic_fetch_add(&wimp_input_word, 1u, __ATOMIC_RELEASE);
+  (void)_swix(OS_Futex, _INR(0, 2), FUTEX_WAKE_SHARED, &wimp_input_word, 0x7FFFFFFFL);
+}
+
+void wimp_surface_pump(void)
+{
+  wimp_win_t *w = wimp_caretdata[0] != -1 ? wimp_win_find(wimp_caretdata[0]) : NULL;
+  int32_t     focus = w != NULL && w->surface != NULL && wimp_screenlock_allows(w) ? w->handle
+                                                                                     : -1;
+  uint32_t    in = __atomic_load_n(&key_in, __ATOMIC_ACQUIRE);
+
+  __atomic_store_n(&key_focus, focus, __ATOMIC_RELEASE);
+  while (key_out != in) {
+    uint32_t data[3];
+
+    data[0] = key_ring[key_out % KEY_RING].key;
+    data[1] = key_ring[key_out % KEY_RING].down;
+    data[2] = key_ring[key_out % KEY_RING].time;
+    if (w != NULL && focus != -1) {
+      wimp_task_t *t = w->owner;
+
+      if (t == NULL || (t->in + 1u) % WIMP_MAX_EVENTS == t->out)
+        break;                            /* waits for room: delayed, never reordered */
+      post(t, w->handle, SURFACE_KEY, data, 3);
+    }
+    __atomic_store_n(&key_out, key_out + 1u, __ATOMIC_RELEASE);
+  }
+}
+
+/* The pointer: which surface has it, and a press's grab. */
+static int32_t  pointer_on = -1, grab = -1;
+static uint32_t last_bx, last_by;
+
+static void pointer_place(wimp_win_t *w, int32_t x, int32_t y, uint32_t *bx, uint32_t *by)
+{
+  const wimp_tools_t *tools = wimp_tools();
+  wimp_box_t          work = wimp_win_work(w);
+  int32_t             fx = (int32_t)(((int64_t)(x - work.x0) * 256) / tools->dx);
+  int32_t             fy = (int32_t)(((int64_t)(work.y1 - tools->dy - y) * 256) / tools->dy);
+
+  *bx = (uint32_t)fx;
+  *by = (uint32_t)fy;
+}
+
+static bool over_buffer(wimp_win_t *w, int32_t x, int32_t y)
+{
+  int32_t    left, top;
+  wimp_box_t box;
+
+  return w != NULL && w->surface != NULL && wimp_screenlock_allows(w) &&
+         covers(w->surface, &left, &top, &box) && x >= box.x0 && x < box.x1 && y >= box.y0 &&
+         y < box.y1;
+}
+
+bool wimp_surface_pointer(wimp_win_t *under, int32_t x, int32_t y, unsigned buttons,
+                          unsigned old_buttons)
+{
+  unsigned    down = buttons & ~old_buttons, up = old_buttons & ~buttons;
+  wimp_win_t *focus = NULL;
+  uint32_t    now = now_ms(), bx = 0, by = 0, data[5];
+  static const struct { unsigned bit; uint32_t code; } map[3] = {
+    { BUTTON_SELECT, BTN_LEFT }, { BUTTON_MENU, BTN_MIDDLE }, { BUTTON_ADJUST, BTN_RIGHT }
+  };
+
+  if (grab != -1) {
+    focus = wimp_win_find(grab);
+    if (focus == NULL || focus->surface == NULL || !wimp_screenlock_allows(focus)) {
+      focus = NULL;
+      grab = -1;
+    }
+  }
+  if (grab == -1 && over_buffer(under, x, y)) {
+    /* A press with a menu up, outside the menu's own dialogue box, is the
+     * menu's: it takes the menu away (c.menu). */
+    if (down != 0 && wimp_menu_up() && under != wimp_menu_dialogue())
+      down = 0;
+    focus = under;
+  }
+
+  if ((focus != NULL ? focus->handle : -1) != pointer_on) {
+    wimp_win_t *was = pointer_on != -1 ? wimp_win_find(pointer_on) : NULL;
+
+    if (was != NULL && was->surface != NULL) {
+      data[0] = data[1] = 0;
+      data[2] = now;
+      post(was->owner, was->handle, SURFACE_LEAVE, data, 3);
+    }
+    pointer_on = focus != NULL ? focus->handle : -1;
+    if (focus != NULL) {
+      pointer_place(focus, x, y, &bx, &by);
+      data[0] = bx;
+      data[1] = by;
+      data[2] = now;
+      post(focus->owner, focus->handle, SURFACE_ENTER, data, 3);
+      last_bx = bx;
+      last_by = by;
+    }
+  } else if (focus != NULL) {
+    pointer_place(focus, x, y, &bx, &by);
+    if (bx != last_bx || by != last_by) {
+      data[0] = bx;
+      data[1] = by;
+      data[2] = now;
+      post_coalesced(focus->owner, focus->handle, SURFACE_MOTION, data, 3);
+      last_bx = bx;
+      last_by = by;
+    }
+  }
+  if (focus == NULL)
+    return false;
+
+  pointer_place(focus, x, y, &bx, &by);
+  for (unsigned i = 0; i < 3; i++) {
+    bool pressed = (down & map[i].bit) != 0, released = (up & map[i].bit) != 0;
+
+    if (!pressed && !released)
+      continue;
+    /* A release whose press was not the surface's (the menu took it) is
+     * not either. */
+    if (released && grab == -1)
+      continue;
+    data[0] = map[i].code;
+    data[1] = pressed ? 1u : 0u;
+    data[2] = now;
+    data[3] = bx;
+    data[4] = by;
+    post(focus->owner, focus->handle, SURFACE_BUTTON, data, 5);
+  }
+  if (down != 0 && grab == -1)
+    grab = focus->handle;
+  {
+    bool consumed = grab != -1 || down != 0;
+
+    if (buttons == 0)
+      grab = -1;
+    return consumed;
+  }
+}
+
+/* --- going -------------------------------------------------------------------- */
+
+void wimp_surface_window_gone(wimp_win_t *w)
+{
+  wimp_surface_t *s = w->surface;
+
+  if (pointer_on == w->handle)
+    pointer_on = -1;
+  if (grab == w->handle)
+    grab = -1;
+  if (s == NULL)
+    return;
+  if (s->attach_pending)
+    wimp_surface_unhold(s->pending);
+  surface_drop(s);
+}
+
+void wimp_surface_task_gone(wimp_task_t *t)
+{
+  wimp_sbuf_t *b = buffers_list;
+
+  if (t == NULL)
+    return;
+  /* Its windows go after this (c.task, wimp_task_gone), taking their
+   * surfaces and their holds; nothing is posted to a task that has gone. */
+  for (wimp_surface_t *s = surfaces; s != NULL; s = s->next)
+    if (s->w->owner == t) {
+      if (s->current != NULL)
+        s->current->release_owed = false;
+      if (s->attach_pending && s->pending != NULL)
+        s->pending->release_owed = false;
+    }
+  while (b != NULL) {
+    wimp_sbuf_t *next = b->next;
+
+    if (b->owner == t) {
+      b->owned = false;
+      b->release_owed = false;
+      if (b->holds == 0)
+        buffer_free(b);
+    }
+    b = next;
+  }
+}
+
+void wimp_surface_final(void)
+{
+  while (surfaces != NULL)
+    surface_drop(surfaces);
+  while (buffers_list != NULL)
+    buffer_free(buffers_list);
+}
+
+void wimp_surface_counts(unsigned *n_surfaces, unsigned *n_buffers, unsigned long *frames,
+                         unsigned long *lost)
+{
+  *n_surfaces = *n_buffers = 0;
+  for (const wimp_surface_t *s = surfaces; s != NULL; s = s->next)
+    (*n_surfaces)++;
+  for (const wimp_sbuf_t *b = buffers_list; b != NULL; b = b->next)
+    (*n_buffers)++;
+  *frames = frames_posted;
+  *lost = __atomic_load_n(&keys_lost, __ATOMIC_RELAXED);
+}
