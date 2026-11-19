@@ -266,6 +266,7 @@ hidden long __riscos_sys_socket(long n, long a, long b, long c, long d, long e, 
 		return h == -ENOTSOCK ? __riscos_unix_pair(n, a, b, c, d, e, f) : h;
 	switch (n) {
 	case SYS_socket:
+		if (a == AF_UNIX) return __riscos_unix_socket(b, c);   /* the kernel's (sys_unix.c) */
 		if (a != AF_INET) return -EAFNOSUPPORT;
 		if (b & ~(0xf | SOCK_NONBLOCK | SOCK_CLOEXEC)) return -EINVAL;
 		return made(sock(Socket_Creat, a, b & 0xf, c, 0, 0, 0), b);

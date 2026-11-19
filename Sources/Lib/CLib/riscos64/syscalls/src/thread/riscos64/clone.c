@@ -36,6 +36,7 @@ static _Noreturn void child(struct clone_start *s)
 
 	if (c.ptid) *c.ptid = (int)__riscos_tid();
 	*__riscos_cleartid() = c.ctid;
+	*__riscos_cp_slot() = 0;           /* its descriptor may be on a stack it was given */
 	{
 		long value = c.func(c.arg);
 		__riscos_thread_end(*__riscos_cleartid(), value);

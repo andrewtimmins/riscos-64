@@ -46,7 +46,7 @@ END_DEFECT_BIG = 1 << 30
 G_VERSION = 2                  # disc record +44: 1 is F+, 2 is G
 ROOT_NODE = 52                 # disc record +52: the root's link node, or 0
 
-KIND_FILE, KIND_DIR, KIND_SYMLINK, KIND_LINKED, KIND_FIFO = 0, 1, 2, 3, 4
+KIND_FILE, KIND_DIR, KIND_SYMLINK, KIND_LINKED, KIND_FIFO, KIND_SOCKET = 0, 1, 2, 3, 4, 5
 ATTR_R, ATTR_W, ATTR_L, ATTR_D, ATTR_PR, ATTR_PW = 1, 2, 4, 8, 16, 32
 FLAG_XATTR = 1                 # entry +62 bit 0: it has extended attributes
 XATTR_HEAD = 16                # "XAtt", CRC, size, count
@@ -1026,7 +1026,7 @@ class Checker(Disc):
     def check_tree(self):
         self.claimed = {}
         self.nodes = {}                # node address -> [names, links, what]
-        self.counts = {"directories": 0, "files": 0, "symbolic links": 0, "FIFOs": 0, "link names": 0,
+        self.counts = {"directories": 0, "files": 0, "symbolic links": 0, "FIFOs": 0, "sockets": 0, "link names": 0,
                        "link nodes": 0, "bytes": 0, "attribute objects": 0,
                        "extended attributes": 0}
         seen = set()
@@ -1153,13 +1153,15 @@ class Checker(Disc):
                     self.drop.setdefault(address, set()).add(i)
                     continue
                 self.walk(addr, address, where, seen)
-            elif kind in (KIND_FILE, KIND_SYMLINK, KIND_FIFO):
+            elif kind in (KIND_FILE, KIND_SYMLINK, KIND_FIFO, KIND_SOCKET):
                 if atts & ATTR_D:
                     self.bad("%s has the directory attribute and is not one" % where)
                 if kind == KIND_FIFO and length:
                     self.bad("%s is a FIFO of length %d" % (where, length))
+                if kind == KIND_SOCKET and length:
+                    self.bad("%s is a socket of length %d" % (where, length))
                 self.counts[{KIND_FILE: "files", KIND_SYMLINK: "symbolic links",
-                             KIND_FIFO: "FIFOs"}[kind]] += 1
+                             KIND_FIFO: "FIFOs", KIND_SOCKET: "sockets"}[kind]] += 1
                 self.counts["bytes"] += length
                 if not self.claim(addr, length, where):
                     self.drop.setdefault(address, set()).add(i)

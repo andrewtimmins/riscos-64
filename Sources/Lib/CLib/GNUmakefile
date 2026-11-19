@@ -98,14 +98,14 @@ CFLAGS   := $(USE_SDK) -MMD -MP -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow \
 
 comma    := ,
 POSIX_TESTS := t_stdio t_malloc t_math t_printf t_setjmp t_dirent t_pthread t_time t_socket \
-               t_posix t_poll t_poll20 t_pollmix t_creds t_users
+               t_posix t_poll t_poll20 t_pollmix t_creds t_users t_unix
 
 .PHONY: all sdk tests ports clean install cxx FORCE
 .SECONDARY:
 
 all: sdk tests
 
-sdk: $(SPECS) $(SDKDIR)/lib/libriscos.a $(SDK)/.oslib
+sdk: $(SPECS) $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libriscos.a $(SDK)/.oslib
 
 FORCE:
 
@@ -135,19 +135,26 @@ $(BUILD)/config.mak: $(SYSCALLS) $(UPSTREAM) $(OS_SWIS) $(SWIGEN) GNUmakefile
 	$(SWIGEN) -e $(BUILD)/src/riscos/errnos.c $(OS_SWIS)
 	sed -i -e 's/^#include "errno.h"/#include <errno.h>/' \
 	       -e 's/\b__errno_of_error\b/__riscos_errno_of_error/' $(BUILD)/src/riscos/errnos.c
-	cd $(BUILD) && ./configure --target=aarch64 --prefix=/ --disable-shared \
-	    CC=$(CC) CROSS_COMPILE=$(CROSS) CFLAGS="$(MUSL_CFLAGS)" >configure.log
+	cd $(BUILD) && ./configure --target=aarch64 --prefix=/ --enable-shared \
+	    CC=$(CC) CROSS_COMPILE=$(CROSS) CFLAGS="$(MUSL_CFLAGS)" \
+	    LDFLAGS="-Wl,-z,max-page-size=4096 -Wl,-z,common-page-size=4096" >configure.log
 	sed -i -e 's/^ARCH = aarch64$$/ARCH = riscos64/' $(BUILD)/config.mak
 	grep -q '^ARCH = riscos64$$' $(BUILD)/config.mak
 
 # musl's part of the SDK, as musl installs it: its headers and libraries
-# into riscos64/, and its link script beside them.
+# into riscos64/, and its link script beside them.  libc.so too, for ports
+# linked dynamically (riscos64-dynamic.specs, below): musl's libc.so is
+# its own dynamic loader, the same file installed as
+# /lib/ld-musl-aarch64.so.1 in !Unix (Doc.Plans.UnixEnv 1.3).  Our own
+# programs stay static.
 $(SDKDIR)/lib/libc.a: $(BUILD)/config.mak riscos64/riscos64.ld
-	$(MAKE) -C $(BUILD) -j8 lib/libc.a lib/crt1.o lib/crti.o lib/crtn.o >$(BUILD)/build.log 2>&1 || \
+	$(MAKE) -C $(BUILD) -j8 lib/libc.a lib/crt1.o lib/crti.o lib/crtn.o lib/Scrt1.o \
+	    lib/libc.so >$(BUILD)/build.log 2>&1 || \
 	  { grep -E 'error|Error' $(BUILD)/build.log | grep -v -- '-Werror' ; exit 1; }
-	! grep -E 'warning:' $(BUILD)/build.log | grep -E 'src/riscos/|riscos64/'
+	! grep -E 'warning:' $(BUILD)/build.log | grep -E 'src/riscos/|riscos64/|ldso/'
 	mkdir -p $(SDKDIR)
 	$(MAKE) -C $(BUILD) DESTDIR=$(SDKDIR) prefix= install-headers install-libs >/dev/null
+	rm -f $(SDKDIR)/lib/ld-musl-*.so.1
 	cp riscos64/riscos64.ld $(SDKDIR)/lib/
 
 # --- the RISC OS layer ---------------------------------------------------
@@ -169,6 +176,11 @@ $(SDK)/.headers: $(SDKDIR)/lib/libc.a $(addprefix $(KERNELLIB)/h/,$(KERNELLIB_HE
 $(SPECS): riscos64/riscos64.specs $(SDK)/.headers
 	cp $< $@
 
+# A port linked dynamically, as a Linux program is: position-independent,
+# libc.so through /lib/ld-musl-aarch64.so.1 (Doc.Plans.UnixEnv 1.4).
+$(SDK)/riscos64-dynamic.specs: riscos64/riscos64-dynamic.specs $(SDK)/.headers
+	cp $< $@
+
 # OSLib-style headers (Doc.Plans.SDK, 8): include/oslib/<name>.h, typed
 # veneers made by Tools.swigen -o from each module's SWI definitions, and
 # oslib/types.h, what they share.  The kernel's give OS_SpriteOp's.
@@ -186,13 +198,15 @@ $(SDK)/.oslib: $(SDK)/.headers riscos64/h/oslib_types $(foreach o,$(OSLIB_SWIS),
 	  $(SWIGEN) -o $(SDKDIR)/include/oslib/$${o%%:*}.h $${o#*:} || exit 1; done
 	touch $@
 
+# Position-independent, so that a dynamically linked port can take them
+# into its executable or a shared object as well as a static program can.
 $(OBJ)/kernellib_%.o: $(KERNELLIB)/c/% $(SPECS)
 	@mkdir -p $(OBJ)
-	$(CC) $(CFLAGS) -x c -c -o $@ $<
+	$(CC) $(CFLAGS) -fPIC -x c -c -o $@ $<
 
 $(OBJ)/%.o: riscos64/c/% $(SPECS)
 	@mkdir -p $(OBJ)
-	$(CC) $(CFLAGS) -x c -c -o $@ $<
+	$(CC) $(CFLAGS) -fPIC -x c -c -o $@ $<
 
 # Each OS error's errno, from the SWI definitions (Tools.swigen -e), as
 # KernelLib's and musl's tables are made.
@@ -201,7 +215,7 @@ $(OBJ)/errnos.c: $(OS_SWIS) $(SWIGEN)
 	$(SWIGEN) -e $@ $(OS_SWIS)
 
 $(OBJ)/errnos.o: $(OBJ)/errnos.c $(SPECS)
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CFLAGS) -fPIC -c -o $@ $<
 
 # The layer's library.  Nothing in it may define what musl's libc.a
 # defines: the two are linked as one library, and a name in both would
@@ -221,10 +235,20 @@ $(SDKDIR)/lib/libriscos.a: $(LAYER_OBJS)
 # !Example (Desktop.Demo), an existing native application, built on the
 # SDK instead of KernelLib.
 
+# Dynamic linking (Doc.Plans.UnixEnv 1, steps L1 and T1), built as a port
+# is with riscos64-dynamic.specs: a dynamic hello; t_dlopen, which loads
+# libt_plugin.so and starts t_dynlib, a program of its own library
+# libt_mylib.so.  On the machine they need /lib/ld-musl-aarch64.so.1
+# (!Unix) and the libraries beside them.
+DYN_SDK   := -B$(SDK)/ -specs=riscos64-dynamic.specs
+DYNOUT    := $(TESTOUT)/dyn
+DYN_TESTS := $(DYNOUT)/t_hello$(comma)e1f $(DYNOUT)/t_dlopen$(comma)e1f \
+             $(DYNOUT)/t_dynlib$(comma)e1f $(DYNOUT)/libt_plugin.so $(DYNOUT)/libt_mylib.so
+
 tests: $(TESTOUT)/t_blend$(comma)e1f $(TESTOUT)/t_random$(comma)e1f $(TESTOUT)/portexec$(comma)e1f \
        $(TESTOUT)/t_high$(comma)e1f \
        $(TESTOUT)/Example$(comma)e1f \
-       $(addprefix $(TESTOUT)/posix/,$(addsuffix $(comma)e1f,$(POSIX_TESTS)))
+       $(addprefix $(TESTOUT)/posix/,$(addsuffix $(comma)e1f,$(POSIX_TESTS))) $(DYN_TESTS)
 
 $(TESTOUT)/t_blend.elf: test/c/t_blend $(SPECS) $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)
@@ -250,6 +274,18 @@ $(TESTOUT)/Example.elf: $(DEMO)/c/example $(SPECS) $(SDKDIR)/lib/libriscos.a
 $(TESTOUT)/posix/%.elf: test/posix/%.c $(SPECS) $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)/posix
 	$(CC) $(USE_SDK) -O2 -Wall -Wextra -Werror -o $@ $< -lm
+
+# The dynamic tests (DYN_TESTS, above).
+$(DYNOUT)/lib%.so: test/dyn/%.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a
+	@mkdir -p $(DYNOUT)
+	$(CC) $(DYN_SDK) -O2 -Wall -Wextra -Werror -fPIC -shared -o $@ $<
+
+$(DYNOUT)/t_dynlib.elf: test/dyn/t_dynlib.c $(DYNOUT)/libt_mylib.so $(SDK)/riscos64-dynamic.specs
+	$(CC) $(DYN_SDK) -O2 -Wall -Wextra -Werror -o $@ $< -L$(DYNOUT) -lt_mylib
+
+$(DYNOUT)/%.elf: test/dyn/%.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a
+	@mkdir -p $(DYNOUT)
+	$(CC) $(DYN_SDK) -O2 -Wall -Wextra -Werror -o $@ $<
 
 $(TESTOUT)/%$(comma)e1f: $(TESTOUT)/%.elf
 	$(STRIP) -o $@ $<
