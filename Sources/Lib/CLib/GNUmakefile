@@ -284,8 +284,9 @@ $(TESTOUT)/posix/%.elf: test/posix/%.c $(SPECS) $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)/posix
 	$(CC) $(USE_SDK) -O2 -Wall -Wextra -Werror -o $@ $< -lm $(TEST_LDFLAGS)
 
-# t_dlself looks its own symbols up: they are exported as gmodule-2.0.pc asks.
-$(TESTOUT)/posix/t_dlself.elf: TEST_LDFLAGS := -Wl,--export-dynamic
+# t_dlself looks its own symbols up: they are exported as gmodule-2.0.pc asks;
+# position-independent, as GLib is, it reaches its data through the GOT.
+$(TESTOUT)/posix/t_dlself.elf: TEST_LDFLAGS := -fPIC -Wl,--export-dynamic
 
 # The dynamic tests (DYN_TESTS, above).
 $(DYNOUT)/lib%.so: test/dyn/%.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a

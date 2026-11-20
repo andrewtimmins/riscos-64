@@ -16,6 +16,7 @@
 OUTPUT_FORMAT("elf64-littleaarch64")
 OUTPUT_ARCH(aarch64)
 ENTRY(_start)
+EXTERN(__riscos64_dynreloc)
 
 PHDRS
 {
@@ -47,6 +48,10 @@ SECTIONS
   .gnu.hash : { *(.gnu.hash) } :rodata
   .dynsym   : { *(.dynsym) } :rodata
   .dynstr   : { *(.dynstr) } :rodata
+  /* With it, ld also makes relocations for the GOT entries of the exported
+   * symbols (R_AARCH64_GLOB_DAT), which CLib applies at start
+   * (src/ldso/riscos64/__dynreloc.c, pulled in by the EXTERN below). */
+  .rela.dyn : { *(.rela.got) *(.rela.dyn) *(.rela.bss) *(.rela.data.rel.ro) *(.rela.plt) } :rodata
 
   . = ALIGN(4096);
   .tdata  : { *(.tdata .tdata.*) } :data :tls
