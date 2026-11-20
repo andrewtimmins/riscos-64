@@ -31,7 +31,7 @@ TRYBOOT  := ../../../Programmer/TryBoot
 all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!LockSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f $(OUT)/!SSHSetup/!RunImage,e1f \
      $(OUT)/!VNCSetup/!RunImage,e1f $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
-     $(WORK)/stubs $(WORK)/iconsdone
+     $(OUT)/!WaylandSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -44,7 +44,7 @@ $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(SDK_LIBC)
 $(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
 $(WORK)/res/UsersSetup/Templates $(WORK)/res/TaskWinSetup/Templates $(WORK)/res/SSHSetup/Templates \
 $(WORK)/res/VNCSetup/Templates $(WORK)/res/DisplaySetup/Templates \
-$(WORK)/res/DiscSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/DiscSetup/Templates $(WORK)/res/WaylandSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -83,6 +83,8 @@ $(eval $(call page,DisplaySetup,displaysetup,ScrnSetup))
 # with 5.30 Discs' own icon, co_discs, until the native pages' icons are
 # redrawn (copied in iconsdone).
 $(eval $(call page,DiscSetup,discsetup,DiscSetup))
+# Wayland (c.waylandsetup), its icon mkicons' co_wayland.
+$(eval $(call page,WaylandSetup,waylandsetup,WaylandSetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
 # The Wi-Fi and Bluetooth entries: the ROM programs' Messages and sprites,
@@ -110,12 +112,13 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
                    $(OUT)/!LockSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f \
                    $(OUT)/!SSHSetup/!RunImage,e1f $(OUT)/!VNCSetup/!RunImage,e1f \
-                   $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f
+                   $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
+                   $(OUT)/!WaylandSetup/!RunImage,e1f
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!ScrnSetup/$$s,ff9" $(OUT)/!ScrnSetup/ || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done
-	for p in BootLoader UnixSetup WiFiSetup BTSetup TaskWinSetup SSHSetup VNCSetup; do \
+	for p in BootLoader UnixSetup WiFiSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done
