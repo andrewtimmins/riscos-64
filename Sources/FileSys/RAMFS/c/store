@@ -15,17 +15,33 @@
  */
 
 /* A disc's blocks, in a dynamic area of its own (h.ramfs; Doc.Plans.TmpFS
- * 3, Doc.Plans.DiscManager D5): the blocks in use are the first ones of
- * the area, without gaps, so
- * the area is what tmpfs uses, rounded up to the step it grows by.  A
- * block freed is filled from the last, whose owner slot is told where it
- * now is. */
+ * 3, Doc.Plans.DiscManager D5 and 6.3): the blocks in use are the first
+ * ones of the area, without gaps, so the area is what the disc uses,
+ * rounded up to the step it grows by.  A block freed is filled from the
+ * last, whose owner slot is told where it now is.
+ *
+ * An area's maximum is address space reserved for it, and the areas share
+ * 1.25 GB (Kernel h.memmap), so a RAM disc's area starts small and is made
+ * again, twice as large, when it is full, up to its cap: its limit, or
+ * for a disc with none what memory there is (Andy, 20/11/2026: "don't
+ * reserve huge maximums").  Making it again copies every block into the
+ * new area, under the store's lock, and tells each block's owner slot
+ * where it now is, as a freed block's move does.
+ *
+ * Two locks: lock, over the blocks and the counts, which every read and
+ * write of the disc's data takes; and grow, taken first, over any change
+ * to the area itself (growing, shrinking, making it again), so that only
+ * one is ever under way.  OS_ChangeDynamicArea and OS_DynamicArea are
+ * called holding grow but never lock: they take the RISC OS lock, which
+ * must never be waited for while holding a lock someone holding it may
+ * want (Doc.Kernel.Architecture, "The compatibility domain"). */
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include "kernel.h"
+#include "stdio.h"
 #include "stdlib.h"
 #include "string.h"
 #include "swis.h"
@@ -37,6 +53,9 @@
 #define STEP   (64u * 1024u)
 #define STEP_BLOCKS (STEP / RAMFS_BLOCK)
 
+/* A new RAM disc's area's first maximum, before it is first made again. */
+#define FIRST_MAX (4u * 1024u * 1024u)
+
 /* The dynamic area's flags (Kernel h.dynamicarea, as hdr.OSMem): read
  * and write, and not user draggable, since only RAMFS may move its
  * memory (DynAreaFlags_NotUserDraggable). */
@@ -47,13 +66,19 @@
 #define PRE_SHRINK 2
 
 struct ramfs_store {
-  mtx_t      lock;
+  mtx_t      lock;                   /* the blocks, used, room, owner */
+  mtx_t      grow;                   /* the area: taken before lock */
   long       area;                   /* its number */
   uint8_t   *base;
+  uint64_t   max;                    /* the area's maximum, bytes */
+  uint64_t   cap;                    /* the most max may become; 0 none */
   uint64_t   used;                   /* blocks in use: the first ones */
   uint64_t   room;                   /* blocks the area holds now */
   uint8_t ***owner;                  /* owner[i]: the slot leading to block i */
   uint64_t   owner_slots;
+  uint64_t   remade;                 /* times made again, for the self-test */
+  void      *pw;
+  char       name[40];
 };
 
 /* How many of the stores RAMFS is resizing now, the handler's to ask.
@@ -85,28 +110,74 @@ uint64_t ramfs_store_ram(unsigned divisor)
   return (uint64_t)page * (uint64_t)pages / divisor;
 }
 
+uint64_t ramfs_store_free_memory(void)
+{
+  uint64_t free_bytes = 0;
+
+  if (_swix(OS_DynamicArea, _IN(0) | _OUT(2), 5L, &free_bytes) != NULL)
+    return 0;
+  return free_bytes;
+}
+
 extern void ramfs_area_entry(void);
 
-ramfs_store_t *ramfs_store_new(void *pw, const char *name, uint64_t max)
+static uint64_t round_step(uint64_t bytes)
 {
-  ramfs_store_t   *s = calloc(1, sizeof *s);
-  long             area = 0, base = 0;
-  _kernel_oserror *e;
+  return (bytes + STEP - 1) / STEP * STEP;
+}
+
+/* An area called name, at most max bytes, empty: its number and base. */
+static bool area_new(void *pw, const char *name, uint64_t max, long *area, long *base)
+{
+  return _swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3), 0L, -1L, 0L, -1L,
+               (long)AREA_FLAGS, (long)max, (long)ramfs_area_entry, (long)pw, name, area,
+               base) == NULL;
+}
+
+/* An area removed, which its handler must allow (the kernel shrinks it to
+ * nothing first). */
+static void area_remove(long area)
+{
+  __atomic_add_fetch(&resizing_any, 1, __ATOMIC_ACQ_REL);
+  (void)_swix(OS_DynamicArea, _INR(0, 1), 1L, area);
+  __atomic_sub_fetch(&resizing_any, 1, __ATOMIC_ACQ_REL);
+}
+
+/* An area by change bytes: what really moved, signed. */
+static int64_t area_change(long area, int64_t change)
+{
+  long moved = 0;
+
+  __atomic_add_fetch(&resizing_any, 1, __ATOMIC_ACQ_REL);
+  if (_swix(OS_ChangeDynamicArea, _INR(0, 1) | _OUT(1), area, (long)change, &moved) != NULL)
+    moved = 0;
+  __atomic_sub_fetch(&resizing_any, 1, __ATOMIC_ACQ_REL);
+  return change < 0 ? -(int64_t)moved : (int64_t)moved;
+}
+
+ramfs_store_t *ramfs_store_new(void *pw, const char *name, uint64_t max, uint64_t cap)
+{
+  ramfs_store_t *s = calloc(1, sizeof *s);
+  long           area = 0, base = 0;
 
   if (s == NULL)
     return NULL;
-
-  /* Size 0, base and number the kernel's, at most max (0: the kernel's
-   * choice, -1). */
-  e = _swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3), 0L, -1L, 0L, -1L, (long)AREA_FLAGS,
-            max != 0 ? (long)max : -1L, (long)ramfs_area_entry, (long)pw, name, &area, &base);
-  if (e != NULL) {
+  /* max 0: a RAM disc's, the first maximum, at most its cap. */
+  if (max == 0)
+    max = cap != 0 && cap < FIRST_MAX ? round_step(cap) : FIRST_MAX;
+  max = round_step(max);
+  if (!area_new(pw, name, max, &area, &base)) {
     free(s);
     return NULL;
   }
   mtx_init(&s->lock, mtx_plain);
+  mtx_init(&s->grow, mtx_plain);
   s->area = area;
   s->base = (uint8_t *)(uintptr_t)base;
+  s->max = max;
+  s->cap = cap;
+  s->pw = pw;
+  snprintf(s->name, sizeof s->name, "%s", name);
   return s;
 }
 
@@ -114,7 +185,7 @@ void ramfs_store_free(ramfs_store_t *s)
 {
   if (s == NULL)
     return;
-  (void)_swix(OS_DynamicArea, _INR(0, 1), 1L, s->area);
+  area_remove(s->area);
   free(s->owner);
   free(s);
 }
@@ -131,35 +202,115 @@ void ramfs_store_unlock(ramfs_store_t *s)
     mtx_unlock(&s->lock);
 }
 
-/* The area by change bytes, from RAMFS: what really moved.  Called with
- * the lock let go: OS_ChangeDynamicArea is UNSAFE, so it takes the RISC
- * OS lock (Doc.Kernel.Architecture, "The compatibility domain"), which
- * must never be waited for while holding a lock someone holding it may
- * want. */
-static int64_t resize(ramfs_store_t *s, int64_t change)
+/* With lock held: grow taken as well, letting lock go to wait for it if
+ * another holds it; true if the area changed meanwhile (room, so the
+ * caller looks again).  Both are held on return. */
+static bool take_grow(ramfs_store_t *s)
 {
-  long moved = 0;
+  uint64_t room = s->room;
 
+  if (mtx_trylock(&s->grow) == thrd_success)
+    return false;
   mtx_unlock(&s->lock);
-  __atomic_add_fetch(&resizing_any, 1, __ATOMIC_ACQ_REL);
-  if (_swix(OS_ChangeDynamicArea, _INR(0, 1) | _OUT(1), s->area, (long)change, &moved) != NULL)
-    moved = 0;
-  __atomic_sub_fetch(&resizing_any, 1, __ATOMIC_ACQ_REL);
+  mtx_lock(&s->grow);
   mtx_lock(&s->lock);
-  return change < 0 ? -(int64_t)moved : (int64_t)moved;
+  return s->room != room;
+}
+
+/* The most the area may be made: its cap, or for none what it holds now
+ * and the memory that is free (free_bytes, read without lock held). */
+static uint64_t ceiling(const ramfs_store_t *s, uint64_t free_bytes)
+{
+  if (s->cap != 0)
+    return round_step(s->cap);
+  return round_step(s->room * RAMFS_BLOCK + free_bytes);
+}
+
+/* With both locks held: the area made again, at most max bytes, the
+ * blocks copied into it.  Both are still held on return; false (and the
+ * old area kept) if the new one could not be had. */
+static bool remake(ramfs_store_t *s, uint64_t max)
+{
+  long     area = 0, base = 0, old = s->area;
+  uint64_t want = s->room * RAMFS_BLOCK + STEP;
+  uint8_t *to;
+  int64_t  got;
+
+  /* room cannot change while grow is held: only blocks within it are
+   * claimed meanwhile, which the copy takes. */
+  mtx_unlock(&s->lock);
+  if (!area_new(s->pw, s->name, max, &area, &base)) {
+    mtx_lock(&s->lock);
+    return false;
+  }
+  got = area_change(area, (int64_t)want);
+  if (got < (int64_t)(s->room * RAMFS_BLOCK)) {
+    area_remove(area);
+    mtx_lock(&s->lock);
+    return false;
+  }
+  mtx_lock(&s->lock);
+  to = (uint8_t *)(uintptr_t)base;
+  if (s->used != 0)
+    memcpy(to, s->base, s->used * RAMFS_BLOCK);
+  for (uint64_t i = 0; i < s->used; i++)
+    *s->owner[i] = to + i * RAMFS_BLOCK;
+  s->area = area;
+  s->base = to;
+  s->max = max;
+  s->room = (uint64_t)got / RAMFS_BLOCK;
+  s->remade++;
+  mtx_unlock(&s->lock);
+  area_remove(old);
+  mtx_lock(&s->lock);
+  return true;
 }
 
 bool ramfs_store_claim(ramfs_store_t *s, uint8_t **slot)
 {
   uint8_t *block;
 
-  /* Another may claim while the lock is let go to grow: look again. */
   while (s->used == s->room) {
-    int64_t grown = resize(s, STEP);
-    if (grown < RAMFS_BLOCK && s->used == s->room)
-      return false;
+    int64_t grown;
+
+    if (take_grow(s)) {
+      mtx_unlock(&s->grow);
+      continue;                         /* it changed meanwhile: look again */
+    }
+    if (s->used < s->room) {
+      mtx_unlock(&s->grow);
+      break;
+    }
+    if (s->room * RAMFS_BLOCK + STEP > s->max) {
+      /* Full at its maximum: made again, twice as large, within its
+       * ceiling. */
+      uint64_t most, max = s->max * 2, free_bytes = 0;
+
+      /* room cannot change while grow is held. */
+      if (s->cap == 0) {
+        mtx_unlock(&s->lock);
+        free_bytes = ramfs_store_free_memory();
+        mtx_lock(&s->lock);
+      }
+      most = ceiling(s, free_bytes);
+
+      if (max > most)
+        max = most;
+      if (max < s->room * RAMFS_BLOCK + STEP || !remake(s, max)) {
+        mtx_unlock(&s->grow);
+        return false;
+      }
+      mtx_unlock(&s->grow);
+      continue;
+    }
+    mtx_unlock(&s->lock);
+    grown = area_change(s->area, STEP);
+    mtx_lock(&s->lock);
     if (grown > 0)
       s->room += (uint64_t)grown / RAMFS_BLOCK;
+    mtx_unlock(&s->grow);
+    if (grown < RAMFS_BLOCK && s->used == s->room)
+      return false;
   }
   if (s->used == s->owner_slots) {
     uint64_t   slots = s->owner_slots != 0 ? s->owner_slots * 2 : 256;
@@ -187,13 +338,19 @@ void ramfs_store_release(ramfs_store_t *s, uint8_t **slot)
   }
   s->used--;
   *slot = NULL;
-  /* The top step is taken out of room before the lock is let go, so
-   * nothing claims a block in it meanwhile; what did not go comes back. */
-  if (s->room - s->used >= 2 * STEP_BLOCKS) {
+  /* Shrunk only if nothing else is changing the area (grow is free):
+   * otherwise a later release shrinks it.  The top step is taken out of
+   * room before lock is let go, so nothing claims a block in it
+   * meanwhile; what did not go comes back. */
+  if (s->room - s->used >= 2 * STEP_BLOCKS && mtx_trylock(&s->grow) == thrd_success) {
     int64_t shrunk;
+
     s->room -= STEP_BLOCKS;
-    shrunk = resize(s, -(int64_t)STEP);
+    mtx_unlock(&s->lock);
+    shrunk = area_change(s->area, -(int64_t)STEP);
+    mtx_lock(&s->lock);
     s->room += STEP_BLOCKS - (uint64_t)(shrunk < 0 ? -shrunk : 0) / RAMFS_BLOCK;
+    mtx_unlock(&s->grow);
   }
 }
 
@@ -204,10 +361,27 @@ void ramfs_store_moved(ramfs_store_t *s, uint8_t **slot)
 
 uint64_t ramfs_store_room(ramfs_store_t *s)
 {
-  uint64_t base = 0, size = 0, max = 0;
+  uint64_t most, used, free_bytes = s->cap == 0 ? ramfs_store_free_memory() : 0;
 
-  /* An area numbered from &100 gives its maximum without bit 7. */
-  if (_swix(OS_ReadDynamicArea, _IN(0) | _OUTR(0, 2), s->area, &base, &size, &max) != NULL)
-    return 0;
-  return max - __atomic_load_n(&s->used, __ATOMIC_RELAXED) * RAMFS_BLOCK;
+  mtx_lock(&s->lock);
+  most = ceiling(s, free_bytes);
+  used = s->used * RAMFS_BLOCK;
+  mtx_unlock(&s->lock);
+  return most > used ? most - used : 0;
+}
+
+void ramfs_store_set_cap(ramfs_store_t *s, uint64_t cap)
+{
+  mtx_lock(&s->lock);
+  s->cap = cap;
+  mtx_unlock(&s->lock);
+}
+
+void ramfs_store_figures(ramfs_store_t *s, uint64_t *max, uint64_t *size, uint64_t *remade)
+{
+  mtx_lock(&s->lock);
+  *max = s->max;
+  *size = s->room * RAMFS_BLOCK;
+  *remade = s->remade;
+  mtx_unlock(&s->lock);
 }
