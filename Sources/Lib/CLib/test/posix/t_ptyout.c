@@ -111,7 +111,7 @@ int main(int argc, char **argv)
 		if (_swix(OS_Descriptor, _INR(0, 2), 18L, pair, 0L) == NULL) {
 			CHECK(write(pair[1], "h\n", 2) == 2);
 			n = drain(pair[0], buf, 3);
-			show("PtyCreate, h\n", buf, n);
+			show("PtyCreate, h\\n", buf, n);
 			close(pair[1]);
 			close(pair[0]);
 		} else {
