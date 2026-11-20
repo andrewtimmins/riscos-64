@@ -1,0 +1,792 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The 2D engine (Doc.Plans.V3DEffects 1; h.engine): fill, blend, scale
+ * and shadow drawn by the 3D block into a surface the caller owns, for
+ * the Wimp's effects.
+ *
+ * A surface is memory the caller has (a framestore bank, a window
+ * buffer), named by a BO that only wraps it (vc4_bo_wrap), in the
+ * engine's own DRM file.  Every job goes through V3D_SubmitCL's path,
+ * vc4_submit_cl_ioctl, validator and all: the engine's shaders and lists
+ * are checked as a program's would be, so nothing it is asked can make
+ * the block read or write outside the surfaces it was given.  A job is
+ * one bin list over the destination with the operation's quad drawn once
+ * for each clip rectangle under its own CLIP_WINDOW, and a render list
+ * that loads, shades and stores only the tiles the clips meet.
+ *
+ * V3D_Engine (&81C8D), R0 the reason:
+ *   0 Info    -> R0 bit 0: ready; R1 the generation (changes when the
+ *                module starts again: every handle from before is gone)
+ *   1 Attach  R1 logical address, R2 bytes, R3 stride, R4 width, R5
+ *                height (pixels, 32 bits each) -> R0 the handle.  Only
+ *                memory any program may already write is taken: a
+ *                framestore bank (OS_Screen 23) or the Wimp's window
+ *                buffers (the dynamic area "Window buffers", contiguous,
+ *                OS_Memory 64), below 1 GB as the V3D sees it.
+ *   2 Detach  R1 the handle
+ *   3 Draw    R1 a v3d_draw_t (h.engine) -> R1 the block, job_us set
+ * Draw waits for its job (at most timeout_us; 50 ms if 0): ETIME if it
+ * did not finish, and the engine refuses work until *V3DEngine Reset.
+ *
+ * The caches: surfaces are cached memory to the ARM and the V3D does not
+ * snoop, so before a job the rows of the source it reads are cleaned and
+ * the destination's tiles cleaned and invalidated, and after it those
+ * tiles are invalidated again (a line the ARM fetched meanwhile would be
+ * stale). */
+
+#include <stdarg.h>
+#include <stdlib.h>
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "vc4_drv.h"
+#include "vc4_packet.h"
+#include "qpu.h"
+#include "shaders2d.h"
+#include "engine.h"
+
+#define ENGINE_TASK  0xFFFFFFF0u        /* the engine's DRM file */
+
+struct vc4_file *vc4_file_for(uint32_t task, bool make);
+#define SURFACES     256u
+#define BUS_ALIAS    0xC0000000u        /* uncached, as the driver's BOs */
+#define TILE         64
+
+typedef struct {
+	uint32_t bo;                      /* 0: free */
+	uint8_t *logical;
+	uint32_t bus, bytes, stride, width, height;
+	bool     cached;
+} surface_t;
+
+static struct mutex     lock;
+static struct vc4_file *ef;
+static surface_t        surfaces[SURFACES];
+static uint32_t         fs[V3DE_OPS + 1], vs, cs, verts;   /* + 1: scale with red and blue swapped */
+static uint32_t        *vmap;
+static bool             ready, broken;
+static uint64_t         generation;
+static unsigned long    jobs, failures, timeouts;
+static uint64_t         busy_us;
+
+static const unsigned samples[V3DE_OPS] = {
+	SH2D_FILL_SAMPLES, SH2D_BLEND_SAMPLES, SH2D_SCALE_SAMPLES, SH2D_SHADOW_SAMPLES
+};
+
+/* --- starting ------------------------------------------------------------------- */
+
+static int shader(unsigned (*make)(uint64_t *), uint32_t *handle)
+{
+	static uint64_t code[SH2D_MOST];
+	struct drm_vc4_create_shader_bo args;
+	unsigned n = make(code);
+
+	memset(&args, 0, sizeof args);
+	args.size = n * 8u;
+	args.data = (uint64_t)(uintptr_t)code;
+	if (vc4_create_shader_bo_ioctl(&vc4_device.base, &args, ef) != 0)
+		return -EINVAL;
+	*handle = args.handle;
+	return 0;
+}
+
+static unsigned scale_plain(uint64_t *code) { return sh2d_scale(code, false); }
+static unsigned scale_swap(uint64_t *code) { return sh2d_scale(code, true); }
+static unsigned vertex_cs(uint64_t *code) { return qpu_vertex_copy_shader(code, 0, 7); }
+static unsigned vertex_vs(uint64_t *code) { return qpu_vertex_copy_shader(code, 4, 3); }
+
+/* With the lock held. */
+static bool start(void)
+{
+	struct drm_vc4_create_bo cb = { .size = 4096 };
+	struct drm_vc4_mmap_bo   mb;
+	int ret = 0;
+
+	if (ready)
+		return true;
+	if (vc4_device.v3d == NULL)
+		return false;
+	ef = vc4_file_for(ENGINE_TASK, true);
+	if (ef == NULL)
+		return false;
+	ret = shader(sh2d_fill, &fs[V3DE_FILL]);
+	ret = ret ? ret : shader(sh2d_blend, &fs[V3DE_BLEND]);
+	ret = ret ? ret : shader(scale_plain, &fs[V3DE_SCALE]);
+	ret = ret ? ret : shader(scale_swap, &fs[V3DE_OPS]);
+	ret = ret ? ret : shader(sh2d_shadow, &fs[V3DE_SHADOW]);
+	ret = ret ? ret : shader(vertex_vs, &vs);
+	ret = ret ? ret : shader(vertex_cs, &cs);
+	ret = ret ? ret : vc4_create_bo_ioctl(&vc4_device.base, &cb, ef);
+	if (ret == 0) {
+		verts = cb.handle;
+		mb.handle = verts;
+		ret = vc4_mmap_bo_ioctl(&vc4_device.base, &mb, ef);
+		vmap = ret == 0 ? (uint32_t *)(uintptr_t)mb.offset : NULL;
+	}
+	if (ret != 0 || vmap == NULL) {
+		v3d_log("V3D engine: not started (%d): its shaders or buffers could not be made", ret);
+		vc4_close_file(&vc4_device.base, ef);
+		ef = NULL;
+		return false;
+	}
+	generation = v3d_now_ns() | 1u;
+	ready = true;
+	broken = false;
+	v3d_log("V3D engine: started, shaders fill, blend, scale (and with red and blue swapped), shadow validated");
+	return true;
+}
+
+bool v3d_engine_ready(void)
+{
+	bool ok;
+
+	mutex_lock(&lock);
+	ok = start() && !broken;
+	mutex_unlock(&lock);
+	return ok;
+}
+
+void v3d_engine_final(void)
+{
+	mutex_lock(&lock);
+	if (ef != NULL)
+		vc4_close_file(&vc4_device.base, ef);   /* every surface's BO, and the shaders */
+	ef = NULL;
+	memset(surfaces, 0, sizeof surfaces);
+	ready = false;
+	mutex_unlock(&lock);
+}
+
+/* --- surfaces --------------------------------------------------------------------- */
+
+/* With the lock held. */
+static int attach(void *logical, uint32_t bus, uint32_t bytes, uint32_t stride, uint32_t width,
+		  uint32_t height, bool cached, uint32_t *handle)
+{
+	uint32_t bo = 0;
+	int      ret;
+
+	if (!start())
+		return -ENODEV;
+	if (width == 0 || height == 0 || width > 2048u || height > 2048u || stride < width * 4u ||
+	    (stride & 3u) != 0 || (uint64_t)stride * height > bytes || (bus & 3u) != 0)
+		return -EINVAL;
+	for (uint32_t h = 1; h < SURFACES; h++) {
+		if (surfaces[h].bo != 0)
+			continue;
+		/* The BO starts at the page the surface starts in, as a BO's
+		 * offsets are from its start: the surface's own offset is
+		 * kept for the jobs' addresses. */
+		ret = vc4_bo_wrap(ef, logical, bus, bytes, &bo);
+		if (ret != 0)
+			return ret;
+		surfaces[h] = (surface_t){ bo, logical, bus, bytes, stride, width, height, cached };
+		*handle = h;
+		return 0;
+	}
+	return -ENOSPC;
+}
+
+int v3d_engine_attach_raw(void *logical, uint32_t bus, uint32_t bytes, uint32_t stride,
+			  uint32_t width, uint32_t height, uint32_t *handle)
+{
+	int ret;
+
+	mutex_lock(&lock);
+	ret = attach(logical, bus, bytes, stride, width, height, false, handle);
+	mutex_unlock(&lock);
+	return ret;
+}
+
+int v3d_engine_detach(uint32_t handle)
+{
+	int ret = -EINVAL;
+
+	mutex_lock(&lock);
+	if (handle != 0 && handle < SURFACES && surfaces[handle].bo != 0 && ef != NULL) {
+		ret = vc4_gem_close_ioctl(&vc4_device.base, surfaces[handle].bo, ef);
+		surfaces[handle].bo = 0;
+	}
+	mutex_unlock(&lock);
+	return ret;
+}
+
+/* The bus address of logical, if the whole of [logical, logical + bytes)
+ * is memory any program may write anyway, contiguous and below 1 GB. */
+static bool allowed(const uint8_t *logical, uint32_t bytes, uint32_t *bus)
+{
+	long     base = 0, size = 0, phys = 0, kind = 0, number = 0;
+	uint64_t at = (uint64_t)(uintptr_t)logical;
+
+	/* A framestore bank (OS_Screen 23: RiscOS-64's own, the framestore's
+	 * logical base, size and physical address). */
+	if (_swix(OS_Screen, _IN(0) | _OUTR(0, 2), 23L, &base, &size, &phys) == NULL &&
+	    at >= (uint64_t)base && at + bytes <= (uint64_t)base + (uint64_t)size) {
+		uint64_t p = (uint64_t)phys + (at - (uint64_t)base);
+
+		if (p + bytes > 0x40000000u)
+			return false;
+		*bus = BUS_ALIAS | (uint32_t)p;
+		return true;
+	}
+	/* The Wimp's window buffers: one physically contiguous run
+	 * (Desktop.Wimp c.buffers); checked page by page all the same. */
+	if (_swix(OS_DynamicArea, _INR(0, 1) | _OUTR(0, 1), 20L, (long)at, &kind, &number) != NULL ||
+	    kind != 0)
+		return false;
+	{
+		const char *name = NULL;
+		long        da_base = 0, da_size = 0;
+
+		if (_swix(OS_DynamicArea, _INR(0, 1) | _OUT(2) | _OUT(3) | _OUT(8), 2L, number,
+			  &da_size, &da_base, &name) != NULL || name == NULL ||
+		    strcmp(name, "Window buffers") != 0 ||
+		    at + bytes > (uint64_t)da_base + (uint64_t)da_size)
+			return false;
+	}
+	{
+		static uint64_t entries[64][3];
+		uint64_t first = at & ~4095ull, last = (at + bytes - 1u) & ~4095ull, p0 = 0;
+		uint64_t page = first;
+
+		while (page <= last) {
+			unsigned n = 0;
+
+			for (; n < 64u && page <= last; n++, page += 4096u) {
+				entries[n][0] = 0;
+				entries[n][1] = page;
+				entries[n][2] = 0;
+			}
+			/* Logical given (bit 9), physical wanted (bit 13), 64-bit
+			 * entries (reason 64; Kernel c.memory, convert). */
+			if (_swix(OS_Memory, _INR(0, 2), 64L | (1L << 9) | (1L << 13), entries, (long)n) !=
+			    NULL)
+				return false;
+			for (unsigned i = 0; i < n; i++) {
+				uint64_t want = p0 + (entries[i][1] - first);
+
+				if (entries[i][1] == first)
+					p0 = want = entries[i][2];
+				if (entries[i][2] != want)
+					return false;    /* not contiguous */
+			}
+		}
+		if (p0 + (at - first) + bytes > 0x40000000u)
+			return false;
+		*bus = BUS_ALIAS | (uint32_t)(p0 + (at - first));
+	}
+	return true;
+}
+
+/* --- jobs --------------------------------------------------------------------------- */
+
+typedef struct {
+	uint8_t  b[640];
+	unsigned n;
+} cl_t;
+
+static void cl_u8(cl_t *c, uint32_t v)  { c->b[c->n++] = (uint8_t)v; }
+static void cl_u16(cl_t *c, uint32_t v) { cl_u8(c, v & 0xFFu); cl_u8(c, v >> 8); }
+static void cl_u32(cl_t *c, uint32_t v) { cl_u16(c, v & 0xFFFFu); cl_u16(c, v >> 16); }
+
+static void bin_start(cl_t *c, uint32_t w, uint32_t h)
+{
+	c->n = 0;
+	cl_u8(c, VC4_PACKET_TILE_BINNING_MODE_CONFIG);
+	cl_u32(c, 0);
+	cl_u32(c, 0);
+	cl_u32(c, 0);
+	cl_u8(c, (w + TILE - 1) / TILE);
+	cl_u8(c, (h + TILE - 1) / TILE);
+	cl_u8(c, VC4_BIN_CONFIG_AUTO_INIT_TSDA);
+	cl_u8(c, VC4_PACKET_START_TILE_BINNING);
+}
+
+static void bin_end(cl_t *c)
+{
+	cl_u8(c, VC4_PACKET_INCREMENT_SEMAPHORE);
+	cl_u8(c, VC4_PACKET_FLUSH);
+}
+
+/* The quad's state (as c.test2d's), then for each clip its window and
+ * the six vertices. */
+static void bin_draw(cl_t *c, uint32_t w, uint32_t h, const int32_t (*clips)[4], unsigned n)
+{
+	cl_u8(c, VC4_PACKET_PRIMITIVE_LIST_FORMAT);
+	cl_u8(c, VC4_PRIMITIVE_LIST_FORMAT_16_INDEX | VC4_PRIMITIVE_LIST_FORMAT_TYPE_TRIANGLES);
+	cl_u8(c, VC4_PACKET_CONFIGURATION_BITS);
+	cl_u8(c, VC4_CONFIG_BITS_ENABLE_PRIM_FRONT | VC4_CONFIG_BITS_ENABLE_PRIM_BACK);
+	cl_u8(c, 7u << VC4_CONFIG_BITS_DEPTH_FUNC_SHIFT);
+	cl_u8(c, 0);
+	cl_u8(c, VC4_PACKET_VIEWPORT_OFFSET);
+	cl_u16(c, (w / 2u) * 16u);
+	cl_u16(c, (h / 2u) * 16u);
+	cl_u8(c, VC4_PACKET_CLIPPER_XY_SCALING);
+	cl_u32(c, qpu_f32((int32_t)(w / 2u * 16u), 0));
+	cl_u32(c, qpu_f32((int32_t)(h / 2u * 16u), 0));
+	cl_u8(c, VC4_PACKET_CLIPPER_Z_SCALING);
+	cl_u32(c, qpu_f32(1, 1));
+	cl_u32(c, qpu_f32(1, 1));
+	cl_u8(c, VC4_PACKET_GL_SHADER_STATE);
+	cl_u32(c, 2);
+	for (unsigned i = 0; i < n; i++) {
+		cl_u8(c, VC4_PACKET_CLIP_WINDOW);
+		cl_u16(c, (uint32_t)clips[i][0]);
+		cl_u16(c, (uint32_t)clips[i][1]);
+		cl_u16(c, (uint32_t)(clips[i][2] - clips[i][0]));
+		cl_u16(c, (uint32_t)(clips[i][3] - clips[i][1]));
+		cl_u8(c, VC4_PACKET_GL_ARRAY_PRIMITIVE);
+		cl_u8(c, 4);
+		cl_u32(c, 6);
+		cl_u32(c, 0);
+	}
+}
+
+static void quad(uint32_t w, uint32_t h, int32_t x0, int32_t y0, int32_t x1, int32_t y1)
+{
+	const int32_t xy[6][2] = { { x0, y0 }, { x1, y0 }, { x0, y1 },
+				   { x1, y0 }, { x1, y1 }, { x0, y1 } };
+
+	for (unsigned i = 0; i < 6; i++) {
+		int32_t   xs = xy[i][0] * 16 - (int32_t)(w / 2u * 16u);
+		int32_t   ys = xy[i][1] * 16 - (int32_t)(h / 2u * 16u);
+		uint32_t *o = vmap + i * 7u;
+
+		o[0] = qpu_f32_ratio(xs, 8u * w);
+		o[1] = qpu_f32_ratio(ys, 8u * h);
+		o[2] = qpu_f32(1, 1);
+		o[3] = qpu_f32(1, 0);
+		o[4] = ((uint32_t)ys << 16) | ((uint32_t)xs & 0xFFFFu);
+		o[5] = qpu_f32(1, 1);
+		o[6] = qpu_f32(1, 0);
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* Table 45's record with the BO indices before it (c.selftest
+ * v3d_t_shader_record's layout). */
+static unsigned record(uint8_t *rec)
+{
+	uint32_t *hd = (uint32_t *)(void *)rec;
+	uint8_t  *r = rec + 20;
+	uint32_t  zero = 0, second = 16;
+
+	hd[0] = 0;
+	hd[1] = 1;
+	hd[2] = 2;
+	hd[3] = 3;
+	hd[4] = 3;
+	memset(r, 0, 52);
+	r[0] = VC4_SHADER_FLAG_FS_SINGLE_THREAD | VC4_SHADER_FLAG_ENABLE_CLIPPING;
+	r[14] = 0x03;
+	r[15] = 28;
+	r[26] = 0x03;
+	r[27] = 28;
+	memcpy(r + 36, &zero, 4);
+	r[40] = 16 - 1;
+	r[41] = 28;
+	memcpy(r + 44, &second, 4);
+	r[48] = 12 - 1;
+	r[49] = 28;
+	r[50] = 16;
+	r[51] = 16;
+	return 72;
+}
+
+static void cache_rows(const surface_t *s, int32_t x0, int32_t y0, int32_t x1, int32_t y1, bool inv)
+{
+	if (!s->cached || x1 <= x0 || y1 <= y0)
+		return;
+	for (int32_t y = y0; y < y1; y++) {
+		const uint8_t *row = s->logical + (uint64_t)y * s->stride + (uint64_t)x0 * 4u;
+
+		if (inv)
+			v3d_dcache_clean_inv(row, (size_t)(x1 - x0) * 4u);
+		else
+			v3d_dcache_clean(row, (size_t)(x1 - x0) * 4u);
+	}
+}
+
+static bool meet(const int32_t *a, const int32_t *b, int32_t *out)
+{
+	out[0] = a[0] > b[0] ? a[0] : b[0];
+	out[1] = a[1] > b[1] ? a[1] : b[1];
+	out[2] = a[2] < b[2] ? a[2] : b[2];
+	out[3] = a[3] < b[3] ? a[3] : b[3];
+	return out[2] > out[0] && out[3] > out[1];
+}
+
+/* With the lock held: the job, submitted and waited for. */
+static int submit(const surface_t *dst, uint32_t dst_bo, uint32_t src_bo, uint32_t fs_bo,
+		  const cl_t *bcl, const uint32_t *uniforms, unsigned count, const int32_t *tiles,
+		  uint32_t timeout_us, uint32_t *job_us)
+{
+	static struct drm_vc4_submit_cl args;
+	static uint8_t  rec[80];
+	uint32_t        bos[6] = { fs_bo, vs, cs, verts, dst_bo, src_bo ? src_bo : dst_bo };
+	struct drm_vc4_wait_seqno wait;
+	uint64_t        t0 = v3d_now_ns();
+	int             ret;
+
+	memset(&args, 0, sizeof args);
+	args.bin_cl = (uint64_t)(uintptr_t)bcl->b;
+	args.bin_cl_size = bcl->n;
+	args.shader_rec = (uint64_t)(uintptr_t)rec;
+	args.shader_rec_size = record(rec);
+	args.shader_rec_count = 1;
+	args.uniforms = (uint64_t)(uintptr_t)uniforms;
+	args.uniforms_size = count * 4u;
+	args.bo_handles = (uint64_t)(uintptr_t)bos;
+	args.bo_handle_count = 6;
+	args.width = dst->width;
+	args.height = dst->height;
+	args.min_x_tile = (uint8_t)(tiles[0] / TILE);
+	args.min_y_tile = (uint8_t)(tiles[1] / TILE);
+	args.max_x_tile = (uint8_t)((tiles[2] - 1) / TILE);
+	args.max_y_tile = (uint8_t)((tiles[3] - 1) / TILE);
+	args.zs_read.hindex = args.zs_write.hindex = ~0u;
+	args.msaa_color_write.hindex = args.msaa_zs_write.hindex = ~0u;
+	args.color_read.hindex = 4;
+	args.color_read.bits =
+		VC4_SET_FIELD(VC4_TILING_FORMAT_LINEAR, VC4_LOADSTORE_TILE_BUFFER_TILING) |
+		VC4_SET_FIELD(VC4_LOADSTORE_TILE_BUFFER_COLOR, VC4_LOADSTORE_TILE_BUFFER_BUFFER) |
+		VC4_SET_FIELD(VC4_LOADSTORE_TILE_BUFFER_RGBA8888, VC4_LOADSTORE_TILE_BUFFER_FORMAT);
+	args.color_write.hindex = 4;
+	args.color_write.bits =
+		VC4_SET_FIELD(VC4_TILING_FORMAT_LINEAR, VC4_RENDER_CONFIG_MEMORY_FORMAT) |
+		VC4_SET_FIELD(VC4_RENDER_CONFIG_FORMAT_RGBA8888, VC4_RENDER_CONFIG_FORMAT);
+	ret = vc4_submit_cl_ioctl(&vc4_device.base, &args, ef);
+	if (ret != 0) {
+		failures++;
+		return ret;
+	}
+	wait.seqno = args.seqno;
+	wait.timeout_ns = (uint64_t)(timeout_us ? timeout_us : 50000u) * 1000u;
+	ret = vc4_wait_seqno_ioctl(&vc4_device.base, &wait, ef);
+	if (ret != 0) {
+		timeouts++;
+		broken = true;
+		v3d_log("V3D engine: job %llu not done in %u us: the engine is off until *V3DEngine Reset",
+			(unsigned long long)args.seqno, (unsigned)(timeout_us ? timeout_us : 50000u));
+		return ret;
+	}
+	jobs++;
+	*job_us = (uint32_t)((v3d_now_ns() - t0) / 1000u);
+	busy_us += *job_us;
+	return 0;
+}
+
+/* The uniforms of each operation (c.shaders2d says what each reads). */
+static unsigned uniforms_for(const v3d_draw_t *d, const surface_t *dst, const surface_t *src,
+			     int32_t qx0, int32_t qy0, int32_t qx1, int32_t qy1, uint32_t *u)
+{
+	unsigned n = 0;
+	uint32_t alpha = d->alpha > 255u ? 255u : d->alpha, a4 = alpha * 0x01010101u;
+	uint32_t force = (d->flags & V3DE_SRC_ALPHA) ? 0u : 0xFFFFFFFFu;
+
+	(void)dst;
+	switch (d->op) {
+	case V3DE_FILL:
+		u[n++] = d->colour;
+		u[n++] = a4;
+		break;
+	case V3DE_BLEND:
+		u[n++] = 5;                                  /* the source's BO index */
+		u[n++] = (uint32_t)(d->sx - d->rect[0]);
+		u[n++] = (uint32_t)(d->sy - d->rect[1]);
+		u[n++] = src->stride;
+		u[n++] = src->stride * src->height - 4u;
+		u[n++] = 0;
+		u[n++] = force;
+		u[n++] = a4;
+		break;
+	case V3DE_SCALE: {
+		/* u = x * sw / dw + ((1 - 2 * x0) * sw / dw + 2 * sx - 1) / 2, in
+		 * source pixels (texel centres on whole numbers), 16.16 sources. */
+		int64_t  dw = qx1 - qx0, dh = qy1 - qy0;
+		uint32_t clampv = src->stride * src->height - 4u;
+
+		for (unsigned k = 0; k < 4; k++)
+			u[n++] = 5;
+		u[n++] = qpu_f32_ratio(d->sw, (uint64_t)dw * 65536u);
+		u[n++] = qpu_f32_ratio((1 - 2 * (int64_t)qx0) * d->sw + (2 * (int64_t)d->sx - 65536) * dw,
+				       (uint64_t)(2 * dw) * 65536u);
+		u[n++] = qpu_f32_ratio(d->sh, (uint64_t)dh * 65536u);
+		u[n++] = qpu_f32_ratio((1 - 2 * (int64_t)qy0) * d->sh + (2 * (int64_t)d->sy - 65536) * dh,
+				       (uint64_t)(2 * dh) * 65536u);
+		u[n++] = src->width - 1u;
+		u[n++] = src->width - 1u;
+		u[n++] = src->height - 1u;
+		u[n++] = src->height - 1u;
+		u[n++] = src->stride;
+		u[n++] = src->stride;
+		for (unsigned k = 0; k < 4; k++) {
+			u[n++] = clampv;
+			u[n++] = 0;
+		}
+		u[n++] = force;
+		u[n++] = a4;
+		break;
+	}
+	case V3DE_SHADOW: {
+		/* The rectangle S (rect moved by dx, dy) blurred by a box 2s
+		 * wide: fx = clamp(min((xc - (S.x0 - s)), ((S.x1 + s) - xc)) /
+		 * 2s, 0, 1) at pixel centre xc = x + 0.5. */
+		int64_t s = d->size > 0 ? d->size : 1;
+		int64_t a = d->rect[0] + d->dx - s, b = d->rect[2] + d->dx + s;
+		int64_t c = d->rect[1] + d->dy - s, e = d->rect[3] + d->dy + s;
+
+		u[n++] = qpu_f32_ratio(1, (uint64_t)(2 * s));
+		u[n++] = qpu_f32_ratio(1 - 2 * a, (uint64_t)(4 * s));
+		u[n++] = qpu_f32_ratio(2 * b - 1, (uint64_t)(4 * s));
+		u[n++] = qpu_f32_ratio(1, (uint64_t)(2 * s));
+		u[n++] = qpu_f32_ratio(1 - 2 * c, (uint64_t)(4 * s));
+		u[n++] = qpu_f32_ratio(2 * e - 1, (uint64_t)(4 * s));
+		u[n++] = qpu_f32_ratio(alpha, 255u);
+		break;
+	}
+	}
+	return n;
+}
+
+static int draw(v3d_draw_t *d)
+{
+	static uint32_t u[48];
+	static cl_t     bcl;
+	int32_t         clips[V3DE_CLIPS][4], q[4], whole[4], box[4], tiles[4];
+	const surface_t *dst, *src = NULL;
+	unsigned        n = 0, count;
+	int             ret;
+
+	if (!start())
+		return -ENODEV;
+	if (broken)
+		return -EIO;
+	if (d->op >= V3DE_OPS || d->dst == 0 || d->dst >= SURFACES || surfaces[d->dst].bo == 0)
+		return -EINVAL;
+	dst = &surfaces[d->dst];
+	if (dst->stride != dst->width * 4u || (dst->bus & 15u) != 0)
+		return -EINVAL;      /* the render list's stride is the frame's; tile stores 16-byte */
+	if (d->op == V3DE_BLEND || d->op == V3DE_SCALE) {
+		if (d->src == 0 || d->src >= SURFACES || surfaces[d->src].bo == 0)
+			return -EINVAL;
+		src = &surfaces[d->src];
+		if (d->op == V3DE_SCALE && (d->sw <= 0 || d->sh <= 0))
+			return -EINVAL;
+	}
+	/* The quad: the rectangle, or for a shadow the rectangle moved and
+	 * grown by the blur; on the destination. */
+	whole[0] = 0;
+	whole[1] = 0;
+	whole[2] = (int32_t)dst->width;
+	whole[3] = (int32_t)dst->height;
+	memcpy(q, d->rect, sizeof q);
+	if (d->op == V3DE_SHADOW) {
+		q[0] = d->rect[0] + d->dx - d->size;
+		q[1] = d->rect[1] + d->dy - d->size;
+		q[2] = d->rect[2] + d->dx + d->size;
+		q[3] = d->rect[3] + d->dy + d->size;
+	}
+	if (!meet(q, whole, box))
+		return 0;
+	/* The clips, inside the quad and the destination. */
+	tiles[0] = tiles[1] = INT32_MAX;
+	tiles[2] = tiles[3] = INT32_MIN;
+	for (unsigned i = 0; i < (d->clip_count ? d->clip_count : 1u) && i < V3DE_CLIPS; i++) {
+		const int32_t *c = d->clip_count ? d->clips[i] : box;
+
+		if (!meet(c, box, clips[n]))
+			continue;
+		tiles[0] = clips[n][0] < tiles[0] ? clips[n][0] : tiles[0];
+		tiles[1] = clips[n][1] < tiles[1] ? clips[n][1] : tiles[1];
+		tiles[2] = clips[n][2] > tiles[2] ? clips[n][2] : tiles[2];
+		tiles[3] = clips[n][3] > tiles[3] ? clips[n][3] : tiles[3];
+		n++;
+	}
+	if (n == 0)
+		return 0;
+	/* The tiles they meet, whole. */
+	tiles[0] &= ~(TILE - 1);
+	tiles[1] &= ~(TILE - 1);
+	tiles[2] = (tiles[2] + TILE - 1) & ~(TILE - 1);
+	tiles[3] = (tiles[3] + TILE - 1) & ~(TILE - 1);
+	if (tiles[2] > (int32_t)dst->width)
+		tiles[2] = (int32_t)dst->width;
+	if (tiles[3] > (int32_t)dst->height)
+		tiles[3] = (int32_t)dst->height;
+
+	/* The quad over the part on the surface only: the shaded vertex's
+	 * 12.4 offsets reach 2048 pixels from the centre, and the uniforms
+	 * are worked out from the rectangle itself, not the quad. */
+	quad(dst->width, dst->height, box[0], box[1], box[2], box[3]);
+	bin_start(&bcl, dst->width, dst->height);
+	bin_draw(&bcl, dst->width, dst->height, (const int32_t (*)[4])clips, n);
+	bin_end(&bcl);
+	count = uniforms_for(d, dst, src, q[0], q[1], q[2], q[3], u);
+
+	if (src != NULL)
+		cache_rows(src, 0, 0, (int32_t)src->width, (int32_t)src->height, false);
+	cache_rows(dst, tiles[0], tiles[1], tiles[2], tiles[3], true);
+	ret = submit(dst, dst->bo, src ? src->bo : 0,
+		     d->op == V3DE_SCALE && (d->flags & V3DE_SWAP_RB) ? fs[V3DE_OPS] : fs[d->op], &bcl, u, count, tiles,
+		     d->timeout_us, &d->job_us);
+	cache_rows(dst, tiles[0], tiles[1], tiles[2], tiles[3], true);
+	(void)samples;
+	return ret;
+}
+
+int v3d_engine_draw(v3d_draw_t *d)
+{
+	int ret;
+
+	mutex_lock(&lock);
+	ret = draw(d);
+	mutex_unlock(&lock);
+	return ret;
+}
+
+/* The tiled copy: no primitives, the render list loads each tile from the
+ * raster source and stores it T-format (Mesa's vc4_tile_blit does the
+ * same with a colour read and a store). */
+int v3d_engine_tile(uint32_t dst_h, uint32_t src_h, uint32_t *job_us)
+{
+	static struct drm_vc4_submit_cl args;
+	static cl_t bcl;
+	const surface_t *dst, *src;
+	uint32_t bos[2];
+	struct drm_vc4_wait_seqno wait;
+	uint64_t t0;
+	int ret;
+
+	mutex_lock(&lock);
+	if (!start() || broken || dst_h == 0 || dst_h >= SURFACES || src_h == 0 ||
+	    src_h >= SURFACES || surfaces[dst_h].bo == 0 || surfaces[src_h].bo == 0) {
+		mutex_unlock(&lock);
+		return -EINVAL;
+	}
+	dst = &surfaces[dst_h];
+	src = &surfaces[src_h];
+	bos[0] = dst->bo;
+	bos[1] = src->bo;
+	bin_start(&bcl, src->width, src->height);
+	bin_end(&bcl);
+	memset(&args, 0, sizeof args);
+	args.bin_cl = (uint64_t)(uintptr_t)bcl.b;
+	args.bin_cl_size = bcl.n;
+	args.bo_handles = (uint64_t)(uintptr_t)bos;
+	args.bo_handle_count = 2;
+	args.width = src->width;
+	args.height = src->height;
+	args.max_x_tile = (uint8_t)((src->width - 1u) / TILE);
+	args.max_y_tile = (uint8_t)((src->height - 1u) / TILE);
+	args.zs_read.hindex = args.zs_write.hindex = ~0u;
+	args.msaa_color_write.hindex = args.msaa_zs_write.hindex = ~0u;
+	args.color_read.hindex = 1;
+	args.color_read.bits =
+		VC4_SET_FIELD(VC4_TILING_FORMAT_LINEAR, VC4_LOADSTORE_TILE_BUFFER_TILING) |
+		VC4_SET_FIELD(VC4_LOADSTORE_TILE_BUFFER_COLOR, VC4_LOADSTORE_TILE_BUFFER_BUFFER) |
+		VC4_SET_FIELD(VC4_LOADSTORE_TILE_BUFFER_RGBA8888, VC4_LOADSTORE_TILE_BUFFER_FORMAT);
+	args.color_write.hindex = 0;
+	args.color_write.bits =
+		VC4_SET_FIELD(VC4_TILING_FORMAT_T, VC4_RENDER_CONFIG_MEMORY_FORMAT) |
+		VC4_SET_FIELD(VC4_RENDER_CONFIG_FORMAT_RGBA8888, VC4_RENDER_CONFIG_FORMAT);
+	t0 = v3d_now_ns();
+	ret = vc4_submit_cl_ioctl(&vc4_device.base, &args, ef);
+	if (ret == 0) {
+		wait.seqno = args.seqno;
+		wait.timeout_ns = 50000000u;
+		ret = vc4_wait_seqno_ioctl(&vc4_device.base, &wait, ef);
+		if (ret != 0) {
+			timeouts++;
+			broken = true;
+		}
+	}
+	*job_us = (uint32_t)((v3d_now_ns() - t0) / 1000u);
+	mutex_unlock(&lock);
+	return ret;
+}
+
+/* --- the SWI and the command ----------------------------------------------------------- */
+
+int v3d_engine_swi(_kernel_swi_regs *r);
+int v3d_engine_swi(_kernel_swi_regs *r)
+{
+	int ret = 0;
+
+	switch ((uint32_t)r->r[0]) {
+	case 0:
+		mutex_lock(&lock);
+		r->r[0] = (start() && !broken) ? 1 : 0;
+		r->r[1] = (long)generation;
+		mutex_unlock(&lock);
+		return 0;
+	case 1: {
+		uint32_t bus = 0, handle = 0;
+		uint8_t *logical = (uint8_t *)(uintptr_t)r->r[1];
+		uint64_t bytes = (uint64_t)r->r[2];
+
+		if (bytes == 0 || bytes > 0x10000000u || !allowed(logical, (uint32_t)bytes, &bus))
+			return -EPERM;
+		mutex_lock(&lock);
+		ret = attach(logical, bus, (uint32_t)bytes, (uint32_t)r->r[3], (uint32_t)r->r[4],
+			     (uint32_t)r->r[5], true, &handle);
+		mutex_unlock(&lock);
+		if (ret == 0)
+			r->r[0] = (long)handle;
+		return ret;
+	}
+	case 2:
+		return v3d_engine_detach((uint32_t)r->r[1]);
+	case 3: {
+		v3d_draw_t *d = (v3d_draw_t *)(uintptr_t)r->r[1];
+
+		if (d == NULL || ((uintptr_t)d & 3u) != 0)
+			return -EFAULT;
+		return v3d_engine_draw(d);
+	}
+	default:
+		return -EINVAL;
+	}
+}
+
+void v3d_engine_command(const char *arg, void (*out)(const char *line));
+void v3d_engine_command(const char *arg, void (*out)(const char *line))
+{
+	char     line[200];
+	unsigned held = 0;
+
+	while (arg != NULL && *arg == ' ')
+		arg++;
+	if (arg != NULL && (arg[0] | 0x20) == 'r') {             /* Reset */
+		mutex_lock(&lock);
+		broken = false;
+		mutex_unlock(&lock);
+		out("V3D engine: on again");
+		return;
+	}
+	mutex_lock(&lock);
+	for (unsigned i = 1; i < SURFACES; i++)
+		held += surfaces[i].bo != 0;
+	snprintf(line, sizeof line,
+		 "V3D engine: %s; %u surfaces attached; jobs %lu (%llu us busy), refused %lu, timed "
+		 "out %lu",
+		 !ready ? "not started" : broken ? "OFF after a job timed out (*V3DEngine Reset)" : "ready",
+		 held, jobs, (unsigned long long)busy_us, failures, timeouts);
+	mutex_unlock(&lock);
+	out(line);
+}

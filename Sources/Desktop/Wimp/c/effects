@@ -1,0 +1,1241 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* effects.c: the compositor's effects (Doc.Plans.V3DEffects, agreed with
+ * Andy 20/11/2026): drop shadows behind windows and menus, translucent
+ * menus, a translucent window while it is dragged, smooth (bilinear)
+ * scaling of Wayland viewports, a zoom as a window opens, and a
+ * magnifying lens.  Settings by *WimpEffects, which the Windows page of
+ * Configure writes into Choices:Boot.PreDesk.WindowSetup.
+ *
+ * Everything is drawn into the page the compositor is composing (c.pages)
+ * after the windows are on it, by the V3D module's 2D engine (V3D_Engine,
+ * Video.HWSupport.V3D c.engine), a job per effect with the frame's damage
+ * as its clip rectangles.  The CPU is the fallback, as the plan requires:
+ * shadows and translucency are drawn by it when the engine is missing,
+ * off or busy; smooth scaling, the zoom and the lens are the engine's
+ * only (scaling then falls back to today's nearest-neighbour).  Only the
+ * primary display, in 32 bits a pixel, has effects.
+ *
+ * The effects move what is damaged: a window's shadow lies outside it, so
+ * when it moves, opens, closes or changes place in the stack the old and
+ * new shadows are marked (effects_mark, from a list of what cast a shadow
+ * at the last composite); the window being dragged translucently shows
+ * what is behind it, so it is not taken out of what is still to be
+ * composed (c.redraw); the zoom and the lens mark their boxes each frame
+ * they change.
+ *
+ * Locking: the settings, the lists and the surfaces table are changed
+ * under the Wimp's lock; the blits run without it (c.redraw) and only
+ * read what was prepared for them under it. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "stdio.h"
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "wimp.h"
+#include "buffers.h"
+#include "planes.h"
+#include "surface.h"
+#include "effects.h"
+
+#define V3D_Engine         0x81C8D
+#define FUTEX_WAKE_SHARED  0x101
+
+/* h.engine's block (Video.HWSupport.V3D): change both together. */
+#define V3DE_FILL      0u
+#define V3DE_BLEND     1u
+#define V3DE_SCALE     2u
+#define V3DE_SHADOW    3u
+#define V3DE_SRC_ALPHA 1u
+#define V3DE_SWAP_RB   2u
+#define V3DE_CLIPS     16u
+
+typedef struct {
+  uint32_t op, dst, src, flags;
+  int32_t  rect[4];
+  int32_t  sx, sy, sw, sh;
+  uint32_t colour;
+  uint32_t alpha;
+  int32_t  size, dx, dy;
+  uint32_t timeout_us;
+  uint32_t clip_count;
+  int32_t  clips[V3DE_CLIPS][4];
+  uint32_t job_us;
+} v3d_draw_t;
+
+/* The settings, as the Windows page shows them. */
+static struct {
+  bool     engine, shadows, menus, drags, smooth, zoom, magnifier;
+  unsigned strength, size;               /* shadows: percent, pixels */
+  unsigned menu_opacity, drag_opacity;   /* percent */
+  unsigned zoom_ms, magnify;
+} set = { true, true, false, false, true, false, false, 50u, 8u, 85u, 70u, 150u, 2u };
+
+/* What the engine and the CPU did, for *WimpEffects. */
+static unsigned long n_gpu, n_cpu, n_refused, gpu_us;
+
+/* --- the engine ------------------------------------------------------------------ */
+
+static bool     engine_up;               /* this frame */
+static uint64_t engine_gen;
+
+#define SURFACES 96u
+typedef struct {
+  const void *block;                     /* what was given back frees it (effects_forget) */
+  const void *pixels;
+  uint32_t    bytes, stride, width, height;
+  uint32_t    handle;                    /* 0: refused, do not ask again */
+} surface_t;
+static surface_t surfaces[SURFACES];
+static unsigned  surface_count;
+
+static void surfaces_drop(bool detach)
+{
+  for (unsigned i = 0; i < surface_count; i++)
+    if (detach && surfaces[i].handle != 0)
+      (void)_swix(V3D_Engine, _INR(0, 1), 2L, (long)surfaces[i].handle);
+  surface_count = 0;
+}
+
+/* The engine's handle for a surface, attached now if it is not (under
+ * the lock).  0 if it cannot be. */
+static uint32_t surface(const void *block, const void *pixels, uint32_t bytes, uint32_t stride,
+                        uint32_t width, uint32_t height)
+{
+  long h = 0;
+
+  if (!engine_up)
+    return 0;
+  for (unsigned i = 0; i < surface_count; i++)
+    if (surfaces[i].pixels == pixels) {
+      if (surfaces[i].bytes == bytes && surfaces[i].stride == stride &&
+          surfaces[i].width == width && surfaces[i].height == height)
+        return surfaces[i].handle;
+      /* The same memory as something else now (a mode change, a block
+       * given out again at another size): attached again. */
+      if (surfaces[i].handle != 0)
+        (void)_swix(V3D_Engine, _INR(0, 1), 2L, (long)surfaces[i].handle);
+      surfaces[i] = surfaces[--surface_count];
+      break;
+    }
+  if (surface_count == SURFACES)
+    surfaces_drop(true);
+  if (_swix(V3D_Engine, _INR(0, 5) | _OUT(0), 1L, pixels, (long)bytes, (long)stride,
+            (long)width, (long)height, &h) != NULL)
+    h = 0;
+  surfaces[surface_count].block = block;
+  surfaces[surface_count].pixels = pixels;
+  surfaces[surface_count].bytes = bytes;
+  surfaces[surface_count].stride = stride;
+  surfaces[surface_count].width = width;
+  surfaces[surface_count].height = height;
+  surfaces[surface_count].handle = (uint32_t)h;
+  surface_count++;
+  return (uint32_t)h;
+}
+
+/* Without the lock: only what was attached under it. */
+static uint32_t surface_found(const void *pixels)
+{
+  for (unsigned i = 0; i < surface_count; i++)
+    if (surfaces[i].pixels == pixels)
+      return surfaces[i].handle;
+  return 0;
+}
+
+void effects_forget(const void *block)
+{
+  for (unsigned i = 0; i < surface_count;) {
+    if (surfaces[i].block == block) {
+      if (surfaces[i].handle != 0)
+        (void)_swix(V3D_Engine, _INR(0, 1), 2L, (long)surfaces[i].handle);
+      surfaces[i] = surfaces[--surface_count];
+    } else {
+      i++;
+    }
+  }
+}
+
+static bool draw(v3d_draw_t *d)
+{
+  if (!engine_up || d->dst == 0)
+    return false;
+  d->timeout_us = 40000u;
+  if (_swix(V3D_Engine, _INR(0, 1), 3L, d) != NULL) {
+    n_refused++;
+    return false;
+  }
+  n_gpu++;
+  gpu_us += d->job_us;
+  return true;
+}
+
+/* --- the screen -------------------------------------------------------------------- */
+
+#define VAR_SCREENSTART 148u
+#define MODEFLAG_RGB    (1u << 14)
+
+static struct {
+  uint8_t *base;                         /* the page being composed */
+  uint32_t flags, pitch, log2bpp, xeig, yeig, width, height;
+  uint32_t handle;                       /* the engine's surface over it */
+  bool     ok;                           /* 32 bits a pixel: effects possible */
+} scr;
+
+static void read_screen(void)
+{
+  static const uint32_t ask[] = { VAR_SCREENSTART, 0u, 6u, 9u, 4u, 5u, 11u, 12u, 0xFFFFFFFFu };
+  uint32_t got[10] = { 0 };
+
+  scr.ok = false;
+  if (_swix(OS_ReadVduVariables, _INR(0, 1), ask, got) != NULL)
+    return;
+  scr.base = (uint8_t *)(uintptr_t)((uint64_t)got[0] | (uint64_t)got[1] << 32);
+  scr.flags = got[2];
+  scr.pitch = got[3];
+  scr.log2bpp = got[4];
+  scr.xeig = got[5];
+  scr.yeig = got[6];
+  scr.width = got[7] + 1u;
+  scr.height = got[8] + 1u;
+  scr.ok = scr.base != NULL && scr.log2bpp == 5 && scr.pitch >= scr.width * 4u;
+}
+
+/* A box in OS units to a rectangle of pixels from the top left. */
+static void to_px(const wimp_box_t *b, int32_t r[4])
+{
+  r[0] = b->x0 >> scr.xeig;
+  r[2] = b->x1 >> scr.xeig;
+  r[1] = (int32_t)scr.height - (b->y1 >> scr.yeig);
+  r[3] = (int32_t)scr.height - (b->y0 >> scr.yeig);
+  if (r[0] < 0) r[0] = 0;
+  if (r[1] < 0) r[1] = 0;
+  if (r[2] > (int32_t)scr.width) r[2] = (int32_t)scr.width;
+  if (r[3] > (int32_t)scr.height) r[3] = (int32_t)scr.height;
+}
+
+static bool meet(const int32_t *a, const int32_t *b, int32_t *out)
+{
+  out[0] = a[0] > b[0] ? a[0] : b[0];
+  out[1] = a[1] > b[1] ? a[1] : b[1];
+  out[2] = a[2] < b[2] ? a[2] : b[2];
+  out[3] = a[3] < b[3] ? a[3] : b[3];
+  return out[2] > out[0] && out[3] > out[1];
+}
+
+/* --- the CPU's versions ---------------------------------------------------------------- */
+
+static uint32_t muld(uint32_t a, uint32_t b)
+{
+  return (a * b + 127u) / 255u;
+}
+
+static uint32_t *px_at(int32_t x, int32_t y)
+{
+  return (uint32_t *)(void *)(scr.base + (uint64_t)y * scr.pitch) + x;
+}
+
+/* The shadow of the rectangle r moved by (dx, dy), blurred by s, alpha a,
+ * over the clip c: the engine's sums in rationals (c.engine, c.testengine). */
+static void shadow_cpu(const int32_t r[4], int32_t s, int32_t dx, int32_t dy, uint32_t a,
+                       const int32_t c[4])
+{
+  int64_t ax = r[0] + dx - s, bx = r[2] + dx + s, ay = r[1] + dy - s, by = r[3] + dy + s;
+  int64_t den = 16 * (int64_t)s * s;
+
+  for (int32_t y = c[1]; y < c[3]; y++) {
+    int64_t   ny = (2 * y + 1 - 2 * ay) < (2 * by - (2 * y + 1)) ? 2 * y + 1 - 2 * ay
+                                                              : 2 * by - (2 * y + 1);
+    uint32_t *p = px_at(c[0], y);
+
+    ny = ny < 0 ? 0 : ny > 4 * s ? 4 * s : ny;
+    if (ny == 0)
+      continue;
+    for (int32_t x = c[0]; x < c[2]; x++, p++) {
+      int64_t  nx = (2 * x + 1 - 2 * ax) < (2 * bx - (2 * x + 1)) ? 2 * x + 1 - 2 * ax
+                                                                : 2 * bx - (2 * x + 1);
+      uint32_t k, v = *p;
+
+      nx = nx < 0 ? 0 : nx > 4 * s ? 4 * s : nx;
+      if (nx == 0)
+        continue;
+      k = 255u - (uint32_t)((nx * ny * (int64_t)a * 2 + den) / (2 * den));
+      *p = (v & 0xFF000000u) | muld(v >> 16 & 0xFFu, k) << 16 | muld(v >> 8 & 0xFFu, k) << 8 |
+           muld(v & 0xFFu, k);
+    }
+  }
+}
+
+/* src (its pixel (sx, sy) at the clip's rectangle origin rx, ry) over the
+ * page in c, alpha a. */
+static void blend_cpu(const uint8_t *src, uint32_t stride, int32_t rx, int32_t ry, const int32_t c[4],
+                      uint32_t a)
+{
+  for (int32_t y = c[1]; y < c[3]; y++) {
+    const uint32_t *s = (const uint32_t *)(const void *)(src + (uint64_t)(y - ry) * stride) +
+                        (c[0] - rx);
+    uint32_t       *p = px_at(c[0], y);
+
+    for (int32_t x = c[0]; x < c[2]; x++, p++, s++) {
+      uint32_t v = *p, w = *s, out = 0;
+
+      for (unsigned sh = 0; sh < 24; sh += 8) {
+        uint32_t m = muld(w >> sh & 0xFFu, a) + muld(v >> sh & 0xFFu, 255u - a);
+
+        out |= (m > 255u ? 255u : m) << sh;
+      }
+      *p = (v & 0xFF000000u) | out;
+    }
+  }
+}
+
+/* --- shadows ---------------------------------------------------------------------------- */
+
+typedef struct {
+  int32_t  rect[4];                      /* the window, pixels */
+  unsigned n;
+  int32_t  clips[V3DE_CLIPS][4];
+} shadow_op_t;
+
+#define SHADOW_OPS 64u
+static shadow_op_t ops[SHADOW_OPS];
+static unsigned    op_count;
+
+static int32_t shadow_px(void)
+{
+  return (int32_t)set.size;
+}
+
+static uint32_t shadow_alpha(void)
+{
+  return set.strength * 255u / 100u;
+}
+
+/* The box a shadow of the outline b can darken, OS units: moved by half
+ * its size right and down, grown by its size. */
+static wimp_box_t ring(const wimp_box_t *b)
+{
+  int32_t    s = shadow_px(), d = s / 2;
+  wimp_box_t r = { b->x0 + ((d - s) << scr.xeig), b->y0 - ((d + s) << scr.yeig),
+                   b->x1 + ((d + s) << scr.xeig), b->y1 - ((d - s) << scr.yeig) };
+
+  return r;
+}
+
+static bool top_level(const wimp_win_t *w)
+{
+  return w->parent == NULL && (w->def.flags & WF_BACKWINDOW) == 0 && w != wimp_iconbar() &&
+         !w->hidden;
+}
+
+static bool casts(const wimp_win_t *w)
+{
+  return wimp_win_shown(w) && top_level(w) && wimp_screenlock_allows(w) && !wimp_planes_is(w);
+}
+
+bool effects_keeps_composed(const wimp_win_t *w)
+{
+  return scr.ok && ((set.shadows && top_level(w)) || effects_window_alpha(w) < 255u ||
+                    effects_zooming(w));
+}
+
+/* The region r as ops for the rectangle of window box b. */
+static void ops_add(const wimp_box_t *b, wimp_region_t r)
+{
+  shadow_op_t *op = NULL;
+  int          at;
+
+  for (at = wimp_region_first(r); at != REGION_NONE; at = wimp_region_next(at)) {
+    int32_t c[4];
+
+    to_px(wimp_region_box(at), c);
+    if (c[2] <= c[0] || c[3] <= c[1])
+      continue;
+    if (op == NULL || op->n == V3DE_CLIPS) {
+      if (op_count == SHADOW_OPS)
+        return;
+      op = &ops[op_count++];
+      op->n = 0;
+      to_px(b, op->rect);
+      /* to_px clips to the screen; the shadow's sums want the window's
+       * own edges, which may be off it. */
+      op->rect[0] = b->x0 >> scr.xeig;
+      op->rect[2] = b->x1 >> scr.xeig;
+      op->rect[1] = (int32_t)scr.height - (b->y1 >> scr.yeig);
+      op->rect[3] = (int32_t)scr.height - (b->y0 >> scr.yeig);
+    }
+    memcpy(op->clips[op->n++], c, sizeof c);
+  }
+}
+
+static void shadow_run(const shadow_op_t *op)
+{
+  v3d_draw_t d;
+
+  memset(&d, 0, sizeof d);
+  d.op = V3DE_SHADOW;
+  d.dst = scr.handle;
+  memcpy(d.rect, op->rect, sizeof d.rect);
+  d.size = shadow_px();
+  d.dx = d.dy = shadow_px() / 2;
+  d.alpha = shadow_alpha();
+  d.clip_count = op->n;
+  memcpy(d.clips, op->clips, sizeof d.clips[0] * op->n);
+  if (draw(&d))
+    return;
+  for (unsigned i = 0; i < op->n; i++)
+    shadow_cpu(op->rect, d.size, d.dx, d.dy, d.alpha, op->clips[i]);
+  n_cpu++;
+}
+
+/* --- what was shown last time, for the damage ---------------------------------------------- */
+
+#define CASTERS 80u
+typedef struct {
+  int32_t    key;                        /* a window handle, or a menu level's mark */
+  wimp_box_t box;
+  unsigned   rank;
+} caster_t;
+static caster_t last[CASTERS], now[CASTERS];
+static unsigned last_count;
+static int32_t  last_translucent;        /* the window last composed translucently */
+static unsigned settings_gen, marked_gen;
+
+#define MENU_KEY 0x7FFF0000
+
+/* The zoom: one window at a time. */
+static struct {
+  int32_t    handle;                     /* 0: none */
+  uint64_t   start_ns;                   /* 0: not yet drawable */
+  uint64_t   opened_ns;
+  wimp_box_t box;
+} zoom;
+
+/* The lens: where it was drawn, pixels. */
+static int32_t lens_drawn[4], lens_want[4];
+static bool    lens_on_screen;
+
+static uint64_t now_ns(void)
+{
+  uint64_t c = 0, f = 1;
+
+  __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c));
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f ? (uint64_t)((__uint128_t)c * 1000000000u / f) : 0;
+}
+
+static void mark_px(const int32_t r[4])
+{
+  wimp_box_t b = { r[0] << scr.xeig, ((int32_t)scr.height - r[3]) << scr.yeig,
+                   r[2] << scr.xeig, ((int32_t)scr.height - r[1]) << scr.yeig };
+
+  if (r[2] > r[0] && r[3] > r[1])
+    wimp_mark_screen(&b);
+}
+
+void effects_mark(void)
+{
+  unsigned    count = 0;
+  wimp_win_t *w;
+
+  read_screen();
+  /* Settings changed: everything again (and nothing more to compare). */
+  if (marked_gen != settings_gen) {
+    marked_gen = settings_gen;
+    last_count = 0;
+    wimp_composite_all();
+  }
+  if (scr.ok && set.shadows) {
+    for (w = wimp_win_stack(); w != NULL && count < CASTERS; w = w->next)
+      if (casts(w)) {
+        now[count].key = w->handle;
+        now[count].box = wimp_win_outline(w);
+        now[count].rank = count;
+        count++;
+      }
+    if (wimp_menu_up()) {
+      wimp_box_t levels[8];
+      unsigned   n = wimp_menu_levels(levels, 8);
+
+      for (unsigned i = 0; i < n && count < CASTERS; i++) {
+        now[count].key = MENU_KEY + (int32_t)i;
+        now[count].box = levels[i];
+        now[count].rank = 0;
+        count++;
+      }
+    }
+  }
+  /* Each shadow that is new, gone, moved or changed place: the old ring
+   * and the new marked. */
+  for (unsigned i = 0; i < count; i++) {
+    bool same = false;
+
+    for (unsigned j = 0; j < last_count; j++)
+      if (last[j].key == now[i].key) {
+        same = memcmp(&last[j].box, &now[i].box, sizeof now[i].box) == 0 &&
+               last[j].rank == now[i].rank;
+        if (!same) {
+          wimp_box_t r = ring(&last[j].box);
+
+          wimp_mark_screen(&r);
+        }
+        last[j].key = INT32_MIN;          /* seen */
+        break;
+      }
+    if (!same) {
+      wimp_box_t r = ring(&now[i].box);
+
+      wimp_mark_screen(&r);
+    }
+  }
+  for (unsigned j = 0; j < last_count; j++)
+    if (last[j].key != INT32_MIN) {
+      wimp_box_t r = ring(&last[j].box);
+
+      wimp_mark_screen(&r);
+    }
+  memcpy(last, now, sizeof now[0] * count);
+  last_count = count;
+
+  /* The window dragged translucently: when it stops being so, all of it
+   * again, opaque. */
+  {
+    wimp_win_t *d = set.drags ? wimp_drag_moving() : NULL;
+    int32_t     h = d != NULL ? d->handle : 0;
+
+    if (h != last_translucent && last_translucent != 0) {
+      wimp_win_t *was = wimp_win_find(last_translucent);
+
+      if (was != NULL && wimp_win_shown(was)) {
+        wimp_box_t o = wimp_win_outline(was);
+
+        wimp_mark_screen(&o);
+      }
+    }
+    last_translucent = h;
+  }
+
+  /* The zoom: its box each frame while it runs, and once more at the end. */
+  if (zoom.handle != 0) {
+    wimp_win_t *z = wimp_win_find(zoom.handle);
+
+    if (z == NULL || !wimp_win_shown(z) || !set.zoom || !engine_up) {
+      zoom.handle = 0;
+      if (z != NULL)
+        wimp_mark_screen(&zoom.box);
+    } else if (zoom.start_ns == 0 && now_ns() - zoom.opened_ns > 2000000000u) {
+      zoom.handle = 0;                    /* never drawn in two seconds: not zoomed */
+      wimp_mark_screen(&zoom.box);
+    } else {
+      zoom.box = wimp_win_outline(z);
+      wimp_mark_screen(&zoom.box);
+      if (zoom.start_ns != 0 && now_ns() - zoom.start_ns > (uint64_t)set.zoom_ms * 1000000u)
+        zoom.handle = 0;                  /* this frame shows it whole */
+    }
+  }
+
+  /* The lens: its old place and its new. */
+  if (set.magnifier || lens_on_screen) {
+    if (memcmp(lens_drawn, lens_want, sizeof lens_want) != 0 || !set.magnifier) {
+      mark_px(lens_drawn);
+      if (set.magnifier)
+        mark_px(lens_want);
+    }
+  }
+}
+
+/* --- each frame ------------------------------------------------------------------------- */
+
+typedef struct {
+  void      *area;
+  wimp_box_t outline;
+  int32_t    clip_count;
+  int32_t    clips[V3DE_CLIPS][4];
+} zoom_op_t;
+static zoom_op_t zoom_op;
+static bool      zoom_due;
+
+/* A window buffer's sprite (c.window, wimp_win_buffer_new): one sprite,
+ * 32 bits a pixel, after the area's four words. */
+typedef struct {
+  uint32_t next;
+  char     name[12];
+  uint32_t width, height, first_bit, last_bit, image, mask, mode;
+} sprite_t;
+
+static bool buffer_pixels(void *area, uint8_t **pixels, uint32_t *w, uint32_t *h)
+{
+  const uint32_t *a = area;
+  const sprite_t *s;
+
+  if (area == NULL || a[1] != 1u)
+    return false;
+  s = (const sprite_t *)(const void *)((const uint8_t *)area + a[2]);
+  *pixels = (uint8_t *)s + s->image;
+  *w = s->width + 1u;
+  *h = s->height + 1u;
+  return true;
+}
+
+void effects_prepare_buffer(void *area)
+{
+  uint8_t *p;
+  uint32_t w, h;
+
+  if (buffer_pixels(area, &p, &w, &h))
+    (void)surface(area, p, w * h * 4u, w * 4u, w, h);
+}
+
+void effects_frame(wimp_region_t painted)
+{
+  long flags = 0, gen = 0;
+
+  op_count = 0;
+  zoom_due = false;
+  read_screen();
+  engine_up = false;
+  if (set.engine && _swix(V3D_Engine, _IN(0) | _OUTR(0, 1), 0L, &flags, &gen) == NULL &&
+      (flags & 1) != 0) {
+    if ((uint64_t)gen != engine_gen) {
+      surfaces_drop(false);               /* a new engine: the old handles are gone */
+      engine_gen = (uint64_t)gen;
+    }
+    engine_up = true;
+  } else if (surface_count != 0) {
+    surfaces_drop(false);
+  }
+  scr.handle = 0;
+  if (!scr.ok)
+    return;
+  if (engine_up && scr.pitch == scr.width * 4u)
+    scr.handle = surface(scr.base, scr.base, scr.pitch * scr.height, scr.pitch, scr.width,
+                         scr.height);
+
+  /* The window shadows: back to front, each over what is behind its
+   * window and in the damage, less its window and everything in front. */
+  if (set.shadows && !wimp_region_empty(painted)) {
+    wimp_win_t *list[CASTERS];
+    unsigned    n = 0;
+    wimp_win_t *w;
+
+    for (w = wimp_win_stack(); w != NULL && n < CASTERS; w = w->next)
+      if (casts(w))
+        list[n++] = w;
+    for (unsigned i = n; i-- > 0;) {
+      wimp_box_t    outline = wimp_win_outline(list[i]), r = ring(&outline);
+      wimp_region_t clip = REGION_NONE;
+
+      wimp_region_copy(&clip, painted);
+      wimp_region_intersect_box(&clip, &r);
+      for (w = wimp_win_stack(); w != NULL && !wimp_region_empty(clip); w = w->next) {
+        wimp_box_t seen;
+
+        if (w == list[i]) {
+          wimp_region_subtract(&clip, &outline);
+          break;
+        }
+        if (wimp_win_shown(w) && wimp_win_seen(w, &seen))
+          wimp_region_subtract(&clip, &seen);
+      }
+      ops_add(&outline, clip);
+      wimp_region_clear(&clip);
+    }
+  }
+
+  /* The zoom: its buffer drawn scaled where the windows in front leave. */
+  if (zoom.handle != 0 && engine_up && scr.handle != 0) {
+    wimp_win_t *z = wimp_win_find(zoom.handle);
+
+    if (z != NULL && wimp_win_shown(z) && !wimp_win_owing(z) && z->area != NULL) {
+      wimp_region_t clip = REGION_NONE;
+      int           at;
+
+      if (zoom.start_ns == 0)
+        zoom.start_ns = now_ns();
+      zoom_op.area = z->area;
+      zoom_op.outline = wimp_win_outline(z);
+      effects_prepare_buffer(z->area);
+      wimp_region_copy(&clip, painted);
+      wimp_region_intersect_box(&clip, &zoom_op.outline);
+      for (wimp_win_t *w = wimp_win_stack(); w != NULL && w != z; w = w->next) {
+        wimp_box_t seen;
+
+        if (wimp_win_shown(w) && wimp_win_seen(w, &seen))
+          wimp_region_subtract(&clip, &seen);
+      }
+      zoom_op.clip_count = 0;
+      for (at = wimp_region_first(clip); at != REGION_NONE && zoom_op.clip_count < (int32_t)V3DE_CLIPS;
+           at = wimp_region_next(at))
+        to_px(wimp_region_box(at), zoom_op.clips[zoom_op.clip_count++]);
+      wimp_region_clear(&clip);
+      zoom_due = true;
+    }
+  }
+}
+
+/* Is the window being zoomed this frame (and so not composed as usual). */
+bool effects_zooming(const wimp_win_t *w)
+{
+  return zoom.handle != 0 && w->handle == zoom.handle && engine_up && scr.ok;
+}
+
+static void zoom_draw(void)
+{
+  uint8_t   *p;
+  uint32_t   bw, bh, t;
+  uint64_t   el;
+  int32_t    r[4], cx, cy, hw, hh;
+  v3d_draw_t d;
+
+  if (!zoom_due || !buffer_pixels(zoom_op.area, &p, &bw, &bh))
+    return;
+  el = zoom.start_ns ? now_ns() - zoom.start_ns : 0;
+  t = set.zoom_ms ? (uint32_t)(el / 1000u / set.zoom_ms) : 1000u;   /* thousandths */
+  if (t > 1000u)
+    t = 1000u;
+  /* From 60% of its size to all of it, fading in, eased (1 - (1 - t)^2). */
+  t = 1000u - (1000u - t) * (1000u - t) / 1000u;
+  to_px(&zoom_op.outline, r);
+  r[0] = zoom_op.outline.x0 >> scr.xeig;
+  r[2] = zoom_op.outline.x1 >> scr.xeig;
+  r[1] = (int32_t)scr.height - (zoom_op.outline.y1 >> scr.yeig);
+  r[3] = (int32_t)scr.height - (zoom_op.outline.y0 >> scr.yeig);
+  cx = (r[0] + r[2]) / 2;
+  cy = (r[1] + r[3]) / 2;
+  hw = (int32_t)((uint32_t)(r[2] - r[0]) * (600u + 400u * t / 1000u) / 2000u);
+  hh = (int32_t)((uint32_t)(r[3] - r[1]) * (600u + 400u * t / 1000u) / 2000u);
+  memset(&d, 0, sizeof d);
+  d.op = V3DE_SCALE;
+  d.dst = scr.handle;
+  d.src = surface_found(p);
+  d.rect[0] = cx - hw;
+  d.rect[1] = cy - hh;
+  d.rect[2] = cx + hw;
+  d.rect[3] = cy + hh;
+  d.sw = (int32_t)(bw << 16);
+  d.sh = (int32_t)(bh << 16);
+  d.alpha = 255u * t / 1000u;
+  d.clip_count = (uint32_t)zoom_op.clip_count;
+  memcpy(d.clips, zoom_op.clips, sizeof d.clips[0] * d.clip_count);
+  if (d.src != 0 && d.clip_count != 0 && hw > 0 && hh > 0)
+    (void)draw(&d);
+}
+
+void effects_after_blits(void)
+{
+  if (!scr.ok)
+    return;
+  for (unsigned i = 0; i < op_count; i++)
+    shadow_run(&ops[i]);
+  zoom_draw();
+}
+
+/* --- translucent windows ------------------------------------------------------------------ */
+
+unsigned effects_window_alpha(const wimp_win_t *w)
+{
+  if (set.drags && scr.ok && w != NULL && w == wimp_drag_moving() && w->parent == NULL)
+    return set.drag_opacity * 255u / 100u;
+  return 255u;
+}
+
+bool effects_blend_buffer(void *area, int32_t x, int32_t y, const wimp_box_t *on, unsigned alpha)
+{
+  uint8_t   *p;
+  uint32_t   bw, bh;
+  int32_t    c[4], r[4];
+  v3d_draw_t d;
+
+  if (!scr.ok || !buffer_pixels(area, &p, &bw, &bh))
+    return false;
+  to_px(on, c);
+  r[0] = x >> scr.xeig;
+  r[3] = (int32_t)scr.height - (y >> scr.yeig);
+  r[2] = r[0] + (int32_t)bw;
+  r[1] = r[3] - (int32_t)bh;
+  if (!meet(c, r, c))
+    return true;
+  memset(&d, 0, sizeof d);
+  d.op = V3DE_BLEND;
+  d.dst = scr.handle;
+  d.src = surface_found(p);
+  memcpy(d.rect, r, sizeof r);
+  d.alpha = alpha;
+  d.clip_count = 1;
+  memcpy(d.clips[0], c, sizeof c);
+  if (d.src != 0 && draw(&d))
+    return true;
+  blend_cpu(p, bw * 4u, r[0], r[1], c, alpha);
+  n_cpu++;
+  return true;
+}
+
+/* --- smooth scaling ------------------------------------------------------------------------- */
+
+void effects_prepare_view(const wimp_sview_t *v)
+{
+  const uint8_t *pixels;
+  const void    *block;
+  uint32_t       w, h, stride;
+
+  if (!set.smooth || v == NULL || v->b == NULL ||
+      !wimp_surface_buffer_pixels(v->b, &block, &pixels, &w, &h, &stride))
+    return;
+  (void)surface(block, pixels, stride * h, stride, w, h);
+}
+
+bool effects_scale_view(const wimp_sview_t *v, const int32_t dst[4], const int32_t clip[4],
+                        bool rgb_screen)
+{
+  const uint8_t *pixels;
+  const void    *block;
+  uint32_t       w, h, stride;
+  v3d_draw_t     d;
+
+  if (!set.smooth || !scr.ok || scr.handle == 0 || v == NULL || v->b == NULL ||
+      !wimp_surface_buffer_pixels(v->b, &block, &pixels, &w, &h, &stride))
+    return false;
+  memset(&d, 0, sizeof d);
+  d.op = V3DE_SCALE;
+  d.dst = scr.handle;
+  d.src = surface_found(pixels);
+  memcpy(d.rect, dst, sizeof d.rect);
+  d.sx = (int32_t)v->sx;
+  d.sy = (int32_t)v->sy;
+  d.sw = (int32_t)v->sw;
+  d.sh = (int32_t)v->sh;
+  d.alpha = 255u;
+  d.flags = (v->blend ? V3DE_SRC_ALPHA : 0u) | (rgb_screen ? 0u : V3DE_SWAP_RB);
+  d.clip_count = 1;
+  memcpy(d.clips[0], clip, sizeof d.clips[0]);
+  return d.src != 0 && draw(&d);
+}
+
+/* --- menus ----------------------------------------------------------------------------------- */
+
+static void *behind;                      /* the page under a menu, for its translucency */
+static uint32_t behind_bytes;
+
+static bool behind_room(uint32_t bytes)
+{
+  if (behind != NULL && behind_bytes >= bytes)
+    return true;
+  if (behind != NULL) {
+    effects_forget(behind);
+    wimp_buffer_free(behind);
+  }
+  behind = wimp_buffer_get(bytes);
+  behind_bytes = behind != NULL ? bytes : 0;
+  return behind != NULL;
+}
+
+bool effects_paint_menus(wimp_region_t over, const wimp_box_t *primary)
+{
+  wimp_box_t levels[8];
+  unsigned   n;
+  uint32_t   opacity = set.menu_opacity * 255u / 100u;
+
+  if (!scr.ok || (!set.shadows && !set.menus))
+    return false;
+  n = wimp_menu_levels(levels, 8);
+  for (unsigned i = 0; i < n; i++) {
+    wimp_region_t mine = REGION_NONE;
+    int           at;
+    int32_t       box[4];
+
+    /* Its shadow, outside it and outside the levels in front. */
+    if (set.shadows) {
+      wimp_box_t    r = ring(&levels[i]);
+      wimp_region_t clip = REGION_NONE;
+
+      op_count = 0;
+      wimp_region_copy(&clip, over);
+      wimp_region_intersect_box(&clip, &r);
+      wimp_region_subtract(&clip, &levels[i]);
+      for (unsigned j = i + 1; j < n; j++)
+        wimp_region_subtract(&clip, &levels[j]);
+      ops_add(&levels[i], clip);
+      wimp_region_clear(&clip);
+      for (unsigned k = 0; k < op_count; k++)
+        shadow_run(&ops[k]);
+      op_count = 0;
+    }
+    /* Then the level itself, and, translucent, what was under it
+     * blended back over it at 1 - opacity. */
+    wimp_region_copy(&mine, over);
+    wimp_region_intersect_box(&mine, &levels[i]);
+    to_px(&levels[i], box);
+    if (set.menus && box[2] > box[0] && box[3] > box[1] &&
+        behind_room((uint32_t)(box[2] - box[0]) * (uint32_t)(box[3] - box[1]) * 4u)) {
+      uint32_t bw = (uint32_t)(box[2] - box[0]);
+
+      for (int32_t y = box[1]; y < box[3]; y++)
+        memcpy((uint8_t *)behind + (uint64_t)(y - box[1]) * bw * 4u, px_at(box[0], y), bw * 4u);
+      for (at = wimp_region_first(mine); at != REGION_NONE; at = wimp_region_next(at)) {
+        wimp_box_t on;
+
+        if (!wimp_box_meets(wimp_region_box(at), primary, &on))
+          continue;
+        wimp_clip_screen(&on);
+        wimp_clip_limit(&on);
+        wimp_menu_paint_level(i, &on);
+        wimp_clip_limit(NULL);
+      }
+      (void)_swix(OS_WriteC, _IN(0), 26L);
+      {
+        uint32_t h = surface(behind, behind, behind_bytes, bw * 4u, bw,
+                             (uint32_t)(box[3] - box[1]));
+
+        for (at = wimp_region_first(mine); at != REGION_NONE; at = wimp_region_next(at)) {
+          int32_t    c[4];
+          v3d_draw_t d;
+
+          to_px(wimp_region_box(at), c);
+          if (!meet(c, box, c))
+            continue;
+          memset(&d, 0, sizeof d);
+          d.op = V3DE_BLEND;
+          d.dst = scr.handle;
+          d.src = h;
+          memcpy(d.rect, box, sizeof box);
+          d.alpha = 255u - opacity;
+          d.clip_count = 1;
+          memcpy(d.clips[0], c, sizeof c);
+          if (!(h != 0 && draw(&d))) {
+            blend_cpu(behind, bw * 4u, box[0], box[1], c, 255u - opacity);
+            n_cpu++;
+          }
+        }
+        /* The surface is attached again next time: the block is reused
+         * at other sizes. */
+        effects_forget(behind);
+      }
+    } else {
+      for (at = wimp_region_first(mine); at != REGION_NONE; at = wimp_region_next(at)) {
+        wimp_box_t on;
+
+        if (!wimp_box_meets(wimp_region_box(at), primary, &on))
+          continue;
+        wimp_clip_screen(&on);
+        wimp_clip_limit(&on);
+        wimp_menu_paint_level(i, &on);
+        wimp_clip_limit(NULL);
+      }
+      (void)_swix(OS_WriteC, _IN(0), 26L);
+    }
+    wimp_region_clear(&mine);
+  }
+  return true;
+}
+
+/* --- the lens ---------------------------------------------------------------------------------- */
+
+#define LENS_W 320
+#define LENS_H 200
+
+static void lens_place(void)
+{
+  int32_t block[5] = { 0 }, px, py, m = (int32_t)(set.magnify ? set.magnify : 2u);
+
+  wimp_pointer_info(block);
+  px = block[0] >> scr.xeig;
+  py = (int32_t)scr.height - (block[1] >> scr.yeig);
+  lens_want[0] = px + 32;
+  lens_want[1] = py + 32;
+  if (lens_want[0] + LENS_W > (int32_t)scr.width)
+    lens_want[0] = px - 32 - LENS_W;
+  if (lens_want[1] + LENS_H > (int32_t)scr.height)
+    lens_want[1] = py - 32 - LENS_H;
+  if (lens_want[0] < 0)
+    lens_want[0] = 0;
+  if (lens_want[1] < 0)
+    lens_want[1] = 0;
+  lens_want[2] = lens_want[0] + LENS_W;
+  lens_want[3] = lens_want[1] + LENS_H;
+  (void)m;
+}
+
+void effects_pointer_moved(void)
+{
+  if (!set.magnifier || !scr.ok)
+    return;
+  lens_place();
+  if (memcmp(lens_drawn, lens_want, sizeof lens_want) != 0) {
+    mark_px(lens_drawn);
+    mark_px(lens_want);
+  }
+}
+
+bool effects_key(uint32_t key)
+{
+  long ctrl = 0, alt = 0;
+
+  /* Ctrl+M is 13, as Return is: Ctrl and Alt both held makes it the
+   * lens's (OS_Byte 129 with INKEY -2 and -3, PRM 1-856). */
+  if (key != 13u)
+    return false;
+  if (_swix(OS_Byte, _INR(0, 2) | _OUT(1), 129L, 0xFDL, 0xFFL, &alt) != NULL ||
+      _swix(OS_Byte, _INR(0, 2) | _OUT(1), 129L, 0xFEL, 0xFFL, &ctrl) != NULL ||
+      (alt & 0xFF) != 0xFF || (ctrl & 0xFF) != 0xFF)
+    return false;
+  set.magnifier = !set.magnifier;
+  settings_gen++;
+  return true;
+}
+
+static void *lens_src;                    /* the box under the pointer, copied */
+
+static void lens_draw(wimp_region_t painted)
+{
+  int32_t    m = (int32_t)(set.magnify < 2u ? 2u : set.magnify > 8u ? 8u : set.magnify);
+  int32_t    sw = LENS_W / m, sh = LENS_H / m, block[5] = { 0 }, px, py, s[4];
+  v3d_draw_t d;
+  uint32_t   h;
+  int        at;
+  unsigned   n = 0;
+
+  (void)painted;
+  if (!set.magnifier || !engine_up || scr.handle == 0) {
+    if (lens_on_screen) {
+      lens_on_screen = false;
+      memset(lens_drawn, 0, sizeof lens_drawn);
+    }
+    return;
+  }
+  lens_place();
+  wimp_pointer_info(block);
+  px = block[0] >> scr.xeig;
+  py = (int32_t)scr.height - (block[1] >> scr.yeig);
+  s[0] = px - sw / 2;
+  s[1] = py - sh / 2;
+  if (s[0] < 0) s[0] = 0;
+  if (s[1] < 0) s[1] = 0;
+  if (s[0] + sw > (int32_t)scr.width) s[0] = (int32_t)scr.width - sw;
+  if (s[1] + sh > (int32_t)scr.height) s[1] = (int32_t)scr.height - sh;
+  if (lens_src == NULL)
+    lens_src = wimp_buffer_get((uint32_t)(LENS_W * LENS_H * 4));
+  if (lens_src == NULL)
+    return;
+  for (int32_t y = 0; y < sh; y++)
+    memcpy((uint8_t *)lens_src + (uint64_t)y * (uint32_t)sw * 4u, px_at(s[0], s[1] + y),
+           (size_t)sw * 4u);
+  h = surface(lens_src, lens_src, (uint32_t)(sw * sh * 4), (uint32_t)sw * 4u, (uint32_t)sw,
+              (uint32_t)sh);
+  memset(&d, 0, sizeof d);
+  d.op = V3DE_SCALE;
+  d.dst = scr.handle;
+  d.src = h;
+  memcpy(d.rect, lens_want, sizeof d.rect);
+  d.sw = sw << 16;
+  d.sh = sh << 16;
+  d.alpha = 255u;
+  /* All of the lens: it was marked, so it is in the damage. */
+  d.clip_count = 1;
+  memcpy(d.clips[0], lens_want, sizeof lens_want);
+  (void)at;
+  (void)n;
+  if (h != 0 && draw(&d)) {
+    /* A black frame round it, by the CPU. */
+    for (int32_t x = lens_want[0]; x < lens_want[2]; x++) {
+      *px_at(x, lens_want[1]) = 0;
+      *px_at(x, lens_want[3] - 1) = 0;
+    }
+    for (int32_t y = lens_want[1]; y < lens_want[3]; y++) {
+      *px_at(lens_want[0], y) = 0;
+      *px_at(lens_want[2] - 1, y) = 0;
+    }
+    memcpy(lens_drawn, lens_want, sizeof lens_want);
+    lens_on_screen = true;
+    /* Copied to the page shown with the frame even where nothing under
+     * it was damaged: what it magnifies may have been (c.pages). */
+    {
+      wimp_box_t b = { lens_want[0] << scr.xeig, ((int32_t)scr.height - lens_want[3]) << scr.yeig,
+                       lens_want[2] << scr.xeig, ((int32_t)scr.height - lens_want[1]) << scr.yeig };
+
+      wimp_pages_wrote(&b);
+    }
+  }
+  effects_forget(lens_src);
+}
+
+void effects_frame_end(wimp_region_t painted)
+{
+  if (!scr.ok)
+    return;
+  lens_draw(painted);
+}
+
+/* A window has just been opened (c.window): zoomed in, if that is on. */
+void effects_opened(const wimp_win_t *w)
+{
+  if (!set.zoom || w == NULL || w->parent != NULL || (w->def.flags & WF_BACKWINDOW) != 0 ||
+      w == wimp_iconbar() || zoom.handle != 0)
+    return;
+  zoom.handle = w->handle;
+  zoom.start_ns = 0;
+  zoom.opened_ns = now_ns();
+  zoom.box = wimp_win_outline(w);
+}
+
+/* Whether time alone changes what effects show (c.input, wimp_input_busy). */
+bool effects_busy(void)
+{
+  return zoom.handle != 0;
+}
+
+/* --- *WimpEffects --------------------------------------------------------------------------------- */
+
+static bool word_is(const char *a, const char *w)
+{
+  size_t n = strlen(w);
+
+  for (size_t i = 0; i < n; i++) {
+    char c = a[i];
+
+    if (c >= 'A' && c <= 'Z')
+      c = (char)(c - 'A' + 'a');
+    if (c != w[i])
+      return false;
+  }
+  return (unsigned char)a[n] <= ' ';
+}
+
+static const char *next_word(const char *a)
+{
+  while ((unsigned char)*a > ' ')
+    a++;
+  while (*a == ' ')
+    a++;
+  return a;
+}
+
+/* An optional number after an On: its value, the text moved past it. */
+static bool number(const char **a, unsigned lo, unsigned hi, unsigned *out)
+{
+  const char *p = *a;
+  unsigned    v = 0, digits = 0;
+
+  while (*p >= '0' && *p <= '9' && digits < 6) {
+    v = v * 10u + (unsigned)(*p - '0');
+    p++;
+    digits++;
+  }
+  if (*p == '%')
+    p++;
+  if (digits == 0 || (unsigned char)*p > ' ')
+    return false;
+  if (v < lo || v > hi)
+    return false;
+  *out = v;
+  *a = next_word(*a);
+  return true;
+}
+
+_kernel_oserror *effects_command(const char *args, int argc)
+{
+  static _kernel_oserror bad = { 0xDC, "Syntax: *WimpEffects [Engine On|Off] [Shadows On|Off "
+                                       "[<strength%> [<size>]]] [Menus On|Off [<opacity%>]] "
+                                       "[Drags On|Off [<opacity%>]] [Smooth On|Off] [Zoom On|Off "
+                                       "[<ms>]] [Magnifier On|Off [<times>]]" };
+  char line[240];
+
+  if (argc > 0) {
+    const char *a = args;
+
+    while (*a == ' ')
+      a++;
+    wimp_lock();
+    while (*a > ' ') {
+      const char *v = next_word(a);
+      bool        on;
+
+      if (word_is(v, "on"))
+        on = true;
+      else if (word_is(v, "off"))
+        on = false;
+      else
+        goto syntax;
+      {
+        const char *n = next_word(v);
+
+        if (word_is(a, "engine")) {
+          set.engine = on;
+        } else if (word_is(a, "shadows")) {
+          set.shadows = on;
+          if (on && number(&n, 0, 100, &set.strength))
+            (void)number(&n, 2, 24, &set.size);
+        } else if (word_is(a, "menus")) {
+          set.menus = on;
+          if (on)
+            (void)number(&n, 30, 100, &set.menu_opacity);
+        } else if (word_is(a, "drags")) {
+          set.drags = on;
+          if (on)
+            (void)number(&n, 30, 100, &set.drag_opacity);
+        } else if (word_is(a, "smooth")) {
+          set.smooth = on;
+        } else if (word_is(a, "zoom")) {
+          set.zoom = on;
+          if (on)
+            (void)number(&n, 50, 1000, &set.zoom_ms);
+        } else if (word_is(a, "magnifier")) {
+          set.magnifier = on;
+          if (on)
+            (void)number(&n, 2, 8, &set.magnify);
+        } else {
+          goto syntax;
+        }
+        a = n;
+      }
+    }
+    settings_gen++;
+    wimp_composite_all();
+    wimp_unlock();
+    __atomic_fetch_add(&wimp_input_word, 1u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), FUTEX_WAKE_SHARED, &wimp_input_word, 0x7FFFFFFFL);
+    return NULL;
+  syntax:
+    wimp_unlock();
+    return &bad;
+  }
+  wimp_lock();
+  snprintf(line, sizeof line,
+           "Engine %s (%s); shadows %s, %u%%, %u px; menus %s, %u%%; drags %s, %u%%; smooth %s; "
+           "zoom %s, %u ms; magnifier %s, x%u",
+           set.engine ? "on" : "off", engine_up ? "the V3D 2D engine" : "the CPU",
+           set.shadows ? "on" : "off", set.strength, set.size, set.menus ? "on" : "off",
+           set.menu_opacity, set.drags ? "on" : "off", set.drag_opacity,
+           set.smooth ? "on" : "off", set.zoom ? "on" : "off", set.zoom_ms,
+           set.magnifier ? "on" : "off", set.magnify);
+  wimp_unlock();
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+  snprintf(line, sizeof line,
+           "Drawn by the engine %lu (%lu us), by the CPU %lu; refused by the engine %lu; "
+           "surfaces attached %u",
+           n_gpu, gpu_us, n_cpu, n_refused, surface_count);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+  return NULL;
+}
