@@ -9,7 +9,8 @@ pressed (uicon22 and the rest, as up.png, up-pressed.png ...); the
 vertical and horizontal wells and sliders stacked from their pieces in
 the order the Wimp plots them (vwelltcap22, vwellt22, vwellb22,
 vwellbcap22; vbart22, vbarmid22, vbarb22; and across), each with the end
-cap sizes the CSS slices by; and tile.png, the tile_1 the Wimp tiles a
+cap sizes the CSS slices by, and their middles alone (vwell-mid.png and
+the rest: GTK 3 does not draw a border image's middle); and tile.png, the tile_1 the Wimp tiles a
 window's and a menu's background with at 32 bits a pixel (tile_1-16,
 c.tiling find_all_depths).
 
@@ -143,6 +144,12 @@ def main():
     stack([tool("hwelllcap"), tool("hwelll"), tool("hwellr"), tool("hwellrcap")],
           False).save(os.path.join(out, "hwell.png"))
     stack([tool("hbarl"), tool("hbarmid"), tool("hbarr")], False).save(os.path.join(out, "hbar.png"))
+    # The middles alone, for the background under the caps: GTK 3 draws a
+    # border image's edges but not its middle.
+    stack([tool("vwellt"), tool("vwellb")], True).save(os.path.join(out, "vwell-mid.png"))
+    tool("vbarmid").save(os.path.join(out, "vbar-mid.png"))
+    stack([tool("hwelll"), tool("hwellr")], False).save(os.path.join(out, "hwell-mid.png"))
+    tool("hbarmid").save(os.path.join(out, "hbar-mid.png"))
     get(tiles, dict(sprites(tiles)), "tile_1-16").save(os.path.join(out, "tile.png"))
 
 main()
