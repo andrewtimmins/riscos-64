@@ -25,7 +25,12 @@
 # host's cc and expat) from upstream's protocol/wayland.xml and, in
 # riscos64/protocols, wayland-protocols 1.45's xdg-shell, viewporter,
 # xdg-decoration-unstable-v1 and, for Doc.Plans.Wayland's step 5,
-# fractional-scale-v1, presentation-time and linux-dmabuf-v1:
+# fractional-scale-v1, presentation-time and linux-dmabuf-v1; and KDE's
+# server-decoration (plasma-wayland-protocols' server-decoration.xml, as
+# GTK 3.24.43 carries it in gdk/wayland/protocol: GTK 3 asks only for it
+# before drawing its own title bar; Copyright 2015 Martin Graesslin,
+# LGPL-2.1-or-later, the XML and so the generated interface tables, which
+# carry its notice: Doc.Plans.Wayland 13):
 #
 #   wayland-scanner server-header|client-header|private-code <xml> <out>
 #
@@ -40,10 +45,10 @@ PORT_SOURCES := $(addprefix upstream/src/,connection.c wayland-util.c wayland-os
                 $(addprefix riscos64/,wayland-protocol.c xdg-shell-protocol.c \
                 viewporter-protocol.c xdg-decoration-unstable-v1-protocol.c \
                 fractional-scale-v1-protocol.c presentation-time-protocol.c \
-                linux-dmabuf-v1-protocol.c)
+                linux-dmabuf-v1-protocol.c server-decoration-protocol.c)
 PROTOCOL_HEADERS := wayland-server-protocol.h wayland-client-protocol.h \
                     $(foreach p,xdg-shell viewporter xdg-decoration-unstable-v1 \
-                      fractional-scale-v1 presentation-time linux-dmabuf-v1,\
+                      fractional-scale-v1 presentation-time linux-dmabuf-v1 server-decoration,\
                       $(p)-server-protocol.h $(p)-client-protocol.h)
 PORT_HEADERS := $(foreach h,wayland-server.h wayland-server-core.h wayland-client.h \
                   wayland-client-core.h wayland-util.h,upstream/src/$(h)=$(h)) \

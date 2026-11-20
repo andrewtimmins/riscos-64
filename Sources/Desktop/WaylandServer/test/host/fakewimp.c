@@ -47,7 +47,13 @@ typedef struct {
   int32_t  state[9];                     /* as Wimp_GetWindowState's block */
   int32_t  current, attached;            /* surface buffers */
   bool     attach_pending;
+  const char *title;                     /* the block's indirected title */
 } window_t;
+
+/* The module's WaylandServer_Log (c.module): the serial log, here the file
+ * $WL_FAKE_SERIAL, so the test can see which lines went there and that
+ * none went to the server's standard output (the console, on the board). */
+#define WaylandServer_Log 0x81E80
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  cond = PTHREAD_COND_INITIALIZER;
@@ -418,6 +424,10 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
           windows[i].handle = next_window += 4;
           windows[i].task = me;
           memcpy(&windows[i].state[1], b, 4 * 7);
+          windows[i].title = (const char *)(uintptr_t)(uint32_t)b[18];
+          if ((b[7] & (1 << 26)) != 0 && windows[i].title != NULL)
+            fprintf(stderr, "fake Wimp: window &%X made with the title \"%s\"\n",
+                    (unsigned)windows[i].handle, windows[i].title);
           fake_windows_live++;
           if (out[0] != NULL)
             *out[0] = windows[i].handle;
@@ -522,6 +532,26 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
       if (r[0] == 65)
         return extend65(r, out);
       return NULL;
+    case Wimp_ForceRedraw:
+      /* The server redraws a title bar when its title changes (c.server,
+       * retitle_job): the window whose top is the box's. */
+      if (r[0] == -1)
+        for (int i = 0; i < WINDOWS; i++)
+          if (windows[i].used && windows[i].title != NULL && windows[i].state[4] == (int32_t)r[4] &&
+              windows[i].state[1] == (int32_t)r[1])
+            fprintf(stderr, "fake Wimp: window &%X retitled \"%s\"\n",
+                    (unsigned)windows[i].handle, windows[i].title);
+      return NULL;
+    case WaylandServer_Log: {
+      const char *path = getenv("WL_FAKE_SERIAL");
+      FILE       *f = path != NULL ? fopen(path, "a") : NULL;
+
+      if (f != NULL) {
+        fprintf(f, "WaylandServer: %s\n", (const char *)(uintptr_t)r[0]);
+        fclose(f);
+      }
+      return NULL;
+    }
     case OS_ReadModeVariable:
       if (out[2] != NULL)
         *out[2] = r[1] == 4 || r[1] == 5 ? 1 : r[1] == 11 ? 1919 : r[1] == 12 ? 1079 : 0;

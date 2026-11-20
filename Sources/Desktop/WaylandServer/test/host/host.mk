@@ -22,7 +22,7 @@ WL_CLIENT := $(addprefix $(HOST)/wl/,$(WL_COMMON:.c=.o) wayland-client.o)
 WL_PROTO  := $(addprefix $(HOST)/wl/,wayland-protocol.o xdg-shell-protocol.o \
                xdg-decoration-unstable-v1-protocol.o viewporter-protocol.o \
                fractional-scale-v1-protocol.o presentation-time-protocol.o \
-               linux-dmabuf-v1-protocol.o)
+               linux-dmabuf-v1-protocol.o server-decoration-protocol.o)
 
 .PHONY: test
 .SECONDARY:
@@ -79,7 +79,7 @@ $(HOST)/%: test/clients/%.c test/clients/wl-common.h $(WL_CLIENT) $(WL_PROTO) \
 
 # Step 5's clients too (Doc.Plans.Wayland 12.9), but wl-dmabuf, which needs
 # the V3D driver.
-HOST_CLIENTS := $(HOST)/wl-stress $(HOST)/wl-test $(HOST)/wl-clip \
+HOST_CLIENTS := $(HOST)/wl-stress $(HOST)/wl-test $(HOST)/wl-clip $(HOST)/wl-kdedeco \
                 $(addprefix $(HOST)/,wl-viewport wl-fracscale wl-presentation wl-alpha)
 
 test: $(HOST)/server $(HOST_CLIENTS)
