@@ -73,7 +73,7 @@ int main(int argc, char **argv)
 	CHECK(fd >= 0);
 	if (fd >= 0) {
 		close(fd);
-		CHECK(stat("/tmp/t_posix_shm", &st) == 0);
+		CHECK(stat("/dev/shm/t_posix_shm", &st) == 0);
 		CHECK(shm_unlink("/t_posix_shm") == 0);
 	}
 	/* Removed while open: still read and written until it is closed. */

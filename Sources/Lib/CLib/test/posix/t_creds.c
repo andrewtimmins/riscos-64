@@ -130,8 +130,8 @@ static int secure(void)
 	return 0;
 }
 
-#define SUID_RISCOS "RAM::RamDisc0.$.shm.TCredsSUID"
-#define SUID_POSIX  "/dev/shm/TCredsSUID"
+#define SUID_RISCOS "RAM::RamDisc0.$.TCredsSUID"
+#define SUID_POSIX  "/RAM/RamDisc0/TCredsSUID"
 
 int main(int argc, char **argv)
 {
