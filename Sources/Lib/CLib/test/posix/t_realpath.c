@@ -84,7 +84,10 @@ int main(int argc, char **argv)
 	same("/dev/shm/rp.lnk", "/dev/shm/rp.tmp");
 	same("/dev/shm/./rp.tmp", "/dev/shm/rp.tmp");
 	same("/dev/shm/../shm/rp.lnk", "/dev/shm/rp.tmp");
-	same("//dev///shm/", "/dev/shm");
+	/* Three or more leading slashes are one (POSIX 4.16); exactly two are
+	 * implementation-defined, and musl keeps them (src/misc/realpath.c). */
+	same("///dev///shm/", "/dev/shm");
+	same("//dev///shm/", "//dev/shm");
 
 	/* Relative names, from /dev/shm: by the current directory's name,
 	 * whatever getcwd calls it. */
