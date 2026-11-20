@@ -22,7 +22,8 @@ WL_CLIENT := $(addprefix $(HOST)/wl/,$(WL_COMMON:.c=.o) wayland-client.o)
 WL_PROTO  := $(addprefix $(HOST)/wl/,wayland-protocol.o xdg-shell-protocol.o \
                xdg-decoration-unstable-v1-protocol.o viewporter-protocol.o \
                fractional-scale-v1-protocol.o presentation-time-protocol.o \
-               linux-dmabuf-v1-protocol.o server-decoration-protocol.o)
+               linux-dmabuf-v1-protocol.o server-decoration-protocol.o \
+               riscos-scroll-v1-protocol.o)
 
 .PHONY: test
 .SECONDARY:

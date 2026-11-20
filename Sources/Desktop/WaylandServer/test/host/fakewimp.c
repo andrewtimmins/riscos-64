@@ -525,6 +525,8 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
                 (unsigned)w->handle);
       }
       return NULL;
+    case Wimp_SetExtent:                   /* riscos_scroll_v1: nothing to show here */
+      return NULL;
     case Wimp_TransferBlock:
       memcpy((void *)(uintptr_t)r[3], (const void *)(uintptr_t)r[1], (size_t)r[4]);
       return NULL;
