@@ -40,7 +40,7 @@ enum { P_OPENAT = 6, P_STATAT = 7, P_CHANGEMODE = 14, P_CHANGEOWNER = 15, P_SETT
 /* The flags OS_Path's Open and OS_Descriptor's makers know (Kernel
  * h.descriptor); they are Linux's AArch64 values. */
 #define KNOWN_OPEN_FLAGS (O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK | \
-                          O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_PATH)
+                          O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_PATH | O_NOCTTY)
 
 /* What a descriptor is on, as OS_Descriptor 5's 2 gives it in R1 (Kernel
  * h.descriptor DESCRIPTOR_), with a timer's clock in R2: a signalfd's
@@ -282,7 +282,7 @@ static long control(long fd, long command, long argument)
 		return descriptor(D_CONTROL, fd, 1, (argument & FD_CLOEXEC) ? 1 : 0, NULL);
 	case F_GETFL:
 		if ((e = descriptor(D_CONTROL, fd, 2, 0, &answer)) < 0) return e;
-		return answer & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC);
+		return answer & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC | O_NOCTTY);
 	case F_SETFL:
 		/* O_APPEND and O_NONBLOCK, the open file's (OS_Descriptor 5's
 		 * 6), as Linux sets them; a socket's blocking is the module's
@@ -320,7 +320,7 @@ static long terminal(long fd, long how, void *block)
 
 static long io_control(long fd, unsigned long request, void *arg)
 {
-	long r[10], e, h, source;
+	long e, h, source;
 
 	switch (request) {
 	case FIONBIO:
@@ -352,31 +352,24 @@ static long io_control(long fd, unsigned long request, void *arg)
 		 * once the descriptor is shown to be a pseudo-terminal's. */
 		return descriptor(D_PTYNUMBER, fd, 0, 0, &h);
 	case TIOCSCTTY:
-	case TIOCNOTTY: {
-		/* The kernel keeps no controlling terminal for a session (a
-		 * pseudo-terminal's interrupt key reaches what reads it), so
-		 * taking or giving one up has nothing to record: success on a
-		 * terminal, ENOTTY on anything else, as Linux.  Terminal
-		 * emulators (foot) and login_tty stopped at ENOTTY. */
-		long is;
-		if ((e = descriptor(D_ISTERMINAL, fd, 0, 0, &is)) < 0) return e;
-		return is ? 0 : -ENOTTY;
-	}
+		/* The session's controlling terminal (OS_Descriptor 16's 6,
+		 * 20/11/2026): Linux's job control, kept by the kernel for each
+		 * pseudo-terminal. */
+		return descriptor(D_TERMINAL, fd, 6, (long)arg, NULL);
+	case TIOCNOTTY:
+		return descriptor(D_TERMINAL, fd, 7, 0, NULL);
 	case TIOCGPGRP:
-	case TIOCSPGRP: {
-		/* The console's foreground group (OS_Process 10), for the
-		 * terminal only. */
-		long is;
-		if ((e = descriptor(D_ISTERMINAL, fd, 0, 0, &is)) < 0) return e;
-		if (!is) return -ENOTTY;
-		__riscos_regs(r);
-		r[0] = 10;
-		r[1] = request == TIOCSPGRP;
-		r[2] = request == TIOCSPGRP ? *(int *)arg : 0;
-		if ((e = call(OS_Process, r)) < 0) return e;
-		if (request == TIOCGPGRP) *(int *)arg = (int)r[0];
+	case TIOCGSID: {
+		/* The terminal's foreground group, or its session (4, 8). */
+		long n;
+		if ((e = descriptor(D_TERMINAL, fd, request == TIOCGPGRP ? 4 : 8, 0, &n)) < 0)
+			return e;
+		*(int *)arg = (int)n;
 		return 0;
 	}
+	case TIOCSPGRP:
+		/* Its foreground group, for its own session only (5). */
+		return descriptor(D_TERMINAL, fd, 5, *(int *)arg, NULL);
 	default:
 		return -ENOTTY;
 	}
@@ -556,17 +549,16 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		if (c & ~O_CLOEXEC) return -EINVAL;
 		return duplicate(a, b, 0, c);
 	case SYS_flock: {
-		/* flock as a lock on the whole file through the kernel's record
-		 * locks (F_SETLK, F_SETLKW): libwayland's server locks its socket's
-		 * lock file so (Doc.Plans.Wayland 5.2).  The difference, that a
-		 * flock belongs to the open file and a record lock to the task, is
-		 * not one a single holder sees. */
-		struct flock l = { 0 };
+		/* flock: the kernel's own (OS_Descriptor 5's 7, 20/11/2026), a
+		 * lock belonging to the open file as Linux's does, so a second
+		 * open of the file is in its way even in the same task, and a
+		 * forked child shares it.  Until then this was a record lock,
+		 * the task's, and closing any other descriptor on the file let
+		 * it go. */
 		int op = (int)b & ~LOCK_NB;
-		l.l_type = op == LOCK_SH ? F_RDLCK : op == LOCK_EX ? F_WRLCK : op == LOCK_UN ? F_UNLCK : -1;
-		if (l.l_type == (short)-1) return -EINVAL;
-		l.l_whence = SEEK_SET;
-		return control(a, (b & LOCK_NB) || op == LOCK_UN ? F_SETLK : F_SETLKW, (long)&l);
+		if (op != LOCK_SH && op != LOCK_EX && op != LOCK_UN) return -EINVAL;
+		err = descriptor(D_CONTROL, a, 7, b, NULL);
+		return err == -EAGAIN ? -EWOULDBLOCK : err;
 	}
 	case SYS_fcntl:
 		return control(a, b, c);
