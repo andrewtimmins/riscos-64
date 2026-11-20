@@ -1,7 +1,9 @@
 /* ptyout: a pseudo-terminal's output processing (c_oflag), as Linux does
  * it for a new pty: OPOST and ONLCR on, so a newline the program writes
  * reaches the master as CR LF; without OPOST, as written; OCRNL makes a
- * CR a newline.  And reopening the terminal end after its last close
+ * CR a newline; a /dev/ptmx pty's VINTR is ^C.  A task window's pty
+ * (OS_Descriptor 18, PtyCreate) has no output processing in the kernel,
+ * whatever its c_oflag says: the window does it.  And reopening the terminal end after its last close
  * while the master stays open, as Linux allows. */
 #define _GNU_SOURCE
 #include "common.h"
@@ -10,6 +12,9 @@
 #include <stdlib.h>
 #include <sys/wait.h>
 #include <termios.h>
+
+#include "kernel.h"
+#include "swis.h"
 
 /* What the master has to read within a second, up to want bytes. */
 static int drain(int m, char *buf, int want)
@@ -47,7 +52,8 @@ int main(int argc, char **argv)
 	s = open(name, O_RDWR | O_NOCTTY);
 	CHECK(s >= 0);
 	CHECK(tcgetattr(s, &t) == 0);
-	printf("new pty: OPOST %d ONLCR %d\n", !!(t.c_oflag & OPOST), !!(t.c_oflag & ONLCR));
+	printf("new pty: OPOST %d ONLCR %d VINTR %d\n", !!(t.c_oflag & OPOST),
+	       !!(t.c_oflag & ONLCR), t.c_cc[VINTR]);
 
 	CHECK(write(s, "a\nb\n", 4) == 4);
 	n = drain(m, buf, 6);
@@ -98,6 +104,20 @@ int main(int argc, char **argv)
 		show("reopened by a child, g", buf, n);
 	}
 	close(m);
+
+	/* A task window's pty: bytes reach the master as written. */
+	{
+		int pair[2] = { -1, -1 };
+		if (_swix(OS_Descriptor, _INR(0, 2), 18L, pair, 0L) == NULL) {
+			CHECK(write(pair[1], "h\n", 2) == 2);
+			n = drain(pair[0], buf, 3);
+			show("PtyCreate, h\n", buf, n);
+			close(pair[1]);
+			close(pair[0]);
+		} else {
+			CHECK(0);
+		}
+	}
 	/* Its master gone too: the terminal end is not there any more. */
 	errno = 0;
 	s = open(name, O_RDWR | O_NOCTTY);
