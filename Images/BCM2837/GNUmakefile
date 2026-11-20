@@ -143,12 +143,15 @@ V3D      := ../../Sources/Video/HWSupport/V3D
 # monitor through the HAL's HDMI encoder (RiscOS-64's; BCMSound keeps the
 # jack), goes first: SoundDMA tries the controllers it finds oldest first,
 # so the monitor is used when it takes audio and the jack otherwise.
+# SharedSound (5.30's Audio.SharedSnd, after the sound system it sits on)
+# and SoundStream, programs' streams on it (Doc.Plans.Audio).
 SOUND    := ../../Sources/HWSupport/Sound
 SOUNDMODS := $(SOUND)/HDMIAudio/$(WORK)/HDMIAudio \
              $(SOUND)/BCMSound/$(WORK)/BCMSound $(SOUND)/SoundDMA/$(WORK)/SoundDMA \
              $(SOUND)/SoundControl/$(WORK)/SoundControl $(SOUND)/SoundChannels/$(WORK)/SoundChannels \
              $(SOUND)/SoundScheduler/$(WORK)/SoundScheduler $(SOUND)/WaveSynth/$(WORK)/WaveSynth \
-             $(SOUND)/StringLib/$(WORK)/StringLib $(SOUND)/Percussion/$(WORK)/Percussion
+             $(SOUND)/StringLib/$(WORK)/StringLib $(SOUND)/Percussion/$(WORK)/Percussion \
+             $(SOUND)/SharedSound/$(WORK)/SharedSound $(SOUND)/SoundStream/$(WORK)/SoundStream
 # MMAL, VCHIQ's first client (*MMALDecode), is built here but not put in
 # the ROM: it is *RMLoaded for a decode, as PerfTest is for a measurement.
 MMAL     := ../../Sources/HWSupport/MMAL
@@ -250,7 +253,7 @@ components:
 	@$(MAKE) -s -C $(PCI)
 	@$(MAKE) -s -C $(VCHIQ)
 	@$(MAKE) -s -C $(V3D)
-	@for m in HDMIAudio BCMSound SoundDMA SoundControl SoundChannels SoundScheduler WaveSynth StringLib Percussion; do \
+	@for m in HDMIAudio BCMSound SoundDMA SoundControl SoundChannels SoundScheduler WaveSynth StringLib Percussion SharedSound SoundStream; do \
 	  $(MAKE) -s -C $(SOUND)/$$m || exit 1; done
 	@$(MAKE) -s -C $(MMAL)
 	@$(MAKE) -s -C $(COLOURS)
