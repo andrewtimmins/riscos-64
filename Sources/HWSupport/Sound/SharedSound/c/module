@@ -1,0 +1,790 @@
+/*
+ * Copyright (c) 1995, Expressive Software Projects
+ * Copyright 2026 RISC OS Developments Ltd
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *     * Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *     * Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions and the following disclaimer in the
+ *       documentation and/or other materials provided with the distribution.
+ *     * Neither the name of Expressive Software Projects nor the names of its
+ *       contributors may be used to endorse or promote products derived from
+ *       this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL EXPRESSIVE SOFTWARE PROJECTS BE LIABLE FOR ANY
+ * DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/* SharedSound: several 16-bit sound handlers through the one
+ * Sound_LinearHandler, RISC OS 5.30's module (Audio.SharedSnd, "s." below)
+ * in C (Doc.Plans.Audio 3.1).  What is 5.30's: the SWIs, their numbers,
+ * registers and errors (s.SWIS); ten handlers numbered 1-10, each with an
+ * address, a parameter, flags, a name of up to 31 characters, a rate, an
+ * LR volume and its scaled form, a type and a fractional step (s.Vars);
+ * the step as rate wanted / rate playing in 8.24 and the period as
+ * &3D090000 / rate (s.SampleRate); a handler's scaled volume as the
+ * driver's times its own, per side, >> 16 (s.Volume); the flags a handler
+ * is given, bits 30 and 31 for a scaled and a zero volume (s.Handler);
+ * the linear driver, which takes Sound_LinearHandler and picks the
+ * nearest Sound_SampleRate for a rate asked (s.Linear); fill_silence and
+ * fill_data, step, scale (SMULW) and saturating mix (QADD16) (s.FillCode);
+ * Service_Sound 6 once it has started and 7 as it goes, and the linear
+ * driver put back on Service_Sound 0 (s.Module).
+ * What is ours: the fill runs on SoundDMA's thread, not in an interrupt,
+ * so the CallBack and Process handlers 5.30 calls from an OS_AddCallBack
+ * a buffer later are called in the same pass, after the Immediate ones;
+ * the log driver (Sound_ChannelHandler) and driver tables of 32-bit code
+ * are not here; a handler must be native module code (soundsys
+ * sound_native_code), and a 32-bit program's goes through the
+ * translator.  Instead of 5.30's pause flag and busy wait (stopSound) the
+ * handler table has a lock which the fill only tries: a SWI that is
+ * changing the table holds it, and a fill that finds it held leaves the
+ * buffer as it is (5.30's fillExit while paused).  *SharedSound shows
+ * the handlers and the counts. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+#include "SharedSoundHdr.h"
+#include "sharedsound.h"
+#include "soundsys.h"
+
+const void *Resources(void);
+
+#define MESSAGES_FILE "Resources:$.Resources.SSound.Messages"
+
+/* s.Vars */
+#define HANDLER_MAX      10
+#define HANDLER_NAME_LEN 32
+#define DRIVER_NAME_LEN  24
+#define RATE_CONST       0x3D090000u
+
+#define ErrorBase_SSound 0x817240u
+enum {
+  ErrorNumber_SSound_InitMem = ErrorBase_SSound,
+  ErrorNumber_SSound_CannotInstallDriver,
+  ErrorNumber_SSound_MaxHandlers,
+  ErrorNumber_SSound_BadHandler,
+  ErrorNumber_SSound_NoSuchHandler,
+  ErrorNumber_SSound_BadDriver,
+  ErrorNumber_SSound_NoSuchDriver,
+  ErrorNumber_SSound_CannotRemoveDriver,
+};
+
+typedef struct {
+  sharedsound_handler_fn *address;
+  void                   *parameter;
+  uint32_t                flags;
+  uint32_t                sample_frequency;
+  uint32_t                volume;
+  uint32_t                type;
+  uint32_t                fraction;
+  uint32_t                volume_scaled;
+  char                    name[HANDLER_NAME_LEN];
+} handler_t;
+
+/* The one driver (driverMax 1): the linear driver, or none. */
+typedef struct {
+  bool     installed;
+  uint32_t volume;
+  uint32_t volume_scaled;
+  char     name[DRIVER_NAME_LEN];
+} driver_t;
+
+static handler_t         handlers[HANDLER_MAX];
+static driver_t          driver;
+static uint32_t          sample_frequency;   /* Hz * 1024 */
+static uint32_t          sample_period;      /* us, 8.24 */
+static uint32_t          control_word;       /* Replay's 1 of n */
+static volatile uint32_t table_lock;
+static uint64_t          messages[4];
+static bool              messages_open;
+static void             *private_word;
+
+/* Ours, for *SharedSound. */
+static uint64_t fills, fills_skipped, handler_calls;
+
+static const sharedsound_fillcode_t fillcode_table;
+
+/* --- the table's lock -------------------------------------------------------- */
+
+static void lock_table(void)
+{
+  while (__atomic_exchange_n(&table_lock, 1u, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&table_lock, __ATOMIC_RELAXED) != 0)
+      sound_cpu_relax();
+}
+
+static bool try_lock_table(void)
+{
+  return __atomic_exchange_n(&table_lock, 1u, __ATOMIC_ACQUIRE) == 0;
+}
+
+static void unlock_table(void)
+{
+  __atomic_store_n(&table_lock, 0u, __ATOMIC_RELEASE);
+}
+
+/* --- errors (msgLookupError) -------------------------------------------------- */
+
+static _kernel_oserror *error(uint32_t number, const char *token, const char *fallback)
+{
+  static _kernel_oserror fixed;
+  struct {
+    uint32_t number;
+    char     token[8];
+  } block;
+
+  block.number = number;
+  snprintf(block.token, sizeof block.token, "%s", token);
+  if (messages_open)
+    return _swix(MessageTrans_ErrorLookup, _INR(0, 3), &block, messages, 0L, 0L);
+  fixed.errnum = (int)number;
+  snprintf(fixed.errmess, sizeof fixed.errmess, "%s", fallback);
+  return &fixed;
+}
+
+#define ERR_BAD_HANDLER() \
+  error(ErrorNumber_SSound_BadHandler, "EOutR", "Handler number out of range")
+#define ERR_NO_HANDLER() \
+  error(ErrorNumber_SSound_NoSuchHandler, "ENIns", "Handler not installed")
+#define ERR_BAD_DRIVER() \
+  error(ErrorNumber_SSound_BadDriver, "EDNum", "Driver number out of range")
+#define ERR_NO_DRIVER() error(ErrorNumber_SSound_NoSuchDriver, "ENoDr", "Driver not installed")
+
+static void lookup_token(const char *token, char *buffer, size_t size, const char *fallback)
+{
+  snprintf(buffer, size, "%s", fallback);
+  if (messages_open)
+    (void)_swix(MessageTrans_Lookup, _INR(0, 7), messages, token, buffer, (long)size, 0L, 0L, 0L,
+                0L);
+  for (size_t i = 0; i < size; i++)
+    if ((unsigned char)buffer[i] < ' ') {
+      buffer[i] = '\0';
+      break;
+    }
+}
+
+/* --- rates (s.SampleRate) ------------------------------------------------------ */
+
+/* clockCalc: wanted / actual in 8.24 (the whole part in 31:24). */
+static uint32_t clock_calc(uint32_t wanted, uint32_t actual)
+{
+  if (actual == 0)
+    return 1u << 24;
+  return (uint32_t)(((uint64_t)wanted << 24) / actual);
+}
+
+static uint32_t rate_fraction(uint32_t wanted)
+{
+  return clock_calc(wanted, sample_frequency);
+}
+
+/* newSampleRateSet: the new rate and period, and every handler's step. */
+static void new_sample_rate_set(uint32_t frequency, uint32_t period)
+{
+  sample_frequency = frequency;
+  sample_period = period;
+  for (int i = 0; i < HANDLER_MAX; i++)
+    if (handlers[i].address != NULL && handlers[i].sample_frequency != 0)
+      handlers[i].fraction = rate_fraction(handlers[i].sample_frequency);
+}
+
+/* linearDriverSampleRate: 0 reads; else the nearest of Sound_SampleRate's
+ * rates is selected.  The frequency now, or 0 if it failed. */
+static uint32_t linear_driver_sample_rate(uint32_t wanted)
+{
+  long n = 0, rate = 0, index;
+
+  if (wanted != 0) {
+    long upper_index, upper_rate = 0;
+
+    if (_swix(Sound_SampleRate, _IN(0) | _OUT(1), 0L, &n) != NULL)
+      return 0;
+    upper_index = n;
+    index = n;
+    for (;;) {
+      if (_swix(Sound_SampleRate, _INR(0, 1) | _OUT(2), 2L, index, &rate) != NULL)
+        return 0;
+      if ((uint32_t)rate < wanted)
+        break;
+      if (index == 1)
+        break;
+      upper_index = index;
+      upper_rate = rate;
+      index--;
+    }
+    if (index != upper_index && (long)wanted - rate > upper_rate - (long)wanted)
+      index = upper_index;
+    if (_swix(Sound_SampleRate, _INR(0, 1), 3L, index) != NULL)
+      return 0;
+  }
+  if (_swix(Sound_SampleRate, _IN(0) | _OUT(2), 1L, &rate) != NULL)
+    return 0;
+  return (uint32_t)rate;
+}
+
+/* newSampleRate: read (0) or set the driver's rate; if it changed, the
+ * new period and steps. */
+static void new_sample_rate(uint32_t wanted)
+{
+  uint32_t frequency = driver.installed ? linear_driver_sample_rate(wanted) : 0;
+
+  if (frequency == 0 || frequency == sample_frequency)
+    return;
+  lock_table();
+  new_sample_rate_set(frequency, clock_calc(RATE_CONST, frequency));
+  unlock_table();
+}
+
+/* --- volumes (s.Volume) --------------------------------------------------------- */
+
+static void scale_handler_volume(handler_t *h)
+{
+  uint32_t v = h->volume, d = driver.volume_scaled;
+
+  if (driver.installed && d != 0xFFFFFFFFu) {
+    uint32_t r = ((d & 0xFFFFu) * (v & 0xFFFFu)) >> 16;
+    uint32_t l = ((d >> 16) * (v >> 16)) >> 16;
+    v = (l << 16) | r;
+  }
+  h->volume_scaled = v;
+}
+
+static void scale_all_handler_volumes(void)
+{
+  for (int i = 0; i < HANDLER_MAX; i++)
+    if (handlers[i].address != NULL)
+      scale_handler_volume(&handlers[i]);
+}
+
+/* --- fill code (s.FillCode) ------------------------------------------------------ */
+
+static inline uint32_t qadd16(uint32_t a, uint32_t b)
+{
+  int32_t hi = (int32_t)(int16_t)(a >> 16) + (int32_t)(int16_t)(b >> 16);
+  int32_t lo = (int32_t)(int16_t)a + (int32_t)(int16_t)b;
+
+  hi = hi > 32767 ? 32767 : hi < -32768 ? -32768 : hi;
+  lo = lo > 32767 ? 32767 : lo < -32768 ? -32768 : lo;
+  return ((uint32_t)hi << 16) | ((uint32_t)lo & 0xFFFFu);
+}
+
+/* SMULWT/SMULWB by the left and right volumes, packed (PKHBT). */
+static inline uint32_t scale_lr(uint32_t w, uint32_t volume)
+{
+  int32_t l = (int32_t)(((int64_t)(volume >> 16) * (int16_t)(w >> 16)) >> 16);
+  int32_t r = (int32_t)(((int64_t)(volume & 0xFFFFu) * (int16_t)(w & 0xFFFFu)) >> 16);
+
+  return ((uint32_t)l << 16) | ((uint32_t)r & 0xFFFFu);
+}
+
+/* fill_silence: 0 to the end unless asked to mix; flags + Mix. */
+static uint32_t fill_silence(uint32_t *out, uint32_t *out_end, uint32_t flags)
+{
+  if ((flags & 1u) || out >= out_end)
+    return flags;
+  while (out < out_end)
+    *out++ = 0;
+  return flags | 1u;
+}
+
+/* fill_data: from src at the step, scaled by the volume if bit 30, muted
+ * if bit 31, filled or mixed by bit 0, until out or src runs out. */
+static uint32_t fill_data(sharedsound_fill_t *f)
+{
+  uint32_t       *out = f->out, *end = f->out_end;
+  const uint32_t *src = f->src, *src_end = f->src_end;
+  uint32_t        acc = f->accumulator, step = f->step, flags = f->flags;
+  bool            mix = (flags & 1u) != 0, vol = (flags & SharedSound_FlagVolume) != 0;
+  bool            mute = (flags & SharedSound_FlagMute) != 0;
+
+  if (out >= end || src >= src_end)
+    return flags | 1u;
+  while (out < end && src < src_end) {
+    uint32_t w = *src;
+
+    acc += step;
+    src += acc >> 24;
+    acc &= 0x00FFFFFFu;
+    if (mute) {
+      if (!mix)
+        *out = 0;
+    } else {
+      if (vol)
+        w = scale_lr(w, f->volume);
+      *out = mix ? qadd16(w, *out) : w;
+    }
+    out++;
+  }
+  f->out = out;
+  f->src = src;
+  f->accumulator = acc;
+  return flags | 1u;
+}
+
+static const sharedsound_fillcode_t fillcode_table = { NULL, fill_silence, fill_data };
+
+/* --- the fill (s.Handler fill, handler) ------------------------------------------ */
+
+static uint32_t call_handlers(uint32_t type, uint32_t *base, uint32_t *end, uint32_t flags)
+{
+  for (int i = 0; i < HANDLER_MAX; i++) {
+    handler_t *h = &handlers[i];
+    uint32_t   f = flags, v = h->volume_scaled;
+
+    if (h->address == NULL || h->type != type)
+      continue;
+    if (v != 0xFFFFFFFFu)
+      f |= SharedSound_FlagVolume;
+    if (v == 0)
+      f |= SharedSound_FlagMute;
+    f = h->address(h->parameter, base, end, f, sample_frequency, sample_period, h->fraction, v,
+                   &fillcode_table);
+    flags = f & ~(SharedSound_FlagVolume | SharedSound_FlagMute);
+    handler_calls++;
+  }
+  return flags;
+}
+
+/* SoundDMA's linear handler: R3 0 overwrite, 1 mix, 2 all 0; R4 the rate
+ * (Hz * 1024).  The buffer is valid when it returns. */
+static void fill(void *r0, uint32_t *base, uint32_t *end, uint32_t flags, uint32_t rate)
+{
+  (void)r0;
+  if (!try_lock_table()) {
+    fills_skipped++;
+    if ((flags & 3u) == 0)
+      (void)fill_silence(base, end, 0);
+    return;
+  }
+  fills++;
+  if (rate != sample_frequency && rate != 0)   /* rateChange, without the callback */
+    new_sample_rate_set(rate, clock_calc(RATE_CONST, rate));
+  flags = call_handlers(SharedSound_TypeImmediate, base, end, flags);
+  flags = call_handlers(SharedSound_TypeCallBack, base, end, flags);
+  flags = call_handlers(SharedSound_TypeProcess, base, end, flags);
+  unlock_table();
+  if ((flags & 3u) == 0)
+    (void)fill_silence(base, end, 0);
+}
+
+/* --- the linear driver (s.Linear, s.Drivers) -------------------------------------- */
+
+static void linear_driver_install(void)
+{
+  long old = 0, old_r0 = 0;
+
+  if (_swix(Sound_LinearHandler, _IN(0) | _OUTR(1, 2), 0L, &old, &old_r0) == NULL &&
+      old == (long)(uintptr_t)fill && old_r0 == (long)(uintptr_t)private_word)
+    return;
+  (void)_swix(Sound_LinearHandler, _INR(0, 2), 1L, (long)(uintptr_t)fill,
+              (long)(uintptr_t)private_word);
+}
+
+static void linear_driver_remove(void)
+{
+  long old = 0, old_r0 = 0;
+
+  if (_swix(Sound_LinearHandler, _IN(0) | _OUTR(1, 2), 0L, &old, &old_r0) == NULL &&
+      old != (long)(uintptr_t)fill)
+    return;                               /* someone else's now: leave it */
+  (void)_swix(Sound_LinearHandler, _INR(0, 2), 1L, 0L, 0L);
+}
+
+/* installLinearDriver, installDriver, driverInitialise. */
+static void install_linear_driver(void)
+{
+  lookup_token("NmLin", driver.name, sizeof driver.name, "Sound Linear Handler");
+  driver.volume = 0xFFFFFFFFu;
+  driver.volume_scaled = 0xFFFFFFFFu;
+  driver.installed = true;
+  linear_driver_install();
+  new_sample_rate(0);
+  lock_table();
+  scale_all_handler_volumes();
+  unlock_table();
+}
+
+static void release_driver(void)
+{
+  if (!driver.installed)
+    return;
+  linear_driver_remove();
+  driver.installed = false;
+}
+
+/* --- SWIs (s.SWIS) ----------------------------------------------------------------- */
+
+static handler_t *handler_of(long number, _kernel_oserror **e)
+{
+  if (number < 1 || number > HANDLER_MAX) {
+    *e = ERR_BAD_HANDLER();
+    return NULL;
+  }
+  if (handlers[number - 1].address == NULL) {
+    *e = ERR_NO_HANDLER();
+    return NULL;
+  }
+  return &handlers[number - 1];
+}
+
+static _kernel_oserror *swi_install_handler(_kernel_swi_regs *r)
+{
+  uint64_t    code = (uint64_t)r->r[0];
+  void       *param = (void *)(uintptr_t)r->r[1];
+  uint32_t    flags = (uint32_t)r->r[2];
+  const char *name = (const char *)(uintptr_t)r->r[3];
+  int         slot = -1;
+  handler_t  *h;
+
+  if (code == 0)
+    return NULL;                          /* R0 stays 0 */
+  if (!sound_native_code(code))
+    return error(0xFC, "BadAddr", "Bad address");
+  lock_table();
+  for (int i = 0; i < HANDLER_MAX && slot < 0; i++)   /* already there? */
+    if ((uint64_t)(uintptr_t)handlers[i].address == code && handlers[i].parameter == param)
+      slot = i;
+  for (int i = 0; i < HANDLER_MAX && slot < 0; i++)
+    if (handlers[i].address == NULL)
+      slot = i;
+  if (slot < 0) {
+    unlock_table();
+    return error(ErrorNumber_SSound_MaxHandlers, "EMaxH", "Maximum number of handlers reached");
+  }
+  h = &handlers[slot];
+  h->parameter = param;
+  h->flags = flags;
+  h->type = (flags & 1u) ? (uint32_t)r->r[4] : SharedSound_TypeImmediate;
+  memset(h->name, 0, sizeof h->name);
+  if (name != NULL)
+    for (int i = 0; i < HANDLER_NAME_LEN - 1 && name[i] != '\0'; i++)
+      h->name[i] = name[i];
+  h->volume = 0xFFFFFFFFu;
+  scale_handler_volume(h);
+  h->sample_frequency = 0;
+  h->fraction = 1u << 24;
+  h->address = (sharedsound_handler_fn *)(uintptr_t)code;   /* last: the fill may see it */
+  unlock_table();
+  if (driver.installed)
+    linear_driver_install();              /* startSound: provoke a driver check */
+  r->r[0] = slot + 1;
+  return NULL;
+}
+
+static _kernel_oserror *swi_remove_handler(_kernel_swi_regs *r)
+{
+  _kernel_oserror *e = NULL;
+  handler_t       *h;
+
+  lock_table();
+  if ((h = handler_of(r->r[0], &e)) != NULL)
+    h->address = NULL;
+  unlock_table();
+  return e;
+}
+
+static _kernel_oserror *swi_handler_info(_kernel_swi_regs *r)
+{
+  _kernel_oserror *e = NULL;
+  long             n = r->r[0];
+  handler_t       *h;
+
+  if (n == 0) {                           /* the first handler's number */
+    r->r[0] = 0;
+    for (int i = 0; i < HANDLER_MAX; i++)
+      if (handlers[i].address != NULL) {
+        r->r[0] = i + 1;
+        break;
+      }
+    return NULL;
+  }
+  if ((h = handler_of(n, &e)) == NULL)
+    return e;
+  r->r[1] = (long)h->flags;
+  r->r[2] = (long)(uintptr_t)h->name;
+  r->r[3] = (long)h->sample_frequency;
+  r->r[4] = (long)h->type;
+  r->r[5] = (long)h->volume;
+  r->r[0] = 0;
+  for (long i = n; i < HANDLER_MAX; i++)
+    if (handlers[i].address != NULL) {
+      r->r[0] = i + 1;
+      break;
+    }
+  return NULL;
+}
+
+static _kernel_oserror *swi_handler_volume(_kernel_swi_regs *r)
+{
+  _kernel_oserror *e = NULL;
+  handler_t       *h;
+
+  lock_table();
+  if ((h = handler_of(r->r[0], &e)) != NULL) {
+    h->volume = (uint32_t)r->r[1];
+    scale_handler_volume(h);
+    r->r[1] = (long)h->volume;
+  }
+  unlock_table();
+  return e;
+}
+
+static _kernel_oserror *swi_handler_type(_kernel_swi_regs *r)
+{
+  _kernel_oserror *e = NULL;
+  handler_t       *h;
+
+  lock_table();
+  if ((h = handler_of(r->r[0], &e)) != NULL)
+    h->type = (uint32_t)r->r[1];
+  unlock_table();
+  return e;
+}
+
+static _kernel_oserror *swi_sample_rate(_kernel_swi_regs *r)
+{
+  _kernel_oserror *e = NULL;
+  uint32_t         fraction;
+
+  if (r->r[0] == 0) {                     /* the driver's rate */
+    new_sample_rate((uint32_t)r->r[1]);
+    fraction = rate_fraction(sample_frequency);
+  } else {
+    handler_t *h;
+    uint32_t   wanted = (uint32_t)r->r[1];
+
+    lock_table();
+    if ((h = handler_of(r->r[0], &e)) == NULL) {
+      unlock_table();
+      return e;
+    }
+    if (wanted == 0)
+      wanted = sample_frequency;
+    fraction = rate_fraction(wanted);
+    h->sample_frequency = wanted;
+    h->fraction = fraction;
+    unlock_table();
+  }
+  r->r[1] = (long)sample_frequency;
+  r->r[2] = (long)sample_period;
+  r->r[3] = (long)fraction;
+  return NULL;
+}
+
+static _kernel_oserror *swi_install_driver(_kernel_swi_regs *r)
+{
+  /* 1 the linear driver; 0 nothing; 2 the log driver and a table of
+   * 32-bit code are not here (Doc.Plans.Audio 3.1). */
+  if (r->r[0] == 1) {
+    release_driver();
+    install_linear_driver();
+  }
+  return NULL;
+}
+
+static _kernel_oserror *swi_remove_driver(_kernel_swi_regs *r)
+{
+  long n = r->r[0] - 1;
+
+  if (n == 0)
+    return error(ErrorNumber_SSound_CannotRemoveDriver, "ECant",
+                 "Cannot remove the default driver");
+  if (n < 0 || n >= 1)
+    return ERR_BAD_DRIVER();
+  return ERR_NO_DRIVER();
+}
+
+static _kernel_oserror *driver_of(long number)
+{
+  if (number != 1)
+    return ERR_BAD_DRIVER();
+  if (!driver.installed)
+    return ERR_NO_DRIVER();
+  return NULL;
+}
+
+static _kernel_oserror *swi_driver_info(_kernel_swi_regs *r)
+{
+  _kernel_oserror *e = driver_of(r->r[0]);
+
+  if (e != NULL)
+    return e;
+  r->r[0] = 0;
+  r->r[1] = 1;                            /* current */
+  r->r[2] = (long)(uintptr_t)driver.name;
+  r->r[3] = (long)driver.volume;
+  r->r[4] = (long)fills_skipped;          /* work_callBack_Count: the overruns */
+  return NULL;
+}
+
+static _kernel_oserror *swi_driver_volume(_kernel_swi_regs *r)
+{
+  _kernel_oserror *e = driver_of(r->r[0]);
+
+  if (e != NULL)
+    return e;
+  lock_table();
+  driver.volume = (uint32_t)r->r[1];
+  driver.volume_scaled = driver.volume;   /* the linear driver has no volume entry */
+  scale_all_handler_volumes();
+  unlock_table();
+  r->r[0] = (long)driver.volume;
+  return NULL;
+}
+
+_kernel_oserror *sharedsound_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (swi_offset) {
+  case 0:
+    return swi_install_handler(r);
+  case 1:
+    return swi_remove_handler(r);
+  case 2:
+    return swi_handler_info(r);
+  case 3:
+    return swi_handler_volume(r);
+  case 4:                                 /* HandlerSampleType: not in this version */
+  case 5:                                 /* HandlerPause: not in this version */
+    return NULL;
+  case 6:
+    return swi_sample_rate(r);
+  case 7:
+    return swi_install_driver(r);
+  case 8:
+    return swi_remove_driver(r);
+  case 9:
+    return swi_driver_info(r);
+  case 10:
+    return swi_driver_volume(r);
+  case 11:                                /* DriverMixer: the linear driver has none */
+    return driver_of(r->r[0]);
+  case 12:                                /* CheckDriver: driverCheck */
+    if (driver.installed)
+      linear_driver_install();
+    return NULL;
+  case 13:                                /* ControlWord */
+    r->r[0] = (long)(uintptr_t)&control_word;
+    return NULL;
+  case 14:
+    return swi_handler_type(r);
+  default:
+    return error(0x1E6, "BadSWI", "SWI value out of range for module SharedSound");
+  }
+}
+
+/* --- *SharedSound ------------------------------------------------------------------ */
+
+_kernel_oserror *sharedsound_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char line[160];
+
+  (void)arg_string;
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  snprintf(line, sizeof line,
+           "SharedSound: driver %s; rate %u Hz; fills %llu, skipped %llu, handler calls %llu\r\n",
+           driver.installed ? driver.name : "none", (unsigned)(sample_frequency / 1024u),
+           (unsigned long long)fills, (unsigned long long)fills_skipped,
+           (unsigned long long)handler_calls);
+  (void)_swix(OS_Write0, _IN(0), line);
+  for (int i = 0; i < HANDLER_MAX; i++) {
+    const handler_t *h = &handlers[i];
+
+    if (h->address == NULL)
+      continue;
+    snprintf(line, sizeof line, "  %2d %-31s type %u, rate %u Hz, volume &%08X\r\n", i + 1,
+             h->name, (unsigned)h->type, (unsigned)(h->sample_frequency / 1024u),
+             (unsigned)h->volume);
+    (void)_swix(OS_Write0, _IN(0), line);
+  }
+  return NULL;
+}
+
+/* --- starting and stopping (s.Module) -------------------------------------------------- */
+
+static void service_sound(uint32_t reason)
+{
+  (void)_swix(OS_ServiceCall, _INR(0, 1), (long)reason, (long)Service_Sound);
+}
+
+_kernel_oserror *sharedsound_alive(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *sharedsound_alive(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  service_sound(Service_SharedSoundAlive);
+  return NULL;
+}
+
+_kernel_oserror *sharedsound_init(const char *tail, int podule, void *pw)
+{
+  long mode = 0;
+
+  (void)tail;
+  (void)podule;
+  private_word = pw;
+  resourcefiles_register(Resources());
+  messages_open = _swix(MessageTrans_OpenFile, _INR(0, 2), messages, MESSAGES_FILE, 0L) == NULL;
+  /* installDefaultDriver: the linear handler if 16-bit sound is on. */
+  if (_swix(Sound_Mode, _IN(0) | _OUT(0), 0L, &mode) == NULL && mode != 0)
+    install_linear_driver();
+  (void)_swix(OS_AddCallBack, _INR(0, 1), sharedsound_alive_entry, pw);
+  return NULL;
+}
+
+_kernel_oserror *sharedsound_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  service_sound(Service_SharedSoundDying);
+  (void)_swix(OS_RemoveCallBack, _INR(0, 1), sharedsound_alive_entry, pw);
+  release_driver();
+  lock_table();
+  for (int i = 0; i < HANDLER_MAX; i++)
+    handlers[i].address = NULL;
+  unlock_table();
+  if (messages_open) {
+    messages_open = false;
+    (void)_swix(MessageTrans_CloseFile, _IN(0), messages);
+  }
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+/* Service_Sound: level 0 going takes the linear handler with it; level 0
+ * back puts it back (serviceCode_Sound). */
+void sharedsound_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number != Service_Sound)
+    return;
+  if ((uint32_t)r->r[0] == Service_SoundLevel0Dying && driver.installed) {
+    driver.installed = false;
+  } else if ((uint32_t)r->r[0] == Service_SoundLevel0Alive) {
+    long mode = 0;
+    if (_swix(Sound_Mode, _IN(0) | _OUT(0), 0L, &mode) == NULL && mode != 0)
+      install_linear_driver();
+  }
+}

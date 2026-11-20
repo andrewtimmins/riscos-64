@@ -1,0 +1,469 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* SoundStream: sound from programs that cannot give SharedSound a handler
+ * (anything in user mode: POSIX ports, the SDL2 driver), as streams of
+ * 16-bit stereo they write (Doc.Plans.Audio 3.2).  RiscOS-64's own.
+ *
+ * Each stream is a ring in this module's memory and one SharedSound
+ * handler (Common h.sharedsound), named by the program, so it has a
+ * volume in SharedSound_HandlerVolume and is mixed with every other
+ * handler and stream.  The ring has one producer, the thread calling
+ * SoundStream_Write, which copies the program's samples in (from the
+ * order every Unix audio API uses, left then right in memory, to
+ * SoundDMA's, left in 31:16), and one consumer, the handler on SoundDMA's
+ * thread, which takes them out at SharedSound's step for the stream's
+ * rate with SharedSound's fill_data (step, volume, saturating mix).
+ * head and tail are byte counts that only go up; the ring is a power of
+ * two.  A full ring makes Write wait on OS_Futex on tail, which the
+ * handler wakes once it has taken some.  A buffer the handler cannot
+ * fill once the stream has started is an underrun, counted.
+ *
+ * SWIs (chunk &81EC0, free in 5.30's hdr.SWIs and in every branch):
+ *   0 Open   R0 flags (0), R1 rate in Hz (0: the output's), R2 name, R3
+ *            the bytes the program writes at a time (0: 2048)
+ *            -> R0 handle, R1 rate, R2 ring bytes, R3 output rate in Hz
+ *   1 Close  R0 handle, R1 bit 0 at once (else what is queued is played
+ *            first, for at most the ring's time and a little)
+ *   2 Write  R0 handle, R1 data, R2 bytes (whole frames of 4), R3 bit 0
+ *            wait for room, bit 1 data already in SoundDMA's order
+ *            -> R2 bytes taken
+ *   3 Info   R0 handle -> R1 bytes queued, R2 ring bytes, R3 underruns,
+ *            R4 bytes played (low 32 bits), R5 rate in Hz
+ * A stream belongs to the task that opened it (OS_Process 5) and is
+ * closed when that task ends (Service_ProcessEnded).  *SoundStreams
+ * shows every stream's counts. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "SoundStreamHdr.h"
+#include "services.h"
+#include "sharedsound.h"
+#include "soundsys.h"
+
+#define MAX_STREAMS       16
+#define NAME_LEN          32
+#define RING_MIN          4096u
+#define RING_MAX          65536u
+#define DEFAULT_BLOCK     2048u
+#define WAIT_SLICE_NS     100000000L      /* re-check a closing stream this often */
+
+#define ERROR_BASE        0x81EC0u        /* with the chunk, for the allocation request */
+#define ERR_BAD_HANDLE    (ERROR_BASE + 0)
+#define ERR_NO_STREAMS    (ERROR_BASE + 1)
+#define ERR_NO_SHARED     (ERROR_BASE + 2)
+#define ERR_NO_MEMORY     (ERROR_BASE + 3)
+
+#define WRITE_WAIT        1u
+#define WRITE_NATIVE      2u
+
+typedef struct {
+  uint32_t          *ring;
+  uint32_t           size;                /* bytes, a power of two */
+  volatile uint32_t  head;                /* bytes written (the writer's) */
+  volatile uint32_t  tail;                /* bytes taken (the handler's) */
+  volatile uint32_t  waiting;             /* the writer is waiting on tail */
+  volatile uint32_t  closing;
+  uint32_t           accumulator;         /* fill_data's R9, the handler's */
+  uint32_t           rate;                /* Hz */
+  uint32_t           handler;             /* SharedSound's number */
+  uint32_t           task;
+  uint32_t           generation;
+  bool               used;
+  bool               started;             /* has had data: an empty ring is an underrun */
+  uint64_t           played;              /* bytes */
+  uint64_t           written;
+  uint32_t           underruns;
+  uint32_t           fills;
+  char               name[NAME_LEN];
+} stream_t;
+
+static stream_t          streams[MAX_STREAMS];
+static uint32_t          generations;
+static volatile uint32_t table_lock;      /* the stream table, for the SWIs */
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&table_lock, 1u, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&table_lock, __ATOMIC_RELAXED) != 0)
+      sound_cpu_relax();
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&table_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static _kernel_oserror *error(uint32_t number, const char *text)
+{
+  static _kernel_oserror e;
+
+  e.errnum = (int)number;
+  snprintf(e.errmess, sizeof e.errmess, "%s", text);
+  return &e;
+}
+
+static uint32_t current_task(void)
+{
+  long task = 0, thread = 0;
+
+  if (_swix(OS_Process, _IN(0) | _OUTR(0, 1), 5L, &task, &thread) != NULL)
+    return 0;
+  return (uint32_t)task;
+}
+
+static uint32_t handle_of(const stream_t *s)
+{
+  return (s->generation << 8) | (uint32_t)(s - streams + 1);
+}
+
+static stream_t *stream_of(long handle)
+{
+  uint32_t  index = (uint32_t)handle & 0xFFu;
+  stream_t *s;
+
+  if (index < 1 || index > MAX_STREAMS)
+    return NULL;
+  s = &streams[index - 1];
+  if (!s->used || s->generation != ((uint32_t)handle >> 8))
+    return NULL;
+  return s;
+}
+
+static void futex_wake(volatile uint32_t *word)
+{
+  (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)word, 0x7FFFFFFFL);
+}
+
+static void futex_wait(volatile uint32_t *word, uint32_t value, long ns)
+{
+  (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)word, (long)value, ns);
+}
+
+/* --- the handler, on SoundDMA's thread ------------------------------------------- */
+
+static uint32_t stream_handler(void *param, uint32_t *base, uint32_t *end, uint32_t flags,
+                               uint32_t frequency, uint32_t period, uint32_t step,
+                               uint32_t volume, const sharedsound_fillcode_t *fillcode)
+{
+  stream_t          *s = param;
+  uint32_t           head = __atomic_load_n(&s->head, __ATOMIC_ACQUIRE);
+  uint32_t           tail = s->tail;
+  uint32_t           mask = s->size - 1u;
+  uint32_t           in = flags;
+  sharedsound_fill_t f;
+
+  (void)frequency;
+  (void)period;
+  s->fills++;
+  f.out = base;
+  f.out_end = end;
+  f.volume = volume;
+  f.step = step;
+  f.accumulator = s->accumulator;
+  for (int part = 0; part < 2 && f.out < end && tail != head; part++) {
+    const uint32_t *start = s->ring + ((tail & mask) >> 2);
+    uint32_t        run = head - tail, to_end = s->size - (tail & mask), taken;
+
+    if (run > to_end)
+      run = to_end;
+    f.flags = flags;
+    f.src = start;
+    f.src_end = start + (run >> 2);
+    flags = fillcode->fill_data(&f);
+    taken = (uint32_t)((const uint8_t *)f.src - (const uint8_t *)start);
+    if (taken > head - tail)              /* a step past the last sample */
+      taken = head - tail;
+    tail += taken;
+    s->played += taken;
+  }
+  s->accumulator = f.accumulator;
+  if (f.out < end) {
+    if (s->started && !s->closing)
+      s->underruns++;
+    if ((in & 3u) == 0)                   /* the rest must be overwritten */
+      while (f.out < end)
+        *f.out++ = 0;
+  }
+  if (tail != s->tail) {
+    __atomic_store_n(&s->tail, tail, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&s->waiting, __ATOMIC_ACQUIRE) != 0)
+      futex_wake(&s->tail);
+  }
+  return flags;
+}
+
+/* --- SWIs ------------------------------------------------------------------------- */
+
+static uint32_t output_rate(void)
+{
+  long frequency = 0;
+
+  if (_swix(SharedSound_SampleRate, _INR(0, 1) | _OUT(1), 0L, 0L, &frequency) != NULL)
+    return 0;
+  return (uint32_t)frequency / 1024u;
+}
+
+static void release(stream_t *s)
+{
+  (void)_swix(SharedSound_RemoveHandler, _IN(0), (long)s->handler);
+  lock();
+  free(s->ring);
+  s->ring = NULL;
+  s->used = false;
+  unlock();
+}
+
+static _kernel_oserror *swi_open(_kernel_swi_regs *r)
+{
+  uint32_t         rate = (uint32_t)r->r[1], block = (uint32_t)r->r[3];
+  const char      *name = (const char *)(uintptr_t)r->r[2];
+  uint32_t         out = output_rate(), size = RING_MIN;
+  stream_t        *s = NULL;
+  long             number = 0;
+  _kernel_oserror *e;
+
+  if (out == 0)
+    return error(ERR_NO_SHARED, "SharedSound is not playing");
+  if (rate == 0)
+    rate = out;
+  if (block == 0)
+    block = DEFAULT_BLOCK;
+  while (size < 2u * block && size < RING_MAX)
+    size <<= 1;
+  lock();
+  for (int i = 0; i < MAX_STREAMS && s == NULL; i++)
+    if (!streams[i].used)
+      s = &streams[i];
+  if (s == NULL) {
+    unlock();
+    return error(ERR_NO_STREAMS, "Too many sound streams");
+  }
+  memset(s, 0, sizeof *s);
+  s->used = true;
+  s->generation = (++generations) & 0xFFFFFFu;
+  unlock();
+  s->ring = malloc(size);
+  if (s->ring == NULL) {
+    s->used = false;
+    return error(ERR_NO_MEMORY, "Not enough memory for a sound stream");
+  }
+  memset(s->ring, 0, size);
+  s->size = size;
+  s->rate = rate;
+  s->task = current_task();
+  snprintf(s->name, sizeof s->name, "%s", name != NULL && name[0] != '\0' ? name : "SoundStream");
+  e = _swix(SharedSound_InstallHandler, _INR(0, 3) | _OUT(0), (long)(uintptr_t)stream_handler,
+            (long)(uintptr_t)s, 0L, s->name, &number);
+  if (e == NULL && number == 0)
+    e = error(ERR_NO_SHARED, "SharedSound did not take the stream");
+  if (e == NULL) {
+    s->handler = (uint32_t)number;
+    e = _swix(SharedSound_SampleRate, _INR(0, 1), number, (long)rate * 1024L);
+  }
+  if (e != NULL) {
+    if (number != 0)
+      (void)_swix(SharedSound_RemoveHandler, _IN(0), number);
+    free(s->ring);
+    s->ring = NULL;
+    s->used = false;
+    return e;
+  }
+  r->r[0] = (long)handle_of(s);
+  r->r[1] = (long)rate;
+  r->r[2] = (long)size;
+  r->r[3] = (long)out;
+  return NULL;
+}
+
+static _kernel_oserror *swi_close(_kernel_swi_regs *r)
+{
+  stream_t *s = stream_of(r->r[0]);
+
+  if (s == NULL)
+    return error(ERR_BAD_HANDLE, "Bad sound stream handle");
+  s->closing = 1;
+  futex_wake(&s->tail);
+  if ((r->r[1] & 1) == 0) {
+    /* What is queued is played first: at most the ring's time and 100 ms. */
+    uint64_t limit = sound_now_ns() + (uint64_t)s->size * 250000000u / s->rate + 100000000u;
+    uint32_t t;
+
+    __atomic_store_n(&s->waiting, 1u, __ATOMIC_RELEASE);
+    while ((t = __atomic_load_n(&s->tail, __ATOMIC_ACQUIRE)) != s->head &&
+           sound_now_ns() < limit)
+      futex_wait(&s->tail, t, 20000000L);
+  }
+  release(s);
+  return NULL;
+}
+
+static _kernel_oserror *swi_write(_kernel_swi_regs *r)
+{
+  stream_t       *s = stream_of(r->r[0]);
+  const uint32_t *data = (const uint32_t *)(uintptr_t)r->r[1];
+  uint32_t        bytes = (uint32_t)r->r[2] & ~3u, flags = (uint32_t)r->r[3], done = 0;
+
+  if (s == NULL)
+    return error(ERR_BAD_HANDLE, "Bad sound stream handle");
+  while (done < bytes && !s->closing) {
+    uint32_t tail = __atomic_load_n(&s->tail, __ATOMIC_ACQUIRE);
+    uint32_t room = s->size - (s->head - tail), n, mask = s->size - 1u;
+
+    if (room == 0) {
+      if ((flags & WRITE_WAIT) == 0)
+        break;
+      __atomic_store_n(&s->waiting, 1u, __ATOMIC_RELEASE);
+      if (__atomic_load_n(&s->tail, __ATOMIC_ACQUIRE) == tail)
+        futex_wait(&s->tail, tail, WAIT_SLICE_NS);
+      __atomic_store_n(&s->waiting, 0u, __ATOMIC_RELEASE);
+      continue;
+    }
+    n = bytes - done;
+    if (n > room)
+      n = room;
+    for (uint32_t i = 0; i < n; i += 4) {
+      uint32_t w = data[(done + i) >> 2];
+      if ((flags & WRITE_NATIVE) == 0)
+        w = (w >> 16) | (w << 16);        /* L,R in memory to L in 31:16 */
+      s->ring[((s->head + i) & mask) >> 2] = w;
+    }
+    __atomic_store_n(&s->head, s->head + n, __ATOMIC_RELEASE);
+    s->started = true;
+    s->written += n;
+    done += n;
+  }
+  r->r[2] = (long)done;
+  return NULL;
+}
+
+static _kernel_oserror *swi_info(_kernel_swi_regs *r)
+{
+  stream_t *s = stream_of(r->r[0]);
+
+  if (s == NULL)
+    return error(ERR_BAD_HANDLE, "Bad sound stream handle");
+  r->r[1] = (long)(s->head - s->tail);
+  r->r[2] = (long)s->size;
+  r->r[3] = (long)s->underruns;
+  r->r[4] = (long)(uint32_t)s->played;
+  r->r[5] = (long)s->rate;
+  return NULL;
+}
+
+_kernel_oserror *soundstream_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (swi_offset) {
+  case 0:
+    return swi_open(r);
+  case 1:
+    return swi_close(r);
+  case 2:
+    return swi_write(r);
+  case 3:
+    return swi_info(r);
+  default:
+    return error(0x1E6, "SWI value out of range for module SoundStream");
+  }
+}
+
+/* --- *SoundStreams ------------------------------------------------------------------ */
+
+_kernel_oserror *soundstream_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char line[200];
+  int  n = 0;
+
+  (void)arg_string;
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  snprintf(line, sizeof line, "SoundStream: output %u Hz\r\n", (unsigned)output_rate());
+  (void)_swix(OS_Write0, _IN(0), line);
+  for (int i = 0; i < MAX_STREAMS; i++) {
+    const stream_t *s = &streams[i];
+
+    if (!s->used)
+      continue;
+    n++;
+    snprintf(line, sizeof line,
+             "  %-24s task %u, handler %u, %u Hz; queued %u of %u bytes; written %llu, "
+             "played %llu bytes; fills %u, underruns %u\r\n",
+             s->name, (unsigned)s->task, (unsigned)s->handler, (unsigned)s->rate,
+             (unsigned)(s->head - s->tail), (unsigned)s->size, (unsigned long long)s->written,
+             (unsigned long long)s->played, (unsigned)s->fills, (unsigned)s->underruns);
+    (void)_swix(OS_Write0, _IN(0), line);
+  }
+  if (n == 0)
+    (void)_swix(OS_Write0, _IN(0), "  no streams\r\n");
+  return NULL;
+}
+
+/* --- starting and stopping ---------------------------------------------------------- */
+
+_kernel_oserror *soundstream_init(const char *tail, int podule, void *pw)
+{
+  (void)tail;
+  (void)podule;
+  (void)pw;
+  return NULL;
+}
+
+_kernel_oserror *soundstream_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  for (int i = 0; i < MAX_STREAMS; i++)
+    if (streams[i].used) {
+      streams[i].closing = 1;
+      futex_wake(&streams[i].tail);
+      release(&streams[i]);
+    }
+  return NULL;
+}
+
+/* Service_ProcessEnded: the task's streams close at once.  Service_Sound
+ * 7 (SharedSound dying) takes every handler with it, so the streams go. */
+void soundstream_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number == Service_ProcessEnded) {
+    for (int i = 0; i < MAX_STREAMS; i++)
+      if (streams[i].used && streams[i].task == (uint32_t)r->r[2]) {
+        streams[i].closing = 1;
+        futex_wake(&streams[i].tail);
+        release(&streams[i]);
+      }
+  } else if (service_number == Service_Sound &&
+             (uint32_t)r->r[0] == Service_SharedSoundDying) {
+    for (int i = 0; i < MAX_STREAMS; i++)
+      if (streams[i].used) {
+        streams[i].closing = 1;
+        streams[i].handler = 0;
+        futex_wake(&streams[i].tail);
+      }
+  }
+}
