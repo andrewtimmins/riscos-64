@@ -1,10 +1,13 @@
 /* ctty: TIOCSCTTY and TIOCNOTTY succeed on a pseudo-terminal's terminal
  * end (in a new session, as a terminal emulator's child takes it) and are
- * ENOTTY on a file; login_tty works. */
+ * ENOTTY on a file; login_tty works.  TIOCNOTTY by a session's leader
+ * sends its terminal's foreground group SIGHUP, as Linux's does, so the
+ * child ignores it. */
 #define _GNU_SOURCE
 #include "common.h"
 #include <errno.h>
 #include <pty.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -20,14 +23,14 @@ int main(int argc, char **argv)
 	m = posix_openpt(O_RDWR | O_NOCTTY);
 	CHECK(m >= 0);
 	CHECK(grantpt(m) == 0 && unlockpt(m) == 0);
-	/* The terminal end kept open here: the kernel frees a pseudo-terminal
-	 * whose terminal end has been opened and closed again (reported
-	 * separately), and this test is of the ioctls. */
+	/* The terminal end kept open here, as a terminal emulator keeps it
+	 * (since 20/11/2026 it may also be closed and opened again). */
 	s0 = open(ptsname(m), O_RDWR | O_NOCTTY);
 	CHECK(s0 >= 0);
 	c = fork();
 	if (c == 0) {
 		int ok = setsid() > 0;
+		signal(SIGHUP, SIG_IGN);
 		s = open(ptsname(m), O_RDWR);
 		ok = ok && s >= 0 && ioctl(s, TIOCSCTTY, 0) == 0 && ioctl(s, TIOCNOTTY) == 0;
 		_exit(ok ? 0 : 1);
