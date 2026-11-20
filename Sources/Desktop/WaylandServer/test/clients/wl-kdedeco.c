@@ -19,8 +19,13 @@
  * protocol: it binds org_kde_kwin_server_decoration_manager, and draws its
  * own title bar and shadow unless the manager's default_mode is Server;
  * then it makes a decoration for each window's wl_surface and asks for
- * Server.  This client checks that default_mode is Server and that every
- * request_mode, Client included, is answered Server; and that the window's
+ * Server, or Client for a window with its own header bar, and asks again
+ * on every mode event that is not what it asked for.  This client checks
+ * that default_mode is Server, that the decoration's one mode event is
+ * Server, and that no request_mode is answered (an answer of Server to
+ * Client is what made GTK ask again without end, 20/11/2026), however
+ * often it is asked; that twenty decorations refused Client are not
+ * twenty lines in the log (the host test counts them); and that the window's
  * title is the app_id until set_title, then the title (UTF-8 é shown as
  * Latin-1), and that a later app_id leaves it alone.  It prints "passed"
  * and exits 0 if so.  -t <seconds> keeps the window up that long. */
@@ -106,17 +111,36 @@ int main(int argc, char *argv[])
 
   wl.surface = wl_compositor_create_surface(wl.compositor);
   /* As GTK 3: the decoration for the surface, asked for Server; and Client
-   * too, which must still be answered Server (the Wimp's furniture is
-   * always there). */
+   * too, as a window with its own header bar asks, many times over.  The
+   * one mode event is the one the decoration is made with: Server. */
   deco = org_kde_kwin_server_decoration_manager_create(kde, wl.surface);
   org_kde_kwin_server_decoration_add_listener(deco, &deco_listener, NULL);
   org_kde_kwin_server_decoration_request_mode(deco, ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER);
-  org_kde_kwin_server_decoration_request_mode(deco, ORG_KDE_KWIN_SERVER_DECORATION_MODE_CLIENT);
+  for (int i = 0; i < 100; i++)
+    org_kde_kwin_server_decoration_request_mode(deco, ORG_KDE_KWIN_SERVER_DECORATION_MODE_CLIENT);
   wl_display_roundtrip(wl.display);
   printf("wl-kdedeco: %d mode events, %d not Server\n", modes, modes_not_server);
-  if (modes < 3 || modes_not_server != 0) {
-    printf("wl-kdedeco: FAILED: want 3 mode events (create and two requests), all Server\n");
+  if (modes != 1 || modes_not_server != 0) {
+    printf("wl-kdedeco: FAILED: want 1 mode event (create's), Server, and no answer to a request\n");
     failures++;
+  }
+  /* Twenty more, each refused Client once: each refusal is a log line,
+   * which the server must not show twenty times. */
+  {
+    struct wl_surface                      *extra[20];
+    struct org_kde_kwin_server_decoration *edeco[20];
+
+    for (int i = 0; i < 20; i++) {
+      extra[i] = wl_compositor_create_surface(wl.compositor);
+      edeco[i] = org_kde_kwin_server_decoration_manager_create(kde, extra[i]);
+      org_kde_kwin_server_decoration_request_mode(edeco[i],
+                                                  ORG_KDE_KWIN_SERVER_DECORATION_MODE_CLIENT);
+    }
+    wl_display_roundtrip(wl.display);
+    for (int i = 0; i < 20; i++) {
+      org_kde_kwin_server_decoration_release(edeco[i]);
+      wl_surface_destroy(extra[i]);
+    }
   }
 
   /* The app_id alone names the window as it is made. */
