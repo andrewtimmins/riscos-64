@@ -1,0 +1,695 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* exfatcheck.c: checking an exFAT volume and making a new one, for the
+ * disc manager's Check and Format (OS_VFS 54 and 55; Doc.Plans.
+ * DiscManager 0.2; Andy's D3: our own, no GPL code).  Both from
+ * Microsoft's published exFAT specification ("exFAT file system
+ * specification", learn.microsoft.com, sections 3 to 7).
+ *
+ * The check: the main boot region's checksum (sector 11) against
+ * sectors 0 to 10, and the backup region (12 to 23) against the main;
+ * then every directory walked from the root: each entry set's checksum
+ * and shape, each file's clusters (straight through the heap when its
+ * stream says NoFatChain, else along the table) in range, on no other
+ * file and as many as its length needs; the bitmap, the up-case table and
+ * the root's own clusters too; then the allocation bitmap against what
+ * was found: a cluster marked in use that nothing has is lost, and one
+ * something has that is marked free is a danger (the next file written
+ * would take it).  Repairing writes a broken boot region from the good
+ * one and writes the bitmap again from what was found; a broken set or
+ * a shared or short chain is reported and left, since which file it
+ * belongs to cannot be told from the disc.
+ *
+ * The format: one table, clusters of 4 KB up to 256 MB, 32 KB up to
+ * 32 GB and 128 KB above (the specification's guidance and what Windows
+ * does); the table at sector 2048 (128 below 256 MB), the heap after it
+ * on a cluster boundary; the bitmap, the up-case table and the root in
+ * the first clusters, each a chain in the table.  The up-case table maps
+ * Latin-1 (a to z, and à to þ but ÷, ÿ to Ÿ) and leaves every other
+ * character itself, compressed as the specification allows (&FFFF and a
+ * count); every exFAT reader reads the table from the disc. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "exfat.h"
+#include "fat.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+#include "vfs.h"
+
+static _kernel_oserror no_memory = { FAT_ERROR(0xC6), "Not enough memory to check the disc" };
+static _kernel_oserror too_small = { FAT_ERROR(0xC6), "That is too small for exFAT (1 MB at least)" };
+static _kernel_oserror write_failed = { FAT_ERROR(0xC7), "The disc could not be written" };
+
+#define SECTOR      512u
+#define ENTRY       32u
+#define SET_MOST    19u
+#define DIR_DEPTH   64u
+
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t rd32(const uint8_t *p)
+{
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static uint64_t rd64(const uint8_t *p) { return rd32(p) | (uint64_t)rd32(p + 4) << 32; }
+static void wr16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void wr32(uint8_t *p, uint32_t v)
+{
+  for (int i = 0; i < 4; i++)
+    p[i] = (uint8_t)(v >> (8 * i));
+}
+static void wr64(uint8_t *p, uint64_t v)
+{
+  wr32(p, (uint32_t)v);
+  wr32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void *claim(size_t n)
+{
+  void *p = NULL;
+
+  if (_swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6L, (long)(n ? n : 1), &p) != NULL)
+    return NULL;
+  return p;
+}
+
+static void release(void *p)
+{
+  if (p != NULL)
+    (void)_swix(OS_Module, _INR(0, 2), 7L, 0L, p);
+}
+
+/* The boot region's checksum (specification 3.4): over its first eleven
+ * sectors, leaving out VolumeFlags and PercentInUse. */
+static uint32_t boot_checksum(const uint8_t *region)
+{
+  uint32_t sum = 0;
+
+  for (uint32_t i = 0; i < 11u * SECTOR; i++) {
+    if (i == 106 || i == 107 || i == 112)
+      continue;
+    sum = ((sum & 1u) ? 0x80000000u : 0u) + (sum >> 1) + region[i];
+  }
+  return sum;
+}
+
+static bool boot_good(const uint8_t *region)
+{
+  uint32_t sum = boot_checksum(region);
+
+  if (memcmp(region + 3, "EXFAT   ", 8) != 0 || region[510] != 0x55 || region[511] != 0xAA)
+    return false;
+  for (uint32_t i = 0; i < SECTOR; i += 4)
+    if (rd32(region + 11u * SECTOR + i) != sum)
+      return false;
+  return true;
+}
+
+/* --- the check -------------------------------------------------------------- */
+
+typedef struct {
+  fat_volume_t *v;
+  uint8_t      *seen;                     /* a bit a cluster: something has it */
+  unsigned      dirs, files, bad_sets, shared, short_chain, out_of_range;
+  uint64_t      used;
+  char         *report;
+  size_t        size, at;
+} xcheck_t;
+
+static void say(xcheck_t *c, const char *line)
+{
+  if (c->at + 1 < c->size) {
+    int n = snprintf(c->report + c->at, c->size - c->at, "%s\n", line);
+    if (n > 0)
+      c->at += (size_t)n < c->size - c->at ? (size_t)n : c->size - c->at - 1;
+  }
+}
+
+static bool in_heap(const fat_volume_t *v, uint32_t cluster)
+{
+  return cluster >= FAT_FIRST_CLUSTER && cluster < v->clusters + FAT_FIRST_CLUSTER;
+}
+
+static bool seen_get(const xcheck_t *c, uint32_t cluster)
+{
+  uint32_t i = cluster - FAT_FIRST_CLUSTER;
+
+  return (c->seen[i >> 3] >> (i & 7u)) & 1u;
+}
+
+/* A file's clusters marked: length bytes of them, straight or along the
+ * table.  The count marked is returned through *got. */
+static void take(xcheck_t *c, const char *what, uint32_t first, bool straight, uint64_t length)
+{
+  fat_volume_t *v = c->v;
+  uint64_t      want = (length + v->bytes_per_cluster - 1) / v->bytes_per_cluster;
+  uint32_t      cluster = first;
+  char          line[200];
+
+  if (want == 0)
+    return;
+  for (uint64_t n = 0; n < want; n++) {
+    uint32_t i;
+
+    if (!in_heap(v, cluster)) {
+      c->out_of_range++;
+      snprintf(line, sizeof line, "%s leads to cluster %u, outside the disc", what,
+               (unsigned)cluster);
+      say(c, line);
+      return;
+    }
+    i = cluster - FAT_FIRST_CLUSTER;
+    if (seen_get(c, cluster)) {
+      c->shared++;
+      snprintf(line, sizeof line, "%s shares cluster %u with another file", what,
+               (unsigned)cluster);
+      say(c, line);
+      return;
+    }
+    c->seen[i >> 3] |= (uint8_t)(1u << (i & 7u));
+    c->used += v->bytes_per_cluster;
+    if (n + 1 == want)
+      return;
+    if (straight) {
+      cluster++;
+    } else {
+      uint32_t next = 0;
+
+      if (exfat_next_cluster(v, cluster, &next) != NULL || next < FAT_FIRST_CLUSTER ||
+          next >= 0xFFFFFFF7u) {
+        c->short_chain++;
+        snprintf(line, sizeof line, "%s's chain ends after %llu of its %llu clusters", what,
+                 (unsigned long long)(n + 1), (unsigned long long)want);
+        say(c, line);
+        return;
+      }
+      cluster = next;
+    }
+  }
+}
+
+/* The clusters a directory's entries are in, in order, read whole: the
+ * root's along the table (its length is its chain's), any other's from
+ * its stream. */
+static uint8_t *dir_read(xcheck_t *c, uint32_t first, bool straight, uint64_t length,
+                         uint64_t *got)
+{
+  fat_volume_t *v = c->v;
+  uint8_t      *data;
+  uint64_t      done = 0;
+
+  if (length == 0) {                       /* the root: as long as its chain */
+    uint32_t cluster = first, n = 0;
+
+    while (in_heap(v, cluster) && n < 65536u) {
+      uint32_t next = 0;
+
+      n++;
+      if (exfat_next_cluster(v, cluster, &next) != NULL || next < FAT_FIRST_CLUSTER ||
+          next >= 0xFFFFFFF7u)
+        break;
+      cluster = next;
+    }
+    length = (uint64_t)n * v->bytes_per_cluster;
+  }
+  if (length > 256u * 1024u * 1024u || (data = claim((size_t)length)) == NULL)
+    return NULL;
+  if (exfat_read_chain(v, first, straight, 0, data, length, &done) != NULL || done != length) {
+    release(data);
+    return NULL;
+  }
+  *got = length;
+  return data;
+}
+
+static void walk(xcheck_t *c, uint32_t first, bool straight, uint64_t length, const char *path,
+                 unsigned depth)
+{
+  uint8_t *d;
+  uint64_t n = 0;
+  char     line[260];
+
+  if (depth > DIR_DEPTH)
+    return;
+  if ((d = dir_read(c, first, straight, length, &n)) == NULL) {
+    c->bad_sets++;
+    snprintf(line, sizeof line, "%s could not be read", path);
+    say(c, line);
+    return;
+  }
+  c->dirs++;
+  for (uint64_t at = 0; at + ENTRY <= n;) {
+    const uint8_t *e = d + at;
+    unsigned       count;
+    char           name[256];
+    size_t         k = 0;
+    uint32_t       cluster;
+    uint64_t       size;
+    bool           no_chain, is_dir;
+
+    if (e[0] == 0)
+      break;                              /* the end of the directory */
+    if (e[0] != EX_FILE) {
+      at += ENTRY;
+      continue;
+    }
+    count = 1u + e[1];
+    if (count < 3 || count > SET_MOST || at + (uint64_t)count * ENTRY > n ||
+        e[ENTRY] != EX_STREAM || exfat_set_checksum(e, count) != rd16(e + 2)) {
+      c->bad_sets++;
+      snprintf(line, sizeof line, "an entry in %s is broken (its set's checksum or shape)",
+               path);
+      say(c, line);
+      at += ENTRY;
+      continue;
+    }
+    for (unsigned i = 2; i < count && k + 16 < sizeof name; i++)
+      for (unsigned j = 0; j < 15 && k < e[ENTRY + 3] && k + 1 < sizeof name; j++) {
+        uint16_t ch = rd16(e + i * ENTRY + 2 + j * 2);
+
+        name[k++] = ch < 128u && ch >= 32u ? (char)ch : '_';
+      }
+    name[k] = 0;
+    is_dir = (rd16(e + 4) & EX_ATTR_DIRECTORY) != 0;
+    no_chain = (e[ENTRY + 1] & EX_NO_FAT_CHAIN) != 0;
+    cluster = rd32(e + ENTRY + 20);
+    size = rd64(e + ENTRY + 24);
+    {
+      char where[260];
+
+      snprintf(where, sizeof where, "%s.%s", path, name);
+      if ((e[ENTRY + 1] & EX_ALLOCATED) != 0 && size > 0)
+        take(c, where, cluster, no_chain, size);
+      if (is_dir) {
+        if (size > 0 && in_heap(c->v, cluster))
+          walk(c, cluster, no_chain, size, where, depth + 1);
+      } else {
+        c->files++;
+      }
+    }
+    at += (uint64_t)count * ENTRY;
+  }
+  release(d);
+}
+
+static bool write_region(const fat_volume_t *v, uint64_t sector, const uint8_t *region)
+{
+  return fat_sector_write(v, sector, 12, region) == NULL;
+}
+
+_kernel_oserror *exfat_check(fat_volume_t *v, bool repair, char *report, size_t size);
+_kernel_oserror *exfat_check(fat_volume_t *v, bool repair, char *report, size_t size)
+{
+  xcheck_t  c;
+  size_t    bytes = (v->clusters + 7u) / 8u;
+  uint8_t  *main = NULL, *backup = NULL, *bitmap = NULL;
+  uint64_t  done = 0;
+  uint32_t  lost = 0, unmarked = 0, free_count = 0;
+  unsigned  boot_problems = 0;
+  char      line[200];
+
+  memset(&c, 0, sizeof c);
+  c.v = v;
+  c.report = report;
+  c.size = size;
+  if (size > 0)
+    report[0] = 0;
+  main = claim(12u * SECTOR);
+  backup = claim(12u * SECTOR);
+  c.seen = claim(bytes);
+  bitmap = claim(v->bitmap_length > bytes ? (size_t)v->bitmap_length : bytes);
+  if (main == NULL || backup == NULL || c.seen == NULL || bitmap == NULL) {
+    release(main);
+    release(backup);
+    release(c.seen);
+    release(bitmap);
+    return &no_memory;
+  }
+  memset(c.seen, 0, bytes);
+
+  /* The boot regions. */
+  if (fat_sector_read(v, 0, 12, main) == NULL && fat_sector_read(v, 12, 12, backup) == NULL) {
+    bool g1 = boot_good(main), g2 = boot_good(backup);
+
+    if (!g1) {
+      boot_problems++;
+      say(&c, g2 ? "The main boot region's checksum is wrong (the backup is good)"
+                 : "Both boot regions' checksums are wrong");
+      if (repair && g2 && write_region(v, 0, backup))
+        say(&c, "  the main boot region written from the backup");
+    } else if (!g2 || memcmp(main, backup, 12u * SECTOR) != 0) {
+      /* The backup may differ only in VolumeFlags and PercentInUse. */
+      bool same = g2;
+
+      for (uint32_t i = 0; i < 12u * SECTOR && same; i++)
+        if (i != 106 && i != 107 && i != 112 && main[i] != backup[i])
+          same = false;
+      if (!same) {
+        boot_problems++;
+        say(&c, "The backup boot region is not the main one");
+        if (repair && write_region(v, 12, main))
+          say(&c, "  the backup written from the main one");
+      }
+    }
+  }
+
+  /* What everything has: the bitmap, the up-case table, the root, then
+   * every file and directory. */
+  take(&c, "The allocation bitmap", v->bitmap_cluster, v->bitmap_straight, v->bitmap_length);
+  take(&c, "The up-case table", v->upcase_cluster, v->upcase_straight, v->upcase_length);
+  {
+    uint32_t cluster = v->root_cluster, n = 0;
+
+    while (in_heap(v, cluster) && n < 65536u) {
+      uint32_t next = 0;
+
+      n++;
+      if (exfat_next_cluster(v, cluster, &next) != NULL || next < FAT_FIRST_CLUSTER ||
+          next >= 0xFFFFFFF7u)
+        break;
+      cluster = next;
+    }
+    take(&c, "The root", v->root_cluster, false, (uint64_t)n * v->bytes_per_cluster);
+  }
+  walk(&c, v->root_cluster, false, 0, "$", 0);
+
+  /* The bitmap against it. */
+  memset(bitmap, 0, bytes);
+  if (exfat_read_chain(v, v->bitmap_cluster, v->bitmap_straight, 0, bitmap,
+                       v->bitmap_length < bytes ? v->bitmap_length : bytes, &done) != NULL) {
+    say(&c, "The allocation bitmap could not be read");
+  } else {
+    for (uint32_t i = 0; i < v->clusters; i++) {
+      bool marked = (bitmap[i >> 3] >> (i & 7u)) & 1u, has = (c.seen[i >> 3] >> (i & 7u)) & 1u;
+
+      if (marked && !has)
+        lost++;
+      else if (!marked && has)
+        unmarked++;
+      if (!has)
+        free_count++;
+    }
+    if (lost != 0) {
+      snprintf(line, sizeof line, "%u clusters marked in use that no file or directory has%s",
+               (unsigned)lost, repair ? ": freed" : "");
+      say(&c, line);
+    }
+    if (unmarked != 0) {
+      snprintf(line, sizeof line, "%u clusters in use and marked free%s", (unsigned)unmarked,
+               repair ? ": marked" : "");
+      say(&c, line);
+    }
+    /* Mended by writing the bitmap again as what was found, cluster by
+     * cluster of the bitmap's own chain. */
+    if (repair && (lost != 0 || unmarked != 0)) {
+      uint32_t cluster = v->bitmap_cluster;
+      uint64_t left = bytes;
+      uint8_t *from = c.seen;
+      bool     good = true;
+
+      while (left > 0 && good && in_heap(v, cluster)) {
+        uint64_t piece = left < v->bytes_per_cluster ? left : v->bytes_per_cluster;
+        uint32_t sectors = (uint32_t)((piece + SECTOR - 1) / SECTOR);
+        uint8_t  tail[SECTOR];
+
+        if (piece % SECTOR == 0) {
+          good = fat_sector_write(v, fat_cluster_sector(v, cluster), sectors, from) == NULL;
+        } else {
+          if (sectors > 1)
+            good = fat_sector_write(v, fat_cluster_sector(v, cluster), sectors - 1, from) == NULL;
+          memset(tail, 0, sizeof tail);
+          memcpy(tail, from + (uint64_t)(sectors - 1) * SECTOR, (size_t)(piece % SECTOR));
+          if (good)
+            good = fat_sector_write(v, fat_cluster_sector(v, cluster) + sectors - 1, 1, tail)
+                   == NULL;
+        }
+        from += piece;
+        left -= piece;
+        if (left > 0) {
+          if (v->bitmap_straight) {
+            cluster++;
+          } else {
+            uint32_t next = 0;
+
+            if (exfat_next_cluster(v, cluster, &next) != NULL)
+              good = false;
+            cluster = next;
+          }
+        }
+      }
+      if (!good)
+        say(&c, "  the bitmap could not be written");
+    }
+  }
+  {
+    unsigned problems = c.bad_sets + c.shared + c.short_chain + c.out_of_range +
+                        boot_problems + (lost ? 1u : 0u) + (unmarked ? 1u : 0u);
+    unsigned left = c.bad_sets + c.shared + c.short_chain + c.out_of_range +
+                    (repair ? 0u : boot_problems + (lost ? 1u : 0u) + (unmarked ? 1u : 0u));
+
+    snprintf(line, sizeof line, "exFAT: %u directories, %u files, %llu KB in use, %u clusters free",
+             c.dirs, c.files, (unsigned long long)(c.used / 1024u), (unsigned)free_count);
+    say(&c, line);
+    if (problems == 0)
+      say(&c, "The disc is good.");
+    else if (left == 0)
+      say(&c, "Every problem found was mended.");
+    else {
+      snprintf(line, sizeof line, "%u problem%s %s.", left, left == 1 ? "" : "s",
+               repair ? "could not be mended" : "found: Check and repair mends what it can");
+      say(&c, line);
+    }
+  }
+  release(main);
+  release(backup);
+  release(c.seen);
+  release(bitmap);
+  return NULL;
+}
+
+/* --- exFAT, made new --------------------------------------------------------- */
+
+static uint32_t table_checksum(const uint8_t *t, size_t n)
+{
+  uint32_t sum = 0;
+
+  for (size_t i = 0; i < n; i++)
+    sum = ((sum & 1u) ? 0x80000000u : 0u) + (sum >> 1) + t[i];
+  return sum;
+}
+
+/* The up-case table: Latin-1 written out, then every other character
+ * itself, compressed as &FFFF and how many (specification 7.2.5.1). */
+static size_t upcase_table(uint8_t *t)
+{
+  size_t n = 0;
+
+  for (uint32_t ch = 0; ch < 0x100u; ch++) {
+    uint32_t up = ch;
+
+    if (ch >= 'a' && ch <= 'z')
+      up = ch - 32u;
+    else if (ch >= 0xE0u && ch <= 0xFEu && ch != 0xF7u)
+      up = ch - 32u;
+    else if (ch == 0xFFu)
+      up = 0x178u;
+    wr16(t + n, up);
+    n += 2;
+  }
+  wr16(t + n, 0xFFFFu);
+  wr16(t + n + 2, 0x10000u - 0x100u);
+  return n + 4;
+}
+
+static _kernel_oserror *put(void *device, uint64_t sector, uint32_t count, const void *from)
+{
+  return _swix(OS_VFS, _INR(0, 4), (long)VFS_BlockWrite, device, (long)sector, (long)count, from)
+             != NULL ? &write_failed : NULL;
+}
+
+_kernel_oserror *exfat_format(void *device, const char *name, char *report, size_t size);
+_kernel_oserror *exfat_format(void *device, const char *name, char *report, size_t size)
+{
+  block_info_t     info;
+  static uint8_t   zero[64 * SECTOR];
+  uint8_t          region[12 * SECTOR], up[520], sec[SECTOR];
+  uint64_t         total;
+  uint32_t         spc, fat_offset, fat_length = 0, heap = 0, clusters = 0, bitmap_bytes;
+  uint32_t         nb, nu, root, spc_shift = 0, serial = 0, sum;
+  size_t           up_len = upcase_table(up);
+  _kernel_oserror *e;
+
+  if (size > 0)
+    report[0] = 0;
+  if (_swix(OS_VFS, _INR(0, 2), (long)VFS_BlockInfo, device, &info) != NULL ||
+      info.sector_size != SECTOR)
+    return &write_failed;
+  total = info.sectors;
+  if (total < 2048u)
+    return &too_small;
+  spc = total <= 524288u ? 8u : total <= 67108864ull ? 64u : 256u;
+  while ((1u << spc_shift) < spc)
+    spc_shift++;
+  fat_offset = total < 524288u ? 128u : 2048u;
+  /* The table as long as the heap it maps needs, the heap starting on a
+   * cluster after it: worked out until it settles. */
+  for (int i = 0; i < 8; i++) {
+    uint32_t want;
+
+    heap = (fat_offset + fat_length + spc - 1) / spc * spc;
+    if (heap >= total)
+      return &too_small;
+    clusters = (uint32_t)((total - heap) / spc);
+    want = (uint32_t)(((uint64_t)clusters + 2u) * 4u + SECTOR - 1) / SECTOR;
+    if (want == fat_length)
+      break;
+    fat_length = want;
+  }
+  if (clusters < 16)
+    return &too_small;
+  bitmap_bytes = (clusters + 7u) / 8u;
+  nb = (bitmap_bytes + spc * SECTOR - 1) / (spc * SECTOR);
+  nu = ((uint32_t)up_len + spc * SECTOR - 1) / (spc * SECTOR);
+  root = 2u + nb + nu;
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &serial);
+  serial ^= (uint32_t)total * 2654435761u;
+
+  /* The table: zeros, then the media entries and the three chains. */
+  memset(zero, 0, sizeof zero);
+  for (uint32_t s = 0; s < fat_length; s += 64u)
+    if ((e = put(device, fat_offset + s, fat_length - s < 64u ? fat_length - s : 64u, zero)) != NULL)
+      return e;
+  {
+    uint32_t entries = 2u + nb + nu + 1u, cluster = 0;
+
+    for (uint32_t s = 0; s * (SECTOR / 4u) < entries; s++) {
+      memset(sec, 0, sizeof sec);
+      for (uint32_t k = 0; k < SECTOR / 4u && cluster < entries; k++, cluster++) {
+        uint32_t value;
+
+        if (cluster == 0)
+          value = 0xFFFFFFF8u;
+        else if (cluster == 1)
+          value = 0xFFFFFFFFu;
+        else if (cluster == 1u + nb || cluster == 1u + nb + nu || cluster == root)
+          value = 0xFFFFFFFFu;            /* the last of each chain */
+        else
+          value = cluster + 1u;
+        wr32(sec + k * 4u, value);
+      }
+      if ((e = put(device, fat_offset + s, 1, sec)) != NULL)
+        return e;
+    }
+  }
+  /* The heap's first clusters: the bitmap (its own clusters marked), the
+   * up-case table, the root. */
+  for (uint32_t c = 0; c < (nb + nu + 1u) * spc; c += 64u)
+    if ((e = put(device, heap + c, (nb + nu + 1u) * spc - c < 64u ? (nb + nu + 1u) * spc - c : 64u,
+                 zero)) != NULL)
+      return e;
+  {
+    uint32_t used = nb + nu + 1u;
+
+    for (uint32_t s = 0; s * SECTOR * 8u < used; s++) {
+      memset(sec, 0, sizeof sec);
+      for (uint32_t i = s * SECTOR * 8u; i < used && i < (s + 1u) * SECTOR * 8u; i++)
+        sec[(i - s * SECTOR * 8u) >> 3] |= (uint8_t)(1u << (i & 7u));
+      if ((e = put(device, heap + s, 1, sec)) != NULL)
+        return e;
+    }
+  }
+  memset(sec, 0, sizeof sec);
+  memcpy(sec, up, up_len < SECTOR ? up_len : SECTOR);
+  if ((e = put(device, heap + nb * spc, 1, sec)) != NULL)
+    return e;
+  if (up_len > SECTOR) {
+    memset(sec, 0, sizeof sec);
+    memcpy(sec, up + SECTOR, up_len - SECTOR);
+    if ((e = put(device, heap + nb * spc + 1u, 1, sec)) != NULL)
+      return e;
+  }
+  /* The root: its name, the bitmap, the up-case table. */
+  memset(sec, 0, sizeof sec);
+  {
+    uint8_t *r = sec;
+    size_t   n = name != NULL ? strlen(name) : 0;
+
+    if (n > 11)
+      n = 11;
+    if (n > 0) {
+      r[0] = EX_LABEL;
+      r[1] = (uint8_t)n;
+      for (size_t i = 0; i < n; i++)
+        wr16(r + 2 + i * 2, (uint8_t)name[i]);
+      r += ENTRY;
+    }
+    r[0] = EX_BITMAP;
+    wr32(r + 20, 2);
+    wr64(r + 24, bitmap_bytes);
+    r += ENTRY;
+    r[0] = EX_UPCASE;
+    wr32(r + 4, table_checksum(up, up_len));
+    wr32(r + 20, 2u + nb);
+    wr64(r + 24, up_len);
+  }
+  if ((e = put(device, heap + (root - 2u) * spc, 1, sec)) != NULL)
+    return e;
+
+  /* The boot region, twice: the boot sector, eight extended boot sectors,
+   * the OEM parameters and a reserved sector (zero), the checksum. */
+  memset(region, 0, sizeof region);
+  region[0] = 0xEB;
+  region[1] = 0x76;
+  region[2] = 0x90;
+  memcpy(region + 3, "EXFAT   ", 8);
+  wr64(region + 64, info.start);
+  wr64(region + 72, total);
+  wr32(region + 80, fat_offset);
+  wr32(region + 84, fat_length);
+  wr32(region + 88, heap);
+  wr32(region + 92, clusters);
+  wr32(region + 96, root);
+  wr32(region + 100, serial);
+  wr16(region + 104, 0x0100u);
+  region[108] = 9;
+  region[109] = (uint8_t)spc_shift;
+  region[110] = 1;
+  region[111] = 0x80;
+  region[112] = 0;
+  memset(region + 120, 0xF4, 390);           /* boot code: halt */
+  region[510] = 0x55;
+  region[511] = 0xAA;
+  for (int s = 1; s <= 8; s++) {
+    region[s * SECTOR + 510] = 0x55;
+    region[s * SECTOR + 511] = 0xAA;
+  }
+  sum = boot_checksum(region);
+  for (uint32_t i = 0; i < SECTOR; i += 4)
+    wr32(region + 11u * SECTOR + i, sum);
+  if ((e = put(device, 0, 12, region)) != NULL || (e = put(device, 12, 12, region)) != NULL)
+    return e;
+  (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_BlockFlush, device);
+  if (size > 0)
+    snprintf(report, size, "exFAT: %llu sectors, %u clusters of %u KB, the table at sector %u "
+             "(%u sectors), the heap at %u, the root at cluster %u\n",
+             (unsigned long long)total, (unsigned)clusters, (unsigned)(spc / 2u),
+             (unsigned)fat_offset, (unsigned)fat_length, (unsigned)heap, (unsigned)root);
+  return NULL;
+}
