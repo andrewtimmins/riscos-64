@@ -246,10 +246,16 @@ static void shade(int32_t window, int icon, bool shaded)
   (void)_swix(Wimp_SetIconState, _IN(1), st);
 }
 
+/* A selected row as the Disc manager's selected volume (Configure
+ * c.discmgr): every cell's colours swapped to white on black (Wimp colours
+ * 0 on 7), the sprite's cell too, so the sprite keeps its own colours on
+ * the black (the selected bit, 21, darkened it); the cells meet, so the
+ * bar runs edge to edge of the pane (Andy, 20/11/2026). */
 static void select_row(int i, bool on)
 {
   for (int k = 0; k < 4; k++) {
-    int32_t st[4] = { list_window, row_icons[i][k], on ? (1 << 21) : 0, 1 << 21 };
+    int32_t st[4] = { list_window, row_icons[i][k], (int32_t)(on ? 0x70000000u : 0x07000000u),
+                      (int32_t)0xFF000000u };
     (void)_swix(Wimp_SetIconState, _IN(1), st);
   }
 }
@@ -303,8 +309,11 @@ static void make_rows(void)
     uint32_t flags;
     uint32_t data[3];
   } ic;
-  /* the columns under mkres's headings */
-  static const int32_t x0[4] = { 8, 76, 530, 850 }, x1[4] = { 68, 520, 840, PANE_X1 - PANE_X0 - 8 };
+  /* the columns under mkres's headings, meeting, from the pane's left
+   * edge to its right, so that a selected row is one bar as the Disc
+   * manager's; each text still starts where its heading does, and the
+   * sprite's centre (38) is where it was */
+  static const int32_t x0[4] = { 0, 76, 530, 850 }, x1[4] = { 76, 530, 850, PANE_X1 - PANE_X0 };
   int32_t extent[4] = { 0, -ROWS * ROW_HEIGHT - 8, PANE_X1 - PANE_X0, 0 };
 
   (void)_swix(Wimp_SetExtent, _INR(0, 1), (long)list_window, extent);
@@ -325,7 +334,7 @@ static void make_rows(void)
          * pixels, 36 OS units, in a row of 44 (Desktop.mkres) */
         snprintf(row_sprite[i], sizeof row_sprite[i], "%s", "");
         ic.flags = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 8) |
-                   (3u << 12) | (7u << 24);
+                   (10u << 12) | (7u << 24);
         ic.data[0] = (uint32_t)(uintptr_t)row_sprite[i];
         ic.data[1] = 1;                     /* the Wimp's sprite pool */
         ic.data[2] = sizeof row_sprite[i];
@@ -334,10 +343,12 @@ static void make_rows(void)
         size_t n = k == 1 ? sizeof row_name[i] : k == 2 ? sizeof row_addr[i] : sizeof row_state[i];
         b[0] = '\0';
         /* text, centred vertically, filled white (bit 5, background 0),
-         * so that a selected row (bit 21) shows inverted: white on black;
+         * so that a selected row (select_row: colours 0 on 7) shows white
+         * on black; button type 10, as the Disc manager's rows: a click
+         * selects, a double-click pairs;
          * unfilled, the inversion painted white text on the white pane
          * and the click showed nothing (Andy, 14/11/2026) */
-        ic.flags = 1u | (1u << 4) | (1u << 5) | (1u << 8) | (3u << 12) | (7u << 24);
+        ic.flags = 1u | (1u << 4) | (1u << 5) | (1u << 8) | (10u << 12) | (7u << 24);
         ic.data[0] = (uint32_t)(uintptr_t)b;
         ic.data[1] = 0xFFFFFFFFu;
         ic.data[2] = (uint32_t)n;
@@ -682,17 +693,31 @@ static void mouse_click(void)
         pair();
       else if (icon == I_FORGET)
         forget();
-    } else
+    } else {
+      /* As the Disc manager's list (button type 10 on the rows and the
+       * pane, mkres): a click (Select &400, Adjust &100) selects the row
+       * under it, Adjust on the selected row or a click off the rows
+       * clears it; a Select double-click (4) on a device pairs it. */
+      int row = -1;
       for (int i = 0; i < ROWS; i++)
         for (int k = 0; k < 4; k++)
-          if (row_icons[i][k] == icon && rows[i].used) {
-            if (selected >= 0)
-              select_row(selected, false);
-            selected = i;
-            memcpy(selected_addr, rows[i].addr, 6);
-            have_selection = true;
-            select_row(i, true);
-          }
+          if (row_icons[i][k] == icon && rows[i].used)
+            row = i;
+      if ((buttons & 0x500) != 0 && (buttons & 0x100) != 0 && row == selected)
+        row = -1;
+      if ((buttons & 0x504) != 0 && row != selected) {
+        if (selected >= 0)
+          select_row(selected, false);
+        selected = row;
+        have_selection = row >= 0;
+        if (row >= 0) {
+          memcpy(selected_addr, rows[row].addr, 6);
+          select_row(row, true);
+        }
+      }
+      if ((buttons & 4) != 0 && row >= 0)
+        pair();
+    }
     refresh_rows();
     return;
   }
