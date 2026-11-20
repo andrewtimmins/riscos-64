@@ -15,28 +15,59 @@
  */
 
 /* RAMFS (cmhg.RAMFSHdr): the RAM filing system, as a module.  It adds its
- * format driver (c.driver) to the kernel's VFS and mounts one disc,
- * RAM::RamDisc0, as 32-bit RISC OS's RAMFS has (FileSys.RAMFS.RAMFS
- * s.RamFS50:58), as filing system RAM, number 23.  Unlike that one, it
- * has no fixed size: it grows as files are written, up to its limit
- * (h.ramfs), and frees what they no longer use.  Its data is in a
- * dynamic area of its own, "RamDisc0 files" (Doc.Plans.DiscManager D5).
- * It mounts a second disc too, tmpfs, POSIX's /dev/shm and /tmp, apart
- * from the person's RAM disc (Doc.Plans.TmpFS), its data in a dynamic
- * area of its own as well. */
+ * format driver (c.driver) to the kernel's VFS and mounts RAM::RamDisc0,
+ * as 32-bit RISC OS's RAMFS has (FileSys.RAMFS.RAMFS s.RamFS50:58), as
+ * filing system RAM, number 23.  Unlike that one, it has no fixed size: it
+ * grows as files are written, up to its limit (h.ramfs), and frees what
+ * they no longer use.  Its data is in a dynamic area of its own,
+ * "RamDisc0 files" (Doc.Plans.DiscManager D5).  It mounts a second disc
+ * too, tmpfs, POSIX's /dev/shm and /tmp, apart from the person's RAM disc
+ * (Doc.Plans.TmpFS), its data in a dynamic area of its own as well.
+ *
+ * Several RAM discs (Doc.Plans.DiscManager 6.3 and 6.4, c.selftest): up to
+ * eight, RamDisc0 among them, each a disc of its own (RAM::Build), with its
+ * own dynamic area ("RAM disc Build") and its own limit, so the Filer
+ * gives each its own icon.  A disc belongs to whoever made it (its root
+ * theirs, mode 0700), or to the machine (root's, mode 1777, as RamDisc0
+ * is), and only its owner or an administrator may change it.  A person's
+ * discs go when they log off (Service_UserLoggedOff, from the Users
+ * module) unless they are kept; an administrator sets how much each
+ * person's discs may hold in all.
+ *
+ * Locks: table, over the discs' table, taken by every SWI and command
+ * and by the worker, and held while they mount and dismount (never by the
+ * service handler or the driver, which the kernel calls); names, briefly,
+ * over the discs' names, which the kernel's name_disc changes. */
 
+#include <stdarg.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include "kernel.h"
 #include "resourcefiles.h"
+#include "runtime.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
 #include "swis.h"
+#include "threads.h"
 #include "vfs.h"
 
 #include "RAMFSHdr.h"
 #include "ramfs.h"
 
-static ramfs_disc_t *disc;
+/* The discs: [0] RamDisc0, always there; the others NULL when free. */
+static ramfs_disc_t *discs[RAMFS_DISCS];
+#define disc (discs[0])
+
+static mtx_t table, names;
+static void *module_pw;
+
+/* How much each person's RAM discs may hold in all (6.4), bytes: a
+ * quarter of the RAM unless an administrator sets it. */
+static uint64_t allowance;
 
 /* Its own files (Tools.mk.resources/mk): Resources.RAMFS.Messages. */
 extern const void *Resources(void);
@@ -61,6 +92,647 @@ uint64_t ramfs_limit(void)
   return size;
 }
 
+uint64_t ramfs_disc_limit(ramfs_disc_t *d)
+{
+  if (d->limited)
+    return ramfs_limit();
+  return __atomic_load_n(&d->limit, __ATOMIC_RELAXED);
+}
+
+/* --- errors ------------------------------------------------------------- */
+
+/* RAMFS's own, from its SWI chunk (cmhg.RAMFSHdr), each in one of a few
+ * blocks used in turn, so two callers at once do not share one. */
+#define ERR_BASE 0x81F40u
+enum { E_BAD_NAME, E_EXISTS, E_TOO_MANY, E_NO_DISC, E_NOT_YOURS, E_ALLOWANCE, E_NEED_LIMIT,
+       E_HAS_FILES, E_FIRST, E_ADMIN, E_NO_MEMORY, E_NO_SAVE, E_BAD_SIZE, E_ENDING,
+       E_BAD_REASON };
+
+static _kernel_oserror *error(unsigned number, const char *format, ...)
+  __attribute__((format(printf, 2, 3)));
+
+static _kernel_oserror *error(unsigned number, const char *format, ...)
+{
+  static _kernel_oserror blocks[8];
+  static unsigned        next;
+  _kernel_oserror       *e = &blocks[__atomic_fetch_add(&next, 1u, __ATOMIC_RELAXED) % 8u];
+  va_list                args;
+
+  e->errnum = (int)(ERR_BASE + number);
+  va_start(args, format);
+  vsnprintf(e->errmess, sizeof e->errmess, format, args);
+  va_end(args);
+  return e;
+}
+
+/* Another's error kept in one of the blocks, its number kept. */
+static _kernel_oserror *copy_error(_kernel_oserror *from)
+{
+  _kernel_oserror *e = error(0, "%s", from->errmess);
+
+  e->errnum = from->errnum;
+  return e;
+}
+
+/* Bytes as the Filer's Info box gives them, to one place, in whole
+ * numbers (a module has no floating point). */
+static void size_text(uint64_t bytes, char *out, size_t size)
+{
+  static const char *const units[] = { "GB", "MB" };
+  static const unsigned    shifts[] = { 30, 20 };
+
+  for (unsigned u = 0; u < 2; u++)
+    if (bytes >= (1ull << shifts[u])) {
+      uint64_t tenths = (bytes * 10 + (1ull << shifts[u]) / 2) >> shifts[u];
+
+      if (tenths % 10 == 0)
+        snprintf(out, size, "%llu %s", (unsigned long long)(tenths / 10), units[u]);
+      else
+        snprintf(out, size, "%llu.%llu %s", (unsigned long long)(tenths / 10),
+                 (unsigned long long)(tenths % 10), units[u]);
+      return;
+    }
+  snprintf(out, size, "%llu KB", (unsigned long long)(bytes + 1023) / 1024);
+}
+
+/* --- who is asking ------------------------------------------------------ */
+
+#define GID_WHEEL 10u                  /* Kernel h.cred, CRED_WHEEL */
+
+/* The caller's effective ids (OS_Process 20, ReadIds, Doc.Reference.OS),
+ * an administrator as the kernel's cred_admin decides it. */
+static who_t caller(void)
+{
+  uint32_t ids[6 + 32];
+  long     groups = 0;
+  who_t    w = { 0, 0, true };
+
+  memset(ids, 0, sizeof ids);
+  if (_swix(OS_Process, _INR(0, 3) | _OUT(0), 20L, 0L, ids, (long)sizeof ids, &groups) != NULL)
+    return w;
+  w.uid = ids[1];
+  w.gid = ids[4];
+  w.admin = w.uid == 0 || w.gid == GID_WHEEL;
+  for (long i = 0; i < groups && i < 32; i++)
+    if (ids[6 + i] == GID_WHEEL)
+      w.admin = true;
+  return w;
+}
+
+/* --- the table ---------------------------------------------------------- */
+
+/* A disc name as an ADFS disc name may be (6.4): 1 to 10 characters, none
+ * of the ones the kernel refuses in a disc name (vfs.h, name_disc). */
+static bool good_name(const char *name)
+{
+  size_t n = strlen(name);
+
+  if (n == 0 || n > RAMFS_NAME_MAX)
+    return false;
+  for (size_t i = 0; i < n; i++)
+    if ((unsigned char)name[i] <= ' ' || (unsigned char)name[i] >= 127 ||
+        strchr(".:$/&@^%\\#*\"|", name[i]) != NULL)
+      return false;
+  return true;
+}
+
+static int compare(const char *a, const char *b)
+{
+  int ca, cb;
+
+  do {
+    ca = (unsigned char)*a++;
+    cb = (unsigned char)*b++;
+    if (ca >= 'A' && ca <= 'Z')
+      ca += 'a' - 'A';
+    if (cb >= 'A' && cb <= 'Z')
+      cb += 'a' - 'A';
+  } while (ca == cb && ca != 0);
+  return ca - cb;
+}
+
+/* The slot of the disc called name, or -1.  Under table (names too). */
+static int find(const char *name)
+{
+  int at = -1;
+
+  mtx_lock(&names);
+  for (unsigned i = 0; i < RAMFS_DISCS && at < 0; i++)
+    if (discs[i] != NULL && compare(discs[i]->name, name) == 0)
+      at = (int)i;
+  mtx_unlock(&names);
+  return at;
+}
+
+static bool machine_disc(const ramfs_disc_t *d)
+{
+  return d == disc || (d->flags & RAMFS_MACHINE) != 0;
+}
+
+/* Whether who may change d: its owner, for a person's, or an
+ * administrator (6.4). */
+static _kernel_oserror *may_change(const who_t *who, const ramfs_disc_t *d)
+{
+  if (who->admin)
+    return NULL;
+  if (!machine_disc(d) && d->uid == who->uid)
+    return NULL;
+  return error(E_NOT_YOURS, "Only its owner or an administrator can change RAM disc %s",
+               d->name);
+}
+
+/* What the person's RAM discs' limits add up to, leaving out skip. */
+static uint64_t limits_of(uint32_t uid, const ramfs_disc_t *skip)
+{
+  uint64_t total = 0;
+
+  for (unsigned i = 1; i < RAMFS_DISCS; i++)
+    if (discs[i] != NULL && discs[i] != skip && !machine_disc(discs[i]) &&
+        discs[i]->uid == uid)
+      total += discs[i]->limit;
+  return total;
+}
+
+/* A person (not an administrator) may have their discs hold limit more
+ * than their others' (6.4). */
+static _kernel_oserror *within_allowance(const who_t *who, uint32_t owner, uint64_t limit,
+                                         const ramfs_disc_t *skip)
+{
+  char most[24], have[24];
+
+  if (who->admin)
+    return NULL;
+  size_text(allowance, most, sizeof most);
+  if (limit == 0)
+    return error(E_NEED_LIMIT, "Give the RAM disc a limit: each person's RAM discs may hold "
+                 "%s in all", most);
+  if (limits_of(owner, skip) + limit > allowance) {
+    size_text(allowance - (limits_of(owner, skip) < allowance ? limits_of(owner, skip) : allowance),
+              have, sizeof have);
+    return error(E_ALLOWANCE, "That would take your RAM discs past your allowance of %s "
+                 "(%s is left)", most, have);
+  }
+  return NULL;
+}
+
+static _kernel_oserror *mount(ramfs_disc_t *d)
+{
+  uint64_t         handle = 0;
+  _kernel_oserror *e;
+
+  e = _swix(OS_VFS, _INR(0, 7) | _OUT(0), (long)VFS_Mount, &ramfs_driver, d, "RAM",
+            (long)RAMFS_NUMBER, d->name, (uint64_t)(uintptr_t)d->root, 0L, &handle);
+  if (e == NULL)
+    d->mount = handle;
+  return e;
+}
+
+static void dismounted(const char *name)
+{
+  char full[RAMFS_NAME_MAX + 8];
+
+  snprintf(full, sizeof full, "RAM::%s", name);
+  (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_DiscDismounted, full);
+}
+
+/* A disc freed with its area, once dismounted. */
+static void disc_gone(ramfs_disc_t *d)
+{
+  ramfs_store_t *store = d->store;
+
+  ramfs_disc_free(d);
+  ramfs_store_free(store);
+}
+
+/* --- the operations, under table --------------------------------------- */
+
+static _kernel_oserror *disc_create(const who_t *who, const char *name, uint64_t limit,
+                                    uint32_t flags, uint32_t owner, int *slot)
+{
+  ramfs_disc_t    *d;
+  char             area[40];
+  int              at;
+  uint32_t         uid = who->uid, gid = who->gid;
+  _kernel_oserror *e;
+
+  if (!good_name(name))
+    return error(E_BAD_NAME, "RAM disc names are 1 to 10 characters, without spaces or any of "
+                 ". : $ / & @ ^ %% \\ # * \" |");
+  if ((flags & (RAMFS_MACHINE | RAMFS_BOOT | RAMFS_OWNER)) != 0 && !who->admin)
+    return error(E_ADMIN, "Only an administrator can make the machine's RAM discs, or one "
+                 "for someone else");
+  if ((flags & RAMFS_OWNER) != 0) {
+    uid = owner;
+    gid = owner;                       /* a person's own group, as Users makes it */
+  }
+  if ((flags & RAMFS_MACHINE) != 0)
+    uid = gid = 0;
+  else
+    flags &= ~RAMFS_BOOT;              /* only the machine's start with it */
+  if ((at = find(name)) >= 0) {
+    d = discs[at];
+    if ((flags & RAMFS_IFABSENT) != 0 &&
+        ((flags & RAMFS_MACHINE) != 0 ? machine_disc(d) : (!machine_disc(d) && d->uid == uid))) {
+      *slot = at;
+      return NULL;
+    }
+    return error(E_EXISTS, "A disc called %s already exists", discs[at]->name);
+  }
+  if ((flags & RAMFS_MACHINE) == 0 && (e = within_allowance(who, uid, limit, NULL)) != NULL)
+    return e;
+  for (at = 1; at < (int)RAMFS_DISCS && discs[at] != NULL; at++)
+    ;
+  if (at == (int)RAMFS_DISCS)
+    return error(E_TOO_MANY, "There are already %u RAM discs, the most there may be",
+                 RAMFS_DISCS);
+  if ((d = ramfs_disc_new()) == NULL)
+    return error(E_NO_MEMORY, "Not enough memory for another RAM disc");
+  snprintf(d->name, sizeof d->name, "%s", name);
+  d->limit = limit;
+  d->flags = flags & (RAMFS_KEEP | RAMFS_MACHINE | RAMFS_BOOT | RAMFS_LOGIN);
+  if ((flags & RAMFS_MACHINE) != 0)
+    ramfs_disc_owner(d, 0, 0, 01777u);
+  else
+    ramfs_disc_owner(d, uid, gid, 0700u);
+  /* Its area, small at first and made larger as it fills, up to its
+   * limit (c.store). */
+  snprintf(area, sizeof area, "RAM disc %s", name);
+  if ((d->store = ramfs_store_new(module_pw, area, 0, limit)) == NULL) {
+    ramfs_disc_free(d);
+    return error(E_NO_MEMORY, "Not enough memory for another RAM disc");
+  }
+  mtx_lock(&names);
+  discs[at] = d;
+  mtx_unlock(&names);
+  if ((e = mount(d)) != NULL) {
+    e = copy_error(e);
+    mtx_lock(&names);
+    discs[at] = NULL;
+    mtx_unlock(&names);
+    disc_gone(d);
+    return e;
+  }
+  *slot = at;
+  return NULL;
+}
+
+/* The disc in slot at dismounted and freed: refused (with the kernel's
+ * error) while anything has it open. */
+static _kernel_oserror *disc_drop(int at)
+{
+  ramfs_disc_t    *d = discs[at];
+  char             name[RAMFS_NAME_MAX + 2];
+  _kernel_oserror *e;
+
+  if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, d->mount)) != NULL)
+    return e;
+  mtx_lock(&names);
+  snprintf(name, sizeof name, "%s", d->name);
+  discs[at] = NULL;
+  mtx_unlock(&names);
+  disc_gone(d);
+  dismounted(name);
+  return NULL;
+}
+
+static _kernel_oserror *disc_remove(const who_t *who, const char *name, bool force)
+{
+  int              at = find(name);
+  ramfs_disc_t    *d;
+  _kernel_oserror *e;
+
+  if (at < 0)
+    return error(E_NO_DISC, "There is no RAM disc called %s", name);
+  d = discs[at];
+  if (at == 0)
+    return error(E_FIRST, "RamDisc0 is the machine's and cannot be removed");
+  if ((e = may_change(who, d)) != NULL)
+    return e;
+  if (!force && __atomic_load_n(&d->objects, __ATOMIC_RELAXED) != 0) {
+    char held[24];
+
+    size_text(__atomic_load_n(&d->blocks, __ATOMIC_RELAXED) * RAMFS_BLOCK, held, sizeof held);
+    return error(E_HAS_FILES, "%s holds %s in %llu objects, which would be lost", d->name, held,
+                 (unsigned long long)__atomic_load_n(&d->objects, __ATOMIC_RELAXED));
+  }
+  return disc_drop(at);
+}
+
+static _kernel_oserror *disc_set_limit(const who_t *who, const char *name, uint64_t limit)
+{
+  int              at = find(name);
+  ramfs_disc_t    *d;
+  _kernel_oserror *e;
+
+  if (at < 0)
+    return error(E_NO_DISC, "There is no RAM disc called %s", name);
+  d = discs[at];
+  if ((e = may_change(who, d)) != NULL)
+    return e;
+  if (at == 0) {
+    /* RamDisc0's is dynamic area 5's, as 5.30's page sets it
+     * (*ChangeDynamicArea -RamFsSize). */
+    int64_t change = (int64_t)((limit + 4095) & ~4095ull) - (int64_t)ramfs_limit();
+
+    if (change != 0 &&
+        (e = _swix(OS_ChangeDynamicArea, _INR(0, 1), 5L, (long)change)) != NULL)
+      return e;
+    if (d->store != NULL)
+      ramfs_store_set_cap(d->store, limit);
+    return NULL;
+  }
+  if (!machine_disc(d) && (e = within_allowance(who, d->uid, limit, d)) != NULL)
+    return e;
+  __atomic_store_n(&d->limit, limit, __ATOMIC_RELAXED);
+  ramfs_store_set_cap(d->store, limit);
+  return NULL;
+}
+
+_kernel_oserror *ramfs_rename_check(ramfs_disc_t *d, const char *name)
+{
+  _kernel_oserror *e = NULL;
+
+  if (!good_name(name))
+    return error(E_BAD_NAME, "RAM disc names are 1 to 10 characters, without spaces or any of "
+                 ". : $ / & @ ^ %% \\ # * \" |");
+  mtx_lock(&names);
+  for (unsigned i = 0; i < RAMFS_DISCS && e == NULL; i++)
+    if (discs[i] != NULL && discs[i] != d && compare(discs[i]->name, name) == 0)
+      e = error(E_EXISTS, "A disc called %s already exists", discs[i]->name);
+  if (e == NULL)
+    snprintf(d->name, sizeof d->name, "%s", name);
+  mtx_unlock(&names);
+  return e;
+}
+
+/* Renamed by dismounting it and mounting it again under the new name, so
+ * that its owner, who may not use OS_VFS 53, may rename it: refused while
+ * anything has it open. */
+static _kernel_oserror *disc_rename(const who_t *who, const char *name, const char *to)
+{
+  int              at = find(name), other = find(to);
+  ramfs_disc_t    *d;
+  char             was[RAMFS_NAME_MAX + 2];
+  _kernel_oserror *e;
+
+  if (at < 0)
+    return error(E_NO_DISC, "There is no RAM disc called %s", name);
+  d = discs[at];
+  if ((e = may_change(who, d)) != NULL)
+    return e;
+  if (!good_name(to))
+    return error(E_BAD_NAME, "RAM disc names are 1 to 10 characters, without spaces or any of "
+                 ". : $ / & @ ^ %% \\ # * \" |");
+  if (other >= 0 && other != at)
+    return error(E_EXISTS, "A disc called %s already exists", discs[other]->name);
+  if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, d->mount)) != NULL)
+    return e;
+  snprintf(was, sizeof was, "%s", d->name);
+  mtx_lock(&names);
+  snprintf(d->name, sizeof d->name, "%s", to);
+  mtx_unlock(&names);
+  if ((e = mount(d)) != NULL) {
+    e = copy_error(e);
+    mtx_lock(&names);
+    snprintf(d->name, sizeof d->name, "%s", was);
+    mtx_unlock(&names);
+    (void)mount(d);
+    return e;
+  }
+  dismounted(was);
+  return NULL;
+}
+
+static _kernel_oserror *disc_set_flags(const who_t *who, const char *name, uint32_t clear,
+                                       uint32_t set)
+{
+  int              at = find(name);
+  ramfs_disc_t    *d;
+  _kernel_oserror *e;
+
+  if (at < 0)
+    return error(E_NO_DISC, "There is no RAM disc called %s", name);
+  d = discs[at];
+  if ((e = may_change(who, d)) != NULL)
+    return e;
+  /* Keep and log-in are a person's disc's; start-up the machine's. */
+  if (machine_disc(d)) {
+    if (at == 0 || !who->admin)
+      return NULL;
+    clear &= RAMFS_BOOT;
+    set &= RAMFS_BOOT;
+  } else {
+    clear &= RAMFS_KEEP | RAMFS_LOGIN;
+    set &= RAMFS_KEEP | RAMFS_LOGIN;
+  }
+  d->flags = (d->flags & ~clear) | set;
+  return NULL;
+}
+
+/* +0 name (16), +16 in use, +24 limit (0 none), +32 owner's uid, +36
+ * flags, +40 objects, +48 slot, +52 the area's maximum (8): 64 bytes. */
+static int disc_enumerate(int from, uint8_t *block)
+{
+  for (int i = from < 0 ? 0 : from; i < (int)RAMFS_DISCS; i++) {
+    ramfs_disc_t *d = discs[i];
+    uint64_t      used, limit, objects, max = 0, size = 0, remade = 0;
+    uint32_t      flags, slot = (uint32_t)i;
+
+    if (d == NULL)
+      continue;
+    memset(block, 0, 64);
+    mtx_lock(&names);
+    memcpy(block, d->name, strlen(d->name));
+    mtx_unlock(&names);
+    used = __atomic_load_n(&d->blocks, __ATOMIC_RELAXED) * RAMFS_BLOCK;
+    limit = ramfs_disc_limit(d);
+    objects = __atomic_load_n(&d->objects, __ATOMIC_RELAXED);
+    flags = d->flags | (i == 0 ? RAMFS_FIRST | RAMFS_MACHINE | RAMFS_BOOT : 0u) |
+            (d->doomed ? RAMFS_DOOMED : 0u);
+    if (d->store != NULL)
+      ramfs_store_figures(d->store, &max, &size, &remade);
+    memcpy(block + 16, &used, 8);
+    memcpy(block + 24, &limit, 8);
+    memcpy(block + 32, &d->uid, 4);
+    memcpy(block + 36, &flags, 4);
+    memcpy(block + 40, &objects, 8);
+    memcpy(block + 48, &slot, 4);
+    memcpy(block + 52, &max, 8);
+    return i + 1;
+  }
+  return -1;
+}
+
+/* --- log-off, and discs waiting to go ---------------------------------- */
+
+static unsigned long worker;
+static uint32_t      kick;                 /* futex: the worker's sleep */
+static uint32_t      stopping;
+static uint32_t      logged_off[8];        /* uids + 1, 0 free */
+
+/* A person's discs removed as they log off, but those they keep; one
+ * with anything open is removed once nothing is (6.4).  Under table. */
+static void log_off(uint32_t uid)
+{
+  for (int i = 1; i < (int)RAMFS_DISCS; i++) {
+    ramfs_disc_t *d = discs[i];
+
+    if (d == NULL || machine_disc(d) || d->uid != uid || (d->flags & RAMFS_KEEP) != 0)
+      continue;
+    if (disc_drop(i) != NULL)
+      d->doomed = true;
+  }
+}
+
+/* Those waiting to go tried again; true if any still waits.  Under table. */
+static bool retry_doomed(void)
+{
+  bool left = false;
+
+  for (int i = 1; i < (int)RAMFS_DISCS; i++)
+    if (discs[i] != NULL && discs[i]->doomed && disc_drop(i) != NULL)
+      left = true;
+  return left;
+}
+
+/* The machine's boot file, written by the worker as root. */
+static char             save_text[2048];
+static uint32_t         save_pending, save_done;
+static _kernel_oserror  save_error;
+static bool             save_failed;
+
+#define BOOT_LEAF ".Boot.PreDesk.RAMSetup"
+
+static _kernel_oserror *write_boot(const char *text)
+{
+  char             dir[256], file[300];
+  long             length = 0;
+  _kernel_oserror *e;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Boot$ChoicesRW", dir, (long)sizeof dir - 40,
+            0L, 3L, &length) != NULL || length <= 0)
+    return error(E_NO_SAVE, "RAMFS cannot find the machine's Choices (Boot$ChoicesRW)");
+  dir[length] = 0;
+  snprintf(file, sizeof file, "%s.Boot", dir);
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, file, 0L);
+  snprintf(file, sizeof file, "%s.Boot.PreDesk", dir);
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, file, 0L);
+  snprintf(file, sizeof file, "%s%s", dir, BOOT_LEAF);
+  if ((e = _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, file, 0xFEBL, text,
+                 text + strlen(text))) != NULL)
+    return error(E_NO_SAVE, "RAMFS cannot write %s: %s", file, e->errmess);
+  /* Root's, everyone's to read (WR/R). */
+  (void)_swix(OS_File, _INR(0, 1) | _IN(5), 4L, file, 0x13L);
+  return NULL;
+}
+
+_kernel_oserror *ramfs_worker(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *ramfs_worker(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  for (;;) {
+    uint32_t k = __atomic_load_n(&kick, __ATOMIC_ACQUIRE);
+    bool     waiting;
+
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) != 0)
+      return NULL;
+    if (__atomic_exchange_n(&save_pending, 0u, __ATOMIC_ACQ_REL) != 0) {
+      _kernel_oserror *e = write_boot(save_text);
+
+      save_failed = e != NULL;
+      if (e != NULL)
+        save_error = *e;
+      __atomic_store_n(&save_done, 1u, __ATOMIC_RELEASE);
+      runtime_futex_wake(&save_done, 1);
+    }
+    mtx_lock(&table);
+    for (unsigned i = 0; i < 8; i++) {
+      uint32_t uid1 = __atomic_exchange_n(&logged_off[i], 0u, __ATOMIC_ACQ_REL);
+
+      if (uid1 != 0)
+        log_off(uid1 - 1);
+    }
+    waiting = retry_doomed();
+    mtx_unlock(&table);
+    if (!waiting && __atomic_load_n(&save_pending, __ATOMIC_ACQUIRE) == 0)
+      return NULL;
+    /* Something still open on a disc to go: look again in two seconds,
+     * or at once when woken. */
+    if (waiting)
+      (void)runtime_futex_wait(&kick, k, 2000000000);
+  }
+}
+
+static void wake_worker(void)
+{
+  __atomic_add_fetch(&kick, 1u, __ATOMIC_ACQ_REL);
+  runtime_futex_wake(&kick, 1);
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+/* The machine's discs made at start-up, RamDisc0's name if it has been
+ * changed, and the allowance, as an Obey file of *RAMDisc commands.  Under
+ * table. */
+static void boot_text(char *out, size_t size)
+{
+  size_t used;
+
+  used = (size_t)snprintf(out, size,
+                          "| The machine's RAM discs at start-up, written by RAMFS (*RAMDiscSave)\n"
+                          "| for Configure's RAM discs page.  A RAM disc is empty at every start.\n"
+                          "X RAMDiscAllowance %lluK\n", (unsigned long long)(allowance >> 10));
+  if (compare(disc->name, "RamDisc0") != 0 && used < size)
+    used += (size_t)snprintf(out + used, size - used, "X RAMDiscName RamDisc0 %s\n", disc->name);
+  for (unsigned i = 1; i < RAMFS_DISCS && used < size; i++) {
+    ramfs_disc_t *d = discs[i];
+
+    if (d == NULL || (d->flags & (RAMFS_MACHINE | RAMFS_BOOT)) != (RAMFS_MACHINE | RAMFS_BOOT))
+      continue;
+    used += (size_t)snprintf(out + used, size - used, "X RAMDiscAdd %s -machine -boot -ifabsent",
+                             d->name);
+    if (d->limit != 0 && used < size)
+      used += (size_t)snprintf(out + used, size - used, " -limit %lluK",
+                               (unsigned long long)(d->limit >> 10));
+    if (used < size)
+      used += (size_t)snprintf(out + used, size - used, "\n");
+  }
+}
+
+static _kernel_oserror *disc_save(const who_t *who)
+{
+  static uint32_t  slot;
+  static _kernel_oserror copy;
+  _kernel_oserror *e = NULL;
+
+  if (!who->admin)
+    return error(E_ADMIN, "Only an administrator can change the machine's RAM discs");
+  while (__atomic_exchange_n(&slot, 1u, __ATOMIC_ACQUIRE) != 0)
+    (void)runtime_futex_wait(&slot, 1u, 10000000);
+  mtx_lock(&table);
+  boot_text(save_text, sizeof save_text);
+  mtx_unlock(&table);
+  if (who->uid == 0) {
+    e = write_boot(save_text);
+  } else {
+    __atomic_store_n(&save_done, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&save_pending, 1u, __ATOMIC_RELEASE);
+    wake_worker();
+    while (__atomic_load_n(&save_done, __ATOMIC_ACQUIRE) == 0)
+      (void)runtime_futex_wait(&save_done, 0u, 100000000);
+    if (save_failed) {
+      copy = save_error;
+      e = &copy;
+    }
+  }
+  __atomic_store_n(&slot, 0u, __ATOMIC_RELEASE);
+  runtime_futex_wake(&slot, 1);
+  return e;
+}
+
+/* --- tmpfs, starting and ending ---------------------------------------- */
+
 /* tmpfs (Doc.Plans.TmpFS): its disc, its area, shm and tmp in its root
  * (Kernel c.ospath: /dev/shm is /tmpfs/shm and /tmp, without
  * <UnixFS$/tmp> or <Wimp$ScrapDir>, /tmpfs/tmp).  Root's and everyone's,
@@ -75,13 +747,14 @@ static _kernel_oserror *tmpfs_start(void *pw)
                                        .have = VFS_ATTR_MODE, .mode = 01777u };
   static const char *const leaves[] = { "shm", "tmp" };
   _kernel_oserror *e;
-  uint64_t         made, mount;
+  uint64_t         made, mount_handle, half = ramfs_store_ram(2);
 
   if ((tmpfs = ramfs_disc_new()) == NULL)
     return &no_memory;
   /* At most half the RAM, as Linux's tmpfs is by default (mm/shmem.c,
-   * shmem_default_max_blocks: totalram_pages() / 2). */
-  if ((tmpfs->store = ramfs_store_new(pw, "tmpfs", ramfs_store_ram(2))) == NULL) {
+   * shmem_default_max_blocks: totalram_pages() / 2), reserved at once:
+   * its area is never made again (c.store). */
+  if ((tmpfs->store = ramfs_store_new(pw, "tmpfs", half, half)) == NULL) {
     ramfs_disc_free(tmpfs);
     tmpfs = NULL;
     return &no_memory;
@@ -97,65 +770,63 @@ static _kernel_oserror *tmpfs_start(void *pw)
   if (e == NULL) {
     e = _swix(OS_VFS, _INR(0, 7) | _OUT(0), (long)VFS_Mount, &ramfs_tmpfs_driver, tmpfs, "tmpfs",
               0L, "tmpfs", (uint64_t)(uintptr_t)tmpfs->root,
-              (long)(VFS_MOUNT_NO_DISC_NAME | VFS_MOUNT_POSIX_ONLY), &mount);
+              (long)(VFS_MOUNT_NO_DISC_NAME | VFS_MOUNT_POSIX_ONLY), &mount_handle);
     if (e != NULL)
       (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &ramfs_tmpfs_driver);
   }
   if (e == NULL) {
-    tmpfs->mount = mount;
+    tmpfs->mount = mount_handle;
     return NULL;
   }
 fail:
-  {
-    ramfs_store_t *store = tmpfs->store;
-    ramfs_disc_free(tmpfs);
-    ramfs_store_free(store);
-    tmpfs = NULL;
-  }
+  disc_gone(tmpfs);
+  tmpfs = NULL;
   return e;
 }
+
+extern void ramfs_worker_entry(void);
 
 _kernel_oserror *ramfs_init(const char *cmd_tail, int podule_base, void *pw)
 {
   _kernel_oserror *e;
-  uint64_t         mount;
 
   (void)cmd_tail;
   (void)podule_base;
+  module_pw = pw;
+  mtx_init(&table, mtx_plain);
+  mtx_init(&names, mtx_plain);
+  allowance = ramfs_store_ram(4);
   disc = ramfs_disc_new();
   if (disc == NULL)
     return &no_memory;
   disc->limited = true;
-  /* Its blocks in an area of its own (D5), at most a quarter of the RAM:
-   * the areas share 1.25 GB of address space (Kernel h.memmap) and
-   * tmpfs's may take half the RAM, so the two together leave room for
-   * everyone else's on a machine of 1 GB.  Without it, the RMA, as
-   * before. */
-  disc->store = ramfs_store_new(pw, "RamDisc0 files", ramfs_store_ram(4));
+  disc->flags = RAMFS_MACHINE | RAMFS_BOOT;
+  snprintf(disc->name, sizeof disc->name, "RamDisc0");
+  /* Its blocks in an area of its own (D5), small at first and made larger
+   * as it fills, up to its limit (dynamic area 5's) or, with none, what
+   * memory there is (c.store).  Without it, the RMA, as before. */
+  disc->store = ramfs_store_new(pw, "RamDisc0 files", 0, ramfs_limit());
   e = _swix(OS_VFS, _INR(0, 1), (long)VFS_AddDriver, &ramfs_driver);
   if (e == NULL) {
-    e = _swix(OS_VFS, _INR(0, 7) | _OUT(0), (long)VFS_Mount, &ramfs_driver, disc, "RAM",
-              (long)RAMFS_NUMBER, "RamDisc0", (uint64_t)(uintptr_t)disc->root, 0L, &mount);
+    e = mount(disc);
     if (e != NULL)
       (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &ramfs_driver);
   }
   if (e != NULL) {
-    ramfs_store_t *store = disc->store;
-    ramfs_disc_free(disc);
-    ramfs_store_free(store);
+    disc_gone(disc);
+    disc = NULL;
     return e;
   }
-  disc->mount = mount;
   if ((e = tmpfs_start(pw)) != NULL) {
     (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, disc->mount);
     (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &ramfs_driver);
-    {
-      ramfs_store_t *store = disc->store;
-      ramfs_disc_free(disc);
-      ramfs_store_free(store);
-    }
+    disc_gone(disc);
+    disc = NULL;
     return e;
   }
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, ramfs_worker_entry, pw, "RAMFS discs", -1L,
+            &worker) != NULL)
+    worker = 0;                        /* log-offs then wait for the next SWI */
   resourcefiles_register(Resources());
   return NULL;
 }
@@ -163,20 +834,25 @@ _kernel_oserror *ramfs_init(const char *cmd_tail, int podule_base, void *pw)
 void ramfs_service(int service_number, _kernel_swi_regs *r, void *pw)
 {
   (void)pw;
+  if (service_number == Service_UserLoggedOff) {
+    /* Never the table here: the worker removes their discs. */
+    uint32_t uid1 = (uint32_t)r->r[2] + 1u;
+
+    for (unsigned i = 0; i < 8; i++) {
+      uint32_t none = 0;
+
+      if (__atomic_compare_exchange_n(&logged_off[i], &none, uid1, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_RELAXED))
+        break;
+    }
+    wake_worker();
+    return;
+  }
   resourcefiles_service(service_number, r, Resources());
 }
 
-/* *Ram: RAM becomes the current filing system. */
-_kernel_oserror *ramfs_command(const char *arg_string, int argc, int cmd_no, void *pw)
-{
-  (void)arg_string;
-  (void)argc;
-  (void)cmd_no;
-  (void)pw;
-  return _swix(OS_FSControl, _INR(0, 1), 14, "RAM");
-}
-
-/* Refused, with the kernel's error, while anything on the disc is open. */
+/* Refused, with the kernel's error, while anything on RamDisc0 or tmpfs is
+ * open, and while any other RAM disc is there: its files would be lost. */
 _kernel_oserror *ramfs_final(int fatal, int podule, void *pw)
 {
   _kernel_oserror *e;
@@ -184,34 +860,373 @@ _kernel_oserror *ramfs_final(int fatal, int podule, void *pw)
   (void)fatal;
   (void)podule;
   (void)pw;
+  mtx_lock(&table);
+  for (unsigned i = 1; i < RAMFS_DISCS; i++)
+    if (discs[i] != NULL) {
+      e = error(E_ENDING, "RAMFS cannot end while RAM disc %s is there", discs[i]->name);
+      mtx_unlock(&table);
+      return e;
+    }
+  mtx_unlock(&table);
   e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, disc->mount);
   if (e != NULL)
     return e;
   if (tmpfs != NULL &&
       (e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, tmpfs->mount)) != NULL) {
-    uint64_t again = 0;
     /* tmpfs in use (a Wayland socket, a shared mapping): the RAM disc
      * comes back, so the module stays whole. */
-    (void)_swix(OS_VFS, _INR(0, 7) | _OUT(0), (long)VFS_Mount, &ramfs_driver, disc, "RAM",
-                (long)RAMFS_NUMBER, "RamDisc0", (uint64_t)(uintptr_t)disc->root, 0L, &again);
-    disc->mount = again;
+    (void)mount(disc);
     return e;
   }
+  __atomic_store_n(&stopping, 1u, __ATOMIC_RELEASE);
+  __atomic_add_fetch(&kick, 1u, __ATOMIC_ACQ_REL);
+  runtime_futex_wake(&kick, 1);
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
   (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &ramfs_driver);
   if (tmpfs != NULL) {
-    ramfs_store_t *store = tmpfs->store;
     (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &ramfs_tmpfs_driver);
-    ramfs_disc_free(tmpfs);
-    ramfs_store_free(store);
+    disc_gone(tmpfs);
     tmpfs = NULL;
   }
   ramfs_close_messages();
   resourcefiles_deregister(Resources());
-  {
-    ramfs_store_t *store = disc->store;
-    ramfs_disc_free(disc);
-    ramfs_store_free(store);
-  }
+  disc_gone(disc);
   disc = NULL;
   return NULL;
+}
+
+/* --- SWIs --------------------------------------------------------------- */
+
+/* The SWIs, from the chunk (cmhg.RAMFSHdr). */
+enum { SWI_CREATE, SWI_REMOVE, SWI_ENUMERATE, SWI_SET_LIMIT, SWI_RENAME, SWI_SET_FLAGS,
+       SWI_ALLOWANCE, SWI_SAVE, SWI_SELF_TEST };
+
+/* The disc's name copied in from R0, as a SWI or a command gives it,
+ * ended by any control character. */
+static void take_name(const char *from, char *to, size_t size)
+{
+  size_t n = 0;
+
+  while (from != NULL && (unsigned char)from[n] > ' ' && n + 1 < size) {
+    to[n] = from[n];
+    n++;
+  }
+  to[n] = 0;
+}
+
+_kernel_oserror *ramfs_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  who_t            who = caller();
+  char             name[40], to[40];
+  _kernel_oserror *e = NULL;
+  int              slot = 0;
+
+  (void)pw;
+  if (swi_offset == SWI_SELF_TEST) {
+    r->r[0] = (int)ramfs_self_test();
+    return NULL;
+  }
+  if (swi_offset == SWI_SAVE)
+    return disc_save(&who);
+  mtx_lock(&table);
+  switch (swi_offset) {
+    case SWI_CREATE:
+      take_name((const char *)(uintptr_t)r->r[0], name, sizeof name);
+      e = disc_create(&who, name, (uint64_t)r->r[1], (uint32_t)r->r[2], (uint32_t)r->r[3],
+                      &slot);
+      if (e == NULL)
+        r->r[0] = slot;
+      break;
+    case SWI_REMOVE:
+      take_name((const char *)(uintptr_t)r->r[0], name, sizeof name);
+      e = disc_remove(&who, name, (r->r[1] & 1) != 0);
+      break;
+    case SWI_ENUMERATE:
+      r->r[0] = disc_enumerate((int)r->r[0], (uint8_t *)(uintptr_t)r->r[1]);
+      break;
+    case SWI_SET_LIMIT:
+      take_name((const char *)(uintptr_t)r->r[0], name, sizeof name);
+      e = disc_set_limit(&who, name, (uint64_t)r->r[1]);
+      break;
+    case SWI_RENAME:
+      take_name((const char *)(uintptr_t)r->r[0], name, sizeof name);
+      take_name((const char *)(uintptr_t)r->r[1], to, sizeof to);
+      e = disc_rename(&who, name, to);
+      break;
+    case SWI_SET_FLAGS:
+      take_name((const char *)(uintptr_t)r->r[0], name, sizeof name);
+      e = disc_set_flags(&who, name, (uint32_t)r->r[1], (uint32_t)r->r[2]);
+      break;
+    case SWI_ALLOWANCE:
+      if (r->r[0] == 1) {
+        if (!who.admin)
+          e = error(E_ADMIN, "Only an administrator can set how much each person's RAM discs "
+                    "may hold");
+        else
+          allowance = (uint64_t)r->r[1];
+      } else if (r->r[0] != 0) {
+        e = error(E_BAD_REASON, "Bad RAMFS_Allowance reason");
+      }
+      if (e == NULL) {
+        r->r[1] = (long)allowance;
+        r->r[2] = (long)limits_of(who.uid, NULL);
+        r->r[3] = who.admin ? 1 : 0;
+      }
+      break;
+    default:
+      e = error(E_BAD_REASON, "Bad RAMFS SWI");
+      break;
+  }
+  mtx_unlock(&table);
+  if (worker != 0 && swi_offset != SWI_ENUMERATE)
+    for (unsigned i = 0; i < RAMFS_DISCS; i++)
+      if (discs[i] != NULL && discs[i]->doomed) {
+        wake_worker();
+        break;
+      }
+  return e;
+}
+
+/* --- for the self-test --------------------------------------------------- */
+
+_kernel_oserror *ramfs_test_create(const who_t *who, const char *name, uint64_t limit,
+                                   uint32_t flags, uint32_t owner)
+{
+  int              slot;
+  _kernel_oserror *e;
+
+  mtx_lock(&table);
+  e = disc_create(who, name, limit, flags, owner, &slot);
+  mtx_unlock(&table);
+  return e;
+}
+
+_kernel_oserror *ramfs_test_remove(const who_t *who, const char *name, bool force)
+{
+  _kernel_oserror *e;
+
+  mtx_lock(&table);
+  e = disc_remove(who, name, force);
+  mtx_unlock(&table);
+  return e;
+}
+
+_kernel_oserror *ramfs_test_limit(const who_t *who, const char *name, uint64_t limit)
+{
+  _kernel_oserror *e;
+
+  mtx_lock(&table);
+  e = disc_set_limit(who, name, limit);
+  mtx_unlock(&table);
+  return e;
+}
+
+void ramfs_test_log_off(uint32_t uid)
+{
+  mtx_lock(&table);
+  log_off(uid);
+  mtx_unlock(&table);
+}
+
+ramfs_disc_t *ramfs_test_disc(const char *name)
+{
+  int at;
+
+  mtx_lock(&table);
+  at = find(name);
+  mtx_unlock(&table);
+  return at >= 0 ? discs[at] : NULL;
+}
+
+/* --- commands ----------------------------------------------------------- */
+
+static void say(const char *text)
+{
+  (void)_swix(OS_Write0, _IN(0), text);
+  (void)_swix(OS_NewLine, 0);
+}
+
+/* A size: megabytes unless it ends in K, M or G (or B for bytes); "None"
+ * is 0. */
+static bool parse_size(const char *text, uint64_t *bytes)
+{
+  char              *end;
+  unsigned long long n;
+
+  if (compare(text, "none") == 0) {
+    *bytes = 0;
+    return true;
+  }
+  n = strtoull(text, &end, 10);
+  if (end == text)
+    return false;
+  if ((*end | 0x20) == 'k')
+    n <<= 10;
+  else if ((*end | 0x20) == 'g')
+    n <<= 30;
+  else if ((*end | 0x20) != 'b')
+    n <<= 20;                            /* M, or nothing: megabytes */
+  if (*end != 0)
+    end++;
+  if (*end != 0)
+    return false;
+  *bytes = n;
+  return true;
+}
+
+static void list(void)
+{
+  uint8_t block[64];
+  int     next = 0;
+  char    line[160], used[24], limit[24];
+
+  say("Name        In use      Limit       Owner       Kept");
+  while ((next = disc_enumerate(next, block)) > 0) {
+    uint64_t u, l;
+    uint32_t uid, flags;
+    char     owner[24];
+
+    memcpy(&u, block + 16, 8);
+    memcpy(&l, block + 24, 8);
+    memcpy(&uid, block + 32, 4);
+    memcpy(&flags, block + 36, 4);
+    size_text(u, used, sizeof used);
+    if (l != 0)
+      size_text(l, limit, sizeof limit);
+    else
+      snprintf(limit, sizeof limit, "No limit");
+    if (flags & RAMFS_MACHINE)
+      snprintf(owner, sizeof owner, "Everyone");
+    else
+      snprintf(owner, sizeof owner, "uid %u", (unsigned)uid);
+    snprintf(line, sizeof line, "%-11s %-11s %-11s %-11s %s%s%s", (const char *)block, used,
+             limit, owner,
+             (flags & RAMFS_MACHINE) ? ((flags & RAMFS_BOOT) ? "at start-up" : "until switched off")
+                                     : ((flags & RAMFS_KEEP) ? "after log-off" : "until log-off"),
+             (flags & RAMFS_LOGIN) ? ", made at log-in" : "",
+             (flags & RAMFS_DOOMED) ? ", going once closed" : "");
+    say(line);
+  }
+}
+
+_kernel_oserror *ramfs_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char             buffer[256], *argv[10];
+  int              n = 0;
+  who_t            who = caller();
+  _kernel_oserror *e = NULL;
+
+  (void)argc;
+  (void)pw;
+  if (cmd_no == 0)                     /* *Ram: RAM becomes the current filing system */
+    return _swix(OS_FSControl, _INR(0, 1), 14, "RAM");
+  {
+    size_t length = 0;
+
+    while (arg_string != NULL && (unsigned char)arg_string[length] >= ' ' &&
+           length + 1 < sizeof buffer)
+      length++;
+    if (length != 0)
+      memcpy(buffer, arg_string, length);
+    buffer[length] = 0;
+    for (char *p = buffer; *p != 0 && n < 10;) {
+      while (*p == ' ')
+        *p++ = 0;
+      if (*p == 0)
+        break;
+      argv[n++] = p;
+      while (*p != 0 && *p != ' ')
+        p++;
+    }
+  }
+  switch (cmd_no) {
+    case 1:                            /* *RAMDiscs */
+      mtx_lock(&table);
+      list();
+      mtx_unlock(&table);
+      return NULL;
+    case 2: {                          /* *RAMDiscAdd */
+      uint64_t limit = 0;
+      uint32_t flags = 0;
+      int      slot;
+
+      for (int i = 1; i < n; i++) {
+        if (compare(argv[i], "-limit") == 0 && i + 1 < n) {
+          if (!parse_size(argv[++i], &limit))
+            return error(E_BAD_SIZE, "%s is not a size: give megabytes, or end it in K, M or G",
+                         argv[i]);
+        } else if (compare(argv[i], "-keep") == 0) {
+          flags |= RAMFS_KEEP;
+        } else if (compare(argv[i], "-machine") == 0) {
+          flags |= RAMFS_MACHINE;
+        } else if (compare(argv[i], "-boot") == 0) {
+          flags |= RAMFS_BOOT;
+        } else if (compare(argv[i], "-login") == 0) {
+          flags |= RAMFS_LOGIN;
+        } else if (compare(argv[i], "-ifabsent") == 0) {
+          flags |= RAMFS_IFABSENT;
+        } else {
+          return error(E_BAD_REASON, "Syntax: *RAMDiscAdd <name> [-limit <size>] [-keep] "
+                       "[-machine] [-boot] [-login] [-ifabsent]");
+        }
+      }
+      mtx_lock(&table);
+      e = disc_create(&who, argv[0], limit, flags, 0, &slot);
+      mtx_unlock(&table);
+      return e;
+    }
+    case 3:                            /* *RAMDiscRemove */
+      if (n > 1 && compare(argv[1], "-force") != 0)
+        return error(E_BAD_REASON, "Syntax: *RAMDiscRemove <name> [-force]");
+      mtx_lock(&table);
+      e = disc_remove(&who, argv[0], n > 1);
+      mtx_unlock(&table);
+      return e;
+    case 4: {                          /* *RAMDiscLimit */
+      uint64_t limit;
+
+      if (n < 2 || !parse_size(argv[1], &limit))
+        return error(E_BAD_SIZE, "%s is not a size: give megabytes, or end it in K, M or G, or "
+                     "None", n < 2 ? "" : argv[1]);
+      mtx_lock(&table);
+      e = disc_set_limit(&who, argv[0], limit);
+      mtx_unlock(&table);
+      return e;
+    }
+    case 5:                            /* *RAMDiscName */
+      if (n < 2)
+        return error(E_BAD_REASON, "Syntax: *RAMDiscName <name> <new name>");
+      mtx_lock(&table);
+      e = disc_rename(&who, argv[0], argv[1]);
+      mtx_unlock(&table);
+      return e;
+    case 6: {                          /* *RAMDiscAllowance */
+      char text[100], most[24];
+
+      if (n > 0) {
+        uint64_t bytes;
+
+        if (!who.admin)
+          return error(E_ADMIN, "Only an administrator can set how much each person's RAM "
+                       "discs may hold");
+        if (!parse_size(argv[0], &bytes) || bytes == 0)
+          return error(E_BAD_SIZE, "%s is not a size: give megabytes, or end it in K, M or G",
+                       argv[0]);
+        mtx_lock(&table);
+        allowance = bytes;
+        mtx_unlock(&table);
+        return NULL;
+      }
+      size_text(allowance, most, sizeof most);
+      snprintf(text, sizeof text, "Each person's RAM discs may hold %s in all.", most);
+      say(text);
+      return NULL;
+    }
+    case 7:                            /* *RAMDiscSave */
+      return disc_save(&who);
+    default:
+      return NULL;
+  }
 }
