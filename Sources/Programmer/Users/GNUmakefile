@@ -88,8 +88,9 @@ $(WORK)/Templates,fec: mklogin
 	@mkdir -p $(WORK)
 	python3 -I mklogin $@
 
-# The window's pictures (mkpicture), drawn with Configure's mkicons.
-$(WORK)/Sprites,ff9: mkpicture ../../SystemRes/DesktopBoot/Configure/mkicons
+# The window's picture, the RISC OS cog (mkpicture), written with Configure's mkicons.
+$(WORK)/Sprites,ff9: mkpicture ../../SystemRes/DesktopBoot/Configure/mkicons \
+                   ../../Video/Render/VDU/mksplash/Resources/RISCOSCog.png
 	@mkdir -p $(WORK)
 	python3 -I mkpicture $@
 
