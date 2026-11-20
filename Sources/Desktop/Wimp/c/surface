@@ -25,6 +25,15 @@
  * the Wimp by OS_VM 8 in the kernel's half, where any task's SWI reaches
  * them).
  *
+ * A file's pages (wl_shm) are not shown where they are: at Commit the
+ * damage is copied into the surface's own copy, a buffer of the Wimp's
+ * (the shadow), and the file's buffer is released straight away, as
+ * Weston and wlroots copy a shm buffer into a texture and release it
+ * (Doc.Plans.Wayland 3.4).  A client that draws its next frame in the
+ * buffer it last committed (GTK 3: gdkwindow-wayland.c, which reuses
+ * that buffer only if its release came before the next paint) then has
+ * it back at once, and does not make a new memfd for every frame.
+ *
  * Lifetimes (Doc.Plans.Wayland 3.4): a buffer has a count of holds, one
  * for being current on a surface and one for each blit reading it.  The
  * blits run with the lock let go, so a buffer replaced or destroyed
@@ -99,6 +108,7 @@ struct wimp_sbuf {
   bool         owned;                    /* the owner still has the handle */
   bool         release_owed;             /* was current: released when idle */
   bool         scaler_wait;              /* idle, but a plane set may still read it */
+  struct wimp_surface *shadow_of;        /* a surface's own copy: that surface */
 };
 
 typedef struct wimp_surface {
@@ -106,6 +116,13 @@ typedef struct wimp_surface {
   wimp_win_t  *w;
   wimp_sbuf_t *current, *pending;
   bool         attach_pending;
+  /* A file's buffer committed and not yet copied into the shadow (the
+   * copy waits while a blit reads the shadow), and what of it to copy:
+   * buffer pixels, top left origin. */
+  wimp_sbuf_t *source;
+  bool         copy_all;
+  unsigned     copy_count;
+  wimp_box_t   copy[DAMAGE_MOST];
   unsigned     damage_count;
   bool         damage_all;
   wimp_box_t   damage[DAMAGE_MOST];       /* buffer pixels, top left origin */
@@ -127,6 +144,8 @@ static wimp_sbuf_t    *buffers_list;
 static wimp_surface_t *surfaces;
 static int32_t         next_handle = 1;
 static unsigned long   frames_posted, keys_lost;
+static unsigned long   shadow_copies, shadow_waits, shadow_fallbacks;
+static uint64_t        shadow_pixels;
 
 /* *WimpSurfaces (Doc.Plans.Wayland 12.8). */
 static bool            viewports_on = true;
@@ -247,10 +266,17 @@ void wimp_surface_hold(wimp_sbuf_t *b)
     b->holds++;
 }
 
+static void shadow_take(struct wimp_surface *s);
+
 void wimp_surface_unhold(wimp_sbuf_t *b)
 {
-  if (b != NULL && b->holds > 0 && --b->holds == 0)
+  if (b == NULL || b->holds == 0)
+    return;
+  if (--b->holds == 0)
     buffer_idle(b);
+  else if (b->holds == 1 && b->shadow_of != NULL && b->shadow_of->current == b &&
+           b->shadow_of->source != NULL)
+    shadow_take(b->shadow_of);            /* the blits are done with it: the copy waiting */
 }
 
 /* No longer current on a surface: owed a release once the blits are done. */
@@ -418,6 +444,7 @@ static void surface_drop(wimp_surface_t *s)
   if (*at == s)
     *at = s->next;
   buffer_uncurrent(s->current);
+  buffer_uncurrent(s->source);
   if (s->present_wait || s->present_due)
     wimp_presents_due--;
   s->w->surface = NULL;
@@ -641,6 +668,91 @@ static void clean_rows(const wimp_sbuf_t *b, uint32_t y0, uint32_t y1)
   __asm__ volatile("dsb sy" : : : "memory");
 }
 
+/* --- the shadow: a file's buffer copied (Doc.Plans.Wayland 3.4) --------------- */
+
+/* A buffer of the Wimp's the size and format of a file's buffer, current
+ * on the surface (one hold), or NULL if there is no room.  It is in no
+ * task's list: it is the surface's, freed when its last hold goes. */
+static wimp_sbuf_t *shadow_make(wimp_surface_t *s, const wimp_sbuf_t *from)
+{
+  wimp_sbuf_t *b;
+  uint32_t     bytes = from->width * from->height * 4u;
+
+  if ((b = calloc(1, sizeof *b)) == NULL)
+    return NULL;
+  if ((b->block = wimp_buffer_get(bytes)) == NULL) {
+    free(b);
+    return NULL;
+  }
+  b->pixels = b->block;
+  b->bus = wimp_buffer_bus(b->block);
+  b->base_bus = b->bus;
+  b->bytes = bytes;
+  b->cached = BUFFERS_CACHED;
+  b->width = from->width;
+  b->height = from->height;
+  b->stride = from->width * 4u;
+  b->format = from->format;
+  b->holds = 1;
+  b->shadow_of = s;
+  return b;
+}
+
+/* A damaged box (buffer pixels) to copy, or the box round the last ones
+ * when more are given than are kept. */
+static void copy_add(wimp_surface_t *s, const wimp_box_t *d)
+{
+  if (s->copy_all)
+    return;
+  if (s->copy_count == DAMAGE_MOST) {
+    wimp_box_t *u = &s->copy[DAMAGE_MOST - 1];
+
+    if (d->x0 < u->x0) u->x0 = d->x0;
+    if (d->y0 < u->y0) u->y0 = d->y0;
+    if (d->x1 > u->x1) u->x1 = d->x1;
+    if (d->y1 > u->y1) u->y1 = d->y1;
+  } else {
+    s->copy[s->copy_count++] = *d;
+  }
+}
+
+static void copy_box(wimp_sbuf_t *to, const wimp_sbuf_t *from, int32_t x0, int32_t y0,
+                     int32_t x1, int32_t y1)
+{
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > (int32_t)from->width) x1 = (int32_t)from->width;
+  if (y1 > (int32_t)from->height) y1 = (int32_t)from->height;
+  if (x1 <= x0 || y1 <= y0)
+    return;
+  for (int32_t y = y0; y < y1; y++)
+    memcpy((uint8_t *)to->block + (uint64_t)y * to->stride + (uint32_t)x0 * 4u,
+           from->pixels + (uint64_t)y * from->stride + (uint32_t)x0 * 4u,
+           (size_t)(x1 - x0) * 4u);
+  shadow_pixels += (uint64_t)(x1 - x0) * (uint64_t)(y1 - y0);
+}
+
+/* What waits to be copied from the file's buffer into the shadow (the
+ * current buffer, which no blit is reading), then the file's buffer
+ * released to its owner: it is not read again. */
+static void shadow_take(wimp_surface_t *s)
+{
+  wimp_sbuf_t *from = s->source, *to = s->current;
+
+  if (from == NULL || to == NULL || to->shadow_of != s)
+    return;
+  if (s->copy_all)
+    copy_box(to, from, 0, 0, (int32_t)from->width, (int32_t)from->height);
+  else
+    for (unsigned i = 0; i < s->copy_count; i++)
+      copy_box(to, from, s->copy[i].x0, s->copy[i].y0, s->copy[i].x1, s->copy[i].y1);
+  shadow_copies++;
+  s->copy_all = false;
+  s->copy_count = 0;
+  s->source = NULL;
+  buffer_uncurrent(from);
+}
+
 static _kernel_oserror *commit(wimp_surface_t *s, uint32_t flags, uint32_t *serial)
 {
   int32_t    left, top;
@@ -648,18 +760,63 @@ static _kernel_oserror *commit(wimp_surface_t *s, uint32_t flags, uint32_t *seri
   bool       marked = false, resized = false, new_buffer = false;
 
   if (s->attach_pending) {
-    wimp_sbuf_t *old = s->current;
+    wimp_sbuf_t *old = s->current, *b = s->pending, *show = b;
 
-    resized = old == NULL || s->pending == NULL || old->width != s->pending->width ||
-              old->height != s->pending->height;
-    new_buffer = old != s->pending;
-    s->current = s->pending;              /* its hold moves with it */
     s->pending = NULL;
     s->attach_pending = false;
-    if (old != s->current)
+    if (b != NULL && b->import != 0) {
+      /* A file's buffer: shown through the shadow, made again when the
+       * size or format changes (the old one goes when its blits are
+       * done).  The buffer keeps the hold Attach gave it until it has
+       * been copied. */
+      wimp_sbuf_t *sh = old != NULL && old->shadow_of == s ? old : NULL;
+
+      if (sh == NULL || sh->width != b->width || sh->height != b->height ||
+          sh->format != b->format)
+        sh = shadow_make(s, b);
+      if (sh != NULL) {
+        if (s->source == b)
+          wimp_surface_unhold(b);         /* the same buffer again: one hold */
+        else
+          buffer_uncurrent(s->source);    /* replaced before it was copied */
+        s->source = b;
+        show = sh;
+        if (sh != old)
+          s->copy_all = true;
+      } else {
+        shadow_fallbacks++;               /* no room: shown where it is, as before */
+      }
+    }
+    if (show == b && s->source != NULL) {
+      /* Nothing of a file's buffer left to copy: a buffer of the Wimp's,
+       * none, or one shown where it is. */
+      buffer_uncurrent(s->source);
+      s->source = NULL;
+      s->copy_all = false;
+      s->copy_count = 0;
+    }
+    resized = old == NULL || show == NULL || old->width != show->width ||
+              old->height != show->height;
+    new_buffer = old != show;
+    s->current = show;                    /* its hold moves with it */
+    if (old != show)
       buffer_uncurrent(old);
-    else
+    else if (show == b)
       wimp_surface_unhold(old);           /* the same buffer again: one hold */
+  }
+  /* What this commit changed of the file's buffer goes into the shadow
+   * now, unless a blit is reading the shadow: then when it lets go
+   * (wimp_surface_unhold), before the composite that shows it. */
+  if (s->source != NULL) {
+    if (resized || s->damage_all)
+      s->copy_all = true;
+    else
+      for (unsigned i = 0; i < s->damage_count; i++)
+        copy_add(s, &s->damage[i]);
+    if (s->current->holds == 1)
+      shadow_take(s);
+    else
+      shadow_waits++;
   }
   if (s->vp_set_pending) {
     /* A new viewport changes the size shown: the whole work area. */
@@ -1075,8 +1232,10 @@ bool wimp_surface_plane(const wimp_win_t *w, const wimp_box_t *clip, wimp_splane
   wimp_box_t            box;
   uint32_t              sx, sy, sw, sh, dw, dh, col, row;
 
-  if (s == NULL || (b = s->current) == NULL || b->bus == 0 || blended(s) ||
-      !covers(s, &left, &top, &box))
+  /* Not a shadow: it is written at each commit, and the scaler would
+   * show it half written. */
+  if (s == NULL || (b = s->current) == NULL || b->bus == 0 || b->shadow_of != NULL ||
+      blended(s) || !covers(s, &left, &top, &box))
     return false;
   view_size(s, &sx, &sy, &sw, &sh, &dw, &dh);
   /* Unscaled only (the HAL's window planes are unity), whole pixels. */
@@ -1211,6 +1370,11 @@ _kernel_oserror *wimp_surfaces_command(const char *args, int argc)
            "FrameDone, %lu Presented, %lu Discarded; %lu scaled and %lu blended blits; %lu "
            "keys lost", n_surfaces, n_translucent, n_planes, n_buffers, frames,
            presented_posted, discarded_posted, scaled_blits, blended_blits, lost);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+  snprintf(line, sizeof line, "File buffers copied %lu times (%llu pixels), %lu copies waited "
+           "for a blit, %lu shown where they are (no room)", shadow_copies,
+           (unsigned long long)shadow_pixels, shadow_waits, shadow_fallbacks);
   (void)_swix(OS_Write0, _IN(0), line);
   (void)_swix(OS_NewLine, 0);
   return NULL;
@@ -1448,6 +1612,8 @@ void wimp_surface_task_gone(wimp_task_t *t)
         s->current->release_owed = false;
       if (s->attach_pending && s->pending != NULL)
         s->pending->release_owed = false;
+      if (s->source != NULL)
+        s->source->release_owed = false;
     }
   while (b != NULL) {
     wimp_sbuf_t *next = b->next;

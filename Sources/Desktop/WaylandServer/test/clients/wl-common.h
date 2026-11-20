@@ -166,7 +166,7 @@ static inline uint64_t wl_limit(int argc, char *argv[], uint64_t otherwise)
 
 /* Connected, the globals bound, one toplevel with this title made and
  * configured (no buffer yet). */
-static void wl_start(const char *name, const char *title)
+static inline void wl_start(const char *name, const char *title)
 {
   wl.name = name;
   if ((wl.display = wl_display_connect(NULL)) == NULL)
