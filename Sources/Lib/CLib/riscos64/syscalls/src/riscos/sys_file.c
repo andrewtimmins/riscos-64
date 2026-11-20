@@ -351,6 +351,17 @@ static long io_control(long fd, unsigned long request, void *arg)
 		/* Nothing locks a terminal end here: unlockpt has nothing to do,
 		 * once the descriptor is shown to be a pseudo-terminal's. */
 		return descriptor(D_PTYNUMBER, fd, 0, 0, &h);
+	case TIOCSCTTY:
+	case TIOCNOTTY: {
+		/* The kernel keeps no controlling terminal for a session (a
+		 * pseudo-terminal's interrupt key reaches what reads it), so
+		 * taking or giving one up has nothing to record: success on a
+		 * terminal, ENOTTY on anything else, as Linux.  Terminal
+		 * emulators (foot) and login_tty stopped at ENOTTY. */
+		long is;
+		if ((e = descriptor(D_ISTERMINAL, fd, 0, 0, &is)) < 0) return e;
+		return is ? 0 : -ENOTTY;
+	}
 	case TIOCGPGRP:
 	case TIOCSPGRP: {
 		/* The console's foreground group (OS_Process 10), for the

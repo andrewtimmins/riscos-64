@@ -7,7 +7,9 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include "syscall.h"
+#include "kstat.h"
 #include "riscos.h"
 
 enum {
@@ -64,8 +66,19 @@ hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, lon
 		/* The directory a descriptor is open on (OS_Path 5, R1 2), by
 		 * the name the kernel kept when it was opened. */
 		return path(P_CURRENT, 2, a, 0, 0, 0, NULL);
-	case SYS_mkdirat:
-		return path(P_MKDIRAT, b, c & 07777, 0, dirfd_of(a), 0, NULL);
+	case SYS_mkdirat: {
+		/* Linux answers EEXIST for a name that exists before it checks
+		 * the caller may write the directory holding it; the kernel
+		 * gives EPERM or EACCES for "/dev" (in the root, which no one
+		 * writes), and "mkdir -p /dev/shm/x" stopped there. */
+		long err = path(P_MKDIRAT, b, c & 07777, 0, dirfd_of(a), 0, NULL), exists;
+		struct kstat st;
+		if (err == -EPERM || err == -EACCES || err == -EROFS) {
+			exists = __riscos_sys_file(SYS_newfstatat, a, b, (long)&st, AT_SYMLINK_NOFOLLOW, 0, 0);
+			if (exists == 0) return -EEXIST;
+		}
+		return err;
+	}
 	case SYS_unlinkat:
 		/* Remove takes a file or an empty directory alike; AT_REMOVEDIR
 		 * only says which the caller expects. */

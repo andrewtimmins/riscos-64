@@ -1,0 +1,45 @@
+/* ctty: TIOCSCTTY and TIOCNOTTY succeed on a pseudo-terminal's terminal
+ * end (in a new session, as a terminal emulator's child takes it) and are
+ * ENOTTY on a file; login_tty works. */
+#define _GNU_SOURCE
+#include "common.h"
+#include <errno.h>
+#include <pty.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <utmp.h>
+
+int main(int argc, char **argv)
+{
+	char name[700];
+	int m, s, fd, st;
+	pid_t c;
+
+	test_start(argc, argv);
+	m = posix_openpt(O_RDWR | O_NOCTTY);
+	CHECK(m >= 0);
+	CHECK(grantpt(m) == 0 && unlockpt(m) == 0);
+	c = fork();
+	if (c == 0) {
+		int ok = setsid() > 0;
+		s = open(ptsname(m), O_RDWR);
+		ok = ok && s >= 0 && ioctl(s, TIOCSCTTY, 0) == 0 && ioctl(s, TIOCNOTTY) == 0;
+		_exit(ok ? 0 : 1);
+	}
+	CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	printf("TIOCSCTTY, TIOCNOTTY on the terminal end in a new session: 0\n");
+	c = fork();
+	if (c == 0) {
+		s = open(ptsname(m), O_RDWR);
+		_exit(s >= 0 && login_tty(s) == 0 && isatty(0) && isatty(1) && isatty(2) ? 0 : 1);
+	}
+	CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	printf("login_tty: works\n");
+	snprintf(name, sizeof name, "%s/ctty.tmp", test_dir);
+	fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	CHECK(fd >= 0 && ioctl(fd, TIOCSCTTY, 0) == -1 && errno == ENOTTY);
+	close(fd); unlink(name); close(m);
+	printf("a file: ENOTTY\n");
+	return test_end("t_ctty");
+}
