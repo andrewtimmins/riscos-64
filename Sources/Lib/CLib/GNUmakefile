@@ -101,7 +101,7 @@ CFLAGS   := $(USE_SDK) -MMD -MP -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow \
 
 comma    := ,
 POSIX_TESTS := t_stdio t_malloc t_math t_printf t_setjmp t_dirent t_pthread t_time t_socket \
-               t_posix t_poll t_poll20 t_pollmix t_creds t_users t_unix t_statvfs t_fallocate t_ctty t_mkdirx
+               t_posix t_poll t_poll20 t_pollmix t_creds t_users t_unix t_statvfs t_fallocate t_ctty t_mkdirx t_dlself
 
 .PHONY: all sdk tests ports clean install cxx FORCE
 .SECONDARY:
@@ -282,7 +282,10 @@ $(TESTOUT)/Example.elf: $(DEMO)/c/example $(SPECS) $(SDKDIR)/lib/libriscos.a
 
 $(TESTOUT)/posix/%.elf: test/posix/%.c $(SPECS) $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)/posix
-	$(CC) $(USE_SDK) -O2 -Wall -Wextra -Werror -o $@ $< -lm
+	$(CC) $(USE_SDK) -O2 -Wall -Wextra -Werror -o $@ $< -lm $(TEST_LDFLAGS)
+
+# t_dlself looks its own symbols up: they are exported as gmodule-2.0.pc asks.
+$(TESTOUT)/posix/t_dlself.elf: TEST_LDFLAGS := -Wl,--export-dynamic
 
 # The dynamic tests (DYN_TESTS, above).
 $(DYNOUT)/lib%.so: test/dyn/%.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a
