@@ -148,8 +148,14 @@ def main():
         k = int(key, 16)
         who = ("kernel thread %d" % (k & 0x7FFFFFFF)) if k & 0x80000000 and k != 0xFFFFFFFF \
             else "task %d" % k
-        print("\n%s, %s (%d busy samples, %.1f%% of all):" %
-              (who, names.get(key, "?"), s, pct(s, busy)))
+        # A task's time is its samples on every CPU together: its threads
+        # move between CPUs, so one CPU's share of them (the raw listing's
+        # S lines are per CPU) is only part of it (twlgpu, 20/11/2026).
+        split = " ".join("CPU%d %d" % (cpu, sum(n for c2, k2, _i, _o, n in samples
+                                                if c2 == cpu and k2 == key))
+                         for cpu in sorted(cpus))
+        print("\n%s, %s (%d busy samples = %.0f ms of CPU, %.1f%% of all; %s):" %
+              (who, names.get(key, "?"), s, 1000.0 * s / rate, pct(s, busy), split))
         for fn, n in c.most_common(10):
             print("%8d %5.1f%%  %s" % (n, pct(n, s), fn))
 
