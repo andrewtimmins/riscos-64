@@ -67,13 +67,15 @@ hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, lon
 		 * the name the kernel kept when it was opened. */
 		return path(P_CURRENT, 2, a, 0, 0, 0, NULL);
 	case SYS_mkdirat: {
-		/* Linux answers EEXIST for a name that exists before it checks
-		 * the caller may write the directory holding it; the kernel
-		 * gives EPERM or EACCES for "/dev" (in the root, which no one
-		 * writes), and "mkdir -p /dev/shm/x" stopped there. */
+		/* Linux answers EEXIST for a name that exists before anything
+		 * else (whether the caller may write the directory holding it,
+		 * whether it is a mount point); the kernel gives EPERM, EACCES
+		 * or, for "/dev" (a mount point in the root), ENOTDIR, and
+		 * "mkdir -p /dev/shm/x" stopped there.  So any failure on a name
+		 * that is there is EEXIST. */
 		long err = path(P_MKDIRAT, b, c & 07777, 0, dirfd_of(a), 0, NULL), exists;
 		struct kstat st;
-		if (err == -EPERM || err == -EACCES || err == -EROFS) {
+		if (err < 0 && err != -EEXIST) {
 			exists = __riscos_sys_file(SYS_newfstatat, a, b, (long)&st, AT_SYMLINK_NOFOLLOW, 0, 0);
 			if (exists == 0) return -EEXIST;
 		}

@@ -13,13 +13,18 @@
 int main(int argc, char **argv)
 {
 	char name[700];
-	int m, s, fd, st;
+	int m, s, s0, fd, st;
 	pid_t c;
 
 	test_start(argc, argv);
 	m = posix_openpt(O_RDWR | O_NOCTTY);
 	CHECK(m >= 0);
 	CHECK(grantpt(m) == 0 && unlockpt(m) == 0);
+	/* The terminal end kept open here: the kernel frees a pseudo-terminal
+	 * whose terminal end has been opened and closed again (reported
+	 * separately), and this test is of the ioctls. */
+	s0 = open(ptsname(m), O_RDWR | O_NOCTTY);
+	CHECK(s0 >= 0);
 	c = fork();
 	if (c == 0) {
 		int ok = setsid() > 0;
@@ -32,14 +37,18 @@ int main(int argc, char **argv)
 	c = fork();
 	if (c == 0) {
 		s = open(ptsname(m), O_RDWR);
-		_exit(s >= 0 && login_tty(s) == 0 && isatty(0) && isatty(1) && isatty(2) ? 0 : 1);
+		if (s < 0) _exit(2);
+		if (login_tty(s) != 0) _exit(3);
+		_exit(isatty(0) && isatty(1) && isatty(2) ? 0 : 4);
 	}
-	CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st));
+	if (WEXITSTATUS(st) != 0) printf("login_tty child: %d (2 reopen, 3 login_tty, 4 isatty)\n", WEXITSTATUS(st));
+	CHECK(WEXITSTATUS(st) == 0);
 	printf("login_tty: works\n");
 	snprintf(name, sizeof name, "%s/ctty.tmp", test_dir);
 	fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0644);
 	CHECK(fd >= 0 && ioctl(fd, TIOCSCTTY, 0) == -1 && errno == ENOTTY);
-	close(fd); unlink(name); close(m);
+	close(fd); unlink(name); close(s0); close(m);
 	printf("a file: ENOTTY\n");
 	return test_end("t_ctty");
 }

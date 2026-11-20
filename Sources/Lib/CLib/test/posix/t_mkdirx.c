@@ -10,8 +10,12 @@ int main(int argc, char **argv)
 	char name[700];
 
 	test_start(argc, argv);
-	CHECK(mkdir("/dev", 0755) == -1 && errno == EEXIST);
-	CHECK(mkdir("/dev/shm", 0755) == -1 && errno == EEXIST);
+	errno = 0;
+	if (!(mkdir("/dev", 0755) == -1 && errno == EEXIST)) printf("mkdir /dev: errno %d\n", errno);
+	CHECK(errno == EEXIST);
+	errno = 0;
+	if (!(mkdir("/dev/shm", 0755) == -1 && errno == EEXIST)) printf("mkdir /dev/shm: errno %d\n", errno);
+	CHECK(errno == EEXIST);
 	printf("/dev, /dev/shm: EEXIST\n");
 	snprintf(name, sizeof name, "%s/mkdirx.tmp", test_dir);
 	rmdir(name);
