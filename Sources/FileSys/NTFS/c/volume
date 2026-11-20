@@ -1,0 +1,750 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * NTFS reading follows Andy Timmins's MultiFS (multifs-ntfs.s), relicensed
+ * by its author to RiscOS-64 under the Apache License 2.0 on 20/11/2026.
+ */
+
+/* The volume, its records and their attributes (h.ntfs).
+ *
+ * Mounting follows MultiFS's add_volume_ntfs: the boot sector, then the
+ * $MFT's own record, which is the one record found without the table
+ * because it is at the start of it, and whose $DATA says where the rest
+ * of the table is; then $Volume's name (ntfs_read_label).  Beyond
+ * MultiFS: the table's own $ATTRIBUTE_LIST, for an MFT so fragmented that
+ * its runs fill more than one record, and the up-case table, which is
+ * what NTFS compares names by.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "ntfs.h"
+#include "stdlib.h"
+#include "string.h"
+
+/* Numbered as FileCore numbers its own (hdr.FileCoreErr in the 32-bit
+ * source), as FatFS's are: &D7 a disc it does not understand, &A9 a
+ * structure that does not make sense, &C7 a disc error.  The structure
+ * error's words are MultiFS's (err_ntfs_bad). */
+_kernel_oserror ntfs_err_not_ntfs = { NTFS_ERROR(0xD7),
+    "That partition is not an NTFS volume this driver understands" };
+_kernel_oserror ntfs_err_bad = { NTFS_ERROR(0xA9), "That NTFS structure does not check out" };
+_kernel_oserror ntfs_err_disc = { NTFS_ERROR(0xC7), "The disc could not be read" };
+_kernel_oserror ntfs_err_memory = { 0x101, "Not enough memory for NTFS" };
+_kernel_oserror ntfs_err_encrypted = { NTFS_ERROR(0xBD),
+    "That file is encrypted, and cannot be read here" };
+_kernel_oserror ntfs_err_reparse = { NTFS_ERROR(0xBD),
+    "That file's data is kept somewhere this driver cannot read" };
+_kernel_oserror ntfs_err_not_dir = { NTFS_ERROR(0xA9), "That NTFS object is not a directory" };
+
+/* --- bytes off the device ------------------------------------------------- */
+
+/* The most sectors asked of the device at once. */
+#define SECTORS_AT_ONCE 256u
+
+_kernel_oserror *ntfs_read_bytes(const ntfs_volume_t *v, uint64_t offset, uint64_t length,
+                                 void *to)
+{
+  uint8_t *at = to;
+  uint32_t ds = v->device_sector;
+
+  while (length != 0) {
+    uint64_t sector = offset / ds;
+    uint32_t within = (uint32_t)(offset % ds);
+
+    if (sector >= v->device_sectors)
+      return &ntfs_err_bad;               /* off the end of the partition */
+
+    /* Whole sectors straight into the caller's buffer where it can, and a
+     * sector at a time through one of its own where the transfer does not
+     * start or end on a sector boundary, as FatFS's fat_read_chain. */
+    if (within == 0 && length >= ds) {
+      uint64_t count = length / ds;
+
+      if (count > SECTORS_AT_ONCE)
+        count = SECTORS_AT_ONCE;
+      if (count > v->device_sectors - sector)
+        count = v->device_sectors - sector;
+      if (ntfs_block_read(v->device, sector, (uint32_t)count, at) != NULL)
+        return &ntfs_err_disc;
+      at += count * ds;
+      offset += count * ds;
+      length -= count * ds;
+    } else {
+      uint8_t  one[4096];
+      uint64_t part = ds - within;
+
+      if (part > length)
+        part = length;
+      if (ntfs_block_read(v->device, sector, 1, one) != NULL)
+        return &ntfs_err_disc;
+      memcpy(at, one + within, (size_t)part);
+      at += part;
+      offset += part;
+      length -= part;
+    }
+  }
+  return NULL;
+}
+
+/* --- fixups ---------------------------------------------------------------- */
+
+/* The last two bytes of every 512 of a record or index block hold the
+ * update sequence number, with the real bytes in an array whose place is
+ * in the header (MultiFS's ntfs_fixup).  The stride is 512 whatever the
+ * sector size: the array has one word for each 512 bytes. */
+bool ntfs_fixup(uint8_t *block, uint32_t size)
+{
+  uint32_t usa = ntfs_le16(block + 4);
+  uint32_t count = ntfs_le16(block + 6);
+  uint16_t number;
+
+  if (size < 512 || size % 512 != 0)
+    return false;
+  if (count < 2 || count - 1 != size / 512)
+    return false;
+  if ((usa & 1) != 0 || usa < 8 || usa + 2 * count > 510)
+    return false;
+  number = ntfs_le16(block + usa);
+  for (uint32_t i = 0; i + 1 < count; i++) {
+    uint8_t *end = block + (i + 1) * 512 - 2;
+
+    if (ntfs_le16(end) != number)
+      return false;                       /* written half way through */
+    end[0] = block[usa + 2 + 2 * i];
+    end[1] = block[usa + 3 + 2 * i];
+  }
+  return true;
+}
+
+/* --- run lists ------------------------------------------------------------- */
+
+void ntfs_runs_free(ntfs_runlist_t *list)
+{
+  free(list->runs);
+  list->runs = NULL;
+  list->count = list->capacity = 0;
+}
+
+static _kernel_oserror *runs_add(ntfs_runlist_t *list, uint64_t vcn, int64_t lcn,
+                                 uint64_t length)
+{
+  if (list->count == list->capacity) {
+    uint32_t    want = list->capacity == 0 ? 16u : list->capacity * 2u;
+    ntfs_run_t *grown;
+
+    if (list->capacity >= NTFS_RUNS_MAX)
+      return &ntfs_err_bad;
+    grown = realloc(list->runs, (size_t)want * sizeof *grown);
+    if (grown == NULL)
+      return &ntfs_err_memory;
+    list->runs = grown;
+    list->capacity = want;
+  }
+  list->runs[list->count].vcn = vcn;
+  list->runs[list->count].lcn = lcn;
+  list->runs[list->count].length = length;
+  list->count++;
+  return NULL;
+}
+
+/* Each run is a header byte, whose low nibble is how many bytes the
+ * length has and whose high nibble how many the cluster has, then those
+ * two, little endian.  The cluster is a signed offset from the run
+ * before's, and a run with none is a hole in a sparse file (MultiFS's
+ * ntfs_runs).  A header of 0 ends the list.  Beyond MultiFS: eight-byte
+ * fields, which a large volume needs, and runs beginning where the
+ * attribute does, which an attribute in several records needs. */
+_kernel_oserror *ntfs_runs_decode(const ntfs_volume_t *v, const uint8_t *attr, uint32_t length,
+                                  ntfs_runlist_t *list)
+{
+  uint32_t at, end = length;
+  uint64_t vcn, last;
+  int64_t  lcn = 0;
+
+  if (length < 64 || attr[8] == 0)
+    return &ntfs_err_bad;
+  at = ntfs_le16(attr + 32);
+  vcn = ntfs_le64(attr + 16);
+  last = ntfs_le64(attr + 24);
+  if (at < 64 || at >= end || vcn > (1ull << 48) || last > (1ull << 48))
+    return &ntfs_err_bad;
+
+  while (at < end && attr[at] != 0) {
+    unsigned lb = attr[at] & 0x0Fu, cb = attr[at] >> 4;
+    uint64_t count = 0;
+    _kernel_oserror *e;
+
+    if (lb == 0 || lb > 8 || cb > 8 || at + 1u + lb + cb > end)
+      return &ntfs_err_bad;
+    at++;
+    for (unsigned i = lb; i-- > 0;)
+      count = count << 8 | attr[at + i];
+    at += lb;
+    if (count == 0 || count > (1ull << 48) || vcn + count > (1ull << 48))
+      return &ntfs_err_bad;
+
+    if (cb == 0) {
+      e = runs_add(list, vcn, -1, count);  /* a hole keeps the cluster where it was */
+    } else {
+      uint64_t raw = 0;
+      int64_t  delta;
+
+      for (unsigned i = cb; i-- > 0;)
+        raw = raw << 8 | attr[at + i];
+      at += cb;
+      /* Sign extended from the width it was written in. */
+      if (cb < 8 && (raw & (1ull << (cb * 8 - 1))) != 0)
+        raw |= ~0ull << (cb * 8);
+      delta = (int64_t)raw;
+      lcn += delta;
+      if (lcn < 0 || (uint64_t)lcn >= v->clusters || count > v->clusters - (uint64_t)lcn)
+        return &ntfs_err_bad;             /* off the volume */
+      e = runs_add(list, vcn, lcn, count);
+    }
+    if (e != NULL)
+      return e;
+    vcn += count;
+  }
+  return NULL;
+}
+
+/* --- records --------------------------------------------------------------- */
+
+static _kernel_oserror *record_check(const ntfs_volume_t *v, uint8_t *buf)
+{
+  uint32_t first = ntfs_le16(buf + 20), used = ntfs_le32(buf + 24);
+
+  if (memcmp(buf, "FILE", 4) != 0)
+    return &ntfs_err_bad;                 /* "BAAD", or not a record at all */
+  if (!ntfs_fixup(buf, v->record_size))
+    return &ntfs_err_bad;
+  if (used > v->record_size || ntfs_le32(buf + 28) != v->record_size || first < 42 ||
+      first + 8 > used || (first & 7) != 0)
+    return &ntfs_err_bad;
+  if ((ntfs_le16(buf + 22) & 1) == 0)
+    return &ntfs_err_bad;                 /* not in use */
+  return NULL;
+}
+
+/* A stream read, for the MFT, which is the one non-compressed,
+ * non-resident value this file needs before c.stream can be used. */
+static _kernel_oserror *mft_read(const ntfs_volume_t *v, uint64_t offset, uint32_t length,
+                                 uint8_t *to)
+{
+  while (length != 0) {
+    uint64_t vcn = offset >> v->cluster_shift;
+    uint32_t within = (uint32_t)(offset & (v->cluster_size - 1));
+    const ntfs_run_t *run = NULL;
+    uint64_t lo = 0, hi = v->mft.count;
+
+    while (lo < hi) {
+      uint64_t mid = (lo + hi) / 2;
+      const ntfs_run_t *r = &v->mft.runs[mid];
+
+      if (vcn < r->vcn)
+        hi = mid;
+      else if (vcn >= r->vcn + r->length)
+        lo = mid + 1;
+      else {
+        run = r;
+        break;
+      }
+    }
+    if (run == NULL || run->lcn < 0)
+      return &ntfs_err_bad;               /* the table has no such record */
+    {
+      uint64_t left = ((run->vcn + run->length - vcn) << v->cluster_shift) - within;
+      uint32_t part = left < length ? (uint32_t)left : length;
+      uint64_t byte = (((uint64_t)run->lcn + (vcn - run->vcn)) << v->cluster_shift) + within;
+      _kernel_oserror *e = ntfs_read_bytes(v, byte, part, to);
+
+      if (e != NULL)
+        return e;
+      to += part;
+      offset += part;
+      length -= part;
+    }
+  }
+  return NULL;
+}
+
+/* Which cluster of the table record N falls in is worked out from the
+ * table's runs (MultiFS's ntfs_read_rec), here a byte range of the
+ * table's value, so that a record bigger than a cluster and split across
+ * two runs is still read whole. */
+_kernel_oserror *ntfs_read_record(const ntfs_volume_t *v, uint64_t number, uint8_t *buf)
+{
+  _kernel_oserror *e;
+
+  if (number >= v->records)
+    return &ntfs_err_bad;
+  if ((e = mft_read(v, number * v->record_size, v->record_size, buf)) != NULL)
+    return e;
+  return record_check(v, buf);
+}
+
+/* --- attributes ------------------------------------------------------------ */
+
+/* Attributes are laid end to end from the offset in the header, each
+ * with its own length, and a type of &FFFFFFFF ends the list (MultiFS's
+ * ntfs_find_attr, which stops on a length of 0 for the same reason this
+ * stops on any length that does not fit). */
+bool ntfs_attr_next(const uint8_t *rec, uint32_t size, uint32_t *offset, const uint8_t **attr,
+                    uint32_t *length)
+{
+  uint32_t used = ntfs_le32(rec + 24), at, len;
+
+  if (used > size)
+    return false;
+  at = *offset == 0 ? ntfs_le16(rec + 20) : *offset;
+  if (at + 8 > used || (at & 7) != 0)
+    return false;
+  if (ntfs_le32(rec + at) == NTFS_AT_END)
+    return false;
+  len = ntfs_le32(rec + at + 4);
+  if (len < 24 || len > used - at || (len & 7) != 0)
+    return false;
+  if (rec[at + 8] != 0 && len < 64)
+    return false;                         /* non-resident, too short for its header */
+  {
+    uint32_t name_at = ntfs_le16(rec + at + 10), name_length = rec[at + 9];
+
+    if (name_length != 0 && name_at + 2u * name_length > len)
+      return false;
+  }
+  *attr = rec + at;
+  *length = len;
+  *offset = at + len;
+  return true;
+}
+
+bool ntfs_attr_value(const uint8_t *attr, uint32_t length, const uint8_t **value,
+                     uint32_t *value_length)
+{
+  uint32_t vl, vo;
+
+  if (attr[8] != 0)
+    return false;
+  vl = ntfs_le32(attr + 16);
+  vo = ntfs_le16(attr + 20);
+  if (vo > length || vl > length - vo)
+    return false;
+  *value = attr + vo;
+  *value_length = vl;
+  return true;
+}
+
+bool ntfs_attr_is(const uint8_t *attr, uint32_t length, uint32_t type, const uint16_t *name,
+                  unsigned name_length)
+{
+  unsigned have = attr[9];
+  uint32_t at = ntfs_le16(attr + 10);
+
+  (void)length;                           /* ntfs_attr_next has checked the name fits */
+  if (ntfs_le32(attr) != type || have != name_length)
+    return false;
+  for (unsigned i = 0; i < have; i++)
+    if (ntfs_le16(attr + at + 2 * i) != name[i])
+      return false;
+  return true;
+}
+
+/* An attribute list's entries: type, length, name length, name offset,
+ * first VCN, the record it is in, its instance, its name. */
+_kernel_oserror *ntfs_attr_each(const ntfs_volume_t *v, uint64_t ino, const uint8_t *rec,
+                                uint32_t type, const uint16_t *name, unsigned name_length,
+                                ntfs_each_t *each, void *context)
+{
+  const uint8_t   *attr, *list_attr = NULL;
+  uint32_t         at = 0, length, list_length = 0;
+  uint8_t         *list = NULL, *other = NULL;
+  uint64_t         list_size = 0;
+  _kernel_oserror *e = NULL;
+
+  while (ntfs_attr_next(rec, v->record_size, &at, &attr, &length))
+    if (ntfs_le32(attr) == NTFS_AT_LIST) {
+      list_attr = attr;
+      list_length = length;
+      break;
+    }
+
+  if (list_attr == NULL) {
+    /* Everything is in this one record. */
+    at = 0;
+    while (ntfs_attr_next(rec, v->record_size, &at, &attr, &length))
+      if (ntfs_attr_is(attr, length, type, name, name_length) && !each(context, attr, length))
+        break;
+    return NULL;
+  }
+
+  /* The list itself, resident or not; never compressed. */
+  if (list_attr[8] == 0) {
+    const uint8_t *value;
+    uint32_t       vl;
+
+    if (!ntfs_attr_value(list_attr, list_length, &value, &vl))
+      return &ntfs_err_bad;
+    if ((list = malloc(vl + 1u)) == NULL)
+      return &ntfs_err_memory;
+    memcpy(list, value, vl);
+    list_size = vl;
+  } else {
+    ntfs_runlist_t runs = { NULL, 0, 0 };
+    uint64_t       size = ntfs_le64(list_attr + 48);
+
+    if (size > NTFS_LIST_MAX)
+      return &ntfs_err_bad;
+    if ((e = ntfs_runs_decode(v, list_attr, list_length, &runs)) != NULL) {
+      ntfs_runs_free(&runs);
+      return e;
+    }
+    if ((list = malloc((size_t)size + 1u)) == NULL) {
+      ntfs_runs_free(&runs);
+      return &ntfs_err_memory;
+    }
+    list_size = 0;
+    for (uint32_t i = 0; i < runs.count && list_size < size && e == NULL; i++) {
+      uint64_t bytes = runs.runs[i].length << v->cluster_shift;
+
+      if (bytes > size - list_size)
+        bytes = size - list_size;
+      if (runs.runs[i].lcn < 0)
+        memset(list + list_size, 0, (size_t)bytes);
+      else
+        e = ntfs_read_bytes(v, (uint64_t)runs.runs[i].lcn << v->cluster_shift, bytes,
+                            list + list_size);
+      list_size += bytes;
+    }
+    ntfs_runs_free(&runs);
+    if (e == NULL && list_size < size)
+      e = &ntfs_err_bad;
+    if (e != NULL) {
+      free(list);
+      return e;
+    }
+  }
+
+  if ((other = malloc(v->record_size)) == NULL) {
+    free(list);
+    return &ntfs_err_memory;
+  }
+  for (uint64_t off = 0; off + 26 <= list_size;) {
+    const uint8_t *entry = list + off;
+    uint32_t       entry_length = ntfs_le16(entry + 4);
+    unsigned       nl = entry[6], no = entry[7];
+    uint64_t       where = ntfs_le64(entry + 16) & 0xFFFFFFFFFFFFull;
+    uint16_t       instance = ntfs_le16(entry + 24);
+    bool           match = true;
+    const uint8_t *in;
+
+    if (entry_length < 26 || entry_length > list_size - off || no + 2u * nl > entry_length) {
+      e = &ntfs_err_bad;
+      break;
+    }
+    off += entry_length;
+    if (ntfs_le32(entry) != type || nl != name_length)
+      continue;
+    for (unsigned i = 0; i < nl && match; i++)
+      match = ntfs_le16(entry + no + 2 * i) == name[i];
+    if (!match)
+      continue;
+
+    if (where == ino) {
+      in = rec;
+    } else {
+      if ((e = ntfs_read_record(v, where, other)) != NULL)
+        break;
+      /* A further record says whose it is. */
+      if ((ntfs_le64(other + 32) & 0xFFFFFFFFFFFFull) != ino) {
+        e = &ntfs_err_bad;
+        break;
+      }
+      in = other;
+    }
+    /* The attribute in that record with that instance. */
+    {
+      uint32_t       a = 0, al;
+      const uint8_t *found = NULL;
+
+      while (ntfs_attr_next(in, v->record_size, &a, &attr, &al))
+        if (ntfs_le16(attr + 14) == instance && ntfs_attr_is(attr, al, type, name, name_length)) {
+          found = attr;
+          break;
+        }
+      if (found == NULL) {
+        e = &ntfs_err_bad;
+        break;
+      }
+      if (!each(context, found, al))
+        break;
+    }
+  }
+  free(other);
+  free(list);
+  return e;
+}
+
+/* --- mounting -------------------------------------------------------------- */
+
+/* One of the boot sector's signed "clusters per" fields: positive a count
+ * of clusters, negative the log2 of a byte count, so &F6 is -10 and means
+ * 1024 bytes (MultiFS's ntfs_sizefield). */
+static uint64_t size_field(int8_t field, uint32_t cluster_size)
+{
+  if (field > 0)
+    return (uint64_t)field * cluster_size;
+  if (-field > 31)
+    return 0;
+  return 1ull << -field;
+}
+
+static bool power_of_two(uint64_t x)
+{
+  return x != 0 && (x & (x - 1)) == 0;
+}
+
+/* The $MFT's own $DATA, from its record (record 0) and, where it has an
+ * $ATTRIBUTE_LIST, from the further records that names.  Those are read
+ * through the runs gathered so far, so each must be in a part of the
+ * table already known; the list is in order of VCN and the first part is
+ * known from record 0 itself, so each extent is added before a record it
+ * maps is needed. */
+typedef struct {
+  ntfs_volume_t   *v;
+  _kernel_oserror *e;
+} mft_gather_t;
+
+static int run_order(const void *a, const void *b)
+{
+  const ntfs_run_t *x = a, *y = b;
+
+  return x->vcn < y->vcn ? -1 : x->vcn > y->vcn ? 1 : 0;
+}
+
+static bool mft_gather(void *context, const uint8_t *attr, uint32_t length)
+{
+  mft_gather_t *g = context;
+
+  if (attr[8] == 0) {
+    g->e = &ntfs_err_bad;                 /* a resident table makes no sense */
+    return false;
+  }
+  if (ntfs_le64(attr + 16) == 0)
+    return true;                          /* the first extent, which is in already */
+  g->e = ntfs_runs_decode(g->v, attr, length, &g->v->mft);
+  if (g->e != NULL)
+    return false;
+  qsort(g->v->mft.runs, g->v->mft.count, sizeof g->v->mft.runs[0], run_order);
+  return true;
+}
+
+static _kernel_oserror *mft_find(ntfs_volume_t *v, uint64_t mft_lcn)
+{
+  uint8_t         *rec = malloc(v->record_size);
+  const uint8_t   *attr;
+  uint32_t         at = 0, length;
+  bool             has_list = false, have_data = false;
+  _kernel_oserror *e = NULL;
+
+  if (rec == NULL)
+    return &ntfs_err_memory;
+  /* Record 0, straight off the disc: it must say FILE, or the table is
+   * not where the boot sector says (MultiFS's ntfs_read_raw_rec). */
+  if ((e = ntfs_read_bytes(v, mft_lcn << v->cluster_shift, v->record_size, rec)) != NULL ||
+      (e = record_check(v, rec)) != NULL) {
+    free(rec);
+    return e == &ntfs_err_disc ? e : &ntfs_err_not_ntfs;
+  }
+
+  /* Its unnamed $DATA, the part of it in this record. */
+  while (e == NULL && ntfs_attr_next(rec, v->record_size, &at, &attr, &length)) {
+    if (ntfs_le32(attr) == NTFS_AT_LIST)
+      has_list = true;
+    if (!have_data && ntfs_attr_is(attr, length, NTFS_AT_DATA, NULL, 0) && attr[8] != 0 &&
+        ntfs_le64(attr + 16) == 0) {
+      have_data = true;
+      v->records = ntfs_le64(attr + 48) / v->record_size;
+      e = ntfs_runs_decode(v, attr, length, &v->mft);
+    }
+  }
+  if (e == NULL && (!have_data || v->mft.count == 0 || v->records < NTFS_REC_FIRST_USER))
+    e = &ntfs_err_not_ntfs;
+
+  /* The rest of it, if it has more than one record's worth of runs. */
+  if (e == NULL && has_list) {
+    mft_gather_t g = { v, NULL };
+
+    e = ntfs_attr_each(v, NTFS_REC_MFT, rec, NTFS_AT_DATA, NULL, 0, mft_gather, &g);
+    if (e == NULL)
+      e = g.e;
+  }
+  free(rec);
+  return e;
+}
+
+/* The up-case table, $UpCase's $DATA: what each of the 65,536 UTF-16
+ * characters compares as.  NTFS's directories are in the order of names
+ * passed through it, so it is what a name is looked for by.  A volume
+ * whose table cannot be read is given one that knows ASCII and Latin-1,
+ * which is all a RISC OS name can hold. */
+static void upcase_default(uint16_t *table)
+{
+  for (unsigned i = 0; i < 65536u; i++)
+    table[i] = (uint16_t)i;
+  for (unsigned i = 'a'; i <= 'z'; i++)
+    table[i] = (uint16_t)(i - 32u);
+  for (unsigned i = 0xE0u; i <= 0xFEu; i++)
+    if (i != 0xF7u)
+      table[i] = (uint16_t)(i - 32u);
+  table[0xFFu] = 0x178u;
+}
+
+static void upcase_read(ntfs_volume_t *v)
+{
+  uint8_t      *rec = malloc(v->record_size);
+  ntfs_stream_t s;
+  bool          found = false;
+  uint64_t      done = 0;
+
+  upcase_default(v->upcase);
+  if (rec == NULL)
+    return;
+  if (ntfs_read_record(v, NTFS_REC_UPCASE, rec) == NULL &&
+      ntfs_stream_open(v, NTFS_REC_UPCASE, rec, NTFS_AT_DATA, NULL, 0, &s, &found) == NULL &&
+      found) {
+    uint8_t *raw = malloc(131072u);
+
+    if (raw != NULL && s.size == 131072u &&
+        ntfs_stream_read(v, &s, 0, raw, 131072u, &done) == NULL && done == 131072u)
+      for (unsigned i = 0; i < 65536u; i++)
+        v->upcase[i] = ntfs_le16(raw + 2 * i);
+    free(raw);
+    ntfs_stream_close(&s);
+  }
+  free(rec);
+}
+
+/* $Volume's name and version (MultiFS's ntfs_read_label, for the name).
+ * A volume with no name, or whose record will not read, has none, which
+ * is not an error. */
+static void label_read(ntfs_volume_t *v)
+{
+  uint8_t       *rec = malloc(v->record_size);
+  const uint8_t *attr, *value;
+  uint32_t       at = 0, length, vl;
+
+  v->label[0] = 0;
+  if (rec == NULL)
+    return;
+  if (ntfs_read_record(v, NTFS_REC_VOLUME, rec) == NULL)
+    while (ntfs_attr_next(rec, v->record_size, &at, &attr, &length)) {
+      if (!ntfs_attr_value(attr, length, &value, &vl))
+        continue;
+      if (ntfs_le32(attr) == NTFS_AT_VOLUME_NAME) {
+        uint16_t name[64];
+        unsigned n = vl / 2 < 64 ? vl / 2 : 63;
+
+        for (unsigned i = 0; i < n; i++)
+          name[i] = ntfs_le16(value + 2 * i);
+        ntfs_name_to_riscos(name, n, v->label, sizeof v->label);
+      } else if (ntfs_le32(attr) == NTFS_AT_VOLUME_INFO && vl >= 12) {
+        v->major = value[8];
+        v->minor = value[9];
+        v->volume_flags = ntfs_le16(value + 10);
+      }
+    }
+  free(rec);
+}
+
+void ntfs_unmount(ntfs_volume_t *v)
+{
+  ntfs_runs_free(&v->mft);
+  free(v->upcase);
+  v->upcase = NULL;
+  v->device = NULL;
+}
+
+/* The boot sector: "NTFS    " at 3, then the BIOS parameter block, of
+ * which NTFS uses the sector and cluster sizes; then its own: the
+ * volume's length in sectors at 40, the $MFT's first cluster at 48, and
+ * the two signed sizes at 64 and 68 (MultiFS's add_volume_ntfs).  Beyond
+ * MultiFS: any sector size from 512 to 4096, which is what discs have,
+ * and 64-bit sector and cluster numbers. */
+_kernel_oserror *ntfs_mount(void *device, uint32_t device_sector, uint64_t device_sectors,
+                            ntfs_volume_t *v)
+{
+  uint8_t          boot[4096];
+  uint32_t         bps, spc;
+  uint64_t         total, mft_lcn, record, index;
+  _kernel_oserror *e;
+
+  memset(v, 0, sizeof *v);
+  v->device = device;
+  v->device_sector = device_sector;
+  v->device_sectors = device_sectors;
+  if (device_sector < 512 || device_sector > sizeof boot || !power_of_two(device_sector))
+    return &ntfs_err_not_ntfs;
+  if (ntfs_block_read(device, 0, 1, boot) != NULL)
+    return &ntfs_err_disc;
+  if (memcmp(boot + 3, "NTFS    ", 8) != 0 || boot[510] != 0x55 || boot[511] != 0xAA)
+    return &ntfs_err_not_ntfs;
+
+  bps = ntfs_le16(boot + 11);
+  /* Above &80 the sectors-per-cluster byte is a negative power of two, as
+   * Windows writes it for clusters of 128 sectors and more. */
+  spc = boot[13] <= 0x80u ? boot[13] : (boot[13] >= 0xF4u ? 1u << (256u - boot[13]) : 0u);
+  if (bps < 512 || bps > 4096 || !power_of_two(bps) || bps < device_sector ||
+      spc == 0 || !power_of_two(spc) || (uint64_t)bps * spc > (2u << 20))
+    return &ntfs_err_not_ntfs;
+  v->cluster_size = bps * spc;
+  for (v->cluster_shift = 0; (1u << v->cluster_shift) != v->cluster_size; v->cluster_shift++)
+    ;
+  total = ntfs_le64(boot + 40);
+  mft_lcn = ntfs_le64(boot + 48);
+  record = size_field((int8_t)boot[64], v->cluster_size);
+  index = size_field((int8_t)boot[68], v->cluster_size);
+  if (!power_of_two(record) || record < 512 || record > NTFS_RECORD_MAX ||
+      !power_of_two(index) || index < 512 || index > NTFS_INDEX_MAX)
+    return &ntfs_err_not_ntfs;
+  v->record_size = (uint32_t)record;
+  v->index_size = (uint32_t)index;
+  /* The volume's length, which may be a little short of the partition's:
+   * the last sector holds a copy of this one. */
+  if (total == 0)
+    return &ntfs_err_not_ntfs;
+  {
+    uint64_t bytes = total * bps;
+
+    if (total > (1ull << 48) || bytes / device_sector > device_sectors)
+      return &ntfs_err_not_ntfs;
+    v->clusters = bytes >> v->cluster_shift;
+  }
+  if (mft_lcn >= v->clusters)
+    return &ntfs_err_not_ntfs;
+
+  if ((v->upcase = malloc(65536u * sizeof v->upcase[0])) == NULL)
+    return &ntfs_err_memory;
+  if ((e = mft_find(v, mft_lcn)) != NULL) {
+    ntfs_unmount(v);
+    return e;
+  }
+  upcase_read(v);
+  label_read(v);
+  return NULL;
+}
