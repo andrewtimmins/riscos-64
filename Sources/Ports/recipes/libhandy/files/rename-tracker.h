@@ -1,0 +1,13 @@
+/* RiscOS-64 (recipes/libhandy): libhandy carries its own copy of GTK's
+ * private progress tracker (gtkprogresstracker.c), whose names are GTK's;
+ * in one static program both are linked, so libhandy's copy is renamed. */
+#define gtk_progress_tracker_advance_frame hdy_gtk_progress_tracker_advance_frame
+#define gtk_progress_tracker_finish hdy_gtk_progress_tracker_finish
+#define gtk_progress_tracker_get_ease_out_cubic hdy_gtk_progress_tracker_get_ease_out_cubic
+#define gtk_progress_tracker_get_iteration hdy_gtk_progress_tracker_get_iteration
+#define gtk_progress_tracker_get_iteration_cycle hdy_gtk_progress_tracker_get_iteration_cycle
+#define gtk_progress_tracker_get_progress hdy_gtk_progress_tracker_get_progress
+#define gtk_progress_tracker_get_state hdy_gtk_progress_tracker_get_state
+#define gtk_progress_tracker_init_copy hdy_gtk_progress_tracker_init_copy
+#define gtk_progress_tracker_skip_frame hdy_gtk_progress_tracker_skip_frame
+#define gtk_progress_tracker_start hdy_gtk_progress_tracker_start
