@@ -27,7 +27,7 @@
  *   aarch64-elf-gcc -B$SDK/ -specs=riscos64.specs -O2 -o sstone sstone.c -lm
  * and with SDL, from the sdl2-dev package unpacked at $ROOT:
  *   ... -DUSE_SDL -I$ROOT/usr/include/SDL2 sstone.c -L$ROOT/usr/lib -lSDL2
- *       -lwayland-client -lwayland-cursor -lxkbcommon -lffi -lm */
+ *       -lwayland-egl -lwayland-client -lwayland-cursor -lxkbcommon -lffi -lm */
 
 #include <math.h>
 #include <stdint.h>

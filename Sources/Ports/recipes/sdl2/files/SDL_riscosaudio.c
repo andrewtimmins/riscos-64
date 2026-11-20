@@ -35,6 +35,7 @@
 #ifdef SDL_AUDIO_DRIVER_RISCOS
 
 #include "SDL_audio.h"
+#include "SDL_hints.h"
 #include "../SDL_audio_c.h"
 #include "../SDL_sysaudio.h"
 
@@ -99,6 +100,7 @@ static int RISCOSAUDIO_OpenDevice(_THIS, const char *devname)
 {
     swi_regs r;
     long out_rate;
+    const char *name;
 
     (void)devname;
     _this->hidden = (struct SDL_PrivateAudioData *)SDL_calloc(1, sizeof(*_this->hidden));
@@ -124,7 +126,11 @@ static int RISCOSAUDIO_OpenDevice(_THIS, const char *devname)
 
     r.r[0] = 0;
     r.r[1] = out_rate;
-    r.r[2] = (long)(uintptr_t)(SDL_GetHint("SDL_AUDIO_DEVICE_APP_NAME") ? SDL_GetHint("SDL_AUDIO_DEVICE_APP_NAME") : "SDL");
+    name = SDL_GetHint(SDL_HINT_AUDIO_DEVICE_APP_NAME);
+    if (!name || !*name) {
+        name = SDL_GetHint(SDL_HINT_APP_NAME);
+    }
+    r.r[2] = (long)(uintptr_t)(name && *name ? name : "SDL");
     r.r[3] = (long)_this->spec.size;
     if (riscos_swi(XSoundStream_Open, &r) != 0) {
         return SDL_SetError("SoundStream_Open: %s", error_text(r.r[0]));
