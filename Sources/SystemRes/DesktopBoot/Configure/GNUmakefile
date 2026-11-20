@@ -120,6 +120,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!ScrnSetup/$$s,ff9" $(OUT)/!ScrnSetup/ || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done
+	cp $(WORK)/icons/DiscManager/Sprites $(OUT)/!DiscSetup/Sprites,ff9
 	for p in BootLoader UnixSetup WiFiSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done

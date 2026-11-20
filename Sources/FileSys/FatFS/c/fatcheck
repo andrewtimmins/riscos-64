@@ -1,0 +1,425 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* fatcheck.c: checking a FAT volume and making a new FAT32 one, for the
+ * disc manager's Check and Format (OS_VFS 54 and 55; Doc.Plans.
+ * DiscManager, A2 and A3; Andy's D3: our own, no GPL code).
+ *
+ * The check is what every FAT checker checks, from the volume's own
+ * structure as Microsoft's FAT specification (fatgen103) describes it:
+ * every directory walked from the root; each file's and directory's
+ * cluster chain followed, every cluster on it in range, in use and on no
+ * other chain; a file's chain as long as its size needs; then every
+ * cluster the table says is in use that no chain reached (lost); and
+ * FAT32's free count (FSInfo) against the table.  Repairing frees lost
+ * clusters, cuts chains longer than their file and writes the free count
+ * again; a chain that is broken or shared is reported and left, since
+ * which file it belongs to cannot be told from the disc.
+ *
+ * Formatting is fatgen103's FAT32: 32 reserved sectors with the boot
+ * sector at 0, FSInfo at 1 and their copies at 6 and 7; two tables sized
+ * by its formula; the root a cluster of its own, cluster 2; sectors a
+ * cluster from its table of volume sizes. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "fat.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+#include "vfs.h"
+
+static _kernel_oserror no_memory = { FAT_ERROR(0xC6), "Not enough memory to check the disc" };
+static _kernel_oserror too_small = { FAT_ERROR(0xC6),
+    "That is too small for FAT32: it needs at least 65525 clusters (33 MB)" };
+static _kernel_oserror too_big = { FAT_ERROR(0xC6), "That is too big for FAT32 (2 TB at most)" };
+static _kernel_oserror write_failed = { FAT_ERROR(0xC7), "The disc could not be written" };
+
+#define BAD_CLUSTER32 0x0FFFFFF7u
+
+typedef struct {
+  fat_volume_t *v;
+  uint8_t      *seen;                     /* a bit a cluster: on a chain */
+  uint32_t      cached;                   /* the table sector held, or 0 */
+  uint8_t       sector[512];
+  unsigned      dirs, files, broken, shared, short_chain, long_chain, lost, lost_freed;
+  unsigned      trimmed;
+  uint64_t      used;
+  bool          repair;
+  char         *report;
+  size_t        size, at;
+} check_t;
+
+static void say(check_t *c, const char *line)
+{
+  if (c->at + 1 < c->size) {
+    int n = snprintf(c->report + c->at, c->size - c->at, "%s\n", line);
+    if (n > 0)
+      c->at += (size_t)n < c->size - c->at ? (size_t)n : c->size - c->at - 1;
+  }
+}
+
+static bool seen(const check_t *c, uint32_t cluster)
+{
+  uint32_t i = cluster - FAT_FIRST_CLUSTER;
+
+  return (c->seen[i >> 3] >> (i & 7)) & 1u;
+}
+
+static void mark(check_t *c, uint32_t cluster, bool on)
+{
+  uint32_t i = cluster - FAT_FIRST_CLUSTER;
+
+  if (on)
+    c->seen[i >> 3] |= (uint8_t)(1u << (i & 7));
+  else
+    c->seen[i >> 3] &= (uint8_t)~(1u << (i & 7));
+}
+
+/* A table entry: FAT16 and FAT32 from a sector kept here, FAT12 (whose
+ * entries may cross sectors) through fat_next_cluster. */
+static bool entry(check_t *c, uint32_t cluster, uint32_t *next)
+{
+  fat_volume_t *v = c->v;
+  uint64_t      offset, at;
+
+  if (v->type == FAT12)
+    return fat_next_cluster(v, cluster, next) == NULL;
+  offset = v->type == FAT16 ? (uint64_t)cluster * 2u : (uint64_t)cluster * 4u;
+  at = v->reserved + offset / v->bytes_per_sector;
+  if (c->cached != at) {
+    if (fat_sector_read(v, at, 1, c->sector) != NULL)
+      return false;
+    c->cached = (uint32_t)at;
+  }
+  offset %= v->bytes_per_sector;
+  if (v->type == FAT16)
+    *next = (uint32_t)c->sector[offset] | (uint32_t)c->sector[offset + 1] << 8;
+  else
+    *next = ((uint32_t)c->sector[offset] | (uint32_t)c->sector[offset + 1] << 8 |
+             (uint32_t)c->sector[offset + 2] << 16 | (uint32_t)c->sector[offset + 3] << 24) &
+            0x0FFFFFFFu;
+  return true;
+}
+
+static void set_entry(check_t *c, uint32_t cluster, uint32_t value)
+{
+  c->cached = 0;
+  (void)fat_set_next(c->v, cluster, value);
+}
+
+/* A chain from first, every cluster marked; want is how many it should
+ * have (0: whatever it has, a directory's); what names it in the report. */
+static void chain(check_t *c, uint32_t first, uint64_t want, const char *what)
+{
+  fat_volume_t *v = c->v;
+  uint32_t      cluster = first, prev = 0, next;
+  uint64_t      count = 0;
+  char          line[300];
+
+  while (true) {
+    if (cluster < FAT_FIRST_CLUSTER || cluster >= v->clusters + FAT_FIRST_CLUSTER) {
+      snprintf(line, sizeof line, "%s: its chain leads outside the disc", what);
+      say(c, line);
+      c->broken++;
+      return;
+    }
+    if (seen(c, cluster)) {
+      snprintf(line, sizeof line, "%s: shares cluster %u with another", what, (unsigned)cluster);
+      say(c, line);
+      c->shared++;
+      return;
+    }
+    if (!entry(c, cluster, &next) || next == 0) {
+      snprintf(line, sizeof line, "%s: its chain leads to a free cluster", what);
+      say(c, line);
+      c->broken++;
+      return;
+    }
+    mark(c, cluster, true);
+    count++;
+    c->used += v->bytes_per_cluster;
+    if (want != 0 && count == want && !fat_is_end(v, next)) {
+      /* Longer than the file: the rest is cut off (repairing) or said. */
+      snprintf(line, sizeof line, "%s: its chain is longer than its size%s", what,
+               c->repair ? "; cut" : "");
+      say(c, line);
+      c->long_chain++;
+      if (c->repair) {
+        set_entry(c, cluster, 0x0FFFFFFFu);
+        c->trimmed++;
+      }
+      return;
+    }
+    if (fat_is_end(v, next))
+      break;
+    prev = cluster;
+    cluster = next;
+  }
+  (void)prev;
+  if (want != 0 && count < want) {
+    snprintf(line, sizeof line, "%s: its chain is shorter than its size", what);
+    say(c, line);
+    c->short_chain++;
+  }
+}
+
+/* Every directory from the root, depth first, as a list of clusters to
+ * visit (0 for the fixed root of FAT12 and FAT16). */
+#define STACK 256
+
+static void walk(check_t *c)
+{
+  fat_volume_t *v = c->v;
+  uint32_t      stack[STACK];
+  unsigned      depth = 0;
+
+  if (v->type == FAT32) {
+    chain(c, v->root_cluster, 0, "$");
+    stack[depth++] = v->root_cluster;
+  } else {
+    stack[depth++] = 0;
+  }
+  while (depth > 0) {
+    uint32_t    dir = stack[--depth];
+    bool        root = dir == 0 || (v->type == FAT32 && dir == v->root_cluster);
+    uint64_t    index = 0;
+    fat_entry_t e;
+    bool        end = false;
+
+    c->dirs++;
+    while (fat_dir_next(v, root ? (v->type == FAT32 ? v->root_cluster : 0) : dir, root, &index,
+                        &e, &end) == NULL && !end) {
+      if ((e.attributes & FAT_ATTR_DIRECTORY) != 0) {
+        if (e.cluster == 0)
+          continue;
+        chain(c, e.cluster, 0, e.name);
+        if (depth < STACK && seen(c, e.cluster))
+          stack[depth++] = e.cluster;
+      } else {
+        c->files++;
+        if (e.cluster != 0 && e.size != 0)
+          chain(c, e.cluster, (e.size + v->bytes_per_cluster - 1) / v->bytes_per_cluster, e.name);
+      }
+    }
+  }
+}
+
+_kernel_oserror *fat_check(fat_volume_t *v, bool repair, char *report, size_t size)
+{
+  check_t          c;
+  size_t           bytes = (v->clusters + 7u) / 8u;
+  void            *map = NULL;
+  uint32_t         free_count = 0, next;
+  char             line[200];
+
+  memset(&c, 0, sizeof c);
+  c.v = v;
+  c.repair = repair;
+  c.report = report;
+  c.size = size;
+  if (size > 0)
+    report[0] = 0;
+  if (_swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6L, (long)bytes, &map) != NULL || map == NULL)
+    return &no_memory;
+  c.seen = map;
+  memset(c.seen, 0, bytes);
+
+  walk(&c);
+  for (uint32_t cl = FAT_FIRST_CLUSTER; cl < v->clusters + FAT_FIRST_CLUSTER; cl++) {
+    if (!entry(&c, cl, &next))
+      break;
+    if (next == 0) {
+      free_count++;
+      continue;
+    }
+    if (seen(&c, cl) || (v->type == FAT32 && next == BAD_CLUSTER32) ||
+        (v->type == FAT16 && next == 0xFFF7u) || (v->type == FAT12 && next == 0xFF7u))
+      continue;
+    c.lost++;
+    if (repair) {
+      set_entry(&c, cl, 0);
+      c.lost_freed++;
+      free_count++;
+    }
+  }
+  if (c.lost != 0) {
+    snprintf(line, sizeof line, "%u clusters in use that no file or directory has%s",
+             c.lost, repair ? ": freed" : "");
+    say(&c, line);
+  }
+  if (v->type == FAT32 && v->free_known && v->free_count != free_count) {
+    snprintf(line, sizeof line, "The free count says %u clusters, the table %u%s",
+             (unsigned)v->free_count, (unsigned)free_count, repair ? ": written again" : "");
+    say(&c, line);
+  }
+  if (repair && v->type == FAT32) {
+    v->free_count = free_count;
+    v->free_known = true;
+    fat_fsinfo_write(v);
+  }
+  {
+    unsigned problems = c.broken + c.shared + c.short_chain + c.long_chain + (c.lost ? 1u : 0u);
+    unsigned left = c.broken + c.shared + c.short_chain + (repair ? 0u : c.long_chain + (c.lost ? 1u : 0u));
+
+    snprintf(line, sizeof line, "%u directories, %u files, %llu KB in use, %u clusters free",
+             c.dirs, c.files, (unsigned long long)(c.used / 1024u), (unsigned)free_count);
+    say(&c, line);
+    if (problems == 0)
+      say(&c, "The disc is good.");
+    else if (left == 0)
+      say(&c, "Every problem found was mended.");
+    else {
+      snprintf(line, sizeof line, "%u problem%s %s.", left, left == 1 ? "" : "s",
+               repair ? "could not be mended" : "found: Check and repair mends what it can");
+      say(&c, line);
+    }
+  }
+  (void)_swix(OS_Module, _INR(0, 2), 7L, 0L, map);
+  return NULL;
+}
+
+/* --- FAT32, made new ------------------------------------------------------- */
+
+static void put16(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+  for (int i = 0; i < 4; i++)
+    p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static _kernel_oserror *write_at(void *device, uint64_t sector, uint32_t count, const void *from)
+{
+  return _swix(OS_VFS, _INR(0, 4), (long)VFS_BlockWrite, device, (long)sector, (long)count, from)
+             != NULL ? &write_failed : NULL;
+}
+
+_kernel_oserror *fat_format32(void *device, const char *name, char *report, size_t size)
+{
+  block_info_t     info;
+  uint8_t          boot[512], fsinfo[512];
+  static uint8_t   zero[64 * 512];
+  uint64_t         total;
+  uint32_t         spc, fat_size, reserved = 32, clusters, t1, t2;
+  uint8_t          label[11];
+  size_t           n = strlen(name);
+  _kernel_oserror *e;
+  unsigned         now = 0;
+
+  if (size > 0)
+    report[0] = 0;
+  if (_swix(OS_VFS, _INR(0, 2), (long)VFS_BlockInfo, device, &info) != NULL ||
+      info.sector_size != 512)
+    return &write_failed;
+  total = info.sectors;
+  if (total > 0xFFFFFFFFull)
+    return &too_big;
+  /* Sectors a cluster: fatgen103's table for FAT32 (DskTableFAT32). */
+  spc = total <= 532480u ? 1u : total <= 16777216u ? 8u : total <= 33554432u ? 16u
+      : total <= 67108864u ? 32u : 64u;
+  /* The table's size: fatgen103's formula. */
+  t1 = (uint32_t)total - reserved;
+  t2 = (256u * spc + 2u) / 2u;
+  fat_size = (t1 + t2 - 1u) / t2;
+  clusters = (uint32_t)((total - reserved - 2u * fat_size) / spc);
+  if (clusters < 65525u)
+    return &too_small;
+
+  for (size_t i = 0; i < 11; i++) {
+    char ch = i < n ? name[i] : ' ';
+    label[i] = (uint8_t)(ch >= 'a' && ch <= 'z' ? ch - 'a' + 'A' : ch);
+  }
+  if (n == 0)
+    memcpy(label, "NO NAME    ", 11);
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
+
+  memset(boot, 0, sizeof boot);
+  boot[0] = 0xEB; boot[1] = 0x58; boot[2] = 0x90;
+  memcpy(boot + 3, "MSWIN4.1", 8);           /* fatgen103: the name that is most compatible */
+  put16(boot + 11, 512);
+  boot[13] = (uint8_t)spc;
+  put16(boot + 14, reserved);
+  boot[16] = 2;                              /* two tables */
+  boot[21] = 0xF8;                           /* a fixed disc */
+  put16(boot + 24, 63);
+  put16(boot + 26, 255);
+  put32(boot + 28, (uint32_t)info.start);    /* hidden: sectors before the partition */
+  put32(boot + 32, (uint32_t)total);
+  put32(boot + 36, fat_size);
+  put32(boot + 44, 2);                       /* the root's cluster */
+  put16(boot + 48, 1);                       /* FSInfo */
+  put16(boot + 50, 6);                       /* the boot sector's copy */
+  boot[64] = 0x80;
+  boot[66] = 0x29;
+  put32(boot + 67, now ^ (uint32_t)total);   /* the volume's serial number */
+  memcpy(boot + 71, label, 11);
+  memcpy(boot + 82, "FAT32   ", 8);
+  boot[510] = 0x55; boot[511] = 0xAA;
+
+  memset(fsinfo, 0, sizeof fsinfo);
+  put32(fsinfo, 0x41615252u);
+  put32(fsinfo + 484, 0x61417272u);
+  put32(fsinfo + 488, clusters - 1u);        /* the root has one */
+  put32(fsinfo + 492, 3);
+  put32(fsinfo + 508, 0xAA550000u);
+
+  /* The reserved sectors and both tables zeroed, then the root's cluster. */
+  for (uint64_t at = 0; at < reserved + 2ull * fat_size; at += 64) {
+    uint32_t count = reserved + 2ull * fat_size - at < 64 ? (uint32_t)(reserved + 2ull * fat_size - at) : 64u;
+    if ((e = write_at(device, at, count, zero)) != NULL)
+      return e;
+  }
+  if ((e = write_at(device, reserved + 2ull * fat_size, spc, zero)) != NULL)
+    return e;
+  /* Entries 0 and 1 (the media byte and the clean bits), and the root's
+   * end of chain, in each table. */
+  {
+    uint8_t first[512];
+
+    memset(first, 0, sizeof first);
+    put32(first, 0x0FFFFFF8u);
+    put32(first + 4, 0x0FFFFFFFu);
+    put32(first + 8, 0x0FFFFFFFu);
+    for (uint32_t copy = 0; copy < 2; copy++)
+      if ((e = write_at(device, reserved + copy * fat_size, 1, first)) != NULL)
+        return e;
+  }
+  /* The root's label entry, which is the one Windows shows. */
+  if (n != 0) {
+    uint8_t dir[512];
+
+    memset(dir, 0, sizeof dir);
+    memcpy(dir, label, 11);
+    dir[11] = FAT_ATTR_LABEL;
+    if ((e = write_at(device, reserved + 2ull * fat_size, 1, dir)) != NULL)
+      return e;
+  }
+  if ((e = write_at(device, 1, 1, fsinfo)) != NULL || (e = write_at(device, 7, 1, fsinfo)) != NULL ||
+      (e = write_at(device, 6, 1, boot)) != NULL || (e = write_at(device, 0, 1, boot)) != NULL)
+    return e;
+  (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_BlockFlush, device);
+  snprintf(report, size, "%s formatted as FAT32: %u clusters of %u bytes, %u KB free\n",
+           info.name, (unsigned)clusters, (unsigned)(spc * 512u),
+           (unsigned)((uint64_t)(clusters - 1u) * spc / 2u));
+  return NULL;
+}
