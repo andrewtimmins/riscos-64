@@ -604,8 +604,36 @@ static void hosts(void)
   free(t);
 }
 
+/* The Startup file on Andy's card (read over rd, 21/11/2026 11:45):
+ * through our reader and writer, 5.30's reader finds what it found in
+ * the original, and Wi-Fi no longer makes the boot wait. */
+static void board(void)
+{
+  char        *t = slurp("files/BoardStartup");
+  nf_startup_t s;
+  static char  out[8192];
+  bool         wireless[2] = { false, true };
+  load530_t    a, b;
+  static const char *const names[] = { "Ethernet over USB", "Wi-Fi" };
+  static const char *const units[] = { "ej0", "wl0" };
+
+  nf_startup_read(t, &s);
+  CHECK(s.nifs == 2 && s.nother == 0);
+  SAME(s.hostname, "riscos");
+  CHECK(nf_startup_write(&s, wireless, out, sizeof out) > 0);
+  load530(t, &a, names, units, 2);
+  load530(out, &b, names, units, 2);
+  SAME530(&a, &b);
+  SAME(b.ifs[0].type, "dhcp");
+  SAME(b.ifs[1].type, "dhcp");
+  CHECK(strstr(out, "DHCPExecute -e -b -w -p ej0\n") != NULL);
+  CHECK(strstr(out, "If Boot$OSVersion >= 800 Then DHCPExecute -e -w -p wl0\n") != NULL);
+  free(t);
+}
+
 int main(void)
 {
+  board();
   ro800_template();
   read_530();
   plan_example();
