@@ -24,10 +24,11 @@
  * BOs closed.  Each check prints "ok" or "FAILED"; the exit status is the
  * number failed.
  *
- *   drmtri [-v]
+ *   drmtri [-v] [-o <file>]     (-o: the lines to that file, not stdout)
  *
  * Built against the SDK and libdrm (V3D test/GNUmakefile). */
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -206,7 +207,15 @@ int main(int argc, char **argv)
 	uint64_t        value = 0, t0, t1;
 	uint32_t       *vertices = NULL, *target = NULL, inside = 0, clear = 0, other = 0, first = 0;
 	int             fd, ndev, ret;
-	bool            verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
+	bool            verbose = false;
+
+	for (int a = 1; a < argc; a++) {
+		if (strcmp(argv[a], "-v") == 0)
+			verbose = true;
+		else if (strcmp(argv[a], "-o") == 0 && a + 1 < argc &&
+			 freopen(argv[++a], "w", stdout) == NULL)
+			return 1;
+	}
 
 	ndev = drmGetDevices2(0, devices, 4);
 	check(ndev == 1 && devices[0]->bustype == DRM_BUS_PLATFORM &&
