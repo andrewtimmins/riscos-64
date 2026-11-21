@@ -14,7 +14,8 @@
 #
 # The Screen page's host test: c.screenfiles, the text of the PreDesk
 # configure file (Choices:Boot.PreDesk.Configure.Monitor) and of
-# Choices:Boot.Tasks.ScrnSetup, built for this computer.  It holds the
+# Choices:Boot.Tasks.ScrnSetup, built for this computer; and nettest, the
+# Network page's Startup, Routes and Hosts files (c.netfiles).  It holds the
 # 21/11/2026 fault: Set with the monitor type Auto wrote an empty Monitor
 # file (the next boot came up in mode 28) and dropped the screen saver.
 #
@@ -22,8 +23,9 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -D_DEFAULT_SOURCE
 
-all: work/screentest
+all: work/screentest work/nettest
 	./work/screentest
+	./work/nettest
 
 work/inc/screenfiles.h: ../h/screenfiles
 	@mkdir -p work/inc
@@ -31,6 +33,15 @@ work/inc/screenfiles.h: ../h/screenfiles
 
 work/screentest: screentest.c ../c/screenfiles work/inc/screenfiles.h
 	$(CC) $(CFLAGS) -o $@ screentest.c -x c ../c/screenfiles
+
+# The Network page's files (c.netfiles): nettest, against 5.30's Startup,
+# Routes and Hosts files in the tree.
+work/inc/netfiles.h: ../h/netfiles
+	@mkdir -p work/inc
+	cp $< $@
+
+work/nettest: nettest.c ../c/netfiles work/inc/netfiles.h
+	$(CC) $(CFLAGS) -o $@ nettest.c -x c ../c/netfiles
 
 clean:
 	rm -rf work
