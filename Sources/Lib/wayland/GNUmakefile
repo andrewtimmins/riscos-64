@@ -32,7 +32,11 @@
 # LGPL-2.1-or-later, the XML and so the generated interface tables, which
 # carry its notice: Doc.Plans.Wayland 13); and our own riscos-scroll-v1
 # and riscos-menu-v1 (Doc.Plans.Wayland 14: a toplevel's Wimp scroll bars
-# scroll its main view; a popup menu's title):
+# scroll its main view; a popup menu's title); and Mesa 25.2.8's
+# wayland-drm.xml (src/egl/wayland/wayland-drm; Copyright 2008-2011
+# Kristian Hoegsberg and Intel, MIT-style, its notice in the generated
+# files), by which Mesa's EGL finds the DRM device the server's GPU
+# buffers come from (Doc.Plans.GPU, "DRM device for Mesa"):
 #
 #   wayland-scanner server-header|client-header|private-code <xml> <out>
 #
@@ -48,11 +52,12 @@ PORT_SOURCES := $(addprefix upstream/src/,connection.c wayland-util.c wayland-os
                 viewporter-protocol.c xdg-decoration-unstable-v1-protocol.c \
                 fractional-scale-v1-protocol.c presentation-time-protocol.c \
                 linux-dmabuf-v1-protocol.c server-decoration-protocol.c \
-                riscos-scroll-v1-protocol.c riscos-menu-v1-protocol.c)
+                riscos-scroll-v1-protocol.c riscos-menu-v1-protocol.c \
+                wayland-drm-protocol.c)
 PROTOCOL_HEADERS := wayland-server-protocol.h wayland-client-protocol.h \
                     $(foreach p,xdg-shell viewporter xdg-decoration-unstable-v1 \
                       fractional-scale-v1 presentation-time linux-dmabuf-v1 server-decoration \
-                      riscos-scroll-v1 riscos-menu-v1,\
+                      riscos-scroll-v1 riscos-menu-v1 wayland-drm,\
                       $(p)-server-protocol.h $(p)-client-protocol.h)
 PORT_HEADERS := $(foreach h,wayland-server.h wayland-server-core.h wayland-client.h \
                   wayland-client-core.h wayland-util.h,upstream/src/$(h)=$(h)) \

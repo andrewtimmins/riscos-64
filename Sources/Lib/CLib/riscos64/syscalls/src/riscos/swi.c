@@ -85,6 +85,9 @@ hidden long __riscos_error(const void *error)
 
 	if (number >= DCI4_ERRORS && number < DCI4_ERRORS + 0x80)
 		return -from_bsd(number - DCI4_ERRORS);
+	/* The V3D module's: Linux's errno itself (V3D c.module v3d_error). */
+	if (number > RISCOS_V3D_SOURCE && number < RISCOS_V3D_SOURCE + 0x80)
+		return -(long)(number - RISCOS_V3D_SOURCE);
 	value = __riscos_errno_of_error(number);
 	return -(value != 0 ? value : EIO);
 }
