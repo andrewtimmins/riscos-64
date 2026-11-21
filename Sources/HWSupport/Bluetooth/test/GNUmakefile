@@ -7,12 +7,20 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Iwork/inc -D_DEFAULT_SOURCE
 SRC     := h4 l2cap sdp inquiry hid hidparse crypto le smp gatt hog storeline storeset sbc avdtp avrcp
-all: work/bttest
+all: work/bttest work/kbdtest
 	./work/bttest
+	./work/kbdtest
 work/inc:
 	@mkdir -p work/inc
 	@for h in ../h/*; do ln -sf "$$(cd .. && pwd)/h/$$(basename $$h)" work/inc/$$(basename $$h).h; done
 work/bttest: tests.c stubs.c $(addprefix ../c/,$(SRC)) | work/inc
 	$(CC) $(CFLAGS) -o $@ tests.c stubs.c $(foreach s,$(SRC),-x c ../c/$(s)) -x none -ldl -lm
+# c.keyboard with the OS's calls recorded (kbdtest.c, kbdinc) and the USB
+# driver's key map it shares: every key along KeyV.
+work/usbinc:
+	@mkdir -p work/usbinc
+	@for h in ../../USB/h/*; do ln -sf "$$(cd ../../USB && pwd)/h/$$(basename $$h)" work/usbinc/$$(basename $$h).h; done
+work/kbdtest: kbdtest.c ../c/keyboard ../../USB/c/keymap kbdinc/swis.h | work/inc work/usbinc
+	$(CC) $(CFLAGS) -Ikbdinc -Iwork/usbinc -o $@ kbdtest.c -x c ../c/keyboard ../../USB/c/keymap -x none
 clean:
 	rm -rf work
