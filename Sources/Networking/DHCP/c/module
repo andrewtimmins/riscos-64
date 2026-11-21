@@ -50,8 +50,16 @@
  * /Inet:bin.route -e add default <Inet$Gateway>").  With two DHCP
  * interfaces that each have a router (ej0 and wl0 here) the second
  * "route add" fails "route already in table" and the Startup file stops
- * at its CheckError, so here the route is set at the bind, as before,
- * and Inet$Gateway is not set, which leaves that line doing nothing.
+ * at its CheckError, so here the route is set by DHCP, and Inet$Gateway
+ * is not set, which leaves that line doing nothing.  Which interface's
+ * router it goes through, and whose name servers come first in
+ * Inet$Resolvers, is chosen (c.choose, elect) whenever a lease is bound
+ * or runs out, a link goes or comes, or a driver goes or starts: wired
+ * before wireless, then the primary, among those with a lease and a
+ * link.  So Wi-Fi's lease no longer takes the route and the resolvers
+ * from a live wired one (21/11/2026), and takes over while the cable or
+ * the adapter is out.  DHCP_Status (ours, h.dhcpstatus) and *DHCPInfo
+ * show each interface's lease, link, metric and that choice.
  *
  * The link: an interface may be there before its link is (wl0 exists
  * from boot and has a link once a network is joined; a cable may be
@@ -98,6 +106,8 @@
 #include "swis.h"
 
 #include "DHCPHdr.h"
+#include "choose.h"
+#include "dhcpstatus.h"
 
 #define Socket_Creat      0x41200
 #define Socket_Bind       0x41201
@@ -115,6 +125,7 @@
 #define SIOCGWHOIAMD   0xC2446929u             /* Internet h.inet: IOCC(IOC_INOUT, 'i', 41, 580) */
 
 #define ST_STATUS_OK   (1u << 0)               /* DCI 4 st_link_status: the link is up */
+#define ST_TYPE_80211_6G  29                   /* DCI 4 st_interface_type: 24 (dci.h) to 29 are 802.11's */
 
 #define dhcperror_BASE 0x816C00
 
@@ -173,6 +184,8 @@ typedef struct {
   uint8_t       mac[6];
   unsigned      swibase, unit;                 /* the driver's DCI SWIs, for Stats */
   bool          link_known, link_up;           /* the last link look */
+  bool          wireless;                      /* st_interface_type an 802.11 one (choose.h) */
+  unsigned      order;                         /* put under control n-th (c.choose) */
   bool          private_fallback;              /* -p (dse_ASSIGN_PRIVATE_IP) */
   bool          private_given;                 /* and the address given */
   unsigned long next_look;                     /* when to look at the link again */
@@ -196,6 +209,13 @@ static volatile int callback_pending;
 static uint32_t     bound_word;
 static volatile int held;
 static bool         ticking;
+static unsigned     next_order;
+static volatile bool reelect;                  /* a driver came or went: elect at the next callback */
+/* What elect last set: the default route's gateway and interface, and
+ * Inet$Resolvers. */
+static uint32_t     route_gateway;
+static char         route_if[16];
+static char         resolvers_set[64];
 
 extern void dhcp_tick_entry(void);
 extern void dhcp_callback_entry(void);
@@ -489,6 +509,104 @@ static void bind_variables(const dhcp_msg_t *ack, uint32_t yiaddr)
   }
 }
 
+static bool has_lease(const dhcp_if_t *di)
+{
+  return di->state == dhcpstate_BOUND || di->state == dhcpstate_RENEWING ||
+         di->state == dhcpstate_REBINDING;
+}
+
+/* SIOCADDRT or SIOCDELRT for the default route through gateway: struct
+ * ortentry, LP64: rt_hash, rt_dst, rt_gateway, flags. */
+static void default_route(unsigned long cmd, uint32_t gateway)
+{
+  uint8_t rt[64];
+
+  memset(rt, 0, sizeof rt);
+  rt[8] = 16; rt[9] = 2;
+  rt[24] = 16; rt[25] = 2;
+  rt[28] = (uint8_t)(gateway >> 24); rt[29] = (uint8_t)(gateway >> 16);
+  rt[30] = (uint8_t)(gateway >> 8); rt[31] = (uint8_t)gateway;
+  rt[40] = 0x3;                         /* RTF_UP | RTF_GATEWAY */
+  (void)_swix(Socket_Ioctl, _INR(0, 2), sock, (long)cmd, rt);
+}
+
+/* An interface as c.choose sees it. */
+static void as_choice(const dhcp_if_t *di, choose_if_t *c)
+{
+  const uint8_t *o = find_option(&di->binding, OPTION_DNS);
+
+  memset(c, 0, sizeof *c);
+  c->bound = has_lease(di);
+  c->link_up = !di->link_known || di->link_up;
+  c->wireless = di->wireless;
+  c->order = di->order;
+  c->router = c->bound ? option_addr(&di->binding, OPTION_ROUTER) : 0;
+  if (c->bound && o != NULL && (o[1] & 3) == 0)
+    for (unsigned k = 0; k < o[1] / 4u && k < CHOOSE_SERVERS; k++)
+      c->dns[c->ndns++] = be32(o + 2 + 4 * k);
+}
+
+/* Every interface as c.choose sees it (unused ones have no lease). */
+static void choices(choose_if_t c[IFACES])
+{
+  for (unsigned i = 0; i < IFACES; i++) {
+    if (ifaces[i].used)
+      as_choice(&ifaces[i], &c[i]);
+    else
+      memset(&c[i], 0, sizeof c[i]);
+  }
+}
+
+/* Which interface has the default route and whose name servers come
+ * first (c.choose), made so after anything that could change it: a
+ * lease bound or run out, a link up or down, a driver gone.  A lease on
+ * one interface no longer takes the route and Inet$Resolvers from
+ * another that has the better claim (21/11/2026: wl0's took them from
+ * ej0's), and when ej0's link goes wl0 takes over, and back.  The
+ * variables 5.30 sets from an ACK are set from the route's interface's
+ * lease only (bind_variables); Inet$Resolvers holds its name servers
+ * first and then the others', three at most.  With no interface fit to
+ * carry it the route is left as it is (a static one, or the last). */
+static void elect(void)
+{
+  choose_if_t c[IFACES];
+  uint32_t    servers[CHOOSE_SERVERS];
+  unsigned    n;
+  int         p, q;
+  char        list[64] = "", line[160], a[16];
+
+  choices(c);
+  p = choose_route(c, IFACES);
+  q = choose_primary(c, IFACES);
+  if (p >= 0) {
+    dhcp_if_t *di = &ifaces[p];
+    if (c[p].router != route_gateway || strcmp(di->name, route_if) != 0) {
+      default_route(SIOCDELRT, 0);
+      default_route(SIOCADDRT, c[p].router);
+      route_gateway = c[p].router;
+      strncpy(route_if, di->name, sizeof route_if - 1);
+      snprintf(line, sizeof line, "DHCP: default route via %s on %s (%s, metric %u)",
+               ntoa(c[p].router, a), di->name, di->wireless ? "wireless" : "wired",
+               choose_metric(&c[p]));
+      log_line(line);
+    }
+  }
+  if (q >= 0)
+    bind_variables(&ifaces[q].binding, ifaces[q].offered);
+  n = choose_servers(c, IFACES, q, servers, CHOOSE_SERVERS);
+  for (unsigned k = 0; k < n; k++) {
+    size_t at = strlen(list);
+    snprintf(list + at, sizeof list - at, "%s%s", k != 0 ? " " : "", ntoa(servers[k], a));
+  }
+  if (n != 0)
+    setvar("Inet$Resolvers", list);
+  if (n != 0 && strcmp(list, resolvers_set) != 0) {
+    strcpy(resolvers_set, list);
+    snprintf(line, sizeof line, "DHCP: name servers %s", list);
+    log_line(line);
+  }
+}
+
 /* dhcp_bind: the address, the netmask, the route, the name servers. */
 static void bind_interface(dhcp_if_t *di, const dhcp_msg_t *ack)
 {
@@ -515,19 +633,6 @@ static void bind_interface(dhcp_if_t *di, const dhcp_msg_t *ack)
       ifreq_addr(&req, di->name, mask);
       (void)_swix(Socket_Ioctl, _INR(0, 2), sock, (long)SIOCSIFNETMASK, &req);
     }
-    if (router != 0) {
-      /* struct ortentry, LP64: rt_hash, rt_dst, rt_gateway, flags */
-      uint8_t rt[64];
-      memset(rt, 0, sizeof rt);
-      rt[8] = 16; rt[9] = 2;
-      rt[24] = 16; rt[25] = 2;
-      rt[28] = (uint8_t)(router >> 24); rt[29] = (uint8_t)(router >> 16);
-      rt[30] = (uint8_t)(router >> 8); rt[31] = (uint8_t)router;
-      rt[40] = 0x3;                     /* RTF_UP | RTF_GATEWAY */
-      (void)_swix(Socket_Ioctl, _INR(0, 2), sock, (long)SIOCDELRT, rt);
-      (void)_swix(Socket_Ioctl, _INR(0, 2), sock, (long)SIOCADDRT, rt);
-    }
-    bind_variables(ack, di->offered);
     if (dns != NULL)
       (void)option_addrs(ack, OPTION_DNS, servers, sizeof servers, 3);
     snprintf(line, sizeof line, "DHCP: %s: bound to %s, netmask %s, for %u seconds",
@@ -543,6 +648,9 @@ static void bind_interface(dhcp_if_t *di, const dhcp_msg_t *ack)
   }
   di->state = dhcpstate_BOUND;
   di->next_send = 0;
+  /* The route and the name servers (elect), after the address, so that
+   * the router is on a network the stack knows. */
+  elect();
   /* *DHCPExecute -b waits on this (execute). */
   __atomic_fetch_add(&bound_word, 1u, __ATOMIC_RELEASE);
   (void)_swix(OS_Futex, _INR(0, 2), FUTEX_WAKE_SHARED, &bound_word, 0x7FFFFFFFL);
@@ -600,16 +708,25 @@ static void receive(void)
 static void look_at_link(dhcp_if_t *di, unsigned long now)
 {
   dci_stats_t st;
-  bool        up;
+  bool        up, changed;
   char        line[80];
 
   if (di->swibase == 0 || now < di->next_look)
     return;
   di->next_look = now + 100;
   memset(&st, 0, sizeof st);
-  if (_swix(di->swibase + DCI4Stats, _INR(0, 2), 1L, (long)di->unit, &st) != NULL)
-    return;
+  if (_swix(di->swibase + DCI4Stats, _INR(0, 2), 1L, (long)di->unit, &st) != NULL) {
+    /* A driver that answered before and no longer does has gone (a USB
+     * adapter pulled out): its link counts as down. */
+    if (!di->link_known || !di->link_up)
+      return;
+    st.st_link_status = 0;
+    st.st_interface_type = di->wireless ? ST_TYPE_80211_2G4 : 0;
+  }
   up = (st.st_link_status & ST_STATUS_OK) != 0;
+  di->wireless = st.st_interface_type >= ST_TYPE_80211_2G4 &&
+                 st.st_interface_type <= ST_TYPE_80211_6G;
+  changed = di->link_known ? up != di->link_up : !up;
   if (di->link_known && up && !di->link_up && di->state != dhcpstate_BOUND &&
       di->state != dhcpstate_RENEWING && di->state != dhcpstate_REBINDING) {
     snprintf(line, sizeof line, "DHCP: %s: the link came up; asking now", di->name);
@@ -617,8 +734,15 @@ static void look_at_link(dhcp_if_t *di, unsigned long now)
     di->xid = (uint32_t)now * 2654435761u;
     set_state(di, dhcpstate_INIT);
   }
+  if (changed && has_lease(di)) {
+    snprintf(line, sizeof line, "DHCP: %s: the link is %s; keeping the lease", di->name,
+             up ? "back" : "down");
+    log_line(line);
+  }
   di->link_known = true;
   di->link_up = up;
+  if (changed)
+    elect();
 }
 
 /* -p, when the first discover period (h.consts discover_TOTAL_TIMEOUT,
@@ -666,8 +790,11 @@ static void timers(void)
         di->state == dhcpstate_REBINDING) {
       unsigned long secs = (now - di->bound_at) / 100;
       if (di->lease != INFINITE && secs >= di->lease) {
-        log_line("DHCP: the lease has run out; starting again");
+        char line[80];
+        snprintf(line, sizeof line, "DHCP: %s: the lease has run out; starting again", di->name);
+        log_line(line);
         set_state(di, dhcpstate_INIT);
+        elect();
       } else if (di->t2 != INFINITE && secs >= di->t2 && di->state != dhcpstate_REBINDING)
         set_state(di, dhcpstate_REBINDING);
       else if (di->t1 != INFINITE && secs >= di->t1 && di->state == dhcpstate_BOUND)
@@ -737,6 +864,10 @@ _kernel_oserror *dhcp_callback(_kernel_swi_regs *r, void *pw)
   lock();
   open_socket();
   if (sock >= 0) {
+    if (reelect) {
+      reelect = false;
+      elect();
+    }
     receive();
     timers();
   }
@@ -789,6 +920,7 @@ static dhcp_if_t *control(const char *name, const uint8_t mac[6], unsigned swiba
   di->unit = unit;
   di->xid = ((uint32_t)now_cs() * 2654435761u) ^ ((uint32_t)mac[4] << 8 | mac[5]);
   di->state = dhcpstate_INIT;
+  di->order = next_order++;
   di->used = true;
   snprintf(line, sizeof line, "DHCP: %s is under DHCP's control", di->name);
   log_line(line);
@@ -850,7 +982,7 @@ void dhcp_service(int service_number, _kernel_swi_regs *r, void *pw)
   (void)pw;
   if (service_number == Service_DCIDriverStatus && r->r[2] == DCIDRIVER_STARTING) {
     const dib_t *dib = (const dib_t *)r->r[0];
-    char         n[16];
+    char         n[16], line[80];
     snprintf(n, sizeof n, "%s%u", (const char *)dib->dib_name, dib->dib_unit);
     dhcp_if_t   *di;
     lock();
@@ -858,6 +990,29 @@ void dhcp_service(int service_number, _kernel_swi_regs *r, void *pw)
       memcpy(di->mac, dib->dib_address, 6);
       di->swibase = dib->dib_swibase;
       di->unit = dib->dib_unit;
+      di->link_known = false;               /* looked at again within the second */
+      di->next_look = 0;
+      reelect = true;
+      snprintf(line, sizeof line, "DHCP: %s: its driver has started again", n);
+      log_line(line);
+    }
+    unlock();
+  } else if (service_number == Service_DCIDriverStatus && r->r[2] == DCIDRIVER_DYING) {
+    /* The driver is going (a USB adapter pulled out, its module killed):
+     * its interface's link is down from now, so another takes the route
+     * (elect), from the callback, where the Socket SWIs may be called. */
+    const dib_t *dib = (const dib_t *)r->r[0];
+    char         n[16], line[80];
+    dhcp_if_t   *di;
+    snprintf(n, sizeof n, "%s%u", (const char *)dib->dib_name, dib->dib_unit);
+    lock();
+    if ((di = find(n)) != NULL && (!di->link_known || di->link_up)) {
+      di->link_known = true;
+      di->link_up = false;
+      di->swibase = 0;
+      reelect = true;
+      snprintf(line, sizeof line, "DHCP: %s: its driver has gone", n);
+      log_line(line);
     }
     unlock();
   }
@@ -929,6 +1084,54 @@ static _kernel_oserror *execute(long flags, const char *name)
   return NULL;
 }
 
+/* DHCP_Status's structure for one interface (h.dhcpstatus). */
+static void status_of(const dhcp_if_t *di, int route, int primary, dhcp_status_t *st)
+{
+  choose_if_t c;
+
+  as_choice(di, &c);
+  memset(st, 0, sizeof *st);
+  strncpy(st->name, di->name, sizeof st->name - 1);
+  st->state = (uint32_t)di->state;
+  st->flags = (route ? DHCP_STATUS_ROUTE : 0) | (primary ? DHCP_STATUS_PRIMARY : 0) |
+              (di->wireless ? DHCP_STATUS_WIRELESS : 0) |
+              (di->link_up ? DHCP_STATUS_LINK_UP : 0) |
+              (di->link_known ? DHCP_STATUS_LINK_KNOWN : 0) |
+              (c.bound ? DHCP_STATUS_LEASE : 0) |
+              (di->private_given && !c.bound ? DHCP_STATUS_PRIVATE : 0);
+  st->metric = choose_metric(&c);
+  st->order = di->order;
+  st->address = di->offered;
+  if (c.bound) {
+    char domain[sizeof st->domain];
+    st->netmask = option_addr(&di->binding, OPTION_SUBNET_MASK);
+    st->router = c.router;
+    st->server = di->server;
+    for (unsigned k = 0; k < c.ndns && k < 3; k++)
+      st->dns[k] = c.dns[k];
+    st->ndns = c.ndns;
+    st->lease = di->lease;
+    st->t1 = di->t1;
+    st->t2 = di->t2;
+    st->age = (uint32_t)((now_cs() - di->bound_at) / 100);
+    if (option_text(&di->binding, OPTION_DOMAIN, domain, sizeof domain))
+      strcpy(st->domain, domain);
+  } else if (di->private_given) {
+    st->address = 0xA9FE0000u | (uint32_t)di->mac[4] << 8 | di->mac[5];
+    st->netmask = 0xFFFF0000u;
+  }
+}
+
+/* Which interfaces carry the route and are primary now (elect's choice). */
+static void choice_now(int *route, int *primary)
+{
+  choose_if_t c[IFACES];
+
+  choices(c);
+  *route = choose_route(c, IFACES);
+  *primary = choose_primary(c, IFACES);
+}
+
 _kernel_oserror *dhcp_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
 {
   dhcp_if_t *di;
@@ -962,6 +1165,30 @@ _kernel_oserror *dhcp_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
   }
   case 4:                                   /* SetOption */
     return error(3);
+  case 6: {                                 /* Status (ours: h.dhcpstatus) */
+    dhcp_status_t st;
+    int           route, primary, at = -1;
+    lock();
+    choice_now(&route, &primary);
+    if (r->r[1] != 0) {
+      if ((di = find((const char *)r->r[1])) != NULL)
+        at = (int)(di - ifaces);
+    } else {
+      for (long i = r->r[2] < 0 ? IFACES : r->r[2]; i < IFACES && at < 0; i++)
+        if (ifaces[i].used)
+          at = (int)i;
+      r->r[2] = at < 0 ? -1 : at + 1;
+    }
+    if (at >= 0)
+      status_of(&ifaces[at], at == route, at == primary, &st);
+    unlock();
+    if (at < 0)
+      return r->r[1] != 0 ? error(0) : NULL;
+    if (r->r[3] != 0 && r->r[4] > 0)
+      memcpy((void *)r->r[3], &st, (size_t)r->r[4] < sizeof st ? (size_t)r->r[4] : sizeof st);
+    r->r[4] = (long)sizeof st;
+    return NULL;
+  }
   case 5:                                   /* Inform */
   default:
     return error(0);
@@ -970,15 +1197,44 @@ _kernel_oserror *dhcp_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
 
 /* --- the commands ------------------------------------------------------------ */
 
-static void info(const dhcp_if_t *di)
+static void info(const dhcp_if_t *di, int route, int primary)
 {
-  char line[120], a[16];
+  char          line[160], a[16];
+  dhcp_status_t st;
 
+  status_of(di, route, primary, &st);
   say("");
   snprintf(line, sizeof line, "Interface     : %s", di->name);
   say(line);
   snprintf(line, sizeof line, "State         : %s", state_names[di->state]);
   say(line);
+  /* Ours, after 5.30's lines: the link, the medium and metric, and what
+   * the choice between interfaces (c.choose) made of this one. */
+  snprintf(line, sizeof line, "Link          : %s, %s, metric %u",
+           (st.flags & DHCP_STATUS_LINK_KNOWN) == 0 ? "not known"
+           : (st.flags & DHCP_STATUS_LINK_UP) != 0 ? "up" : "down",
+           (st.flags & DHCP_STATUS_WIRELESS) != 0 ? "wireless" : "wired", (unsigned)st.metric);
+  say(line);
+  if ((st.flags & DHCP_STATUS_LEASE) != 0) {
+    size_t at;
+    snprintf(line, sizeof line, "Router        : %s%s", st.router ? ntoa(st.router, a) : "none",
+             (st.flags & DHCP_STATUS_ROUTE) != 0 ? " (the default route)" : "");
+    say(line);
+    strcpy(line, "Name servers  :");
+    for (unsigned k = 0; k < st.ndns; k++) {
+      at = strlen(line);
+      snprintf(line + at, sizeof line - at, " %s", ntoa(st.dns[k], a));
+    }
+    if (st.ndns == 0)
+      strcat(line, " none");
+    if ((st.flags & DHCP_STATUS_PRIMARY) != 0)
+      strcat(line, " (first)");
+    say(line);
+    if (st.domain[0] != 0) {
+      snprintf(line, sizeof line, "Domain        : %s", st.domain);
+      say(line);
+    }
+  }
   if (di->state == dhcpstate_BOUND || di->state == dhcpstate_RENEWING ||
       di->state == dhcpstate_REBINDING) {
     unsigned long secs = (now_cs() - di->bound_at) / 100;
@@ -1027,9 +1283,13 @@ _kernel_oserror *dhcp_command(const char *arg_string, int argc, int cmd_no, void
   }
   if (cmd_no == CMD_DHCPInfo) {
     bool any = false;
+    int  route, primary;
+    lock();
+    choice_now(&route, &primary);
+    unlock();
     for (unsigned i = 0; i < IFACES; i++)
       if (ifaces[i].used && (n == 0 || strcmp(words[0], ifaces[i].name) == 0)) {
-        info(&ifaces[i]);
+        info(&ifaces[i], (int)i == route, (int)i == primary);
         any = true;
       }
     if (!any && n != 0)
