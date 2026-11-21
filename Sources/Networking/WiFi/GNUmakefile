@@ -18,6 +18,7 @@
 # (Firmware.ReadMe says where each came from and under what licence).
 #
 #   gmake          build work/WiFi
+#   gmake test     the remembered networks' host test (test/)
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
@@ -28,14 +29,14 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module sdio chip bcdc scan join dci choices watch
+SOURCES  := module sdio chip bcdc scan join dci known networks watch
 OBJECTS  := $(OBJ)/WiFiHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -Ih -I$(KERNELLIB)/$(WORK)/inc
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools clean test FORCE
 .SECONDARY:
 
 all: $(WORK)/WiFi
@@ -61,26 +62,21 @@ $(OBJ)/WiFiHdr.s $(OBJ)/WiFiHdr.h &: cmhg/WiFiHdr VersionNum | tools libraries
 $(OBJ)/WiFiHdr.o: $(OBJ)/WiFiHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% h/wifi h/choices $(OBJ)/WiFiHdr.h | libraries headers
+$(OBJ)/%.o: c/% h/wifi h/known $(OBJ)/WiFiHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/%.o: c/% h/wifi h/choices $(OBJ)/WiFiHdr.h $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: c/% h/known $(SDK_LIBC) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
 
-# !WiFi, the desktop front end (c.app), in Apps as Desktop.Demo puts
+# !WiFi, the icon bar helper (c.app), in Apps as Desktop.Demo puts
 # !Example there: a program at &8000 on CLib, its Templates and !Sprites made by
-# mkapp, its Messages, !Boot and !Run.
-$(WORK)/WiFiTask: $(OBJ)/sdk/app.o $(OBJ)/sdk/choices.o $(SDK_LIBC)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/app.o $(OBJ)/sdk/choices.o
-
-# WiFiSetup, its Configure plug-in (c.setup), in !WiFi's directory.
-$(WORK)/SetupTask: $(OBJ)/sdk/setup.o $(OBJ)/sdk/choices.o $(SDK_LIBC)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/setup.o $(OBJ)/sdk/choices.o
-
-$(WORK)/WiFiSetup,e1f: $(WORK)/SetupTask
-	$(CROSS)strip -o $@ $<
+# mkapp, its Messages, !Boot and !Run.  The remembered networks are the
+# module's (c.networks, WiFi_Networks); only c.known's administrator test
+# is linked in, so the program and the module decide it the same way.
+$(WORK)/WiFiTask: $(OBJ)/sdk/app.o $(OBJ)/sdk/known.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/app.o $(OBJ)/sdk/known.o
 
 $(WORK)/WiFiApp,e1f: $(WORK)/WiFiTask
 	$(CROSS)strip -o $@ $<
@@ -102,12 +98,7 @@ RES_EXTRA := Firmware/cyfmac43455-sdio-minimal.bin Resources.WiFi.Firmware \
              Resources/App/Messages Apps.!WiFi.Messages \
              Resources/App/!Help Apps.!WiFi.!Help \
              $(WORK)/Sprites,ff9 Apps.!WiFi.!Sprites \
-             $(WORK)/Templates Apps.!WiFi.Templates \
-             $(WORK)/WiFiSetup,e1f Apps.!WiFi.WiFiSetup.WiFiSetup \
-             Resources/Setup/!Run,feb Apps.!WiFi.WiFiSetup.!Run \
-             Resources/Setup/!Boot,feb Apps.!WiFi.WiFiSetup.!Boot \
-             Resources/Setup/Messages Apps.!WiFi.WiFiSetup.Messages \
-             $(WORK)/Sprites,ff9 Apps.!WiFi.WiFiSetup.!Sprites
+             $(WORK)/Templates Apps.!WiFi.Templates
 include $(TOOLS)/mk/resources.mk
 
 $(WORK)/WiFi.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
@@ -118,6 +109,9 @@ $(WORK)/WiFi: $(WORK)/WiFi.elf | tools
 	$(BIN)/modlink -o $@ $<
 
 -include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
+
+test:
+	$(MAKE) -C test
 
 clean:
 	rm -rf $(WORK)

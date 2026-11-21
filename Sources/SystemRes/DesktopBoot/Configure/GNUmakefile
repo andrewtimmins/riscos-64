@@ -103,17 +103,17 @@ $(eval $(call page,WaylandSetup,waylandsetup,WaylandSetup))
 $(eval $(call page,WindowSetup,windsetup,WindSetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
-# The Wi-Fi and Bluetooth entries: the ROM programs' Messages and sprites,
-# so Configure lists them, and a !Run that starts the ROM's.
+# The Bluetooth entry: the ROM program's Messages and sprites, so
+# Configure lists it, and a !Run that starts the ROM's.  (Wi-Fi's entry,
+# !WiFiSetup, went with Doc.Plans.Network 7: Wi-Fi is on the Network page.)
 $(WORK)/OpenApp.elf: $(OBJ)/openapp.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/openapp.o
 
-$(WORK)/stubs: $(WORK)/OpenApp.elf $(TRYBOOT)/$(WORK)/TryBoot WiFiSetup/!Run,feb BTSetup/!Run,feb \
-              WiFiSetup/Messages BTSetup/Messages $(OUT)/!BootLoader/!RunImage,e1f
-	@mkdir -p $(OUT)/!WiFiSetup $(OUT)/!BTSetup
+$(WORK)/stubs: $(WORK)/OpenApp.elf $(TRYBOOT)/$(WORK)/TryBoot BTSetup/!Run,feb \
+              BTSetup/Messages $(OUT)/!BootLoader/!RunImage,e1f
+	@mkdir -p $(OUT)/!BTSetup
+	rm -rf $(OUT)/!WiFiSetup             # where an older build put Wi-Fi's entry
 	cp $(TRYBOOT)/$(WORK)/TryBoot $(OUT)/!BootLoader/TryBoot,ffa
-	cp WiFiSetup/!Run,feb $(OUT)/!WiFiSetup/
-	cp WiFiSetup/Messages $(OUT)/!WiFiSetup/Messages,fff
 	cp BTSetup/!Run,feb $(OUT)/!BTSetup/
 	$(CROSS)strip -o $(OUT)/!BTSetup/OpenApp,e1f $(WORK)/OpenApp.elf
 	cp BTSetup/Messages $(OUT)/!BTSetup/Messages,fff
@@ -139,7 +139,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done
 	cp $(WORK)/icons/DiscManager/Sprites $(OUT)/!DiscSetup/Sprites,ff9
-	for p in BootLoader UnixSetup WiFiSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup; do \
+	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done

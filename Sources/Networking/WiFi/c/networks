@@ -1,0 +1,600 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* networks.c: the machine's remembered networks and WiFi_Networks
+ * (Doc.Plans.Network 7 and 8.1; Doc.Interface.Networking, "Wi-Fi").
+ *
+ * The module is the only reader and writer of
+ *
+ *   <Boot$ChoicesRW>.WiFi.Networks   one network a line (c.known)
+ *   <Boot$ChoicesRW>.WiFi.Settings   "AutoJoin 1"
+ *
+ * which are the machine's, not a person's: until 20/11/2026 !WiFi and
+ * WiFiSetup kept them in whichever person's Choices saved last, and the
+ * module joined from the machine's at boot, so a network one person
+ * remembered was not the one the machine joined.  If the machine's files
+ * do not exist yet, the old Choices:WiFi.Networks and .Settings (c.choices's
+ * format) are read once and written to the machine's, and left in place
+ * (Doc.Plans.Network 6.4).
+ *
+ * The list is in memory under its own lock (list_lock), never the bus
+ * lock, so WiFi_Networks never waits for a scan or a join.  The files are
+ * read and written only by the module's store worker (OS_Worker
+ * "WiFi store"): a worker is a kernel thread of no task and so root
+ * (Programmer.Users c.worker), which the machine's files, root's and
+ * owner-only (0600: they hold the PMKs), need when a person who is not
+ * root remembers a network; the Bluetooth module's c.store keeps its
+ * pairings the same way.  It is a worker apart from the chip's, which may
+ * wait seconds for the bus.  A change wakes it and waits (at most 3 s) for
+ * the write, so that the caller hears if it failed.  Each write goes to a
+ * temporary file that is then renamed over the old one (OS_Path 4, POSIX
+ * rename, which replaces it at once), so a power cut never leaves half a
+ * file. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "WiFiHdr.h"
+#include "known.h"
+#include "wifi.h"
+
+#define PROCESS_READ_IDS  20L                 /* OS_Process 20 */
+#define FUTEX_WAIT_SHARED 0x100L
+#define FUTEX_WAKE_SHARED 0x101L
+#define FILETYPE_TEXT     0xFFFL
+#define OWNER_RW          0x03L               /* WR/: mode 0600 (Doc.Interface.Programs) */
+#define DIR_MAX           200
+#define TEXT_MAX          (KNOWN_MAX * 120)
+
+/* WiFi_Networks's entry (Doc.Interface.Networking): 44 bytes. */
+typedef struct {
+  char     name[36];
+  uint32_t uid;
+  uint32_t flags;
+} wifi_known_t;
+
+static known_list_t      list;                /* under list_lock */
+static volatile int      list_lock_word;      /* 0 free, 1 held, 2 held and waited for */
+static volatile int      io_lock_word;        /* the files: one reader or writer at a time */
+static volatile bool     loaded;              /* the machine's files read (or found absent) */
+static volatile uint32_t wanted;              /* changes made (moves on with each) */
+static volatile uint32_t written;             /* changes written; the futex waiters sleep on */
+static volatile bool     write_failed;        /* the last write did not happen */
+static unsigned long     worker;              /* OS_Worker handle, 0 none */
+static char              machine_dir[DIR_MAX];
+extern void              wifi_store_entry(void);
+
+static _kernel_oserror err_unknown = { 0x81CD3, "WiFi: that network is not remembered" };
+static _kernel_oserror err_name    = { 0x81CD0, "WiFi: a network name is 1 to 32 characters" };
+static _kernel_oserror err_nowhere = { 0x81CDB, "WiFi: the remembered networks could not be written to <Boot$ChoicesRW>.WiFi (has !Boot run?)" };
+static _kernel_oserror err_full    = { 0x81CDD, "WiFi: no more networks can be remembered (32 are)" };
+static _kernel_oserror err_buffer  = { 0x81CDE, "WiFi: the buffer is too small for a remembered network (44 bytes)" };
+static _kernel_oserror err_reason  = { 0x81CDF, "WiFi: unknown WiFi_Networks reason" };
+static _kernel_oserror err_admin   = { 0x46D, "Only an administrator may change that Wi-Fi setting" };
+static _kernel_oserror err_owner   = { 0x46D, "Only an administrator or the person who remembered it may change that network" };
+
+/* --- locks ------------------------------------------------------------------ */
+
+/* A lock on a shared futex in the module's workspace (as c.module's bus
+ * lock; Doc.Interface.Programs, "Synchronisation: OS_Futex"). */
+static void take(volatile int *w)
+{
+  int c = 0;
+
+  if (__atomic_compare_exchange_n(w, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    return;
+  while (__atomic_exchange_n(w, 2, __ATOMIC_ACQUIRE) != 0)
+    if (_swix(OS_Futex, _INR(0, 3), FUTEX_WAIT_SHARED, w, 2L, 100000000L) != NULL)
+      (void)_swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, 10000000L);
+}
+
+static void give(volatile int *w)
+{
+  if (__atomic_exchange_n(w, 0, __ATOMIC_RELEASE) == 2)
+    (void)_swix(OS_Futex, _INR(0, 2), FUTEX_WAKE_SHARED, w, 1L);
+}
+
+/* --- the caller --------------------------------------------------------------- */
+
+static void caller(uint32_t *euid, bool *admin)
+{
+  uint32_t ids[6 + 32];
+  long     ngroups = 0;
+
+  /* The groups from word 6, their number in R0 (Kernel c.cred read_ids). */
+  memset(ids, 0xFF, sizeof ids);
+  if (_swix(OS_Process, _INR(0, 3) | _OUT(0), PROCESS_READ_IDS, 0L, ids, (long)sizeof ids,
+            &ngroups) != NULL) {
+    *euid = 0xFFFFFFFFu;
+    *admin = false;
+    return;
+  }
+  *euid = ids[1];
+  *admin = known_is_admin(ids, (uint32_t)ngroups, sizeof ids / sizeof ids[0]);
+}
+
+bool networks_caller_is_admin(void)
+{
+  uint32_t euid;
+  bool     admin;
+
+  caller(&euid, &admin);
+  return admin;
+}
+
+/* --- files (the store worker, or any thread of the module's: root) ------------- */
+
+static bool read_var(const char *name, char *out, size_t size)
+{
+  long length = 0;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), name, out, (long)size - 1, 0L, 3L, &length) !=
+        NULL ||
+      length <= 0) {
+    out[0] = '\0';
+    return false;
+  }
+  out[length] = '\0';
+  return true;
+}
+
+/* A whole small file (OS_File 17, then 16), NUL-ended: its length, or -1. */
+static long read_file(const char *path, char *buf, long size)
+{
+  long type = 0, length = 0;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, path, &type, &length) != NULL ||
+      type != 1 || length >= size)
+    return -1;
+  if (_swix(OS_File, _INR(0, 3), 16L, path, buf, 0L) != NULL)
+    return -1;
+  buf[length] = 0;
+  return length;
+}
+
+/* A RISC OS name to the VFS's (FS::Disc.$.a.b -> /FS/Disc/a/b), as the
+ * Bluetooth module's c.store posix_name does, the canonical name in the
+ * RMA since FileSwitch checks the buffer is the caller's. */
+static bool posix_name(const char *riscos, char *out, size_t size)
+{
+  char       *canonical = malloc(512);
+  const char *colons, *dollar, *p;
+  size_t      used;
+  bool        ok = false;
+
+  if (canonical == NULL)
+    return false;
+  if (_swix(OS_FSControl, _INR(0, 5), 37L, riscos, canonical, 0L, 0L, 512L) == NULL &&
+      (colons = strstr(canonical, "::")) != NULL && (dollar = strstr(colons, ".$")) != NULL) {
+    used = (size_t)snprintf(out, size, "/%.*s/%.*s", (int)(colons - canonical), canonical,
+                            (int)(dollar - colons - 2), colons + 2);
+    for (p = dollar + 2; *p != '\0' && used + 2 < size; p++)
+      out[used++] = *p == '.' ? '/' : *p == '/' ? '.' : *p;
+    out[used] = '\0';
+    ok = used + 2 < size;
+  }
+  free(canonical);
+  return ok;
+}
+
+/* <dir>.WiFi.<leaf> written whole: to <leaf>New first, owner-only, then
+ * renamed over <leaf> (POSIX rename through OS_Path 4, which replaces it;
+ * FileSwitch's Rename refuses a name that exists, so if the VFS name cannot
+ * be had the old file is deleted and FileSwitch renames). */
+static bool write_whole(const char *leaf, const char *text, size_t n)
+{
+  char             dir[DIR_MAX + 8], path[DIR_MAX + 24], temp[DIR_MAX + 28];
+  char             from[300], to[300];
+  _kernel_oserror *e;
+
+  snprintf(dir, sizeof dir, "%s.WiFi", machine_dir);
+  snprintf(path, sizeof path, "%s.%s", dir, leaf);
+  snprintf(temp, sizeof temp, "%s.%sNew", dir, leaf);
+  if ((e = _swix(OS_File, _INR(0, 1) | _IN(4), 8L, dir, 0L)) != NULL ||
+      (e = _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, temp, FILETYPE_TEXT, text, text + n)) !=
+        NULL) {
+    wifi_say("WiFi: cannot write %s: %s", temp, e->errmess);
+    return false;
+  }
+  (void)_swix(OS_File, _INR(0, 1) | _IN(5), 4L, temp, OWNER_RW);
+  if (posix_name(temp, from, sizeof from) && posix_name(dir, to, sizeof to)) {
+    size_t at = strlen(to);
+    snprintf(to + at, sizeof to - at, "/%s", leaf);
+    if (_swix(OS_Path, _INR(0, 2), 4L, from, to) == NULL)
+      return true;
+  }
+  (void)_swix(OS_File, _INR(0, 1), 6L, path);
+  if ((e = _swix(OS_FSControl, _INR(0, 2), 25L, temp, path)) != NULL) {
+    wifi_say("WiFi: cannot rename %s to %s: %s", temp, path, e->errmess);
+    return false;
+  }
+  return true;
+}
+
+/* The machine's files read, once their directory is known; the old
+ * Choices ones taken into them if they do not exist yet. */
+static void load(void)
+{
+  static char  text[TEXT_MAX];
+  static known_list_t got;
+  char         path[DIR_MAX + 24];
+  long         n, s;
+  bool         migrated = false;
+
+  if (loaded)
+    return;
+  if (!read_var("Boot$ChoicesRW", machine_dir, sizeof machine_dir) &&
+      !read_var("Choices$Dir", machine_dir, sizeof machine_dir))
+    return;                                 /* !Boot has not set Choices yet */
+  known_init(&got);
+  snprintf(path, sizeof path, "%s.WiFi.Networks", machine_dir);
+  if ((n = read_file(path, text, sizeof text)) >= 0)
+    (void)known_parse(&got, text, (size_t)n, false);
+  snprintf(path, sizeof path, "%s.WiFi.Settings", machine_dir);
+  if ((s = read_file(path, text, sizeof text)) >= 0)
+    known_parse_settings(&got, text, (size_t)s);
+  if (n < 0 && s < 0) {
+    long on = read_file("Choices:WiFi.Networks", text, sizeof text);
+    if (on >= 0) {
+      (void)known_parse(&got, text, (size_t)on, true);
+      migrated = true;
+    }
+    if ((on = read_file("Choices:WiFi.Settings", text, sizeof text)) >= 0) {
+      known_parse_settings(&got, text, (size_t)on);
+      migrated = true;
+    }
+  }
+  take(&list_lock_word);
+  list = got;
+  loaded = true;
+  if (migrated)
+    __atomic_add_fetch(&wanted, 1u, __ATOMIC_ACQ_REL);
+  give(&list_lock_word);
+  memset(&got, 0, sizeof got);
+  wifi_say("WiFi: %u remembered network%s %s %s.WiFi%s", list.count, list.count == 1 ? "" : "s",
+           n >= 0 || s >= 0 ? "read from" : migrated ? "taken from Choices:WiFi for" : "(none yet) for",
+           machine_dir, list.autojoin ? "" : "; AutoJoin is off");
+}
+
+/* Whatever has changed, written. */
+static void flush(void)
+{
+  static char  text[TEXT_MAX];
+  static char  settings[32];
+  uint32_t     want;
+  size_t       n, s;
+  unsigned     count;
+  bool         ok;
+
+  take(&list_lock_word);
+  want = wanted;
+  if (want == written) {
+    give(&list_lock_word);
+    return;
+  }
+  n = known_text(&list, text, sizeof text);
+  s = known_settings_text(&list, settings, sizeof settings);
+  count = list.count;
+  give(&list_lock_word);
+  ok = (n > 0 || count == 0) && write_whole("Networks", text, n) &&
+       write_whole("Settings", settings, s);
+  memset(text, 0, sizeof text);
+  __atomic_store_n(&write_failed, !ok, __ATOMIC_RELEASE);
+  __atomic_store_n(&written, want, __ATOMIC_RELEASE);
+  (void)_swix(OS_Futex, _INR(0, 2), FUTEX_WAKE_SHARED, &written, 0x7FFFFFFFL);
+}
+
+/* Read if not yet, and write what has changed: on a root thread of the
+ * module's (the store worker; the chip's worker before the boot join). */
+void networks_load_now(void)
+{
+  take(&io_lock_word);
+  load();
+  if (loaded)
+    flush();
+  give(&io_lock_word);
+  /* Whoever waits (ready, changed) looks again: read, written, or still
+   * nowhere to keep them. */
+  (void)_swix(OS_Futex, _INR(0, 2), FUTEX_WAKE_SHARED, &written, 0x7FFFFFFFL);
+}
+
+_kernel_oserror *wifi_store_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *wifi_store_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  networks_load_now();
+  return NULL;
+}
+
+static void wake(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  else
+    networks_load_now();                    /* no worker: on the caller's thread */
+}
+
+/* Sleeps until written reaches gen, or limit_cs has gone. */
+static void wait_written(uint32_t gen, long limit_cs)
+{
+  long start = wifi_now_cs();
+
+  for (;;) {
+    uint32_t now = __atomic_load_n(&written, __ATOMIC_ACQUIRE);
+    long     gone = wifi_now_cs() - start;
+    if ((int32_t)(now - gen) >= 0 || gone >= limit_cs)
+      return;
+    if (_swix(OS_Futex, _INR(0, 3), FUTEX_WAIT_SHARED, &written, (long)now,
+              (limit_cs - gone) * 10000000L) != NULL)
+      (void)_swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, 10000000L);
+  }
+}
+
+/* The files read, if they can be, before a SWI answers from the list. */
+static void ready(void)
+{
+  char dir[DIR_MAX];
+
+  if (loaded)
+    return;
+  /* Before !Boot has set Choices there is nothing to read, and nothing
+   * waits for it. */
+  if (!read_var("Boot$ChoicesRW", dir, sizeof dir) && !read_var("Choices$Dir", dir, sizeof dir))
+    return;
+  wake();
+  if (worker != 0) {
+    long start = wifi_now_cs();
+    while (!loaded && wifi_now_cs() - start < 200)
+      wait_written(__atomic_load_n(&written, __ATOMIC_ACQUIRE) + 1u, 20);
+  }
+}
+
+/* A change made under the lock: written now, and the caller told if not. */
+static _kernel_oserror *changed(void)
+{
+  uint32_t gen = __atomic_add_fetch(&wanted, 1u, __ATOMIC_ACQ_REL);
+
+  give(&list_lock_word);
+  wake();
+  wait_written(gen, 300);
+  if ((int32_t)(__atomic_load_n(&written, __ATOMIC_ACQUIRE) - gen) >= 0 &&
+      __atomic_load_n(&write_failed, __ATOMIC_ACQUIRE))
+    return &err_nowhere;
+  return NULL;
+}
+
+/* --- for the module ---------------------------------------------------------------- */
+
+void networks_start(void *pw)
+{
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, wifi_store_entry, pw, "WiFi store", -1L,
+            &worker) != NULL)
+    worker = 0;
+}
+
+void networks_final(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  take(&list_lock_word);
+  memset(&list, 0, sizeof list);            /* no PMKs left in freed workspace */
+  give(&list_lock_word);
+}
+
+/* The desktop is starting, so Choices is set: read now (c.module). */
+void networks_choices_set(void)
+{
+  if (!loaded)
+    wake();
+}
+
+/* The networks to join automatically, in order (flag bit 0), copied for
+ * the boot join: how many; *autojoin the AutoJoin setting. */
+unsigned networks_auto(known_net_t *out, unsigned max, bool *autojoin)
+{
+  unsigned n = 0;
+
+  take(&list_lock_word);
+  for (unsigned i = 0; i < list.count && n < max; i++)
+    if (list.net[i].flags & KNOWN_AUTO)
+      out[n++] = list.net[i];
+  *autojoin = list.autojoin;
+  give(&list_lock_word);
+  return n;
+}
+
+bool networks_loaded(void)
+{
+  return loaded;
+}
+
+/* WiFi_Join R2 bit 1: the kept PMK for a name. */
+_kernel_oserror *networks_pmk(const char *name, uint8_t pmk[32])
+{
+  int i;
+
+  ready();
+  take(&list_lock_word);
+  i = known_find(&list, name);
+  if (i >= 0)
+    memcpy(pmk, list.net[i].pmk, 32);
+  give(&list_lock_word);
+  return i < 0 ? &err_unknown : NULL;
+}
+
+/* A name from a caller, bounded. */
+static _kernel_oserror *name_from(long r, char out[KNOWN_NAME_MAX + 1])
+{
+  const char *s = (const char *)(intptr_t)r;
+  size_t      n = 0;
+
+  if (s == NULL)
+    return &err_name;
+  while (n <= KNOWN_NAME_MAX && s[n] != 0)
+    n++;
+  if (n == 0 || n > KNOWN_NAME_MAX)
+    return &err_name;
+  memcpy(out, s, n);
+  out[n] = 0;
+  return known_name_ok(out) ? NULL : &err_name;
+}
+
+/* WiFi_Networks (&81CD0). */
+_kernel_oserror *networks_swi(_kernel_swi_regs *r)
+{
+  char             name[KNOWN_NAME_MAX + 1];
+  uint32_t         euid;
+  bool             admin;
+  int              i;
+  _kernel_oserror *e;
+
+  ready();
+  caller(&euid, &admin);
+  switch (r->r[0]) {
+  case 0: {                                 /* enumerate */
+    wifi_known_t k;
+    long         at = r->r[1];
+    take(&list_lock_word);
+    if (at < 0 || (unsigned long)at >= list.count) {
+      give(&list_lock_word);
+      r->r[1] = -1;
+      return NULL;
+    }
+    if ((size_t)r->r[3] < sizeof k) {
+      give(&list_lock_word);
+      return &err_buffer;
+    }
+    memset(&k, 0, sizeof k);
+    memcpy(k.name, list.net[at].name, sizeof list.net[at].name);
+    k.uid = list.net[at].uid;
+    k.flags = list.net[at].flags;
+    give(&list_lock_word);
+    memcpy((void *)(intptr_t)r->r[2], &k, sizeof k);
+    r->r[1] = at + 1;
+    return NULL;
+  }
+  case 1: {                                 /* remember */
+    uint8_t pmk[32];
+    if ((e = name_from(r->r[1], name)) != NULL)
+      return e;
+    if (r->r[3] & 2)
+      memcpy(pmk, (const void *)(intptr_t)r->r[2], 32);
+    else if ((e = join_make_pmk(name, (const char *)(intptr_t)r->r[2], pmk)) != NULL)
+      return e;
+    if (!loaded)
+      return &err_nowhere;
+    take(&list_lock_word);
+    i = known_remember(&list, name, pmk, euid, (uint32_t)r->r[3] & KNOWN_FLAGS);
+    memset(pmk, 0, sizeof pmk);
+    if (i < 0) {
+      give(&list_lock_word);
+      return i == -1 ? &err_full : &err_name;
+    }
+    return changed();
+  }
+  case 2:                                   /* forget */
+  case 5:                                   /* set flags */
+    if ((e = name_from(r->r[1], name)) != NULL)
+      return e;
+    if (!loaded)
+      return &err_nowhere;
+    take(&list_lock_word);
+    if ((i = known_find(&list, name)) < 0) {
+      give(&list_lock_word);
+      return &err_unknown;
+    }
+    if (!known_permitted(r->r[0] == 2 ? KNOWN_OP_FORGET : KNOWN_OP_FLAGS, &list.net[i], euid,
+                         admin)) {
+      give(&list_lock_word);
+      return &err_owner;
+    }
+    if (r->r[0] == 2)
+      (void)known_forget(&list, name);
+    else
+      (void)known_set_flags(&list, name, (uint32_t)r->r[2]);
+    return changed();
+  case 3:                                   /* move */
+    if ((e = name_from(r->r[1], name)) != NULL)
+      return e;
+    if (!known_permitted(KNOWN_OP_MOVE, NULL, euid, admin))
+      return &err_admin;
+    if (!loaded)
+      return &err_nowhere;
+    take(&list_lock_word);
+    if (!known_move(&list, name, r->r[2] < 0 ? 0u : (unsigned)r->r[2])) {
+      give(&list_lock_word);
+      return &err_unknown;
+    }
+    return changed();
+  case 4:                                   /* AutoJoin */
+    if (r->r[1] == 0 || r->r[1] == 1) {
+      if (!known_permitted(KNOWN_OP_AUTOJOIN, NULL, euid, admin))
+        return &err_admin;
+      if (!loaded)
+        return &err_nowhere;
+      take(&list_lock_word);
+      list.autojoin = r->r[1] == 1;
+      return changed();                     /* R1 stays the value set */
+    }
+    r->r[1] = __atomic_load_n(&list.autojoin, __ATOMIC_ACQUIRE) ? 1 : 0;
+    return NULL;
+  default:
+    return &err_reason;
+  }
+}
+
+/* *WiFiTest: the line format and the permission rules on a list of the
+ * test's own (never the machine's), so it gives the same answer every
+ * time it is run (self-tests run at boot and again from the prompt). */
+bool networks_selftest(void)
+{
+  static known_list_t t;
+  static char         text[512];
+  static const char   old[] =
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f My Cafe\n"
+    "zz bad line\n";
+  uint8_t pmk[32];
+  size_t  n;
+  bool    ok;
+
+  known_init(&t);
+  ok = known_parse(&t, old, sizeof old - 1, false) == 1 && strcmp(t.net[0].name, "My Cafe") == 0 &&
+       t.net[0].uid == 0 && t.net[0].flags == KNOWN_AUTO && t.net[0].pmk[31] == 0x1F;
+  memset(pmk, 0xA5, sizeof pmk);
+  ok = ok && known_remember(&t, "Home 5G", pmk, 1001, 0) == 1 && known_move(&t, "Home 5G", 0) &&
+       strcmp(t.net[0].name, "Home 5G") == 0;
+  n = known_text(&t, text, sizeof text);
+  known_init(&t);
+  ok = ok && n > 0 && known_parse(&t, text, n, false) == 2 && t.net[0].uid == 1001 &&
+       t.net[0].flags == 0 && t.net[1].flags == KNOWN_AUTO;
+  ok = ok && known_permitted(KNOWN_OP_FORGET, &t.net[0], 1001, false) &&
+       !known_permitted(KNOWN_OP_FORGET, &t.net[0], 1002, false) &&
+       known_permitted(KNOWN_OP_FORGET, &t.net[0], 1002, true) &&
+       !known_permitted(KNOWN_OP_MOVE, NULL, 1001, false) &&
+       !known_permitted(KNOWN_OP_OFF, NULL, 1001, false);
+  memset(&t, 0, sizeof t);
+  memset(text, 0, sizeof text);
+  return ok;
+}
