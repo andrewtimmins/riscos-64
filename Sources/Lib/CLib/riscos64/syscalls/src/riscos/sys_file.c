@@ -99,6 +99,12 @@ static void kstat_of(const unsigned char *b, struct kstat *st)
 	st->st_uid = uid;
 	st->st_gid = gid;
 	st->st_size = (off_t)size;
+	{
+		/* +104: a character device's number (Kernel h.ospath STAT_RDEV). */
+		uint32_t rdev;
+		memcpy(&rdev, b + 104, 4);
+		st->st_rdev = rdev;
+	}
 	st->st_blksize = 4096;
 	st->st_blocks = (blkcnt_t)((size + 511) / 512);
 	st->st_atime_sec = t[0]; st->st_atime_nsec = t[1];
@@ -370,8 +376,18 @@ static long io_control(long fd, unsigned long request, void *arg)
 	case TIOCSPGRP:
 		/* Its foreground group, for its own session only (5). */
 		return descriptor(D_TERMINAL, fd, 5, *(int *)arg, NULL);
-	default:
-		return -ENOTTY;
+	default: {
+		/* A DRM device's (the V3D module's): the request and its block
+		 * as they are, Linux's (V3D_DRM 0).  Anything else knows no
+		 * other request. */
+		long r[10];
+		if ((h = __riscos_socket_handle(fd, &source)) < 0)
+			return h == -ENOTSOCK ? -ENOTTY : h;
+		if (source != RISCOS_V3D_SOURCE) return -ENOTTY;
+		__riscos_regs(r);
+		r[0] = 0; r[1] = h; r[2] = (long)(unsigned)request; r[3] = (long)arg;
+		return __riscos_call(V3D_DRM, r);
+	}
 	}
 }
 
