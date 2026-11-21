@@ -23,9 +23,12 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -D_DEFAULT_SOURCE
 
-all: work/screentest work/nettest
+all: work/screentest work/nettest work/netshots
 	./work/screentest
 	./work/nettest
+	@mkdir -p work/shots
+	./work/netshots
+	python3 -I netrender work/shots
 
 work/inc/screenfiles.h: ../h/screenfiles
 	@mkdir -p work/inc
@@ -42,6 +45,15 @@ work/inc/netfiles.h: ../h/netfiles
 
 work/nettest: nettest.c ../c/netfiles work/inc/netfiles.h
 	$(CC) $(CFLAGS) -o $@ nettest.c -x c ../c/netfiles
+
+# The page's sections (c.netlayout) laid out here and drawn to
+# work/shots/*.png by netrender, to be looked at.
+work/inc/netpage.h: ../h/netpage
+	@mkdir -p work/inc
+	cp $< $@
+
+work/netshots: netshots.c ../c/netlayout ../c/netfiles work/inc/netpage.h work/inc/netfiles.h
+	$(CC) $(CFLAGS) -o $@ netshots.c -x c ../c/netlayout -x c ../c/netfiles
 
 clean:
 	rm -rf work
