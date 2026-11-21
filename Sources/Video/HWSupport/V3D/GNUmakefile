@@ -29,7 +29,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module riscos vc4_bo vc4_v3d selftest qpu test2d shaders2d engine testengine drm
+SOURCES  := module riscos vc4_bo vc4_v3d selftest qpu test2d shaders2d engine testengine drm timing
 LINUX    := vc4_validate vc4_validate_shaders vc4_render_cl vc4_gem vc4_irq
 OBJECTS  := $(OBJ)/V3DHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES) $(LINUX)))
 
