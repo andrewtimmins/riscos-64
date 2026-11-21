@@ -28,6 +28,7 @@
  *
  * Built against the SDK and libdrm (V3D test/GNUmakefile). */
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
