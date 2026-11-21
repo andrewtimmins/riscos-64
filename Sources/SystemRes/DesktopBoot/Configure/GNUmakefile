@@ -25,7 +25,7 @@ WIFI     := ../../../Networking/WiFi
 BT       := ../../../HWSupport/Bluetooth
 TRYBOOT  := ../../../Programmer/TryBoot
 
-.PHONY: all clean
+.PHONY: all clean test
 .SECONDARY:
 
 all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
@@ -38,7 +38,11 @@ $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(SDK_LIBC)
+$(WORK)/inc/screenfiles.h: h/screenfiles
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/screenfiles.h $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -52,8 +56,8 @@ $(WORK)/res/WindowSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 # A page: its source directory (1), its C file (2) and the name it is
 # published under in RO800Hook.Res.Configure (3).
 define page
-$(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/plugin.o $(SDK_LIBC)
-	$(CC) $(SDK_LDFLAGS) -o $$@ $(OBJ)/$(2).o $(OBJ)/plugin.o
+$(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/plugin.o $(EXTRA_$(1)) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $$@ $(OBJ)/$(2).o $(OBJ)/plugin.o $(EXTRA_$(1))
 
 $(OUT)/!$(3)/!RunImage,e1f: $(WORK)/$(1).elf $(WORK)/res/$(1)/Templates $(1)/!Run,feb $(1)/Messages
 	@mkdir -p $(OUT)/!$(3)
@@ -79,6 +83,9 @@ $(eval $(call page,VNCSetup,vncsetup,VNCSetup))
 # place on 8.00 as the Users page takes Lock's (above; Andy, 19/11/2026),
 # with 5.30 Screen's own icon, co_screen (HardDisc4 RO500Hook's !ScrnSetup
 # CoSprites, copied in iconsdone).
+# c.screenfiles: the text of the files it writes, which test.screentest
+# checks on this computer ("gmake test").
+EXTRA_DisplaySetup := $(OBJ)/screenfiles.o
 $(eval $(call page,DisplaySetup,displaysetup,ScrnSetup))
 # The disc manager is the Discs page, published as !DiscSetup, in 5.30
 # Discs' place on 8.00 as the Users page takes Lock's (Andy, 20/11/2026:
@@ -138,6 +145,10 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done
 	rm -rf $(OUT)/!UsersSetup           # where an older build put the Users page
 	touch $@
+
+# The Screen page's files, built and checked on this computer.
+test:
+	$(MAKE) -C test
 
 -include $(wildcard $(OBJ)/*.d)
 
