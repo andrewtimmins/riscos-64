@@ -52,6 +52,14 @@
  * SWI chunk (OS_Descriptor 20 and 25 to 27; Kernel h.descriptor). */
 #define RISCOS_SOCKET_SOURCE 0x41200
 
+/* The V3D module's DRM device, /dev/dri/renderD128 (Doc.Plans.GPU, "DRM
+ * device for Mesa"): its descriptors are source &81C80, its errors
+ * &81C80 plus Linux's errno, and V3D_DRM (&81C8E) takes an ioctl (0), a
+ * map (1: MMAP_BO's offset checked, the BO's address back) and the
+ * question whether a range is a BO's (3, for munmap). */
+#define RISCOS_V3D_SOURCE 0x81C80
+#define V3D_DRM           0x81C8E
+
 /* Issues SWI number with R0 to R9 in and out of r; returns the flags. */
 hidden unsigned long __riscos_swi(unsigned long number, long r[10]);
 
