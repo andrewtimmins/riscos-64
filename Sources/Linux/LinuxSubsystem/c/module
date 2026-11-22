@@ -1,0 +1,447 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* LinuxSubsystem: static Linux AArch64 programs, as members of !Unix
+ * (Doc.Plans.LinuxBinaries 7; the ReadMe beside this).
+ *
+ * It registers the subsystem "Linux" with the kernel (OS_Subsystem 0,
+ * Kernel h.subsystem), naming its helper, which the kernel then loads
+ * into every task it claims as a Linux program.  Every Linux system call
+ * such a task makes comes to linux_syscall here, at EL1, on the calling
+ * thread.  Each is counted, traced if asked, and sent on to the helper in
+ * the task (helper c.helper), which answers it at EL0 with CLib's own
+ * translation of Linux's calls: the program's registers are saved on its
+ * stack, below SP (Linux's AArch64 ABI has no red zone), and the helper
+ * puts them back with OS_Subsystem 7 when it has the answer.  Only
+ * rt_sigreturn is answered here, by sending the task to the helper's
+ * restorer with SP unchanged, which is where the signal frame is.
+ *
+ * SMP-safe: the counts are atomic, the trace list is a handful of words
+ * written under a spinlock of its own and read without it. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "resourcefiles.h"
+#include "stdio.h"
+#include "string.h"
+#include "subsystem.h"
+#include "swis.h"
+
+#include "LinuxSubsystemHdr.h"
+
+const void *Resources(void);
+
+#define TEST_PROGRAM "Resources:$.Resources.LinuxSubsystem.LinuxTest"
+#define HELPER_NAME  "/Resources/Resources/LinuxSubsystem/Helper"
+
+#define SYS_rt_sigreturn 139
+#define SYSCALLS         512u          /* Linux's numbers run to about 460 */
+#define TRACED_MAX       8u
+#define UNANSWERED_MAX   32u
+
+#define EFAULT 14
+#define ENOSYS 38
+
+#define HELPER_MAGIC 0x504C484Cu       /* helper c.helper */
+typedef struct {
+  uint32_t magic, version;
+  uint64_t dispatch, restorer, base, end;
+} helper_table_t;
+
+/* The exception frame, as the kernel hands it (Kernel h.subsystem). */
+typedef struct {
+  uint64_t x[31];
+  uint64_t sp, elr, spsr, esr, far;
+} frame_t;
+
+static messages_t messages = MESSAGES_INIT("Resources:$.Resources.LinuxSubsystem.Messages");
+
+static subsystem_block_t          block;
+static const subsystem_kernel_t  *kernel;
+static uint32_t                   handle;
+
+static volatile uint64_t calls[SYSCALLS], calls_other, calls_total;
+static volatile uint32_t traced[TRACED_MAX];
+static volatile uint32_t trace_lock;
+static struct {
+  uint32_t task, number;
+} unanswered[UNANSWERED_MAX];
+static volatile uint64_t unanswered_count[SYSCALLS];
+static volatile uint32_t unanswered_lock;
+
+static void spin(volatile uint32_t *l)
+{
+  while (__atomic_exchange_n(l, 1u, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(l, __ATOMIC_RELAXED) != 0)
+      __asm__ volatile("yield");
+}
+
+static void unspin(volatile uint32_t *l)
+{
+  __atomic_store_n(l, 0u, __ATOMIC_RELEASE);
+}
+
+static void logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void logf(const char *fmt, ...)
+{
+  char    line[200];
+  va_list args;
+
+  if (kernel == NULL)
+    return;
+  va_start(args, fmt);
+  vsnprintf(line, sizeof line, fmt, args);
+  va_end(args);
+  kernel->log(line);
+}
+
+static bool is_traced(uint32_t task)
+{
+  for (unsigned i = 0; i < TRACED_MAX; i++)
+    if (traced[i] == task && task != 0)
+      return true;
+  return false;
+}
+
+/* --- the system call entry (Kernel h.subsystem) ---------------------------- */
+
+uint64_t linux_syscall(void *frame_pointer, uint64_t r12);
+uint64_t linux_syscall(void *frame_pointer, uint64_t r12)
+{
+  frame_t       *f = frame_pointer;
+  uint64_t       n = f->x[8], sp, at, saved[34];
+  helper_table_t helper;
+  uint32_t       task = kernel->task();
+
+  (void)r12;
+  __atomic_add_fetch(&calls_total, 1, __ATOMIC_RELAXED);
+  if (n < SYSCALLS)
+    __atomic_add_fetch(&calls[n], 1, __ATOMIC_RELAXED);
+  else
+    __atomic_add_fetch(&calls_other, 1, __ATOMIC_RELAXED);
+  if (is_traced(task))
+    logf("LinuxSubsystem: task %u: call %lu (&%lX, &%lX, &%lX, &%lX, &%lX, &%lX) at &%lX",
+         (unsigned)task, (unsigned long)n, (unsigned long)f->x[0], (unsigned long)f->x[1],
+         (unsigned long)f->x[2], (unsigned long)f->x[3], (unsigned long)f->x[4],
+         (unsigned long)f->x[5], (unsigned long)f->elr - 4);
+
+  if (!kernel->copy_in(&helper, kernel->data(), sizeof helper) || helper.magic != HELPER_MAGIC)
+    return (uint64_t)-ENOSYS;               /* no helper attached: nothing can answer */
+
+  /* rt_sigreturn: the frame is at SP, which the helper's restorer hands
+   * to OS_Signal 7 as it is. */
+  if (n == SYS_rt_sigreturn) {
+    f->elr = helper.restorer;
+    return SUBSYSTEM_FRAME_SET;
+  }
+
+  /* Everything else: to the helper, with the program's registers saved
+   * below its SP. */
+  sp = kernel->user_sp();
+  at = (sp - sizeof saved) & ~(uint64_t)15;
+  memcpy(saved, f->x, sizeof f->x);
+  saved[31] = sp;
+  saved[32] = f->elr;
+  saved[33] = f->spsr;
+  if (!kernel->copy_out(at, saved, sizeof saved))
+    return (uint64_t)-EFAULT;
+  f->x[0] = at;
+  f->elr = helper.dispatch;
+  kernel->set_user_sp(at);
+  return SUBSYSTEM_FRAME_SET;
+}
+
+/* As a task that had the subsystem is freed: its trace, if any, ends. */
+void linux_task_end(uint64_t task, uint64_t r12);
+void linux_task_end(uint64_t task, uint64_t r12)
+{
+  (void)r12;
+  spin(&trace_lock);
+  for (unsigned i = 0; i < TRACED_MAX; i++)
+    if (traced[i] == (uint32_t)task)
+      traced[i] = 0;
+  unspin(&trace_lock);
+  spin(&unanswered_lock);
+  for (unsigned i = 0; i < UNANSWERED_MAX; i++)
+    if (unanswered[i].task == (uint32_t)task)
+      unanswered[i].task = 0;
+  unspin(&unanswered_lock);
+}
+
+/* --- SWIs ------------------------------------------------------------------- */
+
+static const char *subsystem_of(long task)
+{
+  long        h = 0;
+  const char *name = "";
+
+  if (_swix(OS_Subsystem, _INR(0, 1) | _OUTR(0, 1), 3L, task, &h, &name) != NULL || h == 0)
+    return "";
+  return name;
+}
+
+/* Attach: the helper, at its start, says where its table is. */
+static _kernel_oserror *attach(_kernel_swi_regs *r)
+{
+  helper_table_t helper;
+  uint64_t       at = (uint64_t)(unsigned long)r->r[0];
+
+  if (strcmp(subsystem_of(0), "Linux") != 0)
+    return messages_error(&messages, 0x81F80, "NotLinux:Only a Linux task's helper may attach",
+                          NULL, NULL);
+  if (!kernel->copy_in(&helper, at, sizeof helper) || helper.magic != HELPER_MAGIC ||
+      helper.version != 1)
+    return messages_error(&messages, 0x81F81, "BadHelper:Not LinuxSubsystem's helper", NULL,
+                          NULL);
+  kernel->set_data(at);
+  return NULL;
+}
+
+/* Unanswered: the helper found no answer for call R0 (ENOSYS).  Counted,
+ * and said in the log once for each task and call. */
+static void note_unanswered(uint32_t number)
+{
+  uint32_t task = kernel->task();
+  bool     said = false;
+  int      room = -1;
+
+  if (number < SYSCALLS)
+    __atomic_add_fetch(&unanswered_count[number], 1, __ATOMIC_RELAXED);
+  spin(&unanswered_lock);
+  for (unsigned i = 0; i < UNANSWERED_MAX; i++) {
+    if (unanswered[i].task == task && unanswered[i].number == number)
+      said = true;
+    else if (unanswered[i].task == 0 && room < 0)
+      room = (int)i;
+  }
+  if (!said && room >= 0) {
+    unanswered[room].task = task;
+    unanswered[room].number = number;
+  }
+  unspin(&unanswered_lock);
+  if (!said)
+    logf("LinuxSubsystem: task %u asked for Linux system call %u, which is not answered yet "
+         "(ENOSYS)", (unsigned)task, (unsigned)number);
+}
+
+/* SelfTest: the module's own checks; R0 the number that failed.  Each can
+ * be run any number of times (the kernel runs it at boot and from
+ * *SelfTest). */
+static unsigned failures;
+
+static void check(bool ok, const char *what)
+{
+  logf("self-test: %s: LinuxSubsystem: %s", ok ? "ok" : "FAILED", what);
+  if (!ok)
+    failures++;
+}
+
+static long self_test(void)
+{
+  long             next = 0, tasks = 0, code = -1, id = 0;
+  const char      *name = NULL;
+  bool             found = false;
+  uint64_t         before = calls_total;
+  _kernel_oserror *e;
+
+  failures = 0;
+  while (_swix(OS_Subsystem, _INR(0, 1) | _OUTR(0, 2), 2L, next, &next, &name, &tasks) == NULL &&
+         next != 0)
+    if ((uint32_t)next == handle && strcmp(name, "Linux") == 0)
+      found = true;
+  check(found, "OS_Subsystem 2 lists the subsystem Linux, this module's");
+  check(strcmp(subsystem_of(0), "") == 0, "OS_Subsystem 3 says the caller is native");
+  e = _swix(OS_Process, _INR(0, 2) | _OUTR(0, 1), 1L, TEST_PROGRAM, 1L, &code, &id);
+  if (e != NULL)
+    logf("self-test: LinuxSubsystem: LinuxTest did not start: %s", e->errmess);
+  check(e == NULL && code == 0,
+        "LinuxTest, a static Linux program (EI_OSABI 3, at &40_0000), is claimed, runs with "
+        "the helper, and its Linux system calls (getpid, uname, clock_gettime, openat, "
+        "write, mmap, rt_sigaction and a handler's return, kill, clone as fork, wait4) all "
+        "give Linux's answers, with every register but X0 kept");
+  if (e == NULL && code != 0)
+    logf("self-test: LinuxSubsystem: LinuxTest ended with %ld checks failed", code);
+  check(calls_total > before, "its system calls came through this module's entry");
+  return (long)failures;
+}
+
+_kernel_oserror *linux_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (swi_offset) {
+  case 0:
+    return attach(r);
+  case 1:
+    r->r[0] = self_test();
+    return NULL;
+  case 2:
+    note_unanswered((uint32_t)r->r[0]);
+    return NULL;
+  default:
+    return error_BAD_SWI;
+  }
+}
+
+/* --- commands --------------------------------------------------------------- */
+
+static void say(const char *line)
+{
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+static void status(void)
+{
+  char     line[160];
+  long     next = 0, tasks = 0;
+  const char *name = NULL;
+  bool     listed[SYSCALLS];
+  unsigned shown = 0;
+
+  while (_swix(OS_Subsystem, _INR(0, 1) | _OUTR(0, 2), 2L, next, &next, &name, &tasks) == NULL &&
+         next != 0)
+    if ((uint32_t)next == handle) {
+      snprintf(line, sizeof line, "Linux programs running: %ld", tasks);
+      say(line);
+    }
+  snprintf(line, sizeof line, "Linux system calls: %lu in all",
+           (unsigned long)calls_total);
+  say(line);
+  /* The most asked, ten at most, in order. */
+  memset(listed, 0, sizeof listed);
+  while (shown < 10) {
+    unsigned best = SYSCALLS;
+    for (unsigned i = 0; i < SYSCALLS; i++)
+      if (!listed[i] && calls[i] != 0 && (best == SYSCALLS || calls[i] > calls[best]))
+        best = i;
+    if (best == SYSCALLS)
+      break;
+    listed[best] = true;
+    snprintf(line, sizeof line, "  call %3u: %lu", best, (unsigned long)calls[best]);
+    say(line);
+    shown++;
+  }
+  shown = 0;
+  for (unsigned i = 0; i < SYSCALLS; i++)
+    if (unanswered_count[i] != 0) {
+      if (shown++ == 0)
+        say("Not answered yet (ENOSYS):");
+      snprintf(line, sizeof line, "  call %3u: %lu", i, (unsigned long)unanswered_count[i]);
+      say(line);
+    }
+}
+
+static _kernel_oserror *trace(const char *args)
+{
+  unsigned long task = 0;
+  const char   *p = args;
+  bool          on;
+
+  while (*p == ' ')
+    p++;
+  while (*p >= '0' && *p <= '9')
+    task = task * 10 + (unsigned long)(*p++ - '0');
+  while (*p == ' ')
+    p++;
+  if (task == 0 || task > 0xFFFFFFFFul ||
+      ((p[0] != 'o' && p[0] != 'O') || (p[1] != 'n' && p[1] != 'N' && p[1] != 'f' && p[1] != 'F')))
+    return messages_error(&messages, 0x81F82, "BadTrace:Syntax: *LinuxTrace <task> on|off",
+                          NULL, NULL);
+  on = p[1] == 'n' || p[1] == 'N';
+  spin(&trace_lock);
+  for (unsigned i = 0; i < TRACED_MAX; i++)
+    if (traced[i] == (uint32_t)task)
+      traced[i] = 0;
+  if (on)
+    for (unsigned i = 0; i < TRACED_MAX; i++)
+      if (traced[i] == 0) {
+        traced[i] = (uint32_t)task;
+        break;
+      }
+  unspin(&trace_lock);
+  return NULL;
+}
+
+_kernel_oserror *linux_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  (void)argc;
+  (void)pw;
+  switch (cmd_no) {
+  case CMD_LinuxStatus:
+    status();
+    return NULL;
+  case CMD_LinuxTrace:
+    return trace(arg_string);
+  default:
+    return NULL;
+  }
+}
+
+/* --- start and end ---------------------------------------------------------- */
+
+_kernel_oserror *linux_init(const char *tail, int podule, void *pw)
+{
+  _kernel_oserror *e;
+  long             h = 0, table = 0;
+
+  (void)tail;
+  (void)podule;
+  (void)pw;
+  resourcefiles_register(Resources());
+  memset(&block, 0, sizeof block);
+  memcpy(block.name, "Linux", 5);
+  block.version = SUBSYSTEM_VERSION;
+  block.syscall = (uint64_t)(uintptr_t)linux_syscall;
+  block.task_end = (uint64_t)(uintptr_t)linux_task_end;
+  block.r12 = (uint64_t)(uintptr_t)pw;
+  snprintf(block.helper, sizeof block.helper, "%s", HELPER_NAME);
+  e = _swix(OS_Subsystem, _INR(0, 1) | _OUTR(0, 1), 0L, &block, &h, &table);
+  if (e != NULL) {
+    resourcefiles_deregister(Resources());
+    return e;
+  }
+  handle = (uint32_t)h;
+  kernel = (const subsystem_kernel_t *)(uintptr_t)table;
+  logf("LinuxSubsystem: the subsystem Linux registered: static Linux AArch64 programs run, "
+       "their system calls answered by the helper %s", HELPER_NAME);
+  return NULL;
+}
+
+_kernel_oserror *linux_final(int fatal, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  e = _swix(OS_Subsystem, _INR(0, 1), 1L, (long)handle);
+  if (e != NULL)
+    return e;                               /* in use: the module stays */
+  kernel = NULL;
+  messages_close(&messages);
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void linux_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service_number, r, Resources());
+}
