@@ -1,0 +1,462 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* sound.c: 26- and 32-bit sound handlers, level 1 and level 2 of the 8-bit
+ * sound system (Sound_Configure R3 and R4, PRM 4-?; HWSupport.Sound.
+ * Sound0HAL s.Sound0, "Call Level2" and "Call Level1").
+ *
+ * A program that plays its own sound installs its own level 1 handler:
+ * a block whose first word is its fill code (hdr.Sound SoundLevel1FillPtr),
+ * which SoundDMA calls for every buffer, R12 the logical buffer, R10 its
+ * end, R11 the channels (the interleave), R8 the sample period, R6 the
+ * configuration (bit 31 set when it has changed), R9 the block, in IRQ
+ * mode with IRQs off, returning to R14.  A level 2 handler (the
+ * scheduler's place) is a block whose first word is its code, entered
+ * with R0 the code and R12 the block, before level 1.  Digital Symphony's
+ * module (ProRM) is one: without this, SoundDMA refused its handler as no
+ * native code ("Bad address", which its XSound_Configure ignored) and it
+ * played nothing (tsymph, 22/11/2026).
+ *
+ * SoundDMA calls native code on its own thread, and 32-bit code runs only
+ * in translated tasks (Doc.Interface.Desktop, rule 6).  So, as the host
+ * runs tickers (c.host), a task of its own runs the handlers: "Translate
+ * -sound", started the first time one is installed and kept.  What
+ * SoundDMA is given is a native handler of this module's (sound_level1_t,
+ * h.soundsys: the fill's address first), which for each buffer copies
+ * the logical buffer here, wakes the sound task, and waits at most a few
+ * buffers' time for it; the task copies the buffer into the shared area,
+ * runs the program's fill there holding the 32-bit world's lock, as all
+ * 32-bit module code runs, and copies it back.  A buffer the task has not
+ * done in time is left silent, as is one asked for while it is still on
+ * the last.  Only a handler in the shared 32-bit module area can be one,
+ * as for tickers: a program's own memory is in its own task.
+ *
+ * The 32-bit caller sees its own block as the handler: Sound_Configure's
+ * old R3 and R4 give back its address while this module's stands in for
+ * it, and a native handler's address (below 4 GB, h.soundsys
+ * sound_native_code) goes back and forth unchanged, so a program that
+ * puts back what it found puts back the native one. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "riscos.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+#include "arm.h"
+#include "area.h"
+#include "jit.h"
+#include "translator.h"
+
+#define FUTEX_WAIT_SHARED 0x100L
+#define FUTEX_WAKE_SHARED 0x101L
+#define SOUND_NIL         3u              /* hdr.Sound SoundSystemNIL */
+#define SOUND_BUF_MAX     (4096u + 128u)  /* SoundDMA's logical buffer */
+#define WAIT_FILL_NS      40000000L       /* a buffer's grace: 40 ms */
+#define START_TRIES       200u            /* 20 s for the task to start */
+
+/* SoundDMA's level 1 and level 2 (Sources.HWSupport.Sound h.soundsys). */
+typedef struct sound_level1 sound_level1_t;
+struct sound_level1 {
+  void (*fill)(sound_level1_t *level1, uint8_t *base, uint8_t *end, uint32_t interleave,
+               uint32_t period, uint32_t config);
+};
+typedef struct sound_level2 sound_level2_t;
+struct sound_level2 {
+  void (*dispatch)(sound_level2_t *level2);
+};
+
+static void proxy1_fill(sound_level1_t *level1, uint8_t *base, uint8_t *end, uint32_t interleave,
+                        uint32_t period, uint32_t config);
+static void proxy2_dispatch(sound_level2_t *level2);
+
+static sound_level1_t proxy1 = { proxy1_fill };
+static sound_level2_t proxy2 = { proxy2_dispatch };
+
+/* In this module's data, which every task and SoundDMA's thread see at
+ * the same address; the words waited on are shared futexes. */
+static struct {
+  uint32_t level1, level2;                /* the 32-bit blocks, 0 for none */
+  uint32_t task, ready;                   /* the sound task, and once it runs */
+  uint32_t starting;                      /* one asked for and not ready yet */
+  uint32_t posted, done;                  /* requests made and done (futexes) */
+  uint32_t which;                         /* 1 level 1, 2 level 2 */
+  uint32_t length, interleave, period, config;
+  uint32_t calls, late;                   /* for *Translate -status */
+  uint8_t  buf[SOUND_BUF_MAX];
+} snd;
+
+static void futex_wait_ns(uint32_t *w, uint32_t value, long ns)
+{
+  long r[10];
+  riscos_clear_regs(r);
+  r[0] = FUTEX_WAIT_SHARED;
+  r[1] = (long)(uintptr_t)w;
+  r[2] = (long)value;
+  r[3] = ns;
+  (void)riscos_swi(XOS_Bit | OS_Futex, r);
+}
+
+static void futex_wake(uint32_t *w)
+{
+  long r[10];
+  riscos_clear_regs(r);
+  r[0] = FUTEX_WAKE_SHARED;
+  r[1] = (long)(uintptr_t)w;
+  r[2] = 0x7FFFFFFF;
+  (void)riscos_swi(XOS_Bit | OS_Futex, r);
+}
+
+/* Hand the request in snd to the task and wait for it, at most
+ * WAIT_FILL_NS: whether it was done.  The wait is in slices of a quarter
+ * of that, never reading the clock: CNTVCT_EL0 traps at EL0 here, where
+ * the self-test calls this (kint63i, 22/11/2026: "undefined instruction"
+ * in *Translate -jittest, ESR EC &18). */
+static bool ask(uint32_t which)
+{
+  uint32_t n, d;
+
+  snd.which = which;
+  n = __atomic_add_fetch(&snd.posted, 1u, __ATOMIC_ACQ_REL);
+  futex_wake(&snd.posted);
+  for (unsigned k = 0; k < 4; k++) {
+    if ((d = __atomic_load_n(&snd.done, __ATOMIC_ACQUIRE)) == n)
+      return true;
+    futex_wait_ns(&snd.done, d, WAIT_FILL_NS / 4);
+  }
+  return __atomic_load_n(&snd.done, __ATOMIC_ACQUIRE) == n;
+}
+
+/* Whether the task is there and free for a request. */
+static bool idle(void)
+{
+  if (__atomic_load_n(&snd.ready, __ATOMIC_ACQUIRE) == 0)
+    return false;
+  return __atomic_load_n(&snd.posted, __ATOMIC_ACQUIRE) ==
+         __atomic_load_n(&snd.done, __ATOMIC_ACQUIRE);
+}
+
+/* SoundDMA's level 1, on its thread. */
+static void proxy1_fill(sound_level1_t *level1, uint8_t *base, uint8_t *end, uint32_t interleave,
+                        uint32_t period, uint32_t config)
+{
+  uint32_t length = (uint32_t)(end - base);
+
+  (void)level1;
+  if (__atomic_load_n(&snd.level1, __ATOMIC_ACQUIRE) == 0 || end <= base ||
+      length > SOUND_BUF_MAX)
+    return;
+  snd.calls++;
+  if (!idle()) {
+    snd.late++;
+    return;
+  }
+  memcpy(snd.buf, base, length);
+  snd.length = length;
+  snd.interleave = interleave;
+  snd.period = period;
+  snd.config = config;
+  if (ask(1))
+    memcpy(base, snd.buf, length);
+  else
+    snd.late++;
+}
+
+/* SoundDMA's level 2, on its thread. */
+static void proxy2_dispatch(sound_level2_t *level2)
+{
+  (void)level2;
+  if (__atomic_load_n(&snd.level2, __ATOMIC_ACQUIRE) == 0 || !idle())
+    return;
+  (void)ask(2);
+}
+
+/* ---- The sound task ------------------------------------------------------ */
+
+static bool in_area(uint32_t a, uint32_t n)
+{
+  return a >= AREA_BASE && a - AREA_BASE < AREA_SIZE && AREA_SIZE - (a - AREA_BASE) >= n;
+}
+
+/* One request: the handler's code run as Sound0HAL calls it, holding the
+ * 32-bit world's lock, in IRQ mode with IRQs off. */
+static void run(translator_t *t, uint32_t buffer)
+{
+  uint32_t regs[13] = { 0 }, block, code, depth;
+  bool     one = snd.which == 1;
+
+  block = __atomic_load_n(one ? &snd.level1 : &snd.level2, __ATOMIC_ACQUIRE);
+  if (block == 0 || (block & SOUND_NIL) != 0 || !in_area(block, 4))
+    return;
+  area_lock(t);
+  depth = area()->depth;
+  code = *(const uint32_t *)ptr32(block);
+  if ((code & SOUND_NIL) != 0 || !in_area(code, 4)) {
+    area_unlock(t);
+    return;
+  }
+  if (one) {
+    if (snd.length > SOUND_BUF_MAX) {
+      area_unlock(t);
+      return;
+    }
+    memcpy(ptr32(buffer), snd.buf, snd.length);
+    regs[6] = snd.config;
+    regs[8] = snd.period;
+    regs[9] = block;
+    regs[10] = buffer + snd.length;
+    regs[11] = snd.interleave;
+    regs[12] = buffer;
+  } else {
+    regs[0] = code;
+    regs[12] = block;
+  }
+  t->cpu.cpsr |= ARM_PSR_I;
+  (void)bridge_call(t, code, ARM_MODE_IRQ, regs);
+  t->cpu.cpsr &= ~ARM_PSR_I;
+  if (one)
+    memcpy(snd.buf, ptr32(buffer), snd.length);
+  area_relock(t, area_unlock_all(t) != 0 ? depth : 0);
+  area_unlock(t);
+}
+
+_Noreturn void sound_main(translator_t *t)
+{
+  uint32_t buffer;
+
+  area_lock(t);
+  buffer = area_claim(t, SOUND_BUF_MAX);
+  area_unlock(t);
+  snd.task = t->pid;
+  if (buffer != 0) {
+    __atomic_store_n(&snd.done, __atomic_load_n(&snd.posted, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&snd.ready, 1u, __ATOMIC_RELEASE);
+  }
+  __atomic_store_n(&snd.starting, 0u, __ATOMIC_RELEASE);
+  futex_wake(&snd.ready);
+  for (;;) {
+    uint32_t posted = __atomic_load_n(&snd.posted, __ATOMIC_ACQUIRE);
+    if (buffer == 0 || posted == __atomic_load_n(&snd.done, __ATOMIC_ACQUIRE)) {
+      futex_wait_ns(&snd.posted, posted, 1000000000L);
+      continue;
+    }
+    run(t, buffer);
+    __atomic_store_n(&snd.done, posted, __ATOMIC_RELEASE);
+    futex_wake(&snd.done);
+  }
+}
+
+/* The sound task started, not waited for.  The host task does this as it
+ * starts (c.host, host_main), so the two come into being together and
+ * last as long as the machine: the kernel's run self-test counts the
+ * processes before and after the translator's self-test, which would
+ * otherwise start this one in between (kint63i, 22/11/2026: "every
+ * process, node and open file was let go" FAILED). */
+static bool start(void)
+{
+  struct { uint32_t flags, group; uint64_t mask, signals; } attributes;
+  long r[10];
+
+  memset(&attributes, 0, sizeof attributes);
+  attributes.flags = 16u;                 /* nobody waits for it (PROCESS_ATTR_DETACHED) */
+  __atomic_store_n(&snd.ready, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&snd.starting, 1u, __ATOMIC_RELEASE);
+  riscos_clear_regs(r);
+  r[0] = 1;
+  r[1] = (long)"Translate -sound";
+  r[2] = 2;                               /* in the background */
+  r[4] = (long)&attributes;
+  if (riscos_swi(XOS_Bit | OS_Process, r) & RISCOS_FLAG_V) {
+    __atomic_store_n(&snd.starting, 0u, __ATOMIC_RELEASE);
+    return false;
+  }
+  return true;
+}
+
+void sound_start(void)
+{
+  if ((__atomic_load_n(&snd.ready, __ATOMIC_ACQUIRE) != 0 && translator_task_alive(snd.task)) ||
+      __atomic_load_n(&snd.starting, __ATOMIC_ACQUIRE) != 0)
+    return;
+  (void)start();
+}
+
+/* The sound task running; started if it is not (from a caller that may
+ * wait: a translated task in Sound_Configure). */
+static bool ensure(void)
+{
+  if (__atomic_load_n(&snd.ready, __ATOMIC_ACQUIRE) != 0 && translator_task_alive(snd.task))
+    return true;
+  /* One being started (by the host, start) is waited for; else one is
+   * started. */
+  if (__atomic_load_n(&snd.starting, __ATOMIC_ACQUIRE) == 0 && !start())
+    return false;
+  for (unsigned k = 0; k < START_TRIES; k++) {
+    if (__atomic_load_n(&snd.ready, __ATOMIC_ACQUIRE) != 0)
+      return true;
+    futex_wait_ns(&snd.ready, 0, 100000000L);
+  }
+  __atomic_store_n(&snd.starting, 0u, __ATOMIC_RELEASE);
+  return false;
+}
+
+/* ---- Sound_Configure from 32-bit code ------------------------------------ */
+
+static uint32_t native32(const void *p)
+{
+  uintptr_t a = (uintptr_t)p;
+  return (a >= 0x80000000u && a < 0x100000000ull) ? (uint32_t)a : 0u;
+}
+
+/* Whether value is a handler of 32-bit code's own for this module to
+ * stand in for: a block in the shared area. */
+static bool own_block(uint32_t value)
+{
+  return value != 0 && (value & SOUND_NIL) == 0 && in_area(value, 4);
+}
+
+uint32_t sound_configure_32(translator_t *t, uint32_t number, uint32_t r[10], uint32_t *error)
+{
+  uint32_t p1 = native32(&proxy1), p2 = native32(&proxy2);
+  uint32_t old1 = snd.level1, old2 = snd.level2, in3 = r[3], in4 = r[4], flags;
+  bool     mine3 = own_block(in3), mine4 = own_block(in4);
+
+  *error = 0;
+  if ((mine3 || mine4) && (p1 == 0 || p2 == 0 || !ensure())) {
+    *error = bridge_error(t, 0x1E6, "Sound handlers in 32-bit code cannot be run "
+                                    "(the translator's sound task could not be started)");
+    return 0;
+  }
+  /* Ours in place before SoundDMA can call it. */
+  if (mine3) {
+    __atomic_store_n(&snd.level1, in3, __ATOMIC_RELEASE);
+    r[3] = p1;
+  }
+  if (mine4) {
+    __atomic_store_n(&snd.level2, in4, __ATOMIC_RELEASE);
+    r[4] = p2;
+  }
+  flags = bridge_native_swi(t, number, r);
+  if (flags & 0x10000000u) {              /* V: as it was */
+    __atomic_store_n(&snd.level1, old1, __ATOMIC_RELEASE);
+    __atomic_store_n(&snd.level2, old2, __ATOMIC_RELEASE);
+    *error = r[0];
+    return flags;
+  }
+  /* Another handler put in place of ours: ours stands for nothing now. */
+  if (!mine3 && in3 != 0)
+    __atomic_store_n(&snd.level1, 0u, __ATOMIC_RELEASE);
+  if (!mine4 && in4 != 0)
+    __atomic_store_n(&snd.level2, 0u, __ATOMIC_RELEASE);
+  /* The old ones as the program knows them. */
+  if (r[3] == p1 && p1 != 0)
+    r[3] = old1;
+  if (r[4] == p2 && p2 != 0)
+    r[4] = old2;
+  if (t->trace)
+    trace_printf(t, "Translator: Sound_Configure: level 1 &%08X%s, level 2 &%08X%s\n", in3,
+                 mine3 ? " (run by the sound task)" : "", in4,
+                 mine4 ? " (run by the sound task)" : "");
+  return flags;
+}
+
+/* A module going: a handler in it stands for nothing (it no longer runs). */
+void sound_forget(uint32_t base, uint32_t size)
+{
+  uint32_t a;
+
+  if ((a = snd.level1) != 0 && a - base < size)
+    __atomic_store_n(&snd.level1, 0u, __ATOMIC_RELEASE);
+  if ((a = snd.level2) != 0 && a - base < size)
+    __atomic_store_n(&snd.level2, 0u, __ATOMIC_RELEASE);
+}
+
+void sound_status(char *line, size_t size)
+{
+  snprintf(line, size, "sound task %u%s; level 1 &%08X, level 2 &%08X; %u buffers asked for, "
+           "%u late", snd.task, snd.ready ? "" : " (not running)", snd.level1, snd.level2,
+           snd.calls, snd.late);
+}
+
+/* ---- The self-test (c.selftest), in a translated task ---------------------
+ *
+ * A level 1 handler as a program would install one, in the shared area:
+ * its fill writes &5A into every byte from R12 to R10, and R11 into the
+ * first; SoundDMA's call made as SoundDMA makes it (proxy1_fill, on this
+ * thread); the bytes come back.  Then the handler taken away again. */
+bool sound_selftest(translator_t *t, char *why, size_t size)
+{
+  static const uint32_t code[] = {
+    0xE3A0005Au,      /*    MOV   R0, #&5A           */
+    0xE1A0100Cu,      /*    MOV   R1, R12            */
+    0xE4C10001u,      /* 1  STRB  R0, [R1], #1       */
+    0xE151000Au,      /*    CMP   R1, R10            */
+    0x3AFFFFFCu,      /*    BLO   1                  */
+    0xE5CCB000u,      /*    STRB  R11, [R12]         */
+    0xE1A0F00Eu,      /*    MOV   PC, R14            */
+  };
+  uint32_t block, regs[10] = { 0 }, err = 0, was1;
+  uint8_t  buffer[64];
+  bool     ok = true;
+
+  area_lock(t);
+  block = area_claim(t, 4 + sizeof code);
+  area_unlock(t);
+  if (block == 0) {
+    snprintf(why, size, "no room in the shared area");
+    return false;
+  }
+  *(uint32_t *)ptr32(block) = block + 4;
+  memcpy(ptr32(block + 4), code, sizeof code);
+  jit_area_changed(&t->cpu, block, 4 + sizeof code);
+  was1 = snd.level1;
+  /* Installed as Sound_Configure would install it, without SoundDMA. */
+  if (!ensure()) {
+    snprintf(why, size, "the sound task did not start");
+    ok = false;
+  } else {
+    memset(buffer, 0, sizeof buffer);
+    __atomic_store_n(&snd.level1, block, __ATOMIC_RELEASE);
+    proxy1_fill(&proxy1, buffer + 8, buffer + 40, 4, 48, 0);
+    __atomic_store_n(&snd.level1, was1, __ATOMIC_RELEASE);
+    for (unsigned k = 0; k < sizeof buffer && ok; k++) {
+      uint8_t want = k < 8 || k >= 40 ? 0 : k == 8 ? 4 : 0x5A;
+      if (buffer[k] != want) {
+        snprintf(why, size, "byte %u is &%02X, not &%02X", k, buffer[k], want);
+        ok = false;
+      }
+    }
+  }
+  /* And Sound_Configure's mapping, with R0-R4 0 (nothing changed): the
+   * native handlers come back as they are, below 4 GB. */
+  if (ok) {
+    (void)sound_configure_32(t, 0x40140u | 0x20000u, regs, &err);
+    if (err != 0 || regs[3] == 0 || regs[3] == native32(&proxy1)) {
+      snprintf(why, size, "Sound_Configure 0,0,0,0,0 gave R3 &%08X%s", regs[3],
+               err != 0 ? " and an error" : "");
+      ok = false;
+    }
+  }
+  area_lock(t);
+  area_free(t, block);
+  area_unlock(t);
+  return ok;
+}
