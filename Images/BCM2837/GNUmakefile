@@ -98,6 +98,9 @@ TRANSLATOR := ../../Sources/Programmer/Translator
 TERMINAL := ../../Sources/Utilities/Terminal
 # Dash: POSIX's sh, /bin/sh, and *Sh (Sources.Utilities.Dash ReadMe).
 DASH     := ../../Sources/Utilities/Dash
+# LinuxSubsystem: static Linux AArch64 programs, as members of !Unix
+# (Doc.Plans.LinuxBinaries 7.6), after the C library its helper links.
+LINUXSS  := ../../Sources/Linux/LinuxSubsystem
 VDU      := ../../Sources/Video/Render/VDU
 SPREXTEND := ../../Sources/Video/Render/SprExtend
 HOURGLASS := ../../Sources/Video/Render/Hourglass
@@ -208,7 +211,7 @@ SSHSERVER := ../../Sources/Networking/SSHServer
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
-            $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator \
+            $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(BCMVIDEO)/$(WORK)/BCMVideo $(VIDEOCORE)/$(WORK)/VideoCore \
             $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(SOUNDMODS) \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
@@ -247,6 +250,7 @@ components:
 	@$(MAKE) -s -C $(TRANSLATOR)
 	@$(MAKE) -s -C $(TERMINAL)
 	@$(MAKE) -s -C $(DASH)
+	@$(MAKE) -s -C $(LINUXSS)
 	@$(MAKE) -s -C $(VDU)
 	@$(MAKE) -s -C $(SPREXTEND)
 	@$(MAKE) -s -C $(HOURGLASS)
