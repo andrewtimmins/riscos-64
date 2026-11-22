@@ -73,7 +73,7 @@ $(OBJ)/sdk/%.o: c/% $(OBJ)/SwitcherHdr.h $(SDK_LIBC) | headers
 # interactive help and the shutdown sequence each in a file of its own.
 TASK_OBJS := $(OBJ)/sdk/switcher.o $(OBJ)/sdk/display.o $(OBJ)/sdk/menus.o $(OBJ)/sdk/help.o \
              $(OBJ)/sdk/savebox.o $(OBJ)/sdk/usage.o \
-             $(OBJ)/sdk/shutdown.o $(OBJ)/sdk/info.o
+             $(OBJ)/sdk/shutdown.o $(OBJ)/sdk/info.o $(OBJ)/sdk/hardware.o
 
 $(WORK)/SwitcherTask: $(TASK_OBJS) $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
@@ -96,6 +96,8 @@ $(WORK)/Switcher,e1f: $(WORK)/SwitcherTask
 # title of About the Operating System takes its major version from the
 # kernel's OS_VERSION (Kernel h.version), so it reads "RISC OS 8".  Its
 # menu item and help lines are at the ends of their sections in Messages.
+# So is the Hardware window (c.hardware): its "hardware" template is
+# added by mkusage, its menu item, labels and words are in Messages.
 $(WORK)/Templates,fec: mkusage Resources/UK/Templates,fec ../../Kernel/h/version
 	@mkdir -p $(WORK)
 	@python3 mkusage Resources/UK/Templates,fec $@ ../../Kernel/h/version > /dev/null
