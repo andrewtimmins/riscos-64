@@ -109,6 +109,7 @@ RES_NAME  := Bluetooth
 RES_FILES :=
 RES_EXTRA := $(WORK)/Messages Resources.Bluetooth.Messages \
              firmware/BCM4345C0.hcd Resources.Bluetooth.BCM4345C0 \
+             firmware/BCM43430A1.hcd Resources.Bluetooth.BCM43430A1 \
              firmware/LICENCE.cypress Resources.Bluetooth.Licence \
              $(WORK)/Front,e1f Apps.!Bluetooth.!RunImage \
              Desktop/!Run,feb Apps.!Bluetooth.!Run \
