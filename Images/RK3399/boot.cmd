@@ -1,0 +1,20 @@
+# RiscOS-64 on the Pinebook Pro (RK3399): U-Boot's boot script.
+# Tools.rk3399.mkcard makes boot.scr from this (a legacy script image).
+# U-Boot's standard boot finds it on the card's first partition and runs
+# it, whether the U-Boot is Armbian's on the eMMC or Debian's on the card.
+# Doc.Plans.PinebookPro 2 and 7.
+echo "RiscOS-64: boot.scr on ${devtype} ${devnum}:${distro_bootpart}"
+if test -z "${devtype}"; then setenv devtype mmc; setenv devnum 1; setenv distro_bootpart 1; fi
+setenv rbootargs ""
+setenv rimage Image
+setenv rtry Image.try
+# riscos.txt: name=value lines, editable on any computer.
+if load ${devtype} ${devnum}:${distro_bootpart} ${scriptaddr} riscos.txt; then env import -t ${scriptaddr} ${filesize}; fi
+# TryBoot (Doc.Plans.PinebookPro 7.3): "TRYB" in PMUGRF_OS_REG1 boots
+# ${rtry} once; it is cleared first, so the next reset boots ${rimage}.
+if itest *0xff320304 == 0x54525942; then mw.l 0xff320304 0; echo "RiscOS-64: TryBoot: ${rtry}, once"; setenv rimage ${rtry}; fi
+setenv bootargs "${rbootargs}"
+echo "RiscOS-64: loading ${rimage} at ${kernel_addr_r}, bootargs \"${bootargs}\""
+if load ${devtype} ${devnum}:${distro_bootpart} ${kernel_addr_r} ${rimage}; then booti ${kernel_addr_r} - ${fdtcontroladdr}; fi
+echo "RiscOS-64: ${rimage} did not load or boot; trying Image"
+load ${devtype} ${devnum}:${distro_bootpart} ${kernel_addr_r} Image && booti ${kernel_addr_r} - ${fdtcontroladdr}

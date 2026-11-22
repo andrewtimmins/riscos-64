@@ -1,0 +1,351 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The interrupt entries (h.halapi) for the RK3399's GIC-500, a GICv3
+ * (rk3399-base.dtsi: GICD &FEE00000, GICR &FEF00000, six 128 KB frames):
+ * HAL_IRQEnable, HAL_IRQDisable, HAL_IRQClear, HAL_IRQSource, HAL_IRQMax,
+ * HAL_IPISend and HAL_IPIDevice.
+ *
+ * The CPU interface is the GICv3 system registers (ICC_*_EL1, turned on
+ * per CPU by s.start's gic_cpu_interface_on); the distributor and each
+ * CPU's redistributor are memory, written from any CPU.  TF-A owns the
+ * Secure side and, by its default, has made every SPI, PPI and SGI
+ * non-secure Group 1, which is all EL1 can see (GICv3 architecture
+ * specification, IHI 0069, 2.3 and 12.9; read for facts).
+ *
+ * Device numbers (h.rk3399): an SPI is its INTID (32 to 167).  SGIs and
+ * PPIs are banked, one copy for each CPU, and the kernel wants a number
+ * for each copy, so CPU n's physical timer, virtual timer and IPI are
+ * 192 + 8n + 0, 1, 2.
+ *
+ * Acknowledging is reading ICC_IAR1_EL1 (HAL_IRQSource), and the end of
+ * the interrupt is writing its INTID to ICC_EOIR1_EL1 (HAL_IRQClear, or
+ * HAL_IRQDisable, which the kernel's rule says clears it too: Kernel
+ * h.irq).  Each CPU remembers the INTID it acknowledged last, since the
+ * kernel handles one device at a time.
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "barrier.h"
+#include "cpuid.h"
+#include "gic.h"
+#include "halapi.h"
+#include "log.h"
+#include "rk3399.h"
+
+hal_irq_enable_fn  HAL_IRQEnable;
+hal_irq_enable_fn  HAL_IRQDisable;
+hal_irq_clear_fn   HAL_IRQClear;
+hal_irq_source_fn  HAL_IRQSource;
+hal_irq_max_fn     HAL_IRQMax;
+hal_ipi_send_fn    HAL_IPISend;
+hal_ipi_device_fn  HAL_IPIDevice;
+
+/* Distributor registers. */
+#define GICD_CTLR        0x0000u
+#define GICD_TYPER       0x0004u
+#define GICD_IIDR        0x0008u
+#define GICD_IGROUPR     0x0080u
+#define GICD_ISENABLER   0x0100u
+#define GICD_ICENABLER   0x0180u
+#define GICD_IPRIORITYR  0x0400u
+#define GICD_IROUTER     0x6000u
+#define GICD_CTLR_RWP    (1u << 31)
+#define GICD_CTLR_ARE_NS (1u << 4)
+#define GICD_CTLR_GRP1A  (1u << 1)
+
+/* Redistributor: RD_base, then SGI_base 64 KB on. */
+#define GICR_CTLR        0x0000u
+#define GICR_TYPER       0x0008u        /* 64 bits: affinity in 63:32, Last in bit 4 */
+#define GICR_WAKER       0x0014u
+#define GICR_SGI         0x10000u
+#define GICR_IGROUPR0    (GICR_SGI + 0x0080u)
+#define GICR_ISENABLER0  (GICR_SGI + 0x0100u)
+#define GICR_ICENABLER0  (GICR_SGI + 0x0180u)
+#define GICR_IPRIORITYR  (GICR_SGI + 0x0400u)
+#define GICR_CTLR_RWP    (1u << 3)
+
+#define PRIORITY         0xA0u          /* every device alike, under ICC_PMR_EL1's &F0 */
+#define SPURIOUS         1020u
+
+static uint32_t frame[RK_CPUS];         /* each CPU's redistributor, physical */
+static bool     have_frame[RK_CPUS];
+static volatile uint32_t active[8];     /* each CPU's acknowledged INTID */
+static bool     ready;
+
+static inline uint32_t gicd(uint32_t reg)
+{
+  return rk_read(RK_GICD + reg);
+}
+
+static inline void gicd_write(uint32_t reg, uint32_t v)
+{
+  rk_write(RK_GICD + reg, v);
+}
+
+static void gicd_wait(void)
+{
+  for (unsigned i = 0; i < 1000000u && (gicd(GICD_CTLR) & GICD_CTLR_RWP); i++)
+    ;
+}
+
+static void gicr_wait(unsigned cpu)
+{
+  for (unsigned i = 0; i < 1000000u && (rk_read(frame[cpu] + GICR_CTLR) & GICR_CTLR_RWP); i++)
+    ;
+}
+
+static uint64_t gicr_typer(uint32_t f)
+{
+  return (uint64_t)rk_read(f + GICR_TYPER) | (uint64_t)rk_read(f + GICR_TYPER + 4) << 32;
+}
+
+static unsigned me(void)
+{
+  return cpuid_core_index() & 7u;
+}
+
+void gic_init(void)
+{
+  uint32_t ctlr = gicd(GICD_CTLR), typer = gicd(GICD_TYPER);
+  unsigned lines = 32u * ((typer & 0x1Fu) + 1u);
+
+  hlog("GIC: distributor &%08X: GICD_CTLR &%X as TF-A left it, GICD_TYPER &%X (%u interrupt "
+       "lines), GICD_IIDR &%X", (unsigned)RK_GICD, (unsigned)ctlr, (unsigned)typer, lines,
+       (unsigned)gicd(GICD_IIDR));
+
+  /* Every SPI: off, priority, to CPU 0 (affinity 0.0.0.0, not "any"). */
+  for (unsigned n = RK_SPI_FIRST; n <= RK_SPI_LAST && n < lines; n++) {
+    volatile uint8_t *pri = (volatile uint8_t *)rk_reg(RK_GICD + GICD_IPRIORITYR) + n;
+    gicd_write(GICD_ICENABLER + 4u * (n / 32u), 1u << (n % 32u));
+    *pri = PRIORITY;
+    rk_write(RK_GICD + GICD_IROUTER + 8u * n, 0);
+    rk_write(RK_GICD + GICD_IROUTER + 8u * n + 4u, 0);
+  }
+  gicd_wait();
+  gicd_write(GICD_CTLR, ctlr | GICD_CTLR_ARE_NS | GICD_CTLR_GRP1A);
+  gicd_wait();
+  hlog("GIC: GICD_CTLR now &%X (affinity routing and Group 1 on); SPIs %u to %u off, "
+       "priority &%X, routed to CPU 0; the console's SPI %u is %s", (unsigned)gicd(GICD_CTLR),
+       (unsigned)RK_SPI_FIRST, (unsigned)RK_SPI_LAST, (unsigned)PRIORITY,
+       (unsigned)RK_UART2_SPI,
+       (gicd(GICD_IGROUPR + 4u * ((RK_SPI_FIRST + RK_UART2_SPI) / 32u)) >>
+        ((RK_SPI_FIRST + RK_UART2_SPI) % 32u) & 1u) ? "non-secure Group 1, as needed"
+                                                    : "not visible as non-secure (Group 0 "
+                                                      "or Secure): it will not interrupt");
+
+  /* Each CPU's frame, by the affinity in its GICR_TYPER. */
+  for (unsigned i = 0; i < RK_GICR_FRAMES; i++) {
+    uint32_t f = RK_GICR + i * RK_GICR_FRAME;
+    uint64_t t = gicr_typer(f);
+    uint32_t aff = (uint32_t)(t >> 32);
+    unsigned cpu = ((aff >> 8) & 0xFFu) * 4u + (aff & 0xFFu);
+
+    if (cpu < RK_CPUS && RK_CPU_MPIDR(cpu) == (aff & 0xFFFFu)) {
+      frame[cpu] = f;
+      have_frame[cpu] = true;
+    }
+    hlog("GIC: redistributor %u at &%08X: affinity &%X (CPU %u), GICR_WAKER &%X%s", i,
+         (unsigned)f, (unsigned)aff, cpu, (unsigned)rk_read(f + GICR_WAKER),
+         (t & (1u << 4)) ? ", the last" : "");
+    if (t & (1u << 4))
+      break;
+  }
+  for (unsigned cpu = 0; cpu < RK_CPUS; cpu++) {
+    if (!have_frame[cpu]) {
+      hlog("GIC: no redistributor found for CPU %u: its timers and IPIs will not work", cpu);
+      continue;
+    }
+    /* Awake: TF-A wakes each CPU's redistributor as it powers the CPU
+     * (and the boot CPU's at its start), so the others sleep until PSCI
+     * CPU_ON; if CPU 0's still says ProcessorSleep, try once, and say
+     * what came of it. */
+    if (cpu == 0 && (rk_read(frame[cpu] + GICR_WAKER) & 2u)) {
+      rk_write(frame[cpu] + GICR_WAKER, rk_read(frame[cpu] + GICR_WAKER) & ~2u);
+      for (unsigned i = 0; i < 100000u && (rk_read(frame[cpu] + GICR_WAKER) & 4u); i++)
+        ;
+      hlog("GIC: CPU %u's redistributor said ProcessorSleep; GICR_WAKER now &%X%s", cpu,
+           (unsigned)rk_read(frame[cpu] + GICR_WAKER),
+           (rk_read(frame[cpu] + GICR_WAKER) & 2u) ? " (still asleep: only TF-A can wake it, "
+                                                    "and its interrupts will not arrive)" : "");
+    }
+    /* Its SGIs and PPIs: off, and at the one priority. */
+    rk_write(frame[cpu] + GICR_ICENABLER0, 0xFFFFFFFFu);
+    for (unsigned n = 0; n < 32; n++)
+      ((volatile uint8_t *)rk_reg(frame[cpu] + GICR_IPRIORITYR))[n] = PRIORITY;
+    gicr_wait(cpu);
+  }
+  for (unsigned i = 0; i < 8; i++)
+    active[i] = SPURIOUS;
+  ready = true;
+}
+
+/* Where device's enable bit is: *reg the set-enable register (the clear
+ * one is &80 on), *bit its bit; false if it is not a device here. */
+static bool locate(int device, uint32_t *reg, uint32_t *bit, unsigned *cpu)
+{
+  unsigned d = (unsigned)device;
+
+  if (device < 0 || !ready)
+    return false;
+  if (d >= RK_SPI_FIRST && d <= RK_SPI_LAST) {
+    *reg = RK_GICD + GICD_ISENABLER + 4u * (d / 32u);
+    *bit = 1u << (d % 32u);
+    *cpu = RK_CPUS;
+    return true;
+  }
+  if (d >= RK_IDEV_PERCPU && d < RK_IDEV_MAX) {
+    unsigned n = (d - RK_IDEV_PERCPU) / 8u, k = (d - RK_IDEV_PERCPU) % 8u;
+    unsigned intid = k == RK_IDEV_K_CNTP ? RK_INTID_CNTP : k == RK_IDEV_K_CNTV ? RK_INTID_CNTV
+                   : k == RK_IDEV_K_IPI ? RK_SGI_IPI : 1023u;
+    if (intid == 1023u || !have_frame[n])
+      return false;
+    *reg = frame[n] + GICR_ISENABLER0;
+    *bit = 1u << intid;
+    *cpu = n;
+    return true;
+  }
+  return false;
+}
+
+/* The INTID behind a device, as the calling CPU sees it. */
+static unsigned intid_of(int device)
+{
+  unsigned d = (unsigned)device;
+
+  if (d >= RK_SPI_FIRST && d <= RK_SPI_LAST)
+    return d;
+  if (d >= RK_IDEV_PERCPU && d < RK_IDEV_MAX) {
+    unsigned k = (d - RK_IDEV_PERCPU) % 8u;
+    return k == RK_IDEV_K_CNTP ? RK_INTID_CNTP : k == RK_IDEV_K_CNTV ? RK_INTID_CNTV
+         : k == RK_IDEV_K_IPI ? RK_SGI_IPI : 1023u;
+  }
+  return 1023u;
+}
+
+static void eoi(unsigned intid)
+{
+  __asm__ volatile("msr S3_0_C12_C12_1, %0\n\tisb" : : "r"((uint64_t)intid) : "memory");
+}
+
+/* Enable device; returns whether it was enabled before. */
+int HAL_IRQEnable(int device)
+{
+  uint32_t reg, bit, was;
+  unsigned cpu;
+
+  if (!locate(device, &reg, &bit, &cpu))
+    return 0;
+  barrier_dsb();
+  was = rk_read(reg);
+  rk_write(reg, bit);
+  barrier_dsb();
+  return (was & bit) != 0;
+}
+
+/* Disable device, and end it if this CPU is in the middle of it. */
+int HAL_IRQDisable(int device)
+{
+  uint32_t reg, bit, was;
+  unsigned cpu, c = me();
+
+  if (!locate(device, &reg, &bit, &cpu))
+    return 0;
+  barrier_dsb();
+  was = rk_read(reg);
+  rk_write(reg + 0x80u, bit);
+  if (cpu < RK_CPUS)
+    gicr_wait(cpu);
+  else
+    gicd_wait();
+  if (active[c] != SPURIOUS && active[c] == intid_of(device)) {
+    eoi(active[c]);
+    active[c] = SPURIOUS;
+  }
+  return (was & bit) != 0;
+}
+
+void HAL_IRQClear(int device)
+{
+  unsigned c = me();
+
+  if (active[c] != SPURIOUS && active[c] == intid_of(device)) {
+    barrier_dsb();
+    eoi(active[c]);
+    active[c] = SPURIOUS;
+  }
+}
+
+/* The next device on this CPU, acknowledged; -1 if none.  An INTID with
+ * no device here (another PPI or SGI) is ended at once and the next one
+ * looked for. */
+int HAL_IRQSource(void)
+{
+  unsigned c = me();
+
+  for (unsigned round = 0; round < 8; round++) {
+    uint64_t iar;
+    unsigned intid;
+
+    __asm__ volatile("mrs %0, S3_0_C12_C12_0" : "=r"(iar) : : "memory");
+    intid = (unsigned)iar & 0xFFFFFFu;
+    if (intid >= SPURIOUS)
+      return -1;
+    if (intid >= RK_SPI_FIRST && intid <= RK_SPI_LAST) {
+      active[c] = intid;
+      return (int)intid;
+    }
+    if (intid == RK_INTID_CNTP) {
+      active[c] = intid;
+      return (int)RK_IDEV_CPU(c, RK_IDEV_K_CNTP);
+    }
+    if (intid == RK_INTID_CNTV) {
+      active[c] = intid;
+      return (int)RK_IDEV_CPU(c, RK_IDEV_K_CNTV);
+    }
+    if (intid == RK_SGI_IPI) {
+      active[c] = intid;
+      return (int)RK_IDEV_CPU(c, RK_IDEV_K_IPI);
+    }
+    eoi(intid);
+  }
+  return -1;
+}
+
+int HAL_IRQMax(void)
+{
+  return (int)RK_IDEV_MAX;
+}
+
+/* SGI 1 to one CPU, by ICC_SGI1R_EL1: Aff1 in bits 23:16, the target list
+ * (one bit per Aff0) in 15:0, the INTID in 27:24. */
+void HAL_IPISend(int core)
+{
+  uint64_t mpidr, v;
+
+  if (core < 0 || core >= (int)RK_CPUS)
+    return;
+  mpidr = RK_CPU_MPIDR((unsigned)core);
+  v = ((mpidr >> 8) & 0xFFu) << 16 | (1u << (mpidr & 0xFu)) | (uint64_t)RK_SGI_IPI << 24;
+  __asm__ volatile("dsb ishst\n\tmsr S3_0_C12_C11_5, %0\n\tisb" : : "r"(v) : "memory");
+}
+
+int HAL_IPIDevice(int core)
+{
+  return core >= 0 && core < (int)RK_CPUS ? (int)RK_IDEV_CPU((unsigned)core, RK_IDEV_K_IPI) : -1;
+}
