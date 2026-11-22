@@ -71,6 +71,11 @@ void ui_icon(ui_kind_t kind, int x0, int y0, int x1, int y1, const char *text, u
           shaded ? 1 : 0, text, extra != NULL ? extra : "");
 }
 
+void ui_target(int which)
+{
+  (void)which;                                 /* the toolbar is drawn over the window's top */
+}
+
 static void shot(const ns_model_t *m, const char *name)
 {
   char path[256];
@@ -84,6 +89,7 @@ static void shot(const ns_model_t *m, const char *name)
     return;
   }
   icons = 0;
+  ns_toolbar(m);
   h = ns_layout(m);
   fprintf(out, "# %d\n", h);
   fclose(out);
@@ -228,11 +234,11 @@ int main(void)
   shot(&m, "adapters-ethernet");
   m.selected = 1;
   shot(&m, "adapters-wifi");
-  m.show_known = true;
+  m.section = NS_WIFI;
   m.known_selected = 0;
   m.net_selected = 1;
-  shot(&m, "adapters-wifi-known");
-  m.show_known = false;
+  shot(&m, "wifi");
+  m.section = NS_ADAPTERS;
   m.ifs[1].cfg.dhcp = false;
   strcpy(m.ifs[1].cfg.address, "192.168.1.62");
   strcpy(m.ifs[1].cfg.netmask, "255.255.255.0");
@@ -252,6 +258,8 @@ int main(void)
   m.nnets = 0;
   m.ifs[1].addr = 0;
   shot(&m, "adapters-notadmin-wifioff");
+  m.section = NS_WIFI;
+  shot(&m, "wifi-notadmin-off");
   machine(&m);
   m.section = NS_ROUTES;
   shot(&m, "routes");
