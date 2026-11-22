@@ -26,7 +26,10 @@ KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := usb hcd usbdi client hub keyboard keymap mouse storage ether cdce lan78xx
-OBJECTS  := $(OBJ)/USBHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
+# The HID report descriptor reader is the Bluetooth module's (its c.hidparse
+# and h.hidparse, which use nothing of that module's own), for the mouse.
+BTDIR    := ../Bluetooth
+OBJECTS  := $(OBJ)/USBHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/hidparse.o
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
@@ -42,6 +45,7 @@ all: $(WORK)/USB
 headers:
 	$(call link_headers,$(WORK)/inc)
 	$(call link_headers,$(WORK)/inc,../../Networking/DCI)
+	@ln -sf "$$(cd $(BTDIR)/h && pwd)/hidparse" $(WORK)/inc/hidparse.h
 
 libraries: $(LIBRARIES)
 
@@ -61,6 +65,9 @@ $(OBJ)/USBHdr.o: $(OBJ)/USBHdr.s
 	$(AS) -o $@ $<
 
 $(OBJ)/%.o: c/% $(OBJ)/USBHdr.h | libraries headers
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+$(OBJ)/hidparse.o: $(BTDIR)/c/hidparse $(BTDIR)/h/hidparse | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(WORK)/USB.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)

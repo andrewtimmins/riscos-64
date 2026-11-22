@@ -115,6 +115,10 @@ FILERACT := ../../Sources/Desktop/FilerAct
 SHELLCLI := ../../Sources/Desktop/ShellCLI
 SWITCHER := ../../Sources/Desktop/Switcher
 PINBOARD := ../../Sources/Desktop/Pinboard
+# WindowScroll: the scroll wheels scroll the window under the pointer (or
+# the caret's), as 5.30's Desktop.WindowScroll does; its task is started
+# with the desktop, and 5.30's Mouse configure page looks for it.
+WINDOWSCROLL := ../../Sources/Desktop/WindowScroll
 DISPLAY  := ../../Sources/Video/UserI/Display
 DESKTOP  := ../../Sources/Desktop/Desktop
 DEMO     := ../../Sources/Desktop/Demo
@@ -212,7 +216,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DRAGANOBJ)/$(WORK)/DragAnObject $(TASKWIN)/$(WORK)/TaskWindow \
             $(FILER)/$(WORK)/Filer $(FILERSWIS)/$(WORK)/FilerSWIs $(FILERACT)/$(WORK)/FilerAct $(RESFILER)/$(WORK)/ResFiler \
             $(SWITCHER)/$(WORK)/Switcher \
-            $(PINBOARD)/$(WORK)/Pinboard $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display \
+            $(PINBOARD)/$(WORK)/Pinboard $(WINDOWSCROLL)/$(WORK)/WindowScroll $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display \
             $(DESKTOP)/$(WORK)/Desktop \
             $(DEMO)/$(WORK)/WimpDemo $(WAYLAND)/$(WORK)/WaylandServer \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB $(DISPLAYLINK)/$(WORK)/DisplayLink \
@@ -269,6 +273,7 @@ components:
 	@$(MAKE) -s -C $(RESFILER)
 	@$(MAKE) -s -C $(SWITCHER)
 	@$(MAKE) -s -C $(PINBOARD)
+	@$(MAKE) -s -C $(WINDOWSCROLL)
 	@$(MAKE) -s -C $(SHELLCLI)
 	@$(MAKE) -s -C $(DISPLAY)
 	@$(MAKE) -s -C $(DESKTOP)

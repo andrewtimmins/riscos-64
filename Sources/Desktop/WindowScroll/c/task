@@ -1,0 +1,481 @@
+/*
+ * Copyright (c) 2020, RISC OS Open Ltd
+ * Copyright 2026 RISC OS Developments Ltd (the port to RiscOS-64)
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *     * Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *     * Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions and the following disclaimer in the
+ *       documentation and/or other materials provided with the distribution.
+ *     * Neither the name of RISC OS Open Ltd nor the names of its contributors
+ *       may be used to endorse or promote products derived from this software
+ *       without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/* WindowScroll's desktop task (32-bit RISC OS's Desktop.WindowScroll
+ * c.task): woken when a wheel turns, it reads the wheels' totals
+ * (OS_Pointer 2), finds the window to scroll (the pointer's, the caret's
+ * or whichever is higher, as *WimpScroll says: c.utils) and scrolls it
+ * the way the window asks for: an extended Scroll_Request to a window or
+ * icon that takes them, Scroll_Requests a line at a time when line
+ * scrolling is on and the window asks for them, and otherwise an
+ * Open_Window_Request with the scroll offsets moved, smoothly, half of
+ * what is left each centisecond.
+ *
+ * A program of its own here, started by the module (c.module); the
+ * settings, the poll word and abort_scroll are in the module's workspace
+ * (h.windowscroll). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "utils.h"
+
+#define TASK                      0x4B534154L   /* "TASK" */
+#define OSPointer_ReadAltPosition 2L
+
+/* RISC_OSLib h.wimp's events and their mask bits. */
+#define wimp_ENULL         0
+#define wimp_EOPEN         2
+#define wimp_ESCROLL       10
+#define wimp_EPOLLWORD     13
+#define wimp_ESEND         17
+#define wimp_ESENDWANTACK  18
+#define wimp_EMNULL        (1u << 0)
+#define wimp_EMREDRAW      (1u << 1)
+#define wimp_EMPTRLEAVE    (1u << 4)
+#define wimp_EMPTRENTER    (1u << 5)
+#define wimp_EMBUT         (1u << 6)
+#define wimp_EMKEY         (1u << 8)
+#define wimp_EMLOSECARET   (1u << 11)
+#define wimp_EMGAINCARET   (1u << 12)
+#define wimp_EMACK         (1u << 19)
+#define wimp_MCLOSEDOWN    0
+
+#define SIGN(x) ((x) ? ((x) >> 30) | 1 : 0)
+
+/* wimp_msgscroll: the window's open block, then the scroll, then the
+ * icon for an extended request. */
+typedef struct {
+  int32_t w[7];                           /* handle, box, scroll x, scroll y, behind */
+  int32_t dx, dy;
+  int32_t i;
+} msgscroll_t;
+
+typedef struct {
+  int ticks_to_apply;   /* Number of wheel ticks to apply */
+  int osunits_to_apply; /* Number of OS units to apply */
+  int last_ticks;       /* Number of wheel ticks applied in the last update */
+  int scroll_offset;    /* Scroll position before last_ticks was applied */
+  int osunits_per_tick; /* How many OS units we think one tick is */
+} scroll_vals;
+
+windowscroll_ws_t *ws;
+
+static const char task_title[] = "WindowScroll";
+static int32_t    taskhandle;
+static int        last_x, last_y;         /* Last known wheel positions */
+
+/* The thing we're scrolling */
+static scroll_target target = { .w = NO_WINDOW, .i = NO_ICON };
+static bool          target_is_menu;
+static scroll_vals   scroll_x, scroll_y;
+
+static const uint32_t all_messages[] = { wimp_MCLOSEDOWN };
+
+static void not_running(void)
+{
+  if (ws != NULL) {
+    if (taskhandle > 0)
+      (void)_swix(Wimp_CloseDown, _INR(0, 1), (long)taskhandle, TASK);
+    __atomic_store_n(&ws->scrolling, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&ws->taskhandle, TASKHANDLE_NONE, __ATOMIC_RELEASE);
+    ws->launching = 0;
+  }
+  taskhandle = 0;
+  utils_free();
+}
+
+static void quit(_kernel_oserror *e)
+{
+  if (e != NULL) {
+    if (taskhandle > 0)
+      (void)_swix(Wimp_ReportError, _INR(0, 2), e, 1L /* OK */, task_title);
+    else {
+      (void)_swix(OS_Write0, _IN(0), e->errmess);
+      (void)_swix(OS_NewLine, 0);
+    }
+    exit(EXIT_FAILURE);
+  }
+  exit(EXIT_SUCCESS);
+}
+
+/* "Noddy way of dealing with wrap-to-zero behaviour" */
+static int diff(int old, int new)
+{
+  return (int)((uint32_t)(new - old) << 1) >> 1;
+}
+
+static void stop_scroll(void)
+{
+  memset(&scroll_x, 0, sizeof scroll_x);
+  memset(&scroll_y, 0, sizeof scroll_y);
+  target.w = NO_WINDOW;
+  __atomic_store_n(&ws->abort_scroll, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&ws->scrolling, 0u, __ATOMIC_RELEASE);
+}
+
+static scroll_target select_scroll_target(void)
+{
+  scroll_target ct = { .w = NO_WINDOW, .i = NO_ICON };
+  scroll_target mt = { .w = NO_WINDOW, .i = NO_ICON };
+  uint32_t      type = ws->type;
+  int32_t       block[16];
+
+  /* Check caret first (FocusOrPointer priority) */
+  if (type != st_Pointer) {
+    if (_swix(Wimp_GetCaretPosition, _IN(1), block) == NULL)
+      ct = find_scrollable_window(block[0], block[1]);
+    if (type == st_Focus || (type == st_FocusOrPointer && ct.w != NO_WINDOW))
+      return ct;
+  }
+
+  /* Check mouse: x, y, buttons, window, icon */
+  if (_swix(Wimp_GetPointerInfo, _IN(1), block) == NULL)
+    mt = find_scrollable_window(block[3], block[4]);
+
+  if (type != st_FavourHigher || ct.w == NO_WINDOW)
+    return mt;
+  if (mt.w == NO_WINDOW)
+    return ct;
+
+  /* Work out which window is highest */
+  if (ct.w == mt.w)
+    return ct.i > mt.i ? ct : mt;         /* Different icons within the same window */
+  return topmost_window(ct.w, mt.w) == 1 ? mt : ct;
+}
+
+static inline bool measure_distance(void)
+{
+  /* For "normal" scrolling (Scroll_Request messages) we don't really
+   * know how far the target window is going to scroll in response to
+   * our request, which makes the speed setting a bit useless.  So each
+   * time we send one we wait until the task has been able to react to it
+   * (the next null poll) and see how far the window scrolled, and use
+   * that to gauge how many extra requests to send.  Extended scroll
+   * requests could be used for anything (zoom, say), so they are not
+   * scaled. */
+  return target.mode == SCROLL_NORMAL;
+}
+
+static int scroll_vals_update(scroll_vals *vals, int delta, bool enable, int new_scroll_offset,
+                              int delta_time)
+{
+  bool measure;
+  int  return_val = 0;
+
+  /* Only scroll in this direction if the window allows it */
+  if (!enable) {
+    memset(vals, 0, sizeof *vals);
+    return 0;
+  }
+  measure = measure_distance();
+  if (vals->last_ticks && measure) {
+    int  win_delta = new_scroll_offset - vals->scroll_offset;
+    bool valid_delta = false;
+
+    /* Update osunits_per_tick */
+    vals->osunits_per_tick = win_delta / vals->last_ticks;
+    /* If the window scrolled in the expected manner, reduce the number
+     * of OS units we need to scroll by */
+    if (vals->osunits_per_tick > 0) {
+      if ((win_delta > 0 && vals->osunits_to_apply >= win_delta) ||
+          (win_delta < 0 && vals->osunits_to_apply <= win_delta)) {
+        vals->osunits_to_apply -= win_delta;
+        valid_delta = true;
+      }
+    } else {
+      vals->osunits_per_tick = 0;         /* wrong direction, or not at all */
+    }
+    if (!valid_delta)
+      vals->osunits_to_apply = 0;         /* unexpected, or too far: reset */
+  }
+  /* Update values.  The speed is in units of 4 OS units, so that we
+   * don't attempt sub-pixel scrolling. */
+  vals->ticks_to_apply += delta;
+  vals->osunits_to_apply += delta * (ws->speed << 2);
+  vals->scroll_offset = new_scroll_offset;
+  vals->last_ticks = 0;
+  if (target.mode != SCROLL_MANUAL && vals->ticks_to_apply != 0 &&
+      SIGN(vals->ticks_to_apply) != SIGN(vals->osunits_to_apply))
+    vals->osunits_to_apply = 0;           /* out of step with the ticks: they win */
+
+  if (!delta_time)
+    return 0;
+  do {
+    /* How far to scroll this update: OS units for SCROLL_MANUAL, ticks
+     * for the others */
+    if (target.mode == SCROLL_MANUAL) {
+      /* Smooth(ish) scrolling: Scroll by half the desired amount */
+      delta = (vals->osunits_to_apply / 2) & ~3;
+      if (!delta)
+        delta = vals->osunits_to_apply;
+      vals->osunits_to_apply -= delta;
+    } else {
+      delta = vals->ticks_to_apply / 2;
+      if (!delta)
+        delta = vals->ticks_to_apply;
+      /* If we have an osunits_per_tick value, use it to work out how
+       * many ticks to apply */
+      if (vals->osunits_per_tick) {
+        int delta2 = (vals->osunits_to_apply / vals->osunits_per_tick) - return_val;
+
+        if (delta2 > 1 || delta2 < -1)
+          delta2 /= 2;                    /* Again, aim to scroll by half */
+        if ((delta2 > delta && delta >= 0) || (delta2 < delta && delta <= 0))
+          delta = delta2;                 /* the larger of the two */
+      }
+      vals->ticks_to_apply -= delta;
+      /* Don't let OS unit scrolling make the tick counter overshoot */
+      if (vals->ticks_to_apply && SIGN(vals->ticks_to_apply) != SIGN(delta))
+        vals->ticks_to_apply = 0;
+    }
+    return_val += delta;
+  } while (--delta_time && delta);
+
+  if (measure)
+    vals->last_ticks = return_val;
+  return return_val;
+}
+
+static void send(long reason, msgscroll_t *msg, int32_t w, int32_t i)
+{
+  (void)_swix(Wimp_SendMessage, _INR(0, 3), reason, msg, (long)w, (long)i);
+}
+
+/* Returns whether the wheels had moved since the last look. */
+static bool scroll_update(int delta_time)
+{
+  long          x = 0, y = 0;
+  int           dx, dy;
+  bool          moved;
+  scroll_target t2;
+  msgscroll_t   msg;
+  int32_t       state[16];
+
+  (void)_swix(OS_Pointer, _IN(0) | _OUTR(0, 1), OSPointer_ReadAltPosition, &x, &y);
+  dx = diff(last_x, (int)x);
+  dy = diff(last_y, (int)y);
+  last_x = (int)x;
+  last_y = (int)y;
+  moved = dx != 0 || dy != 0;
+
+  /* A click or a key stops a scroll.  One that came as a scroll ended
+   * (the module saw it still going) is nothing to stop, and would lose
+   * the next turn of the wheel: only a scroll that is going stops. */
+  if (__atomic_exchange_n(&ws->abort_scroll, 0u, __ATOMIC_ACQ_REL) != 0 &&
+      target.w != NO_WINDOW) {
+    stop_scroll();
+    return moved;
+  }
+
+  if (target.w == NO_WINDOW || moved)
+    t2 = select_scroll_target();          /* start, or new wheel input: find a target */
+  else
+    t2 = examine_window(target.w, target.i, NULL);   /* continuing: still the same? */
+
+  if (t2.w == NO_WINDOW) {
+    stop_scroll();                        /* no target, or the old one is now invalid */
+    return moved;
+  }
+
+  memset(&msg, 0, sizeof msg);
+  if (target.w == NO_WINDOW) {
+    /* Start of a scroll operation: t2 is good */
+    target = t2;
+    target_is_menu = false;
+    __atomic_store_n(&ws->scrolling, 1u, __ATOMIC_RELEASE);
+    if (target.mode == SCROLL_MANUAL) {
+      /* Menus are special: the Wimp ignores OpenWindow requests to them,
+       * but Wimp_OpenWindow works; using that on other windows would be
+       * rude, so find out whether this is a menu by sending it a null
+       * message and looking for the menu owner's magic task handle. */
+      long handle = 0;
+
+      (void)_swix(Wimp_SendMessage, _INR(0, 3) | _OUT(2), (long)wimp_ENULL, &msg,
+                  (long)target.w, (long)target.i, &handle);
+      target_is_menu = (uint32_t)handle == 0x706D6957u;   /* "Wimp" */
+    }
+  } else if (memcmp(&target, &t2, sizeof target) != 0) {
+    /* Continuing, and the target has changed state: stop, and ignore the
+     * new delta, which may have been at the old place or the new */
+    stop_scroll();
+    return moved;
+  }
+
+  state[0] = target.w;
+  if (_swix(Wimp_GetWindowState, _IN(1), state) != NULL) {
+    stop_scroll();
+    return moved;
+  }
+  memcpy(msg.w, state, sizeof msg.w);
+
+  dx = scroll_vals_update(&scroll_x, dx, target.x, msg.w[5], delta_time);
+  dy = scroll_vals_update(&scroll_y, dy, target.y, msg.w[6], delta_time);
+
+  if (!delta_time)
+    return moved;                         /* only measuring how far it went */
+  if (!dx && !dy) {
+    stop_scroll();                        /* Finished scrolling */
+    return moved;
+  }
+
+  switch (target.mode) {
+    case SCROLL_EXTENDED:
+      msg.i = target.i;
+      msg.dx = dx << 2;
+      msg.dy = dy << 2;
+      send(wimp_ESCROLL, &msg, target.w, target.i);
+      break;
+    case SCROLL_NORMAL:
+      while (dx | dy) {
+        msg.dx = SIGN(dx);
+        msg.dy = SIGN(dy);
+        dx -= msg.dx;
+        dy -= msg.dy;
+        send(wimp_ESCROLL, &msg, target.w, target.i);
+      }
+      break;
+    case SCROLL_MANUAL:
+      msg.w[5] += dx;
+      msg.w[6] += dy;
+      if (target_is_menu)
+        (void)_swix(Wimp_OpenWindow, _IN(1), msg.w);
+      else
+        send(wimp_EOPEN, &msg, target.w, target.i);
+      break;
+    default:
+      break;
+  }
+  return moved;
+}
+
+static long monotonic(void)
+{
+  long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return t;
+}
+
+int main(void)
+{
+  uint64_t         base = 0, word = 0;
+  long             version = 0, handle = 0, x = 0, y = 0;
+  int              last_idle_time = 0, delta_time;
+  bool             recheck = false;
+  _kernel_oserror *e;
+
+  /* The module's workspace: its private word (OS_Module 18, R4). */
+  if (_swix(OS_Module, _INR(0, 1) | _OUT(3) | _OUT(4), 18L, "WindowScroll", &base, &word) !=
+          NULL ||
+      word == 0 || ((windowscroll_ws_t *)(uintptr_t)word)->magic != WINDOWSCROLL_WS_MAGIC)
+    return EXIT_FAILURE;
+  ws = (windowscroll_ws_t *)(uintptr_t)word;
+  atexit(not_running);
+
+  if ((e = _swix(Wimp_Initialise, _INR(0, 3) | _OUTR(0, 1), 380L, TASK, task_title,
+                 all_messages, &version, &handle)) != NULL)
+    quit(e);
+  taskhandle = (int32_t)handle;
+  __atomic_store_n(&ws->taskhandle, taskhandle, __ATOMIC_RELEASE);
+  ws->launching = 0;
+
+  /* Where the wheels are now: the module checked it can read them. */
+  (void)_swix(OS_Pointer, _IN(0) | _OUTR(0, 1), OSPointer_ReadAltPosition, &x, &y);
+  last_x = (int)x;
+  last_y = (int)y;
+
+  /* Poll */
+  for (;;) {
+    uint32_t block[64];
+    long     reason = 0;
+    bool     scrolling = target.w != NO_WINDOW;
+    bool     measuring = scrolling && measure_distance() && (scroll_x.last_ticks || scroll_y.last_ticks);
+    /* not scrolling: wait for the poll word (here, the module's
+     * Pollword_NonZero event); scrolling and not measuring: PollIdle to
+     * rate limit ourselves; scrolling and measuring: we've just sent a
+     * scroll request and want to see how far the window went, so come
+     * back as soon as possible.  Ours: one null a centisecond after a
+     * wake that found the totals unchanged (recheck), since the kernel
+     * moves them after EventV's claimants have been called, and this
+     * task may have looked first (Kernel c.mousebuf). */
+    bool pollidle = (scrolling && !measuring) || (!scrolling && recheck);
+    uint32_t mask;
+
+    __atomic_store_n(&ws->pollword, 0u, __ATOMIC_RELEASE);
+    if (!scrolling && !recheck)
+      last_idle_time = 0;                 /* idle: forget the old time */
+    else if (!last_idle_time && pollidle)
+      last_idle_time = (int)monotonic();  /* we care about the time, and don't have it */
+    mask = ((scrolling || recheck) ? 0 : wimp_EMNULL) | wimp_EMREDRAW | wimp_EMPTRLEAVE |
+           wimp_EMPTRENTER | wimp_EMBUT | wimp_EMKEY | wimp_EMLOSECARET | wimp_EMGAINCARET |
+           wimp_EMACK | (1u << 22) | (1u << 24);
+    e = _swix(pollidle ? Wimp_PollIdle : Wimp_Poll, _INR(0, 3) | _OUT(0), (long)mask, block,
+              (long)(last_idle_time + 1), &ws->pollword, &reason);
+    if (e != NULL)
+      quit(e);
+    switch (reason) {
+      case wimp_ENULL:
+      case wimp_EPOLLWORD:
+        delta_time = last_idle_time;
+        last_idle_time = (int)monotonic();
+        if (!scrolling) {
+          /* Force to 1 tick if this is the start of a scroll operation */
+          delta_time = 1;
+        } else if (pollidle && reason == wimp_ENULL) {
+          /* Wimp_PollIdle has called us back: the real delta time */
+          delta_time = last_idle_time - delta_time;
+        } else {
+          /* Null event when measuring, or the poll word: update our
+           * state but don't scroll */
+          delta_time = 0;
+        }
+        {
+          bool moved = scroll_update(delta_time);
+
+          recheck = reason == wimp_EPOLLWORD && !scrolling && !moved && !recheck;
+        }
+        break;
+      case wimp_ESEND:
+      case wimp_ESENDWANTACK:
+        if (block[4] == wimp_MCLOSEDOWN)
+          quit(NULL);
+        break;
+      default:
+        break;
+    }
+  }
+  return 0;
+}
