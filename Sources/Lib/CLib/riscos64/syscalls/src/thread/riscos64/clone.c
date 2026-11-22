@@ -30,6 +30,15 @@ struct clone_start {
 	volatile int *ctid;      /* CLONE_CHILD_CLEARTID */
 };
 
+/* glibc's flag (sys/single_threaded.h, GLIBC_2.32): non-zero while the
+ * process has one thread.  A glibc-built program's inlined libstdc++
+ * code (shared_ptr's reference counts) reads it to skip atomics, so it
+ * is cleared before the second thread exists, and never set again
+ * (Doc.Plans.LinuxBinaries 2.2).  An object, so it is in the dynamic
+ * list (riscos64/glibc/dynamic.list): a program's copy relocation must
+ * be the one written here. */
+char __libc_single_threaded = 1;
+
 static _Noreturn void child(struct clone_start *s)
 {
 	struct clone_start c = *s;
@@ -61,6 +70,7 @@ hidden int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...)
 		struct clone_start *s = (void *)((top - sizeof *s) & -(uintptr_t)16);
 
 		if (!(flags & CLONE_VM)) return -EINVAL;
+		__libc_single_threaded = 0;
 		s->func = func;
 		s->arg = arg;
 		s->ptid = (flags & CLONE_PARENT_SETTID) ? ptid : 0;

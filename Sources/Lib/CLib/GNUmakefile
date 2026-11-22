@@ -66,6 +66,12 @@ SPECS    := $(SDK)/riscos64.specs
 MUSL_CFLAGS := -O2 -ffixed-x18 -mno-outline-atomics
 
 SYSCALLS := $(shell find riscos64/syscalls -type f)
+# glibc's front door (Doc.Plans.LinuxBinaries 2.4): libc.so carries glibc's
+# symbol versions, made by riscos64/glibc/mkversion from its ABI list, and
+# the objects glibc-built programs copy are bound at run time.  The front
+# door's code is riscos64/syscalls/ldso/riscos64, which musl's build links
+# into libc.so only.
+GLIBC    := $(wildcard riscos64/glibc/*)
 
 # Before anything is built: our files that replace musl's (riscos64/OVERLAYS)
 # must each still be over the musl file they were taken from, and every
@@ -104,12 +110,12 @@ POSIX_TESTS := t_stdio t_malloc t_math t_printf t_setjmp t_dirent t_pthread t_ti
                t_posix t_poll t_poll20 t_pollmix t_creds t_users t_unix t_statvfs t_fallocate t_ctty t_mkdirx \
                t_ptyout t_jobctl t_locks t_dlself t_realpath t_sigthreads
 
-.PHONY: all sdk tests ports clean install cxx FORCE
+.PHONY: all sdk tests ports clean install cxx glibctest FORCE
 .SECONDARY:
 
 all: sdk tests
 
-sdk: $(SPECS) $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libriscos.a $(SDK)/.oslib
+sdk: $(SPECS) $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libriscos.a $(SDK)/.oslib $(SDK)/.glibcabi
 
 FORCE:
 
@@ -125,7 +131,7 @@ $(SWIGEN): FORCE
 # numbers and errnos from the kernel's SWI definitions (Tools.swigen).
 # Making it again starts the SDK afresh: what the ports and cxx installed
 # goes in again.
-$(BUILD)/config.mak: $(SYSCALLS) $(UPSTREAM) $(OS_SWIS) $(SWIGEN) GNUmakefile
+$(BUILD)/config.mak: $(SYSCALLS) $(UPSTREAM) $(OS_SWIS) $(SWIGEN) GNUmakefile $(GLIBC)
 	rm -rf $(BUILD) $(SDK)
 	mkdir -p $(BUILD)
 	cp -a upstream/. $(BUILD)/
@@ -144,6 +150,9 @@ $(BUILD)/config.mak: $(SYSCALLS) $(UPSTREAM) $(OS_SWIS) $(SWIGEN) GNUmakefile
 	    LDFLAGS="-Wl,-z,max-page-size=4096 -Wl,-z,common-page-size=4096" >configure.log
 	sed -i -e 's/^ARCH = aarch64$$/ARCH = riscos64/' $(BUILD)/config.mak
 	grep -q '^ARCH = riscos64$$' $(BUILD)/config.mak
+	python3 -I riscos64/glibc/mkversion riscos64/glibc/abi $(BUILD)/glibc.ver
+	echo 'LDFLAGS += -Wl,--version-script=$(abspath $(BUILD))/glibc.ver -Wl,--dynamic-list=$(abspath riscos64/glibc/dynamic.list)' \
+	    >>$(BUILD)/config.mak
 
 # musl's part of the SDK, as musl installs it: its headers and libraries
 # into riscos64/, and its link script beside them.  libc.so too, for ports
@@ -160,6 +169,21 @@ $(SDKDIR)/lib/libc.a: $(BUILD)/config.mak riscos64/riscos64.ld
 	$(MAKE) -C $(BUILD) DESTDIR=$(SDKDIR) prefix= install-headers install-libs >/dev/null
 	rm -f $(SDKDIR)/lib/ld-musl-*.so.1
 	cp riscos64/riscos64.ld $(SDKDIR)/lib/
+
+# glibc's front door, checked: every name and version that real Debian
+# programs import of libc.so.6 (riscos64/glibc/needed) is libc.so's.
+$(SDK)/.glibcabi: $(SDKDIR)/lib/libc.a riscos64/glibc/needed riscos64/glibc/checkabi
+	python3 -I riscos64/glibc/checkabi $(CROSS)readelf $(SDKDIR)/lib/libc.so riscos64/glibc/needed
+	touch $@
+
+# A program built as Debian builds one, linked against libc.so as
+# libc.so.6, and checked as the loader's glibc mode will check it
+# (test/glibc/mkglibctest).  It needs Debian's libc6-dev and linux-libc-dev
+# unpacked (dpkg-deb -x), which are never in the tree:
+#   gmake glibctest LIBC6_DEV=<dir> LINUX_LIBC_DEV=<dir>
+glibctest: sdk
+	@test -n "$(LIBC6_DEV)" -a -n "$(LINUX_LIBC_DEV)" || { echo "CLib: glibctest needs LIBC6_DEV and LINUX_LIBC_DEV"; exit 1; }
+	test/glibc/mkglibctest $(LIBC6_DEV) $(LINUX_LIBC_DEV) $(TESTOUT)/glibc
 
 # --- the RISC OS layer ---------------------------------------------------
 #
@@ -290,14 +314,14 @@ $(TESTOUT)/posix/%.elf: test/posix/%.c $(SPECS) $(SDKDIR)/lib/libriscos.a
 $(TESTOUT)/posix/t_dlself.elf: TEST_LDFLAGS := -fPIC -Wl,--export-dynamic
 
 # The dynamic tests (DYN_TESTS, above).
-$(DYNOUT)/lib%.so: test/dyn/%.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a
+$(DYNOUT)/lib%.so: test/dyn/%.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(DYNOUT)
 	$(CC) $(DYN_SDK) -O2 -Wall -Wextra -Werror -fPIC -shared -o $@ $<
 
-$(DYNOUT)/t_dynlib.elf: test/dyn/t_dynlib.c $(DYNOUT)/libt_mylib.so $(SDK)/riscos64-dynamic.specs
+$(DYNOUT)/t_dynlib.elf: test/dyn/t_dynlib.c $(DYNOUT)/libt_mylib.so $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libriscos.a
 	$(CC) $(DYN_SDK) -O2 -Wall -Wextra -Werror -o $@ $< -L$(DYNOUT) -lt_mylib
 
-$(DYNOUT)/%.elf: test/dyn/%.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a
+$(DYNOUT)/%.elf: test/dyn/%.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(DYNOUT)
 	$(CC) $(DYN_SDK) -O2 -Wall -Wextra -Werror -o $@ $<
 
