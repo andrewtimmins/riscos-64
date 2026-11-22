@@ -1,0 +1,142 @@
+/* glibc's front door: the thread calls glibc has and musl does not
+ * (Doc.Plans.LinuxBinaries 2.2).  The clock forms (glibc 2.30) wait
+ * against a stated clock; ours wait against the cond's own clock or
+ * CLOCK_REALTIME, so the deadline is moved onto that clock first.  In
+ * libc.so only (ldso/riscos64). */
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <semaphore.h>
+#include <time.h>
+#include "pthread_impl.h"
+
+/* The deadline abs on clock from, as a deadline on clock to. */
+static int move_deadline(clockid_t from, const struct timespec *abs, clockid_t to,
+                         struct timespec *out)
+{
+	struct timespec a, b;
+	long long ns;
+	if (from != CLOCK_REALTIME && from != CLOCK_MONOTONIC) return EINVAL;
+	if (abs->tv_nsec < 0 || abs->tv_nsec >= 1000000000L) return EINVAL;
+	if (from == to) {
+		*out = *abs;
+		return 0;
+	}
+	clock_gettime(from, &a);
+	clock_gettime(to, &b);
+	ns = (long long)(abs->tv_sec - a.tv_sec) * 1000000000LL + (abs->tv_nsec - a.tv_nsec)
+	   + b.tv_nsec;
+	out->tv_sec = b.tv_sec + ns / 1000000000LL;
+	out->tv_nsec = ns % 1000000000LL;
+	if (out->tv_nsec < 0) {
+		out->tv_nsec += 1000000000L;
+		out->tv_sec--;
+	}
+	return 0;
+}
+
+int pthread_cond_clockwait(pthread_cond_t *restrict c, pthread_mutex_t *restrict m,
+                           clockid_t clk, const struct timespec *restrict abs)
+{
+	struct timespec t;
+	int e = move_deadline(clk, abs, c->_c_clock, &t);
+	return e ? e : pthread_cond_timedwait(c, m, &t);
+}
+
+int pthread_mutex_clocklock(pthread_mutex_t *restrict m, clockid_t clk,
+                            const struct timespec *restrict abs)
+{
+	struct timespec t;
+	int e = move_deadline(clk, abs, CLOCK_REALTIME, &t);
+	return e ? e : pthread_mutex_timedlock(m, &t);
+}
+
+int pthread_rwlock_clockrdlock(pthread_rwlock_t *restrict rw, clockid_t clk,
+                               const struct timespec *restrict abs)
+{
+	struct timespec t;
+	int e = move_deadline(clk, abs, CLOCK_REALTIME, &t);
+	return e ? e : pthread_rwlock_timedrdlock(rw, &t);
+}
+
+int pthread_rwlock_clockwrlock(pthread_rwlock_t *restrict rw, clockid_t clk,
+                               const struct timespec *restrict abs)
+{
+	struct timespec t;
+	int e = move_deadline(clk, abs, CLOCK_REALTIME, &t);
+	return e ? e : pthread_rwlock_timedwrlock(rw, &t);
+}
+
+int pthread_clockjoin_np(pthread_t th, void **ret, clockid_t clk, const struct timespec *abs)
+{
+	struct timespec t;
+	int e;
+	if (!abs) return pthread_join(th, ret);
+	e = move_deadline(clk, abs, CLOCK_REALTIME, &t);
+	return e ? e : pthread_timedjoin_np(th, ret, &t);
+}
+
+int sem_clockwait(sem_t *restrict s, clockid_t clk, const struct timespec *restrict abs)
+{
+	struct timespec t;
+	int e = move_deadline(clk, abs, CLOCK_REALTIME, &t);
+	if (e) return errno = e, -1;
+	return sem_timedwait(s, &t);
+}
+
+/* The old single-address stack calls: the address is the stack's top, as
+ * ours keeps it. */
+int pthread_attr_setstackaddr(pthread_attr_t *a, void *addr)
+{
+	a->_a_stackaddr = (size_t)addr;
+	return 0;
+}
+
+int pthread_attr_getstackaddr(const pthread_attr_t *restrict a, void **restrict addr)
+{
+	*addr = (void *)a->_a_stackaddr;
+	return 0;
+}
+
+/* The _np spellings of POSIX's. */
+int pthread_mutexattr_setkind_np(pthread_mutexattr_t *a, int kind)
+{
+	return pthread_mutexattr_settype(a, kind);
+}
+
+int pthread_mutexattr_getkind_np(const pthread_mutexattr_t *restrict a, int *restrict kind)
+{
+	return pthread_mutexattr_gettype(a, kind);
+}
+
+int pthread_mutexattr_setrobust_np(pthread_mutexattr_t *a, int r)
+{
+	return pthread_mutexattr_setrobust(a, r);
+}
+
+int pthread_mutexattr_getrobust_np(const pthread_mutexattr_t *restrict a, int *restrict r)
+{
+	return pthread_mutexattr_getrobust(a, r);
+}
+
+int pthread_mutex_consistent_np(pthread_mutex_t *m)
+{
+	return pthread_mutex_consistent(m);
+}
+
+/* Reader or writer preference: ours has one policy, so any is accepted
+ * and the default is what is answered. */
+int pthread_rwlockattr_setkind_np(pthread_rwlockattr_t *a, int pref)
+{
+	(void)a;
+	return pref < 0 || pref > 2 ? EINVAL : 0;
+}
+
+int pthread_rwlockattr_getkind_np(const pthread_rwlockattr_t *restrict a, int *restrict pref)
+{
+	(void)a;
+	*pref = 0;
+	return 0;
+}
+
+void pthread_kill_other_threads_np(void) { }

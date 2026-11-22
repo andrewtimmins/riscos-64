@@ -90,8 +90,13 @@ enum {
 #define _a_sched __u.__i[3*__SU+1]
 #define _a_policy __u.__i[3*__SU+2]
 #define _a_prio __u.__i[3*__SU+3]
-#define _m_type __u.__i[0]
-#define _m_lock __u.__vi[1]
+/* RiscOS-64: the lock word at 0 and the type at 16, where glibc keeps
+ * __lock and __kind, so that a glibc-built program's static initialisers
+ * (PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP and the like set __kind) mean
+ * the same here (Doc.Plans.LinuxBinaries 2.3); pthread_mutex_t is
+ * glibc's 48 bytes (include/alltypes.h.in). */
+#define _m_lock __u.__vi[0]
+#define _m_type __u.__i[4]
 #define _m_waiters __u.__vi[2]
 #define _m_prev __u.__p[3]
 #define _m_next __u.__p[4]
