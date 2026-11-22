@@ -23,16 +23,18 @@ WL_PROTO  := $(addprefix $(HOST)/wl/,wayland-protocol.o xdg-shell-protocol.o \
                xdg-decoration-unstable-v1-protocol.o viewporter-protocol.o \
                fractional-scale-v1-protocol.o presentation-time-protocol.o \
                linux-dmabuf-v1-protocol.o server-decoration-protocol.o \
-               riscos-scroll-v1-protocol.o riscos-menu-v1-protocol.o)
+               riscos-scroll-v1-protocol.o riscos-menu-v1-protocol.o \
+               wayland-drm-protocol.o)
 
 .PHONY: test
 .SECONDARY:
 
-$(HOST)/inc/wayland-version.h: h/keys h/ext
+$(HOST)/inc/wayland-version.h: h/keys h/ext h/iconbar
 	@mkdir -p $(HOST)/inc
 	cp $(WL)/riscos64/wayland-version.h $@
 	cp h/keys $(HOST)/inc/keys.h
 	cp h/ext $(HOST)/inc/ext.h
+	cp h/iconbar $(HOST)/inc/iconbar.h
 
 # Upstream's sources include "../config.h": compiled from a copy beside one.
 $(HOST)/wlsrc/src/%.c: $(WL)/upstream/src/%.c
@@ -64,13 +66,18 @@ $(HOST)/ext.o: c/ext h/ext $(HOST)/inc/wayland-version.h
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
 
+$(HOST)/iconbar.o: c/iconbar h/iconbar $(HOST)/inc/wayland-version.h
+	@mkdir -p $(HOST)
+	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
+
 $(HOST)/fakewimp.o: test/host/fakewimp.c
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -c -o $@ $<
 
 # Without PIE: the server's RAM transfer buffer and window titles must be
 # below 4 GB, as on RISC OS, for a message's 32-bit word to name them.
-$(HOST)/server: $(HOST)/server.o $(HOST)/keys.o $(HOST)/keymap.o $(HOST)/ext.o $(HOST)/fakewimp.o \
+$(HOST)/server: $(HOST)/server.o $(HOST)/keys.o $(HOST)/keymap.o $(HOST)/ext.o $(HOST)/iconbar.o \
+                $(HOST)/fakewimp.o \
                 $(WL_SERVER) $(WL_PROTO)
 	$(CC_HOST) $(SAN) -no-pie -o $@ $^ $(shell pkg-config --libs libffi) -lpthread
 
