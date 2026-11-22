@@ -49,6 +49,7 @@ static long sys6(long n, long a, long b, long c, long d, long e, long f)
 #define sys4(n, a, b, c, d) sys6(n, (long)(a), (long)(b), (long)(c), (long)(d), 0, 0)
 
 #define SYS_openat          56
+#define SYS_readlinkat      78
 #define SYS_close           57
 #define SYS_write           64
 #define SYS_exit_group      94
@@ -70,6 +71,7 @@ static long sys6(long n, long a, long b, long c, long d, long e, long f)
 #define SIGCHLD    17
 
 static unsigned failed, passed;
+static char expect_leaf[] = "LinuxTest";      /* data from the file, as most programs have */
 static volatile int caught;
 
 static void check(int ok)
@@ -154,6 +156,18 @@ void linuxtest_main(long *sp)
   check(registers_kept());
   check(sys1(SYS_set_tid_address, 0) > 0);
   check(sys0(SYS_gettid) > 0);
+  /* glibc's static start asserts this (dl-origin.c): an absolute name,
+   * the program's own. */
+  {
+    char exe[512];
+    long n = sys4(SYS_readlinkat, AT_FDCWD, "/proc/self/exe", exe, sizeof exe - 1);
+    int  ok = n > (long)9 && exe[0] == '/';
+    if (ok) {
+      exe[n] = '\0';
+      ok = same(exe + n - 9, expect_leaf);
+    }
+    check(ok);
+  }
   check(sys1(SYS_uname, &u) == 0 && same(u.f[0], "Linux") && same(u.f[4], "aarch64"));
   check(sys2(SYS_clock_gettime, 1, t0) == 0 && sys2(SYS_clock_gettime, 1, t1) == 0 &&
         (t1[0] > t0[0] || (t1[0] == t0[0] && t1[1] >= t0[1])));
