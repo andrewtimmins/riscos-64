@@ -53,6 +53,13 @@ endif
 ifneq ($(THDMI_STRESS),)
   TESTFLAGS += -DTHDMI_STRESS=$(THDMI_STRESS)
 endif
+# NO_BOOT_WATCHDOG=1 (environment, diagnostic builds only): the watchdog is
+# not armed at the HAL's entry, so with *Configure Watchdog Off nothing ever
+# arms it and a machine that stops stays stopped, for someone to look at
+# (tvendor, 22/11/2026: a vendor's card).  Clean-build when switching it.
+ifneq ($(NO_BOOT_WATCHDOG),)
+  TESTFLAGS += -DHAL_NO_BOOT_WATCHDOG
+endif
 OBJ      := $(BUILD)/o
 OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .s.o,$(S_SOURCES)) $(addsuffix .o,$(C_SOURCES)))
 

@@ -1,0 +1,693 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* The boot log on the card (h.bootlog).
+ *
+ * 22/11/2026: a hardware vendor's Pi 3B+ failed the timer self-tests at
+ * boot and was then restarted by the watchdog, and the vendor has no
+ * serial lead, so nothing of what the port said came back.  This keeps
+ * every byte the port is sent (the log, and what is said straight to the
+ * port when something has stopped: c.timers, c.watchdog, c.spinlock,
+ * c.exception), and writes it, with a header of what the machine is, to
+ * BOOTLOG.TXT at the root of the card's first FAT partition (the
+ * firmware's, which any PC can read), when that file is already there.
+ * The file is the request: a card without one is never written to.
+ *
+ * Kept: the first 128 KB in the kernel's own memory, from the first byte
+ * (before the MMU is on, so with plain stores, no atomics: device memory
+ * takes none, c.lastwords), then, once the system heap is there, 2 MB
+ * from it: the first megabyte of the log kept for good, and the last
+ * megabyte as a ring.  The boot to the desktop is about 600 KB.
+ *
+ * Written by a thread of its own, through the VFS straight to the FAT
+ * driver, not FileSwitch, so that neither the RISC OS lock nor a module
+ * that holds it can stop it: when it is found, every 15 s for the first
+ * five minutes, then every minute for half an hour, then every ten, and
+ * at once when a self-test fails, when a CPU goes quiet or the RISC OS
+ * lock is held (c.watchdog), and when the boot finishes.  Each write
+ * logs the machine's counters first (per CPU ticks and interrupts, the
+ * busiest interrupts, the RISC OS lock, the throttling), so the file
+ * shows them over time.  The header is a fixed 16 KB, and the first
+ * megabyte is only ever added to, so a write rewrites the header and
+ * appends what is new; once the ring has wrapped, the last megabyte is
+ * rewritten too. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "block.h"
+#include "bootlog.h"
+#include "clock.h"
+#include "cpu.h"
+#include "devices.h"
+#include "hal.h"
+#include "irq.h"
+#include "loaderdisc.h"
+#include "log.h"
+#include "module.h"
+#include "riscoslock.h"
+#include "spinlock.h"
+#include "stdio.h"
+#include "string.h"
+#include "thread.h"
+#include "timers.h"
+#include "vfscore.h"
+#include "vfserror.h"
+#include "vfsfile.h"
+
+#define EARLY_BYTES  (128u * 1024u)
+#define BIG_BYTES    (2u * 1024u * 1024u)
+#define HEAD_BYTES   (1024u * 1024u)
+#define TAIL_BYTES   (BIG_BYTES - HEAD_BYTES)
+#define HEADER_BYTES 16384u
+#define FILE_NAME    "BOOTLOG/TXT"        /* BOOTLOG.TXT on the FAT disc */
+#define FIND_TRIES   60u                  /* every 2 s: two minutes for the card */
+#define DEVICES_SHOWN 12u
+
+/* --- keeping ------------------------------------------------------------- */
+
+static unsigned char  early[EARLY_BYTES];
+static unsigned char *big;
+static uint64_t       count;              /* bytes sent, kept or not */
+static bool           atomics;            /* the MMU is on: count by fetch-and-add */
+static uint64_t       switched_at;        /* count when big took over */
+
+void bootlog_byte(int c)
+{
+  uint64_t       p;
+  unsigned char *b;
+
+  if (!__atomic_load_n(&atomics, __ATOMIC_ACQUIRE)) {
+    p = count++;                          /* CPU 0 alone, early */
+    if (p < EARLY_BYTES)
+      early[p] = (unsigned char)c;
+    return;
+  }
+  p = __atomic_fetch_add(&count, 1u, __ATOMIC_RELAXED);
+  b = __atomic_load_n(&big, __ATOMIC_ACQUIRE);
+  if (b != NULL)
+    b[p < HEAD_BYTES ? p : HEAD_BYTES + (p - HEAD_BYTES) % TAIL_BYTES] = (unsigned char)c;
+  else if (p < EARLY_BYTES)
+    early[p] = (unsigned char)c;
+}
+
+void bootlog_memory(void)
+{
+  unsigned char *b = system_heap_claim(BIG_BYTES);
+  uint64_t       n;
+
+  __atomic_store_n(&atomics, true, __ATOMIC_RELEASE);
+  if (b == NULL) {
+    klog("bootlog: no 2 MB for the log from the system heap: only its first %u KB is kept",
+         EARLY_BYTES / 1024u);
+    return;
+  }
+  n = __atomic_load_n(&count, __ATOMIC_ACQUIRE);
+  memcpy(b, early, EARLY_BYTES);
+  if (n > EARLY_BYTES)                    /* what the early buffer had no room for */
+    memset(b + EARLY_BYTES, '?', (size_t)(n < HEAD_BYTES ? n : HEAD_BYTES) - EARLY_BYTES);
+  switched_at = n;
+  __atomic_store_n(&big, b, __ATOMIC_RELEASE);
+  klog("bootlog: the log is kept in memory from its first byte (%lu so far): its first MB "
+       "for good and its last MB as a ring, for BOOTLOG.TXT", (unsigned long)n);
+}
+
+uint64_t bootlog_count(void)
+{
+  return __atomic_load_n(&count, __ATOMIC_ACQUIRE);
+}
+
+/* The byte kept at position p, which must still be kept. */
+static unsigned char at(uint64_t p)
+{
+  unsigned char *b = __atomic_load_n(&big, __ATOMIC_ACQUIRE);
+
+  if (b == NULL)
+    return p < EARLY_BYTES ? early[p] : 0;
+  return b[p < HEAD_BYTES ? p : HEAD_BYTES + (p - HEAD_BYTES) % TAIL_BYTES];
+}
+
+/* The first position still kept after the head, for n bytes sent. */
+static uint64_t tail_from(uint64_t n)
+{
+  return n - HEAD_BYTES > TAIL_BYTES ? n - TAIL_BYTES : HEAD_BYTES;
+}
+
+bool bootlog_recent_has(const char *text, unsigned length)
+{
+  uint64_t n = bootlog_count(), from = n > length ? n - length : 0;
+  size_t   t = strlen(text), matched = 0;
+
+  if (big == NULL && n > EARLY_BYTES)
+    return false;
+  if (n > HEAD_BYTES && from < tail_from(n))
+    from = tail_from(n);
+  for (uint64_t p = from; p < n; p++) {
+    unsigned char c = at(p);
+    if (c == (unsigned char)text[matched]) {
+      if (++matched == t)
+        return true;
+    } else
+      matched = c == (unsigned char)text[0] ? 1 : 0;
+  }
+  return false;
+}
+
+/* --- the machine, said ---------------------------------------------------- */
+
+static char   header[HEADER_BYTES];
+static size_t header_used;
+
+static void put(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void put(const char *format, ...)
+{
+  va_list ap;
+  int     n;
+
+  if (header_used >= HEADER_BYTES - 256u)
+    return;
+  va_start(ap, format);
+  n = vsnprintf(header + header_used, HEADER_BYTES - 256u - header_used, format, ap);
+  va_end(ap);
+  if (n > 0)
+    header_used += (size_t)n < HEADER_BYTES - 256u - header_used
+                     ? (size_t)n : HEADER_BYTES - 256u - header_used - 1u;
+}
+
+/* One property tag from the VideoCore (HAL_VideoCoreProperty): false if
+ * it did not answer. */
+static bool vc(uint32_t tag, uint32_t in, unsigned request, unsigned response, uint32_t out[2])
+{
+  uint32_t w[2] = { in, 0 };
+
+  out[0] = out[1] = 0;
+  if (!hal_has(EntryNo_HAL_VideoCoreProperty) ||
+      !hal_videocore_property(tag, w, request, response))
+    return false;
+  out[0] = w[0];
+  out[1] = w[1];
+  return true;
+}
+
+static const char *board_type(unsigned type)
+{
+  switch (type) {
+    case 0x08: return "Raspberry Pi 3 Model B";
+    case 0x0A: return "Compute Module 3";
+    case 0x0D: return "Raspberry Pi 3 Model B+";
+    case 0x0E: return "Raspberry Pi 3 Model A+";
+    case 0x10: return "Compute Module 3+";
+    case 0x12: return "Raspberry Pi Zero 2 W";
+    default:   return "a board this kernel does not know";
+  }
+}
+
+static const char *maker(unsigned m)
+{
+  static const char *const names[] = { "Sony UK", "Egoman", "Embest", "Sony Japan",
+                                       "Embest", "Stadium" };
+  return m < sizeof names / sizeof names[0] ? names[m] : "an unknown maker";
+}
+
+static void throttled_words(uint32_t t)
+{
+  put("throttled &%05X:%s%s%s%s;%s%s%s%s%s\r\n", (unsigned)t,
+      (t & 1u) ? " UNDER-VOLTAGE NOW" : "", (t & 2u) ? " ARM frequency capped now" : "",
+      (t & 4u) ? " throttled now" : "", (t & 8u) ? " soft temperature limit now" : "",
+      (t & 0xFu) == 0 ? " nothing now" : "",
+      (t & 0x10000u) ? " under-voltage has happened since power-on" : "",
+      (t & 0x20000u) ? " capping has happened" : "",
+      (t & 0x40000u) ? " throttling has happened" : "",
+      (t & 0x80000u) ? " the soft limit has been reached" : "");
+}
+
+static void put_board(void)
+{
+  uint32_t w[2];
+
+  if (vc(0x00010002u, 0, 0, 1, w)) {
+    uint32_t r = w[0];
+    if (r & (1u << 23))
+      put("Board: revision code &%06X: %s, PCB revision 1.%u, %u MB, made by %s\r\n",
+          (unsigned)r, board_type((r >> 4) & 0xFFu), (unsigned)(r & 0xFu),
+          256u << ((r >> 20) & 7u), maker((r >> 16) & 0xFu));
+    else
+      put("Board: revision code &%08X (an old-style code)\r\n", (unsigned)r);
+  } else
+    put("Board: the VideoCore did not give the revision code\r\n");
+  if (vc(0x00000001u, 0, 0, 1, w))
+    put("VideoCore firmware: revision %u (&%08X)\r\n", (unsigned)w[0], (unsigned)w[0]);
+  if (vc(0x00010001u, 0, 0, 1, w))
+    put("Board model: &%08X\r\n", (unsigned)w[0]);
+}
+
+static void put_clocks(void)
+{
+  uint32_t set[2], measured[2], most[2], core[2], temp[2], limit[2], volts[2], t[2];
+
+  (void)vc(0x00030002u, 3u, 1, 2, set);
+  (void)vc(0x00030047u, 3u, 1, 2, measured);
+  (void)vc(0x00030004u, 3u, 1, 2, most);
+  (void)vc(0x00030002u, 4u, 1, 2, core);
+  (void)vc(0x00030006u, 0u, 1, 2, temp);
+  (void)vc(0x0003000Au, 0u, 1, 2, limit);
+  (void)vc(0x00030003u, 1u, 1, 2, volts);
+  put("ARM clock: set %u MHz, measured %u MHz, the firmware's most %u MHz; core clock %u MHz\r\n",
+      (unsigned)(set[1] / 1000000u), (unsigned)(measured[1] / 1000000u),
+      (unsigned)(most[1] / 1000000u), (unsigned)(core[1] / 1000000u));
+  put("Temperature: %u.%u C (the firmware's limit %u C); core voltage %u.%04u V\r\n",
+      (unsigned)(temp[1] / 1000u), (unsigned)(temp[1] % 1000u / 100u),
+      (unsigned)(limit[1] / 1000u), (unsigned)(volts[1] / 1000000u),
+      (unsigned)(volts[1] % 1000000u / 100u));
+  if (vc(0x00030046u, 0u, 1, 1, t)) {
+    put("Power: ");
+    throttled_words(t[0]);
+  } else
+    put("Power: the VideoCore did not say whether it is throttling\r\n");
+}
+
+/* The busiest interrupts since the last write, by device: their counts
+ * since the start and since then. */
+static uint64_t last_device[256], last_takes, last_at_ns;
+
+static void put_counters(bool header_too)
+{
+  int      devices = irq_max() < 256 ? irq_max() : 256;
+  uint64_t now = clock_monotonic_ns(), takes = riscos_lock_takes();
+  uint64_t span = now > last_at_ns ? now - last_at_ns : 1u;
+  char     line[640];
+  size_t   u = 0;
+  unsigned waiting = 0, held = 0, holder;
+  uint64_t taken_at = 0;
+  bool     shown[256];
+
+  memset(shown, 0, sizeof shown);
+  u += (size_t)snprintf(line + u, sizeof line - u, "bootlog: at %lu s: CPUs (ticks, "
+                        "interrupts, legacy calls)",
+                        (unsigned long)(now / 1000000000u));
+  for (unsigned n = 0; n < CPU_MAX && u < sizeof line - 64; n++) {
+    cpu_t *c = cpu_block(n);
+    if (c == NULL || !c->online)
+      continue;
+    u += (size_t)snprintf(line + u, sizeof line - u, " %u: %lu %lu %lu;", n,
+                          (unsigned long)c->ticks, (unsigned long)c->irq_count,
+                          (unsigned long)devices_legacy_calls(n));
+  }
+  u += (size_t)snprintf(line + u, sizeof line - u, " busiest interrupts (device: count, a "
+                        "second since the last):");
+  for (unsigned k = 0; k < DEVICES_SHOWN && u < sizeof line - 48; k++) {
+    int      best = -1;
+    uint64_t best_d = 0;
+    for (int d = 0; d < devices; d++) {
+      uint64_t c = irq_device_count(d), delta = c - last_device[d];
+      if (!shown[d] && c != 0 && (best < 0 || delta > best_d)) {
+        best = d;
+        best_d = delta;
+      }
+    }
+    if (best < 0)
+      break;
+    shown[best] = true;
+    u += (size_t)snprintf(line + u, sizeof line - u, " %d: %lu, %lu;", best,
+                          (unsigned long)irq_device_count(best),
+                          (unsigned long)(best_d * 1000000000u / span));
+  }
+  holder = riscos_lock_owner(&waiting, &held, &taken_at);
+  if (u < sizeof line - 96)
+    u += (size_t)snprintf(line + u, sizeof line - u, " the RISC OS lock taken %lu times a "
+                          "second, ", (unsigned long)((takes - last_takes) * 1000000000u / span));
+  if (u < sizeof line - 96) {
+    if (holder == 0)
+      (void)snprintf(line + u, sizeof line - u, "free, %u waiting", waiting);
+    else
+      (void)snprintf(line + u, sizeof line - u, "held by thread &%X, %u deep, %u waiting",
+                     holder, held, waiting);
+  }
+  klog("%s", line);
+  if (header_too) {
+    const char *title = NULL;
+    uint64_t    offset = 0;
+
+    put("CPUs online: %u\r\n", cpu_online_count());
+    for (unsigned n = 0; n < CPU_MAX; n++) {
+      cpu_t *c = cpu_block(n);
+      if (c == NULL || !c->online)
+        continue;
+      put("  CPU %u: %lu ticks, %lu interrupts, %lu IPIs, %lu thread switches, %lu legacy "
+          "interrupt calls\r\n", n, (unsigned long)c->ticks, (unsigned long)c->irq_count,
+          (unsigned long)c->ipis, (unsigned long)c->switches,
+          (unsigned long)devices_legacy_calls(n));
+    }
+    put("Interrupts by device since the start (a second, over the last %lu ms):\r\n",
+        (unsigned long)(span / 1000000u));
+    for (int d = 0; d < devices; d++) {
+      uint64_t c = irq_device_count(d);
+      if (c != 0)
+        put("  device %d: %lu (%lu a second)\r\n", d, (unsigned long)c,
+            (unsigned long)((c - last_device[d]) * 1000000000u / span));
+    }
+    put("Timer threads:\r\n");
+    for (unsigned n = 0; n < CPU_MAX; n++) {
+      char t[200];
+      if (timers_cpu_ready(n)) {
+        timers_describe(n, t, sizeof t);
+        put("  %s\r\n", t);
+      }
+    }
+    if (holder == 0)
+      put("RISC OS lock: free, %u waiting, taken %lu times since the start\r\n", waiting,
+          (unsigned long)takes);
+    else if (module_name_address(taken_at, &title, &offset)) {
+      unsigned w = 0;
+
+      while (w < 32 && (unsigned char)title[w] > ' ')
+        w++;
+      put("RISC OS lock: held by thread &%X, %u deep, taken at %.*s+&%lX, %u waiting\r\n",
+          holder, held, (int)w, title, (unsigned long)offset, waiting);
+    } else
+      put("RISC OS lock: held by thread &%X, %u deep, taken at &%lX, %u waiting\r\n", holder,
+          held, (unsigned long)taken_at, waiting);
+  }
+  for (int d = 0; d < devices; d++)
+    last_device[d] = irq_device_count(d);
+  last_takes = takes;
+  last_at_ns = now;
+}
+
+/* The lines of the log that say what is on USB: every one with "USB: "
+ * in it (the module's own lines, some cut into by other output). */
+static void put_usb(uint64_t n)
+{
+  char     line[200];
+  unsigned used = 0, lines = 0;
+  uint64_t p = 0, end = n < HEAD_BYTES ? n : HEAD_BYTES;
+
+  put("USB, from the log (the controller, every device found, and what became of it):\r\n");
+  for (int part = 0; part < 2; part++) {
+    for (; p < end; p++) {
+      unsigned char c = at(p);
+      if (c == '\n' || c == '\r' || used == sizeof line - 1) {
+        const char *u;
+        line[used] = '\0';
+        used = 0;
+        if ((u = strstr(line, "EtherUSB: ")) != NULL || (u = strstr(line, "USB: ")) != NULL) {
+          if (header_used >= HEADER_BYTES - 1024u) {
+            put("  (more in the log below)\r\n");
+            return;
+          }
+          put("  %s\r\n", u);
+          lines++;
+        }
+      } else if (c >= ' ')
+        line[used++] = (char)c;
+    }
+    if (n <= HEAD_BYTES)
+      break;
+    p = tail_from(n);
+    end = n;
+    used = 0;
+  }
+  if (lines == 0)
+    put("  none: the log has no USB lines\r\n");
+}
+
+/* --- writing -------------------------------------------------------------- */
+
+static vfs_mount_t *disc;               /* counted, once found; no node is kept */
+static char         where[64];
+static bool         kept;
+static uint64_t     on_disc;            /* the head's bytes written and kept */
+static unsigned     writes, failures;
+static const char *volatile wanted;     /* why the next write is wanted now */
+/* While self-tests run (the boot's, *SelfTest's), nothing is looked up or
+ * written: the file and run checks count the VFS's nodes and open files
+ * (c.testfiles, c.testrun), and a write would be one more.  A write that
+ * is wanted is put off until they end, or for a minute at most, and
+ * anything waits at most three minutes, so that a boot stuck in its
+ * tests is still written. */
+static unsigned quiet_depth;
+static uint64_t quiet_since;            /* centiseconds */
+static spinlock_t quiet_lock = SPINLOCK_INIT;
+
+void bootlog_quiet(bool on)
+{
+  uint64_t state = spinlock_acquire(&quiet_lock);
+
+  if (on) {
+    if (quiet_depth++ == 0)
+      quiet_since = clock_centiseconds();
+  } else if (quiet_depth != 0)
+    quiet_depth--;
+  spinlock_release(&quiet_lock, state);
+}
+
+bool bootlog_kept(void)
+{
+  return __atomic_load_n(&kept, __ATOMIC_ACQUIRE);
+}
+
+void bootlog_request(const char *why)
+{
+  __atomic_store_n(&wanted, why, __ATOMIC_RELEASE);
+}
+
+/* BOOTLOG.TXT at the root of a card's first FAT partition. */
+static bool find(void)
+{
+  for (block_device_t *d = block_next(NULL); d != NULL; d = block_next(d)) {
+    block_device_t *fw;
+    vfs_mount_t    *m;
+    vfs_node_t     *root, *n = NULL;
+    vfs_attr_t      attr;
+
+    if (block_whole(d) != d || (fw = loader_firmware_partition(d)) == NULL)
+      continue;
+    if ((m = vfs_mount_on_device(fw)) == NULL)
+      continue;
+    if ((root = vfs_node_get(m, m->root)) == NULL) {
+      vfs_mount_put(m);
+      continue;
+    }
+    if (vfs_lookup(root, FILE_NAME, &n) == NULL && n != NULL &&
+        vfs_get_attr(n, &attr) == NULL && attr.kind == VFS_FILE) {
+      vfs_node_put(n);
+      vfs_node_put(root);
+      disc = m;
+      snprintf(where, sizeof where, "%s::%s.$.BOOTLOG/TXT", m->fs, m->name);
+      return true;
+    }
+    if (n != NULL)
+      vfs_node_put(n);
+    vfs_node_put(root);
+    vfs_mount_put(m);
+  }
+  return false;
+}
+
+static const os_error_t *write_part(vfs_file_t *f, uint64_t offset, uint64_t from, uint64_t to)
+{
+  unsigned char *b = __atomic_load_n(&big, __ATOMIC_ACQUIRE);
+
+  if (to <= from)
+    return NULL;
+  if (b == NULL)
+    return vfs_write_kernel(f, offset, early + from, to - from);
+  if (from < HEAD_BYTES)
+    return vfs_write_kernel(f, offset, b + from, to - from);
+  {
+    uint64_t          i = (from - HEAD_BYTES) % TAIL_BYTES, run = TAIL_BYTES - i;
+    const os_error_t *e;
+
+    if (run >= to - from)
+      return vfs_write_kernel(f, offset, b + HEAD_BYTES + i, to - from);
+    if ((e = vfs_write_kernel(f, offset, b + HEAD_BYTES + i, run)) != NULL)
+      return e;
+    return vfs_write_kernel(f, offset + run, b + HEAD_BYTES, to - from - run);
+  }
+}
+
+static void write_file(const char *why)
+{
+  uint64_t          n, total, now = clock_monotonic_ns() / 1000000u;
+  vfs_file_t       *f = NULL;
+  vfs_node_t       *root, *file = NULL;
+  const os_error_t *e;
+  char              marker[160];
+  size_t            marker_length = 0;
+
+  /* The counters into the log first, then the header. */
+  header_used = 0;
+  put("RiscOS-64 boot log (BOOTLOG.TXT), written by the kernel %lu.%03lu s after the "
+      "start, write %u, because: %s\r\n", (unsigned long)(now / 1000u),
+      (unsigned long)(now % 1000u), writes + 1u, why);
+  put("Send this file back as it is. The header is what the machine is now; the log "
+      "below is everything the serial port was sent, from the start.\r\n\r\n");
+  put_board();
+  put_clocks();
+  put_counters(true);
+  n = bootlog_count();
+  put_usb(n);
+  if (switched_at > EARLY_BYTES)
+    put("(The log's bytes %u to %lu were lost before the 2 MB buffer was there; they are "
+        "shown as ?.)\r\n", EARLY_BYTES, (unsigned long)switched_at);
+  if (big == NULL && n > EARLY_BYTES)
+    put("(Only the first %u KB of the log was kept: there was no memory for more.)\r\n",
+        EARLY_BYTES / 1024u);
+  put("\r\n---- the log, from the start ----\r\n");
+  memset(header + header_used, ' ', HEADER_BYTES - header_used);
+  header[HEADER_BYTES - 2] = '\r';
+  header[HEADER_BYTES - 1] = '\n';
+
+  if (big == NULL && n > EARLY_BYTES)
+    n = EARLY_BYTES;
+  total = HEADER_BYTES + (n < HEAD_BYTES ? n : HEAD_BYTES);
+  if (n > HEAD_BYTES) {
+    uint64_t from = tail_from(n);
+    marker_length = (size_t)snprintf(marker, sizeof marker, "\r\n[bootlog: %lu bytes of the "
+                                     "log after its first megabyte are left out here; the "
+                                     "last megabyte follows]\r\n",
+                                     (unsigned long)(from - HEAD_BYTES));
+    total += marker_length + (n - from);
+  }
+
+  root = vfs_node_get(disc, disc->root);
+  if (root == NULL)
+    e = vfs_error(VFSError_NoMemory);
+  else if ((e = vfs_lookup(root, FILE_NAME, &file)) == NULL && file == NULL)
+    e = vfs_error(VFSError_NoMemory);
+  if (e == NULL)
+    e = vfs_open(file, VFS_OPEN_WRITE, NULL, &f);
+  if (e == NULL)
+    e = vfs_write_kernel(f, 0, header, HEADER_BYTES);
+  /* The head from what is not yet there for certain: the last few bytes
+   * written may have been counted before they were stored. */
+  if (e == NULL)
+    e = write_part(f, HEADER_BYTES + on_disc, on_disc, n < HEAD_BYTES ? n : HEAD_BYTES);
+  if (e == NULL && n > HEAD_BYTES) {
+    e = vfs_write_kernel(f, HEADER_BYTES + HEAD_BYTES, marker, marker_length);
+    if (e == NULL)
+      e = write_part(f, HEADER_BYTES + HEAD_BYTES + marker_length, tail_from(n), n);
+  }
+  if (e == NULL)
+    e = vfs_set_extent(f, total);
+  if (e == NULL)
+    e = vfs_sync(f);
+  if (f != NULL) {
+    const os_error_t *c;
+
+    vfs_stamp(f);
+    c = vfs_close(f);
+    if (e == NULL)
+      e = c;
+  }
+  if (file != NULL)
+    vfs_node_put(file);
+  if (root != NULL)
+    vfs_node_put(root);
+  if (e != NULL) {
+    failures++;
+    on_disc = 0;
+    klog("bootlog: %s could not be written (%s): %s", where, why, e->errmess);
+    return;
+  }
+  writes++;
+  {
+    uint64_t head = n < HEAD_BYTES ? n : HEAD_BYTES;
+    on_disc = head > 64u ? head - 64u : 0;
+  }
+  klog("bootlog: %s written, %lu bytes (%s)", where, (unsigned long)total, why);
+}
+
+static unsigned interval_cs(uint64_t seconds)
+{
+  return seconds < 300u ? 1500u : seconds < 1800u ? 6000u : 60000u;
+}
+
+static void writer(void *arg)
+{
+  uint64_t next = 0, next_try = 0, wanted_since = 0;
+  unsigned tries = 0;
+  bool     found = false;
+  (void)arg;
+
+  for (;;) {
+    uint64_t    now, since;
+    const char *why;
+    unsigned    depth;
+    bool        may;
+
+    thread_sleep(50);
+    now = clock_centiseconds();
+    why = __atomic_load_n(&wanted, __ATOMIC_ACQUIRE);
+    if (why != NULL && wanted_since == 0)
+      wanted_since = now;
+    {
+      uint64_t state = spinlock_acquire(&quiet_lock);
+      depth = quiet_depth;
+      since = quiet_since;
+      spinlock_release(&quiet_lock, state);
+    }
+    may = depth == 0 || (why != NULL && now - wanted_since >= 6000u) ||
+          now - since >= 18000u;
+    if (!may)
+      continue;
+    if (!found) {
+      if (now < next_try)
+        continue;
+      if (!find()) {
+        if (++tries >= FIND_TRIES) {
+          klog("bootlog: no card has a BOOTLOG.TXT at the root of its first FAT partition, "
+               "so the log is kept in memory only (put an empty BOOTLOG.TXT there to have "
+               "it written)");
+          thread_exit();
+        }
+        next_try = now + 200u;
+        continue;
+      }
+      found = true;
+      __atomic_store_n(&kept, true, __ATOMIC_RELEASE);
+      klog("bootlog: %s is there, so the log is written to it: now, every 15 s for five "
+           "minutes, then every minute for half an hour, then every ten, and at once when a "
+           "self-test fails, a CPU goes quiet, the RISC OS lock is held, or the boot ends "
+           "(not while self-tests run, for a minute at most)", where);
+      why = "BOOTLOG.TXT was found";
+    } else if (why == NULL && now < next)
+      continue;
+    (void)__atomic_exchange_n(&wanted, NULL, __ATOMIC_ACQ_REL);
+    wanted_since = 0;
+    write_file(why != NULL ? why : "its time came");
+    next = clock_centiseconds() + interval_cs(clock_monotonic_ns() / 1000000000u);
+  }
+}
+
+void bootlog_start(void)
+{
+  if (thread_create("boot log", writer, NULL, 1, THREAD_ANY_CPU) == NULL)
+    klog("bootlog: no thread to write BOOTLOG.TXT; the log is kept in memory only");
+}
+
+void bootlog_failed(const char *name, unsigned failed)
+{
+  klog("bootlog: the %s self-test failed (%u checks): the machine's counters and every "
+       "thread follow", name, failed);
+  put_counters(false);                    /* to the log only: the header is the writer's */
+  timers_say_threads("bootlog: every thread, after a self-test failed:");
+  bootlog_request("a self-test failed");
+}
