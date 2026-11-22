@@ -75,10 +75,10 @@
 #define DROPBEAR_PIDFILE "/tmp/dropbear.pid"
 
 /* The sftp subsystem: OpenSSH's sftp-server, in the module's ResourceFS
- * files (Resources:$.SSHServer.sftp-server). */
+ * files (Resources:$.Resources.SSHServer.sftp-server). */
 #define DROPBEAR_SFTPSERVER 1
-#define SFTPSERVER_PATH "/Resources/SSHServer/sftp-server"
+#define SFTPSERVER_PATH "/Resources/Resources/SSHServer/sftp-server"
 
-#define DEFAULT_PATH "/usr/local/bin:/usr/bin:/bin:/Resources/SSHServer"
-#define DEFAULT_ROOT_PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/Resources/SSHServer"
+#define DEFAULT_PATH "/usr/local/bin:/usr/bin:/bin:/Resources/Resources/SSHServer"
+#define DEFAULT_ROOT_PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/Resources/Resources/SSHServer"
 #define LOG_COMMANDS 1

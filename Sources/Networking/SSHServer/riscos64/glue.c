@@ -18,7 +18,7 @@
  *
  * The SSHServer module takes a connection and starts this program as
  *
- *     Resources:$.SSHServer.dropbear <socket handle> -i -w ...
+ *     Resources:$.Resources.SSHServer.dropbear <socket handle> -i -w ...
  *
  * session.c's main attaches the Internet module's socket as descriptors 0 and 1
  * (OS_Descriptor 25, source &41200, as CLib's socket() does), puts
