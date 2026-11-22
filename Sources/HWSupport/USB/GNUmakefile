@@ -16,6 +16,7 @@
 # the C library, GNU ld with Tools.mk.module/ld, then modlink).
 #
 #   gmake          build work/USB
+#   gmake test     the host test of the LAN9514's registers and framing (test)
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
@@ -25,7 +26,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := usb hcd usbdi client hub keyboard keymap mouse storage ether cdce lan78xx
+SOURCES  := usb hcd usbdi client hub keyboard keymap mouse storage ether cdce lan78xx smsc95xx lan9514
 # The HID report descriptor reader is the Bluetooth module's (its c.hidparse
 # and h.hidparse, which use nothing of that module's own), for the mouse.
 BTDIR    := ../Bluetooth
@@ -37,7 +38,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/i
 # relinked when one of them has changed.
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools clean test FORCE
 .SECONDARY:
 
 all: $(WORK)/USB
@@ -79,5 +80,9 @@ $(WORK)/USB: $(WORK)/USB.elf | tools
 
 -include $(wildcard $(OBJ)/*.d)
 
+test:
+	@$(MAKE) -s -C test
+
 clean:
 	rm -rf $(WORK)
+	@$(MAKE) -s -C test clean

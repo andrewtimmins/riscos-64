@@ -1,0 +1,531 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The SMSC/Microchip LAN9512/LAN9514 Ethernet function (the Raspberry Pi
+ * 3 Model B's, &0424 &EC00, behind the chip's own hub) as a DCI 4 driver
+ * through c.ether, as c.lan78xx is for the 3B+'s LAN7515.  The chip is
+ * driven by c.smsc95xx (the original EtherUSB's c.smsc95xx, ported); this
+ * is the USB side: the register requests (vendor &A1 read, &A0 write)
+ * with their own half-second limit, the bulk pipes, the transmit ring
+ * and the receive transfers (c.lan78xx's, with this chip's framing), and
+ * the link watch.
+ *
+ * One ROM serves the 3B and the 3B+: this driver and c.lan78xx are both
+ * in it, and c.usbdi offers each device to both, so the USB ID alone
+ * decides (&EC00 here, &7800 there).  Nothing depends on the board.
+ *
+ * It must fail safe, since nobody here has a 3B (tlan9514, 22/11/2026):
+ * the bring-up is one job with a ten-second deadline (c.smsc95xx's
+ * smsc_begin); every register request has half a second; every wait for
+ * the chip sleeps between reads; the first failure ends the bring-up,
+ * which frees what it took, says why, adds a "board NOTICE:" line for
+ * the boot screen and leaves the device alone.  The machine carries on
+ * without wired networking.  Every line it says starts "USB: lan9514:",
+ * so that BOOTLOG.TXT's header picks it up (Kernel c.bootlog, put_usb).
+ * All of it runs in the module's worker
+ * (c.usb, usb_work), which holds no lock.
+ *
+ * The MAC address: a Pi 3B has no EEPROM, and its firmware knows the
+ * board's address (mailbox tag &00010003, Get board MAC address), which
+ * is taken first; then an EEPROM's, then what the chip holds, then one
+ * made from the device's serial number, locally administered.
+ *
+ * Not yet run on a board.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ether.h"
+#include "hcd.h"
+#include "kernel.h"
+#include "smsc95xx.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "usb.h"
+#include "usbdi.h"
+
+extern const usbd_driver_t lan9514_driver;
+extern void *usb_private_word;
+extern void usb_link_entry(void);
+
+#define VENDOR_MICROCHIP 0x0424u
+#define PRODUCT_LAN951X  0xEC00u          /* LAN9512, LAN9513, LAN9514 */
+
+#define USB_VENDOR_REQUEST_WRITE_REGISTER 0xA0u
+#define USB_VENDOR_REQUEST_READ_REGISTER  0xA1u
+#define USB_TYPE_VENDOR 0x40u
+
+#define REG_TIMEOUT_CS   50u              /* one register request */
+#define BRINGUP_CS       1000u            /* the whole bring-up */
+#define LINK_LOOK_CS     100u             /* one look at the link */
+
+#define EntryNo_HAL_VideoCoreProperty 132 /* Kernel h.halapi */
+#define TAG_GET_BOARD_MAC 0x00010003u
+
+/* Transmit and receive as c.lan78xx's (its comment says why a ring).
+ * The receive transfers are the burst cap's 12 KB and a frame; each
+ * transmit transfer holds five full frames, 8 KB, so the whole adaptor
+ * takes 96 KB of USB's 256 KB of DMA memory (c.usb USB_BUFFER), less
+ * than the LAN78xx's 120 KB. */
+#define RX_XFERS     2u
+#define TX_XFERS     8u
+#define TX_IN_FLIGHT 2u
+#define TX_BYTES     8192u
+#define RX_BYTES     SMSC_RX_BYTES
+
+typedef struct {
+  usbd_device_t *udev;
+  usbd_pipe_t   *rx, *tx;
+  usbd_xfer_t   *rxx[RX_XFERS], *txx[TX_XFERS];
+  volatile int   tx_lock;
+  unsigned       tx_first, tx_in_flight, tx_ready, tx_fill, tx_len[TX_XFERS];
+  uint32_t       chip_id;
+  ether_dev_t   *dev;
+  smsc_io_t      io;
+  bool           linked;
+  unsigned       look_failures;
+} lan_t;
+
+static lan_t *the_lan;                    /* the link watch's; one adaptor of this kind */
+
+/* --- the transport for c.smsc95xx ---------------------------------------- */
+
+static unsigned long now_cs(void)
+{
+  long t = 0;
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+/* usbd_do_request, with REG_TIMEOUT_CS rather than five seconds. */
+static int request(lan_t *sc, const usb_setup_t *req, uint8_t data[4])
+{
+  usbd_xfer_t *x = usbd_alloc_xfer(sc->udev, 4);
+  bool         in = (req->type & USB_DIR_IN) != 0;
+  int          status;
+
+  if (x == NULL)
+    return USBD_NOMEM;
+  usbd_setup_default_xfer(x, sc->udev, NULL, req, USBD_SYNCHRONOUS | USBD_SHORT_XFER_OK,
+                          REG_TIMEOUT_CS, NULL);
+  if (!in)
+    memcpy(x->buffer, data, 4);
+  status = usbd_transfer(x);
+  if (status == USBD_NORMAL_COMPLETION && in) {
+    if (x->actual == 4)
+      memcpy(data, x->buffer, 4);
+    else
+      status = USBD_SHORT_XFER;
+  }
+  if (status != USBD_TIMEOUT || hcd_idle(x->pipe))
+    usbd_free_xfer(x);                    /* else the channel may still have it: let it go */
+  return status;
+}
+
+static bool io_read(void *ctx, unsigned reg, uint32_t *value)
+{
+  lan_t      *sc = ctx;
+  usb_setup_t req = { USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_DEVICE,
+                      USB_VENDOR_REQUEST_READ_REGISTER, 0, (uint16_t)reg, 4 };
+  uint8_t     b[4] = { 0 };
+
+  if (sc->udev->gone || request(sc, &req, b) != USBD_NORMAL_COMPLETION)
+    return false;
+  *value = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+  return true;
+}
+
+static bool io_write(void *ctx, unsigned reg, uint32_t value)
+{
+  lan_t      *sc = ctx;
+  usb_setup_t req = { USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_DEVICE,
+                      USB_VENDOR_REQUEST_WRITE_REGISTER, 0, (uint16_t)reg, 4 };
+  uint8_t     b[4] = { (uint8_t)value, (uint8_t)(value >> 8), (uint8_t)(value >> 16),
+                       (uint8_t)(value >> 24) };
+
+  return !sc->udev->gone && request(sc, &req, b) == USBD_NORMAL_COMPLETION;
+}
+
+static unsigned long io_now(void *ctx)
+{
+  (void)ctx;
+  return now_cs();
+}
+
+static void io_pause(void *ctx, unsigned cs)
+{
+  (void)ctx;
+  usb_wait(cs);                           /* asleep (OS_Clock 3), not spinning */
+}
+
+/* --- frames ---------------------------------------------------------------- */
+
+static void rx_done(usbd_xfer_t *x, void *priv, int status)
+{
+  lan_t    *sc = priv;
+  size_t    at = 0;
+  smsc_rx_t f;
+  int       got;
+
+  if (status == USBD_CANCELLED || sc->udev->gone)
+    return;
+  if (status == USBD_NORMAL_COMPLETION || status == USBD_SHORT_XFER) {
+    while ((got = smsc_rx_next(x->buffer, x->actual, &at, &f)) > 0) {
+      if (f.error)
+        ether_rx_error(sc->dev);
+      else if (!f.filtered)
+        ether_receive(sc->dev, f.frame, f.length);
+    }
+    if (got < 0)
+      ether_rx_error(sc->dev);
+  } else
+    ether_rx_error(sc->dev);
+  usbd_setup_xfer(x, sc->rx, sc, RX_BYTES, USBD_SHORT_XFER_OK, 0, rx_done);
+  (void)usbd_transfer(x);
+}
+
+/* c.lan78xx's tx_lock: interrupts off for a few instructions while
+ * another CPU finishes the same short section; nothing waits on the chip
+ * or on USB inside it. */
+static uint64_t tx_lock(lan_t *sc)
+{
+  uint64_t daif;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #3" : "=r"(daif) : : "memory");
+  while (__atomic_exchange_n(&sc->tx_lock, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  return daif;
+}
+
+static void tx_unlock(lan_t *sc, uint64_t daif)
+{
+  __atomic_store_n(&sc->tx_lock, 0, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+static void tx_done(usbd_xfer_t *x, void *priv, int status);
+
+static void tx_kick(lan_t *sc)
+{
+  while (sc->tx_in_flight < TX_IN_FLIGHT && sc->tx_ready > 0) {
+    unsigned     n = (sc->tx_first + sc->tx_in_flight) % TX_XFERS;
+    usbd_xfer_t *x = sc->txx[n];
+    unsigned     length = sc->tx_ready == 1 ? sc->tx_fill : sc->tx_len[n];
+
+    sc->tx_ready--;
+    if (sc->tx_ready == 0)
+      sc->tx_fill = 0;
+    usbd_setup_xfer(x, sc->tx, sc, length, 0, 0, tx_done);
+    sc->tx_in_flight++;
+    if (usbd_transfer(x) != USBD_IN_PROGRESS) {
+      sc->tx_in_flight--;
+      sc->tx_ready = sc->tx_fill = 0;
+      ether_tx_error(sc->dev);
+    }
+  }
+}
+
+static void tx_done(usbd_xfer_t *x, void *priv, int status)
+{
+  lan_t   *sc = priv;
+  uint64_t daif;
+
+  (void)x;
+  if (status != USBD_NORMAL_COMPLETION)
+    ether_tx_error(sc->dev);
+  daif = tx_lock(sc);
+  if (sc->tx_in_flight > 0) {
+    sc->tx_first = (sc->tx_first + 1) % TX_XFERS;
+    sc->tx_in_flight--;
+  }
+  if (status != USBD_CANCELLED && !sc->udev->gone)
+    tx_kick(sc);
+  tx_unlock(sc, daif);
+}
+
+/* device_transmit: TX_CMD_A and TX_CMD_B, then the frame padded to a
+ * word (c.smsc95xx smsc_tx_put), on the end of the last transfer not yet
+ * sent if it has room, else at the start of the next. */
+static bool lan_transmit(ether_dev_t *dev, const uint8_t *frame, size_t length)
+{
+  lan_t   *sc = ether_softc(dev);
+  size_t   total = (8 + length + 3) & ~(size_t)3, put;
+  uint64_t daif;
+  uint8_t *b;
+
+  if (length == 0 || length > SMSC_ETHER_MAX - 4)
+    return false;
+  daif = tx_lock(sc);
+  if (sc->tx_ready == 0 || sc->tx_fill + total > TX_BYTES) {
+    if (sc->tx_in_flight + sc->tx_ready == TX_XFERS) {
+      tx_unlock(sc, daif);
+      return false;                       /* every transfer full: if_snd keeps it */
+    }
+    if (sc->tx_ready > 0) {
+      unsigned n = (sc->tx_first + sc->tx_in_flight + sc->tx_ready - 1) % TX_XFERS;
+      sc->tx_len[n] = sc->tx_fill;
+    }
+    sc->tx_ready++;
+    sc->tx_fill = 0;
+  }
+  b = sc->txx[(sc->tx_first + sc->tx_in_flight + sc->tx_ready - 1) % TX_XFERS]->buffer;
+  put = smsc_tx_put(b + sc->tx_fill, TX_BYTES - sc->tx_fill, frame, length);
+  sc->tx_fill += (unsigned)put;
+  tx_kick(sc);
+  tx_unlock(sc, daif);
+  return put != 0;
+}
+
+static const ether_backend_t lan_backend = { "lan9514", lan_transmit };
+
+/* --- the link: every two seconds, in the worker ---------------------------- */
+
+static void say_link_lost(lan_t *sc)
+{
+  char line[200];
+
+  snprintf(line, sizeof line, "USB: lan9514: device %u: the PHY stopped answering (%s); the link is "
+           "taken as down and still watched", sc->udev->address, sc->io.why);
+  usb_say(line);
+}
+
+void lan9514_link_check(void);
+void lan9514_link_check(void)
+{
+  lan_t      *sc = the_lan;
+  smsc_link_t l;
+
+  if (sc == NULL || sc->dev == NULL || sc->udev->gone)
+    return;
+  smsc_begin(&sc->io, LINK_LOOK_CS);
+  if (!smsc_link_read(&sc->io, &l)) {
+    /* Said once, after three looks in a row; quiet after that. */
+    if (++sc->look_failures == 3)
+      say_link_lost(sc);
+    if (sc->linked) {
+      sc->linked = false;
+      ether_link(sc->dev, false, 0, ETHER_DUPLEX_UNKNOWN);
+    }
+    return;
+  }
+  sc->look_failures = 0;
+  if (l.up == sc->linked)
+    return;
+  sc->linked = l.up;
+  if (l.up && !smsc_update_medium(&sc->io, &l)) {
+    char line[200];
+    snprintf(line, sizeof line, "USB: lan9514: device %u: the MAC could not be set to the link (%s)",
+             sc->udev->address, sc->io.why);
+    usb_say(line);
+  }
+  ether_link(sc->dev, l.up, l.mbps,
+             !l.up ? ETHER_DUPLEX_UNKNOWN : l.full_duplex ? ETHER_DUPLEX_FULL : ETHER_DUPLEX_HALF);
+}
+
+/* --- attach ---------------------------------------------------------------- */
+
+static bool lan9514_match(usbd_device_t *dev)
+{
+  return dev->ddesc.vendor == VENDOR_MICROCHIP && dev->ddesc.product == PRODUCT_LAN951X;
+}
+
+/* The firmware's address for the board (the 3B's wired MAC address). */
+static bool firmware_mac(uint8_t mac[6])
+{
+  uint32_t w[2] = { 0, 0 };
+  long     out = 0;
+
+  if (_swix(OS_Hardware, _INR(0, 3) | _INR(8, 9) | _OUT(0), (long)TAG_GET_BOARD_MAC, w, 0L, 2L,
+            0L, (long)EntryNo_HAL_VideoCoreProperty, &out) != NULL || out == 0)
+    return false;
+  memcpy(mac, w, 6);
+  return smsc_mac_valid(mac);
+}
+
+static void serial_mac(usbd_device_t *dev, uint8_t mac[6])
+{
+  char     serial[40];
+  uint32_t h = 2166136261u;
+
+  serial[0] = 0;
+  (void)usbd_get_string(dev, dev->ddesc.serial_string, serial, sizeof serial);
+  for (const char *p = serial; *p != 0; p++)
+    h = (h ^ (uint8_t)*p) * 16777619u;
+  mac[0] = 0x02; mac[1] = 0x00;
+  mac[2] = (uint8_t)(h >> 24); mac[3] = (uint8_t)(h >> 16);
+  mac[4] = (uint8_t)(h >> 8); mac[5] = (uint8_t)h;
+}
+
+static void free_lan(lan_t *sc)
+{
+  if (sc->rx != NULL)
+    usbd_close_pipe(sc->rx);
+  if (sc->tx != NULL)
+    usbd_close_pipe(sc->tx);
+  /* Transfers on a pipe now closed are free; one that a channel may still
+   * hold after a time-out is left, as usbdi leaves its own. */
+  for (unsigned i = 0; i < RX_XFERS; i++)
+    if (sc->rxx[i] != NULL && !sc->rxx[i]->queued)
+      usbd_free_xfer(sc->rxx[i]);
+  for (unsigned i = 0; i < TX_XFERS; i++)
+    if (sc->txx[i] != NULL && !sc->txx[i]->queued)
+      usbd_free_xfer(sc->txx[i]);
+  free(sc);
+}
+
+static void give_up(usbd_device_t *dev, const char *why)
+{
+  char line[300];
+
+  snprintf(line, sizeof line, "USB: lan9514: device %u did not start: %s", dev->address, why);
+  usb_say(line);
+  snprintf(line, sizeof line, "USB: lan9514: board NOTICE: the wired network (LAN9514) did not "
+           "start: %s; the machine carries on without it", why);
+  usb_say(line);
+}
+
+static bool lan9514_attach(usbd_device_t *dev)
+{
+  lan_t            *sc;
+  usbd_interface_t *iface;
+  const usb_endpoint_descriptor_t *in, *out;
+  uint8_t           mac[6];
+  bool              external = false;
+  const char       *mac_from;
+  char              line[200];
+
+  if (dev->interfaces == 0) {
+    give_up(dev, "it has no interface");
+    return false;
+  }
+  iface = &dev->iface[0];
+  in = usbd_find_endpoint(iface, UE_BULK, UE_DIR_IN);
+  out = usbd_find_endpoint(iface, UE_BULK, 0);
+  if (in == NULL || out == NULL) {
+    give_up(dev, "it has no bulk endpoints");
+    return false;
+  }
+  sc = calloc(1, sizeof *sc);
+  if (sc == NULL) {
+    give_up(dev, "there was no memory for it");
+    return false;
+  }
+  sc->udev = dev;
+  sc->io.ctx = sc;
+  sc->io.read = io_read;
+  sc->io.write = io_write;
+  sc->io.now_cs = io_now;
+  sc->io.pause_cs = io_pause;
+  snprintf(line, sizeof line, "USB: lan9514: device %u is a LAN951x (&0424 &EC00), %s speed; "
+           "starting it", dev->address, dev->speed == USB_SPEED_HIGH ? "high" : "full");
+  usb_say(line);
+
+  smsc_begin(&sc->io, BRINGUP_CS);
+  if (!smsc_reset(&sc->io, &sc->chip_id))
+    goto failed;
+
+  if (firmware_mac(mac))
+    mac_from = "the firmware";
+  else if (smsc_eeprom_mac(&sc->io, mac) && smsc_mac_valid(mac))
+    mac_from = "its EEPROM";
+  else if (!sc->io.failed && smsc_chip_mac(&sc->io, mac) && smsc_mac_valid(mac))
+    mac_from = "the chip";
+  else if (!sc->io.failed) {
+    serial_mac(dev, mac);
+    mac_from = "its serial number";
+  } else
+    goto failed;
+  if (!smsc_set_mac(&sc->io, mac) ||
+      !smsc_start(&sc->io, dev->speed == USB_SPEED_HIGH, &external))
+    goto failed;
+  if (external) {
+    snprintf(line, sizeof line, "USB: lan9514: device %u says its PHY is external; the chip's own "
+             "at address 1 is used, as the Pi has no other", dev->address);
+    usb_say(line);
+  }
+  if (!smsc_phy_start(&sc->io))
+    goto failed;
+
+  if (usbd_open_pipe(iface, in->address, &sc->rx) != USBD_NORMAL_COMPLETION ||
+      usbd_open_pipe(iface, out->address, &sc->tx) != USBD_NORMAL_COMPLETION) {
+    snprintf(sc->io.why, sizeof sc->io.why, "its bulk pipes would not open");
+    goto failed;
+  }
+  for (unsigned i = 0; i < RX_XFERS; i++)
+    if ((sc->rxx[i] = usbd_alloc_xfer(dev, RX_BYTES)) == NULL)
+      goto no_memory;
+  for (unsigned i = 0; i < TX_XFERS; i++)
+    if ((sc->txx[i] = usbd_alloc_xfer(dev, TX_BYTES)) == NULL)
+      goto no_memory;
+
+  snprintf(line, sizeof line, "USB: lan9514: device %u started: chip &%04X, MAC address from %s, "
+           "bulk in %u, bulk out %u, %u register requests", dev->address,
+           (unsigned)sc->chip_id, mac_from, in->address & 0x0Fu, out->address & 0x0Fu,
+           sc->io.accesses);
+  usb_say(line);
+  sc->dev = ether_attach(&lan_backend, sc, dev, mac, "LAN9514");
+  if (sc->dev == NULL) {
+    snprintf(sc->io.why, sizeof sc->io.why, "EtherUSB had no unit left for it");
+    goto failed;
+  }
+  iface->driver = &lan9514_driver;
+  dev->softc = sc;
+  for (unsigned i = 0; i < RX_XFERS; i++) {
+    usbd_setup_xfer(sc->rxx[i], sc->rx, sc, RX_BYTES, USBD_SHORT_XFER_OK, 0, rx_done);
+    (void)usbd_transfer(sc->rxx[i]);
+  }
+  the_lan = sc;
+  (void)_swix(OS_CallEvery, _INR(0, 2), 199L, usb_link_entry, usb_private_word);
+  return true;
+
+no_memory:
+  snprintf(sc->io.why, sizeof sc->io.why, "there was no memory for its transfers");
+failed:
+  give_up(dev, sc->io.why[0] != '\0' ? sc->io.why : "a register would not answer");
+  free_lan(sc);
+  return false;
+}
+
+static void lan9514_detach(usbd_device_t *dev, void *softc)
+{
+  lan_t *sc = softc;
+
+  (void)dev;
+  if (sc == NULL)
+    return;
+  if (the_lan == sc) {
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), usb_link_entry, usb_private_word);
+    the_lan = NULL;
+  }
+  ether_detach(sc->dev);
+}
+
+/* On the module dying. */
+void lan9514_final(void);
+void lan9514_final(void)
+{
+  if (the_lan != NULL)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), usb_link_entry, usb_private_word);
+  the_lan = NULL;
+}
+
+const usbd_driver_t lan9514_driver = {
+  "lan9514", lan9514_match, lan9514_attach, NULL, NULL, lan9514_detach
+};

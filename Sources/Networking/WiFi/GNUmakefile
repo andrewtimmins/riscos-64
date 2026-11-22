@@ -91,6 +91,9 @@ RES_FILES :=
 RES_EXTRA := Firmware/cyfmac43455-sdio-minimal.bin Resources.WiFi.Firmware \
              Firmware/brcmfmac43455-sdio.txt Resources.WiFi.NVRAM \
              Firmware/cyfmac43455-sdio.clm_blob Resources.WiFi.CLM \
+             Firmware/cyfmac43430-sdio.bin Resources.WiFi.Firmware43430 \
+             Firmware/brcmfmac43430-sdio.txt Resources.WiFi.NVRAM43430 \
+             Firmware/cyfmac43430-sdio.clm_blob Resources.WiFi.CLM43430 \
              Firmware/LICENCE.cypress Resources.WiFi.Licence \
              $(WORK)/WiFiApp,e1f Apps.!WiFi.WiFiApp \
              Resources/App/!Run,feb Apps.!WiFi.!Run \
