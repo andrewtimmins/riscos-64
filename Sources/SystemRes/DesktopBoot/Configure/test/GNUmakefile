@@ -1,0 +1,59 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# The Screen page's host test: c.screenfiles, the text of the PreDesk
+# configure file (Choices:Boot.PreDesk.Configure.Monitor) and of
+# Choices:Boot.Tasks.ScrnSetup, built for this computer; and nettest, the
+# Network page's Startup, Routes and Hosts files (c.netfiles).  It holds the
+# 21/11/2026 fault: Set with the monitor type Auto wrote an empty Monitor
+# file (the next boot came up in mode 28) and dropped the screen saver.
+#
+#   gmake          build and run
+CC      := cc
+CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -D_DEFAULT_SOURCE
+
+all: work/screentest work/nettest work/netshots
+	./work/screentest
+	./work/nettest
+	@mkdir -p work/shots
+	./work/netshots
+	python3 -I netrender work/shots
+
+work/inc/screenfiles.h: ../h/screenfiles
+	@mkdir -p work/inc
+	cp $< $@
+
+work/screentest: screentest.c ../c/screenfiles work/inc/screenfiles.h
+	$(CC) $(CFLAGS) -o $@ screentest.c -x c ../c/screenfiles
+
+# The Network page's files (c.netfiles): nettest, against 5.30's Startup,
+# Routes and Hosts files in the tree.
+work/inc/netfiles.h: ../h/netfiles
+	@mkdir -p work/inc
+	cp $< $@
+
+work/nettest: nettest.c ../c/netfiles work/inc/netfiles.h
+	$(CC) $(CFLAGS) -o $@ nettest.c -x c ../c/netfiles
+
+# The page's sections (c.netlayout) laid out here and drawn to
+# work/shots/*.png by netrender, to be looked at.
+work/inc/netpage.h: ../h/netpage
+	@mkdir -p work/inc
+	cp $< $@
+
+work/netshots: netshots.c ../c/netlayout ../c/netfiles work/inc/netpage.h work/inc/netfiles.h
+	$(CC) $(CFLAGS) -o $@ netshots.c -x c ../c/netlayout -x c ../c/netfiles
+
+clean:
+	rm -rf work

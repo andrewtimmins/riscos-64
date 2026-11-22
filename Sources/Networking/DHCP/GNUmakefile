@@ -15,6 +15,7 @@
 # DHCP, the DHCP client (cmhg.DHCPHdr): a module, built as any module is.
 #
 #   gmake          build work/DHCP
+#   gmake test     the host test of the choice between interfaces (test)
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
@@ -24,19 +25,20 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module
+SOURCES  := module choose
 OBJECTS  := $(OBJ)/DHCPHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools clean test FORCE
 .SECONDARY:
 
 all: $(WORK)/DHCP
 
 headers:
+	$(call link_headers,$(WORK)/inc)
 	$(call link_headers,$(WORK)/inc,../DCI)
 
 libraries: $(LIBRARIES)
@@ -68,5 +70,9 @@ $(WORK)/DHCP: $(WORK)/DHCP.elf | tools
 
 -include $(wildcard $(OBJ)/*.d)
 
+test:
+	@$(MAKE) -s -C test
+
 clean:
 	rm -rf $(WORK)
+	@$(MAKE) -s -C test clean

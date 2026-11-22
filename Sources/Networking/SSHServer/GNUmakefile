@@ -41,7 +41,8 @@ SDKCC     := $(CC) $(SDK_FLAGS)
 CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-# The programs' directory in ResourceFS: Resources:$.$(RESDIR).  Another
+# The programs' directory in ResourceFS: Resources:$.Resources.$(RESDIR),
+# with the module's Messages, as every module keeps its files.  Another
 # name only for testing a rebuilt module without a reboot: ResourceFS keeps
 # a file's VFS node, and so its cached pages, across *RMKill and *RMLoad,
 # so a program of the same name would still be the old one.
@@ -119,7 +120,7 @@ $(OBJ)/libsession.a: $(OBJ)/session.o $(OBJ)/glue.o
 $(DB_BUILD)/dropbear $(DB_BUILD)/dropbearkey &: $(DB_BUILD)/Makefile riscos64/config.h \
         riscos64/localoptions.h riscos64/riscos64.h $(OBJ)/libsession.a $(WORK)/resdir.$(RESDIR)
 	cp riscos64/config.h riscos64/riscos64.h $(DB_BUILD)/
-	sed 's|/Resources/SSHServer|/Resources/$(RESDIR)|g' riscos64/localoptions.h > $(DB_BUILD)/localoptions.h
+	sed 's|/Resources/Resources/SSHServer|/Resources/Resources/$(RESDIR)|g' riscos64/localoptions.h > $(DB_BUILD)/localoptions.h
 	rm -rf $(DB_BUILD)/obj           # upstream's objects do not depend on localoptions.h
 	$(MAKE) -C $(DB_BUILD) PROGRAMS="dropbear dropbearkey" LIBS="$(HERE)/$(OBJ)/libsession.a" \
 	    WARNFLAGS="-Wall -Wsign-compare -Wextra -Wshadow" dropbear dropbearkey > $(DB_BUILD)/make.log 2>&1 \
@@ -178,15 +179,15 @@ $(WORK)/resdir.$(RESDIR):
 	touch $@
 
 $(WORK)/keygen: Resources/UK/keygen $(WORK)/resdir.$(RESDIR)
-	sed 's|/Resources/SSHServer|/Resources/$(RESDIR)|g' $< > $@
+	sed 's|/Resources/Resources/SSHServer|/Resources/Resources/$(RESDIR)|g' $< > $@
 
 RES_NAME  := SSHServer
 RES_FILES := Messages
-RES_EXTRA := $(WORK)/dropbear,e1f $(RESDIR).dropbear \
-             $(WORK)/dropbearkey,e1f $(RESDIR).dropbearkey \
-             $(WORK)/sftp-server,e1f $(RESDIR).sftp-server \
-             $(WORK)/keygen $(RESDIR).keygen \
-             $(WORK)/scp,e1f $(RESDIR).scp
+RES_EXTRA := $(WORK)/dropbear,e1f Resources.$(RESDIR).dropbear \
+             $(WORK)/dropbearkey,e1f Resources.$(RESDIR).dropbearkey \
+             $(WORK)/sftp-server,e1f Resources.$(RESDIR).sftp-server \
+             $(WORK)/keygen Resources.$(RESDIR).keygen \
+             $(WORK)/scp,e1f Resources.$(RESDIR).scp
 include $(TOOLS)/mk/resources.mk
 
 $(WORK)/SSHServer.elf: $(OBJ)/SSHServerHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o \

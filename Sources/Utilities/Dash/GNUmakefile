@@ -17,8 +17,8 @@
 # what its configure wrote.  Upstream's own build makes six of its sources
 # with programs and scripts of its own, run on the machine that builds it
 # (src/Makefile.am): they are made here the same way, in $(GEN).  The
-# shell is put in ResourceFS by this module, as Resources:$.bin.sh, which
-# is /bin/sh (ReadMe, "/bin").
+# shell is put in ResourceFS by this module with its own files, as
+# Resources:$.Resources.Dash.sh, which is /bin/sh (ReadMe, "/bin/sh").
 
 include ../../../Tools/mk/aarch64.mk
 include ../../../Tools/mk/sdk.mk
@@ -138,7 +138,7 @@ $(OBJ)/%.o: c/% $(OBJ)/DashHdr.h | libraries
 
 RES_NAME  := Dash
 RES_FILES :=
-RES_EXTRA := $(WORK)/sh,e1f bin.sh
+RES_EXTRA := $(WORK)/sh,e1f Resources.Dash.sh
 include $(TOOLS)/mk/resources.mk
 
 $(WORK)/Dash.elf: $(OBJ)/DashHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o \

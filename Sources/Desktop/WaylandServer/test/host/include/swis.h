@@ -30,4 +30,12 @@ extern _kernel_oserror *_swix(int swi_no, unsigned int, ...);
 #define Wimp_TransferBlock   0x400F1
 #define Wimp_Extend          0x400FB
 #define OS_ReadVarVal        0x23
+/* c.iconbar's: answered with nothing (no launcher on the host). */
+#define OS_CLI               0x05
+#define OS_Process           0x81
+#define Wimp_CreateIcon      0x400C2
+#define Wimp_GetPointerInfo  0x400CF
+#define Wimp_SpriteOp        0x400E9
+#define Wimp_GetMenuState    0x400F4
+#define Wimp_TextOp          0x400F9
 #endif

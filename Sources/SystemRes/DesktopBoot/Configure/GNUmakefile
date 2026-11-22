@@ -25,20 +25,44 @@ WIFI     := ../../../Networking/WiFi
 BT       := ../../../HWSupport/Bluetooth
 TRYBOOT  := ../../../Programmer/TryBoot
 
-.PHONY: all clean
+.PHONY: all clean test
 .SECONDARY:
 
 all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!LockSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f $(OUT)/!SSHSetup/!RunImage,e1f \
      $(OUT)/!VNCSetup/!RunImage,e1f $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
      $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f $(OUT)/!WindSetup/!RunImage,e1f \
-     $(WORK)/stubs $(WORK)/iconsdone
+     $(OUT)/!InetSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(SDK_LIBC)
+$(WORK)/inc/screenfiles.h: h/screenfiles
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+# The Network page's headers, and the modules' it reads: DHCP_Status's
+# record and the Internet module's Socket_Sysctl records.
+NET_HEADERS := $(WORK)/inc/netfiles.h $(WORK)/inc/netpage.h $(WORK)/inc/dhcpstatus.h $(WORK)/inc/inetstat.h
+
+$(WORK)/inc/netfiles.h: h/netfiles
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/netpage.h: h/netpage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/dhcpstatus.h: ../../../Networking/DHCP/h/dhcpstatus
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/inetstat.h: ../../../Lib/KernelLib/h/inetstat
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -46,14 +70,14 @@ $(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
 $(WORK)/res/UsersSetup/Templates $(WORK)/res/TaskWinSetup/Templates $(WORK)/res/SSHSetup/Templates \
 $(WORK)/res/VNCSetup/Templates $(WORK)/res/DisplaySetup/Templates \
 $(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/WaylandSetup/Templates \
-$(WORK)/res/WindowSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
 # published under in RO800Hook.Res.Configure (3).
 define page
-$(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/plugin.o $(SDK_LIBC)
-	$(CC) $(SDK_LDFLAGS) -o $$@ $(OBJ)/$(2).o $(OBJ)/plugin.o
+$(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/plugin.o $(EXTRA_$(1)) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $$@ $(OBJ)/$(2).o $(OBJ)/plugin.o $(EXTRA_$(1))
 
 $(OUT)/!$(3)/!RunImage,e1f: $(WORK)/$(1).elf $(WORK)/res/$(1)/Templates $(1)/!Run,feb $(1)/Messages
 	@mkdir -p $(OUT)/!$(3)
@@ -79,6 +103,9 @@ $(eval $(call page,VNCSetup,vncsetup,VNCSetup))
 # place on 8.00 as the Users page takes Lock's (above; Andy, 19/11/2026),
 # with 5.30 Screen's own icon, co_screen (HardDisc4 RO500Hook's !ScrnSetup
 # CoSprites, copied in iconsdone).
+# c.screenfiles: the text of the files it writes, which test.screentest
+# checks on this computer ("gmake test").
+EXTRA_DisplaySetup := $(OBJ)/screenfiles.o
 $(eval $(call page,DisplaySetup,displaysetup,ScrnSetup))
 # The disc manager is the Discs page, published as !DiscSetup, in 5.30
 # Discs' place on 8.00 as the Users page takes Lock's (Andy, 20/11/2026:
@@ -94,19 +121,26 @@ $(eval $(call page,WaylandSetup,waylandsetup,WaylandSetup))
 # 20/11/2026), with 5.30 Windows' own icon, co_windows (copied in
 # iconsdone), until mkicons draws it.
 $(eval $(call page,WindowSetup,windsetup,WindSetup))
+# Network (c.netsetup, its layout c.netlayout, its files c.netfiles;
+# Doc.Plans.Network), published as !InetSetup, in 5.30 !InetSetup's place
+# on 8.00 as the Users page takes Lock's (decision N1; disc manager D2),
+# with 5.30's own co_network icon (copied in iconsdone) and its sprites
+# (mkicons' ns_*).
+EXTRA_NetSetup := $(OBJ)/netlayout.o $(OBJ)/netfiles.o
+$(eval $(call page,NetSetup,netsetup,InetSetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
-# The Wi-Fi and Bluetooth entries: the ROM programs' Messages and sprites,
-# so Configure lists them, and a !Run that starts the ROM's.
+# The Bluetooth entry: the ROM program's Messages and sprites, so
+# Configure lists it, and a !Run that starts the ROM's.  (Wi-Fi's entry,
+# !WiFiSetup, went with Doc.Plans.Network 7: Wi-Fi is on the Network page.)
 $(WORK)/OpenApp.elf: $(OBJ)/openapp.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/openapp.o
 
-$(WORK)/stubs: $(WORK)/OpenApp.elf $(TRYBOOT)/$(WORK)/TryBoot WiFiSetup/!Run,feb BTSetup/!Run,feb \
-              WiFiSetup/Messages BTSetup/Messages $(OUT)/!BootLoader/!RunImage,e1f
-	@mkdir -p $(OUT)/!WiFiSetup $(OUT)/!BTSetup
+$(WORK)/stubs: $(WORK)/OpenApp.elf $(TRYBOOT)/$(WORK)/TryBoot BTSetup/!Run,feb \
+              BTSetup/Messages $(OUT)/!BootLoader/!RunImage,e1f
+	@mkdir -p $(OUT)/!BTSetup
+	rm -rf $(OUT)/!WiFiSetup             # where an older build put Wi-Fi's entry
 	cp $(TRYBOOT)/$(WORK)/TryBoot $(OUT)/!BootLoader/TryBoot,ffa
-	cp WiFiSetup/!Run,feb $(OUT)/!WiFiSetup/
-	cp WiFiSetup/Messages $(OUT)/!WiFiSetup/Messages,fff
 	cp BTSetup/!Run,feb $(OUT)/!BTSetup/
 	$(CROSS)strip -o $(OUT)/!BTSetup/OpenApp,e1f $(WORK)/OpenApp.elf
 	cp BTSetup/Messages $(OUT)/!BTSetup/Messages,fff
@@ -123,7 +157,10 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!SSHSetup/!RunImage,e1f $(OUT)/!VNCSetup/!RunImage,e1f \
                    $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
                    $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f \
-                   $(OUT)/!WindSetup/!RunImage,e1f
+                   $(OUT)/!WindSetup/!RunImage,e1f $(OUT)/!InetSetup/!RunImage,e1f
+	for s in CoSprite CoSprite22 CoSprite11; do \
+	  cp "../HardDisc4/!Boot/Resources/Configure/!InetSetup/$$s,ff9" $(OUT)/!InetSetup/ || exit 1; done
+	cp $(WORK)/icons/NetSetup/Sprites $(OUT)/!InetSetup/Sprites,ff9
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  if [ -f $(WORK)/icons/WindowSetup/$$s ]; then cp $(WORK)/icons/WindowSetup/$$s $(OUT)/!WindSetup/$$s,ff9; \
 	  else cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!WindSetup/$$s,ff9" $(OUT)/!WindSetup/ || exit 1; fi; done
@@ -132,12 +169,16 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done
 	cp $(WORK)/icons/DiscManager/Sprites $(OUT)/!DiscSetup/Sprites,ff9
-	for p in BootLoader UnixSetup WiFiSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup; do \
+	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done
 	rm -rf $(OUT)/!UsersSetup           # where an older build put the Users page
 	touch $@
+
+# The Screen page's files, built and checked on this computer.
+test:
+	$(MAKE) -C test
 
 -include $(wildcard $(OBJ)/*.d)
 
