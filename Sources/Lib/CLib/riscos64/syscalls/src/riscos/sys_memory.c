@@ -220,6 +220,13 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 	}
 	case SYS_mprotect:
 		if (a & 4095) return -EINVAL;
+		/* Application space (below OS_VM's range, Kernel h.vm VM_BASE,
+		 * 4 GB) has no protection of its own to change: succeed and
+		 * change nothing, as LinuxSubsystem's helper does, so the
+		 * loader's RELRO for a PIE program the kernel put there (a
+		 * Debian program's) is not refused.  OS_VM would say it is
+		 * not its range. */
+		if ((unsigned long)a + (unsigned long)b <= 0x100000000ul) return 0;
 		return protect_range((unsigned long)a, (unsigned long)b, c);
 	case SYS_msync:
 		if ((c & MS_INVALIDATE) && __riscos_mlocked(a, b)) return -EBUSY;   /* sys_mlock.c */
