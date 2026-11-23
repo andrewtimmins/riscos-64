@@ -124,7 +124,7 @@ PORTABLE := ../../Sources/HWSupport/Portable
 # ES8316 and the PL330, HAL_Audio) as its one controller in place of
 # HDMIAudio and BCMSound; SharedSound and SoundStream above it.
 SOUND    := ../../Sources/HWSupport/Sound
-SOUNDLIST := SoundDMA SoundControl SoundChannels SoundScheduler WaveSynth StringLib \
+SOUNDLIST := RKSound SoundDMA SoundControl SoundChannels SoundScheduler WaveSynth StringLib \
              Percussion SharedSound SoundStream
 SOUNDMODS := $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)/$(WORK)/$(m))
 
