@@ -32,13 +32,22 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!LockSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f $(OUT)/!SSHSetup/!RunImage,e1f \
      $(OUT)/!VNCSetup/!RunImage,e1f $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
      $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f $(OUT)/!WindSetup/!RunImage,e1f \
-     $(OUT)/!InetSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone
+     $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
 $(WORK)/inc/screenfiles.h: h/screenfiles
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+# The Mouse page's text (c.mousefiles) and the USB module's pointer SWIs.
+$(WORK)/inc/mousefiles.h: h/mousefiles
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/usbpointer.h: ../../../HWSupport/USB/h/usbpointer
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
@@ -62,7 +71,8 @@ $(WORK)/inc/inetstat.h: ../../../Lib/KernelLib/h/inetstat
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) $(SDK_LIBC)
+$(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
+             $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -70,7 +80,8 @@ $(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
 $(WORK)/res/UsersSetup/Templates $(WORK)/res/TaskWinSetup/Templates $(WORK)/res/SSHSetup/Templates \
 $(WORK)/res/VNCSetup/Templates $(WORK)/res/DisplaySetup/Templates \
 $(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/WaylandSetup/Templates \
-$(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
+$(WORK)/res/MouseSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -128,6 +139,12 @@ $(eval $(call page,WindowSetup,windsetup,WindSetup))
 # (mkicons' ns_*).
 EXTRA_NetSetup := $(OBJ)/netlayout.o $(OBJ)/netfiles.o
 $(eval $(call page,NetSetup,netsetup,InetSetup))
+# Mouse (c.mousesetup, its boot file c.mousefiles), published as
+# !MousSetup in 5.30 Mouse's place on 8.00 as the Users page takes Lock's
+# (Andy, 23/11/2026: one universal page, what a machine lacks greyed),
+# with 5.30 Mouse's own icon, co_mouse (copied in iconsdone).
+EXTRA_MouseSetup := $(OBJ)/mousefiles.o
+$(eval $(call page,MouseSetup,mousesetup,MousSetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
 # The Bluetooth entry: the ROM program's Messages and sprites, so
@@ -157,9 +174,12 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!SSHSetup/!RunImage,e1f $(OUT)/!VNCSetup/!RunImage,e1f \
                    $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
                    $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f \
-                   $(OUT)/!WindSetup/!RunImage,e1f $(OUT)/!InetSetup/!RunImage,e1f
+                   $(OUT)/!WindSetup/!RunImage,e1f $(OUT)/!InetSetup/!RunImage,e1f \
+                   $(OUT)/!MousSetup/!RunImage,e1f
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/Resources/Configure/!InetSetup/$$s,ff9" $(OUT)/!InetSetup/ || exit 1; done
+	for s in CoSprite CoSprite22 CoSprite11; do \
+	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!MousSetup/$$s,ff9" $(OUT)/!MousSetup/ || exit 1; done
 	cp $(WORK)/icons/NetSetup/Sprites $(OUT)/!InetSetup/Sprites,ff9
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  if [ -f $(WORK)/icons/WindowSetup/$$s ]; then cp $(WORK)/icons/WindowSetup/$$s $(OUT)/!WindSetup/$$s,ff9; \

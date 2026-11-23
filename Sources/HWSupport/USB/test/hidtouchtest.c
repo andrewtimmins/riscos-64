@@ -130,7 +130,7 @@ static void feed(const f_t *f, unsigned nf, unsigned count, bool button, unsigne
 
 static void reset(void)
 {
-  hidtouch_settings_t s = { true, 5 };
+  hidtouch_settings_t s = HIDTOUCH_SETTINGS_DEFAULT;
   hidtouch_gather_init(&G);
   hidtouch_engine_init(&E, &s);
   sum_dx = sum_dy = sum_wheel = 0;
@@ -204,7 +204,8 @@ int main(void)
     check(presses[HIDTOUCH_SELECT] == 0, "a long touch is not a tap");
 
     {
-      hidtouch_settings_t off = { false, 5 };
+      hidtouch_settings_t off = HIDTOUCH_SETTINGS_DEFAULT;
+      off.tap = false;
       reset();
       hidtouch_engine_init(&E, &off);
       feed(&a, 1, 1, false, 5000);
@@ -300,6 +301,114 @@ int main(void)
     feed(two, 2, 2, true, 12100);
     feed(two, 2, 2, false, 12200);
     check(presses[HIDTOUCH_MENU] == 1 && releases == 1, "pressing with two fingers is Menu");
+  }
+
+  /* --- the settings (USB_TouchpadSettings, Configure's Mouse page) --- */
+  {
+    hidtouch_settings_t s;
+    int32_t xmax = L.finger[0].x.lmax, ymax = L.finger[0].y.lmax;
+    f_t a = { 2000, 2000, true, true, 1 }, b = { 2600, 2000, true, true, 2 }, a0, b0, two[2];
+
+    a0 = a; b0 = b;
+    a0.tip = b0.tip = false;
+
+    s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+    s.tap2_menu = false;
+    reset();
+    hidtouch_engine_init(&E, &s);
+    two[0] = a; two[1] = b;
+    feed(two, 2, 2, false, 20000);
+    two[0] = a0; two[1] = b0;
+    feed(two, 2, 2, false, 20080);
+    check(presses[HIDTOUCH_MENU] == 0 && releases == 0, "two-finger tap off: no Menu");
+
+    /* Two fingers down: the wheel up with natural scrolling. */
+    s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+    s.natural = true;
+    reset();
+    hidtouch_engine_init(&E, &s);
+    {
+      f_t sc[2] = { { 1500, 1000, true, true, 1 }, { 2200, 1000, true, true, 2 } };
+      feed(sc, 2, 2, false, 21000);
+      for (unsigned i = 1; i <= 10; i++) {
+        sc[0].y = sc[1].y = 1000 + (int)i * 70;
+        feed(sc, 2, 2, false, 21000 + i * 10);
+      }
+      snprintf(what, sizeof what, "natural scrolling turns the wheel the other way (%d)", sum_wheel);
+      check(sum_wheel <= -3, what);
+    }
+    s.natural = false;
+    s.scroll = false;
+    reset();
+    hidtouch_engine_init(&E, &s);
+    {
+      f_t sc[2] = { { 1500, 1000, true, true, 1 }, { 2200, 1000, true, true, 2 } };
+      feed(sc, 2, 2, false, 22000);
+      for (unsigned i = 1; i <= 10; i++) {
+        sc[0].y = sc[1].y = 1000 + (int)i * 70;
+        feed(sc, 2, 2, false, 22000 + i * 10);
+      }
+      check(sum_wheel == 0, "two-finger scrolling off: no wheel");
+    }
+
+    /* A palm moves the pointer once palm rejection is off. */
+    s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+    s.palm = false;
+    reset();
+    hidtouch_engine_init(&E, &s);
+    {
+      f_t p = { 1000, 2000, true, false, 1 };
+      feed(&p, 1, 1, false, 23000);
+      p.x = 3000;
+      feed(&p, 1, 1, false, 23010);
+      check(sum_dx > 0, "palm rejection off: a low-confidence contact moves the pointer");
+    }
+
+    /* Click zones: the bottom right is Adjust, the bottom middle Menu; with
+     * zones off, both are Select. */
+    {
+      f_t br = { xmax - xmax / 10, ymax - ymax / 20, true, true, 1 },
+          bm = { xmax / 2, ymax - ymax / 20, true, true, 1 };
+      reset();
+      feed(&br, 1, 1, false, 24000);
+      feed(&br, 1, 1, true, 24100);
+      feed(&br, 1, 1, false, 24200);
+      check(presses[HIDTOUCH_ADJUST] == 1, "a click at the bottom right is Adjust");
+      reset();
+      feed(&bm, 1, 1, false, 25000);
+      feed(&bm, 1, 1, true, 25100);
+      feed(&bm, 1, 1, false, 25200);
+      check(presses[HIDTOUCH_MENU] == 1, "a click at the bottom middle is Menu");
+      s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+      s.zones = false;
+      reset();
+      hidtouch_engine_init(&E, &s);
+      feed(&br, 1, 1, false, 26000);
+      feed(&br, 1, 1, true, 26100);
+      feed(&br, 1, 1, false, 26200);
+      check(presses[HIDTOUCH_SELECT] == 1 && presses[HIDTOUCH_ADJUST] == 0,
+            "with click zones off, a one-finger click anywhere is Select");
+    }
+
+    /* Tap and drag: a tap, then the finger down again holds Select. */
+    reset();
+    feed(&a, 1, 1, false, 27000);
+    feed(&a0, 1, 1, false, 27060);
+    feed(&a, 1, 1, false, 27150);
+    check(presses[HIDTOUCH_SELECT] == 2 && releases == 1, "tap and drag: down again holds Select");
+    a.x += 400;
+    feed(&a, 1, 1, false, 27200);
+    feed(&a0, 1, 1, false, 27300);
+    check(releases == 2, "and lifting lets it go");
+    s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+    s.tapdrag = false;
+    reset();
+    hidtouch_engine_init(&E, &s);
+    feed(&a, 1, 1, false, 28000);
+    feed(&a0, 1, 1, false, 28060);
+    feed(&a, 1, 1, false, 28150);
+    check(presses[HIDTOUCH_SELECT] == 1, "with tap and drag off, down again does not hold Select");
+    a.x -= 400;
   }
 
   /* --- the Pinebook Pro's descriptor as the board logged it --- */
