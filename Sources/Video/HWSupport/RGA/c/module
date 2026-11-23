@@ -1,0 +1,748 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* RGA: the RK3399's RGA2 2D engine as the Wimp's effects engine (23/11/2026,
+ * tpbprga).  RGA_Engine (&81FC0) takes V3D_Engine's reasons and block
+ * (Video.HWSupport.V3D h.engine, c.engine):
+ *   0 Info    -> R0 bit 0 ready; R1 the generation
+ *   1 Attach  R1 logical, R2 bytes, R3 stride, R4 width, R5 height -> R0 handle
+ *   2 Detach  R1 handle
+ *   3 Draw    R1 a v3d_draw_t
+ * What it can do it does; what it cannot (the blurred shadow, a scaled
+ * blend, anything its start-up check did not prove) it refuses with
+ * "not done by the RGA", and the Wimp draws that one with the CPU, as it
+ * does when the engine is busy (Desktop.Wimp c.effects, draw).
+ *
+ * The check: each operation is run on the engine at start on two small
+ * buffers of uncached memory, and compared with the CPU's answer; only
+ * those that agree are offered.  The blend's two alpha registers are not
+ * documented in anything public, so the encodings c.rgacmd can make are
+ * tried in turn and the first that agrees is kept; if none does, blends
+ * stay the CPU's.  *RGAInfo shows the outcome and the counts.
+ *
+ * A job: the 32 words of the command into an uncached buffer, RGA_CMD_BASE
+ * at it, RGA_SYS_CTRL 0 then &22, RGA_INT &600, RGA_CMD_CTRL 1 (Linux's
+ * rga_hw_start's order); done when RGA_INT says so, which the interrupt
+ * handler notes (and clears), or a poll of the register finds.  Surfaces
+ * are cached to the CPU and the RGA does not snoop: the source's rows are
+ * cleaned before a job, the destination's cleaned and invalidated before
+ * and invalidated after.  Surfaces are what V3D_Engine takes (a framestore
+ * bank, or the Wimp's contiguous window buffers), below 4 GB. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+#include "RGAHdr.h"
+#include "rga.h"
+
+#define VECTOR_CLAIM  0
+#define VECTOR_PASSON 1
+#define EntryNo_HAL_IRQEnable   1
+#define EntryNo_HAL_IRQDisable  2
+#define EntryNo_HAL_IRQClear    3
+#define EntryNo_HAL_Graphics2D  143
+#define HAL_G2D_RGA2            1u
+
+/* h.engine's block (Video.HWSupport.V3D): change both, and the Wimp's. */
+#define V3DE_FILL      0u
+#define V3DE_BLEND     1u
+#define V3DE_SCALE     2u
+#define V3DE_SHADOW    3u
+#define V3DE_SRC_ALPHA 1u
+#define V3DE_SWAP_RB   2u
+#define V3DE_CLIPS     16u
+typedef struct {
+  uint32_t op, dst, src, flags;
+  int32_t  rect[4];
+  int32_t  sx, sy, sw, sh;
+  uint32_t colour;
+  uint32_t alpha;
+  int32_t  size, dx, dy;
+  uint32_t timeout_us;
+  uint32_t clip_count;
+  int32_t  clips[V3DE_CLIPS][4];
+  uint32_t job_us;
+} v3d_draw_t;
+
+/* Kernel h.halapi's hal_graphics2d_t: change both. */
+typedef struct {
+  uint32_t kind, length;
+  uint64_t base;
+  int32_t  device;
+  uint32_t max_address;
+  char     name[24];
+} hal_graphics2d_t;
+
+static _kernel_oserror err_none    = { 0x81FC0, "RGA: this machine's HAL describes no RGA" };
+static _kernel_oserror err_handle  = { 0x81FC1, "RGA: no such surface" };
+static _kernel_oserror err_memory  = { 0x81FC2, "RGA: that memory may not be given to the RGA" };
+static _kernel_oserror err_refused = { 0x81FC3, "RGA: not done by the RGA" };
+static _kernel_oserror err_time    = { 0x81FC4, "RGA: the engine did not finish in time" };
+static _kernel_oserror err_reason  = { 0x81FC5, "RGA: unknown reason" };
+static _kernel_oserror err_full    = { 0x81FC6, "RGA: too many surfaces" };
+static _kernel_oserror err_broken  = { 0x81FC7, "RGA: the engine is off (it failed its check)" };
+
+static hal_graphics2d_t   info;
+static volatile uint32_t *regs;
+static void              *pw_saved;
+static bool               claimed;
+static volatile uint32_t  irq_status;          /* what the interrupt saw, 0 when taken */
+static volatile int       busy_word;            /* one job at a time */
+static uint32_t           generation;
+static bool               ready;
+static uint32_t          *cmdbuf;
+static uint64_t           cmdbuf_phys;
+static uint32_t          *test_a, *test_b;      /* 64 by 64 each, uncached */
+static uint64_t           test_a_phys, test_b_phys;
+
+/* What the check proved. */
+static bool ok_fill, fg_swap, ok_copy, ok_swap, ok_scale, ok_blend_g, ok_blend_s, ok_blend_gs;
+static unsigned blend_g, blend_s, blend_gs;
+static uint64_t n_jobs, n_refused, n_timeouts, n_irqs, us_all;
+static uint32_t t_fill_rga, t_fill_cpu, t_copy_rga, t_copy_cpu;
+
+#define SURFACES 128u
+typedef struct {
+  uint8_t *logical;                             /* 0: free */
+  uint32_t phys, bytes, stride, width, height;
+} surface_t;
+static surface_t surfaces[SURFACES];
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char    line[240];
+  va_list args;
+
+  va_start(args, fmt);
+  vsnprintf(line, sizeof line, fmt, args);
+  va_end(args);
+  printf("%s\n", line);
+}
+
+static long hal(long entry, long a0, long a1)
+{
+  long result = 0;
+  if (_swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), a0, a1, 0L, entry, &result) != NULL)
+    return 0;
+  return result;
+}
+
+static inline uint32_t rd(uint32_t off)
+{
+  return regs[off / 4u];
+}
+
+static inline void wr(uint32_t off, uint32_t v)
+{
+  regs[off / 4u] = v;
+}
+
+static uint64_t ticks(void)
+{
+  uint64_t v;
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+  return v;
+}
+
+static uint64_t tick_rate(void)
+{
+  uint64_t f;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f != 0 ? f : 24000000u;
+}
+
+static uint32_t us_since(uint64_t t0)
+{
+  return (uint32_t)((ticks() - t0) * 1000000u / tick_rate());
+}
+
+static void dcache(const void *p, size_t n, bool invalidate)
+{
+  uintptr_t a = (uintptr_t)p & ~(uintptr_t)63;
+
+  __asm__ volatile("dsb sy" ::: "memory");
+  for (; a < (uintptr_t)p + n; a += 64)
+    if (invalidate)
+      __asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+    else
+      __asm__ volatile("dc cvac, %0" : : "r"(a) : "memory");
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* The interrupt: what the engine says noted, then cleared, as Linux's
+ * rga_isr does (RGA_INT bits 0 to 3 to bits 4 to 7). */
+int rga_irq(_kernel_swi_regs *r, void *pw);
+int rga_irq(_kernel_swi_regs *r, void *pw)
+{
+  uint32_t s;
+
+  (void)r;
+  (void)pw;
+  if (regs == NULL || ((s = rd(RGA_INT)) & 0xFu) == 0)
+    return VECTOR_PASSON;
+  __atomic_or_fetch(&irq_status, s & 0xFu, __ATOMIC_ACQ_REL);
+  wr(RGA_INT, (s & ~0xF0u) | ((s & 0xFu) << 4));
+  hal(EntryNo_HAL_IRQClear, info.device, 0);
+  n_irqs++;
+  return VECTOR_CLAIM;
+}
+
+/* One command, run and waited for: 0 done, 1 an error from the engine, 2
+ * not done in time. */
+static int run(const rga_cmd_t *c, uint32_t timeout_us, uint32_t *job_us)
+{
+  uint64_t t0;
+  uint32_t s = 0;
+
+  for (unsigned i = 0; i < RGA_CMD_WORDS; i++)
+    cmdbuf[i] = c->w[i];
+  __asm__ volatile("dsb sy" ::: "memory");
+  __atomic_store_n(&irq_status, 0u, __ATOMIC_RELEASE);
+  wr(RGA_CMD_BASE, (uint32_t)cmdbuf_phys);
+  wr(RGA_SYS_CTRL, 0x00u);
+  wr(RGA_SYS_CTRL, 0x22u);
+  wr(RGA_INT, RGA_INT_ENABLE | 0xF0u);
+  t0 = ticks();
+  wr(RGA_CMD_CTRL, 0x1u);
+  for (;;) {
+    s = __atomic_load_n(&irq_status, __ATOMIC_ACQUIRE) | (rd(RGA_INT) & 0xFu);
+    if ((s & (RGA_INT_DONE | RGA_INT_ERRORS)) != 0)
+      break;
+    if (us_since(t0) > timeout_us) {
+      n_timeouts++;
+      wr(RGA_SYS_CTRL, 0x00u);
+      return 2;
+    }
+  }
+  wr(RGA_INT, RGA_INT_ENABLE | ((s & 0xFu) << 4));
+  if (job_us != NULL)
+    *job_us = us_since(t0);
+  n_jobs++;
+  return (s & RGA_INT_ERRORS) != 0 && (s & RGA_INT_DONE) == 0 ? 1 : 0;
+}
+
+/* --- the check ------------------------------------------------------------------------------- */
+
+#define TS 64u                                   /* the test buffers' side */
+
+static uint32_t grad(uint32_t x, uint32_t y)
+{
+  return (x * 3u) | (y * 3u) << 8 | ((x + y) * 2u) << 16 | 0xFF000000u;
+}
+
+static bool near(uint32_t a, uint32_t b, uint32_t tol)
+{
+  for (unsigned sh = 0; sh < 24; sh += 8) {
+    int d = (int)((a >> sh) & 0xFFu) - (int)((b >> sh) & 0xFFu);
+    if (d < -(int)tol || d > (int)tol)
+      return false;
+  }
+  return true;
+}
+
+static uint32_t swap_rb(uint32_t p)
+{
+  return (p & 0xFF00FF00u) | ((p & 0xFFu) << 16) | ((p >> 16) & 0xFFu);
+}
+
+static rga_pic_t pic_a(void) { return (rga_pic_t){ (uint32_t)test_a_phys, TS * 4u }; }
+static rga_pic_t pic_b(void) { return (rga_pic_t){ (uint32_t)test_b_phys, TS * 4u }; }
+
+static void fill_buf(uint32_t *b, uint32_t v)
+{
+  for (unsigned i = 0; i < TS * TS; i++)
+    b[i] = v;
+}
+
+static bool check_fill(void)
+{
+  rga_cmd_t c;
+  uint32_t  want = 0x00332211u, got;
+
+  fill_buf(test_b, 0);
+  rga_cmd_fill(&c, pic_b(), 8, 8, 32, 32, want, false);
+  if (run(&c, 20000, NULL) != 0)
+    return false;
+  got = test_b[10 * TS + 10] & 0xFFFFFFu;
+  if (got == (swap_rb(want) & 0xFFFFFFu))
+    fg_swap = true;
+  else if (got != want)
+    return false;
+  return (test_b[7 * TS + 7] & 0xFFFFFFu) == 0 && (test_b[40 * TS + 40] & 0xFFFFFFu) == 0 &&
+         (test_b[39 * TS + 39] & 0xFFFFFFu) == want;
+}
+
+static bool check_copy(bool swap)
+{
+  rga_cmd_t c;
+
+  for (unsigned y = 0; y < TS; y++)
+    for (unsigned x = 0; x < TS; x++)
+      test_a[y * TS + x] = grad(x, y);
+  fill_buf(test_b, 0);
+  rga_cmd_blit(&c, pic_a(), 4, 4, 16, 16, pic_b(), 20, 20, 16, 16, swap, NULL);
+  if (run(&c, 20000, NULL) != 0)
+    return false;
+  for (unsigned y = 0; y < 16; y++)
+    for (unsigned x = 0; x < 16; x++) {
+      uint32_t want = grad(x + 4, y + 4);
+      if (swap)
+        want = swap_rb(want);
+      if ((test_b[(y + 20) * TS + x + 20] & 0xFFFFFFu) != (want & 0xFFFFFFu))
+        return false;
+    }
+  return (test_b[19 * TS + 19] & 0xFFFFFFu) == 0 && (test_b[36 * TS + 36] & 0xFFFFFFu) == 0;
+}
+
+static bool check_scale(void)
+{
+  rga_cmd_t c;
+
+  for (unsigned y = 0; y < TS; y++)
+    for (unsigned x = 0; x < TS; x++)
+      test_a[y * TS + x] = grad(x, y);
+  fill_buf(test_b, 0);
+  /* 32 to 16 down, then a gradient's middle should be near the CPU's. */
+  rga_cmd_blit(&c, pic_a(), 0, 0, 32, 32, pic_b(), 0, 0, 16, 16, false, NULL);
+  if (run(&c, 20000, NULL) != 0)
+    return false;
+  for (unsigned y = 2; y < 14; y += 3)
+    for (unsigned x = 2; x < 14; x += 3)
+      if (!near(test_b[y * TS + x], grad(2 * x, 2 * y), 10))
+        return false;
+  /* 16 to 32 up. */
+  fill_buf(test_b, 0);
+  rga_cmd_blit(&c, pic_a(), 0, 0, 16, 16, pic_b(), 0, 0, 32, 32, false, NULL);
+  if (run(&c, 20000, NULL) != 0)
+    return false;
+  for (unsigned y = 2; y < 30; y += 5)
+    for (unsigned x = 2; x < 30; x += 5)
+      if (!near(test_b[y * TS + x], grad(x / 2, y / 2), 10))
+        return false;
+  return true;
+}
+
+/* Blend: src over a grey background, as the Wimp's composite of a
+ * translucent window (c.effects): out = src * a + dst * (1 - a), a the
+ * global alpha times, if src_alpha, the source's own. */
+static bool check_blend(uint32_t ga, bool src_alpha, unsigned *chosen)
+{
+  for (unsigned n = 0; n < RGA_BLEND_CANDIDATES; n++) {
+    rga_cmd_t   c;
+    rga_blend_t b;
+    bool        good = true;
+
+    for (unsigned y = 0; y < TS; y++)
+      for (unsigned x = 0; x < TS; x++)
+        test_a[y * TS + x] = (grad(x, y) & 0xFFFFFFu) |
+                             (src_alpha ? ((x * 4u) & 0xFFu) << 24 : 0xFF000000u);
+    fill_buf(test_b, 0x00606060u);
+    rga_blend_candidate(n, ga, src_alpha, &b);
+    rga_cmd_blit(&c, pic_a(), 0, 0, 32, 32, pic_b(), 0, 0, 32, 32, false, &b);
+    if (run(&c, 20000, NULL) != 0)
+      continue;
+    for (unsigned y = 1; y < 32 && good; y += 5)
+      for (unsigned x = 1; x < 32 && good; x += 5) {
+        uint32_t s = test_a[y * TS + x], a = ga * (src_alpha ? s >> 24 : 255u) / 255u, want = 0;
+        for (unsigned sh = 0; sh < 24; sh += 8) {
+          uint32_t sc = (s >> sh) & 0xFFu, dc = 0x60u;
+          want |= ((sc * a + dc * (255u - a) + 127u) / 255u) << sh;
+        }
+        if (!near(test_b[y * TS + x], want, 6))
+          good = false;
+      }
+    if (good) {
+      *chosen = n;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void timings(void)
+{
+  rga_cmd_t c;
+  uint64_t  t0;
+  volatile uint32_t *b = test_b;
+
+  rga_cmd_fill(&c, pic_b(), 0, 0, TS, TS, 0x00123456u, fg_swap);
+  if (ok_fill)
+    (void)run(&c, 20000, &t_fill_rga);
+  t0 = ticks();
+  for (unsigned i = 0; i < TS * TS; i++)
+    b[i] = 0x00123456u;
+  t_fill_cpu = us_since(t0);
+  rga_cmd_blit(&c, pic_a(), 0, 0, TS, TS, pic_b(), 0, 0, TS, TS, false, NULL);
+  if (ok_copy)
+    (void)run(&c, 20000, &t_copy_rga);
+  t0 = ticks();
+  for (unsigned i = 0; i < TS * TS; i++)
+    b[i] = test_a[i];
+  t_copy_cpu = us_since(t0);
+}
+
+static void check(void)
+{
+  ok_fill = check_fill();
+  ok_copy = check_copy(false);
+  ok_swap = ok_copy && check_copy(true);
+  ok_scale = ok_copy && check_scale();
+  ok_blend_g = ok_copy && check_blend(128, false, &blend_g);
+  ok_blend_s = ok_copy && check_blend(255, true, &blend_s);
+  ok_blend_gs = ok_copy && check_blend(160, true, &blend_gs);
+  timings();
+  say("RGA: checked against the CPU: fill %s%s, copy %s, red/blue swap %s, scale %s, blend "
+      "global %s, per pixel %s, both %s", ok_fill ? "yes" : "no", fg_swap ? " (colour swapped)" : "",
+      ok_copy ? "yes" : "no", ok_swap ? "yes" : "no", ok_scale ? "yes" : "no",
+      ok_blend_g ? "yes" : "no", ok_blend_s ? "yes" : "no", ok_blend_gs ? "yes" : "no");
+  say("RGA: 64 by 64 (uncached): fill %u us by the RGA, %u by the CPU; copy %u us, %u by the "
+      "CPU (a 1920 by 1080 fill is 506 times as many pixels)", (unsigned)t_fill_rga,
+      (unsigned)t_fill_cpu, (unsigned)t_copy_rga, (unsigned)t_copy_cpu);
+}
+
+/* --- surfaces -------------------------------------------------------------------------------- */
+
+static bool physical_of(const uint8_t *logical, uint32_t bytes, uint32_t *phys)
+{
+  long     base = 0, size = 0, ph = 0, kind = 0, number = 0;
+  uint64_t at = (uint64_t)(uintptr_t)logical;
+
+  if (_swix(OS_Screen, _IN(0) | _OUTR(0, 2), 23L, &base, &size, &ph) == NULL &&
+      at >= (uint64_t)base && at + bytes <= (uint64_t)base + (uint64_t)size) {
+    uint64_t p = (uint64_t)ph + (at - (uint64_t)base);
+    if (p + bytes - 1u > info.max_address)
+      return false;
+    *phys = (uint32_t)p;
+    return true;
+  }
+  if (_swix(OS_DynamicArea, _INR(0, 1) | _OUTR(0, 1), 20L, (long)at, &kind, &number) != NULL ||
+      kind != 0)
+    return false;
+  {
+    const char *name = NULL;
+    long        da_base = 0, da_size = 0;
+    if (_swix(OS_DynamicArea, _INR(0, 1) | _OUT(2) | _OUT(3) | _OUT(8), 2L, number, &da_size,
+              &da_base, &name) != NULL || name == NULL || strcmp(name, "Window buffers") != 0 ||
+        at + bytes > (uint64_t)da_base + (uint64_t)da_size)
+      return false;
+  }
+  {
+    static uint64_t entries[64][3];
+    uint64_t first = at & ~4095ull, last = (at + bytes - 1u) & ~4095ull, p0 = 0, page = first;
+
+    while (page <= last) {
+      unsigned n = 0;
+      for (; n < 64u && page <= last; n++, page += 4096u) {
+        entries[n][0] = 0;
+        entries[n][1] = page;
+        entries[n][2] = 0;
+      }
+      if (_swix(OS_Memory, _INR(0, 2), 64L | (1L << 9) | (1L << 13), entries, (long)n) != NULL)
+        return false;
+      for (unsigned i = 0; i < n; i++) {
+        uint64_t want = p0 + (entries[i][1] - first);
+        if (entries[i][1] == first)
+          p0 = want = entries[i][2];
+        if (entries[i][2] != want)
+          return false;
+      }
+    }
+    if (p0 + (at - first) + bytes - 1u > info.max_address)
+      return false;
+    *phys = (uint32_t)(p0 + (at - first));
+    return true;
+  }
+}
+
+static surface_t *surface(uint32_t h)
+{
+  if (h == 0 || h > SURFACES || surfaces[h - 1u].logical == NULL)
+    return NULL;
+  return &surfaces[h - 1u];
+}
+
+static void rows(const surface_t *s, int32_t x0, int32_t y0, int32_t x1, int32_t y1, bool inv)
+{
+  for (int32_t y = y0; y < y1; y++)
+    dcache(s->logical + (uint32_t)y * s->stride + (uint32_t)x0 * 4u, (size_t)(x1 - x0) * 4u, inv);
+}
+
+/* --- drawing --------------------------------------------------------------------------------- */
+
+static bool clip(int32_t *r, const int32_t *c, uint32_t w, uint32_t h)
+{
+  int32_t x0 = r[0] > c[0] ? r[0] : c[0], y0 = r[1] > c[1] ? r[1] : c[1];
+  int32_t x1 = r[2] < c[2] ? r[2] : c[2], y1 = r[3] < c[3] ? r[3] : c[3];
+
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > (int32_t)w) x1 = (int32_t)w;
+  if (y1 > (int32_t)h) y1 = (int32_t)h;
+  if (x1 <= x0 || y1 <= y0)
+    return false;
+  r[0] = x0; r[1] = y0; r[2] = x1; r[3] = y1;
+  return true;
+}
+
+static _kernel_oserror *draw(v3d_draw_t *d)
+{
+  surface_t  *dst = surface(d->dst), *src = NULL;
+  unsigned    n = d->clip_count == 0 ? 1u : d->clip_count;
+  uint32_t    timeout = d->timeout_us != 0 ? d->timeout_us : 50000u, total = 0;
+  bool        src_alpha = (d->flags & V3DE_SRC_ALPHA) != 0;
+  rga_blend_t blend = { 0 };
+  bool        use_blend = false;
+
+  if (dst == NULL)
+    return &err_handle;
+  if (n > V3DE_CLIPS)
+    n = V3DE_CLIPS;
+  switch (d->op) {
+    case V3DE_FILL:
+      if (!ok_fill || d->alpha < 255u)
+        goto refuse;
+      break;
+    case V3DE_BLEND:
+    case V3DE_SCALE:
+      if ((src = surface(d->src)) == NULL)
+        return &err_handle;
+      if (src == dst || !ok_copy || ((d->flags & V3DE_SWAP_RB) != 0 && !ok_swap))
+        goto refuse;
+      if (d->op == V3DE_SCALE && (!ok_scale || d->alpha < 255u || src_alpha))
+        goto refuse;
+      if (d->alpha < 255u || src_alpha) {
+        if (src_alpha && d->alpha < 255u && ok_blend_gs)
+          rga_blend_candidate(blend_gs, d->alpha, true, &blend);
+        else if (src_alpha && d->alpha >= 255u && ok_blend_s)
+          rga_blend_candidate(blend_s, 255u, true, &blend);
+        else if (!src_alpha && ok_blend_g)
+          rga_blend_candidate(blend_g, d->alpha, false, &blend);
+        else
+          goto refuse;
+        use_blend = true;
+      }
+      break;
+    default:
+      goto refuse;                                  /* the blurred shadow is the CPU's */
+  }
+  while (__atomic_exchange_n(&busy_word, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  for (unsigned i = 0; i < n; i++) {
+    int32_t   r[4] = { d->rect[0], d->rect[1], d->rect[2], d->rect[3] };
+    rga_cmd_t c;
+    uint32_t  us = 0;
+    int       res;
+
+    if (d->clip_count != 0 && !clip(r, d->clips[i], dst->width, dst->height))
+      continue;
+    if (d->clip_count == 0 && !clip(r, r, dst->width, dst->height))
+      continue;
+    {
+      rga_pic_t dp = { dst->phys, dst->stride };
+      uint32_t  w = (uint32_t)(r[2] - r[0]), h = (uint32_t)(r[3] - r[1]);
+      if (d->op == V3DE_FILL) {
+        rga_cmd_fill(&c, dp, (uint32_t)r[0], (uint32_t)r[1], w, h, d->colour, fg_swap);
+      } else {
+        rga_pic_t sp = { src->phys, src->stride };
+        int64_t   sx, sy, sw, sh;
+        if (d->op == V3DE_BLEND) {
+          sx = d->sx + (r[0] - d->rect[0]);
+          sy = d->sy + (r[1] - d->rect[1]);
+          sw = w;
+          sh = h;
+        } else {
+          int64_t rw = d->rect[2] - d->rect[0], rh = d->rect[3] - d->rect[1];
+          if (rw <= 0 || rh <= 0)
+            continue;
+          sx = ((int64_t)d->sx + (int64_t)d->sw * (r[0] - d->rect[0]) / rw) >> 16;
+          sy = ((int64_t)d->sy + (int64_t)d->sh * (r[1] - d->rect[1]) / rh) >> 16;
+          sw = ((int64_t)d->sw * w / rw) >> 16;
+          sh = ((int64_t)d->sh * h / rh) >> 16;
+          if (sw <= 0) sw = 1;
+          if (sh <= 0) sh = 1;
+        }
+        if (sx < 0 || sy < 0 || sx + sw > src->width || sy + sh > src->height)
+          continue;
+        rga_cmd_blit(&c, sp, (uint32_t)sx, (uint32_t)sy, (uint32_t)sw, (uint32_t)sh, dp,
+                     (uint32_t)r[0], (uint32_t)r[1], w, h, (d->flags & V3DE_SWAP_RB) != 0,
+                     use_blend ? &blend : NULL);
+        rows(src, (int32_t)sx, (int32_t)sy, (int32_t)(sx + sw), (int32_t)(sy + sh), false);
+      }
+    }
+    rows(dst, r[0], r[1], r[2], r[3], true);
+    res = run(&c, timeout, &us);
+    rows(dst, r[0], r[1], r[2], r[3], true);
+    total += us;
+    if (res != 0) {
+      __atomic_store_n(&busy_word, 0, __ATOMIC_RELEASE);
+      return res == 2 ? &err_time : &err_refused;
+    }
+  }
+  __atomic_store_n(&busy_word, 0, __ATOMIC_RELEASE);
+  d->job_us = total;
+  us_all += total;
+  return NULL;
+
+refuse:
+  n_refused++;
+  return &err_refused;
+}
+
+_kernel_oserror *rga_swi(int swi_offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *rga_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (swi_offset != 0)
+    return &err_reason;
+  switch ((uint32_t)r->r[0]) {
+    case 0:
+      r->r[0] = ready ? 1 : 0;
+      r->r[1] = (long)generation;
+      return NULL;
+    case 1: {
+      uint8_t *logical = (uint8_t *)(uintptr_t)r->r[1];
+      uint32_t bytes = (uint32_t)r->r[2], phys = 0;
+      if (!ready)
+        return &err_broken;
+      if (bytes == 0 || !physical_of(logical, bytes, &phys) ||
+          (uint64_t)(uint32_t)r->r[3] * (uint32_t)r->r[5] > bytes)
+        return &err_memory;
+      for (unsigned i = 0; i < SURFACES; i++)
+        if (surfaces[i].logical == NULL) {
+          surfaces[i] = (surface_t){ logical, phys, bytes, (uint32_t)r->r[3], (uint32_t)r->r[4],
+                                     (uint32_t)r->r[5] };
+          r->r[0] = (long)(i + 1u);
+          return NULL;
+        }
+      return &err_full;
+    }
+    case 2: {
+      surface_t *s = surface((uint32_t)r->r[1]);
+      if (s == NULL)
+        return &err_handle;
+      s->logical = NULL;
+      return NULL;
+    }
+    case 3: {
+      v3d_draw_t *d = (v3d_draw_t *)(uintptr_t)r->r[1];
+      if (!ready)
+        return &err_broken;
+      if (d == NULL || ((uintptr_t)d & 3u) != 0)
+        return &err_reason;
+      return draw(d);
+    }
+    default:
+      return &err_reason;
+  }
+}
+
+_kernel_oserror *rga_command(const char *arg, int argc, int cmd_no, void *pw);
+_kernel_oserror *rga_command(const char *arg, int argc, int cmd_no, void *pw)
+{
+  unsigned used = 0;
+
+  (void)arg;
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  for (unsigned i = 0; i < SURFACES; i++)
+    used += surfaces[i].logical != NULL;
+  printf("RGA: %s at &%lX, interrupt %d, version &%08X; %s\n", info.name,
+         (unsigned long)info.base, (int)info.device, regs != NULL ? (unsigned)rd(RGA_VERSION_INFO) : 0u,
+         ready ? "ready" : "off");
+  printf("  does: fill %s, copy %s, swap %s, scale %s, blend global %s (encoding %u), per pixel %s "
+         "(%u), both %s (%u); the blurred shadow is the CPU's\n", ok_fill ? "yes" : "no",
+         ok_copy ? "yes" : "no", ok_swap ? "yes" : "no", ok_scale ? "yes" : "no",
+         ok_blend_g ? "yes" : "no", blend_g, ok_blend_s ? "yes" : "no", blend_s,
+         ok_blend_gs ? "yes" : "no", blend_gs);
+  printf("  %u surfaces; %llu jobs, %llu us in all; %llu refused (the CPU drew them), %llu "
+         "timeouts, %llu interrupts\n", used, (unsigned long long)n_jobs, (unsigned long long)us_all,
+         (unsigned long long)n_refused, (unsigned long long)n_timeouts, (unsigned long long)n_irqs);
+  return NULL;
+}
+
+_kernel_oserror *rga_init(const char *tail, int podule, void *pw);
+_kernel_oserror *rga_init(const char *tail, int podule, void *pw)
+{
+  _kernel_oserror *e;
+  long             at = 0;
+  void            *mem = NULL;
+  long             phys = 0;
+
+  (void)tail;
+  (void)podule;
+  pw_saved = pw;
+  memset(&info, 0, sizeof info);
+  if (hal(EntryNo_HAL_Graphics2D, 0, (long)(uintptr_t)&info) != 1 || info.kind != HAL_G2D_RGA2)
+    return &err_none;
+  if (hal(EntryNo_HAL_Graphics2D, 1, 0) != 1)
+    say("RGA NOTICE: the HAL could not power the RGA or open its clocks; trying all the same");
+  if ((e = _swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)info.base, (long)info.length, &at)) !=
+      NULL)
+    return e;
+  regs = (volatile uint32_t *)(uintptr_t)at;
+  if ((e = _swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), 4096L + 2L * TS * TS * 4L, 4096L, 0L, &mem,
+                 &phys)) != NULL)
+    return e;
+  cmdbuf = mem;
+  cmdbuf_phys = (uint64_t)phys;
+  test_a = (uint32_t *)((uint8_t *)mem + 4096);
+  test_b = test_a + TS * TS;
+  test_a_phys = cmdbuf_phys + 4096u;
+  test_b_phys = test_a_phys + TS * TS * 4u;
+  if (cmdbuf_phys + 4096u + 2u * TS * TS * 4u - 1u > info.max_address) {
+    (void)_swix(PCI_RAMFree, _IN(0), mem);
+    return &err_memory;
+  }
+  if (_swix(OS_ClaimDeviceVector, _INR(0, 2), (long)info.device, rga_irq_entry, pw) == NULL) {
+    claimed = true;
+    hal(EntryNo_HAL_IRQEnable, info.device, 0);
+  }
+  wr(RGA_MMU_CTRL0, 0);
+  say("RGA: %s at &%lX, version &%08X, interrupt %d %s", info.name, (unsigned long)info.base,
+      (unsigned)rd(RGA_VERSION_INFO), (int)info.device, claimed ? "claimed" : "not claimed (polled)");
+  check();
+  ready = ok_fill || ok_copy;
+  generation = (uint32_t)ticks() | 1u;
+  say("RGA: %s", ready ? "offered to the Wimp as its 2D engine (RGA_Engine)"
+                       : "NOTICE: nothing passed its check; the Wimp's effects stay the CPU's");
+  return NULL;
+}
+
+_kernel_oserror *rga_final(int fatal, int podule, void *pw);
+_kernel_oserror *rga_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  ready = false;
+  if (claimed) {
+    hal(EntryNo_HAL_IRQDisable, info.device, 0);
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)info.device, rga_irq_entry, pw);
+    claimed = false;
+  }
+  if (cmdbuf != NULL)
+    (void)_swix(PCI_RAMFree, _IN(0), cmdbuf);
+  cmdbuf = NULL;
+  return NULL;
+}

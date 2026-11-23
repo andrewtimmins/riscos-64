@@ -28,7 +28,7 @@ all: $(addprefix work/,$(TESTS))
 
 work/inc:
 	@mkdir -p work/inc
-	@for h in vop video board rk3399; do ln -sf $(HALINC)/$$h work/inc/$$h.h; done
+	@for h in vop video board rk3399 init; do ln -sf $(HALINC)/$$h work/inc/$$h.h; done
 	@ln -sf $(KINC)/halapi work/inc/halapi.h
 	@ln -sf $(abspath stub-log.h) work/inc/log.h
 
