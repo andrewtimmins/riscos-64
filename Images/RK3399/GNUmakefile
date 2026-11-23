@@ -44,11 +44,11 @@ KOFFSET  := 0x40000
 
 # The ROM modules, in Images.BCM2837's order, without the Pi's drivers
 # (BCMVideo, VideoCore, PCI, VCHIQ, V3D, the sound modules, USB,
-# DisplayLink, Wi-Fi, Bluetooth, SDCard, GPIO, TryBoot), without the
+# DisplayLink, Wi-Fi, Bluetooth, GPIO, the Pi's TryBoot), without the
 # network servers and DHCP, which have no interface to use yet, and
-# without Desktop, WimpDemo and WaylandServer, so that the machine stops
-# at the * prompt, on the serial port: milestone 1 has no display
-# (Doc.Plans.PinebookPro 6).
+# without WimpDemo.  With RKVideo, SDCard (on c.dwmmc), TryBootRK, the
+# Desktop and WaylandServer (Doc.Plans.PinebookPro 9.2): the machine
+# boots from the card's HardDisc partition into the desktop on the panel.
 FILESW   := ../../Sources/FileSys/FileSwitch
 RESFS    := ../../Sources/FileSys/ResourceFS
 RESFILER := ../../Sources/FileSys/ResFiler
@@ -96,6 +96,15 @@ MIMEMAP  := ../../Sources/Networking/MimeMap
 FatFS    := ../../Sources/FileSys/FatFS
 NTFS     := ../../Sources/FileSys/NTFS
 ADFS     := ../../Sources/FileSys/ADFS
+# Milestones 3 and 4 (Doc.Plans.PinebookPro 9.2): the SD slot (SDCard's
+# c.dwmmc), the panel U-Boot lit (RKVideo on the HAL's c.video), *TryBoot
+# through boot.scr (TryBoot's c.rk3399), and the Desktop with the Wayland
+# server for !UnixGUI's programs.  Input comes with USB (milestone 5).
+SDCARD   := ../../Sources/HWSupport/SDCard
+RKVIDEO  := ../../Sources/Video/HWSupport/RKVideo
+TRYBOOT  := ../../Sources/Programmer/TryBoot
+DESKTOP  := ../../Sources/Desktop/Desktop
+WAYLAND  := ../../Sources/Desktop/WaylandServer
 
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
@@ -103,17 +112,19 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash \
             $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend \
-            $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes \
+            $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(RKVIDEO)/$(WORK)/RKVideo \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
             $(WIMP)/$(WORK)/Wimp $(DRAGASPR)/$(WORK)/DragASprite \
             $(DRAGANOBJ)/$(WORK)/DragAnObject $(TASKWIN)/$(WORK)/TaskWindow \
             $(FILER)/$(WORK)/Filer $(FILERSWIS)/$(WORK)/FilerSWIs $(FILERACT)/$(WORK)/FilerAct $(RESFILER)/$(WORK)/ResFiler \
             $(SWITCHER)/$(WORK)/Switcher \
             $(PINBOARD)/$(WORK)/Pinboard $(WINDOWSCROLL)/$(WORK)/WindowScroll $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display \
+            $(DESKTOP)/$(WORK)/Desktop $(WAYLAND)/$(WORK)/WaylandServer \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug \
             $(DRAWFILE)/$(WORK)/DrawFile \
             $(INTERNET)/$(WORK)/Internet $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
-            $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
+            $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
+            $(TRYBOOT)/$(WORK)/TryBootRK \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
 COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $(TERRMGR) \
@@ -123,9 +134,9 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
               $(INTERNET) $(RESOLVER) $(MIMEMAP) $(FatFS) $(NTFS) $(ADFS) $(DEBUGGER) \
-              $(REMOTEDBG) $(HAL)
+              $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(TRYBOOT) $(DESKTOP) $(WAYLAND) $(HAL)
 
-.PHONY: all components card clean
+.PHONY: all components boot card clean
 
 all: $(IMAGE)
 
@@ -138,13 +149,36 @@ $(IMAGE): components
 	           -m $(MODULES)
 	python3 -I $(TOOLS)/rk3399/imagesize $@
 
+# The card's !Boot: the same universal one as Images.BCM2837's (RISC OS
+# 5.30's, checked by Tools.mkboot, with RO800Hook and !Unix), its
+# *RMEnsures checked against this ROM's modules; nothing in it names the
+# Pi's hardware that a missing module does not skip.  work/disc/!Boot.
+CLIB     := ../../Sources/Lib/CLib
+DESKBOOT := ../../Sources/SystemRes/DesktopBoot
+OSVER    := $(shell sed -n 's/^\#define OS_VERSION  *"\(.*\)"/\1/p' $(KERNEL)/h/version)
+boot: components
+	@$(MAKE) -s -C $(DESKBOOT)/Natives
+	@$(MAKE) -s -C $(DESKBOOT)/Configure
+	@rm -rf '$(WORK)/disc'
+	@python3 -I $(TOOLS)/mkboot/mkboot --desktopboot $(DESKBOOT) --out '$(WORK)/disc/!Boot' \
+	   --zip $(ROOT)/../Reference/dl/HardDisc4.5.30.zip \
+	   --utility $(OSVER) --translator $(TRANSLATOR) --report $(WORK)/rmensure \
+	   --modules $(MODULES)
+	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/bin'
+	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f $(USERS)/$(WORK)/bin/sudo,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
+	@$(MAKE) -s -C $(CLIB) sdk
+	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/lib'
+	@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/ld-musl-aarch64.so.1,ffd'
+	@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/libc.so,ffd'
+
 # The SD card (Tools.rk3399 mkcard): gmake card [CARD_VERSION=<v>] [CARD_SIZE=<MiB>]
-CARD_VERSION ?= m1
-CARD_SIZE    ?= 256
+# With the desktop's !Boot on partition 2 (gmake boot).
+CARD_VERSION ?= m3
+CARD_SIZE    ?= 1024
 CARD     := $(WORK)/RiscOS-64-pbp-$(CARD_VERSION)-$(shell date +%d%m%Y).img
-card: $(IMAGE)
+card: $(IMAGE) boot
 	python3 -I $(TOOLS)/rk3399/mkcard --image $(IMAGE) --script boot.cmd --txt riscos.txt \
-	  --uboot uboot --size $(CARD_SIZE) --out $(CARD)
+	  --uboot uboot --size $(CARD_SIZE) --harddisc '$(WORK)/disc' --out $(CARD)
 
 clean:
 	rm -rf $(WORK)

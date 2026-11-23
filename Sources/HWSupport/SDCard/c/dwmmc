@@ -1,0 +1,509 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The SD card on a DesignWare MSHC (h.dwmmc): the RK3399's card slot.
+ *
+ * The same card, and the same dance to bring it up, as c.sdhci's (h.sdcard,
+ * the SD Physical Layer Simplified Specification); a different controller
+ * underneath.  Everything is polled, as c.sdhci is: RINTSTS is watched,
+ * no interrupt is taken, and data goes through the FIFO by the CPU (the
+ * controller's own DMA, IDMAC, is left for later).
+ *
+ * The clock: the HAL feeds the controller the CRU's clk_sdmmc and says
+ * at what rate (HAL_StorageControllerInfo); Rockchip's integration halves
+ * it before the controller's divider (DW_ROCKCHIP_CLKGEN_DIV).  The
+ * divider divides by 2n, or not at all for 0.  Identification is at no
+ * more than 400 kHz; data at no more than 25 MHz (default speed; high
+ * speed is left for later, after the board has shown this works).
+ *
+ * Commands go as the databook says: the argument, then CMD with
+ * START_CMD (and USE_HOLD_REG, which U-Boot's and Linux's drivers also
+ * set), then RINTSTS's command done, then the response.  A clock change
+ * is a command too (UPDATE_CLOCK_REGISTERS_ONLY).  A long response comes
+ * as all 128 bits, CRC included; it is shifted to c.sdhci's layout (bits
+ * 127 to 8) so that one decoder serves both (c.sd, sdcard_t).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dwmmc.h"
+#include "kernel.h"
+#include "sd.h"
+#include "sdcard.h"
+#include "string.h"
+
+#ifdef DWMMC_HOST_TEST
+/* test.dwmmctest: a model of the controller and a card behind it. */
+uint32_t dw_test_read(unsigned at);
+void     dw_test_write(unsigned at, uint32_t value);
+long     dw_test_now_cs(void);
+#define rd(at)     dw_test_read(at)
+#define wr(at, v)  dw_test_write((at), (v))
+#define now_cs()   dw_test_now_cs()
+#else
+static volatile uint32_t *regs;
+
+static inline uint32_t rd(unsigned at)
+{
+  uint32_t v = regs[at / 4u];
+  __asm__ volatile("dmb oshld" : : : "memory");
+  return v;
+}
+
+static inline void wr(unsigned at, uint32_t value)
+{
+  __asm__ volatile("dmb oshst" : : : "memory");
+  regs[at / 4u] = value;
+}
+
+/* Centiseconds from the generic timer (as c.sdhci's). */
+static long now_cs(void)
+{
+  uint64_t f, c;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(c) : : "memory");
+  return f >= 100u ? (long)(c / (f / 100u)) : 0;
+}
+#endif
+
+static uint32_t ciu_clock;               /* Hz, after Rockchip's halving */
+static uint32_t card_clock;              /* what the card is given now */
+static unsigned data_port;               /* DW_DATA_240A or DW_DATA_OLD */
+static unsigned fifo_depth;              /* words */
+static sdcard_t card;
+
+/* Why the last command or transfer failed, for the log (c.sd). */
+const char *dwmmc_why;
+uint32_t    dwmmc_last_rintsts;
+
+static _kernel_oserror timed_out = { 0x4F0, "SD: the card controller did not answer" };
+static _kernel_oserror no_card   = { 0x4F1, "SD: there is no card in the slot" };
+static _kernel_oserror failed    = { 0x4F2, "SD: the card refused a command" };
+static _kernel_oserror bad_read  = { 0x4F3, "SD: a read from the card failed" };
+static _kernel_oserror bad_write = { 0x4F4, "SD: a write to the card failed" };
+
+#define WAIT_CS        10u               /* a command, a clock update, a reset */
+#define DATA_CS        100u              /* a read: the specification allows 100 ms */
+#define WRITE_WAIT_CS  300u              /* a write: 250 ms, with room */
+#define POWER_UP_TRIES 100u              /* ACMD41, 10 ms apart: a second */
+#define MAX_BLOCKS     256u              /* sectors in one command */
+
+static void wait_centiseconds(unsigned cs)
+{
+  long start = now_cs();
+  while ((unsigned long)(now_cs() - start) < cs)
+    ;
+}
+
+/* Until (register & bits) is set (or clear), or cs pass. */
+static bool wait_for(unsigned at, uint32_t bits, bool set, unsigned cs)
+{
+  long start = now_cs();
+
+  for (;;) {
+    uint32_t v = rd(at) & bits;
+    if (set ? v != 0 : v == 0)
+      return true;
+    if ((unsigned long)(now_cs() - start) > cs)
+      return false;
+  }
+}
+
+/* A command to the controller alone (a clock change): START_CMD clears
+ * when it has taken it. */
+static bool controller_command(uint32_t flags)
+{
+  wr(DW_CMD, DW_CMD_START | DW_CMD_USE_HOLD_REG | DW_CMD_WAIT_PRVDATA | flags);
+  return wait_for(DW_CMD, DW_CMD_START, false, WAIT_CS);
+}
+
+/* The card's clock: the fastest that is no more than wanted. */
+static _kernel_oserror *set_clock(uint32_t wanted)
+{
+  uint32_t div = 0, got;
+
+  if (ciu_clock == 0 || wanted == 0)
+    return &timed_out;
+  if (wanted < ciu_clock) {
+    div = (ciu_clock + 2u * wanted - 1u) / (2u * wanted);   /* ciu / 2div <= wanted */
+    if (div > 0xFFu)
+      div = 0xFFu;
+  }
+  got = div == 0 ? ciu_clock : ciu_clock / (2u * div);
+
+  wr(DW_CLKENA, 0);
+  if (!controller_command(DW_CMD_UPDATE_CLOCK))
+    return &timed_out;
+  wr(DW_CLKSRC, 0);
+  wr(DW_CLKDIV, div);
+  if (!controller_command(DW_CMD_UPDATE_CLOCK))
+    return &timed_out;
+  wr(DW_CLKENA, DW_CLKENA_ENABLE);
+  if (!controller_command(DW_CMD_UPDATE_CLOCK))
+    return &timed_out;
+  card_clock = got;
+  return NULL;
+}
+
+/* Reset bits in CTRL, which clear themselves. */
+static bool reset(uint32_t bits)
+{
+  wr(DW_CTRL, rd(DW_CTRL) | bits);
+  return wait_for(DW_CTRL, bits, false, WAIT_CS);
+}
+
+/* Response kinds for command(). */
+#define R_NONE  0u
+#define R_48    (DW_CMD_RESP_EXPECT | DW_CMD_CHECK_CRC)
+#define R_48NC  (DW_CMD_RESP_EXPECT)                     /* R3: no CRC */
+#define R_136   (DW_CMD_RESP_EXPECT | DW_CMD_RESP_LONG | DW_CMD_CHECK_CRC)
+
+/* Send a command and wait for it to be done.  response gets RESP0 for a
+ * short answer, or the long one in c.sdhci's layout. */
+static _kernel_oserror *command(unsigned index, uint32_t argument, uint32_t flags,
+                                uint32_t *response)
+{
+  uint32_t status;
+
+  if (!wait_for(DW_CMD, DW_CMD_START, false, WAIT_CS)) {
+    dwmmc_why = "the controller was still taking the last command";
+    return &timed_out;
+  }
+  wr(DW_RINTSTS, DW_INT_ALL);
+  wr(DW_CMDARG, argument);
+  wr(DW_CMD, DW_CMD_START | DW_CMD_USE_HOLD_REG | DW_CMD_INDEX(index) | flags |
+             (index == CMD_STOP_TRANSMISSION ? DW_CMD_STOP_ABORT : DW_CMD_WAIT_PRVDATA) |
+             (index == CMD_GO_IDLE ? DW_CMD_SEND_INIT : 0u));
+  if (!wait_for(DW_RINTSTS, DW_INT_CMD_DONE, true, WAIT_CS)) {
+    dwmmc_why = "no command done";
+    dwmmc_last_rintsts = rd(DW_RINTSTS);
+    return &timed_out;
+  }
+  status = rd(DW_RINTSTS);
+  dwmmc_last_rintsts = status;
+  wr(DW_RINTSTS, DW_INT_CMD_DONE | DW_INT_CMD_ERRORS);
+  if ((status & DW_INT_RTO) != 0) {
+    dwmmc_why = "no response";
+    return &failed;
+  }
+  if ((status & DW_INT_CMD_ERRORS) != 0) {
+    dwmmc_why = "a bad response";
+    return &failed;
+  }
+  if (response != NULL) {
+    if ((flags & DW_CMD_RESP_LONG) != 0) {
+      uint32_t r0 = rd(DW_RESP0), r1 = rd(DW_RESP1), r2 = rd(DW_RESP2), r3 = rd(DW_RESP3);
+      response[0] = (r0 >> 8) | (r1 << 24);
+      response[1] = (r1 >> 8) | (r2 << 24);
+      response[2] = (r2 >> 8) | (r3 << 24);
+      response[3] = r3 >> 8;
+    } else {
+      response[0] = rd(DW_RESP0);
+    }
+  }
+  return NULL;
+}
+
+static _kernel_oserror *app_command(unsigned index, uint32_t argument, uint32_t flags,
+                                    uint32_t *response)
+{
+  _kernel_oserror *e = command(CMD_APP, card.address, R_48, NULL);
+  if (e != NULL)
+    return e;
+  return command(index, argument, flags, response);
+}
+
+/* As c.sdhci's sectors_from_csd, on the same layout (bits 127 to 8). */
+static uint64_t sectors_from_csd(const uint32_t *csd)
+{
+  unsigned version = (csd[3] >> 22) & 3u;
+
+  if (version == 1) {
+    uint32_t size = (csd[1] >> 8) & 0x3FFFFFu;
+    return ((uint64_t)size + 1) * 1024;
+  }
+  {
+    uint32_t size = ((csd[2] & 3u) << 10) | (csd[1] >> 22);
+    uint32_t mult = (csd[1] >> 7) & 7u;
+    uint32_t len = (csd[2] >> 8) & 0xFu;
+    uint64_t bytes = ((uint64_t)size + 1) * ((uint64_t)1 << (mult + 2)) *
+                     ((uint64_t)1 << len);
+    return bytes / 512;
+  }
+}
+
+static _kernel_oserror *identify(void)
+{
+  _kernel_oserror *e;
+  uint32_t         response[4] = { 0, 0, 0, 0 };
+  unsigned         tries;
+
+  memset(&card, 0, sizeof card);
+
+  e = command(CMD_GO_IDLE, 0, R_NONE, NULL);
+  if (e != NULL)
+    return e;
+
+  e = command(CMD_SEND_IF_COND, IF_COND_VOLTAGE | IF_COND_PATTERN, R_48, response);
+  card.version2 = e == NULL && (response[0] & 0xFFu) == IF_COND_PATTERN;
+
+  for (tries = 0; tries < POWER_UP_TRIES; tries++) {
+    e = app_command(ACMD_SEND_OP_COND, OP_COND_VOLTAGE | (card.version2 ? OP_COND_HCS : 0u),
+                    R_48NC, response);
+    if (e != NULL)
+      return tries == 0 ? &no_card : e;
+    if ((response[0] & OP_COND_BUSY) != 0)
+      break;
+    wait_centiseconds(1);
+  }
+  if (tries == POWER_UP_TRIES) {
+    dwmmc_why = "the card never finished powering up (ACMD41)";
+    return &no_card;
+  }
+  card.high_capacity = (response[0] & OP_COND_HCS) != 0;
+
+  if ((e = command(CMD_ALL_SEND_CID, 0, R_136, card.cid)) != NULL)
+    return e;
+  if ((e = command(CMD_SEND_REL_ADDR, 0, R_48, response)) != NULL)
+    return e;
+  card.address = response[0] & 0xFFFF0000u;
+  if ((e = command(CMD_SEND_CSD, card.address, R_136, card.csd)) != NULL)
+    return e;
+  card.sectors = sectors_from_csd(card.csd);
+  if ((e = command(CMD_SELECT, card.address, R_48, NULL)) != NULL)
+    return e;
+  if (!wait_for(DW_STATUS, DW_STATUS_CARD_BUSY, false, WRITE_WAIT_CS)) {
+    dwmmc_why = "the card stayed busy after it was selected";
+    return &timed_out;
+  }
+  if (!card.high_capacity &&
+      (e = command(CMD_SET_BLOCKLEN, 512, R_48, NULL)) != NULL)
+    return e;
+  if (app_command(ACMD_SET_BUS_WIDTH, 2, R_48, NULL) == NULL)
+    wr(DW_CTYPE, DW_CTYPE_4BIT);
+  if ((e = set_clock(25000000u)) != NULL)
+    return e;
+  card.clock = card_clock;
+  card.status_why = "not asked on this controller yet";
+  card.present = true;
+  return NULL;
+}
+
+/* After a failed transfer: the FIFO and the state machines back to rest,
+ * and the card told to stop if it was mid multi-block. */
+static void recover(bool multi)
+{
+  (void)reset(DW_CTRL_FIFO_RESET);
+  if (multi)
+    (void)command(CMD_STOP_TRANSMISSION, 0, R_48, NULL);
+  (void)wait_for(DW_STATUS, DW_STATUS_CARD_BUSY, false, WRITE_WAIT_CS);
+  wr(DW_RINTSTS, DW_INT_ALL);
+}
+
+static uint32_t address_of(uint64_t sector)
+{
+  return card.high_capacity ? (uint32_t)sector : (uint32_t)(sector * 512u);
+}
+
+static _kernel_oserror *transfer(uint64_t sector, uint32_t count, uint32_t *buffer, bool write)
+{
+  bool             multi = count > 1;
+  uint32_t         words = count * 128u, done = 0, status;
+  unsigned         index = write ? (multi ? CMD_WRITE_MULTIPLE : CMD_WRITE_SINGLE)
+                                 : (multi ? CMD_READ_MULTIPLE : CMD_READ_SINGLE);
+  _kernel_oserror *error = write ? &bad_write : &bad_read;
+  long             start;
+
+  if (!wait_for(DW_STATUS, DW_STATUS_CARD_BUSY, false, WRITE_WAIT_CS)) {
+    dwmmc_why = "the card was still busy";
+    return error;
+  }
+  if (!reset(DW_CTRL_FIFO_RESET)) {
+    dwmmc_why = "the FIFO would not reset";
+    return &timed_out;
+  }
+  wr(DW_RINTSTS, DW_INT_ALL);
+  wr(DW_BLKSIZ, 512u);
+  wr(DW_BYTCNT, count * 512u);
+  wr(DW_CMDARG, address_of(sector));
+  wr(DW_CMD, DW_CMD_START | DW_CMD_USE_HOLD_REG | DW_CMD_INDEX(index) | R_48 |
+             DW_CMD_DATA_EXPECTED | DW_CMD_WAIT_PRVDATA |
+             (write ? DW_CMD_WRITE : 0u) | (multi ? DW_CMD_SEND_AUTO_STOP : 0u));
+  if (!wait_for(DW_RINTSTS, DW_INT_CMD_DONE, true, WAIT_CS)) {
+    dwmmc_why = "no command done for a transfer";
+    recover(false);
+    return &timed_out;
+  }
+  status = rd(DW_RINTSTS);
+  if ((status & DW_INT_CMD_ERRORS) != 0) {
+    dwmmc_why = (status & DW_INT_RTO) != 0 ? "no response to a transfer" : "a bad response";
+    dwmmc_last_rintsts = status;
+    recover(false);
+    return error;
+  }
+
+  start = now_cs();
+  for (;;) {
+    status = rd(DW_RINTSTS);
+    if ((status & DW_INT_DATA_ERRORS) != 0) {
+      dwmmc_why = (status & DW_INT_DCRC) != 0 ? "a data CRC error"
+                : (status & (DW_INT_DRTO | DW_INT_HTO)) != 0 ? "a data timeout"
+                : "a data error";
+      dwmmc_last_rintsts = status;
+      recover(multi);
+      return error;
+    }
+    if (write) {
+      uint32_t s = rd(DW_STATUS), room = fifo_depth - DW_STATUS_FIFO_COUNT(s);
+      while (room-- > 0 && done < words)
+        wr(data_port, buffer[done++]);
+      wr(DW_RINTSTS, DW_INT_TXDR);
+    } else {
+      uint32_t s = rd(DW_STATUS), have = DW_STATUS_FIFO_COUNT(s);
+      while (have-- > 0 && done < words)
+        buffer[done++] = rd(data_port);
+      wr(DW_RINTSTS, DW_INT_RXDR);
+    }
+    if ((status & DW_INT_DTO) != 0) {
+      if (!write) {                       /* the last words, after the end */
+        uint32_t have = DW_STATUS_FIFO_COUNT(rd(DW_STATUS));
+        while (have-- > 0 && done < words)
+          buffer[done++] = rd(data_port);
+      }
+      break;
+    }
+    if ((unsigned long)(now_cs() - start) > (write ? WRITE_WAIT_CS : DATA_CS) * count) {
+      dwmmc_why = "the transfer never finished";
+      dwmmc_last_rintsts = status;
+      recover(multi);
+      return error;
+    }
+  }
+  if (done != words) {
+    dwmmc_why = "the transfer ended short";
+    recover(multi);
+    return error;
+  }
+  if (multi && !wait_for(DW_RINTSTS, DW_INT_ACD, true, WAIT_CS)) {
+    dwmmc_why = "no automatic stop";
+    recover(true);
+    return error;
+  }
+  wr(DW_RINTSTS, DW_INT_ALL);
+  if (write && !wait_for(DW_STATUS, DW_STATUS_CARD_BUSY, false, WRITE_WAIT_CS)) {
+    dwmmc_why = "the card stayed busy after a write";
+    return error;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *transfer_all(uint64_t sector, uint32_t count, void *buffer, bool write)
+{
+  uint8_t *at = buffer;
+
+  if (!card.present)
+    return &no_card;
+  if (((uintptr_t)buffer & 3u) != 0) {
+    /* Words through the FIFO: an unaligned buffer goes a sector at a time
+     * through one that is. */
+    static uint32_t bounce[128];
+    for (uint32_t i = 0; i < count; i++) {
+      _kernel_oserror *e;
+      if (write)
+        memcpy(bounce, at + i * 512u, 512u);
+      if ((e = transfer(sector + i, 1, bounce, write)) != NULL)
+        return e;
+      if (!write)
+        memcpy(at + i * 512u, bounce, 512u);
+    }
+    return NULL;
+  }
+  while (count > 0) {
+    uint32_t         n = count < MAX_BLOCKS ? count : MAX_BLOCKS;
+    _kernel_oserror *e = transfer(sector, n, (uint32_t *)(void *)at, write);
+    if (e != NULL)
+      return e;
+    sector += n;
+    count -= n;
+    at += n * 512u;
+  }
+  return NULL;
+}
+
+_kernel_oserror *dwmmc_start(uint64_t at, uint32_t clock)
+{
+  uint32_t verid;
+
+#ifndef DWMMC_HOST_TEST
+  regs = (volatile uint32_t *)(uintptr_t)at;
+#else
+  (void)at;
+#endif
+  memset(&card, 0, sizeof card);
+  dwmmc_why = NULL;
+  ciu_clock = clock / DW_ROCKCHIP_CLKGEN_DIV;
+  verid = rd(DW_VERID) & 0xFFFFu;
+  data_port = verid >= 0x240Au ? DW_DATA_240A : DW_DATA_OLD;
+
+  wr(DW_PWREN, 1u);
+  if (!reset(DW_CTRL_RESETS)) {
+    dwmmc_why = "the controller would not reset";
+    return &timed_out;
+  }
+  wr(DW_INTMASK, 0);                      /* polled: RINTSTS is still set */
+  wr(DW_RINTSTS, DW_INT_ALL);
+  wr(DW_CTRL, rd(DW_CTRL) & ~(DW_CTRL_INT_ENABLE | DW_CTRL_USE_IDMAC));
+  wr(DW_TMOUT, 0xFFFFFFFFu);
+  fifo_depth = ((rd(DW_FIFOTH) >> 16) & 0xFFFu) + 1u;
+  if (fifo_depth < 8u || fifo_depth > 4096u)
+    fifo_depth = 256u;
+  wr(DW_FIFOTH, (2u << 28) | ((fifo_depth / 2u - 1u) << 16) | (fifo_depth / 2u));
+  wr(DW_CTYPE, DW_CTYPE_1BIT);
+  wr(DW_UHS_REG, 0);                      /* 3.3 V signalling, no DDR */
+  if (set_clock(400000u) != NULL) {
+    dwmmc_why = "the controller would not take a clock";
+    return &timed_out;
+  }
+  wait_centiseconds(1);                   /* power and clock settle */
+  return identify();
+}
+
+const sdcard_t *dwmmc_card(void)
+{
+  return &card;
+}
+
+/* For c.sd's log: the controller's version, FIFO and the card-detect pin. */
+void dwmmc_describe(uint32_t *verid, uint32_t *fifo, uint32_t *cdetect, uint32_t *ciu)
+{
+  *verid = rd(DW_VERID);
+  *fifo = fifo_depth;
+  *cdetect = rd(DW_CDETECT);
+  *ciu = ciu_clock;
+}
+
+_kernel_oserror *dwmmc_read(uint64_t sector, uint32_t count, void *to)
+{
+  return transfer_all(sector, count, to, false);
+}
+
+_kernel_oserror *dwmmc_write(uint64_t sector, uint32_t count, const void *from)
+{
+  return transfer_all(sector, count, (void *)(uintptr_t)from, true);
+}

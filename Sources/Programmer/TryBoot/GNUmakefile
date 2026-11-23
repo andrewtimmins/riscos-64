@@ -34,7 +34,29 @@ LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 .PHONY: all libraries tools clean FORCE
 .SECONDARY:
 
-all: $(WORK)/TryBoot
+all: $(WORK)/TryBoot $(WORK)/TryBootRK
+
+# The same command for RK3399 machines (c.rk3399): U-Boot's boot.scr and
+# PMUGRF_OS_REG1 rather than the Pi's firmware and partitions.  Title
+# TryBoot as well; Images.RK3399 puts it in the ROM in place of this one.
+ORK      := $(WORK)/ork
+
+$(ORK)/TryBootHdr.s $(ORK)/TryBootHdr.h &: cmhg/TryBootRKHdr VersionNum | tools libraries
+	@mkdir -p $(ORK)
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(ORK)/TryBootHdr.s -d $(ORK)/TryBootHdr.h cmhg/TryBootRKHdr
+
+$(ORK)/TryBootHdr.o: $(ORK)/TryBootHdr.s
+	$(AS) -o $@ $<
+
+$(ORK)/rk3399.o: c/rk3399 $(ORK)/TryBootHdr.h | libraries
+	$(CC) $(PRIVILEGED_CFLAGS) -I$(ORK) -I$(KERNELLIB)/$(WORK)/inc -x c -c -o $@ $<
+
+$(WORK)/TryBootRK.elf: $(ORK)/TryBootHdr.o $(ORK)/rk3399.o $(TOOLS)/mk/module.ld $(LIBRARIES)
+	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(ORK)/TryBootHdr.o \
+	      $(ORK)/rk3399.o $(LIBRARIES) $(LIBGCC)
+
+$(WORK)/TryBootRK: $(WORK)/TryBootRK.elf | tools
+	$(BIN)/modlink -o $@ $<
 
 libraries: $(LIBRARIES)
 

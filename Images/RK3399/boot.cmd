@@ -12,7 +12,7 @@ setenv rtry Image.try
 if load ${devtype} ${devnum}:${distro_bootpart} ${scriptaddr} riscos.txt; then env import -t ${scriptaddr} ${filesize}; fi
 # TryBoot (Doc.Plans.PinebookPro 7.3): "TRYB" in PMUGRF_OS_REG1 boots
 # ${rtry} once; it is cleared first, so the next reset boots ${rimage}.
-if itest *0xff320304 == 0x54525942; then mw.l 0xff320304 0; echo "RiscOS-64: TryBoot: ${rtry}, once"; setenv rimage ${rtry}; fi
+if itest *0xff320304 == 0x54525942; then mw.l 0xff320304 0; echo "RiscOS-64: TryBoot: ${rtry}, once"; setenv rimage ${rtry}; setenv rbootargs "${rbootargs} tryboot"; fi
 setenv bootargs "${rbootargs}"
 echo "RiscOS-64: loading ${rimage} at ${kernel_addr_r}, bootargs \"${bootargs}\""
 if load ${devtype} ${devnum}:${distro_bootpart} ${kernel_addr_r} ${rimage}; then booti ${kernel_addr_r} - ${fdtcontroladdr}; fi

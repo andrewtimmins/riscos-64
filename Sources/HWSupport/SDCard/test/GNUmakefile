@@ -1,0 +1,33 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SDCard's host test: c.dwmmc (the RK3399's SD slot) against a model of
+# the DesignWare controller with an SD card behind it.
+
+CC      := cc
+CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -DDWMMC_HOST_TEST
+
+all: work/dwmmctest
+	./work/dwmmctest
+
+work/inc:
+	@mkdir -p work/inc
+	@for h in dwmmc sd sdcard; do ln -sf "$$(cd .. && pwd)/h/$$h" work/inc/$$h.h; done
+	@ln -sf "$$(pwd)/stub-kernel.h" work/inc/kernel.h
+
+work/dwmmctest: dwmmctest.c ../c/dwmmc ../h/dwmmc ../h/sd ../h/sdcard | work/inc
+	$(CC) $(CFLAGS) -o $@ dwmmctest.c -x c ../c/dwmmc -x none
+
+clean:
+	rm -rf work
