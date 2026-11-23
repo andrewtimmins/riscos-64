@@ -33,7 +33,7 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!VNCSetup/!RunImage,e1f $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
      $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f $(OUT)/!WindSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
-     $(WORK)/stubs $(WORK)/iconsdone
+     $(OUT)/!BoardSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -45,6 +45,11 @@ $(WORK)/inc/screenfiles.h: h/screenfiles
 
 # The Mouse page's text (c.mousefiles) and the USB module's pointer SWIs.
 $(WORK)/inc/rows.h: h/rows
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+# The Board page's copying (c.bootcopy), which test.boardtest runs here.
+$(WORK)/inc/bootcopy.h: h/bootcopy
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
@@ -77,7 +82,8 @@ $(WORK)/inc/inetstat.h: ../../../Lib/KernelLib/h/inetstat
 	cp $< $@
 
 $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
-             $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h $(SDK_LIBC)
+             $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h \
+             $(WORK)/inc/bootcopy.h $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -86,7 +92,7 @@ $(WORK)/res/UsersSetup/Templates $(WORK)/res/TaskWinSetup/Templates $(WORK)/res/
 $(WORK)/res/VNCSetup/Templates $(WORK)/res/DisplaySetup/Templates \
 $(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/WaylandSetup/Templates $(WORK)/res/CPUSetup/Templates \
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
-$(WORK)/res/MouseSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/MouseSetup/Templates $(WORK)/res/BoardSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -154,6 +160,11 @@ $(eval $(call page,MouseSetup,mousesetup,MousSetup))
 # Processor (c.cpusetup; CPUPerf, HWSupport.CPUPerf), published as
 # !CPUSetup, with its own icon (mkicons' grid_cpu: a chip with ARM on it).
 $(eval $(call page,CPUSetup,cpusetup,CPUSetup))
+# Board (c.boardsetup): what the board is, from its HAL, and Install to
+# eMMC (c.bootcopy, tested here by test.boardtest), published as
+# !BoardSetup with its own icon (mkicons' grid_board: a circuit board).
+EXTRA_BoardSetup := $(OBJ)/bootcopy.o
+$(eval $(call page,BoardSetup,boardsetup,BoardSetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
 # The Bluetooth entry: the ROM program's Messages and sprites, so
@@ -184,8 +195,10 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
                    $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f \
                    $(OUT)/!WindSetup/!RunImage,e1f $(OUT)/!InetSetup/!RunImage,e1f \
-                   $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f
+                   $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
+                   $(OUT)/!BoardSetup/!RunImage,e1f
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/CPUSetup/$$s $(OUT)/!CPUSetup/$$s,ff9 || exit 1; done
+	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/BoardSetup/$$s $(OUT)/!BoardSetup/$$s,ff9 || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/Resources/Configure/!InetSetup/$$s,ff9" $(OUT)/!InetSetup/ || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
