@@ -96,6 +96,11 @@ MIMEMAP  := ../../Sources/Networking/MimeMap
 FatFS    := ../../Sources/FileSys/FatFS
 NTFS     := ../../Sources/FileSys/NTFS
 ADFS     := ../../Sources/FileSys/ADFS
+# 23/11/2026 (tpbp3): PCI's memory SWIs (PCI_RAMAlloc, contiguous and
+# uncached, no PCI bus), then USB with its EHCI and OHCI drivers for the
+# keyboard, touchpad and USB ports (Doc.Plans.PinebookPro M5).
+PCI      := ../../Sources/HWSupport/PCI
+USB      := ../../Sources/HWSupport/USB
 
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
@@ -114,6 +119,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DRAWFILE)/$(WORK)/DrawFile \
             $(INTERNET)/$(WORK)/Internet $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
             $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
+            $(PCI)/$(WORK)/PCI $(USB)/$(WORK)/USB \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
 COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $(TERRMGR) \
@@ -123,7 +129,7 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
               $(INTERNET) $(RESOLVER) $(MIMEMAP) $(FatFS) $(NTFS) $(ADFS) $(DEBUGGER) \
-              $(REMOTEDBG) $(HAL)
+              $(REMOTEDBG) $(PCI) $(USB) $(HAL)
 
 .PHONY: all components card clean
 
