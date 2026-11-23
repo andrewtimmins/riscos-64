@@ -36,7 +36,7 @@ OBJECTS  := $(OBJ)/BluetoothHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))
             $(OBJ)/keymap.o $(OBJ)/resources.s.o
 
 SOUND    := ../Sound/Common
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc -I$(WORK)/usbinc -I$(WORK)/soundinc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc -I$(WORK)/usbinc -I$(WORK)/soundinc -I$(WORK)/dciinc
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
@@ -49,6 +49,7 @@ headers:
 	$(call link_headers,$(WORK)/inc)
 	$(call link_headers,$(WORK)/usbinc,$(USB))
 	$(call link_headers,$(WORK)/soundinc,$(SOUND))
+	$(call link_headers,$(WORK)/dciinc,../../Networking/DCI)
 
 libraries: $(LIBRARIES)
 
