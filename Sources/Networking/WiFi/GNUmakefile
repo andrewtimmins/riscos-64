@@ -30,7 +30,12 @@ KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module sdio sdiodw chip bcdc scan join dci known networks watch
-OBJECTS  := $(OBJ)/WiFiHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
+# The host supplicant, Networking.Supplicant: no Broadcom's, compiled in as
+# any Wi-Fi driver may (its h files linked into work/inc with the rest).
+SUPP     := ../Supplicant
+SUPP_SOURCES := supplicant wpacrypto p256 sae
+OBJECTS  := $(OBJ)/WiFiHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
+            $(addprefix $(OBJ)/supp-,$(addsuffix .o,$(SUPP_SOURCES))) $(OBJ)/resources.s.o
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -Ih -I$(KERNELLIB)/$(WORK)/inc
 
@@ -44,6 +49,7 @@ all: $(WORK)/WiFi
 headers:
 	$(call link_headers,$(WORK)/inc)
 	$(call link_headers,$(WORK)/inc,../DCI)
+	$(call link_headers,$(WORK)/inc,$(SUPP))
 
 libraries: $(LIBRARIES)
 
@@ -63,6 +69,9 @@ $(OBJ)/WiFiHdr.o: $(OBJ)/WiFiHdr.s
 	$(AS) -o $@ $<
 
 $(OBJ)/%.o: c/% h/wifi h/known $(OBJ)/WiFiHdr.h | libraries headers
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+$(OBJ)/supp-%.o: $(SUPP)/c/% $(wildcard $(SUPP)/h/*) $(OBJ)/WiFiHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
@@ -119,6 +128,7 @@ $(WORK)/WiFi: $(WORK)/WiFi.elf | tools
 
 test:
 	$(MAKE) -C test
+	$(MAKE) -C $(SUPP) test
 
 clean:
 	rm -rf $(WORK)
