@@ -1,0 +1,409 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* CPUPerf: each cluster of processors' operating point, chosen by load
+ * and capped by temperature (c.governor), through the HAL's HAL_CPUPerf
+ * (Kernel h.halapi, entry 143).  RiscOS-64's own, 23/11/2026 (tpbpclock).
+ *
+ * A ticker every 2 cs wakes a worker (OS_Worker: a kernel thread that holds
+ * no lock), which reads every CPU's busy and idle time (OS_Process 16,
+ * Doc.Interface.Programs "Usage") each 20 ms and the temperatures each
+ * 250 ms, and asks the HAL for a cluster's new point when the governor
+ * moves it: the HAL's regulator and PLL work takes milliseconds, with the
+ * I2C bus's own lock, never the RISC OS lock.  Each change is logged for
+ * the first minute, then only heat caps and refusals.  Above a sensor's
+ * critical trip the machine is switched off (OS_Reset "&OFF"), with a
+ * line saying why. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+#include "CPUPerfHdr.h"
+#include "governor.h"
+
+/* HAL_CPUPerf (Kernel h.halapi): its entry, reasons and blocks. */
+#define EntryNo_HAL_CPUPerf      143
+#define HAL_CPUPERF_CLUSTERS     0u
+#define HAL_CPUPERF_CLUSTER_INFO 1u
+#define HAL_CPUPERF_SET_POINT    2u
+#define HAL_CPUPERF_RATE         3u
+#define HAL_CPUPERF_SENSORS      4u
+#define HAL_CPUPERF_SENSOR_INFO  5u
+#define HAL_CPUPERF_TEMPERATURE  6u
+#define HAL_CPUPERF_POINTS_MAX   16u
+#define HAL_TEMP_UNKNOWN         (-1000000000L)
+
+typedef struct {
+  uint32_t size, cpus, points, current, capacity;
+  char     name[24];
+  struct { uint32_t khz, uv; } point[HAL_CPUPERF_POINTS_MAX];
+} hal_cpuperf_cluster_t;
+
+typedef struct {
+  uint32_t size;
+  int32_t  passive_mc, hot_mc, critical_mc;
+  char     name[24];
+} hal_thermal_t;
+
+#define CLUSTERS_MAX  4u
+#define SENSORS_MAX   4u
+#define CPUS_MAX      16u
+#define SAMPLE_MS     20u
+#define THERMAL_MS    250u
+#define LOG_FOR_MS    60000u
+#define OS_RESET_OFF  0x46464F26L              /* "&OFF" (Kernel c.hal) */
+
+static void           *private_word;
+static bool            ticking;
+static long            worker;
+static unsigned        clusters, sensors;
+static hal_cpuperf_cluster_t info[CLUSTERS_MAX];
+static gov_cluster_t   gov[CLUSTERS_MAX];
+static unsigned        load_now[CLUSTERS_MAX];
+static hal_thermal_t   sensor_info[SENSORS_MAX];
+static gov_thermal_t   thermal[SENSORS_MAX];
+static long            temp_now[SENSORS_MAX];
+static int             mode = GOV_AUTO;
+static uint32_t        started_ms, last_sample_ms, last_thermal_ms;
+static uint64_t        last_busy[CPUS_MAX], last_idle[CPUS_MAX];
+static bool            have_usage;
+static volatile int    working;                /* the worker is running */
+static uint8_t         usage[64 + 48 * CPUS_MAX];
+
+static intptr_t hal(uintptr_t reason, uintptr_t a2, uintptr_t a3)
+{
+  long result = 0;
+  if (_swix(OS_Hardware, _INR(0, 2) | _INR(8, 9) | _OUT(0), (long)reason, (long)a2, (long)a3,
+            0L, (long)EntryNo_HAL_CPUPerf, &result) != NULL)
+    return 0;
+  return (intptr_t)result;
+}
+
+static uint32_t now_ms(void)
+{
+  long cs = 0;
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &cs);
+  return (uint32_t)cs * 10u;
+}
+
+static void say(const char *line)
+{
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+static uint32_t word_at(const uint8_t *p)
+{
+  uint32_t w;
+  memcpy(&w, p, sizeof w);
+  return w;
+}
+
+static uint64_t dword_at(const uint8_t *p)
+{
+  uint64_t d;
+  memcpy(&d, p, sizeof d);
+  return d;
+}
+
+/* Each cluster's busiest CPU's share since the last sample, from OS_Process
+ * 16 (+12 the CPUs given; each CPU's record +0 its number, +8 running,
+ * +16 idle, in ns). */
+static void sample_load(void)
+{
+  unsigned n;
+  unsigned share[CPUS_MAX] = { 0 };
+  int      number[CPUS_MAX];
+  bool     known = have_usage;
+
+  if (_swix(OS_Process, _INR(0, 2), 16L, usage, (long)sizeof usage) != NULL ||
+      word_at(usage) != 64u || word_at(usage + 4) != 48u) {
+    have_usage = false;
+    return;
+  }
+  n = word_at(usage + 12) < CPUS_MAX ? word_at(usage + 12) : CPUS_MAX;
+  for (unsigned i = 0; i < n; i++) {
+    const uint8_t *c = usage + 64 + 48 * i;
+    uint64_t       busy = dword_at(c + 8), idle = dword_at(c + 16);
+    uint64_t       b = busy - last_busy[i], d = idle - last_idle[i];
+
+    number[i] = (int)word_at(c);
+    if (known && b + d != 0)
+      share[i] = (unsigned)((b * 100u + (b + d) / 2u) / (b + d));
+    last_busy[i] = busy;
+    last_idle[i] = idle;
+  }
+  have_usage = true;
+  if (!known)
+    return;
+  for (unsigned k = 0; k < clusters; k++) {
+    unsigned most = 0;
+    for (unsigned i = 0; i < n; i++)
+      if (number[i] >= 0 && number[i] < 32 && (info[k].cpus & (1u << number[i])) != 0 &&
+          share[i] > most)
+        most = share[i];
+    load_now[k] = most > 100u ? 100u : most;
+  }
+}
+
+/* The temperatures; each sensor's cap applied to every cluster. */
+static void sample_heat(uint32_t t)
+{
+  char line[160];
+
+  for (unsigned s = 0; s < sensors; s++) {
+    long mc = (long)hal(HAL_CPUPERF_TEMPERATURE, s, 0);
+    temp_now[s] = mc;
+    for (unsigned k = 0; k < clusters; k++) {
+      unsigned before = gov[k].cap;
+      if (gov_thermal(&gov[k], &thermal[s], mc == HAL_TEMP_UNKNOWN ? GOV_TEMP_UNKNOWN : mc, t)) {
+        snprintf(line, sizeof line, "CPUPerf: NOTICE: %s at %ld.%ld C, above its critical %d C: "
+                 "switching off", sensor_info[s].name, mc / 1000, (mc % 1000) / 100,
+                 (int)(sensor_info[s].critical_mc / 1000));
+        say(line);
+        (void)_swix(OS_Reset, _IN(0), OS_RESET_OFF);
+        return;
+      }
+      if (gov[k].cap != before) {
+        snprintf(line, sizeof line, "CPUPerf: %s: heat cap now %u MHz (%s %s)", info[k].name,
+                 (unsigned)(gov[k].khz[gov[k].cap] / 1000u), sensor_info[s].name,
+                 mc == HAL_TEMP_UNKNOWN ? "not readable" : "temperature");
+        say(line);
+      }
+    }
+  }
+}
+
+static void apply(unsigned k, unsigned want, uint32_t t)
+{
+  char line[160];
+  unsigned from = gov[k].current;
+
+  if (want == from)
+    return;
+  if (hal(HAL_CPUPERF_SET_POINT, k, want) == 1) {
+    gov[k].current = want;
+    gov[k].changed_ms = t;
+    if (t - started_ms < LOG_FOR_MS) {
+      snprintf(line, sizeof line, "CPUPerf: %s: %u -> %u MHz (load %u%%)", info[k].name,
+               (unsigned)(gov[k].khz[from] / 1000u), (unsigned)(gov[k].khz[want] / 1000u),
+               load_now[k]);
+      say(line);
+    }
+  } else {
+    /* Refused (the HAL says why): stop asking for this cluster. */
+    snprintf(line, sizeof line, "CPUPerf: %s: the HAL refused %u MHz; this cluster is left "
+             "as it is", info[k].name, (unsigned)(gov[k].khz[want] / 1000u));
+    say(line);
+    gov[k].points = 0;
+  }
+}
+
+_kernel_oserror *cpuperf_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *cpuperf_work(_kernel_swi_regs *r, void *pw)
+{
+  uint32_t t = now_ms();
+
+  (void)r;
+  (void)pw;
+  if (__atomic_exchange_n(&working, 1, __ATOMIC_ACQUIRE) != 0)
+    return NULL;
+  if (t - last_thermal_ms >= THERMAL_MS) {
+    last_thermal_ms = t;
+    sample_heat(t);
+  }
+  if (t - last_sample_ms >= SAMPLE_MS) {
+    last_sample_ms = t;
+    sample_load();
+    for (unsigned k = 0; k < clusters; k++)
+      if (gov[k].points != 0)
+        apply(k, gov_step(&gov[k], load_now[k], mode, t), t);
+  }
+  __atomic_store_n(&working, 0, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+_kernel_oserror *cpuperf_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *cpuperf_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  return NULL;
+}
+
+/* --- the module ---------------------------------------------------------------- */
+
+_kernel_oserror *cpuperf_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  char line[200];
+
+  (void)cmd_tail;
+  (void)podule_base;
+  private_word = pw;
+  started_ms = now_ms();
+  clusters = (unsigned)hal(HAL_CPUPERF_CLUSTERS, 0, 0);
+  if (clusters > CLUSTERS_MAX)
+    clusters = CLUSTERS_MAX;
+  sensors = (unsigned)hal(HAL_CPUPERF_SENSORS, 0, 0);
+  if (sensors > SENSORS_MAX)
+    sensors = SENSORS_MAX;
+  for (unsigned k = 0; k < clusters; k++) {
+    uint32_t khz[HAL_CPUPERF_POINTS_MAX];
+    memset(&info[k], 0, sizeof info[k]);
+    info[k].size = sizeof info[k];
+    if (hal(HAL_CPUPERF_CLUSTER_INFO, k, (uintptr_t)&info[k]) != 1) {
+      gov[k].points = 0;
+      continue;
+    }
+    for (unsigned i = 0; i < info[k].points && i < HAL_CPUPERF_POINTS_MAX; i++)
+      khz[i] = info[k].point[i].khz;
+    gov_init(&gov[k], khz, info[k].points, (uint32_t)hal(HAL_CPUPERF_RATE, k, 0));
+    snprintf(line, sizeof line, "CPUPerf: %s (CPUs &%02X): %u points, %u to %u MHz, now %u MHz",
+             info[k].name, (unsigned)info[k].cpus, (unsigned)info[k].points,
+             (unsigned)(gov[k].khz[0] / 1000u),
+             (unsigned)(gov[k].khz[gov[k].points ? gov[k].points - 1u : 0] / 1000u),
+             (unsigned)(hal(HAL_CPUPERF_RATE, k, 0) / 1000));
+    say(line);
+  }
+  for (unsigned s = 0; s < sensors; s++) {
+    memset(&sensor_info[s], 0, sizeof sensor_info[s]);
+    sensor_info[s].size = sizeof sensor_info[s];
+    if (hal(HAL_CPUPERF_SENSOR_INFO, s, (uintptr_t)&sensor_info[s]) != 1)
+      continue;
+    thermal[s].passive_mc = sensor_info[s].passive_mc;
+    thermal[s].hot_mc = sensor_info[s].hot_mc;
+    thermal[s].critical_mc = sensor_info[s].critical_mc;
+    thermal[s].moved_ms = started_ms;
+    thermal[s].unknown = false;
+  }
+  if (clusters == 0) {
+    say("CPUPerf: the HAL offers no control of the CPUs' clocks: nothing to do");
+    return NULL;
+  }
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, cpuperf_work_entry, pw, "CPUPerf", -1L,
+            &worker) != NULL)
+    worker = 0;
+  if (worker != 0 && _swix(OS_CallEvery, _INR(0, 2), 1L, cpuperf_tick_entry, pw) == NULL)
+    ticking = true;
+  snprintf(line, sizeof line, "CPUPerf: governing %u cluster%s by load every %u ms, with %u "
+           "temperature sensor%s every %u ms", clusters, clusters == 1 ? "" : "s", SAMPLE_MS,
+           sensors, sensors == 1 ? "" : "s", THERMAL_MS);
+  say(line);
+  return NULL;
+}
+
+_kernel_oserror *cpuperf_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), cpuperf_tick_entry, pw);
+  ticking = false;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  return NULL;
+}
+
+/* CPUPerf_Read (&81FC0), for the Hardware window (Desktop.Switcher
+ * c.hardware, which finds it by name): R0 0 on entry; out R1 the first
+ * cluster's clock and R2 the second's in MHz (0 if none), R3 the fastest
+ * any cluster may run in MHz, R4 the first sensor's temperature and R5 its
+ * throttling trip, in thousandths of a degree C (both 0 if not known). */
+_kernel_oserror *cpuperf_swi(int swi_offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *cpuperf_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  static _kernel_oserror bad = { 0x1E6, "Unknown CPUPerf operation" };
+  uint32_t most = 0;
+  long     mc;
+
+  (void)pw;
+  if (swi_offset != 0 || r->r[0] != 0)
+    return &bad;
+  for (unsigned k = 0; k < clusters; k++)
+    if (info[k].points > 0 && info[k].points <= HAL_CPUPERF_POINTS_MAX &&
+        info[k].point[info[k].points - 1u].khz > most)
+      most = info[k].point[info[k].points - 1u].khz;
+  r->r[1] = clusters > 0 ? (long)(hal(HAL_CPUPERF_RATE, 0, 0) / 1000) : 0;
+  r->r[2] = clusters > 1 ? (long)(hal(HAL_CPUPERF_RATE, 1, 0) / 1000) : 0;
+  r->r[3] = (long)(most / 1000u);
+  mc = sensors > 0 ? (long)hal(HAL_CPUPERF_TEMPERATURE, 0, 0) : HAL_TEMP_UNKNOWN;
+  r->r[4] = mc == HAL_TEMP_UNKNOWN ? 0 : mc;
+  r->r[5] = mc == HAL_TEMP_UNKNOWN ? 0 : (long)sensor_info[0].passive_mc;
+  return NULL;
+}
+
+/* *CPUSpeed [Auto|Performance|Powersave] */
+_kernel_oserror *cpuperf_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  static const char *const names[] = { "auto (by load)", "performance", "powersave" };
+  char line[200];
+
+  (void)cmd_no;
+  (void)pw;
+  if (argc > 0) {
+    char w[16];
+    unsigned i = 0;
+    while (arg_string[i] > ' ' && i + 1u < sizeof w) {
+      char ch = arg_string[i];
+      w[i++] = (char)(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+    }
+    w[i] = 0;
+    if (strcmp(w, "auto") == 0)
+      mode = GOV_AUTO;
+    else if (strcmp(w, "performance") == 0)
+      mode = GOV_PERFORMANCE;
+    else if (strcmp(w, "powersave") == 0)
+      mode = GOV_POWERSAVE;
+    else {
+      static _kernel_oserror bad = { 0xDC, "Syntax: *CPUSpeed [Auto|Performance|Powersave]" };
+      return &bad;
+    }
+  }
+  if (clusters == 0) {
+    say("CPUSpeed: this machine's HAL offers no control of the CPUs' clocks");
+    return NULL;
+  }
+  snprintf(line, sizeof line, "CPUSpeed: %s", names[mode]);
+  say(line);
+  for (unsigned k = 0; k < clusters; k++) {
+    snprintf(line, sizeof line, "  %-14s %4u MHz now; point %u of %u, heat cap %u MHz; "
+             "load %u%%%s", info[k].name, (unsigned)(hal(HAL_CPUPERF_RATE, k, 0) / 1000),
+             gov[k].current, gov[k].points, (unsigned)(gov[k].khz[gov[k].cap] / 1000u),
+             load_now[k], gov[k].points == 0 ? " (left as it is)" : "");
+    say(line);
+  }
+  for (unsigned s = 0; s < sensors; s++) {
+    long mc = (long)hal(HAL_CPUPERF_TEMPERATURE, s, 0);
+    if (mc == HAL_TEMP_UNKNOWN)
+      snprintf(line, sizeof line, "  %-14s not readable", sensor_info[s].name);
+    else
+      snprintf(line, sizeof line, "  %-14s %ld.%ld C (throttle at %d C, hard at %d C, off at %d C)",
+               sensor_info[s].name, mc / 1000, (mc % 1000) / 100,
+               (int)(sensor_info[s].passive_mc / 1000), (int)(sensor_info[s].hot_mc / 1000),
+               (int)(sensor_info[s].critical_mc / 1000));
+    say(line);
+  }
+  return NULL;
+}
