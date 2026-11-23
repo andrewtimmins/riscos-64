@@ -53,6 +53,11 @@ $(WORK)/inc/bootcopy.h: h/bootcopy
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
+# And its reading of an ADFS map's free space (c.adfsmap).
+$(WORK)/inc/adfsmap.h: h/adfsmap
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
 $(WORK)/inc/mousefiles.h: h/mousefiles
 	@mkdir -p $(WORK)/inc
 	cp $< $@
@@ -83,7 +88,7 @@ $(WORK)/inc/inetstat.h: ../../../Lib/KernelLib/h/inetstat
 
 $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
              $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h \
-             $(WORK)/inc/bootcopy.h $(SDK_LIBC)
+             $(WORK)/inc/bootcopy.h $(WORK)/inc/adfsmap.h $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -161,9 +166,10 @@ $(eval $(call page,MouseSetup,mousesetup,MousSetup))
 # !CPUSetup, with its own icon (mkicons' grid_cpu: a chip with ARM on it).
 $(eval $(call page,CPUSetup,cpusetup,CPUSetup))
 # Board (c.boardsetup): what the board is, from its HAL, and Install to
-# eMMC (c.bootcopy, tested here by test.boardtest), published as
+# eMMC (c.bootcopy and c.adfsmap, tested here by test.boardtest and
+# test.gcopy), published as
 # !BoardSetup with its own icon (mkicons' grid_board: a circuit board).
-EXTRA_BoardSetup := $(OBJ)/bootcopy.o
+EXTRA_BoardSetup := $(OBJ)/bootcopy.o $(OBJ)/adfsmap.o
 $(eval $(call page,BoardSetup,boardsetup,BoardSetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.

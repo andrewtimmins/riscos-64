@@ -66,6 +66,9 @@ typedef struct {
   bc_job_t *job;
   int      mutate_fd;                    /* the source, changed at this device's first read in the check */
   bool     mutated;
+  int      map_fd;                       /* the source, its ADFS map changed at this device's first
+                                          * write while copying */
+  bool     map_changed;
 } file_dev_t;
 
 static const char *file_read(void *handle, uint64_t sector, uint32_t count, void *buf)
@@ -92,6 +95,17 @@ static const char *file_write(void *handle, uint64_t sector, uint32_t count, con
 
   (void)sync;
   d->writes++;
+  if (d->map_fd >= 0 && !d->map_changed && d->job != NULL && d->job->phase == BC_PHASE_COPYING &&
+      d->job->adfs_count > 0) {
+    uint8_t b;
+    off_t   at = (off_t)(d->job->adfs[0].map_sector * SS + 100u);
+    if (pread(d->map_fd, &b, 1, at) != 1)
+      return "the source's map could not be read";
+    b ^= 0xFF;
+    if (pwrite(d->map_fd, &b, 1, at) != 1)
+      return "the source's map could not be changed";
+    d->map_changed = true;
+  }
   if (d->fail_after != 0 && d->writes > d->fail_after)
     return "the card said no";
   if (pwrite(d->fd, buf, (size_t)count * SS, (off_t)(sector * SS)) != (ssize_t)(count * SS))
@@ -113,6 +127,7 @@ static bc_device_t device(file_dev_t *d, int fd, uint64_t sectors)
   memset(d, 0, sizeof *d);
   d->fd = fd;
   d->mutate_fd = -1;
+  d->map_fd = -1;
   v.read = file_read;
   v.write = file_write;
   v.handle = d;
@@ -241,7 +256,8 @@ static bool all(int fd, uint64_t from, uint64_t to, uint8_t value)
 /* --- a job -------------------------------------------------------------------------- */
 
 static uint8_t  buffer[CHUNK * SS], back[CHUNK * SS], scratch[SS];
-static uint32_t crc[1024];
+static uint32_t crc[4096];
+static uint8_t  used[1024];
 
 static bc_result_t run(bc_device_t *src, bc_device_t *dst, bc_job_t *job, bc_plan_t *plan)
 {
@@ -253,7 +269,9 @@ static bc_result_t run(bc_device_t *src, bc_device_t *dst, bc_job_t *job, bc_pla
     return r;
   need = bc_crc_entries(plan, CHUNK);
   check(need < sizeof crc / sizeof crc[0] - 1u, "the CRC list fits the test's");
+  check(bc_used_bytes(plan, CHUNK) < sizeof used - 1u, "the used map fits the test's");
   crc[need] = 0xC0FFEE11u;               /* a guard after the words it may use */
+  used[bc_used_bytes(plan, CHUNK)] = 0x5Au;
   memset(job, 0, sizeof *job);
   job->src = src;
   job->dst = dst;
@@ -262,14 +280,86 @@ static bc_result_t run(bc_device_t *src, bc_device_t *dst, bc_job_t *job, bc_pla
   job->back = back;
   job->chunk = CHUNK;
   job->crc = crc;
+  job->used = used;
   ((file_dev_t *)src->handle)->job = job;
   ((file_dev_t *)dst->handle)->job = job;
   bc_run(job);
   check(crc[need] == 0xC0FFEE11u, "bc_run writes no more CRC words than bc_crc_entries says");
+  check(used[bc_used_bytes(plan, CHUNK)] == 0x5Au, "nor more of the used map than bc_used_bytes");
   return job->result;
 }
 
-int main(void)
+/* boardtest --adfs <card> <emmc>: a card whose partition 3 is a real ADFS
+ * G disc (made by Tools.adfs mkg; test.gcopy makes it and checks the
+ * result with checkg): copied with its free space left out, then again
+ * with the source's map changed part way, which must fail. */
+static int adfs_case(const char *card, const char *emmc)
+{
+  int         sfd = open(card, O_RDWR), dfd = open(emmc, O_RDWR);
+  file_dev_t  sd, dd;
+  bc_device_t src, dst;
+  bc_plan_t   plan;
+  bc_job_t    job;
+  bc_result_t r;
+  off_t       ssize, dsize;
+  uint64_t    parts;
+
+  if (sfd < 0 || dfd < 0) {
+    printf("boardtest: could not open %s or %s\n", card, emmc);
+    return 1;
+  }
+  ssize = lseek(sfd, 0, SEEK_END);
+  dsize = lseek(dfd, 0, SEEK_END);
+  src = device(&sd, sfd, (uint64_t)ssize / SS);
+  dst = device(&dd, dfd, (uint64_t)dsize / SS);
+  r = run(&src, &dst, &job, &plan);
+  parts = plan.end - plan.boot_end;
+  printf("boardtest: ADFS: %s; %llu of %llu sectors of the partitions left out; %llu sectors "
+         "counted\n", job.note, (unsigned long long)job.skipped, (unsigned long long)parts,
+         (unsigned long long)job.total);
+  check(r == BC_OK, "an ADFS G card copies");
+  check(job.adfs_count == 1 && strstr(job.note, "partition 3 ADFS") != NULL,
+        "its map is read and its free space left out");
+  check(job.skipped > parts / 2u, "most of a nearly empty disc is left out");
+  check(job.done == job.total &&
+        job.total == plan.boot_end + BC_GPT_BACKUP + 2u * (parts - job.skipped) +
+                     2u * plan.boot_end, "the progress counts only what is copied and checked");
+  check(same(sfd, dfd, 0, plan.part[2].start), "the table, U-Boot and the FAT partitions copied whole");
+  check(same(sfd, dfd, job.adfs[0].map_sector, job.adfs[0].map_sector + job.adfs[0].map_sectors),
+        "the map copied");
+
+  /* The source's map changed while copying: refused, nothing booted. */
+  {
+    int keep = open(card, O_RDWR);
+    off_t at;
+    uint8_t b;
+    dd.map_fd = keep;
+    dd.map_changed = false;
+    r = run(&src, &dst, &job, &plan);
+    check(dd.map_changed, "the source's map was changed while copying");
+    check(r == BC_SOURCE_CHANGED && job.phase == BC_PHASE_FAILED && job.cleared,
+          "a map that changed during the copy fails it, before the boot loader is written");
+    check(all(dfd, 0, plan.boot_end, 0), "and leaves no table or boot loader");
+    /* Put the source's byte back. */
+    at = (off_t)(job.adfs[0].map_sector * SS + 100u);
+    if (pread(keep, &b, 1, at) == 1) {
+      b ^= 0xFF;
+      if (pwrite(keep, &b, 1, at) != 1)
+        check(false, "the source's map put back");
+    }
+    dd.map_fd = -1;
+    close(keep);
+  }
+  /* And once more, cleanly, for checkg to look at. */
+  r = run(&src, &dst, &job, &plan);
+  check(r == BC_OK, "copied again once the map stays put");
+  close(sfd);
+  close(dfd);
+  printf("boardtest: ADFS: %d checks, %d failed\n", checks, failed);
+  return failed != 0;
+}
+
+int main(int argc, char **argv)
 {
   int         sfd, dfd;
   file_dev_t  sd, dd;
@@ -279,6 +369,8 @@ int main(void)
   bc_result_t r;
   char        detail[160];
 
+  if (argc == 4 && strcmp(argv[1], "--adfs") == 0)
+    return adfs_case(argv[2], argv[3]);
   /* 1: the plan, and the copy. */
   sfd = make_source(false, true);
   dfd = make_target(DST_SIZE);
@@ -300,6 +392,9 @@ int main(void)
   check(same(sfd, dfd, 0, END), "the target holds the source's sectors 0 to the last partition's end");
   check(all(dfd, END, DST_SIZE - BC_GPT_BACKUP, 0xA5), "nothing after the last partition is written");
   check(all(dfd, DST_SIZE - BC_GPT_BACKUP, DST_SIZE, 0), "the old GPT's backup is cleared");
+  check(job.skipped == 0 && job.adfs_count == 0 &&
+        strstr(job.note, "partition 3 copied whole (no boot block") != NULL,
+        "a type &DA partition that is not ADFS is copied whole, and the note says why");
 
   /* 2: refusals. */
   dst.sectors = END - 1u;
