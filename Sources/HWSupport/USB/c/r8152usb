@@ -1,0 +1,592 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Realtek RTL8152 and RTL8153 USB Ethernet adaptors in their vendor
+ * mode, as a DCI 4 driver through c.ether.  The chip is driven by
+ * c.r8152; this is the USB side: the register requests (vendor request
+ * 5) with their own half-second limit, the bulk pipes, the interrupt
+ * endpoint's link reports, and the link watch.
+ *
+ * Why not CDC Ethernet (c.cdce), which these chips also offer in their
+ * second configuration: U-Boot drives them in their vendor mode at every
+ * boot, and stopping its driver leaves the chip in a state where, in CDC
+ * Ethernet, its interrupt endpoint sends 2-byte vendor reports ("20 10")
+ * and no frame passes; a port reset does not clear it, only a power cut,
+ * and a dock on a charger never has one (Andy's RTL8153 dock on the
+ * Pinebook Pro, 23/11/2026).  So these chips are driven the way Linux
+ * and U-Boot drive them: configuration 1, initialised here, whatever
+ * state they were left in.  This driver comes before cdce in c.usbdi's
+ * list; a chip version it does not know (an RTL8153C or RTL8156, say)
+ * is refused, and cdce then takes the device in CDC Ethernet as before.
+ *
+ * Frames.  Received frames come several to a bulk-in transfer, each with
+ * a 24-byte descriptor and 8-byte aligned (c.r8152, rtl_rx_next); each
+ * transmitted frame goes alone in a transfer behind an 8-byte descriptor
+ * (rtl_tx_put).  The link: the interrupt endpoint's 2-byte report has a
+ * link bit; when it changes, and every two seconds besides (the frame
+ * ticker asks, c.usb), the worker reads PLA_PHYSTATUS for the speed and
+ * duplex.  Receive and transmit go on when the link comes up and off
+ * when it goes, as Linux does (rtl_enable, rtl_disable).
+ *
+ * Fails safe, as c.lan9514: the bring-up is one job with a ten-second
+ * deadline; every register request has half a second; the first failure
+ * ends the bring-up, says why and leaves the device to cdce.  Every line
+ * starts "USB: r8152:".  All of it but the transfer callbacks runs in the
+ * module's worker (c.usb, usb_work), which holds no lock.
+ */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ether.h"
+#include "hcd.h"
+#include "kernel.h"
+#include "r8152.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "usb.h"
+#include "usbdi.h"
+
+extern const usbd_driver_t r8152_driver;
+extern void usb_link_wanted(void);
+
+#define UICLASS_VENDOR   0xFFu
+
+#define REG_TIMEOUT_CS   50u              /* one register request */
+#define BRINGUP_CS       1000u            /* the whole bring-up */
+#define LINK_LOOK_CS     150u             /* one look at the link, with enable or disable */
+#define LOOK_EVERY_CS    200u             /* the link watch's period, in frame ticks */
+
+/* Receive: three transfers of 16 KB, which the chip fills with as many
+ * frames as fit before its early size or timer (c.r8152, rtl_enable);
+ * transmit: eight of 2 KB, a frame each.  64 KB of USB's DMA memory. */
+#define RX_XFERS   3u
+#define RX_BYTES   16384u
+#define TX_XFERS   8u
+#define TX_BYTES   2048u
+#define ADAPTORS   4u
+
+typedef struct {
+  usbd_device_t    *udev;
+  usbd_interface_t *iface;
+  usbd_pipe_t      *rx, *tx, *intr;
+  usbd_xfer_t      *rxx[RX_XFERS], *txx[TX_XFERS];
+  volatile int      tx_busy[TX_XFERS];
+  ether_dev_t      *dev;
+  rtl_io_t          io;
+  rtl_chip_t        chip;
+  unsigned          bus;
+  volatile int      look_wanted;
+  volatile int      intr_link;            /* the last report's link bit, -1 none yet */
+  bool              enabled;              /* receive and transmit on */
+  bool              linked;
+  int               last_raw;             /* PLA_PHYSTATUS at the last look, -1 none */
+  unsigned          reports_logged, look_failures, rx_errors_logged;
+} rtl_sc_t;
+
+static rtl_sc_t *volatile adaptors[ADAPTORS];
+
+static void say(rtl_sc_t *sc, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+static void say(rtl_sc_t *sc, const char *fmt, ...)
+{
+  char    line[240];
+  int     at;
+  va_list a;
+
+  at = snprintf(line, sizeof line, "USB: r8152: device %u: ", sc->udev->address);
+  va_start(a, fmt);
+  vsnprintf(line + at, sizeof line - (size_t)at, fmt, a);
+  va_end(a);
+  usb_say(line);
+}
+
+/* --- the transport for c.r8152 --------------------------------------------- */
+
+static unsigned long now_cs(void)
+{
+  long t = 0;
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+/* usbd_do_request with REG_TIMEOUT_CS rather than five seconds (as
+ * c.lan9514's request). */
+static int request(rtl_sc_t *sc, const usb_setup_t *req, uint8_t data[4])
+{
+  usbd_xfer_t *x = usbd_alloc_xfer(sc->udev, 4);
+  bool         in = (req->type & USB_DIR_IN) != 0;
+  int          status;
+
+  if (x == NULL)
+    return USBD_NOMEM;
+  usbd_setup_default_xfer(x, sc->udev, NULL, req, USBD_SYNCHRONOUS | USBD_SHORT_XFER_OK,
+                          REG_TIMEOUT_CS, NULL);
+  if (!in)
+    memcpy(x->buffer, data, 4);
+  status = usbd_transfer(x);
+  if (status == USBD_NORMAL_COMPLETION && in) {
+    if (x->actual == 4)
+      memcpy(data, x->buffer, 4);
+    else
+      status = USBD_SHORT_XFER;
+  }
+  if (status != USBD_TIMEOUT || hcd_idle(x->pipe))
+    usbd_free_xfer(x);                    /* else the channel may still have it: let it go */
+  return status;
+}
+
+static bool io_read(void *ctx, unsigned block, unsigned addr, uint32_t *value)
+{
+  rtl_sc_t   *sc = ctx;
+  usb_setup_t req = { RTL_REQT_READ, RTL_REQ_REGS, (uint16_t)addr, (uint16_t)block, 4 };
+  uint8_t     b[4] = { 0 };
+
+  if (sc->udev->gone || request(sc, &req, b) != USBD_NORMAL_COMPLETION)
+    return false;
+  *value = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+  return true;
+}
+
+static bool io_write(void *ctx, unsigned block, unsigned addr, unsigned byte_en, uint32_t value)
+{
+  rtl_sc_t   *sc = ctx;
+  usb_setup_t req = { RTL_REQT_WRITE, RTL_REQ_REGS, (uint16_t)addr,
+                      (uint16_t)(block | byte_en), 4 };
+  uint8_t     b[4] = { (uint8_t)value, (uint8_t)(value >> 8), (uint8_t)(value >> 16),
+                       (uint8_t)(value >> 24) };
+
+  return !sc->udev->gone && request(sc, &req, b) == USBD_NORMAL_COMPLETION;
+}
+
+static unsigned long io_now(void *ctx)
+{
+  (void)ctx;
+  return now_cs();
+}
+
+static void io_pause(void *ctx, unsigned cs)
+{
+  (void)ctx;
+  usb_wait(cs);                           /* asleep, not spinning */
+}
+
+static void io_say(void *ctx, const char *line)
+{
+  say(ctx, "%s", line);
+}
+
+/* --- frames ---------------------------------------------------------------- */
+
+static void rx_done(usbd_xfer_t *x, void *priv, int status)
+{
+  rtl_sc_t *sc = priv;
+  size_t    at = 0;
+  rtl_rx_t  f;
+  int       got;
+
+  if (status == USBD_CANCELLED || sc->udev->gone)
+    return;
+  if (status == USBD_NORMAL_COMPLETION || status == USBD_SHORT_XFER) {
+    while ((got = rtl_rx_next(x->buffer, x->actual, &at, &f)) > 0)
+      ether_receive(sc->dev, f.frame, f.length);
+    if (got < 0)
+      ether_rx_error(sc->dev);
+  } else
+    ether_rx_error(sc->dev);
+  usbd_setup_xfer(x, sc->rx, sc, RX_BYTES, USBD_SHORT_XFER_OK, 0, rx_done);
+  (void)usbd_transfer(x);
+}
+
+static void tx_done(usbd_xfer_t *x, void *priv, int status)
+{
+  rtl_sc_t *sc = priv;
+
+  if (status != USBD_NORMAL_COMPLETION && status != USBD_CANCELLED)
+    ether_tx_error(sc->dev);
+  for (unsigned i = 0; i < TX_XFERS; i++)
+    if (sc->txx[i] == x)
+      __atomic_store_n(&sc->tx_busy[i], 0, __ATOMIC_RELEASE);
+}
+
+/* A frame alone in a transfer, behind its descriptor. */
+static bool r8152_transmit(ether_dev_t *dev, const uint8_t *frame, size_t length)
+{
+  rtl_sc_t *sc = ether_softc(dev);
+
+  if (length == 0 || length > RTL_TX_MAX)
+    return false;
+  for (unsigned i = 0; i < TX_XFERS; i++) {
+    usbd_xfer_t *x = sc->txx[i];
+    size_t       put;
+    if (__atomic_exchange_n(&sc->tx_busy[i], 1, __ATOMIC_ACQUIRE) != 0)
+      continue;
+    put = rtl_tx_put(x->buffer, TX_BYTES, frame, length);
+    usbd_setup_xfer(x, sc->tx, sc, (unsigned)put, 0, 0, tx_done);
+    if (put == 0 || usbd_transfer(x) != USBD_IN_PROGRESS) {
+      __atomic_store_n(&sc->tx_busy[i], 0, __ATOMIC_RELEASE);
+      return false;
+    }
+    return true;
+  }
+  return false;                           /* every transfer busy: if_snd keeps it */
+}
+
+static const ether_backend_t r8152_backend = { "r8152", r8152_transmit };
+
+/* --- the link -------------------------------------------------------------- */
+
+/* The interrupt endpoint: a look is asked for when the link bit changes. */
+static void intr_done(usbd_xfer_t *x, void *priv, int status)
+{
+  rtl_sc_t      *sc = priv;
+  const uint8_t *n = x->buffer;
+  int            link;
+
+  if ((status != USBD_NORMAL_COMPLETION && status != USBD_SHORT_XFER) || x->actual == 0 ||
+      sc->udev->gone)
+    return;
+  link = rtl_intr_link(n, x->actual) ? 1 : 0;
+  if (sc->reports_logged < 4) {
+    sc->reports_logged++;
+    say(sc, "interrupt report, %u bytes: %02X %02X (link bit %s)", (unsigned)x->actual, n[0],
+        x->actual > 1 ? n[1] : 0, link ? "set" : "clear");
+  }
+  if (link != sc->intr_link) {
+    sc->intr_link = link;
+    __atomic_store_n(&sc->look_wanted, 1, __ATOMIC_RELEASE);
+    usb_link_wanted();
+  }
+}
+
+/* Receive and transmit on (or off) for the link, then the link to DCI. */
+static void look(rtl_sc_t *sc)
+{
+  rtl_link_t l;
+  uint8_t    cr = 0;
+  uint16_t   misc = 0;
+  uint32_t   rcr = 0;
+
+  rtl_begin(&sc->io, LINK_LOOK_CS);
+  if (!rtl_link_read(&sc->io, &l)) {
+    if (++sc->look_failures == 3)
+      say(sc, "PLA_PHYSTATUS stopped answering (%s); the link is taken as down and still "
+          "watched", sc->io.why);
+    if (sc->linked) {
+      sc->linked = false;
+      ether_link(sc->dev, false, 0, ETHER_DUPLEX_UNKNOWN);
+    }
+    return;
+  }
+  sc->look_failures = 0;
+  if ((int)l.raw == sc->last_raw)
+    return;
+  sc->last_raw = l.raw;
+  if (l.up) {
+    say(sc, "link up: %u Mb/s, %s duplex (PLA_PHYSTATUS &%02X)", l.mbps,
+        l.full_duplex ? "full" : "half", l.raw);
+    if (!sc->enabled) {
+      if (!rtl_enable(&sc->io, &sc->chip, sc->bus, RX_BYTES)) {
+        say(sc, "receive and transmit would not go on: %s", sc->io.why);
+        sc->last_raw = -1;                /* tried again at the next look */
+        return;
+      }
+      sc->enabled = true;
+      (void)rtl_read8(&sc->io, RTL_BLOCK_PLA, PLA_CR, &cr);
+      (void)rtl_read16(&sc->io, RTL_BLOCK_PLA, PLA_MISC_1, &misc);
+      (void)rtl_read32(&sc->io, RTL_BLOCK_PLA, PLA_RCR, &rcr);
+      say(sc, "receive and transmit on: PLA_CR &%02X (RE %s, TE %s), PLA_MISC_1 &%04X "
+          "(receive gate %s), PLA_RCR &%08X", cr, (cr & CR_RE) != 0 ? "on" : "OFF",
+          (cr & CR_TE) != 0 ? "on" : "OFF", misc, (misc & RXDY_GATED_EN) != 0 ? "SHUT" : "open",
+          (unsigned)rcr);
+    }
+    sc->linked = true;
+    ether_link(sc->dev, true, l.mbps, l.full_duplex ? ETHER_DUPLEX_FULL : ETHER_DUPLEX_HALF);
+  } else {
+    say(sc, "link down (PLA_PHYSTATUS &%02X)", l.raw);
+    if (sc->enabled) {
+      sc->enabled = false;
+      if (!rtl_disable(&sc->io, &sc->chip))
+        say(sc, "receive and transmit would not go off: %s", sc->io.why);
+    }
+    if (sc->linked || sc->last_raw >= 0) {
+      sc->linked = false;
+      ether_link(sc->dev, false, 0, ETHER_DUPLEX_UNKNOWN);
+    }
+  }
+}
+
+/* In the worker, when a look has been asked for (c.usb, usb_work). */
+void r8152_link_check(void);
+void r8152_link_check(void)
+{
+  for (unsigned i = 0; i < ADAPTORS; i++) {
+    rtl_sc_t *sc = adaptors[i];
+    if (sc != NULL && sc->dev != NULL && !sc->udev->gone &&
+        __atomic_exchange_n(&sc->look_wanted, 0, __ATOMIC_ACQ_REL) != 0)
+      look(sc);
+  }
+}
+
+/* Every centisecond, from the frame ticker (c.usb, usb_tick): every two
+ * seconds a look is asked for, whatever the interrupt endpoint says. */
+void r8152_tick(void);
+void r8152_tick(void)
+{
+  static unsigned ticks;
+  bool            any = false;
+
+  if (++ticks % LOOK_EVERY_CS != 0)
+    return;
+  for (unsigned i = 0; i < ADAPTORS; i++) {
+    rtl_sc_t *sc = adaptors[i];
+    if (sc != NULL) {
+      __atomic_store_n(&sc->look_wanted, 1, __ATOMIC_RELEASE);
+      any = true;
+    }
+  }
+  if (any)
+    usb_link_wanted();
+}
+
+/* --- attach ---------------------------------------------------------------- */
+
+/* The chips' USB IDs: Realtek's own and the rebrands Linux's r8152 lists
+ * (Microsoft, Samsung, Lenovo, Linksys, Nvidia, TP-Link, D-Link, Dell,
+ * ASUS, TRENDnet).  Some of these are RTL8156s; the version register
+ * decides at attach. */
+static const struct { uint16_t vendor, product; } ids[] = {
+  { 0x0BDAu, 0x8050u }, { 0x0BDAu, 0x8053u }, { 0x0BDAu, 0x8152u }, { 0x0BDAu, 0x8153u },
+  { 0x0BDAu, 0x8155u }, { 0x0BDAu, 0x8156u }, { 0x0BDAu, 0x8157u }, { 0x0BDAu, 0x815Au },
+  { 0x045Eu, 0x07ABu }, { 0x045Eu, 0x07C6u }, { 0x045Eu, 0x0927u }, { 0x045Eu, 0x0C5Eu },
+  { 0x04E8u, 0xA101u },
+  { 0x17EFu, 0x304Fu }, { 0x17EFu, 0x3052u }, { 0x17EFu, 0x3054u }, { 0x17EFu, 0x3057u },
+  { 0x17EFu, 0x3062u }, { 0x17EFu, 0x3069u }, { 0x17EFu, 0x3082u }, { 0x17EFu, 0x3098u },
+  { 0x17EFu, 0x7205u }, { 0x17EFu, 0x720Au }, { 0x17EFu, 0x720Bu }, { 0x17EFu, 0x720Cu },
+  { 0x17EFu, 0x7214u }, { 0x17EFu, 0x721Eu }, { 0x17EFu, 0xA359u }, { 0x17EFu, 0xA387u },
+  { 0x13B1u, 0x0041u }, { 0x0955u, 0x09FFu }, { 0x2357u, 0x0601u }, { 0x2357u, 0x0602u },
+  { 0x2001u, 0xB301u }, { 0x413Cu, 0xB097u }, { 0x0B05u, 0x1976u }, { 0x20F4u, 0xE02Bu },
+  { 0x20F4u, 0xE02Cu },
+};
+
+static bool r8152_match(usbd_device_t *dev)
+{
+  for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++)
+    if (dev->ddesc.vendor == ids[i].vendor && dev->ddesc.product == ids[i].product)
+      return true;
+  return false;
+}
+
+/* The configuration's vendor-specific interface (class &FF) with bulk in
+ * and out, or NULL. */
+static usbd_interface_t *vendor_interface(usbd_device_t *dev)
+{
+  for (unsigned i = 0; i < dev->interfaces; i++)
+    if (dev->iface[i].idesc->interface_class == UICLASS_VENDOR &&
+        usbd_find_endpoint(&dev->iface[i], UE_BULK, UE_DIR_IN) != NULL &&
+        usbd_find_endpoint(&dev->iface[i], UE_BULK, 0) != NULL)
+      return &dev->iface[i];
+  return NULL;
+}
+
+static void serial_mac(usbd_device_t *dev, uint8_t mac[6])
+{
+  char     serial[40];
+  uint32_t h = 2166136261u;
+
+  serial[0] = 0;
+  (void)usbd_get_string(dev, dev->ddesc.serial_string, serial, sizeof serial);
+  for (const char *p = serial; *p != 0; p++)
+    h = (h ^ (uint8_t)*p) * 16777619u;
+  h ^= (uint32_t)dev->ddesc.product << 8;
+  mac[0] = 0x02; mac[1] = 0x00;
+  mac[2] = (uint8_t)(h >> 24); mac[3] = (uint8_t)(h >> 16);
+  mac[4] = (uint8_t)(h >> 8); mac[5] = (uint8_t)h;
+}
+
+static void free_sc(rtl_sc_t *sc)
+{
+  if (sc->intr != NULL)
+    usbd_close_pipe(sc->intr);
+  if (sc->rx != NULL)
+    usbd_close_pipe(sc->rx);
+  if (sc->tx != NULL)
+    usbd_close_pipe(sc->tx);
+  for (unsigned i = 0; i < RX_XFERS; i++)
+    if (sc->rxx[i] != NULL && !sc->rxx[i]->queued)
+      usbd_free_xfer(sc->rxx[i]);
+  for (unsigned i = 0; i < TX_XFERS; i++)
+    if (sc->txx[i] != NULL && !sc->txx[i]->queued)
+      usbd_free_xfer(sc->txx[i]);
+  free(sc);
+}
+
+static const char *speed_name(unsigned speed)
+{
+  return speed == USB_SPEED_SUPER ? "super" : speed == USB_SPEED_HIGH ? "high" :
+         speed == USB_SPEED_FULL ? "full" : "low";
+}
+
+static bool r8152_attach(usbd_device_t *dev)
+{
+  rtl_sc_t                        *sc;
+  const usb_endpoint_descriptor_t *in, *out, *notify;
+  uint8_t                          mac[6];
+  const char                      *mac_from = NULL;
+  unsigned                         slot;
+
+  sc = calloc(1, sizeof *sc);
+  if (sc == NULL)
+    return false;
+  sc->udev = dev;
+  sc->intr_link = -1;
+  sc->last_raw = -1;
+  sc->io.ctx = sc;
+  sc->io.read = io_read;
+  sc->io.write = io_write;
+  sc->io.now_cs = io_now;
+  sc->io.pause_cs = io_pause;
+  sc->io.say = io_say;
+  sc->bus = dev->speed == USB_SPEED_SUPER ? RTL_BUS_SUPER :
+            dev->speed == USB_SPEED_HIGH ? RTL_BUS_HIGH : RTL_BUS_FULL;
+  say(sc, "&%04X &%04X (%s %s), %s speed, in configuration %u; driving it in its vendor mode",
+      dev->ddesc.vendor, dev->ddesc.product, dev->vendor, dev->product, speed_name(dev->speed),
+      dev->config);
+
+  /* Configuration 1, the vendor one, whatever was set (cdce, or the
+   * device's own last, may have left it in CDC Ethernet). */
+  sc->iface = vendor_interface(dev);
+  for (unsigned c = 0; sc->iface == NULL && c < dev->ddesc.configurations && c < 4; c++)
+    if (usbd_set_config_index(dev, c) == USBD_NORMAL_COMPLETION)
+      sc->iface = vendor_interface(dev);
+  if (sc->iface == NULL) {
+    say(sc, "no configuration has the vendor interface; left to cdce");
+    free(sc);
+    return false;
+  }
+  say(sc, "configuration %u, interface %u (vendor class)", dev->config,
+      sc->iface->idesc->number);
+  in = usbd_find_endpoint(sc->iface, UE_BULK, UE_DIR_IN);
+  out = usbd_find_endpoint(sc->iface, UE_BULK, 0);
+  notify = usbd_find_endpoint(sc->iface, UE_INTERRUPT, UE_DIR_IN);
+
+  rtl_begin(&sc->io, BRINGUP_CS);
+  if (!rtl_identify(&sc->io, &sc->chip))
+    goto failed;
+  {
+    uint8_t cr = 0, oob = 0;
+    uint16_t misc = 0;
+    uint32_t rcr = 0;
+    (void)rtl_read8(&sc->io, RTL_BLOCK_PLA, PLA_CR, &cr);
+    (void)rtl_read8(&sc->io, RTL_BLOCK_PLA, PLA_OOB_CTRL, &oob);
+    (void)rtl_read16(&sc->io, RTL_BLOCK_PLA, PLA_MISC_1, &misc);
+    (void)rtl_read32(&sc->io, RTL_BLOCK_PLA, PLA_RCR, &rcr);
+    say(sc, "chip %s, version %u (PLA_TCR1 &%04X), %s; found with PLA_CR &%02X, PLA_OOB_CTRL "
+        "&%02X, PLA_MISC_1 &%04X, PLA_RCR &%08X", sc->chip.name, sc->chip.version, sc->chip.tcr,
+        sc->chip.gmii ? "gigabit" : "10/100", cr, oob, misc, (unsigned)rcr);
+  }
+  if (sc->io.failed)
+    goto failed;
+  if (sc->chip.version == RTL_VER_UNKNOWN) {
+    say(sc, "version &%04X is not an RTL8152 or RTL8153 this drives; left to cdce", sc->chip.tcr);
+    free(sc);
+    return false;
+  }
+  if (!rtl_bringup(&sc->io, &sc->chip, sc->bus))
+    goto failed;
+
+  if (rtl_read_mac(&sc->io, &sc->chip, mac, &mac_from))
+    ;
+  else if (!sc->io.failed) {
+    serial_mac(dev, mac);
+    mac_from = "its serial number (the chip's was not valid)";
+  } else
+    goto failed;
+  if (!rtl_set_mac(&sc->io, mac))
+    goto failed;
+  say(sc, "MAC address %02X:%02X:%02X:%02X:%02X:%02X from %s, set in PLA_IDR", mac[0], mac[1],
+      mac[2], mac[3], mac[4], mac[5], mac_from);
+
+  if (usbd_open_pipe(sc->iface, in->address, &sc->rx) != USBD_NORMAL_COMPLETION ||
+      usbd_open_pipe(sc->iface, out->address, &sc->tx) != USBD_NORMAL_COMPLETION) {
+    snprintf(sc->io.why, sizeof sc->io.why, "its bulk pipes would not open");
+    goto failed;
+  }
+  for (unsigned i = 0; i < RX_XFERS; i++)
+    if ((sc->rxx[i] = usbd_alloc_xfer(dev, RX_BYTES)) == NULL)
+      goto no_memory;
+  for (unsigned i = 0; i < TX_XFERS; i++)
+    if ((sc->txx[i] = usbd_alloc_xfer(dev, TX_BYTES)) == NULL)
+      goto no_memory;
+  for (slot = 0; slot < ADAPTORS && adaptors[slot] != NULL; slot++)
+    ;
+  if (slot == ADAPTORS) {
+    snprintf(sc->io.why, sizeof sc->io.why, "four adaptors of this kind are already in use");
+    goto failed;
+  }
+
+  say(sc, "started: %u register requests; bulk in %u, bulk out %u, interrupt %u; receive "
+      "aggregation into %u-byte transfers", sc->io.accesses, in->address & 0x0Fu,
+      out->address & 0x0Fu, notify != NULL ? notify->address & 0x0Fu : 0, RX_BYTES);
+  sc->dev = ether_attach(&r8152_backend, sc, dev, mac, sc->chip.name);
+  if (sc->dev == NULL) {
+    snprintf(sc->io.why, sizeof sc->io.why, "EtherUSB had no unit left for it");
+    goto failed;
+  }
+  sc->iface->driver = &r8152_driver;
+  dev->softc = sc;
+  ether_link(sc->dev, false, 0, ETHER_DUPLEX_UNKNOWN);
+  for (unsigned i = 0; i < RX_XFERS; i++) {
+    usbd_setup_xfer(sc->rxx[i], sc->rx, sc, RX_BYTES, USBD_SHORT_XFER_OK, 0, rx_done);
+    (void)usbd_transfer(sc->rxx[i]);
+  }
+  if (notify == NULL ||
+      usbd_open_pipe_intr(sc->iface, notify->address, sc, RTL_INTR_BYTES, intr_done,
+                          &sc->intr) != USBD_NORMAL_COMPLETION)
+    say(sc, "no interrupt pipe: the link is watched every two seconds only");
+  look(sc);                               /* the link may be up already */
+  adaptors[slot] = sc;
+  return true;
+
+no_memory:
+  snprintf(sc->io.why, sizeof sc->io.why, "there was no memory for its transfers");
+failed:
+  say(sc, "did not start: %s; left to cdce", sc->io.why[0] != '\0' ? sc->io.why :
+      "a register would not answer");
+  free_sc(sc);
+  return false;
+}
+
+static void r8152_detach(usbd_device_t *dev, void *softc)
+{
+  rtl_sc_t *sc = softc;
+
+  (void)dev;
+  if (sc == NULL)
+    return;
+  for (unsigned i = 0; i < ADAPTORS; i++)
+    if (adaptors[i] == sc)
+      adaptors[i] = NULL;
+  ether_detach(sc->dev);
+}
+
+const usbd_driver_t r8152_driver = {
+  "r8152", r8152_match, r8152_attach, NULL, NULL, r8152_detach
+};
