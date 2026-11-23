@@ -82,9 +82,11 @@ static void test_load(void)
   c.current = 2;                            /* 816 MHz */
   c.changed_ms = 0;
   i = gov_step(&c, 70, GOV_AUTO, 5000);
-  check(i == 3, "70% at 816 MHz wants 879 MHz: up to 1008 at once");
-  i = gov_step(&c, 65, GOV_AUTO, 5000);
-  check(i == 2, "65% at 816 MHz stays");
+  check(i == 7, "70% at 816 MHz: straight to the top");
+  i = gov_step(&c, 60, GOV_AUTO, 5000);
+  check(i == 3, "60% at 816 MHz wants 979 MHz at 50%: up to 1008 at once");
+  i = gov_step(&c, 50, GOV_AUTO, 5000);
+  check(i == 2, "50% at 816 MHz stays");
   check(gov_step(&c, 50, GOV_PERFORMANCE, 5000) == 7, "performance: the cap");
   check(gov_step(&c, 99, GOV_POWERSAVE, 5000) == 0, "powersave: the slowest");
 }
@@ -113,11 +115,39 @@ static void test_thermal(void)
   check(!gov_thermal(&c, &t, 45000, 100) && c.cap == 5, "a reading again: the cap lifted");
 }
 
+
+/* The load as Kernel c.sched's sched_cpu_usage gives it through OS_Process
+ * 16: cumulative busy and idle nanoseconds, which together are the time
+ * since the CPU started; a sample is the difference of two readings. */
+static void test_share(void)
+{
+  gov_cluster_t c;
+  uint64_t      busy = 5000000000ull, idle = 7000000000ull;   /* 12 s up */
+
+  check(gov_share(busy, idle, busy + 20000000u, idle) == 100, "busy the whole 20 ms: 100");
+  check(gov_share(busy, idle, busy, idle + 20000000u) == 0, "idle the whole 20 ms: 0");
+  check(gov_share(busy, idle, busy + 10000000u, idle + 10000000u) == 50, "half and half: 50");
+  check(gov_share(busy, idle, busy + 3000000u, idle + 17000000u) == 15, "3 of 20 ms: 15");
+  check(gov_share(busy, idle, busy, idle) == 0, "no time between the readings: 0");
+  check(gov_share(busy, idle, busy - 1u, idle + 5u) == 0, "counts gone back (restarted): 0");
+  /* One thread busy on one A72 while the cluster sits at 408 MHz: the
+   * busiest CPU's share is the cluster's load, and it goes straight up. */
+  gov_init(&c, big, 8, 408000);
+  check(gov_step(&c, gov_share(0, 0, 18000000u, 2000000u), GOV_AUTO, 100) == 7,
+        "one CPU 90% busy at 408 MHz: straight to the top");
+  c.current = 0;
+  check(gov_step(&c, gov_share(0, 0, 8000000u, 12000000u), GOV_AUTO, 100) == 0,
+        "40% at 408 MHz wants 326 MHz at 50%: stays at the slowest");
+  check(gov_step(&c, gov_share(0, 0, 12000000u, 8000000u), GOV_AUTO, 100) == 1,
+        "60% at 408 MHz wants 490 MHz: up to 600");
+}
+
 int main(void)
 {
   test_pll();
   test_load();
   test_thermal();
+  test_share();
   printf("govtest: %u checks, %u failed\n", checks, failed);
   return failed != 0;
 }
