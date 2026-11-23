@@ -87,7 +87,7 @@ static bool run(const uint8_t *code, size_t len, unsigned steps, unsigned periph
       } else {
         pc += 2;
       }
-    } else if (op == PL330_DMAWFP_P) {
+    } else if (op == PL330_DMAWFP_B) {
       if ((code[pc + 1] >> 3) != periph)
         bad++;
       waits++;
@@ -100,7 +100,7 @@ static bool run(const uint8_t *code, size_t len, unsigned steps, unsigned periph
       if ((c.ccr & 1u) != 0)
         c.sar += 4u << ((c.ccr >> 1) & 7u) >> 2;
       pc += 1;
-    } else if (op == PL330_DMASTP_S) {
+    } else if (op == PL330_DMASTP_B) {
       if ((code[pc + 1] >> 3) != periph || c.dar != FIFO_BUS)
         bad++;
       fifo_log[fifo_n++] = c.data;
