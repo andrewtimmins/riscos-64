@@ -49,6 +49,48 @@ static runqueue_t queues[CPU_MAX];
 static spinlock_t sleep_lock = SPINLOCK_INIT;
 static thread_t  *sleepers;              /* soonest first */
 
+/* Each CPU's capacity, for big.LITTLE machines (Doc.Plans.PinebookPro
+ * 3.3): what a CPU does in a unit of time, set by each CPU for itself as
+ * it starts (sched_start_cpu), from its core type: 2 for a Cortex-A72 or
+ * A73/A75/A76 (the big cores), 1 for everything else.  Read without a
+ * lock; written once.  Where every CPU has the same capacity (every Pi)
+ * nothing below differs from a scheduler that never heard of it: the tie
+ * break in push_to_lowest and the misfit move in schedule both need a CPU
+ * of higher capacity than another to do anything. */
+static unsigned capacity[CPU_MAX];
+static unsigned capacity_max = 1;
+
+/* A thread that has run this long without a break on a CPU of lower
+ * capacity, while one of higher capacity is idle, moves there at the next
+ * tick (Linux's "misfit" task, much simplified). */
+#define MISFIT_MS 10u
+
+unsigned sched_capacity(unsigned n)
+{
+  return n < CPU_MAX && capacity[n] != 0 ? capacity[n] : 1u;
+}
+
+static unsigned core_capacity(void)
+{
+  uint64_t midr;
+  unsigned part;
+
+  __asm__ volatile("mrs %0, midr_el1" : "=r"(midr));
+  part = (unsigned)(midr >> 4) & 0xFFFu;
+  if (((midr >> 24) & 0xFFu) != 0x41u)       /* not Arm's own design */
+    return 1u;
+  switch (part) {
+    case 0xD07:                              /* Cortex-A57 */
+    case 0xD08:                              /* Cortex-A72 */
+    case 0xD09:                              /* Cortex-A73 */
+    case 0xD0A:                              /* Cortex-A75 */
+    case 0xD0B:                              /* Cortex-A76 */
+      return 2u;
+    default:
+      return 1u;
+  }
+}
+
 /* s.user */
 extern void fp_save(uint64_t state[66]);
 extern void fp_restore(const uint64_t state[66]);
@@ -197,7 +239,8 @@ static void push_to_lowest(int level, unsigned skip)
     if (n == skip || !cpu_block(n)->online)
       continue;
     at = running_level(n);
-    if (at < lowest) {
+    if (at < lowest || (at == lowest && to != CPU_MAX &&
+                        sched_capacity(n) > sched_capacity(to))) {
       lowest = at;
       to = n;
     }
@@ -322,6 +365,27 @@ void sched_block(void)
   riscos_lock_retake(held);
 }
 
+/* An idle online CPU of higher capacity than this one (capacity), or
+ * CPU_MAX: where a misfit thread here should go.  A hint, as
+ * running_level. */
+static unsigned bigger_idle(unsigned self)
+{
+  unsigned mine = sched_capacity(self), best = CPU_MAX;
+
+  if (mine >= capacity_max)
+    return CPU_MAX;
+  for (unsigned n = 0; n < CPU_MAX; n++) {
+    if (n == self || !cpu_block(n)->online || running_level(n) >= 0)
+      continue;
+    if (sched_capacity(n) > mine && (best == CPU_MAX || sched_capacity(n) > sched_capacity(best)))
+      best = n;
+  }
+  return best;
+}
+
+/* Misfit moves made (bigger_idle), for *Threads and the self-test. */
+volatile uint64_t sched_misfit_moves;
+
 void schedule(void)
 {
   uint64_t    daif, held;
@@ -375,6 +439,34 @@ void schedule(void)
   }
   if (next == NULL)
     next = c->idle;
+  /* A misfit (MISFIT_MS): prev has run here without a break, here is a
+   * CPU of lower capacity, and one of higher capacity is idle.  It goes
+   * to that CPU's queue, and this CPU runs whatever else it has, or its
+   * idle thread.  The other CPU cannot take it until this one has switched
+   * away from it (takeable, on_cpu); sched_finish tells it again then. */
+  if (next == prev && prev != c->idle && prev->affinity == THREAD_ANY_CPU &&
+      capacity_max > sched_capacity(c->number)) {
+    uint64_t ran = timer_count() - prev->ran_since;
+    uint64_t limit = timer_frequency() / 1000u * MISFIT_MS;
+    unsigned to = limit != 0 && ran >= limit ? bigger_idle(c->number) : CPU_MAX;
+
+    if (to != CPU_MAX) {
+      runqueue_t *bq = &queues[to];
+      uint64_t    bheld;
+
+      prev->state = THREAD_READY;
+      prev->cpu = (int)to;
+      bheld = spinlock_acquire(&bq->lock);
+      push(bq, prev);
+      spinlock_release(&bq->lock, bheld);
+      __atomic_add_fetch(&sched_misfit_moves, 1, __ATOMIC_RELAXED);
+      held = spinlock_acquire(&q->lock);
+      next = take(q, NULL, 0);
+      spinlock_release(&q->lock, held);
+      if (next == NULL)
+        next = c->idle;
+    }
+  }
   if (next == prev) {
     prev->state = THREAD_RUNNING;
     __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
@@ -457,6 +549,12 @@ void sched_finish(thread_t *prev)
    * still switching away from this one: told again. */
   else if (state == THREAD_READY && other != THREAD_ANY_CPU && other != (int)cpu_self()->number)
     ipi_send((unsigned)other);
+  /* Ready, free to run anywhere, and queued on another CPU while still
+   * switching away from this one: only a misfit move does that (schedule),
+   * and the CPU it went to is told again now it may take it. */
+  else if (state == THREAD_READY && other == THREAD_ANY_CPU &&
+           prev->cpu != (int)cpu_self()->number && prev->cpu >= 0 && prev->cpu < CPU_MAX)
+    ipi_send((unsigned)prev->cpu);
   /* The best thread still queued here that is free to move (the one
    * switched from, now that it may be taken, among them): to a CPU running
    * something lower, if one is (push_to_lowest). */
@@ -674,9 +772,16 @@ void sched_exit(void)
 
 void sched_start_cpu(thread_t *current, thread_t *idle)
 {
-  cpu_t *c = cpu_self();
+  cpu_t   *c = cpu_self();
+  unsigned cap = core_capacity();
+
   c->current = current;
   c->idle = idle;
+  if (c->number < CPU_MAX) {
+    capacity[c->number] = cap;
+    if (cap > __atomic_load_n(&capacity_max, __ATOMIC_RELAXED))
+      __atomic_store_n(&capacity_max, cap, __ATOMIC_RELAXED);
+  }
   /* Its time is counted from here (h.cpu): the boot thread's or the idle
    * thread's, whichever it is running. */
   c->accounted_at = timer_count();

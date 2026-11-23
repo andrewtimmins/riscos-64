@@ -31,7 +31,7 @@ BCM      := ../HAL_BCM2837
 WORK     := work
 INC      := $(WORK)/inc
 
-C_SOURCES := boot init fdt uart serial entries exception gic timer smp
+C_SOURCES := boot init fdt uart serial entries exception gic timer smp vop video
 SHARED    := log cmos
 S_SOURCES := start entries
 
@@ -44,7 +44,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(INC) -I$(KERNEL)/$(WORK)/export \
             -I$(AARCH64)/$(INC) -I$(KERNELLIB)/$(INC)
 LDFLAGS  := -pie --no-dynamic-linker -T ../../../Tools/mk/image.ld
 
-.PHONY: all headers libraries clean FORCE
+.PHONY: all headers libraries clean test FORCE
 .SECONDARY:
 
 all: $(BUILD)/hal.elf
@@ -79,5 +79,10 @@ $(BUILD)/hal.elf: $(OBJECTS) ../../../Tools/mk/image.ld $(LIBRARIES)
 
 -include $(DEPENDENCIES)
 
+# The host tests of the logic over registers (test.GNUmakefile).
+test:
+	@$(MAKE) -s -C test
+
 clean:
 	rm -rf $(WORK)
+	@$(MAKE) -s -C test clean
