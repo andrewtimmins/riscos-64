@@ -36,10 +36,13 @@ WORK     := work
 IMAGE    := $(WORK)/Image
 ROMLINK  := $(TOOLS)/$(WORK)/bin/romlink
 
-# Where booti leaves the image: kernel_addr_r rounded down to 2 MB, &2000000
-# in U-Boot since 2024 and in older ones (&2080000 rounds to it); the
-# kernel goes OS_IMAGE_OFFSET after the HAL (Kernel h.halapi).
-BASE     := 0x2000000
+# Where the image runs: kernel_addr_r, &2080000 in the rk3399 U-Boots
+# (Debian's u-boot-rockchip 2025.01 binary in uboot/ has it in its default
+# environment), where boot.scr loads it.  booti runs an image at
+# ALIGN(load - text_offset, 2 MB) + text_offset, rounding up, so the
+# header's text_offset (HAL_RK3399 s.start) is &80000 and the image is not
+# moved.  The kernel goes OS_IMAGE_OFFSET after the HAL (Kernel h.halapi).
+BASE     := 0x2080000
 KOFFSET  := 0x40000
 
 # The ROM modules, in Images.BCM2837's order, without the Pi's drivers
