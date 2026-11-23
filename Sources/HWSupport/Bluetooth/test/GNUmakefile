@@ -7,9 +7,10 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Iwork/inc -D_DEFAULT_SOURCE
 SRC     := h4 l2cap sdp inquiry hid hidparse crypto le smp gatt hog storeline storeset sbc avdtp avrcp
-all: work/bttest work/kbdtest
+all: work/bttest work/kbdtest work/uartdwtest
 	./work/bttest
 	./work/kbdtest
+	./work/uartdwtest
 work/inc:
 	@mkdir -p work/inc
 	@for h in ../h/*; do ln -sf "$$(cd .. && pwd)/h/$$(basename $$h)" work/inc/$$(basename $$h).h; done
@@ -22,5 +23,8 @@ work/usbinc:
 	@for h in ../../USB/h/*; do ln -sf "$$(cd ../../USB && pwd)/h/$$(basename $$h)" work/usbinc/$$(basename $$h).h; done
 work/kbdtest: kbdtest.c ../c/keyboard ../../USB/c/keymap kbdinc/swis.h | work/inc work/usbinc
 	$(CC) $(CFLAGS) -Ikbdinc -Iwork/usbinc -o $@ kbdtest.c -x c ../c/keyboard ../../USB/c/keymap -x none
+# c.uartdw (the HAL-described 16550/DesignWare UART) against a register model.
+work/uartdwtest: uartdwtest.c ../c/uartdw | work/inc
+	$(CC) $(CFLAGS) -Ikbdinc -DUARTDW_TEST -o $@ uartdwtest.c -x c ../c/uartdw -x none
 clean:
 	rm -rf work
