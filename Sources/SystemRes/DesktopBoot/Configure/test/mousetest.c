@@ -122,19 +122,27 @@ int main(void)
     d.interface = 1;
     d.address = 3;
     mousefiles_device(&d, &t);
-    check(strcmp(t.sprite, "pd_pad") == 0 && !t.badge, "a USB touchpad's band has the touchpad sprite");
-    check(strcmp(t.line2, "Touchpad, USB, port 1") == 0, "its kind and port");
-    check(strcmp(t.line3, "Off while typing") == 0, "its state, quiet after a key");
+    check(strcmp(t.sprite, "pd_pad") == 0 && strcmp(t.box_sprite, "pd_pad") == 0,
+          "a USB touchpad's label and box have the touchpad sprite");
+    check(strcmp(t.kind, "Touchpad") == 0 && strcmp(t.conn, "USB, port 1") == 0,
+          "its label: the kind and the port");
+    check(strcmp(t.line1, "HAILUCK CO.,LTD USB KEYBOARD") == 0 && strcmp(t.line2, "Read every 10 ms") == 0,
+          "its box: the name and how it reports");
+    check(strcmp(t.line3, "Off while typing") == 0 && t.stripe == 14, "its state, quiet: orange");
+    check(mousefiles_listed(&d), "a touchpad is listed");
     check(strstr(t.detail[1], "vendor &258A, product &001E") != NULL, "its details give the IDs");
     check(strstr(t.detail[2], "clickpad") != NULL && strstr(t.detail[2], "each finger") != NULL,
           "and what it can do");
     check(strcmp(t.detail[3], "Read every 10 ms") == 0, "and how often it is read");
     check(strcmp(t.detail[4], "The Touchpad settings apply to it") == 0,
           "and that the Touchpad settings are its");
+    d.kind = USBPTR_KEYBOARD;
+    check(!mousefiles_listed(&d), "a keyboard is not listed on the Mouse page");
 
-    check(mousefiles_kind(USBPTR_KEYBOARD, "Logitech Wireless Presenter") == MOUSEDEV_REMOTE &&
-              mousefiles_kind(USBPTR_KEYBOARD, "USB Keyboard") == USBPTR_KEYBOARD,
-          "a keyboard called a presenter is a remote; a keyboard is a keyboard");
+    check(mousefiles_kind(USBPTR_MOUSE, "Logitech Wireless Presenter") == MOUSEDEV_REMOTE &&
+              mousefiles_kind(USBPTR_KEYBOARD, "Logitech Wireless Presenter") == USBPTR_KEYBOARD &&
+              mousefiles_kind(USBPTR_MOUSE, "USB Optical Mouse") == USBPTR_MOUSE,
+          "a presenter's pointer is a remote, its keyboard stays a keyboard, a mouse a mouse");
 
     memset(&d, 0, sizeof d);
     d.bus = MOUSEDEV_BLUETOOTH;
@@ -143,9 +151,11 @@ int main(void)
     d.bt_addr[0] = 0x66; d.bt_addr[5] = 0x11;
     d.bt_link = 4;
     mousefiles_device(&d, &t);
-    check(strcmp(t.sprite, "pd_mouse") == 0 && t.badge, "a Bluetooth mouse has the badge");
-    check(strncmp(t.line2, "Mouse, Bluetooth, 11:00:00:00:00:66", 35) == 0 && strcmp(t.line3, "Connected") == 0,
-          "its address and that it is connected");
+    check(strcmp(t.sprite, "pd_mouse") == 0 && strcmp(t.box_sprite, "pd_bt") == 0,
+          "a Bluetooth mouse: the mouse in its label, the Bluetooth badge in its box");
+    check(strcmp(t.conn, "Bluetooth") == 0 && strcmp(t.line2, "11:00:00:00:00:66") == 0 &&
+              strcmp(t.line3, "Connected") == 0 && t.stripe == 15,
+          "its address, connected, a blue stripe");
     check(t.key[0] == 'B', "and a key of its own across reads");
   }
 
