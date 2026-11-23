@@ -276,6 +276,8 @@ static long duplicate(long fd, long to, long least, long flags)
 	return made;
 }
 
+hidden long __riscos_seals(long fd, long command, long argument);
+
 static long control(long fd, long command, long argument)
 {
 	long answer, e, h, source;
@@ -309,9 +311,9 @@ static long control(long fd, long command, long argument)
 	case F_SETLKW:
 		return descriptor(D_CONTROL, fd, 5, argument, NULL);
 	case F_ADD_SEALS: case F_GET_SEALS:
-		/* No sealing (memfd_create, sys_memory.c): what Linux gives for a
-		 * file that does not take seals. */
-		return -EINVAL;
+		/* A memfd's seals, recorded by sys_memory.c; any other file takes
+		 * none (EINVAL, as Linux). */
+		return __riscos_seals(fd, command, argument);
 	default:
 		/* The open file description's own locks (F_OFD_*), and owners and
 		 * signals for I/O: not in the kernel. */
