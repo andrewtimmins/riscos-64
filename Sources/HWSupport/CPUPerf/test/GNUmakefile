@@ -24,10 +24,11 @@ all: work/govtest
 work/inc:
 	@mkdir -p work/inc
 	@ln -sf $(abspath ../h/governor) work/inc/governor.h
+	@ln -sf $(abspath ../h/settings) work/inc/settings.h
 	@ln -sf $(abspath $(HAL)/h/pllcalc) work/inc/pllcalc.h
 
-work/govtest: govtest.c ../c/governor ../h/governor $(HAL)/c/pllcalc $(HAL)/h/pllcalc | work/inc
-	$(CC) $(CFLAGS) -o $@ govtest.c -x c ../c/governor $(HAL)/c/pllcalc -x none
+work/govtest: govtest.c ../c/governor ../h/governor ../c/settings ../h/settings $(HAL)/c/pllcalc $(HAL)/h/pllcalc | work/inc
+	$(CC) $(CFLAGS) -o $@ govtest.c -x c ../c/governor ../c/settings $(HAL)/c/pllcalc -x none
 
 clean:
 	rm -rf work

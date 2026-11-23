@@ -22,6 +22,7 @@
 
 #include "governor.h"
 #include "pllcalc.h"
+#include "settings.h"
 
 static unsigned checks, failed;
 
@@ -142,12 +143,62 @@ static void test_share(void)
         "60% at 408 MHz wants 490 MHz: up to 600");
 }
 
+static void test_settings(void)
+{
+  cpuspeed_t r;
+  gov_cluster_t c;
+
+  r = cpuspeed_parse("");
+  check(r.kind == SET_SHOW, "no words: show");
+  r = cpuspeed_parse("performance");
+  check(r.kind == SET_MODE && r.mode == GOV_PERFORMANCE, "Performance (any case)");
+  r = cpuspeed_parse("Mode Custom");
+  check(r.kind == SET_MODE && r.mode == GOV_CUSTOM, "Mode Custom");
+  r = cpuspeed_parse("Mode");
+  check(r.kind == SET_BAD, "Mode alone is wrong");
+  r = cpuspeed_parse("Auto extra");
+  check(r.kind == SET_BAD, "a word after the mode is wrong");
+  r = cpuspeed_parse("Cluster 0 Min 408 Max 1416");
+  check(r.kind == SET_CLUSTER && r.cluster == 0 && r.has_min && r.min_mhz == 408 && r.has_max &&
+        r.max_mhz == 1416, "Cluster 0 Min 408 Max 1416");
+  r = cpuspeed_parse("cluster 1 max 1800");
+  check(r.kind == SET_CLUSTER && r.cluster == 1 && !r.has_min && r.has_max && r.max_mhz == 1800,
+        "cluster 1 max 1800");
+  r = cpuspeed_parse("Cluster 1");
+  check(r.kind == SET_BAD, "a cluster with neither Min nor Max is wrong");
+  r = cpuspeed_parse("Cluster x Min 1");
+  check(r.kind == SET_BAD, "a cluster number that is not one is wrong");
+  r = cpuspeed_parse("Cluster 0 Min fast");
+  check(r.kind == SET_BAD, "Min with no number is wrong");
+  r = cpuspeed_parse("Turbo");
+  check(r.kind == SET_BAD, "an unknown mode is wrong");
+  check(cpuspeed_mode("POWERSAVE", 9) == GOV_POWERSAVE && cpuspeed_mode("Pow", 3) == -1,
+        "mode names whole, any case");
+
+  /* Custom's range on the A72s: 600 to 1416 MHz. */
+  gov_init(&c, big, 8, 408000);
+  gov_range(&c, 600, 1416);
+  check(c.min == 1 && c.max == 5, "Min 600 Max 1416: points 1 to 5");
+  check(gov_step(&c, 100, GOV_CUSTOM, 100) == 5, "Custom, full load: Max, not the top");
+  check(gov_step(&c, 0, GOV_CUSTOM, 100) == 1, "Custom, idle at 408: up to Min");
+  check(gov_step(&c, 100, GOV_AUTO, 100) == 7, "Auto ignores the range");
+  gov_range(&c, 1000, 900);
+  check(c.min == 2 && c.max == 3, "Min 1000 Max 900 crossed: 816 to 1008");
+  gov_range(&c, 0, 0);
+  check(c.min == 0 && c.max == 7, "no limits: the whole range");
+  gov_range(&c, 1500, 0);
+  check(c.min == 6 && c.max == 7, "Min 1500: from 1608");
+  c.cap = 4;
+  check(gov_step(&c, 100, GOV_CUSTOM, 100) == 4, "the heat cap is below Min: heat wins");
+}
+
 int main(void)
 {
   test_pll();
   test_load();
   test_thermal();
   test_share();
+  test_settings();
   printf("govtest: %u checks, %u failed\n", checks, failed);
   return failed != 0;
 }
