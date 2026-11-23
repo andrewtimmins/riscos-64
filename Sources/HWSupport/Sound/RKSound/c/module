@@ -1,0 +1,710 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* RKSound: sound on an RK3399 board's I2S controller and codec, 23/11/2026
+ * for the Pinebook Pro (tpbp3): its I2S1 and ES8316, the board's path as
+ * the HAL describes it (HAL_Audio).  Written without the board; nothing
+ * here has been heard yet.
+ *
+ * Its shape is HDMIAudio's (Sound.HDMIAudio c.module), which is a HAL
+ * audio controller device for SoundDMA, API 3 and synchronous: one worker
+ * of this module's (OS_Worker, real-time level 7 as every audio path)
+ * keeps a ring of periods in uncached memory filled from SoundDMA's
+ * buffers about 40 ms ahead of the DMA controller, which plays the ring
+ * for ever into the I2S transmit FIFO and raises an interrupt at each
+ * period's end; the interrupt counts the period and wakes the worker.
+ * SharedSound and SoundStream are above SoundDMA, unchanged.
+ *
+ * The DMA controller is the RK3399's PL330 (dmac_bus): its channel 0 runs
+ * the program c.pl330 makes (one word a request, an event a period),
+ * started with DMAGO and stopped with DMAKILL through the debug registers.
+ * The samples are SoundDMA's 16-bit stereo, a frame a 32-bit word, as the
+ * I2S controller takes them with 16-bit data (to check: which half is
+ * left; AudioFlag_StereoReverse swaps them if not).
+ *
+ * Clocks: the HAL feeds the controller and the codec 12 MHz (xin12m), so
+ * the I2S controller divides that by 4 for a 3 MHz bit clock and the bit
+ * clock by 64 for the frame: 46875 frames a second, the one rate offered
+ * (SoundDMA and SharedSound play any rate; SoundStream resamples to it).
+ *
+ * The speaker's amplifier is on while nothing is in the headphone jack;
+ * the jack is also the serial console when the board's switch says so
+ * (HAL_AUDIO_FLAG_JACK_IS_UART), when the jack reads as plugged and the
+ * speaker stays off. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "RKSoundHdr.h"
+#include "rksound.h"
+#include "soundsys.h"
+
+#define AUDIO_LEVEL 7L
+
+#define EntryNo_HAL_IRQEnable  1
+#define EntryNo_HAL_IRQDisable 2
+#define EntryNo_HAL_IRQClear   3
+#define EntryNo_HAL_Audio      138
+
+#define HAL_AUDIO_INFO      0
+#define HAL_AUDIO_CLOCKS    1
+#define HAL_AUDIO_AMPLIFIER 2
+#define HAL_AUDIO_JACK      3
+#define HAL_AUDIO_CODEC_ES8316 1u
+
+typedef struct {
+  uint64_t i2s_base;
+  uint32_t i2s_device, mclk;
+  uint64_t dma_base;
+  uint32_t dma_device, dma_request;
+  uint64_t i2s_txdr;
+  uint32_t codec_bus, codec_address, codec, flags;
+} hal_audio_t;
+
+/* 5.30's IDs: HALDeviceID_AudC_ES8316 and HALDeviceID_Mixer_ES8316 are 8
+ * (Kernel hdr.HALDevice). */
+#define HALDeviceID_AudC_ES8316  8u
+#define HALDeviceID_Mixer_ES8316 8u
+#define HALDeviceSysBus_APB      (2u << 24)
+
+#define CHANNEL 0u                        /* the PL330 channel */
+#define EVENT   0u                        /* its event, the interrupt line SPI 5 */
+
+/* --- the ring ------------------------------------------------------------------- */
+
+#define SRC_MAX    8192u                  /* SoundDMA's largest buffer, as HDMIAudio */
+#define SLOT_SIZE  SRC_MAX
+#define KMAX       16u
+#define AHEAD_NS   40000000u
+#define PROGRAM    1024u                  /* bytes for the PL330's program */
+
+static uint8_t  *ring;                    /* KMAX slots, then the program */
+static uint64_t  ring_phys;
+static uint8_t  *program;
+
+/* --- the device --------------------------------------------------------------------- */
+
+#define RATE 46875u                        /* 12 MHz / 256 */
+static const audio_rate_t rates[] = { { RATE * 1024u, 21, { 0 } } };
+#define NUM_RATES 1u
+
+static audio_device_t audio;
+static mixer_device_t mixer;
+static bool           audio_added, mixer_added, vector_claimed, codec_ok;
+static hal_audio_t    info;
+static volatile uint32_t *i2s, *dma;
+static bool           dma_ns;
+static mixer_state_t  mix = { 0, -16 * 6 };   /* -6 dB to start */
+
+static long  worker;
+static void *pw_saved;
+
+static uint8_t               *buffers[2];
+static uint32_t               buff_size;
+static void                  *dma_param;
+static audio_dma_callback_fn *dma_callback;
+static uint32_t               buff_index;
+static volatile uint32_t      running, in_callback;
+static bool                   streaming;
+static uint32_t               periods;
+static volatile uint32_t      produced, done;
+static int                    jack = -1;  /* as last seen: 1 plugged */
+
+enum { CMD_START, CMD_STOP, CMD_MIX };
+
+typedef struct {
+  volatile uint32_t ready;
+  uint32_t          kind, arg;
+} command_t;
+
+#define COMMANDS 32u
+static command_t         commands[COMMANDS];
+static volatile uint32_t commands_in, commands_out;
+
+typedef struct {
+  uint64_t irqs, underruns, skipped, fills, wakes, starts, faults, codec_errors, commands_lost;
+  uint64_t start_ns;
+  uint32_t ahead_min, ahead_max, last_fsrc, last_csr, last_cpc;
+} stats_t;
+
+static stats_t stats;
+
+/* --- helpers --------------------------------------------------------------------------- */
+
+static uint64_t now_ns(void)
+{
+  return sound_now_ns();
+}
+
+static void dsb(void)
+{
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static long hal(long entry, long a0, long a1, long a2, long a3)
+{
+  long result = 0;
+  if (_swix(OS_Hardware, _INR(0, 3) | _INR(8, 9) | _OUT(0), a0, a1, a2, a3, 0L, entry,
+            &result) != NULL)
+    return 0;
+  return result;
+}
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char    line[200];
+  va_list args;
+
+  va_start(args, fmt);
+  vsnprintf(line, sizeof line, fmt, args);
+  va_end(args);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+static void futex_wake(volatile uint32_t *word)
+{
+  (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)word, 0x7FFFFFFFL);
+}
+
+static bool futex_wait_while(volatile uint32_t *word, uint32_t value, unsigned ms)
+{
+  uint64_t end = now_ns() + (uint64_t)ms * 1000000u;
+
+  while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == value) {
+    uint64_t t = now_ns();
+    if (t >= end)
+      return false;
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)word, (long)value,
+                (long)(end - t < 100000000u ? end - t : 100000000u));
+  }
+  return true;
+}
+
+static void wake_worker(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+static void post(uint32_t kind, uint32_t arg)
+{
+  uint32_t   slot = __atomic_fetch_add(&commands_in, 1u, __ATOMIC_ACQ_REL);
+  command_t *c;
+
+  if (slot - __atomic_load_n(&commands_out, __ATOMIC_ACQUIRE) >= COMMANDS) {
+    stats.commands_lost++;
+    return;
+  }
+  c = &commands[slot % COMMANDS];
+  c->kind = kind;
+  c->arg = arg;
+  __atomic_store_n(&c->ready, 1u, __ATOMIC_RELEASE);
+  wake_worker();
+}
+
+static void     i2s_wr(uint32_t r, uint32_t v)  { i2s[r / 4u] = v; }
+static uint32_t dma_rd(uint32_t r)              { return dma[r / 4u]; }
+static void     dma_wr(uint32_t r, uint32_t v)  { dma[r / 4u] = v; }
+
+/* --- the codec, on I2C (OS_IICOp) ------------------------------------------------------ */
+
+static bool codec_write(void *ctx, unsigned reg, uint8_t value)
+{
+  static uint8_t buf[2];                  /* below 4 GB: the module's own data */
+  uint32_t       t[3];
+
+  (void)ctx;
+  buf[0] = (uint8_t)reg;
+  buf[1] = value;
+  t[0] = info.codec_address << 1;
+  t[1] = (uint32_t)(uintptr_t)buf;
+  t[2] = 2;
+  if (_swix(OS_IICOp, _INR(0, 1), t, (long)(1u | (info.codec_bus << 24))) != NULL) {
+    stats.codec_errors++;
+    return false;
+  }
+  return true;
+}
+
+static void codec_delay(void *ctx, unsigned ms)
+{
+  (void)ctx;
+  (void)_swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, (long)ms * 1000000L);
+}
+
+/* RISC OS gain (dB * 16, at most 0 here) to the DAC's steps of -0.5 dB. */
+static unsigned dac_volume(int32_t gain)
+{
+  int32_t steps = gain >= 0 ? 0 : (-gain + 4) / 8;
+  return steps > 0xC0 ? 0xC0u : (unsigned)steps;
+}
+
+static void apply_mix(void)
+{
+  if (!codec_ok)
+    return;
+  (void)es8316_volume(codec_write, NULL, dac_volume(mix.gain));
+  (void)es8316_mute(codec_write, NULL, mix.mute != 0);
+}
+
+/* The speaker on while the jack is empty. */
+static void jack_check(void)
+{
+  int now = (int)hal(EntryNo_HAL_Audio, HAL_AUDIO_JACK, 0, 0, 0);
+  if (now == jack)
+    return;
+  jack = now;
+  (void)hal(EntryNo_HAL_Audio, HAL_AUDIO_AMPLIFIER, now == 1 ? 0 : 1, 0, 0);
+}
+
+/* --- the DMA controller ------------------------------------------------------------------ */
+
+static bool dbg_run(uint32_t inst0, uint32_t inst1)
+{
+  for (unsigned i = 0; i < 100000u && (dma_rd(PL330_DBGSTATUS) & 1u) != 0; i++)
+    sound_cpu_relax();
+  if ((dma_rd(PL330_DBGSTATUS) & 1u) != 0)
+    return false;
+  dma_wr(PL330_DBGINST0, inst0);
+  dma_wr(PL330_DBGINST1, inst1);
+  dma_wr(PL330_DBGCMD, 0);
+  return true;
+}
+
+static void dma_stop(void)
+{
+  uint32_t i0, i1;
+  pl330_dmakill(CHANNEL, &i0, &i1);
+  (void)dbg_run(i0, i1);
+  dma_wr(PL330_INTCLR, 1u << EVENT);
+}
+
+static bool dma_start(uint32_t words)
+{
+  uint32_t i0, i1;
+  size_t   len = pl330_cyclic_program(program, PROGRAM, (uint32_t)ring_phys,
+                                      (uint32_t)info.i2s_txdr, periods, words,
+                                      info.dma_request, EVENT, dma_ns);
+  if (len == 0)
+    return false;
+  dsb();
+  dma_wr(PL330_INTEN, dma_rd(PL330_INTEN) | (1u << EVENT));
+  pl330_dmago(CHANNEL, (uint32_t)(ring_phys + KMAX * SLOT_SIZE), dma_ns, &i0, &i1);
+  return dbg_run(i0, i1);
+}
+
+/* The DMA controller's event line: the period played, counted. */
+int rksound_irq(_kernel_swi_regs *r, void *pw);
+int rksound_irq(_kernel_swi_regs *r, void *pw)
+{
+  uint32_t d;
+
+  (void)r;
+  (void)pw;
+  if (dma == NULL || (dma_rd(PL330_INTMIS) & (1u << EVENT)) == 0)
+    return VECTOR_PASSON;
+  dma_wr(PL330_INTCLR, 1u << EVENT);
+  dsb();
+  hal(EntryNo_HAL_IRQClear, (long)info.dma_device, 0, 0, 0);
+  stats.irqs++;
+  d = __atomic_add_fetch(&done, 1u, __ATOMIC_ACQ_REL);
+  if ((int32_t)(__atomic_load_n(&produced, __ATOMIC_ACQUIRE) - d) <= 0)
+    stats.underruns++;
+  wake_worker();
+  return VECTOR_CLAIM;
+}
+
+/* --- the worker ------------------------------------------------------------------------------ */
+
+static uint8_t *slot_of(uint32_t period)
+{
+  return ring + (period % periods) * SLOT_SIZE;
+}
+
+static void fill(void)
+{
+  for (;;) {
+    uint32_t d = __atomic_load_n(&done, __ATOMIC_ACQUIRE), p = produced, idx, ahead;
+
+    if ((int32_t)(p - (d + 1u)) < 0) {
+      stats.skipped += (uint32_t)(d + 1u - p);
+      p = d + 1u;
+      __atomic_store_n(&produced, p, __ATOMIC_RELEASE);
+    }
+    ahead = p - d;
+    if (ahead < stats.ahead_min)
+      stats.ahead_min = ahead;
+    if (ahead > stats.ahead_max)
+      stats.ahead_max = ahead;
+    if (ahead >= periods)
+      break;
+    __atomic_store_n(&in_callback, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&running, __ATOMIC_SEQ_CST)) {
+      __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+      futex_wake(&in_callback);
+      break;
+    }
+    idx = buff_index;
+    buff_index ^= 1;
+    dma_callback(idx, dma_param);
+    memcpy(slot_of(p), buffers[idx], buff_size);
+    __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+    futex_wake(&in_callback);
+    dsb();
+    __atomic_store_n(&produced, p + 1u, __ATOMIC_RELEASE);
+    stats.fills++;
+  }
+}
+
+static void do_stop(void)
+{
+  if (!streaming)
+    return;
+  i2s_wr(I2S_XFER, 0);
+  dma_stop();
+  i2s_wr(I2S_DMACR, I2S_DMACR_TDL(16));
+  i2s_wr(I2S_CLR, I2S_CLR_TXC);
+  (void)hal(EntryNo_HAL_Audio, HAL_AUDIO_AMPLIFIER, 0, 0, 0);
+  jack = -1;
+  streaming = false;
+}
+
+/* The I2S controller the master: BCLK = MCLK / 4, LRCK = BCLK / 64,
+ * 16-bit I2S; the ring primed from SoundDMA's two buffers, the DMA
+ * controller started, then the transmitter. */
+static void do_start(void)
+{
+  uint64_t period_ns;
+  uint32_t frames = buff_size / 4u;
+
+  do_stop();
+  if (frames == 0)
+    return;
+  period_ns = (uint64_t)frames * 1000000000u / RATE;
+  periods = (uint32_t)((AHEAD_NS + period_ns - 1u) / period_ns);
+  if (periods < 4u)
+    periods = 4u;
+  if (periods > KMAX)
+    periods = KMAX;
+  for (uint32_t i = 0; i < periods; i++)
+    memcpy(slot_of(i), buffers[i & 1u], buff_size);
+  i2s_wr(I2S_XFER, 0);
+  i2s_wr(I2S_CLR, I2S_CLR_TXC);
+  i2s_wr(I2S_TXCR, I2S_TXCR_VDW(16));
+  i2s_wr(I2S_CKR, I2S_CKR_MDIV(info.mclk / (RATE * 64u)) | I2S_CKR_TSD(64) | I2S_CKR_RSD(64));
+  i2s_wr(I2S_DMACR, I2S_DMACR_TDL(16) | I2S_DMACR_TDE);
+  __atomic_store_n(&done, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&produced, periods, __ATOMIC_RELEASE);
+  buff_index = 0;
+  stats.starts++;
+  stats.ahead_min = UINT32_MAX;
+  stats.ahead_max = 0;
+  if (stats.start_ns == 0)
+    stats.start_ns = now_ns();
+  if (!dma_start(frames)) {
+    stats.faults++;
+    return;
+  }
+  i2s_wr(I2S_XFER, I2S_XFER_TXS);
+  streaming = true;
+  jack_check();
+}
+
+_kernel_oserror *rksound_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rksound_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  stats.wakes++;
+  for (;;) {
+    uint32_t   out = __atomic_load_n(&commands_out, __ATOMIC_ACQUIRE);
+    command_t *c = &commands[out % COMMANDS];
+
+    if (out == __atomic_load_n(&commands_in, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE))
+      break;
+    if (c->kind == CMD_START)
+      do_start();
+    else if (c->kind == CMD_STOP)
+      do_stop();
+    else if (c->kind == CMD_MIX)
+      apply_mix();
+    __atomic_store_n(&c->ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&commands_out, out + 1, __ATOMIC_RELEASE);
+  }
+  if (streaming) {
+    stats.last_fsrc = dma_rd(PL330_FSRC);
+    if ((stats.last_fsrc & (1u << CHANNEL)) != 0)
+      stats.faults++;
+    fill();
+    if ((stats.fills & 31u) == 0)
+      jack_check();
+  }
+  return NULL;
+}
+
+/* --- the devices -------------------------------------------------------------------------------- */
+
+static int  audio_activate(hal_device_t *d)         { (void)d; return codec_ok; }
+static void audio_deactivate(hal_device_t *d)       { (void)d; }
+static void audio_reset(hal_device_t *d)            { (void)d; }
+static int  audio_sleep(hal_device_t *d, int state) { (void)d; (void)state; return 0; }
+static void audio_null(audio_device_t *d)           { (void)d; }
+
+static void audio_pre_disable(audio_device_t *d)
+{
+  (void)d;
+  __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+  (void)futex_wait_while(&in_callback, 1u, 500);
+  post(CMD_STOP, 0);
+}
+
+static void audio_set_rate(audio_device_t *d, uint32_t index)
+{
+  (void)d;
+  (void)index;                          /* one rate */
+}
+
+static _kernel_oserror *audio_custom_dma_enable(audio_device_t *d, uint32_t size, void *buffer0,
+                                                void *buffer1, void *param,
+                                                audio_dma_callback_fn *callback)
+{
+  (void)d;
+  buff_size = size <= SRC_MAX ? size & ~3u : SRC_MAX;
+  buffers[0] = buffer0;
+  buffers[1] = buffer1;
+  dma_param = param;
+  dma_callback = callback;
+  __atomic_store_n(&running, 1u, __ATOMIC_SEQ_CST);
+  post(CMD_START, 0);
+  return NULL;
+}
+
+static mixer_features_t mixer_features(mixer_device_t *m, uint32_t channel)
+{
+  mixer_features_t f = { 0, MixerCategory_System };
+  (void)m;
+  (void)channel;
+  return f;
+}
+
+static void mixer_set(mixer_device_t *m, uint32_t channel, mixer_state_t state)
+{
+  (void)m;
+  (void)channel;
+  if (state.gain > 0)
+    state.gain = 0;
+  if (state.gain < -0xC0 * 8)
+    state.gain = -0xC0 * 8;
+  mix = state;
+  post(CMD_MIX, 0);
+}
+
+static mixer_state_t mixer_get(mixer_device_t *m, uint32_t channel)
+{
+  (void)m;
+  (void)channel;
+  return mix;
+}
+
+static void mixer_limits(mixer_device_t *m, uint32_t channel, mixer_limits_t *l)
+{
+  (void)m;
+  (void)channel;
+  l->mingain = -0xC0 * 8;               /* -96 dB */
+  l->maxgain = 0;
+  l->step = 8;                          /* 0.5 dB */
+}
+
+static void devices_set_up(void)
+{
+  memset(&audio, 0, sizeof audio);
+  audio.dev.type = HALDeviceType_Audio + HALDeviceAudio_AudC;
+  audio.dev.id = HALDeviceID_AudC_ES8316;
+  audio.dev.location = HALDeviceBus_Sys + HALDeviceSysBus_APB;
+  audio.dev.version = 3u << 16;
+  audio.dev.description = "ES8316 on RK3399 I2S";
+  audio.dev.activate = audio_activate;
+  audio.dev.deactivate = audio_deactivate;
+  audio.dev.reset = audio_reset;
+  audio.dev.sleep = audio_sleep;
+  audio.dev.device = -1;
+  audio.mixer = &mixer;
+  audio.channels_out = 1;
+  audio.pre_disable = audio_pre_disable;
+  audio.post_disable = audio_null;
+  audio.num_rates = NUM_RATES;
+  audio.rate_table = rates;
+  audio.set_rate = audio_set_rate;
+  audio.custom_dma_enable = audio_custom_dma_enable;
+  audio.flags = AudioFlag_Synchronous;
+  audio.min_buff_size = 256 * 4;
+
+  memset(&mixer, 0, sizeof mixer);
+  mixer.dev.type = HALDeviceType_Audio + HALDeviceAudio_Mixer;
+  mixer.dev.id = HALDeviceID_Mixer_ES8316;
+  mixer.dev.location = HALDeviceBus_Sys + HALDeviceSysBus_APB;
+  mixer.dev.version = 1u;               /* API 0.1 */
+  mixer.dev.description = "ES8316 mixer";
+  mixer.dev.activate = audio_activate;
+  mixer.dev.deactivate = audio_deactivate;
+  mixer.dev.reset = audio_reset;
+  mixer.dev.sleep = audio_sleep;
+  mixer.dev.device = -1;
+  mixer.ctrlr = &audio;
+  mixer.nchannels = 1;
+  mixer.get_features = mixer_features;
+  mixer.set_mix = mixer_set;
+  mixer.get_mix = mixer_get;
+  mixer.get_mix_limits = mixer_limits;
+}
+
+/* --- the module --------------------------------------------------------------------------------- */
+
+static _kernel_oserror error_none = { 0x81B50, "RKSound: this machine's HAL describes no I2S sound" };
+
+static volatile uint32_t *map(uint64_t base, long size, _kernel_oserror **e)
+{
+  long at = 0;
+  *e = _swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)base, size, &at);
+  return *e == NULL ? (volatile uint32_t *)(uintptr_t)at : NULL;
+}
+
+_kernel_oserror *rksound_init(const char *tail, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)tail;
+  (void)podule;
+  pw_saved = pw;
+  memset(&info, 0, sizeof info);
+  if (hal(EntryNo_HAL_Audio, HAL_AUDIO_INFO, (long)(uintptr_t)&info, 0, 0) != 1 ||
+      info.codec != HAL_AUDIO_CODEC_ES8316)
+    return &error_none;
+  if ((i2s = map(info.i2s_base, 0x1000, &e)) == NULL || (dma = map(info.dma_base, 0x4000, &e)) == NULL)
+    return e;
+  dma_ns = (dma_rd(PL330_CR0) & PL330_CR0_MGR_NS) != 0;
+  if ((e = _swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), (long)(KMAX * SLOT_SIZE + PROGRAM),
+                 4096L, 0L, &ring, &ring_phys)) != NULL)
+    return e;
+  program = ring + KMAX * SLOT_SIZE;
+  memset(ring, 0, KMAX * SLOT_SIZE + PROGRAM);
+  (void)hal(EntryNo_HAL_Audio, HAL_AUDIO_CLOCKS, 0, 0, 0);
+  codec_ok = es8316_start(codec_write, codec_delay, NULL, dac_volume(mix.gain));
+  say("RKSound: ES8316 on I2C bus %u at &%02X %s; I2S at &%lX, MCLK %u Hz, %u Hz; PL330 at "
+      "&%lX (%s), request %u, interrupt %u", (unsigned)info.codec_bus,
+      (unsigned)info.codec_address, codec_ok ? "set up" : "did not answer",
+      (unsigned long)info.i2s_base, (unsigned)info.mclk, RATE, (unsigned long)info.dma_base,
+      dma_ns ? "non-secure" : "secure", (unsigned)info.dma_request, (unsigned)info.dma_device);
+  if ((e = _swix(OS_Worker, _INR(0, 5) | _OUT(0), 3L, rksound_work_entry, pw, "RKSound", -1L,
+                 AUDIO_LEVEL, &worker)) != NULL)
+    goto fail;
+  if ((e = _swix(OS_ClaimDeviceVector, _INR(0, 2), (long)info.dma_device, rksound_irq_entry,
+                 pw)) != NULL)
+    goto fail;
+  vector_claimed = true;
+  hal(EntryNo_HAL_IRQEnable, (long)info.dma_device, 0, 0, 0);
+  devices_set_up();
+  if ((e = _swix(OS_Hardware, _IN(0) | _IN(8), &mixer, (long)OSHW_DeviceAdd)) != NULL)
+    goto fail;
+  mixer_added = true;
+  if ((e = _swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceAdd)) != NULL)
+    goto fail;
+  audio_added = true;
+  return NULL;
+
+fail:
+  if (mixer_added)
+    (void)_swix(OS_Hardware, _IN(0) | _IN(8), &mixer, (long)OSHW_DeviceRemove);
+  mixer_added = false;
+  if (vector_claimed)
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)info.dma_device, rksound_irq_entry,
+                pw);
+  vector_claimed = false;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  (void)_swix(PCI_RAMFree, _IN(0), ring);
+  ring = NULL;
+  return e;
+}
+
+_kernel_oserror *rksound_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  if (audio_added)
+    (void)_swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceRemove);
+  audio_added = false;
+  if (mixer_added)
+    (void)_swix(OS_Hardware, _IN(0) | _IN(8), &mixer, (long)OSHW_DeviceRemove);
+  mixer_added = false;
+  __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+  (void)futex_wait_while(&in_callback, 1u, 500);
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  do_stop();
+  if (codec_ok)
+    (void)es8316_stop(codec_write, NULL);
+  if (vector_claimed) {
+    hal(EntryNo_HAL_IRQDisable, (long)info.dma_device, 0, 0, 0);
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)info.dma_device, rksound_irq_entry,
+                pw);
+  }
+  vector_claimed = false;
+  if (ring != NULL)
+    (void)_swix(PCI_RAMFree, _IN(0), ring);
+  ring = NULL;
+  return NULL;
+}
+
+_kernel_oserror *rksound_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  stats_t s = stats;
+
+  (void)pw;
+  (void)cmd_no;
+  say("RKSound: codec %s; %s, %s; %u Hz, buffer %u bytes, ring %u periods; jack %s",
+      codec_ok ? "set up" : "not answering", running ? "running" : "stopped",
+      streaming ? "streaming" : "not streaming", RATE, (unsigned)buff_size, (unsigned)periods,
+      jack == 1 ? "plugged (speaker off)" : jack == 0 ? "empty (speaker on)" : "not looked at");
+  say("  periods played %u, filled %u; interrupts %llu, underruns %llu, skipped %llu",
+      (unsigned)done, (unsigned)produced, (unsigned long long)s.irqs,
+      (unsigned long long)s.underruns, (unsigned long long)s.skipped);
+  say("  ahead: least %u, most %u; starts %llu; DMA faults %llu (FSRC &%X, CSR &%08X, CPC &%08X)"
+      "; codec write errors %llu",
+      s.ahead_min == UINT32_MAX ? 0u : (unsigned)s.ahead_min, (unsigned)s.ahead_max,
+      (unsigned long long)s.starts, (unsigned long long)s.faults, (unsigned)s.last_fsrc,
+      dma != NULL ? (unsigned)dma_rd(PL330_CSR(CHANNEL)) : 0u,
+      dma != NULL ? (unsigned)dma_rd(PL330_CPC(CHANNEL)) : 0u,
+      (unsigned long long)s.codec_errors);
+  if (argc == 1 && strncmp(arg_string, "-reset", 6) == 0) {
+    memset(&stats, 0, sizeof stats);
+    stats.ahead_min = UINT32_MAX;
+  }
+  return NULL;
+}

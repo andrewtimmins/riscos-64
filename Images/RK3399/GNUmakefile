@@ -105,6 +105,22 @@ RKVIDEO  := ../../Sources/Video/HWSupport/RKVideo
 TRYBOOT  := ../../Sources/Programmer/TryBoot
 DESKTOP  := ../../Sources/Desktop/Desktop
 WAYLAND  := ../../Sources/Desktop/WaylandServer
+# 23/11/2026 (tpbp3): PCI's memory SWIs (PCI_RAMAlloc, contiguous and
+# uncached, no PCI bus), then USB with its EHCI and OHCI drivers for the
+# keyboard, touchpad and USB ports (Doc.Plans.PinebookPro M5).
+PCI      := ../../Sources/HWSupport/PCI
+USB      := ../../Sources/HWSupport/USB
+# The wireless chip on SDIO0 (DesignWare host, c.sdiodw).
+WIFI     := ../../Sources/Networking/WiFi
+# The battery, charger and power key (HAL_BMU), PortableHAL's SWIs.
+PORTABLE := ../../Sources/HWSupport/Portable
+# The sound system as on the Pi (Images.BCM2837), with RKSound (I2S1, the
+# ES8316 and the PL330, HAL_Audio) as its one controller in place of
+# HDMIAudio and BCMSound; SharedSound and SoundStream above it.
+SOUND    := ../../Sources/HWSupport/Sound
+SOUNDLIST := RKSound SoundDMA SoundControl SoundChannels SoundScheduler WaveSynth StringLib \
+             Percussion SharedSound SoundStream
+SOUNDMODS := $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)/$(WORK)/$(m))
 
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
@@ -123,8 +139,11 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug \
             $(DRAWFILE)/$(WORK)/DrawFile \
             $(INTERNET)/$(WORK)/Internet $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
+            $(PCI)/$(WORK)/PCI \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
             $(TRYBOOT)/$(WORK)/TryBootRK \
+            $(USB)/$(WORK)/USB $(WIFI)/$(WORK)/WiFi $(PORTABLE)/$(WORK)/Portable \
+            $(SOUNDMODS) \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
 COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $(TERRMGR) \
@@ -134,7 +153,8 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
               $(INTERNET) $(RESOLVER) $(MIMEMAP) $(FatFS) $(NTFS) $(ADFS) $(DEBUGGER) \
-              $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(TRYBOOT) $(DESKTOP) $(WAYLAND) $(HAL)
+              $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(TRYBOOT) $(DESKTOP) $(WAYLAND) \
+              $(PCI) $(USB) $(WIFI) $(PORTABLE) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 
 .PHONY: all components boot card clean
 
