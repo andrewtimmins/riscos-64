@@ -41,6 +41,7 @@ int HAL_VideoSetMode(uint32_t width, uint32_t height, uint32_t depth,
                      const hal_video_timing_t *timing, hal_video_t *v);
 int HAL_VideoSetBlank(uint32_t blank, uint32_t dpms);
 int HAL_VideoSetDAG(uint32_t dag, uint64_t physical);
+int HAL_VideoFlybackDevice(void);
 
 static unsigned failures, checks;
 static char     lastlog[512];
@@ -217,7 +218,7 @@ static void test_take(void)
   check(b.reserved == 2 && b.reserve[1].start == block && b.reserve[1].end == block + 0x1000000ull,
         "take: block reserved");
   check(v.width == 1920 && v.height == 1080 && v.depth == 32 && v.pitch == 7680 &&
-        v.order == 0 && v.size == 7680u * 1080u && v.shown_base == 0,
+        v.order == 0 && v.size == 2u * 7680u * 1080u && v.shown_base == 0,
         "take: 1920 x 1080 x 32, blue first (order 0)");
   check(R(VOP_LITTLE, VOP_WIN0_YRGB_MST) == (uint32_t)block, "take: VOP little shows the block");
   check(R(VOP_BIG, VOP_WIN0_YRGB_MST) == 0, "take: VOP big untouched");
@@ -246,7 +247,13 @@ static void test_take(void)
   }
   check(HAL_VideoSetMode(1920, 1080, 32, NULL, &v) == 1, "mode: back to 32");
   check(HAL_VideoSetDAG(0, block) == 1, "dag: bank at the block");
-  check(HAL_VideoSetDAG(0, block + 0x800000ull) == 0, "dag: no bank past the 32 bit half");
+  check(HAL_VideoSetDAG(0, block + 7680u * 1080u) == 1, "dag: the second bank, in the block");
+  check(HAL_VideoSetDAG(0, block + 0x900000ull) == 0, "dag: no bank running past the block");
+  check(HAL_VideoFlybackDevice() == 32 + 119 && (R(VOP_LITTLE, VOP_INTR_EN) & VOP_INTR_FS) != 0,
+        "flyback: VOP little's SPI 119, frame start on");
+  video_flyback_clear(32 + 119);
+  check((R(VOP_LITTLE, VOP_INTR_CLEAR) & (VOP_INTR_FS << 16 | VOP_INTR_FS)) ==
+        (VOP_INTR_FS << 16 | VOP_INTR_FS), "flyback: cleared at the VOP with its write-enable");
   check(HAL_VideoSetDAG(1, block) == 0, "dag: only VInit");
   check(HAL_VideoSetBlank(1, 0) == 1 &&
         (R(VOP_LITTLE, VOP_SYS_CTRL) & VOP_SYS_STANDBY) != 0, "blank via the HAL");
