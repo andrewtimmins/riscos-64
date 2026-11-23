@@ -64,6 +64,7 @@ PROCFS   := ../../Sources/FileSys/ProcFS
 FREE     := ../../Sources/Desktop/Free
 DEBUGGER := ../../Sources/Programmer/Debugger
 REMOTEDBG := ../../Sources/Programmer/RemoteDebug
+RGA       := ../../Sources/Video/HWSupport/RGA
 DHCP      := ../../Sources/Networking/DHCP
 BLUETOOTH := ../../Sources/HWSupport/Bluetooth
 VNCSERVER := ../../Sources/Networking/VNCServer
@@ -135,7 +136,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash \
             $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend \
-            $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(RKVIDEO)/$(WORK)/RKVideo \
+            $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(RKVIDEO)/$(WORK)/RKVideo $(RGA)/$(WORK)/RGA \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
             $(WIMP)/$(WORK)/Wimp $(DRAGASPR)/$(WORK)/DragASprite \
             $(DRAGANOBJ)/$(WORK)/DragAnObject $(TASKWIN)/$(WORK)/TaskWindow \
@@ -160,7 +161,7 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
               $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(FatFS) $(NTFS) $(ADFS) $(DEBUGGER) \
-              $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(TRYBOOT) $(DESKTOP) $(WAYLAND) \
+              $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RGA) $(TRYBOOT) $(DESKTOP) $(WAYLAND) \
               $(PCI) $(USB) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(CPUPERF) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 
 .PHONY: all components boot card clean

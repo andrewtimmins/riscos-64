@@ -43,6 +43,9 @@ int HAL_VideoSetBlank(uint32_t blank, uint32_t dpms);
 int HAL_VideoSetDAG(uint32_t dag, uint64_t physical);
 int HAL_VideoFlybackDevice(void);
 
+bool hal_initialised;
+uint64_t init_physical(uintptr_t a);
+uint64_t init_physical(uintptr_t a) { return (uint64_t)a; }
 static unsigned failures, checks;
 static char     lastlog[512];
 
@@ -261,6 +264,45 @@ static void test_take(void)
         (R(VOP_LITTLE, VOP_SYS_CTRL) & VOP_SYS_STANDBY) == 0, "unblank via the HAL");
 }
 
+/* The hardware pointer on window 2 (vop_cursor). */
+static void test_cursor(void)
+{
+  vop_found_t f;
+  uint32_t    ctrl;
+
+  uboot_lit(VOP_BIG, 0xF7800000u);
+  vop_probe(vop(VOP_BIG), &f);
+  W(VOP_BIG, VOP_REG_CFG_DONE, 0);
+  vop_cursor(vop(VOP_BIG), &f, 0x02100000u, 128u, 32, 32, 100, 200, true);
+  ctrl = R(VOP_BIG, VOP_WIN2_CTRL0);
+  check((ctrl & (VOP_WIN2_GATE | VOP_WIN2_AREA0_EN)) == (VOP_WIN2_GATE | VOP_WIN2_AREA0_EN),
+        "cursor: window 2 gated in, area 0 on");
+  check(((ctrl >> VOP_WIN2_FORMAT_SHIFT) & 3u) == VOP_FORMAT_ARGB8888 && (ctrl & VOP_WIN2_RB_SWAP) == 0,
+        "cursor: ARGB8888, no swap");
+  check(R(VOP_BIG, VOP_WIN2_MST0) == 0x02100000u, "cursor: its picture");
+  check((R(VOP_BIG, VOP_WIN2_VIR0_1) & 0x1FFFu) == 32u, "cursor: 32 words a row");
+  check(R(VOP_BIG, VOP_WIN2_DSP_INFO0) == (31u | 31u << 16), "cursor: 32 by 32");
+  check(R(VOP_BIG, VOP_WIN2_DSP_ST0) == ((f.hact_start + 100u) | (f.vact_start + 200u) << 16),
+        "cursor: placed from the active area's start");
+  check(R(VOP_BIG, VOP_WIN2_SRC_ALPHA) == VOP_ALPHA_SRC_PERPIX &&
+        R(VOP_BIG, VOP_WIN2_DST_ALPHA) == VOP_ALPHA_DST_INVSRC, "cursor: per-pixel alpha over window 0");
+  check(R(VOP_BIG, VOP_REG_CFG_DONE) == 1u, "cursor: registers loaded at the next frame");
+  /* Off the top left: the picture starts further in. */
+  vop_cursor(vop(VOP_BIG), &f, 0x02100000u, 128u, 32, 32, -5, -3, true);
+  check(R(VOP_BIG, VOP_WIN2_MST0) == 0x02100000u + 3u * 128u + 5u * 4u, "cursor: off the top left, skipped in");
+  check(R(VOP_BIG, VOP_WIN2_DSP_INFO0) == (26u | 28u << 16), "cursor: off the top left, smaller");
+  check(R(VOP_BIG, VOP_WIN2_DSP_ST0) == (f.hact_start | f.vact_start << 16), "cursor: at the corner");
+  /* Off the bottom right. */
+  vop_cursor(vop(VOP_BIG), &f, 0x02100000u, 128u, 32, 32, (int32_t)f.panel_width - 10,
+             (int32_t)f.panel_height - 4, true);
+  check(R(VOP_BIG, VOP_WIN2_DSP_INFO0) == (9u | 3u << 16), "cursor: off the bottom right, cut");
+  /* Hidden. */
+  vop_cursor(vop(VOP_BIG), &f, 0x02100000u, 128u, 32, 32, 10, 10, false);
+  check((R(VOP_BIG, VOP_WIN2_CTRL0) & VOP_WIN2_AREA0_EN) == 0, "cursor: hidden, area off");
+  vop_cursor(vop(VOP_BIG), &f, 0x02100000u, 128u, 32, 32, 5000, 10, true);
+  check((R(VOP_BIG, VOP_WIN2_CTRL0) & VOP_WIN2_AREA0_EN) == 0, "cursor: wholly off the panel, off");
+}
+
 static void test_none(void)
 {
   board_t     b;
@@ -300,6 +342,7 @@ int main(void)
   test_show();
   test_take();
   test_none();
+  test_cursor();
   printf("voptest: %u checks, %u failed\n", checks, failures);
   return failures != 0;
 }
