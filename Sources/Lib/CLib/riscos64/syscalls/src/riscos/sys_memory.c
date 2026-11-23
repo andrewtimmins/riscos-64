@@ -168,8 +168,54 @@ static long dont_need(unsigned long at, unsigned long length)
 /* memfd_create: a file in /dev/shm (RAMFS, in memory), made, unlinked and
  * given back, as shared anonymous memory is above: an object nobody can
  * name, as Linux's is.  MFD_CLOEXEC is honoured; MFD_ALLOW_SEALING is
- * accepted, and sealing itself (F_ADD_SEALS) refused, which programs that
- * ask for it (libwayland, Wayland clients) tolerate (Doc.Plans.Wayland 4). */
+ * honoured as far as recording seals (below) goes. */
+/* Seals (F_ADD_SEALS, F_GET_SEALS), kept here per descriptor of a memfd:
+ * recorded and given back, as Linux does, not enforced by the kernel.
+ * Clients seal their own buffers before passing them to a compositor;
+ * foot treats a refused seal as fatal ("failed to seal SHM backing
+ * memory file: Invalid argument", and Neovim's window went with it,
+ * 23/11/2026).  A memfd made without MFD_ALLOW_SEALING has F_SEAL_SEAL,
+ * as on Linux; any other file takes no seals (EINVAL). */
+#define SEALED_MAX 64
+static struct { int fd; unsigned seals; } sealed[SEALED_MAX];
+static volatile int sealed_lock;
+
+static void seal_note(long fd, unsigned seals)
+{
+	int free_at = -1;
+
+	while (__atomic_exchange_n(&sealed_lock, 1, __ATOMIC_ACQUIRE)) ;
+	for (int i = 0; i < SEALED_MAX; i++) {
+		if (sealed[i].fd == (int)fd + 1) { free_at = i; break; }
+		if (free_at < 0 && sealed[i].fd == 0) free_at = i;
+	}
+	if (free_at >= 0) { sealed[free_at].fd = (int)fd + 1; sealed[free_at].seals = seals; }
+	__atomic_store_n(&sealed_lock, 0, __ATOMIC_RELEASE);
+}
+
+hidden long __riscos_seals(long fd, long command, long argument)
+{
+	long answer = -EINVAL;
+
+	while (__atomic_exchange_n(&sealed_lock, 1, __ATOMIC_ACQUIRE)) ;
+	for (int i = 0; i < SEALED_MAX; i++)
+		if (sealed[i].fd == (int)fd + 1) {
+			if (command == F_GET_SEALS)
+				answer = (long)sealed[i].seals;
+			else if (sealed[i].seals & F_SEAL_SEAL)
+				answer = -EPERM;
+			else {
+				sealed[i].seals |= (unsigned)argument &
+				                   (F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE |
+				                    F_SEAL_FUTURE_WRITE);
+				answer = 0;
+			}
+			break;
+		}
+	__atomic_store_n(&sealed_lock, 0, __ATOMIC_RELEASE);
+	return answer;
+}
+
 static long memfd(const char *what, unsigned flags)
 {
 	static volatile int made;
@@ -192,6 +238,7 @@ static long memfd(const char *what, unsigned flags)
 		if (fd != -EEXIST || tries == 16) return fd == -EEXIST ? -ENOMEM : fd;
 	}
 	(void)__riscos_sys_dir(SYS_unlinkat, AT_FDCWD, (long)name, 0, 0, 0, 0);
+	seal_note(fd, (flags & MFD_ALLOW_SEALING) ? 0u : (unsigned)F_SEAL_SEAL);
 	return fd;
 }
 
