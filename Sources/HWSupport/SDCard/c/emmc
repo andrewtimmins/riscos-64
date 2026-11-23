@@ -1,0 +1,296 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The eMMC as U-Boot left it, read only (Doc.Plans.PinebookPro 5 and Q4):
+ * the RK3399's Arasan SDHCI 5.1 (&FE330000) with the Pinebook Pro's eMMC,
+ * which holds Andy's Armbian and is never written.
+ *
+ * Nothing about the bus is changed: not the clock, not the bus width, not
+ * the speed mode, and not the Rockchip eMMC PHY (whose settings for
+ * U-Boot's HS200 are not facts held here).  The controller is not reset.
+ * U-Boot brought the card up (CMD1, CMD2, CMD3 with relative address 1,
+ * CMD7, its EXT_CSD switches) and left it selected, in the transfer
+ * state; this checks that with CMD13, reads the EXT_CSD (CMD8) for the
+ * size, and then reads sectors with CMD17 and CMD18 through the buffer
+ * port, with the controller's automatic CMD12.
+ *
+ * It will not go on if the card's clock is off (U-Boot never touched it:
+ * the eMMC switched off, or a U-Boot without eMMC), if CMD13 is not
+ * answered or the card is not in the transfer state, or if the EXT_CSD
+ * says something other than the user area is being accessed (moving it
+ * would be a write to the card's configuration).  Each refusal says
+ * why.  No command that writes is ever sent: there is no write path.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "sd.h"
+#include "sdhci.h"
+#include "string.h"
+
+#ifdef EMMC_HOST_TEST
+uint32_t emmc_test_read(unsigned at);
+void     emmc_test_write(unsigned at, uint32_t value);
+long     emmc_test_now_cs(void);
+#define rd(at)     emmc_test_read(at)
+#define wr(at, v)  emmc_test_write((at), (v))
+#define now_cs()   emmc_test_now_cs()
+#else
+static volatile uint8_t *regs;
+
+static inline uint32_t rd(unsigned at)
+{
+  return *(const volatile uint32_t *)(regs + at);
+}
+
+static inline void wr(unsigned at, uint32_t value)
+{
+  *(volatile uint32_t *)(regs + at) = value;
+}
+
+static long now_cs(void)
+{
+  uint64_t f, c;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(c) : : "memory");
+  return f >= 100u ? (long)(c / (f / 100u)) : 0;
+}
+#endif
+
+#define EMMC_RCA          (1u << 16)    /* U-Boot's for every eMMC (mmc_complete_op_cond) */
+#define CMD_SEND_EXT_CSD  8u
+#define R1_STATE(r)       (((r) >> 9) & 0xFu)
+#define R1_STATE_TRAN     4u
+#define R1_ERRORS         0xFDF90008u   /* the R1 error bits (JEDEC 84-B51 6.13) */
+#define EXT_CSD_PART_CONFIG 179u
+#define EXT_CSD_SEC_COUNT   212u
+#define EXT_CSD_REV         192u
+#define EXT_CSD_CARD_TYPE   196u
+#define EXT_CSD_HS_TIMING   185u
+#define EXT_CSD_BUS_WIDTH   183u
+#define WAIT_CS           10u
+#define DATA_CS           100u
+#define MAX_BLOCKS        256u
+
+#define R48    (CMDTM_RSPNS_48 | CMDTM_CRCCHK_EN | CMDTM_IXCHK_EN)
+
+static emmc_t card;
+
+const char *emmc_why;
+
+static _kernel_oserror refused  = { 0x4F8, "eMMC: not left ready by U-Boot" };
+static _kernel_oserror timedout = { 0x4F9, "eMMC: the controller did not answer" };
+static _kernel_oserror bad_read = { 0x4FA, "eMMC: a read failed" };
+
+static bool wait_for(unsigned at, uint32_t bits, bool set, unsigned cs)
+{
+  long start = now_cs();
+
+  for (;;) {
+    uint32_t v = rd(at) & bits;
+    if (set ? v != 0 : v == 0)
+      return true;
+    if ((unsigned long)(now_cs() - start) > cs)
+      return false;
+  }
+}
+
+static uint32_t wait_int(uint32_t wanted, unsigned cs)
+{
+  long     start = now_cs();
+  uint32_t s;
+
+  for (;;) {
+    s = rd(SDHCI_INTERRUPT);
+    if ((s & (wanted | INT_ERR)) != 0)
+      return s;
+    if ((unsigned long)(now_cs() - start) > cs)
+      return s;
+  }
+}
+
+/* The CMD and DAT lines back to rest after an error (the software resets
+ * of the command and data circuits only; the card and its clock are not
+ * touched). */
+static void recover(void)
+{
+  wr(SDHCI_CONTROL1, rd(SDHCI_CONTROL1) | CONTROL1_SRST_CMD | CONTROL1_SRST_DATA);
+  (void)wait_for(SDHCI_CONTROL1, CONTROL1_SRST_CMD | CONTROL1_SRST_DATA, false, WAIT_CS);
+  wr(SDHCI_INTERRUPT, INT_ALL);
+}
+
+static _kernel_oserror *command(unsigned index, uint32_t arg, uint32_t flags, uint32_t *r1)
+{
+  uint32_t s;
+
+  if (!wait_for(SDHCI_STATUS, STATUS_CMD_INHIBIT, false, WAIT_CS) ||
+      ((flags & CMDTM_ISDATA) != 0 && !wait_for(SDHCI_STATUS, STATUS_DAT_INHIBIT, false, WAIT_CS))) {
+    emmc_why = "the controller stayed busy";
+    return &timedout;
+  }
+  wr(SDHCI_INTERRUPT, INT_ALL);
+  wr(SDHCI_ARG1, arg);
+  wr(SDHCI_CMDTM, CMDTM_INDEX(index) | flags);
+  s = wait_int(INT_CMD_DONE, WAIT_CS);
+  if ((s & INT_CMD_DONE) == 0 || (s & INT_ERROR_MASK) != 0) {
+    emmc_why = (s & INT_CTO_ERR) != 0 ? "no response" : "a bad response";
+    recover();
+    return (s & INT_CMD_DONE) == 0 && (s & INT_ERR) == 0 ? &timedout : &refused;
+  }
+  wr(SDHCI_INTERRUPT, INT_CMD_DONE);
+  if (r1 != NULL)
+    *r1 = rd(SDHCI_RESP0);
+  return NULL;
+}
+
+/* Blocks of 512 bytes from the card into to (word aligned), one command. */
+static _kernel_oserror *read_blocks(unsigned index, uint32_t arg, uint32_t count, uint32_t *to)
+{
+  bool             multi = count > 1;
+  _kernel_oserror *e;
+  uint32_t         s, r1 = 0;
+
+  wr(SDHCI_BLKSIZECNT, 512u | (count << 16));
+  e = command(index, arg,
+              R48 | CMDTM_ISDATA | CMDTM_DAT_DIR_READ |
+              (multi ? CMDTM_MULTI_BLOCK | CMDTM_BLKCNT_EN | CMDTM_AUTO_CMD12 : 0u), &r1);
+  if (e != NULL)
+    return e;
+  if ((r1 & R1_ERRORS) != 0) {
+    emmc_why = "the card reported an error in its status";
+    recover();
+    return &bad_read;
+  }
+  for (uint32_t b = 0; b < count; b++) {
+    s = wait_int(INT_READ_RDY, DATA_CS);
+    if ((s & INT_READ_RDY) == 0 || (s & INT_ERROR_MASK) != 0) {
+      emmc_why = (s & INT_DCRC_ERR) != 0 ? "a data CRC error"
+               : (s & INT_DTO_ERR) != 0 ? "a data timeout" : "no data";
+      recover();
+      return &bad_read;
+    }
+    wr(SDHCI_INTERRUPT, INT_READ_RDY);
+    for (unsigned w = 0; w < 128u; w++)
+      *to++ = rd(SDHCI_DATA);
+  }
+  s = wait_int(INT_DATA_DONE, DATA_CS);
+  if ((s & INT_DATA_DONE) == 0 || (s & INT_ERROR_MASK) != 0) {
+    emmc_why = "the transfer did not complete";
+    recover();
+    return &bad_read;
+  }
+  wr(SDHCI_INTERRUPT, INT_ALL);
+  return NULL;
+}
+
+_kernel_oserror *emmc_adopt(uint64_t at)
+{
+  static uint32_t ext[128];
+  const uint8_t  *x = (const uint8_t *)ext;
+  uint32_t        clock, r1 = 0;
+  _kernel_oserror *e;
+
+#ifndef EMMC_HOST_TEST
+  regs = (volatile uint8_t *)(uintptr_t)at;
+#else
+  (void)at;
+#endif
+  memset(&card, 0, sizeof card);
+  emmc_why = NULL;
+  clock = rd(SDHCI_CONTROL1);
+  card.control0 = rd(SDHCI_CONTROL0);
+  card.control1 = clock;
+  if ((clock & CONTROL1_CLK_INTLEN) == 0 || (clock & CONTROL1_CLK_STABLE) == 0 ||
+      (clock & CONTROL1_CLK_EN) == 0) {
+    emmc_why = "the card's clock is off (U-Boot did not bring the eMMC up)";
+    return &refused;
+  }
+  /* Status reported in INTERRUPT, nothing on the interrupt line. */
+  wr(SDHCI_IRPT_MASK, INT_ALL);
+  wr(SDHCI_IRPT_EN, 0);
+  wr(SDHCI_INTERRUPT, INT_ALL);
+
+  if ((e = command(CMD_SEND_STATUS, EMMC_RCA, R48, &r1)) != NULL) {
+    emmc_why = "CMD13 to relative address 1 was not answered";
+    return e;
+  }
+  card.state = R1_STATE(r1);
+  if (card.state != R1_STATE_TRAN) {
+    emmc_why = "the card is not in the transfer state";
+    return &refused;
+  }
+  if ((e = read_blocks(CMD_SEND_EXT_CSD, 0, 1, ext)) != NULL) {
+    emmc_why = "the EXT_CSD could not be read";
+    return e;
+  }
+  card.part_config = x[EXT_CSD_PART_CONFIG];
+  if ((card.part_config & 7u) != 0) {
+    emmc_why = "the card is set to access a boot or general partition, not the user area";
+    return &refused;
+  }
+  card.sectors = (uint64_t)x[EXT_CSD_SEC_COUNT] | ((uint64_t)x[EXT_CSD_SEC_COUNT + 1] << 8) |
+                 ((uint64_t)x[EXT_CSD_SEC_COUNT + 2] << 16) |
+                 ((uint64_t)x[EXT_CSD_SEC_COUNT + 3] << 24);
+  card.ext_csd_rev = x[EXT_CSD_REV];
+  card.hs_timing = x[EXT_CSD_HS_TIMING];
+  card.bus_width = x[EXT_CSD_BUS_WIDTH];
+  if (card.sectors == 0) {
+    emmc_why = "the EXT_CSD gives no size";
+    return &refused;
+  }
+  card.present = true;
+  return NULL;
+}
+
+const emmc_t *emmc_card(void)
+{
+  return &card;
+}
+
+_kernel_oserror *emmc_read(uint64_t sector, uint32_t count, void *to)
+{
+  static uint32_t bounce[128];
+  uint8_t        *at = to;
+
+  if (!card.present)
+    return &refused;
+  if (sector + count > card.sectors || sector + count < sector) {
+    emmc_why = "past the end";
+    return &bad_read;
+  }
+  while (count > 0) {
+    uint32_t         n = count < MAX_BLOCKS ? count : MAX_BLOCKS;
+    bool             aligned = ((uintptr_t)at & 3u) == 0;
+    _kernel_oserror *e;
+
+    if (!aligned)
+      n = 1;
+    e = read_blocks(n > 1 ? CMD_READ_MULTIPLE : CMD_READ_SINGLE, (uint32_t)sector, n,
+                    aligned ? (uint32_t *)(void *)at : bounce);
+    if (e != NULL)
+      return e;
+    if (!aligned)
+      memcpy(at, bounce, 512u);
+    sector += n;
+    count -= n;
+    at += n * 512u;
+  }
+  return NULL;
+}

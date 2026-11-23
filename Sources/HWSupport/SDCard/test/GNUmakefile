@@ -12,22 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# SDCard's host test: c.dwmmc (the RK3399's SD slot) against a model of
-# the DesignWare controller with an SD card behind it.
+# SDCard's host tests: c.dwmmc (the RK3399's SD slot) against a model of
+# the DesignWare controller with an SD card behind it, and c.emmc (the
+# eMMC as U-Boot left it, read only) against a model SDHCI and eMMC.
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -DDWMMC_HOST_TEST
 
-all: work/dwmmctest
+all: work/dwmmctest work/emmctest
 	./work/dwmmctest
+	./work/emmctest
 
 work/inc:
 	@mkdir -p work/inc
-	@for h in dwmmc sd sdcard; do ln -sf "$$(cd .. && pwd)/h/$$h" work/inc/$$h.h; done
+	@for h in dwmmc sd sdcard sdhci; do ln -sf "$$(cd .. && pwd)/h/$$h" work/inc/$$h.h; done
 	@ln -sf "$$(pwd)/stub-kernel.h" work/inc/kernel.h
 
 work/dwmmctest: dwmmctest.c ../c/dwmmc ../h/dwmmc ../h/sd ../h/sdcard | work/inc
 	$(CC) $(CFLAGS) -o $@ dwmmctest.c -x c ../c/dwmmc -x none
+
+work/emmctest: emmctest.c ../c/emmc ../h/sdhci ../h/sd ../h/sdcard | work/inc
+	$(CC) $(CFLAGS) -DEMMC_HOST_TEST -o $@ emmctest.c -x c ../c/emmc -x none
 
 clean:
 	rm -rf work
