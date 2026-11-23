@@ -138,6 +138,9 @@ $(WORK)/dropbearkey,e1f: $(DB_BUILD)/dropbearkey
 $(OS_BUILD)/Makefile: | $(SDK_LIBC)
 	rm -rf $(OS_BUILD)
 	@mkdir -p $(OS_BUILD)
+	@# A fresh checkout's times are the checkout's: configure refuses to run
+	@# if m4/openssh.m4 looks newer than it ("run autoreconf"), 23/11/2026.
+	touch $(HERE)/upstream/openssh/configure
 	cd $(OS_BUILD) && $(HERE)/upstream/openssh/configure $(OS_CONFIGURE) CC="$(SDKCC)" \
 	    CFLAGS="-O2" > configure.log 2>&1
 
