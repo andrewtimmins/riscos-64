@@ -27,7 +27,7 @@ include ../../../Tools/mk/aarch64.mk
 KERNELLIB := ../../Lib/KernelLib
 WORK      := work
 OBJ       := $(WORK)/o
-SOURCES   := wpacrypto supplicant
+SOURCES   := wpacrypto supplicant p256 sae
 OBJECTS   := $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 

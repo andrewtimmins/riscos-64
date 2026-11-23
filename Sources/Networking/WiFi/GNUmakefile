@@ -33,7 +33,7 @@ SOURCES  := module sdio sdiodw chip bcdc scan join dci known networks watch
 # The host supplicant, Networking.Supplicant: no Broadcom's, compiled in as
 # any Wi-Fi driver may (its h files linked into work/inc with the rest).
 SUPP     := ../Supplicant
-SUPP_SOURCES := supplicant wpacrypto
+SUPP_SOURCES := supplicant wpacrypto p256 sae
 OBJECTS  := $(OBJ)/WiFiHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(addprefix $(OBJ)/supp-,$(addsuffix .o,$(SUPP_SOURCES))) $(OBJ)/resources.s.o
 

@@ -15,6 +15,8 @@
 # The supplicant's host tests, built for this computer and run:
 #   supptest   c.wpacrypto against its standards' vectors; c.supplicant
 #              against a fake access point (4-way and group key handshakes)
+#   saetest    c.p256 and c.sae against RFC 9380's and IEEE's vectors and
+#              an independent Python implementation; SAE exchanges
 #
 #   gmake          build and run
 
@@ -22,15 +24,20 @@ CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 SRC     := ..
 
-all: work/supptest
+all: work/supptest work/saetest
 	./work/supptest
+	./work/saetest
 
-work/inc:
+.PHONY: links
+links:
 	@mkdir -p work/inc
 	@for h in ../h/*; do ln -sf "$$(cd .. && pwd)/h/$$(basename $$h)" work/inc/$$(basename $$h).h; done
 
-work/supptest: supptest.c $(SRC)/c/supplicant $(SRC)/c/wpacrypto $(wildcard $(SRC)/h/*) | work/inc
-	$(CC) $(CFLAGS) -o $@ supptest.c -x c $(SRC)/c/supplicant $(SRC)/c/wpacrypto -x none
+work/supptest: supptest.c $(SRC)/c/supplicant $(SRC)/c/sae $(SRC)/c/p256 $(SRC)/c/wpacrypto $(wildcard $(SRC)/h/*) | links
+	$(CC) $(CFLAGS) -o $@ supptest.c -x c $(SRC)/c/supplicant $(SRC)/c/sae $(SRC)/c/p256 $(SRC)/c/wpacrypto -x none
+
+work/saetest: saetest.c $(SRC)/c/sae $(SRC)/c/p256 $(SRC)/c/wpacrypto $(wildcard $(SRC)/h/*) | links
+	$(CC) $(CFLAGS) -o $@ saetest.c -x c $(SRC)/c/sae $(SRC)/c/p256 $(SRC)/c/wpacrypto -x none
 
 clean:
 	rm -rf work

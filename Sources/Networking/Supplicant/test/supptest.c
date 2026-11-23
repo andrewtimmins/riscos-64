@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "sae.h"
 #include "supplicant.h"
 #include "wpacrypto.h"
 
@@ -220,7 +221,38 @@ static void t_done(void *ctx, bool ok, const char *why)
   snprintf(out.why, sizeof out.why, "%s", why);
 }
 
-static const supp_driver_t drv = { NULL, t_send, t_key, t_random, t_log, t_done };
+static struct {
+  unsigned trans, status, count;
+  uint8_t  body[128];
+  size_t   len;
+} auth;
+
+static int t_auth(void *ctx, const uint8_t addr[6], unsigned transaction, unsigned status,
+                  const uint8_t *body, size_t len)
+{
+  (void)ctx;
+  check(memcmp(addr, AP, 6) == 0, "an SAE frame goes to the AP");
+  auth.trans = transaction;
+  auth.status = status;
+  memcpy(auth.body, body, len);
+  auth.len = len;
+  auth.count++;
+  return 0;
+}
+
+static bool t_rand_any(void *ctx, uint8_t *o, size_t n)
+{
+  static uint32_t x = 12345;
+  (void)ctx;
+  for (size_t i = 0; i < n; i++) {
+    x = x * 1103515245u + 12345u;
+    o[i] = (uint8_t)(x >> 16);
+  }
+  return true;
+}
+
+static const supp_driver_t drv = { NULL, t_send, t_key, t_random, t_log, t_done, t_auth };
+static const supp_driver_t drv_sae = { NULL, t_send, t_key, t_rand_any, t_log, t_done, t_auth };
 
 /* The AP's side, built from the standard with the primitives only. */
 static void ap_ptk(const uint8_t pmk[32], unsigned akm, uint8_t ptk[48])
@@ -471,6 +503,71 @@ static void test_rsne(void)
   check(supp_rsne(&r, true, false, &akm, own) == 0, "SAE without PMF is never offered");
 }
 
+/* WPA3: SAE through the supplicant against an AP of c.sae's own, then the
+ * 4-way with AKM 8 on the PMK both made. */
+static void test_sae(bool h2e, bool wrong)
+{
+  supp_t       s;
+  sae_t        ap;
+  p256_point_t pt;
+  uint8_t      commit[SAE_COMMIT_LEN], confirm[SAE_CONFIRM_LEN], f[128];
+  char         what[120];
+  const char  *name = h2e ? "SAE hash-to-element" : "SAE hunting-and-pecking";
+
+  memset(&out, 0, sizeof out);
+  memset(&auth, 0, sizeof auth);
+  supp_init(&s, &drv_sae);
+  snprintf(what, sizeof what, "%s: the commit is sent, status %u", name, h2e ? 126u : 0u);
+  check(supp_sae_start(&s, STA, AP, (const uint8_t *)"Home", 4, "correct horse", h2e) &&
+        auth.trans == 1 && auth.status == (h2e ? 126u : 0u) && auth.len == SAE_COMMIT_LEN, what);
+  if (h2e) {
+    sae_derive_pt((const uint8_t *)"Home", 4, wrong ? "wrong horse" : "correct horse", NULL, &pt);
+    sae_set_pt(&ap, AP, STA, &pt);
+  } else {
+    sae_set_password(&ap, AP, STA, wrong ? "wrong horse" : "correct horse", NULL);
+  }
+  check(sae_commit(&ap, t_rand_any, NULL, commit), "the AP commits");
+  check(sae_process_commit(&ap, auth.body, auth.len) == SAE_STATUS_SUCCESS,
+        "the AP takes our commit");
+  supp_sae_receive(&s, AP, 1, h2e ? 126u : 0u, commit, sizeof commit);
+  check(auth.trans == 2 && auth.len == SAE_CONFIRM_LEN && supp_sae_state(&s) == SUPP_SAE_CONFIRMED,
+        "the AP's commit answered with our confirm");
+  if (wrong) {
+    check(!sae_check_confirm(&ap, auth.body, auth.len), "wrong password: the AP refuses our confirm");
+    check(sae_confirm(&ap, confirm), "the AP confirms anyway");
+    supp_sae_receive(&s, AP, 2, 0, confirm, sizeof confirm);
+    check(supp_sae_state(&s) == SUPP_SAE_FAILED && out.done && !out.ok && supp_sae_pmk(&s) == NULL,
+          "and we refuse its confirm: no PMK, the join fails");
+    return;
+  }
+  check(sae_check_confirm(&ap, auth.body, auth.len), "the AP accepts our confirm");
+  check(sae_confirm(&ap, confirm), "the AP confirms");
+  supp_sae_receive(&s, AP, 2, 0, confirm, sizeof confirm);
+  snprintf(what, sizeof what, "%s: accepted, the PMK is the AP's", name);
+  check(supp_sae_state(&s) == SUPP_SAE_ACCEPTED && supp_sae_pmk(&s) != NULL &&
+        memcmp(supp_sae_pmk(&s), ap.pmk, 32) == 0 && out.done && out.ok, what);
+  /* The 4-way on it, AKM 8. */
+  {
+    supp_rsn_t r;
+    uint8_t    own[40], ptk[48], mic[16];
+    unsigned   akm = 0;
+    size_t     n, len;
+    supp_parse_rsne(AP_RSNE_SAE, sizeof AP_RSNE_SAE, &r);
+    n = supp_rsne(&r, true, true, &akm, own);
+    for (unsigned i = 0; i < 32; i++)
+      ANONCE[i] = (uint8_t)(0xA0 + i % 16);
+    memset(&out, 0, sizeof out);
+    supp_start(&s, STA, AP, supp_sae_pmk(&s), akm, own, n, AP_RSNE_SAE, sizeof AP_RSNE_SAE);
+    len = ap_frame(f, 0x0008 | 0x0080, akm, 1, ANONCE, NULL, 0, NULL);
+    supp_receive(&s, AP, f, len);
+    memcpy(SNONCE, out.frame + 17, 32);             /* whatever it chose */
+    ap_ptk(ap.pmk, akm, ptk);
+    ap_mic(ptk, akm, out.frame, out.len, mic);
+    check(out.sent == 1 && memcmp(mic, out.frame + 81, 16) == 0,
+          "the 4-way's message 2 on the SAE PMK has the MIC the AP works out");
+  }
+}
+
 int main(int argc, char **argv)
 {
   verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
@@ -496,6 +593,9 @@ int main(int argc, char **argv)
     supp_receive(&s, AP, f, len);
     check(out.sent == 0 && out.done && !out.ok, "no random source: no message 2, the join fails");
   }
+  test_sae(false, false);
+  test_sae(true, false);
+  test_sae(true, true);
   printf("supptest: %u checks, %u failed\n", checks, failed);
   return failed != 0;
 }
