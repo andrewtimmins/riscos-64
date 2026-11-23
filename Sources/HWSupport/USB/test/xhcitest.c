@@ -40,12 +40,14 @@
 static uint32_t reg[REGS_WORDS];
 static int      port_speed = -1;        /* XHCI_SPEED_ on port 1, -1 none */
 static bool     usb3_connected;
+static bool     usb3_warm_fails;        /* a warm reset leaves port 2's link in SS.Inactive */
+static unsigned usb3_hot_resets, usb3_warm_resets;
 
 typedef struct {
   bool     used;
   uint32_t deq;                         /* bus of the next TRB */
   uint32_t cycle;
-  unsigned type, mps, interval;
+  unsigned type, mps, interval, burst, esit;
   unsigned toggle;
   bool     halted, stopped;
   unsigned trb_done;                    /* bytes of the current TRB already moved */
@@ -90,7 +92,7 @@ static void ports_reset(void)
       (port_speed >= 0 ? XHCI_PS_CCS | XHCI_PS_CSC : 0u);
   reg[(OPB + XHCI_PORTSC(2)) / 4] = XHCI_PS_PP |
       (usb3_connected ? XHCI_PS_CCS | XHCI_PS_PED | XHCI_PS_CSC |
-                        (XHCI_SPEED_SUPER << 10) : 0u);
+                        (XHCI_SPEED_SUPER << 10) : (uint32_t)USB_SS_LINK_RX_DETECT << 5);
 }
 
 static void event(uint32_t ptr, unsigned cc, unsigned residue, unsigned type, unsigned slot,
@@ -129,6 +131,8 @@ static void ep_from(mep_t *e, const uint32_t *w)
   e->interval = (w[0] >> 16) & 0xFFu;
   e->type = (w[1] >> 3) & 7u;
   e->mps = w[1] >> 16;
+  e->burst = (w[1] >> 8) & 0xFFu;
+  e->esit = w[4] >> 16;
   e->deq = w[2] & ~0xFu;
   e->cycle = w[2] & 1u;
   e->toggle = 0;
@@ -407,7 +411,7 @@ void xhci_model_write(unsigned at, uint32_t v)
     reg[at / 4] &= ~(v & (XHCI_STS_HSE | XHCI_STS_EINT | XHCI_STS_PCD));
     return;
   }
-  if (at == OPB + XHCI_PORTSC(1) || at == OPB + XHCI_PORTSC(2)) {
+  if (at == OPB + XHCI_PORTSC(1)) {
     uint32_t old = reg[at / 4];
     uint32_t keep = old & ~(XHCI_PS_CHANGES | XHCI_PS_PR);
     keep &= ~(v & XHCI_PS_CHANGES);
@@ -417,8 +421,38 @@ void xhci_model_write(unsigned at, uint32_t v)
     if ((v & XHCI_PS_PR) != 0 && (old & XHCI_PS_CCS) != 0) {
       keep |= XHCI_PS_PED | XHCI_PS_PRC;
       keep = (keep & ~(0xFu << 10)) | ((uint32_t)port_speed << 10);
-      if (at == OPB + XHCI_PORTSC(2))
-        check(false, "a USB 3 port is not reset with PR");
+    }
+    if ((v & XHCI_PS_WPR) != 0)
+      check(false, "a USB 2 port is never warm reset");
+    reg[at / 4] = keep | (v & XHCI_PS_PP) | (old & XHCI_PS_PP);
+    return;
+  }
+  if (at == OPB + XHCI_PORTSC(2)) {
+    /* The USB 3 port (xHCI 4.19.1.2): PED is cleared by software only by
+     * writing 1; a hot reset (PR) keeps a trained link in U0; a warm
+     * reset (WPR) trains it again, setting WRC and PRC, unless the test
+     * says it stays stuck; a write of PR to a port whose link is not U0
+     * is not what the driver should do. */
+    uint32_t old = reg[at / 4];
+    uint32_t keep = old & ~(XHCI_PS_CHANGES | XHCI_PS_PR | XHCI_PS_WPR);
+    keep |= old & XHCI_PS_CHANGES & ~v;
+    if ((v & XHCI_PS_PED) != 0)
+      keep &= ~XHCI_PS_PED;
+    if ((v & XHCI_PS_PR) != 0) {
+      usb3_hot_resets++;
+      if (XHCI_PS_PLS(old) != USB_SS_LINK_U0 || (old & XHCI_PS_PED) == 0)
+        check(false, "a hot reset only on a USB 3 link that is up");
+      keep |= XHCI_PS_PRC;
+    }
+    if ((v & XHCI_PS_WPR) != 0) {
+      usb3_warm_resets++;
+      keep &= ~(XHCI_PS_CAS | (0xFu << 5) | (0xFu << 10) | XHCI_PS_CCS | XHCI_PS_PED);
+      if (usb3_connected && !usb3_warm_fails)
+        keep |= XHCI_PS_CCS | XHCI_PS_PED | ((uint32_t)USB_SS_LINK_U0 << 5) |
+                (XHCI_SPEED_SUPER << 10) | XHCI_PS_CSC;
+      else
+        keep |= (uint32_t)(usb3_connected ? USB_SS_LINK_INACTIVE : USB_SS_LINK_RX_DETECT) << 5;
+      keep |= XHCI_PS_PRC | XHCI_PS_WRC;
     }
     reg[at / 4] = keep | (v & XHCI_PS_PP) | (old & XHCI_PS_PP);
     return;
@@ -459,11 +493,11 @@ void xhci_model_write(unsigned at, uint32_t v)
 usb_hc_t *xhci_start(volatile uint8_t *regs, unsigned number, unsigned device, char *why,
                      unsigned why_size);
 
-static usbd_device_t *hub_dev;
+static usbd_device_t *hub_dev, *hub_dev2;
 
 unsigned uhub_ports(const usbd_device_t *dev)
 {
-  return dev != NULL && dev == hub_dev ? 4u : 0u;
+  return dev != NULL && (dev == hub_dev || dev == hub_dev2) ? 4u : 0u;
 }
 
 static usb_hc_t *hc;
@@ -478,6 +512,23 @@ static bool run_until(usbd_xfer_t *x, unsigned ticks)
   }
   hc->ops->interrupt(hc);
   return x->done;
+}
+
+/* A pipe on a SuperSpeed endpoint, its companion's burst and bytes per
+ * interval given before the controller sees it, as usbdi gives them. */
+static usbd_pipe_t *make_ss_pipe(usbd_device_t *d, unsigned endpoint, unsigned type, unsigned mps,
+                                 unsigned burst, unsigned bytes_per_interval, unsigned interval)
+{
+  usbd_pipe_t *p = calloc(1, sizeof *p);
+  p->device = d;
+  p->endpoint = endpoint;
+  p->type = type;
+  p->max_packet = mps;
+  p->interval = interval;
+  p->max_burst = burst;
+  p->bytes_per_interval = bytes_per_interval;
+  d->hc->ops->pipe_init(d->hc, p);
+  return p;
 }
 
 static usbd_xfer_t *control(usbd_pipe_t *p, uint8_t type, uint8_t req, uint16_t value,
@@ -755,11 +806,171 @@ int main(void)
   check(!mslot[slot].used && cmd_count[TRB_DISABLE_SLOT] >= 1,
         "the slot is disabled when the control pipe closes");
 
-  /* A USB 3 device: phase 2, said and left. */
+  /* USB 3 root port: a trained link is hot reset (PR) and gives SuperSpeed. */
   usb3_connected = true;
-  reg[(OPB + XHCI_PORTSC(2)) / 4] |= XHCI_PS_CCS | XHCI_PS_PED | (XHCI_SPEED_SUPER << 10);
-  check(hc->ops->root_reset(hc, 2) == USB_ROOT_FAILED,
-        "a SuperSpeed device on the USB 3 port is left alone (phase 2)");
+  reg[(OPB + XHCI_PORTSC(2)) / 4] = XHCI_PS_PP | XHCI_PS_CCS | XHCI_PS_PED | XHCI_PS_CSC |
+                                    (XHCI_SPEED_SUPER << 10);
+  check(hc->ops->root_changed(hc), "a SuperSpeed device's arrival on port 2 is a change");
+  check(hc->ops->root_connected(hc, 2), "and port 2 has a device on it");
+  check(hc->ops->root_reset(hc, 2) == (int)USB_SPEED_SUPER && usb3_hot_resets == 1 &&
+            usb3_warm_resets == 0,
+        "a trained USB 3 link is given a hot reset and answers SuperSpeed");
+  check((reg[(OPB + XHCI_PORTSC(2)) / 4] & XHCI_PS_CHANGES) == 0, "its changes are cleared");
+
+  /* A link stuck in SS.Inactive, no connection seen: warm reset (WPR). */
+  reg[(OPB + XHCI_PORTSC(2)) / 4] = XHCI_PS_PP | ((uint32_t)USB_SS_LINK_INACTIVE << 5) |
+                                    XHCI_PS_PLC;
+  check(hc->ops->root_changed(hc), "a USB 3 link falling into SS.Inactive is looked at");
+  check(hc->ops->root_connected(hc, 2), "and counted as something there to warm reset");
+  check(hc->ops->root_reset(hc, 2) == (int)USB_SPEED_SUPER && usb3_warm_resets == 1 &&
+            usb3_hot_resets == 1,
+        "a stuck link is warm reset, never hot reset, and comes up SuperSpeed");
+  check((reg[(OPB + XHCI_PORTSC(2)) / 4] & (XHCI_PS_WRC | XHCI_PS_PRC)) == 0,
+        "the warm reset's changes are cleared");
+
+  /* A link that a warm reset cannot bring up: tried a few times, then left. */
+  usb3_warm_fails = true;
+  reg[(OPB + XHCI_PORTSC(2)) / 4] = XHCI_PS_PP | ((uint32_t)USB_SS_LINK_COMPLIANCE << 5);
+  check(hc->ops->root_reset(hc, 2) == USB_ROOT_FAILED, "a link stuck in Compliance fails");
+  check(hc->ops->root_reset(hc, 2) == USB_ROOT_FAILED, "and again");
+  check(!hc->ops->root_connected(hc, 2) && usb3_warm_resets == 4,
+        "after three warm resets it is left alone until it is unplugged");
+  usb3_warm_fails = false;
+  reg[(OPB + XHCI_PORTSC(2)) / 4] = XHCI_PS_PP | XHCI_PS_CCS | XHCI_PS_PED | XHCI_PS_CSC |
+                                    (XHCI_SPEED_SUPER << 10);
+  check(hc->ops->root_changed(hc) && hc->ops->root_connected(hc, 2),
+        "plugged in again: a connection change starts it afresh");
+  check(hc->ops->root_reset(hc, 2) == (int)USB_SPEED_SUPER, "and it comes up");
+
+  /* A SuperSpeed device on port 2: slot context, 512-byte endpoint 0, no TT. */
+  {
+    usbd_device_t *s3;
+    usbd_pipe_t   *sp0, *sbo, *sbi, *sin;
+    unsigned       sslot;
+
+    fake_reset(&dev0);
+    s3 = make_device(hc, 0, USB_SPEED_SUPER);
+    s3->port = 2;
+    sp0 = make_pipe(s3, 0, UE_CONTROL, 512);
+    sslot = 1;
+    check(sp0->hc_priv != NULL && mslot[sslot].used && mslot[sslot].address == 0,
+          "a SuperSpeed device's slot, addressed with BSR");
+    check(((mslot[sslot].slot_ctx[0] >> 20) & 0xFu) == XHCI_SPEED_SUPER &&
+              (mslot[sslot].slot_ctx[0] & 0xFFFFFu) == 0 &&
+              ((mslot[sslot].slot_ctx[1] >> 16) & 0xFFu) == 2 && mslot[sslot].slot_ctx[2] == 0,
+          "its slot context: SuperSpeed, route 0, root port 2, no transaction translator");
+    check(mslot[sslot].ep[1].mps == 512, "endpoint 0's packets are 512 bytes");
+    dev0.descriptor[7] = 9;             /* bMaxPacketSize0: 2^9 */
+    x = control(sp0, 0x80, 6, 0x100, 8);
+    check(x->status == USBD_NORMAL_COMPLETION && x->actual == 8 &&
+              ((uint8_t *)x->buffer)[7] == 9,
+          "GET_DESCRIPTOR's first 8 bytes at 512 a packet: bMaxPacketSize0 9");
+    x = control(sp0, 0x00, 5, 7, 0);
+    check(x->status == USBD_NORMAL_COMPLETION && mslot[sslot].address == sslot &&
+              mslot[sslot].ep[1].mps == 512,
+          "SET_ADDRESS as Address Device, endpoint 0 still 512");
+    x = control(sp0, 0x80, 6, 0x100, 18);
+    check(x->status == USBD_NORMAL_COMPLETION && x->actual == 18 &&
+              dev0.ep[0].toggle_errors == 0,
+          "the whole descriptor at its address");
+
+    /* Bulk endpoints of 1024 bytes with a burst of 4 (bMaxBurst 3), an
+     * interrupt endpoint with its bytes per interval. */
+    sbo = make_ss_pipe(s3, 0x02, UE_BULK, 1024, 3, 0, 0);
+    sbi = make_ss_pipe(s3, 0x83, UE_BULK, 1024, 3, 0, 0);
+    sin = make_ss_pipe(s3, 0x81, UE_INTERRUPT, 16, 0, 2, 8);
+    check(sbo->hc_priv != NULL && sbi->hc_priv != NULL && sin->hc_priv != NULL,
+          "its bulk and interrupt pipes open");
+    check(mslot[sslot].ep[4].type == EPT_BULK_OUT && mslot[sslot].ep[4].mps == 1024 &&
+              mslot[sslot].ep[4].burst == 3 && mslot[sslot].ep[7].type == EPT_BULK_IN &&
+              mslot[sslot].ep[7].burst == 3,
+          "bulk endpoints of 1024 bytes, Max Burst Size 3 from the companion descriptor");
+    check(mslot[sslot].ep[3].interval == 7, "a SuperSpeed interrupt's bInterval 8 is 2^7 x 125 us");
+    check(mslot[sslot].ep[3].esit == 2 && mslot[sslot].ep[3].burst == 0,
+          "its Max ESIT Payload is the companion's wBytesPerInterval");
+    x = make_xfer(sbo, 5000, 0);
+    for (unsigned i = 0; i < 5000; i++)
+      ((uint8_t *)x->buffer)[i] = (uint8_t)(i * 7);
+    hc->ops->enqueue(hc, x);
+    run_until(x, 10);
+    check(x->status == USBD_NORMAL_COMPLETION && x->actual == 5000 &&
+              dev0.ep[2].taken == 5000 && dev0.ep[2].data[4999] == (uint8_t)(4999 * 7),
+          "5000 bytes OUT at 1024 a packet");
+    dev0.ep[3].length = 3000;
+    for (unsigned i = 0; i < 3000; i++)
+      dev0.ep[3].data[i] = (uint8_t)(i ^ 0x3C);
+    x = make_xfer(sbi, 4096, USBD_SHORT_XFER_OK);
+    hc->ops->enqueue(hc, x);
+    run_until(x, 10);
+    check(x->status == USBD_NORMAL_COMPLETION && x->actual == 3000 &&
+              ((uint8_t *)x->buffer)[2999] == (uint8_t)(2999 ^ 0x3C),
+          "a 4096-byte bulk IN that comes back short at 3000");
+    hc->ops->pipe_close(hc, sin);
+    hc->ops->pipe_close(hc, sbi);
+    hc->ops->pipe_close(hc, sbo);
+    hc->ops->pipe_close(hc, sp0);
+    check(!mslot[sslot].used, "its slot is disabled as it goes");
+  }
+
+  /* A USB 3 hub's SuperSpeed side on port 2, a second below its port 1,
+   * and SuperSpeed devices below each: hub slots, route strings, no TT. */
+  {
+    usbd_device_t *h1, *h2, *a, *b;
+    usbd_pipe_t   *h1p0, *h1pi, *h2p0, *h2pi, *ap0, *bp0;
+    unsigned       s1, s2, sa, sb;
+
+    h1 = make_device(hc, 0, USB_SPEED_SUPER);
+    h1->port = 2;
+    hub_dev = h1;
+    h1p0 = make_pipe(h1, 0, UE_CONTROL, 512);
+    s1 = 1;
+    h1pi = make_ss_pipe(h1, 0x81, UE_INTERRUPT, 2, 0, 2, 12);
+    check(h1p0->hc_priv != NULL && h1pi->hc_priv != NULL &&
+              (mslot[s1].slot_ctx[0] & SLOT_HUB) != 0 &&
+              ((mslot[s1].slot_ctx[1] >> 24) & 0xFFu) == 4 &&
+              ((mslot[s1].slot_ctx[0] >> 20) & 0xFu) == XHCI_SPEED_SUPER &&
+              mslot[s1].slot_ctx[2] == 0,
+          "a USB 3 hub's slot: SuperSpeed, a hub with 4 ports, no TT fields");
+    a = make_device(hc, 0, USB_SPEED_SUPER);
+    a->parent = h1;
+    a->port = 3;
+    a->depth = 1;
+    ap0 = make_pipe(a, 0, UE_CONTROL, 512);
+    sa = 2;
+    check(ap0->hc_priv != NULL && (mslot[sa].slot_ctx[0] & 0xFFFFFu) == 3 &&
+              ((mslot[sa].slot_ctx[0] >> 20) & 0xFu) == XHCI_SPEED_SUPER &&
+              ((mslot[sa].slot_ctx[1] >> 16) & 0xFFu) == 2 && mslot[sa].slot_ctx[2] == 0,
+          "a SuperSpeed device on the hub's port 3: route 3, root port 2, no TT");
+    h2 = make_device(hc, 0, USB_SPEED_SUPER);
+    h2->parent = h1;
+    h2->port = 1;
+    h2->depth = 1;
+    hub_dev2 = h2;
+    h2p0 = make_pipe(h2, 0, UE_CONTROL, 512);
+    s2 = 3;
+    h2pi = make_ss_pipe(h2, 0x81, UE_INTERRUPT, 2, 0, 2, 12);
+    check(h2pi->hc_priv != NULL && (mslot[s2].slot_ctx[0] & SLOT_HUB) != 0 &&
+              (mslot[s2].slot_ctx[0] & 0xFFFFFu) == 1,
+          "a second USB 3 hub on the first's port 1: route 1, a hub");
+    b = make_device(hc, 0, USB_SPEED_SUPER);
+    b->parent = h2;
+    b->port = 4;
+    b->depth = 2;
+    bp0 = make_pipe(b, 0, UE_CONTROL, 512);
+    sb = 4;
+    check(bp0->hc_priv != NULL && (mslot[sb].slot_ctx[0] & 0xFFFFFu) == 0x41 &&
+              ((mslot[sb].slot_ctx[1] >> 16) & 0xFFu) == 2,
+          "a device on the second hub's port 4: route &41 (the root's side in the low nibble)");
+    hc->ops->pipe_close(hc, bp0);
+    hc->ops->pipe_close(hc, h2pi);
+    hc->ops->pipe_close(hc, h2p0);
+    hc->ops->pipe_close(hc, ap0);
+    hc->ops->pipe_close(hc, h1pi);
+    hc->ops->pipe_close(hc, h1p0);
+    check(!mslot[s1].used && !mslot[s2].used && !mslot[sa].used && !mslot[sb].used,
+          "every slot disabled as its pipes close");
+    hub_dev = hub_dev2 = NULL;
+  }
 
   {
     char line[300];

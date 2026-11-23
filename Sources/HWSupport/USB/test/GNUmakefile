@@ -5,6 +5,8 @@
 #                 device (the RK3399's USB 2 hosts)
 #   ohcitest      c.ohci against a model of an OHCI controller, the same
 #   hidconstest   c.hidcons, media keys' consumer-control reports
+#   hubtest       c.hub against a fake hub, USB 2 and a USB 3 hub's
+#                 SuperSpeed side
 #
 #   gmake          build and run
 CC      := cc
@@ -12,7 +14,7 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 HEADERS := smsc95xx ehci ohci usb usbdi usbhc hcd hidcons hidtouch inputmerge xhci hub usbpointer
 HCFLAGS := $(CFLAGS) -DUSB_HC_TEST -Wno-unused-function -I.
 
-all: work/smsc95xxtest work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest
+all: work/smsc95xxtest work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest work/hubtest
 	./work/smsc95xxtest
 	./work/ehcitest
 	./work/ohcitest
@@ -20,12 +22,14 @@ all: work/smsc95xxtest work/ehcitest work/ohcitest work/hidconstest work/hidtouc
 	./work/hidtouchtest
 	./work/inputtest
 	./work/xhcitest
+	./work/hubtest
 # The headers' links, made again whenever this file changes (a work/inc
 # made before a header was added had no link to it, 23/11/2026).
 work/inc: work/inc/.links
 work/inc/.links: GNUmakefile
 	@mkdir -p work/inc
 	@for h in $(HEADERS); do ln -sf "$$(cd .. && pwd)/h/$$h" work/inc/$$h.h; done
+	@: > work/inc/kernel.h; : > work/inc/swis.h   # c.hub includes them and uses neither here
 	@touch $@
 work/smsc95xxtest: smsc95xxtest.c ../c/smsc95xx ../h/smsc95xx | work/inc
 	$(CC) $(CFLAGS) -o $@ smsc95xxtest.c -x c ../c/smsc95xx -x none
@@ -35,6 +39,9 @@ work/ohcitest: ohcitest.c hcmodel.c hcmodel.h ../c/ohci ../h/ohci ../h/usbhc ../
 	$(CC) $(HCFLAGS) -o $@ ohcitest.c hcmodel.c -x c ../c/ohci -x none
 work/xhcitest: xhcitest.c hcmodel.c hcmodel.h ../c/xhci ../h/xhci ../h/usbhc ../h/usbdi | work/inc
 	$(CC) $(HCFLAGS) -o $@ xhcitest.c hcmodel.c -x c ../c/xhci -x none
+
+work/hubtest: hubtest.c ../c/hub ../h/hub ../h/usb ../h/usbdi | work/inc
+	$(CC) $(CFLAGS) -o $@ hubtest.c -x c ../c/hub -x none
 
 work/hidconstest: hidconstest.c ../c/hidcons ../h/hidcons | work/inc
 	$(CC) $(CFLAGS) -o $@ hidconstest.c -x c ../c/hidcons -x none
