@@ -1,0 +1,834 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* An OHCI host controller (h.usbhc, h.ohci), 23/11/2026: the RK3399's
+ * USB 2 hosts' companions, which take the full- and low-speed devices
+ * their EHCI hands over; on a Pinebook Pro that is very likely the
+ * keyboard and touchpad.  Written from the OHCI specification 1.0a, with
+ * nothing taken from another driver; run here only against the model in
+ * test.ohcitest.
+ *
+ * The shape.  Each pipe has an endpoint descriptor (ED) on one of three
+ * lists, each behind a head ED that is always skipped: control, bulk,
+ * and interrupt, the last reached from every entry of the HCCA's
+ * interrupt table, so that interrupt endpoints are polled every frame.
+ * A pipe runs one transfer at a time from a ring of TDs of its own: the
+ * ED's tail is always an unused TD, and a transfer is the TDs from there
+ * on, with the next unused one as the new tail (4.6).  The ED's HeadP
+ * catches up with its TailP when the transfer is done; a TD that fails
+ * halts the ED, and its condition code says why.
+ *
+ * Short INs.  A control transfer's data TDs may be short (bufferRounding),
+ * and the status TD follows.  Of a bulk or interrupt transfer in more
+ * than one TD, only the last may be short; a short packet in an earlier
+ * one is a data underrun, which halts the ED, and is taken as the end of
+ * a short transfer, so that no more INs are sent after it.
+ *
+ * Toggles.  Control TDs carry their own; bulk and interrupt ones use the
+ * ED's toggle carry, which is read into the pipe's data_toggle at each
+ * end and written from it whenever the ED is restarted after a halt,
+ * which is when usbd_clear_endpoint_stall resets it.
+ *
+ * Taking a transfer back.  The ED is skipped, the transfer finished, and
+ * two frames later (the controller may have the ED in hand for the rest
+ * of the frame it is in) its HeadP is set to its TailP and the skip
+ * cleared.  Until then hcd_idle says no.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "hcd.h"
+#include "ohci.h"
+#include "usb.h"
+#include "usbdi.h"
+#include "usbhc.h"
+
+#define OHCI_MAX 2u
+#define RING     12u                    /* TDs a pipe has: a transfer may use RING - 1 */
+#define TD_BYTES_MAX 4096u              /* a TD may cross one page boundary, no more */
+
+enum { ED_IDLE, ED_SKIPPING, ED_CLOSING, ED_CLOSED };
+
+typedef struct oed {
+  volatile uint32_t *hw;                /* the ED, then the ring of TDs, 16 bytes each */
+  uint64_t           bus;
+  usbd_pipe_t       *pipe;
+  struct oed        *next;              /* in its list */
+  struct oed        *all_next;
+  unsigned           list;              /* 0 control, 1 bulk, 2 interrupt */
+  unsigned           state;
+  uint32_t           skip_frame;
+  unsigned           tail;              /* the ring slot that is the ED's TailP */
+  usbd_xfer_t       *active;
+  unsigned           first, count;      /* the active transfer's slots */
+  unsigned           data_first, data_count, status_slot;
+  uint32_t           start[RING];       /* each slot's buffer start, for what moved */
+  unsigned           bytes[RING];
+} oed_t;
+
+#define OED_TD(q, i)  ((q)->hw + 4u * (1u + (i)))
+#define OED_TD_BUS(q, i) ((q)->bus + 16u * (1u + (i)))
+#define OED_BYTES (16u * (1u + RING))
+
+typedef struct {
+  usb_hc_t           hc;
+  volatile uint8_t  *regs;
+  unsigned           ports;
+  volatile int       lock;
+  volatile uint8_t  *hcca;
+  uint64_t           hcca_bus;
+  volatile uint32_t *heads;             /* three head EDs, 16 bytes apart */
+  uint64_t           heads_bus;
+  oed_t             *lists[3];
+  oed_t             *all;
+  usbd_xfer_t       *done, *done_tail;
+  bool               running;
+  unsigned long      interrupts, transfers, errors, shorts, stalls, aborts, underruns;
+  unsigned           last_cc;
+} ohci_t;
+
+static ohci_t ohcis[OHCI_MAX];
+static unsigned ohci_count;
+
+/* --- registers ----------------------------------------------------------- */
+
+#ifdef USB_HC_TEST
+uint32_t ohci_model_read(unsigned at);
+void     ohci_model_write(unsigned at, uint32_t v);
+static uint32_t reg_read(ohci_t *o, unsigned at)
+{
+  (void)o;
+  return ohci_model_read(at);
+}
+
+static void reg_write(ohci_t *o, unsigned at, uint32_t v)
+{
+  (void)o;
+  ohci_model_write(at, v);
+}
+#else
+static uint32_t reg_read(ohci_t *o, unsigned at)
+{
+  return *(volatile uint32_t *)(o->regs + at);
+}
+
+static void reg_write(ohci_t *o, unsigned at, uint32_t v)
+{
+  *(volatile uint32_t *)(o->regs + at) = v;
+}
+#endif
+
+static uint32_t lo32(uint64_t bus)
+{
+  return (uint32_t)bus;
+}
+
+static uint32_t frame_number(ohci_t *o)
+{
+  return reg_read(o, OHCI_FM_NUMBER) & 0xFFFFu;
+}
+
+static bool two_frames_since(ohci_t *o, uint32_t then)
+{
+  return ((frame_number(o) - then) & 0xFFFFu) >= 2u;
+}
+
+static volatile uint32_t *head(ohci_t *o, unsigned list)
+{
+  return o->heads + 4u * list;
+}
+
+/* --- EDs ------------------------------------------------------------------ */
+
+static uint32_t ed_info(oed_t *q)
+{
+  usbd_pipe_t   *p = q->pipe;
+  usbd_device_t *d = p->device;
+  uint32_t       info = ED_FA(d->address) | ED_EN(p->endpoint) | ED_MPS(p->max_packet);
+
+  if (p->type != UE_CONTROL)
+    info |= (p->endpoint & UE_DIR_IN) != 0 ? ED_DIR_IN : ED_DIR_OUT;
+  if (d->speed == USB_SPEED_LOW)
+    info |= ED_LOWSPEED;
+  return info;
+}
+
+/* After its list's head: the controller sees it from its next pass. */
+static void ed_link(ohci_t *o, oed_t *q)
+{
+  volatile uint32_t *h = head(o, q->list);
+
+  q->hw[ED_NEXT] = h[ED_NEXT];
+  q->next = o->lists[q->list];
+  usb_hc_barrier();
+  h[ED_NEXT] = lo32(q->bus);
+  o->lists[q->list] = q;
+  usb_hc_barrier();
+}
+
+static void ed_unlink(ohci_t *o, oed_t *q)
+{
+  oed_t **at = &o->lists[q->list], *prev = NULL;
+
+  while (*at != NULL && *at != q) {
+    prev = *at;
+    at = &(*at)->next;
+  }
+  if (*at != q)
+    return;
+  *at = q->next;
+  if (prev == NULL)
+    head(o, q->list)[ED_NEXT] = q->hw[ED_NEXT];
+  else
+    prev->hw[ED_NEXT] = q->hw[ED_NEXT];
+  usb_hc_barrier();
+  q->next = NULL;
+}
+
+/* The ED emptied: HeadP at TailP, not halted, the toggle as asked. */
+static void ed_reset_head(oed_t *q, bool carry)
+{
+  q->hw[ED_HEADP] = lo32(OED_TD_BUS(q, q->tail)) | (carry ? ED_CARRY : 0);
+}
+
+/* --- transfers ------------------------------------------------------------- */
+
+static void td_fill(oed_t *q, unsigned slot, uint32_t info, uint64_t bus, unsigned bytes,
+                    unsigned next_slot)
+{
+  volatile uint32_t *td = OED_TD(q, slot);
+
+  td[TD_INFO] = info | TD_CC_NOT_ACCESSED;
+  td[TD_CBP] = bytes != 0 ? lo32(bus) : 0;
+  td[TD_BE] = bytes != 0 ? lo32(bus + bytes - 1u) : 0;
+  td[TD_NEXT] = lo32(OED_TD_BUS(q, next_slot));
+  q->start[slot] = lo32(bus);
+  q->bytes[slot] = bytes;
+}
+
+/* The active transfer's TDs from the tail on, and the new tail; false if
+ * it needs more TDs than the ring has. */
+static bool ed_build(oed_t *q, usbd_xfer_t *x)
+{
+  usbd_pipe_t *p = q->pipe;
+  bool         control = p->type == UE_CONTROL;
+  bool         in;
+  unsigned     mps = p->max_packet != 0 ? p->max_packet : 8u;
+  unsigned     sizes[RING], data = 0, left = x->length, n, slot;
+  uint64_t     at = x->buffer_dma;
+  bool         toggle1 = true;
+
+  in = control ? x->request != NULL && (x->request->type & USB_DIR_IN) != 0
+               : (p->endpoint & UE_DIR_IN) != 0;
+  do {
+    unsigned take = left > TD_BYTES_MAX ? TD_BYTES_MAX - TD_BYTES_MAX % mps : left;
+    if (data == RING - 3u)
+      return false;
+    sizes[data++] = take;
+    left -= take;
+  } while (left != 0);
+  if (control && x->length == 0)
+    data = 0;
+  n = data + (control ? 2u : 0u);
+  if (n == 0)
+    n = 1;
+
+  q->first = q->tail;
+  q->count = n;
+  q->data_first = control ? 1u : 0u;
+  q->data_count = data;
+  q->status_slot = control ? n - 1u : n;
+  slot = q->tail;
+  {
+    if (control) {
+      td_fill(q, slot, TD_DP_SETUP | TD_T_DATA0 | TD_DI_NONE, x->request_dma, 8,
+              (slot + 1u) % RING);
+      slot = (slot + 1u) % RING;
+    }
+    for (unsigned d = 0; d < data; d++) {
+      uint32_t info = (in ? TD_DP_IN : TD_DP_OUT) | TD_DI_NONE;
+      bool     last = d + 1u == data;
+      if (control) {
+        info |= toggle1 ? TD_T_DATA1 : TD_T_DATA0;
+        if (((sizes[d] + mps - 1u) / mps) & 1u)
+          toggle1 = !toggle1;
+        if (in)
+          info |= TD_ROUNDING;
+      } else {
+        info |= TD_T_CARRY;
+        if (in && last)
+          info |= TD_ROUNDING;
+        if (last)
+          info = (info & ~TD_DI(7)) | TD_DI(0);
+      }
+      td_fill(q, slot, info, at, sizes[d], (slot + 1u) % RING);
+      at += sizes[d];
+      slot = (slot + 1u) % RING;
+    }
+    if (control) {
+      uint32_t info = (in && data != 0 ? TD_DP_OUT : TD_DP_IN) | TD_T_DATA1 | TD_DI(0);
+      td_fill(q, slot, info, 0, 0, (slot + 1u) % RING);
+      slot = (slot + 1u) % RING;
+    }
+  }
+  q->tail = slot;
+  /* The new tail: an unused TD, which the controller never runs. */
+  {
+    volatile uint32_t *td = OED_TD(q, q->tail);
+    td[TD_INFO] = 0;
+    td[TD_CBP] = 0;
+    td[TD_BE] = 0;
+    td[TD_NEXT] = 0;
+  }
+  return true;
+}
+
+static void finish(ohci_t *o, usbd_xfer_t *x, int status)
+{
+  usbd_pipe_t  *p = x->pipe;
+  usbd_xfer_t **at = &p->queue, *prev = NULL;
+
+  while (*at != NULL && *at != x) {
+    prev = *at;
+    at = &(*at)->next;
+  }
+  if (*at == x) {
+    *at = x->next;
+    if (p->queue_tail == x)
+      p->queue_tail = prev;
+  }
+  x->queued = false;
+  x->in_process = false;
+  x->status = status;
+  x->next = NULL;
+  o->transfers++;
+  if ((x->flags & USBD_SYNCHRONOUS) != 0) {
+    __atomic_store_n(&x->done, true, __ATOMIC_RELEASE);
+    return;
+  }
+  if (o->done_tail != NULL)
+    o->done_tail->next = x;
+  else
+    o->done = x;
+  o->done_tail = x;
+}
+
+static void ed_start(ohci_t *o, oed_t *q)
+{
+  usbd_pipe_t *p = q->pipe;
+  usbd_xfer_t *x;
+
+  if (q->active != NULL || q->state != ED_IDLE || !o->running)
+    return;
+  while ((x = p->queue) != NULL && !ed_build(q, x))
+    finish(o, x, USBD_NOMEM);
+  if (x == NULL)
+    return;
+  q->active = x;
+  x->in_process = true;
+  x->starts++;
+  q->hw[ED_INFO] = ed_info(q);          /* the address may have changed */
+  if ((q->hw[ED_HEADP] & ED_HALTED) != 0)
+    q->hw[ED_HEADP] = lo32(OED_TD_BUS(q, q->first)) |
+                      (p->type != UE_CONTROL && p->data_toggle != 0 ? ED_CARRY : 0);
+  usb_hc_barrier();
+  q->hw[ED_TAILP] = lo32(OED_TD_BUS(q, q->tail));
+  usb_hc_barrier();
+  if (q->list == 0)
+    reg_write(o, OHCI_COMMAND_STATUS, OHCI_CS_CLF);
+  else if (q->list == 1)
+    reg_write(o, OHCI_COMMAND_STATUS, OHCI_CS_BLF);
+}
+
+/* Whether the ED's transfer has finished, and how. */
+static void ed_check(ohci_t *o, oed_t *q)
+{
+  usbd_xfer_t *x = q->active;
+  uint32_t     headp;
+  bool         halted, finished = false;
+  unsigned     moved = 0;
+  int          status = USBD_NORMAL_COMPLETION;
+
+  if (x == NULL)
+    return;
+  headp = q->hw[ED_HEADP];
+  halted = (headp & ED_HALTED) != 0;
+  for (unsigned i = 0; i < q->count; i++) {
+    unsigned           slot = (q->first + i) % RING;
+    volatile uint32_t *td = OED_TD(q, slot);
+    unsigned           cc = TD_CC(td[TD_INFO]);
+    bool               is_data = i >= q->data_first && i < q->data_first + q->data_count;
+    unsigned           this_moved;
+
+    if (cc == 0xFu || cc == 0xEu)
+      break;                            /* not retired yet */
+    this_moved = td[TD_CBP] == 0 ? q->bytes[slot] : td[TD_CBP] - q->start[slot];
+    if (is_data)
+      moved += this_moved;
+    if (cc == CC_NOERROR) {
+      if (is_data && this_moved < q->bytes[slot]) {
+        o->shorts++;
+        if (q->pipe->type != UE_CONTROL) {
+          finished = true;
+          break;
+        }
+      }
+      if (i + 1u == q->count)
+        finished = true;
+      continue;
+    }
+    o->last_cc = cc;
+    if (cc == CC_UNDERRUN && is_data) {
+      o->underruns++;                   /* a short packet in a TD that may not be short */
+      finished = true;
+      break;
+    }
+    status = cc == CC_STALL ? USBD_STALLED : USBD_IOERROR;
+    if (cc == CC_STALL)
+      o->stalls++;
+    else
+      o->errors++;
+    finished = true;
+    break;
+  }
+  if (!finished && (headp & ED_PTR_MASK) == lo32(OED_TD_BUS(q, q->tail)) && !halted)
+    finished = true;                    /* every TD done */
+  if (!finished && halted)
+    finished = true, status = USBD_IOERROR;
+  if (!finished)
+    return;
+  if (q->pipe->type != UE_CONTROL)
+    q->pipe->data_toggle = (q->hw[ED_HEADP] & ED_CARRY) != 0 ? 1u : 0u;
+  if (halted) {
+    /* The rest of the transfer's TDs passed over: the ED empty again,
+     * still halted, so that ed_start restarts it with the pipe's toggle. */
+    q->hw[ED_HEADP] = lo32(OED_TD_BUS(q, q->tail)) | (q->hw[ED_HEADP] & ED_CARRY) | ED_HALTED;
+  }
+  x->actual = moved;
+  q->active = NULL;
+  finish(o, x, status);
+  ed_start(o, q);
+}
+
+static void skip_progress(ohci_t *o)
+{
+  for (oed_t *q = o->all; q != NULL; q = q->all_next) {
+    if (q->state == ED_SKIPPING && two_frames_since(o, q->skip_frame)) {
+      bool carry = (q->hw[ED_HEADP] & ED_CARRY) != 0;
+      q->active = NULL;
+      ed_reset_head(q, carry);
+      q->hw[ED_INFO] &= ~ED_SKIP;
+      q->state = ED_IDLE;
+      usb_hc_barrier();
+      ed_start(o, q);
+    } else if (q->state == ED_CLOSING && two_frames_since(o, q->skip_frame)) {
+      q->state = ED_CLOSED;
+    }
+  }
+}
+
+static void service(ohci_t *o)
+{
+  uint32_t sts;
+
+  if (!o->running)
+    return;
+  sts = reg_read(o, OHCI_INTERRUPT_STATUS) & ~OHCI_INT_MIE;
+  if ((sts & OHCI_INT_WDH) != 0)
+    *(volatile uint32_t *)(o->hcca + HCCA_DONE_HEAD) = 0;   /* every TD is looked at by its ED */
+  if (sts != 0)
+    reg_write(o, OHCI_INTERRUPT_STATUS, sts);
+  if ((sts & OHCI_INT_UE) != 0) {
+    o->running = false;                 /* the controller has stopped itself */
+    o->errors++;
+    return;
+  }
+  for (oed_t *q = o->all; q != NULL; q = q->all_next)
+    if (q->state == ED_IDLE && q->active != NULL)
+      ed_check(o, q);
+  skip_progress(o);
+}
+
+static void deliver(ohci_t *o)
+{
+  for (;;) {
+    uint64_t     daif = usb_hc_lock(&o->lock);
+    usbd_xfer_t *x = o->done;
+
+    if (x != NULL) {
+      o->done = x->next;
+      if (o->done == NULL)
+        o->done_tail = NULL;
+      x->next = NULL;
+    }
+    usb_hc_unlock(&o->lock, daif);
+    if (x == NULL)
+      return;
+    usbd_transfer_complete(x);
+  }
+}
+
+/* --- the routines h.usbhc asks for ----------------------------------------- */
+
+static ohci_t *of(usb_hc_t *hc)
+{
+  return (ohci_t *)hc->priv;
+}
+
+static void o_pipe_init(usb_hc_t *hc, usbd_pipe_t *p)
+{
+  ohci_t  *o = of(hc);
+  oed_t   *q;
+  uint64_t bus, daif;
+  void    *hw;
+
+  p->channel = -1;
+  p->hc_priv = NULL;
+  hw = hcd_dma_alloc_aligned(OED_BYTES + sizeof(oed_t), 64u, &bus);
+  if (hw == NULL)
+    return;
+  q = (oed_t *)((uint8_t *)hw + OED_BYTES);
+  memset(q, 0, sizeof *q);
+  q->hw = hw;
+  q->bus = bus;
+  q->pipe = p;
+  q->list = p->type == UE_CONTROL ? 0u : p->type == UE_BULK ? 1u : 2u;
+  q->tail = 0;
+  q->hw[ED_INFO] = ed_info(q);
+  q->hw[ED_TAILP] = lo32(OED_TD_BUS(q, 0));
+  ed_reset_head(q, false);
+  p->hc_priv = q;
+  daif = usb_hc_lock(&o->lock);
+  q->all_next = o->all;
+  o->all = q;
+  ed_link(o, q);
+  usb_hc_unlock(&o->lock, daif);
+}
+
+static void o_pipe_close(usb_hc_t *hc, usbd_pipe_t *p)
+{
+  ohci_t  *o = of(hc);
+  oed_t   *q = p->hc_priv;
+  uint64_t daif;
+
+  if (q == NULL)
+    return;
+  daif = usb_hc_lock(&o->lock);
+  q->hw[ED_INFO] |= ED_SKIP;
+  ed_unlink(o, q);
+  q->state = ED_CLOSING;
+  q->skip_frame = frame_number(o);
+  usb_hc_unlock(&o->lock, daif);
+  for (unsigned waited = 0; waited < 200; waited++) {
+    bool gone;
+    daif = usb_hc_lock(&o->lock);
+    if (o->running)
+      service(o);
+    else
+      q->state = ED_CLOSED;
+    gone = q->state == ED_CLOSED;
+    usb_hc_unlock(&o->lock, daif);
+    if (gone)
+      break;
+    usb_hc_delay_us(100);
+  }
+  daif = usb_hc_lock(&o->lock);
+  for (oed_t **at = &o->all; *at != NULL; at = &(*at)->all_next)
+    if (*at == q) {
+      *at = q->all_next;
+      break;
+    }
+  usb_hc_unlock(&o->lock, daif);
+  p->hc_priv = NULL;
+  hcd_dma_free((void *)q->hw, OED_BYTES + sizeof(oed_t));
+  deliver(o);
+}
+
+static int o_enqueue(usb_hc_t *hc, usbd_xfer_t *x)
+{
+  ohci_t      *o = of(hc);
+  usbd_pipe_t *p = x->pipe;
+  oed_t       *q = p->hc_priv;
+  uint64_t     daif;
+
+  x->next = NULL;
+  x->actual = 0;
+  x->error_count = 0;
+  x->in_process = false;
+  x->done = false;
+  x->status = USBD_IN_PROGRESS;
+  if (q == NULL)
+    return USBD_NOMEM;
+  daif = usb_hc_lock(&o->lock);
+  if (!o->running) {
+    usb_hc_unlock(&o->lock, daif);
+    return USBD_IOERROR;
+  }
+  x->queued = true;
+  if (p->queue_tail != NULL)
+    p->queue_tail->next = x;
+  else
+    p->queue = x;
+  p->queue_tail = x;
+  ed_start(o, q);
+  usb_hc_unlock(&o->lock, daif);
+  return USBD_IN_PROGRESS;
+}
+
+static void o_abort(usb_hc_t *hc, usbd_xfer_t *x, int status)
+{
+  ohci_t  *o = of(hc);
+  oed_t   *q = x->pipe->hc_priv;
+  uint64_t daif = usb_hc_lock(&o->lock);
+
+  if (!x->queued) {
+    usb_hc_unlock(&o->lock, daif);
+    return;
+  }
+  o->aborts++;
+  if (q != NULL && q->active == x && q->state == ED_IDLE) {
+    q->hw[ED_INFO] |= ED_SKIP;
+    usb_hc_barrier();
+    q->state = ED_SKIPPING;
+    q->skip_frame = frame_number(o);
+  }
+  finish(o, x, status);
+  usb_hc_unlock(&o->lock, daif);
+  deliver(o);
+}
+
+static bool o_idle(usb_hc_t *hc, const usbd_pipe_t *p)
+{
+  ohci_t  *o = of(hc);
+  oed_t   *q = p->hc_priv;
+  bool     idle;
+  uint64_t daif;
+
+  if (q == NULL)
+    return true;
+  daif = usb_hc_lock(&o->lock);
+  idle = q->active == NULL && q->state == ED_IDLE;
+  usb_hc_unlock(&o->lock, daif);
+  return idle;
+}
+
+static void o_interrupt(usb_hc_t *hc)
+{
+  ohci_t  *o = of(hc);
+  uint64_t daif = usb_hc_lock(&o->lock);
+
+  o->interrupts++;
+  service(o);
+  usb_hc_unlock(&o->lock, daif);
+  deliver(o);
+}
+
+static void o_poll(usb_hc_t *hc)
+{
+  ohci_t  *o = of(hc);
+  uint64_t daif = usb_hc_lock(&o->lock);
+
+  service(o);
+  usb_hc_unlock(&o->lock, daif);
+}
+
+static void o_frame(usb_hc_t *hc)
+{
+  o_interrupt(hc);
+}
+
+static void o_stop(usb_hc_t *hc)
+{
+  ohci_t  *o = of(hc);
+  uint64_t daif = usb_hc_lock(&o->lock);
+
+  if (o->running) {
+    reg_write(o, OHCI_INTERRUPT_DISABLE, 0xFFFFFFFFu);
+    reg_write(o, OHCI_CONTROL, OHCI_CTL_HCFS_RESET);
+    o->running = false;
+  }
+  usb_hc_unlock(&o->lock, daif);
+}
+
+/* --- root ports ------------------------------------------------------------ */
+
+static unsigned o_root_ports(usb_hc_t *hc)
+{
+  return of(hc)->ports;
+}
+
+static bool o_root_changed(usb_hc_t *hc)
+{
+  ohci_t  *o = of(hc);
+  bool     changed = false;
+  uint64_t daif = usb_hc_lock(&o->lock);
+
+  for (unsigned port = 0; port < o->ports; port++)
+    if ((reg_read(o, OHCI_RH_PORT_STATUS(port)) & OHCI_PS_CSC) != 0) {
+      reg_write(o, OHCI_RH_PORT_STATUS(port), OHCI_PS_CSC);
+      changed = true;
+    }
+  usb_hc_unlock(&o->lock, daif);
+  return changed;
+}
+
+static bool o_root_connected(usb_hc_t *hc, unsigned port)
+{
+  return (reg_read(of(hc), OHCI_RH_PORT_STATUS(port - 1u)) & OHCI_PS_CCS) != 0;
+}
+
+/* SetPortReset, then up to 100 ms for the reset to finish (7.4.4). */
+static int o_root_reset(usb_hc_t *hc, unsigned port)
+{
+  ohci_t  *o = of(hc);
+  unsigned at = OHCI_RH_PORT_STATUS(port - 1u);
+  uint32_t v = reg_read(o, at);
+
+  if ((v & OHCI_PS_CCS) == 0)
+    return USB_ROOT_EMPTY;
+  reg_write(o, at, OHCI_PS_PRS);
+  for (unsigned waited = 0; (reg_read(o, at) & OHCI_PS_PRSC) == 0; waited++) {
+    if (waited >= 10)
+      return USB_ROOT_FAILED;
+    usb_wait(1);
+  }
+  reg_write(o, at, OHCI_PS_PRSC);
+  usb_wait(1);                          /* 10 ms of recovery (USB 2.0 7.1.7.5) */
+  v = reg_read(o, at);
+  if ((v & OHCI_PS_CCS) == 0)
+    return USB_ROOT_EMPTY;
+  if ((v & OHCI_PS_PES) == 0)
+    return USB_ROOT_FAILED;
+  return (int)((v & OHCI_PS_LSDA) != 0 ? USB_SPEED_LOW : USB_SPEED_FULL);
+}
+
+static void o_describe(usb_hc_t *hc, char *to, unsigned size)
+{
+  ohci_t *o = of(hc);
+  snprintf(to, size,
+           "OHCI %u: %s, %u port%s; %lu transfers, %lu short, %lu underruns, %lu stalled, "
+           "%lu errors (last condition %u), %lu aborted, %lu interrupts",
+           hc->number, o->running ? "running" : "stopped", o->ports, o->ports == 1 ? "" : "s",
+           o->transfers, o->shorts, o->underruns, o->stalls, o->errors, o->last_cc, o->aborts,
+           o->interrupts);
+}
+
+static const usb_hc_ops_t ohci_ops = {
+  "OHCI", o_pipe_init, o_pipe_close, o_enqueue, o_abort, o_idle, o_interrupt, o_poll,
+  o_frame, o_stop, o_root_ports, o_root_changed, o_root_connected, o_root_reset, o_describe
+};
+
+/* --- starting it ------------------------------------------------------------ */
+
+/* The controller taken from firmware if it holds it, reset, and made
+ * operational (5.1.1): its frame interval kept, the HCCA and the lists
+ * given to it, its interrupts let out, every port powered. */
+usb_hc_t *ohci_start(volatile uint8_t *regs, unsigned number, unsigned device, char *why,
+                     unsigned why_size)
+{
+  ohci_t  *o;
+  uint32_t fi, rha, rev;
+  unsigned waited;
+
+  if (ohci_count == OHCI_MAX) {
+    snprintf(why, why_size, "more OHCI controllers than this driver keeps (%u)", OHCI_MAX);
+    return NULL;
+  }
+  o = &ohcis[ohci_count];
+  memset(o, 0, sizeof *o);
+  o->regs = regs;
+  rev = reg_read(o, OHCI_REVISION) & 0xFFu;
+  if (rev != 0x10u && rev != 0x11u) {
+    snprintf(why, why_size, "its revision register says &%02X, not an OHCI 1.0", (unsigned)rev);
+    return NULL;
+  }
+  if ((reg_read(o, OHCI_CONTROL) & OHCI_CTL_IR) != 0) {
+    reg_write(o, OHCI_COMMAND_STATUS, OHCI_CS_OCR);
+    for (waited = 0; (reg_read(o, OHCI_CONTROL) & OHCI_CTL_IR) != 0 && waited < 50; waited++)
+      usb_hc_delay_us(1000);
+  }
+  reg_write(o, OHCI_INTERRUPT_DISABLE, 0xFFFFFFFFu);
+  fi = reg_read(o, OHCI_FM_INTERVAL) & 0x3FFFu;
+  if (fi == 0)
+    fi = OHCI_FI;
+  reg_write(o, OHCI_COMMAND_STATUS, OHCI_CS_HCR);
+  for (waited = 0; (reg_read(o, OHCI_COMMAND_STATUS) & OHCI_CS_HCR) != 0; waited++) {
+    if (waited >= 100) {
+      snprintf(why, why_size, "its reset did not finish (HcCommandStatus &%08X)",
+               (unsigned)reg_read(o, OHCI_COMMAND_STATUS));
+      return NULL;
+    }
+    usb_hc_delay_us(10);
+  }
+  /* Within 2 ms of the reset, before the controller goes to suspend. */
+  reg_write(o, OHCI_FM_INTERVAL, fi | OHCI_FSMPS(fi) |
+                                 ((reg_read(o, OHCI_FM_INTERVAL) & OHCI_FIT) ^ OHCI_FIT));
+  o->hcca = hcd_dma_alloc_aligned(HCCA_SIZE, 256u, &o->hcca_bus);
+  o->heads = hcd_dma_alloc_aligned(48u, 64u, &o->heads_bus);
+  if (o->hcca == NULL || o->heads == NULL || (o->hcca_bus >> 32) != 0 ||
+      (o->heads_bus >> 32) != 0) {
+    snprintf(why, why_size, "no memory below 4 GB for its HCCA and lists");
+    return NULL;
+  }
+  for (unsigned list = 0; list < 3; list++) {
+    volatile uint32_t *h = head(o, list);
+    h[ED_INFO] = ED_SKIP;
+    h[ED_TAILP] = 0;
+    h[ED_HEADP] = 0;
+    h[ED_NEXT] = 0;
+  }
+  for (unsigned i = 0; i < 32; i++)
+    ((volatile uint32_t *)(o->hcca + HCCA_INTERRUPT_TABLE))[i] = lo32(o->heads_bus + 32u);
+  usb_hc_barrier();
+  reg_write(o, OHCI_HCCA, lo32(o->hcca_bus));
+  reg_write(o, OHCI_CONTROL_HEAD_ED, lo32(o->heads_bus));
+  reg_write(o, OHCI_CONTROL_CURRENT_ED, 0);
+  reg_write(o, OHCI_BULK_HEAD_ED, lo32(o->heads_bus + 16u));
+  reg_write(o, OHCI_BULK_CURRENT_ED, 0);
+  reg_write(o, OHCI_PERIODIC_START, fi * 9u / 10u);
+  reg_write(o, OHCI_LS_THRESHOLD, 0x628u);
+  reg_write(o, OHCI_INTERRUPT_STATUS, 0xFFFFFFFFu);
+  reg_write(o, OHCI_INTERRUPT_ENABLE, OHCI_INT_MIE | OHCI_INT_WDH | OHCI_INT_UE |
+                                      OHCI_INT_RHSC | OHCI_INT_SO);
+  reg_write(o, OHCI_CONTROL, OHCI_CTL_CBSR(3) | OHCI_CTL_PLE | OHCI_CTL_CLE | OHCI_CTL_BLE |
+                             OHCI_CTL_HCFS_OPER);
+
+  rha = reg_read(o, OHCI_RH_DESCRIPTOR_A);
+  o->ports = OHCI_RHA_NDP(rha);
+  if (o->ports > USB_HC_ROOT_PORTS_MAX)
+    o->ports = USB_HC_ROOT_PORTS_MAX;
+  if ((rha & OHCI_RHA_NPS) == 0) {
+    if ((rha & OHCI_RHA_PSM) == 0)
+      reg_write(o, OHCI_RH_STATUS, OHCI_RHS_LPSC);
+    else
+      for (unsigned port = 0; port < o->ports; port++)
+        reg_write(o, OHCI_RH_PORT_STATUS(port), OHCI_PS_PPS);
+    usb_hc_delay_us(2000u * (OHCI_RHA_POTPGT(rha) != 0 ? OHCI_RHA_POTPGT(rha) : 10u));
+  }
+  o->running = true;
+  o->hc.ops = &ohci_ops;
+  o->hc.priv = o;
+  o->hc.number = number;
+  o->hc.device = device;
+  ohci_count++;
+  snprintf(why, why_size, "OHCI %u.%u, %u port%s, frame interval %u", (unsigned)(rev >> 4),
+           (unsigned)(rev & 0xFu), o->ports, o->ports == 1 ? "" : "s", (unsigned)fi);
+  return &o->hc;
+}

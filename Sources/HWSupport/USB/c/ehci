@@ -1,0 +1,1016 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* An EHCI host controller (h.usbhc, h.ehci), 23/11/2026, for the RK3399's
+ * two USB 2 hosts; written from Intel's EHCI specification 1.0, with
+ * nothing taken from another driver.  Written without the board: its host
+ * test (test.ehcitest) runs it against a model of the controller.
+ *
+ * The shape.  Each pipe has a queue head (QH), linked into the
+ * asynchronous ring (control and bulk) or the periodic list (interrupt)
+ * when the pipe opens and left there until it closes.  A pipe runs one
+ * transfer at a time, as the DWC driver's do: the transfer's qTDs (a
+ * setup, its data in pieces of up to 20 KB, a status) are made when it
+ * starts, and the QH's overlay pointed at the first while the QH is
+ * idle, which the controller then follows (4.10.2).  The transfer has
+ * finished when its last qTD is no longer active, when one halts, or
+ * when a data qTD of an IN comes back short; a short one goes on to the
+ * status stage of a control transfer by its alternate pointer, and to an
+ * inactive "dead" qTD otherwise, where the QH stops.
+ *
+ * Interrupt endpoints are polled in microframe 0 of every frame (every
+ * millisecond), more often than most ask, which a device answers with a
+ * NAK; a full- or low-speed one behind a high-speed hub is split, its
+ * start split in microframe 0 and its complete splits in 2, 3 and 4.
+ * Every frame list entry points at the first interrupt QH.
+ *
+ * Toggles.  A control pipe's come from its qTDs (DTC); everything else's
+ * are kept in the QH, carried in the pipe's data_toggle between
+ * transfers (written into the overlay at each start, read back at each
+ * end), so that usbd_clear_endpoint_stall's reset to DATA0 is obeyed.
+ *
+ * Taking a transfer back.  A QH whose transfer is aborted is unlinked;
+ * the transfer is finished at once, and the QH is relinked, its overlay
+ * cleared, once the controller has said it has let go of it: the
+ * asynchronous advance doorbell for the ring, or two frames for either
+ * (the doorbell is not trusted alone).  Until then hcd_idle says no, so
+ * usbdi does not free the buffer.
+ *
+ * Root ports.  A port with a high-speed device keeps it; a full- or
+ * low-speed one is given to the companion OHCI (PORT_OWNER, 4.2), which
+ * then finds it on its own root port.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ehci.h"
+#include "hcd.h"
+#include "usb.h"
+#include "usbdi.h"
+#include "usbhc.h"
+
+#define EHCI_MAX 2u
+#define QTD_BYTES_MAX (5u * 4096u)
+#define QTDS_MAX 8u                     /* setup, six data, status: 120 KB a transfer */
+
+/* A pipe's QH, and where it is. */
+enum { QH_UNLINKED, QH_LINKED, QH_UNLINKING };
+
+typedef struct eqh {
+  volatile uint32_t *hw;
+  uint64_t           bus;
+  usbd_pipe_t       *pipe;
+  struct eqh        *next;              /* in its list: the ring or the periodic chain */
+  bool               periodic;
+  unsigned           state;
+  bool               relink;            /* back in once the controller has let go */
+  bool               doorbell_rung;
+  uint32_t           unlink_frame;      /* FRINDEX when it was unlinked */
+  usbd_xfer_t       *active;            /* the transfer on the hardware */
+  void              *etd;               /* its qTDs (an etd_t), freed when let go */
+  struct eqh        *all_next;          /* every QH of the controller */
+  bool               closing;           /* freed once the controller lets go */
+} eqh_t;
+
+/* A transfer's qTDs, in one piece of DMA memory: this header, then the
+ * qTDs 64 bytes apart. */
+typedef struct {
+  unsigned count;
+  unsigned first_data, data_count;      /* which are data, for counting what moved */
+  unsigned status_index;                /* a control transfer's status, else count */
+  unsigned bytes[QTDS_MAX];
+  uint64_t bus;                         /* of qTD 0 */
+} etd_t;
+
+#define ETD_HEADER 64u
+#define ETD_QTD(t, i) ((volatile uint32_t *)((uint8_t *)(t) + ETD_HEADER + 64u * (i)))
+
+typedef struct {
+  usb_hc_t           hc;
+  volatile uint8_t  *cap;
+  volatile uint8_t  *op;
+  unsigned           ports;
+  bool               ppc;
+  volatile int       lock;
+  volatile uint32_t *frames;            /* the frame list */
+  uint64_t           frames_bus;
+  eqh_t              head;              /* the ring's head, never used for transfers */
+  eqh_t             *async;             /* the ring after the head, in order */
+  eqh_t             *periodic;          /* the interrupt QHs, in order */
+  eqh_t             *all;               /* every QH, linked or not */
+  volatile uint32_t *dead;              /* an inactive qTD, where a short IN stops */
+  uint64_t           dead_bus;
+  usbd_xfer_t       *done, *done_tail;
+  bool               running;
+  uint32_t           port_change;       /* PCD seen, not yet looked at */
+  unsigned long      interrupts, transfers, errors, shorts, stalls, aborts;
+  uint32_t           last_error_token;
+} ehci_t;
+
+static ehci_t ehcis[EHCI_MAX];
+static unsigned ehci_count;
+
+/* --- registers ----------------------------------------------------------- */
+
+#ifdef USB_HC_TEST
+/* The host test's model answers the operational registers, so that their
+ * write-1-to-clear bits and self-clearing resets behave (test.ehcitest). */
+uint32_t ehci_model_read(unsigned at);
+void     ehci_model_write(unsigned at, uint32_t v);
+static uint32_t op_read(ehci_t *e, unsigned at)
+{
+  (void)e;
+  return ehci_model_read(at);
+}
+
+static void op_write(ehci_t *e, unsigned at, uint32_t v)
+{
+  (void)e;
+  ehci_model_write(at, v);
+}
+#else
+static uint32_t op_read(ehci_t *e, unsigned at)
+{
+  return *(volatile uint32_t *)(e->op + at);
+}
+
+static void op_write(ehci_t *e, unsigned at, uint32_t v)
+{
+  *(volatile uint32_t *)(e->op + at) = v;
+}
+#endif
+
+static uint32_t cap_read(ehci_t *e, unsigned at)
+{
+  return *(volatile uint32_t *)(e->cap + at);
+}
+
+/* Waits up to us microseconds for a register's bits to be as asked. */
+static bool op_wait(ehci_t *e, unsigned at, uint32_t mask, uint32_t want, unsigned us)
+{
+  for (unsigned waited = 0;; waited += 10) {
+    if ((op_read(e, at) & mask) == want)
+      return true;
+    if (waited >= us)
+      return false;
+    usb_hc_delay_us(10);
+  }
+}
+
+static uint32_t frindex(ehci_t *e)
+{
+  return op_read(e, EHCI_FRINDEX) & 0x3FFFu;
+}
+
+/* Two frames (16 microframes) since then. */
+static bool two_frames_since(ehci_t *e, uint32_t then)
+{
+  return ((frindex(e) - then) & 0x3FFFu) >= 16u;
+}
+
+static uint32_t lo32(uint64_t bus)
+{
+  return (uint32_t)bus;
+}
+
+/* --- the QHs -------------------------------------------------------------- */
+
+/* The endpoint's characteristics and capabilities, from the pipe and its
+ * device as they are now: the address changes after SET_ADDRESS and the
+ * default pipe's packet size after the first eight bytes of the device
+ * descriptor, so these are written afresh at every start. */
+static void qh_info(eqh_t *q, uint32_t *info1, uint32_t *info2)
+{
+  usbd_pipe_t   *p = q->pipe;
+  usbd_device_t *d = p->device;
+  uint32_t       i1, i2;
+
+  i1 = QH_ADDR(d->address) | QH_ENDPT(p->endpoint) | QH_MAXP(p->max_packet);
+  i1 |= d->speed == USB_SPEED_HIGH ? QH_EPS_HIGH : d->speed == USB_SPEED_LOW ? QH_EPS_LOW
+                                                                              : QH_EPS_FULL;
+  if (p->type == UE_CONTROL) {
+    i1 |= QH_DTC;
+    if (d->speed != USB_SPEED_HIGH)
+      i1 |= QH_CONTROL;
+  }
+  if (!q->periodic)
+    i1 |= QH_RL(d->speed == USB_SPEED_HIGH ? 4u : 0u);
+  i2 = QH_MULT(1);
+  if (d->speed != USB_SPEED_HIGH)
+    i2 |= QH_HUB(d->tt_hub) | QH_PORT(d->tt_port);
+  if (q->periodic)
+    i2 |= d->speed == USB_SPEED_HIGH ? QH_SMASK(0x01) : QH_SMASK(0x01) | QH_CMASK(0x1C);
+  *info1 = i1;
+  *info2 = i2;
+}
+
+/* An idle QH's overlay: nothing to do, not halted, the toggle kept. */
+static void qh_clear_overlay(eqh_t *q, uint32_t toggle)
+{
+  q->hw[QH_OVERLAY + QTD_NEXT] = EHCI_LINK_T;
+  q->hw[QH_OVERLAY + QTD_ALT] = EHCI_LINK_T;
+  q->hw[QH_OVERLAY + QTD_TOKEN] = toggle;
+  for (unsigned n = 0; n < 5; n++) {
+    q->hw[QH_OVERLAY + QTD_BUF(n)] = 0;
+    q->hw[QH_OVERLAY + QTD_BUF_HI(n)] = 0;
+  }
+}
+
+static void periodic_point_frames(ehci_t *e, uint32_t link)
+{
+  for (unsigned f = 0; f < EHCI_FRAMES; f++)
+    e->frames[f] = link;
+}
+
+/* Into the ring after the head, or at the front of the periodic chain. */
+static void qh_link(ehci_t *e, eqh_t *q)
+{
+  if (q->periodic) {
+    q->hw[QH_LINK] = e->periodic != NULL ? lo32(e->periodic->bus) | EHCI_LINK_QH : EHCI_LINK_T;
+    q->next = e->periodic;
+    usb_hc_barrier();
+    e->periodic = q;
+    periodic_point_frames(e, lo32(q->bus) | EHCI_LINK_QH);
+  } else {
+    q->hw[QH_LINK] = e->head.hw[QH_LINK];
+    q->next = e->async;
+    usb_hc_barrier();
+    e->async = q;
+    e->head.hw[QH_LINK] = lo32(q->bus) | EHCI_LINK_QH;
+  }
+  usb_hc_barrier();
+  q->state = QH_LINKED;
+}
+
+/* Out of its list; the controller may still be looking at it until the
+ * doorbell or two frames (unlink_done). */
+static void qh_unlink(ehci_t *e, eqh_t *q)
+{
+  eqh_t **at = q->periodic ? &e->periodic : &e->async;
+  eqh_t  *prev = NULL;
+
+  while (*at != NULL && *at != q) {
+    prev = *at;
+    at = &(*at)->next;
+  }
+  if (*at == q) {
+    *at = q->next;
+    if (q->periodic) {
+      if (prev == NULL)
+        periodic_point_frames(e, q->hw[QH_LINK]);
+      else
+        prev->hw[QH_LINK] = q->hw[QH_LINK];
+    } else {
+      if (prev == NULL)
+        e->head.hw[QH_LINK] = q->hw[QH_LINK];
+      else
+        prev->hw[QH_LINK] = q->hw[QH_LINK];
+    }
+    usb_hc_barrier();
+  }
+  q->next = NULL;
+  q->state = QH_UNLINKING;
+  q->doorbell_rung = false;
+  q->unlink_frame = frindex(e);
+}
+
+/* --- transfers ------------------------------------------------------------ */
+
+static void etd_free(eqh_t *q)
+{
+  etd_t *t = q->etd;
+
+  if (t != NULL)
+    hcd_dma_free(t, ETD_HEADER + 64u * t->count);
+  q->etd = NULL;
+}
+
+/* One qTD: its token, its buffer pages from bus, its links filled in
+ * later. */
+static void qtd_fill(volatile uint32_t *td, uint32_t token, uint64_t bus, unsigned bytes)
+{
+  td[QTD_NEXT] = EHCI_LINK_T;
+  td[QTD_ALT] = EHCI_LINK_T;
+  td[QTD_TOKEN] = token | QTD_BYTES(bytes) | QTD_CERR(3) | QTD_STS_ACTIVE;
+  td[QTD_BUF(0)] = lo32(bus);
+  td[QTD_BUF_HI(0)] = 0;
+  for (unsigned n = 1; n < 5; n++) {
+    td[QTD_BUF(n)] = lo32((bus & ~0xFFFull) + 4096u * n);
+    td[QTD_BUF_HI(n)] = 0;
+  }
+}
+
+/* The qTDs of a transfer, linked: answers NULL if it will not fit. */
+static etd_t *etd_build(ehci_t *e, usbd_xfer_t *x)
+{
+  usbd_pipe_t *p = x->pipe;
+  bool         control = p->type == UE_CONTROL;
+  bool         in;
+  unsigned     n = 0, data = 0, left = x->length, mps = p->max_packet != 0 ? p->max_packet : 8u;
+  unsigned     sizes[QTDS_MAX];
+  uint64_t     at = x->buffer_dma, bus;
+  etd_t       *t;
+  uint32_t     toggle = QTD_TOGGLE;     /* a control transfer's data starts DATA1 */
+
+  in = control ? x->request != NULL && (x->request->type & USB_DIR_IN) != 0
+               : (p->endpoint & UE_DIR_IN) != 0;
+  /* How the data divides: each qTD as much as its five pages hold, a
+   * whole number of packets unless it is the last. */
+  do {
+    unsigned room = QTD_BYTES_MAX - (unsigned)(at & 0xFFFu), take = left;
+    if (take > room)
+      take = room - room % mps;
+    if (data == QTDS_MAX - 2u)
+      return NULL;
+    sizes[data++] = take;
+    left -= take;
+    at += take;
+  } while (left != 0);
+  if (control && x->length == 0)
+    data = 0;
+  n = data + (control ? 2u : 0u);
+
+  t = hcd_dma_alloc_aligned(ETD_HEADER + 64u * n, 64u, &bus);
+  if (t == NULL)
+    return NULL;
+  t->count = n;
+  t->bus = bus + ETD_HEADER;
+  t->first_data = control ? 1u : 0u;
+  t->data_count = data;
+  t->status_index = control ? n - 1u : n;
+
+  n = 0;
+  if (control) {
+    qtd_fill(ETD_QTD(t, 0), QTD_PID_SETUP, x->request_dma, 8);
+    t->bytes[n++] = 8;
+  }
+  at = x->buffer_dma;
+  for (unsigned i = 0; i < data; i++) {
+    uint32_t token = in ? QTD_PID_IN : QTD_PID_OUT;
+    if (control) {
+      token |= toggle;
+      if (((sizes[i] + mps - 1) / mps) & 1u)
+        toggle ^= QTD_TOGGLE;
+    }
+    qtd_fill(ETD_QTD(t, n), token, at, sizes[i]);
+    t->bytes[n++] = sizes[i];
+    at += sizes[i];
+  }
+  if (control) {
+    /* The status stage goes the other way, DATA1, no data; an IN status
+     * when there was no data stage. */
+    uint32_t token = (in && data != 0 ? QTD_PID_OUT : QTD_PID_IN) | QTD_TOGGLE | QTD_IOC;
+    qtd_fill(ETD_QTD(t, n), token, 0, 0);
+    t->bytes[n++] = 0;
+  } else {
+    ETD_QTD(t, n - 1)[QTD_TOKEN] |= QTD_IOC;
+  }
+
+  for (unsigned i = 0; i < n; i++) {
+    volatile uint32_t *td = ETD_QTD(t, i);
+    if (i + 1 < n)
+      td[QTD_NEXT] = lo32(t->bus + 64u * (i + 1));
+    /* Where a short IN goes: the status stage, or the dead qTD. */
+    if (in && i >= t->first_data && i < t->first_data + data)
+      td[QTD_ALT] = control ? lo32(t->bus + 64u * t->status_index) : lo32(e->dead_bus);
+  }
+  return t;
+}
+
+/* Starts the pipe's first waiting transfer on its idle, linked QH. */
+static void qh_start(ehci_t *e, eqh_t *q)
+{
+  usbd_pipe_t *p = q->pipe;
+  usbd_xfer_t *x;
+  etd_t       *t;
+  uint32_t     info1, info2;
+
+  if (q->active != NULL || q->state != QH_LINKED || !e->running)
+    return;
+  while ((x = p->queue) != NULL) {
+    t = etd_build(e, x);
+    if (t != NULL) {
+      x->hc_priv = t;
+      q->etd = t;
+      break;
+    }
+    /* Too big, or no memory: finished now, as an error. */
+    p->queue = x->next;
+    if (p->queue == NULL)
+      p->queue_tail = NULL;
+    x->queued = false;
+    x->status = USBD_NOMEM;
+    x->next = NULL;
+    if ((x->flags & USBD_SYNCHRONOUS) != 0)
+      __atomic_store_n(&x->done, true, __ATOMIC_RELEASE);
+    else {
+      if (e->done_tail != NULL)
+        e->done_tail->next = x;
+      else
+        e->done = x;
+      e->done_tail = x;
+    }
+  }
+  if (x == NULL)
+    return;
+  q->active = x;
+  x->in_process = true;
+  x->starts++;
+  qh_info(q, &info1, &info2);
+  q->hw[QH_INFO1] = info1;
+  q->hw[QH_INFO2] = info2;
+  qh_clear_overlay(q, p->type != UE_CONTROL && p->data_toggle != 0 ? QTD_TOGGLE : 0);
+  usb_hc_barrier();
+  q->hw[QH_OVERLAY + QTD_NEXT] = lo32(t->bus);
+  usb_hc_barrier();
+}
+
+/* Off its pipe's queue and onto the list to hand over (a synchronous one
+ * is only marked: whoever waits is watching). */
+static void finish(ehci_t *e, usbd_xfer_t *x, int status)
+{
+  usbd_pipe_t *p = x->pipe;
+  usbd_xfer_t **at = &p->queue, *prev = NULL;
+
+  while (*at != NULL && *at != x) {
+    prev = *at;
+    at = &(*at)->next;
+  }
+  if (*at == x) {
+    *at = x->next;
+    if (p->queue_tail == x)
+      p->queue_tail = prev;
+  }
+  x->queued = false;
+  x->in_process = false;
+  x->status = status;
+  x->next = NULL;
+  e->transfers++;
+  if ((x->flags & USBD_SYNCHRONOUS) != 0) {
+    __atomic_store_n(&x->done, true, __ATOMIC_RELEASE);
+    return;
+  }
+  if (e->done_tail != NULL)
+    e->done_tail->next = x;
+  else
+    e->done = x;
+  e->done_tail = x;
+}
+
+/* Whether the QH's transfer has finished, and how. */
+static void qh_check(ehci_t *e, eqh_t *q)
+{
+  usbd_xfer_t *x = q->active;
+  etd_t       *t;
+  unsigned     moved = 0, i;
+  int          status = USBD_NORMAL_COMPLETION;
+  bool         finished = false;
+
+  if (x == NULL)
+    return;
+  t = q->etd;
+  for (i = 0; i < t->count; i++) {
+    uint32_t token = ETD_QTD(t, i)[QTD_TOKEN];
+    bool     is_data = i >= t->first_data && i < t->first_data + t->data_count;
+
+    if ((token & QTD_STS_ACTIVE) != 0)
+      break;                            /* not reached, or still going */
+    if ((token & QTD_STS_HALTED) != 0) {
+      if (is_data)
+        moved += t->bytes[i] - QTD_BYTES_OF(token);
+      e->last_error_token = token;
+      if ((token & (QTD_STS_BABBLE | QTD_STS_DBE | QTD_STS_XACT)) != 0) {
+        status = USBD_IOERROR;
+        e->errors++;
+      } else {
+        status = USBD_STALLED;
+        e->stalls++;
+      }
+      finished = true;
+      break;
+    }
+    if (is_data) {
+      unsigned left = QTD_BYTES_OF(token);
+      moved += t->bytes[i] - left;
+      if (left != 0) {
+        e->shorts++;
+        if (x->pipe->type == UE_CONTROL) {
+          i = t->status_index - 1u;     /* on to the status stage */
+          continue;
+        }
+        finished = true;
+        break;
+      }
+    }
+    if (i == t->count - 1u)
+      finished = true;
+  }
+  if (!finished)
+    return;
+  x->actual = moved;
+  if (x->pipe->type != UE_CONTROL)
+    x->pipe->data_toggle = (q->hw[QH_OVERLAY + QTD_TOKEN] & QTD_TOGGLE) != 0 ? 1u : 0u;
+  q->active = NULL;
+  finish(e, x, status);
+  etd_free(q);
+  /* A halted QH is left halted until its next start clears the overlay;
+   * the controller passes over it until then. */
+  qh_start(e, q);
+}
+
+/* QHs taken out whose time has come: back in (an aborted transfer's
+ * pipe), or left out for pipe_close to free (a closing one).  A QH on
+ * the ring needs the doorbell rung after it was unlinked, and either its
+ * answer or two frames; a periodic one needs two frames. */
+static void unlink_progress(ehci_t *e, bool doorbell_answered)
+{
+  bool need_doorbell = false;
+
+  for (eqh_t *q = e->all; q != NULL; q = q->all_next) {
+    bool done;
+
+    if (q->state != QH_UNLINKING)
+      continue;
+    done = two_frames_since(e, q->unlink_frame) ||
+           (!q->periodic && q->doorbell_rung && doorbell_answered);
+    if (!done) {
+      if (!q->periodic && !q->doorbell_rung)
+        need_doorbell = true;
+      continue;
+    }
+    q->state = QH_UNLINKED;
+    etd_free(q);                        /* the aborted transfer's qTDs */
+    q->active = NULL;
+    if (q->relink && !q->closing) {
+      q->relink = false;
+      qh_clear_overlay(q, 0);
+      qh_link(e, q);
+      qh_start(e, q);
+    }
+  }
+  if (need_doorbell && (op_read(e, EHCI_USBCMD) & EHCI_CMD_IAAD) == 0) {
+    for (eqh_t *q = e->all; q != NULL; q = q->all_next)
+      if (q->state == QH_UNLINKING && !q->periodic)
+        q->doorbell_rung = true;
+    op_write(e, EHCI_USBCMD, op_read(e, EHCI_USBCMD) | EHCI_CMD_IAAD);
+  }
+}
+
+/* The controller's state read and acknowledged, and every QH with a
+ * transfer looked at.  Called with the lock held. */
+static void service(ehci_t *e)
+{
+  uint32_t sts;
+
+  if (!e->running)
+    return;
+  sts = op_read(e, EHCI_USBSTS);
+  if ((sts & EHCI_STS_ACK) != 0)
+    op_write(e, EHCI_USBSTS, sts & EHCI_STS_ACK);
+  if ((sts & EHCI_STS_PCD) != 0)
+    e->port_change = 1;
+  if ((sts & EHCI_STS_HSE) != 0) {
+    /* The controller has stopped itself (a bus error on its DMA). */
+    e->running = false;
+    e->errors++;
+    return;
+  }
+  for (eqh_t *q = e->all; q != NULL; q = q->all_next)
+    if (q->state == QH_LINKED && q->active != NULL)
+      qh_check(e, q);
+  unlink_progress(e, (sts & EHCI_STS_IAA) != 0);
+}
+
+static void deliver(ehci_t *e)
+{
+  for (;;) {
+    uint64_t     daif = usb_hc_lock(&e->lock);
+    usbd_xfer_t *x = e->done;
+
+    if (x != NULL) {
+      e->done = x->next;
+      if (e->done == NULL)
+        e->done_tail = NULL;
+      x->next = NULL;
+    }
+    usb_hc_unlock(&e->lock, daif);
+    if (x == NULL)
+      return;
+    usbd_transfer_complete(x);
+  }
+}
+
+/* --- the routines h.usbhc asks for ----------------------------------------- */
+
+static ehci_t *of(usb_hc_t *hc)
+{
+  return (ehci_t *)hc->priv;
+}
+
+static void e_pipe_init(usb_hc_t *hc, usbd_pipe_t *p)
+{
+  ehci_t  *e = of(hc);
+  eqh_t   *q;
+  uint64_t bus, daif;
+  void    *hw;
+
+  p->channel = -1;
+  p->hc_priv = NULL;
+  /* The QH's software half and its hardware half in one piece: the
+   * hardware's 68 bytes first (32-byte aligned), this after it. */
+  hw = hcd_dma_alloc_aligned(128u + sizeof(eqh_t), 64u, &bus);
+  if (hw == NULL)
+    return;
+  q = (eqh_t *)((uint8_t *)hw + 128u);
+  memset(q, 0, sizeof *q);
+  q->hw = hw;
+  q->bus = bus;
+  q->pipe = p;
+  q->periodic = p->type == UE_INTERRUPT || p->type == UE_ISOCHRONOUS;
+  {
+    uint32_t info1, info2;
+    qh_info(q, &info1, &info2);
+    q->hw[QH_INFO1] = info1;
+    q->hw[QH_INFO2] = info2;
+  }
+  q->hw[QH_CURRENT] = 0;
+  qh_clear_overlay(q, 0);
+  p->hc_priv = q;
+  daif = usb_hc_lock(&e->lock);
+  q->all_next = e->all;
+  e->all = q;
+  if (e->running)
+    qh_link(e, q);
+  usb_hc_unlock(&e->lock, daif);
+}
+
+static void e_pipe_close(usb_hc_t *hc, usbd_pipe_t *p)
+{
+  ehci_t  *e = of(hc);
+  eqh_t   *q = p->hc_priv;
+  uint64_t daif;
+
+  if (q == NULL)
+    return;
+  daif = usb_hc_lock(&e->lock);
+  q->closing = true;
+  q->relink = false;
+  if (q->state == QH_LINKED)
+    qh_unlink(e, q);
+  usb_hc_unlock(&e->lock, daif);
+  /* Up to 20 ms for the controller to let go, which takes at most two
+   * frames; with it stopped, at once. */
+  for (unsigned waited = 0; waited < 200; waited++) {
+    bool gone;
+    daif = usb_hc_lock(&e->lock);
+    if (e->running)
+      service(e);
+    else if (q->state == QH_UNLINKING)
+      q->state = QH_UNLINKED;
+    gone = q->state == QH_UNLINKED;
+    usb_hc_unlock(&e->lock, daif);
+    if (gone)
+      break;
+    usb_hc_delay_us(100);
+  }
+  daif = usb_hc_lock(&e->lock);
+  for (eqh_t **at = &e->all; *at != NULL; at = &(*at)->all_next)
+    if (*at == q) {
+      *at = q->all_next;
+      break;
+    }
+  etd_free(q);
+  usb_hc_unlock(&e->lock, daif);
+  p->hc_priv = NULL;
+  hcd_dma_free((void *)q->hw, 128u + sizeof(eqh_t));
+  deliver(e);
+}
+
+static int e_enqueue(usb_hc_t *hc, usbd_xfer_t *x)
+{
+  ehci_t      *e = of(hc);
+  usbd_pipe_t *p = x->pipe;
+  eqh_t       *q = p->hc_priv;
+  uint64_t     daif;
+
+  x->next = NULL;
+  x->actual = 0;
+  x->error_count = 0;
+  x->in_process = false;
+  x->done = false;
+  x->status = USBD_IN_PROGRESS;
+  x->hc_priv = NULL;
+  if (q == NULL)
+    return USBD_NOMEM;
+  daif = usb_hc_lock(&e->lock);
+  if (!e->running) {
+    usb_hc_unlock(&e->lock, daif);
+    return USBD_IOERROR;
+  }
+  x->queued = true;
+  if (p->queue_tail != NULL)
+    p->queue_tail->next = x;
+  else
+    p->queue = x;
+  p->queue_tail = x;
+  qh_start(e, q);
+  usb_hc_unlock(&e->lock, daif);
+  return USBD_IN_PROGRESS;
+}
+
+static void e_abort(usb_hc_t *hc, usbd_xfer_t *x, int status)
+{
+  ehci_t  *e = of(hc);
+  eqh_t   *q = x->pipe->hc_priv;
+  uint64_t daif = usb_hc_lock(&e->lock);
+
+  if (!x->queued) {
+    usb_hc_unlock(&e->lock, daif);
+    return;
+  }
+  e->aborts++;
+  if (q != NULL && q->active == x) {
+    /* On the hardware: the QH out until the controller lets go, the
+     * transfer finished now; its qTDs are freed when the QH is let go
+     * (unlink_progress), and the QH goes back in then. */
+    if (q->state == QH_LINKED)
+      qh_unlink(e, q);
+    q->relink = true;
+    finish(e, x, status);
+  } else {
+    finish(e, x, status);
+  }
+  usb_hc_unlock(&e->lock, daif);
+  deliver(e);
+}
+
+static bool e_idle(usb_hc_t *hc, const usbd_pipe_t *p)
+{
+  ehci_t  *e = of(hc);
+  eqh_t   *q = p->hc_priv;
+  bool     idle;
+  uint64_t daif;
+
+  if (q == NULL)
+    return true;
+  daif = usb_hc_lock(&e->lock);
+  idle = q->active == NULL && q->state != QH_UNLINKING;
+  usb_hc_unlock(&e->lock, daif);
+  return idle;
+}
+
+static void e_interrupt(usb_hc_t *hc)
+{
+  ehci_t  *e = of(hc);
+  uint64_t daif = usb_hc_lock(&e->lock);
+
+  e->interrupts++;
+  service(e);
+  usb_hc_unlock(&e->lock, daif);
+  deliver(e);
+}
+
+static void e_poll(usb_hc_t *hc)
+{
+  ehci_t  *e = of(hc);
+  uint64_t daif = usb_hc_lock(&e->lock);
+
+  service(e);
+  usb_hc_unlock(&e->lock, daif);
+}
+
+static void e_frame(usb_hc_t *hc)
+{
+  e_interrupt(hc);
+}
+
+static void e_stop(usb_hc_t *hc)
+{
+  ehci_t  *e = of(hc);
+  uint64_t daif = usb_hc_lock(&e->lock);
+
+  if (e->running) {
+    op_write(e, EHCI_USBINTR, 0);
+    op_write(e, EHCI_USBCMD, op_read(e, EHCI_USBCMD) & ~(EHCI_CMD_RS | EHCI_CMD_PSE | EHCI_CMD_ASE));
+    (void)op_wait(e, EHCI_USBSTS, EHCI_STS_HALTED, EHCI_STS_HALTED, 2000);
+    /* Every port back to the companion, as firmware expects to find it. */
+    op_write(e, EHCI_CONFIGFLAG, 0);
+    e->running = false;
+  }
+  usb_hc_unlock(&e->lock, daif);
+}
+
+/* --- root ports ------------------------------------------------------------ */
+
+static unsigned e_root_ports(usb_hc_t *hc)
+{
+  return of(hc)->ports;
+}
+
+static uint32_t port_read(ehci_t *e, unsigned port)
+{
+  return op_read(e, EHCI_PORTSC(port - 1u));
+}
+
+/* A port written without clearing its change bits by accident. */
+static void port_write(ehci_t *e, unsigned port, uint32_t v)
+{
+  op_write(e, EHCI_PORTSC(port - 1u), v & ~EHCI_PS_CLEAR);
+}
+
+static bool e_root_changed(usb_hc_t *hc)
+{
+  ehci_t  *e = of(hc);
+  bool     changed = false;
+  uint64_t daif = usb_hc_lock(&e->lock);
+
+  for (unsigned port = 1; port <= e->ports; port++) {
+    uint32_t v = port_read(e, port);
+    if ((v & EHCI_PS_CSC) != 0) {
+      op_write(e, EHCI_PORTSC(port - 1u), (v & ~EHCI_PS_CLEAR) | EHCI_PS_CSC);
+      changed = true;
+    }
+  }
+  e->port_change = 0;
+  usb_hc_unlock(&e->lock, daif);
+  return changed;
+}
+
+static bool e_root_connected(usb_hc_t *hc, unsigned port)
+{
+  ehci_t  *e = of(hc);
+  uint32_t v = port_read(e, port);
+  return (v & EHCI_PS_CCS) != 0 && (v & EHCI_PS_PO) == 0;
+}
+
+/* The port reset (4.2.2): a low-speed device (the line idle in the K
+ * state) goes to the companion at once; anything else is reset for 50
+ * ms, and is high speed if the port is enabled after it, full speed (for
+ * the companion) if not. */
+static int e_root_reset(usb_hc_t *hc, unsigned port)
+{
+  ehci_t  *e = of(hc);
+  uint32_t v = port_read(e, port);
+
+  if ((v & EHCI_PS_PO) != 0)
+    return USB_ROOT_HANDED;
+  if ((v & EHCI_PS_CCS) == 0)
+    return USB_ROOT_EMPTY;
+  if ((v & EHCI_PS_LS_MASK) == EHCI_PS_LS_K) {
+    port_write(e, port, v | EHCI_PS_PO);
+    return USB_ROOT_HANDED;
+  }
+  port_write(e, port, (v & ~EHCI_PS_PE) | EHCI_PS_PR);
+  usb_wait(6);                          /* USB 2.0 7.1.7.5: at least 50 ms */
+  port_write(e, port, port_read(e, port) & ~EHCI_PS_PR);
+  if (!op_wait(e, EHCI_PORTSC(port - 1u), EHCI_PS_PR, 0, 2000))
+    return USB_ROOT_FAILED;
+  usb_hc_delay_us(2000);
+  v = port_read(e, port);
+  if ((v & EHCI_PS_CCS) == 0)
+    return USB_ROOT_EMPTY;
+  if ((v & EHCI_PS_PE) == 0) {
+    port_write(e, port, v | EHCI_PS_PO);
+    return USB_ROOT_HANDED;
+  }
+  usb_wait(1);                          /* 10 ms of recovery (7.1.7.5) */
+  return (int)USB_SPEED_HIGH;
+}
+
+static void e_describe(usb_hc_t *hc, char *to, unsigned size)
+{
+  ehci_t *e = of(hc);
+  snprintf(to, size,
+           "EHCI %u: %s, %u port%s; %lu transfers, %lu short, %lu stalled, %lu errors "
+           "(last token &%08X), %lu aborted, %lu interrupts",
+           hc->number, e->running ? "running" : "stopped", e->ports, e->ports == 1 ? "" : "s",
+           e->transfers, e->shorts, e->stalls, e->errors, (unsigned)e->last_error_token,
+           e->aborts, e->interrupts);
+}
+
+static const usb_hc_ops_t ehci_ops = {
+  "EHCI", e_pipe_init, e_pipe_close, e_enqueue, e_abort, e_idle, e_interrupt, e_poll,
+  e_frame, e_stop, e_root_ports, e_root_changed, e_root_connected, e_root_reset, e_describe
+};
+
+/* --- starting it ------------------------------------------------------------ */
+
+/* The controller reset and started (4.1): stopped, reset, the frame list
+ * and the ring given to it, its interrupts let out, running, every port
+ * routed to it (CONFIGFLAG) and powered. */
+usb_hc_t *ehci_start(volatile uint8_t *regs, unsigned number, unsigned device, char *why,
+                     unsigned why_size)
+{
+  ehci_t  *e;
+  uint32_t hcs, hcc;
+
+  if (ehci_count == EHCI_MAX) {
+    snprintf(why, why_size, "more EHCI controllers than this driver keeps (%u)", EHCI_MAX);
+    return NULL;
+  }
+  e = &ehcis[ehci_count];
+  memset(e, 0, sizeof *e);
+  e->cap = regs;
+  e->op = regs + (*(volatile uint32_t *)regs & 0xFFu);
+  hcs = cap_read(e, EHCI_HCSPARAMS);
+  hcc = cap_read(e, EHCI_HCCPARAMS);
+  e->ports = EHCI_HCS_N_PORTS(hcs);
+  if (e->ports > USB_HC_ROOT_PORTS_MAX)
+    e->ports = USB_HC_ROOT_PORTS_MAX;
+  e->ppc = (hcs & EHCI_HCS_PPC) != 0;
+  if (e->op == e->cap || e->ports == 0) {
+    snprintf(why, why_size, "its registers do not look like an EHCI's (CAPLENGTH &%02X, "
+             "HCSPARAMS &%08X)", (unsigned)(*(volatile uint32_t *)regs & 0xFFu), (unsigned)hcs);
+    return NULL;
+  }
+
+  /* Stopped, then reset: firmware (U-Boot's USB keyboard) may have left it
+   * running. */
+  op_write(e, EHCI_USBINTR, 0);
+  op_write(e, EHCI_USBCMD, op_read(e, EHCI_USBCMD) & ~EHCI_CMD_RS);
+  if (!op_wait(e, EHCI_USBSTS, EHCI_STS_HALTED, EHCI_STS_HALTED, 20000)) {
+    snprintf(why, why_size, "it would not stop (USBSTS &%08X)",
+             (unsigned)op_read(e, EHCI_USBSTS));
+    return NULL;
+  }
+  op_write(e, EHCI_USBCMD, EHCI_CMD_HCRESET);
+  if (!op_wait(e, EHCI_USBCMD, EHCI_CMD_HCRESET, 0, 250000)) {
+    snprintf(why, why_size, "its reset did not finish (USBCMD &%08X)",
+             (unsigned)op_read(e, EHCI_USBCMD));
+    return NULL;
+  }
+  if ((hcc & EHCI_HCC_64BIT) != 0)
+    op_write(e, EHCI_CTRLDSSEGMENT, 0);
+
+  e->frames = hcd_dma_alloc_aligned(4u * EHCI_FRAMES, 4096u, &e->frames_bus);
+  e->head.hw = hcd_dma_alloc_aligned(128u, 64u, &e->head.bus);
+  e->dead = hcd_dma_alloc_aligned(64u, 64u, &e->dead_bus);
+  if (e->frames == NULL || e->head.hw == NULL || e->dead == NULL ||
+      (e->frames_bus >> 32) != 0 || (e->head.bus >> 32) != 0) {
+    snprintf(why, why_size, "no memory below 4 GB for its frame list and ring");
+    return NULL;
+  }
+  periodic_point_frames(e, EHCI_LINK_T);
+  /* The ring's head: itself alone, the H bit set, an overlay that is
+   * halted so that it is never run. */
+  e->head.hw[QH_LINK] = lo32(e->head.bus) | EHCI_LINK_QH;
+  e->head.hw[QH_INFO1] = QH_HEAD | QH_EPS_HIGH | QH_MAXP(64);
+  e->head.hw[QH_INFO2] = QH_MULT(1);
+  e->head.hw[QH_CURRENT] = 0;
+  qh_clear_overlay(&e->head, QTD_STS_HALTED);
+  e->head.state = QH_LINKED;
+  e->dead[QTD_NEXT] = EHCI_LINK_T;
+  e->dead[QTD_ALT] = EHCI_LINK_T;
+  e->dead[QTD_TOKEN] = 0;
+  usb_hc_barrier();
+
+  op_write(e, EHCI_PERIODICLISTBASE, lo32(e->frames_bus));
+  op_write(e, EHCI_ASYNCLISTADDR, lo32(e->head.bus));
+  op_write(e, EHCI_USBSTS, EHCI_STS_ACK);
+  op_write(e, EHCI_USBINTR, EHCI_STS_USBINT | EHCI_STS_USBERRINT | EHCI_STS_PCD |
+                            EHCI_STS_HSE | EHCI_STS_IAA);
+  op_write(e, EHCI_USBCMD, EHCI_CMD_ITC(8) | EHCI_CMD_PSE | EHCI_CMD_ASE | EHCI_CMD_RS);
+  op_write(e, EHCI_CONFIGFLAG, 1);
+  (void)op_read(e, EHCI_USBCMD);        /* the write posted (4.1) */
+  usb_hc_delay_us(5000);
+  if ((op_read(e, EHCI_USBSTS) & EHCI_STS_HALTED) != 0) {
+    snprintf(why, why_size, "it stayed halted after it was told to run (USBSTS &%08X)",
+             (unsigned)op_read(e, EHCI_USBSTS));
+    op_write(e, EHCI_CONFIGFLAG, 0);
+    return NULL;
+  }
+  if (e->ppc)
+    for (unsigned port = 1; port <= e->ports; port++)
+      port_write(e, port, port_read(e, port) | EHCI_PS_PP);
+  e->running = true;
+
+  e->hc.ops = &ehci_ops;
+  e->hc.priv = e;
+  e->hc.number = number;
+  e->hc.device = device;
+  ehci_count++;
+  snprintf(why, why_size, "EHCI %u.%02u, %u port%s%s%s, %u companion%s", 
+           (unsigned)(*(volatile uint16_t *)(regs + EHCI_HCIVERSION) >> 8),
+           (unsigned)(*(volatile uint16_t *)(regs + EHCI_HCIVERSION) & 0xFFu), e->ports,
+           e->ports == 1 ? "" : "s", e->ppc ? ", power switched" : "",
+           (hcc & EHCI_HCC_64BIT) != 0 ? ", 64-bit" : "", (unsigned)EHCI_HCS_N_CC(hcs),
+           EHCI_HCS_N_CC(hcs) == 1 ? "" : "s");
+  return &e->hc;
+}
