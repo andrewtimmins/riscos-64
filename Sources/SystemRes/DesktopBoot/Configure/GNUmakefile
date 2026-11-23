@@ -149,7 +149,7 @@ $(eval $(call page,NetSetup,netsetup,InetSetup))
 # !MousSetup in 5.30 Mouse's place on 8.00 as the Users page takes Lock's
 # (Andy, 23/11/2026: one universal page, what a machine lacks greyed),
 # with 5.30 Mouse's own icon, co_mouse (copied in iconsdone).
-EXTRA_MouseSetup := $(OBJ)/mousefiles.o $(OBJ)/rows.o
+EXTRA_MouseSetup := $(OBJ)/mousefiles.o
 $(eval $(call page,MouseSetup,mousesetup,MousSetup))
 # Processor (c.cpusetup; CPUPerf, HWSupport.CPUPerf), published as
 # !CPUSetup, with the Loader page's icon until mkicons draws its own.
