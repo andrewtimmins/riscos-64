@@ -135,7 +135,162 @@ static void reset(void)
   hidtouch_engine_init(&E, &s);
   sum_dx = sum_dy = sum_wheel = 0;
   memset(presses, 0, sizeof presses);
+  memset(&last, 0, sizeof last);
   releases = 0;
+}
+
+
+/* --- the Pinebook Pro's shape: report &1E, one finger a report (hybrid),
+ * the count and the button inside the finger's collection, scan time in a
+ * collection of its own (the board's descriptor, 23/11/2026) --- */
+
+static const uint8_t pbp[] = {
+  0x05, 0x0D, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x1E, 0x09, 0x22, 0xA1, 0x02,
+  0x15, 0x00, 0x25, 0x01, 0x09, 0x47, 0x09, 0x42, 0x95, 0x02, 0x75, 0x01, 0x81, 0x02,
+  0x95, 0x01, 0x75, 0x02, 0x25, 0x03, 0x09, 0x51, 0x81, 0x02,
+  0x09, 0x54, 0x25, 0x07, 0x95, 0x01, 0x75, 0x03, 0x81, 0x02,
+  0x05, 0x09, 0x09, 0x01, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+  0x05, 0x01, 0x15, 0x00, 0x26, 0x78, 0x05, 0x75, 0x10, 0x55, 0x0E, 0x65, 0x11, 0x09, 0x30,
+  0x35, 0x00, 0x46, 0xE0, 0x01, 0x95, 0x01, 0x81, 0x02,
+  0x26, 0x92, 0x03, 0x46, 0x40, 0x01, 0x09, 0x31, 0x81, 0x02, 0xC0,
+  0xA1, 0x02, 0x55, 0x0C, 0x66, 0x01, 0x10, 0x47, 0xFF, 0xFF, 0x00, 0x00,
+  0x27, 0xFF, 0xFF, 0x00, 0x00, 0x75, 0x10, 0x95, 0x01, 0x05, 0x0D, 0x09, 0x56, 0x81, 0x02,
+  0xC0, 0xC0,
+  0x05, 0x0D, 0x09, 0x0E, 0xA1, 0x01, 0x85, 0x22, 0x09, 0x22, 0xA1, 0x02,
+  0x09, 0x52, 0x15, 0x00, 0x25, 0x0A, 0x75, 0x08, 0x95, 0x01, 0xB1, 0x02, 0xC0, 0xC0
+};
+
+static hidtouch_layout_t P;
+
+/* One report of the Pinebook shape: one finger, count (0 in the
+ * continuation), the button, X and Y, scan time. */
+static void pfeed(int x, int y, bool tip, int id, unsigned count, bool button, unsigned ms)
+{
+  uint8_t          r[8];
+  hidtouch_frame_t fr;
+  static unsigned  prev;
+  unsigned         sc = ms * 10u;
+
+  r[0] = 0x1E;
+  r[1] = (uint8_t)(1u | (tip ? 2u : 0u) | ((unsigned)id & 3u) << 2 | (count & 7u) << 4 |
+                   (button ? 0x80u : 0u));
+  r[2] = (uint8_t)x;
+  r[3] = (uint8_t)(x >> 8);
+  r[4] = (uint8_t)y;
+  r[5] = (uint8_t)(y >> 8);
+  r[6] = (uint8_t)sc;
+  r[7] = (uint8_t)(sc >> 8);
+  if (!hidtouch_gather(&G, &P, r, 8, ms, &fr))
+    return;
+  hidtouch_engine(&E, &P, &fr, &last);
+  for (unsigned i = 0; i < last.n; i++) {
+    sum_dx += last.e[i].dx;
+    sum_dy += last.e[i].dy;
+    sum_wheel += last.e[i].wheel;
+    if (last.e[i].buttons != prev) {
+      if (last.e[i].buttons != 0)
+        presses[last.e[i].buttons & 7]++;
+      else
+        releases++;
+      prev = last.e[i].buttons;
+    }
+  }
+}
+
+static void pinebook(void)
+{
+  char what[120];
+  bool held_while_moving = false;
+
+  check(hidtouch_parse(pbp, sizeof pbp, &P), "the Pinebook shape is a touchpad");
+  check(P.report_id == 0x1E && P.fingers == 1 && P.report_bytes == 8,
+        "report &1E, one finger, 8 bytes");
+  check(P.count.size == 3 && P.count.offset == 4,
+        "the contact count, inside the finger's collection, is found (bits 4 to 6)");
+  check(P.button.size == 1 && P.button.offset == 7,
+        "the pad's button, inside the finger's collection, is found (bit 7)");
+  check(P.scan_time.size == 16 && P.scan_time.offset == 40, "the scan time is bytes 5 and 6");
+
+  /* Two fingers, hybrid: count 2 in the first report, 0 in the second. */
+  reset();
+  pfeed(500, 400, true, 0, 2, false, 1000);
+  pfeed(800, 400, true, 1, 0, false, 1000);
+  pfeed(500, 400, true, 0, 2, false, 1040);
+  pfeed(800, 400, true, 1, 0, false, 1040);
+  pfeed(500, 400, false, 0, 2, false, 1090);
+  pfeed(800, 400, false, 1, 0, false, 1090);
+  check(presses[HIDTOUCH_MENU] == 1 && presses[HIDTOUCH_SELECT] == 0,
+        "two fingers in two reports a frame tap Menu");
+
+  /* Two fingers scrolling, hybrid. */
+  reset();
+  pfeed(500, 200, true, 0, 2, false, 2000);
+  pfeed(800, 200, true, 1, 0, false, 2000);
+  for (unsigned i = 1; i <= 10; i++) {
+    int y = 200 + (int)i * 30;
+    pfeed(500, y, true, 0, 2, false, 2000 + i * 10);
+    pfeed(800, y, true, 1, 0, false, 2000 + i * 10);
+  }
+  snprintf(what, sizeof what, "two fingers moving, hybrid, turn the wheel (%d notches)", sum_wheel);
+  check(sum_wheel > 0 && sum_dx == 0, what);
+
+  /* A continuation with another frame's scan time is not taken. */
+  reset();
+  pfeed(500, 400, true, 0, 2, false, 3000);
+  pfeed(800, 400, true, 1, 0, false, 3010);
+  check(G.building.n == 1, "a continuation from another scan is not joined to the frame");
+
+  /* The pad's button with one finger at the bottom left: Select, held
+   * while the finger drags. */
+  reset();
+  pfeed(200, 850, true, 0, 1, false, 4000);
+  pfeed(200, 850, true, 0, 1, true, 4100);
+  check(presses[HIDTOUCH_SELECT] == 1, "pressing the pad (bottom left) with one finger: Select");
+  for (unsigned i = 1; i <= 5; i++) {
+    pfeed(200 + (int)i * 30, 850, true, 0, 1, true, 4100 + i * 10);
+    for (unsigned k = 0; k < last.n; k++)
+      if (last.e[k].dx != 0 && last.e[k].buttons == HIDTOUCH_SELECT)
+        held_while_moving = true;
+  }
+  check(held_while_moving && releases == 0, "dragging with it pressed moves with Select held");
+  pfeed(350, 850, true, 0, 1, false, 4300);
+  check(releases == 1, "letting the pad go releases Select");
+
+  /* A tap and its bounce: no second click. */
+  reset();
+  pfeed(500, 400, true, 0, 1, false, 5000);
+  pfeed(500, 400, false, 0, 1, false, 5080);
+  pfeed(500, 400, true, 0, 1, false, 5110);      /* 30 ms after: a bounce */
+  pfeed(500, 400, false, 0, 1, false, 5140);
+  check(presses[HIDTOUCH_SELECT] == 1 && releases == 1, "a tap's bounce is not another click");
+
+  /* A tap, then down again 150 ms later and moved: tap-and-drag. */
+  reset();
+  pfeed(500, 400, true, 0, 1, false, 6000);
+  pfeed(500, 400, false, 0, 1, false, 6080);
+  pfeed(500, 400, true, 0, 1, false, 6230);
+  check(presses[HIDTOUCH_SELECT] == 1, "the re-touch alone presses nothing yet");
+  pfeed(520, 400, true, 0, 1, false, 6240);       /* under 1.5 mm */
+  check(presses[HIDTOUCH_SELECT] == 1, "nor a small movement");
+  for (unsigned i = 1; i <= 5; i++)
+    pfeed(520 + (int)i * 20, 400, true, 0, 1, false, 6240 + i * 10);
+  check(presses[HIDTOUCH_SELECT] == 2, "moving it on presses Select for the drag");
+  pfeed(620, 400, false, 0, 1, false, 6400);
+  check(releases == 2, "and lifting ends the drag");
+
+  /* A tap, then a second still tap 150 ms later: a double-click. */
+  reset();
+  pfeed(500, 400, true, 0, 1, false, 7000);
+  pfeed(500, 400, false, 0, 1, false, 7080);
+  pfeed(500, 400, true, 0, 1, false, 7230);
+  pfeed(500, 400, false, 0, 1, false, 7300);
+  check(presses[HIDTOUCH_SELECT] == 2 && releases == 2, "two still taps are a double-click");
+
+  /* A brush: down for 15 ms. */
+  reset();
+  pfeed(500, 400, true, 0, 1, false, 8000);
+  pfeed(500, 400, false, 0, 1, false, 8015);
+  check(presses[HIDTOUCH_SELECT] == 0, "a brush of 15 ms is not a tap");
 }
 
 int main(void)
@@ -318,6 +473,8 @@ int main(void)
       check(1, "the Pinebook Pro's logged (truncated) descriptor is read without harm");
     }
   }
+
+  pinebook();
 
   printf("hidtouchtest: %d checks, %d failed\n", checks, failed);
   return failed != 0;
