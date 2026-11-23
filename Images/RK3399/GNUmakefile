@@ -105,6 +105,13 @@ USB      := ../../Sources/HWSupport/USB
 WIFI     := ../../Sources/Networking/WiFi
 # The battery, charger and power key (HAL_BMU), PortableHAL's SWIs.
 PORTABLE := ../../Sources/HWSupport/Portable
+# The sound system as on the Pi (Images.BCM2837), with RKSound (I2S1, the
+# ES8316 and the PL330, HAL_Audio) as its one controller in place of
+# HDMIAudio and BCMSound; SharedSound and SoundStream above it.
+SOUND    := ../../Sources/HWSupport/Sound
+SOUNDLIST := RKSound SoundDMA SoundControl SoundChannels SoundScheduler WaveSynth StringLib \
+             Percussion SharedSound SoundStream
+SOUNDMODS := $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)/$(WORK)/$(m))
 
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
@@ -124,6 +131,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(INTERNET)/$(WORK)/Internet $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
             $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
             $(PCI)/$(WORK)/PCI $(USB)/$(WORK)/USB $(WIFI)/$(WORK)/WiFi $(PORTABLE)/$(WORK)/Portable \
+            $(SOUNDMODS) \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
 COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $(TERRMGR) \
@@ -133,7 +141,8 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
               $(INTERNET) $(RESOLVER) $(MIMEMAP) $(FatFS) $(NTFS) $(ADFS) $(DEBUGGER) \
-              $(REMOTEDBG) $(PCI) $(USB) $(WIFI) $(PORTABLE) $(HAL)
+              $(REMOTEDBG) $(PCI) $(USB) $(WIFI) $(PORTABLE) \
+              $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 
 .PHONY: all components card clean
 
