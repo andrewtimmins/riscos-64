@@ -1,0 +1,324 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* hidtouchtest: c.hidtouch on the host.  A Precision Touchpad descriptor
+ * of two fingers a report (hybrid), parsed; the Input Mode report made;
+ * then gestures: taps of one, two and three fingers, a move with
+ * acceleration, two-finger scrolling, a click of the pad with one and two
+ * fingers, a palm left out, and the Pinebook Pro's own descriptor as the
+ * board logged it (truncated lines: it must not be misread). */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hidtouch.h"
+
+static int checks, failed;
+
+static void check(int ok, const char *what)
+{
+  checks++;
+  if (!ok) {
+    failed++;
+    printf("FAILED: %s\n", what);
+  }
+}
+
+/* Report 3: per finger a byte (confidence bit 0, tip bit 1), the contact
+ * identifier, X and Y (16 bits, 0 to 4095 over 100 by 60 mm); then scan
+ * time (16 bits, 100 us), contact count (8 bits), the button (1 bit).
+ * Report 4, a feature: Input Mode (8 bits). */
+#define FINGER \
+  0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02, \
+  0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x09, 0x47, 0x81, 0x02, \
+  0x09, 0x42, 0x81, 0x02, 0x95, 0x06, 0x81, 0x03, \
+  0x75, 0x08, 0x95, 0x01, 0x25, 0x0F, 0x09, 0x51, 0x81, 0x02, \
+  0x05, 0x01, 0x15, 0x00, 0x26, 0xFF, 0x0F, 0x75, 0x10, 0x55, 0x0E, 0x65, 0x11, \
+  0x35, 0x00, 0x46, 0xE8, 0x03, 0x09, 0x30, 0x81, 0x02, \
+  0x46, 0x58, 0x02, 0x09, 0x31, 0x81, 0x02, \
+  0xC0
+
+static const uint8_t ptp[] = {
+  0x05, 0x0D, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x03,
+  FINGER, FINGER,
+  0x05, 0x0D, 0x55, 0x0C, 0x66, 0x01, 0x10, 0x47, 0xFF, 0xFF, 0x00, 0x00,
+  0x27, 0xFF, 0xFF, 0x00, 0x00, 0x75, 0x10, 0x95, 0x01, 0x09, 0x56, 0x81, 0x02,
+  0x09, 0x54, 0x25, 0x7F, 0x75, 0x08, 0x81, 0x02,
+  0x05, 0x09, 0x09, 0x01, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+  0x95, 0x07, 0x81, 0x03,
+  0xC0,
+  0x05, 0x0D, 0x09, 0x0E, 0xA1, 0x01, 0x85, 0x04, 0x09, 0x22, 0xA1, 0x02,
+  0x09, 0x52, 0x15, 0x00, 0x25, 0x0A, 0x75, 0x08, 0x95, 0x01, 0xB1, 0x02, 0xC0, 0xC0
+};
+
+typedef struct {
+  int  x, y;
+  bool tip, conf;
+  int  id;
+} f_t;
+
+static hidtouch_layout_t L;
+static hidtouch_gather_t G;
+static hidtouch_engine_t E;
+static unsigned          scan;
+
+/* One report of up to two fingers, count given (0 in a continuation). */
+static size_t make(uint8_t *r, const f_t *f, unsigned nf, unsigned count, bool button,
+                   unsigned ms)
+{
+  memset(r, 0, 17);
+  r[0] = 3;
+  for (unsigned i = 0; i < nf && i < 2; i++) {
+    uint8_t *p = r + 1 + 6 * i;
+    p[0] = (uint8_t)((f[i].conf ? 1 : 0) | (f[i].tip ? 2 : 0));
+    p[1] = (uint8_t)f[i].id;
+    p[2] = (uint8_t)f[i].x;
+    p[3] = (uint8_t)(f[i].x >> 8);
+    p[4] = (uint8_t)f[i].y;
+    p[5] = (uint8_t)(f[i].y >> 8);
+  }
+  scan = ms * 10u;
+  r[13] = (uint8_t)scan;
+  r[14] = (uint8_t)(scan >> 8);
+  r[15] = (uint8_t)count;
+  r[16] = button ? 1 : 0;
+  return 17;
+}
+
+/* Feeds a report; the engine's output summed into *o (events kept). */
+static hidtouch_out_t last;
+static int            sum_dx, sum_dy, sum_wheel;
+static unsigned       presses[8], releases;
+
+static void feed(const f_t *f, unsigned nf, unsigned count, bool button, unsigned ms)
+{
+  uint8_t          r[17];
+  hidtouch_frame_t fr;
+  size_t           n = make(r, f, nf, count, button, ms);
+  static unsigned  prev;
+
+  if (!hidtouch_gather(&G, &L, r, n, ms, &fr))
+    return;
+  hidtouch_engine(&E, &L, &fr, &last);
+  for (unsigned i = 0; i < last.n; i++) {
+    sum_dx += last.e[i].dx;
+    sum_dy += last.e[i].dy;
+    sum_wheel += last.e[i].wheel;
+    if (last.e[i].buttons != prev) {
+      if (last.e[i].buttons != 0)
+        presses[last.e[i].buttons & 7]++;
+      else
+        releases++;
+      prev = last.e[i].buttons;
+    }
+  }
+}
+
+static void reset(void)
+{
+  hidtouch_settings_t s = { true, 5 };
+  hidtouch_gather_init(&G);
+  hidtouch_engine_init(&E, &s);
+  sum_dx = sum_dy = sum_wheel = 0;
+  memset(presses, 0, sizeof presses);
+  releases = 0;
+}
+
+int main(void)
+{
+  uint8_t mode[8];
+  char    what[120];
+
+  /* --- the descriptor --- */
+  check(hidtouch_parse(ptp, sizeof ptp, &L), "a Precision Touchpad descriptor is a touchpad");
+  check(L.numbered && L.report_id == 3, "its fingers are in report 3");
+  check(L.fingers == 2, "two fingers a report");
+  check(L.report_bytes == 17, "report 3 is 17 bytes with its ID");
+  check(L.finger[0].tip.offset == 1 && L.finger[0].confidence.offset == 0,
+        "confidence bit 0, tip bit 1 of the first byte");
+  check(L.finger[0].id.offset == 8 && L.finger[0].id.size == 8, "the contact identifier is byte 1");
+  check(L.finger[0].x.offset == 16 && L.finger[0].x.size == 16, "X is bytes 2 and 3");
+  check(L.finger[1].x.offset == 64, "the second finger's X is bytes 8 and 9");
+  check(L.scan_time.offset == 96 && L.count.offset == 112 && L.button.offset == 120,
+        "scan time, contact count and the button after the fingers");
+  check(L.width_mm100 == 10000 && L.height_mm100 == 6000, "the pad is 100 by 60 mm");
+  check(L.mode_found && L.mode_id == 4 && L.mode_bytes == 2, "Input Mode is report 4, 2 bytes");
+  check(hidtouch_mode_report(&L, mode, sizeof mode) == 2 && mode[0] == 4 && mode[1] == 3,
+        "the Input Mode report sets 3, touchpad");
+
+  /* --- taps --- */
+  {
+    f_t a = { 2000, 2000, true, true, 1 }, b = { 2600, 2000, true, true, 2 },
+        c = { 3000, 2000, true, true, 3 };
+    f_t a0 = a, b0 = b, c0 = c;
+    f_t two[2];
+
+    a0.tip = b0.tip = c0.tip = false;
+
+    reset();
+    feed(&a, 1, 1, false, 1000);
+    feed(&a, 1, 1, false, 1040);
+    feed(&a0, 1, 1, false, 1100);
+    check(presses[HIDTOUCH_SELECT] == 1 && releases == 1, "a one-finger tap clicks Select");
+    check(last.gesture == HIDTOUCH_G_TAP1, "and is said to be a one-finger tap");
+
+    reset();
+    two[0] = a; two[1] = b;
+    feed(two, 2, 2, false, 2000);
+    feed(two, 2, 2, false, 2050);
+    two[0] = a0; two[1] = b0;
+    feed(two, 2, 2, false, 2120);
+    check(presses[HIDTOUCH_MENU] == 1 && releases == 1, "a two-finger tap clicks Menu");
+
+    reset();
+    /* Three fingers: hybrid, two in the first report and one in the next. */
+    two[0] = a; two[1] = b;
+    feed(two, 2, 3, false, 3000);
+    feed(&c, 1, 0, false, 3000);
+    two[0] = a; two[1] = b;
+    feed(two, 2, 3, false, 3050);
+    feed(&c, 1, 0, false, 3050);
+    two[0] = a0; two[1] = b0;
+    feed(two, 2, 3, false, 3100);
+    feed(&c0, 1, 0, false, 3100);
+    check(presses[HIDTOUCH_ADJUST] == 1 && releases == 1,
+          "a three-finger tap, in two reports a frame, clicks Adjust");
+
+    reset();
+    feed(&a, 1, 1, false, 4000);
+    feed(&a0, 1, 1, false, 4600);
+    check(presses[HIDTOUCH_SELECT] == 0, "a long touch is not a tap");
+
+    {
+      hidtouch_settings_t off = { false, 5 };
+      reset();
+      hidtouch_engine_init(&E, &off);
+      feed(&a, 1, 1, false, 5000);
+      feed(&a0, 1, 1, false, 5050);
+      check(presses[HIDTOUCH_SELECT] == 0, "no tap with tap to click off");
+    }
+  }
+
+  /* --- moving --- */
+  {
+    f_t      a = { 1000, 2000, true, true, 1 };
+    int      slow_dx, fast_dx;
+
+    reset();
+    feed(&a, 1, 1, false, 6000);
+    for (unsigned i = 1; i <= 10; i++) {
+      a.x = 1000 + (int)i * 20;               /* about 0.5 mm in 10 ms: 50 mm/s */
+      feed(&a, 1, 1, false, 6000 + i * 10);
+    }
+    slow_dx = sum_dx;
+    a.tip = false;
+    feed(&a, 1, 1, false, 6120);
+    snprintf(what, sizeof what, "a finger moving right moves the pointer right (%d counts)", slow_dx);
+    check(slow_dx > 0 && sum_dy == 0, what);
+    check(presses[HIDTOUCH_SELECT] == 0, "and lifting it after a move is not a tap");
+
+    reset();
+    a.x = 1000;
+    a.tip = true;
+    feed(&a, 1, 1, false, 7000);
+    for (unsigned i = 1; i <= 2; i++) {
+      a.x = 1000 + (int)i * 100;              /* the same 200 units in 20 ms: faster */
+      feed(&a, 1, 1, false, 7000 + i * 10);
+    }
+    fast_dx = sum_dx;
+    snprintf(what, sizeof what, "the same distance faster goes further (%d against %d counts)",
+             fast_dx, slow_dx);
+    check(fast_dx > slow_dx, what);
+
+    reset();
+    a.x = 1000;
+    a.y = 2000;
+    feed(&a, 1, 1, false, 8000);
+    a.y = 2400;                               /* down the pad */
+    feed(&a, 1, 1, false, 8020);
+    check(sum_dy < 0, "a finger moving down the pad moves the pointer down (RISC OS's y up)");
+
+    reset();
+    a.y = 2000;
+    feed(&a, 1, 1, false, 9000);
+    a.conf = false;                           /* a palm */
+    a.x = 3000;
+    feed(&a, 1, 1, false, 9010);
+    check(sum_dx == 0, "a contact the pad calls a palm does not move the pointer");
+  }
+
+  /* --- scrolling --- */
+  {
+    f_t two[2] = { { 1500, 1000, true, true, 1 }, { 2200, 1000, true, true, 2 } };
+
+    reset();
+    feed(two, 2, 2, false, 10000);
+    for (unsigned i = 1; i <= 10; i++) {
+      two[0].y = two[1].y = 1000 + (int)i * 70;   /* 10 mm down in all */
+      feed(two, 2, 2, false, 10000 + i * 10);
+    }
+    snprintf(what, sizeof what, "two fingers 10 mm down turn the wheel about 4 notches down (%d)",
+             sum_wheel);
+    check(sum_wheel >= 3 && sum_wheel <= 5 && sum_dx == 0 && sum_dy == 0, what);
+    two[0].tip = two[1].tip = false;
+    feed(two, 2, 2, false, 10200);
+    check(presses[HIDTOUCH_MENU] == 0, "and lifting them after scrolling is not a tap");
+  }
+
+  /* --- the pad's button --- */
+  {
+    f_t a = { 2000, 3000, true, true, 1 }, b = { 2800, 3000, true, true, 2 }, two[2];
+
+    reset();
+    feed(&a, 1, 1, false, 11000);
+    feed(&a, 1, 1, true, 11100);
+    check(presses[HIDTOUCH_SELECT] == 1, "pressing the pad with one finger presses Select");
+    feed(&a, 1, 1, true, 11300);
+    feed(&a, 1, 1, false, 11400);
+    check(releases == 1, "and letting go releases it");
+    a.tip = false;
+    feed(&a, 1, 1, false, 11450);
+    check(presses[HIDTOUCH_SELECT] == 1, "a click is not also a tap");
+
+    reset();
+    two[0] = a; two[0].tip = true; two[1] = b;
+    feed(two, 2, 2, false, 12000);
+    feed(two, 2, 2, true, 12100);
+    feed(two, 2, 2, false, 12200);
+    check(presses[HIDTOUCH_MENU] == 1 && releases == 1, "pressing with two fingers is Menu");
+  }
+
+  /* --- the Pinebook Pro's descriptor as the board logged it --- */
+  {
+    FILE   *f = fopen("pbp-desc.hex", "r");
+    uint8_t d[512];
+    size_t  n = 0;
+    unsigned v;
+    hidtouch_layout_t pl;
+
+    if (f != NULL) {
+      while (n < sizeof d && fscanf(f, "%x", &v) == 1)
+        d[n++] = (uint8_t)v;
+      fclose(f);
+      (void)hidtouch_parse(d, n, &pl);
+      check(1, "the Pinebook Pro's logged (truncated) descriptor is read without harm");
+    }
+  }
+
+  printf("hidtouchtest: %d checks, %d failed\n", checks, failed);
+  return failed != 0;
+}

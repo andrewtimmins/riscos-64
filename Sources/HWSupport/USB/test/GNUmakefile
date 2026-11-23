@@ -9,14 +9,16 @@
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
-HEADERS := smsc95xx ehci ohci usb usbdi usbhc hcd hidcons
+HEADERS := smsc95xx ehci ohci usb usbdi usbhc hcd hidcons hidtouch inputmerge
 HCFLAGS := $(CFLAGS) -DUSB_HC_TEST -Wno-unused-function -I.
 
-all: work/smsc95xxtest work/ehcitest work/ohcitest work/hidconstest
+all: work/smsc95xxtest work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest
 	./work/smsc95xxtest
 	./work/ehcitest
 	./work/ohcitest
 	./work/hidconstest
+	./work/hidtouchtest
+	./work/inputtest
 work/inc:
 	@mkdir -p work/inc
 	@for h in $(HEADERS); do ln -sf "$$(cd .. && pwd)/h/$$h" work/inc/$$h.h; done
@@ -28,5 +30,9 @@ work/ohcitest: ohcitest.c hcmodel.c hcmodel.h ../c/ohci ../h/ohci ../h/usbhc ../
 	$(CC) $(HCFLAGS) -o $@ ohcitest.c hcmodel.c -x c ../c/ohci -x none
 work/hidconstest: hidconstest.c ../c/hidcons ../h/hidcons | work/inc
 	$(CC) $(CFLAGS) -o $@ hidconstest.c -x c ../c/hidcons -x none
+work/hidtouchtest: hidtouchtest.c ../c/hidtouch ../h/hidtouch | work/inc
+	$(CC) $(CFLAGS) -o $@ hidtouchtest.c -x c ../c/hidtouch -x none
+work/inputtest: inputtest.c ../c/inputmerge ../h/inputmerge | work/inc
+	$(CC) $(CFLAGS) -o $@ inputtest.c -x c ../c/inputmerge -x none
 clean:
 	rm -rf work
