@@ -1,6 +1,8 @@
 # USB's host tests, built for this computer and run:
 #   smsc95xxtest  c.smsc95xx, the LAN9514's registers and framing (the Pi 3
 #                 Model B's wired network), against a fake chip
+#   r8152test     c.r8152, the Realtek RTL8152/RTL8153's bring-up, link and
+#                 framing (USB Ethernet adaptors and docks), against a fake chip
 #   ehcitest      c.ehci against a model of an EHCI controller and a fake
 #                 device (the RK3399's USB 2 hosts)
 #   ohcitest      c.ohci against a model of an OHCI controller, the same
@@ -11,11 +13,12 @@
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
-HEADERS := smsc95xx ehci ohci usb usbdi usbhc hcd hidcons hidtouch inputmerge xhci hub usbpointer
+HEADERS := smsc95xx r8152 ehci ohci usb usbdi usbhc hcd hidcons hidtouch inputmerge xhci hub usbpointer
 HCFLAGS := $(CFLAGS) -DUSB_HC_TEST -Wno-unused-function -I.
 
-all: work/smsc95xxtest work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest work/hubtest
+all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest work/hubtest
 	./work/smsc95xxtest
+	./work/r8152test
 	./work/ehcitest
 	./work/ohcitest
 	./work/hidconstest
@@ -33,6 +36,8 @@ work/inc/.links: GNUmakefile
 	@touch $@
 work/smsc95xxtest: smsc95xxtest.c ../c/smsc95xx ../h/smsc95xx | work/inc
 	$(CC) $(CFLAGS) -o $@ smsc95xxtest.c -x c ../c/smsc95xx -x none
+work/r8152test: r8152test.c ../c/r8152 ../h/r8152 | work/inc
+	$(CC) $(CFLAGS) -o $@ r8152test.c -x c ../c/r8152 -x none
 work/ehcitest: ehcitest.c hcmodel.c hcmodel.h ../c/ehci ../h/ehci ../h/usbhc ../h/usbdi | work/inc
 	$(CC) $(HCFLAGS) -o $@ ehcitest.c hcmodel.c -x c ../c/ehci -x none
 work/ohcitest: ohcitest.c hcmodel.c hcmodel.h ../c/ohci ../h/ohci ../h/usbhc ../h/usbdi | work/inc
