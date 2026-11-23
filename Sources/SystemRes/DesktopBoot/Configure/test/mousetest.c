@@ -105,6 +105,50 @@ int main(void)
         "*Status WimpDoubleClickDelay");
   check(!mousefiles_parse_status("MouseStep  Auto\n", "MouseStep", &v), "a word is not a number");
 
+  /* The devices' bands (the Discs page's style). */
+  {
+    mouse_device_t      d;
+    mouse_device_text_t t;
+
+    memset(&d, 0, sizeof d);
+    d.bus = MOUSEDEV_USB;
+    d.kind = USBPTR_TOUCHPAD;
+    snprintf(d.name, sizeof d.name, "HAILUCK CO.,LTD USB KEYBOARD");
+    snprintf(d.path, sizeof d.path, "1");
+    d.ids = 0x258A001Eu;
+    d.caps = USBPTR_CAP_BUTTON | USBPTR_CAP_FINGERS | USBPTR_CAP_MODE;
+    d.state = USBPTR_STATE_TYPING;
+    d.interval_ms = 10;
+    d.interface = 1;
+    d.address = 3;
+    mousefiles_device(&d, &t);
+    check(strcmp(t.sprite, "pd_pad") == 0 && !t.badge, "a USB touchpad's band has the touchpad sprite");
+    check(strcmp(t.line2, "Touchpad, USB, port 1") == 0, "its kind and port");
+    check(strcmp(t.line3, "Off while typing") == 0, "its state, quiet after a key");
+    check(strstr(t.detail[1], "vendor &258A, product &001E") != NULL, "its details give the IDs");
+    check(strstr(t.detail[2], "clickpad") != NULL && strstr(t.detail[2], "each finger") != NULL,
+          "and what it can do");
+    check(strcmp(t.detail[3], "Read every 10 ms") == 0, "and how often it is read");
+    check(strcmp(t.detail[4], "The Touchpad settings apply to it") == 0,
+          "and that the Touchpad settings are its");
+
+    check(mousefiles_kind(USBPTR_KEYBOARD, "Logitech Wireless Presenter") == MOUSEDEV_REMOTE &&
+              mousefiles_kind(USBPTR_KEYBOARD, "USB Keyboard") == USBPTR_KEYBOARD,
+          "a keyboard called a presenter is a remote; a keyboard is a keyboard");
+
+    memset(&d, 0, sizeof d);
+    d.bus = MOUSEDEV_BLUETOOTH;
+    d.kind = USBPTR_MOUSE;
+    snprintf(d.name, sizeof d.name, "MX Anywhere 3");
+    d.bt_addr[0] = 0x66; d.bt_addr[5] = 0x11;
+    d.bt_link = 4;
+    mousefiles_device(&d, &t);
+    check(strcmp(t.sprite, "pd_mouse") == 0 && t.badge, "a Bluetooth mouse has the badge");
+    check(strncmp(t.line2, "Mouse, Bluetooth, 11:00:00:00:00:66", 35) == 0 && strcmp(t.line3, "Connected") == 0,
+          "its address and that it is connected");
+    check(t.key[0] == 'B', "and a key of its own across reads");
+  }
+
   printf("mousetest: %d checks, %d failed\n", checks, failed);
   return failed != 0;
 }

@@ -43,6 +43,10 @@ $(WORK)/inc/screenfiles.h: h/screenfiles
 	cp $< $@
 
 # The Mouse page's text (c.mousefiles) and the USB module's pointer SWIs.
+$(WORK)/inc/rows.h: h/rows
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
 $(WORK)/inc/mousefiles.h: h/mousefiles
 	@mkdir -p $(WORK)/inc
 	cp $< $@
@@ -72,7 +76,7 @@ $(WORK)/inc/inetstat.h: ../../../Lib/KernelLib/h/inetstat
 	cp $< $@
 
 $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
-             $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(SDK_LIBC)
+             $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -123,6 +127,7 @@ $(eval $(call page,DisplaySetup,displaysetup,ScrnSetup))
 # Doc.Plans.DiscManager D2), with 5.30 Discs' own icon, co_discs (copied
 # in iconsdone).  The RAM discs page is its own, !RAMSetup, its icon
 # mkicons' co_ramdisc.
+EXTRA_DiscManager := $(OBJ)/rows.o
 $(eval $(call page,DiscManager,discmgr,DiscSetup))
 $(eval $(call page,RAMSetup,ramsetup,RAMSetup))
 # Wayland (c.waylandsetup), its icon mkicons' co_wayland.
@@ -143,7 +148,7 @@ $(eval $(call page,NetSetup,netsetup,InetSetup))
 # !MousSetup in 5.30 Mouse's place on 8.00 as the Users page takes Lock's
 # (Andy, 23/11/2026: one universal page, what a machine lacks greyed),
 # with 5.30 Mouse's own icon, co_mouse (copied in iconsdone).
-EXTRA_MouseSetup := $(OBJ)/mousefiles.o
+EXTRA_MouseSetup := $(OBJ)/mousefiles.o $(OBJ)/rows.o
 $(eval $(call page,MouseSetup,mousesetup,MousSetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
@@ -180,6 +185,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	  cp "../HardDisc4/!Boot/Resources/Configure/!InetSetup/$$s,ff9" $(OUT)/!InetSetup/ || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!MousSetup/$$s,ff9" $(OUT)/!MousSetup/ || exit 1; done
+	cp $(WORK)/icons/MouseSetup/Sprites $(OUT)/!MousSetup/Sprites,ff9
 	cp $(WORK)/icons/NetSetup/Sprites $(OUT)/!InetSetup/Sprites,ff9
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  if [ -f $(WORK)/icons/WindowSetup/$$s ]; then cp $(WORK)/icons/WindowSetup/$$s $(OUT)/!WindSetup/$$s,ff9; \
