@@ -1,0 +1,470 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* HAL_CPUPerf (Kernel h.halapi, entry 143): the RK3399's two clusters'
+ * clocks and voltages, and its temperature sensors, for the CPUPerf
+ * module's governor (HWSupport.CPUPerf).  23/11/2026 (tpbpclock).
+ *
+ * The facts, each from the place named; "(to check)" marks what has not
+ * yet been seen on the board, which the first boot's log shows:
+ *
+ *   Operating points: rk3399-opp.dtsi, which rk3399-pinebook-pro.dts takes:
+ *   cluster 0 (the four Cortex-A53s, CPUs 0-3) 408 to 1416 MHz at 825 to
+ *   1125 mV; cluster 1 (the two Cortex-A72s, CPUs 4-5) 408 to 1800 MHz at
+ *   825 to 1200 mV.
+ *
+ *   Clocks: each cluster's core clock is its own PLL, LPLL (APLL_L, CRU
+ *   &0000) and BPLL (APLL_B, CRU &0020), as U-Boot leaves them selected
+ *   (CLKSEL0/2 bits 7:6 = 0, divider 1).  A PLL is changed as Linux's
+ *   rockchip_rk3399_pll_set_params does: slow mode (the core on the 24 MHz
+ *   crystal for a few microseconds), the dividers written, integer mode,
+ *   lock awaited (CON2 bit 31), normal mode.  The cluster's aclkm, atclk
+ *   and pclk_dbg dividers (CLKSEL0/1, 2/3: to check) are set first, for the
+ *   faster of the old and new rates, so the buses never run too fast.
+ *
+ *   Voltages: vdd_cpu_b is a Silergy SYR837 (fan53555 family) on I2C0 at
+ *   &40, its output 712.5 mV + 12.5 mV x VSEL[5:0], the register chosen by
+ *   its VSEL pin (GPIO1_C1: low VSEL0, high VSEL1; to check); vdd_cpu_l is
+ *   the RK808's BUCK2 (I2C0 &1B, BUCK2_ON_VSEL &33), 712.5 mV + 12.5 mV x
+ *   [5:0] (to check against the RK808 datasheet).  A voltage is moved in
+ *   25 mV steps, never above the operating point's own, and never above
+ *   1250 mV (big) or 1150 mV (little) whatever is asked.  A regulator whose
+ *   reading is not a plausible core voltage (800 to 1300 mV, enabled) is
+ *   not trusted, and its cluster's operating point is then never changed.
+ *
+ *   Temperatures: the TSADC at &FF260000 (rk3399.dtsi), channel 0 the CPUs,
+ *   channel 1 the GPU, in auto mode at 750 kHz (CLKSEL27, to check), its
+ *   10-bit code turned into degrees by the RK3399's table (Linux's
+ *   rockchip_thermal.c rk3399_code_table: facts), trips from rk3399.dtsi's
+ *   thermal zones with the brief's hot step: passive 70 C, hot 85 C,
+ *   critical 95 C (the GPU's passive 75 C).  A reading outside the table,
+ *   or below 0 C or above 125 C, is not trusted: the sensor says unknown,
+ *   and the governor holds the clusters at 1008 MHz at most. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "halapi.h"
+#include "log.h"
+#include "pllcalc.h"
+#include "rkio.h"
+
+hal_cpuperf_fn HAL_CPUPerf;
+
+/* --- the operating points ----------------------------------------------------------- */
+
+typedef struct { uint32_t khz, uv; } point_t;
+
+static const point_t little_points[] = {
+  { 408000, 825000 }, { 600000, 825000 }, { 816000, 850000 }, { 1008000, 925000 },
+  { 1200000, 1000000 }, { 1416000, 1125000 },
+};
+static const point_t big_points[] = {
+  { 408000, 825000 }, { 600000, 825000 }, { 816000, 825000 }, { 1008000, 875000 },
+  { 1200000, 950000 }, { 1416000, 1025000 }, { 1608000, 1100000 }, { 1800000, 1200000 },
+};
+
+#define CRU_LPLL      0x0000u
+#define CRU_BPLL      0x0020u
+#define PLL_CON(b, n) (RK_CRU + (b) + 4u * (n))
+#define PLL_LOCK      (1u << 31)                     /* CON2 */
+#define PLL_DSMPD     (1u << 3)                      /* CON3: integer mode */
+#define PLL_MODE_SHIFT 8u                            /* CON3 9:8: 0 slow, 1 normal */
+#define HIWORD(mask, v) (((uint32_t)(mask) << 16) | (uint32_t)(v))
+
+#define I2C_PMIC      0u
+#define RK808_ADDR    0x1Bu
+#define RK808_BUCK2   0x33u                          /* BUCK2_ON_VSEL (to check) */
+#define SYR837_ADDR   0x40u
+#define SYR837_VSEL0  0x00u
+#define SYR837_VSEL1  0x01u
+#define SYR_BUCK_EN   (1u << 7)
+#define PIN_SYR_VSEL  RK_PIN(1, RK_C, 1)             /* vsel-gpios (to check) */
+
+#define UV_BASE       712500u
+#define UV_STEP       12500u
+#define RAMP_STEP     25000u
+
+typedef struct {
+  const char    *name;                               /* for the log */
+  const point_t *point;
+  unsigned       points;
+  uint32_t       cpus, capacity;
+  uint32_t       pll;                                /* CRU offset */
+  uint32_t       clksel;                             /* CLKSEL n: aclkm; n+1: atclk, pclk_dbg */
+  uint32_t       uv_cap;
+  bool           big;
+  /* What is known now. */
+  bool           trusted;
+  uint32_t       khz, uv;
+  unsigned       current;                            /* point index, or ~0u */
+} cluster_t;
+
+static cluster_t cluster[2] = {
+  { "Cortex-A53 x4", little_points, sizeof little_points / sizeof little_points[0], 0x0Fu, 1u,
+    CRU_LPLL, 0u, 1150000u, false, false, 0, 0, ~0u },
+  { "Cortex-A72 x2", big_points, sizeof big_points / sizeof big_points[0], 0x30u, 2u,
+    CRU_BPLL, 2u, 1250000u, true, false, 0, 0, ~0u },
+};
+
+static volatile int lock_word;
+static bool         started;
+
+static void take(void)
+{
+  while (__atomic_exchange_n(&lock_word, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void give(void)
+{
+  __atomic_store_n(&lock_word, 0, __ATOMIC_RELEASE);
+}
+
+static void delay_us(unsigned us)
+{
+  uint64_t f, t0, t;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
+  do
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
+  while ((t - t0) * 1000000u < (uint64_t)f * us);
+}
+
+/* --- the PLLs --------------------------------------------------------------------- */
+
+static bool pll_read(const cluster_t *c, rk_pll_t *p)
+{
+  uint32_t con0 = rk_read(PLL_CON(c->pll, 0)), con1 = rk_read(PLL_CON(c->pll, 1));
+  uint32_t con3 = rk_read(PLL_CON(c->pll, 3));
+
+  p->fbdiv = con0 & 0xFFFu;
+  p->refdiv = con1 & 0x3Fu;
+  p->postdiv1 = (con1 >> 8) & 7u;
+  p->postdiv2 = (con1 >> 12) & 7u;
+  return ((con3 >> PLL_MODE_SHIFT) & 3u) == 1u && rk_pll_rate(p) != 0;
+}
+
+/* The cluster's bus dividers for a core clock of khz (to check): aclkm
+ * half the core, atclk and pclk_dbg 200 MHz at most. */
+static void buses_for(const cluster_t *c, uint32_t khz)
+{
+  uint32_t d = (khz + 199999u) / 200000u;
+
+  d = d > 1u ? d - 1u : 1u;
+  rk_write(RK_CRU + RK_CRU_CLKSEL(c->clksel), HIWORD(0x1Fu << 8, 1u << 8));
+  rk_write(RK_CRU + RK_CRU_CLKSEL(c->clksel + 1u), HIWORD((0x1Fu << 8) | 0x1Fu, (d << 8) | d));
+}
+
+static bool pll_set(cluster_t *c, uint32_t khz)
+{
+  rk_pll_t want, old;
+  bool     locked = false;
+
+  if (!rk_pll_params(khz, &want))
+    return false;
+  (void)pll_read(c, &old);
+  rk_write(PLL_CON(c->pll, 3), HIWORD(3u << PLL_MODE_SHIFT, 0u));            /* slow */
+  rk_write(PLL_CON(c->pll, 0), HIWORD(0xFFFu, want.fbdiv));
+  rk_write(PLL_CON(c->pll, 1), HIWORD(0x773Fu, want.refdiv | want.postdiv1 << 8 |
+                                               want.postdiv2 << 12));
+  rk_write(PLL_CON(c->pll, 3), HIWORD(PLL_DSMPD, PLL_DSMPD));
+  for (unsigned i = 0; i < 1000u && !locked; i++) {
+    if ((rk_read(PLL_CON(c->pll, 2)) & PLL_LOCK) != 0)
+      locked = true;
+    else
+      delay_us(1);
+  }
+  if (!locked) {
+    rk_write(PLL_CON(c->pll, 0), HIWORD(0xFFFu, old.fbdiv));
+    rk_write(PLL_CON(c->pll, 1), HIWORD(0x773Fu, old.refdiv | old.postdiv1 << 8 |
+                                                 old.postdiv2 << 12));
+    for (unsigned i = 0; i < 1000u && (rk_read(PLL_CON(c->pll, 2)) & PLL_LOCK) == 0; i++)
+      delay_us(1);
+  }
+  rk_write(PLL_CON(c->pll, 3), HIWORD(3u << PLL_MODE_SHIFT, 1u << PLL_MODE_SHIFT));  /* normal */
+  if (locked)
+    c->khz = khz;
+  return locked;
+}
+
+/* --- the regulators ----------------------------------------------------------------- */
+
+static unsigned syr_reg(void)
+{
+  return rk_gpio_level(PIN_SYR_VSEL) ? SYR837_VSEL1 : SYR837_VSEL0;
+}
+
+static bool volt_read(const cluster_t *c, uint32_t *uv)
+{
+  uint8_t v = 0;
+
+  if (c->big) {
+    if (rk_iic_reg_read(I2C_PMIC, SYR837_ADDR, syr_reg(), &v) != 0 || (v & SYR_BUCK_EN) == 0)
+      return false;
+  } else if (rk_iic_reg_read(I2C_PMIC, RK808_ADDR, RK808_BUCK2, &v) != 0) {
+    return false;
+  }
+  *uv = UV_BASE + UV_STEP * (v & 0x3Fu);
+  return true;
+}
+
+static bool volt_write(const cluster_t *c, uint32_t uv)
+{
+  uint8_t v = 0, sel = (uint8_t)((uv - UV_BASE + UV_STEP - 1u) / UV_STEP);
+  unsigned reg = c->big ? syr_reg() : RK808_BUCK2;
+  unsigned addr = c->big ? SYR837_ADDR : RK808_ADDR;
+
+  if (rk_iic_reg_read(I2C_PMIC, addr, reg, &v) != 0)
+    return false;
+  v = (uint8_t)((v & 0xC0u) | (sel & 0x3Fu));
+  if (rk_iic_reg_write(I2C_PMIC, addr, reg, v) != 0)
+    return false;
+  return true;
+}
+
+/* To target in steps, then read back.  False leaves the cluster
+ * untrusted. */
+static bool volt_ramp(cluster_t *c, uint32_t target)
+{
+  uint32_t now = c->uv, back = 0;
+
+  if (target > c->uv_cap)
+    target = c->uv_cap;
+  while (now != target) {
+    now = target > now ? (target - now > RAMP_STEP ? now + RAMP_STEP : target)
+                       : (now - target > RAMP_STEP ? now - RAMP_STEP : target);
+    if (!volt_write(c, now)) {
+      hlog("CPUPerf: %s: the regulator did not take %u mV: no more changes", c->name,
+           (unsigned)(now / 1000u));
+      c->trusted = false;
+      return false;
+    }
+    delay_us(200);
+  }
+  delay_us(500);
+  if (!volt_read(c, &back) || back < target || back > target + UV_STEP) {
+    hlog("CPUPerf: %s: asked for %u mV, the regulator reads %u mV: no more changes", c->name,
+         (unsigned)(target / 1000u), (unsigned)(back / 1000u));
+    c->trusted = false;
+    return false;
+  }
+  c->uv = back;
+  return true;
+}
+
+/* --- the temperature sensors -------------------------------------------------------- */
+
+#define TSADC          0xFF260000u
+#define TSADC_AUTO_CON 0x04u
+#define TSADC_DATA(n)  (0x20u + 4u * (n))
+#define TSADC_HT_DEB   0x60u
+#define TSADC_SHUT_DEB 0x64u
+#define TSADC_PERIOD   0x68u
+#define TSADC_PERIOD_HT 0x6Cu
+#define TSADC_AUTO_EN  (1u << 0)
+#define TSADC_Q_SEL    (1u << 1)
+#define TSADC_SRC(n)   (1u << (4u + (n)))
+
+/* rk3399_code_table (Linux rockchip_thermal.c, facts): code, millidegrees. */
+static const struct { uint16_t code; int32_t mc; } code_table[] = {
+  { 402, -40000 }, { 410, -35000 }, { 419, -30000 }, { 427, -25000 }, { 436, -20000 },
+  { 444, -15000 }, { 453, -10000 }, { 461, -5000 }, { 470, 0 }, { 478, 5000 },
+  { 487, 10000 }, { 496, 15000 }, { 504, 20000 }, { 513, 25000 }, { 521, 30000 },
+  { 530, 35000 }, { 538, 40000 }, { 547, 45000 }, { 555, 50000 }, { 564, 55000 },
+  { 573, 60000 }, { 581, 65000 }, { 590, 70000 }, { 599, 75000 }, { 607, 80000 },
+  { 616, 85000 }, { 624, 90000 }, { 633, 95000 }, { 642, 100000 }, { 650, 105000 },
+  { 659, 110000 }, { 668, 115000 }, { 677, 120000 }, { 685, 125000 },
+};
+
+static const hal_thermal_t sensors[2] = {
+  { sizeof(hal_thermal_t), 70000, 85000, 95000, "CPU" },
+  { sizeof(hal_thermal_t), 75000, 85000, 95000, "GPU" },
+};
+
+static long code_to_mc(uint32_t code)
+{
+  unsigned n = sizeof code_table / sizeof code_table[0];
+
+  if (code < code_table[0].code || code > code_table[n - 1].code)
+    return HAL_TEMP_UNKNOWN;
+  for (unsigned i = 1; i < n; i++)
+    if (code <= code_table[i].code) {
+      int32_t span = code_table[i].code - code_table[i - 1].code;
+      int32_t mc = code_table[i - 1].mc + (int32_t)(code - code_table[i - 1].code) *
+                   (code_table[i].mc - code_table[i - 1].mc) / span;
+      return (mc < 0 || mc > 125000) ? HAL_TEMP_UNKNOWN : (long)mc;
+    }
+  return HAL_TEMP_UNKNOWN;
+}
+
+static void tsadc_start(void)
+{
+  uint32_t auto_con = rk_read(TSADC + TSADC_AUTO_CON);
+
+  hlog("CPUPerf: TSADC: AUTO_CON &%08X, CLKSEL27 &%04X, CLKGATE9 &%04X as found",
+       (unsigned)auto_con, (unsigned)(rk_read(RK_CRU + RK_CRU_CLKSEL(27)) & 0xFFFFu),
+       (unsigned)(rk_read(RK_CRU + RK_CRU_CLKGATE(9)) & 0xFFFFu));
+  if ((auto_con & TSADC_AUTO_EN) != 0)
+    return;
+  /* clk_tsadc from the 24 MHz crystal divided by 32: 750 kHz (CLKSEL27
+   * bit 15 the source, 9:0 the divider; its gate CLKGATE9 bit 1; to check). */
+  rk_write(RK_CRU + RK_CRU_CLKSEL(27), HIWORD((1u << 15) | 0x3FFu, 31u));
+  rk_write(RK_CRU + RK_CRU_CLKGATE(9), HIWORD(1u << 1, 0u));
+  rk_write(TSADC + TSADC_PERIOD, 1875u);            /* 2.5 ms at 750 kHz */
+  rk_write(TSADC + TSADC_PERIOD_HT, 1875u);
+  rk_write(TSADC + TSADC_HT_DEB, 4u);
+  rk_write(TSADC + TSADC_SHUT_DEB, 4u);
+  rk_write(TSADC + TSADC_AUTO_CON, TSADC_AUTO_EN | TSADC_Q_SEL | TSADC_SRC(0) | TSADC_SRC(1));
+  hlog("CPUPerf: TSADC started in auto mode, channels 0 (CPU) and 1 (GPU)");
+}
+
+static long temperature(unsigned s)
+{
+  if (s >= 2u)
+    return HAL_TEMP_UNKNOWN;
+  return code_to_mc(rk_read(TSADC + TSADC_DATA(s)) & 0x3FFu);
+}
+
+/* --- what U-Boot left -------------------------------------------------------------- */
+
+static void start(void)
+{
+  for (unsigned n = 0; n < 2u; n++) {
+    cluster_t *c = &cluster[n];
+    rk_pll_t   p;
+    uint32_t   uv = 0;
+    bool       pll_ok = pll_read(c, &p), volt_ok = volt_read(c, &uv);
+
+    c->khz = pll_ok ? rk_pll_rate(&p) : 0;
+    c->uv = volt_ok ? uv : 0;
+    c->current = ~0u;
+    for (unsigned i = 0; i < c->points; i++)
+      if (c->point[i].khz == c->khz)
+        c->current = i;
+    c->trusted = pll_ok && volt_ok && uv >= 800000u && uv <= 1300000u;
+    hlog("CPUPerf: %s: U-Boot left %u MHz (PLL refdiv %u fbdiv %u postdiv %u/%u)%s, "
+         "%u mV (%s)%s", c->name, (unsigned)(c->khz / 1000u), (unsigned)p.refdiv,
+         (unsigned)p.fbdiv, (unsigned)p.postdiv1, (unsigned)p.postdiv2,
+         pll_ok ? "" : " (not in normal mode)", (unsigned)(c->uv / 1000u),
+         c->big ? "SYR837 on I2C0 &40" : "RK808 BUCK2", c->trusted ? "" :
+         "; NOTICE: not trusted, its clock is left alone");
+    for (unsigned i = 0; i < c->points; i++)
+      hlog("CPUPerf: %s: point %u: %u MHz at %u mV", c->name, i,
+           (unsigned)(c->point[i].khz / 1000u), (unsigned)(c->point[i].uv / 1000u));
+  }
+  tsadc_start();
+}
+
+static intptr_t set_point(unsigned n, unsigned i)
+{
+  cluster_t     *c = &cluster[n];
+  const point_t *p;
+
+  if (!c->trusted || i >= c->points)
+    return 0;
+  p = &c->point[i];
+  if (p->khz == c->khz) {
+    c->current = i;
+    if (p->uv < c->uv && !volt_ramp(c, p->uv))
+      return 0;
+    return 1;
+  }
+  if (p->khz > c->khz) {
+    buses_for(c, p->khz);
+    if (p->uv > c->uv && !volt_ramp(c, p->uv))
+      return 0;
+    if (!pll_set(c, p->khz)) {
+      hlog("CPUPerf: %s: its PLL did not lock at %u MHz: left at %u MHz", c->name,
+           (unsigned)(p->khz / 1000u), (unsigned)(c->khz / 1000u));
+      return 0;
+    }
+  } else {
+    if (!pll_set(c, p->khz)) {
+      hlog("CPUPerf: %s: its PLL did not lock at %u MHz: left at %u MHz", c->name,
+           (unsigned)(p->khz / 1000u), (unsigned)(c->khz / 1000u));
+      return 0;
+    }
+    if (p->uv < c->uv && !volt_ramp(c, p->uv))
+      return 0;
+    buses_for(c, p->khz);
+  }
+  c->current = i;
+  return 1;
+}
+
+intptr_t HAL_CPUPerf(uintptr_t reason, uintptr_t a2, uintptr_t a3)
+{
+  intptr_t r = 0;
+
+  take();
+  if (!started) {
+    started = true;
+    start();
+  }
+  switch (reason) {
+  case HAL_CPUPERF_CLUSTERS:
+    r = 2;
+    break;
+  case HAL_CPUPERF_CLUSTER_INFO: {
+    hal_cpuperf_cluster_t *out = (hal_cpuperf_cluster_t *)a3;
+    if (a2 < 2u && out != NULL && out->size >= sizeof *out) {
+      const cluster_t *c = &cluster[a2];
+      memset(out, 0, sizeof *out);
+      out->size = sizeof *out;
+      out->cpus = c->cpus;
+      out->points = c->points;
+      out->current = c->current;
+      out->capacity = c->capacity;
+      strncpy(out->name, c->name, sizeof out->name - 1u);
+      for (unsigned i = 0; i < c->points && i < HAL_CPUPERF_POINTS_MAX; i++) {
+        out->point[i].khz = c->point[i].khz;
+        out->point[i].uv = c->point[i].uv;
+      }
+      r = 1;
+    }
+    break;
+  }
+  case HAL_CPUPERF_SET_POINT:
+    if (a2 < 2u)
+      r = set_point((unsigned)a2, (unsigned)a3);
+    break;
+  case HAL_CPUPERF_RATE:
+    if (a2 < 2u)
+      r = (intptr_t)cluster[a2].khz;
+    break;
+  case HAL_CPUPERF_SENSORS:
+    r = 2;
+    break;
+  case HAL_CPUPERF_SENSOR_INFO: {
+    hal_thermal_t *out = (hal_thermal_t *)a3;
+    if (a2 < 2u && out != NULL && out->size >= sizeof *out) {
+      *out = sensors[a2];
+      r = 1;
+    }
+    break;
+  }
+  case HAL_CPUPERF_TEMPERATURE:
+    r = (intptr_t)temperature((unsigned)a2);
+    break;
+  default:
+    break;
+  }
+  give();
+  return r;
+}
