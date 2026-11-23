@@ -63,7 +63,59 @@ static struct {
   uint64_t crc_block;
   bool     crc_on;
   unsigned bad_after;
+  /* emmc_speed_up: the bus as the card and the host see it, and the PHY. */
+  bool     allow_bus;                      /* a test that changes the bus and clock */
+  unsigned card_width;                     /* EXT_CSD BUS_WIDTH as the card took it */
+  bool     no8;                            /* takes CMD6 BUS_WIDTH 2 but stays as it was */
+  bool     phy_broken;                     /* the DLL never locks */
+  uint32_t base_hz;
+  uint32_t phy[0x24 / 4];
+  unsigned phy_writes;
 } m;
+
+uint32_t emmc_test_phy_read(unsigned at)
+{
+  return m.phy[at / 4];
+}
+
+void emmc_test_phy_write(unsigned at, uint32_t v)
+{
+  uint32_t mask = v >> 16;
+
+  m.phy_writes++;
+  if (!m.allow_bus)
+    m.forbidden = true;
+  m.phy[at / 4] = (m.phy[at / 4] & ~mask) | (v & mask & 0xFFFFu);
+  m.phy[0x20 / 4] = 0;
+  if (m.phy[0x18 / 4] & 1u)
+    m.phy[0x20 / 4] |= 1u << 6;            /* CALDONE */
+  if ((m.phy[0x18 / 4] & 3u) == 3u && !m.phy_broken)
+    m.phy[0x20 / 4] |= 1u << 5;            /* DLLRDY */
+}
+
+static uint32_t card_hz(void)
+{
+  uint32_t c1 = m.reg[SDHCI_CONTROL1 / 4];
+  uint32_t n = ((c1 >> 8) & 0xFFu) | (((c1 >> 6) & 3u) << 8);
+  return n == 0 ? m.base_hz : m.base_hz / (2u * n);
+}
+
+/* Whether data would come through: the host's width as the card's, the
+ * clock within the timing's, and the PHY locked above 26 MHz. */
+static bool bus_good(void)
+{
+  uint32_t c0 = m.reg[SDHCI_CONTROL0 / 4];
+  unsigned host = (c0 & (1u << 5)) ? 2u : (c0 & (1u << 1)) ? 1u : 0u;
+  uint32_t hz = card_hz();
+
+  if (host != m.card_width)
+    return false;
+  if (hz > (m.ext[185] >= 2 ? 200000000u : m.ext[185] == 1 ? 52000000u : 26000000u))
+    return false;
+  if (hz > 26000000u && (m.phy[0x20 / 4] & (1u << 5)) == 0)
+    return false;
+  return true;
+}
 
 long emmc_test_now_cs(void)
 {
@@ -100,7 +152,10 @@ static void run(uint32_t cmdtm)
     unsigned index = (arg >> 16) & 0xFFu, value = (arg >> 8) & 0xFFu;
     check(((arg >> 24) & 3u) == 3u, "CMD6 writes a byte");
     check((cmdtm & (3u << 16)) == (3u << 16), "CMD6 is R1b");
-    m.ext[index] = (uint8_t)value;
+    if (index == 183 && !(m.no8 && value == 2))
+      m.card_width = value;
+    if (index != 183 || !(m.no8 && value == 2))
+      m.ext[index] = (uint8_t)value;
     m.switches++;
     m.reg[SDHCI_INTERRUPT / 4] |= INT_DATA_DONE;          /* busy ended */
     return;
@@ -138,6 +193,10 @@ static void run(uint32_t cmdtm)
       }
       m.buf_n = count * 128;
       m.blocks_left = count;
+    }
+    if (!bus_good()) {
+      m.reg[SDHCI_INTERRUPT / 4] |= INT_ERR | INT_DCRC_ERR;
+      return;
     }
     m.reading = true;
     m.blocks_left--;
@@ -192,12 +251,17 @@ void emmc_test_write(unsigned at, uint32_t v)
       run(v);
       return;
     case SDHCI_CONTROL1:
-      if ((v & 0xFFFFu) != (m.reg[at / 4] & 0xFFFFu) || (v & CONTROL1_SRST_HC))
+      if (((v & 0xFFFFu) != (m.reg[at / 4] & 0xFFFFu) && !m.allow_bus) || (v & CONTROL1_SRST_HC))
         m.forbidden = true;               /* the clock, or the whole controller */
       m.reg[at / 4] = v & ~(CONTROL1_SRST_HC | CONTROL1_SRST_CMD | CONTROL1_SRST_DATA);
+      if (v & CONTROL1_CLK_INTLEN)
+        m.reg[at / 4] |= CONTROL1_CLK_STABLE;
       return;
     case SDHCI_CONTROL0:
-      m.forbidden = true;                 /* the bus width or speed */
+      if (!m.allow_bus)
+        m.forbidden = true;               /* the bus width or speed */
+      else
+        m.reg[at / 4] = v;
       return;
     default:
       m.reg[at / 4] = v;
@@ -222,6 +286,24 @@ static void model(bool clock_on, uint32_t state, uint8_t part)
   m.ext[213] = (SECTORS >> 8) & 0xFF;
   m.ext[214] = (SECTORS >> 16) & 0xFF;
   m.ext[215] = 0;
+  m.ext[196] = 0x57;                       /* HS26, HS52, DDR, HS200 */
+  m.card_width = 2;
+  m.base_hz = 200000000u;
+  m.phy[0x18 / 4] = 3u;                    /* PDB, ENDLL: as U-Boot leaves it */
+  m.phy[0x20 / 4] = (1u << 6) | (1u << 5);
+}
+
+/* As the Pinebook Pro's U-Boot left it (23/11/2026): one line, legacy
+ * timing, 25 MHz from 200 MHz. */
+static void model_legacy(void)
+{
+  model(true, 4, 0);
+  m.reg[SDHCI_CONTROL0 / 4] = 0xB00u;      /* power on, 1.8 V; one line, normal speed */
+  m.reg[SDHCI_CONTROL1 / 4] = CONTROL1_CLK_INTLEN | CONTROL1_CLK_STABLE | CONTROL1_CLK_EN |
+                              CONTROL1_CLK_FREQ8(4);
+  m.ext[185] = 0;
+  m.ext[183] = 0;
+  m.card_width = 0;
 }
 
 int main(void)
@@ -300,6 +382,77 @@ int main(void)
           "boot0 read, PARTITION_CONFIG switched there and back");
     check(emmc_read_boot(3, 0, 1, back) != NULL, "no third boot partition");
     m.ext[33] = 0;
+  }
+
+  /* Eight lines and high speed (emmc_speed_up, 23/11/2026). */
+  {
+    static uint8_t back[300 * 512];
+
+    model(true, 4, 0);                       /* HS200, eight lines, 100 MHz: left alone */
+    check(emmc_adopt(0) == NULL, "HS200: adopted");
+    emmc_speed_up(1, 200000000u);
+    check(emmc_card()->present && m.switches == 0 && m.phy_writes == 0 && !m.forbidden,
+          "HS200 as U-Boot left it: nothing sent, nothing changed");
+
+    model_legacy();
+    check(emmc_adopt(0) == NULL, "legacy: adopted");
+    m.allow_writes = m.allow_bus = true;
+    emmc_speed_up(1, 200000000u);
+    c = emmc_card();
+    check(c->present, "legacy: still present");
+    check(m.card_width == 2 && (m.reg[SDHCI_CONTROL0 / 4] & (1u << 5)) != 0 && c->bus_width == 2,
+          "legacy: eight lines on both sides");
+    check(m.ext[185] == 1 && (m.reg[SDHCI_CONTROL0 / 4] & CONTROL0_HCTL_HS_EN) != 0 &&
+          c->hs_timing == 1, "legacy: high speed timing on both sides");
+    check(card_hz() == 50000000u && c->clock == 50000000u, "legacy: 50 MHz (200 / 4)");
+    check((m.phy[0x18 / 4] & 3u) == 3u && ((m.phy[0] >> 12) & 3u) == 1u &&
+          (m.phy[0x20 / 4] & (1u << 5)) != 0, "legacy: PHY on, FREQSEL 50 MHz, DLL locked");
+    check((m.reg[SDHCI_CONTROL0 / 4] & 0xF00u) == 0xB00u, "legacy: power control kept");
+    check(emmc_read(100, 300, back) == NULL && memcmp(back, m.mem + 100 * 512, 300 * 512) == 0,
+          "legacy: reads at the new speed");
+    check(!m.forbidden, "legacy: no reset, no writes to the data");
+
+    model_legacy();
+    m.no8 = true;                            /* eight lines wired wrong */
+    check(emmc_adopt(0) == NULL, "no eight lines: adopted");
+    m.allow_writes = m.allow_bus = true;
+    emmc_speed_up(1, 200000000u);
+    c = emmc_card();
+    check(c->present && m.card_width == 0 && (m.reg[SDHCI_CONTROL0 / 4] & 0x22u) == 0,
+          "no eight lines: back on one line, both sides");
+    check(c->hs_timing == 1 && card_hz() == 50000000u, "no eight lines: high speed on one line");
+    check(emmc_read(100, 300, back) == NULL && memcmp(back, m.mem + 100 * 512, 300 * 512) == 0,
+          "no eight lines: reads");
+
+    model_legacy();
+    m.phy_broken = true;                     /* the DLL never locks */
+    check(emmc_adopt(0) == NULL, "PHY broken: adopted");
+    m.allow_writes = m.allow_bus = true;
+    emmc_speed_up(1, 200000000u);
+    c = emmc_card();
+    check(c->present && c->bus_width == 2 && c->hs_timing == 0 && m.ext[185] == 0,
+          "PHY broken: eight lines kept, legacy timing put back");
+    check(card_hz() == 25000000u && c->clock == 25000000u &&
+          (m.reg[SDHCI_CONTROL0 / 4] & CONTROL0_HCTL_HS_EN) == 0, "PHY broken: 25 MHz put back");
+    check(emmc_read(100, 300, back) == NULL && memcmp(back, m.mem + 100 * 512, 300 * 512) == 0,
+          "PHY broken: reads at the old clock");
+
+    model_legacy();
+    check(emmc_adopt(0) == NULL, "no base clock: adopted");
+    m.allow_writes = m.allow_bus = true;
+    emmc_speed_up(0, 0);
+    c = emmc_card();
+    check(c->present && c->bus_width == 2 && c->hs_timing == 0 && card_hz() == 25000000u &&
+          m.phy_writes == 0, "no base clock: eight lines, clock and timing left");
+
+    model_legacy();
+    m.ext[196] = 0;                          /* no high speed at all */
+    check(emmc_adopt(0) == NULL, "no HS: adopted");
+    m.allow_writes = m.allow_bus = true;
+    emmc_speed_up(1, 200000000u);
+    c = emmc_card();
+    check(c->present && c->bus_width == 2 && m.ext[185] == 0 && card_hz() == 25000000u,
+          "no HS in CARD_TYPE: eight lines only");
   }
 
   printf("emmctest: %u checks, %u failed\n", checks, failures);

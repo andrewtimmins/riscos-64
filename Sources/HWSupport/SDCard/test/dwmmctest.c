@@ -365,7 +365,7 @@ static void test_transfers(void)
   check(dwmmc_read(10, 1, buf) == NULL, "read one sector");
   check(memcmp(buf, m.mem + 10 * 512, 512) == 0, "one sector's data");
 
-  check(dwmmc_read(100, 600, buf) == NULL, "read 600 sectors (three commands)");
+  check(dwmmc_read(100, 600, buf) == NULL, "read 600 sectors (one command: up to 2048 a command)");
   check(memcmp(buf, m.mem + 100 * 512, 600 * 512) == 0, "600 sectors' data");
 
   check(dwmmc_read(7, 3, buf + 1) == NULL, "read into an unaligned buffer");
