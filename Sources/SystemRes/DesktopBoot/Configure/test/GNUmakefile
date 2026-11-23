@@ -27,6 +27,7 @@ all: work/screentest work/nettest work/netshots work/mousetest work/boardtest
 	./work/screentest
 	./work/mousetest
 	./work/boardtest
+	python3 -I gcopy ./work/boardtest work
 	./work/nettest
 	@mkdir -p work/shots
 	./work/netshots
@@ -59,8 +60,12 @@ work/inc/bootcopy.h: ../h/bootcopy
 	@mkdir -p work/inc
 	cp $< $@
 
-work/boardtest: boardtest.c ../c/bootcopy work/inc/bootcopy.h
-	$(CC) $(CFLAGS) -o $@ boardtest.c -x c ../c/bootcopy
+work/inc/adfsmap.h: ../h/adfsmap
+	@mkdir -p work/inc
+	cp $< $@
+
+work/boardtest: boardtest.c ../c/bootcopy ../c/adfsmap work/inc/bootcopy.h work/inc/adfsmap.h
+	$(CC) $(CFLAGS) -o $@ boardtest.c -x c ../c/bootcopy -x c ../c/adfsmap
 
 # The Network page's files (c.netfiles): nettest, against 5.30's Startup,
 # Routes and Hosts files in the tree.
