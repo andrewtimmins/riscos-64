@@ -21,6 +21,7 @@
 #                  a test build, in work/test-<fault>, that provokes that
 #                  fault after booting, so the exception report can be
 #                  checked (Images.BCM2837, gmake test)
+#   gmake hosttest the host tests of the kernel's logic alone (hosttest)
 #   gmake clean
 
 include ../../Tools/mk/aarch64.mk
@@ -34,7 +35,7 @@ EXPORT   := $(WORK)/export
 C_SOURCES := start hal cpu ram pages mmu exception spinlock console log riscoslock \
              swi oserror output clock stacks thread sched irq tick smp ipi profile heap area area32 vspace module devices \
              input inkeytran osbyte cmos configure international cli commands execspool supervisor process environment \
-             memcheck mutex vectors aborttrap filing vfscore vfserror vfsfile loaderdisc bootpart trytidy block blockcache parttable osvfs elf osprocess describe osthread futex osclock deadline timers ticker worker tasktimers osdebug debugpoints watch terminal osdescriptor ospath pipe fifo mqueue pty epoll filelocks random vm osvm vmshared pagecache progimage fork convert swiname events upcall sysinfo confirm printer prettyprint readargs datetime rtcword intervaltimer heapsort callback dynamicarea memory screen mouse mousebuf inputword vdu sigqueue signal sigframe ossignal taskgroups kmessages \
+             memcheck mutex vectors aborttrap filing vfscore vfserror vfsfile loaderdisc bootpart trytidy block blockcache parttable osvfs elf osprocess describe osthread futex osclock deadline timers ticker worker tasktimers osdebug debugpoints watch terminal osdescriptor ospath pipe fifo mqueue pty epoll filelocks random vm osvm vmshared pagecache progimage fork convert swiname events upcall sysinfo confirm printer prettyprint readargs datetime rtcword intervaltimer heapsort callback dynamicarea memory screen mouse mousebuf inputword vdu sigqueue signal sigframe ossignal crashwalk crashreport taskgroups kmessages \
              bootscreen sysvars sysvarboot gstrans substargs evaluate varcommands reboot watchdog lastwords bootlog taskcommands \
              cred subsystem testsubsystem testcreds testusers testramfs testswis testthreads testmodules testprocesses testfiles testspecial testmountpoint testmessages testvars testrun testprogpages testtasks testprogthreads testsignals testtimers testdebug testconvert testplatform testpretty testreadargs testdatetime testheapsort testblockcache testgdate testposixg testpipefs testcallback testaborttrap testpicture testcolour testhourglass testdragasprite testdragan testtaskwindow testfilerswis testshellcli testexec testdynamicarea testmemory teststring testscreen testplot testpinboard testwimpconfig testwimpsurface testmouse testpointer testsprite testspritedata testvdu5 testblock testfont testdraw testfiler testsplash testvideo testdisplays testconsole testsquash testsquashdata testusage testfree testmimemap testmimemapdata testinet testfontpath testdrawfile testdrawfiledata teststack testv3d testbluetooth testbootlog
 S_SOURCES := header mmu switch secondary modcall user testsort testhandler
@@ -74,7 +75,7 @@ RES_FILES := Messages Dictionary
 OBJECTS   += $(OBJ)/resources.s.o
 LDFLAGS  := -pie --no-dynamic-linker -T ../../Tools/mk/image.ld
 
-.PHONY: all headers libraries generated reference reference-check clean FORCE
+.PHONY: all headers libraries generated reference reference-check hosttest clean FORCE
 .SECONDARY:
 
 all: $(BUILD)/kernel.elf
@@ -147,5 +148,9 @@ include $(TOOLS)/mk/resources.mk
 
 -include $(DEPENDENCIES)
 
+hosttest:
+	@$(MAKE) -s -C hosttest
+
 clean:
 	rm -rf $(WORK)
+	@$(MAKE) -s -C hosttest clean
