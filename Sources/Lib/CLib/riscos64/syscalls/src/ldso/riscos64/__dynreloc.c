@@ -15,6 +15,9 @@
 #include "dynlink.h"
 
 extern weak hidden const size_t _DYNAMIC[];
+/* The dynamic loader's entry: in libc.so (which is the loader), never in a
+ * static program. */
+extern weak void _dlstart(void);
 
 static void apply(const Elf64_Rela *r, size_t size, const Sym *syms)
 {
@@ -42,7 +45,11 @@ hidden void __riscos64_dynreloc(void)
 	const Elf64_Rela *rela = 0, *jmprel = 0;
 	size_t relasz = 0, pltrelsz = 0;
 	const Sym *syms = 0;
-	if (!_DYNAMIC) return;
+	/* In libc.so this is the loader's own constructor, and the loader
+	 * has relocated libc.so already; its _DYNAMIC's addresses are
+	 * offsets from where it was put, not addresses, and reading them as
+	 * addresses faulted in Debian's galculator (23/11/2026). */
+	if (!_DYNAMIC || _dlstart) return;
 	for (d = _DYNAMIC; d[0]; d += 2) {
 		switch (d[0]) {
 		case DT_RELA: rela = (const void *)d[1]; break;

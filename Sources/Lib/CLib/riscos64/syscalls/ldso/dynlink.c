@@ -1,6 +1,13 @@
 #define _GNU_SOURCE
-/* RiscOS-64: musl 1.2.6's, with one change marked "RiscOS-64" (map_library:
- * MAP_POPULATE for segments that are not code). */
+/* RiscOS-64: musl 1.2.6's, with changes marked "RiscOS-64": map_library
+ * gives segments that are not code their pages (MAP_POPULATE); and glibc
+ * mode (Doc.Plans.LinuxBinaries 2.5): a program whose interpreter is
+ * /lib/ld-linux-aarch64.so.1, the same file as /lib/ld-musl-aarch64.so.1,
+ * is a glibc-built one, for which glibc's sonames are CLib itself, its
+ * version needs of CLib are checked against the versions CLib defines,
+ * threads get glibc's default stack, and __libc_stack_end is set.  The
+ * search path (both modes) reaches !UnixGUI and Debian's multiarch
+ * directories. */
 #define SYSCALL_NO_TLS 1
 #include <stdlib.h>
 #include <stdarg.h>
@@ -138,6 +145,10 @@ static size_t *saved_addends, *apply_addends_to;
 static struct dso ldso;
 static struct dso *head, *tail, *fini_head, *syms_tail, *lazy_head;
 static char *env_path, *sys_path;
+/* RiscOS-64: glibc mode (above).  __libc_stack_end is the front door's
+ * (ldso/riscos64/glibc_misc.c). */
+static int glibc_mode;
+extern void *__libc_stack_end;
 static unsigned long long gencnt;
 static int runtime;
 static int ldd_mode;
@@ -1103,6 +1114,15 @@ static struct dso *load_library(const char *name, struct dso *needed_by)
 			is_self = 1;
 		}
 	}
+	/* RiscOS-64: in glibc mode, the rest of glibc's sonames that are CLib
+	 * (libc.so.6, libm.so.6 and the others are above); and either name of
+	 * the loader, as a program built on glibc names ld-linux-aarch64.so.1
+	 * as it would ld.so. */
+	if (glibc_mode && !is_self && name[0]=='l' && name[1]=='i' && name[2]=='b'
+	    && (!strncmp(name+3, "anl.", 4) || !strncmp(name+3, "resolv.", 7)))
+		is_self = 1;
+	if (!strcmp(name, "ld-linux-aarch64.so.1") || !strcmp(name, "ld-musl-aarch64.so.1"))
+		is_self = 1;
 	if (!strcmp(name, ldso.name)) is_self = 1;
 	if (is_self) {
 		if (!ldso.prev) {
@@ -1167,7 +1187,12 @@ static struct dso *load_library(const char *name, struct dso *needed_by)
 					sys_path = "";
 				}
 			}
-			if (!sys_path) sys_path = "/lib:/usr/local/lib:/usr/lib";
+			/* RiscOS-64: /lib and /usr/lib are both !Unix's lib, /opt/unixgui/lib
+			 * is !UnixGUI's (the shared GUI libraries), and each has Debian's
+			 * multiarch directory for libraries the package source supplies
+			 * (Doc.Plans.LinuxBinaries 3.2), in both modes. */
+			if (!sys_path) sys_path = "/lib:/usr/local/lib:/usr/lib:/usr/lib/aarch64-linux-gnu"
+				":/opt/unixgui/lib:/opt/unixgui/lib/aarch64-linux-gnu";
 			fd = path_open(name, sys_path, buf, sizeof buf);
 		}
 		pathname = buf;
@@ -1264,6 +1289,59 @@ static struct dso *load_library(const char *name, struct dso *needed_by)
 	if (ldd_mode) dprintf(1, "\t%s => %s (%p)\n", name, pathname, p->base);
 
 	return p;
+}
+
+/* RiscOS-64: glibc mode's version check (Doc.Plans.LinuxBinaries 2.4).
+ * Every version a glibc-built object needs of a name that is CLib must be
+ * one CLib's libc.so defines (its version script, riscos64/glibc); a
+ * program built for a newer glibc is refused here, naming what it needs,
+ * rather than failing later on one missing symbol.  Other libraries'
+ * versions bind by name, as musl's do. */
+static int is_clib_soname(const char *n)
+{
+	static const char names[] =
+		"libc.so.6\0libm.so.6\0libpthread.so.0\0libdl.so.2\0librt.so.1\0"
+		"libutil.so.1\0libanl.so.1\0libresolv.so.2\0ld-linux-aarch64.so.1\0";
+	for (const char *q = names; *q; q += strlen(q)+1)
+		if (!strcmp(n, q)) return 1;
+	return 0;
+}
+
+static int clib_has_version(const char *v, const char **newest)
+{
+	size_t off;
+	int found = 0;
+	*newest = "none";
+	if (!search_vec(ldso.dynv, &off, DT_VERDEF)) return 0;
+	for (Elf64_Verdef *d = laddr(&ldso, off); ; d = (void *)((char *)d + d->vd_next)) {
+		Elf64_Verdaux *a = (void *)((char *)d + d->vd_aux);
+		if (!(d->vd_flags & VER_FLG_BASE)) {
+			*newest = ldso.strings + a->vda_name;
+			if (!strcmp(*newest, v)) found = 1;
+		}
+		if (!d->vd_next) break;
+	}
+	return found;
+}
+
+static void check_glibc_versions(struct dso *p)
+{
+	size_t off;
+	if (!glibc_mode || p == &ldso || !search_vec(p->dynv, &off, DT_VERNEED)) return;
+	for (Elf64_Verneed *n = laddr(p, off); ; n = (void *)((char *)n + n->vn_next)) {
+		const char *file = p->strings + n->vn_file;
+		if (is_clib_soname(file)) {
+			Elf64_Vernaux *a = (void *)((char *)n + n->vn_aux);
+			for (unsigned i = 0; i < n->vn_cnt; i++, a = (void *)((char *)a + a->vna_next)) {
+				const char *v = p->strings + a->vna_name, *newest;
+				if (clib_has_version(v, &newest)) continue;
+				error("Error loading %s: it needs %s (%s), and this CLib provides "
+					"glibc's ABI to %s", p->name, v, file, newest);
+				if (runtime) longjmp(*rtld_fail, 1);
+			}
+		}
+		if (!n->vn_next) break;
+	}
 }
 
 static void load_direct_deps(struct dso *p)
@@ -1930,6 +2008,19 @@ void __dls3(size_t *sp, size_t *auxv)
 			dprintf(1, "\t%s (%p)\n", ldso.name, ldso.base);
 		}
 	}
+	/* RiscOS-64: glibc mode, by the program's interpreter (above).  glibc
+	 * gives a thread 8 MB of stack unless told otherwise (its
+	 * RLIMIT_STACK default); musl gives 128 KB, which programs built on
+	 * glibc do not expect, so they get glibc's. */
+	for (i=0; i<app.phnum; i++) {
+		Phdr *ph = (void *)((char *)app.phdr + i*(app.phentsize ? app.phentsize : sizeof *ph));
+		if (ph->p_type == PT_INTERP) {
+			const char *in = laddr(&app, ph->p_vaddr), *b = strrchr(in, '/');
+			glibc_mode = !strcmp(b ? b+1 : in, "ld-linux-aarch64.so.1");
+		}
+	}
+	if (glibc_mode) __default_stacksize = 8 << 20;
+
 	if (app.tls.size) {
 		libc.tls_head = tls_tail = &app.tls;
 		app.tls_id = tls_cnt = 1;
@@ -1970,6 +2061,7 @@ void __dls3(size_t *sp, size_t *auxv)
 	ldso.deps = (struct dso **)no_deps;
 	if (env_preload) load_preload(env_preload);
  	load_deps(&app);
+	for (struct dso *q = head; q; q = q->next) check_glibc_versions(q);   /* RiscOS-64 */
 	for (struct dso *p=head; p; p=p->next)
 		add_syms(p);
 
@@ -2080,6 +2172,7 @@ void __dls3(size_t *sp, size_t *auxv)
 
 	errno = 0;
 
+	__libc_stack_end = argv-1;      /* RiscOS-64: argc's address, as glibc's */
 	CRTJMP((void *)aux[AT_ENTRY], argv-1);
 	for(;;);
 }
@@ -2182,6 +2275,8 @@ void *dlopen(const char *file, int mode)
 
 	/* First load handling */
 	load_deps(p);
+	for (struct dso *q = orig_tail->next; q; q = q->next)     /* RiscOS-64 */
+		check_glibc_versions(q);
 	extend_bfs_deps(p);
 	pthread_mutex_lock(&init_fini_lock);
 	int constructed = p->constructed;

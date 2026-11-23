@@ -98,6 +98,12 @@ def main():
         sys.exit(2)
     name, path, out = sys.argv[1].lower(), sys.argv[2], sys.argv[3]
     src = Image.open(path).convert("RGBA")
+    # An image with nothing in it at least half opaque makes sprites that
+    # draw nothing: an icon that takes its room on the icon bar and shows
+    # nobody anything (Lite XL's, 22/11/2026, from an SVG ImageMagick
+    # could not draw).  Refuse it rather than make it.
+    if src.getchannel("A").getextrema()[1] < 128:
+        sys.exit("png2sprite: %s has no pixel at least half opaque: its sprites would draw nothing" % path)
     small = "sm" + name
     dpi180 = (4 << 27) | (180 << 14) | (180 << 1) | 1
     files = {
