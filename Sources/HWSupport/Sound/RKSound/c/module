@@ -131,6 +131,19 @@ static uint32_t               periods;
 static volatile uint32_t      produced, done;
 static int                    jack = -1;  /* as last seen: 1 plugged */
 
+/* 23/11/2026, after the board: the PL330's second line (abort, SPI 6 after
+ * the event line SPI 5 in rk3399-base.dtsi) is claimed too and a fault on
+ * either line is cleared by DMAKILL, as Linux's pl330 handler does for
+ * every line it is given; a line that keeps coming with nothing to clear
+ * is switched off.  If no period has played 300 ms after a start, the DMA
+ * is given up and the I2S FIFO is fed from I2S1's own interrupt (PIO). */
+static long              abort_device = -1;
+static bool              abort_claimed, i2s_claimed, pio, first_start_said;
+static volatile uint32_t spurious_run;
+static uint32_t          pio_off, pio_period, said_periods;
+static uint64_t          start_at_ns;
+static char              abort_tag;        /* the abort line's handler's private word */
+
 enum { CMD_START, CMD_STOP, CMD_MIX };
 
 typedef struct {
@@ -144,6 +157,8 @@ static volatile uint32_t commands_in, commands_out;
 
 typedef struct {
   uint64_t irqs, underruns, skipped, fills, wakes, starts, faults, codec_errors, commands_lost;
+  uint64_t spurious, dma_faults, pio_irqs, pio_underruns;
+  uint32_t last_fsrd, last_ftrd, last_ftr;
   uint64_t start_ns;
   uint32_t ahead_min, ahead_max, last_fsrc, last_csr, last_cpc;
 } stats_t;
@@ -294,6 +309,58 @@ static bool dbg_run(uint32_t inst0, uint32_t inst1)
   return true;
 }
 
+/* Any thread of the PL330 faulting is killed (manager by DMAKILL with the
+ * manager bit clear, a channel with its number); true if there was one. */
+static bool dma_clear_faults(void)
+{
+  uint32_t fsrd = dma_rd(PL330_FSRD), fsrc = dma_rd(PL330_FSRC), i0, i1;
+
+  if ((fsrd & 1u) == 0 && (fsrc & 0xFFu) == 0)
+    return false;
+  stats.last_fsrd = fsrd;
+  stats.last_fsrc = fsrc;
+  stats.last_ftrd = dma_rd(PL330_FTRD);
+  stats.last_ftr = dma_rd(PL330_FTR(CHANNEL));
+  stats.dma_faults++;
+  if ((fsrd & 1u) != 0)
+    (void)dbg_run((uint32_t)PL330_DMAKILL << 16, 0);
+  for (unsigned c = 0; c < 8u; c++)
+    if ((fsrc & (1u << c)) != 0) {
+      pl330_dmakill(c, &i0, &i1);
+      (void)dbg_run(i0, i1);
+    }
+  return true;
+}
+
+static void lines(bool on)
+{
+  long entry = on ? EntryNo_HAL_IRQEnable : EntryNo_HAL_IRQDisable;
+  hal(entry, (long)info.dma_device, 0, 0, 0);
+  if (abort_claimed)
+    hal(entry, abort_device, 0, 0, 0);
+}
+
+/* PIO: the TX FIFO topped up from the ring, a period counted as each ends. */
+static void pio_feed(void)
+{
+  unsigned n = 0;
+
+  while (I2S_FIFOLR_TFL(i2s[I2S_FIFOLR / 4u]) < I2S_FIFO_WORDS && n++ < I2S_FIFO_WORDS) {
+    const uint8_t *slot = ring + (pio_period % periods) * SLOT_SIZE;
+    i2s[I2S_TXDR / 4u] = *(const uint32_t *)(const void *)(slot + pio_off);
+    pio_off += 4u;
+    if (pio_off >= buff_size) {
+      uint32_t d;
+      pio_off = 0;
+      pio_period++;
+      d = __atomic_add_fetch(&done, 1u, __ATOMIC_ACQ_REL);
+      if ((int32_t)(__atomic_load_n(&produced, __ATOMIC_ACQUIRE) - d) <= 0)
+        stats.underruns++;
+      wake_worker();
+    }
+  }
+}
+
 static void dma_stop(void)
 {
   uint32_t i0, i1;
@@ -312,34 +379,73 @@ static bool dma_start(uint32_t words)
     return false;
   dsb();
   dma_wr(PL330_INTEN, dma_rd(PL330_INTEN) | (1u << EVENT));
-  hal(EntryNo_HAL_IRQEnable, (long)info.dma_device, 0, 0, 0);
+  (void)dma_clear_faults();
+  dma_wr(PL330_INTCLR, 0xFFFFFFFFu);
+  spurious_run = 0;
+  lines(true);
   pl330_dmago(CHANNEL, (uint32_t)(ring_phys + KMAX * SLOT_SIZE), dma_ns, &i0, &i1);
   return dbg_run(i0, i1);
 }
 
-/* The DMA controller's event line: the period played, counted. */
+/* The DMA controller's lines (event and abort): a fault killed, the
+ * period counted; a line with nothing to clear 64 times running is
+ * switched off rather than entered for ever (the first boot's lock-up). */
 int rksound_irq(_kernel_swi_regs *r, void *pw);
 int rksound_irq(_kernel_swi_regs *r, void *pw)
 {
+  long     device = pw == &abort_tag ? abort_device : (long)info.dma_device;
+  bool     fault, mine;
   uint32_t d;
 
   (void)r;
-  (void)pw;
-  if (dma == NULL || (dma_rd(PL330_INTMIS) & (1u << EVENT)) == 0) {
-    /* Not ours to clear: switch the line off rather than be entered for
-     * ever (it cannot be cleared from here), and count it. */
-    hal(EntryNo_HAL_IRQDisable, (long)info.dma_device, 0, 0, 0);
-    stats.faults++;
+  if (dma == NULL) {
+    hal(EntryNo_HAL_IRQDisable, device, 0, 0, 0);
     return VECTOR_CLAIM;
   }
-  dma_wr(PL330_INTCLR, 1u << EVENT);
+  fault = dma_clear_faults();
+  mine = (dma_rd(PL330_INTMIS) & (1u << EVENT)) != 0;
+  if (mine) {
+    dma_wr(PL330_INTCLR, 1u << EVENT);
+    stats.irqs++;
+    d = __atomic_add_fetch(&done, 1u, __ATOMIC_ACQ_REL);
+    if ((int32_t)(__atomic_load_n(&produced, __ATOMIC_ACQUIRE) - d) <= 0)
+      stats.underruns++;
+    wake_worker();
+  }
+  if (fault || mine)
+    spurious_run = 0;
+  else {
+    stats.spurious++;
+    if (++spurious_run >= 64u) {
+      hal(EntryNo_HAL_IRQDisable, device, 0, 0, 0);
+      stats.faults++;
+    }
+  }
   dsb();
-  hal(EntryNo_HAL_IRQClear, (long)info.dma_device, 0, 0, 0);
-  stats.irqs++;
-  d = __atomic_add_fetch(&done, 1u, __ATOMIC_ACQ_REL);
-  if ((int32_t)(__atomic_load_n(&produced, __ATOMIC_ACQUIRE) - d) <= 0)
-    stats.underruns++;
-  wake_worker();
+  hal(EntryNo_HAL_IRQClear, device, 0, 0, 0);
+  return VECTOR_CLAIM;
+}
+
+/* I2S1's own line, used for PIO: the FIFO at or below its threshold. */
+int rksound_i2s_irq(_kernel_swi_regs *r, void *pw);
+int rksound_i2s_irq(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (i2s == NULL || !pio || !streaming) {
+    if (i2s != NULL)
+      i2s[I2S_INTCR / 4u] = 0;
+    hal(EntryNo_HAL_IRQDisable, (long)info.i2s_device, 0, 0, 0);
+    return VECTOR_CLAIM;
+  }
+  stats.pio_irqs++;
+  pio_feed();
+  if ((i2s[I2S_INTSR / 4u] & I2S_INTSR_TXUI) != 0) {
+    stats.pio_underruns++;
+    i2s[I2S_INTCR / 4u] = I2S_INTCR_TXEIE | I2S_INTCR_TFT(16) | I2S_INTCR_TXUIC;
+  }
+  dsb();
+  hal(EntryNo_HAL_IRQClear, (long)info.i2s_device, 0, 0, 0);
   return VECTOR_CLAIM;
 }
 
@@ -390,7 +496,13 @@ static void do_stop(void)
   if (!streaming)
     return;
   i2s_wr(I2S_XFER, 0);
-  dma_stop();
+  i2s_wr(I2S_INTCR, 0);
+  if (pio)
+    hal(EntryNo_HAL_IRQDisable, (long)info.i2s_device, 0, 0, 0);
+  else {
+    dma_stop();
+    lines(false);
+  }
   i2s_wr(I2S_DMACR, I2S_DMACR_TDL(16));
   i2s_wr(I2S_CLR, I2S_CLR_TXC);
   (void)hal(EntryNo_HAL_Audio, HAL_AUDIO_AMPLIFIER, 0, 0, 0);
@@ -417,11 +529,19 @@ static void do_start(void)
     periods = KMAX;
   for (uint32_t i = 0; i < periods; i++)
     memcpy(slot_of(i), buffers[i & 1u], buff_size);
+  if (!first_start_said) {
+    /* Said before I2S1's registers are first touched: were its bus clock
+     * off, the access would stop this CPU here, and this line would be
+     * the last. */
+    first_start_said = true;
+    say("RKSound: starting: I2S1 at &%lX, %u periods of %u frames, by %s", (unsigned long)info.i2s_base,
+        (unsigned)periods, (unsigned)frames, pio ? "PIO (I2S1's interrupt)" : "DMA (PL330 channel 0)");
+  }
   i2s_wr(I2S_XFER, 0);
   i2s_wr(I2S_CLR, I2S_CLR_TXC);
   i2s_wr(I2S_TXCR, I2S_TXCR_VDW(16));
   i2s_wr(I2S_CKR, I2S_CKR_MDIV(info.mclk / (RATE * 64u)) | I2S_CKR_TSD(64) | I2S_CKR_RSD(64));
-  i2s_wr(I2S_DMACR, I2S_DMACR_TDL(16) | I2S_DMACR_TDE);
+  i2s_wr(I2S_DMACR, pio ? I2S_DMACR_TDL(16) : I2S_DMACR_TDL(16) | I2S_DMACR_TDE);
   __atomic_store_n(&done, 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&produced, periods, __ATOMIC_RELEASE);
   buff_index = 0;
@@ -430,8 +550,24 @@ static void do_start(void)
   stats.ahead_max = 0;
   if (stats.start_ns == 0)
     stats.start_ns = now_ns();
+  start_at_ns = now_ns();
+  said_periods = 0;
+  if (pio) {
+    pio_off = 0;
+    pio_period = 0;
+    pio_feed();
+    i2s_wr(I2S_INTCR, I2S_INTCR_TXEIE | I2S_INTCR_TFT(16) | I2S_INTCR_TXUIC);
+    streaming = true;
+    i2s_wr(I2S_XFER, I2S_XFER_TXS);
+    hal(EntryNo_HAL_IRQEnable, (long)info.i2s_device, 0, 0, 0);
+    jack_check();
+    return;
+  }
   if (!dma_start(frames)) {
     stats.faults++;
+    say("RKSound: the PL330 would not take the program (debug interface busy): PIO instead");
+    pio = true;
+    do_start();
     return;
   }
   i2s_wr(I2S_XFER, I2S_XFER_TXS);
@@ -462,9 +598,28 @@ _kernel_oserror *rksound_work(_kernel_swi_regs *r, void *pw)
     __atomic_store_n(&commands_out, out + 1, __ATOMIC_RELEASE);
   }
   if (streaming) {
-    stats.last_fsrc = dma_rd(PL330_FSRC);
-    if ((stats.last_fsrc & (1u << CHANNEL)) != 0)
-      stats.faults++;
+    uint32_t d = __atomic_load_n(&done, __ATOMIC_ACQUIRE);
+    if (!pio && d == 0 && now_ns() - start_at_ns > 300000000u) {
+      say("RKSound: no period played by DMA in 300 ms (DSR &%08X, CSR &%08X, CPC &%08X, FSRD &%X, "
+          "FSRC &%X, FTR &%08X, INT_EVENT_RIS &%X, INTEN &%X; I2S FIFO %u words, INTSR &%X): "
+          "PIO from I2S1's interrupt instead", (unsigned)dma_rd(PL330_DSR),
+          (unsigned)dma_rd(PL330_CSR(CHANNEL)), (unsigned)dma_rd(PL330_CPC(CHANNEL)),
+          (unsigned)dma_rd(PL330_FSRD), (unsigned)dma_rd(PL330_FSRC),
+          (unsigned)dma_rd(PL330_FTR(CHANNEL)), (unsigned)dma_rd(PL330_INT_EVENT_RIS),
+          (unsigned)dma_rd(PL330_INTEN), (unsigned)I2S_FIFOLR_TFL(i2s[I2S_FIFOLR / 4u]),
+          (unsigned)i2s[I2S_INTSR / 4u]);
+      do_stop();
+      pio = true;
+      do_start();
+      return NULL;
+    }
+    if (d > said_periods && said_periods < 3u) {
+      said_periods = d;
+      say("RKSound: %u period%s played by %s (%llu interrupts, %llu spurious, %llu DMA faults)",
+          (unsigned)d, d == 1 ? "" : "s", pio ? "PIO" : "DMA",
+          (unsigned long long)(pio ? stats.pio_irqs : stats.irqs),
+          (unsigned long long)stats.spurious, (unsigned long long)stats.dma_faults);
+    }
     fill();
     if ((stats.fills & 31u) == 0)
       jack_check();
@@ -591,6 +746,30 @@ static void devices_set_up(void)
 /* --- the module --------------------------------------------------------------------------------- */
 
 static _kernel_oserror error_none = { 0x81B50, "RKSound: this machine's HAL describes no I2S sound" };
+static _kernel_oserror error_nosound = { 0x81B51, "RKSound: left off ('nosound' in the boot arguments)" };
+
+/* A word in the boot arguments (HAL_BoardInfo, entry 141, Kernel h.halapi). */
+typedef struct {
+  uint32_t size, flags, revision, memory_mb;
+  char     name[48], maker[32], pcb[16], soc[16], cores[48];
+  char     summary[256], notice[320], header[512], bootargs[256];
+} board_info_t;
+
+static bool bootarg(const char *word)
+{
+  static board_info_t b;
+  size_t      n = strlen(word);
+  const char *p;
+
+  memset(&b, 0, sizeof b);
+  b.size = sizeof b;
+  if (hal(141, (long)(uintptr_t)&b, 0, 0, 0) != 1)
+    return false;
+  for (p = b.bootargs; (p = strstr(p, word)) != NULL; p += n)
+    if ((p == b.bootargs || p[-1] == ' ') && (p[n] == 0 || p[n] == ' '))
+      return true;
+  return false;
+}
 
 static volatile uint32_t *map(uint64_t base, long size, _kernel_oserror **e)
 {
@@ -610,9 +789,20 @@ _kernel_oserror *rksound_init(const char *tail, int podule, void *pw)
   if (hal(EntryNo_HAL_Audio, HAL_AUDIO_INFO, (long)(uintptr_t)&info, 0, 0) != 1 ||
       info.codec != HAL_AUDIO_CODEC_ES8316)
     return &error_none;
+  if (bootarg("nosound"))
+    return &error_nosound;
   if ((i2s = map(info.i2s_base, 0x1000, &e)) == NULL || (dma = map(info.dma_base, 0x4000, &e)) == NULL)
     return e;
   dma_ns = (dma_rd(PL330_CR0) & PL330_CR0_MGR_NS) != 0;
+  say("RKSound: PL330 at start: CR0 &%08X, DSR &%08X, FSRD &%X, FSRC &%X, FTRD &%08X, INTEN &%X, "
+      "INT_EVENT_RIS &%X", (unsigned)dma_rd(PL330_CR0), (unsigned)dma_rd(PL330_DSR),
+      (unsigned)dma_rd(PL330_FSRD), (unsigned)dma_rd(PL330_FSRC), (unsigned)dma_rd(PL330_FTRD),
+      (unsigned)dma_rd(PL330_INTEN), (unsigned)dma_rd(PL330_INT_EVENT_RIS));
+  if (dma_clear_faults())
+    say("RKSound: a PL330 thread was faulting at start (FSRD &%X, FSRC &%X, FTRD &%08X): killed",
+        (unsigned)stats.last_fsrd, (unsigned)stats.last_fsrc, (unsigned)stats.last_ftrd);
+  dma_wr(PL330_INTEN, 0);
+  dma_wr(PL330_INTCLR, 0xFFFFFFFFu);
   if ((e = _swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), (long)(KMAX * SLOT_SIZE + PROGRAM),
                  4096L, 0L, &ring, &ring_phys)) != NULL)
     return e;
@@ -632,6 +822,12 @@ _kernel_oserror *rksound_init(const char *tail, int podule, void *pw)
                  pw)) != NULL)
     goto fail;
   vector_claimed = true;
+  abort_device = (long)info.dma_device + 1;  /* dmac_bus: SPI 5 then SPI 6 */
+  if (_swix(OS_ClaimDeviceVector, _INR(0, 2), abort_device, rksound_irq_entry, &abort_tag) == NULL)
+    abort_claimed = true;
+  if (_swix(OS_ClaimDeviceVector, _INR(0, 2), (long)info.i2s_device, rksound_i2s_irq_entry,
+            pw) == NULL)
+    i2s_claimed = true;
   /* The interrupt is enabled by dma_start, while something plays: enabled
    * here, at start, the first Pinebook boot (23/11/2026) stopped dead after
    * this module started, the line asserted with nothing in INTMIS for us to
@@ -646,6 +842,12 @@ _kernel_oserror *rksound_init(const char *tail, int podule, void *pw)
   return NULL;
 
 fail:
+  if (abort_claimed)
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), abort_device, rksound_irq_entry, &abort_tag);
+  abort_claimed = false;
+  if (i2s_claimed)
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)info.i2s_device, rksound_i2s_irq_entry, pw);
+  i2s_claimed = false;
   if (mixer_added)
     (void)_swix(OS_Hardware, _IN(0) | _IN(8), &mixer, (long)OSHW_DeviceRemove);
   mixer_added = false;
@@ -679,6 +881,16 @@ _kernel_oserror *rksound_final(int fatal, int podule, void *pw)
   do_stop();
   if (codec_ok)
     (void)es8316_stop(codec_write, NULL);
+  if (abort_claimed) {
+    hal(EntryNo_HAL_IRQDisable, abort_device, 0, 0, 0);
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), abort_device, rksound_irq_entry, &abort_tag);
+  }
+  abort_claimed = false;
+  if (i2s_claimed) {
+    hal(EntryNo_HAL_IRQDisable, (long)info.i2s_device, 0, 0, 0);
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)info.i2s_device, rksound_i2s_irq_entry, pw);
+  }
+  i2s_claimed = false;
   if (vector_claimed) {
     hal(EntryNo_HAL_IRQDisable, (long)info.dma_device, 0, 0, 0);
     (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)info.dma_device, rksound_irq_entry,
@@ -711,6 +923,10 @@ _kernel_oserror *rksound_command(const char *arg_string, int argc, int cmd_no, v
       dma != NULL ? (unsigned)dma_rd(PL330_CSR(CHANNEL)) : 0u,
       dma != NULL ? (unsigned)dma_rd(PL330_CPC(CHANNEL)) : 0u,
       (unsigned long long)s.codec_errors);
+  say("  mode %s; spurious line entries %llu; DMA faults cleared %llu (FSRD &%X, FTRD &%08X, FTR &%08X); "
+      "PIO interrupts %llu, FIFO underruns %llu", pio ? "PIO" : "DMA", (unsigned long long)s.spurious,
+      (unsigned long long)s.dma_faults, (unsigned)s.last_fsrd, (unsigned)s.last_ftrd, (unsigned)s.last_ftr,
+      (unsigned long long)s.pio_irqs, (unsigned long long)s.pio_underruns);
   if (argc == 1 && strncmp(arg_string, "-reset", 6) == 0) {
     memset(&stats, 0, sizeof stats);
     stats.ahead_min = UINT32_MAX;
