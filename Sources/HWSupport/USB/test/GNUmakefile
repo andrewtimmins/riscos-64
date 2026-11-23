@@ -4,17 +4,19 @@
 #   ehcitest      c.ehci against a model of an EHCI controller and a fake
 #                 device (the RK3399's USB 2 hosts)
 #   ohcitest      c.ohci against a model of an OHCI controller, the same
+#   hidconstest   c.hidcons, media keys' consumer-control reports
 #
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
-HEADERS := smsc95xx ehci ohci usb usbdi usbhc hcd
+HEADERS := smsc95xx ehci ohci usb usbdi usbhc hcd hidcons
 HCFLAGS := $(CFLAGS) -DUSB_HC_TEST -Wno-unused-function -I.
 
-all: work/smsc95xxtest work/ehcitest work/ohcitest
+all: work/smsc95xxtest work/ehcitest work/ohcitest work/hidconstest
 	./work/smsc95xxtest
 	./work/ehcitest
 	./work/ohcitest
+	./work/hidconstest
 work/inc:
 	@mkdir -p work/inc
 	@for h in $(HEADERS); do ln -sf "$$(cd .. && pwd)/h/$$h" work/inc/$$h.h; done
@@ -24,5 +26,7 @@ work/ehcitest: ehcitest.c hcmodel.c hcmodel.h ../c/ehci ../h/ehci ../h/usbhc ../
 	$(CC) $(HCFLAGS) -o $@ ehcitest.c hcmodel.c -x c ../c/ehci -x none
 work/ohcitest: ohcitest.c hcmodel.c hcmodel.h ../c/ohci ../h/ohci ../h/usbhc ../h/usbdi | work/inc
 	$(CC) $(HCFLAGS) -o $@ ohcitest.c hcmodel.c -x c ../c/ohci -x none
+work/hidconstest: hidconstest.c ../c/hidcons ../h/hidcons | work/inc
+	$(CC) $(CFLAGS) -o $@ hidconstest.c -x c ../c/hidcons -x none
 clean:
 	rm -rf work
