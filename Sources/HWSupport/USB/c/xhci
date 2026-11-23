@@ -1,0 +1,1344 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* An xHCI host controller (h.usbhc, h.xhci), 23/11/2026, for the RK3399's
+ * two Synopsys DWC3 USB 3 controllers in host mode (the Pinebook Pro's
+ * left-hand ports: the USB 3 Type-A and the USB-C); written from Intel's
+ * xHCI specification 1.2, with the DWC3's host-mode settings from its
+ * databook, nothing taken from another driver.  Written without the
+ * board: its host test (test.xhcitest) runs it against a model.
+ *
+ * The shape.  One command ring, one event ring (interrupter 0), a device
+ * context for each device and a transfer ring for each open pipe, 64
+ * TRBs each with a Link TRB back to the start.  A pipe runs one transfer
+ * at a time, as the EHCI and OHCI drivers' do: its TD (a control
+ * transfer's setup, data and status; a bulk or interrupt transfer's data
+ * in pieces that do not cross 64 KB) is written when it starts, its first
+ * TRB's cycle bit last, then the doorbell rung.  It has finished at the
+ * Transfer Event of its last TRB, or of a data TRB that came back short
+ * (a control transfer's goes on to its status stage first), or of any
+ * TRB that failed, which leaves the endpoint halted: it is reset (Reset
+ * Endpoint, then Set TR Dequeue Pointer past what is left) before the
+ * pipe's next transfer starts.
+ *
+ * Devices.  usbdi gives a device its address with SET_ADDRESS, as it
+ * does on the other controllers; an xHCI gives addresses itself.  So
+ * when a device's control pipe opens, the driver enables a slot for it
+ * and addresses it with BSR set (the device stays at address 0, its
+ * endpoint 0 usable), and a SET_ADDRESS that usbdi then sends is done as
+ * Address Device without BSR (the controller sends SET_ADDRESS with an
+ * address of its own: nothing else needs the number on the wire).  The
+ * control pipe's max packet size, which usbdi sets from the first eight
+ * bytes of the device descriptor, goes to the controller with Evaluate
+ * Context before the next transfer.  Every other pipe is added with
+ * Configure Endpoint when it opens and dropped when it closes; the slot
+ * is disabled when the control pipe closes.  A hub's slot says it is a
+ * hub, with its ports (h.hub uhub_ports), when its interrupt pipe opens;
+ * a full- or low-speed device behind a high-speed hub names that hub's
+ * slot and port as its transaction translator.
+ *
+ * Commands are run with the controller's lock held, waiting on the event
+ * ring for their completion (each takes microseconds; Address Device a
+ * few milliseconds); transfer events seen meanwhile are handled as they
+ * come.
+ *
+ * Root ports.  The Supported Protocol capabilities say which ports are
+ * USB 2 and which USB 3.  A USB 2 port is reset (PR) and gives its
+ * device's speed.  A device on a USB 3 port needs the SuperSpeed PHY
+ * (the RK3399's Type-C PHY), which is phase 2: such a device is said and
+ * left alone; a USB 3 device whose SuperSpeed side does not come up
+ * connects on the USB 2 port beside it instead, at high speed.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "hcd.h"
+#include "hub.h"
+#include "usb.h"
+#include "usbdi.h"
+#include "usbhc.h"
+#include "xhci.h"
+
+#define XHCI_MAX      2u
+#define SLOTS_MAX     16u
+#define RING_TRBS     64u               /* 1 KB, aligned to 1 KB: never across 64 KB */
+#define EVENT_TRBS    64u
+#define TD_DATA_MAX   8u                /* data TRBs in one TD */
+#define SCRATCH_MAX   16u
+#define CMD_WAIT_US   500000u
+
+typedef struct {
+  volatile uint32_t *trb;
+  uint64_t           bus;
+  unsigned           enq;
+  uint32_t           cycle;
+} ring_t;
+
+typedef struct xep {
+  ring_t             ring;
+  usbd_pipe_t       *pipe;
+  unsigned           slot, dci;
+  usbd_xfer_t       *active;
+  uint64_t           last_bus;          /* the active TD's last TRB */
+  uint64_t           data_bus[TD_DATA_MAX];
+  unsigned           data_len[TD_DATA_MAX];
+  unsigned           ndata;
+  unsigned           short_actual;
+  bool               shorted;
+  bool               needs_reset;       /* halted: reset before the next transfer */
+  bool               restart;           /* finished inside a command: start the next later */
+  bool               configured;        /* in the device's context */
+} xep_t;
+
+typedef struct {
+  bool               used;
+  usbd_device_t     *dev;
+  volatile uint8_t  *out;               /* the device context */
+  uint64_t           out_bus;
+  volatile uint8_t  *in;                /* an input context for its commands */
+  uint64_t           in_bus;
+  unsigned           ep0_mps;
+  unsigned           max_dci;
+  bool               addressed;         /* Address Device without BSR done */
+  bool               hub_set;
+  xep_t             *ep[32];
+} xslot_t;
+
+typedef struct {
+  usb_hc_t           hc;
+  volatile uint8_t  *base;
+  unsigned           op, rt, db;        /* offsets from base */
+  bool               dwc3;
+  unsigned           ports, slots, csz, spb;
+  uint32_t           usb3_ports;        /* a bit for each port (from 1) that is USB 3 */
+  volatile int       lock;
+  volatile uint64_t *dcbaa;
+  uint64_t           dcbaa_bus;
+  volatile uint64_t *scratch;
+  uint64_t           scratch_bus;
+  ring_t             cmd;
+  volatile uint32_t *ev;
+  uint64_t           ev_bus;
+  unsigned           ev_deq;
+  uint32_t           ev_cycle;
+  volatile uint32_t *erst;
+  uint64_t           erst_bus;
+  xslot_t            slot[SLOTS_MAX + 1];
+  usbd_xfer_t       *done, *done_tail;
+  bool               running;
+  /* The command being waited for. */
+  uint64_t           cmd_bus;
+  bool               cmd_done;
+  unsigned           cmd_cc, cmd_slot;
+  bool               in_command;        /* waiting for one: nothing may start another */
+  unsigned long      interrupts, transfers, errors, shorts, stalls, aborts, commands, events;
+  unsigned           last_cc, last_cmd_cc;
+} xhci_t;
+
+static xhci_t xhcis[XHCI_MAX];
+static unsigned xhci_count;
+
+/* --- registers ----------------------------------------------------------- */
+
+#ifdef USB_HC_TEST
+/* The host test's model answers every register by its offset from the
+ * controller's base (test.xhcitest). */
+uint32_t xhci_model_read(unsigned at);
+void     xhci_model_write(unsigned at, uint32_t v);
+static uint32_t rd(xhci_t *x, unsigned at)
+{
+  (void)x;
+  return xhci_model_read(at);
+}
+
+static void wr(xhci_t *x, unsigned at, uint32_t v)
+{
+  (void)x;
+  xhci_model_write(at, v);
+}
+#else
+static uint32_t rd(xhci_t *x, unsigned at)
+{
+  return *(volatile uint32_t *)(x->base + at);
+}
+
+static void wr(xhci_t *x, unsigned at, uint32_t v)
+{
+  *(volatile uint32_t *)(x->base + at) = v;
+}
+#endif
+
+static void wr64(xhci_t *x, unsigned at, uint64_t v)
+{
+  wr(x, at, (uint32_t)v);
+  wr(x, at + 4u, (uint32_t)(v >> 32));
+}
+
+static uint32_t op_rd(xhci_t *x, unsigned at)             { return rd(x, x->op + at); }
+static void     op_wr(xhci_t *x, unsigned at, uint32_t v) { wr(x, x->op + at, v); }
+
+static bool op_wait(xhci_t *x, unsigned at, uint32_t mask, uint32_t want, unsigned us)
+{
+  for (unsigned waited = 0; waited < us; waited += 10) {
+    if ((op_rd(x, at) & mask) == want)
+      return true;
+    usb_hc_delay_us(10);
+  }
+  return (op_rd(x, at) & mask) == want;
+}
+
+/* --- rings --------------------------------------------------------------- */
+
+static bool ring_init(ring_t *r, unsigned trbs)
+{
+  r->trb = hcd_dma_alloc_aligned(16u * trbs, 16u * trbs, &r->bus);
+  if (r->trb == NULL)
+    return false;
+  memset((void *)r->trb, 0, 16u * trbs);
+  r->trb[4u * (trbs - 1u) + 0] = (uint32_t)r->bus;
+  r->trb[4u * (trbs - 1u) + 1] = (uint32_t)(r->bus >> 32);
+  r->trb[4u * (trbs - 1u) + 3] = TRB_TYPE(TRB_LINK) | TRB_TC;     /* cycle 0: not yet ours */
+  r->enq = 0;
+  r->cycle = TRB_CYCLE;
+  return true;
+}
+
+static uint64_t ring_now(const ring_t *r)
+{
+  return r->bus + 16u * r->enq;
+}
+
+/* One TRB at the enqueue point; its cycle bit written last, or inverted
+ * (the first TRB of a TD, flipped once the TD is whole).  more: the TD
+ * goes on after it, so a Link TRB reached here is chained.  Answers its
+ * bus address and, through *index, where it is. */
+static uint64_t ring_put(ring_t *r, unsigned trbs, uint32_t w0, uint32_t w1, uint32_t w2,
+                         uint32_t w3, bool inverted, bool more, unsigned *index)
+{
+  volatile uint32_t *t = &r->trb[4u * r->enq];
+  uint64_t           bus = ring_now(r);
+
+  if (index != NULL)
+    *index = r->enq;
+  t[0] = w0;
+  t[1] = w1;
+  t[2] = w2;
+  usb_hc_barrier();
+  t[3] = (w3 & ~TRB_CYCLE) | (inverted ? r->cycle ^ TRB_CYCLE : r->cycle);
+  if (++r->enq == trbs - 1u) {
+    volatile uint32_t *link = &r->trb[4u * (trbs - 1u)];
+    usb_hc_barrier();
+    link[3] = TRB_TYPE(TRB_LINK) | TRB_TC | (more ? TRB_CH : 0u) | r->cycle;
+    r->cycle ^= TRB_CYCLE;
+    r->enq = 0;
+  }
+  return bus;
+}
+
+static void ring_free(ring_t *r, unsigned trbs)
+{
+  if (r->trb != NULL)
+    hcd_dma_free((void *)r->trb, 16u * trbs);
+  r->trb = NULL;
+}
+
+/* --- contexts ------------------------------------------------------------ */
+
+static volatile uint32_t *in_ctx(xhci_t *x, xslot_t *s, unsigned index)   /* 0 control, 1 slot */
+{
+  return (volatile uint32_t *)(s->in + x->csz * index);
+}
+
+static unsigned xspeed(unsigned speed)
+{
+  return speed == USB_SPEED_HIGH ? XHCI_SPEED_HIGH : speed == USB_SPEED_FULL ? XHCI_SPEED_FULL
+                                                                             : XHCI_SPEED_LOW;
+}
+
+static unsigned slot_of_device(xhci_t *x, const usbd_device_t *d)
+{
+  for (unsigned i = 1; i <= x->slots; i++)
+    if (x->slot[i].used && x->slot[i].dev == d)
+      return i;
+  return 0;
+}
+
+/* The slot context's first three words for a device: its route string
+ * (the hub ports below the root, nearest the root in the low nibble), its
+ * speed, its root port, and its transaction translator, the nearest
+ * high-speed hub above a device that is not high speed. */
+static void slot_words(xhci_t *x, const usbd_device_t *d, unsigned entries, uint32_t *w)
+{
+  const usbd_device_t *top = d;
+  uint32_t             route = 0;
+  unsigned             tier[6], tiers = 0;
+
+  while (top->parent != NULL && tiers < 6) {
+    tier[tiers++] = top->port > 15u ? 15u : top->port;
+    top = top->parent;
+  }
+  for (unsigned i = 0; i < tiers; i++)
+    route |= (uint32_t)tier[tiers - 1u - i] << (4u * i);
+  w[0] = SLOT_ROUTE(route) | SLOT_SPEED(xspeed(d->speed)) | SLOT_ENTRIES(entries);
+  w[1] = SLOT_ROOT_PORT(top->port);
+  w[2] = 0;
+  if (d->speed != USB_SPEED_HIGH) {
+    const usbd_device_t *c = d, *h = d->parent;
+    while (h != NULL && h->speed != USB_SPEED_HIGH) {
+      c = h;
+      h = h->parent;
+    }
+    if (h != NULL)
+      w[2] = SLOT_TT_SLOT(slot_of_device(x, h)) | SLOT_TT_PORT(c->port);
+  }
+  {
+    unsigned ports = uhub_ports(d);
+    if (ports != 0) {
+      w[0] |= SLOT_HUB;
+      w[1] |= SLOT_PORTS(ports);
+    }
+  }
+}
+
+static void ep0_words(xhci_t *x, xslot_t *s, unsigned mps, uint32_t *w)
+{
+  xep_t *ep = s->ep[1];
+  uint64_t deq = ep != NULL ? (ring_now(&ep->ring) | ep->ring.cycle) : 0;
+
+  (void)x;
+  w[0] = 0;
+  w[1] = EP_CERR(3) | EP_TYPE(EPT_CONTROL) | EP_MPS(mps);
+  w[2] = (uint32_t)deq;
+  w[3] = (uint32_t)(deq >> 32);
+  w[4] = EP_AVG_TRB(8);
+}
+
+/* bInterval as the controller wants it: 2 to the power of it, times
+ * 125 us.  A high-speed endpoint's is that already, less one; a full- or
+ * low-speed one's is in frames. */
+static unsigned interval_of(const usbd_pipe_t *p)
+{
+  unsigned b = p->interval, i = 3;
+
+  if (p->type != UE_INTERRUPT && p->type != UE_ISOCHRONOUS)
+    return 0;
+  if (p->device->speed == USB_SPEED_HIGH)
+    return b >= 1u && b <= 16u ? b - 1u : 3u;
+  if (b == 0)
+    b = 1;
+  while (i < 10u && (1u << (i + 1u)) <= b * 8u)
+    i++;
+  return i;
+}
+
+static void ep_words(const usbd_pipe_t *p, const xep_t *ep, uint32_t *w)
+{
+  bool     in = (p->endpoint & UE_DIR_IN) != 0;
+  unsigned type = p->type == UE_BULK ? (in ? EPT_BULK_IN : EPT_BULK_OUT)
+                : p->type == UE_INTERRUPT ? (in ? EPT_INT_IN : EPT_INT_OUT)
+                : p->type == UE_ISOCHRONOUS ? (in ? EPT_ISOCH_IN : EPT_ISOCH_OUT) : EPT_CONTROL;
+  uint64_t deq = ring_now(&ep->ring) | ep->ring.cycle;
+  unsigned mps = p->max_packet & 0x7FFu;
+
+  w[0] = EP_INTERVAL(interval_of(p));
+  w[1] = EP_CERR(p->type == UE_ISOCHRONOUS ? 0u : 3u) | EP_TYPE(type) | EP_MPS(mps);
+  w[2] = (uint32_t)deq;
+  w[3] = (uint32_t)(deq >> 32);
+  w[4] = EP_AVG_TRB(p->type == UE_BULK ? 1024u : mps) |
+         (p->type == UE_INTERRUPT ? EP_ESIT_LO(mps) : 0u);
+}
+
+static void put_words(volatile uint32_t *to, const uint32_t *w, unsigned n)
+{
+  for (unsigned i = 0; i < n; i++)
+    to[i] = w[i];
+}
+
+static void in_clear(xhci_t *x, xslot_t *s)
+{
+  memset((void *)s->in, 0, x->csz * 33u);
+}
+
+/* --- events and commands ------------------------------------------------- */
+
+static void finish(xhci_t *x, usbd_xfer_t *xf, int status);
+static void ep_start(xhci_t *x, xep_t *ep);
+
+static void transfer_event(xhci_t *x, const volatile uint32_t *t)
+{
+  uint64_t  ptr = (uint64_t)t[0] | (uint64_t)t[1] << 32;
+  unsigned  cc = TRB_CC_OF(t[2]), residue = TRB_RESIDUE_OF(t[2]);
+  unsigned  slot = TRB_SLOT_OF(t[3]), dci = TRB_EP_OF(t[3]);
+  xep_t    *ep;
+  usbd_xfer_t *xf;
+  unsigned  before = 0, total = 0, k;
+  int       data = -1;
+
+  if (slot == 0 || slot > x->slots || !x->slot[slot].used || dci == 0 || dci > 31)
+    return;
+  ep = x->slot[slot].ep[dci];
+  if (ep == NULL || (xf = ep->active) == NULL)
+    return;
+  x->last_cc = cc;
+  for (k = 0; k < ep->ndata; k++) {
+    if (ep->data_bus[k] == ptr) {
+      data = (int)k;
+      before = total;
+    }
+    total += ep->data_len[k];
+  }
+  if (cc == CC_STOPPED || cc == CC_STOPPED_LENGTH)
+    return;                             /* an abort's: abort finishes it */
+  if (cc == CC_SUCCESS || cc == CC_SHORT_PACKET) {
+    if (cc == CC_SHORT_PACKET && data >= 0) {
+      unsigned len = ep->data_len[data];
+      ep->short_actual = before + (residue < len ? len - residue : 0u);
+      ep->shorted = true;
+      x->shorts++;
+      if (ep->pipe->type == UE_CONTROL && ptr != ep->last_bus)
+        return;                         /* on to its status stage */
+      xf->actual = ep->short_actual;
+      ep->active = NULL;
+      finish(x, xf, USBD_NORMAL_COMPLETION);
+      ep->restart = true;
+      return;
+    }
+    if (ptr != ep->last_bus)
+      return;                           /* a TRB on the way */
+    xf->actual = ep->shorted ? ep->short_actual : total;
+    ep->active = NULL;
+    finish(x, xf, USBD_NORMAL_COMPLETION);
+    ep->restart = true;
+    return;
+  }
+  /* It failed, and the endpoint is halted. */
+  xf->actual = data >= 0 ? before : 0u;
+  if (cc == CC_STALL)
+    x->stalls++;
+  else
+    x->errors++;
+  ep->active = NULL;
+  ep->needs_reset = true;
+  finish(x, xf, cc == CC_STALL ? USBD_STALLED : USBD_IOERROR);
+}
+
+static bool events(xhci_t *x)
+{
+  bool any = false;
+
+  for (;;) {
+    volatile uint32_t *t = &x->ev[4u * x->ev_deq];
+    uint32_t           w3 = t[3];
+
+    if ((w3 & TRB_CYCLE) != x->ev_cycle)
+      break;
+    any = true;
+    x->events++;
+    switch (TRB_TYPE_OF(w3)) {
+    case TRB_TRANSFER_EVENT:
+      transfer_event(x, t);
+      break;
+    case TRB_COMMAND_COMPLETION:
+      if (((uint64_t)t[0] | (uint64_t)t[1] << 32) == x->cmd_bus) {
+        x->cmd_cc = TRB_CC_OF(t[2]);
+        x->cmd_slot = TRB_SLOT_OF(w3);
+        x->cmd_done = true;
+      }
+      break;
+    default:                            /* a port's change: root_changed reads PORTSC */
+      break;
+    }
+    if (++x->ev_deq == EVENT_TRBS) {
+      x->ev_deq = 0;
+      x->ev_cycle ^= TRB_CYCLE;
+    }
+  }
+  if (any)
+    wr64(x, x->rt + XHCI_ERDP, (x->ev_bus + 16u * x->ev_deq) | XHCI_ERDP_EHB);
+  return any;
+}
+
+/* A command, waited for: its completion code, 0 if it never came. */
+static unsigned command(xhci_t *x, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+                        unsigned *slot)
+{
+  if (x->in_command)
+    return 0;                           /* never inside another's wait */
+  x->commands++;
+  x->in_command = true;
+  x->cmd_done = false;
+  x->cmd_bus = ring_put(&x->cmd, RING_TRBS, w0, w1, w2, w3, false, false, NULL);
+  usb_hc_barrier();
+  wr(x, x->db, 0);
+  for (unsigned waited = 0; waited < CMD_WAIT_US && !x->cmd_done; waited += 10) {
+    if (!events(x))
+      usb_hc_delay_us(10);
+  }
+  if (!x->cmd_done)
+    (void)events(x);
+  x->in_command = false;
+  if (!x->cmd_done) {
+    x->last_cmd_cc = 0;
+    return 0;
+  }
+  if (slot != NULL)
+    *slot = x->cmd_slot;
+  x->last_cmd_cc = x->cmd_cc;
+  return x->cmd_cc;
+}
+
+static unsigned in_command(xhci_t *x, unsigned type, xslot_t *s, unsigned slot, uint32_t flags)
+{
+  usb_hc_barrier();
+  return command(x, (uint32_t)s->in_bus, (uint32_t)(s->in_bus >> 32), 0,
+                 TRB_TYPE(type) | TRB_SLOT(slot) | flags, NULL);
+}
+
+/* The endpoint put back after a halt or an abort: dequeued at what is
+ * enqueued, so that what was left of the TD is passed over. */
+static void ep_set_dequeue(xhci_t *x, xep_t *ep)
+{
+  uint64_t deq = ring_now(&ep->ring) | ep->ring.cycle;
+  (void)command(x, (uint32_t)deq, (uint32_t)(deq >> 32), 0,
+                TRB_TYPE(TRB_SET_TR_DEQUEUE) | TRB_EP(ep->dci) | TRB_SLOT(ep->slot), NULL);
+}
+
+static void ep_reset(xhci_t *x, xep_t *ep)
+{
+  ep->needs_reset = false;
+  (void)command(x, 0, 0, 0, TRB_TYPE(TRB_RESET_EP) | TRB_EP(ep->dci) | TRB_SLOT(ep->slot), NULL);
+  ep_set_dequeue(x, ep);
+}
+
+/* --- devices ------------------------------------------------------------- */
+
+static bool slot_contexts(xhci_t *x, xslot_t *s)
+{
+  s->out = hcd_dma_alloc_aligned(x->csz * 32u, 64u, &s->out_bus);
+  s->in = hcd_dma_alloc_aligned(x->csz * 33u, 64u, &s->in_bus);
+  if (s->out == NULL || s->in == NULL) {
+    if (s->out != NULL)
+      hcd_dma_free((void *)s->out, x->csz * 32u);
+    if (s->in != NULL)
+      hcd_dma_free((void *)s->in, x->csz * 33u);
+    s->out = s->in = NULL;
+    return false;
+  }
+  memset((void *)s->out, 0, x->csz * 32u);
+  memset((void *)s->in, 0, x->csz * 33u);
+  return true;
+}
+
+/* Address Device for the slot, with BSR (the device left at address 0)
+ * or without (it is given an address). */
+static unsigned address_device(xhci_t *x, unsigned slot, bool bsr)
+{
+  xslot_t *s = &x->slot[slot];
+  uint32_t w[5];
+
+  in_clear(x, s);
+  in_ctx(x, s, 0)[1] = 3u;                          /* A0, A1 */
+  slot_words(x, s->dev, 1, w);
+  put_words(in_ctx(x, s, 1), w, 3);
+  ep0_words(x, s, s->ep0_mps, w);
+  put_words(in_ctx(x, s, 2), w, 5);
+  return in_command(x, TRB_ADDRESS_DEVICE, s, slot, bsr ? TRB_BSR : 0u);
+}
+
+/* A device's control pipe opened: a slot for it, addressed with BSR. */
+static bool slot_open(xhci_t *x, usbd_pipe_t *p, xep_t *ep)
+{
+  unsigned slot = 0, cc;
+  xslot_t *s;
+
+  cc = command(x, 0, 0, 0, TRB_TYPE(TRB_ENABLE_SLOT), &slot);
+  if (cc != CC_SUCCESS || slot == 0 || slot > x->slots || x->slot[slot].used)
+    return false;
+  s = &x->slot[slot];
+  memset(s, 0, sizeof *s);
+  if (!slot_contexts(x, s)) {
+    (void)command(x, 0, 0, 0, TRB_TYPE(TRB_DISABLE_SLOT) | TRB_SLOT(slot), NULL);
+    return false;
+  }
+  s->used = true;
+  s->dev = p->device;
+  s->ep0_mps = p->max_packet != 0 ? p->max_packet : 8u;
+  s->max_dci = 1;
+  s->ep[1] = ep;
+  ep->slot = slot;
+  ep->dci = 1;
+  x->dcbaa[slot] = s->out_bus;
+  usb_hc_barrier();
+  if (address_device(x, slot, true) != CC_SUCCESS) {
+    x->dcbaa[slot] = 0;
+    (void)command(x, 0, 0, 0, TRB_TYPE(TRB_DISABLE_SLOT) | TRB_SLOT(slot), NULL);
+    hcd_dma_free((void *)s->out, x->csz * 32u);
+    hcd_dma_free((void *)s->in, x->csz * 33u);
+    memset(s, 0, sizeof *s);
+    return false;
+  }
+  ep->configured = true;
+  return true;
+}
+
+static void slot_close(xhci_t *x, unsigned slot)
+{
+  xslot_t *s = &x->slot[slot];
+
+  if (!s->used)
+    return;
+  (void)command(x, 0, 0, 0, TRB_TYPE(TRB_DISABLE_SLOT) | TRB_SLOT(slot), NULL);
+  x->dcbaa[slot] = 0;
+  hcd_dma_free((void *)s->out, x->csz * 32u);
+  hcd_dma_free((void *)s->in, x->csz * 33u);
+  memset(s, 0, sizeof *s);
+}
+
+/* An endpoint added to (or, with drop, taken from) its device's context. */
+static unsigned configure_ep(xhci_t *x, xep_t *ep, bool drop)
+{
+  xslot_t *s = &x->slot[ep->slot];
+  uint32_t w[5];
+  unsigned entries = s->max_dci;
+
+  if (!drop && ep->dci > entries)
+    entries = ep->dci;
+  in_clear(x, s);
+  in_ctx(x, s, 0)[0] = drop ? 1u << ep->dci : 0u;
+  in_ctx(x, s, 0)[1] = 1u | (drop ? 0u : 1u << ep->dci);
+  slot_words(x, s->dev, entries, w);
+  put_words(in_ctx(x, s, 1), w, 3);
+  if (!drop) {
+    ep_words(ep->pipe, ep, w);
+    put_words(in_ctx(x, s, ep->dci + 1u), w, 5);
+  }
+  if (in_command(x, TRB_CONFIGURE_EP, s, ep->slot, 0) != CC_SUCCESS)
+    return x->last_cmd_cc;
+  if (!drop) {
+    s->max_dci = entries;
+    if (uhub_ports(s->dev) != 0)
+      s->hub_set = true;
+  }
+  return CC_SUCCESS;
+}
+
+/* --- transfers ----------------------------------------------------------- */
+
+static void finish(xhci_t *x, usbd_xfer_t *xf, int status)
+{
+  usbd_pipe_t  *p = xf->pipe;
+  usbd_xfer_t **at = &p->queue, *prev = NULL;
+
+  while (*at != NULL && *at != xf) {
+    prev = *at;
+    at = &(*at)->next;
+  }
+  if (*at == xf) {
+    *at = xf->next;
+    if (p->queue_tail == xf)
+      p->queue_tail = prev;
+  }
+  xf->queued = false;
+  xf->in_process = false;
+  xf->status = status;
+  xf->next = NULL;
+  x->transfers++;
+  if ((xf->flags & USBD_SYNCHRONOUS) != 0) {
+    __atomic_store_n(&xf->done, true, __ATOMIC_RELEASE);
+    return;
+  }
+  if (x->done_tail != NULL)
+    x->done_tail->next = xf;
+  else
+    x->done = xf;
+  x->done_tail = xf;
+}
+
+/* The data of a transfer as TRBs that do not cross 64 KB. */
+static bool data_trbs(xhci_t *x, xep_t *ep, uint64_t bus, unsigned length, bool control_in,
+                      bool control, bool last_ioc, bool invert_first, unsigned *first)
+{
+  unsigned mps = ep->pipe->max_packet != 0 ? ep->pipe->max_packet & 0x7FFu : 8u;
+  unsigned left = length, pieces = 0, total_packets = (length + mps - 1u) / mps, sent = 0;
+  uint64_t at = bus;
+  unsigned idx;
+
+  (void)x;
+  ep->ndata = 0;
+  while (left > 0) {
+    unsigned room = 0x10000u - (unsigned)(at & 0xFFFFu);
+    unsigned n = left < room ? left : room;
+    bool     more = left > n;
+    uint32_t w3;
+
+    if (pieces == TD_DATA_MAX)
+      return false;
+    sent += n;
+    w3 = TRB_TYPE(control && pieces == 0 ? TRB_DATA : TRB_NORMAL) |
+         (control && pieces == 0 && control_in ? TRB_DIR_IN : 0u) |
+         (more ? TRB_CH : 0u) | TRB_ISP | (!more && last_ioc ? TRB_IOC : 0u);
+    ep->data_bus[pieces] = ring_put(&ep->ring, RING_TRBS, (uint32_t)at, (uint32_t)(at >> 32),
+                                    TRB_LEN(n) | TRB_TDSIZE(more ? total_packets -
+                                                            (sent + mps - 1u) / mps : 0u),
+                                    w3, invert_first && pieces == 0, more || control, &idx);
+    if (pieces == 0 && first != NULL)
+      *first = idx;
+    ep->data_len[pieces] = n;
+    pieces++;
+    at += n;
+    left -= n;
+  }
+  ep->ndata = pieces;
+  return true;
+}
+
+/* The pipe's next transfer onto the ring, if it is idle. */
+static void ep_start(xhci_t *x, xep_t *ep)
+{
+  usbd_pipe_t *p = ep->pipe;
+  usbd_xfer_t *xf;
+
+  while (ep->active == NULL && !ep->needs_reset && ep->configured && (xf = p->queue) != NULL) {
+    unsigned first, start_enq = ep->ring.enq;
+    uint32_t start_cycle = ep->ring.cycle;
+    bool     ok = true;
+
+    ep->shorted = false;
+    ep->short_actual = 0;
+    ep->ndata = 0;
+    if (p->type == UE_CONTROL) {
+      xslot_t       *s = &x->slot[ep->slot];
+      const uint8_t *r = (const uint8_t *)xf->request;
+      bool           in = (r[0] & 0x80u) != 0;
+      unsigned       len = xf->length;
+
+      /* SET_ADDRESS is the controller's own (Address Device). */
+      if (r[0] == 0 && r[1] == USB_SET_ADDRESS) {
+        unsigned cc;
+        if (p->max_packet != s->ep0_mps)
+          s->ep0_mps = p->max_packet;
+        cc = address_device(x, ep->slot, false);
+        if (cc == CC_SUCCESS)
+          s->addressed = true;
+        xf->actual = 0;
+        finish(x, xf, cc == CC_SUCCESS ? USBD_NORMAL_COMPLETION : USBD_IOERROR);
+        continue;
+      }
+      /* Its packet size as usbdi now has it (Evaluate Context). */
+      if (p->max_packet != 0 && p->max_packet != s->ep0_mps) {
+        uint32_t w[5];
+        s->ep0_mps = p->max_packet;
+        in_clear(x, s);
+        in_ctx(x, s, 0)[1] = 2u;                    /* A1 */
+        ep0_words(x, s, s->ep0_mps, w);
+        put_words(in_ctx(x, s, 2), w, 5);
+        (void)in_command(x, TRB_EVALUATE_CONTEXT, s, ep->slot, 0);
+      }
+      (void)ring_put(&ep->ring, RING_TRBS,
+                     (uint32_t)r[0] | (uint32_t)r[1] << 8 | (uint32_t)r[2] << 16 |
+                         (uint32_t)r[3] << 24,
+                     (uint32_t)r[4] | (uint32_t)r[5] << 8 | (uint32_t)r[6] << 16 |
+                         (uint32_t)r[7] << 24,
+                     8u, TRB_TYPE(TRB_SETUP) | TRB_IDT |
+                             (len == 0 ? TRB_TRT_NONE : in ? TRB_TRT_IN : TRB_TRT_OUT),
+                     true, true, &first);
+      if (len != 0)
+        ok = data_trbs(x, ep, xf->buffer_dma, len, in, true, false, false, NULL);
+      if (ok)
+        ep->last_bus = ring_put(&ep->ring, RING_TRBS, 0, 0, 0,
+                                TRB_TYPE(TRB_STATUS) | TRB_IOC |
+                                    (len != 0 && in ? 0u : TRB_DIR_IN),
+                                false, false, NULL);
+    } else {
+      first = ep->ring.enq;
+      if (xf->length == 0) {
+        ep->last_bus = ring_put(&ep->ring, RING_TRBS, 0, 0, 0,
+                                TRB_TYPE(TRB_NORMAL) | TRB_IOC, true, false, &first);
+      } else {
+        /* The first data TRB written inverted: flipped below. */
+        ok = data_trbs(x, ep, xf->buffer_dma, xf->length, false, false, true, true, &first);
+        if (ok)
+          ep->last_bus = ep->data_bus[ep->ndata - 1u];
+      }
+    }
+    if (!ok) {
+      /* Too many pieces: the ring is put back as it was. */
+      ep->ring.enq = start_enq;
+      ep->ring.cycle = start_cycle;
+      finish(x, xf, USBD_NOMEM);
+      continue;
+    }
+    ep->active = xf;
+    xf->in_process = true;
+    usb_hc_barrier();
+    ep->ring.trb[4u * first + 3] ^= TRB_CYCLE;      /* the TD is the controller's */
+    usb_hc_barrier();
+    wr(x, x->db + 4u * ep->slot, ep->dci);
+    return;
+  }
+}
+
+/* --- the routines h.usbhc asks for --------------------------------------- */
+
+/* Halted endpoints reset, and pipes whose transfers finished inside a
+ * command's wait started again; outside every wait. */
+static void kick(xhci_t *x)
+{
+  for (unsigned again = 0; again < 8; again++) {
+    bool any = false;
+    for (unsigned s = 1; s <= x->slots; s++)
+      for (unsigned d = 1; d < 32 && x->slot[s].used; d++) {
+        xep_t *ep = x->slot[s].ep[d];
+        if (ep == NULL)
+          continue;
+        if (ep->needs_reset) {
+          ep_reset(x, ep);
+          ep->restart = true;
+        }
+        if (ep->restart && ep->active == NULL) {
+          ep->restart = false;
+          ep_start(x, ep);
+          any = true;
+        }
+      }
+    if (!any)
+      break;
+  }
+}
+
+static xhci_t *of(usb_hc_t *hc)
+{
+  return (xhci_t *)hc->priv;
+}
+
+static void service(xhci_t *x)
+{
+  if (!x->running)
+    return;
+  op_wr(x, XHCI_USBSTS, XHCI_STS_EINT);
+  wr(x, x->rt + XHCI_IMAN, XHCI_IMAN_IE | XHCI_IMAN_IP);
+  (void)events(x);
+  kick(x);
+}
+
+static void deliver(xhci_t *x)
+{
+  for (;;) {
+    uint64_t     daif = usb_hc_lock(&x->lock);
+    usbd_xfer_t *xf = x->done;
+
+    if (xf != NULL) {
+      x->done = xf->next;
+      if (x->done == NULL)
+        x->done_tail = NULL;
+      xf->next = NULL;
+    }
+    usb_hc_unlock(&x->lock, daif);
+    if (xf == NULL)
+      return;
+    usbd_transfer_complete(xf);
+  }
+}
+
+static void x_pipe_init(usb_hc_t *hc, usbd_pipe_t *p)
+{
+  xhci_t  *x = of(hc);
+  xep_t   *ep;
+  uint64_t daif, bus;
+
+  p->channel = -1;
+  p->hc_priv = NULL;
+  ep = hcd_dma_alloc(sizeof *ep, &bus);
+  if (ep == NULL)
+    return;
+  memset(ep, 0, sizeof *ep);
+  ep->pipe = p;
+  if (!ring_init(&ep->ring, RING_TRBS)) {
+    hcd_dma_free(ep, sizeof *ep);
+    return;
+  }
+  daif = usb_hc_lock(&x->lock);
+  if (!x->running) {
+    usb_hc_unlock(&x->lock, daif);
+    ring_free(&ep->ring, RING_TRBS);
+    hcd_dma_free(ep, sizeof *ep);
+    return;
+  }
+  if ((p->endpoint & 0x0Fu) == 0) {
+    if (!slot_open(x, p, ep)) {
+      usb_hc_unlock(&x->lock, daif);
+      ring_free(&ep->ring, RING_TRBS);
+      hcd_dma_free(ep, sizeof *ep);
+      return;
+    }
+  } else {
+    unsigned slot = slot_of_device(x, p->device);
+    unsigned dci = (p->endpoint & 0x0Fu) * 2u + ((p->endpoint & UE_DIR_IN) != 0 ? 1u : 0u);
+    if (slot == 0 || x->slot[slot].ep[dci] != NULL) {
+      usb_hc_unlock(&x->lock, daif);
+      ring_free(&ep->ring, RING_TRBS);
+      hcd_dma_free(ep, sizeof *ep);
+      return;
+    }
+    ep->slot = slot;
+    ep->dci = dci;
+    x->slot[slot].ep[dci] = ep;
+    if (configure_ep(x, ep, false) != CC_SUCCESS) {
+      x->slot[slot].ep[dci] = NULL;
+      usb_hc_unlock(&x->lock, daif);
+      ring_free(&ep->ring, RING_TRBS);
+      hcd_dma_free(ep, sizeof *ep);
+      return;
+    }
+    ep->configured = true;
+  }
+  p->hc_priv = ep;
+  kick(x);
+  usb_hc_unlock(&x->lock, daif);
+  deliver(x);
+}
+
+static void x_pipe_close(usb_hc_t *hc, usbd_pipe_t *p)
+{
+  xhci_t  *x = of(hc);
+  xep_t   *ep = p->hc_priv;
+  uint64_t daif;
+
+  if (ep == NULL)
+    return;
+  daif = usb_hc_lock(&x->lock);
+  if (x->running && ep->slot != 0 && x->slot[ep->slot].used &&
+      x->slot[ep->slot].ep[ep->dci] == ep) {
+    if (ep->active != NULL) {
+      (void)command(x, 0, 0, 0, TRB_TYPE(TRB_STOP_EP) | TRB_EP(ep->dci) | TRB_SLOT(ep->slot),
+                    NULL);
+      finish(x, ep->active, USBD_CANCELLED);
+      ep->active = NULL;
+    }
+    if (ep->dci == 1) {
+      unsigned slot = ep->slot;
+      /* The device has gone or is being let go: its other pipes are its
+       * driver's to close first; anything left goes with the slot. */
+      for (unsigned d = 2; d < 32; d++)
+        x->slot[slot].ep[d] = NULL;
+      slot_close(x, slot);
+    } else {
+      if (ep->configured)
+        (void)configure_ep(x, ep, true);
+      x->slot[ep->slot].ep[ep->dci] = NULL;
+    }
+  }
+  usb_hc_unlock(&x->lock, daif);
+  p->hc_priv = NULL;
+  ring_free(&ep->ring, RING_TRBS);
+  hcd_dma_free(ep, sizeof *ep);
+  deliver(x);
+}
+
+static int x_enqueue(usb_hc_t *hc, usbd_xfer_t *xf)
+{
+  xhci_t      *x = of(hc);
+  usbd_pipe_t *p = xf->pipe;
+  xep_t       *ep = p->hc_priv;
+  uint64_t     daif;
+
+  xf->next = NULL;
+  xf->actual = 0;
+  xf->error_count = 0;
+  xf->in_process = false;
+  xf->done = false;
+  xf->status = USBD_IN_PROGRESS;
+  xf->hc_priv = NULL;
+  if (ep == NULL)
+    return USBD_NOMEM;
+  daif = usb_hc_lock(&x->lock);
+  if (!x->running) {
+    usb_hc_unlock(&x->lock, daif);
+    return USBD_IOERROR;
+  }
+  xf->queued = true;
+  if (p->queue_tail != NULL)
+    p->queue_tail->next = xf;
+  else
+    p->queue = xf;
+  p->queue_tail = xf;
+  ep_start(x, ep);
+  kick(x);
+  usb_hc_unlock(&x->lock, daif);
+  deliver(x);
+  return USBD_IN_PROGRESS;
+}
+
+static void x_abort(usb_hc_t *hc, usbd_xfer_t *xf, int status)
+{
+  xhci_t  *x = of(hc);
+  xep_t   *ep = xf->pipe->hc_priv;
+  uint64_t daif = usb_hc_lock(&x->lock);
+
+  if (!xf->queued) {
+    usb_hc_unlock(&x->lock, daif);
+    return;
+  }
+  x->aborts++;
+  if (ep != NULL && ep->active == xf && x->running) {
+    /* Stopped, its dequeue moved past the TD, then finished. */
+    (void)command(x, 0, 0, 0, TRB_TYPE(TRB_STOP_EP) | TRB_EP(ep->dci) | TRB_SLOT(ep->slot),
+                  NULL);
+    ep_set_dequeue(x, ep);
+    ep->active = NULL;
+    finish(x, xf, status);
+    ep_start(x, ep);
+    kick(x);
+  } else {
+    if (ep != NULL && ep->active == xf)
+      ep->active = NULL;
+    finish(x, xf, status);
+  }
+  usb_hc_unlock(&x->lock, daif);
+  deliver(x);
+}
+
+static bool x_idle(usb_hc_t *hc, const usbd_pipe_t *p)
+{
+  xhci_t  *x = of(hc);
+  xep_t   *ep = p->hc_priv;
+  bool     idle;
+  uint64_t daif;
+
+  if (ep == NULL)
+    return true;
+  daif = usb_hc_lock(&x->lock);
+  idle = ep->active == NULL;
+  usb_hc_unlock(&x->lock, daif);
+  return idle;
+}
+
+static void x_interrupt(usb_hc_t *hc)
+{
+  xhci_t  *x = of(hc);
+  uint64_t daif = usb_hc_lock(&x->lock);
+
+  x->interrupts++;
+  service(x);
+  usb_hc_unlock(&x->lock, daif);
+  deliver(x);
+}
+
+static void x_poll(usb_hc_t *hc)
+{
+  xhci_t  *x = of(hc);
+  uint64_t daif = usb_hc_lock(&x->lock);
+
+  service(x);
+  usb_hc_unlock(&x->lock, daif);
+}
+
+static void x_frame(usb_hc_t *hc)
+{
+  x_interrupt(hc);                      /* an interrupt missed is not a transfer lost */
+}
+
+static void x_stop(usb_hc_t *hc)
+{
+  xhci_t  *x = of(hc);
+  uint64_t daif = usb_hc_lock(&x->lock);
+
+  if (x->running) {
+    wr(x, x->rt + XHCI_IMAN, 0);
+    op_wr(x, XHCI_USBCMD, 0);
+    x->running = false;
+  }
+  usb_hc_unlock(&x->lock, daif);
+}
+
+/* --- root ports ---------------------------------------------------------- */
+
+static unsigned x_root_ports(usb_hc_t *hc)
+{
+  xhci_t *x = of(hc);
+  return x->ports < USB_HC_ROOT_PORTS_MAX ? x->ports : USB_HC_ROOT_PORTS_MAX;
+}
+
+static uint32_t port_rd(xhci_t *x, unsigned port)
+{
+  return op_rd(x, XHCI_PORTSC(port));
+}
+
+/* A write that changes only what is asked: PED and the change bits 0
+ * except those in set. */
+static void port_wr(xhci_t *x, unsigned port, uint32_t set)
+{
+  uint32_t v = port_rd(x, port);
+  op_wr(x, XHCI_PORTSC(port), (v & XHCI_PS_KEEP) | set);
+}
+
+static bool x_root_changed(usb_hc_t *hc)
+{
+  xhci_t  *x = of(hc);
+  bool     changed = false;
+  uint64_t daif = usb_hc_lock(&x->lock);
+
+  for (unsigned port = 1; port <= x_root_ports(hc); port++) {
+    uint32_t v = port_rd(x, port);
+    if ((v & XHCI_PS_CHANGES) != 0) {
+      if ((v & XHCI_PS_CSC) != 0)
+        changed = true;
+      port_wr(x, port, v & XHCI_PS_CHANGES);
+    }
+  }
+  op_wr(x, XHCI_USBSTS, XHCI_STS_PCD);
+  usb_hc_unlock(&x->lock, daif);
+  return changed;
+}
+
+static bool x_root_connected(usb_hc_t *hc, unsigned port)
+{
+  xhci_t *x = of(hc);
+  return port >= 1 && port <= x->ports && (port_rd(x, port) & XHCI_PS_CCS) != 0;
+}
+
+static int x_root_reset(usb_hc_t *hc, unsigned port)
+{
+  xhci_t  *x = of(hc);
+  uint32_t v;
+  unsigned speed;
+
+  if (port < 1 || port > x->ports)
+    return USB_ROOT_FAILED;
+  v = port_rd(x, port);
+  if ((v & XHCI_PS_CCS) == 0)
+    return USB_ROOT_EMPTY;
+  if ((x->usb3_ports & (1u << port)) != 0) {
+    /* SuperSpeed: phase 2 (the Type-C PHY).  What trained is said and
+     * left; anything else here comes up on the USB 2 port instead. */
+    return USB_ROOT_FAILED;
+  }
+  port_wr(x, port, XHCI_PS_PR);
+  for (unsigned waited = 0; waited < 200000u; waited += 100) {
+    if ((port_rd(x, port) & XHCI_PS_PRC) != 0)
+      break;
+    usb_hc_delay_us(100);
+  }
+  v = port_rd(x, port);
+  port_wr(x, port, v & XHCI_PS_CHANGES);
+  if ((v & XHCI_PS_CCS) == 0)
+    return USB_ROOT_EMPTY;
+  if ((v & XHCI_PS_PED) == 0)
+    return USB_ROOT_FAILED;
+  usb_hc_delay_us(10000);               /* 10 ms of recovery after the reset (USB 2.0 7.1.7.5) */
+  speed = XHCI_PS_SPEED(v);
+  return speed == XHCI_SPEED_HIGH ? (int)USB_SPEED_HIGH
+       : speed == XHCI_SPEED_FULL ? (int)USB_SPEED_FULL
+       : speed == XHCI_SPEED_LOW ? (int)USB_SPEED_LOW : USB_ROOT_FAILED;
+}
+
+static void x_describe(usb_hc_t *hc, char *to, unsigned size)
+{
+  xhci_t *x = of(hc);
+  snprintf(to, size,
+           "xHCI%s: %u ports, %u slots; %lu interrupts, %lu events, %lu commands (last code %u), "
+           "%lu transfers, %lu short, %lu stalls, %lu errors (last code %u), %lu aborted",
+           x->dwc3 ? " (DWC3)" : "", x->ports, x->slots, x->interrupts, x->events, x->commands,
+           x->last_cmd_cc, x->transfers, x->shorts, x->stalls, x->errors, x->last_cc, x->aborts);
+}
+
+static const usb_hc_ops_t xhci_ops = {
+  "xHCI", x_pipe_init, x_pipe_close, x_enqueue, x_abort, x_idle, x_interrupt, x_poll, x_frame,
+  x_stop, x_root_ports, x_root_changed, x_root_connected, x_root_reset, x_describe
+};
+
+/* --- starting ------------------------------------------------------------ */
+
+/* The DWC3 in host mode, its PHY interfaces as the RK3399 needs them: the
+ * USB 2 PHY's UTMI+ 16 bits wide, the PHYs never suspended by the core,
+ * no low-power LPM sleep, no free-running USB 2 clock assumed (the
+ * RK3399's own settings for these, as its device tree gives them). */
+static void dwc3_host(xhci_t *x, char *said, unsigned said_size)
+{
+  uint32_t gctl = rd(x, DWC3_GCTL), u2 = rd(x, DWC3_GUSB2PHYCFG), u3 = rd(x, DWC3_GUSB3PIPECTL);
+
+  snprintf(said, said_size, "DWC3 %08X: GCTL &%08X, GUSB2PHYCFG &%08X, GUSB3PIPECTL &%08X; ",
+           (unsigned)rd(x, DWC3_GSNPSID), (unsigned)gctl, (unsigned)u2, (unsigned)u3);
+  wr(x, DWC3_GCTL, (gctl & ~DWC3_GCTL_PRTCAPDIR_MASK) | DWC3_GCTL_PRTCAP_HOST);
+  u2 &= ~(DWC3_GUSB2_SUSPHY | DWC3_GUSB2_ENBLSLPM | DWC3_GUSB2_U2_FREECLK | DWC3_GUSB2_TRDTIM_MASK);
+  u2 |= DWC3_GUSB2_PHYIF | DWC3_GUSB2_TRDTIM(5);
+  wr(x, DWC3_GUSB2PHYCFG, u2);
+  wr(x, DWC3_GUSB3PIPECTL, u3 & ~(DWC3_GUSB3_SUSPHY | DWC3_GUSB3_DEPOCHANGE));
+  wr(x, DWC3_GUCTL1, rd(x, DWC3_GUCTL1) | DWC3_GUCTL1_TX_IPGAP_DIS);
+}
+
+/* The extended capabilities: firmware's ownership taken over, and which
+ * ports are USB 3. */
+static void capabilities(xhci_t *x, uint32_t hcc1)
+{
+  unsigned at = XHCI_HCC1_XECP(hcc1) * 4u;
+
+  for (unsigned n = 0; at != 0 && n < 32; n++) {
+    uint32_t w0 = rd(x, at);
+    unsigned id = w0 & 0xFFu, next = (w0 >> 8) & 0xFFu;
+
+    if (id == XHCI_XCAP_LEGACY) {
+      wr(x, at, w0 | (1u << 24));       /* OS owned */
+      for (unsigned waited = 0; waited < 100000u && (rd(x, at) & (1u << 16)) != 0;
+           waited += 100)
+        usb_hc_delay_us(100);
+      wr(x, at + 4u, 0);                /* no SMIs */
+    } else if (id == XHCI_XCAP_PROTOCOL && (w0 >> 24) == 3u) {
+      uint32_t w2 = rd(x, at + 8u);
+      unsigned first = w2 & 0xFFu, count = (w2 >> 8) & 0xFFu;
+      for (unsigned p = first; p < first + count && p < 32u; p++)
+        x->usb3_ports |= 1u << p;
+    }
+    at = next != 0 ? at + next * 4u : 0u;
+  }
+}
+
+usb_hc_t *xhci_start(volatile uint8_t *regs, unsigned number, unsigned device, char *why,
+                     unsigned why_size)
+{
+  xhci_t  *x;
+  uint32_t hcs1, hcs2, hcc1, id;
+  char     dwc[160] = "";
+
+  if (xhci_count == XHCI_MAX) {
+    snprintf(why, why_size, "more xHCI controllers than this driver keeps (%u)", XHCI_MAX);
+    return NULL;
+  }
+  x = &xhcis[xhci_count];
+  memset(x, 0, sizeof *x);
+  x->base = regs;
+  x->op = rd(x, XHCI_CAPLENGTH) & 0xFFu;
+  hcs1 = rd(x, XHCI_HCSPARAMS1);
+  hcs2 = rd(x, XHCI_HCSPARAMS2);
+  hcc1 = rd(x, XHCI_HCCPARAMS1);
+  x->db = rd(x, XHCI_DBOFF) & ~3u;
+  x->rt = rd(x, XHCI_RTSOFF) & ~0x1Fu;
+  x->ports = XHCI_HCS1_PORTS(hcs1);
+  x->slots = XHCI_HCS1_SLOTS(hcs1) < SLOTS_MAX ? XHCI_HCS1_SLOTS(hcs1) : SLOTS_MAX;
+  x->csz = (hcc1 & XHCI_HCC1_CSZ) != 0 ? 64u : 32u;
+  x->spb = XHCI_HCS2_SPB(hcs2);
+  if (x->op == 0 || x->ports == 0 || x->slots == 0 || x->db == 0 || x->rt == 0) {
+    snprintf(why, why_size, "its registers do not look like an xHCI's (CAPLENGTH &%02X, "
+             "HCSPARAMS1 &%08X)", (unsigned)x->op, (unsigned)hcs1);
+    return NULL;
+  }
+  if (x->spb > SCRATCH_MAX) {
+    snprintf(why, why_size, "it wants %u scratchpad pages, more than this driver gives (%u)",
+             x->spb, SCRATCH_MAX);
+    return NULL;
+  }
+  id = rd(x, DWC3_GSNPSID);
+  if ((id >> 16) == 0x5533u || (id >> 16) == 0x3331u || (id >> 16) == 0x3332u) {
+    x->dwc3 = true;
+    dwc3_host(x, dwc, sizeof dwc);
+  }
+
+  /* Stopped and reset: firmware (U-Boot's "usb start") left it running. */
+  if (!op_wait(x, XHCI_USBSTS, XHCI_STS_CNR, 0, 1000000u)) {
+    snprintf(why, why_size, "%sit stayed not ready (USBSTS &%08X): its USB 3 PHY may have "
+             "no clock", dwc, (unsigned)op_rd(x, XHCI_USBSTS));
+    return NULL;
+  }
+  op_wr(x, XHCI_USBCMD, op_rd(x, XHCI_USBCMD) & ~(XHCI_CMD_RS | XHCI_CMD_INTE));
+  if (!op_wait(x, XHCI_USBSTS, XHCI_STS_HCH, XHCI_STS_HCH, 20000u)) {
+    snprintf(why, why_size, "%sit would not stop (USBSTS &%08X)", dwc,
+             (unsigned)op_rd(x, XHCI_USBSTS));
+    return NULL;
+  }
+  op_wr(x, XHCI_USBCMD, XHCI_CMD_HCRST);
+  if (!op_wait(x, XHCI_USBCMD, XHCI_CMD_HCRST, 0, 1000000u) ||
+      !op_wait(x, XHCI_USBSTS, XHCI_STS_CNR, 0, 1000000u)) {
+    snprintf(why, why_size, "%sits reset did not finish (USBCMD &%08X, USBSTS &%08X)", dwc,
+             (unsigned)op_rd(x, XHCI_USBCMD), (unsigned)op_rd(x, XHCI_USBSTS));
+    return NULL;
+  }
+  if (x->dwc3)                          /* the reset may have put the DWC3 back */
+    wr(x, DWC3_GCTL, (rd(x, DWC3_GCTL) & ~DWC3_GCTL_PRTCAPDIR_MASK) | DWC3_GCTL_PRTCAP_HOST);
+  capabilities(x, hcc1);
+
+  x->dcbaa = hcd_dma_alloc_aligned(8u * (SLOTS_MAX + 1u), 64u, &x->dcbaa_bus);
+  if (x->spb != 0)
+    x->scratch = hcd_dma_alloc_aligned(8u * x->spb, 64u, &x->scratch_bus);
+  x->ev = hcd_dma_alloc_aligned(16u * EVENT_TRBS, 16u * EVENT_TRBS, &x->ev_bus);
+  x->erst = hcd_dma_alloc_aligned(64u, 64u, &x->erst_bus);
+  if (x->dcbaa == NULL || x->ev == NULL || x->erst == NULL || !ring_init(&x->cmd, RING_TRBS) ||
+      (x->spb != 0 && x->scratch == NULL)) {
+    snprintf(why, why_size, "%sno memory for its contexts and rings", dwc);
+    return NULL;
+  }
+  memset((void *)x->dcbaa, 0, 8u * (SLOTS_MAX + 1u));
+  if (x->spb != 0) {
+    for (unsigned i = 0; i < x->spb; i++) {
+      uint64_t b;
+      void    *pg = hcd_dma_alloc_aligned(4096u, 4096u, &b);
+      if (pg == NULL) {
+        snprintf(why, why_size, "%sno memory for its scratchpad", dwc);
+        return NULL;
+      }
+      x->scratch[i] = b;
+    }
+    x->dcbaa[0] = x->scratch_bus;
+  }
+  memset((void *)x->ev, 0, 16u * EVENT_TRBS);
+  x->ev_deq = 0;
+  x->ev_cycle = TRB_CYCLE;
+  x->erst[0] = (uint32_t)x->ev_bus;
+  x->erst[1] = (uint32_t)(x->ev_bus >> 32);
+  x->erst[2] = EVENT_TRBS;
+  x->erst[3] = 0;
+  usb_hc_barrier();
+
+  op_wr(x, XHCI_CONFIG, x->slots);
+  wr64(x, x->op + XHCI_DCBAAP, x->dcbaa_bus);
+  wr64(x, x->op + XHCI_CRCR, x->cmd.bus | XHCI_CRCR_RCS);
+  wr(x, x->rt + XHCI_ERSTSZ, 1);
+  wr64(x, x->rt + XHCI_ERDP, x->ev_bus);
+  wr64(x, x->rt + XHCI_ERSTBA, x->erst_bus);
+  wr(x, x->rt + XHCI_IMOD, 4000u);       /* 1 ms between interrupts at most */
+  wr(x, x->rt + XHCI_IMAN, XHCI_IMAN_IE | XHCI_IMAN_IP);
+  op_wr(x, XHCI_USBSTS, XHCI_STS_EINT | XHCI_STS_PCD | XHCI_STS_HSE);
+  op_wr(x, XHCI_USBCMD, XHCI_CMD_RS | XHCI_CMD_INTE | XHCI_CMD_HSEE);
+  if (!op_wait(x, XHCI_USBSTS, XHCI_STS_HCH, 0, 20000u)) {
+    snprintf(why, why_size, "%sit stayed halted after it was told to run (USBSTS &%08X)", dwc,
+             (unsigned)op_rd(x, XHCI_USBSTS));
+    return NULL;
+  }
+  for (unsigned port = 1; port <= x->ports; port++)
+    if ((port_rd(x, port) & XHCI_PS_PP) == 0)
+      port_wr(x, port, XHCI_PS_PP);
+  x->running = true;
+
+  x->hc.ops = &xhci_ops;
+  x->hc.priv = x;
+  x->hc.number = number;
+  x->hc.device = device;
+  xhci_count++;
+  {
+    unsigned usb3 = 0;
+    for (unsigned p = 1; p <= x->ports && p < 32u; p++)
+      usb3 += (x->usb3_ports >> p) & 1u;
+    snprintf(why, why_size, "%sxHCI %X.%02X, %u port%s (%u USB 3: SuperSpeed is phase 2), %u "
+             "slots, %u-byte contexts, %u scratchpad page%s", dwc,
+             (unsigned)(rd(x, XHCI_HCIVERSION & ~3u) >> 24),
+             (unsigned)((rd(x, XHCI_HCIVERSION & ~3u) >> 16) & 0xFFu), x->ports,
+             x->ports == 1 ? "" : "s", usb3, x->slots, x->csz, x->spb, x->spb == 1 ? "" : "s");
+  }
+  return &x->hc;
+}
