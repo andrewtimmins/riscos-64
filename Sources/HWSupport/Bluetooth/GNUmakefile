@@ -31,7 +31,7 @@ KERNELLIB     := ../../Lib/KernelLib
 USB      := ../USB
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module os uart h4 hci bcm conn inquiry pair store storeline storeset l2cap sdp hid hidparse keyboard mouse selftest diag crypto le smp gatt hog sbc avdtp a2dp avrcp watch
+SOURCES  := module os uart uartdw h4 hci bcm conn inquiry pair store storeline storeset l2cap sdp hid hidparse keyboard mouse selftest diag crypto le smp gatt hog sbc avdtp a2dp avrcp watch
 OBJECTS  := $(OBJ)/BluetoothHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(OBJ)/keymap.o $(OBJ)/resources.s.o
 
@@ -110,6 +110,7 @@ RES_FILES :=
 RES_EXTRA := $(WORK)/Messages Resources.Bluetooth.Messages \
              firmware/BCM4345C0.hcd Resources.Bluetooth.BCM4345C0 \
              firmware/BCM43430A1.hcd Resources.Bluetooth.BCM43430A1 \
+             firmware/BCM4345C5.hcd Resources.Bluetooth.BCM4345C5 \
              firmware/LICENCE.cypress Resources.Bluetooth.Licence \
              $(WORK)/Front,e1f Apps.!Bluetooth.!RunImage \
              Desktop/!Run,feb Apps.!Bluetooth.!Run \

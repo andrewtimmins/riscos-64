@@ -65,6 +65,7 @@ FREE     := ../../Sources/Desktop/Free
 DEBUGGER := ../../Sources/Programmer/Debugger
 REMOTEDBG := ../../Sources/Programmer/RemoteDebug
 DHCP      := ../../Sources/Networking/DHCP
+BLUETOOTH := ../../Sources/HWSupport/Bluetooth
 VNCSERVER := ../../Sources/Networking/VNCServer
 OBEY     := ../../Sources/Programmer/Obey
 BOOTCMDS := ../../Sources/Programmer/BootCmds
@@ -147,7 +148,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(PCI)/$(WORK)/PCI \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
             $(TRYBOOT)/$(WORK)/TryBootRK \
-            $(USB)/$(WORK)/USB $(WIFI)/$(WORK)/WiFi $(PORTABLE)/$(WORK)/Portable \
+            $(USB)/$(WORK)/USB $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth $(PORTABLE)/$(WORK)/Portable \
             $(SOUNDMODS) \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
@@ -159,7 +160,7 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
               $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(FatFS) $(NTFS) $(ADFS) $(DEBUGGER) \
               $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(TRYBOOT) $(DESKTOP) $(WAYLAND) \
-              $(PCI) $(USB) $(WIFI) $(PORTABLE) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
+              $(PCI) $(USB) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 
 .PHONY: all components boot card clean
 
