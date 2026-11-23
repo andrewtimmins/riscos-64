@@ -23,13 +23,16 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -D_DEFAULT_SOURCE
 
-all: work/screentest work/nettest work/netshots work/mousetest
+all: work/screentest work/nettest work/netshots work/mousetest work/boardtest
 	./work/screentest
 	./work/mousetest
+	./work/boardtest
 	./work/nettest
 	@mkdir -p work/shots
 	./work/netshots
 	python3 -I netrender work/shots
+	python3 -I ../mkres work/res > /dev/null
+	python3 -I tplrender work/res/BoardSetup/Templates work/shots boardtexts
 
 work/inc/screenfiles.h: ../h/screenfiles
 	@mkdir -p work/inc
@@ -49,6 +52,15 @@ work/inc/usbpointer.h: ../../../../HWSupport/USB/h/usbpointer
 
 work/mousetest: mousetest.c ../c/mousefiles work/inc/mousefiles.h work/inc/usbpointer.h
 	$(CC) $(CFLAGS) -o $@ mousetest.c -x c ../c/mousefiles
+
+# The Board page's Install to eMMC (c.bootcopy): two image files in work/,
+# a card laid out as Tools.rk3399.mkcard lays it out and an "eMMC".
+work/inc/bootcopy.h: ../h/bootcopy
+	@mkdir -p work/inc
+	cp $< $@
+
+work/boardtest: boardtest.c ../c/bootcopy work/inc/bootcopy.h
+	$(CC) $(CFLAGS) -o $@ boardtest.c -x c ../c/bootcopy
 
 # The Network page's files (c.netfiles): nettest, against 5.30's Startup,
 # Routes and Hosts files in the tree.
