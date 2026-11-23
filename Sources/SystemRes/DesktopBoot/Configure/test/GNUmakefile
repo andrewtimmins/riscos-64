@@ -23,8 +23,9 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -D_DEFAULT_SOURCE
 
-all: work/screentest work/nettest work/netshots
+all: work/screentest work/nettest work/netshots work/mousetest
 	./work/screentest
+	./work/mousetest
 	./work/nettest
 	@mkdir -p work/shots
 	./work/netshots
@@ -36,6 +37,18 @@ work/inc/screenfiles.h: ../h/screenfiles
 
 work/screentest: screentest.c ../c/screenfiles work/inc/screenfiles.h
 	$(CC) $(CFLAGS) -o $@ screentest.c -x c ../c/screenfiles
+
+# The Mouse page's boot file and the reports it reads (c.mousefiles).
+work/inc/mousefiles.h: ../h/mousefiles
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/usbpointer.h: ../../../../HWSupport/USB/h/usbpointer
+	@mkdir -p work/inc
+	cp $< $@
+
+work/mousetest: mousetest.c ../c/mousefiles work/inc/mousefiles.h work/inc/usbpointer.h
+	$(CC) $(CFLAGS) -o $@ mousetest.c -x c ../c/mousefiles
 
 # The Network page's files (c.netfiles): nettest, against 5.30's Startup,
 # Routes and Hosts files in the tree.

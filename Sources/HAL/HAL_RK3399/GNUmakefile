@@ -31,7 +31,7 @@ BCM      := ../HAL_BCM2837
 WORK     := work
 INC      := $(WORK)/inc
 
-C_SOURCES := boot init fdt uart serial entries exception gic timer smp vop video storage rkgpio rkiic pbp rga
+C_SOURCES := boot init fdt uart serial entries exception gic timer smp vop video storage rkgpio rkiic pbp pllcalc cpuperf rga
 SHARED    := log cmos
 S_SOURCES := start entries
 

@@ -121,6 +121,7 @@ USB      := ../../Sources/HWSupport/USB
 WIFI     := ../../Sources/Networking/WiFi
 # The battery, charger and power key (HAL_BMU), PortableHAL's SWIs.
 PORTABLE := ../../Sources/HWSupport/Portable
+CPUPERF  := ../../Sources/HWSupport/CPUPerf
 # The sound system as on the Pi (Images.BCM2837), with RKSound (I2S1, the
 # ES8316 and the PL330, HAL_Audio) as its one controller in place of
 # HDMIAudio and BCMSound; SharedSound and SoundStream above it.
@@ -149,7 +150,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(PCI)/$(WORK)/PCI \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
             $(TRYBOOT)/$(WORK)/TryBootRK \
-            $(USB)/$(WORK)/USB $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth $(PORTABLE)/$(WORK)/Portable \
+            $(USB)/$(WORK)/USB $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth $(PORTABLE)/$(WORK)/Portable $(CPUPERF)/$(WORK)/CPUPerf \
             $(SOUNDMODS) \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
@@ -161,7 +162,7 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
               $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(FatFS) $(NTFS) $(ADFS) $(DEBUGGER) \
               $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RGA) $(TRYBOOT) $(DESKTOP) $(WAYLAND) \
-              $(PCI) $(USB) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
+              $(PCI) $(USB) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(CPUPERF) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 
 .PHONY: all components boot card clean
 
