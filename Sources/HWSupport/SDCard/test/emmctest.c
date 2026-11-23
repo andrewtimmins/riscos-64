@@ -54,6 +54,10 @@ static struct {
   uint32_t buf[128 * 300];
   unsigned buf_n, buf_at, blocks_left;
   bool     reading;
+  bool     writing;
+  uint64_t wr_sector;
+  unsigned writes, switches;
+  bool     allow_writes;                   /* a test that writes */
   bool     forbidden;                      /* a write command, or a clock or bus change */
   unsigned cmds[64], ncmd;
   uint64_t crc_block;
@@ -82,15 +86,37 @@ static void run(uint32_t cmdtm)
 
   if (m.ncmd < 64)
     m.cmds[m.ncmd++] = idx;
-  if (idx == 24 || idx == 25 || idx == 6 || idx == 0 || idx == 1 || idx == 3 || idx == 7 ||
-      idx == 38 || idx == 35 || idx == 36)
+  if ((idx == 24 || idx == 25 || idx == 6) && !m.allow_writes)
+    m.forbidden = true;
+  if (idx == 0 || idx == 1 || idx == 3 || idx == 7 || idx == 38 || idx == 35 || idx == 36)
     m.forbidden = true;
   if (!m.responds) {
     m.reg[SDHCI_INTERRUPT / 4] |= INT_ERR | INT_CTO_ERR;
     return;
   }
-  m.reg[SDHCI_RESP0 / 4] = m.state << 9;
+  m.reg[SDHCI_RESP0 / 4] = m.state << 9 | (1u << 8);   /* READY_FOR_DATA */
   m.reg[SDHCI_INTERRUPT / 4] |= INT_CMD_DONE;
+  if (idx == 6) {
+    unsigned index = (arg >> 16) & 0xFFu, value = (arg >> 8) & 0xFFu;
+    check(((arg >> 24) & 3u) == 3u, "CMD6 writes a byte");
+    check((cmdtm & (3u << 16)) == (3u << 16), "CMD6 is R1b");
+    m.ext[index] = (uint8_t)value;
+    m.switches++;
+    m.reg[SDHCI_INTERRUPT / 4] |= INT_DATA_DONE;          /* busy ended */
+    return;
+  }
+  if (idx == 24 || idx == 25) {
+    check((cmdtm & CMDTM_ISDATA) && !(cmdtm & CMDTM_DAT_DIR_READ), "writes go to the card");
+    if (idx == 25)
+      check((cmdtm & CMDTM_AUTO_CMD12) != 0, "CMD25 with automatic CMD12");
+    check((uint64_t)arg + count <= SECTORS, "write inside the device");
+    m.writing = true;
+    m.wr_sector = arg;
+    m.blocks_left = count;
+    m.buf_at = 0;
+    m.reg[SDHCI_INTERRUPT / 4] |= INT_WRITE_RDY;
+    return;
+  }
   if (idx == 8 || idx == 17 || idx == 18) {
     check((cmdtm & CMDTM_ISDATA) && (cmdtm & CMDTM_DAT_DIR_READ), "data commands read");
     check((cmdtm & 1u) == 0, "no DMA");
@@ -142,6 +168,21 @@ uint32_t emmc_test_read(unsigned at)
 
 void emmc_test_write(unsigned at, uint32_t v)
 {
+  if (at == SDHCI_DATA && m.writing) {
+    memcpy(m.mem + m.wr_sector * 512 + (uint64_t)m.buf_at * 4, &v, 4);
+    m.buf_at++;
+    if (m.buf_at % 128 == 0) {
+      m.blocks_left--;
+      m.writes++;
+      if (m.blocks_left > 0)
+        m.reg[SDHCI_INTERRUPT / 4] |= INT_WRITE_RDY;
+      else {
+        m.writing = false;
+        m.reg[SDHCI_INTERRUPT / 4] |= INT_DATA_DONE;
+      }
+    }
+    return;
+  }
   switch (at) {
     case SDHCI_INTERRUPT:
       m.reg[at / 4] &= ~v;
@@ -229,6 +270,37 @@ int main(void)
   check(emmc_adopt(0) != NULL && strstr(emmc_why, "CMD13"), "no answer: refused");
   check(!emmc_card()->present && emmc_read(0, 1, out) != NULL, "not present: reads refused");
   check(!m.forbidden, "refusals touch nothing");
+
+  /* Writing, read and write as ordinary storage (23/11/2026). */
+  {
+    static uint8_t data[300 * 512 + 4], back[300 * 512];
+    for (unsigned i = 0; i < sizeof data; i++)
+      data[i] = (uint8_t)(i * 7u + 3u);
+    model(true, 4, 0);
+    m.ext[33] = 1;                                   /* the cache on */
+    m.ext[226] = 32;                                 /* boot partitions of 4 MB */
+    m.allow_writes = true;
+    check(emmc_adopt(0) == NULL && emmc_card()->cache_on, "adopted, cache on");
+    check(emmc_write(7, 1, data) == NULL && memcmp(m.mem + 7 * 512, data, 512) == 0,
+          "one sector written");
+    check(emmc_write(1000, 300, data) == NULL &&
+          memcmp(m.mem + 1000 * 512, data, 300 * 512) == 0, "300 sectors written (two commands)");
+    check(emmc_write(3000, 2, data + 1) == NULL && memcmp(m.mem + 3000 * 512, data + 1, 1024) == 0,
+          "unaligned buffer written");
+    check(emmc_read(1000, 300, back) == NULL && memcmp(back, data, 300 * 512) == 0,
+          "read back what was written");
+    check(emmc_write(SECTORS - 1, 2, data) != NULL, "a write past the end refused");
+    m.switches = 0;
+    check(emmc_flush() == NULL && m.switches == 1 && m.ext[32] == 1, "flush: FLUSH_CACHE set");
+    m.switches = 0;
+    check(emmc_flush() == NULL && m.switches == 0, "nothing written since: no flush");
+    check(emmc_card()->boot_sectors == 32 * 256, "boot partition size from BOOT_SIZE_MULT");
+    m.switches = 0;
+    check(emmc_read_boot(1, 0, 1, back) == NULL && m.switches == 2 && (m.ext[179] & 7) == 0,
+          "boot0 read, PARTITION_CONFIG switched there and back");
+    check(emmc_read_boot(3, 0, 1, back) != NULL, "no third boot partition");
+    m.ext[33] = 0;
+  }
 
   printf("emmctest: %u checks, %u failed\n", checks, failures);
   return failures != 0;
