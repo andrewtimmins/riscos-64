@@ -152,7 +152,7 @@ $(eval $(call page,NetSetup,netsetup,InetSetup))
 EXTRA_MouseSetup := $(OBJ)/mousefiles.o
 $(eval $(call page,MouseSetup,mousesetup,MousSetup))
 # Processor (c.cpusetup; CPUPerf, HWSupport.CPUPerf), published as
-# !CPUSetup, with the Loader page's icon until mkicons draws its own.
+# !CPUSetup, with its own icon (mkicons' grid_cpu: a chip with ARM on it).
 $(eval $(call page,CPUSetup,cpusetup,CPUSetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
@@ -185,7 +185,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f \
                    $(OUT)/!WindSetup/!RunImage,e1f $(OUT)/!InetSetup/!RunImage,e1f \
                    $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f
-	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/BootLoader/$$s $(OUT)/!CPUSetup/$$s,ff9 || exit 1; done
+	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/CPUSetup/$$s $(OUT)/!CPUSetup/$$s,ff9 || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/Resources/Configure/!InetSetup/$$s,ff9" $(OUT)/!InetSetup/ || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
