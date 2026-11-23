@@ -96,6 +96,9 @@ RES_EXTRA := Firmware/cyfmac43455-sdio-minimal.bin Resources.WiFi.Firmware \
              Firmware/cyfmac43430-sdio.clm_blob Resources.WiFi.CLM43430 \
              Firmware/brcmfmac43455-sdio.AW-CM256SM.txt Resources.WiFi.NVRAMPinebookPro \
              Firmware/LICENCE.cypress Resources.WiFi.Licence \
+             Firmware/brcmfmac43456-sdio.bin Resources.WiFi.Firmware43456 \
+             Firmware/brcmfmac43456-sdio.clm_blob Resources.WiFi.CLM43456 \
+             Firmware/LICENCE.synaptics Resources.WiFi.Licence43456 \
              $(WORK)/WiFiApp,e1f Apps.!WiFi.WiFiApp \
              Resources/App/!Run,feb Apps.!WiFi.!Run \
              Resources/App/!Boot,feb Apps.!WiFi.!Boot \

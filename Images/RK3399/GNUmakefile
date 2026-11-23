@@ -64,6 +64,8 @@ PROCFS   := ../../Sources/FileSys/ProcFS
 FREE     := ../../Sources/Desktop/Free
 DEBUGGER := ../../Sources/Programmer/Debugger
 REMOTEDBG := ../../Sources/Programmer/RemoteDebug
+DHCP      := ../../Sources/Networking/DHCP
+VNCSERVER := ../../Sources/Networking/VNCServer
 OBEY     := ../../Sources/Programmer/Obey
 BOOTCMDS := ../../Sources/Programmer/BootCmds
 USERS    := ../../Sources/Programmer/Users
@@ -141,7 +143,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DESKTOP)/$(WORK)/Desktop $(WAYLAND)/$(WORK)/WaylandServer \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug \
             $(DRAWFILE)/$(WORK)/DrawFile \
-            $(INTERNET)/$(WORK)/Internet $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
+            $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap $(VNCSERVER)/$(WORK)/VNCServer \
             $(PCI)/$(WORK)/PCI \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
             $(TRYBOOT)/$(WORK)/TryBootRK \
@@ -155,7 +157,7 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(HOURGLASS) $(SCRBLANK) $(SCRMODES) $(COLOURS) $(DRAW) $(FONTS) $(WIMP) \
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
-              $(INTERNET) $(RESOLVER) $(MIMEMAP) $(FatFS) $(NTFS) $(ADFS) $(DEBUGGER) \
+              $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(FatFS) $(NTFS) $(ADFS) $(DEBUGGER) \
               $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(TRYBOOT) $(DESKTOP) $(WAYLAND) \
               $(PCI) $(USB) $(WIFI) $(PORTABLE) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 
