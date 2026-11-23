@@ -26,7 +26,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module governor
+SOURCES  := module governor settings
 OBJECTS  := $(OBJ)/CPUPerfHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -60,7 +60,7 @@ $(OBJ)/CPUPerfHdr.s $(OBJ)/CPUPerfHdr.h &: cmhg/CPUPerfHdr VersionNum | tools li
 $(OBJ)/CPUPerfHdr.o: $(OBJ)/CPUPerfHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% h/governor $(OBJ)/CPUPerfHdr.h | libraries headers
+$(OBJ)/%.o: c/% h/governor h/settings $(OBJ)/CPUPerfHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(WORK)/CPUPerf.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)

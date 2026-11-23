@@ -32,7 +32,8 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!LockSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f $(OUT)/!SSHSetup/!RunImage,e1f \
      $(OUT)/!VNCSetup/!RunImage,e1f $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
      $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f $(OUT)/!WindSetup/!RunImage,e1f \
-     $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone
+     $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
+     $(WORK)/stubs $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -83,7 +84,7 @@ $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
 $(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
 $(WORK)/res/UsersSetup/Templates $(WORK)/res/TaskWinSetup/Templates $(WORK)/res/SSHSetup/Templates \
 $(WORK)/res/VNCSetup/Templates $(WORK)/res/DisplaySetup/Templates \
-$(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/WaylandSetup/Templates \
+$(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/WaylandSetup/Templates $(WORK)/res/CPUSetup/Templates \
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
 $(WORK)/res/MouseSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
@@ -150,6 +151,9 @@ $(eval $(call page,NetSetup,netsetup,InetSetup))
 # with 5.30 Mouse's own icon, co_mouse (copied in iconsdone).
 EXTRA_MouseSetup := $(OBJ)/mousefiles.o $(OBJ)/rows.o
 $(eval $(call page,MouseSetup,mousesetup,MousSetup))
+# Processor (c.cpusetup; CPUPerf, HWSupport.CPUPerf), published as
+# !CPUSetup, with the Loader page's icon until mkicons draws its own.
+$(eval $(call page,CPUSetup,cpusetup,CPUSetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
 # The Bluetooth entry: the ROM program's Messages and sprites, so
@@ -180,7 +184,8 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
                    $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f \
                    $(OUT)/!WindSetup/!RunImage,e1f $(OUT)/!InetSetup/!RunImage,e1f \
-                   $(OUT)/!MousSetup/!RunImage,e1f
+                   $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f
+	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/BootLoader/$$s $(OUT)/!CPUSetup/$$s,ff9 || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/Resources/Configure/!InetSetup/$$s,ff9" $(OUT)/!InetSetup/ || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \

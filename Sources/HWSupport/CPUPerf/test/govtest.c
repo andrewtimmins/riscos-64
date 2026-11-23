@@ -22,6 +22,7 @@
 
 #include "governor.h"
 #include "pllcalc.h"
+#include "settings.h"
 
 static unsigned checks, failed;
 
@@ -82,9 +83,11 @@ static void test_load(void)
   c.current = 2;                            /* 816 MHz */
   c.changed_ms = 0;
   i = gov_step(&c, 70, GOV_AUTO, 5000);
-  check(i == 3, "70% at 816 MHz wants 879 MHz: up to 1008 at once");
-  i = gov_step(&c, 65, GOV_AUTO, 5000);
-  check(i == 2, "65% at 816 MHz stays");
+  check(i == 7, "70% at 816 MHz: straight to the top");
+  i = gov_step(&c, 60, GOV_AUTO, 5000);
+  check(i == 3, "60% at 816 MHz wants 979 MHz at 50%: up to 1008 at once");
+  i = gov_step(&c, 50, GOV_AUTO, 5000);
+  check(i == 2, "50% at 816 MHz stays");
   check(gov_step(&c, 50, GOV_PERFORMANCE, 5000) == 7, "performance: the cap");
   check(gov_step(&c, 99, GOV_POWERSAVE, 5000) == 0, "powersave: the slowest");
 }
@@ -113,11 +116,89 @@ static void test_thermal(void)
   check(!gov_thermal(&c, &t, 45000, 100) && c.cap == 5, "a reading again: the cap lifted");
 }
 
+
+/* The load as Kernel c.sched's sched_cpu_usage gives it through OS_Process
+ * 16: cumulative busy and idle nanoseconds, which together are the time
+ * since the CPU started; a sample is the difference of two readings. */
+static void test_share(void)
+{
+  gov_cluster_t c;
+  uint64_t      busy = 5000000000ull, idle = 7000000000ull;   /* 12 s up */
+
+  check(gov_share(busy, idle, busy + 20000000u, idle) == 100, "busy the whole 20 ms: 100");
+  check(gov_share(busy, idle, busy, idle + 20000000u) == 0, "idle the whole 20 ms: 0");
+  check(gov_share(busy, idle, busy + 10000000u, idle + 10000000u) == 50, "half and half: 50");
+  check(gov_share(busy, idle, busy + 3000000u, idle + 17000000u) == 15, "3 of 20 ms: 15");
+  check(gov_share(busy, idle, busy, idle) == 0, "no time between the readings: 0");
+  check(gov_share(busy, idle, busy - 1u, idle + 5u) == 0, "counts gone back (restarted): 0");
+  /* One thread busy on one A72 while the cluster sits at 408 MHz: the
+   * busiest CPU's share is the cluster's load, and it goes straight up. */
+  gov_init(&c, big, 8, 408000);
+  check(gov_step(&c, gov_share(0, 0, 18000000u, 2000000u), GOV_AUTO, 100) == 7,
+        "one CPU 90% busy at 408 MHz: straight to the top");
+  c.current = 0;
+  check(gov_step(&c, gov_share(0, 0, 8000000u, 12000000u), GOV_AUTO, 100) == 0,
+        "40% at 408 MHz wants 326 MHz at 50%: stays at the slowest");
+  check(gov_step(&c, gov_share(0, 0, 12000000u, 8000000u), GOV_AUTO, 100) == 1,
+        "60% at 408 MHz wants 490 MHz: up to 600");
+}
+
+static void test_settings(void)
+{
+  cpuspeed_t r;
+  gov_cluster_t c;
+
+  r = cpuspeed_parse("");
+  check(r.kind == SET_SHOW, "no words: show");
+  r = cpuspeed_parse("performance");
+  check(r.kind == SET_MODE && r.mode == GOV_PERFORMANCE, "Performance (any case)");
+  r = cpuspeed_parse("Mode Custom");
+  check(r.kind == SET_MODE && r.mode == GOV_CUSTOM, "Mode Custom");
+  r = cpuspeed_parse("Mode");
+  check(r.kind == SET_BAD, "Mode alone is wrong");
+  r = cpuspeed_parse("Auto extra");
+  check(r.kind == SET_BAD, "a word after the mode is wrong");
+  r = cpuspeed_parse("Cluster 0 Min 408 Max 1416");
+  check(r.kind == SET_CLUSTER && r.cluster == 0 && r.has_min && r.min_mhz == 408 && r.has_max &&
+        r.max_mhz == 1416, "Cluster 0 Min 408 Max 1416");
+  r = cpuspeed_parse("cluster 1 max 1800");
+  check(r.kind == SET_CLUSTER && r.cluster == 1 && !r.has_min && r.has_max && r.max_mhz == 1800,
+        "cluster 1 max 1800");
+  r = cpuspeed_parse("Cluster 1");
+  check(r.kind == SET_BAD, "a cluster with neither Min nor Max is wrong");
+  r = cpuspeed_parse("Cluster x Min 1");
+  check(r.kind == SET_BAD, "a cluster number that is not one is wrong");
+  r = cpuspeed_parse("Cluster 0 Min fast");
+  check(r.kind == SET_BAD, "Min with no number is wrong");
+  r = cpuspeed_parse("Turbo");
+  check(r.kind == SET_BAD, "an unknown mode is wrong");
+  check(cpuspeed_mode("POWERSAVE", 9) == GOV_POWERSAVE && cpuspeed_mode("Pow", 3) == -1,
+        "mode names whole, any case");
+
+  /* Custom's range on the A72s: 600 to 1416 MHz. */
+  gov_init(&c, big, 8, 408000);
+  gov_range(&c, 600, 1416);
+  check(c.min == 1 && c.max == 5, "Min 600 Max 1416: points 1 to 5");
+  check(gov_step(&c, 100, GOV_CUSTOM, 100) == 5, "Custom, full load: Max, not the top");
+  check(gov_step(&c, 0, GOV_CUSTOM, 100) == 1, "Custom, idle at 408: up to Min");
+  check(gov_step(&c, 100, GOV_AUTO, 100) == 7, "Auto ignores the range");
+  gov_range(&c, 1000, 900);
+  check(c.min == 2 && c.max == 3, "Min 1000 Max 900 crossed: 816 to 1008");
+  gov_range(&c, 0, 0);
+  check(c.min == 0 && c.max == 7, "no limits: the whole range");
+  gov_range(&c, 1500, 0);
+  check(c.min == 6 && c.max == 7, "Min 1500: from 1608");
+  c.cap = 4;
+  check(gov_step(&c, 100, GOV_CUSTOM, 100) == 4, "the heat cap is below Min: heat wins");
+}
+
 int main(void)
 {
   test_pll();
   test_load();
   test_thermal();
+  test_share();
+  test_settings();
   printf("govtest: %u checks, %u failed\n", checks, failed);
   return failed != 0;
 }
