@@ -1,0 +1,372 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* A 16550-compatible UART with a DesignWare APB UART's extras, for a
+ * Bluetooth chip the HAL describes (HAL_Bluetooth, h.halapi): the RK3399's
+ * UART0 and the Pinebook Pro's AP6256, 23/11/2026 (h.uartdw).  c.uart
+ * hands every call here when the HAL gave a UART; the Pi's PL011 is
+ * untouched.
+ *
+ * The registers are the 16550's, 4 bytes apart (the DesignWare APB UART
+ * databook; rk3399-base.dtsi "snps,dw-apb-uart", reg-shift 2): RBR, THR
+ * and DLL at 0, IER and DLH at 4, IIR and FCR at 8, LCR at &C, MCR at &10,
+ * LSR at &14, MSR at &18, and the DesignWare USR at &7C, whose BUSY bit
+ * says the line control may not be written yet.  The FIFOs are on, the
+ * receive interrupt at half full and on the character timeout; MCR's AFCE
+ * with RTS makes RTS and CTS automatic, as Linux's 8250_dw does for
+ * CRTSCTS (UART_MCR_AFE).  The divisor is the clock / (16 * baud), so a
+ * 24 MHz clock makes 1500000 exactly and nothing faster. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bt.h"
+#include "kernel.h"
+#include "swis.h"
+#include "uartdw.h"
+
+#ifndef UARTDW_TEST
+#include "BluetoothHdr.h"
+#else
+#define VECTOR_PASSON 1                       /* as cmhg's BluetoothHdr.h */
+#define VECTOR_CLAIM  0
+#endif
+
+#define RBR  0x00u
+#define THR  0x00u
+#define DLL  0x00u
+#define IER  0x04u
+#define   IER_RDI  (1u << 0)                  /* receive data (and timeout) */
+#define   IER_RLSI (1u << 2)                  /* receive line status */
+#define DLH  0x04u
+#define IIR  0x08u
+#define   IIR_NONE    0x01u
+#define   IIR_ID      0x0Fu
+#define   IIR_BUSY    0x07u                   /* DesignWare: LCR written while busy */
+#define FCR  0x08u
+#define   FCR_FIFOE  (1u << 0)
+#define   FCR_RCLR   (1u << 1)
+#define   FCR_XCLR   (1u << 2)
+#define   FCR_RX_HALF (2u << 6)
+#define LCR  0x0Cu
+#define   LCR_8N1   0x03u
+#define   LCR_DLAB  (1u << 7)
+#define MCR  0x10u
+#define   MCR_RTS   (1u << 1)
+#define   MCR_AFCE  (1u << 5)
+#define LSR  0x14u
+#define   LSR_DR    (1u << 0)
+#define   LSR_OE    (1u << 1)
+#define   LSR_THRE  (1u << 5)
+#define   LSR_TEMT  (1u << 6)
+#define MSR  0x18u
+#define   MSR_CTS   (1u << 4)
+#define USR  0x7Cu
+#define   USR_BUSY  (1u << 0)
+#define   USR_TFNF  (1u << 1)                 /* transmit FIFO not full */
+#define TFL  0x80u
+
+#define EntryNo_HAL_IRQEnable  1
+#define EntryNo_HAL_IRQDisable 2
+
+#define RING 65536u
+
+static volatile uint32_t *regs;
+static hal_bluetooth_t     hw;
+static bool                claimed, opened, flow_wired;
+static uint32_t            rate;
+static uint8_t             ring[RING];
+static volatile size_t     head, tail;
+static uint64_t            count_in, count_out, count_overrun;
+static bt_lock_t           irq_lock, tx_lock;
+
+#ifndef UARTDW_TEST
+static uint32_t rd(uint32_t off)
+{
+  uint32_t v = regs[off / 4];
+  __asm__ volatile("dmb sy" : : : "memory");
+  return v;
+}
+
+static void wr(uint32_t off, uint32_t v)
+{
+  __asm__ volatile("dmb sy" : : : "memory");
+  regs[off / 4] = v;
+}
+#else
+/* The host test's register model (test/uartdwtest.c). */
+uint32_t uartdw_model_rd(uint32_t off);
+void     uartdw_model_wr(uint32_t off, uint32_t v);
+static uint32_t rd(uint32_t off) { return uartdw_model_rd(off); }
+static void     wr(uint32_t off, uint32_t v) { uartdw_model_wr(off, v); }
+void uartdw_test_regs(volatile uint32_t *r)
+{
+  regs = r;
+}
+#endif
+
+/* The receive FIFO into the ring; with the lock. */
+static void drain(void)
+{
+  uint32_t lsr;
+
+  while ((lsr = rd(LSR)) & LSR_DR) {
+    uint8_t d = (uint8_t)rd(RBR);
+    size_t  h = head, next = (h + 1) % RING;
+
+    if (lsr & LSR_OE)
+      count_overrun++;
+    if (next == tail) {
+      count_overrun++;
+      continue;
+    }
+    ring[h] = d;
+    __atomic_store_n(&head, next, __ATOMIC_RELEASE);
+    count_in++;
+  }
+}
+
+int uartdw_irq(void)
+{
+  uint64_t daif;
+  uint32_t iir;
+
+  if (regs == NULL)
+    return VECTOR_PASSON;
+  iir = rd(IIR) & IIR_ID;
+  if (iir == IIR_NONE)
+    return VECTOR_PASSON;
+  daif = bt_lock_irq(&irq_lock);
+  if (iir == IIR_BUSY)
+    (void)rd(USR);                          /* clears the busy-detect interrupt */
+  /* A line status interrupt is cleared by reading LSR, and so is its
+   * overrun bit: counted here, or drain's own reads would never see it. */
+  if (rd(LSR) & LSR_OE)
+    count_overrun++;
+  drain();
+  bt_unlock_irq(&irq_lock, daif);
+  bt_wake();
+  return VECTOR_CLAIM;
+}
+
+uint32_t uartdw_clock(void)
+{
+  return hw.clock;
+}
+
+uint32_t uartdw_rate(void)
+{
+  return rate;
+}
+
+/* Until the transmitter is empty and the UART not busy, 100 ms at most. */
+static void idle(void)
+{
+  uint64_t until = bt_now_us() + 100000u;
+
+  while (((rd(LSR) & LSR_TEMT) == 0 || (rd(USR) & USR_BUSY) != 0) && bt_now_us() < until)
+    ;
+}
+
+uint32_t uartdw_divisor(uint32_t clock, uint32_t baud)
+{
+  if (baud == 0)
+    return 0;
+  return (uint32_t)(((uint64_t)clock + 8u * baud) / (16u * (uint64_t)baud));
+}
+
+bool uartdw_set_rate(uint32_t baud)
+{
+  uint32_t div;
+
+  if (regs == NULL || hw.clock == 0)
+    return false;
+  div = uartdw_divisor(hw.clock, baud);
+  if (div == 0 || div > 0xFFFFu)
+    return false;
+  /* Rounded, but no further out than 2.5% (a 16550 tolerates about 3). */
+  {
+    uint64_t made = (uint64_t)hw.clock / (16u * (uint64_t)div);
+    uint64_t off = made > baud ? made - baud : baud - made;
+    if (off * 40u > baud)
+      return false;
+  }
+  idle();
+  wr(LCR, LCR_8N1 | LCR_DLAB);
+  wr(DLL, div & 0xFFu);
+  wr(DLH, div >> 8);
+  wr(LCR, LCR_8N1);
+  rate = baud;
+  return true;
+}
+
+void uartdw_wiring(bool rts_cts)
+{
+  flow_wired = rts_cts;
+}
+
+bool uartdw_has_flow(void)
+{
+  return flow_wired;
+}
+
+_kernel_oserror *uartdw_open(const hal_bluetooth_t *h)
+{
+  static _kernel_oserror nomap = { 0x81DC0, "Bluetooth: the UART could not be mapped" };
+  void *at = NULL;
+
+  if (opened)
+    return NULL;
+  hw = *h;
+  flow_wired = (hw.flags & HAL_BT_FLOW) != 0;
+#ifndef UARTDW_TEST
+  if (regs == NULL) {
+    if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)hw.base, (long)hw.length, &at) != NULL ||
+        at == NULL)
+      return &nomap;
+    regs = (volatile uint32_t *)at;
+  }
+#else
+  (void)at;
+  (void)nomap;
+#endif
+  opened = true;
+  wr(IER, 0);
+  wr(FCR, FCR_FIFOE | FCR_RCLR | FCR_XCLR | FCR_RX_HALF);
+  wr(MCR, MCR_RTS | (flow_wired ? MCR_AFCE : 0u));
+  head = tail = 0;
+  (void)uartdw_set_rate(115200u);
+  (void)rd(LSR);
+  (void)rd(RBR);
+  (void)rd(USR);
+#ifndef UARTDW_TEST
+  if (_swix(OS_ClaimDeviceVector, _INR(0, 2), (long)hw.device, uart_irq_entry, bt_pw) == NULL) {
+    claimed = true;
+    wr(IER, IER_RDI | IER_RLSI);
+    (void)bt_hal(EntryNo_HAL_IRQEnable, (long)hw.device, 0L, 0L, 0L, 0L);
+  }
+#else
+  claimed = true;
+  wr(IER, IER_RDI | IER_RLSI);
+#endif
+  bt_log("UART at &%08lX (16550, DesignWare) for %s: clock %u Hz, %u baud, %s, interrupt %d %s",
+         (unsigned long)hw.base, hw.chip[0] != '\0' ? hw.chip : "the Bluetooth chip",
+         (unsigned)hw.clock, (unsigned)rate, flow_wired ? "RTS/CTS automatic" : "no flow control",
+         (int)hw.device, claimed ? "claimed" : "NOT claimed");
+  return NULL;
+}
+
+void uartdw_close(void)
+{
+  if (regs == NULL || !opened)
+    return;
+  opened = false;
+  wr(IER, 0);
+#ifndef UARTDW_TEST
+  if (claimed) {
+    (void)bt_hal(EntryNo_HAL_IRQDisable, (long)hw.device, 0L, 0L, 0L, 0L);
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)hw.device, uart_irq_entry, bt_pw);
+  }
+#endif
+  claimed = false;
+  wr(MCR, 0);
+}
+
+bool uartdw_send(const uint8_t *p, size_t n, uint64_t timeout_us)
+{
+  uint64_t until = bt_now_us() + timeout_us;
+
+  if (regs == NULL)
+    return false;
+  bt_lock(&tx_lock);
+  for (size_t i = 0; i < n; i++) {
+    while ((rd(USR) & USR_TFNF) == 0)
+      if (bt_now_us() > until) {
+        bt_unlock(&tx_lock);
+        return false;
+      }
+    wr(THR, p[i]);
+    count_out++;
+  }
+  bt_unlock(&tx_lock);
+  return true;
+}
+
+size_t uartdw_read(uint8_t *p, size_t n)
+{
+  size_t   got = 0, t = tail;
+  uint64_t daif;
+
+  if (regs != NULL) {
+    daif = bt_lock_irq(&irq_lock);
+    drain();
+    bt_unlock_irq(&irq_lock, daif);
+  }
+  while (got < n && t != __atomic_load_n(&head, __ATOMIC_ACQUIRE)) {
+    p[got++] = ring[t];
+    t = (t + 1) % RING;
+  }
+  __atomic_store_n(&tail, t, __ATOMIC_RELEASE);
+  return got;
+}
+
+void uartdw_flush(void)
+{
+  uint64_t daif = bt_lock_irq(&irq_lock);
+
+  if (regs != NULL) {
+    wr(FCR, FCR_FIFOE | FCR_RCLR | FCR_RX_HALF);
+    while (rd(LSR) & LSR_DR)
+      (void)rd(RBR);
+  }
+  tail = head;
+  bt_unlock_irq(&irq_lock, daif);
+}
+
+/* As c.uart's uart_flow: on is automatic RTS and CTS; off holds the chip
+ * off (RTS deasserted) with the automatic control off. */
+void uartdw_flow(bool on)
+{
+  if (regs == NULL)
+    return;
+  if (!flow_wired)
+    wr(MCR, MCR_RTS);
+  else if (on)
+    wr(MCR, MCR_RTS | MCR_AFCE);
+  else
+    wr(MCR, 0);
+}
+
+/* For the hardware report (c.diag), in the PL011's four slots: LSR (with
+ * MSR's CTS in bit 0, as the PL011's FR has it), MCR, IIR, USR. */
+bool uartdw_registers(uint32_t *fr, uint32_t *cr, uint32_t *ris, uint32_t *rsr)
+{
+  if (regs == NULL)
+    return false;
+  *fr = (rd(LSR) << 8) | ((rd(MSR) & MSR_CTS) != 0 ? 1u : 0u);
+  *cr = rd(MCR);
+  *ris = rd(IIR);
+  *rsr = rd(USR);
+  return true;
+}
+
+void uartdw_counts(uint64_t *in, uint64_t *out, uint64_t *overruns)
+{
+  *in = count_in;
+  *out = count_out;
+  *overruns = count_overrun;
+}
