@@ -14,7 +14,7 @@
 #
 # SDCard's host tests: c.dwmmc (the RK3399's SD slot) against a model of
 # the DesignWare controller with an SD card behind it, and c.emmc (the
-# eMMC as U-Boot left it, read only) against a model SDHCI and eMMC.
+# eMMC: adopted, read, written, flushed, boot partitions) against a model SDHCI and eMMC.
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -DDWMMC_HOST_TEST

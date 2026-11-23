@@ -18,7 +18,9 @@ if load ${devtype} ${devnum}:${distro_bootpart} ${scriptaddr} riscos.txt; then e
 # TryBoot (Doc.Plans.PinebookPro 7.3): "TRYB" in PMUGRF_OS_REG1 boots
 # ${rtry} once; it is cleared first, so the next reset boots ${rimage}.
 if itest *0xff320304 == 0x54525942; then mw.l 0xff320304 0; echo "RiscOS-64: TryBoot: ${rtry}, once"; setenv rimage ${rtry}; setenv rbootargs "${rbootargs} tryboot"; fi
-setenv bootargs "${rbootargs}"
+# Which device this booted from, for SDCard to add it first (its $.!Boot is
+# then the boot disc): U-Boot's mmc 0 is the eMMC, mmc 1 the SD slot.
+setenv bootargs "${rbootargs} bootdev=${devtype}${devnum}"
 echo "RiscOS-64: loading ${rimage} at ${raddr}, bootargs \"${bootargs}\""
 if load ${devtype} ${devnum}:${distro_bootpart} ${raddr} ${rimage}; then booti ${raddr} - ${fdtcontroladdr}; fi
 echo "RiscOS-64: ${rimage} did not load or boot; trying Image"
