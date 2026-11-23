@@ -170,7 +170,7 @@ static void test_show(void)
   ctrl = R(VOP_BIG, VOP_WIN0_CTRL0);
   check((ctrl & VOP_WIN_ENABLE) != 0, "show: window on");
   check(((ctrl >> 1) & 7u) == VOP_FORMAT_ARGB8888, "show: ARGB8888");
-  check((ctrl & VOP_WIN_RB_SWAP) != 0, "show: R/B swap (red first)");
+  check((ctrl & VOP_WIN_RB_SWAP) != 0, "show: R/B swap on (the word is &BBGGRR, blue first)");
   check(R(VOP_BIG, VOP_WIN0_YRGB_MST) == 0xE8000000u, "show: address");
   check((R(VOP_BIG, VOP_WIN0_VIR) & 0x3FFFu) == 1920u, "show: VIR in words");
   check(R(VOP_BIG, VOP_WIN0_ACT_INFO) == (1919u | (1079u << 16)), "show: ACT_INFO");
@@ -217,8 +217,8 @@ static void test_take(void)
   check(b.reserved == 2 && b.reserve[1].start == block && b.reserve[1].end == block + 0x1000000ull,
         "take: block reserved");
   check(v.width == 1920 && v.height == 1080 && v.depth == 32 && v.pitch == 7680 &&
-        v.order == 1 && v.size == 7680u * 1080u && v.shown_base == 0,
-        "take: 1920 x 1080 x 32, red first");
+        v.order == 0 && v.size == 7680u * 1080u && v.shown_base == 0,
+        "take: 1920 x 1080 x 32, blue first (order 0)");
   check(R(VOP_LITTLE, VOP_WIN0_YRGB_MST) == (uint32_t)block, "take: VOP little shows the block");
   check(R(VOP_BIG, VOP_WIN0_YRGB_MST) == 0, "take: VOP big untouched");
 
