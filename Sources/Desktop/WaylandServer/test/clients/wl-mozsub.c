@@ -22,7 +22,11 @@
  * margin, sized by a wp_viewport destination, committed on its own every
  * frame while the parent commits once.  The content is a moving bar over
  * four coloured quarters: if the window shows only the desktop behind it,
- * the subsurface is not being shown.  -t <seconds> stops after that long. */
+ * the subsurface is not being shown.  The content's input region is empty,
+ * as Firefox's is, so the pointer must be given to the toplevel, at the
+ * content's place in it: each enter, motion (every 50th) and button is
+ * printed with the surface it named ("toplevel" is right, "content" wrong).
+ * -t <seconds> stops after that long. */
 
 #include "wl-common.h"
 
@@ -58,13 +62,58 @@ static void draw(uint32_t *p, unsigned n)
     }
 }
 
-/* The subcompositor, which wl-common does not bind. */
+static struct wl_surface *content;
+static unsigned motions;
+
+static const char *which(struct wl_surface *s)
+{
+  return s == wl.surface ? "toplevel" : s == content ? "content" : "other";
+}
+
+static void p_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s,
+                    wl_fixed_t x, wl_fixed_t y)
+{
+  printf("wl-mozsub: enter %s at %.1f,%.1f\n", which(s), wl_fixed_to_double(x), wl_fixed_to_double(y));
+  fflush(stdout);
+}
+
+static void p_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
+{
+  printf("wl-mozsub: leave %s\n", which(s));
+  fflush(stdout);
+}
+
+static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
+{
+  if (motions++ % 50 == 0) {
+    printf("wl-mozsub: motion %.1f,%.1f\n", wl_fixed_to_double(x), wl_fixed_to_double(y));
+    fflush(stdout);
+  }
+}
+
+static void p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t b,
+                     uint32_t state)
+{
+  printf("wl-mozsub: button %#x %s\n", b, state ? "down" : "up");
+  fflush(stdout);
+}
+
+static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) { }
+
+static const struct wl_pointer_listener pointer_listener = {
+  .enter = p_enter, .leave = p_leave, .motion = p_motion, .button = p_button, .axis = p_axis
+};
+
+/* The subcompositor and the seat's pointer, which wl-common does not bind. */
 static void sub_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface,
                        uint32_t v)
 {
-  (void)v;
   if (strcmp(iface, wl_subcompositor_interface.name) == 0)
     *(struct wl_subcompositor **)data = wl_registry_bind(reg, name, &wl_subcompositor_interface, 1);
+  else if (strcmp(iface, wl_seat_interface.name) == 0) {
+    struct wl_seat *seat = wl_registry_bind(reg, name, &wl_seat_interface, 1);
+    wl_pointer_add_listener(wl_seat_get_pointer(seat), &pointer_listener, NULL);
+  }
 }
 
 static void sub_gone(void *data, struct wl_registry *reg, uint32_t name)
@@ -79,7 +128,6 @@ static const struct wl_registry_listener sub_listener = { sub_global, sub_gone }
 int main(int argc, char *argv[])
 {
   struct wl_subcompositor *subc = NULL;
-  struct wl_surface *content;
   struct wl_subsurface *sub;
   struct wp_viewport *vp;
   unsigned n = 0;
@@ -99,6 +147,11 @@ int main(int argc, char *argv[])
   content = wl_compositor_create_surface(wl.compositor);
   vp = wp_viewporter_get_viewport(wl.viewporter, content);
   sub = wl_subcompositor_get_subsurface(subc, content, wl.surface);
+  {
+    struct wl_region *none = wl_compositor_create_region(wl.compositor);
+    wl_surface_set_input_region(content, none);
+    wl_region_destroy(none);
+  }
   wl_subsurface_set_desync(sub);
   wl_subsurface_set_position(sub, 0, 0);
 
