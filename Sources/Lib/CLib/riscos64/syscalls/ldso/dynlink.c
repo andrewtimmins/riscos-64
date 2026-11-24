@@ -1335,6 +1335,11 @@ static void check_glibc_versions(struct dso *p)
 			for (unsigned i = 0; i < n->vn_cnt; i++, a = (void *)((char *)a + a->vna_next)) {
 				const char *v = p->strings + a->vna_name, *newest;
 				if (clib_has_version(v, &newest)) continue;
+				/* glibc 2.36's marker that the object uses DT_RELR
+				 * relocations (ld -z pack-relative-relocs, as Debian 13
+				 * builds Firefox): a promise about the loader, not a set
+				 * of names, and this loader does them (do_relr_relocs). */
+				if (!strcmp(v, "GLIBC_ABI_DT_RELR")) continue;
 				error("Error loading %s: it needs %s (%s), and this CLib provides "
 					"glibc's ABI to %s", p->name, v, file, newest);
 				if (runtime) longjmp(*rtld_fail, 1);
