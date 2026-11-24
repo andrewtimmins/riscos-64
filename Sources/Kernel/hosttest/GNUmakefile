@@ -18,12 +18,13 @@
 # runs on the machine.
 #
 #   crashtest   c.crashwalk: the crash report's backtrace and its lines
+#   nametest    c.namecache: the VFS core's name cache, and a model of a disc
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest
+TESTS   := crashtest nametest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -31,9 +32,13 @@ all: $(addprefix work/,$(TESTS))
 work/inc:
 	@mkdir -p work/inc
 	@ln -sf $(KH)/crashwalk work/inc/crashwalk.h
+	@ln -sf $(KH)/namecache work/inc/namecache.h
 
 work/crashtest: crashtest.c ../c/crashwalk ../h/crashwalk | work/inc
 	$(CC) $(CFLAGS) -o $@ crashtest.c -x c ../c/crashwalk -x none
+
+work/nametest: nametest.c ../c/namecache ../h/namecache stub/spinlock.h | work/inc
+	$(CC) $(CFLAGS) -Istub -o $@ nametest.c -x c ../c/namecache -x none
 
 clean:
 	rm -rf work
