@@ -69,6 +69,17 @@ CLIB_SONAMES = ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "libr
 
 notes = []          # the report's lines
 
+# Names never stubbed: what a library RiscOS-64 provides exports (libgbm,
+# Mesa's GL/EGL/GLX through glvnd, a PulseAudio client), even where the
+# check ran without it (an older !UnixGUI.lib): a preloaded stub would
+# hide the real library (24/11/2026, !Chromium's gbm_* over tgbm's
+# libgbm.so.1).  Stubs are for genuine gaps only.
+NEVER_STUB = re.compile(r"^(gbm_|gl[A-Z]|glX|egl[A-Z]|pa_|pulse_)")
+
+
+def stubbable(name, typ):
+    return typ in ("FUNC", "OBJECT") and not name.startswith("_Z") and not NEVER_STUB.match(name)
+
 
 def say(*a):
     print("mkdebapp:", *a, flush=True)
@@ -1125,7 +1136,7 @@ def build(a):
             g = any(v.startswith("GLIBC_") for v in vers)
             note("MISSING %s %s (%s%s) in %s" % ("glibc symbol" if g else "symbol", s, typ,
                  (" " + " ".join(sorted(vers))) if vers else "", ", ".join(sorted(who))[:160]))
-            if typ in ("FUNC", "OBJECT") and not s.startswith("_Z"):
+            if stubbable(s, typ):
                 stubs.append((s, typ))
         for s, who in sorted(gver.items()):
             note("MISSING glibc version %s (%s)" % (s, ", ".join(sorted(who))[:160]))
