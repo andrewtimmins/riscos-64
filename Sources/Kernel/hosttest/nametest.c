@@ -41,53 +41,71 @@ static void cases(void)
   char     longname[80];
 
   CHECK(s1 != 0 && s2 != 0 && s1 != s2, "serials %u %u", s1, s2);
-  CHECK(namecache_find(k1, 10, "libc.so.6", &ino) == NAMECACHE_MISS, "empty cache finds");
+  CHECK(namecache_find(k1, 10, "libc.so.6", &ino, NULL, NULL) == NAMECACHE_MISS, "empty cache finds");
 
-  namecache_add(k1, 10, "libc.so.6", 77, namecache_stamp(s1, 10));
-  CHECK(namecache_find(k1, 10, "libc.so.6", &ino) == NAMECACHE_FOUND && ino == 77, "found");
-  CHECK(namecache_find(k1, 10, "LIBC.SO.6", &ino) == NAMECACHE_FOUND && ino == 77,
+  namecache_add(k1, 10, "libc.so.6", 77, namecache_stamp(s1, 10), 0, NULL);
+  CHECK(namecache_find(k1, 10, "libc.so.6", &ino, NULL, NULL) == NAMECACHE_FOUND && ino == 77, "found");
+  CHECK(namecache_find(k1, 10, "LIBC.SO.6", &ino, NULL, NULL) == NAMECACHE_FOUND && ino == 77,
         "case is not regarded");
-  CHECK(namecache_find(k1, 11, "libc.so.6", &ino) == NAMECACHE_MISS, "another directory");
-  CHECK(namecache_find(k2, 10, "libc.so.6", &ino) == NAMECACHE_MISS, "another disc");
-  CHECK(namecache_find(NAMECACHE_MKEY(s1, 1), 10, "libc.so.6", &ino) == NAMECACHE_MISS,
+  CHECK(namecache_find(k1, 11, "libc.so.6", &ino, NULL, NULL) == NAMECACHE_MISS, "another directory");
+  CHECK(namecache_find(k2, 10, "libc.so.6", &ino, NULL, NULL) == NAMECACHE_MISS, "another disc");
+  CHECK(namecache_find(NAMECACHE_MKEY(s1, 1), 10, "libc.so.6", &ino, NULL, NULL) == NAMECACHE_MISS,
         "the disc's generation moved");
 
-  namecache_add(k1, 10, "libnothere.so.1", 0, namecache_stamp(s1, 10));
-  CHECK(namecache_find(k1, 10, "libnothere.so.1", &ino) == NAMECACHE_ABSENT, "negative entry");
+  namecache_add(k1, 10, "libnothere.so.1", 0, namecache_stamp(s1, 10), 0, NULL);
+  CHECK(namecache_find(k1, 10, "libnothere.so.1", &ino, NULL, NULL) == NAMECACHE_ABSENT, "negative entry");
 
   namecache_dir_changed(s1, 10);
-  CHECK(namecache_find(k1, 10, "libc.so.6", &ino) == NAMECACHE_MISS, "dir changed: positive");
-  CHECK(namecache_find(k1, 10, "libnothere.so.1", &ino) == NAMECACHE_MISS,
+  CHECK(namecache_find(k1, 10, "libc.so.6", &ino, NULL, NULL) == NAMECACHE_MISS, "dir changed: positive");
+  CHECK(namecache_find(k1, 10, "libnothere.so.1", &ino, NULL, NULL) == NAMECACHE_MISS,
         "dir changed: negative");
 
   /* An answer from before a change, added after it, is never found. */
   {
     uint32_t stamp = namecache_stamp(s1, 10);
     namecache_dir_changed(s1, 10);
-    namecache_add(k1, 10, "late", 5, stamp);
-    CHECK(namecache_find(k1, 10, "late", &ino) == NAMECACHE_MISS, "stale add found");
+    namecache_add(k1, 10, "late", 5, stamp, 0, NULL);
+    CHECK(namecache_find(k1, 10, "late", &ino, NULL, NULL) == NAMECACHE_MISS, "stale add found");
   }
 
   memset(longname, 'a', sizeof longname - 1);
   longname[sizeof longname - 1] = '\0';
-  namecache_add(k1, 10, longname, 9, namecache_stamp(s1, 10));
-  CHECK(namecache_find(k1, 10, longname, &ino) == NAMECACHE_MISS, "too long kept");
+  namecache_add(k1, 10, longname, 9, namecache_stamp(s1, 10), 0, NULL);
+  CHECK(namecache_find(k1, 10, longname, &ino, NULL, NULL) == NAMECACHE_MISS, "too long kept");
   longname[NAMECACHE_NAME_MAX] = '\0';
-  namecache_add(k1, 10, longname, 9, namecache_stamp(s1, 10));
-  CHECK(namecache_find(k1, 10, longname, &ino) == NAMECACHE_FOUND && ino == 9,
+  namecache_add(k1, 10, longname, 9, namecache_stamp(s1, 10), 0, NULL);
+  CHECK(namecache_find(k1, 10, longname, &ino, NULL, NULL) == NAMECACHE_FOUND && ino == 9,
         "longest kept name");
-  CHECK(namecache_find(k1, 10, "", &ino) == NAMECACHE_MISS, "empty name");
+  CHECK(namecache_find(k1, 10, "", &ino, NULL, NULL) == NAMECACHE_MISS, "empty name");
+
+  /* Attributes kept with a name, and not with a negative entry. */
+  {
+    namecache_attr_t a = { .kind = 2, .mode = 0755, .uid = 1000 }, got;
+    bool             have = true;
+    namecache_add(k1, 30, "dir", 44, namecache_stamp(s1, 30), 0, &a);
+    CHECK(namecache_find(k1, 30, "DIR", &ino, &got, &have) == NAMECACHE_FOUND && have &&
+          got.kind == 2 && got.mode == 0755 && got.uid == 1000, "attributes kept");
+    namecache_object_changed(s1, 44);
+    CHECK(namecache_find(k1, 30, "dir", &ino, &got, &have) == NAMECACHE_FOUND && ino == 44 &&
+          !have, "attributes changed: the name stays, its attributes go");
+    namecache_add(k1, 30, "plain", 45, namecache_stamp(s1, 30), 0, NULL);
+    CHECK(namecache_find(k1, 30, "plain", &ino, &got, &have) == NAMECACHE_FOUND && !have,
+          "no attributes given, none found");
+    namecache_add(k1, 30, "none", 0, namecache_stamp(s1, 30), 0, &a);
+    CHECK(namecache_find(k1, 30, "none", &ino, &got, &have) == NAMECACHE_ABSENT && !have,
+          "negative entry with attributes");
+  }
 
   /* Replaced in place: the same name again. */
-  namecache_add(k1, 20, "x", 0, namecache_stamp(s1, 20));
-  namecache_add(k1, 20, "X", 3, namecache_stamp(s1, 20));
-  CHECK(namecache_find(k1, 20, "x", &ino) == NAMECACHE_FOUND && ino == 3, "replaced");
+  namecache_add(k1, 20, "x", 0, namecache_stamp(s1, 20), 0, NULL);
+  namecache_add(k1, 20, "X", 3, namecache_stamp(s1, 20), 0, NULL);
+  CHECK(namecache_find(k1, 20, "x", &ino, NULL, NULL) == NAMECACHE_FOUND && ino == 3, "replaced");
 
   /* Many names: older ones may go, none is ever wrong. */
   for (unsigned i = 0; i < 20000; i++) {
     char n[32];
     snprintf(n, sizeof n, "f%u", i);
-    namecache_add(k2, 1, n, i + 1, namecache_stamp(s2, 1));
+    namecache_add(k2, 1, n, i + 1, namecache_stamp(s2, 1), 0, NULL);
   }
   {
     unsigned kept = 0;
@@ -96,7 +114,7 @@ static void cases(void)
       namecache_result_t r;
       snprintf(n, sizeof n, "f%u", i);
       ino = 0;
-      r = namecache_find(k2, 1, n, &ino);
+      r = namecache_find(k2, 1, n, &ino, NULL, NULL);
       CHECK(r != NAMECACHE_ABSENT, "evicted name answered absent");
       if (r == NAMECACHE_FOUND) {
         CHECK(ino == i + 1, "wrong ino %llu for %s", (unsigned long long)ino, n);
@@ -131,7 +149,7 @@ static uint64_t model_lookup(unsigned dir, unsigned name, unsigned variant)
   uint64_t key = NAMECACHE_MKEY(serial, gen), ino = 0;
   uint32_t stamp;
 
-  switch (namecache_find(key, dir + 1, name_of(name, variant), &ino)) {
+  switch (namecache_find(key, dir + 1, name_of(name, variant), &ino, NULL, NULL)) {
   case NAMECACHE_FOUND:
     return ino;
   case NAMECACHE_ABSENT:
@@ -141,7 +159,7 @@ static uint64_t model_lookup(unsigned dir, unsigned name, unsigned variant)
   }
   stamp = namecache_stamp(serial, dir + 1);
   ino = disc[dir][name];                 /* the driver */
-  namecache_add(key, dir + 1, name_of(name, variant), ino, stamp);
+  namecache_add(key, dir + 1, name_of(name, variant), ino, stamp, 0, NULL);
   return ino;
 }
 
