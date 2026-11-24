@@ -43,7 +43,7 @@ static void check(bool ok, const char *what)
 
 static uint32_t ring_words[16 * 2048];
 static uint32_t fifo_log[200000];
-static unsigned fifo_n, events, event_at[64], bad, waits;
+static unsigned fifo_n, events, event_at[64], bad, waits, flushes;
 
 typedef struct {
   uint32_t sar, dar, ccr, lc[2], data;
@@ -107,6 +107,11 @@ static bool run(const uint8_t *code, size_t len, unsigned steps, unsigned periph
       if (fifo_n == sizeof fifo_log / 4)
         return true;                    /* enough seen */
       pc += 2;
+    } else if (op == PL330_DMAFLUSHP) {
+      if ((code[pc + 1] >> 3) != periph || fifo_n != 0)
+        bad++;                          /* once, before any request */
+      flushes++;
+      pc += 2;
     } else if (op == PL330_DMASEV) {
       if ((code[pc + 1] >> 3) != ev)
         bad++;
@@ -134,7 +139,7 @@ static void test_program(unsigned periods, unsigned words)
   memset(code, 0, sizeof code);
   for (unsigned i = 0; i < periods * words; i++)
     ring_words[i] = 0xA0000000u + i;
-  fifo_n = events = bad = waits = 0;
+  fifo_n = events = bad = waits = flushes = 0;
   len = pl330_cyclic_program(code, sizeof code, RING_BUS, FIFO_BUS, periods, words, 2, 0, true);
   snprintf(what, sizeof what, "a program for %u periods of %u words is made", periods, words);
   check(len > 0, what);
@@ -156,6 +161,7 @@ static void test_program(unsigned periods, unsigned words)
       evenly = false;
   check(evenly && events >= 2u * periods, "an event at the end of each period");
   check(waits >= fifo_n && waits <= fifo_n + 1u, "each word waited for");
+  check(flushes == 1, "the peripheral flushed once, before the first request");
   check(bad == 0, "the peripheral, FIFO and event as asked");
 }
 
