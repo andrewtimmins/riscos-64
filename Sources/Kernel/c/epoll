@@ -42,11 +42,26 @@
 typedef struct waiter {
   thread_t      *thread;
   bool           timed;
+  /* What it waits on, as epoll_changed_key's keys (look fills them in);
+   * all if one of its descriptors has none or there are too many. */
+  bool           all;
+  unsigned       nkeys;
+  const void    *keys[EPOLL_WAIT_KEYS];
   struct waiter *next;
 } waiter_t;
 
 static spinlock_t lock = SPINLOCK_INIT;
 static waiter_t  *waiting;
+
+/* For *CPUs (epoll_counts): changes announced, waiters woken by them, and
+ * looks after a wake that found nothing ready (every waiter is woken by
+ * every change, whatever it waits on). */
+static uint64_t changes, woken, empty_looks;
+
+/* Moved by every change, under the lock: a waiter that looked before a
+ * change and goes on the list after it looks again instead of sleeping,
+ * since the change's wake did not find it on the list. */
+static uint64_t generation;
 
 epoll_t *epoll_new(unsigned most)
 {
@@ -166,17 +181,45 @@ static void wake_waiter(waiter_t *w)
     sched_wake(w->thread);
 }
 
-void epoll_changed(void)
+static bool waits_on(const waiter_t *w, const void *key)
+{
+  if (key == NULL || w->all)
+    return true;
+  for (unsigned i = 0; i < w->nkeys; i++)
+    if (w->keys[i] == key)
+      return true;
+  return false;
+}
+
+void epoll_changed_key(const void *key)
 {
   uint64_t state = spinlock_acquire(&lock);
 
-  while (waiting != NULL) {
-    waiter_t *w = waiting;
-    waiting = w->next;
-    w->next = NULL;
-    wake_waiter(w);
+  changes++;
+  generation++;
+  for (waiter_t **q = &waiting; *q != NULL;) {
+    waiter_t *w = *q;
+    if (waits_on(w, key)) {
+      *q = w->next;
+      w->next = NULL;
+      woken++;
+      wake_waiter(w);
+    } else
+      q = &w->next;
   }
   spinlock_release(&lock, state);
+}
+
+void epoll_changed(void)
+{
+  epoll_changed_key(NULL);
+}
+
+void epoll_counts(uint64_t *changed, uint64_t *waiters_woken, uint64_t *found_nothing)
+{
+  *changed = __atomic_load_n(&changes, __ATOMIC_RELAXED);
+  *waiters_woken = __atomic_load_n(&woken, __ATOMIC_RELAXED);
+  *found_nothing = __atomic_load_n(&empty_looks, __ATOMIC_RELAXED);
 }
 
 void epoll_interrupt(struct process *p, struct thread *t)
@@ -210,11 +253,14 @@ static void unwait(waiter_t *me)
 }
 
 /* What each watched descriptor is ready for now.  Each entry is read
- * under the queue's lock and asked about with it let go. */
-static unsigned look(process_t *p, epoll_t *e, epoll_event_t *out, unsigned most)
+ * under the queue's lock and asked about with it let go.  The keys of
+ * what it watches go in me (descriptor_wait_keys), for the wait. */
+static unsigned look(process_t *p, epoll_t *e, epoll_event_t *out, unsigned most, waiter_t *me)
 {
   unsigned n = 0;
 
+  me->all = false;
+  me->nkeys = 0;
   for (unsigned i = 0; n < most; i++) {
     uint32_t      ready;
     epoll_watch_t w;
@@ -228,6 +274,14 @@ static unsigned look(process_t *p, epoll_t *e, epoll_event_t *out, unsigned most
     spinlock_release(&e->lock, state);
     if (!w.used)
       continue;
+    if (!me->all) {
+      int k = descriptor_wait_keys(p, w.fd, me->keys + me->nkeys,
+                                   EPOLL_WAIT_KEYS - me->nkeys);
+      if (k < 0)
+        me->all = true;
+      else
+        me->nkeys += (unsigned)k;
+    }
     ready = descriptor_ready(p, w.fd);
     /* What it asked for, and the ends and errors it always hears of, and
      * a source's handle that has gone (EPOLLNVAL, h.descriptor). */
@@ -248,6 +302,8 @@ const os_error_t *epoll_wait(process_t *p, epoll_t *e, epoll_event_t *out, unsig
   uint64_t deadline = timeout >= 0 ? clock_monotonic_ns() + (uint64_t)timeout : 0;
   waiter_t me;
 
+  bool     slept = false;
+
   memset(&me, 0, sizeof me);
   me.thread = thread_self();
   *count = 0;
@@ -256,11 +312,16 @@ const os_error_t *epoll_wait(process_t *p, epoll_t *e, epoll_event_t *out, unsig
     const os_error_t *why;
     unsigned          n;
 
+    uint64_t          seen;
+
     unwait(&me);
-    if ((n = look(p, e, out, most)) != 0) {
+    seen = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+    if ((n = look(p, e, out, most, &me)) != 0) {
       *count = n;
       return NULL;
     }
+    if (slept)
+      __atomic_add_fetch(&empty_looks, 1u, __ATOMIC_RELAXED);
     if (timeout == 0)
       return NULL;                        /* only asked what is ready now */
     if ((why = thread_interruption()) != NULL)
@@ -275,6 +336,13 @@ const os_error_t *epoll_wait(process_t *p, epoll_t *e, epoll_event_t *out, unsig
      * rule, c.futex interruption_due, 12/11/2026). */
     __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
     state = spinlock_acquire(&lock);
+    if (generation != seen) {
+      /* Something changed since it looked, and the change's wake could
+       * not find it: look again. */
+      spinlock_release(&lock, state);
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      continue;
+    }
     me.timed = timeout > 0;
     me.next = waiting;
     waiting = &me;
@@ -293,6 +361,7 @@ const os_error_t *epoll_wait(process_t *p, epoll_t *e, epoll_event_t *out, unsig
       thread_self()->state = THREAD_BLOCKED;
     spinlock_release(&lock, state);
     sched_block();
+    slept = true;
     __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
   }
 }

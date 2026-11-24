@@ -19,12 +19,13 @@
 #
 #   crashtest   c.crashwalk: the crash report's backtrace and its lines
 #   heaptest    c.heap and c.slab as the system heap: classes, churn, timings
+#   nametest    c.namecache: the VFS core's name cache, and a model of a disc
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest
+TESTS   := crashtest heaptest nametest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -35,6 +36,7 @@ work/inc:
 	@ln -sf $(KH)/heap work/inc/heap.h
 	@ln -sf $(KH)/slab work/inc/slab.h
 	@ln -sf $(KH)/oserror work/inc/oserror.h
+	@ln -sf $(KH)/namecache work/inc/namecache.h
 
 work/crashtest: crashtest.c ../c/crashwalk ../h/crashwalk | work/inc
 	$(CC) $(CFLAGS) -o $@ crashtest.c -x c ../c/crashwalk -x none
@@ -44,6 +46,8 @@ work/crashtest: crashtest.c ../c/crashwalk ../h/crashwalk | work/inc
 work/heaptest: heaptest.c ../c/heap ../c/slab ../h/heap ../h/slab $(wildcard stub/*.h) | work/inc
 	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -g -Wall -Wextra -Werror -iquote stub -iquote work/inc -o $@ \
 	  heaptest.c -x c ../c/heap ../c/slab -x none
+work/nametest: nametest.c ../c/namecache ../h/namecache stub/spinlock.h | work/inc
+	$(CC) $(CFLAGS) -Istub -o $@ nametest.c -x c ../c/namecache -x none
 
 clean:
 	rm -rf work
