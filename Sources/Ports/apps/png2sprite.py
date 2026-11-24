@@ -21,7 +21,9 @@ transparent edges are blended onto the Filer's background grey (&DDDDDD)
 first, so they do not come out dark.
 
 <name> is the sprite's name, the application directory's name in lower
-case ("!mousepad"); with "sm" it must fit in 12 characters.
+case ("!mousepad").  The Filer looks an application's sprites up by the
+first 12 characters of its name and "sm" with the first 10 (Desktop.Filer
+c.dir), so the names are cut to those.
 """
 import os
 import struct
@@ -96,7 +98,7 @@ def main():
     if len(sys.argv) != 4:
         sys.stderr.write(__doc__)
         sys.exit(2)
-    name, path, out = sys.argv[1].lower(), sys.argv[2], sys.argv[3]
+    name, path, out = sys.argv[1].lower()[:12], sys.argv[2], sys.argv[3]
     src = Image.open(path).convert("RGBA")
     # An image with nothing in it at least half opaque makes sprites that
     # draw nothing: an icon that takes its room on the icon bar and shows
@@ -104,7 +106,7 @@ def main():
     # could not draw).  Refuse it rather than make it.
     if src.getchannel("A").getextrema()[1] < 128:
         sys.exit("png2sprite: %s has no pixel at least half opaque: its sprites would draw nothing" % path)
-    small = "sm" + name
+    small = "sm" + name[:10]
     dpi180 = (4 << 27) | (180 << 14) | (180 << 1) | 1
     files = {
         "!Sprites,ff9": [sprite(name, src, 34, 17, 15, False), sprite(small, src, 17, 9, 15, False)],
