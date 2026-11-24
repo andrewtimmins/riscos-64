@@ -24,7 +24,13 @@
  * it and the module's entry points never go while a task may call them.
  *
  * The system call path is one load and a branch more for a native task
- * (c.exception): only a task with a subsystem looks at its code ranges. */
+ * (c.exception): only a task with a subsystem looks at its code ranges.
+ *
+ * A task's ranges are kept sorted, so the SVC path finds the one round
+ * an address by halving: a native task's loader may give hundreds (each
+ * Linux-built library's text, Doc.Plans.LinuxBinaries 7.3).  The first
+ * eight are in the task's own record, more in a block on the system heap
+ * that doubles as it fills, up to SUBSYSTEM_CODE_RANGES. */
 
 #define KERNEL_INTERNAL_SUBSYSTEM 1
 
@@ -32,6 +38,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "area.h"
 #include "exceptions.h"
 #include "kmessages.h"
 #include "log.h"
@@ -247,43 +254,175 @@ static const os_error_t *read_task(swi_t *s)
   return NULL;
 }
 
+static uint64_t (*ranges(process_t *p))[2]
+{
+  return p->code != NULL ? p->code : p->code_inline;
+}
+
+/* The range holding pc, or -1: by halving, the ranges being sorted. */
+static int find_range(const process_t *p, uint64_t pc)
+{
+  const uint64_t (*block)[2] = __atomic_load_n(&p->code, __ATOMIC_ACQUIRE);
+  const uint64_t (*r)[2] = block != NULL ? block : (const uint64_t (*)[2])p->code_inline;
+  unsigned lo = 0, hi = __atomic_load_n(&p->code_ranges, __ATOMIC_ACQUIRE);
+
+  while (lo < hi) {
+    unsigned mid = lo + (hi - lo) / 2;
+    if (pc < r[mid][0])
+      hi = mid;
+    else if (pc >= r[mid][1])
+      lo = mid + 1;
+    else
+      return (int)mid;
+  }
+  return -1;
+}
+
+/* Room for one more range: a bigger block, made with no lock held (the
+ * heap may not be entered under a spinlock), swapped in under p's lock.
+ * false if there is no room or no memory. */
+static bool make_room(process_t *p)
+{
+  for (;;) {
+    unsigned  room, want;
+    uint64_t (*block)[2], (*old)[2] = NULL, state;
+    bool      done = false;
+
+    state = spinlock_acquire(&p->lock);
+    room = p->code != NULL ? p->code_room : sizeof p->code_inline / sizeof p->code_inline[0];
+    if (p->code_ranges < room) {
+      spinlock_release(&p->lock, state);
+      return true;
+    }
+    spinlock_release(&p->lock, state);
+    if (room >= SUBSYSTEM_CODE_RANGES)
+      return false;
+    want = room * 2 > SUBSYSTEM_CODE_RANGES ? SUBSYSTEM_CODE_RANGES : room * 2;
+    if ((block = system_heap_claim((uint64_t)want * sizeof *block)) == NULL)
+      return false;
+    state = spinlock_acquire(&p->lock);
+    if ((p->code != NULL ? p->code_room : sizeof p->code_inline / sizeof p->code_inline[0]) ==
+        room) {
+      memcpy(block, ranges(p), (size_t)p->code_ranges * sizeof *block);
+      old = p->code;
+      p->code_room = want;
+      __atomic_store_n(&p->code, block, __ATOMIC_RELEASE);
+      /* The old block may still be read by this task's other threads on
+       * the SVC path, which take no lock: it is kept until the task is
+       * freed (at most one for each doubling). */
+      for (unsigned i = 0; old != NULL && i < sizeof p->code_old / sizeof p->code_old[0]; i++)
+        if (p->code_old[i] == NULL) {
+          p->code_old[i] = old;
+          old = NULL;
+        }
+      done = true;
+    }
+    spinlock_release(&p->lock, state);
+    if (!done)
+      system_heap_free(block);
+  }
+}
+
+/* Inserts [start, end) in order; false if it overlaps one already there or
+ * there is no room.  Under p's lock. */
+static bool insert_range(process_t *p, uint64_t start, uint64_t end)
+{
+  uint64_t (*r)[2] = ranges(p);
+  unsigned room = p->code != NULL ? p->code_room
+                                  : sizeof p->code_inline / sizeof p->code_inline[0];
+  unsigned at = 0;
+
+  if (p->code_ranges >= room)
+    return false;
+  while (at < p->code_ranges && r[at][0] < start)
+    at++;
+  if ((at > 0 && r[at - 1][1] > start) || (at < p->code_ranges && r[at][0] < end))
+    return false;
+  /* Readers on the SVC path take no lock: the entries are moved up from
+   * the top down, so a reader sees each range either in place or twice,
+   * and the count is raised only once the new one is written. */
+  for (unsigned i = p->code_ranges; i > at; i--) {
+    r[i][1] = r[i - 1][1];
+    r[i][0] = r[i - 1][0];
+  }
+  r[at][0] = start;
+  r[at][1] = end;
+  __atomic_store_n(&p->code_ranges, p->code_ranges + 1, __ATOMIC_RELEASE);
+  return true;
+}
+
+/* AddCode.  In a task with a subsystem (a claimed program), the range is
+ * native code: an SVC #0 from it is a SWI.  In a native task, the range
+ * is Linux code for the subsystem whose handle is R3: the first such call
+ * gives the task the subsystem (and counts it), and an SVC #0 from any of
+ * its ranges then goes to the subsystem (Doc.Plans.LinuxBinaries 7.3). */
 static const os_error_t *add_code(swi_t *s)
 {
-  process_t *p = process_self();
-  uint64_t   start = s->r[1], end = s->r[2], state;
-  const os_error_t *e = NULL;
+  process_t        *p = process_self();
+  uint64_t          start = s->r[1], end = s->r[2], state;
+  const os_error_t *bad = kernel_error(0x51C, "SubsystemCode:Bad code range, or too many");
+  subsystem_t      *ss = NULL;
+  bool              ok;
 
-  if (p == NULL || p->subsystem == NULL || start >= end)
-    return kernel_error(0x51C, "SubsystemCode:Bad code range, or too many");
+  if (p == NULL || (s->frame->spsr & 0xF) != 0 || start >= end || end > LINEAR_BASE)
+    return bad;                               /* a program's own code only */
+  if (p->subsystem == NULL) {
+    state = spinlock_acquire(&lock);
+    ss = by_handle((uint32_t)s->r[3]);
+    if (ss != NULL && !ss->going)
+      ss->tasks++;
+    else
+      ss = NULL;
+    spinlock_release(&lock, state);
+    if (ss == NULL)
+      return kernel_error(0x51B, "SubsystemNone:There is no such subsystem");
+    state = spinlock_acquire(&p->lock);
+    if (p->subsystem == NULL) {               /* another thread may have been first */
+      p->code_linux = true;
+      p->subsystem_data = 0;
+      p->code_ranges = 0;
+      __atomic_store_n(&p->subsystem, ss, __ATOMIC_RELEASE);
+      ss = NULL;
+    }
+    spinlock_release(&p->lock, state);
+    if (ss != NULL) {                         /* not needed after all */
+      state = spinlock_acquire(&lock);
+      ss->tasks--;
+      spinlock_release(&lock, state);
+    } else
+      klog("processes: %u, %s: holds Linux code (from &%lX), for the %.16s subsystem",
+           p->id, p->name, (unsigned long)start, p->subsystem->block != NULL
+                                                      ? p->subsystem->block->name : "?");
+  } else if (p->code_linux && p->subsystem->handle != (uint32_t)s->r[3])
+    return kernel_error(0x51B, "SubsystemNone:There is no such subsystem");
+  if (!make_room(p))
+    return bad;
   state = spinlock_acquire(&p->lock);
-  if (p->code_ranges >= sizeof p->code / sizeof p->code[0])
-    e = kernel_error(0x51C, "SubsystemCode:Bad code range, or too many");
-  else {
-    p->code[p->code_ranges][0] = start;
-    p->code[p->code_ranges][1] = end;
-    p->code_ranges++;
-  }
+  ok = insert_range(p, start, end);
   spinlock_release(&p->lock, state);
-  return e;
+  return ok ? NULL : bad;
 }
 
 static const os_error_t *remove_code(swi_t *s)
 {
   process_t *p = process_self();
-  uint64_t   state;
+  uint64_t   state, (*r)[2];
   bool       found = false;
 
-  if (p == NULL)
+  if (p == NULL || p->subsystem == NULL)
     return kernel_error(0x51C, "SubsystemCode:Bad code range, or too many");
   state = spinlock_acquire(&p->lock);
-  /* Never the helper's, which is the first. */
-  for (unsigned i = 1; i < p->code_ranges; i++)
-    if (p->code[i][0] == s->r[1]) {
-      for (unsigned j = i + 1; j < p->code_ranges; j++) {
-        p->code[j - 1][0] = p->code[j][0];
-        p->code[j - 1][1] = p->code[j][1];
+  r = ranges(p);
+  /* Never a claimed program's helper. */
+  for (unsigned i = 0; i < p->code_ranges; i++)
+    if (r[i][0] == s->r[1] && (p->code_linux || r[i][0] != p->code_helper)) {
+      /* Moved down from the bottom up, the count lowered first, so a
+       * reader without the lock never misses a range still there. */
+      __atomic_store_n(&p->code_ranges, p->code_ranges - 1, __ATOMIC_RELEASE);
+      for (unsigned j = i; j < p->code_ranges; j++) {
+        r[j][0] = r[j + 1][0];
+        r[j][1] = r[j + 1][1];
       }
-      p->code_ranges--;
       found = true;
       break;
     }
@@ -337,10 +476,9 @@ const os_error_t *swi_subsystem(swi_t *s)
 
 bool subsystem_svc_is_call(const process_t *p, uint64_t pc)
 {
-  for (unsigned i = 0; i < p->code_ranges; i++)
-    if (pc >= p->code[i][0] && pc < p->code[i][1])
-      return false;
-  return true;
+  bool in = find_range(p, pc) >= 0;
+
+  return p->code_linux ? in : !in;
 }
 
 void subsystem_call(exception_frame_t *frame)
@@ -410,6 +548,7 @@ const os_error_t *subsystem_claim(process_t *p, const subsystem_marks_t *m, cons
   }
   p->subsystem = ss;
   p->subsystem_data = 0;
+  p->code_linux = false;
   p->code_ranges = 0;
   *helper = ss->block->helper;
   klog("processes: %u, %s: a Linux program, for the %.16s subsystem", p->id, p->name,
@@ -421,25 +560,37 @@ void subsystem_helper_loaded(process_t *p, uint64_t start, uint64_t end)
 {
   if (p->subsystem == NULL)
     return;
-  p->code[0][0] = start;
-  p->code[0][1] = end;
+  p->code_inline[0][0] = start;
+  p->code_inline[0][1] = end;
+  p->code_helper = start;
   p->code_ranges = 1;
 }
 
-void subsystem_fork(process_t *child, const process_t *parent)
+bool subsystem_fork(process_t *child, const process_t *parent)
 {
   subsystem_t *ss = parent->subsystem;
   uint64_t     state;
+  unsigned     n = parent->code_ranges;
 
   if (ss == NULL)
-    return;
+    return true;
+  if (n > sizeof child->code_inline / sizeof child->code_inline[0]) {
+    if ((child->code = system_heap_claim((uint64_t)n * sizeof *child->code)) == NULL)
+      return false;
+    child->code_room = n;
+  }
+  memcpy(ranges(child), parent->code != NULL ? (const void *)parent->code
+                                             : (const void *)parent->code_inline,
+         (size_t)n * sizeof *child->code_inline);
   state = spinlock_acquire(&lock);
   ss->tasks++;
   spinlock_release(&lock, state);
   child->subsystem = ss;
   child->subsystem_data = parent->subsystem_data;
-  child->code_ranges = parent->code_ranges;
-  memcpy(child->code, parent->code, sizeof child->code);
+  child->code_linux = parent->code_linux;
+  child->code_helper = parent->code_helper;
+  child->code_ranges = n;
+  return true;
 }
 
 void subsystem_task_freed(process_t *p)
@@ -468,6 +619,16 @@ void subsystem_task_freed(process_t *p)
     ss->tasks--;
   spinlock_release(&lock, state);
   p->subsystem = NULL;
+  p->code_ranges = 0;
+  if (p->code != NULL) {
+    system_heap_free(p->code);
+    p->code = NULL;
+  }
+  for (unsigned i = 0; i < sizeof p->code_old / sizeof p->code_old[0]; i++)
+    if (p->code_old[i] != NULL) {
+      system_heap_free(p->code_old[i]);
+      p->code_old[i] = NULL;
+    }
 }
 
 const char *subsystem_name(const process_t *p)
