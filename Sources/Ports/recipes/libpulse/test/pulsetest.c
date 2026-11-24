@@ -17,7 +17,7 @@
 /* pulsetest: libpulse on the board, as the programs use it.
  *
  *   pulsetest info                    the server, its sink and source
- *   pulsetest tone [secs] [rate] [ch] a quiet 440 Hz tone, float32, through the
+ *   pulsetest tone [secs] [rate] [ch] a near-silent 440 Hz tone (PULSETEST_AMP, 0-1), float32, through the
  *                                     threaded main loop and write callbacks
  *                                     (as Firefox's cubeb and Chromium do),
  *                                     printing latency and timing as it goes
@@ -84,6 +84,7 @@ static double phase, step;
 static unsigned channels = 2;
 static size_t frames_left;
 static int done_info;
+static double amplitude = 0.0003;            /* near silence (peak about 10 of 32767): PULSETEST_AMP for more */
 
 static void signal_loop(void) { pa_threaded_mainloop_signal(m, 0); }
 static void ctx_state(pa_context *c, void *u) { (void)c; (void)u; signal_loop(); }
@@ -137,7 +138,7 @@ static void write_cb(pa_stream *s, size_t n, void *u)
   if (frames > frames_left)
     frames = frames_left;
   for (size_t f = 0; f < frames; f++) {
-    float v = (float)(0.25 * sin(phase));
+    float v = (float)(amplitude * sin(phase));
     phase += step;
     for (unsigned c = 0; c < channels; c++)
       buf[f * channels + c] = v;
@@ -341,6 +342,8 @@ static int wav(const char *name)
 int main(int argc, char **argv)
 {
   setvbuf(stdout, NULL, _IONBF, 0);
+  if (getenv("PULSETEST_AMP"))
+    amplitude = atof(getenv("PULSETEST_AMP"));
   if (argc >= 2 && !strcmp(argv[1], "info"))
     return info();
   if (argc >= 2 && !strcmp(argv[1], "tone")) {

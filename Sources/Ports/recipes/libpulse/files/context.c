@@ -476,6 +476,8 @@ static void wake_read(pa_mainloop_api *a, pa_io_event *e, int fd, pa_io_event_fl
   (void)f;
   while (read(fd, buf, sizeof buf) > 0)
     ;
+  if (getenv("RISCOS_PULSE_DEBUG"))
+    fprintf(stderr, "libpulse: woken\n");
   pa_context_ref(c);
   for (s = c->streams; s != NULL; s = next) {
     next = pa__stream_next(s);

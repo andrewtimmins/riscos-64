@@ -611,6 +611,8 @@ void pa__stream_dispatch(pa_stream *s)
   pa_operation *op;
 
   pa_stream_ref(s);
+  if (debug())
+    fprintf(stderr, "libpulse: stream dispatch\n");
   pthread_mutex_lock(&s->lock);
   ready = s->want_ready;
   started = s->want_started;
@@ -643,8 +645,17 @@ void pa__stream_dispatch(pa_stream *s)
       pthread_mutex_unlock(&s->lock);
       if (w > 0 && s->write_cb) {
         int64_t before = s->write_index;
+        if (debug())
+          fprintf(stderr, "libpulse: write request %zu\n", w);
         s->write_cb(s, w, s->write_ud);
         s->wrote_last = s->write_index != before;
+        /* Less than asked for and still short of starting: ask again (the
+         * feeder asks once it is taking data; a program that wrote nothing
+         * is not asked again until it is). */
+        pthread_mutex_lock(&s->lock);
+        if (s->wrote_last && !s->playing && s->state == PA_STREAM_READY)
+          request_if_room(s);
+        pthread_mutex_unlock(&s->lock);
       }
     }
   }
@@ -1003,10 +1014,6 @@ EXPORT int pa_stream_write_ext_free(pa_stream *s, const void *data, size_t nbyte
   s->len += nbytes;
   s->write_index += (int64_t)nbytes;
   pthread_cond_broadcast(&s->cond);
-  /* Not yet playing (short of prebuf) and room for more: ask again, in the
-   * loop, as long as the program keeps writing when asked. */
-  if (!s->playing && s->wrote_last)
-    request_if_room(s);
   pthread_mutex_unlock(&s->lock);
   if (free_cb != NULL && data != s->scratch)
     free_cb(free_cb_data);

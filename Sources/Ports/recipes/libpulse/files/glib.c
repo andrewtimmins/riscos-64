@@ -19,6 +19,8 @@
  * events.  RiscOS-64's own, from the interface's documentation. */
 
 #include <glib.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "pulse.h"
@@ -242,6 +244,8 @@ static gboolean src_prepare(GSource *source, gint *timeout)
 {
   pa_glib_mainloop *g = (pa_glib_mainloop *)source;
   pa_usec_t soonest = PA_USEC_INVALID, now;
+  if (getenv("RISCOS_PULSE_DEBUG"))
+    fprintf(stderr, "libpulse: glib prepare\n");
   collect(g);
   for (pa_defer_event *e = g->defers; e; e = e->next)
     if (e->enabled && !e->dead) {
@@ -267,6 +271,9 @@ static gboolean src_prepare(GSource *source, gint *timeout)
 static gboolean src_check(GSource *source)
 {
   pa_glib_mainloop *g = (pa_glib_mainloop *)source;
+  if (getenv("RISCOS_PULSE_DEBUG"))
+    for (pa_io_event *e = g->ios; e; e = e->next)
+      fprintf(stderr, "libpulse: glib check fd %d events %x revents %x dead %d\n", e->pfd.fd, e->pfd.events, e->pfd.revents, e->dead);
   pa_usec_t now = pa_rtclock_now();
   for (pa_defer_event *e = g->defers; e; e = e->next)
     if (e->enabled && !e->dead)
@@ -286,6 +293,8 @@ static gboolean src_dispatch(GSource *source, GSourceFunc callback, gpointer use
   pa_usec_t now;
   (void)callback;
   (void)user_data;
+  if (getenv("RISCOS_PULSE_DEBUG"))
+    fprintf(stderr, "libpulse: glib dispatch\n");
   for (pa_defer_event *e = g->defers; e; e = e->next)
     if (e->enabled && !e->dead)
       e->cb(&g->api, e, e->userdata);
