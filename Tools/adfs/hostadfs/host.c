@@ -405,6 +405,26 @@ static void root(FILE *f)
   }
 }
 
+/* Free space, counted once and kept until the map changes (c.map,
+ * new_free): asked twice it is the same; a file of 64 KB written takes
+ * at least that from it; removed, it is all back. */
+static void free_space(void)
+{
+  static char data[65536];
+  uint64_t    before = 0, again = 0, with = 0, after = 0, ino;
+
+  memset(data, 'f', sizeof data - 1);
+  step(adfs_free_space(&disc, &before), "free space");
+  step(adfs_free_space(&disc, &again), "free space again");
+  want(before == again && before != 0, "free space asked twice is the same");
+  ino = make(ROOT_INO, "FreeTest", false, data);
+  step(adfs_free_space(&disc, &with), "free space with a file");
+  want(with + sizeof data - 1 <= before, "a 64 KB file takes 64 KB of the free space");
+  step(l_remove(&disc, ROOT_INO, "FreeTest", ino), "removed");
+  step(adfs_free_space(&disc, &after), "free space after");
+  want(after == before, "removed, its space is free again");
+}
+
 int main(int argc, char *argv[])
 {
   FILE *f;
@@ -422,6 +442,7 @@ int main(int argc, char *argv[])
   dates();
   copied();
   posix();
+  free_space();
   root(f);
   fclose(f);
   printf("host: %u failed\n", failures);
