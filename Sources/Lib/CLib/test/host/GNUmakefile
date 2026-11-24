@@ -15,17 +15,23 @@
 # Host tests of CLib's own files, built with the host's compiler and the
 # OS's calls stood in for: gmake runs them.
 #   getenvtest   riscos64/syscalls/src/env/riscos64/getenv.c
+#   cpustest     riscos64/syscalls/src/internal/pthread_cpus.h
 
 CC     ?= cc
 CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Iinc
 
 .PHONY: all clean
-all: work/getenvtest
+all: work/getenvtest work/cpustest
 	./work/getenvtest
+	./work/cpustest
 
 work/getenvtest: getenvtest.c ../../riscos64/syscalls/src/env/riscos64/getenv.c inc/lock.h
 	@mkdir -p work
 	$(CC) $(CFLAGS) -o $@ getenvtest.c
+
+work/cpustest: cpustest.c ../../riscos64/syscalls/src/internal/pthread_cpus.h
+	@mkdir -p work
+	$(CC) $(CFLAGS) -o $@ cpustest.c
 
 clean:
 	rm -rf work

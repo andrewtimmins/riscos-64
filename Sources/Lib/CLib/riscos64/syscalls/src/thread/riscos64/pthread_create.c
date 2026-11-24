@@ -2,11 +2,10 @@
 #include "pthread_impl.h"
 
 /* RiscOS-64: a thread's CPUs given in its attributes (glibc's
- * pthread_attr_setaffinity_np, ldso/riscos64/glibc_pthread.c) are set
- * before it runs, as its scheduling is: the mask in the attribute's
- * unused words, with a flag. */
-#define _a_cpumask __u.__s[5]
-#define _a_cpumask_set __u.__i[12]
+ * pthread_attr_setaffinity_np) are set before it runs, as its scheduling
+ * is (pthread_cpus.h); attributes without them take musl's path
+ * unchanged. */
+#include "pthread_cpus.h"
 #include "stdio_impl.h"
 #include "libc.h"
 #include "lock.h"
@@ -343,7 +342,7 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 	struct start_args *args = (void *)stack;
 	args->start_func = entry;
 	args->start_arg = arg;
-	args->control = attr._a_sched || attr._a_cpumask_set ? 1 : 0;
+	args->control = attr._a_sched || __pthread_attr_has_cpus(&attr) ? 1 : 0;
 
 	/* Application signals (but not the synccall signal) must be
 	 * blocked before the thread list lock can be taken, to ensure
@@ -367,9 +366,9 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 	 * clean up all transient resource usage before returning. */
 	if (ret < 0) {
 		ret = -EAGAIN;
-	} else if (attr._a_sched || attr._a_cpumask_set) {
+	} else if (attr._a_sched || __pthread_attr_has_cpus(&attr)) {
 		ret = 0;
-		if (attr._a_cpumask_set)
+		if (__pthread_attr_has_cpus(&attr))
 			ret = __syscall(SYS_sched_setaffinity,
 				new->tid, sizeof attr._a_cpumask, &attr._a_cpumask);
 		if (!ret && attr._a_sched)
