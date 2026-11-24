@@ -3,8 +3,12 @@
  * (Sources.HWSupport.Sound.SoundStream), the stream SharedSound mixes with
  * every other program's sound (Doc.Plans.Audio 3.3), as SDL's "riscos"
  * driver does (recipes/sdl2).  One output device, 16-bit stereo at the
- * output's own rate (the rate SoundStream_Open with R1 = 0 reports; the
- * caller resamples, as Audacity does for a device's rates); mono is
+ * rate the program asks for, any from 8 kHz to 192 kHz: SoundStream_Open
+ * takes it and SharedSound resamples each stream to the output's rate.
+ * Until 24/11/2026 only the output's own rate was accepted, and on the
+ * Pinebook Pro that is 46875 Hz (12 MHz / 256), which no program asks
+ * for: Audacity said "Error opening sound device" for every project
+ * rate, where the Pi's 48000 Hz worked; mono is
  * written as both channels.  No input (SoundStream has none).  A callback
  * stream runs a thread that calls the program's callback and writes each
  * buffer with SoundStream_Write, which waits while the ring is full, so
@@ -147,17 +151,23 @@ static void Terminate( struct PaUtilHostApiRepresentation *hostApi )
     PaUtil_FreeMemory( h );
 }
 
+/* Any rate SharedSound can resample from (SoundStream_Open R1). */
+static int rate_ok( double rate )
+{
+    return rate >= 8000. && rate <= 192000.;
+}
+
 static PaError IsFormatSupported( struct PaUtilHostApiRepresentation *hostApi,
                                   const PaStreamParameters *in, const PaStreamParameters *out,
                                   double sampleRate )
 {
-    PaRiscOSHostApi *h = (PaRiscOSHostApi *)hostApi;
+    (void)hostApi;
     if( in ) return paInvalidDevice;
     if( !out ) return paInvalidDevice;
     if( out->device != 0 ) return paInvalidDevice;
     if( out->channelCount < 1 || out->channelCount > 2 ) return paInvalidChannelCount;
     if( out->hostApiSpecificStreamInfo ) return paIncompatibleHostApiSpecificStreamInfo;
-    if( sampleRate != h->outputRate ) return paInvalidSampleRate;
+    if( !rate_ok( sampleRate ) ) return paInvalidSampleRate;
     return paFormatIsSupported;
 }
 
@@ -209,7 +219,7 @@ static PaError OpenStream( struct PaUtilHostApiRepresentation *hostApi, PaStream
     if( outp->device != 0 ) return paInvalidDevice;
     if( outp->channelCount < 1 || outp->channelCount > 2 ) return paInvalidChannelCount;
     if( outp->hostApiSpecificStreamInfo ) return paIncompatibleHostApiSpecificStreamInfo;
-    if( sampleRate != h->outputRate ) return paInvalidSampleRate;
+    if( !rate_ok( sampleRate ) ) return paInvalidSampleRate;
     if( flags & paPlatformSpecificFlags ) return paInvalidFlag;
 
     /* A host buffer of the latency asked for, at least 10 ms. */
