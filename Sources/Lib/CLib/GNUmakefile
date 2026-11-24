@@ -110,7 +110,7 @@ POSIX_TESTS := t_stdio t_malloc t_math t_printf t_setjmp t_dirent t_pthread t_ti
                t_posix t_poll t_poll20 t_pollmix t_creds t_users t_unix t_statvfs t_fallocate t_ctty t_mkdirx \
                t_ptyout t_jobctl t_locks t_dlself t_realpath t_sigthreads
 
-.PHONY: all sdk tests ports clean install cxx glibctest cxxrttest FORCE
+.PHONY: all sdk tests ports clean install cxx glibctest cxxrttest hosttest FORCE
 .SECONDARY:
 
 all: sdk tests
@@ -283,7 +283,13 @@ DYN_TESTS := $(DYNOUT)/t_hello$(comma)e1f $(DYNOUT)/t_dlopen$(comma)e1f \
 tests: $(TESTOUT)/t_blend$(comma)e1f $(TESTOUT)/t_random$(comma)e1f $(TESTOUT)/portexec$(comma)e1f \
        $(TESTOUT)/t_high$(comma)e1f \
        $(TESTOUT)/Example$(comma)e1f \
-       $(addprefix $(TESTOUT)/posix/,$(addsuffix $(comma)e1f,$(POSIX_TESTS))) $(DYN_TESTS)
+       $(addprefix $(TESTOUT)/posix/,$(addsuffix $(comma)e1f,$(POSIX_TESTS))) $(DYN_TESTS) hosttest
+
+# CLib's own files built and run on the host (test/host): getenv, the CPU
+# sets, and the glibc front door's obstacks, fts, *ent_r, GNU regex and
+# reentrant resolver (those against the host glibc's own).
+hosttest:
+	$(MAKE) -C test/host CC=cc
 
 $(TESTOUT)/t_blend.elf: test/c/t_blend $(SPECS) $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)

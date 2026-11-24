@@ -128,51 +128,7 @@ _Noreturn void __pthread_unwind_next(struct glibc_unwind_buf *b)
 	pthread_exit(__pthread_self()->result);
 }
 
-/* --- getcontext ----------------------------------------------------------
- * The calling context into a ucontext_t, in the kernel's AArch64 layout
- * (signals-are-linux-shaped): the callee-saved registers, the stack, the
- * return address as the PC, and the signal mask.  Used by Firefox's crash
- * reporter and profiler to describe a thread; nothing here resumes one
- * (setcontext is not exported).  The FP/SIMD record is left out: the
- * reserved area starts with a zero record, the end. */
-_Static_assert(offsetof(ucontext_t, uc_mcontext) == 176, "ucontext_t layout");
-_Static_assert(offsetof(ucontext_t, uc_sigmask) == 40, "ucontext_t layout");
-_Static_assert(offsetof(mcontext_t, regs) == 8, "mcontext_t layout");
-_Static_assert(offsetof(mcontext_t, sp) == 256, "mcontext_t layout");
-_Static_assert(offsetof(mcontext_t, pc) == 264, "mcontext_t layout");
-
-int glibc_getcontext_mask(ucontext_t *u);
-int glibc_getcontext_mask(ucontext_t *u)
-{
-	u->uc_flags = 0;
-	u->uc_link = 0;
-	u->uc_stack.ss_sp = 0;
-	u->uc_stack.ss_flags = 0;
-	u->uc_stack.ss_size = 0;
-	memset(u->uc_mcontext.__reserved, 0, 16);
-	return pthread_sigmask(SIG_BLOCK, 0, &u->uc_sigmask) ? -1 : 0;
-}
-
-/* regs[n] is at 176 + 8 + 8n; sp at 176 + 256, pc at 176 + 264. */
-__asm__(
-	".text\n"
-	".global getcontext\n"
-	".type getcontext, %function\n"
-	"getcontext:\n"
-	"	str	xzr, [x0, #184]\n"          /* x0: 0, getcontext's result */
-	"	stp	x18, x19, [x0, #184 + 18*8]\n"
-	"	stp	x20, x21, [x0, #184 + 20*8]\n"
-	"	stp	x22, x23, [x0, #184 + 22*8]\n"
-	"	stp	x24, x25, [x0, #184 + 24*8]\n"
-	"	stp	x26, x27, [x0, #184 + 26*8]\n"
-	"	stp	x28, x29, [x0, #184 + 28*8]\n"
-	"	str	x30, [x0, #184 + 30*8]\n"
-	"	mov	x1, sp\n"
-	"	str	x1, [x0, #176 + 256]\n"
-	"	str	x30, [x0, #176 + 264]\n"
-	"	str	xzr, [x0, #176]\n"          /* fault_address */
-	"	b	glibc_getcontext_mask\n"
-	".size getcontext, . - getcontext\n");
+/* getcontext, setcontext, makecontext, swapcontext: glibc_context.c. */
 
 /* --- dladdr1 -------------------------------------------------------------
  * dladdr, and one more thing: RTLD_DL_LINKMAP (2) the object's link_map,
@@ -356,13 +312,4 @@ int pidfd_send_signal(int fd, int sig, void *info, unsigned int flags)
 	return -1;
 }
 
-/* --- the reentrant resolver (resolv.h): glibc's res_state is the
- * caller's, and ours keeps none, so __res_ninit has nothing to set up and
- * res_nquery is res_query (the system's resolver configuration). */
-int __res_ninit(void *state) { (void)state; return 0; }
-void __res_nclose(void *state) { (void)state; }
-int res_nquery(void *state, const char *name, int class, int type, unsigned char *ans, int len)
-{
-	(void)state;
-	return res_query(name, class, type, ans, len);
-}
+/* The reentrant resolver (res_n*) is glibc_resolv.c. */

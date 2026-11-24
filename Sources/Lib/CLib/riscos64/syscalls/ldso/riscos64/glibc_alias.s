@@ -59,6 +59,8 @@
 	alias	pwrite64, pwrite
 	alias	preadv64, preadv
 	alias	pwritev64, pwritev
+	alias	preadv64v2, preadv2
+	alias	pwritev64v2, pwritev2
 	alias	mmap64, mmap
 	alias	ftruncate64, ftruncate
 	alias	truncate64, truncate
@@ -247,3 +249,12 @@
 dlvsym:	mov	x2, x30
 	b	__dlsym
 	.size	dlvsym, . - dlvsym
+
+// fts (glibc_fts.c): FTSENT64 is FTSENT on AArch64 (struct stat64 is
+// struct stat), so the 64 names are the same functions.
+	alias	fts64_open, fts_open
+	alias	fts64_read, fts_read
+	alias	fts64_children, fts_children
+	alias	fts64_set, fts_set
+	alias	fts64_close, fts_close
+	alias	scandirat64, scandirat
