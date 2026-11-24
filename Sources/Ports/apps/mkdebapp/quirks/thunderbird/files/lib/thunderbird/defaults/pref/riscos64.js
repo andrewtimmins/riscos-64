@@ -1,0 +1,35 @@
+// !Thunderbird (mkdebapp quirks): the preferences !Firefox uses (tfirefox's riscos64.js).
+// RiscOS-64: this build runs without Firefox's sandbox (no seccomp-bpf,
+// user namespaces or chroot here).
+pref("security.sandbox.content.level", 0);
+pref("security.sandbox.gpu.level", 0);
+pref("security.sandbox.rdd.level", 0);
+pref("security.sandbox.socket.process.level", 0);
+pref("browser.shell.checkDefaultBrowser", false);
+pref("app.update.enabled", false);
+pref("browser.tabs.crashReporting.sendReport", false);
+pref("datareporting.policy.dataSubmissionEnabled", false);
+pref("toolkit.telemetry.enabled", false);
+// Software rendering everywhere until the GPU path is proved.
+pref("gfx.webrender.software", true);
+pref("gfx.webrender.compositor", false);
+pref("layers.acceleration.disabled", true);
+pref("media.hardware-video-decoding.enabled", false);
+pref("media.ffmpeg.vaapi.enabled", false);
+pref("widget.dmabuf.force-enabled", false);
+pref("widget.dmabuf.textures.enabled", false);
+pref("gfx.x11-egl.force-disabled", true);
+pref("media.rdd-ffmpeg.enabled", true);
+// Fewer processes while the kernel's limits are proved (24/11/2026).
+pref("fission.autostart", false);
+pref("dom.ipc.processCount", 1);
+pref("dom.ipc.processCount.webIsolated", 1);
+pref("dom.ipc.processPrelaunch.enabled", false);
+pref("network.process.enabled", false);
+pref("dom.ipc.forkserver.enable", false);
+pref("browser.startup.preXulSkeletonUI", false);
+// The kernel never gives memory writable and executable at once: content
+// processes' JIT code must be written, then protected executable (W^X), as
+// the parent's always is.  Without this every content process died at
+// start (JS::InitSelfHostedCode: an RWX mmap refused, MOZ_CRASH(OOM)).
+pref("javascript.options.content_process_write_protect_code", true);
