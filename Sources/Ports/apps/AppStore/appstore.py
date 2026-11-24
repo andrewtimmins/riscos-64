@@ -61,6 +61,9 @@ SHARED = os.environ.get("APPSTORE_SHARED", "/opt/unixgui/lib/aarch64-linux-gnu")
 DB = os.path.join(DATA, "installed.json")
 os.environ.setdefault("MKDEBAPP_CACHE", os.path.join(DATA, "cache"))
 os.environ["MKDEBAPP_PROGRESS"] = "1"
+# No symbol check here: readelf over every file is slow on the machine, and
+# the stubs it would make need a compiler; the prebuilt ones are used.
+os.environ.setdefault("MKDEBAPP_NOCHECK", "1")
 for k, f in (("MKDEBAPP_KEYRING", "debian-archive-13.gpg"), ("MKDEBAPP_MIMEMAP", "MimeMap"),
              ("MKDEBAPP_COMPAT", "compat"), ("MKDEBAPP_CONTENTS", "contents"),
              ("GLIB_COMPILE_SCHEMAS", "bin/glib-compile-schemas")):

@@ -1026,7 +1026,7 @@ def build(a):
     # 6. Missing pieces, and the environment.
     app_libs = {os.path.basename(p): p for p in glob.glob(os.path.join(A, "lib", "*.so*"))}
     stubs = []
-    checked = bool(ours and shutil.which("readelf"))
+    checked = bool(ours and shutil.which("readelf")) and not os.environ.get("MKDEBAPP_NOCHECK")
     if checked:
         msos, miss, gver = symbol_check(app_elves, app_libs, ours, libc)
         for so in sorted(msos):
@@ -1089,7 +1089,7 @@ def build(a):
     if interp and not re.match(r"(/usr)?/bin/(ba|da)?sh\b", interp):
         note("the program needs the interpreter %s (Debian's; ours is native and its modules differ)" % interp)
 
-    if not checked and prebuilt and os.path.exists(os.path.join(prebuilt, "libdebstubs.so")):
+    if (not checked or (stubs and not cc)) and prebuilt and os.path.exists(os.path.join(prebuilt, "libdebstubs.so")):
         # No symbol check here (the machine): the stubs the host's checks of
         # the tested applications found, all in one (mkappstore).
         shutil.copy(os.path.join(prebuilt, "libdebstubs.so"), os.path.join(A, "lib/libdebstubs.so"))
