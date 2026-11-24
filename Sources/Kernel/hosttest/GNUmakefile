@@ -19,12 +19,13 @@
 #
 #   crashtest   c.crashwalk: the crash report's backtrace and its lines
 #   heaptest    c.heap and c.slab as the system heap: classes, churn, timings
+#   daspacetest c.daspace: where dynamic areas go, the 24/11 boot replayed
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest
+TESTS   := crashtest heaptest daspacetest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -35,6 +36,8 @@ work/inc:
 	@ln -sf $(KH)/heap work/inc/heap.h
 	@ln -sf $(KH)/slab work/inc/slab.h
 	@ln -sf $(KH)/oserror work/inc/oserror.h
+	@ln -sf $(KH)/daspace work/inc/daspace.h
+	@ln -sf $(KH)/dynamicarea work/inc/dynamicarea.h
 
 work/crashtest: crashtest.c ../c/crashwalk ../h/crashwalk | work/inc
 	$(CC) $(CFLAGS) -o $@ crashtest.c -x c ../c/crashwalk -x none
@@ -44,6 +47,9 @@ work/crashtest: crashtest.c ../c/crashwalk ../h/crashwalk | work/inc
 work/heaptest: heaptest.c ../c/heap ../c/slab ../h/heap ../h/slab $(wildcard stub/*.h) | work/inc
 	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -g -Wall -Wextra -Werror -iquote stub -iquote work/inc -o $@ \
 	  heaptest.c -x c ../c/heap ../c/slab -x none
+
+work/daspacetest: daspacetest.c ../c/daspace ../h/daspace ../h/dynamicarea | work/inc
+	$(CC) $(CFLAGS) -o $@ daspacetest.c -x c ../c/daspace -x none
 
 clean:
 	rm -rf work
