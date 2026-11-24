@@ -33,7 +33,7 @@ INC      := $(WORK)/inc
 EXPORT   := $(WORK)/export
 
 C_SOURCES := start hal cpu ram pages mmu exception spinlock console log riscoslock \
-             swi oserror output clock stacks thread sched irq tick smp ipi profile heap area area32 vspace module devices \
+             swi oserror output clock stacks thread sched irq tick smp ipi profile heap slab area area32 vspace module devices \
              input inkeytran osbyte cmos configure international cli commands execspool supervisor process environment \
              memcheck mutex vectors aborttrap filing vfscore vfserror vfsfile loaderdisc bootpart trytidy block blockcache parttable osvfs elf osprocess describe osthread futex osclock deadline timers ticker worker tasktimers osdebug debugpoints watch terminal osdescriptor ospath pipe fifo mqueue pty epoll filelocks random vm osvm vmshared pagecache progimage fork convert swiname events upcall sysinfo confirm printer prettyprint readargs datetime rtcword intervaltimer heapsort callback dynamicarea memory screen mouse mousebuf inputword vdu sigqueue signal sigframe ossignal crashwalk crashreport taskgroups kmessages \
              bootscreen sysvars sysvarboot gstrans substargs evaluate varcommands reboot watchdog lastwords bootlog taskcommands \
