@@ -21,7 +21,7 @@
 
 /* Every VFS_BlockRead and VFS_BlockWrite, counted, for Tools.adfs
  * testgperf (hostadfs/perf.c). */
-unsigned long host_block_reads, host_block_writes;
+unsigned long host_block_reads, host_block_writes, host_sectors_read, host_sectors_written;
 
 _kernel_oserror *_swix(int swi, unsigned mask, ...)
 {
@@ -50,10 +50,11 @@ _kernel_oserror *_swix(int swi, unsigned mask, ...)
         size_t got;
 
         host_block_reads++;
+        host_sectors_read += (unsigned long)r[3];
         got = fread((void *)r[4], 1, (size_t)r[3] * 512u, f);
 
         memset((char *)r[4] + got, 0, (size_t)r[3] * 512u - got);   /* sparse end */
-      } else if (host_block_writes++, fwrite((const void *)r[4], 512, (size_t)r[3], f) != (size_t)r[3]) {
+      } else if (host_block_writes++, host_sectors_written += (unsigned long)r[3], fwrite((const void *)r[4], 512, (size_t)r[3], f) != (size_t)r[3]) {
         return &failed;
       }
     }
