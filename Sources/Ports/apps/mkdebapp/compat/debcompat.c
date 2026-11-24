@@ -333,3 +333,9 @@ __attribute__((constructor)) static void debcompat_init(void) {
     pthread_create(&t, 0, stackdump, (void *)(long)atoi(sd));
   }
 }
+
+/* glibc 2.41's cospi and cospif (cos(pi x)), which Debian's libmvec.so.1
+   (carried by mkdebapp, borrow) imports. */
+double cos(double); float cosf(float);
+WEAK double cospi(double x) { return cos(3.14159265358979323846 * x); }
+WEAK float cospif(float x) { return cosf(3.14159265f * x); }
