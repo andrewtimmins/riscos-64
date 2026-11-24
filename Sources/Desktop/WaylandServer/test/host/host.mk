@@ -87,7 +87,7 @@ $(HOST)/%: test/clients/%.c test/clients/wl-common.h $(WL_CLIENT) $(WL_PROTO) \
 
 # Step 5's clients too (Doc.Plans.Wayland 12.9), but wl-dmabuf, which needs
 # the V3D driver.
-HOST_CLIENTS := $(HOST)/wl-stress $(HOST)/wl-test $(HOST)/wl-clip $(HOST)/wl-kdedeco \
+HOST_CLIENTS := $(HOST)/wl-stress $(HOST)/wl-test $(HOST)/wl-clip $(HOST)/wl-kdedeco $(HOST)/wl-framelate \
                 $(addprefix $(HOST)/,wl-viewport wl-fracscale wl-presentation wl-alpha)
 
 test: $(HOST)/server $(HOST_CLIENTS)
