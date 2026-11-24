@@ -8,7 +8,6 @@
 #include <errno.h>
 #include <link.h>
 #include <locale.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -149,16 +148,5 @@ double yn(int, double);
 long double jnl(int n, long double x) { return jn(n, (double)x); }
 long double ynl(int n, long double x) { return yn(n, (double)x); }
 
-/* CPU affinity in a thread's attributes: accepted and not honoured; the
- * kernel places threads itself.  The get form says every CPU. */
-int pthread_attr_setaffinity_np(pthread_attr_t *a, size_t n, const cpu_set_t *set)
-{
-	(void)a; (void)n; (void)set;
-	return 0;
-}
-int pthread_attr_getaffinity_np(const pthread_attr_t *a, size_t n, cpu_set_t *set)
-{
-	(void)a;
-	memset(set, 0xff, n);
-	return 0;
-}
+/* Not here: pthread_attr_set/getaffinity_np, which glibc_pthread.c has
+ * (tstk). */
