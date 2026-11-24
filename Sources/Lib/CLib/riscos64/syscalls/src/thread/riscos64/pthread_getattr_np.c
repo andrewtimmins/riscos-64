@@ -11,6 +11,7 @@
  * it (riscos64 c.appspace, STACK_ROOM).  And the attribute is cleared only
  * as far as musl's size for it, as pthread_attr_init.c says. */
 #define _GNU_SOURCE
+#include <elf.h>
 #include <string.h>
 #include "pthread_impl.h"
 #include "libc.h"
@@ -27,14 +28,28 @@ int pthread_getattr_np(pthread_t t, pthread_attr_t *a)
 		a->_a_stackaddr = (uintptr_t)t->stack;
 		a->_a_stacksize = t->stack_size;
 	} else {
-		/* RiscOS-64: the top of application space and the room below it. */
+		/* RiscOS-64: the top of application space and the room below it;
+		 * but where the auxiliary vector is not there, the stack is
+		 * elsewhere (a task linked over the 32-bit area has it at the top
+		 * of its upper range, Kernel c.elf; Bun's JSC took &2000000 as its
+		 * stack's top and cleared its own code, 24/11/2026), and the top
+		 * is the page above the vector and what the kernel put above it
+		 * (the program's name and AT_RANDOM's bytes). */
 		long r[10];
-		uintptr_t top;
+		uintptr_t top, at = (uintptr_t)libc.auxv;
 		__riscos_regs(r);
-		if (__riscos_call(OS_GetEnv, r) >= 0)
+		if (__riscos_call(OS_GetEnv, r) >= 0 && at < (uintptr_t)r[1]
+		    && at >= (uintptr_t)r[1] - MAIN_STACK)
 			top = (uintptr_t)r[1];
-		else
-			top = ((uintptr_t)libc.auxv + PAGE_SIZE - 1) & -(uintptr_t)PAGE_SIZE;
+		else {
+			for (size_t *v = libc.auxv; v && v[0]; v += 2) {
+				uintptr_t end = 0;
+				if (v[0] == AT_EXECFN && v[1]) end = v[1] + strlen((char *)v[1]) + 1;
+				if (v[0] == AT_RANDOM && v[1]) end = v[1] + 16;
+				if (end > at) at = end;
+			}
+			top = (at + PAGE_SIZE - 1) & -(uintptr_t)PAGE_SIZE;
+		}
 		a->_a_stackaddr = top;
 		a->_a_stacksize = MAIN_STACK;
 	}
