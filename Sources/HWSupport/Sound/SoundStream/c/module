@@ -85,6 +85,8 @@ typedef struct {
   volatile uint32_t  tail;                /* bytes taken (the handler's) */
   volatile uint32_t  waiting;             /* the writer is waiting on tail */
   volatile uint32_t  closing;
+  uint32_t           users;               /* SWIs inside, under table_lock */
+  bool               dead;                /* released: freed when the last user leaves */
   uint32_t           accumulator;         /* fill_data's R9, the handler's */
   uint32_t           rate;                /* Hz */
   uint32_t           handler;             /* SharedSound's number */
@@ -138,7 +140,7 @@ static uint32_t handle_of(const stream_t *s)
   return (s->generation << 8) | (uint32_t)(s - streams + 1);
 }
 
-static stream_t *stream_of(long handle)
+static stream_t *lookup(long handle)
 {
   uint32_t  index = (uint32_t)handle & 0xFFu;
   stream_t *s;
@@ -146,9 +148,48 @@ static stream_t *stream_of(long handle)
   if (index < 1 || index > MAX_STREAMS)
     return NULL;
   s = &streams[index - 1];
-  if (!s->used || s->generation != ((uint32_t)handle >> 8))
+  if (!s->used || s->dead || s->generation != ((uint32_t)handle >> 8))
     return NULL;
   return s;
+}
+
+/* A SWI's hold on a stream: while any SWI is inside it (another thread
+ * of a task that is ending can be, Kernel c.process process_end sends
+ * Service_ProcessEnded without waiting for its other threads), its ring
+ * is not freed nor its slot given to another stream.  The last to leave
+ * a released stream frees it (24/11/2026: a ring freed under a writer
+ * was written after it was RMA again, and MessageTrans's list with it). */
+static stream_t *acquire(long handle)
+{
+  stream_t *s;
+
+  lock();
+  if ((s = lookup(handle)) != NULL)
+    s->users++;
+  unlock();
+  return s;
+}
+
+static void finish(stream_t *s)
+{
+  /* Under table_lock, the stream released and nobody inside: its ring
+   * out of the slot, for the caller to free after unlocking. */
+  s->used = false;
+  s->dead = false;
+}
+
+static void put(stream_t *s)
+{
+  uint32_t *ring = NULL;
+
+  lock();
+  if (--s->users == 0 && s->dead) {
+    ring = s->ring;
+    s->ring = NULL;
+    finish(s);
+  }
+  unlock();
+  free(ring);
 }
 
 static void futex_wake(volatile uint32_t *word)
@@ -225,14 +266,36 @@ static uint32_t output_rate(void)
   return (uint32_t)frequency / 1024u;
 }
 
+/* The stream goes: no more SWIs reach it, its handler is removed (after
+ * which SharedSound will not call it: the fill holds SharedSound's table
+ * lock), and its ring is freed now if no SWI is inside it, else by the
+ * last one out. */
 static void release(stream_t *s)
 {
-  (void)_swix(SharedSound_RemoveHandler, _IN(0), (long)s->handler);
+  uint32_t *ring = NULL;
+  uint32_t  handler;
+
   lock();
-  free(s->ring);
-  s->ring = NULL;
-  s->used = false;
+  if (!s->used || s->dead) {
+    unlock();
+    return;
+  }
+  s->dead = true;
+  s->closing = 1;
+  handler = s->handler;
+  s->handler = 0;
   unlock();
+  futex_wake(&s->tail);
+  if (handler != 0)
+    (void)_swix(SharedSound_RemoveHandler, _IN(0), (long)handler);
+  lock();
+  if (s->users == 0) {
+    ring = s->ring;
+    s->ring = NULL;
+    finish(s);
+  }
+  unlock();
+  free(ring);
 }
 
 static _kernel_oserror *swi_open(_kernel_swi_regs *r)
@@ -299,7 +362,7 @@ static _kernel_oserror *swi_open(_kernel_swi_regs *r)
 
 static _kernel_oserror *swi_close(_kernel_swi_regs *r)
 {
-  stream_t *s = stream_of(r->r[0]);
+  stream_t *s = acquire(r->r[0]);
 
   if (s == NULL)
     return error(ERR_BAD_HANDLE, "Bad sound stream handle");
@@ -316,12 +379,13 @@ static _kernel_oserror *swi_close(_kernel_swi_regs *r)
       futex_wait(&s->tail, t, 20000000L);
   }
   release(s);
+  put(s);
   return NULL;
 }
 
 static _kernel_oserror *swi_write(_kernel_swi_regs *r)
 {
-  stream_t       *s = stream_of(r->r[0]);
+  stream_t       *s = acquire(r->r[0]);
   const uint32_t *data = (const uint32_t *)(uintptr_t)r->r[1];
   uint32_t        bytes = (uint32_t)r->r[2] & ~3u, flags = (uint32_t)r->r[3], done = 0;
 
@@ -355,12 +419,13 @@ static _kernel_oserror *swi_write(_kernel_swi_regs *r)
     done += n;
   }
   r->r[2] = (long)done;
+  put(s);
   return NULL;
 }
 
 static _kernel_oserror *swi_info(_kernel_swi_regs *r)
 {
-  stream_t *s = stream_of(r->r[0]);
+  stream_t *s = acquire(r->r[0]);
 
   if (s == NULL)
     return error(ERR_BAD_HANDLE, "Bad sound stream handle");
@@ -369,6 +434,7 @@ static _kernel_oserror *swi_info(_kernel_swi_regs *r)
   r->r[3] = (long)s->underruns;
   r->r[4] = (long)(uint32_t)s->played;
   r->r[5] = (long)s->rate;
+  put(s);
   return NULL;
 }
 
@@ -437,11 +503,8 @@ _kernel_oserror *soundstream_final(int fatal, int podule, void *pw)
   (void)podule;
   (void)pw;
   for (int i = 0; i < MAX_STREAMS; i++)
-    if (streams[i].used) {
-      streams[i].closing = 1;
-      futex_wake(&streams[i].tail);
+    if (streams[i].used)
       release(&streams[i]);
-    }
   return NULL;
 }
 
@@ -452,11 +515,8 @@ void soundstream_service(int service_number, _kernel_swi_regs *r, void *pw)
   (void)pw;
   if (service_number == Service_ProcessEnded) {
     for (int i = 0; i < MAX_STREAMS; i++)
-      if (streams[i].used && streams[i].task == (uint32_t)r->r[2]) {
-        streams[i].closing = 1;
-        futex_wake(&streams[i].tail);
+      if (streams[i].used && streams[i].task == (uint32_t)r->r[2])
         release(&streams[i]);
-      }
   } else if (service_number == Service_Sound &&
              (uint32_t)r->r[0] == Service_SharedSoundDying) {
     for (int i = 0; i < MAX_STREAMS; i++)

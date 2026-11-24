@@ -34,3 +34,9 @@ pref("browser.startup.preXulSkeletonUI", false);
 pref("javascript.options.content_process_write_protect_code", true);
 // HTTP/3 (QUIC over UDP) needs socket options the Internet module lacks.
 pref("network.http.http3.enable", false);
+// Firefox's audio (cubeb) in the content process itself, not remoted to the
+// parent through audioipc: the remoted stream killed the content process
+// (SIGSEGV at CubebStreamInit, 24/11/2026, tpulse).  cubeb's PulseAudio
+// back end then plays through libpulse.so.0 (Sources.Ports.recipes.libpulse,
+// on SoundStream).
+pref("media.cubeb.sandbox", false);

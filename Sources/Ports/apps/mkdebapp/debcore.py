@@ -1171,7 +1171,7 @@ def build(a):
     if flags["glx"]:
         note("asks for GLX/desktop GL (libGL.so.1): only EGL and GLES 2/3 (Mesa) are here")
     if flags["pulse"]:
-        note("PulseAudio client (libpulse.so.0): no PulseAudio server here")
+        note("PulseAudio client (libpulse.so.0): ours in !UnixGUI.lib, on SoundStream (no server)")
     if flags["qt5"] or flags["qt6"]:
         q = "qt5" if flags["qt5"] else "qt6"
         if not os.path.isdir(os.path.join(A, "lib", q, "plugins", "platforms")) or \
@@ -1240,8 +1240,6 @@ def build(a):
               "  export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1",
               "  export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_DISABLE_GPU_SANDBOX=1",
               "  export LIBGL_ALWAYS_SOFTWARE=1 MOZ_WEBRENDER=0"]
-    if flags["pulse"]:
-        L.append("  export PULSE_SERVER=none")
     L += ["  export NO_AT_BRIDGE=1", "  unset DISPLAY", "}"]
     if flags["electron"]:
         L += ["start() {", '  "$BIN" --no-sandbox --ozone-platform=wayland --disable-gpu --no-zygote "$@"', "}"]
