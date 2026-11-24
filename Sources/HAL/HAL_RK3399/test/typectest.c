@@ -1,0 +1,497 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* typectest: c.typec against a fake FUSB302 and a fake partner.
+ *
+ * The fake works out what Status0 would read from the switches, the
+ * MDAC and what is on the other end of the cable, with the datasheet's
+ * thresholds (BC_LVL 0.2/0.66/1.23 V, COMP against (MDAC + 1) x 42 mV on
+ * CC or x 420 mV on VBUS, VBUSOK above 4 V): our Rp is 80 uA, our Rd and
+ * a sink's Rd 5.1 kohm, Ra 1 kohm, a source's default Rp 56 kohm to 5 V.
+ * After every look the rule is checked: our 5 V is on only while the
+ * partner is a sink that is not driving VBUS. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "typec.h"
+
+typedef enum { T_OPEN, T_RD, T_RA, T_RP } term_t;
+
+static struct {
+  uint8_t reg[256];
+  term_t  cc[3];             /* the partner's termination on CC1, CC2 */
+  bool    partner_vbus;      /* the partner drives VBUS (a charger, a dock) */
+  bool    source_waits_rd;   /* ... only after seeing our Rd for 150 ms */
+  unsigned rd_seen_ms;
+  double  residual;          /* VBUS left on the line after ours goes off */
+  bool    dead;              /* the I2C bus fails */
+  bool    absent;            /* nothing at &22 */
+  bool    gpio;              /* GPIO1_A3 */
+  unsigned pu_writes;        /* Switches0 writes with a pull-up */
+  unsigned gpio_on_count;
+} f;
+
+static unsigned failures, checks;
+static char     lastlog[512];
+static unsigned logs;
+
+void hlog(const char *format, ...)
+{
+  va_list a;
+  va_start(a, format);
+  vsnprintf(lastlog, sizeof lastlog, format, a);
+  va_end(a);
+  logs++;
+  if (getenv("TYPEC_VERBOSE"))
+    printf("    log: %s\n", lastlog);
+}
+
+#define CHECK(c, ...) do { checks++; if (!(c)) { failures++; printf("FAIL line %d: ", __LINE__); \
+  printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static double vbus_volts(void)
+{
+  if (f.gpio)
+    return 5.0;
+  if (f.partner_vbus && (!f.source_waits_rd || f.rd_seen_ms >= 150))
+    return 5.0;
+  return f.residual;
+}
+
+/* The voltage on CC pin p with our switches as they are. */
+static double cc_volts(unsigned p)
+{
+  uint8_t s = f.reg[0x02];
+  bool    pu = (s & (p == 1 ? 0x40 : 0x80)) != 0, pd = (s & (p == 1 ? 0x01 : 0x02)) != 0;
+  term_t  t = f.cc[p];
+
+  if (pu && pd)
+    return 0.0;                         /* nonsense: treat as shorted */
+  if (pu) {
+    if (t == T_RD) return 80e-6 * 5100;
+    if (t == T_RA) return 80e-6 * 1000;
+    return 3.0;                         /* open or Rp-Rp: pulled high */
+  }
+  if (pd) {
+    if (t == T_RP) return 5.0 * 5100 / (5100 + 56000);
+    return 0.0;
+  }
+  if (t == T_RP) return 4.0;
+  return 0.0;
+}
+
+static uint8_t status0(void)
+{
+  uint8_t s = f.reg[0x02], m = f.reg[0x04], st = 0;
+  double  v = 0;
+  bool    measured = true;
+
+  if (vbus_volts() > 4.0 && (f.reg[0x0B] & 4))
+    st |= 0x80;
+  if ((m & 0x40) != 0 && (s & 0x0C) == 0)
+    v = vbus_volts(), st |= v > ((m & 0x3F) + 1) * 0.42 ? 0x20 : 0;
+  else if (s & 0x04)
+    v = cc_volts(1);
+  else if (s & 0x08)
+    v = cc_volts(2);
+  else
+    measured = false;
+  if (measured && (m & 0x40) == 0) {
+    if (v > ((m & 0x3F) + 1) * 0.042)
+      st |= 0x20;
+    st |= v < 0.2 ? 0 : v < 0.66 ? 1 : v < 1.23 ? 2 : 3;
+  }
+  return st;
+}
+
+int typec_i2c_read(unsigned reg, uint8_t *value)
+{
+  if (f.dead || f.absent)
+    return -1;
+  *value = reg == 0x40 ? status0() : f.reg[reg];
+  return 0;
+}
+
+int typec_i2c_write(unsigned reg, uint8_t value)
+{
+  if (f.dead || f.absent)
+    return -1;
+  f.reg[reg] = value;
+  if (reg == 0x02 && (value & 0xC0) != 0)
+    f.pu_writes++;
+  return 0;
+}
+
+void typec_vbus(bool on)
+{
+  if (on && !f.gpio)
+    f.gpio_on_count++;
+  f.gpio = on;
+}
+
+bool typec_vbus_level(void)
+{
+  return f.gpio;
+}
+
+void typec_delay_us(unsigned us)
+{
+  (void)us;
+}
+
+static void reset_fake(void)
+{
+  memset(&f, 0, sizeof f);
+  f.reg[0x01] = 0x91;                   /* FUSB302B rev B */
+  f.reg[0x02] = 0x03;
+  f.reg[0x04] = 0x31;
+  f.reg[0x06] = 0x24;
+  f.reg[0x08] = 0x02;
+  f.reg[0x0B] = 0x01;
+}
+
+/* A fresh c.typec: it is linked in once, so it is put back to START. */
+static void fresh(void)
+{
+  typec_stop();
+  reset_fake();
+}
+
+static bool partner_is_safe_sink(void)
+{
+  bool rd = f.cc[1] == T_RD || f.cc[2] == T_RD;
+  bool src = f.cc[1] == T_RP || f.cc[2] == T_RP || f.partner_vbus;
+  return rd && !src;
+}
+
+/* n looks of 100 ms; the rule checked after each. */
+static void looks(unsigned n, const char *what)
+{
+  for (unsigned i = 0; i < n; i++) {
+    typec_poll();
+    if ((f.reg[0x02] & 0x03) == 0x03 && (f.reg[0x02] & 0xC0) == 0)
+      f.rd_seen_ms += 100;
+    else
+      f.rd_seen_ms = 0;
+    CHECK(!f.gpio || partner_is_safe_sink(), "%s: 5 V on with no safe sink (look %u)", what, i);
+    if (f.residual > 0 && !f.gpio)
+      f.residual = f.residual > 1.0 ? f.residual - 1.0 : 0.0;
+  }
+}
+
+static void test_nothing(void)
+{
+  fresh();
+  looks(30, "nothing attached");
+  CHECK(!f.gpio, "nothing attached: 5 V on");
+  CHECK(typec_state() == TYPEC_UNATTACHED, "nothing attached: state %d", typec_state());
+  CHECK((f.reg[0x02] & 0x03) == 0x03, "nothing attached: resting Switches0 &%02X", f.reg[0x02]);
+  CHECK((f.reg[0x0B] & 0x07) == 0x07, "measure block not powered: &%02X", f.reg[0x0B]);
+  CHECK((f.reg[0x06] & 0x0C) == 0x04, "HOST_CUR not default: &%02X", f.reg[0x06]);
+}
+
+static void test_sink(void)
+{
+  fresh();
+  looks(3, "before the stick");
+  f.cc[1] = T_RD;                       /* C-to-A adapter, stick in it */
+  looks(4, "sink debounce");
+  CHECK(!f.gpio, "sink: 5 V on before Try.SNK and TryWait.SRC (state %d)", typec_state());
+  looks(6, "sink");
+  CHECK(f.gpio, "sink attached: 5 V not on after 1 s (state %d)", typec_state());
+  CHECK(typec_state() == TYPEC_SOURCE, "sink: state %d", typec_state());
+  CHECK((f.reg[0x02] & 0x03) == 0 && (f.reg[0x02] & 0xC0) == 0xC0,
+        "sink: not presenting Rp: &%02X", f.reg[0x02]);
+  looks(20, "sink stays");
+  CHECK(f.gpio && f.gpio_on_count == 1, "sink: 5 V dropped or toggled (%u)", f.gpio_on_count);
+
+  /* Unplugged: off on the very next look. */
+  f.cc[1] = T_OPEN;
+  looks(1, "detach");
+  CHECK(!f.gpio, "detach: 5 V still on");
+  CHECK(typec_state() == TYPEC_DISCHARGE, "detach: state %d", typec_state());
+  looks(3, "after detach");
+  CHECK(typec_state() == TYPEC_UNATTACHED, "after detach: state %d", typec_state());
+
+  /* Flipped plug: Rd on CC2 works the same. */
+  f.cc[2] = T_RD;
+  looks(12, "sink on CC2");
+  CHECK(f.gpio, "sink on CC2: 5 V not on");
+  f.cc[2] = T_RA;                       /* Rd turned to Ra: not a sink any more */
+  looks(1, "Rd to Ra");
+  CHECK(!f.gpio, "Rd to Ra: 5 V still on");
+}
+
+static void test_sink_with_slow_discharge(void)
+{
+  fresh();
+  f.cc[1] = T_RD;
+  looks(12, "sink");
+  CHECK(f.gpio, "sink: not on");
+  f.cc[1] = T_OPEN;
+  looks(1, "detach");
+  f.residual = 3.0;                     /* falls 1 V a look */
+  CHECK(!f.gpio, "detach: on");
+  unsigned pu = f.pu_writes;
+  looks(2, "discharging");
+  CHECK(f.pu_writes == pu, "Rp presented while VBUS was still up");
+  looks(10, "discharged");
+  CHECK(typec_state() == TYPEC_UNATTACHED, "discharged: state %d", typec_state());
+}
+
+static void test_charger(void)
+{
+  /* Already plugged in at boot: never a pull-up, never 5 V. */
+  fresh();
+  f.cc[1] = T_RP;
+  f.partner_vbus = true;
+  looks(50, "charger at boot");
+  CHECK(!f.gpio && f.gpio_on_count == 0, "charger at boot: 5 V on");
+  CHECK(f.pu_writes == 0, "charger at boot: Rp presented %u times (charging interrupted)",
+        f.pu_writes);
+  CHECK(typec_state() == TYPEC_SINK, "charger at boot: state %d", typec_state());
+
+  /* A charger that waits for our Rd before giving VBUS, plugged later. */
+  fresh();
+  looks(5, "before the charger");
+  f.cc[2] = T_RP;
+  f.partner_vbus = true;
+  f.source_waits_rd = true;
+  looks(1, "charger plugged");
+  unsigned pu = f.pu_writes;
+  looks(50, "charger");
+  CHECK(!f.gpio && f.gpio_on_count == 0, "charger: 5 V on");
+  CHECK(f.pu_writes == pu, "charger: Rp presented after it was seen (charging interrupted)");
+  CHECK(typec_state() == TYPEC_SINK, "charger: state %d", typec_state());
+  CHECK(vbus_volts() > 4.0, "charger: it never saw our Rd long enough to give VBUS");
+
+  /* Unplugged: back to looking, and a sink after it gets 5 V. */
+  f.cc[2] = T_OPEN;
+  f.partner_vbus = false;
+  looks(3, "charger unplugged");
+  CHECK(typec_state() == TYPEC_UNATTACHED, "charger unplugged: state %d", typec_state());
+  f.cc[1] = T_RD;
+  looks(12, "sink after charger");
+  CHECK(f.gpio, "sink after charger: 5 V not on");
+}
+
+static void test_vbus_only(void)
+{
+  /* VBUS with no Rp seen (a broken or legacy cable): never on. */
+  fresh();
+  f.cc[1] = T_RD;                       /* even with an Rd-looking pin */
+  f.partner_vbus = true;
+  looks(50, "VBUS from outside");
+  CHECK(f.gpio_on_count == 0, "VBUS from outside: 5 V on");
+}
+
+static void test_vbus_half(void)
+{
+  /* VBUS at 2 V: below VBUSOK's 4 V, above vSafe0V.  Never Rp, never on. */
+  fresh();
+  f.cc[1] = T_RD;
+  f.residual = 2.0;
+  for (unsigned i = 0; i < 30; i++) {
+    looks(1, "VBUS at 2 V");
+    f.residual = 2.0;                   /* held there */
+  }
+  CHECK(f.gpio_on_count == 0, "VBUS at 2 V: 5 V on");
+  CHECK(f.pu_writes == 0, "VBUS at 2 V: Rp presented %u times", f.pu_writes);
+
+  /* VBUS (without Rp) appears in the middle of each stage before the
+   * 5 V goes on. */
+  for (unsigned at = 1; at <= 8; at++) {
+    fresh();
+    f.cc[1] = T_RD;
+    looks(at, "debouncing");
+    if (f.gpio)
+      break;
+    f.partner_vbus = true;
+    looks(20, "VBUS appeared mid-way");
+    CHECK(f.gpio_on_count == 0, "VBUS appeared after %u looks: 5 V on", at);
+  }
+}
+
+static void test_source_no_vbus(void)
+{
+  /* A source showing Rp that has not given VBUS (yet): never on. */
+  fresh();
+  f.cc[1] = T_RP;
+  looks(50, "source with Rp only");
+  CHECK(f.gpio_on_count == 0, "source with Rp: 5 V on");
+  CHECK(f.pu_writes == 0, "source with Rp: Rp presented");
+  CHECK(typec_state() == TYPEC_SINK, "source with Rp: state %d", typec_state());
+
+  /* Rp appears while we are debouncing a sink (a DRP that changed role). */
+  fresh();
+  f.cc[1] = T_RD;
+  looks(2, "debouncing");
+  f.cc[1] = T_RP;
+  looks(20, "Rd became Rp");
+  CHECK(f.gpio_on_count == 0, "Rd became Rp: 5 V on");
+}
+
+static void test_try_sink(void)
+{
+  /* A dual-role partner: Rd when we look as a source, Rp when we try as
+   * a sink.  It must end up giving us power, not taking ours. */
+  fresh();
+  f.cc[1] = T_RD;
+  for (unsigned i = 0; i < 20; i++) {
+    looks(1, "dual-role partner");
+    if (typec_state() == TYPEC_TRY_SNK)
+      f.cc[1] = T_RP;
+  }
+  CHECK(f.gpio_on_count == 0, "dual-role partner: 5 V on");
+  CHECK(typec_state() == TYPEC_SINK, "dual-role partner: state %d", typec_state());
+}
+
+static void test_accessories(void)
+{
+  fresh();
+  f.cc[1] = T_RD;
+  f.cc[2] = T_RD;                       /* debug accessory */
+  looks(30, "Rd on both");
+  CHECK(f.gpio_on_count == 0, "Rd on both: 5 V on");
+  fresh();
+  f.cc[1] = T_RA;
+  f.cc[2] = T_RA;                       /* audio accessory */
+  looks(30, "Ra on both");
+  CHECK(f.gpio_on_count == 0, "Ra on both: 5 V on");
+  fresh();
+  f.cc[1] = T_RD;
+  f.cc[2] = T_RA;                       /* a sink through an e-marked cable */
+  looks(12, "Rd and Ra");
+  CHECK(f.gpio, "Rd and Ra: 5 V not on");
+}
+
+static void test_glitch(void)
+{
+  /* Rd for one look only: never on. */
+  fresh();
+  f.cc[1] = T_RD;
+  looks(1, "glitch");
+  f.cc[1] = T_OPEN;
+  looks(20, "after glitch");
+  CHECK(f.gpio_on_count == 0, "glitch: 5 V on");
+}
+
+static void test_i2c_failure(void)
+{
+  fresh();
+  f.cc[1] = T_RD;
+  looks(12, "sink");
+  CHECK(f.gpio, "sink: not on");
+  f.dead = true;
+  looks(1, "bus failed");
+  CHECK(!f.gpio, "bus failed: 5 V still on");
+  CHECK(typec_state() == TYPEC_FAULT, "bus failed: state %d", typec_state());
+  looks(100, "bus still failed");
+  CHECK(!f.gpio && f.gpio_on_count == 1, "bus failed: 5 V came back");
+  unsigned l = logs;
+  looks(100, "bus still failed, quiet");
+  CHECK(logs == l, "bus failed: %u log lines in 10 s", logs - l);
+  f.dead = false;
+  looks(60, "bus back");
+  CHECK(typec_state() == TYPEC_SOURCE && f.gpio, "bus back: state %d, 5 V %d", typec_state(),
+        f.gpio);
+
+  /* Failing in the middle of a debounce. */
+  fresh();
+  f.cc[1] = T_RD;
+  looks(2, "debouncing");
+  f.dead = true;
+  looks(20, "failed while debouncing");
+  CHECK(f.gpio_on_count == 0, "failed while debouncing: 5 V on");
+}
+
+static void test_absent(void)
+{
+  fresh();
+  f.absent = true;
+  f.cc[1] = T_RD;
+  looks(50, "no FUSB302");
+  CHECK(f.gpio_on_count == 0, "no FUSB302: 5 V on");
+  CHECK(typec_state() == TYPEC_ABSENT, "no FUSB302: state %d", typec_state());
+  f.absent = false;
+  looks(100, "no FUSB302 (it never comes back)");
+  CHECK(f.gpio_on_count == 0, "no FUSB302: 5 V on later");
+
+  fresh();
+  f.reg[0x01] = 0xFF;                   /* something else answering */
+  f.cc[1] = T_RD;
+  looks(30, "not a FUSB302");
+  CHECK(f.gpio_on_count == 0 && typec_state() == TYPEC_ABSENT, "not a FUSB302: 5 V on");
+}
+
+static void test_toggle_left_on(void)
+{
+  /* U-Boot or the last OS left the autonomous toggle on. */
+  fresh();
+  f.reg[0x08] = 0x03;
+  looks(1, "toggle on");
+  CHECK((f.reg[0x08] & 1) == 0, "the toggle is still on: Control2 &%02X", f.reg[0x08]);
+}
+
+static void test_quiet(void)
+{
+  fresh();
+  looks(2, "start");
+  unsigned l = logs;
+  looks(600, "a minute of nothing");
+  CHECK(logs == l, "nothing attached: %u log lines in a minute", logs - l);
+  f.cc[1] = T_RP;
+  f.partner_vbus = true;
+  looks(600, "a minute of charging");
+  CHECK(logs == l + 1, "charging: %u log lines in a minute", logs - l);
+}
+
+static void test_stop(void)
+{
+  fresh();
+  f.cc[1] = T_RD;
+  looks(12, "sink");
+  CHECK(f.gpio, "sink: not on");
+  typec_stop();
+  CHECK(!f.gpio, "stop: 5 V still on");
+  CHECK((f.reg[0x02] & 0xC3) == 0x03, "stop: not a sink: &%02X", f.reg[0x02]);
+}
+
+int main(void)
+{
+  test_nothing();
+  test_sink();
+  test_sink_with_slow_discharge();
+  test_charger();
+  test_vbus_only();
+  test_vbus_half();
+  test_source_no_vbus();
+  test_try_sink();
+  test_accessories();
+  test_glitch();
+  test_i2c_failure();
+  test_absent();
+  test_toggle_left_on();
+  test_quiet();
+  test_stop();
+  printf("typectest: %u checks, %u failures\n", checks, failures);
+  return failures != 0;
+}
