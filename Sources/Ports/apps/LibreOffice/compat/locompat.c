@@ -317,22 +317,54 @@ EXPORT void __cxa_throw(void *obj, struct type_info_ *ti, void (*dest)(void *)) 
 
 /* liblangtag reads its data from /usr/share/liblangtag, built in; !LibreOffice
    carries it, and names the place in LOCOMPAT_LANGTAG_DATADIR. */
-/* Diagnosis, for a hang: SIGRTMIN+5 sent to the process (kill -39), or
-   LOCOMPAT_STACKDUMP=<seconds> after start, sends the main thread SIGSEGV,
-   so LibreOffice's own handler prints where the main thread is. */
+/* Diagnosis, for a hang: SIGRTMIN+5 sent to the process (kill -40 with
+   musl's SIGRTMIN of 35), or LOCOMPAT_STACKDUMP=<seconds> after start,
+   makes the main thread print where it is (pc, lr and its frame records,
+   with dladdr's names) to stderr, and carry on. */
 #include <signal.h>
+#include <ucontext.h>
 static pthread_t main_thread;
+static void where(const char *what, unsigned long a) {
+  Dl_info di;
+  if (dladdr((void *)a, &di) && di.dli_fname)
+    fprintf(stderr, "locompat:   %s %#lx %s+%#lx (%s)\n", what, a,
+            strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname,
+            a - (unsigned long)di.dli_fbase, di.dli_sname ? di.dli_sname : "?");
+  else
+    fprintf(stderr, "locompat:   %s %#lx\n", what, a);
+}
+static void print_stack(int sig, siginfo_t *si, void *ctx) {
+  ucontext_t *u = ctx;
+  unsigned long fp = u->uc_mcontext.regs[29], sp = u->uc_mcontext.sp;
+  (void)sig; (void)si;
+  fprintf(stderr, "locompat: main thread stack:\n");
+  where("pc", u->uc_mcontext.pc);
+  where("lr", u->uc_mcontext.regs[30]);
+  for (int i = 0; i < 48 && fp >= sp && fp < sp + (8u << 20) && !(fp & 7); i++) {
+    unsigned long next = ((unsigned long *)fp)[0], lr = ((unsigned long *)fp)[1];
+    where("fr", lr);
+    if (next <= fp) break;
+    fp = next;
+  }
+}
 static void *stackdump(void *arg) {
   sleep((unsigned)(long)arg);
-  pthread_kill(main_thread, SIGSEGV);
+  pthread_kill(main_thread, SIGRTMIN + 6);
   return 0;
 }
-static void dump_main(int sig) { (void)sig; pthread_kill(main_thread, SIGSEGV); }
+static void dump_main(int sig) { (void)sig; pthread_kill(main_thread, SIGRTMIN + 6); }
 __attribute__((constructor)) static void locompat_init(void) {
   const char *d = getenv("LOCOMPAT_LANGTAG_DATADIR");
   const char *sd = getenv("LOCOMPAT_STACKDUMP");
   main_thread = pthread_self();
   signal(SIGRTMIN + 5, dump_main);
+  {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = print_stack;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGRTMIN + 6, &sa, 0);
+  }
   if (sd && atoi(sd) > 0) {
     pthread_t t;
     pthread_create(&t, 0, stackdump, (void *)(long)atoi(sd));
