@@ -59,6 +59,8 @@ DATA = os.environ.get("APPSTORE_DATA", "/opt/unixgui/appstore")
 APPS = os.environ.get("APPSTORE_APPS", "/ADFS/HardDisc/AppsUnix")
 SHARED = os.environ.get("APPSTORE_SHARED", "/opt/unixgui/lib/aarch64-linux-gnu")
 DB = os.path.join(DATA, "installed.json")
+INSTALLED = os.path.join(DATA, "installed")
+CATALOGUE = os.path.join(DATA, "catalogue")
 os.environ.setdefault("MKDEBAPP_CACHE", os.path.join(DATA, "cache"))
 os.environ["MKDEBAPP_PROGRESS"] = "1"
 # No symbol check here: readelf over every file is slow on the machine, and
@@ -98,6 +100,12 @@ def save_db(db):
     with open(DB + ".new", "w") as f:
         json.dump(db, f, indent=1, sort_keys=True)
     os.replace(DB + ".new", DB)
+    # And as plain lines, which the window reads at its start without the
+    # worker: name <tab> package <tab> version.
+    with open(INSTALLED + ".new", "w") as f:
+        for k, v in sorted(db["apps"].items()):
+            f.write("%s\t%s\t%s\n" % (k, v["package"], v["version"]))
+    os.replace(INSTALLED + ".new", INSTALLED)
 
 
 def marks():
@@ -134,6 +142,41 @@ def archive(refresh=False):
     out("STAGE Reading Debian's index%s" % (" (fetching it again)" if refresh else ""))
     out("PROGRESS reading Debian's index%s" % (" (fetching it again)" if refresh else ""))
     return debcore.Archive(refresh)
+
+
+def write_catalogue(ar):
+    """The catalogue the window reads at its start (and !AppStore carries one
+    made by mkappstore): package <tab> version <tab> category <tab> size in
+    KB <tab> description, for every package with a desktop entry."""
+    cats = {}
+    p = os.path.join(HERE, "categories")
+    if os.path.exists(p):
+        for line in open(p, encoding="utf-8"):
+            if not line.startswith("#") and "\t" in line:
+                k, v = line.rstrip("\n").split("\t", 1)
+                cats[k] = v
+    os.makedirs(DATA, exist_ok=True)
+    skip = ("-data", "-common", "-doc", "-dbg", "-dev")
+    n = 0
+    with open(CATALOGUE + ".new", "w", encoding="utf-8") as f:
+        for name in sorted(ar.apps):
+            fi = ar.pk.get(name)
+            if not fi or name.endswith(skip) or fi.get("Section", "").endswith(("libs", "libdevel", "kernel")):
+                continue
+            f.write("%s\t%s\t%s\t%s\t%s\n" % (name, fi["Version"], cats.get(name, "Other"),
+                                               fi.get("Installed-Size", "0"), fi.get("Description", "")))
+            n += 1
+    os.replace(CATALOGUE + ".new", CATALOGUE)
+    return n
+
+
+def cmd_refresh():
+    """Debian's index fetched again (if it changed), the catalogue written."""
+    t = time.time()
+    ar = archive(True)
+    out("STAGE Writing the catalogue")
+    n = write_catalogue(ar)
+    out("DONE %d applications, index %s (%.1f s)" % (n, ar.how, time.time() - t))
 
 
 def cmd_list(refresh):
@@ -295,8 +338,10 @@ def main():
     a = ap.parse_args()
     os.makedirs(os.environ["MKDEBAPP_CACHE"], exist_ok=True)
     try:
-        if a.command in ("list", "refresh"):
-            cmd_list(a.command == "refresh")
+        if a.command == "list":
+            cmd_list(False)
+        elif a.command == "refresh":
+            cmd_refresh()
         elif a.command == "install":
             install(a.arg, a.name)
         elif a.command == "remove":
