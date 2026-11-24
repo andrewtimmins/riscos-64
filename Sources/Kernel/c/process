@@ -40,6 +40,7 @@
 #include "output.h"
 #include "memmap.h"
 #include "mmu.h"
+#include "ipi.h"
 #include "pages.h"
 #include "process.h"
 #include "sysvars.h"
@@ -423,10 +424,93 @@ bool process_touch(process_t *p, uint64_t far, bool write, bool execute)
   return process_page_in(p, far);
 }
 
+/* How long the thread ending a task waits for its others to leave their
+ * SWIs, and how often it looks. */
+#define LEAVE_LIMIT_NS    (3000ull * 1000000ull)
+#define LEAVE_POLL_NS     (1ull * 1000000ull)
+#define LEAVE_ROUSE_NS    (50ull * 1000000ull)
+
+/* Before Service_ProcessEnded: every other thread of p out of whatever
+ * SWI or module code it was in, which is to say in process_end itself
+ * (leaving) or gone.  The service tells modules to let go of what they
+ * keep for the task, and until 24/11/2026 it went out at once: SoundStream
+ * freed a stream's RMA ring on it while libpulse's feeder thread of the
+ * same task was still copying into the ring inside SoundStream_Write.  The
+ * RMA was reused by then, the copy overwrote a MessageTrans record, and
+ * RKSound's next error lookup took a data abort in its own thread that
+ * stopped a CPU of the Pinebook (pbp-serial3, 22:17).  Any module that
+ * frees per-task memory on the service had the same race.
+ *
+ * The others were interrupted (process_interrupt): a thread in a wait
+ * the kernel can end comes out of it, and a thread at EL0 or on its way
+ * back there meets the task's kill in process_returning, which brings it
+ * here.  One running on another CPU is sent an IPI so that it does so at
+ * once, not at its next tick; the interrupt is sent again every 50 ms in
+ * case a thread went into a wait after the first.  The RISC OS lock is
+ * let go meanwhile, since a thread in a legacy module's SWI may need it
+ * to finish.  A thread that is still inside after 3 s (a wait the kernel
+ * cannot end, a module waiting on what this thread holds) is said, by
+ * name, and the service goes out anyway, as before: the machine is not
+ * left waiting for ever on one task (Doc: hung means nothing shown). */
+static void wait_for_others_to_leave(process_t *p)
+{
+  thread_t *self = thread_self();
+  uint64_t  start = clock_monotonic_ns(), roused = start;
+  unsigned  depth = riscos_lock_drop(), rounds = 0;
+
+  for (;;) {
+    uint64_t now, state;
+    unsigned inside = 0;
+
+    state = spinlock_acquire(&p->lock);
+    for (thread_t *t = p->thread_list; t != NULL; t = t->task_next) {
+      if (t == self || __atomic_load_n(&t->leaving, __ATOMIC_ACQUIRE) ||
+          __atomic_load_n(&t->state, __ATOMIC_RELAXED) == THREAD_DEAD)
+        continue;
+      inside++;
+      if (__atomic_load_n(&t->state, __ATOMIC_RELAXED) == THREAD_RUNNING && t->cpu >= 0 &&
+          t->cpu != (int)cpu_self()->number)
+        ipi_send((unsigned)t->cpu);
+    }
+    spinlock_release(&p->lock, state);
+    if (inside == 0)
+      break;
+    now = clock_monotonic_ns();
+    if (now - start >= LEAVE_LIMIT_NS) {
+      state = spinlock_acquire(&p->lock);
+      for (thread_t *t = p->thread_list; t != NULL; t = t->task_next)
+        if (t != self && !__atomic_load_n(&t->leaving, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&t->state, __ATOMIC_RELAXED) != THREAD_DEAD)
+          klog("processes: %u, %s: thread %u (%.*s) is still inside the kernel or a module "
+               "after 3 s (state %u, CPU %d, its last SWI from &%lX); the task's end "
+               "goes on without it", p->id, p->name, t->id, (int)sizeof t->name, t->name,
+               (unsigned)t->state, t->cpu, (unsigned long)t->swi_elr);
+      spinlock_release(&p->lock, state);
+      break;
+    }
+    if (now - roused >= LEAVE_ROUSE_NS) {
+      process_interrupt(p, NULL);
+      roused = now;
+    }
+    rounds++;
+    sched_sleep(now + LEAVE_POLL_NS);
+  }
+  if (rounds >= 100)
+    klog("processes: %u, %s: its other threads took %lu ms to leave their SWIs", p->id,
+         p->name, (unsigned long)((clock_monotonic_ns() - start) / 1000000u));
+  riscos_lock_retake(depth);
+}
+
 void process_end(process_t *p, int64_t code, const os_error_t *e)
 {
-  uint64_t state = spinlock_acquire(&p->lock);
-  bool     first = !p->ended;
+  uint64_t state;
+  bool     first;
+
+  /* This thread is out of every SWI it was in, for the thread that sends
+   * Service_ProcessEnded (wait_for_others_to_leave). */
+  __atomic_store_n(&thread_self()->leaving, true, __ATOMIC_RELEASE);
+  state = spinlock_acquire(&p->lock);
+  first = !p->ended;
 
   if (!p->ended) {
     p->exit_code = code;
@@ -475,6 +559,10 @@ void process_end(process_t *p, int64_t code, const os_error_t *e)
   if (first && p->successor == NULL && p->sid != 0 && p->sid == p->id &&
       terminal_of_session(p->sid) != 0)
     terminal_session_ended(p->sid);
+  /* Its other threads out of every SWI and module first: what the
+   * service lets modules free, they may be using. */
+  if (first)
+    wait_for_others_to_leave(p);
   if (first && p->successor == NULL) {
     uint64_t r[10] = { 0 };
     r[1] = Service_ProcessEnded;
@@ -493,8 +581,11 @@ void process_end(process_t *p, int64_t code, const os_error_t *e)
    * output waits for ever while waiting to reap it: each holds what the
    * other needs.  POSIX closes a task's files when it ends, and so does
    * this.  Here, and not as the last thread is reaped, because that
-   * happens inside the scheduler (process_thread_gone). */
-  descriptors_free(p);
+   * happens inside the scheduler (process_thread_gone).  By the thread
+   * that sent the service, after it, as the service promises ("before its
+   * files are closed"): the others, ending meanwhile, leave them to it. */
+  if (first)
+    descriptors_free(p);
   (void)riscos_lock_drop();
   thread_exit();
 }

@@ -35,7 +35,7 @@ KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 MODULES  := TestLegacy TestSMP TestPDriver TestFS
-PROGRAMS := TestProg TestApp TestDyn TestInterp TestPIE
+PROGRAMS := TestProg TestApp TestDyn TestInterp TestPIE TestBigPIE
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
@@ -148,6 +148,18 @@ $(WORK)/TestPIE: $(OBJ)/testdyn.o
 $(WORK)/TestPIE,e1f: $(WORK)/TestPIE
 	$(CROSS)strip -o $@ $<
 
+# TestBigPIE: a position-independent program with a 40 MB .bss, too big
+# for application space, which the kernel must load high, above 4 GB
+# (c.elf, elf_load).  No interpreter: it is entered in itself.
+$(OBJ)/testbigpie.o: s/testbigpie
+	$(CC) $(CFLAGS) -x assembler-with-cpp -c -o $@ $<
+
+$(WORK)/TestBigPIE: $(OBJ)/testbigpie.o
+	$(LD) -pie --no-dynamic-linker -e _start -z max-page-size=4096 -o $@ $(OBJ)/testbigpie.o
+
+$(WORK)/TestBigPIE,e1f: $(WORK)/TestBigPIE
+	$(CROSS)strip -o $@ $<
+
 RES_NAME  := TestLegacy
 RES_FILES :=
 # TestLegacy carries the test files and the !TestApp application, which
@@ -161,6 +173,7 @@ RES_EXTRA := $(WORK)/TestProg,e1f Resources.Test.TestProg \
              $(WORK)/TestInterp Resources.Test.TestInterp \
              $(WORK)/TestDyn,e1f Resources.Test.TestDyn \
              $(WORK)/TestPIE,e1f Resources.Test.TestPIE \
+             $(WORK)/TestBigPIE,e1f Resources.Test.TestBigPIE \
              $(WORK)/TestApp,e1f Resources.Test.!TestApp.TestApp \
              Resources/Apps/!Run,feb Resources.Test.!TestApp.!Run \
              Resources/Apps/!Boot,feb Resources.Test.!TestApp.!Boot \
