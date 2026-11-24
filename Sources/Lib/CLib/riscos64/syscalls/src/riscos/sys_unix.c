@@ -54,6 +54,17 @@ hidden long __riscos_unix_socket(long type, long protocol)
 	return r[0];
 }
 
+/* FIONREAD (SIOCINQ): SocketInfo's R4, a stream's unread bytes or the next
+ * datagram's length (Kernel c.mqueue, un_readable).  Firefox's Wayland
+ * proxy asks it of the socket to its client before every read. */
+hidden long __riscos_unix_fionread(long fd, int *arg)
+{
+	long r[10], e;
+	if ((e = info(fd, r)) < 0) return e == -EBADF ? -EBADF : -ENOTTY;
+	*arg = r[4] > 0x7fffffff ? 0x7fffffff : (int)r[4];
+	return 0;
+}
+
 /* sendmsg: the bytes gathered into one block (one datagram, as Linux
  * sends it), the descriptors from SCM_RIGHTS. */
 static long send_message(long fd, const struct msghdr *m, long flags)

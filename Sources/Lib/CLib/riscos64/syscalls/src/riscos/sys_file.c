@@ -340,7 +340,8 @@ static long io_control(long fd, unsigned long request, void *arg)
 			return __riscos_socket_ioctl(fd, h, request, arg);
 		}
 		if (h != -ENOTSOCK) return h;
-		if (request == FIONREAD) return -ENOTTY;
+		/* An AF_UNIX socket's, the kernel's (sys_unix.c); else none. */
+		if (request == FIONREAD) return __riscos_unix_fionread(fd, arg);
 		if ((e = descriptor(D_CONTROL, fd, 2, 0, &h)) < 0) return e;
 		return descriptor(D_CONTROL, fd, 6,
 		                  *(int *)arg ? (h | O_NONBLOCK) : (h & ~(long)O_NONBLOCK), NULL);

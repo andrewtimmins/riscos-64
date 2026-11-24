@@ -140,6 +140,9 @@ hidden long __riscos_sys_mqueue(long n, long a, long b, long c, long d, long e, 
  * -ENOTSOCK for a kernel descriptor that is not one. */
 hidden long __riscos_unix_pair(long n, long a, long b, long c, long d, long e, long f);
 hidden long __riscos_unix_socket(long type, long protocol);
+/* FIONREAD on an AF_UNIX socket: the bytes a read would find; -ENOTTY for
+ * a descriptor that is not one. */
+hidden long __riscos_unix_fionread(long fd, int *arg);
 
 /* What sys_socket gives the file family for a socket's descriptor. */
 /* The handle descriptor fd is on, and its source in *source; -ENOTSOCK
