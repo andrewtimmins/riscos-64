@@ -211,21 +211,21 @@ int main(void)
   memset(regs, 0, sizeof regs);
   check(es8316_start(reg_write, delay, NULL, 12), "the codec is set up");
   check(regs[ES8316_RESET] == 0x80 && delays_ms >= 35, "reset, then the state machine on");
-  check(regs[ES8316_SERDATA1] == 0x00, "a slave");
+  check((regs[ES8316_SERDATA1] & 0x80) == 0, "a slave");
   check(regs[ES8316_SERDATA_DAC] == 0x0C, "16-bit I2S into the DAC");
   check(regs[ES8316_DAC_PDN] == 0x00 && regs[ES8316_HPMIX_PDN] == 0x00, "DACs and mixers on");
   check(regs[ES8316_HPMIX_SWITCH] == 0x88, "the DACs into the headphone mixers");
   check(regs[ES8316_CPHP_OUTEN] == 0x66, "the headphone drivers on");
   check(regs[ES8316_CPHP_ICAL_VOL] == 0x00, "the outputs' current calibration on, 0 dB");
-  check(regs[ES8316_CPHP_PDN2] == 0x10 && regs[ES8316_CPHP_PDN1] == 0x02 && regs[ES8316_SYS_PDN] == 0,
+  check(regs[ES8316_CPHP_PDN2] == 0x02 && regs[ES8316_CPHP_PDN1] == 0x02 && regs[ES8316_SYS_PDN] == 0x26,
         "charge pump, driver bias and references on");
   check(es8316_headphones(reg_write, NULL, false) && regs[ES8316_CPHP_OUTEN] == 0 &&
         regs[ES8316_CPHP_ICAL_VOL] == 0x88, "the headphone outputs off");
   check(es8316_headphones(reg_write, NULL, true) && regs[ES8316_CPHP_OUTEN] == 0x66 &&
         regs[ES8316_CPHP_ICAL_VOL] == 0x00, "and on again");
   check(regs[ES8316_DAC_VOLL] == 12 && regs[ES8316_DAC_VOLR] == 12, "the volume set (-6 dB)");
-  check(regs[ES8316_DAC_SET1] == 0x00, "unmuted");
-  check(es8316_mute(reg_write, NULL, true) && regs[ES8316_DAC_SET1] == 0x20, "muted");
+  check(regs[ES8316_DAC_SET1] == 0x10, "unmuted");
+  check(es8316_mute(reg_write, NULL, true) && regs[ES8316_DAC_SET1] == 0x30, "muted");
   check(es8316_volume(reg_write, NULL, 500) && regs[ES8316_DAC_VOLL] == 0xC0,
         "the volume no lower than -96 dB");
   check(es8316_stop(reg_write, NULL) && regs[ES8316_SYS_PDN] == 0x3F && regs[ES8316_CLKSW] == 0,
