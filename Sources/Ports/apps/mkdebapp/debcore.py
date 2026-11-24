@@ -398,6 +398,27 @@ def closure(ar, roots, stop, skips, extra=()):
     return order, why
 
 
+def stops_and_skips(ar):
+    """What build()'s closure stops at and skips (for the same answer
+    elsewhere: !AppStore's sizes)."""
+    provided = set(words(os.path.join(HERE, "provided")))
+    stop = {"libc6"}
+    for so in provided:
+        if so not in CXX_SONAMES:
+            stop |= ar.sonames.get(so, set())
+    return stop, words(os.path.join(HERE, "skip"))
+
+
+def closure_size(ar, package, stop, skips):
+    """(installed KB, download bytes) of what build() would fetch for package:
+    its closure past what RiscOS-64 gives."""
+    saved = notes[:]
+    order, _ = closure(ar, [package], stop - {package}, skips)
+    del notes[len(saved):]
+    return (sum(int(ar.pk[n].get("Installed-Size", 0)) for n in order),
+            sum(int(ar.pk[n].get("Size", 0)) for n in order))
+
+
 # ---- unpacking and laying out ---------------------------------------------
 
 def resolve(root, p, depth=0):

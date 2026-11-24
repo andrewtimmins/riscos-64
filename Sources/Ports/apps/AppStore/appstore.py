@@ -155,6 +155,13 @@ def write_catalogue(ar):
             if not line.startswith("#") and "\t" in line:
                 k, v = line.rstrip("\n").split("\t", 1)
                 cats[k] = v
+    shipped = {}
+    p = os.path.join(HERE, "catalogue")
+    if os.path.exists(p):
+        for line in open(p, encoding="utf-8"):
+            f = line.rstrip("\n").split("\t")
+            if len(f) >= 6:
+                shipped[(f[0], f[1])] = (f[3], f[5])
     os.makedirs(DATA, exist_ok=True)
     skip = ("-data", "-common", "-doc", "-dbg", "-dev")
     n = 0
@@ -163,8 +170,12 @@ def write_catalogue(ar):
             fi = ar.pk.get(name)
             if not fi or name.endswith(skip) or fi.get("Section", "").endswith(("libs", "libdevel", "kernel")):
                 continue
-            f.write("%s\t%s\t%s\t%s\t%s\n" % (name, fi["Version"], cats.get(name, "Other"),
-                                               fi.get("Installed-Size", "0"), fi.get("Description", "")))
+            # The whole install's sizes, as mkappstore worked them out, while
+            # the version is the same (the closure is slow to redo here).
+            kb, dl = shipped.get((name, fi["Version"]), (fi.get("Installed-Size", "0"),
+                                                          int(fi.get("Size", 0)) // 1024))
+            f.write("%s\t%s\t%s\t%s\t%s\t%s\n" % (name, fi["Version"], cats.get(name, "Other"),
+                                                   kb, fi.get("Description", ""), dl))
             n += 1
     os.replace(CATALOGUE + ".new", CATALOGUE)
     return n
