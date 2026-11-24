@@ -15,8 +15,8 @@
    (below) and its gnu locale model reads glibc's locale_t (below).
 
    Diagnosis: DEBCOMPAT_STACKDUMP=<seconds> (or SIGRTMIN+5, kill -40)
-   prints where the main thread is; DEBCOMPAT_DLFO=1 logs each
-   _dl_find_object. */
+   prints where the main thread is; DEBCOMPAT_SEGV=1 prints where a
+   crash was (and DEBCOMPAT_MAPS=1 the task's map); DEBCOMPAT_DLFO=1 logs each _dl_find_object. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <link.h>
@@ -311,6 +311,43 @@ static void print_stack(int sig, siginfo_t *si, void *ctx) {
     fp = next;
   }
 }
+/* DEBCOMPAT_SEGV=1: a crash (SIGSEGV, SIGBUS, SIGILL, SIGTRAP) prints
+   the faulting address and the thread's stack as above, then the signal
+   is taken again with its default action (tgbm, for Chromium's early
+   SIGSEGV). */
+static void print_crash(int sig, siginfo_t *si, void *ctx) {
+  ucontext_t *u = ctx;
+  fprintf(stderr, "debcompat: signal %d at address %p\n", sig, si->si_addr);
+  for (int i = 0; i < 31; i++)
+    fprintf(stderr, "debcompat:   x%d %#llx%s", i, (unsigned long long)u->uc_mcontext.regs[i], i % 4 == 3 ? "\n" : "");
+  fprintf(stderr, "\ndebcompat:   sp %#llx\n", (unsigned long long)u->uc_mcontext.sp);
+  print_stack(sig, si, ctx);
+  if (getenv("DEBCOMPAT_MEM")) {   /* the 256 bytes from x19, often the object */
+    const unsigned char *b = (const unsigned char *)(u->uc_mcontext.regs[19] & ~15ul);
+    for (int i = 0; i < 256; i += 16) {
+      fprintf(stderr, "debcompat: %p:", (void *)(b + i));
+      for (int j = 0; j < 16; j++) fprintf(stderr, " %02x", b[i + j]);
+      fprintf(stderr, "\n");
+    }
+  }
+  if (getenv("DEBCOMPAT_MAPS")) {
+    FILE *m = fopen("/proc/self/maps", "r");
+    char l[512];
+    while (m && fgets(l, sizeof l, m)) fprintf(stderr, "debcompat: map %s", l);
+    if (m) fclose(m);
+  }
+  signal(sig, SIG_DFL);
+}
+/* ...and the program may not take those signals back (Chromium installs
+   its own handlers early): its sigaction for them changes nothing. */
+static int segv_mode;
+int sigaction(int sig, const struct sigaction *restrict sa, struct sigaction *restrict old) {
+  static int (*real)(int, const struct sigaction *, struct sigaction *);
+  if (!real) real = (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(RTLD_NEXT, "sigaction");
+  if (segv_mode > 1 && sa && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGTRAP))
+    return real(sig, 0, old);
+  return real(sig, sa, old);
+}
 static void *stackdump(void *arg) {
   sleep((unsigned)(long)arg);
   pthread_kill(main_thread, SIGRTMIN + 6);
@@ -328,6 +365,15 @@ __attribute__((constructor)) static void debcompat_init(void) {
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigaction(SIGRTMIN + 6, &sa, 0);
   }
+  if (getenv("DEBCOMPAT_SEGV")) {
+    static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = print_crash;
+    sa.sa_flags = SA_SIGINFO;
+    for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, 0);
+    segv_mode = 2;
+  }
   if (sd && atoi(sd) > 0) {
     pthread_t t;
     pthread_create(&t, 0, stackdump, (void *)(long)atoi(sd));
@@ -339,3 +385,10 @@ __attribute__((constructor)) static void debcompat_init(void) {
 double cos(double); float cosf(float);
 WEAK double cospi(double x) { return cos(3.14159265358979323846 * x); }
 WEAK float cospif(float x) { return cosf(3.14159265f * x); }
+
+/* ATK 2.52's names that Debian 13's libatk-bridge-2.0.so.0 (2.56, carried
+   by Chromium and others) imports and our ATK (2.38, !UnixGUI) lacks: no
+   help text, no text selections.  Weak, so a newer ATK wins. */
+WEAK const char *atk_object_get_help_text(void *accessible) { (void)accessible; return NULL; }
+WEAK void *atk_document_get_text_selections(void *document) { (void)document; return NULL; }
+WEAK int atk_document_set_text_selections(void *document, void *selections) { (void)document; (void)selections; return 0; }

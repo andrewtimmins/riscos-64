@@ -389,6 +389,11 @@ nomatch:
 	return (struct symdef){ 0 };
 }
 
+/* R_AARCH64_IRELATIVE (musl's elf.h has not got it): see do_irelative. */
+#ifdef __aarch64__
+#define RISCOS64_R_IRELATIVE 1032
+#endif
+
 static void do_relocs(struct dso *dso, size_t *rel, size_t rel_size, size_t stride)
 {
 	unsigned char *base = dso->base;
@@ -560,6 +565,10 @@ static void do_relocs(struct dso *dso, size_t *rel, size_t rel_size, size_t stri
 				reloc_addr[1] = tmp;
 			}
 			break;
+#ifdef RISCOS64_R_IRELATIVE
+		case RISCOS64_R_IRELATIVE:
+			continue;	/* do_irelative, once the rest is done */
+#endif
 		default:
 			error("Error relocating %s: unsupported relocation type %d",
 				dso->name, type);
@@ -568,6 +577,30 @@ static void do_relocs(struct dso *dso, size_t *rel, size_t rel_size, size_t stri
 		}
 	}
 }
+
+#ifdef RISCOS64_R_IRELATIVE
+/* RiscOS-64: glibc's GNU indirect functions (RISCOS64_R_IRELATIVE), which
+ * musl has not and Debian's Chromium uses.  Once an object's other
+ * relocations are done (so its PLT and data are as its resolvers expect,
+ * and before RELRO is made read-only), each slot gets what its resolver
+ * returns, called as glibc calls one on AArch64:
+ * resolver(AT_HWCAP | _IFUNC_ARG_HWCAP, &{ size, AT_HWCAP, AT_HWCAP2 }). */
+static size_t ldso_hwcap2;
+
+static void do_irelative(struct dso *dso, size_t *rel, size_t rel_size, size_t stride)
+{
+	static struct { unsigned long size, hwcap, hwcap2; } arg;
+	if (stride < 3) return;
+	arg.size = sizeof arg;
+	arg.hwcap = __hwcap;
+	arg.hwcap2 = ldso_hwcap2;
+	for (; rel_size; rel+=stride, rel_size-=stride*sizeof(size_t)) {
+		if (R_TYPE(rel[1]) != RISCOS64_R_IRELATIVE) continue;
+		size_t (*resolver)(unsigned long, const void *) = (void *)laddr(dso, rel[2]);
+		*(size_t *)laddr(dso, rel[0]) = resolver(__hwcap | 1UL << 62, &arg);
+	}
+}
+#endif
 
 static void do_relr_relocs(struct dso *dso, size_t *relr, size_t relr_size)
 {
@@ -1586,6 +1619,13 @@ static void reloc_all(struct dso *p)
 		do_relocs(p, laddr(p, dyn[DT_RELA]), dyn[DT_RELASZ], 3);
 		if (!DL_FDPIC)
 			do_relr_relocs(p, laddr(p, dyn[DT_RELR]), dyn[DT_RELRSZ]);
+#ifdef RISCOS64_R_IRELATIVE
+		if (p != &ldso) {
+			do_irelative(p, laddr(p, dyn[DT_JMPREL]), dyn[DT_PLTRELSZ],
+				2+(dyn[DT_PLTREL]==DT_RELA));
+			do_irelative(p, laddr(p, dyn[DT_RELA]), dyn[DT_RELASZ], 3);
+		}
+#endif
 
 		if (head != &ldso && p->relro_start != p->relro_end) {
 			long ret = __syscall(SYS_mprotect, laddr(p, p->relro_start),
@@ -1944,6 +1984,9 @@ void __dls2b(size_t *sp, size_t *auxv)
 	 * use during dynamic linking. If possible it will also serve as the
 	 * thread pointer at runtime. */
 	search_vec(auxv, &__hwcap, AT_HWCAP);
+#ifdef RISCOS64_R_IRELATIVE
+	search_vec(auxv, &ldso_hwcap2, AT_HWCAP2);
+#endif
 	libc.auxv = auxv;
 	libc.tls_size = sizeof builtin_tls;
 	libc.tls_align = tls_align;
@@ -2251,8 +2294,28 @@ void __dls3(size_t *sp, size_t *auxv)
 
 	errno = 0;
 
-	__libc_stack_end = argv-1;      /* RiscOS-64: argc's address, as glibc's */
-	CRTJMP((void *)aux[AT_ENTRY], argv-1);
+	/* RiscOS-64: run as a command, the loader drops its own arguments
+	 * by moving argv up a word each, and the program's stack pointer
+	 * (argc's address) can then be 8 bytes off 16.  musl's _start
+	 * realigns it; glibc's (Debian's programs) does not, and AArch64
+	 * code built for a 16-aligned stack goes wrong without a fault
+	 * (Chromium's ORR of an offset into a stack address).  So argc, argv,
+	 * the environment and the auxiliary vector are moved down a word,
+	 * over the slot the dropped argument left; __libc_start_main finds
+	 * the environment and auxv again from argv. */
+	size_t *start_sp = (size_t *)(argv-1);
+	if ((uintptr_t)start_sp & 15) {
+		size_t *end = (size_t *)(argv + (size_t)argv[-1] + 1);
+		while (*end) end++;		/* the environment's NULL */
+		end++;
+		while (end[0] != AT_NULL) end += 2;
+		end += 2;			/* past AT_NULL */
+		memmove(start_sp-1, start_sp, (end-start_sp)*sizeof(size_t));
+		start_sp--;
+	}
+
+	__libc_stack_end = start_sp;    /* RiscOS-64: argc's address, as glibc's */
+	CRTJMP((void *)aux[AT_ENTRY], start_sp);
 	for(;;);
 }
 

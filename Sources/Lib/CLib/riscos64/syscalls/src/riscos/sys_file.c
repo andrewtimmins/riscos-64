@@ -157,6 +157,53 @@ static long proc_fd_of(const char *name)
 	return *p == '\0' ? n : -1;
 }
 
+/* Descriptors made read-only by a reopen of /proc/self/fd/<n> (open_at,
+ * below), which the kernel gives as another descriptor on the same open
+ * file, whose access is the original's.  Chromium makes the read-only half
+ * of its shared memory regions this way and checks that F_GETFL says
+ * O_RDONLY (PlatformSharedMemoryRegion, a CHECK: tgbm, 24/11/2026); so
+ * F_GETFL says so, and a write through one is refused (EBADF) as Linux's
+ * would be.  Kept in the task's memory only: an exec forgets them (a
+ * kernel reopen is the whole answer).  dup carries a mark, close drops it. */
+#define RDONLY_MAX 64
+static int rdonly[RDONLY_MAX];		/* descriptor + 1, or 0 */
+static volatile int rdonly_lock, rdonly_count;
+
+static int rdonly_find(long fd)
+{
+	for (int i = 0; i < RDONLY_MAX; i++)
+		if (rdonly[i] == (int)fd + 1) return i;
+	return -1;
+}
+
+static void rdonly_set(long fd, int on)
+{
+	int i;
+
+	if (!on && __atomic_load_n(&rdonly_count, __ATOMIC_RELAXED) == 0) return;
+	while (__atomic_exchange_n(&rdonly_lock, 1, __ATOMIC_ACQUIRE)) ;
+	i = rdonly_find(fd);
+	if (on && i < 0 && (i = rdonly_find(-1)) >= 0) {
+		rdonly[i] = (int)fd + 1;
+		rdonly_count++;
+	} else if (!on && i >= 0) {
+		rdonly[i] = 0;
+		rdonly_count--;
+	}
+	__atomic_store_n(&rdonly_lock, 0, __ATOMIC_RELEASE);
+}
+
+static int rdonly_is(long fd)
+{
+	int i;
+
+	if (__atomic_load_n(&rdonly_count, __ATOMIC_RELAXED) == 0) return 0;
+	while (__atomic_exchange_n(&rdonly_lock, 1, __ATOMIC_ACQUIRE)) ;
+	i = rdonly_find(fd);
+	__atomic_store_n(&rdonly_lock, 0, __ATOMIC_RELEASE);
+	return i >= 0;
+}
+
 static long open_at(long dirfd, const char *name, long flags, long mode)
 {
 	long r[10], e, n;
@@ -174,8 +221,11 @@ static long open_at(long dirfd, const char *name, long flags, long mode)
 	 * near as the kernel has to Linux's reopen.  Firefox makes the
 	 * read-only copy of a sealed memfd this way (shared memory for its
 	 * content processes, the JS self-hosted code among it). */
-	if (e == -ENOENT && (n = proc_fd_of(name)) >= 0 && !(flags & (O_CREAT | O_DIRECTORY)))
-		return duplicate(n, -1, 0, flags & O_CLOEXEC);
+	if (e == -ENOENT && (n = proc_fd_of(name)) >= 0 && !(flags & (O_CREAT | O_DIRECTORY))) {
+		long d = duplicate(n, -1, 0, flags & O_CLOEXEC);
+		if (d >= 0 && (flags & O_ACCMODE) == O_RDONLY) rdonly_set(d, 1);
+		return d;
+	}
 	return e;
 }
 
@@ -242,6 +292,8 @@ static long rw(long fd, int write, void *buffer, size_t length)
 {
 	long r[10], e;
 
+	if (write && rdonly_is(fd)) return -EBADF;
+
 	__riscos_regs(r);
 	r[0] = write ? D_WRITE : D_READ; r[1] = fd; r[2] = (long)buffer; r[3] = (long)length;
 	if ((e = call(OS_Descriptor, r)) < 0) {
@@ -307,6 +359,7 @@ static long duplicate(long fd, long to, long least, long flags)
 
 	if ((e = descriptor(D_DUPLICATE, fd, to, least, &made)) < 0) return e;
 	if (flags & O_CLOEXEC) (void)descriptor(D_CONTROL, made, 1, 1, NULL);
+	rdonly_set(made, rdonly_is(fd));
 	return made;
 }
 
@@ -324,6 +377,7 @@ static long control(long fd, long command, long argument)
 		return descriptor(D_CONTROL, fd, 1, (argument & FD_CLOEXEC) ? 1 : 0, NULL);
 	case F_GETFL:
 		if ((e = descriptor(D_CONTROL, fd, 2, 0, &answer)) < 0) return e;
+		if (rdonly_is(fd)) answer = (answer & ~O_ACCMODE) | O_RDONLY;
 		return answer & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC | O_NOCTTY);
 	case F_SETFL:
 		/* O_APPEND and O_NONBLOCK, the open file's (OS_Descriptor 5's
@@ -595,6 +649,7 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		if ((err = descriptor(D_SEEK, a, b, c, &made)) < 0) return err;
 		return made;
 	case SYS_close:
+		rdonly_set(a, 0);
 		return descriptor(D_CLOSE, a, 0, 0, NULL);
 	case SYS_dup:
 		return duplicate(a, -1, 0, 0);
