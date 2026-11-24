@@ -60,6 +60,21 @@
 #define RISCOS_V3D_SOURCE 0x81C80
 #define V3D_DRM           0x81C8E
 
+/* The Panfrost module's (the Mali GPU's, 24/11/2026): the same interface
+ * in its own chunk, &82080.  A GPU driver module's DRM SWI is its chunk
+ * plus &E and its errors its chunk plus Linux's errno, so the descriptor's
+ * source names the SWI (riscos_drm_swi). */
+#define RISCOS_PANFROST_SOURCE 0x82080
+#define PANFROST_DRM           0x8208E
+#define RISCOS_DRM_SWI_OFFSET  0xE
+
+/* The DRM SWI for descriptors of source, or 0 if it is no GPU driver's. */
+static inline unsigned long riscos_drm_swi(long source)
+{
+	return source == RISCOS_V3D_SOURCE || source == RISCOS_PANFROST_SOURCE
+	       ? (unsigned long)source + RISCOS_DRM_SWI_OFFSET : 0;
+}
+
 /* Issues SWI number with R0 to R9 in and out of r; returns the flags. */
 hidden unsigned long __riscos_swi(unsigned long number, long r[10]);
 

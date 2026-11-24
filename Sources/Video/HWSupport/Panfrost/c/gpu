@@ -1,0 +1,591 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The GPU itself: its start (reset, cores powered, the MMU's address
+ * space 0 on the module's page tables), the job queue, the interrupts and
+ * the faults.  RiscOS-64's own code; the sequences are those a Midgard
+ * GPU asks of any driver (the facts behind Linux's panfrost driver,
+ * drivers/gpu/drm/panfrost, read for them only; nothing copied).
+ *
+ *   - Jobs run one at a time, in the order given, whatever their slot
+ *     (fragment jobs on slot 0, the rest on slot 1, as Mesa expects).
+ *     Linux runs both slots at once and orders them by the BOs' fences;
+ *     one at a time needs no fences between jobs (a fragment job always
+ *     follows the vertex and tiler jobs it reads), makes every wait a
+ *     sequence number, and costs the overlap of two jobs.
+ *   - Each job starts with the GPU's caches cleaned and invalidated and
+ *     ends with them cleaned and invalidated (JS_CONFIG), so what the CPU
+ *     wrote (uncached, drained by a DSB before the start) is what the GPU
+ *     reads, and what the GPU wrote is in memory when the job ends.
+ *   - A job that faults, or runs longer than JOB_TIMEOUT_NS, ends with an
+ *     error, and the GPU is reset and started again before the next job.
+ *   - An MMU fault inside a heap BO maps the 2 MB piece faulted on (c.mem)
+ *     in the fault worker, which then lets the GPU go on; any other fault
+ *     is logged and the job is stopped.
+ *
+ * The interrupts (three devices: job, MMU, GPU) are claimed with
+ * OS_ClaimDeviceVector; their handler only reads, acknowledges and wakes
+ * the workers (c.module). */
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "panfrost.h"
+#include "mali.h"
+
+#define QUEUE           128u
+#define JOB_TIMEOUT_NS  3000000000LL
+#define STATUS_TIMEOUT  0x10000u          /* ours: the job ran too long */
+
+typedef struct {
+	uint64_t       seqno, jc, started;
+	uint32_t       reqs, count, status;
+	struct pf_bo **bos;
+} job_t;
+
+pf_features_t      pf_features;
+volatile uint32_t  pf_done_word;
+
+static volatile uint32_t *regs;
+static bool        started;
+static spinlock_t  job_lock;
+static job_t       queue[QUEUE];          /* queue[q_head] runs when running */
+static unsigned    q_head, q_count;
+static job_t       done[QUEUE];
+static unsigned    d_head, d_count;
+static bool        running;
+static uint64_t    next_seqno = 1;
+static volatile uint64_t completed;
+static uint32_t    last_status;
+static uint64_t    jobs_done, jobs_failed, resets, faults_grown, faults_bad, irqs[3];
+static volatile uint32_t mmu_pending;
+static bool        reset_wanted;
+static struct mutex reset_lock;
+
+static inline uint32_t rd(uint32_t off)
+{
+	return regs[off / 4u];
+}
+
+static inline void wr(uint32_t off, uint32_t v)
+{
+	regs[off / 4u] = v;
+}
+
+static bool wait_bits(uint32_t off, uint32_t mask, uint32_t want, unsigned us)
+{
+	for (unsigned i = 0; i < us; i += 10u) {
+		if ((rd(off) & mask) == want)
+			return true;
+		pf_delay_us(10);
+	}
+	return (rd(off) & mask) == want;
+}
+
+/* --- the MMU ---------------------------------------------------------------------------- */
+
+static bool as_wait(void)
+{
+	return wait_bits(AS_STATUS(0), AS_STATUS_ACTIVE, 0, 100000u);
+}
+
+static void as_command(uint32_t cmd)
+{
+	(void)as_wait();
+	wr(AS_COMMAND(0), cmd);
+}
+
+/* The lock region for [va, va + length): its size as log2 less 1 in the
+ * low six bits (at least 32 KB), its base aligned to that size. */
+static void as_lock(uint64_t va, uint64_t length)
+{
+	uint64_t end = va + length, x = va ^ (end - 1u), region;
+	unsigned width = 64u - (unsigned)__builtin_clzll(x | 1u);
+
+	if (width < 15u)
+		width = 15u;
+	width -= 1u;
+	region = (va & ~((1ull << width) - 1u)) | width;
+	wr(AS_LOCKADDR_LO(0), (uint32_t)region);
+	wr(AS_LOCKADDR_HI(0), (uint32_t)(region >> 32));
+	as_command(AS_CMD_LOCK);
+}
+
+/* Entries for [va, va + length) changed: the GPU's walk caches flushed. */
+void pf_gpu_mmu_flush(uint64_t va, uint64_t length);
+void pf_gpu_mmu_flush(uint64_t va, uint64_t length)
+{
+	if (!started || length == 0)
+		return;
+	mutex_lock(&reset_lock);
+	as_lock(va, length);
+	as_command(AS_CMD_FLUSH_PT);
+	(void)as_wait();
+	mutex_unlock(&reset_lock);
+}
+
+static void as_enable(void)
+{
+	uint64_t transtab = pf_pt_base() | TRANSTAB_ADRMODE_TABLE | TRANSTAB_READ_INNER;
+
+	as_lock(0, PF_VA_END);
+	as_command(AS_CMD_FLUSH_MEM);
+	(void)as_wait();
+	wr(AS_TRANSTAB_LO(0), (uint32_t)transtab);
+	wr(AS_TRANSTAB_HI(0), (uint32_t)(transtab >> 32));
+	wr(AS_MEMATTR_LO(0), (uint32_t)MEMATTR_VALUE);
+	wr(AS_MEMATTR_HI(0), (uint32_t)(MEMATTR_VALUE >> 32));
+	as_command(AS_CMD_UPDATE);
+	(void)as_wait();
+}
+
+/* --- reset and power ----------------------------------------------------------------- */
+
+static bool power_cores(void)
+{
+	uint32_t l2 = (uint32_t)pf_features.l2_present, sh = (uint32_t)pf_features.shader_present;
+	uint32_t ti = (uint32_t)pf_features.tiler_present;
+	bool     ok;
+
+	wr(GPU_L2_PWRON_LO, l2);
+	wr(GPU_L2_PWRON_HI, (uint32_t)(pf_features.l2_present >> 32));
+	ok = wait_bits(GPU_L2_READY_LO, l2, l2, 20000u);
+	wr(GPU_SHADER_PWRON_LO, sh);
+	wr(GPU_SHADER_PWRON_HI, (uint32_t)(pf_features.shader_present >> 32));
+	wr(GPU_TILER_PWRON_LO, ti);
+	wr(GPU_TILER_PWRON_HI, (uint32_t)(pf_features.tiler_present >> 32));
+	ok = wait_bits(GPU_SHADER_READY_LO, sh, sh, 20000u) && ok;
+	ok = wait_bits(GPU_TILER_READY_LO, ti, ti, 20000u) && ok;
+	return ok;
+}
+
+/* Soft reset (hard if that does not finish), cores on, the address space
+ * and the interrupts set again.  Interrupts from the GPU stay off until
+ * the end. */
+static bool reset_and_start(void)
+{
+	bool ok;
+
+	wr(GPU_INT_MASK, 0);
+	wr(JOB_INT_MASK, 0);
+	wr(MMU_INT_MASK, 0);
+	wr(GPU_INT_CLEAR, 0xFFFFFFFFu);
+	wr(GPU_CMD, GPU_CMD_SOFT_RESET);
+	if (!wait_bits(GPU_INT_RAWSTAT, GPU_IRQ_RESET_DONE, GPU_IRQ_RESET_DONE, 100000u)) {
+		pf_log("Panfrost: soft reset did not finish; hard reset");
+		wr(GPU_CMD, GPU_CMD_HARD_RESET);
+		if (!wait_bits(GPU_INT_RAWSTAT, GPU_IRQ_RESET_DONE, GPU_IRQ_RESET_DONE, 100000u)) {
+			pf_log("Panfrost: hard reset did not finish either");
+			return false;
+		}
+	}
+	wr(GPU_INT_CLEAR, 0xFFFFFFFFu);
+	ok = power_cores();
+	if (!ok)
+		pf_log("Panfrost: cores not all ready: L2 &%08X/&%08X, shaders &%08X/&%08X, "
+		       "tiler &%08X/&%08X", (unsigned)rd(GPU_L2_READY_LO),
+		       (unsigned)pf_features.l2_present, (unsigned)rd(GPU_SHADER_READY_LO),
+		       (unsigned)pf_features.shader_present, (unsigned)rd(GPU_TILER_READY_LO),
+		       (unsigned)pf_features.tiler_present);
+	as_enable();
+	wr(MMU_INT_CLEAR, 0xFFFFFFFFu);
+	wr(MMU_INT_MASK, MMU_IRQ_FAULT(0) | MMU_IRQ_BUS(0));
+	wr(JOB_INT_CLEAR, 0xFFFFFFFFu);
+	wr(JOB_INT_MASK, JOB_IRQ_DONE(0) | JOB_IRQ_DONE(1) | JOB_IRQ_FAIL(0) | JOB_IRQ_FAIL(1));
+	wr(GPU_INT_MASK, GPU_IRQ_FAULT | GPU_IRQ_MULTIPLE_FAULT);
+	return ok;
+}
+
+static void read_features(void)
+{
+	pf_features_t *f = &pf_features;
+
+	f->gpu_id = rd(GPU_ID);
+	f->l2_features = rd(GPU_L2_FEATURES);
+	f->core_features = rd(GPU_CORE_FEATURES);
+	f->tiler_features = rd(GPU_TILER_FEATURES);
+	f->mem_features = rd(GPU_MEM_FEATURES);
+	f->mmu_features = rd(GPU_MMU_FEATURES);
+	f->as_present = rd(GPU_AS_PRESENT);
+	f->js_present = rd(GPU_JS_PRESENT);
+	f->thread_max_threads = rd(GPU_THREAD_MAX_THREADS);
+	f->thread_max_wg = rd(GPU_THREAD_MAX_WG);
+	f->thread_max_barrier = rd(GPU_THREAD_MAX_BARRIER);
+	f->thread_features = rd(GPU_THREAD_FEATURES);
+	f->coherency_features = rd(GPU_COHERENCY_FEATURES);
+	for (unsigned i = 0; i < 4; i++)
+		f->texture_features[i] = rd(GPU_TEXTURE_FEATURES(i));
+	for (unsigned i = 0; i < 16; i++)
+		f->js_features[i] = rd(GPU_JS_FEATURES(i));
+	f->shader_present = rd(GPU_SHADER_PRESENT_LO) | (uint64_t)rd(GPU_SHADER_PRESENT_HI) << 32;
+	f->tiler_present = rd(GPU_TILER_PRESENT_LO) | (uint64_t)rd(GPU_TILER_PRESENT_HI) << 32;
+	f->l2_present = rd(GPU_L2_PRESENT_LO) | (uint64_t)rd(GPU_L2_PRESENT_HI) << 32;
+}
+
+bool pf_gpu_start(uint64_t base, uint32_t length, void *pw)
+{
+	long mapped = 0;
+
+	(void)pw;
+	if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)base, (long)length, &mapped) != NULL ||
+	    mapped == 0) {
+		pf_log("Panfrost: the registers at &%lX could not be mapped", (unsigned long)base);
+		return false;
+	}
+	regs = (volatile uint32_t *)(uintptr_t)mapped;
+	read_features();
+	pf_log("Panfrost: GPU_ID &%08X (product &%04X, r%up%u), shaders &%llX, tiler &%llX, "
+	       "L2 &%llX, AS &%X, JS &%X, MMU features &%08X",
+	       (unsigned)pf_features.gpu_id, (unsigned)(pf_features.gpu_id >> 16),
+	       (unsigned)((pf_features.gpu_id >> 12) & 15u), (unsigned)((pf_features.gpu_id >> 4) & 255u),
+	       (unsigned long long)pf_features.shader_present,
+	       (unsigned long long)pf_features.tiler_present, (unsigned long long)pf_features.l2_present,
+	       (unsigned)pf_features.as_present, (unsigned)pf_features.js_present,
+	       (unsigned)pf_features.mmu_features);
+	if (pf_features.gpu_id == 0 || pf_features.gpu_id == 0xFFFFFFFFu ||
+	    (pf_features.as_present & 1u) == 0 || (pf_features.js_present & 3u) != 3u) {
+		pf_log("Panfrost: not a GPU this driver can use");
+		regs = NULL;
+		return false;
+	}
+	started = true;
+	if (!reset_and_start())
+		pf_log("Panfrost: the GPU did not start cleanly; jobs may fail");
+	return true;
+}
+
+void pf_gpu_stop(void)
+{
+	if (!started)
+		return;
+	wr(GPU_INT_MASK, 0);
+	wr(JOB_INT_MASK, 0);
+	wr(MMU_INT_MASK, 0);
+	started = false;
+}
+
+bool pf_gpu_running(void)
+{
+	return started;
+}
+
+/* --- the job queue ---------------------------------------------------------------------- */
+
+static void hw_start(job_t *j)
+{
+	unsigned slot = (j->reqs & 1u) != 0 ? 0u : 1u;        /* PANFROST_JD_REQ_FS */
+	uint32_t cfg = JS_CFG_THREAD_PRI(8) | JS_CFG_START_FLUSH_CI | JS_CFG_END_FLUSH_CI | 0u;
+
+	__asm__ volatile("dsb sy" ::: "memory");
+	wr(JS_HEAD_NEXT_LO(slot), (uint32_t)j->jc);
+	wr(JS_HEAD_NEXT_HI(slot), (uint32_t)(j->jc >> 32));
+	wr(JS_AFFINITY_NEXT_LO(slot), (uint32_t)pf_features.shader_present);
+	wr(JS_AFFINITY_NEXT_HI(slot), (uint32_t)(pf_features.shader_present >> 32));
+	wr(JS_CONFIG_NEXT(slot), cfg);
+	wr(JS_COMMAND_NEXT(slot), JS_CMD_START);
+	j->started = pf_now_ns();
+	running = true;
+}
+
+/* The running job ended with status (job_lock held): to the done ring,
+ * and the next started unless a reset is wanted first. */
+static void finish_running(uint32_t status)
+{
+	job_t *j = &queue[q_head];
+
+	j->status = status;
+	last_status = status;
+	if (status == JS_STATUS_DONE)
+		jobs_done++;
+	else
+		jobs_failed++;
+	done[(d_head + d_count) % QUEUE] = *j;
+	d_count++;
+	q_head = (q_head + 1u) % QUEUE;
+	q_count--;
+	running = false;
+	__atomic_store_n(&completed, j->seqno, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&pf_done_word, 1u, __ATOMIC_RELEASE);
+	if (status != JS_STATUS_DONE)
+		reset_wanted = true;
+	else if (q_count != 0)
+		hw_start(&queue[q_head]);
+}
+
+uint64_t pf_completed(void)
+{
+	return __atomic_load_n(&completed, __ATOMIC_ACQUIRE);
+}
+
+uint32_t pf_job_status(uint64_t seqno)
+{
+	(void)seqno;
+	return last_status;
+}
+
+static void reset_if_wanted(void);
+
+uint64_t pf_submit(uint64_t jc, uint32_t reqs, struct pf_bo **bos, uint32_t count, int *err)
+{
+	uint64_t seqno = 0;
+
+	if (!started) {
+		*err = -ENODEV;
+		return 0;
+	}
+	for (unsigned tries = 0;; tries++) {
+		uint32_t w = __atomic_load_n(&pf_done_word, __ATOMIC_ACQUIRE);
+
+		reset_if_wanted();
+		spin_lock(&job_lock);
+		if (q_count + d_count < QUEUE) {
+			job_t *j = &queue[(q_head + q_count) % QUEUE];
+
+			seqno = next_seqno++;
+			*j = (job_t){ .seqno = seqno, .jc = jc, .reqs = reqs, .count = count,
+				      .bos = bos };
+			for (uint32_t i = 0; i < count; i++)
+				bos[i]->last_seqno = seqno;
+			q_count++;
+			if (!running && !reset_wanted)
+				hw_start(j);
+			spin_unlock(&job_lock);
+			return seqno;
+		}
+		spin_unlock(&job_lock);
+		pf_worker_wake(pf_done_worker);
+		if (tries > 100) {
+			*err = -EBUSY;
+			return 0;
+		}
+		pf_futex_wait(&pf_done_word, w, 50000000L);
+	}
+}
+
+/* The GPU reset and started again, and the queue's next job started:
+ * after a job that failed or ran too long.  Never at interrupt time. */
+static void reset_if_wanted(void)
+{
+	bool want;
+
+	spin_lock(&job_lock);
+	if (running && pf_now_ns() - queue[q_head].started > (uint64_t)JOB_TIMEOUT_NS) {
+		unsigned slot = (queue[q_head].reqs & 1u) != 0 ? 0u : 1u;
+
+		pf_log("Panfrost: job %llu (chain &%08llX, slot %u) ran over %lld ms: JS_STATUS &%X, "
+		       "head &%08X; stopped", (unsigned long long)queue[q_head].seqno,
+		       (unsigned long long)queue[q_head].jc, slot, JOB_TIMEOUT_NS / 1000000LL,
+		       (unsigned)rd(JS_STATUS(slot)), (unsigned)rd(JS_HEAD_LO(slot)));
+		wr(JS_COMMAND(slot), JS_CMD_HARD_STOP);
+		finish_running(STATUS_TIMEOUT);
+	}
+	want = reset_wanted;
+	spin_unlock(&job_lock);
+	if (!want)
+		return;
+	pf_futex_wake(&pf_done_word);
+	pf_worker_wake(pf_done_worker);
+	mutex_lock(&reset_lock);
+	spin_lock(&job_lock);
+	want = reset_wanted && !running;
+	reset_wanted = false;
+	spin_unlock(&job_lock);
+	if (want) {
+		resets++;
+		pf_log("Panfrost: GPU reset (%llu so far)", (unsigned long long)resets);
+		(void)reset_and_start();
+		spin_lock(&job_lock);
+		if (!running && q_count != 0)
+			hw_start(&queue[q_head]);
+		spin_unlock(&job_lock);
+	}
+	mutex_unlock(&reset_lock);
+}
+
+int pf_wait_seqno(uint64_t seqno, int64_t deadline)
+{
+	for (;;) {
+		uint32_t w = __atomic_load_n(&pf_done_word, __ATOMIC_ACQUIRE);
+		int64_t  now, left;
+
+		if (pf_completed() >= seqno)
+			return 0;
+		reset_if_wanted();
+		if (pf_completed() >= seqno)
+			return 0;
+		now = (int64_t)pf_now_ns();
+		if (deadline <= now)
+			return -ETIMEDOUT;
+		left = deadline - now;
+		pf_futex_wait(&pf_done_word, w, left < 100000000LL ? left : 100000000LL);
+	}
+}
+
+/* The done worker: the BOs ended jobs held, let go; and anything polling
+ * a sync file told. */
+void pf_gpu_done_work(void)
+{
+	for (;;) {
+		job_t j;
+		bool  any = false;
+
+		spin_lock(&job_lock);
+		if (d_count != 0) {
+			j = done[d_head];
+			d_head = (d_head + 1u) % QUEUE;
+			d_count--;
+			any = true;
+		}
+		spin_unlock(&job_lock);
+		if (!any)
+			break;
+		if (j.status != JS_STATUS_DONE)
+			pf_log("Panfrost: job %llu (chain &%08llX%s) ended with status &%X",
+			       (unsigned long long)j.seqno, (unsigned long long)j.jc,
+			       (j.reqs & 1u) ? ", fragment" : "", (unsigned)j.status);
+		for (uint32_t i = 0; i < j.count; i++)
+			pf_bo_put(j.bos[i]);
+		free(j.bos);
+	}
+	reset_if_wanted();
+	(void)_swix(OS_Descriptor, _IN(0), 21L);       /* Changed: sync files may be ready */
+}
+
+/* --- interrupts and faults ----------------------------------------------------------- */
+
+void pf_gpu_irq(int which)
+{
+	if (!started)
+		return;
+	irqs[which]++;
+	if (which == 0) {
+		uint32_t stat = rd(JOB_INT_STAT);
+
+		if (stat == 0)
+			return;
+		wr(JOB_INT_CLEAR, stat);
+		spin_lock(&job_lock);
+		if (running) {
+			unsigned slot = (queue[q_head].reqs & 1u) != 0 ? 0u : 1u;
+
+			if ((stat & JOB_IRQ_FAIL(slot)) != 0)
+				finish_running(rd(JS_STATUS(slot)));
+			else if ((stat & JOB_IRQ_DONE(slot)) != 0)
+				finish_running(JS_STATUS_DONE);
+		}
+		spin_unlock(&job_lock);
+		pf_futex_wake(&pf_done_word);
+		pf_worker_wake(pf_done_worker);
+	} else if (which == 1) {
+		uint32_t stat = rd(MMU_INT_STAT);
+
+		if (stat == 0)
+			return;
+		/* Masked until the fault worker has dealt with it. */
+		wr(MMU_INT_MASK, 0);
+		__atomic_or_fetch(&mmu_pending, stat, __ATOMIC_ACQ_REL);
+		pf_worker_wake(pf_fault_worker);
+	} else {
+		uint32_t stat = rd(GPU_INT_STAT);
+
+		if (stat == 0)
+			return;
+		wr(GPU_INT_CLEAR, stat);
+		if ((stat & (GPU_IRQ_FAULT | GPU_IRQ_MULTIPLE_FAULT)) != 0)
+			pf_log("Panfrost: GPU fault: status &%08X at &%08X%08X",
+			       (unsigned)rd(GPU_FAULT_STATUS), (unsigned)rd(GPU_FAULT_ADDR_HI),
+			       (unsigned)rd(GPU_FAULT_ADDR_LO));
+	}
+}
+
+/* The fault worker: a fault in a heap BO mapped and the GPU let go on;
+ * any other logged, the job stopped and the GPU reset. */
+void pf_gpu_fault_work(void)
+{
+	uint32_t stat = __atomic_exchange_n(&mmu_pending, 0u, __ATOMIC_ACQ_REL);
+	bool     bad = false;
+
+	if (stat == 0 || !started)
+		return;
+	if ((stat & MMU_IRQ_FAULT(0)) != 0) {
+		uint32_t fs = rd(AS_FAULTSTATUS(0));
+		uint64_t va = rd(AS_FAULTADDR_LO(0)) | (uint64_t)rd(AS_FAULTADDR_HI(0)) << 32;
+
+		/* Translation faults are exception types &C0 to &C7. */
+		if ((fs & 0xF8u) == 0xC0u && pf_heap_fault(va)) {
+			faults_grown++;
+			pf_gpu_mmu_flush(va & ~(PF_CHUNK_2M - 1u), PF_CHUNK_2M);
+		} else {
+			faults_bad++;
+			bad = true;
+			pf_log("Panfrost: GPU page fault at &%08llX: status &%08X (%s, access %u)",
+			       (unsigned long long)va, (unsigned)fs,
+			       (fs & 0xF8u) == 0xC0u ? "translation" :
+			       (fs & 0xF8u) == 0xC8u ? "permission" :
+			       (fs & 0xF8u) == 0xD0u ? "transtab bus fault" :
+			       (fs & 0xF8u) == 0xD8u ? "access flag" : "other",
+			       (unsigned)((fs >> 8) & 3u));
+		}
+	}
+	if ((stat & MMU_IRQ_BUS(0)) != 0) {
+		bad = true;
+		pf_log("Panfrost: GPU bus fault: status &%08X", (unsigned)rd(AS_FAULTSTATUS(0)));
+	}
+	wr(MMU_INT_CLEAR, stat);
+	if (bad) {
+		spin_lock(&job_lock);
+		if (running) {
+			unsigned slot = (queue[q_head].reqs & 1u) != 0 ? 0u : 1u;
+
+			wr(JS_COMMAND(slot), JS_CMD_HARD_STOP);
+			finish_running(0xC0u);
+		}
+		spin_unlock(&job_lock);
+		pf_futex_wake(&pf_done_word);
+		pf_worker_wake(pf_done_worker);
+	}
+	wr(MMU_INT_MASK, MMU_IRQ_FAULT(0) | MMU_IRQ_BUS(0));
+}
+
+void pf_gpu_info(void (*out)(const char *line))
+{
+	char line[240];
+
+	if (!started) {
+		out("Panfrost: the GPU is not started (*PanfrostLog says why)");
+		return;
+	}
+	snprintf(line, sizeof line,
+		 "Panfrost: GPU_ID &%08X, shaders &%llX, L2 ready &%08X, shaders ready &%08X, "
+		 "tiler ready &%08X, GPU status &%08X",
+		 (unsigned)pf_features.gpu_id, (unsigned long long)pf_features.shader_present,
+		 (unsigned)rd(GPU_L2_READY_LO), (unsigned)rd(GPU_SHADER_READY_LO),
+		 (unsigned)rd(GPU_TILER_READY_LO), (unsigned)rd(GPU_STATUS));
+	out(line);
+	snprintf(line, sizeof line,
+		 "  jobs submitted %llu, done %llu, failed %llu; queued %u; resets %llu; heap faults "
+		 "grown %llu, other faults %llu; interrupts job %llu, MMU %llu, GPU %llu",
+		 (unsigned long long)(next_seqno - 1u), (unsigned long long)jobs_done,
+		 (unsigned long long)jobs_failed, q_count, (unsigned long long)resets,
+		 (unsigned long long)faults_grown, (unsigned long long)faults_bad,
+		 (unsigned long long)irqs[0], (unsigned long long)irqs[1], (unsigned long long)irqs[2]);
+	out(line);
+	snprintf(line, sizeof line, "  JS0 status &%X head &%08X, JS1 status &%X head &%08X, "
+		 "AS0 status &%X fault &%08X", (unsigned)rd(JS_STATUS(0)), (unsigned)rd(JS_HEAD_LO(0)),
+		 (unsigned)rd(JS_STATUS(1)), (unsigned)rd(JS_HEAD_LO(1)), (unsigned)rd(AS_STATUS(0)),
+		 (unsigned)rd(AS_FAULTSTATUS(0)));
+	out(line);
+}

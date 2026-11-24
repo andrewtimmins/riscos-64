@@ -379,16 +379,17 @@ static long io_control(long fd, unsigned long request, void *arg)
 		/* Its foreground group, for its own session only (5). */
 		return descriptor(D_TERMINAL, fd, 5, *(int *)arg, NULL);
 	default: {
-		/* A DRM device's (the V3D module's): the request and its block
-		 * as they are, Linux's (V3D_DRM 0).  Anything else knows no
-		 * other request. */
+		/* A DRM device's (the V3D module's or the Panfrost module's):
+		 * the request and its block as they are, Linux's (the
+		 * module's DRM SWI 0).  Anything else knows no other request. */
 		long r[10];
+		unsigned long swi;
 		if ((h = __riscos_socket_handle(fd, &source)) < 0)
 			return h == -ENOTSOCK ? -ENOTTY : h;
-		if (source != RISCOS_V3D_SOURCE) return -ENOTTY;
+		if ((swi = riscos_drm_swi(source)) == 0) return -ENOTTY;
 		__riscos_regs(r);
 		r[0] = 0; r[1] = h; r[2] = (long)(unsigned)request; r[3] = (long)arg;
-		return __riscos_call(V3D_DRM, r);
+		return __riscos_call(swi, r);
 	}
 	}
 }

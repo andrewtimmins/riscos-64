@@ -1,0 +1,590 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Panfrost: an Arm Mali Midgard GPU as the DRM render node Mesa's
+ * panfrost Gallium driver uses (Doc.Plans.GPU), as the V3D module is the
+ * VideoCore IV's for vc4.  RiscOS-64's own code, general: what is the
+ * board's (where the GPU is, its interrupts, its power domain, clocks and
+ * rate) comes from the HAL (HAL_GPU, entry 145; the RK3399's in
+ * HAL.HAL_RK3399 c.gpu).
+ *
+ * The SWIs (chunk &82080), at the offsets V3D's have (cmhg.PanfrostHdr):
+ *
+ *   &82080 Panfrost_GetParam   R0 0, R1 param (PANFROST_PARAM_*) -> R0 value
+ *                              (param 0 is the product id: non-zero says
+ *                              there is a GPU, as V3D_GetParam's IDENT0)
+ *   &82089 Panfrost_SelfTest   -> R0 checks passed, R1 failed
+ *   &8208A Panfrost_ExportBO   R0 0, R1 a DRM handle of the caller's task's
+ *                              last DRM file... not offered: R1 is taken
+ *                              as a BO's global name already (FLINK), and
+ *                              returned
+ *   &8208B Panfrost_OpenBO     R0 bit 0 (must be 1: a module's reference),
+ *                              R1 a global name -> R0 the reference, R1 the
+ *                              address (the shared space), R2 the physical
+ *                              address, R3 the size
+ *   &8208C Panfrost_CloseBO    R0 1, R1 the reference
+ *   &8208E Panfrost_DRM        /dev/dri/renderD128 (c.drm)
+ *
+ * Errors are &82080 plus Linux's errno, with the driver's last log line.
+ *
+ * Starting: HAL_GPU says where and powers it; the memory (c.mem); the
+ * workers; the three interrupts claimed; the GPU reset and started
+ * (c.gpu); the render node (c.drm); the self-test in its worker, as the
+ * V3D module's (a ROM module's initialisation holds the RISC OS lock,
+ * which the interrupt handler needs). */
+
+#include <stdarg.h>
+
+#include "kernel.h"
+#include "services.h"
+#include "swis.h"
+
+#include "panfrost.h"
+#include "mali.h"
+#include "PanfrostHdr.h"
+
+#define EntryNo_HAL_IRQEnable  1
+#define EntryNo_HAL_IRQDisable 2
+#define EntryNo_HAL_IRQClear   3
+#define EntryNo_HAL_GPU        145
+#define HAL_GPU_MALI_MIDGARD   1u
+#define REFS                   256u
+#define DEFERRED               1024u
+#define GPU_WORKER_LEVEL       5L
+
+typedef struct {                           /* Kernel h.halapi hal_gpu_t */
+	uint32_t kind, length;
+	uint64_t base;
+	int32_t  irq_job, irq_mmu, irq_gpu;
+	uint32_t max_address, clock_hz, reserved;
+	char     name[24];
+} gpu_info_t;
+
+void           *pf_private_word;
+uint32_t        pf_fault_worker, pf_done_worker, pf_close_worker;
+static uint32_t test_worker;
+static int32_t  devices[3] = { -1, -1, -1 };
+static bool     claimed[3], bound;
+static gpu_info_t info;
+static volatile uint32_t test_runs;
+static unsigned test_passed, test_failed;
+static struct pf_bo *refs[REFS];
+static struct mutex refs_lock;
+
+void pf_drm_drain_item(int kind, void *ptr);
+int  pf_drm_test_ioctl(unsigned handle, unsigned long request, void *arg);
+int  pf_drm_test_open(unsigned *handle);
+void pf_drm_test_close(unsigned handle);
+
+static _kernel_oserror error_no_gpu = { (int)PF_ERROR_BASE + ENODEV,
+					"Panfrost: the GPU is not there or did not start (*PanfrostLog)" };
+
+static void say(const char *line)
+{
+	_swix(OS_Write0, _IN(0), line);
+	_swix(OS_NewLine, 0);
+}
+
+static void sayf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void sayf(const char *fmt, ...)
+{
+	char    line[240];
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(line, sizeof line, fmt, args);
+	va_end(args);
+	say(line);
+	pf_log("%s", line);
+}
+
+static long hal(long entry, long a0, long a1)
+{
+	long result = 0;
+
+	if (_swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), a0, a1, 0L, entry, &result) != NULL)
+		return 0;
+	return result;
+}
+
+/* --- errors ------------------------------------------------------------------------ */
+
+static _kernel_oserror errors[128];
+
+static _kernel_oserror *pf_error(int ret, unsigned log_before)
+{
+	unsigned         e = (unsigned)(-ret) & 127u;
+	_kernel_oserror *b = &errors[e];
+	char             last[160] = "";
+	unsigned         total = pf_log_total();
+
+	if (total > log_before)
+		(void)pf_log_line(total - 1, last, sizeof last);
+	b->errnum = (int)(PF_ERROR_BASE + e);
+	snprintf(b->errmess, sizeof b->errmess, "Panfrost: error %u%s%s", e, last[0] ? ": " : "",
+		 last);
+	return b;
+}
+
+/* --- the self-test ------------------------------------------------------------------- */
+
+/* A write-value job (job type 2, "Zero": eight bytes of zero written)
+ * given through the render node like Mesa's, into a BO filled with a
+ * pattern; the result and the job header's exception status read back.
+ * Then a second job, so a reset or a lost interrupt shows. */
+static void self_test(unsigned *passed, unsigned *failed)
+{
+	unsigned h = 0, ok = 0, bad = 0;
+
+	#define CHECK(c, ...) do { if (c) ok++; else { bad++; pf_log("Panfrost: self-test: FAIL: " __VA_ARGS__); } } while (0)
+	if (!bound || pf_drm_test_open(&h) != 0) {
+		*passed = 0;
+		*failed = 1;
+		pf_log("Panfrost: self-test: FAIL: no DRM file");
+		return;
+	}
+	for (unsigned round = 0; round < 2; round++) {
+		struct { uint32_t size, flags, handle, pad; uint64_t offset; } cb = { 4096, 1, 0, 0, 0 };
+		struct { uint32_t handle, flags; uint64_t offset; } mb = { 0, 0, 0 };
+		struct { uint32_t handle, pad; int64_t timeout; } wb = { 0, 0, 0 };
+		struct { uint64_t jc, in_syncs; uint32_t in_count, out_sync; uint64_t bos;
+			 uint32_t bo_count, reqs; } sb;
+		struct { uint32_t handle, pad; } gc = { 0, 0 };
+		uint32_t *p;
+		uint32_t  handle;
+		uint64_t  t0;
+		int       ret;
+
+		ret = pf_drm_test_ioctl(h, 0xC0186442ul /* CREATE_BO */, &cb);
+		CHECK(ret == 0 && cb.handle != 0 && cb.offset >= PF_VA_POOL, "CREATE_BO %d", ret);
+		if (ret != 0)
+			break;
+		handle = cb.handle;
+		mb.handle = handle;
+		ret = pf_drm_test_ioctl(h, 0xC0106443ul /* MMAP_BO */, &mb);
+		CHECK(ret == 0 && mb.offset != 0, "MMAP_BO %d", ret);
+		if (ret != 0)
+			break;
+		p = (uint32_t *)(uintptr_t)mb.offset;
+		/* The job at 0, its target at 256 (pattern), status words 0. */
+		for (unsigned i = 0; i < 1024; i++)
+			p[i] = 0;
+		p[64] = 0xDEADBEEFu;
+		p[65] = 0xFEEDFACEu;
+		p[8] = (uint32_t)(cb.offset + 256u);            /* payload: address */
+		p[9] = (uint32_t)((cb.offset + 256u) >> 32);
+		p[10] = 3;                                      /* Write Value Type: Zero */
+		p[4] = 1u | (2u << 1) | (1u << 16);             /* 64-bit, type write value, index 1 */
+		__asm__ volatile("dsb sy" ::: "memory");
+		memset(&sb, 0, sizeof sb);
+		sb.jc = cb.offset;
+		sb.bos = (uint64_t)(uintptr_t)&handle;
+		sb.bo_count = 1;
+		t0 = pf_now_ns();
+		ret = pf_drm_test_ioctl(h, 0x40286440ul /* SUBMIT */, &sb);
+		CHECK(ret == 0, "SUBMIT %d", ret);
+		wb.handle = handle;
+		wb.timeout = (int64_t)(pf_now_ns() + 2000000000ull);
+		ret = pf_drm_test_ioctl(h, 0x40106441ul /* WAIT_BO */, &wb);
+		CHECK(ret == 0, "WAIT_BO %d (job status &%X)", ret, (unsigned)pf_job_status(0));
+		CHECK(p[64] == 0 && p[65] == 0, "the GPU wrote nothing: &%08X &%08X (header status &%X)",
+		      (unsigned)p[64], (unsigned)p[65], (unsigned)p[0]);
+		CHECK(p[0] == JS_STATUS_DONE, "the job header's status is &%X, not DONE",
+		      (unsigned)p[0]);
+		pf_log("Panfrost: self-test: write-value job %u: target &%08X%08X, status &%X, %u us",
+		       round, (unsigned)p[65], (unsigned)p[64], (unsigned)p[0],
+		       (unsigned)((pf_now_ns() - t0) / 1000u));
+		gc.handle = handle;
+		ret = pf_drm_test_ioctl(h, 0x40086409ul /* GEM_CLOSE */, &gc);
+		CHECK(ret == 0, "GEM_CLOSE %d", ret);
+	}
+	pf_drm_test_close(h);
+	pf_drm_drain();
+	pf_gpu_done_work();
+	#undef CHECK
+	*passed = ok;
+	*failed = bad;
+	pf_log("Panfrost: self-test: %u passed, %u failed", ok, bad);
+}
+
+/* --- the SWIs ------------------------------------------------------------------------- */
+
+_kernel_oserror *pf_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+	unsigned log_before = pf_log_total();
+	int      ret = 0;
+
+	(void)pw;
+	if (swi_offset == Panfrost_SelfTest - Panfrost_00) {
+		uint32_t runs = __atomic_load_n(&test_runs, __ATOMIC_ACQUIRE);
+
+		if (!bound)
+			return &error_no_gpu;
+		pf_worker_wake(test_worker);
+		for (unsigned i = 0; i < 60 && __atomic_load_n(&test_runs, __ATOMIC_ACQUIRE) == runs; i++)
+			pf_futex_wait(&test_runs, runs, 500000000L);
+		r->r[0] = (long)test_passed;
+		r->r[1] = (long)test_failed;
+		return NULL;
+	}
+	if (!bound)
+		return &error_no_gpu;
+	switch (swi_offset) {
+	case Panfrost_GetParam - Panfrost_00: {
+		uint64_t v = 0;
+
+		if (r->r[1] == 0) {
+			r->r[0] = (long)(pf_features.gpu_id >> 16);
+			return NULL;
+		}
+		r->r[0] = (long)v;
+		return NULL;
+	}
+	case Panfrost_DRM - Panfrost_00:
+		ret = pf_drm_swi(r->r);
+		break;
+	case Panfrost_ExportBO - Panfrost_00:
+		ret = -EINVAL;              /* a task names its BOs with DRM's FLINK */
+		break;
+	case Panfrost_OpenBO - Panfrost_00: {
+		struct pf_bo *bo;
+
+		if (r->r[0] != 1) {
+			ret = -EINVAL;
+			break;
+		}
+		if ((bo = pf_bo_by_name((uint32_t)r->r[1])) == NULL) {
+			ret = -ENOENT;
+			break;
+		}
+		if (bo->cpu == NULL) {
+			pf_bo_put(bo);
+			ret = -EINVAL;
+			break;
+		}
+		ret = -ENOSPC;
+		mutex_lock(&refs_lock);
+		for (unsigned i = 0; i < REFS; i++)
+			if (refs[i] == NULL) {
+				refs[i] = bo;
+				r->r[0] = (long)(i + 1u);
+				r->r[1] = (long)(uintptr_t)bo->cpu;
+				r->r[2] = (long)bo->phys;
+				r->r[3] = (long)bo->size;
+				ret = 0;
+				break;
+			}
+		mutex_unlock(&refs_lock);
+		if (ret != 0)
+			pf_bo_put(bo);
+		break;
+	}
+	case Panfrost_CloseBO - Panfrost_00: {
+		struct pf_bo *bo = NULL;
+		unsigned long i = (unsigned long)r->r[1];
+
+		if (r->r[0] != 1 || i == 0 || i > REFS) {
+			ret = -EINVAL;
+			break;
+		}
+		mutex_lock(&refs_lock);
+		bo = refs[i - 1];
+		refs[i - 1] = NULL;
+		mutex_unlock(&refs_lock);
+		if (bo == NULL)
+			ret = -EINVAL;
+		else
+			pf_defer(PF_DEFER_BO, 0, bo);
+		break;
+	}
+	default:
+		return error_BAD_SWI;
+	}
+	return ret == 0 ? NULL : pf_error(ret, log_before);
+}
+
+/* --- the interrupts ------------------------------------------------------------------- */
+
+int pf_irq_handler(_kernel_swi_regs *r, void *pw)
+{
+	int device = (int)r->r[0];
+
+	(void)pw;
+	for (int i = 0; i < 3; i++)
+		if (device == devices[i]) {
+			pf_gpu_irq(i);
+			hal(EntryNo_HAL_IRQClear, device, 0);
+			return VECTOR_CLAIM;
+		}
+	return VECTOR_PASSON;
+}
+
+/* --- workers and deferred closes --------------------------------------------------------- */
+
+typedef struct {
+	int   kind;
+	void *ptr;
+} deferred_t;
+
+static deferred_t deferred[DEFERRED];
+static unsigned   d_head, d_count;
+static spinlock_t d_lock;
+
+void pf_defer(int kind, unsigned handle, void *ptr)
+{
+	bool queued = false;
+
+	(void)handle;
+	spin_lock(&d_lock);
+	if (d_count < DEFERRED) {
+		deferred[(d_head + d_count) % DEFERRED] = (deferred_t){ kind, ptr };
+		d_count++;
+		queued = true;
+	}
+	spin_unlock(&d_lock);
+	if (!queued)
+		pf_log("Panfrost: the close queue is full: a file or BO is left open");
+	pf_worker_wake(pf_close_worker);
+}
+
+void pf_drm_drain(void)
+{
+	for (;;) {
+		deferred_t d;
+		bool       any = false;
+
+		spin_lock(&d_lock);
+		if (d_count != 0) {
+			d = deferred[d_head];
+			d_head = (d_head + 1) % DEFERRED;
+			d_count--;
+			any = true;
+		}
+		spin_unlock(&d_lock);
+		if (!any)
+			return;
+		pf_drm_drain_item(d.kind, d.ptr);
+	}
+}
+
+_kernel_oserror *pf_worker(_kernel_swi_regs *r, void *pw)
+{
+	uint32_t w = (uint32_t)r->r[0];
+
+	(void)pw;
+	if (w == pf_fault_worker)
+		pf_gpu_fault_work();
+	else if (w == pf_done_worker)
+		pf_gpu_done_work();
+	else if (w == pf_close_worker)
+		pf_drm_drain();
+	else if (w == test_worker) {
+		unsigned passed = 0, failed = 0;
+
+		self_test(&passed, &failed);
+		test_passed = passed;
+		test_failed = failed;
+		__atomic_add_fetch(&test_runs, 1u, __ATOMIC_RELEASE);
+		pf_futex_wake(&test_runs);
+	}
+	return NULL;
+}
+
+static uint32_t start_worker(const char *name, bool gpu)
+{
+	long handle = 0;
+
+	if (gpu && _swix(OS_Worker, _INR(0, 5) | _OUT(0), 3L, pf_worker_entry, pf_private_word, name,
+			 -1L, GPU_WORKER_LEVEL, &handle) == NULL)
+		return (uint32_t)handle;
+	if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, pf_worker_entry, pf_private_word, name, -1L,
+		  &handle) != NULL)
+		return 0;
+	return (uint32_t)handle;
+}
+
+static void stop_worker(uint32_t *w)
+{
+	if (*w != 0)
+		(void)_swix(OS_Worker, _INR(0, 1), 2L, (long)*w);
+	*w = 0;
+}
+
+/* --- the module ------------------------------------------------------------------------- */
+
+_kernel_oserror *pf_init(const char *cmd_tail, int podule_base, void *pw)
+{
+	_kernel_oserror *e;
+
+	(void)cmd_tail;
+	(void)podule_base;
+	pf_private_word = pw;
+	memset(&info, 0, sizeof info);
+	if (hal(EntryNo_HAL_GPU, 0, (long)(uintptr_t)&info) != 1 || info.kind != HAL_GPU_MALI_MIDGARD) {
+		pf_log("Panfrost: this HAL knows of no Mali Midgard GPU (HAL_GPU); the driver is idle");
+		return NULL;
+	}
+	if (hal(EntryNo_HAL_GPU, 1, 0) != 1) {
+		sayf("Panfrost: %s: the HAL could not power it (HAL_GPU 1); the driver is idle",
+		     info.name);
+		return NULL;
+	}
+	(void)hal(EntryNo_HAL_GPU, 0, (long)(uintptr_t)&info);      /* its clock, now set */
+	if (!pf_mem_init()) {
+		sayf("Panfrost: no memory for the GPU (*PanfrostLog says why); the driver is idle");
+		return NULL;
+	}
+	pf_fault_worker = start_worker("Panfrost faults", true);
+	pf_done_worker = start_worker("Panfrost jobs done", true);
+	pf_close_worker = start_worker("Panfrost close", false);
+	test_worker = start_worker("Panfrost self-test", false);
+	if (pf_fault_worker == 0 || pf_done_worker == 0 || pf_close_worker == 0 || test_worker == 0) {
+		sayf("Panfrost: its workers could not be started (OS_Worker); the driver is idle");
+		goto fail;
+	}
+	if (!pf_gpu_start(info.base, info.length, pw)) {
+		char last[160] = "";
+
+		(void)pf_log_line(pf_log_total() - 1, last, sizeof last);
+		sayf("Panfrost: %s not started: %s", info.name, last);
+		goto fail;
+	}
+	devices[0] = info.irq_job;
+	devices[1] = info.irq_mmu;
+	devices[2] = info.irq_gpu;
+	for (int i = 0; i < 3; i++) {
+		e = _swix(OS_ClaimDeviceVector, _INR(0, 2), (long)devices[i], pf_irq_entry, pw);
+		if (e != NULL) {
+			sayf("Panfrost: interrupt %d could not be claimed: %s", (int)devices[i], e->errmess);
+			goto fail_irq;
+		}
+		claimed[i] = true;
+		hal(EntryNo_HAL_IRQEnable, devices[i], 0);
+	}
+	bound = true;
+	sayf("Panfrost: %s at &%lX, GPU_ID &%08X, %u shader cores, %u MHz, interrupts %d %d %d; "
+	     "SWIs &%X", info.name, (unsigned long)info.base, (unsigned)pf_features.gpu_id,
+	     (unsigned)__builtin_popcountll(pf_features.shader_present),
+	     (unsigned)(info.clock_hz / 1000000u), (int)devices[0], (int)devices[1],
+	     (int)devices[2], (unsigned)PF_CHUNK);
+	pf_drm_init(pw);
+	pf_worker_wake(test_worker);
+	return NULL;
+
+fail_irq:
+	for (int i = 0; i < 3; i++)
+		if (claimed[i]) {
+			hal(EntryNo_HAL_IRQDisable, devices[i], 0);
+			(void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)devices[i], pf_irq_entry, pw);
+			claimed[i] = false;
+		}
+	pf_gpu_stop();
+fail:
+	stop_worker(&pf_fault_worker);
+	stop_worker(&pf_done_worker);
+	stop_worker(&pf_close_worker);
+	stop_worker(&test_worker);
+	return NULL;
+}
+
+_kernel_oserror *pf_final(int fatal, int podule, void *pw)
+{
+	static _kernel_oserror busy = { (int)PF_ERROR_BASE + EBUSY,
+					"Panfrost: programs hold the GPU's buffers" };
+
+	(void)fatal;
+	(void)podule;
+	if (bound) {
+		if (pf_drm_busy())
+			return &busy;
+		pf_drm_final();
+		pf_drm_drain();
+		pf_gpu_done_work();
+		bound = false;
+	}
+	for (int i = 0; i < 3; i++)
+		if (claimed[i]) {
+			hal(EntryNo_HAL_IRQDisable, devices[i], 0);
+			(void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)devices[i], pf_irq_entry, pw);
+			claimed[i] = false;
+		}
+	pf_gpu_stop();
+	stop_worker(&test_worker);
+	stop_worker(&pf_close_worker);
+	pf_drm_drain();
+	stop_worker(&pf_fault_worker);
+	stop_worker(&pf_done_worker);
+	pf_mem_final();
+	return NULL;
+}
+
+/* A task's end: its DRM files close when its descriptors do (the
+ * kernel's own release, c.drm drm_release), so nothing is left here. */
+void pf_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+	(void)service_number;
+	(void)r;
+	(void)pw;
+}
+
+/* --- commands --------------------------------------------------------------------------- */
+
+static void show_log_from(unsigned from)
+{
+	char     line[160];
+	unsigned total = pf_log_total();
+
+	for (unsigned i = from; i < total; i++)
+		if (pf_log_line(i, line, sizeof line))
+			say(line);
+}
+
+_kernel_oserror *pf_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+	(void)arg_string;
+	(void)argc;
+	(void)pw;
+	switch (cmd_no) {
+	case CMD_PanfrostTest: {
+		uint32_t runs = __atomic_load_n(&test_runs, __ATOMIC_ACQUIRE);
+		unsigned from = pf_log_total();
+
+		if (!bound)
+			return &error_no_gpu;
+		pf_worker_wake(test_worker);
+		for (unsigned i = 0; i < 60 && __atomic_load_n(&test_runs, __ATOMIC_ACQUIRE) == runs; i++)
+			pf_futex_wait(&test_runs, runs, 500000000L);
+		show_log_from(from);
+		return NULL;
+	}
+	case CMD_PanfrostLog: {
+		unsigned total = pf_log_total();
+
+		show_log_from(total > 256u ? total - 256u : 0u);
+		return NULL;
+	}
+	case CMD_PanfrostInfo: {
+		char line[160];
+
+		pf_gpu_info(say);
+		pf_mem_info(line, sizeof line);
+		sayf("  %s; %s, %u MHz", line, info.name, (unsigned)(info.clock_hz / 1000000u));
+		return NULL;
+	}
+	default:
+		return NULL;
+	}
+}

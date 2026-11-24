@@ -1,0 +1,540 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The GPU's memory: one pool for every buffer object, and the GPU's page
+ * tables.
+ *
+ *   - The pool is a run of physically contiguous RAM found at the
+ *     module's start (OS_Memory 12, "DMA-able", 256 MB aligned to 16 MB,
+ *     halved down to 32 MB until one is found) and reserved (OS_Memory
+ *     23), shown as a dynamic area that is not cached, in the shared
+ *     space as PCI_RAMAlloc's pool is (HWSupport.PCI c.memory: the same
+ *     handler, naming the run's pages and answering RESV), and divided
+ *     with OS_Heap 8 (alignment and boundary relative to the run's
+ *     physical address).  A task maps a BO by its address there (c.drm),
+ *     as the V3D module's BOs are mapped (Video.HWSupport.V3D c.drm).
+ *
+ *   - The GPU sees the whole pool at PF_VA_POOL (32 MB, the lowest address
+ *     Mesa's panfrost lets the kernel give: panfrost_kmod.c's VA range),
+ *     linearly, so a BO's GPU address is fixed by where it is in the pool
+ *     and no BO needs its own mapping.  Executable BOs never cross a 16 MB
+ *     boundary (Midgard's program counter is 24 bits, as Linux's
+ *     panfrost_gem.c notes): OS_Heap 8's boundary, which holds for the
+ *     GPU address because the run is 16 MB aligned and so is PF_VA_POOL.
+ *
+ *   - A heap BO (PANFROST_BO_HEAP: Mesa's tiler heap, 128 MB) is a range
+ *     of GPU addresses from PF_VA_HEAP with nothing behind it at first
+ *     but its first 8 MB: each GPU fault inside it maps the 2 MB piece
+ *     faulted on, from the pool (c.gpu's fault worker), as Linux's
+ *     panfrost grows its heap BOs.
+ *
+ *   - The page tables are Midgard's four-level "LPAE" format (h.mali),
+ *     in a few pages of RAM this module reserves and reaches only through
+ *     the kernel's linear map of RAM (as the V3D module's kernel-only
+ *     memory, Video.HWSupport.V3D c.riscos), so no task can change what
+ *     the GPU may reach.  Below 4 GB only: level 0 entry 0, level 1
+ *     entries 0 to 3, and level 2 entries of 2 MB blocks; no level 3.
+ *     The linear map is cached and the GPU's walks are not coherent with
+ *     the CPU, so every entry written is cleaned to the point of coherency
+ *     before the GPU is told (c.gpu pf_mmu_flush).
+ *
+ * The GPU, like every task, reaches every BO in the pool: one address
+ * space for every DRM file (Linux gives each file its own).  That is the
+ * V3D module's position too, and noted in Doc.Plans.GPU. */
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "panfrost.h"
+#include "mali.h"
+
+#define PAGE_SIZE         4096u
+#define HEAP_GET_SKEW     8L
+#define HEAP_INIT         0L
+#define HEAP_FREE         3L
+#define DA_NOT_CACHEABLE  (1u << 5)
+#define DA_SPECIFIC_PAGES (1u << 8)
+#define DA_RESV           0x56534552u        /* "RESV" */
+#define MEM_RECOMMEND_DMA (12L + 256L)
+#define MEM_RESERVE       23L
+#define MEM_UNRESERVE     (23L + 256L)
+#define POOL_MOST         (256u * 1024u * 1024u)
+#define POOL_LEAST        (32u * 1024u * 1024u)
+#define PT_PAGES          8u                 /* L0, L1, four L2s, spare */
+#define HEAP_SLOTS        ((unsigned)((PF_VA_END - PF_VA_HEAP) / PF_CHUNK_2M))
+#define HEAP_FIRST        (8u * 1024u * 1024u)
+#define NAMES             1024u
+#define MAX_HEAPS         16u
+
+static uint8_t     *pool_log;
+static uint64_t     pool_phys, pool_ppn, pool_size;
+static long         da_number;
+static bool         reserved;
+static struct mutex pool_lock;
+static uint64_t     pool_used, bo_count;
+
+static uint64_t    *pt_log;                  /* PT_PAGES pages, the linear map */
+static uint64_t     pt_phys, pt_ppn;
+static bool         pt_reserved;
+static spinlock_t   pt_lock;
+
+static uint8_t      heap_slot_used[HEAP_SLOTS];
+static struct pf_bo *heaps[MAX_HEAPS];
+static struct mutex heap_lock;
+
+static struct pf_bo *names[NAMES];
+static struct mutex names_lock;
+
+static _kernel_oserror unknown_handler = { 0x1C9, "Unknown dynamic area handler call" };
+
+void pf_gpu_mmu_flush(uint64_t va, uint64_t length);
+
+/* --- the pool's dynamic area ----------------------------------------------------------- */
+
+_kernel_oserror *pf_area(_kernel_swi_regs *r, void *pw)
+{
+	(void)pw;
+	switch (r->r[0]) {
+	case 0: {                                /* PreGrow: the run's next pages */
+		uint64_t *block = (uint64_t *)(uintptr_t)r->r[1];
+		uint64_t  page = pool_ppn + (uint64_t)r->r[4] / PAGE_SIZE;
+
+		for (long i = 0; i < r->r[2]; i++)
+			block[i] = page + (uint64_t)i;
+		r->r[0] = reserved ? (long)DA_RESV : 0;
+		return NULL;
+	}
+	case 1:                                  /* PostGrow */
+	case 3:                                  /* PostShrink */
+		return NULL;
+	case 2:                                  /* PreShrink: never */
+		r->r[3] = 0;
+		return NULL;
+	default:
+		return &unknown_handler;
+	}
+}
+
+extern void pf_area_entry(void);
+extern void *pf_private_word;
+
+/* A page's physical address and linear map address (OS_Memory 64). */
+static bool page_addresses(uint64_t ppn, uint64_t *phys, uint64_t *log)
+{
+	uint64_t entry[3] = { ppn, 0, 0 };
+
+	if (_swix(OS_Memory, _INR(0, 2), 64L | (1L << 8) | (1L << 12) | (1L << 13), entry, 1L) !=
+	    NULL)
+		return false;
+	*phys = entry[2];
+	*log = entry[1];
+	return true;
+}
+
+static bool pool_init(void)
+{
+	_kernel_oserror *e = NULL;
+	long             size = POOL_MOST, ppn = 0, number = 0, base = 0;
+	uint64_t         log = 0;
+
+	for (;;) {
+		e = _swix(OS_Memory, _INR(0, 2) | _OUT(3), MEM_RECOMMEND_DMA, size, 24L, &ppn);
+		if (e == NULL)
+			break;
+		if (size <= (long)POOL_LEAST) {
+			pf_log("Panfrost: no run of %ld MB for the GPU's pool (OS_Memory 12): %s",
+			       size >> 20, e->errmess);
+			return false;
+		}
+		size >>= 1;
+	}
+	pool_ppn = (uint64_t)ppn;
+	pool_size = (uint64_t)size;
+	reserved = _swix(OS_Memory, _INR(0, 2), MEM_RESERVE, ppn, size / (long)PAGE_SIZE) == NULL;
+	if (!page_addresses(pool_ppn, &pool_phys, &log)) {
+		pf_log("Panfrost: the pool's physical address (OS_Memory 64) not read");
+		goto fail;
+	}
+	e = _swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3), 0L, -1L, size, -1L,
+		  (long)(DA_NOT_CACHEABLE | DA_SPECIFIC_PAGES), size, pf_area_entry,
+		  pf_private_word, "GPU buffers (Panfrost)", &number, &base);
+	if (e != NULL) {
+		pf_log("Panfrost: the pool's dynamic area (OS_DynamicArea 0): %s", e->errmess);
+		goto fail;
+	}
+	da_number = number;
+	e = _swix(OS_Heap, _INR(0, 1) | _IN(3), HEAP_INIT, base, size);
+	if (e != NULL) {
+		pf_log("Panfrost: the pool's heap (OS_Heap 0): %s", e->errmess);
+		goto fail;
+	}
+	pool_log = (uint8_t *)(uintptr_t)base;
+	pf_log("Panfrost: GPU pool %lu MB at physical &%08lX, shared space &%lX, GPU &%08lX%s",
+	       (unsigned long)(pool_size >> 20), (unsigned long)pool_phys, (unsigned long)base,
+	       (unsigned long)PF_VA_POOL, reserved ? "" : " (not reserved)");
+	return true;
+
+fail:
+	if (da_number != 0)
+		(void)_swix(OS_DynamicArea, _INR(0, 1), 1L, da_number);
+	da_number = 0;
+	if (reserved)
+		(void)_swix(OS_Memory, _INR(0, 2), MEM_UNRESERVE, (long)pool_ppn,
+			    (long)(pool_size / PAGE_SIZE));
+	reserved = false;
+	return false;
+}
+
+static void *pool_alloc(uint64_t size, uint64_t align, uint64_t boundary)
+{
+	long             block = 0;
+	_kernel_oserror *e;
+
+	if (pool_log == NULL || size == 0 || size > pool_size)
+		return NULL;
+	mutex_lock(&pool_lock);
+	e = _swix(OS_Heap, _INR(0, 5) | _OUT(2), HEAP_GET_SKEW, (long)(uintptr_t)pool_log,
+		  (long)align, (long)size, (long)boundary, (long)pool_phys, &block);
+	if (e == NULL && block != 0) {
+		pool_used += size;
+		bo_count++;
+	}
+	mutex_unlock(&pool_lock);
+	if (e != NULL || block == 0) {
+		pf_log("Panfrost: the pool has no %lu KB free (%lu of %lu MB used)",
+		       (unsigned long)(size >> 10), (unsigned long)(pool_used >> 20),
+		       (unsigned long)(pool_size >> 20));
+		return NULL;
+	}
+	return (void *)(uintptr_t)block;
+}
+
+static void pool_free(void *p, uint64_t size)
+{
+	mutex_lock(&pool_lock);
+	(void)_swix(OS_Heap, _INR(0, 2), HEAP_FREE, (long)(uintptr_t)pool_log, (long)(uintptr_t)p);
+	pool_used -= size;
+	bo_count--;
+	mutex_unlock(&pool_lock);
+}
+
+static uint64_t phys_of(const void *p)
+{
+	return pool_phys + ((uint64_t)(uintptr_t)p - (uint64_t)(uintptr_t)pool_log);
+}
+
+static uint64_t va_of(const void *p)
+{
+	return PF_VA_POOL + ((uint64_t)(uintptr_t)p - (uint64_t)(uintptr_t)pool_log);
+}
+
+bool pf_bo_in_pool(uint64_t address, uint64_t length)
+{
+	uint64_t base = (uint64_t)(uintptr_t)pool_log;
+
+	return pool_log != NULL && length != 0 && address >= base && address + length >= address &&
+	       address + length <= base + pool_size;
+}
+
+/* --- the page tables ----------------------------------------------------------------- */
+
+static bool pt_init(void)
+{
+	long     ppn = 0;
+	uint64_t log = 0;
+
+	if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), MEM_RECOMMEND_DMA, (long)(PT_PAGES * PAGE_SIZE),
+		  12L, &ppn) != NULL)
+		return false;
+	pt_reserved = _swix(OS_Memory, _INR(0, 2), MEM_RESERVE, ppn, (long)PT_PAGES) == NULL;
+	pt_ppn = (uint64_t)ppn;
+	if (!page_addresses(pt_ppn, &pt_phys, &log) || log == 0)
+		return false;
+	pt_log = (uint64_t *)(uintptr_t)log;
+	memset(pt_log, 0, PT_PAGES * PAGE_SIZE);
+	/* Level 0 entry 0 -> level 1 (page 1); level 1 entries 0-3 -> the
+	 * four level 2 tables (pages 2-5). */
+	pt_log[0] = (pt_phys + 1u * PAGE_SIZE) | PTE_TABLE;
+	for (unsigned i = 0; i < 4; i++)
+		pt_log[512u + i] = (pt_phys + (2u + i) * PAGE_SIZE) | PTE_TABLE;
+	pf_dcache_clean(pt_log, PT_PAGES * PAGE_SIZE);
+	return true;
+}
+
+uint64_t pf_pt_base(void)
+{
+	return pt_phys;
+}
+
+/* The level 2 entry for va (a 2 MB block). */
+static volatile uint64_t *l2_entry(uint64_t va)
+{
+	return &pt_log[(2u + (unsigned)(va >> 30)) * 512u + (unsigned)((va >> 21) & 511u)];
+}
+
+static void map_2m(uint64_t va, uint64_t phys)
+{
+	volatile uint64_t *e = l2_entry(va);
+
+	*e = phys | PTE_BLOCK | PTE_READ | PTE_WRITE | PTE_SH_OUTER;
+	pf_dcache_clean((const void *)e, 8);
+}
+
+static void unmap_2m(uint64_t va)
+{
+	volatile uint64_t *e = l2_entry(va);
+
+	*e = 0;
+	pf_dcache_clean((const void *)e, 8);
+}
+
+/* --- buffer objects ---------------------------------------------------------------- */
+
+static int heap_slots(uint64_t size)
+{
+	unsigned n = (unsigned)(size / PF_CHUNK_2M), run = 0;
+
+	for (unsigned i = 0; i < HEAP_SLOTS; i++) {
+		run = heap_slot_used[i] ? 0 : run + 1;
+		if (run == n) {
+			for (unsigned j = i + 1 - n; j <= i; j++)
+				heap_slot_used[j] = 1;
+			return (int)(i + 1 - n);
+		}
+	}
+	return -1;
+}
+
+/* One 2 MB piece of a heap BO, mapped (heap_lock held). */
+static bool heap_map_chunk(struct pf_bo *bo, unsigned i)
+{
+	uint8_t *p;
+
+	if (bo->chunk[i] != NULL)
+		return true;
+	p = pool_alloc(PF_CHUNK_2M, PF_CHUNK_2M, 0);
+	if (p == NULL)
+		return false;
+	memset(p, 0, PF_CHUNK_2M);
+	__asm__ volatile("dsb sy" ::: "memory");
+	bo->chunk[i] = p;
+	bo->chunks++;
+	spin_lock(&pt_lock);
+	map_2m(bo->gpu_va + (uint64_t)i * PF_CHUNK_2M, phys_of(p));
+	spin_unlock(&pt_lock);
+	return true;
+}
+
+struct pf_bo *pf_bo_create(uint64_t size, uint32_t flags)
+{
+	struct pf_bo *bo;
+
+	if (size == 0 || size > pool_size)
+		return NULL;
+	if ((bo = calloc(1, sizeof *bo)) == NULL)
+		return NULL;
+	bo->refs = 1;
+	bo->flags = flags;
+	if ((flags & PF_BO_HEAP) != 0) {
+		unsigned n, first;
+		int      slot;
+
+		size = (size + PF_CHUNK_2M - 1) & ~(PF_CHUNK_2M - 1);
+		n = (unsigned)(size / PF_CHUNK_2M);
+		if ((bo->chunk = calloc(n, sizeof *bo->chunk)) == NULL) {
+			free(bo);
+			return NULL;
+		}
+		mutex_lock(&heap_lock);
+		slot = heap_slots(size);
+		for (unsigned i = 0; slot >= 0 && i < MAX_HEAPS; i++)
+			if (heaps[i] == NULL) {
+				heaps[i] = bo;
+				break;
+			}
+		bo->size = size;
+		bo->gpu_va = PF_VA_HEAP + (uint64_t)(slot < 0 ? 0 : slot) * PF_CHUNK_2M;
+		first = HEAP_FIRST / (unsigned)PF_CHUNK_2M;
+		for (unsigned i = 0; slot >= 0 && i < first && i < n; i++)
+			(void)heap_map_chunk(bo, i);
+		mutex_unlock(&heap_lock);
+		if (slot < 0) {
+			pf_log("Panfrost: no GPU address range free for a heap BO of %lu MB",
+			       (unsigned long)(size >> 20));
+			free(bo->chunk);
+			free(bo);
+			return NULL;
+		}
+		pf_gpu_mmu_flush(bo->gpu_va, size);
+		return bo;
+	}
+	size = (size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+	bo->cpu = pool_alloc(size, PAGE_SIZE,
+			     (flags & PF_BO_NOEXEC) == 0 && size <= 16u * 1024u * 1024u
+			     ? 16u * 1024u * 1024u : 0);
+	if (bo->cpu == NULL) {
+		free(bo);
+		return NULL;
+	}
+	memset(bo->cpu, 0, size);
+	__asm__ volatile("dsb sy" ::: "memory");
+	bo->size = size;
+	bo->phys = phys_of(bo->cpu);
+	bo->gpu_va = va_of(bo->cpu);
+	return bo;
+}
+
+void pf_bo_get(struct pf_bo *bo)
+{
+	__atomic_add_fetch(&bo->refs, 1u, __ATOMIC_ACQ_REL);
+}
+
+static void bo_free(struct pf_bo *bo)
+{
+	if (bo->name != 0) {
+		mutex_lock(&names_lock);
+		if (bo->name <= NAMES && names[bo->name - 1] == bo)
+			names[bo->name - 1] = NULL;
+		mutex_unlock(&names_lock);
+	}
+	if ((bo->flags & PF_BO_HEAP) != 0) {
+		unsigned n = (unsigned)(bo->size / PF_CHUNK_2M), slot;
+
+		mutex_lock(&heap_lock);
+		spin_lock(&pt_lock);
+		for (unsigned i = 0; i < n; i++)
+			if (bo->chunk[i] != NULL)
+				unmap_2m(bo->gpu_va + (uint64_t)i * PF_CHUNK_2M);
+		spin_unlock(&pt_lock);
+		pf_gpu_mmu_flush(bo->gpu_va, bo->size);
+		for (unsigned i = 0; i < n; i++)
+			if (bo->chunk[i] != NULL)
+				pool_free(bo->chunk[i], PF_CHUNK_2M);
+		slot = (unsigned)((bo->gpu_va - PF_VA_HEAP) / PF_CHUNK_2M);
+		for (unsigned i = 0; i < n; i++)
+			heap_slot_used[slot + i] = 0;
+		for (unsigned i = 0; i < MAX_HEAPS; i++)
+			if (heaps[i] == bo)
+				heaps[i] = NULL;
+		mutex_unlock(&heap_lock);
+		free(bo->chunk);
+	} else
+		pool_free(bo->cpu, bo->size);
+	free(bo);
+}
+
+void pf_bo_put(struct pf_bo *bo)
+{
+	if (bo != NULL && __atomic_sub_fetch(&bo->refs, 1u, __ATOMIC_ACQ_REL) == 0)
+		bo_free(bo);
+}
+
+int pf_bo_name(struct pf_bo *bo, uint32_t *name)
+{
+	int ret = -ENOSPC;
+
+	mutex_lock(&names_lock);
+	if (bo->name != 0)
+		ret = 0;
+	else
+		for (unsigned i = 0; i < NAMES; i++)
+			if (names[i] == NULL) {
+				names[i] = bo;
+				bo->name = i + 1;
+				ret = 0;
+				break;
+			}
+	*name = bo->name;
+	mutex_unlock(&names_lock);
+	return ret;
+}
+
+struct pf_bo *pf_bo_by_name(uint32_t name)
+{
+	struct pf_bo *bo = NULL;
+
+	mutex_lock(&names_lock);
+	if (name != 0 && name <= NAMES && names[name - 1] != NULL) {
+		uint32_t refs = __atomic_load_n(&names[name - 1]->refs, __ATOMIC_ACQUIRE);
+
+		/* Never raised from 0: a BO on its way out is not found. */
+		while (refs != 0 &&
+		       !__atomic_compare_exchange_n(&names[name - 1]->refs, &refs, refs + 1, false,
+						    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			;
+		if (refs != 0)
+			bo = names[name - 1];
+	}
+	mutex_unlock(&names_lock);
+	return bo;
+}
+
+bool pf_heap_fault(uint64_t va)
+{
+	bool mapped = false;
+
+	mutex_lock(&heap_lock);
+	for (unsigned i = 0; i < MAX_HEAPS && !mapped; i++) {
+		struct pf_bo *bo = heaps[i];
+
+		if (bo != NULL && va >= bo->gpu_va && va < bo->gpu_va + bo->size) {
+			unsigned c = (unsigned)((va - bo->gpu_va) / PF_CHUNK_2M);
+
+			mapped = heap_map_chunk(bo, c);
+			if (mapped)
+				pf_log("Panfrost: heap BO at &%08lX grown at &%08lX (%u MB mapped)",
+				       (unsigned long)bo->gpu_va, (unsigned long)va,
+				       (unsigned)(bo->chunks * 2u));
+		}
+	}
+	mutex_unlock(&heap_lock);
+	return mapped;
+}
+
+/* --- starting and stopping --------------------------------------------------------- */
+
+bool pf_mem_init(void)
+{
+	if (!pt_init()) {
+		pf_log("Panfrost: no pages for the GPU's page tables (OS_Memory 12, 23, 64)");
+		return false;
+	}
+	if (!pool_init())
+		return false;
+	/* The pool, whole, at PF_VA_POOL, in 2 MB blocks (the run is 16 MB
+	 * aligned). */
+	spin_lock(&pt_lock);
+	for (uint64_t off = 0; off < pool_size; off += PF_CHUNK_2M)
+		map_2m(PF_VA_POOL + off, pool_phys + off);
+	spin_unlock(&pt_lock);
+	return true;
+}
+
+void pf_mem_final(void)
+{
+	/* The pool stays: a dynamic area in the shared space that tasks may
+	 * still have addresses in is not taken away under them, and the
+	 * module is not expected to be killed while a GPU program runs. */
+}
+
+void pf_mem_info(char *out, size_t size)
+{
+	mutex_lock(&pool_lock);
+	snprintf(out, size, "pool %lu of %lu MB used, %lu allocations",
+		 (unsigned long)(pool_used >> 20), (unsigned long)(pool_size >> 20),
+		 (unsigned long)bo_count);
+	mutex_unlock(&pool_lock);
+}

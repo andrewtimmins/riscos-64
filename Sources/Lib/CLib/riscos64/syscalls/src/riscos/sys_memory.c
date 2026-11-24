@@ -54,21 +54,23 @@ static long shared_anonymous(long where, long length, long protect, long fixed)
 	return out[0];
 }
 
-/* A DRM device's buffer object (/dev/dri/renderD128, the V3D module's):
- * MMAP_BO's offset is the BO's address in the shared space already, so
- * V3D_DRM 1 checks it is this file's BO and gives it back; nothing is
- * mapped.  -ENOTSOCK if fd is not the V3D module's. */
+/* A DRM device's buffer object (/dev/dri/renderD128, the V3D module's or
+ * the Panfrost module's): MMAP_BO's offset is the BO's address in the
+ * shared space already, so the module's DRM SWI 1 checks it is this
+ * file's BO and gives it back; nothing is mapped.  -ENOTSOCK if fd is
+ * not a GPU driver's. */
 static long drm_map(long where, long length, long flags, long fd, long offset)
 {
 	long r[10], source = 0, h = __riscos_socket_handle(fd, &source), e;
+	unsigned long swi;
 
-	if (h < 0 || source != RISCOS_V3D_SOURCE) return -ENOTSOCK;
+	if (h < 0 || (swi = riscos_drm_swi(source)) == 0) return -ENOTSOCK;
 	if ((flags & MAP_TYPE) != MAP_SHARED && (flags & MAP_TYPE) != MAP_SHARED_VALIDATE)
 		return -EINVAL;
 	if ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && where != offset) return -EINVAL;
 	__riscos_regs(r);
 	r[0] = 1; r[1] = h; r[2] = offset; r[3] = length;
-	if ((e = __riscos_call(V3D_DRM, r)) < 0) return e;
+	if ((e = __riscos_call(swi, r)) < 0) return e;
 	return r[0];
 }
 
@@ -257,11 +259,15 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 		if (a & 4095) return -EINVAL;
 		/* A DRM buffer object's (drm_map) is in the shared space, below
 		 * OS_VM's addresses (Kernel h.vm VM_BASE, 4 GB): nothing was
-		 * mapped, and the V3D module says whether it is a BO's. */
+		 * mapped, and the GPU driver (V3D's or Panfrost's, whichever
+		 * is there) says whether it is a BO's. */
 		if ((unsigned long)a < 0x100000000ul) {
 			__riscos_regs(r);
 			r[0] = 3; r[1] = a; r[2] = b;
 			if (__riscos_call(V3D_DRM, r) == 0 && r[0] == 1) return 0;
+			__riscos_regs(r);
+			r[0] = 3; r[1] = a; r[2] = b;
+			if (__riscos_call(PANFROST_DRM, r) == 0 && r[0] == 1) return 0;
 		}
 		return vm(VM_RELEASE, a, b, 0, 0, 0, 0, NULL);
 	}
