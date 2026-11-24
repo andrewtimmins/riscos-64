@@ -156,6 +156,11 @@ def install(package, name=None, replace=False):
     mk = marks()
     name = name or (mk.get(package, ("", "", ""))[1] or None)
     db = load_db()
+    # A name AppsUnix already has for an application the AppStore did not
+    # install (our own port, say) gets "D" for Debian's (InkscapeD), as the
+    # sweep named them (debcore, avoid).
+    avoid = {n[1:].lower() for n in os.listdir(APPS) if n.startswith("!") and n[1:] not in db["apps"]} \
+        if os.path.isdir(APPS) else set()
     for k, v in db["apps"].items():
         if v["package"] == package and not replace:
             fail("%s is installed already, as !%s" % (package, k))
@@ -165,7 +170,7 @@ def install(package, name=None, replace=False):
     shutil.rmtree(stage, ignore_errors=True)
     os.makedirs(stage, exist_ok=True)
     a = argparse.Namespace(package=package, name=name, out=stage, entry=None, with_=[], without=[], ours=[],
-                           libc=None, work=work, no_tar=True, keep_tree=True, refresh=False)
+                           libc=None, work=work, no_tar=True, keep_tree=True, refresh=False, avoid=avoid)
     out("PROGRESS making %s %s" % (package, ar.pk[package]["Version"]))
     try:
         info = debcore.build(a)

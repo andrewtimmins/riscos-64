@@ -26,6 +26,7 @@
  */
 #include <gtk/gtk.h>
 #include <string.h>
+#include <sys/wait.h>
 
 enum { C_PKG, C_VER, C_MARK, C_NAME, C_IVER, C_UPD, C_SUMMARY, C_N };
 
@@ -37,6 +38,7 @@ static char *worker;            /* appstore.py */
 static gboolean busy;
 static GString *partial;
 static char *pending_cmd;       /* the command running */
+static GPid child;
 
 static void run(const char *cmd, const char *arg);
 
@@ -109,6 +111,22 @@ static void line(const char *l)
   }
 }
 
+static void exited(GPid pid, gint st, gpointer data);
+
+/* The worker's end is its output ending: then it is waited for.  (GLib's
+ * child watch was not called for the second of two workers run one after
+ * the other here, 24/11/2026, and the window stayed busy.) */
+static gboolean finish(gpointer data)
+{
+  int st = 0;
+  (void)data;
+  if (child) {
+    waitpid(child, &st, 0);
+    exited(child, st, NULL);
+  }
+  return FALSE;
+}
+
 static gboolean readable(GIOChannel *ch, GIOCondition cond, gpointer data)
 {
   char buf[4096];
@@ -133,6 +151,7 @@ static gboolean readable(GIOChannel *ch, GIOCondition cond, gpointer data)
     line(partial->str);
     g_string_truncate(partial, 0);
   }
+  g_idle_add(finish, NULL);
   return FALSE;
 }
 
@@ -140,6 +159,7 @@ static void exited(GPid pid, gint st, gpointer data)
 {
   (void)data;
   g_spawn_close_pid(pid);
+  child = 0;
   set_busy(FALSE);
   /* After a change, the list again (installed versions, marks). */
   if (pending_cmd && (!strcmp(pending_cmd, "install") || !strcmp(pending_cmd, "remove") ||
@@ -181,7 +201,7 @@ static void run(const char *cmd, const char *arg)
   g_io_channel_set_close_on_unref(ch, TRUE);
   g_io_add_watch(ch, G_IO_IN | G_IO_HUP | G_IO_ERR, readable, NULL);
   g_io_channel_unref(ch);
-  g_child_watch_add(pid, exited, NULL);
+  child = pid;
 }
 
 static char *selected(int col)

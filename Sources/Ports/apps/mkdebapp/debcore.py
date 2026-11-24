@@ -811,6 +811,8 @@ def build(a):
     if not name:
         n = re.sub(r"[^A-Za-z0-9]", "", keys.get("Name", ""))
         name = n if 0 < len(n) <= 10 else re.sub(r"[^A-Za-z0-9]", "", a.package.capitalize())
+        if name.lower() in getattr(a, "avoid", ()):
+            name += "D"
     A = os.path.join(os.path.abspath(a.out), "!" + name)
     shutil.rmtree(A, ignore_errors=True)
     for d in ("bin", "lib", "share/applications"):
