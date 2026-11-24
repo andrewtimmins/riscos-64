@@ -1,0 +1,1271 @@
+#!/usr/bin/env -S python3 -I
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""debcore: a Debian 13 (trixie) arm64 desktop package made into a RISC OS
+application for $.AppsUnix, its programs unchanged, run on CLib's glibc
+front door and the shared objects in !Unix.lib and !UnixGUI.lib through
+!UnixGUI's launcher.  The one implementation of it: the host tool
+mkdebapp and the machine's !AppStore both call build() (Doc.Plans.AppStore
+3: "the host tool and the store never disagree on how an app is laid
+out").  The ReadMe beside this file says how each step is decided.
+
+On the host it uses readelf (the symbol check), the cross compiler (the
+compat objects), glib-compile-schemas, and rsvg-convert or ImageMagick (an
+SVG icon) when it finds them; the rest is Python alone (purepy: .deb, ELF,
+OpenPGP, PNG and sprites), so the same code runs on the machine, where the
+compat objects come prebuilt (MKDEBAPP_COMPAT) and glib-compile-schemas is
+!AppStore's own.
+"""
+import argparse
+import glob
+import gzip
+import hashlib
+import lzma
+import os
+import pickle
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import purepy  # noqa: E402
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+TREE = os.path.normpath(os.path.join(HERE, "..", "..", "..", ".."))
+CACHE = os.environ.get("MKDEBAPP_CACHE") or os.path.join(os.environ.get("PORTS_CACHE", "/projects/riscos-64/ports-cache"),
+                                                          "debian-trixie-arm64")
+IDX = os.path.join(CACHE, "index")
+MIRROR = os.environ.get("DEBIAN_MIRROR", "https://deb.debian.org/debian")
+SECURITY = os.environ.get("DEBIAN_SECURITY", "https://deb.debian.org/debian-security")
+# Searched in this order: a package in more than one is taken from the first.
+SUITES = [("trixie-security", SECURITY), ("trixie-updates", MIRROR), ("trixie", MIRROR)]
+KEYS = ["https://ftp-master.debian.org/keys/archive-key-13.asc",
+        "https://ftp-master.debian.org/keys/archive-key-13-security.asc"]
+MIMEMAP = os.environ.get("MKDEBAPP_MIMEMAP") or os.path.join(TREE, "Sources/SystemRes/DesktopBoot/HardDisc4/!Boot/Resources/!Internet/files/MimeMap,fff")
+PNG2SPRITE = os.path.join(TREE, "Sources/Ports/apps/png2sprite.py")
+CROSS = os.environ.get("CROSS", "aarch64-elf-")
+MULTI = "usr/lib/aarch64-linux-gnu"
+# The C++ runtime a Debian C++ program gets from Debian, whatever we give.
+CXX_SONAMES = ("libstdc++.so.6", "libgcc_s.so.1")
+CXX_PACKAGES = ("libstdc++6", "libgcc-s1")
+# glibc's names, which the loader takes as libc.so (CLib dynlink.c).
+CLIB_SONAMES = ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1", "libutil.so.1",
+                "libanl.so.1", "libresolv.so.2", "ld-linux-aarch64.so.1", "libc.so")
+
+notes = []          # the report's lines
+
+
+def say(*a):
+    print("mkdebapp:", *a, flush=True)
+
+
+def progress(line):
+    """A step, for !AppStore's window (MKDEBAPP_PROGRESS=1: "PROGRESS ..." lines)."""
+    if os.environ.get("MKDEBAPP_PROGRESS"):
+        print("PROGRESS " + line, flush=True)
+
+
+def note(line):
+    notes.append(line)
+
+
+def die(msg):
+    sys.exit("mkdebapp: " + msg)
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, check=True, **kw)
+
+
+# ---- the archive's index --------------------------------------------------
+
+def fetch(url, dest):
+    tmp = dest + ".part"
+    with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f, 1 << 20)
+    os.replace(tmp, dest)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def keyring():
+    """Debian's archive keys (trixie's, and its security archive's) as a
+    binary keyring: the one shipped beside this file (MKDEBAPP_KEYRING, as
+    !AppStore carries it), else fetched from ftp-master.debian.org over
+    HTTPS once; None if neither can be had."""
+    k = os.environ.get("MKDEBAPP_KEYRING") or os.path.join(IDX, "debian-archive-13.gpg")
+    if os.path.exists(k):
+        return k
+    try:
+        arm = ""
+        for u in KEYS:
+            with urllib.request.urlopen(u, timeout=60) as r:
+                arm += r.read().decode("ascii", "replace") + "\n"
+        data = purepy.dearmor_all(arm)
+        if not purepy.rsa_keys(data):
+            raise ValueError("no RSA keys in them")
+        open(k + ".part", "wb").write(data)
+        os.replace(k + ".part", k)
+        return k
+    except Exception as e:  # noqa: BLE001 (any failure: checksums only, said)
+        say("Debian's archive keys could not be fetched (%s): checksums only" % e)
+        return None
+
+
+def release(suite, base, refresh):
+    """The suite's InRelease, its signature checked with gpgv where the keys
+    are here: {path: sha256} for its index files."""
+    p = os.path.join(IDX, "InRelease-" + suite)
+    if refresh or not os.path.exists(p) or time.time() - os.path.getmtime(p) > 86400:
+        fetch("%s/dists/%s/InRelease" % (base, suite), p)
+    k = keyring()
+    if k:
+        # Signed by more than one key (this release's and the next's): one
+        # good signature from a key we have is enough, as apt takes it.
+        ok, text = purepy.pgp_verify(open(p, encoding="utf-8", errors="replace").read(), open(k, "rb").read())
+        if not ok:
+            os.remove(p)
+            die("%s's InRelease signature does not verify against Debian's archive keys" % suite)
+        how = "signature verified (OpenPGP, Debian's archive keys)"
+    else:
+        text = open(p, encoding="utf-8", errors="replace").read()
+        how = "signature NOT checked (no keys); index checksums from the unverified InRelease"
+    sums, inside = {}, False
+    for line in text.splitlines():
+        if line.startswith("SHA256:"):
+            inside = True
+            continue
+        if inside:
+            if not line.startswith(" "):
+                inside = False
+                continue
+            h, _, name = line.split()
+            sums[name] = h
+    return sums, how
+
+
+def index_file(suite, base, sums, name, refresh):
+    """An index file of the suite, fetched if its checksum changed."""
+    p = os.path.join(IDX, "%s-%s" % (suite, name.replace("/", "_")))
+    want = sums.get(name)
+    if want is None:
+        return None
+    if not os.path.exists(p) or sha256(p) != want:
+        fetch("%s/dists/%s/%s" % (base, suite, name), p)
+        if sha256(p) != want:
+            die("%s %s does not match its InRelease" % (suite, name))
+    return p
+
+
+# The fields kept of each package (the index is read on the machine too,
+# and a whole one pickled is 60 MB).
+KEEP = ("Package", "Version", "Filename", "SHA256", "Depends", "Pre-Depends", "Provides", "Source",
+        "Description", "Section", "Size", "Installed-Size")
+
+
+def parse_packages(path):
+    pk, last = {}, None
+    with lzma.open(path, "rt", encoding="utf-8", errors="replace") as f:
+        cur = {}
+        for line in f:
+            line = line.rstrip("\n")
+            if not line:
+                if "Package" in cur:
+                    pk.setdefault(cur["Package"], cur)
+                cur = {}
+                continue
+            if line[0] in " \t":
+                continue
+            k, _, v = line.partition(":")
+            if k in KEEP:
+                cur[k] = v.strip()
+        if "Package" in cur:
+            pk.setdefault(cur["Package"], cur)
+    return pk
+
+
+class Archive:
+    def __init__(self, refresh=False):
+        os.makedirs(IDX, exist_ok=True)
+        self.pk, self.base, self.how = {}, {}, None
+        stamp = []
+        rels = []
+        for suite, base in SUITES:
+            sums, how = release(suite, base, refresh)
+            self.how = self.how or how
+            p = index_file(suite, base, sums, "main/binary-arm64/Packages.xz", refresh)
+            rels.append((suite, base, sums, p))
+            stamp.append(sha256(p))
+        pick = os.path.join(IDX, "packages.pickle")
+        key = "v2|" + "|".join(stamp)   # v2: only the KEEP fields
+        data = None
+        if os.path.exists(pick):
+            with open(pick, "rb") as f:
+                data = pickle.load(f)
+            if data.get("key") != key:
+                data = None
+        if data is None:
+            pk, base = {}, {}
+            for suite, b, _, p in rels:
+                for n, f in parse_packages(p).items():
+                    if n not in pk:
+                        pk[n], base[n] = f, b
+            data = {"key": key, "pk": pk, "base": base}
+            with open(pick + ".part", "wb") as f:
+                pickle.dump(data, f)
+            os.replace(pick + ".part", pick)
+        self.pk, self.base = data["pk"], data["base"]
+        self.prov = {}
+        for n, f in self.pk.items():
+            for p in re.split(r",\s*", f.get("Provides", "")):
+                if p:
+                    self.prov.setdefault(p.split()[0], []).append(n)
+        self.sonames = self.soname_map(rels[-1])
+
+    def soname_map(self, rel):
+        """Shared object file name -> the packages that ship it, from trixie
+        main's Contents-arm64, kept as two small text files: sonames, and
+        apps (the packages with a desktop entry, for !AppStore's list).
+        MKDEBAPP_CONTENTS names a directory holding both made on the host
+        (!AppStore's: the machine need not read the 13 MB Contents)."""
+        suite, base, sums, _ = rel
+        fixed = os.environ.get("MKDEBAPP_CONTENTS")
+        out = os.path.join(fixed or IDX, "sonames")
+        apps = os.path.join(fixed or IDX, "apps")
+        want = sums.get("main/Contents-arm64.gz")
+        if not fixed and (not os.path.exists(out) or not os.path.exists(apps) or
+                          open(out).readline().strip() != "# " + str(want)):
+            p = os.path.join(IDX, "Contents-arm64.gz")
+            fetch("%s/dists/%s/main/Contents-arm64.gz" % (base, suite), p)
+            if sha256(p) != want:
+                die("Contents-arm64.gz does not match trixie's InRelease")
+            rx = re.compile(r"^(?:usr/)?lib/aarch64-linux-gnu/([^/\s]+\.so\.[0-9][^/\s]*)\s+(\S+)$")
+            ax = re.compile(r"^usr/share/applications/[^/\s]+\.desktop\s+(\S+)$")
+            desk = set()
+            with gzip.open(p, "rt", encoding="utf-8", errors="replace") as f, open(out + ".part", "w") as o:
+                o.write("# %s\n" % want)
+                for line in f:
+                    if line.startswith(("usr/lib/aarch64-linux-gnu/lib", "lib/aarch64-linux-gnu/lib")):
+                        m = rx.match(line)
+                        if m:
+                            o.write("%s %s\n" % (m.group(1), ",".join(x.split("/")[-1] for x in m.group(2).split(","))))
+                    elif line.startswith("usr/share/applications/"):
+                        m = ax.match(line)
+                        if m:
+                            desk.update(x.split("/")[-1] for x in m.group(1).split(","))
+            with open(apps + ".part", "w") as o:
+                o.write("# %s\n" % want)
+                o.writelines(n + "\n" for n in sorted(desk))
+            os.replace(apps + ".part", apps)
+            os.replace(out + ".part", out)
+            os.remove(p)
+        self.apps = [l.strip() for l in open(apps) if not l.startswith("#")] if os.path.exists(apps) else []
+        m = {}
+        for line in open(out):
+            if not line.startswith("#"):
+                so, pkgs = line.split()
+                m.setdefault(so, set()).update(pkgs.split(","))
+        return m
+
+    def deb(self, name):
+        """The package's .deb in the cache, fetched and checked against the
+        index's SHA256."""
+        f = self.pk[name]
+        path = os.path.join(CACHE, os.path.basename(f["Filename"]))
+        if not os.path.exists(path) or sha256(path) != f["SHA256"]:
+            say("fetching", os.path.basename(path))
+            fetch(self.base[name] + "/" + f["Filename"], path)
+            if sha256(path) != f["SHA256"]:
+                die("%s does not match the index's SHA256" % path)
+        return path
+
+
+# ---- what we provide, and the closure -------------------------------------
+
+def words(path):
+    out = []
+    if os.path.exists(path):
+        for line in open(path):
+            w = line.split("#")[0].strip()
+            if w:
+                out.append(w)
+    return out
+
+
+def elf_info(path):
+    """(soname, [needed], is_elf, e_type) of a file, None if not ELF."""
+    r = purepy.elf_dynamic(path)
+    if r is None:
+        return None
+    return r[0], r[1], True, r[2]
+
+
+def closure(ar, roots, stop, skips, extra=()):
+    """The packages to unpack: the roots and what they depend on (Depends,
+    Pre-Depends), stopping at packages that give what we provide (stop) and
+    at the skip list; an alternative already chosen or provided wins."""
+    pats = [re.compile(s) for s in skips]
+
+    def skipped(n):
+        return any(p.fullmatch(n) for p in pats)
+
+    seen, order, why = set(), [], {}
+    stack = [(p, "asked") for p in list(roots) + list(extra)]
+    while stack:
+        n, w = stack.pop()
+        n = n.split(":")[0]
+        if n in seen:
+            continue
+        forced = w == "asked"
+        if not forced and (n in stop or skipped(n)):
+            continue
+        if n not in ar.pk:
+            alts = [p for p in ar.prov.get(n, []) if not skipped(p)]
+            if not alts:
+                note("unresolved dependency %s (from %s)" % (n, w))
+                continue
+            if any(a in seen or a in stop for a in alts):
+                continue
+            n = alts[0]
+            if n in seen:
+                continue
+        seen.add(n)
+        order.append(n)
+        why[n] = w
+        deps = ar.pk[n].get("Pre-Depends", "") + "," + ar.pk[n].get("Depends", "")
+        for d in re.split(r",\s*", deps):
+            if not d.strip():
+                continue
+            alts = [a.strip().split()[0].split(":")[0] for a in d.split("|")]
+            if any(a in seen or a in stop for a in alts):
+                continue
+            if any(p in stop or p in seen for a in alts for p in ar.prov.get(a, [])):
+                continue
+            pick = next((a for a in alts if not skipped(a) and (a in ar.pk or ar.prov.get(a))), None)
+            if pick:
+                stack.append((pick, n))
+            elif not all(skipped(a) for a in alts):
+                note("unresolved dependency %s (from %s)" % (d.strip(), n))
+    return order, why
+
+
+# ---- unpacking and laying out ---------------------------------------------
+
+def resolve(root, p, depth=0):
+    """p (inside root) with every symbolic link followed inside root (an
+    absolute target is taken as root/...); None if it leads nowhere."""
+    while os.path.islink(p):
+        t = os.readlink(p)
+        p = os.path.join(root, t.lstrip("/")) if t.startswith("/") else os.path.normpath(os.path.join(os.path.dirname(p), t))
+        depth += 1
+        if depth > 40:
+            return None
+    rel = os.path.relpath(p, root)
+    if rel.startswith(".."):
+        return None
+    cur = root
+    parts = rel.split(os.sep)
+    for i, c in enumerate(parts):
+        cur = os.path.join(cur, c)
+        if os.path.islink(cur):
+            # A directory on the way is a link: follow it, then the rest.
+            d = resolve(root, cur, depth + 1)
+            if d is None or depth > 40:
+                return None
+            return resolve(root, os.path.join(d, *parts[i + 1:]), depth + 1) if parts[i + 1:] else d
+    return p if os.path.exists(p) else None
+
+
+def stage(root, src, dst):
+    """Copy root/src to dst, links followed inside root."""
+    r = resolve(root, src)
+    if r is None:
+        return
+    if os.path.isdir(r):
+        os.makedirs(dst, exist_ok=True)
+        for n in sorted(os.listdir(r)):
+            stage(root, os.path.join(r, n), os.path.join(dst, n))
+    elif not os.path.exists(dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(r, dst)
+
+
+def desktop_keys(path):
+    keys, g = {}, False
+    for line in open(path, encoding="utf-8", errors="replace"):
+        line = line.rstrip("\n")
+        if line.startswith("["):
+            g = line == "[Desktop Entry]"
+        elif g and "=" in line and not line.startswith("#"):
+            k, _, v = line.partition("=")
+            keys.setdefault(k.strip(), v.strip())
+    return keys
+
+
+# Directories of /usr/share that are the system's (ours in !Unix or
+# !UnixGUI, or nobody's on RiscOS-64) or that mkdebapp handles itself:
+# never mapped, and the ones in DROP not carried at all.
+SHARED = {"applications", "icons", "pixmaps", "glib-2.0", "mime", "locale", "doc", "man", "info", "fonts",
+          "themes", "X11", "xml", "sgml", "terminfo", "zoneinfo", "i18n", "misc", "ca-certificates",
+          "metainfo", "appdata", "dbus-1", "gtk-3.0", "gtk-2.0", "gtk-4.0", "gettext", "perl5", "python3",
+          "gir-1.0", "vala", "pkgconfig", "aclocal", "sounds", "gnome", "common-licenses", "lintian",
+          "bug", "menu", "help", "bash-completion", "zsh", "fish", "polkit-1", "gnome-shell",
+          "thumbnailers", "mime-info", "application-registry", "debhelper", "gsettings-schemas",
+          "GConf", "apport", "upstart", "alsa", "xsessions", "wayland-sessions", "applications-desktop",
+          "emacs", "vim", "nano", "libthai", "xkeyboard-config-2", "icu", "keyrings", "systemd"}
+DROP = {"doc", "man", "info", "locale", "lintian", "bug", "menu", "help", "bash-completion", "zsh",
+        "fish", "polkit-1", "gnome-shell", "dbus-1", "gir-1.0", "vala", "pkgconfig", "aclocal",
+        "debhelper", "apport", "upstart", "emacs", "vim", "nano", "thumbnailers", "GConf",
+        "xsessions", "wayland-sessions", "systemd", "gsettings-schemas", "common-licenses", "gcc", "gdb",
+        "lintian", "doc-base", "bug"}
+# Directories of the multiarch lib that mkdebapp never carries: modules
+# for our own libraries (GIO, GDK-Pixbuf, GTK 3) built against Debian's,
+# and glibc's.
+LIB_DROP = {"gio", "gdk-pixbuf-2.0", "gtk-3.0", "gtk-2.0", "gconv", "pkgconfig", "dri", "vdpau", "girepository-1.0",
+            "libproxy", "gvfs", "audit", "security", "systemd", "cmake", "libfakeroot", "perl", "perl5",
+            "perl-base", "avahi"}
+
+
+def strings_paths(path, prefixes):
+    """The "/usr/share/<x>", "/usr/lib/<x>" ... names a file has in it."""
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return set()
+    out = set()
+    for pre in prefixes:
+        for m in re.finditer(re.escape(pre.encode()) + rb"([A-Za-z0-9._+-]+)", data):
+            out.add((pre, m.group(1).decode()))
+    return out
+
+
+# ---- symbols ----------------------------------------------------------------
+
+_syms = {}
+
+
+def dynsyms(path):
+    """(defined {name: {versions}}, undefined [(name, version, type, weak)])."""
+    if path in _syms:
+        return _syms[path]
+    r = subprocess.run(["readelf", "-W", "--dyn-syms", path], capture_output=True, text=True)
+    d, u = {}, []
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) < 8 or not f[0].endswith(":"):
+            continue
+        typ, bind, ndx, name = f[3], f[4], f[6], f[7]
+        ver = None
+        if "@" in name:
+            name, _, ver = name.partition("@")
+            ver = ver.lstrip("@")
+        if ndx == "UND":
+            if name:
+                u.append((name, ver, typ, bind == "WEAK"))
+        elif bind in ("GLOBAL", "WEAK", "UNIQUE") and name:
+            d.setdefault(name, set()).add(ver)
+    _syms[path] = (d, u)
+    return d, u
+
+
+def symbol_check(app_elves, app_libs, ours, libc):
+    """What the program and its libraries ask for that neither they nor we
+    give: missing sonames, and undefined (non-weak) symbols, by the
+    library they should come from."""
+    have = {}                            # soname -> path, the app's first
+    for so, p in app_libs.items():
+        have[so] = p
+    # Libraries found through a RUNPATH in a private directory
+    # (PulseAudio's libpulsecommon) count as the application's.
+    for p in glob.glob(os.path.join(os.path.dirname(next(iter(app_libs.values()), "/x/x")), "**", "*.so*"), recursive=True):
+        have.setdefault(os.path.basename(p), p)
+    for d in ours:
+        for p in glob.glob(os.path.join(d, "*.so*")):
+            if p.endswith("-old") or ".so" not in os.path.basename(p):
+                continue
+            have.setdefault(os.path.basename(p), p)
+    clib = set(CLIB_SONAMES)
+    defined = {}
+    for p in set(have.values()) | set(app_elves):
+        for n, vs in dynsyms(p)[0].items():
+            defined.setdefault(n, set()).update(vs)
+    cdef = dynsyms(libc)[0] if libc else {}
+    for n, vs in cdef.items():
+        defined.setdefault(n, set()).update(vs)
+    missing_so, missing = set(), {}
+    glibc_ver = {}
+    for p in app_elves:
+        info = elf_info(p)
+        if not info:
+            continue
+        for so in info[1]:
+            if so not in have and so not in clib:
+                missing_so.add(so)
+        for name, ver, typ, weak in dynsyms(p)[1]:
+            if weak:
+                continue
+            if name not in defined:
+                missing.setdefault(name, (typ, set(), set()))[1].add(os.path.basename(p))
+                if ver:
+                    missing[name][2].add(ver)
+            elif ver and ver.startswith("GLIBC_") and libc and name in cdef and ver not in cdef[name] \
+                    and None not in cdef[name]:
+                glibc_ver.setdefault("%s@%s" % (name, ver), set()).add(os.path.basename(p))
+    return missing_so, missing, glibc_ver
+
+
+# ---- the application --------------------------------------------------------
+
+def mime_types():
+    t = {}
+    if os.path.exists(MIMEMAP):
+        for line in open(MIMEMAP, encoding="latin-1"):
+            w = line.split()
+            if len(w) >= 3 and not line.startswith("#"):
+                t.setdefault(w[0].lower(), w[2].upper())
+    # Other names Debian's entries use for the same types (aliases of a
+    # MimeMap name, so the file type is always MimeMap's).
+    for line in words(os.path.join(HERE, "mimealiases")):
+        a, b = line.split()
+        if b.lower() in t:
+            t.setdefault(a.lower(), t[b.lower()])
+    return t
+
+
+def icon_png(root, icon, work):
+    """The application's icon as a PNG, from its hicolor icons (the
+    largest drawn size, else the scalable one rendered), else pixmaps."""
+    if icon.startswith("/"):
+        p = resolve(root, os.path.join(root, icon.lstrip("/")))
+        cands = [p] if p else []
+        icon = os.path.splitext(os.path.basename(icon))[0]
+    else:
+        cands = []
+    best = None
+    for d in glob.glob(os.path.join(root, "usr/share/icons/hicolor/*/apps/%s.png" % icon)):
+        m = re.search(r"/(\d+)x\d+/", d)
+        s = int(m.group(1)) if m else 0
+        if best is None or abs(s - 128) < abs(best[0] - 128) or (s >= 128 and best[0] < 128):
+            best = (s, d)
+    if best and best[0] >= 64:
+        cands.insert(0, best[1])
+    svgs = glob.glob(os.path.join(root, "usr/share/icons/hicolor/scalable/apps/%s.svg" % icon)) + \
+        glob.glob(os.path.join(root, "usr/share/icons/hicolor/scalable/apps/%s.svgz" % icon))
+    cands += svgs
+    if best:
+        cands.append(best[1])
+    cands += glob.glob(os.path.join(root, "usr/share/pixmaps/%s.*" % icon))
+    for c in cands:
+        if not c or not os.path.exists(c):
+            continue
+        c = resolve(root, c) or c
+        out = os.path.join(work, "icon.png")
+        if c.endswith(".png"):
+            return c
+        if c.endswith((".svg", ".svgz")) and shutil.which("rsvg-convert"):
+            if subprocess.run(["rsvg-convert", "-w", "128", "-h", "128", "-o", out, c]).returncode == 0:
+                return out
+        if shutil.which("convert"):
+            r = subprocess.run(["convert", "-background", "none", "-density", "384", c, "-resize", "128x128",
+                                "PNG32:" + out], capture_output=True)
+            if r.returncode == 0 and os.path.exists(out):
+                return out
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="mkdebapp", description=__doc__.split("\n\n")[0])
+    ap.add_argument("package", nargs="?")
+    ap.add_argument("--name", help="the application's name (!Name); default from its entry")
+    ap.add_argument("--out", default=".", help="where !Name and Name.txz go")
+    ap.add_argument("--entry", help="the .desktop file to use (its base name), if the package has several")
+    ap.add_argument("--with", dest="with_", action="append", default=[], help="another package to carry")
+    ap.add_argument("--without", action="append", default=[], help="a package not to carry")
+    ap.add_argument("--ours", action="append", default=[],
+                    help="a directory of our shared objects, for the symbol check (repeatable)")
+    ap.add_argument("--libc", help="our libc.so, for the symbol check (default: the SDK's)")
+    ap.add_argument("--work", help="the staging directory (default: a temporary one, deleted)")
+    ap.add_argument("--no-tar", action="store_true")
+    ap.add_argument("--keep-tree", action="store_true", help="keep <out>/!Name after making the tar")
+    ap.add_argument("--refresh", action="store_true", help="fetch the indexes again")
+    ap.add_argument("--provided-from", nargs="+", metavar="DIR")
+    a = ap.parse_args()
+
+    if a.provided_from:
+        for d in a.provided_from:
+            print("# %s" % d)
+            for p in sorted(os.listdir(d)):
+                if ".so" in p and not p.endswith("-old"):
+                    print(p.split(",")[0])
+        return
+    if not a.package:
+        ap.error("a package is needed")
+    build(a)
+
+
+def build(a):
+    """Make the application: a is mkdebapp's arguments (package, name, out,
+    entry, with_, without, ours, libc, work, no_tar, keep_tree, refresh).
+    Returns {"name", "dir", "package", "version", "packages": {name:
+    version}, "shared": [sonames in lib that are Debian's and could be
+    shared], "report"}."""
+    del notes[:]
+
+    ar = Archive(a.refresh)
+    if a.package not in ar.pk:
+        die("trixie arm64 has no package %s" % a.package)
+    top = ar.pk[a.package]
+    note("package %s %s (Debian 13 trixie arm64); index %s" % (a.package, top["Version"], ar.how))
+
+    # 1. The closure.
+    provided = set(words(os.path.join(HERE, "provided")))
+    stop = set()
+    for so in provided:
+        if so not in CXX_SONAMES:
+            stop |= ar.sonames.get(so, set())
+    stop.add("libc6")
+    stop |= set(a.without)
+    ours = a.ours or [d for d in os.environ.get("MKDEBAPP_OURS", "").split(":") if d]
+    aliases = {}
+    for line in words(os.path.join(HERE, "aliases")):
+        deb_so, our_so = line.split()
+        f = next((os.path.join(d, our_so) for d in ours if os.path.exists(os.path.join(d, our_so))), None)
+        if f:
+            aliases[deb_so] = f
+            stop |= ar.sonames.get(deb_so, set())
+    skips = words(os.path.join(HERE, "skip")) + [re.escape(w) for w in a.without]
+    stop -= {a.package}
+    order, why = closure(ar, [a.package], stop, skips, a.with_)
+    src = top.get("Source", a.package).split()[0]
+    own = [n for n in order if ar.pk[n].get("Source", n).split()[0] == src]
+
+    work = a.work or tempfile.mkdtemp(prefix="mkdebapp-")
+    root = os.path.join(work, "root")
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root)
+    files = {}
+
+    def unpack(names):
+        for n in names:
+            progress("unpacking %s" % n)
+            files[n] = purepy.deb_extract(ar.deb(n), root)
+
+    say("%s %s: %d packages" % (a.package, top["Version"], len(order)))
+    unpack(order)
+
+    # 2. What the programs need that we do not give, added (once round,
+    # then again for what those need): a soname in a package the closure
+    # stopped at, because we give its other sonames but not this one.
+    def all_elves():
+        out = []
+        for dp, dn, fn in os.walk(root):
+            for f in fn:
+                p = os.path.join(dp, f)
+                if not os.path.islink(p) and os.path.isfile(p):
+                    with open(p, "rb") as fh:
+                        if fh.read(4) == b"\x7fELF":
+                            out.append(p)
+        return out
+
+    for _ in range(3):
+        have = set(provided)
+        elves = all_elves()
+        need = set()
+        for p in elves:
+            i = elf_info(p)
+            if i:
+                if i[0]:
+                    have.add(i[0])
+                have.add(os.path.basename(p))
+                need |= set(i[1])
+        lack = sorted(need - have)
+        more = []
+        for so in lack:
+            pk = sorted(ar.sonames.get(so, set()))
+            pats = [re.compile(x) for x in skips]
+            pk = [p for p in pk if p not in order and p not in stop and p not in a.without and not any(x.fullmatch(p) for x in pats)]
+            if pk:
+                more.append(pk[0])
+        if not more:
+            break
+        say("adding", " ".join(sorted(set(more))), "(sonames we lack)")
+        o2, w2 = closure(ar, sorted(set(more)), stop | set(order), skips)
+        for n in o2:
+            why[n] = w2[n] if w2[n] != "asked" else "a soname we lack"
+        order += o2
+        unpack(o2)
+
+    elves = all_elves()
+    needed = {}
+    for p in elves:
+        i = elf_info(p)
+        if i:
+            for so in i[1]:
+                needed.setdefault(so, set()).add(os.path.relpath(p, root))
+    # Qt draws on Wayland only through its Wayland platform plug-in, which
+    # nothing depends on: added.
+    qtw = [w for so, w in (("libQt5Core.so.5", "qtwayland5"), ("libQt6Core.so.6", "qt6-wayland"))
+           if so in needed and w not in order and w in ar.pk]
+    if qtw:
+        o2, w2 = closure(ar, qtw, stop | set(order), skips)
+        for n in o2:
+            why[n] = "Qt's Wayland plug-in"
+        order += o2
+        unpack(o2)
+        for p in all_elves():
+            i = elf_info(p)
+            if i:
+                for so in i[1]:
+                    needed.setdefault(so, set()).add(os.path.relpath(p, root))
+    borrowed = []
+    for line in words(os.path.join(HERE, "borrow")):
+        so, pkg = line.split()
+        if so in needed and pkg in ar.pk:
+            x = os.path.join(work, "borrow-" + pkg)
+            if not os.path.isdir(x):
+                purepy.deb_extract(ar.deb(pkg), x)
+            f = next((q for q in glob.glob(os.path.join(x, "**", so), recursive=True)), None)
+            if f:
+                borrowed.append((so, pkg, f))
+                if pkg not in order:
+                    order.append(pkg)
+                    why[pkg] = "borrowed " + so
+                    files[pkg] = []
+                    cp = os.path.join(x, "usr/share/doc", pkg, "copyright")
+                    if os.path.exists(cp):
+                        os.makedirs(os.path.join(root, "usr/share/doc", pkg), exist_ok=True)
+                        shutil.copy(cp, os.path.join(root, "usr/share/doc", pkg, "copyright"))
+    cxx = "libstdc++.so.6" in needed
+    if cxx:
+        o2, _ = closure(ar, [p for p in CXX_PACKAGES if p not in order], set(order), skips)
+        for n in o2:
+            why[n] = "Debian's C++ runtime"
+        order += o2
+        unpack(o2)
+
+    # 3. The entry, the program and the name.
+    entries = []
+    for n in own:
+        for f in files[n]:
+            if f.startswith("usr/share/applications/") and f.endswith(".desktop"):
+                entries.append(f)
+    entries = sorted(set(entries))
+    if a.entry:
+        entries = [e for e in entries if os.path.basename(e) == a.entry] or die("no entry " + a.entry)
+    best = None
+    for e in entries:
+        k = desktop_keys(os.path.join(root, e))
+        if k.get("Type", "Application") != "Application" or k.get("NoDisplay") == "true" or not k.get("Exec"):
+            continue
+        score = (a.package in os.path.basename(e)) * 2 + any(c in k["Exec"] for c in ("%f", "%F", "%u", "%U"))
+        if best is None or score > best[0]:
+            best = (score, e, k)
+    if not best:
+        die("%s has no desktop entry with a program to run: not a desktop application" % a.package)
+    _, entry, keys = best
+    exec_words = keys["Exec"].replace('"', "").split()
+    env_vars = []
+    if exec_words and exec_words[0] == "env":
+        exec_words.pop(0)
+        while exec_words and "=" in exec_words[0]:
+            v = exec_words.pop(0)
+            # Not one that asks for X11: the WaylandServer is all there is.
+            if re.match(r"(GDK_BACKEND|QT_QPA_PLATFORM|SDL_VIDEODRIVER)=(x11|xcb)", v):
+                note("entry's %s left out (no X server here)" % v)
+                continue
+            env_vars.append(v)
+    if not exec_words:
+        die("entry %s has no program" % entry)
+    prog_path = exec_words[0]
+    if not prog_path.startswith("/"):
+        for d in ("usr/bin", "usr/games", "bin", "usr/sbin"):
+            if os.path.lexists(os.path.join(root, d, prog_path)):
+                prog_path = "/" + d + "/" + prog_path
+                break
+    real = resolve(root, os.path.join(root, prog_path.lstrip("/")))
+    if real is None:
+        die("the entry's program %s is not in the packages" % exec_words[0])
+    prog = os.path.basename(prog_path)
+    name = a.name
+    if not name:
+        n = re.sub(r"[^A-Za-z0-9]", "", keys.get("Name", ""))
+        name = n if 0 < len(n) <= 10 else re.sub(r"[^A-Za-z0-9]", "", a.package.capitalize())
+    A = os.path.join(os.path.abspath(a.out), "!" + name)
+    shutil.rmtree(A, ignore_errors=True)
+    for d in ("bin", "lib", "share/applications"):
+        os.makedirs(os.path.join(A, d))
+    note("entry %s: Exec=%s" % (os.path.basename(entry), keys["Exec"]))
+
+    # 4. Layout.  The program in bin: itself, or a script that runs it where
+    # it is if it lives in a private directory with its own files.
+    relreal = os.path.relpath(real, root)
+    interp = None
+    with open(real, "rb") as fh:
+        head = fh.read(128)
+    if head.startswith(b"#!"):
+        interp = head[2:].split(b"\n")[0].strip().decode(errors="replace")
+        note("the program is a script for %s" % interp)
+    priv = re.match(r"usr/lib/(?:aarch64-linux-gnu/)?([^/]+)/(.+)$", relreal)
+    if priv and priv.group(1) != "aarch64-linux-gnu":
+        pdir = re.match(r"(usr/lib/(?:aarch64-linux-gnu/)?[^/]+)/", relreal).group(1)
+        inside = os.path.relpath(real, os.path.join(root, pdir))
+        with open(os.path.join(A, "bin", prog), "w") as f:
+            f.write("#!/bin/sh\n# %s: Debian's %s, run where it is in the application's lib (mkdebapp).\n"
+                    'exec "$(dirname "$0")/../lib/%s/%s" "$@"\n' % (prog, "/" + relreal, os.path.basename(pdir), inside))
+        os.chmod(os.path.join(A, "bin", prog), 0o755)
+    else:
+        stage(root, real, os.path.join(A, "bin", prog))
+    # The other programs of the application's own packages.
+    for n in own:
+        for f in files[n]:
+            if re.match(r"(usr/)?(bin|games)/[^/]+$", f) and os.path.basename(f) != prog:
+                stage(root, os.path.join(root, f), os.path.join(A, "bin", os.path.basename(f)))
+    # Libraries by soname; private directories.
+    kept, dropped = [], []
+    for base in (MULTI, "lib/aarch64-linux-gnu", "usr/lib"):
+        d = os.path.join(root, base)
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            p = os.path.join(d, fn)
+            if ".so" in fn and not os.path.isdir(p):
+                r = resolve(root, p)
+                i = elf_info(r) if r else None
+                if not i or not i[0]:
+                    continue
+                so = i[0]
+                if os.path.exists(os.path.join(A, "lib", so)):
+                    continue
+                if so in provided and not (cxx and so in CXX_SONAMES):
+                    dropped.append(so)
+                    continue
+                stage(root, p, os.path.join(A, "lib", so))
+                kept.append(so)
+    for so, pkg, f in borrowed:
+        shutil.copy(f, os.path.join(A, "lib", so))
+        kept.append(so)
+        note("%s: Debian's, from %s (borrow)" % (so, pkg))
+    for so, f in sorted(aliases.items()):
+        if so in needed and not os.path.exists(os.path.join(A, "lib", so)):
+            shutil.copy(f, os.path.join(A, "lib", so))
+            note("%s: ours (%s) under Debian's name (aliases)" % (so, os.path.basename(f)))
+    # BLAS and LAPACK live in alternatives' subdirectories.
+    for alt in glob.glob(os.path.join(root, MULTI, "*/lib*.so.[0-9]*")):
+        if os.path.basename(os.path.dirname(alt)) in ("blas", "lapack", "atlas", "openblas-pthread"):
+            i = elf_info(resolve(root, alt) or alt)
+            if i and i[0] and not os.path.exists(os.path.join(A, "lib", i[0])):
+                stage(root, alt, os.path.join(A, "lib", i[0]))
+                kept.append(i[0])
+    privdirs = {}       # "/usr/lib/x" -> path in the app, relative
+    for base, kind in ((MULTI, "multi"), ("usr/lib", "lib"), ("usr/libexec", "libexec")):
+        d = os.path.join(root, base)
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            p = os.path.join(d, fn)
+            if fn in ("aarch64-linux-gnu", "debug", "locale", "python3", "python3.13", "mime", "sysusers.d",
+                      "tmpfiles.d", "udev", "systemd", "binfmt.d", "modules-load.d", "sysctl.d", "pkgconfig",
+                      "os-release", "valgrind", "cgi-bin", "bfd-plugins", "compat-ld", "gold-ld", "dpkg"):
+                continue
+            if kind == "multi" and fn in LIB_DROP:
+                continue
+            if not os.path.isdir(resolve(root, p) or "/nonexistent") and kind != "libexec":
+                continue
+            dest = "lib/" + fn if kind != "libexec" else "libexec/" + fn
+            if dest in privdirs.values():
+                dest = "lib/usrlib-" + fn
+            stage(root, p, os.path.join(A, dest))
+            privdirs["/" + base + "/" + fn] = dest
+    # Data.
+    for d in sorted(os.listdir(os.path.join(root, "usr/share"))) if os.path.isdir(os.path.join(root, "usr/share")) else []:
+        if d in DROP or d in ("applications", "glib-2.0", "doc-base"):
+            continue
+        if d == "icons":
+            for t in sorted(os.listdir(os.path.join(root, "usr/share/icons"))):
+                if t == "hicolor" or t.lower().startswith(a.package):
+                    stage(root, os.path.join(root, "usr/share/icons", t), os.path.join(A, "share/icons", t))
+            continue
+        stage(root, os.path.join(root, "usr/share", d), os.path.join(A, "share", d))
+    etcdirs = {}
+    for n in own:
+        for f in files[n]:
+            m = re.match(r"etc/([^/]+)", f)
+            if m and m.group(1) not in ("alternatives", "apparmor.d", "dbus-1", "xdg", "systemd", "init.d",
+                                         "logrotate.d", "cron.d", "default", "sysctl.d", "ld.so.conf.d"):
+                etcdirs.setdefault("/etc/" + m.group(1), "etc/" + m.group(1))
+    for e, dest in etcdirs.items():
+        stage(root, os.path.join(root, e.lstrip("/")), os.path.join(A, dest))
+    # The entries, the application's own icons and metainfo.
+    for e in entries:
+        stage(root, os.path.join(root, e), os.path.join(A, "share/applications", os.path.basename(e)))
+    ent = os.path.join(A, "share/applications", os.path.basename(entry))
+    if env_vars or exec_words[0] != prog:
+        txt = open(ent, encoding="utf-8", errors="replace").read()
+        txt = re.sub(r"(?m)^Exec=.*$", lambda m: "Exec=" + " ".join([prog] + exec_words[1:]), txt, count=1)
+        os.chmod(ent, 0o644)
+        open(ent, "w", encoding="utf-8").write(txt)
+
+    # GSettings: the schemas of everything carried, compiled with GTK's.
+    schemas = glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.gschema.xml"))
+    if schemas:
+        sd = os.path.join(work, "schemas")
+        shutil.rmtree(sd, ignore_errors=True)
+        os.makedirs(sd)
+        extra = [] if "libgtk-4.so.1" in needed and "libgtk-3.so.0" not in needed else ["libgtk-3-common"]
+        for n in extra:
+            if n in ar.pk:
+                x = os.path.join(work, "x-" + n)
+                purepy.deb_extract(ar.deb(n), x)
+                schemas += glob.glob(os.path.join(x, "usr/share/glib-2.0/schemas/*.gschema.xml"))
+        for s in schemas:
+            shutil.copy(s, sd)
+        for s in glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.override")):
+            shutil.copy(s, sd)
+        os.makedirs(os.path.join(A, "share/glib-2.0/schemas"), exist_ok=True)
+        gcs = os.environ.get("GLIB_COMPILE_SCHEMAS") or shutil.which("glib-compile-schemas") or "glib-compile-schemas"
+        r = subprocess.run([gcs, "--targetdir=" + os.path.join(A, "share/glib-2.0/schemas"), sd],
+                           capture_output=True, text=True)
+        if r.returncode:
+            note("glib-compile-schemas failed: " + r.stderr.strip()[:300])
+        else:
+            note("GSettings: %d schema files compiled (GTK's with them)" % len(schemas))
+
+    sdk = os.environ.get("SDK") or next((d for d in (os.path.join(TREE, "Sources/Lib/CLib/work/sdk"),
+                                                    "/projects/riscos-64/RiscOS-64/Sources/Lib/CLib/work/sdk")
+                                         if os.path.exists(os.path.join(d, "riscos64/lib/libc.so"))), None)
+    libc = a.libc or (os.path.join(sdk, "riscos64/lib/libc.so") if sdk else None)
+    # Compat objects.
+    cc = None
+    if sdk and os.path.exists(os.path.join(HERE, "compat", "debcompat.c")) and shutil.which(CROSS + "gcc"):
+        cc = [CROSS + "gcc", "-B" + sdk + "/", "-specs=riscos64-dynamic.specs", "-O2", "-fPIC", "-shared", "-Wall"]
+    preload = []
+    prebuilt = os.environ.get("MKDEBAPP_COMPAT")      # !AppStore's lib: the compat objects made on the host
+    if not cc and not (prebuilt and os.path.exists(os.path.join(prebuilt, "libdebcompat.so"))):
+        cc = None
+    if cxx or borrowed:
+        if cc:
+            run(cc + ["-fasynchronous-unwind-tables", "-Wl,--eh-frame-hdr", "-Wl,-soname=libdebcompat.so", "-o",
+                      os.path.join(A, "lib/libdebcompat.so"), os.path.join(HERE, "compat/debcompat.c")])
+        elif prebuilt and os.path.exists(os.path.join(prebuilt, "libdebcompat.so")):
+            shutil.copy(os.path.join(prebuilt, "libdebcompat.so"), os.path.join(A, "lib/libdebcompat.so"))
+        else:
+            die("the SDK is needed for the C++ compat object (SDK=... or gmake -C Sources/Lib/CLib sdk)")
+        preload = ["$A/lib/libdebcompat.so"] + (["$A/lib/libgcc_s.so.1", "$A/lib/libstdc++.so.6"] if cxx else [])
+    if "libcups.so.2" in needed and not os.path.exists(os.path.join(A, "lib/libcups.so.2")):
+        if cc:
+            run(cc + ["-Wl,-soname=libcups.so.2", "-o", os.path.join(A, "lib/libcups.so.2"), os.path.join(HERE, "compat/cups.c")])
+        elif prebuilt and os.path.exists(os.path.join(prebuilt, "libcups.so.2")):
+            shutil.copy(os.path.join(prebuilt, "libcups.so.2"), os.path.join(A, "lib/libcups.so.2"))
+        note("libcups.so.2: a stub with no printers (compat/cups.c)")
+    # 5. Paths compiled in: a directory the application carries that its
+    # programs name ("/usr/share/<x>" in the binary) is mapped there by
+    # a UnixFS$ variable in !Boot (Kernel c.ospath: the longest set
+    # UnixFS$/<a>/<b>... wins).
+    app_files = []
+    for dp, dn, fn in os.walk(A):
+        for f in fn:
+            p = os.path.join(dp, f)
+            if os.path.isfile(p) and not os.path.islink(p):
+                app_files.append(p)
+    app_elves = []
+    for p in app_files:
+        with open(p, "rb") as fh:
+            h = fh.read(4)
+        if h == b"\x7fELF":
+            app_elves.append(p)
+    prefixes = ["/usr/share/", "/usr/lib/aarch64-linux-gnu/", "/usr/lib/", "/usr/libexec/", "/etc/"]
+    named = set()
+    scan = app_elves + [p for p in app_files if p.startswith(os.path.join(A, "bin")) or
+                        p.startswith(os.path.join(A, "lib"))]
+    for p in set(scan):
+        named |= strings_paths(p, prefixes)
+    # Directories named after the application's own packages are its own
+    # whether the name is in a binary whole or put together at run time
+    # (Geany's "/usr" "/share" "/geany").
+    ownnames = set(own) | {src, prog, a.package}
+    for x in ownnames:
+        for pre in prefixes[:4]:
+            named.add((pre, x))
+    maps = {}
+    for pre, x in named:
+        posix = pre + x
+        if pre == "/usr/share/":
+            if x in SHARED or not os.path.isdir(os.path.join(A, "share", x)):
+                continue
+            maps[posix] = "share." + x
+        elif pre in ("/usr/lib/aarch64-linux-gnu/", "/usr/lib/", "/usr/libexec/"):
+            dest = privdirs.get(posix)
+            if dest and x not in ("qt5", "qt6", "gstreamer-1.0", "gtk-4.0", "aarch64-linux-gnu"):
+                maps[posix] = dest.replace("/", ".")
+        elif pre == "/etc/" and posix in etcdirs:
+            maps[posix] = etcdirs[posix].replace("/", ".")
+
+    # 6. Missing pieces, and the environment.
+    app_libs = {os.path.basename(p): p for p in glob.glob(os.path.join(A, "lib", "*.so*"))}
+    stubs = []
+    checked = bool(ours and shutil.which("readelf"))
+    if checked:
+        msos, miss, gver = symbol_check(app_elves, app_libs, ours, libc)
+        for so in sorted(msos):
+            note("MISSING soname %s (needed by %s)" % (so, ", ".join(sorted(needed.get(so, ["?"])))[:200]))
+        # A function our libraries lack is stubbed (it returns 0 and says
+        # so once in the log), so the program loads and the call, if it is
+        # ever made, is seen.  One glibc names (its reference carries a
+        # GLIBC_ version) is CLib's to add: reported as such.
+        for s, (typ, who, vers) in sorted(miss.items()):
+            g = any(v.startswith("GLIBC_") for v in vers)
+            note("MISSING %s %s (%s%s) in %s" % ("glibc symbol" if g else "symbol", s, typ,
+                 (" " + " ".join(sorted(vers))) if vers else "", ", ".join(sorted(who))[:160]))
+            if typ in ("FUNC", "OBJECT") and not s.startswith("_Z"):
+                stubs.append((s, typ))
+        for s, who in sorted(gver.items()):
+            note("MISSING glibc version %s (%s)" % (s, ", ".join(sorted(who))[:160]))
+        if not msos and not miss and not gver:
+            note("symbol check: everything resolves (%d objects)" % len(app_elves))
+    else:
+        note("symbol check not made (no --ours, or no readelf)")
+
+    flags = {
+        "cxx": cxx,
+        "sdl": any(s.startswith("libSDL2") for s in needed),
+        "gl": any(s in needed for s in ("libGL.so.1", "libEGL.so.1", "libGLESv2.so.2", "libepoxy.so.0", "libOpenGL.so.0")),
+        "glx": "libGLX.so.0" in needed or "libGL.so.1" in needed,
+        "openal": "libopenal.so.1" in needed,
+        "qt5": "libQt5Core.so.5" in needed,
+        "qt6": "libQt6Core.so.6" in needed,
+        "gtk4": "libgtk-4.so.1" in needed,
+        "gtk3": "libgtk-3.so.0" in needed,
+        "x11": "libX11.so.6" in needed,
+        "wayland": "libwayland-client.so.0" in needed,
+        "pulse": "libpulse.so.0" in needed,
+        "dbus": "libdbus-1.so.3" in needed,
+        "gst": "libgstreamer-1.0.so.0" in needed,
+        "mozilla": os.path.exists(os.path.join(A, "lib", a.package, "omni.ja")) or
+                   any(os.path.basename(p) == "libxul.so" for p in app_elves),
+        "electron": any(os.path.basename(p) in ("chrome-sandbox", "libffmpeg.so") for p in app_files) or
+                    a.package.startswith("chromium"),
+    }
+    if flags["x11"] and not flags["wayland"] and not (flags["gtk3"] or flags["gtk4"] or flags["qt5"] or
+                                                       flags["qt6"] or flags["sdl"]):
+        note("X11 only: the program draws through Xlib and has no Wayland toolkit")
+    if flags["glx"]:
+        note("asks for GLX/desktop GL (libGL.so.1): only EGL and GLES 2/3 (Mesa) are here")
+    if flags["pulse"]:
+        note("PulseAudio client (libpulse.so.0): no PulseAudio server here")
+    if flags["qt5"] or flags["qt6"]:
+        q = "qt5" if flags["qt5"] else "qt6"
+        if not os.path.isdir(os.path.join(A, "lib", q, "plugins", "platforms")) or \
+                not glob.glob(os.path.join(A, "lib", q, "plugins", "platforms", "*wayland*")):
+            note("Qt without its Wayland platform plug-in (add --with %s)" % ("qtwayland5" if q == "qt5" else "qt6-wayland"))
+    for p in app_elves:
+        with open(p, "rb") as fh:
+            h = fh.read(18)
+        if h[16] in (2, 3) and os.path.getsize(p) > 31 << 20 and p.startswith(os.path.join(A, "bin")):
+            note("program %s is %d MB: over the 31 MB a PIE program may be (LinuxBinaries, shared-libs-for-apps)"
+                 % (os.path.relpath(p, A), os.path.getsize(p) >> 20))
+    if interp and not re.match(r"(/usr)?/bin/(ba|da)?sh\b", interp):
+        note("the program needs the interpreter %s (Debian's; ours is native and its modules differ)" % interp)
+
+    if not checked and prebuilt and os.path.exists(os.path.join(prebuilt, "libdebstubs.so")):
+        # No symbol check here (the machine): the stubs the host's checks of
+        # the tested applications found, all in one (mkappstore).
+        shutil.copy(os.path.join(prebuilt, "libdebstubs.so"), os.path.join(A, "lib/libdebstubs.so"))
+        preload.append("$A/lib/libdebstubs.so")
+        note("libdebstubs.so: !AppStore's (the stubs the tested applications need)")
+    if stubs and cc:
+        sfile = os.path.join(work, "debstubs.c")
+        with open(sfile, "w") as f:
+            f.write("/* What our libraries lack that this program imports (mkdebapp's symbol check):\n"
+                    "   each returns 0 and says so once on stderr. */\n#include <stdio.h>\n")
+            for s, typ in stubs:
+                if typ == "OBJECT":   # a pointer that is never set (epoxy's GLX entry points)
+                    f.write("void *%s[4];\n" % s)
+                else:
+                    f.write("long %s(void) { static int t; if (!t++) fputs(\"debstubs: %s called\\n\", stderr); return 0; }\n" % (s, s))
+        run(cc + ["-Wl,-soname=libdebstubs.so", "-o", os.path.join(A, "lib/libdebstubs.so"), sfile])
+        preload.append("$A/lib/libdebstubs.so")
+        note("libdebstubs.so: %d functions our libraries lack, each returning 0: %s" % (len(stubs), " ".join(x for x, _ in stubs)[:400]))
+
+    # Launch.
+    L = ["# !%s.Launch: read by !UnixGUI's launcher (Doc.Plans.Packages 9.1).  Made by" % name,
+         "# mkdebapp from Debian 13's %s %s, unchanged; the Debian libraries" % (a.package, top["Version"]),
+         "# it needs that RiscOS-64 does not give are in lib.", "prepare() {",
+         "  export LD_LIBRARY_PATH=$A/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"]
+    if preload:
+        L += ["  # Debian's C++ runtime (and debcompat, what it needs of the C library) bound",
+              "  # first: some of our libraries carry a copy of our own C++ runtime.",
+              '  export LD_PRELOAD="%s"' % " ".join(preload)]
+    for v in env_vars:
+        L.append("  export %s" % v)
+    if flags["sdl"]:
+        L.append("  export SDL_VIDEODRIVER=wayland")
+        if flags["gl"]:
+            L.append("  unset SDL_RENDER_DRIVER")
+    if flags["openal"]:
+        L.append("  export ALSOFT_DRIVERS=port   # openal-soft's PortAudio backend, on SoundStream")
+    for q in ("qt5", "qt6"):
+        if flags[q]:
+            L += ["  export QT_QPA_PLATFORM=wayland QT_PLUGIN_PATH=$A/lib/%s/plugins" % q,
+                  "  export QT_QPA_PLATFORM_PLUGIN_PATH=$A/lib/%s/plugins/platforms" % q,
+                  "  export QML2_IMPORT_PATH=$A/lib/%s/qml QML_IMPORT_PATH=$A/lib/%s/qml" % (q, q),
+                  "  export QT_XKB_CONFIG_ROOT=${XKB_CONFIG_ROOT:-/opt/unixgui/share/xkb} QT_ACCESSIBILITY=0",
+                  "  export QT_QUICK_BACKEND=software QT_WAYLAND_DISABLE_WINDOWDECORATION=0"]
+    if flags["gtk4"]:
+        L.append("  export GSK_RENDERER=cairo GDK_DISABLE=gl,vulkan")
+    if flags["gst"]:
+        L += ["  export GST_PLUGIN_SYSTEM_PATH_1_0=$A/lib/gstreamer-1.0 GST_REGISTRY_1_0=$XDG_CACHE_HOME/gst-registry.bin",
+              "  [ -x $A/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner ] && export GST_PLUGIN_SCANNER_1_0=$A/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner"]
+    if flags["mozilla"]:
+        L += ["  export MOZ_ENABLE_WAYLAND=1 MOZ_CRASHREPORTER_DISABLE=1 MOZ_DISABLE_WAYLAND_PROXY=1",
+              "  export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1",
+              "  export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_DISABLE_GPU_SANDBOX=1",
+              "  export LIBGL_ALWAYS_SOFTWARE=1 MOZ_WEBRENDER=0"]
+    if flags["pulse"]:
+        L.append("  export PULSE_SERVER=none")
+    L += ["  export NO_AT_BRIDGE=1", "  unset DISPLAY", "}"]
+    if flags["electron"]:
+        L += ["start() {", '  "$BIN" --no-sandbox --ozone-platform=wayland --disable-gpu --no-zygote "$@"', "}"]
+    q = os.path.join(HERE, "quirks", a.package)
+    if os.path.isfile(os.path.join(q, "Launch")):
+        L += ["", "# quirks/%s (mkdebapp)" % a.package] + open(os.path.join(q, "Launch")).read().rstrip("\n").split("\n")
+        note("quirks: quirks/%s/Launch" % a.package)
+    if os.path.isdir(os.path.join(q, "files")):
+        shutil.copytree(os.path.join(q, "files"), A, dirs_exist_ok=True)
+        note("quirks: quirks/%s/files" % a.package)
+    open(os.path.join(A, "Launch"), "w").write("\n".join(L) + "\n")
+
+    # 7. !Boot, !Run, !Help, the sprites, Copyright.
+    desc = top.get("Description", "")
+    comment = keys.get("Comment") or desc
+    mt = mime_types()
+    types = []
+    for m in keys.get("MimeType", "").split(";"):
+        t = mt.get(m.strip().lower())
+        if t and t not in ("FFF", "FFD", "FFE") and t not in types:
+            types.append(t)
+    B = ["| !%s.!Boot: its icon, the runtime the Unix desktop programs share" % name,
+         "| (!Boot.Resources.!UnixGUI) if the Filer has not seen it yet, and where",
+         "| the directories its programs name (Debian's paths) are.  Made by mkdebapp.",
+         "Set %s$Dir <Obey$Dir>" % name, "IconSprites <Obey$Dir>.!Sprites",
+         'If "<UnixGUI$Dir>" = "" Then IfThere <Boot$Dir>.Resources.!UnixGUI.!Boot Then /<Boot$Dir>.Resources.!UnixGUI.!Boot']
+    if maps:
+        B.append("| Debian's places for its data, compiled into its programs (Kernel c.ospath).")
+        for posix in sorted(maps):
+            B.append("Set UnixFS$%s <Obey$Dir>.%s" % (posix, maps[posix]))
+    if types:
+        B += ["| File types it opens, from its entry's MimeType: claimed only if no other",
+              "| application has."]
+        for t in types:
+            B.append('If "<Alias$@RunType_%s>" = "" Then Set Alias$@RunType_%s Run <%s$Dir>.!Run %%%%*0' % (t, t, name))
+    open(os.path.join(A, "!Boot,feb"), "w").write("\n".join(B) + "\n")
+    R = ["| !%s.!Run: %s" % (name, comment[:70]),
+         "| Debian 13's own arm64 %s %s, unchanged, run on CLib's glibc front door" % (a.package, top["Version"]),
+         "| and the shared libraries in !Unix.lib, !UnixGUI.lib and its own lib,",
+         "| through !UnixGUI's launcher (its output goes to %s.log).  Made by mkdebapp." % name,
+         "/<Obey$Dir>.!Boot",
+         'If "<UnixGUI$Dir>" = "" Then Error %s needs !UnixGUI in !Boot.Resources (the Unix desktop runtime).' % name,
+         "Set Alias$%s_Start WimpTask Sh /opt/unixgui/launch <%s$Dir> %s %s %%%%*0" % (name, name, name, prog),
+         "%s_Start %%*0" % name, "Unset Alias$%s_Start" % name]
+    open(os.path.join(A, "!Run,feb"), "w").write("\n".join(R) + "\n")
+    ctl = purepy.deb_control(ar.deb(a.package))
+    long = "\n".join(l[1:] for l in ctl.split("\nDescription:", 1)[-1].split("\n")[1:] if l.startswith(" "))
+    long = re.sub(r"(?m)^\.$", "", long).strip()
+    H = ["%s" % keys.get("Name", name), "", comment, "", long, "",
+         "This is Debian 13's own arm64 build (%s %s), unchanged," % (a.package, top["Version"]),
+         "with the Debian libraries it needs that RiscOS-64 does not give in its",
+         "lib directory.  It runs on the desktop's Wayland server; what it prints",
+         "goes to %s.log in your runtime directory." % name, "",
+         "Its licences, and those of every Debian package it carries, are in",
+         "Copyright."]
+    open(os.path.join(A, "!Help,fff"), "w").write("\n".join(H) + "\n")
+    png = icon_png(root, keys.get("Icon", a.package), work)
+    if png:
+        try:
+            purepy.sprites("!" + name.lower(), png, A)
+        except Exception as e:  # noqa: BLE001
+            note("the icon %s could not be made into sprites: %s" % (png, e))
+    else:
+        note("no icon found for %s: no sprites" % keys.get("Icon"))
+    with open(os.path.join(A, "Copyright,fff"), "w", encoding="utf-8") as f:
+        for n in sorted(order):
+            p = resolve(root, os.path.join(root, "usr/share/doc", n, "copyright"))
+            if p and os.path.isfile(p):
+                f.write("==== Debian package %s %s ====\n\n" % (n, ar.pk[n]["Version"]))
+                f.write(open(p, encoding="utf-8", errors="replace").read())
+                f.write("\n")
+    with open(os.path.join(A, "DebianPackages"), "w") as f:
+        f.write("# The Debian 13 (trixie) arm64 packages in this application (mkdebapp).\n")
+        for n in sorted(order):
+            f.write("%s %s\n" % (n, ar.pk[n]["Version"]))
+    # x bits: programs and scripts with them in the package keep them
+    # (copy2); everything else readable by all.
+    for dp, dn, fn in os.walk(A):
+        os.chmod(dp, 0o755)
+        for f in fn:
+            p = os.path.join(dp, f)
+            m = os.stat(p).st_mode
+            os.chmod(p, 0o755 if m & 0o111 else 0o644)
+
+    # 8. Report and tar.
+    size = sum(os.path.getsize(p) for p in app_files if os.path.exists(p)) >> 20
+    rep = os.path.join(os.path.abspath(a.out), name + ".report")
+    with open(rep, "w") as f:
+        f.write("mkdebapp %s -> !%s (%d MB, %d files) %s\n" % (a.package, name, size, len(app_files), time.strftime("%d/%m/%Y %H:%M")))
+        for line in notes:
+            f.write(line + "\n")
+        f.write("flags: %s\n" % " ".join(k for k, v in flags.items() if v))
+        f.write("libraries kept (%d): %s\n" % (len(kept), " ".join(sorted(kept))))
+        used = sorted((set(needed) & provided) | set(dropped))
+        f.write("ours used (%d): %s\n" % (len(used), " ".join(used)))
+        f.write("UnixFS$ maps: %s\n" % " ".join("%s=%s" % kv for kv in sorted(maps.items())))
+        f.write("packages (%d):\n" % len(order))
+        for n in sorted(order):
+            f.write("  %s %s <- %s\n" % (n, ar.pk[n]["Version"], why.get(n, "?")))
+    say("!%s: %d MB, %d files; report %s" % (name, size, len(app_files), rep))
+    for line in notes:
+        if line.startswith(("MISSING", "X11", "asks", "Qt without", "program ", "the program needs")):
+            say("  " + line[:200])
+    if not a.no_tar:
+        tx = os.path.join(os.path.abspath(a.out), name + ".txz")
+        with open(tx + ".part", "wb") as o:
+            t = subprocess.Popen(["tar", "-C", os.path.abspath(a.out), "--owner=0", "--group=0", "-cf", "-", "!" + name],
+                                 stdout=subprocess.PIPE)
+            run(["xz", "-T0", "-6"], stdin=t.stdout, stdout=o)
+            if t.wait():
+                die("tar failed")
+        os.replace(tx + ".part", tx)
+        say("%s: %d MB" % (tx, os.path.getsize(tx) >> 20))
+        if not a.keep_tree:
+            shutil.rmtree(A)
+    if not a.work:
+        shutil.rmtree(work, ignore_errors=True)
+    private = set(CXX_SONAMES) | {so for so, _, _ in borrowed} | set(aliases) | \
+        {"libdebcompat.so", "libdebstubs.so", "libcups.so.2"}
+    return {"name": name, "dir": A, "package": a.package, "version": top["Version"], "report": rep,
+            "packages": {n: ar.pk[n]["Version"] for n in order},
+            "shared": sorted(so for so in kept if so not in private), "flags": flags}
+
+
+if __name__ == "__main__":
+    main()
