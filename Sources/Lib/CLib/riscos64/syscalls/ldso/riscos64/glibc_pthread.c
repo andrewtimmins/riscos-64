@@ -140,3 +140,53 @@ int pthread_rwlockattr_getkind_np(const pthread_rwlockattr_t *restrict a, int *r
 }
 
 void pthread_kill_other_threads_np(void) { }
+
+/* glibc's CPU sets in thread attributes (glibc 2.32 and 2.34): the CPUs a
+ * thread made with the attributes may run on, set before it runs (our
+ * pthread_create, src/thread/riscos64).  CLib's CPUs are those of one
+ * unsigned long (OS_Thread's CPU numbers are below 64), kept in words of
+ * pthread_attr_t that musl does not use; a set naming a CPU past that is
+ * refused, as glibc refuses one past the kernel's.  OS_Thread ties a
+ * thread to one CPU or to all of them, so pthread_create fails (EINVAL)
+ * for any other set, as sched_setaffinity does. */
+#define _a_cpumask __u.__s[5]
+#define _a_cpumask_set __u.__i[12]
+
+int pthread_attr_setaffinity_np(pthread_attr_t *a, size_t size, const cpu_set_t *set)
+{
+	const unsigned char *b = (const unsigned char *)set;
+	unsigned long m = 0;
+	size_t i;
+	if (!set || !size) {
+		a->_a_cpumask_set = 0;
+		a->_a_cpumask = 0;
+		return 0;
+	}
+	for (i = 0; i < size; i++) {
+		if (i >= sizeof m) {
+			if (b[i]) return EINVAL;
+		} else {
+			m |= (unsigned long)b[i] << (8 * i);
+		}
+	}
+	a->_a_cpumask = m;
+	a->_a_cpumask_set = 1;
+	return 0;
+}
+
+int pthread_attr_getaffinity_np(const pthread_attr_t *a, size_t size, cpu_set_t *set)
+{
+	unsigned char *b = (unsigned char *)set;
+	unsigned long m;
+	size_t i;
+	if (a->_a_cpumask_set) {
+		m = a->_a_cpumask;
+	} else {
+		/* None given: every CPU, as glibc reports. */
+		m = 0;
+		if (__syscall(SYS_sched_getaffinity, 0, sizeof m, &m) < 0) m = ~0ul;
+	}
+	for (i = 0; i < size; i++) b[i] = i < sizeof m ? (unsigned char)(m >> (8 * i)) : 0;
+	if (size < sizeof m && (m >> (8 * size))) return EINVAL;
+	return 0;
+}
