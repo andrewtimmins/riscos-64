@@ -14,7 +14,7 @@
 """appstore.py: !AppStore's worker (Doc.Plans.AppStore), run by its window
 (bin/appstore) and usable from a shell.  Every line it prints is one of
 
-  APP <tab> package <tab> version <tab> mark <tab> installed as <tab> installed version <tab> update <tab> summary
+  APP <tab> package <tab> version <tab> mark <tab> installed as <tab> installed version <tab> update <tab> summary <tab> size in KB
   INSTALLED <tab> name <tab> package <tab> version
   UPDATE <tab> name <tab> package <tab> installed version <tab> new version
   PROGRESS text       a step, for the window's status line
@@ -64,6 +64,7 @@ os.environ["MKDEBAPP_PROGRESS"] = "1"
 # No symbol check here: readelf over every file is slow on the machine, and
 # the stubs it would make need a compiler; the prebuilt ones are used.
 os.environ.setdefault("MKDEBAPP_NOCHECK", "1")
+os.environ.setdefault("MKDEBAPP_DROP_DEBS", "1")
 for k, f in (("MKDEBAPP_KEYRING", "debian-archive-13.gpg"), ("MKDEBAPP_MIMEMAP", "MimeMap"),
              ("MKDEBAPP_COMPAT", "compat"), ("MKDEBAPP_CONTENTS", "contents"),
              ("GLIB_COMPILE_SCHEMAS", "bin/glib-compile-schemas")):
@@ -130,6 +131,7 @@ def rostool(*args):
 
 
 def archive(refresh=False):
+    out("STAGE Reading Debian's index%s" % (" (fetching it again)" if refresh else ""))
     out("PROGRESS reading Debian's index%s" % (" (fetching it again)" if refresh else ""))
     return debcore.Archive(refresh)
 
@@ -148,7 +150,7 @@ def cmd_list(refresh):
         ver = iv["version"] if iv else ""
         upd = "yes" if iv and iv["version"] != f["Version"] else ""
         out("APP", n, f["Version"], (mark + (": " + why if why else "")) if mark else "untested",
-            iname, ver, upd, f.get("Description", ""))
+            iname, ver, upd, f.get("Description", ""), f.get("Installed-Size", "0"))
     out("DONE %d packages, index %s" % (len(ar.apps), ar.how))
 
 
@@ -196,6 +198,8 @@ def install(package, name=None, replace=False):
         else:
             shutil.rmtree(stage, ignore_errors=True)
             fail("AppsUnix already has a !%s that the AppStore did not install" % name)
+    out("STAGE Installing !%s into AppsUnix" % name)
+    out("FILE " + riscos(dest))
     os.rename(info["dir"], dest)
     shutil.rmtree(stage, ignore_errors=True)
     # Shared libraries: once, in !UnixGUI's lib, counted.
@@ -238,6 +242,8 @@ def remove(name, quiet=False):
             if len(w) >= 2 and w[0] == "Set" and w[1].startswith("UnixFS$"):
                 rostool("cli", "Unset " + w[1])
     rostool("cli", "Unset %s$Dir" % name)
+    out("STAGE Removing !%s" % name)
+    out("FILE " + riscos(d))
     out("PROGRESS deleting !%s" % name)
     shutil.rmtree(d, ignore_errors=True)
     for so in app.get("shared", []):
@@ -270,7 +276,17 @@ def updates():
     out("DONE %d of %d installed applications have updates" % (n, len(db["apps"])))
 
 
+def cancelled(signum, frame):
+    """Cancel in the window (SIGTERM): what was half made is deleted."""
+    for d in (os.path.join(APPS, ".appstore-new"), os.path.join(DATA, "work")):
+        shutil.rmtree(d, ignore_errors=True)
+    out("ERROR cancelled: nothing was installed")
+    sys.exit(1)
+
+
 def main():
+    import signal
+    signal.signal(signal.SIGTERM, cancelled)
     ap = argparse.ArgumentParser(prog="appstore")
     ap.add_argument("command", choices=["list", "refresh", "install", "remove", "updates", "update", "installed"])
     ap.add_argument("arg", nargs="?")

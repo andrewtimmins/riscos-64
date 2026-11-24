@@ -80,6 +80,13 @@ def progress(line):
         print("PROGRESS " + line, flush=True)
 
 
+def emit(kind, *v):
+    """!AppStore's progress window: STAGE <what>, COUNT <n> <of>, BYTES <done>
+    <total>, FILE <name> (MKDEBAPP_PROGRESS=1)."""
+    if os.environ.get("MKDEBAPP_PROGRESS"):
+        print(kind + " " + " ".join(str(x) for x in v), flush=True)
+
+
 def note(line):
     notes.append(line)
 
@@ -97,7 +104,17 @@ def run(cmd, **kw):
 def fetch(url, dest):
     tmp = dest + ".part"
     with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as f:
-        shutil.copyfileobj(r, f, 1 << 20)
+        total = int(r.headers.get("Content-Length") or 0)
+        done, told = 0, 0
+        while True:
+            b = r.read(1 << 18)
+            if not b:
+                break
+            f.write(b)
+            done += len(b)
+            if done - told >= 1 << 19 or done == total:
+                emit("BYTES", done, total)
+                told = done
     os.replace(tmp, dest)
 
 
@@ -295,6 +312,7 @@ class Archive:
         path = os.path.join(CACHE, os.path.basename(f["Filename"]))
         if not os.path.exists(path) or sha256(path) != f["SHA256"]:
             say("fetching", os.path.basename(path))
+            emit("FILE", "%s %s (%s KB)" % (name, f["Version"], int(f.get("Size", 0)) >> 10))
             fetch(self.base[name] + "/" + f["Filename"], path)
             if sha256(path) != f["SHA256"]:
                 die("%s does not match the index's SHA256" % path)
@@ -656,6 +674,7 @@ def build(a):
             stop |= ar.sonames.get(deb_so, set())
     skips = words(os.path.join(HERE, "skip")) + [re.escape(w) for w in a.without]
     stop -= {a.package}
+    emit("STAGE", "Resolving what %s needs" % a.package)
     order, why = closure(ar, [a.package], stop, skips, a.with_)
     src = top.get("Source", a.package).split()[0]
     own = [n for n in order if ar.pk[n].get("Source", n).split()[0] == src]
@@ -666,10 +685,39 @@ def build(a):
     os.makedirs(root)
     files = {}
 
+    control = [""]
+
     def unpack(names):
-        for n in names:
+        # Room first: the packages, unpacked (about three times their size),
+        # and the application made from them, on the disc the work is on
+        # (!AppStore: 24/11/2026 a 250 MB VLC filled the Pinebook's card
+        # half way through, and every read after gave I/O errors).
+        need = sum(int(ar.pk[n].get("Size", 0)) + 3 * int(ar.pk[n].get("Installed-Size", 0)) * 1024
+                   for n in names)
+        try:
+            st = os.statvfs(work)
+            free = st.f_bavail * st.f_frsize
+        except OSError:
+            free = None
+        if free is not None and free < need:
+            die("there is not enough free space: %s needs about %d MB while it is made, and the disc has "
+                "%d MB free" % (a.package, need >> 20, free >> 20))
+        emit("STAGE", "Downloading and verifying the packages")
+        debs = {}
+        for i, n in enumerate(names):
+            emit("COUNT", i + 1, len(names))
+            emit("FILE", n)
+            debs[n] = ar.deb(n)
+        emit("STAGE", "Unpacking the packages")
+        for i, n in enumerate(names):
+            emit("COUNT", i + 1, len(names))
+            emit("FILE", n)
             progress("unpacking %s" % n)
-            files[n] = purepy.deb_extract(ar.deb(n), root)
+            files[n] = purepy.deb_extract(debs[n], root, lambda f: emit("FILE", "%s: %s" % (n, f)))
+            if n == a.package:
+                control[0] = purepy.deb_control(debs[n])
+            if os.environ.get("MKDEBAPP_DROP_DEBS"):
+                os.remove(debs[n])          # the machine: not kept, to halve what the work needs
 
     say("%s %s: %d packages" % (a.package, top["Version"], len(order)))
     unpack(order)
@@ -819,6 +867,8 @@ def build(a):
         os.makedirs(os.path.join(A, d))
     note("entry %s: Exec=%s" % (os.path.basename(entry), keys["Exec"]))
 
+    emit("STAGE", "Laying out the application")
+    emit("FILE", "!" + name)
     # 4. Layout.  The program in bin: itself, or a script that runs it where
     # it is if it lives in a private directory with its own files.
     relreal = os.path.relpath(real, root)
@@ -928,6 +978,7 @@ def build(a):
         os.chmod(ent, 0o644)
         open(ent, "w", encoding="utf-8").write(txt)
 
+    emit("STAGE", "Making its settings, icon and files")
     # GSettings: the schemas of everything carried, compiled with GTK's.
     schemas = glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.gschema.xml"))
     if schemas:
@@ -1190,7 +1241,7 @@ def build(a):
          "Set Alias$%s_Start WimpTask Sh /opt/unixgui/launch <%s$Dir> %s %s %%%%*0" % (name, name, name, prog),
          "%s_Start %%*0" % name, "Unset Alias$%s_Start" % name]
     open(os.path.join(A, "!Run,feb"), "w").write("\n".join(R) + "\n")
-    ctl = purepy.deb_control(ar.deb(a.package))
+    ctl = control[0] or purepy.deb_control(ar.deb(a.package))
     long = "\n".join(l[1:] for l in ctl.split("\nDescription:", 1)[-1].split("\n")[1:] if l.startswith(" "))
     long = re.sub(r"(?m)^\.$", "", long).strip()
     H = ["%s" % keys.get("Name", name), "", comment, "", long, "",

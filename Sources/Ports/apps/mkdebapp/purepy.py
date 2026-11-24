@@ -67,7 +67,7 @@ def _open_tar(name, data):
     raise ValueError("unknown member " + name)
 
 
-def deb_extract(path, root):
+def deb_extract(path, root, tell=None):
     """Unpack the package's data into root; its file names (as dpkg -c gives
     them, without "./"), links included."""
     names = []
@@ -84,6 +84,8 @@ def deb_extract(path, root):
                     os.makedirs(dest, exist_ok=True)
                     continue
                 names.append(n)
+                if tell and len(names) % 50 == 1:
+                    tell(n)
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 if os.path.lexists(dest) and not os.path.isdir(dest):
                     os.remove(dest)
