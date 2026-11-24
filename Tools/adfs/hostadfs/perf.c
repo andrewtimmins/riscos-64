@@ -151,6 +151,26 @@ int main(int argc, char *argv[])
   limit("zones walked a catalogue of 200", (double)(adfs_cache_stats.zone_walks - walks) / 20,
         0.0);
 
+  /* A small file made and written, as a shell's "echo x > f" or one file
+   * of an unpacked tree: timed and its block calls counted, for the board's
+   * 11 ms a file (24/11/2026). */
+  {
+    uint64_t      many = make(scratch, "Many", true, NULL);
+    unsigned long writes = host_block_writes;
+    unsigned long reads0 = host_block_reads;
+
+    start = now_ns();
+    for (int i = 0; i < 100; i++) {
+      char name[16];
+
+      snprintf(name, sizeof name, "Made%03d", i);
+      (void)make(many, name, false, "xxxxxxxxxxxxxxxx\n");
+    }
+    printf("perf: make and write a small file: %.1f us each on this machine, %.1f block "
+           "writes and %.1f block reads each\n", (now_ns() - start) / 100 / 1000.0,
+           (double)(host_block_writes - writes) / 100, (double)(host_block_reads - reads0) / 100);
+  }
+
   /* What is kept follows every change: a file made, found, removed, not
    * found; F4K grown to 8192 (the map changes) and read back whole. */
   made = make(a, "New", false, "new one");

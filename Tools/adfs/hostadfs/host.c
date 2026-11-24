@@ -260,6 +260,52 @@ static void dates(void)
   want(stamp_of(f, &mtime) == cs && mtime == chosen, "a chmod leaves both as they were");
 }
 
+/* What *Copy and Filer_Action do to a typed file (24/11/2026: Andy found
+ * copies to the Pinebook Pro's eMMC losing their types): OpenOut makes
+ * it Data, stamped now; the data goes in a piece at a time, growing it
+ * from nothing; the close stamps it; then the source's load and exec are
+ * set on it, and then its access.  Each type must read back. */
+static void copied(void)
+{
+  static const uint32_t types[] = { 0xFEB, 0xFF9, 0xFFF, 0xFFA, 0xAE5 };
+  static char           piece[4096];
+
+  memset(piece, 'c', sizeof piece);
+  for (unsigned t = 0; t < sizeof types / sizeof types[0]; t++) {
+    char       name[32], what[80];
+    vfs_attr_t attr;
+    uint64_t   ino = 0, stamp = CS_1970 + 5000000000ull + t;
+    uint32_t   load = 0xFFF00000u | (types[t] << 8) | (uint32_t)(stamp >> 32);
+
+    snprintf(name, sizeof name, "Copied%u", t);
+    memset(&attr, 0, sizeof attr);
+    attr.kind = VFS_FILE;
+    attr.access = VFS_ACCESS_READ | VFS_ACCESS_WRITE;
+    attr.load = 0xFFFFFD00u | (uint32_t)((stamp - 100u) >> 32);
+    attr.exec = (uint32_t)(stamp - 100u);
+    step(l_create(&disc, ROOT_INO, name, &attr, &ino), name);
+    for (unsigned k = 0; k < 4u; k++)
+      step(l_write(&disc, ino, NULL, (uint64_t)k * sizeof piece, piece, sizeof piece),
+           "a piece of it");
+    ino = find(ROOT_INO, name);           /* it may have moved as it grew */
+    restamp(ino, stamp - 50u);            /* the close */
+    step(l_get_attr(&disc, ino, &attr), "read to set the type");
+    attr.load = load;
+    attr.exec = (uint32_t)stamp;
+    attr.have = 0;
+    step(l_set_attr(&disc, ino, &attr), "set load and exec");
+    step(l_get_attr(&disc, ino, &attr), "read to set the access");
+    attr.access = VFS_ACCESS_READ | VFS_ACCESS_WRITE | VFS_ACCESS_PUBLIC_READ;
+    attr.have = 0;
+    step(l_set_attr(&disc, ino, &attr), "set the access");
+    step(l_get_attr(&disc, find(ROOT_INO, name), &attr), "read it back");
+    snprintf(what, sizeof what, "a copied file of type &%03X keeps its type, stamp and length",
+             (unsigned)types[t]);
+    want(attr.load == load && attr.exec == (uint32_t)stamp && attr.size == 4u * sizeof piece,
+         what);
+  }
+}
+
 /* POSIX's names, FIFOs and lengths on G (17/11/2026: the tools' own test
  * suites on the board could not make po/en@quot.header, a name with a
  * control character in it, or a FIFO, and a 4 GB truncate was refused). */
@@ -374,6 +420,7 @@ int main(int argc, char *argv[])
   }
   xattrs();
   dates();
+  copied();
   posix();
   root(f);
   fclose(f);
