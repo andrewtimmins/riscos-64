@@ -1,0 +1,263 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Small blocks in size classes (h.slab).
+ *
+ * A slab is one chunk: this header, then its blocks.  A block is either
+ * in use (its bit set), on the slab's free list (linked through its first
+ * word), or past the slab's never-used mark, so a new slab needs no pass
+ * over its blocks.  A class's slabs with room are on its partial list;
+ * full ones are on no list, and are found again from a freed block's
+ * address.  Every operation is a constant number of steps under one
+ * class's lock; a chunk is got or given back with no lock held.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "slab.h"
+#include "spinlock.h"
+#include "string.h"
+
+#define BITMAP_WORDS (SLAB_CHUNK / 16u / 64u)   /* a bit for every 16 bytes */
+
+enum { ON_NONE, ON_PARTIAL, ON_EMPTY };
+
+struct slab {
+  slab_t   *next, *prev;           /* on the class's partial list */
+  void     *free;                  /* freed blocks */
+  uint8_t  *blocks;                /* the first */
+  uint32_t  cls, size, capacity;
+  uint32_t  used;                  /* blocks in use */
+  uint32_t  unused;                /* blocks from here on never given out */
+  uint32_t  on;                    /* ON_ */
+  uint64_t  bits[BITMAP_WORDS];    /* in use */
+};
+
+#define HEADER (((sizeof(slab_t)) + 15u) & ~(uint64_t)15u)
+
+/* --- Size classes ------------------------------------------------------- */
+
+static uint32_t size_of_class(unsigned i)
+{
+  unsigned p, k;
+
+  if (i < 8)
+    return 16u * (i + 1);
+  p = 7 + (i - 8) / 4;
+  k = (i - 8) % 4;
+  return (1u << p) + (k + 1) * (1u << (p - 2));
+}
+
+static int class_of(uint64_t size)
+{
+  unsigned p;
+
+  if (size == 0 || size > SLAB_LARGEST)
+    return -1;
+  if (size <= 128)
+    return (int)((size + 15) / 16 - 1);
+  p = 63u - (unsigned)__builtin_clzll(size - 1);      /* 2^p < size <= 2^(p+1) */
+  return (int)(8 + (p - 7) * 4 + ((size - 1 - (1ull << p)) >> (p - 2)));
+}
+
+uint32_t slab_class_size(uint64_t size)
+{
+  int c = class_of(size);
+  return c < 0 ? 0 : size_of_class((unsigned)c);
+}
+
+/* --- The partial list --------------------------------------------------- */
+
+static void push(slab_class_t *c, slab_t *sl)
+{
+  sl->prev = NULL;
+  sl->next = c->partial;
+  if (c->partial != NULL)
+    c->partial->prev = sl;
+  c->partial = sl;
+  sl->on = ON_PARTIAL;
+}
+
+static void unlink_partial(slab_class_t *c, slab_t *sl)
+{
+  if (sl->prev != NULL)
+    sl->prev->next = sl->next;
+  else
+    c->partial = sl->next;
+  if (sl->next != NULL)
+    sl->next->prev = sl->prev;
+  sl->next = sl->prev = NULL;
+  sl->on = ON_NONE;
+}
+
+/* --- Slabs --------------------------------------------------------------- */
+
+static slab_t **owner_of(slab_allocator_t *s, const void *p)
+{
+  uintptr_t a = (uintptr_t)p;
+
+  if (a < s->base || a - s->base >= s->span)
+    return NULL;
+  return &s->owner[(a - s->base) / SLAB_CHUNK];
+}
+
+static void make(slab_t *sl, unsigned cls)
+{
+  memset(sl, 0, sizeof *sl);
+  sl->cls = cls;
+  sl->size = size_of_class(cls);
+  sl->blocks = (uint8_t *)sl + HEADER;
+  sl->capacity = (uint32_t)((SLAB_CHUNK - HEADER) / sl->size);
+}
+
+static void *take(slab_t *sl)
+{
+  uint8_t *b;
+  uint32_t i;
+
+  if (sl->free != NULL) {
+    b = sl->free;
+    sl->free = *(void **)b;
+  } else {
+    b = sl->blocks + (uint64_t)sl->unused * sl->size;
+    sl->unused++;
+  }
+  i = (uint32_t)((uint64_t)(b - sl->blocks) / sl->size);
+  sl->bits[i / 64] |= 1ull << (i % 64);
+  sl->used++;
+  return b;
+}
+
+static bool full(const slab_t *sl)
+{
+  return sl->free == NULL && sl->unused == sl->capacity;
+}
+
+void slab_init(slab_allocator_t *s, uintptr_t base, uint64_t span, slab_t **owner,
+               void *(*chunk_get)(void *ctx), void (*chunk_put)(void *ctx, void *chunk),
+               void *ctx)
+{
+  memset(s, 0, sizeof *s);
+  s->base = base;
+  s->span = span;
+  s->owner = owner;
+  s->chunk_get = chunk_get;
+  s->chunk_put = chunk_put;
+  s->ctx = ctx;
+  for (unsigned i = 0; i < SLAB_CLASSES; i++)
+    s->classes[i].size = size_of_class(i);
+}
+
+void *slab_claim(slab_allocator_t *s, uint64_t size)
+{
+  int           cls = class_of(size);
+  slab_class_t *c;
+  slab_t       *sl, **own;
+  uint64_t      state;
+  void         *b;
+
+  if (cls < 0)
+    return NULL;
+  c = &s->classes[cls];
+  state = spinlock_acquire(&c->lock);
+  for (;;) {
+    sl = c->partial;
+    if (sl == NULL && c->empty != NULL) {
+      sl = c->empty;
+      c->empty = NULL;
+      push(c, sl);
+    }
+    if (sl != NULL)
+      break;
+    /* A new chunk, with no lock held: the owner's allocator takes its own. */
+    spinlock_release(&c->lock, state);
+    sl = s->chunk_get(s->ctx);
+    if (sl == NULL)
+      return NULL;
+    own = owner_of(s, sl);
+    if (own == NULL || ((uintptr_t)sl & (SLAB_CHUNK - 1)) != 0) {
+      s->chunk_put(s->ctx, sl);            /* not one we can find again */
+      return NULL;
+    }
+    make(sl, (unsigned)cls);
+    __atomic_store_n(own, sl, __ATOMIC_RELEASE);
+    state = spinlock_acquire(&c->lock);
+    c->slabs++;
+    push(c, sl);
+  }
+  b = take(sl);
+  c->used++;
+  if (full(sl))
+    unlink_partial(c, sl);
+  spinlock_release(&c->lock, state);
+  return b;
+}
+
+int slab_free(slab_allocator_t *s, void *p)
+{
+  slab_t      **own = owner_of(s, p), *sl, *gone = NULL;
+  slab_class_t *c;
+  uint64_t      state, off;
+  uint32_t      i;
+
+  if (own == NULL || (sl = __atomic_load_n(own, __ATOMIC_ACQUIRE)) == NULL)
+    return 0;
+  c = &s->classes[sl->cls];
+  state = spinlock_acquire(&c->lock);
+  off = (uint64_t)((uint8_t *)p - sl->blocks);
+  i = (uint32_t)(off / sl->size);
+  if ((uint8_t *)p < sl->blocks || off % sl->size != 0 || i >= sl->unused ||
+      (sl->bits[i / 64] & (1ull << (i % 64))) == 0) {
+    spinlock_release(&c->lock, state);
+    return -1;
+  }
+  sl->bits[i / 64] &= ~(1ull << (i % 64));
+  if (full(sl))
+    push(c, sl);                            /* had no room: has now */
+  *(void **)p = sl->free;
+  sl->free = p;
+  sl->used--;
+  c->used--;
+  if (sl->used == 0) {
+    unlink_partial(c, sl);
+    if (c->empty == NULL) {
+      c->empty = sl;                        /* kept, so a claim and free in turn costs nothing */
+      sl->on = ON_EMPTY;
+    } else {
+      gone = sl;
+      c->slabs--;
+      __atomic_store_n(own, NULL, __ATOMIC_RELEASE);
+    }
+  }
+  spinlock_release(&c->lock, state);
+  if (gone != NULL)
+    s->chunk_put(s->ctx, gone);
+  return 1;
+}
+
+void slab_totals(slab_allocator_t *s, uint64_t *chunks, uint64_t *blocks, uint64_t *bytes)
+{
+  *chunks = *blocks = *bytes = 0;
+  for (unsigned i = 0; i < SLAB_CLASSES; i++) {
+    slab_class_t *c = &s->classes[i];
+    uint64_t      n = __atomic_load_n(&c->used, __ATOMIC_RELAXED);
+    *chunks += __atomic_load_n(&c->slabs, __ATOMIC_RELAXED);
+    *blocks += n;
+    *bytes += n * c->size;
+  }
+}

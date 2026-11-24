@@ -28,6 +28,7 @@
 #include "kmessages.h"
 #include "log.h"
 #include "module.h"
+#include "namecache.h"
 #include "services.h"
 #include "spinlock.h"
 #include "stdio.h"
@@ -163,6 +164,8 @@ const os_error_t *vfs_mount(const vfs_driver_t *driver, void *disc, const char *
   m->root = root;
   m->names = (mutex_t)MUTEX_INIT;
   m->device = (flags & VFS_MOUNT_DEVICE) ? device : NULL;
+  if ((driver->flags & VFS_DRIVER_NAME_CACHE) != 0 && (m->flags & VFS_MOUNT_IMAGE) == 0)
+    m->cache_serial = namecache_new_serial();
 
   state = spinlock_acquire(&mounts_lock);
   if (!driver_known(driver))
@@ -429,6 +432,8 @@ const os_error_t *vfs_dismount_gone(vfs_mount_t *m)
     covered = detach(m);                /* as Linux's lazy umount: off its directory now */
     refs = m->refs;
     if (refs != 0) {
+      /* Nothing more from the cache: every operation is "not present". */
+      __atomic_store_n(&m->cache_serial, 0u, __ATOMIC_RELEASE);
       __atomic_store_n(&m->driver, &gone_driver, __ATOMIC_RELEASE);
       m->flags |= VFS_MOUNT_GONE;
     }
@@ -505,6 +510,41 @@ void vfs_mount_put(vfs_mount_t *m)
   spinlock_release(&mounts_lock, state);
   if (last)
     system_heap_free(m);
+}
+
+/* --- The name cache (h.namecache) ---------------------------------------- */
+
+/* The disc's key in the cache now, or 0 if its names are not cached. */
+static uint64_t cache_key(const vfs_mount_t *m)
+{
+  uint32_t serial = __atomic_load_n(&m->cache_serial, __ATOMIC_ACQUIRE);
+
+  return serial == 0 ? 0
+                     : NAMECACHE_MKEY(serial, __atomic_load_n(&m->cache_gen, __ATOMIC_ACQUIRE));
+}
+
+/* Everything cached for the disc forgotten. */
+static void cache_forget(vfs_mount_t *m)
+{
+  __atomic_add_fetch(&m->cache_gen, 1u, __ATOMIC_ACQ_REL);
+}
+
+/* Something made, removed, renamed or linked in dir: after the change. */
+static void cache_dir_changed(vfs_mount_t *m, uint64_t dir)
+{
+  uint32_t serial = __atomic_load_n(&m->cache_serial, __ATOMIC_ACQUIRE);
+
+  if (serial != 0)
+    namecache_dir_changed(serial, dir);
+}
+
+/* The object's attributes changed: after the change. */
+static void cache_object_changed(vfs_mount_t *m, uint64_t ino)
+{
+  uint32_t serial = __atomic_load_n(&m->cache_serial, __ATOMIC_ACQUIRE);
+
+  if (serial != 0)
+    namecache_object_changed(serial, ino);
 }
 
 /* --- Nodes -------------------------------------------------------------- */
@@ -604,7 +644,10 @@ void vfs_node_put(vfs_node_t *n)
 void vfs_changed(vfs_mount_t *m, uint64_t ino)
 {
   vfs_node_t *n;
-  uint64_t    state = spinlock_acquire(&nodes_lock), before, after;
+  uint64_t    state, before, after;
+
+  cache_forget(m);                 /* its names may have changed too */
+  state = spinlock_acquire(&nodes_lock);
 
   for (n = buckets[bucket(m, ino)]; n != NULL; n = n->hash_next)
     if (n->mount == m && n->ino == ino) {
@@ -662,6 +705,9 @@ void vfs_node_renumber(vfs_mount_t *m, uint64_t was, uint64_t now)
 
   if (was == now)
     return;
+  /* The names cached may lead to the old number, or be in a directory
+   * that had it. */
+  cache_forget(m);
   state = spinlock_acquire(&nodes_lock);
   for (n = buckets[bucket(m, was)]; n != NULL; n = n->hash_next)
     if (n->mount == m && n->ino == was)
@@ -1269,20 +1315,90 @@ static const os_error_t *cross(vfs_node_t **n)
   return NULL;
 }
 
-const os_error_t *vfs_lookup(vfs_node_t *dir, const char *name, vfs_node_t **found)
+static void attr_to_cache(const vfs_attr_t *a, namecache_attr_t *c)
 {
+  *c = (namecache_attr_t){ .kind = a->kind, .access = a->access, .load = a->load,
+                           .mode = a->mode, .uid = a->uid, .gid = a->gid, .have = a->have };
+}
+
+static void attr_from_cache(const namecache_attr_t *c, vfs_attr_t *a)
+{
+  memset(a, 0, sizeof *a);
+  a->kind = c->kind;
+  a->access = c->access;
+  a->load = c->load;
+  a->mode = c->mode;
+  a->uid = c->uid;
+  a->gid = c->gid;
+  a->have = c->have;
+}
+
+const os_error_t *vfs_lookup_attr(vfs_node_t *dir, const char *name, vfs_node_t **found,
+                                  vfs_attr_t *attr, bool *have_attr)
+{
+  vfs_mount_t      *m = dir->mount;
   const os_error_t *e;
+  uint64_t          key, ino = 0;
+  uint32_t          stamp = 0;
+  namecache_attr_t  cached;
+  bool              have = false;
 
   *found = NULL;
-  if ((e = check_name(dir->mount, name)) != NULL)
+  if (have_attr != NULL)
+    *have_attr = false;
+  if ((e = check_name(m, name)) != NULL)
     return e;
-  mutex_lock(&dir->mount->names);
+  /* The name cache first, without the names lock (h.namecache): what the
+   * driver said last time, or that nothing is there. */
+  key = cache_key(m);
+  if (key != 0) {
+    switch (namecache_find(key, dir->ino, name, &ino, &cached, &have)) {
+    case NAMECACHE_ABSENT:
+      return NULL;
+    case NAMECACHE_FOUND:
+      if ((*found = vfs_node_get(m, ino)) == NULL)
+        return vfs_error(VFSError_NoMemory);
+      if (have && attr != NULL && have_attr != NULL && !is_mount_point(*found)) {
+        attr_from_cache(&cached, attr);
+        *have_attr = true;
+      }
+      return cross(found);
+    case NAMECACHE_MISS:
+      break;
+    }
+  }
+  mutex_lock(&m->names);
+  if (key != 0)
+    stamp = namecache_stamp((uint32_t)(key >> 32), dir->ino);
   e = lookup_locked(dir, name, found);
-  mutex_unlock(&dir->mount->names);
+  if (e == NULL && key != 0) {
+    vfs_attr_t got;
+    uint32_t   object_stamp = *found != NULL ? namecache_object_stamp((uint32_t)(key >> 32),
+                                                                      (*found)->ino) : 0;
+    bool       got_ok = *found != NULL && vfs_get_attr(*found, &got) == NULL;
+    if (got_ok && attr != NULL && have_attr != NULL && !is_mount_point(*found)) {
+      *attr = got;
+      *have_attr = true;
+    }
+    /* Not kept if its owner is the mount's (vfs_get_attr), which is the
+     * console's user and changes as people log in. */
+    if (got_ok && (got.have & VFS_ATTR_MOUNT_OWNER) != 0)
+      got_ok = false;
+    if (got_ok)
+      attr_to_cache(&got, &cached);
+    namecache_add(key, dir->ino, name, *found != NULL ? (*found)->ino : 0, stamp, object_stamp,
+                  got_ok ? &cached : NULL);
+  }
+  mutex_unlock(&m->names);
   /* Crossed outside the names lock: the disc below has its own. */
   if (e == NULL && *found != NULL)
     e = cross(found);
   return e;
+}
+
+const os_error_t *vfs_lookup(vfs_node_t *dir, const char *name, vfs_node_t **found)
+{
+  return vfs_lookup_attr(dir, name, found, NULL, NULL);
 }
 
 void vfs_boot_finished(void)
@@ -1317,6 +1433,8 @@ const os_error_t *vfs_set_attr(vfs_node_t *n, const vfs_attr_t *attr)
   mutex_lock(&n->lock);
   e = VFS_CALL(n->mount, set_attr, n->ino, &given);
   mutex_unlock(&n->lock);
+  /* The name cache keeps attributes with names (h.namecache). */
+  cache_object_changed(n->mount, n->ino);
   return e;
 }
 
@@ -1345,8 +1463,10 @@ const os_error_t *vfs_link(vfs_node_t *dir, const char *name, vfs_node_t *n)
     vfs_node_put(there);
     e = vfs_disc_error(m, VFSDiscError_Exists);
   }
-  if (e == NULL)
+  if (e == NULL) {
     e = VFS_CALL(m, link, dir->ino, name, n->ino);
+    cache_dir_changed(m, dir->ino);
+  }
   mutex_unlock(&m->names);
   return e;
 }
@@ -1370,8 +1490,10 @@ const os_error_t *vfs_symlink(vfs_node_t *dir, const char *name, const char *tar
     vfs_node_put(there);
     e = vfs_disc_error(m, VFSDiscError_Exists);
   }
-  if (e == NULL)
+  if (e == NULL) {
     e = VFS_CALL(m, symlink, dir->ino, name, target, &ino);
+    cache_dir_changed(m, dir->ino);
+  }
   if (e == NULL && (*made = vfs_node_get(m, ino)) == NULL)
     e = vfs_error(VFSError_NoMemory);
   mutex_unlock(&m->names);
@@ -1506,8 +1628,10 @@ const os_error_t *vfs_create(vfs_node_t *dir, const char *name, const vfs_attr_t
     vfs_node_put(there);
     e = vfs_disc_error(m, VFSDiscError_Exists);
   }
-  if (e == NULL)
+  if (e == NULL) {
     e = VFS_CALL(m, create, dir->ino, name, attr, &ino);
+    cache_dir_changed(m, dir->ino);
+  }
   if (e == NULL && (*made = vfs_node_get(m, ino)) == NULL)
     e = vfs_error(VFSError_NoMemory);
   mutex_unlock(&m->names);
@@ -1584,6 +1708,10 @@ static const os_error_t *remove_locked(vfs_node_t *dir, const char *name, unsign
         where = root;
       }
     }
+    /* Two names changed, here and perhaps in the root. */
+    cache_dir_changed(m, dir->ino);
+    if (root != NULL)
+      cache_dir_changed(m, root->ino);
     if (e == NULL) {
       memcpy(n->orphan_name, hidden, strlen(hidden) + 1);
       if (VFS_CALL(m, lookup, where->ino, hidden, &now) == NULL && now != 0)
@@ -1604,8 +1732,10 @@ static const os_error_t *remove_locked(vfs_node_t *dir, const char *name, unsign
    * pages a new object given the same number would then read. */
   if (e == NULL)
     progimage_file_changing(n, true);
-  if (e == NULL)
+  if (e == NULL) {
     e = VFS_CALL(m, remove, dir->ino, name, n->ino);
+    cache_dir_changed(m, dir->ino);
+  }
   if (n != NULL)
     vfs_node_put(n);                 /* the driver forgets it, once nothing has it */
   return e;
@@ -1632,6 +1762,7 @@ static void orphan_go(vfs_node_t *n)
   vfs_node_t  *dir = n->orphan_dir;
 
   (void)VFS_CALL(m, remove, dir->ino, n->orphan_name, n->ino);
+  cache_dir_changed(m, dir->ino);
   n->removed = true;
   system_heap_free(n->orphan_name);
   n->orphan_name = NULL;
@@ -1716,6 +1847,8 @@ static const os_error_t *rename_as(vfs_node_t *from_dir, const char *from, vfs_n
   }
   if (e == NULL) {
     e = VFS_CALL(m, rename, n->ino, from_dir->ino, from, to_dir->ino, to);
+    cache_dir_changed(m, from_dir->ino);
+    cache_dir_changed(m, to_dir->ino);
     /* Where the driver's numbers say where an object is, a rename may
      * have moved it: it is asked where it is now, and the node follows
      * it.  A driver whose numbers do not move gives the same one back
@@ -1723,8 +1856,14 @@ static const os_error_t *rename_as(vfs_node_t *from_dir, const char *from, vfs_n
     if (e == NULL) {
       uint64_t now = 0;
 
-      if (VFS_CALL(m, lookup, to_dir->ino, to, &now) == NULL && now != 0)
+      if (VFS_CALL(m, lookup, to_dir->ino, to, &now) == NULL && now != 0) {
+        /* A directory that moved has a new number, and what is cached in
+         * it is under the old one, which something made later could be
+         * given: forgotten, the lot. */
+        if (now != n->ino)
+          cache_forget(m);
         node_rekey(n, now);
+      }
     }
   }
   if (there != NULL)

@@ -171,9 +171,10 @@ $(SDKDIR)/lib/libc.a: $(BUILD)/config.mak riscos64/riscos64.ld
 	cp riscos64/riscos64.ld $(SDKDIR)/lib/
 
 # glibc's front door, checked: every name and version that real Debian
-# programs import of libc.so.6 (riscos64/glibc/needed) is libc.so's.
-$(SDK)/.glibcabi: $(SDKDIR)/lib/libc.a riscos64/glibc/needed riscos64/glibc/checkabi
-	python3 -I riscos64/glibc/checkabi $(CROSS)readelf $(SDKDIR)/lib/libc.so riscos64/glibc/needed
+# programs import of libc.so.6 (riscos64/glibc/needed, and needed-<program>
+# for one large program's own list) is libc.so's.
+$(SDK)/.glibcabi: $(SDKDIR)/lib/libc.a $(wildcard riscos64/glibc/needed*) riscos64/glibc/checkabi
+	python3 -I riscos64/glibc/checkabi $(CROSS)readelf $(SDKDIR)/lib/libc.so $(wildcard riscos64/glibc/needed*)
 	touch $@
 
 # A program built as Debian builds one, linked against libc.so as
