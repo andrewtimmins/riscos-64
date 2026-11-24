@@ -8,8 +8,10 @@
  * what RiscOS-64 gives it: from the top of application space (OS_GetEnv's
  * R1, under which the kernel puts the auxiliary vector, Kernel c.elf)
  * down MAIN_STACK bytes, the room CLib's application space heap leaves
- * it (riscos64 c.appspace, STACK_ROOM). */
+ * it (riscos64 c.appspace, STACK_ROOM).  And the attribute is cleared only
+ * as far as musl's size for it, as pthread_attr_init.c says. */
 #define _GNU_SOURCE
+#include <string.h>
 #include "pthread_impl.h"
 #include "libc.h"
 #include "../../riscos/riscos.h"
@@ -18,7 +20,7 @@
 
 int pthread_getattr_np(pthread_t t, pthread_attr_t *a)
 {
-	*a = (pthread_attr_t){0};
+	memset(a, 0, MUSL_SIZE_ATTR);	/* RiscOS-64: musl's size (pthread_attr_init.c) */
 	a->_a_detach = t->detach_state>=DT_DETACHED;
 	a->_a_guardsize = t->guard_size;
 	if (t->stack) {
