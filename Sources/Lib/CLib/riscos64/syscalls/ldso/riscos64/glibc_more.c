@@ -1,7 +1,7 @@
 /* glibc's front door: the glibc-only names Debian 13's Firefox ESR and its
  * libraries import (libxul, the firefox program, NSPR, libasound,
  * libsystemd under libdbus), measured with nm on 24/11/2026 and listed in
- * riscos64/glibc/needed-firefox.  Each is written from what glibc's manual
+ * riscos64/glibc/needed-debian-desktop.  Each is written from what glibc's manual
  * and headers say it does; nothing of glibc's code.  In libc.so only
  * (ldso/riscos64). */
 

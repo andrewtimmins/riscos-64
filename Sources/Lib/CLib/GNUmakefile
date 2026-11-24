@@ -110,7 +110,7 @@ POSIX_TESTS := t_stdio t_malloc t_math t_printf t_setjmp t_dirent t_pthread t_ti
                t_posix t_poll t_poll20 t_pollmix t_creds t_users t_unix t_statvfs t_fallocate t_ctty t_mkdirx \
                t_ptyout t_jobctl t_locks t_dlself t_realpath t_sigthreads
 
-.PHONY: all sdk tests ports clean install cxx glibctest FORCE
+.PHONY: all sdk tests ports clean install cxx glibctest cxxrttest FORCE
 .SECONDARY:
 
 all: sdk tests
@@ -171,8 +171,8 @@ $(SDKDIR)/lib/libc.a: $(BUILD)/config.mak riscos64/riscos64.ld
 	cp riscos64/riscos64.ld $(SDKDIR)/lib/
 
 # glibc's front door, checked: every name and version that real Debian
-# programs import of libc.so.6 (riscos64/glibc/needed, and needed-<program>
-# for one large program's own list) is libc.so's.
+# programs import of libc.so.6 (riscos64/glibc/needed, and needed-debian-desktop
+# for the larger desktop programs and Debian libraries) is libc.so's.
 $(SDK)/.glibcabi: $(SDKDIR)/lib/libc.a $(wildcard riscos64/glibc/needed*) riscos64/glibc/checkabi
 	python3 -I riscos64/glibc/checkabi $(CROSS)readelf $(SDKDIR)/lib/libc.so $(wildcard riscos64/glibc/needed*)
 	touch $@
@@ -356,34 +356,63 @@ install:
 
 # --- C++ -----------------------------------------------------------------
 #
-# C++ (Doc.Plans.SDK, "C++"): from a stage made by cxx/mkgcc, the
-# runtime built on this SDK (libgcc with its unwinder, crtbegin and crtend,
+# C++ (Doc.Plans.SDK, "C++"): from stages made by cxx/mkgcc, the runtime
+# built on this SDK (libgcc with its unwinder, crtbegin and crtend,
 # libsupc++, libstdc++ and its headers) into the SDK, and the C++ driver and
 # compiler beside the C ones in the toolchain (TOOLCHAIN).  The specs file
 # links libgcc and the crt files from riscos64/lib, so C programs share them.
+# The runtime (CXX_STAGE) is libstdc++ configured as glibc's: the gnu-linux
+# ctype masks and the gnu locale model on CLib's glibc-compatible locale
+# layer, so that one libstdc++.so.6 serves Debian's C++ programs and ours
+# (Doc.Plans.LinuxBinaries 2.6), and libgcc's unwinder finds unwind tables
+# through dl_iterate_phdr as well as registered ones.  The compiler
+# (GCC_STAGE) is unchanged by that.  libstdc++-symbols.ver is its version
+# script, which the clib recipe gives libstdc++.so.6.
 GCC_STAGE ?= /projects/riscos-64/gccbuild/stage
+CXX_STAGE ?= /projects/riscos-64/gccbuild/stage-cxxrt
+CXX_HOST  := aarch64-unknown-linux-gnu
 TOOLCHAIN ?= /opt/aarch64-elf
 GCC_VER   := 16.2.0
-CXX_LIBS  := libstdc++.a libsupc++.a libstdc++exp.a libstdc++fs.a
+CXX_LIBS  := libstdc++.a libsupc++.a libstdc++exp.a libstdc++fs.a libstdc++-symbols.ver
 # The C++ driver: on the PATH if it has been linked there, else the
 # toolchain's own.
 CXX       := $(or $(shell command -v $(CROSS)g++ 2>/dev/null),$(TOOLCHAIN)/bin/$(CROSS)g++)
 
 cxx: sdk
-	cp $(addprefix $(GCC_STAGE)$(TOOLCHAIN)/lib/gcc/aarch64-elf/$(GCC_VER)/,libgcc.a crtbegin.o crtend.o) \
+	cp $(addprefix $(CXX_STAGE)$(TOOLCHAIN)/lib/gcc/aarch64-elf/$(GCC_VER)/,libgcc.a crtbegin.o crtend.o) \
 	   $(SDKDIR)/lib/
-	cp $(addprefix $(GCC_STAGE)$(TOOLCHAIN)/aarch64-unknown-linux-musl/lib/,$(CXX_LIBS)) $(SDKDIR)/lib/
+	cp $(addprefix $(CXX_STAGE)$(TOOLCHAIN)/$(CXX_HOST)/lib/,$(CXX_LIBS)) $(SDKDIR)/lib/
 	rm -rf $(SDKDIR)/include/c++
 	mkdir -p $(SDKDIR)/include/c++
-	cp -a $(GCC_STAGE)$(TOOLCHAIN)/aarch64-elf/include/c++/$(GCC_VER) $(SDKDIR)/include/c++/
-	cp $(GCC_STAGE)$(TOOLCHAIN)/bin/aarch64-elf-g++ $(GCC_STAGE)$(TOOLCHAIN)/bin/aarch64-elf-c++ \
-	   $(TOOLCHAIN)/bin/
-	cp $(GCC_STAGE)$(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/cc1plus \
-	   $(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/
+	cp -a $(CXX_STAGE)$(TOOLCHAIN)/$(CXX_HOST)/include/c++/$(GCC_VER) $(SDKDIR)/include/c++/
+	cmp -s $(GCC_STAGE)$(TOOLCHAIN)/bin/aarch64-elf-g++ $(TOOLCHAIN)/bin/aarch64-elf-g++ || \
+	  cp $(GCC_STAGE)$(TOOLCHAIN)/bin/aarch64-elf-g++ $(GCC_STAGE)$(TOOLCHAIN)/bin/aarch64-elf-c++ \
+	     $(TOOLCHAIN)/bin/
+	cmp -s $(GCC_STAGE)$(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/cc1plus \
+	       $(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/cc1plus || \
+	  cp $(GCC_STAGE)$(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/cc1plus \
+	     $(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/
 
 $(TESTOUT)/t_cxx.elf: test/cxx/t_cxx $(SPECS) $(SDKDIR)/lib/libstdc++.a
 	@mkdir -p $(TESTOUT)
 	$(CXX) $(USE_SDK) -std=c++17 -O2 -g -Wall -Wextra -Werror -x c++ -o $@ $<
+
+# t_cxxrt (test/cxxrt): the shared C++ runtime, linked dynamically as a port
+# with link=shared is, against the clib recipe's libstdc++.so.6 and
+# libgcc_s.so.1 (CXXRT=<their directory>, e.g. Sources.Ports'
+# work/p/clib/root/usr/lib), with a shared object of its own that throws.
+# Run on the board with the runtime beside it (LD_LIBRARY_PATH).
+CXXRTOUT := $(TESTOUT)/cxxrt
+cxxrttest: cxx
+	@test -n "$(CXXRT)" || { echo "CLib: cxxrttest needs CXXRT=<directory of libstdc++.so.6>"; exit 1; }
+	@mkdir -p $(CXXRTOUT)
+	ln -sf $(abspath $(CXXRT))/libstdc++.so.6 $(CXXRTOUT)/libstdc++.so
+	ln -sf $(abspath $(CXXRT))/libgcc_s.so.1 $(CXXRTOUT)/libgcc_s.so
+	$(CXX) $(DYN_SDK) -std=c++17 -O2 -g -Wall -Wextra -Werror -fPIC -shared -o $(CXXRTOUT)/libt_cxxrt.so \
+	  test/cxxrt/libt_cxxrt.cc -L$(CXXRTOUT) -lstdc++ -lgcc_s
+	$(CXX) $(DYN_SDK) -std=c++17 -O2 -g -Wall -Wextra -Werror -o $(CXXRTOUT)/t_cxxrt \
+	  test/cxxrt/t_cxxrt.cc -L$(CXXRTOUT) -lt_cxxrt -lstdc++ -lgcc_s
+	rm -f $(CXXRTOUT)/libstdc++.so $(CXXRTOUT)/libgcc_s.so
 
 clean:
 	rm -rf $(WORK)

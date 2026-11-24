@@ -1,6 +1,6 @@
 /* glibc's front door: the glibc-only calls Debian 13's LibreOffice and
  * its libraries need beyond the rest of this directory (riscos64/glibc/
- * needed-libreoffice; Doc.Plans.LinuxBinaries 2.2), each written here from
+ * needed-debian-desktop; Doc.Plans.LinuxBinaries 2.2), each written here from
  * what glibc's manual and headers say it does; nothing of glibc's code.
  * In libc.so only (ldso/riscos64). */
 
