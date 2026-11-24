@@ -35,7 +35,7 @@ KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 MODULES  := TestLegacy TestSMP TestPDriver TestFS
-PROGRAMS := TestProg TestApp TestDyn TestInterp TestPIE TestBigPIE
+PROGRAMS := TestProg TestApp TestDyn TestInterp TestPIE TestBigPIE TestOverArea
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
@@ -160,6 +160,18 @@ $(WORK)/TestBigPIE: $(OBJ)/testbigpie.o
 $(WORK)/TestBigPIE,e1f: $(WORK)/TestBigPIE
 	$(CROSS)strip -o $@ $<
 
+# TestOverArea: a native program at &8000 whose 50 MB .bss runs over the
+# shared 32-bit module area, which the kernel must take out of its space
+# for it (c.elf, h.process no_area32).
+$(OBJ)/testoverarea.o: s/testoverarea
+	$(CC) $(CFLAGS) -x assembler-with-cpp -c -o $@ $<
+
+$(WORK)/TestOverArea: $(OBJ)/testoverarea.o
+	$(LD) -static -Ttext=0x8000 -e _start -z max-page-size=4096 -o $@ $(OBJ)/testoverarea.o
+
+$(WORK)/TestOverArea,e1f: $(WORK)/TestOverArea
+	$(CROSS)strip -o $@ $<
+
 RES_NAME  := TestLegacy
 RES_FILES :=
 # TestLegacy carries the test files and the !TestApp application, which
@@ -174,6 +186,7 @@ RES_EXTRA := $(WORK)/TestProg,e1f Resources.Test.TestProg \
              $(WORK)/TestDyn,e1f Resources.Test.TestDyn \
              $(WORK)/TestPIE,e1f Resources.Test.TestPIE \
              $(WORK)/TestBigPIE,e1f Resources.Test.TestBigPIE \
+             $(WORK)/TestOverArea,e1f Resources.Test.TestOverArea \
              $(WORK)/TestApp,e1f Resources.Test.!TestApp.TestApp \
              Resources/Apps/!Run,feb Resources.Test.!TestApp.!Run \
              Resources/Apps/!Boot,feb Resources.Test.!TestApp.!Boot \
