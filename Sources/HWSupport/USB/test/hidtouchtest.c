@@ -206,6 +206,8 @@ static void pfeed(int x, int y, bool tip, int id, unsigned count, bool button, u
   }
 }
 
+static void reset_filtered(void);
+
 static void pinebook(void)
 {
   char what[120];
@@ -300,6 +302,32 @@ static void pinebook(void)
   pfeed(500, 400, true, 0, 1, false, 8000);
   pfeed(500, 400, false, 0, 1, false, 8015);
   check(presses[HIDTOUCH_SELECT] == 0, "a brush of 15 ms is not a tap");
+
+  /* With the default filters: a stroke, a lift (one empty report, then the
+   * pad says nothing), and a finger landing elsewhere half a second later
+   * and held still.  The pointer must not move at the landing (24/11/2026:
+   * the lifted finger's slot, smoothing history and all, was taken over by
+   * the new one, and the pointer jumped toward where the new one landed). */
+  reset_filtered();
+  for (unsigned i = 0; i <= 10; i++)
+    pfeed(300 + (int)i * 20, 400, true, 0, 1, false, 9000 + i * 10);
+  pfeed(500, 400, false, 0, 1, false, 9110);
+  sum_dx = sum_dy = 0;
+  for (unsigned i = 0; i <= 10; i++)
+    pfeed(1100, 700, true, 0, 1, false, 9700 + i * 10);
+  snprintf(what, sizeof what, "a finger landing elsewhere after a lift does not move the pointer "
+           "(moved %d, %d)", sum_dx, sum_dy);
+  check(sum_dx == 0 && sum_dy == 0, what);
+  /* And where the pad says nothing at all at the lift, only falls quiet. */
+  reset_filtered();
+  for (unsigned i = 0; i <= 10; i++)
+    pfeed(300 + (int)i * 20, 400, true, 0, 1, false, 10000 + i * 10);
+  sum_dx = sum_dy = 0;
+  for (unsigned i = 0; i <= 10; i++)
+    pfeed(1100, 700, true, 0, 1, false, 10700 + i * 10);
+  snprintf(what, sizeof what, "nor after the pad falls quiet without saying the finger lifted "
+           "(moved %d, %d)", sum_dx, sum_dy);
+  check(sum_dx == 0 && sum_dy == 0, what);
 }
 
 /* A frame straight to the engine (the filter tests: pressure and size,
