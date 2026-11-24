@@ -18,12 +18,13 @@
 # runs on the machine.
 #
 #   crashtest   c.crashwalk: the crash report's backtrace and its lines
+#   heaptest    c.heap and c.slab as the system heap: classes, churn, timings
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest
+TESTS   := crashtest heaptest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -31,9 +32,18 @@ all: $(addprefix work/,$(TESTS))
 work/inc:
 	@mkdir -p work/inc
 	@ln -sf $(KH)/crashwalk work/inc/crashwalk.h
+	@ln -sf $(KH)/heap work/inc/heap.h
+	@ln -sf $(KH)/slab work/inc/slab.h
+	@ln -sf $(KH)/oserror work/inc/oserror.h
 
 work/crashtest: crashtest.c ../c/crashwalk ../h/crashwalk | work/inc
 	$(CC) $(CFLAGS) -o $@ crashtest.c -x c ../c/crashwalk -x none
+
+# c.heap and c.slab with stand-ins for the kernel calls (stub/): -iquote,
+# so their own "string.h" and the like are found before the kernel's.
+work/heaptest: heaptest.c ../c/heap ../c/slab ../h/heap ../h/slab $(wildcard stub/*.h) | work/inc
+	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -g -Wall -Wextra -Werror -iquote stub -iquote work/inc -o $@ \
+	  heaptest.c -x c ../c/heap ../c/slab -x none
 
 clean:
 	rm -rf work
