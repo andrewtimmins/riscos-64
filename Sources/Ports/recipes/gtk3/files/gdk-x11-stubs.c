@@ -60,3 +60,7 @@ NONE(gdk_x11_window_set_utf8_property, void *w, const char *n, const char *v)
 NONE(gdk_x11_window_set_theme_variant, void *w, const char *v)
 NONE(gdk_x11_window_set_hide_titlebar_when_maximized, void *w, int h)
 NONE(gdk_x11_set_sm_client_id, const char *id)
+/* Debian's Firefox ESR (tfirefox, 24/11/2026). */
+ZERO(unsigned long, gdk_x11_atom_to_xatom, void *a)
+ZERO(void *, gdk_x11_xatom_to_atom, unsigned long a)
+ZERO(void *, gdk_x11_screen_lookup_visual, void *s, unsigned long id)
