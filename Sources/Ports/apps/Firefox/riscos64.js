@@ -32,3 +32,5 @@ pref("browser.startup.preXulSkeletonUI", false);
 // the parent's always is.  Without this every content process died at
 // start (JS::InitSelfHostedCode: an RWX mmap refused, MOZ_CRASH(OOM)).
 pref("javascript.options.content_process_write_protect_code", true);
+// HTTP/3 (QUIC over UDP) needs socket options the Internet module lacks.
+pref("network.http.http3.enable", false);
