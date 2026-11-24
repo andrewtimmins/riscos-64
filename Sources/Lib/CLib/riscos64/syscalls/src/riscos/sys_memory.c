@@ -74,6 +74,21 @@ static long drm_map(long where, long length, long flags, long fd, long offset)
 	return r[0];
 }
 
+/* Whether every page of [at, at+length) is the task's own memory, reserved
+ * or committed (OS_VM's Query: not free, nothing behind it). */
+static int own_memory(unsigned long at, unsigned long length)
+{
+	unsigned long end = at + length;
+	long q[10];
+
+	while (at < end) {
+		if (vm(VM_QUERY, (long)at, 0, 0, 0, 0, 0, q) < 0 || q[0] == 0 || q[5] != 0) return 0;
+		if ((unsigned long)q[2] + (unsigned long)q[3] <= at) return 0;
+		at = (unsigned long)q[2] + (unsigned long)q[3];
+	}
+	return 1;
+}
+
 static long map(long where, long length, long protect, long flags, long fd, long offset)
 {
 	long out[10], e, fixed = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0;
@@ -83,6 +98,20 @@ static long map(long where, long length, long protect, long flags, long fd, long
 	if ((flags & MAP_TYPE) != MAP_SHARED && (flags & MAP_TYPE) != MAP_PRIVATE &&
 	    (flags & MAP_TYPE) != MAP_SHARED_VALIDATE)
 		return -EINVAL;
+	/* MAP_FIXED, private and anonymous, over memory that is already the
+	 * task's own: emptied where it is (Decommit) and given memory again
+	 * if asked, the addresses never let go.  Releasing and reserving
+	 * again left a moment in which another thread's mmap could take the
+	 * range, and the reserve then failed (EEXIST): mozjemalloc decommits
+	 * pages this way from every thread, and stops on any failure. */
+	if ((flags & MAP_FIXED) && !(flags & MAP_FIXED_NOREPLACE) && (flags & MAP_ANONYMOUS) &&
+	    (flags & MAP_TYPE) == MAP_PRIVATE && !(where & 4095) &&
+	    own_memory((unsigned long)where, (unsigned long)length)) {
+		if ((e = vm(VM_DECOMMIT, where, length, 0, 0, 0, 0, NULL)) < 0) return e;
+		if (protect != PROT_NONE && (e = vm(VM_COMMIT, where, length, protect, 0, 0, 0, NULL)) < 0)
+			return e;
+		return where;
+	}
 	/* MAP_FIXED takes the place of whatever was there, as Linux's does;
 	 * MAP_FIXED_NOREPLACE fails instead (OS_VM's Taken, EEXIST). */
 	if ((flags & MAP_FIXED) && !(flags & MAP_FIXED_NOREPLACE))

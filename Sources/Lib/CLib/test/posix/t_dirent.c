@@ -61,5 +61,17 @@ int main(int argc, char **argv)
 	}
 	CHECK(rmdir(dir) == 0);
 	CHECK(opendir(dir) == NULL && errno == ENOENT);
+	{
+		/* /dev is listed (libdrm and Firefox look through it for the GPU). */
+		DIR *dev = opendir("/dev");
+		int null_seen = 0;
+		CHECK(dev != NULL);
+		if (dev != NULL) {
+			while ((e = readdir(dev)) != NULL)
+				if (strcmp(e->d_name, "null") == 0) null_seen = e->d_type == DT_CHR;
+			CHECK(closedir(dev) == 0);
+		}
+		CHECK(null_seen);
+	}
 	return test_end("t_dirent");
 }

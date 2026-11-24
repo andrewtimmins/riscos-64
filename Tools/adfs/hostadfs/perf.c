@@ -171,6 +171,70 @@ int main(int argc, char *argv[])
            (double)(host_block_writes - writes) / 100, (double)(host_block_reads - reads0) / 100);
   }
 
+  /* A directory of 300 changed a piece at a time (gdir write_changed: only
+   * the 512-byte pieces that differ from the copy kept are written): 600
+   * changes at random (made, removed, renamed, restamped, written), each
+   * counted in sectors; then everything kept is forgotten and the
+   * directory read back from the disc (its CRC proved) must hold exactly
+   * what the changes left.  checkg reads the disc after, as for the rest. */
+  {
+    enum { NAMES = 300 };
+    static bool     there[NAMES];
+    static uint64_t inos[NAMES];
+    uint64_t        big = make(scratch, "Pieces", true, NULL);
+    unsigned long   sectors = host_sectors_written;
+    unsigned        seed = 12345, changes = 0, ok = 0;
+    char            name[24], other[24];
+
+    for (int i = 0; i < NAMES; i += 2) {
+      snprintf(name, sizeof name, "Piece%03d", i);
+      inos[i] = make(big, name, false, "p");
+      there[i] = true;
+    }
+    sectors = host_sectors_written;
+    for (int step_n = 0; step_n < 600; step_n++) {
+      int i, what;
+      seed = seed * 1103515245u + 12345u;
+      i = (int)((seed >> 8) % NAMES);
+      what = (int)((seed >> 20) % 4);
+      snprintf(name, sizeof name, "Piece%03d", i);
+      if (!there[i]) {
+        inos[i] = make(big, name, false, what == 0 ? NULL : "made again");
+        there[i] = true;
+      } else if (what == 0) {
+        step(l_remove(&disc, big, name, inos[i]), "remove a piece");
+        there[i] = false;
+      } else if (what == 1) {
+        vfs_attr_t attr;
+        step(l_get_attr(&disc, inos[i], &attr), "a piece's attributes");
+        attr.exec += 1u;
+        attr.have = 0;
+        step(l_set_attr(&disc, inos[i], &attr), "restamp a piece");
+      } else if (what == 2) {
+        step(l_write(&disc, inos[i], NULL, 0, data, 700), "write a piece");
+      } else {
+        int j = (i + 150) % NAMES;
+        if (!there[j]) {
+          snprintf(other, sizeof other, "Piece%03d", j);
+          step(l_rename(&disc, inos[i], big, name, big, other), "rename a piece");
+          there[i] = false;
+          there[j] = true;
+          inos[j] = find(big, other);
+        }
+      }
+      changes++;
+    }
+    printf("perf: a directory of about %d changed %u times: %.1f sectors written a change\n",
+           NAMES / 2, changes, (double)(host_sectors_written - sectors) / changes);
+    adfs_dircache_empty(&disc);
+    for (int i = 0; i < NAMES; i++) {
+      snprintf(name, sizeof name, "Piece%03d", i);
+      if ((find(big, name) != 0) == there[i])
+        ok++;
+    }
+    want(ok == NAMES, "read back from the disc, the directory holds what 600 changes left");
+  }
+
   /* What is kept follows every change: a file made, found, removed, not
    * found; F4K grown to 8192 (the map changes) and read back whole. */
   made = make(a, "New", false, "new one");
