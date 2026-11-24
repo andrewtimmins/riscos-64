@@ -27,3 +27,8 @@ pref("dom.ipc.processPrelaunch.enabled", false);
 pref("network.process.enabled", false);
 pref("dom.ipc.forkserver.enable", false);
 pref("browser.startup.preXulSkeletonUI", false);
+// The kernel never gives memory writable and executable at once: content
+// processes' JIT code must be written, then protected executable (W^X), as
+// the parent's always is.  Without this every content process died at
+// start (JS::InitSelfHostedCode: an RWX mmap refused, MOZ_CRASH(OOM)).
+pref("javascript.options.content_process_write_protect_code", true);
