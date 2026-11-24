@@ -101,6 +101,11 @@ def run(cmd, **kw):
 
 # ---- the archive's index --------------------------------------------------
 
+# The download as a whole, for !AppStore's progress: bytes fetched before
+# this file and in all (unpack sets it; 0 in all means each file alone).
+download = [0, 0]
+
+
 def fetch(url, dest):
     tmp = dest + ".part"
     with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as f:
@@ -113,8 +118,13 @@ def fetch(url, dest):
             f.write(b)
             done += len(b)
             if done - told >= 1 << 19 or done == total:
-                emit("BYTES", done, total)
+                if download[1]:
+                    emit("BYTES", download[0] + done, download[1])
+                else:
+                    emit("BYTES", done, total)
                 told = done
+    if download[1]:
+        download[0] += done
     os.replace(tmp, dest)
 
 
@@ -703,11 +713,15 @@ def build(a):
             die("there is not enough free space: %s needs about %d MB while it is made, and the disc has "
                 "%d MB free" % (a.package, need >> 20, free >> 20))
         emit("STAGE", "Downloading and verifying the packages")
+        download[0] = 0
+        download[1] = sum(int(ar.pk[n].get("Size", 0)) for n in names
+                          if not os.path.exists(os.path.join(CACHE, os.path.basename(ar.pk[n]["Filename"]))))
         debs = {}
         for i, n in enumerate(names):
             emit("COUNT", i + 1, len(names))
             emit("FILE", n)
             debs[n] = ar.deb(n)
+        download[1] = 0
         emit("STAGE", "Unpacking the packages")
         for i, n in enumerate(names):
             emit("COUNT", i + 1, len(names))

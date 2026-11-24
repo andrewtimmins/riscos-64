@@ -181,7 +181,8 @@ def install(package, name=None, replace=False):
         info = debcore.build(a)
     except SystemExit as e:
         shutil.rmtree(stage, ignore_errors=True)
-        fail(str(e.code) if e.code not in (None, 0, 1) else "making the application failed")
+        msg = str(e.code) if e.code not in (None, 0, 1) else "making the application failed"
+        fail(msg[len("mkdebapp: "):] if msg.startswith("mkdebapp: ") else msg)
     finally:
         shutil.rmtree(work, ignore_errors=True)
         # The packages are not kept: the next install fetches what it needs.
