@@ -167,7 +167,7 @@ $(WORK)/WaylandServer: $(WORK)/WaylandServer.elf | tools
 # and c.server's part played by the test.
 HOST_PROTOCOLS := $(addprefix $(WAYLAND)/riscos64/,viewporter-protocol.c \
                   fractional-scale-v1-protocol.c presentation-time-protocol.c \
-                  linux-dmabuf-v1-protocol.c)
+                  linux-dmabuf-v1-protocol.c wayland-drm-protocol.c)
 $(WORK)/host/ext-test: test/host/ext-test.c c/ext h/ext test/host/inc/kernel.h \
                        test/host/inc/swis.h $(HOST_PROTOCOLS)
 	@mkdir -p $(dir $@)inc
