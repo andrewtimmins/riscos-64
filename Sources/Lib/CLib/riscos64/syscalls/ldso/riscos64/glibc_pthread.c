@@ -9,6 +9,7 @@
 #include <semaphore.h>
 #include <time.h>
 #include "pthread_impl.h"
+#include "pthread_cpus.h"
 
 /* The deadline abs on clock from, as a deadline on clock to. */
 static int move_deadline(clockid_t from, const struct timespec *abs, clockid_t to,
@@ -149,8 +150,6 @@ void pthread_kill_other_threads_np(void) { }
  * refused, as glibc refuses one past the kernel's.  OS_Thread ties a
  * thread to one CPU or to all of them, so pthread_create fails (EINVAL)
  * for any other set, as sched_setaffinity does. */
-#define _a_cpumask __u.__s[5]
-#define _a_cpumask_set __u.__i[12]
 
 int pthread_attr_setaffinity_np(pthread_attr_t *a, size_t size, const cpu_set_t *set)
 {
@@ -158,8 +157,7 @@ int pthread_attr_setaffinity_np(pthread_attr_t *a, size_t size, const cpu_set_t 
 	unsigned long m = 0;
 	size_t i;
 	if (!set || !size) {
-		a->_a_cpumask_set = 0;
-		a->_a_cpumask = 0;
+		__pthread_attr_clear_cpus(a);
 		return 0;
 	}
 	for (i = 0; i < size; i++) {
@@ -169,8 +167,7 @@ int pthread_attr_setaffinity_np(pthread_attr_t *a, size_t size, const cpu_set_t 
 			m |= (unsigned long)b[i] << (8 * i);
 		}
 	}
-	a->_a_cpumask = m;
-	a->_a_cpumask_set = 1;
+	__pthread_attr_set_cpus(a, m);
 	return 0;
 }
 
@@ -179,7 +176,7 @@ int pthread_attr_getaffinity_np(const pthread_attr_t *a, size_t size, cpu_set_t 
 	unsigned char *b = (unsigned char *)set;
 	unsigned long m;
 	size_t i;
-	if (a->_a_cpumask_set) {
+	if (__pthread_attr_has_cpus(a)) {
 		m = a->_a_cpumask;
 	} else {
 		/* None given: every CPU, as glibc reports. */
