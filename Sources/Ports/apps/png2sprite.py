@@ -21,7 +21,7 @@ transparent edges are blended onto the Filer's background grey (&DDDDDD)
 first, so they do not come out dark.
 
 <name> is the sprite's name, the application directory's name in lower
-case ("!mousepad"); with "sm" it must fit in 12 characters.
+case ("!mousepad"), at most 12 characters; "sm" with it is cut to 12.
 """
 import os
 import struct
@@ -104,7 +104,10 @@ def main():
     # could not draw).  Refuse it rather than make it.
     if src.getchannel("A").getextrema()[1] < 128:
         sys.exit("png2sprite: %s has no pixel at least half opaque: its sprites would draw nothing" % path)
-    small = "sm" + name
+    # A sprite name is at most 12 characters, and OS_SpriteOp compares only
+    # the first 12 of a longer one, so the Filer's "sm" + "!libreoffice"
+    # finds "sm!libreoffi": a long application's small sprite is cut there.
+    small = ("sm" + name)[:12]
     dpi180 = (4 << 27) | (180 << 14) | (180 << 1) | 1
     files = {
         "!Sprites,ff9": [sprite(name, src, 34, 17, 15, False), sprite(small, src, 17, 9, 15, False)],
