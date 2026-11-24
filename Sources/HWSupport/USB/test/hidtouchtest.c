@@ -173,12 +173,16 @@ static hidtouch_layout_t P;
 
 /* One report of the Pinebook shape: one finger, count (0 in the
  * continuation), the button, X and Y, scan time. */
+/* The real pad sends 0 as the scan time in every report (24/11/2026):
+ * pfeed_scan_zero makes pfeed do the same. */
+static bool pfeed_scan_zero;
+
 static void pfeed(int x, int y, bool tip, int id, unsigned count, bool button, unsigned ms)
 {
   uint8_t          r[8];
   hidtouch_frame_t fr;
   static unsigned  prev;
-  unsigned         sc = ms * 10u;
+  unsigned         sc = pfeed_scan_zero ? 0u : ms * 10u;
 
   r[0] = 0x1E;
   r[1] = (uint8_t)(1u | (tip ? 2u : 0u) | ((unsigned)id & 3u) << 2 | (count & 7u) << 4 |
@@ -302,6 +306,30 @@ static void pinebook(void)
   pfeed(500, 400, true, 0, 1, false, 8000);
   pfeed(500, 400, false, 0, 1, false, 8015);
   check(presses[HIDTOUCH_SELECT] == 0, "a brush of 15 ms is not a tap");
+
+  /* As the real pad: no scan time.  Every frame's time was its first's,
+   * so no rule by time ever fired, and a finger held still where it
+   * landed moved the pointer (24/11/2026, replayed from the board). */
+  pfeed_scan_zero = true;
+  reset_filtered();
+  E.set.settle = false;
+  for (unsigned i = 0; i <= 10; i++)
+    pfeed(300 + (int)i * 20, 400, true, 0, 1, false, 20000 + i * 10);
+  pfeed(500, 400, false, 0, 1, false, 20110);
+  sum_dx = sum_dy = 0;
+  for (unsigned i = 0; i <= 10; i++)
+    pfeed(1100, 700, true, 0, 1, false, 20400 + i * 10);
+  snprintf(what, sizeof what, "with no scan time, a finger landing elsewhere does not move the "
+           "pointer (moved %d, %d)", sum_dx, sum_dy);
+  check(sum_dx == 0 && sum_dy == 0, what);
+  reset_filtered();
+  for (unsigned i = 0; i <= 10; i++)
+    pfeed(300 + (int)i * 20, 400, true, 0, 1, false, 21000 + i * 10);
+  sum_dx = 0;
+  for (unsigned i = 1; i <= 10; i++)
+    pfeed(500 + (int)i * 20, 400, true, 0, 1, false, 21100 + i * 10);
+  check(sum_dx > 0, "with no scan time and the settle on, the pointer still moves");
+  pfeed_scan_zero = false;
 
   /* With the default filters: a stroke, a lift (one empty report, then the
    * pad says nothing), and a finger landing elsewhere half a second later
