@@ -51,9 +51,20 @@ static void reals(void) {
     real_newlocale = (locale_t (*)(int, const char *, locale_t))dlsym(RTLD_NEXT, "newlocale");
   }
 }
+/* A CLib whose locale_t already has glibc's layout (CLib 925150aa) needs
+   no copy.  Asked once, of its builtin C locale (static, so reading past a
+   musl-sized one stays in the library's own data). */
+static int clib_layout = -1;
+static int clib_has_layout(void) {
+  if (clib_layout < 0) {
+    locale_t c = real_newlocale(LC_ALL_MASK, "C", 0);
+    clib_layout = c && ((struct glibc_locale *)c)->ctype_b == *__ctype_b_loc();
+  }
+  return clib_layout;
+}
 static locale_t wrap(locale_t m) {   /* m: one of musl's; a glibc-shaped copy */
   struct glibc_locale *g;
-  if (!m) return 0;
+  if (!m || clib_has_layout()) return m;
   g = calloc(1, sizeof *g);
   if (!g) { real_freelocale(m); errno = ENOMEM; return 0; }
   memcpy(g->cat, m, 6 * sizeof(void *));
@@ -79,6 +90,7 @@ EXPORT locale_t newlocale(int mask, const char *name, locale_t base) {
 EXPORT locale_t __newlocale(int mask, const char *name, locale_t base) { return newlocale(mask, name, base); }
 EXPORT locale_t duplocale(locale_t l) {
   reals();
+  if (clib_has_layout()) return real_duplocale(l);
   if (MINE(l)) {
     struct glibc_locale *g = malloc(sizeof *g);
     if (g) memcpy(g, l, sizeof *g);
@@ -305,8 +317,26 @@ EXPORT void __cxa_throw(void *obj, struct type_info_ *ti, void (*dest)(void *)) 
 
 /* liblangtag reads its data from /usr/share/liblangtag, built in; !LibreOffice
    carries it, and names the place in LOCOMPAT_LANGTAG_DATADIR. */
+/* Diagnosis, for a hang: SIGRTMIN+5 sent to the process (kill -39), or
+   LOCOMPAT_STACKDUMP=<seconds> after start, sends the main thread SIGSEGV,
+   so LibreOffice's own handler prints where the main thread is. */
+#include <signal.h>
+static pthread_t main_thread;
+static void *stackdump(void *arg) {
+  sleep((unsigned)(long)arg);
+  pthread_kill(main_thread, SIGSEGV);
+  return 0;
+}
+static void dump_main(int sig) { (void)sig; pthread_kill(main_thread, SIGSEGV); }
 __attribute__((constructor)) static void locompat_init(void) {
   const char *d = getenv("LOCOMPAT_LANGTAG_DATADIR");
+  const char *sd = getenv("LOCOMPAT_STACKDUMP");
+  main_thread = pthread_self();
+  signal(SIGRTMIN + 5, dump_main);
+  if (sd && atoi(sd) > 0) {
+    pthread_t t;
+    pthread_create(&t, 0, stackdump, (void *)(long)atoi(sd));
+  }
   if (d) {
     void (*set)(const char *) = (void (*)(const char *))dlsym(RTLD_DEFAULT, "lt_db_set_datadir");
     if (set) set(d);
