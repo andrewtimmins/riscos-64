@@ -889,7 +889,76 @@ error:
 	return 0;
 }
 
-static int path_open(const char *name, const char *s, char *buf, size_t buf_size)
+/* RiscOS-64: what is known of each directory a library is looked for in,
+ * found once a process and kept (24/11/2026).  Every failed open of a
+ * name is a walk of the whole name in the kernel, and a program with a
+ * hundred libraries made several hundred: Mousepad 92, LibreOffice over
+ * 200, most of them in directories that are not there (/usr/local/lib,
+ * Debian's multiarch ones), the same directory under two names (/lib and
+ * /usr/lib are both !Unix's lib) or the same $ORIGIN again, as musl looks
+ * in the RPATH of every object up the chain that needed the library.  A
+ * directory that is not there is passed over, and one already looked in
+ * for this library (by its device and inode) is not looked in again.  A
+ * directory made after the process first looked for it is not seen until
+ * the next process; library directories do not come and go. */
+#define SEARCH_DIRS_MAX 32
+#define SEARCH_DIR_NAME 256
+enum { SEARCH_DIR_TRY, SEARCH_DIR_MISSING, SEARCH_DIR_THERE };
+static struct search_dir {
+	char name[SEARCH_DIR_NAME];
+	size_t len;
+	int state;
+	dev_t dev;
+	ino_t ino;
+} search_dirs[SEARCH_DIRS_MAX];
+static int search_dirs_used;
+
+/* The directories one library has been looked for in so far. */
+struct searched {
+	int n;
+	const struct search_dir *dir[SEARCH_DIRS_MAX];
+};
+
+static const struct search_dir *search_dir(const char *s, size_t l)
+{
+	struct search_dir *d;
+	struct stat st;
+	int i;
+	for (i = 0; i < search_dirs_used; i++)
+		if (search_dirs[i].len == l && !memcmp(search_dirs[i].name, s, l))
+			return &search_dirs[i];
+	if (search_dirs_used == SEARCH_DIRS_MAX || l == 0 || l >= SEARCH_DIR_NAME)
+		return 0;
+	d = &search_dirs[search_dirs_used++];
+	memcpy(d->name, s, l);
+	d->name[l] = 0;
+	d->len = l;
+	if (stat(d->name, &st) == 0) {
+		d->state = S_ISDIR(st.st_mode) ? SEARCH_DIR_THERE : SEARCH_DIR_MISSING;
+		d->dev = st.st_dev;
+		d->ino = st.st_ino;
+	} else
+		d->state = errno == ENOENT || errno == ENOTDIR ? SEARCH_DIR_MISSING : SEARCH_DIR_TRY;
+	return d;
+}
+
+/* False if the directory need not be looked in for this library. */
+static int search_worth(struct searched *done, const char *s, size_t l)
+{
+	const struct search_dir *d = search_dir(s, l);
+	int i;
+	if (!d || d->state == SEARCH_DIR_TRY) return 1;
+	if (d->state == SEARCH_DIR_MISSING) return 0;
+	if (!done) return 1;
+	for (i = 0; i < done->n; i++)
+		if (done->dir[i]->dev == d->dev && done->dir[i]->ino == d->ino)
+			return 0;
+	if (done->n < SEARCH_DIRS_MAX) done->dir[done->n++] = d;
+	return 1;
+}
+
+static int path_open(const char *name, const char *s, char *buf, size_t buf_size,
+                     struct searched *done)
 {
 	size_t l;
 	int fd;
@@ -897,6 +966,10 @@ static int path_open(const char *name, const char *s, char *buf, size_t buf_size
 		s += strspn(s, ":\n");
 		l = strcspn(s, ":\n");
 		if (l-1 >= INT_MAX) return -1;
+		if (!search_worth(done, s, l)) {
+			s += l;
+			continue;
+		}
 		if (snprintf(buf, buf_size, "%.*s/%s", (int)l, s, name) < buf_size) {
 			if ((fd = open(buf, O_RDONLY|O_CLOEXEC))>=0) return fd;
 			switch (errno) {
@@ -1144,12 +1217,13 @@ static struct dso *load_library(const char *name, struct dso *needed_by)
 		}
 		if (strlen(name) > NAME_MAX) return 0;
 		fd = -1;
-		if (env_path) fd = path_open(name, env_path, buf, sizeof buf);
+		struct searched done = { 0 };   /* RiscOS-64: path_open */
+		if (env_path) fd = path_open(name, env_path, buf, sizeof buf, &done);
 		for (p=needed_by; fd == -1 && p; p=p->needed_by) {
 			if (fixup_rpath(p, buf, sizeof buf) < 0)
 				fd = -2; /* Inhibit further search. */
 			if (p->rpath)
-				fd = path_open(name, p->rpath, buf, sizeof buf);
+				fd = path_open(name, p->rpath, buf, sizeof buf, &done);
 		}
 		if (fd == -1) {
 			if (!sys_path) {
@@ -1193,7 +1267,7 @@ static struct dso *load_library(const char *name, struct dso *needed_by)
 			 * (Doc.Plans.LinuxBinaries 3.2), in both modes. */
 			if (!sys_path) sys_path = "/lib:/usr/local/lib:/usr/lib:/usr/lib/aarch64-linux-gnu"
 				":/opt/unixgui/lib:/opt/unixgui/lib/aarch64-linux-gnu";
-			fd = path_open(name, sys_path, buf, sizeof buf);
+			fd = path_open(name, sys_path, buf, sizeof buf, &done);
 		}
 		pathname = buf;
 	}
