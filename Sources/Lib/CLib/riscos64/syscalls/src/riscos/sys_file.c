@@ -130,9 +130,36 @@ static long stat_at(long dirfd, const char *name, struct kstat *st, long flags)
 	return 0;
 }
 
+/* /proc/self/fd/<n>, /proc/thread-self/fd/<n> or /proc/<our pid>/fd/<n>:
+ * n, else -1.  On Linux such a name is a "magic" link: opening it opens
+ * the very file n has open, even one with no name left (a memfd, an
+ * unlinked file). */
+static long duplicate(long fd, long to, long least, long flags);
+
+static long proc_fd_of(const char *name)
+{
+	const char *p;
+	long n = 0, pid = 0;
+
+	if (name == NULL || strncmp(name, "/proc/", 6) != 0) return -1;
+	p = name + 6;
+	if (strncmp(p, "self/", 5) == 0) p += 5;
+	else if (strncmp(p, "thread-self/", 12) == 0) p += 12;
+	else {
+		while (*p >= '0' && *p <= '9') pid = pid * 10 + (*p++ - '0');
+		if (*p != '/' || pid != __riscos_sys_process(SYS_getpid, 0, 0, 0, 0, 0, 0)) return -1;
+		p++;
+	}
+	if (strncmp(p, "fd/", 3) != 0) return -1;
+	p += 3;
+	if (*p < '0' || *p > '9') return -1;
+	while (*p >= '0' && *p <= '9' && n < 0x100000) n = n * 10 + (*p++ - '0');
+	return *p == '\0' ? n : -1;
+}
+
 static long open_at(long dirfd, const char *name, long flags, long mode)
 {
-	long r[10], e;
+	long r[10], e, n;
 
 	/* O_EXCL without O_CREAT means nothing, as on Linux. */
 	if ((flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL)) flags &= ~O_EXCL;
@@ -141,8 +168,15 @@ static long open_at(long dirfd, const char *name, long flags, long mode)
 	/* The kernel takes the task's umask from it (OS_Path 24). */
 	r[3] = (flags & O_CREAT) ? (mode & 07777) : 0;
 	r[6] = dirfd_of(dirfd);
-	if ((e = call(OS_Path, r)) < 0) return e;
-	return r[0];
+	if ((e = call(OS_Path, r)) >= 0) return r[0];
+	/* A /proc/self/fd/<n> whose file has no name to follow (ProcFS's link
+	 * text leads nowhere): another descriptor on the same open file, as
+	 * near as the kernel has to Linux's reopen.  Firefox makes the
+	 * read-only copy of a sealed memfd this way (shared memory for its
+	 * content processes, the JS self-hosted code among it). */
+	if (e == -ENOENT && (n = proc_fd_of(name)) >= 0 && !(flags & (O_CREAT | O_DIRECTORY)))
+		return duplicate(n, -1, 0, flags & O_CLOEXEC);
+	return e;
 }
 
 static long rw(long fd, int write, void *buffer, size_t length);
