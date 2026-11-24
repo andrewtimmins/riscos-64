@@ -1158,7 +1158,7 @@ def build(a):
                                                        flags["qt6"] or flags["sdl"]):
         note("X11 only: the program draws through Xlib and has no Wayland toolkit")
     if flags["glx"]:
-        note("asks for GLX/desktop GL (libGL.so.1): only EGL and GLES 2/3 (Mesa) are here")
+        note("links libGL.so.1: its GL functions work on a context from EGL (SDL on Wayland); GLX itself fails (no X server)")
     if flags["pulse"]:
         note("PulseAudio client (libpulse.so.0): no PulseAudio server here")
     if flags["qt5"] or flags["qt6"]:
