@@ -1,0 +1,379 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""appstore.py: !AppStore's worker (Doc.Plans.AppStore), run by its window
+(bin/appstore) and usable from a shell.  Every line it prints is one of
+
+  APP <tab> package <tab> version <tab> mark <tab> installed as <tab> installed version <tab> update <tab> summary <tab> size in KB
+  INSTALLED <tab> name <tab> package <tab> version
+  UPDATE <tab> name <tab> package <tab> installed version <tab> new version
+  PROGRESS text       a step, for the window's status line
+  ERROR text          the command failed, and why
+  DONE text           the command finished
+
+  appstore.py list               the catalogue (packages with a desktop entry)
+  appstore.py refresh            fetch Debian's index again, then list
+  appstore.py install <package>  make the application into AppsUnix
+  appstore.py remove <name>      delete it, and shared libraries no app needs
+  appstore.py updates            which installed applications have updates
+  appstore.py update <name>      install the new version over it
+  appstore.py installed          what is installed
+
+The packaging is debcore's, the same code the host tool mkdebapp runs (one
+code base: Doc.Plans.AppStore 3).  Where things are:
+
+  AppsUnix   APPSTORE_APPS (ADFS::HardDisc.$.AppsUnix)
+  shared     /opt/unixgui/lib/aarch64-linux-gnu: a Debian library more
+             than one application needs, once (the loader looks there,
+             CLib dynlink.c), counted in the database
+  database   /opt/unixgui/appstore/installed.json
+  cache      /opt/unixgui/appstore/cache (the index; packages while an
+             application is made, deleted after)
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in (os.path.join(HERE, "debcore"), os.path.join(HERE, "..", "mkdebapp")):
+    if os.path.exists(os.path.join(d, "debcore.py")):
+        sys.path.insert(0, d)
+        DEBCORE = d
+        break
+
+DATA = os.environ.get("APPSTORE_DATA", "/opt/unixgui/appstore")
+APPS = os.environ.get("APPSTORE_APPS", "/ADFS/HardDisc/AppsUnix")
+SHARED = os.environ.get("APPSTORE_SHARED", "/opt/unixgui/lib/aarch64-linux-gnu")
+DB = os.path.join(DATA, "installed.json")
+INSTALLED = os.path.join(DATA, "installed")
+CATALOGUE = os.path.join(DATA, "catalogue")
+os.environ.setdefault("MKDEBAPP_CACHE", os.path.join(DATA, "cache"))
+os.environ["MKDEBAPP_PROGRESS"] = "1"
+# No symbol check here: readelf over every file is slow on the machine, and
+# the stubs it would make need a compiler; the prebuilt ones are used.
+os.environ.setdefault("MKDEBAPP_NOCHECK", "1")
+os.environ.setdefault("MKDEBAPP_DROP_DEBS", "1")
+for k, f in (("MKDEBAPP_KEYRING", "debian-archive-13.gpg"), ("MKDEBAPP_MIMEMAP", "MimeMap"),
+             ("MKDEBAPP_COMPAT", "compat"), ("MKDEBAPP_CONTENTS", "contents"),
+             ("GLIB_COMPILE_SCHEMAS", "bin/glib-compile-schemas")):
+    if not os.environ.get(k) and os.path.exists(os.path.join(HERE, f)):
+        os.environ[k] = os.path.join(HERE, f)
+if not os.environ.get("MKDEBAPP_OURS"):
+    os.environ["MKDEBAPP_OURS"] = "/usr/lib:/opt/unixgui/lib"
+
+import debcore  # noqa: E402
+
+
+def out(*fields):
+    print("\t".join(str(f).replace("\t", " ").replace("\n", " ") for f in fields), flush=True)
+
+
+def fail(msg):
+    out("ERROR " + msg)
+    sys.exit(1)
+
+
+def load_db():
+    try:
+        with open(DB) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"apps": {}, "libs": {}}
+
+
+def save_db(db):
+    os.makedirs(DATA, exist_ok=True)
+    with open(DB + ".new", "w") as f:
+        json.dump(db, f, indent=1, sort_keys=True)
+    os.replace(DB + ".new", DB)
+    # And as plain lines, which the window reads at its start without the
+    # worker: name <tab> package <tab> version.
+    with open(INSTALLED + ".new", "w") as f:
+        for k, v in sorted(db["apps"].items()):
+            f.write("%s\t%s\t%s\n" % (k, v["package"], v["version"]))
+    os.replace(INSTALLED + ".new", INSTALLED)
+
+
+def marks():
+    """package -> (mark, name, note) from the compatibility list."""
+    m = {}
+    for p in (os.path.join(HERE, "compatibility"),):
+        if os.path.exists(p):
+            for line in open(p, encoding="utf-8"):
+                if line.startswith("#") or not line.strip():
+                    continue
+                f = line.rstrip("\n").split("\t")
+                while len(f) < 4:
+                    f.append("")
+                m[f[0]] = (f[1], f[2], f[3])
+    return m
+
+
+def riscos(posix):
+    """/FS/Disc/a/b.c as FS::Disc.$.a.b/c (Kernel c.ospath)."""
+    parts = posix.strip("/").split("/")
+    sw = lambda c: c.replace(".", "\0").replace("/", ".").replace("\0", "/")  # noqa: E731
+    return "%s::%s.$%s" % (parts[0], parts[1], "".join("." + sw(c) for c in parts[2:]))
+
+
+def rostool(*args):
+    t = os.path.join(HERE, "bin", "rostool")
+    if not os.path.exists(t):
+        out("PROGRESS (no rostool: %s not done)" % " ".join(args))
+        return 1
+    return subprocess.run([t] + list(args)).returncode
+
+
+def archive(refresh=False):
+    out("STAGE Reading Debian's index%s" % (" (fetching it again)" if refresh else ""))
+    out("PROGRESS reading Debian's index%s" % (" (fetching it again)" if refresh else ""))
+    return debcore.Archive(refresh)
+
+
+def write_catalogue(ar):
+    """The catalogue the window reads at its start (and !AppStore carries one
+    made by mkappstore): package <tab> version <tab> category <tab> size in
+    KB <tab> description, for every package with a desktop entry."""
+    cats = {}
+    p = os.path.join(HERE, "categories")
+    if os.path.exists(p):
+        for line in open(p, encoding="utf-8"):
+            if not line.startswith("#") and "\t" in line:
+                k, v = line.rstrip("\n").split("\t", 1)
+                cats[k] = v
+    shipped = {}
+    p = os.path.join(HERE, "catalogue")
+    if os.path.exists(p):
+        for line in open(p, encoding="utf-8"):
+            f = line.rstrip("\n").split("\t")
+            if len(f) >= 6:
+                shipped[(f[0], f[1])] = (f[3], f[5])
+    os.makedirs(DATA, exist_ok=True)
+    skip = ("-data", "-common", "-doc", "-dbg", "-dev")
+    n = 0
+    with open(CATALOGUE + ".new", "w", encoding="utf-8") as f:
+        for name in sorted(ar.apps):
+            fi = ar.pk.get(name)
+            if not fi or name.endswith(skip) or fi.get("Section", "").endswith(("libs", "libdevel", "kernel")):
+                continue
+            # The whole install's sizes, as mkappstore worked them out, while
+            # the version is the same (the closure is slow to redo here).
+            kb, dl = shipped.get((name, fi["Version"]), (fi.get("Installed-Size", "0"),
+                                                          int(fi.get("Size", 0)) // 1024))
+            f.write("%s\t%s\t%s\t%s\t%s\t%s\n" % (name, fi["Version"], cats.get(name, "Other"),
+                                                   kb, fi.get("Description", ""), dl))
+            n += 1
+    os.replace(CATALOGUE + ".new", CATALOGUE)
+    return n
+
+
+def cmd_refresh():
+    """Debian's index fetched again (if it changed), the catalogue written."""
+    t = time.time()
+    ar = archive(True)
+    out("STAGE Writing the catalogue")
+    n = write_catalogue(ar)
+    out("DONE %d applications, index %s (%.1f s)" % (n, ar.how, time.time() - t))
+
+
+def cmd_list(refresh):
+    ar = archive(refresh)
+    db, mk = load_db(), marks()
+    inst = {v["package"]: (k, v) for k, v in db["apps"].items()}
+    skip = ("-data", "-common", "-doc", "-dbg", "-dev")
+    for n in ar.apps:
+        f = ar.pk.get(n)
+        if not f or n.endswith(skip) or f.get("Section", "").endswith(("libs", "libdevel", "kernel")):
+            continue
+        mark, _, why = mk.get(n, ("", "", ""))
+        iname, iv = inst.get(n, ("", None))
+        ver = iv["version"] if iv else ""
+        upd = "yes" if iv and iv["version"] != f["Version"] else ""
+        out("APP", n, f["Version"], (mark + (": " + why if why else "")) if mark else "untested",
+            iname, ver, upd, f.get("Description", ""), f.get("Installed-Size", "0"))
+    out("DONE %d packages, index %s" % (len(ar.apps), ar.how))
+
+
+def install(package, name=None, replace=False):
+    ar = archive()
+    if package not in ar.pk:
+        fail("Debian 13 has no package %s" % package)
+    mk = marks()
+    name = name or (mk.get(package, ("", "", ""))[1] or None)
+    db = load_db()
+    # A name AppsUnix already has for an application the AppStore did not
+    # install (our own port, say) gets "D" for Debian's (InkscapeD), as the
+    # sweep named them (debcore, avoid).
+    avoid = {n[1:].lower() for n in os.listdir(APPS) if n.startswith("!") and n[1:] not in db["apps"]} \
+        if os.path.isdir(APPS) else set()
+    for k, v in db["apps"].items():
+        if v["package"] == package and not replace:
+            fail("%s is installed already, as !%s" % (package, k))
+    work = os.path.join(DATA, "work")
+    shutil.rmtree(work, ignore_errors=True)
+    stage = os.path.join(APPS, ".appstore-new")
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(stage, exist_ok=True)
+    a = argparse.Namespace(package=package, name=name, out=stage, entry=None, with_=[], without=[], ours=[],
+                           libc=None, work=work, no_tar=True, keep_tree=True, refresh=False, avoid=avoid)
+    out("PROGRESS making %s %s" % (package, ar.pk[package]["Version"]))
+    try:
+        info = debcore.build(a)
+    except SystemExit as e:
+        shutil.rmtree(stage, ignore_errors=True)
+        msg = str(e.code) if e.code not in (None, 0, 1) else "making the application failed"
+        fail(msg[len("mkdebapp: "):] if msg.startswith("mkdebapp: ") else msg)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        # The packages are not kept: the next install fetches what it needs.
+        cache = os.environ["MKDEBAPP_CACHE"]
+        for f in os.listdir(cache) if os.path.isdir(cache) else []:
+            if f.endswith(".deb"):
+                os.remove(os.path.join(cache, f))
+    name = info["name"]
+    dest = os.path.join(APPS, "!" + name)
+    if os.path.exists(dest):
+        if replace or name in db["apps"]:
+            remove(name, quiet=True)
+            db = load_db()
+        else:
+            shutil.rmtree(stage, ignore_errors=True)
+            fail("AppsUnix already has a !%s that the AppStore did not install" % name)
+    out("STAGE Installing !%s into AppsUnix" % name)
+    out("FILE " + riscos(dest))
+    os.rename(info["dir"], dest)
+    shutil.rmtree(stage, ignore_errors=True)
+    # Shared libraries: once, in !UnixGUI's lib, counted.
+    os.makedirs(SHARED, exist_ok=True)
+    shared = []
+    for so in info["shared"]:
+        src = os.path.join(dest, "lib", so)
+        if not os.path.exists(src):
+            continue
+        tgt = os.path.join(SHARED, so)
+        if os.path.exists(tgt):
+            os.remove(src)
+        else:
+            shutil.move(src, tgt)
+        db["libs"].setdefault(so, [])
+        if name not in db["libs"][so]:
+            db["libs"][so].append(name)
+        shared.append(so)
+    out("PROGRESS typing its files and running its !Boot")
+    rostool("types", dest)
+    rostool("cli", "Filer_Boot " + riscos(dest))
+    db["apps"][name] = {"package": package, "version": info["version"], "packages": info["packages"],
+                        "shared": shared, "dir": dest, "installed": time.strftime("%d/%m/%Y %H:%M")}
+    save_db(db)
+    out("INSTALLED", name, package, info["version"])
+    out("DONE !%s installed in %s (%d shared libraries)" % (name, riscos(APPS), len(shared)))
+
+
+def remove(name, quiet=False):
+    db = load_db()
+    name = name.lstrip("!")
+    if name not in db["apps"]:
+        fail("!%s was not installed by the AppStore" % name)
+    app = db["apps"][name]
+    d = app.get("dir") or os.path.join(APPS, "!" + name)
+    boot = os.path.join(d, "!Boot")
+    if os.path.exists(boot):
+        for line in open(boot, encoding="latin-1"):
+            w = line.split()
+            if len(w) >= 2 and w[0] == "Set" and w[1].startswith("UnixFS$"):
+                rostool("cli", "Unset " + w[1])
+    rostool("cli", "Unset %s$Dir" % name)
+    out("STAGE Removing !%s" % name)
+    out("FILE " + riscos(d))
+    out("PROGRESS deleting !%s" % name)
+    shutil.rmtree(d, ignore_errors=True)
+    for so in app.get("shared", []):
+        users = [u for u in db["libs"].get(so, []) if u != name]
+        if users:
+            db["libs"][so] = users
+        else:
+            db["libs"].pop(so, None)
+            try:
+                os.remove(os.path.join(SHARED, so))
+            except OSError:
+                pass
+    del db["apps"][name]
+    save_db(db)
+    if not quiet:
+        out("DONE !%s removed" % name)
+
+
+def updates():
+    ar = archive(True)
+    db = load_db()
+    n = 0
+    for name, app in sorted(db["apps"].items()):
+        changed = [(p, v, ar.pk[p]["Version"]) for p, v in app.get("packages", {}).items()
+                   if p in ar.pk and ar.pk[p]["Version"] != v]
+        if changed:
+            n += 1
+            top = ar.pk.get(app["package"], {}).get("Version", app["version"])
+            out("UPDATE", name, app["package"], app["version"], top)
+    out("DONE %d of %d installed applications have updates" % (n, len(db["apps"])))
+
+
+def cancelled(signum, frame):
+    """Cancel in the window (SIGTERM): what was half made is deleted."""
+    for d in (os.path.join(APPS, ".appstore-new"), os.path.join(DATA, "work")):
+        shutil.rmtree(d, ignore_errors=True)
+    out("ERROR cancelled: nothing was installed")
+    sys.exit(1)
+
+
+def main():
+    import signal
+    signal.signal(signal.SIGTERM, cancelled)
+    ap = argparse.ArgumentParser(prog="appstore")
+    ap.add_argument("command", choices=["list", "refresh", "install", "remove", "updates", "update", "installed"])
+    ap.add_argument("arg", nargs="?")
+    ap.add_argument("--name")
+    a = ap.parse_args()
+    os.makedirs(os.environ["MKDEBAPP_CACHE"], exist_ok=True)
+    try:
+        if a.command == "list":
+            cmd_list(False)
+        elif a.command == "refresh":
+            cmd_refresh()
+        elif a.command == "install":
+            install(a.arg, a.name)
+        elif a.command == "remove":
+            remove(a.arg)
+        elif a.command == "updates":
+            updates()
+        elif a.command == "update":
+            db = load_db()
+            n = (a.arg or "").lstrip("!")
+            if n not in db["apps"]:
+                fail("!%s was not installed by the AppStore" % n)
+            install(db["apps"][n]["package"], n, replace=True)
+        elif a.command == "installed":
+            for k, v in sorted(load_db()["apps"].items()):
+                out("INSTALLED", k, v["package"], v["version"])
+            out("DONE")
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001: said, for the window
+        fail("%s: %s" % (type(e).__name__, e))
+
+
+if __name__ == "__main__":
+    main()
