@@ -3,8 +3,7 @@
  * sanitizer, with real Wayland clients on a real socket.
  *
  * Each task is a thread (as on RISC OS); Wimp_Poll waits on the task's
- * queue.  A commit asking for a frame is answered by FrameDone at once
- * (but wl-framelate's, never),
+ * queue.  A commit asking for a frame is answered by FrameDone at once,
  * a buffer replaced by BufferRelease, one asking for presentation feedback
  * by Presented; Wimp_SetCaretPosition gives
  * Gain_Caret and Lose_Caret; Wimp_CreateMenu and Wimp_CreateSubMenu keep
@@ -284,9 +283,7 @@ static _kernel_oserror *extend65(long *r, long **out)
         w->attach_pending = false;
       }
       serial++;
-      /* wl-framelate's window: its frames are never answered, as the Wimp
-       * missed some (c.server, frame_timer_fired, answers them itself). */
-      if ((r[3] & 1) != 0 && !(w->title != NULL && strstr(w->title, "wl-framelate") != NULL))
+      if ((r[3] & 1) != 0)
         surface_event(w, 1, (int32_t)serial, (int32_t)now_ms(), 0);
       if ((r[3] & 2) != 0) {
         /* Presented at once (Doc.Plans.Wayland 12.4), as at a vblank. */
