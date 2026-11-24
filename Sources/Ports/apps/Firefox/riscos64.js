@@ -32,3 +32,9 @@ pref("browser.startup.preXulSkeletonUI", false);
 // the parent's always is.  Without this every content process died at
 // start (JS::InitSelfHostedCode: an RWX mmap refused, MOZ_CRASH(OOM)).
 pref("javascript.options.content_process_write_protect_code", true);
+// Firefox's audio (cubeb) in the content process itself, not remoted to the
+// parent through audioipc: the remoted stream killed the content process
+// (SIGSEGV at CubebStreamInit, 24/11/2026, tpulse).  cubeb's PulseAudio
+// back end then plays through libpulse.so.0 (Sources.Ports.recipes.libpulse,
+// on SoundStream).
+pref("media.cubeb.sandbox", false);
