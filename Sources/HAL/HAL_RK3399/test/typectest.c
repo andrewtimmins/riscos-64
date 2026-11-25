@@ -530,6 +530,21 @@ static void test_low_battery(void)
   CHECK(f.gpio, "charge not known: not powered");
 }
 
+static void test_flat_while_charging(void)
+{
+  /* A dock that supplies us, at 3%: a sink, never cut or refused. */
+  fresh();
+  f.percent = 3;
+  f.cc[1] = T_RP;
+  f.partner_vbus = true;
+  looks(200, "charging at 3%");
+  CHECK(typec_state() == TYPEC_SINK && f.gpio_on_count == 0, "charging at 3%%: state %d",
+        typec_state());
+  f.percent = 0;
+  looks(200, "charging at 0%");
+  CHECK(typec_state() == TYPEC_SINK, "charging at 0%%: state %d", typec_state());
+}
+
 static void test_cut_when_flat(void)
 {
   fresh();
@@ -613,6 +628,7 @@ int main(void)
   test_stop();
   test_low_battery();
   test_cut_when_flat();
+  test_flat_while_charging();
   test_firmware_kept();
   test_advertised_current();
   printf("typectest: %u checks, %u failures\n", checks, failures);
