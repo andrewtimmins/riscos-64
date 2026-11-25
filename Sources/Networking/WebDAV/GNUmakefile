@@ -26,7 +26,7 @@ KERNELLIB := ../../Lib/KernelLib
 MBEDTLS   := ../../Lib/mbedTLS
 WORK      := work
 OBJ       := $(WORK)/o
-SOURCES   := module http xml davfs
+SOURCES   := module http xml davfs free
 OBJECTS   := $(OBJ)/WebDAVHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
              $(OBJ)/resources.s.o
 

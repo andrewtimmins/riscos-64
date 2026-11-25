@@ -26,7 +26,7 @@ WORK      := work
 OBJ       := $(WORK)/o
 # -Wframe-larger-than: commands and service calls run on the caller's
 # kernel stack (32 KB, deep under !Boot's Obey files): no big frames.
-SOURCES   := module xdr names server net mdns rpcclient clientfs selftest
+SOURCES   := module xdr names server net mdns rpcclient clientfs selftest free
 OBJECTS   := $(OBJ)/NFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
              $(OBJ)/resources.s.o
 
