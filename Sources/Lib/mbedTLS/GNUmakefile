@@ -37,7 +37,8 @@ MBEDTLS_CONFIG := -DMBEDTLS_USER_CONFIG_FILE='"riscos64_config.h"'
 # flags, without the tree's own -Werror and -Wshadow, which are for ours.
 UP_CFLAGS := $(filter-out -Werror -Wshadow -Wstrict-prototypes,$(PRIVILEGED_CFLAGS)) \
              -Wno-unused-parameter -Wno-sign-compare \
-             -Iriscos64 -I$(UP)/include -I$(UP)/library -I$(KERNELLIB)/$(WORK)/inc $(MBEDTLS_CONFIG)
+             -Iriscos64 -I$(UP)/include -I$(UP)/library -I$(KERNELLIB)/$(WORK)/inc $(MBEDTLS_CONFIG) \
+             -include riscos64/fastmem.h
 OUR_CFLAGS := $(PRIVILEGED_CFLAGS) -Iriscos64 -I$(UP)/include -I$(KERNELLIB)/$(WORK)/inc \
               $(MBEDTLS_CONFIG)
 
@@ -51,7 +52,8 @@ CRYPTO_ON ?= 1
 ifeq ($(CRYPTO_ON),1)
 CRYPTO_UP := $(filter-out -Werror -Wshadow -Wstrict-prototypes -fno-builtin,$(CRYPTO_CFLAGS)) \
              -Wno-unused-parameter -Wno-sign-compare \
-             -Iriscos64 -I$(UP)/include -I$(UP)/library -I$(KERNELLIB)/$(WORK)/inc $(MBEDTLS_CONFIG)
+             -Iriscos64 -I$(UP)/include -I$(UP)/library -I$(KERNELLIB)/$(WORK)/inc $(MBEDTLS_CONFIG) \
+             -include riscos64/fastmem.h
 $(OBJ)/aes.o $(OBJ)/gcm.o $(OBJ)/aesce.o: UP_FLAGS = $(CRYPTO_UP) -D__linux__
 $(OBJ)/sha256.o $(OBJ)/sha512.o: UP_FLAGS = $(CRYPTO_UP) -include riscos64/sys/auxv.h
 else
@@ -69,7 +71,7 @@ libraries:
 	@$(MAKE) -s -C $(KERNELLIB)
 
 $(OBJ)/%.o: $(UP)/library/%.c riscos64/riscos64_config.h riscos64/threading_alt.h \
-            riscos64/sys/auxv.h | libraries
+            riscos64/sys/auxv.h riscos64/fastmem.h | libraries
 	@mkdir -p $(OBJ)
 	$(CC) $(UP_FLAGS) -c -o $@ $<
 
