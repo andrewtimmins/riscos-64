@@ -30,6 +30,8 @@
 #define MB (1ull << 20)
 #define LO 0xB0000000ull
 #define HI 0x100000000ull
+#define HLO 0x00007F0000000000ull
+#define HHI 0x00007F8000000000ull
 
 static unsigned failures, checks;
 
@@ -45,9 +47,9 @@ static void check(bool ok, const char *what)
 static dynamic_area_t *areas;
 
 /* As c.dynamicarea: placed, then linked in by base.  0 if no room. */
-static dynamic_area_t *make(uint64_t max)
+static dynamic_area_t *make_in(uint64_t lo, uint64_t hi, uint64_t headroom, uint64_t max)
 {
-  uint64_t         base = da_place(areas, LO, HI, max);
+  uint64_t         base = da_place(areas, lo, hi, max, headroom);
   dynamic_area_t  *a, **p = &areas;
 
   if (base == 0)
@@ -60,6 +62,17 @@ static dynamic_area_t *make(uint64_t max)
   a->next = *p;
   *p = a;
   return a;
+}
+
+static dynamic_area_t *make(uint64_t max)
+{
+  return make_in(LO, HI, DA_HEADROOM, max);
+}
+
+/* As c.dynamicarea for an area asked for with DA_HIGH. */
+static dynamic_area_t *make_high(uint64_t max)
+{
+  return make_in(HLO, HHI, 0, max);
 }
 
 static void removed(dynamic_area_t *a)
@@ -123,13 +136,47 @@ static void test_rules(void)
   check(make(1280 * MB - 40 * MB - 192 * MB) != NULL, "one that leaves exactly 192 MB: yes");
   check(make(100 * MB) == NULL, "then no further large area");
   check(make(60 * MB) != NULL, "but a smaller one may use the headroom");
-  check(da_place(areas, LO, HI, 0) == 0, "nothing for nothing");
+  check(da_place(areas, LO, HI, 0, DA_HEADROOM) == 0, "nothing for nothing");
+}
+
+/* The Pinebook's boot of 25/11/2026 with tmpfs and the Panfrost pool
+ * above 4 GB (DA_HIGH), then the desktop's areas, then Impression
+ * Publisher's 128 MB, which was refused with them below. */
+static void test_high(void)
+{
+  dynamic_area_t *tmpfs, *pool, *impression;
+  uint64_t        free, largest, hfree;
+
+  while (areas != NULL)
+    removed(areas);
+  tmpfs = make_high(512 * MB);
+  check(tmpfs != NULL && tmpfs->base == HLO, "tmpfs above 4 GB, at the window's start");
+  check(make(32 * MB) != NULL, "the font cache below");
+  check(make(32 * MB) != NULL, "PCI shared memory below");
+  pool = make_high(384 * MB);
+  check(pool != NULL && pool->base == HLO + 512 * MB, "the Panfrost pool above, after tmpfs");
+  check(make(1028 * 1024) != NULL, "the SD card's DMA below");
+  check(make(96 * MB) != NULL && make(16 * MB) != NULL && make(16 * MB) != NULL &&
+            make(16 * MB) != NULL,
+        "the window buffers, sprite pool, Toolbox and TextArea below");
+  da_space(areas, LO, HI, &free, &largest);
+  da_space(areas, HLO, HHI, &hfree, NULL);
+  printf("daspacetest: with tmpfs and the pool above 4 GB, %llu MB free below (largest "
+         "%llu MB), %llu GB above\n", (unsigned long long)(free / MB),
+         (unsigned long long)(largest / MB), (unsigned long long)(hfree >> 30));
+  check(hfree == 512 * 1024 * MB - 896 * MB, "the window above counts what it holds");
+  impression = make(128 * MB);
+  check(impression != NULL && impression->base + impression->max <= HI,
+        "Impression's 128 MB area fits below 4 GB");
+  check(make_high(64ull * 1024 * MB) != NULL, "and a large native area needs no headroom above");
+  check(da_place(areas, HLO, HHI, 512ull * 1024 * MB, 0) == 0, "but not more than the window");
 }
 
 int main(void)
 {
   test_boot();
   test_rules();
+  test_high();
   printf("daspacetest: %u checks, %u failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

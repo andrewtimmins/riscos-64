@@ -20,7 +20,8 @@
 #   crashtest   c.crashwalk: the crash report's backtrace and its lines
 #   heaptest    c.heap and c.slab as the system heap: classes, churn, timings
 #   nametest    c.namecache: the VFS core's name cache, and a model of a disc
-#   daspacetest c.daspace: where dynamic areas go, the 24/11 boot replayed
+#   daspacetest c.daspace: where dynamic areas go, the 24/11 boot replayed,
+#               and the 25/11 one with native areas above 4 GB
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
@@ -40,6 +41,7 @@ work/inc:
 	@ln -sf $(KH)/namecache work/inc/namecache.h
 	@ln -sf $(KH)/daspace work/inc/daspace.h
 	@ln -sf $(KH)/dynamicarea work/inc/dynamicarea.h
+	@ln -sf $(KH)/memmap work/inc/memmap.h
 
 work/crashtest: crashtest.c ../c/crashwalk ../h/crashwalk | work/inc
 	$(CC) $(CFLAGS) -o $@ crashtest.c -x c ../c/crashwalk -x none
@@ -52,7 +54,7 @@ work/heaptest: heaptest.c ../c/heap ../c/slab ../h/heap ../h/slab $(wildcard stu
 work/nametest: nametest.c ../c/namecache ../h/namecache stub/spinlock.h | work/inc
 	$(CC) $(CFLAGS) -Istub -o $@ nametest.c -x c ../c/namecache -x none
 
-work/daspacetest: daspacetest.c ../c/daspace ../h/daspace ../h/dynamicarea | work/inc
+work/daspacetest: daspacetest.c ../c/daspace ../h/daspace ../h/dynamicarea ../h/memmap | work/inc
 	$(CC) $(CFLAGS) -o $@ daspacetest.c -x c ../c/daspace -x none
 
 clean:
