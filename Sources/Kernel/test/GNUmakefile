@@ -82,6 +82,16 @@ $(OBJ)/testsimd.o: ../s/testsimd
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x assembler-with-cpp -c -o $@ $<
 
+# *SIMDBench: the harness, and its vector half, which alone is built
+# without -mgeneral-regs-only (Doc.Plans.KernelSIMD, 4).
+$(OBJ)/bench.o: c/bench | libraries
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+$(OBJ)/benchv.o: c/benchv | libraries
+	@mkdir -p $(OBJ)
+	$(CC) $(filter-out -mgeneral-regs-only,$(CFLAGS)) -x c -c -o $@ $<
+
 $(OBJ)/testfs.o: c/testfs $(OBJ)/TestFSHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
@@ -234,9 +244,10 @@ $(WORK)/!Sprites,ff9: Resources/Apps/mksprites
 	@mkdir -p $(WORK)
 	python3 $< $@
 
-$(WORK)/TestSMP.elf: $(OBJ)/TestSMPHdr.o $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(TOOLS)/mk/module.ld $(LIBRARIES)
+$(WORK)/TestSMP.elf: $(OBJ)/TestSMPHdr.o $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o \
+                     $(OBJ)/benchv.o $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJ)/TestSMPHdr.o \
-	      $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(LIBRARIES) $(LIBGCC)
+	      $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o $(OBJ)/benchv.o $(LIBRARIES) $(LIBGCC)
 
 # TestPDriver, only ever a file in TestLegacy (above), never a ROM module:
 # a printer driver's chunk in the ROM would tell every program there is a
