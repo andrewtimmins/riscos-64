@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "area.h"
+#include "clock.h"
 #include "cpu.h"
 #include "crashreport.h"
 #include "elf.h"
@@ -243,6 +244,124 @@ static void say_fault_callers(const process_t *p, const exception_frame_t *frame
   klog("%s", line);
 }
 
+/* --- Fault storms ------------------------------------------------------
+ *
+ * Each fault from a program is said in the log, synchronously, through
+ * the console.  A program that faults thousands of times a second (a
+ * signal handler that returns without fixing anything) once said every
+ * one: Firefox on the Pinebook, 25/11/2026, 6,000 lines a second from two
+ * threads, each line holding the console with its CPU's interrupts off
+ * while the serial port took it, until no CPU answered the network and
+ * the machine had to be switched off.  So a task's first faults are said
+ * in full, and after that one line a second counts the rest; and every
+ * task's together are held to a few dozen lines a second. */
+#define FAULT_LINES_IN_FULL  8u            /* per task */
+#define FAULT_LINES_A_SECOND 32u           /* every task's together */
+#define SECOND_NS            1000000000ull
+
+/* Whether one more fault line may go out this second, of every task's. */
+static bool fault_line_allowed(uint64_t now)
+{
+  static uint64_t window;
+  static unsigned lines;
+  uint64_t        was = __atomic_load_n(&window, __ATOMIC_RELAXED);
+
+  if (now - was >= SECOND_NS &&
+      __atomic_compare_exchange_n(&window, &was, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+    __atomic_store_n(&lines, 0, __ATOMIC_RELAXED);
+  return __atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) < FAULT_LINES_A_SECOND;
+}
+
+static void fault_said(process_t *p, const exception_frame_t *frame, const os_error_t *e)
+{
+  uint64_t now = clock_monotonic_ns();
+  unsigned ec = (unsigned)(frame->esr >> 26) & 0x3F;
+  bool     far = ec >= 0x20 && ec <= 0x27;
+  char     tail[48];
+
+  /* FAR_EL1 is only set by the aborts and the alignment faults (EC &20
+   * to &27); for anything else it holds whatever it held before, so it
+   * is not reported. */
+  if (far)
+    snprintf(tail, sizeof tail, "ESR_EL1 &%08lX, FAR_EL1 &%lX", (unsigned long)frame->esr,
+             (unsigned long)frame->far);
+  else
+    snprintf(tail, sizeof tail, "ESR_EL1 &%08lX", (unsigned long)frame->esr);
+  if (__atomic_fetch_add(&p->fault_lines, 1, __ATOMIC_RELAXED) < FAULT_LINES_IN_FULL &&
+      fault_line_allowed(now)) {
+    __atomic_store_n(&p->fault_said_ns, now, __ATOMIC_RELAXED);
+    klog("processes: %u, %s: %s (%s)", p->id, p->name, e->errmess, tail);
+    return;
+  }
+  __atomic_add_fetch(&p->fault_unshown, 1, __ATOMIC_RELAXED);
+  {
+    uint64_t said = __atomic_load_n(&p->fault_said_ns, __ATOMIC_RELAXED), unshown;
+    if (now - said < SECOND_NS ||
+        !__atomic_compare_exchange_n(&p->fault_said_ns, &said, now, false, __ATOMIC_RELAXED,
+                                     __ATOMIC_RELAXED) ||
+        !fault_line_allowed(now))
+      return;
+    unshown = __atomic_exchange_n(&p->fault_unshown, 0, __ATOMIC_RELAXED);
+    klog("processes: %u, %s: %lu more faults not said one by one; the last: %s (%s)", p->id,
+         p->name, (unsigned long)unshown, e->errmess, tail);
+  }
+}
+
+/* A fault its program takes again and again, its handler changing
+ * nothing: the handler returned (OS_Signal 7) with the registers, PC and
+ * SP exactly as the fault left them, and the same instruction faulted
+ * again at the same address within a few milliseconds, a thousand times
+ * running and for at least a second.  Linux leaves such a task spinning
+ * on its CPU for ever; here it ends, as if it had no handler, since it
+ * cannot be getting anywhere.  A handler that goes on elsewhere (a JIT's
+ * trap, siglongjmp, Go's recover, a safepoint poll that waits), changes
+ * a register, or makes the access good is never counted, and a pause of
+ * more than LOOP_GAP_NS between two faults starts the count again. */
+#define LOOP_REPEATS 1000u
+#define LOOP_NS      SECOND_NS
+#define LOOP_GAP_NS  5000000ull
+
+static uint64_t registers_sum(const exception_frame_t *frame, uint64_t sp)
+{
+  uint64_t h = 1469598103934665603ull;
+
+  for (unsigned i = 0; i < 31; i++)
+    h = (h ^ frame->x[i]) * 1099511628211ull;
+  h = (h ^ sp) * 1099511628211ull;
+  return (h ^ frame->elr) * 1099511628211ull;
+}
+
+uint64_t environment_registers_sum(const exception_frame_t *frame, uint64_t sp)
+{
+  return registers_sum(frame, sp);
+}
+
+static bool fault_loops(thread_t *t, const exception_frame_t *frame, uint64_t *for_ns)
+{
+  uint64_t now = clock_monotonic_ns(), sp, sum;
+  bool     again;
+
+  __asm__ volatile("mrs %0, sp_el0" : "=r"(sp));
+  sum = registers_sum(frame, sp);
+  again = t->loop_unchanged && frame->elr == t->loop_pc && frame->far == t->loop_far &&
+          frame->esr == t->loop_esr && sum == t->loop_sum && now - t->loop_last <= LOOP_GAP_NS;
+  if (again)
+    t->loop_repeats++;
+  else {
+    t->loop_pc = frame->elr;
+    t->loop_far = frame->far;
+    t->loop_esr = frame->esr;
+    t->loop_sum = sum;
+    t->loop_since = now;
+    t->loop_repeats = 0;
+  }
+  t->loop_last = now;
+  t->loop_unchanged = false;
+  t->loop_frame = 0;
+  *for_ns = now - t->loop_since;
+  return t->loop_repeats >= LOOP_REPEATS && *for_ns >= LOOP_NS;
+}
+
 /* s.Middle:623 to 831: the registers to the dump area, then the error. */
 void process_fault(exception_frame_t *frame, unsigned kind)
 {
@@ -252,18 +371,7 @@ void process_fault(exception_frame_t *frame, unsigned kind)
   bool              from_program = (frame->spsr & 0xF) == 0;
   int               code = 0, sig = signal_of_fault(frame, kind, &code);
 
-  /* FAR_EL1 is only set by the aborts and the alignment faults (EC &20
-   * to &27); for anything else it holds whatever it held before, so it
-   * is not reported. */
-  {
-    unsigned ec = (unsigned)(frame->esr >> 26) & 0x3F;
-    if (ec >= 0x20 && ec <= 0x27)
-      klog("processes: %u, %s: %s (ESR_EL1 &%08lX, FAR_EL1 &%lX)", p->id, p->name,
-           e->errmess, (unsigned long)frame->esr, (unsigned long)frame->far);
-    else
-      klog("processes: %u, %s: %s (ESR_EL1 &%08lX)", p->id, p->name, e->errmess,
-           (unsigned long)frame->esr);
-  }
+  fault_said(p, frame, e);
   if (!from_program)
     say_fault_callers(p, frame);
   /* The signal it raises, if the program handles that signal; otherwise
@@ -299,12 +407,33 @@ void process_fault(exception_frame_t *frame, unsigned kind)
     }
     process_end(p, 0, e);
   }
+  /* The same fault over and over, its handler changing nothing: the
+   * task ends, with the fault's signal, as it would with no handler. */
+  {
+    uint64_t for_ns;
+    if (fault_loops(thread_self(), frame, &for_ns)) {
+      thread_t *t = thread_self();
+      klog("processes: %u, %s: the same fault %u times running in %lu ms, at &%lX, its "
+           "signal handler changing nothing: the task ends", p->id, p->name,
+           t->loop_repeats + 1, (unsigned long)(for_ns / 1000000u), (unsigned long)frame->elr);
+      if (p->term_signal == 0) {
+        p->term_signal = (unsigned)sig;
+        p->term_thread = t->id;
+      }
+      /* No crash report: the line above says where, and the report's
+       * dozen lines would come at every boot and *SelfTest from the
+       * self-test's deliberate loop (TestProg faultloop). */
+      __atomic_store_n(&p->crash_reported, true, __ATOMIC_RELAXED);
+      process_end(p, 0, e);
+    }
+  }
   /* si_addr: the data address for a memory fault, the instruction itself
    * for a breakpoint or an instruction the CPU would not run, as POSIX
    * and Linux have them. */
   if (signal_fault(frame, sig, code,
                    (sig == SIGSEGV || sig == SIGBUS) ? frame->far : frame->elr)) {
     thread_self()->end_signal = 0;        /* its handler has it: it ends nothing */
+    thread_self()->loop_frame = frame->x[1];  /* the block it was given (c.sigframe) */
     return;                               /* the handler runs as it returns */
   }
   /* Nothing of the program's takes it and it will end the task: where it
