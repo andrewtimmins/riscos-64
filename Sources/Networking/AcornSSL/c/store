@@ -1,0 +1,462 @@
+/*
+ * CDDL HEADER START
+ *
+ * The contents of this file are subject to the terms of the
+ * Common Development and Distribution License (the "Licence").
+ * You may not use this file except in compliance with the Licence.
+ *
+ * You can obtain a copy of the licence at
+ * cddl/RiscOS/Sources/Networking/Fetchers/AcornSSL/LICENCE.
+ * See the Licence for the specific language governing permissions
+ * and limitations under the Licence.
+ *
+ * When distributing Covered Code, include this CDDL HEADER in each
+ * file and include the Licence file. If applicable, add the
+ * following below this CDDL HEADER, with the fields enclosed by
+ * brackets "[]" replaced with your own identifying information:
+ * Portions Copyright [yyyy] [name of copyright owner]
+ *
+ * CDDL HEADER END
+ */
+/*
+ * Copyright 2018, RISC OS Open Ltd.  All rights reserved.
+ * Portions Copyright 2026 RISC OS Developments Ltd (the RiscOS-64 port).
+ * Use is subject to license terms.
+ */
+
+/* store.c: the certificates AcornSSL trusts, 5.30's c.sslmod read_rootca
+ * and the exception list (check_der_exception, add_der_exception), with
+ * RiscOS-64's store (Doc.Plans.FileSharing 11):
+ *
+ *   - the machine's trusted CAs: Certs:CABundle (!Boot.Resources.!Certs,
+ *     whose !Boot sets Certs$Dir and Certs$Path), and 5.30's
+ *     InetDBase:CertData when there is no !Certs; then every file in
+ *     Certs:Trusted (certificates an administrator added);
+ *   - the exceptions: Choices:WWW.AcornSSL.CertExcept as 5.30 (one MD5 of
+ *     a peer certificate's DER per line, in hex);
+ *   - the machine certificate (for a listener given none): <Certs$Dir>.
+ *     Machine.Cert and .Key, made on first use, self-signed, the key
+ *     readable by its owner alone;
+ *   - for testing only, a PEM file named by AcornSSL$TestCA (unset it
+ *     after: the serial line says each time it is used).
+ *
+ * Loaded once, under one lock; a chain given out stays until the module
+ * goes (sessions keep a pointer to it). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+#include "time.h"
+
+#include "mbedtls/ctr_drbg.h"
+#include "mbedtls/entropy.h"
+#include "mbedtls/md5.h"
+#include "mbedtls/pk.h"
+#include "mbedtls/x509_crt.h"
+#include "mbedtls/ecp.h"
+
+#include "mbedtls_riscos64.h"
+#include "sslmod.h"
+
+#define OSFILE_READ_NOPATH 17
+#define OSFILE_LOAD_NOPATH 16
+#define OSFILE_SAVE_STAMP  10
+#define OSFILE_WRITE_ATTR  4
+#define OSFILE_CREATE_DIR  8
+
+static mtx_t             lock;
+static bool              lock_made;
+static bool              ca_loaded;
+static mbedtls_x509_crt  cacert_root;
+static char              ca_source[64];
+static unsigned          ca_count;
+static char             *exception_store;
+static size_t            exception_size;
+static bool              exceptions_read;
+static bool              rng_made;
+static mbedtls_entropy_context  entropy;
+static mbedtls_ctr_drbg_context drbg;
+static bool              machine_made;
+static mbedtls_x509_crt  machine_crt;
+static mbedtls_pk_context machine_key;
+
+static void take(void)
+{
+  static volatile int made;
+
+  if (!__atomic_load_n(&made, __ATOMIC_ACQUIRE)) {
+    static volatile int guard;
+    while (__atomic_exchange_n(&guard, 1, __ATOMIC_ACQUIRE) != 0)
+      ;
+    if (!lock_made) {
+      mtx_init(&lock, mtx_plain);
+      lock_made = true;
+    }
+    __atomic_store_n(&made, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&guard, 0, __ATOMIC_RELEASE);
+  }
+  mtx_lock(&lock);
+}
+
+static void give(void)
+{
+  mtx_unlock(&lock);
+}
+
+/* A whole file into memory with a terminating zero (PEM parsing wants it),
+ * or NULL if it is not there. */
+static char *load(const char *name, size_t *size)
+{
+  long  object = 0, length = 0;
+  char *buf;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), (long)OSFILE_READ_NOPATH, name, &object,
+            &length) != NULL || object != 1)
+    return NULL;
+  if ((buf = malloc((size_t)length + 1)) == NULL)
+    return NULL;
+  if (_swix(OS_File, _INR(0, 3), (long)OSFILE_LOAD_NOPATH, name, buf, 0L) != NULL) {
+    free(buf);
+    return NULL;
+  }
+  buf[length] = '\0';
+  *size = (size_t)length + 1;
+  return buf;
+}
+
+static bool add_file(const char *name)
+{
+  size_t size = 0;
+  char  *pem = load(name, &size);
+  int    r;
+
+  if (pem == NULL)
+    return false;
+  r = mbedtls_x509_crt_parse(&cacert_root, (const unsigned char *)pem, size);
+  free(pem);
+  return r >= 0;
+}
+
+_kernel_oserror *store_rootca(mbedtls_x509_crt **chain)
+{
+  _kernel_oserror *e = NULL;
+
+  take();
+  if (!ca_loaded) {
+    mbedtls_x509_crt_init(&cacert_root);
+    if (add_file("Certs:CABundle"))
+      snprintf(ca_source, sizeof ca_source, "Certs:CABundle");
+    else if (add_file("InetDBase:CertData"))
+      snprintf(ca_source, sizeof ca_source, "InetDBase:CertData");
+    if (ca_source[0] != '\0') {
+      /* An administrator's additions, Certs:Trusted.* */
+      char  name[256], leaf[96];
+      long  at = 0, read = 0;
+      while (at != -1) {
+        if (_swix(OS_GBPB, _INR(0, 6) | _OUTR(3, 4), 9L, "Certs:Trusted", leaf, 1L, at,
+                  (long)sizeof leaf, "*", &read, &at) != NULL)
+          break;
+        if (read == 1) {
+          snprintf(name, sizeof name, "Certs:Trusted.%s", leaf);
+          (void)add_file(name);
+        }
+      }
+      /* Testing only (doc.SWIs): a PEM file named by AcornSSL$TestCA, read
+       * when the store is first loaded; said on the serial line every time
+       * so that it is never left set unnoticed. */
+      {
+        char test[200];
+        long n = 0;
+        if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "AcornSSL$TestCA", test,
+                  (long)sizeof test - 1, 0L, 0L, &n) == NULL && n > 0) {
+          test[n] = '\0';
+          sslmod_log("AcornSSL: TESTING: also trusting %s (AcornSSL$TestCA): %s", test,
+                     add_file(test) ? "loaded" : "not readable");
+        }
+      }
+      ca_count = 0;
+      for (const mbedtls_x509_crt *c = &cacert_root; c != NULL && c->raw.len != 0; c = c->next)
+        ca_count++;
+      ca_loaded = true;
+      sslmod_log("AcornSSL: %u trusted certificates from %s", ca_count, ca_source);
+    } else {
+      mbedtls_x509_crt_free(&cacert_root);
+      e = intl_error(ERR04_WHERES_THE_ROOTCA, NULL);
+    }
+  }
+  if (e == NULL)
+    *chain = &cacert_root;
+  give();
+  return e;
+}
+
+const char *store_source(unsigned *count)
+{
+  *count = ca_count;
+  return ca_loaded ? ca_source : "(not loaded yet)";
+}
+
+/* --- exceptions (5.30's) --------------------------------------------------- */
+
+static void md5_hex(const void *der, size_t size, char out[33])
+{
+  uint8_t hash[16];
+
+  mbedtls_md5((const unsigned char *)der, size, hash);
+  for (unsigned i = 0; i < 16; i++)
+    snprintf(out + 2 * i, 3, "%02x", hash[i]);
+}
+
+static void read_exceptions(void)
+{
+  size_t size = 0;
+
+  if (exceptions_read)
+    return;
+  exceptions_read = true;
+  exception_store = load("Choices:WWW.AcornSSL.CertExcept", &size);
+  exception_size = exception_store != NULL ? size : 0;
+}
+
+bool store_check_exception(const void *der, size_t size)
+{
+  char        match[33];
+  const char *line;
+  bool        found = false;
+
+  md5_hex(der, size, match);
+  take();
+  read_exceptions();
+  for (line = exception_store; line != NULL && *line != '\0' && !found;) {
+    if (memcmp(line, match, 32) == 0)
+      found = true;
+    else if ((line = strchr(line, '\n')) != NULL)
+      line++;
+  }
+  give();
+  return found;
+}
+
+_kernel_oserror *store_add_exception(const void *der, size_t size)
+{
+  char             hex[33];
+  char            *more;
+  size_t           used;
+  _kernel_oserror *e;
+
+  if (store_check_exception(der, size))
+    return NULL;
+  md5_hex(der, size, hex);
+  take();
+  used = exception_store != NULL ? strlen(exception_store) : 0;
+  if ((more = realloc(exception_store, used + 34)) == NULL) {
+    give();
+    return intl_error(ERR05_MALLOC, NULL);
+  }
+  exception_store = more;
+  snprintf(exception_store + used, 34, "%s\n", hex);
+  exception_size = used + 34;
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), (long)OSFILE_CREATE_DIR, "<Choices$Write>.WWW", 0L);
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), (long)OSFILE_CREATE_DIR,
+              "<Choices$Write>.WWW.AcornSSL", 0L);
+  e = _swix(OS_File, _INR(0, 2) | _INR(4, 5), (long)OSFILE_SAVE_STAMP,
+            "<Choices$Write>.WWW.AcornSSL.CertExcept", 0xFFFL, exception_store,
+            exception_store + used + 33);
+  give();
+  return e;
+}
+
+/* --- randomness -------------------------------------------------------------- */
+
+int store_random(void *ctx, unsigned char *out, size_t len)
+{
+  (void)ctx;
+  if (!__atomic_load_n(&rng_made, __ATOMIC_ACQUIRE)) {
+    int r;
+    take();
+    if (!rng_made) {
+      mbedtls_entropy_init(&entropy);
+      mbedtls_ctr_drbg_init(&drbg);
+      r = mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
+                                (const unsigned char *)"AcornSSL", 8);
+      if (r != 0) {
+        give();
+        return r;
+      }
+      __atomic_store_n(&rng_made, true, __ATOMIC_RELEASE);
+    }
+    give();
+  }
+  return mbedtls_ctr_drbg_random(&drbg, out, len);
+}
+
+/* --- the machine certificate ----------------------------------------------- */
+
+static _kernel_oserror *save(const char *name, const unsigned char *data, size_t len,
+                             long access)
+{
+  _kernel_oserror *e = _swix(OS_File, _INR(0, 2) | _INR(4, 5), (long)OSFILE_SAVE_STAMP, name,
+                             0xFFFL, data, data + len);
+  if (e == NULL)
+    e = _swix(OS_File, _INR(0, 1) | _IN(5), (long)OSFILE_WRITE_ATTR, name, access);
+  return e;
+}
+
+static _kernel_oserror *make_machine(void)
+{
+  static _kernel_oserror no_dir = { ErrorBase_HTTPS + ERR12_NO_CERTIFICATE,
+                                    "There is no !Certs (Certs$Dir) for the machine certificate" };
+  mbedtls_x509write_cert w;
+  mbedtls_pk_context     key;
+  unsigned char         *buf;
+  char                   host[64], subject[96], from[16], to[16];
+  long                   n = 0;
+  time_t                 now = time(NULL);
+  struct tm              tm;
+  int                    r;
+  _kernel_oserror       *e = NULL;
+  unsigned char          serial[16];
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Certs$Dir", host, (long)sizeof host - 1, 0L,
+            0L, &n) != NULL || n <= 0)
+    return &no_dir;
+  n = 0;
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Inet$HostName", host, (long)sizeof host - 1,
+            0L, 0L, &n) != NULL || n <= 0)
+    snprintf(host, sizeof host, "riscos64");
+  else
+    host[n] = '\0';
+  if ((buf = malloc(8192)) == NULL)
+    return intl_error(ERR05_MALLOC, NULL);
+  mbedtls_pk_init(&key);
+  mbedtls_x509write_crt_init(&w);
+  r = mbedtls_pk_setup(&key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY));
+  if (r == 0)
+    r = mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(key), store_random, NULL);
+  snprintf(subject, sizeof subject, "CN=%s,O=RiscOS-64 machine certificate", host);
+  (void)mbedtls_platform_gmtime_r(&now, &tm);
+  snprintf(from, sizeof from, "%04d%02d%02d000000", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+  snprintf(to, sizeof to, "%04d%02d%02d000000", tm.tm_year + 1910, tm.tm_mon + 1,
+           tm.tm_mday > 28 ? 28 : tm.tm_mday);
+  if (r == 0)
+    r = store_random(NULL, serial, sizeof serial);
+  serial[0] &= 0x7F;
+  if (r == 0) {
+    mbedtls_x509write_crt_set_version(&w, MBEDTLS_X509_CRT_VERSION_3);
+    mbedtls_x509write_crt_set_md_alg(&w, MBEDTLS_MD_SHA256);
+    mbedtls_x509write_crt_set_subject_key(&w, &key);
+    mbedtls_x509write_crt_set_issuer_key(&w, &key);
+    r = mbedtls_x509write_crt_set_serial_raw(&w, serial, sizeof serial);
+  }
+  if (r == 0)
+    r = mbedtls_x509write_crt_set_subject_name(&w, subject);
+  if (r == 0)
+    r = mbedtls_x509write_crt_set_issuer_name(&w, subject);
+  if (r == 0)
+    r = mbedtls_x509write_crt_set_validity(&w, from, to);
+  if (r == 0)
+    r = mbedtls_x509write_crt_set_basic_constraints(&w, 0, -1);
+  if (r == 0) {
+    mbedtls_x509_san_list san;
+    memset(&san, 0, sizeof san);
+    san.node.type = MBEDTLS_X509_SAN_DNS_NAME;
+    san.node.san.unstructured_name.p = (unsigned char *)host;
+    san.node.san.unstructured_name.len = strlen(host);
+    r = mbedtls_x509write_crt_set_subject_alternative_name(&w, &san);
+  }
+  if (r == 0)
+    r = mbedtls_x509write_crt_pem(&w, buf, 8192, store_random, NULL);
+  if (r == 0) {
+    (void)_swix(OS_File, _INR(0, 1) | _IN(4), (long)OSFILE_CREATE_DIR, "<Certs$Dir>.Machine", 0L);
+    e = save("<Certs$Dir>.Machine.Cert", buf, strlen((char *)buf), 0x13L);
+  }
+  if (r == 0 && e == NULL) {
+    r = mbedtls_pk_write_key_pem(&key, buf, 8192);
+    if (r == 0)
+      e = save("<Certs$Dir>.Machine.Key", buf, strlen((char *)buf), 0x03L);   /* WR/ only */
+  }
+  memset(buf, 0, 8192);
+  free(buf);
+  mbedtls_x509write_crt_free(&w);
+  mbedtls_pk_free(&key);
+  if (e == NULL && r != 0) {
+    char n2[24];
+    e = intl_error(ERR02_SSL_NO_INIT, intl_integer(-r, n2));
+  }
+  if (e == NULL)
+    sslmod_log("AcornSSL: made the machine certificate for %s in <Certs$Dir>.Machine", host);
+  return e;
+}
+
+_kernel_oserror *store_machine(mbedtls_x509_crt **crt, mbedtls_pk_context **key)
+{
+  _kernel_oserror *e = NULL;
+
+  take();
+  if (!machine_made) {
+    size_t cs = 0, ks = 0;
+    char  *c = load("Certs:Machine.Cert", &cs), *k;
+    if (c == NULL) {
+      if ((e = make_machine()) == NULL)
+        c = load("Certs:Machine.Cert", &cs);
+    }
+    k = c != NULL ? load("Certs:Machine.Key", &ks) : NULL;
+    if (e == NULL && (c == NULL || k == NULL))
+      e = intl_error(ERR12_NO_CERTIFICATE, NULL);
+    if (e == NULL) {
+      int r;
+      mbedtls_x509_crt_init(&machine_crt);
+      mbedtls_pk_init(&machine_key);
+      r = mbedtls_x509_crt_parse(&machine_crt, (const unsigned char *)c, cs);
+      if (r == 0)
+        r = mbedtls_pk_parse_key(&machine_key, (const unsigned char *)k, ks, NULL, 0,
+                                 store_random, NULL);
+      if (r != 0) {
+        char n2[24];
+        mbedtls_x509_crt_free(&machine_crt);
+        mbedtls_pk_free(&machine_key);
+        e = intl_error(ERR10_CERTIFICATE, intl_integer(-r, n2));
+      } else
+        machine_made = true;
+    }
+    free(c);
+    if (k != NULL) {
+      memset(k, 0, ks);
+      free(k);
+    }
+  }
+  if (e == NULL) {
+    *crt = &machine_crt;
+    *key = &machine_key;
+  }
+  give();
+  return e;
+}
+
+void store_final(void)
+{
+  if (ca_loaded)
+    mbedtls_x509_crt_free(&cacert_root);
+  ca_loaded = false;
+  ca_source[0] = '\0';
+  free(exception_store);
+  exception_store = NULL;
+  exceptions_read = false;
+  if (machine_made) {
+    mbedtls_x509_crt_free(&machine_crt);
+    mbedtls_pk_free(&machine_key);
+    machine_made = false;
+  }
+  if (rng_made) {
+    mbedtls_ctr_drbg_free(&drbg);
+    mbedtls_entropy_free(&entropy);
+    rng_made = false;
+  }
+}

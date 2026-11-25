@@ -1,0 +1,1551 @@
+/*
+ * CDDL HEADER START
+ *
+ * The contents of this file are subject to the terms of the
+ * Common Development and Distribution License (the "Licence").
+ * You may not use this file except in compliance with the Licence.
+ *
+ * You can obtain a copy of the licence at
+ * cddl/RiscOS/Sources/Networking/Fetchers/AcornSSL/LICENCE.
+ * See the Licence for the specific language governing permissions
+ * and limitations under the Licence.
+ *
+ * When distributing Covered Code, include this CDDL HEADER in each
+ * file and include the Licence file. If applicable, add the
+ * following below this CDDL HEADER, with the fields enclosed by
+ * brackets "[]" replaced with your own identifying information:
+ * Portions Copyright [yyyy] [name of copyright owner]
+ *
+ * CDDL HEADER END
+ */
+/*
+ * Copyright 2018, RISC OS Open Ltd.  All rights reserved.
+ * Portions Copyright 2026 RISC OS Developments Ltd (the RiscOS-64 port).
+ * Use is subject to license terms.
+ */
+
+/* api.c: AcornSSL's SWIs, 5.30's c.api ported to RiscOS-64.
+ *
+ * What changed from 5.30, and why:
+ *
+ *   - Handles are small numbers from a table (an index and a generation),
+ *     not pointers: they stay 32-bit values for 26- and 32-bit programs
+ *     through the translator, and a stale one is refused.
+ *   - SMP: the table has a lock, and each session its own, held across
+ *     every SWI on it, so two threads may use two sessions at once; a
+ *     session in use when it is closed goes when the last user lets go
+ *     (Close shuts the socket first, so a reader waiting in it wakes).
+ *   - The Internet module is called through its SWIs (c.sock), and
+ *     mbedTLS reads and writes through c.sock's bio callbacks.
+ *   - Defaults brought up to date: TLS 1.2 at least, 1.3 preferred, with
+ *     AES-GCM first where the CPU has the AES instructions (the RK3399)
+ *     and ChaCha20-Poly1305 first where it has not (the Pi 3); no CBC, RC4,
+ *     3DES or static RSA key exchange.  SO_ACORNSSL_MINVERSION raises the
+ *     minimum to 1.3.
+ *   - A server side, RiscOS-64's addition (doc.SWIs): Bind, Listen,
+ *     Accept on an AcornSSL handle, Certificate for a listener's chains
+ *     and keys (by SNI name), the machine certificate when none was given.
+ *   - ALPN (SO_ACORNSSL_ALPN) and Info, for what was agreed.
+ *
+ * Kept from 5.30: the verification (VERIFY_OPTIONAL with a callback that
+ * notes each link, then UpCall_CertificateConfirm for a chain with any
+ * flag, which nobody claiming means rejected; the exceptions), lazy
+ * handshakes on the first Recv or Send (ENOTCONN until done), the peek
+ * buffer, CreateSession's ReuseAuth, and the options' semantics. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+#include "simd.h"
+
+#include "mbedtls/net_sockets.h"
+#include "mbedtls/oid.h"
+#include "mbedtls/ssl.h"
+#include "mbedtls/ssl_ticket.h"
+#include "mbedtls/x509.h"
+
+#include "sslmod.h"
+
+#define HANDLES_MOST 256u
+#define CERTS_MOST   MBEDTLS_X509_MAX_INTERMEDIATE_CA
+#define SNI_MOST     8u
+#define ALPN_MOST    4u
+
+typedef struct {
+  mbedtls_x509_crt *crt;
+  uint32_t          flags;
+} certpair_t;
+
+/* A listener's server configuration, shared by the sessions it accepts. */
+typedef struct {
+  unsigned                   refs;
+  mbedtls_ssl_config         conf;
+  mbedtls_ssl_ticket_context tickets;
+  bool                       tickets_on;
+  struct {
+    char              name[128];       /* "" the default */
+    mbedtls_x509_crt  chain;
+    mbedtls_pk_context key;
+  } certs[SNI_MOST];
+  unsigned                   ncerts;
+  bool                       machine;  /* using the machine certificate */
+  const char                *alpn[ALPN_MOST + 1];
+  char                       alpn_text[64];
+  int                        authmode;
+} server_t;
+
+typedef struct {
+  uint32_t            id;
+  unsigned            refs;
+  bool                dead;
+  mtx_t               lock;
+  enum { KIND_CLIENT, KIND_LISTENER, KIND_SERVER } kind;
+  sockio_t            io;             /* the socket, for the bio callbacks */
+  mbedtls_ssl_context ssl;
+  mbedtls_ssl_config  conf;            /* a client's own */
+  bool                conf_made, ssl_made;
+  server_t           *server;          /* a listener's, or an accepted session's */
+  bool                clientsocket;    /* the caller's socket (CreateSession) */
+  bool                connected;
+  bool                nbio;
+  bool                handshaken;
+  uint8_t            *peekbuffer;
+  size_t              peekspace, peekfrom, peekto;
+  _kernel_oserror     errbuff;
+  confirm_t           confirm;
+  unsigned long       confirmtime;
+  unsigned long       confirmmax;
+  size_t              confirmitt;
+  const certchain_t  *confirmchain;
+  size_t              certs;
+  certpair_t          cert[CERTS_MOST];
+  bool                session_valid;
+  mbedtls_ssl_session session;
+  /* for *SSLInfo and Info */
+  char                hostname[128];
+  const char         *alpn[ALPN_MOST + 1];
+  char                alpn_text[64];
+  uint16_t            min_version;
+  unsigned long       opened, handshake_cs;
+  uint64_t            bytes_in, bytes_out;
+  uint32_t            verify_flags;
+  /* the listener's pending configuration before Listen */
+  server_t           *pending;
+} sess_t;
+
+static sess_t      *table[HANDLES_MOST];
+static uint32_t     generation = 1;
+static volatile int table_held;
+
+static void table_lock(void)
+{
+  while (__atomic_exchange_n(&table_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void table_unlock(void)
+{
+  __atomic_store_n(&table_held, 0, __ATOMIC_RELEASE);
+}
+
+/* ChaCha20-Poly1305 first where there are no AES instructions (the Pi 3),
+ * then AES-GCM; ephemeral key exchange only. */
+static const int suites[] = {
+  MBEDTLS_TLS1_3_CHACHA20_POLY1305_SHA256,
+  MBEDTLS_TLS1_3_AES_128_GCM_SHA256,
+  MBEDTLS_TLS1_3_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+  MBEDTLS_TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_DHE_RSA_WITH_AES_256_GCM_SHA384,
+  0
+};
+
+/* Where the CPU has the AES and PMULL instructions (the RK3399; not the
+ * Pi 3's A53), AES-GCM is the faster and goes first. */
+static const int suites_aes[] = {
+  MBEDTLS_TLS1_3_AES_128_GCM_SHA256,
+  MBEDTLS_TLS1_3_AES_256_GCM_SHA384,
+  MBEDTLS_TLS1_3_CHACHA20_POLY1305_SHA256,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+  MBEDTLS_TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_DHE_RSA_WITH_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+  0
+};
+
+static const int *preferred_suites(void)
+{
+  uint64_t f = _kernel_simd_features();
+
+  return (f & SIMD_AES) != 0 && (f & SIMD_PMULL) != 0 ? suites_aes : suites;
+}
+
+/* --- handles --------------------------------------------------------------- */
+
+static void server_put(server_t *sv);
+
+static void free_sess(sess_t *h)
+{
+  if (h->confirmchain != NULL) {
+    (void)_swix(OS_UpCall, _INR(0, 2), (long)UpCall_CertificateConfirmEnd, h->confirmchain,
+                (long)CONFIRM_REJECT);
+    free((void *)h->confirmchain);
+  }
+  if (h->session_valid)
+    mbedtls_ssl_session_free(&h->session);
+  if (h->ssl_made)
+    mbedtls_ssl_free(&h->ssl);
+  if (h->conf_made)
+    mbedtls_ssl_config_free(&h->conf);
+  if (h->server != NULL)
+    server_put(h->server);
+  if (h->pending != NULL)
+    server_put(h->pending);
+  free(h->peekbuffer);
+  mtx_destroy(&h->lock);
+  free(h);
+}
+
+/* The session for ext, held (its refs counted) and locked; NULL with
+ * Bad context handle. */
+static _kernel_oserror *get(long ext, sess_t **out)
+{
+  unsigned i = (unsigned)ext & (HANDLES_MOST - 1);
+  sess_t  *h;
+
+  *out = NULL;
+  table_lock();
+  h = table[i];
+  if (h == NULL || h->id != (uint32_t)ext || h->dead) {
+    table_unlock();
+    return intl_error(ERR01_BAD_CTX, NULL);
+  }
+  h->refs++;
+  table_unlock();
+  mtx_lock(&h->lock);
+  *out = h;
+  return NULL;
+}
+
+static void put(sess_t *h)
+{
+  bool last;
+
+  mtx_unlock(&h->lock);
+  table_lock();
+  last = --h->refs == 0 && h->dead;
+  table_unlock();
+  if (last)
+    free_sess(h);
+}
+
+static _kernel_oserror *new_sess(int kind, sess_t **out)
+{
+  sess_t  *h = calloc(1, sizeof *h);
+  unsigned i;
+
+  *out = NULL;
+  if (h == NULL)
+    return intl_error(ERR05_MALLOC, NULL);
+  mtx_init(&h->lock, mtx_plain);
+  h->kind = kind;
+  h->io.fd = -1;
+  h->io.timeout_cs = SOCK_TIMEOUT_CS;
+  h->confirm = CONFIRM_UNNECESSARY;
+  h->confirmmax = UPCALL_MAX_TIME;
+  h->min_version = 0x0303;
+  h->opened = sslmod_now_cs();
+  table_lock();
+  for (i = 0; i < HANDLES_MOST && table[(i + generation) & (HANDLES_MOST - 1)] != NULL; i++)
+    ;
+  if (i == HANDLES_MOST) {
+    table_unlock();
+    mtx_destroy(&h->lock);
+    free(h);
+    return intl_error(ERR05_MALLOC, NULL);
+  }
+  i = (i + generation) & (HANDLES_MOST - 1);
+  generation = (generation + 1) & 0x3FFFFFu;
+  if (generation == 0)
+    generation = 1;
+  h->id = 0x40000000u | generation << 8 | i;
+  h->refs = 1;
+  table[i] = h;
+  table_unlock();
+  mtx_lock(&h->lock);
+  *out = h;
+  return NULL;
+}
+
+/* Out of the table: it goes when the last holder lets go (put). */
+static void kill(sess_t *h)
+{
+  table_lock();
+  if (table[h->id & (HANDLES_MOST - 1)] == h)
+    table[h->id & (HANDLES_MOST - 1)] = NULL;
+  h->dead = true;
+  table_unlock();
+}
+
+unsigned api_open_count(void)
+{
+  unsigned n = 0;
+
+  table_lock();
+  for (unsigned i = 0; i < HANDLES_MOST; i++)
+    n += table[i] != NULL;
+  table_unlock();
+  return n;
+}
+
+/* --- certificate checks (5.30's note_crt_sslhandle) ------------------------ */
+
+static void upcall_cancel(sess_t *h)
+{
+  (void)_swix(OS_UpCall, _INR(0, 2), (long)UpCall_CertificateConfirmEnd, h->confirmchain,
+              (long)h->confirm);
+  free((void *)h->confirmchain);
+  h->confirmchain = NULL;
+}
+
+static void upcall_crt(sess_t *h)
+{
+  long claimed = UpCall_CertificateConfirm;
+
+  (void)_swix(OS_UpCall, _INR(0, 2) | _OUT(0), (long)UpCall_CertificateConfirm, h->confirmchain,
+              (long)h->confirmitt, &claimed);
+  if (claimed == CONFIRM_PENDING || claimed == CONFIRM_ACCEPT || claimed == CONFIRM_ACCEPT_SAVE)
+    h->confirm = (confirm_t)claimed;
+  else
+    h->confirm = CONFIRM_REJECT;           /* rejected, or nobody claimed it */
+  if (h->confirm != CONFIRM_PENDING)
+    upcall_cancel(h);
+}
+
+static int64_t x509_to_utc(const mbedtls_x509_time *t)
+{
+  static const uint16_t before[] = { 0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+  int64_t y = t->year, days;
+
+  if (y < 1970 || t->mon < 1 || t->mon > 12)
+    return -1;
+  days = 365 * (y - 1970) + ((y - 1) / 4 - 1969 / 4) - ((y - 1) / 100 - 1969 / 100) +
+         ((y - 1) / 400 - 1969 / 400) + before[t->mon] + t->day - 1;
+  if (t->mon > 2 && (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)))
+    days++;
+  return days * 86400 + t->hour * 3600 + t->min * 60 + t->sec;
+}
+
+#define NUMTAGS 7
+
+static int note_crt(void *arg, mbedtls_x509_crt *crt, int depth, uint32_t *flags)
+{
+  sess_t *h = arg;
+
+  if (depth < 0 || depth >= (int)CERTS_MOST)
+    return 0;
+  h->cert[depth].crt = crt;
+  h->cert[depth].flags = *flags;
+  h->certs++;
+  if (depth == 0) {
+    uint32_t all = 0;
+    size_t   common, space;
+    char     temp[MBEDTLS_X509_MAX_DN_NAME_SIZE];
+
+    for (size_t i = 0; i < h->certs && i < CERTS_MOST; i++)
+      all |= h->cert[i].flags;
+    h->verify_flags = all;
+    if (all != 0 && h->cert[0].crt != NULL &&
+        store_check_exception(h->cert[0].crt->raw.p, h->cert[0].crt->raw.len)) {
+      all = 0;
+      h->confirm = CONFIRM_ACCEPT;
+      sslmod_log("AcornSSL: handle %08X: an exception in CertExcept accepted the peer", h->id);
+    }
+    if (all != 0) {
+      certchain_t *anchor, *chain, *last;
+      char        *heap;
+      const char  *alg;
+
+      if (h->confirmmax == 0) {
+        h->confirm = CONFIRM_REJECT;
+        return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
+      }
+      common = sizeof(certchain_t) + NUMTAGS * sizeof(certtag_t);
+      space = h->certs * common;
+      for (size_t i = 0; i < h->certs; i++) {
+        if (mbedtls_oid_get_sig_alg_desc(&h->cert[i].crt->sig_oid, &alg) != 0)
+          alg = "???";
+        space += sizeof(uint32_t) + 2 * sizeof(int64_t) +
+                 (size_t)mbedtls_x509_dn_gets(temp, sizeof temp, &h->cert[i].crt->subject) +
+                 (size_t)mbedtls_x509_dn_gets(temp, sizeof temp, &h->cert[i].crt->issuer) +
+                 (size_t)mbedtls_x509_serial_gets(temp, sizeof temp, &h->cert[i].crt->serial) +
+                 strlen(alg) + 4 * 8;
+      }
+      if ((anchor = calloc(1, space)) == NULL)
+        return MBEDTLS_X509_BADCERT_OTHER;
+      chain = last = anchor;
+      heap = (char *)anchor + h->certs * common;
+#define ADDTAG(t, hp, inc, tg, ty) \
+      chain->tags[(t)].tag = (tg); chain->tags[(t)].type = (ty); chain->tags[(t)].object = (hp); \
+      (hp) += (((inc) + 7) & ~(size_t)7); (t)++;
+      for (size_t i = 0; i < h->certs; i++) {
+        size_t len, tag = 0;
+        chain->format = UPCALL_FORMAT;
+        chain->flags = h->cert[i].flags;
+        chain->der = (const char *)h->cert[i].crt->raw.p;
+        chain->dersize = h->cert[i].crt->raw.len;
+        len = (size_t)mbedtls_x509_dn_gets(heap, sizeof temp, &h->cert[i].crt->subject);
+        ADDTAG(tag, heap, len + 1, CertTag_Subject, CertTagType_String);
+        len = (size_t)mbedtls_x509_dn_gets(heap, sizeof temp, &h->cert[i].crt->issuer);
+        ADDTAG(tag, heap, len + 1, CertTag_Issuer, CertTagType_String);
+        *(uint32_t *)heap = (uint32_t)h->cert[i].crt->version;
+        ADDTAG(tag, heap, sizeof(uint32_t), CertTag_Version, CertTagType_Integer);
+        len = (size_t)mbedtls_x509_serial_gets(heap, sizeof temp, &h->cert[i].crt->serial);
+        ADDTAG(tag, heap, len + 1, CertTag_Serial, CertTagType_String);
+        if (mbedtls_oid_get_sig_alg_desc(&h->cert[i].crt->sig_oid, &alg) != 0)
+          alg = "???";
+        len = strlen(strcpy(heap, alg));
+        ADDTAG(tag, heap, len + 1, CertTag_Signature, CertTagType_String);
+        *(int64_t *)heap = x509_to_utc(&h->cert[i].crt->valid_from);
+        ADDTAG(tag, heap, sizeof(int64_t), CertTag_ValidFrom, CertTagType_UnixTime);
+        *(int64_t *)heap = x509_to_utc(&h->cert[i].crt->valid_to);
+        ADDTAG(tag, heap, sizeof(int64_t), CertTag_ValidTo, CertTagType_UnixTime);
+        chain->tags[tag].tag = CertTag_ListEnd;
+        chain->next = (certchain_t *)((char *)chain + common);
+        last = chain;
+        chain = chain->next;
+      }
+      last->next = NULL;
+      h->confirmtime = sslmod_now_cs();
+      h->confirmitt = 0;
+      h->confirmchain = anchor;
+      upcall_crt(h);
+    }
+  }
+  return 0;
+}
+
+static const char *flags_text(uint32_t f)
+{
+  if (f & MBEDTLS_X509_BADCERT_CN_MISMATCH)  return "the certificate is not for that host";
+  if (f & MBEDTLS_X509_BADCERT_EXPIRED)      return "the certificate has expired";
+  if (f & MBEDTLS_X509_BADCERT_FUTURE)       return "the certificate is not valid yet";
+  if (f & MBEDTLS_X509_BADCERT_NOT_TRUSTED)  return "no trusted authority issued the certificate";
+  if (f & MBEDTLS_X509_BADCERT_REVOKED)      return "the certificate was revoked";
+  if (f & MBEDTLS_X509_BADCERT_MISSING)      return "no certificate was given";
+  return "the certificate failed its checks";
+}
+
+/* --- the handshake (5.30's handshake_sslhandle) ---------------------------- */
+
+static _kernel_oserror *handshake(sess_t *h)
+{
+  _kernel_oserror *err;
+  int              mbederr;
+  char             num[24];
+
+  if (h->handshaken)
+    return NULL;
+  if (h->kind == KIND_LISTENER)
+    return intl_errorbuff(ERR11_NOT_LISTENING, NULL, &h->errbuff);
+  if (!h->connected) {
+    uint8_t sa[16];
+    int     len = sizeof sa;
+    if (sock_call(Socket_Getpeername, h->io.fd, (long)sa, (long)&len, 0, 0, &err) == -1) {
+      err = intl_errorbuff(ERR07_HANDSHAKE_ERROR, "-1", &h->errbuff);
+      h->errbuff.errnum = DCI4ERRORBLOCK + ENOTCONN;
+      return err;
+    }
+    h->connected = true;
+  }
+  for (;;) {
+    switch (h->confirm) {
+    case CONFIRM_ACCEPT:
+    case CONFIRM_ACCEPT_SAVE:
+    case CONFIRM_UNNECESSARY:
+      mbederr = mbedtls_ssl_handshake_step(&h->ssl);
+      break;
+    case CONFIRM_PENDING:
+      if (sslmod_now_cs() - h->confirmtime >= h->confirmmax) {
+        mbederr = MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
+        h->confirm = CONFIRM_REJECT;
+        upcall_cancel(h);
+      } else {
+        mbederr = 0;
+        h->confirmitt++;
+        upcall_crt(h);
+      }
+      break;
+    default:
+      mbederr = MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
+      break;
+    }
+    if (mbederr == 0) {
+      if (mbedtls_ssl_is_handshake_over(&h->ssl))
+        break;
+      if (h->confirm == CONFIRM_PENDING || h->nbio) {
+        /* Not there yet: ENOTCONN, as the Internet module says before a
+         * link is up. */
+        err = intl_errorbuff(ERR07_HANDSHAKE_ERROR, "-1", &h->errbuff);
+        h->errbuff.errnum = DCI4ERRORBLOCK + ENOTCONN;
+        return err;
+      }
+      continue;
+    }
+    if (mbederr == MBEDTLS_ERR_SSL_WANT_READ || mbederr == MBEDTLS_ERR_SSL_WANT_WRITE ||
+        mbederr == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+      if (h->nbio) {
+        err = intl_errorbuff(ERR07_HANDSHAKE_ERROR, "-1", &h->errbuff);
+        h->errbuff.errnum = DCI4ERRORBLOCK + ENOTCONN;
+        return err;
+      }
+      continue;
+    }
+    /* The callback refusing a chain (no prompt) comes back as X.509's
+     * fatal error: mbedTLS turns VERIFY_FAILED from a callback into it. */
+    if (mbederr == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED ||
+        mbederr == MBEDTLS_ERR_SSL_BAD_CERTIFICATE ||
+        (mbederr == MBEDTLS_ERR_X509_FATAL_ERROR && h->verify_flags != 0)) {
+      uint32_t f = h->verify_flags != 0 ? h->verify_flags : mbedtls_ssl_get_verify_result(&h->ssl);
+      sslmod_log("AcornSSL: handle %08X: %s%s refused: %s", h->id,
+                 h->hostname[0] != '\0' ? h->hostname : "the peer",
+                 h->kind == KIND_SERVER ? "'s client certificate" : "", flags_text(f));
+      return intl_errorbuff(ERR10_CERTIFICATE, flags_text(f), &h->errbuff);
+    }
+    err = intl_errorbuff(ERR07_HANDSHAKE_ERROR, intl_integer(-mbederr, num), &h->errbuff);
+    if (mbederr == MBEDTLS_ERR_NET_CONN_RESET)
+      h->errbuff.errnum = DCI4ERRORBLOCK + ECONNRESET;
+    if (mbederr == MBEDTLS_ERR_SSL_TIMEOUT)
+      h->errbuff.errnum = DCI4ERRORBLOCK + ETIMEDOUT;
+    sslmod_log("AcornSSL: handle %08X: handshake with %s failed (mbedTLS -0x%04X)", h->id,
+               h->hostname[0] != '\0' ? h->hostname : "the peer", (unsigned)-mbederr);
+    return err;
+  }
+  if (h->confirm == CONFIRM_ACCEPT_SAVE) {
+    if ((err = store_add_exception(h->cert[0].crt->raw.p, h->cert[0].crt->raw.len)) != NULL)
+      return err;
+    h->confirm = CONFIRM_ACCEPT;
+  }
+  if (h->confirm != CONFIRM_ACCEPT) {
+    uint32_t flags = mbedtls_ssl_get_verify_result(&h->ssl);
+    /* A server that asked for no client certificate has nothing to check. */
+    if (flags != 0 && !(h->kind == KIND_SERVER && h->server != NULL &&
+                        h->server->authmode == MBEDTLS_SSL_VERIFY_NONE)) {
+      h->verify_flags = flags;
+      sslmod_log("AcornSSL: handle %08X: %s refused: %s", h->id,
+                 h->hostname[0] != '\0' ? h->hostname : "the peer", flags_text(flags));
+      return intl_errorbuff(ERR10_CERTIFICATE, flags_text(flags), &h->errbuff);
+    }
+  }
+  h->handshaken = true;
+  h->handshake_cs = sslmod_now_cs() - h->opened;
+  return NULL;
+}
+
+/* --- reading and writing (5.30's) -------------------------------------------- */
+
+static void modify_nonblock(sess_t *h, bool nbio)
+{
+  h->io.nbio = nbio;
+  (void)sock_set_nbio(h->io.fd, nbio);
+}
+
+static _kernel_oserror *write_to(sess_t *h, const char *buff, size_t len, bool nbio, long *result)
+{
+  _kernel_oserror *err = NULL;
+  char             num[24];
+  int              r;
+
+  if (nbio != h->nbio)
+    modify_nonblock(h, nbio);
+  for (;;) {
+    r = mbedtls_ssl_write(&h->ssl, (const unsigned char *)buff, len);
+    if (r >= 0) {
+      *result = r;
+      h->bytes_out += (uint64_t)r;
+      break;
+    }
+    if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE &&
+        r != MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+      *result = -1;
+      err = intl_errorbuff(ERR06_SOCKET_ERROR, intl_integer(-r, num), &h->errbuff);
+      if (r == MBEDTLS_ERR_NET_CONN_RESET)
+        h->errbuff.errnum = DCI4ERRORBLOCK + ECONNRESET;
+      if (r == MBEDTLS_ERR_SSL_TIMEOUT)
+        h->errbuff.errnum = DCI4ERRORBLOCK + ETIMEDOUT;
+      break;
+    }
+    if (nbio && r != MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+      *result = -1;
+      err = intl_errorbuff(ERR06_SOCKET_ERROR, intl_integer(-r, num), &h->errbuff);
+      h->errbuff.errnum = DCI4ERRORBLOCK + EWOULDBLOCK;
+      break;
+    }
+  }
+  if (nbio != h->nbio)
+    modify_nonblock(h, h->nbio);
+  return err;
+}
+
+static _kernel_oserror *read_from(sess_t *h, char *buff, size_t len, bool nbio, long *result)
+{
+  _kernel_oserror *err = NULL;
+  char             num[24];
+  int              r;
+
+  if (nbio != h->nbio)
+    modify_nonblock(h, nbio);
+  for (;;) {
+    r = mbedtls_ssl_read(&h->ssl, (unsigned char *)buff, len);
+    if (r >= 0) {
+      *result = r;
+      h->bytes_in += (uint64_t)r;
+      break;
+    }
+    if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+      *result = 0;
+      break;
+    }
+    if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE &&
+        r != MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+      *result = -1;
+      err = intl_errorbuff(ERR06_SOCKET_ERROR, intl_integer(-r, num), &h->errbuff);
+      if (r == MBEDTLS_ERR_NET_CONN_RESET)
+        h->errbuff.errnum = DCI4ERRORBLOCK + ECONNRESET;
+      if (r == MBEDTLS_ERR_SSL_TIMEOUT)
+        h->errbuff.errnum = DCI4ERRORBLOCK + ETIMEDOUT;
+      break;
+    }
+    if (nbio && r != MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+      *result = -1;
+      err = intl_errorbuff(ERR06_SOCKET_ERROR, intl_integer(-r, num), &h->errbuff);
+      h->errbuff.errnum = DCI4ERRORBLOCK + EWOULDBLOCK;
+      break;
+    }
+  }
+  if (nbio != h->nbio)
+    modify_nonblock(h, h->nbio);
+  return err;
+}
+
+/* --- configuration ---------------------------------------------------------- */
+
+static void set_alpn(const char *text, char *store, size_t size, const char **list)
+{
+  unsigned n = 0;
+  char    *p;
+
+  snprintf(store, size, "%s", text != NULL ? text : "");
+  for (p = store; *p != '\0' && n < ALPN_MOST;) {
+    list[n++] = p;
+    while (*p != '\0' && *p != ',')
+      p++;
+    if (*p == ',')
+      *p++ = '\0';
+  }
+  list[n] = NULL;
+}
+
+static _kernel_oserror *client_conf(sess_t *h)
+{
+  mbedtls_x509_crt *ca = NULL;
+  _kernel_oserror  *err;
+  char              num[24];
+  int               r;
+
+  if ((err = store_rootca(&ca)) != NULL)
+    return err;
+  mbedtls_ssl_config_init(&h->conf);
+  h->conf_made = true;
+  r = mbedtls_ssl_config_defaults(&h->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                  MBEDTLS_SSL_PRESET_DEFAULT);
+  if (r != 0)
+    return intl_errorbuff(ERR02_SSL_NO_INIT, intl_integer(-r, num), &h->errbuff);
+  mbedtls_ssl_conf_min_tls_version(&h->conf, MBEDTLS_SSL_VERSION_TLS1_2);
+  mbedtls_ssl_conf_max_tls_version(&h->conf, MBEDTLS_SSL_VERSION_TLS1_3);
+  mbedtls_ssl_conf_ciphersuites(&h->conf, preferred_suites());
+  mbedtls_ssl_conf_authmode(&h->conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
+  mbedtls_ssl_conf_verify(&h->conf, note_crt, h);
+  mbedtls_ssl_conf_ca_chain(&h->conf, ca, NULL);
+  mbedtls_ssl_conf_rng(&h->conf, store_random, NULL);
+  mbedtls_ssl_init(&h->ssl);
+  h->ssl_made = true;
+  if ((r = mbedtls_ssl_setup(&h->ssl, &h->conf)) != 0)
+    return intl_errorbuff(ERR02_SSL_NO_INIT, intl_integer(-r, num), &h->errbuff);
+  /* 5.30: no host name means no name check and no SNI (mbedTLS 3.6 asks
+   * for that to be said). */
+  (void)mbedtls_ssl_set_hostname(&h->ssl, NULL);
+  mbedtls_ssl_set_bio(&h->ssl, &h->io, sock_bio_send, sock_bio_recv, NULL);
+  return NULL;
+}
+
+/* The settings that must be in the configuration before the handshake
+ * starts: ALPN and the minimum version, applied at the first Recv/Send. */
+static void apply_late(sess_t *h)
+{
+  if (h->kind == KIND_CLIENT && h->conf_made) {
+    if (h->alpn[0] != NULL)
+      (void)mbedtls_ssl_conf_alpn_protocols(&h->conf, h->alpn);
+    if (h->min_version == 0x0304)
+      mbedtls_ssl_conf_min_tls_version(&h->conf, MBEDTLS_SSL_VERSION_TLS1_3);
+  }
+}
+
+/* --- the server side ------------------------------------------------------- */
+
+static void server_put(server_t *sv)
+{
+  bool last;
+
+  table_lock();
+  last = --sv->refs == 0;
+  table_unlock();
+  if (!last)
+    return;
+  for (unsigned i = 0; i < sv->ncerts; i++) {
+    mbedtls_x509_crt_free(&sv->certs[i].chain);
+    mbedtls_pk_free(&sv->certs[i].key);
+  }
+  if (sv->tickets_on)
+    mbedtls_ssl_ticket_free(&sv->tickets);
+  mbedtls_ssl_config_free(&sv->conf);
+  free(sv);
+}
+
+static server_t *server_new(void)
+{
+  server_t *sv = calloc(1, sizeof *sv);
+
+  if (sv != NULL) {
+    sv->refs = 1;
+    sv->authmode = MBEDTLS_SSL_VERIFY_NONE;
+    mbedtls_ssl_config_init(&sv->conf);
+  }
+  return sv;
+}
+
+/* SNI: the chain and key for the name the client asked for, or the
+ * default's (the first given). */
+static int sni_cb(void *arg, mbedtls_ssl_context *ssl, const unsigned char *name, size_t len)
+{
+  server_t *sv = arg;
+
+  for (unsigned i = 0; i < sv->ncerts; i++)
+    if (sv->certs[i].name[0] != '\0' && strlen(sv->certs[i].name) == len &&
+        strncasecmp(sv->certs[i].name, (const char *)name, len) == 0)
+      return mbedtls_ssl_set_hs_own_cert(ssl, &sv->certs[i].chain, &sv->certs[i].key);
+  return 0;                                 /* the default from conf_own_cert */
+}
+
+static _kernel_oserror *server_ready(sess_t *h, server_t *sv)
+{
+  mbedtls_x509_crt *ca = NULL;
+  _kernel_oserror  *err;
+  char              num[24];
+  int               r;
+
+  r = mbedtls_ssl_config_defaults(&sv->conf, MBEDTLS_SSL_IS_SERVER, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                  MBEDTLS_SSL_PRESET_DEFAULT);
+  if (r != 0)
+    return intl_errorbuff(ERR02_SSL_NO_INIT, intl_integer(-r, num), &h->errbuff);
+  mbedtls_ssl_conf_min_tls_version(&sv->conf, h->min_version == 0x0304 ? MBEDTLS_SSL_VERSION_TLS1_3
+                                                                       : MBEDTLS_SSL_VERSION_TLS1_2);
+  mbedtls_ssl_conf_max_tls_version(&sv->conf, MBEDTLS_SSL_VERSION_TLS1_3);
+  mbedtls_ssl_conf_ciphersuites(&sv->conf, preferred_suites());
+  mbedtls_ssl_conf_rng(&sv->conf, store_random, NULL);
+  mbedtls_ssl_conf_authmode(&sv->conf, sv->authmode);
+  if (sv->authmode != MBEDTLS_SSL_VERIFY_NONE && store_rootca(&ca) == NULL)
+    mbedtls_ssl_conf_ca_chain(&sv->conf, ca, NULL);
+  if (sv->ncerts == 0) {
+    mbedtls_x509_crt   *mc;
+    mbedtls_pk_context *mk;
+    if ((err = store_machine(&mc, &mk)) != NULL)
+      return err;
+    if ((r = mbedtls_ssl_conf_own_cert(&sv->conf, mc, mk)) != 0)
+      return intl_errorbuff(ERR10_CERTIFICATE, intl_integer(-r, num), &h->errbuff);
+    sv->machine = true;
+  } else {
+    if ((r = mbedtls_ssl_conf_own_cert(&sv->conf, &sv->certs[0].chain, &sv->certs[0].key)) != 0)
+      return intl_errorbuff(ERR10_CERTIFICATE, intl_integer(-r, num), &h->errbuff);
+    mbedtls_ssl_conf_sni(&sv->conf, sni_cb, sv);
+  }
+  if (sv->alpn[0] != NULL)
+    (void)mbedtls_ssl_conf_alpn_protocols(&sv->conf, sv->alpn);
+  /* Session tickets (RFC 5077, TLS 1.3's resumption), keys rotated daily. */
+  mbedtls_ssl_ticket_init(&sv->tickets);
+  if (mbedtls_ssl_ticket_setup(&sv->tickets, store_random, NULL, MBEDTLS_CIPHER_CHACHA20_POLY1305,
+                               86400) == 0) {
+    sv->tickets_on = true;
+    mbedtls_ssl_conf_session_tickets_cb(&sv->conf, mbedtls_ssl_ticket_write,
+                                        mbedtls_ssl_ticket_parse, &sv->tickets);
+  } else
+    mbedtls_ssl_ticket_free(&sv->tickets);
+  return NULL;
+}
+
+/* --- the SWIs ------------------------------------------------------------------ */
+
+_kernel_oserror *api_creat(long domain, long type, long protocol, long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+  long             s;
+  char             num[24];
+
+  if (((unsigned long)domain >> CreateSession_FlagShift) & CreateSession_FlagMask) {
+    err = intl_error(ERR08_PARAMETER_ERROR, intl_integer(EINVAL, num));
+    err->errnum = DCI4ERRORBLOCK + EINVAL;
+    return err;
+  }
+  if ((err = new_sess(KIND_CLIENT, &h)) != NULL)
+    return err;
+  if ((err = client_conf(h)) == NULL) {
+    if ((s = sock_creat(domain, type, protocol, &err)) != -1) {
+      h->io.fd = s;
+      h->clientsocket = false;
+      *result = h->id;
+    }
+  }
+  if (err != NULL) {
+    static _kernel_oserror copy;
+    copy = *err;
+    kill(h);
+    put(h);
+    return &copy;
+  }
+  put(h);
+  return NULL;
+}
+
+_kernel_oserror *api_createsession(long s, uint32_t flags, long arg, long *result)
+{
+  sess_t          *h, *src = NULL;
+  _kernel_oserror *err;
+  char             num[24];
+  unsigned         cmd = (flags >> CreateSession_CmdShift) & CreateSession_CmdMask;
+
+  if ((cmd != CreateSession_New && cmd != CreateSession_ReuseAuth) ||
+      ((flags >> CreateSession_FlagShift) & CreateSession_FlagMask) != 0) {
+    err = intl_error(ERR08_PARAMETER_ERROR, intl_integer(EINVAL, num));
+    err->errnum = DCI4ERRORBLOCK + EINVAL;
+    return err;
+  }
+  if (cmd == CreateSession_ReuseAuth && (err = get(arg, &src)) != NULL)
+    return err;
+  if ((err = new_sess(KIND_CLIENT, &h)) != NULL) {
+    if (src != NULL)
+      put(src);
+    return err;
+  }
+  err = client_conf(h);
+  if (err == NULL && src != NULL) {
+    int r = 0;
+    h->confirm = CONFIRM_ACCEPT;          /* implicitly accepted already */
+    if (!src->session_valid) {
+      mbedtls_ssl_session_init(&src->session);
+      src->session_valid = mbedtls_ssl_get_session(&src->ssl, &src->session) == 0;
+    }
+    if (src->session_valid)
+      r = mbedtls_ssl_set_session(&h->ssl, &src->session);
+    if (src->hostname[0] != '\0') {
+      snprintf(h->hostname, sizeof h->hostname, "%s", src->hostname);
+      (void)mbedtls_ssl_set_hostname(&h->ssl, h->hostname);
+    }
+    if (r != 0)
+      err = intl_error(ERR02_SSL_NO_INIT, intl_integer(-r, num));
+  }
+  if (src != NULL)
+    put(src);
+  if (err == NULL) {
+    h->io.fd = s;
+    h->clientsocket = true;
+    *result = h->id;
+    put(h);
+    return NULL;
+  }
+  {
+    static _kernel_oserror copy;
+    copy = *err;
+    kill(h);
+    put(h);
+    return &copy;
+  }
+}
+
+_kernel_oserror *api_connect(long ext, const void *name, long namelen, long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  *result = sock_call(Socket_Connect, h->io.fd, (long)name, namelen, 0, 0, &err);
+  if (*result != -1)
+    h->connected = true;
+  put(h);
+  return err;
+}
+
+_kernel_oserror *api_shutdown(long ext, long how, long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  *result = sock_call(Socket_Shutdown, h->io.fd, how, 0, 0, 0, &err);
+  put(h);
+  return err;
+}
+
+_kernel_oserror *api_close(long ext, long *result)
+{
+  unsigned i = (unsigned)ext & (HANDLES_MOST - 1);
+  sess_t  *h;
+  _kernel_oserror *err = NULL;
+
+  /* Wake a reader waiting in the socket, then take the session. */
+  table_lock();
+  h = table[i];
+  if (h == NULL || h->id != (uint32_t)ext || h->dead) {
+    table_unlock();
+    return intl_error(ERR01_BAD_CTX, NULL);
+  }
+  if (!h->clientsocket && h->io.fd >= 0 && h->refs > 1) {
+    long fd = h->io.fd;
+    table_unlock();
+    (void)sock_call(Socket_Shutdown, fd, 2, 0, 0, 0, &err);
+    err = NULL;
+  } else
+    table_unlock();
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  if (h->ssl_made && h->handshaken)
+    (void)mbedtls_ssl_close_notify(&h->ssl);
+  *result = 0;
+  if (!h->clientsocket && h->io.fd >= 0)
+    *result = sock_call(Socket_Close, h->io.fd, 0, 0, 0, 0, &err);
+  h->io.fd = -1;
+  kill(h);
+  put(h);
+  return err;
+}
+
+_kernel_oserror *api_send(long ext, const char *buff, size_t len, long flags, long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+  bool             dontwait, waitall, nbio;
+
+  *result = -1;
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  apply_late(h);
+  if ((err = handshake(h)) == NULL) {
+    dontwait = (flags & MSG_DONTWAIT) != 0;
+    waitall = (flags & MSG_WAITALL) != 0;
+    nbio = dontwait != waitall ? dontwait : h->nbio;
+    err = write_to(h, buff, len, nbio, result);
+  }
+  put(h);
+  return err;
+}
+
+_kernel_oserror *api_recv(long ext, char *buff, size_t len, long flags, long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+  bool             dontwait, waitall, nbio;
+
+  *result = -1;
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  apply_late(h);
+  if ((err = handshake(h)) != NULL) {
+    put(h);
+    return err;
+  }
+  dontwait = (flags & MSG_DONTWAIT) != 0;
+  waitall = (flags & MSG_WAITALL) != 0;
+  nbio = dontwait != waitall ? dontwait : h->nbio;
+  if (flags & MSG_PEEK) {
+    long   got;
+    size_t available = h->peekto - h->peekfrom;
+    if (len > available) {
+      uint8_t *more;
+      if (available != 0)
+        memmove(h->peekbuffer, h->peekbuffer + h->peekfrom, available);
+      h->peekfrom = 0;
+      h->peekto = available;
+      if ((more = realloc(h->peekbuffer, len)) == NULL) {
+        err = intl_errorbuff(ERR05_MALLOC, NULL, &h->errbuff);
+        put(h);
+        return err;
+      }
+      h->peekbuffer = more;
+      h->peekspace = len;
+      err = read_from(h, (char *)h->peekbuffer + available, len - available, nbio, &got);
+      if (available != 0 && got < 0) {
+        got = 0;
+        err = NULL;
+      }
+      if (err != NULL || got < 0) {
+        put(h);
+        return err;
+      }
+      h->peekto += (size_t)got;
+      available += (size_t)got;
+    }
+    len = MIN(len, available);
+    memcpy(buff, h->peekbuffer + h->peekfrom, len);
+    *result = (long)len;
+  } else {
+    long   got = 0;
+    size_t available = h->peekto - h->peekfrom, copy = 0;
+    if (available != 0) {
+      copy = MIN(len, available);
+      memcpy(buff, h->peekbuffer + h->peekfrom, copy);
+      h->peekfrom += copy;
+      if (h->peekto == h->peekfrom) {
+        free(h->peekbuffer);
+        h->peekbuffer = NULL;
+        h->peekspace = h->peekto = h->peekfrom = 0;
+      }
+      if (len == copy) {
+        *result = (long)copy;
+        put(h);
+        return NULL;
+      }
+      buff += copy;
+      len -= copy;
+    }
+    err = read_from(h, buff, len, copy != 0 ? true : nbio, &got);
+    if (copy != 0 && got < 0) {
+      got = 0;
+      err = NULL;
+    }
+    if (err == NULL && got >= 0)
+      *result = (long)copy + got;
+  }
+  put(h);
+  return err;
+}
+
+_kernel_oserror *api_ioctl(long ext, unsigned long cmd, void *arg, long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  if ((cmd & 0xFFFFFFFFul) == (unsigned long)FIONBIO) {
+    h->nbio = *(int *)arg != 0;
+    h->io.nbio = h->nbio;
+    *result = sock_set_nbio(h->io.fd, h->nbio) ? 0 : -1;
+  } else
+    *result = sock_call(Socket_Ioctl, h->io.fd, (long)cmd, (long)arg, 0, 0, &err);
+  put(h);
+  return err;
+}
+
+_kernel_oserror *api_getpeername(long ext, void *name, void *namelen, long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  *result = sock_call(Socket_Getpeername, h->io.fd, (long)name, (long)namelen, 0, 0, &err);
+  put(h);
+  return err;
+}
+
+_kernel_oserror *api_getsockname(long ext, void *name, void *namelen, long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  *result = sock_call(Socket_Getsockname, h->io.fd, (long)name, (long)namelen, 0, 0, &err);
+  put(h);
+  return err;
+}
+
+/* Option lengths are ints at optlen, as Socket_Getsockopt's; the host
+ * name's value is a pointer, 8 bytes here (4 on 5.30: a 32-bit caller
+ * through the translator gives 4, which is taken too). */
+_kernel_oserror *api_getsockopt(long ext, long level, long optname, void *optval, void *optlen,
+                                long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+  char             num[24];
+  int             *len = optlen;
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  if (level == SOL_SOCKET && optname == SO_ACORNSSL_HOSTNAME) {
+    if (*len != 8 && *len != 4) {
+      *result = -1;
+      err = intl_errorbuff(ERR08_PARAMETER_ERROR, intl_integer(EINVAL, num), &h->errbuff);
+    } else {
+      const char *p = h->hostname[0] != '\0' ? h->hostname : NULL;
+      *result = ESUCCESS;
+      if (*len == 8)
+        *(const char **)optval = p;
+      else
+        *(uint32_t *)optval = (uint32_t)(uintptr_t)p;
+    }
+  } else if (level == SOL_SOCKET && optname == SO_ACORNSSL_PROMPTTIME) {
+    if (*len != 4) {
+      *result = -1;
+      err = intl_errorbuff(ERR08_PARAMETER_ERROR, intl_integer(EINVAL, num), &h->errbuff);
+    } else {
+      *result = ESUCCESS;
+      *(uint32_t *)optval = (uint32_t)h->confirmmax;
+    }
+  } else
+    *result = sock_call(Socket_Getsockopt, h->io.fd, level, optname, (long)optval, (long)optlen, &err);
+  put(h);
+  return err;
+}
+
+_kernel_oserror *api_setsockopt(long ext, long level, long optname, const void *optval,
+                                long optlen, long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err = NULL;
+  char             num[24];
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  *result = ESUCCESS;
+  if (level == SOL_SOCKET && optname == SO_ACORNSSL_HOSTNAME) {
+    /* optval is the name itself (5.30's set_hostname took optval). */
+    const char *name = optval;
+    if (optlen != 8 && optlen != 4) {
+      *result = -1;
+      err = intl_errorbuff(ERR08_PARAMETER_ERROR, intl_integer(EINVAL, num), &h->errbuff);
+      h->errbuff.errnum = DCI4ERRORBLOCK + EINVAL;
+    } else {
+      int r = 0;
+      snprintf(h->hostname, sizeof h->hostname, "%s", name != NULL ? name : "");
+      if (h->ssl_made)
+        r = mbedtls_ssl_set_hostname(&h->ssl, name != NULL ? h->hostname : NULL);
+      if (r < 0) {
+        *result = -1;
+        err = intl_errorbuff(r == MBEDTLS_ERR_SSL_ALLOC_FAILED ? ERR05_MALLOC
+                                                                : ERR08_PARAMETER_ERROR,
+                             intl_integer(EINVAL, num), &h->errbuff);
+      }
+    }
+  } else if (level == SOL_SOCKET && optname == SO_ACORNSSL_PROMPTTIME) {
+    if (optlen != 4) {
+      *result = -1;
+      err = intl_errorbuff(ERR08_PARAMETER_ERROR, intl_integer(EINVAL, num), &h->errbuff);
+    } else
+      h->confirmmax = *(const uint32_t *)optval;
+  } else if (level == SOL_SOCKET && optname == SO_ACORNSSL_ALPN) {
+    const char *text = optval;
+    if (h->handshaken) {
+      *result = -1;
+      err = intl_errorbuff(ERR08_PARAMETER_ERROR, intl_integer(EINVAL, num), &h->errbuff);
+    } else if (h->kind == KIND_CLIENT && h->pending == NULL)
+      set_alpn(text, h->alpn_text, sizeof h->alpn_text, h->alpn);
+    else {
+      server_t *sv = h->pending != NULL ? h->pending : h->server;
+      if (sv != NULL)
+        set_alpn(text, sv->alpn_text, sizeof sv->alpn_text, sv->alpn);
+    }
+  } else if (level == SOL_SOCKET && optname == SO_ACORNSSL_MINVERSION) {
+    if (optlen != 4 || (*(const uint32_t *)optval != 0x0303 && *(const uint32_t *)optval != 0x0304)) {
+      *result = -1;
+      err = intl_errorbuff(ERR08_PARAMETER_ERROR, intl_integer(EINVAL, num), &h->errbuff);
+    } else
+      h->min_version = (uint16_t)*(const uint32_t *)optval;
+  } else if (level == SOL_SOCKET && optname == SO_ACORNSSL_VERIFY) {
+    uint32_t v = optlen == 4 ? *(const uint32_t *)optval : 99;
+    if (v > 2) {
+      *result = -1;
+      err = intl_errorbuff(ERR08_PARAMETER_ERROR, intl_integer(EINVAL, num), &h->errbuff);
+    } else {
+      if (h->pending == NULL)
+        h->pending = server_new();
+      if (h->pending != NULL)
+        h->pending->authmode = v == 0 ? MBEDTLS_SSL_VERIFY_NONE
+                             : v == 1 ? MBEDTLS_SSL_VERIFY_OPTIONAL : MBEDTLS_SSL_VERIFY_REQUIRED;
+    }
+  } else {
+    /* SO_RCVTIMEO and SO_SNDTIMEO also limit how long AcornSSL waits for
+     * the peer on a blocking socket (0: the default minute). */
+    if (level == SOL_SOCKET && (optname == SO_RCVTIMEO || optname == SO_SNDTIMEO) &&
+        optlen >= 16) {
+      const int64_t *tv = optval;
+      unsigned long  cs = (unsigned long)(tv[0] * 100 + tv[1] / 10000);
+      h->io.timeout_cs = cs != 0 ? cs : SOCK_TIMEOUT_CS;
+    }
+    *result = sock_call(Socket_Setsockopt, h->io.fd, level, optname, (long)optval, optlen, &err);
+  }
+  put(h);
+  return err;
+}
+
+_kernel_oserror *api_stat(long ext, void *buf, long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  *result = sock_call(Socket_Stat, h->io.fd, (long)buf, 0, 0, 0, &err);
+  put(h);
+  return err;
+}
+
+/* --- RiscOS-64's server side ------------------------------------------------- */
+
+_kernel_oserror *api_bind(long ext, const void *name, long namelen, long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  *result = sock_call(Socket_Bind, h->io.fd, (long)name, namelen, 0, 0, &err);
+  put(h);
+  return err;
+}
+
+_kernel_oserror *api_certificate(long ext, const char *chain, size_t chainlen, const char *key,
+                                 size_t keylen, const char *sni, long *result)
+{
+  sess_t          *h;
+  server_t        *sv;
+  _kernel_oserror *err;
+  char             num[24], *c, *k;
+  int              r;
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  if (h->pending == NULL && h->kind != KIND_LISTENER)
+    h->pending = server_new();
+  sv = h->pending != NULL ? h->pending : h->server;
+  if (sv == NULL || h->kind == KIND_LISTENER) {
+    /* Certificates are given before Listen. */
+    err = intl_errorbuff(ERR08_PARAMETER_ERROR, intl_integer(EINVAL, num), &h->errbuff);
+    put(h);
+    return err;
+  }
+  if (sv->ncerts == SNI_MOST) {
+    err = intl_errorbuff(ERR05_MALLOC, NULL, &h->errbuff);
+    put(h);
+    return err;
+  }
+  /* PEM wants a terminating zero, which the caller's block need not have. */
+  c = malloc(chainlen + 1);
+  k = malloc(keylen + 1);
+  if (c == NULL || k == NULL) {
+    free(c);
+    free(k);
+    err = intl_errorbuff(ERR05_MALLOC, NULL, &h->errbuff);
+    put(h);
+    return err;
+  }
+  memcpy(c, chain, chainlen);
+  c[chainlen] = '\0';
+  memcpy(k, key, keylen);
+  k[keylen] = '\0';
+  mbedtls_x509_crt_init(&sv->certs[sv->ncerts].chain);
+  mbedtls_pk_init(&sv->certs[sv->ncerts].key);
+  r = mbedtls_x509_crt_parse(&sv->certs[sv->ncerts].chain, (unsigned char *)c, chainlen + 1);
+  if (r == 0)
+    r = mbedtls_pk_parse_key(&sv->certs[sv->ncerts].key, (unsigned char *)k, keylen + 1, NULL, 0,
+                             store_random, NULL);
+  memset(k, 0, keylen + 1);
+  free(k);
+  free(c);
+  if (r != 0) {
+    mbedtls_x509_crt_free(&sv->certs[sv->ncerts].chain);
+    mbedtls_pk_free(&sv->certs[sv->ncerts].key);
+    err = intl_errorbuff(ERR10_CERTIFICATE, intl_integer(-r, num), &h->errbuff);
+    *result = -1;
+  } else {
+    snprintf(sv->certs[sv->ncerts].name, sizeof sv->certs[0].name, "%s", sni != NULL ? sni : "");
+    sv->ncerts++;
+    *result = 0;
+  }
+  put(h);
+  return err;
+}
+
+_kernel_oserror *api_listen(long ext, long backlog, long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  if (h->kind != KIND_LISTENER) {
+    server_t *sv = h->pending != NULL ? h->pending : server_new();
+    h->pending = NULL;
+    if (sv == NULL) {
+      err = intl_errorbuff(ERR05_MALLOC, NULL, &h->errbuff);
+    } else if ((err = server_ready(h, sv)) != NULL) {
+      static _kernel_oserror copy;
+      copy = *err;
+      err = &copy;
+      server_put(sv);
+    } else {
+      h->server = sv;
+      h->kind = KIND_LISTENER;
+      if (h->ssl_made) {
+        mbedtls_ssl_free(&h->ssl);
+        h->ssl_made = false;
+      }
+    }
+  }
+  if (err == NULL) {
+    *result = sock_call(Socket_Listen, h->io.fd, backlog, 0, 0, 0, &err);
+    if (err == NULL)
+      sslmod_log("AcornSSL: handle %08X listening (%s certificate%s)", h->id,
+                 h->server->machine ? "the machine" : "its own",
+                 h->server->ncerts > 1 ? "s, by SNI" : "");
+  }
+  put(h);
+  return err;
+}
+
+_kernel_oserror *api_accept(long ext, void *name, void *namelen, long *result)
+{
+  sess_t          *h, *n;
+  _kernel_oserror *err;
+  long             s;
+  char             num[24];
+  int              r;
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  if (h->kind != KIND_LISTENER) {
+    err = intl_errorbuff(ERR11_NOT_LISTENING, NULL, &h->errbuff);
+    put(h);
+    return err;
+  }
+  s = sock_call(Socket_Accept, h->io.fd, (long)name, (long)namelen, 0, 0, &err);
+  if (s < 0) {
+    static _kernel_oserror copy;
+    if (err != NULL) {
+      copy = *err;
+      err = &copy;
+    }
+    put(h);
+    return err;
+  }
+  if ((err = new_sess(KIND_SERVER, &n)) != NULL) {
+    (void)sock_call(Socket_Close, s, 0, 0, 0, 0, &err);
+    put(h);
+    return intl_error(ERR05_MALLOC, NULL);
+  }
+  table_lock();
+  h->server->refs++;
+  table_unlock();
+  n->server = h->server;
+  n->io.fd = s;
+  n->connected = true;
+  n->min_version = h->min_version;
+  put(h);
+  mbedtls_ssl_init(&n->ssl);
+  n->ssl_made = true;
+  if ((r = mbedtls_ssl_setup(&n->ssl, &n->server->conf)) != 0) {
+    err = intl_error(ERR02_SSL_NO_INIT, intl_integer(-r, num));
+    {
+      static _kernel_oserror copy;
+      copy = *err;
+      err = &copy;
+    }
+    (void)sock_call(Socket_Close, s, 0, 0, 0, 0, &err);
+    kill(n);
+    put(n);
+    return intl_error(ERR02_SSL_NO_INIT, intl_integer(-r, num));
+  }
+  mbedtls_ssl_set_bio(&n->ssl, &n->io, sock_bio_send, sock_bio_recv, NULL);
+  if (n->server->authmode != MBEDTLS_SSL_VERIFY_NONE)
+    mbedtls_ssl_set_verify(&n->ssl, note_crt, n);
+  n->confirmmax = 0;                         /* a server never prompts */
+  *result = n->id;
+  put(n);
+  return NULL;
+}
+
+_kernel_oserror *api_handshake(long ext, long *result)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  apply_late(h);
+  err = handshake(h);
+  *result = err == NULL ? 0 : -1;
+  put(h);
+  return err;
+}
+
+/* AcornSSL_Info: R0 handle, R1 reason, R2 buffer, R3 its size.
+ *   0  the TLS version agreed ("TLSv1.3") into the buffer
+ *   1  the cipher suite
+ *   2  the ALPN protocol agreed ("" if none)
+ *   3  the peer certificate as text (mbedtls_x509_crt_info)
+ *   4  -> R0 the verification flags (0 good), R1 handshake time in cs,
+ *         R2 bytes in, R3 bytes out
+ *   5  the host name the session checks ("" if none)
+ *   6  -> R0 the socket number */
+_kernel_oserror *api_info(_kernel_swi_regs *r)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+  char            *buf = (char *)r->r[2];
+  size_t           size = (size_t)r->r[3];
+  const char      *text = NULL;
+
+  if ((err = get(r->r[0], &h)) != NULL)
+    return err;
+  switch (r->r[1]) {
+  case 0:
+    text = h->handshaken ? mbedtls_ssl_get_version(&h->ssl) : "";
+    break;
+  case 1:
+    text = h->handshaken ? mbedtls_ssl_get_ciphersuite(&h->ssl) : "";
+    break;
+  case 2:
+    text = h->handshaken ? mbedtls_ssl_get_alpn_protocol(&h->ssl) : NULL;
+    if (text == NULL)
+      text = "";
+    break;
+  case 3: {
+    const mbedtls_x509_crt *peer = h->handshaken ? mbedtls_ssl_get_peer_cert(&h->ssl) : NULL;
+    if (buf != NULL && size > 0) {
+      buf[0] = '\0';
+      if (peer != NULL)
+        (void)mbedtls_x509_crt_info(buf, size, "", peer);
+    }
+    break;
+  }
+  case 4:
+    r->r[0] = (long)h->verify_flags;
+    r->r[1] = (long)h->handshake_cs;
+    r->r[2] = (long)h->bytes_in;
+    r->r[3] = (long)h->bytes_out;
+    break;
+  case 5:
+    text = h->hostname;
+    break;
+  case 6:
+    r->r[0] = h->io.fd;
+    break;
+  default:
+    err = intl_errorbuff(ERR08_PARAMETER_ERROR, "-1", &h->errbuff);
+    break;
+  }
+  if (text != NULL && buf != NULL && size > 0)
+    snprintf(buf, size, "%s", text);
+  put(h);
+  return err;
+}
+
+_kernel_oserror *api_test_trust(long ext, mbedtls_x509_crt *ca)
+{
+  sess_t          *h;
+  _kernel_oserror *err;
+
+  if ((err = get(ext, &h)) != NULL)
+    return err;
+  mbedtls_ssl_set_hs_ca_chain(&h->ssl, ca, NULL);
+  put(h);
+  return NULL;
+}
+
+/* *SSLInfo: every handle, or one with its peer's certificate. */
+void api_list(long only)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < HANDLES_MOST; i++) {
+    sess_t  *h;
+    uint32_t id;
+    table_lock();
+    id = table[i] != NULL ? table[i]->id : 0;
+    table_unlock();
+    if (id == 0 || (only != 0 && id != (uint32_t)only) || get((long)id, &h) != NULL)
+      continue;
+    {
+      uint8_t sa[16];
+      int     len = sizeof sa;
+      char    peer[32] = "-";
+      _kernel_oserror *e;
+      memset(sa, 0, sizeof sa);
+      if (h->io.fd >= 0 &&
+          sock_call(h->kind == KIND_LISTENER ? Socket_Getsockname : Socket_Getpeername, h->io.fd,
+                    (long)sa, (long)&len, 0, 0, &e) != -1)
+        snprintf(peer, sizeof peer, "%u.%u.%u.%u:%u", sa[4], sa[5], sa[6], sa[7],
+                 (unsigned)sa[2] << 8 | sa[3]);
+      printf("%08X %-8s socket %-3ld %-21s %-7s %-40s %s%s\r\n", (unsigned)h->id,
+             h->kind == KIND_LISTENER ? "listen" : h->kind == KIND_SERVER ? "server" : "client",
+             h->io.fd, peer, h->handshaken ? mbedtls_ssl_get_version(&h->ssl) : "-",
+             h->handshaken ? mbedtls_ssl_get_ciphersuite(&h->ssl) : "(no handshake yet)",
+             h->hostname, h->verify_flags != 0 ? " (certificate flagged)" : "");
+      if (h->handshaken)
+        printf("         handshake %lu cs, %llu bytes in, %llu out%s%s\r\n", h->handshake_cs,
+               (unsigned long long)h->bytes_in, (unsigned long long)h->bytes_out,
+               mbedtls_ssl_get_alpn_protocol(&h->ssl) != NULL ? ", ALPN " : "",
+               mbedtls_ssl_get_alpn_protocol(&h->ssl) != NULL
+                 ? mbedtls_ssl_get_alpn_protocol(&h->ssl) : "");
+      if (only != 0 && h->handshaken && mbedtls_ssl_get_peer_cert(&h->ssl) != NULL) {
+        char *buf = malloc(4096);
+        if (buf != NULL) {
+          (void)mbedtls_x509_crt_info(buf, 4096, "  ", mbedtls_ssl_get_peer_cert(&h->ssl));
+          for (char *p = buf; *p != '\0'; p++)
+            putchar(*p == '\n' ? '\r' : *p), *p == '\n' ? putchar('\n') : 0;
+          free(buf);
+        }
+      }
+    }
+    put(h);
+    n++;
+  }
+  if (n == 0)
+    printf("No secure connections are open.\r\n");
+}
+
+/* The module going: every session closed, sockets it made included. */
+void api_final(void)
+{
+  for (unsigned i = 0; i < HANDLES_MOST; i++) {
+    uint32_t id;
+    long     r;
+    table_lock();
+    id = table[i] != NULL ? table[i]->id : 0;
+    table_unlock();
+    if (id != 0)
+      (void)api_close((long)id, &r);
+  }
+}

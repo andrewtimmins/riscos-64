@@ -1,0 +1,460 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* selftest.c: AcornSSL's self-test (*SSLTest, AcornSSL_SelfTest) and
+ * *SSLTest <host>, RiscOS-64's.
+ *
+ * The self-test makes everything it needs in memory and leaves nothing
+ * behind, so it can run at boot and again from the prompt
+ * (self-tests-run-twice):
+ *
+ *   1. the random source gives bytes;
+ *   2. a test CA and a server certificate it signs, made now (P-256);
+ *   3. over 127.0.0.1, an AcornSSL listener with that certificate and an
+ *      AcornSSL client, both non-blocking, driven in turn by
+ *      AcornSSL_Handshake: the client trusting only the test CA must
+ *      agree TLS 1.3 and check the host name;
+ *   4. data both ways, 64 KB, compared;
+ *   5. the same client with the machine's store (which lacks the test CA)
+ *      must be refused, and so must a wrong host name.
+ *
+ * *SSLTest <host> [<port> [<path>]] is for proving against a real server:
+ * one connection verified against the store, a GET of path, the status
+ * line, the version, suite, handshake time and the body's rate.
+ * *SSLTest Serve <port> answers one https request with the machine
+ * certificate (for openssl s_client from another machine). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "time.h"
+
+#include "mbedtls/ecp.h"
+#include "mbedtls/pk.h"
+#include "mbedtls/x509_crt.h"
+
+#include "mbedtls_riscos64.h"
+#include "sslmod.h"
+
+#define AF_INET     2
+#define SOCK_STREAM 1
+#define SO_REUSEADDR 4
+
+static unsigned failed;
+
+static void check(bool ok, const char *what)
+{
+  if (!ok) {
+    failed++;
+    sslmod_log("AcornSSL self-test: FAILED: %s", what);
+  }
+}
+
+/* A certificate (PEM) for subject, signed by issuer_key as issuer (itself
+ * when the same), with key's public half. */
+static bool make_cert(mbedtls_pk_context *key, mbedtls_pk_context *issuer_key, const char *subject,
+                      const char *issuer, bool ca, const char *dns, unsigned char *out, size_t size)
+{
+  mbedtls_x509write_cert w;
+  unsigned char          serial[8];
+  int                    r;
+
+  mbedtls_x509write_crt_init(&w);
+  mbedtls_x509write_crt_set_version(&w, MBEDTLS_X509_CRT_VERSION_3);
+  mbedtls_x509write_crt_set_md_alg(&w, MBEDTLS_MD_SHA256);
+  mbedtls_x509write_crt_set_subject_key(&w, key);
+  mbedtls_x509write_crt_set_issuer_key(&w, issuer_key);
+  r = store_random(NULL, serial, sizeof serial);
+  serial[0] = (unsigned char)((serial[0] & 0x7F) | 1);
+  if (r == 0)
+    r = mbedtls_x509write_crt_set_serial_raw(&w, serial, sizeof serial);
+  if (r == 0)
+    r = mbedtls_x509write_crt_set_subject_name(&w, subject);
+  if (r == 0)
+    r = mbedtls_x509write_crt_set_issuer_name(&w, issuer);
+  if (r == 0)
+    r = mbedtls_x509write_crt_set_validity(&w, "20200101000000", "20991231235959");
+  if (r == 0)
+    r = mbedtls_x509write_crt_set_basic_constraints(&w, ca ? 1 : 0, ca ? 0 : -1);
+  if (r == 0 && dns != NULL) {
+    mbedtls_x509_san_list san;
+    memset(&san, 0, sizeof san);
+    san.node.type = MBEDTLS_X509_SAN_DNS_NAME;
+    san.node.san.unstructured_name.p = (unsigned char *)dns;
+    san.node.san.unstructured_name.len = strlen(dns);
+    r = mbedtls_x509write_crt_set_subject_alternative_name(&w, &san);
+  }
+  if (r == 0)
+    r = mbedtls_x509write_crt_pem(&w, out, size, store_random, NULL);
+  mbedtls_x509write_crt_free(&w);
+  return r == 0;
+}
+
+static bool make_key(mbedtls_pk_context *k)
+{
+  mbedtls_pk_init(k);
+  return mbedtls_pk_setup(k, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) == 0 &&
+         mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(*k), store_random, NULL) == 0;
+}
+
+static void sa_in(uint8_t sa[16], uint32_t addr, unsigned port)
+{
+  memset(sa, 0, 16);
+  sa[0] = 16;
+  sa[1] = AF_INET;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  sa[4] = (uint8_t)(addr >> 24);
+  sa[5] = (uint8_t)(addr >> 16);
+  sa[6] = (uint8_t)(addr >> 8);
+  sa[7] = (uint8_t)addr;
+}
+
+static bool would_block(const _kernel_oserror *e)
+{
+  int n = e != NULL && (e->errnum & ~0xFFu) == DCI4ERRORBLOCK ? (int)(e->errnum & 0xFF) : -1;
+  return n == ENOTCONN || n == EWOULDBLOCK || n == EINPROGRESS;
+}
+
+/* A listener on 127.0.0.1 and a client to it; the client's handshake
+ * driven with the server's, both non-blocking.  trust: the CA the client
+ * trusts (NULL: the machine's store); host: the name it checks.  true if
+ * both ends finished; the client's handle in *client, the server's in
+ * *server (closed by the caller). */
+static bool pair(const char *chain, const char *key, mbedtls_x509_crt *trust, const char *host,
+                 long *client, long *server, _kernel_oserror **why)
+{
+  long             l = 0, c = 0, s = 0, r, one = 1;
+  uint8_t          sa[16];
+  int              len = 16;
+  bool             cdone = false, sdone = false;
+  _kernel_oserror *e;
+  unsigned long    start;
+
+  *client = *server = 0;
+  *why = NULL;
+  if ((e = api_creat(AF_INET, SOCK_STREAM, 0, &l)) != NULL) {
+    *why = e;
+    return false;
+  }
+  (void)api_setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, 4, &r);
+  sa_in(sa, 0x7F000001u, 0);
+  if ((e = api_certificate(l, chain, strlen(chain), key, strlen(key), NULL, &r)) != NULL ||
+      (e = api_bind(l, sa, 16, &r)) != NULL || (e = api_listen(l, 4, &r)) != NULL ||
+      (e = api_getsockname(l, sa, &len, &r)) != NULL) {
+    *why = e;
+    (void)api_close(l, &r);
+    return false;
+  }
+  if ((e = api_creat(AF_INET, SOCK_STREAM, 0, &c)) != NULL) {
+    *why = e;
+    (void)api_close(l, &r);
+    return false;
+  }
+  if (host != NULL)
+    (void)api_setsockopt(c, SOL_SOCKET, SO_ACORNSSL_HOSTNAME, host, 8, &r);
+  {
+    uint32_t zero = 0;
+    (void)api_setsockopt(c, SOL_SOCKET, SO_ACORNSSL_PROMPTTIME, &zero, 4, &r);
+  }
+  if (trust != NULL)
+    (void)api_test_trust(c, trust);
+  sa[4] = 127, sa[5] = 0, sa[6] = 0, sa[7] = 1;
+  if ((e = api_connect(c, sa, 16, &r)) != NULL) {
+    *why = e;
+    (void)api_close(c, &r);
+    (void)api_close(l, &r);
+    return false;
+  }
+  {
+    uint8_t from[16];
+    int     flen = 16;
+    if ((e = api_accept(l, from, &flen, &s)) != NULL) {
+      *why = e;
+      (void)api_close(c, &r);
+      (void)api_close(l, &r);
+      return false;
+    }
+  }
+  (void)api_close(l, &r);
+  one = 1;
+  (void)api_ioctl(c, (unsigned long)FIONBIO, &one, &r);
+  (void)api_ioctl(s, (unsigned long)FIONBIO, &one, &r);
+  start = sslmod_now_cs();
+  while ((!cdone || !sdone) && sslmod_now_cs() - start < 1000) {
+    if (!cdone) {
+      e = api_handshake(c, &r);
+      if (e == NULL)
+        cdone = true;
+      else if (!would_block(e)) {
+        static _kernel_oserror copy;
+        copy = *e;
+        *why = &copy;
+        break;
+      }
+    }
+    if (!sdone) {
+      e = api_handshake(s, &r);
+      if (e == NULL)
+        sdone = true;
+      else if (!would_block(e))
+        break;
+    }
+  }
+  *client = c;
+  *server = s;
+  return cdone && sdone;
+}
+
+unsigned sslmod_selftest(void)
+{
+  mbedtls_pk_context ca_key, srv_key;
+  mbedtls_x509_crt   ca;
+  unsigned char     *ca_pem = malloc(4096), *srv_pem = malloc(4096), *key_pem = malloc(4096);
+  unsigned char      rnd[32];
+  long               c = 0, s = 0, r;
+  _kernel_oserror   *why;
+  unsigned long      t0;
+
+  failed = 0;
+  memset(rnd, 0, sizeof rnd);
+  check(mbedtls_riscos64_random(rnd, sizeof rnd), "the HAL's random source");
+  check(ca_pem != NULL && srv_pem != NULL && key_pem != NULL, "memory");
+  mbedtls_x509_crt_init(&ca);
+  if (failed == 0) {
+    check(make_key(&ca_key) && make_key(&srv_key), "making P-256 keys");
+    check(make_cert(&ca_key, &ca_key, "CN=AcornSSL self-test CA", "CN=AcornSSL self-test CA", true,
+                    NULL, ca_pem, 4096) &&
+          make_cert(&srv_key, &ca_key, "CN=selftest.invalid", "CN=AcornSSL self-test CA", false,
+                    "selftest.invalid", srv_pem, 4096),
+          "making the test certificates");
+    check(mbedtls_pk_write_key_pem(&srv_key, key_pem, 4096) == 0, "writing the key");
+    check(mbedtls_x509_crt_parse(&ca, ca_pem, strlen((char *)ca_pem) + 1) == 0, "reading the CA");
+  }
+  if (failed == 0) {
+    char version[16] = "", suite[64] = "";
+    _kernel_swi_regs q;
+
+    t0 = sslmod_now_cs();
+    check(pair((char *)srv_pem, (char *)key_pem, &ca, "selftest.invalid", &c, &s, &why),
+          why != NULL ? why->errmess : "a TLS handshake over 127.0.0.1");
+    q.r[0] = c; q.r[1] = 0; q.r[2] = (long)version; q.r[3] = sizeof version;
+    (void)api_info(&q);
+    q.r[0] = c; q.r[1] = 1; q.r[2] = (long)suite; q.r[3] = sizeof suite;
+    (void)api_info(&q);
+    check(strcmp(version, "TLSv1.3") == 0, "TLS 1.3 agreed");
+    sslmod_log("AcornSSL self-test: %s %s over 127.0.0.1 in %lu cs", version, suite,
+               sslmod_now_cs() - t0);
+    /* 64 KB each way, non-blocking, in turn. */
+    {
+      const size_t total = 65536;
+      uint8_t     *out = malloc(total), *in = malloc(total);
+      size_t       sent = 0, got = 0, sent2 = 0, got2 = 0;
+      unsigned long start = sslmod_now_cs();
+      bool         same = out != NULL && in != NULL;
+      if (same) {
+        for (size_t i = 0; i < total; i++)
+          out[i] = (uint8_t)(i * 7 + 3);
+        while ((got < total || got2 < total) && sslmod_now_cs() - start < 2000) {
+          if (sent < total && api_send(c, (char *)out + sent, total - sent, 0, &r) == NULL && r > 0)
+            sent += (size_t)r;
+          if (got < total && api_recv(s, (char *)in + got, total - got, 0, &r) == NULL && r > 0)
+            got += (size_t)r;
+          if (got >= total && sent2 < total &&
+              api_send(s, (char *)in + sent2, total - sent2, 0, &r) == NULL && r > 0)
+            sent2 += (size_t)r;
+          if (sent2 > got2) {
+            static uint8_t back[16384];
+            if (api_recv(c, (char *)back, sizeof back, 0, &r) == NULL && r > 0) {
+              same = same && memcmp(back, out + got2, (size_t)r) == 0;
+              got2 += (size_t)r;
+            }
+          }
+        }
+        same = same && got == total && got2 == total && memcmp(in, out, total) == 0;
+      }
+      check(same, "64 KB each way over the session");
+      free(out);
+      free(in);
+    }
+    if (c != 0)
+      (void)api_close(c, &r);
+    if (s != 0)
+      (void)api_close(s, &r);
+    /* Refusals: a wrong name, then the machine's store (no test CA). */
+    check(!pair((char *)srv_pem, (char *)key_pem, &ca, "wrong.invalid", &c, &s, &why),
+          "a wrong host name refused");
+    if (c != 0)
+      (void)api_close(c, &r);
+    if (s != 0)
+      (void)api_close(s, &r);
+    check(!pair((char *)srv_pem, (char *)key_pem, NULL, "selftest.invalid", &c, &s, &why),
+          "an untrusted issuer refused");
+    if (c != 0)
+      (void)api_close(c, &r);
+    if (s != 0)
+      (void)api_close(s, &r);
+  }
+  mbedtls_x509_crt_free(&ca);
+  mbedtls_pk_free(&ca_key);
+  mbedtls_pk_free(&srv_key);
+  if (key_pem != NULL)
+    memset(key_pem, 0, 4096);
+  free(ca_pem);
+  free(srv_pem);
+  free(key_pem);
+  check(api_open_count() == 0, "every handle closed");
+  sslmod_log("AcornSSL self-test: %s", failed == 0 ? "passed" : "FAILED");
+  return failed;
+}
+
+/* --- *SSLTest <host> ----------------------------------------------------------- */
+
+typedef struct {
+  char    *h_name;
+  char   **h_aliases;
+  int      h_addrtype, h_length;
+  char   **h_addr_list;
+} hostent_t;
+
+static _kernel_oserror *resolve(const char *host, uint32_t *addr)
+{
+  static _kernel_oserror none = { ErrorBase_HTTPS + ERR06_SOCKET_ERROR, "Host not found" };
+  long       status = -1;
+  hostent_t *he = NULL;
+
+  if (_swix(0x46000 /* Resolver_GetHostByName */, _IN(1) | _OUTR(0, 1), host, &status, &he) !=
+          NULL || status != 0 || he == NULL || he->h_addr_list == NULL ||
+      he->h_addr_list[0] == NULL)
+    return &none;
+  {
+    const uint8_t *a = (const uint8_t *)he->h_addr_list[0];
+    *addr = (uint32_t)a[0] << 24 | (uint32_t)a[1] << 16 | (uint32_t)a[2] << 8 | a[3];
+  }
+  return NULL;
+}
+
+static _kernel_oserror *serve_once(unsigned port)
+{
+  long             l = 0, s = 0, r, one = 1;
+  uint8_t          sa[16], from[16];
+  int              flen = 16;
+  char             buf[2048], version[16] = "", suite[64] = "";
+  _kernel_oserror *e;
+  _kernel_swi_regs q;
+  static const char reply[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                              "Content-Length: 26\r\nConnection: close\r\n\r\nHello from AcornSSL Serve\n";
+
+  if ((e = api_creat(AF_INET, SOCK_STREAM, 0, &l)) != NULL)
+    return e;
+  (void)api_setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, 4, &r);
+  sa_in(sa, 0, port);
+  if ((e = api_bind(l, sa, 16, &r)) != NULL || (e = api_listen(l, 1, &r)) != NULL) {
+    static _kernel_oserror copy;
+    copy = *e;
+    (void)api_close(l, &r);
+    return &copy;
+  }
+  printf("Waiting for one https connection on port %u (the machine certificate)...\r\n", port);
+  e = api_accept(l, from, &flen, &s);
+  (void)api_close(l, &r);
+  if (e != NULL)
+    return e;
+  if ((e = api_handshake(s, &r)) != NULL) {
+    static _kernel_oserror copy;
+    copy = *e;
+    (void)api_close(s, &r);
+    return &copy;
+  }
+  q.r[0] = s; q.r[1] = 0; q.r[2] = (long)version; q.r[3] = sizeof version;
+  (void)api_info(&q);
+  q.r[0] = s; q.r[1] = 1; q.r[2] = (long)suite; q.r[3] = sizeof suite;
+  (void)api_info(&q);
+  printf("From %u.%u.%u.%u: %s %s\r\n", from[4], from[5], from[6], from[7], version, suite);
+  (void)api_recv(s, buf, sizeof buf - 1, 0, &r);
+  (void)api_send(s, reply, sizeof reply - 1, 0, &r);
+  (void)api_close(s, &r);
+  return NULL;
+}
+
+_kernel_oserror *sslmod_test_host(const char *host, unsigned port, const char *path)
+{
+  long             c = 0, r;
+  uint8_t          sa[16];
+  uint32_t         addr = 0;
+  char             req[512], version[16] = "", suite[64] = "";
+  static char      buf[16384];
+  _kernel_oserror *e;
+  _kernel_swi_regs q;
+  unsigned long    t0, t1, t2;
+  uint64_t         bytes = 0;
+  bool             first = true;
+
+  if (strcasecmp(host, "serve") == 0)
+    return serve_once(port == 443 ? 8443 : port);
+  if ((e = resolve(host, &addr)) != NULL)
+    return e;
+  if ((e = api_creat(AF_INET, SOCK_STREAM, 0, &c)) != NULL)
+    return e;
+  (void)api_setsockopt(c, SOL_SOCKET, SO_ACORNSSL_HOSTNAME, host, 8, &r);
+  {
+    uint32_t zero = 0;                       /* no prompt: a bad chain fails */
+    (void)api_setsockopt(c, SOL_SOCKET, SO_ACORNSSL_PROMPTTIME, &zero, 4, &r);
+  }
+  (void)api_setsockopt(c, SOL_SOCKET, SO_ACORNSSL_ALPN, "http/1.1", 8, &r);
+  sa_in(sa, addr, port);
+  t0 = sslmod_now_cs();
+  if ((e = api_connect(c, sa, 16, &r)) != NULL || (e = api_handshake(c, &r)) != NULL) {
+    static _kernel_oserror copy;
+    copy = *e;
+    (void)api_close(c, &r);
+    return &copy;
+  }
+  t1 = sslmod_now_cs();
+  q.r[0] = c; q.r[1] = 0; q.r[2] = (long)version; q.r[3] = sizeof version;
+  (void)api_info(&q);
+  q.r[0] = c; q.r[1] = 1; q.r[2] = (long)suite; q.r[3] = sizeof suite;
+  (void)api_info(&q);
+  printf("%s:%u: %s %s, verified, connect and handshake %lu cs\r\n", host, port, version, suite,
+         t1 - t0);
+  snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n"
+           "User-Agent: AcornSSL-SSLTest\r\n\r\n", path, host);
+  (void)api_send(c, req, strlen(req), 0, &r);
+  for (;;) {
+    if ((e = api_recv(c, buf, sizeof buf, 0, &r)) != NULL || r <= 0)
+      break;
+    if (first) {
+      char *eol = memchr(buf, '\r', (size_t)r);
+      printf("%.*s\r\n", eol != NULL ? (int)(eol - buf) : (int)MIN(r, 60), buf);
+      first = false;
+    }
+    bytes += (uint64_t)r;
+  }
+  t2 = sslmod_now_cs();
+  printf("%llu bytes in %lu cs", (unsigned long long)bytes, t2 - t1);
+  if (t2 > t1)
+    printf(" (%llu KB/s)", (unsigned long long)(bytes * 100 / (t2 - t1) / 1024));
+  printf("\r\n");
+  (void)api_close(c, &r);
+  return NULL;
+}
