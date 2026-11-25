@@ -1,0 +1,1086 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* clientfs.c: ShareFS's client half as a filing system on the VFS
+ * (storage-linux-style-vfs; Doc.Plans.FileSharing 3), ShareFS:: (number
+ * 99, Acorn's fsnumber_ShareFS), beside FatFS and NTFS and made the way
+ * they are: a format driver whose "disc" is another machine's share.
+ *
+ *   - One VFS mount for each disc mounted (ShareFS_Client 2, *ShareFS
+ *     Mount, the Network application), named by the share, or the share
+ *     and a number when two machines offer the same name.  Its root is
+ *     the share's root; every object below it is named to the server by
+ *     its path ("Share.Dir.File"), which this driver keeps for each ino it
+ *     has given out (the protocol has names, the VFS numbers).
+ *   - Requests from c.sfsclient, made on the caller's own thread (the VFS
+ *     calls a driver on any CPU, never holding the RISC OS lock), their
+ *     replies handed over by the module's worker (c.client).
+ *   - What a listing said about each entry is kept for two seconds, so
+ *     that the Filer's walk over a directory it has just read costs no
+ *     more requests; anything this machine changes is forgotten at once.
+ *     Not VFS_DRIVER_NAME_CACHE: the files change on the other machine.
+ *   - Load and exec addresses come from the wire as the server keeps
+ *     them, so a remote file's type and date are its own; a file made
+ *     here is given its own (RSETINFO after RCREATE).
+ *   - A disc whose machine stops answering is "gone": it stays mounted
+ *     (as Acorn's Access kept a disc's icon in its gone form) and each
+ *     request then gives up after one quick try with "The machine sharing
+ *     that disc does not answer", until a reply comes again or the disc
+ *     is dismounted. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+#include "vfs.h"
+
+#include "sfs.h"
+#include "sfsclient.h"
+#include "sfsmodule.h"
+
+#define ROOT_INO   1u
+#define FRESH_CS   200ul              /* what a listing or a find said, kept this long */
+#define BUCKETS    256u
+#define PATH_MOST  512u
+#define DEPTH_MOST 64u
+
+typedef struct {
+  char     *name;
+  sfs_obj_t obj;
+} dent_t;
+
+typedef struct {
+  uint64_t      parent;               /* its directory's ino; 0 for the root */
+  char         *leaf;
+  uint32_t      hnext;                /* the next node in its bucket, as index + 1 */
+  bool          have;                 /* obj is what the server last said */
+  unsigned long at;
+  sfs_obj_t     obj;
+  dent_t       *ents;                 /* a directory's last listing */
+  unsigned      nents;
+  uint32_t      fh;                   /* a server handle this machine has open on it */
+  bool          fh_open, fh_write;
+} node_t;
+
+typedef struct {
+  uint32_t handle;
+  bool     write;
+} open_t;
+
+typedef struct {
+  bool          used;
+  bool          gone;
+  bool          dismounting;
+  char          name[32];             /* ShareFS::name */
+  char          share[64];            /* the share's name on the server */
+  uint32_t      addr;
+  void         *mount;
+  sfs_conn_t    conn;
+  mtx_t         lock;                 /* the nodes; never held over a request */
+  node_t       *nodes;
+  unsigned      nnodes, room;
+  uint32_t      bucket[BUCKETS];      /* index + 1 */
+  unsigned long requests, timeouts;
+} disc_t;
+
+static disc_t        discs[CLIENT_DISCS];
+static volatile int  discs_held;
+
+static void discs_lock(void)
+{
+  while (__atomic_exchange_n(&discs_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void discs_unlock(void)
+{
+  __atomic_store_n(&discs_held, 0, __ATOMIC_RELEASE);
+}
+
+/* --- errors ---------------------------------------------------------------------- */
+
+#define E(code) VFS_ERROR_NUMBER(SFS_FS_NUMBER, code)
+static _kernel_oserror e_not_found = { E(0xD6), "Not found" };
+static _kernel_oserror e_access    = { E(0xBD), "Access violation (a protected disc needs *ShareFSLogon)" };
+static _kernel_oserror e_protected = { E(0xC9), "That disc is shared read only" };
+static _kernel_oserror e_exists    = { E(0xC4), "Already exists" };
+static _kernel_oserror e_not_empty = { E(0xB4), "Directory not empty" };
+static _kernel_oserror e_full      = { E(0xC6), "Disc full" };
+static _kernel_oserror e_open      = { E(0xC2), "File open" };
+static _kernel_oserror e_too_many  = { E(0xC0), "Too many open files on the machine sharing that disc" };
+static _kernel_oserror e_gone      = { E(0xD3), "The machine sharing that disc does not answer" };
+static _kernel_oserror e_bad_name  = { E(0xCC), "Bad name" };
+static _kernel_oserror e_too_big   = { E(0xC6), "ShareFS cannot reach past 4 GB in a file" };
+static _kernel_oserror e_error     = { E(0xC7), "The machine sharing that disc gave an error" };
+static _kernel_oserror e_memory    = { 0x4B3, "ShareFS has no memory for that" };
+static _kernel_oserror e_no_disc   = { 0xD3, "There is no ShareFS disc of that name mounted" };
+static _kernel_oserror e_discs     = { 0x4B3, "No more ShareFS discs can be mounted" };
+static _kernel_oserror e_is_dir    = { E(0xB7), "That is a directory, not a file" };
+
+static _kernel_oserror *error_of(int e)
+{
+  switch (e) {
+  case 0:            return NULL;
+  case SFS_ENOENT:   return &e_not_found;
+  case SFS_EPERM:
+  case SFS_EACCES:   return &e_access;
+  case SFS_EROFS:    return &e_protected;
+  case SFS_EEXIST:   return &e_exists;
+  case SFS_ENOTEMPTY:return &e_not_empty;
+  case SFS_ENOSPC:   return &e_full;
+  case SFS_EBUSY:    return &e_open;
+  case SFS_EMFILE:   return &e_too_many;
+  case SFS_ETIMEDOUT:return &e_gone;
+  case SFS_EINVAL:   return &e_bad_name;
+  case SFS_EISDIR:   return &e_is_dir;
+  case SFS_ENOMEM:   return &e_memory;
+  default:           return &e_error;
+  }
+}
+
+/* --- the requests, with the gone state ---------------------------------------- */
+
+/* The disc's connection for one request: one quick try when it is gone. */
+static void conn_for(disc_t *d, sfs_conn_t *c)
+{
+  *c = d->conn;
+  if (d->gone) {
+    c->rpc_ms = 600;
+    c->retries = 0;
+  }
+}
+
+/* After a request: the gone state from whether anything answered. */
+static int noted(disc_t *d, int e)
+{
+  __atomic_add_fetch(&d->requests, 1ul, __ATOMIC_RELAXED);
+  if (e == SFS_ETIMEDOUT) {
+    __atomic_add_fetch(&d->timeouts, 1ul, __ATOMIC_RELAXED);
+    if (!d->gone) {
+      d->gone = true;
+      sfs_log(0, "ShareFS::%s has gone: %u.%u.%u.%u does not answer", d->name,
+              (unsigned)(d->addr >> 24), (unsigned)(d->addr >> 16 & 255),
+              (unsigned)(d->addr >> 8 & 255), (unsigned)(d->addr & 255));
+    }
+  } else if (d->gone) {
+    d->gone = false;
+    sfs_log(0, "ShareFS::%s is back", d->name);
+  }
+  return e;
+}
+
+/* --- nodes: the inos given out, and their names ------------------------------- */
+
+static unsigned hash(uint64_t parent, const char *leaf)
+{
+  uint32_t h = (uint32_t)parent * 2654435761u;
+
+  for (; *leaf != '\0'; leaf++) {
+    char c = *leaf;
+    if (c >= 'A' && c <= 'Z')
+      c = (char)(c + 32);
+    h = h * 31u + (unsigned char)c;
+  }
+  return h % BUCKETS;
+}
+
+/* With the disc's lock: the node's index, or -1. */
+static long node_find(disc_t *d, uint64_t parent, const char *leaf)
+{
+  for (uint32_t i = d->bucket[hash(parent, leaf)]; i != 0; i = d->nodes[i - 1].hnext) {
+    node_t *n = &d->nodes[i - 1];
+    if (n->parent == parent && n->leaf != NULL && strcasecmp(n->leaf, leaf) == 0)
+      return (long)(i - 1);
+  }
+  return -1;
+}
+
+static void unhash(disc_t *d, unsigned index)
+{
+  node_t   *n = &d->nodes[index];
+  uint32_t *p = &d->bucket[hash(n->parent, n->leaf)];
+
+  while (*p != 0) {
+    if (*p == index + 1) {
+      *p = n->hnext;
+      break;
+    }
+    p = &d->nodes[*p - 1].hnext;
+  }
+  n->hnext = 0;
+}
+
+static void rehash(disc_t *d, unsigned index)
+{
+  node_t   *n = &d->nodes[index];
+  uint32_t *b = &d->bucket[hash(n->parent, n->leaf)];
+
+  n->hnext = *b;
+  *b = index + 1;
+}
+
+/* With the lock: the node for leaf in parent, made if there is none, its
+ * attributes from o if given; its ino, or 0 with no memory. */
+static uint64_t node_get(disc_t *d, uint64_t parent, const char *leaf, const sfs_obj_t *o)
+{
+  long    i = node_find(d, parent, leaf);
+  node_t *n;
+
+  if (i < 0) {
+    char *copy = malloc(strlen(leaf) + 1);
+    if (copy == NULL)
+      return 0;
+    strcpy(copy, leaf);
+    if (d->nnodes == d->room) {
+      unsigned room = d->room == 0 ? 64 : d->room * 2;
+      node_t  *more = realloc(d->nodes, room * sizeof *more);
+      if (more == NULL) {
+        free(copy);
+        return 0;
+      }
+      d->nodes = more;
+      d->room = room;
+    }
+    i = (long)d->nnodes++;
+    n = &d->nodes[i];
+    memset(n, 0, sizeof *n);
+    n->parent = parent;
+    n->leaf = copy;
+    rehash(d, (unsigned)i);
+  }
+  n = &d->nodes[i];
+  if (o != NULL) {
+    n->obj = *o;
+    n->have = true;
+    n->at = sfs_now_cs();
+  }
+  return (uint64_t)i + 1;
+}
+
+static node_t *node_of(disc_t *d, uint64_t ino)
+{
+  return ino >= 1 && ino <= d->nnodes ? &d->nodes[ino - 1] : NULL;
+}
+
+/* With the lock: the wire name of ino ("Share.Dir.File"). */
+static bool path_of(disc_t *d, uint64_t ino, char *out, size_t size)
+{
+  const char *leaves[DEPTH_MOST];
+  unsigned    n = 0;
+  size_t      at;
+
+  while (ino != ROOT_INO) {
+    node_t *nd = node_of(d, ino);
+    if (nd == NULL || n == DEPTH_MOST)
+      return false;
+    leaves[n++] = nd->leaf;
+    ino = nd->parent;
+  }
+  at = (size_t)snprintf(out, size, "%s", d->share);
+  while (n > 0) {
+    at += (size_t)snprintf(out + at, at < size ? size - at : 0, ".%s", leaves[--n]);
+  }
+  return at < size;
+}
+
+static void forget_attrs(disc_t *d, uint64_t ino)
+{
+  node_t *n;
+
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    n->have = false;
+    if (n->parent != 0 && (n = node_of(d, n->parent)) != NULL)
+      n->have = false;
+  }
+  mtx_unlock(&d->lock);
+}
+
+static void free_listing(node_t *n)
+{
+  for (unsigned i = 0; i < n->nents; i++)
+    free(n->ents[i].name);
+  free(n->ents);
+  n->ents = NULL;
+  n->nents = 0;
+}
+
+static void attr_of(const sfs_obj_t *o, vfs_attr_t *a)
+{
+  memset(a, 0, sizeof *a);
+  a->kind = o->type == 2 ? VFS_DIRECTORY : o->type == 0 ? VFS_NOT_FOUND : VFS_FILE;
+  a->access = o->attr & 0xFFu;
+  a->load = o->load;
+  a->exec = o->exec;
+  a->size = o->type == 2 ? 0 : o->length;
+}
+
+/* --- the driver ------------------------------------------------------------------ */
+
+static _kernel_oserror *c_lookup(void *disc, uint64_t dir, const char *name, uint64_t *ino)
+{
+  disc_t   *d = disc;
+  char      path[PATH_MOST];
+  sfs_conn_t c;
+  sfs_obj_t o;
+  long      i;
+  int       e;
+
+  *ino = 0;
+  mtx_lock(&d->lock);
+  i = node_find(d, dir, name);
+  if (i >= 0 && d->nodes[i].have && sfs_now_cs() - d->nodes[i].at < FRESH_CS) {
+    if (d->nodes[i].obj.type != 0)
+      *ino = (uint64_t)i + 1;
+    mtx_unlock(&d->lock);
+    return NULL;
+  }
+  if (!path_of(d, dir, path, sizeof path - strlen(name) - 2)) {
+    mtx_unlock(&d->lock);
+    return &e_bad_name;
+  }
+  mtx_unlock(&d->lock);
+  strcat(path, ".");
+  strcat(path, name);
+  conn_for(d, &c);
+  if ((e = noted(d, sfs_c_info(&c, path, &o))) != 0)
+    return error_of(e);
+  mtx_lock(&d->lock);
+  if (o.type != 0)
+    *ino = node_get(d, dir, name, &o);
+  else if ((i = node_find(d, dir, name)) >= 0) {
+    d->nodes[i].obj = o;
+    d->nodes[i].have = true;
+    d->nodes[i].at = sfs_now_cs();
+  }
+  mtx_unlock(&d->lock);
+  return o.type != 0 && *ino == 0 ? &e_memory : NULL;
+}
+
+static _kernel_oserror *c_get_attr(void *disc, uint64_t ino, vfs_attr_t *attr)
+{
+  disc_t    *d = disc;
+  node_t    *n;
+  char       path[PATH_MOST];
+  sfs_conn_t c;
+  sfs_obj_t  o;
+  int        e;
+
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL) {
+    mtx_unlock(&d->lock);
+    return &e_not_found;
+  }
+  if (n->have && sfs_now_cs() - n->at < FRESH_CS) {
+    o = n->obj;
+    mtx_unlock(&d->lock);
+    if (o.type == 0)
+      return &e_not_found;
+    attr_of(&o, attr);
+    return NULL;
+  }
+  if (!path_of(d, ino, path, sizeof path)) {
+    mtx_unlock(&d->lock);
+    return &e_bad_name;
+  }
+  mtx_unlock(&d->lock);
+  conn_for(d, &c);
+  if ((e = noted(d, sfs_c_info(&c, path, &o))) != 0)
+    return error_of(e);
+  if (ino == ROOT_INO && o.type != 0)
+    o.type = 2;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    n->obj = o;
+    n->have = true;
+    n->at = sfs_now_cs();
+  }
+  mtx_unlock(&d->lock);
+  if (o.type == 0)
+    return &e_not_found;
+  attr_of(&o, attr);
+  return NULL;
+}
+
+static bool path_ino(disc_t *d, uint64_t ino, char *path, size_t size)
+{
+  bool ok;
+
+  mtx_lock(&d->lock);
+  ok = path_of(d, ino, path, size);
+  mtx_unlock(&d->lock);
+  return ok;
+}
+
+static _kernel_oserror *transient(disc_t *d, uint64_t ino, bool write, open_t *f, bool *own);
+
+static _kernel_oserror *c_set_attr(void *disc, uint64_t ino, const vfs_attr_t *attr)
+{
+  disc_t    *d = disc;
+  char       path[PATH_MOST];
+  sfs_conn_t c;
+  sfs_obj_t  o;
+  int        e;
+
+  if (!path_ino(d, ino, path, sizeof path))
+    return &e_bad_name;
+  conn_for(d, &c);
+  if ((e = noted(d, sfs_c_info(&c, path, &o))) != 0)
+    return error_of(e);
+  if (o.type == 0)
+    return &e_not_found;
+  if (o.type != 2 && (o.load != attr->load || o.exec != attr->exec)) {
+    open_t           f;
+    bool             own = false;
+    _kernel_oserror *err = transient(d, ino, true, &f, &own);
+    if (err != NULL)
+      return err;
+    e = noted(d, sfs_c_set_loadexec(&c, f.handle, attr->load, attr->exec));
+    if (own)
+      (void)sfs_c_close(&c, f.handle);
+    if (e != 0)
+      return error_of(e);
+  }
+  if ((o.attr & 0xFFu) != (attr->access & 0xFFu) &&
+      (e = noted(d, sfs_c_access(&c, path, attr->access & 0xFFu))) != 0)
+    return error_of(e);
+  forget_attrs(d, ino);
+  return NULL;
+}
+
+static _kernel_oserror *c_create(void *disc, uint64_t dir, const char *name,
+                                 const vfs_attr_t *attr, uint64_t *ino)
+{
+  disc_t    *d = disc;
+  char       path[PATH_MOST];
+  sfs_conn_t c;
+  sfs_obj_t  o;
+  uint32_t   h;
+  int        e;
+
+  *ino = 0;
+  if (!path_ino(d, dir, path, sizeof path - strlen(name) - 2))
+    return &e_bad_name;
+  strcat(path, ".");
+  strcat(path, name);
+  conn_for(d, &c);
+  if (attr->kind == VFS_DIRECTORY) {
+    if ((e = noted(d, sfs_c_mkdir(&c, path))) != 0)
+      return error_of(e);
+  } else {
+    if ((e = noted(d, sfs_c_open(&c, path, SFS_OPEN_CREATE, &h, &o))) != 0)
+      return error_of(e);
+    e = noted(d, sfs_c_set_loadexec(&c, h, attr->load, attr->exec));
+    (void)sfs_c_close(&c, h);
+    if (e != 0)
+      return error_of(e);
+  }
+  mtx_lock(&d->lock);
+  *ino = node_get(d, dir, name, NULL);
+  if (*ino != 0) {
+    node_t *n = node_of(d, *ino);
+    n->have = false;
+    free_listing(n);
+  }
+  if (node_of(d, dir) != NULL)
+    node_of(d, dir)->have = false;
+  mtx_unlock(&d->lock);
+  return *ino == 0 ? &e_memory : NULL;
+}
+
+static _kernel_oserror *c_remove(void *disc, uint64_t dir, const char *name, uint64_t ino)
+{
+  disc_t    *d = disc;
+  char       path[PATH_MOST];
+  sfs_conn_t c;
+  int        e;
+
+  (void)dir;
+  (void)name;
+  if (!path_ino(d, ino, path, sizeof path))
+    return &e_bad_name;
+  conn_for(d, &c);
+  if ((e = noted(d, sfs_c_delete(&c, path))) != 0)
+    return error_of(e);
+  mtx_lock(&d->lock);
+  {
+    node_t *n = node_of(d, ino);
+    if (n != NULL) {
+      n->obj.type = 0;
+      n->have = true;
+      n->at = sfs_now_cs();
+      free_listing(n);
+    }
+  }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_rename(void *disc, uint64_t ino, uint64_t from_dir, const char *from,
+                                 uint64_t to_dir, const char *to)
+{
+  disc_t    *d = disc;
+  char       a[PATH_MOST], b[PATH_MOST];
+  sfs_conn_t c;
+  int        e;
+
+  (void)from_dir;
+  (void)from;
+  if (!path_ino(d, ino, a, sizeof a) || !path_ino(d, to_dir, b, sizeof b - strlen(to) - 2))
+    return &e_bad_name;
+  strcat(b, ".");
+  strcat(b, to);
+  conn_for(d, &c);
+  if ((e = noted(d, sfs_c_rename(&c, a, b))) != 0)
+    return error_of(e);
+  mtx_lock(&d->lock);
+  {
+    node_t *n = node_of(d, ino);
+    char   *copy = malloc(strlen(to) + 1);
+    if (n != NULL && copy != NULL) {
+      long old = node_find(d, to_dir, to);       /* a node left over from before */
+      if (old >= 0 && (uint64_t)old + 1 != ino) {
+        unhash(d, (unsigned)old);
+        free(d->nodes[old].leaf);
+        d->nodes[old].leaf = NULL;
+      }
+      unhash(d, (unsigned)(ino - 1));
+      free(n->leaf);
+      strcpy(copy, to);
+      n->leaf = copy;
+      n->parent = to_dir;
+      n->have = false;
+      rehash(d, (unsigned)(ino - 1));
+    } else
+      free(copy);
+  }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static bool listed(void *ctx, const char *name, const sfs_obj_t *o)
+{
+  node_t *n = ctx;
+  dent_t *more;
+  char   *copy;
+
+  if ((n->nents & 63u) == 0) {
+    if ((more = realloc(n->ents, (n->nents + 64) * sizeof *more)) == NULL)
+      return false;
+    n->ents = more;
+  }
+  if ((copy = malloc(strlen(name) + 1)) == NULL)
+    return false;
+  strcpy(copy, name);
+  n->ents[n->nents].name = copy;
+  n->ents[n->nents].obj = *o;
+  n->nents++;
+  return true;
+}
+
+/* A directory's entries are read from the server when the walk starts
+ * (index 0), and the rest of the walk is given from that listing; each
+ * entry's attributes are kept with its node for the lookups that follow. */
+static _kernel_oserror *c_read_dir(void *disc, uint64_t dir, uint64_t *index, vfs_entry_t *entry,
+                                   bool *end)
+{
+  disc_t *d = disc;
+  node_t *n;
+
+  *end = false;
+  if (*index == 0) {
+    char       path[PATH_MOST];
+    sfs_conn_t c;
+    node_t     fresh;
+    int        e;
+
+    if (!path_ino(d, dir, path, sizeof path))
+      return &e_bad_name;
+    memset(&fresh, 0, sizeof fresh);
+    conn_for(d, &c);
+    if ((e = noted(d, sfs_c_list(&c, path, listed, &fresh))) != 0) {
+      free_listing(&fresh);
+      return error_of(e);
+    }
+    mtx_lock(&d->lock);
+    if ((n = node_of(d, dir)) == NULL) {
+      mtx_unlock(&d->lock);
+      free_listing(&fresh);
+      return &e_not_found;
+    }
+    free_listing(n);
+    n->ents = fresh.ents;
+    n->nents = fresh.nents;
+    /* node_get may move the nodes (realloc): the listing is its own. */
+    for (unsigned i = 0; i < fresh.nents; i++)
+      (void)node_get(d, dir, fresh.ents[i].name, &fresh.ents[i].obj);
+    mtx_unlock(&d->lock);
+  }
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, dir)) == NULL || *index >= n->nents) {
+    mtx_unlock(&d->lock);
+    *end = true;
+    return NULL;
+  }
+  attr_of(&n->ents[*index].obj, &entry->attr);
+  snprintf(entry->name, sizeof entry->name, "%s", n->ents[*index].name);
+  mtx_unlock(&d->lock);
+  (*index)++;
+  return NULL;
+}
+
+static _kernel_oserror *c_open(void *disc, uint64_t ino, unsigned flags, const char *special,
+                               void **data)
+{
+  disc_t    *d = disc;
+  char       path[PATH_MOST];
+  sfs_conn_t c;
+  sfs_obj_t  o;
+  open_t    *f;
+  int        e;
+
+  (void)special;
+  *data = NULL;
+  if ((flags & VFS_OPEN_PATH) != 0)
+    return NULL;
+  if (!path_ino(d, ino, path, sizeof path))
+    return &e_bad_name;
+  if ((f = malloc(sizeof *f)) == NULL)
+    return &e_memory;
+  f->write = (flags & VFS_OPEN_WRITE) != 0;
+  conn_for(d, &c);
+  if ((e = noted(d, sfs_c_open(&c, path, f->write ? SFS_OPEN_UPDATE : SFS_OPEN_READ, &f->handle,
+                               &o))) != 0) {
+    free(f);
+    /* A directory has no data to open: nothing to give read and write. */
+    return e == SFS_EISDIR ? NULL : error_of(e);
+  }
+  if (o.type == 2) {
+    (void)sfs_c_close(&c, f->handle);
+    free(f);
+    return NULL;
+  }
+  *data = f;
+  mtx_lock(&d->lock);
+  {
+    node_t *n = node_of(d, ino);
+    if (n != NULL && (!n->fh_open || (f->write && !n->fh_write))) {
+      n->fh = f->handle;
+      n->fh_open = true;
+      n->fh_write = f->write;
+    }
+  }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static void c_close(void *disc, uint64_t ino, void *data)
+{
+  disc_t    *d = disc;
+  open_t    *f = data;
+  sfs_conn_t c;
+
+  if (f == NULL)
+    return;
+  mtx_lock(&d->lock);
+  {
+    node_t *n = node_of(d, ino);
+    if (n != NULL && n->fh_open && n->fh == f->handle)
+      n->fh_open = false;
+  }
+  mtx_unlock(&d->lock);
+  conn_for(d, &c);
+  (void)noted(d, sfs_c_close(&c, f->handle));
+  if (f->write)
+    forget_attrs(d, ino);
+  free(f);
+}
+
+/* A file read or written with no open of its own (data NULL: the
+ * kernel's cache writing back, or reading ahead): the handle this machine
+ * already has open on it if there is one (a second open for update would
+ * be refused by the server's FileSwitch as "File open"), else one opened
+ * for the call, *own then true. */
+static _kernel_oserror *transient(disc_t *d, uint64_t ino, bool write, open_t *f, bool *own)
+{
+  char       path[PATH_MOST];
+  sfs_conn_t c;
+  sfs_obj_t  o;
+  node_t    *n;
+
+  *own = false;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL && n->fh_open && (n->fh_write || !write)) {
+    f->handle = n->fh;
+    f->write = n->fh_write;
+    mtx_unlock(&d->lock);
+    return NULL;
+  }
+  if (!path_of(d, ino, path, sizeof path)) {
+    mtx_unlock(&d->lock);
+    return &e_bad_name;
+  }
+  mtx_unlock(&d->lock);
+  conn_for(d, &c);
+  f->write = write;
+  *own = true;
+  return error_of(noted(d, sfs_c_open(&c, path, write ? SFS_OPEN_UPDATE : SFS_OPEN_READ,
+                                      &f->handle, &o)));
+}
+
+static _kernel_oserror *c_read(void *disc, uint64_t ino, void *data, uint64_t offset,
+                               void *buffer, uint64_t length, uint64_t *done)
+{
+  disc_t          *d = disc;
+  open_t          *f = data, once;
+  sfs_conn_t       c;
+  uint32_t         got = 0;
+  bool             own = false;
+  _kernel_oserror *e;
+
+  *done = 0;
+  if (length == 0)
+    return NULL;
+  if (offset >= 0xFFFFFFFFull)
+    return &e_too_big;
+  if (length > 0xFFFFFFFFull - offset)
+    length = 0xFFFFFFFFull - offset;
+  if (f == NULL) {
+    if ((e = transient(d, ino, false, &once, &own)) != NULL)
+      return e;
+    f = &once;
+  }
+  conn_for(d, &c);
+  e = error_of(noted(d, sfs_c_read_some(&c, f->handle, (uint32_t)offset, buffer, (uint32_t)length,
+                                        &got)));
+  *done = got;
+  if (own)
+    (void)sfs_c_close(&c, once.handle);
+  return e;
+}
+
+static _kernel_oserror *c_write(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                const void *buffer, uint64_t length)
+{
+  disc_t          *d = disc;
+  open_t          *f = data, once;
+  sfs_conn_t       c;
+  bool             own = false;
+  _kernel_oserror *e;
+
+  if (length == 0)
+    return NULL;
+  if (offset + length > 0xFFFFFFFFull)
+    return &e_too_big;
+  if (f == NULL) {
+    if ((e = transient(d, ino, true, &once, &own)) != NULL)
+      return e;
+    f = &once;
+  }
+  conn_for(d, &c);
+  e = error_of(noted(d, sfs_c_write(&c, f->handle, (uint32_t)offset, buffer, (uint32_t)length)));
+  if (own)
+    (void)sfs_c_close(&c, once.handle);
+  forget_attrs(d, ino);
+  return e;
+}
+
+static _kernel_oserror *c_truncate(void *disc, uint64_t ino, uint64_t size)
+{
+  disc_t          *d = disc;
+  open_t           once;
+  sfs_conn_t       c;
+  bool             own = false;
+  _kernel_oserror *e;
+
+  if (size > 0xFFFFFFFFull)
+    return &e_too_big;
+  if ((e = transient(d, ino, true, &once, &own)) != NULL)
+    return e;
+  conn_for(d, &c);
+  e = error_of(noted(d, sfs_c_set_length(&c, once.handle, (uint32_t)size)));
+  if (own)
+    (void)sfs_c_close(&c, once.handle);
+  forget_attrs(d, ino);
+  return e;
+}
+
+static _kernel_oserror *c_space(void *disc, uint64_t *free_bytes, uint64_t *size)
+{
+  disc_t    *d = disc;
+  sfs_conn_t c;
+
+  conn_for(d, &c);
+  return error_of(noted(d, sfs_c_free(&c, d->share, free_bytes, size)));
+}
+
+static void c_forget(void *disc, uint64_t ino)
+{
+  (void)disc;
+  (void)ino;
+}
+
+static _kernel_oserror *c_dismount(void *disc);
+
+static const vfs_driver_t driver = {
+  VFS_DRIVER_VERSION, VFS_DRIVER_DISC_OPS, "ShareFS", "ShareFS", SFS_FS_NUMBER,
+  c_lookup, c_get_attr, c_set_attr, c_create, c_remove, c_rename,
+  c_read_dir, c_read, c_write, c_truncate, c_space, c_forget,
+  c_open, c_close,
+  NULL, NULL, NULL,
+  NULL, NULL, NULL, NULL,
+  c_dismount, NULL,
+  NULL, NULL
+};
+
+static bool driver_added;
+
+/* --- mounting -------------------------------------------------------------------- */
+
+static void disc_free(disc_t *d)
+{
+  for (unsigned i = 0; i < d->nnodes; i++) {
+    free(d->nodes[i].leaf);
+    free_listing(&d->nodes[i]);
+  }
+  free(d->nodes);
+  mtx_destroy(&d->lock);
+  memset(d, 0, sizeof *d);
+}
+
+/* A disc name the VFS takes (1 to 31 characters, none of space . : $ / &
+ * @ ^ % \ # *), from the share's. */
+static void disc_name(const char *share, char *out, size_t size)
+{
+  size_t n = 0;
+
+  for (const char *p = share; *p != '\0' && n + 1 < size && n < 28; p++)
+    out[n++] = strchr(" .:$/&@^%\\#*\"|", *p) != NULL || (unsigned char)*p < ' ' ? '_' : *p;
+  out[n] = '\0';
+  if (n == 0)
+    snprintf(out, size, "Share");
+}
+
+static bool name_taken(const char *name)
+{
+  for (unsigned i = 0; i < CLIENT_DISCS; i++)
+    if (discs[i].used && strcasecmp(discs[i].name, name) == 0)
+      return true;
+  return false;
+}
+
+_kernel_oserror *clientfs_mount(uint32_t addr, const char *share, char *name_out, size_t size)
+{
+  disc_t          *d = NULL;
+  sfs_conn_t       c;
+  sfs_obj_t        o;
+  char             base[32], name[32];
+  long             mount = 0;
+  int              e;
+  _kernel_oserror *err;
+
+  if (!driver_added) {
+    if ((err = _swix(OS_VFS, _INR(0, 1), (long)VFS_AddDriver, &driver)) != NULL)
+      return err;
+    driver_added = true;
+  }
+  if (share[0] == '\0' || strlen(share) >= sizeof d->share || strchr(share, '.') != NULL)
+    return &e_bad_name;
+  /* Mounted already: the same disc again. */
+  discs_lock();
+  for (unsigned i = 0; i < CLIENT_DISCS; i++)
+    if (discs[i].used && discs[i].addr == addr && strcasecmp(discs[i].share, share) == 0) {
+      snprintf(name_out, size, "%s", discs[i].name);
+      discs_unlock();
+      return NULL;
+    }
+  discs_unlock();
+  if (!sharefs_net_up())
+    return &e_gone;
+  /* The share's root must answer as a directory (and, protected, after
+   * Access+: EACCES says so). */
+  sfs_conn_init(&c, addr, NULL);
+  if ((e = sfs_c_info(&c, share, &o)) != 0)
+    return error_of(e);
+  if (o.type == 0)
+    return &e_not_found;
+  disc_name(share, base, sizeof base);
+  discs_lock();
+  snprintf(name, sizeof name, "%s", base);
+  for (unsigned k = 2; name_taken(name) && k < 100; k++)
+    snprintf(name, sizeof name, "%s_%u", base, k);
+  for (unsigned i = 0; i < CLIENT_DISCS && d == NULL; i++)
+    if (!discs[i].used) {
+      d = &discs[i];
+      memset(d, 0, sizeof *d);
+      d->used = true;
+    }
+  discs_unlock();
+  if (d == NULL)
+    return &e_discs;
+  mtx_init(&d->lock, mtx_plain);
+  snprintf(d->name, sizeof d->name, "%s", name);
+  snprintf(d->share, sizeof d->share, "%s", share);
+  d->addr = addr;
+  d->conn = c;
+  o.type = 2;
+  mtx_lock(&d->lock);
+  if (node_get(d, 0, "$", &o) != ROOT_INO) {
+    mtx_unlock(&d->lock);
+    discs_lock();
+    disc_free(d);
+    discs_unlock();
+    return &e_memory;
+  }
+  mtx_unlock(&d->lock);
+  err = _swix(OS_VFS, _INR(0, 7) | _OUT(0), (long)VFS_Mount, &driver, d, "ShareFS",
+              (long)SFS_FS_NUMBER, d->name, (uint64_t)ROOT_INO, 0L, &mount);
+  if (err != NULL) {
+    sfs_log(0, "%s could not be mounted as ShareFS::%s: %s", share, d->name, err->errmess);
+    discs_lock();
+    disc_free(d);
+    discs_unlock();
+    return err;
+  }
+  d->mount = (void *)(uintptr_t)mount;
+  sfs_log(0, "%s on %u.%u.%u.%u mounted as ShareFS::%s", share, (unsigned)(addr >> 24),
+          (unsigned)(addr >> 16 & 255), (unsigned)(addr >> 8 & 255), (unsigned)(addr & 255),
+          d->name);
+  snprintf(name_out, size, "%s", d->name);
+  return NULL;
+}
+
+static disc_t *disc_named(const char *name)
+{
+  if (strncasecmp(name, "ShareFS::", 9) == 0)
+    name += 9;
+  for (unsigned i = 0; i < CLIENT_DISCS; i++)
+    if (discs[i].used && discs[i].mount != NULL) {
+      size_t n = strlen(discs[i].name);
+      if (strncasecmp(discs[i].name, name, n) == 0 && (name[n] == '\0' || name[n] == '.'))
+        return &discs[i];
+    }
+  return NULL;
+}
+
+/* The VFS's Dismount (OS_VFS 52) and ours: refused while anything uses
+ * the disc; then Service_DiscDismounted, as FatFS and NTFS do. */
+static _kernel_oserror *c_dismount(void *disc)
+{
+  disc_t          *d = disc;
+  char             full[48];
+  _kernel_oserror *e;
+
+  discs_lock();
+  if (!d->used || d->mount == NULL || d->dismounting) {
+    discs_unlock();
+    return &e_no_disc;
+  }
+  d->dismounting = true;
+  discs_unlock();
+  if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, d->mount)) != NULL) {
+    d->dismounting = false;
+    return e;
+  }
+  snprintf(full, sizeof full, "ShareFS::%s", d->name);
+  sfs_log(0, "%s dismounted", full);
+  discs_lock();
+  disc_free(d);
+  discs_unlock();
+  (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_DiscDismounted, full);
+  return NULL;
+}
+
+_kernel_oserror *clientfs_dismount(const char *name)
+{
+  disc_t *d;
+
+  discs_lock();
+  d = disc_named(name);
+  discs_unlock();
+  return d == NULL ? &e_no_disc : c_dismount(d);
+}
+
+/* Every disc let go of, for the module's end: refused (and the module
+ * kept) while one is in use. */
+_kernel_oserror *clientfs_final(void)
+{
+  _kernel_oserror *e;
+
+  for (unsigned i = 0; i < CLIENT_DISCS; i++)
+    if (discs[i].used && discs[i].mount != NULL && (e = c_dismount(&discs[i])) != NULL)
+      return e;
+  if (driver_added) {
+    if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &driver)) != NULL)
+      return e;
+    driver_added = false;
+  }
+  return NULL;
+}
+
+bool clientfs_at(unsigned i, client_disc_t *out)
+{
+  unsigned n = 0;
+  bool     found = false;
+
+  discs_lock();
+  for (unsigned j = 0; j < CLIENT_DISCS && !found; j++)
+    if (discs[j].used && discs[j].mount != NULL && n++ == i) {
+      memset(out, 0, sizeof *out);
+      snprintf(out->name, sizeof out->name, "%s", discs[j].name);
+      snprintf(out->share, sizeof out->share, "%s", discs[j].share);
+      out->addr = discs[j].addr;
+      out->gone = discs[j].gone;
+      out->requests = discs[j].requests;
+      out->timeouts = discs[j].timeouts;
+      found = true;
+    }
+  discs_unlock();
+  return found;
+}
+
+/* Whether the disc's machine answers now (one RFIND of its root, quick if
+ * it is gone already): its gone state brought up to date. */
+_kernel_oserror *clientfs_check(const char *name, bool *gone)
+{
+  disc_t    *d;
+  sfs_conn_t c;
+  sfs_obj_t  o;
+  char       share[64];
+
+  discs_lock();
+  d = disc_named(name);
+  if (d != NULL) {
+    conn_for(d, &c);
+    snprintf(share, sizeof share, "%s", d->share);
+  }
+  discs_unlock();
+  if (d == NULL)
+    return &e_no_disc;
+  c.retries = 0;
+  c.rpc_ms = d->gone ? 600 : 1500;
+  (void)noted(d, sfs_c_info(&c, share, &o));
+  *gone = d->gone;
+  return NULL;
+}

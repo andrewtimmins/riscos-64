@@ -25,7 +25,7 @@ BIN       := $(TOOLS)/work/bin
 KERNELLIB := ../../Lib/KernelLib
 WORK      := work
 OBJ       := $(WORK)/o
-SOURCES   := module server proto fsriscos client selftest
+SOURCES   := module server proto fsriscos client clientfs sfsclient free selftest
 OBJECTS   := $(OBJ)/ShareFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
              $(OBJ)/resources.s.o
 
@@ -58,7 +58,7 @@ $(OBJ)/ShareFSHdr.s $(OBJ)/ShareFSHdr.h &: cmhg/ShareFSHdr VersionNum | tools li
 $(OBJ)/ShareFSHdr.o: $(OBJ)/ShareFSHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% $(OBJ)/ShareFSHdr.h h/sfs h/sfsmodule | libraries headers
+$(OBJ)/%.o: c/% $(OBJ)/ShareFSHdr.h h/sfs h/sfsmodule h/sfsclient | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 RES_NAME  := ShareFS
