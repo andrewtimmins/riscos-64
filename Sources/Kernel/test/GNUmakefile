@@ -76,6 +76,29 @@ $(OBJ)/testsmp.o: c/testsmp $(OBJ)/TestSMPHdr.h | libraries
 $(OBJ)/testpdriver.o: c/testpdriver $(OBJ)/TestPDriverHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# The FP/SIMD claim test's register patterns, shared with the kernel's
+# self-test (Kernel s.testsimd): in TestSMP and TestProg.
+$(OBJ)/testsimd.o: ../s/testsimd
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x assembler-with-cpp -c -o $@ $<
+
+# *SIMDBench: the harness, and its vector half, which alone is built
+# without -mgeneral-regs-only (Doc.Plans.KernelSIMD, 4).
+# With Desktop.Wimp's compositor rows (c.surfacev), to time and check them.
+$(OBJ)/surfacev.h: ../../Desktop/Wimp/h/surfacev
+	@mkdir -p $(OBJ)
+	ln -sf "$$(pwd)/$<" $@
+
+$(OBJ)/bench.o: c/bench $(OBJ)/surfacev.h | libraries
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+$(OBJ)/surfacev.o: ../../Desktop/Wimp/c/surfacev $(OBJ)/surfacev.h | libraries
+	$(CC) $(filter-out -mgeneral-regs-only -mstrict-align,$(CFLAGS)) -x c -c -o $@ $<
+
+$(OBJ)/benchv.o: c/benchv | libraries
+	@mkdir -p $(OBJ)
+	$(CC) $(filter-out -mgeneral-regs-only -mstrict-align,$(CFLAGS)) -x c -c -o $@ $<
+
 $(OBJ)/testfs.o: c/testfs $(OBJ)/TestFSHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
@@ -101,8 +124,8 @@ $(OBJ)/testprog.o: c/testprog $(OBJ)/testswis.h | libraries
 # st_load and st_access, TIME_ACTIVE, timerfd_settime_ns, thrd_os_id),
 # and on musl those names mean Linux's blocks: 79 errors, and a port
 # would be a rewrite that tested something else.
-$(WORK)/TestProg: $(OBJ)/testprog.o $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/testprog.o \
+$(WORK)/TestProg: $(OBJ)/testprog.o $(OBJ)/testsimd.o $(PROGRAM_LD) $(LIBRARIES)
+	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/testprog.o $(OBJ)/testsimd.o \
 	      $(LIBRARIES) $(LIBGCC)
 
 # TestLegacy carries TestProg and a copy of TestSMP as files, typed by
@@ -228,9 +251,10 @@ $(WORK)/!Sprites,ff9: Resources/Apps/mksprites
 	@mkdir -p $(WORK)
 	python3 $< $@
 
-$(WORK)/TestSMP.elf: $(OBJ)/TestSMPHdr.o $(OBJ)/testsmp.o $(TOOLS)/mk/module.ld $(LIBRARIES)
+$(WORK)/TestSMP.elf: $(OBJ)/TestSMPHdr.o $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o \
+                     $(OBJ)/benchv.o $(OBJ)/surfacev.o $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJ)/TestSMPHdr.o \
-	      $(OBJ)/testsmp.o $(LIBRARIES) $(LIBGCC)
+	      $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o $(OBJ)/benchv.o $(OBJ)/surfacev.o $(LIBRARIES) $(LIBGCC)
 
 # TestPDriver, only ever a file in TestLegacy (above), never a ROM module:
 # a printer driver's chunk in the ROM would tell every program there is a

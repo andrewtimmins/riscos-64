@@ -32,7 +32,7 @@ OBJ      := $(WORK)/o
 # MessageTrans): it calls nothing but itself, so standard C, built on it,
 # never becomes something it needs.  The one exception is main, which
 # only a runnable module's start entry (c.modstart) calls.
-OS_SOURCES := swi kernel swix modbadswi modstart resourcefiles messages
+OS_SOURCES := swi kernel swix modbadswi modstart resourcefiles messages simd
 OS_OBJECTS := $(addprefix $(OBJ)/,$(addsuffix .o,$(OS_SOURCES)))
 OS_ALLOWED := main
 
