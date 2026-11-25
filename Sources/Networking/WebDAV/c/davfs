@@ -1,0 +1,1984 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* davfs.c: WebDAV:: as a filing system on the VFS (storage-linux-style-
+ * vfs; Doc.Plans.FileSharing 5a), made as ShareFS's client half is
+ * (Networking.ShareFS c.clientfs): a format driver whose "disc" is a
+ * collection on a WebDAV server (RFC 4918), one VFS mount each.
+ *
+ *   - Names.  The protocol has paths, the VFS numbers: each ino given out
+ *     keeps its directory's ino and its name, both the RISC OS name and
+ *     the server's.  A server name "Report,fff" is the RISC OS file
+ *     Report of type &FFF; one with no ,xxx takes its type from its
+ *     extension (MimeMap), &FFF with none.  "." and "/" swap, as NFS and
+ *     SMB clients do.  A file made here is named with ,xxx unless its
+ *     extension already says its type, or it is text with no extension.
+ *   - Listings.  A directory is read with one PROPFIND of depth 1, kept
+ *     five seconds, and lookups answer from it.  Not
+ *     VFS_DRIVER_NAME_CACHE: the files change on the server.
+ *   - Files in use are cached, in the person's own cache directory
+ *     (<Users$Home>.Cache.WebDAV.<disc>, made by the person who mounted
+ *     the disc, so theirs), at most davfs_cache_limit bytes of files not
+ *     in use.  Opening a file fetches it (GET) unless the cached copy's
+ *     ETag is the server's; writes go to the cached copy; a second after
+ *     the last writer closes, the module's worker sends it back (PUT),
+ *     so a program saving never waits for the network.  Large files
+ *     opened only to read are not fetched whole: reads ask for ranges
+ *     (GET with Range), 256 KB at a time.
+ *   - Requests are made on the caller's thread for what it waits for
+ *     anyway (listings, opening), on the worker for write-back; each has
+ *     its own connection, so browsing never waits behind an upload. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+#include "vfs.h"
+
+#include "dav.h"
+
+#define ROOT_INO      1u
+#define FRESH_CS      500ul           /* a listing or a find, kept this long */
+#define SETTLE_CS     100ul           /* written, then quiet this long, then sent */
+#define RETRY_CS      1000ul          /* a failed write-back, tried again after */
+#define BUCKETS       256u
+#define PATH_MOST     2048u
+#define DEPTH_MOST    64u
+#define STREAM_MIN    (4u << 20)      /* opened to read, at least this: by ranges */
+#define WINDOW        (256u << 10)
+#define BOUNCE        65536u
+#define CACHE_DEFAULT (512ull << 20)
+
+enum { C_NONE, C_VALID, C_DIRTY };
+
+typedef struct {
+  char      *wire;                    /* the server's name */
+  char      *name;                    /* RISC OS's */
+  dav_prop_t prop;
+} dent_t;
+
+typedef struct {
+  uint64_t      parent;               /* 0 for the root */
+  char         *leaf;                 /* RISC OS name */
+  char         *wire;                 /* the server's name (NULL for the root) */
+  uint32_t      hnext;
+  bool          have;                 /* the attributes below are what the server said */
+  unsigned long at;
+  bool          exists, dir;
+  uint64_t      size;
+  uint32_t      load, exec;
+  char          etag[96];
+  dent_t       *ents;                 /* a directory's last listing */
+  unsigned      nents;
+  unsigned long listed_at;
+  /* the cached copy */
+  int           cache;                /* C_ */
+  char          cache_etag[96];
+  void         *cnode, *cfile;        /* its VFS node and open file */
+  uint64_t      csize;
+  unsigned      opens, writers;
+  unsigned long dirty_at, used_at, retry_at;
+  unsigned      gen;                  /* bumped by every write */
+  bool          uploading;
+} node_t;
+
+typedef struct {
+  bool     write;
+  bool     stream;
+  uint8_t *win;                       /* the range window, streaming */
+  uint64_t win_at;
+  size_t   win_len;
+} open_t;
+
+typedef struct {
+  bool          used;
+  bool          gone;
+  bool          dismounting;
+  char          name[32];
+  char          url[600];
+  void         *mount;
+  http_conn_t   fg, bg;               /* the caller's requests; the worker's */
+  mtx_t         fg_lock, bg_lock;
+  mtx_t         lock;                 /* the nodes; never held over a request */
+  node_t       *nodes;
+  unsigned      nnodes, room;
+  uint32_t      bucket[BUCKETS];
+  void         *cachedir;             /* the VFS node of the cache directory */
+  char          cachepath[256];
+  uint64_t      cache_bytes;
+  bool          have_quota;
+  uint64_t      quota_free, quota_used;
+  char          last_error[96];
+  uint8_t      *bounce;
+} disc_t;
+
+static disc_t        discs[DAV_DISCS];
+static volatile int  discs_held;
+static uint64_t      cache_limit = CACHE_DEFAULT;
+static bool          driver_added;
+
+static void discs_lock(void)
+{
+  while (__atomic_exchange_n(&discs_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void discs_unlock(void)
+{
+  __atomic_store_n(&discs_held, 0, __ATOMIC_RELEASE);
+}
+
+void davfs_set_cache_limit(uint64_t bytes)
+{
+  cache_limit = bytes;
+}
+
+uint64_t davfs_cache_limit(void)
+{
+  return cache_limit;
+}
+
+/* --- errors -------------------------------------------------------------------- */
+
+#define E(code) (0x10000 + (int)DAV_FS_NUMBER * 256 + (code))
+
+static _kernel_oserror *e_not_found(void) { return dav_error(E(0xD6), "DAVNotFound:Not found", NULL); }
+static _kernel_oserror *e_bad_name(void)  { return dav_error(E(0xCC), "DAVBadName:Bad name", NULL); }
+static _kernel_oserror *e_memory(void)    { return dav_error(0x4B3, "DAVMem:WebDAV has no memory for that", NULL); }
+static _kernel_oserror *e_no_disc(void)   { return dav_error(0xD3, "DAVNoDisc:There is no WebDAV disc of that name mounted", NULL); }
+
+/* An HTTP status as a RISC OS error. */
+static _kernel_oserror *status_error(disc_t *d, const http_conn_t *c, const char *what)
+{
+  char text[160];
+
+  snprintf(d->last_error, sizeof d->last_error, "%s: %d %s", what, c->status, c->reason);
+  switch (c->status) {
+  case 401:
+  case 403: return dav_error(E(0xBD), "DAVDenied:The server refused that (access denied)", NULL);
+  case 404:
+  case 410: return e_not_found();
+  case 405: return dav_error(E(0xC4), "DAVExists:Already exists", NULL);
+  case 409: return dav_error(E(0xD6), "DAVConflict:The directory it goes in is not there", NULL);
+  case 412: return dav_error(E(0xC4), "DAVExists:Already exists", NULL);
+  case 423: return dav_error(E(0xC3), "DAVLocked:Locked on the server", NULL);
+  case 507: return dav_error(E(0xC6), "DAVFull:The server has no room for that", NULL);
+  case 413: return dav_error(E(0xC6), "DAVBig:The server refused a file that large", NULL);
+  }
+  snprintf(text, sizeof text, "%d %s", c->status, c->reason);
+  return dav_error(E(0xC7), "DAVStatus:The server said %0", text);
+}
+
+static _kernel_oserror *noted(disc_t *d, _kernel_oserror *e)
+{
+  if (e != NULL) {
+    snprintf(d->last_error, sizeof d->last_error, "%s", e->errmess);
+    if (!d->gone && (e->errnum & ~0xFFu) == 0x20E00) {
+      d->gone = true;
+      dav_log("WebDAV::%s has gone: %s", d->name, e->errmess);
+    }
+  } else if (d->gone) {
+    d->gone = false;
+    dav_log("WebDAV::%s is back", d->name);
+  }
+  return e;
+}
+
+/* --- names and types ----------------------------------------------------------- */
+
+static bool hex3(const char *s, unsigned *v)
+{
+  unsigned n = 0;
+
+  for (int i = 0; i < 3; i++) {
+    char ch = s[i];
+    n <<= 4;
+    if (ch >= '0' && ch <= '9') n |= (unsigned)(ch - '0');
+    else if (ch >= 'a' && ch <= 'f') n |= (unsigned)(ch - 'a' + 10);
+    else if (ch >= 'A' && ch <= 'F') n |= (unsigned)(ch - 'A' + 10);
+    else return false;
+  }
+  *v = n;
+  return s[3] == '\0';
+}
+
+/* The type MimeMap gives an extension, or -1. */
+static long type_of_ext(const char *ext)
+{
+  long type = -1;
+
+  if (ext == NULL || *ext == '\0' || strlen(ext) > 16)
+    return -1;
+  if (_swix(0x50B00 /* MimeMap_Translate */, _INR(0, 3) | _OUT(3), 3L, ext, 0L, 0L, &type) != NULL)
+    return -1;
+  return type;
+}
+
+/* The server's name -> RISC OS's name and its type. */
+static void from_wire(const char *wire, bool dir, char *name, size_t size, unsigned *type)
+{
+  size_t n = strlen(wire);
+  char  *dot;
+
+  snprintf(name, size, "%s", wire);
+  *type = 0xFFF;
+  if (!dir && n > 4 && name[n - 4] == ',' && hex3(name + n - 3, type))
+    name[n - 4] = '\0';
+  else if (!dir) {
+    long t;
+    dot = strrchr(name, '.');
+    if (dot != NULL && dot != name && (t = type_of_ext(dot + 1)) >= 0)
+      *type = (unsigned)t;
+    else if (dot != NULL && dot != name)
+      *type = 0xFFD;
+  }
+  for (char *p = name; *p != '\0'; p++)
+    if (*p == '.')
+      *p = '/';
+    else if (*p == '/')
+      *p = '.';
+}
+
+/* RISC OS's name and type -> the server's. */
+static void to_wire(const char *name, bool dir, unsigned type, char *wire, size_t size)
+{
+  char *dot;
+  long  t;
+
+  snprintf(wire, size, "%s", name);
+  for (char *p = wire; *p != '\0'; p++)
+    if (*p == '/')
+      *p = '.';
+  if (dir)
+    return;
+  dot = strrchr(wire, '.');
+  t = dot != NULL && dot != wire ? type_of_ext(dot + 1) : -1;
+  if ((t >= 0 && (unsigned)t == type) || (dot == NULL && type == 0xFFF))
+    return;
+  if (strlen(wire) + 5 < size)
+    snprintf(wire + strlen(wire), size - strlen(wire), ",%03x", type & 0xFFF);
+}
+
+/* RISC OS's time (cs since 1900) for seconds since 1970. */
+static void stamp(uint32_t *load, uint32_t *exec, unsigned type, int64_t secs, bool dir)
+{
+  uint64_t cs = secs >= 0 ? ((uint64_t)secs + 2208988800ull) * 100u : 0;
+
+  if (!dir)
+    *load = 0xFFF00000u | (type & 0xFFF) << 8 | (uint32_t)(cs >> 32 & 0xFF);
+  else
+    *load = 0xFFFFFD00u | (uint32_t)(cs >> 32 & 0xFF);
+  *exec = (uint32_t)cs;
+}
+
+/* --- nodes (as ShareFS's) ------------------------------------------------------ */
+
+static unsigned hash(uint64_t parent, const char *leaf)
+{
+  uint32_t h = (uint32_t)parent * 2654435761u;
+
+  for (; *leaf != '\0'; leaf++) {
+    char c = *leaf;
+    if (c >= 'A' && c <= 'Z')
+      c = (char)(c + 32);
+    h = h * 31u + (unsigned char)c;
+  }
+  return h % BUCKETS;
+}
+
+static long node_find(disc_t *d, uint64_t parent, const char *leaf)
+{
+  for (uint32_t i = d->bucket[hash(parent, leaf)]; i != 0; i = d->nodes[i - 1].hnext) {
+    node_t *n = &d->nodes[i - 1];
+    if (n->parent == parent && n->leaf != NULL && strcasecmp(n->leaf, leaf) == 0)
+      return (long)(i - 1);
+  }
+  return -1;
+}
+
+static void unhash(disc_t *d, unsigned index)
+{
+  node_t   *n = &d->nodes[index];
+  uint32_t *p = &d->bucket[hash(n->parent, n->leaf)];
+
+  while (*p != 0) {
+    if (*p == index + 1) {
+      *p = n->hnext;
+      break;
+    }
+    p = &d->nodes[*p - 1].hnext;
+  }
+  n->hnext = 0;
+}
+
+static void rehash(disc_t *d, unsigned index)
+{
+  node_t   *n = &d->nodes[index];
+  uint32_t *b = &d->bucket[hash(n->parent, n->leaf)];
+
+  n->hnext = *b;
+  *b = index + 1;
+}
+
+static char *dup(const char *s)
+{
+  char *c = malloc(strlen(s) + 1);
+
+  if (c != NULL)
+    strcpy(c, s);
+  return c;
+}
+
+static uint64_t node_get(disc_t *d, uint64_t parent, const char *leaf, const char *wire)
+{
+  long    i = node_find(d, parent, leaf);
+  node_t *n;
+
+  if (i < 0) {
+    char *l = dup(leaf), *w = wire != NULL ? dup(wire) : NULL;
+    if (l == NULL || (wire != NULL && w == NULL)) {
+      free(l);
+      free(w);
+      return 0;
+    }
+    if (d->nnodes == d->room) {
+      unsigned room = d->room == 0 ? 64 : d->room * 2;
+      node_t  *more = realloc(d->nodes, room * sizeof *more);
+      if (more == NULL) {
+        free(l);
+        free(w);
+        return 0;
+      }
+      d->nodes = more;
+      d->room = room;
+    }
+    i = (long)d->nnodes++;
+    n = &d->nodes[i];
+    memset(n, 0, sizeof *n);
+    n->parent = parent;
+    n->leaf = l;
+    n->wire = w;
+    rehash(d, (unsigned)i);
+  } else if (wire != NULL && (d->nodes[i].wire == NULL || strcmp(d->nodes[i].wire, wire) != 0)) {
+    char *w = dup(wire);
+    if (w != NULL) {
+      free(d->nodes[i].wire);
+      d->nodes[i].wire = w;
+    }
+  }
+  return (uint64_t)i + 1;
+}
+
+static node_t *node_of(disc_t *d, uint64_t ino)
+{
+  return ino >= 1 && ino <= d->nnodes ? &d->nodes[ino - 1] : NULL;
+}
+
+/* With the lock: the request path of ino, %-encoded, a directory's with
+ * its "/". */
+static bool path_of(disc_t *d, uint64_t ino, char *out, size_t size)
+{
+  const char *leaves[DEPTH_MOST];
+  unsigned    n = 0;
+  size_t      at;
+  bool        dir;
+  node_t     *nd = node_of(d, ino);
+
+  if (nd == NULL)
+    return false;
+  dir = ino == ROOT_INO || nd->dir;
+  while (ino != ROOT_INO) {
+    nd = node_of(d, ino);
+    if (nd == NULL || nd->wire == NULL || n == DEPTH_MOST)
+      return false;
+    leaves[n++] = nd->wire;
+    ino = nd->parent;
+  }
+  at = (size_t)snprintf(out, size, "%s", d->fg.base);
+  while (n > 0 && at < size) {
+    char enc[800];
+    http_encode(leaves[--n], enc, sizeof enc);
+    at += (size_t)snprintf(out + at, size - at, "%s%s", enc, n > 0 || dir ? "/" : "");
+  }
+  return at < size;
+}
+
+static bool path_ino(disc_t *d, uint64_t ino, char *out, size_t size)
+{
+  bool ok;
+
+  mtx_lock(&d->lock);
+  ok = path_of(d, ino, out, size);
+  mtx_unlock(&d->lock);
+  return ok;
+}
+
+static void free_listing(node_t *n)
+{
+  for (unsigned i = 0; i < n->nents; i++) {
+    free(n->ents[i].wire);
+    free(n->ents[i].name);
+  }
+  free(n->ents);
+  n->ents = NULL;
+  n->nents = 0;
+  n->listed_at = 0;
+}
+
+static void attr_of(disc_t *d, node_t *n, vfs_attr_t *a)
+{
+  (void)d;
+  memset(a, 0, sizeof *a);
+  a->kind = !n->exists ? VFS_NOT_FOUND : n->dir ? VFS_DIRECTORY : VFS_FILE;
+  a->access = n->dir ? 0x13u : 0x33u;
+  a->load = n->load;
+  a->exec = n->exec;
+  a->size = n->dir ? 0 : n->cache == C_DIRTY ? n->csize : n->size;
+}
+
+static void set_from_prop(node_t *n, const char *wire, const dav_prop_t *p)
+{
+  unsigned type;
+  char     name[300];
+
+  from_wire(wire, p->collection, name, sizeof name, &type);
+  n->exists = true;
+  n->dir = p->collection;
+  if (n->cache != C_DIRTY && !n->uploading) {
+    n->size = p->have_length ? p->length : 0;
+    stamp(&n->load, &n->exec, type, p->have_date ? p->mtime : 0, p->collection);
+  }
+  snprintf(n->etag, sizeof n->etag, "%s", p->etag);
+  n->have = true;
+  n->at = dav_now_cs();
+}
+
+/* --- PROPFIND ---------------------------------------------------------------------- */
+
+static const char propfind_body[] =
+  "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+  "<D:propfind xmlns:D=\"DAV:\"><D:prop>"
+  "<D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:getetag/>"
+  "<D:quota-available-bytes/><D:quota-used-bytes/>"
+  "</D:prop></D:propfind>\n";
+
+typedef struct {
+  disc_t     *d;
+  const char *self;                   /* the directory's own path, decoded */
+  dent_t     *ents;
+  unsigned    nents;
+  bool        have_self;
+  dav_prop_t  self_prop;
+  bool        oom;
+} listing_t;
+
+/* The path part of an href, decoded, without a trailing "/". */
+static void href_path(const char *href, char *out, size_t size)
+{
+  const char *p = href;
+
+  if (strncasecmp(p, "http://", 7) == 0 || strncasecmp(p, "https://", 8) == 0) {
+    p = strchr(p + 8, '/');
+    if (p == NULL)
+      p = "/";
+  }
+  snprintf(out, size, "%s", p);
+  http_decode(out);
+  {
+    size_t n = strlen(out);
+    while (n > 1 && out[n - 1] == '/')
+      out[--n] = '\0';
+  }
+}
+
+static bool listed(void *ctx, const dav_prop_t *p)
+{
+  listing_t *l = ctx;
+  char       path[PATH_MOST], *leaf;
+  unsigned   type;
+  char       name[300];
+
+  href_path(p->href, path, sizeof path);
+  if (strcmp(path, l->self) == 0) {
+    l->have_self = true;
+    l->self_prop = *p;
+    return true;
+  }
+  leaf = strrchr(path, '/');
+  leaf = leaf != NULL ? leaf + 1 : path;
+  if (*leaf == '\0')
+    return true;
+  from_wire(leaf, p->collection, name, sizeof name, &type);
+  if ((l->nents & 63u) == 0) {
+    dent_t *more = realloc(l->ents, (l->nents + 64) * sizeof *more);
+    if (more == NULL) {
+      l->oom = true;
+      return false;
+    }
+    l->ents = more;
+  }
+  l->ents[l->nents].wire = dup(leaf);
+  l->ents[l->nents].name = dup(name);
+  l->ents[l->nents].prop = *p;
+  if (l->ents[l->nents].wire == NULL || l->ents[l->nents].name == NULL) {
+    free(l->ents[l->nents].wire);
+    free(l->ents[l->nents].name);
+    l->oom = true;
+    return false;
+  }
+  l->nents++;
+  return true;
+}
+
+static _kernel_oserror *propfind(disc_t *d, const char *path, int depth, listing_t *l)
+{
+  http_body_t      body = { propfind_body, sizeof propfind_body - 1, NULL, NULL,
+                            "application/xml; charset=utf-8" };
+  http_reply_t     reply;
+  char             extra[32], self[PATH_MOST];
+  _kernel_oserror *e;
+
+  memset(&reply, 0, sizeof reply);
+  reply.limit = 16u << 20;
+  snprintf(extra, sizeof extra, "Depth: %d\r\n", depth);
+  href_path(path, self, sizeof self);
+  memset(l, 0, sizeof *l);
+  l->d = d;
+  l->self = self;
+  mtx_lock(&d->fg_lock);
+  e = noted(d, http_request(&d->fg, "PROPFIND", path, extra, &body, &reply));
+  mtx_unlock(&d->fg_lock);
+  if (e == NULL && d->fg.status != 207)
+    e = status_error(d, &d->fg, "PROPFIND");
+  if (e == NULL && (!xml_multistatus(reply.data, reply.length, listed, l) || l->oom))
+    e = l->oom ? e_memory() : NULL;
+  l->self = NULL;
+  http_reply_free(&reply);
+  return e;
+}
+
+static void free_list(listing_t *l)
+{
+  for (unsigned i = 0; i < l->nents; i++) {
+    free(l->ents[i].wire);
+    free(l->ents[i].name);
+  }
+  free(l->ents);
+  l->ents = NULL;
+  l->nents = 0;
+}
+
+/* dir's listing read again if it is older than FRESH_CS. */
+static _kernel_oserror *ensure_listing(disc_t *d, uint64_t dir, bool force)
+{
+  char             path[PATH_MOST];
+  listing_t        l;
+  node_t          *n;
+  _kernel_oserror *e;
+
+  mtx_lock(&d->lock);
+  n = node_of(d, dir);
+  if (n == NULL) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  if (!force && n->listed_at != 0 && dav_now_cs() - n->listed_at < FRESH_CS) {
+    mtx_unlock(&d->lock);
+    return NULL;
+  }
+  if (!path_of(d, dir, path, sizeof path)) {
+    mtx_unlock(&d->lock);
+    return e_bad_name();
+  }
+  mtx_unlock(&d->lock);
+  if ((e = propfind(d, path, 1, &l)) != NULL) {
+    free_list(&l);
+    return e;
+  }
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, dir)) == NULL) {
+    mtx_unlock(&d->lock);
+    free_list(&l);
+    return e_not_found();
+  }
+  free_listing(n);
+  n->ents = l.ents;
+  n->nents = l.nents;
+  n->listed_at = dav_now_cs();
+  if (l.have_self) {
+    set_from_prop(n, n->wire != NULL ? n->wire : "", &l.self_prop);
+    if (dir == ROOT_INO) {
+      n->dir = true;
+      d->have_quota = l.self_prop.have_quota;
+      d->quota_free = l.self_prop.quota_free;
+      d->quota_used = l.self_prop.quota_used;
+    }
+  }
+  /* Nodes of this directory not listed now are gone (unless only here). */
+  for (unsigned i = 0; i < d->nnodes; i++) {
+    node_t *c = &d->nodes[i];
+    if (c->parent == dir && c->leaf != NULL && c->cache != C_DIRTY && !c->uploading)
+      c->exists = false, c->have = true, c->at = dav_now_cs();
+  }
+  for (unsigned i = 0; i < l.nents; i++) {
+    uint64_t ino = node_get(d, dir, l.ents[i].name, l.ents[i].wire);
+    if (ino != 0)
+      set_from_prop(node_of(d, ino), l.ents[i].wire, &l.ents[i].prop);
+  }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+/* --- the cached copies ------------------------------------------------------------- */
+
+static void cache_drop(disc_t *d, node_t *n)
+{
+  char leaf[24];
+
+  if (n->cfile != NULL)
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_Close, n->cfile);
+  if (n->cnode != NULL)
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_ReleaseNode, n->cnode);
+  if (n->cnode != NULL && d->cachedir != NULL) {
+    snprintf(leaf, sizeof leaf, "c%lx", (unsigned long)(n - d->nodes) + 1);
+    (void)_swix(OS_VFS, _INR(0, 3), (long)VFS_Remove, d->cachedir, leaf, 0L);
+  }
+  if (n->cache != C_NONE && d->cache_bytes >= n->csize)
+    d->cache_bytes -= n->csize;
+  n->cfile = n->cnode = NULL;
+  n->cache = C_NONE;
+  n->csize = 0;
+  n->cache_etag[0] = '\0';
+}
+
+/* The cached copy's file made (empty) and opened, if it is not. */
+static _kernel_oserror *cache_make(disc_t *d, uint64_t ino, node_t *n)
+{
+  char             leaf[24];
+  vfs_attr_t       a;
+  long             node = 0, file = 0;
+  _kernel_oserror *e;
+
+  if (n->cfile != NULL)
+    return NULL;
+  if (d->cachedir == NULL)
+    return dav_error(E(0xC7), "DAVNoCache:WebDAV has no cache directory for that disc", NULL);
+  snprintf(leaf, sizeof leaf, "c%lx", (unsigned long)ino);
+  memset(&a, 0, sizeof a);
+  a.kind = VFS_FILE;
+  a.access = 0x03;                    /* the person's alone */
+  a.load = 0xFFFFFD00u;
+  e = _swix(OS_VFS, _INR(0, 3) | _OUT(0), (long)VFS_Create, d->cachedir, leaf, &a, &node);
+  if (e != NULL) {
+    e = _swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_Lookup, d->cachedir, leaf, &node);
+    if (e == NULL && node == 0)
+      e = e_not_found();
+  }
+  if (e == NULL)
+    e = _swix(OS_VFS, _INR(0, 3) | _OUT(0), (long)VFS_Open, node, (long)(VFS_OPEN_READ | VFS_OPEN_WRITE),
+              0L, &file);
+  if (e != NULL) {
+    if (node != 0)
+      (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_ReleaseNode, node);
+    return e;
+  }
+  (void)_swix(OS_VFS, _INR(0, 2), (long)VFS_SetExtent, file, 0L);
+  n->cnode = (void *)node;
+  n->cfile = (void *)file;
+  n->csize = 0;
+  return NULL;
+}
+
+static _kernel_oserror *cache_write(disc_t *d, node_t *n, uint64_t at, const void *buf, size_t len)
+{
+  (void)d;
+  return _swix(OS_VFS, _INR(0, 5), (long)VFS_Write, n->cfile, (long)at, buf, (long)len,
+               (long)VFS_IO_OWN);
+}
+
+static long cache_read(node_t *n, uint64_t at, void *buf, size_t len)
+{
+  long got = 0;
+
+  if (_swix(OS_VFS, _INR(0, 5) | _OUT(4), (long)VFS_Read, n->cfile, (long)at, buf, (long)len,
+            (long)VFS_IO_OWN, &got) != NULL)
+    return -1;
+  return got;
+}
+
+typedef struct {
+  disc_t          *d;
+  node_t          *n;                 /* re-found by ino, as nodes may move */
+  uint64_t         ino;
+  uint64_t         at;
+  _kernel_oserror *e;
+} fetch_t;
+
+static bool fetch_sink(void *ctx, const void *data, size_t length)
+{
+  fetch_t *f = ctx;
+  node_t  *n;
+
+  mtx_lock(&f->d->lock);
+  n = node_of(f->d, f->ino);
+  mtx_unlock(&f->d->lock);
+  if (n == NULL || (f->e = cache_write(f->d, n, f->at, data, length)) != NULL)
+    return false;
+  f->at += length;
+  return true;
+}
+
+/* Fetch the whole file into its cached copy (GET), unless the copy is the
+ * server's (same ETag) or is newer (dirty). */
+static _kernel_oserror *cache_fill(disc_t *d, uint64_t ino)
+{
+  char             path[PATH_MOST], etag[96];
+  node_t          *n;
+  fetch_t          f;
+  http_reply_t     reply;
+  _kernel_oserror *e;
+  uint64_t         size;
+
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n == NULL || !path_of(d, ino, path, sizeof path)) {
+    mtx_unlock(&d->lock);
+    return e_bad_name();
+  }
+  if (n->cache == C_DIRTY || n->uploading ||
+      (n->cache == C_VALID && n->etag[0] != '\0' && strcmp(n->etag, n->cache_etag) == 0)) {
+    n->used_at = dav_now_cs();
+    mtx_unlock(&d->lock);
+    return NULL;
+  }
+  size = n->size;
+  snprintf(etag, sizeof etag, "%s", n->etag);
+  if ((e = cache_make(d, ino, n)) != NULL) {
+    mtx_unlock(&d->lock);
+    return e;
+  }
+  if (n->cache != C_NONE && d->cache_bytes >= n->csize)
+    d->cache_bytes -= n->csize;
+  n->cache = C_NONE;
+  mtx_unlock(&d->lock);
+  (void)_swix(OS_VFS, _INR(0, 2), (long)VFS_SetExtent, n->cfile, 0L);
+  if (size > 0) {
+    memset(&f, 0, sizeof f);
+    f.d = d;
+    f.ino = ino;
+    memset(&reply, 0, sizeof reply);
+    reply.sink = fetch_sink;
+    reply.ctx = &f;
+    mtx_lock(&d->fg_lock);
+    e = noted(d, http_request(&d->fg, "GET", path, NULL, NULL, &reply));
+    if (e == NULL && d->fg.etag[0] != '\0')
+      snprintf(etag, sizeof etag, "%s", d->fg.etag);
+    mtx_unlock(&d->fg_lock);
+    if (e == NULL && f.e != NULL)
+      e = f.e;
+    if (e == NULL && d->fg.status != 200)
+      e = status_error(d, &d->fg, "GET");
+    size = f.at;
+  }
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    if (e == NULL) {
+      n->cache = C_VALID;
+      n->csize = size;
+      n->size = size;
+      d->cache_bytes += size;
+      snprintf(n->cache_etag, sizeof n->cache_etag, "%s", etag);
+      n->used_at = dav_now_cs();
+    }
+  }
+  mtx_unlock(&d->lock);
+  return e;
+}
+
+/* Cached copies of files not in use given up, oldest first, until the
+ * cache is under its limit. */
+static void cache_trim(disc_t *d)
+{
+  mtx_lock(&d->lock);
+  while (d->cache_bytes > cache_limit) {
+    node_t *oldest = NULL;
+    for (unsigned i = 0; i < d->nnodes; i++) {
+      node_t *n = &d->nodes[i];
+      if (n->cache == C_VALID && n->opens == 0 && !n->uploading &&
+          (oldest == NULL || n->used_at < oldest->used_at))
+        oldest = n;
+    }
+    if (oldest == NULL)
+      break;
+    cache_drop(d, oldest);
+  }
+  mtx_unlock(&d->lock);
+}
+
+/* --- the driver -------------------------------------------------------------------- */
+
+static _kernel_oserror *c_lookup(void *disc, uint64_t dir, const char *name, uint64_t *ino)
+{
+  disc_t          *d = disc;
+  long             i;
+  _kernel_oserror *e;
+
+  *ino = 0;
+  if ((e = ensure_listing(d, dir, false)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  i = node_find(d, dir, name);
+  if (i >= 0 && d->nodes[i].exists)
+    *ino = (uint64_t)i + 1;
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_get_attr(void *disc, uint64_t ino, vfs_attr_t *attr)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  uint64_t         parent;
+  _kernel_oserror *e;
+
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  if (ino == ROOT_INO || (n->have && dav_now_cs() - n->at < FRESH_CS) || n->cache == C_DIRTY ||
+      n->uploading) {
+    if (ino == ROOT_INO) {
+      n->exists = true;
+      n->dir = true;
+    }
+    attr_of(d, n, attr);
+    mtx_unlock(&d->lock);
+    return n->exists ? NULL : e_not_found();
+  }
+  parent = n->parent;
+  mtx_unlock(&d->lock);
+  if ((e = ensure_listing(d, parent, true)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n != NULL)
+    attr_of(d, n, attr);
+  mtx_unlock(&d->lock);
+  return n != NULL && n->exists ? NULL : e_not_found();
+}
+
+static _kernel_oserror *move(disc_t *d, const char *from, const char *to)
+{
+  char             extra[PATH_MOST + 200];
+  _kernel_oserror *e;
+
+  snprintf(extra, sizeof extra, "Destination: %s://%s:%u%s\r\nOverwrite: F\r\n",
+           d->fg.tls ? "https" : "http", d->fg.host, d->fg.port, to);
+  mtx_lock(&d->fg_lock);
+  e = noted(d, http_request(&d->fg, "MOVE", from, extra, NULL, NULL));
+  mtx_unlock(&d->fg_lock);
+  if (e == NULL && d->fg.status != 201 && d->fg.status != 204)
+    e = status_error(d, &d->fg, "MOVE");
+  return e;
+}
+
+/* A file's type changes its server name (,xxx): MOVE. */
+static _kernel_oserror *c_set_attr(void *disc, uint64_t ino, const vfs_attr_t *attr)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  char             from[PATH_MOST], to[PATH_MOST], wire[300];
+  uint64_t         parent;
+  unsigned         type = (attr->load >> 8) & 0xFFF;
+  bool             typed = (attr->load & 0xFFF00000u) == 0xFFF00000u;
+  _kernel_oserror *e;
+
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL || ino == ROOT_INO) {
+    mtx_unlock(&d->lock);
+    return ino == ROOT_INO ? NULL : e_not_found();
+  }
+  if (n->dir || !typed || ((n->load >> 8) & 0xFFF) == type) {
+    n->exec = attr->exec;
+    n->load = (n->load & ~0xFFu) | (attr->load & 0xFFu);
+    mtx_unlock(&d->lock);
+    return NULL;
+  }
+  to_wire(n->leaf, false, type, wire, sizeof wire);
+  parent = n->parent;
+  if (!path_of(d, ino, from, sizeof from) || !path_of(d, parent, to, sizeof to)) {
+    mtx_unlock(&d->lock);
+    return e_bad_name();
+  }
+  mtx_unlock(&d->lock);
+  {
+    char enc[800];
+    http_encode(wire, enc, sizeof enc);
+    if (strlen(to) + strlen(enc) + 1 >= sizeof to)
+      return e_bad_name();
+    strcat(to, enc);
+  }
+  if (strcmp(from, to) != 0 && (e = move(d, from, to)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    char *w = dup(wire);
+    if (w != NULL) {
+      free(n->wire);
+      n->wire = w;
+    }
+    n->load = 0xFFF00000u | type << 8 | (attr->load & 0xFF);
+    n->exec = attr->exec;
+    if (node_of(d, parent) != NULL)
+      node_of(d, parent)->listed_at = 0;
+  }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_create(void *disc, uint64_t dir, const char *name,
+                                 const vfs_attr_t *attr, uint64_t *ino)
+{
+  disc_t          *d = disc;
+  char             path[PATH_MOST], wire[300], enc[800];
+  bool             isdir = attr->kind == VFS_DIRECTORY;
+  unsigned         type = (attr->load & 0xFFF00000u) == 0xFFF00000u ? (attr->load >> 8) & 0xFFF : 0xFFD;
+  _kernel_oserror *e;
+  http_body_t      empty = { "", 0, NULL, NULL, NULL };
+  node_t          *n;
+
+  *ino = 0;
+  to_wire(name, isdir, type, wire, sizeof wire);
+  http_encode(wire, enc, sizeof enc);
+  if (!path_ino(d, dir, path, sizeof path) || strlen(path) + strlen(enc) + 2 >= sizeof path)
+    return e_bad_name();
+  strcat(path, enc);
+  if (isdir)
+    strcat(path, "/");
+  mtx_lock(&d->fg_lock);
+  e = noted(d, http_request(&d->fg, isdir ? "MKCOL" : "PUT", path, NULL, isdir ? NULL : &empty,
+                            NULL));
+  mtx_unlock(&d->fg_lock);
+  if (e == NULL && d->fg.status != 201 && d->fg.status != 204 && d->fg.status != 200)
+    e = status_error(d, &d->fg, isdir ? "MKCOL" : "PUT");
+  if (e != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  *ino = node_get(d, dir, name, wire);
+  if (*ino != 0) {
+    n = node_of(d, *ino);
+    n->exists = true;
+    n->dir = isdir;
+    n->size = 0;
+    n->load = isdir ? 0xFFFFFD00u : attr->load;
+    n->exec = attr->exec;
+    n->have = true;
+    n->at = dav_now_cs();
+    n->etag[0] = '\0';
+    free_listing(n);
+    if (n->cache != C_NONE)
+      cache_drop(d, n);
+  }
+  if (node_of(d, dir) != NULL)
+    node_of(d, dir)->listed_at = 0;
+  mtx_unlock(&d->lock);
+  return *ino == 0 ? e_memory() : NULL;
+}
+
+static _kernel_oserror *c_remove(void *disc, uint64_t dir, const char *name, uint64_t ino)
+{
+  disc_t          *d = disc;
+  char             path[PATH_MOST];
+  _kernel_oserror *e;
+  node_t          *n;
+
+  (void)name;
+  if (!path_ino(d, ino, path, sizeof path))
+    return e_bad_name();
+  /* A write-back in progress finishes first. */
+  mtx_lock(&d->bg_lock);
+  mtx_lock(&d->fg_lock);
+  e = noted(d, http_request(&d->fg, "DELETE", path, NULL, NULL, NULL));
+  mtx_unlock(&d->fg_lock);
+  if (e == NULL && d->fg.status != 204 && d->fg.status != 200 && d->fg.status != 404)
+    e = status_error(d, &d->fg, "DELETE");
+  mtx_lock(&d->lock);
+  if (e == NULL && (n = node_of(d, ino)) != NULL) {
+    n->exists = false;
+    n->have = true;
+    n->at = dav_now_cs();
+    free_listing(n);
+    if (n->opens == 0)
+      cache_drop(d, n);
+    else if (n->cache == C_DIRTY)
+      n->cache = C_VALID;              /* nothing to send back now */
+  }
+  if (node_of(d, dir) != NULL)
+    node_of(d, dir)->listed_at = 0;
+  mtx_unlock(&d->lock);
+  mtx_unlock(&d->bg_lock);
+  return e;
+}
+
+static _kernel_oserror *c_rename(void *disc, uint64_t ino, uint64_t from_dir, const char *from,
+                                 uint64_t to_dir, const char *to)
+{
+  disc_t          *d = disc;
+  char             a[PATH_MOST], b[PATH_MOST], wire[300], enc[800];
+  node_t          *n;
+  _kernel_oserror *e;
+  unsigned         type;
+  bool             dir;
+
+  (void)from;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n == NULL || !path_of(d, ino, a, sizeof a) || !path_of(d, to_dir, b, sizeof b)) {
+    mtx_unlock(&d->lock);
+    return e_bad_name();
+  }
+  dir = n->dir;
+  type = (n->load >> 8) & 0xFFF;
+  mtx_unlock(&d->lock);
+  to_wire(to, dir, type, wire, sizeof wire);
+  http_encode(wire, enc, sizeof enc);
+  if (strlen(b) + strlen(enc) + 2 >= sizeof b)
+    return e_bad_name();
+  strcat(b, enc);
+  if (dir)
+    strcat(b, "/");
+  mtx_lock(&d->bg_lock);
+  e = move(d, a, b);
+  if (e == NULL) {
+    mtx_lock(&d->lock);
+    if ((n = node_of(d, ino)) != NULL) {
+      long  old = node_find(d, to_dir, to);
+      char *l = dup(to), *w = dup(wire);
+      if (l != NULL && w != NULL) {
+        if (old >= 0 && (uint64_t)old + 1 != ino) {
+          unhash(d, (unsigned)old);
+          free(d->nodes[old].leaf);
+          d->nodes[old].leaf = NULL;
+        }
+        unhash(d, (unsigned)(ino - 1));
+        free(n->leaf);
+        free(n->wire);
+        n->leaf = l;
+        n->wire = w;
+        n->parent = to_dir;
+        rehash(d, (unsigned)(ino - 1));
+      } else {
+        free(l);
+        free(w);
+      }
+    }
+    if (node_of(d, from_dir) != NULL)
+      node_of(d, from_dir)->listed_at = 0;
+    if (node_of(d, to_dir) != NULL)
+      node_of(d, to_dir)->listed_at = 0;
+    mtx_unlock(&d->lock);
+  }
+  mtx_unlock(&d->bg_lock);
+  return e;
+}
+
+static _kernel_oserror *c_read_dir(void *disc, uint64_t dir, uint64_t *index, vfs_entry_t *entry,
+                                   bool *end)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  _kernel_oserror *e;
+
+  *end = false;
+  if (*index == 0 && (e = ensure_listing(d, dir, true)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  for (;;) {
+    long    i;
+    node_t *c;
+    if ((n = node_of(d, dir)) == NULL || *index >= n->nents) {
+      mtx_unlock(&d->lock);
+      *end = true;
+      return NULL;
+    }
+    i = node_find(d, dir, n->ents[*index].name);
+    (*index)++;
+    if (i < 0)
+      continue;
+    c = &d->nodes[i];
+    attr_of(d, c, &entry->attr);
+    snprintf(entry->name, sizeof entry->name, "%s", c->leaf);
+    break;
+  }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_open(void *disc, uint64_t ino, unsigned flags, const char *special,
+                               void **data)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  open_t          *f;
+  bool             write = (flags & VFS_OPEN_WRITE) != 0, stream = false;
+  _kernel_oserror *e = NULL;
+
+  (void)special;
+  *data = NULL;
+  if ((flags & VFS_OPEN_PATH) != 0)
+    return NULL;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  if (n->dir || ino == ROOT_INO) {
+    mtx_unlock(&d->lock);
+    return NULL;
+  }
+  stream = !write && n->cache == C_NONE && n->size >= STREAM_MIN;
+  mtx_unlock(&d->lock);
+  if ((f = calloc(1, sizeof *f)) == NULL)
+    return e_memory();
+  f->write = write;
+  f->stream = stream;
+  if (!stream) {
+    mtx_lock(&d->lock);
+    n = node_of(d, ino);
+    /* A new or emptied file being written needs nothing fetched. */
+    if (write && n->size == 0 && n->cache != C_DIRTY) {
+      e = cache_make(d, ino, n);
+      if (e == NULL) {
+        if (n->cache != C_NONE && d->cache_bytes >= n->csize)
+          d->cache_bytes -= n->csize;
+        n->cache = C_VALID;
+        n->csize = 0;
+        snprintf(n->cache_etag, sizeof n->cache_etag, "%s", n->etag);
+      }
+      mtx_unlock(&d->lock);
+    } else {
+      mtx_unlock(&d->lock);
+      e = cache_fill(d, ino);
+    }
+  }
+  if (e != NULL) {
+    free(f);
+    return e;
+  }
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    n->opens++;
+    if (write)
+      n->writers++;
+    n->used_at = dav_now_cs();
+  }
+  mtx_unlock(&d->lock);
+  *data = f;
+  return NULL;
+}
+
+static void c_close(void *disc, uint64_t ino, void *data)
+{
+  disc_t *d = disc;
+  open_t *f = data;
+  node_t *n;
+
+  if (f == NULL)
+    return;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    if (n->opens > 0)
+      n->opens--;
+    if (f->write && n->writers > 0)
+      n->writers--;
+    if (n->cache == C_DIRTY)
+      n->dirty_at = dav_now_cs();
+  }
+  mtx_unlock(&d->lock);
+  free(f->win);
+  free(f);
+  dav_wake_worker();
+}
+
+/* A range of a file straight from the server, into the open's window. */
+static _kernel_oserror *ranged(disc_t *d, uint64_t ino, open_t *f, uint64_t offset)
+{
+  char             path[PATH_MOST], extra[64];
+  http_reply_t     reply;
+  _kernel_oserror *e;
+
+  if (!path_ino(d, ino, path, sizeof path))
+    return e_bad_name();
+  snprintf(extra, sizeof extra, "Range: bytes=%llu-%llu\r\n", (unsigned long long)offset,
+           (unsigned long long)(offset + WINDOW - 1));
+  memset(&reply, 0, sizeof reply);
+  reply.limit = WINDOW;
+  mtx_lock(&d->fg_lock);
+  e = noted(d, http_request(&d->fg, "GET", path, extra, NULL, &reply));
+  mtx_unlock(&d->fg_lock);
+  if (e == NULL && d->fg.status == 416) {
+    reply.length = 0;
+  } else if (e == NULL && d->fg.status != 206 && d->fg.status != 200)
+    e = status_error(d, &d->fg, "GET");
+  else if (e == NULL && d->fg.status == 200 && offset != 0) {
+    /* No ranges: the server sent from the start, and only the first window was kept. */
+    e = dav_error(E(0xC7), "DAVRange:The server cannot send part of a file", NULL);
+  }
+  if (e == NULL) {
+    free(f->win);
+    f->win = (uint8_t *)reply.data;
+    reply.data = NULL;
+    f->win_at = offset;
+    f->win_len = reply.length;
+  }
+  http_reply_free(&reply);
+  return e;
+}
+
+static _kernel_oserror *c_read(void *disc, uint64_t ino, void *data, uint64_t offset,
+                               void *buffer, uint64_t length, uint64_t *done)
+{
+  disc_t          *d = disc;
+  open_t          *f = data, once;
+  node_t          *n;
+  uint64_t         size;
+  bool             cached;
+  _kernel_oserror *e;
+
+  *done = 0;
+  if (length == 0)
+    return NULL;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n == NULL) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  cached = n->cfile != NULL && n->cache != C_NONE;
+  size = n->cache == C_DIRTY || cached ? n->csize : n->size;
+  mtx_unlock(&d->lock);
+  if (offset >= size)
+    return NULL;
+  if (length > size - offset)
+    length = size - offset;
+  if (cached) {
+    uint8_t *out = buffer;
+    while (*done < length) {
+      size_t want = length - *done > BOUNCE ? BOUNCE : (size_t)(length - *done);
+      long   got;
+      mtx_lock(&d->fg_lock);              /* the bounce buffer is the disc's */
+      got = cache_read(n, offset + *done, d->bounce, want);
+      if (got > 0)
+        memcpy(out + *done, d->bounce, (size_t)got);
+      mtx_unlock(&d->fg_lock);
+      if (got <= 0)
+        break;
+      *done += (uint64_t)got;
+    }
+    return NULL;
+  }
+  if (f == NULL) {
+    memset(&once, 0, sizeof once);
+    f = &once;
+  }
+  while (*done < length) {
+    uint64_t at = offset + *done;
+    size_t   take;
+    if (f->win == NULL || at < f->win_at || at >= f->win_at + f->win_len) {
+      if ((e = ranged(d, ino, f, at)) != NULL)
+        break;
+      if (f->win_len == 0)
+        break;
+    }
+    take = (size_t)(f->win_at + f->win_len - at);
+    if (take > length - *done)
+      take = (size_t)(length - *done);
+    memcpy((uint8_t *)buffer + *done, f->win + (at - f->win_at), take);
+    *done += take;
+    e = NULL;
+  }
+  if (f == &once)
+    free(once.win);
+  return *done > 0 ? NULL : e;
+}
+
+/* The cached copy made whole first (fetched) if it is not there. */
+static _kernel_oserror *ensure_cached(disc_t *d, uint64_t ino)
+{
+  node_t *n;
+  bool    have;
+
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  have = n != NULL && n->cfile != NULL && n->cache != C_NONE;
+  mtx_unlock(&d->lock);
+  return have ? NULL : cache_fill(d, ino);
+}
+
+static _kernel_oserror *c_write(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                const void *buffer, uint64_t length)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  uint64_t         done = 0;
+  _kernel_oserror *e;
+
+  (void)data;
+  if (length == 0)
+    return NULL;
+  if ((e = ensure_cached(d, ino)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  mtx_unlock(&d->lock);
+  while (done < length && e == NULL) {
+    size_t want = length - done > BOUNCE ? BOUNCE : (size_t)(length - done);
+    mtx_lock(&d->fg_lock);
+    memcpy(d->bounce, (const uint8_t *)buffer + done, want);
+    e = cache_write(d, n, offset + done, d->bounce, want);
+    mtx_unlock(&d->fg_lock);
+    done += want;
+  }
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    uint64_t end = offset + done;
+    if (end > n->csize) {
+      d->cache_bytes += end - n->csize;
+      n->csize = end;
+    }
+    n->cache = C_DIRTY;
+    n->gen++;
+    n->dirty_at = dav_now_cs();
+    n->used_at = n->dirty_at;
+  }
+  mtx_unlock(&d->lock);
+  dav_wake_worker();
+  return e;
+}
+
+static _kernel_oserror *c_truncate(void *disc, uint64_t ino, uint64_t size)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  _kernel_oserror *e;
+
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n != NULL && size == 0 && n->cache != C_DIRTY) {
+    /* Emptied: nothing to fetch. */
+    e = cache_make(d, ino, n);
+    if (e == NULL && n->cache == C_NONE)
+      n->cache = C_VALID;
+    mtx_unlock(&d->lock);
+  } else {
+    mtx_unlock(&d->lock);
+    e = ensure_cached(d, ino);
+  }
+  if (e != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  e = _swix(OS_VFS, _INR(0, 2), (long)VFS_SetExtent, n->cfile, (long)size);
+  if (e == NULL) {
+    if (d->cache_bytes >= n->csize)
+      d->cache_bytes -= n->csize;
+    d->cache_bytes += size;
+    n->csize = size;
+    n->cache = C_DIRTY;
+    n->gen++;
+    n->dirty_at = dav_now_cs();
+  }
+  mtx_unlock(&d->lock);
+  dav_wake_worker();
+  return e;
+}
+
+static _kernel_oserror *c_space(void *disc, uint64_t *free_bytes, uint64_t *size)
+{
+  disc_t          *d = disc;
+  _kernel_oserror *e = ensure_listing(d, ROOT_INO, false);
+
+  if (e != NULL)
+    return e;
+  if (d->have_quota) {
+    *free_bytes = d->quota_free;
+    *size = d->quota_free + d->quota_used;
+  } else {
+    /* RFC 4331 not offered: say "plenty" rather than "full". */
+    *free_bytes = 1ull << 40;
+    *size = 1ull << 40;
+  }
+  return NULL;
+}
+
+static void c_forget(void *disc, uint64_t ino)
+{
+  (void)disc;
+  (void)ino;
+}
+
+static _kernel_oserror *c_dismount(void *disc);
+
+static const vfs_driver_t driver = {
+  VFS_DRIVER_VERSION, VFS_DRIVER_DISC_OPS, "WebDAV", "WebDAV", DAV_FS_NUMBER,
+  c_lookup, c_get_attr, c_set_attr, c_create, c_remove, c_rename,
+  c_read_dir, c_read, c_write, c_truncate, c_space, c_forget,
+  c_open, c_close,
+  NULL, NULL, NULL,
+  NULL, NULL, NULL, NULL,
+  c_dismount, NULL,
+  NULL, NULL
+};
+
+/* --- write-back, on the worker ----------------------------------------------------- */
+
+typedef struct {
+  disc_t  *d;
+  uint64_t ino;
+} upload_t;
+
+static long upload_read(void *ctx, uint64_t offset, void *buf, size_t size)
+{
+  upload_t *u = ctx;
+  node_t   *n;
+  void     *file;
+  long      got = 0;
+
+  mtx_lock(&u->d->lock);
+  n = node_of(u->d, u->ino);
+  file = n != NULL ? n->cfile : NULL;
+  mtx_unlock(&u->d->lock);
+  if (file == NULL ||
+      _swix(OS_VFS, _INR(0, 5) | _OUT(4), (long)VFS_Read, file, (long)offset, buf, (long)size,
+            (long)VFS_IO_OWN, &got) != NULL)
+    return -1;
+  return got;
+}
+
+/* One dirty file sent back, if one is ready: true if one was tried. */
+static bool upload_one(disc_t *d, bool *more)
+{
+  char             path[PATH_MOST];
+  uint64_t         ino = 0, size = 0;
+  unsigned         gen = 0;
+  unsigned long    now = dav_now_cs();
+  _kernel_oserror *e;
+  upload_t         u;
+  http_body_t      body;
+  node_t          *n;
+
+  mtx_lock(&d->lock);
+  for (unsigned i = 0; i < d->nnodes && ino == 0; i++) {
+    n = &d->nodes[i];
+    if (n->cache != C_DIRTY || n->leaf == NULL)
+      continue;
+    *more = true;
+    if (n->writers == 0 && now - n->dirty_at >= SETTLE_CS && now >= n->retry_at &&
+        path_of(d, i + 1, path, sizeof path)) {
+      ino = i + 1;
+      gen = n->gen;
+      size = n->csize;
+      n->uploading = true;
+    }
+  }
+  mtx_unlock(&d->lock);
+  if (ino == 0)
+    return false;
+  u.d = d;
+  u.ino = ino;
+  memset(&body, 0, sizeof body);
+  body.length = size;
+  body.read = upload_read;
+  body.ctx = &u;
+  mtx_lock(&d->bg_lock);
+  e = noted(d, http_request(&d->bg, "PUT", path, NULL, &body, NULL));
+  if (e == NULL && d->bg.status != 201 && d->bg.status != 204 && d->bg.status != 200)
+    e = status_error(d, &d->bg, "PUT");
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    n->uploading = false;
+    if (e == NULL) {
+      if (n->gen == gen)
+        n->cache = C_VALID;
+      snprintf(n->etag, sizeof n->etag, "%s", d->bg.etag);
+      snprintf(n->cache_etag, sizeof n->cache_etag, "%s", d->bg.etag);
+      n->size = size;
+      n->have = false;                   /* ask again for the server's date and ETag */
+      if (node_of(d, n->parent) != NULL)
+        node_of(d, n->parent)->listed_at = 0;
+      dav_log("WebDAV::%s: %s sent back, %llu bytes", d->name, n->leaf,
+              (unsigned long long)size);
+    } else {
+      n->retry_at = dav_now_cs() + RETRY_CS;
+      dav_log("WebDAV::%s: %s could not be sent back (%s); trying again", d->name, n->leaf,
+              e->errmess);
+    }
+  }
+  mtx_unlock(&d->lock);
+  mtx_unlock(&d->bg_lock);
+  return true;
+}
+
+bool davfs_work(void)
+{
+  bool more = false;
+
+  for (unsigned i = 0; i < DAV_DISCS; i++) {
+    disc_t *d = &discs[i];
+    bool    used;
+    discs_lock();
+    used = d->used && d->mount != NULL && !d->dismounting;
+    discs_unlock();
+    if (!used)
+      continue;
+    while (upload_one(d, &more))
+      ;
+    cache_trim(d);
+  }
+  return more;
+}
+
+unsigned davfs_waiting(void)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < DAV_DISCS; i++)
+    if (discs[i].used && discs[i].mount != NULL) {
+      mtx_lock(&discs[i].lock);
+      for (unsigned j = 0; j < discs[i].nnodes; j++)
+        n += discs[i].nodes[j].cache == C_DIRTY;
+      mtx_unlock(&discs[i].lock);
+    }
+  return n;
+}
+
+/* --- mounting ---------------------------------------------------------------------- */
+
+static void disc_free(disc_t *d)
+{
+  for (unsigned i = 0; i < d->nnodes; i++) {
+    cache_drop(d, &d->nodes[i]);
+    free(d->nodes[i].leaf);
+    free(d->nodes[i].wire);
+    free_listing(&d->nodes[i]);
+  }
+  free(d->nodes);
+  if (d->cachedir != NULL)
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_ReleaseNode, d->cachedir);
+  http_close(&d->fg);
+  http_close(&d->bg);
+  memset(d->fg.password, 0, sizeof d->fg.password);
+  memset(d->bg.password, 0, sizeof d->bg.password);
+  free(d->bounce);
+  mtx_destroy(&d->lock);
+  mtx_destroy(&d->fg_lock);
+  mtx_destroy(&d->bg_lock);
+  memset(d, 0, sizeof *d);
+}
+
+static bool name_taken(const char *name)
+{
+  for (unsigned i = 0; i < DAV_DISCS; i++)
+    if (discs[i].used && strcasecmp(discs[i].name, name) == 0)
+      return true;
+  return false;
+}
+
+static void disc_name(const char *from, char *out, size_t size)
+{
+  size_t n = 0;
+
+  for (const char *p = from; *p != '\0' && n + 1 < size && n < 24; p++)
+    out[n++] = strchr(" .:$/&@^%\\#*\"|", *p) != NULL || (unsigned char)*p < ' ' ? '_' : *p;
+  out[n] = '\0';
+  if (n == 0)
+    snprintf(out, size, "WebDAV");
+}
+
+static bool read_var(const char *name, char *out, size_t size)
+{
+  long n = 0;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), name, out, (long)size - 1, 0L, 3L, &n) != NULL ||
+      n <= 0)
+    return false;
+  out[n] = '\0';
+  return true;
+}
+
+/* The cache directory made (by the caller, so theirs) and found on the VFS:
+ * <Users$Home>.Cache.WebDAV.<disc>, or the scrap directory's with no
+ * Users$Home. */
+static void cache_dir(disc_t *d)
+{
+  char             home[200], canon[256], fs[32], dname[64];
+  long             mount = 0, node = 0;
+  _kernel_oserror *e;
+  char            *p, *q;
+
+  if (!read_var("Users$Home", home, sizeof home) && !read_var("Wimp$ScrapDir", home, sizeof home))
+    return;
+  snprintf(d->cachepath, sizeof d->cachepath, "%s.Cache", home);
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, d->cachepath, 0L);
+  strncat(d->cachepath, ".WebDAV", sizeof d->cachepath - strlen(d->cachepath) - 1);
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, d->cachepath, 0L);
+  snprintf(d->cachepath + strlen(d->cachepath), sizeof d->cachepath - strlen(d->cachepath), ".%s",
+           d->name);
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, d->cachepath, 0L);
+  if (_swix(OS_FSControl, _INR(0, 5), 37L, d->cachepath, canon, 0L, 0L, (long)sizeof canon) != NULL)
+    return;
+  /* "FS::Disc.$.a.b": the mount, then each name. */
+  p = strstr(canon, "::");
+  if (p == NULL || (size_t)(p - canon) >= sizeof fs)
+    return;
+  memcpy(fs, canon, (size_t)(p - canon));
+  fs[p - canon] = '\0';
+  p += 2;
+  q = strchr(p, '.');
+  if (q == NULL || (size_t)(q - p) >= sizeof dname)
+    return;
+  memcpy(dname, p, (size_t)(q - p));
+  dname[q - p] = '\0';
+  p = q + 1;
+  if (strncmp(p, "$", 1) != 0)
+    return;
+  p++;
+  if (_swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_FindMount, fs, dname, &mount) != NULL ||
+      mount == 0)
+    return;
+  e = _swix(OS_VFS, _INR(0, 1) | _OUT(3), (long)VFS_MountInfo, mount, &node);
+  (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_ReleaseMount, mount);
+  if (e != NULL || node == 0)
+    return;
+  while (*p == '.') {
+    char leaf[256];
+    long next = 0;
+    size_t k = 0;
+    p++;
+    while (*p != '\0' && *p != '.' && k + 1 < sizeof leaf)
+      leaf[k++] = *p++;
+    leaf[k] = '\0';
+    e = _swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_Lookup, node, leaf, &next);
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_ReleaseNode, node);
+    if (e != NULL || next == 0)
+      return;
+    node = next;
+  }
+  d->cachedir = (void *)node;
+}
+
+_kernel_oserror *davfs_mount(const char *url, const char *label, const char *user,
+                             const char *password, char *name_out, size_t size)
+{
+  disc_t          *d = NULL;
+  http_conn_t      probe;
+  char             base[32], name[32], path[PATH_MOST];
+  long             mount = 0;
+  listing_t        l;
+  _kernel_oserror *e;
+
+  if (!driver_added) {
+    if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_AddDriver, &driver)) != NULL)
+      return e;
+    driver_added = true;
+  }
+  http_init(&probe);
+  if (!http_parse_url(url, &probe))
+    return dav_error(E(0xCC), "DAVURL:That is not an http, https, dav or davs address", NULL);
+  if (user != NULL && *user != '\0')
+    snprintf(probe.user, sizeof probe.user, "%s", user);
+  if (password != NULL)
+    snprintf(probe.password, sizeof probe.password, "%s", password);
+  /* The same disc again. */
+  discs_lock();
+  for (unsigned i = 0; i < DAV_DISCS; i++)
+    if (discs[i].used && strcmp(discs[i].fg.host, probe.host) == 0 &&
+        discs[i].fg.port == probe.port && strcmp(discs[i].fg.base, probe.base) == 0 &&
+        strcmp(discs[i].fg.user, probe.user) == 0) {
+      snprintf(name_out, size, "%s", discs[i].name);
+      discs_unlock();
+      memset(probe.password, 0, sizeof probe.password);
+      return NULL;
+    }
+  for (unsigned i = 0; i < DAV_DISCS && d == NULL; i++)
+    if (!discs[i].used) {
+      d = &discs[i];
+      memset(d, 0, sizeof *d);
+      d->used = true;
+    }
+  discs_unlock();
+  if (d == NULL) {
+    memset(probe.password, 0, sizeof probe.password);
+    return dav_error(0x4B3, "DAVDiscs:No more WebDAV discs can be mounted", NULL);
+  }
+  mtx_init(&d->lock, mtx_plain);
+  mtx_init(&d->fg_lock, mtx_plain);
+  mtx_init(&d->bg_lock, mtx_plain);
+  d->fg = probe;
+  d->bg = probe;
+  d->bg.sock = -1;
+  memset(probe.password, 0, sizeof probe.password);
+  snprintf(d->url, sizeof d->url, "%s://%s%s%s:%u%s", d->fg.tls ? "https" : "http",
+           d->fg.user, d->fg.user[0] != '\0' ? "@" : "", d->fg.host, d->fg.port, d->fg.base);
+  d->bounce = malloc(BOUNCE);
+  if (d->bounce == NULL) {
+    discs_lock();
+    disc_free(d);
+    discs_unlock();
+    return e_memory();
+  }
+  /* The share's root must answer as a collection. */
+  snprintf(path, sizeof path, "%s", d->fg.base);
+  e = propfind(d, path, 0, &l);
+  if (e == NULL && (!l.have_self || !l.self_prop.collection))
+    e = dav_error(E(0xD6), "DAVNotColl:That address is not a WebDAV folder", NULL);
+  free_list(&l);
+  if (e != NULL) {
+    static _kernel_oserror copy;
+    copy = *e;
+    dav_log("WebDAV: %s://%s:%u%s could not be mounted: %s", d->fg.tls ? "https" : "http",
+            d->fg.host, d->fg.port, d->fg.base, copy.errmess);
+    discs_lock();
+    disc_free(d);
+    discs_unlock();
+    return &copy;
+  }
+  if (label != NULL && *label != '\0')
+    disc_name(label, base, sizeof base);
+  else {
+    /* The last part of the path, or the host's first label. */
+    char last[128], *s;
+    snprintf(last, sizeof last, "%s", d->fg.base);
+    if (strlen(last) > 1)
+      last[strlen(last) - 1] = '\0';
+    s = strrchr(last, '/');
+    if (s != NULL && s[1] != '\0') {
+      http_decode(s + 1);
+      disc_name(s + 1, base, sizeof base);
+    } else {
+      snprintf(last, sizeof last, "%s", d->fg.host);
+      if ((s = strchr(last, '.')) != NULL && !(last[0] >= '0' && last[0] <= '9'))
+        *s = '\0';
+      disc_name(last, base, sizeof base);
+    }
+  }
+  discs_lock();
+  snprintf(name, sizeof name, "%s", base);
+  for (unsigned k = 2; name_taken(name) && k < 100; k++)
+    snprintf(name, sizeof name, "%.24s_%u", base, k);
+  snprintf(d->name, sizeof d->name, "%s", name);
+  discs_unlock();
+  mtx_lock(&d->lock);
+  if (node_get(d, 0, "$", NULL) != ROOT_INO) {
+    mtx_unlock(&d->lock);
+    discs_lock();
+    disc_free(d);
+    discs_unlock();
+    return e_memory();
+  }
+  d->nodes[0].exists = true;
+  d->nodes[0].dir = true;
+  d->nodes[0].load = 0xFFFFFD00u;
+  mtx_unlock(&d->lock);
+  cache_dir(d);
+  e = _swix(OS_VFS, _INR(0, 7) | _OUT(0), (long)VFS_Mount, &driver, d, "WebDAV",
+            (long)DAV_FS_NUMBER, d->name, (uint64_t)ROOT_INO, 0L, &mount);
+  if (e != NULL) {
+    static _kernel_oserror copy;
+    copy = *e;
+    dav_log("WebDAV: could not mount WebDAV::%s: %s", d->name, copy.errmess);
+    discs_lock();
+    disc_free(d);
+    discs_unlock();
+    return &copy;
+  }
+  d->mount = (void *)(uintptr_t)mount;
+  dav_log("WebDAV: %s://%s:%u%s mounted as WebDAV::%s%s (cache %s)", d->fg.tls ? "https" : "http",
+          d->fg.host, d->fg.port, d->fg.base, d->name, d->fg.tls ? ", verified" : "",
+          d->cachedir != NULL ? d->cachepath : "none");
+  snprintf(name_out, size, "%s", d->name);
+  return NULL;
+}
+
+static disc_t *disc_named(const char *name)
+{
+  if (strncasecmp(name, "WebDAV::", 8) == 0)
+    name += 8;
+  for (unsigned i = 0; i < DAV_DISCS; i++)
+    if (discs[i].used && discs[i].mount != NULL) {
+      size_t n = strlen(discs[i].name);
+      if (strncasecmp(discs[i].name, name, n) == 0 && (name[n] == '\0' || name[n] == '.'))
+        return &discs[i];
+    }
+  return NULL;
+}
+
+static _kernel_oserror *c_dismount(void *disc)
+{
+  disc_t          *d = disc;
+  char             full[48];
+  _kernel_oserror *e;
+
+  discs_lock();
+  if (!d->used || d->mount == NULL || d->dismounting) {
+    discs_unlock();
+    return e_no_disc();
+  }
+  d->dismounting = true;
+  discs_unlock();
+  /* What is waiting to go back goes now. */
+  {
+    bool more = false;
+    unsigned long until = dav_now_cs() + 3000;
+    for (;;) {
+      unsigned waiting = 0;
+      mtx_lock(&d->lock);
+      for (unsigned i = 0; i < d->nnodes; i++) {
+        d->nodes[i].dirty_at = 0;
+        d->nodes[i].retry_at = 0;
+        waiting += d->nodes[i].cache == C_DIRTY;
+      }
+      mtx_unlock(&d->lock);
+      if (waiting == 0 || dav_now_cs() > until)
+        break;
+      if (!upload_one(d, &more))
+        break;
+    }
+  }
+  if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, d->mount)) != NULL) {
+    d->dismounting = false;
+    return e;
+  }
+  snprintf(full, sizeof full, "WebDAV::%s", d->name);
+  dav_log("%s dismounted", full);
+  discs_lock();
+  disc_free(d);
+  discs_unlock();
+  (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_DiscDismounted, full);
+  return NULL;
+}
+
+_kernel_oserror *davfs_dismount(const char *name)
+{
+  disc_t          *d;
+  _kernel_oserror *e;
+  char             close[64];
+
+  discs_lock();
+  d = disc_named(name);
+  discs_unlock();
+  if (d == NULL)
+    return e_no_disc();
+  if ((e = c_dismount(d)) == NULL)
+    return NULL;
+  snprintf(close, sizeof close, "Filer_CloseDir WebDAV::%s.$", d->name);
+  (void)_swix(OS_CLI, _IN(0), close);
+  return c_dismount(d);
+}
+
+_kernel_oserror *davfs_logon(const char *name, const char *user, const char *password)
+{
+  disc_t *d;
+
+  discs_lock();
+  d = disc_named(name);
+  discs_unlock();
+  if (d == NULL)
+    return e_no_disc();
+  mtx_lock(&d->fg_lock);
+  mtx_lock(&d->bg_lock);
+  snprintf(d->fg.user, sizeof d->fg.user, "%s", user != NULL ? user : "");
+  snprintf(d->fg.password, sizeof d->fg.password, "%s", password != NULL ? password : "");
+  snprintf(d->bg.user, sizeof d->bg.user, "%s", d->fg.user);
+  snprintf(d->bg.password, sizeof d->bg.password, "%s", d->fg.password);
+  d->fg.scheme = d->bg.scheme = 0;
+  mtx_unlock(&d->bg_lock);
+  mtx_unlock(&d->fg_lock);
+  return NULL;
+}
+
+_kernel_oserror *davfs_final(void)
+{
+  _kernel_oserror *e;
+
+  for (unsigned i = 0; i < DAV_DISCS; i++)
+    if (discs[i].used && discs[i].mount != NULL && (e = c_dismount(&discs[i])) != NULL)
+      return e;
+  if (driver_added) {
+    if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &driver)) != NULL)
+      return e;
+    driver_added = false;
+  }
+  return NULL;
+}
+
+bool davfs_at(unsigned i, dav_disc_info_t *out)
+{
+  unsigned n = 0;
+  bool     found = false;
+
+  discs_lock();
+  for (unsigned j = 0; j < DAV_DISCS && !found; j++)
+    if (discs[j].used && discs[j].mount != NULL && n++ == i) {
+      disc_t *d = &discs[j];
+      memset(out, 0, sizeof *out);
+      snprintf(out->name, sizeof out->name, "%s", d->name);
+      snprintf(out->url, sizeof out->url, "%s", d->url);
+      snprintf(out->user, sizeof out->user, "%s", d->fg.user);
+      out->tls = d->fg.tls;
+      out->requests = d->fg.requests + d->bg.requests;
+      out->bytes_in = d->fg.bytes_in + d->bg.bytes_in;
+      out->bytes_out = d->fg.bytes_out + d->bg.bytes_out;
+      out->cache_bytes = d->cache_bytes;
+      snprintf(out->last_error, sizeof out->last_error, "%s", d->last_error);
+      for (unsigned k = 0; k < d->nnodes; k++) {
+        out->dirty += d->nodes[k].cache == C_DIRTY;
+        out->uploading += d->nodes[k].uploading;
+      }
+      found = true;
+    }
+  discs_unlock();
+  return found;
+}
+
+_kernel_oserror *davfs_check(const char *name, bool *gone)
+{
+  disc_t          *d;
+  listing_t        l;
+  _kernel_oserror *e;
+  char             path[PATH_MOST];
+
+  discs_lock();
+  d = disc_named(name);
+  discs_unlock();
+  if (d == NULL)
+    return e_no_disc();
+  snprintf(path, sizeof path, "%s", d->fg.base);
+  e = propfind(d, path, 0, &l);
+  free_list(&l);
+  *gone = d->gone;
+  (void)e;
+  return NULL;
+}

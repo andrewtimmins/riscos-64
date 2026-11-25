@@ -1,0 +1,715 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* http.c: the WebDAV module's HTTP/1.1 client (RFC 9110 and 9112, which
+ * replace RFC 7230 to 7235; written from them, facts only).
+ *
+ *   - One connection per http_conn_t, kept alive between requests and
+ *     opened again (once) if the server closed it.  https goes through
+ *     AcornSSL's SWIs (Sources.Networking.AcornSSL), which verifies the
+ *     server's certificate against the machine's store and the host name;
+ *     http is the Internet module's socket.
+ *   - Bodies: Content-Length or chunked responses; requests with a
+ *     Content-Length, streamed from the caller's read routine.
+ *   - Authentication (RFC 7617 Basic, RFC 7616 Digest with MD5 or
+ *     SHA-256 and qop=auth): a 401 is answered once; Basic is never sent
+ *     over plain http.  Credentials are never logged. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+
+#include "mbedtls/base64.h"
+#include "mbedtls/md5.h"
+#include "mbedtls/sha256.h"
+
+#include "dav.h"
+
+#define Socket_Creat      0x41200
+#define Socket_Connect    0x41204
+#define Socket_Recv       0x41205
+#define Socket_Send       0x41208
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define AcornSSL_Creat      0x50F80
+#define AcornSSL_Connect    0x50F82
+#define AcornSSL_Close      0x50F84
+#define AcornSSL_Recv       0x50F87
+#define AcornSSL_Setsockopt 0x50F8B
+#define AcornSSL_Send       0x50F8F
+#define SOL_SOCKET          0xFFFF
+#define SO_RCVTIMEO         0x1006
+#define SO_SNDTIMEO         0x1005
+#define SO_ACORNSSL_HOSTNAME 0x11E0
+#define SO_ACORNSSL_PROMPTTIME 0x11E1
+#define SO_ACORNSSL_ALPN    0x11E8
+
+#define RBUF 16384
+
+typedef struct {
+  http_conn_t *c;
+  uint8_t      buf[RBUF];
+  size_t       pos, len;
+  bool         eof;
+} reader_t;
+
+typedef struct {
+  char    *h_name;
+  char   **h_aliases;
+  int      h_addrtype, h_length;
+  char   **h_addr_list;
+} hostent_t;
+
+static _kernel_oserror *err(const char *token_default, const char *p0)
+{
+  return dav_error(0x10000 + DAV_FS_NUMBER * 256 + 0xC7, token_default, p0);
+}
+
+void http_init(http_conn_t *c)
+{
+  memset(c, 0, sizeof *c);
+  c->sock = -1;
+  c->port = 80;
+  c->timeout_cs = 3000;
+}
+
+void http_close(http_conn_t *c)
+{
+  if (c->sock >= 0)
+    (void)_swix(c->tls ? AcornSSL_Close : Socket_Close, _IN(0), c->sock);
+  c->sock = -1;
+}
+
+void http_reply_free(http_reply_t *r)
+{
+  free(r->data);
+  r->data = NULL;
+  r->length = 0;
+}
+
+/* --- URLs ---------------------------------------------------------------- */
+
+void http_encode(const char *in, char *out, size_t size)
+{
+  static const char hex[] = "0123456789ABCDEF";
+  size_t n = 0;
+
+  for (; *in != '\0' && n + 4 < size; in++) {
+    unsigned char ch = (unsigned char)*in;
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+        ch == '-' || ch == '.' || ch == '_' || ch == '~' || ch == ',' || ch == '!' || ch == '$' ||
+        ch == '(' || ch == ')' || ch == '+' || ch == '\'' || ch == '=' || ch == '@' || ch == '*')
+      out[n++] = (char)ch;
+    else {
+      out[n++] = '%';
+      out[n++] = hex[ch >> 4];
+      out[n++] = hex[ch & 15];
+    }
+  }
+  out[n] = '\0';
+}
+
+static int hexval(char ch)
+{
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  return -1;
+}
+
+void http_decode(char *s)
+{
+  char *o = s;
+
+  for (; *s != '\0'; s++) {
+    if (*s == '%' && hexval(s[1]) >= 0 && hexval(s[2]) >= 0) {
+      *o++ = (char)(hexval(s[1]) << 4 | hexval(s[2]));
+      s += 2;
+    } else
+      *o++ = *s;
+  }
+  *o = '\0';
+}
+
+bool http_parse_url(const char *url, http_conn_t *c)
+{
+  const char *p, *host, *slash, *at;
+  size_t      n;
+
+  if (strncasecmp(url, "https://", 8) == 0 || strncasecmp(url, "davs://", 7) == 0) {
+    c->tls = true;
+    c->port = 443;
+    p = url + (url[4] == 's' || url[4] == 'S' ? 8 : 7);
+  } else if (strncasecmp(url, "http://", 7) == 0 || strncasecmp(url, "dav://", 6) == 0) {
+    c->tls = false;
+    c->port = 80;
+    p = url + (url[4] == ':' ? 7 : 6);
+  } else
+    return false;
+  slash = strchr(p, '/');
+  if (slash == NULL)
+    slash = p + strlen(p);
+  at = memchr(p, '@', (size_t)(slash - p));
+  if (at != NULL) {
+    n = (size_t)(at - p);
+    if (n >= sizeof c->user)
+      return false;
+    memcpy(c->user, p, n);
+    c->user[n] = '\0';
+    {
+      char *colon = strchr(c->user, ':');      /* a password in the URL is ignored */
+      if (colon != NULL)
+        *colon = '\0';
+    }
+    http_decode(c->user);
+    p = at + 1;
+  }
+  host = p;
+  n = (size_t)(slash - host);
+  if (n == 0 || n >= sizeof c->host)
+    return false;
+  memcpy(c->host, host, n);
+  c->host[n] = '\0';
+  {
+    char *colon = strrchr(c->host, ':');
+    if (colon != NULL && strchr(c->host, ']') == NULL) {
+      c->port = (unsigned)atoi(colon + 1);
+      *colon = '\0';
+      if (c->port == 0 || c->port > 65535)
+        return false;
+    }
+  }
+  snprintf(c->base, sizeof c->base, "%s", *slash == '/' ? slash : "/");
+  n = strlen(c->base);
+  if (c->base[n - 1] != '/' && n + 1 < sizeof c->base)
+    strcat(c->base, "/");
+  return true;
+}
+
+/* --- the connection ----------------------------------------------------- */
+
+static _kernel_oserror *resolve(http_conn_t *c)
+{
+  long       status = -1;
+  hostent_t *he = NULL;
+
+  if (_swix(0x46000 /* Resolver_GetHostByName */, _IN(1) | _OUTR(0, 1), c->host, &status, &he) !=
+          NULL || status != 0 || he == NULL || he->h_addr_list == NULL ||
+      he->h_addr_list[0] == NULL)
+    return err("DAVHost:The server %0 could not be found", c->host);
+  {
+    const uint8_t *a = (const uint8_t *)he->h_addr_list[0];
+    c->addr = (uint32_t)a[0] << 24 | (uint32_t)a[1] << 16 | (uint32_t)a[2] << 8 | a[3];
+  }
+  return NULL;
+}
+
+static _kernel_oserror *connect_(http_conn_t *c)
+{
+  uint8_t          sa[16];
+  _kernel_oserror *e;
+  long             s = -1;
+  int64_t          tv[2] = { (int64_t)(c->timeout_cs / 100), 0 };
+
+  if ((e = resolve(c)) != NULL)
+    return e;
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(c->port >> 8);
+  sa[3] = (uint8_t)c->port;
+  sa[4] = (uint8_t)(c->addr >> 24);
+  sa[5] = (uint8_t)(c->addr >> 16);
+  sa[6] = (uint8_t)(c->addr >> 8);
+  sa[7] = (uint8_t)c->addr;
+  if (c->tls) {
+    uint32_t zero = 0;
+    if ((e = _swix(AcornSSL_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &s)) != NULL) {
+      if ((e->errnum & 0xFFFFFF) == 0x1E6)
+        return err("DAVNoSSL:https needs the AcornSSL module, which is not loaded", NULL);
+      return e;
+    }
+    (void)_swix(AcornSSL_Setsockopt, _INR(0, 4), s, (long)SOL_SOCKET, (long)SO_ACORNSSL_HOSTNAME,
+                c->host, 8L);
+    /* No one to ask: a certificate that fails is refused, never accepted. */
+    (void)_swix(AcornSSL_Setsockopt, _INR(0, 4), s, (long)SOL_SOCKET,
+                (long)SO_ACORNSSL_PROMPTTIME, &zero, 4L);
+    (void)_swix(AcornSSL_Setsockopt, _INR(0, 4), s, (long)SOL_SOCKET, (long)SO_ACORNSSL_ALPN,
+                "http/1.1", 8L);
+    (void)_swix(AcornSSL_Setsockopt, _INR(0, 4), s, (long)SOL_SOCKET, (long)SO_RCVTIMEO, tv, 16L);
+    if ((e = _swix(AcornSSL_Connect, _INR(0, 2), s, sa, 16L)) != NULL) {
+      static _kernel_oserror copy;
+      copy = *e;
+      (void)_swix(AcornSSL_Close, _IN(0), s);
+      return &copy;
+    }
+  } else {
+    if ((e = _swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &s)) != NULL)
+      return e;
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, (long)SOL_SOCKET, (long)SO_RCVTIMEO, tv, 16L);
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, (long)SOL_SOCKET, (long)SO_SNDTIMEO, tv, 16L);
+    if ((e = _swix(Socket_Connect, _INR(0, 2), s, sa, 16L)) != NULL) {
+      static _kernel_oserror copy;
+      copy = *e;
+      (void)_swix(Socket_Close, _IN(0), s);
+      return &copy;
+    }
+  }
+  c->sock = s;
+  return NULL;
+}
+
+static _kernel_oserror *send_all(http_conn_t *c, const void *data, size_t len)
+{
+  const char *p = data;
+
+  while (len > 0) {
+    long             n = 0;
+    _kernel_oserror *e = _swix(c->tls ? AcornSSL_Send : Socket_Send, _INR(0, 3) | _OUT(0),
+                               c->sock, p, (long)len, 0L, &n);
+    if (e != NULL)
+      return e;
+    if (n <= 0)
+      return err("DAVSend:The server stopped taking data", NULL);
+    p += n;
+    len -= (size_t)n;
+    c->bytes_out += (uint64_t)n;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *fill(reader_t *r)
+{
+  long             n = 0;
+  _kernel_oserror *e;
+
+  if (r->pos > 0 && r->pos < r->len)
+    memmove(r->buf, r->buf + r->pos, r->len - r->pos);
+  r->len -= r->pos;
+  r->pos = 0;
+  if (r->len == RBUF)
+    return NULL;
+  e = _swix(r->c->tls ? AcornSSL_Recv : Socket_Recv, _INR(0, 3) | _OUT(0), r->c->sock,
+            r->buf + r->len, (long)(RBUF - r->len), 0L, &n);
+  if (e != NULL)
+    return e;
+  if (n <= 0)
+    r->eof = true;
+  else {
+    r->len += (size_t)n;
+    r->c->bytes_in += (uint64_t)n;
+  }
+  return NULL;
+}
+
+/* A line without its CRLF into out; false at the end of the stream. */
+static _kernel_oserror *read_line(reader_t *r, char *out, size_t size, bool *got)
+{
+  size_t n = 0;
+
+  *got = false;
+  for (;;) {
+    while (r->pos < r->len) {
+      char ch = (char)r->buf[r->pos++];
+      if (ch == '\n') {
+        if (n > 0 && out[n - 1] == '\r')
+          n--;
+        out[n] = '\0';
+        *got = true;
+        return NULL;
+      }
+      if (n + 1 < size)
+        out[n++] = ch;
+    }
+    if (r->eof)
+      return NULL;
+    {
+      _kernel_oserror *e = fill(r);
+      if (e != NULL)
+        return e;
+      if (r->eof && r->pos >= r->len)
+        return NULL;
+    }
+  }
+}
+
+static _kernel_oserror *take(reader_t *r, uint64_t want, http_reply_t *reply, bool *stopped)
+{
+  while (want > 0) {
+    size_t           have, n;
+    _kernel_oserror *e;
+    if (r->pos >= r->len) {
+      if ((e = fill(r)) != NULL)
+        return e;
+      if (r->pos >= r->len)
+        return err("DAVShort:The server's reply was cut short", NULL);
+    }
+    have = r->len - r->pos;
+    n = want < have ? (size_t)want : have;
+    if (reply != NULL && !*stopped) {
+      if (reply->sink != NULL) {
+        if (!reply->sink(reply->ctx, r->buf + r->pos, n))
+          *stopped = true;
+      } else if (reply->length + n <= (reply->limit != 0 ? reply->limit : 4u << 20)) {
+        char *more = realloc(reply->data, reply->length + n + 1);
+        if (more == NULL)
+          return err("DAVMem:WebDAV has no memory for that", NULL);
+        reply->data = more;
+        memcpy(reply->data + reply->length, r->buf + r->pos, n);
+        reply->length += n;
+        reply->data[reply->length] = '\0';
+      }
+    }
+    r->pos += n;
+    want -= n;
+  }
+  return NULL;
+}
+
+/* --- authentication ------------------------------------------------------ */
+
+/* Bytes from the HAL's generator (HAL_Random, OS_Hardware 135). */
+static bool hal_random(uint8_t *out, size_t n)
+{
+  uint32_t words[8];
+  long     got = 0;
+
+  if (n > sizeof words ||
+      _swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), words, 8L, 0L, 135L, &got) != NULL ||
+      got != 8)
+    return false;
+  memcpy(out, words, n);
+  return true;
+}
+
+static void hex_of(const uint8_t *h, size_t n, char *out)
+{
+  for (size_t i = 0; i < n; i++)
+    snprintf(out + 2 * i, 3, "%02x", h[i]);
+}
+
+static void digest_hash(const http_conn_t *c, const char *in, char *out)
+{
+  uint8_t h[32];
+
+  if (strcasecmp(c->algorithm, "SHA-256") == 0) {
+    mbedtls_sha256((const unsigned char *)in, strlen(in), h, 0);
+    hex_of(h, 32, out);
+  } else {
+    mbedtls_md5((const unsigned char *)in, strlen(in), h);
+    hex_of(h, 16, out);
+  }
+}
+
+/* The value of name="..." or name=token in a challenge. */
+static bool param(const char *s, const char *name, char *out, size_t size)
+{
+  size_t n = strlen(name);
+
+  for (const char *p = s; (p = strstr(p, name)) != NULL; p += n) {
+    if ((p == s || p[-1] == ' ' || p[-1] == ',') && p[n] == '=') {
+      const char *v = p + n + 1;
+      size_t      k = 0;
+      if (*v == '"') {
+        v++;
+        while (*v != '\0' && *v != '"' && k + 1 < size) {
+          if (*v == '\\' && v[1] != '\0')
+            v++;
+          out[k++] = *v++;
+        }
+      } else
+        while (*v != '\0' && *v != ',' && *v != ' ' && k + 1 < size)
+          out[k++] = *v++;
+      out[k] = '\0';
+      return true;
+    }
+  }
+  return false;
+}
+
+static void learn_challenge(http_conn_t *c, const char *value)
+{
+  if (strncasecmp(value, "Digest", 6) == 0) {
+    char qop[64] = "";
+    c->scheme = 2;
+    (void)param(value, "realm", c->realm, sizeof c->realm);
+    (void)param(value, "nonce", c->nonce, sizeof c->nonce);
+    if (!param(value, "opaque", c->opaque, sizeof c->opaque))
+      c->opaque[0] = '\0';
+    if (!param(value, "algorithm", c->algorithm, sizeof c->algorithm))
+      snprintf(c->algorithm, sizeof c->algorithm, "MD5");
+    c->qop_auth = param(value, "qop", qop, sizeof qop) && strstr(qop, "auth") != NULL;
+    c->nc = 0;
+  } else if (strncasecmp(value, "Basic", 5) == 0 && c->scheme != 2) {
+    c->scheme = 1;
+    (void)param(value, "realm", c->realm, sizeof c->realm);
+  }
+}
+
+static void auth_header(http_conn_t *c, const char *method, const char *path, char *out,
+                        size_t size)
+{
+  out[0] = '\0';
+  if (c->user[0] == '\0')
+    return;
+  if (c->scheme == 1 && c->tls) {
+    char   pair[260];
+    char   b64[360];
+    size_t n = 0;
+    snprintf(pair, sizeof pair, "%s:%s", c->user, c->password);
+    if (mbedtls_base64_encode((unsigned char *)b64, sizeof b64, &n, (const unsigned char *)pair,
+                              strlen(pair)) == 0)
+      snprintf(out, size, "Authorization: Basic %s\r\n", b64);
+    memset(pair, 0, sizeof pair);
+    memset(b64, 0, sizeof b64);
+  } else if (c->scheme == 2) {
+    char    a1[400], a2[600], ha1[65], ha2[65], resp[65], cnonce[17], line[900];
+    uint8_t rnd[8];
+    if (!hal_random(rnd, sizeof rnd))
+      for (unsigned i = 0; i < 8; i++)
+        rnd[i] = (uint8_t)(dav_now_cs() * 2654435761u >> (i * 3));
+    hex_of(rnd, 8, cnonce);
+    c->nc++;
+    snprintf(a1, sizeof a1, "%s:%s:%s", c->user, c->realm, c->password);
+    digest_hash(c, a1, ha1);
+    memset(a1, 0, sizeof a1);
+    snprintf(a2, sizeof a2, "%s:%s", method, path);
+    digest_hash(c, a2, ha2);
+    if (c->qop_auth)
+      snprintf(line, sizeof line, "%s:%s:%08x:%s:auth:%s", ha1, c->nonce, c->nc, cnonce, ha2);
+    else
+      snprintf(line, sizeof line, "%s:%s:%s", ha1, c->nonce, ha2);
+    digest_hash(c, line, resp);
+    memset(ha1, 0, sizeof ha1);
+    if (c->qop_auth)
+      snprintf(out, size,
+               "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", "
+               "algorithm=%s, response=\"%s\", qop=auth, nc=%08x, cnonce=\"%s\"%s%s%s\r\n",
+               c->user, c->realm, c->nonce, path, c->algorithm, resp, c->nc, cnonce,
+               c->opaque[0] != '\0' ? ", opaque=\"" : "", c->opaque,
+               c->opaque[0] != '\0' ? "\"" : "");
+    else
+      snprintf(out, size,
+               "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", "
+               "algorithm=%s, response=\"%s\"%s%s%s\r\n",
+               c->user, c->realm, c->nonce, path, c->algorithm, resp,
+               c->opaque[0] != '\0' ? ", opaque=\"" : "", c->opaque,
+               c->opaque[0] != '\0' ? "\"" : "");
+  }
+}
+
+/* --- one exchange ----------------------------------------------------------- */
+
+static _kernel_oserror *exchange(http_conn_t *c, const char *method, const char *path,
+                                 const char *extra, const http_body_t *body, http_reply_t *reply,
+                                 bool *retry, char *challenge, size_t chsize)
+{
+  static const size_t HEAD = 4096;
+  char            *head = malloc(HEAD), auth[1024], line[1024];
+  reader_t        *r = malloc(sizeof *r);
+  _kernel_oserror *e = NULL;
+  uint64_t         length = 0;
+  bool             have_length = false, chunked = false, close_after = false, got, stopped = false;
+  bool             fresh = false;
+
+  *retry = false;
+  challenge[0] = '\0';
+  if (head == NULL || r == NULL) {
+    free(head);
+    free(r);
+    return err("DAVMem:WebDAV has no memory for that", NULL);
+  }
+  if (c->sock < 0) {
+    if ((e = connect_(c)) != NULL)
+      goto out;
+    fresh = true;
+  }
+  auth_header(c, method, path, auth, sizeof auth);
+  {
+    char hostport[160];
+    if ((c->tls && c->port == 443) || (!c->tls && c->port == 80))
+      snprintf(hostport, sizeof hostport, "%s", c->host);
+    else
+      snprintf(hostport, sizeof hostport, "%s:%u", c->host, c->port);
+    snprintf(head, HEAD,
+             "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: RiscOS-64-WebDAV/0.01\r\n%s%s"
+             "Content-Length: %llu\r\n%s%s%s\r\n",
+             method, path, hostport, auth, extra != NULL ? extra : "",
+             (unsigned long long)(body != NULL ? body->length : 0),
+             body != NULL && body->type != NULL ? "Content-Type: " : "",
+             body != NULL && body->type != NULL ? body->type : "",
+             body != NULL && body->type != NULL ? "\r\n" : "");
+  }
+  memset(auth, 0, sizeof auth);
+  c->requests++;
+  e = send_all(c, head, strlen(head));
+  memset(head, 0, HEAD);
+  if (e == NULL && body != NULL && body->length > 0) {
+    if (body->data != NULL)
+      e = send_all(c, body->data, (size_t)body->length);
+    else {
+      char    *chunk = malloc(65536);
+      uint64_t at = 0;
+      if (chunk == NULL)
+        e = err("DAVMem:WebDAV has no memory for that", NULL);
+      while (e == NULL && at < body->length) {
+        size_t want = body->length - at > 65536 ? 65536 : (size_t)(body->length - at);
+        long   n = body->read(body->ctx, at, chunk, want);
+        if (n <= 0)
+          e = err("DAVCache:The file being sent could not be read from the cache", NULL);
+        else {
+          e = send_all(c, chunk, (size_t)n);
+          at += (uint64_t)n;
+        }
+      }
+      free(chunk);
+    }
+  }
+  if (e != NULL) {
+    http_close(c);
+    *retry = !fresh;                         /* a kept-alive connection the server closed */
+    goto out;
+  }
+  memset(r, 0, sizeof *r);
+  r->c = c;
+  /* The status line, skipping 1xx. */
+  do {
+    if ((e = read_line(r, line, sizeof line, &got)) != NULL || !got) {
+      http_close(c);
+      *retry = !fresh && e == NULL;
+      if (e == NULL)
+        e = err("DAVClosed:The server closed the connection", NULL);
+      goto out;
+    }
+    if (strncmp(line, "HTTP/1.", 7) != 0) {
+      e = err("DAVReply:The server's reply was not HTTP", NULL);
+      http_close(c);
+      goto out;
+    }
+    c->status = atoi(line + 9);
+    snprintf(c->reason, sizeof c->reason, "%s", strlen(line) > 13 ? line + 13 : "");
+    if (c->status >= 100 && c->status < 200)
+      while ((e = read_line(r, line, sizeof line, &got)) == NULL && got && line[0] != '\0')
+        ;
+  } while (e == NULL && c->status >= 100 && c->status < 200);
+  if (strncmp(line, "HTTP/1.0", 8) == 0)
+    close_after = true;
+  c->etag[0] = '\0';
+  c->location[0] = '\0';
+  while ((e = read_line(r, line, sizeof line, &got)) == NULL && got && line[0] != '\0') {
+    char *v = strchr(line, ':');
+    if (v == NULL)
+      continue;
+    *v++ = '\0';
+    while (*v == ' ' || *v == '\t')
+      v++;
+    if (strcasecmp(line, "Content-Length") == 0) {
+      length = strtoull(v, NULL, 10);
+      have_length = true;
+    } else if (strcasecmp(line, "Transfer-Encoding") == 0 && strstr(v, "chunked") != NULL)
+      chunked = true;
+    else if (strcasecmp(line, "Connection") == 0 && strncasecmp(v, "close", 5) == 0)
+      close_after = true;
+    else if (strcasecmp(line, "ETag") == 0)
+      snprintf(c->etag, sizeof c->etag, "%s", v);
+    else if (strcasecmp(line, "Location") == 0)
+      snprintf(c->location, sizeof c->location, "%s", v);
+    else if (strcasecmp(line, "WWW-Authenticate") == 0) {
+      /* Digest preferred over Basic, whichever order they come in. */
+      if (challenge[0] == '\0' || strncasecmp(v, "Digest", 6) == 0)
+        snprintf(challenge, chsize, "%s", v);
+    }
+  }
+  if (e != NULL)
+    goto out;
+  if (c->status == 401)
+    reply = NULL;                            /* the body of a refusal is not wanted */
+  /* The body: none for HEAD, 204 and 304. */
+  if (strcmp(method, "HEAD") == 0 || c->status == 204 || c->status == 304)
+    ;
+  else if (chunked) {
+    for (;;) {
+      uint64_t n;
+      if ((e = read_line(r, line, sizeof line, &got)) != NULL || !got)
+        break;
+      n = strtoull(line, NULL, 16);
+      if (n == 0) {
+        while ((e = read_line(r, line, sizeof line, &got)) == NULL && got && line[0] != '\0')
+          ;
+        break;
+      }
+      if ((e = take(r, n, reply, &stopped)) != NULL)
+        break;
+      if ((e = read_line(r, line, sizeof line, &got)) != NULL)
+        break;
+    }
+  } else if (have_length)
+    e = take(r, length, reply, &stopped);
+  else {
+    /* To the end of the connection. */
+    close_after = true;
+    for (;;) {
+      if (r->pos >= r->len && ((e = fill(r)) != NULL || r->eof))
+        break;
+      if ((e = take(r, r->len - r->pos, reply, &stopped)) != NULL)
+        break;
+    }
+  }
+  if (e != NULL || close_after || r->pos != r->len)
+    http_close(c);
+out:
+  free(head);
+  free(r);
+  return e;
+}
+
+_kernel_oserror *http_request(http_conn_t *c, const char *method, const char *path,
+                              const char *extra, const http_body_t *body, http_reply_t *reply)
+{
+  char             challenge[512];
+  bool             retry = false;
+  _kernel_oserror *e;
+
+  e = exchange(c, method, path, extra, body, reply, &retry, challenge, sizeof challenge);
+  if (e != NULL && retry) {
+    c->reconnects++;
+    if (reply != NULL && reply->sink == NULL)
+      http_reply_free(reply);
+    e = exchange(c, method, path, extra, body, reply, &retry, challenge, sizeof challenge);
+  }
+  if (e == NULL && c->status == 401 && challenge[0] != '\0' && c->user[0] != '\0') {
+    int before = c->scheme;
+    learn_challenge(c, challenge);
+    if (c->scheme == 1 && !c->tls)
+      return err("DAVClear:The server wants the password sent unprotected; use https", NULL);
+    if (before != 2 || strstr(challenge, "stale=true") != NULL || before == 0 || c->nc == 0) {
+      if (reply != NULL && reply->sink == NULL)
+        http_reply_free(reply);
+      e = exchange(c, method, path, extra, body, reply, &retry, challenge, sizeof challenge);
+    }
+  }
+  if (e == NULL && c->status == 401)
+    return dav_error(0x10000 + DAV_FS_NUMBER * 256 + 0xBD,
+                     "DAVAuth:The server refused the user name or password", NULL);
+  return e;
+}
