@@ -47,6 +47,8 @@ static struct {
   bool    gpio;              /* GPIO1_A3 */
   unsigned pu_writes;        /* Switches0 writes with a pull-up */
   unsigned gpio_on_count;
+  unsigned gpio_off_count;   /* high to low */
+  int     percent;           /* the battery's charge, -1 not known */
 } f;
 
 static unsigned failures, checks;
@@ -144,6 +146,8 @@ void typec_vbus(bool on)
 {
   if (on && !f.gpio)
     f.gpio_on_count++;
+  if (!on && f.gpio)
+    f.gpio_off_count++;
   f.gpio = on;
 }
 
@@ -157,9 +161,16 @@ void typec_delay_us(unsigned us)
   (void)us;
 }
 
+bool typec_may_source(bool cut, int *percent)
+{
+  *percent = f.percent;
+  return f.percent < 0 || f.percent >= (cut ? 8 : 15);
+}
+
 static void reset_fake(void)
 {
   memset(&f, 0, sizeof f);
+  f.percent = 60;
   f.reg[0x01] = 0x91;                   /* FUSB302B rev B */
   f.reg[0x02] = 0x03;
   f.reg[0x04] = 0x31;
@@ -461,7 +472,7 @@ static void test_quiet(void)
   f.cc[1] = T_RP;
   f.partner_vbus = true;
   looks(600, "a minute of charging");
-  CHECK(logs == l + 1, "charging: %u log lines in a minute", logs - l);
+  CHECK(logs == l + 2, "charging: %u log lines in a minute (sink, then its current)", logs - l);
 }
 
 static void test_stop(void)
@@ -473,6 +484,114 @@ static void test_stop(void)
   typec_stop();
   CHECK(!f.gpio, "stop: 5 V still on");
   CHECK((f.reg[0x02] & 0xC3) == 0x03, "stop: not a sink: &%02X", f.reg[0x02]);
+}
+
+static void test_low_battery(void)
+{
+  /* A dock with no supply at 10%: refused, and stays refused quietly. */
+  fresh();
+  f.percent = 10;
+  f.cc[1] = T_RD;
+  looks(20, "low battery sink");
+  CHECK(f.gpio_on_count == 0, "low battery: 5 V on");
+  CHECK(typec_state() == TYPEC_REFUSED, "low battery: state %d", typec_state());
+  CHECK(typec_power() == TYPEC_POWER_REFUSED, "low battery: power %u", typec_power());
+  unsigned l = logs;
+  looks(300, "refused for 30 s");
+  CHECK(logs == l, "refused: %u log lines in 30 s", logs - l);
+  CHECK(f.gpio_on_count == 0, "refused: 5 V on");
+  /* Charged elsewhere since (the charge is checked every 5 s). */
+  f.percent = 40;
+  looks(80, "charged");
+  CHECK(f.gpio && typec_state() == TYPEC_SOURCE, "charged: not powered (state %d)",
+        typec_state());
+  /* Refused, then unplugged: looking again. */
+  fresh();
+  f.percent = 5;
+  f.cc[2] = T_RD;
+  looks(20, "low battery sink on CC2");
+  f.cc[2] = T_OPEN;
+  looks(4, "unplugged");
+  CHECK(typec_state() == TYPEC_UNATTACHED, "refused then unplugged: state %d", typec_state());
+  /* Refused, then the dock's own supply comes on: a sink, charging. */
+  fresh();
+  f.percent = 5;
+  f.cc[1] = T_RD;
+  looks(20, "refused dock");
+  f.cc[1] = T_RP;
+  f.partner_vbus = true;
+  looks(3, "dock supply on");
+  CHECK(typec_state() == TYPEC_SINK, "dock supply on: state %d", typec_state());
+  /* Not known: as before, powered. */
+  fresh();
+  f.percent = -1;
+  f.cc[1] = T_RD;
+  looks(12, "charge not known");
+  CHECK(f.gpio, "charge not known: not powered");
+}
+
+static void test_cut_when_flat(void)
+{
+  fresh();
+  f.percent = 30;
+  f.cc[1] = T_RD;
+  looks(12, "dock on battery");
+  CHECK(f.gpio && typec_power() == TYPEC_POWER_SOURCE, "dock on battery: not powered");
+  f.percent = 9;
+  looks(60, "at 9%");
+  CHECK(f.gpio, "at 9%%: cut too early");
+  f.percent = 7;
+  looks(60, "at 7%");
+  CHECK(!f.gpio && typec_state() == TYPEC_REFUSED, "at 7%%: still powered (state %d)",
+        typec_state());
+  looks(100, "after the cut");
+  CHECK(f.gpio_on_count == 1, "after the cut: powered again (%u)", f.gpio_on_count);
+}
+
+static void test_firmware_kept(void)
+{
+  /* U-Boot powered the dock: Rp on both pins, measure on, 5 V high. */
+  fresh();
+  f.reg[0x02] = 0xC0;
+  f.reg[0x0B] = 0x0F;
+  f.reg[0x08] = 0x02;
+  f.gpio = true;
+  f.cc[1] = T_RD;
+  looks(30, "firmware's dock");
+  CHECK(f.gpio && f.gpio_off_count == 0, "firmware's dock: power cut (%u)", f.gpio_off_count);
+  CHECK(typec_state() == TYPEC_SOURCE, "firmware's dock: state %d", typec_state());
+  f.cc[1] = T_OPEN;
+  looks(1, "firmware's dock unplugged");
+  CHECK(!f.gpio, "firmware's dock unplugged: 5 V still on");
+  /* The same at low charge: off. */
+  fresh();
+  f.reg[0x02] = 0xC0;
+  f.reg[0x0B] = 0x0F;
+  f.gpio = true;
+  f.percent = 3;
+  f.cc[1] = T_RD;
+  looks(5, "firmware's dock, flat battery");
+  CHECK(!f.gpio && typec_state() == TYPEC_REFUSED, "flat: state %d", typec_state());
+  /* Firmware's 5 V with nothing there: off as before. */
+  fresh();
+  f.reg[0x02] = 0xC0;
+  f.reg[0x0B] = 0x0F;
+  f.gpio = true;
+  looks(3, "firmware's 5 V, nothing there");
+  CHECK(!f.gpio, "firmware's 5 V, nothing there: still on");
+}
+
+static void test_advertised_current(void)
+{
+  fresh();
+  f.cc[1] = T_RP;
+  f.partner_vbus = true;
+  looks(5, "default Rp charger");
+  CHECK(typec_power() == (TYPEC_POWER_SINK | TYPEC_RP_DEFAULT << 8), "default Rp: power &%X",
+        typec_power());
+  char line[200];
+  typec_describe(line, sizeof line);
+  CHECK(strstr(line, "default USB power") != NULL, "describe: %s", line);
 }
 
 int main(void)
@@ -492,6 +611,10 @@ int main(void)
   test_toggle_left_on();
   test_quiet();
   test_stop();
+  test_low_battery();
+  test_cut_when_flat();
+  test_firmware_kept();
+  test_advertised_current();
   printf("typectest: %u checks, %u failures\n", checks, failures);
   return failures != 0;
 }
