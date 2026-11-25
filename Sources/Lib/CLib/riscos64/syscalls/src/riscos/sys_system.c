@@ -11,6 +11,9 @@
 #include "syscall.h"
 #include "riscos.h"
 
+/* sys_memory.c */
+hidden int __riscos_user_writable(const void *where, unsigned long length);
+
 /* A ROM string (OS_ReadSysInfo 9: 0 the OS's name, 2 its build date). */
 static void rom_string(long which, char *out, size_t size)
 {
@@ -100,6 +103,7 @@ static long limits(long pid, long resource, const struct rlimit *new, struct rli
 	__riscos_regs(r);
 	r[0] = 17; r[1] = resource;
 	if (new) { r[2] = 1; r[3] = (long)new->rlim_cur; r[4] = (long)new->rlim_max; }
+	if (old && !__riscos_user_writable(old, sizeof *old)) return -EFAULT;
 	if ((e = __riscos_call(OS_Process, r)) < 0) return e;
 	if (old) { old->rlim_cur = (rlim_t)r[3]; old->rlim_max = (rlim_t)r[4]; }
 	return 0;
