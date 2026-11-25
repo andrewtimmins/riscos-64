@@ -1197,10 +1197,20 @@ def build(a):
         preload.append("$A/lib/libdebstubs.so")
         note("libdebstubs.so: !AppStore's (the stubs the tested applications need)")
     if stubs and cc:
+        # compat/glue.c does some properly (newer librsvg and HarfBuzz calls
+        # on our older libraries): those are built in, not stubbed.
+        glue_c = os.path.join(HERE, "compat", "glue.c")
+        glue = set(" ".join(l.split("GLUE:", 1)[1] for l in open(glue_c) if "GLUE:" in l).split())
+        glued = sorted(x for x, _ in stubs if x in glue)
+        stubs = [(x, t) for x, t in stubs if x not in glue]
         sfile = os.path.join(work, "debstubs.c")
         with open(sfile, "w") as f:
             f.write("/* What our libraries lack that this program imports (mkdebapp's symbol check):\n"
-                    "   each returns 0 and says so once on stderr. */\n#include <stdio.h>\n")
+                    "   each returns 0 and says so once on stderr. */\n")
+            if glued:
+                f.write('#include "%s"\n' % glue_c)
+                note("compat/glue.c: %s" % " ".join(glued))
+            f.write("#include <stdio.h>\n")
             for s, typ in stubs:
                 if typ == "OBJECT":   # a pointer that is never set (epoxy's GLX entry points)
                     f.write("void *%s[4];\n" % s)
