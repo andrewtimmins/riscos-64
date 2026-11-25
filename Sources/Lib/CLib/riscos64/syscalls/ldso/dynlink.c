@@ -1222,6 +1222,15 @@ static void makefuncdescs(struct dso *p)
 	}
 }
 
+/* RiscOS-64: a loaded library's DT_SONAME, or 0. */
+static const char *dso_soname(const struct dso *p)
+{
+	if (!p->dynv || !p->strings) return 0;
+	for (const size_t *d = p->dynv; d[0]; d += 2)
+		if (d[0] == DT_SONAME) return p->strings + d[1];
+	return 0;
+}
+
 static struct dso *load_library_(const char *name, struct dso *needed_by);
 
 /* RiscOS-64: load_library timed for LD_DEBUG=statistics; a library's
@@ -1305,6 +1314,19 @@ static struct dso *load_library_(const char *name, struct dso *needed_by)
 		/* Search for the name to see if it's already loaded */
 		for (p=head->next; p; p=p->next) {
 			if (p->shortname && !strcmp(p->shortname, name)) {
+				return p;
+			}
+		}
+		/* RiscOS-64: and, as glibc does, a library already loaded
+		 * whose DT_SONAME is the name, though it was loaded by its
+		 * path.  Mozilla's XPCOM glue loads dependentlibs.list's
+		 * libraries from its own directory by path (libnssutil3.so
+		 * before libnss3.so), and libnss3.so's DT_NEEDED for
+		 * libnssutil3.so must find that copy: the directory is on
+		 * no search path (Thunderbird from !AppStore, 25/11/2026). */
+		for (p=head->next; p; p=p->next) {
+			const char *so = dso_soname(p);
+			if (so && !strcmp(so, name)) {
 				return p;
 			}
 		}
