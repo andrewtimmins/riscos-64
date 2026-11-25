@@ -25,7 +25,7 @@ KERNELLIB := ../../Lib/KernelLib
 MBEDTLS   := ../../Lib/mbedTLS
 WORK      := work
 OBJ       := $(WORK)/o
-SOURCES   := module crypt names auth server files rpc net wsd mdns client clientfs selftest
+SOURCES   := module crypt names auth server files rpc net wsd mdns client clientfs selftest free
 OBJECTS   := $(OBJ)/SMBHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
              $(OBJ)/resources.s.o
 
