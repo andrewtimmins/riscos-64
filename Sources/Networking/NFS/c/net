@@ -1,0 +1,616 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* net.c: the NFS module's worker and its sockets (h.nfsmod).
+ *
+ * One worker (OS_Worker, "NFS"), a kernel thread of no task and so root,
+ * owns every socket the server half has and the mDNS one: UDP and TCP on
+ * 2049 (NFS), 20048 (MOUNT) and 111 (portmap and rpcbind, unless
+ * something else already has it), and UDP 5353 (mDNS, for both halves).
+ * It waits on all of them at once (Socket_Select, which lets go of the
+ * Internet module's lock while it waits), accepts connections, gathers
+ * each TCP record (RFC 5531's record marking: a 4-byte mark, the top bit
+ * on the last fragment), has c.server answer it, and sends the reply,
+ * keeping what a slow client has not taken yet so that it never blocks
+ * the rest.  Native threads only; the client half's calls are made on
+ * the callers' own threads (c.rpcclient) and never come here. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "nfsmod.h"
+
+#define Socket_Creat      0x41200
+#define Socket_Bind       0x41201
+#define Socket_Listen     0x41202
+#define Socket_Accept     0x41203
+#define Socket_Recv       0x41205
+#define Socket_Recvfrom   0x41206
+#define Socket_Send       0x41208
+#define Socket_Sendto     0x41209
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define Socket_Select     0x41211
+#define Socket_Ioctl      0x41212
+
+#define SOL_SOCKET    0xFFFFL
+#define SO_REUSEADDR  0x0004L
+#define SO_BROADCAST  0x0020L
+#define IPPROTO_IP    0L
+#define IP_TTL        4L
+#define IP_MULTICAST_TTL 10L
+#define IP_ADD_MEMBERSHIP 12L
+#define FIONBIO       0x8004667EL
+#define SIOCGIFCONF   0xC0106924L
+#define SIOCGIFFLAGS  0xC0206911L
+#define SIOCGIFNETMASK 0xC0206925L
+#define IFF_UP        0x1
+#define IFF_LOOPBACK  0x8
+#define EWOULDBLOCK   35
+
+#define CONNS         32u
+
+enum { S_NFS_U, S_MNT_U, S_PMAP_U, S_NFS_T, S_MNT_T, S_PMAP_T, S_MDNS, SOCKS };
+
+typedef struct {
+  long     sock;                         /* -1: free */
+  uint32_t addr;
+  uint8_t *in;                           /* a record being gathered */
+  size_t   have;                         /* bytes in in[] */
+  uint8_t *rec;                          /* the record's fragments so far */
+  size_t   rec_len;
+  uint8_t *out;                          /* a reply not all sent */
+  size_t   out_len, out_at;
+  unsigned long last;
+} conn_t;
+
+extern void nfs_net_entry(void);
+
+static long          socks[SOCKS] = { -1, -1, -1, -1, -1, -1, -1 };
+static conn_t        conns[CONNS];
+static long          worker;
+static volatile uint32_t stop;
+static volatile bool running;
+static volatile bool serving;
+static mtx_t         net_lock;
+static bool          lock_made;
+static uint8_t      *reply;              /* NFS_RECORD_MOST + 4 */
+static uint8_t      *dgram;
+
+static void say(uint32_t a, char *out, size_t size)
+{
+  snprintf(out, size, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16 & 255),
+           (unsigned)(a >> 8 & 255), (unsigned)(a & 255));
+}
+
+unsigned nfs_interfaces(uint32_t *addrs, uint32_t *masks, unsigned most)
+{
+  uint8_t  reqs[8][32];
+  struct { int len; uint8_t *buf; } ifc = { (int)sizeof reqs, &reqs[0][0] };
+  unsigned n = 0;
+  long     s = socks[S_MDNS];
+  bool     own = false;
+
+  if (s < 0) {
+    if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 2L, 0L, &s) != NULL)
+      return 0;
+    own = true;
+  }
+  if (_swix(Socket_Ioctl, _INR(0, 2), s, SIOCGIFCONF, &ifc) == NULL)
+    for (int at = 0; at + 32 <= ifc.len && n < most; at += 32) {
+      uint8_t  req[32];
+      uint16_t flags;
+      uint32_t a;
+      memcpy(req, &reqs[0][0] + at, 32);
+      a = (uint32_t)req[20] << 24 | (uint32_t)req[21] << 16 | (uint32_t)req[22] << 8 | req[23];
+      if (_swix(Socket_Ioctl, _INR(0, 2), s, SIOCGIFFLAGS, req) != NULL)
+        continue;
+      memcpy(&flags, req + 16, 2);
+      if ((flags & IFF_UP) == 0 || (flags & IFF_LOOPBACK) != 0 || a == 0 || a >> 24 == 127)
+        continue;
+      memcpy(req, &reqs[0][0] + at, 32);
+      if (_swix(Socket_Ioctl, _INR(0, 2), s, SIOCGIFNETMASK, req) != NULL)
+        continue;
+      addrs[n] = a;
+      masks[n] = (uint32_t)req[20] << 24 | (uint32_t)req[21] << 16 | (uint32_t)req[22] << 8 | req[23];
+      n++;
+    }
+  if (own)
+    (void)_swix(Socket_Close, _IN(0), s);
+  return n;
+}
+
+static long open_socket(bool tcp, uint16_t port)
+{
+  uint8_t sa[16];
+  int     one = 1;
+  long    s = -1;
+
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, tcp ? 1L : 2L, 0L, &s) != NULL)
+    return -1;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_REUSEADDR, &one, 4L);
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  if (_swix(Socket_Bind, _INR(0, 2), s, sa, 16L) != NULL ||
+      (tcp && _swix(Socket_Listen, _INR(0, 1), s, 8L) != NULL)) {
+    (void)_swix(Socket_Close, _IN(0), s);
+    return -1;
+  }
+  (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one);
+  return s;
+}
+
+static void close_conn(conn_t *c)
+{
+  if (c->sock >= 0)
+    (void)_swix(Socket_Close, _IN(0), c->sock);
+  free(c->in);
+  free(c->rec);
+  free(c->out);
+  memset(c, 0, sizeof *c);
+  c->sock = -1;
+}
+
+static void close_server_sockets(void)
+{
+  for (int i = S_NFS_U; i <= S_PMAP_T; i++)
+    if (socks[i] >= 0) {
+      (void)_swix(Socket_Close, _IN(0), socks[i]);
+      socks[i] = -1;
+    }
+  for (unsigned i = 0; i < CONNS; i++)
+    if (conns[i].sock >= 0)
+      close_conn(&conns[i]);
+}
+
+static _kernel_oserror *open_server_sockets(void)
+{
+  static _kernel_oserror busy = { 0x4B3, "NFS could not have its ports (2049, 20048): is another NFS server running?" };
+  static const struct { int which; bool tcp; uint16_t port; } want[] = {
+    { S_NFS_U, false, NFS_PORT }, { S_MNT_U, false, MOUNT_PORT }, { S_PMAP_U, false, PORTMAP_PORT },
+    { S_NFS_T, true, NFS_PORT }, { S_MNT_T, true, MOUNT_PORT }, { S_PMAP_T, true, PORTMAP_PORT }
+  };
+
+  for (size_t i = 0; i < sizeof want / sizeof want[0]; i++) {
+    socks[want[i].which] = open_socket(want[i].tcp, want[i].port);
+    if (socks[want[i].which] < 0) {
+      if (want[i].port == PORTMAP_PORT) {
+        nfs_log("portmap's port 111 (%s) is another program's: clients must be told the ports",
+                want[i].tcp ? "TCP" : "UDP");
+        continue;
+      }
+      close_server_sockets();
+      return &busy;
+    }
+  }
+  for (unsigned i = 0; i < CONNS; i++)
+    if (conns[i].in == NULL)
+      conns[i].sock = -1;
+  return NULL;
+}
+
+/* 224.0.0.251 joined on every interface with an address; again every
+ * 30 seconds, for interfaces that have come since (a group already
+ * joined says EADDRINUSE, which is passed over). */
+static void mdns_join(void)
+{
+  uint8_t mreq[8] = { 224, 0, 0, 251, 0, 0, 0, 0 };
+
+  if (socks[S_MDNS] >= 0)
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), socks[S_MDNS], IPPROTO_IP, IP_ADD_MEMBERSHIP, mreq,
+                8L);
+}
+
+static void send_dgram(long s, const void *buf, size_t len, uint32_t addr, uint16_t port)
+{
+  uint8_t sa[16];
+
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  sa[4] = (uint8_t)(addr >> 24);
+  sa[5] = (uint8_t)(addr >> 16);
+  sa[6] = (uint8_t)(addr >> 8);
+  sa[7] = (uint8_t)addr;
+  (void)_swix(Socket_Sendto, _INR(0, 5), s, buf, (long)len, 0L, sa, 16L);
+}
+
+void nfs_net_mdns_send(const void *buf, size_t len, uint32_t addr, uint16_t port)
+{
+  if (socks[S_MDNS] >= 0)
+    send_dgram(socks[S_MDNS], buf, len, addr, port);
+}
+
+static void drain_udp(int which)
+{
+  for (int n = 0; n < 32; n++) {
+    uint8_t  sa[16];
+    int      salen = 16;
+    long     got = 0;
+    uint32_t addr;
+    uint16_t port;
+    size_t   len;
+
+    memset(sa, 0, sizeof sa);
+    if (_swix(Socket_Recvfrom, _INR(0, 5) | _OUT(0), socks[which], dgram, (long)NFS_RECORD_MOST,
+              0L, sa, &salen, &got) != NULL || got <= 0)
+      return;
+    addr = (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7];
+    port = (uint16_t)(sa[2] << 8 | sa[3]);
+    if (which == S_MDNS) {
+      mdns_input(dgram, (size_t)got, addr, port);
+      continue;
+    }
+    if (!serving)
+      continue;
+    len = nfs_server_rpc(dgram, (size_t)got, addr, false, reply, 16000);
+    if (len > 0)
+      send_dgram(socks[which], reply, len, addr, port);
+  }
+}
+
+static void accept_on(int which)
+{
+  for (int n = 0; n < 8; n++) {
+    uint8_t sa[16];
+    int     salen = 16;
+    long    s = -1, one = 1;
+    conn_t *c = NULL;
+    char    from[16];
+
+    memset(sa, 0, sizeof sa);
+    if (_swix(Socket_Accept, _INR(0, 2) | _OUT(0), socks[which], sa, &salen, &s) != NULL || s < 0)
+      return;
+    for (unsigned i = 0; i < CONNS && c == NULL; i++)
+      if (conns[i].sock < 0)
+        c = &conns[i];
+    say((uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7], from,
+        sizeof from);
+    if (c == NULL || (c->in = malloc(NFS_RECORD_MOST + 4)) == NULL) {
+      nfs_log("connection from %s refused: too many", from);
+      (void)_swix(Socket_Close, _IN(0), s);
+      continue;
+    }
+    (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one);
+    c->sock = s;
+    c->addr = (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7];
+    c->have = 0;
+    c->last = nfs_now_cs();
+  }
+}
+
+/* As much of c's reply as the socket takes now. */
+static void flush(conn_t *c)
+{
+  while (c->out != NULL && c->out_at < c->out_len) {
+    long sent = 0;
+    if (_swix(Socket_Send, _INR(0, 3) | _OUT(0), c->sock, c->out + c->out_at,
+              (long)(c->out_len - c->out_at), 0L, &sent) != NULL || sent <= 0)
+      return;
+    c->out_at += (size_t)sent;
+  }
+  if (c->out != NULL) {
+    free(c->out);
+    c->out = NULL;
+  }
+}
+
+/* One whole record from c: answered, its reply queued. */
+static void record(conn_t *c, const uint8_t *body, size_t len)
+{
+  size_t n = nfs_server_rpc(body, len, c->addr, true, reply + 4, NFS_RECORD_MOST);
+
+  if (n == 0 || !serving)
+    return;
+  reply[0] = (uint8_t)(0x80 | n >> 24);
+  reply[1] = (uint8_t)(n >> 16);
+  reply[2] = (uint8_t)(n >> 8);
+  reply[3] = (uint8_t)n;
+  if ((c->out = malloc(n + 4)) == NULL)
+    return;
+  memcpy(c->out, reply, n + 4);
+  c->out_len = n + 4;
+  c->out_at = 0;
+  flush(c);
+}
+
+/* Every whole record already in c's buffer answered, while no reply is
+ * waiting to go: false if the connection was closed. */
+static bool records(conn_t *c)
+{
+  while (c->out == NULL && c->have >= 4) {
+    uint32_t mark = (uint32_t)c->in[0] << 24 | (uint32_t)c->in[1] << 16 |
+                    (uint32_t)c->in[2] << 8 | c->in[3];
+    size_t   flen = mark & 0x7FFFFFFFu;
+    bool     last = (mark & 0x80000000u) != 0;
+    if (flen > NFS_RECORD_MOST || c->rec_len + flen > NFS_RECORD_MOST) {
+      nfs_log("a record too big; connection closed");
+      close_conn(c);
+      return false;
+    }
+    if (c->have < 4 + flen)
+      break;
+    if (last && c->rec == NULL)
+      record(c, c->in + 4, flen);
+    else {
+      uint8_t *more = realloc(c->rec, c->rec_len + flen + 1);
+      if (more == NULL) {
+        close_conn(c);
+        return false;
+      }
+      c->rec = more;
+      memcpy(c->rec + c->rec_len, c->in + 4, flen);
+      c->rec_len += flen;
+      if (last) {
+        record(c, c->rec, c->rec_len);
+        free(c->rec);
+        c->rec = NULL;
+        c->rec_len = 0;
+      }
+    }
+    memmove(c->in, c->in + 4 + flen, c->have - 4 - flen);
+    c->have -= 4 + flen;
+  }
+  return true;
+}
+
+/* What c has sent: read, and each whole record answered in turn (a
+ * client may send several before the first reply). */
+static void read_conn(conn_t *c)
+{
+  for (;;) {
+    long             got = 0;
+    _kernel_oserror *e;
+
+    if (!records(c) || c->out != NULL)
+      return;                              /* closed, or the last reply first */
+    e = _swix(Socket_Recv, _INR(0, 3) | _OUT(0), c->sock, c->in + c->have,
+              (long)(NFS_RECORD_MOST + 4 - c->have), 0L, &got);
+    if (e != NULL) {
+      if ((e->errnum & 0xFF) != EWOULDBLOCK)
+        close_conn(c);
+      return;
+    }
+    if (got == 0) {
+      close_conn(c);
+      return;
+    }
+    c->have += (size_t)got;
+    c->last = nfs_now_cs();
+  }
+}
+
+_kernel_oserror *nfs_net(_kernel_swi_regs *r, void *pw)
+{
+  unsigned long last_tick = nfs_now_cs();
+
+  (void)r;
+  (void)pw;
+  while (__atomic_load_n(&stop, __ATOMIC_ACQUIRE) == 0) {
+    uint8_t rset[32], wset[32];
+    int64_t tv[2] = { 0, 250000 };
+    long    found = 0, most = 0;
+
+#define SET(set, s)                                                        \
+    do {                                                                   \
+      if ((s) >= 0 && (s) < 256) {                                         \
+        set[(s) >> 3] |= (uint8_t)(1u << ((s) & 7));                       \
+        if ((s) + 1 > most)                                                \
+          most = (s) + 1;                                                  \
+      }                                                                    \
+    } while (0)
+#define ISSET(set, s) ((s) >= 0 && (s) < 256 && (set[(s) >> 3] >> ((s) & 7) & 1) != 0)
+
+    memset(rset, 0, sizeof rset);
+    memset(wset, 0, sizeof wset);
+    for (int i = 0; i < SOCKS; i++)
+      SET(rset, socks[i]);
+    for (unsigned i = 0; i < CONNS; i++)
+      if (conns[i].sock >= 0) {
+        if (conns[i].out != NULL)
+          SET(wset, conns[i].sock);
+        else
+          SET(rset, conns[i].sock);
+      }
+    if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), most, rset, wset, 0L, tv, &found) == NULL &&
+        found > 0) {
+      for (int i = 0; i < SOCKS; i++)
+        if (ISSET(rset, socks[i])) {
+          if (i == S_NFS_T || i == S_MNT_T || i == S_PMAP_T)
+            accept_on(i);
+          else
+            drain_udp(i);
+        }
+      for (unsigned i = 0; i < CONNS; i++) {
+        conn_t *c = &conns[i];
+        if (c->sock < 0)
+          continue;
+        if (c->out != NULL && ISSET(wset, c->sock)) {
+          flush(c);
+          if (c->out == NULL)
+            read_conn(c);                   /* what came while it waited */
+        } else if (ISSET(rset, c->sock))
+          read_conn(c);
+      }
+    }
+    if (nfs_now_cs() - last_tick >= 100) {
+      last_tick = nfs_now_cs();
+      if (serving)
+        nfs_server_tick();
+      mdns_tick();
+      if (last_tick / 100 % 30 == 0)
+        mdns_join();
+      /* A connection silent for ten minutes is closed. */
+      for (unsigned i = 0; i < CONNS; i++)
+        if (conns[i].sock >= 0 && last_tick - conns[i].last > 60000)
+          close_conn(&conns[i]);
+    }
+  }
+  return NULL;
+}
+
+static void init_once(void)
+{
+  if (!lock_made) {
+    mtx_init(&net_lock, mtx_plain);
+    lock_made = true;
+    for (unsigned i = 0; i < CONNS; i++)
+      conns[i].sock = -1;
+  }
+}
+
+/* The worker and the mDNS socket, with net_lock. */
+static _kernel_oserror *start_worker(void)
+{
+  static _kernel_oserror no_worker = { 0x4B3, "NFS could not start its worker thread" };
+  static _kernel_oserror no_memory = { 0x4B3, "NFS has no memory for its buffers" };
+
+  if (running)
+    return NULL;
+  if (reply == NULL && (reply = malloc(NFS_RECORD_MOST + 8)) == NULL)
+    return &no_memory;
+  if (dgram == NULL && (dgram = malloc(NFS_RECORD_MOST + 8)) == NULL)
+    return &no_memory;
+  socks[S_MDNS] = open_socket(false, MDNS_PORT);
+  if (socks[S_MDNS] >= 0) {
+    int ttl = 255;
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), socks[S_MDNS], IPPROTO_IP, IP_TTL, &ttl, 4L);
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), socks[S_MDNS], IPPROTO_IP, IP_MULTICAST_TTL, &ttl,
+                4L);
+    mdns_join();
+  } else
+    nfs_log("mDNS's port 5353 is another program's: no discovery");
+  __atomic_store_n(&stop, 0u, __ATOMIC_RELEASE);
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, nfs_net_entry, nfs_private_word(), "NFS", -1L,
+            &worker) != NULL) {
+    worker = 0;
+    if (socks[S_MDNS] >= 0)
+      (void)_swix(Socket_Close, _IN(0), socks[S_MDNS]);
+    socks[S_MDNS] = -1;
+    return &no_worker;
+  }
+  running = true;
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  return NULL;
+}
+
+_kernel_oserror *nfs_net_discover(void)
+{
+  _kernel_oserror *e;
+
+  init_once();
+  mtx_lock(&net_lock);
+  e = start_worker();
+  mtx_unlock(&net_lock);
+  return e;
+}
+
+_kernel_oserror *nfs_net_serve(bool on)
+{
+  _kernel_oserror *e = NULL;
+
+  init_once();
+  mtx_lock(&net_lock);
+  if (on && !serving) {
+    if ((e = start_worker()) == NULL && (e = open_server_sockets()) == NULL) {
+      serving = true;
+      nfs_log("server started: NFS 3 on TCP and UDP 2049, MOUNT on 20048, portmap on 111; %u export(s)",
+              nfs_server_exports());
+    }
+  } else if (!on && serving) {
+    serving = false;
+    /* The worker is stopped round it so that no request is half answered. */
+    if (running) {
+      __atomic_store_n(&stop, 1u, __ATOMIC_RELEASE);
+      (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+      worker = 0;
+      running = false;
+      if (socks[S_MDNS] >= 0)
+        (void)_swix(Socket_Close, _IN(0), socks[S_MDNS]);
+      socks[S_MDNS] = -1;
+    }
+    close_server_sockets();
+    nfs_server_reset();
+    nfs_log("server stopped");
+    e = start_worker();                    /* discovery goes on */
+  }
+  mtx_unlock(&net_lock);
+  return e;
+}
+
+void nfs_net_stop(void)
+{
+  init_once();
+  mtx_lock(&net_lock);
+  serving = false;
+  if (running) {
+    __atomic_store_n(&stop, 1u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+    worker = 0;
+    running = false;
+  }
+  if (socks[S_MDNS] >= 0)
+    (void)_swix(Socket_Close, _IN(0), socks[S_MDNS]);
+  socks[S_MDNS] = -1;
+  close_server_sockets();
+  mtx_unlock(&net_lock);
+  nfs_server_reset();
+}
+
+/* The server for the self-test alone: this machine's requests only. */
+extern bool nfs_loopback_only;
+
+_kernel_oserror *nfs_net_serve_test(bool on)
+{
+  _kernel_oserror *e;
+
+  if (on) {
+    nfs_loopback_only = true;
+    if ((e = nfs_net_serve(true)) != NULL)
+      nfs_loopback_only = false;
+    return e;
+  }
+  e = nfs_net_serve(false);
+  nfs_loopback_only = false;
+  return e;
+}
+
+bool nfs_net_running(void)
+{
+  return serving;
+}
+
+unsigned nfs_net_connections(void)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < CONNS; i++)
+    n += conns[i].sock >= 0;
+  return n;
+}

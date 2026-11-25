@@ -1,0 +1,1470 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* clientfs.c: the NFS client half as a filing system on the VFS
+ * (storage-linux-style-vfs; Doc.Plans.FileSharing 3), NFS:: (number 33,
+ * Acorn's fsnumber_NFS), made the way ShareFS's client half and FatFS
+ * are: a format driver whose "disc" is another machine's export, NFS
+ * version 3 (RFC 1813) over TCP.
+ *
+ *   - One VFS mount for each export mounted (NFS_Client 2, *NFS Mount
+ *     server:/path, the Network application), named by the export's last
+ *     component, with a number when two have the same.  MOUNT gives the
+ *     root's handle; each object below it is the server's handle, kept
+ *     with the ino this driver gives it (index + 1).
+ *   - Names: a RISC OS leaf is the server's name with '.' and '/'
+ *     swapped and a ",xxx" suffix taken off as the file's type, or the
+ *     type its extension means (c.names), as the server half does it the
+ *     other way.  A RISC OS name is found in its directory's listing
+ *     (READDIRPLUS, kept two seconds, so that the Filer's walk over a
+ *     directory it has just read costs no more requests), since the
+ *     server's name may have a suffix the RISC OS name does not show.
+ *   - Requests are made on the caller's own thread, one at a time for a
+ *     disc (c.rpcclient), as the person who mounted it: their uid, gid
+ *     and groups in AUTH_SYS, never the uid of whatever thread is
+ *     writing a cache back.
+ *   - Writes are UNSTABLE, and COMMIT follows at close and after a write
+ *     the kernel's cache made with no file open, so the data is on the
+ *     server's disc when RISC OS says it is.
+ *   - A disc whose server stops answering is "gone" until it answers
+ *     again or is dismounted, as ShareFS discs are.
+ *
+ * Byte-range locks are not taken (no NLM yet: Doc.Plans.FileSharing 7). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+#include "vfs.h"
+
+#include "nfsmod.h"
+#include "xdr.h"
+
+#define ROOT_INO   1u
+#define FRESH_CS   200ul
+#define BUCKETS    256u
+#define FH_MOST    64u
+#define PROCESS_READ_IDS 20L
+
+typedef struct {
+  uint32_t type, mode, nlink, uid, gid;
+  uint64_t size, fileid;
+  int64_t  atime, mtime, ctime;
+} nattr_t;
+
+typedef struct {
+  char    *wire;                      /* the server's name */
+  char    *leaf;                      /* as RISC OS sees it */
+  uint32_t ftype;                     /* the file type it carries */
+  bool     typed;
+  bool     have_attr, have_fh;
+  nattr_t  attr;
+  uint8_t  fh[FH_MOST];
+  uint32_t fhlen;
+} dent_t;
+
+typedef struct {
+  uint64_t      parent;
+  char         *wire;
+  char         *leaf;
+  uint32_t      ftype;
+  uint8_t       fh[FH_MOST];
+  uint32_t      fhlen;
+  uint32_t      hnext;                /* index + 1 */
+  bool          have;
+  unsigned long at;
+  nattr_t       attr;
+  dent_t       *ents;
+  unsigned      nents;
+  unsigned long listed_at;
+  bool          dirty;                /* written since its last COMMIT */
+} node_t;
+
+typedef struct {
+  bool          used, gone, dismounting;
+  char          name[32];
+  char          path[128];
+  uint32_t      addr;
+  void         *mount;
+  rpc_conn_t    conn;
+  mtx_t         call;                 /* one request at a time on conn */
+  mtx_t         lock;                 /* the nodes */
+  node_t       *nodes;
+  unsigned      nnodes, room;
+  uint32_t      bucket[BUCKETS];
+  uint32_t      rsize, wsize;
+  unsigned long requests, timeouts;
+} disc_t;
+
+static char *dupstr(const char *s)
+{
+  size_t n = strlen(s) + 1;
+  char  *d = malloc(n);
+
+  if (d != NULL)
+    memcpy(d, s, n);
+  return d;
+}
+
+static disc_t       discs[CLIENT_DISCS];
+static volatile int discs_held;
+static bool         driver_added;
+
+#define E(code) VFS_ERROR_NUMBER(NFS_FS_NUMBER, code)
+static _kernel_oserror e_not_found = { E(0xD6), "Not found" };
+static _kernel_oserror e_bad_name  = { E(0xCC), "Bad name" };
+static _kernel_oserror e_memory    = { 0x4B3, "NFS has no memory for that" };
+static _kernel_oserror e_no_disc   = { 0xD3, "There is no NFS disc of that name mounted" };
+static _kernel_oserror e_discs     = { 0x4B3, "No more NFS discs can be mounted" };
+static _kernel_oserror e_gone      = { E(0xD3), "The NFS server for that disc does not answer" };
+static _kernel_oserror e_reply     = { E(0xC7), "The NFS server's reply could not be read" };
+static _kernel_oserror e_mount     = { E(0xBD), "The NFS server would not let this machine mount that export" };
+static _kernel_oserror e_no_export = { E(0xD6), "The NFS server has no such export" };
+
+static void discs_lock(void)
+{
+  while (__atomic_exchange_n(&discs_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void discs_unlock(void)
+{
+  __atomic_store_n(&discs_held, 0, __ATOMIC_RELEASE);
+}
+
+/* --- requests ------------------------------------------------------------------- */
+
+/* Arguments are written by the caller at a's cursor (c.rpcclient's
+ * RPC_ARGS_AT); the call made with the disc's call lock held by the
+ * caller.  The gone state follows whether the server answered. */
+static void args_begin(disc_t *d, xdr_t *a)
+{
+  xdr_init(a, d->conn.buf + RPC_ARGS_AT, NFS_RECORD_MOST - RPC_ARGS_AT);
+}
+
+static _kernel_oserror *call(disc_t *d, uint32_t proc, xdr_t *a, xdr_t *r)
+{
+  _kernel_oserror *e;
+
+  if (a->err)
+    return &e_bad_name;
+  if (d->gone)
+    d->conn.timeout_cs = 300;
+  e = rpc_call(&d->conn, proc, a->at, r);
+  d->conn.timeout_cs = 1500;
+  __atomic_add_fetch(&d->requests, 1ul, __ATOMIC_RELAXED);
+  if (e == &e_gone || (e != NULL && (e->errnum & 0xFF) == 0xD3 && strstr(e->errmess, "answer"))) {
+    __atomic_add_fetch(&d->timeouts, 1ul, __ATOMIC_RELAXED);
+    if (!d->gone) {
+      d->gone = true;
+      nfs_log("NFS::%s has gone: its server does not answer", d->name);
+    }
+    return &e_gone;
+  }
+  if (e == NULL && d->gone) {
+    d->gone = false;
+    nfs_log("NFS::%s is back", d->name);
+  }
+  return e;
+}
+
+static void read_time(xdr_t *r, int64_t *t)
+{
+  uint32_t s = xdr_u32(r), ns = xdr_u32(r);
+
+  *t = (int64_t)s * 1000000000ll + ns;
+}
+
+static void read_fattr(xdr_t *r, nattr_t *a)
+{
+  a->type = xdr_u32(r);
+  a->mode = xdr_u32(r);
+  a->nlink = xdr_u32(r);
+  a->uid = xdr_u32(r);
+  a->gid = xdr_u32(r);
+  a->size = xdr_u64(r);
+  (void)xdr_u64(r);                           /* used */
+  (void)xdr_u32(r);                           /* rdev */
+  (void)xdr_u32(r);
+  (void)xdr_u64(r);                           /* fsid */
+  a->fileid = xdr_u64(r);
+  read_time(r, &a->atime);
+  read_time(r, &a->mtime);
+  read_time(r, &a->ctime);
+}
+
+/* post_op_attr: whether there was one. */
+static bool read_post_op(xdr_t *r, nattr_t *a)
+{
+  if (!xdr_bool(r))
+    return false;
+  read_fattr(r, a);
+  return !r->err;
+}
+
+static void skip_wcc(xdr_t *r)
+{
+  nattr_t a;
+
+  if (xdr_bool(r))
+    xdr_skip(r, 8 + 8 + 8);                   /* size, mtime, ctime */
+  (void)read_post_op(r, &a);
+}
+
+/* RISC OS's half of an object from its attributes and its type. */
+static void attr_of(const nattr_t *n, uint32_t ftype, vfs_attr_t *a)
+{
+  uint64_t cs;
+  int64_t  m = n->mtime;
+
+  memset(a, 0, sizeof *a);
+  a->kind = n->type == 2 ? VFS_DIRECTORY : VFS_FILE;
+  a->size = n->type == 2 ? 0 : n->size;
+  a->access = 0;
+  if (n->mode & 0400u) a->access |= VFS_ACCESS_READ;
+  if (n->mode & 0200u) a->access |= VFS_ACCESS_WRITE;
+  if (n->mode & 0004u) a->access |= VFS_ACCESS_PUBLIC_READ;
+  if (n->mode & 0002u) a->access |= VFS_ACCESS_PUBLIC_WRITE;
+  cs = (uint64_t)(m / 10000000ll + 220898880000ll);
+  a->load = 0xFFF00000u | (n->type == 2 ? 0xFFDu : ftype & 0xFFFu) << 8 | (uint32_t)(cs >> 32 & 0xFFu);
+  a->exec = (uint32_t)cs;
+  a->have = VFS_ATTR_MODE | VFS_ATTR_OWNER | VFS_ATTR_LINKS | VFS_ATTR_TIMES;
+  a->mode = n->mode & 07777u;
+  a->uid = n->uid;
+  a->gid = n->gid;
+  a->links = n->nlink;
+  a->mtime = n->mtime;
+  a->atime = n->atime;
+  a->ctime = n->ctime;
+}
+
+/* --- nodes --------------------------------------------------------------------- */
+
+static unsigned hash_fh(const uint8_t *fh, uint32_t len)
+{
+  uint32_t h = 2166136261u;
+
+  for (uint32_t i = 0; i < len; i++)
+    h = (h ^ fh[i]) * 16777619u;
+  return h % BUCKETS;
+}
+
+static node_t *node_of(disc_t *d, uint64_t ino)
+{
+  return ino >= 1 && ino <= d->nnodes ? &d->nodes[ino - 1] : NULL;
+}
+
+static void free_listing(node_t *n)
+{
+  for (unsigned i = 0; i < n->nents; i++) {
+    free(n->ents[i].wire);
+    free(n->ents[i].leaf);
+  }
+  free(n->ents);
+  n->ents = NULL;
+  n->nents = 0;
+  n->listed_at = 0;
+}
+
+/* With the lock: the ino for a handle, made or found; its name and
+ * parent brought up to date. */
+static uint64_t node_get(disc_t *d, uint64_t parent, const uint8_t *fh, uint32_t fhlen,
+                         const char *wire, const char *leaf, uint32_t ftype, const nattr_t *a)
+{
+  unsigned h = hash_fh(fh, fhlen);
+  node_t  *n;
+
+  for (uint32_t k = d->bucket[h]; k != 0; k = d->nodes[k - 1].hnext) {
+    n = &d->nodes[k - 1];
+    if (n->fhlen == fhlen && memcmp(n->fh, fh, fhlen) == 0) {
+      if (wire != NULL && (n->wire == NULL || strcmp(n->wire, wire) != 0)) {
+        char *w = dupstr(wire), *l = dupstr(leaf);
+        if (w != NULL && l != NULL) {
+          free(n->wire);
+          free(n->leaf);
+          n->wire = w;
+          n->leaf = l;
+        } else {
+          free(w);
+          free(l);
+        }
+      }
+      if (parent != 0)
+        n->parent = parent;
+      n->ftype = ftype;
+      if (a != NULL) {
+        n->attr = *a;
+        n->have = true;
+        n->at = nfs_now_cs();
+      }
+      return k;
+    }
+  }
+  if (d->nnodes == d->room) {
+    unsigned room = d->room == 0 ? 64 : d->room * 2;
+    node_t  *more = realloc(d->nodes, room * sizeof *more);
+    if (more == NULL)
+      return 0;
+    d->nodes = more;
+    d->room = room;
+  }
+  n = &d->nodes[d->nnodes];
+  memset(n, 0, sizeof *n);
+  n->parent = parent;
+  memcpy(n->fh, fh, fhlen);
+  n->fhlen = fhlen;
+  n->wire = wire != NULL ? dupstr(wire) : NULL;
+  n->leaf = leaf != NULL ? dupstr(leaf) : NULL;
+  n->ftype = ftype;
+  if (a != NULL) {
+    n->attr = *a;
+    n->have = true;
+    n->at = nfs_now_cs();
+  }
+  n->hnext = d->bucket[h];
+  d->nnodes++;
+  d->bucket[h] = d->nnodes;
+  return d->nnodes;
+}
+
+/* A copy of a node's handle, with the lock. */
+static bool fh_of(disc_t *d, uint64_t ino, uint8_t *fh, uint32_t *len)
+{
+  node_t *n;
+  bool    ok = false;
+
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    memcpy(fh, n->fh, n->fhlen);
+    *len = n->fhlen;
+    ok = true;
+  }
+  mtx_unlock(&d->lock);
+  return ok;
+}
+
+static void forget_listing(disc_t *d, uint64_t dir)
+{
+  node_t *n;
+
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, dir)) != NULL)
+    free_listing(n);
+  mtx_unlock(&d->lock);
+}
+
+static void forget_attr(disc_t *d, uint64_t ino)
+{
+  node_t *n;
+
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL)
+    n->have = false;
+  mtx_unlock(&d->lock);
+}
+
+/* --- listings ------------------------------------------------------------------------ */
+
+/* dir's entries read again (READDIRPLUS), with the call lock. */
+static _kernel_oserror *list_dir(disc_t *d, uint64_t dir)
+{
+  uint8_t          fh[FH_MOST], verf[8];
+  uint32_t         fhlen;
+  uint64_t         cookie = 0;
+  bool             eof = false;
+  dent_t          *ents = NULL;
+  unsigned         nents = 0, room = 0;
+  _kernel_oserror *e = NULL;
+
+  if (!fh_of(d, dir, fh, &fhlen))
+    return &e_not_found;
+  memset(verf, 0, sizeof verf);
+  while (!eof && e == NULL) {
+    xdr_t    a, r;
+    nattr_t  na;
+    uint32_t st;
+    args_begin(d, &a);
+    xdr_put_opaque(&a, fh, fhlen);
+    xdr_put_u64(&a, cookie);
+    xdr_put_fixed(&a, verf, 8);
+    xdr_put_u32(&a, 8192);
+    xdr_put_u32(&a, 32768);
+    if ((e = call(d, 17, &a, &r)) != NULL)
+      break;
+    st = xdr_u32(&r);
+    (void)read_post_op(&r, &na);
+    if (st != 0) {
+      e = nfs_error_of_stat(st);
+      break;
+    }
+    {
+      const uint8_t *v = xdr_fixed(&r, 8);
+      if (v != NULL)
+        memcpy(verf, v, 8);
+    }
+    while (xdr_bool(&r) && !r.err) {
+      dent_t   ent;
+      char     wire[VFS_NAME_MAX + 8], leaf[VFS_NAME_MAX + 8];
+      uint32_t len;
+      const uint8_t *h;
+      memset(&ent, 0, sizeof ent);
+      (void)xdr_u64(&r);                        /* fileid */
+      xdr_string(&r, VFS_NAME_MAX + 4, wire, sizeof wire);
+      cookie = xdr_u64(&r);
+      ent.have_attr = read_post_op(&r, &ent.attr);
+      if ((ent.have_fh = xdr_bool(&r))) {
+        h = xdr_opaque(&r, FH_MOST, &len);
+        if (h != NULL) {
+          memcpy(ent.fh, h, len);
+          ent.fhlen = len;
+        }
+      }
+      if (r.err)
+        break;
+      if (strcmp(wire, ".") == 0 || strcmp(wire, "..") == 0 ||
+          !nfs_name_from_wire(wire, leaf, sizeof leaf, &ent.ftype, &ent.typed))
+        continue;
+      if (nents == room) {
+        unsigned more_room = room == 0 ? 32 : room * 2;
+        dent_t  *more = realloc(ents, more_room * sizeof *more);
+        if (more == NULL) {
+          e = &e_memory;
+          break;
+        }
+        ents = more;
+        room = more_room;
+      }
+      ent.wire = dupstr(wire);
+      ent.leaf = dupstr(leaf);
+      if (ent.wire == NULL || ent.leaf == NULL) {
+        free(ent.wire);
+        free(ent.leaf);
+        e = &e_memory;
+        break;
+      }
+      ents[nents++] = ent;
+    }
+    eof = xdr_bool(&r);
+    if (r.err && e == NULL)
+      e = &e_reply;
+  }
+  mtx_lock(&d->lock);
+  {
+    node_t *n = node_of(d, dir);
+    if (e == NULL && n != NULL) {
+      free_listing(n);
+      n->ents = ents;
+      n->nents = nents;
+      n->listed_at = nfs_now_cs();
+      ents = NULL;
+      nents = 0;
+      /* Each entry's node made now, with what the listing said. */
+      for (unsigned i = 0; i < d->nodes[dir - 1].nents; i++) {
+        dent_t *t = &d->nodes[dir - 1].ents[i];
+        if (t->have_fh && t->fhlen > 0)
+          (void)node_get(d, dir, t->fh, t->fhlen, t->wire, t->leaf, t->ftype,
+                         t->have_attr ? &t->attr : NULL);
+      }
+    }
+  }
+  mtx_unlock(&d->lock);
+  for (unsigned i = 0; i < nents; i++) {
+    free(ents[i].wire);
+    free(ents[i].leaf);
+  }
+  free(ents);
+  return e;
+}
+
+/* dir's listing, fresh: read again if older than FRESH_CS. */
+static _kernel_oserror *fresh_listing(disc_t *d, uint64_t dir)
+{
+  node_t          *n;
+  bool             fresh;
+  _kernel_oserror *e;
+
+  mtx_lock(&d->lock);
+  n = node_of(d, dir);
+  fresh = n != NULL && n->listed_at != 0 && nfs_now_cs() - n->listed_at < FRESH_CS;
+  mtx_unlock(&d->lock);
+  if (n == NULL)
+    return &e_not_found;
+  if (fresh)
+    return NULL;
+  mtx_lock(&d->call);
+  e = list_dir(d, dir);
+  mtx_unlock(&d->call);
+  return e;
+}
+
+/* The entry of dir called leaf (RISC OS's, case blind): its wire name,
+ * type and ino, from the listing. */
+static _kernel_oserror *find(disc_t *d, uint64_t dir, const char *leaf, uint64_t *ino,
+                             char *wire, size_t size)
+{
+  _kernel_oserror *e = fresh_listing(d, dir);
+  node_t          *n;
+
+  *ino = 0;
+  if (e != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, dir)) != NULL)
+    for (unsigned i = 0; i < n->nents; i++) {
+      dent_t *t = &n->ents[i];
+      if (strcasecmp(t->leaf, leaf) == 0 && t->have_fh) {
+        *ino = node_get(d, dir, t->fh, t->fhlen, t->wire, t->leaf, t->ftype,
+                        t->have_attr ? &t->attr : NULL);
+        if (wire != NULL)
+          snprintf(wire, size, "%s", t->wire);
+        break;
+      }
+    }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+/* --- the driver ---------------------------------------------------------------------- */
+
+static _kernel_oserror *c_lookup(void *disc, uint64_t dir, const char *name, uint64_t *ino)
+{
+  return find(disc, dir, name, ino, NULL, 0);
+}
+
+static _kernel_oserror *getattr(disc_t *d, uint64_t ino, nattr_t *out, uint32_t *ftype)
+{
+  node_t          *n;
+  uint8_t          fh[FH_MOST];
+  uint32_t         fhlen, st;
+  xdr_t            a, r;
+  nattr_t          na;
+  _kernel_oserror *e;
+
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL) {
+    mtx_unlock(&d->lock);
+    return &e_not_found;
+  }
+  *ftype = n->ftype;
+  if (n->have && nfs_now_cs() - n->at < FRESH_CS) {
+    *out = n->attr;
+    mtx_unlock(&d->lock);
+    return NULL;
+  }
+  memcpy(fh, n->fh, n->fhlen);
+  fhlen = n->fhlen;
+  mtx_unlock(&d->lock);
+  mtx_lock(&d->call);
+  args_begin(d, &a);
+  xdr_put_opaque(&a, fh, fhlen);
+  if ((e = call(d, 1, &a, &r)) == NULL) {
+    if ((st = xdr_u32(&r)) != 0)
+      e = nfs_error_of_stat(st);
+    else {
+      read_fattr(&r, &na);
+      if (r.err)
+        e = &e_reply;
+    }
+  }
+  mtx_unlock(&d->call);
+  if (e != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    n->attr = na;
+    n->have = true;
+    n->at = nfs_now_cs();
+  }
+  mtx_unlock(&d->lock);
+  *out = na;
+  return NULL;
+}
+
+static _kernel_oserror *c_get_attr(void *disc, uint64_t ino, vfs_attr_t *attr)
+{
+  nattr_t          na;
+  uint32_t         ftype = 0xFFDu;
+  _kernel_oserror *e = getattr(disc, ino, &na, &ftype);
+
+  if (e == NULL)
+    attr_of(&na, ftype, attr);
+  return e;
+}
+
+/* SETATTR with what is set in s (mode, size, mtime) on ino. */
+static _kernel_oserror *setattr(disc_t *d, uint64_t ino, bool mode, uint32_t m, bool size,
+                                uint64_t sz, bool mtime, int64_t t)
+{
+  uint8_t          fh[FH_MOST];
+  uint32_t         fhlen, st;
+  xdr_t            a, r;
+  _kernel_oserror *e;
+
+  if (!fh_of(d, ino, fh, &fhlen))
+    return &e_not_found;
+  mtx_lock(&d->call);
+  args_begin(d, &a);
+  xdr_put_opaque(&a, fh, fhlen);
+  xdr_put_bool(&a, mode);
+  if (mode)
+    xdr_put_u32(&a, m);
+  xdr_put_bool(&a, false);                       /* uid */
+  xdr_put_bool(&a, false);                       /* gid */
+  xdr_put_bool(&a, size);
+  if (size)
+    xdr_put_u64(&a, sz);
+  xdr_put_u32(&a, 0);                            /* atime: don't change */
+  xdr_put_u32(&a, mtime ? 2u : 0u);
+  if (mtime) {
+    xdr_put_u32(&a, (uint32_t)(t / 1000000000ll));
+    xdr_put_u32(&a, (uint32_t)(t % 1000000000ll));
+  }
+  xdr_put_bool(&a, false);                       /* no guard */
+  if ((e = call(d, 2, &a, &r)) == NULL && (st = xdr_u32(&r)) != 0)
+    e = nfs_error_of_stat(st);
+  mtx_unlock(&d->call);
+  forget_attr(d, ino);
+  return e;
+}
+
+/* RENAME from (dir, wire) to (dir2, wire2), with the call lock. */
+static _kernel_oserror *rename_wire(disc_t *d, uint64_t from_dir, const char *from,
+                                    uint64_t to_dir, const char *to)
+{
+  uint8_t          fh[FH_MOST], fh2[FH_MOST];
+  uint32_t         len, len2, st;
+  xdr_t            a, r;
+  _kernel_oserror *e;
+
+  if (!fh_of(d, from_dir, fh, &len) || !fh_of(d, to_dir, fh2, &len2))
+    return &e_not_found;
+  args_begin(d, &a);
+  xdr_put_opaque(&a, fh, len);
+  xdr_put_string(&a, from);
+  xdr_put_opaque(&a, fh2, len2);
+  xdr_put_string(&a, to);
+  if ((e = call(d, 14, &a, &r)) == NULL && (st = xdr_u32(&r)) != 0)
+    e = nfs_error_of_stat(st);
+  return e;
+}
+
+static _kernel_oserror *c_set_attr(void *disc, uint64_t ino, const vfs_attr_t *attr)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  nattr_t          na;
+  uint32_t         ftype = 0xFFDu, want;
+  uint64_t         parent = 0;
+  char             wire[VFS_NAME_MAX + 8], leaf[VFS_NAME_MAX + 8], to[VFS_NAME_MAX + 8];
+  _kernel_oserror *e;
+  bool             typed_now = (attr->load & 0xFFF00000u) == 0xFFF00000u;
+
+  if ((e = getattr(d, ino, &na, &ftype)) != NULL)
+    return e;
+  /* The type: the name's suffix on the server changed to suit. */
+  want = typed_now ? attr->load >> 8 & 0xFFFu : ftype;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL && n->wire != NULL && n->leaf != NULL) {
+    parent = n->parent;
+    snprintf(wire, sizeof wire, "%s", n->wire);
+    snprintf(leaf, sizeof leaf, "%s", n->leaf);
+  }
+  mtx_unlock(&d->lock);
+  if (na.type != 2 && parent != 0 && typed_now && want != ftype) {
+    nfs_name_to_wire(leaf, true, true, want, to, sizeof to);
+    if (strcmp(to, wire) != 0) {
+      mtx_lock(&d->call);
+      e = rename_wire(d, parent, wire, parent, to);
+      mtx_unlock(&d->call);
+      if (e != NULL)
+        return e;
+      mtx_lock(&d->lock);
+      if ((n = node_of(d, ino)) != NULL) {
+        char *w = dupstr(to);
+        if (w != NULL) {
+          free(n->wire);
+          n->wire = w;
+        }
+        n->ftype = want;
+      }
+      mtx_unlock(&d->lock);
+      forget_listing(d, parent);
+    }
+  }
+  /* The mode from the access bits, and the date from the stamp. */
+  {
+    uint32_t mode = na.mode & ~0666u;
+    bool     date = false;
+    int64_t  t = 0;
+    if (attr->access & VFS_ACCESS_READ) mode |= 0400u;
+    if (attr->access & VFS_ACCESS_WRITE) mode |= 0200u;
+    if (attr->access & VFS_ACCESS_PUBLIC_READ) mode |= 0044u;
+    if (attr->access & VFS_ACCESS_PUBLIC_WRITE) mode |= 0022u;
+    if ((attr->have & VFS_ATTR_MODE) != 0)
+      mode = attr->mode & 07777u;
+    if ((attr->have & VFS_ATTR_TIMES) != 0) {
+      t = attr->mtime;
+      date = true;
+    } else if (typed_now) {
+      uint64_t cs = (uint64_t)(attr->load & 0xFFu) << 32 | attr->exec;
+      t = ((int64_t)cs - 220898880000ll) * 10000000ll;
+      date = t / 1000000000ll != na.mtime / 1000000000ll;
+    }
+    if (mode != (na.mode & 07777u) || date)
+      e = setattr(d, ino, mode != (na.mode & 07777u), mode, false, 0, date, t);
+  }
+  return e;
+}
+
+static _kernel_oserror *c_create(void *disc, uint64_t dir, const char *name,
+                                 const vfs_attr_t *attr, uint64_t *ino)
+{
+  disc_t          *d = disc;
+  uint8_t          fh[FH_MOST];
+  uint32_t         fhlen, st, type = attr->load >> 8 & 0xFFFu;
+  bool             directory = attr->kind == VFS_DIRECTORY;
+  bool             typed_ = (attr->load & 0xFFF00000u) == 0xFFF00000u;
+  char             wire[VFS_NAME_MAX + 8];
+  xdr_t            a, r;
+  nattr_t          na;
+  bool             have_attr = false;
+  _kernel_oserror *e;
+
+  *ino = 0;
+  if (!fh_of(d, dir, fh, &fhlen))
+    return &e_not_found;
+  if (!typed_)
+    type = 0xFFDu;
+  nfs_name_to_wire(name, !directory, typed_, type, wire, sizeof wire);
+  mtx_lock(&d->call);
+  args_begin(d, &a);
+  xdr_put_opaque(&a, fh, fhlen);
+  xdr_put_string(&a, wire);
+  if (!directory)
+    xdr_put_u32(&a, 1);                         /* GUARDED */
+  xdr_put_bool(&a, true);                       /* mode */
+  xdr_put_u32(&a, directory ? 0755u : 0644u);
+  xdr_put_bool(&a, false);
+  xdr_put_bool(&a, false);
+  xdr_put_bool(&a, false);
+  xdr_put_u32(&a, 1);                           /* atime and mtime: the server's time */
+  xdr_put_u32(&a, 1);
+  if ((e = call(d, directory ? 9 : 8, &a, &r)) == NULL) {
+    if ((st = xdr_u32(&r)) != 0)
+      e = nfs_error_of_stat(st);
+    else if (!xdr_bool(&r)) {
+      /* No handle in the reply: LOOKUP it. */
+      e = NULL;
+      fhlen = 0;
+    } else {
+      uint32_t       len;
+      const uint8_t *h = xdr_opaque(&r, FH_MOST, &len);
+      if (h != NULL) {
+        memcpy(fh, h, len);
+        fhlen = len;
+      }
+      have_attr = read_post_op(&r, &na);
+      if (r.err)
+        e = &e_reply;
+    }
+  }
+  mtx_unlock(&d->call);
+  forget_listing(d, dir);
+  if (e != NULL)
+    return e;
+  if (fhlen == 0)
+    return find(d, dir, name, ino, NULL, 0);
+  mtx_lock(&d->lock);
+  {
+    char leaf[VFS_NAME_MAX + 8];
+    snprintf(leaf, sizeof leaf, "%s", name);
+    *ino = node_get(d, dir, fh, fhlen, wire, leaf, directory ? 0xFFDu : type,
+                    have_attr ? &na : NULL);
+  }
+  mtx_unlock(&d->lock);
+  return *ino == 0 ? &e_memory : NULL;
+}
+
+static _kernel_oserror *c_remove(void *disc, uint64_t dir, const char *name, uint64_t ino)
+{
+  disc_t          *d = disc;
+  uint8_t          fh[FH_MOST];
+  uint32_t         fhlen, st;
+  char             wire[VFS_NAME_MAX + 8];
+  uint64_t         found = 0;
+  nattr_t          na;
+  uint32_t         ftype;
+  xdr_t            a, r;
+  _kernel_oserror *e;
+
+  (void)ino;
+  if ((e = find(d, dir, name, &found, wire, sizeof wire)) != NULL)
+    return e;
+  if (found == 0)
+    return &e_not_found;
+  if ((e = getattr(d, found, &na, &ftype)) != NULL)
+    return e;
+  if (!fh_of(d, dir, fh, &fhlen))
+    return &e_not_found;
+  mtx_lock(&d->call);
+  args_begin(d, &a);
+  xdr_put_opaque(&a, fh, fhlen);
+  xdr_put_string(&a, wire);
+  if ((e = call(d, na.type == 2 ? 13 : 12, &a, &r)) == NULL && (st = xdr_u32(&r)) != 0)
+    e = nfs_error_of_stat(st);
+  mtx_unlock(&d->call);
+  forget_listing(d, dir);
+  return e;
+}
+
+static _kernel_oserror *c_rename(void *disc, uint64_t ino, uint64_t from_dir, const char *from,
+                                 uint64_t to_dir, const char *to)
+{
+  disc_t          *d = disc;
+  char             wire[VFS_NAME_MAX + 8], towire[VFS_NAME_MAX + 8];
+  uint64_t         found = 0;
+  nattr_t          na;
+  uint32_t         ftype = 0xFFDu;
+  bool             typed_;
+  _kernel_oserror *e;
+
+  (void)ino;
+  if ((e = find(d, from_dir, from, &found, wire, sizeof wire)) != NULL)
+    return e;
+  if (found == 0)
+    return &e_not_found;
+  if ((e = getattr(d, found, &na, &ftype)) != NULL)
+    return e;
+  /* The new name carries the type the object has. */
+  typed_ = na.type != 2;
+  nfs_name_to_wire(to, typed_, typed_, ftype, towire, sizeof towire);
+  mtx_lock(&d->call);
+  e = rename_wire(d, from_dir, wire, to_dir, towire);
+  mtx_unlock(&d->call);
+  forget_listing(d, from_dir);
+  forget_listing(d, to_dir);
+  if (e == NULL) {
+    node_t *n;
+    mtx_lock(&d->lock);
+    if ((n = node_of(d, found)) != NULL) {
+      char *w = dupstr(towire), *l = dupstr(to);
+      if (w != NULL && l != NULL) {
+        free(n->wire);
+        free(n->leaf);
+        n->wire = w;
+        n->leaf = l;
+      } else {
+        free(w);
+        free(l);
+      }
+      n->parent = to_dir;
+    }
+    mtx_unlock(&d->lock);
+  }
+  return e;
+}
+
+static _kernel_oserror *c_read_dir(void *disc, uint64_t dir, uint64_t *index, vfs_entry_t *entry,
+                                   bool *end)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  _kernel_oserror *e;
+
+  *end = false;
+  if (*index == 0) {
+    mtx_lock(&d->call);
+    e = list_dir(d, dir);
+    mtx_unlock(&d->call);
+    if (e != NULL)
+      return e;
+  }
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, dir)) == NULL || *index >= n->nents) {
+    mtx_unlock(&d->lock);
+    *end = true;
+    return NULL;
+  }
+  {
+    dent_t *t = &n->ents[*index];
+    nattr_t blank;
+    memset(&blank, 0, sizeof blank);
+    blank.type = 1;
+    attr_of(t->have_attr ? &t->attr : &blank, t->ftype, &entry->attr);
+    snprintf(entry->name, sizeof entry->name, "%s", t->leaf);
+  }
+  mtx_unlock(&d->lock);
+  (*index)++;
+  return NULL;
+}
+
+static _kernel_oserror *commit(disc_t *d, uint64_t ino)
+{
+  uint8_t          fh[FH_MOST];
+  uint32_t         fhlen, st;
+  xdr_t            a, r;
+  _kernel_oserror *e;
+  node_t          *n;
+  bool             dirty;
+
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  dirty = n != NULL && n->dirty;
+  if (dirty)
+    n->dirty = false;
+  mtx_unlock(&d->lock);
+  if (!dirty || !fh_of(d, ino, fh, &fhlen))
+    return NULL;
+  mtx_lock(&d->call);
+  args_begin(d, &a);
+  xdr_put_opaque(&a, fh, fhlen);
+  xdr_put_u64(&a, 0);
+  xdr_put_u32(&a, 0);
+  if ((e = call(d, 21, &a, &r)) == NULL && (st = xdr_u32(&r)) != 0)
+    e = nfs_error_of_stat(st);
+  mtx_unlock(&d->call);
+  return e;
+}
+
+static _kernel_oserror *c_open(void *disc, uint64_t ino, unsigned flags, const char *special,
+                               void **data)
+{
+  (void)disc;
+  (void)ino;
+  (void)special;
+  /* NFS keeps no state for an open file; data says it was opened (so
+   * that close commits what was written). */
+  *data = (flags & VFS_OPEN_PATH) != 0 ? NULL : (void *)(uintptr_t)1;
+  return NULL;
+}
+
+static void c_close(void *disc, uint64_t ino, void *data)
+{
+  if (data != NULL)
+    (void)commit(disc, ino);
+  forget_attr(disc, ino);
+}
+
+static _kernel_oserror *c_read(void *disc, uint64_t ino, void *data, uint64_t offset,
+                               void *buffer, uint64_t length, uint64_t *done)
+{
+  disc_t          *d = disc;
+  uint8_t          fh[FH_MOST];
+  uint32_t         fhlen;
+  _kernel_oserror *e = NULL;
+
+  (void)data;
+  *done = 0;
+  if (!fh_of(d, ino, fh, &fhlen))
+    return &e_not_found;
+  while (length > 0 && e == NULL) {
+    xdr_t          a, r;
+    uint32_t       want = length > d->rsize ? d->rsize : (uint32_t)length, st, got, len;
+    bool           eof;
+    nattr_t        na;
+    const uint8_t *p;
+    mtx_lock(&d->call);
+    args_begin(d, &a);
+    xdr_put_opaque(&a, fh, fhlen);
+    xdr_put_u64(&a, offset);
+    xdr_put_u32(&a, want);
+    if ((e = call(d, 6, &a, &r)) == NULL) {
+      st = xdr_u32(&r);
+      (void)read_post_op(&r, &na);
+      if (st != 0)
+        e = nfs_error_of_stat(st);
+      else {
+        got = xdr_u32(&r);
+        eof = xdr_bool(&r);
+        p = xdr_opaque(&r, NFS_RECORD_MOST, &len);
+        if (r.err || p == NULL || len > want)
+          e = &e_reply;
+        else {
+          memcpy(buffer, p, len);
+          buffer = (uint8_t *)buffer + len;
+          *done += len;
+          offset += len;
+          length -= len;
+          if (eof || len == 0)
+            length = 0;
+        }
+        (void)got;
+      }
+    }
+    mtx_unlock(&d->call);
+  }
+  return e;
+}
+
+static _kernel_oserror *c_write(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                const void *buffer, uint64_t length)
+{
+  disc_t          *d = disc;
+  uint8_t          fh[FH_MOST];
+  uint32_t         fhlen;
+  _kernel_oserror *e = NULL;
+  node_t          *n;
+
+  if (!fh_of(d, ino, fh, &fhlen))
+    return &e_not_found;
+  while (length > 0 && e == NULL) {
+    xdr_t    a, r;
+    uint32_t want = length > d->wsize ? d->wsize : (uint32_t)length, st, count;
+    mtx_lock(&d->call);
+    args_begin(d, &a);
+    xdr_put_opaque(&a, fh, fhlen);
+    xdr_put_u64(&a, offset);
+    xdr_put_u32(&a, want);
+    xdr_put_u32(&a, 0);                           /* UNSTABLE */
+    xdr_put_opaque(&a, buffer, want);
+    if ((e = call(d, 7, &a, &r)) == NULL) {
+      st = xdr_u32(&r);
+      skip_wcc(&r);
+      if (st != 0)
+        e = nfs_error_of_stat(st);
+      else {
+        count = xdr_u32(&r);
+        if (r.err || count == 0 || count > want)
+          e = &e_reply;
+        else {
+          buffer = (const uint8_t *)buffer + count;
+          offset += count;
+          length -= count;
+        }
+      }
+    }
+    mtx_unlock(&d->call);
+  }
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    n->dirty = true;
+    n->have = false;
+  }
+  mtx_unlock(&d->lock);
+  /* The kernel's cache writing back with no file open: committed now. */
+  if (e == NULL && data == NULL)
+    e = commit(d, ino);
+  return e;
+}
+
+static _kernel_oserror *c_truncate(void *disc, uint64_t ino, uint64_t size)
+{
+  return setattr(disc, ino, false, 0, true, size, false, 0);
+}
+
+static _kernel_oserror *c_space(void *disc, uint64_t *free_bytes, uint64_t *size)
+{
+  disc_t          *d = disc;
+  uint8_t          fh[FH_MOST];
+  uint32_t         fhlen, st;
+  xdr_t            a, r;
+  nattr_t          na;
+  _kernel_oserror *e;
+
+  *free_bytes = *size = 0;
+  if (!fh_of(d, ROOT_INO, fh, &fhlen))
+    return &e_not_found;
+  mtx_lock(&d->call);
+  args_begin(d, &a);
+  xdr_put_opaque(&a, fh, fhlen);
+  if ((e = call(d, 18, &a, &r)) == NULL) {
+    st = xdr_u32(&r);
+    (void)read_post_op(&r, &na);
+    if (st != 0)
+      e = nfs_error_of_stat(st);
+    else {
+      *size = xdr_u64(&r);
+      (void)xdr_u64(&r);
+      *free_bytes = xdr_u64(&r);                  /* what this user may have */
+    }
+  }
+  mtx_unlock(&d->call);
+  return e;
+}
+
+static void c_forget(void *disc, uint64_t ino)
+{
+  (void)disc;
+  (void)ino;
+}
+
+static _kernel_oserror *c_dismount(void *disc);
+
+static const vfs_driver_t driver = {
+  VFS_DRIVER_VERSION, VFS_DRIVER_DISC_OPS, "NFS", "NFS", NFS_FS_NUMBER,
+  c_lookup, c_get_attr, c_set_attr, c_create, c_remove, c_rename,
+  c_read_dir, c_read, c_write, c_truncate, c_space, c_forget,
+  c_open, c_close,
+  NULL, NULL, NULL,
+  NULL, NULL, NULL, NULL,
+  c_dismount, NULL,
+  NULL, NULL
+};
+
+/* --- mounting ----------------------------------------------------------------------- */
+
+static void disc_free(disc_t *d)
+{
+  for (unsigned i = 0; i < d->nnodes; i++) {
+    free(d->nodes[i].wire);
+    free(d->nodes[i].leaf);
+    free_listing(&d->nodes[i]);
+  }
+  free(d->nodes);
+  rpc_close(&d->conn);
+  mtx_destroy(&d->lock);
+  mtx_destroy(&d->call);
+  memset(d, 0, sizeof *d);
+}
+
+static void disc_name(const char *path, char *out, size_t size)
+{
+  const char *leaf = strrchr(path, '/');
+  size_t      n = 0;
+
+  leaf = leaf != NULL && leaf[1] != '\0' ? leaf + 1 : path;
+  for (const char *p = leaf; *p != '\0' && n + 1 < size && n < 28; p++)
+    out[n++] = strchr(" .:$/&@^%\\#*\"|", *p) != NULL || (unsigned char)*p < ' ' ? '_' : *p;
+  out[n] = '\0';
+  if (n == 0)
+    snprintf(out, size, "Root");
+}
+
+static bool name_taken(const char *name)
+{
+  for (unsigned i = 0; i < CLIENT_DISCS; i++)
+    if (discs[i].used && strcasecmp(discs[i].name, name) == 0)
+      return true;
+  return false;
+}
+
+/* The caller's ids as AUTH_SYS: the person mounting is who the disc's
+ * requests are made as. */
+static void caller_cred(rpc_cred_t *c)
+{
+  uint32_t ids[6 + 32];
+
+  memset(c, 0, sizeof *c);
+  memset(ids, 0, sizeof ids);
+  c->flavor = RPC_AUTH_SYS;
+  c->stamp = (uint32_t)nfs_now_cs();
+  nfs_machine_name(c->machine, sizeof c->machine);
+  if (_swix(OS_Process, _INR(0, 3), PROCESS_READ_IDS, 0L, ids, (long)sizeof ids) != NULL)
+    return;
+  c->uid = ids[1];
+  c->gid = ids[4];
+  c->gids[c->ngids++] = c->gid;
+  for (unsigned i = 6; i < sizeof ids / sizeof ids[0] && c->ngids < 16; i++)
+    if (ids[i] != 0 && ids[i] != c->gid)
+      c->gids[c->ngids++] = ids[i];
+}
+
+_kernel_oserror *clientfs_mount(uint32_t addr, const char *path, char *name_out, size_t size)
+{
+  disc_t          *d = NULL;
+  rpc_conn_t       m;
+  xdr_t            a, r;
+  uint8_t          fh[FH_MOST];
+  uint32_t         fhlen = 0, st;
+  char             base[32], name[32];
+  long             mount = 0;
+  rpc_cred_t       cred;
+  _kernel_oserror *e;
+
+  if (!driver_added) {
+    if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_AddDriver, &driver)) != NULL)
+      return e;
+    driver_added = true;
+  }
+  if (path[0] != '/' || strlen(path) >= sizeof d->path)
+    return &e_bad_name;
+  discs_lock();
+  for (unsigned i = 0; i < CLIENT_DISCS; i++)
+    if (discs[i].used && discs[i].addr == addr && strcmp(discs[i].path, path) == 0) {
+      snprintf(name_out, size, "%s", discs[i].name);
+      discs_unlock();
+      return NULL;
+    }
+  discs_unlock();
+  caller_cred(&cred);
+  /* MOUNT's MNT for the root's handle. */
+  if ((e = rpc_connect(&m, addr, 0, RPC_PROG_MOUNT, 3)) != NULL) {
+    rpc_close(&m);
+    return e;
+  }
+  m.cred = cred;
+  xdr_init(&a, m.buf + RPC_ARGS_AT, 2048);
+  xdr_put_string(&a, path);
+  if ((e = rpc_call(&m, 1, a.at, &r)) == NULL) {
+    st = xdr_u32(&r);
+    if (st == 2)
+      e = &e_no_export;
+    else if (st != 0)
+      e = &e_mount;
+    else {
+      const uint8_t *h = xdr_opaque(&r, FH_MOST, &fhlen);
+      if (h == NULL || r.err)
+        e = &e_reply;
+      else
+        memcpy(fh, h, fhlen);
+    }
+  }
+  rpc_close(&m);
+  if (e != NULL) {
+    nfs_log("mount of %s on %u.%u.%u.%u: %s", path, (unsigned)(addr >> 24),
+            (unsigned)(addr >> 16 & 255), (unsigned)(addr >> 8 & 255), (unsigned)(addr & 255),
+            e->errmess);
+    return e;
+  }
+  disc_name(path, base, sizeof base);
+  discs_lock();
+  snprintf(name, sizeof name, "%s", base);
+  for (unsigned k = 2; name_taken(name) && k < 100; k++)
+    snprintf(name, sizeof name, "%.27s_%u", base, k);
+  for (unsigned i = 0; i < CLIENT_DISCS && d == NULL; i++)
+    if (!discs[i].used) {
+      d = &discs[i];
+      memset(d, 0, sizeof *d);
+      d->used = true;
+    }
+  discs_unlock();
+  if (d == NULL)
+    return &e_discs;
+  mtx_init(&d->lock, mtx_plain);
+  mtx_init(&d->call, mtx_plain);
+  snprintf(d->name, sizeof d->name, "%s", name);
+  snprintf(d->path, sizeof d->path, "%s", path);
+  d->addr = addr;
+  d->rsize = d->wsize = 32768;
+  if ((e = rpc_connect(&d->conn, addr, 0, RPC_PROG_NFS, 3)) != NULL) {
+    discs_lock();
+    disc_free(d);
+    discs_unlock();
+    return e;
+  }
+  d->conn.cred = cred;
+  mtx_lock(&d->lock);
+  if (node_get(d, 0, fh, fhlen, "", "$", 0xFFDu, NULL) != ROOT_INO) {
+    mtx_unlock(&d->lock);
+    discs_lock();
+    disc_free(d);
+    discs_unlock();
+    return &e_memory;
+  }
+  mtx_unlock(&d->lock);
+  /* FSINFO for the sizes the server likes, and a check the root answers. */
+  {
+    nattr_t na;
+    mtx_lock(&d->call);
+    args_begin(d, &a);
+    xdr_put_opaque(&a, fh, fhlen);
+    if ((e = call(d, 19, &a, &r)) == NULL) {
+      st = xdr_u32(&r);
+      (void)read_post_op(&r, &na);
+      if (st != 0)
+        e = nfs_error_of_stat(st);
+      else {
+        uint32_t rtmax = xdr_u32(&r), rtpref = xdr_u32(&r);
+        (void)xdr_u32(&r);
+        uint32_t wtmax = xdr_u32(&r), wtpref = xdr_u32(&r);
+        if (!r.err) {
+          d->rsize = rtpref != 0 && rtpref <= NFS_RTMAX_TCP ? rtpref : 32768;
+          if (rtmax != 0 && d->rsize > rtmax)
+            d->rsize = rtmax;
+          d->wsize = wtpref != 0 && wtpref <= NFS_RTMAX_TCP ? wtpref : 32768;
+          if (wtmax != 0 && d->wsize > wtmax)
+            d->wsize = wtmax;
+        }
+      }
+    }
+    mtx_unlock(&d->call);
+  }
+  if (e == NULL)
+    e = _swix(OS_VFS, _INR(0, 7) | _OUT(0), (long)VFS_Mount, &driver, d, "NFS",
+              (long)NFS_FS_NUMBER, d->name, (uint64_t)ROOT_INO, 0L, &mount);
+  if (e != NULL) {
+    nfs_log("%s could not be mounted as NFS::%s: %s", path, d->name, e->errmess);
+    discs_lock();
+    disc_free(d);
+    discs_unlock();
+    return e;
+  }
+  d->mount = (void *)(uintptr_t)mount;
+  nfs_log("%u.%u.%u.%u:%s mounted as NFS::%s (as uid %u; reads %u, writes %u)",
+          (unsigned)(addr >> 24), (unsigned)(addr >> 16 & 255), (unsigned)(addr >> 8 & 255),
+          (unsigned)(addr & 255), path, d->name, (unsigned)cred.uid, (unsigned)d->rsize,
+          (unsigned)d->wsize);
+  snprintf(name_out, size, "%s", d->name);
+  return NULL;
+}
+
+static disc_t *disc_named(const char *name)
+{
+  if (strncasecmp(name, "NFS::", 5) == 0)
+    name += 5;
+  for (unsigned i = 0; i < CLIENT_DISCS; i++)
+    if (discs[i].used && discs[i].mount != NULL) {
+      size_t n = strlen(discs[i].name);
+      if (strncasecmp(discs[i].name, name, n) == 0 && (name[n] == '\0' || name[n] == '.'))
+        return &discs[i];
+    }
+  return NULL;
+}
+
+static _kernel_oserror *c_dismount(void *disc)
+{
+  disc_t          *d = disc;
+  char             full[48];
+  _kernel_oserror *e;
+
+  discs_lock();
+  if (!d->used || d->mount == NULL || d->dismounting) {
+    discs_unlock();
+    return &e_no_disc;
+  }
+  d->dismounting = true;
+  discs_unlock();
+  if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, d->mount)) != NULL) {
+    d->dismounting = false;
+    return e;
+  }
+  /* MOUNT's UMNT, so the server's list is right; not waited on long. */
+  {
+    rpc_conn_t m;
+    xdr_t      a, r;
+    if (!d->gone && rpc_connect(&m, d->addr, 0, RPC_PROG_MOUNT, 3) == NULL) {
+      m.cred = d->conn.cred;
+      m.timeout_cs = 200;
+      xdr_init(&a, m.buf + RPC_ARGS_AT, 2048);
+      xdr_put_string(&a, d->path);
+      (void)rpc_call(&m, 3, a.at, &r);
+    }
+    rpc_close(&m);
+  }
+  snprintf(full, sizeof full, "NFS::%s", d->name);
+  nfs_log("%s dismounted", full);
+  discs_lock();
+  disc_free(d);
+  discs_unlock();
+  (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_DiscDismounted, full);
+  return NULL;
+}
+
+_kernel_oserror *clientfs_dismount(const char *name)
+{
+  disc_t          *d;
+  _kernel_oserror *e;
+  char             close[64];
+
+  discs_lock();
+  d = disc_named(name);
+  discs_unlock();
+  if (d == NULL)
+    return &e_no_disc;
+  if ((e = c_dismount(d)) == NULL)
+    return NULL;
+  snprintf(close, sizeof close, "Filer_CloseDir NFS::%s.$", d->name);
+  (void)_swix(OS_CLI, _IN(0), close);
+  return c_dismount(d);
+}
+
+_kernel_oserror *clientfs_final(void)
+{
+  _kernel_oserror *e;
+
+  for (unsigned i = 0; i < CLIENT_DISCS; i++)
+    if (discs[i].used && discs[i].mount != NULL && (e = c_dismount(&discs[i])) != NULL)
+      return e;
+  if (driver_added) {
+    if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &driver)) != NULL)
+      return e;
+    driver_added = false;
+  }
+  return NULL;
+}
+
+bool clientfs_at(unsigned i, nfs_disc_t *out)
+{
+  unsigned n = 0;
+  bool     found = false;
+
+  discs_lock();
+  for (unsigned j = 0; j < CLIENT_DISCS && !found; j++)
+    if (discs[j].used && discs[j].mount != NULL && n++ == i) {
+      memset(out, 0, sizeof *out);
+      snprintf(out->name, sizeof out->name, "%s", discs[j].name);
+      snprintf(out->path, sizeof out->path, "%s", discs[j].path);
+      out->addr = discs[j].addr;
+      out->gone = discs[j].gone;
+      out->requests = discs[j].requests;
+      out->timeouts = discs[j].timeouts;
+      found = true;
+    }
+  discs_unlock();
+  return found;
+}
+
+_kernel_oserror *clientfs_check(const char *name, bool *gone)
+{
+  disc_t *d;
+  nattr_t na;
+  uint32_t ftype;
+
+  discs_lock();
+  d = disc_named(name);
+  discs_unlock();
+  if (d == NULL)
+    return &e_no_disc;
+  forget_attr(d, ROOT_INO);
+  (void)getattr(d, ROOT_INO, &na, &ftype);
+  *gone = d->gone;
+  return NULL;
+}
+
+_kernel_oserror *clientfs_exports(uint32_t addr, void (*fn)(void *ctx, const char *path),
+                                  void *ctx)
+{
+  rpc_conn_t       m;
+  xdr_t            a, r;
+  _kernel_oserror *e;
+
+  if ((e = rpc_connect(&m, addr, 0, RPC_PROG_MOUNT, 3)) != NULL) {
+    rpc_close(&m);
+    return e;
+  }
+  m.timeout_cs = 500;
+  xdr_init(&a, m.buf + RPC_ARGS_AT, 16);
+  if ((e = rpc_call(&m, 5, 0, &r)) == NULL) {
+    while (xdr_bool(&r) && !r.err) {
+      char dir[1030], group[256];
+      xdr_string(&r, 1024, dir, sizeof dir);
+      while (xdr_bool(&r) && !r.err)
+        xdr_string(&r, 255, group, sizeof group);
+      if (!r.err)
+        fn(ctx, dir);
+    }
+  }
+  rpc_close(&m);
+  return e;
+}

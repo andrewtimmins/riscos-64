@@ -211,6 +211,9 @@ SSHSERVER := ../../Sources/Networking/SSHServer
 # ShareFS (Doc.Plans.FileSharing): the server half off until an
 # administrator turns it on; *ShareFS Boot from !Boot.
 SHAREFS  := ../../Sources/Networking/ShareFS
+# NFS (Doc.Plans.FileSharing): an NFS 3 server half off until an
+# administrator turns it on (*NFS Boot from !Boot), and NFS:: discs.
+NFS       := ../../Sources/Networking/NFS
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
@@ -229,7 +232,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth \
             $(DRAWFILE)/$(WORK)/DrawFile \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
-            $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS \
+            $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
@@ -300,6 +303,7 @@ components:
 	@$(MAKE) -s -C $(VNCSERVER)
 	@$(MAKE) -s -C $(SSHSERVER)
 	@$(MAKE) -s -C $(SHAREFS)
+	@$(MAKE) -s -C $(NFS)
 	@$(MAKE) -s -C $(SDCARD)
 	@$(MAKE) -s -C $(FatFS)
 	@$(MAKE) -s -C $(NTFS)

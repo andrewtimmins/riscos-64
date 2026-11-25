@@ -1,0 +1,369 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* rpcclient.c: ONC RPC calls from this machine (RFC 5531) over TCP, for
+ * the client half (h.nfsmod).
+ *
+ * A connection is one TCP socket, used by one call at a time (the caller
+ * holds its disc's lock), on the caller's own thread: the VFS calls a
+ * driver on any thread and never holding the RISC OS lock, and the
+ * Internet module's Socket_Select lets go of its own while it waits, so a
+ * slow server holds up only the calls to it.  The socket is bound to a
+ * port below 1024, as NFS servers expect of a client by default (Linux's
+ * "secure" export option).  A call whose connection has broken is made
+ * again once on a new one; one with no answer in its time gives up. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "nfsmod.h"
+#include "xdr.h"
+
+#define Socket_Creat      0x41200
+#define Socket_Bind       0x41201
+#define Socket_Connect    0x41204
+#define Socket_Recv       0x41205
+#define Socket_Send       0x41208
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define Socket_Select     0x41211
+#define Socket_Ioctl      0x41212
+
+#define FIONBIO      0x8004667EL
+#define IPPROTO_TCP  6L
+#define TCP_NODELAY  1L
+#define EWOULDBLOCK  35
+#define EINPROGRESS  36
+#define EISCONN      56
+
+#define NFS_E(code) (0x10000u + NFS_FS_NUMBER * 256u + (code))
+static _kernel_oserror e_gone     = { NFS_E(0xD3), "The NFS server does not answer" };
+static _kernel_oserror e_refused  = { NFS_E(0xD3), "The NFS server refused the connection" };
+static _kernel_oserror e_memory   = { 0x4B3, "NFS has no memory for that" };
+static _kernel_oserror e_rpc      = { NFS_E(0xC7), "The NFS server did not understand the request" };
+static _kernel_oserror e_auth     = { NFS_E(0xBD), "The NFS server refused this machine's credentials" };
+static _kernel_oserror e_noport   = { NFS_E(0xD3), "That machine offers no NFS (portmap does not list it)" };
+
+static uint32_t next_xid;
+
+static uint32_t xid(void)
+{
+  if (next_xid == 0)
+    next_xid = (uint32_t)nfs_now_cs() * 2654435761u | 1u;
+  return __atomic_add_fetch(&next_xid, 1u, __ATOMIC_RELAXED);
+}
+
+static void sockaddr(uint8_t *sa, uint32_t addr, uint16_t port)
+{
+  memset(sa, 0, 16);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  sa[4] = (uint8_t)(addr >> 24);
+  sa[5] = (uint8_t)(addr >> 16);
+  sa[6] = (uint8_t)(addr >> 8);
+  sa[7] = (uint8_t)addr;
+}
+
+/* Socket_Select on s for reading or writing, for up to cs centiseconds. */
+static bool wait_for(long s, bool write, unsigned cs)
+{
+  uint8_t set[32];
+  int64_t tv[2] = { (int64_t)(cs / 100), (int64_t)(cs % 100) * 10000 };
+  long    found = 0;
+
+  if (s < 0 || s >= 256)
+    return false;
+  memset(set, 0, sizeof set);
+  set[s >> 3] |= (uint8_t)(1u << (s & 7));
+  if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), s + 1, write ? NULL : set, write ? set : NULL,
+            NULL, tv, &found) != NULL)
+    return false;
+  return found > 0;
+}
+
+static _kernel_oserror *open_tcp(rpc_conn_t *c)
+{
+  uint8_t          sa[16];
+  long             s = -1, one = 1;
+  _kernel_oserror *e;
+
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &s) != NULL)
+    return &e_refused;
+  /* A reserved port, as servers' "secure" option wants. */
+  for (unsigned port = 1023; port >= 600; port--) {
+    sockaddr(sa, 0, (uint16_t)port);
+    if (_swix(Socket_Bind, _INR(0, 2), s, sa, 16L) == NULL)
+      break;
+  }
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, IPPROTO_TCP, TCP_NODELAY, &one, 4L);
+  (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one);
+  sockaddr(sa, c->addr, c->port);
+  e = _swix(Socket_Connect, _INR(0, 2), s, sa, 16L);
+  if (e != NULL && (e->errnum & 0xFF) != EINPROGRESS && (e->errnum & 0xFF) != EWOULDBLOCK) {
+    (void)_swix(Socket_Close, _IN(0), s);
+    return &e_refused;
+  }
+  if (e != NULL) {
+    if (!wait_for(s, true, 500)) {
+      (void)_swix(Socket_Close, _IN(0), s);
+      return &e_gone;
+    }
+    /* Connected, or refused: a second connect says which. */
+    e = _swix(Socket_Connect, _INR(0, 2), s, sa, 16L);
+    if (e != NULL && (e->errnum & 0xFF) != EISCONN) {
+      (void)_swix(Socket_Close, _IN(0), s);
+      return &e_refused;
+    }
+  }
+  c->sock = s;
+  return NULL;
+}
+
+_kernel_oserror *rpc_connect(rpc_conn_t *c, uint32_t addr, uint16_t port, uint32_t prog,
+                             uint32_t vers)
+{
+  memset(c, 0, sizeof *c);
+  c->sock = -1;
+  c->addr = addr;
+  c->prog = prog;
+  c->vers = vers;
+  c->timeout_cs = 1500;
+  c->cred.flavor = RPC_AUTH_NONE;
+  if (port == 0) {
+    port = rpc_getport(addr, prog, vers, RPC_IPPROTO_TCP);
+    if (port == 0) {
+      /* No portmap: the usual ports (NFS 2049; MOUNT there too, as
+       * servers that need no portmap answer it). */
+      if (prog == RPC_PROG_NFS || prog == RPC_PROG_MOUNT)
+        port = prog == RPC_PROG_NFS ? NFS_PORT : NFS_PORT;
+      else
+        return &e_noport;
+    }
+  }
+  c->port = port;
+  if ((c->buf = malloc(NFS_RECORD_MOST + 8)) == NULL)
+    return &e_memory;
+  return open_tcp(c);
+}
+
+void rpc_close(rpc_conn_t *c)
+{
+  if (c->sock >= 0)
+    (void)_swix(Socket_Close, _IN(0), c->sock);
+  c->sock = -1;
+  free(c->buf);
+  c->buf = NULL;
+}
+
+static bool send_all(long s, const uint8_t *p, size_t len, unsigned cs)
+{
+  while (len > 0) {
+    long             sent = 0;
+    _kernel_oserror *e = _swix(Socket_Send, _INR(0, 3) | _OUT(0), s, p, (long)len, 0L, &sent);
+    if (e != NULL) {
+      if ((e->errnum & 0xFF) != EWOULDBLOCK || !wait_for(s, true, cs))
+        return false;
+      continue;
+    }
+    if (sent <= 0)
+      return false;
+    p += sent;
+    len -= (size_t)sent;
+  }
+  return true;
+}
+
+/* len bytes into p: 1 done, 0 timed out, -1 the connection broke. */
+static int recv_all(long s, uint8_t *p, size_t len, unsigned cs)
+{
+  while (len > 0) {
+    long             got = 0;
+    _kernel_oserror *e = _swix(Socket_Recv, _INR(0, 3) | _OUT(0), s, p, (long)len, 0L, &got);
+    if (e != NULL) {
+      if ((e->errnum & 0xFF) != EWOULDBLOCK)
+        return -1;
+      if (!wait_for(s, false, cs))
+        return 0;
+      continue;
+    }
+    if (got <= 0)
+      return -1;
+    p += got;
+    len -= (size_t)got;
+  }
+  return 1;
+}
+
+_kernel_oserror *rpc_call(rpc_conn_t *c, uint32_t proc, size_t alen, xdr_t *res)
+{
+  uint8_t  hdr[512];
+  xdr_t    h;
+  uint32_t x = xid();
+  size_t   hlen, total = 0;
+  int      tries = 0;
+  uint8_t *args;
+
+  xdr_init(&h, hdr, sizeof hdr);
+  rpc_put_call(&h, x, c->prog, c->vers, proc, &c->cred);
+  if (h.err || h.at + 4 > RPC_ARGS_AT)
+    return &e_rpc;
+  hlen = h.at;
+  /* The header and the mark go in front of the arguments, so that the
+   * whole record leaves in one send.  Kept aside: a call made again on a
+   * new connection sends them again, and the reply overwrites them. */
+  args = malloc(alen + 1);
+  if (args == NULL)
+    return &e_memory;
+  memcpy(args, c->buf + RPC_ARGS_AT, alen);
+  for (;;) {
+    uint8_t *rec = c->buf + RPC_ARGS_AT - hlen - 4;
+    size_t   n = hlen + alen;
+    int      got = 1;
+    bool     last = false;
+
+    memcpy(c->buf + RPC_ARGS_AT, args, alen);
+    memcpy(rec + 4, hdr, hlen);
+    rec[0] = (uint8_t)(0x80 | n >> 24);
+    rec[1] = (uint8_t)(n >> 16);
+    rec[2] = (uint8_t)(n >> 8);
+    rec[3] = (uint8_t)n;
+    if (c->sock < 0 && open_tcp(c) != NULL) {
+      free(args);
+      return &e_gone;
+    }
+    if (!send_all(c->sock, rec, n + 4, c->timeout_cs))
+      got = -1;
+    /* The reply: its fragments into buf from its start; replies to other
+     * xids (an earlier call that gave up) passed over. */
+    while (got == 1) {
+      total = 0;
+      last = false;
+      while (!last && got == 1) {
+        uint8_t  mark[4];
+        uint32_t m, flen;
+        if ((got = recv_all(c->sock, mark, 4, c->timeout_cs)) != 1)
+          break;
+        m = (uint32_t)mark[0] << 24 | (uint32_t)mark[1] << 16 | (uint32_t)mark[2] << 8 | mark[3];
+        flen = m & 0x7FFFFFFFu;
+        last = (m & 0x80000000u) != 0;
+        if (total + flen > NFS_RECORD_MOST) {
+          got = -1;
+          break;
+        }
+        got = recv_all(c->sock, c->buf + total, flen, c->timeout_cs);
+        total += flen;
+      }
+      if (got != 1)
+        break;
+      if (total >= 4 && ((uint32_t)c->buf[0] << 24 | (uint32_t)c->buf[1] << 16 |
+                         (uint32_t)c->buf[2] << 8 | c->buf[3]) == x)
+        break;
+    }
+    if (got == 1)
+      break;
+    (void)_swix(Socket_Close, _IN(0), c->sock);
+    c->sock = -1;
+    if (got == 0 || ++tries > 1) {
+      free(args);
+      return &e_gone;
+    }
+  }
+  free(args);
+  xdr_init(res, c->buf, total);
+  switch (rpc_read_reply(res, x)) {
+  case 0:  return NULL;
+  case -2: return &e_auth;
+  default: return &e_rpc;
+  }
+}
+
+uint16_t rpc_getport(uint32_t addr, uint32_t prog, uint32_t vers, uint32_t prot)
+{
+  rpc_conn_t c;
+  xdr_t      a, r;
+  uint16_t   port = 0;
+
+  memset(&c, 0, sizeof c);
+  c.sock = -1;
+  c.addr = addr;
+  c.port = PORTMAP_PORT;
+  c.prog = RPC_PROG_PORTMAP;
+  c.vers = 2;
+  c.timeout_cs = 300;
+  if ((c.buf = malloc(NFS_RECORD_MOST + 8)) == NULL)
+    return 0;
+  if (open_tcp(&c) == NULL) {
+    xdr_init(&a, c.buf + RPC_ARGS_AT, 64);
+    xdr_put_u32(&a, prog);
+    xdr_put_u32(&a, vers);
+    xdr_put_u32(&a, prot);
+    xdr_put_u32(&a, 0);
+    if (rpc_call(&c, 3, a.at, &r) == NULL) {
+      uint32_t p = xdr_u32(&r);
+      if (!r.err && p < 65536)
+        port = (uint16_t)p;
+    }
+  }
+  rpc_close(&c);
+  return port;
+}
+
+/* NFS v3's status to a RISC OS error, numbered as the filing system's
+ * (FileCore's codes, as VFS_ERROR_NUMBER). */
+_kernel_oserror *nfs_error_of_stat(uint32_t stat)
+{
+  static _kernel_oserror e_not_found = { NFS_E(0xD6), "Not found" };
+  static _kernel_oserror e_access    = { NFS_E(0xBD), "Access violation" };
+  static _kernel_oserror e_exists    = { NFS_E(0xC4), "Already exists" };
+  static _kernel_oserror e_not_empty = { NFS_E(0xB4), "Directory not empty" };
+  static _kernel_oserror e_full      = { NFS_E(0xC6), "Disc full" };
+  static _kernel_oserror e_ro        = { NFS_E(0xC9), "That export is read only" };
+  static _kernel_oserror e_bad_name  = { NFS_E(0xCC), "Bad name" };
+  static _kernel_oserror e_stale     = { NFS_E(0xD3), "The NFS server has forgotten that object (stale handle): dismount and mount again" };
+  static _kernel_oserror e_too_big   = { NFS_E(0xC6), "Too big for the NFS server" };
+  static _kernel_oserror e_is_dir    = { NFS_E(0xB7), "That is a directory, not a file" };
+  static _kernel_oserror e_not_dir   = { NFS_E(0xD4), "Not a directory" };
+  static _kernel_oserror e_xdev      = { NFS_E(0xB0), "Bad rename" };
+  static _kernel_oserror e_notsupp   = { NFS_E(0xC7), "The NFS server cannot do that" };
+  static _kernel_oserror e_io        = { NFS_E(0xC7), "The NFS server gave an error" };
+
+  switch (stat) {
+  case 0:     return NULL;
+  case 2:     return &e_not_found;
+  case 1: case 13: return &e_access;
+  case 17:    return &e_exists;
+  case 66:    return &e_not_empty;
+  case 28: case 69: return &e_full;
+  case 30:    return &e_ro;
+  case 22: case 63: return &e_bad_name;
+  case 70: case 10001: return &e_stale;
+  case 27:    return &e_too_big;
+  case 21:    return &e_is_dir;
+  case 20:    return &e_not_dir;
+  case 18:    return &e_xdev;
+  case 10004: return &e_notsupp;
+  default:    return &e_io;
+  }
+}

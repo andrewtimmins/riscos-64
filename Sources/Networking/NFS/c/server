@@ -1,0 +1,2150 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* server.c: the NFS server's answers (Doc.Plans.FileSharing 3): NFS
+ * version 3 (RFC 1813), its MOUNT protocol version 3 (RFC 1813 appendix
+ * I; versions 1 and 2's EXPORT, DUMP and UMNT, which are the same), and
+ * portmap version 2 and rpcbind versions 3 and 4's GETADDR and DUMP (RFC
+ * 1833), from the RFCs alone.
+ *
+ * What is served.  The shares list's shares with an NFS line (h.shares),
+ * each exported as /<name>, as its line says: read only or not (the
+ * share's own ro holds too), the hosts that may mount it (local: the
+ * networks this machine is on; *; or addresses and networks), and whose
+ * account a client acts as:
+ *
+ *   account  the account whose uid the client's AUTH_SYS credential gives
+ *            (its gid and groups our own, from the Users module and the
+ *            group file, never the client's word), if the share's "who"
+ *            allows it; root (uid 0) and a uid with no account are
+ *            nobody (65534), which only an "everyone" share lets in.  No
+ *            client is ever root here.
+ *   owner    every client acts as the share's owner (root's shares as the
+ *            folder's owner; root never).
+ *
+ * Every object is reached through the kernel's VFS (OS_VFS), as a front
+ * end: the worker has no task, so OS_Descriptor is not ours, and the VFS
+ * has the POSIX half (mode, owner, times) that NFS describes as well as
+ * RISC OS's (load, exec, attributes).  The worker is root to the kernel,
+ * so this file checks every request against the account it acts as,
+ * with the object's mode as POSIX checks it, and the RISC OS locked bit.
+ * A new object is given that account as owner (account-files-owned-by-
+ * account).
+ *
+ * File handles.  An NFS handle names an object for as long as a client
+ * likes; the VFS names objects by node, which are the kernel's while
+ * counted.  So each object a client has been given is an entry in a
+ * table here holding its node (counted), and the handle is the entry's
+ * index and generation, the export it was reached through, and this
+ * start's number: "R64N", export, start, index, generation (24 bytes).
+ * The table holds the most recently used 8192; a handle older than that,
+ * or from before the server last started, is stale (NFS3ERR_STALE), and
+ * a client mounts again.  fileid is the entry's index and generation, so
+ * it is one object's for the life of the server.
+ *
+ * Writes go to the kernel's cache: UNSTABLE writes say so, and COMMIT
+ * (or a FILE_SYNC write) waits for the disc (VFS_Sync).  Byte-range
+ * locks (NLM) are not served (Doc.Plans.FileSharing 7: a module's worker
+ * cannot hold the kernel's locks yet), so clients mount with nolock. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "services.h"
+#include "shares.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+#include "vfs.h"
+
+#include "nfsmod.h"
+#include "xdr.h"
+
+#define Users_Enumerate 0x81E08
+#define GROUP_FILE      "<Boot$ChoicesRW>.Unix.etc.group"
+#define NOBODY          65534u
+#define GID_WHEEL       10u
+
+#define ENTRIES         8192u
+#define BUCKETS         4096u
+#define EXPORTS_MOST    SHARES_MOST
+#define FILE_IDLE_CS    300ul
+#define ACCOUNTS_MOST   64u
+#define GROUPS_MOST     32u
+
+/* NFS v3's numbers (RFC 1813). */
+enum {
+  NFS3_OK = 0, NFS3ERR_PERM = 1, NFS3ERR_NOENT = 2, NFS3ERR_IO = 5, NFS3ERR_ACCES = 13,
+  NFS3ERR_EXIST = 17, NFS3ERR_XDEV = 18, NFS3ERR_NOTDIR = 20, NFS3ERR_ISDIR = 21,
+  NFS3ERR_INVAL = 22, NFS3ERR_FBIG = 27, NFS3ERR_NOSPC = 28, NFS3ERR_ROFS = 30,
+  NFS3ERR_NAMETOOLONG = 63, NFS3ERR_NOTEMPTY = 66, NFS3ERR_STALE = 70,
+  NFS3ERR_BADHANDLE = 10001, NFS3ERR_NOT_SYNC = 10002, NFS3ERR_BAD_COOKIE = 10003,
+  NFS3ERR_NOTSUPP = 10004, NFS3ERR_TOOSMALL = 10005, NFS3ERR_SERVERFAULT = 10006
+};
+enum { NF3REG = 1, NF3DIR = 2, NF3LNK = 5, NF3SOCK = 6, NF3FIFO = 7 };
+enum { ACCESS3_READ = 1, ACCESS3_LOOKUP = 2, ACCESS3_MODIFY = 4, ACCESS3_EXTEND = 8,
+       ACCESS3_DELETE = 0x10, ACCESS3_EXECUTE = 0x20 };
+enum { UNSTABLE = 0, DATA_SYNC = 1, FILE_SYNC = 2 };
+enum { MNT3_OK = 0, MNT3ERR_PERM = 1, MNT3ERR_NOENT = 2, MNT3ERR_ACCES = 13,
+       MNT3ERR_NOTDIR = 20, MNT3ERR_SERVERFAULT = 10006 };
+
+typedef struct {
+  bool     used;
+  uint32_t id;                         /* from the name: the same after a restart */
+  char     name[SHARES_NAME];
+  char     folder[SHARES_FOLDER];
+  char     who[SHARES_WHO];
+  char     owner[SHARES_OWNER];
+  char     hosts[SHARES_HOSTS];
+  bool     readonly, map_owner, accessplus;
+  uint32_t root;                       /* its root's entry + 1, 0 until mounted */
+} export_t;
+
+typedef struct {
+  long          node;                  /* counted; 0 if the entry is free */
+  uint32_t      gen;
+  uint32_t      export_id;
+  uint32_t      parent;                /* index; its own for an export's root */
+  uint32_t      hnext;                 /* index + 1 */
+  unsigned long used;
+  long          file;                  /* a VFS file open on it, or 0 */
+  bool          file_write;
+  bool          root;
+} ent_t;
+
+typedef struct {
+  uint32_t uid, gid;
+  bool     admin;
+  char     name[SHARES_OWNER];
+  uint32_t ngroups;
+  uint32_t groups[GROUPS_MOST];
+} account_t;
+
+/* Whom a request acts as. */
+typedef struct {
+  uint32_t uid, gid;
+  uint32_t ngroups;
+  uint32_t groups[GROUPS_MOST];
+} who_t;
+
+static export_t      exports[EXPORTS_MOST];
+static unsigned      nexports;
+static ent_t        *ents;
+static uint32_t      bucket[BUCKETS];
+static uint32_t      boot_id;
+static uint8_t       write_verf[8];
+static account_t     accounts[ACCOUNTS_MOST];
+static unsigned      naccounts;
+static unsigned long accounts_at;
+static unsigned long calls;
+static uint32_t      nets[8], masks[8];
+static unsigned      nnets;
+static unsigned long nets_at;
+static mtx_t         lock;                 /* exports, entries, accounts */
+static bool          lock_made;
+
+/* The self-test's export, kept across the list being read again; and
+ * whether only this machine is answered (the server started for the
+ * self-test alone). */
+static export_t      test_export;
+bool                 nfs_loopback_only;
+
+/* Mounts made, for MOUNT's DUMP. */
+#define MOUNTED_MOST 32u
+static struct { uint32_t addr; char path[SHARES_NAME + 1]; } mounted[MOUNTED_MOST];
+
+static void init_once(void)
+{
+  if (!lock_made) {
+    mtx_init(&lock, mtx_plain);
+    lock_made = true;
+  }
+  if (boot_id == 0) {
+    uint64_t t = 0;
+    (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+    boot_id = (uint32_t)(nfs_now_cs() * 2654435761u) ^ (uint32_t)t ^ 0x5A5A0000u;
+    if (boot_id == 0)
+      boot_id = 1;
+    for (int i = 0; i < 8; i++)
+      write_verf[i] = (uint8_t)(boot_id >> ((i & 3) * 8)) ^ (uint8_t)i;
+  }
+}
+
+unsigned long nfs_server_calls(void)
+{
+  return calls;
+}
+
+/* --- accounts --------------------------------------------------------------- */
+
+static char *read_file(const char *name)
+{
+  long  type = 0, length = 0;
+  char *text;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, name, &type, &length) != NULL ||
+      type != 1 || length < 0 || length > 262144)
+    return NULL;
+  if ((text = malloc((size_t)length + 1)) == NULL)
+    return NULL;
+  if (_swix(OS_File, _INR(0, 3), 16L, name, text, 0L) != NULL) {
+    free(text);
+    return NULL;
+  }
+  text[length] = '\0';
+  return text;
+}
+
+/* With the lock: the accounts from the Users module, and each one's
+ * groups from the group file (name:x:gid:member,member). */
+static void load_accounts(void)
+{
+  uint8_t block[128];
+  long    next = 0;
+  char   *groups;
+
+  naccounts = 0;
+  while (next != -1 && naccounts < ACCOUNTS_MOST) {
+    long       at = next;
+    account_t *a = &accounts[naccounts];
+    memset(block, 0, sizeof block);
+    if (_swix(Users_Enumerate, _INR(0, 2) | _OUT(0), at, block, (long)sizeof block, &next) != NULL ||
+        next == -1)
+      break;
+    memset(a, 0, sizeof *a);
+    memcpy(&a->uid, block, 4);
+    memcpy(&a->gid, block + 4, 4);
+    a->admin = (block[8] & 1) != 0;
+    snprintf(a->name, sizeof a->name, "%.32s", (const char *)block + 12);
+    a->groups[a->ngroups++] = a->gid;
+    if (a->admin && a->gid != GID_WHEEL)
+      a->groups[a->ngroups++] = GID_WHEEL;
+    naccounts++;
+  }
+  if ((groups = read_file(GROUP_FILE)) != NULL) {
+    for (char *line = groups; *line != '\0';) {
+      size_t n = strcspn(line, "\r\n");
+      char   save = line[n], *f[4];
+      int    k = 0;
+      line[n] = '\0';
+      f[0] = line;
+      for (char *p = line; *p != '\0' && k < 3; p++)
+        if (*p == ':') {
+          *p = '\0';
+          f[++k] = p + 1;
+        }
+      if (k == 3) {
+        uint32_t gid = (uint32_t)strtoul(f[2], NULL, 10);
+        for (char *m = f[3]; *m != '\0';) {
+          size_t len = strcspn(m, ",");
+          for (unsigned i = 0; i < naccounts; i++) {
+            account_t *a = &accounts[i];
+            if (strlen(a->name) == len && strncmp(a->name, m, len) == 0 &&
+                a->ngroups < GROUPS_MOST) {
+              bool have = false;
+              for (unsigned g = 0; g < a->ngroups; g++)
+                have = have || a->groups[g] == gid;
+              if (!have)
+                a->groups[a->ngroups++] = gid;
+            }
+          }
+          m += len;
+          if (*m == ',')
+            m++;
+        }
+      }
+      /* The fields were cut with zeros: put the line back as it was
+       * enough to go on to the next. */
+      line[n] = save;
+      line += n;
+      while (*line == '\r' || *line == '\n')
+        line++;
+    }
+    free(groups);
+  }
+  accounts_at = nfs_now_cs();
+}
+
+static const account_t *account_uid(uint32_t uid)
+{
+  for (unsigned i = 0; i < naccounts; i++)
+    if (accounts[i].uid == uid)
+      return &accounts[i];
+  return NULL;
+}
+
+static const account_t *account_named(const char *name)
+{
+  for (unsigned i = 0; i < naccounts; i++)
+    if (strcmp(accounts[i].name, name) == 0)
+      return &accounts[i];
+  return NULL;
+}
+
+static void who_of(const account_t *a, who_t *w)
+{
+  memset(w, 0, sizeof *w);
+  if (a == NULL) {
+    w->uid = w->gid = NOBODY;
+    w->groups[0] = NOBODY;
+    w->ngroups = 1;
+    return;
+  }
+  w->uid = a->uid;
+  w->gid = a->gid;
+  w->ngroups = a->ngroups;
+  memcpy(w->groups, a->groups, sizeof w->groups);
+}
+
+/* "who" (everyone, admins, accessplus, a,b,c) allows account a (NULL:
+ * nobody)? */
+static bool who_allows(const char *who, const account_t *a)
+{
+  if (strcasecmp(who, "everyone") == 0)
+    return true;
+  if (a == NULL || strcasecmp(who, "accessplus") == 0)
+    return false;
+  if (strcasecmp(who, "admins") == 0)
+    return a->admin;
+  for (const char *p = who; *p != '\0';) {
+    size_t n = strcspn(p, ",");
+    if (strlen(a->name) == n && strncmp(a->name, p, n) == 0)
+      return true;
+    p += n;
+    if (*p == ',')
+      p++;
+  }
+  return false;
+}
+
+/* --- the VFS ------------------------------------------------------------------- */
+
+static void release(long node)
+{
+  if (node != 0)
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_ReleaseNode, node);
+}
+
+static _kernel_oserror *get_attr(long node, vfs_attr_t *a)
+{
+  memset(a, 0, sizeof *a);
+  return _swix(OS_VFS, _INR(0, 2), (long)VFS_GetAttr, node, a);
+}
+
+/* A canonical RISC OS name, "FS::Disc.$.a.b", to its node (counted). */
+static long node_of_name(const char *name)
+{
+  char        fs[32], disc[64], leaf[VFS_NAME_MAX + 1];
+  const char *colons = strstr(name, "::"), *p, *dot;
+  long        mount = 0, node = 0;
+
+  if (colons == NULL || (size_t)(colons - name) >= sizeof fs)
+    return 0;
+  memcpy(fs, name, (size_t)(colons - name));
+  fs[colons - name] = '\0';
+  p = colons + 2;
+  if ((dot = strchr(p, '.')) == NULL || (size_t)(dot - p) >= sizeof disc || dot[1] != '$')
+    return 0;
+  memcpy(disc, p, (size_t)(dot - p));
+  disc[dot - p] = '\0';
+  p = dot + 2;
+  if (_swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_FindMount, fs, disc, &mount) != NULL ||
+      mount == 0)
+    return 0;
+  if (_swix(OS_VFS, _INR(0, 1) | _OUT(3), (long)VFS_MountInfo, mount, &node) != NULL)
+    node = 0;
+  (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_ReleaseMount, mount);
+  while (node != 0 && *p == '.') {
+    size_t n;
+    long   next = 0;
+    p++;
+    n = strcspn(p, ".");
+    if (n == 0 || n > VFS_NAME_MAX) {
+      release(node);
+      return 0;
+    }
+    memcpy(leaf, p, n);
+    leaf[n] = '\0';
+    p += n;
+    if (_swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_Lookup, node, leaf, &next) != NULL)
+      next = 0;
+    release(node);
+    node = next;
+  }
+  if (*p != '\0') {
+    release(node);
+    return 0;
+  }
+  return node;
+}
+
+/* A RISC OS error to NFS's status, by FileCore's codes (the low byte). */
+static uint32_t stat_of(const _kernel_oserror *e)
+{
+  if (e == NULL)
+    return NFS3_OK;
+  switch (e->errnum & 0xFFu) {
+  case 0xD6: case 0xD4: return NFS3ERR_NOENT;
+  case 0xBD: case 0xC3: return NFS3ERR_ACCES;
+  case 0xC2:            return NFS3ERR_ACCES;      /* open elsewhere for update */
+  case 0xB4:            return NFS3ERR_NOTEMPTY;
+  case 0xC4:            return NFS3ERR_EXIST;
+  case 0xC6: case 0x99: return NFS3ERR_NOSPC;
+  case 0xC1: case 0xC9: return NFS3ERR_ROFS;
+  case 0xCC: case 0xFD: return NFS3ERR_INVAL;
+  case 0xB0:            return NFS3ERR_XDEV;
+  case 0xB7:            return NFS3ERR_ISDIR;
+  case 0xD5:            return NFS3ERR_STALE;     /* disc not present */
+  case 0x6D:            return NFS3ERR_PERM;      /* &46D not permitted */
+  case 0x6E:            return NFS3ERR_ACCES;     /* &46E access denied */
+  default:              return NFS3ERR_IO;
+  }
+}
+
+/* --- entries: handles ----------------------------------------------------------- */
+
+static unsigned hash_node(long node)
+{
+  uint64_t h = (uint64_t)node * 0x9E3779B97F4A7C15ull;
+
+  return (unsigned)(h >> 40) % BUCKETS;
+}
+
+static void unhash(uint32_t index)
+{
+  uint32_t *link = &bucket[hash_node(ents[index].node)];
+
+  while (*link != 0) {
+    if (*link == index + 1) {
+      *link = ents[index].hnext;
+      return;
+    }
+    link = &ents[*link - 1].hnext;
+  }
+}
+
+static void close_file(ent_t *e)
+{
+  if (e->file != 0) {
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_Close, e->file);
+    e->file = 0;
+  }
+}
+
+static void free_ent(uint32_t index)
+{
+  ent_t *e = &ents[index];
+
+  if (e->node == 0)
+    return;
+  close_file(e);
+  unhash(index);
+  release(e->node);
+  e->node = 0;
+  e->gen++;
+  for (unsigned i = 0; i < nexports; i++)
+    if (exports[i].root == index + 1)
+      exports[i].root = 0;
+}
+
+/* With the lock: node (counted, which this takes over) as an entry. */
+static uint32_t ent_of(long node, uint32_t export_id, uint32_t parent, bool root)
+{
+  uint32_t      i, oldest = 0;
+  unsigned long oldest_at = 0;
+  bool          have_old = false;
+
+  for (uint32_t k = bucket[hash_node(node)]; k != 0; k = ents[k - 1].hnext)
+    if (ents[k - 1].node == node) {
+      release(node);                           /* it holds it already */
+      ents[k - 1].used = nfs_now_cs();
+      return k - 1;
+    }
+  for (i = 0; i < ENTRIES; i++) {
+    if (ents[i].node == 0)
+      break;
+    if (!ents[i].root && (!have_old || ents[i].used < oldest_at)) {
+      oldest = i;
+      oldest_at = ents[i].used;
+      have_old = true;
+    }
+  }
+  if (i == ENTRIES) {
+    i = oldest;
+    free_ent(i);
+  }
+  ents[i].node = node;
+  ents[i].export_id = export_id;
+  ents[i].parent = root ? i : parent;
+  ents[i].used = nfs_now_cs();
+  ents[i].root = root;
+  ents[i].file = 0;
+  if (ents[i].gen == 0)
+    ents[i].gen = 1;
+  ents[i].hnext = bucket[hash_node(node)];
+  bucket[hash_node(node)] = i + 1;
+  return i;
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+}
+
+static uint32_t get32(const uint8_t *p)
+{
+  return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static void put_fh(xdr_t *x, uint32_t index)
+{
+  uint8_t fh[NFS_FH_SIZE];
+
+  memcpy(fh, "R64N", 4);
+  put32(fh + 4, ents[index].export_id);
+  put32(fh + 8, boot_id);
+  put32(fh + 12, index);
+  put32(fh + 16, ents[index].gen);
+  put32(fh + 20, 0);
+  xdr_put_opaque(x, fh, NFS_FH_SIZE);
+}
+
+static export_t *export_id(uint32_t id)
+{
+  for (unsigned i = 0; i < nexports; i++)
+    if (exports[i].used && exports[i].id == id)
+      return &exports[i];
+  return NULL;
+}
+
+/* A handle from the wire to its entry: the status if it is not one. */
+static uint32_t read_fh(xdr_t *x, uint32_t *index, export_t **ex)
+{
+  uint32_t       len, i;
+  const uint8_t *fh = xdr_opaque(x, 64, &len);
+
+  if (x->err)
+    return NFS3ERR_INVAL;
+  if (len != NFS_FH_SIZE || memcmp(fh, "R64N", 4) != 0)
+    return NFS3ERR_BADHANDLE;
+  if ((*ex = export_id(get32(fh + 4))) == NULL)
+    return NFS3ERR_STALE;
+  i = get32(fh + 12);
+  if (get32(fh + 8) != boot_id || i >= ENTRIES || ents[i].node == 0 ||
+      ents[i].gen != get32(fh + 16) || ents[i].export_id != (*ex)->id)
+    return NFS3ERR_STALE;
+  ents[i].used = nfs_now_cs();
+  *index = i;
+  return NFS3_OK;
+}
+
+/* --- exports ---------------------------------------------------------------- */
+
+static uint32_t name_id(const char *name)
+{
+  uint32_t h = 2166136261u;
+
+  for (; *name != '\0'; name++) {
+    char c = *name;
+    if (c >= 'A' && c <= 'Z')
+      c = (char)(c + 32);
+    h = (h ^ (uint8_t)c) * 16777619u;
+  }
+  return h == 0 ? 1 : h;
+}
+
+bool nfs_server_load(void)
+{
+  shares_t *s = malloc(sizeof *s);
+  char     *text;
+  bool      on = false;
+
+  init_once();
+  if (s == NULL)
+    return false;
+  text = read_file(SHARES_FILE);
+  shares_default(s);
+  if (text != NULL) {
+    (void)shares_parse(text, s);
+    free(text);
+  }
+  mtx_lock(&lock);
+  /* An export kept keeps its root; one gone or changed loses its
+   * entries' handles (they become stale). */
+  for (unsigned i = 0; i < nexports; i++) {
+    share_entry_t *e = shares_find(s, exports[i].name);
+    if (e == NULL || !e->nfs || strcmp(e->folder, exports[i].folder) != 0) {
+      for (uint32_t k = 0; k < ENTRIES && ents != NULL; k++)
+        if (ents[k].node != 0 && ents[k].export_id == exports[i].id)
+          free_ent(k);
+      exports[i].used = false;
+    }
+  }
+  {
+    export_t old[EXPORTS_MOST];
+    unsigned nold = nexports;
+    memcpy(old, exports, sizeof old);
+    nexports = 0;
+    for (unsigned i = 0; i < s->count && nexports < EXPORTS_MOST; i++) {
+      share_entry_t *e = &s->share[i];
+      export_t      *x = &exports[nexports];
+      if (!e->nfs)
+        continue;
+      memset(x, 0, sizeof *x);
+      x->used = true;
+      x->id = name_id(e->name);
+      snprintf(x->name, sizeof x->name, "%s", e->name);
+      snprintf(x->folder, sizeof x->folder, "%s", e->folder);
+      snprintf(x->who, sizeof x->who, "%s", e->who[0] != '\0' ? e->who : "everyone");
+      snprintf(x->owner, sizeof x->owner, "%s", e->owner[0] != '\0' ? e->owner : "root");
+      snprintf(x->hosts, sizeof x->hosts, "%s", e->nfs_hosts[0] != '\0' ? e->nfs_hosts : "local");
+      x->readonly = e->readonly || e->nfs_readonly;
+      x->map_owner = e->nfs_map_owner;
+      x->accessplus = strcasecmp(x->who, "accessplus") == 0;
+      for (unsigned k = 0; k < nold; k++)
+        if (old[k].used && old[k].id == x->id)
+          x->root = old[k].root;
+      nexports++;
+    }
+    if (test_export.used && nexports < EXPORTS_MOST) {
+      exports[nexports] = test_export;
+      for (unsigned k = 0; k < nold; k++)
+        if (old[k].used && old[k].id == test_export.id)
+          exports[nexports].root = old[k].root;
+      nexports++;
+    }
+  }
+  load_accounts();
+  mdns_set_announce(s->discovery);
+  on = s->server[SHARES_NFS];
+  mtx_unlock(&lock);
+  free(s);
+  mdns_changed();
+  return on;
+}
+
+void nfs_server_test_export(const char *name, const char *folder, bool add)
+{
+  init_once();
+  mtx_lock(&lock);
+  memset(&test_export, 0, sizeof test_export);
+  if (add) {
+    test_export.used = true;
+    test_export.id = name_id(name);
+    snprintf(test_export.name, sizeof test_export.name, "%s", name);
+    snprintf(test_export.folder, sizeof test_export.folder, "%s", folder);
+    snprintf(test_export.who, sizeof test_export.who, "everyone");
+    snprintf(test_export.owner, sizeof test_export.owner, "root");
+    snprintf(test_export.hosts, sizeof test_export.hosts, "127.0.0.1");
+  }
+  mtx_unlock(&lock);
+  (void)nfs_server_load();
+}
+
+unsigned nfs_server_exports(void)
+{
+  return nexports;
+}
+
+bool nfs_server_export_at(unsigned i, char *name, size_t size, char *detail, size_t dsize)
+{
+  bool ok = false;
+
+  if (!lock_made)
+    return false;
+  mtx_lock(&lock);
+  if (i < nexports) {
+    snprintf(name, size, "/%s", exports[i].name);
+    snprintf(detail, dsize, "%s, hosts %s, as %s, %s", exports[i].readonly ? "read only" : "read/write",
+             exports[i].hosts, exports[i].map_owner ? "owner" : "account", exports[i].folder);
+    ok = true;
+  }
+  mtx_unlock(&lock);
+  return ok;
+}
+
+void nfs_server_reset(void)
+{
+  if (!lock_made)
+    return;
+  mtx_lock(&lock);
+  for (uint32_t k = 0; k < ENTRIES && ents != NULL; k++)
+    free_ent(k);
+  for (unsigned i = 0; i < nexports; i++)
+    exports[i].root = 0;
+  memset(mounted, 0, sizeof mounted);
+  mtx_unlock(&lock);
+}
+
+void nfs_server_tick(void)
+{
+  unsigned long now = nfs_now_cs();
+
+  if (!lock_made || ents == NULL)
+    return;
+  mtx_lock(&lock);
+  for (uint32_t k = 0; k < ENTRIES; k++)
+    if (ents[k].node != 0 && ents[k].file != 0 && now - ents[k].used > FILE_IDLE_CS)
+      close_file(&ents[k]);
+  if (now - accounts_at > 6000)
+    load_accounts();
+  mtx_unlock(&lock);
+}
+
+/* The networks this machine is on, for "local". */
+static void local_nets(void)
+{
+  unsigned long now = nfs_now_cs();
+
+  if (nnets == 0 || now - nets_at > 1000) {
+    nnets = nfs_interfaces(nets, masks, 8);
+    nets_at = now;
+  }
+}
+
+/* Whether a client at addr may use export x, and as whom. */
+static bool may_use(const export_t *x, uint32_t addr, const rpc_cred_t *cred, who_t *w)
+{
+  local_nets();
+  if (!shares_host_allowed(x->hosts, addr, nets, masks, nnets))
+    return false;
+  if (x->map_owner) {
+    const account_t *a = strcmp(x->owner, "root") == 0 ? NULL : account_named(x->owner);
+    if (a == NULL && x->root != 0) {
+      /* Root's share: as its folder's owner, never root. */
+      vfs_attr_t fa;
+      if (get_attr(ents[x->root - 1].node, &fa) == NULL && fa.uid != 0)
+        a = account_uid(fa.uid);
+    }
+    who_of(a, w);
+    return true;
+  }
+  if (x->accessplus)
+    return false;                       /* ShareFS's Access+ keys mean nothing here */
+  {
+    const account_t *a = NULL;
+    if (cred->flavor == RPC_AUTH_SYS && cred->uid != 0)
+      a = account_uid(cred->uid);
+    if (!who_allows(x->who, a))
+      return false;
+    who_of(a, w);
+  }
+  return true;
+}
+
+/* POSIX's check of want (4 read, 2 write, 1 search or run) on an object. */
+static bool may(const vfs_attr_t *a, const who_t *w, unsigned want)
+{
+  unsigned bits;
+  bool     group = false;
+
+  if (w->uid == a->uid)
+    bits = a->mode >> 6 & 7u;
+  else {
+    for (uint32_t i = 0; i < w->ngroups; i++)
+      group = group || w->groups[i] == a->gid;
+    bits = group ? a->mode >> 3 & 7u : a->mode & 7u;
+  }
+  return (bits & want) == want;
+}
+
+/* --- attributes on the wire --------------------------------------------------- */
+
+static bool typed(const vfs_attr_t *a)
+{
+  return (a->load & 0xFFF00000u) == 0xFFF00000u;
+}
+
+/* The object's modification time in ns since 1970: the VFS's, else the
+ * RISC OS date stamp (centiseconds since 1900). */
+static int64_t mtime_of(const vfs_attr_t *a)
+{
+  if (a->mtime != 0)
+    return a->mtime;
+  if (typed(a)) {
+    uint64_t cs = (uint64_t)(a->load & 0xFFu) << 32 | a->exec;
+    return ((int64_t)cs - 220898880000ll) * 10000000ll;
+  }
+  return 0;
+}
+
+static void put_time(xdr_t *x, int64_t ns)
+{
+  if (ns < 0)
+    ns = 0;
+  xdr_put_u32(x, (uint32_t)(ns / 1000000000ll));
+  xdr_put_u32(x, (uint32_t)(ns % 1000000000ll));
+}
+
+static uint32_t ftype_of(const vfs_attr_t *a)
+{
+  switch (a->kind) {
+  case VFS_DIRECTORY: return NF3DIR;
+  case VFS_SYMLINK:   return NF3LNK;
+  case VFS_FIFO:      return NF3FIFO;
+  case VFS_SOCKET:    return NF3SOCK;
+  default:            return NF3REG;
+  }
+}
+
+static void put_fattr(xdr_t *x, uint32_t index, const vfs_attr_t *a, const export_t *ex)
+{
+  int64_t m = mtime_of(a);
+
+  xdr_put_u32(x, ftype_of(a));
+  xdr_put_u32(x, a->mode & 07777u);
+  xdr_put_u32(x, a->links != 0 ? a->links : (a->kind == VFS_DIRECTORY ? 2u : 1u));
+  xdr_put_u32(x, a->uid);
+  xdr_put_u32(x, a->gid);
+  xdr_put_u64(x, a->kind == VFS_DIRECTORY ? 4096u : a->size);
+  xdr_put_u64(x, a->kind == VFS_DIRECTORY ? 4096u : (a->size + 4095u) & ~(uint64_t)4095u);
+  xdr_put_u32(x, 0);                         /* rdev */
+  xdr_put_u32(x, 0);
+  xdr_put_u64(x, ex->id);                    /* fsid */
+  xdr_put_u64(x, (uint64_t)ents[index].gen << 32 | (index + 1u));
+  put_time(x, a->atime != 0 ? a->atime : m);
+  put_time(x, m);
+  put_time(x, a->ctime != 0 ? a->ctime : m);
+}
+
+static void post_op(xdr_t *x, uint32_t index, const export_t *ex)
+{
+  vfs_attr_t a;
+
+  if (ents[index].node != 0 && get_attr(ents[index].node, &a) == NULL) {
+    xdr_put_bool(x, true);
+    put_fattr(x, index, &a, ex);
+  } else
+    xdr_put_bool(x, false);
+}
+
+/* wcc_data with no pre-operation attributes (RFC 1813 allows it). */
+static void wcc(xdr_t *x, uint32_t index, const export_t *ex)
+{
+  xdr_put_bool(x, false);
+  if (index == UINT32_MAX)
+    xdr_put_bool(x, false);
+  else
+    post_op(x, index, ex);
+}
+
+/* sattr3 as read. */
+typedef struct {
+  bool     set_mode, set_uid, set_gid, set_size;
+  uint32_t mode, uid, gid;
+  uint64_t size;
+  uint32_t atime_how, mtime_how;
+  int64_t  atime, mtime;
+} sattr_t;
+
+static void read_sattr(xdr_t *x, sattr_t *s)
+{
+  memset(s, 0, sizeof *s);
+  if ((s->set_mode = xdr_bool(x)))
+    s->mode = xdr_u32(x);
+  if ((s->set_uid = xdr_bool(x)))
+    s->uid = xdr_u32(x);
+  if ((s->set_gid = xdr_bool(x)))
+    s->gid = xdr_u32(x);
+  if ((s->set_size = xdr_bool(x)))
+    s->size = xdr_u64(x);
+  if ((s->atime_how = xdr_u32(x)) == 2) {
+    s->atime = (int64_t)xdr_u32(x) * 1000000000ll;
+    s->atime += xdr_u32(x);
+  }
+  if ((s->mtime_how = xdr_u32(x)) == 2) {
+    s->mtime = (int64_t)xdr_u32(x) * 1000000000ll;
+    s->mtime += xdr_u32(x);
+  }
+}
+
+static int64_t now_ns(void)
+{
+  /* OS_Word 14 3: the real time, 5 bytes of centiseconds since 1900. */
+  uint8_t b[8] = { 3 };
+
+  if (_swix(OS_Word, _INR(0, 1), 14L, b) != NULL)
+    return 0;
+  {
+    uint64_t cs = (uint64_t)b[0] | (uint64_t)b[1] << 8 | (uint64_t)b[2] << 16 |
+                  (uint64_t)b[3] << 24 | (uint64_t)b[4] << 32;
+    return ((int64_t)cs - 220898880000ll) * 10000000ll;
+  }
+}
+
+/* RISC OS's attribute bits from a mode, keeping locked. */
+static uint32_t access_of_mode(uint32_t mode, uint32_t old)
+{
+  uint32_t a = old & VFS_ACCESS_LOCKED;
+
+  if (mode & 0400u) a |= VFS_ACCESS_READ;
+  if (mode & 0200u) a |= VFS_ACCESS_WRITE;
+  if (mode & 0004u) a |= VFS_ACCESS_PUBLIC_READ;
+  if (mode & 0002u) a |= VFS_ACCESS_PUBLIC_WRITE;
+  return a;
+}
+
+static void stamp(vfs_attr_t *a, int64_t ns)
+{
+  uint64_t cs = (uint64_t)(ns / 10000000ll + 220898880000ll);
+
+  if (typed(a)) {
+    a->load = (a->load & 0xFFFFFF00u) | (uint32_t)(cs >> 32 & 0xFFu);
+    a->exec = (uint32_t)cs;
+  }
+  a->mtime = ns;
+  a->have |= VFS_ATTR_TIMES;
+}
+
+/* An open file on the entry, for reading or writing. */
+static _kernel_oserror *file_of(uint32_t index, bool write, long *file)
+{
+  ent_t           *e = &ents[index];
+  _kernel_oserror *err;
+  long             f = 0;
+
+  if (e->file != 0 && (e->file_write || !write)) {
+    *file = e->file;
+    return NULL;
+  }
+  close_file(e);
+  if ((err = _swix(OS_VFS, _INR(0, 3) | _OUT(0), (long)VFS_Open, e->node,
+                   (long)(write ? VFS_OPEN_READ | VFS_OPEN_WRITE : VFS_OPEN_READ), 0L, &f)) != NULL)
+    return err;
+  e->file = f;
+  e->file_write = write;
+  *file = f;
+  return NULL;
+}
+
+/* sattr applied to the entry, as w; the status. */
+static uint32_t apply_sattr(uint32_t index, const sattr_t *s, const who_t *w, bool made)
+{
+  vfs_attr_t       a;
+  _kernel_oserror *e;
+  bool             owner;
+
+  if ((e = get_attr(ents[index].node, &a)) != NULL)
+    return stat_of(e);
+  owner = w->uid == a.uid;
+  if (s->set_size) {
+    long file;
+    if (a.kind == VFS_DIRECTORY)
+      return NFS3ERR_ISDIR;
+    if (!made && !may(&a, w, 2))
+      return NFS3ERR_ACCES;
+    if ((e = file_of(index, true, &file)) != NULL ||
+        (e = _swix(OS_VFS, _INR(0, 2), (long)VFS_SetExtent, file, s->size)) != NULL)
+      return stat_of(e);
+  }
+  if (s->set_uid && s->uid != a.uid)
+    return NFS3ERR_PERM;                    /* chown is root's, and no client is */
+  if (s->set_gid && s->gid != a.gid) {
+    bool in = false;
+    for (uint32_t i = 0; i < w->ngroups; i++)
+      in = in || w->groups[i] == s->gid;
+    if (!owner || !in)
+      return NFS3ERR_PERM;
+  }
+  if (s->set_mode || s->set_gid || s->atime_how != 0 || s->mtime_how != 0) {
+    vfs_attr_t to = a;
+    to.have = 0;
+    if (s->set_mode) {
+      if (!owner && !made)
+        return NFS3ERR_PERM;
+      to.mode = s->mode & 07777u;
+      to.access = access_of_mode(to.mode, a.access);
+      to.have |= VFS_ATTR_MODE;
+    }
+    if (s->set_gid) {
+      to.gid = s->gid;
+      to.have |= VFS_ATTR_OWNER;
+    }
+    if (s->mtime_how != 0) {
+      if (!owner && !made && !(s->mtime_how == 1 && may(&a, w, 2)))
+        return NFS3ERR_ACCES;
+      stamp(&to, s->mtime_how == 2 ? s->mtime : now_ns());
+      if (s->atime_how != 0)
+        to.atime = s->atime_how == 2 ? s->atime : to.mtime;
+      else
+        to.atime = a.atime;
+      to.ctime = now_ns();
+    } else if (s->atime_how != 0) {
+      to.atime = s->atime_how == 2 ? s->atime : now_ns();
+      to.mtime = a.mtime;
+      to.ctime = a.ctime;
+      to.have |= VFS_ATTR_TIMES;
+    }
+    if ((e = _swix(OS_VFS, _INR(0, 2), (long)VFS_SetAttr, ents[index].node, &to)) != NULL) {
+      /* A disc that keeps no POSIX times: the load and exec addresses
+       * took the date; what it cannot hold is not an error. */
+      to.have &= ~(uint32_t)VFS_ATTR_TIMES;
+      if (to.have == 0 && !s->set_mode)
+        e = _swix(OS_VFS, _INR(0, 2), (long)VFS_SetAttr, ents[index].node, &to);
+      if (e != NULL && !s->set_mode && !s->set_gid)
+        e = NULL;
+    }
+    if (e != NULL)
+      return stat_of(e);
+  }
+  return NFS3_OK;
+}
+
+/* --- the procedures --------------------------------------------------------------- */
+
+typedef struct {
+  xdr_t       *in, *out;
+  uint32_t     addr;
+  bool         tcp;
+  rpc_cred_t  *cred;
+} req_t;
+
+/* The handle's entry and export, and whom the request acts as: the
+ * status if refused (put by the caller). */
+static uint32_t open_fh(req_t *r, uint32_t *index, export_t **ex, who_t *w)
+{
+  uint32_t st = read_fh(r->in, index, ex);
+
+  if (st != NFS3_OK)
+    return st;
+  if (!may_use(*ex, r->addr, r->cred, w))
+    return NFS3ERR_ACCES;
+  return NFS3_OK;
+}
+
+/* A name in dir, as the wire has it, to its node (counted) or 0, with
+ * its RISC OS leaf; ".." and "." too. */
+static uint32_t lookup(uint32_t dir, const char *wire, long *node, uint32_t *child,
+                       char *leaf, size_t size)
+{
+  uint32_t         type;
+  bool             was_typed;
+  _kernel_oserror *e;
+
+  *node = 0;
+  if (strcmp(wire, ".") == 0 || strcmp(wire, "..") == 0) {
+    *child = strcmp(wire, ".") == 0 ? dir : ents[dir].parent;
+    if (ents[*child].node == 0)
+      return NFS3ERR_STALE;
+    *node = ents[*child].node;
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_HoldNode, *node);
+    snprintf(leaf, size, "%s", wire);
+    return NFS3_OK;
+  }
+  if (strlen(wire) > VFS_NAME_MAX)
+    return NFS3ERR_NAMETOOLONG;
+  if (!nfs_name_from_wire(wire, leaf, size, &type, &was_typed))
+    return NFS3ERR_NOENT;
+  e = _swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_Lookup, ents[dir].node, leaf, node);
+  if ((e != NULL || *node == 0) && was_typed) {
+    /* A RISC OS name with a comma of its own. */
+    char whole[VFS_NAME_MAX + 8];
+    snprintf(whole, sizeof whole, "%s", wire);
+    for (char *p = whole; *p != '\0'; p++)
+      *p = *p == '.' ? '/' : *p == ' ' ? (char)0xA0 : *p;
+    if (_swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_Lookup, ents[dir].node, whole, node) ==
+            NULL && *node != 0) {
+      snprintf(leaf, size, "%s", whole);
+      e = NULL;
+    }
+  }
+  if (e != NULL)
+    return stat_of(e);
+  if (*node == 0)
+    return NFS3ERR_NOENT;
+  return NFS3_OK;
+}
+
+static void p_getattr(req_t *r)
+{
+  uint32_t  index, st;
+  export_t *ex;
+  who_t     w;
+  vfs_attr_t a;
+
+  if ((st = open_fh(r, &index, &ex, &w)) == NFS3_OK)
+    st = stat_of(get_attr(ents[index].node, &a));
+  xdr_put_u32(r->out, st);
+  if (st == NFS3_OK)
+    put_fattr(r->out, index, &a, ex);
+}
+
+static void p_setattr(req_t *r)
+{
+  uint32_t   index, st;
+  export_t  *ex;
+  who_t      w;
+  sattr_t    s;
+  bool       guard;
+  uint32_t   gsec = 0;
+
+  st = open_fh(r, &index, &ex, &w);
+  read_sattr(r->in, &s);
+  if ((guard = xdr_bool(r->in))) {
+    gsec = xdr_u32(r->in);
+    (void)xdr_u32(r->in);
+  }
+  if (r->in->err && st == NFS3_OK)
+    st = NFS3ERR_INVAL;
+  if (st == NFS3_OK && ex->readonly)
+    st = NFS3ERR_ROFS;
+  if (st == NFS3_OK && guard) {
+    vfs_attr_t a;
+    if (get_attr(ents[index].node, &a) == NULL) {
+      int64_t c = a.ctime != 0 ? a.ctime : mtime_of(&a);
+      if ((uint32_t)(c / 1000000000ll) != gsec)
+        st = NFS3ERR_NOT_SYNC;
+    }
+  }
+  if (st == NFS3_OK)
+    st = apply_sattr(index, &s, &w, false);
+  xdr_put_u32(r->out, st);
+  wcc(r->out, st == NFS3ERR_BADHANDLE || st == NFS3ERR_STALE ? UINT32_MAX : index, ex);
+}
+
+static void p_lookup(req_t *r)
+{
+  uint32_t  dir, st, child = 0;
+  export_t *ex;
+  who_t     w;
+  char      name[VFS_NAME_MAX + 8], leaf[VFS_NAME_MAX + 8];
+  long      node = 0;
+  vfs_attr_t da;
+
+  st = open_fh(r, &dir, &ex, &w);
+  xdr_string(r->in, 1024, name, sizeof name);
+  if (st == NFS3_OK && r->in->err)
+    st = NFS3ERR_NAMETOOLONG;
+  if (st == NFS3_OK && (st = stat_of(get_attr(ents[dir].node, &da))) == NFS3_OK) {
+    if (da.kind != VFS_DIRECTORY)
+      st = NFS3ERR_NOTDIR;
+    else if (!may(&da, &w, 1))
+      st = NFS3ERR_ACCES;
+  }
+  if (st == NFS3_OK && (st = lookup(dir, name, &node, &child, leaf, sizeof leaf)) == NFS3_OK &&
+      strcmp(name, ".") != 0 && strcmp(name, "..") != 0)
+    child = ent_of(node, ex->id, dir, false);
+  else if (st == NFS3_OK)
+    release(node);                             /* "." or "..": the entry holds it */
+  xdr_put_u32(r->out, st);
+  if (st == NFS3_OK) {
+    put_fh(r->out, child);
+    post_op(r->out, child, ex);
+    post_op(r->out, dir, ex);
+  } else if (st == NFS3ERR_BADHANDLE || st == NFS3ERR_STALE)
+    xdr_put_bool(r->out, false);
+  else
+    post_op(r->out, dir, ex);
+}
+
+static void p_access(req_t *r)
+{
+  uint32_t   index, st, want, got = 0;
+  export_t  *ex;
+  who_t      w;
+  vfs_attr_t a;
+
+  st = open_fh(r, &index, &ex, &w);
+  want = xdr_u32(r->in);
+  if (st == NFS3_OK)
+    st = stat_of(get_attr(ents[index].node, &a));
+  if (st == NFS3_OK) {
+    if (may(&a, &w, 4))
+      got |= ACCESS3_READ;
+    if (a.kind == VFS_DIRECTORY && may(&a, &w, 1))
+      got |= ACCESS3_LOOKUP;
+    if (a.kind != VFS_DIRECTORY && may(&a, &w, 1))
+      got |= ACCESS3_EXECUTE;
+    if (!ex->readonly && may(&a, &w, 2) && (a.access & VFS_ACCESS_LOCKED) == 0)
+      got |= ACCESS3_MODIFY | ACCESS3_EXTEND | (a.kind == VFS_DIRECTORY ? ACCESS3_DELETE : 0);
+  }
+  xdr_put_u32(r->out, st);
+  if (st == NFS3ERR_BADHANDLE || st == NFS3ERR_STALE) {
+    xdr_put_bool(r->out, false);
+    return;
+  }
+  post_op(r->out, index, ex);
+  if (st == NFS3_OK)
+    xdr_put_u32(r->out, got & want);
+}
+
+static void p_read(req_t *r)
+{
+  uint32_t         index, st, count;
+  uint64_t         offset;
+  export_t        *ex;
+  who_t            w;
+  vfs_attr_t       a;
+  long             file, got = 0;
+  uint8_t         *data;
+  _kernel_oserror *e;
+
+  st = open_fh(r, &index, &ex, &w);
+  offset = xdr_u64(r->in);
+  count = xdr_u32(r->in);
+  if (st == NFS3_OK && r->in->err)
+    st = NFS3ERR_INVAL;
+  if (st == NFS3_OK && (st = stat_of(get_attr(ents[index].node, &a))) == NFS3_OK) {
+    if (a.kind == VFS_DIRECTORY)
+      st = NFS3ERR_ISDIR;
+    else if (!may(&a, &w, 4) && !(a.uid == w.uid && may(&a, &w, 1)))
+      st = NFS3ERR_ACCES;
+  }
+  if (st != NFS3_OK) {
+    xdr_put_u32(r->out, st);
+    if (st == NFS3ERR_BADHANDLE || st == NFS3ERR_STALE)
+      xdr_put_bool(r->out, false);
+    else
+      post_op(r->out, index, ex);
+    return;
+  }
+  if (count > (r->tcp ? NFS_RTMAX_TCP : NFS_RTMAX_UDP))
+    count = r->tcp ? NFS_RTMAX_TCP : NFS_RTMAX_UDP;
+  if (offset >= a.size)
+    count = 0;
+  else if (count > a.size - offset)
+    count = (uint32_t)(a.size - offset);
+  if (count > 0 && (e = file_of(index, false, &file)) != NULL) {
+    xdr_put_u32(r->out, stat_of(e));
+    post_op(r->out, index, ex);
+    return;
+  }
+  xdr_put_u32(r->out, NFS3_OK);
+  post_op(r->out, index, ex);
+  xdr_put_u32(r->out, count);                       /* count, set again below */
+  {
+    size_t count_at = r->out->at - 4, eof_at;
+    xdr_put_bool(r->out, false);                     /* eof, likewise */
+    eof_at = r->out->at - 4;
+    data = xdr_put_opaque_room(r->out, count);
+    if (data == NULL)
+      return;
+    if (count > 0 && (e = _swix(OS_VFS, _INR(0, 5) | _OUT(4), (long)VFS_Read, file, offset, data,
+                                (long)count, (long)VFS_IO_OWN, &got)) != NULL) {
+      /* Give the error instead: back to the status. */
+      r->out->at = 0;
+      return;
+    }
+    if (got < 0 || (uint32_t)got > count)
+      got = 0;
+    xdr_shrink_opaque(r->out, data, count, (uint32_t)got);
+    put32(r->out->buf + count_at, (uint32_t)got);
+    put32(r->out->buf + eof_at, offset + (uint64_t)got >= a.size ? 1u : 0u);
+  }
+}
+
+static void p_write(req_t *r)
+{
+  uint32_t         index, st, count, stable, len;
+  uint64_t         offset;
+  export_t        *ex;
+  who_t            w;
+  vfs_attr_t       a;
+  long             file;
+  const uint8_t   *data;
+  _kernel_oserror *e = NULL;
+
+  st = open_fh(r, &index, &ex, &w);
+  offset = xdr_u64(r->in);
+  count = xdr_u32(r->in);
+  stable = xdr_u32(r->in);
+  data = xdr_opaque(r->in, NFS_RECORD_MOST, &len);
+  if (st == NFS3_OK && (r->in->err || len < count))
+    st = NFS3ERR_INVAL;
+  if (st == NFS3_OK && ex->readonly)
+    st = NFS3ERR_ROFS;
+  if (st == NFS3_OK && (st = stat_of(get_attr(ents[index].node, &a))) == NFS3_OK) {
+    if (a.kind == VFS_DIRECTORY)
+      st = NFS3ERR_ISDIR;
+    else if (!may(&a, &w, 2) || (a.access & VFS_ACCESS_LOCKED) != 0)
+      st = NFS3ERR_ACCES;
+  }
+  if (st == NFS3_OK && count > 0 &&
+      ((e = file_of(index, true, &file)) != NULL ||
+       (e = _swix(OS_VFS, _INR(0, 5), (long)VFS_Write, file, offset, data, (long)count,
+                  (long)VFS_IO_OWN)) != NULL))
+    st = stat_of(e);
+  if (st == NFS3_OK && stable != UNSTABLE && count > 0 &&
+      (e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Sync, file)) != NULL)
+    st = stat_of(e);
+  xdr_put_u32(r->out, st);
+  wcc(r->out, st == NFS3ERR_BADHANDLE || st == NFS3ERR_STALE ? UINT32_MAX : index, ex);
+  if (st == NFS3_OK) {
+    xdr_put_u32(r->out, count);
+    xdr_put_u32(r->out, stable == UNSTABLE ? UNSTABLE : FILE_SYNC);
+    xdr_put_fixed(r->out, write_verf, 8);
+  }
+}
+
+/* CREATE and MKDIR: a new object in dir as w; the status. */
+static uint32_t make(req_t *r, uint32_t dir, export_t *ex, const who_t *w, const char *name,
+                     bool directory, int how, const sattr_t *s, uint32_t *made)
+{
+  vfs_attr_t       da, a;
+  char             leaf[VFS_NAME_MAX + 8];
+  uint32_t         type, st;
+  bool             was_typed;
+  long             node = 0;
+  _kernel_oserror *e;
+
+  (void)r;
+  if (ex->readonly)
+    return NFS3ERR_ROFS;
+  if ((st = stat_of(get_attr(ents[dir].node, &da))) != NFS3_OK)
+    return st;
+  if (da.kind != VFS_DIRECTORY)
+    return NFS3ERR_NOTDIR;
+  if (!may(&da, w, 3))
+    return NFS3ERR_ACCES;
+  if (strlen(name) > VFS_NAME_MAX)
+    return NFS3ERR_NAMETOOLONG;
+  if (!nfs_name_from_wire(name, leaf, sizeof leaf, &type, &was_typed))
+    return NFS3ERR_INVAL;
+  if (_swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_Lookup, ents[dir].node, leaf, &node) == NULL &&
+      node != 0) {
+    /* There already: UNCHECKED truncates a file (as its sattr says),
+     * GUARDED and EXCLUSIVE refuse (EXCLUSIVE's retry is not told apart:
+     * no verifier is kept). */
+    if (directory || how != 0) {
+      release(node);
+      return NFS3ERR_EXIST;
+    }
+    *made = ent_of(node, ex->id, dir, false);
+    return s != NULL ? apply_sattr(*made, s, w, false) : NFS3_OK;
+  }
+  memset(&a, 0, sizeof a);
+  a.kind = directory ? VFS_DIRECTORY : VFS_FILE;
+  if (directory) {
+    a.load = 0xFFFFFD00u;
+    a.exec = 0;
+  } else {
+    a.load = 0xFFF00000u | type << 8;
+    a.exec = 0;
+  }
+  stamp(&a, now_ns());
+  a.have = 0;
+  a.access = VFS_ACCESS_READ | VFS_ACCESS_WRITE | VFS_ACCESS_PUBLIC_READ;
+  if ((e = _swix(OS_VFS, _INR(0, 3) | _OUT(0), (long)VFS_Create, ents[dir].node, leaf, &a,
+                 &node)) != NULL)
+    return stat_of(e);
+  *made = ent_of(node, ex->id, dir, false);
+  /* Its owner: whom the request acts as, and the mode asked for. */
+  if (get_attr(node, &a) == NULL) {
+    vfs_attr_t to = a;
+    to.have = VFS_ATTR_OWNER;
+    to.uid = w->uid;
+    to.gid = (da.mode & 02000u) != 0 ? da.gid : w->gid;
+    if (s != NULL && s->set_mode) {
+      to.mode = s->mode & 07777u;
+      to.access = access_of_mode(to.mode, a.access);
+      to.have |= VFS_ATTR_MODE;
+    }
+    if (_swix(OS_VFS, _INR(0, 2), (long)VFS_SetAttr, node, &to) != NULL && (to.have & VFS_ATTR_MODE)) {
+      to.have = VFS_ATTR_MODE;
+      (void)_swix(OS_VFS, _INR(0, 2), (long)VFS_SetAttr, node, &to);
+    }
+  }
+  if (s != NULL && (s->set_size || s->mtime_how != 0 || s->atime_how != 0)) {
+    sattr_t rest = *s;
+    rest.set_mode = rest.set_uid = rest.set_gid = false;
+    (void)apply_sattr(*made, &rest, w, true);
+  }
+  nfs_log("%s made %s by %u.%u.%u.%u (as uid %u)", directory ? "directory" : "file", name,
+          (unsigned)(r->addr >> 24), (unsigned)(r->addr >> 16 & 255), (unsigned)(r->addr >> 8 & 255),
+          (unsigned)(r->addr & 255), (unsigned)w->uid);
+  return NFS3_OK;
+}
+
+static void made_reply(req_t *r, uint32_t st, uint32_t made, uint32_t dir, export_t *ex)
+{
+  xdr_put_u32(r->out, st);
+  if (st == NFS3_OK) {
+    xdr_put_bool(r->out, true);
+    put_fh(r->out, made);
+    post_op(r->out, made, ex);
+  }
+  wcc(r->out, st == NFS3ERR_BADHANDLE || st == NFS3ERR_STALE ? UINT32_MAX : dir, ex);
+}
+
+static void p_create(req_t *r)
+{
+  uint32_t  dir, st, how, made = 0;
+  export_t *ex;
+  who_t     w;
+  char      name[VFS_NAME_MAX + 8];
+  sattr_t   s;
+  bool      have_s = false;
+
+  st = open_fh(r, &dir, &ex, &w);
+  xdr_string(r->in, 1024, name, sizeof name);
+  how = xdr_u32(r->in);
+  if (how == 2)
+    (void)xdr_fixed(r->in, 8);
+  else {
+    read_sattr(r->in, &s);
+    have_s = true;
+  }
+  if (st == NFS3_OK && r->in->err)
+    st = NFS3ERR_INVAL;
+  if (st == NFS3_OK)
+    st = make(r, dir, ex, &w, name, false, (int)how, have_s ? &s : NULL, &made);
+  made_reply(r, st, made, dir, ex);
+}
+
+static void p_mkdir(req_t *r)
+{
+  uint32_t  dir, st, made = 0;
+  export_t *ex;
+  who_t     w;
+  char      name[VFS_NAME_MAX + 8];
+  sattr_t   s;
+
+  st = open_fh(r, &dir, &ex, &w);
+  xdr_string(r->in, 1024, name, sizeof name);
+  read_sattr(r->in, &s);
+  if (st == NFS3_OK && r->in->err)
+    st = NFS3ERR_INVAL;
+  if (st == NFS3_OK)
+    st = make(r, dir, ex, &w, name, true, 1, &s, &made);
+  made_reply(r, st, made, dir, ex);
+}
+
+/* REMOVE and RMDIR. */
+static void p_remove(req_t *r, bool directory)
+{
+  uint32_t   dir, st, child;
+  export_t  *ex;
+  who_t      w;
+  char       name[VFS_NAME_MAX + 8], leaf[VFS_NAME_MAX + 8];
+  long       node = 0;
+  vfs_attr_t da, a;
+
+  st = open_fh(r, &dir, &ex, &w);
+  xdr_string(r->in, 1024, name, sizeof name);
+  if (st == NFS3_OK && r->in->err)
+    st = NFS3ERR_INVAL;
+  if (st == NFS3_OK && ex->readonly)
+    st = NFS3ERR_ROFS;
+  if (st == NFS3_OK && (strcmp(name, ".") == 0 || strcmp(name, "..") == 0))
+    st = directory ? NFS3ERR_INVAL : NFS3ERR_ISDIR;
+  if (st == NFS3_OK && (st = stat_of(get_attr(ents[dir].node, &da))) == NFS3_OK &&
+      !may(&da, &w, 3))
+    st = NFS3ERR_ACCES;
+  if (st == NFS3_OK && (st = lookup(dir, name, &node, &child, leaf, sizeof leaf)) == NFS3_OK) {
+    if ((st = stat_of(get_attr(node, &a))) == NFS3_OK) {
+      if (directory && a.kind != VFS_DIRECTORY)
+        st = NFS3ERR_NOTDIR;
+      else if (!directory && a.kind == VFS_DIRECTORY)
+        st = NFS3ERR_ISDIR;
+      else if ((a.access & VFS_ACCESS_LOCKED) != 0)
+        st = NFS3ERR_ACCES;
+      else if ((da.mode & 01000u) != 0 && w.uid != a.uid && w.uid != da.uid)
+        st = NFS3ERR_ACCES;                     /* the sticky bit's rule */
+    }
+    /* Its entry let go of first, so no file of ours keeps it open. */
+    for (uint32_t k = bucket[hash_node(node)]; k != 0; k = ents[k - 1].hnext)
+      if (ents[k - 1].node == node) {
+        if (st == NFS3_OK)
+          free_ent(k - 1);
+        break;
+      }
+    release(node);
+    if (st == NFS3_OK)
+      st = stat_of(_swix(OS_VFS, _INR(0, 3), (long)VFS_Remove, ents[dir].node, leaf, 0L));
+    if (st == NFS3_OK)
+      nfs_log("%s removed by %u.%u.%u.%u (as uid %u)", name, (unsigned)(r->addr >> 24),
+              (unsigned)(r->addr >> 16 & 255), (unsigned)(r->addr >> 8 & 255),
+              (unsigned)(r->addr & 255), (unsigned)w.uid);
+  }
+  xdr_put_u32(r->out, st);
+  wcc(r->out, st == NFS3ERR_BADHANDLE || st == NFS3ERR_STALE ? UINT32_MAX : dir, ex);
+}
+
+static void p_rename(req_t *r)
+{
+  uint32_t   from, to, st, st2, child;
+  export_t  *ex, *ex2;
+  who_t      w, w2;
+  char       fname[VFS_NAME_MAX + 8], tname[VFS_NAME_MAX + 8];
+  char       fleaf[VFS_NAME_MAX + 8], tleaf[VFS_NAME_MAX + 8];
+  uint32_t   type;
+  bool       was_typed;
+  long       node = 0, there = 0;
+  vfs_attr_t fa, ta, a;
+
+  st = open_fh(r, &from, &ex, &w);
+  xdr_string(r->in, 1024, fname, sizeof fname);
+  st2 = open_fh(r, &to, &ex2, &w2);
+  xdr_string(r->in, 1024, tname, sizeof tname);
+  if (st == NFS3_OK)
+    st = st2;
+  if (st == NFS3_OK && r->in->err)
+    st = NFS3ERR_INVAL;
+  if (st == NFS3_OK && ex != ex2)
+    st = NFS3ERR_XDEV;
+  if (st == NFS3_OK && (strcmp(fname, ".") == 0 || strcmp(fname, "..") == 0 ||
+                        strcmp(tname, ".") == 0 || strcmp(tname, "..") == 0))
+    st = NFS3ERR_INVAL;
+  if (st == NFS3_OK && ex->readonly)
+    st = NFS3ERR_ROFS;
+  if (st == NFS3_OK && (st = stat_of(get_attr(ents[from].node, &fa))) == NFS3_OK &&
+      (st = stat_of(get_attr(ents[to].node, &ta))) == NFS3_OK &&
+      (!may(&fa, &w, 3) || !may(&ta, &w, 3)))
+    st = NFS3ERR_ACCES;
+  if (st == NFS3_OK && !nfs_name_from_wire(tname, tleaf, sizeof tleaf, &type, &was_typed))
+    st = NFS3ERR_INVAL;
+  if (st == NFS3_OK && (st = lookup(from, fname, &node, &child, fleaf, sizeof fleaf)) == NFS3_OK) {
+    if (get_attr(node, &a) == NULL && (a.access & VFS_ACCESS_LOCKED) != 0)
+      st = NFS3ERR_ACCES;
+    /* Onto something already there: RFC 1813 has it replaced, the VFS
+     * renames onto nothing, so it goes first (an empty directory onto a
+     * directory, a file onto a file). */
+    if (st == NFS3_OK &&
+        _swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_Lookup, ents[to].node, tleaf, &there) ==
+            NULL && there != 0 && there != node) {
+      vfs_attr_t xa;
+      if ((st = stat_of(get_attr(there, &xa))) == NFS3_OK) {
+        if ((xa.kind == VFS_DIRECTORY) != (a.kind == VFS_DIRECTORY))
+          st = xa.kind == VFS_DIRECTORY ? NFS3ERR_ISDIR : NFS3ERR_NOTDIR;
+        else if ((xa.access & VFS_ACCESS_LOCKED) != 0)
+          st = NFS3ERR_ACCES;
+      }
+      for (uint32_t k = bucket[hash_node(there)]; k != 0 && st == NFS3_OK; k = ents[k - 1].hnext)
+        if (ents[k - 1].node == there) {
+          free_ent(k - 1);
+          break;
+        }
+      if (st == NFS3_OK)
+        st = stat_of(_swix(OS_VFS, _INR(0, 3), (long)VFS_Remove, ents[to].node, tleaf, 0L));
+    }
+    release(there);
+    /* Our file on it closed: the VFS's rename is of names only, but a
+     * disc may want the object not open. */
+    for (uint32_t k = bucket[hash_node(node)]; k != 0; k = ents[k - 1].hnext)
+      if (ents[k - 1].node == node) {
+        close_file(&ents[k - 1]);
+        ents[k - 1].parent = to;
+        break;
+      }
+    release(node);
+    /* The same leaf (only the ",xxx" changed): nothing to rename. */
+    if (st == NFS3_OK && !(from == to && strcmp(fleaf, tleaf) == 0))
+      st = stat_of(_swix(OS_VFS, _INR(0, 4), (long)VFS_Rename, ents[from].node, fleaf,
+                         ents[to].node, tleaf));
+    /* The new name gives the type: its ",xxx", or what its extension
+     * means (as for a new file), so that the name a client sees is the
+     * type the file has. */
+    if (st == NFS3_OK &&
+        _swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_Lookup, ents[to].node, tleaf, &node) ==
+            NULL && node != 0) {
+      if (get_attr(node, &a) == NULL && a.kind == VFS_FILE && typed(&a) &&
+          (a.load >> 8 & 0xFFFu) != type) {
+        a.load = (a.load & 0xFFF000FFu) | type << 8;
+        a.have = 0;
+        (void)_swix(OS_VFS, _INR(0, 2), (long)VFS_SetAttr, node, &a);
+      }
+      release(node);
+    }
+  }
+  xdr_put_u32(r->out, st);
+  if (st == NFS3ERR_BADHANDLE || st == NFS3ERR_STALE) {
+    wcc(r->out, UINT32_MAX, ex);
+    wcc(r->out, UINT32_MAX, ex);
+  } else {
+    wcc(r->out, from, ex);
+    wcc(r->out, to, ex);
+  }
+}
+
+/* READDIR and READDIRPLUS.  Cookies: 1 ".", 2 "..", then 3 + the VFS's
+ * index of the next entry, so a cookie is where to go on from. */
+static void p_readdir(req_t *r, bool plus)
+{
+  uint32_t     dir, st, count, most;
+  uint64_t     cookie;
+  export_t    *ex;
+  who_t        w;
+  vfs_attr_t   da;
+  vfs_entry_t *ent = NULL;
+  size_t       start, limit;
+  bool         eof = false;
+
+  st = open_fh(r, &dir, &ex, &w);
+  cookie = xdr_u64(r->in);
+  (void)xdr_fixed(r->in, 8);
+  count = xdr_u32(r->in);
+  most = plus ? xdr_u32(r->in) : count;
+  if (st == NFS3_OK && r->in->err)
+    st = NFS3ERR_INVAL;
+  if (st == NFS3_OK && (st = stat_of(get_attr(ents[dir].node, &da))) == NFS3_OK) {
+    if (da.kind != VFS_DIRECTORY)
+      st = NFS3ERR_NOTDIR;
+    else if (!may(&da, &w, 4))
+      st = NFS3ERR_ACCES;
+  }
+  if (st == NFS3_OK && (ent = malloc(sizeof *ent)) == NULL)
+    st = NFS3ERR_SERVERFAULT;
+  xdr_put_u32(r->out, st);
+  if (st == NFS3ERR_BADHANDLE || st == NFS3ERR_STALE) {
+    xdr_put_bool(r->out, false);
+    return;
+  }
+  post_op(r->out, dir, ex);
+  if (st != NFS3_OK) {
+    free(ent);
+    return;
+  }
+  xdr_put_fixed(r->out, "R64NDIR\0", 8);              /* cookieverf: not checked */
+  start = r->out->at;
+  if (most < 512)
+    most = 512;
+  limit = start + most - 64;
+  if (limit > r->out->len - 16)
+    limit = r->out->len - 16;
+  for (;;) {
+    char     wire[VFS_NAME_MAX + 8];
+    uint64_t next_cookie;
+    uint32_t child = UINT32_MAX;
+    size_t   was = r->out->at;
+    bool     dots = cookie < 2;
+
+    if (dots) {
+      snprintf(wire, sizeof wire, "%s", cookie == 0 ? "." : "..");
+      child = cookie == 0 ? dir : ents[dir].parent;
+      next_cookie = cookie + 1;
+    } else {
+      uint64_t index = cookie - 2, got = 0;
+      if (_swix(OS_VFS, _INR(0, 3) | _OUT(0) | _OUT(2), (long)VFS_ReadDir, ents[dir].node,
+                index, ent, &got, &index) != NULL || got == 0) {
+        eof = true;
+        break;
+      }
+      nfs_name_to_wire(ent->name, ent->attr.kind != VFS_DIRECTORY, typed(&ent->attr),
+                       ent->attr.load >> 8 & 0xFFFu, wire, sizeof wire);
+      next_cookie = index + 2;
+      {
+        /* Its entry, for a fileid that is the object's (and READDIRPLUS's
+         * handle). */
+        long node = 0;
+        if (_swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_Lookup, ents[dir].node, ent->name,
+                  &node) == NULL && node != 0)
+          child = ent_of(node, ex->id, dir, false);
+      }
+    }
+    xdr_put_bool(r->out, true);
+    xdr_put_u64(r->out, child != UINT32_MAX ? (uint64_t)ents[child].gen << 32 | (child + 1u)
+                                            : next_cookie + 0x100000000ull);
+    xdr_put_string(r->out, wire);
+    xdr_put_u64(r->out, next_cookie);
+    if (plus) {
+      if (child != UINT32_MAX) {
+        post_op(r->out, child, ex);
+        xdr_put_bool(r->out, true);
+        put_fh(r->out, child);
+      } else {
+        xdr_put_bool(r->out, false);
+        xdr_put_bool(r->out, false);
+      }
+    }
+    if (r->out->err || r->out->at > limit || (!plus && r->out->at - start > count)) {
+      r->out->err = false;
+      r->out->at = was;
+      if (was == start)
+        r->out->at = 0;                          /* not even one entry fits: TOOSMALL */
+      break;
+    }
+    cookie = next_cookie;
+  }
+  free(ent);
+  if (r->out->at == 0) {
+    /* TOOSMALL, with the whole reply made again from its start. */
+    return;
+  }
+  xdr_put_bool(r->out, false);
+  xdr_put_bool(r->out, eof);
+}
+
+static void p_fsstat(req_t *r, int which)
+{
+  uint32_t  index, st;
+  export_t *ex;
+  who_t     w;
+  uint64_t  free_bytes = 0, size = 0;
+  long      mount = 0;
+
+  st = open_fh(r, &index, &ex, &w);
+  if (st == NFS3_OK &&
+      (_swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_NodeMount, ents[index].node, &mount) != NULL ||
+       _swix(OS_VFS, _INR(0, 1) | _OUTR(2, 3), (long)VFS_Space, mount, &free_bytes, &size) !=
+           NULL))
+    free_bytes = size = 0;
+  xdr_put_u32(r->out, st);
+  if (st == NFS3ERR_BADHANDLE || st == NFS3ERR_STALE) {
+    xdr_put_bool(r->out, false);
+    return;
+  }
+  post_op(r->out, index, ex);
+  if (st != NFS3_OK)
+    return;
+  if (which == 18) {                                /* FSSTAT */
+    xdr_put_u64(r->out, size);
+    xdr_put_u64(r->out, free_bytes);
+    xdr_put_u64(r->out, ex->readonly ? 0 : free_bytes);
+    xdr_put_u64(r->out, 1000000u);
+    xdr_put_u64(r->out, 1000000u);
+    xdr_put_u64(r->out, ex->readonly ? 0 : 1000000u);
+    xdr_put_u32(r->out, 0);
+  } else if (which == 19) {                         /* FSINFO */
+    xdr_put_u32(r->out, NFS_RTMAX_TCP);
+    xdr_put_u32(r->out, NFS_RTMAX_TCP);
+    xdr_put_u32(r->out, 4096);
+    xdr_put_u32(r->out, NFS_RTMAX_TCP);
+    xdr_put_u32(r->out, NFS_RTMAX_TCP);
+    xdr_put_u32(r->out, 4096);
+    xdr_put_u32(r->out, 32768);
+    xdr_put_u64(r->out, 0x7FFFFFFFFFFFFFFFull);
+    xdr_put_u32(r->out, 0);                         /* time_delta: a centisecond */
+    xdr_put_u32(r->out, 10000000);
+    xdr_put_u32(r->out, 0x08 | 0x10);              /* HOMOGENEOUS, CANSETTIME */
+  } else {                                          /* PATHCONF */
+    xdr_put_u32(r->out, 1);
+    xdr_put_u32(r->out, VFS_NAME_MAX);
+    xdr_put_bool(r->out, true);                     /* no_trunc */
+    xdr_put_bool(r->out, true);                     /* chown_restricted */
+    xdr_put_bool(r->out, true);                     /* case_insensitive, as RISC OS */
+    xdr_put_bool(r->out, true);                     /* case_preserving */
+  }
+}
+
+static void p_commit(req_t *r)
+{
+  uint32_t  index, st;
+  export_t *ex;
+  who_t     w;
+
+  st = open_fh(r, &index, &ex, &w);
+  (void)xdr_u64(r->in);
+  (void)xdr_u32(r->in);
+  if (st == NFS3_OK && ents[index].file != 0 && ents[index].file_write)
+    st = stat_of(_swix(OS_VFS, _INR(0, 1), (long)VFS_Sync, ents[index].file));
+  xdr_put_u32(r->out, st);
+  wcc(r->out, st == NFS3ERR_BADHANDLE || st == NFS3ERR_STALE ? UINT32_MAX : index, ex);
+  if (st == NFS3_OK)
+    xdr_put_fixed(r->out, write_verf, 8);
+}
+
+/* Not served: the status and an empty wcc_data or post_op_attr. */
+static void p_notsupp(req_t *r, bool post)
+{
+  xdr_put_u32(r->out, NFS3ERR_NOTSUPP);
+  if (post)
+    xdr_put_bool(r->out, false);
+  else
+    wcc(r->out, UINT32_MAX, NULL);
+  r->in->at = r->in->len;
+}
+
+static uint32_t nfs3(req_t *r, uint32_t proc)
+{
+  switch (proc) {
+  case 0:  break;
+  case 1:  p_getattr(r); break;
+  case 2:  p_setattr(r); break;
+  case 3:  p_lookup(r); break;
+  case 4:  p_access(r); break;
+  case 5:  p_notsupp(r, true); break;            /* READLINK: no links are given */
+  case 6:  p_read(r); break;
+  case 7:  p_write(r); break;
+  case 8:  p_create(r); break;
+  case 9:  p_mkdir(r); break;
+  case 10: p_notsupp(r, false); break;           /* SYMLINK */
+  case 11: p_notsupp(r, false); break;           /* MKNOD */
+  case 12: p_remove(r, false); break;
+  case 13: p_remove(r, true); break;
+  case 14: p_rename(r); break;
+  case 15: xdr_put_u32(r->out, NFS3ERR_NOTSUPP);  /* LINK: post_op, wcc */
+           xdr_put_bool(r->out, false);
+           wcc(r->out, UINT32_MAX, NULL);
+           break;
+  case 16: p_readdir(r, false); break;
+  case 17: p_readdir(r, true); break;
+  case 18: case 19: case 20: p_fsstat(r, (int)proc); break;
+  case 21: p_commit(r); break;
+  default: return RPC_PROC_UNAVAIL;
+  }
+  return RPC_SUCCESS;
+}
+
+/* --- MOUNT ---------------------------------------------------------------------- */
+
+static void say_addr(char *out, size_t size, uint32_t a)
+{
+  snprintf(out, size, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16 & 255),
+           (unsigned)(a >> 8 & 255), (unsigned)(a & 255));
+}
+
+static void m_mnt(req_t *r)
+{
+  char      path[1030], from[16];
+  export_t *ex = NULL;
+  who_t     w;
+  uint32_t  st = MNT3_OK;
+
+  xdr_string(r->in, 1024, path, sizeof path);
+  say_addr(from, sizeof from, r->addr);
+  if (r->in->err) {
+    xdr_put_u32(r->out, MNT3ERR_NOENT);
+    return;
+  }
+  {
+    const char *p = path;
+    size_t      n;
+    while (*p == '/')
+      p++;
+    n = strlen(p);
+    while (n > 0 && p[n - 1] == '/')
+      n--;
+    for (unsigned i = 0; i < nexports && ex == NULL; i++)
+      if (strlen(exports[i].name) == n && strncasecmp(exports[i].name, p, n) == 0)
+        ex = &exports[i];
+  }
+  if (ex == NULL)
+    st = MNT3ERR_NOENT;
+  else if (!may_use(ex, r->addr, r->cred, &w))
+    st = MNT3ERR_ACCES;
+  else if (ex->root == 0) {
+    long node = node_of_name(ex->folder);
+    vfs_attr_t a;
+    if (node == 0)
+      st = MNT3ERR_NOENT;
+    else if (get_attr(node, &a) != NULL || a.kind != VFS_DIRECTORY) {
+      release(node);
+      st = MNT3ERR_NOTDIR;
+    } else
+      ex->root = ent_of(node, ex->id, 0, true) + 1;
+  }
+  if (st == MNT3_OK && ex->map_owner && w.uid == NOBODY)
+    (void)may_use(ex, r->addr, r->cred, &w);     /* root's share: the folder's owner, now known */
+  if (st != MNT3_OK) {
+    nfs_log("mount of %s by %s refused (%s)", path, from,
+            st == MNT3ERR_NOENT ? "no such export" : st == MNT3ERR_ACCES ? "not allowed" : "not a folder");
+    xdr_put_u32(r->out, st);
+    return;
+  }
+  nfs_log("%s mounted by %s (uid %u as %u%s)", path, from,
+          (unsigned)(r->cred->flavor == RPC_AUTH_SYS ? r->cred->uid : NOBODY), (unsigned)w.uid,
+          ex->readonly ? ", read only" : "");
+  for (unsigned i = 0; i < MOUNTED_MOST; i++)
+    if (mounted[i].addr == 0 || (mounted[i].addr == r->addr &&
+                                 strcasecmp(mounted[i].path + 1, ex->name) == 0)) {
+      mounted[i].addr = r->addr;
+      snprintf(mounted[i].path, sizeof mounted[i].path, "/%s", ex->name);
+      break;
+    }
+  xdr_put_u32(r->out, MNT3_OK);
+  put_fh(r->out, ex->root - 1);
+  xdr_put_u32(r->out, 1);
+  xdr_put_u32(r->out, RPC_AUTH_SYS);
+}
+
+static void m_export(req_t *r)
+{
+  for (unsigned i = 0; i < nexports; i++) {
+    char dir[SHARES_NAME + 2];
+    snprintf(dir, sizeof dir, "/%s", exports[i].name);
+    xdr_put_bool(r->out, true);
+    xdr_put_string(r->out, dir);
+    if (strcmp(exports[i].hosts, "*") == 0)
+      xdr_put_bool(r->out, false);
+    else {
+      /* The groups (hosts) allowed: each of the list's items. */
+      const char *p = exports[i].hosts;
+      if (strcasecmp(p, "local") == 0) {
+        local_nets();
+        for (unsigned k = 0; k < nnets; k++) {
+          char net[24];
+          unsigned bits = 0;
+          for (uint32_t m = masks[k]; m != 0; m <<= 1)
+            bits++;
+          say_addr(net, sizeof net, nets[k] & masks[k]);
+          snprintf(net + strlen(net), sizeof net - strlen(net), "/%u", bits);
+          xdr_put_bool(r->out, true);
+          xdr_put_string(r->out, net);
+        }
+      } else
+        while (*p != '\0') {
+          char   item[40];
+          size_t n = strcspn(p, ",");
+          snprintf(item, sizeof item, "%.*s", (int)(n < 39 ? n : 39), p);
+          xdr_put_bool(r->out, true);
+          xdr_put_string(r->out, item);
+          p += n;
+          if (*p == ',')
+            p++;
+        }
+      xdr_put_bool(r->out, false);
+    }
+  }
+  xdr_put_bool(r->out, false);
+}
+
+static uint32_t mountprog(req_t *r, uint32_t vers, uint32_t proc)
+{
+  switch (proc) {
+  case 0:
+    return RPC_SUCCESS;
+  case 1:
+    if (vers != 3) {
+      xdr_put_u32(r->out, MNT3ERR_ACCES);        /* version 1's fhstatus: no handle */
+      return RPC_SUCCESS;
+    }
+    m_mnt(r);
+    return RPC_SUCCESS;
+  case 2:                                         /* DUMP */
+    for (unsigned i = 0; i < MOUNTED_MOST; i++)
+      if (mounted[i].addr != 0) {
+        char host[16];
+        say_addr(host, sizeof host, mounted[i].addr);
+        xdr_put_bool(r->out, true);
+        xdr_put_string(r->out, host);
+        xdr_put_string(r->out, mounted[i].path);
+      }
+    xdr_put_bool(r->out, false);
+    return RPC_SUCCESS;
+  case 3: {                                       /* UMNT */
+    char path[1030], from[16];
+    xdr_string(r->in, 1024, path, sizeof path);
+    for (unsigned i = 0; i < MOUNTED_MOST; i++)
+      if (mounted[i].addr == r->addr && strcasecmp(mounted[i].path, path) == 0)
+        mounted[i].addr = 0;
+    say_addr(from, sizeof from, r->addr);
+    nfs_log("%s unmounted by %s", path, from);
+    return RPC_SUCCESS;
+  }
+  case 4:                                         /* UMNTALL */
+    for (unsigned i = 0; i < MOUNTED_MOST; i++)
+      if (mounted[i].addr == r->addr)
+        mounted[i].addr = 0;
+    return RPC_SUCCESS;
+  case 5:
+    m_export(r);
+    return RPC_SUCCESS;
+  }
+  return RPC_PROC_UNAVAIL;
+}
+
+/* --- portmap and rpcbind ------------------------------------------------------------- */
+
+static uint16_t port_of(uint32_t prog, uint32_t vers, uint32_t prot)
+{
+  if (prot != RPC_IPPROTO_TCP && prot != RPC_IPPROTO_UDP)
+    return 0;
+  if (prog == RPC_PROG_PORTMAP && vers >= 2 && vers <= 4)
+    return PORTMAP_PORT;
+  if (prog == RPC_PROG_NFS && vers == 3)
+    return NFS_PORT;
+  if (prog == RPC_PROG_MOUNT && vers >= 1 && vers <= 3)
+    return MOUNT_PORT;
+  return 0;
+}
+
+static const struct { uint32_t prog, vers; } registered[] = {
+  { RPC_PROG_PORTMAP, 2 }, { RPC_PROG_PORTMAP, 3 }, { RPC_PROG_PORTMAP, 4 },
+  { RPC_PROG_NFS, 3 }, { RPC_PROG_MOUNT, 1 }, { RPC_PROG_MOUNT, 2 }, { RPC_PROG_MOUNT, 3 }
+};
+
+static uint32_t portmap(req_t *r, uint32_t vers, uint32_t proc)
+{
+  if (proc == 0)
+    return RPC_SUCCESS;
+  if (vers == 2) {
+    if (proc == 3) {                              /* GETPORT */
+      uint32_t prog = xdr_u32(r->in), v = xdr_u32(r->in), prot = xdr_u32(r->in);
+      (void)xdr_u32(r->in);
+      xdr_put_u32(r->out, port_of(prog, v, prot));
+      return RPC_SUCCESS;
+    }
+    if (proc == 4) {                              /* DUMP */
+      for (size_t i = 0; i < sizeof registered / sizeof registered[0]; i++)
+        for (uint32_t prot = RPC_IPPROTO_TCP; prot <= RPC_IPPROTO_UDP; prot += 11) {
+          xdr_put_bool(r->out, true);
+          xdr_put_u32(r->out, registered[i].prog);
+          xdr_put_u32(r->out, registered[i].vers);
+          xdr_put_u32(r->out, prot);
+          xdr_put_u32(r->out, port_of(registered[i].prog, registered[i].vers, prot));
+        }
+      xdr_put_bool(r->out, false);
+      return RPC_SUCCESS;
+    }
+    if (proc == 1 || proc == 2) {                 /* SET, UNSET: nobody else registers */
+      xdr_put_bool(r->out, false);
+      return RPC_SUCCESS;
+    }
+    return RPC_PROC_UNAVAIL;
+  }
+  /* rpcbind 3 and 4: GETADDR (3) and DUMP (4), universal addresses. */
+  if (proc == 3 || (vers == 4 && proc == 9)) {
+    uint32_t prog = xdr_u32(r->in), v = xdr_u32(r->in);
+    char     netid[32], addr[64], owner[256], uaddr[40];
+    uint16_t port;
+    uint32_t me = 0, mask;
+    xdr_string(r->in, 31, netid, sizeof netid);
+    xdr_string(r->in, 63, addr, sizeof addr);
+    xdr_string(r->in, 255, owner, sizeof owner);
+    port = port_of(prog, v, strcmp(netid, "udp") == 0 ? RPC_IPPROTO_UDP :
+                            strcmp(netid, "tcp") == 0 ? RPC_IPPROTO_TCP : 0);
+    if (port == 0)
+      uaddr[0] = '\0';
+    else {
+      /* Our address on the client's network. */
+      local_nets();
+      for (unsigned k = 0; k < nnets; k++) {
+        mask = masks[k];
+        if ((r->addr & mask) == (nets[k] & mask))
+          me = nets[k];
+      }
+      if (me == 0 && nnets > 0)
+        me = nets[0];
+      if (r->addr >> 24 == 127)
+        me = 0x7F000001u;
+      snprintf(uaddr, sizeof uaddr, "%u.%u.%u.%u.%u.%u", (unsigned)(me >> 24),
+               (unsigned)(me >> 16 & 255), (unsigned)(me >> 8 & 255), (unsigned)(me & 255),
+               (unsigned)(port >> 8), (unsigned)(port & 255));
+    }
+    xdr_put_string(r->out, uaddr);
+    return RPC_SUCCESS;
+  }
+  if (proc == 4) {
+    for (size_t i = 0; i < sizeof registered / sizeof registered[0]; i++)
+      for (int t = 0; t < 2; t++) {
+        uint16_t port = port_of(registered[i].prog, registered[i].vers,
+                                t == 0 ? RPC_IPPROTO_TCP : RPC_IPPROTO_UDP);
+        char     uaddr[40];
+        snprintf(uaddr, sizeof uaddr, "0.0.0.0.%u.%u", (unsigned)(port >> 8), (unsigned)(port & 255));
+        xdr_put_bool(r->out, true);
+        xdr_put_u32(r->out, registered[i].prog);
+        xdr_put_u32(r->out, registered[i].vers);
+        xdr_put_string(r->out, t == 0 ? "tcp" : "udp");
+        xdr_put_string(r->out, uaddr);
+        xdr_put_string(r->out, "superuser");
+      }
+    xdr_put_bool(r->out, false);
+    return RPC_SUCCESS;
+  }
+  if (proc == 1 || proc == 2) {
+    xdr_put_bool(r->out, false);
+    return RPC_SUCCESS;
+  }
+  return RPC_PROC_UNAVAIL;
+}
+
+/* --- one call ------------------------------------------------------------------- */
+
+size_t nfs_server_rpc(const uint8_t *call, size_t len, uint32_t addr, bool tcp, uint8_t *reply,
+                      size_t room)
+{
+  xdr_t      in, out;
+  rpc_call_t c;
+  int        bad;
+  uint32_t   stat;
+  req_t      r;
+  size_t     body;
+
+  init_once();
+  if (nfs_loopback_only && addr >> 24 != 127)
+    return 0;
+  if (ents == NULL && (ents = calloc(ENTRIES, sizeof *ents)) == NULL)
+    return 0;
+  xdr_init(&in, (void *)call, len);
+  xdr_init(&out, reply, room);
+  if (!rpc_read_call(&in, &c, &bad)) {
+    if (bad == 0)
+      return 0;
+    rpc_put_denied(&out, c.xid, bad == 2, RPC_AUTH_BADCRED);
+    return out.err ? 0 : out.at;
+  }
+  calls++;
+  r.in = &in;
+  r.out = &out;
+  r.addr = addr;
+  r.tcp = tcp;
+  r.cred = &c.cred;
+  rpc_put_accepted(&out, c.xid, RPC_SUCCESS);
+  body = out.at;
+  mtx_lock(&lock);
+  if (nfs_now_cs() - accounts_at > 6000)
+    load_accounts();
+  if (c.prog == RPC_PROG_NFS) {
+    if (c.vers != 3) {
+      out.at = 0;
+      rpc_put_accepted(&out, c.xid, RPC_PROG_MISMATCH);
+      rpc_put_mismatch(&out, 3, 3);
+      mtx_unlock(&lock);
+      return out.at;
+    }
+    if (c.proc != 0 && c.cred.flavor != RPC_AUTH_SYS && c.cred.flavor != RPC_AUTH_NONE) {
+      out.at = 0;
+      rpc_put_denied(&out, c.xid, true, RPC_AUTH_TOOWEAK);
+      mtx_unlock(&lock);
+      return out.at;
+    }
+    stat = nfs3(&r, c.proc);
+    if (stat == RPC_SUCCESS && out.at == 0) {
+      /* A procedure that started again (READDIR's TOOSMALL, READ's
+       * error after its header): the reply from its start. */
+      xdr_init(&out, reply, room);
+      rpc_put_accepted(&out, c.xid, RPC_SUCCESS);
+      xdr_put_u32(&out, c.proc == 6 ? NFS3ERR_IO : NFS3ERR_TOOSMALL);
+      xdr_put_bool(&out, false);
+    }
+  } else if (c.prog == RPC_PROG_MOUNT) {
+    if (c.vers < 1 || c.vers > 3) {
+      out.at = 0;
+      rpc_put_accepted(&out, c.xid, RPC_PROG_MISMATCH);
+      rpc_put_mismatch(&out, 1, 3);
+      mtx_unlock(&lock);
+      return out.at;
+    }
+    stat = mountprog(&r, c.vers, c.proc);
+  } else if (c.prog == RPC_PROG_PORTMAP) {
+    if (c.vers < 2 || c.vers > 4) {
+      out.at = 0;
+      rpc_put_accepted(&out, c.xid, RPC_PROG_MISMATCH);
+      rpc_put_mismatch(&out, 2, 4);
+      mtx_unlock(&lock);
+      return out.at;
+    }
+    stat = portmap(&r, c.vers, c.proc);
+  } else
+    stat = RPC_PROG_UNAVAIL;
+  mtx_unlock(&lock);
+  if (stat != RPC_SUCCESS || out.err) {
+    if (out.err)
+      stat = RPC_SYSTEM_ERR;
+    xdr_init(&out, reply, room);
+    rpc_put_accepted(&out, c.xid, stat);
+  }
+  (void)body;
+  return out.err ? 0 : out.at;
+}
