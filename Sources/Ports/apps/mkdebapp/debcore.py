@@ -1186,6 +1186,7 @@ def build(a):
         "x11": "libX11.so.6" in needed,
         "wayland": "libwayland-client.so.0" in needed,
         "pulse": "libpulse.so.0" in needed,
+        "alsa": "libasound.so.2" in needed,
         "dbus": "libdbus-1.so.3" in needed,
         "gst": "libgstreamer-1.0.so.0" in needed,
         "mozilla": os.path.exists(os.path.join(A, "lib", a.package, "omni.ja")) or
@@ -1273,6 +1274,12 @@ def build(a):
                   "  export QT_QUICK_BACKEND=software QT_WAYLAND_DISABLE_WINDOWDECORATION=0"]
     if flags["gtk4"]:
         L.append("  export GSK_RENDERER=cairo GDK_DISABLE=gl,vulkan")
+    if flags["alsa"] and os.path.exists(os.path.join(A, "share/alsa/alsa.conf")):
+        # Debian's ALSA library reads /usr/share/alsa/alsa.conf, which is not
+        # here (share/alsa is not mapped: a system directory); without it
+        # Debian's PortAudio asserts as it lists devices (Xournal++ on the
+        # Pinebook, 25/11/2026).  With it there are simply no ALSA devices.
+        L.append("  export ALSA_CONFIG_PATH=$A/share/alsa/alsa.conf ALSA_CONFIG_DIR=$A/share/alsa")
     if terminal:
         L.append("  export TERMINFO_DIRS=$A/share/terminfo${TERMINFO_DIRS:+:$TERMINFO_DIRS}")
     if flags["webkit"]:
