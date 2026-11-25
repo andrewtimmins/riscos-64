@@ -162,9 +162,14 @@ static char *paste(size_t *size)
   char  *text = NULL;
   size_t used = 0, room = 0;
 
-  /* A data device of its own each time: the server gives a new device the
-   * selection as it is now (a client with no window never has the
-   * keyboard, which is when it would hear of a change). */
+  /* A data device of its own each time: the server gives a client's
+   * further devices the selection as it is now (a client with no window
+   * never has the keyboard, which is when it would hear of a change; its
+   * first device hears nothing until then, as wl_data_device says). */
+  if (device == NULL) {
+    device = wl_data_device_manager_get_data_device(manager, seat);
+    wl_data_device_add_listener(device, &device_listener, NULL);
+  }
   if (device != NULL) {
     /* Its events read first: one for a device already let go would carry
      * an offer the client library never hears of. */
