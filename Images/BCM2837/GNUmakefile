@@ -214,7 +214,7 @@ SHAREFS  := ../../Sources/Networking/ShareFS
 # NFS (Doc.Plans.FileSharing): an NFS 3 server half off until an
 # administrator turns it on (*NFS Boot from !Boot), and NFS:: discs.
 NFS       := ../../Sources/Networking/NFS
-# AcornSSL (5.30's, ported; Doc.Plans.FileSharing 10): TLS for https, on
+# AcornSSL (5.30's, ported; Doc.Plans.FileSharing 11): TLS for https, on
 # mbedTLS; WebDAV: WebDAV:: discs, https through it.
 ACORNSSL  := ../../Sources/Networking/AcornSSL
 WEBDAV    := ../../Sources/Networking/WebDAV

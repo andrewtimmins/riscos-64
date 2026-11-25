@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# AcornSSL: RISC OS 5.30's AcornSSL 1.09 ported (Doc.Plans.FileSharing 10).
+# AcornSSL: RISC OS 5.30's AcornSSL 1.09 ported (Doc.Plans.FileSharing 11).
 # c.api, c.sslmod, c.store and h.sslmod are from 5.30's sources, under the
 # CDDL (LICENCE), changed for RiscOS-64; c.sock and c.selftest are ours
 # (Apache 2.0).  mbedTLS from Sources.Lib.mbedTLS.  doc.SWIs is its
