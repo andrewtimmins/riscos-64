@@ -239,8 +239,26 @@ $(WORK)/TestLegacy.elf: $(OBJ)/TestLegacyHdr.o $(OBJ)/testlegacy.o $(OBJ)/resour
 # TestApp, a program: an application, not a module.  It is built like
 # any other program and shipped as !TestApp, with the !Run and !Boot that
 # make an application directory an application.
-$(WORK)/TestApp: $(OBJ)/sdk/testapp.o $(OBJ)/testappfp.o $(SDK_LIBC)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/testapp.o $(OBJ)/testappfp.o
+# TestApp strings (c.testappstr): CLib's string functions checked, and
+# timed against musl's generic C and old AArch64 memcpy/memset, renamed in.
+MUSL_STRING := strlen strnlen memchr memrchr memcmp strchr strchrnul strrchr strcmp strncmp \
+               strcpy stpcpy memmove
+MUSL_OBJS   := $(addprefix $(OBJ)/sdk/musl_,$(addsuffix .o,$(MUSL_STRING))) $(OBJ)/sdk/muslcopy.o
+
+$(OBJ)/sdk/musl_%.o: ../../Lib/CLib/upstream/src/string/%.c c/musl_rename $(SDK_LIBC)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(filter-out -Wall -Wextra -Werror -Wshadow,$(SDK_CFLAGS)) -w -include c/musl_rename -c -o $@ $<
+
+$(OBJ)/sdk/muslcopy.o: s/muslcopy $(SDK_LIBC)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -w -x assembler-with-cpp -c -o $@ $<
+
+$(OBJ)/sdk/testappstr.o: c/testappstr $(SDK_LIBC)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -D_GNU_SOURCE -fno-builtin -x c -c -o $@ $<
+
+$(WORK)/TestApp: $(OBJ)/sdk/testapp.o $(OBJ)/sdk/testappstr.o $(MUSL_OBJS) $(OBJ)/testappfp.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/testapp.o $(OBJ)/sdk/testappstr.o $(MUSL_OBJS) $(OBJ)/testappfp.o
 
 $(WORK)/TestApp,e1f: $(WORK)/TestApp
 	$(CROSS)strip -o $@ $<
