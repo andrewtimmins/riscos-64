@@ -2877,9 +2877,11 @@ static void ld_stats_report(const char *when, struct dso *from, int ctors)
 				dprintf(2, "ld.so statistics:   ctor %6ld us  %s\n",
 					p->stat_ctor_ns / 1000, p->shortname ? p->shortname : p->name);
 		} else
-			dprintf(2, "ld.so statistics:   map %6ld us  reloc %6ld us  %6zu relative %6zu symbolic  %s\n",
+			dprintf(2, "ld.so statistics:   map %6ld us  reloc %6ld us  %6zu relative %6zu symbolic  "
+				"at %#lx %#lx  %s\n",
 				p->stat_map_ns / 1000, p->stat_reloc_ns / 1000, p->stat_rel_relative,
-				p->stat_rel_symbolic, p->shortname ? p->shortname : p->name);
+				p->stat_rel_symbolic, (unsigned long)p->map, (unsigned long)p->map_len,
+				p->name);
 	}
 	dprintf(2, "ld.so statistics: %s: %zu objects; map %ld us, reloc %ld us, ctors %ld us; "
 		"%zu relative and %zu symbolic relocations; %zu lookups, %zu objects probed, "
