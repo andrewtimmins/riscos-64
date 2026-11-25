@@ -878,6 +878,27 @@ def build(a):
     if not best:
         die("%s has no desktop entry with a program to run: not a desktop application" % a.package)
     _, entry, keys = best
+    # A terminal program (Terminal=true) runs in the application's own foot
+    # (!UnixGUI's launcher: bin/foot), so Debian's foot comes with it, with
+    # its terminfo entry.
+    terminal = keys.get("Terminal", "").lower() == "true" and a.package != "foot" and "foot" in ar.pk
+    if terminal and "foot" not in order:
+        o2, w2 = closure(ar, ["foot"], stop | set(order), skips + ["ncurses-base"])
+        for n in o2:
+            why[n] = "a terminal for a terminal program"
+        order += o2
+        unpack(o2)
+        # Of ncurses-term's 2,900 terminfo files (foot-terminfo is empty in
+        # Debian 13), only foot's own entries are kept.
+        if "ncurses-term" in o2:
+            for n in files.get("ncurses-term", []):
+                if n.startswith("usr/share/terminfo/") and not re.match(r"usr/share/terminfo/f/foot", n):
+                    p = os.path.join(root, n)
+                    if os.path.lexists(p) and not os.path.isdir(p):
+                        os.remove(p)
+            for dp, dn, fn in os.walk(os.path.join(root, "usr/share/terminfo"), topdown=False):
+                if not os.listdir(dp):
+                    os.rmdir(dp)
     exec_words = keys["Exec"].replace('"', "").split()
     env_vars = []
     if exec_words and exec_words[0] == "env":
@@ -934,6 +955,9 @@ def build(a):
         os.chmod(os.path.join(A, "bin", prog), 0o755)
     else:
         stage(root, real, os.path.join(A, "bin", prog))
+    if terminal and os.path.exists(os.path.join(root, "usr/bin/foot")):
+        stage(root, os.path.join(root, "usr/bin/foot"), os.path.join(A, "bin", "foot"))
+        note("a terminal program: Debian's foot carried (bin/foot), which the launcher runs it in")
     # The other programs of the application's own packages.
     for n in own:
         for f in files[n]:
@@ -1246,6 +1270,8 @@ def build(a):
                   "  export QT_QUICK_BACKEND=software QT_WAYLAND_DISABLE_WINDOWDECORATION=0"]
     if flags["gtk4"]:
         L.append("  export GSK_RENDERER=cairo GDK_DISABLE=gl,vulkan")
+    if terminal:
+        L.append("  export TERMINFO_DIRS=$A/share/terminfo${TERMINFO_DIRS:+:$TERMINFO_DIRS}")
     if flags["webkit"]:
         # WebKitGTK sandboxes its web processes with bubblewrap (not here)
         # and composites through GL and DMA-BUF: neither, as Firefox runs.
