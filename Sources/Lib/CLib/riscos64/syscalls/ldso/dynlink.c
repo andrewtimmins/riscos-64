@@ -7,7 +7,8 @@
  * version needs of CLib are checked against the versions CLib defines,
  * threads get glibc's default stack, and __libc_stack_end is set.  The
  * search path (both modes) reaches !UnixGUI and Debian's multiarch
- * directories. */
+ * directories.  LD_DEBUG=statistics prints where the start's time went
+ * (ld_stats, below). */
 #define SYSCALL_NO_TLS 1
 #include <stdlib.h>
 #include <stdarg.h>
@@ -28,6 +29,7 @@
 #include <dlfcn.h>
 #include <semaphore.h>
 #include <sys/membarrier.h>
+#include <time.h>
 #include "pthread_impl.h"
 #include "fork_impl.h"
 #include "libc.h"
@@ -100,6 +102,10 @@ struct dso {
 	char bfs_built;
 	char runtime_loaded;
 	char linux_code;	/* RiscOS-64: its text given as Linux code */
+	/* RiscOS-64: LD_DEBUG=statistics (ld_stats): ns opening and mapping it,
+	 * relocating it and in its constructors; its relocations by kind. */
+	long stat_map_ns, stat_reloc_ns, stat_ctor_ns;
+	size_t stat_rel_relative, stat_rel_symbolic;
 	struct dso **deps, *needed_by;
 	size_t ndeps_direct;
 	size_t next_dep;
@@ -149,6 +155,30 @@ static char *env_path, *sys_path;
 /* RiscOS-64: glibc mode (above).  __libc_stack_end is the front door's
  * (ldso/riscos64/glibc_misc.c). */
 static int glibc_mode;
+
+/* RiscOS-64: LD_DEBUG=statistics, as glibc's ld.so names it: the loader
+ * prints on standard error, once the program's libraries are relocated
+ * and again once their constructors have run, the time each phase took
+ * (opening and mapping each library, relocating it, its constructors),
+ * its relocations by kind, the symbol lookups and how many objects,
+ * Bloom filter passes and name comparisons they took, and the names
+ * tried while searching for libraries; and a line for each dlopen.
+ * Times are CLOCK_MONOTONIC, the clock the kernel stamps its log with
+ * and the WaylandServer's "a window shown" line uses, so a start can be
+ * followed from the kernel's line for the program to its first window
+ * (tstart, 25/11/2026).  Off, it costs a test of ld_stats per lookup. */
+static int ld_stats;
+static long ld_t0;
+static struct {
+	size_t lookups, probes, bloom_pass, strcmps, opens_tried, opens_failed;
+} lds;
+
+static long ld_now(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000000L + ts.tv_nsec;
+}
 extern void *__libc_stack_end;
 static unsigned long long gencnt;
 static int runtime;
@@ -294,9 +324,11 @@ static Sym *gnu_lookup(uint32_t h1, uint32_t *hashtab, struct dso *dso, const ch
 
 	for (h1 |= 1; ; i++) {
 		uint32_t h2 = *hashval++;
-		if ((h1 == (h2|1)) && (!dso->versym || dso->versym[i] >= 0)
-		    && !strcmp(s, dso->strings + dso->syms[i].st_name))
-			return dso->syms+i;
+		if ((h1 == (h2|1)) && (!dso->versym || dso->versym[i] >= 0)) {
+			if (ld_stats) lds.strcmps++;
+			if (!strcmp(s, dso->strings + dso->syms[i].st_name))
+				return dso->syms+i;
+		}
 		if (h2 & 1) break;
 	}
 
@@ -312,6 +344,7 @@ static Sym *gnu_lookup_filtered(uint32_t h1, uint32_t *hashtab, struct dso *dso,
 	f >>= (h1 >> hashtab[3]) % (8 * sizeof f);
 	if (!(f & 1)) return 0;
 
+	if (ld_stats) lds.bloom_pass++;
 	return gnu_lookup(h1, hashtab, dso, s);
 }
 
@@ -331,8 +364,10 @@ static inline struct symdef find_sym2(struct dso *dso, const char *s, int need_d
 	size_t ghm = 1ul << gh % (8*sizeof(size_t));
 	struct symdef def = {0};
 	struct dso **deps = use_deps ? dso->deps : 0;
+	if (ld_stats) lds.lookups++;
 	for (; dso; dso=use_deps ? *deps++ : dso->syms_next) {
 		Sym *sym;
+		if (ld_stats) lds.probes++;
 		if ((ght = dso->ghashtab)) {
 			sym = gnu_lookup_filtered(gh, ght, dso, s, gho, ghm);
 		} else {
@@ -423,6 +458,10 @@ static void do_relocs(struct dso *dso, size_t *rel, size_t rel_size, size_t stri
 		if (skip_relative && IS_RELATIVE(rel[1], dso->syms)) continue;
 		type = R_TYPE(rel[1]);
 		if (type == REL_NONE) continue;
+		if (ld_stats) {
+			if (R_SYM(rel[1])) dso->stat_rel_symbolic++;
+			else dso->stat_rel_relative++;
+		}
 		reloc_addr = laddr(dso, rel[0]);
 
 		if (stride > 2) {
@@ -1008,7 +1047,9 @@ static int path_open(const char *name, const char *s, char *buf, size_t buf_size
 			continue;
 		}
 		if (snprintf(buf, buf_size, "%.*s/%s", (int)l, s, name) < buf_size) {
+			if (ld_stats) lds.opens_tried++;
 			if ((fd = open(buf, O_RDONLY|O_CLOEXEC))>=0) return fd;
+			if (ld_stats) lds.opens_failed++;
 			switch (errno) {
 			case ENOENT:
 			case ENOTDIR:
@@ -1181,7 +1222,22 @@ static void makefuncdescs(struct dso *p)
 	}
 }
 
+static struct dso *load_library_(const char *name, struct dso *needed_by);
+
+/* RiscOS-64: load_library timed for LD_DEBUG=statistics; a library's
+ * first (loading) call is the one that counts. */
 static struct dso *load_library(const char *name, struct dso *needed_by)
+{
+	long t = ld_stats ? ld_now() : 0;
+	struct dso *p = load_library_(name, needed_by);
+	if (ld_stats && p && !p->stat_map_ns && p != &ldso) {
+		p->stat_map_ns = ld_now() - t;
+		if (!p->stat_map_ns) p->stat_map_ns = 1;
+	}
+	return p;
+}
+
+static struct dso *load_library_(const char *name, struct dso *needed_by)
 {
 	char buf[2*NAME_MAX+2];
 	const char *pathname;
@@ -1717,6 +1773,7 @@ static void reloc_all(struct dso *p)
 	size_t dyn[DYN_CNT];
 	for (; p; p=p->next) {
 		if (p->relocated) continue;
+		long t = ld_stats ? ld_now() : 0;
 		decode_vec(p->dynv, dyn, DYN_CNT);
 		if (NEED_MIPS_GOT_RELOCS)
 			do_mips_relocs(p, laddr(p, dyn[DT_PLTGOT]));
@@ -1745,6 +1802,7 @@ static void reloc_all(struct dso *p)
 		}
 
 		p->relocated = 1;
+		if (ld_stats) p->stat_reloc_ns = ld_now() - t;
 	}
 }
 
@@ -1909,6 +1967,7 @@ static void do_init_fini(struct dso **queue)
 		}
 
 		pthread_mutex_unlock(&init_fini_lock);
+		long t = ld_stats ? ld_now() : 0;
 
 #ifndef NO_LEGACY_INITFINI
 		if ((dyn[0] & (1<<DT_INIT)) && dyn[DT_INIT])
@@ -1920,6 +1979,7 @@ static void do_init_fini(struct dso **queue)
 			while (n--) ((void (*)(void))*fn++)();
 		}
 
+		if (ld_stats) p->stat_ctor_ns = ld_now() - t;
 		pthread_mutex_lock(&init_fini_lock);
 		p->ctor_visitor = 0;
 		p->constructed = 1;
@@ -1928,9 +1988,18 @@ static void do_init_fini(struct dso **queue)
 	pthread_mutex_unlock(&init_fini_lock);
 }
 
+static void ld_stats_report(const char *when, struct dso *from, int ctors);
+
 void __libc_start_init(void)
 {
+	long t = ld_stats ? ld_now() : 0;
 	do_init_fini(main_ctor_queue);
+	if (ld_stats) {
+		long now = ld_now();
+		dprintf(2, "ld.so statistics: constructors %ld us, main() at %ld.%06ld s\n",
+			(now - t) / 1000, now / 1000000000L, now / 1000 % 1000000);
+		ld_stats_report("constructors", head, 1);
+	}
 	if (!__malloc_replaced && main_ctor_queue != builtin_ctor_queue)
 		free(main_ctor_queue);
 	main_ctor_queue = 0;
@@ -2138,6 +2207,11 @@ void __dls3(size_t *sp, size_t *auxv)
 	if (!libc.secure) {
 		env_path = getenv("LD_LIBRARY_PATH");
 		env_preload = getenv("LD_PRELOAD");
+		char *dbg = getenv("LD_DEBUG");     /* RiscOS-64: ld_stats */
+		if (dbg && strstr(dbg, "statistics")) {
+			ld_stats = 1;
+			ld_t0 = ld_now();
+		}
 	}
 
 	/* Activate error handler function */
@@ -2355,8 +2429,17 @@ void __dls3(size_t *sp, size_t *auxv)
 
 	/* The main program must be relocated LAST since it may contain
 	 * copy relocations which depend on libraries' relocations. */
+	long ld_t_reloc = ld_stats ? ld_now() : 0;
 	reloc_all(app.next);
 	reloc_all(&app);
+	if (ld_stats) {
+		long now = ld_now();
+		dprintf(2, "ld.so statistics: %s: loader entered at %ld.%06ld s; loading %ld us, "
+			"relocating %ld us\n", app.name ? app.name : "?",
+			ld_t0 / 1000000000L, ld_t0 / 1000 % 1000000,
+			(ld_t_reloc - ld_t0) / 1000, (now - ld_t_reloc) / 1000);
+		ld_stats_report("loaded", head, 0);
+	}
 
 	/* Actual copying to new TLS needs to happen after relocations,
 	 * since the TLS images might have contained relocated addresses. */
@@ -2460,6 +2543,7 @@ void *dlopen(const char *file, int mode)
 	struct dso **volatile ctor_queue = 0;
 
 	if (!file) return head;
+	long ld_dl_t = ld_stats ? ld_now() : 0;     /* RiscOS-64 */
 
 	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
 	pthread_rwlock_wrlock(&lock);
@@ -2575,6 +2659,9 @@ end:
 		do_init_fini(ctor_queue);
 		free(ctor_queue);
 	}
+	if (ld_stats)
+		dprintf(2, "ld.so statistics: dlopen %s: %s, %ld us\n", file,
+			p ? "loaded" : "failed", (ld_now() - ld_dl_t) / 1000);
 	pthread_setcancelstate(cs, 0);
 	return p;
 }
@@ -2773,6 +2860,34 @@ int dl_iterate_phdr(int(*callback)(struct dl_phdr_info *info, size_t size, void 
 		pthread_rwlock_unlock(&lock);
 	}
 	return ret;
+}
+
+/* RiscOS-64: LD_DEBUG=statistics' table (ld_stats, above). */
+static void ld_stats_report(const char *when, struct dso *from, int ctors)
+{
+	long map = 0, rel = 0, ctor = 0;
+	size_t nrel = 0, nsym = 0, n = 0;
+	for (struct dso *p = from; p; p = p->next) {
+		if (p == &ldso && !ctors) continue;
+		n++;
+		map += p->stat_map_ns; rel += p->stat_reloc_ns; ctor += p->stat_ctor_ns;
+		nrel += p->stat_rel_relative; nsym += p->stat_rel_symbolic;
+		if (ctors) {
+			if (p->stat_ctor_ns >= 100000)
+				dprintf(2, "ld.so statistics:   ctor %6ld us  %s\n",
+					p->stat_ctor_ns / 1000, p->shortname ? p->shortname : p->name);
+		} else
+			dprintf(2, "ld.so statistics:   map %6ld us  reloc %6ld us  %6zu relative %6zu symbolic  "
+				"at %#lx %#lx  %s\n",
+				p->stat_map_ns / 1000, p->stat_reloc_ns / 1000, p->stat_rel_relative,
+				p->stat_rel_symbolic, (unsigned long)p->map, (unsigned long)p->map_len,
+				p->name);
+	}
+	dprintf(2, "ld.so statistics: %s: %zu objects; map %ld us, reloc %ld us, ctors %ld us; "
+		"%zu relative and %zu symbolic relocations; %zu lookups, %zu objects probed, "
+		"%zu Bloom passes, %zu name compares; %zu library names tried, %zu not there\n",
+		when, n, map / 1000, rel / 1000, ctor / 1000, nrel, nsym, lds.lookups, lds.probes,
+		lds.bloom_pass, lds.strcmps, lds.opens_tried, lds.opens_failed);
 }
 
 static void error_impl(const char *fmt, ...)
