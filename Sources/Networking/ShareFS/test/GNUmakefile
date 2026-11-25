@@ -40,6 +40,11 @@ $(WORK)/sharefs-host: c/hostmain c/hostfs ../c/proto ../c/server ../h/sfs | $(WO
 	  $(HOSTCC) $(CFLAGS) -x c -c -o $(WORK)/$$(basename $$f).o $$f || exit 1; done
 	$(HOSTCC) -o $@ $(WORK)/hostmain.o $(WORK)/hostfs.o $(WORK)/proto.o $(WORK)/server.o
 
+# The client half's requests (c.sfsclient) as a command.
+$(WORK)/sfs-client: c/hostclient ../c/sfsclient ../c/proto ../h/sfs ../h/sfsclient | $(WORK)/inc/sfs.h
+	ln -sf $(abspath ../h/sfsclient) $(WORK)/inc/sfsclient.h
+	$(HOSTCC) $(CFLAGS) -o $@ -x c c/hostclient -x c ../c/sfsclient -x c ../c/proto
+
 # The shares list's text, on this computer too.
 $(WORK)/sharestest: c/sharestest ../../../Lib/KernelLib/c/shares ../../../Lib/KernelLib/h/shares | $(WORK)/inc/shares.h
 	$(HOSTCC) $(CFLAGS) -o $@ -x c c/sharestest -x c ../../../Lib/KernelLib/c/shares
@@ -49,7 +54,7 @@ $(WORK)/sharefs: $(wildcard $(SFS_CLIENT_TREE)/libsfs/src/*.c) $(SFS_CLIENT_TREE
 	$(HOSTCC) -std=gnu11 -O1 -g -w -I$(SFS_CLIENT_TREE)/libsfs/include -o $@ \
 	  $(SFS_CLIENT_TREE)/libsfs/src/*.c $(SFS_CLIENT_TREE)/client/cli/main.c
 
-test: $(WORK)/sharefs-host $(WORK)/sharefs $(WORK)/sharestest
+test: $(WORK)/sharefs-host $(WORK)/sharefs $(WORK)/sharestest $(WORK)/sfs-client
 	$(WORK)/sharestest
 	python3 -I run $(WORK)
 
