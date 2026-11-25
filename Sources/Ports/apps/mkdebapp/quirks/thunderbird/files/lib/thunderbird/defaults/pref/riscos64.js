@@ -33,3 +33,7 @@ pref("browser.startup.preXulSkeletonUI", false);
 // the parent's always is.  Without this every content process died at
 // start (JS::InitSelfHostedCode: an RWX mmap refused, MOZ_CRASH(OOM)).
 pref("javascript.options.content_process_write_protect_code", true);
+// The frame (tdeco 25/11/2026): the Wimp's title bar and icons, never a
+// second one of Thunderbird's own with its tabs in it (Firefox's
+// browser.tabs.inTitlebar 0).
+pref("mail.tabs.drawInTitlebar", false);
