@@ -55,6 +55,19 @@ PRIVILEGED_CFLAGS := -MMD -MP \
     -fno-asynchronous-unwind-tables \
     -fno-stack-protector -mno-outline-atomics -mstrict-align -g
 
+# --- privileged code that claims the FP/SIMD unit (Doc.Plans.KernelSIMD) --
+#
+# Only the files holding vector code, and only ever called inside an
+# OS_SIMD claim (KernelLib h.simd), are built with these, through a
+# target-specific CFLAGS in the module's makefile; everything else stays
+# -mgeneral-regs-only, so the compiler cannot put SIMD where no claim is.
+# CRYPTO_CFLAGS adds the Cryptography Extension (AES, PMULL, SHA1, SHA2),
+# which the Pi 3's BCM2837 lacks: such code must also test
+# _kernel_simd_features first.
+
+SIMD_CFLAGS   := $(filter-out -mgeneral-regs-only,$(PRIVILEGED_CFLAGS))
+CRYPTO_CFLAGS := $(SIMD_CFLAGS) -march=armv8-a+crypto
+
 # --- programs (Doc.Interface.ABI, "Applications") ------------------------
 #
 # A program is linked to run at &8000 by program.ld, as an executable, not

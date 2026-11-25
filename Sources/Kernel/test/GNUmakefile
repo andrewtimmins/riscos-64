@@ -76,6 +76,12 @@ $(OBJ)/testsmp.o: c/testsmp $(OBJ)/TestSMPHdr.h | libraries
 $(OBJ)/testpdriver.o: c/testpdriver $(OBJ)/TestPDriverHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# The FP/SIMD claim test's register patterns, shared with the kernel's
+# self-test (Kernel s.testsimd): in TestSMP and TestProg.
+$(OBJ)/testsimd.o: ../s/testsimd
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x assembler-with-cpp -c -o $@ $<
+
 $(OBJ)/testfs.o: c/testfs $(OBJ)/TestFSHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
@@ -101,8 +107,8 @@ $(OBJ)/testprog.o: c/testprog $(OBJ)/testswis.h | libraries
 # st_load and st_access, TIME_ACTIVE, timerfd_settime_ns, thrd_os_id),
 # and on musl those names mean Linux's blocks: 79 errors, and a port
 # would be a rewrite that tested something else.
-$(WORK)/TestProg: $(OBJ)/testprog.o $(PROGRAM_LD) $(LIBRARIES)
-	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/testprog.o \
+$(WORK)/TestProg: $(OBJ)/testprog.o $(OBJ)/testsimd.o $(PROGRAM_LD) $(LIBRARIES)
+	$(LD) $(PROGRAM_LDFLAGS) -T $(PROGRAM_LD) -u _start -o $@ $(OBJ)/testprog.o $(OBJ)/testsimd.o \
 	      $(LIBRARIES) $(LIBGCC)
 
 # TestLegacy carries TestProg and a copy of TestSMP as files, typed by
@@ -228,9 +234,9 @@ $(WORK)/!Sprites,ff9: Resources/Apps/mksprites
 	@mkdir -p $(WORK)
 	python3 $< $@
 
-$(WORK)/TestSMP.elf: $(OBJ)/TestSMPHdr.o $(OBJ)/testsmp.o $(TOOLS)/mk/module.ld $(LIBRARIES)
+$(WORK)/TestSMP.elf: $(OBJ)/TestSMPHdr.o $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJ)/TestSMPHdr.o \
-	      $(OBJ)/testsmp.o $(LIBRARIES) $(LIBGCC)
+	      $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(LIBRARIES) $(LIBGCC)
 
 # TestPDriver, only ever a file in TestLegacy (above), never a ROM module:
 # a printer driver's chunk in the ROM would tell every program there is a
