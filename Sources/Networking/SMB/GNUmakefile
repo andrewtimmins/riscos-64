@@ -59,7 +59,7 @@ $(OBJ)/SMBHdr.s $(OBJ)/SMBHdr.h &: cmhg/SMBHdr VersionNum | tools libraries
 $(OBJ)/SMBHdr.o: $(OBJ)/SMBHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% $(OBJ)/SMBHdr.h h/smbmod h/srv | libraries headers
+$(OBJ)/%.o: c/% $(OBJ)/SMBHdr.h h/smbmod h/srv h/client | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 RES_NAME  := SMB

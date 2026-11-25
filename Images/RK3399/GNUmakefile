@@ -76,6 +76,9 @@ SHAREFS   := ../../Sources/Networking/ShareFS
 # NFS (Doc.Plans.FileSharing): an NFS 3 server half off until an
 # administrator turns it on (*NFS Boot from !Boot), and NFS:: discs.
 NFS       := ../../Sources/Networking/NFS
+# SMB (Doc.Plans.FileSharing): an SMB 2/3 server half off until an
+# administrator turns it on (*SMB Boot from !Boot), and SMB:: discs.
+SMB       := ../../Sources/Networking/SMB
 # AcornSSL (5.30's, ported; Doc.Plans.FileSharing 11): TLS for https, on
 # mbedTLS; WebDAV: WebDAV:: discs, https through it.
 ACORNSSL  := ../../Sources/Networking/AcornSSL
@@ -158,7 +161,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DESKTOP)/$(WORK)/Desktop $(WAYLAND)/$(WORK)/WaylandServer \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug \
             $(DRAWFILE)/$(WORK)/DrawFile \
-            $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap $(VNCSERVER)/$(WORK)/VNCServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS \
+            $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap $(VNCSERVER)/$(WORK)/VNCServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV \
             $(PCI)/$(WORK)/PCI $(RGA)/$(WORK)/RGA $(PANFROST)/$(WORK)/Panfrost \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
@@ -173,7 +176,7 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(HOURGLASS) $(SCRBLANK) $(SCRMODES) $(COLOURS) $(DRAW) $(FONTS) $(WIMP) \
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
-              $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SHAREFS) $(NFS) $(ACORNSSL) $(WEBDAV) $(FatFS) $(NTFS) $(ADFS) $(DEBUGGER) \
+              $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SHAREFS) $(NFS) $(SMB) $(ACORNSSL) $(WEBDAV) $(FatFS) $(NTFS) $(ADFS) $(DEBUGGER) \
               $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RGA) $(PANFROST) $(TRYBOOT) $(DESKTOP) $(WAYLAND) \
               $(PCI) $(USB) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(CPUPERF) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 

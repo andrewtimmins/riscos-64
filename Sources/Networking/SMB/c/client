@@ -1,9 +1,946 @@
-/* placeholder: replaced by the client half */
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* client.c: the client half's protocol (h.client), [MS-SMB2] from the
+ * client's side: one TCP connection to port 445 for each SMB:: disc,
+ * made and used on the callers' own threads, one request at a time under
+ * the connection's lock.  NEGOTIATE offers 2.1, 3.0, 3.0.2 and 3.1.1
+ * (with pre-authentication integrity, AES-128-GCM and -CCM, and AES-CMAC
+ * signing); SESSION_SETUP is SPNEGO and NTLMv2 (c.auth's client side)
+ * with the person's own saved password, or anonymous; every request is
+ * signed once the session has a key, and sealed when the server marks
+ * the session or the share as encrypted.  Large reads and writes are
+ * split to what the server allows and the credits it has granted.  The
+ * person's saved secrets are read from their own Choices
+ * (Choices:Network.Secrets, "server user password [domain]" lines), never
+ * the machine's. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "client.h"
 #include "smbmod.h"
+
+#define Socket_Creat      0x41200
+#define Socket_Connect    0x41204
+#define Socket_Recv       0x41205
+#define Socket_Send       0x41208
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define Socket_Select     0x41211
+#define Socket_Ioctl      0x41212
+#define IPPROTO_TCP       6L
+#define TCP_NODELAY       1L
+#define FIONBIO           0x8004667EL
+#define EWOULDBLOCK       35
+#define EINPROGRESS       36
+#define EISCONN           56
+
+#define E(code) (0x10000u + SMB_FS_NUMBER * 256u + (code))
+#ifndef SMB_CLIENT_PORT
+#define SMB_CLIENT_PORT SMB_PORT             /* the host test points it elsewhere */
+#endif
+
+static _kernel_oserror e_refused = { E(0xD3), "The SMB server refused the connection" };
+static _kernel_oserror e_gone    = { E(0xD3), "The SMB server does not answer" };
+static _kernel_oserror e_reply   = { E(0xC7), "The SMB server's reply could not be read" };
+static _kernel_oserror e_memory  = { 0x4B3, "SMB has no memory for that" };
+static _kernel_oserror e_logon   = { E(0xBD), "The SMB server refused that user name or password" };
+static _kernel_oserror e_dialect = { E(0xC7), "The SMB server speaks no dialect this client does (2.1 or 3.x; never SMB1)" };
+static _kernel_oserror e_share   = { E(0xD6), "The SMB server has no share of that name" };
+static _kernel_oserror e_status;
+
+/* --- the transport ------------------------------------------------------------------------ */
+
+static bool wait_for(long s, bool write, unsigned cs)
+{
+  uint8_t set[32];
+  int64_t tv[2] = { (int64_t)(cs / 100), (int64_t)(cs % 100) * 10000 };
+  long    found = 0;
+
+  if (s < 0 || s >= 256)
+    return false;
+  memset(set, 0, sizeof set);
+  set[s >> 3] |= (uint8_t)(1u << (s & 7));
+  if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), s + 1, write ? NULL : set, write ? set : NULL,
+            NULL, tv, &found) != NULL)
+    return false;
+  return found > 0;
+}
+
+static _kernel_oserror *tcp_open(uint32_t addr, long *out)
+{
+  uint8_t          sa[16];
+  long             s = -1, one = 1;
+  _kernel_oserror *e;
+
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &s) != NULL)
+    return &e_refused;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, IPPROTO_TCP, TCP_NODELAY, &one, 4L);
+  (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one);
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(SMB_CLIENT_PORT >> 8);
+  sa[3] = (uint8_t)SMB_CLIENT_PORT;
+  sa[4] = (uint8_t)(addr >> 24);
+  sa[5] = (uint8_t)(addr >> 16);
+  sa[6] = (uint8_t)(addr >> 8);
+  sa[7] = (uint8_t)addr;
+  e = _swix(Socket_Connect, _INR(0, 2), s, sa, 16L);
+  if (e != NULL && (e->errnum & 0xFF) != EINPROGRESS && (e->errnum & 0xFF) != EWOULDBLOCK) {
+    (void)_swix(Socket_Close, _IN(0), s);
+    return &e_refused;
+  }
+  if (e != NULL) {
+    if (!wait_for(s, true, 500)) {
+      (void)_swix(Socket_Close, _IN(0), s);
+      return &e_gone;
+    }
+    e = _swix(Socket_Connect, _INR(0, 2), s, sa, 16L);
+    if (e != NULL && (e->errnum & 0xFF) != EISCONN) {
+      (void)_swix(Socket_Close, _IN(0), s);
+      return &e_refused;
+    }
+  }
+  *out = s;
+  return NULL;
+}
+
+static bool send_all(long s, const uint8_t *p, size_t len)
+{
+  while (len > 0) {
+    long             sent = 0;
+    _kernel_oserror *e = _swix(Socket_Send, _INR(0, 3) | _OUT(0), s, p, (long)len, 0L, &sent);
+    if (e != NULL) {
+      if ((e->errnum & 0xFF) != EWOULDBLOCK || !wait_for(s, true, 1500))
+        return false;
+      continue;
+    }
+    if (sent <= 0)
+      return false;
+    p += sent;
+    len -= (size_t)sent;
+  }
+  return true;
+}
+
+static bool recv_all(long s, uint8_t *p, size_t len)
+{
+  while (len > 0) {
+    long             got = 0;
+    _kernel_oserror *e = _swix(Socket_Recv, _INR(0, 3) | _OUT(0), s, p, (long)len, 0L, &got);
+    if (e != NULL) {
+      if ((e->errnum & 0xFF) != EWOULDBLOCK || !wait_for(s, false, 3000))
+        return false;
+      continue;
+    }
+    if (got <= 0)
+      return false;
+    p += got;
+    len -= (size_t)got;
+  }
+  return true;
+}
+
+/* --- status values to errors -------------------------------------------------------------- */
+
+_kernel_oserror *smbc_error(uint32_t st)
+{
+  unsigned code;
+  const char *text;
+
+  switch (st) {
+  case 0xC0000034u: case 0xC000003Au: case 0xC000000Fu: code = 0xD6; text = "Not found"; break;
+  case 0xC0000022u: code = 0xBD; text = "Access violation"; break;
+  case 0xC0000035u: code = 0xC4; text = "Already exists"; break;
+  case 0xC0000101u: code = 0xB4; text = "Directory not empty"; break;
+  case 0xC000007Fu: code = 0xC6; text = "Disc full"; break;
+  case 0xC00000A2u: code = 0xC9; text = "Disc is write protected"; break;
+  case 0xC0000043u: code = 0xC2; text = "File open"; break;
+  case 0xC0000033u: code = 0xCC; text = "Bad name"; break;
+  case 0xC00000BAu: code = 0xB7; text = "Is a directory"; break;
+  case 0xC0000103u: code = 0xD6; text = "Not a directory"; break;
+  case 0xC0000121u: code = 0xC3; text = "Locked"; break;
+  case 0xC0000056u: code = 0xD6; text = "Being deleted"; break;
+  default:          code = 0xC7; text = "The SMB server could not do that"; break;
+  }
+  e_status.errnum = (int)E(code);
+  snprintf(e_status.errmess, sizeof e_status.errmess, "%s (SMB status &%08X)", text, (unsigned)st);
+  return &e_status;
+}
+
+/* --- messages -------------------------------------------------------------------------------- */
+
+static void sign(smbc_t *c, uint8_t *m, size_t len)
+{
+  static const uint8_t zeros[16];
+  const void          *p[3] = { m, zeros, m + 64 };
+  size_t               l[3] = { 48, 16, len - 64 };
+  uint8_t              sig[32];
+
+  put32(m + 16, le32(m + 16) | 0x8u);
+  if (c->dialect >= 0x0300)
+    smb_cmac_parts(c->sign_key, p, l, 3, sig);
+  else
+    smb_hmac_sha256_parts(c->key, 16, p, l, 3, sig);
+  memcpy(m + 48, sig, 16);
+}
+
+/* A request (header and body in c->buf + 64 + 52, len bytes in all) sent
+ * and its answer read into c->buf + 52: the answer's length, its status
+ * in *st; 0 if the connection failed. */
+static size_t exchange(smbc_t *c, uint16_t cmd, size_t len, uint16_t charge, uint32_t *st,
+                       bool preauth)
+{
+  uint8_t *m = c->buf + 52, nb[4];
+  size_t   total, rlen;
+  bool     sealed = c->encrypt && c->session_done;
+
+  memset(m, 0, 64);
+  put32(m, 0x424D53FEu);
+  put16(m + 4, 64);
+  put16(m + 6, c->dialect >= 0x0210 ? charge : 0);
+  put16(m + 12, cmd);
+  put16(m + 14, 64);                         /* credits asked for */
+  put64(m + 24, c->mid);
+  c->mid += charge == 0 ? 1 : charge;
+  put32(m + 36, c->tid);
+  put64(m + 40, c->sid);
+  if (preauth && c->dialect == 0x0311) {
+    uint8_t h[64];
+    smb_sha512(c->preauth, 64, m, len, h);
+    memcpy(c->preauth, h, 64);
+  }
+  if (sealed) {
+    uint8_t *t = c->buf;
+    memset(t, 0, 52);
+    put32(t, 0x424D53FDu);
+    c->nonce++;
+    put64(t + 20, c->nonce);
+    smb_random(t + 28, c->cipher == 2 ? 4 : 3);
+    put32(t + 36, (uint32_t)len);
+    put16(t + 42, 1);
+    put64(t + 44, c->sid);
+    if (!smb_aead_encrypt(c->cipher == 2, c->enc_key, t + 20, t + 20, 32, m, len, t + 4))
+      return 0;
+    total = 52 + len;
+    m = t;
+  } else {
+    if (c->sign && c->session_done)
+      sign(c, m, len);
+    total = len;
+  }
+  nb[0] = 0;
+  nb[1] = (uint8_t)(total >> 16);
+  nb[2] = (uint8_t)(total >> 8);
+  nb[3] = (uint8_t)total;
+  if (!send_all(c->sock, nb, 4) || !send_all(c->sock, m, total))
+    return 0;
+  for (;;) {
+    uint8_t *r = c->buf + 52;
+    if (!recv_all(c->sock, nb, 4))
+      return 0;
+    rlen = (size_t)nb[1] << 16 | (size_t)nb[2] << 8 | nb[3];
+    if (nb[0] != 0 || rlen > SMB_MSG_MOST || rlen < 64)
+      return 0;
+    if (!recv_all(c->sock, c->buf, rlen))
+      return 0;
+    if (c->buf[0] == 0xFD) {
+      uint32_t size = le32(c->buf + 36);
+      if (size != rlen - 52 ||
+          !smb_aead_decrypt(c->cipher == 2, c->dec_key, c->buf + 20, c->buf + 20, 32, c->buf + 52,
+                            size, c->buf + 4))
+        return 0;
+      rlen = size;
+    } else
+      memmove(r, c->buf, rlen);
+    if (le32(r) != 0x424D53FEu)
+      return 0;
+    c->credits += le16(r + 14);
+    *st = le32(r + 8);
+    if (*st == 0x00000103u && (le32(r + 16) & 0x2u) != 0)
+      continue;                              /* STATUS_PENDING: the answer follows */
+    return rlen;
+  }
+}
+
+static void body(smbc_t *c, size_t len)
+{
+  memset(c->buf + 52 + 64, 0, len);
+}
+
+#define B (c->buf + 52 + 64)                  /* the request's or answer's body */
+
+/* --- negotiate and log on ---------------------------------------------------------------------- */
+
+static _kernel_oserror *negotiate(smbc_t *c)
+{
+  static const uint16_t dialects[] = { 0x0210, 0x0300, 0x0302, 0x0311 };
+  uint32_t              st;
+  size_t                at, rlen;
+  uint8_t              *b = B;
+
+  body(c, 200);
+  put16(b, 36);
+  put16(b + 2, 4);
+  put16(b + 4, 1);                           /* signing enabled */
+  put32(b + 8, 0x44u);                       /* LEASING no; ENCRYPTION, LARGE_MTU */
+  smb_random(b + 12, 16);
+  for (unsigned i = 0; i < 4; i++)
+    put16(b + 36 + 2 * i, dialects[i]);
+  at = 36 + 8;                               /* contexts 8-aligned from the header: 64 + 44 = 108 -> 112 */
+  at = ((64 + at + 7) & ~(size_t)7) - 64;
+  put32(b + 28, 64 + (uint32_t)at);
+  put16(b + 32, 3);
+  /* PREAUTH_INTEGRITY_CAPABILITIES: SHA-512, a 32-byte salt. */
+  put16(b + at, 1);
+  put16(b + at + 2, 38);
+  put16(b + at + 8, 1);
+  put16(b + at + 10, 32);
+  put16(b + at + 12, 1);
+  smb_random(b + at + 14, 32);
+  at += 8 + 38;
+  at = ((64 + at + 7) & ~(size_t)7) - 64;
+  /* ENCRYPTION_CAPABILITIES: GCM, then CCM. */
+  put16(b + at, 2);
+  put16(b + at + 2, 6);
+  put16(b + at + 8, 2);
+  put16(b + at + 10, 2);
+  put16(b + at + 12, 1);
+  at += 8 + 6;
+  at = ((64 + at + 7) & ~(size_t)7) - 64;
+  /* SIGNING_CAPABILITIES: AES-CMAC. */
+  put16(b + at, 8);
+  put16(b + at + 2, 4);
+  put16(b + at + 8, 1);
+  put16(b + at + 10, 1);
+  at += 8 + 4;
+  memset(c->preauth, 0, 64);
+  c->dialect = 0x0311;                       /* so that the request is hashed */
+  if ((rlen = exchange(c, 0, 64 + at, 0, &st, true)) == 0)
+    return &e_gone;
+  b = B;
+  if (st != 0 || rlen < 64 + 64 || le16(b) != 65)
+    return &e_dialect;
+  c->dialect = le16(b + 4);
+  if (c->dialect != 0x0210 && c->dialect != 0x0300 && c->dialect != 0x0302 && c->dialect != 0x0311)
+    return &e_dialect;
+  c->sign = (le16(b + 2) & 2) != 0;
+  c->max_read = le32(b + 32);
+  c->max_write = le32(b + 36);
+  if (c->max_read > SMB_MAX_IO)
+    c->max_read = SMB_MAX_IO;
+  if (c->max_write > SMB_MAX_IO)
+    c->max_write = SMB_MAX_IO;
+  if (c->max_read < 65536)
+    c->max_read = 65536;
+  if (c->max_write < 65536)
+    c->max_write = 65536;
+  if (c->dialect == 0x0311) {
+    uint8_t h[64];
+    uint32_t coff = le32(b + 60);
+    unsigned n = le16(b + 6);
+    smb_sha512(c->preauth, 64, c->buf + 52, rlen, h);
+    memcpy(c->preauth, h, 64);
+    at = coff;
+    for (unsigned i = 0; i < n && at + 8 <= rlen; i++) {
+      const uint8_t *x = c->buf + 52 + at;
+      uint16_t       type = le16(x), dl = le16(x + 2);
+      if (type == 2 && dl >= 4)
+        c->cipher = le16(x + 10);
+      at += 8 + dl;
+      at = (at + 7) & ~(size_t)7;
+    }
+  } else if (c->dialect >= 0x0300 && (le32(b + 24) & 0x40u) != 0)
+    c->cipher = 1;
+  return NULL;
+}
+
+static _kernel_oserror *session(smbc_t *c, const char *user, const char *password,
+                                const char *domain)
+{
+  ntlm_state_t     st;
+  uint8_t          token[2048], key[16];
+  size_t           tlen, rlen;
+  uint32_t         status;
+  _kernel_oserror *e = NULL;
+
+  memset(&st, 0, sizeof st);
+  tlen = smb_auth_client_start(&st, token, sizeof token);
+  for (int leg = 0; leg < 3 && e == NULL; leg++) {
+    uint8_t *b = B;
+    body(c, 24);
+    put16(b, 25);
+    b[3] = 1;                                /* signing enabled */
+    put16(b + 12, 64 + 24);
+    put16(b + 14, (uint32_t)tlen);
+    memcpy(b + 24, token, tlen);
+    if ((rlen = exchange(c, 1, 64 + 24 + tlen, 1, &status, true)) == 0) {
+      e = &e_gone;
+      break;
+    }
+    b = B;
+    if (leg == 0)
+      c->sid = le64(c->buf + 52 + 40);
+    if (status == 0xC0000016u && leg == 0) {
+      uint16_t off = le16(b + 4), len = le16(b + 6);
+      uint8_t  h[64];
+      if (c->dialect == 0x0311) {
+        smb_sha512(c->preauth, 64, c->buf + 52, rlen, h);
+        memcpy(c->preauth, h, 64);
+      }
+      if ((size_t)off + len > rlen ||
+          smb_auth_client_step(&st, c->buf + 52 + off, len, user, password, domain, token,
+                               sizeof token, &tlen, key) != 0)
+        e = &e_reply;
+      continue;
+    }
+    if (status != 0) {
+      e = status == 0xC000006Du ? &e_logon : smbc_error(status);
+      break;
+    }
+    /* Done: the keys ([MS-SMB2] 3.2.5.3.1). */
+    {
+      uint16_t flags = le16(b + 2);
+      bool     anonymous = user == NULL || user[0] == '\0' || (flags & 3) != 0;
+      memcpy(c->key, key, 16);
+      if (c->dialect == 0x0311) {
+        smb_kdf(c->key, "SMBSigningKey", 14, c->preauth, 64, c->sign_key);
+        smb_kdf(c->key, "SMBC2SCipherKey", 16, c->preauth, 64, c->enc_key);
+        smb_kdf(c->key, "SMBS2CCipherKey", 16, c->preauth, 64, c->dec_key);
+      } else if (c->dialect >= 0x0300) {
+        smb_kdf(c->key, "SMB2AESCMAC", 12, "SmbSign", 8, c->sign_key);
+        smb_kdf(c->key, "SMB2AESCCM", 11, "ServerIn ", 10, c->enc_key);
+        smb_kdf(c->key, "SMB2AESCCM", 11, "ServerOut", 10, c->dec_key);
+      }
+      c->sign = !anonymous;
+      c->encrypt = (flags & 4) != 0 && c->cipher != 0;
+      c->guest = anonymous;
+      smb_random(&c->nonce, sizeof c->nonce);
+      c->nonce &= 0x00FFFFFFFFFFFFFFull;
+      c->session_done = true;
+    }
+    break;
+  }
+  smb_auth_free(&st);
+  memset(key, 0, sizeof key);
+  return e;
+}
+
+static _kernel_oserror *tree(smbc_t *c, const char *server, const char *share, uint32_t *tid)
+{
+  char     path[200];
+  uint8_t *b = B;
+  size_t   plen, rlen;
+  uint32_t st;
+
+  snprintf(path, sizeof path, "\\\\%s\\%s", server, share);
+  body(c, 8);
+  put16(b, 9);
+  put16(b + 4, 64 + 8);
+  plen = smb_utf8_to_utf16(path, b + 8, 400);
+  put16(b + 6, (uint32_t)plen);
+  c->tid = 0;
+  if ((rlen = exchange(c, 3, 64 + 8 + plen, 1, &st, false)) == 0)
+    return &e_gone;
+  if (st != 0)
+    return st == 0xC00000CCu ? &e_share : smbc_error(st);
+  b = B;
+  *tid = le32(c->buf + 52 + 36);
+  c->tid = *tid;
+  if ((le32(b + 4) & 0x8000u) != 0 && c->cipher != 0)
+    c->encrypt = true;                       /* SMB2_SHAREFLAG_ENCRYPT_DATA */
+  return NULL;
+}
+
+_kernel_oserror *smbc_open(smbc_t **out, uint32_t addr, const char *server, const char *share,
+                           const char *user, const char *password, const char *domain)
+{
+  smbc_t          *c = calloc(1, sizeof *c);
+  _kernel_oserror *e;
+
+  *out = NULL;
+  if (c == NULL || (c->buf = malloc(SMB_MSG_MOST + 256)) == NULL) {
+    free(c);
+    return &e_memory;
+  }
+  mtx_init(&c->lock, mtx_plain);
+  c->addr = addr;
+  c->sock = -1;
+  c->credits = 1;
+  if ((e = tcp_open(addr, &c->sock)) == NULL && (e = negotiate(c)) == NULL &&
+      (e = session(c, user, password, domain)) == NULL)
+    e = tree(c, server, share, &c->tid);
+  if (e != NULL) {
+    smbc_close_conn(c);
+    return e;
+  }
+  *out = c;
+  return NULL;
+}
+
+void smbc_close_conn(smbc_t *c)
+{
+  if (c == NULL)
+    return;
+  if (c->sock >= 0)
+    (void)_swix(Socket_Close, _IN(0), c->sock);
+  mtx_destroy(&c->lock);
+  memset(c->key, 0, sizeof c->key);
+  free(c->buf);
+  free(c);
+}
+
+/* --- requests -------------------------------------------------------------------------------- */
+
+static void info_of(const uint8_t *p, smbc_info_t *i)
+{
+  i->created = le64(p);
+  i->accessed = le64(p + 8);
+  i->written = le64(p + 16);
+  i->changed = le64(p + 24);
+  i->alloc = le64(p + 32);
+  i->eof = le64(p + 40);
+  i->attrs = le32(p + 48);
+}
+
+_kernel_oserror *smbc_create(smbc_t *c, const uint8_t *path, size_t plen, uint32_t access,
+                             uint32_t disposition, uint32_t options, uint8_t fid[16],
+                             smbc_info_t *info)
+{
+  uint8_t *b;
+  size_t   rlen;
+  uint32_t st;
+
+  mtx_lock(&c->lock);
+  b = B;
+  body(c, 56 + plen + 8);
+  put16(b, 57);
+  put32(b + 4, 2);                           /* impersonation */
+  put32(b + 24, access);
+  put32(b + 28, 0x80u);                      /* FILE_ATTRIBUTE_NORMAL */
+  put32(b + 32, 7);                          /* share read, write, delete */
+  put32(b + 36, disposition);
+  put32(b + 40, options);
+  put16(b + 44, 64 + 56);
+  put16(b + 46, (uint32_t)plen);
+  memcpy(b + 56, path, plen);
+  rlen = exchange(c, 5, 64 + 56 + (plen > 0 ? plen : 8), 1, &st, false);
+  if (rlen == 0) {
+    c->gone = true;
+    mtx_unlock(&c->lock);
+    return &e_gone;
+  }
+  c->requests++;
+  if (st != 0 || rlen < 64 + 88) {
+    mtx_unlock(&c->lock);
+    return smbc_error(st);
+  }
+  b = B;
+  memcpy(fid, b + 64, 16);
+  if (info != NULL)
+    info_of(b + 8, info);
+  mtx_unlock(&c->lock);
+  return NULL;
+}
+
+_kernel_oserror *smbc_close(smbc_t *c, const uint8_t fid[16])
+{
+  uint8_t *b;
+  uint32_t st;
+  size_t   rlen;
+
+  mtx_lock(&c->lock);
+  b = B;
+  body(c, 24);
+  put16(b, 24);
+  memcpy(b + 8, fid, 16);
+  rlen = exchange(c, 6, 64 + 24, 1, &st, false);
+  mtx_unlock(&c->lock);
+  if (rlen == 0)
+    return &e_gone;
+  return st == 0 ? NULL : smbc_error(st);
+}
+
+_kernel_oserror *smbc_read(smbc_t *c, const uint8_t fid[16], uint64_t off, void *buf, size_t len,
+                           size_t *got)
+{
+  *got = 0;
+  while (len > 0) {
+    uint8_t *b;
+    uint32_t st, n = len > c->max_read ? c->max_read : (uint32_t)len, dl;
+    size_t   rlen;
+    mtx_lock(&c->lock);
+    b = B;
+    body(c, 49);
+    put16(b, 49);
+    b[2] = 0x50;
+    put32(b + 4, n);
+    put64(b + 8, off);
+    memcpy(b + 16, fid, 16);
+    rlen = exchange(c, 8, 64 + 49, (uint16_t)((n + 65535) / 65536), &st, false);
+    if (rlen == 0) {
+      c->gone = true;
+      mtx_unlock(&c->lock);
+      return &e_gone;
+    }
+    c->requests++;
+    if (st == 0xC0000011u) {                 /* the end */
+      mtx_unlock(&c->lock);
+      return NULL;
+    }
+    if (st != 0 && st != 0x80000005u) {
+      mtx_unlock(&c->lock);
+      return smbc_error(st);
+    }
+    b = B;
+    dl = le32(b + 4);
+    if ((size_t)b[2] + dl > rlen || dl > n) {
+      mtx_unlock(&c->lock);
+      return &e_reply;
+    }
+    memcpy((uint8_t *)buf + *got, c->buf + 52 + b[2], dl);
+    mtx_unlock(&c->lock);
+    *got += dl;
+    off += dl;
+    len -= dl;
+    if (dl < n)
+      return NULL;
+  }
+  return NULL;
+}
+
+_kernel_oserror *smbc_write(smbc_t *c, const uint8_t fid[16], uint64_t off, const void *buf,
+                            size_t len)
+{
+  size_t done = 0;
+
+  while (done < len) {
+    uint8_t *b;
+    uint32_t st, n = len - done > c->max_write ? c->max_write : (uint32_t)(len - done);
+    size_t   rlen;
+    mtx_lock(&c->lock);
+    b = B;
+    body(c, 48);
+    put16(b, 49);
+    put16(b + 2, 64 + 48);
+    put32(b + 4, n);
+    put64(b + 8, off + done);
+    memcpy(b + 16, fid, 16);
+    memcpy(b + 48, (const uint8_t *)buf + done, n);
+    rlen = exchange(c, 9, 64 + 48 + n, (uint16_t)((n + 65535) / 65536), &st, false);
+    if (rlen == 0) {
+      c->gone = true;
+      mtx_unlock(&c->lock);
+      return &e_gone;
+    }
+    c->requests++;
+    mtx_unlock(&c->lock);
+    if (st != 0)
+      return smbc_error(st);
+    done += n;
+  }
+  return NULL;
+}
+
+_kernel_oserror *smbc_flush(smbc_t *c, const uint8_t fid[16])
+{
+  uint8_t *b;
+  uint32_t st;
+  size_t   rlen;
+
+  mtx_lock(&c->lock);
+  b = B;
+  body(c, 24);
+  put16(b, 24);
+  memcpy(b + 8, fid, 16);
+  rlen = exchange(c, 7, 64 + 24, 1, &st, false);
+  mtx_unlock(&c->lock);
+  return rlen == 0 ? &e_gone : st == 0 ? NULL : smbc_error(st);
+}
+
+_kernel_oserror *smbc_set_info(smbc_t *c, const uint8_t fid[16], unsigned cls, const void *data,
+                               size_t len)
+{
+  uint8_t *b;
+  uint32_t st;
+  size_t   rlen;
+
+  mtx_lock(&c->lock);
+  b = B;
+  body(c, 32 + len);
+  put16(b, 33);
+  b[2] = 1;
+  b[3] = (uint8_t)cls;
+  put32(b + 4, (uint32_t)len);
+  put16(b + 8, 64 + 32);
+  memcpy(b + 16, fid, 16);
+  memcpy(b + 32, data, len);
+  rlen = exchange(c, 0x11, 64 + 32 + len, 1, &st, false);
+  mtx_unlock(&c->lock);
+  return rlen == 0 ? &e_gone : st == 0 ? NULL : smbc_error(st);
+}
+
+_kernel_oserror *smbc_space(smbc_t *c, const uint8_t fid[16], uint64_t *free_bytes,
+                            uint64_t *size)
+{
+  uint8_t *b;
+  uint32_t st;
+  size_t   rlen;
+
+  mtx_lock(&c->lock);
+  b = B;
+  body(c, 40);
+  put16(b, 41);
+  b[2] = 2;
+  b[3] = 3;                                  /* FileFsSizeInformation */
+  put32(b + 4, 24);
+  memcpy(b + 24, fid, 16);
+  rlen = exchange(c, 0x10, 64 + 40, 1, &st, false);
+  if (rlen != 0 && st == 0 && rlen >= 64 + 8 + 24) {
+    const uint8_t *p = c->buf + 52 + le16(B + 2);
+    uint64_t unit = (uint64_t)le32(p + 16) * le32(p + 20);
+    *size = le64(p) * unit;
+    *free_bytes = le64(p + 8) * unit;
+  }
+  mtx_unlock(&c->lock);
+  return rlen == 0 ? &e_gone : st == 0 ? NULL : smbc_error(st);
+}
+
+_kernel_oserror *smbc_list(smbc_t *c, const uint8_t fid[16], bool restart,
+                           void (*fn)(void *ctx, const uint8_t *name, size_t nlen,
+                                      const smbc_info_t *info),
+                           void *ctx, bool *end)
+{
+  uint8_t *b;
+  uint32_t st;
+  size_t   rlen;
+
+  *end = false;
+  mtx_lock(&c->lock);
+  b = B;
+  body(c, 40);
+  put16(b, 33);
+  b[2] = 37;                                 /* FileIdBothDirectoryInformation */
+  b[3] = restart ? 1 : 0;
+  memcpy(b + 8, fid, 16);
+  put16(b + 24, 64 + 32);
+  put16(b + 26, 2);
+  put16(b + 32, '*');
+  put32(b + 28, 65536);
+  rlen = exchange(c, 0x0E, 64 + 34, 1, &st, false);
+  if (rlen == 0) {
+    c->gone = true;
+    mtx_unlock(&c->lock);
+    return &e_gone;
+  }
+  c->requests++;
+  if (st == 0x80000006u || st == 0xC000000Fu) {
+    *end = true;
+    mtx_unlock(&c->lock);
+    return NULL;
+  }
+  if (st != 0) {
+    mtx_unlock(&c->lock);
+    return smbc_error(st);
+  }
+  {
+    uint8_t *copy;
+    size_t   off = le16(B + 2), len = le32(B + 4), at = 0;
+    if (off + len > rlen || (copy = malloc(len + 1)) == NULL) {
+      mtx_unlock(&c->lock);
+      return &e_reply;
+    }
+    memcpy(copy, c->buf + 52 + off, len);
+    mtx_unlock(&c->lock);
+    for (;;) {
+      const uint8_t *e = copy + at;
+      uint32_t       next, nl;
+      smbc_info_t    i;
+      if (at + 104 > len)
+        break;
+      next = le32(e);
+      nl = le32(e + 60);
+      if (at + 104 + nl > len)
+        break;
+      i.created = le64(e + 8);
+      i.accessed = le64(e + 16);
+      i.written = le64(e + 24);
+      i.changed = le64(e + 32);
+      i.eof = le64(e + 40);
+      i.alloc = le64(e + 48);
+      i.attrs = le32(e + 56);
+      fn(ctx, e + 104, nl, &i);
+      if (next == 0)
+        break;
+      at += next;
+    }
+    free(copy);
+  }
+  return NULL;
+}
+
+/* --- srvsvc's NetShareEnum, on IPC$ -------------------------------------------------------------- */
+
+_kernel_oserror *smbc_shares(uint32_t addr, const char *server, const char *user,
+                             const char *password, const char *domain,
+                             void (*fn)(void *ctx, const char *share), void *ctx)
+{
+  static const uint8_t bind[72] = {
+    5, 0, 11, 3, 0x10, 0, 0, 0, 72, 0, 0, 0, 1, 0, 0, 0,
+    0xb8, 0x10, 0xb8, 0x10, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0,
+    0xc8, 0x4f, 0x32, 0x4b, 0x70, 0x16, 0xd3, 0x01, 0x12, 0x78, 0x5a, 0x47, 0xbf, 0x6e, 0xe1, 0x88,
+    3, 0, 0, 0,
+    0x04, 0x5d, 0x88, 0x8a, 0xeb, 0x1c, 0xc9, 0x11, 0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60,
+    2, 0, 0, 0 };
+  smbc_t          *c;
+  _kernel_oserror *e;
+  uint8_t          fid[16], name[16], req[200], *rep = NULL;
+  size_t           nlen = smb_utf8_to_utf16("srvsvc", name, sizeof name), got = 0, rl = 0;
+
+  if ((e = smbc_open(&c, addr, server, "IPC$", user, password, domain)) != NULL)
+    return e;
+  if ((e = smbc_create(c, name, nlen, 0x0012019Fu, 1, 0, fid, NULL)) == NULL) {
+    if ((rep = malloc(65536)) == NULL)
+      e = &e_memory;
+    if (e == NULL && (e = smbc_write(c, fid, 0, bind, sizeof bind)) == NULL)
+      e = smbc_read(c, fid, 0, rep, 4096, &got);
+    if (e == NULL && (got < 16 || rep[2] != 12))
+      e = &e_reply;
+    if (e == NULL) {
+      /* NetrShareEnum, level 1: no server name, an empty container. */
+      size_t n = 24;
+      memset(req, 0, sizeof req);
+      memcpy(req, "\x05\x00\x00\x03\x10\x00\x00\x00", 8);
+      put32(req + 12, 2);
+      put16(req + 22, 15);
+      put32(req + n, 0); n += 4;              /* ServerName: null */
+      put32(req + n, 1); n += 4;              /* Level */
+      put32(req + n, 1); n += 4;              /* union tag */
+      put32(req + n, 0x20000); n += 4;        /* container */
+      put32(req + n, 0); n += 4;              /* EntriesRead */
+      put32(req + n, 0); n += 4;              /* Buffer: null */
+      put32(req + n, 0xFFFFFFFFu); n += 4;    /* PreferedMaximumLength */
+      put32(req + n, 0); n += 4;              /* ResumeHandle: null */
+      put16(req + 8, (uint32_t)n);
+      put32(req + 16, (uint32_t)(n - 24));
+      /* Written, then read back as a pipe answers. */
+      if ((e = smbc_write(c, fid, 0, req, n)) == NULL)
+        e = smbc_read(c, fid, 0, rep, 65536, &rl);
+      if (e == NULL && (rl < 24 + 24 || rep[2] != 2))
+        e = &e_reply;
+    }
+    if (e == NULL) {
+      const uint8_t *s = rep + 24;
+      size_t         sl = rl - 24, at = 16;
+      uint32_t       count = sl >= 16 ? le32(s + 12) : 0, max;
+      if (at + 8 <= sl) {
+        at += 4;                             /* the buffer's pointer */
+        max = le32(s + at);
+        at += 4;
+        if (max == count && at + 12 * (size_t)count <= sl) {
+          uint32_t *types = malloc(4 * (count + 1));
+          size_t    entries = at;
+          at += 12 * (size_t)count;
+          for (uint32_t i = 0; i < count && types != NULL; i++) {
+            types[i] = le32(s + entries + 12 * i + 4);
+            for (int k = 0; k < 2; k++) {        /* netname, then remark */
+              uint32_t actual;
+              char     str[128];
+              at = (at + 3) & ~(size_t)3;
+              if (at + 12 > sl)
+                break;
+              actual = le32(s + at + 8);
+              if (at + 12 + (size_t)actual * 2 > sl)
+                break;
+              smb_utf16_to_utf8(s + at + 12, (size_t)actual * 2, str, sizeof str);
+              at += 12 + (size_t)actual * 2;
+              if (k == 0 && (types[i] & 0xFFFFu) == 0 && (types[i] & 0x80000000u) == 0)
+                fn(ctx, str);
+            }
+          }
+          free(types);
+        }
+      }
+    }
+    (void)smbc_close(c, fid);
+  }
+  free(rep);
+  smbc_close_conn(c);
+  return e;
+}
+
+/* --- saved secrets ---------------------------------------------------------------------------- */
+
 bool client_secret(const char *server, char *user, size_t usize, char *password, size_t psize,
                    char *domain, size_t dsize)
 {
-  (void)server; (void)user; (void)usize; (void)password; (void)psize; (void)domain; (void)dsize;
-  return false;
+  long  type = 0, length = 0;
+  char *text;
+  bool  found = false;
+
+  /* The person's own Choices: Choices:Network.Secrets, one line a server:
+   * "<server> <user> <password> [<domain>]", '#' a comment. */
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, "Choices:Network.Secrets", &type,
+            &length) != NULL || type != 1 || length <= 0 || length > 65536)
+    return false;
+  if ((text = malloc((size_t)length + 1)) == NULL)
+    return false;
+  if (_swix(OS_File, _INR(0, 3), 16L, "Choices:Network.Secrets", text, 0L) == NULL) {
+    text[length] = '\0';
+    for (char *line = text; *line != '\0' && !found;) {
+      size_t n = strcspn(line, "\r\n");
+      char   save = line[n], *w[4] = { NULL, NULL, NULL, NULL };
+      int    k = 0;
+      line[n] = '\0';
+      for (char *p = line; *p != '\0' && k < 4;) {
+        while (*p == ' ' || *p == '\t')
+          p++;
+        if (*p == '\0' || *p == '#')
+          break;
+        w[k++] = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t')
+          p++;
+        if (*p != '\0')
+          *p++ = '\0';
+      }
+      if (k >= 3 && (strcasecmp(w[0], server) == 0 || strcasecmp(w[0], "smb://") == 0)) {
+        snprintf(user, usize, "%s", w[1]);
+        snprintf(password, psize, "%s", w[2]);
+        snprintf(domain, dsize, "%s", k >= 4 ? w[3] : "");
+        found = true;
+      }
+      memset(line, 0, n);
+      line[n] = save;
+      line += n;
+      while (*line == '\r' || *line == '\n')
+        line++;
+    }
+  }
+  memset(text, 0, (size_t)length);
+  free(text);
+  return found;
 }

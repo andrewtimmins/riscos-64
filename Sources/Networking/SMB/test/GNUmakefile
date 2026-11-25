@@ -23,9 +23,9 @@ HOSTCC  ?= cc
 WORK    := work
 KL      := ../../../Lib/KernelLib
 MBED    := ../../../Lib/mbedTLS/upstream
-CFLAGS  := -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -DSMB_HOST_TEST -O1 -g -Wall -Wextra \
+CFLAGS  := -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -DSMB_HOST_TEST -DSMB_CLIENT_PORT=4450 -O1 -g -Wall -Wextra \
            -Wno-unused-parameter -I$(WORK)/inc -I../h -I$(MBED)/include
-SOURCES := ../c/server ../c/files ../c/auth ../c/rpc ../c/names ../c/crypt $(KL)/c/ntlm $(KL)/c/shares c/hostshim
+SOURCES := ../c/client ../c/server ../c/files ../c/auth ../c/rpc ../c/names ../c/crypt $(KL)/c/ntlm $(KL)/c/shares c/hostshim
 MBED_SRC := $(wildcard $(MBED)/library/*.c)
 MBED_OBJ := $(patsubst $(MBED)/library/%.c,$(WORK)/mbed/%.o,$(MBED_SRC))
 
@@ -40,6 +40,7 @@ $(WORK)/inc/.made:
 	ln -sf $(abspath $(KL)/h/ntlm) $(WORK)/inc/ntlm.h
 	ln -sf $(abspath ../h/smbmod) $(WORK)/inc/smbmod.h
 	ln -sf $(abspath ../h/srv) $(WORK)/inc/srv.h
+	ln -sf $(abspath ../h/client) $(WORK)/inc/client.h
 	printf '#ifndef kernel_h\n#define kernel_h\n#include <stdint.h>\ntypedef struct { int errnum; char errmess[252]; } _kernel_oserror;\ntypedef struct { long r[10]; } _kernel_swi_regs;\n#endif\n' > $(WORK)/inc/kernel.h
 	printf '#include "kernel.h"\nextern _kernel_oserror *_swix(int, unsigned int, ...);\n#define _IN(i) (1U << (i))\n#define _INR(i,j) (~0U << (i) ^ ~0U << ((j) + 1))\n#define _OUT(i) (1U << (31 - (i)))\n#define _OUTR(i,j) (~0U >> (i) ^ ~0U >> ((j) + 1))\n#define OS_File 0x08\n#define OS_VFS 0x80\n' > $(WORK)/inc/swis.h
 	printf 'int _kernel_simd_begin(void);\nvoid _kernel_simd_end(void);\n' > $(WORK)/inc/simd.h
@@ -53,7 +54,7 @@ $(WORK)/libmbed.a: $(MBED_OBJ)
 	rm -f $@
 	ar rcs $@ $^
 
-$(WORK)/smb-host: $(SOURCES) ../h/smbmod ../h/srv $(WORK)/libmbed.a | $(WORK)/inc/.made
+$(WORK)/smb-host: $(SOURCES) ../h/smbmod ../h/srv ../h/client $(WORK)/libmbed.a | $(WORK)/inc/.made
 	$(HOSTCC) $(CFLAGS) -o $@ $(foreach s,$(SOURCES),-x c $(s)) -x none $(WORK)/libmbed.a
 
 test: $(WORK)/smb-host

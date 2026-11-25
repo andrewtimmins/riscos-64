@@ -1,16 +1,1016 @@
-/* placeholder: replaced by the client half */
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* clientfs.c: the SMB client half as a filing system on the VFS
+ * (storage-linux-style-vfs; Doc.Plans.FileSharing 3), SMB:: (number
+ * 156), made the way the NFS module's client half is: a format driver
+ * whose "disc" is a share on another machine, over c.client.
+ *
+ *   - One VFS mount for each share mounted (SMB_Client 2, *SMB Mount
+ *     //server/share, the Network application), named by the share, with
+ *     a number when two have the same; one SMB connection and session
+ *     for each, logged on as the person who mounted it, with their own
+ *     saved secret (or anonymously).
+ *   - SMB names objects by path, so each object this driver gives an ino
+ *     is kept as (its directory's ino, its name on the server); its path
+ *     is made from those when a request needs it.
+ *   - Names: a RISC OS leaf is the server's name with '.' and '/'
+ *     swapped and a ",xxx" suffix taken off as the file's type, or the
+ *     type its extension means (c.names), as the server half does it the
+ *     other way.  A RISC OS name is found in its directory's listing,
+ *     kept two seconds.  Setting a file's type renames it on the server
+ *     (",xxx" put on, changed or taken off).
+ *   - Each open file is its own SMB open; a write-back from the kernel's
+ *     cache with no file open opens one for the write.
+ *   - Requests are made on the caller's own thread, one at a time for a
+ *     disc.  A disc whose server stops answering is "gone" until it is
+ *     dismounted. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "kernel.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+#include "vfs.h"
+
+#include "client.h"
 #include "smbmod.h"
-static _kernel_oserror none = { 0x4B0, "The SMB client is not here yet" };
+
+#define ROOT_INO  1u
+#define FRESH_CS  200ul
+#define E(code)   (0x10000u + SMB_FS_NUMBER * 256u + (code))
+
+/* Access masks and options ([MS-SMB2] 2.2.13). */
+#define ACC_READ   0x00120089u                /* read data, attributes, EA, control, sync */
+#define ACC_RW     0x0012019Fu
+#define ACC_ATTR   0x00100080u                /* read attributes, synchronise */
+#define ACC_DELETE 0x00110080u
+#define ACC_SETATTR 0x00100180u
+#define OPT_DIR    0x00000001u
+#define OPT_FILE   0x00000040u
+#define OPT_DELETE 0x00001000u
+
+typedef struct {
+  uint8_t     *wire;                    /* UTF-16LE */
+  size_t       wlen;
+  char        *leaf;
+  uint32_t     ftype;
+  bool         typed;
+  smbc_info_t  info;
+} dent_t;
+
+typedef struct {
+  bool          used;
+  uint64_t      parent;
+  uint8_t      *wire;
+  size_t        wlen;
+  char         *leaf;
+  uint32_t      ftype;
+  bool          typed, have;
+  smbc_info_t   info;
+  unsigned long at;
+  dent_t       *ents;
+  unsigned      nents;
+  unsigned long listed_at;
+} node_t;
+
+typedef struct {
+  bool          used, dismounting;
+  char          name[32], server[64], share[64];
+  uint32_t      addr;
+  void         *mount;
+  smbc_t       *conn;
+  mtx_t         lock;
+  node_t       *nodes;
+  unsigned      nnodes, room;
+} disc_t;
+
+typedef struct {
+  uint8_t fid[16];
+} openf_t;
+
+static disc_t       discs[CLIENT_DISCS];
+static volatile int discs_held;
+static bool         driver_added;
+
+static _kernel_oserror e_not_found = { E(0xD6), "Not found" };
+static _kernel_oserror e_bad_name  = { E(0xCC), "Bad name" };
+static _kernel_oserror e_memory    = { 0x4B3, "SMB has no memory for that" };
+static _kernel_oserror e_no_disc   = { 0xD3, "There is no SMB disc of that name mounted" };
+static _kernel_oserror e_discs     = { 0x4B3, "No more SMB discs can be mounted" };
+static _kernel_oserror e_gone      = { E(0xD3), "The SMB server for that disc does not answer" };
+
+static void discs_lock(void)
+{
+  while (__atomic_exchange_n(&discs_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void discs_unlock(void)
+{
+  __atomic_store_n(&discs_held, 0, __ATOMIC_RELEASE);
+}
+
+/* --- nodes --------------------------------------------------------------------------------- */
+
+static node_t *node_of(disc_t *d, uint64_t ino)
+{
+  return ino >= 1 && ino <= d->nnodes && d->nodes[ino - 1].used ? &d->nodes[ino - 1] : NULL;
+}
+
+static void free_listing(node_t *n)
+{
+  for (unsigned i = 0; i < n->nents; i++) {
+    free(n->ents[i].wire);
+    free(n->ents[i].leaf);
+  }
+  free(n->ents);
+  n->ents = NULL;
+  n->nents = 0;
+  n->listed_at = 0;
+}
+
+static void forget_listing(disc_t *d, uint64_t ino)
+{
+  node_t *n = node_of(d, ino);
+
+  if (n != NULL)
+    free_listing(n);
+}
+
+static void *dup(const void *p, size_t len)
+{
+  void *q = malloc(len + 1);
+
+  if (q != NULL) {
+    memcpy(q, p, len);
+    ((char *)q)[len] = 0;
+  }
+  return q;
+}
+
+/* The ino of (parent, wire): an existing one, or a new one. */
+static uint64_t node_get(disc_t *d, uint64_t parent, const uint8_t *wire, size_t wlen,
+                         const char *leaf, uint32_t ftype, bool typed)
+{
+  unsigned free_at = d->nnodes;
+
+  for (unsigned i = 0; i < d->nnodes; i++) {
+    node_t *n = &d->nodes[i];
+    if (!n->used) {
+      if (free_at == d->nnodes)
+        free_at = i;
+      continue;
+    }
+    if (n->parent == parent && n->wlen == wlen && memcmp(n->wire, wire, wlen) == 0)
+      return i + 1;
+  }
+  if (free_at == d->nnodes) {
+    if (d->nnodes == d->room) {
+      unsigned room = d->room == 0 ? 64 : d->room * 2;
+      node_t  *more = realloc(d->nodes, room * sizeof *more);
+      if (more == NULL)
+        return 0;
+      d->nodes = more;
+      d->room = room;
+    }
+    d->nnodes++;
+  }
+  {
+    node_t *n = &d->nodes[free_at];
+    memset(n, 0, sizeof *n);
+    n->used = true;
+    n->parent = parent;
+    n->wire = dup(wire, wlen);
+    n->wlen = wlen;
+    n->leaf = dup(leaf, strlen(leaf));
+    n->ftype = ftype;
+    n->typed = typed;
+    if (n->wire == NULL || n->leaf == NULL) {
+      free(n->wire);
+      free(n->leaf);
+      n->used = false;
+      return 0;
+    }
+  }
+  return free_at + 1;
+}
+
+/* The object's path from the share's root, UTF-16LE: its length. */
+static size_t path_of(disc_t *d, uint64_t ino, uint8_t *out, size_t size)
+{
+  uint64_t chain[64];
+  unsigned depth = 0;
+  size_t   n = 0;
+
+  for (uint64_t i = ino; i != ROOT_INO && i != 0 && depth < 64; i = d->nodes[i - 1].parent)
+    chain[depth++] = i;
+  while (depth > 0) {
+    node_t *nd = &d->nodes[chain[--depth] - 1];
+    if (n > 0) {
+      if (n + 2 > size)
+        return 0;
+      put16(out + n, '\\');
+      n += 2;
+    }
+    if (n + nd->wlen > size)
+      return 0;
+    memcpy(out + n, nd->wire, nd->wlen);
+    n += nd->wlen;
+  }
+  return n;
+}
+
+static size_t child_path(disc_t *d, uint64_t dir, const uint8_t *wire, size_t wlen, uint8_t *out,
+                         size_t size)
+{
+  size_t n = path_of(d, dir, out, size);
+
+  if (dir != ROOT_INO) {
+    if (n + 2 > size)
+      return 0;
+    put16(out + n, '\\');
+    n += 2;
+  }
+  if (n + wlen > size)
+    return 0;
+  memcpy(out + n, wire, wlen);
+  return n + wlen;
+}
+
+static _kernel_oserror *gone_if(disc_t *d, _kernel_oserror *e)
+{
+  if (d->conn->gone)
+    return &e_gone;
+  return e;
+}
+
+/* --- attributes ------------------------------------------------------------------------------ */
+
+static void attr_of(const smbc_info_t *i, uint32_t ftype, vfs_attr_t *a)
+{
+  uint64_t cs = i->written > 94354848000000000ull ? (i->written - 94354848000000000ull) / 100000ull : 0;
+
+  memset(a, 0, sizeof *a);
+  a->kind = (i->attrs & 0x10u) ? VFS_DIRECTORY : VFS_FILE;
+  a->size = a->kind == VFS_DIRECTORY ? 0 : i->eof;
+  a->access = VFS_ACCESS_READ | VFS_ACCESS_PUBLIC_READ;
+  if ((i->attrs & 0x1u) == 0)
+    a->access |= VFS_ACCESS_WRITE;
+  if (a->kind == VFS_DIRECTORY)
+    a->load = 0xFFFFFD00u | (uint32_t)(cs >> 32 & 0xFF);
+  else
+    a->load = 0xFFF00000u | (ftype & 0xFFFu) << 8 | (uint32_t)(cs >> 32 & 0xFF);
+  a->exec = (uint32_t)cs;
+  if (i->written > 116444736000000000ull) {
+    a->mtime = (int64_t)(i->written - 116444736000000000ull) * 100;
+    a->ctime = i->changed > 116444736000000000ull ? (int64_t)(i->changed - 116444736000000000ull) * 100 : a->mtime;
+    a->atime = i->accessed > 116444736000000000ull ? (int64_t)(i->accessed - 116444736000000000ull) * 100 : a->mtime;
+    a->have = VFS_ATTR_TIMES;
+  }
+}
+
+typedef struct {
+  disc_t *d;
+  dent_t *ents;
+  unsigned n, room;
+} listing_t;
+
+static void add_entry(void *ctx, const uint8_t *name, size_t nlen, const smbc_info_t *info)
+{
+  listing_t *l = ctx;
+  char       leaf[VFS_NAME_MAX + 8];
+  uint32_t   type;
+  bool       typed;
+  dent_t    *e;
+
+  if ((nlen == 2 && name[0] == '.' && name[1] == 0) ||
+      (nlen == 4 && name[0] == '.' && name[2] == '.' && name[1] == 0 && name[3] == 0))
+    return;
+  if (!smb_name_from_wire(name, nlen, leaf, sizeof leaf, &type, &typed))
+    return;                                  /* a name RISC OS cannot hold: not shown */
+  if (l->n == l->room) {
+    unsigned room = l->room == 0 ? 32 : l->room * 2;
+    dent_t  *more = realloc(l->ents, room * sizeof *more);
+    if (more == NULL)
+      return;
+    l->ents = more;
+    l->room = room;
+  }
+  e = &l->ents[l->n];
+  e->wire = dup(name, nlen);
+  e->wlen = nlen;
+  e->leaf = dup(leaf, strlen(leaf));
+  e->ftype = type;
+  e->typed = typed;
+  e->info = *info;
+  if (e->wire == NULL || e->leaf == NULL) {
+    free(e->wire);
+    free(e->leaf);
+    return;
+  }
+  l->n++;
+}
+
+/* With d->lock: dir's listing, read again if it is older than two seconds. */
+static _kernel_oserror *fresh_listing(disc_t *d, uint64_t dir)
+{
+  node_t          *n = node_of(d, dir);
+  uint8_t          path[1024], fid[16];
+  size_t           plen;
+  listing_t        l = { d, NULL, 0, 0 };
+  bool             end = false, first = true;
+  _kernel_oserror *e;
+
+  if (n == NULL)
+    return &e_not_found;
+  if (n->listed_at != 0 && smb_now_cs() - n->listed_at < FRESH_CS)
+    return NULL;
+  plen = path_of(d, dir, path, sizeof path);
+  if ((e = smbc_create(d->conn, path, plen, ACC_READ, 1, OPT_DIR, fid, NULL)) != NULL)
+    return gone_if(d, e);
+  while (!end && e == NULL) {
+    e = smbc_list(d->conn, fid, first, add_entry, &l, &end);
+    first = false;
+  }
+  (void)smbc_close(d->conn, fid);
+  n = node_of(d, dir);                       /* add_entry does not move nodes, but be sure */
+  free_listing(n);
+  n->ents = l.ents;
+  n->nents = l.n;
+  n->listed_at = smb_now_cs();
+  return gone_if(d, e);
+}
+
+/* With d->lock: leaf in dir, its ino (0 if it is not there). */
+static _kernel_oserror *find(disc_t *d, uint64_t dir, const char *leaf, uint64_t *ino)
+{
+  node_t          *n;
+  _kernel_oserror *e;
+
+  *ino = 0;
+  if ((e = fresh_listing(d, dir)) != NULL)
+    return e;
+  n = node_of(d, dir);
+  for (unsigned i = 0; i < n->nents; i++)
+    if (strcasecmp(n->ents[i].leaf, leaf) == 0) {
+      dent_t   *x = &n->ents[i];
+      smbc_info_t info = x->info;
+      uint32_t ftype = x->ftype;
+      bool     typed = x->typed;
+      uint64_t k = node_get(d, dir, x->wire, x->wlen, x->leaf, ftype, typed);
+      node_t  *c;
+      if (k == 0)
+        return &e_memory;
+      c = node_of(d, k);
+      c->info = info;
+      c->ftype = ftype;
+      c->typed = typed;
+      c->have = true;
+      c->at = smb_now_cs();
+      *ino = k;
+      return NULL;
+    }
+  return NULL;
+}
+
+static _kernel_oserror *c_lookup(void *disc, uint64_t dir, const char *name, uint64_t *ino)
+{
+  disc_t          *d = disc;
+  _kernel_oserror *e;
+
+  mtx_lock(&d->lock);
+  e = find(d, dir, name, ino);
+  mtx_unlock(&d->lock);
+  return e;
+}
+
+static _kernel_oserror *c_get_attr(void *disc, uint64_t ino, vfs_attr_t *attr)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  _kernel_oserror *e = NULL;
+
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL)
+    e = &e_not_found;
+  else if (!n->have || smb_now_cs() - n->at >= FRESH_CS) {
+    if (ino == ROOT_INO) {
+      uint8_t     fid[16];
+      smbc_info_t info;
+      if ((e = smbc_create(d->conn, (const uint8_t *)"", 0, ACC_ATTR, 1, 0, fid, &info)) == NULL) {
+        (void)smbc_close(d->conn, fid);
+        n = node_of(d, ino);
+        n->info = info;
+        n->info.attrs |= 0x10u;
+        n->have = true;
+        n->at = smb_now_cs();
+      }
+      e = gone_if(d, e);
+    } else {
+      uint64_t parent = n->parent, k = 0;
+      char     leaf[VFS_NAME_MAX + 8];
+      snprintf(leaf, sizeof leaf, "%s", n->leaf);
+      forget_listing(d, parent);
+      if ((e = find(d, parent, leaf, &k)) == NULL && k != ino)
+        e = &e_not_found;
+    }
+  }
+  if (e == NULL) {
+    n = node_of(d, ino);
+    attr_of(&n->info, n->ftype, attr);
+  }
+  mtx_unlock(&d->lock);
+  return e;
+}
+
+/* With d->lock: ino renamed on the server to (dir, wire). */
+static _kernel_oserror *rename_to(disc_t *d, uint64_t ino, uint64_t dir, const uint8_t *wire,
+                                  size_t wlen)
+{
+  uint8_t          path[1024], *info, fid[16];
+  size_t           plen = path_of(d, ino, path, sizeof path), tlen;
+  _kernel_oserror *e;
+
+  if ((info = malloc(20 + 1024)) == NULL)
+    return &e_memory;
+  memset(info, 0, 20);
+  tlen = child_path(d, dir, wire, wlen, info + 20, 1024);
+  put32(info + 16, (uint32_t)tlen);
+  if ((e = smbc_create(d->conn, path, plen, ACC_DELETE, 1, 0, fid, NULL)) == NULL) {
+    e = smbc_set_info(d->conn, fid, 10, info, 20 + tlen);
+    (void)smbc_close(d->conn, fid);
+  }
+  free(info);
+  return gone_if(d, e);
+}
+
+static _kernel_oserror *c_set_attr(void *disc, uint64_t ino, const vfs_attr_t *attr)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  _kernel_oserror *e = NULL;
+
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL || ino == ROOT_INO) {
+    mtx_unlock(&d->lock);
+    return ino == ROOT_INO ? NULL : &e_not_found;
+  }
+  /* A new type: the name on the server carries it. */
+  if ((attr->load & 0xFFF00000u) == 0xFFF00000u && (n->info.attrs & 0x10u) == 0 &&
+      (attr->load >> 8 & 0xFFFu) != n->ftype) {
+    uint8_t  wire[600];
+    uint32_t type = attr->load >> 8 & 0xFFFu;
+    size_t   wlen = smb_name_to_wire(n->leaf, true, true, type, wire, sizeof wire);
+    if (wlen != n->wlen || memcmp(wire, n->wire, wlen) != 0) {
+      uint64_t parent = n->parent;
+      if ((e = rename_to(d, ino, parent, wire, wlen)) == NULL) {
+        n = node_of(d, ino);
+        free(n->wire);
+        n->wire = dup(wire, wlen);
+        n->wlen = wlen;
+        forget_listing(d, parent);
+      }
+    }
+    if (e == NULL) {
+      n = node_of(d, ino);
+      n->ftype = type;
+    }
+  }
+  /* Its date and read only, as FileBasicInformation. */
+  if (e == NULL) {
+    uint8_t     path[1024], fid[16], basic[40];
+    size_t      plen = path_of(d, ino, path, sizeof path);
+    smbc_info_t info;
+    if ((e = smbc_create(d->conn, path, plen, ACC_SETATTR, 1, 0, fid, &info)) == NULL) {
+      memset(basic, 0, sizeof basic);
+      if ((attr->load & 0xFFF00000u) == 0xFFF00000u) {
+        uint64_t cs = (uint64_t)(attr->load & 0xFF) << 32 | attr->exec;
+        put64(basic + 16, cs * 100000ull + 94354848000000000ull);
+      }
+      put32(basic + 32, (info.attrs & ~0x1u & ~0x80u) | ((attr->access & VFS_ACCESS_WRITE) ? 0 : 0x1u) |
+                            ((info.attrs & 0x10u) ? 0 : 0x20u));
+      e = smbc_set_info(d->conn, fid, 4, basic, 40);
+      (void)smbc_close(d->conn, fid);
+    }
+    n = node_of(d, ino);
+    n->have = false;
+    forget_listing(d, n->parent);
+    e = gone_if(d, e);
+  }
+  mtx_unlock(&d->lock);
+  return e;
+}
+
+static _kernel_oserror *c_create(void *disc, uint64_t dir, const char *name,
+                                 const vfs_attr_t *attr, uint64_t *ino)
+{
+  disc_t          *d = disc;
+  uint8_t          wire[600], path[1024], fid[16];
+  size_t           wlen, plen;
+  bool             is_dir = attr->kind == VFS_DIRECTORY;
+  uint32_t         type = (attr->load & 0xFFF00000u) == 0xFFF00000u ? attr->load >> 8 & 0xFFFu : 0xFFDu;
+  smbc_info_t      info;
+  _kernel_oserror *e;
+
+  wlen = smb_name_to_wire(name, !is_dir, true, type, wire, sizeof wire);
+  if (wlen == 0)
+    return &e_bad_name;
+  mtx_lock(&d->lock);
+  plen = child_path(d, dir, wire, wlen, path, sizeof path);
+  if ((e = smbc_create(d->conn, path, plen, ACC_RW | 0x00010000u, 2, is_dir ? OPT_DIR : OPT_FILE,
+                       fid, &info)) == NULL) {
+    (void)smbc_close(d->conn, fid);
+    forget_listing(d, dir);
+    *ino = node_get(d, dir, wire, wlen, name, type, true);
+    if (*ino == 0)
+      e = &e_memory;
+    else {
+      node_t *n = node_of(d, *ino);
+      n->info = info;
+      n->have = true;
+      n->at = smb_now_cs();
+    }
+  }
+  e = gone_if(d, e);
+  mtx_unlock(&d->lock);
+  return e;
+}
+
+static _kernel_oserror *c_remove(void *disc, uint64_t dir, const char *name, uint64_t ino)
+{
+  disc_t          *d = disc;
+  uint8_t          path[1024], fid[16];
+  size_t           plen;
+  _kernel_oserror *e;
+
+  (void)name;
+  mtx_lock(&d->lock);
+  plen = path_of(d, ino, path, sizeof path);
+  if ((e = smbc_create(d->conn, path, plen, ACC_DELETE, 1, OPT_DELETE, fid, NULL)) == NULL)
+    e = smbc_close(d->conn, fid);
+  forget_listing(d, dir);
+  e = gone_if(d, e);
+  mtx_unlock(&d->lock);
+  return e;
+}
+
+static _kernel_oserror *c_rename(void *disc, uint64_t ino, uint64_t from_dir, const char *from,
+                                 uint64_t to_dir, const char *to)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  uint8_t          wire[600];
+  size_t           wlen;
+  _kernel_oserror *e;
+
+  (void)from;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL) {
+    mtx_unlock(&d->lock);
+    return &e_not_found;
+  }
+  wlen = smb_name_to_wire(to, (n->info.attrs & 0x10u) == 0, n->typed || true, n->ftype, wire,
+                          sizeof wire);
+  if ((e = rename_to(d, ino, to_dir, wire, wlen)) == NULL) {
+    n = node_of(d, ino);
+    free(n->wire);
+    free(n->leaf);
+    n->wire = dup(wire, wlen);
+    n->wlen = wlen;
+    n->leaf = dup(to, strlen(to));
+    n->parent = to_dir;
+  }
+  forget_listing(d, from_dir);
+  forget_listing(d, to_dir);
+  mtx_unlock(&d->lock);
+  return e;
+}
+
+static _kernel_oserror *c_read_dir(void *disc, uint64_t dir, uint64_t *index, vfs_entry_t *entry,
+                                   bool *end)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  _kernel_oserror *e;
+
+  mtx_lock(&d->lock);
+  *end = false;
+  if (*index == 0)
+    forget_listing(d, dir);
+  if ((e = fresh_listing(d, dir)) == NULL) {
+    n = node_of(d, dir);
+    if (*index >= n->nents)
+      *end = true;
+    else {
+      dent_t *x = &n->ents[*index];
+      attr_of(&x->info, x->ftype, &entry->attr);
+      snprintf(entry->name, sizeof entry->name, "%s", x->leaf);
+      (*index)++;
+    }
+  }
+  mtx_unlock(&d->lock);
+  return e;
+}
+
+static _kernel_oserror *c_open(void *disc, uint64_t ino, unsigned flags, const char *special,
+                               void **data)
+{
+  disc_t          *d = disc;
+  openf_t         *o = calloc(1, sizeof *o);
+  uint8_t          path[1024];
+  size_t           plen;
+  _kernel_oserror *e;
+
+  (void)special;
+  if (o == NULL)
+    return &e_memory;
+  mtx_lock(&d->lock);
+  plen = path_of(d, ino, path, sizeof path);
+  e = smbc_create(d->conn, path, plen, (flags & VFS_OPEN_WRITE) ? ACC_RW : ACC_READ, 1, OPT_FILE,
+                  o->fid, NULL);
+  e = gone_if(d, e);
+  mtx_unlock(&d->lock);
+  if (e != NULL) {
+    free(o);
+    return e;
+  }
+  *data = o;
+  return NULL;
+}
+
+static void c_close(void *disc, uint64_t ino, void *data)
+{
+  disc_t  *d = disc;
+  openf_t *o = data;
+  node_t  *n;
+
+  if (o == NULL)
+    return;
+  (void)smbc_close(d->conn, o->fid);
+  free(o);
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    n->have = false;
+    forget_listing(d, n->parent);
+  }
+  mtx_unlock(&d->lock);
+}
+
+/* A file opened for one request, when the kernel's cache writes back or
+ * reads with no file of its own open. */
+static _kernel_oserror *temp_open(disc_t *d, uint64_t ino, bool write, uint8_t fid[16])
+{
+  uint8_t          path[1024];
+  size_t           plen;
+  _kernel_oserror *e;
+
+  mtx_lock(&d->lock);
+  plen = path_of(d, ino, path, sizeof path);
+  e = smbc_create(d->conn, path, plen, write ? ACC_RW : ACC_READ, 1, OPT_FILE, fid, NULL);
+  e = gone_if(d, e);
+  mtx_unlock(&d->lock);
+  return e;
+}
+
+static _kernel_oserror *c_read(void *disc, uint64_t ino, void *data, uint64_t offset,
+                               void *buffer, uint64_t length, uint64_t *done)
+{
+  disc_t          *d = disc;
+  openf_t         *o = data, tmp;
+  size_t           got = 0;
+  _kernel_oserror *e;
+
+  *done = 0;
+  if (o == NULL) {
+    if ((e = temp_open(d, ino, false, tmp.fid)) != NULL)
+      return e;
+  }
+  e = smbc_read(d->conn, o != NULL ? o->fid : tmp.fid, offset, buffer, (size_t)length, &got);
+  if (o == NULL)
+    (void)smbc_close(d->conn, tmp.fid);
+  *done = got;
+  return e;
+}
+
+static _kernel_oserror *c_write(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                const void *buffer, uint64_t length)
+{
+  disc_t          *d = disc;
+  openf_t         *o = data, tmp;
+  _kernel_oserror *e;
+
+  if (o == NULL) {
+    if ((e = temp_open(d, ino, true, tmp.fid)) != NULL)
+      return e;
+  }
+  e = smbc_write(d->conn, o != NULL ? o->fid : tmp.fid, offset, buffer, (size_t)length);
+  if (o == NULL)
+    (void)smbc_close(d->conn, tmp.fid);
+  mtx_lock(&d->lock);
+  if (node_of(d, ino) != NULL)
+    node_of(d, ino)->have = false;
+  mtx_unlock(&d->lock);
+  return e;
+}
+
+static _kernel_oserror *c_truncate(void *disc, uint64_t ino, uint64_t size)
+{
+  disc_t          *d = disc;
+  uint8_t          fid[16], eof[8];
+  _kernel_oserror *e;
+
+  if ((e = temp_open(d, ino, true, fid)) != NULL)
+    return e;
+  put64(eof, size);
+  e = smbc_set_info(d->conn, fid, 20, eof, 8);
+  (void)smbc_close(d->conn, fid);
+  mtx_lock(&d->lock);
+  if (node_of(d, ino) != NULL)
+    node_of(d, ino)->have = false;
+  mtx_unlock(&d->lock);
+  return e;
+}
+
+static _kernel_oserror *c_space(void *disc, uint64_t *free_bytes, uint64_t *size)
+{
+  disc_t          *d = disc;
+  uint8_t          fid[16];
+  _kernel_oserror *e;
+
+  *free_bytes = *size = 0;
+  mtx_lock(&d->lock);
+  if ((e = smbc_create(d->conn, (const uint8_t *)"", 0, ACC_ATTR, 1, 0, fid, NULL)) == NULL) {
+    e = smbc_space(d->conn, fid, free_bytes, size);
+    (void)smbc_close(d->conn, fid);
+  }
+  e = gone_if(d, e);
+  mtx_unlock(&d->lock);
+  return e;
+}
+
+static void c_forget(void *disc, uint64_t ino)
+{
+  (void)disc;
+  (void)ino;
+}
+
+static _kernel_oserror *c_dismount(void *disc);
+
+static const vfs_driver_t driver = {
+  VFS_DRIVER_VERSION, VFS_DRIVER_DISC_OPS, "SMB", "SMB", SMB_FS_NUMBER,
+  c_lookup, c_get_attr, c_set_attr, c_create, c_remove, c_rename,
+  c_read_dir, c_read, c_write, c_truncate, c_space, c_forget,
+  c_open, c_close,
+  NULL, NULL, NULL,
+  NULL, NULL, NULL, NULL,
+  c_dismount, NULL,
+  NULL, NULL
+};
+
+/* --- mounting ----------------------------------------------------------------------- */
+
+static void disc_free(disc_t *d)
+{
+  for (unsigned i = 0; i < d->nnodes; i++)
+    if (d->nodes[i].used) {
+      free(d->nodes[i].wire);
+      free(d->nodes[i].leaf);
+      free_listing(&d->nodes[i]);
+    }
+  free(d->nodes);
+  smbc_close_conn(d->conn);
+  mtx_destroy(&d->lock);
+  memset(d, 0, sizeof *d);
+}
+
+static bool name_taken(const char *name)
+{
+  for (unsigned i = 0; i < CLIENT_DISCS; i++)
+    if (discs[i].used && strcasecmp(discs[i].name, name) == 0)
+      return true;
+  return false;
+}
+
 _kernel_oserror *clientfs_mount(uint32_t addr, const char *server, const char *share,
                                 const char *user, const char *password, const char *domain,
                                 bool readonly, char *name_out, size_t size)
-{ (void)addr; (void)server; (void)share; (void)user; (void)password; (void)domain; (void)readonly; (void)name_out; (void)size; return &none; }
-_kernel_oserror *clientfs_dismount(const char *name) { (void)name; return &none; }
-_kernel_oserror *clientfs_final(void) { return NULL; }
-_kernel_oserror *clientfs_check(const char *name, bool *gone) { (void)name; *gone = true; return &none; }
-bool clientfs_at(unsigned i, smb_disc_t *out) { (void)i; (void)out; return false; }
+{
+  disc_t          *d = NULL;
+  smbc_t          *conn = NULL;
+  char             base[32], name[32];
+  size_t           n = 0;
+  long             mount = 0;
+  _kernel_oserror *e;
+
+  if (!driver_added) {
+    if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_AddDriver, &driver)) != NULL)
+      return e;
+    driver_added = true;
+  }
+  if (share[0] == '\0' || strlen(share) >= sizeof d->share)
+    return &e_bad_name;
+  discs_lock();
+  for (unsigned i = 0; i < CLIENT_DISCS; i++)
+    if (discs[i].used && discs[i].addr == addr && strcasecmp(discs[i].share, share) == 0) {
+      snprintf(name_out, size, "%s", discs[i].name);
+      discs_unlock();
+      return NULL;
+    }
+  discs_unlock();
+  if ((e = smbc_open(&conn, addr, server, share, user, password, domain)) != NULL) {
+    smb_log("mount of //%s/%s as %s: %s", server, share, user != NULL && user[0] != '\0' ? user : "anonymous",
+            e->errmess);
+    return e;
+  }
+  for (const char *p = share; *p != '\0' && n + 1 < sizeof base && n < 28; p++)
+    base[n++] = strchr(" .:$/&@^%\\#*\"|", *p) != NULL || (unsigned char)*p < ' ' ? '_' : *p;
+  base[n] = '\0';
+  discs_lock();
+  snprintf(name, sizeof name, "%s", base);
+  for (unsigned k = 2; name_taken(name) && k < 100; k++)
+    snprintf(name, sizeof name, "%.27s_%u", base, k);
+  for (unsigned i = 0; i < CLIENT_DISCS && d == NULL; i++)
+    if (!discs[i].used) {
+      d = &discs[i];
+      memset(d, 0, sizeof *d);
+      d->used = true;
+    }
+  discs_unlock();
+  if (d == NULL) {
+    smbc_close_conn(conn);
+    return &e_discs;
+  }
+  mtx_init(&d->lock, mtx_plain);
+  d->conn = conn;
+  d->addr = addr;
+  snprintf(d->name, sizeof d->name, "%s", name);
+  snprintf(d->server, sizeof d->server, "%s", server);
+  snprintf(d->share, sizeof d->share, "%s", share);
+  mtx_lock(&d->lock);
+  if (node_get(d, 0, (const uint8_t *)"", 0, "$", 0xFFDu, false) != ROOT_INO) {
+    mtx_unlock(&d->lock);
+    discs_lock();
+    disc_free(d);
+    discs_unlock();
+    return &e_memory;
+  }
+  mtx_unlock(&d->lock);
+  e = _swix(OS_VFS, _INR(0, 7) | _OUT(0), (long)VFS_Mount, &driver, d, "SMB", (long)SMB_FS_NUMBER,
+            d->name, (uint64_t)ROOT_INO, (long)(readonly ? VFS_MOUNT_READ_ONLY : 0u), &mount);
+  if (e != NULL) {
+    smb_log("//%s/%s could not be mounted as SMB::%s: %s", server, share, d->name, e->errmess);
+    discs_lock();
+    disc_free(d);
+    discs_unlock();
+    return e;
+  }
+  d->mount = (void *)(uintptr_t)mount;
+  smb_log("//%s/%s mounted as SMB::%s (SMB %x.%x%s%s, as %s%s)", server, share, d->name,
+          conn->dialect >> 8, conn->dialect & 0xFF, conn->sign ? ", signed" : "",
+          conn->encrypt ? ", encrypted" : "", conn->guest ? "anonymous" : user,
+          readonly ? ", read only" : "");
+  snprintf(name_out, size, "%s", d->name);
+  return NULL;
+}
+
+static disc_t *disc_named(const char *name)
+{
+  if (strncasecmp(name, "SMB::", 5) == 0)
+    name += 5;
+  for (unsigned i = 0; i < CLIENT_DISCS; i++)
+    if (discs[i].used && discs[i].mount != NULL) {
+      size_t n = strlen(discs[i].name);
+      if (strncasecmp(discs[i].name, name, n) == 0 && (name[n] == '\0' || name[n] == '.'))
+        return &discs[i];
+    }
+  return NULL;
+}
+
+static _kernel_oserror *c_dismount(void *disc)
+{
+  disc_t          *d = disc;
+  char             full[48];
+  _kernel_oserror *e;
+
+  discs_lock();
+  if (!d->used || d->mount == NULL || d->dismounting) {
+    discs_unlock();
+    return &e_no_disc;
+  }
+  d->dismounting = true;
+  discs_unlock();
+  if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, d->mount)) != NULL) {
+    d->dismounting = false;
+    return e;
+  }
+  snprintf(full, sizeof full, "SMB::%s", d->name);
+  smb_log("%s dismounted", full);
+  discs_lock();
+  disc_free(d);
+  discs_unlock();
+  (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_DiscDismounted, full);
+  return NULL;
+}
+
+_kernel_oserror *clientfs_dismount(const char *name)
+{
+  disc_t *d;
+  char    close[64];
+
+  discs_lock();
+  d = disc_named(name);
+  discs_unlock();
+  if (d == NULL)
+    return &e_no_disc;
+  if (c_dismount(d) == NULL)
+    return NULL;
+  snprintf(close, sizeof close, "Filer_CloseDir SMB::%s.$", d->name);
+  (void)_swix(OS_CLI, _IN(0), close);
+  return c_dismount(d);
+}
+
+_kernel_oserror *clientfs_final(void)
+{
+  _kernel_oserror *e;
+
+  for (unsigned i = 0; i < CLIENT_DISCS; i++)
+    if (discs[i].used && discs[i].mount != NULL && (e = c_dismount(&discs[i])) != NULL)
+      return e;
+  if (driver_added) {
+    if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &driver)) != NULL)
+      return e;
+    driver_added = false;
+  }
+  return NULL;
+}
+
+bool clientfs_at(unsigned i, smb_disc_t *out)
+{
+  unsigned n = 0;
+  bool     found = false;
+
+  discs_lock();
+  for (unsigned j = 0; j < CLIENT_DISCS && !found; j++)
+    if (discs[j].used && discs[j].mount != NULL && n++ == i) {
+      memset(out, 0, sizeof *out);
+      snprintf(out->name, sizeof out->name, "%s", discs[j].name);
+      snprintf(out->server, sizeof out->server, "%s", discs[j].server);
+      snprintf(out->share, sizeof out->share, "%s", discs[j].share);
+      out->addr = discs[j].addr;
+      out->gone = discs[j].conn->gone;
+      out->signing = discs[j].conn->sign;
+      out->encrypted = discs[j].conn->encrypt;
+      out->dialect = discs[j].conn->dialect;
+      out->requests = discs[j].conn->requests;
+      found = true;
+    }
+  discs_unlock();
+  return found;
+}
+
+_kernel_oserror *clientfs_check(const char *name, bool *gone)
+{
+  disc_t    *d;
+  vfs_attr_t a;
+
+  discs_lock();
+  d = disc_named(name);
+  discs_unlock();
+  if (d == NULL)
+    return &e_no_disc;
+  mtx_lock(&d->lock);
+  if (node_of(d, ROOT_INO) != NULL)
+    node_of(d, ROOT_INO)->have = false;
+  mtx_unlock(&d->lock);
+  (void)c_get_attr(d, ROOT_INO, &a);
+  *gone = d->conn->gone;
+  return NULL;
+}
+
 _kernel_oserror *clientfs_shares(uint32_t addr, const char *server, const char *user,
                                  const char *password, const char *domain,
                                  void (*fn)(void *ctx, const char *share), void *ctx)
-{ (void)addr; (void)server; (void)user; (void)password; (void)domain; (void)fn; (void)ctx; return &none; }
+{
+  return smbc_shares(addr, server, user, password, domain, fn, ctx);
+}
