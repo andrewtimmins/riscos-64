@@ -24,11 +24,13 @@ BIN       := $(TOOLS)/work/bin
 KERNELLIB := ../../Lib/KernelLib
 WORK      := work
 OBJ       := $(WORK)/o
+# -Wframe-larger-than: commands and service calls run on the caller's
+# kernel stack (32 KB, deep under !Boot's Obey files): no big frames.
 SOURCES   := module xdr names server net mdns rpcclient clientfs selftest
 OBJECTS   := $(OBJ)/NFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
              $(OBJ)/resources.s.o
 
-CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
+CFLAGS    := $(PRIVILEGED_CFLAGS) -Wframe-larger-than=4096 -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
