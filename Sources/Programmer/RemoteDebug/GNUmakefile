@@ -17,6 +17,7 @@
 # library, GNU ld with Tools.mk.module/ld, then modlink).
 #
 #   gmake          build work/RemoteDebug
+#   gmake hosttest the host test of what PUT works out (hosttest c.puttest)
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
@@ -26,7 +27,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module zmodem receive send screenshot input net
+SOURCES  := module zmodem receive send screenshot input net putname
 OBJECTS  := $(OBJ)/RemoteDebugHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -35,7 +36,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/i
 # relinked when one of them has changed.
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools hosttest clean FORCE
 .SECONDARY:
 
 all: $(WORK)/RemoteDebug
@@ -71,6 +72,15 @@ $(WORK)/RemoteDebug: $(WORK)/RemoteDebug.elf | tools
 	$(BIN)/modlink -o $@ $<
 
 -include $(wildcard $(OBJ)/*.d)
+
+# On the host, with the host's compiler: c.putname alone, which has
+# nothing of RISC OS's in it.
+hosttest:
+	@mkdir -p $(WORK)/host/inc
+	@ln -sf $(abspath h/putname) $(WORK)/host/inc/putname.h
+	cc -std=c11 -Wall -Wextra -Werror -I$(WORK)/host/inc -o $(WORK)/host/puttest \
+	   -x c hosttest/c/puttest -x c c/putname
+	$(WORK)/host/puttest
 
 clean:
 	rm -rf $(WORK)
