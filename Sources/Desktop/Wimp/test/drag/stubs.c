@@ -79,3 +79,10 @@ void wimp_task_wake(wimp_task_t *t) { (void)t; }
 unsigned wimp_text_width(const char *s) { return 16u * (unsigned)strlen(s); }
 uint32_t wimp_threed_flags(void) { return 0; }
 const char *wimp_valid_command(const char *v, char l) { (void)v; (void)l; return NULL; }
+/* Since the drag test was written: surfaces, menus, the canvas, the
+ * effects and the lock screen, none of which these tests have. */
+void wimp_surface_window_gone(wimp_win_t *w) { (void)w; }
+void wimp_menu_window_gone(const wimp_win_t *w) { (void)w; }
+void wimp_canvas_box(wimp_box_t *b) { wimp_screen_box(b); }
+void effects_opened(const wimp_win_t *w) { (void)w; }
+bool wimp_screenlock_allows(const wimp_win_t *w) { (void)w; return true; }
