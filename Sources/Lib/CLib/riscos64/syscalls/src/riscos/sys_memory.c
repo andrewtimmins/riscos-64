@@ -28,6 +28,32 @@ static long vm(long reason, long r1, long r2, long r3, long r4, long r5, long r6
 	return 0;
 }
 
+/* Whether the task may write [at, at + length): what Linux's copy to the
+ * user finds out by faulting, for a call that writes a result through a
+ * pointer the caller gave and must say EFAULT for memory that is not
+ * writable.  Chromium's base asks getrlimit to write into its protected
+ * memory, made read-only, and takes EFAULT as the proof that it is.  In
+ * OS_VM's range (4 GB up) the runs say; application space below it is
+ * the task's, readable and writable. */
+hidden int __riscos_user_writable(const void *where, unsigned long length)
+{
+	unsigned long at = (unsigned long)where, end = at + length;
+	long q[10];
+
+	if (end < at) return 0;
+	if (end <= 0x100000000ul) return at != 0;
+	if (at < 0x100000000ul) at = 0x100000000ul;
+	while (at < end) {
+		unsigned long run_end;
+		if (vm(VM_QUERY, (long)at, 0, 0, 0, 0, 0, q) < 0) return 0;
+		if (q[0] != 2 || (q[4] & PROT_WRITE) == 0) return 0;
+		run_end = (unsigned long)q[2] + (unsigned long)q[3];
+		if (run_end <= at) return 0;
+		at = run_end;
+	}
+	return 1;
+}
+
 static long shared_anonymous(long where, long length, long protect, long fixed)
 {
 	static volatile int made;
