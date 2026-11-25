@@ -49,6 +49,7 @@ static struct {
   unsigned gpio_on_count;
   unsigned gpio_off_count;   /* high to low */
   int     percent;           /* the battery's charge, -1 not known */
+  double  rp_volts;          /* a source's Rp against our Rd: 0 the default's */
 } f;
 
 static unsigned failures, checks;
@@ -93,7 +94,7 @@ static double cc_volts(unsigned p)
     return 3.0;                         /* open or Rp-Rp: pulled high */
   }
   if (pd) {
-    if (t == T_RP) return 5.0 * 5100 / (5100 + 56000);
+    if (t == T_RP) return f.rp_volts > 0 ? f.rp_volts : 5.0 * 5100 / (5100 + 56000);
     return 0.0;
   }
   if (t == T_RP) return 4.0;
@@ -607,6 +608,24 @@ static void test_advertised_current(void)
   char line[200];
   typec_describe(line, sizeof line);
   CHECK(strstr(line, "default USB power") != NULL, "describe: %s", line);
+  /* A 1.5 A Rp read as default one look in four: said once, kept. */
+  fresh();
+  f.cc[1] = T_RP;
+  f.partner_vbus = true;
+  f.rp_volts = 0.9;
+  looks(5, "1.5 A charger");
+  unsigned l = logs;
+  for (unsigned i = 0; i < 400; i++) {
+    f.rp_volts = i % 4 == 3 ? 0.6 : 0.9;
+    looks(1, "noisy 1.5 A");
+  }
+  CHECK(logs == l, "noisy 1.5 A: %u lines", logs - l);
+  CHECK(typec_power() == (TYPEC_POWER_SINK | TYPEC_RP_1A5 << 8), "noisy 1.5 A: power &%X",
+        typec_power());
+  f.rp_volts = 0.6;
+  looks(60, "really default now");
+  CHECK(typec_power() == (TYPEC_POWER_SINK | TYPEC_RP_DEFAULT << 8), "now default: &%X",
+        typec_power());
 }
 
 int main(void)
