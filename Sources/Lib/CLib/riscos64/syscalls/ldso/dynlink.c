@@ -396,73 +396,6 @@ static struct symdef find_sym(struct dso *dso, const char *s, int need_def)
 	return find_sym2(dso, s, need_def, 0);
 }
 
-/* RiscOS-64: the start's symbol lookups remembered (tstart, 25/11/2026).
- * While the program and the libraries it needs are relocated, every
- * symbolic relocation looks its name up through the whole global list,
- * a Bloom filter in each object until one defines it, and the same names
- * (g_free, g_object_unref, memcpy) are looked up by object after object:
- * a GTK program makes tens of thousands of lookups over sixty-odd
- * objects.  The global list cannot change until relocation is over, so a
- * name's answer is kept in a table made for the start (mapped, and
- * unmapped once the program is relocated) and found again by its GNU
- * hash and name.  Lookups from head only (not a copy relocation's, which
- * starts past the program), and none once the program runs: dlopen
- * changes the list.  glibc keeps a similar one-entry cache per object;
- * macOS's dyld closures keep the answers across starts. */
-struct sym_memo {
-	const char *name;
-	uint32_t hash;
-	uint32_t need_def;
-	struct symdef def;
-};
-static void *dl_mmap(size_t n);
-static struct sym_memo *sym_memo;
-static size_t sym_memo_mask, sym_memo_bytes, sym_memo_used;
-static size_t lds_memo_hits;
-
-static void sym_memo_start(size_t relocs)
-{
-	size_t n = 1024;
-	while (n < relocs && n < (1u<<17)) n <<= 1;
-	sym_memo_used = 0;
-	sym_memo_bytes = n * sizeof *sym_memo;
-	sym_memo = dl_mmap(sym_memo_bytes);
-	sym_memo_mask = sym_memo ? n-1 : 0;
-}
-
-static void sym_memo_end(void)
-{
-	if (sym_memo) __syscall(SYS_munmap, sym_memo, sym_memo_bytes);
-	sym_memo = 0;
-}
-
-static struct symdef find_sym_memo(struct dso *ctx, const char *name, int need_def)
-{
-	if (!sym_memo || ctx != head) return find_sym(ctx, name, need_def);
-	uint32_t h = gnu_hash(name);
-	size_t i = (h ^ (need_def ? 0x9e3779b9u : 0)) & sym_memo_mask;
-	for (;;) {
-		struct sym_memo *m = &sym_memo[i];
-		if (!m->name) {
-			struct symdef def = find_sym(ctx, name, need_def);
-			if (4*++sym_memo_used > 3*(sym_memo_mask+1)) {
-				sym_memo_used--;        /* full enough: not kept */
-				return def;
-			}
-			m->name = name;
-			m->hash = h;
-			m->need_def = need_def;
-			m->def = def;
-			return def;
-		}
-		if (m->hash == h && m->need_def == (uint32_t)need_def && !strcmp(m->name, name)) {
-			if (ld_stats) lds_memo_hits++;
-			return m->def;
-		}
-		i = (i+1) & sym_memo_mask;
-	}
-}
-
 static struct symdef get_lfs64(const char *name)
 {
 	const char *p;
@@ -553,7 +486,7 @@ static void do_relocs(struct dso *dso, size_t *rel, size_t rel_size, size_t stri
 			ctx = type==REL_COPY ? head->syms_next : head;
 			def = (sym->st_info>>4) == STB_LOCAL
 				? (struct symdef){ .dso = dso, .sym = sym }
-				: find_sym_memo(ctx, name, type==REL_PLT);
+				: find_sym(ctx, name, type==REL_PLT);
 			if (!def.sym) def = get_lfs64(name);
 			if (!def.sym && (sym->st_shndx != SHN_UNDEF
 			    || sym->st_info>>4 != STB_WEAK)) {
@@ -2497,23 +2430,8 @@ void __dls3(size_t *sp, size_t *auxv)
 	/* The main program must be relocated LAST since it may contain
 	 * copy relocations which depend on libraries' relocations. */
 	long ld_t_reloc = ld_stats ? ld_now() : 0;
-	{
-		/* RiscOS-64: sym_memo, sized by the relocations there are. */
-		size_t relocs = 0, dyn[DYN_CNT];
-		for (struct dso *q = head; q; q = q->next) {
-			if (q->relocated) continue;
-			size_t relative = 0;
-			decode_vec(q->dynv, dyn, DYN_CNT);
-			search_vec(q->dynv, &relative, DT_RELACOUNT);
-			size_t rela = dyn[DT_RELASZ] / (3*sizeof(size_t));
-			relocs += dyn[DT_PLTRELSZ] / (2+(dyn[DT_PLTREL]==DT_RELA)) / sizeof(size_t)
-				+ (rela > relative ? rela - relative : 0);
-		}
-		if (!getenv("LD_NOMEMO")) sym_memo_start(relocs);
-	}
 	reloc_all(app.next);
 	reloc_all(&app);
-	sym_memo_end();
 	if (ld_stats) {
 		long now = ld_now();
 		dprintf(2, "ld.so statistics: %s: loader entered at %ld.%06ld s; loading %ld us, "
@@ -2967,10 +2885,9 @@ static void ld_stats_report(const char *when, struct dso *from, int ctors)
 	}
 	dprintf(2, "ld.so statistics: %s: %zu objects; map %ld us, reloc %ld us, ctors %ld us; "
 		"%zu relative and %zu symbolic relocations; %zu lookups, %zu objects probed, "
-		"%zu Bloom passes, %zu name compares, %zu remembered; %zu library names tried, "
-		"%zu not there\n",
+		"%zu Bloom passes, %zu name compares; %zu library names tried, %zu not there\n",
 		when, n, map / 1000, rel / 1000, ctor / 1000, nrel, nsym, lds.lookups, lds.probes,
-		lds.bloom_pass, lds.strcmps, lds_memo_hits, lds.opens_tried, lds.opens_failed);
+		lds.bloom_pass, lds.strcmps, lds.opens_tried, lds.opens_failed);
 }
 
 static void error_impl(const char *fmt, ...)
