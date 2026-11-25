@@ -18,11 +18,12 @@
  *
  *   prefetch record <seconds>
  *       record what the caller (the launcher's shell) and everything it
- *       starts from now on touch for that long; returns at once, so the
- *       shell starts nothing before it is being watched
- *   prefetch collect <seconds> <trace>
- *       after that long, write the trace (to <trace>~, renamed over
- *       <trace> once whole)
+ *       starts from now on touch for that long; prints the recording's
+ *       tag and returns at once, so the shell starts nothing before it
+ *       is being watched
+ *   prefetch collect <tag> <seconds> <trace>
+ *       after that long, write that recording's trace (to <trace>~,
+ *       renamed over <trace> once whole)
  *   prefetch replay <trace>
  *       read what the trace names into memory, file by file
  *
@@ -37,7 +38,7 @@
 
 #define OS_VM 0x86
 
-static long vm(long reason, long r2, long r3, long out[4])
+static long vm(long reason, long r2, long r3, long r4, long out[4])
 {
   long r[10];
 
@@ -46,6 +47,7 @@ static long vm(long reason, long r2, long r3, long out[4])
   r[1] = reason;
   r[2] = r2;
   r[3] = r3;
+  r[4] = r4;
   if (riscos_swi(OS_VM | RISCOS_X_BIT, r) & RISCOS_FLAG_V) {
     fprintf(stderr, "prefetch: %s\n", (const char *)(r[0] + 4));
     return -1;
@@ -57,10 +59,15 @@ static long vm(long reason, long r2, long r3, long out[4])
 
 static int record(int seconds)
 {
-  return vm(0, (long)getppid(), (long)seconds * 100, NULL) < 0;
+  long tag = vm(0, (long)getppid(), (long)seconds * 100, 0, NULL);
+
+  if (tag <= 0)
+    return 1;
+  printf("%ld\n", tag);
+  return 0;
 }
 
-static int collect(int seconds, const char *path)
+static int collect(long tag, int seconds, const char *path)
 {
   char  temp[1024];
   long  size;
@@ -68,9 +75,9 @@ static int collect(int seconds, const char *path)
   FILE *f;
 
   sleep((unsigned)seconds);
-  if ((size = vm(1, 0, 0, NULL)) <= 0)
+  if ((size = vm(1, tag, 0, 0, NULL)) <= 0)
     return 1;
-  if ((trace = malloc((size_t)size)) == NULL || vm(1, (long)trace, size, NULL) != size)
+  if ((trace = malloc((size_t)size)) == NULL || vm(1, tag, (long)trace, size, NULL) != size)
     return 1;
   snprintf(temp, sizeof temp, "%s~", path);
   if ((f = fopen(temp, "wb")) == NULL) {
@@ -105,7 +112,7 @@ static int replay(const char *path)
     return 1;
   }
   fclose(f);
-  if (vm(2, (long)trace, size, out) < 0)
+  if (vm(2, (long)trace, size, 0, out) < 0)
     return 1;
   printf("prefetch: %s: %ld files read, %ld passed over, %ld KB from the disc, %ld KB in memory\n",
          path, out[0], out[1], out[2], out[3]);
@@ -116,10 +123,10 @@ int main(int argc, char **argv)
 {
   if (argc == 3 && strcmp(argv[1], "record") == 0)
     return record(atoi(argv[2]));
-  if (argc == 4 && strcmp(argv[1], "collect") == 0)
-    return collect(atoi(argv[2]), argv[3]);
+  if (argc == 5 && strcmp(argv[1], "collect") == 0)
+    return collect(atol(argv[2]), atoi(argv[3]), argv[4]);
   if (argc == 3 && strcmp(argv[1], "replay") == 0)
     return replay(argv[2]);
-  fprintf(stderr, "usage: prefetch record <seconds> | collect <seconds> <trace> | replay <trace>\n");
+  fprintf(stderr, "usage: prefetch record <seconds> | collect <tag> <seconds> <trace> | replay <trace>\n");
   return 2;
 }
