@@ -1,0 +1,604 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* hostshim.c: the SMB server's protocol on this computer, for testing it
+ * against real clients (smbclient) before a board: the SWIs it calls
+ * answered here (OS_VFS over a directory of this computer's, the Users
+ * module's CheckNTLM for one made-up account, the shares list from a
+ * file), and a TCP server on a port of its own handing whole messages to
+ * c.server.  Only for "gmake test"; the module's own c.net and c.module
+ * are what run on RISC OS. */
+
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "kernel.h"
+#include "ntlm.h"
+#include "swis.h"
+#include "vfs.h"
+
+#include "smbmod.h"
+
+static const char *root_dir, *shares_file;
+static const char *test_user = "tester", *test_pass = "secret";
+
+/* --- the module's helpers --------------------------------------------------------------- */
+
+void smb_log(const char *format, ...)
+{
+  va_list ap;
+
+  va_start(ap, format);
+  printf("smb: ");
+  vprintf(format, ap);
+  printf("\n");
+  fflush(stdout);
+  va_end(ap);
+}
+
+unsigned long smb_now_cs(void)
+{
+  struct timespec t;
+
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (unsigned long)t.tv_sec * 100ul + (unsigned long)t.tv_nsec / 10000000ul;
+}
+
+uint64_t smb_filetime_now(void)
+{
+  struct timespec t;
+
+  clock_gettime(CLOCK_REALTIME, &t);
+  return (uint64_t)t.tv_sec * 10000000ull + (uint64_t)t.tv_nsec / 100ull + 116444736000000000ull;
+}
+
+void smb_random(void *out, size_t len)
+{
+  if (getrandom(out, len, 0) != (ssize_t)len)
+    memset(out, 0x5A, len);
+}
+
+void smb_machine_name(char *out, size_t size)
+{
+  snprintf(out, size, "hosttest");
+}
+
+void smb_netbios_name(char *out, size_t size)
+{
+  snprintf(out, size, "HOSTTEST");
+}
+
+void *smb_private_word(void) { return NULL; }
+void wsd_set_announce(bool on) { (void)on; }
+void mdns_set_announce(bool on) { (void)on; }
+void mdns_changed(void) {}
+int _kernel_simd_begin(void) { return -1; }
+void _kernel_simd_end(void) {}
+
+bool smb_net_send(long sock, const void *data, size_t len)
+{
+  const uint8_t *p = data;
+
+  while (len > 0) {
+    ssize_t n = send((int)sock, p, len, MSG_NOSIGNAL);
+    if (n <= 0)
+      return false;
+    p += n;
+    len -= (size_t)n;
+  }
+  return true;
+}
+
+/* --- OS_VFS over a directory -------------------------------------------------------------- */
+
+typedef struct {
+  char path[1024];
+  int  refs;
+} hnode_t;
+
+static _kernel_oserror err;
+
+static _kernel_oserror *fail(int code, const char *text)
+{
+  err.errnum = 0x10000 + 156 * 256 + code;
+  snprintf(err.errmess, sizeof err.errmess, "%s", text);
+  return &err;
+}
+
+static _kernel_oserror *of_errno(void)
+{
+  switch (errno) {
+  case ENOENT:    return fail(0xD6, "Not found");
+  case EEXIST:    return fail(0xC4, "Already exists");
+  case ENOTEMPTY: return fail(0xB4, "Directory not empty");
+  case EACCES: case EPERM: return fail(0xBD, "Access violation");
+  case ENOSPC:    return fail(0xC6, "Disc full");
+  default:        return fail(0xFF, strerror(errno));
+  }
+}
+
+static hnode_t *mk(const char *path)
+{
+  hnode_t *n = calloc(1, sizeof *n);
+
+  snprintf(n->path, sizeof n->path, "%s", path);
+  n->refs = 1;
+  return n;
+}
+
+static void host_name(const char *leaf, char *out, size_t size)
+{
+  size_t n = 0;
+
+  for (; *leaf != '\0' && n + 1 < size; leaf++)
+    out[n++] = *leaf == '/' ? '.' : *leaf == (char)0xA0 ? ' ' : *leaf;
+  out[n] = '\0';
+}
+
+static void riscos_name(const char *host, char *out, size_t size)
+{
+  size_t n = 0;
+
+  for (; *host != '\0' && n + 1 < size; host++)
+    out[n++] = *host == '.' ? '/' : *host == ' ' ? (char)0xA0 : *host;
+  out[n] = '\0';
+}
+
+static void attr_of(const char *path, const struct stat *st, vfs_attr_t *a)
+{
+  const char *leaf = strrchr(path, '/');
+  uint32_t    type;
+
+  memset(a, 0, sizeof *a);
+  a->kind = S_ISDIR(st->st_mode) ? VFS_DIRECTORY : VFS_FILE;
+  a->size = S_ISDIR(st->st_mode) ? 0 : (uint64_t)st->st_size;
+  a->mode = st->st_mode & 07777;
+  a->uid = st->st_uid;
+  a->gid = st->st_gid;
+  a->links = (uint32_t)st->st_nlink;
+  a->mtime = (int64_t)st->st_mtim.tv_sec * 1000000000ll + st->st_mtim.tv_nsec;
+  a->ctime = (int64_t)st->st_ctim.tv_sec * 1000000000ll + st->st_ctim.tv_nsec;
+  a->atime = (int64_t)st->st_atim.tv_sec * 1000000000ll + st->st_atim.tv_nsec;
+  a->have = VFS_ATTR_MODE | VFS_ATTR_OWNER | VFS_ATTR_TIMES | VFS_ATTR_LINKS;
+  if (st->st_mode & 0400) a->access |= VFS_ACCESS_READ;
+  if (st->st_mode & 0200) a->access |= VFS_ACCESS_WRITE;
+  if (st->st_mode & 0004) a->access |= VFS_ACCESS_PUBLIC_READ;
+  type = smb_type_of_name(leaf != NULL ? leaf + 1 : path);
+  a->load = a->kind == VFS_DIRECTORY ? 0xFFFFFD00u : 0xFFF00000u | type << 8;
+}
+
+static int names_of(const char *dir, struct dirent ***list)
+{
+  return scandir(dir, list, NULL, alphasort);
+}
+
+typedef struct { char path[1024]; uint64_t owner, domain; unsigned type; uint64_t s, e; } hlock_t;
+static hlock_t locks[64];
+
+static _kernel_oserror *vfs(long *r)
+{
+  switch ((int)r[0]) {
+  case VFS_FindMount:
+    r[0] = 1;
+    return NULL;
+  case VFS_ReleaseMount:
+  case VFS_ReleaseNode:
+    if (r[0] == VFS_ReleaseNode && r[1] != 0) {
+      hnode_t *n = (hnode_t *)r[1];
+      if (--n->refs == 0)
+        free(n);
+    }
+    return NULL;
+  case VFS_MountInfo:
+    r[3] = (long)mk(root_dir);
+    return NULL;
+  case VFS_HoldNode:
+    ((hnode_t *)r[1])->refs++;
+    return NULL;
+  case VFS_Lookup: {
+    hnode_t        *d = (hnode_t *)r[1];
+    char            want[600];
+    struct dirent **list;
+    int             n = names_of(d->path, &list);
+    r[0] = 0;
+    host_name((const char *)r[2], want, sizeof want);
+    for (int i = 0; i < n; i++) {
+      if (r[0] == 0 && strcasecmp(list[i]->d_name, want) == 0 && strcmp(want, ".") != 0 &&
+          strcmp(want, "..") != 0) {
+        char p[1100];
+        snprintf(p, sizeof p, "%s/%s", d->path, list[i]->d_name);
+        r[0] = (long)mk(p);
+      }
+      free(list[i]);
+    }
+    if (n >= 0)
+      free(list);
+    return r[0] != 0 ? NULL : fail(0xD6, "Not found");
+  }
+  case VFS_GetAttr: {
+    hnode_t    *d = (hnode_t *)r[1];
+    struct stat st;
+    if (stat(d->path, &st) != 0)
+      return of_errno();
+    attr_of(d->path, &st, (vfs_attr_t *)r[2]);
+    return NULL;
+  }
+  case VFS_SetAttr: {
+    hnode_t          *d = (hnode_t *)r[1];
+    const vfs_attr_t *a = (const vfs_attr_t *)r[2];
+    if (a->have & VFS_ATTR_OWNER)
+      (void)!chown(d->path, a->uid, a->gid);
+    if (a->have & VFS_ATTR_MODE)
+      chmod(d->path, a->mode);
+    else {
+      struct stat st;
+      if (stat(d->path, &st) == 0)
+        chmod(d->path, (st.st_mode & ~0200u) | ((a->access & VFS_ACCESS_WRITE) ? 0200u : 0));
+    }
+    if (a->have & VFS_ATTR_TIMES) {
+      struct timespec t[2] = { { a->atime / 1000000000, a->atime % 1000000000 },
+                               { a->mtime / 1000000000, a->mtime % 1000000000 } };
+      utimensat(AT_FDCWD, d->path, t, 0);
+    }
+    return NULL;
+  }
+  case VFS_Create: {
+    hnode_t          *d = (hnode_t *)r[1];
+    const vfs_attr_t *a = (const vfs_attr_t *)r[3];
+    char              p[1100], h[600];
+    host_name((const char *)r[2], h, sizeof h);
+    snprintf(p, sizeof p, "%s/%s", d->path, h);
+    if (a->kind == VFS_DIRECTORY) {
+      if (mkdir(p, 0755) != 0)
+        return of_errno();
+    } else {
+      int fd = open(p, O_CREAT | O_EXCL | O_WRONLY, 0644);
+      if (fd < 0)
+        return of_errno();
+      close(fd);
+    }
+    r[0] = (long)mk(p);
+    return NULL;
+  }
+  case VFS_Remove: {
+    hnode_t *d = (hnode_t *)r[1];
+    char     p[1100], h[600];
+    host_name((const char *)r[2], h, sizeof h);
+    snprintf(p, sizeof p, "%s/%s", d->path, h);
+    if (remove(p) != 0)
+      return of_errno();
+    return NULL;
+  }
+  case VFS_Rename: {
+    char a[1100], b[1100], h1[600], h2[600];
+    host_name((const char *)r[2], h1, sizeof h1);
+    host_name((const char *)r[4], h2, sizeof h2);
+    snprintf(a, sizeof a, "%s/%s", ((hnode_t *)r[1])->path, h1);
+    snprintf(b, sizeof b, "%s/%s", ((hnode_t *)r[3])->path, h2);
+    if (rename(a, b) != 0)
+      return of_errno();
+    return NULL;
+  }
+  case VFS_ReadDir: {
+    hnode_t        *d = (hnode_t *)r[1];
+    vfs_entry_t    *e = (vfs_entry_t *)r[3];
+    struct dirent **list;
+    int             n = names_of(d->path, &list), k = 0;
+    long            want = r[2];
+    r[0] = 0;
+    for (int i = 0; i < n; i++) {
+      if (strcmp(list[i]->d_name, ".") != 0 && strcmp(list[i]->d_name, "..") != 0) {
+        if (k == want && r[0] == 0) {
+          char        p[1100];
+          struct stat st;
+          snprintf(p, sizeof p, "%s/%s", d->path, list[i]->d_name);
+          if (stat(p, &st) == 0) {
+            attr_of(p, &st, &e->attr);
+            riscos_name(list[i]->d_name, e->name, sizeof e->name);
+            r[0] = 1;
+            r[2] = k + 1;
+          }
+        }
+        k++;
+      }
+      free(list[i]);
+    }
+    if (n >= 0)
+      free(list);
+    return NULL;
+  }
+  case VFS_Open: {
+    hnode_t *d = (hnode_t *)r[1];
+    int      fd = open(d->path, (r[2] & VFS_OPEN_WRITE) ? O_RDWR : O_RDONLY);
+    if (fd < 0)
+      return of_errno();
+    r[0] = fd + 1;
+    return NULL;
+  }
+  case VFS_Close:
+    close((int)r[1] - 1);
+    return NULL;
+  case VFS_Read: {
+    ssize_t n = pread((int)r[1] - 1, (void *)r[3], (size_t)r[4], (off_t)r[2]);
+    if (n < 0)
+      return of_errno();
+    r[4] = n;
+    return NULL;
+  }
+  case VFS_Write:
+    if (pwrite((int)r[1] - 1, (void *)r[3], (size_t)r[4], (off_t)r[2]) != r[4])
+      return of_errno();
+    return NULL;
+  case VFS_SetExtent:
+    if (ftruncate((int)r[1] - 1, (off_t)r[2]) != 0)
+      return of_errno();
+    return NULL;
+  case VFS_Sync:
+    fsync((int)r[1] - 1);
+    return NULL;
+  case VFS_NodeMount:
+    r[0] = 1;
+    return NULL;
+  case VFS_Space: {
+    struct statvfs s;
+    if (statvfs(root_dir, &s) == 0) {
+      r[2] = (long)(s.f_bavail * s.f_frsize);
+      r[3] = (long)(s.f_blocks * s.f_frsize);
+    }
+    return NULL;
+  }
+  case VFS_Lock: {
+    hnode_t *d = (hnode_t *)r[1];
+    if (r[2] == VFS_LOCK_RELEASE) {
+      for (int i = 0; i < 64; i++)
+        if (locks[i].path[0] && locks[i].owner == (uint64_t)r[6] && strcmp(locks[i].path, d->path) == 0)
+          locks[i].path[0] = 0;
+      return NULL;
+    }
+    if (r[2] == VFS_LOCK_SET) {
+      uint64_t s = (uint64_t)r[4], e = (uint64_t)r[5];
+      if (r[3] == VFS_LOCK_UNLOCK) {
+        for (int i = 0; i < 64; i++)
+          if (locks[i].path[0] && locks[i].owner == (uint64_t)r[6] && locks[i].s == s &&
+              strcmp(locks[i].path, d->path) == 0)
+            locks[i].path[0] = 0;
+        return NULL;
+      }
+      for (int i = 0; i < 64; i++)
+        if (locks[i].path[0] && locks[i].owner != (uint64_t)r[6] &&
+            strcmp(locks[i].path, d->path) == 0 && locks[i].s <= e && s <= locks[i].e &&
+            (locks[i].type == 1 || r[3] == 1)) {
+          err.errnum = 0x4DC;
+          snprintf(err.errmess, sizeof err.errmess, "Locked");
+          return &err;
+        }
+      for (int i = 0; i < 64; i++)
+        if (!locks[i].path[0]) {
+          snprintf(locks[i].path, sizeof locks[i].path, "%s", d->path);
+          locks[i].owner = (uint64_t)r[6];
+          locks[i].type = (unsigned)r[3];
+          locks[i].s = s;
+          locks[i].e = e;
+          break;
+        }
+    }
+    return NULL;
+  }
+  }
+  return fail(0xFF, "OS_VFS reason not in the host shim");
+}
+
+/* --- the other SWIs ------------------------------------------------------------------------- */
+
+static _kernel_oserror *swi(int number, long *r)
+{
+  switch (number) {
+  case OS_VFS:
+    return vfs(r);
+  case OS_File: {
+    FILE *f = fopen(shares_file, "rb");
+    long  n;
+    if (f == NULL)
+      return fail(0xD6, "Not found");
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    if (r[0] == 17) {
+      r[0] = 1;
+      r[4] = n;
+    } else if (r[0] == 16) {
+      fseek(f, 0, SEEK_SET);
+      if (fread((void *)r[2], 1, (size_t)n, f) != (size_t)n) {}
+    }
+    fclose(f);
+    return NULL;
+  }
+  case 0x81E08: {                             /* Users_Enumerate */
+    uint8_t *b = (uint8_t *)r[1];
+    if (r[0] != 0) {
+      r[0] = -1;
+      return NULL;
+    }
+    memset(b, 0, (size_t)r[2]);
+    put32(b, (uint32_t)getuid());
+    put32(b + 4, (uint32_t)getgid());
+    snprintf((char *)b + 12, 33, "%s", test_user);
+    r[0] = 1;
+    return NULL;
+  }
+  case 0x81E13: {                             /* Users_CheckNTLM */
+    uint8_t h[16], key[16];
+    char    lower[64];
+    size_t  i;
+    for (i = 0; i + 1 < sizeof lower && ((const char *)r[0])[i] != '\0'; i++) {
+      char c = ((const char *)r[0])[i];
+      lower[i] = c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
+    }
+    lower[i] = '\0';
+    ntlm_nt_hash(test_pass, h);
+    if (strcmp(lower, test_user) != 0 ||
+        !ntlm_v2_check(h, lower, (const char *)r[1], (const uint8_t *)r[2], (const uint8_t *)r[3],
+                       (size_t)r[4], key)) {
+      err.errnum = 0x806508;
+      snprintf(err.errmess, sizeof err.errmess, "Wrong password");
+      return &err;
+    }
+    memcpy((void *)r[5], key, 16);
+    r[0] = getuid();
+    r[1] = getgid();
+    r[2] = 0;
+    put32((uint8_t *)r[6], (uint32_t)getgid());
+    r[4] = 1;
+    return NULL;
+  }
+  }
+  return fail(0xFF, "SWI not in the host shim");
+}
+
+_kernel_oserror *_swix(int number, unsigned int mask, ...)
+{
+  long             r[10] = { 0 };
+  long            *out[10] = { 0 };
+  va_list          ap;
+  _kernel_oserror *e;
+
+  va_start(ap, mask);
+  for (int i = 0; i < 10; i++)
+    if (mask & (1u << i))
+      r[i] = va_arg(ap, long);
+  for (int i = 0; i < 10; i++)
+    if (mask & (1u << (31 - i)))
+      out[i] = va_arg(ap, long *);
+  va_end(ap);
+  e = swi(number, r);
+  if (e == NULL)
+    for (int i = 0; i < 10; i++)
+      if (out[i] != NULL)
+        *out[i] = r[i];
+  return e;
+}
+
+/* --- the TCP server ------------------------------------------------------------------------------ */
+
+typedef struct {
+  int         fd;
+  smb_conn_t *c;
+  uint8_t    *in;
+  size_t      have;
+} hconn_t;
+
+int main(int argc, char *argv[])
+{
+  int                port, ls, one = 1;
+  struct sockaddr_in sa;
+  hconn_t            hc[16];
+
+  if (argc < 4) {
+    fprintf(stderr, "smb-host <port> <directory> <shares file>\n");
+    return 1;
+  }
+  port = atoi(argv[1]);
+  root_dir = argv[2];
+  shares_file = argv[3];
+  printf("server on: %d\n", smb_server_load());
+  ls = socket(AF_INET, SOCK_STREAM, 0);
+  setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  memset(&sa, 0, sizeof sa);
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons((uint16_t)port);
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (bind(ls, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(ls, 4) != 0) {
+    perror("bind");
+    return 1;
+  }
+  memset(hc, 0, sizeof hc);
+  for (int i = 0; i < 16; i++)
+    hc[i].fd = -1;
+  for (;;) {
+    struct pollfd p[17];
+    int           n = 0, map[17];
+    p[n].fd = ls;
+    p[n].events = POLLIN;
+    map[n++] = -1;
+    for (int i = 0; i < 16; i++)
+      if (hc[i].fd >= 0) {
+        p[n].fd = hc[i].fd;
+        p[n].events = POLLIN;
+        map[n++] = i;
+      }
+    if (poll(p, (nfds_t)n, 1000) < 0)
+      continue;
+    smb_server_tick();
+    for (int k = 0; k < n; k++) {
+      if (!(p[k].revents & (POLLIN | POLLHUP | POLLERR)))
+        continue;
+      if (map[k] < 0) {
+        int fd = accept(ls, NULL, NULL);
+        for (int i = 0; i < 16 && fd >= 0; i++)
+          if (hc[i].fd < 0) {
+            hc[i].fd = fd;
+            hc[i].c = smb_server_open(fd, 0x7F000001u);
+            hc[i].in = malloc(SMB_MSG_MOST + 8);
+            hc[i].have = 0;
+            fd = -1;
+          }
+        if (fd >= 0)
+          close(fd);
+      } else {
+        hconn_t *h = &hc[map[k]];
+        ssize_t  got = recv(h->fd, h->in + h->have, SMB_MSG_MOST + 8 - h->have, 0);
+        bool     ok = got > 0;
+        if (ok)
+          h->have += (size_t)got;
+        while (ok && h->have >= 4) {
+          size_t len = (size_t)h->in[1] << 16 | (size_t)h->in[2] << 8 | h->in[3];
+          if (h->in[0] != 0 || len > SMB_MSG_MOST) {
+            ok = false;
+            break;
+          }
+          if (h->have < 4 + len)
+            break;
+          ok = smb_server_input(h->c, h->in + 4, len);
+          memmove(h->in, h->in + 4 + len, h->have - 4 - len);
+          h->have -= 4 + len;
+        }
+        if (!ok) {
+          smb_server_close(h->c);
+          close(h->fd);
+          free(h->in);
+          h->fd = -1;
+          printf("connection closed\n");
+        }
+      }
+    }
+  }
+}

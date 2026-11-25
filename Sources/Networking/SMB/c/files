@@ -1,0 +1,1741 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* files.c: the SMB server's file operations ([MS-SMB2] 2.2.13 to 2.2.40,
+ * [MS-FSCC] for the information classes): CREATE, CLOSE, FLUSH, READ,
+ * WRITE, LOCK, IOCTL, QUERY_DIRECTORY, QUERY_INFO and SET_INFO.
+ *
+ * Every object is reached through the kernel's VFS (OS_VFS) as a front
+ * end, as the NFS server reaches them: the worker has no task and is root
+ * to the kernel, so this file checks each request against the account the
+ * session acts as (the object's mode as POSIX checks it, the RISC OS
+ * locked bit, the share's read only), and a new object is given that
+ * account as its owner (account-files-owned-by-account), or the share's
+ * owner where the share's map says so.  Names carry their type as ,xxx
+ * (c.names).  Byte-range locks are the kernel's (OS_VFS 59, VFS_Lock),
+ * shared with local programs' POSIX locks, each open its own lock owner.
+ * No oplocks or leases are granted, so clients do not cache what others
+ * may change.  Alternate data streams are not offered (no
+ * FILE_NAMED_STREAMS), so clients do not ask for them. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "vfs.h"
+
+#include "smbmod.h"
+#include "srv.h"
+
+#define LOCK_DOMAIN 0x534D4232u            /* "SMB2": this module's lock owners */
+
+/* DesiredAccess bits ([MS-SMB2] 2.2.13.1). */
+#define A_READ_DATA    0x00000001u
+#define A_WRITE_DATA   0x00000002u
+#define A_APPEND_DATA  0x00000004u
+#define A_READ_EA      0x00000008u
+#define A_WRITE_EA     0x00000010u
+#define A_EXECUTE      0x00000020u
+#define A_DELETE_CHILD 0x00000040u
+#define A_READ_ATTR    0x00000080u
+#define A_WRITE_ATTR   0x00000100u
+#define A_DELETE       0x00010000u
+#define A_READ_CONTROL 0x00020000u
+#define A_WRITE_DAC    0x00040000u
+#define A_WRITE_OWNER  0x00080000u
+#define A_SYNCHRONIZE  0x00100000u
+#define A_MAXIMUM      0x02000000u
+#define A_GENERIC_ALL  0x10000000u
+#define A_GENERIC_EXEC 0x20000000u
+#define A_GENERIC_WRITE 0x40000000u
+#define A_GENERIC_READ 0x80000000u
+#define A_ALL_READ     (A_READ_DATA | A_READ_EA | A_EXECUTE | A_READ_ATTR | A_READ_CONTROL | A_SYNCHRONIZE)
+#define A_ALL_WRITE    (A_WRITE_DATA | A_APPEND_DATA | A_WRITE_EA | A_WRITE_ATTR | A_DELETE_CHILD | \
+                        A_DELETE | A_WRITE_DAC | A_WRITE_OWNER)
+#define A_WRITING      (A_WRITE_DATA | A_APPEND_DATA)
+
+/* File attributes ([MS-FSCC] 2.6). */
+#define FA_READONLY  0x01u
+#define FA_HIDDEN    0x02u
+#define FA_DIRECTORY 0x10u
+#define FA_ARCHIVE   0x20u
+#define FA_NORMAL    0x80u
+
+#define FT_EPOCH 116444736000000000ull     /* 1970 in FILETIME */
+
+typedef struct {
+  bool          used;
+  uint32_t      gen;
+  smb_conn_t   *conn;
+  uint64_t      sess;
+  uint32_t      tree;
+  long          node, parent;              /* counted; parent 0 for a share's root */
+  char          leaf[VFS_NAME_MAX + 1];
+  long          file;
+  bool          file_write;
+  uint32_t      access;
+  bool          dir, del, ipc, locks;
+  rpc_pipe_t    pipe;
+  uint64_t      dir_index;
+  int           dir_dots;                  /* "." and ".." given */
+  bool          dir_end, dir_started;
+  char          pattern[256];
+  char          path[512];                 /* as the client named it, UTF-8, for the log */
+  unsigned long used_at;
+} open_t;
+
+static open_t *opens;
+static uint32_t gen_next = 1;
+
+/* --- helpers -------------------------------------------------------------------------- */
+
+static uint32_t status_of(const _kernel_oserror *e)
+{
+  if (e == NULL)
+    return ST_OK;
+  switch (e->errnum & 0xFFu) {
+  case 0xD6: case 0xD4: return ST_OBJECT_NAME_NOT_FOUND;
+  case 0xBD: case 0xC3: return ST_ACCESS_DENIED;
+  case 0xC2:            return ST_SHARING_VIOLATION;     /* open elsewhere for update */
+  case 0xB4:            return ST_DIRECTORY_NOT_EMPTY;
+  case 0xC4:            return ST_OBJECT_NAME_COLLISION;
+  case 0xC6: case 0x99: return ST_DISK_FULL;
+  case 0xC1: case 0xC9: return ST_MEDIA_WRITE_PROTECTED;
+  case 0xCC: case 0xFD: return ST_OBJECT_NAME_INVALID;
+  case 0xB0:            return ST_NOT_SAME_DEVICE;
+  case 0xB7:            return ST_FILE_IS_A_DIRECTORY;
+  case 0xD5:            return ST_NETWORK_NAME_DELETED;
+  case 0x6D: case 0x6E: return ST_ACCESS_DENIED;
+  case 0xDC:            return ST_LOCK_NOT_GRANTED;      /* &4DC, another's lock */
+  default:              return ST_IO_DEVICE_ERROR;
+  }
+}
+
+static _kernel_oserror *get_attr(long node, vfs_attr_t *a)
+{
+  memset(a, 0, sizeof *a);
+  return _swix(OS_VFS, _INR(0, 2), (long)VFS_GetAttr, node, a);
+}
+
+static void hold(long node)
+{
+  if (node != 0)
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_HoldNode, node);
+}
+
+/* POSIX's check of want (4 read, 2 write, 1 search) on an object. */
+static bool may(const vfs_attr_t *a, const who_t *w, unsigned want)
+{
+  unsigned bits;
+  bool     group = false;
+
+  if (w->uid == a->uid)
+    bits = a->mode >> 6 & 7u;
+  else {
+    for (uint32_t i = 0; i < w->ngroups; i++)
+      group = group || w->groups[i] == a->gid;
+    bits = group ? a->mode >> 3 & 7u : a->mode & 7u;
+  }
+  return (bits & want) == want;
+}
+
+static bool typed(const vfs_attr_t *a)
+{
+  return (a->load & 0xFFF00000u) == 0xFFF00000u;
+}
+
+static int64_t mtime_of(const vfs_attr_t *a)
+{
+  if (a->mtime != 0)
+    return a->mtime;
+  if (typed(a)) {
+    uint64_t cs = (uint64_t)(a->load & 0xFFu) << 32 | a->exec;
+    return ((int64_t)cs - 220898880000ll) * 10000000ll;
+  }
+  return 0;
+}
+
+static uint64_t ft_of(int64_t ns)
+{
+  return ns <= 0 ? FT_EPOCH : (uint64_t)(ns / 100) + FT_EPOCH;
+}
+
+static int64_t ns_of_ft(uint64_t ft)
+{
+  return ft <= FT_EPOCH ? 0 : (int64_t)(ft - FT_EPOCH) * 100;
+}
+
+static int64_t now_ns(void)
+{
+  return ns_of_ft(smb_filetime_now());
+}
+
+static void stamp(vfs_attr_t *a, int64_t ns)
+{
+  uint64_t cs = (uint64_t)(ns / 10000000ll + 220898880000ll);
+
+  if (typed(a)) {
+    a->load = (a->load & 0xFFFFFF00u) | (uint32_t)(cs >> 32 & 0xFFu);
+    a->exec = (uint32_t)cs;
+  }
+  a->mtime = ns;
+  a->have |= VFS_ATTR_TIMES;
+}
+
+typedef struct {
+  uint64_t created, accessed, written, changed, alloc, eof, id;
+  uint32_t attrs, links;
+  bool     dir;
+} info_t;
+
+static uint64_t hash_path(const char *a, const char *b)
+{
+  uint64_t h = 1469598103934665603ull;
+
+  for (; *a != '\0'; a++)
+    h = (h ^ (uint8_t)(*a >= 'A' && *a <= 'Z' ? *a + 32 : *a)) * 1099511628211ull;
+  h = (h ^ '.') * 1099511628211ull;
+  for (; b != NULL && *b != '\0'; b++)
+    h = (h ^ (uint8_t)(*b >= 'A' && *b <= 'Z' ? *b + 32 : *b)) * 1099511628211ull;
+  return h & 0x7FFFFFFFFFFFFFFFull;
+}
+
+static void info_of(const vfs_attr_t *a, bool hidden, uint64_t id, info_t *i)
+{
+  int64_t m = mtime_of(a);
+
+  memset(i, 0, sizeof *i);
+  i->dir = a->kind == VFS_DIRECTORY;
+  i->written = ft_of(m);
+  i->changed = ft_of(a->ctime != 0 ? a->ctime : m);
+  i->accessed = ft_of(a->atime != 0 ? a->atime : m);
+  i->created = i->changed < i->written ? i->changed : i->written;
+  i->eof = i->dir ? 0 : a->size;
+  i->alloc = i->dir ? 0 : (a->size + 4095u) & ~(uint64_t)4095u;
+  i->links = a->links != 0 ? a->links : 1;
+  i->id = id;
+  i->attrs = i->dir ? FA_DIRECTORY : FA_ARCHIVE;
+  if (!i->dir && (a->access & VFS_ACCESS_WRITE) == 0)
+    i->attrs |= FA_READONLY;
+  if (hidden)
+    i->attrs |= FA_HIDDEN;
+}
+
+/* --- opens ------------------------------------------------------------------------------ */
+
+static bool table(void)
+{
+  if (opens == NULL)
+    opens = calloc(OPENS, sizeof *opens);
+  return opens != NULL;
+}
+
+static uint64_t id_of(const open_t *o)
+{
+  return (uint64_t)o->gen << 32 | (uint64_t)(o - opens);
+}
+
+static void put_id(uint8_t *p, const open_t *o)
+{
+  put64(p, id_of(o));
+  put64(p + 8, id_of(o));
+}
+
+/* The open a FileId names, for this request's session and tree. */
+static open_t *open_of(req_t *q, const uint8_t *fid)
+{
+  uint64_t v = le64(fid + 8), index;
+  open_t  *o;
+
+  if (le64(fid) == ~(uint64_t)0 && v == ~(uint64_t)0)
+    v = *q->last_file;
+  index = v & 0xFFFFFFFFu;
+  if (opens == NULL || index >= OPENS)
+    return NULL;
+  o = &opens[index];
+  if (!o->used || o->gen != (uint32_t)(v >> 32) || o->conn != q->conn ||
+      o->sess != q->sess->id || (q->tree != NULL && o->tree != q->tree->id))
+    return NULL;
+  o->used_at = smb_now_cs();
+  return o;
+}
+
+static void close_file(open_t *o)
+{
+  if (o->file != 0) {
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_Close, o->file);
+    o->file = 0;
+  }
+}
+
+static _kernel_oserror *file_of(open_t *o, bool write, long *file)
+{
+  _kernel_oserror *e;
+  long             f = 0;
+
+  if (o->file != 0 && (o->file_write || !write)) {
+    *file = o->file;
+    return NULL;
+  }
+  close_file(o);
+  if ((e = _swix(OS_VFS, _INR(0, 3) | _OUT(0), (long)VFS_Open, o->node,
+                 (long)(write ? VFS_OPEN_READ | VFS_OPEN_WRITE : VFS_OPEN_READ), 0L, &f)) != NULL)
+    return e;
+  o->file = f;
+  o->file_write = write;
+  *file = f;
+  return NULL;
+}
+
+static void release_locks(open_t *o)
+{
+  if (o->locks) {
+    (void)_swix(OS_VFS, _INR(0, 7), (long)VFS_Lock, o->node, (long)VFS_LOCK_RELEASE, 0L, 0L, 0L,
+                (long)id_of(o), (long)LOCK_DOMAIN);
+    o->locks = false;
+  }
+}
+
+/* The open let go of: its locks, its file, and if it was to be deleted
+ * on close, the object. */
+static void drop(open_t *o)
+{
+  if (!o->used)
+    return;
+  release_locks(o);
+  close_file(o);
+  if (o->ipc)
+    smb_rpc_free(&o->pipe);
+  if (o->del && o->parent != 0) {
+    long             node = o->node;
+    _kernel_oserror *e;
+    bool             other = false;
+    for (unsigned i = 0; i < OPENS; i++)
+      if (opens[i].used && &opens[i] != o && opens[i].node == node)
+        other = true;
+    if (!other) {
+      srv_release(node);
+      o->node = 0;
+      e = _swix(OS_VFS, _INR(0, 3), (long)VFS_Remove, o->parent, o->leaf, 0L);
+      smb_log("%s %s by %s%s%s", o->dir ? "directory" : "file", o->path, o->conn->from,
+              e != NULL ? " not deleted: " : " deleted", e != NULL ? e->errmess : "");
+    } else {
+      /* Still open by another of ours: that one deletes it at its close. */
+      for (unsigned i = 0; i < OPENS; i++)
+        if (opens[i].used && &opens[i] != o && opens[i].node == node && !opens[i].del) {
+          opens[i].del = true;
+          break;
+        }
+    }
+  }
+  srv_release(o->node);
+  srv_release(o->parent);
+  memset(o, 0, sizeof *o);
+}
+
+void files_close_tree(smb_conn_t *c, uint64_t sess, uint32_t tree)
+{
+  for (unsigned i = 0; opens != NULL && i < OPENS; i++)
+    if (opens[i].used && opens[i].conn == c && opens[i].sess == sess &&
+        (tree == 0 || opens[i].tree == tree))
+      drop(&opens[i]);
+}
+
+void files_close_conn(smb_conn_t *c)
+{
+  for (unsigned i = 0; opens != NULL && i < OPENS; i++)
+    if (opens[i].used && opens[i].conn == c)
+      drop(&opens[i]);
+}
+
+void files_close_all(void)
+{
+  for (unsigned i = 0; opens != NULL && i < OPENS; i++)
+    if (opens[i].used)
+      drop(&opens[i]);
+}
+
+unsigned files_open_count(void)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; opens != NULL && i < OPENS; i++)
+    n += opens[i].used;
+  return n;
+}
+
+void files_tick(void)
+{
+  unsigned long now = smb_now_cs();
+
+  /* A file's VFS handle not used for 5 s is closed (opened again when
+   * next wanted), so that local programs may open it for update. */
+  for (unsigned i = 0; opens != NULL && i < OPENS; i++)
+    if (opens[i].used && opens[i].file != 0 && now - opens[i].used_at > 500 && !opens[i].locks)
+      close_file(&opens[i]);
+}
+
+/* --- names to nodes ---------------------------------------------------------------------- */
+
+/* One component (UTF-16) in dir: its node (counted) or 0, and the leaf. */
+static uint32_t lookup(long dir, const uint8_t *u16, size_t bytes, long *node, char *leaf,
+                       size_t size, uint32_t *type, bool *was_typed)
+{
+  _kernel_oserror *e;
+
+  *node = 0;
+  if (!smb_name_from_wire(u16, bytes, leaf, size, type, was_typed))
+    return ST_OBJECT_NAME_INVALID;
+  e = _swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_Lookup, dir, leaf, node);
+  if ((e != NULL || *node == 0) && *was_typed) {
+    /* A RISC OS name with a comma of its own. */
+    char whole[VFS_NAME_MAX + 8];
+    size_t n = 0;
+    for (size_t i = 0; i + 1 < bytes && n + 1 < sizeof whole; i += 2) {
+      char c = (char)u16[i];
+      whole[n++] = c == '.' ? '/' : c == ' ' ? (char)0xA0 : c;
+    }
+    whole[n] = '\0';
+    if (_swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_Lookup, dir, whole, node) == NULL &&
+        *node != 0) {
+      snprintf(leaf, size, "%s", whole);
+      *was_typed = false;
+      e = NULL;
+    }
+  }
+  if (e != NULL && (e->errnum & 0xFF) != 0xD6)
+    return status_of(e);
+  return ST_OK;
+}
+
+/* A path from the share's root (UTF-16, '\' between components): the
+ * object's node (0 if it is not there), its directory's (counted, 0 for
+ * the root itself) and its leaf; the status if a directory on the way is
+ * missing or a name cannot be held. */
+static uint32_t resolve(req_t *q, const uint8_t *u16, size_t bytes, long *node, long *parent,
+                        char *leaf, size_t size, uint32_t *type, bool *was_typed)
+{
+  long   dir = q->tree->root;
+  size_t at = 0;
+
+  *node = *parent = 0;
+  *type = 0xFFD;
+  *was_typed = false;
+  leaf[0] = '\0';
+  while (at + 1 < bytes && le16(u16 + at) == '\\')
+    at += 2;
+  if (at >= bytes) {
+    hold(dir);
+    *node = dir;
+    return ST_OK;
+  }
+  hold(dir);
+  for (;;) {
+    size_t   end = at, clen;
+    long     next = 0;
+    uint32_t st;
+    bool     last;
+    while (end + 1 < bytes && le16(u16 + end) != '\\')
+      end += 2;
+    clen = end - at;
+    last = end + 1 >= bytes;
+    if (!last) {
+      size_t rest = end;
+      while (rest + 1 < bytes && le16(u16 + rest) == '\\')
+        rest += 2;
+      last = rest >= bytes;
+    }
+    /* A stream name: the default stream is the file; others are not held. */
+    for (size_t i = at; i + 1 < at + clen; i += 2)
+      if (le16(u16 + i) == ':') {
+        static const char data[] = "::$DATA";
+        bool is_data = at + clen - i == 14;
+        for (size_t k = 0; is_data && k < 7; k++) {
+          uint16_t c = le16(u16 + i + 2 * k);
+          is_data = (c >= 'a' && c <= 'z' ? c - 32 : c) == (uint16_t)data[k];
+        }
+        if (!is_data) {
+          srv_release(dir);
+          return ST_OBJECT_NAME_NOT_FOUND;
+        }
+        clen = i - at;
+        break;
+      }
+    if (clen == 2 && le16(u16 + at) == '.') {
+      at = end + 2;
+      if (last) {
+        *node = dir;
+        return ST_OK;
+      }
+      continue;
+    }
+    if (clen == 4 && le16(u16 + at) == '.' && le16(u16 + at + 2) == '.') {
+      srv_release(dir);
+      return ST_OBJECT_NAME_INVALID;
+    }
+    st = lookup(dir, u16 + at, clen, &next, leaf, size, type, was_typed);
+    if (st != ST_OK) {
+      srv_release(dir);
+      return st;
+    }
+    if (last) {
+      *node = next;
+      *parent = dir;
+      return ST_OK;
+    }
+    srv_release(dir);
+    if (next == 0)
+      return ST_OBJECT_PATH_NOT_FOUND;
+    dir = next;
+    at = end;
+    while (at + 1 < bytes && le16(u16 + at) == '\\')
+      at += 2;
+  }
+}
+
+/* --- CREATE -------------------------------------------------------------------------------- */
+
+static uint32_t maximal(const vfs_attr_t *a, const who_t *w, const tree_t *t, const vfs_attr_t *pa)
+{
+  uint32_t m = A_READ_ATTR | A_READ_CONTROL | A_SYNCHRONIZE | A_READ_EA;
+
+  if (may(a, w, 4))
+    m |= A_READ_DATA;
+  if (may(a, w, 1) || a->kind == VFS_DIRECTORY)
+    m |= A_EXECUTE;
+  if (!t->readonly && (a->access & VFS_ACCESS_LOCKED) == 0) {
+    if (may(a, w, 2))
+      m |= A_WRITE_DATA | A_APPEND_DATA | A_WRITE_EA | A_DELETE_CHILD;
+    if (w->uid == a->uid || may(a, w, 2))
+      m |= A_WRITE_ATTR;
+    if (pa == NULL || may(pa, w, 3))
+      m |= A_DELETE;
+  }
+  return m;
+}
+
+static uint32_t want_of(uint32_t desired, uint32_t max)
+{
+  uint32_t want = desired & 0x001F01FFu;
+
+  if (desired & A_MAXIMUM)
+    return max;
+  if (desired & (A_GENERIC_ALL | A_GENERIC_READ))
+    want |= A_ALL_READ;
+  if (desired & (A_GENERIC_ALL | A_GENERIC_WRITE))
+    want |= A_WRITE_DATA | A_APPEND_DATA | A_WRITE_EA | A_WRITE_ATTR;
+  if (desired & A_GENERIC_ALL)
+    want |= A_DELETE | A_DELETE_CHILD;
+  if (desired & A_GENERIC_EXEC)
+    want |= A_EXECUTE | A_READ_ATTR | A_SYNCHRONIZE;
+  return want;
+}
+
+/* A create context answered ([MS-SMB2] 2.2.14.2): into out at o (8-byte
+ * aligned), the previous one's Next set; o's new value. */
+static size_t context(uint8_t *out, size_t o, size_t *prev, const char *name, const uint8_t *data,
+                      size_t dlen)
+{
+  o = (o + 7) & ~(size_t)7;
+  if (*prev != (size_t)-1)
+    put32(out + *prev, (uint32_t)(o - *prev));
+  memset(out + o, 0, 24 + dlen);
+  put16(out + o + 4, 16);
+  put16(out + o + 6, 4);
+  put16(out + o + 10, 24);
+  put32(out + o + 12, (uint32_t)dlen);
+  memcpy(out + o + 16, name, 4);
+  memcpy(out + o + 24, data, dlen);
+  *prev = o;
+  return o + 24 + dlen;
+}
+
+static open_t *new_open(req_t *q)
+{
+  if (!table())
+    return NULL;
+  for (unsigned i = 0; i < OPENS; i++)
+    if (!opens[i].used) {
+      open_t *o = &opens[i];
+      memset(o, 0, sizeof *o);
+      o->used = true;
+      o->gen = gen_next++;
+      if (gen_next == 0 || gen_next == 0xFFFFFFFFu)
+        gen_next = 1;
+      o->conn = q->conn;
+      o->sess = q->sess->id;
+      o->tree = q->tree->id;
+      o->used_at = smb_now_cs();
+      return o;
+    }
+  return NULL;
+}
+
+static void create_reply(req_t *q, open_t *o, uint32_t action, const info_t *i, bool mxac,
+                         uint32_t max, bool qfid)
+{
+  uint8_t *r = q->out;
+  size_t   o2 = 88, prev = (size_t)-1, start;
+
+  memset(r, 0, 88);
+  put16(r, 89);
+  put32(r + 4, action);
+  put64(r + 8, i->created);
+  put64(r + 16, i->accessed);
+  put64(r + 24, i->written);
+  put64(r + 32, i->changed);
+  put64(r + 40, i->alloc);
+  put64(r + 48, i->eof);
+  put32(r + 56, i->attrs);
+  put_id(r + 64, o);
+  start = o2;
+  if (mxac) {
+    uint8_t d[8];
+    put32(d, 0);
+    put32(d + 4, max);
+    o2 = context(r, o2, &prev, "MxAc", d, 8);
+  }
+  if (qfid) {
+    uint8_t d[32];
+    memset(d, 0, sizeof d);
+    put64(d, i->id);
+    put64(d + 8, (uint64_t)q->tree->share + 1);
+    o2 = context(r, o2, &prev, "QFid", d, 32);
+  }
+  if (o2 > start) {
+    put32(r + 80, 64 + (uint32_t)start);
+    put32(r + 84, (uint32_t)(o2 - start));
+  }
+  q->olen = o2;
+  *q->last_file = id_of(o);
+}
+
+uint32_t files_create(req_t *q)
+{
+  const uint8_t *b = q->body;
+  uint32_t       desired, attrs, disposition, options, st, type = 0xFFD, max, action, want;
+  uint16_t       noff, nlen;
+  uint32_t       coff, clen;
+  long           node = 0, parent = 0;
+  char           leaf[VFS_NAME_MAX + 8];
+  bool           was_typed, mxac = false, qfid = false;
+  vfs_attr_t     a, pa;
+  who_t          w;
+  open_t        *o;
+  info_t         info;
+
+  if (q->blen < 56 || le16(b) != 57)
+    return ST_INVALID_PARAMETER;
+  desired = le32(b + 24);
+  attrs = le32(b + 28);
+  disposition = le32(b + 36);
+  options = le32(b + 40);
+  noff = le16(b + 44);
+  nlen = le16(b + 46);
+  coff = le32(b + 48);
+  clen = le32(b + 52);
+  (void)attrs;
+  if ((nlen > 0 && (noff < 64 + 56 || (size_t)(noff - 64) + nlen > q->blen)) ||
+      (clen > 0 && (coff < 64 + 56 || (size_t)(coff - 64) + clen > q->blen)) || (nlen & 1) != 0)
+    return ST_INVALID_PARAMETER;
+  /* The create contexts asked for that are answered: MxAc and QFid. */
+  for (size_t at = coff; clen > 0 && at + 16 <= (size_t)coff + clen;) {
+    const uint8_t *c = q->hdr + at;
+    uint32_t       next = le32(c);
+    if (le16(c + 6) == 4 && at + le16(c + 4) + 4 <= 64 + q->blen) {
+      const uint8_t *name = c + le16(c + 4);
+      if (memcmp(name, "MxAc", 4) == 0)
+        mxac = true;
+      else if (memcmp(name, "QFid", 4) == 0)
+        qfid = true;
+    }
+    if (next == 0)
+      break;
+    at += next;
+  }
+  if (q->tree->ipc) {
+    char name[64];
+    smb_utf16_to_utf8(q->hdr + noff, nlen, name, sizeof name);
+    if (strcasecmp(name, "srvsvc") != 0 && strcasecmp(name, "\\srvsvc") != 0)
+      return ST_OBJECT_NAME_NOT_FOUND;
+    if ((o = new_open(q)) == NULL)
+      return ST_INSUFFICIENT_RESOURCES;
+    o->ipc = true;
+    o->access = 0x0012019Fu;
+    snprintf(o->path, sizeof o->path, "srvsvc");
+    memset(&info, 0, sizeof info);
+    info.attrs = FA_NORMAL;
+    create_reply(q, o, 1, &info, false, 0, false);
+    return ST_OK;
+  }
+  srv_who(q, &w);
+  st = resolve(q, q->hdr + noff, nlen, &node, &parent, leaf, sizeof leaf, &type, &was_typed);
+  if (st != ST_OK)
+    return st;
+  if (parent != 0 && (st = status_of(get_attr(parent, &pa))) != ST_OK)
+    goto fail;
+  if (node != 0) {
+    if ((st = status_of(get_attr(node, &a))) != ST_OK)
+      goto fail;
+    if (disposition == 2) {                          /* FILE_CREATE */
+      st = ST_OBJECT_NAME_COLLISION;
+      goto fail;
+    }
+    if ((options & 1) && a.kind != VFS_DIRECTORY) {
+      st = ST_NOT_A_DIRECTORY;
+      goto fail;
+    }
+    if ((options & 0x40) && a.kind == VFS_DIRECTORY) {
+      st = ST_FILE_IS_A_DIRECTORY;
+      goto fail;
+    }
+    max = maximal(&a, &w, q->tree, parent != 0 ? &pa : NULL);
+    if (parent == 0)
+      max &= ~A_DELETE;                              /* never the share's root */
+    want = want_of(desired, max);
+    if (disposition == 0 || disposition == 4 || disposition == 5)
+      want |= A_WRITE_DATA;
+    if (options & 0x1000)
+      want |= A_DELETE;
+    if ((want & ~max) != 0) {
+      st = q->tree->readonly && (want & (A_ALL_WRITE)) != 0 ? ST_ACCESS_DENIED : ST_ACCESS_DENIED;
+      goto fail;
+    }
+    action = 1;                                      /* FILE_OPENED */
+    if (a.kind != VFS_DIRECTORY && (disposition == 0 || disposition == 4 || disposition == 5)) {
+      long f = 0;
+      _kernel_oserror *e = _swix(OS_VFS, _INR(0, 3) | _OUT(0), (long)VFS_Open, node,
+                                 (long)(VFS_OPEN_READ | VFS_OPEN_WRITE), 0L, &f);
+      if (e == NULL) {
+        e = _swix(OS_VFS, _INR(0, 2), (long)VFS_SetExtent, f, 0L);
+        (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_Close, f);
+      }
+      if ((st = status_of(e)) != ST_OK)
+        goto fail;
+      action = disposition == 0 ? 0 : 3;             /* SUPERSEDED, OVERWRITTEN */
+      (void)get_attr(node, &a);
+    }
+  } else {
+    _kernel_oserror *e;
+    bool             directory = (options & 1) != 0;
+    if (disposition == 1 || disposition == 4) {      /* FILE_OPEN, FILE_OVERWRITE */
+      st = ST_OBJECT_NAME_NOT_FOUND;
+      goto fail;
+    }
+    if (q->tree->readonly) {
+      st = ST_ACCESS_DENIED;
+      goto fail;
+    }
+    if (pa.kind != VFS_DIRECTORY) {
+      st = ST_OBJECT_PATH_NOT_FOUND;
+      goto fail;
+    }
+    if (!may(&pa, &w, 3)) {
+      st = ST_ACCESS_DENIED;
+      goto fail;
+    }
+    memset(&a, 0, sizeof a);
+    a.kind = directory ? VFS_DIRECTORY : VFS_FILE;
+    a.load = directory ? 0xFFFFFD00u : 0xFFF00000u | type << 8;
+    a.exec = 0;
+    stamp(&a, now_ns());
+    a.have = 0;
+    a.access = VFS_ACCESS_READ | VFS_ACCESS_WRITE | VFS_ACCESS_PUBLIC_READ;
+    if ((e = _swix(OS_VFS, _INR(0, 3) | _OUT(0), (long)VFS_Create, parent, leaf, &a, &node)) !=
+        NULL) {
+      st = status_of(e);
+      goto fail;
+    }
+    /* Its owner: the account the session acts as. */
+    if (get_attr(node, &a) == NULL) {
+      vfs_attr_t to = a;
+      to.have = VFS_ATTR_OWNER;
+      to.uid = w.uid;
+      to.gid = (pa.mode & 02000u) != 0 ? pa.gid : w.gid;
+      (void)_swix(OS_VFS, _INR(0, 2), (long)VFS_SetAttr, node, &to);
+      (void)get_attr(node, &a);
+    }
+    max = maximal(&a, &w, q->tree, &pa) | A_ALL_READ | A_WRITE_DATA | A_APPEND_DATA |
+          A_WRITE_ATTR | A_DELETE;
+    want = want_of(desired, max);
+    action = 2;                                      /* FILE_CREATED */
+    {
+      char path[300];
+      smb_utf16_to_utf8(q->hdr + noff, nlen, path, sizeof path);
+      smb_log("%s %s made by %s (as uid %u)", directory ? "directory" : "file", path,
+              q->sess->who.name, (unsigned)w.uid);
+    }
+  }
+  if ((o = new_open(q)) == NULL) {
+    st = ST_INSUFFICIENT_RESOURCES;
+    goto fail;
+  }
+  o->node = node;
+  o->parent = parent;
+  snprintf(o->leaf, sizeof o->leaf, "%s", leaf);
+  o->access = want;
+  o->dir = a.kind == VFS_DIRECTORY;
+  o->del = (options & 0x1000) != 0;
+  if (nlen > 0)
+    smb_utf16_to_utf8(q->hdr + noff, nlen, o->path, sizeof o->path);
+  else
+    snprintf(o->path, sizeof o->path, "\\");
+  info_of(&a, leaf[0] == '/', hash_path(q->tree->name, o->path), &info);
+  create_reply(q, o, action, &info, mxac, max, qfid);
+  return ST_OK;
+fail:
+  srv_release(node);
+  srv_release(parent);
+  return st;
+}
+
+/* --- CLOSE, FLUSH ------------------------------------------------------------------------------ */
+
+uint32_t files_close(req_t *q)
+{
+  open_t    *o;
+  vfs_attr_t a;
+  info_t     i;
+  bool       post;
+
+  if (q->blen < 24 || le16(q->body) != 24)
+    return ST_INVALID_PARAMETER;
+  if ((o = open_of(q, q->body + 8)) == NULL)
+    return ST_FILE_CLOSED;
+  post = (le16(q->body + 2) & 1) != 0;
+  memset(q->out, 0, 60);
+  put16(q->out, 60);
+  if (post && !o->ipc && get_attr(o->node, &a) == NULL) {
+    info_of(&a, o->leaf[0] == '/', 0, &i);
+    put16(q->out + 2, 1);
+    put64(q->out + 8, i.created);
+    put64(q->out + 16, i.accessed);
+    put64(q->out + 24, i.written);
+    put64(q->out + 32, i.changed);
+    put64(q->out + 40, i.alloc);
+    put64(q->out + 48, i.eof);
+    put32(q->out + 56, i.attrs);
+  }
+  drop(o);
+  q->olen = 60;
+  return ST_OK;
+}
+
+uint32_t files_flush(req_t *q)
+{
+  open_t *o;
+
+  if (q->blen < 24 || le16(q->body) != 24)
+    return ST_INVALID_PARAMETER;
+  if ((o = open_of(q, q->body + 8)) == NULL)
+    return ST_FILE_CLOSED;
+  if (o->file != 0) {
+    uint32_t st = status_of(_swix(OS_VFS, _INR(0, 1), (long)VFS_Sync, o->file));
+    if (st != ST_OK)
+      return st;
+  }
+  memset(q->out, 0, 4);
+  put16(q->out, 4);
+  q->olen = 4;
+  return ST_OK;
+}
+
+/* --- READ, WRITE ------------------------------------------------------------------------------- */
+
+uint32_t files_read(req_t *q)
+{
+  const uint8_t   *b = q->body;
+  open_t          *o;
+  uint32_t         len;
+  uint64_t         offset;
+  long             file, got = 0;
+  vfs_attr_t       a;
+  _kernel_oserror *e;
+
+  if (q->blen < 48 || le16(b) != 49)
+    return ST_INVALID_PARAMETER;
+  len = le32(b + 4);
+  offset = le64(b + 8);
+  if ((o = open_of(q, b + 16)) == NULL)
+    return ST_FILE_CLOSED;
+  if (len > SMB_MAX_IO)
+    len = SMB_MAX_IO;
+  if (len > q->room - 16)
+    len = (uint32_t)(q->room - 16);
+  memset(q->out, 0, 16);
+  put16(q->out, 17);
+  q->out[2] = 0x50;
+  if (o->ipc) {
+    size_t n = o->pipe.out_len - o->pipe.out_at;
+    if (n == 0)
+      return ST_END_OF_FILE;
+    if (n > len)
+      n = len;
+    memcpy(q->out + 16, o->pipe.out + o->pipe.out_at, n);
+    o->pipe.out_at += n;
+    put32(q->out + 4, (uint32_t)n);
+    put32(q->out + 8, (uint32_t)(o->pipe.out_len - o->pipe.out_at));
+    q->olen = 16 + n;
+    if (o->pipe.out_at < o->pipe.out_len)
+      return ST_BUFFER_OVERFLOW;
+    return ST_OK;
+  }
+  if ((o->access & (A_READ_DATA | A_EXECUTE)) == 0 || o->dir)
+    return o->dir ? ST_INVALID_DEVICE_REQUEST : ST_ACCESS_DENIED;
+  if (get_attr(o->node, &a) != NULL)
+    return ST_FILE_CLOSED;
+  if (offset >= a.size)
+    return ST_END_OF_FILE;
+  if (len > a.size - offset)
+    len = (uint32_t)(a.size - offset);
+  if ((e = file_of(o, (o->access & A_WRITING) != 0, &file)) != NULL ||
+      (e = _swix(OS_VFS, _INR(0, 5) | _OUT(4), (long)VFS_Read, file, offset, q->out + 16, (long)len,
+                 (long)VFS_IO_OWN, &got)) != NULL)
+    return status_of(e);
+  if (got < 0 || (uint32_t)got > len)
+    got = 0;
+  if (got == 0 && len > 0)
+    return ST_END_OF_FILE;
+  put32(q->out + 4, (uint32_t)got);
+  q->olen = 16 + (size_t)got;
+  return ST_OK;
+}
+
+uint32_t files_write(req_t *q)
+{
+  const uint8_t   *b = q->body;
+  open_t          *o;
+  uint16_t         doff;
+  uint32_t         len, flags;
+  uint64_t         offset;
+  long             file;
+  _kernel_oserror *e;
+
+  if (q->blen < 48 || le16(b) != 49)
+    return ST_INVALID_PARAMETER;
+  doff = le16(b + 2);
+  len = le32(b + 4);
+  offset = le64(b + 8);
+  flags = le32(b + 44);
+  if ((o = open_of(q, b + 16)) == NULL)
+    return ST_FILE_CLOSED;
+  if (len > 0 && (doff < 64 + 48 || (size_t)(doff - 64) + len > q->blen))
+    return ST_INVALID_PARAMETER;
+  if (o->ipc) {
+    smb_rpc_write(&o->pipe, q->hdr + doff, len);
+  } else {
+    if ((o->access & A_WRITING) == 0 || o->dir || q->tree->readonly)
+      return ST_ACCESS_DENIED;
+    if (len > 0 &&
+        ((e = file_of(o, true, &file)) != NULL ||
+         (e = _swix(OS_VFS, _INR(0, 5), (long)VFS_Write, file, offset, q->hdr + doff, (long)len,
+                    (long)VFS_IO_OWN)) != NULL))
+      return status_of(e);
+    if ((flags & 1) != 0 && len > 0 &&                 /* WRITE_THROUGH */
+        (e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Sync, file)) != NULL)
+      return status_of(e);
+  }
+  memset(q->out, 0, 16);
+  put16(q->out, 17);
+  put32(q->out + 4, len);
+  q->olen = 16;
+  return ST_OK;
+}
+
+/* --- LOCK ------------------------------------------------------------------------------------ */
+
+uint32_t files_lock(req_t *q)
+{
+  const uint8_t *b = q->body;
+  open_t        *o;
+  unsigned       n;
+
+  if (q->blen < 48 || le16(b) != 48)
+    return ST_INVALID_PARAMETER;
+  n = le16(b + 2);
+  if (n == 0 || 24 + 24 * (size_t)n > q->blen)
+    return ST_INVALID_PARAMETER;
+  if ((o = open_of(q, b + 8)) == NULL)
+    return ST_FILE_CLOSED;
+  if (o->dir || o->ipc)
+    return ST_INVALID_PARAMETER;
+  for (unsigned i = 0; i < n; i++) {
+    const uint8_t   *l = b + 24 + 24 * i;
+    uint64_t         off = le64(l), len = le64(l + 8), last;
+    uint32_t         flags = le32(l + 16);
+    unsigned         type;
+    _kernel_oserror *e;
+    if (len == 0)
+      continue;                              /* a zero-length lock is in nobody's way */
+    last = len - 1 > ~(uint64_t)0 - off ? ~(uint64_t)0 : off + len - 1;
+    type = (flags & 4) ? VFS_LOCK_UNLOCK : (flags & 2) ? VFS_LOCK_WRITE : VFS_LOCK_READ;
+    if (type == VFS_LOCK_UNLOCK && !o->locks)
+      return ST_RANGE_NOT_LOCKED;
+    e = _swix(OS_VFS, _INR(0, 7), (long)VFS_Lock, o->node, (long)VFS_LOCK_SET, (long)type,
+              (long)off, (long)last, (long)id_of(o), (long)LOCK_DOMAIN);
+    if (e != NULL) {
+      /* Those of this request already set are taken out again. */
+      for (unsigned k = 0; k < i && type != VFS_LOCK_UNLOCK; k++) {
+        const uint8_t *p = b + 24 + 24 * k;
+        if (le64(p + 8) != 0)
+          (void)_swix(OS_VFS, _INR(0, 7), (long)VFS_Lock, o->node, (long)VFS_LOCK_SET,
+                      (long)VFS_LOCK_UNLOCK, (long)le64(p), (long)(le64(p) + le64(p + 8) - 1),
+                      (long)id_of(o), (long)LOCK_DOMAIN);
+      }
+      if ((e->errnum & 0xFFFF) == 0x1E6 || (e->errnum & 0xFFFF) == 0x1E5)
+        return ST_NOT_SUPPORTED;             /* a kernel without VFS_Lock */
+      return ST_LOCK_NOT_GRANTED;
+    }
+    if (type != VFS_LOCK_UNLOCK)
+      o->locks = true;
+  }
+  memset(q->out, 0, 4);
+  put16(q->out, 4);
+  q->olen = 4;
+  return ST_OK;
+}
+
+/* --- IOCTL ----------------------------------------------------------------------------------- */
+
+#define FSCTL_DFS_GET_REFERRALS        0x00060194u
+#define FSCTL_PIPE_TRANSCEIVE          0x0011C017u
+#define FSCTL_VALIDATE_NEGOTIATE_INFO  0x00140204u
+#define FSCTL_QUERY_NETWORK_INTERFACE  0x001401FCu
+
+uint32_t files_ioctl(req_t *q)
+{
+  const uint8_t *b = q->body;
+  uint32_t       code, ioff, icount, maxout;
+  uint8_t       *r = q->out;
+
+  if (q->blen < 56 || le16(b) != 57)
+    return ST_INVALID_PARAMETER;
+  code = le32(b + 4);
+  ioff = le32(b + 24);
+  icount = le32(b + 28);
+  maxout = le32(b + 44);
+  if (icount > 0 && (ioff < 64 + 56 || (size_t)(ioff - 64) + icount > q->blen))
+    return ST_INVALID_PARAMETER;
+  memset(r, 0, 48);
+  put16(r, 49);
+  put32(r + 4, code);
+  memcpy(r + 8, b + 8, 16);
+  put32(r + 24, 64 + 48);
+  put32(r + 32, 64 + 48);
+  switch (code) {
+  case FSCTL_VALIDATE_NEGOTIATE_INFO: {
+    const uint8_t *in = q->hdr + ioff;
+    smb_conn_t    *c = q->conn;
+    unsigned       n;
+    bool           same;
+    if (icount < 24)
+      return ST_INVALID_PARAMETER;
+    n = le16(in + 22);
+    same = le32(in) == c->client_caps && memcmp(in + 4, c->client_guid, 16) == 0 &&
+           le16(in + 20) == c->client_secmode && n == c->ndialects && icount >= 24 + 2 * n;
+    for (unsigned i = 0; same && i < n; i++)
+      same = le16(in + 24 + 2 * i) == c->dialects[i];
+    if (!same) {
+      smb_log("%s: VALIDATE_NEGOTIATE_INFO does not match its negotiate: connection closed",
+              c->from);
+      return ST_ACCESS_DENIED;
+    }
+    put32(r + 48, 0x4u | (c->dialect >= 0x0300 && c->dialect < 0x0311 && c->cipher != 0 ? 0x40u : 0));
+    smb_server_guid(r + 52);
+    put16(r + 68, 3);
+    put16(r + 70, c->dialect);
+    put32(r + 36, 24);
+    q->olen = 48 + 24;
+    return ST_OK;
+  }
+  case FSCTL_PIPE_TRANSCEIVE: {
+    open_t *o = open_of(q, b + 8);
+    size_t  n;
+    if (o == NULL)
+      return ST_FILE_CLOSED;
+    if (!o->ipc)
+      return ST_INVALID_DEVICE_REQUEST;
+    smb_rpc_write(&o->pipe, q->hdr + ioff, icount);
+    n = o->pipe.out_len - o->pipe.out_at;
+    if (n > maxout)
+      n = maxout;
+    if (n > q->room - 48)
+      n = q->room - 48;
+    memcpy(r + 48, o->pipe.out + o->pipe.out_at, n);
+    o->pipe.out_at += n;
+    put32(r + 36, (uint32_t)n);
+    q->olen = 48 + n;
+    return o->pipe.out_at < o->pipe.out_len ? ST_BUFFER_OVERFLOW : ST_OK;
+  }
+  case FSCTL_DFS_GET_REFERRALS:
+    return q->tree->ipc ? ST_NOT_FOUND : 0xC000019Cu;   /* STATUS_FS_DRIVER_REQUIRED */
+  case FSCTL_QUERY_NETWORK_INTERFACE:
+    return ST_NOT_SUPPORTED;
+  }
+  return ST_INVALID_DEVICE_REQUEST;
+}
+
+/* --- QUERY_DIRECTORY --------------------------------------------------------------------------- */
+
+/* One entry in class cls into out (8-byte aligned by the caller): its
+ * length, 0 if it does not fit in room. */
+static size_t dir_entry(unsigned cls, const uint8_t *u16, size_t ulen, const info_t *i,
+                        uint8_t *out, size_t room)
+{
+  size_t fixed;
+
+  switch (cls) {
+  case 1:  fixed = 64; break;           /* FileDirectoryInformation */
+  case 2:  fixed = 68; break;           /* FileFullDirectoryInformation */
+  case 38: fixed = 80; break;           /* FileIdFullDirectoryInformation */
+  case 3:  fixed = 94; break;           /* FileBothDirectoryInformation */
+  case 37: fixed = 104; break;          /* FileIdBothDirectoryInformation */
+  case 12: fixed = 12; break;           /* FileNamesInformation */
+  default: return 0;
+  }
+  if (fixed + ulen > room)
+    return 0;
+  memset(out, 0, fixed);
+  if (cls == 12) {
+    put32(out + 8, (uint32_t)ulen);
+  } else {
+    put64(out + 8, i->created);
+    put64(out + 16, i->accessed);
+    put64(out + 24, i->written);
+    put64(out + 32, i->changed);
+    put64(out + 40, i->eof);
+    put64(out + 48, i->alloc);
+    put32(out + 56, i->attrs);
+    put32(out + 60, (uint32_t)ulen);
+    if (cls == 38)
+      put64(out + 72, i->id);
+    if (cls == 37)
+      put64(out + 96, i->id);
+  }
+  memcpy(out + fixed, u16, ulen);
+  return fixed + ulen;
+}
+
+uint32_t files_query_directory(req_t *q)
+{
+  const uint8_t *b = q->body;
+  unsigned       cls, flags;
+  uint16_t       poff, plen;
+  uint32_t       outmax;
+  open_t        *o;
+  size_t         used = 0, last = (size_t)-1, room;
+  vfs_entry_t   *ent;
+  vfs_attr_t     da;
+  bool           single, any = false;
+
+  if (q->blen < 32 || le16(b) != 33)
+    return ST_INVALID_PARAMETER;
+  cls = b[2];
+  flags = b[3];
+  poff = le16(b + 24);
+  plen = le16(b + 26);
+  outmax = le32(b + 28);
+  if (plen > 0 && (poff < 64 + 32 || (size_t)(poff - 64) + plen > q->blen))
+    return ST_INVALID_PARAMETER;
+  if ((o = open_of(q, b + 8)) == NULL)
+    return ST_FILE_CLOSED;
+  if (!o->dir)
+    return ST_INVALID_PARAMETER;
+  if (cls != 1 && cls != 2 && cls != 3 && cls != 12 && cls != 37 && cls != 38)
+    return ST_INVALID_INFO_CLASS;
+  if ((o->access & A_READ_DATA) == 0)
+    return ST_ACCESS_DENIED;
+  if ((flags & (0x01 | 0x10)) != 0 || !o->dir_started) {
+    char pattern[256];
+    smb_utf16_to_utf8(q->hdr + poff, plen, pattern, sizeof pattern);
+    snprintf(o->pattern, sizeof o->pattern, "%s", pattern[0] != '\0' ? pattern : "*");
+    o->dir_index = 0;
+    o->dir_dots = 0;
+    o->dir_end = false;
+    o->dir_started = true;
+  }
+  if (o->dir_end)
+    return ST_NO_MORE_FILES;
+  single = (flags & 0x02) != 0;
+  room = outmax < q->room - 8 ? outmax : q->room - 8;
+  if ((ent = malloc(sizeof *ent)) == NULL)
+    return ST_INSUFFICIENT_RESOURCES;
+  (void)get_attr(o->node, &da);
+  for (;;) {
+    uint8_t  u16[520];
+    size_t   ulen, n, at = (used + 7) & ~(size_t)7;
+    char     utf8[520];
+    info_t   i;
+    uint64_t next_index = o->dir_index;
+
+    if (o->dir_dots < 2) {
+      ulen = smb_utf8_to_utf16(o->dir_dots == 0 ? "." : "..", u16, sizeof u16);
+      info_of(&da, false, hash_path(q->tree->name, o->path) + (uint64_t)o->dir_dots, &i);
+      snprintf(utf8, sizeof utf8, "%s", o->dir_dots == 0 ? "." : "..");
+    } else {
+      long got = 0;
+      if (_swix(OS_VFS, _INR(0, 3) | _OUT(0) | _OUT(2), (long)VFS_ReadDir, o->node,
+                (long)o->dir_index, ent, &got, &next_index) != NULL || got == 0) {
+        o->dir_end = true;
+        break;
+      }
+      ulen = smb_name_to_wire(ent->name, ent->attr.kind != VFS_DIRECTORY, typed(&ent->attr),
+                              ent->attr.load >> 8 & 0xFFFu, u16, sizeof u16);
+      smb_utf16_to_utf8(u16, ulen, utf8, sizeof utf8);
+      info_of(&ent->attr, utf8[0] == '.', hash_path(q->tree->name, o->path) ^ hash_path(utf8, NULL), &i);
+    }
+    if (!smb_wild_match(o->pattern, utf8)) {
+      if (o->dir_dots < 2)
+        o->dir_dots++;
+      else
+        o->dir_index = next_index;
+      continue;
+    }
+    n = dir_entry(cls, u16, ulen, &i, q->out + 8 + at, room > at ? room - at : 0);
+    if (n == 0) {
+      if (!any) {
+        free(ent);
+        return ST_BUFFER_OVERFLOW;           /* not even one fits: the client asks with more */
+      }
+      break;                                 /* kept for the next query */
+    }
+    if (last != (size_t)-1)
+      put32(q->out + 8 + last, (uint32_t)(at - last));
+    last = at;
+    used = at + n;
+    any = true;
+    if (o->dir_dots < 2)
+      o->dir_dots++;
+    else
+      o->dir_index = next_index;
+    if (single)
+      break;
+  }
+  free(ent);
+  if (!any) {
+    bool first = o->dir_index == 0 && o->dir_end;
+    if (first && strchr(o->pattern, '*') == NULL && strchr(o->pattern, '?') == NULL)
+      return ST_NO_SUCH_FILE;
+    return ST_NO_MORE_FILES;
+  }
+  memset(q->out, 0, 8);
+  put16(q->out, 9);
+  put16(q->out + 2, 64 + 8);
+  put32(q->out + 4, (uint32_t)used);
+  q->olen = 8 + used;
+  return ST_OK;
+}
+
+/* --- QUERY_INFO -------------------------------------------------------------------------------- */
+
+static size_t basic_info(uint8_t *p, const info_t *i)
+{
+  memset(p, 0, 40);
+  put64(p, i->created);
+  put64(p + 8, i->accessed);
+  put64(p + 16, i->written);
+  put64(p + 24, i->changed);
+  put32(p + 32, i->attrs);
+  return 40;
+}
+
+static size_t standard_info(uint8_t *p, const info_t *i, bool del)
+{
+  memset(p, 0, 24);
+  put64(p, i->alloc);
+  put64(p + 8, i->eof);
+  put32(p + 16, i->links);
+  p[20] = del ? 1 : 0;
+  p[21] = i->dir ? 1 : 0;
+  return 24;
+}
+
+/* A security descriptor ([MS-DTYP] 2.4.6, self-relative): the owner and
+ * group as Unix SIDs (S-1-22-1-uid, S-1-22-2-gid, as Samba gives them),
+ * and a DACL with one ACE that lets Everyone have what the share allows;
+ * what is really allowed is the mode, checked at each open. */
+static size_t security(uint8_t *p, uint32_t uid, uint32_t gid, bool readonly, uint32_t which)
+{
+  size_t o = 20;
+
+  memset(p, 0, 20);
+  p[0] = 1;
+  put16(p + 2, 0x8000u | ((which & 4) ? 0x0004u : 0));  /* SE_SELF_RELATIVE, DACL present */
+  if (which & 1) {
+    put32(p + 4, (uint32_t)o);
+    p[o] = 1; p[o + 1] = 2; p[o + 7] = 22;
+    put32(p + o + 8, 1);
+    put32(p + o + 12, uid);
+    o += 16;
+  }
+  if (which & 2) {
+    put32(p + 8, (uint32_t)o);
+    p[o] = 1; p[o + 1] = 2; p[o + 7] = 22;
+    put32(p + o + 8, 2);
+    put32(p + o + 12, gid);
+    o += 16;
+  }
+  if (which & 4) {
+    put32(p + 16, (uint32_t)o);
+    p[o] = 2;                                  /* ACL revision */
+    put16(p + o + 2, 8 + 20);
+    put16(p + o + 4, 1);
+    p[o + 8] = 0;                              /* ACCESS_ALLOWED_ACE_TYPE */
+    p[o + 9] = 3;                              /* inherited to objects and containers */
+    put16(p + o + 10, 20);
+    put32(p + o + 12, readonly ? 0x001200A9u : 0x001F01FFu);
+    p[o + 16] = 1; p[o + 17] = 1; p[o + 23] = 1;   /* S-1-1-0, Everyone */
+    o += 28;
+  }
+  return o;
+}
+
+static uint32_t query_file(req_t *q, open_t *o, unsigned cls, uint8_t *p, size_t room,
+                           size_t *n)
+{
+  vfs_attr_t a;
+  info_t     i;
+  uint8_t    tmp[700];
+  size_t     l = 0;
+
+  memset(&a, 0, sizeof a);
+  if (o->ipc) {
+    a.kind = VFS_FILE;
+    a.access = VFS_ACCESS_READ | VFS_ACCESS_WRITE;
+  } else if (get_attr(o->node, &a) != NULL)
+    return ST_FILE_CLOSED;
+  info_of(&a, o->leaf[0] == '/', hash_path(q->tree->name, o->path), &i);
+  switch (cls) {
+  case 4:  l = basic_info(tmp, &i); break;
+  case 5:  l = standard_info(tmp, &i, o->del); break;
+  case 6:  put64(tmp, i.id); l = 8; break;                 /* FileInternalInformation */
+  case 7:  put32(tmp, 0); l = 4; break;                    /* FileEaInformation */
+  case 8:  put32(tmp, o->access); l = 4; break;            /* FileAccessInformation */
+  case 14: put64(tmp, 0); l = 8; break;                    /* FilePositionInformation */
+  case 16: put32(tmp, 0); l = 4; break;                    /* FileModeInformation */
+  case 17: put32(tmp, 0); l = 4; break;                    /* FileAlignmentInformation */
+  case 35: put32(tmp, i.attrs); put32(tmp + 4, 0); l = 8; break;   /* FileAttributeTagInformation */
+  case 21: return ST_OBJECT_NAME_NOT_FOUND;                 /* FileAlternateNameInformation: no 8.3 names */
+  case 34:                                                  /* FileNetworkOpenInformation */
+    memset(tmp, 0, 56);
+    put64(tmp, i.created); put64(tmp + 8, i.accessed); put64(tmp + 16, i.written);
+    put64(tmp + 24, i.changed); put64(tmp + 32, i.alloc); put64(tmp + 40, i.eof);
+    put32(tmp + 48, i.attrs);
+    l = 56;
+    break;
+  case 9:                                                   /* FileNameInformation */
+  case 48:                                                  /* FileNormalizedNameInformation */
+  case 18: {                                                /* FileAllInformation */
+    uint8_t name[520];
+    char    path[520];
+    size_t  nl;
+    snprintf(path, sizeof path, "%s%s", o->path[0] == '\\' ? "" : "\\", o->path);
+    nl = smb_utf8_to_utf16(path, name, sizeof name);
+    if (cls == 18) {
+      l = basic_info(tmp, &i);
+      l += standard_info(tmp + l, &i, o->del);
+      put64(tmp + l, i.id); l += 8;
+      put32(tmp + l, 0); l += 4;
+      put32(tmp + l, o->access); l += 4;
+      put64(tmp + l, 0); l += 8;
+      put32(tmp + l, 0); l += 4;
+      put32(tmp + l, 0); l += 4;
+    }
+    put32(tmp + l, (uint32_t)nl);
+    memcpy(tmp + l + 4, name, nl);
+    l += 4 + nl;
+    break;
+  }
+  case 22:                                                  /* FileStreamInformation */
+    if (i.dir)
+      l = 0;
+    else {
+      uint8_t sn[32];
+      size_t  sl = smb_utf8_to_utf16("::$DATA", sn, sizeof sn);
+      memset(tmp, 0, 24);
+      put32(tmp + 4, (uint32_t)sl);
+      put64(tmp + 8, i.eof);
+      put64(tmp + 16, i.alloc);
+      memcpy(tmp + 24, sn, sl);
+      l = 24 + sl;
+    }
+    break;
+  default:
+    return ST_INVALID_INFO_CLASS;
+  }
+  if (l > room) {
+    if (cls == 18 || cls == 9 || cls == 22 || cls == 48) {
+      if (room < (cls == 18 ? 100u : 8u))
+        return ST_INFO_LENGTH_MISMATCH;
+      memcpy(p, tmp, room);
+      *n = room;
+      return ST_BUFFER_OVERFLOW;
+    }
+    return ST_INFO_LENGTH_MISMATCH;
+  }
+  memcpy(p, tmp, l);
+  *n = l;
+  return ST_OK;
+}
+
+static uint32_t query_fs(req_t *q, open_t *o, unsigned cls, uint8_t *p, size_t room, size_t *n)
+{
+  uint8_t  tmp[200];
+  size_t   l = 0;
+  uint64_t free_bytes = 0, size = 0;
+  long     mount = 0;
+
+  if (!o->ipc &&
+      _swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_NodeMount, o->node, &mount) == NULL)
+    (void)_swix(OS_VFS, _INR(0, 1) | _OUTR(2, 3), (long)VFS_Space, mount, &free_bytes, &size);
+  switch (cls) {
+  case 1: {                                   /* FileFsVolumeInformation */
+    uint8_t lab[100];
+    size_t  ll = smb_utf8_to_utf16(q->tree->name, lab, sizeof lab);
+    memset(tmp, 0, 18);
+    put64(tmp, 0);
+    put32(tmp + 8, (uint32_t)hash_path(q->tree->name, NULL));
+    put32(tmp + 12, (uint32_t)ll);
+    memcpy(tmp + 18, lab, ll);
+    l = 18 + ll;
+    break;
+  }
+  case 3:                                     /* FileFsSizeInformation */
+    put64(tmp, size / 4096);
+    put64(tmp + 8, free_bytes / 4096);
+    put32(tmp + 16, 8);
+    put32(tmp + 20, 512);
+    l = 24;
+    break;
+  case 7:                                     /* FileFsFullSizeInformation */
+    put64(tmp, size / 4096);
+    put64(tmp + 8, free_bytes / 4096);
+    put64(tmp + 16, free_bytes / 4096);
+    put32(tmp + 24, 8);
+    put32(tmp + 28, 512);
+    l = 32;
+    break;
+  case 4:                                     /* FileFsDeviceInformation */
+    put32(tmp, 7);                            /* FILE_DEVICE_DISK */
+    put32(tmp + 4, 0x20u);                    /* FILE_DEVICE_IS_MOUNTED */
+    l = 8;
+    break;
+  case 5: {                                   /* FileFsAttributeInformation */
+    uint8_t fs[16];
+    size_t  fl = smb_utf8_to_utf16("NTFS", fs, sizeof fs);
+    put32(tmp, 0x2u | 0x4u | (q->tree->readonly ? 0x80000u : 0));  /* case preserved, Unicode */
+    put32(tmp + 4, 255);
+    put32(tmp + 8, (uint32_t)fl);
+    memcpy(tmp + 12, fs, fl);
+    l = 12 + fl;
+    break;
+  }
+  case 8:                                     /* FileFsObjectIdInformation */
+    memset(tmp, 0, 64);
+    l = 64;
+    break;
+  case 11:                                    /* FileFsSectorSizeInformation */
+    memset(tmp, 0, 28);
+    put32(tmp, 512); put32(tmp + 4, 512); put32(tmp + 8, 512); put32(tmp + 12, 512);
+    put32(tmp + 16, 0x3u);
+    l = 28;
+    break;
+  default:
+    return ST_INVALID_INFO_CLASS;
+  }
+  if (l > room) {
+    if (cls == 1 || cls == 5) {
+      if (room < (cls == 1 ? 18u : 12u))
+        return ST_INFO_LENGTH_MISMATCH;
+      memcpy(p, tmp, room);
+      *n = room;
+      return ST_BUFFER_OVERFLOW;
+    }
+    return ST_INFO_LENGTH_MISMATCH;
+  }
+  memcpy(p, tmp, l);
+  *n = l;
+  return ST_OK;
+}
+
+uint32_t files_query_info(req_t *q)
+{
+  const uint8_t *b = q->body;
+  unsigned       type, cls;
+  uint32_t       outmax, st, extra;
+  open_t        *o;
+  size_t         n = 0, room;
+
+  if (q->blen < 40 || le16(b) != 41)
+    return ST_INVALID_PARAMETER;
+  type = b[2];
+  cls = b[3];
+  outmax = le32(b + 4);
+  extra = le32(b + 16);
+  if ((o = open_of(q, b + 24)) == NULL)
+    return ST_FILE_CLOSED;
+  room = outmax < q->room - 8 ? outmax : q->room - 8;
+  if (type == 1)
+    st = query_file(q, o, cls, q->out + 8, room, &n);
+  else if (type == 2)
+    st = query_fs(q, o, cls, q->out + 8, room, &n);
+  else if (type == 3) {
+    vfs_attr_t a;
+    uint8_t    sd[128];
+    size_t     l;
+    memset(&a, 0, sizeof a);
+    if (!o->ipc)
+      (void)get_attr(o->node, &a);
+    l = security(sd, a.uid, a.gid, q->tree->readonly, extra & 7u);
+    if (l > room) {
+      put32(q->out + 8, (uint32_t)l);
+      n = 4;
+      st = ST_BUFFER_TOO_SMALL;
+    } else {
+      memcpy(q->out + 8, sd, l);
+      n = l;
+      st = ST_OK;
+    }
+    if (st == ST_BUFFER_TOO_SMALL) {
+      /* The size needed, in an error response's data ([MS-SMB2] 3.3.4.4). */
+      memset(q->out, 0, 8);
+      put16(q->out, 9);
+      put32(q->out + 4, 4);
+      q->olen = 12;
+      return st;
+    }
+  } else
+    return ST_NOT_SUPPORTED;                   /* quotas */
+  if (st != ST_OK && st != ST_BUFFER_OVERFLOW)
+    return st;
+  memset(q->out, 0, 8);
+  put16(q->out, 9);
+  put16(q->out + 2, 64 + 8);
+  put32(q->out + 4, (uint32_t)n);
+  q->olen = 8 + n;
+  return st;
+}
+
+/* --- SET_INFO --------------------------------------------------------------------------------- */
+
+static uint32_t set_basic(req_t *q, open_t *o, const uint8_t *p, size_t len)
+{
+  vfs_attr_t a, to;
+  who_t      w;
+  uint64_t   written;
+  uint32_t   attrs;
+
+  if (len < 36)
+    return ST_INFO_LENGTH_MISMATCH;
+  if ((o->access & A_WRITE_ATTR) == 0 || q->tree->readonly)
+    return ST_ACCESS_DENIED;
+  if (get_attr(o->node, &a) != NULL)
+    return ST_FILE_CLOSED;
+  srv_who(q, &w);
+  to = a;
+  to.have = 0;
+  written = le64(p + 16);
+  attrs = le32(p + 32);
+  if (written != 0 && written != ~(uint64_t)0) {
+    stamp(&to, ns_of_ft(written));
+    to.atime = le64(p + 8) != 0 && le64(p + 8) != ~(uint64_t)0 ? ns_of_ft(le64(p + 8)) : a.atime;
+    to.ctime = now_ns();
+  }
+  if (attrs != 0 && !(attrs & FA_DIRECTORY && a.kind != VFS_DIRECTORY) && a.kind != VFS_DIRECTORY) {
+    /* Read only: RISC OS's owner write bit (and the mode's, which the
+     * kernel keeps in step on a disc that holds both). */
+    if (attrs & FA_READONLY)
+      to.access &= ~(VFS_ACCESS_WRITE | VFS_ACCESS_PUBLIC_WRITE);
+    else
+      to.access |= VFS_ACCESS_WRITE;
+  }
+  if (_swix(OS_VFS, _INR(0, 2), (long)VFS_SetAttr, o->node, &to) != NULL) {
+    /* A disc that keeps no POSIX times: the date stamp took it. */
+    to.have &= ~(uint32_t)VFS_ATTR_TIMES;
+    (void)_swix(OS_VFS, _INR(0, 2), (long)VFS_SetAttr, o->node, &to);
+  }
+  return ST_OK;
+}
+
+static uint32_t set_rename(req_t *q, open_t *o, const uint8_t *p, size_t len)
+{
+  uint32_t         st, type, nlen;
+  long             node = 0, parent = 0;
+  char             leaf[VFS_NAME_MAX + 8];
+  bool             was_typed, replace;
+  vfs_attr_t       pa, a, xa;
+  who_t            w;
+  _kernel_oserror *e;
+
+  if (len < 20)
+    return ST_INFO_LENGTH_MISMATCH;
+  replace = p[0] != 0;
+  nlen = le32(p + 16);
+  if (20 + (size_t)nlen > len || o->parent == 0)
+    return ST_INVALID_PARAMETER;
+  if ((o->access & A_DELETE) == 0 || q->tree->readonly)
+    return ST_ACCESS_DENIED;
+  srv_who(q, &w);
+  if ((st = resolve(q, p + 20, nlen, &node, &parent, leaf, sizeof leaf, &type, &was_typed)) !=
+      ST_OK)
+    return st;
+  if (parent == 0) {
+    srv_release(node);
+    return ST_ACCESS_DENIED;
+  }
+  if ((st = status_of(get_attr(parent, &pa))) != ST_OK || !may(&pa, &w, 3)) {
+    st = st != ST_OK ? st : ST_ACCESS_DENIED;
+    goto out;
+  }
+  (void)get_attr(o->node, &a);
+  if (node != 0 && node != o->node) {
+    /* Onto something there: replaced if asked and nothing has it open. */
+    bool open_here = false;
+    for (unsigned i = 0; i < OPENS; i++)
+      open_here = open_here || (opens[i].used && opens[i].node == node);
+    if (!replace) {
+      st = ST_OBJECT_NAME_COLLISION;
+      goto out;
+    }
+    if (open_here || get_attr(node, &xa) != NULL || xa.kind == VFS_DIRECTORY ||
+        (xa.access & VFS_ACCESS_LOCKED) != 0) {
+      st = ST_ACCESS_DENIED;
+      goto out;
+    }
+    srv_release(node);
+    node = 0;
+    if ((st = status_of(_swix(OS_VFS, _INR(0, 3), (long)VFS_Remove, parent, leaf, 0L))) != ST_OK)
+      goto out;
+  }
+  close_file(o);
+  if (!(parent == o->parent && strcmp(leaf, o->leaf) == 0)) {
+    e = _swix(OS_VFS, _INR(0, 4), (long)VFS_Rename, o->parent, o->leaf, parent, leaf);
+    if ((st = status_of(e)) != ST_OK)
+      goto out;
+  }
+  /* The new name gives the type, as for a new file. */
+  if (a.kind == VFS_FILE && typed(&a) && (a.load >> 8 & 0xFFFu) != type) {
+    a.load = (a.load & 0xFFF000FFu) | type << 8;
+    a.have = 0;
+    (void)_swix(OS_VFS, _INR(0, 2), (long)VFS_SetAttr, o->node, &a);
+  }
+  {
+    char to[300];
+    smb_utf16_to_utf8(p + 20, nlen, to, sizeof to);
+    smb_log("%s renamed %s to %s", q->sess->who.name, o->path, to);
+    snprintf(o->path, sizeof o->path, "%s", to);
+  }
+  srv_release(o->parent);
+  o->parent = parent;
+  parent = 0;
+  snprintf(o->leaf, sizeof o->leaf, "%s", leaf);
+  st = ST_OK;
+out:
+  srv_release(node);
+  srv_release(parent);
+  return st;
+}
+
+static uint32_t set_disposition(req_t *q, open_t *o, bool del)
+{
+  vfs_attr_t a;
+
+  if ((o->access & A_DELETE) == 0 || q->tree->readonly || o->parent == 0)
+    return ST_ACCESS_DENIED;
+  if (del && get_attr(o->node, &a) == NULL) {
+    if ((a.access & VFS_ACCESS_LOCKED) != 0)
+      return ST_CANNOT_DELETE;
+    if (a.kind == VFS_DIRECTORY) {
+      vfs_entry_t *ent = malloc(sizeof *ent);
+      long         got = 0, next = 0;
+      if (ent != NULL)
+        (void)_swix(OS_VFS, _INR(0, 3) | _OUT(0) | _OUT(2), (long)VFS_ReadDir, o->node, 0L, ent,
+                    &got, &next);
+      free(ent);
+      if (got != 0)
+        return ST_DIRECTORY_NOT_EMPTY;
+    }
+  }
+  o->del = del;
+  return ST_OK;
+}
+
+uint32_t files_set_info(req_t *q)
+{
+  const uint8_t *b = q->body;
+  unsigned       type, cls;
+  uint32_t       blen, st = ST_OK;
+  uint16_t       boff;
+  open_t        *o;
+  const uint8_t *p;
+
+  if (q->blen < 32 || le16(b) != 33)
+    return ST_INVALID_PARAMETER;
+  type = b[2];
+  cls = b[3];
+  blen = le32(b + 4);
+  boff = le16(b + 8);
+  if (boff < 64 + 32 || (size_t)(boff - 64) + blen > q->blen)
+    return ST_INVALID_PARAMETER;
+  if ((o = open_of(q, b + 16)) == NULL)
+    return ST_FILE_CLOSED;
+  p = q->hdr + boff;
+  if (o->ipc)
+    return ST_ACCESS_DENIED;
+  if (type == 3) {
+    /* Security descriptors are not kept: the mode is what counts. */
+  } else if (type != 1) {
+    return ST_NOT_SUPPORTED;
+  } else {
+    switch (cls) {
+    case 4:  st = set_basic(q, o, p, blen); break;
+    case 10: st = set_rename(q, o, p, blen); break;
+    case 13: st = blen < 1 ? ST_INFO_LENGTH_MISMATCH : set_disposition(q, o, p[0] != 0); break;
+    case 64: st = blen < 4 ? ST_INFO_LENGTH_MISMATCH : set_disposition(q, o, (le32(p) & 1) != 0); break;
+    case 14: break;                                       /* FilePositionInformation */
+    case 19:                                              /* FileAllocationInformation */
+    case 20: {                                            /* FileEndOfFileInformation */
+      long       file;
+      vfs_attr_t a;
+      uint64_t   size;
+      if (blen < 8)
+        return ST_INFO_LENGTH_MISMATCH;
+      if ((o->access & A_WRITING) == 0 || o->dir || q->tree->readonly)
+        return ST_ACCESS_DENIED;
+      size = le64(p);
+      if (cls == 19 && (get_attr(o->node, &a) != NULL || size >= a.size))
+        break;                                            /* allocating more: nothing to do */
+      if ((st = status_of(file_of(o, true, &file))) == ST_OK)
+        st = status_of(_swix(OS_VFS, _INR(0, 2), (long)VFS_SetExtent, file, size));
+      break;
+    }
+    default:
+      return ST_INVALID_INFO_CLASS;
+    }
+  }
+  if (st != ST_OK)
+    return st;
+  memset(q->out, 0, 2);
+  put16(q->out, 2);
+  q->olen = 2;
+  return ST_OK;
+}

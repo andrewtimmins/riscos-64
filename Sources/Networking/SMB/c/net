@@ -1,0 +1,651 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* net.c: the SMB module's worker and its sockets (h.smbmod), as the NFS
+ * module's c.net is.
+ *
+ * One worker (OS_Worker, "SMB"), a kernel thread of no task and so root,
+ * owns every socket of the server half and of discovery: TCP 445 (SMB,
+ * direct over TCP: a 4-byte length before each message, [MS-SMB2] 2.1),
+ * UDP 3702 in the group 239.255.255.250 and TCP 5357 (WS-Discovery and
+ * its metadata, for Windows Explorer's Network), and UDP 5353 (mDNS's
+ * _smb._tcp, for Macs).  It waits on all of them at once (Socket_Select,
+ * which lets go of the Internet module's lock while it waits), gathers
+ * each message whole, has c.server answer it, and keeps what a slow
+ * client has not taken yet, so that one client never holds up the rest.
+ * The client half's requests are made on the callers' own threads
+ * (c.client) and never come here. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "smbmod.h"
+
+#define Socket_Creat      0x41200
+#define Socket_Bind       0x41201
+#define Socket_Listen     0x41202
+#define Socket_Accept     0x41203
+#define Socket_Recv       0x41205
+#define Socket_Recvfrom   0x41206
+#define Socket_Send       0x41208
+#define Socket_Sendto     0x41209
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define Socket_Select     0x41211
+#define Socket_Ioctl      0x41212
+
+#define SOL_SOCKET    0xFFFFL
+#define SO_REUSEADDR  0x0004L
+#define IPPROTO_IP    0L
+#define IP_TTL        4L
+#define IP_MULTICAST_TTL 10L
+#define IP_ADD_MEMBERSHIP 12L
+#define FIONBIO       0x8004667EL
+#define SIOCGIFCONF   0xC0106924L
+#define SIOCGIFFLAGS  0xC0206911L
+#define SIOCGIFNETMASK 0xC0206925L
+#define IFF_UP        0x1
+#define IFF_LOOPBACK  0x8
+#define EWOULDBLOCK   35
+
+#define CONNS         32u
+#define OUT_MOST      (4u * 1024u * 1024u)    /* queued for one client before reading stops */
+
+enum { S_SMB, S_HTTP, S_WSD, S_MDNS, SOCKS };
+
+typedef struct {
+  long          sock;                    /* -1: free */
+  bool          http;
+  uint32_t      addr, local;
+  smb_conn_t   *smb;
+  uint8_t      *in;
+  size_t        have, size;
+  uint8_t      *out;
+  size_t        out_len, out_at, out_size;
+  unsigned long last;
+} conn_t;
+
+extern void smb_net_entry(void);
+
+static long          socks[SOCKS] = { -1, -1, -1, -1 };
+static conn_t        conns[CONNS];
+static long          worker;
+static volatile uint32_t stop;
+static volatile bool running;
+static volatile bool serving;
+static mtx_t         net_lock;
+static bool          lock_made;
+static uint8_t      *dgram;
+
+static void say(uint32_t a, char *out, size_t size)
+{
+  snprintf(out, size, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16 & 255),
+           (unsigned)(a >> 8 & 255), (unsigned)(a & 255));
+}
+
+unsigned smb_interfaces(uint32_t *addrs, uint32_t *masks, unsigned most)
+{
+  uint8_t  reqs[8][32];
+  struct { int len; uint8_t *buf; } ifc = { (int)sizeof reqs, &reqs[0][0] };
+  unsigned n = 0;
+  long     s = -1;
+
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 2L, 0L, &s) != NULL)
+    return 0;
+  if (_swix(Socket_Ioctl, _INR(0, 2), s, SIOCGIFCONF, &ifc) == NULL)
+    for (int at = 0; at + 32 <= ifc.len && n < most; at += 32) {
+      uint8_t  req[32];
+      uint16_t flags;
+      uint32_t a;
+      memcpy(req, &reqs[0][0] + at, 32);
+      a = (uint32_t)req[20] << 24 | (uint32_t)req[21] << 16 | (uint32_t)req[22] << 8 | req[23];
+      if (_swix(Socket_Ioctl, _INR(0, 2), s, SIOCGIFFLAGS, req) != NULL)
+        continue;
+      memcpy(&flags, req + 16, 2);
+      if ((flags & IFF_UP) == 0 || (flags & IFF_LOOPBACK) != 0 || a == 0 || a >> 24 == 127)
+        continue;
+      memcpy(req, &reqs[0][0] + at, 32);
+      if (_swix(Socket_Ioctl, _INR(0, 2), s, SIOCGIFNETMASK, req) != NULL)
+        continue;
+      addrs[n] = a;
+      masks[n] = (uint32_t)req[20] << 24 | (uint32_t)req[21] << 16 | (uint32_t)req[22] << 8 | req[23];
+      n++;
+    }
+  (void)_swix(Socket_Close, _IN(0), s);
+  return n;
+}
+
+static long open_socket(bool tcp, uint16_t port)
+{
+  uint8_t sa[16];
+  int     one = 1;
+  long    s = -1;
+
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, tcp ? 1L : 2L, 0L, &s) != NULL)
+    return -1;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_REUSEADDR, &one, 4L);
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  if (_swix(Socket_Bind, _INR(0, 2), s, sa, 16L) != NULL ||
+      (tcp && _swix(Socket_Listen, _INR(0, 1), s, 16L) != NULL)) {
+    (void)_swix(Socket_Close, _IN(0), s);
+    return -1;
+  }
+  (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one);
+  return s;
+}
+
+static void close_conn(conn_t *c)
+{
+  if (c->smb != NULL)
+    smb_server_close(c->smb);
+  if (c->sock >= 0)
+    (void)_swix(Socket_Close, _IN(0), c->sock);
+  free(c->in);
+  free(c->out);
+  memset(c, 0, sizeof *c);
+  c->sock = -1;
+}
+
+/* The groups joined on every interface with an address (again every 30
+ * seconds, for interfaces that have come since). */
+static void join(void)
+{
+  uint8_t wsd[8] = { 239, 255, 255, 250, 0, 0, 0, 0 }, mdns[8] = { 224, 0, 0, 251, 0, 0, 0, 0 };
+
+  if (socks[S_WSD] >= 0)
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), socks[S_WSD], IPPROTO_IP, IP_ADD_MEMBERSHIP, wsd,
+                8L);
+  if (socks[S_MDNS] >= 0)
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), socks[S_MDNS], IPPROTO_IP, IP_ADD_MEMBERSHIP, mdns,
+                8L);
+}
+
+void smb_net_udp_send(int which, const void *buf, size_t len, uint32_t addr, uint16_t port)
+{
+  uint8_t sa[16];
+  long    s = socks[which == SMB_UDP_WSD ? S_WSD : S_MDNS];
+
+  if (s < 0)
+    return;
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  sa[4] = (uint8_t)(addr >> 24);
+  sa[5] = (uint8_t)(addr >> 16);
+  sa[6] = (uint8_t)(addr >> 8);
+  sa[7] = (uint8_t)addr;
+  (void)_swix(Socket_Sendto, _INR(0, 5), s, buf, (long)len, 0L, sa, 16L);
+}
+
+static void drain_udp(int which)
+{
+  for (int n = 0; n < 32; n++) {
+    uint8_t  sa[16];
+    int      salen = 16;
+    long     got = 0;
+    uint32_t addr;
+    uint16_t port;
+
+    memset(sa, 0, sizeof sa);
+    if (_swix(Socket_Recvfrom, _INR(0, 5) | _OUT(0), socks[which], dgram, 8999L, 0L, sa, &salen,
+              &got) != NULL || got <= 0)
+      return;
+    dgram[got] = 0;
+    addr = (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7];
+    port = (uint16_t)(sa[2] << 8 | sa[3]);
+    if (which == S_MDNS)
+      mdns_input(dgram, (size_t)got, addr, port);
+    else
+      wsd_input(dgram, (size_t)got, addr, port);
+  }
+}
+
+/* The local address a connection came in on (for WS-Discovery's
+ * metadata, which names this machine by it). */
+static uint32_t local_of(uint32_t peer)
+{
+  uint32_t addrs[8], masks[8];
+  unsigned n = smb_interfaces(addrs, masks, 8);
+
+  for (unsigned i = 0; i < n; i++)
+    if ((addrs[i] & masks[i]) == (peer & masks[i]))
+      return addrs[i];
+  return n > 0 ? addrs[0] : 0;
+}
+
+static void accept_on(int which)
+{
+  for (int n = 0; n < 8; n++) {
+    uint8_t sa[16];
+    int     salen = 16;
+    long    s = -1, one = 1;
+    conn_t *c = NULL;
+    char    from[16];
+    uint32_t addr;
+
+    memset(sa, 0, sizeof sa);
+    if (_swix(Socket_Accept, _INR(0, 2) | _OUT(0), socks[which], sa, &salen, &s) != NULL || s < 0)
+      return;
+    addr = (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7];
+    say(addr, from, sizeof from);
+    for (unsigned i = 0; i < CONNS && c == NULL; i++)
+      if (conns[i].sock < 0)
+        c = &conns[i];
+    if (c == NULL || (which == S_SMB && !serving)) {
+      smb_log("connection from %s refused: %s", from, c == NULL ? "too many" : "not serving");
+      (void)_swix(Socket_Close, _IN(0), s);
+      continue;
+    }
+    (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one);
+    memset(c, 0, sizeof *c);
+    c->sock = s;
+    c->addr = addr;
+    c->http = which == S_HTTP;
+    c->last = smb_now_cs();
+    if (!c->http) {
+      if ((c->smb = smb_server_open(s, addr)) == NULL) {
+        smb_log("connection from %s refused: no memory", from);
+        close_conn(c);
+        continue;
+      }
+    } else
+      c->local = local_of(addr);
+  }
+}
+
+static conn_t *conn_of(long sock)
+{
+  for (unsigned i = 0; i < CONNS; i++)
+    if (conns[i].sock == sock)
+      return &conns[i];
+  return NULL;
+}
+
+/* As much of c's queue as the socket takes now. */
+static void flush(conn_t *c)
+{
+  while (c->out_at < c->out_len) {
+    long sent = 0;
+    if (_swix(Socket_Send, _INR(0, 3) | _OUT(0), c->sock, c->out + c->out_at,
+              (long)(c->out_len - c->out_at), 0L, &sent) != NULL || sent <= 0)
+      break;
+    c->out_at += (size_t)sent;
+  }
+  if (c->out_at == c->out_len)
+    c->out_at = c->out_len = 0;
+  else if (c->out_at > c->out_size / 2) {
+    memmove(c->out, c->out + c->out_at, c->out_len - c->out_at);
+    c->out_len -= c->out_at;
+    c->out_at = 0;
+  }
+}
+
+bool smb_net_send(long sock, const void *data, size_t len)
+{
+  conn_t *c = conn_of(sock);
+
+  if (c == NULL)
+    return false;
+  if (c->out_len + len > c->out_size) {
+    size_t   want = c->out_len + len + 65536;
+    uint8_t *more = realloc(c->out, want);
+    if (more == NULL)
+      return false;
+    c->out = more;
+    c->out_size = want;
+  }
+  memcpy(c->out + c->out_len, data, len);
+  c->out_len += len;
+  flush(c);
+  return true;
+}
+
+/* Every whole message in c's buffer answered: false if it was closed. */
+static bool messages(conn_t *c)
+{
+  while (c->have >= 4) {
+    size_t len = (size_t)c->in[1] << 16 | (size_t)c->in[2] << 8 | c->in[3];
+    if (c->in[0] != 0 || len > SMB_MSG_MOST) {
+      if (c->in[0] == 0x85) {                 /* a NetBIOS keep-alive */
+        memmove(c->in, c->in + 4, c->have - 4);
+        c->have -= 4;
+        continue;
+      }
+      close_conn(c);
+      return false;
+    }
+    if (c->have < 4 + len)
+      break;
+    if (!smb_server_input(c->smb, c->in + 4, len)) {
+      close_conn(c);
+      return false;
+    }
+    memmove(c->in, c->in + 4 + len, c->have - 4 - len);
+    c->have -= 4 + len;
+  }
+  return true;
+}
+
+static void read_http(conn_t *c)
+{
+  long  got = 0;
+  char *reply;
+
+  if (c->size < 16384) {
+    uint8_t *more = realloc(c->in, 16385);
+    if (more == NULL) {
+      close_conn(c);
+      return;
+    }
+    c->in = more;
+    c->size = 16384;
+  }
+  if (_swix(Socket_Recv, _INR(0, 3) | _OUT(0), c->sock, c->in + c->have, (long)(c->size - c->have),
+            0L, &got) != NULL || got <= 0) {
+    if (got == 0)
+      close_conn(c);
+    return;
+  }
+  c->have += (size_t)got;
+  c->in[c->have] = 0;
+  {
+    const char *end = strstr((const char *)c->in, "\r\n\r\n");
+    const char *cl = strstr((const char *)c->in, "Content-Length:");
+    size_t      body = cl != NULL ? (size_t)strtoul(cl + 15, NULL, 10) : 0;
+    size_t      n;
+    if (end == NULL || c->have < (size_t)(end + 4 - (const char *)c->in) + body) {
+      if (c->have >= c->size)
+        close_conn(c);
+      return;
+    }
+    if ((reply = malloc(8192)) == NULL) {
+      close_conn(c);
+      return;
+    }
+    n = wsd_http((const char *)c->in, c->have, c->local, reply, 8192);
+    if (n > 0)
+      (void)smb_net_send(c->sock, reply, n);
+    free(reply);
+    c->have = 0;
+  }
+}
+
+/* What c has sent: read, and each whole message answered in turn. */
+static void read_conn(conn_t *c)
+{
+  for (int rounds = 0; rounds < 16; rounds++) {
+    long             got = 0;
+    _kernel_oserror *e;
+
+    if (c->http) {
+      read_http(c);
+      return;
+    }
+    if (c->out_len - c->out_at > OUT_MOST)
+      return;                                /* the client takes its answers first */
+    if (c->size - c->have < 65536 + 4) {
+      size_t   want = c->size == 0 ? 131072 : c->size * 2;
+      uint8_t *more;
+      if (want > SMB_MSG_MOST + 8)
+        want = SMB_MSG_MOST + 8;
+      if (want > c->size) {
+        if ((more = realloc(c->in, want)) == NULL) {
+          close_conn(c);
+          return;
+        }
+        c->in = more;
+        c->size = want;
+      }
+    }
+    e = _swix(Socket_Recv, _INR(0, 3) | _OUT(0), c->sock, c->in + c->have, (long)(c->size - c->have),
+              0L, &got);
+    if (e != NULL) {
+      if ((e->errnum & 0xFF) != EWOULDBLOCK)
+        close_conn(c);
+      return;
+    }
+    if (got == 0) {
+      close_conn(c);
+      return;
+    }
+    c->have += (size_t)got;
+    c->last = smb_now_cs();
+    if (!messages(c))
+      return;
+  }
+}
+
+_kernel_oserror *smb_net(_kernel_swi_regs *r, void *pw)
+{
+  unsigned long last_tick = smb_now_cs();
+
+  (void)r;
+  (void)pw;
+  while (__atomic_load_n(&stop, __ATOMIC_ACQUIRE) == 0) {
+    uint8_t rset[32], wset[32];
+    int64_t tv[2] = { 0, 250000 };
+    long    found = 0, most = 0;
+
+#define SET(set, s)                                                        \
+    do {                                                                   \
+      if ((s) >= 0 && (s) < 256) {                                         \
+        set[(s) >> 3] |= (uint8_t)(1u << ((s) & 7));                       \
+        if ((s) + 1 > most)                                                \
+          most = (s) + 1;                                                  \
+      }                                                                    \
+    } while (0)
+#define ISSET(set, s) ((s) >= 0 && (s) < 256 && (set[(s) >> 3] >> ((s) & 7) & 1) != 0)
+
+    memset(rset, 0, sizeof rset);
+    memset(wset, 0, sizeof wset);
+    for (int i = 0; i < SOCKS; i++)
+      SET(rset, socks[i]);
+    for (unsigned i = 0; i < CONNS; i++)
+      if (conns[i].sock >= 0) {
+        if (conns[i].out_len > conns[i].out_at)
+          SET(wset, conns[i].sock);
+        if (conns[i].out_len - conns[i].out_at <= OUT_MOST)
+          SET(rset, conns[i].sock);
+      }
+    if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), most, rset, wset, 0L, tv, &found) == NULL &&
+        found > 0) {
+      for (int i = 0; i < SOCKS; i++)
+        if (ISSET(rset, socks[i])) {
+          if (i == S_SMB || i == S_HTTP)
+            accept_on(i);
+          else
+            drain_udp(i);
+        }
+      for (unsigned i = 0; i < CONNS; i++) {
+        conn_t *c = &conns[i];
+        if (c->sock < 0)
+          continue;
+        if (ISSET(wset, c->sock))
+          flush(c);
+        if (c->sock >= 0 && ISSET(rset, c->sock))
+          read_conn(c);
+      }
+    }
+    if (smb_now_cs() - last_tick >= 100) {
+      last_tick = smb_now_cs();
+      if (serving)
+        smb_server_tick();
+      wsd_tick();
+      mdns_tick();
+      if (last_tick / 100 % 30 == 0)
+        join();
+      /* A connection silent for 15 minutes is closed (clients echo). */
+      for (unsigned i = 0; i < CONNS; i++)
+        if (conns[i].sock >= 0 && last_tick - conns[i].last > (conns[i].http ? 3000ul : 90000ul))
+          close_conn(&conns[i]);
+    }
+  }
+  return NULL;
+}
+
+static void init_once(void)
+{
+  if (!lock_made) {
+    mtx_init(&net_lock, mtx_plain);
+    lock_made = true;
+    for (unsigned i = 0; i < CONNS; i++)
+      conns[i].sock = -1;
+  }
+}
+
+/* The worker and discovery's sockets, with net_lock. */
+static _kernel_oserror *start_worker(void)
+{
+  static _kernel_oserror no_worker = { 0x4B3, "SMB could not start its worker thread" };
+  static _kernel_oserror no_memory = { 0x4B3, "SMB has no memory for its buffers" };
+
+  if (running)
+    return NULL;
+  if (dgram == NULL && (dgram = malloc(9000)) == NULL)
+    return &no_memory;
+  socks[S_WSD] = open_socket(false, WSD_PORT);
+  socks[S_HTTP] = open_socket(true, WSD_HTTP_PORT);
+  socks[S_MDNS] = open_socket(false, MDNS_PORT);
+  if (socks[S_WSD] >= 0) {
+    int ttl = 1;
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), socks[S_WSD], IPPROTO_IP, IP_MULTICAST_TTL, &ttl, 4L);
+  } else
+    smb_log("WS-Discovery's port 3702 is another program's: Windows will not see this machine");
+  if (socks[S_MDNS] >= 0) {
+    int ttl = 255;
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), socks[S_MDNS], IPPROTO_IP, IP_TTL, &ttl, 4L);
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), socks[S_MDNS], IPPROTO_IP, IP_MULTICAST_TTL, &ttl, 4L);
+  } else
+    smb_log("mDNS's port 5353 is another program's: no _smb._tcp discovery");
+  join();
+  __atomic_store_n(&stop, 0u, __ATOMIC_RELEASE);
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, smb_net_entry, smb_private_word(), "SMB", -1L,
+            &worker) != NULL) {
+    worker = 0;
+    for (int i = S_HTTP; i < SOCKS; i++)
+      if (socks[i] >= 0) {
+        (void)_swix(Socket_Close, _IN(0), socks[i]);
+        socks[i] = -1;
+      }
+    return &no_worker;
+  }
+  running = true;
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  return NULL;
+}
+
+static void stop_worker(void)
+{
+  if (running) {
+    __atomic_store_n(&stop, 1u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+    worker = 0;
+    running = false;
+  }
+  for (unsigned i = 0; i < CONNS; i++)
+    if (conns[i].sock >= 0)
+      close_conn(&conns[i]);
+  for (int i = 0; i < SOCKS; i++)
+    if (socks[i] >= 0) {
+      (void)_swix(Socket_Close, _IN(0), socks[i]);
+      socks[i] = -1;
+    }
+}
+
+_kernel_oserror *smb_net_discover(void)
+{
+  _kernel_oserror *e;
+
+  init_once();
+  mtx_lock(&net_lock);
+  e = start_worker();
+  mtx_unlock(&net_lock);
+  return e;
+}
+
+_kernel_oserror *smb_net_serve(bool on)
+{
+  static _kernel_oserror busy = { 0x4B3, "SMB could not have its port (445): is another SMB server running?" };
+  _kernel_oserror       *e = NULL;
+
+  init_once();
+  mtx_lock(&net_lock);
+  if (on && !serving) {
+    if ((e = start_worker()) == NULL) {
+      /* The listening socket is the worker's to wait on; made here, it
+       * is seen at its next round. */
+      long s = open_socket(true, SMB_PORT);
+      if (s < 0)
+        e = &busy;
+      else {
+        socks[S_SMB] = s;
+        serving = true;
+        smb_log("server started: SMB 2.1, 3.0 and 3.1.1 on TCP 445, signing required, "
+                "encryption when asked; %u share(s)", smb_server_shares());
+        mdns_changed();
+      }
+    }
+  } else if (!on && serving) {
+    serving = false;
+    wsd_bye();
+    stop_worker();
+    smb_server_reset();
+    smb_log("server stopped");
+    e = start_worker();                      /* discovery for the client half goes on */
+  }
+  mtx_unlock(&net_lock);
+  return e;
+}
+
+void smb_net_stop(void)
+{
+  init_once();
+  mtx_lock(&net_lock);
+  if (serving)
+    wsd_bye();
+  serving = false;
+  stop_worker();
+  mtx_unlock(&net_lock);
+  smb_server_reset();
+}
+
+bool smb_net_running(void)
+{
+  return serving;
+}
+
+unsigned smb_net_connections(void)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < CONNS; i++)
+    n += conns[i].sock >= 0 && !conns[i].http;
+  return n;
+}

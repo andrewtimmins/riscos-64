@@ -1,0 +1,527 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* mdns.c: DNS-SD over multicast DNS (RFC 6762, RFC 6763; the message
+ * format RFC 1035) for _smb._tcp, the NFS module's c.mdns made to answer
+ * for SMB (Doc.Plans.FileSharing has a NetDiscovery module for every
+ * protocol later; until then each module answers for its own service,
+ * kept to one file so that it can move there).
+ *
+ * Responder: while the server is on with a share, this machine is an
+ * instance "<machine>" of _smb._tcp.local, its SRV giving <machine>.local
+ * and port 445 and an empty TXT, and <machine>.local's A records this
+ * machine's addresses: what macOS's Finder shows under Network.
+ * Announced when the server starts and answered when asked (PTR
+ * _smb._tcp.local, _services._dns-sd._udp.local, the SRV, TXT and A
+ * names); a question asking for a unicast answer, or from a port other
+ * than 5353, is answered to its sender.
+ *
+ * Browser: a PTR question for _smb._tcp.local, sent when asked
+ * (SMB_Client 0, *SMB Discover) and every minute while anything is
+ * listening; what comes back is gathered into instances with a machine,
+ * an address and a port, which the Network window lists. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+
+#include "smbmod.h"
+
+#define MDNS_GROUP  0xE00000FBu           /* 224.0.0.251 */
+#define TYPE_A      1u
+#define TYPE_PTR    12u
+#define TYPE_TXT    16u
+#define TYPE_SRV    33u
+#define TYPE_ANY    255u
+#define CLASS_IN    1u
+#define TTL         120u
+#define FOUND_MOST  48u
+#define FOUND_CS    48000ul               /* an instance not heard for 8 minutes goes */
+#define BROWSE_CS   6000ul
+
+static const char service[] = "_smb._tcp.local";
+static const char services[] = "_services._dns-sd._udp.local";
+
+static mdns_found_t  found[FOUND_MOST];
+static volatile int  held;
+static bool          announce_on = true;
+static unsigned      announce_left;
+static unsigned long announce_at, browse_at;
+static bool          browsing;
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+/* This machine as one DNS label: letters, digits and '-'. */
+static void host_label(char *out, size_t size)
+{
+  char   name[64];
+  size_t n = 0;
+
+  smb_machine_name(name, sizeof name);
+  for (const char *p = name; *p != '\0' && n + 1 < size && n < 63; p++) {
+    char c = *p;
+    out[n++] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ? c : '-';
+  }
+  out[n] = '\0';
+  if (n == 0)
+    snprintf(out, size, "riscos");
+}
+
+/* --- messages ------------------------------------------------------------- */
+
+typedef struct {
+  uint8_t *buf;
+  size_t   len, at;
+  bool     err;
+} msg_t;
+
+static void mput8(msg_t *m, unsigned v)
+{
+  if (m->at + 1 > m->len) {
+    m->err = true;
+    return;
+  }
+  m->buf[m->at++] = (uint8_t)v;
+}
+
+static void mput16(msg_t *m, unsigned v)
+{
+  mput8(m, v >> 8 & 255);
+  mput8(m, v & 255);
+}
+
+static void mput32(msg_t *m, uint32_t v)
+{
+  mput16(m, v >> 16);
+  mput16(m, v & 0xFFFFu);
+}
+
+/* A name: labels from parts, each part one label (it may hold dots,
+ * as an instance's may), then the dotted rest. */
+static void put_name(msg_t *m, const char *label, const char *rest)
+{
+  if (label != NULL) {
+    size_t n = strlen(label);
+    if (n > 63)
+      n = 63;
+    mput8(m, (unsigned)n);
+    for (size_t i = 0; i < n; i++)
+      mput8(m, (uint8_t)label[i]);
+  }
+  while (rest != NULL && *rest != '\0') {
+    size_t n = strcspn(rest, ".");
+    mput8(m, (unsigned)n);
+    for (size_t i = 0; i < n; i++)
+      mput8(m, (uint8_t)rest[i]);
+    rest += n;
+    if (*rest == '.')
+      rest++;
+  }
+  mput8(m, 0);
+}
+
+static size_t rdata_start(msg_t *m, const char *label, const char *rest, unsigned type,
+                          bool flush)
+{
+  put_name(m, label, rest);
+  mput16(m, type);
+  mput16(m, CLASS_IN | (flush ? 0x8000u : 0));
+  mput32(m, TTL);
+  mput16(m, 0);                               /* the length, set by rdata_end */
+  return m->at;
+}
+
+static void rdata_end(msg_t *m, size_t start)
+{
+  size_t n = m->at - start;
+
+  if (!m->err) {
+    m->buf[start - 2] = (uint8_t)(n >> 8);
+    m->buf[start - 1] = (uint8_t)n;
+  }
+}
+
+/* Reading: a name at *at (compression followed) into out, dotted. */
+static bool read_name(const uint8_t *buf, size_t len, size_t *at, char *out, size_t size)
+{
+  size_t p = *at, n = 0;
+  bool   jumped = false;
+  int    hops = 0;
+
+  for (;;) {
+    unsigned l;
+    if (p >= len)
+      return false;
+    l = buf[p];
+    if ((l & 0xC0u) == 0xC0u) {
+      if (p + 1 >= len || ++hops > 16)
+        return false;
+      if (!jumped)
+        *at = p + 2;
+      jumped = true;
+      p = (l & 0x3Fu) << 8 | buf[p + 1];
+      continue;
+    }
+    p++;
+    if (l == 0)
+      break;
+    if (p + l > len)
+      return false;
+    if (n > 0 && n + 1 < size)
+      out[n++] = '.';
+    for (unsigned i = 0; i < l && n + 1 < size; i++)
+      out[n++] = (char)buf[p + i];
+    p += l;
+  }
+  out[n] = '\0';
+  if (!jumped)
+    *at = p;
+  return true;
+}
+
+static unsigned mget16(const uint8_t *p)
+{
+  return (unsigned)p[0] << 8 | p[1];
+}
+
+/* --- the responder ----------------------------------------------------------- */
+
+/* Our instance's records into m: counts added. */
+static void put_instance(msg_t *m, const char *host, const char *share, uint32_t me,
+                         unsigned *answers, unsigned *extra, bool ptr_answer)
+{
+  size_t s;
+
+  (void)share;
+  if (ptr_answer) {
+    s = rdata_start(m, NULL, service, TYPE_PTR, false);
+    put_name(m, host, service);
+    rdata_end(m, s);
+    (*answers)++;
+  }
+  s = rdata_start(m, host, service, TYPE_SRV, true);
+  mput16(m, 0);
+  mput16(m, 0);
+  mput16(m, SMB_PORT);
+  put_name(m, host, "local");
+  rdata_end(m, s);
+  s = rdata_start(m, host, service, TYPE_TXT, true);
+  mput8(m, 0);                                /* no keys: an empty TXT, as RFC 6763 6.1 has it */
+  rdata_end(m, s);
+  *extra += 2;
+  (void)me;
+}
+
+static void put_addresses(msg_t *m, const char *host, uint32_t only, unsigned *count)
+{
+  uint32_t addrs[8], masks[8];
+  unsigned n = smb_interfaces(addrs, masks, 8);
+
+  for (unsigned i = 0; i < n; i++) {
+    size_t s;
+    if (only != 0 && (only & masks[i]) != (addrs[i] & masks[i]))
+      continue;
+    s = rdata_start(m, host, "local", TYPE_A, true);
+    mput32(m, addrs[i]);
+    rdata_end(m, s);
+    (*count)++;
+  }
+}
+
+/* A response: everything (all), or what one question asks. */
+static void respond(unsigned qtype, const char *qname, uint32_t to, uint16_t port, uint16_t id)
+{
+  uint8_t  buf[1400];
+  msg_t    m = { buf, sizeof buf, 12, false };
+  char     host[64], hostname[80], name[64], detail[200];
+  unsigned answers = 0, extra = 0;
+  bool     all = qname == NULL;
+
+  host_label(host, sizeof host);
+  snprintf(hostname, sizeof hostname, "%s.local", host);
+  if (all || strcasecmp(qname, service) == 0) {
+    if (!all && qtype != TYPE_PTR && qtype != TYPE_ANY)
+      return;
+    if (smb_net_running() && smb_server_shares() > 0)
+      put_instance(&m, host, host, 0, &answers, &extra, true);
+    if (answers == 0)
+      return;
+    put_addresses(&m, host, to == MDNS_GROUP ? 0 : to, &extra);
+  } else if (strcasecmp(qname, services) == 0) {
+    size_t s;
+    if (!smb_net_running() || smb_server_shares() == 0)
+      return;
+    s = rdata_start(&m, NULL, services, TYPE_PTR, false);
+    put_name(&m, NULL, service);
+    rdata_end(&m, s);
+    answers++;
+  } else if (strcasecmp(qname, hostname) == 0) {
+    if (qtype != TYPE_A && qtype != TYPE_ANY)
+      return;
+    put_addresses(&m, host, to == MDNS_GROUP ? 0 : to, &answers);
+  } else {
+    /* Our instance's SRV or TXT. */
+    char full[200];
+    snprintf(full, sizeof full, "%s.%s", host, service);
+    if (strcasecmp(qname, full) != 0 || !smb_net_running()) {
+      (void)name;
+      (void)detail;
+      return;
+    }
+    {
+      unsigned none = 0;
+      put_instance(&m, host, host, 0, &none, &answers, false);
+      put_addresses(&m, host, to == MDNS_GROUP ? 0 : to, &extra);
+    }
+  }
+  if (m.err || answers == 0)
+    return;
+  buf[0] = (uint8_t)(id >> 8);
+  buf[1] = (uint8_t)id;
+  buf[2] = 0x84;                              /* a response, authoritative */
+  buf[3] = 0;
+  buf[4] = buf[5] = 0;
+  buf[6] = (uint8_t)(answers >> 8);
+  buf[7] = (uint8_t)answers;
+  buf[8] = buf[9] = 0;
+  buf[10] = (uint8_t)(extra >> 8);
+  buf[11] = (uint8_t)extra;
+  smb_net_udp_send(SMB_UDP_MDNS, buf, m.at, to, port);
+}
+
+/* --- the browser -------------------------------------------------------------- */
+
+static mdns_found_t *found_named(const char *instance, bool make)
+{
+  mdns_found_t *free_one = NULL;
+
+  for (unsigned i = 0; i < FOUND_MOST; i++) {
+    if (found[i].instance[0] == '\0') {
+      if (free_one == NULL)
+        free_one = &found[i];
+      continue;
+    }
+    if (strcasecmp(found[i].instance, instance) == 0)
+      return &found[i];
+  }
+  if (!make || free_one == NULL)
+    return NULL;
+  memset(free_one, 0, sizeof *free_one);
+  snprintf(free_one->instance, sizeof free_one->instance, "%s", instance);
+  return free_one;
+}
+
+/* An instance's full name to its own label ("x._smb._tcp.local"). */
+static bool instance_of(const char *full, char *out, size_t size)
+{
+  size_t n = strlen(full), s = strlen(service);
+
+  if (n <= s + 1 || strcasecmp(full + n - s, service) != 0 || full[n - s - 1] != '.')
+    return false;
+  snprintf(out, size, "%.*s", (int)(n - s - 1), full);
+  return true;
+}
+
+static void heard(const uint8_t *buf, size_t len, uint32_t from)
+{
+  unsigned qd = mget16(buf + 4), an = mget16(buf + 6), ns = mget16(buf + 8), ar = mget16(buf + 10);
+  size_t   at = 12;
+  struct { char host[80]; uint32_t addr; } hosts[8];
+  unsigned nhosts = 0;
+  uint32_t own[8], masks[8];
+  unsigned nown = smb_interfaces(own, masks, 8);
+
+  for (unsigned i = 0; i < nown; i++)
+    if (own[i] == from)
+      return;                                 /* our own announcement */
+  for (unsigned i = 0; i < qd; i++) {
+    char name[256];
+    if (!read_name(buf, len, &at, name, sizeof name) || at + 4 > len)
+      return;
+    at += 4;
+  }
+  lock();
+  for (unsigned i = 0; i < an + ns + ar; i++) {
+    char     name[256], inst[128];
+    unsigned type, rdlen;
+    size_t   rd;
+    if (!read_name(buf, len, &at, name, sizeof name) || at + 10 > len)
+      break;
+    type = mget16(buf + at);
+    rdlen = mget16(buf + at + 8);
+    rd = at + 10;
+    if (rd + rdlen > len)
+      break;
+    at = rd + rdlen;
+    if (type == TYPE_PTR && strcasecmp(name, service) == 0) {
+      char target[256];
+      size_t p = rd;
+      if (read_name(buf, len, &p, target, sizeof target) && instance_of(target, inst, sizeof inst)) {
+        mdns_found_t *f = found_named(inst, true);
+        if (f != NULL)
+          f->heard = smb_now_cs();
+      }
+    } else if (type == TYPE_SRV && rdlen >= 7 && instance_of(name, inst, sizeof inst)) {
+      mdns_found_t *f = found_named(inst, true);
+      char          target[256];
+      size_t        p = rd + 6;
+      if (f != NULL && read_name(buf, len, &p, target, sizeof target)) {
+        f->port = (uint16_t)mget16(buf + rd + 4);
+        snprintf(f->host, sizeof f->host, "%s", target);
+        f->heard = smb_now_cs();
+      }
+    } else if (type == TYPE_TXT && instance_of(name, inst, sizeof inst)) {
+      mdns_found_t *f = found_named(inst, true);
+      (void)f;                               /* _smb._tcp's TXT has nothing we need */
+    } else if (type == TYPE_A && rdlen == 4 && nhosts < 8) {
+      snprintf(hosts[nhosts].host, sizeof hosts[nhosts].host, "%s", name);
+      hosts[nhosts].addr = (uint32_t)buf[rd] << 24 | (uint32_t)buf[rd + 1] << 16 |
+                           (uint32_t)buf[rd + 2] << 8 | buf[rd + 3];
+      nhosts++;
+    }
+  }
+  /* Addresses: from this message's A records, else the sender's. */
+  for (unsigned i = 0; i < FOUND_MOST; i++) {
+    mdns_found_t *f = &found[i];
+    if (f->instance[0] == '\0' || f->host[0] == '\0')
+      continue;
+    for (unsigned k = 0; k < nhosts; k++)
+      if (strcasecmp(hosts[k].host, f->host) == 0)
+        f->addr = hosts[k].addr;
+    if (f->addr == 0 && f->heard == smb_now_cs())
+      f->addr = from;
+  }
+  unlock();
+}
+
+void mdns_input(const uint8_t *buf, size_t len, uint32_t addr, uint16_t port)
+{
+  unsigned flags, qd;
+  size_t   at = 12;
+
+  if (len < 12)
+    return;
+  flags = mget16(buf + 2);
+  if ((flags & 0x8000u) != 0) {
+    heard(buf, len, addr);
+    return;
+  }
+  if (!announce_on || !smb_net_running())
+    return;
+  qd = mget16(buf + 4);
+  for (unsigned i = 0; i < qd && i < 8; i++) {
+    char     name[256];
+    unsigned type, klass;
+    if (!read_name(buf, len, &at, name, sizeof name) || at + 4 > len)
+      return;
+    type = mget16(buf + at);
+    klass = mget16(buf + at + 2);
+    at += 4;
+    /* Unicast to the asker if it asked (QU) or is not a resolver on 5353
+     * (RFC 6762 5.5 and 6.7), with its id; else to the group. */
+    if (port != MDNS_PORT)
+      respond(type, name, addr, port, (uint16_t)mget16(buf));
+    else if ((klass & 0x8000u) != 0)
+      respond(type, name, addr, port, 0);
+    else
+      respond(type, name, MDNS_GROUP, MDNS_PORT, 0);
+  }
+}
+
+void mdns_browse(void)
+{
+  uint8_t buf[64];
+  msg_t   m = { buf, sizeof buf, 12, false };
+
+  memset(buf, 0, 12);
+  buf[5] = 1;                                  /* one question */
+  put_name(&m, NULL, service);
+  mput16(&m, TYPE_PTR);
+  mput16(&m, CLASS_IN);
+  if (!m.err)
+    smb_net_udp_send(SMB_UDP_MDNS, buf, m.at, MDNS_GROUP, MDNS_PORT);
+  browsing = true;
+  browse_at = smb_now_cs();
+}
+
+void mdns_tick(void)
+{
+  unsigned long now = smb_now_cs();
+
+  if (announce_left > 0 && now - announce_at >= 100) {
+    if (announce_on && smb_net_running())
+      respond(TYPE_PTR, NULL, MDNS_GROUP, MDNS_PORT, 0);
+    announce_left--;
+    announce_at = now;
+  }
+  if (browsing && now - browse_at >= BROWSE_CS)
+    mdns_browse();
+  lock();
+  for (unsigned i = 0; i < FOUND_MOST; i++)
+    if (found[i].instance[0] != '\0' && now - found[i].heard > FOUND_CS)
+      found[i].instance[0] = '\0';
+  unlock();
+}
+
+void mdns_changed(void)
+{
+  announce_left = 2;
+  announce_at = 0;
+}
+
+void mdns_set_announce(bool on)
+{
+  announce_on = on;
+}
+
+bool mdns_found_at(unsigned i, mdns_found_t *out)
+{
+  unsigned n = 0;
+  bool     ok = false;
+
+  lock();
+  for (unsigned k = 0; k < FOUND_MOST && !ok; k++)
+    if (found[k].instance[0] != '\0' && found[k].addr != 0 && n++ == i) {
+      *out = found[k];
+      ok = true;
+    }
+  unlock();
+  return ok;
+}
+
+void mdns_forget(void)
+{
+  lock();
+  memset(found, 0, sizeof found);
+  unlock();
+  browsing = false;
+}

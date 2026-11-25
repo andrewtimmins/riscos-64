@@ -1,0 +1,753 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: SMB (Doc.Plans.FileSharing), one module with a server half
+ * and a client half, as ShareFS and NFS are, written from Microsoft's
+ * published specifications alone: [MS-SMB2], [MS-NLMP], [MS-SPNG] and RFC
+ * 4178, [MS-ERREF], [MS-FSCC], [MS-SRVS] and [MS-RPCE] (with C706), and
+ * for discovery WS-Discovery 1.1 with [MS-PBSD]'s and Windows' device
+ * profile, and RFC 6762 and 6763.  No Samba or other GPL code.
+ *
+ *   - Server (c.server, c.files, c.auth, c.rpc, c.net): off until the
+ *     shares list says "Server SMB on" (*FileShare Server SMB On, the
+ *     File sharing page); serves the list's shares that have an SMB
+ *     line.  !Boot's *SMB Boot starts it at boot when the list has it
+ *     on, and the ShareFS module's *FileShare issues
+ *     Service_FileSharesChanged after every change, at which this module
+ *     reads the list again and starts or stops.  Accounts log on with
+ *     NTLMv2 checked by the Users module (Users_CheckNTLM; an account must
+ *     have "Allow SMB" ticked on the Users page), never root.
+ *   - Discovery (c.wsd, c.mdns): WS-Discovery, so that Windows Explorer's
+ *     Network shows this machine, and mDNS's _smb._tcp for Macs.
+ *   - Client (c.client, c.clientfs): SMB:: discs on the VFS (*SMB Mount
+ *     //server/share, SMB_Client 2 from the Network application), with
+ *     the person's own saved secret (Choices:Network.Secrets).
+ *   - Every log-on, refusal, connection, start and stop goes on the
+ *     serial line ("smb: ...", boot-shows-everything), and the last 64
+ *     lines are kept for *SMB Log.
+ *
+ * SWI chunk &82140 (Doc.Plans.Allocations), filing system number 156. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "mbedtls_riscos64.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+
+#include "SMBHdr.h"
+#include "smbmod.h"
+
+const void *Resources(void);
+
+#define PROCESS_READ_IDS 20L
+#define GID_WHEEL        10u
+#define HAL_BOARD_INFO   141
+
+static _kernel_oserror not_admin  = { 0x46D, "Only root or an administrator (group wheel) may change that" };
+static _kernel_oserror syntax     = { 0x4B0, "Syntax: *SMB [Status | Start | Stop | Boot | Shares | Sessions | Mount //<server>/<share> [-User <name>] [-ReadOnly] | Dismount <disc> | Mounts | Discover | Found | Log | SelfTest]" };
+static _kernel_oserror where      = { 0x4B0, "There is no machine of that name or address" };
+static _kernel_oserror bad_reason = { 0x1E6, "Unknown SMB_Client reason" };
+
+static void *private_word;
+
+void *smb_private_word(void)
+{
+  return private_word;
+}
+
+unsigned long smb_now_cs(void)
+{
+  long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+uint64_t smb_filetime_now(void)
+{
+  /* OS_Word 14 3: the real time, 5 bytes of centiseconds since 1900. */
+  uint8_t  b[8] = { 3 };
+  uint64_t cs;
+
+  if (_swix(OS_Word, _INR(0, 1), 14L, b) != NULL)
+    return 116444736000000000ull;
+  cs = (uint64_t)b[0] | (uint64_t)b[1] << 8 | (uint64_t)b[2] << 16 | (uint64_t)b[3] << 24 |
+       (uint64_t)b[4] << 32;
+  /* 1900 to 1601: 299 years and 72 leap days. */
+  return cs * 100000ull + 94354848000000000ull;
+}
+
+void smb_random(void *out, size_t len)
+{
+  if (!mbedtls_riscos64_random(out, len)) {
+    /* No hardware source: the monotonic clock stirred, never zeros. */
+    uint8_t *p = out;
+    uint64_t x = smb_now_cs() * 0x9E3779B97F4A7C15ull ^ (uint64_t)(uintptr_t)out;
+    for (size_t i = 0; i < len; i++) {
+      x ^= x << 13;
+      x ^= x >> 7;
+      x ^= x << 17;
+      p[i] = (uint8_t)x;
+    }
+  }
+}
+
+#define RECENT      64u
+#define RECENT_LINE 160u
+static char          recent[RECENT][RECENT_LINE];
+static unsigned      recent_next;
+static volatile int  recent_held;
+
+void smb_log(const char *format, ...)
+{
+  static void (*put)(long c);
+  char        line[400];
+  va_list     ap;
+
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  while (__atomic_exchange_n(&recent_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  snprintf(recent[recent_next % RECENT], RECENT_LINE, "%lu %s", smb_now_cs() / 100, line);
+  recent_next++;
+  __atomic_store_n(&recent_held, 0, __ATOMIC_RELEASE);
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = "smb: "; *c != 0; c++)
+    put((unsigned char)*c);
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+/* --- this machine ------------------------------------------------------------ */
+
+typedef struct {
+  uint32_t size, flags, revision, memory_mb;
+  char     name[48], maker[32], pcb[16], soc[16], cores[48], summary[256], notice[320],
+           header[512], bootargs[256], gpu[48], firmware[96], serial[40];
+} board_info_t;
+
+/* As ShareFS and NFS name this machine: Inet$HostName, else the board's
+ * first two words and the end of its serial number. */
+void smb_machine_name(char *out, size_t size)
+{
+  static char          cached[64];
+  static unsigned long at;
+  long                 len = 0;
+
+  if (cached[0] != '\0' && smb_now_cs() - at < 3000) {
+    snprintf(out, size, "%s", cached);
+    return;
+  }
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Inet$HostName", cached, (long)sizeof cached - 1,
+            0L, 3L, &len) == NULL && len > 0) {
+    cached[len] = '\0';
+    if (strcasecmp(cached, "ARM_NoName") != 0 && strcasecmp(cached, "riscos") != 0) {
+      at = smb_now_cs();
+      snprintf(out, size, "%s", cached);
+      return;
+    }
+  }
+  snprintf(cached, sizeof cached, "RISC-OS");
+  {
+    board_info_t *b = calloc(1, sizeof *b);
+    long          ok = 0;
+    size_t        n = 0, sn;
+    int           words = 0;
+    if (b != NULL) {
+      b->size = sizeof *b;
+      if (_swix(OS_Hardware, _IN(0) | _INR(8, 9) | _OUT(0), b, 0L, (long)HAL_BOARD_INFO, &ok) ==
+              NULL && ok == 1 && b->name[0] != '\0') {
+        for (const char *p = b->name; *p != '\0' && n + 6 < sizeof cached && words < 2; p++) {
+          if (*p == ' ') {
+            if (++words < 2)
+              cached[n++] = '-';
+          } else if (*p != ',')
+            cached[n++] = *p;
+          else
+            break;
+        }
+        cached[n] = '\0';
+        sn = strlen(b->serial);
+        if (sn >= 4)
+          snprintf(cached + n, sizeof cached - n, "-%s", b->serial + sn - 4);
+      }
+      free(b);
+    }
+  }
+  at = smb_now_cs();
+  snprintf(out, size, "%s", cached);
+}
+
+void smb_netbios_name(char *out, size_t size)
+{
+  char   name[64];
+  size_t n = 0;
+
+  smb_machine_name(name, sizeof name);
+  for (const char *p = name; *p != '\0' && *p != '.' && n < 15 && n + 1 < size; p++) {
+    char c = *p;
+    out[n++] = c >= 'a' && c <= 'z' ? (char)(c - 32)
+             : (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ? c : '-';
+  }
+  out[n] = '\0';
+}
+
+static bool caller_admin(void)
+{
+  uint32_t ids[6 + 32];
+
+  memset(ids, 0, sizeof ids);
+  if (_swix(OS_Process, _INR(0, 3), PROCESS_READ_IDS, 0L, ids, (long)sizeof ids) != NULL)
+    return false;
+  if (ids[1] == 0 || ids[4] == GID_WHEEL)
+    return true;
+  for (unsigned i = 6; i < sizeof ids / sizeof ids[0]; i++)
+    if (ids[i] == GID_WHEEL)
+      return true;
+  return false;
+}
+
+static bool parse_addr(const char *s, size_t len, uint32_t *addr)
+{
+  uint32_t a = 0;
+  size_t   at = 0;
+
+  for (int part = 0; part < 4; part++) {
+    unsigned v = 0, digits = 0;
+    while (at < len && s[at] >= '0' && s[at] <= '9' && digits < 4) {
+      v = v * 10 + (unsigned)(s[at++] - '0');
+      digits++;
+    }
+    if (digits == 0 || v > 255 || (part < 3 && (at >= len || s[at++] != '.')))
+      return false;
+    a = a << 8 | v;
+  }
+  if (at != len)
+    return false;
+  *addr = a;
+  return true;
+}
+
+/* A machine by address, by a name discovery has heard, or by the Resolver. */
+static bool machine_addr(const char *s, size_t len, uint32_t *addr)
+{
+  char         name[128];
+  mdns_found_t f;
+  wsd_found_t  w;
+  long         h = 0;
+
+  if (parse_addr(s, len, addr))
+    return true;
+  if (len == 0 || len >= sizeof name)
+    return false;
+  memcpy(name, s, len);
+  name[len] = '\0';
+  for (unsigned i = 0; mdns_found_at(i, &f); i++) {
+    size_t n = strlen(name);
+    if (strcasecmp(f.host, name) == 0 || strcasecmp(f.instance, name) == 0 ||
+        (strncasecmp(f.host, name, n) == 0 && strcasecmp(f.host + n, ".local") == 0)) {
+      *addr = f.addr;
+      return true;
+    }
+  }
+  for (unsigned i = 0; wsd_found_at(i, &w); i++)
+    if (strcasecmp(w.name, name) == 0) {
+      *addr = w.addr;
+      return true;
+    }
+  /* Resolver_GetHost (&46001): R0 the name -> R1 a hostent. */
+  if (_swix(0x46001, _IN(0) | _OUT(1), name, &h) == NULL && h != 0) {
+    struct hostent_ { char *name; char **aliases; int type, len; char **list; } *he = (void *)h;
+    if (he->list != NULL && he->list[0] != NULL) {
+      const uint8_t *b = (const uint8_t *)he->list[0];
+      *addr = (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+      return true;
+    }
+  }
+  return false;
+}
+
+/* "//server/share", "\\server\share" or "smb://server/share": the server
+ * (name and address) and the share. */
+static bool split_target(const char *t, char *server, size_t ssize, uint32_t *addr, char *share,
+                         size_t shsize)
+{
+  const char *p = t, *slash;
+
+  if (strncasecmp(p, "smb://", 6) == 0)
+    p += 6;
+  else if ((p[0] == '/' && p[1] == '/') || (p[0] == '\\' && p[1] == '\\'))
+    p += 2;
+  else
+    return false;
+  slash = p + strcspn(p, "/\\");
+  if (*slash == '\0' || slash == p || slash[1] == '\0' || (size_t)(slash - p) >= ssize)
+    return false;
+  memcpy(server, p, (size_t)(slash - p));
+  server[slash - p] = '\0';
+  snprintf(share, shsize, "%s", slash + 1);
+  share[strcspn(share, "/\\")] = '\0';
+  return machine_addr(server, strlen(server), addr);
+}
+
+static void say_addr(uint32_t a)
+{
+  printf("%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16 & 255), (unsigned)(a >> 8 & 255),
+         (unsigned)(a & 255));
+}
+
+/* --- the server, by the list ---------------------------------------------------- */
+
+static _kernel_oserror *follow_list(void)
+{
+  bool on = smb_server_load();
+
+  return smb_net_serve(on);
+}
+
+/* --- commands ---------------------------------------------------------------------- */
+
+#define WORDS 6
+static int split(const char *args, char words[WORDS][300])
+{
+  int n = 0;
+
+  while (n < WORDS) {
+    size_t len = 0;
+    while (*args == ' ')
+      args++;
+    if ((unsigned char)*args < ' ')
+      break;
+    while ((unsigned char)*args > ' ') {
+      if (len < 299)
+        words[n][len++] = *args;
+      args++;
+    }
+    words[n][len] = '\0';
+    n++;
+  }
+  return n;
+}
+
+static void print_share(void *ctx, const char *share)
+{
+  (void)ctx;
+  printf("  %s\n", share);
+}
+
+static _kernel_oserror *cmd_smb(const char *args)
+{
+  char w[WORDS][300];
+  int  n = split(args, w);
+
+  if (n == 0 || strcasecmp(w[0], "Status") == 0) {
+    smb_disc_t d;
+    unsigned   mounts = 0;
+    for (unsigned i = 0; clientfs_at(i, &d); i++)
+      mounts++;
+    printf("SMB server: %s", smb_net_running() ? "on" : "off");
+    if (smb_net_running())
+      printf(", %u connection(s), %u session(s), %lu request(s)", smb_net_connections(),
+             smb_server_sessions(), smb_server_requests());
+    printf("\nShares: %u (*SMB Shares); SMB discs mounted: %u (*SMB Mounts)\n",
+           smb_server_shares(), mounts);
+    printf("Change notification: not served (the VFS has none yet); oplocks and leases: none\n");
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Shares") == 0) {
+    char name[64], detail[400];
+    if (n >= 2) {
+      uint32_t addr;
+      char     user[64] = "", pass[128] = "", dom[64] = "";
+      if (!machine_addr(w[1], strlen(w[1]), &addr))
+        return &where;
+      (void)client_secret(w[1], user, sizeof user, pass, sizeof pass, dom, sizeof dom);
+      {
+        _kernel_oserror *e = clientfs_shares(addr, w[1], user, pass, dom, print_share, NULL);
+        memset(pass, 0, sizeof pass);
+        return e;
+      }
+    }
+    (void)smb_server_load();
+    for (unsigned i = 0; smb_server_share_at(i, name, sizeof name, detail, sizeof detail); i++)
+      printf("  %-20s %s\n", name, detail);
+    if (smb_server_shares() == 0)
+      printf("No shares are offered by SMB (*FileShare SMB <name> On)\n");
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Sessions") == 0) {
+    char line[160];
+    unsigned i;
+    for (i = 0; smb_server_session_at(i, line, sizeof line); i++)
+      printf("  %s\n", line);
+    if (i == 0)
+      printf("No one is connected by SMB\n");
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Boot") == 0) {
+    if (!smb_server_load()) {
+      smb_log("off at boot (the File sharing page, or *FileShare Server SMB On)");
+      return NULL;
+    }
+    return smb_net_serve(true);
+  }
+  if (strcasecmp(w[0], "Start") == 0 || strcasecmp(w[0], "Stop") == 0) {
+    if (!caller_admin())
+      return &not_admin;
+    (void)smb_server_load();
+    return smb_net_serve(strcasecmp(w[0], "Start") == 0);
+  }
+  if (strcasecmp(w[0], "Mount") == 0 && n >= 2) {
+    uint32_t         addr;
+    char             server[64], share[64], name[32], user[64] = "", pass[128] = "", dom[64] = "";
+    bool             ro = false;
+    _kernel_oserror *e;
+    if (!split_target(w[1], server, sizeof server, &addr, share, sizeof share))
+      return &where;
+    (void)client_secret(server, user, sizeof user, pass, sizeof pass, dom, sizeof dom);
+    for (int i = 2; i < n; i++) {
+      if (strcasecmp(w[i], "-ReadOnly") == 0)
+        ro = true;
+      else if (strcasecmp(w[i], "-User") == 0 && i + 1 < n)
+        snprintf(user, sizeof user, "%s", w[++i]);
+      else if (strcasecmp(w[i], "-Password") == 0 && i + 1 < n)
+        snprintf(pass, sizeof pass, "%s", w[++i]);
+    }
+    e = clientfs_mount(addr, server, share, user, pass, dom, ro, name, sizeof name);
+    memset(pass, 0, sizeof pass);
+    memset(w, 0, sizeof w);
+    if (e != NULL)
+      return e;
+    printf("SMB::%s\n", name);
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Dismount") == 0 && n == 2)
+    return clientfs_dismount(w[1]);
+  if (strcasecmp(w[0], "Mounts") == 0) {
+    smb_disc_t d;
+    unsigned   i;
+    for (i = 0; clientfs_at(i, &d); i++) {
+      printf("  SMB::%-16s //%s/%s (", d.name, d.server, d.share);
+      say_addr(d.addr);
+      printf("), SMB %x.%x%s%s%s, %lu request(s)\n", d.dialect >> 8, d.dialect & 0xFF,
+             d.signing ? ", signed" : "", d.encrypted ? ", encrypted" : "", d.gone ? " (gone)" : "",
+             d.requests);
+    }
+    if (i == 0)
+      printf("No SMB discs mounted\n");
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Discover") == 0) {
+    _kernel_oserror *e = smb_net_discover();
+    if (e != NULL)
+      return e;
+    mdns_browse();
+    wsd_probe();
+    printf("Asked the network (mDNS _smb._tcp and WS-Discovery); *SMB Found in a moment\n");
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Found") == 0) {
+    mdns_found_t f;
+    wsd_found_t  d;
+    unsigned     i, k;
+    for (i = 0; mdns_found_at(i, &f); i++) {
+      printf("  %-32s ", f.instance);
+      say_addr(f.addr);
+      printf(" (%s, mDNS)\n", f.host);
+    }
+    for (k = 0; wsd_found_at(k, &d); k++) {
+      printf("  %-32s ", d.name);
+      say_addr(d.addr);
+      printf(" (WS-Discovery)\n");
+    }
+    if (i + k == 0)
+      printf("No SMB servers heard (*SMB Discover)\n");
+    return NULL;
+  }
+  if (strcasecmp(w[0], "SelfTest") == 0) {
+    printf("SMB self-test: %u failed (*SMB Log for each check)\n", smb_selftest());
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Log") == 0) {
+    unsigned from = recent_next > RECENT ? recent_next - RECENT : 0;
+    for (unsigned i = from; i < recent_next; i++) {
+      char line[RECENT_LINE];
+      while (__atomic_exchange_n(&recent_held, 1, __ATOMIC_ACQUIRE) != 0)
+        ;
+      memcpy(line, recent[i % RECENT], sizeof line);
+      __atomic_store_n(&recent_held, 0, __ATOMIC_RELEASE);
+      printf("%s\n", line);
+    }
+    return NULL;
+  }
+  return &syntax;
+}
+
+_kernel_oserror *smb_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  (void)argc;
+  (void)pw;
+  if (cmd_no == CMD_SMB)
+    return cmd_smb(args);
+  return NULL;
+}
+
+/* --- SWIs --------------------------------------------------------------------------- */
+
+typedef struct {
+  char    *buf;
+  size_t   size, at;
+  unsigned count;
+} names_t;
+
+static void add_name(void *ctx, const char *name)
+{
+  names_t *p = ctx;
+  size_t   n = strlen(name) + 1;
+
+  if (p->at + n <= p->size) {
+    memcpy(p->buf + p->at, name, n);
+    p->at += n;
+    p->count++;
+  }
+}
+
+/* SMB_Client (&82140): the client half, for the Network application, with
+ * ShareFS_Client's reason numbers where they mean the same:
+ *   0  on: discovery on, and the network asked now (mDNS, WS-Discovery)
+ *   1  a server heard: R1 which (from 0), R2 a 64-byte buffer for its
+ *      name, R3 a 64-byte one for how it was heard ("mDNS" or "WSD") ->
+ *      R1 the next (-1 at the end), R4 the machine (a.b.c.d as
+ *      (a << 24) | ...)
+ *   2  mount: R1 the machine, R2 the server's name (or 0: the address),
+ *      R3 the share, R4 a 32-byte buffer, R5 flags (bit 0 read only), R6
+ *      the user (0: the person's saved secret for the server), R7 the
+ *      password (with R6) -> the name it is mounted as (SMB::<name>)
+ *   3  dismount: R1 the mounted name
+ *   4  a disc mounted: R1 which (from 0), R2 a 32-byte buffer for its
+ *      name, R3 a 128-byte one for "//server/share" -> R1 the next (-1 at
+ *      the end), R4 the machine, R5 flags (bit 0 gone, 1 signed, 2
+ *      encrypted)
+ *   6  check: R1 the mounted name -> R5 flags (bit 0: gone)
+ *   7  a machine's name: R1 the machine, R2 a 64-byte buffer -> R0 1 and
+ *      the name it announces, or R0 0
+ *   8  a machine's shares (srvsvc's NetShareEnum, with the person's saved
+ *      secret or as a guest): R1 the machine, R2 a buffer, R3 its size,
+ *      R4 the server's name or 0 -> R0 how many, their names in the
+ *      buffer one after another, each ended by a 0
+ *   9  a machine by name or address: R1 the name -> R0 the machine, or
+ *      0 if it is not known */
+static _kernel_oserror *client_swi(_kernel_swi_regs *r)
+{
+  switch (r->r[0]) {
+  case 0: {
+    _kernel_oserror *e = smb_net_discover();
+    if (e == NULL) {
+      mdns_browse();
+      wsd_probe();
+    }
+    return e;
+  }
+  case 1: {
+    mdns_found_t f;
+    wsd_found_t  d;
+    unsigned     at = (unsigned)r->r[1], nm = 0;
+    if (r->r[1] < 0) {
+      r->r[1] = -1;
+      return NULL;
+    }
+    while (mdns_found_at(nm, &f))
+      nm++;
+    if (at < nm) {
+      (void)mdns_found_at(at, &f);
+      if (r->r[2] != 0)
+        snprintf((char *)r->r[2], 64, "%s", f.instance);
+      if (r->r[3] != 0)
+        snprintf((char *)r->r[3], 64, "mDNS");
+      r->r[4] = (long)f.addr;
+    } else if (wsd_found_at(at - nm, &d)) {
+      if (r->r[2] != 0)
+        snprintf((char *)r->r[2], 64, "%s", d.name);
+      if (r->r[3] != 0)
+        snprintf((char *)r->r[3], 64, "WSD");
+      r->r[4] = (long)d.addr;
+    } else {
+      r->r[1] = -1;
+      return NULL;
+    }
+    r->r[1] = (long)(at + 1);
+    return NULL;
+  }
+  case 2: {
+    char             name[32], server[64], share[64], user[64] = "", pass[128] = "", dom[64] = "";
+    uint32_t         addr = (uint32_t)r->r[1];
+    _kernel_oserror *e;
+    if (r->r[2] != 0)
+      snprintf(server, sizeof server, "%s", (const char *)r->r[2]);
+    else
+      snprintf(server, sizeof server, "%u.%u.%u.%u", (unsigned)(addr >> 24),
+               (unsigned)(addr >> 16 & 255), (unsigned)(addr >> 8 & 255), (unsigned)(addr & 255));
+    snprintf(share, sizeof share, "%s", r->r[3] != 0 ? (const char *)r->r[3] : "");
+    if (r->r[6] != 0) {
+      snprintf(user, sizeof user, "%s", (const char *)r->r[6]);
+      if (r->r[7] != 0)
+        snprintf(pass, sizeof pass, "%s", (const char *)r->r[7]);
+    } else
+      (void)client_secret(server, user, sizeof user, pass, sizeof pass, dom, sizeof dom);
+    e = clientfs_mount(addr, server, share, user, pass, dom, (r->r[5] & 1) != 0, name, sizeof name);
+    memset(pass, 0, sizeof pass);
+    if (e == NULL && r->r[4] != 0)
+      snprintf((char *)r->r[4], 32, "%s", name);
+    return e;
+  }
+  case 3:
+    return clientfs_dismount((const char *)r->r[1]);
+  case 4: {
+    smb_disc_t d;
+    unsigned   at = (unsigned)r->r[1];
+    if (r->r[1] < 0 || !clientfs_at(at, &d)) {
+      r->r[1] = -1;
+      return NULL;
+    }
+    if (r->r[2] != 0)
+      snprintf((char *)r->r[2], 32, "%s", d.name);
+    if (r->r[3] != 0)
+      snprintf((char *)r->r[3], 128, "//%s/%s", d.server, d.share);
+    r->r[1] = (long)(at + 1);
+    r->r[4] = (long)d.addr;
+    r->r[5] = (d.gone ? 1 : 0) | (d.signing ? 2 : 0) | (d.encrypted ? 4 : 0);
+    return NULL;
+  }
+  case 6: {
+    bool             gone = false;
+    _kernel_oserror *e = clientfs_check((const char *)r->r[1], &gone);
+    r->r[5] = gone ? 1 : 0;
+    return e;
+  }
+  case 7: {
+    mdns_found_t f;
+    wsd_found_t  d;
+    for (unsigned i = 0; mdns_found_at(i, &f); i++)
+      if (f.addr == (uint32_t)r->r[1] && f.instance[0] != '\0') {
+        if (r->r[2] != 0)
+          snprintf((char *)r->r[2], 64, "%s", f.instance);
+        r->r[0] = 1;
+        return NULL;
+      }
+    for (unsigned i = 0; wsd_found_at(i, &d); i++)
+      if (d.addr == (uint32_t)r->r[1]) {
+        if (r->r[2] != 0)
+          snprintf((char *)r->r[2], 64, "%s", d.name);
+        r->r[0] = 1;
+        return NULL;
+      }
+    r->r[0] = 0;
+    return NULL;
+  }
+  case 8: {
+    names_t          p = { (char *)r->r[2], (size_t)r->r[3], 0, 0 };
+    char             server[64], user[64] = "", pass[128] = "", dom[64] = "";
+    uint32_t         addr = (uint32_t)r->r[1];
+    _kernel_oserror *e;
+    if (r->r[4] != 0)
+      snprintf(server, sizeof server, "%s", (const char *)r->r[4]);
+    else
+      snprintf(server, sizeof server, "%u.%u.%u.%u", (unsigned)(addr >> 24),
+               (unsigned)(addr >> 16 & 255), (unsigned)(addr >> 8 & 255), (unsigned)(addr & 255));
+    (void)client_secret(server, user, sizeof user, pass, sizeof pass, dom, sizeof dom);
+    e = clientfs_shares(addr, server, user, pass, dom, add_name, &p);
+    memset(pass, 0, sizeof pass);
+    r->r[0] = (long)p.count;
+    return e;
+  }
+  case 9: {
+    uint32_t    addr = 0;
+    const char *s = (const char *)r->r[1];
+    r->r[0] = s != NULL && machine_addr(s, strlen(s), &addr) ? (long)addr : 0;
+    return NULL;
+  }
+  }
+  return &bad_reason;
+}
+
+_kernel_oserror *smb_swi(int number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (number) {
+  case 0:
+    return client_swi(r);
+  case 1:
+    r->r[0] = (long)smb_selftest();
+    return NULL;
+  }
+  return &bad_reason;
+}
+
+/* --- the module ---------------------------------------------------------------------- */
+
+_kernel_oserror *smb_init(const char *tail, int podule_base, void *pw)
+{
+  (void)tail;
+  (void)podule_base;
+  private_word = pw;
+  (void)mbedtls_riscos64_init();
+  resourcefiles_register(Resources());
+  return NULL;
+}
+
+_kernel_oserror *smb_final(int fatal, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if ((e = clientfs_final()) != NULL)
+    return e;
+  smb_net_stop();
+  resourcefiles_deregister(Resources());
+  mbedtls_riscos64_final();
+  return NULL;
+}
+
+void smb_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number == Service_FileSharesChanged) {
+    _kernel_oserror *e = follow_list();
+    if (e != NULL)
+      smb_log("the shares list changed, but: %s", e->errmess);
+    return;
+  }
+  resourcefiles_service(service_number, r, Resources());
+}

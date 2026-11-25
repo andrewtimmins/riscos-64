@@ -1,0 +1,1121 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* server.c: the SMB server's protocol (Doc.Plans.FileSharing 3), from
+ * [MS-SMB2] alone: dialects 2.1, 3.0, 3.0.2 and 3.1.1 over TCP 445 (SMB1
+ * never: a client that offers only SMB1 is refused, and one whose SMB1
+ * negotiate offers "SMB 2.???" is answered in SMB2 so that it asks
+ * again); NEGOTIATE with 3.1.1's pre-authentication integrity (SHA-512),
+ * encryption (AES-128-GCM or -CCM) and signing (AES-CMAC) contexts;
+ * SESSION_SETUP through SPNEGO and NTLMSSP (c.auth, the Users module's
+ * check); signing required for every session that has an account
+ * (HMAC-SHA256 for 2.1, AES-CMAC for 3.x); encryption offered and used
+ * whenever the client encrypts; TREE_CONNECT to the shares list's shares
+ * with an SMB line (h.shares) and IPC$; the file operations in c.files;
+ * compounded requests; ECHO, LOGOFF, TREE_DISCONNECT, CANCEL.
+ *
+ * Who may connect: a share's "who" (everyone, admins, a list), its SMB
+ * line's ro and guest (guests, an anonymous session, only where the
+ * line says so: Andy's Q2), never root (the Users module refuses it).
+ * A share not listed when browsing (SMB "browse no") is still reached by
+ * its name.  Every log-on, refusal and connection is logged. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "shares.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "vfs.h"
+
+#include "smbmod.h"
+#include "srv.h"
+
+#define CONNS 32u
+
+enum { C_NEGOTIATE, C_SESSION_SETUP, C_LOGOFF, C_TREE_CONNECT, C_TREE_DISCONNECT, C_CREATE,
+       C_CLOSE, C_FLUSH, C_READ, C_WRITE, C_LOCK, C_IOCTL, C_CANCEL, C_ECHO, C_QUERY_DIRECTORY,
+       C_CHANGE_NOTIFY, C_QUERY_INFO, C_SET_INFO, C_OPLOCK_BREAK };
+
+#define FLAG_RESPONSE 0x1u
+#define FLAG_ASYNC    0x2u
+#define FLAG_RELATED  0x4u
+#define FLAG_SIGNED   0x8u
+
+#define D_21  0x0210u
+#define D_30  0x0300u
+#define D_302 0x0302u
+#define D_311 0x0311u
+
+static smb_conn_t      conns[CONNS];
+static share_entry_t   shares[SHARES_MOST];
+static unsigned        nshares;
+static bool            discovery_on;
+static uint8_t         server_guid[16];
+static uint64_t        start_time;
+static uint64_t        next_session = 0x0000100000000001ull;
+static uint32_t        next_tree = 1;
+static unsigned long   requests;
+static uint8_t        *resp;                /* SMB_MSG_MOST + room for a transform */
+static uint8_t        *plain;               /* a decrypted request */
+static session_t      *logging_off;
+
+void smb_server_guid(uint8_t out[16])
+{
+  memcpy(out, server_guid, 16);
+}
+
+/* --- shares ---------------------------------------------------------------------------- */
+
+static char *read_file(const char *name)
+{
+  long  type = 0, length = 0;
+  char *text;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, name, &type, &length) != NULL ||
+      type != 1 || length < 0 || length > 262144)
+    return NULL;
+  if ((text = malloc((size_t)length + 1)) == NULL)
+    return NULL;
+  if (_swix(OS_File, _INR(0, 3), 16L, name, text, 0L) != NULL) {
+    free(text);
+    return NULL;
+  }
+  text[length] = '\0';
+  return text;
+}
+
+bool smb_server_load(void)
+{
+  shares_t *s = malloc(sizeof *s);
+  char     *text;
+  bool      on;
+
+  if (s == NULL)
+    return false;
+  shares_default(s);
+  if ((text = read_file(SHARES_FILE)) != NULL) {
+    (void)shares_parse(text, s);
+    free(text);
+  }
+  nshares = 0;
+  for (unsigned i = 0; i < s->count && nshares < SHARES_MOST; i++)
+    if (s->share[i].smb)
+      shares[nshares++] = s->share[i];
+  on = s->server[SHARES_SMB];
+  discovery_on = s->discovery;
+  free(s);
+  wsd_set_announce(discovery_on);
+  mdns_set_announce(discovery_on);
+  mdns_changed();
+  return on;
+}
+
+const share_entry_t *srv_share(int i)
+{
+  return i >= 0 && (unsigned)i < nshares ? &shares[i] : NULL;
+}
+
+unsigned smb_server_shares(void)
+{
+  return nshares;
+}
+
+bool smb_server_share_at(unsigned i, char *name, size_t size, char *detail, size_t dsize)
+{
+  const share_entry_t *e;
+
+  if (i >= nshares)
+    return false;
+  e = &shares[i];
+  snprintf(name, size, "%s", e->name);
+  snprintf(detail, dsize, "%s, %s, guests %s, %s", e->readonly || e->smb_readonly ? "read only" : "read/write",
+           e->who[0] != '\0' ? e->who : "everyone", e->smb_guest ? "allowed" : "refused",
+           e->smb_browse ? "listed" : "hidden");
+  (void)snprintf(detail + strlen(detail), dsize - strlen(detail), ", %s", e->folder);
+  return true;
+}
+
+unsigned smb_server_browse(char names[][48], unsigned most)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < nshares && n < most; i++)
+    if (shares[i].smb_browse)
+      snprintf(names[n++], 48, "%s", shares[i].name);
+  return n;
+}
+
+unsigned long smb_server_requests(void)
+{
+  return requests;
+}
+
+unsigned smb_server_sessions(void)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < CONNS; i++)
+    if (conns[i].used)
+      for (unsigned k = 0; k < SESSIONS; k++)
+        n += conns[i].sess[k].used && conns[i].sess[k].state == 2;
+  return n;
+}
+
+bool smb_server_session_at(unsigned at, char *out, size_t size)
+{
+  static const char *const names[] = { "", "2.1", "3.0", "3.0.2", "3.1.1" };
+
+  for (unsigned i = 0; i < CONNS; i++)
+    if (conns[i].used)
+      for (unsigned k = 0; k < SESSIONS; k++) {
+        session_t *s = &conns[i].sess[k];
+        if (!s->used || s->state != 2 || at-- != 0)
+          continue;
+        unsigned d = conns[i].dialect == D_21 ? 1 : conns[i].dialect == D_30 ? 2
+                   : conns[i].dialect == D_302 ? 3 : conns[i].dialect == D_311 ? 4 : 0;
+        snprintf(out, size, "%-16s %-12s SMB %s%s%s%s", conns[i].from,
+                 s->who.anonymous ? "(anonymous)" : s->who.name, names[d],
+                 s->signing ? ", signed" : "", s->encrypt ? ", encrypted" : "",
+                 conns[i].cipher == 2 ? " (GCM)" : conns[i].cipher == 1 ? " (CCM)" : "");
+        return true;
+      }
+  return false;
+}
+
+/* --- the VFS ------------------------------------------------------------------------------ */
+
+void srv_release(long node)
+{
+  if (node != 0)
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_ReleaseNode, node);
+}
+
+long srv_node_of_name(const char *name)
+{
+  char        fs[32], disc[64], leaf[VFS_NAME_MAX + 1];
+  const char *colons = strstr(name, "::"), *p, *dot;
+  long        mount = 0, node = 0;
+
+  if (colons == NULL || (size_t)(colons - name) >= sizeof fs)
+    return 0;
+  memcpy(fs, name, (size_t)(colons - name));
+  fs[colons - name] = '\0';
+  p = colons + 2;
+  if ((dot = strchr(p, '.')) == NULL || (size_t)(dot - p) >= sizeof disc || dot[1] != '$')
+    return 0;
+  memcpy(disc, p, (size_t)(dot - p));
+  disc[dot - p] = '\0';
+  p = dot + 2;
+  if (_swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_FindMount, fs, disc, &mount) != NULL ||
+      mount == 0)
+    return 0;
+  if (_swix(OS_VFS, _INR(0, 1) | _OUT(3), (long)VFS_MountInfo, mount, &node) != NULL)
+    node = 0;
+  (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_ReleaseMount, mount);
+  while (node != 0 && *p == '.') {
+    size_t n;
+    long   next = 0;
+    p++;
+    n = strcspn(p, ".");
+    if (n == 0 || n > VFS_NAME_MAX) {
+      srv_release(node);
+      return 0;
+    }
+    memcpy(leaf, p, n);
+    leaf[n] = '\0';
+    p += n;
+    if (_swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_Lookup, node, leaf, &next) != NULL)
+      next = 0;
+    srv_release(node);
+    node = next;
+  }
+  if (*p != '\0') {
+    srv_release(node);
+    return 0;
+  }
+  return node;
+}
+
+/* --- accounts and shares ------------------------------------------------------------------- */
+
+#define Users_Enumerate 0x81E08
+
+/* An account's ids by name (the share's owner, for "map owner"). */
+static bool account_ids(const char *name, who_t *w)
+{
+  uint8_t block[128];
+  long    next = 0;
+
+  while (next != -1) {
+    long at = next;
+    memset(block, 0, sizeof block);
+    if (_swix(Users_Enumerate, _INR(0, 2) | _OUT(0), at, block, (long)sizeof block, &next) != NULL ||
+        next == -1)
+      return false;
+    if (strncmp((const char *)block + 12, name, 33) == 0) {
+      memset(w, 0, sizeof *w);
+      memcpy(&w->uid, block, 4);
+      memcpy(&w->gid, block + 4, 4);
+      w->groups[0] = w->gid;
+      w->ngroups = 1;
+      return true;
+    }
+  }
+  return false;
+}
+
+void srv_who(const req_t *q, who_t *w)
+{
+  const share_entry_t *e = q->tree != NULL ? srv_share(q->tree->share) : NULL;
+  const auth_result_t *a = &q->sess->who;
+
+  memset(w, 0, sizeof *w);
+  if (e != NULL && e->nfs_map_owner && strcmp(e->owner, "root") != 0 && account_ids(e->owner, w))
+    return;
+  w->uid = a->uid;
+  w->gid = a->gid;
+  w->ngroups = a->ngroups;
+  memcpy(w->groups, a->groups, sizeof w->groups);
+  if (w->ngroups == 0) {
+    w->groups[0] = w->gid;
+    w->ngroups = 1;
+  }
+}
+
+/* Whether the session may use share e. */
+static bool share_allows(const share_entry_t *e, const session_t *s)
+{
+  const char *who = e->who[0] != '\0' ? e->who : "everyone";
+
+  if (s->who.anonymous || s->guest)
+    return e->smb_guest;
+  if (strcasecmp(who, "everyone") == 0)
+    return true;
+  if (strcasecmp(who, "accessplus") == 0)
+    return false;                       /* ShareFS's Access+ keys mean nothing here */
+  if (strcasecmp(who, "admins") == 0)
+    return s->who.admin;
+  for (const char *p = who; *p != '\0';) {
+    size_t n = strcspn(p, ",");
+    if (strlen(s->who.name) == n && strncasecmp(s->who.name, p, n) == 0)
+      return true;
+    p += n;
+    if (*p == ',')
+      p++;
+  }
+  return false;
+}
+
+/* --- connections --------------------------------------------------------------------------- */
+
+static void init_once(void)
+{
+  if (start_time == 0) {
+    start_time = smb_filetime_now();
+    smb_random(server_guid, sizeof server_guid);
+    smb_random(&next_session, 4);
+    next_session = (next_session & 0xFFFFFFFFull) | 0x0000100000000000ull;
+  }
+  if (resp == NULL)
+    resp = malloc(SMB_MSG_MOST + 256);
+  if (plain == NULL)
+    plain = malloc(SMB_MSG_MOST + 256);
+}
+
+smb_conn_t *smb_server_open(long sock, uint32_t addr)
+{
+  init_once();
+  if (resp == NULL || plain == NULL)
+    return NULL;
+  for (unsigned i = 0; i < CONNS; i++)
+    if (!conns[i].used) {
+      smb_conn_t *c = &conns[i];
+      memset(c, 0, sizeof *c);
+      c->used = true;
+      c->sock = sock;
+      c->addr = addr;
+      snprintf(c->from, sizeof c->from, "%u.%u.%u.%u", (unsigned)(addr >> 24),
+               (unsigned)(addr >> 16 & 255), (unsigned)(addr >> 8 & 255), (unsigned)(addr & 255));
+      return c;
+    }
+  return NULL;
+}
+
+static void tree_drop(smb_conn_t *c, session_t *s, tree_t *t)
+{
+  files_close_tree(c, s->id, t->id);
+  srv_release(t->root);
+  memset(t, 0, sizeof *t);
+}
+
+static void session_drop(smb_conn_t *c, session_t *s)
+{
+  for (unsigned k = 0; k < TREES; k++)
+    if (s->trees[k].used)
+      tree_drop(c, s, &s->trees[k]);
+  files_close_tree(c, s->id, 0);
+  smb_auth_free(&s->ntlm);
+  memset(s, 0, sizeof *s);
+}
+
+void smb_server_close(smb_conn_t *c)
+{
+  if (c == NULL || !c->used)
+    return;
+  files_close_conn(c);
+  for (unsigned k = 0; k < SESSIONS; k++)
+    if (c->sess[k].used) {
+      if (c->sess[k].state == 2)
+        smb_log("%s from %s logged off (connection closed)",
+                c->sess[k].who.anonymous ? "anonymous" : c->sess[k].who.name, c->from);
+      session_drop(c, &c->sess[k]);
+    }
+  free(c->deferred);
+  memset(c, 0, sizeof *c);
+}
+
+void smb_server_reset(void)
+{
+  for (unsigned i = 0; i < CONNS; i++)
+    if (conns[i].used)
+      smb_server_close(&conns[i]);
+  files_close_all();
+}
+
+void smb_server_tick(void)
+{
+  unsigned long now = smb_now_cs();
+
+  for (unsigned i = 0; i < CONNS; i++) {
+    smb_conn_t *c = &conns[i];
+    if (c->used && c->deferred != NULL && (long)(now - c->defer_until) >= 0) {
+      (void)smb_net_send(c->sock, c->deferred, c->deferred_len);
+      free(c->deferred);
+      c->deferred = NULL;
+    }
+  }
+  files_tick();
+}
+
+static session_t *find_session(smb_conn_t *c, uint64_t id)
+{
+  for (unsigned k = 0; k < SESSIONS; k++)
+    if (c->sess[k].used && c->sess[k].id == id)
+      return &c->sess[k];
+  return NULL;
+}
+
+static tree_t *find_tree(session_t *s, uint32_t id)
+{
+  if (s == NULL)
+    return NULL;
+  for (unsigned k = 0; k < TREES; k++)
+    if (s->trees[k].used && s->trees[k].id == id)
+      return &s->trees[k];
+  return NULL;
+}
+
+/* --- signing and sealing --------------------------------------------------------------------- */
+
+static void signature(const smb_conn_t *c, const session_t *s, const uint8_t *msg, size_t len,
+                      uint8_t out[16])
+{
+  static const uint8_t zeros[16];
+  const void *p[3] = { msg, zeros, msg + 64 };
+  size_t      l[3] = { 48, 16, len - 64 };
+
+  if (c->dialect >= D_30) {
+    smb_cmac_parts(s->sign_key, p, l, 3, out);
+  } else {
+    uint8_t h[32];
+    smb_hmac_sha256_parts(s->key, 16, p, l, 3, h);
+    memcpy(out, h, 16);
+  }
+}
+
+static bool signature_ok(const smb_conn_t *c, const session_t *s, const uint8_t *msg, size_t len)
+{
+  uint8_t sig[16], diff = 0;
+
+  signature(c, s, msg, len, sig);
+  for (int i = 0; i < 16; i++)
+    diff |= (uint8_t)(sig[i] ^ msg[48 + i]);
+  return diff == 0;
+}
+
+static void sign(const smb_conn_t *c, const session_t *s, uint8_t *msg, size_t len)
+{
+  uint8_t sig[16];
+
+  put32(msg + 16, le32(msg + 16) | FLAG_SIGNED);
+  memset(msg + 48, 0, 16);
+  signature(c, s, msg, len, sig);
+  memcpy(msg + 48, sig, 16);
+}
+
+/* The session's keys, once its log-on is done ([MS-SMB2] 3.3.5.5.3). */
+static void derive_keys(smb_conn_t *c, session_t *s)
+{
+  if (c->dialect == D_311) {
+    smb_kdf(s->key, "SMBSigningKey", 14, s->preauth, 64, s->sign_key);
+    smb_kdf(s->key, "SMBS2CCipherKey", 16, s->preauth, 64, s->enc_key);
+    smb_kdf(s->key, "SMBC2SCipherKey", 16, s->preauth, 64, s->dec_key);
+  } else if (c->dialect >= D_30) {
+    smb_kdf(s->key, "SMB2AESCMAC", 12, "SmbSign", 8, s->sign_key);
+    smb_kdf(s->key, "SMB2AESCCM", 11, "ServerOut", 10, s->enc_key);
+    smb_kdf(s->key, "SMB2AESCCM", 11, "ServerIn ", 10, s->dec_key);
+  }
+}
+
+/* A transform-header message: decrypted into plain, its length; 0 if it
+ * is not one we can open. */
+static size_t decrypt(smb_conn_t *c, const uint8_t *msg, size_t len, session_t **out)
+{
+  session_t *s;
+  uint32_t   size;
+  bool       gcm = c->cipher == 2;
+
+  if (len < 52 || c->dialect < D_30 || c->cipher == 0)
+    return 0;
+  size = le32(msg + 36);
+  if (size == 0 || size != len - 52 || size > SMB_MSG_MOST)
+    return 0;
+  if ((s = find_session(c, le64(msg + 44))) == NULL || s->state != 2 || s->who.anonymous)
+    return 0;
+  memcpy(plain, msg + 52, size);
+  if (!smb_aead_decrypt(gcm, s->dec_key, msg + 20, msg + 20, 32, plain, size, msg + 4)) {
+    smb_log("a message from %s could not be decrypted", c->from);
+    return 0;
+  }
+  *out = s;
+  return size;
+}
+
+/* The response in resp + 52 (len bytes) sealed in place: the whole
+ * message's length. */
+static size_t encrypt(smb_conn_t *c, session_t *s, size_t len)
+{
+  uint8_t *t = resp;
+  bool     gcm = c->cipher == 2;
+
+  memset(t, 0, 52);
+  put32(t, 0x424D53FDu);
+  s->nonce++;
+  put64(t + 20, s->nonce);
+  smb_random(t + 28, gcm ? 4 : 3);
+  put32(t + 36, (uint32_t)len);
+  put16(t + 42, 1);                         /* encrypted, with the negotiated cipher */
+  put64(t + 44, s->id);
+  if (!smb_aead_encrypt(gcm, s->enc_key, t + 20, t + 20, 32, t + 52, len, t + 4))
+    return 0;
+  return 52 + len;
+}
+
+/* --- NEGOTIATE ------------------------------------------------------------------------------ */
+
+static size_t contexts(smb_conn_t *c, const uint8_t *msg, size_t mlen, const uint8_t *body,
+                       uint8_t *out, uint16_t *count)
+{
+  uint32_t off = le32(body + 28);
+  uint16_t n = le16(body + 32);
+  size_t   at = off, o = 0;
+  uint16_t cipher = 0;
+  bool     cmac = false, signing_asked = false, preauth = false;
+  uint8_t  salt[32];
+
+  for (unsigned i = 0; i < n && at + 8 <= mlen; i++) {
+    uint16_t type = le16(msg + at), dlen = le16(msg + at + 2);
+    const uint8_t *d = msg + at + 8;
+    if (at + 8 + dlen > mlen)
+      break;
+    if (type == 1 && dlen >= 4) {
+      for (unsigned k = 0; k < le16(d) && 4 + 2 * k + 2 <= dlen; k++)
+        if (le16(d + 4 + 2 * k) == 1)
+          preauth = true;
+    } else if (type == 2 && dlen >= 2) {
+      /* The client's order is its preference: the first we have. */
+      for (unsigned k = 0; k < le16(d) && 2 + 2 * k + 2 <= dlen && cipher == 0; k++) {
+        uint16_t ci = le16(d + 2 + 2 * k);
+        if (ci == 1 || ci == 2)
+          cipher = ci;
+      }
+    } else if (type == 8 && dlen >= 2) {
+      signing_asked = true;
+      for (unsigned k = 0; k < le16(d) && 2 + 2 * k + 2 <= dlen; k++)
+        if (le16(d + 2 + 2 * k) == 1)
+          cmac = true;
+    }
+    at += 8 + dlen;
+    at = (at + 7) & ~(size_t)7;
+  }
+  if (!preauth)
+    return (size_t)-1;
+  c->cipher = cipher;
+  c->cmac = true;
+  (void)cmac;
+  *count = 0;
+  /* PREAUTH_INTEGRITY_CAPABILITIES: SHA-512 and a salt. */
+  smb_random(salt, sizeof salt);
+  memset(out, 0, 8);
+  put16(out, 1);
+  put16(out + 2, 4 + 2 + sizeof salt);
+  put16(out + 8, 1);
+  put16(out + 10, sizeof salt);
+  put16(out + 12, 1);
+  memcpy(out + 14, salt, sizeof salt);
+  o = 8 + 4 + 2 + sizeof salt;
+  (*count)++;
+  if (cipher != 0) {
+    o = (o + 7) & ~(size_t)7;
+    memset(out + o, 0, 12);
+    put16(out + o, 2);
+    put16(out + o + 2, 4);
+    put16(out + o + 8, 1);
+    put16(out + o + 10, cipher);
+    o += 12;
+    (*count)++;
+  }
+  if (signing_asked) {
+    o = (o + 7) & ~(size_t)7;
+    memset(out + o, 0, 12);
+    put16(out + o, 8);
+    put16(out + o + 2, 4);
+    put16(out + o + 8, 1);
+    put16(out + o + 10, 1);                 /* AES-CMAC */
+    o += 12;
+    (*count)++;
+  }
+  return o;
+}
+
+/* The NEGOTIATE response's body into out (after the header): its length,
+ * 0 to refuse. */
+static size_t negotiate(smb_conn_t *c, const uint8_t *msg, size_t mlen, const uint8_t *body,
+                        size_t blen, uint8_t *out, bool wildcard)
+{
+  uint16_t best = 0, nctx = 0;
+  uint8_t  ctx[200];
+  size_t   clen = 0, sec, o;
+
+  if (!wildcard) {
+    unsigned n;
+    if (blen < 36 || le16(body) != 36)
+      return 0;
+    n = le16(body + 2);
+    if (36 + 2 * (size_t)n > blen)
+      return 0;
+    c->client_secmode = le16(body + 4);
+    c->client_caps = le32(body + 8);
+    memcpy(c->client_guid, body + 12, 16);
+    c->ndialects = 0;
+    for (unsigned i = 0; i < n; i++) {
+      uint16_t d = le16(body + 36 + 2 * i);
+      if (c->ndialects < 32)
+        c->dialects[c->ndialects++] = d;
+      if ((d == D_21 || d == D_30 || d == D_302 || d == D_311) && d > best)
+        best = d;
+    }
+    if (best == 0) {
+      smb_log("%s refused: it offers no dialect we speak (2.1 or 3.x; never SMB1 or 2.0.2)",
+              c->from);
+      return 0;
+    }
+    if (best == D_311) {
+      size_t r = contexts(c, msg, mlen, body, ctx, &nctx);
+      if (r == (size_t)-1)
+        return 0;
+      clen = r;
+    } else if (best >= D_30 && (c->client_caps & 0x40) != 0)
+      c->cipher = 1;                       /* 3.0: AES-128-CCM, the only one */
+    c->dialect = best;
+    c->negotiated = true;
+  }
+  memset(out, 0, 64);
+  put16(out, 65);
+  put16(out + 2, 0x3);                     /* signing enabled and required */
+  put16(out + 4, wildcard ? 0x02FFu : best);
+  put16(out + 6, nctx);
+  memcpy(out + 8, server_guid, 16);
+  put32(out + 24, wildcard ? 0 : 0x4u | (best >= D_30 && best < D_311 && c->cipher != 0 ? 0x40u : 0));
+  put32(out + 28, SMB_MAX_IO);
+  put32(out + 32, SMB_MAX_IO);
+  put32(out + 36, SMB_MAX_IO);
+  put64(out + 40, smb_filetime_now());
+  put64(out + 48, 0);
+  sec = smb_spnego_hint(out + 64, 128);
+  put16(out + 56, 64 + 64);
+  put16(out + 58, (uint32_t)sec);
+  o = 64 + sec;
+  if (nctx > 0) {
+    size_t pad = ((64 + o + 7) & ~(size_t)7) - (64 + o);
+    memset(out + o, 0, pad);
+    o += pad;
+    put32(out + 60, (uint32_t)(64 + o));
+    memcpy(out + o, ctx, clen);
+    o += clen;
+  }
+  return o;
+}
+
+/* --- SESSION_SETUP, LOGOFF, TREE_CONNECT, TREE_DISCONNECT ---------------------------------- */
+
+static uint32_t session_setup(req_t *q, uint64_t *sid, bool *defer, bool *final_ok)
+{
+  smb_conn_t   *c = q->conn;
+  const uint8_t *b = q->body;
+  session_t    *s;
+  uint16_t      off, len;
+  size_t        tlen = 0;
+  auth_result_t who;
+  bool          delay = false;
+  int           r;
+
+  *defer = false;
+  *final_ok = false;
+  if (q->blen < 24 || le16(b) != 25)
+    return ST_INVALID_PARAMETER;
+  off = le16(b + 12);
+  len = le16(b + 14);
+  if (off < 64 + 24 || (size_t)(off - 64) + len > q->blen + 0)
+    return ST_INVALID_PARAMETER;
+  if ((b[2] & 1) != 0)
+    return ST_REQUEST_NOT_ACCEPTED;          /* binding (multichannel): not offered */
+  if (*sid == 0) {
+    s = NULL;
+    for (unsigned k = 0; k < SESSIONS && s == NULL; k++)
+      if (!c->sess[k].used)
+        s = &c->sess[k];
+    if (s == NULL)
+      return ST_INSUFFICIENT_RESOURCES;
+    memset(s, 0, sizeof *s);
+    s->used = true;
+    s->id = next_session++;
+    s->state = 1;
+    s->started = smb_now_cs();
+    memcpy(s->preauth, c->preauth, 64);
+    smb_random(&s->nonce, sizeof s->nonce);
+    s->nonce &= 0x00FFFFFFFFFFFFFFull;
+    *sid = s->id;
+  } else if ((s = find_session(c, *sid)) == NULL)
+    return ST_USER_SESSION_DELETED;
+  else if (s->state == 2)
+    return ST_REQUEST_NOT_ACCEPTED;          /* re-authentication: not offered */
+  q->sess = s;
+  if (c->dialect == D_311) {
+    uint8_t h[64];
+    smb_sha512(s->preauth, 64, q->hdr, 64 + q->blen, h);
+    memcpy(s->preauth, h, 64);
+  }
+  memset(&who, 0, sizeof who);
+  r = smb_auth_step(&s->ntlm, q->hdr + off, len, q->out + 8, q->room - 8, &tlen, &who, &delay,
+                    c->addr);
+  memset(q->out, 0, 8);
+  put16(q->out, 9);
+  put16(q->out + 4, 64 + 8);
+  put16(q->out + 6, (uint32_t)tlen);
+  q->olen = 8 + tlen;
+  if (r > 0)
+    return ST_MORE_PROCESSING;
+  if (r < 0) {
+    *defer = delay;
+    session_drop(c, s);
+    return ST_LOGON_FAILURE;
+  }
+  s->who = who;
+  s->state = 2;
+  s->guest = who.anonymous;
+  memcpy(s->key, who.session_key, 16);
+  memset(who.session_key, 0, 16);
+  s->signing = !who.anonymous;
+  if (who.anonymous)
+    put16(q->out + 2, 0x2);                   /* SMB2_SESSION_FLAG_IS_NULL */
+  derive_keys(c, s);
+  smb_auth_free(&s->ntlm);
+  *final_ok = true;
+  return ST_OK;
+}
+
+static uint32_t tree_connect(req_t *q, uint32_t *tid)
+{
+  session_t     *s = q->sess;
+  const uint8_t *b = q->body;
+  char           path[300], *name;
+  uint16_t       off, len;
+  tree_t        *t = NULL;
+  int            share = -1;
+
+  if (s == NULL || s->state != 2)
+    return ST_USER_SESSION_DELETED;
+  if (q->blen < 8 || le16(b) != 9)
+    return ST_INVALID_PARAMETER;
+  off = le16(b + 4);
+  len = le16(b + 6);
+  if (off < 72 || (size_t)(off - 64) + len > q->blen)
+    return ST_INVALID_PARAMETER;
+  smb_utf16_to_utf8(q->hdr + off, len, path, sizeof path);
+  name = strrchr(path, '\\');
+  name = name != NULL ? name + 1 : path;
+  for (unsigned k = 0; k < TREES && t == NULL; k++)
+    if (!s->trees[k].used)
+      t = &s->trees[k];
+  if (t == NULL)
+    return ST_INSUFFICIENT_RESOURCES;
+  if (strcasecmp(name, "IPC$") != 0) {
+    for (unsigned i = 0; i < nshares && share < 0; i++)
+      if (strcasecmp(shares[i].name, name) == 0)
+        share = (int)i;
+    if (share < 0) {
+      smb_log("%s from %s asked for \\\\%s, which is not shared by SMB", s->who.name, q->conn->from,
+              name);
+      return ST_BAD_NETWORK_NAME;
+    }
+    if (!share_allows(&shares[share], s)) {
+      smb_log("%s from %s refused share %s", s->who.anonymous ? "anonymous" : s->who.name,
+              q->conn->from, shares[share].name);
+      return ST_ACCESS_DENIED;
+    }
+  }
+  memset(t, 0, sizeof *t);
+  t->share = share;
+  t->ipc = share < 0;
+  if (!t->ipc) {
+    t->root = srv_node_of_name(shares[share].folder);
+    if (t->root == 0) {
+      smb_log("share %s's folder %s is not there", shares[share].name, shares[share].folder);
+      return ST_BAD_NETWORK_NAME;
+    }
+    t->readonly = shares[share].readonly || shares[share].smb_readonly;
+    snprintf(t->name, sizeof t->name, "%s", shares[share].name);
+  } else
+    snprintf(t->name, sizeof t->name, "IPC$");
+  t->used = true;
+  t->id = next_tree++;
+  if (next_tree == 0 || next_tree == 0xFFFFFFFFu)
+    next_tree = 1;
+  *tid = t->id;
+  memset(q->out, 0, 16);
+  put16(q->out, 16);
+  q->out[2] = t->ipc ? 2 : 1;
+  put32(q->out + 4, t->ipc ? 0x30u : 0x00u);          /* no client caching on the pipe */
+  put32(q->out + 8, 0);
+  put32(q->out + 12, t->ipc || t->readonly ? 0x001200A9u : 0x001F01FFu);
+  q->olen = 16;
+  if (!t->ipc)
+    smb_log("%s from %s connected to %s%s", s->who.anonymous ? "anonymous" : s->who.name,
+            q->conn->from, t->name, t->readonly ? " (read only)" : "");
+  return ST_OK;
+}
+
+/* --- answering --------------------------------------------------------------------------------- */
+
+static uint32_t dispatch(req_t *q, uint16_t cmd)
+{
+  switch (cmd) {
+  case C_ECHO:
+  case C_LOGOFF:
+  case C_TREE_DISCONNECT:
+    memset(q->out, 0, 4);
+    put16(q->out, 4);
+    q->olen = 4;
+    if (cmd == C_LOGOFF) {
+      smb_log("%s from %s logged off", q->sess->who.anonymous ? "anonymous" : q->sess->who.name,
+              q->conn->from);
+      logging_off = q->sess;               /* dropped once its answer is signed */
+    } else if (cmd == C_TREE_DISCONNECT)
+      tree_drop(q->conn, q->sess, q->tree);
+    return ST_OK;
+  case C_CREATE:           return files_create(q);
+  case C_CLOSE:            return files_close(q);
+  case C_FLUSH:            return files_flush(q);
+  case C_READ:             return files_read(q);
+  case C_WRITE:            return files_write(q);
+  case C_LOCK:             return files_lock(q);
+  case C_IOCTL:            return files_ioctl(q);
+  case C_QUERY_DIRECTORY:  return files_query_directory(q);
+  case C_QUERY_INFO:       return files_query_info(q);
+  case C_SET_INFO:         return files_set_info(q);
+  case C_CHANGE_NOTIFY:
+    /* The VFS has no change notification yet (Doc.Plans.FileSharing 7):
+     * said plainly, so that a client stops asking for this handle. */
+    return ST_NOT_SUPPORTED;
+  case C_OPLOCK_BREAK:
+    return ST_INVALID_OPLOCK;                /* none are ever granted */
+  }
+  return ST_NOT_SUPPORTED;
+}
+
+/* Whether the command needs a session and a tree. */
+static bool needs_tree(uint16_t cmd)
+{
+  return cmd >= C_TREE_DISCONNECT && cmd != C_CANCEL && cmd != C_ECHO;
+}
+
+static void header(uint8_t *r, const uint8_t *h, uint32_t status, uint64_t sid, uint32_t tid,
+                   bool related)
+{
+  uint16_t credits = le16(h + 18);
+
+  memset(r, 0, 64);
+  put32(r, 0x424D53FEu);
+  put16(r + 4, 64);
+  put16(r + 6, le16(h + 6));
+  put32(r + 8, status);
+  put16(r + 12, le16(h + 12));
+  put16(r + 14, credits == 0 ? 1 : credits > 512 ? 512 : credits);
+  put32(r + 16, FLAG_RESPONSE | (related ? FLAG_RELATED : 0));
+  memcpy(r + 24, h + 24, 8);               /* MessageId */
+  put32(r + 36, tid);
+  put64(r + 40, sid);
+}
+
+static size_t error_body(uint8_t *out)
+{
+  memset(out, 0, 9);
+  put16(out, 9);
+  return 9;
+}
+
+static bool send_whole(smb_conn_t *c, session_t *enc, size_t len, bool defer)
+{
+  uint8_t *m;
+  size_t   total;
+
+  if (enc != NULL) {
+    if ((total = encrypt(c, enc, len)) == 0)
+      return false;
+    m = resp;
+  } else {
+    m = resp + 52;
+    total = len;
+  }
+  {
+    uint8_t nb[4] = { 0, (uint8_t)(total >> 16), (uint8_t)(total >> 8), (uint8_t)total };
+    if (defer) {
+      free(c->deferred);
+      if ((c->deferred = malloc(total + 4)) == NULL)
+        return true;
+      memcpy(c->deferred, nb, 4);
+      memcpy(c->deferred + 4, m, total);
+      c->deferred_len = total + 4;
+      c->defer_until = smb_now_cs() + 200;
+      return true;
+    }
+    return smb_net_send(c->sock, nb, 4) && smb_net_send(c->sock, m, total);
+  }
+}
+
+/* An SMB1 negotiate: answered in SMB2 if it offers SMB2's wildcard. */
+static bool smb1(smb_conn_t *c, const uint8_t *msg, size_t len)
+{
+  bool   wild = false;
+  size_t at;
+
+  if (len < 35 || msg[4] != 0x72)
+    return false;
+  at = 35;
+  while (at < len) {
+    if (msg[at] == 2 && strncmp((const char *)msg + at + 1, "SMB 2.???", len - at - 1) == 0)
+      wild = true;
+    at++;
+    while (at < len && msg[at] != 0)
+      at++;
+    at++;
+  }
+  if (!wild) {
+    smb_log("%s refused: it offers only SMB1, which is never spoken here", c->from);
+    return false;
+  }
+  {
+    uint8_t *r = resp + 52, h[64];
+    size_t   blen;
+    memset(h, 0, sizeof h);
+    header(r, h, ST_OK, 0, 0, false);
+    blen = negotiate(c, NULL, 0, NULL, 0, r + 64, true);
+    return send_whole(c, NULL, 64 + blen, false);
+  }
+}
+
+bool smb_server_input(smb_conn_t *c, const uint8_t *msg, size_t len)
+{
+  session_t *enc = NULL;
+  uint64_t   last_file = ~(uint64_t)0, last_sid = 0;
+  uint32_t   last_tid = 0, last_status = ST_OK;
+  size_t     at = 0, rlen = 0, prev = 0;
+  bool       defer = false;
+
+  if (resp == NULL || plain == NULL)
+    return false;
+  if (c->deferred != NULL)
+    return true;                             /* nothing more until the refusal has gone */
+  if (len >= 4 && msg[0] == 0xFF && msg[1] == 'S' && msg[2] == 'M' && msg[3] == 'B')
+    return !c->negotiated && smb1(c, msg, len);
+  if (len >= 4 && msg[0] == 0xFD && msg[1] == 'S' && msg[2] == 'M' && msg[3] == 'B') {
+    if ((len = decrypt(c, msg, len, &enc)) == 0)
+      return false;
+    msg = plain;
+  }
+  if (len < 64 || msg[0] != 0xFE || msg[1] != 'S' || msg[2] != 'M' || msg[3] != 'B')
+    return false;
+  for (;;) {
+    const uint8_t *h = msg + at;
+    uint32_t       next = le32(h + 20), status, flags = le32(h + 16);
+    size_t         mlen = next != 0 ? next : len - at;
+    uint16_t       cmd = le16(h + 12);
+    uint64_t       sid = le64(h + 40);
+    uint32_t       tid = le32(h + 36);
+    bool           related = at != 0 && (flags & FLAG_RELATED) != 0, final_ok = false;
+    uint8_t       *r = resp + 52 + rlen;
+    req_t          q;
+
+    if (mlen < 64 || at + mlen > len || le16(h + 4) != 64 || (next != 0 && (next & 7) != 0))
+      return false;
+    requests++;
+    c->requests++;
+    if (related) {
+      sid = last_sid;
+      tid = last_tid;
+    }
+    memset(&q, 0, sizeof q);
+    q.conn = c;
+    q.hdr = h;
+    q.body = h + 64;
+    q.blen = mlen - 64;
+    q.out = r + 64;
+    q.room = SMB_MSG_MOST - rlen - 64 - 64;
+    q.last_file = &last_file;
+    q.encrypted = enc != NULL;
+    if (cmd == C_CANCEL) {
+      /* Nothing waits here, so nothing to cancel, and no answer. */
+      if (next == 0)
+        break;
+      at += next;
+      continue;
+    }
+    if (related && last_status != ST_OK && cmd != C_CLOSE && last_status != ST_BUFFER_OVERFLOW) {
+      status = last_status;                   /* a failed create fails what follows it */
+    } else if (cmd == C_NEGOTIATE) {
+      size_t blen;
+      if (c->negotiated || at != 0 || next != 0)
+        return false;
+      if (c->dialect == 0) {
+        /* 3.1.1's hash starts here: the request, then our response. */
+        memset(c->preauth, 0, 64);
+      }
+      header(r, h, ST_OK, 0, 0, false);
+      if ((blen = negotiate(c, msg, len, h + 64, mlen - 64, r + 64, false)) == 0)
+        return false;
+      if (c->dialect == D_311) {
+        uint8_t t[64];
+        smb_sha512(c->preauth, 64, h, mlen, t);
+        smb_sha512(t, 64, r, 64 + blen, c->preauth);
+      }
+      smb_log("%s negotiated SMB %s%s", c->from,
+              c->dialect == D_311 ? "3.1.1" : c->dialect == D_302 ? "3.0.2" : c->dialect == D_30 ? "3.0" : "2.1",
+              c->cipher == 2 ? " (AES-128-GCM offered)" : c->cipher == 1 ? " (AES-128-CCM offered)" : "");
+      return send_whole(c, NULL, 64 + blen, false);
+    } else if (!c->negotiated) {
+      return false;
+    } else if (cmd == C_SESSION_SETUP) {
+      status = session_setup(&q, &sid, &defer, &final_ok);
+      if (status == ST_MORE_PROCESSING || status == ST_OK)
+        q.sess = find_session(c, sid);
+    } else {
+      q.sess = find_session(c, sid);
+      if (q.sess == NULL || q.sess->state != 2)
+        status = ST_USER_SESSION_DELETED;
+      else if (q.sess->signing && enc == NULL && !signature_ok(c, q.sess, h, mlen)) {
+        smb_log("a request from %s with a wrong or missing signature refused", c->from);
+        status = ST_ACCESS_DENIED;
+      } else if (needs_tree(cmd) && (q.tree = find_tree(q.sess, tid)) == NULL)
+        status = ST_NETWORK_NAME_DELETED;
+      else if (cmd == C_TREE_CONNECT)
+        status = tree_connect(&q, &tid);
+      else
+        status = dispatch(&q, cmd);
+    }
+    if (status != ST_OK && status != ST_MORE_PROCESSING && status != ST_BUFFER_OVERFLOW &&
+        !(cmd == C_SESSION_SETUP && status == ST_LOGON_FAILURE && q.olen > 0))
+      q.olen = error_body(r + 64);
+    header(r, h, status, sid, tid, related);
+    if (cmd == C_SESSION_SETUP && status == ST_MORE_PROCESSING && c->dialect == D_311 &&
+        q.sess != NULL) {
+      uint8_t t[64];
+      smb_sha512(q.sess->preauth, 64, r, 64 + q.olen, t);
+      memcpy(q.sess->preauth, t, 64);
+    }
+    if (cmd == C_SESSION_SETUP && final_ok && q.sess != NULL) {
+      /* 3.1.1's keys came from the hash before this response
+       * (session_setup); the response is signed with them. */
+      if (!q.sess->who.anonymous) {
+        q.sess->encrypt = false;
+        sign(c, q.sess, r, 64 + q.olen);
+      }
+    }
+    {
+      size_t this_len = 64 + q.olen;
+      if (next != 0) {
+        size_t padded = (this_len + 7) & ~(size_t)7;
+        memset(r + this_len, 0, padded - this_len);
+        this_len = padded;
+      }
+      /* The previous response in the chain points at this one. */
+      if (rlen > 0)
+        put32(resp + 52 + prev + 20, (uint32_t)(rlen - prev));
+      if (q.sess != NULL && q.sess->state == 2 && q.sess->signing && enc == NULL && !final_ok &&
+          status != ST_USER_SESSION_DELETED)
+        sign(c, q.sess, r, this_len);
+      prev = rlen;
+      rlen += this_len;
+    }
+    if (enc != NULL && q.sess != NULL)
+      q.sess->encrypt = true;
+    if (logging_off != NULL) {
+      session_drop(c, logging_off);
+      logging_off = NULL;
+    }
+    last_sid = sid;
+    last_tid = tid;
+    last_status = status;
+    if (next == 0)
+      break;
+    at += next;
+  }
+  if (rlen == 0)
+    return true;
+  /* A chain signed message by message: NextCommand was set after signing
+   * the earlier ones, so they are signed again with it. */
+  if (enc == NULL) {
+    size_t p = 0;
+    while (p < rlen) {
+      uint8_t   *m = resp + 52 + p;
+      uint32_t   nx = le32(m + 20);
+      size_t     ml = nx != 0 ? nx : rlen - p;
+      session_t *s = (le32(m + 16) & FLAG_SIGNED) != 0 ? find_session(c, le64(m + 40)) : NULL;
+      if (s != NULL && s->state == 2 && nx != 0)
+        sign(c, s, m, ml);
+      if (nx == 0)
+        break;
+      p += nx;
+    }
+  }
+  return send_whole(c, enc, rlen, defer);
+}
