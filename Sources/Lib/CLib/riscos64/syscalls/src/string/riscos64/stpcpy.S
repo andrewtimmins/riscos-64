@@ -8,3 +8,4 @@
 /* musl names it __stpcpy, with stpcpy a weak alias (src/string/stpcpy.c). */
         .weak   stpcpy
         .set    stpcpy, __stpcpy
+        .hidden __stpcpy             /* as musl's (src/include/string.h) */

@@ -5,3 +5,4 @@
 #define __memmove_aarch64 __riscos64_memcpy_as_memmove
 #define __memcpy_aarch64 memcpy
 #include "or/memcpy.S"
+        .hidden __riscos64_memcpy_as_memmove

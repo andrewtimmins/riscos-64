@@ -8,3 +8,4 @@
 /* musl names it __memrchr, with memrchr a weak alias (src/string/memrchr.c). */
         .weak   memrchr
         .set    memrchr, __memrchr
+        .hidden __memrchr            /* as musl's (src/include/string.h) */
