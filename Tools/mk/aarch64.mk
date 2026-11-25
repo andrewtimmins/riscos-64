@@ -63,9 +63,12 @@ PRIVILEGED_CFLAGS := -MMD -MP \
 # -mgeneral-regs-only, so the compiler cannot put SIMD where no claim is.
 # CRYPTO_CFLAGS adds the Cryptography Extension (AES, PMULL, SHA1, SHA2),
 # which the Pi 3's BCM2837 lacks: such code must also test
-# _kernel_simd_features first.
+# _kernel_simd_features first.  Without -mstrict-align: a claim is made
+# only with the MMU on, where Normal memory takes unaligned vector accesses,
+# and with it GCC splits every vld1q into sixteen byte loads (measured: NEON
+# rows half the speed of plain C, 25/11/2026).
 
-SIMD_CFLAGS   := $(filter-out -mgeneral-regs-only,$(PRIVILEGED_CFLAGS))
+SIMD_CFLAGS   := $(filter-out -mgeneral-regs-only -mstrict-align,$(PRIVILEGED_CFLAGS))
 CRYPTO_CFLAGS := $(SIMD_CFLAGS) -march=armv8-a+crypto
 
 # --- programs (Doc.Interface.ABI, "Applications") ------------------------

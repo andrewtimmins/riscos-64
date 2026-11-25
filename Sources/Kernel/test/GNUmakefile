@@ -84,13 +84,20 @@ $(OBJ)/testsimd.o: ../s/testsimd
 
 # *SIMDBench: the harness, and its vector half, which alone is built
 # without -mgeneral-regs-only (Doc.Plans.KernelSIMD, 4).
-$(OBJ)/bench.o: c/bench | libraries
+# With Desktop.Wimp's compositor rows (c.surfacev), to time and check them.
+$(OBJ)/surfacev.h: ../../Desktop/Wimp/h/surfacev
 	@mkdir -p $(OBJ)
+	ln -sf "$$(pwd)/$<" $@
+
+$(OBJ)/bench.o: c/bench $(OBJ)/surfacev.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+$(OBJ)/surfacev.o: ../../Desktop/Wimp/c/surfacev $(OBJ)/surfacev.h | libraries
+	$(CC) $(filter-out -mgeneral-regs-only -mstrict-align,$(CFLAGS)) -x c -c -o $@ $<
 
 $(OBJ)/benchv.o: c/benchv | libraries
 	@mkdir -p $(OBJ)
-	$(CC) $(filter-out -mgeneral-regs-only,$(CFLAGS)) -x c -c -o $@ $<
+	$(CC) $(filter-out -mgeneral-regs-only -mstrict-align,$(CFLAGS)) -x c -c -o $@ $<
 
 $(OBJ)/testfs.o: c/testfs $(OBJ)/TestFSHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
@@ -245,9 +252,9 @@ $(WORK)/!Sprites,ff9: Resources/Apps/mksprites
 	python3 $< $@
 
 $(WORK)/TestSMP.elf: $(OBJ)/TestSMPHdr.o $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o \
-                     $(OBJ)/benchv.o $(TOOLS)/mk/module.ld $(LIBRARIES)
+                     $(OBJ)/benchv.o $(OBJ)/surfacev.o $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJ)/TestSMPHdr.o \
-	      $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o $(OBJ)/benchv.o $(LIBRARIES) $(LIBGCC)
+	      $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o $(OBJ)/benchv.o $(OBJ)/surfacev.o $(LIBRARIES) $(LIBGCC)
 
 # TestPDriver, only ever a file in TestLegacy (above), never a ROM module:
 # a printer driver's chunk in the ROM would tell every program there is a

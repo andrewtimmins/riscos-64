@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := wimp config task message errors errorbox screenlock window open iconstate buffers paint redraw pages input caret keys menu sprites template region tools border textop command filter tiling planes measure watchdog displays surface effects
+SOURCES  := wimp config task message errors errorbox screenlock window open iconstate buffers paint redraw pages input caret keys menu sprites template region tools border textop command filter tiling planes measure watchdog displays surface surfacev effects
 OBJECTS  := $(OBJ)/WimpHdr.o $(OBJ)/resources.s.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
@@ -59,6 +59,10 @@ $(OBJ)/WimpHdr.s $(OBJ)/WimpHdr.h &: cmhg/WimpHdr VersionNum | tools libraries
 
 $(OBJ)/WimpHdr.o: $(OBJ)/WimpHdr.s
 	$(AS) -o $@ $<
+
+# The compositor's NEON rows alone are built without -mgeneral-regs-only,
+# and called only inside an OS_SIMD claim (Doc.Plans.KernelSIMD, 4).
+$(OBJ)/surfacev.o: CFLAGS := $(filter-out -mgeneral-regs-only -mstrict-align,$(CFLAGS))
 
 $(OBJ)/%.o: c/% $(OBJ)/WimpHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
