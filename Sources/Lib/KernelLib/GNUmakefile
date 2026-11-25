@@ -39,7 +39,7 @@ OS_ALLOWED := main
 # Standard C, and the C runtime.
 SOURCES  := string format sprintf stdout strtol qsort abs malloc assert abort \
             runtime start errno time threads mtx cnd once tss exit getenv signal fileio stdiofile termios mman posix \
-            bands userdb shares
+            bands userdb shares ntlm
 OBJECTS  := $(OS_OBJECTS) $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/errnos.o \
             $(OBJ)/crypt_sha512.o
 
