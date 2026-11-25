@@ -1,0 +1,297 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Memory the caches hold, given back when it is wanted (h.reclaim).
+ *
+ * The shrinkers are a list under a spinlock; each is marked busy while it
+ * is being called, with the spinlock let go (a shrinker takes mutexes),
+ * and unregistering waits until it is not.  Nothing here is held while a
+ * shrinker runs, so the reclaimer and any number of direct reclaims can
+ * run at once on different CPUs: each shrinker's own locks keep its
+ * lists right. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "log.h"
+#include "pages.h"
+#include "reclaim.h"
+#include "sched.h"
+#include "spinlock.h"
+#include "thread.h"
+
+static spinlock_t          list_lock = SPINLOCK_INIT;
+static reclaim_shrinker_t *shrinkers;
+static unsigned            busy[16];        /* by slot: runs in progress */
+static reclaim_shrinker_t *slots[16];
+static uint64_t            low_mark, high_mark;
+static reclaim_stats_t     stats;
+
+uint64_t reclaim_low(void)
+{
+  return __atomic_load_n(&low_mark, __ATOMIC_RELAXED);
+}
+
+uint64_t reclaim_high(void)
+{
+  return __atomic_load_n(&high_mark, __ATOMIC_RELAXED);
+}
+
+void reclaim_register(reclaim_shrinker_t *s)
+{
+  uint64_t state = spinlock_acquire(&list_lock);
+
+  for (unsigned i = 0; i < sizeof slots / sizeof slots[0]; i++)
+    if (slots[i] == NULL) {
+      slots[i] = s;
+      s->next = shrinkers;
+      shrinkers = s;
+      break;
+    }
+  spinlock_release(&list_lock, state);
+}
+
+void reclaim_unregister(reclaim_shrinker_t *s)
+{
+  for (;;) {
+    uint64_t state = spinlock_acquire(&list_lock);
+    bool     running = false;
+
+    for (unsigned i = 0; i < sizeof slots / sizeof slots[0]; i++)
+      if (slots[i] == s) {
+        running = busy[i] != 0;
+        if (!running) {
+          slots[i] = NULL;
+          for (reclaim_shrinker_t **p = &shrinkers; *p != NULL; p = &(*p)->next)
+            if (*p == s) {
+              *p = s->next;
+              break;
+            }
+        }
+        break;
+      }
+    spinlock_release(&list_lock, state);
+    if (!running)
+      return;
+    thread_sleep(1);
+  }
+}
+
+/* The shrinker in slot i, marked busy, or NULL. */
+static reclaim_shrinker_t *take_slot(unsigned i)
+{
+  uint64_t            state = spinlock_acquire(&list_lock);
+  reclaim_shrinker_t *s = slots[i];
+
+  if (s != NULL)
+    busy[i]++;
+  spinlock_release(&list_lock, state);
+  return s;
+}
+
+static void give_slot(unsigned i)
+{
+  uint64_t state = spinlock_acquire(&list_lock);
+
+  busy[i]--;
+  spinlock_release(&list_lock, state);
+}
+
+uint64_t reclaim_now(uint64_t want, bool direct)
+{
+  uint64_t given = 0;
+
+  /* In the order they registered: the sector cache first (what it holds
+   * of a file is mostly in the page cache too), then the kept files. */
+  for (unsigned i = 0; i < sizeof slots / sizeof slots[0] && given < want; i++) {
+    reclaim_shrinker_t *s = take_slot(i);
+    if (s == NULL)
+      continue;
+    given += s->scan(want - given, direct);
+    give_slot(i);
+  }
+  return given;
+}
+
+uint64_t reclaim_scan_one(reclaim_shrinker_t *s, uint64_t want, bool direct)
+{
+  for (unsigned i = 0; i < sizeof slots / sizeof slots[0]; i++) {
+    reclaim_shrinker_t *t = take_slot(i);
+    uint64_t            given;
+    if (t == NULL)
+      continue;
+    if (t != s) {
+      give_slot(i);
+      continue;
+    }
+    given = t->scan(want, direct);
+    give_slot(i);
+    return given;
+  }
+  return 0;
+}
+
+uint64_t pages_available(void)
+{
+  uint64_t n = pages_free_count();
+
+  for (unsigned i = 0; i < sizeof slots / sizeof slots[0]; i++) {
+    reclaim_shrinker_t *s = take_slot(i);
+    if (s == NULL)
+      continue;
+    if (s->count != NULL)
+      n += s->count();
+    give_slot(i);
+  }
+  return n;
+}
+
+void reclaim_read_stats(reclaim_stats_t *out)
+{
+  uint64_t state = spinlock_acquire(&list_lock);
+
+  *out = stats;
+  spinlock_release(&list_lock, state);
+}
+
+static void count_stat(uint64_t *field, uint64_t by)
+{
+  __atomic_add_fetch(field, by, __ATOMIC_RELAXED);
+}
+
+/* --- direct ---------------------------------------------------------------- */
+
+bool reclaim_direct(unsigned count)
+{
+  thread_t *self;
+  uint64_t  daif, given, want;
+
+  if (high_mark == 0)
+    return false;                  /* not started: early in the boot */
+  __asm__ volatile("mrs %0, daif" : "=r"(daif));
+  if (daif & 0x80)
+    return false;                  /* interrupts masked: no mutex may be taken */
+  self = thread_self();
+  if (self == NULL || self->reclaiming)
+    return false;
+  /* A batch, not the one page: the next few allocations find pages, and
+   * the reclaimer is woken for the rest. */
+  want = count < 64u ? 64u : count;
+  self->reclaiming = true;
+  given = reclaim_now(want, true);
+  self->reclaiming = false;
+  count_stat(&stats.direct, 1);
+  if (given == 0)
+    count_stat(&stats.direct_failed, 1);
+  count_stat(&stats.direct_given, given);
+  reclaim_wanted();
+  return given != 0;
+}
+
+/* --- the reclaimer --------------------------------------------------------- */
+
+/* Woken as the block worker is (c.blockcache, kick): the state set and
+ * the thread found under a spinlock, with interrupts masked, before it
+ * blocks. */
+static spinlock_t kick_lock = SPINLOCK_INIT;
+static thread_t  *reclaimer;
+static bool       kicked, asleep;
+
+void reclaim_wanted(void)
+{
+  uint64_t state;
+
+  if (reclaimer == NULL || __atomic_load_n(&kicked, __ATOMIC_RELAXED))
+    return;
+  state = spinlock_acquire(&kick_lock);
+  kicked = true;
+  if (asleep) {
+    asleep = false;
+    sched_wake(reclaimer);
+  }
+  spinlock_release(&kick_lock, state);
+}
+
+static void wait_for_kick(void)
+{
+  thread_t *self = thread_self();
+  uint64_t  daif, state;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&kick_lock);
+  if (!kicked) {
+    asleep = true;
+    self->state = THREAD_BLOCKED;
+    self->waits_for = "memory to give back";
+    spinlock_release(&kick_lock, state);
+    sched_block();
+    self->waits_for = NULL;
+    state = spinlock_acquire(&kick_lock);
+    asleep = false;
+  }
+  spinlock_release(&kick_lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+static void reclaim_thread(void *arg)
+{
+  (void)arg;
+  thread_self()->reclaiming = true;     /* what it allocates gives nothing back */
+  for (;;) {
+    uint64_t free_now, given = 0;
+
+    wait_for_kick();
+    count_stat(&stats.woken, 1);
+    while ((free_now = pages_free_count()) < high_mark) {
+      uint64_t got = reclaim_now(high_mark - free_now, false);
+      count_stat(&stats.runs, 1);
+      if (got == 0)
+        break;                     /* nothing more to give: the rest is in use */
+      given += got;
+    }
+    count_stat(&stats.given, given);
+    if (given != 0)
+      klog("memory: the caches gave back %lu KB; %lu KB free now",
+           (unsigned long)(given * (PAGE_SIZE / 1024u)),
+           (unsigned long)(pages_free_count() * (PAGE_SIZE / 1024u)));
+    /* Woken again only by an allocation after this. */
+    __atomic_store_n(&kicked, false, __ATOMIC_RELEASE);
+    if (pages_free_count() < low_mark && given != 0)
+      reclaim_wanted();
+  }
+}
+
+void reclaim_start(void)
+{
+  uint64_t base = pages_free_count(), low = base / 32;
+
+  /* A thirty-second of the memory free at the boot, at least 16 MB and
+   * at most 64 MB, and twice that: 26 and 53 MB on a 1 GB Pi, 64 and 128
+   * MB on a 4 GB Pinebook Pro. */
+  if (low < 16u * 256u)
+    low = 16u * 256u;
+  if (low > 64u * 256u)
+    low = 64u * 256u;
+  reclaimer = thread_create("reclaimer", reclaim_thread, NULL, 1, THREAD_ANY_CPU);
+  if (reclaimer == NULL) {
+    klog("memory: no reclaimer thread: the caches give memory back only directly");
+  }
+  __atomic_store_n(&low_mark, low, __ATOMIC_RELAXED);
+  __atomic_store_n(&high_mark, low * 2, __ATOMIC_RELEASE);
+  klog("memory: the caches give memory back below %lu MB free, up to %lu MB free",
+       (unsigned long)(low * PAGE_SIZE >> 20), (unsigned long)(low * 2 * PAGE_SIZE >> 20));
+}
