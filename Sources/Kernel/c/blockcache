@@ -26,8 +26,15 @@
  * in the 32-bit tree to port: FileCore's own buffering was per filing
  * system and is not part of this design (no FileCore).
  *
- * The cache is 2048 buffers of 4 KB, eight 512-byte sectors each, made
- * as they are first needed, so 8 MB at most.  A buffer is found by a
+ * The cache is buffers of 4 KB, eight 512-byte sectors each, made as
+ * they are first needed while memory is plentiful (more than the
+ * reclaim high-water mark free, h.reclaim), up to an eighth of the
+ * memory free at the boot: about 100 MB on a 1 GB Pi, 470 MB on a 4 GB
+ * Pinebook Pro.  It gives the oldest clean buffers back when memory is
+ * wanted (its shrinker, below).  Until 25/11/2026 it was 2048 buffers,
+ * 8 MB, and every file a program read with read() rather than mapped
+ * (Chromium's .pak files, fonts read by FreeType, its locale) came from
+ * the card again at every start (tfly).  A buffer is found by a
  * hash of its device and number, and the least recently used one that
  * is clean and not in a command is taken when the cache is full; if
  * there is none, dirty sectors are written back first.  Each buffer knows
@@ -88,6 +95,7 @@
 #include "output.h"
 #include "pages.h"
 #include "process.h"
+#include "reclaim.h"
 #include "sched.h"
 #include "spinlock.h"
 #include "string.h"
@@ -96,8 +104,9 @@
 #define SECTOR_SIZE     512u
 #define BUFFER_SECTORS  8u                          /* one 4 KB page */
 #define BUFFER_BYTES    (BUFFER_SECTORS * SECTOR_SIZE)
-#define BUFFERS         2048u                       /* 8 MB */
-#define HASH_SIZE       4096u
+#define BUFFERS_LEAST   2048u                       /* 8 MB, at the least */
+#define BUFFERS_MOST    (256u * 1024u)              /* 1 GB, at the most */
+#define SORT_MOST       8192u                       /* buffers in one write-back pass */
 #define STAGE_BUFFERS   64u                         /* 256 KB: the longest command */
 #define STAGE_SECTORS   (STAGE_BUFFERS * BUFFER_SECTORS)
 #define READ_AHEAD      8u                          /* buffers, in a sequential miss */
@@ -119,13 +128,23 @@ typedef struct cbuf {
 
 static mutex_t  lock = MUTEX_INIT;
 static mutex_t  io = MUTEX_INIT;
-static cbuf_t   buffers[BUFFERS];
-static unsigned made;                         /* buffers with a page */
-static cbuf_t  *hash[HASH_SIZE];
+static cbuf_t  *buffers;                      /* capacity of them, made at the first device */
+static unsigned capacity;
+static unsigned made;                         /* records ever used: [0, made) */
+static unsigned held;                         /* buffers with a page */
+static cbuf_t  *spare;                        /* records used, with no page now */
+static cbuf_t **hash;                         /* hash_size of them */
+static unsigned hash_size;
 static cbuf_t  *newest, *oldest;              /* the buffers with a page */
 static uint8_t *stage;                        /* STAGE_SECTORS, under io */
-static uint64_t sorted[BUFFERS];              /* under io */
+static uint64_t *sorted;                      /* SORT_MOST, under io */
 static bool     worker_started;
+
+/* The cached devices, for the worker's look at what is dirty (under
+ * lock): it once walked every buffer, which may be a quarter of a
+ * million now. */
+#define DEVICES_MOST 32u
+static blockcache_dev_t *devices[DEVICES_MOST];
 
 /* What the worker is asked to read ahead: one request, the latest
  * sequential reader's (under lock). */
@@ -197,7 +216,7 @@ static void wait_for_kick(uint64_t wake_at)
 
 static unsigned bucket(const blockcache_dev_t *c, uint64_t index)
 {
-  return (unsigned)((index ^ (index >> 10) ^ ((uintptr_t)c >> 4)) & (HASH_SIZE - 1));
+  return (unsigned)((index ^ (index >> 10) ^ ((uintptr_t)c >> 4)) & (hash_size - 1));
 }
 
 static cbuf_t *lookup(const blockcache_dev_t *c, uint64_t index)
@@ -363,7 +382,7 @@ static const os_error_t *write_run(blockcache_dev_t *c, uint64_t sector, uint32_
   return e;
 }
 
-/* sorted[0, n) into order: a heapsort, since n is up to BUFFERS and an
+/* sorted[0, n) into order: a heapsort, since n is up to SORT_MOST and an
  * insertion sort of 2048 scattered indexes would be millions of steps
  * with io held. */
 static void sift_down(unsigned at, unsigned n)
@@ -402,15 +421,38 @@ static void sort_indexes(unsigned n)
  * failed) when it returns; what is written meanwhile waits for the next.
  * The first error of this pass is returned, and kept for blockcache_sync
  * if none is kept already. */
+static const os_error_t *write_back_some(blockcache_dev_t *c, bool *more);
+
 static const os_error_t *write_back(blockcache_dev_t *c)
+{
+  const os_error_t *first_error = NULL;
+  bool              more = true;
+
+  /* SORT_MOST buffers a pass, and more passes while there were more (a
+   * writer is held to DIRTY_LIMIT, so one pass is the usual case). */
+  for (unsigned passes = 0; more && passes < 64u; passes++) {
+    const os_error_t *e = write_back_some(c, &more);
+    if (first_error == NULL)
+      first_error = e;
+  }
+  return first_error;
+}
+
+static const os_error_t *write_back_some(blockcache_dev_t *c, bool *more)
 {
   const os_error_t *first_error = NULL;
   unsigned          n = 0, i = 0;
 
+  *more = false;
   mutex_lock(&lock);
   for (unsigned k = 0; k < made; k++)
-    if (buffers[k].dev == c && buffers[k].dirty != 0)
+    if (buffers[k].dev == c && buffers[k].dirty != 0) {
+      if (n == SORT_MOST) {
+        *more = true;
+        break;
+      }
       sorted[n++] = buffers[k].index;
+    }
   mutex_unlock(&lock);
   sort_indexes(n);
 
@@ -488,15 +530,22 @@ static const os_error_t *write_back(blockcache_dev_t *c)
 
 /* With io held and lock not: write back every device that has anything
  * dirty (the cache is full of dirty or busy buffers). */
+/* With lock held: a device with something dirty, or NULL. */
+static blockcache_dev_t *dirty_device(void)
+{
+  for (unsigned k = 0; k < DEVICES_MOST; k++)
+    if (devices[k] != NULL && devices[k]->dirty != 0)
+      return devices[k];
+  return NULL;
+}
+
 static void write_back_all(void)
 {
-  for (;;) {
-    blockcache_dev_t *d = NULL;
+  for (unsigned tries = 0; tries < 64u; tries++) {
+    blockcache_dev_t *d;
 
     mutex_lock(&lock);
-    for (unsigned k = 0; k < made && d == NULL; k++)
-      if (buffers[k].dev != NULL && buffers[k].dev->dirty != 0)
-        d = buffers[k].dev;
+    d = dirty_device();
     mutex_unlock(&lock);
     if (d == NULL)
       return;
@@ -509,15 +558,34 @@ static void write_back_all(void)
 /* With lock held: a buffer for c's buffer index, empty, hashed and most
  * recently used; NULL if none can be had without a write-back first
  * (every buffer dirty or in a command), or with no memory at all. */
+/* With lock held: whether the cache may take another page.  Below its
+ * least size always; else only while more than the reclaim high-water
+ * mark is free, so that it never pushes the machine into giving memory
+ * back, and reuses its oldest buffer instead. */
+static bool may_grow(void)
+{
+  if (spare == NULL && made >= capacity)
+    return false;
+  if (held < BUFFERS_LEAST)
+    return true;
+  return reclaim_high() != 0 && pages_free_count() > reclaim_high() + 256u;
+}
+
 static cbuf_t *take(blockcache_dev_t *c, uint64_t index)
 {
   cbuf_t *b = NULL;
 
-  if (made < BUFFERS) {
+  if (may_grow()) {
     uint64_t pa = pages_alloc(1);
     if (pa != 0) {
-      b = &buffers[made++];
+      if (spare != NULL) {
+        b = spare;
+        spare = b->hnext;
+        b->hnext = NULL;
+      } else
+        b = &buffers[made++];
       b->data = phys_to_virt(pa);
+      held++;
     }
   }
   if (b == NULL) {
@@ -650,8 +718,8 @@ static void worker(void *arg)
 
       now_cs = clock_centiseconds();
       mutex_lock(&lock);
-      for (unsigned k = 0; k < made && d == NULL; k++) {
-        blockcache_dev_t *c = buffers[k].dev;
+      for (unsigned k = 0; k < DEVICES_MOST && d == NULL; k++) {
+        blockcache_dev_t *c = devices[k];
         if (c != NULL && c->dirty != 0 &&
             (c->dirty >= DIRTY_START || now_cs - c->last_write >= FLUSH_DELAY_CS))
           d = c;
@@ -666,8 +734,8 @@ static void worker(void *arg)
      * or a kick. */
     now_cs = clock_centiseconds();
     mutex_lock(&lock);
-    for (unsigned k = 0; k < made; k++) {
-      blockcache_dev_t *c = buffers[k].dev;
+    for (unsigned k = 0; k < DEVICES_MOST; k++) {
+      blockcache_dev_t *c = devices[k];
       if (c != NULL && c->dirty != 0) {
         uint64_t at = c->last_write + FLUSH_DELAY_CS;
         if (due_cs == 0 || at < due_cs)
@@ -684,6 +752,103 @@ static void worker(void *arg)
                               : clock_monotonic_ns() +
                                   (due_cs > now_cs ? due_cs - now_cs : 1) * 10000000ull);
   }
+}
+
+/* --- the tables and the shrinker ------------------------------------------ */
+
+/* n bytes of zeroed memory of the kernel's own, contiguous; NULL if none. */
+static void *table(uint64_t n)
+{
+  uint64_t pages = (n + PAGE_SIZE - 1) / PAGE_SIZE, pa = pages_alloc((unsigned)pages);
+
+  if (pa == 0)
+    return NULL;
+  memset(phys_to_virt(pa), 0, pages * PAGE_SIZE);
+  return phys_to_virt(pa);
+}
+
+static uint64_t shrink(uint64_t want, bool direct);
+static uint64_t shrinkable(void);
+static reclaim_shrinker_t shrinker = { "the sector cache", shrink, shrinkable, NULL };
+
+/* With io held: the buffers' records, the hash and the write-back's sort,
+ * sized for an eighth of the memory free now (the first device comes
+ * early in the boot); the records take about 1.4% of what they can hold.
+ * Fewer if that much cannot be had in one piece. */
+static void make_tables(void)
+{
+  uint64_t want = pages_free_count() / 8;
+
+  if (want < BUFFERS_LEAST)
+    want = BUFFERS_LEAST;
+  if (want > BUFFERS_MOST)
+    want = BUFFERS_MOST;
+  if (sorted == NULL)
+    sorted = table(SORT_MOST * sizeof(uint64_t));
+  for (; sorted != NULL && want >= BUFFERS_LEAST; want /= 2) {
+    unsigned h = 1024u;
+    while (h < want / 2)
+      h *= 2;
+    /* A failed half is not given back: this early nothing else wants it,
+     * and it is rare enough not to matter. */
+    if ((buffers = table(want * sizeof(cbuf_t))) == NULL)
+      continue;
+    if ((hash = table((uint64_t)h * sizeof(cbuf_t *))) == NULL) {
+      buffers = NULL;
+      continue;
+    }
+    capacity = (unsigned)want;
+    hash_size = h;
+    reclaim_register(&shrinker);
+    return;
+  }
+}
+
+/* Clean buffers not in a command, the least recently used first, given
+ * back to the page allocator; their records go on the spare list for the
+ * cache to use again.  Directly (an allocation that found no pages, whose
+ * caller may be this cache itself, holding lock), only if lock is free. */
+static uint64_t shrink(uint64_t want, bool direct)
+{
+  uint64_t given = 0, linear = (uint64_t)(uintptr_t)phys_to_virt(0);
+  cbuf_t  *b, *newer;
+
+  if (direct) {
+    if (!mutex_trylock(&lock))
+      return 0;
+  } else
+    mutex_lock(&lock);
+  for (b = oldest; b != NULL && given < want; b = newer) {
+    newer = b->newer;
+    if (b->dirty != 0 || b->busy != 0 || b->data == NULL)
+      continue;
+    unhash(b);
+    unlink_lru(b);
+    pages_free((uint64_t)(uintptr_t)b->data - linear, 1);
+    b->data = NULL;
+    b->dev = NULL;
+    b->valid = 0;
+    b->hnext = spare;
+    spare = b;
+    held--;
+    given++;
+  }
+  mutex_unlock(&lock);
+  return given;
+}
+
+/* What shrink could give: what is held less what is dirty (roughly; read
+ * without the lock). */
+static uint64_t shrinkable(void)
+{
+  uint64_t dirty = 0, have = __atomic_load_n(&held, __ATOMIC_RELAXED);
+
+  for (unsigned k = 0; k < DEVICES_MOST; k++) {
+    blockcache_dev_t *c = __atomic_load_n(&devices[k], __ATOMIC_RELAXED);
+    if (c != NULL)
+      dirty += __atomic_load_n(&c->dirty, __ATOMIC_RELAXED);
+  }
+  return have > dirty ? have - dirty : 0;
 }
 
 /* --- the interface -------------------------------------------------------- */
@@ -703,15 +868,29 @@ void blockcache_init(blockcache_dev_t *c, const block_driver_t *driver, bool cac
     if (pa != 0)
       stage = phys_to_virt(pa);
   }
-  if (stage == NULL)
+  if (stage != NULL && buffers == NULL)
+    make_tables();
+  if (stage == NULL || buffers == NULL)
     c->cached = false;
+  if (c->cached) {
+    mutex_lock(&lock);
+    c->cached = false;
+    for (unsigned k = 0; k < DEVICES_MOST; k++)
+      if (devices[k] == NULL) {
+        devices[k] = c;
+        c->cached = true;
+        break;
+      }
+    mutex_unlock(&lock);
+  }
   if (c->cached && !worker_started) {
     worker_thread = thread_create("block worker", worker, NULL, 1, THREAD_ANY_CPU);
     worker_started = worker_thread != NULL;
     if (worker_started)
-      klog("block: a %u KB sector cache; its worker reads ahead %u KB of a sequential "
-           "reader and writes back at %u KB dirty or %u cs after the last write",
-           BUFFERS * BUFFER_BYTES / 1024u, PREFETCH * BUFFER_BYTES / 1024u,
+      klog("block: a sector cache of up to %u KB, given back as memory is wanted; its "
+           "worker reads ahead %u KB of a sequential reader and writes back at %u KB "
+           "dirty or %u cs after the last write",
+           capacity * BUFFER_BYTES / 1024u, PREFETCH * BUFFER_BYTES / 1024u,
            DIRTY_START * BUFFER_BYTES / 1024u, FLUSH_DELAY_CS);
     else
       c->cached = false;
@@ -799,7 +978,7 @@ const os_error_t *blockcache_write(blockcache_dev_t *c, uint64_t sector, uint32_
     cbuf_t  *b = lookup(c, index);
 
     if (b == NULL && (b = take(c, index)) == NULL) {
-      if (made < BUFFERS) {
+      if (may_grow()) {
         /* No memory for a buffer: this part goes straight to the device,
          * after anything dirty that it might overtake. */
         mutex_unlock(&lock);
@@ -871,13 +1050,11 @@ const os_error_t *blockcache_flush(blockcache_dev_t *c)
     mutex_unlock(&lock);
     if (dirty != 0)
       klog("block: writing back %u KB the cache held", dirty * BUFFER_BYTES / 1024u);
-    for (;;) {
-      blockcache_dev_t *d = NULL;
+    for (unsigned tries = 0; tries < 64u; tries++) {
+      blockcache_dev_t *d;
       const os_error_t *f;
       mutex_lock(&lock);
-      for (unsigned i = 0; i < made && d == NULL; i++)
-        if (buffers[i].dev != NULL && buffers[i].dev->dirty != 0)
-          d = buffers[i].dev;
+      d = dirty_device();
       mutex_unlock(&lock);
       if (d == NULL)
         break;
@@ -939,13 +1116,16 @@ void blockcache_forget(blockcache_dev_t *c)
     }
   if (prefetch_dev == c)
     prefetch_dev = NULL;
+  for (unsigned k = 0; k < DEVICES_MOST; k++)
+    if (devices[k] == c)
+      devices[k] = NULL;
   mutex_unlock(&lock);
   mutex_unlock(&io);
 }
 
 uint64_t blockcache_bytes(void)
 {
-  return (uint64_t)__atomic_load_n(&made, __ATOMIC_RELAXED) * BUFFER_BYTES;
+  return (uint64_t)__atomic_load_n(&held, __ATOMIC_RELAXED) * BUFFER_BYTES;
 }
 
 void blockcache_describe(void)
@@ -961,18 +1141,27 @@ void blockcache_describe(void)
   for (unsigned i = 0; i < made; i++)
     if (buffers[i].dirty != 0)
       dirty++;
-  in_use = made;
+  in_use = held;
   seen = stats;
   mutex_unlock(&lock);
   output_printf("Cache: %u of %u KB in use, %u KB dirty; %llu reads (%llu from memory), "
                 "%llu writes; %llu commands read (%llu ahead by the worker), "
                 "%llu written (%llu by the worker); %llu writes tried again, "
                 "%llu of them then written, %llu lost\n",
-                in_use * BUFFER_BYTES / 1024u, BUFFERS * BUFFER_BYTES / 1024u,
+                in_use * BUFFER_BYTES / 1024u, capacity * BUFFER_BYTES / 1024u,
                 dirty * BUFFER_BYTES / 1024u, (unsigned long long)seen.reads,
                 (unsigned long long)seen.hits, (unsigned long long)seen.writes,
                 (unsigned long long)seen.driver_reads, (unsigned long long)seen.worker_reads,
                 (unsigned long long)seen.driver_writes,
                 (unsigned long long)seen.worker_writes, (unsigned long long)seen.retries,
                 (unsigned long long)seen.recovered, (unsigned long long)seen.lost);
+  {
+    reclaim_stats_t r;
+    reclaim_read_stats(&r);
+    output_printf("Memory given back: %llu KB by the reclaimer (woken %llu times), %llu KB "
+                  "directly by %llu allocations (%llu found nothing)\n",
+                  (unsigned long long)(r.given * 4u), (unsigned long long)r.woken,
+                  (unsigned long long)(r.direct_given * 4u), (unsigned long long)r.direct,
+                  (unsigned long long)r.direct_failed);
+  }
 }

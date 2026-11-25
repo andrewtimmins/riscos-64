@@ -1,0 +1,607 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Start-up prefetch (h.prefetch).
+ *
+ * Up to four recordings at once (applications started together), each
+ * named by a tag its tasks carry.  A recording is two tables under one
+ * spinlock, made when it starts and freed when it is collected: the files touched, each held (a node) and
+ * numbered in the order first touched, with a small hash from node to
+ * number; and the pages touched, a hash set of (number, page).  A touch
+ * is a few loads when nothing is being recorded, and a lookup and an
+ * insert when something is.  Collect takes the tables away under the
+ * lock and does the rest (each file's attributes, which call its driver)
+ * without it.
+ *
+ * The trace ("RPF1"), little-endian, every field naturally aligned:
+ *   header   char magic[4] "RPF1"; uint32 files, runs, 0
+ *   a file   char fs[16]; char disc[32]; uint64 ino, size;
+ *            uint32 load, exec, runs, 0
+ *   its runs uint32 first page, pages; as many as it says
+ * Files in the order first touched; each file's runs in page order, runs
+ * fewer than GAP pages apart joined (a read of a few pages more costs
+ * less than another request). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "clock.h"
+#include "kmessages.h"
+#include "log.h"
+#include "memcheck.h"
+#include "pagecache.h"
+#include "pages.h"
+#include "prefetch.h"
+#include "process.h"
+#include "progimage.h"
+#include "reclaim.h"
+#include "spinlock.h"
+#include "string.h"
+#include "vfscore.h"
+
+#define FILES_MOST    1024u
+#define FILE_HASH     2048u              /* a power of two, twice FILES_MOST */
+#define PAGES_SLOTS   (1u << 17)         /* 131072: 512 MB of pages at most */
+#define PAGES_MOST    (PAGES_SLOTS / 10 * 7)
+#define GAP           4u                 /* pages between runs that are joined */
+#define LONGEST_CS    12000u             /* two minutes */
+#define TRACE_MOST    (8u * 1024u * 1024u)
+
+typedef struct {
+  char     magic[4];
+  uint32_t files, runs, zero;
+} trace_head_t;
+
+typedef struct {
+  char     fs[16];
+  char     disc[32];
+  uint64_t ino, size;
+  uint32_t load, exec, runs, zero;
+} trace_file_t;
+
+typedef struct {
+  uint32_t first, count;
+} trace_run_t;
+
+#define RECORDINGS    4u                 /* at once: one per application starting */
+
+/* One recording: its tag (0: free), its time, and its tables, which are
+ * taken away whole when it is collected or ended. */
+typedef struct {
+  struct vfs_node **files;               /* FILES_MOST, held */
+  uint16_t         *file_hash;           /* FILE_HASH: number + 1, or 0 */
+  uint64_t         *pages;               /* PAGES_SLOTS: (number << 40 | page) + 1, or 0 */
+  unsigned          nfiles, npages;
+  bool              overflowed;
+} tables_t;
+
+typedef struct {
+  uint32_t tag;
+  bool     live;                         /* still noting: its time has not run out */
+  uint64_t until_ns;
+  uint64_t started_ns;
+  tables_t t;
+  uint8_t *built;                        /* its trace, made by Collect, not yet fetched */
+  uint64_t built_size;
+} recording_t;
+
+static spinlock_t  lock = SPINLOCK_INIT;
+static unsigned    live_count;           /* read without the lock first */
+static uint32_t    last_tag;
+static recording_t recs[RECORDINGS];
+
+static unsigned file_slot(const struct vfs_node *n)
+{
+  uint64_t h = (uint64_t)(uintptr_t)n;
+  h ^= h >> 17;
+  h *= 0x9E3779B97F4A7C15ull;
+  return (unsigned)(h >> 40) & (FILE_HASH - 1);
+}
+
+static unsigned page_slot(uint64_t key)
+{
+  key *= 0x9E3779B97F4A7C15ull;
+  return (unsigned)(key >> 40) & (PAGES_SLOTS - 1);
+}
+
+/* With lock held: n's number in t, numbered and held if new; -1 if full. */
+static int file_number(tables_t *t, struct vfs_node *n)
+{
+  unsigned h = file_slot(n);
+
+  for (unsigned i = 0; i < FILE_HASH; i++, h = (h + 1) & (FILE_HASH - 1)) {
+    if (t->file_hash[h] == 0) {
+      if (t->nfiles == FILES_MOST)
+        return -1;
+      t->files[t->nfiles] = n;
+      vfs_node_hold(n);
+      t->file_hash[h] = (uint16_t)(++t->nfiles);
+      return (int)t->nfiles - 1;
+    }
+    if (t->files[t->file_hash[h] - 1] == n)
+      return t->file_hash[h] - 1;
+  }
+  return -1;
+}
+
+/* With lock held: the page noted in t, if there is room. */
+static void note_page(tables_t *t, unsigned file, uint64_t page)
+{
+  uint64_t key = ((uint64_t)file << 40 | (page & 0xFFFFFFFFFFull)) + 1;
+  unsigned h = page_slot(key);
+
+  for (;;) {
+    if (t->pages[h] == key)
+      return;
+    if (t->pages[h] == 0) {
+      if (t->npages == PAGES_MOST) {
+        t->overflowed = true;
+        return;
+      }
+      t->pages[h] = key;
+      t->npages++;
+      return;
+    }
+    h = (h + 1) & (PAGES_SLOTS - 1);
+  }
+}
+
+/* With lock held: r stops noting. */
+static void stop_noting(recording_t *r)
+{
+  if (r->live) {
+    r->live = false;
+    live_count--;
+  }
+}
+
+void prefetch_touch(struct vfs_node *n, uint64_t first, uint64_t count)
+{
+  process_t *p;
+  uint64_t   state, now;
+  uint32_t   want;
+
+  if (__atomic_load_n(&live_count, __ATOMIC_ACQUIRE) == 0 || n == NULL || count == 0)
+    return;
+  p = process_self();
+  if (p == NULL || (want = p->prefetch_tag) == 0)
+    return;
+  if (count > 4096u)
+    count = 4096u;                 /* a 16 MB read() at most: the rest is not start-up */
+  now = clock_monotonic_ns();
+  state = spinlock_acquire(&lock);
+  for (unsigned i = 0; i < RECORDINGS; i++) {
+    recording_t *r = &recs[i];
+    int          file;
+    if (r->tag != want || !r->live)
+      continue;
+    if (now > r->until_ns)
+      stop_noting(r);              /* its time is up */
+    else if (r->t.pages != NULL && (file = file_number(&r->t, n)) >= 0)
+      for (uint64_t k = 0; k < count; k++)
+        note_page(&r->t, (unsigned)file, first + k);
+    break;
+  }
+  spinlock_release(&lock, state);
+}
+
+/* --- the tables ------------------------------------------------------------- */
+
+static void free_tables(tables_t *t)
+{
+  for (unsigned i = 0; i < t->nfiles; i++)
+    vfs_node_put(t->files[i]);
+  system_heap_free(t->files);
+  system_heap_free(t->file_hash);
+  system_heap_free(t->pages);
+  memset(t, 0, sizeof *t);
+}
+
+/* Recording r (lock held) taken away whole into *out and its slot freed. */
+static void take_slot(recording_t *r, recording_t *out)
+{
+  stop_noting(r);
+  *out = *r;
+  memset(r, 0, sizeof *r);
+}
+
+static void free_recording(recording_t *r)
+{
+  free_tables(&r->t);
+  system_heap_free(r->built);
+  r->built = NULL;
+}
+
+/* --- record ------------------------------------------------------------------- */
+
+static const os_error_t *record(process_t *me, unsigned id, unsigned cs, uint32_t *tag_out)
+{
+  recording_t old, *r = NULL;
+  tables_t    t;
+  process_t  *p;
+  uint64_t    state;
+
+  memset(&old, 0, sizeof old);
+  if (id != me->id && id != me->parent)
+    return kernel_error(0x4EF, "VMPrefetchTask:Only the caller or its parent can be recorded");
+  if (cs == 0 || cs > LONGEST_CS)
+    cs = LONGEST_CS;
+  memset(&t, 0, sizeof t);
+  t.files = system_heap_claim(FILES_MOST * sizeof *t.files);
+  t.file_hash = system_heap_claim(FILE_HASH * sizeof *t.file_hash);
+  t.pages = system_heap_claim(PAGES_SLOTS * sizeof *t.pages);
+  if (t.files == NULL || t.file_hash == NULL || t.pages == NULL) {
+    free_tables(&t);
+    return kernel_error(0x50D, "VMPrefetchNoRoom:Not enough memory to record a start");
+  }
+  memset(t.file_hash, 0, FILE_HASH * sizeof *t.file_hash);
+  memset(t.pages, 0, PAGES_SLOTS * sizeof *t.pages);
+  if ((p = process_pin(id)) == NULL) {
+    free_tables(&t);
+    return kernel_error(0x4EF, "VMPrefetchTask:No such task to record");
+  }
+  state = spinlock_acquire(&lock);
+  /* A free slot, else the oldest (its recording is lost: nobody came
+   * for it in time). */
+  for (unsigned i = 0; i < RECORDINGS; i++)
+    if (recs[i].tag == 0) {
+      r = &recs[i];
+      break;
+    }
+  if (r == NULL) {
+    r = &recs[0];
+    for (unsigned i = 1; i < RECORDINGS; i++)
+      if (recs[i].started_ns < r->started_ns)
+        r = &recs[i];
+    take_slot(r, &old);
+  }
+  if (++last_tag == 0)
+    last_tag = 1;
+  r->tag = last_tag;
+  r->t = t;
+  r->started_ns = clock_monotonic_ns();
+  r->until_ns = r->started_ns + (uint64_t)cs * 10000000ull;
+  r->live = true;
+  live_count++;
+  p->prefetch_tag = r->tag;
+  *tag_out = r->tag;
+  spinlock_release(&lock, state);
+  process_unpin(p);
+  free_recording(&old);
+  klog("prefetch: recording %u: task %u and what it starts, for %u cs", (unsigned)*tag_out,
+       id, cs);
+  return NULL;
+}
+
+/* --- collect ------------------------------------------------------------------ */
+
+/* keys[0, n) into order: a heapsort (no recursion, no memory). */
+static void sift(uint64_t *k, unsigned at, unsigned n)
+{
+  uint64_t v = k[at];
+
+  for (;;) {
+    unsigned child = 2u * at + 1u;
+    if (child >= n)
+      break;
+    if (child + 1u < n && k[child + 1u] > k[child])
+      child++;
+    if (k[child] <= v)
+      break;
+    k[at] = k[child];
+    at = child;
+  }
+  k[at] = v;
+}
+
+static void sort_keys(uint64_t *k, unsigned n)
+{
+  for (unsigned i = n / 2u; i-- > 0;)
+    sift(k, i, n);
+  for (unsigned end = n; end > 1u; end--) {
+    uint64_t top = k[0];
+    k[0] = k[end - 1u];
+    k[end - 1u] = top;
+    sift(k, 0, end - 1u);
+  }
+}
+
+/* Whether n's file can be named in a trace, its attributes into attr. */
+static bool traceable(struct vfs_node *n, vfs_attr_t *attr)
+{
+  vfs_mount_t *m = n->mount;
+
+  return m != NULL && m->device != NULL && (m->flags & VFS_MOUNT_GONE) == 0 &&
+         (m->driver->flags & VFS_DRIVER_NAME_CACHE) != 0 && progimage_possible(n) &&
+         !n->removed && n->orphan_dir == NULL && vfs_get_attr(n, attr) == NULL &&
+         attr->kind == VFS_FILE;
+}
+
+/* r's trace made from its tables, which are freed: into r->built. */
+static const os_error_t *build(recording_t *r)
+{
+  tables_t  t = r->t;
+  unsigned  nkeys = 0, files_out = 0, runs_out = 0;
+  uint64_t  size = sizeof(trace_head_t), at;
+  uint8_t  *out;
+
+  memset(&r->t, 0, sizeof r->t);
+  if (t.pages == NULL)
+    return kernel_error(0x50F, "VMPrefetchNone:Nothing has been recorded");
+  /* The keys packed to the front of their table and sorted: by file
+   * number (the order first touched), then page. */
+  for (unsigned i = 0; i < PAGES_SLOTS; i++)
+    if (t.pages[i] != 0)
+      t.pages[nkeys++] = t.pages[i] - 1;
+  sort_keys(t.pages, nkeys);
+
+  /* Sized first: every file and every run at most. */
+  size += (uint64_t)t.nfiles * sizeof(trace_file_t) + (uint64_t)nkeys * sizeof(trace_run_t);
+  if (size > TRACE_MOST)
+    size = TRACE_MOST;
+  if ((out = system_heap_claim(size)) == NULL) {
+    free_tables(&t);
+    return kernel_error(0x50D, "VMPrefetchNoRoom:Not enough memory for the trace");
+  }
+  at = sizeof(trace_head_t);
+  for (unsigned k = 0; k < nkeys;) {
+    unsigned      file = (unsigned)(t.pages[k] >> 40), end = k;
+    vfs_attr_t    attr;
+    trace_file_t *f;
+    uint32_t      runs = 0;
+
+    while (end < nkeys && (unsigned)(t.pages[end] >> 40) == file)
+      end++;
+    if (file >= t.nfiles || !traceable(t.files[file], &attr) ||
+        at + sizeof *f + sizeof(trace_run_t) > size) {
+      if (file < t.nfiles && t.files[file]->mount != NULL)
+        klog("prefetch: not in the trace: %lu pages of a file on %s::%s",
+             (unsigned long)(end - k), t.files[file]->mount->fs, t.files[file]->mount->name);
+      k = end;
+      continue;
+    }
+    f = (trace_file_t *)(out + at);
+    memset(f, 0, sizeof *f);
+    strncpy(f->fs, t.files[file]->mount->fs, sizeof f->fs - 1);
+    strncpy(f->disc, t.files[file]->mount->name, sizeof f->disc - 1);
+    f->ino = t.files[file]->ino;
+    f->size = attr.size;
+    f->load = attr.load;
+    f->exec = attr.exec;
+    at += sizeof *f;
+    while (k < end && at + sizeof(trace_run_t) <= size) {
+      uint64_t     first = t.pages[k] & 0xFFFFFFFFFFull, last = first;
+      trace_run_t *run = (trace_run_t *)(out + at);
+      k++;
+      while (k < end && (t.pages[k] & 0xFFFFFFFFFFull) <= last + GAP + 1) {
+        last = t.pages[k] & 0xFFFFFFFFFFull;
+        k++;
+      }
+      run->first = (uint32_t)first;
+      run->count = (uint32_t)(last - first + 1);
+      at += sizeof *run;
+      runs++;
+    }
+    k = end;
+    f->runs = runs;
+    files_out++;
+    runs_out += runs;
+  }
+  {
+    trace_head_t *h = (trace_head_t *)out;
+    memcpy(h->magic, "RPF1", 4);
+    h->files = files_out;
+    h->runs = runs_out;
+    h->zero = 0;
+  }
+  klog("prefetch: recorded %u pages (%u KB) of %u files%s; the trace has %u files, %u runs, "
+       "%lu bytes", t.npages, t.npages * (PAGE_SIZE / 1024u), t.nfiles,
+       t.overflowed ? " (and more, past the table's room)" : "", files_out, runs_out,
+       (unsigned long)at);
+  free_tables(&t);
+  r->built = out;
+  r->built_size = at;
+  return NULL;
+}
+
+/* R2 the recording's tag (Record's R0), R3 a buffer or 0, R4 its size. */
+static const os_error_t *collect(swi_t *s)
+{
+  uint32_t          want = (uint32_t)s->r[2];
+  uint64_t          buffer = s->r[3], length = s->r[4], state;
+  recording_t       r;
+  const os_error_t *e = NULL;
+  bool              found = false;
+
+  /* Taken out of its slot while its trace is made (which calls drivers)
+   * and copied out; put back if the caller only asked its size. */
+  memset(&r, 0, sizeof r);
+  state = spinlock_acquire(&lock);
+  for (unsigned i = 0; i < RECORDINGS && want != 0; i++)
+    if (recs[i].tag == want) {
+      take_slot(&recs[i], &r);
+      found = true;
+      break;
+    }
+  spinlock_release(&lock, state);
+  if (!found)
+    return kernel_error(0x50F, "VMPrefetchNone:Nothing has been recorded");
+  if (r.built == NULL && (e = build(&r)) != NULL) {
+    free_recording(&r);
+    return e;
+  }
+  s->r[0] = r.built_size;
+  if (buffer != 0 && length >= r.built_size) {
+    if (!memcheck_caller(buffer, r.built_size, true))
+      e = kernel_error(0x1E4, "BadAddress:Not a writable buffer");
+    else
+      memcpy((void *)(uintptr_t)buffer, r.built, r.built_size);
+    free_recording(&r);
+    return e;
+  }
+  /* Only asked: kept for the fetch, in a free slot (or lost if none). */
+  state = spinlock_acquire(&lock);
+  for (unsigned i = 0; i < RECORDINGS; i++)
+    if (recs[i].tag == 0) {
+      recs[i] = r;
+      found = false;
+      break;
+    }
+  spinlock_release(&lock, state);
+  if (found)
+    free_recording(&r);
+  return NULL;
+}
+
+/* --- replay ------------------------------------------------------------------- */
+
+static const os_error_t *replay(swi_t *s)
+{
+  uint64_t      buffer = s->r[2], length = s->r[3], at = sizeof(trace_head_t);
+  uint64_t      read_pages = 0, there_pages = 0, t0 = clock_monotonic_ns();
+  unsigned      done = 0, passed = 0;
+  uint8_t      *trace;
+  trace_head_t *h;
+  bool          stopped = false;
+
+  if (length < sizeof *h || length > TRACE_MOST)
+    return kernel_error(0x510, "VMPrefetchBad:Not a prefetch trace");
+  if (!memcheck_caller(buffer, length, false))
+    return kernel_error(0x1E4, "BadAddress:Not a readable buffer");
+  if ((trace = system_heap_claim(length)) == NULL)
+    return kernel_error(0x50D, "VMPrefetchNoRoom:Not enough memory for the trace");
+  memcpy(trace, (const void *)(uintptr_t)buffer, length);
+  h = (trace_head_t *)trace;
+  if (memcmp(h->magic, "RPF1", 4) != 0) {
+    system_heap_free(trace);
+    return kernel_error(0x510, "VMPrefetchBad:Not a prefetch trace");
+  }
+
+  for (uint32_t i = 0; i < h->files && !stopped; i++) {
+    trace_file_t    *f;
+    trace_run_t     *runs;
+    vfs_mount_t     *m;
+    struct vfs_node *n;
+    vfs_attr_t       attr;
+    char             fs[17], disc[33];
+
+    if (at + sizeof *f > length)
+      break;
+    f = (trace_file_t *)(trace + at);
+    at += sizeof *f;
+    if (f->runs > (length - at) / sizeof(trace_run_t))
+      break;
+    runs = (trace_run_t *)(trace + at);
+    at += (uint64_t)f->runs * sizeof(trace_run_t);
+    memcpy(fs, f->fs, 16);
+    fs[16] = 0;
+    memcpy(disc, f->disc, 32);
+    disc[32] = 0;
+
+    if ((m = vfs_find_mount(fs, disc)) == NULL) {
+      passed++;
+      continue;
+    }
+    if ((m->driver->flags & VFS_DRIVER_NAME_CACHE) == 0 || m->device == NULL ||
+        (n = vfs_node_get(m, f->ino)) == NULL) {
+      vfs_mount_put(m);
+      passed++;
+      continue;
+    }
+    /* The same file still: its size and stamp what they were. */
+    if (!progimage_possible(n) || vfs_get_attr(n, &attr) != NULL || attr.kind != VFS_FILE ||
+        attr.size != f->size || attr.load != f->load || attr.exec != f->exec) {
+      vfs_node_put(n);
+      vfs_mount_put(m);
+      passed++;
+      continue;
+    }
+    for (uint32_t r = 0; r < f->runs && !stopped; r++) {
+      uint64_t last = attr.size == 0 ? 0 : (attr.size - 1) / PAGE_SIZE;
+      for (uint64_t page = runs[r].first; page < (uint64_t)runs[r].first + runs[r].count &&
+                                          page <= last;) {
+        uint64_t before, pa, want = (uint64_t)runs[r].first + runs[r].count - page;
+        /* Memory first: a prefetch that pushed out what is in use would
+         * cost more than it saved. */
+        if (reclaim_high() != 0 && pages_free_count() < reclaim_high() * 2) {
+          stopped = true;
+          break;
+        }
+        if (want > 32u)
+          want = 32u;
+        before = pagecache_pages(n);
+        if (pagecache_get_ahead(n, page, (unsigned)want, &pa) != NULL)
+          break;
+        pagecache_release(n, page);
+        {
+          /* Approximate: the program's own faults add pages meanwhile. */
+          uint64_t now = pagecache_pages(n), got = now > before ? now - before : 0;
+          if (got > want)
+            got = want;
+          if (got == 0) {
+            there_pages++;
+            page++;
+          } else {
+            read_pages += got;
+            page += got;
+          }
+        }
+      }
+    }
+    /* Kept, so its pages stay for the program and give way when memory
+     * is wanted (h.progimage, h.reclaim). */
+    progimage_keep(n, attr.size, attr.load, attr.exec);
+    vfs_node_put(n);
+    vfs_mount_put(m);
+    done++;
+  }
+  system_heap_free(trace);
+  klog("prefetch: replayed %u files (%u passed over%s): %lu KB read, %lu KB in memory "
+       "already, in %lu ms", done, passed, stopped ? ", stopped for memory" : "",
+       (unsigned long)(read_pages * (PAGE_SIZE / 1024u)),
+       (unsigned long)(there_pages * (PAGE_SIZE / 1024u)),
+       (unsigned long)((clock_monotonic_ns() - t0) / 1000000u));
+  s->r[0] = done;
+  s->r[1] = passed;
+  s->r[2] = read_pages * (PAGE_SIZE / 1024u);
+  s->r[3] = there_pages * (PAGE_SIZE / 1024u);
+  return NULL;
+}
+
+const os_error_t *prefetch_swi(swi_t *s)
+{
+  process_t *me = process_self();
+
+  if (me == NULL)
+    return kernel_error(0x4E0, "VMNotProgram:OS_VM is for programs");
+  switch ((uint32_t)s->r[1]) {
+  case 0: {
+    uint32_t          tag = 0;
+    const os_error_t *e = record(me, (unsigned)s->r[2], (unsigned)s->r[3], &tag);
+    if (e == NULL)
+      s->r[0] = tag;
+    return e;
+  }
+  case 1:
+    return collect(s);
+  case 2:
+    return replay(s);
+  default:
+    return kernel_error(0x4E6, "VMBadReason:Bad OS_VM call");
+  }
+}
