@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /* RiscOS-64: musl 1.2.6's, with changes marked "RiscOS-64": map_library
- * gives segments that are not code their pages (MAP_POPULATE); and glibc
+ * gives writable segments their pages (MAP_POPULATE); and glibc
  * mode (Doc.Plans.LinuxBinaries 2.5): a program whose interpreter is
  * /lib/ld-linux-aarch64.so.1, the same file as /lib/ld-musl-aarch64.so.1,
  * is a glibc-built one, for which glibc's sonames are CLib itself, its
@@ -925,16 +925,20 @@ static void *map_library(int fd, struct dso *dso)
 			((ph->p_flags&PF_W) ? PROT_WRITE: 0) |
 			((ph->p_flags&PF_X) ? PROT_EXEC : 0));
 		/* Reuse the existing mapping for the lowest-address LOAD */
-		/* RiscOS-64: a segment that is not code is given its pages now
+		/* RiscOS-64: a writable segment is given its pages now
 		 * (MAP_POPULATE, OS_VM 6 R6 bit 2), because the kernel reads
 		 * and writes a program's data from a SWI at times it may not
 		 * wait for a disc; code is still read as it is run.  So the
-		 * lowest segment is mapped again too when it is not code,
+		 * lowest segment is mapped again too when it is writable,
 		 * rather than populating the whole first mapping
-		 * (Doc.Plans.UnixEnv 1.2 c). */
-		if ((ph->p_vaddr & -PAGE_SIZE) != addr_min || DL_NOMMU_SUPPORT || !(prot & PROT_EXEC))
+		 * (Doc.Plans.UnixEnv 1.2 c).  Read-only data (.rodata,
+		 * .eh_frame: tens of MB in LibreOffice's and WebKit's
+		 * libraries) comes in as it is touched since 25/11/2026, as a
+		 * static program's always has (Kernel h.progimage: what a SWI
+		 * is handed is paged in by memcheck first) (tfly). */
+		if ((ph->p_vaddr & -PAGE_SIZE) != addr_min || DL_NOMMU_SUPPORT || (prot & PROT_WRITE))
 			if (mmap_fixed(base+this_min, this_max-this_min, prot,
-			               MAP_PRIVATE|MAP_FIXED|((prot & PROT_EXEC) ? 0 : MAP_POPULATE), fd, off_start) == MAP_FAILED)
+			               MAP_PRIVATE|MAP_FIXED|((prot & PROT_WRITE) ? MAP_POPULATE : 0), fd, off_start) == MAP_FAILED)
 				goto error;
 		if (ph->p_memsz > ph->p_filesz && (ph->p_flags&PF_W)) {
 			size_t brk = (size_t)base+ph->p_vaddr+ph->p_filesz;
