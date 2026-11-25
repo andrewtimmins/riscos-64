@@ -26,7 +26,7 @@ over = {
 }
 for a in r:
     if a.startswith("libreoffice-") and c[a][0] == "x":
-        over[a] = ("likely", "LibreOffice: needs its GTK 3 VCL plug-in (libreoffice-gtk3) added, as !LibreOffice has")
+        over[a] = ("gap", "LibreOffice: made as !LibreOffice by mklibreoffice (its GTK 3 plug-in, paths and compat), not by the store")
 def main_tk(v):
     w=set(v["wtk"])
     for t in ("Qt 6","Qt 5","GTK 4","GTK 3","SDL 2"):
