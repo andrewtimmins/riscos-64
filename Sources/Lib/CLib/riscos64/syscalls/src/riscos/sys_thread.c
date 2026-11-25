@@ -80,6 +80,38 @@ static long wait_ns(const struct timespec *ts, int absolute, long clock)
 	return ns;
 }
 
+/* FUTEX_WAKE_OP's operation on the second word (futex(2)): val3 holds
+ * op (bits 28-31, 8 meaning the operand is a shift count), cmp (24-27),
+ * the operand (12-23) and the comparand (0-11), both signed.  The word
+ * is changed atomically; whether the comparison held of its old value
+ * is returned, or -1 for an operation or comparison futex(2) has not. */
+static int wake_op_apply(volatile int *word, unsigned val3)
+{
+	unsigned op = (val3 >> 28) & 7, cmp = (val3 >> 24) & 15;
+	int oparg = (int)(val3 << 8) >> 20, cmparg = (int)(val3 << 20) >> 20, old, new;
+
+	if (val3 & 0x80000000u) oparg = 1 << (oparg & 31);
+	if (op > 4 || cmp > 5) return -1;
+	old = __atomic_load_n(word, __ATOMIC_RELAXED);
+	do {
+		switch (op) {
+		case 0: new = oparg; break;            /* FUTEX_OP_SET */
+		case 1: new = old + oparg; break;      /* FUTEX_OP_ADD */
+		case 2: new = old | oparg; break;      /* FUTEX_OP_OR */
+		case 3: new = old & ~oparg; break;     /* FUTEX_OP_ANDN */
+		default: new = old ^ oparg; break;     /* FUTEX_OP_XOR */
+		}
+	} while (!__atomic_compare_exchange_n(word, &old, new, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+	switch (cmp) {
+	case 0: return old == cmparg;
+	case 1: return old != cmparg;
+	case 2: return old < cmparg;
+	case 3: return old <= cmparg;
+	case 4: return old > cmparg;
+	default: return old >= cmparg;
+	}
+}
+
 static long futex(volatile int *word, long op, long value, long timeout, volatile int *other,
                   long value3)
 {
@@ -133,8 +165,29 @@ static long futex(volatile int *word, long op, long value, long timeout, volatil
 	case FUTEX_UNLOCK_PI:
 		r[0] = base + F_UNLOCKPI; r[1] = (long)word;
 		return __riscos_call(OS_Futex, r);
+	case 5: {                              /* FUTEX_WAKE_OP */
+		/* The second word changed, up to value waiters on the first woken,
+		 * then up to val2 (the timeout argument) on the second if the
+		 * comparison held of its old value; how many woken in all.  Qt's
+		 * QSemaphore wakes this way: without it a blocking queued call
+		 * never returned, and no Qt program opened a window
+		 * (Doc.Plans.DebianApps-Compat 8, 25/11/2026). */
+		long woken, more = 0;
+		int hit = wake_op_apply(other, (unsigned)value3);
+		if (hit < 0) return -ENOSYS;
+		r[0] = base + F_WAKE; r[1] = (long)word; r[2] = value < 0 ? INT_MAX : value;
+		if ((e = __riscos_call(OS_Futex, r)) < 0) return e;
+		woken = r[0];
+		if (hit) {
+			__riscos_regs(r);
+			r[0] = base + F_WAKE; r[1] = (long)other; r[2] = (int)timeout < 0 ? INT_MAX : (int)timeout;
+			if ((e = __riscos_call(OS_Futex, r)) < 0) return e;
+			more = r[0];
+		}
+		return woken + more;
+	}
 	default:
-		/* FUTEX_FD, FUTEX_WAKE_OP, FUTEX_WAIT_REQUEUE_PI and the rest. */
+		/* FUTEX_FD, FUTEX_WAIT_REQUEUE_PI and the rest. */
 		return -ENOSYS;
 	}
 }

@@ -832,6 +832,16 @@ def build(a):
             if i:
                 for so in i[1]:
                     needed.setdefault(so, set()).add(os.path.relpath(p, root))
+    # WebKitGTK reads org.gnome.desktop.interface and aborts without it
+    # (Devhelp on the Pinebook, 25/11/2026); Debian only recommends the
+    # schemas, so they are added.
+    if any(n.startswith(("libwebkit2gtk-", "libwebkitgtk-")) for n in order) and \
+            "gsettings-desktop-schemas" not in order and "gsettings-desktop-schemas" in ar.pk:
+        o2, w2 = closure(ar, ["gsettings-desktop-schemas"], stop | set(order), skips)
+        for n in o2:
+            why[n] = "WebKitGTK's settings schemas"
+        order += o2
+        unpack(o2)
     borrowed = []
     for line in words(os.path.join(HERE, "borrow")):
         so, pkg = line.split()
@@ -878,6 +888,27 @@ def build(a):
     if not best:
         die("%s has no desktop entry with a program to run: not a desktop application" % a.package)
     _, entry, keys = best
+    # A terminal program (Terminal=true) runs in the application's own foot
+    # (!UnixGUI's launcher: bin/foot), so Debian's foot comes with it, with
+    # its terminfo entry.
+    terminal = keys.get("Terminal", "").lower() == "true" and a.package != "foot" and "foot" in ar.pk
+    if terminal and "foot" not in order:
+        o2, w2 = closure(ar, ["foot"], stop | set(order), skips + ["ncurses-base"])
+        for n in o2:
+            why[n] = "a terminal for a terminal program"
+        order += o2
+        unpack(o2)
+        # Of ncurses-term's 2,900 terminfo files (foot-terminfo is empty in
+        # Debian 13), only foot's own entries are kept.
+        if "ncurses-term" in o2:
+            for n in files.get("ncurses-term", []):
+                if n.startswith("usr/share/terminfo/") and not re.match(r"usr/share/terminfo/f/foot", n):
+                    p = os.path.join(root, n)
+                    if os.path.lexists(p) and not os.path.isdir(p):
+                        os.remove(p)
+            for dp, dn, fn in os.walk(os.path.join(root, "usr/share/terminfo"), topdown=False):
+                if not os.listdir(dp):
+                    os.rmdir(dp)
     exec_words = keys["Exec"].replace('"', "").split()
     env_vars = []
     if exec_words and exec_words[0] == "env":
@@ -934,6 +965,9 @@ def build(a):
         os.chmod(os.path.join(A, "bin", prog), 0o755)
     else:
         stage(root, real, os.path.join(A, "bin", prog))
+    if terminal and os.path.exists(os.path.join(root, "usr/bin/foot")):
+        stage(root, os.path.join(root, "usr/bin/foot"), os.path.join(A, "bin", "foot"))
+        note("a terminal program: Debian's foot carried (bin/foot), which the launcher runs it in")
     # The other programs of the application's own packages.
     for n in own:
         for f in files[n]:
@@ -1147,7 +1181,11 @@ def build(a):
 
     flags = {
         "cxx": cxx,
-        "sdl": any(s.startswith("libSDL2") for s in needed),
+        # SDL 1.2 is sdl12-compat in Debian 13, on our SDL 2: the same
+        # video driver choice reaches it; SDL 3 reads the same variable.
+        "sdl": any(s.startswith(("libSDL2", "libSDL-1.2", "libSDL3")) for s in needed),
+        "webkit": any(s.startswith(("libwebkit2gtk-", "libwebkitgtk-", "libjavascriptcoregtk-")) for s in needed),
+        "webengine": any(s.startswith(("libQt5WebEngineCore", "libQt6WebEngineCore")) for s in needed),
         "gl": any(s in needed for s in ("libGL.so.1", "libEGL.so.1", "libGLESv2.so.2", "libepoxy.so.0", "libOpenGL.so.0")),
         "glx": "libGLX.so.0" in needed or "libGL.so.1" in needed,
         "openal": "libopenal.so.1" in needed,
@@ -1158,6 +1196,7 @@ def build(a):
         "x11": "libX11.so.6" in needed,
         "wayland": "libwayland-client.so.0" in needed,
         "pulse": "libpulse.so.0" in needed,
+        "alsa": "libasound.so.2" in needed,
         "dbus": "libdbus-1.so.3" in needed,
         "gst": "libgstreamer-1.0.so.0" in needed,
         "mozilla": os.path.exists(os.path.join(A, "lib", a.package, "omni.ja")) or
@@ -1177,11 +1216,14 @@ def build(a):
         if not os.path.isdir(os.path.join(A, "lib", q, "plugins", "platforms")) or \
                 not glob.glob(os.path.join(A, "lib", q, "plugins", "platforms", "*wayland*")):
             note("Qt without its Wayland platform plug-in (add --with %s)" % ("qtwayland5" if q == "qt5" else "qt6-wayland"))
+    # (A PIE program over 31 MB is no longer a problem: the kernel puts a
+    # PIE too big for application space above 4 GB, Kernel test TestBigPIE.
+    # A big non-PIE one is still noted.)
     for p in app_elves:
         with open(p, "rb") as fh:
             h = fh.read(18)
-        if h[16] in (2, 3) and os.path.getsize(p) > 31 << 20 and p.startswith(os.path.join(A, "bin")):
-            note("program %s is %d MB: over the 31 MB a PIE program may be (LinuxBinaries, shared-libs-for-apps)"
+        if h[16] == 2 and os.path.getsize(p) > 31 << 20 and p.startswith(os.path.join(A, "bin")):
+            note("program %s is a %d MB non-PIE program: over the 31 MB of application space"
                  % (os.path.relpath(p, A), os.path.getsize(p) >> 20))
     if interp and not re.match(r"(/usr)?/bin/(ba|da)?sh\b", interp):
         note("the program needs the interpreter %s (Debian's; ours is native and its modules differ)" % interp)
@@ -1193,10 +1235,20 @@ def build(a):
         preload.append("$A/lib/libdebstubs.so")
         note("libdebstubs.so: !AppStore's (the stubs the tested applications need)")
     if stubs and cc:
+        # compat/glue.c does some properly (newer librsvg and HarfBuzz calls
+        # on our older libraries): those are built in, not stubbed.
+        glue_c = os.path.join(HERE, "compat", "glue.c")
+        glue = set(" ".join(l.split("GLUE:", 1)[1] for l in open(glue_c) if "GLUE:" in l).split())
+        glued = sorted(x for x, _ in stubs if x in glue)
+        stubs = [(x, t) for x, t in stubs if x not in glue]
         sfile = os.path.join(work, "debstubs.c")
         with open(sfile, "w") as f:
             f.write("/* What our libraries lack that this program imports (mkdebapp's symbol check):\n"
-                    "   each returns 0 and says so once on stderr. */\n#include <stdio.h>\n")
+                    "   each returns 0 and says so once on stderr. */\n")
+            if glued:
+                f.write('#include "%s"\n' % glue_c)
+                note("compat/glue.c: %s" % " ".join(glued))
+            f.write("#include <stdio.h>\n")
             for s, typ in stubs:
                 if typ == "OBJECT":   # a pointer that is never set (epoxy's GLX entry points)
                     f.write("void *%s[4];\n" % s)
@@ -1232,6 +1284,24 @@ def build(a):
                   "  export QT_QUICK_BACKEND=software QT_WAYLAND_DISABLE_WINDOWDECORATION=0"]
     if flags["gtk4"]:
         L.append("  export GSK_RENDERER=cairo GDK_DISABLE=gl,vulkan")
+    if flags["alsa"] and os.path.exists(os.path.join(A, "share/alsa/alsa.conf")):
+        # Debian's ALSA library reads /usr/share/alsa/alsa.conf, which is not
+        # here (share/alsa is not mapped: a system directory); without it
+        # Debian's PortAudio asserts as it lists devices (Xournal++ on the
+        # Pinebook, 25/11/2026).  With it there are simply no ALSA devices.
+        L.append("  export ALSA_CONFIG_PATH=$A/share/alsa/alsa.conf ALSA_CONFIG_DIR=$A/share/alsa")
+    if terminal:
+        L.append("  export TERMINFO_DIRS=$A/share/terminfo${TERMINFO_DIRS:+:$TERMINFO_DIRS}")
+    if flags["webkit"]:
+        # WebKitGTK sandboxes its web processes with bubblewrap (not here)
+        # and composites through GL and DMA-BUF: neither, as Firefox runs.
+        L += ["  export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 WEBKIT_DISABLE_COMPOSITING_MODE=1",
+              "  export WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_FORCE_SANDBOX=0"]
+    if flags["webengine"]:
+        # Qt WebEngine is Chromium: no sandbox (Chromium's needs Linux
+        # namespaces), no GPU process, as !Chromium runs.
+        L += ["  export QTWEBENGINE_DISABLE_SANDBOX=1",
+              '  export QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox --disable-gpu --no-zygote"']
     if flags["gst"]:
         L += ["  export GST_PLUGIN_SYSTEM_PATH_1_0=$A/lib/gstreamer-1.0 GST_REGISTRY_1_0=$XDG_CACHE_HOME/gst-registry.bin",
               "  [ -x $A/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner ] && export GST_PLUGIN_SCANNER_1_0=$A/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner"]

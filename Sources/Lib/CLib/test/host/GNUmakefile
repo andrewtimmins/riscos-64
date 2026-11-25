@@ -21,13 +21,14 @@
 #   enttest      riscos64/syscalls/ldso/riscos64/glibc_ent.c (against the host glibc)
 #   regextest    riscos64/syscalls/ldso/riscos64/glibc_regex.c (against the host glibc)
 #   resolvtest   riscos64/syscalls/ldso/riscos64/glibc_resolv.c (name checks against the host glibc)
+#   sweeptest    riscos64/syscalls/ldso/riscos64/glibc_sweep.c, glibc_mathx.c, glibc_gai.c (against the host glibc)
 # The glibc_* tests need a glibc host (their comparisons are with its own).
 
 CC     ?= cc
 CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Iinc
 
 .PHONY: all clean
-GLIBC_TESTS := obstacktest ftstest enttest regextest resolvtest
+GLIBC_TESTS := obstacktest ftstest enttest regextest resolvtest sweeptest
 LDSO := ../../riscos64/syscalls/ldso/riscos64
 
 all: work/getenvtest work/cpustest $(GLIBC_TESTS:%=work/%)
@@ -48,9 +49,10 @@ work/ftstest: ftstest.c $(LDSO)/glibc_fts.c
 work/enttest: enttest.c $(LDSO)/glibc_ent.c
 work/regextest: regextest.c $(LDSO)/glibc_regex.c
 work/resolvtest: resolvtest.c $(LDSO)/glibc_resolv.c inc/src/network/lookup.h
+work/sweeptest: sweeptest.c $(LDSO)/glibc_sweep.c $(LDSO)/glibc_mathx.c $(LDSO)/glibc_gai.c
 $(GLIBC_TESTS:%=work/%):
 	@mkdir -p work
-	$(CC) $(CFLAGS) -Iinc/a/b -o $@ $< -lresolv
+	$(CC) $(CFLAGS) -Iinc/a/b -o $@ $< -lresolv -lm
 
 clean:
 	rm -rf work
