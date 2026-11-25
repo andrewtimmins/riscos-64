@@ -83,6 +83,15 @@ enum {
 
 #define __SU (sizeof(size_t)/sizeof(int))
 
+/* RiscOS-64: musl's own sizes of the objects whose types CLib makes
+ * glibc's larger ones (include/alltypes.h.in): a musl-built program gives
+ * objects of these sizes, so CLib never clears or writes past them, and
+ * every field below lies inside them (src/thread/riscos64: the _init
+ * functions and pthread_getattr_np). */
+#define MUSL_SIZE_ATTR      56
+#define MUSL_SIZE_MUTEX     40
+#define MUSL_SIZE_SMALLATTR 4
+
 #define _a_stacksize __u.__s[0]
 #define _a_guardsize __u.__s[1]
 #define _a_stackaddr __u.__s[2]

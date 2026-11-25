@@ -99,6 +99,7 @@ struct dso {
 	char mark;
 	char bfs_built;
 	char runtime_loaded;
+	char linux_code;	/* RiscOS-64: its text given as Linux code */
 	struct dso **deps, *needed_by;
 	size_t ndeps_direct;
 	size_t next_dep;
@@ -712,8 +713,11 @@ static void *mmap_fixed(void *p, size_t n, int prot, int flags, int fd, off_t of
 	return p;
 }
 
+static void unregister_linux_code(struct dso *p);
+
 static void unmap_library(struct dso *dso)
 {
+	unregister_linux_code(dso);	/* RiscOS-64 */
 	if (dso->loadmap) {
 		size_t i;
 		for (i=0; i<dso->loadmap->nsegs; i++) {
@@ -1456,6 +1460,109 @@ static void check_glibc_versions(struct dso *p)
 	}
 }
 
+/* RiscOS-64: Linux code inside a native task (Doc.Plans.LinuxBinaries
+ * 7.3; src/riscos/linuxcode.c).  Each object built for Linux has its text
+ * given to the kernel as Linux code, so that a system call it makes itself
+ * (SVC #0, the number in X8) goes to LinuxSubsystem and is answered by
+ * this library, instead of being taken as a SWI.
+ *
+ * Which objects are Linux's: not this library (libc.so, which is also
+ * the loader), and not one with our "RISC OS" note (PT_NOTE, name
+ * "RISC OS", type 1; Doc.Plans.LinuxBinaries 7.2 rule 1).  Otherwise one
+ * is Linux's only on a positive mark that our toolchain never makes: a GNU
+ * build-id note (NT_GNU_BUILD_ID, which every distribution's objects and
+ * Bun carry, and our binutils, built without --enable-default-build-id,
+ * never add), Linux's ABI tag note, Go's build-id note, or a need of a
+ * Linux C library by name (libc.so.6, libc.musl-aarch64.so.1, the
+ * glibc loader).  Anything else is ours, as every program and library the
+ * SDK has built so far is (NEEDED libc.so, no notes), so a native program
+ * is never touched: with no Linux object nothing is asked of the kernel,
+ * and without LinuxSubsystem loaded nothing is registered.
+ *
+ * A native task's ranges are kept sorted by the kernel and found by
+ * halving, up to 1024, so Firefox's hundred-odd libraries are one range
+ * each (an object's executable segments, joined when adjacent). */
+hidden int __riscos_linux_add_code(uintptr_t start, uintptr_t end);
+hidden void __riscos_linux_remove_code(uintptr_t start);
+
+static int note_names(struct dso *p, const char *name, size_t namesz, int type)
+{
+	for (int i = 0; i < p->phnum; i++) {
+		Phdr *ph = (void *)((char *)p->phdr + i*p->phentsize);
+		if (ph->p_type != PT_NOTE || ph->p_filesz < 12) continue;
+		size_t align = ph->p_align == 8 ? 8 : 4;
+		const unsigned char *n = laddr(p, ph->p_vaddr), *end = n + ph->p_filesz;
+		while (n + 12 <= end) {
+			const uint32_t *w = (const void *)n;
+			size_t nsz = (w[0] + align-1) & -align, dsz = (w[1] + align-1) & -align;
+			if (n + 12 + nsz + dsz > end) break;
+			if (w[0] == namesz && (type < 0 || (int)w[2] == type)
+			    && !memcmp(n + 12, name, namesz))
+				return 1;
+			n += 12 + nsz + dsz;
+		}
+	}
+	return 0;
+}
+
+static int is_linux_built(struct dso *p)
+{
+	static const char libcs[] =
+		"libc.so.6\0libc.musl-aarch64.so.1\0ld-linux-aarch64.so.1\0";
+	if (p == &ldso || !p->phdr || !p->dynv || !p->name || !*p->name) return 0;
+	if (note_names(p, "RISC OS", 8, 1)) return 0;
+	if (note_names(p, "GNU", 4, 3) || note_names(p, "GNU", 4, 1)
+	    || note_names(p, "Go", 3, 4))
+		return 1;
+	for (size_t i = 0; p->dynv[i]; i += 2)
+		if (p->dynv[i] == DT_NEEDED)
+			for (const char *q = libcs; *q; q += strlen(q)+1)
+				if (!strcmp(p->strings + p->dynv[i+1], q)) return 1;
+	return 0;
+}
+
+/* The executable segments of each object from p on not yet looked at. */
+static void register_linux_code(struct dso *p)
+{
+	for (; p; p = p->next) {
+		if (p->linux_code || !is_linux_built(p)) continue;
+		uintptr_t start = 0, end = 0;
+		for (int i = 0; i <= p->phnum; i++) {
+			Phdr *ph = i < p->phnum ? (void *)((char *)p->phdr + i*p->phentsize) : 0;
+			uintptr_t s = 0, e = 0;
+			if (ph && (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X) || !ph->p_memsz))
+				continue;
+			if (ph) {
+				s = (uintptr_t)laddr(p, ph->p_vaddr) & ~(uintptr_t)4095;
+				e = ((uintptr_t)laddr(p, ph->p_vaddr + ph->p_memsz) + 4095)
+				    & ~(uintptr_t)4095;
+				if (end && s <= end) {          /* adjacent: one range */
+					if (e > end) end = e;
+					continue;
+				}
+			}
+			if (end) {
+				if (__riscos_linux_add_code(start, end)) return;  /* no subsystem */
+				p->linux_code = 1;
+			}
+			start = s;
+			end = e;
+		}
+	}
+}
+
+static void unregister_linux_code(struct dso *p)
+{
+	if (!p->linux_code) return;
+	for (int i = 0; i < p->phnum; i++) {
+		Phdr *ph = (void *)((char *)p->phdr + i*p->phentsize);
+		if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X) && ph->p_memsz)
+			__riscos_linux_remove_code((uintptr_t)laddr(p, ph->p_vaddr)
+			                           & ~(uintptr_t)4095);
+	}
+	p->linux_code = 0;
+}
+
 static void load_direct_deps(struct dso *p)
 {
 	size_t i, cnt=0;
@@ -2184,6 +2291,7 @@ void __dls3(size_t *sp, size_t *auxv)
 	if (env_preload) load_preload(env_preload);
  	load_deps(&app);
 	for (struct dso *q = head; q; q = q->next) check_glibc_versions(q);   /* RiscOS-64 */
+	register_linux_code(head);	/* RiscOS-64: before any of it runs */
 	for (struct dso *p=head; p; p=p->next)
 		add_syms(p);
 
@@ -2455,6 +2563,7 @@ void *dlopen(const char *file, int mode)
 	update_tls_size();
 	if (tls_cnt != orig_tls_cnt)
 		install_new_tls();
+	register_linux_code(orig_tail->next);	/* RiscOS-64: before its ctors */
 	orig_tail = tail;
 end:
 	debug.state = RT_CONSISTENT;
