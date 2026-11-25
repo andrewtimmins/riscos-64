@@ -832,6 +832,16 @@ def build(a):
             if i:
                 for so in i[1]:
                     needed.setdefault(so, set()).add(os.path.relpath(p, root))
+    # WebKitGTK reads org.gnome.desktop.interface and aborts without it
+    # (Devhelp on the Pinebook, 25/11/2026); Debian only recommends the
+    # schemas, so they are added.
+    if any(n.startswith(("libwebkit2gtk-", "libwebkitgtk-")) for n in order) and \
+            "gsettings-desktop-schemas" not in order and "gsettings-desktop-schemas" in ar.pk:
+        o2, w2 = closure(ar, ["gsettings-desktop-schemas"], stop | set(order), skips)
+        for n in o2:
+            why[n] = "WebKitGTK's settings schemas"
+        order += o2
+        unpack(o2)
     borrowed = []
     for line in words(os.path.join(HERE, "borrow")):
         so, pkg = line.split()
