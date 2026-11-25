@@ -41,6 +41,24 @@ UP_CFLAGS := $(filter-out -Werror -Wshadow -Wstrict-prototypes,$(PRIVILEGED_CFLA
 OUR_CFLAGS := $(PRIVILEGED_CFLAGS) -Iriscos64 -I$(UP)/include -I$(KERNELLIB)/$(WORK)/inc \
               $(MBEDTLS_CONFIG)
 
+# The Cryptography Extension's files (riscos64_config.h), with the SIMD
+# registers and +crypto (CRYPTO_CFLAGS, Tools.mk aarch64.mk): aes, gcm and
+# aesce through aesce.c's Linux detection (getauxval, riscos64/sys/
+# auxv.h), sha256 and sha512 with that header forced in.  A module calls
+# mbedTLS only inside a claim of the SIMD unit (KernelLib h.simd).
+# CRYPTO_ON=0 builds them as the rest, with the extension off.
+CRYPTO_ON ?= 1
+ifeq ($(CRYPTO_ON),1)
+CRYPTO_UP := $(filter-out -Werror -Wshadow -Wstrict-prototypes -fno-builtin,$(CRYPTO_CFLAGS)) \
+             -Wno-unused-parameter -Wno-sign-compare \
+             -Iriscos64 -I$(UP)/include -I$(UP)/library -I$(KERNELLIB)/$(WORK)/inc $(MBEDTLS_CONFIG)
+$(OBJ)/aes.o $(OBJ)/gcm.o $(OBJ)/aesce.o: UP_FLAGS = $(CRYPTO_UP) -D__linux__
+$(OBJ)/sha256.o $(OBJ)/sha512.o: UP_FLAGS = $(CRYPTO_UP) -include riscos64/sys/auxv.h
+else
+UP_CFLAGS += -DRISCOS64_NO_CRYPTO
+endif
+UP_FLAGS ?= $(UP_CFLAGS)
+
 UP_SOURCES := $(notdir $(wildcard $(UP)/library/*.c))
 OBJECTS    := $(addprefix $(OBJ)/,$(UP_SOURCES:.c=.o)) $(OBJ)/platform.o
 
@@ -50,9 +68,10 @@ all: $(WORK)/libmbedtls.a
 libraries:
 	@$(MAKE) -s -C $(KERNELLIB)
 
-$(OBJ)/%.o: $(UP)/library/%.c riscos64/riscos64_config.h riscos64/threading_alt.h | libraries
+$(OBJ)/%.o: $(UP)/library/%.c riscos64/riscos64_config.h riscos64/threading_alt.h \
+            riscos64/sys/auxv.h | libraries
 	@mkdir -p $(OBJ)
-	$(CC) $(UP_CFLAGS) -c -o $@ $<
+	$(CC) $(UP_FLAGS) -c -o $@ $<
 
 $(OBJ)/platform.o: riscos64/platform.c riscos64/riscos64_config.h riscos64/mbedtls_riscos64.h \
                    riscos64/threading_alt.h | libraries
