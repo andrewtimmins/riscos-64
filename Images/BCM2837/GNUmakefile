@@ -214,6 +214,10 @@ SHAREFS  := ../../Sources/Networking/ShareFS
 # NFS (Doc.Plans.FileSharing): an NFS 3 server half off until an
 # administrator turns it on (*NFS Boot from !Boot), and NFS:: discs.
 NFS       := ../../Sources/Networking/NFS
+# AcornSSL (5.30's, ported; Doc.Plans.FileSharing 10): TLS for https, on
+# mbedTLS; WebDAV: WebDAV:: discs, https through it.
+ACORNSSL  := ../../Sources/Networking/AcornSSL
+WEBDAV    := ../../Sources/Networking/WebDAV
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
@@ -233,6 +237,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DRAWFILE)/$(WORK)/DrawFile \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
             $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS \
+            $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
@@ -304,6 +309,8 @@ components:
 	@$(MAKE) -s -C $(SSHSERVER)
 	@$(MAKE) -s -C $(SHAREFS)
 	@$(MAKE) -s -C $(NFS)
+	@$(MAKE) -s -C $(ACORNSSL)
+	@$(MAKE) -s -C $(WEBDAV)
 	@$(MAKE) -s -C $(SDCARD)
 	@$(MAKE) -s -C $(FatFS)
 	@$(MAKE) -s -C $(NTFS)
