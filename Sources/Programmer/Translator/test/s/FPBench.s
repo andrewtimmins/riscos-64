@@ -10,6 +10,23 @@
 _start:
         svc     0x10                    @ OS_GetEnv: R1 the memory limit
         mov     sp, r1
+        @ A last word of one digit: the CPU to run on (OS_Thread 9).
+        mov     r5, r0
+3:      ldrb    r6, [r5], #1
+        cmp     r6, #32
+        bhs     3b
+        ldrb    r6, [r5, #-2]
+        ldrb    r7, [r5, #-3]
+        sub     r4, r6, #'0'
+        cmp     r7, #' '
+        cmpeq   r4, #9
+        bhi     4f
+        mov     r0, #9
+        mov     r1, #0
+        mov     r2, #0
+        mvn     r3, #0
+        svc     0x20082                 @ XOS_Thread 9: SetScheduling
+4:
         mov     r0, #1
         orr     r0, r0, #0x80000000     @ user mode, activate
         mov     r1, #32
