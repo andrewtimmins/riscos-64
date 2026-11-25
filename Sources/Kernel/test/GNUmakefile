@@ -95,6 +95,11 @@ $(OBJ)/bench.o: c/bench $(OBJ)/surfacev.h | libraries
 $(OBJ)/surfacev.o: ../../Desktop/Wimp/c/surfacev $(OBJ)/surfacev.h | libraries
 	$(CC) $(filter-out -mgeneral-regs-only -mstrict-align,$(CFLAGS)) -x c -c -o $@ $<
 
+# And the Internet module's checksum (c.cksum), as that module builds it.
+$(OBJ)/cksum.o: ../../Networking/Internet/c/cksum | libraries
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
 $(OBJ)/benchv.o: c/benchv | libraries
 	@mkdir -p $(OBJ)
 	$(CC) $(filter-out -mgeneral-regs-only -mstrict-align,$(CFLAGS)) -x c -c -o $@ $<
@@ -270,9 +275,9 @@ $(WORK)/!Sprites,ff9: Resources/Apps/mksprites
 	python3 $< $@
 
 $(WORK)/TestSMP.elf: $(OBJ)/TestSMPHdr.o $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o \
-                     $(OBJ)/benchv.o $(OBJ)/surfacev.o $(TOOLS)/mk/module.ld $(LIBRARIES)
+                     $(OBJ)/benchv.o $(OBJ)/surfacev.o $(OBJ)/cksum.o $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJ)/TestSMPHdr.o \
-	      $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o $(OBJ)/benchv.o $(OBJ)/surfacev.o $(LIBRARIES) $(LIBGCC)
+	      $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o $(OBJ)/benchv.o $(OBJ)/surfacev.o $(OBJ)/cksum.o $(LIBRARIES) $(LIBGCC)
 
 # TestPDriver, only ever a file in TestLegacy (above), never a ROM module:
 # a printer driver's chunk in the ROM would tell every program there is a
