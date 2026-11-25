@@ -26,7 +26,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module arm jitgen jit ahead bridge heapman heap area mod32 mod26 host sound fsthunk loader selftest
+SOURCES  := module arm vfp vfpswi fpa jitgen jit ahead bridge heapman heap area mod32 mod26 host sound fsthunk loader selftest
 OBJECTS  := $(OBJ)/TranslatorHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(OBJ)/resources.s.o
 
@@ -87,6 +87,8 @@ RES_EXTRA := test/CLib,ffa Resources.Translator.Modules.32bit.CLib \
              Resources/UK/CLib/Messages Resources.CLib.Messages \
              Resources/UK/RISC_OSLib/Messages Resources.RISC_OSLib.Messages \
              test/ARMTest,ff8 Resources.Translator.Test.ARMTest \
+             test/VFPTest,ff8 Resources.Translator.Test.VFPTest \
+             test/FPATest,ffd Resources.Translator.Test.FPATest \
              test/HelloC,ff8 Resources.Translator.Test.HelloC \
              test/WimpTest,ff8 Resources.Translator.Test.WimpTest \
              test/EnvTest,ff8 Resources.Translator.Test.EnvTest \
