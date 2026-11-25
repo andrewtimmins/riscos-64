@@ -28,6 +28,17 @@ static long vm(long reason, long r1, long r2, long r3, long r4, long r5, long r6
 	return 0;
 }
 
+/* The shared window above 4 GB (Kernel h.memmap, SHARED_HIGH_BASE): dynamic
+ * areas only native code uses, mapped the same in every task, never OS_VM's
+ * (the GPU pool's buffer objects, tmpfs's store). */
+#define SHARED_HIGH_BASE 0x00007F0000000000ul
+#define SHARED_HIGH_END  0x00007F8000000000ul
+
+static int in_shared_high(unsigned long at, unsigned long length)
+{
+	return at < SHARED_HIGH_END && at + length > SHARED_HIGH_BASE;
+}
+
 /* Whether the task may write [at, at + length): what Linux's copy to the
  * user finds out by faulting, for a call that writes a result through a
  * pointer the caller gave and must say EFAULT for memory that is not
@@ -42,6 +53,7 @@ hidden int __riscos_user_writable(const void *where, unsigned long length)
 
 	if (end < at) return 0;
 	if (end <= 0x100000000ul) return at != 0;
+	if (at >= SHARED_HIGH_BASE && end <= SHARED_HIGH_END) return 1;   /* a shared area's */
 	if (at < 0x100000000ul) at = 0x100000000ul;
 	while (at < end) {
 		unsigned long run_end;
@@ -312,11 +324,13 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 	case SYS_munmap: {
 		long r[10];
 		if (a & 4095) return -EINVAL;
-		/* A DRM buffer object's (drm_map) is in the shared space, below
-		 * OS_VM's addresses (Kernel h.vm VM_BASE, 4 GB): nothing was
-		 * mapped, and the GPU driver (V3D's or Panfrost's, whichever
-		 * is there) says whether it is a BO's. */
-		if ((unsigned long)a < 0x100000000ul) {
+		/* A DRM buffer object's (drm_map) is in a shared window, below
+		 * OS_VM's addresses (Kernel h.vm VM_BASE, 4 GB) or above 4 GB
+		 * (Kernel h.memmap SHARED_HIGH_BASE, where the Panfrost pool
+		 * has been since 25/11/2026): nothing was mapped, and the GPU
+		 * driver (V3D's or Panfrost's, whichever is there) says
+		 * whether it is a BO's. */
+		if ((unsigned long)a < 0x100000000ul || in_shared_high((unsigned long)a, 1)) {
 			__riscos_regs(r);
 			r[0] = 3; r[1] = a; r[2] = b;
 			if (__riscos_call(V3D_DRM, r) == 0 && r[0] == 1) return 0;
