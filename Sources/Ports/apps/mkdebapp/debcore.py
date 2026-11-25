@@ -1147,7 +1147,11 @@ def build(a):
 
     flags = {
         "cxx": cxx,
-        "sdl": any(s.startswith("libSDL2") for s in needed),
+        # SDL 1.2 is sdl12-compat in Debian 13, on our SDL 2: the same
+        # video driver choice reaches it; SDL 3 reads the same variable.
+        "sdl": any(s.startswith(("libSDL2", "libSDL-1.2", "libSDL3")) for s in needed),
+        "webkit": any(s.startswith(("libwebkit2gtk-", "libwebkitgtk-", "libjavascriptcoregtk-")) for s in needed),
+        "webengine": any(s.startswith(("libQt5WebEngineCore", "libQt6WebEngineCore")) for s in needed),
         "gl": any(s in needed for s in ("libGL.so.1", "libEGL.so.1", "libGLESv2.so.2", "libepoxy.so.0", "libOpenGL.so.0")),
         "glx": "libGLX.so.0" in needed or "libGL.so.1" in needed,
         "openal": "libopenal.so.1" in needed,
@@ -1232,6 +1236,16 @@ def build(a):
                   "  export QT_QUICK_BACKEND=software QT_WAYLAND_DISABLE_WINDOWDECORATION=0"]
     if flags["gtk4"]:
         L.append("  export GSK_RENDERER=cairo GDK_DISABLE=gl,vulkan")
+    if flags["webkit"]:
+        # WebKitGTK sandboxes its web processes with bubblewrap (not here)
+        # and composites through GL and DMA-BUF: neither, as Firefox runs.
+        L += ["  export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 WEBKIT_DISABLE_COMPOSITING_MODE=1",
+              "  export WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_FORCE_SANDBOX=0"]
+    if flags["webengine"]:
+        # Qt WebEngine is Chromium: no sandbox (Chromium's needs Linux
+        # namespaces), no GPU process, as !Chromium runs.
+        L += ["  export QTWEBENGINE_DISABLE_SANDBOX=1",
+              '  export QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox --disable-gpu --no-zygote"']
     if flags["gst"]:
         L += ["  export GST_PLUGIN_SYSTEM_PATH_1_0=$A/lib/gstreamer-1.0 GST_REGISTRY_1_0=$XDG_CACHE_HOME/gst-registry.bin",
               "  [ -x $A/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner ] && export GST_PLUGIN_SCANNER_1_0=$A/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner"]
