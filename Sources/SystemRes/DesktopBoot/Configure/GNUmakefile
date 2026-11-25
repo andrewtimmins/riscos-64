@@ -33,7 +33,7 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!VNCSetup/!RunImage,e1f $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
      $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f $(OUT)/!WindSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
-     $(OUT)/!BoardSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone
+     $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!ShareSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -57,6 +57,16 @@ $(WORK)/inc/bootcopy.h: h/bootcopy
 $(WORK)/inc/adfsmap.h: h/adfsmap
 	@mkdir -p $(WORK)/inc
 	cp $< $@
+
+# The shares list's text (KernelLib h.shares, c.shares), for the File
+# sharing page: plain C, compiled in here as the modules link it.
+$(WORK)/inc/shares.h: ../../../Lib/KernelLib/h/shares
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/shares.o: ../../../Lib/KernelLib/c/shares $(WORK)/inc/shares.h $(SDK_LIBC)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
 $(WORK)/inc/mousefiles.h: h/mousefiles
 	@mkdir -p $(WORK)/inc
@@ -88,7 +98,7 @@ $(WORK)/inc/inetstat.h: ../../../Lib/KernelLib/h/inetstat
 
 $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
              $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h \
-             $(WORK)/inc/bootcopy.h $(WORK)/inc/adfsmap.h $(SDK_LIBC)
+             $(WORK)/inc/bootcopy.h $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -97,7 +107,8 @@ $(WORK)/res/UsersSetup/Templates $(WORK)/res/TaskWinSetup/Templates $(WORK)/res/
 $(WORK)/res/VNCSetup/Templates $(WORK)/res/DisplaySetup/Templates \
 $(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/WaylandSetup/Templates $(WORK)/res/CPUSetup/Templates \
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
-$(WORK)/res/MouseSetup/Templates $(WORK)/res/BoardSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/MouseSetup/Templates $(WORK)/res/BoardSetup/Templates \
+$(WORK)/res/ShareSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -171,6 +182,10 @@ $(eval $(call page,CPUSetup,cpusetup,CPUSetup))
 # !BoardSetup with its own icon (mkicons' grid_board: a circuit board).
 EXTRA_BoardSetup := $(OBJ)/bootcopy.o $(OBJ)/adfsmap.o
 $(eval $(call page,BoardSetup,boardsetup,BoardSetup))
+# File sharing (c.sharesetup; Doc.Plans.FileSharing), the shares list's
+# text from KernelLib (c.shares), its icon mkicons' co_share.
+EXTRA_ShareSetup := $(OBJ)/shares.o
+$(eval $(call page,ShareSetup,sharesetup,ShareSetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
 # The Bluetooth entry: the ROM program's Messages and sprites, so
@@ -202,7 +217,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f \
                    $(OUT)/!WindSetup/!RunImage,e1f $(OUT)/!InetSetup/!RunImage,e1f \
                    $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
-                   $(OUT)/!BoardSetup/!RunImage,e1f
+                   $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!ShareSetup/!RunImage,e1f
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/CPUSetup/$$s $(OUT)/!CPUSetup/$$s,ff9 || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/BoardSetup/$$s $(OUT)/!BoardSetup/$$s,ff9 || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
@@ -219,7 +234,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done
 	cp $(WORK)/icons/DiscManager/Sprites $(OUT)/!DiscSetup/Sprites,ff9
-	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup; do \
+	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done
