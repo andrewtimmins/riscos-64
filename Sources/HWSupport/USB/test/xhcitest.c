@@ -42,6 +42,8 @@ static int      port_speed = -1;        /* XHCI_SPEED_ on port 1, -1 none */
 static bool     usb3_connected;
 static bool     usb3_warm_fails;        /* a warm reset leaves port 2's link in SS.Inactive */
 static unsigned usb3_hot_resets, usb3_warm_resets;
+static bool     usb3_cycle_fails;       /* the link sent to SS.Disabled and back stays stuck too */
+static unsigned usb3_link_cycles;       /* link state writes of Rx.Detect (LWS) */
 
 typedef struct {
   bool     used;
@@ -454,6 +456,21 @@ void xhci_model_write(unsigned at, uint32_t v)
         keep |= (uint32_t)(usb3_connected ? USB_SS_LINK_INACTIVE : USB_SS_LINK_RX_DETECT) << 5;
       keep |= XHCI_PS_PRC | XHCI_PS_WRC;
     }
+    if ((v & XHCI_PS_LWS) != 0) {
+      /* Software's link state (xHCI 4.19.1.2.4): SS.Disabled, then
+       * Rx.Detect, which detects and trains the link afresh. */
+      keep &= ~((0xFu << 5) | (0xFu << 10) | XHCI_PS_CCS | XHCI_PS_PED | XHCI_PS_CAS);
+      if (XHCI_PS_PLS(v) == USB_SS_LINK_RX_DETECT) {
+        usb3_link_cycles++;
+        if (usb3_connected && !usb3_cycle_fails)
+          keep |= XHCI_PS_CCS | XHCI_PS_PED | ((uint32_t)USB_SS_LINK_U0 << 5) |
+                  (XHCI_SPEED_SUPER << 10) | XHCI_PS_CSC;
+        else
+          keep |= (uint32_t)(usb3_connected ? USB_SS_LINK_INACTIVE : USB_SS_LINK_RX_DETECT) << 5;
+      } else {
+        keep |= (uint32_t)XHCI_PS_PLS(v) << 5;
+      }
+    }
     reg[at / 4] = keep | (v & XHCI_PS_PP) | (old & XHCI_PS_PP);
     return;
   }
@@ -828,19 +845,40 @@ int main(void)
   check((reg[(OPB + XHCI_PORTSC(2)) / 4] & (XHCI_PS_WRC | XHCI_PS_PRC)) == 0,
         "the warm reset's changes are cleared");
 
-  /* A link that a warm reset cannot bring up: tried a few times, then left. */
+  /* A link that a warm reset cannot bring up: tried three times, then
+   * started from the beginning once (no port power switching here, so
+   * its link is sent to SS.Disabled and back to Rx.Detect), tried three
+   * times more, then left. */
   usb3_warm_fails = true;
+  usb3_cycle_fails = true;
   reg[(OPB + XHCI_PORTSC(2)) / 4] = XHCI_PS_PP | ((uint32_t)USB_SS_LINK_COMPLIANCE << 5);
   check(hc->ops->root_reset(hc, 2) == USB_ROOT_FAILED, "a link stuck in Compliance fails");
-  check(hc->ops->root_reset(hc, 2) == USB_ROOT_FAILED, "and again");
-  check(!hc->ops->root_connected(hc, 2) && usb3_warm_resets == 4,
-        "after three warm resets it is left alone until it is unplugged");
+  check(hc->ops->root_reset(hc, 2) == USB_ROOT_FAILED && usb3_link_cycles == 1,
+        "and again, its link started afresh once after three warm resets");
+  check(hc->ops->root_connected(hc, 2), "and it is tried again after that");
+  check(hc->ops->root_reset(hc, 2) == USB_ROOT_FAILED, "and fails");
+  check(!hc->ops->root_connected(hc, 2) && usb3_warm_resets == 7 && usb3_link_cycles == 1,
+        "after three warm resets, a fresh start and three more, it is left alone until it is "
+        "unplugged");
   usb3_warm_fails = false;
+  usb3_cycle_fails = false;
   reg[(OPB + XHCI_PORTSC(2)) / 4] = XHCI_PS_PP | XHCI_PS_CCS | XHCI_PS_PED | XHCI_PS_CSC |
                                     (XHCI_SPEED_SUPER << 10);
   check(hc->ops->root_changed(hc) && hc->ops->root_connected(hc, 2),
         "plugged in again: a connection change starts it afresh");
   check(hc->ops->root_reset(hc, 2) == (int)USB_SPEED_SUPER, "and it comes up");
+
+  /* A link warm resets cannot bring back but a fresh start can (a dock
+   * whose supply dipped, 25/11/2026). */
+  usb3_warm_fails = true;
+  reg[(OPB + XHCI_PORTSC(2)) / 4] = XHCI_PS_PP | ((uint32_t)USB_SS_LINK_INACTIVE << 5) |
+                                    XHCI_PS_PLC;
+  check(hc->ops->root_changed(hc) && hc->ops->root_connected(hc, 2),
+        "a link fallen into SS.Inactive again is looked at");
+  (void)hc->ops->root_reset(hc, 2);
+  check(hc->ops->root_reset(hc, 2) == (int)USB_SPEED_SUPER && usb3_link_cycles == 2,
+        "after three warm resets its link is started afresh, and comes up SuperSpeed");
+  usb3_warm_fails = false;
 
   /* A SuperSpeed device on port 2: slot context, 512-byte endpoint 0, no TT. */
   {
