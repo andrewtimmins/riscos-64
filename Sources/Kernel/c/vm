@@ -152,7 +152,23 @@ static void count_run(const vm_run_t *r, int by)
     return;
   __atomic_add_fetch(&r->node->maps, (unsigned)by, __ATOMIC_RELAXED);
   if (r->committed && !r->shared && (r->protect & VM_EXECUTE))
-    __atomic_add_fetch(&r->node->exec_maps, (unsigned)by, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&r->node->exec_maps, (unsigned)by, __ATOMIC_SEQ_CST);
+}
+
+/* After a run of node's has become running code (counted, under the
+ * map's lock): wait out any write to the file already past its check
+ * (h.vfsfile, running_code, which holds the node's lock), so that no
+ * page of the mapping is read from a file half written.  Outside every
+ * spinlock: the lock is a mutex. */
+static void vm_code_mapped(struct vfs_node *node)
+{
+  mutex_lock(&node->lock);
+  mutex_unlock(&node->lock);
+}
+
+static bool runs_code(const vm_run_t *r)
+{
+  return r->node != NULL && r->committed && !r->shared && (r->protect & VM_EXECUTE);
 }
 
 /* With the lock held: make a run begin exactly at at, splitting the one
@@ -413,10 +429,57 @@ const os_error_t *vm_reserve(process_t *p, uint64_t at, uint64_t size, unsigned 
   return NULL;
 }
 
+/* Take the runs in [base, end) out of the map, then let go of what they
+ * held once the map's lock is let go: the last hold on an object can be
+ * the one that removes it from the disc (an orphan: a library replaced
+ * while mapped, h.vfscore), which takes the disc's names mutex and its
+ * driver, neither of which may be waited for under a spinlock with
+ * interrupts masked. */
+static void release_runs(process_t *p, uint64_t base, uint64_t end)
+{
+  vm_t     *v = &p->vm;
+  vm_run_t *gone = NULL;
+  uint64_t  state = spinlock_acquire(&v->lock);
+
+  if (split_at(v, base) && split_at(v, end)) {
+    vm_run_t **q = &v->runs;
+    while (*q != NULL && (*q)->base < end) {
+      vm_run_t *r = *q;
+      if (r->base >= base && r->base + r->size <= end) {
+        if (r->committed)
+          v->committed -= r->size;
+        *q = r->next;
+        r->next = gone;
+        gone = r;
+      } else
+        q = &r->next;
+    }
+  }
+  merge_range(v, base, end);
+  spinlock_release(&v->lock, state);
+  while (gone != NULL) {
+    vm_run_t *next = gone->next;
+    drop_backing(gone);
+    system_heap_free(gone);
+    gone = next;
+  }
+}
+
+/* h.vm. */
+void vm_exit(process_t *p)
+{
+  /* Its pages first, then the runs and what they hold, as vm_release
+   * does for the whole private range: the objects it mapped are let go
+   * as the task ends, not when it is reaped (Linux's exit_mm), so a
+   * task nobody has waited for yet, or one a chain replaced, no longer
+   * keeps a library it ran from busy (&510) or its disc space held. */
+  unmap_pages(p, VM_BASE, VM_END);
+  release_runs(p, VM_BASE, VM_END);
+}
+
 const os_error_t *vm_release(process_t *p, uint64_t at, uint64_t size)
 {
-  vm_t             *v = &p->vm;
-  uint64_t          base, end, state;
+  uint64_t          base, end;
   const os_error_t *e;
 
   if (all_shared_high(at, size))
@@ -426,23 +489,7 @@ const os_error_t *vm_release(process_t *p, uint64_t at, uint64_t size)
   /* The pages first, while the runs still say which are ours, then the
    * runs.  Nothing else may be using them: they are this task's. */
   unmap_pages(p, base, end);
-  state = spinlock_acquire(&v->lock);
-  if (split_at(v, base) && split_at(v, end)) {
-    vm_run_t **q = &v->runs;
-    while (*q != NULL && (*q)->base < end) {
-      vm_run_t *r = *q;
-      if (r->base >= base && r->base + r->size <= end) {
-        if (r->committed)
-          v->committed -= r->size;
-        *q = r->next;
-        drop_backing(r);
-        system_heap_free(r);
-      } else
-        q = &r->next;
-    }
-  }
-  merge_range(v, base, end);
-  spinlock_release(&v->lock, state);
+  release_runs(p, base, end);
   return NULL;
 }
 
@@ -454,6 +501,8 @@ static const os_error_t *set_over(process_t *p, uint64_t at, uint64_t size,
   vm_t             *v = &p->vm;
   uint64_t          base, end, state, covered = 0;
   const os_error_t *e;
+  struct vfs_node  *now_code[4];
+  unsigned          became = 0;
 
   if ((e = range_of(at, size, &base, &end)) != NULL)
     return e;
@@ -479,6 +528,7 @@ static const os_error_t *set_over(process_t *p, uint64_t at, uint64_t size,
   }
   for (vm_run_t *r = v->runs; r != NULL && r->base < end; r = r->next)
     if (r->base >= base && r->base + r->size <= end) {
+      bool was_code = runs_code(r);
       count_run(r, -1);
       if (commit && !r->committed) {
         r->committed = true;
@@ -486,9 +536,20 @@ static const os_error_t *set_over(process_t *p, uint64_t at, uint64_t size,
       }
       r->protect = protect;
       count_run(r, 1);
+      if (!was_code && runs_code(r) && became < sizeof now_code / sizeof now_code[0]) {
+        vfs_node_hold(r->node);
+        now_code[became++] = r->node;
+      }
     }
   merge_range(v, base, end);
   spinlock_release(&v->lock, state);
+  /* A file mapping made executable: no write to the file may be under
+   * way (vm_code_mapped).  Only the first few such objects in one call;
+   * one call is one library's segment in practice. */
+  for (unsigned i = 0; i < became; i++) {
+    vm_code_mapped(now_code[i]);
+    vfs_node_put(now_code[i]);
+  }
   /* Memory already behind it is told what it may now do.  Outside the
    * lock: the pages are this task's, and the runs are settled. */
   protect_pages(p, base, end, protect);
@@ -890,6 +951,14 @@ const os_error_t *vm_map_file(process_t *p, uint64_t at, uint64_t size, unsigned
       (node->mount->flags & VFS_MOUNT_READ_ONLY))
     return vfs_error(VFSError_ReadOnly, node->mount->fs);
 
+  /* A shared writable mapping of a file a task runs code from would
+   * write that code under it: refused, as a write to the file is
+   * (h.vfsfile, &510 ETXTBSY).  Stricter than Linux, which lets it. */
+  if ((flags & VM_SHARED) && (protect & VM_WRITE) &&
+      __atomic_load_n(&node->exec_maps, __ATOMIC_SEQ_CST) != 0 && node->orphan_dir == NULL &&
+      !node->removed)
+    return vfs_error(VFSError_Running);
+
   if (name != NULL)
     crashwalk_leaf(name, leaf, sizeof leaf);
 
@@ -917,6 +986,8 @@ const os_error_t *vm_map_file(process_t *p, uint64_t at, uint64_t size, unsigned
     }
   merge_range(v, base, base + want);
   spinlock_release(&v->lock, state);
+  if (!(flags & VM_SHARED) && (protect & VM_EXECUTE))
+    vm_code_mapped(node);
   /* Code mapped privately from a file is a program's or a shared
    * library's (the dynamic loader maps a library's text PROT_EXEC):
    * the file goes on the kept list, as a program does (c.progimage,
