@@ -1205,11 +1205,14 @@ def build(a):
         if not os.path.isdir(os.path.join(A, "lib", q, "plugins", "platforms")) or \
                 not glob.glob(os.path.join(A, "lib", q, "plugins", "platforms", "*wayland*")):
             note("Qt without its Wayland platform plug-in (add --with %s)" % ("qtwayland5" if q == "qt5" else "qt6-wayland"))
+    # (A PIE program over 31 MB is no longer a problem: the kernel puts a
+    # PIE too big for application space above 4 GB, Kernel test TestBigPIE.
+    # A big non-PIE one is still noted.)
     for p in app_elves:
         with open(p, "rb") as fh:
             h = fh.read(18)
-        if h[16] in (2, 3) and os.path.getsize(p) > 31 << 20 and p.startswith(os.path.join(A, "bin")):
-            note("program %s is %d MB: over the 31 MB a PIE program may be (LinuxBinaries, shared-libs-for-apps)"
+        if h[16] == 2 and os.path.getsize(p) > 31 << 20 and p.startswith(os.path.join(A, "bin")):
+            note("program %s is a %d MB non-PIE program: over the 31 MB of application space"
                  % (os.path.relpath(p, A), os.path.getsize(p) >> 20))
     if interp and not re.match(r"(/usr)?/bin/(ba|da)?sh\b", interp):
         note("the program needs the interpreter %s (Debian's; ours is native and its modules differ)" % interp)

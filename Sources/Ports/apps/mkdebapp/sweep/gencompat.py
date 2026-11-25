@@ -42,7 +42,9 @@ for a in sorted(o):
         if r.startswith("too big"):
             out.append("%s\tuntested\t\thost check: %s for most cards" % (a, r))
         else:
-            if r.startswith("LibreOffice"):
+            if r.startswith("program over 31 MB"):
+                r = "its program is over 31 MB, more than a program may be here yet" + r[r.rindex(" ("):]
+            elif r.startswith("LibreOffice"):
                 r = "install !LibreOffice instead: the same Debian LibreOffice, made for RiscOS-64 (mklibreoffice)"
             elif (" program" in r or "Python" in r) and not r.startswith("no program"):
                 k = r.split(" program")[0].split(" extension")[0]
