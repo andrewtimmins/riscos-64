@@ -170,6 +170,16 @@ static void test_settings(void)
   check(r.kind == SET_BAD, "a cluster number that is not one is wrong");
   r = cpuspeed_parse("Cluster 0 Min fast");
   check(r.kind == SET_BAD, "Min with no number is wrong");
+  r = cpuspeed_parse("Session Powersave");
+  check(r.kind == SET_SESSION && r.mode == GOV_POWERSAVE, "Session Powersave");
+  r = cpuspeed_parse("session default");
+  check(r.kind == SET_SESSION && r.mode == -1, "session default: back to the system's");
+  r = cpuspeed_parse("Session Custom");
+  check(r.kind == SET_BAD, "Session Custom is wrong: Custom is the administrator's");
+  r = cpuspeed_parse("Session");
+  check(r.kind == SET_BAD, "Session alone is wrong");
+  r = cpuspeed_parse("Session Auto extra");
+  check(r.kind == SET_BAD, "a word after the session's mode is wrong");
   r = cpuspeed_parse("Turbo");
   check(r.kind == SET_BAD, "an unknown mode is wrong");
   check(cpuspeed_mode("POWERSAVE", 9) == GOV_POWERSAVE && cpuspeed_mode("Pow", 3) == -1,
