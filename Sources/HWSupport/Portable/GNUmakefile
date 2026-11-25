@@ -20,6 +20,7 @@
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -27,7 +28,8 @@ KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module bmu
-OBJECTS  := $(OBJ)/PortableHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
+OBJECTS  := $(OBJ)/PortableHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
+            $(OBJ)/resources.s.o
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
@@ -63,6 +65,37 @@ $(OBJ)/PortableHdr.o: $(OBJ)/PortableHdr.s
 $(OBJ)/%.o: c/% h/bmu $(OBJ)/PortableHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# !Power, the battery on the icon bar (App: c.power, mkapp, Resources),
+# in Apps as !WiFi is (Networking.WiFi): a program at &8000 on CLib, its
+# Templates and sprites made by mkapp, its Messages, !Boot, !Run and !Help,
+# carried in ResourceFS as Apps.!Power and started by *Desktop_Power.
+$(OBJ)/sdk/power.o: App/c/power $(SDK_LIBC)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -x c -c -o $@ $<
+
+$(WORK)/PowerTask: $(OBJ)/sdk/power.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/power.o
+
+$(WORK)/PowerApp,e1f: $(WORK)/PowerTask
+	$(CROSS)strip -o $@ $<
+
+$(WORK)/Templates $(WORK)/Sprites,ff9 $(WORK)/Sprites11,ff9 &: App/mkapp $(TOOLS)/mk/wimpgrid.py \
+                                   ../../SystemRes/DesktopBoot/Configure/mkicons
+	@mkdir -p $(WORK)
+	@python3 App/mkapp $(WORK)/Templates $(WORK)/Sprites,ff9 $(WORK)/Sprites11,ff9 > /dev/null
+
+RES_NAME  := Portable
+RES_FILES :=
+RES_EXTRA := $(WORK)/PowerApp,e1f Apps.!Power.PowerApp \
+             App/Resources/!Run,feb Apps.!Power.!Run \
+             App/Resources/!Boot,feb Apps.!Power.!Boot \
+             App/Resources/Messages Apps.!Power.Messages \
+             App/Resources/!Help Apps.!Power.!Help \
+             $(WORK)/Sprites,ff9 Apps.!Power.!Sprites \
+             $(WORK)/Sprites11,ff9 Apps.!Power.!Sprites11 \
+             $(WORK)/Templates Apps.!Power.Templates
+include $(TOOLS)/mk/resources.mk
+
 $(WORK)/Portable.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJECTS) $(LIBRARIES) \
 	      $(LIBGCC)
@@ -70,7 +103,7 @@ $(WORK)/Portable.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 $(WORK)/Portable: $(WORK)/Portable.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 test:
 	@$(MAKE) -s -C test
