@@ -89,11 +89,23 @@ $(OBJ)/surfacev.h: ../../Desktop/Wimp/h/surfacev
 	@mkdir -p $(OBJ)
 	ln -sf "$$(pwd)/$<" $@
 
-$(OBJ)/bench.o: c/bench $(OBJ)/surfacev.h | libraries
+$(OBJ)/bench.o: c/bench $(OBJ)/surfacev.h $(OBJ)/jpegv.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(OBJ)/surfacev.o: ../../Desktop/Wimp/c/surfacev $(OBJ)/surfacev.h | libraries
 	$(CC) $(filter-out -mgeneral-regs-only -mstrict-align,$(CFLAGS)) -x c -c -o $@ $<
+
+$(OBJ)/jpegv.h: ../../Video/Render/SprExtend/h/jpegv
+	@mkdir -p $(OBJ)
+	ln -sf "$$(pwd)/$<" $@
+
+$(OBJ)/jpegv.o: ../../Video/Render/SprExtend/c/jpegv $(OBJ)/jpegv.h | libraries
+	$(CC) $(filter-out -mgeneral-regs-only -mstrict-align,$(CFLAGS)) -x c -c -o $@ $<
+
+# And the Internet module's checksum (c.cksum), as that module builds it.
+$(OBJ)/cksum.o: ../../Networking/Internet/c/cksum | libraries
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(OBJ)/benchv.o: c/benchv | libraries
 	@mkdir -p $(OBJ)
@@ -239,8 +251,26 @@ $(WORK)/TestLegacy.elf: $(OBJ)/TestLegacyHdr.o $(OBJ)/testlegacy.o $(OBJ)/resour
 # TestApp, a program: an application, not a module.  It is built like
 # any other program and shipped as !TestApp, with the !Run and !Boot that
 # make an application directory an application.
-$(WORK)/TestApp: $(OBJ)/sdk/testapp.o $(OBJ)/testappfp.o $(SDK_LIBC)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/testapp.o $(OBJ)/testappfp.o
+# TestApp strings (c.testappstr): CLib's string functions checked, and
+# timed against musl's generic C and old AArch64 memcpy/memset, renamed in.
+MUSL_STRING := strlen strnlen memchr memrchr memcmp strchr strchrnul strrchr strcmp strncmp \
+               strcpy stpcpy memmove
+MUSL_OBJS   := $(addprefix $(OBJ)/sdk/musl_,$(addsuffix .o,$(MUSL_STRING))) $(OBJ)/sdk/muslcopy.o
+
+$(OBJ)/sdk/musl_%.o: ../../Lib/CLib/upstream/src/string/%.c c/musl_rename $(SDK_LIBC)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(filter-out -Wall -Wextra -Werror -Wshadow,$(SDK_CFLAGS)) -w -include c/musl_rename -c -o $@ $<
+
+$(OBJ)/sdk/muslcopy.o: s/muslcopy $(SDK_LIBC)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -w -x assembler-with-cpp -c -o $@ $<
+
+$(OBJ)/sdk/testappstr.o: c/testappstr $(SDK_LIBC)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -D_GNU_SOURCE -fno-builtin -x c -c -o $@ $<
+
+$(WORK)/TestApp: $(OBJ)/sdk/testapp.o $(OBJ)/sdk/testappstr.o $(MUSL_OBJS) $(OBJ)/testappfp.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/testapp.o $(OBJ)/sdk/testappstr.o $(MUSL_OBJS) $(OBJ)/testappfp.o
 
 $(WORK)/TestApp,e1f: $(WORK)/TestApp
 	$(CROSS)strip -o $@ $<
@@ -252,9 +282,9 @@ $(WORK)/!Sprites,ff9: Resources/Apps/mksprites
 	python3 $< $@
 
 $(WORK)/TestSMP.elf: $(OBJ)/TestSMPHdr.o $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o \
-                     $(OBJ)/benchv.o $(OBJ)/surfacev.o $(TOOLS)/mk/module.ld $(LIBRARIES)
+                     $(OBJ)/benchv.o $(OBJ)/surfacev.o $(OBJ)/cksum.o $(OBJ)/jpegv.o $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJ)/TestSMPHdr.o \
-	      $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o $(OBJ)/benchv.o $(OBJ)/surfacev.o $(LIBRARIES) $(LIBGCC)
+	      $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o $(OBJ)/benchv.o $(OBJ)/surfacev.o $(OBJ)/cksum.o $(OBJ)/jpegv.o $(LIBRARIES) $(LIBGCC)
 
 # TestPDriver, only ever a file in TestLegacy (above), never a ROM module:
 # a printer driver's chunk in the ROM would tell every program there is a

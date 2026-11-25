@@ -26,7 +26,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := sprextend area plot image inflate png jpeg
+SOURCES  := sprextend area plot image inflate png jpeg jpegv
 OBJECTS  := $(OBJ)/SprExtendHdr.o $(OBJ)/vector.s.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
@@ -60,6 +60,11 @@ $(OBJ)/SprExtendHdr.s $(OBJ)/SprExtendHdr.h &: cmhg/SprExtendHdr VersionNum | to
 
 $(OBJ)/SprExtendHdr.o: $(OBJ)/SprExtendHdr.s
 	$(AS) -o $@ $<
+
+# The NEON parts of the JPEG decoder alone are built without
+# -mgeneral-regs-only, and called only inside an OS_SIMD claim
+# (Doc.Plans.KernelSIMD, 4).
+$(OBJ)/jpegv.o: CFLAGS := $(filter-out -mgeneral-regs-only -mstrict-align,$(CFLAGS))
 
 $(OBJ)/%.o: c/% $(OBJ)/SprExtendHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
