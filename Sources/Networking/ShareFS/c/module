@@ -1,0 +1,1166 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: ShareFS (Doc.Plans.FileSharing), one module with a server
+ * half and a client half on one protocol engine (h.sfs), as Acorn's
+ * ShareFS was (Andy, 25/11/2026).
+ *
+ *   - The three UDP sockets (32770 Freeway, 32771 Access+, 49171 the
+ *     files) are the module's, opened while either half is on, so the
+ *     halves never fight over a port.
+ *   - One worker (OS_Worker, "ShareFS"), a kernel thread of no task and
+ *     so root, waits on the sockets (Socket_Select, which waits in the
+ *     Internet module without the RISC OS lock), hands each datagram to
+ *     the engine, and announces the shares by Freeway every 30 seconds.
+ *     Native threads only; nothing waits for it but *ShareFS Stop.
+ *   - A second worker ("ShareFS jobs") writes and reads the machine's
+ *     shares list as root (h.shares: <Boot$ChoicesRW>.FileShare.Shares,
+ *     and .Keys, root's alone), since commands and SWIs run with their
+ *     caller's ids, as the Users module's c.worker does.
+ *   - The server is off until an administrator turns it on (*FileShare
+ *     Server ShareFS On, which the File sharing page gives; or *ShareFS
+ *     Start for now only); !Boot's *ShareFS Boot starts it when the list
+ *     says "Server ShareFS on".
+ *   - Shares are the list's, and Acorn's *Share and ShareFS_CreateShare
+ *     ones, which last until *UnShare or the module goes.  Who may share
+ *     what (Andy's Q4, 25/11/2026): an administrator anything; anyone
+ *     else only their own Home, or a folder inside it, and only change or
+ *     remove their own shares.
+ *   - Every connection, Access+ log-on, refusal and change goes on the
+ *     serial line, "sharefs: ..." (boot-shows-everything).
+ *
+ * The published interface kept from Acorn's ShareFS: *Share, *UnShare,
+ * *Shares, SWIs ShareFS_CreateShare, StopShare and EnumerateShares (&47AC0
+ * to &47AC2, their registers as Acorn's Access+ application calls them,
+ * AUN.Apps.AccessPlus c.access), and SelfTest (&47AC3, ours). */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "runtime.h"
+#include "services.h"
+#include "shares.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "ShareFSHdr.h"
+#include "sfs.h"
+#include "sfsmodule.h"
+
+const void *Resources(void);
+
+#define Socket_Creat      0x41200
+#define Socket_Bind       0x41201
+#define Socket_Recvfrom   0x41206
+#define Socket_Sendto     0x41209
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define Socket_Select     0x41211
+#define Socket_Ioctl      0x41212
+#define Users_Enumerate   0x81E08
+
+#define SOL_SOCKET    0xFFFFL
+#define SO_REUSEADDR  0x0004L
+#define SO_BROADCAST  0x0020L
+#define FIONBIO       0x8004667EL
+
+#define PROCESS_READ_IDS 20L
+#define GID_WHEEL        10u
+#define ANNOUNCE_CS      3000ul       /* Freeway's periodic announcement */
+#define TRANSIENT_MOST   16u
+#define LIVE_MOST        (SHARES_MOST + TRANSIENT_MOST)
+#define KEYS_FILE        SHARES_DIR ".Keys"
+
+static _kernel_oserror not_admin   = { 0x46D, "Only root or an administrator (group wheel) may change that" };
+static _kernel_oserror not_yours   = { 0x46D, "You may share only your own Home, or a folder in it, and change only your own shares" };
+static _kernel_oserror bad_name    = { 0x4B0, "A share's name is 1 to 47 letters, digits, - _ ! or +" };
+static _kernel_oserror no_share    = { 0x4B0, "There is no share of that name (*Shares)" };
+static _kernel_oserror full        = { 0x4B3, "There is no room for another share" };
+static _kernel_oserror not_dir     = { 0x4B0, "A share must be a directory" };
+static _kernel_oserror no_worker   = { 0x4B3, "ShareFS could not start its worker thread" };
+static _kernel_oserror no_sockets  = { 0x4B3, "ShareFS could not open its sockets (UDP 32770, 32771, 49171): is the Internet module running?" };
+static _kernel_oserror not_yet     = { 0x4B0, "That server is not yet available (Doc.Plans.FileSharing): only ShareFS is" };
+static _kernel_oserror needs_key   = { 0x4B0, "A share for Access+ needs a key: -Key <password>" };
+static _kernel_oserror fs_syntax   = { 0x4B0, "Syntax: *FileShare [List | Add <name> <folder> [-ReadOnly] [-Hidden] [-Who <who>] [-Key <password>] | Remove <name> | Server ShareFS|NFS|SMB On|Off | Discovery On|Off]" };
+static _kernel_oserror sfs_syntax  = { 0x4B0, "Syntax: *ShareFS [Start | Stop | Status | Boot | Discs]" };
+static _kernel_oserror share_syntax= { 0x4B0, "Syntax: *Share <pathname> [<discname>] [-protected] [-readonly] [-cdrom] [-subdir] [-noicon] [-auth <key>]" };
+static _kernel_oserror no_memory   = { 0x4B3, "ShareFS has no memory for that" };
+
+static void          *private_word;
+static volatile int   held;
+static shares_t       list;                      /* the machine's list, keys merged in */
+static bool           list_loaded;
+static sfs_share_t    transient[TRANSIENT_MOST];
+static unsigned       ntransient;
+static sfs_share_t    live[LIVE_MOST];
+static unsigned       nlive;
+static sfs_share_t    enumerated[LIVE_MOST];     /* EnumerateShares' strings */
+static long           socks[SFS_SOCKS] = { -1, -1, -1 };
+static long           net_worker, job_worker;
+static volatile uint32_t net_stop;
+static volatile bool  serving;
+static unsigned long  started, datagrams;
+
+extern void sharefs_net_entry(void);
+extern void sharefs_job_entry(void);
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+/* --- what the engine is given (h.sfs) ------------------------------------- */
+
+unsigned long sfs_now_cs(void)
+{
+  long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+void sfs_log(int level, const char *format, ...)
+{
+  static void (*put)(long c);
+  char        line[400];
+  va_list     ap;
+
+  if (level > 0)
+    return;
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  for (const char *c = "sharefs: "; *c != 0; c++)
+    put((unsigned char)*c);
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+bool sfs_share_find(const char *name, size_t len, sfs_share_t *out)
+{
+  bool found = false;
+
+  lock();
+  for (unsigned i = 0; i < nlive && !found; i++)
+    if (strlen(live[i].name) == len && strncasecmp(live[i].name, name, len) == 0) {
+      *out = live[i];
+      found = true;
+    }
+  unlock();
+  return found;
+}
+
+bool sfs_share_at(unsigned i, sfs_share_t *out)
+{
+  bool found = false;
+
+  lock();
+  if (i < nlive) {
+    *out = live[i];
+    found = true;
+  }
+  unlock();
+  return found;
+}
+
+/* The self-test's: datagrams the engine sends kept here, not sent. */
+sfs_capture_t *sharefs_capture;
+
+void sfs_send(int sock, const void *buf, size_t len, uint32_t addr, uint16_t port)
+{
+  uint8_t sa[16];
+  long    s = socks[sock];
+
+  if (sharefs_capture != NULL) {
+    sfs_capture_t *c = sharefs_capture;
+    if (c->count < CAPTURE_MOST && len <= sizeof c->packet[0]) {
+      memcpy(c->packet[c->count], buf, len);
+      c->length[c->count++] = len;
+    }
+    return;
+  }
+  if (s < 0)
+    return;
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  sa[4] = (uint8_t)(addr >> 24);
+  sa[5] = (uint8_t)(addr >> 16);
+  sa[6] = (uint8_t)(addr >> 8);
+  sa[7] = (uint8_t)addr;
+  (void)_swix(Socket_Sendto, _INR(0, 5), s, buf, (long)len, 0L, sa, 16L);
+}
+
+/* --- the shares the engine serves ------------------------------------------ */
+
+/* With the lock: live made again from the list and the transient shares.
+ * A list share for accounts, which ShareFS cannot tell apart (it knows
+ * an address and an Access+ key, never a person), is offered only with
+ * a key, as an Access+ share. */
+static void rebuild(void)
+{
+  nlive = 0;
+  for (unsigned i = 0; i < list.count && nlive < LIVE_MOST; i++) {
+    const share_entry_t *e = &list.share[i];
+    sfs_share_t         *s = &live[nlive];
+    bool                 everyone = strcasecmp(e->who, "everyone") == 0;
+
+    if (!everyone && !e->has_key)
+      continue;
+    memset(s, 0, sizeof *s);
+    snprintf(s->name, sizeof s->name, "%s", e->name);
+    snprintf(s->path, sizeof s->path, "%s", e->folder);
+    s->flags = (e->readonly ? SFS_SHARE_READONLY : 0) | (e->hidden ? SFS_SHARE_NOICON : 0) |
+               (everyone ? 0 : SFS_SHARE_PROTECTED);
+    s->pin = e->key;
+    nlive++;
+  }
+  for (unsigned i = 0; i < ntransient && nlive < LIVE_MOST; i++) {
+    bool dup = false;
+    for (unsigned j = 0; j < nlive; j++)
+      dup = dup || strcasecmp(live[j].name, transient[i].name) == 0;
+    if (!dup)
+      live[nlive++] = transient[i];
+  }
+  if (!list.discovery)
+    for (unsigned i = 0; i < nlive; i++)
+      live[i].flags |= SFS_SHARE_NOICON;
+}
+
+/* --- callers --------------------------------------------------------------- */
+
+/* The caller's effective uid and whether it is root or in wheel. */
+static bool caller_ids(uint32_t *uid)
+{
+  uint32_t ids[6 + 32];
+
+  memset(ids, 0, sizeof ids);
+  *uid = 0;
+  if (_swix(OS_Process, _INR(0, 3), PROCESS_READ_IDS, 0L, ids, (long)sizeof ids) != NULL)
+    return false;
+  *uid = ids[1];
+  if (ids[1] == 0 || ids[4] == GID_WHEEL)
+    return true;
+  for (unsigned i = 6; i < sizeof ids / sizeof ids[0]; i++)
+    if (ids[i] == GID_WHEEL)
+      return true;
+  return false;
+}
+
+static bool caller_admin(void)
+{
+  uint32_t uid;
+
+  return caller_ids(&uid);
+}
+
+/* An account's name from its uid, by Users_Enumerate. */
+static bool account_name(uint32_t uid, char *out, size_t size)
+{
+  uint8_t block[128];
+  long    next = 0;
+
+  if (uid == 0) {
+    snprintf(out, size, "root");
+    return true;
+  }
+  while (next != -1) {
+    long at = next;
+    uint32_t got;
+    memset(block, 0, sizeof block);
+    if (_swix(Users_Enumerate, _INR(0, 2) | _OUT(0), at, block, (long)sizeof block, &next) != NULL)
+      return false;
+    if (next == -1)
+      break;
+    memcpy(&got, block, 4);
+    if (got == uid) {
+      snprintf(out, size, "%.32s", (const char *)block + 12);
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool canonical(const char *name, char *out, size_t size)
+{
+  long spare = 0;
+
+  return _swix(OS_FSControl, _INR(0, 5) | _OUT(5), 37L, name, out, 0L, 0L, (long)size,
+               &spare) == NULL && spare > 0;
+}
+
+/* Whether the caller may share folder (canonical): an administrator any;
+ * anyone else their Home (<UnixFS$/home>.<name>) or inside it.  The
+ * caller's account name into owner. */
+static _kernel_oserror *may_share(const char *folder, char *owner, size_t size)
+{
+  uint32_t uid;
+  bool     admin = caller_ids(&uid);
+  char     home[300], canon[300];
+  size_t   n;
+
+  if (!account_name(uid, owner, size))
+    snprintf(owner, size, "#%u", (unsigned)uid);
+  if (admin)
+    return NULL;
+  snprintf(home, sizeof home, "<UnixFS$/home>.%s", owner);
+  if (!canonical(home, canon, sizeof canon))
+    return &not_yours;
+  n = strlen(canon);
+  if (strncasecmp(folder, canon, n) != 0 || (folder[n] != '\0' && folder[n] != '.'))
+    return &not_yours;
+  return NULL;
+}
+
+/* A folder named by someone, canonical, and a directory. */
+static _kernel_oserror *folder_of(const char *name, char *out, size_t size)
+{
+  long type = 0;
+
+  if (!canonical(name, out, size))
+    return &not_dir;
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0), 17L, out, &type) != NULL || (type != 2 && type != 3))
+    return &not_dir;
+  return NULL;
+}
+
+/* --- the jobs worker: the list's files, as root ----------------------------- */
+
+typedef _kernel_oserror *(*job_fn)(void *arg);
+
+typedef struct job {
+  job_fn              fn;
+  void               *arg;
+  _kernel_oserror    *e;
+  _kernel_oserror     error;
+  volatile uint32_t   done;
+  struct job         *next;
+} job_t;
+
+static mtx_t  queue_lock;
+static job_t *queue, **queue_tail = &queue;
+
+_kernel_oserror *sharefs_job(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  for (;;) {
+    job_t *j;
+    mtx_lock(&queue_lock);
+    if ((j = queue) != NULL && (queue = j->next) == NULL)
+      queue_tail = &queue;
+    mtx_unlock(&queue_lock);
+    if (j == NULL)
+      return NULL;
+    j->e = j->fn(j->arg);
+    if (j->e != NULL) {
+      j->error = *j->e;
+      j->e = &j->error;
+    }
+    __atomic_store_n(&j->done, 1u, __ATOMIC_RELEASE);
+    runtime_futex_wake(&j->done, 1);
+  }
+}
+
+static _kernel_oserror *as_root(job_fn fn, void *arg)
+{
+  static _kernel_oserror copy;
+  uint32_t               uid;
+  job_t                 *j;
+  bool                   failed;
+
+  (void)caller_ids(&uid);
+  if (uid == 0 || job_worker == 0)
+    return fn(arg);
+  if ((j = malloc(sizeof *j)) == NULL)
+    return &no_memory;
+  memset(j, 0, sizeof *j);
+  j->fn = fn;
+  j->arg = arg;
+  mtx_lock(&queue_lock);
+  *queue_tail = j;
+  queue_tail = &j->next;
+  mtx_unlock(&queue_lock);
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, job_worker);
+  while (__atomic_load_n(&j->done, __ATOMIC_ACQUIRE) == 0)
+    (void)runtime_futex_wait(&j->done, 0, 10000000);
+  failed = j->e != NULL;
+  if (failed)
+    copy = j->error;
+  free(j);
+  return failed ? &copy : NULL;
+}
+
+static char *read_file(const char *name)
+{
+  long  type = 0, length = 0;
+  char *text;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, name, &type, &length) != NULL ||
+      type != 1 || length < 0 || length > 65536)
+    return NULL;
+  if ((text = malloc((size_t)length + 1)) == NULL)
+    return NULL;
+  if (_swix(OS_File, _INR(0, 3), 16L, name, text, 0L) != NULL) {
+    free(text);
+    return NULL;
+  }
+  text[length] = '\0';
+  return text;
+}
+
+/* As root: the list and its keys read into list. */
+static _kernel_oserror *load_job(void *arg)
+{
+  shares_t *s = arg;
+  char     *text = read_file(SHARES_FILE), *keys;
+
+  shares_default(s);
+  if (text != NULL) {
+    unsigned bad = shares_parse(text, s);
+    if (bad != 0)
+      sfs_log(0, "%u line(s) of the shares list not understood", bad);
+    free(text);
+  }
+  /* Keys: "<name> <hex>" a line. */
+  if ((keys = read_file(KEYS_FILE)) != NULL) {
+    for (char *line = keys; *line != '\0';) {
+      char           name[SHARES_NAME];
+      unsigned       key;
+      size_t         n = strcspn(line, "\r\n");
+      char           save = line[n];
+      share_entry_t *e;
+      line[n] = '\0';
+      {
+        size_t len = strcspn(line, " ");
+        char  *end = NULL;
+        if (len > 0 && len < sizeof name && line[len] == ' ') {
+          memcpy(name, line, len);
+          name[len] = '\0';
+          key = (unsigned)strtoul(line + len + 1, &end, 16);
+          if (end != line + len + 1 && (e = shares_find(s, name)) != NULL && e->has_key)
+            e->key = key;
+        }
+      }
+      line[n] = save;
+      line += n;
+      while (*line == '\r' || *line == '\n')
+        line++;
+    }
+    free(keys);
+  }
+  return NULL;
+}
+
+/* As root: the list written, Shares readable by all (WR/r), Keys root's
+ * alone (WR/). */
+static _kernel_oserror *save_job(void *arg)
+{
+  const shares_t  *s = arg;
+  char            *text = malloc(16384);
+  size_t           n;
+  _kernel_oserror *e;
+
+  if (text == NULL)
+    return &no_memory;
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, SHARES_DIR, 0L);
+  if ((n = shares_format(s, true, text, 16384)) == 0) {
+    free(text);
+    return &full;
+  }
+  e = _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, SHARES_FILE, 0xFFFL, text, text + n);
+  if (e == NULL)
+    (void)_swix(OS_File, _INR(0, 1) | _IN(5), 4L, SHARES_FILE, 0x13L);
+  if (e == NULL) {
+    n = 0;
+    text[0] = '\0';
+    for (unsigned i = 0; i < s->count; i++)
+      if (s->share[i].has_key)
+        n += (size_t)snprintf(text + n, 16384 - n, "%s %08X\n", s->share[i].name,
+                              (unsigned)s->share[i].key);
+    /* Made empty and private before anything is written into it. */
+    e = _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, KEYS_FILE, 0xFFFL, text, text);
+    if (e == NULL)
+      e = _swix(OS_File, _INR(0, 1) | _IN(5), 4L, KEYS_FILE, 0x03L);
+    if (e == NULL && n > 0)
+      e = _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, KEYS_FILE, 0xFFFL, text, text + n);
+  }
+  free(text);
+  return e;
+}
+
+static _kernel_oserror *load_list(void)
+{
+  shares_t        *s = malloc(sizeof *s);
+  _kernel_oserror *e;
+
+  if (s == NULL)
+    return &no_memory;
+  if ((e = as_root(load_job, s)) == NULL) {
+    lock();
+    list = *s;
+    list_loaded = true;
+    rebuild();
+    unlock();
+  }
+  free(s);
+  return e;
+}
+
+/* The list changed (under the lock, in copy): written, and served. */
+static _kernel_oserror *commit(shares_t *copy)
+{
+  _kernel_oserror *e = as_root(save_job, copy);
+
+  if (e != NULL)
+    return e;
+  lock();
+  list = *copy;
+  rebuild();
+  unlock();
+  return NULL;
+}
+
+/* --- sockets and the network worker ---------------------------------------- */
+
+static void close_sockets(void)
+{
+  for (int i = 0; i < SFS_SOCKS; i++)
+    if (socks[i] >= 0) {
+      (void)_swix(Socket_Close, _IN(0), socks[i]);
+      socks[i] = -1;
+    }
+}
+
+static _kernel_oserror *open_sockets(void)
+{
+  static const uint16_t ports[SFS_SOCKS] = { SFS_PORT_FREEWAY, SFS_PORT_AUTH, SFS_PORT_RPC };
+
+  for (int i = 0; i < SFS_SOCKS; i++) {
+    uint8_t sa[16];
+    int     one = 1;
+    long    s = -1;
+    if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 2L, 0L, &s) != NULL) {
+      close_sockets();
+      return &no_sockets;
+    }
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_REUSEADDR, &one, 4L);
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_BROADCAST, &one, 4L);
+    (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one);
+    memset(sa, 0, sizeof sa);
+    sa[0] = 16;
+    sa[1] = 2;
+    sa[2] = (uint8_t)(ports[i] >> 8);
+    sa[3] = (uint8_t)ports[i];
+    socks[i] = s;
+    if (_swix(Socket_Bind, _INR(0, 2), s, sa, 16L) != NULL) {
+      sfs_log(0, "could not have UDP port %u", (unsigned)ports[i]);
+      close_sockets();
+      return &no_sockets;
+    }
+  }
+  return NULL;
+}
+
+static void drain(int which)
+{
+  static uint8_t buf[17000];
+
+  for (int n = 0; n < 64; n++) {
+    uint8_t  sa[16];
+    int      salen = 16;
+    long     got = 0;
+    uint32_t addr;
+    uint16_t port;
+
+    memset(sa, 0, sizeof sa);
+    if (_swix(Socket_Recvfrom, _INR(0, 5) | _OUT(0), socks[which], buf, (long)sizeof buf, 0L,
+              sa, &salen, &got) != NULL || got <= 0)
+      return;
+    datagrams++;
+    addr = (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7];
+    port = (uint16_t)(sa[2] << 8 | sa[3]);
+    if (which == SFS_SOCK_RPC) {
+      if (serving)
+        sfs_server_rpc(buf, (size_t)got, addr, port);
+    } else if (which == SFS_SOCK_AUTH) {
+      if (serving)
+        sfs_server_auth(buf, (size_t)got, addr, port);
+    } else {
+      sfs_freeway_t f;
+      if (sfs_freeway_parse(buf, (size_t)got, &f)) {
+        client_heard(&f, addr);
+        /* A machine just started asks who is there: answer. */
+        if (serving && (f.word0 & 0xFFFFu) == SFS_FW_STARTUP && list.discovery)
+          sfs_server_announce(SFS_FW_ANNOUNCE);
+      }
+    }
+  }
+}
+
+_kernel_oserror *sharefs_net(_kernel_swi_regs *r, void *pw)
+{
+  unsigned long last_tick = sfs_now_cs(), last_announce = 0;
+
+  (void)r;
+  (void)pw;
+  if (serving) {
+    sfs_server_announce(SFS_FW_STARTUP);
+    sfs_server_announce(SFS_FW_ANNOUNCE);
+    last_announce = sfs_now_cs();
+  }
+  while (__atomic_load_n(&net_stop, __ATOMIC_ACQUIRE) == 0) {
+    uint8_t  set[32];
+    int64_t  tv[2] = { 0, 500000 };
+    long     found = 0, most = 0;
+    unsigned long now;
+
+    memset(set, 0, sizeof set);
+    for (int i = 0; i < SFS_SOCKS; i++)
+      if (socks[i] >= 0 && socks[i] < 256) {
+        set[socks[i] >> 3] |= (uint8_t)(1u << (socks[i] & 7));
+        if (socks[i] + 1 > most)
+          most = socks[i] + 1;
+      }
+    if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), most, set, 0L, 0L, tv, &found) == NULL &&
+        found > 0)
+      for (int i = 0; i < SFS_SOCKS; i++)
+        if (socks[i] >= 0 && (set[socks[i] >> 3] >> (socks[i] & 7) & 1) != 0)
+          drain(i);
+    now = sfs_now_cs();
+    if (now - last_tick >= 100) {
+      sfs_server_tick();
+      last_tick = now;
+    }
+    if (serving && now - last_announce >= ANNOUNCE_CS) {
+      sfs_server_announce(SFS_FW_PERIODIC);
+      last_announce = now;
+    }
+  }
+  return NULL;
+}
+
+static _kernel_oserror *start_server(void)
+{
+  _kernel_oserror *e;
+
+  if (serving)
+    return NULL;
+  if (!list_loaded)
+    (void)load_list();
+  if ((e = open_sockets()) != NULL)
+    return e;
+  __atomic_store_n(&net_stop, 0u, __ATOMIC_RELEASE);
+  sfs_server_reset();
+  serving = true;
+  started = sfs_now_cs();
+  if ((e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, sharefs_net_entry, private_word,
+                 "ShareFS", -1L, &net_worker)) != NULL) {
+    net_worker = 0;
+    serving = false;
+    close_sockets();
+    return &no_worker;
+  }
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, net_worker);
+  sfs_log(0, "server started: %u share(s) on UDP 32770, 32771 and 49171", nlive);
+  return NULL;
+}
+
+static void stop_server(void)
+{
+  if (!serving && net_worker == 0)
+    return;
+  __atomic_store_n(&net_stop, 1u, __ATOMIC_RELEASE);
+  if (net_worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, net_worker);
+  net_worker = 0;
+  serving = false;
+  sfs_server_reset();
+  client_forget();
+  close_sockets();
+  sfs_log(0, "server stopped");
+}
+
+/* --- commands ---------------------------------------------------------------- */
+
+/* The words of a command tail (ended by any control character). */
+#define WORDS 12
+static int split(const char *args, char words[WORDS][300])
+{
+  int n = 0;
+
+  while (n < WORDS) {
+    size_t len = 0;
+    while (*args == ' ')
+      args++;
+    if ((unsigned char)*args < ' ')
+      break;
+    while ((unsigned char)*args > ' ') {
+      if (len < 299)
+        words[n][len++] = *args;
+      args++;
+    }
+    words[n++][len] = '\0';
+  }
+  return n;
+}
+
+static void say_share(const char *name, const char *path, uint32_t flags)
+{
+  printf("  %-16s %s%s%s%s\n", name, path, (flags & SFS_SHARE_READONLY) ? " (read only)" : "",
+         (flags & SFS_SHARE_PROTECTED) ? " (Access+)" : "",
+         (flags & SFS_SHARE_NOICON) ? " (not announced)" : "");
+}
+
+static _kernel_oserror *cmd_shares(void)
+{
+  sfs_share_t s;
+  unsigned    n = 0;
+
+  if (!list_loaded)
+    (void)load_list();
+  for (unsigned i = 0; sfs_share_at(i, &s); i++, n++)
+    say_share(s.name, s.path, s.flags);
+  if (n == 0)
+    printf("No shares\n");
+  return NULL;
+}
+
+/* The self-test's share, put in and taken out without the checks of who
+ * may share what (it runs from the * prompt as whoever is there). */
+void sharefs_test_share(const char *name, const char *path, uint32_t flags, bool add)
+{
+  lock();
+  for (unsigned i = 0; i < ntransient; i++)
+    if (strcasecmp(transient[i].name, name) == 0) {
+      memmove(&transient[i], &transient[i + 1], (ntransient - i - 1) * sizeof transient[0]);
+      ntransient--;
+      break;
+    }
+  if (add && ntransient < TRANSIENT_MOST) {
+    sfs_share_t *s = &transient[ntransient++];
+    memset(s, 0, sizeof *s);
+    snprintf(s->name, sizeof s->name, "%s", name);
+    snprintf(s->path, sizeof s->path, "%s", path);
+    s->flags = flags;
+  }
+  rebuild();
+  unlock();
+}
+
+static _kernel_oserror *cmd_share(const char *args)
+{
+  char             w[WORDS][300], canon[256], owner[SHARES_OWNER];
+  int              n = split(args, w);
+  sfs_share_t      s;
+  _kernel_oserror *e;
+  const char      *leaf;
+
+  if (n < 1)
+    return &share_syntax;
+  if ((e = folder_of(w[0], canon, sizeof canon)) != NULL ||
+      (e = may_share(canon, owner, sizeof owner)) != NULL)
+    return e;
+  memset(&s, 0, sizeof s);
+  snprintf(s.path, sizeof s.path, "%s", canon);
+  leaf = strrchr(canon, '.');
+  snprintf(s.name, sizeof s.name, "%s", leaf != NULL ? leaf + 1 : canon);
+  for (int i = 1; i < n; i++) {
+    if (strcasecmp(w[i], "-protected") == 0)
+      s.flags |= SFS_SHARE_PROTECTED;
+    else if (strcasecmp(w[i], "-readonly") == 0)
+      s.flags |= SFS_SHARE_READONLY;
+    else if (strcasecmp(w[i], "-cdrom") == 0)
+      s.flags |= SFS_SHARE_CDROM | SFS_SHARE_READONLY;
+    else if (strcasecmp(w[i], "-subdir") == 0)
+      s.flags |= SFS_SHARE_SUBDIR;
+    else if (strcasecmp(w[i], "-noicon") == 0)
+      s.flags |= SFS_SHARE_NOICON;
+    else if (strcasecmp(w[i], "-auth") == 0 && i + 1 < n)
+      s.pin = sfs_password_pin(w[++i]), s.flags |= SFS_SHARE_PROTECTED;
+    else if (w[i][0] != '-' && i == 1)
+      snprintf(s.name, sizeof s.name, "%s", w[i]);
+    else
+      return &share_syntax;
+  }
+  if (!shares_valid_name(s.name))
+    return &bad_name;
+  if ((s.flags & SFS_SHARE_PROTECTED) != 0 && s.pin == 0)
+    return &needs_key;
+  lock();
+  for (unsigned i = 0; i < ntransient; i++)
+    if (strcasecmp(transient[i].name, s.name) == 0) {
+      transient[i] = s;
+      rebuild();
+      unlock();
+      goto done;
+    }
+  if (ntransient >= TRANSIENT_MOST) {
+    unlock();
+    return &full;
+  }
+  transient[ntransient++] = s;
+  rebuild();
+  unlock();
+done:
+  sfs_log(0, "%s shared %s as %s", owner, s.path, s.name);
+  if (serving && (s.flags & SFS_SHARE_NOICON) == 0 && list.discovery)
+    sfs_server_announce(SFS_FW_ANNOUNCE);
+  return NULL;
+}
+
+static _kernel_oserror *unshare(const char *name)
+{
+  char owner[SHARES_OWNER];
+
+  lock();
+  for (unsigned i = 0; i < ntransient; i++)
+    if (strcasecmp(transient[i].name, name) == 0) {
+      char path[256];
+      snprintf(path, sizeof path, "%s", transient[i].path);
+      unlock();
+      if (may_share(path, owner, sizeof owner) != NULL)
+        return &not_yours;
+      lock();
+      for (unsigned j = 0; j < ntransient; j++)
+        if (strcasecmp(transient[j].name, name) == 0) {
+          memmove(&transient[j], &transient[j + 1], (ntransient - j - 1) * sizeof transient[0]);
+          ntransient--;
+          break;
+        }
+      rebuild();
+      unlock();
+      sfs_log(0, "%s stopped sharing %s", owner, name);
+      return NULL;
+    }
+  unlock();
+  return &no_share;
+}
+
+static _kernel_oserror *cmd_sharefs(const char *args)
+{
+  char w[WORDS][300];
+  int  n = split(args, w);
+
+  if (n == 0 || strcasecmp(w[0], "Status") == 0) {
+    heard_t h;
+    unsigned discs = 0;
+    for (unsigned i = 0; client_heard_at(i, &h); i++)
+      discs++;
+    if (!list_loaded)
+      (void)load_list();
+    printf("ShareFS server: %s", serving ? "on" : "off");
+    if (serving)
+      printf(" for %lu s, %lu datagram(s), %u handle(s) open",
+             (sfs_now_cs() - started) / 100, datagrams, sfs_server_handles());
+    printf("\nAt boot: %s; discovery (Freeway): %s\n", list.server[SHARES_SHAREFS] ? "on" : "off",
+           list.discovery ? "on" : "off");
+    printf("Discs heard on the network: %u (*ShareFS Discs)\nShares:\n", discs);
+    return cmd_shares();
+  }
+  if (strcasecmp(w[0], "Discs") == 0) {
+    heard_t h;
+    unsigned i;
+    for (i = 0; client_heard_at(i, &h); i++)
+      printf("  %-20s %u.%u.%u.%u%s%s\n", h.name, (unsigned)(h.addr >> 24),
+             (unsigned)(h.addr >> 16 & 255), (unsigned)(h.addr >> 8 & 255),
+             (unsigned)(h.addr & 255), h.description[0] != '\0' ? "  " : "", h.description);
+    if (i == 0)
+      printf(serving ? "No discs heard yet\n" : "Nothing heard: ShareFS is off (*ShareFS Start)\n");
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Boot") == 0) {
+    (void)load_list();
+    if (list.server[SHARES_SHAREFS])
+      return start_server();
+    sfs_log(0, "off at boot (the File sharing page, or *FileShare Server ShareFS On)");
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Start") == 0 || strcasecmp(w[0], "Stop") == 0) {
+    if (!caller_admin())
+      return &not_admin;
+    if (strcasecmp(w[0], "Start") == 0)
+      return start_server();
+    stop_server();
+    return NULL;
+  }
+  return &sfs_syntax;
+}
+
+static _kernel_oserror *cmd_fileshare(const char *args)
+{
+  char             w[WORDS][300];
+  int              n = split(args, w);
+  shares_t        *copy;
+  _kernel_oserror *e = NULL;
+
+  if (!list_loaded)
+    (void)load_list();
+  if (n == 0 || strcasecmp(w[0], "List") == 0) {
+    char *text = malloc(16384);
+    if (text == NULL)
+      return &no_memory;
+    lock();
+    if (shares_format(&list, true, text, 16384) == 0)
+      text[0] = '\0';
+    unlock();
+    printf("%s", text);
+    free(text);
+    return NULL;
+  }
+  if ((copy = malloc(sizeof *copy)) == NULL)
+    return &no_memory;
+  lock();
+  *copy = list;
+  unlock();
+  if (strcasecmp(w[0], "Server") == 0 && n == 3) {
+    bool on = strcasecmp(w[2], "On") == 0;
+    int  which = -1;
+    for (int i = 0; i < SHARES_SERVERS; i++)
+      if (strcasecmp(w[1], shares_server_name((shares_server_t)i)) == 0)
+        which = i;
+    if (!caller_admin())
+      e = &not_admin;
+    else if (which < 0 || (!on && strcasecmp(w[2], "Off") != 0))
+      e = &fs_syntax;
+    else if (which != SHARES_SHAREFS)
+      e = &not_yet;
+    else {
+      copy->server[which] = on;
+      if ((e = commit(copy)) == NULL) {
+        sfs_log(0, "ShareFS server set %s", on ? "on" : "off");
+        if (on)
+          e = start_server();
+        else
+          stop_server();
+      }
+    }
+  } else if (strcasecmp(w[0], "Discovery") == 0 && n == 2) {
+    if (!caller_admin())
+      e = &not_admin;
+    else {
+      copy->discovery = strcasecmp(w[1], "On") == 0;
+      e = commit(copy);
+      if (e == NULL && copy->discovery && serving)
+        sfs_server_announce(SFS_FW_ANNOUNCE);
+    }
+  } else if (strcasecmp(w[0], "Remove") == 0 && n == 2) {
+    share_entry_t *s = shares_find(copy, w[1]);
+    char           owner[SHARES_OWNER];
+    if (s == NULL)
+      e = unshare(w[1]);                 /* perhaps a *Share one */
+    else if (!caller_admin() && (may_share(s->folder, owner, sizeof owner) != NULL ||
+                                 strcmp(owner, s->owner) != 0))
+      e = &not_yours;
+    else {
+      (void)shares_remove(copy, w[1]);
+      if ((e = commit(copy)) == NULL)
+        sfs_log(0, "share %s removed", w[1]);
+    }
+  } else if (strcasecmp(w[0], "Add") == 0 && n >= 3) {
+    share_entry_t  s, *old;
+    char           key_text[64] = "";
+    memset(&s, 0, sizeof s);
+    snprintf(s.who, sizeof s.who, "everyone");
+    for (int i = 3; i < n && e == NULL; i++) {
+      if (strcasecmp(w[i], "-ReadOnly") == 0)
+        s.readonly = true;
+      else if (strcasecmp(w[i], "-Hidden") == 0)
+        s.hidden = true;
+      else if (strcasecmp(w[i], "-Who") == 0 && i + 1 < n)
+        snprintf(s.who, sizeof s.who, "%s", w[++i]);
+      else if (strcasecmp(w[i], "-Key") == 0 && i + 1 < n)
+        snprintf(key_text, sizeof key_text, "%s", w[++i]);
+      else
+        e = &fs_syntax;
+    }
+    if (e == NULL && !shares_valid_name(w[1]))
+      e = &bad_name;
+    if (e == NULL)
+      e = folder_of(w[2], s.folder, sizeof s.folder);
+    if (e == NULL)
+      e = may_share(s.folder, s.owner, sizeof s.owner);
+    if (e == NULL && (old = shares_find(copy, w[1])) != NULL && !caller_admin() &&
+        strcmp(old->owner, s.owner) != 0)
+      e = &not_yours;
+    if (e == NULL) {
+      snprintf(s.name, sizeof s.name, "%s", w[1]);
+      if (key_text[0] != '\0') {
+        s.has_key = true;
+        s.key = sfs_password_pin(key_text);
+      } else if ((old = shares_find(copy, w[1])) != NULL && old->has_key) {
+        s.has_key = true;                /* edited without a new key: the old one */
+        s.key = old->key;
+      }
+      if (strcasecmp(s.who, "accessplus") == 0 && !s.has_key)
+        e = &needs_key;
+    }
+    if (e == NULL) {
+      if ((old = shares_find(copy, w[1])) != NULL)
+        *old = s;
+      else if (copy->count >= SHARES_MOST)
+        e = &full;
+      else
+        copy->share[copy->count++] = s;
+    }
+    if (e == NULL && (e = commit(copy)) == NULL) {
+      sfs_log(0, "%s shares %s as %s (%s, %s)", s.owner, s.folder, s.name,
+              s.readonly ? "read only" : "read and write", s.who);
+      if (serving && list.discovery && !s.hidden)
+        sfs_server_announce(SFS_FW_ANNOUNCE);
+    }
+    memset(key_text, 0, sizeof key_text);
+  } else
+    e = &fs_syntax;
+  free(copy);
+  return e;
+}
+
+_kernel_oserror *sharefs_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  char w[WORDS][300];
+
+  (void)argc;
+  (void)pw;
+  switch (cmd_no) {
+  case CMD_Share:
+    return cmd_share(args);
+  case CMD_UnShare:
+    if (split(args, w) != 1)
+      return &share_syntax;
+    return unshare(w[0]);
+  case CMD_Shares:
+    return cmd_shares();
+  case CMD_ShareFS:
+    return cmd_sharefs(args);
+  case CMD_FileShare:
+    return cmd_fileshare(args);
+  }
+  return NULL;
+}
+
+/* --- SWIs ------------------------------------------------------------------- */
+
+_kernel_oserror *sharefs_swi(int number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (number) {
+  case 0:                                      /* CreateShare */ {
+    char             args[600];
+    const char      *name = (const char *)r->r[1], *path = (const char *)r->r[2];
+    uint32_t         flags = (uint32_t)r->r[0];
+    _kernel_oserror *e;
+    snprintf(args, sizeof args, "%s %s%s%s%s%s", path != NULL ? path : "",
+             name != NULL ? name : "", (flags & SFS_SHARE_READONLY) ? " -readonly" : "",
+             (flags & SFS_SHARE_NOICON) ? " -noicon" : "", (flags & SFS_SHARE_SUBDIR) ? " -subdir" : "",
+             (flags & SFS_SHARE_CDROM) ? " -cdrom" : "");
+    if ((e = cmd_share(args)) != NULL)
+      return e;
+    if ((flags & SFS_SHARE_PROTECTED) != 0 && name != NULL) {
+      lock();
+      for (unsigned i = 0; i < ntransient; i++)
+        if (strcasecmp(transient[i].name, name) == 0) {
+          transient[i].flags |= SFS_SHARE_PROTECTED;
+          transient[i].pin = (uint32_t)r->r[3];
+        }
+      rebuild();
+      unlock();
+    }
+    return NULL;
+  }
+  case 1:                                      /* StopShare */
+    return unshare((const char *)r->r[1]);
+  case 2:                                      /* EnumerateShares */ {
+    unsigned at = (unsigned)r->r[4];
+    sfs_share_t s;
+    if (!list_loaded)
+      (void)load_list();
+    if (at >= LIVE_MOST || !sfs_share_at(at, &s)) {
+      r->r[4] = -1;
+      return NULL;
+    }
+    enumerated[at] = s;
+    r->r[1] = (long)enumerated[at].name;
+    r->r[2] = (long)enumerated[at].path;
+    r->r[3] = (long)s.flags;
+    r->r[4] = (long)(at + 1);
+    return NULL;
+  }
+  case 3:                                      /* SelfTest */
+    r->r[0] = (long)sharefs_selftest(serving);
+    return NULL;
+  }
+  return NULL;
+}
+
+/* --- the module --------------------------------------------------------------- */
+
+_kernel_oserror *sharefs_init(const char *tail, int podule_base, void *pw)
+{
+  (void)tail;
+  (void)podule_base;
+  private_word = pw;
+  mtx_init(&queue_lock, mtx_plain);
+  shares_default(&list);
+  resourcefiles_register(Resources());
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, sharefs_job_entry, pw, "ShareFS jobs", -1L,
+            &job_worker) != NULL)
+    job_worker = 0;
+  return NULL;
+}
+
+_kernel_oserror *sharefs_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  stop_server();
+  if (job_worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, job_worker);
+  job_worker = 0;
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void sharefs_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service_number, r, Resources());
+}

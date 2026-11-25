@@ -1,0 +1,1381 @@
+/*
+ * Copyright 2026 Andrew Timmins
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* server.c: ShareFS's server half, the answers to other machines' file
+ * requests on port 49171 and their Access+ log-ons on 32771.
+ *
+ * From sharefs-server's ops.c, accessplus.c and broadcast.c (riscos-
+ * access-server, Andrew Timmins; Apache 2.0 for RiscOS-64 since
+ * 25/11/2026, LICENSE).  The protocol, its packets and their order are
+ * his; what changed for RiscOS-64:
+ *
+ *   - The files are FileSwitch's (sfs_fs_*, c.fsriscos), so a name on
+ *     the wire is a RISC OS name as it is (no ,xxx suffixes, no
+ *     translation of '/' or spaces), and the filetype, date and
+ *     attributes are the file's own load and exec addresses and
+ *     attributes: RSETINFO sets them, nothing guesses them.
+ *   - A name is refused unless every part of it is a plain leaf name: no
+ *     FileSwitch specials ($ & @ ^ % \), no wildcards, no system
+ *     variables (<...>), no filing system or disc names (:), so nothing
+ *     outside a share can be named.
+ *   - Read-only shares refuse every change (EROFS) and show no W
+ *     attributes; protected shares answer only those who have given
+ *     their key by Access+ (as before), for 10 minutes after the last use.
+ *   - Every datagram keeps within one Ethernet frame, but the quick read
+ *     (B RREAD, up to 8 KB, as Acorn's clients ask), which the Internet
+ *     module sends in fragments: catalogue pages are cut at about 1400
+ *     bytes, and a write asks for 1024 bytes at a time.
+ *   - Every first contact from an address, every Access+ log-on or
+ *     refusal and every change (create, delete, rename, attributes,
+ *     filetype) goes on the serial line (boot-shows-everything).
+ *
+ * One thread only (the module's worker) calls these; nothing here locks. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "sfs.h"
+
+#define HANDLES        256u
+#define PENDING        32u
+#define AUTHS          64u
+#define CLIENTS        64u
+#define DEAD           60u           /* the protocol's handle table is 240 bytes */
+#define NAME_MOST      512u
+#define DIR_MOST       4096u         /* entries cached per open directory */
+#define READ_CHUNK     1024u         /* a D packet's data, the A RREAD stream */
+#define WRITE_CHUNK    1024u         /* a w packet's request: one frame each way */
+#define QUICK_MOST     8192u         /* B RREAD, Acorn's QUICKSIZE */
+#define PAGE_MOST      1400u         /* catalogue entries in one datagram */
+#define AUTH_CS        60000ul       /* Access+ log-on lasts 10 minutes from last use */
+#define PENDING_CS     3000ul        /* a transfer waiting 30 s is forgotten */
+#define RENAME_CS      500ul
+#define CLIENT_CS      60000ul       /* first contact again after 10 minutes quiet */
+
+typedef struct {
+  char     name[NAME_MOST];
+  sfs_obj_t obj;
+} dirent_t;
+
+typedef struct {
+  bool       used, dir, readonly;
+  uint32_t   id;
+  sfs_file_t file;
+  char       name[NAME_MOST];        /* the FileSwitch name */
+  char       share[64];
+  uint32_t   seq;
+  uint32_t   addr;
+  uint16_t   port;
+  dirent_t  *entries;
+  size_t     count;
+} handle_t;
+
+typedef struct {
+  bool          used, write;
+  int           state;               /* reads: 0 waiting for a data ack, 1 for a status ack */
+  uint32_t      id, start, at, end;
+  uint8_t       rid[3];
+  uint32_t      addr;
+  uint16_t      port;
+  unsigned long since;
+} pending_t;
+
+typedef struct {
+  bool          used;
+  uint32_t      addr;
+  char          share[64];
+  unsigned long until;
+} auth_t;
+
+typedef struct {
+  uint32_t      addr;
+  unsigned long last;
+} client_t;
+
+static handle_t  handles[HANDLES];
+static pending_t pending[PENDING];
+static auth_t    auths[AUTHS];
+static client_t  clients[CLIENTS];
+static uint32_t  dead[DEAD];
+static unsigned  ndead;
+static uint32_t  next_id = 1;
+
+static struct {
+  bool          active;
+  uint8_t       rid[3];
+  uint32_t      expected;
+  char          from[NAME_MOST];
+  char          share[64];
+  uint32_t      addr;
+  uint16_t      port;
+  unsigned long since;
+} renaming;
+
+static char *dotted(uint32_t a, char buf[16])
+{
+  snprintf(buf, 16, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16 & 255),
+           (unsigned)(a >> 8 & 255), (unsigned)(a & 255));
+  return buf;
+}
+
+/* --- replies ------------------------------------------------------------------- */
+
+static void send_error(const uint8_t rid[3], int code, uint32_t addr, uint16_t port)
+{
+  uint8_t pkt[8] = { 'E', rid[0], rid[1], rid[2], (uint8_t)code, 0, 0, 0 };
+
+  sfs_send(SFS_SOCK_RPC, pkt, sizeof pkt, addr, port);
+}
+
+static void send_reply(const uint8_t rid[3], const void *data, size_t len, uint32_t addr,
+                       uint16_t port)
+{
+  uint8_t pkt[4 + 512];
+
+  if (len > sizeof pkt - 4)
+    len = sizeof pkt - 4;
+  pkt[0] = 'R';
+  memcpy(pkt + 1, rid, 3);
+  if (len != 0)
+    memcpy(pkt + 4, data, len);
+  sfs_send(SFS_SOCK_RPC, pkt, 4 + len, addr, port);
+}
+
+static void send_data(const uint8_t rid[3], uint32_t rel, const void *data, size_t len,
+                      uint32_t addr, uint16_t port)
+{
+  uint8_t pkt[8 + READ_CHUNK];
+
+  if (len > READ_CHUNK)
+    len = READ_CHUNK;
+  pkt[0] = 'D';
+  memcpy(pkt + 1, rid, 3);
+  sfs_put32(pkt + 4, rel);
+  if (len != 0)
+    memcpy(pkt + 8, data, len);
+  sfs_send(SFS_SOCK_RPC, pkt, 8 + len, addr, port);
+}
+
+static void send_want(const uint8_t rid[3], uint32_t rel, uint32_t rel_end, uint32_t addr,
+                      uint16_t port)
+{
+  uint8_t pkt[16] = { 'w', rid[0], rid[1], rid[2] };
+
+  sfs_put32(pkt + 4, rel);
+  sfs_put32(pkt + 8, 0);
+  sfs_put32(pkt + 12, rel_end);
+  sfs_send(SFS_SOCK_RPC, pkt, sizeof pkt, addr, port);
+}
+
+static void send_desc(const uint8_t rid[3], const sfs_obj_t *o, bool with_handle, uint32_t id,
+                      uint32_t addr, uint16_t port)
+{
+  uint8_t reply[24];
+
+  sfs_filedesc(reply, o);
+  sfs_put32(reply + 20, id);
+  send_reply(rid, reply, with_handle ? 24 : 20, addr, port);
+}
+
+/* --- names ------------------------------------------------------------------------ */
+
+/* Whether one leaf of a wire name is a plain RISC OS leaf name. */
+bool sfs_plain_leaf(const char *s, size_t n)
+{
+  if (n == 0 || n > 255)
+    return false;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c <= ' ' || c == 127 || strchr(":*#$&@^%\\<>|\"", c) != NULL)
+      return false;
+  }
+  return true;
+}
+
+typedef struct {
+  sfs_share_t share;
+  char        name[NAME_MOST];       /* the FileSwitch name */
+  bool        root;                  /* the share itself */
+} resolved_t;
+
+/* A wire name ("Share.Dir.File") to a share and a FileSwitch name; an
+ * SFS_E number if it names nothing that may be named, or the share is
+ * protected and addr has not given its key. */
+static bool auth_check(uint32_t addr, const char *share);
+
+static int resolve(const char *wire, uint32_t addr, resolved_t *r)
+{
+  const char *dot = strchr(wire, '.'), *rest = dot != NULL ? dot + 1 : "";
+  size_t      share_len = dot != NULL ? (size_t)(dot - wire) : strlen(wire);
+
+  if (strlen(wire) >= NAME_MOST - 64)
+    return SFS_EINVAL;
+  if (!sfs_share_find(wire, share_len, &r->share))
+    return SFS_ENOENT;
+  if ((r->share.flags & SFS_SHARE_PROTECTED) != 0 && !auth_check(addr, r->share.name))
+    return SFS_EACCES;
+  for (const char *p = rest; *p != '\0';) {
+    const char *end = strchr(p, '.');
+    size_t      n = end != NULL ? (size_t)(end - p) : strlen(p);
+    if (!sfs_plain_leaf(p, n))
+      return SFS_EINVAL;
+    p += n;
+    if (*p == '.')
+      p++;
+  }
+  r->root = *rest == '\0';
+  if (r->root) {
+    if (strlen(r->share.path) >= sizeof r->name)
+      return SFS_EINVAL;
+    strcpy(r->name, r->share.path);
+  } else if (!sfs_fs_join(r->share.path, rest, r->name, sizeof r->name))
+    return SFS_EINVAL;
+  return 0;
+}
+
+/* What a client sees of an object in a read-only share: no W, no w. */
+static void shown(const resolved_t *r, sfs_obj_t *o)
+{
+  if ((r->share.flags & SFS_SHARE_READONLY) != 0)
+    o->attr &= ~0x22u;
+}
+
+/* A client that is not RISC OS (libsfs's, sharefs-server's peers) names a
+ * file's type as a ",xxx" suffix (Doc.Plans.FileSharing 3): taken off the
+ * last leaf of name, its type into *type.  Only where the name with the
+ * suffix is not there itself, so a RISC OS file whose name has a comma
+ * is still found. */
+static bool type_suffix(char *name, uint32_t *type)
+{
+  size_t n = strlen(name);
+  char  *end;
+
+  if (n < 5 || name[n - 4] != ',' || name[n - 5] == '.')
+    return false;
+  *type = (uint32_t)strtoul(name + n - 3, &end, 16);
+  if (*end != '\0')
+    return false;
+  for (const char *c = name + n - 3; *c != '\0'; c++)
+    if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f') || (*c >= 'A' && *c <= 'F')))
+      return false;
+  name[n - 4] = '\0';
+  return true;
+}
+
+/* An object by name, or, if it is not there and its name has a ,xxx
+ * suffix, by the name without it (r->name changed to that). */
+static int find(resolved_t *r, sfs_obj_t *o)
+{
+  int      e = sfs_fs_info(r->name, o);
+  char     plain[NAME_MOST];
+  uint32_t type;
+
+  if (e != 0 || o->type != 0)
+    return e;
+  strcpy(plain, r->name);
+  if (type_suffix(plain, &type) && sfs_fs_info(plain, o) == 0 && o->type != 0)
+    strcpy(r->name, plain);
+  return 0;
+}
+
+/* --- clients and Access+ ------------------------------------------------------- */
+
+static void heard(uint32_t addr)
+{
+  unsigned long now = sfs_now_cs();
+  client_t     *oldest = &clients[0];
+  char          a[16];
+
+  for (unsigned i = 0; i < CLIENTS; i++) {
+    if (clients[i].addr == addr) {
+      if (now - clients[i].last >= CLIENT_CS)
+        sfs_log(0, "%s connected", dotted(addr, a));
+      clients[i].last = now;
+      return;
+    }
+    if (clients[i].addr == 0 || clients[i].last < oldest->last)
+      oldest = &clients[i];
+  }
+  oldest->addr = addr;
+  oldest->last = now;
+  sfs_log(0, "%s connected", dotted(addr, a));
+}
+
+static bool auth_check(uint32_t addr, const char *share)
+{
+  unsigned long now = sfs_now_cs();
+
+  for (unsigned i = 0; i < AUTHS; i++)
+    if (auths[i].used && auths[i].addr == addr && strcasecmp(auths[i].share, share) == 0) {
+      if ((long)(auths[i].until - now) <= 0)
+        return false;
+      auths[i].until = now + AUTH_CS;
+      return true;
+    }
+  return false;
+}
+
+static void auth_add(uint32_t addr, const char *share)
+{
+  auth_t *slot = NULL;
+  char    a[16];
+
+  for (unsigned i = 0; i < AUTHS; i++)
+    if (auths[i].used && auths[i].addr == addr && strcasecmp(auths[i].share, share) == 0) {
+      auths[i].until = sfs_now_cs() + AUTH_CS;
+      return;
+    } else if (!auths[i].used && slot == NULL)
+      slot = &auths[i];
+  if (slot == NULL)
+    slot = &auths[0];
+  slot->used = true;
+  slot->addr = addr;
+  snprintf(slot->share, sizeof slot->share, "%s", share);
+  slot->until = sfs_now_cs() + AUTH_CS;
+  sfs_log(0, "%s logged on to %s by Access+", dotted(addr, a), share);
+}
+
+void sfs_server_auth(const uint8_t *buf, size_t len, uint32_t addr, uint16_t port)
+{
+  uint32_t    type, key;
+  sfs_share_t s;
+  bool        any = false;
+  char        a[16];
+
+  if (len < 12)
+    return;
+  type = sfs_get32(buf);
+  if (type != SFS_FW_DISC_STARTUP || sfs_get32(buf + 4) != SFS_FW_DISC_STARTUP)
+    return;
+  key = sfs_get32(buf + 8);
+  for (unsigned i = 0; sfs_share_at(i, &s); i++) {
+    uint8_t reply[16 + 64 + 2];
+    size_t  n = strlen(s.name);
+
+    if ((s.flags & SFS_SHARE_PROTECTED) == 0 || s.pin != key || n > 64)
+      continue;
+    any = true;
+    auth_add(addr, s.name);
+    sfs_put32(reply, SFS_FW_DISC_PERIODIC);
+    sfs_put32(reply + 4, SFS_FW_DISC_STARTUP);
+    sfs_put32(reply + 8, 0x00010000u | (uint32_t)n);
+    sfs_put32(reply + 12, key);
+    memcpy(reply + 16, s.name, n);
+    reply[16 + n] = (uint8_t)s.flags;
+    reply[17 + n] = 0;
+    sfs_send(SFS_SOCK_AUTH, reply, 18 + n, addr, port);
+  }
+  if (!any)
+    sfs_log(0, "%s gave an Access+ key that opens no share", dotted(addr, a));
+}
+
+void sfs_server_announce(uint32_t minor)
+{
+  sfs_share_t s;
+  uint8_t     pkt[160];
+
+  for (unsigned i = 0; sfs_share_at(i, &s); i++) {
+    size_t n;
+    if ((s.flags & (SFS_SHARE_PROTECTED | SFS_SHARE_NOICON)) != 0)
+      continue;
+    if ((n = sfs_freeway_frame(pkt, sizeof pkt, SFS_FW_DISC << 16 | minor, s.name, "")) != 0)
+      sfs_send(SFS_SOCK_FREEWAY, pkt, n, 0xFFFFFFFFu, SFS_PORT_FREEWAY);
+  }
+}
+
+/* --- handles ------------------------------------------------------------------- */
+
+static void drop_entries(handle_t *h)
+{
+  free(h->entries);
+  h->entries = NULL;
+  h->count = 0;
+}
+
+static handle_t *handle_new(bool dir, sfs_file_t file, const resolved_t *r, uint32_t addr,
+                            uint16_t port)
+{
+  for (unsigned i = 0; i < HANDLES; i++)
+    if (!handles[i].used) {
+      handle_t *h = &handles[i];
+      memset(h, 0, sizeof *h);
+      h->used = true;
+      h->dir = dir;
+      h->file = file;
+      h->readonly = (r->share.flags & SFS_SHARE_READONLY) != 0;
+      h->id = next_id++;
+      if (next_id == 0 || next_id == 0xFFFFFFFFu)
+        next_id = 1;
+      snprintf(h->name, sizeof h->name, "%s", r->name);
+      snprintf(h->share, sizeof h->share, "%s", r->share.name);
+      h->addr = addr;
+      h->port = port;
+      return h;
+    }
+  return NULL;
+}
+
+static handle_t *handle_find(uint32_t id)
+{
+  for (unsigned i = 0; i < HANDLES; i++)
+    if (handles[i].used && handles[i].id == id)
+      return &handles[i];
+  return NULL;
+}
+
+/* A handle that is addr:port's own (sharefs-server's get_for_client). */
+static handle_t *handle_of(uint32_t id, uint32_t addr, uint16_t port)
+{
+  handle_t *h = handle_find(id);
+
+  return h != NULL && h->addr == addr && h->port == port ? h : NULL;
+}
+
+static void handle_close(handle_t *h, bool died)
+{
+  if (!h->dir)
+    (void)sfs_fs_close(h->file);
+  drop_entries(h);
+  if (died && ndead < DEAD)
+    dead[ndead++] = h->id;
+  for (unsigned i = 0; i < PENDING; i++)
+    if (pending[i].used && pending[i].id == h->id)
+      pending[i].used = false;
+  h->used = false;
+}
+
+unsigned sfs_server_handles(void)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < HANDLES; i++)
+    n += handles[i].used;
+  return n;
+}
+
+void sfs_server_reset(void)
+{
+  for (unsigned i = 0; i < HANDLES; i++)
+    if (handles[i].used)
+      handle_close(&handles[i], false);
+  memset(pending, 0, sizeof pending);
+  memset(auths, 0, sizeof auths);
+  memset(clients, 0, sizeof clients);
+  memset(&renaming, 0, sizeof renaming);
+  ndead = 0;
+}
+
+/* --- directories ---------------------------------------------------------------- */
+
+typedef struct {
+  handle_t *h;
+  size_t    room;
+  bool      readonly;
+} listing_t;
+
+static bool add_entry(void *ctx, const char *name, const sfs_obj_t *o)
+{
+  listing_t *l = ctx;
+  handle_t  *h = l->h;
+
+  if (h->count >= DIR_MOST)
+    return false;
+  if (h->count == l->room) {
+    size_t    room = l->room == 0 ? 64 : l->room * 2;
+    dirent_t *more = realloc(h->entries, room * sizeof *more);
+    if (more == NULL)
+      return false;
+    h->entries = more;
+    l->room = room;
+  }
+  snprintf(h->entries[h->count].name, NAME_MOST, "%s", name);
+  h->entries[h->count].obj = *o;
+  if (l->readonly)
+    h->entries[h->count].obj.attr &= ~0x22u;
+  h->count++;
+  return true;
+}
+
+static int by_name(const void *a, const void *b)
+{
+  return strcasecmp(((const dirent_t *)a)->name, ((const dirent_t *)b)->name);
+}
+
+static void list_directory(handle_t *h)
+{
+  listing_t l = { h, 0, h->readonly };
+
+  drop_entries(h);
+  (void)sfs_fs_enumerate(h->name, add_entry, &l);
+  if (h->count > 1)
+    qsort(h->entries, h->count, sizeof h->entries[0], by_name);
+}
+
+static size_t page(const handle_t *h, size_t from, uint8_t *out, size_t room)
+{
+  size_t at = 0;
+
+  for (size_t i = from; i < h->count; i++) {
+    size_t n = sfs_dir_entry(out + at, room - at, h->entries[i].name, &h->entries[i].obj);
+    if (n == 0)
+      break;
+    at += n;
+  }
+  return at;
+}
+
+static void send_catalogue(const uint8_t rid[3], const handle_t *h, uint32_t addr,
+                           uint16_t port)
+{
+  uint8_t entries[PAGE_MOST], pkt[PAGE_MOST + 64];
+  size_t  n = page(h, 0, entries, sizeof entries);
+  size_t  len = sfs_sb_catalogue(pkt, sizeof pkt, rid, h->id, entries, n);
+
+  if (len != 0)
+    sfs_send(SFS_SOCK_RPC, pkt, len, addr, port);
+}
+
+static void send_readdir(const uint8_t rid[3], const handle_t *h, size_t from, uint32_t addr,
+                         uint16_t port)
+{
+  uint8_t entries[PAGE_MOST], pkt[PAGE_MOST + 64];
+  size_t  n = page(h, from, entries, sizeof entries);
+  size_t  len = sfs_sb_readdir(pkt, sizeof pkt, rid, entries, n);
+
+  if (len != 0)
+    sfs_send(SFS_SOCK_RPC, pkt, len, addr, port);
+}
+
+/* --- transfers ------------------------------------------------------------------- */
+
+static pending_t *pending_find(const uint8_t rid[3], bool write)
+{
+  for (unsigned i = 0; i < PENDING; i++)
+    if (pending[i].used && pending[i].write == write && memcmp(pending[i].rid, rid, 3) == 0)
+      return &pending[i];
+  return NULL;
+}
+
+static pending_t *pending_new(void)
+{
+  for (unsigned i = 0; i < PENDING; i++)
+    if (!pending[i].used) {
+      memset(&pending[i], 0, sizeof pending[i]);
+      pending[i].used = true;
+      pending[i].since = sfs_now_cs();
+      return &pending[i];
+    }
+  return NULL;
+}
+
+void sfs_server_tick(void)
+{
+  unsigned long now = sfs_now_cs();
+
+  for (unsigned i = 0; i < PENDING; i++)
+    if (pending[i].used && now - pending[i].since > PENDING_CS)
+      pending[i].used = false;
+  for (unsigned i = 0; i < AUTHS; i++)
+    if (auths[i].used && (long)(auths[i].until - now) <= 0)
+      auths[i].used = false;
+  if (renaming.active && now - renaming.since > RENAME_CS) {
+    send_error(renaming.rid, SFS_EBUSY, renaming.addr, renaming.port);
+    renaming.active = false;
+  }
+}
+
+/* The first chunk of an A RREAD, the rest by the client's r packets. */
+static void read_start(const uint8_t rid[3], handle_t *h, uint32_t offset, uint32_t amount,
+                       uint32_t addr, uint16_t port)
+{
+  pending_t *pr;
+  uint8_t    data[READ_CHUNK];
+  size_t     n = 0;
+  int        e;
+
+  if (h->dir) {
+    send_error(rid, SFS_EBADF, addr, port);
+    return;
+  }
+  if ((pr = pending_new()) == NULL) {
+    send_error(rid, SFS_EMFILE, addr, port);
+    return;
+  }
+  pr->id = h->id;
+  pr->start = pr->at = offset;
+  pr->end = offset + amount;
+  memcpy(pr->rid, rid, 3);
+  pr->addr = addr;
+  pr->port = port;
+  if ((e = sfs_fs_read(h->file, offset, data, amount < READ_CHUNK ? amount : READ_CHUNK,
+                       &n)) != 0) {
+    pr->used = false;
+    send_error(rid, e, addr, port);
+    return;
+  }
+  send_data(rid, 0, data, n, addr, port);
+  pr->at += (uint32_t)n;
+  h->seq = pr->at;
+  if (pr->at >= pr->end || n == 0) {
+    uint8_t reply[8];
+    sfs_put32(reply, pr->at - pr->start);
+    sfs_put32(reply + 4, pr->at);
+    send_reply(rid, reply, 8, addr, port);
+    pr->used = false;
+  }
+}
+
+static void read_ack(const uint8_t *buf, size_t len, uint32_t addr, uint16_t port)
+{
+  pending_t *pr = pending_find(buf + 1, false);
+  handle_t  *h;
+
+  if (pr == NULL)
+    return;
+  if ((h = handle_find(pr->id)) == NULL || h->dir) {
+    pr->used = false;
+    return;
+  }
+  pr->since = sfs_now_cs();
+  if (pr->state == 0) {
+    send_data(pr->rid, pr->at - pr->start, NULL, 0, addr, port);   /* the status */
+    if (pr->at >= pr->end) {
+      uint8_t reply[8];
+      sfs_put32(reply, pr->end - pr->start);
+      sfs_put32(reply + 4, pr->end);
+      send_reply(pr->rid, reply, 8, addr, port);
+      pr->used = false;
+    } else
+      pr->state = 1;
+  } else {
+    uint32_t next, end, amount;
+    uint8_t  data[READ_CHUNK];
+    size_t   n = 0;
+
+    if (len < 12) {
+      pr->used = false;
+      return;
+    }
+    next = pr->start + sfs_get32(buf + 4);
+    end = pr->start + sfs_get32(buf + 8);
+    if (next >= pr->end || end <= next) {
+      pr->used = false;
+      return;
+    }
+    amount = end - next;
+    if (amount > READ_CHUNK)
+      amount = READ_CHUNK;
+    if (next + amount > pr->end)
+      amount = pr->end - next;
+    if (sfs_fs_read(h->file, next, data, amount, &n) != 0) {
+      pr->used = false;
+      return;
+    }
+    send_data(pr->rid, next - pr->start, data, n, addr, port);
+    pr->at = next + (uint32_t)n;
+    h->seq = pr->at;
+    pr->state = 0;
+  }
+}
+
+static void write_start(const uint8_t rid[3], handle_t *h, uint32_t offset, uint32_t amount,
+                        uint32_t addr, uint16_t port)
+{
+  pending_t *pw;
+
+  if (h->dir) {
+    send_error(rid, SFS_EBADF, addr, port);
+    return;
+  }
+  if (h->readonly) {
+    send_error(rid, SFS_EROFS, addr, port);
+    return;
+  }
+  if (amount == 0) {
+    send_reply(rid, NULL, 0, addr, port);
+    return;
+  }
+  if ((pw = pending_new()) == NULL) {
+    send_error(rid, SFS_ENOMEM, addr, port);
+    return;
+  }
+  pw->write = true;
+  pw->id = h->id;
+  pw->start = pw->at = offset;
+  pw->end = offset + amount;
+  memcpy(pw->rid, rid, 3);
+  pw->addr = addr;
+  pw->port = port;
+  send_want(rid, 0, amount < WRITE_CHUNK ? amount : WRITE_CHUNK, addr, port);
+}
+
+static void finish_rename(const uint8_t *name, size_t len, uint32_t addr)
+{
+  char       wire[NAME_MOST];
+  resolved_t to;
+  int        e;
+  char       a[16];
+
+  memcpy(wire, name, len);
+  wire[len] = '\0';
+  if (memchr(wire, 0, len) != NULL)
+    len = strlen(wire);
+  if ((e = resolve(wire, addr, &to)) != 0 || to.root)
+    e = e != 0 ? e : SFS_EINVAL;
+  else if ((to.share.flags & SFS_SHARE_READONLY) != 0)
+    e = SFS_EROFS;
+  else if ((e = sfs_fs_rename(renaming.from, to.name)) == 0)
+    sfs_log(0, "%s renamed %s to %s", dotted(addr, a), renaming.from, to.name);
+  if (e != 0)
+    send_error(renaming.rid, e, renaming.addr, renaming.port);
+  else
+    send_reply(renaming.rid, NULL, 0, renaming.addr, renaming.port);
+  renaming.active = false;
+}
+
+/* A 'd' packet: a write's data, or the new name of a rename. */
+static void data_in(const uint8_t *buf, size_t len, uint32_t addr, uint16_t port)
+{
+  const uint8_t *rid = buf + 1, *data = buf + 8;
+  uint32_t       rel = sfs_get32(buf + 4);
+  size_t         n = len - 8;
+  pending_t     *pw;
+  handle_t      *h;
+  int            e;
+
+  if (renaming.active && memcmp(renaming.rid, rid, 3) == 0) {
+    if (n == 0) {
+      send_want(rid, rel, renaming.expected, renaming.addr, renaming.port);
+      return;
+    }
+    if (rel != 0) {
+      send_error(rid, SFS_EINVAL, addr, port);
+      renaming.active = false;
+      return;
+    }
+    /* Some clients put a zero word in front of the name. */
+    if (n >= 4 && n == renaming.expected && data[0] == 0 && data[1] == 0 && data[2] == 0 &&
+        data[3] == 0) {
+      data += 4;
+      n -= 4;
+    }
+    if (n == 0 || n >= NAME_MOST - 64) {
+      send_error(rid, SFS_EINVAL, addr, port);
+      renaming.active = false;
+      return;
+    }
+    finish_rename(data, n, addr);
+    return;
+  }
+  if ((pw = pending_find(rid, true)) == NULL)
+    return;
+  pw->since = sfs_now_cs();
+  if (n == 0 || rel != pw->at - pw->start) {
+    /* Nothing, or not what was asked for next: ask again. */
+    uint32_t want = pw->end - pw->at < WRITE_CHUNK ? pw->end - pw->at : WRITE_CHUNK;
+    if (n == 0 || rel > pw->at - pw->start)
+      send_want(rid, pw->at - pw->start, pw->at - pw->start + want, pw->addr, pw->port);
+    return;
+  }
+  if ((h = handle_find(pw->id)) == NULL || h->dir) {
+    pw->used = false;
+    return;
+  }
+  if (n > pw->end - pw->at)
+    n = pw->end - pw->at;
+  if ((e = sfs_fs_write(h->file, pw->at, data, n)) != 0) {
+    send_error(pw->rid, e, pw->addr, pw->port);
+    pw->used = false;
+    return;
+  }
+  pw->at += (uint32_t)n;
+  h->seq = pw->at;
+  if (pw->at < pw->end) {
+    uint32_t rel_at = pw->at - pw->start;
+    uint32_t want = pw->end - pw->at < WRITE_CHUNK ? pw->end - pw->at : WRITE_CHUNK;
+    send_want(pw->rid, rel_at, rel_at + want, pw->addr, pw->port);
+  } else {
+    send_reply(pw->rid, NULL, 0, pw->addr, pw->port);
+    pw->used = false;
+  }
+}
+
+/* --- the requests ---------------------------------------------------------------- */
+
+/* Each directory from the share down to name's parent, made if missing
+ * (sharefs-server's mkpath for RCREATE). */
+static void make_parents(const resolved_t *r, const char *wire)
+{
+  const char *rest = strchr(wire, '.');
+  char        part[NAME_MOST], name[NAME_MOST];
+
+  if (rest == NULL)
+    return;
+  rest++;
+  for (const char *p = strchr(rest, '.'); p != NULL; p = strchr(p + 1, '.')) {
+    sfs_obj_t o;
+    size_t    n = (size_t)(p - rest);
+    if (n >= sizeof part)
+      return;
+    memcpy(part, rest, n);
+    part[n] = '\0';
+    if (!sfs_fs_join(r->share.path, part, name, sizeof name))
+      return;
+    if (sfs_fs_info(name, &o) == 0 && o.type == 0)
+      (void)sfs_fs_mkdir(name);
+  }
+}
+
+static void open_object(const uint8_t rid[3], uint32_t code, const char *path, uint32_t addr,
+                        uint16_t port)
+{
+  resolved_t r;
+  sfs_obj_t  o;
+  handle_t  *h;
+  int        e;
+
+  if ((e = resolve(path, addr, &r)) != 0 || (e = find(&r, &o)) != 0) {
+    send_error(rid, e, addr, port);
+    return;
+  }
+  if (o.type == 0) {
+    send_error(rid, SFS_ENOENT, addr, port);
+    return;
+  }
+  shown(&r, &o);
+  if (o.type == 2) {
+    if ((h = handle_new(true, 0, &r, addr, port)) == NULL) {
+      send_error(rid, SFS_EMFILE, addr, port);
+      return;
+    }
+  } else {
+    sfs_file_t f;
+    int        how = code == 0x02 && (r.share.flags & SFS_SHARE_READONLY) == 0 ? SFS_OPEN_UPDATE
+                                                                              : SFS_OPEN_READ;
+    if ((e = sfs_fs_open(r.name, how, &f)) != 0) {
+      send_error(rid, e, addr, port);
+      return;
+    }
+    if ((h = handle_new(false, f, &r, addr, port)) == NULL) {
+      (void)sfs_fs_close(f);
+      send_error(rid, SFS_EMFILE, addr, port);
+      return;
+    }
+  }
+  send_desc(rid, &o, true, h->id, addr, port);
+}
+
+/* An 'A' request: by name (0 to 9, &16) or by handle. */
+static void request_a(const uint8_t *buf, size_t len, uint32_t addr, uint16_t port)
+{
+  const uint8_t *rid = buf + 1;
+  uint32_t       code = sfs_get32(buf + 4), id = sfs_get32(buf + 8);
+  bool           named = code <= 0x09 || code == 0x16;
+  char           path[NAME_MOST];
+  resolved_t     r;
+  sfs_obj_t      o;
+  handle_t      *h = NULL;
+  int            e = 0;
+  char           a[16];
+
+  path[0] = '\0';
+  if (named && code != 0x07 && code != 0x09 && len > 12) {
+    size_t n = len - 12 < sizeof path - 1 ? len - 12 : sizeof path - 1;
+    memcpy(path, buf + 12, n);
+    path[n] = '\0';
+  } else if (code == 0x07 || code == 0x09) {
+    size_t n;
+    if (len < 16) {
+      send_error(rid, SFS_EINVAL, addr, port);
+      return;
+    }
+    n = len - 16 < sizeof path - 1 ? len - 16 : sizeof path - 1;
+    memcpy(path, buf + 16, n);
+    path[n] = '\0';
+  }
+  if (!named && code != 0x15 && (h = handle_of(id, addr, port)) == NULL) {
+    send_error(rid, SFS_EBADF, addr, port);
+    return;
+  }
+  switch (code) {
+  case 0x00:                                   /* RFIND */
+    if ((e = resolve(path, addr, &r)) == 0 && (e = find(&r, &o)) == 0 && o.type == 0)
+      e = SFS_ENOENT;
+    if (e == 0) {
+      shown(&r, &o);
+      send_desc(rid, &o, false, 0, addr, port);
+    }
+    break;
+  case 0x01:                                   /* ROPENIN */
+  case 0x02:                                   /* ROPENUP */
+    open_object(rid, code, path, addr, port);
+    break;
+  case 0x03: {                                 /* ROPENDIR */
+    uint8_t reply[8];
+    if ((e = resolve(path, addr, &r)) == 0 && (e = sfs_fs_info(r.name, &o)) == 0 && o.type != 2)
+      e = SFS_ENOTDIR;
+    if (e != 0)
+      break;
+    if ((h = handle_new(true, 0, &r, addr, port)) == NULL) {
+      e = SFS_EMFILE;
+      break;
+    }
+    list_directory(h);
+    sfs_put32(reply, h->id);
+    sfs_put32(reply + 4, 0);
+    send_reply(rid, reply, 8, addr, port);
+    break;
+  }
+  case 0x04: {                                 /* RCREATE */
+    sfs_file_t f;
+    if ((e = resolve(path, addr, &r)) != 0)
+      break;
+    if (r.root) {
+      e = SFS_EISDIR;
+      break;
+    }
+    if ((r.share.flags & SFS_SHARE_READONLY) != 0) {
+      e = SFS_EROFS;
+      break;
+    }
+    make_parents(&r, path);
+    {
+      uint32_t type;
+      bool     typed = type_suffix(r.name, &type);
+      if ((e = sfs_fs_open(r.name, SFS_OPEN_CREATE, &f)) != 0)
+        break;
+      if ((h = handle_new(false, f, &r, addr, port)) == NULL) {
+        (void)sfs_fs_close(f);
+        e = SFS_EMFILE;
+        break;
+      }
+      if (sfs_fs_info(r.name, &o) != 0)
+        memset(&o, 0, sizeof o), o.type = 1;
+      if (typed && (o.load & 0xFFF00000u) == 0xFFF00000u &&
+          sfs_fs_set_loadexec(r.name, (o.load & 0xFFF000FFu) | type << 8, o.exec) == 0)
+        o.load = (o.load & 0xFFF000FFu) | type << 8;
+    }
+    sfs_log(0, "%s created %s", dotted(addr, a), r.name);
+    send_desc(rid, &o, true, h->id, addr, port);
+    break;
+  }
+  case 0x05:                                   /* RCREATEDIR */
+    if ((e = resolve(path, addr, &r)) != 0)
+      break;
+    if ((r.share.flags & SFS_SHARE_READONLY) != 0) {
+      e = SFS_EROFS;
+      break;
+    }
+    if (!r.root)
+      make_parents(&r, path);
+    if ((e = sfs_fs_info(r.name, &o)) != 0)
+      break;
+    if (o.type == 0) {
+      if ((e = sfs_fs_mkdir(r.name)) != 0 || (e = sfs_fs_info(r.name, &o)) != 0)
+        break;
+      sfs_log(0, "%s made directory %s", dotted(addr, a), r.name);
+    } else if (o.type != 2) {
+      e = SFS_EEXIST;
+      break;
+    }
+    if ((h = handle_new(true, 0, &r, addr, port)) == NULL) {
+      e = SFS_EMFILE;
+      break;
+    }
+    send_desc(rid, &o, true, h->id, addr, port);
+    break;
+  case 0x06:                                   /* RDELETE */
+    if ((e = resolve(path, addr, &r)) != 0)
+      break;
+    if (r.root) {
+      e = SFS_EBUSY;
+      break;
+    }
+    if ((r.share.flags & SFS_SHARE_READONLY) != 0) {
+      e = SFS_EROFS;
+      break;
+    }
+    if ((e = find(&r, &o)) == 0 && o.type == 0)
+      e = SFS_ENOENT;
+    if (e == 0 && (e = sfs_fs_delete(r.name)) == 0) {
+      sfs_log(0, "%s deleted %s", dotted(addr, a), r.name);
+      send_desc(rid, &o, false, 0, addr, port);
+    }
+    break;
+  case 0x07: {                                 /* RACCESS: attributes at +8, the name at +16 */
+    uint32_t attr = sfs_get32(buf + 8);
+    if ((e = resolve(path, addr, &r)) != 0)
+      break;
+    if ((r.share.flags & SFS_SHARE_READONLY) != 0) {
+      e = SFS_EROFS;
+      break;
+    }
+    if ((e = find(&r, &o)) == 0 && o.type == 0)
+      e = SFS_ENOENT;
+    if (e == 0 && (e = sfs_fs_set_attr(r.name, attr & 0xFFu)) == 0) {
+      (void)sfs_fs_info(r.name, &o);
+      sfs_log(0, "%s set the attributes of %s to &%02X", dotted(addr, a), r.name,
+              (unsigned)(attr & 0xFFu));
+      send_desc(rid, &o, false, 0, addr, port);
+    }
+    break;
+  }
+  case 0x08:                                   /* RFREESPACE */
+  case 0x16: {                                 /* RFREESPACE64 */
+    uint64_t    free = 0, total = 0;
+    uint8_t     reply[24];
+    sfs_share_t s;
+    if (path[0] != '\0') {
+      if ((e = resolve(path, addr, &r)) != 0)
+        break;
+      e = sfs_fs_free(r.name, &free, &total);
+    } else if (sfs_share_at(0, &s))
+      e = sfs_fs_free(s.path, &free, &total);
+    if (code == 0x08) {
+      if (e != 0)
+        break;
+      sfs_put32(reply, free > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)free);
+      sfs_put32(reply + 4, free > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)free);
+      sfs_put32(reply + 8, total > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)total);
+      send_reply(rid, reply, 12, addr, port);
+    } else {
+      e = 0;                                   /* zeros if it could not be read */
+      sfs_put32(reply, (uint32_t)free);
+      sfs_put32(reply + 4, (uint32_t)(free >> 32));
+      sfs_put32(reply + 8, (uint32_t)free);
+      sfs_put32(reply + 12, (uint32_t)(free >> 32));
+      sfs_put32(reply + 16, (uint32_t)total);
+      sfs_put32(reply + 20, (uint32_t)(total >> 32));
+      send_reply(rid, reply, 24, addr, port);
+    }
+    break;
+  }
+  case 0x09: {                                 /* RRENAME: the new name's length at +8 */
+    uint32_t expected = sfs_get32(buf + 8);
+    if (expected == 0 || expected >= NAME_MOST - 64) {
+      e = SFS_EINVAL;
+      break;
+    }
+    if (renaming.active) {
+      if (memcmp(renaming.rid, rid, 3) == 0)
+        send_want(rid, 0, renaming.expected, renaming.addr, renaming.port);
+      else
+        e = SFS_EBUSY;
+      break;
+    }
+    if ((e = resolve(path, addr, &r)) != 0)
+      break;
+    if (r.root) {
+      e = SFS_EBUSY;
+      break;
+    }
+    if ((r.share.flags & SFS_SHARE_READONLY) != 0) {
+      e = SFS_EROFS;
+      break;
+    }
+    if ((e = find(&r, &o)) == 0 && o.type == 0)
+      e = SFS_ENOENT;
+    if (e != 0)
+      break;
+    renaming.active = true;
+    memcpy(renaming.rid, rid, 3);
+    renaming.expected = expected;
+    snprintf(renaming.from, sizeof renaming.from, "%s", r.name);
+    snprintf(renaming.share, sizeof renaming.share, "%s", r.share.name);
+    renaming.addr = addr;
+    renaming.port = port;
+    renaming.since = sfs_now_cs();
+    send_want(rid, 0, expected, addr, port);
+    break;
+  }
+  case 0x0a:                                   /* RCLOSE */
+    handle_close(h, false);
+    send_reply(rid, NULL, 0, addr, port);
+    break;
+  case 0x0b:                                   /* RREAD */
+    if (len < 20) {
+      e = SFS_EINVAL;
+      break;
+    }
+    read_start(rid, h, sfs_get32(buf + 12), sfs_get32(buf + 16), addr, port);
+    break;
+  case 0x0c:                                   /* RWRITE */
+    if (len < 20) {
+      e = SFS_EINVAL;
+      break;
+    }
+    write_start(rid, h, sfs_get32(buf + 12), sfs_get32(buf + 16), addr, port);
+    break;
+  case 0x0d:                                   /* RREADDIR */
+    if (len < 16) {
+      e = SFS_EINVAL;
+      break;
+    }
+    if (!h->dir) {
+      e = SFS_ENOTDIR;
+      break;
+    }
+    send_readdir(rid, h, sfs_get32(buf + 12), addr, port);
+    break;
+  case 0x0e:                                   /* RENSURE */
+  case 0x0f:                                   /* RSETLENGTH */
+  case 0x14: {                                 /* RZERO: offset, length */
+    uint64_t now = 0, want;
+    uint8_t  reply[4];
+    if (len < (code == 0x14 ? 20u : 16u)) {
+      e = SFS_EINVAL;
+      break;
+    }
+    if (h->dir) {
+      e = SFS_EBADF;
+      break;
+    }
+    if (h->readonly) {
+      e = SFS_EROFS;
+      break;
+    }
+    want = sfs_get32(buf + 12);
+    if (code == 0x14) {
+      uint32_t n = sfs_get32(buf + 16);
+      if (n > 0xFFFFFFFFu - (uint32_t)want) {
+        e = SFS_EINVAL;
+        break;
+      }
+      want += n;
+    }
+    if ((e = sfs_fs_extent(h->file, &now)) != 0)
+      break;
+    if ((code == 0x0f || want > now) && (e = sfs_fs_set_extent(h->file, want)) != 0)
+      break;
+    sfs_put32(reply, (uint32_t)want);
+    send_reply(rid, reply, 4, addr, port);
+    break;
+  }
+  case 0x10: {                                 /* RSETINFO: load, exec */
+    uint32_t load, exec;
+    if (len < 20) {
+      e = SFS_EINVAL;
+      break;
+    }
+    if (h->readonly) {
+      e = SFS_EROFS;
+      break;
+    }
+    load = sfs_get32(buf + 12);
+    exec = sfs_get32(buf + 16);
+    if ((e = sfs_fs_set_loadexec(h->name, load, exec)) != 0)
+      break;
+    if ((load & 0xFFF00000u) == 0xFFF00000u)
+      sfs_log(0, "%s set the filetype of %s to &%03X", dotted(addr, a), h->name,
+              (unsigned)(load >> 8 & 0xFFFu));
+    if (sfs_fs_info(h->name, &o) == 0 && o.type != 0)
+      send_desc(rid, &o, false, 0, addr, port);
+    else
+      send_reply(rid, NULL, 0, addr, port);
+    break;
+  }
+  case 0x11: {                                 /* RGETSEQPTR */
+    uint8_t reply[4];
+    sfs_put32(reply, h->seq);
+    send_reply(rid, reply, 4, addr, port);
+    break;
+  }
+  case 0x12: {                                 /* RSETSEQPTR */
+    uint8_t reply[4];
+    if (len < 16) {
+      e = SFS_EINVAL;
+      break;
+    }
+    h->seq = sfs_get32(buf + 12);
+    sfs_put32(reply, h->seq);
+    send_reply(rid, reply, 4, addr, port);
+    break;
+  }
+  default:
+    e = SFS_ENOSYS;
+    break;
+  }
+  if (e != 0)
+    send_error(rid, e, addr, port);
+}
+
+/* A 'B' request: a directory with its first page (3), a quick read (&0B),
+ * a page of a directory (&0D). */
+static void request_b(const uint8_t *buf, size_t len, uint32_t addr, uint16_t port)
+{
+  const uint8_t *rid = buf + 1;
+  uint32_t       code = sfs_get32(buf + 4), id = sfs_get32(buf + 8), extra = sfs_get32(buf + 12);
+  handle_t      *h;
+  int            e = 0;
+
+  switch (code) {
+  case 0x03: {                                 /* ROPENDIR */
+    char       path[NAME_MOST];
+    size_t     n = len - 16 < sizeof path - 1 ? len - 16 : sizeof path - 1;
+    resolved_t r;
+    sfs_obj_t  o;
+    memcpy(path, buf + 16, n);
+    path[n] = '\0';
+    if ((e = resolve(path, addr, &r)) == 0 && (e = sfs_fs_info(r.name, &o)) == 0 && o.type != 2)
+      e = SFS_ENOTDIR;
+    if (e != 0)
+      break;
+    if ((h = handle_new(true, 0, &r, addr, port)) == NULL) {
+      e = SFS_EMFILE;
+      break;
+    }
+    list_directory(h);
+    send_catalogue(rid, h, addr, port);
+    break;
+  }
+  case 0x0b: {                                 /* RREAD, extra the position or -1 */
+    uint32_t amount, at;
+    size_t   got = 0;
+    uint8_t *pkt;
+    if (len < 20 || (h = handle_of(id, addr, port)) == NULL || h->dir) {
+      e = SFS_EBADF;
+      break;
+    }
+    amount = sfs_get32(buf + 16);
+    if (amount > QUICK_MOST)
+      amount = QUICK_MOST;
+    at = extra == 0xFFFFFFFFu ? h->seq : extra;
+    if ((pkt = malloc(12 + QUICK_MOST + 12)) == NULL) {
+      e = SFS_ENOMEM;
+      break;
+    }
+    if ((e = sfs_fs_read(h->file, at, pkt + 12, amount, &got)) == 0) {
+      size_t off = 12 + got;
+      h->seq = at + (uint32_t)got;
+      pkt[0] = 'S';
+      memcpy(pkt + 1, rid, 3);
+      sfs_put32(pkt + 4, (uint32_t)got);
+      sfs_put32(pkt + 8, 0x0cu);
+      pkt[off] = 'B';
+      memcpy(pkt + off + 1, rid, 3);
+      sfs_put32(pkt + off + 4, (uint32_t)got);
+      sfs_put32(pkt + off + 8, h->seq);
+      sfs_send(SFS_SOCK_RPC, pkt, off + 12, addr, port);
+    }
+    free(pkt);
+    break;
+  }
+  case 0x0d:                                   /* RREADDIR, extra the first entry */
+    if (len < 20 || (h = handle_of(id, addr, port)) == NULL || !h->dir) {
+      e = SFS_EBADF;
+      break;
+    }
+    send_readdir(rid, h, extra, addr, port);
+    break;
+  default:
+    e = SFS_ENOSYS;
+    break;
+  }
+  if (e != 0)
+    send_error(rid, e, addr, port);
+}
+
+/* An 'a' request by handle (sharefs-server's; RVERSION is the one
+ * Acorn's clients send this way). */
+static void request_lower_a(const uint8_t *buf, size_t len, uint32_t addr, uint16_t port)
+{
+  uint8_t copy[64];
+
+  if (sfs_get32(buf + 4) == 0x15) {
+    uint8_t reply[2] = { 2, 0 };
+    send_reply(buf + 1, reply, 2, addr, port);
+    return;
+  }
+  /* The rest are as the 'A' forms by handle. */
+  if (len > sizeof copy)
+    len = sizeof copy;
+  memcpy(copy, buf, len);
+  copy[0] = 'A';
+  request_a(copy, len, addr, port);
+}
+
+void sfs_server_rpc(const uint8_t *buf, size_t len, uint32_t addr, uint16_t port)
+{
+  const uint8_t *rid = buf + 1;
+
+  if (len < 4)
+    return;
+  if (buf[0] != 'r' && buf[0] != 'd')
+    heard(addr);
+  switch (buf[0]) {
+  case 'A':
+    if (len < 12)
+      send_error(rid, SFS_EINVAL, addr, port);
+    else
+      request_a(buf, len, addr, port);
+    break;
+  case 'B':
+    if (len < 16)
+      send_error(rid, SFS_EINVAL, addr, port);
+    else
+      request_b(buf, len, addr, port);
+    break;
+  case 'a':
+    if (len < 12)
+      send_error(rid, SFS_EINVAL, addr, port);
+    else
+      request_lower_a(buf, len, addr, port);
+    break;
+  case 'F':
+    if (len < 12)
+      send_error(rid, SFS_EINVAL, addr, port);
+    else if (sfs_get32(buf + 4) == 0x13) {   /* RDEADHANDLES */
+      uint8_t reply[4 + DEAD * 4];
+      sfs_put32(reply, ndead);
+      for (unsigned i = 0; i < ndead; i++)
+        sfs_put32(reply + 4 + i * 4, dead[i]);
+      send_reply(rid, reply, 4 + ndead * 4, addr, port);
+      ndead = 0;
+    } else if (sfs_get32(buf + 4) == 0x15) { /* RVERSION */
+      uint8_t reply[4];
+      sfs_put32(reply, 2);
+      send_reply(rid, reply, 4, addr, port);
+    } else
+      send_error(rid, SFS_ENOSYS, addr, port);
+    break;
+  case 'd':
+    if (len >= 8)
+      data_in(buf, len, addr, port);
+    break;
+  case 'D':                                    /* a rename's new name, the other way */
+    if (renaming.active && memcmp(renaming.rid, rid, 3) == 0) {
+      size_t n = len - 4;
+      if (n < renaming.expected) {
+        send_error(rid, SFS_EINVAL, addr, port);
+        renaming.active = false;
+      } else
+        finish_rename(buf + 4, renaming.expected, addr);
+    }
+    break;
+  case 'r':
+    read_ack(buf, len, addr, port);
+    break;
+  default:
+    send_error(rid, SFS_ENOSYS, addr, port);
+    break;
+  }
+}
