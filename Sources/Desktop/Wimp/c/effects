@@ -996,13 +996,14 @@ bool effects_blend_buffer(void *area, int32_t x, int32_t y, const wimp_box_t *on
 
 /* --- smooth scaling ------------------------------------------------------------------------- */
 
+/* Smooth scaling's surface, or a GPU buffer's for the engine's copy. */
 void effects_prepare_view(const wimp_sview_t *v)
 {
   const uint8_t *pixels;
   const void    *block;
   uint32_t       w, h, stride;
 
-  if (!set.smooth || v == NULL || v->b == NULL ||
+  if (v == NULL || v->b == NULL || (!set.smooth && !wimp_surface_buffer_gpu(v->b)) ||
       !wimp_surface_buffer_pixels(v->b, &block, &pixels, &w, &h, &stride))
     return;
   (void)surface(block, pixels, stride * h, stride, w, h);
@@ -1496,6 +1497,228 @@ _kernel_oserror *effects_command(const char *args, int argc)
            "its task, %u frames within %u ms of its first",
            zoomed.count, zoomed.frames, zoomed.ms, zoomed.cpu, zoomed.paused, zoomed.early,
            set.zoom_ms);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+  return NULL;
+}
+
+/* --- GPU buffers copied by the engine (Doc.Plans.GPUCompositor stage 1) ----------------------
+ *
+ * A Wayland surface whose buffer is a GPU's BO (the V3D's on a Pi, the
+ * Panfrost module's on a Pinebook) is uncached memory, and the CPU read
+ * it at 58 ns a pixel on the A72 and 164 ns on the A53 (GPUCompositor
+ * 2.2, 2.3: most of the machine's busy time with GLGears running).  So an
+ * unscaled, opaque piece of one is copied onto the page by the 2D engine
+ * instead: the RGA as a blit (BLEND at alpha 255, its copy checked exact
+ * at its start), the V3D as a unity SCALE.  Anything the engine refuses,
+ * a frame without an engine, *WimpCompose CPU or the boot argument
+ * "nogpucomp" leave it to the CPU as before (c.surface).  *WimpCompose
+ * Check On compares every copied pixel with what the CPU would have
+ * written, the CPU being the reference (GPUCompositor 4.2). */
+
+#define BOARDINFO_ENTRY 141                /* EntryNo_HAL_BoardInfo, Kernel h.halapi */
+
+static int  compose_mode = -1;             /* -1 not read yet, 0 CPU, 1 Auto */
+static bool compose_check;
+static bool compose_bootarg;               /* "nogpucomp" was given */
+static unsigned long copy_n, copy_px, copy_us, copy_refused, copy_cpu;
+static unsigned long check_n, check_px, check_diff;
+
+/* HAL_BoardInfo's block up to its bootargs (Kernel h.halapi, hal_board_info_t:
+ * a caller's smaller block gets everything up to its size). */
+typedef struct {
+  uint32_t size, flags, revision, memory_mb;
+  char     name[48], maker[32], pcb[16], soc[16], cores[48], summary[256], notice[320],
+           header[512], bootargs[256];
+} boardinfo_t;
+
+static bool bootarg(const char *word)
+{
+  static boardinfo_t b;
+  long               ok = 0;
+  size_t             len = strlen(word);
+
+  memset(&b, 0, sizeof b);
+  b.size = sizeof b;
+  if (_swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), &b, 0L, 0L, (long)BOARDINFO_ENTRY,
+            &ok) != NULL || ok != 1)
+    return false;
+  b.bootargs[sizeof b.bootargs - 1] = 0;
+  for (const char *p = b.bootargs; *p != 0;) {
+    while (*p == ' ')
+      p++;
+    if (strncmp(p, word, len) == 0 && (p[len] == 0 || p[len] == ' ' || p[len] == '='))
+      return true;
+    while (*p != 0 && *p != ' ')
+      p++;
+  }
+  return false;
+}
+
+static bool compose_on(void)
+{
+  if (compose_mode < 0) {
+    compose_bootarg = bootarg("nogpucomp");
+    compose_mode = compose_bootarg ? 0 : 1;
+  }
+  return compose_mode == 1;
+}
+
+void effects_forget_pixels(const void *pixels)
+{
+  for (unsigned i = 0; i < surface_count;) {
+    if (surfaces[i].pixels == pixels) {
+      if (surfaces[i].handle != 0)
+        (void)_swix(engine_swi, _INR(0, 1), 2L, (long)surfaces[i].handle);
+      surfaces[i] = surfaces[--surface_count];
+    } else {
+      i++;
+    }
+  }
+}
+
+/* One pixel of the buffer as the CPU path writes it on a 32 bpp page
+ * (c.surface, wimp_surface_blit's unity opaque run): the top byte 0. */
+static inline uint32_t as_page(uint32_t p, bool rgb_screen)
+{
+  return rgb_screen ? p & 0xFFFFFFu : (p >> 16 & 0xFFu) | (p & 0xFF00u) | (p & 0xFFu) << 16;
+}
+
+static void copy_check(const uint8_t *pixels, uint32_t stride, uint32_t bx0, uint32_t by0,
+                       const int32_t dst[4], const int32_t c[4], bool rgb_screen)
+{
+  for (int32_t y = c[1]; y < c[3]; y++) {
+    const uint32_t *from = (const uint32_t *)(const void *)(pixels +
+                           (uint64_t)(by0 + (uint32_t)(y - dst[1])) * stride) + bx0;
+    const uint32_t *to = (const uint32_t *)(const void *)(scr.base + (uint64_t)y * scr.pitch);
+
+    for (int32_t x = c[0]; x < c[2]; x++) {
+      /* The top byte is the engine's (its copy keeps the source's X):
+       * no plane or display here shows it (32 bpp is TBGR, T unused). */
+      if ((to[x] & 0xFFFFFFu) != as_page(from[x - dst[0]], rgb_screen))
+        check_diff++;
+    }
+    check_px += (unsigned long)(c[2] - c[0]);
+  }
+  check_n++;
+}
+
+bool effects_copy_view(const wimp_sview_t *v, const uint8_t *page, const int32_t dst[4],
+                       const int32_t clip[4], bool rgb_screen)
+{
+  const uint8_t *pixels;
+  const void    *block;
+  uint32_t       w, h, stride, bx0, by0;
+  int32_t        c[4];
+  v3d_draw_t     d;
+
+  if (!compose_on() || v == NULL || v->b == NULL || !wimp_surface_buffer_gpu(v->b) ||
+      !wimp_surface_buffer_pixels(v->b, &block, &pixels, &w, &h, &stride))
+    return false;
+  /* The page being composed only (not another display's sprite), and
+   * every pixel the clip asks for inside the buffer: the CPU path repeats
+   * the last column past the right edge, an engine does not. */
+  bx0 = v->sx >> 16;
+  by0 = v->sy >> 16;
+  c[0] = clip[0] > dst[0] ? clip[0] : dst[0];
+  c[1] = clip[1] > dst[1] ? clip[1] : dst[1];
+  c[2] = clip[2] < dst[2] ? clip[2] : dst[2];
+  c[3] = clip[3] < dst[3] ? clip[3] : dst[3];
+  if (c[2] <= c[0] || c[3] <= c[1])
+    return true;                          /* nothing of it shows: nothing to draw */
+  if (!scr.ok || scr.handle == 0 || page != scr.base || bx0 + (uint32_t)(c[2] - dst[0]) > w ||
+      by0 + (uint32_t)(c[3] - dst[1]) > h) {
+    copy_cpu++;
+    return false;
+  }
+  memset(&d, 0, sizeof d);
+  d.dst = scr.handle;
+  d.src = surface_found(pixels);
+  if (d.src == 0) {
+    copy_cpu++;
+    return false;
+  }
+  memcpy(d.rect, dst, sizeof d.rect);
+  d.alpha = 255u;
+  d.flags = rgb_screen ? 0u : V3DE_SWAP_RB;
+  if (engine_swi == RGA_Engine) {
+    d.op = V3DE_BLEND;                    /* at 255 and without the source's alpha: a blit */
+    d.sx = (int32_t)bx0;
+    d.sy = (int32_t)by0;
+  } else {
+    d.op = V3DE_SCALE;                    /* the V3D's only red/blue swap: at unity */
+    d.sx = (int32_t)(bx0 << 16);
+    d.sy = (int32_t)(by0 << 16);
+    d.sw = (dst[2] - dst[0]) << 16;
+    d.sh = (dst[3] - dst[1]) << 16;
+  }
+  d.clip_count = 1;
+  memcpy(d.clips[0], c, sizeof d.clips[0]);
+  if (!draw(&d)) {
+    copy_refused++;
+    return false;
+  }
+  copy_n++;
+  copy_px += (unsigned long)(c[2] - c[0]) * (unsigned long)(c[3] - c[1]);
+  copy_us += d.job_us;
+  if (compose_check)
+    copy_check(pixels, stride, bx0, by0, dst, c, rgb_screen);
+  return true;
+}
+
+_kernel_oserror *effects_compose_command(const char *args, int argc)
+{
+  static _kernel_oserror bad = { 0xDC, "Syntax: *WimpCompose [CPU|Auto] [Check On|Off]" };
+  char line[240];
+
+  (void)compose_on();
+  if (argc > 0) {
+    const char *a = args;
+
+    while (*a == ' ')
+      a++;
+    while (*a > ' ') {
+      if (word_is(a, "cpu")) {
+        compose_mode = 0;
+        a = next_word(a);
+      } else if (word_is(a, "auto")) {
+        compose_mode = 1;
+        a = next_word(a);
+      } else if (word_is(a, "check")) {
+        const char *v = next_word(a);
+
+        if (word_is(v, "on"))
+          compose_check = true;
+        else if (word_is(v, "off"))
+          compose_check = false;
+        else
+          return &bad;
+        a = next_word(v);
+      } else {
+        return &bad;
+      }
+    }
+    wimp_lock();
+    wimp_composite_all();
+    wimp_unlock();
+    __atomic_fetch_add(&wimp_input_word, 1u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), FUTEX_WAKE_SHARED, &wimp_input_word, 0x7FFFFFFFL);
+    return NULL;
+  }
+  snprintf(line, sizeof line, "Composition: %s%s; GPU buffers copied by the %s",
+           compose_mode == 1 ? "Auto" : "CPU",
+           compose_bootarg ? " (the boot argument nogpucomp)" : "",
+           compose_mode != 1 ? "CPU" : !engine_up ? "CPU (no 2D engine this frame)"
+           : engine_swi == RGA_Engine ? "RGA where it can" : "V3D where it can");
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+  snprintf(line, sizeof line,
+           "Engine copies %lu (%lu thousand pixels, %lu us); refused %lu; left to the CPU %lu",
+           copy_n, copy_px / 1000u, copy_us, copy_refused, copy_cpu);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+  snprintf(line, sizeof line, "Check %s: %lu copies compared (%lu thousand pixels), %lu differed",
+           compose_check ? "on" : "off", check_n, check_px / 1000u, check_diff);
   (void)_swix(OS_Write0, _IN(0), line);
   (void)_swix(OS_NewLine, 0);
   return NULL;
