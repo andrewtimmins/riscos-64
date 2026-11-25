@@ -192,6 +192,7 @@ static int fh_request(const usb_setup_t *req, void *data, unsigned *actual)
       p->change &= (uint16_t)~USB_C_PORT_ENABLE_BIT;
       break;
     case USB_C_PORT_RESET:        p->change &= (uint16_t)~USB_C_PORT_RESET_BIT; break;
+    case USB_C_PORT_SUSPEND:      p->change &= (uint16_t)~USB_C_PORT_SUSPEND_BIT; break;
     case USB_C_PORT_OVER_CURRENT: p->change &= (uint16_t)~USB_C_PORT_OVER_CURRENT_BIT; break;
     case USB_C_BH_PORT_RESET:     p->change &= (uint16_t)~USB_C_PORT_BH_RESET_BIT; break;
     case USB_C_PORT_LINK_STATE:   p->change &= (uint16_t)~USB_C_PORT_LINK_STATE_BIT; break;
@@ -321,6 +322,10 @@ int main(void)
   fh.port[1].speed_bits = USB_PORT_STS_LOW_SPEED;
   fh.port[2].connected = true;
   fh.port[2].speed_bits = USB_PORT_STS_HIGH_SPEED;
+  /* An empty port with a reset change and a resume change it never had
+   * cleared (a Terminus FE1.1 on a dock reported &0010 on an empty port
+   * at every interrupt, 25/11/2026). */
+  fh.port[3].change = USB_C_PORT_RESET_BIT | USB_C_PORT_SUSPEND_BIT;
   h = hub_device(USB_SPEED_HIGH, 0);
   check(uhub_driver.match_device(h), "a hub is matched by its class");
   check(uhub_driver.attach_device(h), "a USB 2 hub attaches");
@@ -331,6 +336,7 @@ int main(void)
   check(made_count[2] == 1 && made_speed[2] == USB_SPEED_HIGH, "high speed from bit 10");
   check(made_count[3] == 0 && made_count[4] == 0, "nothing made for empty ports");
   check(fh.port[1].warm_resets == 0, "a USB 2 hub's port is never warm reset");
+  check(fh.port[3].change == 0, "an empty port's stray reset and resume changes are cleared");
   uhub_driver.detach(h, h->softc);
 
   /* A USB 3 hub's SuperSpeed side, at depth 1 (behind another hub). */
