@@ -382,8 +382,17 @@ static void test_hard_reset(void)
   CHECK(f.hard_resets == 0, "Hard Reset before 620 ms");
   run_ms(50);
   CHECK(f.hard_resets == 1, "no Hard Reset after 620 ms (%u)", f.hard_resets);
-  run_ms(20000);
+  run_ms(5500);
   CHECK(f.hard_resets == 2, "Hard Resets: %u, not 2", f.hard_resets);
+  /* Then a replug: Rd off both pins for 300 ms, then back. */
+  run_ms(4600);
+  CHECK((f.reg[0x02] & 0x03) == 0, "replug: Rd still on: &%02X", f.reg[0x02]);
+  run_ms(320);
+  CHECK((f.reg[0x02] & 0x03) == 0x03, "replug: Rd not back: &%02X", f.reg[0x02]);
+  run_ms(20000);
+  CHECK(f.hard_resets == 2 && (f.reg[0x02] & 0x03) == 0x03, "after the replug: %u &%02X",
+        f.hard_resets, f.reg[0x02]);
+  CHECK(mv_now() == 0, "contract from nothing");
   /* After a Hard Reset, the source's capabilities: a contract, IDs from 0. */
   fresh();
   f.may_hard_reset = true;
