@@ -87,33 +87,55 @@ int main(void)
   }
   /* A dip of 80 mV for 40 s (a load burst), then back: never. */
   fresh(true, 2, 3500);
-  readings(5, 0, NULL);
+  readings(7, 0, NULL);
   r.mv = 3420;
   CHECK(readings(2, 0, NULL) == PR_KEEP, "short dip: shut down");
   r.mv = 3495;
   CHECK(readings(50, 0, NULL) == PR_KEEP, "after a short dip: shut down");
   CHECK(!s.falling, "after a short dip: falling");
 
-  /* Boot: 0% at 3.2 V with the charger in (a boot's sag, an unsettled
-   * gauge): nothing in the first minute. */
-  fresh(true, 0, 3200);
-  d = readings(3, 0, &at);
-  CHECK(d == PR_KEEP, "first minute: shut down (%d)", d);
-  /* ... but held below 3.3 V past it, yes (the floor). */
+  /* Boot: 0% at 3.2 V on battery (a boot's sag, an unsettled gauge):
+   * nothing in the first two minutes. */
+  fresh(false, 0, 3200);
+  r.percent = -1;
+  d = readings(6, 0, &at);
+  CHECK(d == PR_KEEP, "first two minutes: shut down (%d)", d);
+  /* ... but held below 3.3 V past them, yes (the floor). */
   d = readings(10, 0, &at);
   CHECK(d == PR_SHUT_VOLTAGE, "below the floor for a minute: %d", d);
+
+  /* 26/11/2026, tsave on the Pinebook Pro: 0%, the charger in (Type-C
+   * 1.5 A), 3.261 V under the boot's load then 3.286 V at idle and
+   * rising: never (the 3.3 V rule shut it down 113 s after boot). */
+  fresh(true, 0, 3261);
+  readings(1, 0, NULL);
+  r.mv = 3286;
+  CHECK(readings(500, 1, NULL) == PR_KEEP, "charging at 3.26-3.29 V, rising: shut down");
+  /* ... the same cell steady at 3.25 V on the charger: never. */
+  fresh(true, 0, 3250);
+  CHECK(readings(500, 0, NULL) == PR_KEEP, "charging, steady at 3.25 V: shut down");
+  /* ... on the charger below the hard floor of 3.1 V for a minute: yes. */
+  fresh(true, 0, 3090);
+  d = readings(20, 0, &at);
+  CHECK(d == PR_SHUT_VOLTAGE, "charging below 3.1 V: %d", d);
+  /* ... on the charger, falling 60 mV from 3.28 V: yes, before 3.1 V. */
+  fresh(true, 0, 3280);
+  readings(7, 0, NULL);
+  d = readings(200, -2, &at);
+  CHECK(d == PR_SHUT_PERCENT && r.mv > 3150, "charging but falling from 3.28 V: %d at %d mV",
+        d, r.mv);
 
   /* The floor's hysteresis: 3.29 V then 3.32 V (above the floor, below
    * the clear level) keeps the minute running; 3.36 V forgets it. */
   fresh(false, 40, 3500);
-  readings(5, 0, NULL);
+  readings(7, 0, NULL);
   r.mv = 3290;
   CHECK(readings(1, 0, NULL) == PR_KEEP, "floor: at once");
   r.mv = 3320;
   CHECK(readings(2, 0, NULL) == PR_KEEP, "floor: 40 s");
   CHECK(readings(1, 0, NULL) == PR_SHUT_VOLTAGE, "floor: a minute with 3.32 V between");
   fresh(false, 40, 3500);
-  readings(5, 0, NULL);
+  readings(7, 0, NULL);
   r.mv = 3290;
   readings(2, 0, NULL);
   r.mv = 3360;
@@ -128,14 +150,14 @@ int main(void)
   CHECK(readings(1, 0, NULL) == PR_SHUT_PERCENT, "battery 3%%: kept");
   /* ... flat flag with the charge not known: yes. */
   fresh(false, -1, -1);
-  readings(4, 0, NULL);
+  readings(7, 0, NULL);
   r.flat = true;
   pr_reading(&s, &r);
   CHECK(pr_shutdown(&s, &r) == PR_SHUT_FLAT, "flat on battery: kept");
 
   /* 25/11/2026: the charger in, the charge falling 2% (the dock): as before. */
   fresh(true, 30, 3800);
-  readings(5, 0, NULL);
+  readings(7, 0, NULL);
   r.percent = 28;
   readings(1, 0, NULL);
   CHECK(s.falling, "2%% down with the charger: not falling");
