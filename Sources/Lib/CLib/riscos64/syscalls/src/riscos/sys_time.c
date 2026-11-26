@@ -14,7 +14,7 @@
 #include "riscos.h"
 
 enum { C_READ = 0, C_RESOLUTION = 1, C_SET = 2, C_SLEEP = 3, C_TIMERCREATE = 4,
-       C_TIMERSET = 5, C_TIMERREAD = 6, C_TIMERDELETE = 7, C_INTERVAL = 8 };
+       C_TIMERSET = 5, C_TIMERREAD = 6, C_TIMERDELETE = 7, C_INTERVAL = 8, C_PAGE = 9 };
 
 #define NS 1000000000L
 
@@ -58,9 +58,63 @@ static long ns_of(const struct timespec *ts)
 	return ts->tv_sec * NS + ts->tv_nsec;
 }
 
+/* The clock page (OS_Clock 9; Kernel h.clock): clocks 0, 1 and 7 read
+ * here, from the counter the kernel reads (CNTPCT_EL0, which it lets EL0
+ * read) and the date's offset it keeps there, without a SWI, as Linux's
+ * vDSO reads them.  The arithmetic is the kernel's (clock_ticks_to_ns), so
+ * a reading here and one through OS_Clock 0 agree to the nanosecond.  A
+ * kernel without the page says BadReason, and every reading is then a
+ * SWI, as before. */
+struct clock_page {
+	unsigned version, counter;
+	unsigned long frequency;
+	long realtime_offset;
+};
+
+static const volatile struct clock_page *clock_page;
+static int clock_page_state;            /* 0 not yet asked, 1 there, -1 not */
+
+static int clock_page_ready(void)
+{
+	int state = __atomic_load_n(&clock_page_state, __ATOMIC_ACQUIRE);
+	long out[10];
+	unsigned long f;
+
+	if (state != 0) return state > 0;
+	state = -1;
+	if (clock_call(C_PAGE, 0, 0, 0, 0, 0, out) == 0 && out[0] != 0) {
+		const volatile struct clock_page *p = (const volatile struct clock_page *)out[0];
+		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+		if (p->version == 1 && p->counter == 0 && p->frequency == f && f != 0) {
+			clock_page = p;
+			state = 1;
+		}
+	}
+	__atomic_store_n(&clock_page_state, state, __ATOMIC_RELEASE);
+	return state > 0;
+}
+
+/* Clock clock's reading into *ns, from the page; 0 if it must be a SWI. */
+static int fast_now(long clock, long *ns)
+{
+	unsigned long t, f;
+	long v;
+
+	if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC && clock != CLOCK_BOOTTIME) return 0;
+	if (!clock_page_ready()) return 0;
+	__asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(t) : : "memory");
+	f = clock_page->frequency;
+	v = (long)(t / f * NS + t % f * NS / f);
+	if (clock == CLOCK_REALTIME)
+		v += __atomic_load_n(&clock_page->realtime_offset, __ATOMIC_ACQUIRE);
+	*ns = v;
+	return 1;
+}
+
 static long now(long clock)
 {
-	long out[10];
+	long out[10], ns;
+	if (fast_now(clock, &ns)) return ns;
 	if (clock_call(C_READ, clock, 0, 0, 0, 0, out) < 0) return 0;
 	return out[0];
 }
@@ -153,8 +207,16 @@ hidden long __riscos_sys_time(long n, long a, long b, long c, long d, long e, lo
 	switch (n) {
 	case SYS_clock_gettime:
 		if ((clock = clock_of(a)) == -1) return -EINVAL;
+		if (fast_now(clock, &out[0])) {
+			timespec_of(out[0], (struct timespec *)b);
+			return 0;
+		}
 		if ((err = clock_call(C_READ, clock, 0, 0, 0, 0, out)) < 0) return err;
 		timespec_of(out[0], (struct timespec *)b);
+		return 0;
+	case SYS_gettimeofday:              /* musl never asks; Linux-built code does */
+		if (a) timeval_of(now(CLOCK_REALTIME), (struct timeval *)a);
+		if (b) memset((void *)b, 0, 2 * sizeof(int));
 		return 0;
 	case SYS_clock_getres:
 		if ((clock = clock_of(a)) == -1) return -EINVAL;

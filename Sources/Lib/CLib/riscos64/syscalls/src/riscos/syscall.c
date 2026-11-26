@@ -45,7 +45,7 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 	case SYS_rt_sigqueueinfo:
 		return __riscos_sys_signal(n, a, b, c, d, e, f);
 	case SYS_clock_gettime: case SYS_clock_getres: case SYS_clock_settime:
-	case SYS_settimeofday: case SYS_clock_nanosleep: case SYS_nanosleep:
+	case SYS_settimeofday: case SYS_gettimeofday: case SYS_clock_nanosleep: case SYS_nanosleep:
 	case SYS_timer_create: case SYS_timer_settime: case SYS_timer_gettime:
 	case SYS_timer_getoverrun: case SYS_timer_delete: case SYS_setitimer: case SYS_getitimer:
 	case SYS_times: case SYS_getrusage:
