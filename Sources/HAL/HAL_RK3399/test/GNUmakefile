@@ -21,22 +21,25 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Iwork/inc
 HALINC  := $(abspath ../h)
 KINC    := $(abspath ../../../Kernel/h)
 
-TESTS   := voptest typectest
+TESTS   := voptest typectest pdtest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
 
 work/inc:
 	@mkdir -p work/inc
-	@for h in vop video board rk3399 init typec; do ln -sf $(HALINC)/$$h work/inc/$$h.h; done
+	@for h in vop video board rk3399 init typec usbpd; do ln -sf $(HALINC)/$$h work/inc/$$h.h; done
 	@ln -sf $(KINC)/halapi work/inc/halapi.h
 	@ln -sf $(abspath stub-log.h) work/inc/log.h
 
 work/voptest: voptest.c ../c/vop ../c/video ../h/vop ../h/video | work/inc
 	$(CC) $(CFLAGS) -DVIDEO_HOST_TEST -o $@ voptest.c -x c ../c/vop ../c/video -x none
 
-work/typectest: typectest.c ../c/typec ../h/typec | work/inc
-	$(CC) $(CFLAGS) -o $@ typectest.c -x c ../c/typec -x none
+work/typectest: typectest.c ../c/typec ../h/typec ../c/usbpd ../h/usbpd | work/inc
+	$(CC) $(CFLAGS) -o $@ typectest.c -x c ../c/typec ../c/usbpd -x none
+
+work/pdtest: pdtest.c ../c/usbpd ../h/usbpd ../h/typec | work/inc
+	$(CC) $(CFLAGS) -o $@ pdtest.c -x c ../c/usbpd -x none
 
 clean:
 	rm -rf work

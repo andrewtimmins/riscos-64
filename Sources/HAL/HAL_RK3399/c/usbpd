@@ -1,0 +1,633 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* A USB Power Delivery 2.0 sink on the Pinebook Pro's FUSB302 (26/11/2026,
+ * tusbpd).  The facts it is written from, and the sequence, are in
+ * Doc.Plans.USBPD: the board's limits from its device tree and the PINE64
+ * wiki (5 V only, 2.5 A at most), the registers from the onsemi FUSB302B
+ * datasheet, the messages and timers from the USB PD specification.
+ *
+ * SAFETY: the USB-C input of this board is a 5 V input.  No PDO is
+ * requested unless it is a fixed supply of exactly PD_MIN_MV..PD_MAX_MV
+ * (5 V), and never for more than PD_MAX_MA (2.5 A); the Request is checked
+ * against both again just before it is sent. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "log.h"
+#include "typec.h"
+#include "usbpd.h"
+
+_Static_assert(PD_MAX_MV <= 5000u, "the Pinebook Pro's USB-C input is 5 V only");
+_Static_assert(PD_MAX_MA <= 2500u, "the Pinebook Pro's USB-C input limit is 2.5 A");
+
+/* FUSB302B registers (datasheet table 16). */
+#define R_SWITCHES0  0x02u
+#define R_SWITCHES1  0x03u
+#define R_CONTROL0   0x06u
+#define R_CONTROL1   0x07u
+#define R_CONTROL3   0x09u
+#define R_MASK1      0x0Au
+#define R_POWER      0x0Bu
+#define R_RESET      0x0Cu
+#define R_MASKA      0x0Eu
+#define R_MASKB      0x0Fu
+#define R_INTERRUPTA 0x3Eu              /* then Interruptb, Status0, Status1, Interrupt */
+#define R_STATUS1    0x41u
+#define R_FIFOS      0x43u
+
+#define SW0_PDWN     0x03u
+#define SW0_MEAS(p)  ((p) == 1u ? 0x04u : 0x08u)
+#define SW1_SPECREV2 0x20u              /* 01: revision 2.0, for the automatic GoodCRC */
+#define SW1_AUTO_CRC 0x04u
+#define SW1_TXCC(p)  ((p) == 1u ? 0x01u : 0x02u)
+#define C0_TX_FLUSH  0x40u
+#define C0_INT_MASK  0x20u
+#define C0_AUTO_PRE  0x02u
+#define C1_RX_FLUSH  0x04u
+#define C3_SEND_HARD_RESET 0x40u
+#define C3_RETRIES3  0x07u              /* N_RETRIES 11 (nRetryCount 3, PD 2.0), AUTO_RETRY */
+#define POWER_ALL    0x0Fu              /* PWR[3]: the oscillator PD needs */
+#define POWER_TYPEC  0x07u              /* what c.typec runs with */
+#define RESET_PD     0x02u
+#define MASK1_ALL    0xFFu
+#define MASKA_PD     0xE0u              /* unmasked: RETRYFAIL HARDSENT TXSENT SOFTRST HARDRST */
+#define MASKB_NONE   0x00u              /* GCRCSENT unmasked */
+
+#define IA_RETRYFAIL 0x10u
+#define IA_HARDSENT  0x08u
+#define IA_TXSENT    0x04u
+#define IA_SOFTRST   0x02u
+#define IA_HARDRST   0x01u
+#define IB_GCRCSENT  0x01u
+#define S1_RX_EMPTY  0x20u
+
+/* TX FIFO tokens (table 41). */
+#define TK_SOP1    0x12u
+#define TK_SOP2    0x13u
+#define TK_PACKSYM 0x80u
+#define TK_JAM_CRC 0xFFu
+#define TK_EOP     0x14u
+#define TK_TXOFF   0xFEu
+#define TK_TXON    0xA1u
+
+/* USB PD message types. */
+#define CM_GOODCRC     1u
+#define CM_GOTOMIN     2u
+#define CM_ACCEPT      3u
+#define CM_REJECT      4u
+#define CM_PING        5u
+#define CM_PS_RDY      6u
+#define CM_GET_SRC_CAP 7u
+#define CM_GET_SNK_CAP 8u
+#define CM_DR_SWAP     9u
+#define CM_PR_SWAP     10u
+#define CM_VCONN_SWAP  11u
+#define CM_WAIT        12u
+#define CM_SOFT_RESET  13u
+#define DM_SOURCE_CAP  1u
+#define DM_REQUEST     2u
+#define DM_SINK_CAP    4u
+
+#define HDR_REV20      (1u << 6)
+
+/* Timers, in microseconds (Doc.Plans.USBPD). */
+#define T_SINK_WAIT_CAP   620000u       /* tTypeCSinkWaitCap, its maximum */
+#define T_AFTER_HARDRESET 5000000u      /* tSrcRecover + turn-on + first capabilities, generously */
+#define T_ACCEPT          100000u       /* tSenderResponse is 24-30 ms: lenient */
+#define T_PS_RDY          1000000u      /* tPSTransition is 450-550 ms: lenient */
+#define T_WAIT_RETRY      100000u       /* tSinkRequest after a Wait */
+#define T_HARDRESET_LATER 30000000u     /* a battery too low for a Hard Reset: asked again */
+#define T_HARDSENT        20000u        /* I_HARDSENT expected well within this */
+#define T_SWEEP           50000u        /* the interrupts read anyway, INT_N or not */
+#define FAST_US           1000u         /* a message is due */
+#define SLOW_US           4000u         /* nothing due, but the source may speak */
+#define IDLE_US           100000u       /* PD off */
+
+#define MAX_HARD_RESETS 2u              /* nHardResetCount */
+#define T_REPLUG        300000u         /* Rd off: well over the source's tPDDebounce (10-20 ms),
+                                         * under its tVBUSOFF (650 ms) */
+#define MAX_WAITS       3u
+
+typedef enum {
+  PD_OFF,
+  PD_WAIT_CAPS,     /* listening for Source_Capabilities */
+  PD_HARD_SENT,     /* our Hard Reset going out */
+  PD_REPLUG,        /* Rd taken off both pins: the source sees a detach */
+  PD_WAIT_ACCEPT,   /* Request sent */
+  PD_WAIT_RETRY,    /* Wait received: Request again soon */
+  PD_WAIT_PS_RDY,   /* Accept received */
+  PD_READY,         /* a contract */
+  PD_TYPEC          /* no contract: Type-C current, as before; still listening */
+} pd_state_t;
+
+static pd_state_t state = PD_OFF;
+static unsigned   pin;
+static unsigned   tx_id;                /* MessageIDCounter */
+static int        rx_id = -1;           /* the last received MessageID */
+static uint64_t   deadline, last_sweep;
+static unsigned   hard_resets, waits;
+static bool       hard_deferred_said, int_said, replugged;
+/* What the line did while no contract (said every second it changes):
+ * the Interrupt register's bits (I_ACTIVITY, I_CRC_CHK, I_COLLISION are
+ * latched though masked from INT_N), Interrupta's, and VBUSOK. */
+static uint8_t    seen_int, seen_ia, seen_ib;
+static int        last_vbusok = -1;
+static uint64_t   seen_at;
+static uint32_t   rdo;                  /* the last Request */
+static unsigned   req_mv, req_ma, contract_mv, contract_ma;
+static char       why[96] = "PD not started";
+static char       offered[128];
+
+bool usbpd_on(void)        { return state != PD_OFF; }
+unsigned usbpd_pin(void)   { return pin; }
+
+void usbpd_contract(unsigned *mv, unsigned *ma)
+{
+  *mv = contract_mv;
+  *ma = contract_ma;
+}
+
+static int wr(unsigned reg, uint8_t v)
+{
+  return typec_i2c_write(reg, v);
+}
+
+static void set_why(const char *s)
+{
+  snprintf(why, sizeof why, "%s", s);
+}
+
+/* Back to the start of a negotiation: IDs reset, FIFOs and the PD logic
+ * reset (Reset.PD_RESET keeps the I2C registers). */
+static bool pd_reset(void)
+{
+  uint8_t c0 = 0;
+
+  tx_id = 0;
+  rx_id = -1;
+  if (wr(R_RESET, RESET_PD) != 0 || typec_i2c_read(R_CONTROL0, &c0) != 0 ||
+      wr(R_CONTROL0, (uint8_t)((c0 & ~(C0_INT_MASK | C0_AUTO_PRE)) | C0_TX_FLUSH)) != 0 ||
+      wr(R_CONTROL1, C1_RX_FLUSH) != 0)
+    return false;
+  return true;
+}
+
+bool usbpd_attach(unsigned p)
+{
+  uint8_t ints[5];
+
+  if (p != 1u && p != 2u)
+    return false;
+  pin = p;
+  contract_mv = contract_ma = 0;
+  hard_resets = 0;
+  replugged = false;
+  waits = 0;
+  hard_deferred_said = false;
+  offered[0] = 0;
+  if (wr(R_POWER, POWER_ALL) != 0 || wr(R_SWITCHES0, (uint8_t)(SW0_PDWN | SW0_MEAS(p))) != 0 ||
+      wr(R_SWITCHES1, (uint8_t)(SW1_SPECREV2 | SW1_AUTO_CRC | SW1_TXCC(p))) != 0 ||
+      wr(R_CONTROL3, C3_RETRIES3) != 0 || wr(R_MASK1, MASK1_ALL) != 0 ||
+      wr(R_MASKA, MASKA_PD) != 0 || wr(R_MASKB, MASKB_NONE) != 0 || !pd_reset() ||
+      typec_i2c_read_n(R_INTERRUPTA, ints, sizeof ints) != 0) {
+    state = PD_OFF;
+    return false;
+  }
+  state = PD_WAIT_CAPS;
+  deadline = typec_now_us() + T_SINK_WAIT_CAP;
+  last_sweep = typec_now_us();
+  set_why("waiting for the source's capabilities");
+  hlog("USB PD: on, listening on CC%u (sink, revision 2.0, automatic GoodCRC, 3 retries); "
+       "the board takes at most %u mV at %u mA", p, PD_MAX_MV, PD_MAX_MA);
+  return true;
+}
+
+void usbpd_detach(void)
+{
+  uint8_t c0 = 0;
+
+  if (state == PD_OFF)
+    return;
+  state = PD_OFF;
+  contract_mv = contract_ma = 0;
+  set_why("PD off");
+  if (typec_i2c_read(R_CONTROL0, &c0) == 0)
+    (void)wr(R_CONTROL0, (uint8_t)(c0 | C0_INT_MASK));
+  (void)wr(R_SWITCHES1, SW1_SPECREV2);  /* no GoodCRC, no transmitter (its reset value) */
+  (void)wr(R_RESET, RESET_PD);
+  (void)wr(R_POWER, POWER_TYPEC);
+  (void)wr(R_SWITCHES0, SW0_PDWN);
+  hlog("USB PD: off (the source went, or the port is no longer watched)");
+}
+
+/* One SOP message out: Sync-1 x3, Sync-2, the packed header and objects,
+ * the CRC, EOP, the transmitter off, then TXON (table 41). */
+static bool send(unsigned type, unsigned n, const uint32_t *objs)
+{
+  uint8_t  b[4 + 1 + 2 + 28 + 4], c0 = 0;
+  unsigned i = 0;
+  uint16_t hdr = (uint16_t)((n << 12) | (tx_id << 9) | HDR_REV20 | type);
+
+  b[i++] = TK_SOP1;
+  b[i++] = TK_SOP1;
+  b[i++] = TK_SOP1;
+  b[i++] = TK_SOP2;
+  b[i++] = (uint8_t)(TK_PACKSYM | (2u + 4u * n));
+  b[i++] = (uint8_t)hdr;
+  b[i++] = (uint8_t)(hdr >> 8);
+  for (unsigned o = 0; o < n; o++)
+    for (unsigned k = 0; k < 4u; k++)
+      b[i++] = (uint8_t)(objs[o] >> (8u * k));
+  b[i++] = TK_JAM_CRC;
+  b[i++] = TK_EOP;
+  b[i++] = TK_TXOFF;
+  b[i++] = TK_TXON;
+  if (typec_i2c_read(R_CONTROL0, &c0) != 0 || wr(R_CONTROL0, (uint8_t)(c0 | C0_TX_FLUSH)) != 0)
+    return false;
+  return typec_i2c_write_n(R_FIFOS, b, i) == 0;
+}
+
+static void give_up(const char *reason)
+{
+  state = PD_TYPEC;
+  contract_mv = contract_ma = 0;
+  set_why(reason);
+  hlog("USB PD: %s; charging stays on Type-C current, as before", reason);
+}
+
+static void hard_reset(void)
+{
+  int percent = -1, mv = -1;
+
+  if (hard_resets >= MAX_HARD_RESETS && replugged) {
+    give_up("no capabilities after two Hard Resets and a replug: the partner is not a PD source");
+    return;
+  }
+  if (!typec_may_hard_reset(&percent, &mv)) {
+    if (!hard_deferred_said)
+      hlog("USB PD: no capabilities from the source (it gave up before we listened); a Hard "
+           "Reset would take VBUS away for about a second and the battery is at %d%%, %d mV: "
+           "not yet, asked again every 30 s", percent, mv);
+    hard_deferred_said = true;
+    set_why("the source is silent; a Hard Reset waits for more charge");
+    deadline = typec_now_us() + T_HARDRESET_LATER;
+    return;
+  }
+  if (hard_resets >= MAX_HARD_RESETS) {
+    /* Some sources (26/11/2026: Andy's MacBook charger) do not answer a
+     * Hard Reset from a sink they never had a contract with: VBUS stayed.
+     * A replug, as a person would make it: Rd off both pins, so the
+     * source sees a detach (it takes VBUS away), then Rd again, a fresh
+     * attach, and new capabilities. */
+    hlog("USB PD: no answer to two Hard Resets; replugging: Rd off for 300 ms (battery %d%%, "
+         "%d mV; VBUS away for about 1.5 s)", percent, mv);
+    if (wr(R_SWITCHES0, (uint8_t)SW0_MEAS(pin)) != 0)
+      return;
+    replugged = true;
+    state = PD_REPLUG;
+    set_why("replugging");
+    deadline = typec_now_us() + T_REPLUG;
+    return;
+  }
+  hard_resets++;
+  hlog("USB PD: no capabilities in 620 ms; sending Hard Reset %u of %u (battery %d%%, %d mV), "
+       "so the source starts again", hard_resets, MAX_HARD_RESETS, percent, mv);
+  if (wr(R_CONTROL3, C3_RETRIES3 | C3_SEND_HARD_RESET) != 0)
+    return;
+  state = PD_HARD_SENT;
+  deadline = typec_now_us() + T_HARDSENT;
+}
+
+/* After a Hard Reset either way: start again, the source's capabilities
+ * expected once VBUS is back. */
+static void after_hard_reset(const char *what)
+{
+  (void)pd_reset();
+  contract_mv = contract_ma = 0;
+  state = PD_WAIT_CAPS;
+  deadline = typec_now_us() + T_AFTER_HARDRESET;
+  set_why("waiting for the source's capabilities after a Hard Reset");
+  hlog("USB PD: %s; waiting for the source's capabilities", what);
+}
+
+static void describe_pdo(uint32_t pdo, char *to, unsigned size)
+{
+  unsigned kind = pdo >> 30;
+
+  if (kind == 0u)
+    snprintf(to, size, "%u.%02u V %u.%02u A", ((pdo >> 10) & 0x3FFu) * 50u / 1000u,
+             ((pdo >> 10) & 0x3FFu) * 50u % 1000u / 10u, (pdo & 0x3FFu) * 10u / 1000u,
+             (pdo & 0x3FFu) * 10u % 1000u / 10u);
+  else if (kind == 1u)
+    snprintf(to, size, "battery %u-%u mV %u mW", (pdo & 0x3FFu) * 50u, ((pdo >> 20) & 0x3FFu) * 50u,
+             ((pdo >> 10) & 0x3FFu) * 250u);
+  else if (kind == 2u)
+    snprintf(to, size, "variable %u-%u mV %u mA", ((pdo >> 10) & 0x3FFu) * 50u,
+             ((pdo >> 20) & 0x3FFu) * 50u, (pdo & 0x3FFu) * 10u);
+  else
+    snprintf(to, size, "augmented (PPS)");
+}
+
+static void send_request(void)
+{
+  if (!send(DM_REQUEST, 1, &rdo)) {
+    give_up("the FUSB302 did not take the Request");
+    return;
+  }
+  state = PD_WAIT_ACCEPT;
+  deadline = typec_now_us() + T_ACCEPT;
+}
+
+/* Source_Capabilities: the best fixed PDO the board allows, requested. */
+static void source_caps(unsigned n, const uint32_t *pdo, unsigned rev)
+{
+  unsigned best = 0, best_mw = 0, best_mv = 0, best_ma = 0, at = 0;
+  char     one[40];
+
+  offered[0] = 0;
+  for (unsigned i = 0; i < n; i++) {
+    unsigned mv = ((pdo[i] >> 10) & 0x3FFu) * 50u, ma = (pdo[i] & 0x3FFu) * 10u, use, mw;
+    describe_pdo(pdo[i], one, sizeof one);
+    at += (unsigned)snprintf(offered + at, at < sizeof offered ? sizeof offered - at : 0, "%s%s",
+                             i ? ", " : "", one);
+    if (at >= sizeof offered)
+      at = sizeof offered - 1u;
+    if ((pdo[i] >> 30) != 0u || mv < PD_MIN_MV || mv > PD_MAX_MV || ma == 0u)
+      continue;
+    use = ma < PD_MAX_MA ? ma : PD_MAX_MA;
+    mw = mv * use / 1000u;
+    if (mw > best_mw || (mw == best_mw && mv > best_mv)) {
+      best = i + 1u;
+      best_mw = mw;
+      best_mv = mv;
+      best_ma = use;
+    }
+  }
+  hlog("USB PD: the source (revision %s) offers %u: %s", rev == 2u ? "3.0" : rev == 1u ? "2.0" : "1.0",
+       n, offered);
+  if (best == 0u) {
+    give_up("no fixed 5 V offer from the source");
+    (void)wr(R_SWITCHES1, SW1_SPECREV2);       /* stop acknowledging: it treats us as non-PD */
+    return;
+  }
+  /* The last check before the Request, against the compile-time caps. */
+  {
+    uint32_t p = pdo[best - 1u];
+    unsigned mv = ((p >> 10) & 0x3FFu) * 50u;
+    if ((p >> 30) != 0u || mv > PD_MAX_MV || mv < PD_MIN_MV || best_ma > PD_MAX_MA) {
+      give_up("internal check refused the Request");
+      return;
+    }
+  }
+  req_mv = best_mv;
+  req_ma = best_ma;
+  /* Object position, USB communications capable (the dts's
+   * PDO_FIXED_USB_COMM), no USB suspend, operating and maximum current.
+   * Capability mismatch clear: the board needs 1 W (op-sink-microwatt). */
+  rdo = ((uint32_t)best << 28) | (1u << 25) | (1u << 24) | ((uint32_t)(best_ma / 10u) << 10) |
+        (uint32_t)(best_ma / 10u);
+  waits = 0;
+  hlog("USB PD: requesting offer %u, %u mV at %u mA (RDO &%08X)", best, best_mv, best_ma,
+       (unsigned)rdo);
+  send_request();
+}
+
+static void message(uint16_t hdr, const uint32_t *obj)
+{
+  unsigned type = hdr & 0x1Fu, n = (hdr >> 12) & 7u, id = (hdr >> 9) & 7u, rev = (hdr >> 6) & 3u;
+
+  if (n == 0u && type == CM_GOODCRC)
+    return;
+  if (n == 0u && type == CM_SOFT_RESET) {
+    tx_id = 0;
+    rx_id = (int)id;
+    hlog("USB PD: Soft_Reset from the source: accepted, waiting for its capabilities");
+    (void)send(CM_ACCEPT, 0, NULL);
+    contract_mv = contract_ma = 0;
+    state = PD_WAIT_CAPS;
+    deadline = typec_now_us() + T_SINK_WAIT_CAP;
+    return;
+  }
+  if ((int)id == rx_id)
+    return;                             /* a retry of one already taken */
+  rx_id = (int)id;
+  if (n > 0u) {
+    if (type == DM_SOURCE_CAP)
+      source_caps(n, obj, rev);
+    return;                             /* BIST, vendor messages and the rest: ignored (2.0) */
+  }
+  switch (type) {
+  case CM_ACCEPT:
+    if (state == PD_WAIT_ACCEPT) {
+      state = PD_WAIT_PS_RDY;
+      deadline = typec_now_us() + T_PS_RDY;
+      hlog("USB PD: Accept; waiting for PS_RDY");
+    }
+    return;
+  case CM_REJECT:
+    if (state == PD_WAIT_ACCEPT)
+      give_up("the source rejected the Request");
+    return;
+  case CM_WAIT:
+    if (state == PD_WAIT_ACCEPT) {
+      if (++waits > MAX_WAITS) {
+        give_up("the source said Wait three times");
+        return;
+      }
+      hlog("USB PD: Wait; asking again in 100 ms");
+      state = PD_WAIT_RETRY;
+      deadline = typec_now_us() + T_WAIT_RETRY;
+    }
+    return;
+  case CM_PS_RDY:
+    if (state == PD_WAIT_PS_RDY) {
+      state = PD_READY;
+      contract_mv = req_mv;
+      contract_ma = req_ma;
+      snprintf(why, sizeof why, "contract");
+      hlog("USB PD: PS_RDY: contract of %u.%02u V at %u.%02u A", contract_mv / 1000u,
+           contract_mv % 1000u / 10u, contract_ma / 1000u, contract_ma % 1000u / 10u);
+    }
+    return;
+  case CM_GET_SNK_CAP: {
+    uint32_t pdo = (1u << 26) | ((PD_MAX_MV / 50u) << 10) | (PD_MAX_MA / 10u);
+    (void)send(DM_SINK_CAP, 1, &pdo);
+    hlog("USB PD: the source asked for our capabilities: 5 V at %u mA", PD_MAX_MA);
+    return;
+  }
+  case CM_GET_SRC_CAP:
+  case CM_DR_SWAP:
+  case CM_PR_SWAP:
+  case CM_VCONN_SWAP:
+    (void)send(CM_REJECT, 0, NULL);
+    hlog("USB PD: control message %u from the source: Reject (a sink only, UFP)", type);
+    return;
+  default:
+    return;                             /* Ping, GotoMin and the rest */
+  }
+}
+
+/* Every message in the RX FIFO. */
+static bool drain(void)
+{
+  for (unsigned guard = 0; guard < 8u; guard++) {
+    uint8_t  s1 = 0, h[3], d[32];
+    uint32_t obj[7];
+    unsigned n;
+
+    if (typec_i2c_read(R_STATUS1, &s1) != 0)
+      return false;
+    if ((s1 & S1_RX_EMPTY) != 0)
+      return true;
+    if (typec_i2c_read_n(R_FIFOS, h, 3) != 0)
+      return false;
+    n = (h[2] >> 4) & 7u;
+    if (typec_i2c_read_n(R_FIFOS, d, 4u * n + 4u) != 0)
+      return false;
+    if ((h[0] & 0xE0u) != 0xE0u)
+      continue;                         /* not SOP (SOP' and SOP'' are off) */
+    for (unsigned o = 0; o < n; o++)
+      obj[o] = (uint32_t)d[4 * o] | (uint32_t)d[4 * o + 1] << 8 | (uint32_t)d[4 * o + 2] << 16 |
+               (uint32_t)d[4 * o + 3] << 24;
+    message((uint16_t)(h[1] | h[2] << 8), obj);
+  }
+  return true;
+}
+
+static void timers(uint64_t now)
+{
+  if (now < deadline)
+    return;
+  switch (state) {
+  case PD_WAIT_CAPS:
+    hard_reset();
+    return;
+  case PD_HARD_SENT:
+    after_hard_reset("Hard Reset sent (no I_HARDSENT seen)");
+    return;
+  case PD_REPLUG:
+    if (wr(R_SWITCHES0, (uint8_t)(SW0_PDWN | SW0_MEAS(pin))) != 0)
+      return;
+    after_hard_reset("Rd back on after the replug");
+    return;
+  case PD_WAIT_ACCEPT:
+    give_up("no Accept to the Request");
+    return;
+  case PD_WAIT_RETRY:
+    send_request();
+    return;
+  case PD_WAIT_PS_RDY:
+    give_up("Accept but no PS_RDY");
+    return;
+  default:
+    return;
+  }
+}
+
+unsigned usbpd_service(void)
+{
+  uint64_t now;
+  bool     pin_low;
+
+  if (state == PD_OFF)
+    return IDLE_US;
+  now = typec_now_us();
+  pin_low = typec_int_asserted();
+  if (pin_low || now - last_sweep >= T_SWEEP) {
+    uint8_t r[5];
+    last_sweep = now;
+    if (typec_i2c_read_n(R_INTERRUPTA, r, sizeof r) != 0)
+      return SLOW_US;                   /* c.typec's look finds a dead FUSB302 */
+    if ((int)((r[2] >> 7) & 1u) != last_vbusok) {
+      if (last_vbusok >= 0)
+        hlog("USB PD: VBUS %s (Status0 &%02X, Status1 &%02X)", (r[2] & 0x80u) ? "back above 4 V" : "gone",
+             r[2], r[3]);
+      last_vbusok = (int)((r[2] >> 7) & 1u);
+    }
+    if (state != PD_READY) {
+      seen_int |= r[4];
+      seen_ia |= r[0];
+      seen_ib |= r[1];
+      if ((seen_int | seen_ia | seen_ib) != 0 && now - seen_at >= 1000000u) {
+        hlog("USB PD: line: Interrupt &%02X, Interrupta &%02X, Interruptb &%02X; Status0 &%02X, "
+             "Status1 &%02X", seen_int, seen_ia, seen_ib, r[2], r[3]);
+        seen_int = seen_ia = seen_ib = 0;
+        seen_at = now;
+      }
+    }
+    if (!pin_low && (r[0] & 0x1Fu) != 0u && !int_said) {
+      int_said = true;
+      hlog("USB PD: events (&%02X) found with INT_N high: GPIO1_A2 not seen low", r[0]);
+    }
+    if ((r[0] & IA_HARDRST) != 0u) {
+      after_hard_reset("Hard Reset from the source");
+      return FAST_US;
+    }
+    if ((r[0] & IA_HARDSENT) != 0u && state == PD_HARD_SENT) {
+      after_hard_reset("Hard Reset sent");
+      return FAST_US;
+    }
+    if ((r[0] & IA_TXSENT) != 0u)
+      tx_id = (tx_id + 1u) & 7u;
+    if ((r[0] & IA_RETRYFAIL) != 0u) {
+      tx_id = (tx_id + 1u) & 7u;        /* as the protocol layer does after a failed send */
+      if (state == PD_WAIT_ACCEPT)
+        give_up("the source did not acknowledge the Request");
+    }
+    if (((r[1] & IB_GCRCSENT) != 0u || (r[3] & S1_RX_EMPTY) == 0u) && !drain())
+      return SLOW_US;
+  }
+  timers(typec_now_us());
+  switch (state) {
+  case PD_WAIT_ACCEPT:
+  case PD_WAIT_RETRY:
+  case PD_WAIT_PS_RDY:
+  case PD_HARD_SENT:
+  case PD_REPLUG:
+    return FAST_US;
+  case PD_WAIT_CAPS:
+    return hard_deferred_said ? SLOW_US : FAST_US;
+  case PD_OFF:
+    return IDLE_US;
+  default:
+    return SLOW_US;
+  }
+}
+
+void usbpd_describe(char *to, unsigned size)
+{
+  if (size == 0u)
+    return;
+  static const char *const names[] = {
+    "off", "listening", "Hard Reset sent", "replugging", "Request sent", "asked to wait", "accepted",
+    "contract", "no contract"
+  };
+  char head[192];
+
+  if (state == PD_OFF)
+    snprintf(head, sizeof head, "no USB Power Delivery contract (PD not on)");
+  else if (state == PD_READY)
+    snprintf(head, sizeof head, "USB PD contract: %u.%02u V at %u.%02u A", contract_mv / 1000u,
+             contract_mv % 1000u / 10u, contract_ma / 1000u, contract_ma % 1000u / 10u);
+  else
+    snprintf(head, sizeof head, "no USB Power Delivery contract (PD %s: %s)", names[state], why);
+  snprintf(to, size, "%s%s%s%s", head, offered[0] ? ".  The source offers: " : "", offered,
+           offered[0] ? " (this board takes 5 V only, at most 2.5 A)" : "");
+}
