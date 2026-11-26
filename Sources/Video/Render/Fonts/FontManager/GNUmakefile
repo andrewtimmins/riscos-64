@@ -25,11 +25,16 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := font cache outlines raster encoding paint blend listfonts fontpath scan fields bitmap
+SOURCES  := font cache outlines raster encoding paint blend blendv painttest listfonts fontpath \
+            scan fields bitmap
 OBJECTS  := $(OBJ)/FontHdr.o $(OBJ)/resources.s.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I. -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
+
+# The NEON rows (c.blendv), called only inside an OS_SIMD claim
+# (Doc.Plans.KernelSIMD, 4); everything else stays -mgeneral-regs-only.
+$(OBJ)/blendv.o: CFLAGS := $(SIMD_CFLAGS) -I. -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
 # Each library is made by its own makefile, every time; the module is
 # relinked when one of them has changed.
