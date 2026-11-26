@@ -61,14 +61,16 @@ static long ns_of(const struct timespec *ts)
 /* The clock page (OS_Clock 9; Kernel h.clock): clocks 0, 1 and 7 read
  * here, from the counter the kernel reads (CNTPCT_EL0, which it lets EL0
  * read) and the date's offset it keeps there, without a SWI, as Linux's
- * vDSO reads them.  The arithmetic is the kernel's (clock_ticks_to_ns), so
- * a reading here and one through OS_Clock 0 agree to the nanosecond.  A
+ * vDSO reads them.  The arithmetic is the kernel's (clock_ticks_to_ns: a
+ * multiply, no division), so a reading here and one through OS_Clock 0
+ * agree to the nanosecond.  A
  * kernel without the page says BadReason, and every reading is then a
  * SWI, as before. */
 struct clock_page {
 	unsigned version, counter;
 	unsigned long frequency;
 	long realtime_offset;
+	unsigned long ns_q, ns_r;       /* 10^9 / frequency = ns_q + ns_r / 2^64 */
 };
 
 static const volatile struct clock_page *clock_page;
@@ -85,7 +87,8 @@ static int clock_page_ready(void)
 	if (clock_call(C_PAGE, 0, 0, 0, 0, 0, out) == 0 && out[0] != 0) {
 		const volatile struct clock_page *p = (const volatile struct clock_page *)out[0];
 		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
-		if (p->version == 1 && p->counter == 0 && p->frequency == f && f != 0) {
+		if (p->version == 1 && p->counter == 0 && p->frequency == f && f != 0 &&
+		    p->ns_q != 0) {
 			clock_page = p;
 			state = 1;
 		}
@@ -97,14 +100,14 @@ static int clock_page_ready(void)
 /* Clock clock's reading into *ns, from the page; 0 if it must be a SWI. */
 static int fast_now(long clock, long *ns)
 {
-	unsigned long t, f;
+	unsigned long t;
 	long v;
 
 	if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC && clock != CLOCK_BOOTTIME) return 0;
 	if (!clock_page_ready()) return 0;
 	__asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(t) : : "memory");
-	f = clock_page->frequency;
-	v = (long)(t / f * NS + t % f * NS / f);
+	v = (long)(t * clock_page->ns_q +
+	           (unsigned long)(((unsigned __int128)t * clock_page->ns_r) >> 64));
 	if (clock == CLOCK_REALTIME)
 		v += __atomic_load_n(&clock_page->realtime_offset, __ATOMIC_ACQUIRE);
 	*ns = v;
