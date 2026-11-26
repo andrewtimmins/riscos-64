@@ -7,8 +7,9 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Iwork/inc -D_DEFAULT_SOURCE
 SRC     := h4 l2cap sdp inquiry hid hidparse crypto le smp gatt hog storeline storeset sbc avdtp avrcp
-all: work/bttest work/kbdtest work/uartdwtest
+all: work/bttest work/kbdtest work/uartdwtest work/hcitest
 	./work/bttest
+	./work/hcitest
 	./work/kbdtest
 	./work/uartdwtest
 work/inc:
@@ -24,6 +25,9 @@ work/usbinc:
 work/kbdtest: kbdtest.c ../c/keyboard ../../USB/c/keymap kbdinc/swis.h | work/inc work/usbinc
 	$(CC) $(CFLAGS) -Ikbdinc -Iwork/usbinc -o $@ kbdtest.c -x c ../c/keyboard ../../USB/c/keymap -x none
 # c.uartdw (the HAL-described 16550/DesignWare UART) against a register model.
+work/hcitest: hcitest.c ../c/hci | work/inc
+	$(CC) $(CFLAGS) -Ikbdinc -D_kernel_swi_regs=void -o $@ hcitest.c -x c ../c/hci -x none
+
 work/uartdwtest: uartdwtest.c ../c/uartdw | work/inc
 	$(CC) $(CFLAGS) -Ikbdinc -DUARTDW_TEST -o $@ uartdwtest.c -x c ../c/uartdw -x none
 clean:

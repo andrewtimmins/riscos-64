@@ -46,6 +46,7 @@
 #include "l2cap.h"
 #include "le.h"
 #include "pair.h"
+#include "stdio.h"
 #include "string.h"
 #include "uart.h"
 #include "bcm.h"
@@ -93,12 +94,50 @@ static struct { uint16_t handle; bool live; unsigned sent; } le_out[LE_OUT_MAX];
 static uint32_t le_lost_credits;           /* returned at a link's end */
 static uint64_t  n_events, n_commands, n_acl_in, n_acl_out;
 
+/* The command the controller has not yet answered (its Command Complete
+ * or Command Status gives the credit back), when it went, and whether it
+ * has been sent again: a lost answer otherwise keeps the credit at 0 and
+ * every later command queued for good, as on 26/11/2026 (tticker), when
+ * page scan and the LE scan never went out and nothing reconnected.  As
+ * Linux's hci_cmd_timeout (HCI_CMD_TIMEOUT, 2 s): said, and the credit
+ * restored; here sent once again first.  Touched only by the pump's
+ * holder. */
+#define ANSWER_TIMEOUT_US 2000000u
+static queued_t  unanswered;
+static bool      waiting_answer, resent;
+static uint64_t  sent_at;
+static unsigned  timeouts;
+
+/* The last commands and events, and every event's count by code, for
+ * *BTInfo: what the controller was asked and said, without a trace. */
+#define HISTORY 24u
+typedef struct {
+  uint64_t at_us;
+  uint16_t code;                            /* opcode, or event code */
+  char     kind;                            /* C sent, c complete, s status, E event, T timeout */
+  uint8_t  status;                          /* status, or an LE event's subevent */
+} history_t;
+static history_t history[HISTORY];
+static unsigned  history_n;
+static uint32_t  event_counts[256];
+
+static void note(char kind, uint16_t code, uint8_t status)
+{
+  history_t *h = &history[history_n++ % HISTORY];
+
+  h->at_us = bt_now_us();
+  h->code = code;
+  h->kind = kind;
+  h->status = status;
+}
+
 void hci_reset_state(void)
 {
   bt_lock(&queue_lock);
   q_head = q_tail = 0;
   credits = 1;
   bt_unlock(&queue_lock);
+  waiting_answer = resent = false;
   h4_reset();
 }
 
@@ -192,6 +231,46 @@ void hci_counts(uint64_t *events, uint64_t *commands, uint64_t *acl_in, uint64_t
   *acl_out = n_acl_out;
 }
 
+void hci_info(void (*out)(const char *format, ...))
+{
+  unsigned depth, shown = 0;
+  uint64_t now = bt_now_us();
+  char     line[200];
+  size_t   u = 0;
+
+  bt_lock(&queue_lock);
+  depth = (q_head + QUEUE - q_tail) % QUEUE;
+  bt_unlock(&queue_lock);
+  if (waiting_answer)
+    out("  Commands       credit %d, %u queued; &%04X waits for its answer, sent %u ms ago%s; "
+        "%u timeouts", (int)credits, depth, (unsigned)unanswered.opcode,
+        (unsigned)((now - sent_at) / 1000u), resent ? " (again)" : "", timeouts);
+  else
+    out("  Commands       credit %d, %u queued, none waiting for an answer; %u timeouts",
+        (int)credits, depth, timeouts);
+  u = (size_t)snprintf(line, sizeof line, "  Events by code");
+  for (unsigned c = 0; c < 256 && u < sizeof line - 16; c++)
+    if (event_counts[c] != 0) {
+      u += (size_t)snprintf(line + u, sizeof line - u, " %02X:%u", c, (unsigned)event_counts[c]);
+      shown++;
+    }
+  out("%s", line);
+  out("  Last %u (ms ago: C sent, c complete, s status, E event, T timeout; status):",
+      history_n < HISTORY ? history_n : HISTORY);
+  u = 0;
+  for (unsigned i = history_n > HISTORY ? history_n - HISTORY : 0; i < history_n; i++) {
+    const history_t *h = &history[i % HISTORY];
+    u += (size_t)snprintf(line + u, sizeof line - u, " %u:%c%04X/%02X",
+                          (unsigned)((now - h->at_us) / 1000u), h->kind, (unsigned)h->code,
+                          (unsigned)h->status);
+    if (u > 110 || i + 1 == history_n) {
+      out("   %s", line);
+      u = 0;
+    }
+  }
+  (void)shown;
+}
+
 bool hci_cmd(uint16_t opcode, const void *params, size_t n)
 {
   bool ok = false;
@@ -235,6 +314,11 @@ static void send_queued(void)
     put16(pkt + 1, q.opcode);
     pkt[3] = q.n;
     memcpy(pkt + 4, q.p, q.n);
+    unanswered = q;
+    waiting_answer = true;
+    resent = false;
+    sent_at = bt_now_us();
+    note('C', q.opcode, 0);
     if (!uart_send(pkt, 4u + q.n, SEND_TIMEOUT_US))
       bt_log("command %04X could not be sent (the chip is not taking bytes)",
              (unsigned)q.opcode);
@@ -242,9 +326,11 @@ static void send_queued(void)
   }
 }
 
-/* The answer to a waiter, if one waits for this opcode. */
-static void answer(uint16_t opcode, int status, const uint8_t *p, size_t n)
+/* The answer to a waiter, if one waits for this opcode: whether one did. */
+static bool answer(uint16_t opcode, int status, const uint8_t *p, size_t n)
 {
+  bool found = false;
+
   bt_lock(&waiter_lock);
   for (unsigned i = 0; i < WAITERS; i++) {
     waiter_t *w = &waiters[i];
@@ -256,10 +342,56 @@ static void answer(uint16_t opcode, int status, const uint8_t *p, size_t n)
       w->got = c;
       w->status = status;
       __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
+      found = true;
       break;
     }
   }
   bt_unlock(&waiter_lock);
+  return found;
+}
+
+/* An answer to the command waiting for one (its credit is back), and a
+ * refusal of a queued command nobody waits for, which nothing else would
+ * say: a scan or a page scan the controller would not start. */
+static void answered(char kind, uint16_t opcode, unsigned status, bool waited)
+{
+  note(kind, opcode, (uint8_t)status);
+  if (waiting_answer && opcode == unanswered.opcode)
+    waiting_answer = false;
+  if (status != 0 && !waited && opcode != 0)
+    bt_log("command &%04X refused by the controller: status &%02X", (unsigned)opcode, status);
+}
+
+/* The command not answered in ANSWER_TIMEOUT_US: sent again once, then
+ * given up with the credit restored, so that one lost event can never
+ * stop the queue for good. */
+static void answer_timeout(void)
+{
+  uint8_t pkt[4 + 255];
+
+  if (!waiting_answer || bcm.state != BT_READY || bt_now_us() - sent_at < ANSWER_TIMEOUT_US ||
+      __atomic_load_n(&credits, __ATOMIC_ACQUIRE) > 0)
+    return;
+  timeouts++;
+  note('T', unanswered.opcode, resent ? 1u : 0u);
+  if (!resent) {
+    bt_log("command &%04X had no Command Complete or Command Status in 2 s: sent again",
+           (unsigned)unanswered.opcode);
+    pkt[0] = H4_COMMAND;
+    put16(pkt + 1, unanswered.opcode);
+    pkt[3] = unanswered.n;
+    memcpy(pkt + 4, unanswered.p, unanswered.n);
+    resent = true;
+    sent_at = bt_now_us();
+    note('C', unanswered.opcode, 0);
+    (void)uart_send(pkt, 4u + unanswered.n, SEND_TIMEOUT_US);
+    n_commands++;
+    return;
+  }
+  bt_log("command &%04X still not answered: given up, and the controller's credit restored",
+         (unsigned)unanswered.opcode);
+  waiting_answer = false;
+  __atomic_store_n(&credits, 1, __ATOMIC_RELEASE);
 }
 
 static void event(const uint8_t *p, size_t n)
@@ -269,18 +401,22 @@ static void event(const uint8_t *p, size_t n)
   size_t         len = n - 2;
 
   n_events++;
+  event_counts[code]++;
+  if (code != HCI_EV_CMD_COMPLETE && code != HCI_EV_CMD_STATUS)
+    note('E', code, len >= 1 ? e[0] : 0);
   switch (code) {
   case HCI_EV_CMD_COMPLETE:                 /* ncmd, opcode, return parameters */
     if (len >= 3) {
       __atomic_store_n(&credits, e[0] != 0 ? 1 : 0, __ATOMIC_RELEASE);
-      answer(get16(e + 1), len >= 4 ? e[3] : 0, e + 3, len - 3);
+      answered('c', get16(e + 1), len >= 4 ? e[3] : 0,
+               answer(get16(e + 1), len >= 4 ? e[3] : 0, e + 3, len - 3));
       conn_command_done(get16(e + 1), len >= 4 ? e[3] : 0, e + 3, len - 3);
     }
     break;
   case HCI_EV_CMD_STATUS:                   /* status, ncmd, opcode */
     if (len >= 4) {
       __atomic_store_n(&credits, e[1] != 0 ? 1 : 0, __ATOMIC_RELEASE);
-      answer(get16(e + 2), e[0], e, 1);
+      answered('s', get16(e + 2), e[0], answer(get16(e + 2), e[0], e, 1));
       conn_command_status(get16(e + 2), e[0]);
       le_command_status(get16(e + 2), e[0]);
     }
@@ -360,6 +496,7 @@ void hci_pump(void)
     return;
   while ((n = uart_read(chunk, sizeof chunk)) != 0)
     h4_feed(chunk, n, packet);
+  answer_timeout();
   send_queued();
   bt_unlock(&pump_lock);
   conn_after_pump();
