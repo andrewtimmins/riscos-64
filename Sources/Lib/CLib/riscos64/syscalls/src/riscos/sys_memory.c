@@ -354,7 +354,12 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 		if ((c & MS_INVALIDATE) && __riscos_mlocked(a, b)) return -EBUSY;   /* sys_mlock.c */
 		return vm(VM_SYNC, a, b, 0, 0, 0, 0, NULL);
 	case SYS_madvise:
-		if (c == MADV_DONTNEED) return dont_need((unsigned long)a, (unsigned long)b);
+		/* MADV_FREE as MADV_DONTNEED: what was there may read as zeros
+		 * after either, so giving the pages back at once is allowed, and
+		 * is what an allocator that frees with it (mimalloc's purge)
+		 * needs, or nothing it frees ever comes back. */
+		if (c == MADV_DONTNEED || c == MADV_FREE)
+			return dont_need((unsigned long)a, (unsigned long)b);
 		return 0;                         /* advice: nothing else changes what is read */
 	case SYS_brk:
 		/* No break: application space is RISC OS's.  musl's malloc
