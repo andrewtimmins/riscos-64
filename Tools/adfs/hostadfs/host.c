@@ -23,6 +23,25 @@
  * testgperf (hostadfs/perf.c). */
 unsigned long host_block_reads, host_block_writes, host_sectors_read, host_sectors_written;
 
+/* Every block write and every VFS_BlockFlush, in the order the module made
+ * them, when HOST_WRITE_LOG names a file: "W", the sector (8 bytes), the
+ * count (4) and the sectors; "B" for a flush.  Tools.adfs testgcrash
+ * replays them, stopping after each, as a power cut would. */
+static FILE *host_log;
+static int   host_log_tried;
+
+static FILE *write_log(void)
+{
+  if (!host_log_tried) {
+    const char *name = getenv("HOST_WRITE_LOG");
+
+    host_log_tried = 1;
+    if (name != NULL && *name != 0)
+      host_log = fopen(name, "wb");
+  }
+  return host_log;
+}
+
 _kernel_oserror *_swix(int swi, unsigned mask, ...)
 {
   static _kernel_oserror failed = { 1, "host: the image could not be read or written" };
@@ -47,6 +66,19 @@ _kernel_oserror *_swix(int swi, unsigned mask, ...)
       memset(info, 0, sizeof *info);      /* the module names a disc by it (mount_device) */
       snprintf(info->name, sizeof info->name, "Image");
       snprintf(info->kind, sizeof info->kind, "image");
+    }
+    if (r[0] == VFS_BlockFlush && write_log() != NULL) {
+      fputc('B', host_log);
+      fflush(host_log);
+    }
+    if (r[0] == VFS_BlockWrite && write_log() != NULL) {
+      uint64_t sector = (uint64_t)r[2];
+      uint32_t count = (uint32_t)r[3];
+
+      fputc('W', host_log);
+      fwrite(&sector, 8, 1, host_log);
+      fwrite(&count, 4, 1, host_log);
+      fwrite((const void *)r[4], 512, count, host_log);
     }
     if (r[0] == VFS_BlockRead || r[0] == VFS_BlockWrite) {
       FILE *f = (FILE *)r[1];
@@ -405,6 +437,7 @@ static void root(FILE *f)
   {
     uint32_t node = disc.root_node;
 
+    lengths_written(&disc);       /* as a dismount writes them */
     adfs_unmount(&disc);
     step(adfs_mount(f, &disc), "mount again");
     step(l_get_attr(&disc, ROOT_INO, &attr), "read $ after the mount");
@@ -422,6 +455,7 @@ static void free_space(void)
   uint64_t    before = 0, again = 0, with = 0, after = 0, ino;
 
   memset(data, 'f', sizeof data - 1);
+  lengths_written(&disc);          /* what earlier removals left to give back, given */
   step(adfs_free_space(&disc, &before), "free space");
   step(adfs_free_space(&disc, &again), "free space again");
   want(before == again && before != 0, "free space asked twice is the same");
@@ -429,7 +463,15 @@ static void free_space(void)
   step(adfs_free_space(&disc, &with), "free space with a file");
   want(with + sizeof data - 1 <= before, "a 64 KB file takes 64 KB of the free space");
   step(l_remove(&disc, ROOT_INO, "FreeTest", ino), "removed");
-  step(adfs_free_space(&disc, &after), "free space after");
+  /* Given back once the removal is on the disc (c.module, "Space given
+   * back later"): the worker's next run, a second or so after. */
+  step(adfs_free_space(&disc, &after), "free space after the removal");
+  want(after == with, "removed, its space waits for the removal to be on the disc");
+  lengths_written(&disc);
+  step(adfs_free_space(&disc, &after), "free space after the worker");
+  if (after != before)
+    printf("host: free %llu before, %llu with, %llu after\n", (unsigned long long)before,
+           (unsigned long long)with, (unsigned long long)after);
   want(after == before, "removed, its space is free again");
 }
 
@@ -483,6 +525,7 @@ int main(int argc, char *argv[])
   posix();
   free_space();
   root(f);
+  lengths_written(&disc);          /* as the module's worker, a second later */
   fclose(f);
   printf("host: %u failed\n", failures);
   return failures == 0 ? 0 : 1;
