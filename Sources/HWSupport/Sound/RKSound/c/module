@@ -159,7 +159,28 @@ typedef struct {
 static command_t         commands[COMMANDS];
 static volatile uint32_t commands_in, commands_out;
 
+/* Stopped while silent (26/11/2026): after IDLE_NS of buffers that are
+ * all zero, the DMA and the I2S transmitter are stopped, so that an idle
+ * machine takes no period interrupts and the worker no wakes (it was 190
+ * periods and 490 wakes a second on the Pinebook Pro, for silence).
+ * SoundDMA's 5.30 interface goes on as before: a ticker every PROBE_CS
+ * wakes the worker, which calls SoundDMA for as many buffers as the time
+ * since the last look would have played, so that the channels, the
+ * scheduler's beats and every SharedSound client keep real time; the
+ * first buffer that is not silence is the first period played when the
+ * stream starts again, with the rest of the ring filled behind it at
+ * once, so nothing of the sound's start is lost (it starts at most
+ * PROBE_CS late).  The amplifier and the codec are left as they are, so
+ * that stopping and starting makes no click: the transmitter stops
+ * after silence and starts on a buffer that begins as SoundDMA made it. */
+#define IDLE_NS  3000000000u
+#define PROBE_CS 5L
+static bool              suspended, probe_ticking;
+static uint64_t          silent_since, probe_at, period_ns_now;
+static volatile uint32_t want_suspend;
+
 typedef struct {
+  uint64_t suspends, resumes, probes;
   uint64_t irqs, underruns, skipped, fills, wakes, starts, faults, codec_errors, commands_lost;
   uint64_t spurious, dma_faults, pio_irqs, pio_underruns;
   uint32_t last_fsrd, last_ftrd, last_ftr;
@@ -537,6 +558,30 @@ static uint8_t *slot_of(uint32_t period)
   return ring + (period % periods) * buff_size;
 }
 
+static bool silent(const uint8_t *b, uint32_t size)
+{
+  const uint64_t *w = (const uint64_t *)(const void *)b;
+  uint64_t        any = 0;
+
+  for (uint32_t k = 0; k < size / 8u; k++)
+    any |= w[k];
+  return any == 0;
+}
+
+/* A buffer just filled: how long the silence has gone on, and whether it
+ * is time to stop the stream (want_suspend, acted on by the worker). */
+static void note_silence(const uint8_t *b)
+{
+  if (!silent(b, buff_size)) {
+    silent_since = 0;
+    return;
+  }
+  if (silent_since == 0)
+    silent_since = now_ns();
+  else if (now_ns() - silent_since >= IDLE_NS)
+    __atomic_store_n(&want_suspend, 1u, __ATOMIC_RELEASE);
+}
+
 static void fill(void)
 {
   for (;;) {
@@ -564,6 +609,7 @@ static void fill(void)
     buff_index ^= 1;
     dma_callback(idx, dma_param);
     memcpy(slot_of(p), buffers[idx], buff_size);
+    note_silence(buffers[idx]);
     {
       /* The loudest sample since *RKSoundStats last looked: proof that
        * what is played above (a beep, SoundStream's programs) gets here. */
@@ -584,8 +630,16 @@ static void fill(void)
   }
 }
 
+static void rksound_probe_off(void);
+
 static void do_stop(void)
 {
+  if (suspended) {                        /* stopped already: the rest of a stop */
+    rksound_probe_off();
+    (void)hal(EntryNo_HAL_Audio, HAL_AUDIO_AMPLIFIER, 0, 0, 0);
+    jack = -1;
+    return;
+  }
   if (!streaming)
     return;
   i2s_wr(I2S_XFER, 0);
@@ -606,12 +660,17 @@ static void do_stop(void)
 /* The I2S controller the master: BCLK = MCLK / 4, LRCK = BCLK / 64,
  * 16-bit I2S; the ring primed from SoundDMA's two buffers, the DMA
  * controller started, then the transmitter. */
-static void do_start(void)
+static void do_start(const uint8_t *first)
 {
   uint64_t period_ns;
   uint32_t frames = buff_size / 4u;
 
-  do_stop();
+  if (first == NULL)
+    do_stop();
+  else
+    rksound_probe_off();                  /* starting again after silence */
+  silent_since = 0;
+  __atomic_store_n(&want_suspend, 0u, __ATOMIC_RELEASE);
   if (frames == 0)
     return;
   period_ns = (uint64_t)frames * 1000000000u / RATE;
@@ -620,8 +679,15 @@ static void do_start(void)
     periods = 4u;
   if (periods > KMAX)
     periods = KMAX;
-  for (uint32_t i = 0; i < periods; i++)
-    memcpy(slot_of(i), buffers[i & 1u], buff_size);
+  period_ns_now = period_ns;
+  if (first != NULL) {
+    /* The buffer that broke the silence first, then silence that the
+     * worker's fill replaces straight after the start. */
+    memcpy(slot_of(0), first, buff_size);
+    memset(slot_of(1), 0, (size_t)(periods - 1u) * buff_size);
+  } else
+    for (uint32_t i = 0; i < periods; i++)
+      memcpy(slot_of(i), buffers[i & 1u], buff_size);
   if (!first_start_said) {
     /* Said before I2S1's registers are first touched: were its bus clock
      * off, the access would stop this CPU here, and this line would be
@@ -636,9 +702,11 @@ static void do_start(void)
   i2s_wr(I2S_CKR, I2S_CKR_MDIV(info.mclk / (RATE * 64u)) | I2S_CKR_TSD(64) | I2S_CKR_RSD(64));
   i2s_wr(I2S_DMACR, pio ? I2S_DMACR_TDL(16) : I2S_DMACR_TDL(16) | I2S_DMACR_TDE);
   __atomic_store_n(&done, 0u, __ATOMIC_RELEASE);
-  __atomic_store_n(&produced, periods, __ATOMIC_RELEASE);
-  buff_index = 0;
-  stats.starts++;
+  __atomic_store_n(&produced, first != NULL ? 1u : periods, __ATOMIC_RELEASE);
+  if (first == NULL) {
+    buff_index = 0;
+    stats.starts++;
+  }
   stats.ahead_min = UINT32_MAX;
   stats.ahead_max = 0;
   if (stats.start_ns == 0)
@@ -664,12 +732,101 @@ static void do_start(void)
     stats.faults++;
     say("RKSound: the PL330 would not take the program (debug interface busy): PIO instead");
     pio = true;
-    do_start();
+    do_start(first);
     return;
   }
   i2s_wr(I2S_XFER, I2S_XFER_TXS);
   streaming = true;
   jack_check();
+}
+
+/* The probe's ticker: only a wake for the worker (a ticker must not
+ * wait, Kernel s.TickEvents). */
+_kernel_oserror *rksound_probe(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rksound_probe(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (suspended)
+    wake_worker();
+  return NULL;
+}
+
+static void rksound_probe_off(void)
+{
+  if (probe_ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), rksound_probe_entry, pw_saved);
+  probe_ticking = false;
+  suspended = false;
+}
+
+/* The stream stopped after silence: the transmitter and the DMA, as
+ * do_stop stops them, and nothing else (above). */
+static void do_suspend(void)
+{
+  __atomic_store_n(&want_suspend, 0u, __ATOMIC_RELEASE);
+  if (!streaming || suspended)
+    return;
+  if (!probe_ticking) {
+    if (_swix(OS_CallEvery, _INR(0, 2), PROBE_CS - 1L, rksound_probe_entry, pw_saved) != NULL)
+      return;                             /* no ticker: it keeps streaming */
+    probe_ticking = true;
+  }
+  i2s_wr(I2S_XFER, 0);
+  i2s_wr(I2S_INTCR, 0);
+  if (pio)
+    hal(EntryNo_HAL_IRQDisable, (long)info.i2s_device, 0, 0, 0);
+  else {
+    dma_stop();
+    lines(false);
+  }
+  i2s_wr(I2S_DMACR, I2S_DMACR_TDL(16));
+  i2s_clear_tx();
+  streaming = false;
+  suspended = true;
+  probe_at = now_ns();
+  stats.suspends++;
+}
+
+/* While stopped: SoundDMA asked for the buffers the time since the last
+ * look would have played, and the stream started on the first that is
+ * not silence. */
+static void probe(void)
+{
+  uint64_t now = now_ns(), period = period_ns_now != 0 ? period_ns_now : 5000000u;
+  uint32_t n = (uint32_t)((now - probe_at) / period);
+
+  if (n > 200u) {                          /* held up a long while: not all of it again */
+    probe_at = now - 200u * period;
+    n = 200u;
+  }
+  stats.probes++;
+  if ((stats.probes & 15u) == 0)
+    jack_check();
+  while (n-- > 0) {
+    uint32_t idx;
+
+    probe_at += period;
+    __atomic_store_n(&in_callback, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&running, __ATOMIC_SEQ_CST)) {
+      __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+      futex_wake(&in_callback);
+      return;
+    }
+    idx = buff_index;
+    buff_index ^= 1;
+    dma_callback(idx, dma_param);
+    __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+    futex_wake(&in_callback);
+    stats.fills++;
+    if (!silent(buffers[idx], buff_size)) {
+      stats.resumes++;
+      do_start(buffers[idx]);
+      if (streaming)
+        fill();
+      return;
+    }
+  }
 }
 
 _kernel_oserror *rksound_work(_kernel_swi_regs *r, void *pw);
@@ -686,7 +843,7 @@ _kernel_oserror *rksound_work(_kernel_swi_regs *r, void *pw)
         !__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE))
       break;
     if (c->kind == CMD_START)
-      do_start();
+      do_start(NULL);
     else if (c->kind == CMD_STOP)
       do_stop();
     else if (c->kind == CMD_MIX)
@@ -711,7 +868,7 @@ _kernel_oserror *rksound_work(_kernel_swi_regs *r, void *pw)
           (unsigned)i2s[I2S_INTSR / 4u]);
       do_stop();
       pio = true;
-      do_start();
+      do_start(NULL);
       return NULL;
     }
     if (d > said_periods && said_periods < 3u) {
@@ -724,7 +881,11 @@ _kernel_oserror *rksound_work(_kernel_swi_regs *r, void *pw)
     fill();
     if ((stats.fills & 31u) == 0)
       jack_check();
-  }
+    if (__atomic_load_n(&want_suspend, __ATOMIC_ACQUIRE) != 0 &&
+        __atomic_load_n(&running, __ATOMIC_ACQUIRE) != 0)
+      do_suspend();
+  } else if (suspended && __atomic_load_n(&running, __ATOMIC_ACQUIRE) != 0)
+    probe();
   return NULL;
 }
 
@@ -1153,7 +1314,7 @@ _kernel_oserror *rksound_command(const char *arg_string, int argc, int cmd_no, v
   say("RKSound: codec %s; %s, %s; %u Hz, buffer %u bytes, ring %u periods; jack %s%s; "
       "headphone outputs %s",
       codec_ok ? "set up" : "not answering", running ? "running" : "stopped",
-      streaming ? "streaming" : "not streaming", RATE, (unsigned)buff_size, (unsigned)periods,
+      streaming ? "streaming" : suspended ? "not streaming (silence)" : "not streaming", RATE, (unsigned)buff_size, (unsigned)periods,
       jack == 1 ? "plugged" : jack == 0 ? "empty" : "not looked at",
       (info.flags & HAL_AUDIO_FLAG_JACK_IS_UART) != 0 ? " (serial console: speaker on)"
       : jack == 1 ? " (speaker off)" : " (speaker on)", jack_phones ? "on" : "off");
@@ -1171,6 +1332,9 @@ _kernel_oserror *rksound_command(const char *arg_string, int argc, int cmd_no, v
       "PIO interrupts %llu, FIFO underruns %llu", pio ? "PIO" : "DMA", (unsigned long long)s.spurious,
       (unsigned long long)s.dma_faults, (unsigned)s.last_fsrd, (unsigned)s.last_ftrd, (unsigned)s.last_ftr,
       (unsigned long long)s.pio_irqs, (unsigned long long)s.pio_underruns);
+  say("  stopped for silence %llu times, started again %llu times, %llu looks while stopped%s",
+      (unsigned long long)s.suspends, (unsigned long long)s.resumes,
+      (unsigned long long)s.probes, suspended ? "; stopped now (silence)" : "");
   say("  loudest sample since last asked: %u of 32767 (%s)", (unsigned)s.peak,
       s.peak == 0 ? "silence" : "sound reaching RKSound");
   stats.peak = 0;
