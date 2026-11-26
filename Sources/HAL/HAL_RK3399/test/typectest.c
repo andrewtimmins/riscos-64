@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "typec.h"
+#include "usbpd.h"
 
 typedef enum { T_OPEN, T_RD, T_RA, T_RP } term_t;
 
@@ -166,6 +167,41 @@ bool typec_may_source(bool cut, int *percent)
 {
   *percent = f.percent;
   return f.percent < 0 || f.percent >= (cut ? 8 : 15);
+}
+
+/* c.usbpd's hooks: the registers only (c.usbpd itself is tested by pdtest). */
+static uint64_t fake_us;
+
+int typec_i2c_read_n(unsigned reg, uint8_t *to, unsigned n)
+{
+  for (unsigned i = 0; i < n; i++)
+    if (typec_i2c_read(reg == 0x43 ? reg : reg + i, &to[i]) != 0)
+      return -1;
+  return 0;
+}
+
+int typec_i2c_write_n(unsigned reg, const uint8_t *from, unsigned n)
+{
+  (void)from;
+  (void)n;
+  return f.dead || f.absent || reg != 0x43 ? -1 : 0;
+}
+
+bool typec_int_asserted(void)
+{
+  return false;
+}
+
+uint64_t typec_now_us(void)
+{
+  return fake_us += 1000;
+}
+
+bool typec_may_hard_reset(int *percent, int *mv)
+{
+  *percent = f.percent;
+  *mv = -1;
+  return false;
 }
 
 static void reset_fake(void)
@@ -628,6 +664,40 @@ static void test_advertised_current(void)
         typec_power());
 }
 
+/* A source's Rp on CC2 alone: the worker's call turns PD on there, and
+ * the looks stop switching the measured pin; unplugged, PD off. */
+static void test_pd_attach(void)
+{
+  unsigned writes;
+
+  fresh();
+  looks(3, "before the charger");
+  f.cc[2] = T_RP;
+  f.rp_volts = 0.9;
+  f.partner_vbus = true;
+  looks(4, "charger");
+  CHECK(typec_state() == TYPEC_SINK, "pd: state %d", typec_state());
+  CHECK(!usbpd_on(), "pd: on before the worker's call");
+  (void)typec_service();
+  CHECK(usbpd_on() && usbpd_pin() == 2, "pd: not on CC2 (%d, %u)", usbpd_on(), usbpd_pin());
+  CHECK(f.reg[0x03] == (0x20 | 0x04 | 0x02), "pd: Switches1 &%02X", f.reg[0x03]);
+  CHECK(f.reg[0x02] == (0x03 | 0x08), "pd: Switches0 &%02X", f.reg[0x02]);
+  CHECK(f.reg[0x0B] == 0x0F, "pd: Power &%02X", f.reg[0x0B]);
+  CHECK((f.reg[0x06] & 0x20) == 0, "pd: INT_MASK set: &%02X", f.reg[0x06]);
+  writes = f.pu_writes;
+  looks(10, "pd charging");
+  CHECK(f.reg[0x02] == (0x03 | 0x08), "pd: a look moved Switches0: &%02X", f.reg[0x02]);
+  CHECK(f.pu_writes == writes && !f.gpio, "pd: Rp or 5 V while a sink");
+  CHECK(typec_state() == TYPEC_SINK, "pd: left the sink state: %d", typec_state());
+  f.cc[2] = T_OPEN;
+  f.partner_vbus = false;
+  looks(3, "charger unplugged");
+  CHECK(!usbpd_on(), "pd: still on after the unplug");
+  CHECK(f.reg[0x03] == 0x20 && (f.reg[0x06] & 0x20) != 0, "pd off: Switches1 &%02X Control0 &%02X",
+        f.reg[0x03], f.reg[0x06]);
+  CHECK(typec_state() == TYPEC_UNATTACHED, "pd off: state %d", typec_state());
+}
+
 int main(void)
 {
   test_nothing();
@@ -650,6 +720,7 @@ int main(void)
   test_flat_while_charging();
   test_firmware_kept();
   test_advertised_current();
+  test_pd_attach();
   printf("typectest: %u checks, %u failures\n", checks, failures);
   return failures != 0;
 }
