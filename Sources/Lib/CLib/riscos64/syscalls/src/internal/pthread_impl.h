@@ -65,6 +65,9 @@ struct pthread {
 	 * dynamic loader and has no TLS of its own (Doc.Plans.UnixEnv 1). */
 	volatile int *riscos_cleartid;
 	volatile int *riscos_cp_word;
+	/* RiscOS-64: the thread's default heap in mimalloc, CLib's malloc
+	 * (mimalloc/ReadMe; src/malloc/mimalloc/mislot.h has its offset). */
+	void *mi_heap;
 
 	/* Part 3 -- the positions of these fields relative to
 	 * the end of the structure is external and internal ABI. */
