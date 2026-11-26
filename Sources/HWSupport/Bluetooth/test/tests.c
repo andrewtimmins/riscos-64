@@ -1093,6 +1093,59 @@ static void test_le_reconnect(void)
   le_bonded = false;
 }
 
+/* The background scan for a bonded device started again 5 s in and every
+ * 30 s after (c.le, LE_RESCAN_US), so that the controller's duplicate
+ * filter, which reports each advertiser once a scan, cannot hide a device
+ * whose first advert was missed (tticker, 26/11/2026). */
+static unsigned cmd_count_of(uint16_t opcode)
+{
+  unsigned k = 0;
+  for (unsigned i = 0; i < cmd_count; i++)
+    k += cmds[i] == opcode;
+  return k;
+}
+
+static void test_le_rescan(void)
+{
+  leaddr_t a;
+  uint8_t  ev[16];
+
+  le_bonded = false;
+  fake_now += 2000000ull;
+  le_after_pump();                          /* nothing waited for: any scan stops */
+  le_bonded = true;                         /* the SC test's bond, waited for again */
+  a.addr = the_bond.addr;
+  a.type = the_bond.addr_type;
+  fake_now += 2000000ull;
+  le_after_pump();                          /* hog puts it on the wait list */
+  cmd_count = 0;
+  le_after_pump();
+  CHECK(cmd_count_of(0x200B) == 1 && cmd_count_of(0x200C) == 1, "LE: the passive scan starts");
+  cmd_count = 0;
+  fake_now += 4000000ull;
+  le_after_pump();
+  CHECK(cmd_count == 0, "LE: not started again within 5 s");
+  fake_now += 1100000ull;
+  le_after_pump();
+  CHECK(cmd_count == 3 && cmds[0] == 0x200C && cmd_params[0][0] == 0 && cmds[1] == 0x200B &&
+        cmds[2] == 0x200C && cmd_params[2][0] == 1, "LE: 5 s in, stopped and started again (the duplicate list cleared)");
+  cmd_count = 0;
+  fake_now += 20000000ull;
+  le_after_pump();
+  CHECK(cmd_count == 0, "LE: then not again within 30 s");
+  fake_now += 10100000ull;
+  le_after_pump();
+  CHECK(cmd_count_of(0x200B) == 1, "LE: and again after 30 s");
+  cmd_count = 0;
+  ev[0] = 1; ev[1] = 0x01; ev[2] = 1; memcpy(ev + 3, a.addr.b, 6); ev[9] = 0; ev[10] = (uint8_t)-60;
+  le_event(0x02, ev, 11);                   /* its directed advert, as the Microsoft mouse sends */
+  CHECK(cmd_find(0x200D) >= 0, "LE: the bonded device's advert after a restart connects it");
+  le_connection_complete(0x0044, &a);
+  le_disconnected(0x0044, 0x16);
+  le_bonded = false;
+  le_wait_clear();
+}
+
 /* --- the SBC encoder ------------------------------------------------------- */
 
 /* libsbc (BlueZ's reference) as installed, if it is: its decoder is the
@@ -1991,6 +2044,7 @@ int main(void)
   test_le_pair_legacy_and_hog();
   test_le_pair_sc();
   test_le_reconnect();
+  test_le_rescan();
   test_le_connect_ends();
   test_att_server();
   test_hog_report_mode();
