@@ -33,7 +33,8 @@ OBJECTS  := $(OBJ)/BCMVideoHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc \
             '-DVIDEO_MODULE_NAME="RKVideo"' '-DVIDEO_DRIVER_NAME="VOP"' \
             '-DVIDEO_HARDWARE_NAME="Rockchip RK3399 VOP"' \
-            '-DVIDEO_MODE_FILE="Resources:Resources.RKVideo.PanelMon"' '-DVIDEO_MODE_NAME="PanelMon"' -DVIDEO_STARTUP_NATIVE
+            '-DVIDEO_MODE_FILE="Resources:Resources.RKVideo.PanelMon"' '-DVIDEO_MODE_NAME="PanelMon"' -DVIDEO_STARTUP_NATIVE \
+            -DVIDEO_VSYNC_ON_DEMAND
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
