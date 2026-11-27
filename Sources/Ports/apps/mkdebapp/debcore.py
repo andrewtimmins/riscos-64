@@ -176,7 +176,16 @@ def release(suite, base, refresh):
     are here: {path: sha256} for its index files."""
     p = os.path.join(IDX, "InRelease-" + suite)
     if refresh or not os.path.exists(p) or time.time() - os.path.getmtime(p) > 86400:
-        fetch("%s/dists/%s/InRelease" % (base, suite), p)
+        try:
+            fetch("%s/dists/%s/InRelease" % (base, suite), p)
+        except OSError as e:
+            # The daily look again failed (no network, or none to be had:
+            # 27/11/2026 a Pi out of sockets gave EMFILE): the copy here,
+            # still checked against the keys below, unless asked to fetch.
+            if refresh or not os.path.exists(p):
+                raise
+            progress("Debian's %s list could not be fetched again (%s): the copy of %s is used" %
+                     (suite, getattr(e, "reason", e), time.strftime("%d/%m/%Y", time.localtime(os.path.getmtime(p)))))
     k = keyring()
     if k:
         # Signed by more than one key (this release's and the next's): one
