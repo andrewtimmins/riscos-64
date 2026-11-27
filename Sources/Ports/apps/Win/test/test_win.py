@@ -393,5 +393,46 @@ class Catalogue(unittest.TestCase):
             self.assertIn('winrun -f "$A/prog/notepad++.exe"', open(os.path.join(app, "bin", "winapp")).read())
 
 
+class WinRun(unittest.TestCase):
+    """bin/winrun as *WinRun runs it from a double-click: the RISC OS name
+    the Filer gives (%*0) turned into the POSIX name Wine gets, with "/"
+    for "." in a leaf and spaces kept.  Wine is a stand-in that writes its
+    arguments down."""
+
+    def run_winrun(self, *args):
+        import subprocess
+        t = tempfile.mkdtemp()
+        try:
+            w = os.path.join(t, "win")
+            shutil.copytree(BIN, os.path.join(w, "bin"))
+            out = os.path.join(t, "args")
+            with open(os.path.join(w, "bin", "wine"), "w") as f:
+                f.write("#!/bin/sh\nfor a in \"$@\"; do printf '%%s\\n' \"$a\"; done > '%s'\n" % out)
+            os.chmod(os.path.join(w, "bin", "wine"), 0o755)
+            os.remove(os.path.join(w, "bin", "winapps"))
+            prefix = os.path.join(t, "prefix")
+            os.makedirs(prefix)
+            open(os.path.join(prefix, "system.reg"), "w").close()
+            env = dict(os.environ, WINEPREFIX=prefix, HOME=t)
+            subprocess.run(["sh", os.path.join(w, "bin", "winrun")] + list(args), env=env, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with open(out) as f:
+                return f.read().splitlines()
+        finally:
+            shutil.rmtree(t, ignore_errors=True)
+
+    def test_msi_from_the_filer(self):
+        self.assertEqual(self.run_winrun("-msi", "ADFS::HardDisc.$.Home.andy.Downloads.putty-arm64-0/85-installer/msi"),
+                         ["msiexec", "/i", "/ADFS/HardDisc/Home/andy/Downloads/putty-arm64-0.85-installer.msi"])
+
+    def test_exe_with_arguments(self):
+        self.assertEqual(self.run_winrun("ADFS::HardDisc.$.Home.andy.Downloads.7z2606-arm64/exe", "/S"),
+                         ["/ADFS/HardDisc/Home/andy/Downloads/7z2606-arm64.exe", "/S"])
+
+    def test_space_in_a_name(self):
+        self.assertEqual(self.run_winrun("ADFS::HardDisc.$.My Files.setup/exe"),
+                         ["/ADFS/HardDisc/My Files/setup.exe"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
