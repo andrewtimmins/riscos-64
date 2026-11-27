@@ -192,6 +192,32 @@ int main(void)
           "WF2_NOBORDER on an old-format window: ignored");
   }
 
+  /* A WaylandServer toplevel (Doc.Plans.WindowFrames 2): made with all
+   * three secondary flags, so that only its main flags change when the
+   * program changes its frame.  With the Wimp's furniture it has the
+   * corner adjust-size icon and the border; its flags changed to none
+   * (Wimp_OpenWindow's ALF_SETFLAGS) it has neither, the outline the work
+   * area; and back. */
+  {
+    const uint32_t own = (1u << 1) | (1u << 4) | (1u << 31);
+    wimp_win_t    *w = make(TOPLEVEL, WF2_ADJUSTCORNER | WF2_NOBORDER | WF2_NO3DBORDER);
+    uint32_t       framed = w->def.flags;
+    wimp_box_t     o = wimp_win_outline(w);
+
+    check(wimp_has_corner_adjust(&w->def) && !wimp_has_noborder(&w->def) && o.x0 == 400 - t->dx &&
+              o.y1 == 924 + t->title_height,
+          "a Wayland toplevel with the Wimp's frame: corner icon, border, title bar");
+    w->def.flags = own | (framed & 0x007F0000u);
+    o = wimp_win_outline(w);
+    check(!wimp_has_corner_adjust(&w->def) && wimp_has_noborder(&w->def) && o.x0 == 400 &&
+              o.y0 == 300 && o.x1 == 1360 && o.y1 == 924,
+          "its frame changed to the program's own: no icon, no border, the work area");
+    w->def.flags = framed;
+    o = wimp_win_outline(w);
+    check(wimp_has_corner_adjust(&w->def) && o.x0 == 400 - t->dx && o.y1 == 924 + t->title_height,
+          "and back to the Wimp's frame");
+  }
+
   /* A size drag by each edge and corner (wimp_size_drag; c.input's
    * DRAG_SIZE, Wimp_DragBox type 2 with the extended call's edge bits). */
   {
