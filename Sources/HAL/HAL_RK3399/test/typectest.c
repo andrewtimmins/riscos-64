@@ -51,6 +51,10 @@ static struct {
   unsigned gpio_off_count;   /* high to low */
   int     percent;           /* the battery's charge, -1 not known */
   double  rp_volts;          /* a source's Rp against our Rd: 0 the default's */
+  bool    backfeed;          /* our Rp, held for a look, raises VBUS 1.5 V (to 3 V at most):
+                              * what the port did with nothing in it, 27/11/2026 */
+  unsigned attaches;         /* entries to TYPEC_ATTACH_WAIT */
+  unsigned sinks;            /* entries to TYPEC_SINK */
 } f;
 
 static unsigned failures, checks;
@@ -234,13 +238,20 @@ static bool partner_is_safe_sink(void)
 static void looks(unsigned n, const char *what)
 {
   for (unsigned i = 0; i < n; i++) {
+    typec_state_t before = typec_state();
     typec_poll();
+    if (typec_state() != before && typec_state() == TYPEC_ATTACH_WAIT)
+      f.attaches++;
+    if (typec_state() != before && typec_state() == TYPEC_SINK)
+      f.sinks++;
     if ((f.reg[0x02] & 0x03) == 0x03 && (f.reg[0x02] & 0xC0) == 0)
       f.rd_seen_ms += 100;
     else
       f.rd_seen_ms = 0;
     CHECK(!f.gpio || partner_is_safe_sink(), "%s: 5 V on with no safe sink (look %u)", what, i);
-    if (f.residual > 0 && !f.gpio)
+    if (f.backfeed && (f.reg[0x02] & 0xC0) != 0)
+      f.residual = f.residual + 1.5 > 3.0 ? 3.0 : f.residual + 1.5;
+    else if (f.residual > 0 && !f.gpio)
       f.residual = f.residual > 1.0 ? f.residual - 1.0 : 0.0;
   }
 }
@@ -698,6 +709,115 @@ static void test_pd_attach(void)
   CHECK(typec_state() == TYPEC_UNATTACHED, "pd off: state %d", typec_state());
 }
 
+/* 27/11/2026: a charger unplugged, and the empty port then read an Rd on
+ * CC1, and VBUS above 0.84 V while we presented Rp to it, falling again
+ * under our Rd: sink, unattached, attach-wait, sink, over 1100 times in an
+ * hour.  Modelled as an Rd whose Rp back-feeds VBUS.  Now: one attempt,
+ * then quiet, one try a minute, and looking again once it has gone. */
+static void test_phantom_flap(void)
+{
+  unsigned l;
+
+  fresh();
+  looks(5, "empty");
+  f.cc[1] = T_RD;
+  f.backfeed = true;
+  looks(100, "phantom: 10 s");
+  CHECK(f.attaches <= 1, "phantom: %u attaches in 10 s", f.attaches);
+  CHECK(typec_state() == TYPEC_QUIET, "phantom: state %d", typec_state());
+  l = logs;
+  looks(1200, "phantom: 2 minutes");
+  CHECK(f.attaches <= 3, "phantom: %u attaches in 2 min 10 s (a try a minute at most)",
+        f.attaches);
+  CHECK(f.sinks == 0, "phantom: %u sinks", f.sinks);
+  CHECK(logs <= l + 1, "phantom: %u log lines in 2 minutes", logs - l);
+  CHECK(f.gpio_on_count == 0, "phantom: 5 V on");
+  /* Gone: looking again within 8 s, and a real sink gets 5 V. */
+  f.cc[1] = T_OPEN;
+  f.backfeed = false;
+  looks(80, "phantom gone");
+  CHECK(typec_state() == TYPEC_UNATTACHED, "phantom gone: state %d", typec_state());
+  f.cc[2] = T_RD;
+  looks(15, "a stick after the phantom");
+  CHECK(f.gpio && typec_state() == TYPEC_SOURCE, "stick after phantom: state %d",
+        typec_state());
+
+  /* A charger plugged in while quiet is taken at once. */
+  fresh();
+  f.cc[1] = T_RD;
+  f.backfeed = true;
+  looks(50, "phantom");
+  f.backfeed = false;
+  f.cc[1] = T_RP;
+  f.partner_vbus = true;
+  looks(3, "charger while quiet");
+  CHECK(typec_state() == TYPEC_SINK, "charger while quiet: state %d", typec_state());
+  CHECK(!f.gpio, "charger while quiet: 5 V on");
+}
+
+/* A source that comes and goes every 300 ms for ever: we stay Rd, take its
+ * power when it is there, and do not keep looking for sinks or logging. */
+static void test_flapping_source(void)
+{
+  unsigned l = 0, a = 0;
+
+  fresh();
+  looks(5, "empty");
+  for (unsigned i = 0; i < 2400; i++) {
+    bool on = (i / 3u) % 2u == 0;
+    f.cc[1] = on ? T_RP : T_OPEN;
+    f.partner_vbus = on;
+    if (i == 1200)
+      l = logs, a = f.attaches;
+    looks(1, "flapping source");
+  }
+  CHECK(logs == l, "flapping source: %u log lines in the second 2 minutes", logs - l);
+  CHECK(f.attaches == a, "flapping source: %u attaches in the second 2 minutes",
+        f.attaches - a);
+  CHECK(f.gpio_on_count == 0, "flapping source: 5 V on");
+  /* It stops, unplugged: looking again. */
+  f.cc[1] = T_OPEN;
+  f.partner_vbus = false;
+  looks(80, "flapping source gone");
+  CHECK(typec_state() == TYPEC_UNATTACHED, "flapping source gone: state %d", typec_state());
+  /* Plugged in steadily, and unplugged after a minute: an ordinary attach,
+   * with nothing remembered. */
+  f.cc[1] = T_RP;
+  f.partner_vbus = true;
+  looks(600, "steady charger");
+  CHECK(typec_state() == TYPEC_SINK, "steady charger: state %d", typec_state());
+  f.cc[1] = T_OPEN;
+  f.partner_vbus = false;
+  looks(3, "steady charger unplugged");
+  CHECK(typec_state() == TYPEC_UNATTACHED, "steady charger unplugged: state %d", typec_state());
+}
+
+/* A charger that gives VBUS only after our Rd for 150 ms, hot-plugged, and
+ * the port's VBUS changes counted for the USB module (HAL_BMU 9). */
+static void test_hotplug_and_events(void)
+{
+  unsigned e;
+
+  fresh();
+  looks(5, "empty");
+  e = typec_power_events();
+  f.cc[1] = T_RP;
+  f.partner_vbus = true;
+  f.source_waits_rd = true;
+  looks(30, "charger hot-plugged");
+  CHECK(typec_state() == TYPEC_SINK, "hot-plug: state %d", typec_state());
+  CHECK(f.attaches == 0, "hot-plug: %u attaches (Rp presented to a charger)", f.attaches);
+  CHECK(typec_power_events() == e + 1, "hot-plug: %u events", typec_power_events() - e);
+  f.cc[1] = T_OPEN;
+  f.partner_vbus = false;
+  looks(10, "charger unplugged");
+  CHECK(typec_power_events() == e + 2, "unplug: %u events", typec_power_events() - e);
+  f.cc[2] = T_RD;
+  looks(15, "stick");
+  CHECK(f.gpio, "stick: 5 V off");
+  CHECK(typec_power_events() == e + 3, "stick: %u events", typec_power_events() - e);
+}
+
 int main(void)
 {
   test_nothing();
@@ -721,6 +841,9 @@ int main(void)
   test_firmware_kept();
   test_advertised_current();
   test_pd_attach();
+  test_phantom_flap();
+  test_flapping_source();
+  test_hotplug_and_events();
   printf("typectest: %u checks, %u failures\n", checks, failures);
   return failures != 0;
 }
