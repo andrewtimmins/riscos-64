@@ -28,6 +28,23 @@
   appstore.py updates            which installed applications have updates
   appstore.py update <name>      install the new version over it
   appstore.py installed          what is installed
+  appstore.py inspect <file>     a .deb a person has: what it is and needs
+  appstore.py installdeb <file>  make the application from that file
+
+A .deb file (Doc.Plans.DebFiles: double-clicked, type &A4D DebPkg) is
+looked at first, and inspect prints
+
+  DEB <tab> package <tab> version <tab> architecture <tab> file bytes <tab> installed KB <tab> summary <tab> more
+  DEBFILE <tab> the file's RISC OS name
+  DEBMATCH <tab> yes or no: the file is Debian 13's own (its SHA256 is the signed index's)
+  DEP <tab> dependency <tab> ours, skip, debian or missing <tab> detail
+  NEED <tab> packages from Debian 13 <tab> bytes to download <tab> KB on the disc in all
+  SCRIPTS <tab> its maintainer scripts (never run: debcore does not run them)
+  INSTALLED <tab> name <tab> version   (installed already: Install replaces it)
+  ADMIN <tab> yes or no               (installing into AppsUnix needs an administrator)
+
+or ERROR with the reason it cannot be installed (another architecture, not a
+Debian package, damaged, no desktop application in it).
 
 A package named "win:<id>" is a Windows program from wincatalogue
 (winstore.py; Doc.Plans.WindowsSubsystem 8.5): installed into AppsWin.
@@ -104,10 +121,14 @@ def save_db(db):
         json.dump(db, f, indent=1, sort_keys=True)
     os.replace(DB + ".new", DB)
     # And as plain lines, which the window reads at its start without the
-    # worker: name <tab> package <tab> version.
+    # worker: name <tab> package <tab> version <tab> "file" for one made from
+    # a person's .deb (no update from Debian is offered for it) <tab> its
+    # summary.
     with open(INSTALLED + ".new", "w") as f:
         for k, v in sorted(db["apps"].items()):
-            f.write("%s\t%s\t%s\n" % (k, v["package"], v["version"]))
+            f.write("%s\t%s\t%s\t%s\t%s\n" % (k, v["package"], v["version"],
+                                              "file" if v.get("source") == "file" else "",
+                                              v.get("summary", "").replace("\t", " ")))
     os.replace(INSTALLED + ".new", INSTALLED)
 
 
@@ -255,10 +276,94 @@ def install_windows(package, replace=False):
     out("DONE !%s installed in AppsWin" % e["name"])
 
 
-def install(package, name=None, replace=False):
+def administrator():
+    """root, or in group wheel (gid 10: Doc.Plans.Users2 4.1), as Configure's
+    pages decide (c.sshsetup caller_admin)."""
+    try:
+        return os.getuid() == 0 or os.getgid() == 10 or 10 in os.getgroups()
+    except (AttributeError, OSError):
+        return True
+
+
+def debfile_mod():
+    import debfile
+    return debfile
+
+
+def read_deb(path):
+    """debfile.read, with every refusal as an ERROR line."""
+    dbf = debfile_mod()
+    if not os.path.isfile(path):
+        fail("there is no file %s" % riscos(path))
+    try:
+        info = dbf.read(path)
+    except dbf.DebError as e:
+        fail(str(e))
+    why = dbf.check_arch(info)
+    if why:
+        fail(why)
+    if not info["desktop"]:
+        fail("%s %s has no desktop application in it (no .desktop entry), so there is nothing to put in "
+             "AppsUnix. The AppStore installs desktop applications; command-line programs from Debian "
+             "packages are not installed this way yet." % (info["package"], info["version"]))
+    return dbf, info
+
+
+def cmd_inspect(path):
+    """What the "Install this package" view shows (the module's docstring)."""
+    out("STAGE Reading the package")
+    dbf, info = read_deb(path)
+    ar = archive()
+    official = ar.pk.get(info["package"], {}).get("SHA256") == info["sha256"]
+    stop, skips = debcore.stops_and_skips(ar)
+    stop.discard(info["package"])
+    dbf.add_to_archive(ar, info, path)
+    deps = dbf.needs(ar, info, stop, skips)
+    saved = debcore.notes[:]
+    order, _ = debcore.closure(ar, [info["package"]], stop, skips)
+    del debcore.notes[len(saved):]
+    rest = [n for n in order if n != info["package"]]
+    more = next((l for l in info["description"].splitlines() if l.strip()), "")
+    out("DEB", info["package"], info["version"], info["arch"], info["size"], info["installed_kb"],
+        info["summary"], more)
+    out("DEBFILE", riscos(os.path.abspath(path)))
+    out("DEBMATCH", "yes" if official else "no")
+    for text, state, detail in deps:
+        out("DEP", text, state, detail)
+    out("NEED", len(rest), sum(int(ar.pk[n].get("Size", 0)) for n in rest),
+        sum(int(ar.pk[n].get("Installed-Size", 0) or 0) for n in order))
+    if info["scripts"]:
+        out("SCRIPTS", " ".join(info["scripts"]))
+    for k, v in load_db()["apps"].items():
+        if v["package"] == info["package"]:
+            out("INSTALLED", k, v["version"])
+    out("ADMIN", "yes" if administrator() else "no")
+    out("DONE %s %s" % (info["package"], info["version"]))
+
+
+def install_deb(path):
+    """The application made from a person's .deb (Doc.Plans.DebFiles): the
+    same as a Debian 13 install (debcore.build, into AppsUnix, shared
+    libraries counted, the database), its dependencies from Debian 13; one
+    already installed from either is replaced."""
+    if not administrator():
+        fail("installing into AppsUnix needs an administrator: ask one to install this package")
+    dbf, info = read_deb(path)
+    ar = archive()
+    stop, skips = debcore.stops_and_skips(ar)
+    stop.discard(info["package"])
+    dbf.add_to_archive(ar, info, path)
+    missing = [(t, d) for t, st, d in dbf.needs(ar, info, stop, skips) if st == "missing"]
+    if missing:
+        fail("%s needs %s, which Debian 13 does not have (%s), so it cannot be installed here" %
+             (info["package"], missing[0][0], missing[0][1]))
+    return install(info["package"], replace=True, deb=path, ar=ar)
+
+
+def install(package, name=None, replace=False, deb=None, ar=None):
     if package.startswith("win:"):
         return install_windows(package, replace)
-    ar = archive()
+    ar = ar or archive()
     if package not in ar.pk:
         fail("Debian 13 has no package %s" % package)
     mk = marks()
@@ -272,14 +377,17 @@ def install(package, name=None, replace=False):
     for k, v in db["apps"].items():
         if v["package"] == package and not replace:
             fail("%s is installed already, as !%s" % (package, k))
+        if v["package"] == package and replace and not name:
+            name = k                    # the same application, made again
     work = os.path.join(DATA, "work")
     shutil.rmtree(work, ignore_errors=True)
     stage = os.path.join(APPS, ".appstore-new")
     shutil.rmtree(stage, ignore_errors=True)
     os.makedirs(stage, exist_ok=True)
     a = argparse.Namespace(package=package, name=name, out=stage, entry=None, with_=[], without=[], ours=[],
-                           libc=None, work=work, no_tar=True, keep_tree=True, refresh=False, avoid=avoid)
-    out("PROGRESS making %s %s" % (package, ar.pk[package]["Version"]))
+                           libc=None, work=work, no_tar=True, keep_tree=True, refresh=False, avoid=avoid,
+                           deb=deb)
+    out("PROGRESS making %s %s%s" % (package, ar.pk[package]["Version"], " from the file" if deb else ""))
     try:
         info = debcore.build(a)
     except SystemExit as e:
@@ -326,7 +434,11 @@ def install(package, name=None, replace=False):
     rostool("types", dest)
     rostool("cli", "Filer_Boot " + riscos(dest))
     db["apps"][name] = {"package": package, "version": info["version"], "packages": info["packages"],
-                        "shared": shared, "dir": dest, "installed": time.strftime("%d/%m/%Y %H:%M")}
+                        "shared": shared, "dir": dest, "installed": time.strftime("%d/%m/%Y %H:%M"),
+                        "summary": ar.pk[package].get("Description", "")}
+    if deb:
+        db["apps"][name].update({"source": "file", "file": riscos(os.path.abspath(deb)),
+                                 "sha256": ar.pk[package]["SHA256"]})
     save_db(db)
     out("INSTALLED", name, package, info["version"])
     out("DONE !%s installed in %s (%d shared libraries)" % (name, riscos(APPS), len(shared)))
@@ -376,6 +488,8 @@ def updates():
     except (ImportError, ValueError):
         wcat = {}
     for name, app in sorted(db["apps"].items()):
+        if app.get("source") == "file":
+            continue                    # made from a person's .deb: not Debian's to update
         if app["package"].startswith("win:"):
             e = wcat.get(app["package"][4:])
             if e and e["version"] != app["version"]:
@@ -403,7 +517,8 @@ def main():
     import signal
     signal.signal(signal.SIGTERM, cancelled)
     ap = argparse.ArgumentParser(prog="appstore")
-    ap.add_argument("command", choices=["list", "refresh", "install", "remove", "updates", "update", "installed"])
+    ap.add_argument("command", choices=["list", "refresh", "install", "remove", "updates", "update", "installed",
+                                        "inspect", "installdeb"])
     ap.add_argument("arg", nargs="?")
     ap.add_argument("--name")
     a = ap.parse_args()
@@ -417,6 +532,10 @@ def main():
             install(a.arg, a.name)
         elif a.command == "remove":
             remove(a.arg)
+        elif a.command == "inspect":
+            cmd_inspect(a.arg or "")
+        elif a.command == "installdeb":
+            install_deb(a.arg or "")
         elif a.command == "updates":
             updates()
         elif a.command == "update":
@@ -424,6 +543,9 @@ def main():
             n = (a.arg or "").lstrip("!")
             if n not in db["apps"]:
                 fail("!%s was not installed by the AppStore" % n)
+            if db["apps"][n].get("source") == "file":
+                fail("!%s was installed from a package file, not from Debian 13: install a newer file to "
+                     "update it" % n)
             install(db["apps"][n]["package"], n, replace=True)
         elif a.command == "installed":
             for k, v in sorted(load_db()["apps"].items()):
