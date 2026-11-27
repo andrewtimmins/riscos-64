@@ -247,6 +247,25 @@ static void test_root(void)
   reg[OHCI_RH_PORT_STATUS(0) / 4] = OHCI_PS_PPS;
   check(hc->ops->root_reset(hc, 1) == USB_ROOT_EMPTY, "an empty port is empty");
   port_speed = (int)USB_SPEED_FULL;
+
+  /* The port disabled under a device (a port error): a change, and the
+   * device to be found again; with nothing on the port, only cleared. */
+  {
+    static usbd_device_t on_port;
+    hc->root[0] = &on_port;
+    reg[OHCI_RH_PORT_STATUS(0) / 4] = OHCI_PS_CCS | OHCI_PS_PPS | OHCI_PS_PESC;
+    check(hc->ops->root_changed(hc), "a port disabled under its device is a change");
+    check(hc->root_lost[0], "and its device is to be found again");
+    check((reg[OHCI_RH_PORT_STATUS(0) / 4] & OHCI_PS_PESC) == 0, "the enable change cleared");
+    hc->root_lost[0] = false;
+    reg[OHCI_RH_PORT_STATUS(0) / 4] = OHCI_PS_CCS | OHCI_PS_PPS | OHCI_PS_PES | OHCI_PS_PSSC;
+    check(!hc->ops->root_changed(hc) && !hc->root_lost[0], "a suspend change alone is not");
+    check((reg[OHCI_RH_PORT_STATUS(0) / 4] & OHCI_PS_PSSC) == 0, "but is cleared");
+    hc->root[0] = NULL;
+    reg[OHCI_RH_PORT_STATUS(0) / 4] = OHCI_PS_CCS | OHCI_PS_PPS | OHCI_PS_PESC;
+    check(!hc->ops->root_changed(hc) && !hc->root_lost[0], "nor with no device on the port");
+    reg[OHCI_RH_PORT_STATUS(0) / 4] = OHCI_PS_CCS | OHCI_PS_PPS | OHCI_PS_PES;
+  }
 }
 
 static void test_control(void)
