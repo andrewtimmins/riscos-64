@@ -344,6 +344,7 @@ class Sync(unittest.TestCase):
         os.makedirs(os.path.join(self.appswin, "!FooEditor"))
         self.wa.cmd_sync(None)
         self.assertFalse(os.path.exists(os.path.join(self.appswin, "!FooEditor", "WinApp")))
+        self.assertTrue(os.path.exists(os.path.join(self.appswin, "!FooEditor2", "WinApp")))
 
 
 class Catalogue(unittest.TestCase):
