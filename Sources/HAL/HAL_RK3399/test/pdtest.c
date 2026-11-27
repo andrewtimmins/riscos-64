@@ -393,6 +393,25 @@ static void test_hard_reset(void)
   CHECK(f.hard_resets == 2 && (f.reg[0x02] & 0x03) == 0x03, "after the replug: %u &%02X",
         f.hard_resets, f.reg[0x02]);
   CHECK(mv_now() == 0, "contract from nothing");
+  /* The Type-C layer sees our replug as a detach and attaches again
+   * (27/11/2026: a plain Type-C charger was replugged every 11 s): that
+   * attach must remember the failures and give up, not start over. */
+  fresh();
+  f.may_hard_reset = true;
+  run_ms(650 + 5500 + 4600);              /* two Hard Resets, then Rd off */
+  CHECK((f.reg[0x02] & 0x03) == 0, "replug (again): Rd still on: &%02X", f.reg[0x02]);
+  run_ms(320);
+  run_ms(600);                            /* the Type-C layer's attach, as on the board */
+  CHECK(usbpd_attach(1), "attach after the replug");
+  run_ms(30000);
+  CHECK(f.hard_resets == 2 && (f.reg[0x02] & 0x03) == 0x03,
+        "after our replug's attach: Hard Resets %u, not 2; Rd &%02X", f.hard_resets,
+        f.reg[0x02]);
+  /* A later attach (a person's replug) starts afresh. */
+  fresh();
+  f.may_hard_reset = true;
+  run_ms(700);
+  CHECK(f.hard_resets == 1, "a new attach: Hard Resets %u, not 1", f.hard_resets);
   /* After a Hard Reset, the source's capabilities: a contract, IDs from 0. */
   fresh();
   f.may_hard_reset = true;
