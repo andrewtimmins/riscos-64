@@ -40,8 +40,3 @@ pref("network.http.http3.enable", false);
 // back end then plays through libpulse.so.0 (Sources.Ports.recipes.libpulse,
 // on SoundStream).
 pref("media.cubeb.sandbox", false);
-// The frame (tdeco 25/11/2026): the Wimp's title bar and icons, never a
-// second one of Firefox's own with its tabs in it.  Off, Firefox's GTK
-// window asks for server-side decorations (KDE's server-decoration, which
-// the WaylandServer answers Server) and the tab strip goes below.
-pref("browser.tabs.inTitlebar", 0);
