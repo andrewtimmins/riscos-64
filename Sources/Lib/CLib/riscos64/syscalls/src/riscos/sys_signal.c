@@ -12,7 +12,7 @@
 
 enum { S_ACTION = 0, S_MASK = 1, S_PENDING = 2, S_SEND = 3, S_WAIT = 4, S_SUSPEND = 5,
        S_ALTSTACK = 6, S_RETURN = 7 };
-enum { TO_TASK = 0, TO_THREAD = 1, TO_GROUP = 2, TO_ALL = 3 };
+enum { TO_TASK = 0, TO_THREAD = 1, TO_GROUP = 2, TO_ALL = 3, TO_ANY_THREAD = 4 };
 
 static long sig(long reason, long r1, long r2, long r3, long r4, long r5, long *out)
 {
@@ -27,6 +27,22 @@ static long sig(long reason, long r1, long r2, long r3, long r4, long r5, long *
 static long send(long whom, long id, long signal, long value, long queued)
 {
 	return sig(S_SEND, whom, id, signal, value, queued, NULL);
+}
+
+/* A thread of another task (OS_Signal 3, to whom 4), in task, or in any if
+ * task is 0: tgkill and tkill across tasks, which Wine's server sends its
+ * clients' threads (SIGUSR1 to stop one, SIGQUIT to end it).  A kernel
+ * without it (Bad OS_Signal call) is "no such thread", as before. */
+static long send_other_thread(long task, long tid, long signal)
+{
+	long r[10], e;
+	if (tid <= 0 || task < 0) return -EINVAL;
+	__riscos_regs(r);
+	r[0] = S_SEND; r[1] = TO_ANY_THREAD; r[2] = tid; r[3] = signal;
+	r[4] = 0; r[5] = 0; r[6] = task;
+	e = __riscos_call(OS_Signal, r);
+	if (e == -EINVAL && signal >= 0 && signal <= 64) return -ESRCH;
+	return e < 0 ? e : 0;
 }
 
 /* kill's pid: a task, the caller's group (0), every task but the
@@ -86,13 +102,17 @@ hidden long __riscos_sys_signal(long n, long a, long b, long c, long d, long e, 
 	case SYS_kill:
 		return kill_(a, b);
 	case SYS_tkill:
-		return send(TO_THREAD, a, b, 0, 0);
+		/* The caller's own thread as before; else another task's. */
+		if ((err = send(TO_THREAD, a, b, 0, 0)) != -ESRCH) return err;
+		return send_other_thread(0, a, b);
 	case SYS_tgkill: {
 		long r[10];
+		if (a <= 0 || b <= 0) return -EINVAL;
 		__riscos_regs(r);
 		r[0] = 5;                                 /* OS_Process 5: Identify */
 		if ((err = __riscos_call(OS_Process, r)) < 0) return err;
-		if (a != r[0]) return -ESRCH;             /* another task's thread */
+		if (a != r[0])                            /* another task's thread */
+			return send_other_thread(a, b, c);
 		return send(TO_THREAD, b, c, 0, 0);
 	}
 	case SYS_rt_sigqueueinfo: {
