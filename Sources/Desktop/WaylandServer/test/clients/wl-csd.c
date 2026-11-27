@@ -79,6 +79,7 @@ static void x_configure(void *data, struct xdg_surface *x, uint32_t serial)
 
 static const struct xdg_surface_listener x_listener = { x_configure };
 
+
 static void t_configure(void *data, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *states)
 {
   win_t    *v = data;
