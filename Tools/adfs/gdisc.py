@@ -713,13 +713,15 @@ class GEntry:
         self.attributes = attributes
         self.mtime = mtime_ns
         self.links = links
+        self.uid = 0                   # owner and group (mkg --owner)
+        self.gid = 0
         self.xattr = 0                 # an attribute object's disc address, or 0
 
     def encode(self, name_at, name_length):
         e = bytearray(64)
         struct.pack_into("<QII", e, 0, self.length, self.address,
                          (self.ftype & 0xFFF) | (self.kind << 12))
-        struct.pack_into("<HHIII", e, 16, self.mode & 0xFFFF, self.attributes, 0, 0,
+        struct.pack_into("<HHIII", e, 16, self.mode & 0xFFFF, self.attributes, self.uid, self.gid,
                          self.links)
         struct.pack_into("<qqq", e, 32, self.mtime, self.mtime, self.mtime)
         struct.pack_into("<IHH", e, 56, name_at, name_length,
