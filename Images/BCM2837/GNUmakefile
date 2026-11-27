@@ -101,6 +101,10 @@ DASH     := ../../Sources/Utilities/Dash
 # LinuxSubsystem: static Linux AArch64 programs, as members of !Unix
 # (Doc.Plans.LinuxBinaries 7.6), after the C library its helper links.
 LINUXSS  := ../../Sources/Linux/LinuxSubsystem
+# WindowsSubsystem: Windows ARM64 programs under !Win's Wine (Doc.Plans.
+# WindowsSubsystem), in the ROM as LinuxSubsystem is (Andy, 27/11/2026);
+# !Win carries only Wine's files.
+WINSS    := ../../Sources/Windows/WindowsSubsystem
 VDU      := ../../Sources/Video/Render/VDU
 SPREXTEND := ../../Sources/Video/Render/SprExtend
 HOURGLASS := ../../Sources/Video/Render/Hourglass
@@ -224,7 +228,7 @@ WEBDAV    := ../../Sources/Networking/WebDAV
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
-            $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem \
+            $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(BCMVIDEO)/$(WORK)/BCMVideo $(VIDEOCORE)/$(WORK)/VideoCore \
             $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(SOUNDMODS) \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
@@ -265,6 +269,7 @@ components:
 	@$(MAKE) -s -C $(TERMINAL)
 	@$(MAKE) -s -C $(DASH)
 	@$(MAKE) -s -C $(LINUXSS)
+	@$(MAKE) -s -C $(WINSS)
 	@$(MAKE) -s -C $(VDU)
 	@$(MAKE) -s -C $(SPREXTEND)
 	@$(MAKE) -s -C $(HOURGLASS)
