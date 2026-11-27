@@ -32,6 +32,9 @@ static long vm(long reason, long r1, long r2, long r3, long r4, long r5, long r6
  * areas only native code uses, mapped the same in every task, never OS_VM's
  * (the GPU pool's buffer objects, tmpfs's store). */
 #define SHARED_HIGH_BASE 0x00007F0000000000ul
+/* The upper application range's bottom (Kernel h.process APP_UPPER_BASE):
+ * below it, application space and the shared 32-bit module area only. */
+#define APP_UPPER_BASE   0x0000000003000000ul
 #define SHARED_HIGH_END  0x00007F8000000000ul
 
 static int in_shared_high(unsigned long at, unsigned long length)
@@ -348,7 +351,18 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 		 * loader's RELRO for a PIE program the kernel put there (a
 		 * Debian program's) is not refused.  OS_VM would say it is
 		 * not its range. */
-		if ((unsigned long)a + (unsigned long)b <= 0x100000000ul) return 0;
+		if ((unsigned long)a + (unsigned long)b <= 0x100000000ul) {
+			/* Except the low window (Kernel h.vm, vm_in_low_window;
+			 * Doc.Plans.WindowsSubsystem 2.3): above the upper
+			 * application range's program segments a native task
+			 * may hold OS_VM's memory below 4 GB, at addresses it
+			 * asked for (Wine's), and that has protections.  What
+			 * OS_VM says is not its own is application space, as
+			 * before. */
+			long q[10];
+			if ((unsigned long)a < APP_UPPER_BASE ||
+			    vm(VM_QUERY, a, 0, 0, 0, 0, 0, q) < 0 || q[0] == 0) return 0;
+		}
 		return protect_range((unsigned long)a, (unsigned long)b, c);
 	case SYS_msync:
 		if ((c & MS_INVALIDATE) && __riscos_mlocked(a, b)) return -EBUSY;   /* sys_mlock.c */
