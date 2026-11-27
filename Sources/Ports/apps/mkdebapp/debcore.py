@@ -1235,9 +1235,10 @@ def build(a):
         "electron": any(os.path.basename(p) in ("chrome-sandbox", "libffmpeg.so") for p in app_files) or
                     a.package.startswith("chromium"),
     }
-    if flags["x11"] and not flags["wayland"] and not (flags["gtk3"] or flags["gtk4"] or flags["qt5"] or
-                                                       flags["qt6"] or flags["sdl"]):
-        note("X11 only: the program draws through Xlib and has no Wayland toolkit")
+    x11_only = flags["x11"] and not flags["wayland"] and not (flags["gtk3"] or flags["gtk4"] or flags["qt5"] or
+                                                               flags["qt6"] or flags["sdl"])
+    if x11_only:
+        note("X11 only: the program draws through Xlib, on the WaylandServer's Xwayland (X11=yes)")
     if flags["glx"]:
         note("links libGL.so.1: its GL functions work on a context from EGL (SDL on Wayland); GLX itself fails (no X server)")
     if flags["pulse"]:
@@ -1341,7 +1342,20 @@ def build(a):
               "  export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1",
               "  export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_DISABLE_GPU_SANDBOX=1",
               "  export LIBGL_ALWAYS_SOFTWARE=1 MOZ_WEBRENDER=0"]
-    L += ["  export NO_AT_BRIDGE=1", "  unset DISPLAY", "}"]
+    # X11 through Xwayland (the WaylandServer starts it at the first X
+    # client, Doc.Plans.Wayland 16): for a program with no Wayland toolkit,
+    # or one whose quirks say X11=yes (VLC's Qt interface and FreetuxTV's
+    # embedded video need X); else no DISPLAY, so a toolkit that can do
+    # both takes Wayland.
+    L += ["  export NO_AT_BRIDGE=1",
+          '  if [ "${X11:-no}" = yes ]; then',
+          "    export DISPLAY=${XWAYLAND_DISPLAY:-:0} QT_QPA_PLATFORM=xcb GDK_BACKEND=x11",
+          "    unset SDL_VIDEODRIVER",
+          "  else",
+          "    unset DISPLAY",
+          "  fi", "}"]
+    if x11_only:
+        L.insert(L.index("prepare() {"), "X11=yes")
     if flags["electron"]:
         L += ["start() {", '  "$BIN" --no-sandbox --ozone-platform=wayland --disable-gpu --no-zygote "$@"', "}"]
     q = os.path.join(HERE, "quirks", a.package)
