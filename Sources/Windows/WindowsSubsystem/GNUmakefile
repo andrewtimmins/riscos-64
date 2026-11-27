@@ -23,11 +23,12 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module
+SOURCES  := module types
+HEADERS  := types
 OBJECTS  := $(OBJ)/WindowsSubsystemHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(OBJ)/resources.s.o
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ)/inc -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
@@ -53,7 +54,12 @@ $(OBJ)/WindowsSubsystemHdr.s $(OBJ)/WindowsSubsystemHdr.h &: cmhg/WindowsSubsyst
 $(OBJ)/WindowsSubsystemHdr.o: $(OBJ)/WindowsSubsystemHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% $(OBJ)/WindowsSubsystemHdr.h | libraries
+# The headers in h/ are included as "types.h".
+$(OBJ)/inc/%.h: h/%
+	@mkdir -p $(OBJ)/inc
+	cp $< $@
+
+$(OBJ)/%.o: c/% $(OBJ)/WindowsSubsystemHdr.h $(addprefix $(OBJ)/inc/,$(addsuffix .h,$(HEADERS))) | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(WORK)/WindowsSubsystem.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)

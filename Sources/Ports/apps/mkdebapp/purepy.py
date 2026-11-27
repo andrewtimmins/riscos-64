@@ -20,9 +20,11 @@ readelf, gpgv or PIL:
   pgp_verify     an InRelease's OpenPGP signature checked against a keyring
                  (RSA, SHA-256/512, RFC 4880 v4 signatures)
   dearmor        an ASCII-armoured key block as binary packets
-  png_read       a PNG as RGBA rows (8-bit, any colour type, not interlaced)
-  sprites        an RGBA image as the three !Sprites files (png2sprite.py's
-                 layout, Sources.Ports.apps.png2sprite)
+  png_read       a PNG as RGBA rows (8-bit, any colour type, not interlaced);
+                 png_decode the same from bytes
+  sprites        a PNG as the three !Sprites files (png2sprite.py's layout,
+                 Sources.Ports.apps.png2sprite); sprites_image the same from
+                 RGBA rows
 """
 import base64
 import hashlib
@@ -340,7 +342,11 @@ def pgp_verify(text, keyring):
 
 def png_read(path):
     """(width, height, [row of (r, g, b, a)]) of an 8-bit PNG."""
-    data = open(path, "rb").read()
+    return png_decode(open(path, "rb").read())
+
+
+def png_decode(data):
+    """png_read's answer for a PNG in memory."""
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError("not a PNG")
     i, idat, plte, trns = 8, b"", None, None
@@ -492,7 +498,12 @@ def _sprite(name, img, w, h, mode, new_format):
 def sprites(name, png, out):
     """!Sprites, !Sprites22 and !Sprites11 for an application from a PNG,
     as png2sprite.py makes them (names cut to 12 characters, "sm" + 10)."""
-    img = png_read(png)
+    sprites_image(name, png_read(png), out)
+
+
+def sprites_image(name, img, out):
+    """sprites' files from an image already decoded: (width, height,
+    [row of (r, g, b, a)])."""
     if max(p[3] for row in img[2] for p in row) < 128:
         raise ValueError("the icon has nothing opaque in it")
     name = name.lower()[:12]
