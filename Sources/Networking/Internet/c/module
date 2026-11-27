@@ -27,10 +27,11 @@
  * SWIs' BSD errors into error blocks (inet_error: &20E00 plus the error,
  * with the original's messages), and answers Service_DCIDriverStatus.
  *
- * The stack has one lock, inet_lock, a spin lock, which is what splnet
- * was: a SWI, a command and the ticker each take it while they are in
- * the stack.  It is never taken by the DCI receive handler, which may
- * run in an interrupt and only fills a ring (c.if).
+ * The stack has one lock, inet_lock, which is what splnet was: a SWI, a
+ * command and the ticker each take it while they are in the stack.  A
+ * waiter spins a moment and then sleeps on the lock's word (inet_lock).
+ * It is never taken by the DCI receive handler, which may run in an
+ * interrupt and only fills a ring (c.if).
  */
 
 #include <stdbool.h>
@@ -58,7 +59,11 @@ extern void inet_work_entry(void);
 #define INET_TICK_CS 20L
 
 static void          *private_word;
-static volatile int   stack_held;
+/* The stack's lock (inet_lock): 0 free, 1 held, 2 held and slept on.  A
+ * word in the module's workspace, in the shared space, as sleep_word is,
+ * so that any thread may wait on it with OS_Futex &100 for a bounded
+ * time and wake it with &101. */
+static volatile uint32_t stack_held;
 static bool           ticking;
 static unsigned long  worker;           /* the softnet worker's handle; 0 none */
 static volatile int   softnet_wanted;   /* the original's callbackflag */
@@ -92,11 +97,24 @@ bool                  ipforwarding;
 #define HELD_REPORT_CS 1000ul
 static void *volatile         held_by;
 static volatile unsigned long held_since;
+static volatile unsigned long held_thread;  /* its thread (OS_Thread 4's number) */
 
 static void took(void *at)
 {
   held_by = at;
+  held_thread = (unsigned long)_kernel_thread_handle();
   held_since = inet_now();
+}
+
+/* The lock tried for once, as the worker and the ticker do: free, it is
+ * taken (0 to 1); held, it is left as it is, so that a mark that someone
+ * sleeps on it (2) is never lost. */
+static bool try_lock(void)
+{
+  uint32_t free_word = 0;
+
+  return __atomic_compare_exchange_n(&stack_held, &free_word, 1u, false, __ATOMIC_ACQUIRE,
+                                     __ATOMIC_RELAXED);
 }
 
 /* The debug port's character routine (OS_ReadSysInfo 11), for what is
@@ -135,31 +153,77 @@ static void debug_line(const char *line)
  * spun here for ever and every timer thread waited behind it). */
 #define WAIT_REPORT_CS 200ul
 
+/* How many times a waiter looks at the lock before it sleeps: a holder
+ * running on another CPU is out of the stack in a few microseconds, and a
+ * sleep and a wake cost more than that. */
+#define SPIN_TRIES 2000u
+
+/* How long one sleep on the lock is at most, in nanoseconds: the wake
+ * from inet_unlock ends it at once; the limit is for a thread with no
+ * task, which may wait on a shared futex only for a bounded time (Kernel
+ * c.futex, swi_futex), and so that a lost wake costs a centisecond. */
+#define SLEEP_NS 10000000L
+
+/* The lock, as a futex-based mutex (Drepper's, as c.module of the WiFi
+ * module takes its bus): a moment's spin, then the word marked as slept
+ * on (2) and a sleep on it, which inet_unlock ends.
+ *
+ * It was a spin lock alone until 27/11/2026, and that stopped the
+ * Pinebook Pro for 2 to 4 s at a time, six times in a session (serial
+ * log of 27/11, "waited 2 s for the stack's lock"): DHCP's transient
+ * callback ran on the thread that had last let go of the RISC OS lock,
+ * the Portable module's USB PD worker, a real-time thread at level 30,
+ * and spun here holding the RISC OS lock, so that every timer thread,
+ * the callback thread and the legacy interrupt threads waited behind it,
+ * while the lock's holder, ready to run but not running, was nowhere
+ * among the threads that wait or run.  A waiter that sleeps lets go of
+ * the RISC OS lock for as long as it sleeps (Kernel c.sched,
+ * sched_block) and gives its CPU to whatever is ready there, the holder
+ * too.
+ *
+ * A thread that may not sleep at all (OS_Futex refuses it) spins as
+ * before, a centisecond at a time. */
 void inet_lock(void)
 {
   unsigned long began = 0, next = 0;
 
-  while (__atomic_exchange_n(&stack_held, 1, __ATOMIC_ACQUIRE) != 0) {
-    unsigned long now;
+  if (try_lock())
+    goto taken;
+  for (unsigned i = 0; i < SPIN_TRIES; i++) {
+    __asm__ volatile("yield" : : : "memory");
+    if (__atomic_load_n(&stack_held, __ATOMIC_RELAXED) == 0 && try_lock())
+      goto taken;
+  }
+  /* Marked as slept on, whoever holds it, so that its inet_unlock wakes
+   * a sleeper; taken if it went meanwhile (still marked, which costs the
+   * next inet_unlock one wake for nothing). */
+  while (__atomic_exchange_n(&stack_held, 2u, __ATOMIC_ACQUIRE) != 0) {
+    unsigned long now = inet_now();
 
     if (began == 0) {
-      began = inet_now();
+      began = now;
       next = began + WAIT_REPORT_CS;
-      continue;
-    }
-    now = inet_now();
-    if ((long)(now - next) >= 0) {
-      char line[160];
+    } else if ((long)(now - next) >= 0) {
+      char line[200];
 
       snprintf(line, sizeof line, "Internet: waited %lu s for the stack's lock, from &%lX; held "
-               "since %lu cs ago, taken at &%lX",
+               "since %lu cs ago by thread &%lX, taken at &%lX",
                (now - began) / 100, (unsigned long)(uintptr_t)__builtin_return_address(0),
-               now - held_since, (unsigned long)(uintptr_t)held_by);
+               now - held_since, held_thread, (unsigned long)(uintptr_t)held_by);
       debug_line(line);
       (void)_swix(OS_Debug, _INR(0, 1), 12L, "Internet: what every thread waits for:");
       next = now + WAIT_REPORT_CS;
     }
+    if (_swix(OS_Futex, _INR(0, 3), 0x100L, &stack_held, 2L, SLEEP_NS) != NULL) {
+      /* Refused (or ended for the task's sake): a centisecond's spin, then
+       * look again; the task's own wait notices a kill once it has the
+       * lock, as it did when this was a spin lock. */
+      unsigned long from = inet_now();
+      while (__atomic_load_n(&stack_held, __ATOMIC_RELAXED) != 0 && inet_now() - from < 1)
+        __asm__ volatile("yield" : : : "memory");
+    }
   }
+taken:
   took(__builtin_return_address(0));
 }
 
@@ -178,8 +242,9 @@ static void held_watch(void)
     return;
   said = true;
   said_since = since;
-  snprintf(line, sizeof line, "Internet: the stack's lock has been held for %lu s, taken at &%lX",
-           (inet_now() - since) / 100, (unsigned long)(uintptr_t)held_by);
+  snprintf(line, sizeof line,
+           "Internet: the stack's lock has been held for %lu s by thread &%lX, taken at &%lX",
+           (inet_now() - since) / 100, held_thread, (unsigned long)(uintptr_t)held_by);
   debug_line(line);
   (void)_swix(OS_Debug, _INR(0, 1), 12L, "Internet: what every thread waits for:");
 }
@@ -199,7 +264,11 @@ void inet_async_event(int id, uint16_t port)
 
 void inet_unlock(void)
 {
-  __atomic_store_n(&stack_held, 0, __ATOMIC_RELEASE);
+  /* Let go; and a sleeper (inet_lock) woken if the word said there was
+   * one.  One is enough: it marks the word again as it takes the lock, so
+   * the next inet_unlock wakes the next. */
+  if (__atomic_exchange_n(&stack_held, 0u, __ATOMIC_RELEASE) == 2u)
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, &stack_held, 1L);
   /* The worker came while the lock was held: it is asked again now. */
   if (__atomic_load_n(&softnet_deferred, __ATOMIC_ACQUIRE) != 0 &&
       __atomic_exchange_n(&softnet_deferred, 0, __ATOMIC_ACQ_REL) != 0)
@@ -451,7 +520,7 @@ _kernel_oserror *inet_work(_kernel_swi_regs *r, void *pw)
   (void)pw;
   __atomic_store_n(&softnet_wanted, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&softnet_deferred, 1, __ATOMIC_RELEASE);
-  if (__atomic_exchange_n(&stack_held, 1, __ATOMIC_ACQUIRE) != 0) {
+  if (!try_lock()) {
     held_watch();
     return NULL;
   }
@@ -499,7 +568,7 @@ _kernel_oserror *inet_tick(_kernel_swi_regs *r, void *pw)
   }
   /* Nothing waits on the lock from here: if a SWI has the stack, the
    * next tick does the work. */
-  if (__atomic_exchange_n(&stack_held, 1, __ATOMIC_ACQUIRE) != 0) {
+  if (!try_lock()) {
     held_watch();
     return NULL;
   }
