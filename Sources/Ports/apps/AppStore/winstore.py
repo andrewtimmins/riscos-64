@@ -197,6 +197,17 @@ def install(e, db, data):
                 "Made": time.strftime("%d/%m/%Y %H:%M")}
         wc.make_app(stage, e["name"], image, info, "%s %s, from %s.  Licence: %s."
                     % (e["name"], e["version"], e["homepage"], e["licence"]))
+        # Typed, dated, given $.AppsWin's group and its sprites while still
+        # under the hidden staging name, so the Filer never shows it untyped.
+        type_tree(d)
+        for root, dirs, _files in os.walk(d):
+            for x in [root] + [os.path.join(root, y) for y in dirs]:
+                try:
+                    os.utime(x, None)
+                except OSError:
+                    pass
+        rostool("share", d)
+        rostool("cli", "IconSprites " + riscos(os.path.join(d, "!Sprites")))
         dest = os.path.join(APPSWIN, "!" + e["name"])
         if os.path.exists(dest):
             old = wc.read_winapp(dest)
@@ -206,8 +217,6 @@ def install(e, db, data):
         emit("STAGE", "Installing !%s into AppsWin" % e["name"])
         emit("FILE", riscos(dest))
         os.rename(d, dest)
-        type_tree(dest)
-        rostool("share", dest)            # $.AppsWin's group, wheel (8.4)
         rostool("cli", "Filer_Boot " + riscos(dest))
     finally:
         shutil.rmtree(stage, ignore_errors=True)
