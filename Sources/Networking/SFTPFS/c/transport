@@ -1,0 +1,771 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* transport.c: SSH-2's transport layer for the client (RFC 4253): the
+ * version lines, binary packets, key exchange by curve25519-sha256 (RFC
+ * 8731) with the server's host key checked (RFC 4253 8, against the
+ * person's known_hosts: c.knownhosts), keys derived (RFC 4253 7.2), and
+ * re-exchange whenever the server asks (OpenSSH does every gigabyte with
+ * ChaCha20).  Strict key exchange (kex-strict-*-v00@openssh.com,
+ * OpenSSH's PROTOCOL 1.10) when the server offers it: nothing but the key
+ * exchange is allowed before the first NEWKEYS, and sequence numbers
+ * start again at each NEWKEYS.  ext-info-c (RFC 8308) so that servers
+ * tell us server-sig-algs.
+ *
+ * The transport's own messages (IGNORE, DEBUG, DISCONNECT, EXT_INFO,
+ * GLOBAL_REQUEST, a server's KEXINIT) are dealt with inside ssh_next;
+ * the channel's (data, window changes: c.channel) are dealt with there
+ * and then handed on, so that a caller waiting for either looks again. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ssh.h"
+
+#define VERSION_C "SSH-2.0-RISCOS64_SFTPFS_0.01"
+
+#define KEX_ALGS  "curve25519-sha256,curve25519-sha256@libssh.org"
+#define HOST_ALGS "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521," \
+                  "rsa-sha2-512,rsa-sha2-256"
+#define CIPHERS_CHACHA "chacha20-poly1305@openssh.com,aes128-gcm@openssh.com," \
+                       "aes256-gcm@openssh.com,aes128-ctr,aes256-ctr"
+#define CIPHERS_AES    "aes128-gcm@openssh.com,aes256-gcm@openssh.com," \
+                       "chacha20-poly1305@openssh.com,aes128-ctr,aes256-ctr"
+#define MACS      "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com," \
+                  "hmac-sha2-256,hmac-sha2-512"
+
+enum {
+  MSG_DISCONNECT = 1, MSG_IGNORE = 2, MSG_UNIMPLEMENTED = 3, MSG_DEBUG = 4,
+  MSG_SERVICE_REQUEST = 5, MSG_SERVICE_ACCEPT = 6, MSG_EXT_INFO = 7,
+  MSG_KEXINIT = 20, MSG_NEWKEYS = 21, MSG_KEX_ECDH_INIT = 30, MSG_KEX_ECDH_REPLY = 31,
+  MSG_GLOBAL_REQUEST = 80, MSG_REQUEST_SUCCESS = 81, MSG_REQUEST_FAILURE = 82,
+  MSG_CHANNEL_OPEN = 90, MSG_CHANNEL_OPEN_FAILURE = 92
+};
+
+/* --- errors and the log ------------------------------------------------------ */
+
+int ssh_fail(ssh_t *s, int error, const char *why)
+{
+  if (!s->dead) {
+    s->dead = true;
+    s->error = error;
+    snprintf(s->why, sizeof s->why, "%s", why);
+    ssh_log(s, "ssh: %s", s->why);
+  }
+  return s->error;
+}
+
+void ssh_log(ssh_t *s, const char *fmt, ...)
+{
+  char    line[300];
+  va_list ap;
+
+  if (s->io.log == NULL)
+    return;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  s->io.log(s->io.ctx, line);
+}
+
+/* --- the socket ----------------------------------------------------------------- */
+
+static int raw_send(ssh_t *s, const uint8_t *p, size_t n)
+{
+  while (n > 0) {
+    long k = s->io.send(s->io.ctx, p, n);
+    if (k <= 0)
+      return ssh_fail(s, SSH_E_IO, "the connection failed while sending");
+    p += k;
+    n -= (size_t)k;
+    s->bytes_out += (uint64_t)k;
+  }
+  return SSH_OK;
+}
+
+static int raw_read(ssh_t *s, uint8_t *p, size_t n)
+{
+  while (n > 0) {
+    size_t take;
+    if (s->ipos == s->ilen) {
+      long k = s->io.recv(s->io.ctx, s->raw, sizeof s->raw);
+      if (k == 0)
+        return ssh_fail(s, SSH_E_CLOSED, "the server closed the connection");
+      if (k < 0)
+        return ssh_fail(s, SSH_E_IO, "the connection failed or timed out");
+      s->ipos = 0;
+      s->ilen = (size_t)k;
+      s->bytes_in += (uint64_t)k;
+    }
+    take = s->ilen - s->ipos;
+    if (take > n)
+      take = n;
+    memcpy(p, s->raw + s->ipos, take);
+    s->ipos += take;
+    p += take;
+    n -= take;
+  }
+  return SSH_OK;
+}
+
+/* --- packets ---------------------------------------------------------------------- */
+
+uint8_t *ssh_payload(ssh_t *s, size_t *room)
+{
+  *room = SSH_PACKET_MOST - 5 - 255;
+  return s->obuf + 5;
+}
+
+int ssh_send(ssh_t *s, const uint8_t *payload, size_t n)
+{
+  size_t  block, base, pad, total;
+  bool    apart;
+
+  if (s->dead)
+    return s->error;
+  if (n > SSH_PACKET_MOST - 5 - 255)
+    return ssh_fail(s, SSH_E_PROTO, "a packet too large to send");
+  if (payload != s->obuf + 5)
+    memmove(s->obuf + 5, payload, n);
+  block = ssh_cipher_block(s->out);
+  apart = ssh_cipher_len_apart(s->out);
+  base = (apart ? 1 : 5) + n;
+  pad = block - base % block;
+  if (pad < 4)
+    pad += block;
+  if (!s->io.random(s->io.ctx, s->obuf + 5 + n, pad))
+    memset(s->obuf + 5 + n, 0, pad);
+  put_u32(s->obuf, (uint32_t)(1 + n + pad));
+  s->obuf[4] = (uint8_t)pad;
+  total = 5 + n + pad;
+  if (s->out != NULL) {
+    ssh_cipher_seal(s->out, s->seq_out, s->obuf, total);
+    total += ssh_cipher_tag(s->out);
+  }
+  s->seq_out++;
+  return raw_send(s, s->obuf, total);
+}
+
+/* One packet's payload, whatever it is. */
+static int read_packet(ssh_t *s, const uint8_t **payload, size_t *n)
+{
+  size_t   first = s->in != NULL ? ssh_cipher_first(s->in) : 4, total, tag, pad;
+  uint32_t plen;
+  int      e;
+
+  if (s->dead)
+    return s->error;
+  if ((e = raw_read(s, s->ibuf, first)) != SSH_OK)
+    return e;
+  if (s->in != NULL)
+    (void)ssh_cipher_length(s->in, s->seq_in, s->ibuf, &plen);
+  else
+    plen = get_u32(s->ibuf);
+  if (plen < 5 || plen > SSH_PACKET_MOST || 4 + (size_t)plen < first)
+    return ssh_fail(s, SSH_E_PROTO, "a packet of an impossible length (wrong keys?)");
+  total = 4 + (size_t)plen;
+  tag = ssh_cipher_tag(s->in);
+  if ((e = raw_read(s, s->ibuf + first, total - first + tag)) != SSH_OK)
+    return e;
+  if (s->in != NULL && !ssh_cipher_open(s->in, s->seq_in, s->ibuf, total, s->ibuf + total))
+    return ssh_fail(s, SSH_E_MAC, "a packet failed its integrity check");
+  pad = s->ibuf[4];
+  if (pad < 4 || pad >= plen)
+    return ssh_fail(s, SSH_E_PROTO, "a packet with bad padding");
+  s->seq_in++;
+  *payload = s->ibuf + 5;
+  *n = plen - 1 - pad;
+  if (*n == 0)
+    return ssh_fail(s, SSH_E_PROTO, "an empty packet");
+  return SSH_OK;
+}
+
+/* --- key exchange ------------------------------------------------------------------ */
+
+static void add_unique(char *out, size_t size, const char *list)
+{
+  const char *p = list;
+
+  while (*p != '\0') {
+    const char *e = strchr(p, ',');
+    size_t      n = e != NULL ? (size_t)(e - p) : strlen(p), len = strlen(out);
+    char        one[64];
+    if (n > 0 && n < sizeof one) {
+      memcpy(one, p, n);
+      one[n] = '\0';
+      if (!namelist_has(out, len, one))
+        snprintf(out + len, size - len, "%s%s", len > 0 ? "," : "", one);
+    }
+    p += n;
+    if (*p == ',')
+      p++;
+  }
+}
+
+static void host_algs(ssh_t *s, char *out, size_t size)
+{
+  char known[256];
+
+  out[0] = '\0';
+  if (s->known != NULL) {
+    kh_known_algs(s->known, s->host, s->port, known, sizeof known);
+    add_unique(out, size, known);
+  }
+  add_unique(out, size, HOST_ALGS);
+}
+
+static int send_kexinit(ssh_t *s)
+{
+  size_t   room;
+  uint8_t *p = ssh_payload(s, &room);
+  wbuf_t   b;
+  uint8_t  cookie[16];
+  char     kex[160], hk[256];
+  const char *ciphers = s->prefer_aes ? CIPHERS_AES : CIPHERS_CHACHA;
+
+  snprintf(kex, sizeof kex, "%s%s", KEX_ALGS,
+           s->have_session ? "" : ",ext-info-c,kex-strict-c-v00@openssh.com");
+  host_algs(s, hk, sizeof hk);
+  if (!s->io.random(s->io.ctx, cookie, sizeof cookie))
+    return ssh_fail(s, SSH_E_IO, "no random numbers");
+  wb_init(&b, p, room);
+  wb_byte(&b, MSG_KEXINIT);
+  wb_raw(&b, cookie, 16);
+  wb_cstring(&b, kex);
+  wb_cstring(&b, hk);
+  wb_cstring(&b, ciphers);
+  wb_cstring(&b, ciphers);
+  wb_cstring(&b, MACS);
+  wb_cstring(&b, MACS);
+  wb_cstring(&b, "none");
+  wb_cstring(&b, "none");
+  wb_cstring(&b, "");
+  wb_cstring(&b, "");
+  wb_byte(&b, 0);
+  wb_u32(&b, 0);
+  free(s->kexinit_c);
+  if ((s->kexinit_c = malloc(b.len)) == NULL)
+    return ssh_fail(s, SSH_E_MEMORY, "no memory");
+  memcpy(s->kexinit_c, p, b.len);
+  s->kexinit_c_len = b.len;
+  return ssh_send(s, p, b.len);
+}
+
+typedef struct {
+  char kex[40], hostkey[32], c_cs[40], c_sc[40], m_cs[40], m_sc[40];
+  bool follows, guessed_wrong;
+} chosen_t;
+
+static int take_kexinit(ssh_t *s, const uint8_t *p, size_t n, chosen_t *c)
+{
+  rbuf_t         b;
+  const uint8_t *list[10];
+  size_t         len[10];
+  char           hk[256];
+  const char    *ciphers = s->prefer_aes ? CIPHERS_AES : CIPHERS_CHACHA;
+
+  free(s->kexinit_s);
+  if ((s->kexinit_s = malloc(n)) == NULL)
+    return ssh_fail(s, SSH_E_MEMORY, "no memory");
+  memcpy(s->kexinit_s, p, n);
+  s->kexinit_s_len = n;
+  rb_init(&b, p, n);
+  (void)rb_byte(&b);
+  (void)rb_raw(&b, 16);
+  for (int i = 0; i < 10; i++)
+    list[i] = rb_string(&b, &len[i]);
+  c->follows = rb_bool(&b);
+  (void)rb_u32(&b);
+  if (b.bad)
+    return ssh_fail(s, SSH_E_PROTO, "a KEXINIT that could not be read");
+  memset(c, 0, offsetof(chosen_t, follows));
+  host_algs(s, hk, sizeof hk);
+  if (!namelist_pick(KEX_ALGS, (const char *)list[0], len[0], c->kex, sizeof c->kex))
+    return ssh_fail(s, SSH_E_NOALG, "the server has no key exchange we have (curve25519-sha256)");
+  if (!namelist_pick(hk, (const char *)list[1], len[1], c->hostkey, sizeof c->hostkey))
+    return ssh_fail(s, SSH_E_NOALG, "the server has no host key type we have");
+  if (!namelist_pick(ciphers, (const char *)list[2], len[2], c->c_cs, sizeof c->c_cs) ||
+      !namelist_pick(ciphers, (const char *)list[3], len[3], c->c_sc, sizeof c->c_sc))
+    return ssh_fail(s, SSH_E_NOALG, "the server has no cipher we have");
+  if (!ssh_cipher_aead(c->c_cs) &&
+      !namelist_pick(MACS, (const char *)list[4], len[4], c->m_cs, sizeof c->m_cs))
+    return ssh_fail(s, SSH_E_NOALG, "the server has no MAC we have");
+  if (!ssh_cipher_aead(c->c_sc) &&
+      !namelist_pick(MACS, (const char *)list[5], len[5], c->m_sc, sizeof c->m_sc))
+    return ssh_fail(s, SSH_E_NOALG, "the server has no MAC we have");
+  if (!namelist_has((const char *)list[6], len[6], "none") ||
+      !namelist_has((const char *)list[7], len[7], "none"))
+    return ssh_fail(s, SSH_E_NOALG, "the server insists on compression");
+  if (!s->have_session && namelist_has((const char *)list[0], len[0], "kex-strict-s-v00@openssh.com"))
+    s->strict = true;
+  if (c->follows) {
+    /* The server guessed; wrong unless its first choices are ours. */
+    char first[40];
+    size_t k = 0;
+    while (k < len[0] && list[0][k] != ',' && k + 1 < sizeof first)
+      first[k] = (char)list[0][k], k++;
+    first[k] = '\0';
+    c->guessed_wrong = strcmp(first, c->kex) != 0;
+  }
+  return SSH_OK;
+}
+
+/* Key material: HASH(K || H || letter || session_id), extended (RFC 4253 7.2). */
+static void derive(ssh_t *s, const uint8_t *kmp, size_t klen, const uint8_t h[32], char letter,
+                   uint8_t *out, size_t need)
+{
+  size_t have = 0;
+
+  while (have < need) {
+    uint8_t     d[32];
+    ssh_hash_t *x = ssh_hash_new(256);
+    ssh_hash_add(x, kmp, klen);
+    ssh_hash_add(x, h, 32);
+    if (have == 0) {
+      ssh_hash_add(x, &letter, 1);
+      ssh_hash_add(x, s->session_id, 32);
+    } else
+      ssh_hash_add(x, out, have);
+    ssh_hash_done(x, d);
+    memcpy(out + have, d, need - have > 32 ? 32 : need - have);
+    have += need - have > 32 ? 32 : need - have;
+    memset(d, 0, sizeof d);
+  }
+}
+
+static ssh_cipher_t *keys_for(ssh_t *s, const uint8_t *kmp, size_t klen, const uint8_t h[32],
+                              const char *cipher, const char *mac, char iv_l, char key_l,
+                              char mac_l)
+{
+  size_t        kl, il, ml;
+  uint8_t       key[64], iv[16], mk[64];
+  ssh_cipher_t *c;
+
+  if (!ssh_cipher_sizes(cipher, mac, &kl, &il, &ml))
+    return NULL;
+  derive(s, kmp, klen, h, iv_l, iv, il);
+  derive(s, kmp, klen, h, key_l, key, kl);
+  derive(s, kmp, klen, h, mac_l, mk, ml);
+  c = ssh_cipher_new(cipher, mac, key, iv, mk);
+  memset(key, 0, sizeof key);
+  memset(iv, 0, sizeof iv);
+  memset(mk, 0, sizeof mk);
+  return c;
+}
+
+static int expect(ssh_t *s, uint8_t want, const uint8_t **p, size_t *n)
+{
+  int e;
+
+  for (;;) {
+    if ((e = ssh_next(s, p, n)) != SSH_OK)
+      return e;
+    if ((*p)[0] == want)
+      return SSH_OK;
+    if (s->strict && !s->have_session) {
+      char why[80];
+      snprintf(why, sizeof why, "message %u during the first key exchange (strict)", (*p)[0]);
+      return ssh_fail(s, SSH_E_PROTO, why);
+    }
+    ssh_log(s, "ssh: message %u ignored during key exchange", (*p)[0]);
+  }
+}
+
+/* A whole key exchange; theirs is the server's KEXINIT if it began it. */
+static int key_exchange(ssh_t *s, const uint8_t *theirs, size_t theirs_len)
+{
+  chosen_t       c;
+  const uint8_t *p;
+  size_t         n, ks_len, qs_len, sig_len, room, klen;
+  uint8_t        priv[32], qc[32], shared[32], h[32], kmp[40];
+  const uint8_t *ks, *qs, *sig;
+  rbuf_t         b;
+  wbuf_t         w;
+  uint8_t       *out;
+  int            e;
+  ssh_hash_t    *x;
+  ssh_cipher_t  *next_out, *next_in;
+  char           ktype[32];
+  bool           first = !s->have_session, late = false;
+
+  memset(priv, 0, sizeof priv);
+  s->in_kex = true;
+  if ((e = send_kexinit(s)) != SSH_OK)
+    goto done;
+  if (theirs == NULL) {
+    if ((e = expect(s, MSG_KEXINIT, &p, &n)) != SSH_OK)
+      goto done;
+    /* Not the server's first packet: refused below if strict is agreed. */
+    late = first && s->seq_in != 1;
+    theirs = p;
+    theirs_len = n;
+  }
+  if ((e = take_kexinit(s, theirs, theirs_len, &c)) != SSH_OK)
+    goto done;
+  if (late && s->strict) {
+    e = ssh_fail(s, SSH_E_PROTO, "the server's KEXINIT was not its first packet (strict)");
+    goto done;
+  }
+  if (c.follows && c.guessed_wrong) {
+    /* The server's guessed packet is discarded (RFC 4253 7). */
+    if ((e = ssh_next(s, &p, &n)) != SSH_OK)
+      goto done;
+  }
+  /* ECDH (RFC 8731 3) */
+  if (!s->io.random(s->io.ctx, priv, sizeof priv)) {
+    e = ssh_fail(s, SSH_E_IO, "no random numbers");
+    goto done;
+  }
+  ssh_x25519_public(qc, priv);
+  out = ssh_payload(s, &room);
+  wb_init(&w, out, room);
+  wb_byte(&w, MSG_KEX_ECDH_INIT);
+  wb_string(&w, qc, 32);
+  if ((e = ssh_send(s, out, w.len)) != SSH_OK)
+    goto done;
+  if ((e = expect(s, MSG_KEX_ECDH_REPLY, &p, &n)) != SSH_OK)
+    goto done;
+  rb_init(&b, p + 1, n - 1);
+  ks = rb_string(&b, &ks_len);
+  qs = rb_string(&b, &qs_len);
+  sig = rb_string(&b, &sig_len);
+  if (b.bad || qs_len != 32 || ks_len > sizeof s->hostkey) {
+    e = ssh_fail(s, SSH_E_PROTO, "a key exchange reply that could not be read");
+    goto done;
+  }
+  if (!ssh_x25519_shared(shared, priv, qs)) {
+    e = ssh_fail(s, SSH_E_PROTO, "the server's curve25519 key is not acceptable");
+    goto done;
+  }
+  memset(priv, 0, sizeof priv);
+  wb_init(&w, kmp, sizeof kmp);
+  wb_mpint(&w, shared, 32);
+  klen = w.len;
+  memset(shared, 0, sizeof shared);
+  x = ssh_hash_new(256);
+  if (x == NULL) {
+    e = ssh_fail(s, SSH_E_MEMORY, "no memory");
+    goto done;
+  }
+  ssh_hash_string(x, VERSION_C, strlen(VERSION_C));
+  ssh_hash_string(x, s->v_s, strlen(s->v_s));
+  ssh_hash_string(x, s->kexinit_c, s->kexinit_c_len);
+  ssh_hash_string(x, s->kexinit_s, s->kexinit_s_len);
+  ssh_hash_string(x, ks, ks_len);
+  ssh_hash_string(x, qc, 32);
+  ssh_hash_string(x, qs, 32);
+  ssh_hash_add(x, kmp, klen);
+  ssh_hash_done(x, h);
+  /* The host key: its type the one agreed, its signature over H good. */
+  if (!ssh_blob_type(ks, ks_len, ktype, sizeof ktype) ||
+      strcmp(ktype, strncmp(c.hostkey, "rsa-sha2-", 9) == 0 ? "ssh-rsa" : c.hostkey) != 0) {
+    e = ssh_fail(s, SSH_E_HOST_BAD, "the server's host key is not of the type agreed");
+    goto done;
+  }
+  if (!ssh_verify(c.hostkey, ks, ks_len, sig, sig_len, h, 32)) {
+    memcpy(s->hostkey, ks, ks_len);
+    s->hostkey_len = ks_len;
+    e = ssh_fail(s, SSH_E_HOST_BAD, "the server's host key signature did not verify");
+    goto done;
+  }
+  if (first) {
+    memcpy(s->hostkey, ks, ks_len);
+    s->hostkey_len = ks_len;
+    snprintf(s->hostkey_alg, sizeof s->hostkey_alg, "%s", c.hostkey);
+    s->host_verdict = s->known != NULL ? kh_check(s->known, s->host, s->port, ks, ks_len,
+                                                  &s->host_line)
+                                       : KH_UNKNOWN;
+    if (s->host_verdict == KH_UNKNOWN) {
+      e = ssh_fail(s, SSH_E_HOST_UNKNOWN, "the server's host key is not known yet");
+      goto done;
+    }
+    if (s->host_verdict != KH_KNOWN) {
+      e = ssh_fail(s, SSH_E_HOST_CHANGED, s->host_verdict == KH_REVOKED
+                                              ? "the server's host key has been revoked"
+                                              : "the server's host key has CHANGED");
+      goto done;
+    }
+    memcpy(s->session_id, h, 32);
+  } else if (ks_len != s->hostkey_len || memcmp(ks, s->hostkey, ks_len) != 0) {
+    e = ssh_fail(s, SSH_E_HOST_CHANGED, "the server's host key changed during re-exchange");
+    goto done;
+  }
+  snprintf(s->kex, sizeof s->kex, "%s", c.kex);
+  snprintf(s->cipher_out, sizeof s->cipher_out, "%s", c.c_cs);
+  snprintf(s->cipher_in, sizeof s->cipher_in, "%s", c.c_sc);
+  snprintf(s->mac_out, sizeof s->mac_out, "%s", ssh_cipher_aead(c.c_cs) ? "" : c.m_cs);
+  snprintf(s->mac_in, sizeof s->mac_in, "%s", ssh_cipher_aead(c.c_sc) ? "" : c.m_sc);
+  /* Before have_session changes what derive uses: the session id is set. */
+  next_out = keys_for(s, kmp, klen, h, c.c_cs, c.m_cs, 'A', 'C', 'E');
+  next_in = keys_for(s, kmp, klen, h, c.c_sc, c.m_sc, 'B', 'D', 'F');
+  memset(kmp, 0, sizeof kmp);
+  if (next_out == NULL || next_in == NULL) {
+    ssh_cipher_free(next_out);
+    ssh_cipher_free(next_in);
+    e = ssh_fail(s, SSH_E_MEMORY, "no memory for the keys");
+    goto done;
+  }
+  out = ssh_payload(s, &room);
+  out[0] = MSG_NEWKEYS;
+  if ((e = ssh_send(s, out, 1)) != SSH_OK) {
+    ssh_cipher_free(next_out);
+    ssh_cipher_free(next_in);
+    goto done;
+  }
+  ssh_cipher_free(s->out);
+  s->out = next_out;
+  if (s->strict)
+    s->seq_out = 0;
+  if ((e = expect(s, MSG_NEWKEYS, &p, &n)) != SSH_OK) {
+    ssh_cipher_free(next_in);
+    goto done;
+  }
+  ssh_cipher_free(s->in);
+  s->in = next_in;
+  if (s->strict)
+    s->seq_in = 0;
+  s->have_session = true;
+  if (!first)
+    s->rekeys++;
+  ssh_log(s, "ssh: %s %s, %s%s%s", first ? "keys agreed:" : "keys renewed:", c.kex, c.c_sc,
+          s->mac_in[0] != '\0' ? " " : "", s->mac_in);
+done:
+  memset(priv, 0, sizeof priv);
+  s->in_kex = false;
+  return e;
+}
+
+/* --- what ssh_next deals with itself ------------------------------------------------ */
+
+static void ext_info(ssh_t *s, const uint8_t *p, size_t n)
+{
+  rbuf_t   b;
+  uint32_t count;
+
+  rb_init(&b, p + 1, n - 1);
+  count = rb_u32(&b);
+  for (uint32_t i = 0; i < count && !b.bad; i++) {
+    char           name[64];
+    size_t         vlen;
+    const uint8_t *v;
+    if (!rb_cstring(&b, name, sizeof name))
+      break;
+    v = rb_string(&b, &vlen);
+    if (v != NULL && strcmp(name, "server-sig-algs") == 0 && vlen < sizeof s->server_sig_algs) {
+      memcpy(s->server_sig_algs, v, vlen);
+      s->server_sig_algs[vlen] = '\0';
+    }
+  }
+}
+
+int ssh_next(ssh_t *s, const uint8_t **payload, size_t *n)
+{
+  for (;;) {
+    const uint8_t *p = NULL;
+    size_t         len;
+    int            e = read_packet(s, &p, &len);
+    if (e != SSH_OK)
+      return e;
+    switch (p[0]) {
+    case MSG_DISCONNECT: {
+      rbuf_t b;
+      char   desc[150], why[200];
+      rb_init(&b, p + 1, len - 1);
+      (void)rb_u32(&b);
+      if (!rb_cstring(&b, desc, sizeof desc))
+        snprintf(desc, sizeof desc, "no reason given");
+      snprintf(why, sizeof why, "the server disconnected: %s", desc);
+      return ssh_fail(s, SSH_E_CLOSED, why);
+    }
+    case MSG_IGNORE:
+    case MSG_DEBUG:
+    case MSG_UNIMPLEMENTED:
+      if (s->strict && !s->have_session)
+        return ssh_fail(s, SSH_E_PROTO, "an unexpected message during the first key exchange (strict)");
+      continue;
+    case MSG_EXT_INFO:
+      ext_info(s, p, len);
+      continue;
+    case MSG_KEXINIT:
+      if (s->in_kex)
+        break;
+      /* The server renews the keys: its KEXINIT is copied, as the next
+       * packets read reuse the buffer. */
+      {
+        uint8_t *copy = malloc(len);
+        if (copy == NULL)
+          return ssh_fail(s, SSH_E_MEMORY, "no memory");
+        memcpy(copy, p, len);
+        e = key_exchange(s, copy, len);
+        free(copy);
+        if (e != SSH_OK)
+          return e;
+      }
+      continue;
+    case MSG_GLOBAL_REQUEST: {
+      rbuf_t b;
+      size_t k;
+      bool   want;
+      rb_init(&b, p + 1, len - 1);
+      (void)rb_string(&b, &k);
+      want = rb_bool(&b);
+      if (want && !b.bad) {
+        size_t   room;
+        uint8_t *o = ssh_payload(s, &room);
+        o[0] = MSG_REQUEST_FAILURE;
+        if ((e = ssh_send(s, o, 1)) != SSH_OK)
+          return e;
+      }
+      continue;
+    }
+    case MSG_CHANNEL_OPEN: {
+      /* Nothing is forwarded to us. */
+      rbuf_t   b;
+      size_t   k, room;
+      uint32_t sender;
+      uint8_t *o;
+      wbuf_t   w;
+      rb_init(&b, p + 1, len - 1);
+      (void)rb_string(&b, &k);
+      sender = rb_u32(&b);
+      o = ssh_payload(s, &room);
+      wb_init(&w, o, room);
+      wb_byte(&w, MSG_CHANNEL_OPEN_FAILURE);
+      wb_u32(&w, sender);
+      wb_u32(&w, 1);
+      wb_cstring(&w, "not offered");
+      wb_cstring(&w, "");
+      if ((e = ssh_send(s, o, w.len)) != SSH_OK)
+        return e;
+      continue;
+    }
+    default:
+      /* Channel messages are dealt with here, then shown to the caller
+       * too: one waiting for data or window looks again. */
+      if (p[0] >= 91 && p[0] <= 100 && ssh_chan_message(s, p, len) < 0)
+        return s->error;
+      break;
+    }
+    *payload = p;
+    *n = len;
+    return SSH_OK;
+  }
+}
+
+/* --- connecting ------------------------------------------------------------------------ */
+
+static int version(ssh_t *s)
+{
+  int e;
+
+  if ((e = raw_send(s, (const uint8_t *)VERSION_C "\r\n", sizeof VERSION_C + 1)) != SSH_OK)
+    return e;
+  /* Lines before the version are allowed (RFC 4253 4.2), within reason. */
+  for (int lines = 0; lines < 50; lines++) {
+    size_t n = 0;
+    for (;;) {
+      uint8_t c;
+      if ((e = raw_read(s, &c, 1)) != SSH_OK)
+        return e;
+      if (c == '\n')
+        break;
+      if (n + 1 < sizeof s->v_s)
+        s->v_s[n++] = (char)c;
+    }
+    if (n > 0 && s->v_s[n - 1] == '\r')
+      n--;
+    s->v_s[n] = '\0';
+    if (strncmp(s->v_s, "SSH-2.0-", 8) == 0 || strncmp(s->v_s, "SSH-1.99-", 9) == 0)
+      return SSH_OK;
+    if (strncmp(s->v_s, "SSH-", 4) == 0)
+      return ssh_fail(s, SSH_E_PROTO, "the server speaks only SSH-1");
+  }
+  return ssh_fail(s, SSH_E_PROTO, "the server is not an SSH server");
+}
+
+int ssh_connect(ssh_t *s)
+{
+  int e;
+
+  s->ibuf = malloc(SSH_PACKET_MOST + 64);
+  s->obuf = malloc(SSH_PACKET_MOST + 64);
+  if (s->ibuf == NULL || s->obuf == NULL)
+    return ssh_fail(s, SSH_E_MEMORY, "no memory");
+  if ((e = version(s)) != SSH_OK)
+    return e;
+  ssh_log(s, "ssh: server %s", s->v_s);
+  return key_exchange(s, NULL, 0);
+}
+
+int ssh_ping(ssh_t *s)
+{
+  size_t         room, n;
+  uint8_t       *o = ssh_payload(s, &room);
+  wbuf_t         w;
+  const uint8_t *p;
+  int            e;
+
+  wb_init(&w, o, room);
+  wb_byte(&w, MSG_GLOBAL_REQUEST);
+  wb_cstring(&w, "keepalive@openssh.com");
+  wb_byte(&w, 1);
+  if ((e = ssh_send(s, o, w.len)) != SSH_OK)
+    return e;
+  for (;;) {
+    if ((e = ssh_next(s, &p, &n)) != SSH_OK)
+      return e;
+    if (p[0] == MSG_REQUEST_SUCCESS || p[0] == MSG_REQUEST_FAILURE)
+      return SSH_OK;
+  }
+}
+
+void ssh_bye(ssh_t *s)
+{
+  size_t   room;
+  uint8_t *o;
+  wbuf_t   w;
+
+  if (s->dead || s->obuf == NULL || !s->have_session)
+    return;
+  o = ssh_payload(s, &room);
+  wb_init(&w, o, room);
+  wb_byte(&w, MSG_DISCONNECT);
+  wb_u32(&w, 11);                         /* SSH_DISCONNECT_BY_APPLICATION */
+  wb_cstring(&w, "dismounted");
+  wb_cstring(&w, "");
+  (void)ssh_send(s, o, w.len);
+}
+
+void ssh_free(ssh_t *s)
+{
+  ssh_cipher_free(s->out);
+  ssh_cipher_free(s->in);
+  if (s->ibuf != NULL)
+    memset(s->ibuf, 0, SSH_PACKET_MOST + 64);
+  if (s->obuf != NULL)
+    memset(s->obuf, 0, SSH_PACKET_MOST + 64);
+  free(s->ibuf);
+  free(s->obuf);
+  free(s->kexinit_c);
+  free(s->kexinit_s);
+  free(s->cbuf);
+  memset(s, 0, sizeof *s);
+}

@@ -225,6 +225,8 @@ SMB       := ../../Sources/Networking/SMB
 # mbedTLS; WebDAV: WebDAV:: discs, https through it.
 ACORNSSL  := ../../Sources/Networking/AcornSSL
 WEBDAV    := ../../Sources/Networking/WebDAV
+# SFTPFS (Doc.Plans.FileSharing 13): SFTP:: discs, folders on SSH servers.
+SFTPFS    := ../../Sources/Networking/SFTPFS
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
@@ -244,7 +246,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DRAWFILE)/$(WORK)/DrawFile \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
             $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB \
-            $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV \
+            $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
@@ -320,6 +322,7 @@ components:
 	@$(MAKE) -s -C $(SMB)
 	@$(MAKE) -s -C $(ACORNSSL)
 	@$(MAKE) -s -C $(WEBDAV)
+	@$(MAKE) -s -C $(SFTPFS)
 	@$(MAKE) -s -C $(SDCARD)
 	@$(MAKE) -s -C $(FatFS)
 	@$(MAKE) -s -C $(NTFS)

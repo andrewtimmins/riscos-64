@@ -1,0 +1,413 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: the SFTPFS module (Doc.Plans.FileSharing 13): its SWI, its
+ * command, a worker for each mounted disc and the ticker that wakes them.
+ *
+ * SFTP_Client (&82180) takes ShareFS_Client's reason numbers, as
+ * WebDAV_Client and SMB_Client do, so the Network application treats
+ * every protocol alike, and adds three of its own:
+ *   0  on: nothing to start (no discovery)
+ *   1  a disc heard: none, R1 -1
+ *   2  mount: R1 the address (sftp://user@host[:port][/path]), R2 a name
+ *      for the disc or 0, R3 a 32-byte buffer, R4 the user name or 0, R5
+ *      the password or 0, R6 the person's private key (an OpenSSH
+ *      ed25519 key file's text) or 0, R7 the person's known_hosts text
+ *      or 0 -> the name it is mounted as (SFTP::<name>).  An unknown host
+ *      key is error SFTP_E_HOST_UNKNOWN (&19DB0), a changed one
+ *      SFTP_E_HOST_CHANGED (&19DB1): nothing is sent to such a server.
+ *   3  dismount: R1 the mounted name
+ *   4  a disc mounted: R1 which (from 0), R2 a 32-byte buffer for its
+ *      name, R3 a 600-byte buffer for its address -> R1 the next (-1 at
+ *      the end), R4 0, R5 flags (bit 0 gone, bit 1 connected), R6 0
+ *   5  log on: R1 the mounted name, R2 the user name, R3 the password
+ *   6  check: R1 the mounted name -> R5 flags (bit 0 gone), after asking
+ *      the server once
+ *   7  the key a refused connection met: R1 the address, R2 a buffer for
+ *      the line to add to known_hosts, R3 its size, R4 a buffer for the
+ *      key's type and fingerprint ("ED25519 SHA256:..."), R5 its size
+ *   8  a new Ed25519 key for the person: R1 a comment, R2 a buffer for
+ *      the private key file's text (at least 512), R3 its size, R4 a
+ *      buffer for the public line (at least 128), R5 its size, R6 a
+ *      buffer for its fingerprint (64) or 0.  The caller writes the files
+ *      (~/.ssh/id_ed25519 owner-only, and .pub).
+ *   9  a private key's public line: R1 the key file's text, R2 a buffer
+ *      for the public line, R3 its size, R4 a buffer for its fingerprint
+ *      (64) or 0
+ * Passwords and keys are kept in the module's memory for the connection
+ * and never logged or given back. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "simd.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+
+#include "mbedtls_riscos64.h"
+
+#include "SFTPFSHdr.h"
+#include "sftpfs.h"
+#include "ssh.h"
+
+void *Resources(void);
+
+static messages_t messages = MESSAGES_INIT("Resources:$.Resources.SFTPFS.Messages");
+static void      *private_word;
+static bool       ticking;
+
+unsigned long sftp_now_cs(void)
+{
+  unsigned long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return t;
+}
+
+_kernel_oserror *sftp_error(int number, const char *token_default, const char *p0)
+{
+  return messages_error(&messages, number, token_default, p0, NULL);
+}
+
+void sftp_log(const char *fmt, ...)
+{
+  static void (*out)(long c);
+  char        line[400];
+  va_list     ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  if (out == NULL) {
+    long r0 = 0, r1 = 0;
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    out = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = line; *c != '\0'; c++)
+    out((unsigned char)*c);
+  out('\r');
+  out('\n');
+}
+
+bool sftp_random(void *ctx, void *buf, size_t n)
+{
+  (void)ctx;
+  return mbedtls_riscos64_random(buf, n);
+}
+
+bool sftp_have_aes(void)
+{
+  return (_kernel_simd_features() & SIMD_AES) != 0;
+}
+
+/* --- workers ------------------------------------------------------------------ */
+
+unsigned long sftp_worker_new(void *disc, const char *name)
+{
+  long worker = 0;
+
+  /* R2, the routine's R12, is the disc: c.sftpfs's worker for it. */
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, sftp_work_entry, disc, name, -1L, &worker) != NULL)
+    return 0;
+  return (unsigned long)worker;
+}
+
+void sftp_worker_wake(unsigned long worker)
+{
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+void sftp_worker_free(unsigned long worker)
+{
+  (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+}
+
+_kernel_oserror *sftp_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  sftpfs_worker(pw);
+  return NULL;
+}
+
+/* Every 10 seconds: each disc's worker woken to see to its connection.
+ * Never waits. */
+_kernel_oserror *sftp_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  sftpfs_wake_all();
+  return NULL;
+}
+
+/* --- the module ---------------------------------------------------------------- */
+
+extern void sftp_free_entry(void);
+
+_kernel_oserror *sftp_init_module(const char *tail, int podule_base, void *pw)
+{
+  static _kernel_oserror no_simd = { 0x1E6, "SFTPFS needs the SIMD unit (OS_SIMD)" };
+
+  (void)tail;
+  (void)podule_base;
+  private_word = pw;
+  if (_kernel_simd_begin() != 0)
+    return &no_simd;
+  (void)mbedtls_riscos64_init();
+  _kernel_simd_end();
+  resourcefiles_register(Resources());
+  ticking = _swix(OS_CallEvery, _INR(0, 2), 999L, sftp_tick_entry, pw) == NULL;
+  (void)_swix(Free_Register, _INR(0, 2), (long)SFTP_FS_NUMBER, sftp_free_entry, pw);
+  return NULL;
+}
+
+_kernel_oserror *sftp_final_module(int fatal, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)fatal;
+  (void)podule;
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), sftp_tick_entry, pw);
+  ticking = false;
+  if ((e = sftpfs_final()) != NULL) {
+    ticking = _swix(OS_CallEvery, _INR(0, 2), 999L, sftp_tick_entry, pw) == NULL;
+    return e;
+  }
+  (void)_swix(Free_DeRegister, _INR(0, 2), (long)SFTP_FS_NUMBER, sftp_free_entry, pw);
+  if (_kernel_simd_begin() == 0) {
+    mbedtls_riscos64_final();
+    _kernel_simd_end();
+  }
+  messages_close(&messages);
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void sftp_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service_number, r, Resources());
+}
+
+/* --- SFTP_Client ---------------------------------------------------------------- */
+
+static _kernel_oserror *small(void)
+{
+  return sftp_error(0x1E4, "SFTPSmall:The buffer is too small", NULL);
+}
+
+static _kernel_oserror *make_key(_kernel_swi_regs *r)
+{
+  ssh_key_t k;
+  char      priv[1024], pub[256], fp[80];
+  size_t    np, nl;
+  uint8_t   blob[64];
+
+  if (!ssh_key_make(&k, (const char *)r->r[1] != NULL ? (const char *)r->r[1] : "", sftp_random,
+                    NULL))
+    return sftp_error(0x1E4, "SFTPNoRandom:No random numbers for a key", NULL);
+  np = ssh_key_private_text(&k, sftp_random, NULL, priv, sizeof priv);
+  nl = ssh_key_public_line(&k, pub, sizeof pub);
+  ssh_fingerprint(blob, ssh_key_blob(&k, blob, sizeof blob), fp, sizeof fp);
+  memset(&k, 0, sizeof k);
+  if (np == 0 || nl == 0 || (size_t)r->r[3] <= np || (size_t)r->r[5] <= nl) {
+    memset(priv, 0, sizeof priv);
+    return small();
+  }
+  memcpy((char *)r->r[2], priv, np + 1);
+  memcpy((char *)r->r[4], pub, nl + 1);
+  if (r->r[6] != 0)
+    snprintf((char *)r->r[6], 64, "%s", fp);
+  memset(priv, 0, sizeof priv);
+  return NULL;
+}
+
+static _kernel_oserror *key_info(_kernel_swi_regs *r)
+{
+  ssh_key_t   k;
+  bool        enc = false;
+  const char *text = (const char *)r->r[1];
+  char        pub[256], fp[80];
+  uint8_t     blob[64];
+  size_t      n;
+
+  if (text == NULL || ssh_key_parse(text, strlen(text), &k, &enc) != SSH_OK)
+    return sftp_error(0x1E4, "SFTPBadKey:That key cannot be used (it may have a passphrase)", NULL);
+  n = ssh_key_public_line(&k, pub, sizeof pub);
+  ssh_fingerprint(blob, ssh_key_blob(&k, blob, sizeof blob), fp, sizeof fp);
+  memset(&k, 0, sizeof k);
+  if (n == 0 || (size_t)r->r[3] <= n)
+    return small();
+  memcpy((char *)r->r[2], pub, n + 1);
+  if (r->r[4] != 0)
+    snprintf((char *)r->r[4], (size_t)(r->r[5] > 0 ? r->r[5] : 64), "%s", fp);
+  return NULL;
+}
+
+static _kernel_oserror *client(_kernel_swi_regs *r)
+{
+  switch (r->r[0]) {
+  case 0:
+    return NULL;
+  case 1:
+    r->r[1] = -1;
+    return NULL;
+  case 2: {
+    sftp_mount_args_t a;
+    char              name[32];
+    _kernel_oserror  *e;
+    memset(&a, 0, sizeof a);
+    a.url = (const char *)r->r[1];
+    a.label = (const char *)r->r[2];
+    a.user = (const char *)r->r[4];
+    a.password = (const char *)r->r[5];
+    a.key = (const char *)r->r[6];
+    a.known = (const char *)r->r[7];
+    e = sftpfs_mount(&a, name, sizeof name);
+    if (e == NULL && r->r[3] != 0)
+      snprintf((char *)r->r[3], 32, "%s", name);
+    return e;
+  }
+  case 3:
+    return sftpfs_dismount((const char *)r->r[1]);
+  case 4: {
+    sftp_disc_info_t d;
+    unsigned         at = (unsigned)r->r[1];
+    if (r->r[1] < 0 || !sftpfs_at(at, &d)) {
+      r->r[1] = -1;
+      return NULL;
+    }
+    if (r->r[2] != 0)
+      snprintf((char *)r->r[2], 32, "%s", d.name);
+    if (r->r[3] != 0)
+      snprintf((char *)r->r[3], 600, "%s", d.url);
+    r->r[1] = (long)(at + 1);
+    r->r[4] = 0;
+    r->r[5] = (d.gone ? 1 : 0) | (d.connected ? 2 : 0);
+    r->r[6] = 0;
+    return NULL;
+  }
+  case 5:
+    return sftpfs_logon((const char *)r->r[1], (const char *)r->r[2], (const char *)r->r[3]);
+  case 6: {
+    bool             gone = false;
+    _kernel_oserror *e = sftpfs_check((const char *)r->r[1], &gone);
+    r->r[5] = gone ? 1 : 0;
+    return e;
+  }
+  case 7: {
+    char label[16], fp[80], text[120];
+    if (r->r[1] == 0 ||
+        !sftpfs_refused_key((const char *)r->r[1], (char *)r->r[2], (size_t)r->r[3], label,
+                            sizeof label, fp, sizeof fp))
+      return sftp_error(0x1E4, "SFTPNoKey:No host key has been refused for that server", NULL);
+    snprintf(text, sizeof text, "%s %s", label, fp);
+    if (r->r[4] != 0 && r->r[5] > 0)
+      snprintf((char *)r->r[4], (size_t)r->r[5], "%s", text);
+    return NULL;
+  }
+  case 8:
+    return make_key(r);
+  case 9:
+    return key_info(r);
+  }
+  return sftp_error(0x1E6, "SFTPReason:Unknown SFTP_Client reason", NULL);
+}
+
+_kernel_oserror *sftp_swi(int number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (number == 0)
+    return client(r);
+  return NULL;
+}
+
+/* --- *SFTP ------------------------------------------------------------------------ */
+
+_kernel_oserror *sftp_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char args[1024], *w[10];
+  int  n = 0;
+
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  snprintf(args, sizeof args, "%s", arg_string != NULL ? arg_string : "");
+  for (char *p = args; *p >= ' ' && n < 10;) {
+    while (*p == ' ')
+      p++;
+    if (*p < ' ')
+      break;
+    w[n++] = p;
+    while (*p > ' ')
+      p++;
+    if (*p == ' ')
+      *p++ = '\0';
+    else
+      *p = '\0';
+  }
+  if (n == 0 || strcasecmp(w[0], "Mounts") == 0) {
+    sftp_disc_info_t d;
+    unsigned         i = 0;
+    for (; sftpfs_at(i, &d); i++)
+      printf("SFTP::%-16s %s\r\n"
+             "                       %s%s, %s, by %s; host key %s\r\n"
+             "                       %lu requests, %lu reconnections, %llu KB in, %llu KB out%s%s\r\n",
+             d.name, d.url, d.gone ? "gone" : d.connected ? "connected" : "not connected now",
+             "", d.cipher[0] != '\0' ? d.cipher : "-", d.auth[0] != '\0' ? d.auth : "-",
+             d.hostkey[0] != '\0' ? d.hostkey : "-", d.requests, d.reconnects,
+             (unsigned long long)(d.bytes_in >> 10), (unsigned long long)(d.bytes_out >> 10),
+             d.last_error[0] != '\0' ? "; last: " : "", d.last_error);
+    if (i == 0)
+      printf("No SFTP discs are mounted.\r\n");
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Mount") == 0 && n >= 2) {
+    sftp_mount_args_t a;
+    char              name[32];
+    _kernel_oserror  *e;
+    memset(&a, 0, sizeof a);
+    a.url = w[1];
+    for (int i = 2; i < n; i++) {
+      if (strcasecmp(w[i], "-Password") == 0 && i + 1 < n)
+        a.password = w[++i];
+      else if (strcasecmp(w[i], "-HostKey") == 0 && i + 1 < n)
+        a.fingerprint = w[++i];
+      else if (strcasecmp(w[i], "-User") == 0 && i + 1 < n)
+        a.user = w[++i];
+      else if (w[i][0] != '-' && a.label == NULL)
+        a.label = w[i];
+    }
+    e = sftpfs_mount(&a, name, sizeof name);
+    memset(args, 0, sizeof args);
+    if (e == NULL)
+      printf("Mounted as SFTP::%s\r\n", name);
+    return e;
+  }
+  if (strcasecmp(w[0], "Dismount") == 0 && n >= 2)
+    return sftpfs_dismount(w[1]);
+  return sftp_error(0xDC, "SFTPSyntax:Syntax: *SFTP [Mount <address> [<name>] [-Password <password>] [-HostKey SHA256:<fingerprint>] | Dismount <disc> | Mounts]", NULL);
+}
