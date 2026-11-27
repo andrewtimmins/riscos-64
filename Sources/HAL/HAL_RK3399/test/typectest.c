@@ -53,6 +53,10 @@ static struct {
   double  rp_volts;          /* a source's Rp against our Rd: 0 the default's */
   bool    backfeed;          /* our Rp, held for a look, raises VBUS 1.5 V (to 3 V at most):
                               * what the port did with nothing in it, 27/11/2026 */
+  bool    stale;             /* the first Status0 read after Switches0 or Measure writes
+                              * gives what it read before them (the board, 27/11/2026) */
+  bool    stale_pending;
+  uint8_t last_status;
   unsigned attaches;         /* entries to TYPEC_ATTACH_WAIT */
   unsigned sinks;            /* entries to TYPEC_SINK */
 } f;
@@ -134,6 +138,11 @@ int typec_i2c_read(unsigned reg, uint8_t *value)
 {
   if (f.dead || f.absent)
     return -1;
+  if (reg == 0x40 && f.stale && f.stale_pending) {
+    f.stale_pending = false;
+    *value = f.last_status;
+    return 0;
+  }
   *value = reg == 0x40 ? status0() : f.reg[reg];
   return 0;
 }
@@ -142,6 +151,11 @@ int typec_i2c_write(unsigned reg, uint8_t value)
 {
   if (f.dead || f.absent)
     return -1;
+  if ((reg == 0x02 || reg == 0x04) && f.reg[reg] != value) {
+    if (!f.stale_pending)
+      f.last_status = status0();        /* what it read before the change */
+    f.stale_pending = true;
+  }
   f.reg[reg] = value;
   if (reg == 0x02 && (value & 0xC0) != 0)
     f.pu_writes++;
@@ -755,6 +769,35 @@ static void test_phantom_flap(void)
   CHECK(!f.gpio, "charger while quiet: 5 V on");
 }
 
+/* The comparator's first read after a change stale, as on the board:
+ * an empty port must stay quiet, and a stick and a charger still work. */
+static void test_stale_reads(void)
+{
+  unsigned l;
+
+  fresh();
+  f.stale = true;
+  looks(5, "stale: start");
+  l = logs;
+  looks(1200, "stale: 2 minutes empty");
+  CHECK(f.attaches == 0 && f.sinks == 0, "stale, empty: %u attaches, %u sinks", f.attaches,
+        f.sinks);
+  CHECK(logs == l, "stale, empty: %u log lines", logs - l);
+  f.cc[2] = T_RD;
+  looks(15, "stale: stick");
+  CHECK(f.gpio && typec_state() == TYPEC_SOURCE, "stale: stick: state %d", typec_state());
+  f.cc[2] = T_OPEN;
+  looks(10, "stale: stick out");
+  CHECK(!f.gpio && typec_state() == TYPEC_UNATTACHED, "stale: stick out: state %d",
+        typec_state());
+  f.cc[1] = T_RP;
+  f.partner_vbus = true;
+  f.source_waits_rd = true;
+  looks(30, "stale: charger");
+  CHECK(typec_state() == TYPEC_SINK && vbus_volts() > 4.0, "stale: charger: state %d",
+        typec_state());
+}
+
 /* A source that comes and goes every 300 ms for ever: we stay Rd, take its
  * power when it is there, and do not keep looking for sinks or logging. */
 static void test_flapping_source(void)
@@ -842,6 +885,7 @@ int main(void)
   test_advertised_current();
   test_pd_attach();
   test_phantom_flap();
+  test_stale_reads();
   test_flapping_source();
   test_hotplug_and_events();
   printf("typectest: %u checks, %u failures\n", checks, failures);
