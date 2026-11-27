@@ -38,6 +38,7 @@ static struct {
   uint64_t now;
   bool     ack;                         /* the source acknowledges what we send */
   bool     may_hard_reset;
+  bool     rp_3a;                         /* the source's Rp says 3.0 A */
   unsigned hard_resets;
   /* what we sent last */
   unsigned sent, sent_type, sent_n, sent_id;
@@ -177,6 +178,11 @@ bool typec_int_asserted(void)
 uint64_t typec_now_us(void)
 {
   return f.now;
+}
+
+bool typec_source_3a(void)
+{
+  return f.rp_3a;
 }
 
 bool typec_may_hard_reset(int *percent, int *mv)
@@ -407,6 +413,23 @@ static void test_hard_reset(void)
   CHECK(f.hard_resets == 2 && (f.reg[0x02] & 0x03) == 0x03,
         "after our replug's attach: Hard Resets %u, not 2; Rd &%02X", f.hard_resets,
         f.reg[0x02]);
+  /* A source whose Rp says 3.0 A already gives all the board takes: no
+   * Hard Reset or replug, which would take VBUS away and wedge the
+   * built-in keyboard (27/11/2026). */
+  fresh();
+  f.may_hard_reset = true;
+  f.rp_3a = true;
+  run_ms(30000);
+  CHECK(f.hard_resets == 0 && (f.reg[0x02] & 0x03) == 0x03,
+        "Rp 3.0 A: Hard Resets %u, Rd &%02X", f.hard_resets, f.reg[0x02]);
+  CHECK(mv_now() == 0, "Rp 3.0 A: a contract from nothing");
+  /* But capabilities sent at attach are still taken. */
+  fresh();
+  f.rp_3a = true;
+  f.src_id = 0;
+  send_caps();
+  run_answer();
+  CHECK(f.sent_type == 2, "Rp 3.0 A with capabilities: no Request (type %u)", f.sent_type);
   /* A later attach (a person's replug) starts afresh. */
   fresh();
   f.may_hard_reset = true;
