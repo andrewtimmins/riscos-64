@@ -29,6 +29,9 @@
   appstore.py update <name>      install the new version over it
   appstore.py installed          what is installed
 
+A package named "win:<id>" is a Windows program from wincatalogue
+(winstore.py; Doc.Plans.WindowsSubsystem 8.5): installed into AppsWin.
+
 The packaging is debcore's, the same code the host tool mkdebapp runs (one
 code base: Doc.Plans.AppStore 3).  Where things are:
 
@@ -205,10 +208,45 @@ def cmd_list(refresh):
         upd = "yes" if iv and iv["version"] != f["Version"] else ""
         out("APP", n, f["Version"], (mark + (": " + why if why else "")) if mark else "untested",
             iname, ver, upd, f.get("Description", ""), f.get("Installed-Size", "0"))
+    try:
+        import winstore
+        for k, e in sorted(winstore.catalogue().items()):
+            pkg = "win:" + k
+            mark, _, why = mk.get(pkg, ("", "", ""))
+            iname, iv = inst.get(pkg, ("", None))
+            out("APP", pkg, e["version"], (mark + (": " + why if why else "")) if mark else "untested",
+                iname, iv["version"] if iv else "", "yes" if iv and iv["version"] != e["version"] else "",
+                e["summary"], e["size"])
+    except (ImportError, ValueError) as ex:
+        out("PROGRESS (no Windows catalogue: %s)" % ex)
     out("DONE %d packages, index %s" % (len(ar.apps), ar.how))
 
 
+def install_windows(package, replace=False):
+    """A Windows program from wincatalogue into AppsWin (winstore)."""
+    import winstore
+    cat = winstore.catalogue()
+    e = cat.get(package[4:])
+    if e is None:
+        fail("the AppStore's Windows catalogue has no %s" % package[4:])
+    db = load_db()
+    if e["name"] in db["apps"] and not replace:
+        fail("%s is installed already, as !%s" % (package, e["name"]))
+    out("PROGRESS installing %s %s" % (e["name"], e["version"]))
+    try:
+        rec = winstore.install(e, db, DATA)
+    except (OSError, ValueError, RuntimeError) as ex:
+        fail(str(ex))
+    db = load_db()
+    db["apps"][e["name"]] = rec
+    save_db(db)
+    out("INSTALLED", e["name"], package, e["version"])
+    out("DONE !%s installed in AppsWin" % e["name"])
+
+
 def install(package, name=None, replace=False):
+    if package.startswith("win:"):
+        return install_windows(package, replace)
     ar = archive()
     if package not in ar.pk:
         fail("Debian 13 has no package %s" % package)
@@ -321,7 +359,18 @@ def updates():
     ar = archive(True)
     db = load_db()
     n = 0
+    try:
+        import winstore
+        wcat = winstore.catalogue()
+    except (ImportError, ValueError):
+        wcat = {}
     for name, app in sorted(db["apps"].items()):
+        if app["package"].startswith("win:"):
+            e = wcat.get(app["package"][4:])
+            if e and e["version"] != app["version"]:
+                n += 1
+                out("UPDATE", name, app["package"], app["version"], e["version"])
+            continue
         changed = [(p, v, ar.pk[p]["Version"]) for p, v in app.get("packages", {}).items()
                    if p in ar.pk and ar.pk[p]["Version"] != v]
         if changed:

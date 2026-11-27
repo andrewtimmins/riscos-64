@@ -6,6 +6,25 @@ CC := $(LLVM_MINGW)/bin/aarch64-w64-mingw32-gcc
 
 all: work/hello.exe work/winhello.exe
 
+# The host tests of the desktop side (Doc.Plans.WindowsSubsystem 8): file
+# types (WindowsSubsystem c.types), Wine's registry file and the frame list
+# (Configure c.winereg), shell links, icons to sprites, $.AppsWin from
+# shortcuts and !AppStore's Windows catalogue (test_win.py).  DL: a
+# directory holding the catalogue's downloads, for their checks too.
+WS  := ../../../../Windows/WindowsSubsystem
+CFG := ../../../../SystemRes/DesktopBoot/Configure
+.PHONY: hosttest
+hosttest: work/hosttest
+	work/hosttest
+	python3 -I test_win.py $(DL)
+
+work/hosttest: c/hosttest $(WS)/c/types $(WS)/h/types $(CFG)/c/winereg $(CFG)/h/winereg
+	@mkdir -p work/inc
+	cp $(WS)/h/types work/inc/types.h
+	cp $(CFG)/h/winereg work/inc/winereg.h
+	cc -std=c11 -O1 -Wall -Wextra -Werror -Istub -Iwork/inc -o $@ \
+	  -x c c/hosttest -x c $(WS)/c/types -x c $(CFG)/c/winereg
+
 work/hello.exe: hello.c
 	@mkdir -p work
 	$(CC) -O2 -s -o $@ $<
