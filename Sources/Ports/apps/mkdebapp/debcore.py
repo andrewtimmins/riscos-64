@@ -1351,6 +1351,12 @@ def build(a):
           '  if [ "${X11:-no}" = yes ]; then',
           "    export DISPLAY=${XWAYLAND_DISPLAY:-:0} QT_QPA_PLATFORM=xcb GDK_BACKEND=x11",
           "    unset SDL_VIDEODRIVER",
+          "    # Libraries for X alone (lib/x11: Debian's GTK 3 and cairo for FreetuxTV),",
+          "    # first; libepoxyglx.so, the GLX names our libepoxy lacks, preloaded.",
+          "    if [ -d $A/lib/x11 ]; then",
+          "      export LD_LIBRARY_PATH=$A/lib/x11:$LD_LIBRARY_PATH",
+          '      [ -f $A/lib/x11/libepoxyglx.so ] && export LD_PRELOAD="$A/lib/x11/libepoxyglx.so${LD_PRELOAD:+ $LD_PRELOAD}"',
+          "    fi",
           "  else",
           "    unset DISPLAY",
           "  fi", "}"]

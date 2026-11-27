@@ -70,6 +70,8 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 	case SYS_setresuid: case SYS_setresgid: case SYS_getgroups: case SYS_setgroups:
 	case SYS_prlimit64: case SYS_getrlimit: case SYS_setrlimit: case SYS_getrandom:
 		return __riscos_sys_system(n, a, b, c, d, e, f);
+	case SYS_shmget: case SYS_shmat: case SYS_shmdt: case SYS_shmctl:
+		return __riscos_sys_sysvshm(n, a, b, c, d, e, f);
 	default:
 		return -ENOSYS;
 	}
