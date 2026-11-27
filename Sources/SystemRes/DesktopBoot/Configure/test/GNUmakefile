@@ -82,8 +82,8 @@ work/inc/netpage.h: ../h/netpage
 	@mkdir -p work/inc
 	cp $< $@
 
-work/netshots: netshots.c ../c/netlayout ../c/netfiles work/inc/netpage.h work/inc/netfiles.h
-	$(CC) $(CFLAGS) -o $@ netshots.c -x c ../c/netlayout -x c ../c/netfiles
+work/netshots: netshots.c ../c/netlayout ../c/netmodel ../c/netfiles work/inc/netpage.h work/inc/netfiles.h
+	$(CC) $(CFLAGS) -o $@ netshots.c -x c ../c/netlayout -x c ../c/netmodel -x c ../c/netfiles
 
 clean:
 	rm -rf work

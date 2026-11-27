@@ -9,6 +9,8 @@
 #   hidconstest   c.hidcons, media keys' consumer-control reports
 #   hubtest       c.hub against a fake hub, USB 2 and a USB 3 hub's
 #                 SuperSpeed side
+#   ethertest     a USB Ethernet link's rate, driver to DCI type to the
+#                 Mb/s INETCTL_LINKS gives (h.dci, the 2.5 Gb/s fault)
 #
 #   gmake          build and run
 CC      := cc
@@ -16,7 +18,7 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 HEADERS := smsc95xx r8152 ehci ohci usb usbdi usbhc hcd hidcons hidtouch inputmerge xhci hub usbpointer
 HCFLAGS := $(CFLAGS) -DUSB_HC_TEST -Wno-unused-function -I.
 
-all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest work/hubtest
+all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest work/hubtest work/ethertest
 	./work/smsc95xxtest
 	./work/r8152test
 	./work/ehcitest
@@ -26,12 +28,14 @@ all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconste
 	./work/inputtest
 	./work/xhcitest
 	./work/hubtest
+	./work/ethertest
 # The headers' links, made again whenever this file changes (a work/inc
 # made before a header was added had no link to it, 23/11/2026).
 work/inc: work/inc/.links
 work/inc/.links: GNUmakefile
 	@mkdir -p work/inc
 	@for h in $(HEADERS); do ln -sf "$$(cd .. && pwd)/h/$$h" work/inc/$$h.h; done
+	@ln -sf "$$(cd ../../../Networking/DCI && pwd)/h/dci" work/inc/dci.h
 	@: > work/inc/kernel.h; : > work/inc/swis.h   # c.hub includes them and uses neither here
 	@touch $@
 work/smsc95xxtest: smsc95xxtest.c ../c/smsc95xx ../h/smsc95xx | work/inc
@@ -44,6 +48,9 @@ work/ohcitest: ohcitest.c hcmodel.c hcmodel.h ../c/ohci ../h/ohci ../h/usbhc ../
 	$(CC) $(HCFLAGS) -o $@ ohcitest.c hcmodel.c -x c ../c/ohci -x none
 work/xhcitest: xhcitest.c hcmodel.c hcmodel.h ../c/xhci ../h/xhci ../h/usbhc ../h/usbdi | work/inc
 	$(CC) $(HCFLAGS) -o $@ xhcitest.c hcmodel.c -x c ../c/xhci -x none
+
+work/ethertest: ethertest.c ../../../Networking/DCI/h/dci | work/inc
+	$(CC) $(CFLAGS) -o $@ ethertest.c
 
 work/hubtest: hubtest.c ../c/hub ../h/hub ../h/usb ../h/usbdi | work/inc
 	$(CC) $(CFLAGS) -o $@ hubtest.c -x c ../c/hub -x none

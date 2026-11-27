@@ -20,7 +20,9 @@
  * that test.netrender draws to PNG files to be looked at.  It also
  * checks what can be checked without eyes: every icon inside the window,
  * none overlapping another of the same row's kind, and every message
- * token found. */
+ * token found; the link speeds shown (2.5 Gb/s shown as 1000 Mb/s,
+ * 27/11/2026) and what Cancel puts back (c.netmodel: it closed nothing
+ * and left an unconfigured adapter as edited, 27/11/2026). */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +34,8 @@
 static FILE *out;
 static int   failed, checks, icons;
 static char  messages[64 * 1024];
+static char  texts[64 * 1024];               /* every icon's text in the last layout */
+static size_t ntexts;
 
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failed++; } } while (0)
 
@@ -67,6 +71,10 @@ void ui_icon(ui_kind_t kind, int x0, int y0, int x1, int y1, const char *text, u
     printf("FAIL icon outside the window or empty: %d %d %d %d [%s]\n", x0, y0, x1, y1, text);
     failed++;
   }
+  if (text != NULL && ntexts + strlen(text) + 2 < sizeof texts)
+    ntexts += (size_t)sprintf(texts + ntexts, "%s\n", text);
+  if (out == NULL)
+    return;
   fprintf(out, "%d %d %d %d %d %u %u %d %d|%s|%s\n", (int)kind, x0, y0, x1, y1, fg, bg, on ? 1 : 0,
           shaded ? 1 : 0, text, extra != NULL ? extra : "");
 }
@@ -89,6 +97,8 @@ static void shot(const ns_model_t *m, const char *name)
     return;
   }
   icons = 0;
+  ntexts = 0;
+  texts[0] = 0;
   ns_toolbar(m);
   h = ns_layout(m);
   fprintf(out, "# %d\n", h);
@@ -217,6 +227,135 @@ static void machine(ns_model_t *m)
   strcpy(m->result[1], "www.riscosopen.org = 151.101.2.133 (192.168.0.254, 31 ms)");
 }
 
+/* The last layout showed an icon whose text has want in it. */
+static bool showed(const char *want)
+{
+  return strstr(texts, want) != NULL;
+}
+
+static void laid_out(const ns_model_t *m)
+{
+  icons = 0;
+  ntexts = 0;
+  texts[0] = 0;
+  out = NULL;
+  (void)ns_layout(m);
+}
+
+/* Every wired speed the drivers give (c.ether through INETCTL_LINKS, the
+ * Pinebook's RTL8156 at 2.5 Gb/s, the Pi 3B+'s LAN7515 at 1000, the Pi
+ * 3B's LAN9514 at 100), and Wi-Fi's rate (WiFi_Status, 100 kb/s). */
+static void speeds(void)
+{
+  static const struct { unsigned mbps; bool full; const char *state, *hw; } wired[] = {
+    { 2500,  false, "Connected, 2500 Mb/s",              "Speed 2500 Mb/s" },
+    { 5000,  false, "Connected, 5000 Mb/s",              "Speed 5000 Mb/s" },
+    { 10000, true,  "Connected, 10000 Mb/s full duplex", "Speed 10000 Mb/s" },
+    { 1000,  true,  "Connected, 1000 Mb/s full duplex",  "Speed 1000 Mb/s" },
+    { 100,   true,  "Connected, 100 Mb/s full duplex",   "Speed 100 Mb/s" },
+    { 10,    false, "Connected, 10 Mb/s",                "Speed 10 Mb/s" },
+  };
+  ns_model_t m;
+  char       t[160];
+
+  for (size_t i = 0; i < sizeof wired / sizeof wired[0]; i++) {
+    machine(&m);
+    m.ifs[0].speed = wired[i].mbps;
+    m.ifs[0].full_duplex = wired[i].full;
+    ns_state_text(&m, &m.ifs[0], t, sizeof t);
+    checks++;
+    if (strcmp(t, wired[i].state) != 0) {
+      printf("FAIL %u Mb/s: state \"%s\", not \"%s\"\n", wired[i].mbps, t, wired[i].state);
+      failed++;
+    }
+    laid_out(&m);
+    checks++;
+    if (!showed(wired[i].hw) || !showed(wired[i].state)) {
+      printf("FAIL %u Mb/s: the adapters section shows no \"%s\" or \"%s\"\n", wired[i].mbps,
+             wired[i].hw, wired[i].state);
+      failed++;
+    }
+  }
+  machine(&m);
+  m.ifs[0].speed = 0;
+  ns_state_text(&m, &m.ifs[0], t, sizeof t);
+  CHECK(strcmp(t, "Connected") == 0);
+  /* Wi-Fi: 72.2 Mb/s, on the adapter's line and the Wi-Fi section's. */
+  m.wifi_rate = 722;
+  m.selected = 1;
+  laid_out(&m);
+  CHECK(showed("Speed 72.2 Mb/s"));
+  m.section = NS_WIFI;
+  laid_out(&m);
+  CHECK(showed(", 72.2 Mb/s"));
+  m.wifi_rate = 8667;                                /* 802.11ac 2x2 80 MHz */
+  laid_out(&m);
+  CHECK(showed(", 866.7 Mb/s"));
+}
+
+/* Cancel (c.netmodel): everything edited put back as the files have it,
+ * and the page closed by Select, left open by Adjust. */
+static void cancel(void)
+{
+  ns_model_t   m;
+  nf_startup_t saved;
+  nf_hosts_t   hosts;
+  ns_adapter_t *n;
+
+  machine(&m);
+  memset(&saved, 0, sizeof saved);
+  saved = m.startup;
+  saved.nifs = 2;
+  saved.ifs[0] = m.ifs[0].cfg;
+  saved.ifs[1] = m.ifs[1].cfg;
+  hosts = m.hosts;
+
+  /* A USB adaptor plugged in that no Startup line names. */
+  n = ns_adapter(&m, "ej1", true);
+  CHECK(n != NULL && m.nifs == 4);
+  n->present = true;
+  ns_default_cfg(n);
+  CHECK(n->cfg.enabled && n->cfg.dhcp && strcmp(n->cfg.unit, "ej1") == 0);
+  CHECK(ns_adapter(&m, "ej1", true) == n && m.nifs == 4);
+  CHECK(ns_adapter(&m, "ej9", false) == NULL);
+
+  /* The edits: every kind the page makes. */
+  m.ifs[0].cfg.enabled = false;
+  m.ifs[1].cfg.dhcp = false;
+  strcpy(m.ifs[1].cfg.address, "192.168.1.99");
+  m.ifs[1].these = true;
+  strcpy(m.ifs[1].cfg.servers, "8.8.8.8");
+  n->cfg.dhcp = false;
+  strcpy(n->cfg.address, "10.0.0.2");
+  strcpy(m.startup.hostname, "edited");
+  m.startup.servers_fixed = true;
+  m.startup.route_mode = NF_ROUTE_FIXED;
+  m.routes[3].deleting = true;
+  m.routes[m.nroutes++] = (ns_route_t){ ip(10, 9, 0, 0), ip(255, 255, 0, 0), ip(192, 168, 0, 1), "ej0", 0, 3,
+                                       NS_FROM_WAITING, false };
+  m.hosts.n = 0;
+  strcpy(m.host_addr, "192.168.0.99");
+  strcpy(m.add_dst, "10.1.0.0");
+  m.changed = true;
+
+  ns_revert(&m, &saved, &hosts);
+  CHECK(!m.changed);
+  CHECK(m.ifs[0].cfg.enabled && m.ifs[0].configured);
+  CHECK(m.ifs[1].cfg.dhcp && m.ifs[1].cfg.address[0] == 0 && !m.ifs[1].these && m.ifs[1].configured);
+  CHECK(memcmp(&m.ifs[0].cfg, &saved.ifs[0], sizeof saved.ifs[0]) == 0);
+  CHECK(memcmp(&m.ifs[1].cfg, &saved.ifs[1], sizeof saved.ifs[1]) == 0);
+  CHECK(!n->configured && n->cfg.dhcp && n->cfg.enabled && n->cfg.address[0] == 0);
+  CHECK(!m.ifs[2].configured && !m.ifs[2].cfg.dhcp);           /* the loopback */
+  CHECK(strcmp(m.startup.hostname, "riscos64") == 0 && !m.startup.servers_fixed);
+  CHECK(m.startup.route_mode == saved.route_mode);
+  CHECK(m.nroutes == 6 && !m.routes[3].deleting);
+  CHECK(m.hosts.n == hosts.n && m.host_addr[0] == 0 && m.add_dst[0] == 0);
+
+  /* Select (4) closes; Adjust (1) leaves it open. */
+  CHECK(ns_cancel_closes(4));
+  CHECK(!ns_cancel_closes(1));
+}
+
 int main(void)
 {
   ns_model_t m;
@@ -269,6 +408,8 @@ int main(void)
   shot(&m, "names");
   m.section = NS_STATUS;
   shot(&m, "status");
+  speeds();
+  cancel();
   printf("netshots: %d checks, %d failed\n", checks, failed);
   return failed != 0;
 }

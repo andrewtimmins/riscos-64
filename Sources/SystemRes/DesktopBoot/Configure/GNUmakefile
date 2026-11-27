@@ -176,12 +176,13 @@ $(eval $(call page,WaylandSetup,waylandsetup,WaylandSetup))
 # 20/11/2026), with 5.30 Windows' own icon, co_windows (copied in
 # iconsdone), until mkicons draws it.
 $(eval $(call page,WindowSetup,windsetup,WindSetup))
-# Network (c.netsetup, its layout c.netlayout, its files c.netfiles;
+# Network (c.netsetup, its layout c.netlayout, its model c.netmodel, its
+# files c.netfiles;
 # Doc.Plans.Network), published as !InetSetup, in 5.30 !InetSetup's place
 # on 8.00 as the Users page takes Lock's (decision N1; disc manager D2),
 # with 5.30's own co_network icon (copied in iconsdone) and its sprites
 # (mkicons' ns_*).
-EXTRA_NetSetup := $(OBJ)/netlayout.o $(OBJ)/netfiles.o
+EXTRA_NetSetup := $(OBJ)/netlayout.o $(OBJ)/netmodel.o $(OBJ)/netfiles.o
 $(eval $(call page,NetSetup,netsetup,InetSetup))
 # Mouse (c.mousesetup, its boot file c.mousefiles), published as
 # !MousSetup in 5.30 Mouse's place on 8.00 as the Users page takes Lock's
