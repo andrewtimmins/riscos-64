@@ -115,6 +115,7 @@ static void kstat_of(const unsigned char *b, struct kstat *st)
 static long stat_at(long dirfd, const char *name, struct kstat *st, long flags)
 {
 	unsigned char block[128];
+	char stem[RISCOS_TYPED_STEM];
 	long r[10], e;
 
 	if ((flags & AT_EMPTY_PATH) && name != NULL && *name == 0) {
@@ -122,6 +123,7 @@ static long stat_at(long dirfd, const char *name, struct kstat *st, long flags)
 		kstat_of(block, st);
 		return 0;
 	}
+	name = __riscos_typed_name(dirfd, name, stem, sizeof stem);   /* "foo,ffb" (sys_types.c) */
 	__riscos_regs(r);
 	r[0] = P_STATAT; r[1] = (long)name; r[2] = (long)block;
 	r[6] = dirfd_of(dirfd); r[7] = flags & AT_SYMLINK_NOFOLLOW;
@@ -206,16 +208,27 @@ static int rdonly_is(long fd)
 
 static long open_at(long dirfd, const char *name, long flags, long mode)
 {
+	char stem[RISCOS_TYPED_STEM];
+	const char *as = name;
 	long r[10], e, n;
+	int type = -1, was = 0;
 
 	/* O_EXCL without O_CREAT means nothing, as on Linux. */
 	if ((flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL)) flags &= ~O_EXCL;
+	/* "foo,ffb" is foo, of type &FFB if this makes it (sys_types.c). */
+	if (flags & O_CREAT) as = __riscos_typed_make(dirfd, name, stem, sizeof stem, &type, &was);
+	else as = __riscos_typed_name(dirfd, name, stem, sizeof stem);
 	__riscos_regs(r);
-	r[0] = P_OPENAT; r[1] = (long)name; r[2] = flags & KNOWN_OPEN_FLAGS;
+	r[0] = P_OPENAT; r[1] = (long)as; r[2] = flags & KNOWN_OPEN_FLAGS;
 	/* The kernel takes the task's umask from it (OS_Path 24). */
 	r[3] = (flags & O_CREAT) ? (mode & 07777) : 0;
 	r[6] = dirfd_of(dirfd);
-	if ((e = call(OS_Path, r)) >= 0) return r[0];
+	if ((e = call(OS_Path, r)) >= 0) {
+		/* The file is open whether or not it takes the type: what the
+		 * program asked for is the file. */
+		if (type >= 0 && (!was || (flags & O_TRUNC))) (void)__riscos_type_set(dirfd, as, type);
+		return r[0];
+	}
 	/* A /proc/self/fd/<n> whose file has no name to follow (ProcFS's link
 	 * text leads nowhere): another descriptor on the same open file, as
 	 * near as the kernel has to Linux's reopen.  Firefox makes the
@@ -491,7 +504,10 @@ static long access_at(long dirfd, const char *name, long mode, long flags)
 {
 	long r[10];
 
+	char stem[RISCOS_TYPED_STEM];
+
 	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EACCESS)) return -EINVAL;
+	name = __riscos_typed_name(dirfd, name, stem, sizeof stem);
 	__riscos_regs(r);
 	r[0] = P_ACCESS; r[1] = (long)name; r[2] = mode;
 	r[6] = dirfd_of(dirfd); r[7] = flags;
@@ -503,6 +519,7 @@ static long access_at(long dirfd, const char *name, long mode, long flags)
  * UTIME_OMIT included. */
 static long set_times(long dirfd, const char *name, const struct timespec *times, long flags)
 {
+	char stem[RISCOS_TYPED_STEM];
 	long r[10];
 
 	if (name == NULL && dirfd == AT_FDCWD) return -EBADF;
@@ -512,6 +529,7 @@ static long set_times(long dirfd, const char *name, const struct timespec *times
 		if (dirfd == AT_FDCWD) return -EBADF;
 		name = NULL;
 	}
+	if (name != NULL) name = __riscos_typed_name(dirfd, name, stem, sizeof stem);
 	__riscos_regs(r);
 	r[0] = P_SETTIMES; r[1] = (long)name; r[2] = (long)times;
 	r[6] = dirfd_of(dirfd); r[7] = flags & AT_SYMLINK_NOFOLLOW;
@@ -526,6 +544,7 @@ static long set_times(long dirfd, const char *name, const struct timespec *times
  * E2BIG, ENOTSUP. */
 static long xattr(long reason, int how, long target, long a, long b, long c, long d)
 {
+	char stem[RISCOS_TYPED_STEM];
 	long r[10], e;
 
 	__riscos_regs(r);
@@ -533,6 +552,7 @@ static long xattr(long reason, int how, long target, long a, long b, long c, lon
 	if (how == 'f') {
 		r[1] = 0; r[6] = target;
 	} else {
+		target = (long)__riscos_typed_name(AT_FDCWD, (const char *)target, stem, sizeof stem);
 		r[1] = target; r[6] = -1; r[7] = how == 'l' ? AT_SYMLINK_NOFOLLOW : 0;
 	}
 	r[2] = a; r[3] = b; r[4] = c; r[5] = d;
@@ -618,6 +638,7 @@ static long space(long fd, const char *name, struct statfs *st)
 
 hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, long f)
 {
+	char stem[RISCOS_TYPED_STEM];
 	long r[10], made, err;
 
 	(void)f;
@@ -741,6 +762,7 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 			if (a == AT_FDCWD) return -EBADF;
 			b = 0;
 		}
+		if (b) b = (long)__riscos_typed_name(a, (const char *)b, stem, sizeof stem);
 		__riscos_regs(r);
 		r[0] = P_CHANGEMODE; r[1] = b; r[2] = c & 07777; r[6] = b ? dirfd_of(a) : a;
 		r[7] = n == SYS_fchmodat2 ? (d & AT_SYMLINK_NOFOLLOW) : 0;
@@ -750,6 +772,7 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 			if (a == AT_FDCWD) return -EBADF;
 			b = 0;
 		}
+		if (b) b = (long)__riscos_typed_name(a, (const char *)b, stem, sizeof stem);
 		__riscos_regs(r);
 		r[0] = P_CHANGEOWNER; r[1] = b; r[2] = (uint32_t)c; r[3] = (uint32_t)d;
 		r[6] = b ? dirfd_of(a) : a; r[7] = e & AT_SYMLINK_NOFOLLOW;

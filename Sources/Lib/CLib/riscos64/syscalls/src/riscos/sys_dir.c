@@ -47,8 +47,34 @@ static long current(char *buffer, size_t size)
 	return (long)length + 1;
 }
 
+/* rename and link: the names "foo,ffb" stands for (sys_types.c), and
+ * the type a rename gives the file it moves. */
+static long move(long reason, long from_dir, const char *from, long to_dir, const char *to)
+{
+	char old[RISCOS_TYPED_STEM], new[RISCOS_TYPED_STEM];
+	const char *as;
+	int type, was;
+	long err;
+
+	struct kstat st;
+
+	from = __riscos_typed_name(from_dir, from, old, sizeof old);
+	/* A directory's new name is taken as it is: directories have no type. */
+	if (__riscos_sys_file(SYS_newfstatat, from_dir, (long)from, (long)&st, AT_SYMLINK_NOFOLLOW, 0, 0) == 0 &&
+	    S_ISDIR(st.st_mode)) {
+		as = to;
+		type = -1;
+	} else
+		as = __riscos_typed_make(to_dir, to, new, sizeof new, &type, &was);
+	if ((err = path(reason, (long)from, (long)as, 0, dirfd_of(from_dir), dirfd_of(to_dir), NULL)) < 0)
+		return err;
+	if (type >= 0 && reason == P_RENAMEAT) (void)__riscos_type_set(to_dir, as, type);
+	return 0;
+}
+
 hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, long f)
 {
+	char stem[RISCOS_TYPED_STEM];
 	long r[10], err;
 
 	(void)f;
@@ -85,21 +111,23 @@ hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, lon
 		/* Remove takes a file or an empty directory alike; AT_REMOVEDIR
 		 * only says which the caller expects. */
 		if (c & ~AT_REMOVEDIR) return -EINVAL;
+		b = (long)__riscos_typed_name(a, (const char *)b, stem, sizeof stem);
 		return path(P_REMOVEAT, b, 0, 0, dirfd_of(a), 0, NULL);
 	case SYS_renameat:
-		return path(P_RENAMEAT, b, d, 0, dirfd_of(a), dirfd_of(c), NULL);
+		return move(P_RENAMEAT, a, (const char *)b, c, (const char *)d);
 	case SYS_renameat2:
 		if (e != 0) return -EINVAL;           /* RENAME_NOREPLACE and the rest */
-		return path(P_RENAMEAT, b, d, 0, dirfd_of(a), dirfd_of(c), NULL);
+		return move(P_RENAMEAT, a, (const char *)b, c, (const char *)d);
 	case SYS_linkat:
 		if (e & ~AT_SYMLINK_FOLLOW) return -EINVAL;
 		if (e & AT_SYMLINK_FOLLOW) return -ENOSYS;   /* the kernel never follows */
-		return path(P_LINK, b, d, 0, dirfd_of(a), dirfd_of(c), NULL);
+		return move(P_LINK, a, (const char *)b, c, (const char *)d);
 	case SYS_symlinkat:
 		return path(P_SYMLINK, a, c, 0, 0, dirfd_of(b), NULL);
 	case SYS_readlinkat: {
 		long got;
 		if (d <= 0) return -EINVAL;
+		b = (long)__riscos_typed_name(a, (const char *)b, stem, sizeof stem);
 		if ((err = path(P_READLINK, b, c, d, dirfd_of(a), 0, &got)) < 0) return err;
 		return got;
 	}

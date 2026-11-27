@@ -15,6 +15,9 @@
 # Host tests of CLib's own files, built with the host's compiler and the
 # OS's calls stood in for: gmake runs them.
 #   getenvtest   riscos64/syscalls/src/env/riscos64/getenv.c
+#   namestest    riscos64/c/filenames and filetypes, riscos64/syscalls/src/riscos/
+#                sys_names.c and sys_types.c (/home and the other root links,
+#                names ending ",xxx")
 #   cpustest     riscos64/syscalls/src/internal/pthread_cpus.h
 #   obstacktest  riscos64/syscalls/ldso/riscos64/glibc_obstack.c
 #   ftstest      riscos64/syscalls/ldso/riscos64/glibc_fts.c
@@ -31,14 +34,21 @@ CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Iinc
 GLIBC_TESTS := obstacktest ftstest enttest regextest resolvtest sweeptest
 LDSO := ../../riscos64/syscalls/ldso/riscos64
 
-all: work/getenvtest work/cpustest $(GLIBC_TESTS:%=work/%)
+all: work/getenvtest work/namestest work/cpustest $(GLIBC_TESTS:%=work/%)
 	./work/getenvtest
+	./work/namestest
 	./work/cpustest
 	set -e; for t in $(GLIBC_TESTS); do ./work/$$t >work/$$t.log || { cat work/$$t.log; exit 1; }; tail -1 work/$$t.log; done
 
 work/getenvtest: getenvtest.c ../../riscos64/syscalls/src/env/riscos64/getenv.c inc/lock.h
 	@mkdir -p work
 	$(CC) $(CFLAGS) -o $@ getenvtest.c
+
+NAMES := ../../riscos64/c/filenames ../../riscos64/c/filetypes ../../riscos64/h/filenames \
+         ../../riscos64/syscalls/src/riscos/sys_names.c ../../riscos64/syscalls/src/riscos/sys_types.c
+work/namestest: namestest.c $(NAMES) $(wildcard inc/names/*) ../../riscos64/h/filetypes
+	@mkdir -p work
+	$(CC) $(CFLAGS) -Iinc/names -x c -o $@ namestest.c
 
 work/cpustest: cpustest.c ../../riscos64/syscalls/src/internal/pthread_cpus.h
 	@mkdir -p work
