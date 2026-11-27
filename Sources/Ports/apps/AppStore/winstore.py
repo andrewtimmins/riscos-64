@@ -207,6 +207,7 @@ def install(e, db, data):
         emit("FILE", riscos(dest))
         os.rename(d, dest)
         type_tree(dest)
+        rostool("share", dest)            # $.AppsWin's group, wheel (8.4)
         rostool("cli", "Filer_Boot " + riscos(dest))
     finally:
         shutil.rmtree(stage, ignore_errors=True)
