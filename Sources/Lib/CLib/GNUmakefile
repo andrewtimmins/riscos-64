@@ -292,7 +292,9 @@ DYN_SDK   := -B$(SDK)/ -specs=riscos64-dynamic.specs
 DYNOUT    := $(TESTOUT)/dyn
 DYN_TESTS := $(DYNOUT)/t_hello$(comma)e1f $(DYNOUT)/t_dlopen$(comma)e1f \
              $(DYNOUT)/t_dynlib$(comma)e1f $(DYNOUT)/libt_plugin.so $(DYNOUT)/libt_mylib.so \
-             $(DYNOUT)/t_linuxsvc$(comma)e1f $(DYNOUT)/libt_linuxlib.so
+             $(DYNOUT)/t_linuxsvc$(comma)e1f $(DYNOUT)/libt_linuxlib.so \
+             $(DYNOUT)/t_dltls$(comma)e1f $(DYNOUT)/libt_tlsplug.so $(DYNOUT)/libt_tlsdep.so \
+             $(DYNOUT)/libt_tlsbig.so
 
 tests: $(TESTOUT)/t_blend$(comma)e1f $(TESTOUT)/t_random$(comma)e1f $(TESTOUT)/portexec$(comma)e1f \
        $(TESTOUT)/t_high$(comma)e1f \
@@ -341,6 +343,15 @@ $(DYNOUT)/lib%.so: test/dyn/%.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc
 
 $(DYNOUT)/t_dynlib.elf: test/dyn/t_dynlib.c $(DYNOUT)/libt_mylib.so $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libriscos.a
 	$(CC) $(DYN_SDK) -O2 -Wall -Wextra -Werror -o $@ $< -L$(DYNOUT) -lt_mylib
+
+# t_dltls's plug-in reaches its dependency's TLS by initial-exec code, as
+# VLC's plug-ins reach libgomp's, and finds it beside itself ($ORIGIN).
+$(DYNOUT)/libt_tlsplug.so: test/dyn/t_tlsplug.c $(DYNOUT)/libt_tlsdep.so $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a
+	$(CC) $(DYN_SDK) -O2 -Wall -Wextra -Werror -fPIC -shared -o $@ $< -L$(DYNOUT) -lt_tlsdep -Wl,-rpath,'$$ORIGIN'
+
+$(DYNOUT)/t_dltls.elf: test/dyn/t_dltls.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
+	@mkdir -p $(DYNOUT)
+	$(CC) $(DYN_SDK) -O2 -Wall -Wextra -Werror -o $@ $< -lpthread
 
 # t_linuxsvc and its library are Linux-built as far as the loader can tell:
 # a GNU build-id (Linux code inside a native task, Doc.Plans.LinuxBinaries
