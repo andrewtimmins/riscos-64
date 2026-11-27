@@ -21,11 +21,14 @@
  * then it makes a decoration for each window's wl_surface and asks for
  * Server, or Client for a window with its own header bar, and asks again
  * on every mode event that is not what it asked for.  This client checks
- * that default_mode is Server, that the decoration's one mode event is
- * Server, and that no request_mode is answered (an answer of Server to
- * Client is what made GTK ask again without end, 20/11/2026), however
- * often it is asked; that twenty decorations refused Client are not
- * twenty lines in the log (the host test counts them); and that the window's
+ * that default_mode is Server; that the decoration's mode events are the
+ * create's Server and then, for its request for Client (its own frame,
+ * Doc.Plans.WindowFrames 1), one Client however often it asks (answering
+ * every request is what made GTK ask again without end, 20/11/2026); that
+ * twenty decorations asking for Client are not twenty lines in the log
+ * (the host test counts them); that a window Wayland$WimpFrame names
+ * gets no answer at all to its Client (Server stands, no loop); and that
+ * the window's
  * title is the app_id until set_title, then the title (UTF-8 é shown as
  * Latin-1), and that a later app_id leaves it alone.  It prints "passed"
  * and exits 0 if so.  -t <seconds> keeps the window up that long. */
@@ -37,7 +40,7 @@
 #define H 100
 
 static struct org_kde_kwin_server_decoration_manager *kde;
-static int  default_mode = -1, modes, modes_not_server;
+static int  default_mode = -1, modes, modes_not_server, last_mode = -1;
 static bool frame_due;
 
 static void kde_default_mode(void *data, struct org_kde_kwin_server_decoration_manager *m,
@@ -57,6 +60,7 @@ static void deco_mode(void *data, struct org_kde_kwin_server_decoration *d, uint
   (void)data;
   (void)d;
   modes++;
+  last_mode = (int)mode;
   if (mode != ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER)
     modes_not_server++;
 }
@@ -112,7 +116,8 @@ int main(int argc, char *argv[])
   wl.surface = wl_compositor_create_surface(wl.compositor);
   /* As GTK 3: the decoration for the surface, asked for Server; and Client
    * too, as a window with its own header bar asks, many times over.  The
-   * one mode event is the one the decoration is made with: Server. */
+   * mode events: the one the decoration is made with, Server, and one
+   * Client. */
   deco = org_kde_kwin_server_decoration_manager_create(kde, wl.surface);
   org_kde_kwin_server_decoration_add_listener(deco, &deco_listener, NULL);
   org_kde_kwin_server_decoration_request_mode(deco, ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER);
@@ -120,8 +125,16 @@ int main(int argc, char *argv[])
     org_kde_kwin_server_decoration_request_mode(deco, ORG_KDE_KWIN_SERVER_DECORATION_MODE_CLIENT);
   wl_display_roundtrip(wl.display);
   printf("wl-kdedeco: %d mode events, %d not Server\n", modes, modes_not_server);
-  if (modes != 1 || modes_not_server != 0) {
-    printf("wl-kdedeco: FAILED: want 1 mode event (create's), Server, and no answer to a request\n");
+  if (modes != 2 || modes_not_server != 1 || last_mode != ORG_KDE_KWIN_SERVER_DECORATION_MODE_CLIENT) {
+    printf("wl-kdedeco: FAILED: want 2 mode events, create's Server and one Client\n");
+    failures++;
+  }
+  /* Server again: one Server. */
+  org_kde_kwin_server_decoration_request_mode(deco, ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER);
+  org_kde_kwin_server_decoration_request_mode(deco, ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER);
+  wl_display_roundtrip(wl.display);
+  if (modes != 3 || last_mode != ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER) {
+    printf("wl-kdedeco: FAILED: Server asked again: want one more mode event, Server\n");
     failures++;
   }
   /* Twenty more, each refused Client once: each refusal is a log line,
@@ -141,6 +154,43 @@ int main(int argc, char *argv[])
       org_kde_kwin_server_decoration_release(edeco[i]);
       wl_surface_destroy(extra[i]);
     }
+  }
+
+  /* A window the person's Wayland$WimpFrame names: its Client is never
+   * answered, however often asked (the fake Wimp's WL_FAKE_VARS). */
+  {
+    const char           *path = getenv("WL_FAKE_VARS");
+    FILE                 *f = path != NULL ? fopen(path, "w") : NULL;
+    struct wl_surface    *ws = wl_compositor_create_surface(wl.compositor);
+    struct xdg_surface   *wx = xdg_wm_base_get_xdg_surface(wl.wm, ws);
+    struct xdg_toplevel  *wt = xdg_surface_get_toplevel(wx);
+    struct org_kde_kwin_server_decoration *wd;
+    int                   before;
+
+    if (f != NULL) {
+      fputs("Wayland$WimpFrame wl-kdedeco-forced\n", f);
+      fclose(f);
+    }
+    xdg_toplevel_set_app_id(wt, "org.riscos.wl-kdedeco-forced");
+    wd = org_kde_kwin_server_decoration_manager_create(kde, ws);
+    org_kde_kwin_server_decoration_add_listener(wd, &deco_listener, NULL);
+    wl_display_roundtrip(wl.display);
+    before = modes;
+    for (int i = 0; i < 50; i++)
+      org_kde_kwin_server_decoration_request_mode(wd, ORG_KDE_KWIN_SERVER_DECORATION_MODE_CLIENT);
+    wl_display_roundtrip(wl.display);
+    if (modes != before || last_mode != ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER) {
+      printf("wl-kdedeco: FAILED: Wayland$WimpFrame: %d mode events to 50 requests (want none)\n",
+             modes - before);
+      failures++;
+    }
+    if (path != NULL && (f = fopen(path, "w")) != NULL)
+      fclose(f);
+    org_kde_kwin_server_decoration_release(wd);
+    xdg_toplevel_destroy(wt);
+    xdg_surface_destroy(wx);
+    wl_surface_destroy(ws);
+    wl_display_roundtrip(wl.display);
   }
 
   /* The app_id alone names the window as it is made. */

@@ -49,6 +49,8 @@ typedef struct {
   int32_t  current, attached;            /* surface buffers */
   bool     attach_pending;
   const char *title;                     /* the block's indirected title */
+  int32_t  flags;                        /* the window's flags (offset 28) */
+  bool     edged;                        /* wl-edge's presses posted */
 } window_t;
 
 /* The module's WaylandServer_Log (c.module): the serial log, here the file
@@ -246,6 +248,24 @@ static void surface_event(window_t *w, uint32_t type, int32_t a, int32_t b, int3
   post(w->task, 64, block, 5);
 }
 
+/* wl-edge's window (test/clients/wl-edge.c), the first time it is opened:
+ * Select pressed and released 1 pixel inside its left edge, then in its
+ * middle (the pointer's place 24.8, as the Wimp gives it).  The server
+ * should take the first for the Wimp's resize (a drag, said below) and
+ * give the client only the second. */
+static void edge_events(window_t *w)
+{
+  if (w->edged || w->title == NULL || strstr(w->title, "wl-edge") == NULL)
+    return;
+  w->edged = true;
+  surface_event(w, 3, 1 << 8, 50 << 8, 0);           /* SURFACE_ENTER */
+  surface_event(w, 6, 0x110, 1, 1);                  /* SURFACE_BUTTON down */
+  surface_event(w, 6, 0x110, 0, 2);                  /* and up */
+  surface_event(w, 3, 100 << 8, 50 << 8, 0);
+  surface_event(w, 6, 0x110, 1, 3);
+  surface_event(w, 6, 0x110, 0, 4);
+}
+
 static _kernel_oserror *extend65(long *r, long **out)
 {
   window_t *w;
@@ -428,6 +448,7 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
           windows[i].task = me;
           memcpy(&windows[i].state[1], b, 4 * 7);
           windows[i].title = (const char *)(uintptr_t)(uint32_t)b[18];
+          windows[i].flags = b[7];
           if ((b[7] & 0x7F000000) == 0 && (b[7] & (1u << 31)) != 0 &&
               ((uint32_t)b[9] >> 24 & 0x40u) != 0)
             fprintf(stderr, "fake Wimp: window &%X made with no furniture and no border\n",
@@ -460,7 +481,7 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
 
       if ((w = window_find(b[0])) == NULL)
         return &err_bad;
-      if (r[2] == 0x4B534154L) {          /* "TASK": the nested form */
+      if (r[2] == 0x4B534154L && (int32_t)r[3] != -1) {   /* "TASK": the nested form */
         window_t *parent = window_find((int32_t)r[3]);
 
         if (parent == NULL || parent->task != w->task)
@@ -469,8 +490,17 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
                 (unsigned)w->handle, (unsigned)parent->handle, b[1] - parent->state[1],
                 parent->state[4] - b[4]);
       }
+      /* New flags (R4 ALF_SETFLAGS): a change of frame (c.server
+       * frame_apply) or of the scroll bars. */
+      if (r[2] == 0x4B534154L && (r[4] & 1) != 0 &&
+          ((uint32_t)b[8] & 0x2F000000u) != ((uint32_t)w->flags & 0x2F000000u))
+        fprintf(stderr, "fake Wimp: window &%X given %s\n", (unsigned)w->handle,
+                ((uint32_t)b[8] & 0x7F000000u) == 0 ? "no furniture" : "the Wimp's furniture");
+      if (r[2] == 0x4B534154L && (r[4] & 1) != 0)
+        w->flags = b[8];
       memcpy(w->state, b, 4 * 8);
-      w->state[8] = 1 << 16;
+      w->state[8] = (w->flags & ~0x007F0000) | (1 << 16);
+      edge_events(w);
       return NULL;
     }
     case Wimp_CloseWindow:
@@ -484,6 +514,8 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
       if ((w = window_find(b[0])) == NULL)
         return &err_bad;
       memcpy(&b[1], &w->state[1], 4 * 8);
+      if (w->state[8] != 0)
+        b[8] = w->state[8];
       return NULL;
     }
     case Wimp_GetWindowOutline: {
@@ -564,6 +596,34 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
         fclose(f);
       }
       return NULL;
+    }
+    case OS_ReadVarVal: {
+      /* The variables a test sets (WL_FAKE_VARS: "name value" lines), read
+       * at each call, so a client can set them before its window. */
+      const char *path = getenv("WL_FAKE_VARS");
+      FILE       *f = path != NULL ? fopen(path, "r") : NULL;
+      char        line[600];
+      size_t      n = strlen((const char *)r[0]);
+
+      if (f == NULL)
+        return &err_bad;
+      while (fgets(line, sizeof line, f) != NULL) {
+        size_t len;
+
+        line[strcspn(line, "\n")] = 0;
+        if (strncmp(line, (const char *)r[0], n) != 0 || line[n] != ' ')
+          continue;
+        len = strlen(line + n + 1);
+        if ((long)len > r[2])
+          len = (size_t)r[2];
+        memcpy((char *)r[1], line + n + 1, len);
+        if (out[2] != NULL)
+          *out[2] = (long)len;
+        fclose(f);
+        return NULL;
+      }
+      fclose(f);
+      return &err_bad;
     }
     case OS_ReadModeVariable:
       if (out[2] != NULL)
