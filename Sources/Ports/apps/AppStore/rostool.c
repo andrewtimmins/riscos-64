@@ -19,7 +19,16 @@
  *   rostool types <dir>     each "<name>,xxx" in the directory (not below)
  *                           renamed to <name> and given type &xxx (CLib's
  *                           filetype_set, OS_File 18): the names mkdebapp
- *                           writes, as Tools.pi.rdtree types them
+ *                           writes, as Tools.pi.rdtree types them.  Since
+ *                           27/11/2026 a program built on CLib (Python, tar,
+ *                           cp) makes "<name>,xxx" as <name> of type &xxx
+ *                           itself (CLib sys_types.c), so this finds only
+ *                           what came some other way (*Receive, an older
+ *                           CLib, a disc written elsewhere)
+ *   rostool name <path>     the object's RISC OS name on standard output
+ *                           (CLib's filename_to_riscos, which follows /home
+ *                           and the root's other links): for a * command
+ *                           about something in a person's home
  *   rostool cli <command>   the * command (OS_CLI), for *Filer_Boot and
  *                           *Unset; exit 1 and the error on stderr if it
  *                           fails
@@ -42,6 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "filenames.h"
 #include "filetypes.h"
 #include "riscos.h"
 
@@ -161,6 +171,15 @@ int main(int argc, char **argv)
     }
     return cli(line);
   }
+  if (argc == 3 && strcmp(argv[1], "name") == 0) {
+    char name[1024];
+    if (filename_to_riscos(argv[2], name, sizeof name, NULL) != 0) {
+      perror(argv[2]);
+      return 1;
+    }
+    printf("%s\n", name);
+    return 0;
+  }
   if (argc == 3 && strcmp(argv[1], "share") == 0)
     return share(argv[2]);
   if (argc == 6 && strcmp(argv[1], "own") == 0) {
@@ -187,7 +206,7 @@ int main(int argc, char **argv)
     fclose(f);
     return 0;
   }
-  fprintf(stderr, "usage: rostool types <dir> | cli <command> | share <dir> | own <path> <uid> <gid> <mode>"
-                  " | stat <path> <file>\n");
+  fprintf(stderr, "usage: rostool types <dir> | name <path> | cli <command> | share <dir>"
+                  " | own <path> <uid> <gid> <mode> | stat <path> <file>\n");
   return 2;
 }

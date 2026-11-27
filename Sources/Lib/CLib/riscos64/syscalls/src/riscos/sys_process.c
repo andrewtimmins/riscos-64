@@ -108,58 +108,15 @@ static long waitid_(long type, long id, siginfo_t *info, long options)
 }
 
 /* A POSIX name as FileSwitch's, for OS_Process 1, which runs a program
- * the way *Run does.  OS_Path 17 (Canonical) gives the name from the root
- * that it reaches, with "." and ".." gone and the root's links followed
- * (/tmp, /bin as <UnixFS$/bin>); then /FSNAME/DiscName/a/b.c is
- * FSNAME::DiscName.$.a.b/c, or FSNAME:$.a.b/c for a filing system whose
- * one disc has no name (Doc.Interface.Programs, "Decided"), whichever is
- * there.  *load is its load address (OS_File 17's R2), whose top twelve
- * bits are &FFF when the next twelve are its type. */
+ * the way *Run does (sys_names.c).  *load is its load address (OS_File
+ * 17's R2), whose top twelve bits are &FFF when the next twelve are its
+ * type.  A directory, or the root or a mount's, is EACCES. */
 static long riscos_name(const char *posix, char *out, size_t size, unsigned long *load)
 {
-	char absolute[1024], *p, *fs, *disc, *rest;
-	long r[10], e;
+	long kind, e;
 
-	__riscos_regs(r);
-	r[0] = 17; r[1] = (long)posix; r[2] = (long)absolute; r[3] = sizeof absolute;
-	if ((e = __riscos_call(OS_Path, r)) < 0) return e;
-	p = absolute + 1;
-	fs = p;
-	if (absolute[0] != '/' || (p = strchr(p, '/')) == NULL) return -EACCES;  /* the root, or a mount's: a directory */
-	*p++ = 0;
-	disc = p;
-	rest = strchr(p, '/');
-	if (rest) *rest++ = 0;
-	for (int with_disc = 1; with_disc >= 0; with_disc--) {
-		size_t at;
-		const char *from = with_disc ? (rest ? rest : "") : disc;
-		const char *after = with_disc ? NULL : rest;
-		int n = with_disc ? snprintf(out, size, "%s::%s.$", fs, disc)
-		                  : snprintf(out, size, "%s:$", fs);
-		if (n < 0 || (size_t)n >= size) return -ENAMETOOLONG;
-		at = (size_t)n;
-		for (int part = 0; part < 2; part++) {
-			const char *s = part == 0 ? from : after;
-			if (s == NULL || *s == 0) continue;
-			if (at + 1 >= size) return -ENAMETOOLONG;
-			out[at++] = '.';
-			for (; *s; s++) {
-				if (at + 1 >= size) return -ENAMETOOLONG;
-				out[at++] = *s == '/' ? '.' : *s == '.' ? '/' : *s;
-			}
-		}
-		out[at] = 0;
-		/* OS_File 17 reads an object's catalogue information: R0 0 is
-		 * "not found", 2 a directory. */
-		__riscos_regs(r);
-		r[0] = 17; r[1] = (long)out;
-		if (__riscos_call(OS_File, r) == 0 && r[0] != 0) {
-			if (r[0] == 2) return -EACCES;
-			*load = (unsigned long)r[2] & 0xFFFFFFFFul;
-			return 0;
-		}
-	}
-	return -ENOENT;
+	if ((e = __riscos_filename(posix, out, size, &kind, load)) < 0) return e;
+	return kind == 2 ? -EACCES : 0;
 }
 
 /* The first line of a file, if it starts "#!": the interpreter it names

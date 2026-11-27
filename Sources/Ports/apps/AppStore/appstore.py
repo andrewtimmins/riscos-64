@@ -127,7 +127,18 @@ def marks():
 
 
 def riscos(posix):
-    """/FS/Disc/a/b.c as FS::Disc.$.a.b/c (Kernel c.ospath)."""
+    """/FS/Disc/a/b.c as FS::Disc.$.a.b/c (Kernel c.ospath).  rostool asks
+    the kernel first, so a name under /home (or any of the root's other
+    links) is the disc's, ADFS::HardDisc.$.Home.<user>...: "home::<user>.$"
+    is no filing system's (27/11/2026)."""
+    t = os.path.join(HERE, "bin", "rostool")
+    if os.path.exists(t):
+        try:
+            r = subprocess.run([t, "name", posix], capture_output=True, text=True)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except OSError:
+            pass
     parts = posix.strip("/").split("/")
     sw = lambda c: c.replace(".", "\0").replace("/", ".").replace("\0", "/")  # noqa: E731
     return "%s::%s.$%s" % (parts[0], parts[1], "".join("." + sw(c) for c in parts[2:]))

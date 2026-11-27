@@ -154,6 +154,27 @@ hidden long __riscos_socket_rw(long source, long h, int write, void *buffer, siz
 hidden long __riscos_socket_ioctl(long fd, long h, unsigned long request, void *arg);
 hidden long __riscos_socket_setfl(long fd, long h, long flags);
 
+/* posix, which must be there, as FileSwitch's name for it in out
+ * (sys_names.c), with OS_File 17's kind (1 a file, 2 a directory, 3 an
+ * image) and load address in *kind and *load, either of which may be
+ * NULL.  0 or -errno: EACCES for the root, which has no RISC OS name. */
+hidden long __riscos_filename(const char *posix, char *out, size_t size, long *kind,
+                              unsigned long *load);
+
+/* Names ending ",xxx" (sys_types.c): the RISC OS file type a ported
+ * program gives a file by its name, as UnixLib has it on 32-bit RISC OS.
+ * __riscos_typed_name is the name a call on an existing object uses: name
+ * itself if that is there or has no suffix, else name without it, in
+ * stem.  __riscos_typed_make is the same for a call that makes the
+ * object, with the type to give what it makes in *type (-1 for none) and
+ * whether the stem was there already in *there.  __riscos_type_set gives
+ * the object dirfd and name lead to the type (OS_File 18). */
+hidden const char *__riscos_typed_name(long dirfd, const char *name, char *stem, size_t size);
+hidden const char *__riscos_typed_make(long dirfd, const char *name, char *stem, size_t size,
+                                       int *type, int *there);
+hidden long __riscos_type_set(long dirfd, const char *name, int type);
+#define RISCOS_TYPED_STEM 1024     /* the size of a stem buffer */
+
 /* A clear register block. */
 static inline void __riscos_regs(long r[10])
 {
