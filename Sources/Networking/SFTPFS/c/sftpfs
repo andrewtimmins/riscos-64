@@ -1,0 +1,1811 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* sftpfs.c: SFTP::<disc> as a filing system on the VFS (storage-linux-
+ * style-vfs; Doc.Plans.FileSharing 13), made as the WebDAV and ShareFS
+ * client halves are: a format driver whose "disc" is a folder on an SSH
+ * server, one VFS mount each, so the Filer, RISC OS programs and POSIX
+ * programs all reach it the same way.
+ *
+ *   - Names.  SFTP has paths, the VFS numbers: each ino given out keeps
+ *     its directory's ino, its RISC OS name and the server's (c.names:
+ *     ",xxx" types, "." and "/" swapped).  A directory is listed with
+ *     OPENDIR and READDIR and kept FRESH_CS; lookups answer from it,
+ *     ignoring case as RISC OS does.  Symbolic links are followed on the
+ *     server (STAT), so RISC OS sees what they lead to.
+ *   - Files.  Open is an SFTP OPEN, each handle the open file's; reads
+ *     keep many requests in flight (c.sftp) and small reads are served
+ *     from a 256 KB window read ahead; writes go straight to the server,
+ *     pipelined, and are answered before the call returns, so a full disc
+ *     or a refusal is the caller's error.  Large reads and writes are cut
+ *     into SLICE pieces with the connection let go between them, so a
+ *     copy does not hold up the Filer's listings of the same disc.
+ *   - The connection.  One SSH connection per disc, its lock held only
+ *     for a request or a slice; made again on demand when it is lost
+ *     (paths are repeatable; open files are opened again by name), and
+ *     every wait limited by the socket's timeout.  A disc whose server
+ *     stops answering is "gone": requests then fail at once, and a new
+ *     connection is tried at most every RETRY_CS, so nothing waits long.
+ *     Each disc has its own worker (OS_Worker), which keeps the
+ *     connection alive (keepalive@openssh.com) and notices a dead one.
+ *   - The host key is checked on every connection against the known_hosts
+ *     text the mounting program gave (c.knownhosts): unknown or changed,
+ *     the connection is refused and the key kept for the program to show
+ *     (SFTP_Client 7); nothing is ever trusted here by itself. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+#include "vfs.h"
+
+#include "sftp.h"
+#include "sftpfs.h"
+#include "ssh.h"
+
+#define ROOT_INO    1u
+#define FRESH_CS    500ul            /* a listing, kept this long */
+#define BUCKETS     256u
+#define PATH_MOST   1024u
+#define DEPTH_MOST  64u
+#define WINDOW      (256u << 10)     /* read ahead for small reads */
+#define SLICE       (1u << 20)       /* the most moved with the connection held */
+#define TIMEOUT_CS  1500ul           /* a socket wait */
+#define RETRY_CS    1000ul           /* a gone disc's next try */
+#define IDLE_CS     3000ul           /* a keepalive after this long quiet */
+#define DANGLING    0x40000000u      /* a listing's symbolic link that leads nowhere */
+
+typedef struct {
+  char       *wire, *name;
+  sftp_attr_t a;
+} ent_t;
+
+typedef struct {
+  uint64_t      parent;               /* 0 for the root */
+  char         *leaf;                 /* RISC OS's name */
+  char         *wire;                 /* the server's (NULL for the root) */
+  uint32_t      hnext;
+  bool          have;                 /* the attributes are what the server said */
+  unsigned long at;
+  bool          exists, dir;
+  uint64_t      size;
+  uint32_t      load, exec, mode;
+  uint32_t      mtime;
+  ent_t        *ents;                 /* a directory's last listing */
+  unsigned      nents;
+  unsigned long listed_at;
+  unsigned      wgen;                 /* bumped by every write: read windows */
+} node_t;
+
+typedef struct {
+  sftp_handle_t h;
+  unsigned      gen;                  /* the connection it was opened on */
+  uint32_t      pflags;
+  uint8_t      *win;
+  uint64_t      win_at;
+  size_t        win_len;
+  unsigned      win_gen;
+} open_t;
+
+typedef struct {
+  bool          used, dismounting, gone;
+  char          name[32];
+  char          url[600];
+  sftp_url_t    u;
+  char          password[128];
+  ssh_key_t     key;
+  bool          have_key;
+  char         *known;
+  void         *mount;
+  mtx_t         lock;                 /* the nodes; never held over a request */
+  mtx_t         conn;                 /* the connection */
+  node_t       *nodes;
+  unsigned      nnodes, room;
+  uint32_t      bucket[BUCKETS];
+  sftp_net_t    net;
+  ssh_t         ssh;
+  sftp_t        sftp;
+  bool          up;
+  unsigned      gen;
+  char          root[PATH_MOST];
+  unsigned long worker;
+  unsigned long used_at, tried_at;
+  unsigned long requests, reconnects;
+  uint64_t      bytes_in, bytes_out;
+  char          last_error[160], auth[24], cipher[48], hostkey[160];
+} disc_t;
+
+static disc_t        discs[SFTP_DISCS];
+static volatile int  discs_held;
+static bool          driver_added;
+
+/* The host keys connections were refused for, for SFTP_Client 7. */
+typedef struct {
+  char     host[128];
+  unsigned port;
+  uint8_t  blob[1200];
+  size_t   len;
+} refused_t;
+static refused_t     refused[4];
+static unsigned      refused_next;
+static volatile int  refused_held;
+
+static void discs_lock(void)
+{
+  while (__atomic_exchange_n(&discs_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void discs_unlock(void)
+{
+  __atomic_store_n(&discs_held, 0, __ATOMIC_RELEASE);
+}
+
+/* --- errors -------------------------------------------------------------------- */
+
+static _kernel_oserror *e_not_found(void) { return sftp_error(SFTP_ERROR(0xD6), "SFTPNotFound:Not found", NULL); }
+static _kernel_oserror *e_bad_name(void)  { return sftp_error(SFTP_ERROR(0xCC), "SFTPBadName:Bad name", NULL); }
+static _kernel_oserror *e_memory(void)    { return sftp_error(0x4B3, "SFTPMem:SFTPFS has no memory for that", NULL); }
+static _kernel_oserror *e_no_disc(void)   { return sftp_error(0xD3, "SFTPNoDisc:There is no SFTP disc of that name mounted", NULL); }
+
+/* An SFTP status as a RISC OS error. */
+static _kernel_oserror *status_error(disc_t *d, int st)
+{
+  switch (st) {
+  case SFTP_NO_SUCH_FILE:
+    return e_not_found();
+  case SFTP_PERMISSION_DENIED:
+    return sftp_error(SFTP_ERROR(0xBD), "SFTPDenied:The server refused that (access denied)", NULL);
+  case SFTP_OP_UNSUPPORTED:
+    return sftp_error(SFTP_ERROR(0xC7), "SFTPUnsupported:The server does not do that", NULL);
+  case SFTP_TRANSPORT:
+    return sftp_error(SFTP_ERROR(0xC8), "SFTPLost:The connection to the server was lost: %0",
+                      d->ssh.why[0] != '\0' ? d->ssh.why : "no reason given");
+  }
+  return sftp_error(SFTP_ERROR(0xC7), "SFTPFailed:The server could not do that: %0",
+                    d->sftp.message[0] != '\0' ? d->sftp.message : sftp_status_text(st));
+}
+
+static _kernel_oserror *noted(disc_t *d, _kernel_oserror *e)
+{
+  if (e != NULL)
+    snprintf(d->last_error, sizeof d->last_error, "%s", e->errmess);
+  return e;
+}
+
+/* --- names, times, attributes --------------------------------------------------- */
+
+/* RISC OS's time (cs since 1900) for seconds since 1970, in load and exec. */
+static void stamp(uint32_t *load, uint32_t *exec, uint32_t type, uint32_t secs, bool dir)
+{
+  uint64_t cs = ((uint64_t)secs + 2208988800ull) * 100u;
+
+  if (!dir)
+    *load = 0xFFF00000u | (type & 0xFFF) << 8 | (uint32_t)(cs >> 32 & 0xFF);
+  else
+    *load = 0xFFFFFD00u | (uint32_t)(cs >> 32 & 0xFF);
+  *exec = (uint32_t)cs;
+}
+
+static uint32_t secs_of(uint32_t load, uint32_t exec)
+{
+  uint64_t cs = (uint64_t)(load & 0xFF) << 32 | exec;
+  uint64_t s = cs / 100u;
+
+  return s > 2208988800ull ? (uint32_t)(s - 2208988800ull) : 0;
+}
+
+static unsigned hash(uint64_t parent, const char *leaf)
+{
+  uint32_t h = (uint32_t)parent * 2654435761u;
+
+  for (; *leaf != '\0'; leaf++) {
+    char c = *leaf;
+    if (c >= 'A' && c <= 'Z')
+      c = (char)(c + 32);
+    h = h * 31u + (unsigned char)c;
+  }
+  return h % BUCKETS;
+}
+
+static long node_find(disc_t *d, uint64_t parent, const char *leaf)
+{
+  for (uint32_t i = d->bucket[hash(parent, leaf)]; i != 0; i = d->nodes[i - 1].hnext) {
+    node_t *n = &d->nodes[i - 1];
+    if (n->parent == parent && n->leaf != NULL && strcasecmp(n->leaf, leaf) == 0)
+      return (long)(i - 1);
+  }
+  return -1;
+}
+
+static void unhash(disc_t *d, unsigned index)
+{
+  node_t   *n = &d->nodes[index];
+  uint32_t *p = &d->bucket[hash(n->parent, n->leaf)];
+
+  while (*p != 0) {
+    if (*p == index + 1) {
+      *p = n->hnext;
+      break;
+    }
+    p = &d->nodes[*p - 1].hnext;
+  }
+  n->hnext = 0;
+}
+
+static void rehash(disc_t *d, unsigned index)
+{
+  node_t   *n = &d->nodes[index];
+  uint32_t *b = &d->bucket[hash(n->parent, n->leaf)];
+
+  n->hnext = *b;
+  *b = index + 1;
+}
+
+static char *dup(const char *s)
+{
+  char *c = malloc(strlen(s) + 1);
+
+  if (c != NULL)
+    strcpy(c, s);
+  return c;
+}
+
+/* With the lock: the ino for leaf in parent, made if new. */
+static uint64_t node_get(disc_t *d, uint64_t parent, const char *leaf, const char *wire)
+{
+  long    i = node_find(d, parent, leaf);
+  node_t *n;
+
+  if (i < 0) {
+    char *l = dup(leaf), *w = wire != NULL ? dup(wire) : NULL;
+    if (l == NULL || (wire != NULL && w == NULL)) {
+      free(l);
+      free(w);
+      return 0;
+    }
+    if (d->nnodes == d->room) {
+      unsigned room = d->room == 0 ? 64 : d->room * 2;
+      node_t  *more = realloc(d->nodes, room * sizeof *more);
+      if (more == NULL) {
+        free(l);
+        free(w);
+        return 0;
+      }
+      d->nodes = more;
+      d->room = room;
+    }
+    i = (long)d->nnodes++;
+    n = &d->nodes[i];
+    memset(n, 0, sizeof *n);
+    n->parent = parent;
+    n->leaf = l;
+    n->wire = w;
+    rehash(d, (unsigned)i);
+  } else if (wire != NULL && (d->nodes[i].wire == NULL || strcmp(d->nodes[i].wire, wire) != 0)) {
+    char *w = dup(wire);
+    if (w != NULL) {
+      free(d->nodes[i].wire);
+      d->nodes[i].wire = w;
+    }
+  }
+  return (uint64_t)i + 1;
+}
+
+static node_t *node_of(disc_t *d, uint64_t ino)
+{
+  return ino >= 1 && ino <= d->nnodes ? &d->nodes[ino - 1] : NULL;
+}
+
+/* With the lock: the server's path of ino. */
+static bool path_of(disc_t *d, uint64_t ino, char *out, size_t size)
+{
+  const char *leaves[DEPTH_MOST];
+  unsigned    n = 0;
+  size_t      at;
+
+  while (ino != ROOT_INO) {
+    node_t *nd = node_of(d, ino);
+    if (nd == NULL || nd->wire == NULL || n == DEPTH_MOST)
+      return false;
+    leaves[n++] = nd->wire;
+    ino = nd->parent;
+  }
+  at = (size_t)snprintf(out, size, "%s", d->root);
+  while (n > 0 && at < size) {
+    const char *leaf = leaves[--n];
+    bool        slash = at > 0 && out[at - 1] == '/';
+    at += (size_t)snprintf(out + at, size - at, "%s%s", slash ? "" : "/", leaf);
+  }
+  return at < size;
+}
+
+static bool path_ino(disc_t *d, uint64_t ino, char *out, size_t size)
+{
+  bool ok;
+
+  mtx_lock(&d->lock);
+  ok = path_of(d, ino, out, size);
+  mtx_unlock(&d->lock);
+  return ok;
+}
+
+/* A path in a directory: dir's, then "/" and wire. */
+static bool path_in(disc_t *d, uint64_t dir, const char *wire, char *out, size_t size)
+{
+  size_t n;
+
+  if (!path_ino(d, dir, out, size))
+    return false;
+  n = strlen(out);
+  return (size_t)snprintf(out + n, size - n, "%s%s", n > 0 && out[n - 1] == '/' ? "" : "/", wire) <
+         size - n;
+}
+
+static void free_listing(node_t *n)
+{
+  for (unsigned i = 0; i < n->nents; i++) {
+    free(n->ents[i].wire);
+    free(n->ents[i].name);
+  }
+  free(n->ents);
+  n->ents = NULL;
+  n->nents = 0;
+  n->listed_at = 0;
+}
+
+static void set_from(node_t *n, const char *wire, const sftp_attr_t *a)
+{
+  char     name[300];
+  uint32_t type;
+  bool     dir = (a->perm & SFTP_S_IFMT) == SFTP_S_IFDIR;
+
+  (void)sftp_name_from_wire(wire, dir, name, sizeof name, &type);
+  n->exists = true;
+  n->dir = dir;
+  n->size = dir ? 0 : a->size;
+  n->mode = a->perm;
+  n->mtime = a->mtime;
+  stamp(&n->load, &n->exec, type, a->mtime, dir);
+  n->have = true;
+  n->at = sftp_now_cs();
+}
+
+static void attr_of(const node_t *n, vfs_attr_t *a)
+{
+  memset(a, 0, sizeof *a);
+  a->kind = !n->exists ? VFS_NOT_FOUND : n->dir ? VFS_DIRECTORY : VFS_FILE;
+  a->access = n->mode != 0 ? sftp_access_of_mode(n->mode, n->dir) : n->dir ? 0x13u : 0x33u;
+  a->load = n->load;
+  a->exec = n->exec;
+  a->size = n->dir ? 0 : n->size;
+  if (n->mode != 0) {
+    a->have = VFS_ATTR_MODE | VFS_ATTR_TIMES;
+    a->mode = n->mode & 07777u;
+    a->mtime = a->ctime = a->atime = (int64_t)n->mtime * 1000000000;
+  }
+}
+
+/* --- the connection ---------------------------------------------------------------- */
+
+static void ssh_logline(void *ctx, const char *line)
+{
+  disc_t *d = ctx;
+
+  sftp_log("SFTP::%s %s", d->name[0] != '\0' ? d->name : d->u.host, line);
+}
+
+/* The ssh_t's I/O, routed to the disc's socket. */
+static long io_send(void *ctx, const void *b, size_t n)
+{
+  return net_send(&((disc_t *)ctx)->net, b, n);
+}
+
+static long io_recv(void *ctx, void *b, size_t n)
+{
+  return net_recv(&((disc_t *)ctx)->net, b, n);
+}
+
+static void remember_refused(disc_t *d)
+{
+  refused_t *r;
+
+  while (__atomic_exchange_n(&refused_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  for (r = refused; r < refused + 4; r++)
+    if (r->len != 0 && r->port == d->u.port && strcasecmp(r->host, d->u.host) == 0)
+      break;
+  if (r == refused + 4)
+    r = &refused[refused_next++ % 4];
+  snprintf(r->host, sizeof r->host, "%s", d->u.host);
+  r->port = d->u.port;
+  memcpy(r->blob, d->ssh.hostkey, d->ssh.hostkey_len);
+  r->len = d->ssh.hostkey_len;
+  __atomic_store_n(&refused_held, 0, __ATOMIC_RELEASE);
+}
+
+static void key_text(const uint8_t *blob, size_t n, char *out, size_t size)
+{
+  char type[40], fp[80];
+
+  if (!ssh_blob_type(blob, n, type, sizeof type))
+    snprintf(type, sizeof type, "?");
+  ssh_fingerprint(blob, n, fp, sizeof fp);
+  snprintf(out, size, "%s %s", ssh_type_label(type), fp);
+}
+
+/* With the connection's lock: let it go.  Writes not yet answered are
+ * failed. */
+static void conn_down(disc_t *d)
+{
+  for (unsigned i = 0; i < d->sftp.npending; i++)
+    if (d->sftp.pending[i].status != NULL && *d->sftp.pending[i].status == SFTP_OK)
+      *d->sftp.pending[i].status = SFTP_CONNECTION_LOST;
+  d->bytes_in += d->ssh.bytes_in;
+  d->bytes_out += d->ssh.bytes_out;
+  if (d->up)
+    ssh_bye(&d->ssh);
+  sftp_free(&d->sftp);
+  ssh_free(&d->ssh);
+  net_close(&d->net);
+  d->up = false;
+}
+
+static void gone(disc_t *d, bool now)
+{
+  if (now && !d->gone)
+    sftp_log("SFTP::%s has gone: %s", d->name, d->last_error);
+  else if (!now && d->gone)
+    sftp_log("SFTP::%s is back", d->name);
+  d->gone = now;
+}
+
+/* With the connection's lock: connected, logged in and in SFTP. */
+static _kernel_oserror *conn_up(disc_t *d)
+{
+  _kernel_oserror *e;
+  char             real[PATH_MOST], keydesc[120];
+  int              r;
+
+  if (d->up && !d->ssh.dead)
+    return NULL;
+  if (d->up)
+    conn_down(d);
+  if (d->gone && sftp_now_cs() - d->tried_at < RETRY_CS)
+    return sftp_error(SFTP_ERROR(0xC8), "SFTPGone:The server %0 is not answering", d->u.host);
+  d->tried_at = sftp_now_cs();
+  d->net.timeout_cs = d->gone ? 500 : TIMEOUT_CS;
+  if ((e = net_connect(&d->net, d->u.host, d->u.port)) != NULL) {
+    noted(d, e);
+    gone(d, true);
+    return e;
+  }
+  d->net.timeout_cs = TIMEOUT_CS;
+  memset(&d->ssh, 0, sizeof d->ssh);
+  d->ssh.io.ctx = d;
+  d->ssh.io.send = io_send;
+  d->ssh.io.recv = io_recv;
+  d->ssh.io.random = sftp_random;
+  d->ssh.io.log = ssh_logline;
+  d->ssh.host = d->u.host;
+  d->ssh.port = d->u.port;
+  d->ssh.known = d->known;
+  d->ssh.prefer_aes = sftp_have_aes();
+  if ((r = ssh_connect(&d->ssh)) != SSH_OK) {
+    if (r == SSH_E_HOST_UNKNOWN || r == SSH_E_HOST_CHANGED) {
+      remember_refused(d);
+      key_text(d->ssh.hostkey, d->ssh.hostkey_len, keydesc, sizeof keydesc);
+      sftp_log("SFTP: %s:%u refused: %s (%s)", d->u.host, d->u.port, d->ssh.why, keydesc);
+      e = r == SSH_E_HOST_UNKNOWN
+            ? sftp_error(SFTP_E_HOST_UNKNOWN, "SFTPUnknown:The server's key is not known yet: %0. Check it before you trust it.", keydesc)
+            : sftp_error(SFTP_E_HOST_CHANGED, "SFTPChanged:WARNING: the server's key has CHANGED (now %0). Someone may be pretending to be the server, so nothing was sent.  If it really was reinstalled, remove its old line from ~/.ssh/known_hosts.", keydesc);
+    } else if (r == SSH_E_HOST_BAD)
+      e = sftp_error(SFTP_E_HOST_CHANGED, "SFTPBadSig:The server could not prove its identity (%0), so nothing was sent", d->ssh.why);
+    else
+      e = sftp_error(SFTP_ERROR(0xC8), "SFTPConnect:The SSH connection failed: %0", d->ssh.why);
+    noted(d, e);
+    if (r == SSH_E_IO || r == SSH_E_CLOSED)
+      gone(d, true);
+    conn_down(d);
+    return e;
+  }
+  r = ssh_auth(&d->ssh, d->u.user, d->have_key ? &d->key : NULL,
+               d->password[0] != '\0' ? d->password : NULL);
+  if (r != SSH_OK) {
+    if (r == SSH_E_AUTH)
+      e = sftp_error(SFTP_ERROR(0xBD), "SFTPAuth:The server refused to log you in: %0", d->ssh.why);
+    else if (r == SSH_E_EXPIRED)
+      e = sftp_error(SFTP_ERROR(0xBD), "SFTPExpired:The server wants your password changed first: log in with ssh and change it", NULL);
+    else
+      e = sftp_error(SFTP_ERROR(0xC8), "SFTPConnect:The SSH connection failed: %0", d->ssh.why);
+    noted(d, e);
+    conn_down(d);
+    return e;
+  }
+  if (ssh_open_sftp(&d->ssh) != SSH_OK || (r = sftp_init(&d->sftp, &d->ssh)) != SFTP_OK) {
+    e = sftp_error(SFTP_ERROR(0xC8), "SFTPNoSFTP:The server has no SFTP for you: %0", d->ssh.why);
+    noted(d, e);
+    conn_down(d);
+    return e;
+  }
+  if (d->root[0] == '\0') {
+    r = sftp_realpath(&d->sftp, d->u.path[0] != '\0' ? d->u.path : ".", real, sizeof real);
+    if (r != SFTP_OK) {
+      e = r == SFTP_TRANSPORT ? status_error(d, r)
+                              : sftp_error(SFTP_ERROR(0xD6), "SFTPNoFolder:The folder %0 is not on the server", d->u.path[0] != '\0' ? d->u.path : "(home)");
+      noted(d, e);
+      conn_down(d);
+      return e;
+    }
+    snprintf(d->root, sizeof d->root, "%s", real);
+  }
+  d->up = true;
+  d->gen++;
+  d->used_at = sftp_now_cs();
+  snprintf(d->auth, sizeof d->auth, "%s", d->ssh.auth_used);
+  snprintf(d->cipher, sizeof d->cipher, "%s", d->ssh.cipher_in);
+  key_text(d->ssh.hostkey, d->ssh.hostkey_len, d->hostkey, sizeof d->hostkey);
+  sftp_log("SFTP::%s connected to %s@%s:%u (%s, %s, host key %s known), folder %s",
+           d->name[0] != '\0' ? d->name : "(mounting)", d->u.user, d->u.host, d->u.port, d->auth,
+           d->cipher, d->hostkey, d->root);
+  gone(d, false);
+  return NULL;
+}
+
+/* --- requests ------------------------------------------------------------------------ */
+
+enum {
+  OP_STAT, OP_SETSTAT, OP_OPEN, OP_CLOSE, OP_READ, OP_WRITE, OP_LIST, OP_REMOVE, OP_MKDIR,
+  OP_RMDIR, OP_RENAME, OP_STATVFS, OP_FSETSTAT
+};
+
+typedef struct {
+  int             op;
+  const char     *path, *path2;
+  sftp_attr_t     attr;
+  uint32_t        flags;
+  open_t         *f;
+  uint64_t        offset;
+  void           *buf;
+  const void     *cbuf;
+  size_t          len, got;
+  sftp_statvfs_t  vfs;
+  ent_t          *ents;               /* OP_LIST's result */
+  unsigned        nents;
+  bool            oom;
+} req_t;
+
+static bool listed(void *ctx, const char *wire, const sftp_attr_t *a)
+{
+  req_t   *q = ctx;
+  char     name[300];
+  uint32_t type;
+  bool     dir = (a->perm & SFTP_S_IFMT) == SFTP_S_IFDIR;
+
+  if ((a->perm & SFTP_S_IFMT) != SFTP_S_IFLNK && !sftp_name_from_wire(wire, dir, name, sizeof name, &type))
+    return true;                      /* a name RISC OS cannot hold */
+  if ((q->nents & 63u) == 0) {
+    ent_t *more = realloc(q->ents, (q->nents + 64) * sizeof *more);
+    if (more == NULL) {
+      q->oom = true;
+      return false;
+    }
+    q->ents = more;
+  }
+  q->ents[q->nents].wire = dup(wire);
+  q->ents[q->nents].name = NULL;
+  q->ents[q->nents].a = *a;
+  if (q->ents[q->nents].wire == NULL) {
+    q->oom = true;
+    return false;
+  }
+  q->nents++;
+  return true;
+}
+
+/* An open file's handle on this connection: opened again by name after a
+ * reconnection, never made or emptied again. */
+static int handle_for(disc_t *d, req_t *q)
+{
+  open_t *f = q->f;
+
+  if (f->gen == d->gen)
+    return SFTP_OK;
+  {
+    int r = sftp_open(&d->sftp, q->path, f->pflags & (SFTP_READ | SFTP_WRITE), NULL, &f->h);
+    if (r == SFTP_OK)
+      f->gen = d->gen;
+    return r;
+  }
+}
+
+static int perform(disc_t *d, req_t *q)
+{
+  int r;
+
+  d->requests++;
+  switch (q->op) {
+  case OP_STAT:
+    return sftp_stat(&d->sftp, q->path, true, &q->attr);
+  case OP_SETSTAT:
+    return sftp_setstat(&d->sftp, q->path, &q->attr);
+  case OP_FSETSTAT:
+    if ((r = handle_for(d, q)) != SFTP_OK)
+      return r;
+    return sftp_fsetstat(&d->sftp, &q->f->h, &q->attr);
+  case OP_OPEN:
+    r = sftp_open(&d->sftp, q->path, q->flags, &q->attr, &q->f->h);
+    if (r == SFTP_OK) {
+      q->f->gen = d->gen;
+      q->f->pflags = q->flags;
+    }
+    return r;
+  case OP_CLOSE:
+    if (q->f->gen != d->gen)
+      return SFTP_OK;                 /* gone with the connection it was on */
+    return sftp_close(&d->sftp, &q->f->h);
+  case OP_READ:
+    if ((r = handle_for(d, q)) != SFTP_OK)
+      return r;
+    return sftp_read(&d->sftp, &q->f->h, q->offset, q->buf, q->len, &q->got);
+  case OP_WRITE:
+    if ((r = handle_for(d, q)) != SFTP_OK)
+      return r;
+    return sftp_write(&d->sftp, &q->f->h, q->offset, q->cbuf, q->len, NULL);
+  case OP_LIST: {
+    q->nents = 0;
+    q->ents = NULL;
+    q->oom = false;
+    r = sftp_list(&d->sftp, q->path, listed, q);
+    /* Symbolic links: what they lead to. */
+    for (unsigned i = 0; r == SFTP_OK && i < q->nents; i++)
+      if ((q->ents[i].a.perm & SFTP_S_IFMT) == SFTP_S_IFLNK) {
+        char        p[PATH_MOST];
+        sftp_attr_t a;
+        int         s;
+        snprintf(p, sizeof p, "%s%s%s", q->path, q->path[strlen(q->path) - 1] == '/' ? "" : "/",
+                 q->ents[i].wire);
+        s = sftp_stat(&d->sftp, p, true, &a);
+        if (s == SFTP_TRANSPORT)
+          r = s;
+        else if (s == SFTP_OK)
+          q->ents[i].a = a;
+        else
+          q->ents[i].a.flags |= DANGLING;   /* leads nowhere: left out */
+      }
+    return r;
+  }
+  case OP_REMOVE:
+    return sftp_remove(&d->sftp, q->path);
+  case OP_MKDIR:
+    return sftp_mkdir(&d->sftp, q->path, &q->attr);
+  case OP_RMDIR:
+    return sftp_rmdir(&d->sftp, q->path);
+  case OP_RENAME:
+    return sftp_rename(&d->sftp, q->path, q->path2);
+  case OP_STATVFS:
+    return sftp_statvfs(&d->sftp, q->path, &q->vfs);
+  }
+  return SFTP_BAD_MESSAGE;
+}
+
+static void free_ents(req_t *q)
+{
+  for (unsigned i = 0; i < q->nents; i++) {
+    free(q->ents[i].wire);
+    free(q->ents[i].name);
+  }
+  free(q->ents);
+  q->ents = NULL;
+  q->nents = 0;
+}
+
+/* One request on the disc's connection, made again once on a new
+ * connection if the old one failed and the request may be repeated. */
+static _kernel_oserror *run(disc_t *d, req_t *q, int *status)
+{
+  _kernel_oserror *e = NULL;
+  bool             again = q->op != OP_WRITE && q->op != OP_CLOSE;
+  int              r = SFTP_OK;
+
+  mtx_lock(&d->conn);
+  for (int attempt = 0; attempt < (again ? 2 : 1); attempt++) {
+    if ((e = conn_up(d)) != NULL)
+      break;
+    if (q->op == OP_LIST)
+      free_ents(q);
+    r = perform(d, q);
+    d->used_at = sftp_now_cs();
+    if (r != SFTP_TRANSPORT)
+      break;
+    e = status_error(d, r);
+    noted(d, e);
+    sftp_log("SFTP::%s: %s", d->name, e->errmess);
+    conn_down(d);
+    d->reconnects++;
+  }
+  if (e == NULL && r != SFTP_OK)
+    e = status_error(d, r);
+  mtx_unlock(&d->conn);
+  if (status != NULL)
+    *status = e != NULL && r == SFTP_OK ? SFTP_TRANSPORT : r;
+  return e;
+}
+
+/* --- listings ---------------------------------------------------------------------- */
+
+static _kernel_oserror *ensure_listing(disc_t *d, uint64_t dir, bool force)
+{
+  char             path[PATH_MOST];
+  req_t            q;
+  node_t          *n;
+  _kernel_oserror *e;
+
+  mtx_lock(&d->lock);
+  n = node_of(d, dir);
+  if (n == NULL) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  if (!force && n->listed_at != 0 && sftp_now_cs() - n->listed_at < FRESH_CS) {
+    mtx_unlock(&d->lock);
+    return NULL;
+  }
+  if (!path_of(d, dir, path, sizeof path)) {
+    mtx_unlock(&d->lock);
+    return e_bad_name();
+  }
+  mtx_unlock(&d->lock);
+  memset(&q, 0, sizeof q);
+  q.op = OP_LIST;
+  q.path = path;
+  e = run(d, &q, NULL);
+  if (e == NULL && q.oom)
+    e = e_memory();
+  if (e != NULL) {
+    free_ents(&q);
+    return noted(d, e);
+  }
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, dir)) == NULL) {
+    mtx_unlock(&d->lock);
+    free_ents(&q);
+    return e_not_found();
+  }
+  free_listing(n);
+  /* Nodes of this directory not listed now are gone. */
+  for (unsigned i = 0; i < d->nnodes; i++) {
+    node_t *c = &d->nodes[i];
+    if (c->parent == dir && c->leaf != NULL)
+      c->exists = false, c->have = true, c->at = sftp_now_cs();
+  }
+  n->ents = malloc((q.nents > 0 ? q.nents : 1) * sizeof *n->ents);
+  n->nents = 0;
+  for (unsigned i = 0; i < q.nents && n->ents != NULL; i++) {
+    char     name[300];
+    uint32_t type;
+    bool     isdir = (q.ents[i].a.perm & SFTP_S_IFMT) == SFTP_S_IFDIR;
+    uint64_t ino;
+    if ((q.ents[i].a.flags & DANGLING) != 0 ||
+        !sftp_name_from_wire(q.ents[i].wire, isdir, name, sizeof name, &type))
+      continue;
+    ino = node_get(d, dir, name, q.ents[i].wire);
+    if (ino == 0)
+      continue;
+    n = node_of(d, dir);               /* node_get may move the table */
+    set_from(node_of(d, ino), q.ents[i].wire, &q.ents[i].a);
+    n->ents[n->nents].wire = q.ents[i].wire;
+    n->ents[n->nents].name = dup(name);
+    n->ents[n->nents].a = q.ents[i].a;
+    q.ents[i].wire = NULL;
+    n->nents++;
+  }
+  n = node_of(d, dir);
+  n->listed_at = sftp_now_cs();
+  n->exists = true;
+  n->dir = true;
+  mtx_unlock(&d->lock);
+  free_ents(&q);
+  return NULL;
+}
+
+/* --- the driver ---------------------------------------------------------------------- */
+
+static _kernel_oserror *c_lookup(void *disc, uint64_t dir, const char *name, uint64_t *ino)
+{
+  disc_t          *d = disc;
+  long             i;
+  _kernel_oserror *e;
+
+  *ino = 0;
+  if ((e = ensure_listing(d, dir, false)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  i = node_find(d, dir, name);
+  if (i >= 0 && d->nodes[i].exists)
+    *ino = (uint64_t)i + 1;
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_get_attr(void *disc, uint64_t ino, vfs_attr_t *attr)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  uint64_t         parent;
+  _kernel_oserror *e;
+
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  if (ino == ROOT_INO || (n->have && sftp_now_cs() - n->at < FRESH_CS)) {
+    if (ino == ROOT_INO) {
+      n->exists = true;
+      n->dir = true;
+    }
+    attr_of(n, attr);
+    mtx_unlock(&d->lock);
+    return n->exists ? NULL : e_not_found();
+  }
+  parent = n->parent;
+  mtx_unlock(&d->lock);
+  if ((e = ensure_listing(d, parent, true)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n != NULL)
+    attr_of(n, attr);
+  mtx_unlock(&d->lock);
+  return n != NULL && n->exists ? NULL : e_not_found();
+}
+
+static _kernel_oserror *c_set_attr(void *disc, uint64_t ino, const vfs_attr_t *attr)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  char             from[PATH_MOST], to[PATH_MOST], wire[300];
+  uint32_t         type = (attr->load >> 8) & 0xFFF, mode, secs;
+  bool             typed = (attr->load & 0xFFF00000u) == 0xFFF00000u, rename_it = false;
+  req_t            q;
+  _kernel_oserror *e;
+  uint64_t         parent;
+
+  if (ino == ROOT_INO)
+    return NULL;
+  memset(&q, 0, sizeof q);
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL || !path_of(d, ino, from, sizeof from)) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  parent = n->parent;
+  /* The type: the server's name. */
+  if (!n->dir && typed && ((n->load >> 8) & 0xFFF) != type) {
+    sftp_name_to_wire(n->leaf, true, type, wire, sizeof wire);
+    rename_it = n->wire == NULL || strcmp(wire, n->wire) != 0;
+  }
+  /* The time and the access: SETSTAT, as far as they changed. */
+  mode = n->mode;
+  secs = n->mtime;
+  if (typed || n->dir) {
+    uint32_t s = secs_of(attr->load, attr->exec);
+    if (s != n->mtime)
+      secs = s;
+  }
+  if (n->mode != 0) {
+    uint32_t m = sftp_mode_of_access(n->mode, attr->access);
+    if (sftp_access_of_mode(m, n->dir) != sftp_access_of_mode(n->mode, n->dir))
+      mode = m;
+  }
+  /* POSIX's half where it says something new (chmod, utimes); RISC OS's
+   * half as above otherwise, so a caller that hands back what get_attr
+   * gave, with only the access or the stamp changed, is understood. */
+  if ((attr->have & VFS_ATTR_MODE) != 0 && (attr->mode & 07777u) != (n->mode & 07777u))
+    mode = (n->mode & ~07777u) | (attr->mode & 07777u);
+  if ((attr->have & VFS_ATTR_TIMES) != 0 && (uint32_t)(attr->mtime / 1000000000) != n->mtime)
+    secs = (uint32_t)(attr->mtime / 1000000000);
+  mtx_unlock(&d->lock);
+  if (rename_it) {
+    if (!path_in(d, parent, wire, to, sizeof to))
+      return e_bad_name();
+    q.op = OP_RENAME;
+    q.path = from;
+    q.path2 = to;
+    if ((e = run(d, &q, NULL)) != NULL)
+      return noted(d, e);
+    snprintf(from, sizeof from, "%s", to);
+    mtx_lock(&d->lock);
+    if ((n = node_of(d, ino)) != NULL) {
+      char *w = dup(wire);
+      if (w != NULL) {
+        free(n->wire);
+        n->wire = w;
+      }
+      n->load = 0xFFF00000u | type << 8 | (n->load & 0xFF);
+      if (node_of(d, parent) != NULL)
+        node_of(d, parent)->listed_at = 0;
+    }
+    mtx_unlock(&d->lock);
+  }
+  memset(&q, 0, sizeof q);
+  q.op = OP_SETSTAT;
+  q.path = from;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n != NULL && secs != n->mtime) {
+    q.attr.flags |= SFTP_A_TIME;
+    q.attr.atime = q.attr.mtime = secs;
+  }
+  if (n != NULL && mode != n->mode && mode != 0) {
+    q.attr.flags |= SFTP_A_PERM;
+    q.attr.perm = mode & 07777u;
+  }
+  mtx_unlock(&d->lock);
+  if (q.attr.flags == 0)
+    return NULL;
+  if ((e = run(d, &q, NULL)) != NULL)
+    return noted(d, e);
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    if (q.attr.flags & SFTP_A_TIME) {
+      n->mtime = secs;
+      n->exec = attr->exec;
+      n->load = (n->load & ~0xFFu) | (attr->load & 0xFFu);
+    }
+    if (q.attr.flags & SFTP_A_PERM)
+      n->mode = (n->mode & ~07777u) | q.attr.perm;
+  }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_create(void *disc, uint64_t dir, const char *name, const vfs_attr_t *attr,
+                                 uint64_t *ino)
+{
+  disc_t          *d = disc;
+  char             path[PATH_MOST], wire[300];
+  bool             isdir = attr->kind == VFS_DIRECTORY;
+  bool             typed = (attr->load & 0xFFF00000u) == 0xFFF00000u;
+  uint32_t         type = typed ? (attr->load >> 8) & 0xFFF : 0xFFD;
+  req_t            q;
+  open_t           f;
+  _kernel_oserror *e;
+  node_t          *n;
+  uint32_t         mode;
+
+  *ino = 0;
+  sftp_name_to_wire(name, !isdir, type, wire, sizeof wire);
+  if (!path_in(d, dir, wire, path, sizeof path))
+    return e_bad_name();
+  /* 0644 and 0755 as the NFS client makes them, or the mode a POSIX
+   * program gave. */
+  mode = (attr->have & VFS_ATTR_MODE) != 0 ? attr->mode & 07777u : isdir ? 0755u : 0644u;
+  memset(&q, 0, sizeof q);
+  q.attr.flags = SFTP_A_PERM;
+  q.attr.perm = mode;
+  q.path = path;
+  if (isdir)
+    q.op = OP_MKDIR;
+  else {
+    memset(&f, 0, sizeof f);
+    q.op = OP_OPEN;
+    q.flags = SFTP_WRITE | SFTP_CREAT | SFTP_TRUNC;
+    q.f = &f;
+  }
+  if ((e = run(d, &q, NULL)) != NULL)
+    return noted(d, e);
+  if (!isdir) {
+    q.op = OP_CLOSE;
+    (void)run(d, &q, NULL);
+    if (typed && attr->exec != 0) {
+      memset(&q, 0, sizeof q);
+      q.op = OP_SETSTAT;
+      q.path = path;
+      q.attr.flags = SFTP_A_TIME;
+      q.attr.atime = q.attr.mtime = secs_of(attr->load, attr->exec);
+      (void)run(d, &q, NULL);
+    }
+  }
+  mtx_lock(&d->lock);
+  *ino = node_get(d, dir, name, wire);
+  if (*ino != 0) {
+    n = node_of(d, *ino);
+    n->exists = true;
+    n->dir = isdir;
+    n->size = 0;
+    n->mode = (isdir ? SFTP_S_IFDIR : SFTP_S_IFREG) | q.attr.perm;
+    n->load = isdir ? 0xFFFFFD00u : attr->load;
+    n->exec = attr->exec;
+    n->mtime = typed ? secs_of(attr->load, attr->exec) : 0;
+    n->have = false;                  /* the server's own time and mode, when asked */
+    n->wgen++;
+    free_listing(n);
+  }
+  if (node_of(d, dir) != NULL)
+    node_of(d, dir)->listed_at = 0;
+  mtx_unlock(&d->lock);
+  return *ino == 0 ? e_memory() : NULL;
+}
+
+static _kernel_oserror *c_remove(void *disc, uint64_t dir, const char *name, uint64_t ino)
+{
+  disc_t          *d = disc;
+  char             path[PATH_MOST];
+  req_t            q;
+  node_t          *n;
+  bool             isdir;
+  _kernel_oserror *e;
+  int              st;
+
+  (void)name;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  isdir = n != NULL && n->dir;
+  if (n == NULL || !path_of(d, ino, path, sizeof path)) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  mtx_unlock(&d->lock);
+  memset(&q, 0, sizeof q);
+  q.op = isdir ? OP_RMDIR : OP_REMOVE;
+  q.path = path;
+  e = run(d, &q, &st);
+  if (e != NULL && st == SFTP_NO_SUCH_FILE)
+    e = NULL;                         /* gone already (perhaps by the first try) */
+  mtx_lock(&d->lock);
+  if (e == NULL && (n = node_of(d, ino)) != NULL) {
+    n->exists = false;
+    n->have = true;
+    n->at = sftp_now_cs();
+    free_listing(n);
+  }
+  if (node_of(d, dir) != NULL)
+    node_of(d, dir)->listed_at = 0;
+  mtx_unlock(&d->lock);
+  return noted(d, e);
+}
+
+static _kernel_oserror *c_rename(void *disc, uint64_t ino, uint64_t from_dir, const char *from,
+                                 uint64_t to_dir, const char *to)
+{
+  disc_t          *d = disc;
+  char             a[PATH_MOST], b[PATH_MOST], wire[300];
+  node_t          *n;
+  req_t            q;
+  uint32_t         type;
+  bool             dir;
+  _kernel_oserror *e;
+
+  (void)from;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n == NULL || !path_of(d, ino, a, sizeof a)) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  dir = n->dir;
+  type = (n->load >> 8) & 0xFFF;
+  mtx_unlock(&d->lock);
+  sftp_name_to_wire(to, !dir, type, wire, sizeof wire);
+  if (!path_in(d, to_dir, wire, b, sizeof b))
+    return e_bad_name();
+  memset(&q, 0, sizeof q);
+  q.op = OP_RENAME;
+  q.path = a;
+  q.path2 = b;
+  if ((e = run(d, &q, NULL)) != NULL)
+    return noted(d, e);
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    long  old = node_find(d, to_dir, to);
+    char *l = dup(to), *w = dup(wire);
+    if (l != NULL && w != NULL) {
+      if (old >= 0 && (uint64_t)old + 1 != ino) {
+        unhash(d, (unsigned)old);
+        free(d->nodes[old].leaf);
+        d->nodes[old].leaf = NULL;
+      }
+      unhash(d, (unsigned)(ino - 1));
+      free(n->leaf);
+      free(n->wire);
+      n->leaf = l;
+      n->wire = w;
+      n->parent = to_dir;
+      rehash(d, (unsigned)(ino - 1));
+    } else {
+      free(l);
+      free(w);
+    }
+  }
+  if (node_of(d, from_dir) != NULL)
+    node_of(d, from_dir)->listed_at = 0;
+  if (node_of(d, to_dir) != NULL)
+    node_of(d, to_dir)->listed_at = 0;
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_read_dir(void *disc, uint64_t dir, uint64_t *index, vfs_entry_t *entry,
+                                   bool *end)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  _kernel_oserror *e;
+
+  *end = false;
+  if (*index == 0 && (e = ensure_listing(d, dir, true)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  for (;;) {
+    long i;
+    if ((n = node_of(d, dir)) == NULL || *index >= n->nents) {
+      mtx_unlock(&d->lock);
+      *end = true;
+      return NULL;
+    }
+    i = node_find(d, dir, n->ents[*index].name);
+    (*index)++;
+    if (i < 0 || !d->nodes[i].exists)
+      continue;
+    attr_of(&d->nodes[i], &entry->attr);
+    snprintf(entry->name, sizeof entry->name, "%s", d->nodes[i].leaf);
+    break;
+  }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_open(void *disc, uint64_t ino, unsigned flags, const char *special,
+                               void **data)
+{
+  disc_t          *d = disc;
+  node_t          *n;
+  open_t          *f;
+  char             path[PATH_MOST];
+  req_t            q;
+  _kernel_oserror *e;
+
+  (void)special;
+  *data = NULL;
+  if ((flags & VFS_OPEN_PATH) != 0)
+    return NULL;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n == NULL || n->dir || ino == ROOT_INO || !path_of(d, ino, path, sizeof path)) {
+    bool dir = n != NULL && (n->dir || ino == ROOT_INO);
+    mtx_unlock(&d->lock);
+    return dir ? NULL : e_not_found();
+  }
+  mtx_unlock(&d->lock);
+  if ((f = calloc(1, sizeof *f)) == NULL)
+    return e_memory();
+  memset(&q, 0, sizeof q);
+  q.op = OP_OPEN;
+  q.path = path;
+  q.f = f;
+  q.flags = SFTP_READ | ((flags & VFS_OPEN_WRITE) != 0 ? SFTP_WRITE : 0);
+  if ((e = run(d, &q, NULL)) != NULL) {
+    free(f);
+    return noted(d, e);
+  }
+  *data = f;
+  return NULL;
+}
+
+static void c_close(void *disc, uint64_t ino, void *data)
+{
+  disc_t          *d = disc;
+  open_t          *f = data;
+  char             path[PATH_MOST];
+  req_t            q;
+  _kernel_oserror *e;
+  node_t          *n;
+
+  if (f == NULL)
+    return;
+  memset(&q, 0, sizeof q);
+  q.op = OP_CLOSE;
+  q.f = f;
+  q.path = path_ino(d, ino, path, sizeof path) ? path : "";
+  if ((e = run(d, &q, NULL)) != NULL)
+    sftp_log("SFTP::%s: closing %s: %s", d->name, path, e->errmess);
+  if ((f->pflags & SFTP_WRITE) != 0) {
+    /* The server's size and time asked for again. */
+    mtx_lock(&d->lock);
+    if ((n = node_of(d, ino)) != NULL) {
+      n->have = false;
+      if (node_of(d, n->parent) != NULL)
+        node_of(d, n->parent)->listed_at = 0;
+    }
+    mtx_unlock(&d->lock);
+  }
+  free(f->win);
+  free(f);
+}
+
+/* Bytes from the server into buf, sliced so the connection is let go
+ * between pieces. */
+static _kernel_oserror *read_server(disc_t *d, uint64_t ino, open_t *f, uint64_t offset,
+                                    uint8_t *buf, size_t length, size_t *done)
+{
+  char             path[PATH_MOST];
+  _kernel_oserror *e = NULL;
+
+  *done = 0;
+  if (!path_ino(d, ino, path, sizeof path))
+    return e_not_found();
+  while (*done < length) {
+    req_t q;
+    memset(&q, 0, sizeof q);
+    q.op = OP_READ;
+    q.path = path;
+    q.f = f;
+    q.offset = offset + *done;
+    q.buf = buf + *done;
+    q.len = length - *done > SLICE ? SLICE : length - *done;
+    if ((e = run(d, &q, NULL)) != NULL)
+      break;
+    *done += q.got;
+    if (q.got < q.len)
+      break;
+  }
+  return noted(d, e);
+}
+
+static _kernel_oserror *c_read(void *disc, uint64_t ino, void *data, uint64_t offset, void *buffer,
+                               uint64_t length, uint64_t *done)
+{
+  disc_t          *d = disc;
+  open_t          *f = data, once;
+  node_t          *n;
+  unsigned         wgen;
+  _kernel_oserror *e = NULL;
+  size_t           got = 0;
+
+  *done = 0;
+  if (length == 0)
+    return NULL;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  wgen = n != NULL ? n->wgen : 0;
+  mtx_unlock(&d->lock);
+  if (n == NULL)
+    return e_not_found();
+  if (f == NULL) {
+    /* No open file (the kernel reading pages): opened for the call. */
+    char  path[PATH_MOST];
+    req_t q;
+    memset(&once, 0, sizeof once);
+    if (!path_ino(d, ino, path, sizeof path))
+      return e_not_found();
+    memset(&q, 0, sizeof q);
+    q.op = OP_OPEN;
+    q.path = path;
+    q.flags = SFTP_READ;
+    q.f = &once;
+    if ((e = run(d, &q, NULL)) != NULL)
+      return noted(d, e);
+    e = read_server(d, ino, &once, offset, buffer, (size_t)length, &got);
+    q.op = OP_CLOSE;
+    (void)run(d, &q, NULL);
+    *done = got;
+    return got > 0 ? NULL : e;
+  }
+  if (length >= WINDOW) {
+    e = read_server(d, ino, f, offset, buffer, (size_t)length, &got);
+    *done = got;
+    return got > 0 ? NULL : e;
+  }
+  /* Small reads from the window, filled from here. */
+  if (f->win == NULL || f->win_gen != wgen || offset < f->win_at ||
+      offset + length > f->win_at + f->win_len) {
+    if (f->win == NULL && (f->win = malloc(WINDOW)) == NULL)
+      return e_memory();
+    f->win_len = 0;
+    if ((e = read_server(d, ino, f, offset, f->win, WINDOW, &got)) != NULL && got == 0) {
+      f->win_len = 0;
+      return e;
+    }
+    f->win_at = offset;
+    f->win_len = got;
+    f->win_gen = wgen;
+  }
+  if (offset >= f->win_at + f->win_len)
+    return NULL;
+  got = (size_t)(f->win_at + f->win_len - offset);
+  if (got > length)
+    got = (size_t)length;
+  memcpy(buffer, f->win + (offset - f->win_at), got);
+  *done = got;
+  return NULL;
+}
+
+static _kernel_oserror *c_write(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                const void *buffer, uint64_t length)
+{
+  disc_t          *d = disc;
+  open_t          *f = data;
+  char             path[PATH_MOST];
+  uint64_t         done = 0;
+  _kernel_oserror *e = NULL;
+  node_t          *n;
+
+  if (length == 0)
+    return NULL;
+  if (f == NULL)
+    return sftp_error(SFTP_ERROR(0xC1), "SFTPNotOpen:Not open for writing", NULL);
+  if (!path_ino(d, ino, path, sizeof path))
+    return e_not_found();
+  while (done < length && e == NULL) {
+    req_t q;
+    memset(&q, 0, sizeof q);
+    q.op = OP_WRITE;
+    q.path = path;
+    q.f = f;
+    q.offset = offset + done;
+    q.cbuf = (const uint8_t *)buffer + done;
+    q.len = length - done > SLICE ? SLICE : (size_t)(length - done);
+    if ((e = run(d, &q, NULL)) == NULL)
+      done += q.len;
+  }
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    if (offset + done > n->size)
+      n->size = offset + done;
+    n->wgen++;
+    n->at = sftp_now_cs();
+  }
+  mtx_unlock(&d->lock);
+  return noted(d, e);
+}
+
+static _kernel_oserror *c_truncate(void *disc, uint64_t ino, uint64_t size)
+{
+  disc_t          *d = disc;
+  char             path[PATH_MOST];
+  req_t            q;
+  _kernel_oserror *e;
+  node_t          *n;
+
+  if (!path_ino(d, ino, path, sizeof path))
+    return e_not_found();
+  memset(&q, 0, sizeof q);
+  q.op = OP_SETSTAT;
+  q.path = path;
+  q.attr.flags = SFTP_A_SIZE;
+  q.attr.size = size;
+  if ((e = run(d, &q, NULL)) != NULL)
+    return noted(d, e);
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    n->size = size;
+    n->wgen++;
+    n->at = sftp_now_cs();
+  }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_space(void *disc, uint64_t *free_bytes, uint64_t *size)
+{
+  disc_t *d = disc;
+  req_t   q;
+  int     st;
+
+  memset(&q, 0, sizeof q);
+  q.op = OP_STATVFS;
+  q.path = d->root;
+  if (run(d, &q, &st) == NULL && q.vfs.frsize != 0) {
+    *free_bytes = q.vfs.bavail * q.vfs.frsize;
+    *size = q.vfs.blocks * q.vfs.frsize;
+  } else {
+    /* Not known: all ones, which Free shows as "? bytes" and which never
+     * reads as full (as WebDAV's). */
+    *free_bytes = UINT64_MAX;
+    *size = UINT64_MAX;
+  }
+  return NULL;
+}
+
+static void c_forget(void *disc, uint64_t ino)
+{
+  (void)disc;
+  (void)ino;
+}
+
+static _kernel_oserror *c_dismount(void *disc);
+
+static const vfs_driver_t driver = {
+  VFS_DRIVER_VERSION, VFS_DRIVER_DISC_OPS, "SFTPFS", "SFTP", SFTP_FS_NUMBER,
+  c_lookup, c_get_attr, c_set_attr, c_create, c_remove, c_rename,
+  c_read_dir, c_read, c_write, c_truncate, c_space, c_forget,
+  c_open, c_close,
+  NULL, NULL, NULL,
+  NULL, NULL, NULL, NULL,
+  c_dismount, NULL,
+  NULL, NULL
+};
+
+/* --- the worker ---------------------------------------------------------------------- */
+
+void sftpfs_worker(void *disc)
+{
+  disc_t *d = disc;
+
+  if (!d->used || d->dismounting || d->mount == NULL)
+    return;
+  if (mtx_trylock(&d->conn) != thrd_success)
+    return;                           /* in use: alive */
+  if (d->up && sftp_now_cs() - d->used_at >= IDLE_CS) {
+    if (ssh_ping(&d->ssh) != SSH_OK) {
+      snprintf(d->last_error, sizeof d->last_error, "%s", d->ssh.why);
+      conn_down(d);
+      gone(d, true);
+    } else
+      d->used_at = sftp_now_cs();
+  }
+  mtx_unlock(&d->conn);
+}
+
+void sftpfs_wake_all(void)
+{
+  discs_lock();
+  for (unsigned i = 0; i < SFTP_DISCS; i++)
+    if (discs[i].used && discs[i].mount != NULL && discs[i].worker != 0 && !discs[i].dismounting)
+      sftp_worker_wake(discs[i].worker);
+  discs_unlock();
+}
+
+/* --- mounting ------------------------------------------------------------------------ */
+
+static void disc_free(disc_t *d)
+{
+  if (d->worker != 0)
+    sftp_worker_free(d->worker);
+  d->worker = 0;
+  mtx_lock(&d->conn);
+  conn_down(d);
+  mtx_unlock(&d->conn);
+  for (unsigned i = 0; i < d->nnodes; i++) {
+    free(d->nodes[i].leaf);
+    free(d->nodes[i].wire);
+    free_listing(&d->nodes[i]);
+  }
+  free(d->nodes);
+  if (d->known != NULL)
+    free(d->known);
+  mtx_destroy(&d->lock);
+  mtx_destroy(&d->conn);
+  memset(d, 0, sizeof *d);
+}
+
+static bool name_taken(const char *name)
+{
+  for (unsigned i = 0; i < SFTP_DISCS; i++)
+    if (discs[i].used && strcasecmp(discs[i].name, name) == 0)
+      return true;
+  return false;
+}
+
+static void disc_name(const char *from, char *out, size_t size)
+{
+  size_t n = 0;
+
+  for (const char *p = from; *p != '\0' && n + 1 < size && n < 24; p++)
+    out[n++] = strchr(" .:$/&@^%\\#*\"|", *p) != NULL || (unsigned char)*p < ' ' ? '_' : *p;
+  out[n] = '\0';
+  if (n == 0)
+    snprintf(out, size, "SFTP");
+}
+
+_kernel_oserror *sftpfs_mount(const sftp_mount_args_t *a, char *name_out, size_t size)
+{
+  disc_t          *d = NULL;
+  sftp_url_t       u;
+  char             base[32], name[32];
+  long             mount = 0;
+  _kernel_oserror *e;
+
+  if (!driver_added) {
+    if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_AddDriver, &driver)) != NULL)
+      return e;
+    driver_added = true;
+  }
+  if (a->url == NULL || !sftp_parse_url(a->url, &u))
+    return sftp_error(SFTP_ERROR(0xCC), "SFTPURL:That is not an sftp:// address", NULL);
+  if (a->user != NULL && a->user[0] != '\0')
+    snprintf(u.user, sizeof u.user, "%s", a->user);
+  if (u.user[0] == '\0')
+    return sftp_error(SFTP_ERROR(0xCC), "SFTPNoUser:Give the user name to log in as (user@ in the address)", NULL);
+  discs_lock();
+  for (unsigned i = 0; i < SFTP_DISCS; i++)
+    if (discs[i].used && strcasecmp(discs[i].u.host, u.host) == 0 && discs[i].u.port == u.port &&
+        strcmp(discs[i].u.path, u.path) == 0 && strcmp(discs[i].u.user, u.user) == 0 &&
+        discs[i].mount != NULL) {
+      snprintf(name_out, size, "%s", discs[i].name);
+      discs_unlock();
+      return NULL;
+    }
+  for (unsigned i = 0; i < SFTP_DISCS && d == NULL; i++)
+    if (!discs[i].used) {
+      d = &discs[i];
+      memset(d, 0, sizeof *d);
+      d->used = true;
+    }
+  discs_unlock();
+  if (d == NULL)
+    return sftp_error(0x4B3, "SFTPDiscs:No more SFTP discs can be mounted", NULL);
+  mtx_init(&d->lock, mtx_plain);
+  mtx_init(&d->conn, mtx_plain);
+  d->u = u;
+  d->net.sock = -1;
+  snprintf(d->url, sizeof d->url, "sftp://%s@%s%s%s%s:%u%s%s", u.user,
+           strchr(u.host, ':') != NULL ? "[" : "", u.host, strchr(u.host, ':') != NULL ? "]" : "", "",
+           u.port, u.path[0] == '/' || u.path[0] == '\0' ? "" : "/~/", u.path);
+  if (a->password != NULL)
+    snprintf(d->password, sizeof d->password, "%s", a->password);
+  if (a->key != NULL && a->key[0] != '\0') {
+    bool enc = false;
+    if (ssh_key_parse(a->key, strlen(a->key), &d->key, &enc) == SSH_OK)
+      d->have_key = true;
+    else if (enc)
+      sftp_log("SFTP: the key given has a passphrase, which SFTPFS cannot use");
+  }
+  if (a->known != NULL && (d->known = dup(a->known)) == NULL) {
+    disc_free(d);
+    return e_memory();
+  }
+  /* The connection made now, so that the caller hears at once whether
+   * the key is known and the log-in works. */
+  mtx_lock(&d->conn);
+  e = conn_up(d);
+  if (e != NULL && e->errnum == SFTP_E_HOST_UNKNOWN && a->fingerprint != NULL &&
+      a->fingerprint[0] != '\0') {
+    /* *SFTP Mount -HostKey: the key the person checked, for this mount. */
+    char line[1800], label[16], fp[80];
+    if (sftpfs_refused_key(a->url, line, sizeof line, label, sizeof label, fp, sizeof fp)) {
+      if (strcmp(fp, a->fingerprint) == 0 && (d->known = dup(line)) != NULL)
+        e = conn_up(d);
+      else
+        e = sftp_error(SFTP_E_HOST_UNKNOWN, "SFTPHostKey:The server's key is %0, not the one given", fp);
+    }
+  }
+  mtx_unlock(&d->conn);
+  if (e != NULL) {
+    static _kernel_oserror copy;
+    copy = *e;
+    disc_free(d);
+    return &copy;
+  }
+  if (a->label != NULL && *a->label != '\0')
+    disc_name(a->label, base, sizeof base);
+  else {
+    const char *last = strrchr(d->root, '/');
+    if (last != NULL && last[1] != '\0')
+      disc_name(last + 1, base, sizeof base);
+    else {
+      char host[64], *dot;
+      snprintf(host, sizeof host, "%s", u.host);
+      if ((dot = strchr(host, '.')) != NULL && !(host[0] >= '0' && host[0] <= '9'))
+        *dot = '\0';
+      disc_name(host, base, sizeof base);
+    }
+  }
+  discs_lock();
+  snprintf(name, sizeof name, "%s", base);
+  for (unsigned k = 2; name_taken(name) && k < 100; k++)
+    snprintf(name, sizeof name, "%.24s_%u", base, k);
+  snprintf(d->name, sizeof d->name, "%s", name);
+  discs_unlock();
+  mtx_lock(&d->lock);
+  if (node_get(d, 0, "$", NULL) != ROOT_INO) {
+    mtx_unlock(&d->lock);
+    disc_free(d);
+    return e_memory();
+  }
+  d->nodes[0].exists = true;
+  d->nodes[0].dir = true;
+  d->nodes[0].load = 0xFFFFFD00u;
+  mtx_unlock(&d->lock);
+  e = _swix(OS_VFS, _INR(0, 7) | _OUT(0), (long)VFS_Mount, &driver, d, "SFTP",
+            (long)SFTP_FS_NUMBER, d->name, (uint64_t)ROOT_INO, 0L, &mount);
+  if (e != NULL) {
+    static _kernel_oserror copy;
+    copy = *e;
+    sftp_log("SFTP: could not mount SFTP::%s: %s", d->name, copy.errmess);
+    disc_free(d);
+    return &copy;
+  }
+  d->mount = (void *)(uintptr_t)mount;
+  d->worker = sftp_worker_new(d, "SFTPFS");
+  sftp_log("SFTP: %s mounted as SFTP::%s", d->url, d->name);
+  snprintf(name_out, size, "%s", d->name);
+  return NULL;
+}
+
+static disc_t *disc_named(const char *name)
+{
+  if (strncasecmp(name, "SFTP::", 6) == 0)
+    name += 6;
+  for (unsigned i = 0; i < SFTP_DISCS; i++)
+    if (discs[i].used && discs[i].mount != NULL) {
+      size_t n = strlen(discs[i].name);
+      if (strncasecmp(discs[i].name, name, n) == 0 && (name[n] == '\0' || name[n] == '.'))
+        return &discs[i];
+    }
+  return NULL;
+}
+
+static _kernel_oserror *c_dismount(void *disc)
+{
+  disc_t          *d = disc;
+  char             full[48];
+  _kernel_oserror *e;
+
+  discs_lock();
+  if (!d->used || d->mount == NULL || d->dismounting) {
+    discs_unlock();
+    return e_no_disc();
+  }
+  d->dismounting = true;
+  discs_unlock();
+  if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, d->mount)) != NULL) {
+    d->dismounting = false;
+    return e;
+  }
+  snprintf(full, sizeof full, "SFTP::%s", d->name);
+  sftp_log("%s dismounted", full);
+  discs_lock();
+  d->mount = NULL;
+  discs_unlock();
+  disc_free(d);
+  (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_DiscDismounted, full);
+  return NULL;
+}
+
+_kernel_oserror *sftpfs_dismount(const char *name)
+{
+  disc_t          *d;
+  _kernel_oserror *e;
+  char             close[64];
+
+  discs_lock();
+  d = disc_named(name);
+  discs_unlock();
+  if (d == NULL)
+    return e_no_disc();
+  if ((e = c_dismount(d)) == NULL)
+    return NULL;
+  snprintf(close, sizeof close, "Filer_CloseDir SFTP::%s.$", d->name);
+  (void)_swix(OS_CLI, _IN(0), close);
+  return c_dismount(d);
+}
+
+_kernel_oserror *sftpfs_logon(const char *name, const char *user, const char *password)
+{
+  disc_t *d;
+
+  discs_lock();
+  d = disc_named(name);
+  discs_unlock();
+  if (d == NULL)
+    return e_no_disc();
+  mtx_lock(&d->conn);
+  if (user != NULL && user[0] != '\0')
+    snprintf(d->u.user, sizeof d->u.user, "%s", user);
+  snprintf(d->password, sizeof d->password, "%s", password != NULL ? password : "");
+  conn_down(d);
+  mtx_unlock(&d->conn);
+  return NULL;
+}
+
+_kernel_oserror *sftpfs_final(void)
+{
+  _kernel_oserror *e;
+
+  for (unsigned i = 0; i < SFTP_DISCS; i++)
+    if (discs[i].used && discs[i].mount != NULL && (e = c_dismount(&discs[i])) != NULL)
+      return e;
+  if (driver_added) {
+    if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &driver)) != NULL)
+      return e;
+    driver_added = false;
+  }
+  return NULL;
+}
+
+bool sftpfs_at(unsigned i, sftp_disc_info_t *out)
+{
+  unsigned n = 0;
+  bool     found = false;
+
+  discs_lock();
+  for (unsigned j = 0; j < SFTP_DISCS && !found; j++)
+    if (discs[j].used && discs[j].mount != NULL && n++ == i) {
+      disc_t *d = &discs[j];
+      memset(out, 0, sizeof *out);
+      snprintf(out->name, sizeof out->name, "%s", d->name);
+      snprintf(out->url, sizeof out->url, "%s", d->url);
+      out->gone = d->gone;
+      out->connected = d->up;
+      snprintf(out->auth, sizeof out->auth, "%s", d->auth);
+      snprintf(out->cipher, sizeof out->cipher, "%s", d->cipher);
+      snprintf(out->hostkey, sizeof out->hostkey, "%s", d->hostkey);
+      out->requests = d->requests;
+      out->reconnects = d->reconnects;
+      out->bytes_in = d->bytes_in + d->ssh.bytes_in;
+      out->bytes_out = d->bytes_out + d->ssh.bytes_out;
+      snprintf(out->last_error, sizeof out->last_error, "%s", d->last_error);
+      found = true;
+    }
+  discs_unlock();
+  return found;
+}
+
+_kernel_oserror *sftpfs_check(const char *name, bool *now_gone)
+{
+  disc_t *d;
+  req_t   q;
+
+  discs_lock();
+  d = disc_named(name);
+  discs_unlock();
+  if (d == NULL)
+    return e_no_disc();
+  memset(&q, 0, sizeof q);
+  q.op = OP_STAT;
+  q.path = d->root;
+  (void)run(d, &q, NULL);
+  *now_gone = d->gone;
+  return NULL;
+}
+
+bool sftpfs_refused_key(const char *url, char *line, size_t lsize, char *label, size_t tsize,
+                        char *fp, size_t fsize)
+{
+  sftp_url_t u;
+  bool       found = false;
+
+  if (!sftp_parse_url(url, &u))
+    return false;
+  while (__atomic_exchange_n(&refused_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  for (refused_t *r = refused; r < refused + 4 && !found; r++)
+    if (r->len != 0 && r->port == u.port && strcasecmp(r->host, u.host) == 0) {
+      char type[40];
+      if (line != NULL && kh_line(u.host, u.port, r->blob, r->len, line, lsize) == 0)
+        break;
+      if (!ssh_blob_type(r->blob, r->len, type, sizeof type))
+        snprintf(type, sizeof type, "?");
+      if (label != NULL)
+        snprintf(label, tsize, "%s", ssh_type_label(type));
+      if (fp != NULL)
+        ssh_fingerprint(r->blob, r->len, fp, fsize);
+      found = true;
+    }
+  __atomic_store_n(&refused_held, 0, __ATOMIC_RELEASE);
+  return found;
+}
