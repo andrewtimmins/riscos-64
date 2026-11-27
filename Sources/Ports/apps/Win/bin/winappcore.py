@@ -240,7 +240,8 @@ def ico_icon(data):
 def icon_of(path, index=0):
     """The icon of a program, DLL or .ico file, or None."""
     try:
-        data = open(path, "rb").read()
+        with open(path, "rb") as fh:
+            data = fh.read()
         if data[:4] == b"\0\0\1\0":
             return ico_icon(data)
         return pe_icon(data, index)
@@ -430,7 +431,9 @@ def read_winapp(app_dir):
     """An application's WinApp file as a dict ({} if there is none)."""
     out = {}
     try:
-        for line in open(os.path.join(app_dir, "WinApp"), encoding="utf-8"):
+        with open(os.path.join(app_dir, "WinApp"), encoding="utf-8") as fh:
+            lines = fh.readlines()
+        for line in lines:
             if "=" in line and not line.startswith("#"):
                 k, v = line.rstrip("\n").split("=", 1)
                 out[k.strip()] = v

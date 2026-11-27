@@ -47,7 +47,9 @@ def catalogue(path=None):
     path = path or os.path.join(HERE, "wincatalogue")
     if not os.path.exists(path):
         return out
-    for line in open(path, encoding="utf-8"):
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.readlines()
+    for line in lines:
         if line.startswith("#") or not line.strip():
             continue
         f = line.rstrip("\n").split("\t")
