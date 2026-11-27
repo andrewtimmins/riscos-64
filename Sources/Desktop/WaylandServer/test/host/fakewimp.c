@@ -428,6 +428,10 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
           windows[i].task = me;
           memcpy(&windows[i].state[1], b, 4 * 7);
           windows[i].title = (const char *)(uintptr_t)(uint32_t)b[18];
+          if ((b[7] & 0x7F000000) == 0 && (b[7] & (1u << 31)) != 0 &&
+              ((uint32_t)b[9] >> 24 & 0x40u) != 0)
+            fprintf(stderr, "fake Wimp: window &%X made with no furniture and no border\n",
+                    (unsigned)windows[i].handle);
           if ((b[7] & (1 << 26)) != 0 && windows[i].title != NULL)
             fprintf(stderr, "fake Wimp: window &%X made with the title \"%s\"\n",
                     (unsigned)windows[i].handle, windows[i].title);
@@ -527,6 +531,10 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
         fprintf(stderr, "fake Wimp: window &%X opened as a submenu (a nested popup)\n",
                 (unsigned)w->handle);
       }
+      return NULL;
+    case Wimp_DragBox:                     /* a client's move or resize: said */
+      fprintf(stderr, "fake Wimp: drag type %d flags &%X\n", ((const int32_t *)r[1])[1],
+              r[2] == 0x4B534154L ? (unsigned)r[3] : 0u);
       return NULL;
     case Wimp_SetExtent:                   /* riscos_scroll_v1: nothing to show here */
       return NULL;

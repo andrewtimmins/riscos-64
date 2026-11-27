@@ -84,7 +84,7 @@ SERVER_CFLAGS := $(SDK_CFLAGS) -I$(WORK)/inc -Ih -Wno-unused-parameter
 headers:
 	$(call link_headers,$(WORK)/inc)
 
-$(OBJ)/sdk/%.o: c/% h/keys h/ext h/iconbar $(SDK_LIBC) | ports headers
+$(OBJ)/sdk/%.o: c/% h/keys h/ext h/iconbar h/frames $(SDK_LIBC) | ports headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SERVER_CFLAGS) -x c -c -o $@ $<
 
@@ -94,7 +94,7 @@ $(OBJ)/sdk/keymap.o: s/keymap Resources/Keymaps/gb
 	$(CC) $(SDK_FLAGS) -x assembler -c -o $@ $<
 
 SERVER_OBJS := $(OBJ)/sdk/server.o $(OBJ)/sdk/keys.o $(OBJ)/sdk/keymap.o $(OBJ)/sdk/ext.o \
-               $(OBJ)/sdk/iconbar.o
+               $(OBJ)/sdk/iconbar.o $(OBJ)/sdk/frames.o
 $(WORK)/ServerTask: $(SERVER_OBJS) $(SDKLIB)/libwayland.a $(SDKLIB)/libffi.a
 	$(CC) $(SDK_LDFLAGS) -o $@ $(SERVER_OBJS) -lwayland -lffi
 

@@ -29,12 +29,13 @@ WL_PROTO  := $(addprefix $(HOST)/wl/,wayland-protocol.o xdg-shell-protocol.o \
 .PHONY: test
 .SECONDARY:
 
-$(HOST)/inc/wayland-version.h: h/keys h/ext h/iconbar
+$(HOST)/inc/wayland-version.h: h/keys h/ext h/iconbar h/frames
 	@mkdir -p $(HOST)/inc
 	cp $(WL)/riscos64/wayland-version.h $@
 	cp h/keys $(HOST)/inc/keys.h
 	cp h/ext $(HOST)/inc/ext.h
 	cp h/iconbar $(HOST)/inc/iconbar.h
+	cp h/frames $(HOST)/inc/frames.h
 
 # Upstream's sources include "../config.h": compiled from a copy beside one.
 $(HOST)/wlsrc/src/%.c: $(WL)/upstream/src/%.c
@@ -50,7 +51,7 @@ $(HOST)/wl/%.o: $(WL)/riscos64/%.c
 	@mkdir -p $(HOST)/wl
 	$(CC_HOST) $(WL_FLAGS) -c -o $@ $<
 
-$(HOST)/server.o: c/server h/keys h/ext $(HOST)/inc/wayland-version.h
+$(HOST)/server.o: c/server h/keys h/ext h/frames h/iconbar $(HOST)/inc/wayland-version.h
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
 
@@ -70,6 +71,10 @@ $(HOST)/iconbar.o: c/iconbar h/iconbar $(HOST)/inc/wayland-version.h
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
 
+$(HOST)/frames.o: c/frames h/frames h/iconbar $(HOST)/inc/wayland-version.h
+	@mkdir -p $(HOST)
+	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
+
 $(HOST)/fakewimp.o: test/host/fakewimp.c
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -c -o $@ $<
@@ -77,6 +82,7 @@ $(HOST)/fakewimp.o: test/host/fakewimp.c
 # Without PIE: the server's RAM transfer buffer and window titles must be
 # below 4 GB, as on RISC OS, for a message's 32-bit word to name them.
 $(HOST)/server: $(HOST)/server.o $(HOST)/keys.o $(HOST)/keymap.o $(HOST)/ext.o $(HOST)/iconbar.o \
+                $(HOST)/frames.o \
                 $(HOST)/fakewimp.o \
                 $(WL_SERVER) $(WL_PROTO)
 	$(CC_HOST) $(SAN) -no-pie -o $@ $^ $(shell pkg-config --libs libffi) -lpthread
@@ -87,7 +93,7 @@ $(HOST)/%: test/clients/%.c test/clients/wl-common.h $(WL_CLIENT) $(WL_PROTO) \
 
 # Step 5's clients too (Doc.Plans.Wayland 12.9), but wl-dmabuf, which needs
 # the V3D driver.
-HOST_CLIENTS := $(HOST)/wl-stress $(HOST)/wl-test $(HOST)/wl-clip $(HOST)/wl-kdedeco $(HOST)/wl-framelate \
+HOST_CLIENTS := $(HOST)/wl-stress $(HOST)/wl-test $(HOST)/wl-clip $(HOST)/wl-kdedeco $(HOST)/wl-framelate $(HOST)/wl-winframe \
                 $(addprefix $(HOST)/,wl-viewport wl-fracscale wl-presentation wl-alpha)
 
 test: $(HOST)/server $(HOST_CLIENTS)

@@ -169,6 +169,63 @@ int main(void)
     check(icon != WINDOWICON_RESIZE, what);
   }
 
+  /* WF2_NOBORDER (bit 6): with no furniture the outline is the work area
+   * exactly, and Wimp_Extend 11 says no border; with any furniture bit it
+   * is ignored (Doc.Plans.WindowsSubsystem 7.3). */
+  {
+    wimp_win_t *n = make((1u << 1) | (1u << 4) | (1u << 31), WF2_NOBORDER | WF2_NO3DBORDER);
+    wimp_win_t *nt = make(TOPLEVEL, WF2_NOBORDER);
+    wimp_win_t *nold = make((1u << 1) | (1u << 4), WF2_NOBORDER);
+    wimp_box_t  no = wimp_win_outline(n), nto = wimp_win_outline(nt), oo = wimp_win_outline(nold);
+    int32_t     b[25] = { n->handle };
+
+    snprintf(what, sizeof what, "WF2_NOBORDER, no furniture: outline %d,%d %d,%d is the work area",
+             (int)no.x0, (int)no.y0, (int)no.x1, (int)no.y1);
+    check(wimp_has_noborder(&n->def) && no.x0 == 400 && no.y0 == 300 && no.x1 == 1360 &&
+              no.y1 == 924, what);
+    check(wimp_border_info(b) && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0,
+          "WF2_NOBORDER: Wimp_Extend 11 gives no border");
+    check(!wimp_has_noborder(&nt->def) && nto.x0 == 400 - t->dx &&
+              nto.y1 == 924 + t->title_height,
+          "WF2_NOBORDER with a title bar: ignored, the border as before");
+    check(!wimp_has_noborder(&nold->def) && oo.x0 == 400 - t->dx,
+          "WF2_NOBORDER on an old-format window: ignored");
+  }
+
+  /* A size drag by each edge and corner (wimp_size_drag; c.input's
+   * DRAG_SIZE, Wimp_DragBox type 2 with the extended call's edge bits). */
+  {
+    static const struct { unsigned edges; int32_t x0, y0, x1, y1; const char *what; } cases[] = {
+      { DRAG_EDGE_RIGHT | DRAG_EDGE_BOTTOM, 400, 200, 1500, 924, "bottom right (the corner icon's)" },
+      { DRAG_EDGE_LEFT, 300, 300, 1360, 924, "left edge" },
+      { DRAG_EDGE_RIGHT, 400, 300, 1500, 924, "right edge" },
+      { DRAG_EDGE_TOP, 400, 300, 1360, 1000, "top edge" },
+      { DRAG_EDGE_BOTTOM, 400, 200, 1360, 924, "bottom edge" },
+      { DRAG_EDGE_LEFT | DRAG_EDGE_TOP, 300, 300, 1360, 1000, "top left corner" },
+      { DRAG_EDGE_RIGHT | DRAG_EDGE_TOP, 400, 300, 1500, 1000, "top right corner" },
+      { DRAG_EDGE_LEFT | DRAG_EDGE_BOTTOM, 300, 200, 1360, 924, "bottom left corner" },
+    };
+
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+      wimp_box_t b = { 400, 300, 1360, 924 };
+      int32_t    px = (cases[i].edges & DRAG_EDGE_LEFT) != 0 ? 300 : 1500;
+      int32_t    py = (cases[i].edges & DRAG_EDGE_TOP) != 0 ? 1000 : 200;
+
+      wimp_size_drag(&b, cases[i].edges, px, py, 160, 80);
+      snprintf(what, sizeof what, "size drag by the %s: %d,%d %d,%d", cases[i].what, (int)b.x0,
+               (int)b.y0, (int)b.x1, (int)b.y1);
+      check(b.x0 == cases[i].x0 && b.y0 == cases[i].y0 && b.x1 == cases[i].x1 &&
+                b.y1 == cases[i].y1, what);
+    }
+    {
+      wimp_box_t b = { 400, 300, 1360, 924 };
+
+      wimp_size_drag(&b, DRAG_EDGE_LEFT | DRAG_EDGE_TOP, 2000, 0, 160, 80);
+      check(b.x0 == 1360 - 160 && b.y1 == 300 + 80 && b.x1 == 1360 && b.y0 == 300,
+            "dragged past the opposite edges: the smallest size, the far edges kept");
+    }
+  }
+
   printf("%s\n", failures == 0 ? "all passed" : "FAILURES");
   return failures != 0;
 }
