@@ -8,7 +8,8 @@
  * threads get glibc's default stack, and __libc_stack_end is set.  The
  * search path (both modes) reaches !UnixGUI and Debian's multiarch
  * directories.  LD_DEBUG=statistics prints where the start's time went
- * (ld_stats, below). */
+ * (ld_stats, below).  A static TLS surplus, as glibc keeps, lets a library
+ * loaded by dlopen use initial-exec TLS (static_tls_claim, below). */
 #define SYSCALL_NO_TLS 1
 #include <stdlib.h>
 #include <stdarg.h>
@@ -102,6 +103,7 @@ struct dso {
 	char bfs_built;
 	char runtime_loaded;
 	char linux_code;	/* RiscOS-64: its text given as Linux code */
+	char static_tls;	/* RiscOS-64: dlopened, its TLS in the surplus */
 	/* RiscOS-64: LD_DEBUG=statistics (ld_stats): ns opening and mapping it,
 	 * relocating it and in its constructors; its relocations by kind. */
 	long stat_map_ns, stat_reloc_ns, stat_ctor_ns;
@@ -192,6 +194,35 @@ static struct debug debug;
 static struct tls_module *tls_tail;
 static size_t tls_cnt, tls_offset, tls_align = MIN_TLS_ALIGN;
 static size_t static_tls_cnt;
+/* RiscOS-64: the static TLS surplus.  glibc reserves room in every
+ * thread's static TLS block beyond what the libraries loaded at start
+ * need, so that a library loaded later by dlopen whose code reaches TLS
+ * through initial-exec relocations (R_AARCH64_TLS_TPREL64; DF_STATIC_TLS)
+ * can still have its block at a fixed offset from the thread pointer.
+ * Debian's libraries depend on it (libgomp, which VLC's avcodec,
+ * avformat and soxr plugins bring in; libGL vendors).  musl has no such
+ * room and refuses them.  Here: at start, tls_surplus bytes are left in
+ * the static layout after the start's libraries, so every thread,
+ * the main one included, has them, since each thread's block is
+ * libc.tls_size; a library loaded by the current dlopen that needs
+ * static TLS is given an offset in it (static_tls_claim), and
+ * install_new_tls, under the thread list lock with dlopen holding off
+ * thread creation, copies its .tdata and zeroes its .tbss in each thread
+ * that exists and points that thread's dtv at it; threads made later get
+ * it from __copy_tls at the same offset, as for any library.  The size
+ * is glibc's default, 1664 bytes: a 1152-byte reserve and 512 of
+ * glibc.rtld.optional_static_tls, which GLIBC_TUNABLES may set as with
+ * glibc.  The surplus starts aligned to STATIC_TLS_ALIGN at least; a
+ * library wanting more alignment than the start's threads have is
+ * refused.  A library that an earlier dlopen loaded already has dynamic
+ * blocks in the threads of then and cannot move (glibc refuses it
+ * too). */
+#define STATIC_TLS_RESERVE 1152
+#define STATIC_TLS_OPTIONAL 512
+#define STATIC_TLS_ALIGN 64
+static size_t tls_surplus = STATIC_TLS_RESERVE + STATIC_TLS_OPTIONAL;
+static size_t tls_surplus_next, tls_surplus_end, tls_surplus_align;
+static size_t dlopen_first_tls_id;	/* first tls_id the current dlopen made */
 static pthread_mutex_t init_fini_lock;
 static pthread_cond_t ctor_cond;
 static struct dso *builtin_deps[2];
@@ -430,6 +461,50 @@ nomatch:
 #define RISCOS64_R_IRELATIVE 1032
 #endif
 
+/* RiscOS-64: the static TLS surplus (above).  Gives p, which the
+ * current dlopen loaded, an offset in the surplus if it has none there
+ * yet and it fits; install_new_tls fills it in.  0 if it cannot. */
+static int static_tls_claim(struct dso *p)
+{
+#ifdef TLS_ABOVE_TP
+	size_t off;
+	if (p->static_tls) return 1;
+	if (!runtime || !p->tls.image || p->tls_id < dlopen_first_tls_id)
+		return 0;
+	if (p->tls.align > tls_surplus_align) return 0;
+	off = tls_surplus_next + ((p->tls.align-1) &
+		(-tls_surplus_next + (uintptr_t)p->tls.image));
+	if (off > tls_surplus_end || p->tls.size > tls_surplus_end - off)
+		return 0;
+	p->tls.offset = off;
+	tls_surplus_next = off + p->tls.size;
+	p->static_tls = 1;
+	return 1;
+#else
+	return 0;
+#endif
+}
+
+/* RiscOS-64: glibc.rtld.optional_static_tls from GLIBC_TUNABLES
+ * ("name=value:name=value"), as glibc reads it; the surplus is it plus
+ * the reserve. */
+static void read_static_tls_tunable(void)
+{
+	const char *t = getenv("GLIBC_TUNABLES"), *k = "glibc.rtld.optional_static_tls=";
+	size_t kl = strlen(k);
+	while (t && *t) {
+		if (!strncmp(t, k, kl)) {
+			char *end;
+			unsigned long v = strtoul(t + kl, &end, 0);
+			if (end != t + kl && (*end == ':' || !*end)
+			    && v <= (16u << 20))
+				tls_surplus = STATIC_TLS_RESERVE + v;
+		}
+		t = strchr(t, ':');
+		if (t) t++;
+	}
+}
+
 static void do_relocs(struct dso *dso, size_t *rel, size_t rel_size, size_t stride)
 {
 	unsigned char *base = dso->base;
@@ -512,10 +587,14 @@ static void do_relocs(struct dso *dso, size_t *rel, size_t rel_size, size_t stri
 		tls_val = def.sym ? def.sym->st_value : 0;
 
 		if ((type == REL_TPOFF || type == REL_TPOFF_NEG)
-		    && def.dso->tls_id > static_tls_cnt) {
+		    && def.dso->tls_id > static_tls_cnt
+		    && !static_tls_claim(def.dso)) {
 			error("Error relocating %s: %s: initial-exec TLS "
-				"resolves to dynamic definition in %s",
-				dso->name, name, def.dso->name);
+				"resolves to dynamic definition in %s "
+				"(static TLS surplus: %zu of %zu bytes free; "
+				"GLIBC_TUNABLES=glibc.rtld.optional_static_tls)",
+				dso->name, name, def.dso->name,
+				tls_surplus_end - tls_surplus_next, tls_surplus);
 			longjmp(*rtld_fail, 1);
 		}
 
@@ -2074,6 +2153,21 @@ static void install_new_tls(void)
 	/* Install new dtls into the enlarged, uninstalled dtv copies. */
 	for (p=head; ; p=p->next) {
 		if (p->tls_id <= old_cnt) continue;
+		if (p->static_tls) {
+			/* RiscOS-64: in the static TLS surplus (above):
+			 * each thread's own block, where __copy_tls put it. */
+			for (j=0, td=self; j<i; j++, td=td->next) {
+				unsigned char *new = (unsigned char *)td
+					+ sizeof(struct pthread) + p->tls.offset;
+				memcpy(new, p->tls.image, p->tls.len);
+				memset(new + p->tls.len, 0,
+					p->tls.size - p->tls.len);
+				newdtv[j][p->tls_id] =
+					(uintptr_t)new + DTP_OFFSET;
+			}
+			if (p->tls_id == tls_cnt) break;
+			continue;
+		}
 		unsigned char *mem = p->new_tls;
 		for (j=0; j<i; j++) {
 			unsigned char *new = mem;
@@ -2238,6 +2332,7 @@ void __dls3(size_t *sp, size_t *auxv)
 			ld_stats = 1;
 			ld_t0 = ld_now();
 		}
+		read_static_tls_tunable();	/* RiscOS-64 */
 	}
 
 	/* Activate error handler function */
@@ -2439,6 +2534,14 @@ void __dls3(size_t *sp, size_t *auxv)
 	 * code can see to perform. */
 	main_ctor_queue = queue_ctors(&app);
 
+	/* RiscOS-64: the static TLS surplus (above) after the start's
+	 * libraries, in every thread's block from here on. */
+	tls_align = MAXP2(tls_align, STATIC_TLS_ALIGN);
+	tls_surplus_align = tls_align;
+	tls_surplus_next = tls_offset;
+	tls_surplus_end = tls_offset + tls_surplus;
+	tls_offset = tls_surplus_end;
+
 	/* Initial TLS must also be allocated before final relocations
 	 * might result in calloc being a call to application code. */
 	update_tls_size();
@@ -2580,6 +2683,7 @@ void *dlopen(const char *file, int mode)
 	struct dso *volatile p, *orig_tail, *orig_syms_tail, *orig_lazy_head, *next;
 	struct tls_module *orig_tls_tail;
 	size_t orig_tls_cnt, orig_tls_offset, orig_tls_align;
+	size_t orig_tls_surplus_next;	/* RiscOS-64 */
 	size_t i;
 	int cs;
 	jmp_buf jb;
@@ -2604,6 +2708,8 @@ void *dlopen(const char *file, int mode)
 	orig_tls_cnt = tls_cnt;
 	orig_tls_offset = tls_offset;
 	orig_tls_align = tls_align;
+	orig_tls_surplus_next = tls_surplus_next;
+	dlopen_first_tls_id = tls_cnt + 1;
 	orig_lazy_head = lazy_head;
 	orig_syms_tail = syms_tail;
 	orig_tail = tail;
@@ -2635,6 +2741,7 @@ void *dlopen(const char *file, int mode)
 		tls_cnt = orig_tls_cnt;
 		tls_offset = orig_tls_offset;
 		tls_align = orig_tls_align;
+		tls_surplus_next = orig_tls_surplus_next;
 		lazy_head = orig_lazy_head;
 		tail = orig_tail;
 		tail->next = 0;
@@ -2671,6 +2778,22 @@ void *dlopen(const char *file, int mode)
 		add_syms(p);
 		for (i=0; p->deps[i]; i++)
 			add_syms(p->deps[i]);
+	}
+	/* RiscOS-64: a new library marked DF_STATIC_TLS has its place in
+	 * the static TLS surplus before anything is relocated against it,
+	 * as glibc gives it, or the dlopen fails cleanly here. */
+	for (struct dso *q = orig_tail->next; q; q = q->next) {
+		size_t qdyn[DYN_CNT];
+		if (!q->tls.image) continue;
+		decode_vec(q->dynv, qdyn, DYN_CNT);
+		if ((qdyn[DT_FLAGS] & DF_STATIC_TLS) && !static_tls_claim(q)) {
+			error("Error loading %s: cannot allocate memory in "
+				"static TLS block (%zu bytes, %zu of %zu free; "
+				"GLIBC_TUNABLES=glibc.rtld.optional_static_tls)",
+				q->name, q->tls.size,
+				tls_surplus_end - tls_surplus_next, tls_surplus);
+			longjmp(*rtld_fail, 1);
+		}
 	}
 	if (!p->relocated) {
 		reloc_all(p);
