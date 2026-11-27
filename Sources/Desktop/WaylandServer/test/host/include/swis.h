@@ -19,6 +19,7 @@ extern _kernel_oserror *_swix(int swi_no, unsigned int, ...);
 #define Wimp_Poll            0x400C7
 #define Wimp_GetWindowState  0x400CB
 #define Wimp_SetCaretPosition 0x400D2
+#define Wimp_GetCaretPosition 0x400D3
 #define Wimp_CreateMenu      0x400D4
 #define Wimp_DragBox         0x400D0
 #define Wimp_ForceRedraw     0x400D1

@@ -47,7 +47,7 @@ typedef struct {
   struct xdg_toplevel                *toplevel;
   struct zxdg_toplevel_decoration_v1 *deco;
   int                                 mode;      /* the last decoration configure, -1 none */
-  bool                                configured, max;
+  bool                                configured, max, active;
   int32_t                             w, h;
   shm_buffer_t                        buf;
 } win_t;
@@ -88,10 +88,60 @@ static void t_configure(void *data, struct xdg_toplevel *t, int32_t w, int32_t h
   v->w = w;
   v->h = h;
   v->max = false;
-  wl_array_for_each(st, states)
+  v->active = false;
+  wl_array_for_each(st, states) {
     if (*st == XDG_TOPLEVEL_STATE_MAXIMIZED)
       v->max = true;
+    if (*st == XDG_TOPLEVEL_STATE_ACTIVATED)
+      v->active = true;
+  }
 }
+
+/* The keyboard: which surface has it. */
+static struct wl_surface *kb_on;
+static int                kb_enters, kb_leaves;
+
+static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t n)
+{
+  (void)d; (void)k; (void)f; (void)n;
+  close(fd);
+}
+
+static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s,
+                     struct wl_array *keys)
+{
+  (void)d; (void)k; (void)serial; (void)keys;
+  kb_on = s;
+  kb_enters++;
+}
+
+static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s)
+{
+  (void)d; (void)k; (void)serial;
+  if (kb_on == s)
+    kb_on = NULL;
+  kb_leaves++;
+}
+
+static void kb_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, uint32_t key, uint32_t st)
+{
+  (void)d; (void)k; (void)serial; (void)t; (void)key; (void)st;
+}
+
+static void kb_mods(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t a, uint32_t b,
+                    uint32_t c, uint32_t g)
+{
+  (void)d; (void)k; (void)serial; (void)a; (void)b; (void)c; (void)g;
+}
+
+static void kb_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay)
+{
+  (void)d; (void)k; (void)rate; (void)delay;
+}
+
+static const struct wl_keyboard_listener kb_listener = {
+  kb_keymap, kb_enter, kb_leave, kb_key, kb_mods, kb_repeat
+};
 
 static void t_close(void *data, struct xdg_toplevel *t)
 {
@@ -190,6 +240,8 @@ int main(int argc, char *argv[])
   if (wl.compositor == NULL || wl.shm == NULL || wl.wm == NULL || decoman == NULL || seat == NULL)
     wl_die("the compositor has no wl_compositor, wl_shm, xdg_wm_base, xdg-decoration or wl_seat");
   vars("");
+  wl_keyboard_add_listener(wl_seat_get_keyboard(seat), &kb_listener, NULL);
+  sync2();
 
   /* 1: its own frame. */
   open_win(&v, "org.riscos.wl-csd", ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
@@ -219,10 +271,59 @@ int main(int argc, char *argv[])
   sync2();
   check(v.mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE, "client_side again, client_side told");
   draw(&v);
-  /* Minimised (closed): a commit does not open it again. */
-  xdg_toplevel_set_minimized(v.toplevel);
-  draw(&v);
+  check(kb_on == v.surface && v.active, "shown: the keyboard and ACTIVATED");
+  /* Minimised (closed): a commit does not open it again; the keyboard
+   * leaves and it is no longer ACTIVATED (the Wimp took the caret with no
+   * Lose_Caret); with no Pinboard to take its Message_Iconize it comes
+   * back at once (the bounce, server_toplevel_front), given the keyboard
+   * and ACTIVATED again (twm: a Chromium brought back from the icon bar
+   * stayed minimised). */
+  {
+    int enters = kb_enters, leaves = kb_leaves;
+
+    xdg_toplevel_set_minimized(v.toplevel);
+    draw(&v);
+    sync2();
+    check(kb_leaves == leaves + 1 && kb_enters == enters + 1 && kb_on == v.surface && v.active,
+          "minimised: the keyboard left; bounced back: entered again, ACTIVATED");
+  }
   close_win(&v);
+
+  /* 1b: the same wl_surface given a new xdg_surface and toplevel after
+   * the first went (Wine hides and shows a window so): its initial commit
+   * is answered with a configure, and no protocol error. */
+  {
+    win_t r;
+
+    memset(&r, 0, sizeof r);
+    r.surface = wl_compositor_create_surface(wl.compositor);
+    for (int round = 0; round < 2; round++) {
+      r.configured = false;
+      r.xsurface = xdg_wm_base_get_xdg_surface(wl.wm, r.surface);
+      xdg_surface_add_listener(r.xsurface, &x_listener, &r);
+      r.toplevel = xdg_surface_get_toplevel(r.xsurface);
+      xdg_toplevel_add_listener(r.toplevel, &t_listener, &r);
+      xdg_toplevel_set_app_id(r.toplevel, "wl-csd-again");
+      wl_surface_commit(r.surface);
+      sync2();
+      check(r.configured, round == 0 ? "a toplevel configured" : "the same surface's second toplevel configured");
+      if (round == 0) {
+        draw(&r);
+        xdg_toplevel_destroy(r.toplevel);
+        xdg_surface_destroy(r.xsurface);
+        /* Wine detaches the buffer when it takes the role away. */
+        wl_surface_attach(r.surface, NULL, 0, 0);
+        wl_surface_commit(r.surface);
+        sync2();
+      }
+    }
+    xdg_toplevel_destroy(r.toplevel);
+    xdg_surface_destroy(r.xsurface);
+    wl_surface_destroy(r.surface);
+    if (r.buf.buffer != NULL)
+      wl_buffer_destroy(r.buf.buffer);
+    wl_display_roundtrip(wl.display);
+  }
 
   /* 2: the person's Wayland$WimpFrame wins over client_side. */
   vars("Wayland$WimpFrame gimp, wl-csd2\n");

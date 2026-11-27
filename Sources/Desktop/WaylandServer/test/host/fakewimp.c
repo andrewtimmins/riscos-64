@@ -258,6 +258,17 @@ static void edge_events(window_t *w)
   if (w->edged || w->title == NULL || strstr(w->title, "wl-edge") == NULL)
     return;
   w->edged = true;
+  if (strstr(w->title, "wl-edge-margin") != NULL) {
+    /* In its input margin, 5 pixels left of what is shown, then 1 pixel
+     * inside: both the client's (the Wimp's margin_at gives the first). */
+    surface_event(w, 3, -5 * 256, 50 << 8, 0);       /* SURFACE_ENTER */
+    surface_event(w, 6, 0x110, 1, 1);
+    surface_event(w, 6, 0x110, 0, 2);
+    surface_event(w, 5, 1 << 8, 50 << 8, 3);         /* SURFACE_MOTION */
+    surface_event(w, 6, 0x110, 1, 4);
+    surface_event(w, 6, 0x110, 0, 5);
+    return;
+  }
   surface_event(w, 3, 1 << 8, 50 << 8, 0);           /* SURFACE_ENTER */
   surface_event(w, 6, 0x110, 1, 1);                  /* SURFACE_BUTTON down */
   surface_event(w, 6, 0x110, 0, 2);                  /* and up */
@@ -288,6 +299,12 @@ static _kernel_oserror *extend65(long *r, long **out)
       return NULL;
     case 5:                               /* Damage */
       return window_find((int32_t)r[2]) != NULL ? NULL : &err_bad;
+    case 12:                              /* SetInputMargin (twm) */
+      if ((w = window_find((int32_t)r[2])) == NULL)
+        return &err_bad;
+      fprintf(stderr, "fake Wimp: window &%X input margin %d %d %d %d\n", (unsigned)w->handle,
+              (int)r[3], (int)r[4], (int)r[5], (int)r[6]);
+      return NULL;
     case 6:                               /* Commit */
       if ((w = window_find((int32_t)r[2])) == NULL)
         return &err_bad;
@@ -414,6 +431,10 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
           for (int i = 0; i < TASKS; i++)
             if (tasks[i].used && i != from)
               post(i, reason, m, (unsigned)(m[0] / 4 > 64 ? 64 : m[0] / 4));
+          /* Message_Iconize recorded: no Pinboard here, so it comes back
+           * to the sender unanswered (Wimp_EMessageAck). */
+          if (reason == 18 && m[4] == 0x400CA && from >= 0)
+            post(from, 19, m, (unsigned)(m[0] / 4 > 64 ? 64 : m[0] / 4));
           return NULL;
         }
         {
@@ -507,7 +528,17 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
       if ((w = window_find(*(const int32_t *)r[1])) == NULL)
         return &err_bad;
       w->state[8] = 0;
+      if (w->handle == caret_window)
+        caret_window = -1;                /* as the Wimp's nocaret: no Lose_Caret */
       return NULL;
+    case Wimp_GetCaretPosition: {
+      int32_t *b = (int32_t *)r[1];
+
+      memset(b, 0, 6 * 4);
+      b[0] = caret_window;
+      b[1] = -1;
+      return NULL;
+    }
     case Wimp_GetWindowState: {
       int32_t *b = (int32_t *)r[1];
 
