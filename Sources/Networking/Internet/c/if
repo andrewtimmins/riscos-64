@@ -189,19 +189,54 @@ void if_loop_output(pkt_t *p)
   inet_softnet();                         /* schednetisr(NETISR_IP) */
 }
 
-/* if_snd: frames the driver had no room for (its Transmit said ENOBUFS:
- * every transmit buffer busy).  They wait here, in order, and if_start
- * sends them as the driver makes room, as the original's IF_ENQUEUE and
- * if_start do; ifqmaxlen (50) of them, then IF_DROP. */
+/* --- sending ------------------------------------------------------------- *
+ *
+ * A frame is never handed to the driver with the stack's lock held.  A
+ * driver's Transmit may wait: the WiFi module's waits up to 50 cs for its
+ * SDIO bus, which a scan or the chip's own traffic holds (Networking.WiFi
+ * c.dci, wifi_bus_take), and every caller of the stack waited behind it,
+ * the interrupt-time DHCP callback among them (27/11/2026: stalls of 2 to
+ * 4 s on the Pinebook Pro, "waited 2 s for the stack's lock").
+ *
+ * if_output_frame, under the lock, puts the frame on its interface's send
+ * queue and wakes that interface's sender, a worker of this module's own
+ * (OS_Worker, "Internet send wl0"), which hands the queue to the driver
+ * in order without the lock, and waits a centisecond and tries again when
+ * the driver says it has no room (ENOBUFS), as if_start did from the
+ * original's if_snd.  One sender for each interface, so a Wi-Fi bus held
+ * for 50 cs holds up no Ethernet frame, nor anything received.
+ *
+ * The queue is a list the senders under the lock push on (newest first,
+ * with a compare and swap: the lock serialises them, but the sender takes
+ * the list without it) and the sender's own list, in order, which only it
+ * touches.  A frame sent, or dropped, goes back to the pool through
+ * pkt_free_unlocked.  ifqmaxlen (50) frames queued, then IF_DROP.
+ *
+ * With no worker (OS_Worker refused), frames are sent under the lock as
+ * they were before 27/11/2026: by if_output_frame, and by if_poll for
+ * those the driver had no room for (inet_retry_soon). */
 #define IFQ_MAXLEN 50u
 #define EIO_IF     5                    /* EIO: the driver refused the frame */
+#define SEND_LEVEL 2L                   /* the senders' level: the softnet worker's (c.module) */
 
 typedef struct {
-  pkt_t   *head, *tail;
-  unsigned len;
-} ifqueue_t;
+  pkt_t *volatile   pushed;             /* queued under the lock, newest first */
+  pkt_t            *head, *tail;        /* the sender's, oldest first */
+  volatile unsigned count;              /* frames in both */
+  volatile int      wanted;             /* the sender woken, not yet run */
+  volatile int      stop;               /* the sender asked to drop everything and return */
+  volatile unsigned long worker;        /* its handle; 0: sent under the lock */
+  char              name[24];           /* for *Threads */
+} txq_t;
 
-static ifqueue_t if_snd[IFNETS];
+static txq_t txq[IFNETS];
+
+extern void inet_send_entry(void);
+
+static void count_add(volatile unsigned *c, unsigned n)
+{
+  __atomic_add_fetch(c, n, __ATOMIC_RELAXED);
+}
 
 static int transmit(ifnet_t *ifp, pkt_t *p)
 {
@@ -211,88 +246,204 @@ static int transmit(ifnet_t *ifp, pkt_t *p)
   e = _swix(ifp->dib->dib_swibase + DCI4Transmit, _INR(0, 4), (long)TX_PROTOSDATA,
             (long)ifp->dib->dib_unit, (long)p->type, &b, p->dest);
   if (e == NULL) {
-    ifp->opackets++;
-    ifp->obytes += (unsigned)p->len + 14u;
+    count_add(&ifp->opackets, 1);
+    count_add(&ifp->obytes, (unsigned)p->len + 14u);
     return 0;
   }
   return (e->errnum & 0xFF) == ENOBUFS ? ENOBUFS : EIO_IF;
 }
 
-static void ifq_flush(ifqueue_t *q)
+/* What was pushed, in order, onto the end of the sender's list. */
+static void tx_take_pushed(txq_t *q)
 {
-  pkt_free_list(q->head);
-  q->head = q->tail = NULL;
-  q->len = 0;
-}
+  pkt_t *p = __atomic_exchange_n(&q->pushed, (pkt_t *)NULL, __ATOMIC_ACQUIRE);
+  pkt_t *in_order = NULL, *last = p;
 
-/* if_start: send what is waiting, until the driver is full again. */
-static void if_start(ifnet_t *ifp)
-{
-  ifqueue_t *q = &if_snd[ifp - ifnets];
-
-  if (ifp->dib == NULL || ifp->gone || (ifp->flags & IFF_UP) == 0) {
-    ifp->oerrors += q->len;
-    ifq_flush(q);
+  while (p != NULL) {
+    pkt_t *next = p->next;
+    p->next = in_order;
+    in_order = p;
+    p = next;
+  }
+  if (in_order == NULL)
     return;
-  }
-  while (q->head != NULL) {
-    pkt_t *p = q->head;
-    int    e = transmit(ifp, p);
-    if (e == ENOBUFS)
-      return;
-    if (e != 0)
-      ifp->oerrors++;
-    q->head = p->next;
+  if (q->tail != NULL)
+    q->tail->next = in_order;
+  else
+    q->head = in_order;
+  q->tail = last;
+}
+
+/* The first frame off the sender's list, and back to the pool. */
+static void tx_drop_head(txq_t *q)
+{
+  pkt_t *p = q->head;
+
+  q->head = p->next;
+  if (q->head == NULL)
+    q->tail = NULL;
+  p->next = NULL;
+  __atomic_sub_fetch(&q->count, 1u, __ATOMIC_RELAXED);
+  pkt_free_unlocked(p);
+}
+
+static bool if_sending(const ifnet_t *ifp)
+{
+  return ifp->dib != NULL && !__atomic_load_n(&ifp->gone, __ATOMIC_ACQUIRE) &&
+         (__atomic_load_n(&ifp->flags, __ATOMIC_ACQUIRE) & IFF_UP) != 0;
+}
+
+/* if_start: the queue to the driver, in order.  On the sender (may_wait),
+ * until it is empty, waiting a centisecond whenever the driver has no
+ * room; under the lock, with no sender, until the driver is full, and
+ * the rest left for if_poll a centisecond from now. */
+static void tx_send(unsigned i, bool may_wait)
+{
+  txq_t   *q = &txq[i];
+  ifnet_t *ifp = &ifnets[i];
+
+  for (;;) {
+    int e;
+
+    if (!may_wait && __atomic_load_n(&q->stop, __ATOMIC_ACQUIRE) != 0)
+      return;                             /* tx_stop empties it */
+    tx_take_pushed(q);
     if (q->head == NULL)
-      q->tail = NULL;
-    q->len--;
-    p->next = NULL;
-    pkt_free(p);
+      return;
+    if (__atomic_load_n(&q->stop, __ATOMIC_ACQUIRE) != 0 || !if_sending(ifp)) {
+      count_add(&ifp->oerrors, 1);
+      tx_drop_head(q);
+      continue;
+    }
+    e = transmit(ifp, q->head);
+    if (e == ENOBUFS) {
+      if (!may_wait) {
+        inet_retry_soon();
+        return;
+      }
+      (void)_swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, 10000000L);   /* a centisecond */
+      continue;
+    }
+    if (e != 0)
+      count_add(&ifp->oerrors, 1);
+    tx_drop_head(q);
   }
 }
 
+/* The sender (OS_Worker's routine, X0 its handle): the flag down first,
+ * so that a frame queued from here on wakes it again. */
+_kernel_oserror *inet_send(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *inet_send(_kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  for (unsigned i = 0; i < IFNETS; i++)
+    if (txq[i].worker != 0 && txq[i].worker == (unsigned long)r->r[0]) {
+      __atomic_store_n(&txq[i].wanted, 0, __ATOMIC_RELEASE);
+      tx_send(i, true);
+      break;
+    }
+  return NULL;
+}
+
+/* Without the lock, before the interface is up: its queue empty, and its
+ * sender started (none: sent under the lock). */
+static void tx_start(unsigned i, const char *ifname)
+{
+  txq_t        *q = &txq[i];
+  unsigned long w = 0;
+
+  q->pushed = q->head = q->tail = NULL;
+  q->count = 0;
+  q->wanted = 0;
+  q->stop = 0;
+  snprintf(q->name, sizeof q->name, "Internet send %s", ifname);
+  if (_swix(OS_Worker, _INR(0, 5) | _OUT(0), 3L, inet_send_entry, private_word, q->name, -1L,
+            SEND_LEVEL, &w) != NULL)
+    w = 0;
+  __atomic_store_n(&q->worker, w, __ATOMIC_RELEASE);
+}
+
+/* Without the lock: its sender stopped, after any Transmit it is in, and
+ * what was queued dropped.  From the moment stop is set nothing under the
+ * lock sends from the queue or adds to it (if_output_frame, tx_send, a
+ * pusher already past the test aside, whose frame goes in the drain), so
+ * once the sender has returned the queue is emptied under the lock with
+ * nobody else at it.  The sender takes no lock of this module's, so
+ * OS_Worker 2's wait for it cannot deadlock. */
+static void tx_stop(unsigned i)
+{
+  txq_t        *q = &txq[i];
+  unsigned long w;
+
+  __atomic_store_n(&q->stop, 1, __ATOMIC_RELEASE);
+  w = __atomic_load_n(&q->worker, __ATOMIC_ACQUIRE);
+  if (w != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, w);
+  inet_lock();
+  __atomic_store_n(&q->worker, 0ul, __ATOMIC_RELEASE);
+  tx_take_pushed(q);
+  while (q->head != NULL) {
+    count_add(&ifnets[i].oerrors, 1);
+    tx_drop_head(q);
+  }
+  inet_unlock();
+}
+
+/* if_poll's part, with no sender: what the driver had no room for. */
 static void if_start_all(void)
 {
   for (unsigned i = 0; i < IFNETS; i++)
-    if (if_snd[i].head != NULL)
-      if_start(&ifnets[i]);
+    if (__atomic_load_n(&txq[i].worker, __ATOMIC_ACQUIRE) == 0 &&
+        __atomic_load_n(&txq[i].stop, __ATOMIC_ACQUIRE) == 0 &&
+        __atomic_load_n(&txq[i].count, __ATOMIC_ACQUIRE) != 0)
+      tx_send(i, false);
 }
 
-/* The driver's Transmit SWI (if_module's protocol transmit): the packet
- * is the frame after its header; the driver copies it (TX_PROTOSDATA).
- * When it has no room the frame joins if_snd. */
+/* Frames queued and not yet handed to a driver, for *InetInfo. */
+unsigned if_tx_queued(void)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < IFNETS; i++)
+    n += __atomic_load_n(&txq[i].count, __ATOMIC_RELAXED);
+  return n;
+}
+
+/* The driver's Transmit SWI (if_module's protocol transmit), by way of
+ * the interface's send queue: the packet is the frame after its header;
+ * the driver copies it (TX_PROTOSDATA).  Under the lock.  0 once queued;
+ * ENETDOWN, or ENOBUFS with the queue full (IF_DROP).  A driver's refusal
+ * comes later and is counted (oerrors), as if_start's were. */
 int if_output_frame(ifnet_t *ifp, unsigned type, const uint8_t dest[6], pkt_t *p)
 {
-  ifqueue_t *q = &if_snd[ifp - ifnets];
-  int        e;
+  unsigned      i = (unsigned)(ifp - ifnets);
+  txq_t        *q = &txq[i];
+  unsigned long w;
+  pkt_t        *top;
 
-  if (ifp->dib == NULL || ifp->gone || (ifp->flags & IFF_UP) == 0) {
+  if (!if_sending(ifp) || __atomic_load_n(&q->stop, __ATOMIC_ACQUIRE) != 0) {
     pkt_free(p);
     return ENETDOWN;
   }
+  if (__atomic_load_n(&q->count, __ATOMIC_ACQUIRE) >= IFQ_MAXLEN) {
+    count_add(&ifp->oerrors, 1);
+    pkt_free(p);
+    return ENOBUFS;
+  }
   p->type = (uint16_t)type;
   memcpy(p->dest, dest, 6);
-  if (q->head != NULL)
-    if_start(ifp);                        /* keep the order */
-  e = q->head == NULL ? transmit(ifp, p) : ENOBUFS;
-  if (e == 0) {
-    pkt_free(p);
-    return 0;
-  }
-  if (e == ENOBUFS && q->len < IFQ_MAXLEN) {
-    p->next = NULL;
-    if (q->tail != NULL)
-      q->tail->next = p;
-    else
-      q->head = p;
-    q->tail = p;
-    q->len++;
-    inet_retry_soon();
-    return 0;
-  }
-  ifp->oerrors++;                         /* IF_DROP, or the driver failed */
-  pkt_free(p);
-  return ENOBUFS;
+  __atomic_add_fetch(&q->count, 1u, __ATOMIC_RELAXED);
+  top = __atomic_load_n(&q->pushed, __ATOMIC_RELAXED);
+  do
+    p->next = top;
+  while (!__atomic_compare_exchange_n(&q->pushed, &top, p, true, __ATOMIC_RELEASE,
+                                      __ATOMIC_RELAXED));
+  w = __atomic_load_n(&q->worker, __ATOMIC_ACQUIRE);
+  if (w == 0)
+    tx_send(i, false);                    /* no sender: as before, under the lock */
+  else if (__atomic_exchange_n(&q->wanted, 1, __ATOMIC_ACQ_REL) == 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, w);
+  return 0;
 }
 
 /* --- interfaces coming and going ------------------------------------------ */
@@ -363,6 +514,7 @@ static void attach(dib_t *dib)
     inet_unlock();
     return;
   }
+  tx_start((unsigned)(ifp - ifnets), ifp->name);
   inet_lock();
   ifp->flags = IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_SIMPLEX | IFF_MULTICAST;
   inet_unlock();
@@ -377,13 +529,11 @@ static void attach(dib_t *dib)
   inet_status(InternetStatus_InterfaceUpDown, ifp);
 }
 
+/* Under the lock, once its sender has stopped (if_driver_status). */
 static void detach(ifnet_t *ifp)
 {
   char line[60];
 
-  ifp->gone = true;
-  ifq_flush(&if_snd[ifp - ifnets]);
-  ifp->flags &= ~(unsigned)(IFF_UP | IFF_RUNNING);
   ifp->addr = 0;
   route_if_changed(ifp);
   ifp->used = false;
@@ -402,9 +552,23 @@ void if_driver_status(dib_t *dib, int status)
     attach(dib);                            /* takes the lock itself */
     return;
   }
+  if (status != DCIDRIVER_DYING)
+    return;
+  /* Nothing queues on it once it is gone and down; its sender is stopped
+   * without the lock, since it may be in the driver's Transmit, and the
+   * slot is free for another driver only after that (used, in detach). */
   inet_lock();
-  if (status == DCIDRIVER_DYING && (ifp = if_for_dib(dib)) != NULL)
-    detach(ifp);
+  ifp = if_for_dib(dib);
+  if (ifp != NULL) {
+    __atomic_store_n(&ifp->gone, true, __ATOMIC_RELEASE);
+    __atomic_and_fetch(&ifp->flags, ~(unsigned)(IFF_UP | IFF_RUNNING), __ATOMIC_RELEASE);
+  }
+  inet_unlock();
+  if (ifp == NULL)
+    return;
+  tx_stop((unsigned)(ifp - ifnets));
+  inet_lock();
+  detach(ifp);
   inet_unlock();
 }
 
@@ -442,6 +606,14 @@ void if_init(void *pw)
     (void)_swix(OS_Module, _INR(0, 2), 7L, 0L, chain);
     chain = next;
   }
+}
+
+/* From the module's finalisation, without the lock, before if_final:
+ * every sender stopped. */
+void if_stop_senders(void)
+{
+  for (unsigned i = 0; i < IFNETS; i++)
+    tx_stop(i);
 }
 
 void if_final(void)

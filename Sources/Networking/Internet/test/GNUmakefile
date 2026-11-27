@@ -1,0 +1,46 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Host tests of the Internet module:
+#
+#   sendtest   the interfaces' send queues (c.if): no driver's Transmit
+#              with the stack's lock held, order, the queue's limit, a
+#              sender stopped in a Transmit, no sender at all.
+#
+#   gmake          build and run them (KernelLib's generated headers must
+#                  be there: gmake in ../../../Lib/KernelLib first)
+#   gmake clean
+
+CC      := cc
+CFLAGS  := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -pthread -Iwork/inc
+KLIB    := $(abspath ../../../Lib/KernelLib)
+
+all: work/sendtest
+	./work/sendtest
+
+work/inc:
+	@mkdir -p work/inc
+	@ln -sf "$$(cd .. && pwd)/h/inet" work/inc/inet.h
+	@ln -sf "$$(cd ../../DCI && pwd)/h/dci" work/inc/dci.h
+	@ln -sf "$(KLIB)/h/kernel" work/inc/kernel.h
+	@ln -sf "$(KLIB)/h/swis" work/inc/swis.h
+	@ln -sf "$(KLIB)/h/inetstat" work/inc/inetstat.h
+	@ln -sf "$(KLIB)/work/inc/swinums.h" work/inc/swinums.h
+	@ln -sf "$(KLIB)/work/inc/swinums_os.h" work/inc/swinums_os.h
+
+work/sendtest: sendtest.c ../c/if ../h/inet | work/inc
+	$(CC) $(CFLAGS) -o $@ sendtest.c
+
+clean:
+	rm -rf work

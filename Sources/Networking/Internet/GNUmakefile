@@ -15,6 +15,7 @@
 # Internet, TCP/IP and the socket SWIs (cmhg.InetHdr): a module, built as any module is.
 #
 #   gmake          build work/Internet
+#   gmake test     the host tests (test/: the interfaces' send queues)
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
@@ -31,7 +32,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/i
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools clean test FORCE
 .SECONDARY:
 
 all: $(WORK)/Internet
@@ -69,5 +70,9 @@ $(WORK)/Internet: $(WORK)/Internet.elf | tools
 
 -include $(wildcard $(OBJ)/*.d)
 
+test: libraries
+	@$(MAKE) -s -C test
+
 clean:
 	rm -rf $(WORK)
+	@$(MAKE) -s -C test clean
