@@ -625,6 +625,23 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
       fclose(f);
       return &err_bad;
     }
+    case Wimp_GetPointerInfo: {
+      /* Select held, unless the test's variables say Fake$Buttons. */
+      int32_t *b = (int32_t *)r[1];
+      const char *path = getenv("WL_FAKE_VARS");
+      FILE       *f = path != NULL ? fopen(path, "r") : NULL;
+      char        line[100];
+
+      memset(b, 0, 5 * sizeof *b);
+      b[2] = 4;
+      if (f != NULL) {
+        while (fgets(line, sizeof line, f) != NULL)
+          if (strncmp(line, "Fake$Buttons ", 13) == 0)
+            b[2] = atoi(line + 13);
+        fclose(f);
+      }
+      return NULL;
+    }
     case OS_ReadModeVariable:
       if (out[2] != NULL)
         *out[2] = r[1] == 4 || r[1] == 5 ? 1 : r[1] == 11 ? 1919 : r[1] == 12 ? 1079 : 0;

@@ -204,6 +204,12 @@ int main(int argc, char *argv[])
   xdg_toplevel_move(v.toplevel, seat, 1);
   xdg_toplevel_resize(v.toplevel, seat, 1, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT);
   sync2();
+  /* A move asked for after the button came up (a busy program's late
+   * answer to a press): no drag (the host test reads the server's line). */
+  vars("Fake$Buttons 0\n");
+  xdg_toplevel_move(v.toplevel, seat, 1);
+  sync2();
+  vars("");
   /* Then the Wimp's after all, and back. */
   zxdg_toplevel_decoration_v1_set_mode(v.deco, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
   sync2();
