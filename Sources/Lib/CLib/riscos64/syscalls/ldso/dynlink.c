@@ -2470,9 +2470,26 @@ void __dls3(size_t *sp, size_t *auxv)
 	/* Actual copying to new TLS needs to happen after relocations,
 	 * since the TLS images might have contained relocated addresses. */
 	if (initial_tls != builtin_tls) {
-		if (__init_tp(__copy_tls(initial_tls)) < 0) {
+		/* RiscOS-64: what the thread has set in its struct pthread
+		 * since the first __init_tp goes with it to the new one, since
+		 * malloc runs before this (CLib's mimalloc keeps the thread's
+		 * heap in mi_heap and makes a pthread key, which is in tsd):
+		 * the new struct pthread is calloc's, all zero, and
+		 * pthread_setspecific through a null tsd faulted. */
+		pthread_t old = __pthread_self();
+		void **tsd = old->tsd;
+		int tsd_used = old->tsd_used;
+		void *mi_heap = old->mi_heap;
+		/* (The new structure by __copy_tls's answer: a second
+		 * __pthread_self() here may be the first one's, since the
+		 * thread pointer's read is not volatile.) */
+		pthread_t self = __copy_tls(initial_tls);
+		if (__init_tp(self) < 0) {
 			a_crash();
 		}
+		self->tsd = tsd;
+		self->tsd_used = tsd_used;
+		self->mi_heap = mi_heap;
 	} else {
 		size_t tmp_tls_size = libc.tls_size;
 		pthread_t self = __pthread_self();

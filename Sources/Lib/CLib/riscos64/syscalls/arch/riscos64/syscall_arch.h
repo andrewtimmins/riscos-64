@@ -51,6 +51,7 @@ static inline long __syscall6(long n, long a, long b, long c, long d, long e, lo
 	return __riscos_syscall(n, a, b, c, d, e, f);
 }
 
-/* No vDSO: clock_gettime is OS_Clock 0 through the call above. */
+/* No vDSO: clock_gettime reads the clock page (OS_Clock 9) in src/riscos
+ * sys_time.c, or makes OS_Clock 0 through the call above. */
 
 #define IPC_64 0

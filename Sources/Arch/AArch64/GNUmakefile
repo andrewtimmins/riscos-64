@@ -26,7 +26,7 @@ INC      := $(WORK)/inc
 OBJ      := $(WORK)/o
 
 C_SOURCES := exception relocate
-S_SOURCES := vectors
+S_SOURCES := vectors page
 OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .o,$(S_SOURCES) $(C_SOURCES)))
 
 # Like KernelLib's RISC OS interface, this library calls nothing it does not

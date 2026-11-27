@@ -38,7 +38,7 @@ C_SOURCES := start hal cpu ram pages mmu exception spinlock console log riscoslo
              memcheck mutex vectors aborttrap filing vfscore namecache vfserror vfsfile loaderdisc bootpart trytidy block blockcache parttable osvfs elf osprocess describe osthread futex osclock deadline timers ticker worker tasktimers osdebug debugpoints watch terminal osdescriptor ospath pipe fifo mqueue pty epoll filelocks random vm osvm vmshared pagecache progimage reclaim prefetch fork convert swiname events upcall sysinfo confirm printer prettyprint readargs datetime rtcword intervaltimer heapsort callback daspace dynamicarea memory screen mouse mousebuf inputword vdu sigqueue signal sigframe ossignal crashwalk crashreport taskgroups kmessages \
              bootscreen sysvars sysvarboot gstrans substargs evaluate varcommands reboot watchdog lastwords bootlog taskcommands \
              cred subsystem simd testsubsystem testcreds testusers testsharefs testnfs testsmb testlocks testramfs testswis testthreads testmodules testprocesses testfiles testspecial testmountpoint testmessages testvars testrun testprogpages testtasks testprogthreads testsignals testtimers testdebug testconvert testplatform testpretty testreadargs testdatetime testheapsort testblockcache testgdate testposixg testpipefs testcallback testaborttrap testpicture testcolour testhourglass testdragasprite testdragan testtaskwindow testfilerswis testshellcli testexec testdynamicarea testmemory teststring testscreen testplot testpinboard testwimpconfig testwimpsurface testmouse testpointer testsprite testspritedata testvdu5 testblock testfont testdraw testfiler testsplash testvideo testdisplays testconsole testsquash testsquashdata testusage testfree testmimemap testmimemapdata testinet testfontpath testdrawfile testdrawfiledata teststack testv3d testbluetooth testbootlog testsimd
-S_SOURCES := header mmu switch secondary modcall user testsort testhandler testsimd
+S_SOURCES := header mmu switch secondary modcall user testsort testhandler testsimd vdsoimage
 
 # A test build: its own objects and ELF, and c.testfault.
 ifneq ($(TEST_FAULT),)
@@ -97,6 +97,18 @@ $(LIBRARIES): FORCE
 	@$(MAKE) -s -C $(patsubst %/$(WORK)/,%,$(dir $@))
 
 FORCE:
+
+# The vDSO Linux programs are given (vdso/vdso, h.clock): a shared object
+# of its own, one segment laid out as its file (vdso/vdso.ld), copied into
+# the image by s.vdsoimage.
+$(WORK)/vdso.so: vdso/vdso vdso/vdso.lds vdso/vdso.ld
+	@mkdir -p $(OBJ)
+	$(CC) -x assembler-with-cpp -c -o $(OBJ)/vdso.o vdso/vdso
+	$(LD) -shared -nostdlib -soname=linux-vdso.so.1 --hash-style=both \
+	    --version-script=vdso/vdso.lds -T vdso/vdso.ld -z max-page-size=4096 --build-id=none \
+	    -o $@ $(OBJ)/vdso.o
+
+$(OBJ)/vdsoimage.s.o: $(WORK)/vdso.so
 
 # c.mmu and s.mmu share a name, so assembler objects are .s.o.
 

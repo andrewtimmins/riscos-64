@@ -66,6 +66,10 @@ SPECS    := $(SDK)/riscos64.specs
 MUSL_CFLAGS := -O2 -ffixed-x18 -mno-outline-atomics
 
 SYSCALLS := $(shell find riscos64/syscalls -type f)
+# The malloc (mimalloc/ReadMe): mimalloc, or musl's own with MALLOC=mallocng.
+MALLOC   ?= mimalloc
+MIMALLOC := $(shell find mimalloc -type f)
+MI_INCLUDE := $(shell $(CROSS)gcc -print-file-name=include)
 # glibc's front door (Doc.Plans.LinuxBinaries 2.4): libc.so carries glibc's
 # symbol versions, made by riscos64/glibc/mkversion from its ABI list, and
 # the objects glibc-built programs copy are bound at run time.  The front
@@ -131,7 +135,7 @@ $(SWIGEN): FORCE
 # numbers and errnos from the kernel's SWI definitions (Tools.swigen).
 # Making it again starts the SDK afresh: what the ports and cxx installed
 # goes in again.
-$(BUILD)/config.mak: $(SYSCALLS) $(UPSTREAM) $(OS_SWIS) $(SWIGEN) GNUmakefile $(GLIBC)
+$(BUILD)/config.mak: $(SYSCALLS) $(UPSTREAM) $(OS_SWIS) $(SWIGEN) GNUmakefile $(GLIBC) $(MIMALLOC)
 	rm -rf $(BUILD) $(SDK)
 	mkdir -p $(BUILD)
 	cp -a upstream/. $(BUILD)/
@@ -141,17 +145,26 @@ $(BUILD)/config.mak: $(SYSCALLS) $(UPSTREAM) $(OS_SWIS) $(SWIGEN) GNUmakefile $(
 	rm -f $(BUILD)/src/thread/riscos64/clone.s $(BUILD)/src/thread/riscos64/__unmapself.s \
 	      $(BUILD)/src/process/riscos64/vfork.s
 	cp -a riscos64/syscalls/. $(BUILD)/
+	if [ "$(MALLOC)" = mimalloc ]; then \
+	  cp -a mimalloc $(BUILD)/src/malloc/mimalloc/mi; \
+	  mkdir -p $(BUILD)/src/malloc/mimalloc/mi/sys; \
+	  cp $(MI_INCLUDE)/stdatomic.h $(BUILD)/src/malloc/mimalloc/mi/sys/; \
+	else rm -rf $(BUILD)/src/malloc/mimalloc; fi
 	$(SWIGEN) -n $(BUILD)/src/riscos/swinums_os.h $(OS_SWIS)
 	$(SWIGEN) -e $(BUILD)/src/riscos/errnos.c $(OS_SWIS)
 	sed -i -e 's/^#include "errno.h"/#include <errno.h>/' \
 	       -e 's/\b__errno_of_error\b/__riscos_errno_of_error/' $(BUILD)/src/riscos/errnos.c
-	cd $(BUILD) && ./configure --target=aarch64 --prefix=/ --enable-shared \
+	cd $(BUILD) && ./configure --target=aarch64 --prefix=/ --enable-shared --with-malloc=$(MALLOC) \
 	    CC=$(CC) CROSS_COMPILE=$(CROSS) CFLAGS="$(MUSL_CFLAGS)" \
 	    LDFLAGS="-Wl,-z,max-page-size=4096 -Wl,-z,common-page-size=4096" >configure.log
 	sed -i -e 's/^ARCH = aarch64$$/ARCH = riscos64/' $(BUILD)/config.mak
 	grep -q '^ARCH = riscos64$$' $(BUILD)/config.mak
 	python3 -I riscos64/glibc/mkversion riscos64/glibc/abi $(BUILD)/glibc.ver
 	echo 'LDFLAGS += -Wl,--version-script=$(abspath $(BUILD))/glibc.ver -Wl,--dynamic-list=$(abspath riscos64/glibc/dynamic.list)' \
+	    >>$(BUILD)/config.mak
+	# mimalloc's glue (src/malloc/mimalloc): C11, its own headers and the
+	# compiler's stdatomic.h, which musl's -nostdinc leaves out.
+	echo 'obj/src/malloc/mimalloc/glue.o obj/src/malloc/mimalloc/glue.lo: CFLAGS_ALL += -std=gnu11 -fvisibility=hidden -I$(abspath $(BUILD))/src/malloc/mimalloc/mi/include -I$(abspath $(BUILD))/src/malloc/mimalloc/mi/sys -Wno-error' \
 	    >>$(BUILD)/config.mak
 
 # musl's part of the SDK, as musl installs it: its headers and libraries

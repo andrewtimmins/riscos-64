@@ -41,7 +41,7 @@ SOURCES  := string format sprintf stdout strtol qsort abs malloc assert abort \
             runtime start errno time threads mtx cnd once tss exit getenv signal fileio stdiofile termios mman posix \
             bands userdb shares ntlm drives
 OBJECTS  := $(OS_OBJECTS) $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/errnos.o \
-            $(OBJ)/crypt_sha512.o
+            $(OBJ)/crypt_sha512.o $(OBJ)/memcpy.s.o
 
 # sha512-crypt: musl's own source, unchanged (h.crypt; Doc.Plans.Users2, 4.2).
 MUSL_CRYPT := ../CLib/upstream/src/crypt/crypt_sha512.c
@@ -71,6 +71,10 @@ $(INC)/swinums_os.h: $(OS_SWIS) $(SWIGEN)
 $(OBJ)/%.o: c/% | headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+$(OBJ)/%.s.o: s/% | headers
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x assembler-with-cpp -c -o $@ $<
 
 # musl's warnings are musl's: two its own build does not ask for.
 $(OBJ)/crypt_sha512.o: $(MUSL_CRYPT) | headers

@@ -32,6 +32,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "page.h"
 #include "stdio.h"
 #include "area.h"
 #include "cache.h"
@@ -267,44 +268,78 @@ static void insert(vm_t *v, vm_run_t *r)
 /* Give back the memory behind [base, end).  The lock is taken only to
  * find which object a lent page belongs to, since another thread of the
  * task may be changing the runs; the pages are this task's. */
+/* What unmap_pages took, until the TLB invalidations are waited for. */
+#define UNMAP_BATCH 32
+
+typedef struct {
+  uint64_t         pa, index;
+  bool             owned;
+  struct vfs_node *node;
+} taken_t;
+
+static void let_go(taken_t *t, unsigned n)
+{
+  mmu_space_taken();                    /* no CPU still reaches them */
+  for (unsigned i = 0; i < n; i++) {
+    if (t[i].owned)
+      pages_free(t[i].pa, 1);           /* the task's own: a zeroed page, or
+                                         * a private copy it was given */
+    else if (t[i].node != NULL) {
+      pagecache_release(t[i].node, t[i].index);
+      vfs_node_put(t[i].node);
+    }
+  }
+}
+
 static void unmap_pages(process_t *p, uint64_t base, uint64_t end)
 {
   uint64_t freed = 0;
+  taken_t  t[UNMAP_BATCH];
+  unsigned n = 0;
 
   /* Only the pages there are: a range of addresses (a thread's 8 MB
    * stack, a library's reservation) is mostly never touched, and each
    * look at a page takes the MMU's lock with interrupts masked (c.mmu),
-   * so the holes are stepped over a table at a time (mmu_space_next). */
+   * so the holes are stepped over a table at a time (mmu_space_next).
+   * Each page is taken in one go (mmu_space_take) and the TLB is waited
+   * for once a batch (let_go): until 26/11/2026 each page took the lock
+   * four times and waited for every CPU's TLB on its own (tnative). */
   for (uint64_t a = mmu_space_next(&p->space, base, end); a < end;
        a = mmu_space_next(&p->space, a + PAGE_SIZE, end)) {
-    bool             writable, owned;
-    uint64_t         pa = mmu_space_page(&p->space, a, &writable), index = 0;
-    vm_run_t        *r;
     struct vfs_node *node = NULL;
-    if (pa == 0)
-      continue;                           /* never touched: never given memory */
-    owned = mmu_space_owned(&p->space, a);
-    if (!owned) {
-      /* Which object's page it is, under the lock: another thread may be
-       * splitting or merging the runs (and freeing them) meanwhile. */
-      uint64_t state = spinlock_acquire(&p->vm.lock);
-      if ((r = run_at(&p->vm, a)) != NULL && r->node != NULL) {
-        node = r->node;
-        index = (r->offset + (a - r->base)) / PAGE_SIZE;
-        vfs_node_hold(node);
-      }
-      spinlock_release(&p->vm.lock, state);
+    uint64_t         index = 0, pa;
+    bool             owned;
+    vm_run_t        *r;
+
+    /* Which object's page it may be, under the lock: another thread may
+     * be splitting or merging the runs (and freeing them) meanwhile. */
+    uint64_t state = spinlock_acquire(&p->vm.lock);
+    if ((r = run_at(&p->vm, a)) != NULL && r->node != NULL) {
+      node = r->node;
+      index = (r->offset + (a - r->base)) / PAGE_SIZE;
+      vfs_node_hold(node);
     }
-    mmu_space_unmap(&p->space, a, PAGE_SIZE);
-    if (owned)
-      pages_free(pa, 1);                  /* the task's own: a zeroed page, or
-                                           * a private copy it was given */
-    else if (node != NULL) {
-      pagecache_release(node, index);
-      vfs_node_put(node);
+    spinlock_release(&p->vm.lock, state);
+    pa = mmu_space_take(&p->space, a, &owned);
+    if (pa == 0 || owned) {
+      if (node != NULL)
+        vfs_node_put(node);             /* not the object's page */
+      node = NULL;
+    }
+    if (pa == 0)
+      continue;                         /* never touched: never given memory */
+    t[n].pa = pa;
+    t[n].owned = owned;
+    t[n].node = node;
+    t[n].index = index;
+    if (++n == UNMAP_BATCH) {
+      let_go(t, n);
+      n = 0;
     }
     freed += PAGE_SIZE;
   }
+  if (n != 0)
+    let_go(t, n);
   if (freed != 0)
     __atomic_sub_fetch(&p->vm.mapped, freed, __ATOMIC_RELAXED);
 }
@@ -685,7 +720,7 @@ static bool copy_on_write(process_t *p, vm_run_t *r, uint64_t page, uint64_t sha
 {
   uint64_t index = (r->offset + (page - r->base)) / PAGE_SIZE;
 
-  memcpy(phys_to_virt(own), phys_to_virt(shared_pa), PAGE_SIZE);
+  page_copy(phys_to_virt(own), phys_to_virt(shared_pa));
   /* A copy that may be run (RWX, wx_allowed) was written here, not by the
    * program, so making it runnable is the kernel's job. */
   if (kind_of(r->protect) == MMU_USER_CODE_RW)
@@ -820,9 +855,11 @@ bool vm_fault(process_t *p, uint64_t far, bool write, bool execute)
     /* A page wholly past the end of the object is not there: SIGBUS, as
      * POSIX says (mmap 11-2), not zeros.  The partial last page is
      * there, and reads as zeros past the end. */
+    /* The size kept if it can be (vfs_size): until 26/11/2026 every miss
+     * asked the driver for the object's attributes (tnative). */
     {
-      vfs_attr_t attr;
-      if (vfs_get_attr(node, &attr) == NULL && index * PAGE_SIZE >= attr.size) {
+      uint64_t size;
+      if (vfs_size(node, &size) == NULL && index * PAGE_SIZE >= size) {
         vfs_node_put(node);
         thread_self()->fault_bus = true;
         return false;
@@ -889,7 +926,7 @@ bool vm_fault(process_t *p, uint64_t far, bool write, bool execute)
    * too long to hold a lock with interrupts off. */
   if ((pa = pages_alloc(1)) == 0)
     return false;
-  memset(phys_to_virt(pa), 0, PAGE_SIZE);
+  page_zero(phys_to_virt(pa));
 
   state = spinlock_acquire(&v->lock);
   r = run_at(v, page);
