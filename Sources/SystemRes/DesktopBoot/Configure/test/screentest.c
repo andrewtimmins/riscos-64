@@ -105,10 +105,26 @@ int main(void)
   CHECK(screen_wimpslot_min("WimpSlot -next 32K\n") == 0);
   CHECK(screen_wimpslot_min("Run <Obey$Dir>.!RunImage\n") == 0);
 
+  /* Choices:Boot.PreDesk.Brightness, and reading it back. */
+  screen_brightness_text(out, sizeof out, 60);
+  SAME(out, "| The screen's brightness at the start (Configure, Screen; Portable), written by "
+            "!ScrnSetup\nX Brightness 60\n");
+  CHECK(screen_parse_brightness(out) == 60);
+  screen_brightness_text(out, sizeof out, 2);
+  CHECK(screen_parse_brightness(out) == 5);
+  screen_brightness_text(out, sizeof out, 250);
+  CHECK(screen_parse_brightness(out) == 100);
+  CHECK(screen_brightness_text(out, 16, 60) == 0 && out[0] == 0);
+  CHECK(screen_parse_brightness("brightness 40\n  X Brightness 70") == 70);
+  CHECK(screen_parse_brightness("X Brightnessy 40\nBrightness\nX Brightness 3\n") == -1);
+  CHECK(screen_parse_brightness("") == -1);
+  CHECK(screen_parse_brightness(NULL) == -1);
+
   if (failed != 0) {
     printf("screentest: %d failed\n", failed);
     return 1;
   }
-  printf("screentest: the Monitor file and the screen choices as 5.30 ScrnSetup writes them\n");
+  printf("screentest: the Monitor file and the screen choices as 5.30 ScrnSetup writes them, "
+         "and the brightness file\n");
   return 0;
 }
