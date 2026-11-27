@@ -176,7 +176,16 @@ def release(suite, base, refresh):
     are here: {path: sha256} for its index files."""
     p = os.path.join(IDX, "InRelease-" + suite)
     if refresh or not os.path.exists(p) or time.time() - os.path.getmtime(p) > 86400:
-        fetch("%s/dists/%s/InRelease" % (base, suite), p)
+        try:
+            fetch("%s/dists/%s/InRelease" % (base, suite), p)
+        except OSError as e:
+            # The daily look again failed (no network, or none to be had:
+            # 27/11/2026 a Pi out of sockets gave EMFILE): the copy here,
+            # still checked against the keys below, unless asked to fetch.
+            if refresh or not os.path.exists(p):
+                raise
+            progress("Debian's %s list could not be fetched again (%s): the copy of %s is used" %
+                     (suite, getattr(e, "reason", e), time.strftime("%d/%m/%Y", time.localtime(os.path.getmtime(p)))))
     k = keyring()
     if k:
         # Signed by more than one key (this release's and the next's): one
@@ -328,7 +337,10 @@ class Archive:
 
     def deb(self, name):
         """The package's .deb in the cache, fetched and checked against the
-        index's SHA256."""
+        index's SHA256; a person's own file for a package given as one
+        (debfile.add_to_archive: !AppStore's "Install this package")."""
+        if name in getattr(self, "local", {}):
+            return self.local[name]
         f = self.pk[name]
         path = os.path.join(CACHE, os.path.basename(f["Filename"]))
         if not os.path.exists(path) or sha256(path) != f["SHA256"]:
@@ -669,6 +681,8 @@ def main():
     ap.add_argument("--no-tar", action="store_true")
     ap.add_argument("--keep-tree", action="store_true", help="keep <out>/!Name after making the tar")
     ap.add_argument("--refresh", action="store_true", help="fetch the indexes again")
+    ap.add_argument("--deb", help="a .deb file to make the application from, in place of Debian's copy "
+                    "(its dependencies still come from Debian 13; the package argument is then its name)")
     ap.add_argument("--provided-from", nargs="+", metavar="DIR")
     a = ap.parse_args()
 
@@ -679,7 +693,7 @@ def main():
                 if ".so" in p and not p.endswith("-old"):
                     print(p.split(",")[0])
         return
-    if not a.package:
+    if not a.package and not a.deb:
         ap.error("a package is needed")
     build(a)
 
@@ -693,10 +707,27 @@ def build(a):
     del notes[:]
 
     ar = Archive(a.refresh)
+    deb = getattr(a, "deb", None)
+    if deb:
+        # A person's own .deb (Doc.Plans.DebFiles): it is the package, and
+        # Debian 13 gives what it depends on.
+        import debfile
+        try:
+            info = debfile.read(deb)
+        except debfile.DebError as e:
+            die(str(e))
+        why = debfile.check_arch(info)
+        if why:
+            die(why)
+        a.package = debfile.add_to_archive(ar, info, deb)
     if a.package not in ar.pk:
         die("trixie arm64 has no package %s" % a.package)
     top = ar.pk[a.package]
-    note("package %s %s (Debian 13 trixie arm64); index %s" % (a.package, top["Version"], ar.how))
+    if deb:
+        note("package %s %s from the file %s (not Debian's archive; sha256 %s); index %s" %
+             (a.package, top["Version"], deb, top["SHA256"], ar.how))
+    else:
+        note("package %s %s (Debian 13 trixie arm64); index %s" % (a.package, top["Version"], ar.how))
 
     # 1. The closure.
     provided = set(words(os.path.join(HERE, "provided")))
@@ -747,7 +778,7 @@ def build(a):
         emit("STAGE", "Downloading and verifying the packages")
         download[0] = 0
         download[1] = sum(int(ar.pk[n].get("Size", 0)) for n in names
-                          if not os.path.exists(os.path.join(CACHE, os.path.basename(ar.pk[n]["Filename"]))))
+                          if n not in getattr(ar, "local", {}) and not os.path.exists(os.path.join(CACHE, os.path.basename(ar.pk[n]["Filename"]))))
         debs = {}
         for i, n in enumerate(names):
             emit("COUNT", i + 1, len(names))
@@ -762,7 +793,7 @@ def build(a):
             files[n] = purepy.deb_extract(debs[n], root, lambda f: emit("FILE", "%s: %s" % (n, f)))
             if n == a.package:
                 control[0] = purepy.deb_control(debs[n])
-            if os.environ.get("MKDEBAPP_DROP_DEBS"):
+            if os.environ.get("MKDEBAPP_DROP_DEBS") and n not in getattr(ar, "local", {}):
                 os.remove(debs[n])          # the machine: not kept, to halve what the work needs
 
     say("%s %s: %d packages" % (a.package, top["Version"], len(order)))
