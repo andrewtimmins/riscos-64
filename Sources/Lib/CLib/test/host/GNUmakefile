@@ -25,6 +25,7 @@
 #   regextest    riscos64/syscalls/ldso/riscos64/glibc_regex.c (against the host glibc)
 #   resolvtest   riscos64/syscalls/ldso/riscos64/glibc_resolv.c (name checks against the host glibc)
 #   sweeptest    riscos64/syscalls/ldso/riscos64/glibc_sweep.c, glibc_mathx.c, glibc_gai.c (against the host glibc)
+#   idnatest     riscos64/syscalls/src/riscos/net_idna.c (getaddrinfo's AI_IDN, AI_CANONIDN)
 # The glibc_* tests need a glibc host (their comparisons are with its own).
 
 CC     ?= cc
@@ -34,8 +35,9 @@ CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Iinc
 GLIBC_TESTS := obstacktest ftstest enttest regextest resolvtest sweeptest
 LDSO := ../../riscos64/syscalls/ldso/riscos64
 
-all: work/getenvtest work/namestest work/cpustest $(GLIBC_TESTS:%=work/%)
+all: work/getenvtest work/namestest work/cpustest work/idnatest $(GLIBC_TESTS:%=work/%)
 	./work/getenvtest
+	./work/idnatest
 	./work/namestest
 	./work/cpustest
 	set -e; for t in $(GLIBC_TESTS); do ./work/$$t >work/$$t.log || { cat work/$$t.log; exit 1; }; tail -1 work/$$t.log; done
@@ -49,6 +51,10 @@ NAMES := ../../riscos64/c/filenames ../../riscos64/c/filetypes ../../riscos64/h/
 work/namestest: namestest.c $(NAMES) $(wildcard inc/names/*) ../../riscos64/h/filetypes
 	@mkdir -p work
 	$(CC) $(CFLAGS) -Iinc/names -x c -o $@ namestest.c
+
+work/idnatest: idnatest.c ../../riscos64/syscalls/src/riscos/net_idna.c
+	@mkdir -p work
+	$(CC) $(CFLAGS) -o $@ idnatest.c
 
 work/cpustest: cpustest.c ../../riscos64/syscalls/src/internal/pthread_cpus.h
 	@mkdir -p work
