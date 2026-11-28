@@ -79,6 +79,14 @@ typedef struct {
 #define INPUT_BYTES (512u * 1024u)
 #define CAPS       24u
 #define CTX_CAP    100u                 /* client_context of CAPTURE buffer i: 101 + i */
+/* Output buffers with the VideoCore at once.  Each one given is also a
+ * frame-sized buffer in the VideoCore's own memory (the gpu_mem split,
+ * 64 MB on our card) for as long as the port is enabled: seven at 1080p
+ * (22 MB) left it no room to decode, and it sent ERRO events (ENOMEM)
+ * instead of frames, 28/11.  The V4L2 CAPTURE buffers past these wait on
+ * the host side until one comes back. */
+#define VC_BUFS    3u
+static unsigned vc_bufs = VC_BUFS;        /* this session's: 2 for frames over 2 MB */
 
 /* --- the hantro interface, absent here ---------------------------------------- */
 
@@ -230,7 +238,33 @@ static uint32_t   component, port_control, port_input, port_output, next_context
 static mmal_msg_t input_info, output_info;
 static uint64_t   n_frames, n_fed, n_given, n_empty, n_failed, n_changes, n_events, n_inputs_back;
 static uint32_t   last_w, last_h, last_min;
-static uint64_t   n_by_kind[5], n_other, n_stray;
+static uint64_t   n_by_kind[5], n_other, n_stray, n_errors_vc;
+static bool       fail_told;
+
+/* The session has failed: the program is given an empty last frame in a
+ * CAPTURE buffer it queued, so a player sees the end of the stream (and
+ * its OUTPUT buffers come back with the error flag) instead of waiting
+ * for frames that will not come. */
+static void fail_owner(void)
+{
+  void    *who;
+  unsigned pick = CAPS;
+  vdec_mutex_lock(&lock);
+  who = owner;
+  if (!fail_told)
+    for (unsigned i = 0; i < ncaps && pick == CAPS; i++)
+      if (caps[i].wanted && !caps[i].receiving) {
+        pick = i;
+        caps[i].wanted = caps[i].with_vc = caps[i].given = false;
+      }
+  if (pick != CAPS)
+    fail_told = true;
+  vdec_mutex_unlock(&lock);
+  if (who != NULL && pick != CAPS)
+    v4l2_frame(who, pick, 0, 0, true);
+  if (who != NULL)
+    v4l2_engine_ready(who);
+}
 static const char *volatile phase = "idle"; /* what the worker is doing, for *VDecInfo */
 
 /* An event nothing expected: counted, and the first few logged. */
@@ -458,6 +492,17 @@ static void handle_async(event_t *e)
                  (unsigned)last_w, (unsigned)last_h, (unsigned)change.buffer_num_min,
                  (unsigned)change.buffer_size_min, (unsigned)change.buffer_num_recommended,
                  (unsigned)change.buffer_size_recommended);
+      } else if (e->msg.h.msgid == MMAL_MSG_EVENT_TO_HOST &&
+                 e->msg.u.event.cmd == MMAL_EVENT_ERROR) {
+        uint32_t status = 0;
+        if (e->msg.u.event.length >= 4)
+          memcpy(&status, e->msg.u.event.data, 4);
+        n_errors_vc++;
+        if (!failed)
+          vdec_log("VideoDecode: MMAL error event, status %u%s: the session fails", (unsigned)status,
+                   status == 1 ? " (ENOMEM: the VideoCore's memory, gpu_mem, is too small)" : "");
+        failed = true;
+        fail_owner();
       } else
         note_other(e);
       break;
@@ -487,10 +532,15 @@ static void give_outputs(void)
 {
   unsigned   pick[CAPS], n = 0;
   vdec_dma_t mem[CAPS];
+  unsigned   out = 0;
   vdec_mutex_lock(&lock);
-  for (unsigned i = 0; i < ncaps; i++) {
+  for (unsigned i = 0; i < ncaps; i++)
+    if (caps[i].with_vc)
+      out++;
+  for (unsigned i = 0; i < ncaps && out < vc_bufs; i++) {
     capbuf_t *c = &caps[i];
     if (c->wanted && !c->with_vc && !c->given) {
+      out++;
       c->with_vc = c->given = true;
       mem[n] = c->mem;
       pick[n++] = i;
@@ -515,7 +565,7 @@ static bool reconfigure(void)
     return false;
   output_info.u.port_info.format = change.format;
   output_info.u.port_info.es = change.es;
-  output_info.u.port_info.port.buffer_num = ncaps;
+  output_info.u.port_info.port.buffer_num = ncaps < vc_bufs ? ncaps : vc_bufs;
   output_info.u.port_info.port.buffer_size = cap_bytes;
   if (change.buffer_size_min > cap_bytes) {
     vdec_log("VideoDecode: MMAL wants frames of %u bytes, the buffers have %u",
@@ -599,7 +649,7 @@ static bool setup(void)
   if (!port_info_set(MMAL_PORT_TYPE_OUTPUT, &output_info, "output set") ||
       !port_info_get(MMAL_PORT_TYPE_OUTPUT, &output_info, "output info again"))
     return false;
-  output_info.u.port_info.port.buffer_num = ncaps;
+  output_info.u.port_info.port.buffer_num = ncaps < vc_bufs ? ncaps : vc_bufs;
   output_info.u.port_info.port.buffer_size = cap_bytes;
   if (!port_info_set(MMAL_PORT_TYPE_OUTPUT, &output_info, "output buffers") ||
       !port_action(port_input, &input_info, MMAL_PORT_ACTION_ENABLE, "input enable") ||
@@ -663,6 +713,7 @@ _kernel_oserror *vdec_work(_kernel_swi_regs *r, void *pw)
     else {
       failed = true;
       teardown();
+      fail_owner();                          /* the program sees the end, not a wait */
     }
   }
   if (started) {
@@ -733,7 +784,20 @@ int eng_start(void *who, uint32_t w, uint32_t h, unsigned capture_buffers, uint3
   height = h;
   ncaps = capture_buffers < CAPS ? capture_buffers : CAPS;
   cap_bytes = capture_bytes;
-  failed = drain_sent = want_drain = false;
+  /* Fewer in the VideoCore's memory for large frames; VideoDecode$VCBuffers
+   * (1 to 8) overrides, for tests. */
+  vc_bufs = capture_bytes > 2u * 1024u * 1024u ? 2u : VC_BUFS;
+  {
+    char v[8];
+    long n = 0;
+    if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "VideoDecode$VCBuffers", v, (long)sizeof v - 1, 0L,
+              0L, &n) == NULL && n > 0) {
+      v[n] = 0;
+      if (atoi(v) >= 1 && atoi(v) <= 8)
+        vc_bufs = (unsigned)atoi(v);
+    }
+  }
+  failed = drain_sent = want_drain = fail_told = false;
   want_start = true;
   vdec_mutex_unlock(&lock);
   wake_worker();
@@ -772,6 +836,8 @@ void eng_give(void *who, unsigned index, const vdec_dma_t *mem)
     caps[index].wanted = true;
   }
   vdec_mutex_unlock(&lock);
+  if (failed && owner == who)
+    fail_owner();
   wake_worker();
 }
 
@@ -833,6 +899,17 @@ void vdec_engine_setup(void *pw)
 void vdec_engine_final(void);
 void vdec_engine_final(void)
 {
+  /* A session still closing (its program gone, the worker tearing the
+   * component down): finished first, or the VideoCore's MMAL service is
+   * left with a component nobody destroys and answers nothing more until
+   * a restart (seen 28/11). */
+  if (worker != 0 && (started || want_stop || service != NULL)) {
+    uint32_t seen = __atomic_load_n(&stop_done, __ATOMIC_ACQUIRE);
+    want_stop = true;
+    wake_worker();
+    for (unsigned i = 0; i < 100 && __atomic_load_n(&stop_done, __ATOMIC_ACQUIRE) == seen; i++)
+      (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&stop_done, (long)seen, 100000000L);
+  }
   if (worker != 0)
     (void)_swix(OS_Worker, _INR(0, 1), 2L, (long)worker);
   worker = 0;
@@ -850,11 +927,14 @@ void hantro_describe(void)
          (unsigned long long)n_frames, (unsigned long long)n_given, (unsigned long long)n_empty,
          (unsigned long long)n_failed, (unsigned long long)n_events, ring_lost,
          (unsigned long long)n_changes, (unsigned)last_w, (unsigned)last_h, (unsigned)last_min);
-  printf("  state: owner %s, want_start %d, started %d, want_stop %d, failed %d, drain %d; worker: %s\n",
-         owner != NULL ? "set" : "none", want_start, started, want_stop, failed, drain_sent, phase);
+  printf("  state: owner %s, want_start %d, started %d, want_stop %d, failed %d, drain %d; worker: %s; "
+         "%u output buffers with the VideoCore at most\n", owner != NULL ? "set" : "none", want_start,
+         started, want_stop, failed, drain_sent, phase, vc_bufs);
   printf("  events: %llu messages, %llu bulk received, %llu bulk sent, %llu aborted, %llu closed; "
          "%llu unexpected (%llu stray buffers)\n", (unsigned long long)n_by_kind[EV_MESSAGE],
          (unsigned long long)n_by_kind[EV_BULK_RECEIVED], (unsigned long long)n_by_kind[EV_BULK_SENT],
          (unsigned long long)n_by_kind[EV_BULK_ABORTED], (unsigned long long)n_by_kind[EV_CLOSED],
          (unsigned long long)n_other, (unsigned long long)n_stray);
+  if (n_errors_vc != 0)
+    printf("  %llu error events from the VideoCore\n", (unsigned long long)n_errors_vc);
 }
