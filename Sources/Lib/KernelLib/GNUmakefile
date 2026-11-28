@@ -118,9 +118,10 @@ $(HOST)/%.o: c/% test/h/rename | headers
 	@mkdir -p $(HOST)
 	$(HOSTCC) $(HCFLAGS) -include test/h/rename -I$(INC) -x c -c -o $@ $<
 
+# The test's own deliberate odd formats and clang pragmas, under GCC.
 $(HOST)/t_clib.o: test/c/t_clib
 	@mkdir -p $(HOST)
-	$(HOSTCC) $(HCFLAGS) -x c -c -o $@ $<
+	$(HOSTCC) $(HCFLAGS) -Wno-format -Wno-unknown-pragmas -x c -c -o $@ $<
 
 $(HOST)/t_clib: $(HOST)/t_clib.o $(addprefix $(HOST)/,$(addsuffix .o,$(PORTABLE)))
 	$(HOSTCC) $(HCFLAGS) -o $@ $^
