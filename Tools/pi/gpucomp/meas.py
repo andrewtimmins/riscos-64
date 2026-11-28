@@ -1,7 +1,7 @@
 import subprocess, re, sys, time
 import os
 RD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "rd")
-H = "192.168.0.82"
+H = os.environ.get("GPUHOST", "192.168.0.82")
 def cmd(c):
     return subprocess.run([RD, H, "cmd", c], capture_output=True, text=True).stdout
 def snap():
