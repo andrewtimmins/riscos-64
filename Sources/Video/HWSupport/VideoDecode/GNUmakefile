@@ -27,7 +27,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module h264 h264cabac hantro
+SOURCES  := module h264 h264cabac hantro v4l2
 OBJECTS  := $(OBJ)/VideoDecodeHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -62,7 +62,7 @@ $(OBJ)/VideoDecodeHdr.s $(OBJ)/VideoDecodeHdr.h &: cmhg/VideoDecodeHdr VersionNu
 $(OBJ)/VideoDecodeHdr.o: $(OBJ)/VideoDecodeHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% h/h264 h/hantro $(OBJ)/VideoDecodeHdr.h | libraries headers
+$(OBJ)/%.o: c/% h/h264 h/hantro h/vdec $(OBJ)/VideoDecodeHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(WORK)/VideoDecode.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)

@@ -91,6 +91,9 @@ hidden long __riscos_error(const void *error)
 	/* The Panfrost module's: the same. */
 	if (number > RISCOS_PANFROST_SOURCE && number < RISCOS_PANFROST_SOURCE + 0x80)
 		return -(long)(number - RISCOS_PANFROST_SOURCE);
+	/* The VideoDecode module's: the same. */
+	if (number > RISCOS_VDEC_SOURCE && number < RISCOS_VDEC_SOURCE + 0x80)
+		return -(long)(number - RISCOS_VDEC_SOURCE);
 	value = __riscos_errno_of_error(number);
 	return -(value != 0 ? value : EIO);
 }

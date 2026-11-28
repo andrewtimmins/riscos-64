@@ -68,10 +68,19 @@
 #define PANFROST_DRM           0x8208E
 #define RISCOS_DRM_SWI_OFFSET  0xE
 
-/* The DRM SWI for descriptors of source, or 0 if it is no GPU driver's. */
+/* The VideoDecode module's /dev/video10 (V4L2, 28/11/2026,
+ * Doc.Plans.VideoDecode 3.4): the same convention in its chunk, &821C0;
+ * VideoDecode_V4L2 (&821CE) takes the ioctl (0), the map (1, mmap's
+ * offset a cookie, the buffer's address back) and the munmap question (3). */
+#define RISCOS_VDEC_SOURCE 0x821C0
+#define VDEC_V4L2          0x821CE
+
+/* The device SWI for descriptors of source, or 0 if it is no such
+ * driver's (a GPU's DRM, or the video decoder's V4L2). */
 static inline unsigned long riscos_drm_swi(long source)
 {
-	return source == RISCOS_V3D_SOURCE || source == RISCOS_PANFROST_SOURCE
+	return source == RISCOS_V3D_SOURCE || source == RISCOS_PANFROST_SOURCE ||
+	       source == RISCOS_VDEC_SOURCE
 	       ? (unsigned long)source + RISCOS_DRM_SWI_OFFSET : 0;
 }
 

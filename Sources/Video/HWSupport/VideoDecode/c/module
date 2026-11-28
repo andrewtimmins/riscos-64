@@ -24,6 +24,7 @@
  * AV_CRC_32_IEEE_LE and 0, as the host's reference tool) so the result
  * can be compared with a software decode frame for frame. */
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -38,24 +39,28 @@
 #include "VideoDecodeHdr.h"
 #include "h264.h"
 #include "hantro.h"
+#include "vdec.h"
 
 #define BUFFERS_MAX  17u
 #define STREAM_BYTES (2u * 1024u * 1024u)
 #define NAL_MAX      (1024u * 1024u)
 
-static _kernel_oserror err_open = { 0x821C0, "VideoDecode: the video block could not be opened" };
-static _kernel_oserror err_test = { 0x821C1, "VideoDecode: the test failed" };
+static _kernel_oserror err_open = { (int)(VDEC_ERROR_BASE + ENODEV), "VideoDecode: the video block could not be opened" };
+static _kernel_oserror err_test = { (int)(VDEC_ERROR_BASE + EIO), "VideoDecode: the test failed" };
+static _kernel_oserror err_swi  = { (int)(VDEC_ERROR_BASE + EINVAL), "VideoDecode: unknown SWI" };
 
 static bool        opened;
 static const char *open_failed;
 static uint64_t    n_frames, n_errors, us_engine;
 
-typedef struct {
-  void    *logical;
-  uint32_t phys, bytes;
-} dma_t;
+typedef vdec_dma_t dma_t;
 
-static bool dma_alloc(dma_t *d, uint32_t bytes)
+/* Every allocation, for munmap's question (vdec_dma_owns). */
+#define DMA_RECORDS 128u
+static vdec_dma_t        dma_records[DMA_RECORDS];
+static struct vdec_mutex dma_lock, engine_lock;
+
+bool vdec_dma_alloc(vdec_dma_t *d, uint32_t bytes)
 {
   void *log = NULL;
   long  phys = 0;
@@ -70,14 +75,106 @@ static bool dma_alloc(dma_t *d, uint32_t bytes)
   d->logical = log;
   d->phys = (uint32_t)phys;
   d->bytes = bytes;
+  vdec_mutex_lock(&dma_lock);
+  for (unsigned i = 0; i < DMA_RECORDS; i++)
+    if (dma_records[i].logical == NULL) {
+      dma_records[i] = *d;
+      break;
+    }
+  vdec_mutex_unlock(&dma_lock);
   return true;
 }
 
-static void dma_free(dma_t *d)
+void vdec_dma_free(vdec_dma_t *d)
 {
-  if (d->logical != NULL)
+  if (d->logical != NULL) {
+    vdec_mutex_lock(&dma_lock);
+    for (unsigned i = 0; i < DMA_RECORDS; i++)
+      if (dma_records[i].logical == d->logical)
+        memset(&dma_records[i], 0, sizeof dma_records[i]);
+    vdec_mutex_unlock(&dma_lock);
     (void)_swix(PCI_RAMFree, _IN(0), d->logical);
+  }
   memset(d, 0, sizeof *d);
+}
+
+bool vdec_dma_owns(uint64_t at, uint64_t bytes)
+{
+  bool yes = false;
+  vdec_mutex_lock(&dma_lock);
+  for (unsigned i = 0; i < DMA_RECORDS && !yes; i++) {
+    uint64_t b = (uint64_t)(uintptr_t)dma_records[i].logical;
+    yes = b != 0 && at >= b && at + bytes <= b + ((dma_records[i].bytes + 4095u) & ~4095u);
+  }
+  vdec_mutex_unlock(&dma_lock);
+  return yes;
+}
+
+static bool dma_alloc(dma_t *d, uint32_t bytes) { return vdec_dma_alloc(d, bytes); }
+static void dma_free(dma_t *d) { vdec_dma_free(d); }
+
+void vdec_mutex_lock(struct vdec_mutex *m)
+{
+  uint32_t c = 0;
+  if (__atomic_compare_exchange_n(&m->state, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    return;
+  if (c != 2)
+    c = __atomic_exchange_n(&m->state, 2u, __ATOMIC_ACQUIRE);
+  while (c != 0) {
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&m->state, 2L, 100000000L);
+    c = __atomic_exchange_n(&m->state, 2u, __ATOMIC_ACQUIRE);
+  }
+}
+
+void vdec_mutex_unlock(struct vdec_mutex *m)
+{
+  if (__atomic_fetch_sub(&m->state, 1u, __ATOMIC_RELEASE) != 1) {
+    __atomic_store_n(&m->state, 0u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&m->state, 1L);
+  }
+}
+
+/* The engine is opened by the first decode that wants it. */
+bool vdec_engine_ready(void)
+{
+  bool ok;
+  vdec_mutex_lock(&engine_lock);
+  if (!opened) {
+    open_failed = hantro_open();
+    opened = open_failed == NULL;
+  }
+  ok = opened;
+  vdec_mutex_unlock(&engine_lock);
+  return ok;
+}
+
+void vdec_engine_lock(void) { vdec_mutex_lock(&engine_lock); }
+void vdec_engine_unlock(void) { vdec_mutex_unlock(&engine_lock); }
+
+void vdec_count(uint32_t us, bool error)
+{
+  __atomic_add_fetch(&n_frames, 1u, __ATOMIC_RELAXED);
+  __atomic_add_fetch(&us_engine, us, __ATOMIC_RELAXED);
+  if (error)
+    __atomic_add_fetch(&n_errors, 1u, __ATOMIC_RELAXED);
+}
+
+/* The last few things worth saying, shown by *VDecInfo (a decode from a
+ * program has nowhere to print). */
+#define LOG_LINES 8u
+static char              log_lines[LOG_LINES][120];
+static unsigned          log_next;
+static struct vdec_mutex log_lock;
+
+void vdec_log(const char *fmt, ...)
+{
+  va_list a;
+  vdec_mutex_lock(&log_lock);
+  va_start(a, fmt);
+  vsnprintf(log_lines[log_next % LOG_LINES], sizeof log_lines[0], fmt, a);
+  va_end(a);
+  log_next++;
+  vdec_mutex_unlock(&log_lock);
 }
 
 static uint32_t crc_table[256];
@@ -205,8 +302,10 @@ static const char *decode_picture(test_t *t)
   for (unsigned i = 0; i < H264_DPB; i++)
     refs[i] = t->h.dpb[i].used ? t->buf[t->h.dpb[i].buffer].phys : 0u;
   memset((uint8_t *)t->stream.logical + t->stream_used, 0, 64);
+  vdec_engine_lock();
   r = hantro_h264_decode(&t->pic, &t->h, t->stream.phys, (uint32_t)t->stream_used,
                          t->buf[out].phys, refs, t->table.phys, t->table.logical, &status, &us);
+  vdec_engine_unlock();
   t->us_hw += us;
   us_engine += us;
   n_frames++;
@@ -276,13 +375,9 @@ static _kernel_oserror *test(const char *file, const char *crcfile, unsigned lim
   _kernel_oserror *oe;
   uint64_t    t0;
 
-  if (!opened) {
-    open_failed = hantro_open();
-    opened = open_failed == NULL;
-    if (!opened) {
-      printf("VideoDecode: %s\n", open_failed);
-      return &err_open;
-    }
+  if (!vdec_engine_ready()) {
+    printf("VideoDecode: %s\n", open_failed != NULL ? open_failed : "not open");
+    return &err_open;
   }
   if ((oe = _swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, file, &type, &length)) != NULL)
     return oe;
@@ -409,6 +504,9 @@ _kernel_oserror *vdec_command(const char *arg, int argc, int cmd_no, void *pw)
     if (e != NULL)
       printf("VideoDecode: %s\n", e);
     hantro_describe();
+    vdec_v4l2_describe();
+    for (unsigned i = log_next > LOG_LINES ? log_next - LOG_LINES : 0; i < log_next; i++)
+      printf("  %s\n", log_lines[i % LOG_LINES]);
     printf("  %llu frames decoded, %llu with errors, %llu us in the engine\n",
            (unsigned long long)n_frames, (unsigned long long)n_errors, (unsigned long long)us_engine);
     return NULL;
@@ -421,8 +519,9 @@ _kernel_oserror *vdec_init(const char *tail, int podule, void *pw)
 {
   (void)tail;
   (void)podule;
-  (void)pw;
   /* Nothing is touched until a decode asks (*VDecInfo only reads). */
+  hantro_irq_setup(pw);
+  vdec_v4l2_init(pw);
   return NULL;
 }
 
@@ -432,8 +531,30 @@ _kernel_oserror *vdec_final(int fatal, int podule, void *pw)
   (void)fatal;
   (void)podule;
   (void)pw;
+  vdec_v4l2_final();
   if (opened)
     hantro_close();
   opened = false;
   return NULL;
+}
+
+/* The SWIs: VideoDecode_V4L2 (14) only so far; errors the chunk plus
+ * Linux's errno, as the GPU drivers' DRM SWIs (CLib swi.c). */
+_kernel_oserror *vdec_swi(int swi_offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *vdec_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  static _kernel_oserror errors[128];
+  int ret;
+  (void)pw;
+  if (swi_offset != 14)
+    return &err_swi;
+  ret = vdec_v4l2_swi(r->r);
+  if (ret >= 0)
+    return NULL;
+  {
+    unsigned e = (unsigned)(-ret) & 127u;
+    errors[e].errnum = (int)(VDEC_ERROR_BASE + e);
+    snprintf(errors[e].errmess, sizeof errors[e].errmess, "VideoDecode: error %u", e);
+    return &errors[e];
+  }
 }

@@ -1,0 +1,1118 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* v4l2.c: /dev/video10, a V4L2 memory-to-memory stateful decoder
+ * (Doc.Plans.VideoDecode 3.4), for Linux programs (FFmpeg's h264_v4l2m2m,
+ * GStreamer's v4l2h264dec, mpv).  The interface is the published one, the
+ * kernel's "Memory-to-memory Stateful Video Decoder Interface"
+ * (Documentation/userspace-api/media/v4l/dev-decoder.rst) with the
+ * structures of linux/videodev2.h as AArch64 lays them out (each size and
+ * offset below was checked against that header with the cross compiler,
+ * 28/11/2026); the insides are ours.
+ *
+ * Single-planar: OUTPUT buffers take H.264 (Annex B, an access unit a
+ * buffer, as FFmpeg and GStreamer give them), CAPTURE buffers give NV12
+ * at the coded size (bytesperline the coded width; the visible rectangle
+ * from G_SELECTION).  Buffers are MMAP only, from PCI_RAMAlloc
+ * (contiguous, uncached, below 4 GB, reachable by every task); mmap's
+ * offset is a cookie the module's SWI turns into the buffer's address
+ * (CLib sys_memory.c drm_map).  Decoding is done in the caller's QBUF of
+ * an OUTPUT buffer, straight into a free CAPTURE buffer (zero copies), the
+ * engine's completion waited for on its interrupt; frames are given back
+ * in display order (by POC, holding back as many as the stream's
+ * max_num_reorder_frames).  Drain (V4L2_DEC_CMD_STOP) gives every waiting
+ * frame and marks the last V4L2_BUF_FLAG_LAST; DQBUF after it is EPIPE. */
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "h264.h"
+#include "hantro.h"
+#include "vdec.h"
+
+/* linux/videodev2.h's numbers (AArch64). */
+#define VIDIOC_QUERYCAP         0x80685600u
+#define VIDIOC_ENUM_FMT         0xC0405602u
+#define VIDIOC_G_FMT            0xC0D05604u
+#define VIDIOC_S_FMT            0xC0D05605u
+#define VIDIOC_REQBUFS          0xC0145608u
+#define VIDIOC_QUERYBUF         0xC0585609u
+#define VIDIOC_QBUF             0xC058560Fu
+#define VIDIOC_DQBUF            0xC0585611u
+#define VIDIOC_STREAMON         0x40045612u
+#define VIDIOC_STREAMOFF        0x40045613u
+#define VIDIOC_G_CTRL           0xC008561Bu
+#define VIDIOC_CROPCAP          0xC02C563Au
+#define VIDIOC_G_CROP           0xC014563Bu
+#define VIDIOC_TRY_FMT          0xC0D05640u
+#define VIDIOC_ENUM_FRAMESIZES  0xC02C564Au
+#define VIDIOC_DQEVENT          0x80885659u
+#define VIDIOC_SUBSCRIBE_EVENT  0x4020565Au
+#define VIDIOC_UNSUBSCRIBE_EVENT 0x4020565Bu
+#define VIDIOC_G_SELECTION      0xC040565Eu
+#define VIDIOC_S_SELECTION      0xC040565Fu
+#define VIDIOC_DECODER_CMD      0xC0485660u
+#define VIDIOC_TRY_DECODER_CMD  0xC0485661u
+
+#define CAP_VIDEO_M2M           0x00008000u
+#define CAP_STREAMING           0x04000000u
+#define CAP_DEVICE_CAPS         0x80000000u
+#define TYPE_CAPTURE            1u
+#define TYPE_OUTPUT             2u
+#define MEMORY_MMAP             1u
+#define FIELD_NONE              1u
+#define PIX_H264                0x34363248u
+#define PIX_NV12                0x3231564Eu
+#define FMT_FLAG_COMPRESSED     0x1u
+#define FMT_FLAG_DYN_RESOLUTION 0x8u
+#define BUF_MAPPED              0x1u
+#define BUF_QUEUED              0x2u
+#define BUF_DONE                0x4u
+#define BUF_KEYFRAME            0x8u
+#define BUF_PFRAME              0x10u
+#define BUF_BFRAME              0x20u
+#define BUF_ERROR               0x40u
+#define BUF_TIMESTAMP_COPY      0x4000u
+#define BUF_LAST                0x00100000u
+#define EVENT_EOS               2u
+#define EVENT_SOURCE_CHANGE     5u
+#define DEC_CMD_START           0u
+#define DEC_CMD_STOP            1u
+#define CID_MIN_BUFFERS_CAPTURE 0x00980927u
+#define BUFCAP_MMAP             0x1u
+
+#define EPOLLIN_   0x001u
+#define EPOLLPRI_  0x002u
+#define EPOLLOUT_  0x004u
+#define EPOLLERR_  0x008u
+#define EPOLLNVAL_ 0x020u
+#define EPOLLRDNORM_ 0x040u
+#define EPOLLWRNORM_ 0x100u
+
+#define FILES        8u
+#define OUT_MAX      8u
+#define OUT_COUNT    4u                /* OUTPUT buffers given, whatever is asked */
+#define OUT_BYTES    (512u * 1024u)    /* each OUTPUT buffer */
+#define CAP_MAX      24u
+#define CAP_EXTRA    3u                /* beyond the stream's needs, for the program */
+
+/* The structures, as videodev2.h lays them out on AArch64. */
+typedef struct {
+  uint32_t width, height, pixelformat, field, bytesperline, sizeimage, colorspace, priv;
+  uint32_t flags, ycbcr_enc, quantization, xfer_func;
+} pix_format_t;                                        /* 48 */
+typedef struct { uint32_t type, pad; union { pix_format_t pix; uint8_t raw[200]; } fmt; } format_t; /* 208 */
+typedef struct { uint32_t count, type, memory, capabilities; uint8_t flags, reserved[3]; } reqbufs_t; /* 20 */
+typedef struct {
+  uint32_t index, type, bytesused, flags, field, pad;
+  int64_t  tv_sec, tv_usec;                            /* 24 */
+  uint32_t timecode[4];                                /* 40 */
+  uint32_t sequence, memory;                           /* 56, 60 */
+  union { uint32_t offset; uint64_t userptr; int32_t fd; } m; /* 64 */
+  uint32_t length, reserved2, request_fd, pad2;        /* 72 */
+} buffer_t;                                            /* 88 */
+typedef struct { uint32_t index, type, flags; char description[32]; uint32_t pixelformat, mbus_code, reserved[3]; } fmtdesc_t; /* 64 */
+typedef struct { uint32_t type, id, flags, reserved[5]; } evsub_t;   /* 32 */
+typedef struct {
+  uint32_t type, pad;
+  union { uint32_t changes; uint8_t data[64]; } u;     /* 8 */
+  uint32_t pending, sequence;                          /* 72, 76 */
+  int64_t  ts_sec, ts_nsec;                            /* 80 */
+  uint32_t id, reserved[8];                            /* 96 */
+} event_t;                                             /* 136 */
+typedef struct { int32_t left, top; uint32_t width, height; } rect_t;
+typedef struct { uint32_t type, target, flags; rect_t r; uint32_t reserved[9]; } selection_t; /* 64 */
+typedef struct { uint32_t type; rect_t bounds, defrect; uint32_t num, den; } cropcap_t;      /* 44 */
+typedef struct { uint32_t type; rect_t c; } crop_t;                                           /* 20 */
+typedef struct { uint32_t cmd, flags; uint32_t data[16]; } deccmd_t;                          /* 72 */
+typedef struct { uint32_t id; int32_t value; } control_t;                                     /* 8 */
+typedef struct { uint32_t index, pixel_format, type; uint32_t v[6]; uint32_t reserved[2]; } frmsize_t; /* 44 */
+typedef struct {
+  char     driver[16], card[32], bus_info[32];
+  uint32_t version, capabilities, device_caps, reserved[3];
+} capability_t;                                        /* 104 */
+
+_Static_assert(sizeof(format_t) == 208, "v4l2_format");
+_Static_assert(sizeof(buffer_t) == 88, "v4l2_buffer");
+_Static_assert(offsetof(buffer_t, m) == 64, "v4l2_buffer.m");
+_Static_assert(sizeof(event_t) == 136, "v4l2_event");
+_Static_assert(sizeof(selection_t) == 64, "v4l2_selection");
+_Static_assert(sizeof(capability_t) == 104, "v4l2_capability");
+_Static_assert(sizeof(fmtdesc_t) == 64, "v4l2_fmtdesc");
+_Static_assert(sizeof(cropcap_t) == 44, "v4l2_cropcap");
+_Static_assert(sizeof(frmsize_t) == 44, "v4l2_frmsizeenum");
+
+enum { OB_APP, OB_QUEUED, OB_DONE };
+enum { CB_APP, CB_QUEUED, CB_WAITING, CB_READY };
+
+typedef struct {
+  vdec_dma_t mem;
+  int        state;
+  uint32_t   bytes, flags, sequence;
+  int64_t    tv_sec, tv_usec;
+} obuf_t;
+
+typedef struct {
+  vdec_dma_t mem;
+  int        state;
+  int32_t    poc;
+  uint32_t   idr, flags, sequence, order;
+  bool       empty;                       /* the drain's empty LAST buffer */
+  int64_t    tv_sec, tv_usec;
+} cbuf_t;
+
+typedef struct {
+  struct vdec_mutex lock;
+  bool       open;
+  obuf_t     out[OUT_MAX];
+  cbuf_t     cap[CAP_MAX];
+  unsigned   nout, ncap;
+  uint8_t    fifo[OUT_MAX];               /* OUTPUT buffers queued, oldest first */
+  unsigned   nfifo;
+  bool       out_on, cap_on, draining, last_pending, drained, eos_event, sub_eos;
+  uint32_t   out_seq, cap_seq, decoded;
+  h264_state_t h;
+  bool       have_sps;
+  uint32_t   mb_w, mb_h, crop_w, crop_h, reorder;
+  vdec_dma_t stream, table;
+  uint8_t    rbsp[512];
+  uint64_t   frames, errors, us_engine;
+} vfile_t;
+
+static vfile_t          *files[FILES];
+static struct vdec_mutex files_lock;
+static bool              registered;
+
+#define RDEV          ((10u & 0xFFu) | (81u << 8))   /* video4linux 81:10 */
+#define DEVICE_NAME   "video10"
+
+/* --- helpers ------------------------------------------------------------------ */
+
+static bool user_ok(uint64_t p, uint64_t n)
+{
+  unsigned long flags = 0;
+  if (n == 0)
+    return true;
+  if (p == 0 || p + n < p)
+    return false;
+  if (_swix(OS_ValidateAddress, _INR(0, 1) | _OUT(_FLAGS), (long)p, (long)(p + n), &flags) != NULL)
+    return false;
+  return (flags & _C) == 0;
+}
+
+static vfile_t *file_of(unsigned h)
+{
+  return h < FILES ? __atomic_load_n(&files[h], __ATOMIC_ACQUIRE) : NULL;
+}
+
+static void changed(void)
+{
+  (void)_swix(OS_Descriptor, _IN(0), 21L);
+}
+
+static void free_out(vfile_t *f)
+{
+  for (unsigned i = 0; i < f->nout; i++)
+    vdec_dma_free(&f->out[i].mem);
+  memset(f->out, 0, sizeof f->out);
+  f->nout = 0;
+  f->nfifo = 0;
+}
+
+static void free_cap(vfile_t *f)
+{
+  for (unsigned i = 0; i < f->ncap; i++)
+    vdec_dma_free(&f->cap[i].mem);
+  memset(f->cap, 0, sizeof f->cap);
+  f->ncap = 0;
+}
+
+static void reset_decoder(vfile_t *f)
+{
+  bool have = f->have_sps;
+  h264_state_t *h = &f->h;
+  /* Parameter sets are kept (a seek gives a new IDR, not always new sets);
+   * the pictures and order counts go. */
+  memset(h->dpb, 0, sizeof h->dpb);
+  h->prev_poc_msb = h->prev_poc_lsb = h->prev_frame_num = h->prev_frame_num_offset = 0;
+  f->have_sps = have;
+  for (unsigned i = 0; i < f->ncap; i++)
+    if (f->cap[i].state == CB_WAITING)
+      f->cap[i].state = CB_QUEUED;
+}
+
+static uint32_t sizeimage(const vfile_t *f)
+{
+  return f->mb_w * 16u * f->mb_h * 16u * 3u / 2u;
+}
+
+/* --- display order ------------------------------------------------------------- */
+
+/* Frames decoded and waiting: the earliest (IDR period, POC) made ready
+ * while more wait than the stream reorders by, or all when flushing. */
+static void bump(vfile_t *f, bool flush)
+{
+  for (;;) {
+    unsigned waiting = 0;
+    int      first = -1;
+    for (unsigned i = 0; i < f->ncap; i++)
+      if (f->cap[i].state == CB_WAITING) {
+        waiting++;
+        if (first < 0 || f->cap[i].idr < f->cap[first].idr ||
+            (f->cap[i].idr == f->cap[first].idr && f->cap[i].poc < f->cap[first].poc))
+          first = (int)i;
+      }
+    if (first < 0 || (!flush && waiting <= f->reorder))
+      return;
+    f->cap[first].state = CB_READY;
+    f->cap[first].sequence = f->cap_seq++;
+    f->cap[first].order = f->cap[first].sequence;
+  }
+}
+
+/* The drain's end: the last frame given is marked LAST, or, if every
+ * frame has gone already, an empty buffer is. */
+static void finish_drain(vfile_t *f)
+{
+  int last = -1;
+  bump(f, true);
+  for (unsigned i = 0; i < f->ncap; i++)
+    if (f->cap[i].state == CB_READY && (last < 0 || f->cap[i].order > f->cap[last].order))
+      last = (int)i;
+  if (last >= 0) {
+    f->cap[last].flags |= BUF_LAST;
+    f->last_pending = false;
+  } else {
+    f->last_pending = true;
+    for (unsigned i = 0; i < f->ncap && f->last_pending; i++)
+      if (f->cap[i].state == CB_QUEUED && !h264_buffer_held(&f->h, (int)i)) {
+        f->cap[i].state = CB_READY;
+        f->cap[i].flags = BUF_LAST;
+        f->cap[i].empty = true;
+        f->cap[i].sequence = f->cap_seq++;
+        f->cap[i].order = f->cap[i].sequence;
+        f->last_pending = false;
+      }
+  }
+  f->eos_event = f->sub_eos;
+}
+
+/* --- decoding ------------------------------------------------------------------- */
+
+typedef struct {
+  size_t at, start, len;
+} nal_t;
+
+static bool next_nal(const uint8_t *data, size_t length, nal_t *n)
+{
+  size_t i = n->at;
+  while (i + 3 <= length && !(data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1))
+    i++;
+  if (i + 3 > length)
+    return false;
+  n->start = i + 3;
+  i = n->start;
+  while (i + 3 <= length && !(data[i] == 0 && data[i + 1] == 0 && (data[i + 2] == 1 || data[i + 2] == 0)))
+    i++;
+  if (i + 3 > length)
+    i = length;
+  n->len = i - n->start;
+  n->at = i;
+  return true;
+}
+
+static int free_capture(vfile_t *f)
+{
+  for (unsigned i = 0; i < f->ncap; i++)
+    if (f->cap[i].state == CB_QUEUED && !h264_buffer_held(&f->h, (int)i))
+      return (int)i;
+  return -1;
+}
+
+/* One picture, its slices in the stream buffer, into a free CAPTURE
+ * buffer.  0, or -errno. */
+static int decode_one(vfile_t *f, const h264_slice_t *first, size_t used, const obuf_t *ob)
+{
+  h264_picture_t pic;
+  const char    *e;
+  uint32_t       refs[H264_DPB], status = 0, us = 0;
+  int            c, r;
+  cbuf_t        *cb;
+
+  if ((e = h264_prepare(&f->h, first, &pic)) != NULL) {
+    vdec_log("VideoDecode: /dev/video10: %s", e);
+    return -EINVAL;
+  }
+  if (pic.sps->mb_width != f->mb_w || pic.sps->mb_height != f->mb_h) {
+    vdec_log("VideoDecode: /dev/video10: the picture size changed (not yet supported)");
+    return -EINVAL;
+  }
+  if ((c = free_capture(f)) < 0)
+    return -EAGAIN;
+  for (unsigned i = 0; i < H264_DPB; i++)
+    refs[i] = f->h.dpb[i].used && f->h.dpb[i].buffer >= 0 && (unsigned)f->h.dpb[i].buffer < f->ncap
+              ? f->cap[f->h.dpb[i].buffer].mem.phys : 0u;
+  memset((uint8_t *)f->stream.logical + used, 0, 64);
+  vdec_engine_lock();
+  r = hantro_h264_decode(&pic, &f->h, f->stream.phys, (uint32_t)used, f->cap[c].mem.phys, refs,
+                         f->table.phys, f->table.logical, &status, &us);
+  vdec_engine_unlock();
+  f->frames++;
+  f->us_engine += us;
+  vdec_count(us, r != 0);
+  cb = &f->cap[c];
+  cb->state = CB_WAITING;
+  cb->empty = false;
+  cb->poc = pic.poc;
+  cb->idr = f->h.idr_count;
+  cb->flags = (first->idr ? BUF_KEYFRAME : first->slice_type == 1 ? BUF_BFRAME : BUF_PFRAME) |
+              BUF_TIMESTAMP_COPY | (r != 0 ? BUF_ERROR : 0u);
+  cb->tv_sec = ob->tv_sec;
+  cb->tv_usec = ob->tv_usec;
+  if (r != 0) {
+    f->errors++;
+    vdec_log("VideoDecode: /dev/video10: the engine %s (status &%08X)",
+             r == 2 ? "timed out" : "reported an error", (unsigned)status);
+  }
+  (void)h264_finish(&f->h, &pic, c);
+  f->decoded++;
+  return 0;
+}
+
+/* The pictures in OUTPUT buffer b: parameter sets parsed; then, if
+ * want_decode and enough CAPTURE buffers are free, each picture decoded.
+ * Returns 0 (done), -EAGAIN (wait for CAPTURE buffers) or -errno. */
+static int process(vfile_t *f, obuf_t *ob, bool want_decode)
+{
+  const uint8_t *data = ob->mem.logical;
+  nal_t          n = { 0, 0, 0 };
+  unsigned       pictures = 0, free_caps = 0;
+  h264_slice_t   first, sl;
+  size_t         used = 0;
+  bool           have = false;
+  int            r;
+
+  /* Pass 1: parameter sets, and how many pictures. */
+  while (next_nal(data, ob->bytes, &n)) {
+    uint8_t kind = data[n.start] & 0x1Fu;
+    size_t  k;
+    if (n.len == 0)
+      continue;
+    k = h264_rbsp(data + n.start, n.len < sizeof f->rbsp ? n.len : sizeof f->rbsp, f->rbsp, sizeof f->rbsp);
+    if (kind == 7 && h264_parse_sps(&f->h, f->rbsp, k) == NULL) {
+      const h264_sps_t *s = NULL;
+      for (unsigned i = 0; i < H264_MAX_SPS; i++)
+        if (f->h.sps[i].valid) {
+          s = &f->h.sps[i];
+          break;
+        }
+      if (s != NULL && !f->have_sps) {
+        f->have_sps = true;
+        f->mb_w = s->mb_width;
+        f->mb_h = s->mb_height;
+        f->crop_w = s->mb_width * 16u - s->crop_left - s->crop_right;
+        f->crop_h = s->mb_height * 16u - s->crop_top - s->crop_bottom;
+        f->reorder = s->max_num_reorder_frames;
+      }
+    } else if (kind == 8)
+      (void)h264_parse_pps(&f->h, f->rbsp, k);
+    else if ((kind == 1 || kind == 5) && h264_parse_slice(&f->h, f->rbsp, k, data[n.start], &sl) == NULL &&
+             sl.first_mb == 0)
+      pictures++;
+  }
+  if (!want_decode || pictures == 0)
+    return pictures == 0 ? 0 : -EAGAIN;
+  for (unsigned i = 0; i < f->ncap; i++)
+    free_caps += f->cap[i].state == CB_QUEUED && !h264_buffer_held(&f->h, (int)i);
+  if (free_caps < pictures)
+    return -EAGAIN;
+  /* Pass 2: the slices of each picture into the stream buffer. */
+  n.at = 0;
+  while (next_nal(data, ob->bytes, &n)) {
+    uint8_t kind = data[n.start] & 0x1Fu;
+    size_t  k;
+    if (n.len == 0 || (kind != 1 && kind != 5))
+      continue;
+    k = h264_rbsp(data + n.start, n.len < sizeof f->rbsp ? n.len : sizeof f->rbsp, f->rbsp, sizeof f->rbsp);
+    if (h264_parse_slice(&f->h, f->rbsp, k, data[n.start], &sl) != NULL)
+      return -EINVAL;
+    if (sl.first_mb == 0 && have) {
+      if ((r = decode_one(f, &first, used, ob)) != 0)
+        return r;
+      used = 0;
+      have = false;
+    }
+    if (!have) {
+      first = sl;
+      have = true;
+    }
+    if (used + n.len + 3 + 64 > f->stream.bytes)
+      return -ENOSPC;
+    memcpy((uint8_t *)f->stream.logical + used, "\0\0\1", 3);
+    memcpy((uint8_t *)f->stream.logical + used + 3, data + n.start, n.len);
+    used += n.len + 3;
+  }
+  if (have && (r = decode_one(f, &first, used, ob)) != 0)
+    return r;
+  return 0;
+}
+
+/* Whatever can be done now: OUTPUT buffers in order while CAPTURE buffers
+ * allow; frames made ready; the drain finished when everything is in. */
+static void pump(vfile_t *f)
+{
+  while (f->nfifo > 0) {
+    obuf_t *ob = &f->out[f->fifo[0]];
+    bool    can = f->cap_on && f->ncap > 0 && f->have_sps;
+    int     r = process(f, ob, can);
+    if (r == -EAGAIN && !can && !f->have_sps)
+      r = 0;                                   /* nothing decodable in it yet: skipped */
+    if (r == -EAGAIN)
+      break;
+    if (r < 0)
+      ob->flags |= BUF_ERROR;
+    ob->state = OB_DONE;
+    memmove(f->fifo, f->fifo + 1, --f->nfifo);
+    bump(f, false);
+  }
+  if (f->draining && f->nfifo == 0 && !f->drained)
+    finish_drain(f);
+  changed();
+}
+
+/* --- the ioctls ------------------------------------------------------------------- */
+
+static void fill_pix(const vfile_t *f, uint32_t type, pix_format_t *p)
+{
+  memset(p, 0, sizeof *p);
+  p->field = FIELD_NONE;
+  if (type == TYPE_OUTPUT) {
+    p->pixelformat = PIX_H264;
+    p->width = f->mb_w * 16u;
+    p->height = f->mb_h * 16u;
+    p->sizeimage = f->nout > 0 ? f->out[0].mem.bytes : OUT_BYTES;
+  } else {
+    p->pixelformat = PIX_NV12;
+    p->width = f->mb_w * 16u;
+    p->height = f->mb_h * 16u;
+    p->bytesperline = p->width;
+    p->sizeimage = sizeimage(f);
+    p->colorspace = 8;                         /* V4L2_COLORSPACE_REC709 */
+  }
+}
+
+static void buffer_out(const vfile_t *f, uint32_t type, unsigned i, buffer_t *b)
+{
+  memset(b, 0, sizeof *b);
+  b->index = i;
+  b->type = type;
+  b->memory = MEMORY_MMAP;
+  b->field = FIELD_NONE;
+  if (type == TYPE_OUTPUT) {
+    const obuf_t *o = &f->out[i];
+    b->bytesused = o->bytes;
+    b->flags = BUF_MAPPED | (o->state == OB_QUEUED ? BUF_QUEUED : 0u) |
+               (o->state == OB_DONE ? BUF_DONE : 0u) | (o->flags & BUF_ERROR) | BUF_TIMESTAMP_COPY;
+    b->tv_sec = o->tv_sec;
+    b->tv_usec = o->tv_usec;
+    b->sequence = o->sequence;
+    b->m.offset = (0u << 24) | (i << 16);
+    b->length = o->mem.bytes;
+  } else {
+    const cbuf_t *c = &f->cap[i];
+    b->bytesused = c->empty ? 0u : sizeimage(f);
+    b->flags = BUF_MAPPED | (c->state == CB_QUEUED || c->state == CB_WAITING ? BUF_QUEUED : 0u) |
+               (c->state == CB_READY ? BUF_DONE : 0u) | c->flags;
+    b->tv_sec = c->tv_sec;
+    b->tv_usec = c->tv_usec;
+    b->sequence = c->sequence;
+    b->m.offset = (1u << 24) | (i << 16);
+    b->length = c->mem.bytes;
+  }
+}
+
+static int reqbufs(vfile_t *f, reqbufs_t *q)
+{
+  if (q->memory != MEMORY_MMAP)
+    return -EINVAL;
+  q->capabilities = BUFCAP_MMAP;
+  if (q->type == TYPE_OUTPUT) {
+    if (f->out_on && q->count != 0)
+      return -EBUSY;
+    free_out(f);
+    if (q->count == 0)
+      return 0;
+    for (unsigned i = 0; i < OUT_COUNT && i < q->count; i++) {
+      if (!vdec_dma_alloc(&f->out[i].mem, OUT_BYTES))
+        break;
+      f->nout++;
+    }
+    q->count = f->nout;
+    return f->nout > 0 ? 0 : -ENOMEM;
+  }
+  if (q->type == TYPE_CAPTURE) {
+    unsigned want, need;
+    uint32_t bytes;
+    if (f->cap_on && q->count != 0)
+      return -EBUSY;
+    free_cap(f);
+    for (unsigned i = 0; i < H264_DPB; i++)
+      f->h.dpb[i].used = false;
+    if (q->count == 0)
+      return 0;
+    if (!f->have_sps)
+      return -EINVAL;                          /* no size yet: an OUTPUT buffer first */
+    need = f->h.sps[0].valid ? f->h.sps[0].max_num_ref_frames + f->reorder + 2u : 6u;
+    for (unsigned i = 0; i < H264_MAX_SPS; i++)
+      if (f->h.sps[i].valid) {
+        need = f->h.sps[i].max_num_ref_frames + f->reorder + 2u;
+        break;
+      }
+    /* What the stream needs and a few for the program, whatever it asks:
+     * the pool (PCI_RAMAlloc's, 32 MB) is shared. */
+    want = need + CAP_EXTRA;
+    if (want > CAP_MAX)
+      want = CAP_MAX;
+    bytes = (HANTRO_H264_BUFFER_BYTES(f->mb_w * f->mb_h) + 4095u) & ~4095u;
+    for (unsigned i = 0; i < want; i++) {
+      if (!vdec_dma_alloc(&f->cap[i].mem, bytes))
+        break;
+      f->ncap++;
+    }
+    if (f->ncap < need) {
+      vdec_log("VideoDecode: /dev/video10: only %u frame buffers of %u bytes (%u needed)", f->ncap,
+               (unsigned)bytes, need);
+      free_cap(f);
+      return -ENOMEM;
+    }
+    q->count = f->ncap;
+    return 0;
+  }
+  return -EINVAL;
+}
+
+static int qbuf(vfile_t *f, buffer_t *b)
+{
+  if (b->memory != MEMORY_MMAP)
+    return -EINVAL;
+  if (b->type == TYPE_OUTPUT) {
+    obuf_t *o;
+    if (b->index >= f->nout)
+      return -EINVAL;
+    o = &f->out[b->index];
+    if (o->state == OB_QUEUED || b->bytesused > o->mem.bytes)
+      return -EINVAL;
+    o->bytes = b->bytesused;
+    o->tv_sec = b->tv_sec;
+    o->tv_usec = b->tv_usec;
+    o->flags = 0;
+    o->sequence = f->out_seq++;
+    if (o->bytes == 0) {                       /* the old way to ask for a drain */
+      o->state = OB_DONE;
+      f->draining = true;
+      pump(f);
+      return 0;
+    }
+    o->state = OB_QUEUED;
+    f->fifo[f->nfifo++] = (uint8_t)b->index;
+    if (f->out_on)
+      pump(f);
+    buffer_out(f, b->type, b->index, b);
+    return 0;
+  }
+  if (b->type == TYPE_CAPTURE) {
+    cbuf_t *c;
+    if (b->index >= f->ncap)
+      return -EINVAL;
+    c = &f->cap[b->index];
+    if (c->state != CB_APP)
+      return -EINVAL;
+    c->state = CB_QUEUED;
+    c->flags = 0;
+    c->poc = 0;
+    c->empty = false;
+    if (f->last_pending && f->draining)
+      finish_drain(f);
+    else if (f->out_on)
+      pump(f);
+    buffer_out(f, b->type, b->index, b);
+    return 0;
+  }
+  return -EINVAL;
+}
+
+static int dqbuf(vfile_t *f, buffer_t *b)
+{
+  if (b->type == TYPE_OUTPUT) {
+    for (unsigned i = 0; i < f->nout; i++)
+      if (f->out[i].state == OB_DONE) {
+        f->out[i].state = OB_APP;
+        buffer_out(f, TYPE_OUTPUT, i, b);
+        b->flags &= ~BUF_DONE;
+        changed();
+        return 0;
+      }
+    return -EAGAIN;
+  }
+  if (b->type == TYPE_CAPTURE) {
+    int first = -1;
+    if (f->drained)
+      return -EPIPE;
+    for (unsigned i = 0; i < f->ncap; i++)
+      if (f->cap[i].state == CB_READY && (first < 0 || f->cap[i].order < f->cap[first].order))
+        first = (int)i;
+    if (first < 0)
+      return -EAGAIN;
+    buffer_out(f, TYPE_CAPTURE, (unsigned)first, b);
+    b->flags &= ~BUF_DONE;
+    if ((f->cap[first].flags & BUF_LAST) != 0)
+      f->drained = true;
+    f->cap[first].state = CB_APP;
+    changed();
+    return 0;
+  }
+  return -EINVAL;
+}
+
+static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
+{
+  switch (request) {
+    case VIDIOC_QUERYCAP: {
+      capability_t *c = arg;
+      memset(c, 0, sizeof *c);
+      strcpy(c->driver, "riscos-vdec");
+      strcpy(c->card, "RK3399 VPU (VDPU2)");
+      strcpy(c->bus_info, "platform:ff650000.video-codec");
+      c->version = (6u << 16) | (12u << 8);
+      c->device_caps = CAP_VIDEO_M2M | CAP_STREAMING;
+      c->capabilities = c->device_caps | CAP_DEVICE_CAPS;
+      return 0;
+    }
+    case VIDIOC_ENUM_FMT: {
+      fmtdesc_t *d = arg;
+      uint32_t   type = d->type, index = d->index;
+      if (index != 0 || (type != TYPE_OUTPUT && type != TYPE_CAPTURE))
+        return -EINVAL;
+      memset(d, 0, sizeof *d);
+      d->index = index;
+      d->type = type;
+      if (type == TYPE_OUTPUT) {
+        d->pixelformat = PIX_H264;
+        d->flags = FMT_FLAG_COMPRESSED | FMT_FLAG_DYN_RESOLUTION;
+        strcpy(d->description, "H.264");
+      } else {
+        d->pixelformat = PIX_NV12;
+        strcpy(d->description, "Y/UV 4:2:0");
+      }
+      return 0;
+    }
+    case VIDIOC_G_FMT: {
+      format_t *m = arg;
+      if (m->type != TYPE_OUTPUT && m->type != TYPE_CAPTURE)
+        return -EINVAL;
+      fill_pix(f, m->type, &m->fmt.pix);
+      return 0;
+    }
+    case VIDIOC_S_FMT:
+    case VIDIOC_TRY_FMT: {
+      format_t *m = arg;
+      if (m->type == TYPE_OUTPUT) {
+        if (m->fmt.pix.pixelformat != PIX_H264)
+          return -EINVAL;
+        if (request == VIDIOC_S_FMT && !f->have_sps && m->fmt.pix.width != 0) {
+          f->mb_w = (m->fmt.pix.width + 15u) / 16u;
+          f->mb_h = (m->fmt.pix.height + 15u) / 16u;
+        }
+        fill_pix(f, TYPE_OUTPUT, &m->fmt.pix);
+        m->fmt.pix.width = f->mb_w * 16u;
+        m->fmt.pix.height = f->mb_h * 16u;
+        return 0;
+      }
+      if (m->type == TYPE_CAPTURE) {
+        if (m->fmt.pix.pixelformat != PIX_NV12)
+          return -EINVAL;
+        fill_pix(f, TYPE_CAPTURE, &m->fmt.pix);
+        return 0;
+      }
+      return -EINVAL;
+    }
+    case VIDIOC_REQBUFS:
+      return reqbufs(f, arg);
+    case VIDIOC_QUERYBUF: {
+      buffer_t *b = arg;
+      if (b->type == TYPE_OUTPUT ? b->index >= f->nout : b->type == TYPE_CAPTURE ? b->index >= f->ncap : true)
+        return -EINVAL;
+      buffer_out(f, b->type, b->index, b);
+      return 0;
+    }
+    case VIDIOC_QBUF:
+      return qbuf(f, arg);
+    case VIDIOC_DQBUF:
+      return dqbuf(f, arg);
+    case VIDIOC_STREAMON: {
+      uint32_t type = *(uint32_t *)arg;
+      if (type == TYPE_OUTPUT)
+        f->out_on = true;
+      else if (type == TYPE_CAPTURE) {
+        f->cap_on = true;
+        f->drained = false;
+      } else
+        return -EINVAL;
+      pump(f);
+      return 0;
+    }
+    case VIDIOC_STREAMOFF: {
+      uint32_t type = *(uint32_t *)arg;
+      if (type == TYPE_OUTPUT) {
+        f->out_on = false;
+        for (unsigned i = 0; i < f->nout; i++)
+          f->out[i].state = OB_APP;
+        f->nfifo = 0;
+        f->draining = f->drained = f->last_pending = false;
+        reset_decoder(f);
+      } else if (type == TYPE_CAPTURE) {
+        f->cap_on = false;
+        for (unsigned i = 0; i < f->ncap; i++)
+          f->cap[i].state = CB_APP;
+        for (unsigned i = 0; i < H264_DPB; i++)
+          f->h.dpb[i].used = false;
+        f->drained = f->last_pending = false;
+      } else
+        return -EINVAL;
+      changed();
+      return 0;
+    }
+    case VIDIOC_G_CTRL: {
+      control_t *c = arg;
+      if (c->id != CID_MIN_BUFFERS_CAPTURE)
+        return -EINVAL;
+      c->value = 0;
+      for (unsigned i = 0; i < H264_MAX_SPS; i++)
+        if (f->h.sps[i].valid) {
+          c->value = (int32_t)(f->h.sps[i].max_num_ref_frames + f->reorder + 2u);
+          break;
+        }
+      return 0;
+    }
+    case VIDIOC_G_SELECTION: {
+      selection_t *s = arg;
+      if (s->type != TYPE_CAPTURE)
+        return -EINVAL;
+      memset(&s->r, 0, sizeof s->r);
+      s->r.width = f->crop_w ? f->crop_w : f->mb_w * 16u;
+      s->r.height = f->crop_h ? f->crop_h : f->mb_h * 16u;
+      if (s->target == 2 || s->target == 0x102) {   /* CROP_BOUNDS, COMPOSE_BOUNDS: the coded size */
+        s->r.width = f->mb_w * 16u;
+        s->r.height = f->mb_h * 16u;
+      }
+      return 0;
+    }
+    case VIDIOC_S_SELECTION: {
+      selection_t *s = arg;
+      if (s->type != TYPE_CAPTURE)
+        return -EINVAL;
+      memset(&s->r, 0, sizeof s->r);
+      s->r.width = f->crop_w ? f->crop_w : f->mb_w * 16u;
+      s->r.height = f->crop_h ? f->crop_h : f->mb_h * 16u;
+      return 0;
+    }
+    case VIDIOC_CROPCAP: {
+      cropcap_t *c = arg;
+      if (c->type != TYPE_CAPTURE)
+        return -EINVAL;
+      memset(&c->bounds, 0, sizeof c->bounds * 2);
+      c->bounds.width = f->mb_w * 16u;
+      c->bounds.height = f->mb_h * 16u;
+      c->defrect.width = f->crop_w;
+      c->defrect.height = f->crop_h;
+      c->num = c->den = 1;
+      return 0;
+    }
+    case VIDIOC_G_CROP: {
+      crop_t *c = arg;
+      if (c->type != TYPE_CAPTURE)
+        return -EINVAL;
+      memset(&c->c, 0, sizeof c->c);
+      c->c.width = f->crop_w;
+      c->c.height = f->crop_h;
+      return 0;
+    }
+    case VIDIOC_ENUM_FRAMESIZES: {
+      frmsize_t *s = arg;
+      if (s->index != 0 || (s->pixel_format != PIX_H264 && s->pixel_format != PIX_NV12))
+        return -EINVAL;
+      s->type = 3;                             /* V4L2_FRMSIZE_TYPE_STEPWISE */
+      s->v[0] = 48;                            /* min_width */
+      s->v[1] = 1920;                          /* max_width */
+      s->v[2] = 16;
+      s->v[3] = 48;
+      s->v[4] = 1088;
+      s->v[5] = 16;
+      return 0;
+    }
+    case VIDIOC_SUBSCRIBE_EVENT:
+    case VIDIOC_UNSUBSCRIBE_EVENT: {
+      evsub_t *s = arg;
+      if (s->type != EVENT_EOS && s->type != EVENT_SOURCE_CHANGE && s->type != 0)
+        return -EINVAL;
+      if (s->type == EVENT_EOS)
+        f->sub_eos = request == VIDIOC_SUBSCRIBE_EVENT;
+      return 0;
+    }
+    case VIDIOC_DQEVENT: {
+      event_t *e = arg;
+      if (!f->eos_event)
+        return -ENOENT;
+      memset(e, 0, sizeof *e);
+      e->type = EVENT_EOS;
+      f->eos_event = false;
+      changed();
+      return 0;
+    }
+    case VIDIOC_DECODER_CMD:
+    case VIDIOC_TRY_DECODER_CMD: {
+      deccmd_t *c = arg;
+      if (c->cmd != DEC_CMD_START && c->cmd != DEC_CMD_STOP)
+        return -EINVAL;
+      c->flags = 0;
+      if (request == VIDIOC_TRY_DECODER_CMD)
+        return 0;
+      if (c->cmd == DEC_CMD_STOP) {
+        f->draining = true;
+        f->drained = false;
+        pump(f);
+      } else {
+        f->draining = f->drained = f->last_pending = false;
+        pump(f);
+      }
+      return 0;
+    }
+    default:
+      return -ENOTTY;
+  }
+}
+
+/* The ioctl from CLib (VideoDecode_V4L2 reason 0): the block copied in and
+ * out by the request's direction and size, as the kernel's does. */
+static int ioctl_user(unsigned h, uint32_t request, uint64_t arg)
+{
+  uint8_t  block[256];
+  uint32_t size = (request >> 16) & 0x3FFFu, dir = request >> 30;
+  vfile_t *f = file_of(h);
+  int      ret;
+
+  if (f == NULL)
+    return -EBADF;
+  if (((request >> 8) & 0xFFu) != 'V')
+    return -ENOTTY;
+  if (size > sizeof block)
+    return -EINVAL;
+  if (size != 0 && !user_ok(arg, size))
+    return -EFAULT;
+  memset(block, 0, sizeof block);
+  if ((dir & 1u) != 0)                          /* _IOC_WRITE */
+    memcpy(block, (const void *)(uintptr_t)arg, size);
+  vdec_mutex_lock(&f->lock);
+  ret = do_ioctl(f, request, block);
+  vdec_mutex_unlock(&f->lock);
+  if ((dir & 2u) != 0 && ret == 0)              /* _IOC_READ */
+    memcpy((void *)(uintptr_t)arg, block, size);
+  return ret;
+}
+
+/* --- the descriptor source ---------------------------------------------------------- */
+
+static uint32_t v4l2_ready(unsigned handle, void *ws)
+{
+  vfile_t *f = file_of(handle);
+  uint32_t r = 0;
+  (void)ws;
+  if (f == NULL)
+    return EPOLLNVAL_;
+  vdec_mutex_lock(&f->lock);
+  for (unsigned i = 0; i < f->ncap; i++)
+    if (f->cap[i].state == CB_READY)
+      r |= EPOLLIN_ | EPOLLRDNORM_;
+  if (f->drained)
+    r |= EPOLLIN_ | EPOLLRDNORM_;
+  if (f->nout > 0) {
+    bool room = f->nfifo < f->nout;
+    for (unsigned i = 0; i < f->nout; i++)
+      room = room || f->out[i].state != OB_QUEUED;
+    if (room)
+      r |= EPOLLOUT_ | EPOLLWRNORM_;
+  }
+  if (f->eos_event)
+    r |= EPOLLPRI_;
+  vdec_mutex_unlock(&f->lock);
+  return r;
+}
+
+static void v4l2_release(unsigned handle, void *ws)
+{
+  vfile_t *f;
+  (void)ws;
+  if (handle >= FILES)
+    return;
+  vdec_mutex_lock(&files_lock);
+  f = files[handle];
+  files[handle] = NULL;
+  vdec_mutex_unlock(&files_lock);
+  if (f == NULL)
+    return;
+  free_out(f);
+  free_cap(f);
+  vdec_dma_free(&f->stream);
+  vdec_dma_free(&f->table);
+  free(f);
+}
+
+static _kernel_oserror *v4l2_rw(unsigned handle, bool write, void *buffer, uint64_t length,
+                                uint64_t *done, void *ws)
+{
+  static _kernel_oserror inval = { (int)(VDEC_ERROR_BASE + EINVAL), "VideoDecode: read and write are not V4L2 streaming I/O" };
+  (void)handle;
+  (void)write;
+  (void)buffer;
+  (void)length;
+  (void)ws;
+  *done = 0;
+  return &inval;
+}
+
+static _kernel_oserror *v4l2_open(unsigned flags, void *ws, unsigned *handle)
+{
+  static _kernel_oserror full = { (int)(VDEC_ERROR_BASE + EBUSY), "VideoDecode: every decoder is in use" };
+  static _kernel_oserror nomem = { (int)(VDEC_ERROR_BASE + ENOMEM), "VideoDecode: out of memory" };
+  static _kernel_oserror nodev = { (int)(VDEC_ERROR_BASE + ENODEV), "VideoDecode: the video block is not available" };
+  vfile_t *f;
+  (void)flags;
+  (void)ws;
+  if (!vdec_engine_ready())
+    return &nodev;
+  if ((f = calloc(1, sizeof *f)) == NULL)
+    return &nomem;
+  if (!vdec_dma_alloc(&f->stream, 2u * 1024u * 1024u) || !vdec_dma_alloc(&f->table, 4096u)) {
+    vdec_dma_free(&f->stream);
+    vdec_dma_free(&f->table);
+    free(f);
+    return &nomem;
+  }
+  memset(f->table.logical, 0, 4096u);
+  f->mb_w = 80;                                 /* until a stream says: 1280x720 */
+  f->mb_h = 45;
+  f->open = true;
+  vdec_mutex_lock(&files_lock);
+  for (unsigned i = 0; i < FILES; i++)
+    if (files[i] == NULL) {
+      __atomic_store_n(&files[i], f, __ATOMIC_RELEASE);
+      vdec_mutex_unlock(&files_lock);
+      *handle = i;
+      return NULL;
+    }
+  vdec_mutex_unlock(&files_lock);
+  vdec_dma_free(&f->stream);
+  vdec_dma_free(&f->table);
+  free(f);
+  return &full;
+}
+
+/* VideoDecode_V4L2 (&821CE): 0 ioctl (R1 handle, R2 request, R3 block);
+ * 1 map (R1 handle, R2 mmap's offset, R3 length -> R0 the buffer's
+ * address); 3 whether R1, R2 bytes, is one of the buffers (for munmap).
+ * Returns 0 or -errno. */
+int vdec_v4l2_swi(long *r)
+{
+  switch (r[0]) {
+    case 0:
+      return ioctl_user((unsigned)r[1], (uint32_t)r[2], (uint64_t)r[3]);
+    case 1: {
+      vfile_t   *f = file_of((unsigned)r[1]);
+      uint32_t   cookie = (uint32_t)r[2], i = (cookie >> 16) & 0xFFu;
+      vdec_dma_t *m = NULL;
+      if (f == NULL)
+        return -EBADF;
+      vdec_mutex_lock(&f->lock);
+      if ((cookie & 0xFFFFu) == 0 && (cookie >> 24) == 0 && i < f->nout)
+        m = &f->out[i].mem;
+      else if ((cookie & 0xFFFFu) == 0 && (cookie >> 24) == 1 && i < f->ncap)
+        m = &f->cap[i].mem;
+      if (m != NULL && (uint64_t)r[3] <= m->bytes)
+        r[0] = (long)(uintptr_t)m->logical;
+      else
+        m = NULL;
+      vdec_mutex_unlock(&f->lock);
+      return m != NULL ? 0 : -EINVAL;
+    }
+    case 3:
+      r[0] = vdec_dma_owns((uint64_t)r[1], (uint64_t)r[2]);
+      return 0;
+    default:
+      return -EINVAL;
+  }
+}
+
+void vdec_v4l2_init(void *pw)
+{
+  _kernel_oserror *e;
+  e = _swix(OS_Descriptor, _INR(0, 7), 20L, 0L, (long)FILES, v4l2_ready, pw, v4l2_release,
+            (long)VDEC_CHUNK, v4l2_rw);
+  if (e != NULL) {
+    vdec_log("VideoDecode: the kernel refused the V4L2 device as a source (OS_Descriptor 20): %s",
+             e->errmess);
+    return;
+  }
+  e = _swix(OS_Descriptor, _INR(0, 5), 31L, (long)VDEC_CHUNK, DEVICE_NAME, v4l2_open, pw, (long)RDEV);
+  if (e != NULL) {
+    vdec_log("VideoDecode: /dev/" DEVICE_NAME " not made (OS_Descriptor 31): %s", e->errmess);
+    (void)_swix(OS_Descriptor, _INR(0, 3), 20L, (long)VDEC_CHUNK, 0L, 0L);
+    return;
+  }
+  registered = true;
+}
+
+void vdec_v4l2_final(void)
+{
+  if (registered)
+    (void)_swix(OS_Descriptor, _INR(0, 3), 20L, (long)VDEC_CHUNK, 0L, 0L);
+  registered = false;
+  for (unsigned i = 0; i < FILES; i++)
+    v4l2_release(i, NULL);
+}
+
+void vdec_v4l2_describe(void)
+{
+  unsigned open = 0;
+  for (unsigned i = 0; i < FILES; i++)
+    open += file_of(i) != NULL;
+  printf("  /dev/" DEVICE_NAME ": %s; %u open\n", registered ? "made" : "not made", open);
+  for (unsigned i = 0; i < FILES; i++) {
+    vfile_t *f = file_of(i);
+    if (f != NULL)
+      printf("    %u: %ux%u, %u OUTPUT and %u CAPTURE buffers, %llu frames (%llu errors), %llu us "
+             "in the engine\n", i, (unsigned)f->mb_w * 16u, (unsigned)f->mb_h * 16u, f->nout, f->ncap,
+             (unsigned long long)f->frames, (unsigned long long)f->errors,
+             (unsigned long long)f->us_engine);
+  }
+}

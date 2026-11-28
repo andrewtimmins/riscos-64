@@ -340,6 +340,11 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 			__riscos_regs(r);
 			r[0] = 3; r[1] = a; r[2] = b;
 			if (__riscos_call(PANFROST_DRM, r) == 0 && r[0] == 1) return 0;
+			/* A V4L2 buffer (VideoDecode's /dev/video10, mapped by
+			 * drm_map too): the module says. */
+			__riscos_regs(r);
+			r[0] = 3; r[1] = a; r[2] = b;
+			if (__riscos_call(VDEC_V4L2, r) == 0 && r[0] == 1) return 0;
 		}
 		return vm(VM_RELEASE, a, b, 0, 0, 0, 0, NULL);
 	}
