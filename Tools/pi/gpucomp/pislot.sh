@@ -20,5 +20,15 @@ python3 meas.py "V3D frame" "WimpCompose Check Off" | grep -v "$F\|Check"
 python3 meas.py "CPU again" "WimpCompose Windows Off Frame Off" | head -1
 $RD 'V3DEngine'
 $RD 'WimpEffects Drags On'
+$RD 'WimpPlanes Surfaces Off'
+$RD 'Filer_Run ADFS::HardDisc.$.AppsUnix.!GLGears'; sleep 6
+python3 gears.py "GLGears V3D per call" "WimpCompose Windows Off Frame Off Check Off" | grep -v 'Composition\|Windows\|Profile:\|CPU  Samp'
+python3 gears.py "GLGears V3D frame check" "WimpCompose Frame On Check On" | grep -v 'Composition\|Windows'
+python3 gears.py "GLGears V3D frame" "WimpCompose Check Off" | grep -v 'Composition\|Windows\|Profile:\|CPU  Samp'
+python3 gears.py "GLGears CPU" "WimpCompose CPU Frame Off" | grep -v 'Composition\|Windows\|Profile:\|CPU  Samp\|Frame\|Present'
+$RD 'WimpCompose Auto'
+$RD 'WimpPlanes Surfaces On'
+$RD 'V3DEngine'
+id=$($RD Tasks | awk '/glgears/{print $1}'); [ -n "$id" ] && $RD "Kill $id"
 $RD "WimpCompose Engine Default Windows Off Frame Off Present Off Check Off"
 $RD "RMKill PerfTest"
