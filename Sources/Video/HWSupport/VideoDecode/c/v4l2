@@ -47,6 +47,7 @@
 #include "string.h"
 #include "swis.h"
 
+#include "engine.h"
 #include "h264.h"
 #include "hantro.h"
 #include "vdec.h"
@@ -262,9 +263,31 @@ static void reset_decoder(vfile_t *f)
       f->cap[i].state = CB_QUEUED;
 }
 
+/* The CAPTURE layout: NV12 at the coded width (the VPU's), or I420 with
+ * MMAL's stride, the width rounded up to 32 (the VideoCore's). */
+static uint32_t bytesperline(const vfile_t *f)
+{
+  return eng_stateful ? (f->mb_w * 16u + 31u) & ~31u : f->mb_w * 16u;
+}
+
 static uint32_t sizeimage(const vfile_t *f)
 {
-  return f->mb_w * 16u * f->mb_h * 16u * 3u / 2u;
+  return bytesperline(f) * f->mb_h * 16u * 3u / 2u;
+}
+
+static int64_t pts_of(const obuf_t *o)
+{
+  return (int64_t)o->tv_sec * 1000000 + o->tv_usec;
+}
+
+/* Every CAPTURE buffer the program has queued, to the stateful engine. */
+static void give_all(vfile_t *f)
+{
+  if (!eng_stateful || !eng_running(f))
+    return;
+  for (unsigned i = 0; i < f->ncap; i++)
+    if (f->cap[i].state == CB_QUEUED)
+      eng_give(f, i, &f->cap[i].mem);
 }
 
 /* --- display order ------------------------------------------------------------- */
@@ -374,10 +397,12 @@ static int decode_one(vfile_t *f, const h264_slice_t *first, size_t used, const 
     refs[i] = f->h.dpb[i].used && f->h.dpb[i].buffer >= 0 && (unsigned)f->h.dpb[i].buffer < f->ncap
               ? f->cap[f->h.dpb[i].buffer].mem.phys : 0u;
   memset((uint8_t *)f->stream.logical + used, 0, 64);
+  vdec_pool_before(&f->cap[c].mem);
   vdec_engine_lock();
   r = hantro_h264_decode(&pic, &f->h, f->stream.phys, (uint32_t)used, f->cap[c].mem.phys, refs,
                          f->table.phys, f->table.logical, &status, &us);
   vdec_engine_unlock();
+  vdec_pool_after(&f->cap[c].mem);
   f->frames++;
   f->us_engine += us;
   vdec_count(us, r != 0);
@@ -480,8 +505,40 @@ static int process(vfile_t *f, obuf_t *ob, bool want_decode)
 
 /* Whatever can be done now: OUTPUT buffers in order while CAPTURE buffers
  * allow; frames made ready; the drain finished when everything is in. */
+static void pump_stateful(vfile_t *f)
+{
+  while (f->nfifo > 0) {
+    obuf_t *ob = &f->out[f->fifo[0]];
+    int     r;
+    (void)process(f, ob, false);               /* the parameter sets, for G_FMT */
+    if (!eng_running(f)) {
+      if (!f->cap_on || f->ncap == 0 || !f->have_sps)
+        break;
+      if (eng_start(f, f->mb_w * 16u, f->mb_h * 16u, f->ncap, f->cap[0].mem.bytes) != 0) {
+        vdec_log("VideoDecode: /dev/video10: the engine would not start");
+        break;
+      }
+      give_all(f);
+    }
+    r = eng_feed(f, ob->mem.logical, ob->bytes, pts_of(ob));
+    if (r == -EAGAIN)
+      break;
+    if (r < 0)
+      ob->flags |= BUF_ERROR;
+    ob->state = OB_DONE;
+    memmove(f->fifo, f->fifo + 1, --f->nfifo);
+  }
+  if (f->draining && f->nfifo == 0 && !f->drained && eng_running(f))
+    eng_drain(f);
+  changed();
+}
+
 static void pump(vfile_t *f)
 {
+  if (eng_stateful) {
+    pump_stateful(f);
+    return;
+  }
   while (f->nfifo > 0) {
     obuf_t *ob = &f->out[f->fifo[0]];
     bool    can = f->cap_on && f->ncap > 0 && f->have_sps;
@@ -501,6 +558,50 @@ static void pump(vfile_t *f)
   changed();
 }
 
+/* --- the stateful engine's callbacks (its worker) -------------------------------- */
+
+static bool file_known(const vfile_t *f)
+{
+  for (unsigned i = 0; i < FILES; i++)
+    if (file_of(i) == f)
+      return true;
+  return false;
+}
+
+void v4l2_frame(void *owner, unsigned index, uint32_t bytes, int64_t pts_us, bool eos)
+{
+  vfile_t *f = owner;
+  if (!file_known(f))
+    return;
+  vdec_mutex_lock(&f->lock);
+  if (index < f->ncap && (bytes != 0 || eos)) {
+    cbuf_t *c = &f->cap[index];
+    c->state = CB_READY;
+    c->empty = bytes == 0;
+    c->flags = BUF_TIMESTAMP_COPY | (eos ? BUF_LAST : 0u);
+    c->tv_sec = pts_us / 1000000;
+    c->tv_usec = pts_us % 1000000;
+    c->sequence = f->cap_seq++;
+    c->order = c->sequence;
+    f->frames++;
+    if (eos)
+      f->eos_event = f->sub_eos;
+  }
+  vdec_mutex_unlock(&f->lock);
+  changed();
+}
+
+void v4l2_engine_ready(void *owner)
+{
+  vfile_t *f = owner;
+  if (!file_known(f))
+    return;
+  vdec_mutex_lock(&f->lock);
+  if (f->out_on)
+    pump(f);
+  vdec_mutex_unlock(&f->lock);
+}
+
 /* --- the ioctls ------------------------------------------------------------------- */
 
 static void fill_pix(const vfile_t *f, uint32_t type, pix_format_t *p)
@@ -513,10 +614,10 @@ static void fill_pix(const vfile_t *f, uint32_t type, pix_format_t *p)
     p->height = f->mb_h * 16u;
     p->sizeimage = f->nout > 0 ? f->out[0].mem.bytes : OUT_BYTES;
   } else {
-    p->pixelformat = PIX_NV12;
+    p->pixelformat = eng_capture_fourcc;
     p->width = f->mb_w * 16u;
     p->height = f->mb_h * 16u;
-    p->bytesperline = p->width;
+    p->bytesperline = bytesperline(f);
     p->sizeimage = sizeimage(f);
     p->colorspace = 8;                         /* V4L2_COLORSPACE_REC709 */
   }
@@ -564,7 +665,7 @@ static int reqbufs(vfile_t *f, reqbufs_t *q)
     if (q->count == 0)
       return 0;
     for (unsigned i = 0; i < OUT_COUNT && i < q->count; i++) {
-      if (!vdec_dma_alloc(&f->out[i].mem, OUT_BYTES))
+      if (!vdec_frame_alloc(&f->out[i].mem, OUT_BYTES))
         break;
       f->nout++;
     }
@@ -591,14 +692,17 @@ static int reqbufs(vfile_t *f, reqbufs_t *q)
         need = f->h.sps[i].max_num_ref_frames + 2u;
         break;
       }
+    if (eng_stateful)
+      need = 4u;                               /* the VideoCore keeps its own references */
     /* What the stream needs and a few for the program, whatever it asks:
      * the pool (PCI_RAMAlloc's, 32 MB) is shared. */
-    want = need + f->reorder + CAP_EXTRA;
+    want = need + (eng_stateful ? 0u : f->reorder) + CAP_EXTRA;
     if (want > CAP_MAX)
       want = CAP_MAX;
-    bytes = (HANTRO_H264_BUFFER_BYTES(f->mb_w * f->mb_h) + 4095u) & ~4095u;
+    bytes = eng_stateful ? (sizeimage(f) + 4095u) & ~4095u
+                         : (HANTRO_H264_BUFFER_BYTES(f->mb_w * f->mb_h) + 4095u) & ~4095u;
     for (unsigned i = 0; i < want; i++) {
-      if (!vdec_dma_alloc(&f->cap[i].mem, bytes))
+      if (!vdec_frame_alloc(&f->cap[i].mem, bytes))
         break;
       f->ncap++;
     }
@@ -654,7 +758,12 @@ static int qbuf(vfile_t *f, buffer_t *b)
     c->flags = 0;
     c->poc = 0;
     c->empty = false;
-    if (f->last_pending && f->draining)
+    if (eng_stateful) {
+      if (f->cap_on && eng_running(f))
+        eng_give(f, b->index, &c->mem);
+      else if (f->out_on)
+        pump(f);
+    } else if (f->last_pending && f->draining)
       finish_drain(f);
     else if (f->out_on)
       pump(f);
@@ -704,7 +813,7 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
       capability_t *c = arg;
       memset(c, 0, sizeof *c);
       strcpy(c->driver, "riscos-vdec");
-      strcpy(c->card, "RK3399 VPU (VDPU2)");
+      strcpy(c->card, eng_card);
       strcpy(c->bus_info, "platform:ff650000.video-codec");
       c->version = (6u << 16) | (12u << 8);
       c->device_caps = CAP_VIDEO_M2M | CAP_STREAMING;
@@ -724,8 +833,8 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
         d->flags = FMT_FLAG_COMPRESSED | FMT_FLAG_DYN_RESOLUTION;
         strcpy(d->description, "H.264");
       } else {
-        d->pixelformat = PIX_NV12;
-        strcpy(d->description, "Y/UV 4:2:0");
+        d->pixelformat = eng_capture_fourcc;
+        strcpy(d->description, eng_stateful ? "Planar YUV 4:2:0" : "Y/UV 4:2:0");
       }
       return 0;
     }
@@ -752,7 +861,7 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
         return 0;
       }
       if (m->type == TYPE_CAPTURE) {
-        if (m->fmt.pix.pixelformat != PIX_NV12)
+        if (m->fmt.pix.pixelformat != eng_capture_fourcc)
           return -EINVAL;
         fill_pix(f, TYPE_CAPTURE, &m->fmt.pix);
         return 0;
@@ -779,6 +888,7 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
       else if (type == TYPE_CAPTURE) {
         f->cap_on = true;
         f->drained = false;
+        give_all(f);
       } else
         return -EINVAL;
       pump(f);
@@ -862,7 +972,7 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
     }
     case VIDIOC_ENUM_FRAMESIZES: {
       frmsize_t *s = arg;
-      if (s->index != 0 || (s->pixel_format != PIX_H264 && s->pixel_format != PIX_NV12))
+      if (s->index != 0 || (s->pixel_format != PIX_H264 && s->pixel_format != eng_capture_fourcc))
         return -EINVAL;
       s->type = 3;                             /* V4L2_FRMSIZE_TYPE_STEPWISE */
       s->v[0] = 48;                            /* min_width */
@@ -935,6 +1045,10 @@ static int ioctl_user(unsigned h, uint32_t request, uint64_t arg)
   memset(block, 0, sizeof block);
   if ((dir & 1u) != 0)                          /* _IOC_WRITE */
     memcpy(block, (const void *)(uintptr_t)arg, size);
+  /* The stateful engine gives every buffer back before they change. */
+  if (eng_stateful && (request == VIDIOC_STREAMOFF ||
+                       (request == VIDIOC_REQBUFS && ((reqbufs_t *)(void *)block)->count == 0)))
+    eng_stop(f);
   vdec_mutex_lock(&f->lock);
   ret = do_ioctl(f, request, block);
   vdec_mutex_unlock(&f->lock);
@@ -983,6 +1097,8 @@ static void v4l2_release(unsigned handle, void *ws)
   vdec_mutex_unlock(&files_lock);
   if (f == NULL)
     return;
+  if (eng_stateful)
+    eng_stop(f);
   free_out(f);
   free_cap(f);
   vdec_dma_free(&f->stream);

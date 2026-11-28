@@ -27,14 +27,24 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module h264 h264cabac hantro v4l2
+# BOARD rk3399 (the default: the VPU, stateless) or bcm2837 (the
+# VideoCore through MMAL, stateful); each build in its own work directory.
+BOARD    ?= rk3399
+ifeq ($(BOARD),bcm2837)
+WORK     := work-bcm2837
+ENGINE   := vcengine
+else
+ENGINE   := hantro rkengine
+endif
+OBJ      := $(WORK)/o
+SOURCES  := module h264 h264cabac v4l2 pool $(ENGINE)
 OBJECTS  := $(OBJ)/VideoDecodeHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/work/inc
 
 # Each library is made by its own makefile, every time; the module is
 # relinked when one of them has changed.
-LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
+LIBRARIES := $(KERNELLIB)/work/libkernellib.a
 
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
@@ -48,7 +58,7 @@ headers:
 libraries: $(LIBRARIES)
 
 $(LIBRARIES): FORCE
-	@$(MAKE) -s -C $(patsubst %/$(WORK)/,%,$(dir $@))
+	@$(MAKE) -s -C $(patsubst %/work/,%,$(dir $@))
 
 tools:
 	@$(MAKE) -s -C $(TOOLS)
@@ -57,12 +67,12 @@ FORCE:
 
 $(OBJ)/VideoDecodeHdr.s $(OBJ)/VideoDecodeHdr.h &: cmhg/VideoDecodeHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/VideoDecodeHdr.s -d $(OBJ)/VideoDecodeHdr.h cmhg/VideoDecodeHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/work/inc -o $(OBJ)/VideoDecodeHdr.s -d $(OBJ)/VideoDecodeHdr.h cmhg/VideoDecodeHdr
 
 $(OBJ)/VideoDecodeHdr.o: $(OBJ)/VideoDecodeHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% h/h264 h/hantro h/vdec $(OBJ)/VideoDecodeHdr.h | libraries headers
+$(OBJ)/%.o: c/% h/h264 h/hantro h/vdec h/engine h/mmalmsg $(OBJ)/VideoDecodeHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(WORK)/VideoDecode.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
