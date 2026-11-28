@@ -35,7 +35,7 @@ ifeq ($(BOARD),bcm2837)
 WORK     := work-bcm2837
 ENGINE   := vcengine
 else
-ENGINE   := hantro rkengine hevc rkvdec
+ENGINE   := hantro rkengine hevc rkvdec mpeg2
 ENGINE_CFLAGS := -DVDEC_RKVDEC
 endif
 OBJ      := $(WORK)/o
@@ -74,7 +74,7 @@ $(OBJ)/VideoDecodeHdr.s $(OBJ)/VideoDecodeHdr.h &: cmhg/VideoDecodeHdr VersionNu
 $(OBJ)/VideoDecodeHdr.o: $(OBJ)/VideoDecodeHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% h/h264 h/hantro h/hevc h/rkvdec h/vdec h/engine h/mmalmsg $(OBJ)/VideoDecodeHdr.h | libraries headers
+$(OBJ)/%.o: c/% h/h264 h/hantro h/hevc h/rkvdec h/mpeg2 h/vdec h/engine h/mmalmsg $(OBJ)/VideoDecodeHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(WORK)/VideoDecode.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
