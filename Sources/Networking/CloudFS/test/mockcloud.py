@@ -17,6 +17,8 @@
 # the Dropbox API v2, the Google Drive API v3, pCloud's API and Box's
 # Content API 2.0 that CloudFS uses, and
 # their OAuth token endpoints, in Python's standard library alone, so that
+# (with each service's upload session, Google's own documents exported,
+# and conditional writes where the service has them)
 # the whole module can be proved on a board (Doc.Plans.CloudDrives 8)
 # without client IDs or real accounts.  Written from the services'
 # published API references; it is a test double, not the services, and
@@ -53,7 +55,10 @@ DEVICE = {}          # device_code -> polls so far
 DOWNLOADS = {}       # one-time download id -> local path
 GIDS = {}            # google id -> local path
 BUSY = [0]          # the next requests answered 429 (GET /mock/busy?n=)
-STATS = {"busy": 0, "renewals": 0, "refused_refresh": 0, "401": 0, "redirects": 0, "requests": 0}
+STATS = {"busy": 0, "renewals": 0, "refused_refresh": 0, "401": 0, "redirects": 0, "requests": 0,
+         "sessions": 0, "pieces": 0, "drops": 0, "conflicts": 0, "exports": 0}
+DROP = [0]           # the next upload pieces dropped unanswered (GET /mock/drop?n=)
+SESS = {}            # upload session id -> {"path", "length", "data", "parts", ...}
 PAGE = 5
 
 
@@ -107,6 +112,38 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         if data and self.command != "HEAD":
             self.wfile.write(data)
+
+    def dropped(self):
+        """An upload piece answered by closing the connection (GET /mock/drop)."""
+        with LOCK:
+            d = DROP[0] > 0
+            if d:
+                DROP[0] -= 1
+                STATS["drops"] += 1
+        if d:
+            self.close_connection = True
+        return d
+
+    def new_session(self, **kw):
+        sid = "S" + secrets.token_hex(8)
+        with LOCK:
+            SESS[sid] = dict(data=bytearray(), **kw)
+            STATS["sessions"] += 1
+        return sid
+
+    def take_piece(self, sess, start, data):
+        """Bytes at start: kept if they follow on; False if out of order."""
+        if start != len(sess["data"]):
+            return False
+        sess["data"] += data
+        STATS["pieces"] += 1
+        return True
+
+    @staticmethod
+    def write_file(full, data):
+        with open(full + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(full + ".tmp", full)
 
     def authorised(self):
         with LOCK:
@@ -192,6 +229,12 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, new_tokens())
         if u.path == "/mock/stats":
             return self.send(200, STATS)
+        if u.path == "/mock/drop":
+            with LOCK:
+                DROP[0] = int(urllib.parse.parse_qs(u.query).get("n", ["1"])[0])
+            return self.send(200, {"ok": True})
+        if u.path.startswith("/mocksession/"):
+            return self.session_url("GET", u, b"")
         if u.path.startswith("/pcdl/"):
             with LOCK:
                 p = DOWNLOADS.pop(u.path[6:], None)
@@ -214,15 +257,47 @@ class H(BaseHTTPRequestHandler):
             return self.box("GET", u, b"")
         return self.pcloud("GET", u, b"")
 
+    def session_url(self, method, u, data):
+        """OneDrive's uploadUrl and Google's session URI: no token there."""
+        sid = u.path.rsplit("/", 1)[1]
+        sess = SESS.get(sid)
+        if sess is None:
+            return self.send(404, {"error": {"code": "itemNotFound"}})
+        cr = self.headers.get("Content-Range", "")
+        if "/" in cr and cr.rsplit("/", 1)[1].isdigit():
+            sess["length"] = int(cr.rsplit("/", 1)[1])
+        have = len(sess["data"])
+        if method == "PUT" and data:
+            if self.dropped():
+                return
+            a, _, rest = cr[6:].partition("-")
+            if not self.take_piece(sess, int(a), data):
+                return self.send(416 if sess["kind"] == "od" else 400, {"error": {"code": "invalidRange"}})
+            have = len(sess["data"])
+        if have >= sess["length"]:
+            full = sess["path"]
+            self.write_file(full, bytes(sess["data"]))
+            with LOCK:
+                SESS.pop(sid, None)
+            if sess["kind"] == "od":
+                return self.send(201, self.od_item(full))
+            return self.send(200, self.g_meta(full))
+        if sess["kind"] == "od":
+            return self.send(202 if method == "PUT" else 200, {"nextExpectedRanges": ["%d-" % have]})
+        extra = {"Range": "bytes=0-%d" % (have - 1)} if have > 0 else {}
+        return self.send(308, b"", extra=extra)
+
     def do_PUT(self):
         STATS["requests"] += 1
         u = urllib.parse.urlsplit(self.path)
         data = self.body()
+        if u.path.startswith("/mocksession/"):
+            return self.session_url("PUT", u, data)
         if not self.authorised():
             return
-        if u.path.startswith("/2.0/"):
+        if u.path.startswith("/2.0/") or u.path.startswith("/api/2.0/"):
             return self.box("PUT", u, data)
-        if u.path == "/uploadfile":
+        if u.path in ("/uploadfile", "/upload_write"):
             return self.pcloud("PUT", u, data)
         return self.onedrive("PUT", u, data)
 
@@ -310,6 +385,15 @@ class H(BaseHTTPRequestHandler):
                 out["@odata.nextLink"] = "http://%s%s?$skiptoken=%d" % (
                     self.headers.get("Host"), u.path, skip + PAGE)
             return self.send(200, out)
+        if tail == "/createUploadSession" and method == "POST":
+            if not os.path.isdir(os.path.dirname(full)):
+                return self.send(404, {"error": {"code": "itemNotFound"}})
+            sid = self.new_session(kind="od", path=full, length=None)
+            # the length comes with the first piece's Content-Range
+            SESS[sid]["length"] = 1 << 62
+            return self.send(200, {"uploadUrl": "http://%s/mocksession/%s" % (self.headers.get("Host"), sid),
+                                   "expirationDateTime": iso(time.time() + 3600),
+                                   "nextExpectedRanges": ["0-"]})
         if tail == "/children" and method == "POST":
             req = json.loads(data or b"{}")
             new = os.path.join(full, req.get("name", ""))
@@ -396,13 +480,36 @@ class H(BaseHTTPRequestHandler):
             if full is None or not os.path.isfile(full):
                 return self.db_err("path/not_found/..")
             return self.file(full)
-        if path == "/2/files/upload":
+        if path == "/2/files/upload_session/start":
+            sid = self.new_session(kind="db", path=None, length=None)
+            SESS[sid]["data"] += data
+            return self.send(200, {"session_id": sid})
+        if path == "/2/files/upload_session/append_v2":
+            sess = SESS.get(req["cursor"]["session_id"])
+            if sess is None:
+                return self.db_err("not_found/..")
+            if self.dropped():
+                return
+            if not self.take_piece(sess, req["cursor"]["offset"], data):
+                return self.send(409, {"error_summary": "incorrect_offset/..",
+                                       "error": {".tag": "incorrect_offset",
+                                                 "correct_offset": len(sess["data"])}})
+            return self.send(200, b"null")
+        if path in ("/2/files/upload", "/2/files/upload_session/finish"):
+            if path.endswith("finish"):
+                sess = SESS.pop(req["cursor"]["session_id"], None)
+                if sess is None or len(sess["data"]) != req["cursor"]["offset"]:
+                    return self.db_err("lookup_failed/incorrect_offset/..")
+                data, req = bytes(sess["data"]), req["commit"]
             full = self.db_local(req["path"])
             if full is None or not os.path.isdir(os.path.dirname(full)):
                 return self.db_err("path/not_found/..")
-            with open(full + ".tmp", "wb") as f:
-                f.write(data)
-            os.replace(full + ".tmp", full)
+            mode = req.get("mode", "add")
+            if isinstance(mode, dict) and mode.get(".tag") == "update" and os.path.isfile(full) \
+                    and self.db_meta(full)["rev"] != mode["update"]:
+                STATS["conflicts"] += 1
+                return self.db_err("path/conflict/file/..")
+            self.write_file(full, data)
             m = self.db_meta(full)
             del m[".tag"]
             return self.send(200, m)
@@ -441,6 +548,12 @@ class H(BaseHTTPRequestHandler):
         st = os.stat(full)
         m = {"id": gid_of(full), "name": os.path.basename(full), "modifiedTime": iso(st.st_mtime),
              "version": str(st.st_mtime_ns)}
+        kind = os.path.basename(full).rpartition(".gapp-")
+        if kind[1] and os.path.isfile(full):
+            # a Google document: "Plan.gapp-document" here is "Plan", with no bytes
+            m["name"] = kind[0]
+            m["mimeType"] = "application/vnd.google-apps." + kind[2]
+            return m
         if os.path.isdir(full):
             m["mimeType"] = "application/vnd.google-apps.folder"
         else:
@@ -471,6 +584,13 @@ class H(BaseHTTPRequestHandler):
             new = os.path.join(parent, req["name"])
             os.mkdir(new)
             return self.send(200, self.g_meta(new))
+        if path.startswith("/drive/v3/files/") and path.endswith("/export") and method == "GET":
+            full = GIDS.get(path.split("/")[4])
+            if full is None or ".gapp-" not in full:
+                return self.send(403, {"error": {"code": 403, "errors": [{"reason": "fileNotExportable"}]}})
+            STATS["exports"] += 1
+            mime = q.get("mimeType", [""])[0]
+            return self.send(200, b"EXPORT:" + mime.encode() + b"\n" + open(full, "rb").read(), mime)
         if path.startswith("/drive/v3/files/") and method == "GET":
             full = GIDS.get(path.rsplit("/", 1)[1])
             if full is None or not os.path.isfile(full):
@@ -491,6 +611,18 @@ class H(BaseHTTPRequestHandler):
             os.rename(full, new)
             GIDS[path.rsplit("/", 1)[1]] = new
             return self.send(200, self.g_meta(new))
+        if path.startswith("/upload/drive/v3/files") and q.get("uploadType") == ["resumable"]:
+            if path == "/upload/drive/v3/files":
+                meta = json.loads(data)
+                full = os.path.join(GIDS.get(meta["parents"][0]), meta["name"])
+            else:
+                full = GIDS.get(path.rsplit("/", 1)[1])
+                if full is None:
+                    return self.send(404, {"error": {"code": 404}})
+            n = int(self.headers.get("X-Upload-Content-Length", "0"))
+            sid = self.new_session(kind="gd", path=full, length=n)
+            return self.send(200, b"", extra={"Location": "http://%s/mocksession/%s" %
+                                              (self.headers.get("Host"), sid)})
         if path == "/upload/drive/v3/files" and method == "POST":
             boundary = self.headers.get("Content-Type", "").split("boundary=")[1].encode()
             parts = data.split(b"--" + boundary)
@@ -552,6 +684,34 @@ def _pcloud(self, method, u, data):
             DOWNLOADS[k] = full
         STATS["redirects"] += 1
         return self.send(200, {"result": 0, "path": "/pcdl/" + k, "hosts": [self.headers.get("Host")]})
+    if u.path == "/upload_create":
+        sid = str(int(secrets.token_hex(4), 16))
+        with LOCK:
+            SESS[sid] = dict(data=bytearray(), kind="pc")
+            STATS["sessions"] += 1
+        return self.send(200, {"result": 0, "uploadid": int(sid)})
+    if u.path == "/upload_write" and method == "PUT":
+        sess = SESS.get(arg("uploadid"))
+        if sess is None:
+            return err(1900)
+        if self.dropped():
+            return
+        if not self.take_piece(sess, int(arg("uploadoffset")), data):
+            return err(1901)
+        return self.send(200, {"result": 0})
+    if u.path == "/upload_info":
+        sess = SESS.get(arg("uploadid"))
+        if sess is None:
+            return err(1900)
+        return self.send(200, {"result": 0, "size": len(sess["data"])})
+    if u.path == "/upload_save":
+        sess = SESS.pop(arg("uploadid"), None)
+        parent = _pc_local(arg("path"))
+        if sess is None or parent is None or not os.path.isdir(parent):
+            return err(2005)
+        full = os.path.join(parent, arg("name"))
+        self.write_file(full, bytes(sess["data"]))
+        return self.send(200, {"result": 0, "metadata": _pc_meta(full)})
     if u.path == "/uploadfile" and method == "PUT":
         parent = _pc_local(arg("path"))
         if parent is None or not os.path.isdir(parent):
@@ -634,6 +794,48 @@ def _box(self, method, u, data):
             DOWNLOADS[k] = full
         STATS["redirects"] += 1
         return self.send(302, b"", extra={"Location": "http://%s/mockdl/%s" % (self.headers.get("Host"), k)})
+    if parts[:3] == ["api", "2.0", "files"] and "upload_sessions" in parts:
+        import base64
+        if parts[-1] == "upload_sessions" and method == "POST":          # create
+            req = json.loads(data)
+            if len(parts) == 5:
+                full = BIDS.get(parts[3])
+            else:
+                parent = BIDS.get(req["folder_id"])
+                full = os.path.join(parent, req["file_name"])
+                if os.path.exists(full):
+                    return berr(409, "item_name_in_use")
+            sid = self.new_session(kind="bx", path=full, length=req["file_size"])
+            return self.send(201, {"id": sid, "part_size": 1310720, "total_parts":
+                                   -(-req["file_size"] // 1310720)})
+        sess = SESS.get(parts[4])
+        if sess is None:
+            return berr(404, "not_found")
+        if method == "PUT":                                               # a part
+            if self.dropped():
+                return
+            sha = base64.b64encode(hashlib.sha1(data).digest()).decode()
+            if self.headers.get("Digest", "") != "sha=" + sha:
+                return berr(412, "sha1_mismatch")
+            a = int(self.headers.get("Content-Range", "bytes 0-")[6:].split("-")[0])
+            if a != len(sess["data"]):
+                if a < len(sess["data"]):                                  # sent again
+                    return self.send(200, {"part": {"part_id": "%08X" % a, "offset": a,
+                                                    "size": len(data), "sha1": sha}})
+                return berr(416, "range_not_satisfiable")
+            self.take_piece(sess, a, data)
+            return self.send(200, {"part": {"part_id": "%08X" % a, "offset": a, "size": len(data),
+                                            "sha1": sha}})
+        if parts[-1] == "commit" and method == "POST":
+            whole = base64.b64encode(hashlib.sha1(bytes(sess["data"])).digest()).decode()
+            req = json.loads(data)
+            if self.headers.get("Digest", "") != "sha=" + whole or len(sess["data"]) != sess["length"] \
+                    or sum(p["size"] for p in req["parts"]) != sess["length"]:
+                return berr(412, "sha1_mismatch")
+            SESS.pop(parts[4], None)
+            self.write_file(sess["path"], bytes(sess["data"]))
+            return self.send(201, {"total_count": 1, "entries": [_box_meta(sess["path"])]})
+        return berr(400, "bad_request")
     if parts[:3] == ["api", "2.0", "files"] and method == "POST":
         boundary = self.headers.get("Content-Type", "").split("boundary=")[1].encode()
         segs = data.split(b"--" + boundary)
