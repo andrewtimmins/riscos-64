@@ -11,8 +11,14 @@
  *            0x40000000 | (key & 0x3fffffff), made with IPC_CREAT
  *   shmat    the file mapped MAP_SHARED (read only with SHM_RDONLY)
  *   shmdt    unmapped (the size kept at shmat, per process)
- *   shmctl   IPC_RMID removes the name (the pages last while mapped, as a
- *            removed segment lasts until its last detach), IPC_STAT from
+ *   shmctl   IPC_RMID renames the file .sysvshm-<id>-rm: a removed segment
+ *            can still be attached by its id while it is attached, as on
+ *            Linux (cairo removes its segment straight after XShmAttach,
+ *            before the X server has attached it: GTK 3 on X died of the
+ *            BadAccess, txfix 28/11/2026); the next shmdt of it, in any
+ *            process, removes the name (the pages last while mapped;
+ *            Xwayland detaches a client's segments as the client goes), and
+ *            IPC_STAT from
  *            the file (owner, mode, size; one attach), IPC_SET its mode
  *
  * Not here: SHM_LOCK, SHM_INFO, the attach counts, a key's id clashing
@@ -34,7 +40,7 @@
 #define KEYED      0x40000000L
 #define ATTACHES   256
 
-static struct { unsigned long addr, size; } attached[ATTACHES];
+static struct { unsigned long addr, size; long id; } attached[ATTACHES];
 static volatile int lock;
 
 static void take(void)
@@ -51,6 +57,26 @@ static void give(void)
 static void name_of(long id, char *name, size_t size)
 {
 	snprintf(name, size, "/dev/shm/.sysvshm-%ld", id);
+}
+
+/* The name a removed segment has until its next detach. */
+static void removed_name_of(long id, char *name, size_t size)
+{
+	snprintf(name, size, "/dev/shm/.sysvshm-%ld-rm", id);
+}
+
+/* A segment's file by its id, removed or not (shmat, IPC_STAT). */
+static long open_existing(long id, long flags)
+{
+	char name[48];
+	long fd;
+
+	if (id <= 0 || id > 0x7fffffffL) return -EINVAL;
+	name_of(id, name, sizeof name);
+	fd = __riscos_sys_file(SYS_openat, AT_FDCWD, (long)name, flags | O_CLOEXEC, 0, 0, 0);
+	if (fd != -ENOENT) return fd;
+	removed_name_of(id, name, sizeof name);
+	return __riscos_sys_file(SYS_openat, AT_FDCWD, (long)name, flags | O_CLOEXEC, 0, 0, 0);
 }
 
 static long open_id(long id, long flags, long mode)
@@ -111,7 +137,7 @@ static long get(long key, size_t size, long flags)
 
 static long attach(long id, unsigned long addr, long flags)
 {
-	long fd = open_id(id, (flags & SHM_RDONLY) ? O_RDONLY : O_RDWR, 0), at, e;
+	long fd = open_existing(id, (flags & SHM_RDONLY) ? O_RDONLY : O_RDWR), at, e;
 	struct stat st;
 	unsigned long size;
 
@@ -132,6 +158,7 @@ static long attach(long id, unsigned long addr, long flags)
 		if (attached[i].addr == 0) {
 			attached[i].addr = (unsigned long)at;
 			attached[i].size = size;
+			attached[i].id = id;
 			break;
 		}
 	give();
@@ -141,17 +168,26 @@ static long attach(long id, unsigned long addr, long flags)
 static long detach(unsigned long addr)
 {
 	unsigned long size = 0;
+	long id = 0, e;
+	char name[48];
 
 	take();
 	for (int i = 0; i < ATTACHES; i++)
 		if (attached[i].addr == addr) {
 			size = attached[i].size;
+			id = attached[i].id;
 			attached[i].addr = 0;
 			break;
 		}
 	give();
 	if (size == 0) return -EINVAL;
-	return __riscos_sys_memory(SYS_munmap, (long)addr, (long)size, 0, 0, 0, 0);
+	e = __riscos_sys_memory(SYS_munmap, (long)addr, (long)size, 0, 0, 0, 0);
+	/* A removed segment's name goes at its first detach after the removal. */
+	if (id > 0) {
+		removed_name_of(id, name, sizeof name);
+		(void)__riscos_sys_dir(SYS_unlinkat, AT_FDCWD, (long)name, 0, 0, 0, 0);
+	}
+	return e;
 }
 
 static long control(long id, long cmd, struct shmid_ds *buf)
@@ -163,12 +199,19 @@ static long control(long id, long cmd, struct shmid_ds *buf)
 	switch (cmd & 0xff) {
 	case IPC_RMID:
 		if (id <= 0) return -EINVAL;
-		name_of(id, name, sizeof name);
-		e = __riscos_sys_dir(SYS_unlinkat, AT_FDCWD, (long)name, 0, 0, 0, 0);
+		{
+			char removed[48];
+
+			name_of(id, name, sizeof name);
+			removed_name_of(id, removed, sizeof removed);
+			e = __riscos_sys_dir(SYS_renameat, AT_FDCWD, (long)name, AT_FDCWD, (long)removed, 0, 0);
+			if (e < 0 && e != -ENOENT)
+				e = __riscos_sys_dir(SYS_unlinkat, AT_FDCWD, (long)name, 0, 0, 0, 0);
+		}
 		return e == -ENOENT ? -EINVAL : e;
 	case IPC_STAT:
 	case IPC_SET:
-		if ((fd = open_id(id, O_RDONLY, 0)) < 0) return fd == -ENOENT ? -EINVAL : fd;
+		if ((fd = open_existing(id, O_RDONLY)) < 0) return fd == -ENOENT ? -EINVAL : fd;
 		e = __riscos_sys_file(SYS_fstat, fd, (long)&st, 0, 0, 0, 0);
 		if (e == 0 && (cmd & 0xff) == IPC_SET && buf)
 			e = __riscos_sys_file(SYS_fchmod, fd, buf->shm_perm.mode & 0777, 0, 0, 0, 0);
