@@ -58,13 +58,16 @@
 #define GPU_ID   (0x0860u << 16)          /* Mali-T860 */
 #define WG_X     16u
 #define WG_Y     8u
-/* Pixels an invocation, side by side, by operation: 4 for the copy (414
- * against 260 Mpx/s), 1 for fill and blend (they need more registers, and
- * fewer threads ran: 14.9). */
-static const unsigned PXS[3] = { 4u, 1u, 1u };
 
-enum { OP_COPY, OP_FILL, OP_BLEND, OPS };
-static const char *const op_name[OPS] = { "copy", "fill", "blend" };
+/* Fill and blend each twice: 1 and 2 pixels an invocation; the module
+ * measures both at its start and uses the faster (14.12). */
+enum { OP_COPY, OP_FILL, OP_BLEND, OP_FILL2, OP_BLEND2, OPS };
+static const char *const op_name[OPS] = { "copy", "fill", "blend", "fill2", "blend2" };
+static const unsigned op_kind[OPS] = { OP_COPY, OP_FILL, OP_BLEND, OP_FILL, OP_BLEND };
+/* Pixels an invocation, side by side, by operation: 4 for the copy (414
+ * against 260 Mpx/s), 1 or 2 for fill and blend (they need more registers, and
+ * fewer threads ran: 14.9). */
+static const unsigned PXS[OPS] = { 4u, 1u, 1u, 2u, 2u };
 
 /* (x * y + 127) / 255 for x, y in 0..255, without a divide:
  * floor(t / 255) = (t + 1 + (t >> 8)) >> 8 for 0 <= t < 65536. */
@@ -127,7 +130,7 @@ static nir_shader *build(unsigned op)
 		{
 			doff = nir_iadd(&b, nir_imul(&b, y, nir_channel(&b, p0, 2)), nir_ishl_imm(&b, xk, 2));
 			dst = addr64(&b, nir_channel(&b, p0, 0), nir_channel(&b, p0, 1), doff);
-			if (op == OP_FILL) {
+			if (op_kind[op] == OP_FILL) {
 				nir_def *d = nir_load_global(&b, dst, 4, 1, 32);
 				nir_store_global(&b, dst, 4, over(&b, nir_channel(&b, p2, 0), d,
 								  nir_channel(&b, p2, 1)), 1);
@@ -141,7 +144,7 @@ static nir_shader *build(unsigned op)
 						      nir_ior(&b, nir_ishl_imm(&b, nir_iand_imm(&b, s, 0xFF), 16),
 							      byte_of(&b, s, 16)));
 				s = nir_bcsel(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 1), 0), sw, s);
-				if (op == OP_COPY) {
+				if (op_kind[op] == OP_COPY) {
 					nir_store_global(&b, dst, 4, s, 1);
 				} else {
 					nir_def *ga = nir_channel(&b, p2, 1);
@@ -202,8 +205,8 @@ int main(int argc, char **argv)
 	fprintf(f, "/* h.engine_bin: made by shaders.mkengine (shaders.build.sh) with Mesa 25.2.8's\n"
 		   " * Midgard compiler on the build machine.  Do not edit: run build.sh. */\n\n");
 	fprintf(f, "#define PE_WG_X %uu\n#define PE_WG_Y %uu\n#define PE_OPS %u\n"
-		   "static const uint32_t pe_px[PE_OPS] = { %uu, %uu, %uu };\n\n", WG_X, WG_Y, OPS,
-		PXS[0], PXS[1], PXS[2]);
+		   "static const uint32_t pe_px[PE_OPS] = { %uu, %uu, %uu, %uu, %uu };\n\n", WG_X, WG_Y,
+		OPS, PXS[0], PXS[1], PXS[2], PXS[3], PXS[4]);
 
 	for (unsigned op = 0; op < OPS; op++) {
 		nir_shader *s = build(op);
@@ -250,13 +253,23 @@ int main(int argc, char **argv)
 		util_dynarray_fini(&bin);
 		ralloc_free(s);
 	}
-	fprintf(f, "static const uint32_t *const pe_shader[PE_OPS] = { pe_shader_copy, pe_shader_fill, "
-		   "pe_shader_blend };\nstatic const uint32_t pe_shader_words[PE_OPS] = { "
-		   "sizeof pe_shader_copy / 4, sizeof pe_shader_fill / 4, sizeof pe_shader_blend / 4 };\n"
-		   "static const uint32_t *const pe_rsd[PE_OPS] = { pe_rsd_copy, pe_rsd_fill, pe_rsd_blend };\n"
-		   "static const uint16_t *const pe_push[PE_OPS] = { pe_push_copy, pe_push_fill, "
-		   "pe_push_blend };\nstatic const uint32_t pe_push_count[PE_OPS] = { PE_PUSH_copy, "
-		   "PE_PUSH_fill, PE_PUSH_blend };\n\n");
+	{
+		static const char *const arr[4][2] = { { "uint32_t *", "pe_shader" },
+			{ "uint32_t *", "pe_rsd" }, { "uint16_t *", "pe_push" }, { "", "" } };
+		for (unsigned k = 0; k < 3; k++) {
+			fprintf(f, "static const %sconst %s[PE_OPS] = {", arr[k][0], arr[k][1]);
+			for (unsigned op = 0; op < OPS; op++)
+				fprintf(f, " %s_%s,", arr[k][1], op_name[op]);
+			fprintf(f, " };\n");
+		}
+		fprintf(f, "static const uint32_t pe_shader_words[PE_OPS] = {");
+		for (unsigned op = 0; op < OPS; op++)
+			fprintf(f, " sizeof pe_shader_%s / 4,", op_name[op]);
+		fprintf(f, " };\nstatic const uint32_t pe_push_count[PE_OPS] = {");
+		for (unsigned op = 0; op < OPS; op++)
+			fprintf(f, " PE_PUSH_%s,", op_name[op]);
+		fprintf(f, " };\n\n");
+	}
 
 	/* The compute job: a header (64-bit, type compute, index 1, no next),
 	 * the invocation and task split (patched per job), and the draw
