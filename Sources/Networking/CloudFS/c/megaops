@@ -1,0 +1,1446 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* megaops.c: a MEGA account as CloudFS uses it (Doc.Plans.CloudDrives
+ * 11): signing in, the file tree, and each file operation, over the
+ * transport h.mega's mega_io_t gives (c.mega: c.http and AcornSSL; the
+ * host test: plain sockets to test/mockmega.py).  Plain C, no OS calls.
+ *
+ *   - The API: JSON arrays of commands POSTed to /cs?id=<n>&sid=<session>,
+ *     answered by an array of results, each an object or an error number;
+ *     -3 (try again) and -4 (rate limit) asked again after 1, 2, 4 ... s.
+ *   - Signing in: "us0" says whether the account is v1 or v2 (and gives a
+ *     v2 account's salt); the password key and the user hash are derived
+ *     here (c.megacrypto), "us" answers with the master key (under the
+ *     password key), the RSA key (under the master key) and the session
+ *     ID (to the RSA key), or "tsid" for an account with no RSA key.  -26
+ *     asks for the two-step code.  The password is never kept.
+ *   - The tree: "f" whole, every node's key and attributes decrypted
+ *     here; kept until "sc" says something changed (asked at most every
+ *     ten seconds, when a folder is listed).  Folders shown are the Cloud
+ *     Drive's (the root); the rubbish bin and inbox are not.  Two nodes
+ *     of one name in one folder are shown as name, name~2, ...
+ *   - Files: AES-128-CTR, read in ranges ("/from-to" on the download
+ *     address), checked against the meta-MAC whenever a file is read from
+ *     its start to its end in order; written in pieces of whole chunks
+ *     (about 4 MB) to the upload address, each with its "d" check, then
+ *     "p" makes the node (replacing an old one as a new version, "ov").
+ *   - Delete moves to the rubbish bin, as MEGA's own apps do. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "mega.h"
+
+#define REFRESH_CS   1000ul           /* "sc" asked at most this often */
+#define STALE_CS     30000ul          /* the tree fetched again after this if "sc" fails */
+#define REPLY_MOST   (64u << 20)
+
+const cloud_provider_t cloud_mega = {
+  "MEGA", "MEGA", "cloud:mega",
+  { MEGA_API_HOST, MEGA_API_HOST, MEGA_API_HOST },
+  false, NULL,
+  { NULL, NULL, NULL, NULL, NULL, NULL, false, false, false },
+  NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+  0, NULL, NULL, NULL, NULL, NULL, NULL, false,
+  true
+};
+
+static char *dupstr(const char *s)
+{
+  size_t n = strlen(s) + 1;
+  char  *d = malloc(n);
+  if (d != NULL)
+    memcpy(d, s, n);
+  return d;
+}
+
+static void wipe(void *p, size_t n)
+{
+  volatile uint8_t *v = p;
+  while (n-- > 0)
+    *v++ = 0;
+}
+
+static void lock(mega_t *m)
+{
+  if (m->io.lock != NULL)
+    m->io.lock(m->io.ctx);
+}
+
+static void unlock(mega_t *m)
+{
+  if (m->io.unlock != NULL)
+    m->io.unlock(m->io.ctx);
+}
+
+/* The API's error numbers in WebDAV's terms. */
+static int status_of(int err)
+{
+  switch (err) {
+  case MEGA_ENOENT: return 404;
+  case MEGA_EACCESS: return 403;
+  case MEGA_EEXIST: return 405;
+  case MEGA_EOVERQUOTA: case MEGA_EGOINGOVERQUOTA: return 507;
+  case MEGA_EAGAIN: case MEGA_ERATELIMIT: case MEGA_ETEMPUNAVAIL: return 503;
+  case MEGA_ETOOMANY: case MEGA_ETOOMANYCONNECTIONS: return 429;
+  case MEGA_EARGS: return 400;
+  case MEGA_ECIRCULAR: return 409;
+  case MEGA_ESID: case MEGA_EBLOCKED: return 401;
+  }
+  return 502;
+}
+
+/* --- the secret ------------------------------------------------------------------------- */
+
+void mega_init(mega_t *m, const mega_io_t *io)
+{
+  memset(m, 0, sizeof *m);
+  m->io = *io;
+  if (io->random == NULL || !io->random(&m->seq, sizeof m->seq))
+    m->seq = 1;
+  m->seq %= 1000000000ul;
+}
+
+void mega_tree_free(mtree_t *t)
+{
+  for (unsigned i = 0; i < t->count; i++) {
+    free(t->nodes[i].name);
+    free(t->nodes[i].attr);
+  }
+  if (t->nodes != NULL)
+    wipe(t->nodes, t->room * sizeof *t->nodes);
+  free(t->nodes);
+  if (t->shares != NULL)
+    wipe(t->shares, t->nshares * sizeof *t->shares);
+  free(t->shares);
+  memset(t, 0, sizeof *t);
+}
+
+void mega_free(mega_t *m)
+{
+  mega_tree_free(&m->tree);
+  for (int s = 0; s < 2; s++)
+    if (m->verify[s].on)
+      mega_stream_free(&m->verify[s].st);
+  wipe(m, sizeof *m);
+}
+
+bool mega_secret_make(const mega_t *m, char *out, size_t size)
+{
+  char mk[32];
+  int  n;
+
+  if (mega_b64enc(m->mk, 16, mk, sizeof mk) == 0)
+    return false;
+  n = snprintf(out, size, "v1;mega=1;sid=%s;mk=%s;u=%s", m->sid, mk, m->uh);
+  wipe(mk, sizeof mk);
+  return n > 0 && (size_t)n < size;
+}
+
+static bool field(const char *s, const char *name, char *out, size_t size)
+{
+  size_t      n = strlen(name);
+  const char *p = s;
+
+  out[0] = '\0';
+  while ((p = strstr(p, name)) != NULL) {
+    if ((p == s || p[-1] == ';') && p[n] == '=') {
+      size_t k = strcspn(p + n + 1, ";");
+      if (k >= size)
+        return false;
+      memcpy(out, p + n + 1, k);
+      out[k] = '\0';
+      return true;
+    }
+    p += n;
+  }
+  return false;
+}
+
+bool mega_secret_read(mega_t *m, const char *secret)
+{
+  char mk[40], flag[8];
+  bool ok;
+
+  if (secret == NULL || strncmp(secret, "v1;", 3) != 0 || !field(secret + 3, "mega", flag, sizeof flag))
+    return false;
+  ok = field(secret + 3, "sid", m->sid, sizeof m->sid) && m->sid[0] != '\0' &&
+       field(secret + 3, "u", m->uh, sizeof m->uh) && field(secret + 3, "mk", mk, sizeof mk) &&
+       mega_b64dec(mk, (size_t)-1, m->mk, sizeof m->mk) == 16;
+  wipe(mk, sizeof mk);
+  if (!ok) {
+    wipe(m->mk, sizeof m->mk);
+    m->sid[0] = '\0';
+  }
+  return ok;
+}
+
+/* --- requests ------------------------------------------------------------------------- */
+
+typedef struct {
+  json_t j;
+  char  *text;
+} reply_t;
+
+static void reply_free(reply_t *r)
+{
+  json_free(&r->j);
+  if (r->text != NULL) {
+    wipe(r->text, strlen(r->text));
+    free(r->text);
+  }
+  memset(r, 0, sizeof *r);
+}
+
+/* A whole-request error number, or 0. */
+static int whole_error(const json_t *j)
+{
+  char t[24];
+
+  if (j->count == 0 || j->tok[0].type != J_PRIMITIVE || !json_str(j, 0, t, sizeof t) || t[0] != '-')
+    return 0;
+  return atoi(t);
+}
+
+int mega_result(const json_t *j, int *err)
+{
+  int  t;
+  char n[24];
+
+  *err = 0;
+  if (j->count == 0) {
+    *err = MEGA_E_REPLY;
+    return -1;
+  }
+  if (j->tok[0].type == J_PRIMITIVE) {
+    *err = json_str(j, 0, n, sizeof n) ? atoi(n) : MEGA_E_REPLY;
+    if (*err == 0)
+      *err = MEGA_E_REPLY;
+    return -1;
+  }
+  if (j->tok[0].type != J_ARRAY || (t = json_at(j, 0, 0)) < 0) {
+    *err = MEGA_E_REPLY;
+    return -1;
+  }
+  if (j->tok[t].type == J_PRIMITIVE && json_str(j, t, n, sizeof n) && (n[0] == '-' || n[0] == '0') &&
+      atoi(n) < 0) {
+    *err = atoi(n);
+    return -1;
+  }
+  return t;
+}
+
+/* One command (a JSON object) to /cs; the first result's token in *t
+ * (a number 0 if it said only OK), or the API's error. */
+static int command(mega_t *m, int side, const char *cmd, bool with_sid, reply_t *r, int *t)
+{
+  size_t len = strlen(cmd);
+  char  *body = malloc(len + 3), target[256];
+  int    e = 0;
+
+  memset(r, 0, sizeof *r);
+  *t = -1;
+  if (body == NULL)
+    return MEGA_E_MEM;
+  body[0] = '[';
+  memcpy(body + 1, cmd, len);
+  body[len + 1] = ']';
+  body[len + 2] = '\0';
+  for (unsigned attempt = 0;; attempt++) {
+    size_t outlen = 0;
+    int    status = 0;
+    snprintf(target, sizeof target, "/cs?id=%lu%s%s%s%s", m->seq++, with_sid ? "&sid=" : "",
+             with_sid ? m->sid : "", m->ak[0] != '\0' ? "&ak=" : "", m->ak);
+    memset(r, 0, sizeof *r);
+    e = m->io.api(m->io.ctx, side, target, body, len + 2, &r->text, &outlen, &status);
+    if (e != 0)
+      break;
+    if (status != 200 || r->text == NULL || !json_parse(&r->j, r->text, outlen)) {
+      reply_free(r);
+      e = status == 200 || status == 0 ? MEGA_E_REPLY : status == 500 || status == 503 ? MEGA_EAGAIN
+                                                                                       : MEGA_E_REPLY;
+    } else {
+      e = whole_error(&r->j);
+      if (e == 0) {
+        *t = mega_result(&r->j, &e);
+        if (*t < 0 && e == MEGA_E_REPLY)
+          e = MEGA_E_REPLY;
+      }
+    }
+    if ((e == MEGA_EAGAIN || e == MEGA_ERATELIMIT) && attempt < (side != 0 ? 5u : 2u)) {
+      reply_free(r);
+      if (m->io.sleep_cs != NULL)
+        m->io.sleep_cs(100u << attempt);
+      continue;
+    }
+    break;
+  }
+  wipe(body, len + 2);
+  free(body);
+  return e;                             /* the reply is the caller's to free, whatever came */
+}
+
+static const char *jstr(const char *s, char *out, size_t size)
+{
+  if (!json_escape(s, out, size, false))
+    out[0] = '\0';
+  return out;
+}
+
+/* --- signing in ------------------------------------------------------------------------ */
+
+static void lower(const char *in, char *out, size_t size)
+{
+  size_t i = 0;
+
+  for (; in[i] != '\0' && i + 1 < size; i++)
+    out[i] = in[i] >= 'A' && in[i] <= 'Z' ? (char)(in[i] + 32) : in[i];
+  out[i] = '\0';
+}
+
+int mega_signin(mega_t *m, const char *email, const char *password, const char *code)
+{
+  char     em[256], emj[600], uh[64], cmd[1024], salt64[128], b[64];
+  uint8_t  salt[64], dk[32], pwkey[16], hash[8];
+  uint8_t *privk = NULL, *csid = NULL;
+  reply_t  r;
+  int      t, e, v = 1;
+  long     saltlen = 0;
+
+  lower(email, em, sizeof em);
+  jstr(em, emj, sizeof emj);
+  snprintf(cmd, sizeof cmd, "{\"a\":\"us0\",\"user\":\"%s\"}", emj);
+  if ((e = command(m, 0, cmd, false, &r, &t)) != 0) {
+    reply_free(&r);
+    return e;
+  }
+  if (json_str(&r.j, json_get(&r.j, t, "v"), b, sizeof b))
+    v = atoi(b);
+  if (v == 2) {
+    if (!json_str(&r.j, json_get(&r.j, t, "s"), salt64, sizeof salt64) ||
+        (saltlen = mega_b64dec(salt64, (size_t)-1, salt, sizeof salt)) <= 0) {
+      reply_free(&r);
+      return MEGA_E_REPLY;
+    }
+  }
+  reply_free(&r);
+  if (v == 2) {
+    if (!mega_derive_v2(password, salt, (size_t)saltlen, dk))
+      return MEGA_E_MEM;
+    memcpy(pwkey, dk, 16);
+    mega_b64enc(dk + 16, 16, uh, sizeof uh);
+  } else {
+    if (!mega_pw_key_v1(password, pwkey))
+      return MEGA_E_LOGIN;
+    mega_hash_v1(em, pwkey, hash);
+    mega_b64enc(hash, 8, uh, sizeof uh);
+  }
+  wipe(dk, sizeof dk);
+  if (code != NULL && code[0] != '\0') {
+    char cj[40];
+    snprintf(cmd, sizeof cmd, "{\"a\":\"us\",\"user\":\"%s\",\"uh\":\"%s\",\"mfa\":\"%s\"}", emj, uh,
+             jstr(code, cj, sizeof cj));
+  } else
+    snprintf(cmd, sizeof cmd, "{\"a\":\"us\",\"user\":\"%s\",\"uh\":\"%s\"}", emj, uh);
+  wipe(uh, sizeof uh);
+  e = command(m, 0, cmd, false, &r, &t);
+  wipe(cmd, sizeof cmd);
+  if (e == 0 && r.j.tok[t].type != J_OBJECT)
+    e = MEGA_E_REPLY;
+  if (e == 0) {
+    char   k64[64], u[32], *pk64 = NULL, *cs64 = NULL;
+    size_t room = 0;
+    long   klen, plen = 0, clen = 0;
+    uint8_t sid[MEGA_SIDLEN];
+    int    tp = json_get(&r.j, t, "privk"), tc = json_get(&r.j, t, "csid"), tt = json_get(&r.j, t, "tsid");
+
+    e = MEGA_E_LOGIN;
+    if (!json_str(&r.j, json_get(&r.j, t, "k"), k64, sizeof k64) ||
+        (klen = mega_b64dec(k64, (size_t)-1, m->mk, sizeof m->mk)) != 16 ||
+        !json_str(&r.j, json_get(&r.j, t, "u"), u, sizeof u))
+      goto signed_out;
+    mega_aes_ecb(pwkey, m->mk, 16, false);
+    snprintf(m->uh, sizeof m->uh, "%.15s", u);
+    if (tt >= 0) {
+      char ts64[96];
+      if (json_str(&r.j, tt, ts64, sizeof ts64) &&
+          mega_b64dec(ts64, (size_t)-1, sid, sizeof sid) == (long)MEGA_SIDLEN &&
+          mega_tsid_ok(m->mk, sid, MEGA_SIDLEN)) {
+        mega_b64enc(sid, MEGA_SIDLEN, m->sid, sizeof m->sid);
+        e = 0;
+      }
+      goto signed_out;
+    }
+    if (tp < 0 || tc < 0)
+      goto signed_out;
+    room = r.j.tok[tp].end - r.j.tok[tp].start + 4;
+    if ((pk64 = malloc(room)) == NULL || (privk = malloc(room)) == NULL ||
+        (cs64 = malloc(r.j.tok[tc].end - r.j.tok[tc].start + 4)) == NULL ||
+        (csid = malloc(r.j.tok[tc].end - r.j.tok[tc].start + 4)) == NULL) {
+      e = MEGA_E_MEM;
+      goto signed_out;
+    }
+    if (!json_str(&r.j, tp, pk64, room) ||
+        (plen = mega_b64dec(pk64, (size_t)-1, privk, room)) < 256 || plen % 16 != 0 ||
+        !json_str(&r.j, tc, cs64, r.j.tok[tc].end - r.j.tok[tc].start + 4) ||
+        (clen = mega_b64dec(cs64, (size_t)-1, csid, r.j.tok[tc].end - r.j.tok[tc].start + 4)) < 32)
+      goto signed_out;
+    mega_aes_ecb(m->mk, privk, (size_t)plen, false);
+    if (!mega_rsa_sid(privk, (size_t)plen, csid, (size_t)clen, sid))
+      goto signed_out;
+    /* the session names its user: it must be this one */
+    if (strlen(u) != 11 || memcmp(sid + 16, u, 11) != 0)
+      goto signed_out;
+    mega_b64enc(sid, MEGA_SIDLEN, m->sid, sizeof m->sid);
+    e = 0;
+signed_out:
+    wipe(sid, sizeof sid);
+    wipe(k64, sizeof k64);
+    if (pk64 != NULL) {
+      wipe(pk64, room);
+      free(pk64);
+    }
+    if (privk != NULL) {
+      wipe(privk, room);
+      free(privk);
+    }
+    free(cs64);
+    free(csid);
+    privk = csid = NULL;
+    if (e != 0) {
+      wipe(m->mk, sizeof m->mk);
+      m->sid[0] = '\0';
+    }
+  }
+  wipe(pwkey, sizeof pwkey);
+  reply_free(&r);
+  return e;
+}
+
+/* --- the tree ----------------------------------------------------------------------------- */
+
+static bool tree_add(mtree_t *t, const mnode_t *n)
+{
+  if (t->count == t->room) {
+    unsigned room = t->room != 0 ? t->room * 2 : 256;
+    mnode_t *more = realloc(t->nodes, room * sizeof *more);
+    if (more == NULL)
+      return false;
+    t->nodes = more;
+    t->room = room;
+  }
+  t->nodes[t->count++] = *n;
+  return true;
+}
+
+static const uint8_t *share_key(const mtree_t *t, const char *h)
+{
+  for (unsigned i = 0; i < t->nshares; i++)
+    if (strcmp(t->shares[i].h, h) == 0)
+      return t->shares[i].key;
+  return NULL;
+}
+
+/* A node's attributes key: a folder's own, a file's halves XORed. */
+static void attr_key(const mnode_t *n, uint8_t k[16])
+{
+  for (int i = 0; i < 16; i++)
+    k[i] = n->t == 0 ? (uint8_t)(n->key[i] ^ n->key[16 + i]) : n->key[i];
+}
+
+/* One node object from "f" (or a "p" reply): its key found among
+ * "user:key/share:key" and decrypted, its name from the attributes. */
+static bool node_read(const mega_t *m, const mtree_t *tree, const json_t *j, int t, mnode_t *n)
+{
+  char     kt[1200], b[40], *at;
+  size_t   alen;
+  uint64_t v;
+
+  memset(n, 0, sizeof *n);
+  n->ts = -1;
+  if (!json_str(j, json_get(j, t, "h"), n->h, sizeof n->h))
+    return false;
+  (void)json_str(j, json_get(j, t, "p"), n->p, sizeof n->p);
+  if (json_u64(j, json_get(j, t, "t"), &v))
+    n->t = (uint8_t)v;
+  if (json_u64(j, json_get(j, t, "s"), &v))
+    n->s = v;
+  if (json_u64(j, json_get(j, t, "ts"), &v))
+    n->ts = (int64_t)v;
+  if (n->t > 1)
+    return true;                        /* the root, inbox, rubbish: no key, no name */
+  if (json_str(j, json_get(j, t, "k"), kt, sizeof kt)) {
+    char *p = kt;
+    while (p != NULL && *p != '\0' && !n->keyed) {
+      char          *slash = strchr(p, '/'), *colon;
+      const uint8_t *with = NULL;
+      if (slash != NULL)
+        *slash = '\0';
+      colon = strchr(p, ':');
+      if (colon != NULL) {
+        *colon = '\0';
+        if (strcmp(p, m->uh) == 0)
+          with = m->mk;
+        else
+          with = share_key(tree, p);
+        if (with != NULL) {
+          uint8_t key[64];
+          long    kl = mega_b64dec(colon + 1, (size_t)-1, key, sizeof key);
+          size_t  want = n->t == 0 ? 32 : 16;
+          if (kl == (long)want) {
+            mega_aes_ecb(with, key, want, false);
+            memcpy(n->key, key, want);
+            n->keyed = true;
+          }
+          wipe(key, sizeof key);
+        }
+      }
+      p = slash != NULL ? slash + 1 : NULL;
+    }
+    wipe(kt, sizeof kt);
+  }
+  {
+    int ta = json_get(j, t, "a");
+    if (n->keyed && ta >= 0 && j->tok[ta].type == J_STRING) {
+      alen = j->tok[ta].end - j->tok[ta].start + 2;
+      if ((at = malloc(alen)) != NULL && json_str(j, ta, at, alen)) {
+        char   *json = malloc(alen);
+        uint8_t k[16];
+        attr_key(n, k);
+        if (json != NULL && mega_attr_decrypt(k, at, json, alen)) {
+          json_t aj;
+          char   name[1024];
+          if (json_parse(&aj, json, strlen(json))) {
+            if (json_str(&aj, json_get(&aj, 0, "n"), name, sizeof name) && name[0] != '\0' &&
+                strchr(name, '/') == NULL)
+              n->name = dupstr(name);
+            json_free(&aj);
+          }
+          n->attr = json;
+          json = NULL;
+        }
+        wipe(k, sizeof k);
+        free(json);
+      }
+      free(at);
+    }
+  }
+  (void)b;
+  return true;
+}
+
+int mega_parse_tree(const mega_t *m, const json_t *j, int obj, mtree_t *t)
+{
+  int ok = json_get(j, obj, "ok"), f = json_get(j, obj, "f"), e;
+
+  memset(t, 0, sizeof *t);
+  (void)json_str(j, json_get(j, obj, "sn"), t->sn, sizeof t->sn);
+  if (ok >= 0 && j->tok[ok].type == J_ARRAY && j->tok[ok].size > 0) {
+    int s = ok + 1;
+    if ((t->shares = calloc(j->tok[ok].size, sizeof *t->shares)) == NULL)
+      return MEGA_E_MEM;
+    for (uint32_t i = 0; i < j->tok[ok].size && s > 0 && (unsigned)s < j->count; i++) {
+      char    k64[64];
+      uint8_t k[32];
+      mshare_t *sh = &t->shares[t->nshares];
+      if (json_str(j, json_get(j, s, "h"), sh->h, sizeof sh->h) &&
+          json_str(j, json_get(j, s, "k"), k64, sizeof k64) &&
+          mega_b64dec(k64, (size_t)-1, k, sizeof k) == 16) {
+        mega_aes_ecb(m->mk, k, 16, false);
+        memcpy(sh->key, k, 16);
+        t->nshares++;
+      }
+      wipe(k, sizeof k);
+      s = j->tok[s].next;
+    }
+  }
+  if (f < 0 || j->tok[f].type != J_ARRAY)
+    return MEGA_E_REPLY;
+  e = 0;
+  {
+    int n = f + 1;
+    for (uint32_t i = 0; i < j->tok[f].size && n > 0 && (unsigned)n < j->count; i++) {
+      mnode_t node;
+      if (node_read(m, t, j, n, &node)) {
+        if (node.t == 2)
+          snprintf(t->root, sizeof t->root, "%s", node.h);
+        else if (node.t == 4)
+          snprintf(t->rubbish, sizeof t->rubbish, "%s", node.h);
+        if (!tree_add(t, &node)) {
+          free(node.name);
+          free(node.attr);
+          e = MEGA_E_MEM;
+          break;
+        }
+      }
+      n = j->tok[n].next;
+    }
+  }
+  if (e == 0 && t->root[0] == '\0')
+    e = MEGA_E_REPLY;
+  if (e != 0)
+    mega_tree_free(t);
+  return e;
+}
+
+static int fetch(mega_t *m, int side)
+{
+  reply_t r;
+  mtree_t fresh;
+  int     t, e;
+
+  if ((e = command(m, side, "{\"a\":\"f\",\"c\":1,\"r\":1}", true, &r, &t)) == 0)
+    e = mega_parse_tree(m, &r.j, t, &fresh);
+  reply_free(&r);
+  if (e != 0)
+    return e;
+  lock(m);
+  mega_tree_free(&m->tree);
+  m->tree = fresh;
+  m->have_tree = true;
+  m->fetched_cs = m->checked_cs = m->io.now_cs != NULL ? m->io.now_cs() : 0;
+  m->fetches++;
+  unlock(m);
+  return 0;
+}
+
+int mega_refresh(mega_t *m, int side, bool force)
+{
+  unsigned long now = m->io.now_cs != NULL ? m->io.now_cs() : 0;
+  char          target[256], *text = NULL;
+  size_t        outlen = 0;
+  int           status = 0, e;
+  json_t        j;
+  bool          changed = true;
+
+  if (force || !m->have_tree)
+    return fetch(m, side);
+  if (now - m->checked_cs < REFRESH_CS)
+    return 0;
+  /* "sc": answered with what happened since sn ("a"), or where to wait
+   * for the next thing ("w"), which means nothing yet. */
+  snprintf(target, sizeof target, "/sc?sn=%s&sid=%s%s%s", m->tree.sn, m->sid,
+           m->ak[0] != '\0' ? "&ak=" : "", m->ak);
+  e = m->io.api(m->io.ctx, side, target, "", 0, &text, &outlen, &status);
+  if (e != 0) {
+    free(text);
+    return e;
+  }
+  if (status == 200 && text != NULL && json_parse(&j, text, outlen)) {
+    int a = json_get(&j, 0, "a");
+    if (whole_error(&j) == MEGA_ESID) {
+      json_free(&j);
+      free(text);
+      return MEGA_ESID;
+    }
+    if (json_get(&j, 0, "w") >= 0 && (a < 0 || j.tok[a].size == 0))
+      changed = false;
+    json_free(&j);
+  } else if (now - m->fetched_cs < STALE_CS)
+    changed = false;
+  free(text);
+  m->checked_cs = now;
+  return changed ? fetch(m, side) : 0;
+}
+
+/* The children of folder ph that can be shown, sorted by name (then
+ * handle), with the names they are shown by. */
+typedef struct {
+  unsigned i;
+  char     shown[300];
+} kid_t;
+
+static int kid_cmp(const mtree_t *t, const kid_t *a, const kid_t *b)
+{
+  const mnode_t *x = &t->nodes[a->i], *y = &t->nodes[b->i];
+  int            c = strcasecmp(x->name, y->name);
+  return c != 0 ? c : strcmp(x->h, y->h);
+}
+
+/* Shell sort: no context-free comparison (qsort's) is needed, so two
+ * discs' trees can be sorted at once. */
+static void kid_sort(const mtree_t *t, kid_t *v, unsigned n)
+{
+  for (unsigned gap = n / 2; gap > 0; gap /= 2)
+    for (unsigned i = gap; i < n; i++) {
+      unsigned j = i;
+      unsigned vi = v[i].i;
+      kid_t    key = { vi, "" };
+      while (j >= gap && kid_cmp(t, &v[j - gap], &key) > 0) {
+        v[j].i = v[j - gap].i;
+        j -= gap;
+      }
+      v[j].i = vi;
+    }
+}
+
+/* With the lock: the kids (malloc'd) and how many. */
+static unsigned kids(mtree_t *t, const char *ph, kid_t **out)
+{
+  unsigned n = 0, k = 0, dup = 0;
+  kid_t   *v;
+
+  *out = NULL;
+  for (unsigned i = 0; i < t->count; i++)
+    if (t->nodes[i].t <= 1 && t->nodes[i].name != NULL && strcmp(t->nodes[i].p, ph) == 0)
+      n++;
+  if (n == 0 || (v = malloc(n * sizeof *v)) == NULL)
+    return 0;
+  for (unsigned i = 0; i < t->count; i++)
+    if (t->nodes[i].t <= 1 && t->nodes[i].name != NULL && strcmp(t->nodes[i].p, ph) == 0)
+      v[k++].i = i;
+  kid_sort(t, v, n);
+  for (k = 0; k < n; k++) {
+    const char *name = t->nodes[v[k].i].name;
+    if (k > 0 && strcasecmp(name, t->nodes[v[k - 1].i].name) == 0)
+      dup++;
+    else
+      dup = 0;
+    if (dup == 0)
+      snprintf(v[k].shown, sizeof v[k].shown, "%.255s", name);
+    else
+      snprintf(v[k].shown, sizeof v[k].shown, "%.240s~%u", name, dup + 1);
+  }
+  *out = v;
+  return n;
+}
+
+/* With the lock: the node at path, or -1. */
+static int resolve(mtree_t *t, const char *path)
+{
+  int         at = -1;
+  const char *p = path;
+
+  for (unsigned i = 0; i < t->count && at < 0; i++)
+    if (strcmp(t->nodes[i].h, t->root) == 0)
+      at = (int)i;
+  while (at >= 0 && *p != '\0') {
+    char     part[300];
+    size_t   n;
+    kid_t   *v;
+    unsigned c;
+    int      next = -1;
+    while (*p == '/')
+      p++;
+    if (*p == '\0')
+      break;
+    n = strcspn(p, "/");
+    if (n >= sizeof part)
+      return -1;
+    memcpy(part, p, n);
+    part[n] = '\0';
+    p += n;
+    if (t->nodes[at].t == 0)
+      return -1;
+    c = kids(t, t->nodes[at].h, &v);
+    for (unsigned k = 0; k < c && next < 0; k++)
+      if (strcasecmp(v[k].shown, part) == 0)
+        next = (int)v[k].i;
+    free(v);
+    at = next;
+  }
+  return at;
+}
+
+static void entry_of(const mnode_t *n, const char *shown, centry_t *e)
+{
+  memset(e, 0, sizeof *e);
+  snprintf(e->name, sizeof e->name, "%s", shown);
+  e->dir = n->t != 0;
+  e->have_size = !e->dir;
+  e->size = n->s;
+  e->mtime = n->ts;
+  snprintf(e->version, sizeof e->version, "%s", n->h);
+  snprintf(e->id, sizeof e->id, "%s", n->h);
+}
+
+int mega_list(mega_t *m, int side, const char *path, cloud_each_fn each, void *ctx, int *status)
+{
+  int at, e;
+
+  if ((e = mega_refresh(m, side, false)) != 0)
+    return e;
+  lock(m);
+  at = resolve(&m->tree, path);
+  if (at < 0)
+    *status = 404;
+  else if (m->tree.nodes[at].t == 0)
+    *status = 404;
+  else {
+    kid_t   *v;
+    unsigned c = kids(&m->tree, m->tree.nodes[at].h, &v);
+    for (unsigned k = 0; k < c; k++) {
+      centry_t ent;
+      entry_of(&m->tree.nodes[v[k].i], v[k].shown, &ent);
+      if (!each(ctx, &ent))
+        break;
+    }
+    free(v);
+    *status = 200;
+  }
+  unlock(m);
+  return 0;
+}
+
+int mega_stat(mega_t *m, const char *path, centry_t *e, bool *found)
+{
+  int at;
+
+  lock(m);
+  at = resolve(&m->tree, path);
+  *found = at >= 0;
+  if (at >= 0) {
+    const char *slash = strrchr(path, '/');
+    entry_of(&m->tree.nodes[at], slash != NULL ? slash + 1 : path, e);
+  }
+  unlock(m);
+  return 0;
+}
+
+/* A node copied out (name and attributes too, malloc'd) by path. */
+static bool copy_at(mega_t *m, const char *path, mnode_t *out)
+{
+  int at;
+
+  memset(out, 0, sizeof *out);
+  lock(m);
+  at = resolve(&m->tree, path);
+  if (at >= 0) {
+    *out = m->tree.nodes[at];
+    out->name = out->name != NULL ? dupstr(out->name) : NULL;
+    out->attr = out->attr != NULL ? dupstr(out->attr) : NULL;
+  }
+  unlock(m);
+  return at >= 0;
+}
+
+static void node_drop(mnode_t *n)
+{
+  free(n->name);
+  free(n->attr);
+  wipe(n, sizeof *n);
+}
+
+static void split(const char *path, char *parent, size_t psize, const char **leaf)
+{
+  const char *slash = strrchr(path, '/');
+
+  if (slash == NULL) {
+    parent[0] = '\0';
+    *leaf = path;
+    return;
+  }
+  snprintf(parent, psize, "%.*s", (int)(slash - path), path);
+  *leaf = slash + 1;
+}
+
+/* --- reading -------------------------------------------------------------------------------- */
+
+typedef struct {
+  mega_stream_t ctr;
+  uint64_t      at, got;
+  mega_t       *m;
+  int           side;
+  bool          verifying;
+  bool        (*sink)(void *s, const void *d, size_t n);
+  void         *sctx;
+  uint8_t       buf[16384];
+} dl_t;
+
+static bool dl_sink(void *ctx, const void *data, size_t n)
+{
+  dl_t          *d = ctx;
+  const uint8_t *p = data;
+
+  while (n > 0) {
+    size_t k = n < sizeof d->buf ? n : sizeof d->buf;
+    memcpy(d->buf, p, k);
+    mega_stream_crypt(&d->ctr, d->at, d->buf, k);
+    if (d->verifying)
+      mega_stream_mac(&d->m->verify[d->side].st, d->buf, k);
+    if (!d->sink(d->sctx, d->buf, k))
+      return false;
+    d->at += k;
+    d->got += k;
+    p += k;
+    n -= k;
+  }
+  return true;
+}
+
+int mega_get(mega_t *m, int side, const char *path, uint64_t from, uint64_t length,
+             bool (*sink)(void *s, const void *d, size_t n), void *sctx, int *status)
+{
+  mnode_t  n;
+  uint8_t  aes[16], nonce[8], mac[8];
+  char     cmd[160], url[1200], full[1300];
+  reply_t  r;
+  uint64_t to;
+  int      t, e;
+  dl_t    *d;
+  mega_verify_t *v = &m->verify[side];
+
+  if (!copy_at(m, path, &n)) {
+    *status = 404;
+    return 0;
+  }
+  if (n.t != 0 || !n.keyed) {
+    *status = n.t != 0 ? 404 : 403;
+    node_drop(&n);
+    return 0;
+  }
+  if (from >= n.s) {
+    *status = from == 0 ? 200 : 416;
+    node_drop(&n);
+    return 0;
+  }
+  to = length == 0 || from + length > n.s ? n.s - 1 : from + length - 1;
+  snprintf(cmd, sizeof cmd, "{\"a\":\"g\",\"g\":1,\"ssl\":2,\"n\":\"%s\"}", n.h);
+  if ((e = command(m, side, cmd, true, &r, &t)) != 0 ||
+      !json_str(&r.j, json_get(&r.j, t, "g"), url, sizeof url)) {
+    reply_free(&r);
+    node_drop(&n);
+    if (e != 0 && e > -1000) {
+      *status = status_of(e);
+      return e == MEGA_ESID || e == MEGA_EBLOCKED ? e : 0;
+    }
+    return e != 0 ? e : MEGA_E_REPLY;
+  }
+  reply_free(&r);
+  snprintf(full, sizeof full, "%s/%llu-%llu", url, (unsigned long long)from, (unsigned long long)to);
+  mega_file_key_split(n.key, aes, nonce, mac);
+  if ((d = calloc(1, sizeof *d)) == NULL) {
+    node_drop(&n);
+    return MEGA_E_MEM;
+  }
+  mega_stream_init(&d->ctr, aes, nonce);
+  d->at = from;
+  d->m = m;
+  d->side = side;
+  d->sink = sink;
+  d->sctx = sctx;
+  /* In order from the start: the MAC is checked as the bytes come. */
+  if (from == 0) {
+    if (v->on)
+      mega_stream_free(&v->st);
+    mega_stream_init(&v->st, aes, nonce);
+    snprintf(v->h, sizeof v->h, "%s", n.h);
+    memcpy(v->want, mac, 8);
+    v->size = n.s;
+    v->next = 0;
+    v->on = true;
+  } else if (v->on && (strcmp(v->h, n.h) != 0 || v->next != from)) {
+    mega_stream_free(&v->st);
+    v->on = false;
+  }
+  d->verifying = v->on;
+  e = m->io.get(m->io.ctx, side, full, dl_sink, d, status);
+  if (e == 0 && *status >= 200 && *status < 300) {
+    if (d->got != to - from + 1)
+      *status = 502;                    /* cut short */
+    else
+      *status = from == 0 && to == n.s - 1 ? 200 : 206;
+    if (v->on) {
+      v->next = from + d->got;
+      if (*status >= 300) {
+        mega_stream_free(&v->st);
+        v->on = false;
+      } else if (v->next == v->size) {
+        uint8_t got[8];
+        mega_stream_metamac(&v->st, got);
+        mega_stream_free(&v->st);
+        v->on = false;
+        m->macs_checked++;
+        if (memcmp(got, v->want, 8) != 0) {
+          m->macs_bad++;
+          e = MEGA_E_MAC;
+        }
+      }
+    }
+  } else if (v->on) {
+    mega_stream_free(&v->st);
+    v->on = false;
+  }
+  mega_stream_free(&d->ctr);
+  wipe(d, sizeof *d);
+  free(d);
+  wipe(aes, sizeof aes);
+  node_drop(&n);
+  return e;
+}
+
+/* --- writing -------------------------------------------------------------------------------- */
+
+/* A new node from a "p" reply's "f" put in the tree (replacing one of the
+ * same handle); old, if given, leaves the folder (it is now a version). */
+static int adopt(mega_t *m, const json_t *j, int t, const char *old, char *h, size_t hsize)
+{
+  int     f = json_get(j, t, "f"), nt;
+  mnode_t n;
+  int     e = 0;
+
+  if (f < 0 || j->tok[f].type != J_ARRAY || (nt = json_at(j, f, 0)) < 0)
+    return MEGA_E_REPLY;
+  lock(m);
+  if (!node_read(m, &m->tree, j, nt, &n))
+    e = MEGA_E_REPLY;
+  else {
+    if (h != NULL)
+      snprintf(h, hsize, "%s", n.h);
+    for (unsigned i = 0; i < m->tree.count; i++)
+      if (old != NULL && strcmp(m->tree.nodes[i].h, old) == 0)
+        snprintf(m->tree.nodes[i].p, sizeof m->tree.nodes[i].p, "%s", n.h);
+    if (!tree_add(&m->tree, &n)) {
+      node_drop(&n);
+      e = MEGA_E_MEM;
+    }
+  }
+  unlock(m);
+  return e;
+}
+
+static int put_node(mega_t *m, int side, const char *parent_h, const char *h_or_token, int type,
+                    const char *name, const uint8_t *key, size_t keylen, const uint8_t akey[16],
+                    const char *old, char *newh, size_t hsize, int *status)
+{
+  char    *cmd = malloc(4096), attr[1400], nj[800], jsn[900], k64[64];
+  uint8_t  ek[32];
+  reply_t  r;
+  int      t, e;
+
+  if (cmd == NULL)
+    return MEGA_E_MEM;
+  snprintf(jsn, sizeof jsn, "{\"n\":\"%s\"}", jstr(name, nj, sizeof nj));
+  memcpy(ek, key, keylen);
+  mega_aes_ecb(m->mk, ek, keylen, true);
+  if (nj[0] == '\0' || !mega_attr_encrypt(akey, jsn, attr, sizeof attr) ||
+      mega_b64enc(ek, keylen, k64, sizeof k64) == 0) {
+    free(cmd);
+    return MEGA_E_NAME;
+  }
+  snprintf(cmd, 4096, "{\"a\":\"p\",\"t\":\"%s\",\"n\":[{\"h\":\"%s\",\"t\":%d,\"a\":\"%s\",\"k\":\"%s\"%s%s%s}]}",
+           parent_h, h_or_token, type, attr, k64, old != NULL ? ",\"ov\":\"" : "", old != NULL ? old : "",
+           old != NULL ? "\"" : "");
+  wipe(ek, sizeof ek);
+  e = command(m, side, cmd, true, &r, &t);
+  free(cmd);
+  if (e == 0)
+    e = adopt(m, &r.j, t, old, newh, hsize);
+  else if (e > -1000 && e != MEGA_ESID && e != MEGA_EBLOCKED) {
+    *status = status_of(e);
+    e = 0;
+  } else
+    *status = 502;
+  if (e == 0 && *status == 0)
+    *status = 201;
+  reply_free(&r);
+  return e;
+}
+
+typedef struct {
+  long      (*read)(void *ctx, uint64_t offset, void *buf, size_t size);
+  void       *rctx;
+  const char *data;
+} src_t;
+
+static bool src_read(const src_t *s, uint64_t at, uint8_t *buf, size_t n)
+{
+  size_t done = 0;
+
+  if (s->data != NULL) {
+    memcpy(buf, s->data + at, n);
+    return true;
+  }
+  while (done < n) {
+    long got = s->read(s->rctx, at + done, buf + done, n - done);
+    if (got <= 0)
+      return false;
+    done += (size_t)got;
+  }
+  return true;
+}
+
+int mega_put(mega_t *m, int side, const char *path, uint64_t length,
+             long (*read)(void *ctx, uint64_t offset, void *buf, size_t size), void *rctx,
+             const char *data, const char *base, char *version, size_t vsize, int *status)
+{
+  char           parent[2048], cmd[160], url[1200], target[1400], tok64[64], crc64[24];
+  const char    *leaf;
+  mnode_t        pn, on;
+  bool           have_old;
+  uint8_t        rnd[24], aes[16], nonce[8], meta[8], fk[32], tok[64], crc[12];
+  uint8_t      (*macs)[16] = NULL;
+  size_t         nmacs = 0;
+  uint8_t       *buf = NULL;
+  mega_stream_t  st;
+  src_t          src = { read, rctx, data };
+  reply_t        r;
+  int            t, e = 0;
+  bool           finished = false;
+
+  *status = 0;
+  split(path, parent, sizeof parent, &leaf);
+  if (leaf[0] == '\0') {
+    *status = 403;
+    return 0;
+  }
+  if (!copy_at(m, parent, &pn) || pn.t == 0) {
+    node_drop(&pn);
+    *status = 409;
+    return 0;
+  }
+  have_old = copy_at(m, path, &on);
+  if (have_old && on.t != 0) {
+    node_drop(&pn);
+    node_drop(&on);
+    *status = 405;
+    return 0;
+  }
+  if (have_old && base != NULL && base[0] != '\0' && strcmp(base, on.h) != 0) {
+    node_drop(&pn);
+    node_drop(&on);
+    *status = 412;                      /* changed on the service since it was read */
+    return 0;
+  }
+  if (m->io.random == NULL || !m->io.random(rnd, sizeof rnd)) {
+    e = MEGA_E_MEM;
+    goto out;
+  }
+  memcpy(aes, rnd, 16);
+  memcpy(nonce, rnd + 16, 8);
+  snprintf(cmd, sizeof cmd, "{\"a\":\"u\",\"ssl\":2,\"s\":%llu}", (unsigned long long)length);
+  if ((e = command(m, side, cmd, true, &r, &t)) != 0 ||
+      !json_str(&r.j, json_get(&r.j, t, "p"), url, sizeof url)) {
+    reply_free(&r);
+    if (e > -1000 && e != 0 && e != MEGA_ESID && e != MEGA_EBLOCKED) {
+      *status = status_of(e);
+      e = 0;
+    } else if (e == 0)
+      e = MEGA_E_REPLY;
+    goto out;
+  }
+  reply_free(&r);
+  mega_stream_init(&st, aes, nonce);
+  if ((buf = malloc(MEGA_PIECE + (8u * MEGA_SEGSIZE) + 16)) == NULL) {
+    e = MEGA_E_MEM;
+    goto out_st;
+  }
+  {
+    /* chunk MACs: one per chunk, made again if a piece is sent again */
+    uint64_t c = 0;
+    for (uint64_t p = 0; p < length; p = mega_chunk_ceil(p))
+      c++;
+    if (c > 0 && (macs = calloc(c, sizeof *macs)) == NULL) {
+      e = MEGA_E_MEM;
+      goto out_st;
+    }
+    nmacs = (size_t)c;
+  }
+  for (uint64_t pos = 0, ci = 0; !finished;) {
+    uint64_t end = pos;
+    size_t   n, tl = 0;
+    unsigned tries = 0;
+    while (end < length && end - pos < MEGA_PIECE) {
+      end = mega_chunk_ceil(end);
+      if (end > length)
+        end = length;
+    }
+    n = (size_t)(end - pos);
+    if (n > 0 && !src_read(&src, pos, buf, n)) {
+      e = MEGA_E_IO;
+      *status = 0;
+      goto out_st;
+    }
+    for (uint64_t c0 = pos; c0 < end; ci++) {
+      uint64_t c1 = mega_chunk_ceil(c0);
+      if (c1 > end)
+        c1 = end;
+      mega_chunk_mac(&st.aes, nonce, buf + (c0 - pos), (size_t)(c1 - c0), macs[ci]);
+      c0 = c1;
+    }
+    mega_stream_crypt(&st, pos, buf, n);
+    mega_crc12(crc, buf, n);
+    mega_b64enc(crc, 12, crc64, sizeof crc64);
+    snprintf(target, sizeof target, "%s/%llu?d=%s", url, (unsigned long long)pos, crc64);
+    for (;;) {
+      int st2 = 0;
+      tl = 0;
+      e = m->io.post(m->io.ctx, side, target, buf, n, tok, sizeof tok - 1, &tl, &st2);
+      if (e == 0 && st2 == 200 && tl > 0 && tok[0] == '-') {
+        tok[tl] = '\0';
+        e = atoi((char *)tok);
+      } else if (e == 0 && st2 != 200)
+        e = st2 >= 500 ? MEGA_EAGAIN : MEGA_EFAILED;
+      if ((e == MEGA_EAGAIN || e == MEGA_E_IO || e == MEGA_ERATELIMIT) && tries++ < 3) {
+        if (m->io.sleep_cs != NULL)
+          m->io.sleep_cs(100u << tries);
+        continue;
+      }
+      break;
+    }
+    if (e != 0) {
+      if (e > -1000) {
+        *status = status_of(e);
+        e = 0;
+      }
+      goto out_st;
+    }
+    pos = end;
+    if (pos >= length) {
+      if (tl != MEGA_TOKENLEN) {
+        e = MEGA_E_REPLY;
+        goto out_st;
+      }
+      finished = true;
+    }
+  }
+  mega_fold_macs(&st.aes, (const uint8_t (*)[16])macs, nmacs, meta);
+  mega_file_key_make(aes, nonce, meta, fk);
+  mega_b64enc(tok, MEGA_TOKENLEN, tok64, sizeof tok64);
+  {
+    char newh[12] = "";
+    e = put_node(m, side, pn.h, tok64, 0, leaf, fk, 32, aes, have_old ? on.h : NULL, newh,
+                 sizeof newh, status);
+    if (e == 0 && *status < 300 && version != NULL)
+      snprintf(version, vsize, "%s", newh);
+  }
+out_st:
+  mega_stream_free(&st);
+out:
+  if (buf != NULL)
+    free(buf);
+  if (macs != NULL) {
+    wipe(macs, nmacs * sizeof *macs);
+    free(macs);
+  }
+  wipe(rnd, sizeof rnd);
+  wipe(aes, sizeof aes);
+  wipe(fk, sizeof fk);
+  node_drop(&pn);
+  if (have_old)
+    node_drop(&on);
+  return e;
+}
+
+int mega_mkdir(mega_t *m, int side, const char *path, int *status)
+{
+  char        parent[2048];
+  const char *leaf;
+  mnode_t     pn, en;
+  uint8_t     key[16];
+  int         e;
+
+  *status = 0;
+  split(path, parent, sizeof parent, &leaf);
+  if (leaf[0] == '\0') {
+    *status = 405;
+    return 0;
+  }
+  if (copy_at(m, path, &en)) {
+    node_drop(&en);
+    *status = 405;
+    return 0;
+  }
+  if (!copy_at(m, parent, &pn) || pn.t == 0) {
+    node_drop(&pn);
+    *status = 409;
+    return 0;
+  }
+  if (m->io.random == NULL || !m->io.random(key, sizeof key)) {
+    node_drop(&pn);
+    return MEGA_E_MEM;
+  }
+  e = put_node(m, side, pn.h, "xxxxxxxx", 1, leaf, key, 16, key, NULL, NULL, 0, status);
+  wipe(key, sizeof key);
+  node_drop(&pn);
+  return e;
+}
+
+/* A simple command whose answer is 0 (OK) or an error number. */
+static int simple(mega_t *m, int side, const char *cmd, int *status, int ok)
+{
+  reply_t r;
+  int     t, e = command(m, side, cmd, true, &r, &t);
+
+  reply_free(&r);
+  if (e == 0)
+    *status = ok;
+  else if (e > -1000 && e != MEGA_ESID && e != MEGA_EBLOCKED) {
+    *status = status_of(e);
+    e = 0;
+  }
+  return e;
+}
+
+int mega_remove(mega_t *m, int side, const char *path, int *status)
+{
+  mnode_t n;
+  char    cmd[160], bin[12];
+  int     e;
+
+  *status = 0;
+  if (!copy_at(m, path, &n)) {
+    *status = 404;
+    return 0;
+  }
+  if (n.t > 1) {
+    node_drop(&n);
+    *status = 403;
+    return 0;
+  }
+  lock(m);
+  snprintf(bin, sizeof bin, "%s", m->tree.rubbish);
+  unlock(m);
+  if (bin[0] != '\0')
+    snprintf(cmd, sizeof cmd, "{\"a\":\"m\",\"n\":\"%s\",\"t\":\"%s\"}", n.h, bin);
+  else
+    snprintf(cmd, sizeof cmd, "{\"a\":\"d\",\"n\":\"%s\"}", n.h);
+  e = simple(m, side, cmd, status, 204);
+  if (e == 0 && *status == 204) {
+    lock(m);
+    for (unsigned i = 0; i < m->tree.count; i++)
+      if (strcmp(m->tree.nodes[i].h, n.h) == 0)
+        snprintf(m->tree.nodes[i].p, sizeof m->tree.nodes[i].p, "%s", bin[0] != '\0' ? bin : "-");
+    unlock(m);
+  }
+  node_drop(&n);
+  return e;
+}
+
+/* The attributes' JSON with "n" made name, everything else kept. */
+static char *renamed_attr(const char *attr, const char *name)
+{
+  json_t j;
+  size_t room = (attr != NULL ? strlen(attr) : 0) + strlen(name) * 6 + 32, o = 0;
+  char  *out = malloc(room), nj[800];
+
+  if (out == NULL)
+    return NULL;
+  out[o++] = '{';
+  if (attr != NULL && json_parse(&j, attr, strlen(attr)) && j.tok[0].type == J_OBJECT) {
+    int k = 1;
+    for (uint32_t i = 0; i < j.tok[0].size && k > 0 && (unsigned)k + 1 < j.count; i++) {
+      int      v = k + 1;
+      uint32_t ks = j.tok[k].start - 1, ke = j.tok[k].end + 1;
+      uint32_t vs = j.tok[v].type == J_STRING ? j.tok[v].start - 1 : j.tok[v].start;
+      uint32_t ve = j.tok[v].type == J_STRING ? j.tok[v].end + 1 : j.tok[v].end;
+      if (!(ke - ks == 3 && attr[ks + 1] == 'n')) {
+        o += (size_t)snprintf(out + o, room - o, "%.*s:%.*s,", (int)(ke - ks), attr + ks,
+                              (int)(ve - vs), attr + vs);
+      }
+      k = j.tok[v].next;
+    }
+    json_free(&j);
+  }
+  snprintf(out + o, room - o, "\"n\":\"%s\"}", jstr(name, nj, sizeof nj));
+  return out;
+}
+
+int mega_move(mega_t *m, int side, const char *from, const char *to, int *status)
+{
+  char       *fp = malloc(2048 + 2048 + 1800), *tp = fp + 2048, *cmd = tp + 2048;
+  const char *fl, *tl;
+  mnode_t     n, dest, tpn;
+  int         e = 0;
+
+  *status = 0;
+  if (fp == NULL)
+    return MEGA_E_MEM;
+  split(from, fp, 2048, &fl);
+  split(to, tp, 2048, &tl);
+  memset(&tpn, 0, sizeof tpn);
+  if (!copy_at(m, from, &n)) {
+    *status = 404;
+    goto out;
+  }
+  if (copy_at(m, to, &dest)) {
+    bool same = strcmp(dest.h, n.h) == 0;
+    node_drop(&dest);
+    if (!same) {
+      *status = 412;
+      goto out;
+    }
+  }
+  if (!copy_at(m, tp, &tpn) || tpn.t == 0) {
+    *status = 409;
+    goto out;
+  }
+  if (strcmp(tpn.h, n.p) != 0) {
+    snprintf(cmd, 1800, "{\"a\":\"m\",\"n\":\"%s\",\"t\":\"%s\"}", n.h, tpn.h);
+    if ((e = simple(m, side, cmd, status, 201)) != 0 || *status >= 300)
+      goto out;
+    lock(m);
+    for (unsigned i = 0; i < m->tree.count; i++)
+      if (strcmp(m->tree.nodes[i].h, n.h) == 0)
+        snprintf(m->tree.nodes[i].p, sizeof m->tree.nodes[i].p, "%s", tpn.h);
+    unlock(m);
+  }
+  if (n.name == NULL || strcmp(n.name, tl) != 0) {
+    char   *json = renamed_attr(n.attr, tl), at64[1600];
+    uint8_t k[16];
+    if (json == NULL) {
+      e = MEGA_E_MEM;
+      goto out;
+    }
+    attr_key(&n, k);
+    if (!mega_attr_encrypt(k, json, at64, sizeof at64)) {
+      free(json);
+      wipe(k, sizeof k);
+      e = MEGA_E_NAME;
+      goto out;
+    }
+    wipe(k, sizeof k);
+    snprintf(cmd, 1800, "{\"a\":\"a\",\"n\":\"%s\",\"at\":\"%s\"}", n.h, at64);
+    if ((e = simple(m, side, cmd, status, 201)) == 0 && *status < 300) {
+      lock(m);
+      for (unsigned i = 0; i < m->tree.count; i++)
+        if (strcmp(m->tree.nodes[i].h, n.h) == 0) {
+          free(m->tree.nodes[i].name);
+          free(m->tree.nodes[i].attr);
+          m->tree.nodes[i].name = dupstr(tl);
+          m->tree.nodes[i].attr = json;
+          json = NULL;
+        }
+      unlock(m);
+    }
+    free(json);
+  }
+  if (e == 0 && *status == 0)
+    *status = 201;
+out:
+  node_drop(&tpn);
+  node_drop(&n);
+  free(fp);
+  return e;
+}
+
+int mega_space(mega_t *m, int side, uint64_t *used, uint64_t *total)
+{
+  reply_t r;
+  int     t, e = command(m, side, "{\"a\":\"uq\",\"strg\":1}", true, &r, &t);
+
+  if (e == 0 && (!json_u64(&r.j, json_get(&r.j, t, "cstrg"), used) ||
+                 !json_u64(&r.j, json_get(&r.j, t, "mstrg"), total)))
+    e = MEGA_E_REPLY;
+  reply_free(&r);
+  return e;
+}

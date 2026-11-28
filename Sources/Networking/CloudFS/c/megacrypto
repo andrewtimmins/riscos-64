@@ -1,0 +1,567 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* megacrypto.c: MEGA's cryptography (Doc.Plans.CloudDrives 11) on
+ * mbedTLS: its base64, the two password key derivations, the session ID
+ * from the RSA key, file keys, attributes, AES-CTR at any offset and the
+ * chunk MACs folded into a file's meta-MAC.  Written from reading MEGA's
+ * SDK (BSD 2-clause) for what the bytes are; our own code.  Plain C, no
+ * OS calls: built into test/hosttest, which checks it against the SDK's
+ * own CTR and MAC test vectors.  Keys are wiped after use. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "mbedtls/aes.h"
+#include "mbedtls/bignum.h"
+#include "mbedtls/md.h"
+#include "mbedtls/pkcs5.h"
+
+#include "mega.h"
+
+static void wipe(void *p, size_t n)
+{
+  volatile uint8_t *v = p;
+  while (n-- > 0)
+    *v++ = 0;
+}
+
+/* --- base64 (URL alphabet, unpadded) ---------------------------------------------------- */
+
+static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+size_t mega_b64enc(const uint8_t *in, size_t n, char *out, size_t size)
+{
+  size_t o = 0;
+
+  if ((n * 4 + 2) / 3 + 1 > size)
+    return 0;
+  for (size_t i = 0; i < n; i += 3) {
+    uint32_t v = (uint32_t)in[i] << 16 | (i + 1 < n ? (uint32_t)in[i + 1] << 8 : 0) |
+                 (i + 2 < n ? in[i + 2] : 0);
+    out[o++] = b64[v >> 18 & 63];
+    out[o++] = b64[v >> 12 & 63];
+    if (i + 1 < n)
+      out[o++] = b64[v >> 6 & 63];
+    if (i + 2 < n)
+      out[o++] = b64[v & 63];
+  }
+  out[o] = '\0';
+  return o;
+}
+
+static int b64val(char c)
+{
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '-' || c == '+') return 62;
+  if (c == '_' || c == '/') return 63;
+  return -1;
+}
+
+long mega_b64dec(const char *s, size_t n, uint8_t *out, size_t size)
+{
+  uint32_t acc = 0;
+  unsigned bits = 0;
+  size_t   o = 0;
+
+  if (n == (size_t)-1)
+    n = strlen(s);
+  while (n > 0 && s[n - 1] == '=')
+    n--;
+  for (size_t i = 0; i < n; i++) {
+    int v = b64val(s[i]);
+    if (v < 0)
+      return -1;
+    acc = acc << 6 | (uint32_t)v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      if (o >= size)
+        return -1;
+      out[o++] = (uint8_t)(acc >> bits);
+    }
+  }
+  return (long)o;
+}
+
+/* --- AES ---------------------------------------------------------------------------------- */
+
+void mega_aes_ecb(const uint8_t key[16], uint8_t *data, size_t n, bool encrypt)
+{
+  mbedtls_aes_context aes;
+
+  mbedtls_aes_init(&aes);
+  if (encrypt)
+    mbedtls_aes_setkey_enc(&aes, key, 128);
+  else
+    mbedtls_aes_setkey_dec(&aes, key, 128);
+  for (size_t i = 0; i + 16 <= n; i += 16)
+    mbedtls_aes_crypt_ecb(&aes, encrypt ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, data + i,
+                          data + i);
+  mbedtls_aes_free(&aes);
+}
+
+bool mega_aes_cbc(const uint8_t key[16], uint8_t *data, size_t n, bool encrypt)
+{
+  mbedtls_aes_context aes;
+  uint8_t             iv[16] = { 0 };
+  int                 r;
+
+  if (n % 16 != 0)
+    return false;
+  mbedtls_aes_init(&aes);
+  if (encrypt)
+    mbedtls_aes_setkey_enc(&aes, key, 128);
+  else
+    mbedtls_aes_setkey_dec(&aes, key, 128);
+  r = mbedtls_aes_crypt_cbc(&aes, encrypt ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, n, iv, data,
+                            data);
+  mbedtls_aes_free(&aes);
+  return r == 0;
+}
+
+/* --- password keys ---------------------------------------------------------------------- */
+
+/* The password as MEGA's web client packs a string into 32-bit words:
+ * each UTF-16 code unit shifted into its byte's place and ORed in (so a
+ * unit above 255 spills into the bytes before it, as JavaScript's does).
+ * Returns the bytes (a multiple of 4, big-endian words), units in *len. */
+static uint8_t *pack_js(const char *s, size_t *len)
+{
+  size_t    t = strlen(s), j = 0, i = 0;
+  size_t    words = (t + 3) / 4 + 1;
+  uint32_t *a = calloc(words, sizeof *a);
+  uint8_t  *out;
+
+  if (a == NULL)
+    return NULL;
+  while (i < t) {
+    unsigned char c = (unsigned char)s[i++];
+    uint32_t      u;
+    if (c < 0x80)
+      u = c;
+    else if ((c & 0xE0) == 0xC0 && i < t && ((unsigned char)s[i] & 0xC0) == 0x80)
+      u = (uint32_t)(c & 0x1F) << 6 | ((unsigned char)s[i++] & 0x3F);
+    else if ((c & 0xF0) == 0xE0 && i + 1 < t && ((unsigned char)s[i] & 0xC0) == 0x80 &&
+             ((unsigned char)s[i + 1] & 0xC0) == 0x80) {
+      u = (uint32_t)(c & 0x0F) << 12 | (uint32_t)((unsigned char)s[i] & 0x3F) << 6 |
+          ((unsigned char)s[i + 1] & 0x3F);
+      i += 2;
+    } else if ((c & 0xF8) == 0xF0 && i + 2 < t && ((unsigned char)s[i] & 0xC0) == 0x80 &&
+               ((unsigned char)s[i + 1] & 0xC0) == 0x80 && ((unsigned char)s[i + 2] & 0xC0) == 0x80) {
+      uint32_t cp = (uint32_t)(c & 0x07) << 18 | (uint32_t)((unsigned char)s[i] & 0x3F) << 12 |
+                    (uint32_t)((unsigned char)s[i + 1] & 0x3F) << 6 | ((unsigned char)s[i + 2] & 0x3F);
+      uint32_t hi = 0xD800 | ((cp >> 10) & 0x3F) | (((cp >> 16) - 1) << 6);
+      i += 3;
+      a[j >> 2] |= (uint32_t)(hi << (24 - (j & 3) * 8));
+      j++;
+      u = 0xDC00 | (cp & 0x3FF);
+    } else {
+      wipe(a, words * sizeof *a);
+      free(a);
+      return NULL;
+    }
+    if ((j >> 2) >= words) {
+      wipe(a, words * sizeof *a);
+      free(a);
+      return NULL;
+    }
+    a[j >> 2] |= (uint32_t)(u << (24 - (j & 3) * 8));
+    j++;
+  }
+  out = malloc(words * 4);
+  if (out != NULL)
+    for (size_t w = 0; w < words; w++) {
+      out[w * 4] = (uint8_t)(a[w] >> 24);
+      out[w * 4 + 1] = (uint8_t)(a[w] >> 16);
+      out[w * 4 + 2] = (uint8_t)(a[w] >> 8);
+      out[w * 4 + 3] = (uint8_t)a[w];
+    }
+  wipe(a, words * sizeof *a);
+  free(a);
+  *len = j;
+  return out;
+}
+
+bool mega_pw_key_v1(const char *utf8_password, uint8_t key[16])
+{
+  static const uint8_t start[16] = { 0x93, 0xC4, 0x67, 0xE3, 0x7D, 0xB0, 0xC7, 0xA4,
+                                     0xD1, 0xBE, 0x3F, 0x81, 0x01, 0x52, 0xCB, 0x56 };
+  size_t               t = 0, n;
+  uint8_t             *pw = pack_js(utf8_password, &t);
+  mbedtls_aes_context *keys;
+
+  if (pw == NULL)
+    return false;
+  n = (t + 15) / 16;
+  keys = calloc(n > 0 ? n : 1, sizeof *keys);
+  if (keys == NULL) {
+    wipe(pw, (t + 3) / 4 * 4 + 4);
+    free(pw);
+    return false;
+  }
+  for (size_t i = 0; i < n; i++) {
+    uint8_t k[16] = { 0 };
+    size_t  valid = i != n - 1 ? 16 : t - 16 * i;
+    memcpy(k, pw + i * 16, valid);
+    mbedtls_aes_init(&keys[i]);
+    mbedtls_aes_setkey_enc(&keys[i], k, 128);
+    wipe(k, sizeof k);
+  }
+  memcpy(key, start, 16);
+  for (unsigned r = 0; r < 65536; r++)
+    for (size_t i = 0; i < n; i++)
+      mbedtls_aes_crypt_ecb(&keys[i], MBEDTLS_AES_ENCRYPT, key, key);
+  for (size_t i = 0; i < n; i++)
+    mbedtls_aes_free(&keys[i]);
+  free(keys);
+  wipe(pw, (t + 3) / 4 * 4 + 4);
+  free(pw);
+  return true;
+}
+
+void mega_hash_v1(const char *email_lower, const uint8_t pwkey[16], uint8_t out[8])
+{
+  uint8_t             h[16] = { 0 };
+  size_t              n = strlen(email_lower);
+  mbedtls_aes_context aes;
+
+  for (size_t i = 0; i < n; i++)
+    h[i % 16] ^= (uint8_t)email_lower[i];
+  mbedtls_aes_init(&aes);
+  mbedtls_aes_setkey_enc(&aes, pwkey, 128);
+  for (unsigned r = 0; r < 16384; r++)
+    mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_ENCRYPT, h, h);
+  mbedtls_aes_free(&aes);
+  memcpy(out, h, 4);
+  memcpy(out + 4, h + 8, 4);
+  wipe(h, sizeof h);
+}
+
+bool mega_pbkdf2_sha512(const uint8_t *pw, size_t pwlen, const uint8_t *salt, size_t saltlen,
+                        unsigned rounds, uint8_t *out, size_t outlen)
+{
+  return mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA512, pw, pwlen, salt, saltlen, rounds,
+                                       (uint32_t)outlen, out) == 0;
+}
+
+bool mega_derive_v2(const char *utf8_password, const uint8_t *salt, size_t saltlen,
+                    uint8_t out[32])
+{
+  return mega_pbkdf2_sha512((const uint8_t *)utf8_password, strlen(utf8_password), salt, saltlen,
+                            100000, out, 32);
+}
+
+/* --- RSA: the session ID ---------------------------------------------------------------- */
+
+/* One MPI in MEGA's form: two bytes of bit length, then the bytes. */
+static bool mpi_take(mbedtls_mpi *x, const uint8_t *d, size_t len, size_t *at)
+{
+  size_t n;
+
+  if (*at + 2 > len)
+    return false;
+  n = (((size_t)d[*at] << 8 | d[*at + 1]) + 7) >> 3;
+  *at += 2;
+  if (*at + n > len)
+    return false;
+  if (mbedtls_mpi_read_binary(x, d + *at, n) != 0)
+    return false;
+  *at += n;
+  return true;
+}
+
+bool mega_rsa_sid(const uint8_t *privk, size_t privklen, const uint8_t *csid, size_t csidlen,
+                  uint8_t sid[MEGA_SIDLEN])
+{
+  mbedtls_mpi p, q, d, u, n, c, m;
+  size_t      at = 0, cat = 0, width, mlen;
+  uint8_t    *buf = NULL;
+  bool        ok = false;
+
+  mbedtls_mpi_init(&p); mbedtls_mpi_init(&q); mbedtls_mpi_init(&d); mbedtls_mpi_init(&u);
+  mbedtls_mpi_init(&n); mbedtls_mpi_init(&c); mbedtls_mpi_init(&m);
+  if (!mpi_take(&p, privk, privklen, &at) || !mpi_take(&q, privk, privklen, &at) ||
+      !mpi_take(&d, privk, privklen, &at) || !mpi_take(&u, privk, privklen, &at) ||
+      privklen - at >= 16 || !mpi_take(&c, csid, csidlen, &cat))
+    goto out;
+  if (mbedtls_mpi_mul_mpi(&n, &p, &q) != 0 || mbedtls_mpi_cmp_mpi(&c, &n) >= 0 ||
+      mbedtls_mpi_exp_mod(&m, &c, &d, &n, NULL) != 0)
+    goto out;
+  /* The SDK reads the answer as a number as wide as p's and q's bytes
+   * together, less two, and takes its top bytes. */
+  width = mbedtls_mpi_size(&p) + mbedtls_mpi_size(&q) - 2;
+  mlen = mbedtls_mpi_size(&m);
+  if (mlen > width)
+    width = mlen;
+  if (width < MEGA_SIDLEN || (buf = calloc(1, width)) == NULL)
+    goto out;
+  if (mbedtls_mpi_write_binary(&m, buf, width) != 0)
+    goto out;
+  memcpy(sid, buf, MEGA_SIDLEN);
+  ok = true;
+out:
+  if (buf != NULL) {
+    wipe(buf, width);
+    free(buf);
+  }
+  mbedtls_mpi_free(&p); mbedtls_mpi_free(&q); mbedtls_mpi_free(&d); mbedtls_mpi_free(&u);
+  mbedtls_mpi_free(&n); mbedtls_mpi_free(&c); mbedtls_mpi_free(&m);
+  return ok;
+}
+
+bool mega_tsid_ok(const uint8_t mk[16], const uint8_t *tsid, size_t len)
+{
+  uint8_t b[16];
+  bool    ok;
+
+  if (len != MEGA_SIDLEN)
+    return false;
+  memcpy(b, tsid, 16);
+  mega_aes_ecb(mk, b, 16, true);
+  ok = memcmp(b, tsid + MEGA_SIDLEN - 16, 16) == 0;
+  wipe(b, sizeof b);
+  return ok;
+}
+
+/* --- file keys and attributes ----------------------------------------------------------- */
+
+void mega_file_key_split(const uint8_t k[32], uint8_t aes[16], uint8_t nonce[8], uint8_t mac[8])
+{
+  for (int i = 0; i < 16; i++)
+    aes[i] = k[i] ^ k[16 + i];
+  memcpy(nonce, k + 16, 8);
+  memcpy(mac, k + 24, 8);
+}
+
+void mega_file_key_make(const uint8_t aes[16], const uint8_t nonce[8], const uint8_t mac[8],
+                        uint8_t k[32])
+{
+  memcpy(k + 16, nonce, 8);
+  memcpy(k + 24, mac, 8);
+  for (int i = 0; i < 16; i++)
+    k[i] = aes[i] ^ k[16 + i];
+}
+
+bool mega_attr_decrypt(const uint8_t key[16], const char *text, char *json, size_t size)
+{
+  size_t   n = strlen(text);
+  uint8_t *buf = malloc(n * 3 / 4 + 4);
+  long     len;
+  bool     ok = false;
+
+  if (buf == NULL)
+    return false;
+  len = mega_b64dec(text, n, buf, n * 3 / 4 + 3);
+  if (len > 0 && len % 16 == 0 && mega_aes_cbc(key, buf, (size_t)len, false) &&
+      len >= 6 && memcmp(buf, "MEGA{\"", 6) == 0) {
+    /* the object runs from the "{" to the last "}" before the zero padding */
+    long end = len;
+    while (end > 4 && buf[end - 1] == 0)
+      end--;
+    if (buf[end - 1] == '}' && (size_t)(end - 4) < size) {
+      memcpy(json, buf + 4, (size_t)(end - 4));
+      json[end - 4] = '\0';
+      ok = memchr(json, 0, (size_t)(end - 4)) == NULL;
+    }
+  }
+  free(buf);
+  return ok;
+}
+
+bool mega_attr_encrypt(const uint8_t key[16], const char *json_object, char *out, size_t size)
+{
+  size_t   l = strlen(json_object), ll;
+  uint8_t *buf;
+  bool     ok;
+
+  if (l < 2 || json_object[0] != '{')
+    return false;
+  ll = (l + 4 + 15) & ~(size_t)15;
+  if ((buf = calloc(1, ll)) == NULL)
+    return false;
+  memcpy(buf, "MEGA", 4);
+  memcpy(buf + 4, json_object, l);
+  ok = mega_aes_cbc(key, buf, ll, true) && mega_b64enc(buf, ll, out, size) > 0;
+  free(buf);
+  return ok;
+}
+
+/* --- chunks, CTR and MACs ----------------------------------------------------------------- */
+
+uint64_t mega_chunk_floor(uint64_t p)
+{
+  uint64_t cp = 0;
+
+  for (unsigned i = 1; i <= 8; i++) {
+    uint64_t np = cp + (uint64_t)i * MEGA_SEGSIZE;
+    if (p < np)
+      return cp;
+    cp = np;
+  }
+  return ((p - cp) & ~(uint64_t)(8 * MEGA_SEGSIZE - 1)) + cp;
+}
+
+uint64_t mega_chunk_ceil(uint64_t p)
+{
+  uint64_t cp = 0;
+
+  for (unsigned i = 1; i <= 8; i++) {
+    uint64_t np = cp + (uint64_t)i * MEGA_SEGSIZE;
+    if (p < np)
+      return np;
+    cp = np;
+  }
+  return ((p - cp) & ~(uint64_t)(8 * MEGA_SEGSIZE - 1)) + cp + 8 * MEGA_SEGSIZE;
+}
+
+void mega_chunk_mac(const mbedtls_aes_context *aes, const uint8_t nonce[8], const uint8_t *data,
+                    size_t n, uint8_t mac[16])
+{
+  memcpy(mac, nonce, 8);
+  memcpy(mac + 8, nonce, 8);
+  for (size_t i = 0; i < n; i += 16) {
+    size_t k = n - i < 16 ? n - i : 16;
+    for (size_t b = 0; b < k; b++)
+      mac[b] ^= data[i + b];
+    mbedtls_aes_crypt_ecb((mbedtls_aes_context *)aes, MBEDTLS_AES_ENCRYPT, mac, mac);
+  }
+}
+
+void mega_stream_init(mega_stream_t *s, const uint8_t key[16], const uint8_t nonce[8])
+{
+  memset(s, 0, sizeof *s);
+  mbedtls_aes_init(&s->aes);
+  mbedtls_aes_setkey_enc(&s->aes, key, 128);
+  memcpy(s->nonce, nonce, 8);
+  s->chunk_end = mega_chunk_ceil(0);
+  memcpy(s->cmac, s->nonce, 8);
+  memcpy(s->cmac + 8, s->nonce, 8);
+}
+
+void mega_stream_free(mega_stream_t *s)
+{
+  mbedtls_aes_free(&s->aes);
+  wipe(s, sizeof *s);
+}
+
+void mega_stream_crypt(mega_stream_t *s, uint64_t at, uint8_t *data, size_t n)
+{
+  uint8_t  ctr[16], ks[16];
+  uint64_t block = at / 16;
+  size_t   skip = (size_t)(at % 16), i = 0;
+
+  memcpy(ctr, s->nonce, 8);
+  while (i < n) {
+    for (int b = 0; b < 8; b++)
+      ctr[8 + b] = (uint8_t)(block >> (56 - 8 * b));
+    mbedtls_aes_crypt_ecb(&s->aes, MBEDTLS_AES_ENCRYPT, ctr, ks);
+    for (size_t b = skip; b < 16 && i < n; b++)
+      data[i++] ^= ks[b];
+    skip = 0;
+    block++;
+  }
+  wipe(ks, sizeof ks);
+}
+
+static void chunk_start(mega_stream_t *s)
+{
+  memcpy(s->cmac, s->nonce, 8);
+  memcpy(s->cmac + 8, s->nonce, 8);
+  s->chunk_open = false;
+}
+
+static void chunk_close(mega_stream_t *s)
+{
+  if (s->plen > 0) {
+    for (unsigned b = 0; b < s->plen; b++)
+      s->cmac[b] ^= s->part[b];
+    mbedtls_aes_crypt_ecb(&s->aes, MBEDTLS_AES_ENCRYPT, s->cmac, s->cmac);
+    s->plen = 0;
+  }
+  for (int b = 0; b < 16; b++)
+    s->fmac[b] ^= s->cmac[b];
+  mbedtls_aes_crypt_ecb(&s->aes, MBEDTLS_AES_ENCRYPT, s->fmac, s->fmac);
+  chunk_start(s);
+}
+
+void mega_stream_mac(mega_stream_t *s, const uint8_t *plain, size_t n)
+{
+  while (n > 0) {
+    size_t room = (size_t)(s->chunk_end - s->pos), k;
+    if (room == 0) {
+      chunk_close(s);
+      s->chunk_end = mega_chunk_ceil(s->pos);
+      continue;
+    }
+    k = 16 - s->plen;
+    if (k > n)
+      k = n;
+    if (k > room)
+      k = room;                       /* chunks are whole blocks: never splits one */
+    memcpy(s->part + s->plen, plain, k);
+    s->plen += (unsigned)k;
+    s->pos += k;
+    plain += k;
+    n -= k;
+    s->chunk_open = true;
+    if (s->plen == 16) {
+      for (int b = 0; b < 16; b++)
+        s->cmac[b] ^= s->part[b];
+      mbedtls_aes_crypt_ecb(&s->aes, MBEDTLS_AES_ENCRYPT, s->cmac, s->cmac);
+      s->plen = 0;
+    }
+  }
+}
+
+void mega_stream_metamac(mega_stream_t *s, uint8_t out[8])
+{
+  if (s->chunk_open)
+    chunk_close(s);
+  for (int b = 0; b < 4; b++) {
+    out[b] = s->fmac[b] ^ s->fmac[4 + b];
+    out[4 + b] = s->fmac[8 + b] ^ s->fmac[12 + b];
+  }
+}
+
+void mega_fold_macs(const mbedtls_aes_context *aes, const uint8_t (*macs)[16], size_t n,
+                    uint8_t out[8])
+{
+  uint8_t m[16] = { 0 };
+
+  for (size_t i = 0; i < n; i++) {
+    for (int b = 0; b < 16; b++)
+      m[b] ^= macs[i][b];
+    mbedtls_aes_crypt_ecb((mbedtls_aes_context *)aes, MBEDTLS_AES_ENCRYPT, m, m);
+  }
+  for (int b = 0; b < 4; b++) {
+    out[b] = m[b] ^ m[4 + b];
+    out[4 + b] = m[8 + b] ^ m[12 + b];
+  }
+}
+
+void mega_crc12(uint8_t crc[12], const uint8_t *data, size_t n)
+{
+  memset(crc, 0, 12);
+  for (size_t i = 0; i < n; i++)
+    crc[i % 12] ^= data[i];
+}
