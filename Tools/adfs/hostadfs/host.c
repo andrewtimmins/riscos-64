@@ -426,6 +426,36 @@ static void free_space(void)
   want(after == before, "removed, its space is free again");
 }
 
+/* Two files grown a piece at a time, turn about, and a third grown alone
+ * after them: c.newmap keeps where the object last grown ends (grown,
+ * adfs_new_resize) for as long as the map is unchanged, so each of A and
+ * B finds the other's growth has changed it and walks, and C uses what
+ * it kept at every piece but the first.  checkg proves the map and the
+ * driver compares every byte (Doc.Plans.Performance). */
+static void grown(void)
+{
+  static char piece[4096];
+  uint64_t    a = make(ROOT_INO, "GrowA", false, NULL);
+  uint64_t    b = make(ROOT_INO, "GrowB", false, NULL);
+  uint64_t    c;
+
+  for (unsigned k = 0; k < 150u; k++) {
+    memset(piece, 'A' + (int)(k % 26u), sizeof piece);
+    step(l_write(&disc, a, NULL, (uint64_t)k * sizeof piece, piece, sizeof piece), "a piece of A");
+    memset(piece, 'a' + (int)(k % 26u), sizeof piece);
+    step(l_write(&disc, b, NULL, (uint64_t)k * sizeof piece, piece, sizeof piece), "a piece of B");
+  }
+  c = make(ROOT_INO, "GrowC", false, NULL);
+  for (unsigned k = 0; k < 300u; k++) {
+    memset(piece, '0' + (int)(k % 10u), sizeof piece);
+    step(l_write(&disc, c, NULL, (uint64_t)k * sizeof piece, piece, 1000 + k % 3000u),
+         "a piece of C");
+  }
+  printf("host: growths %llu from where the last ended, %llu walked for\n",
+         (unsigned long long)adfs_cache_stats.grown_kept,
+         (unsigned long long)adfs_cache_stats.grown_walked);
+}
+
 int main(int argc, char *argv[])
 {
   FILE *f;
@@ -442,6 +472,7 @@ int main(int argc, char *argv[])
   xattrs();
   dates();
   copied();
+  grown();
   posix();
   free_space();
   root(f);
