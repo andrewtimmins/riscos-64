@@ -82,6 +82,7 @@ int main(int argc, char **argv)
   io.alloc = get;
   io.release = let_go;
   io.say = say;
+  io.busy = NULL;
   if (format) {
     struct stat st;
 

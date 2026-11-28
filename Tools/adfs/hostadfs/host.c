@@ -41,6 +41,13 @@ _kernel_oserror *_swix(int swi, unsigned mask, ...)
 
   switch (swi) {
   case OS_VFS:
+    if (r[0] == VFS_BlockInfo) {
+      block_info_t *info = (block_info_t *)r[2];
+
+      memset(info, 0, sizeof *info);      /* the module names a disc by it (mount_device) */
+      snprintf(info->name, sizeof info->name, "Image");
+      snprintf(info->kind, sizeof info->kind, "image");
+    }
     if (r[0] == VFS_BlockRead || r[0] == VFS_BlockWrite) {
       FILE *f = (FILE *)r[1];
 
