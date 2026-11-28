@@ -31,6 +31,13 @@
  * the Task Manager's own Shutdown does), from a callback, never from the
  * ticker.  *BatteryInfo is ours.
  *
+ * Sleep (Doc.Plans.Sleep, 28/11/2026): the lid closing (c.sleep) or
+ * Portable_Stop puts the screen out (ScreenBlanker, the backlight dark)
+ * and, for a sleep, sends PortableHAL's Service_Portable FreezeRequest
+ * and Freeze, so that drivers quiesce (CPUPerf to its slowest); the lid
+ * opening, the power key, a key or the mouse (lid open), or *Wake undo
+ * it with Unfreeze.  Nothing is powered off, so waking cannot fail.
+ *
  * Portable_Idle does nothing here (ReadFeatures does not offer it): the
  * kernel idles the CPUs itself. */
 
@@ -45,6 +52,7 @@
 
 #include "PortableHdr.h"
 #include "bmu.h"
+#include "sleep.h"
 #include "desktopoffer.h"
 #include "resourcefiles.h"
 
@@ -58,12 +66,29 @@ static bool  poll_wanted = true, poll_pending;
 static unsigned rtc_ticks;
 static unsigned long pd_worker;               /* OS_Worker handle, 0 if none */
 static volatile uint32_t pd_stop;             /* set, and woken, to end the worker's loop */
+static sleep_state_t sl;                      /* the lid, the level, the test timer (c.sleep) */
+static int  sl_request = SL_NONE;             /* what the callback is to do (atomic) */
+static bool sl_pending;                       /* the callback is queued (atomic) */
+static const char *volatile sl_why = "";      /* for the log line */
 
 #define HAL_BMU_RTC_READ  4
 #define HAL_BMU_RTC_WRITE 5
 #define HAL_BMU_POLL      6                   /* the HAL's periodic power work (USB-C role) */
 #define HAL_BMU_PORT_TEXT 7                   /* one line on the charging port */
 #define HAL_BMU_PD_SERVICE 8                  /* USB PD work: microseconds to the next call */
+#define HAL_BMU_KEYS       3                  /* bit 0 the power key down, bit 1 the lid open */
+#define HAL_BMU_SLEEP      10                 /* PSCI's offer for the deeper sleeps */
+#define Service_Portable   0x8A               /* PortableHAL hdr.Portable's reasons: */
+#define ServicePortable_Freeze        3
+#define ServicePortable_Unfreeze      4
+#define ServicePortable_FreezeRequest 5
+#define Service_ScreenBlanked  0x7A
+#define Service_ScreenRestored 0x7B
+#define SB_BLANK          0                   /* ScreenBlanker_Control reasons (hdr.ScrBlank) */
+#define SB_STRICT_BLANK   8                   /* standby: only a strict unblank undoes it */
+#define SB_STRICT_UNBLANK 9
+#define PALETTEV          0x23
+#define PALETTEV_BLANK    6
 #define PD_WORKER_PRIORITY 30L                /* OS_Worker 3: below callbacks (34) and timers */
 #define FUTEX_WAIT_SHARED  0x100L
 #define FUTEX_WAKE_SHARED  0x101L
@@ -162,6 +187,10 @@ _kernel_oserror *portable_rtc(_kernel_swi_regs *r, void *pw)
   return NULL;
 }
 
+static long backlight(long reason, long level);
+static void sleep_request(sleep_do_t what, const char *why);
+static void lid_action_var(void);
+
 void portable_service(int service_number, _kernel_swi_regs *r, void *pw);
 /* !Power (App c.power), the battery on the icon bar, starts with every
  * desktop on a machine with a battery, as !WiFi does (Networking.WiFi
@@ -176,6 +205,22 @@ void portable_service(int service_number, _kernel_swi_regs *r, void *pw)
   (void)pw;
   if (service_number == 0x7E) {         /* Service_ShutDown */
     clock_to_rtc();
+    return;
+  }
+  /* The screen blanked, by the blanker's timeout or a sleep: the
+   * backlight dark too (the panel black but lit used most of its power);
+   * shown again: lit, or, asleep with the lid open, a key or the mouse
+   * wakes the machine. */
+  if (service_number == Service_ScreenBlanked) {
+    (void)backlight(2, 0);
+    return;
+  }
+  if (service_number == Service_ScreenRestored) {
+    if (__atomic_load_n(&sl.level, __ATOMIC_ACQUIRE) != SLEEP_AWAKE) {
+      if (sleep_lid(&sl) != 0)
+        sleep_request(SL_WAKE, "a key or the mouse");
+    } else
+      (void)backlight(2, 1);
     return;
   }
   desktopoffer_service(&offer, service_number, r);
@@ -242,10 +287,24 @@ _kernel_oserror *portable_poll(_kernel_swi_regs *r, void *pw)
 _kernel_oserror *portable_tick(_kernel_swi_regs *r, void *pw);
 _kernel_oserror *portable_tick(_kernel_swi_regs *r, void *pw)
 {
+  intptr_t   keys;
+  sleep_do_t what;
+
   (void)r;
-  if (bmu_power_key_pressed() && !callback_pending) {
-    callback_pending = true;
-    (void)_swix(OS_AddCallBack, _INR(0, 1), portable_shutdown_entry, pw);
+  keys = hal_bmu(HAL_BMU_KEYS, 0, 0);
+  what = sleep_tick(&sl, keys < 0 ? -1 : (keys & 2) != 0);
+  if (what != SL_NONE)
+    sleep_request(what, what == SL_WAKE ? (sl.wake_ticks == 0 && sleep_lid(&sl) == 1 ?
+                                           "the lid opened" : "the timer")
+                                        : "the lid closed");
+  if (bmu_power_key_pressed()) {
+    /* Asleep, the power key wakes it; awake, it shuts down. */
+    if (__atomic_load_n(&sl.level, __ATOMIC_ACQUIRE) != SLEEP_AWAKE)
+      sleep_request(SL_WAKE, "the power key");
+    else if (!callback_pending) {
+      callback_pending = true;
+      (void)_swix(OS_AddCallBack, _INR(0, 1), portable_shutdown_entry, pw);
+    }
   }
   if (poll_wanted && !poll_pending) {
     poll_pending = true;
@@ -303,6 +362,113 @@ static void pd_end(void)
   pd_worker = 0;
 }
 
+/* --- sleep (Doc.Plans.Sleep) ---------------------------------------------------- */
+
+static void sleep_request(sleep_do_t what, const char *why)
+{
+  sl_why = why;
+  __atomic_store_n(&sl_request, (int)what, __ATOMIC_RELEASE);
+  if (!__atomic_exchange_n(&sl_pending, true, __ATOMIC_ACQ_REL))
+    (void)_swix(OS_AddCallBack, _INR(0, 1), portable_sleep_entry, private_word);
+}
+
+static void klog_line(const char *line)
+{
+  static void (*put)(long c);
+
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = line; *c != 0; c++)
+    put(*c);
+  put('\r');
+  put('\n');
+}
+
+/* The screen out: ScreenBlanker's blank (standby while the lid is shut,
+ * so that only opening it, the power key or *Wake shows it again), or
+ * PaletteV's if there is no blanker; and the backlight dark. */
+static void screen_out(bool standby)
+{
+  if (_swix(ScreenBlanker_Control, _IN(0), standby ? (long)SB_STRICT_BLANK : (long)SB_BLANK) != NULL)
+    (void)_swix(OS_CallAVector, _IN(0) | _IN(4) | _IN(9), 1L, (long)PALETTEV_BLANK, (long)PALETTEV);
+  (void)backlight(2, 0);
+}
+
+static void screen_back(void)
+{
+  if (_swix(ScreenBlanker_Control, _IN(0), (long)SB_STRICT_UNBLANK) != NULL)
+    (void)_swix(OS_CallAVector, _IN(0) | _IN(4) | _IN(9), 0L, (long)PALETTEV_BLANK, (long)PALETTEV);
+  (void)backlight(2, 1);
+}
+
+static void go_to_sleep(int level, const char *why)
+{
+  char line[160];
+  bool standby = sleep_lid(&sl) == 0;
+  int  now = __atomic_load_n(&sl.level, __ATOMIC_ACQUIRE);
+
+  if (level == SLEEP_FROZEN && now < SLEEP_FROZEN) {
+    long claimed = Service_Portable;
+    (void)_swix(OS_ServiceCall, _INR(1, 2) | _OUT(1), (long)Service_Portable,
+                (long)ServicePortable_FreezeRequest, &claimed);
+    if (claimed == 0) {
+      snprintf(line, sizeof line, "Portable: %s, but a module refused the sleep "
+               "(Service_Portable FreezeRequest claimed): the screen only goes out", why);
+      klog_line(line);
+      level = SLEEP_BLANK;
+    } else
+      (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_Portable, (long)ServicePortable_Freeze);
+  }
+  if (level < now)
+    level = now;
+  __atomic_store_n(&sl.level, level, __ATOMIC_RELEASE);
+  sl.by_lid = standby;
+  screen_out(standby);
+  snprintf(line, sizeof line, "Portable: %s: %s (%s)", why,
+           level == SLEEP_FROZEN ? "asleep: the screen out, drivers frozen" : "the screen out",
+           standby ? "the lid shut: it wakes when opened, or by the power key"
+                   : "a key, the mouse, the power key or *Wake wakes it");
+  klog_line(line);
+}
+
+static void wake_up(const char *why)
+{
+  char line[120];
+  int  was = __atomic_exchange_n(&sl.level, SLEEP_AWAKE, __ATOMIC_ACQ_REL);
+
+  if (was == SLEEP_AWAKE)
+    return;
+  sl.wake_ticks = 0;
+  sl.by_lid = false;
+  if (was == SLEEP_FROZEN)
+    (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_Portable, (long)ServicePortable_Unfreeze);
+  screen_back();
+  snprintf(line, sizeof line, "Portable: %s: awake", why);
+  klog_line(line);
+}
+
+_kernel_oserror *portable_sleep(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *portable_sleep(_kernel_swi_regs *r, void *pw)
+{
+  int what;
+
+  (void)r;
+  (void)pw;
+  __atomic_store_n(&sl_pending, false, __ATOMIC_RELEASE);
+  what = __atomic_exchange_n(&sl_request, (int)SL_NONE, __ATOMIC_ACQ_REL);
+  if (what == SL_SLEEP)
+    go_to_sleep(SLEEP_FROZEN, sl_why);
+  else if (what == SL_BLANK)
+    go_to_sleep(SLEEP_BLANK, sl_why);
+  else if (what == SL_WAKE)
+    wake_up(sl_why);
+  return NULL;
+}
+
 /* --- the module ---------------------------------------------------------------- */
 
 _kernel_oserror *portable_init(const char *cmd_tail, int podule_base, void *pw)
@@ -314,6 +480,8 @@ _kernel_oserror *portable_init(const char *cmd_tail, int podule_base, void *pw)
   private_word = pw;
   if (!bmu_init(hal_bmu))
     return &err_none;
+  sleep_init(&sl);
+  lid_action_var();
   resourcefiles_register(Resources());
   snprintf(line, sizeof line, "Portable: the HAL's battery management, status flags &%03X; "
            "the power key shuts down", (unsigned)bmu_status_mask());
@@ -340,6 +508,10 @@ _kernel_oserror *portable_final(int fatal, int podule, void *pw)
   if (poll_pending)
     (void)_swix(OS_RemoveCallBack, _INR(0, 1), portable_poll_entry, pw);
   poll_pending = false;
+  if (__atomic_load_n(&sl_pending, __ATOMIC_ACQUIRE))
+    (void)_swix(OS_RemoveCallBack, _INR(0, 1), portable_sleep_entry, pw);
+  wake_up("Portable is going");
+  (void)_swix(OS_SetVarVal, _INR(0, 4), "Portable$LidAction", "", -1L, 0L, 0L);
   if (poll_wanted)
     (void)hal_bmu(HAL_BMU_POLL, 1, 0);  /* nobody watches the USB-C port now: its 5 V off */
   resourcefiles_deregister(Resources());
@@ -368,7 +540,12 @@ _kernel_oserror *portable_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
   case SWI_CommandBMU:
     return error_of(bmu_command((uint32_t)r->r[0]));
   case SWI_ReadFeatures:
-    r->r[1] = 0;                        /* neither Speed nor Idle */
+    r->r[1] = 1 << 5;                   /* PortableFeature_Stop only */
+    return NULL;
+  case SWI_Stop:
+    /* PortableHAL's Stop, which blocked until woken; here it starts the
+     * sleep and returns (Doc.Plans.Sleep).  R0 bit 0: the screen only. */
+    sleep_request((r->r[0] & 1) != 0 ? SL_BLANK : SL_SLEEP, "Portable_Stop");
     return NULL;
   case SWI_Idle:
     return NULL;
@@ -457,6 +634,135 @@ static _kernel_oserror *brightness_command(const char *arg_string, int argc)
   return NULL;
 }
 
+/* --- the sleep commands ------------------------------------------------------ */
+
+static _kernel_oserror err_sleepsyntax = { 0xDC, "Syntax: *Sleep [-Blank] [-Wake <seconds>]" };
+static _kernel_oserror err_lidaction   = { 0xDC, "Syntax: *LidAction [Sleep|Blank|Nothing]" };
+static _kernel_oserror err_lidswitch   = { 0xDC, "Syntax: *LidSwitch Closed|Open|Real" };
+
+/* The next word of a command line, and whether it is (case aside) w. */
+static const char *next_word(const char *s, char *word, size_t size)
+{
+  size_t n = 0;
+
+  while (*s == ' ')
+    s++;
+  while (*s > ' ') {
+    if (n + 1 < size)
+      word[n++] = *s;
+    s++;
+  }
+  word[n] = 0;
+  return s;
+}
+
+static bool is_word(const char *a, const char *b)
+{
+  for (; *a != 0 && *b != 0; a++, b++) {
+    char x = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
+    char y = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
+    if (x != y)
+      return false;
+  }
+  return *a == 0 && *b == 0;
+}
+
+static const char *const lid_action_names[] = { "Sleep", "Blank", "Nothing" };
+
+/* Portable$LidAction: the choice now, for Configure's Screen page. */
+static void lid_action_var(void)
+{
+  const char *v = lid_action_names[sl.action];
+  (void)_swix(OS_SetVarVal, _INR(0, 4), "Portable$LidAction", v, (long)strlen(v), 0L, 0L);
+}
+
+static _kernel_oserror *sleep_command(const char *arg_string, int argc, int cmd_no)
+{
+  char word[24], line[200];
+  const char *s = arg_string;
+
+  if (cmd_no == CMD_Wake) {
+    sleep_request(SL_WAKE, "*Wake");
+    return NULL;
+  }
+  if (cmd_no == CMD_Sleep) {
+    bool     blank = false;
+    unsigned secs = 0;
+    for (int i = 0; i < argc; i++) {
+      s = next_word(s, word, sizeof word);
+      if (is_word(word, "-Blank"))
+        blank = true;
+      else if (is_word(word, "-Wake") && i + 1 < argc) {
+        s = next_word(s, word, sizeof word);
+        i++;
+        secs = 0;
+        for (const char *d = word; *d != 0; d++) {
+          if (*d < '0' || *d > '9' || secs > 86400u)
+            return &err_sleepsyntax;
+          secs = secs * 10u + (unsigned)(*d - '0');
+        }
+        if (secs == 0)
+          return &err_sleepsyntax;
+      } else
+        return &err_sleepsyntax;
+    }
+    sl.wake_ticks = secs * 10u;
+    sleep_request(blank ? SL_BLANK : SL_SLEEP, "*Sleep");
+    return NULL;
+  }
+  if (cmd_no == CMD_LidAction) {
+    if (argc == 0) {
+      snprintf(line, sizeof line, "Closing the lid: %s", lid_action_names[sl.action]);
+      say(line);
+      return NULL;
+    }
+    s = next_word(s, word, sizeof word);
+    for (int a = 0; a < 3; a++)
+      if (is_word(word, lid_action_names[a])) {
+        sl.action = a;
+        lid_action_var();
+        return NULL;
+      }
+    return &err_lidaction;
+  }
+  if (cmd_no == CMD_LidSwitch) {
+    s = next_word(s, word, sizeof word);
+    if (is_word(word, "Closed"))
+      sl.override = 0;
+    else if (is_word(word, "Open"))
+      sl.override = 1;
+    else if (is_word(word, "Real"))
+      sl.override = -1;
+    else
+      return &err_lidswitch;
+    return NULL;
+  }
+  /* *SleepInfo */
+  {
+    intptr_t psci = hal_bmu(HAL_BMU_SLEEP, 0, 0);
+    int      level = __atomic_load_n(&sl.level, __ATOMIC_ACQUIRE);
+    snprintf(line, sizeof line, "Sleep: %s; lid %s%s; closing it: %s",
+             level == SLEEP_FROZEN ? "asleep (screen out, drivers frozen)"
+             : level == SLEEP_BLANK ? "screen out" : "awake",
+             sleep_lid(&sl) == 0 ? "closed" : sleep_lid(&sl) == 1 ? "open" : "not known",
+             sl.override >= 0 ? " (*LidSwitch, not the switch)" : "", lid_action_names[sl.action]);
+    say(line);
+    snprintf(line, sizeof line, "Backlight: %s", backlight(2, 2) == 0 ? "dark" : "lit");
+    say(line);
+    if (psci < 0)
+      say("Firmware: no answer on what it offers for sleep");
+    else {
+      snprintf(line, sizeof line, "Firmware: PSCI %u.%u; CPU_SUSPEND %s, CPU_OFF %s, "
+               "SYSTEM_SUSPEND %s (suspend to RAM is not used yet: Doc.Plans.Sleep)",
+               (unsigned)(((uintptr_t)psci >> 16) & 0xFFFFu), (unsigned)(((uintptr_t)psci >> 8) & 0xFFu),
+               (psci & 1) != 0 ? "offered" : "not offered", (psci & 2) != 0 ? "offered" : "not offered",
+               (psci & 4) != 0 ? "offered" : "not offered");
+      say(line);
+    }
+  }
+  return NULL;
+}
+
 /* *BatteryInfo, *Desktop_Power and *Brightness */
 _kernel_oserror *portable_command(const char *arg_string, int argc, int cmd_no, void *pw)
 {
@@ -468,6 +774,9 @@ _kernel_oserror *portable_command(const char *arg_string, int argc, int cmd_no, 
     return start_power();
   if (cmd_no == CMD_Brightness)
     return brightness_command(arg_string, argc);
+  if (cmd_no == CMD_Sleep || cmd_no == CMD_Wake || cmd_no == CMD_LidAction ||
+      cmd_no == CMD_LidSwitch || cmd_no == CMD_SleepInfo)
+    return sleep_command(arg_string, argc, cmd_no);
   (void)bmu_read_var(PortableBMUV_BatteryPercentRemaining, &pct);
   (void)bmu_read_var(PortableBMUV_Voltage, &mv);
   (void)bmu_read_var(PortableBMUV_Flags, &flags);

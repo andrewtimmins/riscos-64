@@ -27,7 +27,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module bmu
+SOURCES  := module bmu sleep
 OBJECTS  := $(OBJ)/PortableHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(OBJ)/resources.s.o
 
@@ -62,7 +62,7 @@ $(OBJ)/PortableHdr.s $(OBJ)/PortableHdr.h &: cmhg/PortableHdr VersionNum | tools
 $(OBJ)/PortableHdr.o: $(OBJ)/PortableHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% h/bmu $(OBJ)/PortableHdr.h | libraries headers
+$(OBJ)/%.o: c/% h/bmu h/sleep $(OBJ)/PortableHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # !Power, the battery on the icon bar (App: c.power, mkapp, Resources),
