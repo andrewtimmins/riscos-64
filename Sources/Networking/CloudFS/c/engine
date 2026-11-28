@@ -45,6 +45,9 @@
 #include "swis.h"
 #include "threads.h"
 
+#include "mbedtls/base64.h"
+#include "mbedtls/sha1.h"
+
 #include "dav.h"
 #include "cloud.h"
 #include "cloudfs.h"
@@ -58,6 +61,7 @@ typedef struct {
   char *path;                         /* from the drive's root, decoded */
   char  id[160];
   bool  dir;
+  char  export_mime[96];              /* Google's own documents: read by export as this */
 } idmap_t;
 
 struct cloud {
@@ -72,7 +76,10 @@ struct cloud {
   char          refresh[2048];
   bool          rotated;
   char          host[128];            /* pCloud's data centre */
-  http_conn_t   conn[2][H_HOSTS], link[2], auth;
+  http_conn_t   conn[2][H_HOSTS], link[2], auth, up[2];
+  char          range[2][64];         /* the last reply's Range, each side */
+  csession_t    saved;                /* an upload session cut short, resumed next time */
+  char          saved_path[PATH_MOST];
   mtx_t         ids_lock;
   idmap_t      *ids;
   unsigned      nids, idroom;
@@ -81,6 +88,9 @@ struct cloud {
   uint64_t      used, total;
   char          last[160];
 };
+
+uint64_t      cloud_up_from = 0, cloud_up_piece = 10u << 20;
+unsigned long cloud_sessions, cloud_resumes, cloud_conflicts;
 
 /* --- helpers -------------------------------------------------------------------- */
 
@@ -150,6 +160,48 @@ static http_conn_t *conn_for(cloud_t *c, http_conn_t *k, int which)
     k->tls = true;
   }
   return k;
+}
+
+/* k pointed at the host of a whole URL (a redirect's, a session's), its
+ * path and query into path; a test server's own links reached as it is. */
+static bool conn_url(cloud_t *c, http_conn_t *k, const char *url, char *path, size_t psize)
+{
+  http_conn_t t2;
+  const char *q;
+
+  http_init(&t2);
+  if (url[0] == '/' && c->client.test[0] != '\0') {
+    http_conn_t *tk = conn_for(c, &t2, H_CONTENT);
+    if (strcmp(k->host, tk->host) != 0 || k->port != tk->port || k->tls != tk->tls) {
+      http_close(k);
+      snprintf(k->host, sizeof k->host, "%s", tk->host);
+      k->port = tk->port;
+      k->tls = tk->tls;
+    }
+    snprintf(path, psize, "%s", url);
+    return true;
+  }
+  if (!http_parse_url(url, &t2))
+    return false;
+  q = strstr(url, "://");
+  q = q != NULL ? strchr(q + 3, '/') : NULL;
+  if (c->client.test[0] != '\0') {
+    http_conn_t tt;
+    http_init(&tt);
+    if (http_parse_url(c->client.test, &tt) && strcmp(tt.host, t2.host) == 0) {
+      t2.tls = tt.tls;
+      if (t2.port == 443)
+        t2.port = tt.port;
+    }
+  }
+  if (strcmp(k->host, t2.host) != 0 || k->port != t2.port || k->tls != t2.tls) {
+    http_close(k);
+    snprintf(k->host, sizeof k->host, "%s", t2.host);
+    k->port = t2.port;
+    k->tls = t2.tls;
+  }
+  snprintf(path, psize, "%s", q != NULL ? q : "/");
+  return true;
 }
 
 /* --- tokens --------------------------------------------------------------------- */
@@ -363,12 +415,29 @@ static _kernel_oserror *call(cloud_t *c, int side, const creq_t *r, const http_b
   char            *tok = malloc(2048);
   split_t          s;
   http_reply_t     reply;
-  http_conn_t     *k = conn_for(c, &c->conn[side][r->host], r->host);
-  _kernel_oserror *e;
+  http_conn_t     *k;
+  creq_t          *abs = NULL;
+  _kernel_oserror *e = NULL;
 
   memset(j, 0, sizeof *j);
   if (tok == NULL)
     return cerr(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+  if (r->absolute) {
+    /* an upload session's own address, on its own connection */
+    k = &c->up[side];
+    if ((abs = malloc(sizeof *abs)) == NULL) {
+      free(tok);
+      return cerr(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+    }
+    *abs = *r;
+    if (!conn_url(c, k, r->target, abs->target, sizeof abs->target)) {
+      free(abs);
+      free(tok);
+      return cerr(CLOUD_ERROR(0xC7), "CloudReply:%0's answer could not be read", c->p->label);
+    }
+    r = abs;
+  } else
+    k = conn_for(c, &c->conn[side][r->host], r->host);
   for (int attempt = 0, busy = 0; attempt < 2; attempt++) {
     if (!r->no_auth && (e = token(c, attempt > 0, tok, 2048)) != NULL)
       break;
@@ -411,6 +480,7 @@ static _kernel_oserror *call(cloud_t *c, int side, const creq_t *r, const http_b
   free(tok);
   if (e == NULL) {
     *status = k->status;
+    snprintf(c->range[side], sizeof c->range[side], "%s", k->range);
     if (location != NULL)
       snprintf(location, lsize, "%s", k->location);
     if (s.side.length > 0 && json_parse(j, s.side.data, s.side.length)) {
@@ -428,6 +498,7 @@ static _kernel_oserror *call(cloud_t *c, int side, const creq_t *r, const http_b
       snprintf(c->last, sizeof c->last, "%s %s: %d", r->method, r->target, *status);
   }
   http_reply_free(&s.side);
+  free(abs);
   return e;
 }
 
@@ -463,13 +534,30 @@ static bool id_find(cloud_t *c, const char *path, char *id, size_t size, bool *d
   return found;
 }
 
-static void id_set(cloud_t *c, const char *path, const char *id, bool dir)
+/* The export type of a Google document at path, or false. */
+static bool id_export(cloud_t *c, const char *path, char *mime, size_t size)
+{
+  bool found = false;
+
+  mtx_lock(&c->ids_lock);
+  for (unsigned i = 0; i < c->nids && !found; i++)
+    if (strcmp(c->ids[i].path, path) == 0 && c->ids[i].export_mime[0] != '\0') {
+      snprintf(mime, size, "%s", c->ids[i].export_mime);
+      found = true;
+    }
+  mtx_unlock(&c->ids_lock);
+  return found;
+}
+
+static void id_set_export(cloud_t *c, const char *path, const char *id, bool dir,
+                          const char *export_mime)
 {
   mtx_lock(&c->ids_lock);
   for (unsigned i = 0; i < c->nids; i++)
     if (strcmp(c->ids[i].path, path) == 0) {
       snprintf(c->ids[i].id, sizeof c->ids[i].id, "%s", id);
       c->ids[i].dir = dir;
+      snprintf(c->ids[i].export_mime, sizeof c->ids[i].export_mime, "%s", export_mime);
       mtx_unlock(&c->ids_lock);
       return;
     }
@@ -487,9 +575,15 @@ static void id_set(cloud_t *c, const char *path, const char *id, bool dir)
     strcpy(c->ids[c->nids].path, path);
     snprintf(c->ids[c->nids].id, sizeof c->ids[c->nids].id, "%s", id);
     c->ids[c->nids].dir = dir;
+    snprintf(c->ids[c->nids].export_mime, sizeof c->ids[c->nids].export_mime, "%s", export_mime);
     c->nids++;
   }
   mtx_unlock(&c->ids_lock);
+}
+
+static void id_set(cloud_t *c, const char *path, const char *id, bool dir)
+{
+  id_set_export(c, path, id, dir, "");
 }
 
 /* path and everything under it forgotten (removed or moved) */
@@ -518,6 +612,9 @@ typedef struct {
   char      **seen;                   /* names given, for name~2 */
   unsigned    nseen, seenroom;
   bool        stop;
+  const char *want;                   /* a name whose version is wanted, or NULL */
+  char        want_version[96];
+  bool        want_found;
 } lister_t;
 
 static bool seen_add(lister_t *l, const char *name)
@@ -546,14 +643,18 @@ static bool listed(void *ctx, const centry_t *e)
 
   if (l->stop)
     return false;
-  if (e->readonly)
-    return true;                      /* Google's own documents: not yet (Doc.Plans.CloudDrives 2) */
+  if (e->readonly && e->export_mime[0] == '\0')
+    return true;                      /* Google's forms, sites, maps: nothing to read */
   snprintf(name, sizeof name, "%s", e->name);
   for (unsigned k = 2; !seen_add(l, name) && k < 1000; k++)
     snprintf(name, sizeof name, "%.240s~%u", e->name, k);
   snprintf(path, sizeof path, "%s/%s", l->dir, name);
   if (e->id[0] != '\0' && l->c->p->by_id)
-    id_set(l->c, path, e->id, e->dir);
+    id_set_export(l->c, path, e->id, e->dir, e->export_mime);
+  if (l->want != NULL && strcmp(name, l->want) == 0) {
+    snprintf(l->want_version, sizeof l->want_version, "%s", e->version);
+    l->want_found = true;
+  }
   if (l->each == NULL)
     return true;
   memset(&p, 0, sizeof p);
@@ -565,6 +666,7 @@ static bool listed(void *ctx, const centry_t *e)
   p.have_date = e->mtime >= 0;
   p.mtime = e->mtime;
   snprintf(p.etag, sizeof p.etag, "%s", e->version);
+  p.readonly = e->readonly;
   if (!l->each(l->ctx, &p))
     l->stop = true;
   return !l->stop;
@@ -778,7 +880,29 @@ static _kernel_oserror *op_get(void *rc, int side, const char *path, uint64_t fr
   }
   t->a.from = from;
   t->a.count = length;
-  if (!c->p->get(&t->a, r)) {
+  {
+    static char none[1];
+    char       *mime = malloc(96);
+    if (mime != NULL && c->p->by_id && id_export(c, t->path, mime, 96)) {
+      t->a.export_mime = mime;
+      t->a.from = t->a.count = 0;     /* an export is whole */
+      if (from > 0) {
+        free(mime);
+        res_status(res, 416, 416);
+        goto out;
+      }
+    } else
+      t->a.export_mime = none;
+    if (!c->p->get(&t->a, r)) {
+      if (mime != NULL)
+        free(mime);
+      e = cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+      goto out;
+    }
+    if (mime != NULL)
+      free(mime);
+  }
+  if (false) {
     e = cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
     goto out;
   }
@@ -863,18 +987,289 @@ out:
   return e;
 }
 
+/* --- writing --------------------------------------------------------------------- */
+
+/* The service's version of t's file now, from a fresh listing of its
+ * folder; found false if it is not there. */
+static _kernel_oserror *version_now(cloud_t *c, int side, const target_t *t, char *version,
+                                    size_t size, bool *found)
+{
+  lister_t         l;
+  int              status = 0;
+  _kernel_oserror *e;
+
+  memset(&l, 0, sizeof l);
+  l.c = c;
+  l.dir = t->parent;
+  l.want = t->a.name;
+  e = list_all(c, side, t->parent, t->pid, &l, false, &status);
+  *found = e == NULL && status == 200 && l.want_found;
+  if (*found)
+    snprintf(version, size, "%s", l.want_version);
+  lister_free(&l);
+  if (e == NULL && status != 200 && status != 404)
+    e = cerr(CLOUD_ERROR(0xC7), "CloudReply:%0's answer could not be read", c->p->label);
+  return e;
+}
+
+/* A piece of a file being sent: bytes at..at+length-1 of whole. */
+typedef struct {
+  const http_body_t *whole;
+  uint64_t           at;
+} slice_t;
+
+static long slice_read(void *ctx, uint64_t offset, void *buf, size_t size)
+{
+  const slice_t *sl = ctx;
+
+  if (sl->whole->data != NULL) {
+    memcpy(buf, sl->whole->data + sl->at + offset, size);
+    return (long)size;
+  }
+  return sl->whole->read(sl->whole->ctx, sl->at + offset, buf, size);
+}
+
+/* SHA-1 of bytes at..at+n-1 of body, in base64 (Box's Digest: sha=). */
+static bool digest_of(const http_body_t *body, uint64_t at, uint64_t n, char *out, size_t size)
+{
+  mbedtls_sha1_context ctx;
+  unsigned char        h[20], *buf = malloc(65536);
+  size_t               olen = 0;
+  bool                 ok = buf != NULL;
+
+  mbedtls_sha1_init(&ctx);
+  mbedtls_sha1_starts(&ctx);
+  for (uint64_t done = 0; ok && done < n;) {
+    size_t want = n - done > 65536 ? 65536 : (size_t)(n - done);
+    long   got = body->data != NULL ? (memcpy(buf, body->data + at + done, want), (long)want)
+                                    : body->read(body->ctx, at + done, buf, want);
+    if (got <= 0)
+      ok = false;
+    else {
+      mbedtls_sha1_update(&ctx, buf, (size_t)got);
+      done += (uint64_t)got;
+    }
+  }
+  if (ok)
+    mbedtls_sha1_finish(&ctx, h);
+  mbedtls_sha1_free(&ctx);
+  free(buf);
+  return ok && mbedtls_base64_encode((unsigned char *)out, size, &olen, h, 20) == 0;
+}
+
+static void session_free(csession_t *s)
+{
+  free(s->parts);
+  memset(s, 0, sizeof *s);
+}
+
+static bool transport_error(const _kernel_oserror *e)
+{
+  return e != NULL && e->errnum != CLOUD_E_SIGNIN && e->errnum != 0x4B3;
+}
+
+/* A large file by the service's upload session (h.cloud csession_t):
+ * pieces from the worker, each accepted before the next; a dropped
+ * connection (or the service's 5xx) asks the service how much it has and
+ * goes on from there, five times; after that the session is kept and the
+ * worker's next attempt (10 s on) resumes it rather than starting again.
+ * j and status are the reply that finished it (the file's entry). */
+static _kernel_oserror *put_session(cloud_t *c, int side, target_t *t, const http_body_t *body,
+                                    bool exists, json_t *jout, int *status)
+{
+  csession_t       s;
+  creq_t          *r = malloc(sizeof *r);
+  char            *location = malloc(1024);
+  char             digest[64] = "";
+  uint64_t         piece = cloud_up_piece;
+  unsigned         drops = 0;
+  bool             finished = false, resume = false;
+  json_t           j;
+  int              st = 0;
+  _kernel_oserror *e = NULL;
+
+  memset(jout, 0, sizeof *jout);
+  memset(&s, 0, sizeof s);
+  if (r == NULL || location == NULL) {
+    free(r);
+    free(location);
+    return cerr(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+  }
+  /* OneDrive wants multiples of 320 KiB, Google of 256 KiB: of 1.25 MiB */
+  piece -= piece % 1310720u;
+  if (piece == 0)
+    piece = 1310720u;
+  if (c->saved.url[0] != '\0' && strcmp(c->saved_path, t->path) == 0 &&
+      c->saved.length == body->length) {
+    s = c->saved;
+    memset(&c->saved, 0, sizeof c->saved);
+    resume = true;
+    cloud_resumes++;
+    cloud_log("CloudFS: %s: resuming the upload of %s at %llu of %llu bytes", c->p->name, t->path,
+              (unsigned long long)s.done, (unsigned long long)s.length);
+  } else {
+    session_free(&c->saved);
+    if (!c->p->up_start(&t->a, exists, r)) {
+      e = cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+      goto out;
+    }
+    if ((e = call(c, side, r, NULL, NULL, false, &j, &st, location, 1024)) != NULL)
+      goto out;
+    if (st < 200 || st >= 300 || !c->p->up_started(&j, location, &s)) {
+      json_done(&j);
+      *status = st >= 400 ? st : 502;
+      goto out;
+    }
+    json_done(&j);
+    s.length = body->length;
+    cloud_sessions++;
+    cloud_log("CloudFS: %s: %s (%llu bytes) by upload session", c->p->name, t->path,
+              (unsigned long long)s.length);
+  }
+  while (!finished && (s.done < s.length || resume)) {
+    uint64_t at = s.done, n;
+    slice_t  sl;
+    http_body_t part;
+    int      rc;
+
+    if (resume) {
+      /* where did it get to? */
+      resume = false;
+      if (c->p->up_status == NULL)
+        continue;
+      if (!c->p->up_status(&s, r)) {
+        e = cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+        break;
+      }
+      e = call(c, side, r, NULL, NULL, false, &j, &st, NULL, 0);
+      if (e == NULL) {
+        rc = c->p->up_piece_reply(st, &j, c->range[side], 0, 0, &s);
+        if (rc == UP_FINISHED) {
+          *jout = j;
+          *status = st;
+          finished = true;
+          break;
+        }
+        json_done(&j);
+        if (rc == UP_FAILED) {
+          *status = st >= 400 ? st : 502;
+          break;
+        }
+        cloud_log("CloudFS: %s: the service has %llu of %llu bytes", c->p->name,
+                  (unsigned long long)s.done, (unsigned long long)s.length);
+        continue;
+      }
+      if (!transport_error(e) || ++drops > 5)
+        break;
+      e = NULL;
+      cloud_sleep_cs(100);
+      resume = true;
+      continue;
+    }
+    n = s.part != 0 ? s.part : piece;
+    if (n > s.length - at)
+      n = s.length - at;
+    if (c->p->up_sha1 && !digest_of(body, at, n, digest, sizeof digest)) {
+      e = cerr(CLOUD_ERROR(0xC7), "CloudCache:The file being sent could not be read", NULL);
+      break;
+    }
+    if (!c->p->up_piece(&t->a, &s, at, n, digest, r)) {
+      e = cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+      break;
+    }
+    sl.whole = body;
+    sl.at = at;
+    memset(&part, 0, sizeof part);
+    part.length = n;
+    part.read = slice_read;
+    part.ctx = &sl;
+    e = call(c, side, r, &part, NULL, false, &j, &st, NULL, 0);
+    if ((e == NULL && st >= 500) || transport_error(e)) {
+      if (e == NULL)
+        json_done(&j);
+      if (++drops > 5)
+        break;
+      cloud_resumes++;
+      cloud_log("CloudFS: %s: the connection dropped sending %s at %llu; asking where it got to",
+                c->p->name, t->path, (unsigned long long)at);
+      e = NULL;
+      cloud_sleep_cs(100);
+      resume = true;
+      continue;
+    }
+    if (e != NULL)
+      break;
+    rc = c->p->up_piece_reply(st, &j, c->range[side], at, n, &s);
+    if (rc == UP_FINISHED) {
+      *jout = j;
+      *status = st;
+      finished = true;
+      break;
+    }
+    json_done(&j);
+    if (rc == UP_RESYNC) {
+      if (++drops > 5) {
+        *status = 502;
+        break;
+      }
+      resume = c->p->up_status != NULL;
+      continue;
+    }
+    if (rc == UP_FAILED) {
+      *status = st >= 400 ? st : 502;
+      break;
+    }
+  }
+  if (e == NULL && *status == 0 && !finished) {
+    if (c->p->up_finish == NULL) {
+      *status = 502;                  /* the last piece should have finished it */
+    } else {
+      http_body_t parts;
+      if (c->p->up_sha1 && !digest_of(body, 0, body->length, digest, sizeof digest)) {
+        e = cerr(CLOUD_ERROR(0xC7), "CloudCache:The file being sent could not be read", NULL);
+        goto out;
+      }
+      if (!c->p->up_finish(&t->a, exists, &s, digest, r)) {
+        e = cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+        goto out;
+      }
+      memset(&parts, 0, sizeof parts);
+      parts.data = s.parts != NULL ? s.parts : "";
+      parts.length = s.parts_len;
+      e = call(c, side, r, r->upload ? &parts : NULL, NULL, false, jout, status, NULL, 0);
+      finished = e == NULL && *status >= 200 && *status < 300;
+    }
+  }
+out:
+  if (!finished && transport_error(e) && s.url[0] != '\0') {
+    /* kept: the worker's next attempt resumes it */
+    session_free(&c->saved);
+    c->saved = s;
+    snprintf(c->saved_path, sizeof c->saved_path, "%s", t->path);
+    cloud_log("CloudFS: %s: the upload of %s is kept at %llu bytes, to resume", c->p->name,
+              t->path, (unsigned long long)s.done);
+  } else
+    session_free(&s);
+  free(r);
+  free(location);
+  return e;
+}
+
 static _kernel_oserror *op_put(void *rc, int side, const char *path, const http_body_t *body,
                                remote_res_t *res)
 {
   cloud_t         *c = rc;
   target_t        *t = malloc(sizeof *t);
   creq_t          *r = malloc(sizeof *r);
+  char            *mime = malloc(96);
   json_t           j;
   centry_t         ent;
   int              status = 0;
+  uint64_t         most;
   _kernel_oserror *e = NULL;
 
-  if (t == NULL || r == NULL) {
+  memset(&j, 0, sizeof j);
+  if (t == NULL || r == NULL || mime == NULL) {
     e = cerr(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
     goto out;
   }
@@ -884,13 +1279,43 @@ static _kernel_oserror *op_put(void *rc, int side, const char *path, const http_
     res_status(res, 409, 409);
     goto out;
   }
-  t->a.length = body->length;
-  if (!c->p->put(&t->a, t->found && t->id[0] != '\0', r)) {
-    e = cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+  if (c->p->by_id && id_export(c, t->path, mime, 96)) {
+    res_status(res, 403, 403);          /* Google's own documents are read only here */
     goto out;
   }
-  if ((e = call(c, side, r, body, NULL, false, &j, &status, NULL, 0)) != NULL)
-    goto out;
+  t->a.length = body->length;
+  /* Conflicts (Doc.Plans.CloudDrives 5): if the file has changed on the
+   * service since our copy was read, nothing is written: 412, and c.davfs
+   * keeps both. */
+  if (res->base[0] != '\0' && t->found) {
+    char now[96];
+    bool there = false;
+    if ((e = version_now(c, side, t, now, sizeof now, &there)) != NULL)
+      goto out;
+    if (there && now[0] != '\0' && strcmp(now, res->base) != 0) {
+      cloud_log("CloudFS: %s: %s changed on the service since it was read (%s, now %s)",
+                c->p->name, t->path, res->base, now);
+      cloud_conflicts++;
+      res_status(res, 412, 412);
+      goto out;
+    }
+    t->a.base = res->base;
+  }
+  most = c->p->simple_most;
+  if (cloud_up_from != 0 && cloud_up_from < most)
+    most = cloud_up_from;
+  if (c->p->up_start != NULL && body->length > most) {
+    if ((e = put_session(c, side, t, body, t->found && (!c->p->by_id || t->id[0] != '\0'), &j,
+                         &status)) != NULL)
+      goto out;
+  } else {
+    if (!c->p->put(&t->a, t->found && t->id[0] != '\0', r)) {
+      e = cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+      goto out;
+    }
+    if ((e = call(c, side, r, body, NULL, false, &j, &status, NULL, 0)) != NULL)
+      goto out;
+  }
   if (status >= 200 && status < 300 && j.tok != NULL && c->p->entry_reply != NULL &&
       c->p->entry_reply(&j, &ent)) {
     snprintf(res->etag, sizeof res->etag, "%s", ent.version);
@@ -898,10 +1323,13 @@ static _kernel_oserror *op_put(void *rc, int side, const char *path, const http_
       id_set(c, t->path, ent.id, false);
   }
   json_done(&j);
+  if (status == 412 && t->a.base != NULL)
+    cloud_conflicts++;                  /* Dropbox's update refused: changed since */
   res_status(res, status, 201);
 out:
   free(t);
   free(r);
+  free(mime);
   return e;
 }
 
@@ -1040,6 +1468,9 @@ static void op_release(void *rc)
     http_close(&c->link[s]);
   }
   http_close(&c->auth);
+  http_close(&c->up[0]);
+  http_close(&c->up[1]);
+  session_free(&c->saved);
   for (unsigned i = 0; i < c->nids; i++)
     free(c->ids[i].path);
   free(c->ids);
@@ -1052,7 +1483,7 @@ static void op_release(void *rc)
 static void op_stats(void *rc, unsigned long *requests, uint64_t *in, uint64_t *out)
 {
   cloud_t           *c = rc;
-  const http_conn_t *all[2 * H_HOSTS + 3];
+  const http_conn_t *all[2 * H_HOSTS + 5];
   unsigned           n = 0;
 
   for (int s = 0; s < 2; s++) {
@@ -1061,6 +1492,8 @@ static void op_stats(void *rc, unsigned long *requests, uint64_t *in, uint64_t *
     all[n++] = &c->link[s];
   }
   all[n++] = &c->auth;
+  all[n++] = &c->up[0];
+  all[n++] = &c->up[1];
   *requests = 0;
   *in = *out = 0;
   for (unsigned i = 0; i < n; i++) {
@@ -1125,6 +1558,8 @@ _kernel_oserror *cloud_mount(const char *address, const char *label, const char 
     http_init(&c->link[s]);
   }
   http_init(&c->auth);
+  http_init(&c->up[0]);
+  http_init(&c->up[1]);
   snprintf(c->url, sizeof c->url, "%s%s%s%s", p->scheme, c->folder,
            account != NULL && *account != '\0' ? " " : "", account != NULL ? account : "");
   {
