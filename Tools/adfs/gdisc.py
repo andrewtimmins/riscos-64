@@ -868,6 +868,8 @@ class Checker(Disc):
         self.node_count = {}           # node address -> the count to write
         self.node_strip = set()        # nodes whose attribute object is gone
         self.chains_bad = False
+        self.salvage = []              # directories written half way, mendable
+        self.repairing = False         # set before check_tree when a repair follows
 
     def bad(self, what):
         self.errors.append(what)
@@ -1083,8 +1085,21 @@ class Checker(Disc):
         if b[0] != b[size - 4] or b[size - 8:size - 4] != b"Timm":
             self.bad("%s was written half way: its two sequence numbers or its tail "
                      "disagree" % path)
-            self.unsure.append("%s cannot be read" % path)
-            return
+            # Salvage (Doc.Bugs.ADFSG G5, 28/11/2026; c.gcheck the same): a
+            # repair takes the header as the truth, gives the tail its
+            # sequence number, makes the CRC again and walks the directory
+            # as it then reads; left as it was if it does not hold together.
+            if not getattr(self, "repairing", False) or b[size - 8:size - 4] != b"Timm":
+                self.unsure.append("%s cannot be read" % path)
+                return
+            b = bytearray(b)
+            b[size - 4] = b[0]
+            struct.pack_into("<I", b, 24, 0)
+            struct.pack_into("<I", b, 24, crc32c(bytes(b)))
+            b = bytes(b)
+            self.salvage.append(address)
+            self.notes.append("%s: its tail is given the header's sequence number and what "
+                              "it holds is checked as it then reads" % path)
         z = bytearray(b)
         struct.pack_into("<I", z, 24, 0)
         crc_good = crc32c(bytes(z)) == struct.unpack_from("<I", b, 24)[0]
@@ -1100,6 +1115,8 @@ class Checker(Disc):
         heap_at = entries_at + count * 64
         if heap_at + names_size + 8 > size:
             self.bad("%s's entries and names run past its end" % path)
+            if self.salvage and self.salvage[-1] == address:
+                self.salvage.pop()
             self.unsure.append("%s cannot be read" % path)
             return
         if parent_at != parent:
@@ -1254,6 +1271,16 @@ class Checker(Disc):
         out leaves at worst a lost object, which the map pass frees),
         counts next, the map last.  The disc must be checked again after:
         checkg does."""
+        for address in self.salvage:
+            size = struct.unpack_from("<I", self.object_read(address, 32), 8)[0]
+            b = bytearray(self.object_read(address, size))
+            if len(b) == size and b[size - 8:size - 4] == b"Timm":
+                b[size - 4] = b[0]
+                struct.pack_into("<I", b, 24, 0)
+                struct.pack_into("<I", b, 24, crc32c(bytes(b)))
+                self.object_write(address, bytes(b))
+                self.notes.append("directory &%X, written half way, is written whole again"
+                                  % address)
         for address in sorted(set(self.drop) | set(self.strip)):
             self.rewrite_dir(address, self.drop.get(address, set()),
                              self.strip.get(address, set()))
