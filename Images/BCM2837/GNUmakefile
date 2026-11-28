@@ -167,8 +167,9 @@ SOUNDMODS := $(SOUND)/HDMIAudio/$(WORK)/HDMIAudio \
 # the ROM: it is *RMLoaded for a decode, as PerfTest is for a measurement.
 MMAL     := ../../Sources/HWSupport/MMAL
 # VideoDecode for the VideoCore (BOARD=bcm2837: MMAL behind /dev/video10;
-# Doc.Plans.VideoDecode), built here but not put in the ROM until its 1080p
-# stall is understood: *RMLoad it from work-bcm2837 to test.
+# Doc.Plans.VideoDecode), in the ROM after PCI and VCHIQ, which it uses.  It
+# registers /dev/video10 and opens VCHIQ only when a decode asks.  Its
+# BCM2837 build lives in its own work directory.
 VDEC     := ../../Sources/Video/HWSupport/VideoDecode
 # ScreenModes before the display driver, so that it hears the driver
 # arrive (Service_DisplayChanged), as Video.UserI.ScrModes c.ScrModes
@@ -239,7 +240,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
             $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(BCMVIDEO)/$(WORK)/BCMVideo $(VIDEOCORE)/$(WORK)/VideoCore \
-            $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(SOUNDMODS) \
+            $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(VDEC)/work-bcm2837/VideoDecode $(SOUNDMODS) \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
             $(WIMP)/$(WORK)/Wimp $(DRAGASPR)/$(WORK)/DragASprite \
             $(DRAGANOBJ)/$(WORK)/DragAnObject $(TASKWIN)/$(WORK)/TaskWindow \
