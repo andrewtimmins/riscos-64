@@ -139,6 +139,13 @@ static unsigned hash_size;
 static cbuf_t  *newest, *oldest;              /* the buffers with a page */
 static uint8_t *stage;                        /* STAGE_SECTORS, under io */
 static uint64_t *sorted;                      /* SORT_MOST, under io */
+/* One load of the stage (write_back_some), under io: its runs, and the
+ * buffers it holds busy (each gives at least one sector). */
+static struct {
+  uint64_t start;
+  uint32_t length, first;                     /* sectors; first: where in stage */
+} stage_runs[STAGE_SECTORS];
+static struct cbuf *pinned[STAGE_SECTORS];
 static bool     worker_started;
 
 /* The cached devices, for the worker's look at what is dirty (under
@@ -389,10 +396,11 @@ static const unsigned retry_wait_cs[WRITE_TRIES - 1] = { 2, 10, 50, 150 };
 /* With io held and lock not: write the run in stage to the device, tried
  * again after a pause when it fails.  The stage is not touched meanwhile
  * (only write_back fills it, under io). */
-static const os_error_t *write_run(blockcache_dev_t *c, uint64_t sector, uint32_t count)
+static const os_error_t *write_run(blockcache_dev_t *c, uint64_t sector, uint32_t count,
+                                   const uint8_t *from)
 {
   const char       *name = c->driver->name != NULL ? c->driver->name : "a device";
-  const os_error_t *e = driver_write(c, sector, count, stage);
+  const os_error_t *e = driver_write(c, sector, count, from);
 
   for (unsigned t = 1; e != NULL && t < WRITE_TRIES; t++) {
     __atomic_add_fetch(&stats.retries, 1, __ATOMIC_RELAXED);
@@ -400,7 +408,7 @@ static const os_error_t *write_run(blockcache_dev_t *c, uint64_t sector, uint32_
          "in %u cs", (unsigned)count, (unsigned long long)sector, name, e->errmess, t + 1,
          WRITE_TRIES, retry_wait_cs[t - 1]);
     thread_sleep(retry_wait_cs[t - 1]);
-    e = driver_write(c, sector, count, stage);
+    e = driver_write(c, sector, count, from);
     if (e == NULL) {
       __atomic_add_fetch(&stats.recovered, 1, __ATOMIC_RELAXED);
       klog("block: the write of %u sectors at %llu on %s succeeded on try %u of %u",
@@ -487,19 +495,22 @@ static const os_error_t *write_back_some(blockcache_dev_t *c, bool *more)
   sort_indexes(n);
 
   while (i < n) {
-    cbuf_t           *pinned[STAGE_BUFFERS + 1];
-    unsigned          pins = 0;
-    uint64_t          run_start = 0;
-    uint32_t          run_length = 0;
+    unsigned          pins = 0, runs = 0, staged = 0;
     const os_error_t *e = NULL;
 
-    /* One run: the dirty sectors from here that follow on from each
-     * other, up to 256 KB.  A buffer whose dirty sectors do not all fit
-     * keeps the rest, and the next run starts with it. */
+    /* One load of the stage: the dirty sectors from here, in order, as
+     * runs of consecutive sectors, until 256 KB is staged, all copied in
+     * one hold of lock.  So a change that a writer put in the cache in
+     * one call (a directory, say, whose header, entries and tail are
+     * three runs) reaches the device all of it or, if this load was taken
+     * before it, none of it, rather than one run old and the next new: a
+     * reset or power cut between two loads left directories "written
+     * half way" (Doc.Bugs.ADFSG G1; tadfs, 28/11/2026).  A buffer whose
+     * dirty sectors do not all fit keeps the rest for the next load. */
     mutex_lock(&lock);
-    while (i < n) {
+    while (i < n && staged < STAGE_SECTORS) {
       cbuf_t *b = lookup(c, sorted[i]);
-      bool    ended = false;
+      bool    full = false;
 
       if (b != NULL && b->dirty != 0) {
         bool used = false;
@@ -507,16 +518,20 @@ static const os_error_t *write_back_some(blockcache_dev_t *c, bool *more)
           uint64_t at = b->index * BUFFER_SECTORS + s;
           if ((b->dirty & (1u << s)) == 0)
             continue;
-          if (run_length != 0 &&
-              (at != run_start + run_length || run_length == STAGE_SECTORS)) {
-            ended = true;
+          if (staged == STAGE_SECTORS) {
+            full = true;
             break;
           }
-          if (run_length == 0)
-            run_start = at;
-          memcpy(stage + (size_t)run_length * SECTOR_SIZE, b->data + s * SECTOR_SIZE,
+          if (runs == 0 || at != stage_runs[runs - 1].start + stage_runs[runs - 1].length) {
+            stage_runs[runs].start = at;
+            stage_runs[runs].length = 0;
+            stage_runs[runs].first = staged;
+            runs++;
+          }
+          memcpy(stage + (size_t)staged * SECTOR_SIZE, b->data + s * SECTOR_SIZE,
                  SECTOR_SIZE);
-          run_length++;
+          stage_runs[runs - 1].length++;
+          staged++;
           b->dirty &= (uint8_t)~(1u << s);
           used = true;
         }
@@ -527,14 +542,24 @@ static const os_error_t *write_back_some(blockcache_dev_t *c, bool *more)
             c->dirty--;
         }
       }
-      if (ended)
+      if (full)
         break;
       i++;
     }
     mutex_unlock(&lock);
 
-    if (run_length != 0)
-      e = write_run(c, run_start, run_length);
+    for (unsigned r = 0; r < runs; r++) {
+      const os_error_t *f = write_run(c, stage_runs[r].start, stage_runs[r].length,
+                                      stage + (size_t)stage_runs[r].first * SECTOR_SIZE);
+      if (f != NULL) {
+        klog("block: a write of %u sectors at %llu on %s failed %u times and is lost: %s",
+             (unsigned)stage_runs[r].length, (unsigned long long)stage_runs[r].start,
+             c->driver->name != NULL ? c->driver->name : "a device", WRITE_TRIES,
+             f->errmess);
+        if (e == NULL)
+          e = f;
+      }
+    }
 
     mutex_lock(&lock);
     for (unsigned k = 0; k < pins; k++)
@@ -550,10 +575,6 @@ static const os_error_t *write_back_some(blockcache_dev_t *c, bool *more)
         first_error = &c->failure;
     }
     mutex_unlock(&lock);
-    if (e != NULL)
-      klog("block: a write of %u sectors at %llu on %s failed %u times and is lost: %s",
-           (unsigned)run_length, (unsigned long long)run_start,
-           c->driver->name != NULL ? c->driver->name : "a device", WRITE_TRIES, e->errmess);
   }
   return first_error;
 }
@@ -1029,12 +1050,29 @@ const os_error_t *blockcache_write(blockcache_dev_t *c, uint64_t sector, uint32_
         continue;
       }
     } else {
+      /* A sector that holds what it is given already is left as it is,
+       * not marked dirty: a format driver may then write a whole
+       * directory in one call, which puts every changed sector of it in
+       * the cache under one hold of lock (so no write-back sees half of
+       * the change), and still only the sectors that changed go to the
+       * device (tadfs, 28/11/2026; Doc.Bugs.ADFSG G1). */
+      uint8_t changed = 0;
+
       touch(b);
-      memcpy(b->data + off * SECTOR_SIZE, in, (size_t)take_n * SECTOR_SIZE);
-      if (b->dirty == 0)
+      for (unsigned s = 0; s < take_n; s++) {
+        uint8_t        bit = (uint8_t)(1u << (off + s));
+        uint8_t       *to = b->data + (off + s) * SECTOR_SIZE;
+        const uint8_t *src = in + (size_t)s * SECTOR_SIZE;
+
+        if ((b->valid & bit) != 0 && memcmp(to, src, SECTOR_SIZE) == 0)
+          continue;
+        memcpy(to, src, SECTOR_SIZE);
+        changed |= bit;
+      }
+      if (b->dirty == 0 && changed != 0)
         c->dirty++;
       b->valid |= mask;
-      b->dirty |= mask;
+      b->dirty |= changed;
     }
     in += (size_t)take_n * SECTOR_SIZE;
     sector += take_n;
