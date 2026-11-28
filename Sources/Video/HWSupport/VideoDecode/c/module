@@ -1,0 +1,584 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* VideoDecode: the first slice of Doc.Plans.VideoDecode (28/11/2026,
+ * tvdec).  *VDecTest reads an H.264 elementary stream (Annex B), splits it
+ * into NAL units, parses parameter sets and each picture's first slice
+ * header (c.h264), and has the RK3399's VPU decode each picture
+ * (c.hantro) into buffers from PCI_RAMAlloc (contiguous, uncached, below
+ * 4 GB); each frame's Y, U and V planes are checksummed (CRC-32, the
+ * IEEE polynomial reflected, no inversion: FFmpeg's av_crc with
+ * AV_CRC_32_IEEE_LE and 0, as the host's reference tool) so the result
+ * can be compared with a software decode frame for frame. */
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "VideoDecodeHdr.h"
+#include "h264.h"
+#include "hantro.h"
+#include "vdec.h"
+#include "engine.h"
+
+#define BUFFERS_MAX  17u
+#define STREAM_BYTES (2u * 1024u * 1024u)
+#define NAL_MAX      (1024u * 1024u)
+
+static _kernel_oserror err_open = { (int)(VDEC_ERROR_BASE + ENODEV), "VideoDecode: the video block could not be opened" };
+static _kernel_oserror err_test = { (int)(VDEC_ERROR_BASE + EIO), "VideoDecode: the test failed" };
+static _kernel_oserror err_swi  = { (int)(VDEC_ERROR_BASE + EINVAL), "VideoDecode: unknown SWI" };
+
+static bool        opened;
+static const char *open_failed;
+static uint64_t    n_frames, n_errors, us_engine;
+
+typedef vdec_dma_t dma_t;
+
+/* Every allocation, for munmap's question (vdec_dma_owns). */
+#define DMA_RECORDS 128u
+static vdec_dma_t        dma_records[DMA_RECORDS];
+static struct vdec_mutex dma_lock, engine_lock;
+
+bool vdec_dma_alloc(vdec_dma_t *d, uint32_t bytes)
+{
+  void *log = NULL;
+  long  phys = 0;
+  memset(d, 0, sizeof *d);
+  if (_swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), (long)bytes, 4096L, 0L, &log, &phys) != NULL ||
+      log == NULL)
+    return false;
+  if ((uint64_t)phys + bytes > 0x100000000ull) {
+    (void)_swix(PCI_RAMFree, _IN(0), log);
+    return false;
+  }
+  d->logical = log;
+  d->phys = (uint32_t)phys;
+  d->bytes = bytes;
+  vdec_mutex_lock(&dma_lock);
+  for (unsigned i = 0; i < DMA_RECORDS; i++)
+    if (dma_records[i].logical == NULL) {
+      dma_records[i] = *d;
+      break;
+    }
+  vdec_mutex_unlock(&dma_lock);
+  return true;
+}
+
+bool vdec_frame_alloc(vdec_dma_t *d, uint32_t bytes)
+{
+  return vdec_pool_alloc(d, bytes) || vdec_dma_alloc(d, bytes);
+}
+
+void vdec_dma_free(vdec_dma_t *d)
+{
+  if (d->cached) {
+    vdec_pool_free(d);
+    return;
+  }
+  if (d->logical != NULL) {
+    vdec_mutex_lock(&dma_lock);
+    for (unsigned i = 0; i < DMA_RECORDS; i++)
+      if (dma_records[i].logical == d->logical)
+        memset(&dma_records[i], 0, sizeof dma_records[i]);
+    vdec_mutex_unlock(&dma_lock);
+    (void)_swix(PCI_RAMFree, _IN(0), d->logical);
+  }
+  memset(d, 0, sizeof *d);
+}
+
+bool vdec_dma_owns(uint64_t at, uint64_t bytes)
+{
+  bool yes = vdec_pool_owns(at, bytes);
+  vdec_mutex_lock(&dma_lock);
+  for (unsigned i = 0; i < DMA_RECORDS && !yes; i++) {
+    uint64_t b = (uint64_t)(uintptr_t)dma_records[i].logical;
+    yes = b != 0 && at >= b && at + bytes <= b + ((dma_records[i].bytes + 4095u) & ~4095u);
+  }
+  vdec_mutex_unlock(&dma_lock);
+  return yes;
+}
+
+static bool dma_alloc(dma_t *d, uint32_t bytes) { return vdec_dma_alloc(d, bytes); }
+static void dma_free(dma_t *d) { vdec_dma_free(d); }
+
+void vdec_mutex_lock(struct vdec_mutex *m)
+{
+  uint32_t c = 0;
+  if (__atomic_compare_exchange_n(&m->state, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    return;
+  if (c != 2)
+    c = __atomic_exchange_n(&m->state, 2u, __ATOMIC_ACQUIRE);
+  while (c != 0) {
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&m->state, 2L, 100000000L);
+    c = __atomic_exchange_n(&m->state, 2u, __ATOMIC_ACQUIRE);
+  }
+}
+
+void vdec_mutex_unlock(struct vdec_mutex *m)
+{
+  if (__atomic_fetch_sub(&m->state, 1u, __ATOMIC_RELEASE) != 1) {
+    __atomic_store_n(&m->state, 0u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&m->state, 1L);
+  }
+}
+
+/* The engine is opened by the first decode that wants it. */
+bool vdec_engine_ready(void)
+{
+  bool ok;
+  vdec_mutex_lock(&engine_lock);
+  if (!opened) {
+    open_failed = hantro_open();
+    opened = open_failed == NULL;
+  }
+  ok = opened;
+  vdec_mutex_unlock(&engine_lock);
+  return ok;
+}
+
+void vdec_engine_lock(void) { vdec_mutex_lock(&engine_lock); }
+void vdec_engine_unlock(void) { vdec_mutex_unlock(&engine_lock); }
+
+void vdec_count(uint32_t us, bool error)
+{
+  __atomic_add_fetch(&n_frames, 1u, __ATOMIC_RELAXED);
+  __atomic_add_fetch(&us_engine, us, __ATOMIC_RELAXED);
+  if (error)
+    __atomic_add_fetch(&n_errors, 1u, __ATOMIC_RELAXED);
+}
+
+/* The last few things worth saying, shown by *VDecInfo (a decode from a
+ * program has nowhere to print). */
+#define LOG_LINES 8u
+static char              log_lines[LOG_LINES][120];
+static unsigned          log_next;
+static struct vdec_mutex log_lock;
+
+void vdec_log(const char *fmt, ...)
+{
+  va_list a;
+  vdec_mutex_lock(&log_lock);
+  va_start(a, fmt);
+  vsnprintf(log_lines[log_next % LOG_LINES], sizeof log_lines[0], fmt, a);
+  va_end(a);
+  log_next++;
+  vdec_mutex_unlock(&log_lock);
+}
+
+static uint32_t crc_table[256];
+
+static void crc_init(void)
+{
+  for (uint32_t i = 0; i < 256; i++) {
+    uint32_t c = i;
+    for (unsigned k = 0; k < 8; k++)
+      c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    crc_table[i] = c;
+  }
+}
+
+static uint32_t crc(uint32_t c, const uint8_t *p, size_t n)
+{
+  while (n-- > 0)
+    c = crc_table[(c ^ *p++) & 0xFFu] ^ (c >> 8);
+  return c;
+}
+
+static uint64_t ticks(void)
+{
+  uint64_t v;
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+  return v;
+}
+
+static uint64_t tick_rate(void)
+{
+  uint64_t f;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f != 0 ? f : 24000000u;
+}
+
+/* The next NAL unit from at: its start (after the start code) and length;
+ * false at the end. */
+static bool next_nal(const uint8_t *data, size_t length, size_t *at, size_t *start, size_t *len)
+{
+  size_t i = *at;
+  while (i + 3 <= length && !(data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1))
+    i++;
+  if (i + 3 > length)
+    return false;
+  *start = i + 3;
+  i = *start;
+  while (i + 3 <= length && !(data[i] == 0 && data[i + 1] == 0 && (data[i + 2] == 1 || data[i + 2] == 0)))
+    i++;
+  if (i + 3 > length)
+    i = length;
+  *len = i - *start;
+  *at = i;
+  return true;
+}
+
+/* A test run's state, on the heap (the command runs on the caller's stack). */
+typedef struct {
+  h264_state_t   h;
+  h264_picture_t pic;
+  h264_slice_t   first;
+  dma_t          stream, table, buf[BUFFERS_MAX];
+  unsigned       nbuf;
+  uint32_t       buf_bytes, mb_w, mb_h;
+  uint8_t        rbsp[512];
+  size_t         stream_used;
+  unsigned       slices;
+  char          *out;                     /* checksum lines, saved at the end */
+  size_t         out_used, out_size;
+  const char    *out_name;
+  unsigned       frames, errors, frame_limit;
+  uint64_t       us_hw, us_crc, t_start;
+  uint8_t        row[8192];               /* U at 0, V at 2048, a source row at 4096 */
+} test_t;
+
+static const char *setup_buffers(test_t *t, const h264_sps_t *sps)
+{
+  uint32_t mbs = sps->mb_width * sps->mb_height;
+  if (t->nbuf != 0) {
+    if (sps->mb_width != t->mb_w || sps->mb_height != t->mb_h)
+      return "the picture size changed mid-stream (not yet supported)";
+    return NULL;
+  }
+  if (sps->mb_width * 16u > 4096u)
+    return "wider than 4096";
+  t->mb_w = sps->mb_width;
+  t->mb_h = sps->mb_height;
+  t->buf_bytes = (HANTRO_H264_BUFFER_BYTES(mbs) + 4095u) & ~4095u;
+  t->nbuf = sps->max_num_ref_frames + 1u;
+  if (t->nbuf > BUFFERS_MAX)
+    t->nbuf = BUFFERS_MAX;
+  for (unsigned i = 0; i < t->nbuf; i++)
+    if (!dma_alloc(&t->buf[i], t->buf_bytes))
+      return "no contiguous memory for the frame buffers (PCI_RAMAlloc)";
+  printf("VideoDecode: %ux%u macroblocks (%ux%u, cropped %ux%u), profile %u level %u, %s, "
+         "%u reference frames, POC type %u; %u buffers of %u bytes\n",
+         (unsigned)sps->mb_width, (unsigned)sps->mb_height, (unsigned)sps->mb_width * 16u,
+         (unsigned)sps->mb_height * 16u,
+         (unsigned)(sps->mb_width * 16u - sps->crop_left - sps->crop_right),
+         (unsigned)(sps->mb_height * 16u - sps->crop_top - sps->crop_bottom),
+         (unsigned)sps->profile_idc, (unsigned)sps->level_idc,
+         "frames", (unsigned)sps->max_num_ref_frames, (unsigned)sps->poc_type, t->nbuf,
+         (unsigned)t->buf_bytes);
+  return NULL;
+}
+
+/* Decode the picture whose slices are in the stream buffer. */
+static const char *decode_picture(test_t *t)
+{
+  const char *e;
+  uint32_t    refs[H264_DPB], status = 0, us = 0;
+  int         out = -1, r;
+  uint64_t    c0;
+
+  if (t->slices == 0)
+    return NULL;
+  if ((e = h264_prepare(&t->h, &t->first, &t->pic)) != NULL)
+    return e;
+  if ((e = setup_buffers(t, t->pic.sps)) != NULL)
+    return e;
+  for (unsigned i = 0; i < t->nbuf && out < 0; i++)
+    if (!h264_buffer_held(&t->h, (int)i))
+      out = (int)i;
+  if (out < 0)
+    return "no free frame buffer";
+  for (unsigned i = 0; i < H264_DPB; i++)
+    refs[i] = t->h.dpb[i].used ? t->buf[t->h.dpb[i].buffer].phys : 0u;
+  memset((uint8_t *)t->stream.logical + t->stream_used, 0, 64);
+  vdec_engine_lock();
+  r = hantro_h264_decode(&t->pic, &t->h, t->stream.phys, (uint32_t)t->stream_used,
+                         t->buf[out].phys, refs, t->table.phys, t->table.logical, &status, &us);
+  vdec_engine_unlock();
+  t->us_hw += us;
+  us_engine += us;
+  n_frames++;
+  if (r != 0) {
+    t->errors++;
+    n_errors++;
+    printf("VideoDecode: frame %u (frame_num %u, POC %d, %s): %s, status &%08X after %u us\n",
+           t->frames, (unsigned)t->first.frame_num, (int)t->pic.poc,
+           t->first.slice_type == 2 ? "I" : t->first.slice_type == 0 ? "P" : "B",
+           r == 2 ? "timed out" : "the engine's error", (unsigned)status, (unsigned)us);
+  }
+  /* Checksums of the cropped picture: Y, then the interleaved chroma
+   * taken apart into U and V. */
+  c0 = ticks();
+  {
+    const h264_sps_t *sps = t->pic.sps;
+    const uint8_t    *y = t->buf[out].logical, *uv = y + sps->mb_width * 16u * sps->mb_height * 16u;
+    uint32_t          stride = sps->mb_width * 16u;
+    uint32_t          w = stride - sps->crop_left - sps->crop_right;
+    uint32_t          h = sps->mb_height * 16u - sps->crop_top - sps->crop_bottom;
+    uint32_t          cy = 0, cu = 0, cv = 0;
+    for (uint32_t row = 0; row < h; row++) {
+      memcpy(t->row, y + (row + sps->crop_top) * stride + sps->crop_left, w);
+      cy = crc(cy, t->row, w);
+    }
+    for (uint32_t row = 0; row < (h + 1) / 2; row++) {
+      uint8_t *u = t->row, *v = t->row + 2048;
+      memcpy(t->row + 4096, uv + (row + sps->crop_top / 2) * stride + sps->crop_left, w);
+      for (uint32_t x = 0; x < (w + 1) / 2; x++) {
+        u[x] = t->row[4096 + 2 * x];
+        v[x] = t->row[4096 + 2 * x + 1];
+      }
+      cu = crc(cu, u, (w + 1) / 2);
+      cv = crc(cv, v, (w + 1) / 2);
+    }
+    if (t->out != NULL && t->out_size - t->out_used > 100)
+      t->out_used += (size_t)snprintf(t->out + t->out_used, t->out_size - t->out_used,
+                                      "%u %08x %08x %08x idr %u poc %d hw %u\n", t->frames,
+                                      (unsigned)cy, (unsigned)cu, (unsigned)cv,
+                                      (unsigned)t->h.idr_count, (int)t->pic.poc, (unsigned)us);
+    if (t->out_name != NULL && t->frames == 0) {
+      /* Frame 0 as the engine wrote it, for a look on the host. */
+      char raw[270];
+      snprintf(raw, sizeof raw, "%sR", t->out_name);
+      (void)_swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, raw, 0xFFDL, (long)(uintptr_t)y,
+                  (long)(uintptr_t)(y + 384u * sps->mb_width * sps->mb_height));
+    }
+    if (t->frames < 3)
+      printf("VideoDecode: frame %u: %08x %08x %08x, %u us in the engine\n", t->frames,
+             (unsigned)cy, (unsigned)cu, (unsigned)cv, (unsigned)us);
+  }
+  t->us_crc += (ticks() - c0) * 1000000u / tick_rate();
+  (void)h264_finish(&t->h, &t->pic, out);
+  t->frames++;
+  t->slices = 0;
+  t->stream_used = 0;
+  return NULL;
+}
+
+static _kernel_oserror *test(const char *file, const char *crcfile, unsigned limit)
+{
+  test_t     *t = NULL;
+  uint8_t    *data = NULL;
+  long        type = 0, length = 0;
+  size_t      at = 0, start, len;
+  const char *e = NULL;
+  _kernel_oserror *oe;
+  uint64_t    t0;
+
+  if (!vdec_engine_ready()) {
+    printf("VideoDecode: %s\n", open_failed != NULL ? open_failed : "not open");
+    return &err_open;
+  }
+  if ((oe = _swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, file, &type, &length)) != NULL)
+    return oe;
+  if (type != 1 || length <= 0) {
+    printf("VideoDecode: %s is not a file\n", file);
+    return &err_test;
+  }
+  t = calloc(1, sizeof *t);
+  data = malloc((size_t)length);
+  if (t == NULL || data == NULL) {
+    e = "no memory for the stream";
+    goto done;
+  }
+  if ((oe = _swix(OS_File, _INR(0, 3), 16L, file, data, 0L)) != NULL) {
+    e = oe->errmess;
+    goto done;
+  }
+  if (!dma_alloc(&t->stream, STREAM_BYTES) || !dma_alloc(&t->table, 4096u)) {
+    e = "no contiguous memory for the stream and table (PCI_RAMAlloc)";
+    goto done;
+  }
+  memset(t->table.logical, 0, 4096u);
+  t->frame_limit = limit;
+  if (crcfile != NULL) {
+    t->out_size = 64u * 1024u;
+    t->out = malloc(t->out_size);
+    t->out_name = crcfile;
+  }
+  crc_init();
+  t0 = ticks();
+  while (e == NULL && next_nal(data, (size_t)length, &at, &start, &len)) {
+    uint8_t  hdr = data[start], kind = hdr & 0x1Fu;
+    size_t   n;
+    if (len == 0)
+      continue;
+    n = h264_rbsp(data + start, len < sizeof t->rbsp ? len : sizeof t->rbsp, t->rbsp, sizeof t->rbsp);
+    if (kind == 1 || kind == 5) {
+      h264_slice_t sl;
+      if ((e = h264_parse_slice(&t->h, t->rbsp, n, hdr, &sl)) != NULL)
+        break;
+      if (sl.first_mb == 0 && t->slices != 0) {
+        if ((e = decode_picture(t)) != NULL)
+          break;
+        if (t->frame_limit != 0 && t->frames >= t->frame_limit)
+          break;
+      }
+      if (t->slices == 0)
+        t->first = sl;
+      if (t->stream_used + len + 3 + 64 > STREAM_BYTES) {
+        e = "a picture larger than the stream buffer";
+        break;
+      }
+      memcpy((uint8_t *)t->stream.logical + t->stream_used, "\0\0\1", 3);
+      memcpy((uint8_t *)t->stream.logical + t->stream_used + 3, data + start, len);
+      t->stream_used += len + 3;
+      t->slices++;
+      continue;
+    }
+    if (t->slices != 0 && (kind == 7 || kind == 8 || kind == 9 || kind == 6)) {
+      if ((e = decode_picture(t)) != NULL)
+        break;
+      if (t->frame_limit != 0 && t->frames >= t->frame_limit)
+        break;
+    }
+    if (kind == 7) {
+      if (len > sizeof t->rbsp) {
+        e = "an SPS larger than this parser takes";
+        break;
+      }
+      e = h264_parse_sps(&t->h, t->rbsp, n);
+    } else if (kind == 8)
+      e = h264_parse_pps(&t->h, t->rbsp, n);
+  }
+  if (e == NULL && (t->frame_limit == 0 || t->frames < t->frame_limit))
+    e = decode_picture(t);
+  {
+    uint64_t all = (ticks() - t0) * 1000000u / tick_rate();
+    printf("VideoDecode: %u frames, %u errors; the engine %llu us (%llu us a frame, %llu frames "
+           "a second); checksums %llu us; all %llu us\n", t->frames, t->errors,
+           (unsigned long long)t->us_hw,
+           (unsigned long long)(t->frames ? t->us_hw / t->frames : 0),
+           (unsigned long long)(t->us_hw ? (uint64_t)t->frames * 1000000u / t->us_hw : 0),
+           (unsigned long long)t->us_crc, (unsigned long long)all);
+  }
+done:
+  if (e != NULL)
+    printf("VideoDecode: stopped at frame %u: %s\n", t != NULL ? t->frames : 0u, e);
+  if (t != NULL) {
+    if (t->out != NULL) {
+      (void)_swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, t->out_name, 0xFFFL,
+                  (long)(uintptr_t)t->out, (long)(uintptr_t)(t->out + t->out_used));
+      free(t->out);
+    }
+    for (unsigned i = 0; i < t->nbuf; i++)
+      dma_free(&t->buf[i]);
+    dma_free(&t->stream);
+    dma_free(&t->table);
+  }
+  free(t);
+  free(data);
+  return e != NULL ? &err_test : NULL;
+}
+
+_kernel_oserror *vdec_command(const char *arg, int argc, int cmd_no, void *pw);
+_kernel_oserror *vdec_command(const char *arg, int argc, int cmd_no, void *pw)
+{
+  char     a[3][256];
+  int      n = 0;
+  (void)pw;
+  memset(a, 0, sizeof a);
+  for (const char *p = arg; *p >= ' ' && n < 3;) {
+    size_t k = 0;
+    while (*p == ' ')
+      p++;
+    if (*p < ' ')
+      break;
+    while (*p > ' ' && k + 1 < sizeof a[0])
+      a[n][k++] = *p++;
+    n++;
+  }
+  (void)argc;
+  if (cmd_no == CMD_VDecInfo) {
+    const char *e = opened ? NULL : hantro_probe();
+    if (e != NULL)
+      printf("VideoDecode: %s\n", e);
+    hantro_describe();
+    vdec_pool_describe();
+    vdec_v4l2_describe();
+    for (unsigned i = log_next > LOG_LINES ? log_next - LOG_LINES : 0; i < log_next; i++)
+      printf("  %s\n", log_lines[i % LOG_LINES]);
+    printf("  %llu frames decoded, %llu with errors, %llu us in the engine\n",
+           (unsigned long long)n_frames, (unsigned long long)n_errors, (unsigned long long)us_engine);
+    return NULL;
+  }
+  return test(a[0], n > 1 ? a[1] : NULL, n > 2 ? (unsigned)atoi(a[2]) : 0u);
+}
+
+_kernel_oserror *vdec_init(const char *tail, int podule, void *pw);
+_kernel_oserror *vdec_init(const char *tail, int podule, void *pw)
+{
+  (void)tail;
+  (void)podule;
+  /* Nothing is touched until a decode asks (*VDecInfo only reads). */
+  hantro_irq_setup(pw);
+  vdec_pool_setup(pw);
+  vdec_engine_setup(pw);
+  vdec_v4l2_init(pw);
+  return NULL;
+}
+
+_kernel_oserror *vdec_final(int fatal, int podule, void *pw);
+_kernel_oserror *vdec_final(int fatal, int podule, void *pw)
+{
+  static _kernel_oserror in_use = { (int)(VDEC_ERROR_BASE + EBUSY),
+                                    "VideoDecode is in use: a program has /dev/video10 open" };
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  /* Never pulled from under a program: its buffers are mapped into it. */
+  if (vdec_v4l2_open_count() != 0)
+    return &in_use;
+  vdec_v4l2_final();
+  vdec_engine_final();
+  /* A decode in flight (a *VDecTest on another thread) finishes or times
+   * out first; then the interrupt is released and the decoder stopped. */
+  vdec_engine_lock();
+  if (opened)
+    hantro_close();
+  opened = false;
+  vdec_engine_unlock();
+  vdec_pool_final();
+  return NULL;
+}
+
+/* The SWIs: VideoDecode_V4L2 (14) only so far; errors the chunk plus
+ * Linux's errno, as the GPU drivers' DRM SWIs (CLib swi.c). */
+_kernel_oserror *vdec_swi(int swi_offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *vdec_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  static _kernel_oserror errors[128];
+  int ret;
+  (void)pw;
+  if (swi_offset != 14)
+    return &err_swi;
+  ret = vdec_v4l2_swi(r->r);
+  if (ret >= 0)
+    return NULL;
+  {
+    unsigned e = (unsigned)(-ret) & 127u;
+    errors[e].errnum = (int)(VDEC_ERROR_BASE + e);
+    snprintf(errors[e].errmess, sizeof errors[e].errmess, "VideoDecode: error %u", e);
+    return &errors[e];
+  }
+}

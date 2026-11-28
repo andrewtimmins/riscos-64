@@ -166,6 +166,10 @@ SOUNDMODS := $(SOUND)/HDMIAudio/$(WORK)/HDMIAudio \
 # MMAL, VCHIQ's first client (*MMALDecode), is built here but not put in
 # the ROM: it is *RMLoaded for a decode, as PerfTest is for a measurement.
 MMAL     := ../../Sources/HWSupport/MMAL
+# VideoDecode for the VideoCore (BOARD=bcm2837: MMAL behind /dev/video10;
+# Doc.Plans.VideoDecode), built here but not put in the ROM until its 1080p
+# stall is understood: *RMLoad it from work-bcm2837 to test.
+VDEC     := ../../Sources/Video/HWSupport/VideoDecode
 # ScreenModes before the display driver, so that it hears the driver
 # arrive (Service_DisplayChanged), as Video.UserI.ScrModes c.ScrModes
 # (service_displaychanged) says it must be.
@@ -288,6 +292,7 @@ components:
 	@for m in HDMIAudio BCMSound SoundDMA SoundControl SoundChannels SoundScheduler WaveSynth StringLib Percussion SharedSound SoundStream; do \
 	  $(MAKE) -s -C $(SOUND)/$$m || exit 1; done
 	@$(MAKE) -s -C $(MMAL)
+	@$(MAKE) -s -C $(VDEC) BOARD=bcm2837
 	@$(MAKE) -s -C $(COLOURS)
 	@$(MAKE) -s -C $(DRAW)
 	@$(MAKE) -s -C $(FONTS)
