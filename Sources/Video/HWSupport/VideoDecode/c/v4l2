@@ -51,6 +51,10 @@
 #include "h264.h"
 #include "hantro.h"
 #include "vdec.h"
+#ifdef VDEC_RKVDEC
+#include "hevc.h"
+#include "rkvdec.h"
+#endif
 
 /* linux/videodev2.h's numbers (AArch64). */
 #define VIDIOC_QUERYCAP         0x80685600u
@@ -84,6 +88,7 @@
 #define MEMORY_MMAP             1u
 #define FIELD_NONE              1u
 #define PIX_H264                0x34363248u
+#define PIX_HEVC                0x43564548u   /* V4L2_PIX_FMT_HEVC, "HEVC" */
 #define PIX_NV12                0x3231564Eu
 #define FMT_FLAG_COMPRESSED     0x1u
 #define FMT_FLAG_DYN_RESOLUTION 0x8u
@@ -197,6 +202,12 @@ typedef struct {
   bool       have_sps;
   uint32_t   mb_w, mb_h, crop_w, crop_h, reorder;
   vdec_dma_t stream, table;
+  uint32_t   codec;                       /* PIX_H264 or PIX_HEVC (the OUTPUT format) */
+#ifdef VDEC_RKVDEC
+  hevc_state_t      *hv;                  /* HEVC: the parsing, rkvdec's table */
+  hevc_slice_refs_t *srefs;
+  vdec_dma_t         hvtable;
+#endif
   uint8_t    rbsp[512];
   uint64_t   frames, errors, us_engine;
 } vfile_t;
@@ -225,6 +236,16 @@ static bool user_ok(uint64_t p, uint64_t n)
 static vfile_t *file_of(unsigned h)
 {
   return h < FILES ? __atomic_load_n(&files[h], __ATOMIC_ACQUIRE) : NULL;
+}
+
+/* Whether CAPTURE buffer i holds a reference picture. */
+static bool held(const vfile_t *f, int i)
+{
+#ifdef VDEC_RKVDEC
+  if (f->codec == PIX_HEVC)
+    return f->hv != NULL && hevc_buffer_held(f->hv, i);
+#endif
+  return h264_buffer_held(&f->h, i);
 }
 
 static void changed(void)
@@ -258,6 +279,10 @@ static void reset_decoder(vfile_t *f)
   memset(h->dpb, 0, sizeof h->dpb);
   h->prev_poc_msb = h->prev_poc_lsb = h->prev_frame_num = h->prev_frame_num_offset = 0;
   f->have_sps = have;
+#ifdef VDEC_RKVDEC
+  if (f->hv != NULL)
+    hevc_reset(f->hv);
+#endif
   for (unsigned i = 0; i < f->ncap; i++)
     if (f->cap[i].state == CB_WAITING)
       f->cap[i].state = CB_QUEUED;
@@ -329,7 +354,7 @@ static void finish_drain(vfile_t *f)
   } else {
     f->last_pending = true;
     for (unsigned i = 0; i < f->ncap && f->last_pending; i++)
-      if (f->cap[i].state == CB_QUEUED && !h264_buffer_held(&f->h, (int)i)) {
+      if (f->cap[i].state == CB_QUEUED && !held(f, (int)i)) {
         f->cap[i].state = CB_READY;
         f->cap[i].flags = BUF_LAST;
         f->cap[i].empty = true;
@@ -368,7 +393,7 @@ static bool next_nal(const uint8_t *data, size_t length, nal_t *n)
 static int free_capture(vfile_t *f)
 {
   for (unsigned i = 0; i < f->ncap; i++)
-    if (f->cap[i].state == CB_QUEUED && !h264_buffer_held(&f->h, (int)i))
+    if (f->cap[i].state == CB_QUEUED && !held(f, (int)i))
       return (int)i;
   return -1;
 }
@@ -469,7 +494,7 @@ static int process(vfile_t *f, obuf_t *ob, bool want_decode)
   if (!want_decode || pictures == 0)
     return pictures == 0 ? 0 : -EAGAIN;
   for (unsigned i = 0; i < f->ncap; i++)
-    free_caps += f->cap[i].state == CB_QUEUED && !h264_buffer_held(&f->h, (int)i);
+    free_caps += f->cap[i].state == CB_QUEUED && !held(f, (int)i);
   if (free_caps < pictures)
     return -EAGAIN;
   /* Pass 2: the slices of each picture into the stream buffer. */
@@ -502,6 +527,183 @@ static int process(vfile_t *f, obuf_t *ob, bool want_decode)
     return r;
   return 0;
 }
+
+#ifdef VDEC_RKVDEC
+/* --- HEVC on rkvdec ------------------------------------------------------------ */
+
+/* The picture prepared in f->hv's last hevc_prepare, its n slice segments
+ * in the stream buffer: into a free CAPTURE buffer.  0, or -errno. */
+static int decode_hevc(vfile_t *f, const hevc_picture_t *pic, size_t used, unsigned n,
+                       const obuf_t *ob)
+{
+  uint32_t    refs[HEVC_MAX_REFS], status = 0, us = 0;
+  const char *e;
+  int         c, r;
+  cbuf_t     *cb;
+
+  if (RKVDEC_HEVC_STRIDE(pic->sps->width) != f->mb_w * 16u ||
+      RKVDEC_HEVC_HEIGHT(pic->sps->height) != f->mb_h * 16u) {
+    vdec_log("VideoDecode: /dev/video10: the picture size changed (not yet supported)");
+    return -EINVAL;
+  }
+  if ((c = free_capture(f)) < 0)
+    return -EAGAIN;
+  for (unsigned i = 0; i < HEVC_MAX_REFS; i++) {
+    int b = i < pic->n_refs ? f->hv->dpb[pic->ref_dpb[i]].buffer : -1;
+    refs[i] = b >= 0 && (unsigned)b < f->ncap ? f->cap[b].mem.phys : 0u;
+  }
+  memset((uint8_t *)f->stream.logical + used, 0, 64);
+  vdec_pool_before(&f->cap[c].mem);
+  vdec_engine_lock();
+  if ((e = rkvdec_open()) != NULL) {
+    vdec_engine_unlock();
+    vdec_log("VideoDecode: /dev/video10: %s", e);
+    return -ENODEV;
+  }
+  r = rkvdec_hevc_decode(pic, f->srefs, n, f->stream.phys, (uint32_t)used, f->cap[c].mem.phys,
+                         refs, f->hvtable.phys, f->hvtable.logical, &status, &us);
+  vdec_engine_unlock();
+  vdec_pool_after(&f->cap[c].mem);
+  f->frames++;
+  f->us_engine += us;
+  vdec_count(us, r != 0);
+  cb = &f->cap[c];
+  /* A picture not for output (pic_output_flag 0) stays queued: the DPB
+   * holds it while it is a reference. */
+  cb->state = pic->output ? CB_WAITING : CB_QUEUED;
+  cb->empty = false;
+  cb->poc = pic->poc;
+  cb->idr = f->hv->idr_count;
+  cb->flags = (pic->irap ? BUF_KEYFRAME : pic->first.slice_type == 0 ? BUF_BFRAME : BUF_PFRAME) |
+              BUF_TIMESTAMP_COPY | (r != 0 ? BUF_ERROR : 0u);
+  cb->tv_sec = ob->tv_sec;
+  cb->tv_usec = ob->tv_usec;
+  if (r != 0) {
+    f->errors++;
+    vdec_log("VideoDecode: /dev/video10: rkvdec %s (status &%08X, POC %d)",
+             r == 2 ? "timed out" : "reported an error", (unsigned)status, (int)pic->poc);
+  }
+  (void)hevc_finish(f->hv, pic, c);
+  f->decoded++;
+  return 0;
+}
+
+/* As process(), for HEVC: parameter sets, then each picture's slice
+ * segments gathered and decoded. */
+static int process_hevc(vfile_t *f, obuf_t *ob, bool want_decode)
+{
+  const uint8_t *data = ob->mem.logical;
+  nal_t          n = { 0, 0, 0 };
+  unsigned       pictures = 0, free_caps = 0, slices = 0;
+  hevc_slice_t   sl;
+  hevc_picture_t pic;
+  size_t         used = 0;
+  bool           have = false, skipping = false;
+  const char    *e;
+  int            r;
+
+  while (next_nal(data, ob->bytes, &n)) {
+    uint8_t kind;
+    size_t  k;
+    if (n.len < 3)
+      continue;
+    kind = (data[n.start] >> 1) & 0x3Fu;
+    k = h264_rbsp(data + n.start, n.len < sizeof f->rbsp ? n.len : sizeof f->rbsp, f->rbsp, sizeof f->rbsp);
+    if (kind == HEVC_NAL_SPS) {
+      if ((e = hevc_parse_sps(f->hv, f->rbsp, k)) != NULL)
+        vdec_log("VideoDecode: /dev/video10: HEVC SPS: %s", e);
+      else if (!f->have_sps)
+        for (unsigned i = 0; i < HEVC_MAX_SPS; i++)
+          if (f->hv->sps[i].valid) {
+            const hevc_sps_t *q = &f->hv->sps[i];
+            f->have_sps = true;
+            f->mb_w = RKVDEC_HEVC_STRIDE(q->width) / 16u;
+            f->mb_h = RKVDEC_HEVC_HEIGHT(q->height) / 16u;
+            f->crop_w = q->width - q->conf_left - q->conf_right;
+            f->crop_h = q->height - q->conf_top - q->conf_bottom;
+            f->reorder = q->max_num_reorder;
+            break;
+          }
+    } else if (kind == HEVC_NAL_PPS) {
+      if ((e = hevc_parse_pps(f->hv, f->rbsp, k)) != NULL)
+        vdec_log("VideoDecode: /dev/video10: HEVC PPS: %s", e);
+    } else if (kind <= 21u && (kind <= 9u || kind >= 16u) && (data[n.start + 2] & 0x80u) != 0)
+      pictures++;                              /* first_slice_segment_in_pic_flag */
+  }
+  if (!want_decode || pictures == 0)
+    return pictures == 0 ? 0 : -EAGAIN;
+  for (unsigned i = 0; i < f->ncap; i++)
+    free_caps += f->cap[i].state == CB_QUEUED && !held(f, (int)i);
+  if (free_caps < pictures)
+    return -EAGAIN;
+  n.at = 0;
+  while (next_nal(data, ob->bytes, &n)) {
+    uint8_t kind;
+    size_t  k;
+    if (n.len < 3)
+      continue;
+    kind = (data[n.start] >> 1) & 0x3Fu;
+    if (kind == HEVC_NAL_EOS)
+      f->hv->first_picture = true;
+    if (kind > 21u || (kind > 9u && kind < 16u))
+      continue;
+    k = h264_rbsp(data + n.start, n.len < sizeof f->rbsp ? n.len : sizeof f->rbsp, f->rbsp, sizeof f->rbsp);
+    if ((e = hevc_parse_slice(f->hv, f->rbsp, k, &sl)) != NULL) {
+      vdec_log("VideoDecode: /dev/video10: HEVC slice: %s", e);
+      return -EINVAL;
+    }
+    if (sl.first_slice) {
+      if (have && (r = decode_hevc(f, &pic, used, slices, ob)) != 0)
+        return r;
+      have = false;
+      used = 0;
+      slices = 0;
+      if ((e = hevc_prepare(f->hv, &sl, &pic, &skipping)) != NULL) {
+        vdec_log("VideoDecode: /dev/video10: HEVC picture: %s", e);
+        return -EINVAL;
+      }
+      have = !skipping;
+    }
+    if (!have)
+      continue;
+    if (slices >= HEVC_MAX_SLICES)
+      return -ENOSPC;
+    if (sl.dependent && slices > 0)
+      f->srefs[slices] = f->srefs[slices - 1];
+    else
+      hevc_slice_refs(&pic, &sl, &f->srefs[slices]);
+    slices++;
+    if (used + n.len + 3 + 64 > f->stream.bytes)
+      return -ENOSPC;
+    memcpy((uint8_t *)f->stream.logical + used, "\0\0\1", 3);
+    memcpy((uint8_t *)f->stream.logical + used + 3, data + n.start, n.len);
+    used += n.len + 3;
+  }
+  if (have && (r = decode_hevc(f, &pic, used, slices, ob)) != 0)
+    return r;
+  return 0;
+}
+
+/* The program chose HEVC: the parsing state and rkvdec's table. */
+static int use_hevc(vfile_t *f)
+{
+  if (f->hv == NULL) {
+    if ((f->hv = calloc(1, sizeof *f->hv)) == NULL ||
+        (f->srefs = calloc(HEVC_MAX_SLICES, sizeof *f->srefs)) == NULL ||
+        !vdec_dma_alloc(&f->hvtable, (RKVDEC_HEVC_TABLE_BYTES + 4095u) & ~4095u)) {
+      free(f->hv);
+      free(f->srefs);
+      f->hv = NULL;
+      f->srefs = NULL;
+      return -ENOMEM;
+    }
+    rkvdec_hevc_table_init(f->hvtable.logical);
+    hevc_reset(f->hv);
+  }
+  f->codec = PIX_HEVC;
+  return 0;
+}
+#endif
 
 /* Whatever can be done now: OUTPUT buffers in order while CAPTURE buffers
  * allow; frames made ready; the drain finished when everything is in. */
@@ -542,7 +744,11 @@ static void pump(vfile_t *f)
   while (f->nfifo > 0) {
     obuf_t *ob = &f->out[f->fifo[0]];
     bool    can = f->cap_on && f->ncap > 0 && f->have_sps;
+#ifdef VDEC_RKVDEC
+    int     r = f->codec == PIX_HEVC ? process_hevc(f, ob, can) : process(f, ob, can);
+#else
     int     r = process(f, ob, can);
+#endif
     if (r == -EAGAIN && !can && !f->have_sps)
       r = 0;                                   /* nothing decodable in it yet: skipped */
     if (r == -EAGAIN)
@@ -609,7 +815,7 @@ static void fill_pix(const vfile_t *f, uint32_t type, pix_format_t *p)
   memset(p, 0, sizeof *p);
   p->field = FIELD_NONE;
   if (type == TYPE_OUTPUT) {
-    p->pixelformat = PIX_H264;
+    p->pixelformat = f->codec;
     p->width = f->mb_w * 16u;
     p->height = f->mb_h * 16u;
     p->sizeimage = f->nout > 0 ? f->out[0].mem.bytes : OUT_BYTES;
@@ -680,6 +886,10 @@ static int reqbufs(vfile_t *f, reqbufs_t *q)
     free_cap(f);
     for (unsigned i = 0; i < H264_DPB; i++)
       f->h.dpb[i].used = false;
+#ifdef VDEC_RKVDEC
+    if (f->hv != NULL)
+      memset(f->hv->dpb, 0, sizeof f->hv->dpb);
+#endif
     if (q->count == 0)
       return 0;
     if (!f->have_sps)
@@ -694,6 +904,14 @@ static int reqbufs(vfile_t *f, reqbufs_t *q)
       }
     if (eng_stateful)
       need = 4u;                               /* the VideoCore keeps its own references */
+#ifdef VDEC_RKVDEC
+    if (f->codec == PIX_HEVC)
+      for (unsigned i = 0; i < HEVC_MAX_SPS; i++)
+        if (f->hv->sps[i].valid) {
+          need = f->hv->sps[i].max_dec_pic_buffering + 1u;       /* the DPB and the one decoding */
+          break;
+        }
+#endif
     /* What the stream needs and a few for the program, whatever it asks:
      * the pool (PCI_RAMAlloc's, 32 MB) is shared. */
     want = need + (eng_stateful ? 0u : f->reorder) + CAP_EXTRA;
@@ -701,6 +919,10 @@ static int reqbufs(vfile_t *f, reqbufs_t *q)
       want = CAP_MAX;
     bytes = eng_stateful ? (sizeimage(f) + 4095u) & ~4095u
                          : (HANTRO_H264_BUFFER_BYTES(f->mb_w * f->mb_h) + 4095u) & ~4095u;
+#ifdef VDEC_RKVDEC
+    if (f->codec == PIX_HEVC)
+      bytes = (RKVDEC_HEVC_BUFFER_BYTES(f->mb_w * 16u, f->mb_h * 16u) + 4095u) & ~4095u;
+#endif
     for (unsigned i = 0; i < want; i++) {
       if (!vdec_frame_alloc(&f->cap[i].mem, bytes))
         break;
@@ -823,6 +1045,17 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
     case VIDIOC_ENUM_FMT: {
       fmtdesc_t *d = arg;
       uint32_t   type = d->type, index = d->index;
+#ifdef VDEC_RKVDEC
+      if (type == TYPE_OUTPUT && index == 1) {
+        memset(d, 0, sizeof *d);
+        d->index = index;
+        d->type = type;
+        d->pixelformat = PIX_HEVC;
+        d->flags = FMT_FLAG_COMPRESSED | FMT_FLAG_DYN_RESOLUTION;
+        strcpy(d->description, "HEVC");
+        return 0;
+      }
+#endif
       if (index != 0 || (type != TYPE_OUTPUT && type != TYPE_CAPTURE))
         return -EINVAL;
       memset(d, 0, sizeof *d);
@@ -849,13 +1082,33 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
     case VIDIOC_TRY_FMT: {
       format_t *m = arg;
       if (m->type == TYPE_OUTPUT) {
+#ifdef VDEC_RKVDEC
+        if (m->fmt.pix.pixelformat == PIX_HEVC) {
+          if (request == VIDIOC_S_FMT) {
+            int r;
+            if (f->nout != 0 || f->ncap != 0)
+              return -EBUSY;
+            if ((r = use_hevc(f)) != 0)
+              return r;
+          }
+        } else
+#endif
         if (m->fmt.pix.pixelformat != PIX_H264)
           return -EINVAL;
+        else if (request == VIDIOC_S_FMT) {
+          if (f->codec != PIX_H264 && (f->nout != 0 || f->ncap != 0))
+            return -EBUSY;
+          f->codec = PIX_H264;
+        }
         if (request == VIDIOC_S_FMT && !f->have_sps && m->fmt.pix.width != 0) {
           f->mb_w = (m->fmt.pix.width + 15u) / 16u;
           f->mb_h = (m->fmt.pix.height + 15u) / 16u;
         }
-        fill_pix(f, TYPE_OUTPUT, &m->fmt.pix);
+        {
+          uint32_t asked = m->fmt.pix.pixelformat;
+          fill_pix(f, TYPE_OUTPUT, &m->fmt.pix);
+          m->fmt.pix.pixelformat = asked;      /* TRY_FMT answers for the format asked about */
+        }
         m->fmt.pix.width = f->mb_w * 16u;
         m->fmt.pix.height = f->mb_h * 16u;
         return 0;
@@ -909,6 +1162,10 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
           f->cap[i].state = CB_APP;
         for (unsigned i = 0; i < H264_DPB; i++)
           f->h.dpb[i].used = false;
+#ifdef VDEC_RKVDEC
+        if (f->hv != NULL)
+          memset(f->hv->dpb, 0, sizeof f->hv->dpb);
+#endif
         f->drained = f->last_pending = false;
       } else
         return -EINVAL;
@@ -920,6 +1177,16 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
       if (c->id != CID_MIN_BUFFERS_CAPTURE)
         return -EINVAL;
       c->value = 0;
+#ifdef VDEC_RKVDEC
+      if (f->codec == PIX_HEVC) {
+        for (unsigned i = 0; i < HEVC_MAX_SPS; i++)
+          if (f->hv->sps[i].valid) {
+            c->value = (int32_t)(f->hv->sps[i].max_dec_pic_buffering + 1u + f->reorder);
+            break;
+          }
+        return 0;
+      }
+#endif
       for (unsigned i = 0; i < H264_MAX_SPS; i++)
         if (f->h.sps[i].valid) {
           c->value = (int32_t)(f->h.sps[i].max_num_ref_frames + f->reorder + 2u);
@@ -972,6 +1239,18 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
     }
     case VIDIOC_ENUM_FRAMESIZES: {
       frmsize_t *s = arg;
+#ifdef VDEC_RKVDEC
+      if (s->index == 0 && s->pixel_format == PIX_HEVC) {
+        s->type = 3;
+        s->v[0] = 64;
+        s->v[1] = 4096;
+        s->v[2] = 64;
+        s->v[3] = 64;
+        s->v[4] = 2304;
+        s->v[5] = 16;
+        return 0;
+      }
+#endif
       if (s->index != 0 || (s->pixel_format != PIX_H264 && s->pixel_format != eng_capture_fourcc))
         return -EINVAL;
       s->type = 3;                             /* V4L2_FRMSIZE_TYPE_STEPWISE */
@@ -1103,6 +1382,11 @@ static void v4l2_release(unsigned handle, void *ws)
   free_cap(f);
   vdec_dma_free(&f->stream);
   vdec_dma_free(&f->table);
+#ifdef VDEC_RKVDEC
+  vdec_dma_free(&f->hvtable);
+  free(f->hv);
+  free(f->srefs);
+#endif
   free(f);
 }
 
@@ -1138,6 +1422,7 @@ static _kernel_oserror *v4l2_open(unsigned flags, void *ws, unsigned *handle)
     return &nomem;
   }
   memset(f->table.logical, 0, 4096u);
+  f->codec = PIX_H264;
   f->mb_w = 80;                                 /* until a stream says: 1280x720 */
   f->mb_h = 45;
   f->open = true;

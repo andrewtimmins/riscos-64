@@ -13,7 +13,8 @@
 # limitations under the License.
 #
 # VideoDecode: video decoding by the video block (Doc.Plans.VideoDecode;
-# c.module, c.h264 the H.264 parsing, c.hantro the RK3399 VPU's decoder),
+# c.module, c.h264 the H.264 parsing, c.hantro the RK3399 VPU's decoder,
+# c.hevc the HEVC parsing, c.rkvdec the RK3399's rkvdec),
 # built as any module is (cmhg, the C library, GNU ld with
 # Tools.mk.module/ld, then modlink).
 #
@@ -34,13 +35,14 @@ ifeq ($(BOARD),bcm2837)
 WORK     := work-bcm2837
 ENGINE   := vcengine
 else
-ENGINE   := hantro rkengine
+ENGINE   := hantro rkengine hevc rkvdec
+ENGINE_CFLAGS := -DVDEC_RKVDEC
 endif
 OBJ      := $(WORK)/o
 SOURCES  := module h264 h264cabac v4l2 pool $(ENGINE)
 OBJECTS  := $(OBJ)/VideoDecodeHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/work/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) $(ENGINE_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/work/inc
 
 # Each library is made by its own makefile, every time; the module is
 # relinked when one of them has changed.
@@ -72,7 +74,7 @@ $(OBJ)/VideoDecodeHdr.s $(OBJ)/VideoDecodeHdr.h &: cmhg/VideoDecodeHdr VersionNu
 $(OBJ)/VideoDecodeHdr.o: $(OBJ)/VideoDecodeHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% h/h264 h/hantro h/vdec h/engine h/mmalmsg $(OBJ)/VideoDecodeHdr.h | libraries headers
+$(OBJ)/%.o: c/% h/h264 h/hantro h/hevc h/rkvdec h/vdec h/engine h/mmalmsg $(OBJ)/VideoDecodeHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(WORK)/VideoDecode.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
