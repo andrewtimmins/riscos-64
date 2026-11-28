@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# CloudFS (Doc.Plans.CloudDrives): OneDrive, Google Drive, Dropbox, pCloud
-# and Box as the filing system Cloud::, RiscOS-64's own module.  Its
+# CloudFS (Doc.Plans.CloudDrives): OneDrive, Google Drive, Dropbox, pCloud,
+# Box and MEGA as the filing system Cloud::, RiscOS-64's own module.  Its
 # filing-system half and HTTP client are WebDAV's c.davfs and c.http,
 # compiled here unchanged as Cloud (158); https through AcornSSL.
 # test/ checks the providers on this computer; test/board the whole module
@@ -28,7 +28,8 @@ MBEDTLS   := ../../Lib/mbedTLS
 WEBDAV    := ../WebDAV
 WORK      := work
 OBJ       := $(WORK)/o
-SOURCES   := module engine signin free json request oauthmsg onedrive gdrive dropbox pcloud box
+SOURCES   := module engine signin free json request oauthmsg onedrive gdrive dropbox pcloud box \
+             megacrypto megaops mega
 SHARED    := http xml davfs
 OBJECTS   := $(OBJ)/CloudFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
              $(addprefix $(OBJ)/dav_,$(addsuffix .o,$(SHARED))) $(OBJ)/resources.s.o
@@ -38,7 +39,7 @@ CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(MBEDTLS)/riscos64 -
              -DDAV_FS_NUMBER=158u -DDAV_FS_NAME='"Cloud"' -DHTTP_AGENT='"RiscOS-64-CloudFS/0.01"'
 
 LIBRARIES := $(MBEDTLS)/$(WORK)/libmbedtls.a $(KERNELLIB)/$(WORK)/libkernellib.a
-HEADERS   := $(OBJ)/CloudFSHdr.h h/cloud h/cloudfs $(WEBDAV)/h/dav
+HEADERS   := $(OBJ)/CloudFSHdr.h h/cloud h/cloudfs h/mega $(WEBDAV)/h/dav
 
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:

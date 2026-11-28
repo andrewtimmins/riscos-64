@@ -1,0 +1,638 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* mega.c: a MEGA account as a Cloud:: disc (Doc.Plans.CloudDrives 11).
+ * c.megaops does the work; this gives it c.http (AcornSSL for https) as
+ * its transport, a lock for its tree, and turns c.davfs's requests
+ * (h.dav remote_ops_t) into its operations.  MEGA is not one of the
+ * table-driven providers c.engine serves: every byte is encrypted here,
+ * the tree comes whole, and signing in takes the person's e-mail and
+ * password (CloudFS_Client 12), never kept: the secret Network saves is
+ * the session ID and the master key.
+ *
+ * Connections: per side (the caller's, the worker's) one to the API, one
+ * for downloads and one for uploads (MEGA's storage hosts).  An
+ * application key ("ak"), if *Cloud Client MEGA gives one, goes on every
+ * API request; MEGA's API works without one. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "threads.h"
+
+#include "dav.h"
+#include "cloud.h"
+#include "cloudfs.h"
+#include "mega.h"
+
+#define REPLY_MOST  (64u << 20)
+#define SPACE_CS    6000ul
+#define PATH_MOST   2048u
+
+typedef struct {
+  const cloud_provider_t *p;          /* first, as c.engine's cloud_t: cloud_provider_of reads it */
+  mega_t           m;
+  cloud_client_t   client;
+  char             folder[512];
+  char             url[600];
+  mtx_t            lock;
+  http_conn_t      api[2], dl[2], ul[2];
+  _kernel_oserror *err[2];            /* the transport's last error, each side */
+  bool             have_space;
+  unsigned long    space_at;
+  uint64_t         used, total;
+} megafs_t;
+
+static _kernel_oserror *mem(void)
+{
+  return cloud_error(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+}
+
+/* k aimed at url's host (a test server's own links reached as it is
+ * reached); the path and query into path. */
+static bool aim(megafs_t *f, http_conn_t *k, const char *url, char *path, size_t psize)
+{
+  http_conn_t t;
+  const char *q;
+
+  http_init(&t);
+  if (!http_parse_url(url, &t))
+    return false;
+  if (f->client.test[0] != '\0') {
+    http_conn_t tt;
+    http_init(&tt);
+    if (http_parse_url(f->client.test, &tt) && strcmp(tt.host, t.host) == 0) {
+      t.tls = tt.tls;
+      if (t.port == 443 || t.port == 80)
+        t.port = tt.port;
+    }
+  }
+  if (strcmp(k->host, t.host) != 0 || k->port != t.port || k->tls != t.tls) {
+    http_close(k);
+    snprintf(k->host, sizeof k->host, "%s", t.host);
+    k->port = t.port;
+    k->tls = t.tls;
+  }
+  q = strstr(url, "://");
+  q = q != NULL ? strchr(q + 3, '/') : NULL;
+  snprintf(path, psize, "%s", q != NULL ? q : "/");
+  return true;
+}
+
+/* --- the transport c.megaops is given ------------------------------------------------- */
+
+static int io_api(void *ctx, int side, const char *target, const char *body, size_t len,
+                  char **out, size_t *outlen, int *status)
+{
+  megafs_t        *f = ctx;
+  http_conn_t     *k = &f->api[side];
+  http_body_t      b;
+  http_reply_t     reply;
+  _kernel_oserror *e;
+
+  if (f->client.test[0] != '\0') {
+    char path[8];
+    if (!aim(f, k, f->client.test, path, sizeof path))
+      return MEGA_E_IO;
+  } else if (strcmp(k->host, MEGA_API_HOST) != 0) {
+    http_close(k);
+    snprintf(k->host, sizeof k->host, "%s", MEGA_API_HOST);
+    k->port = 443;
+    k->tls = true;
+  }
+  memset(&b, 0, sizeof b);
+  b.data = body;
+  b.length = len;
+  b.type = "application/json";
+  memset(&reply, 0, sizeof reply);
+  reply.limit = REPLY_MOST;
+  e = http_request(k, "POST", target, NULL, &b, &reply);
+  if (e != NULL) {
+    http_reply_free(&reply);
+    f->err[side] = e;
+    return MEGA_E_IO;
+  }
+  *status = k->status;
+  *out = reply.data;                  /* malloc'd, zero-terminated: c.megaops frees it */
+  *outlen = reply.length;
+  return 0;
+}
+
+typedef struct {
+  http_conn_t *k;
+  bool       (*sink)(void *s, const void *d, size_t n);
+  void        *sctx;
+} fwd_t;
+
+static bool fwd(void *ctx, const void *data, size_t n)
+{
+  fwd_t *w = ctx;
+  if (w->k->status >= 200 && w->k->status < 300)
+    return w->sink(w->sctx, data, n);
+  return true;                        /* an error's body: dropped */
+}
+
+static int io_get(void *ctx, int side, const char *url, bool (*sink)(void *s, const void *d, size_t n),
+                  void *sctx, int *status)
+{
+  megafs_t        *f = ctx;
+  http_conn_t     *k = &f->dl[side];
+  char            *path = malloc(1400);
+  http_reply_t     reply;
+  fwd_t            w;
+  _kernel_oserror *e;
+
+  if (path == NULL)
+    return MEGA_E_MEM;
+  if (!aim(f, k, url, path, 1400)) {
+    free(path);
+    return MEGA_E_REPLY;
+  }
+  w.k = k;
+  w.sink = sink;
+  w.sctx = sctx;
+  memset(&reply, 0, sizeof reply);
+  reply.sink = fwd;
+  reply.ctx = &w;
+  e = http_request(k, "GET", path, NULL, NULL, &reply);
+  free(path);
+  if (e != NULL) {
+    f->err[side] = e;
+    return MEGA_E_IO;
+  }
+  *status = k->status;
+  return 0;
+}
+
+static int io_post(void *ctx, int side, const char *url, const uint8_t *data, size_t len,
+                   uint8_t *out, size_t outsize, size_t *outlen, int *status)
+{
+  megafs_t        *f = ctx;
+  http_conn_t     *k = &f->ul[side];
+  char            *path = malloc(1400);
+  http_body_t      b;
+  http_reply_t     reply;
+  _kernel_oserror *e;
+
+  if (path == NULL)
+    return MEGA_E_MEM;
+  if (!aim(f, k, url, path, 1400)) {
+    free(path);
+    return MEGA_E_REPLY;
+  }
+  memset(&b, 0, sizeof b);
+  b.data = (const char *)data;
+  b.length = len;
+  b.type = "application/octet-stream";
+  memset(&reply, 0, sizeof reply);
+  reply.limit = 4096;
+  e = http_request(k, "POST", path, NULL, &b, &reply);
+  free(path);
+  if (e != NULL) {
+    http_reply_free(&reply);
+    f->err[side] = e;
+    return MEGA_E_IO;
+  }
+  *status = k->status;
+  *outlen = reply.length < outsize ? reply.length : outsize;
+  if (*outlen > 0)
+    memcpy(out, reply.data, *outlen);
+  http_reply_free(&reply);
+  return 0;
+}
+
+static void io_lock(void *ctx)
+{
+  mtx_lock(&((megafs_t *)ctx)->lock);
+}
+
+static void io_unlock(void *ctx)
+{
+  mtx_unlock(&((megafs_t *)ctx)->lock);
+}
+
+static void megafs_init(megafs_t *f)
+{
+  mega_io_t io = { f, io_api, io_get, io_post, io_lock, io_unlock, cloud_random, cloud_sleep_cs,
+                   cloud_now_cs };
+
+  f->p = &cloud_mega;
+  mtx_init(&f->lock, mtx_plain);
+  for (int s = 0; s < 2; s++) {
+    http_init(&f->api[s]);
+    http_init(&f->dl[s]);
+    http_init(&f->ul[s]);
+  }
+  mega_init(&f->m, &io);
+  /* the application key and test server, if *Cloud Client MEGA set them */
+  if (cloud_client_of(&cloud_mega, &f->client) && strcmp(f->client.id, "-") != 0)
+    snprintf(f->m.ak, sizeof f->m.ak, "%s", f->client.id);
+}
+
+static void megafs_close(megafs_t *f)
+{
+  for (int s = 0; s < 2; s++) {
+    http_close(&f->api[s]);
+    http_close(&f->dl[s]);
+    http_close(&f->ul[s]);
+  }
+  mega_free(&f->m);
+  mtx_destroy(&f->lock);
+}
+
+/* c.megaops's answer as an error, or NULL (statuses go in res). */
+static _kernel_oserror *err_of(megafs_t *f, int side, int e, const char *what)
+{
+  switch (e) {
+  case 0:
+    return NULL;
+  case MEGA_E_IO:
+    return f->err[side] != NULL ? f->err[side]
+                                : cloud_error(CLOUD_ERROR(0xC7), "CloudReply:%0's answer could not be read", "MEGA");
+  case MEGA_E_MEM:
+    return mem();
+  case MEGA_E_MAC:
+    cloud_log("CloudFS: MEGA: %s does not match its MAC; not used", what);
+    return cloud_error(CLOUD_E_MAC, "CloudMAC:%0 on MEGA does not match its MAC: it is damaged", what);
+  case MEGA_E_NAME:
+    return cloud_error(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+  case MEGA_ESID:
+  case MEGA_EBLOCKED:
+    return cloud_error(CLOUD_E_SIGNIN, "CloudSignIn:%0 needs you to sign in again (Online Accounts)", "MEGA");
+  }
+  return cloud_error(CLOUD_ERROR(0xC7), "CloudReply:%0's answer could not be read", "MEGA");
+}
+
+/* The request path c.davfs gave as a path in the drive ("" the root);
+ * dir if it ended "/". */
+static bool path_of(megafs_t *f, const char *req, char *out, size_t size, bool *dir)
+{
+  char   tmp[PATH_MOST];
+  size_t n;
+
+  snprintf(tmp, sizeof tmp, "%s", req);
+  cloud_decode(tmp);
+  n = strlen(tmp);
+  if (dir != NULL)
+    *dir = n > 0 && tmp[n - 1] == '/';
+  while (n > 0 && tmp[n - 1] == '/')
+    tmp[--n] = '\0';
+  return (size_t)snprintf(out, size, "%s%s", f->folder, tmp) < size;
+}
+
+static void res_set(remote_res_t *res, int status)
+{
+  res->status = status;
+  snprintf(res->reason, sizeof res->reason, "%s", status >= 400 ? "(from MEGA)" : "");
+}
+
+/* --- c.davfs's operations ------------------------------------------------------------------- */
+
+typedef struct {
+  const char *href;
+  bool      (*each)(void *ctx, const dav_prop_t *p);
+  void       *ctx;
+  bool        stop;
+} lister_t;
+
+static bool listed(void *ctx, const centry_t *e)
+{
+  lister_t  *l = ctx;
+  dav_prop_t p;
+  char       enc[900];
+
+  if (l->stop)
+    return false;
+  memset(&p, 0, sizeof p);
+  cloud_encode(e->name, enc, sizeof enc, false);
+  snprintf(p.href, sizeof p.href, "%s%s%s%s", l->href,
+           l->href[0] != '\0' && l->href[strlen(l->href) - 1] == '/' ? "" : "/", enc,
+           e->dir ? "/" : "");
+  p.collection = e->dir;
+  p.have_length = e->have_size;
+  p.length = e->size;
+  p.have_date = e->mtime >= 0;
+  p.mtime = e->mtime;
+  snprintf(p.etag, sizeof p.etag, "%s", e->version);
+  if (!l->each(l->ctx, &p))
+    l->stop = true;
+  return !l->stop;
+}
+
+static bool nothing(void *ctx, const centry_t *e)
+{
+  (void)ctx;
+  (void)e;
+  return true;
+}
+
+static _kernel_oserror *op_list(void *rc, int side, const char *path, int depth,
+                                bool (*each)(void *ctx, const dav_prop_t *p), void *ctx,
+                                remote_res_t *res)
+{
+  megafs_t        *f = rc;
+  char            *dir = malloc(PATH_MOST);
+  lister_t         l;
+  int              status = 0, e;
+  _kernel_oserror *err = NULL;
+
+  if (dir == NULL)
+    return mem();
+  if (!path_of(f, path, dir, PATH_MOST, NULL)) {
+    free(dir);
+    return cloud_error(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+  }
+  l.href = path;
+  l.each = each;
+  l.ctx = ctx;
+  l.stop = false;
+  e = mega_list(&f->m, side, dir, depth > 0 ? listed : nothing, &l, &status);
+  free(dir);
+  if ((err = err_of(f, side, e, path)) != NULL)
+    return err;
+  if (status == 200) {
+    dav_prop_t self;
+    memset(&self, 0, sizeof self);
+    snprintf(self.href, sizeof self.href, "%s", path);
+    self.collection = true;
+    if (strcmp(path, "/") == 0) {
+      if (!f->have_space || cloud_now_cs() - f->space_at > SPACE_CS) {
+        if (mega_space(&f->m, side, &f->used, &f->total) == 0) {
+          f->have_space = true;
+          f->space_at = cloud_now_cs();
+        }
+      }
+      if (f->have_space) {
+        self.have_quota = true;
+        self.quota_used = f->used;
+        self.quota_free = f->total > f->used ? f->total - f->used : 0;
+      }
+    }
+    (void)each(ctx, &self);
+  }
+  res_set(res, status == 200 ? 207 : status);
+  return NULL;
+}
+
+typedef struct {
+  http_reply_t *reply;
+} getsink_t;
+
+static bool get_sink(void *ctx, const void *data, size_t n)
+{
+  http_reply_t *r = ((getsink_t *)ctx)->reply;
+  size_t        keep = n;
+
+  if (r->sink != NULL)
+    return r->sink(r->ctx, data, n);
+  if (r->limit != 0 && r->length + keep > r->limit)
+    keep = r->limit > r->length ? r->limit - r->length : 0;
+  if (keep > 0) {
+    char *more = realloc(r->data, r->length + keep + 1);
+    if (more == NULL)
+      return false;
+    r->data = more;
+    memcpy(r->data + r->length, data, keep);
+    r->length += keep;
+    r->data[r->length] = '\0';
+  }
+  return true;
+}
+
+static _kernel_oserror *op_get(void *rc, int side, const char *path, uint64_t from,
+                               uint64_t length, http_reply_t *reply, remote_res_t *res)
+{
+  megafs_t *f = rc;
+  char     *p = malloc(PATH_MOST);
+  getsink_t g = { reply };
+  int       status = 0, e;
+  centry_t  ent;
+  bool      found = false;
+
+  if (p == NULL)
+    return mem();
+  if (!path_of(f, path, p, PATH_MOST, NULL)) {
+    free(p);
+    return cloud_error(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+  }
+  e = mega_get(&f->m, side, p, from, length, get_sink, &g, &status);
+  if (e == 0 && status < 300 && mega_stat(&f->m, p, &ent, &found) == 0 && found)
+    snprintf(res->etag, sizeof res->etag, "%s", ent.version);
+  free(p);
+  if (e != 0)
+    return err_of(f, side, e, path);
+  res_set(res, status);
+  return NULL;
+}
+
+static _kernel_oserror *op_put(void *rc, int side, const char *path, const http_body_t *body,
+                               remote_res_t *res)
+{
+  megafs_t *f = rc;
+  char     *p = malloc(PATH_MOST), version[96] = "";
+  int       status = 0, e;
+
+  if (p == NULL)
+    return mem();
+  if (!path_of(f, path, p, PATH_MOST, NULL)) {
+    free(p);
+    return cloud_error(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+  }
+  e = mega_put(&f->m, side, p, body->length, body->read, body->ctx,
+               body->data != NULL ? body->data : (body->length == 0 ? "" : NULL),
+               res->base[0] != '\0' ? res->base : NULL, version, sizeof version, &status);
+  free(p);
+  if (e != 0)
+    return err_of(f, side, e, path);
+  if (status == 412) {
+    cloud_log("CloudFS: MEGA: %s changed on the service since it was read", path);
+    cloud_conflicts++;
+  }
+  snprintf(res->etag, sizeof res->etag, "%s", version);
+  res_set(res, status);
+  return NULL;
+}
+
+static _kernel_oserror *op_mkdir(void *rc, int side, const char *path, remote_res_t *res)
+{
+  megafs_t *f = rc;
+  char      p[PATH_MOST];
+  int       status = 0, e;
+
+  if (!path_of(f, path, p, sizeof p, NULL))
+    return cloud_error(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+  if ((e = mega_mkdir(&f->m, side, p, &status)) != 0)
+    return err_of(f, side, e, path);
+  res_set(res, status);
+  return NULL;
+}
+
+static _kernel_oserror *op_remove(void *rc, int side, const char *path, remote_res_t *res)
+{
+  megafs_t *f = rc;
+  char      p[PATH_MOST];
+  int       status = 0, e;
+
+  if (!path_of(f, path, p, sizeof p, NULL))
+    return cloud_error(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+  if ((e = mega_remove(&f->m, side, p, &status)) != 0)
+    return err_of(f, side, e, path);
+  res_set(res, status);
+  return NULL;
+}
+
+static _kernel_oserror *op_move(void *rc, int side, const char *from, const char *to,
+                                remote_res_t *res)
+{
+  megafs_t *f = rc;
+  char     *a = malloc(PATH_MOST), *b = malloc(PATH_MOST);
+  int       status = 0, e;
+
+  if (a == NULL || b == NULL) {
+    free(a);
+    free(b);
+    return mem();
+  }
+  if (!path_of(f, from, a, PATH_MOST, NULL) || !path_of(f, to, b, PATH_MOST, NULL)) {
+    free(a);
+    free(b);
+    return cloud_error(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+  }
+  e = mega_move(&f->m, side, a, b, &status);
+  free(a);
+  free(b);
+  if (e != 0)
+    return err_of(f, side, e, from);
+  res_set(res, status);
+  return NULL;
+}
+
+static void op_release(void *rc)
+{
+  megafs_t *f = rc;
+
+  megafs_close(f);
+  memset(f, 0, sizeof *f);
+  free(f);
+}
+
+static void op_stats(void *rc, unsigned long *requests, uint64_t *in, uint64_t *out)
+{
+  megafs_t          *f = rc;
+  const http_conn_t *all[6] = { &f->api[0], &f->api[1], &f->dl[0], &f->dl[1], &f->ul[0], &f->ul[1] };
+
+  *requests = 0;
+  *in = *out = 0;
+  for (int i = 0; i < 6; i++) {
+    *requests += all[i]->requests;
+    *in += all[i]->bytes_in;
+    *out += all[i]->bytes_out;
+  }
+}
+
+static const remote_ops_t mega_ops = {
+  "MEGA", op_list, op_get, op_put, op_mkdir, op_remove, op_move, op_release, op_stats
+};
+
+/* --- mounting and signing in -------------------------------------------------------------- */
+
+_kernel_oserror *megafs_mount(const char *address, const char *label, const char *account,
+                              const char *secret, char *name_out, size_t size)
+{
+  megafs_t   *f = calloc(1, sizeof *f);
+  const char *folder;
+  char        url[600];
+
+  if (f == NULL)
+    return mem();
+  megafs_init(f);
+  if (secret == NULL || !mega_secret_read(&f->m, secret)) {
+    megafs_close(f);
+    free(f);
+    return cloud_error(CLOUD_E_SIGNIN, "CloudSignIn:%0 needs you to sign in again (Online Accounts)",
+                       "MEGA");
+  }
+  folder = address != NULL ? strchr(address, '/') : NULL;
+  if (folder != NULL) {
+    snprintf(f->folder, sizeof f->folder, "%s", folder);
+    cloud_decode(f->folder);
+    while (strlen(f->folder) > 1 && f->folder[strlen(f->folder) - 1] == '/')
+      f->folder[strlen(f->folder) - 1] = '\0';
+    if (strcmp(f->folder, "/") == 0)
+      f->folder[0] = '\0';
+  }
+  snprintf(f->url, sizeof f->url, "%s%s%s%s", cloud_mega.scheme, f->folder,
+           account != NULL && *account != '\0' ? " " : "", account != NULL ? account : "");
+  if (f->client.test[0] != '\0')
+    cloud_log("CloudFS: TEST: MEGA's requests go to %s", f->client.test);
+  snprintf(url, sizeof url, "%s", f->url);
+  return davfs_mount_remote(&mega_ops, f, url, label, cloud_mega.name, name_out, size);
+}
+
+_kernel_oserror *megafs_signin(const char *email, const char *password, const char *code,
+                               char *secret, size_t size)
+{
+  megafs_t        *f = calloc(1, sizeof *f);
+  _kernel_oserror *err = NULL;
+  int              e;
+
+  if (f == NULL)
+    return mem();
+  if (email == NULL || password == NULL || email[0] == '\0' || password[0] == '\0') {
+    free(f);
+    return cloud_error(CLOUD_E_PASSWORD, "CloudMEGAPassword:MEGA did not accept that e-mail and password", NULL);
+  }
+  megafs_init(f);
+  e = mega_signin(&f->m, email, password, code);
+  switch (e) {
+  case 0:
+    if (!mega_secret_make(&f->m, secret, size))
+      err = cloud_error(0x1E4, "CloudSmall:The buffer is too small", NULL);
+    else
+      cloud_log("CloudFS: signed in to MEGA");
+    break;
+  case MEGA_ENOENT:
+  case MEGA_E_LOGIN:
+    err = cloud_error(CLOUD_E_PASSWORD, "CloudMEGAPassword:MEGA did not accept that e-mail and password", NULL);
+    break;
+  case MEGA_EMFAREQUIRED:
+    err = cloud_error(CLOUD_E_MFA, "CloudMEGACode:MEGA wants the six-digit code from your authenticator app", NULL);
+    break;
+  case MEGA_EBLOCKED:
+    err = cloud_error(CLOUD_E_DENIED, "CloudMEGABlocked:MEGA has blocked this account: sign in at mega.nz to see why", NULL);
+    break;
+  case MEGA_ETOOMANY:
+  case MEGA_ERATELIMIT:
+  case MEGA_EAGAIN:
+    err = cloud_error(CLOUD_E_DENIED, "CloudMEGABusy:MEGA asks you to wait a while before trying again", NULL);
+    break;
+  default:
+    err = err_of(f, 0, e, "MEGA");
+    break;
+  }
+  if (e != 0)
+    cloud_log("CloudFS: signing in to MEGA did not work (%d)", e);
+  megafs_close(f);
+  memset(f, 0, sizeof *f);
+  free(f);
+  return err;
+}
