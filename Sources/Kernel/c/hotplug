@@ -1,0 +1,375 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* Taking a CPU offline and bringing it back (h.hotplug; Doc.Plans.Sleep,
+ * 28/11/2026), so that an idle machine (a closed lid) runs on CPU 0 alone
+ * with the others powered off by the firmware (PSCI CPU_OFF through
+ * HAL_CPUPerf's CPUPower) rather than each sitting in WFI.
+ *
+ * Going, asked from any thread (hotplug_offline):
+ *   1. the CPU's hotplug state GOING and its online flag clear, so no CPU
+ *      sends it work, takes from it, or ties a new thread to it
+ *      (osthread, worker), and a thread free to run anywhere that last ran
+ *      there is queued elsewhere (c.sched, sched_enqueue);
+ *   2. every thread tied to it (its timer thread, its legacy interrupt
+ *      thread, anything OS_Thread 9 tied there) tied to CPU 0 instead,
+ *      with hotplug_home noting where it belongs;
+ *   3. an IPI: its schedule, in state GOING, sends whatever runs there
+ *      elsewhere and runs its idle thread; its idle loop then
+ *      (hotplug_off_here), with interrupts masked, turns off its tick and
+ *      IPI, closes its run queue (moving what is queued), says OFF, and
+ *      asks the HAL to power it off.  A refusal undoes it all (FAILED).
+ * Coming back (hotplug_online): the HAL says it is off, its queue opens,
+ * it starts at s.secondary as at boot (c.smp, smp_start_one) on its old
+ * stack with its old idle thread, takes its tick and IPI again, and its
+ * threads are tied to it again.
+ *
+ * Every device interrupt goes to CPU 0 (HAL_RK3399 c.gic routes every SPI
+ * there), the deadlines are CPU 0's virtual timer (h.deadline), and the
+ * watchdog, profiler, debugger and the scheduler's balancing all look
+ * only at CPUs online, so none of them is left waiting for one that is
+ * gone.  One change at a time (busy). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "clock.h"
+#include "cpu.h"
+#include "cred.h"
+#include "hal.h"
+#include "hotplug.h"
+#include "kmessages.h"
+#include "log.h"
+#include "output.h"
+#include "process.h"
+#include "sched.h"
+#include "smp.h"
+#include "thread.h"
+
+static volatile int busy;
+
+bool hotplug_possible(void)
+{
+  return hal_cpu_power_possible() != 0;
+}
+
+bool hotplug_is_off(unsigned n)
+{
+  return n < CPU_MAX && __atomic_load_n(&cpu_block(n)->hotplug, __ATOMIC_ACQUIRE) == CPU_HOTPLUG_OFF;
+}
+
+static void sleep_ms(unsigned ms)
+{
+  sched_sleep(clock_monotonic_ns() + (uint64_t)ms * 1000000u);
+}
+
+/* Threads tied to CPU n tied to CPU 0 for now (to), or back (from). */
+static void tie_away(thread_t *t, void *arg)
+{
+  unsigned n = (unsigned)(uintptr_t)arg;
+
+  if (t->affinity == (int)n && t != cpu_block(n)->idle) {
+    t->hotplug_home = (int)n + 1;
+    t->affinity = 0;
+  }
+}
+
+static void tie_back(thread_t *t, void *arg)
+{
+  unsigned n = (unsigned)(uintptr_t)arg;
+
+  if (t->hotplug_home == (int)n + 1) {
+    if (t->affinity == 0)             /* not since tied elsewhere by OS_Thread 9 */
+      t->affinity = (int)n;
+    t->hotplug_home = 0;
+  }
+}
+
+void hotplug_off_here(void)
+{
+  cpu_t   *c = cpu_self();
+  unsigned n = c->number;
+  int      tick = hal_timer_device((int)n), ipi = hal_ipi_device((int)n);
+  long     r;
+
+  __asm__ volatile("msr daifset, #0x3" : : : "memory");
+  hal_irq_disable(tick);
+  if (ipi >= 0)
+    hal_irq_disable(ipi);
+  sched_close_queue(n);
+  __atomic_store_n(&c->hotplug, CPU_HOTPLUG_OFF, __ATOMIC_RELEASE);
+  __asm__ volatile("dsb sy" : : : "memory");
+  r = hal_cpu_power_off();
+  /* Refused: still here, and back to work. */
+  (void)r;
+  sched_open_queue(n);
+  hal_irq_enable(tick);
+  if (ipi >= 0)
+    hal_irq_enable(ipi);
+  __atomic_store_n(&c->online, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&c->hotplug, CPU_HOTPLUG_FAILED, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daifclr, #0x3" : : : "memory");
+}
+
+static const char *offline(unsigned n)
+{
+  cpu_t   *c = cpu_block(n);
+  int      state = CPU_HOTPLUG_GOING;
+  unsigned waited;
+
+  if (n == 0 || n >= CPU_MAX)
+    return "CPU 0 never goes offline, and there is no such CPU";
+  if (!hotplug_possible())
+    return "this machine's HAL cannot power a CPU off";
+  if (!__atomic_load_n(&c->online, __ATOMIC_ACQUIRE))
+    return hotplug_is_off(n) ? "that CPU is offline already" : "that CPU is not running";
+  if (cpu_online_count() < 2)
+    return "it is the only CPU running";
+
+  __atomic_store_n(&c->hotplug, CPU_HOTPLUG_GOING, __ATOMIC_RELEASE);
+  __atomic_store_n(&c->online, 0, __ATOMIC_RELEASE);
+  thread_each(tie_away, (void *)(uintptr_t)n);
+  c->need_resched = 1;
+  hal_ipi_send((int)n);
+
+  /* Its idle thread does the rest: a second for it to say OFF or FAILED. */
+  for (waited = 0; waited < 1000u; waited++) {
+    state = __atomic_load_n(&c->hotplug, __ATOMIC_ACQUIRE);
+    if (state != CPU_HOTPLUG_GOING)
+      break;
+    if (waited % 10u == 9u)
+      hal_ipi_send((int)n);           /* in case it slept through the first */
+    sleep_ms(1);
+  }
+  if (state == CPU_HOTPLUG_GOING) {
+    /* It never got to its idle thread: put things back as they were. */
+    __atomic_store_n(&c->hotplug, CPU_HOTPLUG_NONE, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->online, 1, __ATOMIC_RELEASE);
+    thread_each(tie_back, (void *)(uintptr_t)n);
+    klog("CPUs: CPU %u did not reach its idle thread within a second; it stays online", n);
+    return "it did not stop within a second; it stays online";
+  }
+  if (state == CPU_HOTPLUG_FAILED) {
+    __atomic_store_n(&c->hotplug, CPU_HOTPLUG_NONE, __ATOMIC_RELEASE);
+    thread_each(tie_back, (void *)(uintptr_t)n);
+    klog("CPUs: CPU %u: the HAL refused to power it off; it stays online", n);
+    return "the firmware refused to power it off; it stays online";
+  }
+  /* OFF: the firmware finishes powering it down. */
+  for (waited = 0; waited < 500u && hal_cpu_is_off(n) != 1; waited++) {
+    if (__atomic_load_n(&c->hotplug, __ATOMIC_ACQUIRE) == CPU_HOTPLUG_FAILED)
+      break;
+    sleep_ms(1);
+  }
+  if (__atomic_load_n(&c->hotplug, __ATOMIC_ACQUIRE) == CPU_HOTPLUG_FAILED) {
+    __atomic_store_n(&c->hotplug, CPU_HOTPLUG_NONE, __ATOMIC_RELEASE);
+    thread_each(tie_back, (void *)(uintptr_t)n);
+    klog("CPUs: CPU %u: the HAL refused to power it off; it stays online", n);
+    return "the firmware refused to power it off; it stays online";
+  }
+  klog("CPUs: CPU %u offline%s; its threads tied to CPU 0 until it is back; %u CPUs online", n,
+       hal_cpu_is_off(n) == 1 ? " (powered off)" : " (the firmware has not said it is off)",
+       cpu_online_count());
+  return NULL;
+}
+
+static const char *online(unsigned n)
+{
+  cpu_t   *c = cpu_block(n);
+  unsigned waited;
+
+  if (n == 0 || n >= CPU_MAX)
+    return "there is no such CPU to bring back";
+  if (!hotplug_is_off(n))
+    return __atomic_load_n(&c->online, __ATOMIC_ACQUIRE) ? "that CPU is online already"
+                                                          : "that CPU was not taken offline";
+  for (waited = 0; waited < 500u && hal_cpu_is_off(n) == 0; waited++)
+    sleep_ms(1);
+  sched_open_queue(n);
+  __atomic_store_n(&c->hotplug, CPU_HOTPLUG_NONE, __ATOMIC_RELEASE);
+  if (!smp_start_one(n)) {
+    __atomic_store_n(&c->hotplug, CPU_HOTPLUG_OFF, __ATOMIC_RELEASE);
+    klog("CPUs: CPU %u did not come back within a second; its threads stay on CPU 0", n);
+    return "it did not come back within a second; its threads stay on CPU 0";
+  }
+  thread_each(tie_back, (void *)(uintptr_t)n);
+  klog("CPUs: CPU %u back online; its threads tied to it again; %u CPUs online", n,
+       cpu_online_count());
+  return NULL;
+}
+
+const char *hotplug_offline(unsigned n)
+{
+  const char *why;
+
+  if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQ_REL))
+    return "another CPU is going offline or coming back";
+  why = offline(n);
+  __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+  return why;
+}
+
+const char *hotplug_online(unsigned n)
+{
+  const char *why;
+
+  if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQ_REL))
+    return "another CPU is going offline or coming back";
+  why = online(n);
+  __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+  return why;
+}
+
+/* --- *CPUTest: the self-test, run awake from the * prompt ------------------ */
+
+/* A thread tied to the CPU under test, counting and saying where it ran,
+ * a millisecond's sleep between. */
+static volatile unsigned probe_count, probe_cpu, probe_stop, probe_done;
+
+static void probe(void *arg)
+{
+  (void)arg;
+  while (!__atomic_load_n(&probe_stop, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&probe_cpu, cpu_self()->number, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&probe_count, 1, __ATOMIC_ACQ_REL);
+    sleep_ms(1);
+  }
+  __atomic_store_n(&probe_done, 1, __ATOMIC_RELEASE);
+  thread_exit();
+}
+
+static unsigned checks, failures;
+
+static void check(bool ok, const char *what)
+{
+  checks++;
+  if (!ok)
+    failures++;
+  output_printf("  %s: %s\n", ok ? "ok" : "FAILED", what);
+}
+
+/* Up to ms for the probe to count more than from, on CPU cpu. */
+static bool probe_runs_on(unsigned cpu, unsigned ms)
+{
+  unsigned from = __atomic_load_n(&probe_count, __ATOMIC_ACQUIRE);
+
+  for (unsigned i = 0; i < ms; i++) {
+    sleep_ms(1);
+    if (__atomic_load_n(&probe_count, __ATOMIC_ACQUIRE) > from + 2u &&
+        __atomic_load_n(&probe_cpu, __ATOMIC_ACQUIRE) == cpu)
+      return true;
+  }
+  return false;
+}
+
+static const os_error_t *self_test(unsigned n)
+{
+  unsigned before = cpu_online_count();
+  const char *why;
+  thread_t   *t;
+
+  checks = failures = 0;
+  output_printf("CPUTest: CPU %u offline and back (%u CPUs online)\n", n, before);
+  if (n == 0 || n >= CPU_MAX || !cpu_block(n)->online || !hotplug_possible())
+    return kernel_error(0x1E6, "CPUTestBad:That CPU cannot be taken offline here");
+  probe_count = probe_stop = probe_done = 0;
+  probe_cpu = CPU_MAX;
+  t = thread_create("CPUTest probe", probe, NULL, 1, (int)n);
+  if (t == NULL)
+    return kernel_error(0x466, "NoThreads:Not enough memory for another thread");
+  check(probe_runs_on(n, 500), "a thread tied to the CPU runs there");
+
+  why = hotplug_offline(n);
+  check(why == NULL, why != NULL ? why : "the CPU went offline");
+  if (why == NULL) {
+    check(!cpu_block(n)->online && hotplug_is_off(n), "it is marked offline");
+    check(cpu_online_count() == before - 1, "one CPU fewer online");
+    check(hal_cpu_is_off(n) == 1, "the firmware says it is powered off");
+    check(probe_runs_on(0, 500), "its tied thread goes on, on CPU 0");
+    check(hotplug_offline(n) != NULL, "taking it offline again is refused");
+
+    why = hotplug_online(n);
+    check(why == NULL, why != NULL ? why : "the CPU came back");
+    check(cpu_block(n)->online && !hotplug_is_off(n), "it is marked online");
+    check(cpu_online_count() == before, "as many CPUs online as before");
+    check(probe_runs_on(n, 1000), "its tied thread runs there again");
+  }
+  __atomic_store_n(&probe_stop, 1, __ATOMIC_RELEASE);
+  for (unsigned i = 0; i < 1000u && !__atomic_load_n(&probe_done, __ATOMIC_ACQUIRE); i++)
+    sleep_ms(1);
+  check(probe_done != 0, "the probe thread ended");
+  output_printf("CPUTest: %u checks, %u failed\n", checks, failures);
+  klog("CPUs: *CPUTest %u: %u checks, %u failed", n, checks, failures);
+  return NULL;
+}
+
+/* --- the commands ------------------------------------------------------------ */
+
+static bool parse_cpu(const char *s, unsigned *n, bool *all)
+{
+  unsigned v = 0, digits = 0;
+
+  while (*s == ' ')
+    s++;
+  *all = false;
+  if ((s[0] | 0x20) == 'a' && (s[1] | 0x20) == 'l' && (s[2] | 0x20) == 'l' &&
+      (s[3] == 0 || s[3] == ' ' || s[3] < ' ')) {
+    *all = true;
+    return true;
+  }
+  while (*s >= '0' && *s <= '9' && digits < 3) {
+    v = v * 10u + (unsigned)(*s++ - '0');
+    digits++;
+  }
+  *n = v;
+  return digits > 0 && (*s == 0 || *s == ' ' || *s < ' ');
+}
+
+const os_error_t *hotplug_command(int which, const char *tail)
+{
+  unsigned    n = 0;
+  bool        all;
+  const char *why = NULL;
+  process_t  *p = process_self();
+
+  if (!parse_cpu(tail, &n, &all) || (all && which == HOTPLUG_CMD_TEST))
+    return kernel_error(0x1E1, "BadNumber:Number not recognised");
+  if (p != NULL && !cred_admin(p))
+    return cred_not_permitted();
+  if (which == HOTPLUG_CMD_TEST)
+    return self_test(n);
+  if (all) {
+    /* Every CPU but 0: the big cores first when going, the little first
+     * when coming back. */
+    for (unsigned i = 0; i < CPU_MAX; i++) {
+      unsigned k = which == HOTPLUG_CMD_OFFLINE ? CPU_MAX - 1u - i : i;
+      if (k == 0)
+        continue;
+      if (which == HOTPLUG_CMD_OFFLINE && cpu_block(k)->online)
+        why = hotplug_offline(k);
+      else if (which == HOTPLUG_CMD_ONLINE && hotplug_is_off(k))
+        why = hotplug_online(k);
+      if (why != NULL)
+        break;
+    }
+  } else
+    why = which == HOTPLUG_CMD_OFFLINE ? hotplug_offline(n) : hotplug_online(n);
+  if (why != NULL)
+    return kernel_error(0x1E6, "CPUHotplug:%0", why);
+  return NULL;
+}
