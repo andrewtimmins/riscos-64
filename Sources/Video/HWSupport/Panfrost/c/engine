@@ -1,0 +1,952 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* PanEngine: the Mali-T860 as the Wimp's 2D engine (Doc.Plans.
+ * GPUCompositor 5.3, stage 3; 28/11/2026, tgpu3).  Panfrost_Engine
+ * (&8208F) takes V3D_Engine's and RGA_Engine's reasons and block
+ * (Video.HWSupport.V3D h.engine):
+ *   0 Info    -> R0 bit 0 ready; R1 the generation
+ *   1 Attach  R1 logical, R2 bytes, R3 stride, R4 width, R5 height -> R0 handle
+ *             (the Panfrost pool, a framestore bank or the Wimp's "Window
+ *             buffers": memory that is one physical run below 4 GB)
+ *   2 Detach  R1 handle
+ *   3 Draw    R1 a v3d_draw_t (refused while a chain is open or running)
+ *   4 Add     R1 a v3d_draw_t: its pieces onto the open chain, not run yet
+ *             (stage 4: a frame's layers, back to front, one chain)
+ *   5 Submit  the open chain to the GPU, not waited for -> R0 its fence
+ *   6 Wait    R1 the fence, R2 a timeout in us (0: 50 ms) -> R0 the GPU's us;
+ *             an error if it failed or ran too long (the caller then draws
+ *             the chain's pieces itself)
+ * Done here: FILL (any alpha), BLEND (a copy at alpha 255 without the
+ * source's alpha, red and blue swapped if asked; a blend otherwise).
+ * Refused ("not done by the GPU"), for the caller to draw with the CPU:
+ * SCALE and SHADOW, and everything while a job of ours that ran too long
+ * has not ended.
+ *
+ * How: compute jobs, one per clip rectangle, chained into one submission
+ * (c.gpu runs it as any other job: caches cleaned and invalidated at its
+ * start and end), each invocation one destination pixel, the shaders
+ * those h.engine_bin holds (made on the build machine by shaders.mkengine
+ * with Mesa's Midgard compiler, which says what each computes).  Every
+ * operation is exact: the self-test (c.module self_test, at boot and in
+ * *PanfrostTest and *SelfTest) compares each with the CPU's answer pixel
+ * for pixel, and the engine is offered only once that has passed.
+ *
+ * Memory: the engine's own BO in the pool (shaders, descriptors, job
+ * slots); the pool's BOs at their own GPU addresses; anything else at
+ * PF_VA_PHYS plus its physical address (c.mem pf_phys_map), mapped while
+ * attached.  The CPU caches what is not the pool's and the GPU does not
+ * snoop: a source's rows are cleaned before a job, a destination's
+ * cleaned and invalidated before and invalidated after (the RGA's rule). */
+
+#include <stdarg.h>
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "panfrost.h"
+#include "mali.h"
+#include "engine_bin.h"
+
+#define V3DE_FILL      0u
+#define V3DE_BLEND     1u
+#define V3DE_SCALE     2u
+#define V3DE_SHADOW    3u
+#define V3DE_SRC_ALPHA 1u
+#define V3DE_SWAP_RB   2u
+#define V3DE_CLIPS     16u
+/* h.engine's block (Video.HWSupport.V3D): change both, and the Wimp's. */
+typedef struct {
+	uint32_t op, dst, src, flags;
+	int32_t  rect[4];
+	int32_t  sx, sy, sw, sh;
+	uint32_t colour;
+	uint32_t alpha;
+	int32_t  size, dx, dy;
+	uint32_t timeout_us;
+	uint32_t clip_count;
+	int32_t  clips[V3DE_CLIPS][4];
+	uint32_t job_us;
+} v3d_draw_t;
+
+enum { OP_COPY, OP_FILL, OP_BLEND, OP_FILL2, OP_BLEND2 };   /* h.engine_bin's order */
+/* Fill and blend at 1 or 2 pixels an invocation: both are checked at the
+ * start, and the faster at 1920 by 1080 is used (rates). */
+static unsigned use_fill = OP_FILL, use_blend = OP_BLEND;
+
+/* The engine BO's layout. */
+#define SHADER_AT   0x0000u             /* SHADER_MOST bytes each */
+#define SHADER_MOST 4096u
+#define RSD_AT      0x6000u             /* 64 bytes each */
+#define LS_AT       0x6400u
+#define SLOT_AT     0x7000u
+#define SLOT_BYTES  512u                /* job at 0, UBO descriptor at 192, parameters at 256 */
+#define SLOTS       256u               /* jobs in one chain: a frame's pieces */
+#define EBO_BYTES   (SLOT_AT + SLOTS * SLOT_BYTES)
+
+typedef struct {
+	uint8_t *logical;
+	uint64_t va, phys, bytes;
+	uint32_t stride, width, height;
+	bool     cached;                    /* the CPU caches it: clean and invalidate */
+} surface_t;
+#define SURFACES 128u
+
+static _kernel_oserror err_handle  = { (int)PF_ERROR_BASE + 0x40, "Panfrost: no such engine surface" };
+static _kernel_oserror err_memory  = { (int)PF_ERROR_BASE + 0x41, "Panfrost: that memory may not be given to the GPU's engine" };
+static _kernel_oserror err_refused = { (int)PF_ERROR_BASE + 0x42, "Panfrost: not done by the GPU" };
+static _kernel_oserror err_time    = { (int)PF_ERROR_BASE + 0x43, "Panfrost: the GPU's engine did not finish in time" };
+static _kernel_oserror err_reason  = { (int)PF_ERROR_BASE + 0x44, "Panfrost: unknown engine reason" };
+static _kernel_oserror err_full    = { (int)PF_ERROR_BASE + 0x45, "Panfrost: too many engine surfaces" };
+static _kernel_oserror err_off     = { (int)PF_ERROR_BASE + 0x46, "Panfrost: the GPU's engine is off (*PanEngine says why)" };
+
+static struct pf_bo *ebo;
+static struct mutex  lock;              /* one draw at a time (the slots), and the table */
+static surface_t     surfaces[SURFACES];
+static bool          ready, broken;
+static uint32_t      generation;
+static uint64_t      last_seqno;        /* the last submission's; slots busy until it ends */
+static uint64_t      n_draws, n_jobs, n_refused, n_timeouts, n_failed, job_ns, pixels;
+static uint64_t      clean_ns, clean_lines;
+static char          why[96] = "not started";
+
+/* --- the engine BO -------------------------------------------------------------------- */
+
+static uint64_t rsd_va(unsigned op)
+{
+	return ebo->gpu_va + RSD_AT + op * 64u;
+}
+
+static bool engine_bo(void)
+{
+	if (ebo != NULL)
+		return true;
+	if ((ebo = pf_bo_create(EBO_BYTES, 0)) == NULL) {
+		snprintf(why, sizeof why, "no pool memory for its %u KB", EBO_BYTES / 1024u);
+		return false;
+	}
+	for (unsigned op = 0; op < PE_OPS; op++) {
+		uint32_t *sh = (uint32_t *)(ebo->cpu + SHADER_AT + op * SHADER_MOST);
+		uint32_t *rsd = (uint32_t *)(ebo->cpu + RSD_AT + op * 64u);
+		uint64_t  addr;
+
+		if (pe_shader_words[op] * 4u > SHADER_MOST || PE_OPS * SHADER_MOST > RSD_AT || PE_JOB_BYTES > 192u) {
+			snprintf(why, sizeof why, "h.engine_bin does not fit its layout");
+			pf_bo_put(ebo);
+			ebo = NULL;
+			return false;
+		}
+		for (unsigned i = 0; i < pe_shader_words[op]; i++)
+			sh[i] = pe_shader[op][i];
+		for (unsigned i = 0; i < 16u; i++)
+			rsd[i] = pe_rsd[op][i];
+		/* The shader address, its first tag already in the low bits. */
+		addr = ((uint64_t)rsd[1] << 32 | rsd[0]) + ebo->gpu_va + SHADER_AT + op * SHADER_MOST;
+		rsd[0] = (uint32_t)addr;
+		rsd[1] = (uint32_t)(addr >> 32);
+	}
+	for (unsigned i = 0; i < PE_LS_BYTES / 4u; i++)
+		((uint32_t *)(ebo->cpu + LS_AT))[i] = pe_local_storage[i];
+	__asm__ volatile("dsb sy" ::: "memory");
+	return true;
+}
+
+static void rows(const surface_t *s, int32_t x0, int32_t y0, int32_t x1, int32_t y1, bool inv);
+
+/* --- jobs --------------------------------------------------------------------------- */
+
+static unsigned log2_ceil(uint32_t v)
+{
+	return v <= 1u ? 0u : 32u - (unsigned)__builtin_clz(v - 1u);
+}
+
+static void put64(uint8_t *p, uint64_t v)
+{
+	((volatile uint32_t *)p)[0] = (uint32_t)v;
+	((volatile uint32_t *)p)[1] = (uint32_t)(v >> 32);
+}
+
+typedef struct {
+	unsigned op;
+	uint64_t dst, src;
+	uint32_t dstride, sstride, w, h, colour, alpha, flags;
+} piece_t;
+
+/* Slot i made the job for piece p, chained to slot i + 1 if more. */
+static void make_job(unsigned i, const piece_t *p, bool more)
+{
+	uint8_t  *j = ebo->cpu + SLOT_AT + i * SLOT_BYTES;
+	uint64_t  g = ebo->gpu_va + SLOT_AT + i * SLOT_BYTES;
+	uint32_t  px = pe_px[p->op];
+	uint32_t  nx = (p->w + PE_WG_X * px - 1u) / (PE_WG_X * px), ny = (p->h + PE_WG_Y - 1u) / PE_WG_Y;
+	uint32_t  values[6] = { PE_WG_X, PE_WG_Y, 1u, nx, ny, 1u }, shifts[7] = { 0 }, packed = 0;
+	volatile uint32_t *w = (volatile uint32_t *)j, *u = (volatile uint32_t *)(j + 256);
+	unsigned split = log2_ceil(PE_WG_X + 1u) + log2_ceil(PE_WG_Y + 1u) + log2_ceil(2u);
+
+	for (unsigned k = 0; k < PE_JOB_BYTES / 4u; k++)
+		w[k] = pe_job[k];
+	/* The invocation: sizes and counts less one, each in as many bits as
+	 * it needs, one after the other (the Mali's packed form). */
+	for (unsigned k = 0; k < 6; k++) {
+		packed |= (values[k] - 1u) << shifts[k];
+		shifts[k + 1] = shifts[k] + log2_ceil(values[k]);
+	}
+	w[PE_JOB_INVOCATION / 4u] = packed;
+	w[PE_JOB_INVOCATION / 4u + 1u] = shifts[1] | shifts[2] << 5 | shifts[3] << 10 |
+					 shifts[4] << 16 | shifts[5] << 22 | shifts[3] << 28;
+	w[PE_JOB_PARAMETERS / 4u] |= split << 26;
+	w[4] = (w[4] & 0xFFFFu) | (i + 1u) << 16;              /* the job's index in the chain */
+	/* After the one before it: pieces are given back to front and a
+	 * blend reads what the pieces behind it wrote. */
+	w[5] = i;                                               /* dependency 1: job i (0: none) */
+	put64(j + 24, more ? g + SLOT_BYTES : 0);               /* next */
+	put64(j + PE_JOB_STATE, rsd_va(p->op));
+	put64(j + PE_JOB_UBO, g + 192u);
+	put64(j + PE_JOB_PUSH, 0);
+	put64(j + PE_JOB_TLS, ebo->gpu_va + LS_AT);
+	/* One uniform buffer of three 16-byte entries: the parameters. */
+	put64(j + 192, (3u - 1u) | ((g + 256u) >> 4) << 12);
+	u[0] = (uint32_t)p->dst;
+	u[1] = (uint32_t)(p->dst >> 32);
+	u[2] = p->dstride;
+	u[3] = (uint32_t)p->src;
+	u[4] = (uint32_t)(p->src >> 32);
+	u[5] = p->sstride;
+	u[6] = p->w;
+	u[7] = p->h;
+	u[8] = p->colour;
+	u[9] = p->alpha;
+	u[10] = p->flags;
+	u[11] = 0;
+}
+
+/* The open chain: slots 0 to open_n - 1 made (Add), then given to the
+ * GPU (Submit), then waited for (Wait); a synchronous Draw is all three.
+ * Each job's destination box is kept for its invalidate after. */
+enum { IDLE, OPEN, SUBMITTED };
+static int      state = IDLE;
+static unsigned open_n;
+static uint64_t open_seq, open_t0;
+static struct { surface_t *dst; int32_t box[4]; } open_box[SLOTS];
+
+static _kernel_oserror *submit_locked(uint64_t *fence)
+{
+	int      err = 0;
+	uint64_t seq;
+
+	if (state != OPEN || open_n == 0) {
+		*fence = state == SUBMITTED ? open_seq : 0;
+		if (state == OPEN)
+			state = IDLE;
+		return NULL;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	open_t0 = pf_now_ns();
+	seq = pf_submit(ebo->gpu_va + SLOT_AT, 0, NULL, 0, &err);
+	if (seq == 0) {
+		n_failed++;
+		open_n = 0;
+		state = IDLE;
+		return &err_refused;
+	}
+	last_seqno = open_seq = seq;
+	state = SUBMITTED;
+	*fence = seq;
+	return NULL;
+}
+
+static _kernel_oserror *wait_locked(uint32_t timeout_us, uint32_t *job_us)
+{
+	_kernel_oserror *e = NULL;
+	unsigned         n = open_n;
+
+	*job_us = 0;
+	if (state != SUBMITTED)
+		return NULL;
+	if (pf_wait_seqno(open_seq, (int64_t)(open_t0 + (uint64_t)timeout_us * 1000u)) != 0) {
+		n_timeouts++;
+		e = &err_time;                     /* draws refused until it ends (last_seqno) */
+	} else {
+		*job_us = (uint32_t)((pf_now_ns() - open_t0) / 1000u);
+		job_ns += pf_now_ns() - open_t0;
+		n_jobs += n;
+		for (unsigned i = 0; i < n && e == NULL; i++) {
+			uint32_t st = ((volatile uint32_t *)(ebo->cpu + SLOT_AT + i * SLOT_BYTES))[0];
+			if (st != JS_STATUS_DONE) {
+				n_failed++;
+				snprintf(why, sizeof why, "a job ended with status &%X", (unsigned)st);
+				e = &err_refused;
+			}
+		}
+	}
+	for (unsigned i = 0; i < n; i++)
+		rows(open_box[i].dst, open_box[i].box[0], open_box[i].box[1], open_box[i].box[2],
+		     open_box[i].box[3], true);
+	open_n = 0;
+	state = IDLE;
+	return e;
+}
+
+/* --- surfaces ----------------------------------------------------------------------- */
+
+/* Memory that is one physical run below 4 GB, as the RGA module finds
+ * it: a framestore bank (OS_Screen 23), or a dynamic area the Wimp's
+ * window buffers live in, page by page (OS_Memory 64). */
+static bool physical_of(const uint8_t *logical, uint64_t bytes, uint64_t *phys)
+{
+	long     base = 0, size = 0, ph = 0, kind = 0, number = 0;
+	uint64_t at = (uint64_t)(uintptr_t)logical;
+
+	if (_swix(OS_Screen, _IN(0) | _OUTR(0, 2), 23L, &base, &size, &ph) == NULL &&
+	    at >= (uint64_t)base && at + bytes <= (uint64_t)base + (uint64_t)size) {
+		*phys = (uint64_t)ph + (at - (uint64_t)base);
+		return *phys + bytes <= 0x100000000ull;
+	}
+	if (_swix(OS_DynamicArea, _INR(0, 1) | _OUTR(0, 1), 20L, (long)at, &kind, &number) != NULL ||
+	    kind != 0)
+		return false;
+	{
+		const char *name = NULL;
+		long        da_base = 0, da_size = 0;
+		if (_swix(OS_DynamicArea, _INR(0, 1) | _OUT(2) | _OUT(3) | _OUT(8), 2L, number, &da_size,
+			  &da_base, &name) != NULL || name == NULL || strcmp(name, "Window buffers") != 0 ||
+		    at + bytes > (uint64_t)da_base + (uint64_t)da_size)
+			return false;
+	}
+	{
+		static uint64_t entries[64][3];
+		uint64_t first = at & ~4095ull, last = (at + bytes - 1u) & ~4095ull, p0 = 0, page = first;
+
+		while (page <= last) {
+			unsigned n = 0;
+			for (; n < 64u && page <= last; n++, page += 4096u) {
+				entries[n][0] = 0;
+				entries[n][1] = page;
+				entries[n][2] = 0;
+			}
+			if (_swix(OS_Memory, _INR(0, 2), 64L | (1L << 9) | (1L << 13), entries, (long)n) != NULL)
+				return false;
+			for (unsigned i = 0; i < n; i++) {
+				uint64_t want = p0 + (entries[i][1] - first);
+				if (entries[i][1] == first)
+					p0 = want = entries[i][2];
+				if (entries[i][2] != want)
+					return false;
+			}
+		}
+		*phys = p0 + (at - first);
+		return *phys + bytes <= 0x100000000ull;
+	}
+}
+
+static surface_t *surface(uint32_t h)
+{
+	if (h == 0 || h > SURFACES || surfaces[h - 1u].logical == NULL)
+		return NULL;
+	return &surfaces[h - 1u];
+}
+
+static _kernel_oserror *attach(uint8_t *logical, uint64_t bytes, uint32_t stride, uint32_t width,
+			       uint32_t height, uint32_t *handle)
+{
+	uint64_t va, phys = 0;
+	bool     cached = false;
+
+	if (bytes == 0 || (uint64_t)stride * height > bytes || width * 4u > stride || (stride & 3u) != 0)
+		return &err_memory;
+	if ((va = pf_pool_va(logical, bytes)) == 0) {
+		if (!physical_of(logical, bytes, &phys) || (va = pf_phys_map(phys, bytes)) == 0)
+			return &err_memory;
+		cached = true;
+	}
+	mutex_lock(&lock);
+	for (unsigned i = 0; i < SURFACES; i++)
+		if (surfaces[i].logical == NULL) {
+			surfaces[i] = (surface_t){ logical, va, phys, bytes, stride, width, height, cached };
+			mutex_unlock(&lock);
+			*handle = i + 1u;
+			return NULL;
+		}
+	mutex_unlock(&lock);
+	if (cached)
+		pf_phys_unmap(phys, bytes);
+	return &err_full;
+}
+
+static _kernel_oserror *detach(uint32_t h)
+{
+	surface_t *s;
+	surface_t  copy;
+
+	mutex_lock(&lock);
+	if ((s = surface(h)) == NULL) {
+		mutex_unlock(&lock);
+		return &err_handle;
+	}
+	copy = *s;
+	s->logical = NULL;
+	mutex_unlock(&lock);
+	if (copy.cached)
+		pf_phys_unmap(copy.phys, copy.bytes);
+	return NULL;
+}
+
+static void rows(const surface_t *s, int32_t x0, int32_t y0, int32_t x1, int32_t y1, bool inv)
+{
+	uint64_t t0;
+
+	if (!s->cached || y1 <= y0 || x1 <= x0)
+		return;
+	t0 = pf_now_ns();
+	__asm__ volatile("dsb sy" ::: "memory");
+	for (int32_t y = y0; y < y1; y++) {
+		const uint8_t *p = s->logical + (uint32_t)y * s->stride + (uint32_t)x0 * 4u;
+		uintptr_t      a = (uintptr_t)p & ~(uintptr_t)63, end = (uintptr_t)p + (size_t)(x1 - x0) * 4u;
+
+		for (; a < end; a += 64)
+			if (inv)
+				__asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+			else
+				__asm__ volatile("dc cvac, %0" : : "r"(a) : "memory");
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	clean_ns += pf_now_ns() - t0;
+	clean_lines += (uint64_t)(y1 - y0) * (((uint64_t)(x1 - x0) * 4u + 63u) / 64u);
+}
+
+/* --- drawing ------------------------------------------------------------------------ */
+
+static bool clip(int32_t *r, const int32_t *c, uint32_t w, uint32_t h)
+{
+	int32_t x0 = r[0] > c[0] ? r[0] : c[0], y0 = r[1] > c[1] ? r[1] : c[1];
+	int32_t x1 = r[2] < c[2] ? r[2] : c[2], y1 = r[3] < c[3] ? r[3] : c[3];
+
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > (int32_t)w) x1 = (int32_t)w;
+	if (y1 > (int32_t)h) y1 = (int32_t)h;
+	if (x1 <= x0 || y1 <= y0)
+		return false;
+	r[0] = x0; r[1] = y0; r[2] = x1; r[3] = y1;
+	return true;
+}
+
+/* d's pieces put on the open chain (opened if need be); nothing is
+ * added if any part is refused. */
+static _kernel_oserror *add_locked(v3d_draw_t *d)
+{
+	surface_t *dst = surface(d->dst), *src = NULL;
+	unsigned   n = d->clip_count == 0 ? 1u : d->clip_count, made = 0, base;
+	uint32_t   alpha = d->alpha > 255u ? 255u : d->alpha;
+	bool       src_alpha = (d->flags & V3DE_SRC_ALPHA) != 0;
+	int32_t    boxes[V3DE_CLIPS][4], sboxes[V3DE_CLIPS][4];
+	piece_t    p[V3DE_CLIPS];
+	piece_t    q;
+
+	d->job_us = 0;
+	if (dst == NULL)
+		return &err_handle;
+	if (n > V3DE_CLIPS)
+		n = V3DE_CLIPS;
+	if (state == SUBMITTED || pf_completed() < last_seqno)   /* still running */
+		goto refuse;
+	if ((state == OPEN ? open_n : 0u) + n > SLOTS)
+		goto refuse;
+	memset(&q, 0, sizeof q);
+	switch (d->op) {
+	case V3DE_FILL:
+		if (alpha == 0)
+			return NULL;
+		q.op = use_fill;
+		q.colour = d->colour;
+		q.alpha = alpha;
+		break;
+	case V3DE_BLEND:
+		if ((src = surface(d->src)) == NULL)
+			return &err_handle;
+		if (src == dst)
+			goto refuse;
+		if (alpha == 0 && !src_alpha)
+			return NULL;
+		q.op = (alpha >= 255u && !src_alpha) ? OP_COPY : use_blend;
+		q.alpha = alpha;
+		q.flags = ((d->flags & V3DE_SWAP_RB) != 0 ? 1u : 0u) | (src_alpha ? 2u : 0u);
+		break;
+	default:
+		goto refuse;                        /* scaled and shadowed: the CPU's, for now */
+	}
+	for (unsigned i = 0; i < n; i++) {
+		int32_t *r = boxes[made];
+
+		r[0] = d->rect[0]; r[1] = d->rect[1]; r[2] = d->rect[2]; r[3] = d->rect[3];
+		if (!clip(r, d->clip_count != 0 ? d->clips[i] : r, dst->width, dst->height))
+			continue;
+		p[made] = q;
+		p[made].dst = dst->va + (uint64_t)r[1] * dst->stride + (uint64_t)r[0] * 4u;
+		p[made].dstride = dst->stride;
+		p[made].w = (uint32_t)(r[2] - r[0]);
+		p[made].h = (uint32_t)(r[3] - r[1]);
+		if (src != NULL) {
+			int64_t sx = (int64_t)d->sx + (r[0] - d->rect[0]), sy = (int64_t)d->sy + (r[1] - d->rect[1]);
+			if (sx < 0 || sy < 0 || sx + p[made].w > src->width || sy + p[made].h > src->height)
+				continue;
+			p[made].src = src->va + (uint64_t)sy * src->stride + (uint64_t)sx * 4u;
+			p[made].sstride = src->stride;
+			sboxes[made][0] = (int32_t)sx;
+			sboxes[made][1] = (int32_t)sy;
+			sboxes[made][2] = (int32_t)(sx + p[made].w);
+			sboxes[made][3] = (int32_t)(sy + p[made].h);
+		}
+		made++;
+	}
+	if (made == 0)
+		return NULL;
+	if (state != OPEN) {
+		state = OPEN;
+		open_n = 0;
+	}
+	base = open_n;
+	for (unsigned i = 0; i < made; i++) {
+		unsigned k = base + i;
+
+		make_job(k, &p[i], false);
+		if (k > 0)                               /* the one before now leads here */
+			put64(ebo->cpu + SLOT_AT + (k - 1u) * SLOT_BYTES + 24, ebo->gpu_va + SLOT_AT + k * SLOT_BYTES);
+		if (src != NULL)
+			rows(src, sboxes[i][0], sboxes[i][1], sboxes[i][2], sboxes[i][3], false);
+		rows(dst, boxes[i][0], boxes[i][1], boxes[i][2], boxes[i][3], true);
+		open_box[k].dst = dst;
+		memcpy(open_box[k].box, boxes[i], sizeof boxes[i]);
+		pixels += (uint64_t)p[i].w * p[i].h;
+	}
+	open_n += made;
+	n_draws++;
+	return NULL;
+
+refuse:
+	n_refused++;
+	return &err_refused;
+}
+
+/* Synchronous: only when no chain is open or running (the Wimp's frame
+ * chain is not to be mixed with). */
+static _kernel_oserror *draw_locked(v3d_draw_t *d)
+{
+	_kernel_oserror *e;
+	uint64_t         fence = 0;
+	uint32_t         us = 0;
+
+	if (state != IDLE) {
+		n_refused++;
+		return &err_refused;
+	}
+	if ((e = add_locked(d)) != NULL || state != OPEN)
+		return e;
+	if ((e = submit_locked(&fence)) != NULL)
+		return e;
+	e = wait_locked(d->timeout_us != 0 ? d->timeout_us : 50000u, &us);
+	d->job_us = us;
+	return e;
+}
+
+static _kernel_oserror *draw_now(v3d_draw_t *d)
+{
+	_kernel_oserror *e;
+
+	mutex_lock(&lock);
+	e = draw_locked(d);
+	mutex_unlock(&lock);
+	return e;
+}
+
+static _kernel_oserror *draw(v3d_draw_t *d)
+{
+	return ready ? draw_now(d) : &err_off;
+}
+
+/* --- the self-test ------------------------------------------------------------------ */
+
+#define TW 256u
+#define TH 192u
+
+static uint32_t muld(uint32_t a, uint32_t b)
+{
+	return (a * b + 127u) / 255u;
+}
+
+static uint32_t over(uint32_t s, uint32_t d, uint32_t a)
+{
+	uint32_t out = 0;
+
+	for (unsigned sh = 0; sh < 32; sh += 8) {
+		uint32_t v = muld(s >> sh & 0xFFu, a) + muld(d >> sh & 0xFFu, 255u - a);
+		out |= (v > 255u ? 255u : v) << sh;
+	}
+	return out;
+}
+
+static uint32_t pat_a(uint32_t x, uint32_t y)
+{
+	return ((x * 7u + y) & 0xFFu) << 24 | ((x * 3u) & 0xFFu) << 16 | ((y * 5u) & 0xFFu) << 8 |
+	       ((x ^ y) & 0xFFu);
+}
+
+static uint32_t pat_b(uint32_t x, uint32_t y)
+{
+	return 0x80000000u | ((y * 3u) & 0xFFu) << 16 | ((x + y) & 0xFFu) << 8 | ((x * 2u) & 0xFFu);
+}
+
+/* The CPU's answer for d (the self-test's cases: no clips beyond the
+ * list, the source at the same stride). */
+static void reference(uint32_t *ref, const uint32_t *srcpix, const v3d_draw_t *d)
+{
+	unsigned n = d->clip_count == 0 ? 1u : d->clip_count;
+	uint32_t alpha = d->alpha > 255u ? 255u : d->alpha;
+
+	for (unsigned i = 0; i < n; i++) {
+		int32_t r[4] = { d->rect[0], d->rect[1], d->rect[2], d->rect[3] };
+		if (!clip(r, d->clip_count != 0 ? d->clips[i] : r, TW, TH))
+			continue;
+		for (int32_t y = r[1]; y < r[3]; y++)
+			for (int32_t x = r[0]; x < r[2]; x++) {
+				uint32_t *o = &ref[(uint32_t)y * TW + (uint32_t)x];
+				if (d->op == V3DE_FILL) {
+					*o = over(d->colour, *o, alpha);
+				} else {
+					uint32_t s = srcpix[(uint32_t)(d->sy + y - d->rect[1]) * TW +
+							    (uint32_t)(d->sx + x - d->rect[0])];
+					uint32_t a = alpha;
+					if ((d->flags & V3DE_SWAP_RB) != 0)
+						s = (s & 0xFF00FF00u) | (s & 0xFFu) << 16 | (s >> 16 & 0xFFu);
+					if ((d->flags & V3DE_SRC_ALPHA) != 0)
+						a = muld(alpha, s >> 24);
+					*o = over(s, *o, a);
+				}
+			}
+	}
+}
+
+static void logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void logf_(const char *fmt, ...)
+{
+	char    line[200];
+	va_list a;
+
+	va_start(a, fmt);
+	vsnprintf(line, sizeof line, fmt, a);
+	va_end(a);
+	pf_log("%s", line);
+}
+
+/* The rates: a 1920 by 1080 copy and blend in the pool, and the cost of
+ * a one-pixel job (the setup). */
+static void rates(void)
+{
+	struct pf_bo *b = pf_bo_create(2u * 1920u * 1080u * 4u, PF_BO_NOEXEC);
+	uint32_t      hs = 0, hd = 0, us_copy = 0, us_blend = 0, us_fill = 0, us_one = 0;
+	v3d_draw_t    d;
+
+	if (b == NULL) {
+		logf_("PanEngine: rates not measured (no 16 MB of pool)");
+		return;
+	}
+	if (attach(b->cpu, 1920u * 1080u * 4u, 7680u, 1920u, 1080u, &hs) == NULL &&
+	    attach(b->cpu + 1920u * 1080u * 4u, 1920u * 1080u * 4u, 7680u, 1920u, 1080u, &hd) == NULL) {
+		memset(&d, 0, sizeof d);
+		d.op = V3DE_BLEND; d.src = hs; d.dst = hd; d.alpha = 255u; d.timeout_us = 500000u;
+		d.rect[2] = 1920; d.rect[3] = 1080;
+		if (draw_now(&d) == NULL) us_copy = d.job_us;
+		{
+			uint32_t b1 = 0, b2 = 0, f1 = 0, f2 = 0;
+
+			d.alpha = 128u;
+			use_blend = OP_BLEND;
+			if (draw_now(&d) == NULL) b1 = d.job_us;
+			use_blend = OP_BLEND2;
+			if (draw_now(&d) == NULL) b2 = d.job_us;
+			d.op = V3DE_FILL; d.colour = 0xFF336699u; d.alpha = 200u;
+			use_fill = OP_FILL;
+			if (draw_now(&d) == NULL) f1 = d.job_us;
+			use_fill = OP_FILL2;
+			if (draw_now(&d) == NULL) f2 = d.job_us;
+			use_blend = b2 != 0 && b2 < b1 ? OP_BLEND2 : OP_BLEND;
+			use_fill = f2 != 0 && f2 < f1 ? OP_FILL2 : OP_FILL;
+			us_blend = use_blend == OP_BLEND2 ? b2 : b1;
+			us_fill = use_fill == OP_FILL2 ? f2 : f1;
+			logf_("PanEngine: blend %u us at 1 pixel an invocation, %u at 2; fill %u, %u: using %u "
+			      "and %u", (unsigned)b1, (unsigned)b2, (unsigned)f1, (unsigned)f2,
+			      use_blend == OP_BLEND2 ? 2u : 1u, use_fill == OP_FILL2 ? 2u : 1u);
+		}
+		d.op = V3DE_BLEND; d.alpha = 255u; d.rect[2] = 1; d.rect[3] = 1;
+		if (draw_now(&d) == NULL) us_one = d.job_us;
+		logf_("PanEngine: 1920 by 1080 in the pool: copy %u us (%u Mpx/s), blend %u us, fill %u us; "
+		      "a one-pixel job %u us", (unsigned)us_copy,
+		      us_copy != 0 ? (unsigned)(2073600u / us_copy) : 0u, (unsigned)us_blend,
+		      (unsigned)us_fill, (unsigned)us_one);
+	}
+	if (hs != 0) (void)detach(hs);
+	if (hd != 0) (void)detach(hd);
+	pf_bo_put(b);
+}
+
+void pe_test(unsigned *passed, unsigned *failed)
+{
+	static const struct { uint32_t op, flags, alpha, colour; int32_t r[4], sx, sy; unsigned clips; } cases[] = {
+		{ V3DE_BLEND, 0, 255, 0, { 20, 30, 84, 78 }, 5, 7, 0 },                 /* copy */
+		{ V3DE_BLEND, V3DE_SWAP_RB, 255, 0, { 0, 0, 256, 192 }, 0, 0, 0 },      /* copy, swapped, whole */
+		{ V3DE_BLEND, 0, 255, 0, { 255, 191, 256, 192 }, 3, 3, 0 },             /* one pixel */
+		{ V3DE_BLEND, 0, 255, 0, { -10, 100, 200, 101 }, 12, 9, 0 },            /* clipped by the buffer */
+		{ V3DE_FILL, 0, 255, 0xFF123456u, { 7, 9, 207, 109 }, 0, 0, 0 },
+		{ V3DE_FILL, 0, 77, 0x80FEDCBAu, { 1, 2, 250, 190 }, 0, 0, 0 },
+		{ V3DE_BLEND, 0, 128, 0, { 10, 10, 200, 150 }, 20, 30, 0 },
+		{ V3DE_BLEND, V3DE_SRC_ALPHA, 255, 0, { 3, 4, 203, 184 }, 50, 0, 0 },
+		{ V3DE_BLEND, V3DE_SRC_ALPHA | V3DE_SWAP_RB, 160, 0, { 0, 0, 255, 191 }, 1, 1, 0 },
+		{ V3DE_BLEND, 0, 200, 0, { 0, 0, 256, 192 }, 0, 0, 3 },                 /* three clips, chained */
+	};
+	struct pf_bo *b;
+	uint32_t     *sp, *dp, *ref = NULL, *srcc = NULL, hs = 0, hd = 0;
+	unsigned      ok = 0, bad = 0;
+
+	#define CHECK(c, ...) do { if (c) ok++; else { bad++; logf_("PanEngine: self-test: FAIL: " __VA_ARGS__); } } while (0)
+	mutex_lock(&lock);
+	if (!engine_bo()) {
+		mutex_unlock(&lock);
+		*passed = 0;
+		*failed = 1;
+		logf_("PanEngine: self-test: FAIL: %s", why);
+		return;
+	}
+	mutex_unlock(&lock);
+	b = pf_bo_create(2u * TW * TH * 4u, PF_BO_NOEXEC);
+	ref = malloc(TW * TH * 4u);
+	srcc = malloc(TW * TH * 4u);
+	if (b == NULL || ref == NULL || srcc == NULL ||
+	    attach(b->cpu, TW * TH * 4u, TW * 4u, TW, TH, &hs) != NULL ||
+	    attach(b->cpu + TW * TH * 4u, TW * TH * 4u, TW * 4u, TW, TH, &hd) != NULL) {
+		CHECK(false, "no memory for the test (pool or RMA)");
+		goto out;
+	}
+	sp = (uint32_t *)b->cpu;
+	dp = sp + TW * TH;
+	for (uint32_t y = 0; y < TH; y++)
+		for (uint32_t x = 0; x < TW; x++)
+			sp[y * TW + x] = srcc[y * TW + x] = pat_a(x, y);
+	/* Every case twice: fill and blend at 1 pixel an invocation, then
+	 * at 2 (rates picks the faster afterwards). */
+	for (unsigned variant = 0; variant < 2; variant++) {
+		use_fill = variant ? OP_FILL2 : OP_FILL;
+		use_blend = variant ? OP_BLEND2 : OP_BLEND;
+		for (unsigned c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+			v3d_draw_t       d;
+			_kernel_oserror *e;
+			unsigned         diffs = 0, first = 0;
+
+			memset(&d, 0, sizeof d);
+			d.op = cases[c].op; d.flags = cases[c].flags; d.alpha = cases[c].alpha;
+			d.colour = cases[c].colour; d.src = hs; d.dst = hd; d.sx = cases[c].sx; d.sy = cases[c].sy;
+			memcpy(d.rect, cases[c].r, sizeof d.rect);
+			d.timeout_us = 200000u;
+			d.clip_count = cases[c].clips;
+			for (unsigned k = 0; k < cases[c].clips; k++) {
+				d.clips[k][0] = (int32_t)(k * 70u); d.clips[k][1] = (int32_t)(k * 50u + 5u);
+				d.clips[k][2] = (int32_t)(k * 70u + 60u); d.clips[k][3] = (int32_t)(k * 50u + 45u);
+			}
+			for (uint32_t y = 0; y < TH; y++)
+				for (uint32_t x = 0; x < TW; x++)
+					dp[y * TW + x] = ref[y * TW + x] = pat_b(x, y);
+			reference(ref, srcc, &d);
+			e = draw_now(&d);
+			if (e != NULL) {
+				CHECK(false, "case %u: %s", c, e->errmess);
+				continue;
+			}
+			for (uint32_t i = 0; i < TW * TH; i++)
+				if (dp[i] != ref[i] && diffs++ == 0)
+					first = i;
+			CHECK(diffs == 0, "case %u.%u (op %u, flags %u, alpha %u): %u pixels differ, the first at "
+			      "(%u, %u): &%08X, the CPU &%08X", c, variant + 1u, (unsigned)d.op, (unsigned)d.flags,
+			      (unsigned)d.alpha, diffs, first % TW, first / TW, (unsigned)dp[first],
+			      (unsigned)ref[first]);
+			if (diffs == 0)
+				logf_("PanEngine: self-test: case %u (%u) exact (%u us)", c, variant + 1u, (unsigned)d.job_us);
+		}
+		/* A frame as the Wimp gives one (stage 4): several Adds, back to
+		 * front, overlapping (a copy, a blend over it, a fill over both, a
+		 * swapped copy beside), one Submit, one Wait; the CPU's answer the
+		 * same operations in the same order. */
+		{
+			v3d_draw_t       f[4];
+			_kernel_oserror *e = NULL;
+			unsigned         diffs = 0, first = 0;
+			uint32_t         us = 0;
+			uint64_t         fence = 0;
+
+			memset(f, 0, sizeof f);
+			for (unsigned k = 0; k < 4; k++) {
+				f[k].src = hs; f[k].dst = hd; f[k].timeout_us = 200000u;
+			}
+			f[0].op = V3DE_BLEND; f[0].alpha = 255; f[0].rect[0] = 10; f[0].rect[1] = 10;
+			f[0].rect[2] = 150; f[0].rect[3] = 120; f[0].sx = 30; f[0].sy = 20;
+			f[1].op = V3DE_BLEND; f[1].alpha = 90; f[1].flags = V3DE_SRC_ALPHA; f[1].rect[0] = 60;
+			f[1].rect[1] = 40; f[1].rect[2] = 230; f[1].rect[3] = 170; f[1].sx = 2; f[1].sy = 3;
+			f[2].op = V3DE_FILL; f[2].alpha = 140; f[2].colour = 0xC0105070u; f[2].rect[0] = 0;
+			f[2].rect[1] = 100; f[2].rect[2] = 200; f[2].rect[3] = 130;
+			f[3].op = V3DE_BLEND; f[3].alpha = 255; f[3].flags = V3DE_SWAP_RB; f[3].rect[0] = 200;
+			f[3].rect[1] = 0; f[3].rect[2] = 256; f[3].rect[3] = 60; f[3].clip_count = 2;
+			f[3].clips[0][0] = 200; f[3].clips[0][1] = 0; f[3].clips[0][2] = 256; f[3].clips[0][3] = 25;
+			f[3].clips[1][0] = 200; f[3].clips[1][1] = 30; f[3].clips[1][2] = 256; f[3].clips[1][3] = 60;
+			for (uint32_t y = 0; y < TH; y++)
+				for (uint32_t x = 0; x < TW; x++)
+					dp[y * TW + x] = ref[y * TW + x] = pat_b(x, y);
+			mutex_lock(&lock);
+			for (unsigned k = 0; k < 4 && e == NULL; k++) {
+				reference(ref, srcc, &f[k]);
+				e = add_locked(&f[k]);
+			}
+			if (e == NULL)
+				e = submit_locked(&fence);
+			if (e == NULL)
+				e = wait_locked(200000u, &us);
+			else if (state == OPEN) {
+				open_n = 0;
+				state = IDLE;
+			}
+			mutex_unlock(&lock);
+			if (e != NULL) {
+				CHECK(false, "frame: %s", e->errmess);
+			} else {
+				for (uint32_t i = 0; i < TW * TH; i++)
+					if (dp[i] != ref[i] && diffs++ == 0)
+						first = i;
+				CHECK(diffs == 0, "frame (4 Adds, one chain): %u pixels differ, the first at (%u, %u): "
+				      "&%08X, the CPU &%08X", diffs, first % TW, first / TW, (unsigned)dp[first],
+				      (unsigned)ref[first]);
+				if (diffs == 0)
+					logf_("PanEngine: self-test: frame of 4 Adds (5 jobs, one chain) exact (%u us, %u)",
+					      (unsigned)us, variant + 1u);
+			}
+		}
+	}
+	use_fill = OP_FILL;
+	use_blend = OP_BLEND;
+	if (bad == 0)
+		rates();
+out:
+	if (hs != 0) (void)detach(hs);
+	if (hd != 0) (void)detach(hd);
+	if (b != NULL) pf_bo_put(b);
+	free(ref);
+	free(srcc);
+	#undef CHECK
+	if (bad == 0 && !ready) {
+		ready = true;
+		generation = (uint32_t)pf_now_ns() | 1u;
+		snprintf(why, sizeof why, "ready");
+	} else if (bad != 0) {
+		ready = false;
+		broken = true;
+		snprintf(why, sizeof why, "it failed its self-test (*PanfrostLog)");
+	}
+	logf_("PanEngine: self-test: %u passed, %u failed; %s", ok, bad,
+	      ready ? "offered as Panfrost_Engine" : "not offered");
+	*passed = ok;
+	*failed = bad;
+}
+
+/* --- the SWI and the command ---------------------------------------------------------- */
+
+_kernel_oserror *pe_swi(long *r)
+{
+	switch ((uint32_t)r[0]) {
+	case 0:
+		r[0] = ready ? 1 : 0;
+		r[1] = (long)generation;
+		return NULL;
+	case 1: {
+		uint32_t h = 0;
+		_kernel_oserror *e;
+		if (!ready)
+			return &err_off;
+		e = attach((uint8_t *)(uintptr_t)r[1], (uint64_t)(uint32_t)r[2], (uint32_t)r[3],
+			   (uint32_t)r[4], (uint32_t)r[5], &h);
+		if (e == NULL)
+			r[0] = (long)h;
+		return e;
+	}
+	case 2:
+		return detach((uint32_t)r[1]);
+	case 3: {
+		v3d_draw_t *d = (v3d_draw_t *)(uintptr_t)r[1];
+		if (d == NULL || ((uintptr_t)d & 3u) != 0)
+			return &err_reason;
+		return draw(d);
+	}
+	case 4: {                                       /* Add: onto the open chain, not run yet */
+		v3d_draw_t      *d = (v3d_draw_t *)(uintptr_t)r[1];
+		_kernel_oserror *e;
+		if (!ready)
+			return &err_off;
+		if (d == NULL || ((uintptr_t)d & 3u) != 0)
+			return &err_reason;
+		mutex_lock(&lock);
+		e = add_locked(d);
+		mutex_unlock(&lock);
+		return e;
+	}
+	case 5: {                                       /* Submit: the open chain to the GPU -> R0 fence */
+		_kernel_oserror *e;
+		uint64_t         fence = 0;
+		mutex_lock(&lock);
+		e = submit_locked(&fence);
+		mutex_unlock(&lock);
+		r[0] = (long)fence;
+		return e;
+	}
+	case 6: {                                       /* Wait: R2 timeout (us, 0: 50 ms) -> R0 GPU us */
+		_kernel_oserror *e;
+		uint32_t         us = 0;
+		mutex_lock(&lock);
+		e = wait_locked(r[2] > 0 ? (uint32_t)r[2] : 50000u, &us);
+		mutex_unlock(&lock);
+		r[0] = (long)us;
+		return e;
+	}
+	default:
+		return &err_reason;
+	}
+}
+
+void pe_info(void (*out)(const char *line))
+{
+	char     line[200];
+	unsigned used = 0;
+
+	for (unsigned i = 0; i < SURFACES; i++)
+		used += surfaces[i].logical != NULL;
+	snprintf(line, sizeof line, "PanEngine: %s; does copy, red/blue swap, fill and blend (exact); "
+		 "scale and shadow are the CPU's", why);
+	out(line);
+	snprintf(line, sizeof line, "  %u surfaces; %llu draws, %llu jobs, %llu Mpx, %llu us on the GPU; "
+		 "%llu refused, %llu timeouts, %llu failed", used, (unsigned long long)n_draws,
+		 (unsigned long long)n_jobs, (unsigned long long)(pixels / 1000000u),
+		 (unsigned long long)(job_ns / 1000u), (unsigned long long)n_refused,
+		 (unsigned long long)n_timeouts, (unsigned long long)n_failed);
+	out(line);
+	snprintf(line, sizeof line, "  cache: %llu lines cleaned or invalidated in %llu us",
+		 (unsigned long long)clean_lines, (unsigned long long)(clean_ns / 1000u));
+	out(line);
+	(void)broken;
+}
