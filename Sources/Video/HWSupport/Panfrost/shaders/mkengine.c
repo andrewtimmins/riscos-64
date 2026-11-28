@@ -22,8 +22,8 @@
  * module copies the shader words into a buffer object and patches the
  * GPU addresses into the templates.
  *
- * The engine is compute only: each invocation is one destination pixel,
- * 16 by 8 invocations a workgroup (Midgard's limit is 128), and reads and
+ * The engine is compute only: each invocation is PX (4) destination pixels
+ * side by side, 16 by 8 invocations a workgroup (Midgard's limit is 128), and reads and
  * writes memory with global loads and stores (no textures, no tiler, no
  * framebuffer descriptor).  Its parameters are uniform buffer 0:
  *
@@ -58,6 +58,7 @@
 #define GPU_ID   (0x0860u << 16)          /* Mali-T860 */
 #define WG_X     16u
 #define WG_Y     8u
+#define PX       4u                       /* pixels an invocation, side by side */
 
 enum { OP_COPY, OP_FILL, OP_BLEND, OPS };
 static const char *const op_name[OPS] = { "copy", "fill", "blend" };
@@ -114,37 +115,42 @@ static nir_shader *build(unsigned op)
 	p2 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 32), .align_mul = 16,
 			  .align_offset = 0, .range_base = 0, .range = 48);
 
-	nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, nir_channel(&b, p1, 2)),
-				 nir_ult(&b, y, nir_channel(&b, p1, 3))));
-	{
-		doff = nir_iadd(&b, nir_imul(&b, y, nir_channel(&b, p0, 2)), nir_ishl_imm(&b, x, 2));
-		dst = addr64(&b, nir_channel(&b, p0, 0), nir_channel(&b, p0, 1), doff);
-		if (op == OP_FILL) {
-			nir_def *d = nir_load_global(&b, dst, 4, 1, 32);
-			nir_store_global(&b, dst, 4, over(&b, nir_channel(&b, p2, 0), d,
-							  nir_channel(&b, p2, 1)), 1);
-		} else {
-			nir_def *soff = nir_iadd(&b, nir_imul(&b, y, nir_channel(&b, p1, 1)),
-						 nir_ishl_imm(&b, x, 2));
-			nir_def *src = addr64(&b, nir_channel(&b, p0, 3), nir_channel(&b, p1, 0), soff);
-			nir_def *s = nir_load_global(&b, src, 4, 1, 32);
-			nir_def *flags = nir_channel(&b, p2, 2);
-			nir_def *sw = nir_ior(&b, nir_iand_imm(&b, s, 0xFF00FF00u),
-					      nir_ior(&b, nir_ishl_imm(&b, nir_iand_imm(&b, s, 0xFF), 16),
-						      byte_of(&b, s, 16)));
-			s = nir_bcsel(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 1), 0), sw, s);
-			if (op == OP_COPY) {
-				nir_store_global(&b, dst, 4, s, 1);
-			} else {
-				nir_def *ga = nir_channel(&b, p2, 1);
-				nir_def *a = nir_bcsel(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 2), 0),
-						       muld(&b, ga, nir_ushr_imm(&b, s, 24)), ga);
+	x = nir_imul_imm(&b, x, PX);
+	for (unsigned k = 0; k < PX; k++) {
+		nir_def *xk = nir_iadd_imm(&b, x, k);
+
+		nir_push_if(&b, nir_iand(&b, nir_ult(&b, xk, nir_channel(&b, p1, 2)),
+					 nir_ult(&b, y, nir_channel(&b, p1, 3))));
+		{
+			doff = nir_iadd(&b, nir_imul(&b, y, nir_channel(&b, p0, 2)), nir_ishl_imm(&b, xk, 2));
+			dst = addr64(&b, nir_channel(&b, p0, 0), nir_channel(&b, p0, 1), doff);
+			if (op == OP_FILL) {
 				nir_def *d = nir_load_global(&b, dst, 4, 1, 32);
-				nir_store_global(&b, dst, 4, over(&b, s, d, a), 1);
+				nir_store_global(&b, dst, 4, over(&b, nir_channel(&b, p2, 0), d,
+								  nir_channel(&b, p2, 1)), 1);
+			} else {
+				nir_def *soff = nir_iadd(&b, nir_imul(&b, y, nir_channel(&b, p1, 1)),
+							 nir_ishl_imm(&b, xk, 2));
+				nir_def *src = addr64(&b, nir_channel(&b, p0, 3), nir_channel(&b, p1, 0), soff);
+				nir_def *s = nir_load_global(&b, src, 4, 1, 32);
+				nir_def *flags = nir_channel(&b, p2, 2);
+				nir_def *sw = nir_ior(&b, nir_iand_imm(&b, s, 0xFF00FF00u),
+						      nir_ior(&b, nir_ishl_imm(&b, nir_iand_imm(&b, s, 0xFF), 16),
+							      byte_of(&b, s, 16)));
+				s = nir_bcsel(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 1), 0), sw, s);
+				if (op == OP_COPY) {
+					nir_store_global(&b, dst, 4, s, 1);
+				} else {
+					nir_def *ga = nir_channel(&b, p2, 1);
+					nir_def *a = nir_bcsel(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 2), 0),
+							       muld(&b, ga, nir_ushr_imm(&b, s, 24)), ga);
+					nir_def *d = nir_load_global(&b, dst, 4, 1, 32);
+					nir_store_global(&b, dst, 4, over(&b, s, d, a), 1);
+				}
 			}
 		}
+		nir_pop_if(&b, NULL);
 	}
-	nir_pop_if(&b, NULL);
 	return b.shader;
 }
 
@@ -192,7 +198,7 @@ int main(int argc, char **argv)
 		return 1;
 	fprintf(f, "/* h.engine_bin: made by shaders.mkengine (shaders.build.sh) with Mesa 25.2.8's\n"
 		   " * Midgard compiler on the build machine.  Do not edit: run build.sh. */\n\n");
-	fprintf(f, "#define PE_WG_X %uu\n#define PE_WG_Y %uu\n#define PE_OPS %u\n\n", WG_X, WG_Y, OPS);
+	fprintf(f, "#define PE_WG_X %uu\n#define PE_WG_Y %uu\n#define PE_PX %uu\n#define PE_OPS %u\n\n", WG_X, WG_Y, PX, OPS);
 
 	for (unsigned op = 0; op < OPS; op++) {
 		nir_shader *s = build(op);
