@@ -18,16 +18,22 @@
 #              with the stack's lock held, order, the queue's limit, a
 #              sender stopped in a Transmit, no sender at all.
 #
-#   gmake          build and run them (KernelLib's generated headers must
-#                  be there: gmake in ../../../Lib/KernelLib first)
+#   socktest   the socket handles (c.socket, c.tcp): a closed TCP socket
+#              gives its handle back at once and finishes (TIME_WAIT)
+#              without one; soall's reaping; Accept's EMFILE; under ASan.
+#
+#   gmake          build and run them (KernelLib's generated headers and
+#                  the module's InetHdr.h must be there: gmake in
+#                  ../../../Lib/KernelLib and in .. first)
 #   gmake clean
 
 CC      := cc
 CFLAGS  := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -pthread -Iwork/inc
 KLIB    := $(abspath ../../../Lib/KernelLib)
 
-all: work/sendtest
+all: work/sendtest work/socktest
 	./work/sendtest
+	./work/socktest
 
 work/inc:
 	@mkdir -p work/inc
@@ -38,9 +44,13 @@ work/inc:
 	@ln -sf "$(KLIB)/h/inetstat" work/inc/inetstat.h
 	@ln -sf "$(KLIB)/work/inc/swinums.h" work/inc/swinums.h
 	@ln -sf "$(KLIB)/work/inc/swinums_os.h" work/inc/swinums_os.h
+	@ln -sf "$$(cd .. && pwd)/work/o/InetHdr.h" work/inc/InetHdr.h
 
 work/sendtest: sendtest.c ../c/if ../h/inet | work/inc
 	$(CC) $(CFLAGS) -o $@ sendtest.c
+
+work/socktest: socktest.c ../c/socket ../c/tcp ../c/udp ../c/cksum ../h/inet | work/inc
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ socktest.c
 
 clean:
 	rm -rf work
