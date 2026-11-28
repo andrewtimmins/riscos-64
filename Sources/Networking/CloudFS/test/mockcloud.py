@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# mockcloud.py: stand-ins for the parts of Microsoft Graph (OneDrive),
+# the Dropbox API v2, the Google Drive API v3, pCloud's API and Box's
+# Content API 2.0 that CloudFS uses, and
+# their OAuth token endpoints, in Python's standard library alone, so that
+# the whole module can be proved on a board (Doc.Plans.CloudDrives 8)
+# without client IDs or real accounts.  Written from the services'
+# published API references; it is a test double, not the services, and
+# passing against it proves CloudFS's half only.
+#
+#   mockcloud.py ROOT PORT [--bind ADDR]
+#
+# ROOT/onedrive, dropbox, gdrive, pcloud and box are the drives.  Plain
+# http (the module's -Test address).  Tokens: the device flow answers
+# "authorization_pending" once, then gives an access token valid for 130 s
+# and a refresh token; every renewal gives a new access token and a NEW
+# refresh token, the old one refused from then on (as Box and Microsoft
+# do).  GET /mock/expire makes every access token refused once (a 401),
+# to prove renewal; GET /mock/stats says what happened.  OneDrive listings
+# are paged five at a time (@odata.nextLink), downloads redirected (302).
+
+import email.utils
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = None
+LOCK = threading.Lock()
+ACCESS = {}          # token -> expiry time
+REFRESH = set()      # refresh tokens still good
+DEVICE = {}          # device_code -> polls so far
+DOWNLOADS = {}       # one-time download id -> local path
+GIDS = {}            # google id -> local path
+BUSY = [0]          # the next requests answered 429 (GET /mock/busy?n=)
+STATS = {"busy": 0, "renewals": 0, "refused_refresh": 0, "401": 0, "redirects": 0, "requests": 0}
+PAGE = 5
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def new_tokens():
+    a = "AT-" + secrets.token_hex(8)
+    r = "RT-" + secrets.token_hex(8)
+    ACCESS[a] = time.time() + 130
+    REFRESH.add(r)
+    return {"token_type": "Bearer", "access_token": a, "refresh_token": r, "expires_in": 130,
+            "scope": "x"}
+
+
+def gid_of(path):
+    for k, v in GIDS.items():
+        if v == path:
+            return k
+    k = "g" + hashlib.sha1(path.encode()).hexdigest()[:16]
+    GIDS[k] = path
+    return k
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s\n" % (fmt % args))
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        data = b""
+        while len(data) < n:
+            c = self.rfile.read(min(65536, n - len(data)))
+            if not c:
+                break
+            data += c
+        return data
+
+    def send(self, code, data=b"", ctype="application/json", extra=None):
+        if isinstance(data, (dict, list)):
+            data = json.dumps(data).encode()
+        self.send_response(code)
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        if data:
+            self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if data and self.command != "HEAD":
+            self.wfile.write(data)
+
+    def authorised(self):
+        with LOCK:
+            busy = BUSY[0] > 0
+            if busy:
+                BUSY[0] -= 1
+                STATS["busy"] += 1
+        if busy:
+            self.send(429, {"error": "too many requests"}, extra={"Retry-After": "1"})
+            return False
+        h = self.headers.get("Authorization", "")
+        tok = h[7:] if h.startswith("Bearer ") else ""
+        with LOCK:
+            ok = tok in ACCESS and ACCESS[tok] > time.time()
+        if not ok:
+            STATS["401"] += 1
+            self.send(401, {"error": {"code": "InvalidAuthenticationToken"}})
+        return ok
+
+    # --- OAuth ---------------------------------------------------------------
+    def token(self, form):
+        g = form.get("grant_type", [""])[0]
+        with LOCK:
+            if g.endswith("device_code"):
+                dc = form.get("device_code", [""])[0]
+                if dc not in DEVICE:
+                    return self.send(400, {"error": "expired_token"})
+                DEVICE[dc] += 1
+                if DEVICE[dc] < 2:
+                    return self.send(400, {"error": "authorization_pending"})
+                del DEVICE[dc]
+                return self.send(200, new_tokens())
+            if g == "refresh_token":
+                rt = form.get("refresh_token", [""])[0]
+                if rt not in REFRESH:
+                    STATS["refused_refresh"] += 1
+                    return self.send(400, {"error": "invalid_grant"})
+                REFRESH.discard(rt)
+                STATS["renewals"] += 1
+                return self.send(200, new_tokens())
+            if g == "authorization_code":
+                return self.send(200, new_tokens())
+        return self.send(400, {"error": "unsupported_grant_type"})
+
+    def do_POST(self):
+        STATS["requests"] += 1
+        u = urllib.parse.urlsplit(self.path)
+        data = self.body()
+        if u.path in ("/common/oauth2/v2.0/token", "/oauth2/token", "/token"):
+            return self.token(urllib.parse.parse_qs(data.decode()))
+        if u.path == "/common/oauth2/v2.0/devicecode":
+            dc = secrets.token_hex(8)
+            with LOCK:
+                DEVICE[dc] = 0
+            return self.send(200, {"device_code": dc, "user_code": "MOCK-CODE",
+                                   "verification_uri": "https://microsoft.com/devicelogin",
+                                   "expires_in": 900, "interval": 1})
+        if not self.authorised():
+            return
+        if u.path.startswith("/2/"):
+            return self.dropbox(u.path, data)
+        if u.path.startswith("/v1.0/"):
+            return self.onedrive("POST", u, data)
+        if u.path.startswith("/upload/drive/v3/files") or u.path.startswith("/drive/v3/files"):
+            return self.gdrive("POST", u, data)
+        if u.path.startswith("/2.0/") or u.path.startswith("/api/2.0/"):
+            return self.box("POST", u, data)
+        self.send(404, {"error": "no such call"})
+
+    def do_GET(self):
+        STATS["requests"] += 1
+        u = urllib.parse.urlsplit(self.path)
+        if u.path == "/mock/expire":
+            with LOCK:
+                ACCESS.clear()
+            return self.send(200, {"ok": True})
+        if u.path == "/mock/busy":
+            with LOCK:
+                BUSY[0] = int(urllib.parse.parse_qs(u.query).get("n", ["1"])[0])
+            return self.send(200, {"ok": True})
+        if u.path == "/mock/grant":
+            with LOCK:
+                return self.send(200, new_tokens())
+        if u.path == "/mock/stats":
+            return self.send(200, STATS)
+        if u.path.startswith("/pcdl/"):
+            with LOCK:
+                p = DOWNLOADS.pop(u.path[6:], None)
+            if p is None or not os.path.isfile(p):
+                return self.send(404, {"error": "gone"})
+            return self.file(p)
+        if u.path.startswith("/mockdl/"):
+            with LOCK:
+                p = DOWNLOADS.pop(u.path[8:], None)
+            if p is None or not os.path.isfile(p):
+                return self.send(404, {"error": "gone"})
+            return self.file(p)
+        if not self.authorised():
+            return
+        if u.path.startswith("/v1.0/"):
+            return self.onedrive("GET", u, b"")
+        if u.path.startswith("/drive/v3/"):
+            return self.gdrive("GET", u, b"")
+        if u.path.startswith("/2.0/"):
+            return self.box("GET", u, b"")
+        return self.pcloud("GET", u, b"")
+
+    def do_PUT(self):
+        STATS["requests"] += 1
+        u = urllib.parse.urlsplit(self.path)
+        data = self.body()
+        if not self.authorised():
+            return
+        if u.path.startswith("/2.0/"):
+            return self.box("PUT", u, data)
+        if u.path == "/uploadfile":
+            return self.pcloud("PUT", u, data)
+        return self.onedrive("PUT", u, data)
+
+    def do_PATCH(self):
+        STATS["requests"] += 1
+        u = urllib.parse.urlsplit(self.path)
+        data = self.body()
+        if not self.authorised():
+            return
+        if u.path.startswith("/v1.0/"):
+            return self.onedrive("PATCH", u, data)
+        return self.gdrive("PATCH", u, data)
+
+    def do_DELETE(self):
+        STATS["requests"] += 1
+        u = urllib.parse.urlsplit(self.path)
+        self.body()
+        if not self.authorised():
+            return
+        if u.path.startswith("/2.0/"):
+            return self.box("DELETE", u, b"")
+        return self.onedrive("DELETE", u, b"")
+
+    def file(self, p):
+        with open(p, "rb") as f:
+            data = f.read()
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            a, _, b = rng[6:].partition("-")
+            a = int(a)
+            b = min(int(b) if b else len(data) - 1, len(data) - 1)
+            if a >= len(data):
+                return self.send(416, b"", "application/octet-stream")
+            return self.send(206, data[a:b + 1], "application/octet-stream",
+                             {"Content-Range": "bytes %d-%d/%d" % (a, b, len(data))})
+        self.send(200, data, "application/octet-stream")
+
+    # --- OneDrive (Microsoft Graph) -------------------------------------------
+    def od_local(self, p):
+        p = urllib.parse.unquote(p)
+        parts = [x for x in p.split("/") if x]
+        if ".." in parts:
+            return None
+        return os.path.join(ROOT, "onedrive", *parts)
+
+    def od_item(self, full, name=None):
+        st = os.stat(full)
+        it = {"id": hashlib.sha1(full.encode()).hexdigest()[:12],
+              "name": name or os.path.basename(full),
+              "lastModifiedDateTime": iso(st.st_mtime), "eTag": '"e%x"' % st.st_mtime_ns,
+              "size": st.st_size if os.path.isfile(full) else 0}
+        if os.path.isdir(full):
+            it["folder"] = {"childCount": len(os.listdir(full))}
+        else:
+            it["cTag"] = '"c%x-%x"' % (st.st_mtime_ns, st.st_size)
+            it["file"] = {"mimeType": "application/octet-stream"}
+        return it
+
+    def onedrive(self, method, u, data):
+        path = u.path[len("/v1.0"):]
+        q = urllib.parse.parse_qs(u.query)
+        if path == "/me/drive":
+            du = shutil.disk_usage(ROOT)
+            return self.send(200, {"quota": {"total": du.total, "used": du.total - du.free,
+                                             "remaining": du.free}})
+        # /me/drive/root[:/a/b:][/children|/content]
+        if not path.startswith("/me/drive/root"):
+            return self.send(404, {"error": {"code": "itemNotFound"}})
+        rest = path[len("/me/drive/root"):]
+        item, tail = "", rest
+        if rest.startswith(":"):
+            end = rest.find(":", 1)
+            item, tail = rest[1:end], rest[end + 1:]
+        full = self.od_local(item)
+        if full is None:
+            return self.send(400, {"error": {"code": "invalidRequest"}})
+        if tail == "/children" and method == "GET":
+            if not os.path.isdir(full):
+                return self.send(404, {"error": {"code": "itemNotFound"}})
+            names = sorted(os.listdir(full))
+            skip = int(q.get("$skiptoken", ["0"])[0])
+            page = names[skip:skip + PAGE]
+            out = {"value": [self.od_item(os.path.join(full, n)) for n in page]}
+            if skip + PAGE < len(names):
+                out["@odata.nextLink"] = "http://%s%s?$skiptoken=%d" % (
+                    self.headers.get("Host"), u.path, skip + PAGE)
+            return self.send(200, out)
+        if tail == "/children" and method == "POST":
+            req = json.loads(data or b"{}")
+            new = os.path.join(full, req.get("name", ""))
+            if os.path.exists(new):
+                return self.send(409, {"error": {"code": "nameAlreadyExists"}})
+            if not os.path.isdir(full):
+                return self.send(404, {"error": {"code": "itemNotFound"}})
+            os.mkdir(new)
+            return self.send(201, self.od_item(new))
+        if tail == "/content" and method == "GET":
+            if not os.path.isfile(full):
+                return self.send(404, {"error": {"code": "itemNotFound"}})
+            k = secrets.token_hex(8)
+            with LOCK:
+                DOWNLOADS[k] = full
+            STATS["redirects"] += 1
+            return self.send(302, b"", extra={"Location": "http://%s/mockdl/%s" %
+                                              (self.headers.get("Host"), k)})
+        if tail == "/content" and method == "PUT":
+            if not os.path.isdir(os.path.dirname(full)):
+                return self.send(404, {"error": {"code": "itemNotFound"}})
+            existed = os.path.exists(full)
+            with open(full + ".tmp", "wb") as f:
+                f.write(data)
+            os.replace(full + ".tmp", full)
+            return self.send(200 if existed else 201, self.od_item(full))
+        if tail == "" and method == "GET":
+            if not os.path.exists(full):
+                return self.send(404, {"error": {"code": "itemNotFound"}})
+            return self.send(200, self.od_item(full))
+        if tail == "" and method == "DELETE":
+            if not os.path.exists(full):
+                return self.send(404, {"error": {"code": "itemNotFound"}})
+            shutil.rmtree(full) if os.path.isdir(full) else os.remove(full)
+            return self.send(204)
+        if tail == "" and method == "PATCH":
+            req = json.loads(data or b"{}")
+            parent = os.path.dirname(full)
+            pr = req.get("parentReference", {}).get("path")
+            if pr is not None:
+                parent = self.od_local(pr.split(":", 1)[1] if ":" in pr else "")
+            new = os.path.join(parent, req.get("name", os.path.basename(full)))
+            if not os.path.exists(full):
+                return self.send(404, {"error": {"code": "itemNotFound"}})
+            if os.path.exists(new):
+                return self.send(409, {"error": {"code": "nameAlreadyExists"}})
+            os.rename(full, new)
+            return self.send(200, self.od_item(new))
+        return self.send(400, {"error": {"code": "invalidRequest"}})
+
+    # --- Dropbox ---------------------------------------------------------------
+    def db_local(self, p):
+        parts = [x for x in p.split("/") if x]
+        if ".." in parts:
+            return None
+        return os.path.join(ROOT, "dropbox", *parts)
+
+    def db_meta(self, full):
+        st = os.stat(full)
+        if os.path.isdir(full):
+            return {".tag": "folder", "name": os.path.basename(full), "id": "id:" + full[-8:]}
+        return {".tag": "file", "name": os.path.basename(full), "id": "id:" + full[-8:],
+                "size": st.st_size, "server_modified": iso(st.st_mtime),
+                "rev": "%x" % st.st_mtime_ns}
+
+    def db_err(self, summary):
+        return self.send(409, {"error_summary": summary, "error": {}})
+
+    def dropbox(self, path, data):
+        arg = self.headers.get("Dropbox-API-Arg")
+        req = json.loads(arg) if arg else json.loads(data or b"null")
+        if path == "/2/users/get_space_usage":
+            du = shutil.disk_usage(ROOT)
+            return self.send(200, {"used": du.total - du.free,
+                                   "allocation": {".tag": "individual", "allocated": du.total}})
+        if path == "/2/files/list_folder":
+            full = self.db_local(req["path"])
+            if full is None or not os.path.isdir(full):
+                return self.db_err("path/not_found/..")
+            ents = [self.db_meta(os.path.join(full, n)) for n in sorted(os.listdir(full))]
+            return self.send(200, {"entries": ents, "cursor": "C", "has_more": False})
+        if path == "/2/files/download":
+            full = self.db_local(req["path"])
+            if full is None or not os.path.isfile(full):
+                return self.db_err("path/not_found/..")
+            return self.file(full)
+        if path == "/2/files/upload":
+            full = self.db_local(req["path"])
+            if full is None or not os.path.isdir(os.path.dirname(full)):
+                return self.db_err("path/not_found/..")
+            with open(full + ".tmp", "wb") as f:
+                f.write(data)
+            os.replace(full + ".tmp", full)
+            m = self.db_meta(full)
+            del m[".tag"]
+            return self.send(200, m)
+        if path == "/2/files/create_folder_v2":
+            full = self.db_local(req["path"])
+            if os.path.exists(full):
+                return self.db_err("path/conflict/folder/..")
+            if not os.path.isdir(os.path.dirname(full)):
+                return self.db_err("path/not_found/..")
+            os.mkdir(full)
+            return self.send(200, {"metadata": {"name": os.path.basename(full), "id": "id:x"}})
+        if path == "/2/files/delete_v2":
+            full = self.db_local(req["path"])
+            if not os.path.exists(full):
+                return self.db_err("path_lookup/not_found/..")
+            m = self.db_meta(full)
+            shutil.rmtree(full) if os.path.isdir(full) else os.remove(full)
+            return self.send(200, {"metadata": m})
+        if path == "/2/files/move_v2":
+            a, b = self.db_local(req["from_path"]), self.db_local(req["to_path"])
+            if not os.path.exists(a):
+                return self.db_err("from_lookup/not_found/..")
+            if os.path.exists(b):
+                return self.db_err("to/conflict/file/..")
+            os.rename(a, b)
+            return self.send(200, {"metadata": self.db_meta(b)})
+        return self.send(400, {"error_summary": "unknown call"})
+
+    # --- Google Drive ------------------------------------------------------------
+    def g_root(self):
+        r = os.path.join(ROOT, "gdrive")
+        GIDS["root"] = r
+        return r
+
+    def g_meta(self, full):
+        st = os.stat(full)
+        m = {"id": gid_of(full), "name": os.path.basename(full), "modifiedTime": iso(st.st_mtime),
+             "version": str(st.st_mtime_ns)}
+        if os.path.isdir(full):
+            m["mimeType"] = "application/vnd.google-apps.folder"
+        else:
+            m["mimeType"] = "application/octet-stream"
+            m["size"] = str(st.st_size)
+            m["md5Checksum"] = hashlib.md5(open(full, "rb").read()).hexdigest()
+        return m
+
+    def gdrive(self, method, u, data):
+        self.g_root()
+        q = urllib.parse.parse_qs(u.query)
+        path = u.path
+        if path == "/drive/v3/about":
+            du = shutil.disk_usage(ROOT)
+            return self.send(200, {"storageQuota": {"limit": str(du.total),
+                                                    "usage": str(du.total - du.free)}})
+        if path == "/drive/v3/files" and method == "GET":
+            query = q.get("q", [""])[0]
+            pid = query.split("'")[1] if "'" in query else "root"
+            parent = GIDS.get(pid)
+            if parent is None or not os.path.isdir(parent):
+                return self.send(404, {"error": {"code": 404}})
+            return self.send(200, {"files": [self.g_meta(os.path.join(parent, n))
+                                             for n in sorted(os.listdir(parent))]})
+        if path == "/drive/v3/files" and method == "POST":
+            req = json.loads(data)
+            parent = GIDS.get(req["parents"][0])
+            new = os.path.join(parent, req["name"])
+            os.mkdir(new)
+            return self.send(200, self.g_meta(new))
+        if path.startswith("/drive/v3/files/") and method == "GET":
+            full = GIDS.get(path.rsplit("/", 1)[1])
+            if full is None or not os.path.isfile(full):
+                return self.send(404, {"error": {"code": 404}})
+            return self.file(full)
+        if path.startswith("/drive/v3/files/") and method == "PATCH":
+            full = GIDS.get(path.rsplit("/", 1)[1])
+            if full is None or not os.path.exists(full):
+                return self.send(404, {"error": {"code": 404}})
+            req = json.loads(data or b"{}")
+            if req.get("trashed"):
+                shutil.rmtree(full) if os.path.isdir(full) else os.remove(full)
+                return self.send(200, {"id": path.rsplit("/", 1)[1]})
+            parent = os.path.dirname(full)
+            if "addParents" in q:
+                parent = GIDS[q["addParents"][0]]
+            new = os.path.join(parent, req.get("name", os.path.basename(full)))
+            os.rename(full, new)
+            GIDS[path.rsplit("/", 1)[1]] = new
+            return self.send(200, self.g_meta(new))
+        if path == "/upload/drive/v3/files" and method == "POST":
+            boundary = self.headers.get("Content-Type", "").split("boundary=")[1].encode()
+            parts = data.split(b"--" + boundary)
+            meta = json.loads(parts[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0])
+            content = parts[2].split(b"\r\n\r\n", 1)[1][:-2]
+            parent = GIDS.get(meta["parents"][0])
+            new = os.path.join(parent, meta["name"])
+            with open(new, "wb") as f:
+                f.write(content)
+            return self.send(200, self.g_meta(new))
+        if path.startswith("/upload/drive/v3/files/") and method == "PATCH":
+            full = GIDS.get(path.rsplit("/", 1)[1])
+            with open(full, "wb") as f:
+                f.write(data)
+            return self.send(200, self.g_meta(full))
+        return self.send(400, {"error": {"code": 400}})
+
+
+def _pc_local(p):
+    parts = [x for x in p.split("/") if x]
+    if ".." in parts:
+        return None
+    return os.path.join(ROOT, "pcloud", *parts)
+
+
+def _pc_meta(full):
+    st = os.stat(full)
+    m = {"name": os.path.basename(full) or "/", "isfolder": os.path.isdir(full),
+         "modified": email.utils.formatdate(st.st_mtime, usegmt=False).replace("-0000", "+0000")}
+    if os.path.isdir(full):
+        m["folderid"] = st.st_ino
+    else:
+        m.update(fileid=st.st_ino, size=st.st_size, hash=st.st_mtime_ns,
+                 contenttype="application/octet-stream")
+    return m
+
+
+def _pcloud(self, method, u, data):
+    """pCloud: every answer 200 with "result"."""
+    q = urllib.parse.parse_qs(u.query)
+    arg = lambda k: q.get(k, [""])[0]
+    err = lambda n: self.send(200, {"result": n, "error": "mock error %d" % n})
+    if u.path == "/userinfo":
+        du = shutil.disk_usage(ROOT)
+        return self.send(200, {"result": 0, "quota": du.total, "usedquota": du.total - du.free})
+    if u.path == "/listfolder":
+        full = _pc_local(arg("path"))
+        if full is None or not os.path.isdir(full):
+            return err(2005)
+        meta = _pc_meta(full)
+        meta["contents"] = [_pc_meta(os.path.join(full, n)) for n in sorted(os.listdir(full))]
+        return self.send(200, {"result": 0, "metadata": meta})
+    if u.path == "/getfilelink":
+        full = _pc_local(arg("path"))
+        if full is None or not os.path.isfile(full):
+            return err(2009)
+        k = secrets.token_hex(8)
+        with LOCK:
+            DOWNLOADS[k] = full
+        STATS["redirects"] += 1
+        return self.send(200, {"result": 0, "path": "/pcdl/" + k, "hosts": [self.headers.get("Host")]})
+    if u.path == "/uploadfile" and method == "PUT":
+        parent = _pc_local(arg("path"))
+        if parent is None or not os.path.isdir(parent):
+            return err(2005)
+        full = os.path.join(parent, arg("filename"))
+        with open(full + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(full + ".tmp", full)
+        return self.send(200, {"result": 0, "metadata": [_pc_meta(full)], "fileids": [1]})
+    if u.path == "/createfolder":
+        full = _pc_local(arg("path"))
+        if os.path.exists(full):
+            return err(2004)
+        if not os.path.isdir(os.path.dirname(full)):
+            return err(2002)
+        os.mkdir(full)
+        return self.send(200, {"result": 0, "metadata": _pc_meta(full)})
+    if u.path in ("/deletefile", "/deletefolderrecursive"):
+        full = _pc_local(arg("path"))
+        if full is None or not os.path.exists(full):
+            return err(2009 if u.path == "/deletefile" else 2005)
+        shutil.rmtree(full) if os.path.isdir(full) else os.remove(full)
+        return self.send(200, {"result": 0})
+    if u.path in ("/renamefile", "/renamefolder"):
+        a, b = _pc_local(arg("path")), _pc_local(arg("topath"))
+        if a is None or not os.path.exists(a):
+            return err(2009)
+        if os.path.exists(b):
+            return err(2004)
+        os.rename(a, b)
+        return self.send(200, {"result": 0, "metadata": _pc_meta(b)})
+    return err(1000 if not u.path else 2000)
+
+
+BIDS = {}
+
+
+def _bid(full):
+    for k, v in BIDS.items():
+        if v == full:
+            return k
+    k = str(100000 + len(BIDS))
+    BIDS[k] = full
+    return k
+
+
+def _box_meta(full):
+    st = os.stat(full)
+    m = {"type": "folder" if os.path.isdir(full) else "file", "id": _bid(full),
+         "name": os.path.basename(full), "modified_at": iso(st.st_mtime), "etag": str(st.st_mtime_ns)}
+    if not os.path.isdir(full):
+        m.update(size=st.st_size, content_modified_at=iso(st.st_mtime),
+                 sha1=hashlib.sha1(open(full, "rb").read()).hexdigest())
+    return m
+
+
+def _box(self, method, u, data):
+    BIDS["0"] = os.path.join(ROOT, "box")
+    q = urllib.parse.parse_qs(u.query)
+    parts = [x for x in u.path.split("/") if x]
+    berr = lambda st, code: self.send(st, {"type": "error", "status": st, "code": code})
+    if u.path == "/2.0/users/me":
+        du = shutil.disk_usage(ROOT)
+        return self.send(200, {"space_amount": du.total, "space_used": du.total - du.free})
+    if parts[:2] == ["2.0", "folders"] and len(parts) == 4 and parts[3] == "items":
+        full = BIDS.get(parts[2])
+        if full is None or not os.path.isdir(full):
+            return berr(404, "not_found")
+        names = sorted(os.listdir(full))
+        off, lim = int(q.get("offset", ["0"])[0]), min(int(q.get("limit", ["100"])[0]), 3)
+        return self.send(200, {"total_count": len(names), "offset": off, "limit": lim,
+                               "entries": [_box_meta(os.path.join(full, n))
+                                           for n in names[off:off + lim]]})
+    if parts[:2] == ["2.0", "files"] and len(parts) == 4 and parts[3] == "content" and method == "GET":
+        full = BIDS.get(parts[2])
+        if full is None or not os.path.isfile(full):
+            return berr(404, "not_found")
+        k = secrets.token_hex(8)
+        with LOCK:
+            DOWNLOADS[k] = full
+        STATS["redirects"] += 1
+        return self.send(302, b"", extra={"Location": "http://%s/mockdl/%s" % (self.headers.get("Host"), k)})
+    if parts[:3] == ["api", "2.0", "files"] and method == "POST":
+        boundary = self.headers.get("Content-Type", "").split("boundary=")[1].encode()
+        segs = data.split(b"--" + boundary)
+        attrs = json.loads(segs[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0])
+        content = segs[2].split(b"\r\n\r\n", 1)[1][:-2]
+        if len(parts) == 5:                      # a new version of files/{id}
+            full = BIDS.get(parts[3])
+            if full is None:
+                return berr(404, "not_found")
+        else:
+            parent = BIDS.get(attrs["parent"]["id"])
+            full = os.path.join(parent, attrs["name"])
+            if os.path.exists(full):
+                return berr(409, "item_name_in_use")
+        with open(full, "wb") as f:
+            f.write(content)
+        return self.send(201, {"total_count": 1, "entries": [_box_meta(full)]})
+    if u.path == "/2.0/folders" and method == "POST":
+        req = json.loads(data)
+        parent = BIDS.get(req["parent"]["id"])
+        full = os.path.join(parent, req["name"])
+        if os.path.exists(full):
+            return berr(409, "item_name_in_use")
+        os.mkdir(full)
+        return self.send(201, _box_meta(full))
+    if parts[:2] in (["2.0", "files"], ["2.0", "folders"]) and len(parts) == 3:
+        full = BIDS.get(parts[2])
+        if full is None or not os.path.exists(full):
+            return berr(404, "not_found")
+        if method == "DELETE":
+            shutil.rmtree(full) if os.path.isdir(full) else os.remove(full)
+            return self.send(204)
+        if method == "PUT":
+            req = json.loads(data)
+            parent = BIDS.get(req.get("parent", {}).get("id"), os.path.dirname(full))
+            new = os.path.join(parent, req.get("name", os.path.basename(full)))
+            if os.path.exists(new):
+                return berr(409, "item_name_in_use")
+            os.rename(full, new)
+            BIDS[parts[2]] = new
+            return self.send(200, _box_meta(new))
+    return berr(400, "bad_request")
+
+
+H.pcloud = _pcloud
+H.box = _box
+
+
+def main():
+    global ROOT
+    args = sys.argv[1:]
+    bind = "0.0.0.0"
+    if "--bind" in args:
+        i = args.index("--bind")
+        bind = args[i + 1]
+        del args[i:i + 2]
+    ROOT = os.path.abspath(args[0])
+    for d in ("onedrive", "dropbox", "gdrive", "pcloud", "box"):
+        os.makedirs(os.path.join(ROOT, d), exist_ok=True)
+    srv = ThreadingHTTPServer((bind, int(args[1])), H)
+    srv.daemon_threads = True
+    sys.stderr.write("mockcloud: %s on http://%s:%s/\n" % (ROOT, bind, args[1]))
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
