@@ -202,6 +202,30 @@ static void test_settings(void)
   check(gov_step(&c, 100, GOV_CUSTOM, 100) == 4, "the heat cap is below Min: heat wins");
 }
 
+/* The low-battery cap (gov_power). */
+static void test_power(void)
+{
+  gov_power_t   p = { false };
+  gov_cluster_t b, l;
+
+  gov_init(&b, big, 8, 1800000);
+  gov_init(&l, little, 6, 1416000);
+  check(b.khz[gov_power_cap(&b)] == 1008000 && l.khz[gov_power_cap(&l)] == 1008000,
+        "the held-down point is 1008 MHz on both clusters");
+  check(!gov_power(&p, -1, -1), "no battery readings: never held down");
+  check(!gov_power(&p, 50, 3900), "half charged: not held down");
+  check(!gov_power(&p, 11, 3700), "11%: not yet");
+  check(gov_power(&p, 10, 3700), "10%: held down");
+  check(gov_power(&p, 15, 3700), "15%: still held (hysteresis)");
+  check(gov_power(&p, 20, 3600), "20% but the cell under 3650 mV: still held");
+  check(!gov_power(&p, 20, 3650), "20% and 3650 mV: free again");
+  check(gov_power(&p, 60, 3440), "a sagging cell (3440 mV) with a wrong gauge: held down");
+  check(gov_power(&p, -1, 3600), "the gauge not known, 3600 mV: still held");
+  check(!gov_power(&p, -1, 3700), "the gauge not known, 3700 mV: free");
+  check(gov_power(&p, 0, -1), "0% (the board on 28/11, 3.5 V): held down");
+  check(gov_power(&p, -1, -1), "no readings at all while held: stays held");
+}
+
 int main(void)
 {
   test_pll();
@@ -209,6 +233,7 @@ int main(void)
   test_thermal();
   test_share();
   test_settings();
+  test_power();
   printf("govtest: %u checks, %u failed\n", checks, failed);
   return failed != 0;
 }
