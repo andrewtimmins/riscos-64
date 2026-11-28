@@ -48,6 +48,7 @@
 #include "sd.h"
 #include "sdcard.h"
 #include "stdio.h"
+#include "stdlib.h"
 #include "string.h"
 
 /* The IDMAC's memory: a page of descriptors and a bounce buffer of 1 MB
@@ -352,6 +353,7 @@ static uint64_t sectors_from_csd(const uint32_t *csd)
 }
 
 static void recover(bool multi);
+static void dma_stop(void);
 static _kernel_oserror *transfer(uint64_t sector, uint32_t count, uint32_t *buffer, bool write);
 static _kernel_oserror *move(uint64_t sector, uint32_t count, uint8_t *at, bool write);
 static _kernel_oserror *pio_move(uint64_t sector, uint32_t count, uint8_t *at, bool write);
@@ -424,6 +426,7 @@ static const char *high_speed(void)
 
   if (short_read(CMD_SWITCH_FUNC, 0x00FFFFF1u, false, st, 64) != NULL)
     return "default speed (CMD6 not answered)";
+  card.group1_support = (uint16_t)(((unsigned)b[12] << 8) | b[13]);
   /* Status bits 415:400 support of group 1, MSB first: byte 13 bit 1 is
    * function 1 (high speed). */
   if ((b[13] & 0x02u) == 0)
@@ -443,11 +446,290 @@ static const char *high_speed(void)
   return card_clock >= 50000000u ? "high speed" : "high speed (the controller's clock limits it)";
 }
 
-static _kernel_oserror *identify(void)
+/* --- SD UHS-I (Doc.Plans.SDUHS) -------------------------------------------
+ *
+ * Off unless c.sd sets dwmmc_uhs_want from the boot arguments.  The card is
+ * asked at ACMD41 whether it may go to 1.8 V (S18R); if it says yes (S18A)
+ * the switch is CMD11 with the controller's volt_switch bit, the card's
+ * clock stopped, the HAL's HAL_StorageControl moving the rail and the I/O
+ * domain to 1.8 V, 10 ms, the clock on again and the card letting DAT0 go
+ * high.  After identification, CMD6 group 1 picks SDR25, SDR50 or SDR104,
+ * the HAL sets clk_sdmmc to twice the card's rate (the controller's divider
+ * 0), the sample point is found by CMD19 at each of the clock generator's
+ * phases, and the first 1 MB of the card is read and compared with what
+ * was read at 25 MHz before.  Anything that fails: the card's power is
+ * cycled by the HAL (signalling back at 3.3 V) and it is brought up again
+ * exactly as without UHS, at high speed.  Every step is printed. */
+
+#define HAL_ENTRY_STORAGE_CONTROL 146
+#define SDCTL_QUERY   0u
+#define SDCTL_READ    1u
+#define SDCTL_VOLTAGE 2u
+#define SDCTL_POWER   3u
+#define SDCTL_CLOCK   4u
+#define SDCTL_PHASE   5u
+#define SDCTL_CAN_VOLTAGE 1u
+#define SDCTL_CAN_POWER   2u
+#define SDCTL_PHASE_DRIVE (1u << 16)
+
+int dwmmc_uhs_want;                      /* DWMMC_UHS_*, from c.sd */
+static uint32_t uhs_can;                 /* HAL_SDCTL_CAN_* for the slot */
+static char     uhs_state[200] = "UHS-I not tried (off)";
+static char     tune_map[48];
+static uint32_t sample_phase = 0xFFFFFFFFu, drive_phase = 0xFFFFFFFFu;
+static uint32_t clk_sdmmc;               /* the HAL's input clock, Hz */
+static uint32_t boot_clk_sdmmc, boot_sample, boot_drive;  /* as found, for the fallback */
+static bool     uhs_switching;           /* CMD11 was sent: a failure needs the power cycled */
+
+static long hal_sdctl(uint32_t reason, uintptr_t arg, uint32_t *out)
+{
+#ifdef DWMMC_HOST_TEST
+  (void)reason;
+  (void)arg;
+  (void)out;
+  return 0;
+#else
+  long r = 0;
+  if (_swix(OS_Hardware, _INR(0, 3) | _INR(8, 9) | _OUT(0), 0L, (long)reason, (long)arg, out,
+            0L, (long)HAL_ENTRY_STORAGE_CONTROL, &r) != NULL)
+    return 0;
+  return r;
+#endif
+}
+
+static const char *const mode_names[5] = { "off", "dry run", "SDR25", "SDR50", "SDR104" };
+static const char *const bus_names[4] = { "default speed", "high speed (SDR25)", "SDR50", "SDR104" };
+
+/* The rails and the clock generator as the HAL reads them, one line. */
+static void uhs_readback(const char *when)
+{
+  uint32_t v[8] = { 0 };
+  long     r = hal_sdctl(SDCTL_READ, 0, v);
+
+  if (r == 0)
+    return;
+  printf("SD UHS: %s: vcc_sdio %u mV (LDO4 &%02X, LDO_EN &%02X)%s, GRF_IO_VSEL &%04X (sdmmc "
+         "%s), drive phase &%03X, sample phase &%03X (CRU_SDMMC_CON0/1), clk_sdmmc %u kHz "
+         "(CLKSEL16 &%04X), card power pin %s%s\n", when, (unsigned)v[0], (unsigned)(v[1] & 0xFFu),
+         (unsigned)((v[1] >> 8) & 0xFFu), r < 0 ? " (the PMIC did not answer)" : "",
+         (unsigned)(v[2] & 0xFFFFu), (v[2] & 4u) != 0 ? "1.8 V" : "3.3 V",
+         (unsigned)((v[3] >> 1) & 0x7FFu), (unsigned)((v[4] >> 1) & 0x7FFu),
+         (unsigned)(v[6] / 1000u), (unsigned)(v[5] & 0xFFFFu), (v[7] & 1u) != 0 ? "high" : "low",
+         (v[7] & 2u) != 0 ? " (an output)" : " (NOT an output)");
+}
+
+/* CMD11 and the switch (the SD Physical Layer Simplified Specification
+ * 3.01, 4.2.4.2; the databook's volt_switch sequence). */
+static const char *voltage_switch(void)
+{
+  uint32_t st, r1;
+
+  wr(DW_RINTSTS, DW_INT_ALL);
+  wr(DW_CMDARG, 0);
+  wr(DW_CMD, DW_CMD_START | DW_CMD_USE_HOLD_REG | DW_CMD_INDEX(CMD_VOLTAGE_SWITCH) | R_48 |
+             DW_CMD_WAIT_PRVDATA | DW_CMD_VOLT_SWITCH);
+  if (!wait_for(DW_RINTSTS, DW_INT_CMD_DONE | DW_INT_VSI | DW_INT_RTO, true, WAIT_CS))
+    return "CMD11: no command done";
+  wait_centiseconds(1);
+  st = rd(DW_RINTSTS);
+  if ((st & DW_INT_CMD_ERRORS) != 0) {
+    printf("SD UHS: CMD11 RINTSTS &%04X\n", (unsigned)st);
+    return (st & DW_INT_RTO) != 0 ? "CMD11 not answered" : "CMD11 answered badly";
+  }
+  r1 = rd(DW_RESP0);
+  if ((r1 & 0xFFF80000u) != 0) {
+    printf("SD UHS: CMD11 R1 &%08X\n", (unsigned)r1);
+    return "CMD11 answered with an error";
+  }
+  if (!wait_for(DW_STATUS, DW_STATUS_CARD_BUSY, true, 2))
+    return "after CMD11 the card did not hold DAT0 low";
+  wr(DW_CLKENA, 0);
+  if (!controller_command(DW_CMD_UPDATE_CLOCK | DW_CMD_VOLT_SWITCH))
+    return "the clock would not stop for the switch";
+  if (hal_sdctl(SDCTL_VOLTAGE, 1800u, NULL) != 1)
+    return "the HAL could not set 1.8 V";
+  wr(DW_UHS_REG, rd(DW_UHS_REG) | DW_UHS_VOLT_18);
+  wait_centiseconds(2);                  /* 10-20 ms with the clock stopped; 5 ms is the rule */
+  wr(DW_RINTSTS, DW_INT_ALL);
+  wr(DW_CLKENA, DW_CLKENA_ENABLE);
+  if (!controller_command(DW_CMD_UPDATE_CLOCK | DW_CMD_VOLT_SWITCH))
+    return "the clock would not start after the switch";
+  (void)wait_for(DW_RINTSTS, DW_INT_VSI | DW_INT_CMD_DONE, true, 2);
+  st = rd(DW_RINTSTS);
+  if (!wait_for(DW_STATUS, DW_STATUS_CARD_BUSY, false, 2))
+    return "the card held DAT0 low after the switch";
+  wr(DW_RINTSTS, DW_INT_ALL);
+  printf("SD UHS: the card signals at 1.8 V (RINTSTS after the clock came back &%04X)\n",
+         (unsigned)st);
+  return NULL;
+}
+
+/* The SD 3.0 tuning block for four lines (the Physical Layer Simplified
+ * Specification's table). */
+static const uint8_t tuning_4bit[64] = {
+  0xFF, 0x0F, 0xFF, 0x00, 0xFF, 0xCC, 0xC3, 0xCC, 0xC3, 0x3C, 0xCC, 0xFF, 0xFE, 0xFF, 0xFE, 0xEF,
+  0xFF, 0xDF, 0xFF, 0xDD, 0xFF, 0xFB, 0xFF, 0xFB, 0xBF, 0xFF, 0x7F, 0xFF, 0x77, 0xF7, 0xBD, 0xEF,
+  0xFF, 0xF0, 0xFF, 0xF0, 0x0F, 0xFC, 0xCC, 0x3C, 0xCC, 0x33, 0xCC, 0xCF, 0xFF, 0xEF, 0xFF, 0xEE,
+  0xFF, 0xFD, 0xFF, 0xFD, 0xDF, 0xFF, 0xBF, 0xFF, 0xBB, 0xFF, 0xF7, 0xFF, 0xF7, 0x7F, 0x7B, 0xDE,
+};
+
+#define TUNE_POINTS 40u
+
+/* CMD19 at sample phases spread round the card's clock period: each 90
+ * degree step, and the delay line in steps within it (a delay step being
+ * about 60 ps), in order of phase.  The middle of the longest run of
+ * points that read the pattern back (round the circle) is kept. */
+static bool tune(void)
+{
+  static uint32_t got[16];
+  uint32_t        points[TUNE_POINTS];
+  bool            pass[TUNE_POINTS];
+  unsigned        n = 0, quarter_steps, step, best = 0, best_at = 0, passes = 0;
+  uint32_t        quarter_ps = card_clock != 0 ? (uint32_t)(250000000000ull / card_clock) : 2500u;
+
+  quarter_steps = quarter_ps / 60u;
+  if (quarter_steps > 255u)
+    quarter_steps = 255u;
+  step = quarter_steps / 8u > 0 ? quarter_steps / 8u : 1u;
+  for (unsigned deg = 0; deg < 4u; deg++)
+    for (unsigned d = 0; d < quarter_steps && n < TUNE_POINTS; d += step)
+      points[n++] = deg | (d << 2);
+  wr(DW_TMOUT, (0x100000u << 8) | 0xFFu); /* a missing block costs ~10 ms, not 170 */
+  for (unsigned i = 0; i < n; i++) {
+    (void)hal_sdctl(SDCTL_PHASE, points[i], NULL);
+    pass[i] = false;
+    for (unsigned t = 0; t < 2u; t++) {  /* twice: both must read the pattern */
+      memset(got, 0, sizeof got);
+      if (short_read(CMD_SEND_TUNING, 0, false, got, 64) != NULL ||
+          memcmp(got, tuning_4bit, 64) != 0)
+        break;
+      if (t == 1u)
+        pass[i] = true;
+    }
+    passes += pass[i] ? 1u : 0u;
+    if (i < sizeof tune_map - 1u)
+      tune_map[i] = pass[i] ? '+' : '.';
+  }
+  tune_map[n < sizeof tune_map - 1u ? n : sizeof tune_map - 1u] = 0;
+  wr(DW_TMOUT, 0xFFFFFFFFu);
+  if (passes == n) {                      /* every point: the middle of the period */
+    best = n;
+    best_at = n / 2u;
+  } else {
+    for (unsigned start = 0; start < n; start++) {
+      unsigned len = 0;
+      if (!pass[start] || pass[(start + n - 1u) % n])
+        continue;                         /* runs are counted from their first point */
+      while (len < n && pass[(start + len) % n])
+        len++;
+      if (len > best) {
+        best = len;
+        best_at = (start + len / 2u) % n;
+      }
+    }
+  }
+  printf("SD UHS: tuning at %u kHz: %u of %u phases read the pattern [%s] (a point every %u "
+         "delay steps in each 90 degrees)\n", (unsigned)(card_clock / 1000u), passes, n,
+         tune_map, step);
+  if (best == 0) {
+    printf("SD UHS: tuning: first 8 bytes read at the last point %08X %08X\n",
+           (unsigned)got[0], (unsigned)got[1]);
+    return false;
+  }
+  sample_phase = points[best_at];
+  (void)hal_sdctl(SDCTL_PHASE, sample_phase, NULL);
+  printf("SD UHS: tuning: sample phase %u degrees + %u delay steps (the middle of %u passing "
+         "points)\n", (unsigned)(sample_phase & 3u) * 90u, (unsigned)(sample_phase >> 2), best);
+  return true;
+}
+
+/* The bus speed (CMD6 group 1) once the card is at 1.8 V, the clock, the
+ * tuning and the 1 MB comparison.  NULL if it all worked. */
+#define PROOF_SECTORS 2048u
+
+static const char *uhs_speed(void)
+{
+  uint32_t  st[16];
+  uint8_t  *b = (uint8_t *)st;
+  unsigned  fn;
+  uint32_t  target, rate;
+  uint8_t  *before = NULL, *after = NULL;
+  const char *why = NULL;
+
+  if (short_read(CMD_SWITCH_FUNC, 0x00FFFFF0u, false, st, 64) != NULL)
+    return "CMD6 not answered at 1.8 V";
+  card.group1_support = (uint16_t)(((unsigned)b[12] << 8) | b[13]);
+  printf("SD UHS: CMD6 group 1 support &%04X (bit 1 SDR25, 2 SDR50, 3 SDR104, 4 DDR50)\n",
+         (unsigned)card.group1_support);
+  fn = dwmmc_uhs_want >= DWMMC_UHS_SDR104 && (b[13] & 0x08u) != 0 ? 3u
+     : dwmmc_uhs_want >= DWMMC_UHS_SDR50 && (b[13] & 0x04u) != 0 ? 2u : 1u;
+  /* The reference: 1 MB read at 25 MHz, SDR12, before anything faster. */
+  before = malloc(PROOF_SECTORS * 512u);
+  after = malloc(PROOF_SECTORS * 512u);
+  if (before == NULL || after == NULL) {
+    why = "no memory for the 1 MB comparison";
+    goto out;
+  }
+  if (pio_move(0, PROOF_SECTORS, before, false) != NULL) {
+    why = "the 1 MB read at 25 MHz, 1.8 V failed";
+    goto out;
+  }
+  if (short_read(CMD_SWITCH_FUNC, 0x80FFFFF0u | fn, false, st, 64) != NULL ||
+      (b[16] & 0x0Fu) != fn) {
+    why = "the CMD6 switch was refused";
+    goto out;
+  }
+  wait_centiseconds(1);
+  target = fn == 3u ? 150000000u : fn == 2u ? 100000000u : 50000000u;
+  if (fn >= 2u) {
+    wr(DW_CLKENA, 0);
+    if (!controller_command(DW_CMD_UPDATE_CLOCK)) {
+      why = "the clock would not stop to change";
+      goto out;
+    }
+    rate = (uint32_t)hal_sdctl(SDCTL_CLOCK, 2u * target, NULL);
+    if (rate == 0) {
+      why = "the HAL could not set clk_sdmmc";
+      goto out;
+    }
+    clk_sdmmc = rate;
+    ciu_clock = rate / DW_ROCKCHIP_CLKGEN_DIV;
+    /* Hold time: 90 degrees of drive phase, 180 at SDR104's rate
+     * (Linux dw_mmc-rockchip.c's reasoning; facts only). */
+    drive_phase = (fn == 3u ? 2u : 1u) | SDCTL_PHASE_DRIVE;
+    (void)hal_sdctl(SDCTL_PHASE, drive_phase, NULL);
+  }
+  if (set_clock(target) != NULL) {
+    why = "the card's clock would not change";
+    goto out;
+  }
+  card.bus_mode = (uint8_t)fn;
+  if (fn >= 2u && !tune()) {
+    why = "no sample phase read the tuning block";
+    goto out;
+  }
+  if (pio_move(0, PROOF_SECTORS, after, false) != NULL)
+    why = "the 1 MB read at the new speed failed";
+  else if (memcmp(before, after, PROOF_SECTORS * 512u) != 0)
+    why = "the 1 MB read at the new speed differs from the one at 25 MHz";
+  else if (dma_on && (move(0, PROOF_SECTORS, after, false) != NULL ||
+                      memcmp(before, after, PROOF_SECTORS * 512u) != 0))
+    why = "the 1 MB read by DMA at the new speed differs";
+  else
+    printf("SD UHS: 1 MB read at %u kHz matches the read at 25 MHz\n",
+           (unsigned)(card_clock / 1000u));
+out:
+  free(before);
+  free(after);
+  return why;
+}
+
+static _kernel_oserror *identify_at(int want)
 {
   _kernel_oserror *e;
   uint32_t         response[4] = { 0, 0, 0, 0 };
   unsigned         tries;
+  bool             s18r;
 
   memset(&card, 0, sizeof card);
 
@@ -458,9 +740,10 @@ static _kernel_oserror *identify(void)
   e = command(CMD_SEND_IF_COND, IF_COND_VOLTAGE | IF_COND_PATTERN, R_48, response);
   card.version2 = e == NULL && (response[0] & 0xFFu) == IF_COND_PATTERN;
 
+  s18r = want >= DWMMC_UHS_DRY && card.version2 && (uhs_can & SDCTL_CAN_VOLTAGE) != 0;
   for (tries = 0; tries < POWER_UP_TRIES; tries++) {
-    e = app_command(ACMD_SEND_OP_COND, OP_COND_VOLTAGE | (card.version2 ? OP_COND_HCS : 0u),
-                    R_48NC, response);
+    e = app_command(ACMD_SEND_OP_COND, OP_COND_VOLTAGE | (card.version2 ? OP_COND_HCS : 0u) |
+                    (s18r ? OP_COND_S18R : 0u), R_48NC, response);
     if (e != NULL)
       return tries == 0 ? &no_card : e;
     if ((response[0] & OP_COND_BUSY) != 0)
@@ -472,6 +755,31 @@ static _kernel_oserror *identify(void)
     return &no_card;
   }
   card.high_capacity = (response[0] & OP_COND_HCS) != 0;
+  if (s18r) {
+    bool s18a = (response[0] & OP_COND_S18R) != 0;
+    printf("SD UHS: ACMD41 asked for 1.8 V (S18R): the card says %s (OCR &%08X)\n",
+           s18a ? "yes (S18A)" : "no", (unsigned)response[0]);
+    if (want == DWMMC_UHS_DRY)
+      snprintf(uhs_state, sizeof uhs_state, "UHS-I dry run: ACMD41 with S18R: the card said %s "
+               "(OCR &%08X); nothing switched: %s", s18a ? "yes, S18A" : "no",
+               (unsigned)response[0], s18a ? "it would go on to CMD11 and 1.8 V" : "high speed");
+    if (want == DWMMC_UHS_DRY)
+      printf("SD UHS: dry run: %s\n", s18a ? "would send CMD11, stop the clock, set vcc_sdio "
+             "then GRF_IO_VSEL to 1.8 V, restart the clock; then CMD6 to the fastest of "
+             "SDR50/SDR104 asked, clk_sdmmc to twice the card's clock, CMD19 tuning, the 1 MB "
+             "comparison; carrying on at 3.3 V, high speed" : "nothing to do: high speed at 3.3 V");
+    else if (s18a) {
+      const char *why;
+      uhs_switching = true;
+      if ((why = voltage_switch()) != NULL) {
+        dwmmc_why = why;
+        return &failed;
+      }
+      card.v18 = true;
+    } else
+      snprintf(uhs_state, sizeof uhs_state, "UHS-I %s asked; the card said no to 1.8 V: high "
+               "speed at 3.3 V", mode_names[want]);
+  }
 
   if ((e = command(CMD_ALL_SEND_CID, 0, R_136, card.cid)) != NULL)
     return e;
@@ -494,9 +802,22 @@ static _kernel_oserror *identify(void)
     wr(DW_CTYPE, DW_CTYPE_4BIT);
   if ((e = set_clock(25000000u)) != NULL)
     return e;
-  {
+  if (card.v18) {
+    const char *why = uhs_speed();
+    if (why != NULL) {
+      dwmmc_why = why;
+      return &failed;
+    }
+    card.high_speed = true;
+    snprintf(uhs_state, sizeof uhs_state, "UHS-I: %s at 1.8 V, card clock %u kHz (clk_sdmmc "
+             "%u kHz), asked for %s", bus_names[card.bus_mode], (unsigned)(card_clock / 1000u),
+             (unsigned)(clk_sdmmc / 1000u), mode_names[want]);
+    printf("SD UHS: %s\n", uhs_state);
+    uhs_readback("in use");
+  } else {
     const char *why = high_speed();
     card.high_speed = strncmp(why, "high speed", 10) == 0;
+    card.bus_mode = card.high_speed ? 1u : 0u;
     printf("SD: DesignWare MMC: %s, %u kHz\n", why, (unsigned)(card_clock / 1000u));
   }
 #ifndef DWMMC_HOST_TEST
@@ -541,6 +862,75 @@ static _kernel_oserror *identify(void)
   card.status_why = "not asked on this controller yet";
   card.present = true;
   return NULL;
+}
+
+/* The controller back to how dwmmc_start leaves it, at 400 kHz, 3.3 V. */
+static bool controller_fresh(void)
+{
+  wr(DW_UHS_REG, 0);
+  if (!reset(DW_CTRL_RESETS))
+    return false;
+  wr(DW_INTMASK, 0);
+  wr(DW_RINTSTS, DW_INT_ALL);
+  wr(DW_CTRL, rd(DW_CTRL) & ~(DW_CTRL_INT_ENABLE | DW_CTRL_USE_IDMAC));
+  wr(DW_TMOUT, 0xFFFFFFFFu);
+  wr(DW_FIFOTH, (2u << 28) | ((fifo_depth / 2u - 1u) << 16) | (fifo_depth / 2u));
+  wr(DW_CTYPE, DW_CTYPE_1BIT);
+  if (dma_on) {
+    dma_stop();
+    wr(DW_DBADDR, descriptors_phys);
+  }
+  return set_clock(400000u) == NULL;
+}
+
+/* The card brought up, with UHS-I if asked and possible; if UHS-I fails
+ * at any step after the card began to switch, its power is cycled (which
+ * puts the signalling back to 3.3 V) and it is brought up without. */
+static _kernel_oserror *identify(void)
+{
+  _kernel_oserror *e;
+  int              want = dwmmc_uhs_want;
+
+  if (want != DWMMC_UHS_OFF && (uhs_can & SDCTL_CAN_VOLTAGE) == 0) {
+    snprintf(uhs_state, sizeof uhs_state, "UHS-I %s asked, but the HAL has no switchable "
+             "signalling voltage for this slot", mode_names[want]);
+    printf("SD UHS: %s\n", uhs_state);
+    want = DWMMC_UHS_OFF;
+  } else if (want >= DWMMC_UHS_SDR25 && (uhs_can & SDCTL_CAN_POWER) == 0) {
+    snprintf(uhs_state, sizeof uhs_state, "UHS-I %s asked, but the card's power cannot be "
+             "cycled to undo a failed switch: not tried", mode_names[want]);
+    printf("SD UHS: %s\n", uhs_state);
+    want = DWMMC_UHS_DRY;
+  }
+  uhs_switching = false;
+  e = identify_at(want);
+  if (e == NULL || want == DWMMC_UHS_OFF)
+    return e;
+  snprintf(uhs_state, sizeof uhs_state, "UHS-I %s failed (%.140s): fell back to high speed at 3.3 V",
+           mode_names[want], dwmmc_why != NULL ? dwmmc_why : e->errmess);
+  printf("SD UHS: %s; RINTSTS &%04X; %s\n", uhs_state, (unsigned)rd(DW_RINTSTS),
+         uhs_switching ? "the card's power cycled, signalling 3.3 V" : "nothing had changed");
+  uhs_readback("at the failure");
+  if (uhs_switching)
+    (void)hal_sdctl(SDCTL_POWER, 0, NULL);
+  if (sample_phase != 0xFFFFFFFFu || drive_phase != 0xFFFFFFFFu) {
+    (void)hal_sdctl(SDCTL_PHASE, boot_sample, NULL);
+    (void)hal_sdctl(SDCTL_PHASE, boot_drive | SDCTL_PHASE_DRIVE, NULL);
+    sample_phase = drive_phase = 0xFFFFFFFFu;
+  }
+  if (clk_sdmmc != boot_clk_sdmmc && boot_clk_sdmmc != 0) {
+    wr(DW_CLKENA, 0);
+    (void)controller_command(DW_CMD_UPDATE_CLOCK);
+    clk_sdmmc = (uint32_t)hal_sdctl(SDCTL_CLOCK, boot_clk_sdmmc, NULL);
+    ciu_clock = clk_sdmmc / DW_ROCKCHIP_CLKGEN_DIV;
+  }
+  uhs_switching = false;
+  if (!controller_fresh()) {
+    dwmmc_why = "the controller would not reset for the fallback";
+    return &timed_out;
+  }
+  wait_centiseconds(1);
+  return identify_at(DWMMC_UHS_OFF);
 }
 
 /* After a failed transfer: the FIFO and the state machines back to rest,
@@ -1069,6 +1459,28 @@ _kernel_oserror *dwmmc_start(uint64_t at, uint32_t clock)
   wr(DW_FIFOTH, (2u << 28) | ((fifo_depth / 2u - 1u) << 16) | (fifo_depth / 2u));
   wr(DW_CTYPE, DW_CTYPE_1BIT);
   wr(DW_UHS_REG, 0);                      /* 3.3 V signalling, no DDR */
+  clk_sdmmc = boot_clk_sdmmc = clock;
+  uhs_can = (uint32_t)hal_sdctl(SDCTL_QUERY, 0, NULL);
+  if (uhs_can != 0) {
+    uint32_t v[8] = { 0 };
+    printf("SD UHS: the HAL can%s%s%s%s; asked for: %s\n",
+           (uhs_can & 1u) ? " switch the signalling voltage," : "",
+           (uhs_can & 2u) ? " cycle the card's power," : "",
+           (uhs_can & 4u) ? " set clk_sdmmc," : "", (uhs_can & 8u) ? " set the clock phases" : "",
+           mode_names[dwmmc_uhs_want >= 0 && dwmmc_uhs_want <= 4 ? dwmmc_uhs_want : 0]);
+    uhs_readback("at start");
+    if (hal_sdctl(SDCTL_READ, 0, v) == 1) {
+      boot_drive = (v[3] >> 1) & 0x3FFu;
+      boot_sample = (v[4] >> 1) & 0x3FFu;
+      /* A warm reset that skipped the HAL's SAFE (Doc.Plans.SDUHS 2.4): the
+       * rail still at 1.8 V, the card perhaps still in 1.8 V mode. */
+      if (v[0] != 0 && v[0] < 2500u && (uhs_can & SDCTL_CAN_POWER) != 0) {
+        printf("SD UHS: vcc_sdio is at %u mV at start: the card's power cycled and 3.3 V "
+               "signalling put back\n", (unsigned)v[0]);
+        (void)hal_sdctl(SDCTL_POWER, 0, NULL);
+      }
+    }
+  }
   dma_setup();
   if (set_clock(400000u) != NULL) {
     dwmmc_why = "the controller would not take a clock";
@@ -1100,4 +1512,22 @@ _kernel_oserror *dwmmc_read(uint64_t sector, uint32_t count, void *to)
 _kernel_oserror *dwmmc_write(uint64_t sector, uint32_t count, const void *from)
 {
   return transfer_all(sector, count, (void *)(uintptr_t)from, true);
+}
+
+/* For *SDSpeed: the UHS-I outcome, the tuning, and the rails now. */
+const char *dwmmc_uhs_state(void)
+{
+  return uhs_state;
+}
+
+void dwmmc_uhs_report(void)
+{
+  if (card.bus_mode >= 2u && sample_phase != 0xFFFFFFFFu)
+    printf("Tuning: [%s], sample phase %u degrees + %u delay steps, drive phase %u degrees\n",
+           tune_map, (unsigned)(sample_phase & 3u) * 90u, (unsigned)((sample_phase >> 2) & 0xFFu),
+           (unsigned)(drive_phase & 3u) * 90u);
+  if (card.group1_support != 0)
+    printf("CMD6 group 1 support &%04X (bit 1 SDR25, 2 SDR50, 3 SDR104, 4 DDR50)\n",
+           (unsigned)card.group1_support);
+  uhs_readback("now");
 }
