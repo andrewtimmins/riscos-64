@@ -22,8 +22,8 @@
  * module copies the shader words into a buffer object and patches the
  * GPU addresses into the templates.
  *
- * The engine is compute only: each invocation is PX (4) destination pixels
- * side by side, 16 by 8 invocations a workgroup (Midgard's limit is 128), and reads and
+ * The engine is compute only: each invocation is PXS[op] destination
+ * pixels side by side, 16 by 8 invocations a workgroup (Midgard's limit is 128), and reads and
  * writes memory with global loads and stores (no textures, no tiler, no
  * framebuffer descriptor).  Its parameters are uniform buffer 0:
  *
@@ -58,7 +58,10 @@
 #define GPU_ID   (0x0860u << 16)          /* Mali-T860 */
 #define WG_X     16u
 #define WG_Y     8u
-#define PX       4u                       /* pixels an invocation, side by side */
+/* Pixels an invocation, side by side, by operation: 4 for the copy (414
+ * against 260 Mpx/s), 1 for fill and blend (they need more registers, and
+ * fewer threads ran: 14.9). */
+static const unsigned PXS[3] = { 4u, 1u, 1u };
 
 enum { OP_COPY, OP_FILL, OP_BLEND, OPS };
 static const char *const op_name[OPS] = { "copy", "fill", "blend" };
@@ -115,8 +118,8 @@ static nir_shader *build(unsigned op)
 	p2 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 32), .align_mul = 16,
 			  .align_offset = 0, .range_base = 0, .range = 48);
 
-	x = nir_imul_imm(&b, x, PX);
-	for (unsigned k = 0; k < PX; k++) {
+	x = nir_imul_imm(&b, x, PXS[op]);
+	for (unsigned k = 0; k < PXS[op]; k++) {
 		nir_def *xk = nir_iadd_imm(&b, x, k);
 
 		nir_push_if(&b, nir_iand(&b, nir_ult(&b, xk, nir_channel(&b, p1, 2)),
@@ -198,7 +201,9 @@ int main(int argc, char **argv)
 		return 1;
 	fprintf(f, "/* h.engine_bin: made by shaders.mkengine (shaders.build.sh) with Mesa 25.2.8's\n"
 		   " * Midgard compiler on the build machine.  Do not edit: run build.sh. */\n\n");
-	fprintf(f, "#define PE_WG_X %uu\n#define PE_WG_Y %uu\n#define PE_PX %uu\n#define PE_OPS %u\n\n", WG_X, WG_Y, PX, OPS);
+	fprintf(f, "#define PE_WG_X %uu\n#define PE_WG_Y %uu\n#define PE_OPS %u\n"
+		   "static const uint32_t pe_px[PE_OPS] = { %uu, %uu, %uu };\n\n", WG_X, WG_Y, OPS,
+		PXS[0], PXS[1], PXS[2]);
 
 	for (unsigned op = 0; op < OPS; op++) {
 		nir_shader *s = build(op);
