@@ -55,6 +55,7 @@
 #include "hevc.h"
 #include "mpeg2.h"
 #include "rkvdec.h"
+#include "vp9.h"
 #endif
 
 /* linux/videodev2.h's numbers (AArch64). */
@@ -92,6 +93,7 @@
 #define PIX_HEVC                0x43564548u   /* V4L2_PIX_FMT_HEVC, "HEVC" */
 #define PIX_MPEG2               0x3247504Du   /* V4L2_PIX_FMT_MPEG2, "MPG2" */
 #define PIX_VP8                 0x30385056u   /* V4L2_PIX_FMT_VP8, "VP80" */
+#define PIX_VP9                 0x30395056u   /* V4L2_PIX_FMT_VP9, "VP90" */
 #define PIX_NV12                0x3231564Eu
 #define FMT_FLAG_COMPRESSED     0x1u
 #define FMT_FLAG_DYN_RESOLUTION 0x8u
@@ -217,6 +219,13 @@ typedef struct {
   int                vref[3];             /* last, golden, alt */
   vdec_dma_t         segmap;
   uint32_t           vp8_count;
+  vp9_state_t       *v9;                  /* VP9 on rkvdec: the parsing state, */
+  rkvdec_vp9_last_t  v9last;              /* the frame before, */
+  int                v9slot[8];           /* the reference slots' buffers, */
+  uint32_t           v9w[CAP_MAX], v9h[CAP_MAX];   /* each buffer's frame size, */
+  vdec_dma_t         v9table, v9count;    /* rkvdec's table and counts */
+  bool               v9last_key;
+  uint32_t           v9count_out;
 #endif
   uint8_t    rbsp[512];
   uint64_t   frames, errors, us_engine;
@@ -258,9 +267,28 @@ static bool held(const vfile_t *f, int i)
     return i == f->anchor[0] || i == f->anchor[1];
   if (f->codec == PIX_VP8)
     return i == f->vref[0] || i == f->vref[1] || i == f->vref[2];
+  if (f->codec == PIX_VP9) {
+    for (unsigned k = 0; k < 8; k++)
+      if (f->v9slot[k] == i)
+        return true;
+    return false;
+  }
 #endif
   return h264_buffer_held(&f->h, i);
 }
+
+#ifdef VDEC_RKVDEC
+/* VP9: no references, no frame before (a seek or new buffers). */
+static void vp9_forget(vfile_t *f)
+{
+  for (unsigned k = 0; k < 8; k++)
+    f->v9slot[k] = -1;
+  memset(&f->v9last, 0, sizeof f->v9last);
+  f->v9last_key = false;
+  if (f->v9 != NULL)
+    vp9_reset(f->v9);
+}
+#endif
 
 static void changed(void)
 {
@@ -299,6 +327,7 @@ static void reset_decoder(vfile_t *f)
   f->anchor[0] = f->anchor[1] = -1;
   f->vref[0] = f->vref[1] = f->vref[2] = -1;
   f->vp8.have_key = false;
+  vp9_forget(f);
 #endif
   for (unsigned i = 0; i < f->ncap; i++)
     if (f->cap[i].state == CB_WAITING)
@@ -701,6 +730,158 @@ static int process_hevc(vfile_t *f, obuf_t *ob, bool want_decode)
   return 0;
 }
 
+/* --- VP9 on rkvdec ------------------------------------------------------------------ */
+
+/* A key frame's size, read without touching the parsing state. */
+static bool vp9_peek_size(const uint8_t *d, size_t n, uint32_t *w, uint32_t *h)
+{
+  /* frame_marker 2, profile 2 (0), show_existing 1, frame_type 1 (0),
+   * show 1, error_res 1, sync 24, color_space 3, color_range 1, then
+   * width - 1 and height - 1 (16 each). */
+  uint64_t v = 0;
+  if (n < 10 || (d[0] & 0xC0u) != 0x80u || (d[0] & 0x30u) != 0 || (d[0] & 0x08u) != 0 || (d[0] & 0x04u) != 0)
+    return false;
+  for (unsigned i = 0; i < 8; i++)
+    v = (v << 8) | d[1 + i];
+  if (((v >> 40) & 0xFFFFFFu) != 0x498342u || ((v >> 37) & 7u) == 7u)
+    return false;
+  *w = (uint32_t)((v >> 20) & 0xFFFFu) + 1u;
+  *h = (uint32_t)((v >> 4) & 0xFFFFu) + 1u;
+  return true;
+}
+
+static int process_vp9(vfile_t *f, obuf_t *ob, bool want_decode)
+{
+  const uint8_t *data = ob->mem.logical;
+  uint32_t       sizes[8], at = 0, w, h;
+  unsigned       n, free_caps = 0;
+
+  if (ob->bytes < 3)
+    return 0;
+  vp9_superframe(data, ob->bytes, sizes, &n);
+  if (!f->have_sps && vp9_peek_size(data, sizes[0], &w, &h)) {
+    f->have_sps = true;
+    f->mb_w = RKVDEC_VP9_PITCH(w) / 16u;
+    f->mb_h = RKVDEC_VP9_HEIGHT(h) / 16u;
+    f->crop_w = w;
+    f->crop_h = h;
+    f->reorder = 0;
+  }
+  if (!want_decode)
+    return -EAGAIN;
+  for (unsigned i = 0; i < f->ncap; i++)
+    free_caps += f->cap[i].state == CB_QUEUED && !held(f, (int)i);
+  if (free_caps < n)
+    return -EAGAIN;
+  for (unsigned k = 0; k < n; k++, at += sizes[k - 1]) {
+    vp9_frame_t      fr;
+    const char      *e;
+    rkvdec_vp9_buf_t refs[3], out;
+    uint32_t         status = 0, us = 0;
+    int              c, r;
+    cbuf_t          *cb;
+    if ((c = free_capture(f)) < 0)
+      return -EAGAIN;
+    if ((e = vp9_parse(f->v9, data + at, sizes[k], &fr)) != NULL) {
+      vdec_log("VideoDecode: /dev/video10: VP9: %s", e);
+      return -EINVAL;
+    }
+    cb = &f->cap[c];
+    if (fr.show_existing) {
+      /* Shown again: a copy of that slot's frame. */
+      int src = f->v9slot[fr.show_idx];
+      if (src < 0)
+        continue;
+      memcpy(cb->mem.logical, f->cap[src].mem.logical, cb->mem.bytes);
+      vdec_pool_before(&cb->mem);
+      f->v9w[c] = f->v9w[src];
+      f->v9h[c] = f->v9h[src];
+      cb->state = CB_WAITING;
+      cb->empty = false;
+      cb->poc = (int32_t)f->v9count_out++;
+      cb->idr = 0;
+      cb->flags = BUF_PFRAME | BUF_TIMESTAMP_COPY;
+      cb->tv_sec = ob->tv_sec;
+      cb->tv_usec = ob->tv_usec;
+      continue;
+    }
+    if (RKVDEC_VP9_PITCH(fr.width) != f->mb_w * 16u || RKVDEC_VP9_HEIGHT(fr.height) != f->mb_h * 16u) {
+      vdec_log("VideoDecode: /dev/video10: the picture size changed (not yet supported)");
+      return -EINVAL;
+    }
+    if (sizes[k] + 64 > f->stream.bytes)
+      return -ENOSPC;
+    memcpy(f->stream.logical, data + at, sizes[k]);
+    memset((uint8_t *)f->stream.logical + sizes[k], 0, 64);
+    for (unsigned i = 0; i < 3; i++) {
+      int b = fr.intra ? -1 : f->v9slot[fr.ref_idx[i]];
+      refs[i].phys = b >= 0 ? f->cap[b].mem.phys : 0u;
+      refs[i].width = b >= 0 ? f->v9w[b] : fr.width;
+      refs[i].height = b >= 0 ? f->v9h[b] : fr.height;
+    }
+    out.phys = cb->mem.phys;
+    out.width = fr.width;
+    out.height = fr.height;
+    vdec_pool_before(&cb->mem);
+    vdec_engine_lock();
+    if ((e = rkvdec_open()) != NULL) {
+      vdec_engine_unlock();
+      vdec_log("VideoDecode: /dev/video10: %s", e);
+      return -ENODEV;
+    }
+    r = rkvdec_vp9_decode(&fr, f->v9, &f->v9last, refs, &out, f->stream.phys, sizes[k], f->v9table.phys,
+                          f->v9table.logical, f->v9count.phys, f->v9count.logical, &status, &us);
+    vdec_engine_unlock();
+    vdec_pool_after(&cb->mem);
+    f->frames++;
+    f->us_engine += us;
+    vdec_count(us, r != 0);
+    if (r == 0)
+      vp9_refresh(f->v9, &fr, f->v9count.logical, f->v9last_key);
+    vp9_update_slots(f->v9, &fr);
+    f->v9last_key = fr.key;
+    f->v9w[c] = fr.width;
+    f->v9h[c] = fr.height;
+    for (unsigned i = 0; i < 8; i++)
+      if (fr.refresh_flags & (1u << i))
+        f->v9slot[i] = c;
+    cb->state = fr.show ? CB_WAITING : CB_QUEUED;
+    cb->empty = false;
+    cb->poc = (int32_t)f->v9count_out++;
+    cb->idr = 0;
+    cb->flags = (fr.key ? BUF_KEYFRAME : BUF_PFRAME) | BUF_TIMESTAMP_COPY | (r != 0 ? BUF_ERROR : 0u);
+    cb->tv_sec = ob->tv_sec;
+    cb->tv_usec = ob->tv_usec;
+    if (r != 0) {
+      f->errors++;
+      vdec_log("VideoDecode: /dev/video10: rkvdec (VP9) %s (status &%08X)",
+               r == 2 ? "timed out" : "reported an error", (unsigned)status);
+    }
+    f->decoded++;
+  }
+  return 0;
+}
+
+static int use_vp9(vfile_t *f)
+{
+  if (f->v9 == NULL) {
+    if ((f->v9 = calloc(1, sizeof *f->v9)) == NULL ||
+        !vdec_dma_alloc(&f->v9table, (RKVDEC_VP9_TABLE_BYTES + 4095u) & ~4095u) ||
+        !vdec_dma_alloc(&f->v9count, (VP9_COUNT_BYTES + 4095u) & ~4095u)) {
+      free(f->v9);
+      f->v9 = NULL;
+      vdec_dma_free(&f->v9table);
+      vdec_dma_free(&f->v9count);
+      return -ENOMEM;
+    }
+    memset(f->v9table.logical, 0, f->v9table.bytes);
+    memset(f->v9count.logical, 0, f->v9count.bytes);
+  }
+  vp9_forget(f);
+  f->codec = PIX_VP9;
+  return 0;
+}
+
 /* --- VP8 on the VPU ---------------------------------------------------------------- */
 
 static int process_vp8(vfile_t *f, obuf_t *ob, bool want_decode)
@@ -986,7 +1167,8 @@ static void pump(vfile_t *f)
 #ifdef VDEC_RKVDEC
     int     r = f->codec == PIX_HEVC ? process_hevc(f, ob, can)
               : f->codec == PIX_MPEG2 ? process_mpeg2(f, ob, can)
-              : f->codec == PIX_VP8 ? process_vp8(f, ob, can) : process(f, ob, can);
+              : f->codec == PIX_VP8 ? process_vp8(f, ob, can)
+              : f->codec == PIX_VP9 ? process_vp9(f, ob, can) : process(f, ob, can);
 #else
     int     r = process(f, ob, can);
 #endif
@@ -1150,6 +1332,8 @@ static int reqbufs(vfile_t *f, reqbufs_t *q)
       need = 4u;                               /* two references, one decoding, one shown */
     if (f->codec == PIX_VP8)
       need = 5u;                               /* three references, one decoding, one shown */
+    if (f->codec == PIX_VP9)
+      need = 10u;                              /* eight slots, one decoding, one shown */
     if (f->codec == PIX_HEVC)
       for (unsigned i = 0; i < HEVC_MAX_SPS; i++)
         if (f->hv->sps[i].valid) {
@@ -1171,6 +1355,10 @@ static int reqbufs(vfile_t *f, reqbufs_t *q)
       bytes = (HANTRO_MPEG2_BUFFER_BYTES(f->mb_w * f->mb_h) + 4095u) & ~4095u;
     if (f->codec == PIX_VP8)
       bytes = (HANTRO_VP8_BUFFER_BYTES(f->mb_w * f->mb_h) + 4095u) & ~4095u;
+    if (f->codec == PIX_VP9) {
+      bytes = (RKVDEC_VP9_BUFFER_BYTES(f->mb_w * 16u, f->mb_h * 16u) + 4095u) & ~4095u;
+      vp9_forget(f);
+    }
     f->anchor[0] = f->anchor[1] = -1;
     f->vref[0] = f->vref[1] = f->vref[2] = -1;
 #endif
@@ -1324,6 +1512,15 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
         strcpy(d->description, "VP8");
         return 0;
       }
+      if (type == TYPE_OUTPUT && index == 4) {
+        memset(d, 0, sizeof *d);
+        d->index = index;
+        d->type = type;
+        d->pixelformat = PIX_VP9;
+        d->flags = FMT_FLAG_COMPRESSED | FMT_FLAG_DYN_RESOLUTION;
+        strcpy(d->description, "VP9");
+        return 0;
+      }
 #endif
       if (index != 0 || (type != TYPE_OUTPUT && type != TYPE_CAPTURE))
         return -EINVAL;
@@ -1376,6 +1573,14 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
             f->codec = PIX_VP8;
             f->vref[0] = f->vref[1] = f->vref[2] = -1;
             f->vp8.have_key = false;
+          }
+        } else if (m->fmt.pix.pixelformat == PIX_VP9) {
+          if (request == VIDIOC_S_FMT) {
+            int r;
+            if (f->codec != PIX_VP9 && (f->nout != 0 || f->ncap != 0))
+              return -EBUSY;
+            if ((r = use_vp9(f)) != 0)
+              return r;
           }
         } else
 #endif
@@ -1453,6 +1658,7 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
           memset(f->hv->dpb, 0, sizeof f->hv->dpb);
         f->anchor[0] = f->anchor[1] = -1;
         f->vref[0] = f->vref[1] = f->vref[2] = -1;
+        vp9_forget(f);
 #endif
         f->drained = f->last_pending = false;
       } else
@@ -1466,8 +1672,8 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
         return -EINVAL;
       c->value = 0;
 #ifdef VDEC_RKVDEC
-      if (f->codec == PIX_MPEG2 || f->codec == PIX_VP8) {
-        c->value = f->codec == PIX_VP8 ? 5 + 1 : 4 + 1;
+      if (f->codec == PIX_MPEG2 || f->codec == PIX_VP8 || f->codec == PIX_VP9) {
+        c->value = f->codec == PIX_VP9 ? 10 + 1 : f->codec == PIX_VP8 ? 5 + 1 : 4 + 1;
         return 0;
       }
       if (f->codec == PIX_HEVC) {
@@ -1542,7 +1748,7 @@ static int do_ioctl(vfile_t *f, uint32_t request, void *arg)
         s->v[5] = 16;
         return 0;
       }
-      if (s->index == 0 && s->pixel_format == PIX_HEVC) {
+      if (s->index == 0 && (s->pixel_format == PIX_HEVC || s->pixel_format == PIX_VP9)) {
         s->type = 3;
         s->v[0] = 64;
         s->v[1] = 4096;
@@ -1687,6 +1893,9 @@ static void v4l2_release(unsigned handle, void *ws)
 #ifdef VDEC_RKVDEC
   vdec_dma_free(&f->hvtable);
   vdec_dma_free(&f->segmap);
+  vdec_dma_free(&f->v9table);
+  vdec_dma_free(&f->v9count);
+  free(f->v9);
   free(f->hv);
   free(f->srefs);
 #endif
@@ -1729,6 +1938,7 @@ static _kernel_oserror *v4l2_open(unsigned flags, void *ws, unsigned *handle)
 #ifdef VDEC_RKVDEC
   f->anchor[0] = f->anchor[1] = -1;
   f->vref[0] = f->vref[1] = f->vref[2] = -1;
+  vp9_forget(f);
 #endif
   f->mb_w = 80;                                 /* until a stream says: 1280x720 */
   f->mb_h = 45;
