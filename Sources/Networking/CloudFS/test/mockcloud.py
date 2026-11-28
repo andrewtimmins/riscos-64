@@ -52,7 +52,8 @@ REFRESH = set()      # refresh tokens still good
 DEVICE = {}          # device_code -> polls so far
 DOWNLOADS = {}       # one-time download id -> local path
 GIDS = {}            # google id -> local path
-STATS = {"renewals": 0, "refused_refresh": 0, "401": 0, "redirects": 0, "requests": 0}
+BUSY = [0]          # the next requests answered 429 (GET /mock/busy?n=)
+STATS = {"busy": 0, "renewals": 0, "refused_refresh": 0, "401": 0, "redirects": 0, "requests": 0}
 PAGE = 5
 
 
@@ -108,6 +109,14 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def authorised(self):
+        with LOCK:
+            busy = BUSY[0] > 0
+            if busy:
+                BUSY[0] -= 1
+                STATS["busy"] += 1
+        if busy:
+            self.send(429, {"error": "too many requests"}, extra={"Retry-After": "1"})
+            return False
         h = self.headers.get("Authorization", "")
         tok = h[7:] if h.startswith("Bearer ") else ""
         with LOCK:
@@ -173,6 +182,10 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/mock/expire":
             with LOCK:
                 ACCESS.clear()
+            return self.send(200, {"ok": True})
+        if u.path == "/mock/busy":
+            with LOCK:
+                BUSY[0] = int(urllib.parse.parse_qs(u.query).get("n", ["1"])[0])
             return self.send(200, {"ok": True})
         if u.path == "/mock/grant":
             with LOCK:
