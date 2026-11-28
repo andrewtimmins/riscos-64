@@ -1,10 +1,11 @@
 # Windows ARM64 test programs for WindowsSubsystem (Doc.Plans.
-# WindowsSubsystem 6): hello.exe (console) and winhello.exe (a window),
+# WindowsSubsystem 6): hello.exe (console), winhello.exe (a window) and
+# wintone.exe (sound through winmm, so through winepulse),
 # built with llvm-mingw's aarch64-w64-mingw32 compiler (LLVM_MINGW, its
 # directory; github.com/mstorsjo/llvm-mingw, an ucrt Ubuntu x86_64 release).
 CC := $(LLVM_MINGW)/bin/aarch64-w64-mingw32-gcc
 
-all: work/hello.exe work/winhello.exe
+all: work/hello.exe work/winhello.exe work/wintone.exe
 
 # The host tests of the desktop side (Doc.Plans.WindowsSubsystem 8): file
 # types (WindowsSubsystem c.types), Wine's registry file and the frame list
@@ -32,6 +33,10 @@ work/hello.exe: hello.c
 work/winhello.exe: winhello.c
 	@mkdir -p work
 	$(CC) -O2 -s -municode -mwindows -o $@ $<
+
+work/wintone.exe: wintone.c
+	@mkdir -p work
+	$(CC) -O2 -s -o $@ $< -lwinmm
 
 clean:
 	rm -rf work

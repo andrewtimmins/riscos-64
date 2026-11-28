@@ -921,6 +921,12 @@ EXPORT int pa_stream_disconnect(pa_stream *s)
   teardown(s);
   pa__context_notify_sink_input(s->c, PA_SUBSCRIPTION_EVENT_REMOVE, s->index);
   set_state(s, PA_STREAM_TERMINATED);
+  /* With a server the change arrives as a reply that ends the program's
+   * poll; programs iterate once more, blocking, before they look at the
+   * state (Wine's winepulse after its probe stream: "while
+   * (pa_mainloop_iterate(ml, 1, &r) >= 0 && state == READY)"), which
+   * waited for ever.  Wake the loop so that iteration returns. */
+  pa__context_wake(s->c);
   pa_stream_unref(s);
   return 0;
 }

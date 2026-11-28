@@ -677,6 +677,10 @@ EXPORT void pa_context_disconnect(pa_context *c)
   if (c->connect_event != NULL)
     c->api->defer_enable(c->connect_event, 0);
   set_state(c, PA_CONTEXT_TERMINATED);
+  /* PulseAudio's own disconnect ends with the socket closing, which ends a
+   * poll; a program may iterate its loop, blocking, once more before it
+   * looks at the state.  So the loop is woken here too. */
+  pa__context_wake(c);
 }
 
 EXPORT pa_context_state_t pa_context_get_state(const pa_context *c)
