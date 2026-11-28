@@ -56,6 +56,15 @@
 
 #define SINK_LATENCY   (40 * PA_USEC_PER_MSEC)   /* as context.c: SoundDMA's ring */
 #define CHUNK_MS       10u                       /* what the feeder moves at a time */
+/* What SoundStream_Open is told the program writes at a time, so its ring
+ * (twice this, a power of two) is 16 KB, 85 ms at 48 kHz.  The feeder still
+ * moves CHUNK_MS at a time; the ring must hold more than the output takes
+ * in one go.  RKSound (the Pinebook Pro), stopped after 3 s of silence,
+ * calls SoundDMA every 50 ms for the ten or so buffers that time would have
+ * played; a 4 KB ring (21 ms) underran in every one of those bursts, so a
+ * silent stream played at about a tenth of its rate and VLC flushed and
+ * restarted it over and over (28/11/2026, tsound2). */
+#define RING_ASK       8192u
 #define MAX_BUFFER     (16u * 1024u * 1024u)
 #define TIMING_PERIOD  (100 * PA_USEC_PER_MSEC)
 
@@ -394,7 +403,7 @@ static int ss_open(pa_stream *s, uint32_t rate)
   r[0] = 0;
   r[1] = (long)rate;
   r[2] = (long)(uintptr_t)name;
-  r[3] = (long)(s->chunk_frames * 4u);
+  r[3] = (long)(s->chunk_frames * 4u > RING_ASK ? s->chunk_frames * 4u : RING_ASK);
   if (pa__swi(XSoundStream_Open, r)) {
     if (debug())
       fprintf(stderr, "libpulse: SoundStream_Open: %s\n", (const char *)(r[0] + 4));
