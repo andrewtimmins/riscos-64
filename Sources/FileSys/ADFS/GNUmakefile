@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module adfs map alloc newmap dir dirwrite bigdir bigwrite gdir name dircache gcheck
+SOURCES  := module adfs map mapbits alloc newmap dir dirwrite bigdir bigwrite gdir name dircache gcheck
 OBJECTS  := $(OBJ)/ADFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -34,7 +34,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/i
 # relinked when one of them has changed.
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools clean test FORCE
 .SECONDARY:
 
 all: $(WORK)/ADFS
@@ -73,3 +73,19 @@ $(WORK)/ADFS: $(WORK)/ADFS.elf | tools
 
 clean:
 	rm -rf $(WORK)
+
+# --- host test -------------------------------------------------------------
+#
+# c.mapbits, the map's bit search, against a bit at a time one.
+
+HOST    := $(WORK)/host
+HOSTCC  ?= cc
+HCFLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+           -fno-sanitize-recover=all
+
+$(HOST)/t_mapbits: test/c/t_mapbits c/mapbits
+	@mkdir -p $(HOST)
+	$(HOSTCC) $(HCFLAGS) -o $@ -x c test/c/t_mapbits -x c c/mapbits
+
+test: $(HOST)/t_mapbits
+	$(HOST)/t_mapbits
