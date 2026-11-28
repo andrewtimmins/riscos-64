@@ -107,6 +107,11 @@ $(OBJ)/cksum.o: ../../Networking/Internet/c/cksum | libraries
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# And ADFS's map bit search (c.mapbits), as that module builds it.
+$(OBJ)/mapbits.o: ../../FileSys/ADFS/c/mapbits | libraries
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
 $(OBJ)/benchv.o: c/benchv | libraries
 	@mkdir -p $(OBJ)
 	$(CC) $(filter-out -mgeneral-regs-only -mstrict-align,$(CFLAGS)) -x c -c -o $@ $<
@@ -282,9 +287,9 @@ $(WORK)/!Sprites,ff9: Resources/Apps/mksprites
 	python3 $< $@
 
 $(WORK)/TestSMP.elf: $(OBJ)/TestSMPHdr.o $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o \
-                     $(OBJ)/benchv.o $(OBJ)/surfacev.o $(OBJ)/cksum.o $(OBJ)/jpegv.o $(TOOLS)/mk/module.ld $(LIBRARIES)
+                     $(OBJ)/benchv.o $(OBJ)/surfacev.o $(OBJ)/cksum.o $(OBJ)/mapbits.o $(OBJ)/jpegv.o $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJ)/TestSMPHdr.o \
-	      $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o $(OBJ)/benchv.o $(OBJ)/surfacev.o $(OBJ)/cksum.o $(OBJ)/jpegv.o $(LIBRARIES) $(LIBGCC)
+	      $(OBJ)/testsmp.o $(OBJ)/testsimd.o $(OBJ)/bench.o $(OBJ)/benchv.o $(OBJ)/surfacev.o $(OBJ)/cksum.o $(OBJ)/mapbits.o $(OBJ)/jpegv.o $(LIBRARIES) $(LIBGCC)
 
 # TestPDriver, only ever a file in TestLegacy (above), never a ROM module:
 # a printer driver's chunk in the ROM would tell every program there is a
