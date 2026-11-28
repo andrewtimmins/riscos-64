@@ -1,1 +1,1 @@
-/projects/riscos-64/RiscOS-64-tvdec/Sources/Video/HWSupport/VideoDecode/h/hantro
+/projects/riscos-64/RiscOS-64-thevc/Sources/Video/HWSupport/VideoDecode/h/hantro
