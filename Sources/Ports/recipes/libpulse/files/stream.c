@@ -1028,6 +1028,9 @@ EXPORT int pa_stream_write_ext_free(pa_stream *s, const void *data, size_t nbyte
   }
   s->len += nbytes;
   s->write_index += (int64_t)nbytes;
+  /* PulseAudio's library moves the timing info's write index at every
+   * write, not only at the next timing update. */
+  s->timing.write_index = s->write_index;
   pthread_cond_broadcast(&s->cond);
   pthread_mutex_unlock(&s->lock);
   if (free_cb != NULL && data != s->scratch)
@@ -1247,6 +1250,14 @@ EXPORT const pa_timing_info *pa_stream_get_timing_info(pa_stream *s)
   }
   if (!s->timing_valid)
     fill_timing(s);
+  /* The write index is the program's own, always current (VLC takes its
+   * latency as this minus pa_stream_get_time; the snapshot's, up to 100 ms
+   * old, made it 0 at the start, which VLC takes for "no timing", and then
+   * far too small: it inserted a second of silence and then flushed,
+   * 28/11/2026). */
+  pthread_mutex_lock(&s->lock);
+  s->timing.write_index = s->write_index;
+  pthread_mutex_unlock(&s->lock);
   return &s->timing;
 }
 
