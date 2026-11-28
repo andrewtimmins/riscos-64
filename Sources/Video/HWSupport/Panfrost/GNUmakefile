@@ -27,7 +27,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module riscos mem gpu drm
+SOURCES  := module riscos mem gpu drm engine
 OBJECTS  := $(OBJ)/PanfrostHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -62,7 +62,7 @@ $(OBJ)/PanfrostHdr.s $(OBJ)/PanfrostHdr.h &: cmhg/PanfrostHdr VersionNum | tools
 $(OBJ)/PanfrostHdr.o: $(OBJ)/PanfrostHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% h/panfrost h/mali $(OBJ)/PanfrostHdr.h | libraries headers
+$(OBJ)/%.o: c/% h/panfrost h/mali h/engine_bin $(OBJ)/PanfrostHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(WORK)/Panfrost.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
