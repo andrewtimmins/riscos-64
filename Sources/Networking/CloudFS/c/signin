@@ -1,0 +1,496 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* signin.c: signing in to a service (Doc.Plans.CloudDrives 3), for
+ * Online Accounts through CloudFS_Client 7 to 9 and for *Cloud SignIn.
+ *
+ *   - Device code (RFC 8628) where the service offers it for the scopes
+ *     needed (OneDrive): the code and address are given back to show,
+ *     and each poll asks the token endpoint, no faster than the interval
+ *     the service set (and slower when it says slow_down).
+ *   - Otherwise the browser and a loopback redirect (RFC 8252) with PKCE
+ *     (RFC 7636): a socket on 127.0.0.1 at a port the stack chooses, the
+ *     service's page given back to open; each poll looks for the
+ *     browser's one request (non-blocking), checks the state, answers
+ *     with a page saying it is done, and exchanges the code.
+ *   Five minutes at most (the service's own expiry for device codes).
+ *   Nothing here is logged but what flow was used and whether it worked. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "simd.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "mbedtls/sha256.h"
+
+#include "dav.h"
+#include "cloud.h"
+#include "cloudfs.h"
+
+#define Socket_Creat       0x41200
+#define Socket_Bind        0x41201
+#define Socket_Listen      0x41202
+#define Socket_Accept      0x41203
+#define Socket_Recv        0x41205
+#define Socket_Send        0x41208
+#define Socket_Setsockopt  0x4120C
+#define Socket_Getsockname 0x4120F
+#define Socket_Close       0x41210
+#define Socket_Ioctl       0x41212
+#define FIONBIO            0x8004667EL
+#define SOL_SOCKET         0xFFFFL
+#define SO_RCVTIMEO        0x1006L
+#define SO_SNDTIMEO        0x1005L
+#define SESSIONS           4
+#define LIFE_CS            30000ul
+
+typedef struct {
+  bool                    used;
+  long                    handle;
+  const cloud_provider_t *p;
+  cloud_client_t          client;
+  int                     flow;
+  unsigned long           started, next_at, interval_cs;
+  cdevice_t               dev;
+  long                    listener;
+  unsigned                port;
+  char                    verifier[64], state[40], redirect[64];
+} session_t;
+
+static session_t sessions[SESSIONS];
+static long      next_handle = 1;
+static mtx_t     lock;
+static bool      lock_made;
+
+static void lock_init(void)
+{
+  if (!lock_made) {
+    mtx_init(&lock, mtx_plain);
+    lock_made = true;
+  }
+}
+
+static _kernel_oserror *mem(void)
+{
+  return cloud_error(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+}
+
+static void b64url(const uint8_t *in, size_t n, char *out)
+{
+  static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  size_t            o = 0;
+
+  for (size_t i = 0; i < n; i += 3) {
+    uint32_t v = (uint32_t)in[i] << 16 | (i + 1 < n ? (uint32_t)in[i + 1] << 8 : 0) |
+                 (i + 2 < n ? in[i + 2] : 0);
+    out[o++] = t[v >> 18 & 63];
+    out[o++] = t[v >> 12 & 63];
+    if (i + 1 < n)
+      out[o++] = t[v >> 6 & 63];
+    if (i + 2 < n)
+      out[o++] = t[v & 63];
+  }
+  out[o] = '\0';
+}
+
+/* The token endpoint's connection: the service's host, or the test server. */
+static void auth_conn(const session_t *s, http_conn_t *k)
+{
+  http_init(k);
+  if (s->client.test[0] != '\0' && http_parse_url(s->client.test, k))
+    return;
+  snprintf(k->host, sizeof k->host, "%s", s->p->hosts[H_AUTH]);
+  k->port = 443;
+  k->tls = true;
+}
+
+/* One form request to the token endpoint; the reply parsed into j (the
+ * reply's buffer handed to j: json_text_free after). */
+static _kernel_oserror *post(const session_t *s, const creq_t *r, json_t *j, int *status)
+{
+  http_conn_t      k;
+  http_reply_t     reply;
+  http_body_t      body;
+  char             extra[160];
+  _kernel_oserror *e;
+
+  auth_conn(s, &k);
+  memset(&reply, 0, sizeof reply);
+  reply.limit = 65536;
+  memset(&body, 0, sizeof body);
+  body.data = r->body;
+  body.length = r->body_len;
+  body.type = r->ctype[0] != '\0' ? r->ctype : NULL;
+  snprintf(extra, sizeof extra, "%sAccept: application/json\r\n", r->headers);
+  e = http_request(&k, r->method, r->target, extra, strcmp(r->method, "GET") == 0 ? NULL : &body,
+                   &reply);
+  http_close(&k);
+  memset(j, 0, sizeof *j);
+  *status = k.status;
+  if (e == NULL && !json_parse(j, reply.data, reply.length)) {
+    char st[16];
+    snprintf(st, sizeof st, "%d", k.status);
+    e = cloud_error(CLOUD_ERROR(0xC7), "CloudSignInReply:The service's answer to signing in could not be read (%0)", st);
+  }
+  if (e == NULL)
+    reply.data = NULL;                /* now j's */
+  else if (reply.data != NULL)
+    memset(reply.data, 0, reply.length);
+  http_reply_free(&reply);
+  return e;
+}
+
+static void json_text_free(json_t *j)
+{
+  if (j->tok != NULL && j->text != NULL) {
+    memset((void *)j->text, 0, j->length);
+    free((void *)j->text);
+  }
+  json_free(j);
+}
+
+static session_t *find(long handle)
+{
+  for (unsigned i = 0; i < SESSIONS; i++)
+    if (sessions[i].used && sessions[i].handle == handle)
+      return &sessions[i];
+  return NULL;
+}
+
+static void end(session_t *s)
+{
+  if (s->listener >= 0)
+    (void)_swix(Socket_Close, _IN(0), s->listener);
+  memset(s, 0, sizeof *s);
+  s->listener = -1;
+}
+
+static _kernel_oserror *listen_loopback(session_t *s)
+{
+  uint8_t          sa[16];
+  long             one = 1, len = 16;
+  _kernel_oserror *e;
+
+  if ((e = _swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &s->listener)) != NULL)
+    return e;
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[4] = 127;
+  sa[7] = 1;
+  if ((e = _swix(Socket_Bind, _INR(0, 2), s->listener, sa, 16L)) != NULL ||
+      (e = _swix(Socket_Listen, _INR(0, 1), s->listener, 1L)) != NULL ||
+      (e = _swix(Socket_Ioctl, _INR(0, 2), s->listener, FIONBIO, &one)) != NULL ||
+      (e = _swix(Socket_Getsockname, _INR(0, 2), s->listener, sa, &len)) != NULL)
+    return e;
+  s->port = (unsigned)sa[2] << 8 | sa[3];
+  snprintf(s->redirect, sizeof s->redirect, "http://127.0.0.1:%u/", s->port);
+  return NULL;
+}
+
+_kernel_oserror *signin_start(const char *provider, long *handle, cloud_signin_t *out)
+{
+  const cloud_provider_t *p = cloud_provider_named(provider != NULL ? provider : "");
+  session_t              *s = NULL;
+  creq_t                 *r;
+  json_t                  j;
+  int                     status = 0;
+  _kernel_oserror        *e = NULL;
+
+  lock_init();
+  memset(out, 0, sizeof *out);
+  if (p == NULL)
+    return cloud_error(CLOUD_ERROR(0xCC), "CloudAddress:That is not a cloud: address CloudFS knows", NULL);
+  mtx_lock(&lock);
+  for (unsigned i = 0; i < SESSIONS && s == NULL; i++)
+    if (!sessions[i].used || cloud_now_cs() - sessions[i].started > LIFE_CS) {
+      if (sessions[i].used)
+        end(&sessions[i]);
+      s = &sessions[i];
+      memset(s, 0, sizeof *s);
+      s->used = true;
+      s->listener = -1;
+      s->handle = next_handle++;
+    }
+  mtx_unlock(&lock);
+  if (s == NULL)
+    return cloud_error(0x4B3, "CloudBusy:Too many sign-ins at once", NULL);
+  s->p = p;
+  s->started = cloud_now_cs();
+  if (!cloud_client_of(p, &s->client)) {
+    e = cloud_error(CLOUD_E_NOCLIENT, "CloudNoClient:This computer has no %0 client ID (*Cloud Client)",
+                    p->label);
+    goto fail;
+  }
+  if ((r = malloc(sizeof *r)) == NULL) {
+    e = mem();
+    goto fail;
+  }
+  if (p->oauth.device != NULL) {
+    s->flow = 0;
+    if (!oauth_device_request(p, s->client.id, r))
+      e = mem();
+    if (e == NULL)
+      e = post(s, r, &j, &status);
+    if (e == NULL) {
+      if (!oauth_device_reply(&j, &s->dev))
+        e = cloud_error(CLOUD_E_DENIED, "CloudSignInRefused:%0 would not start signing in", p->label);
+      json_text_free(&j);
+    }
+    if (e == NULL) {
+      s->interval_cs = (unsigned long)s->dev.interval * 100;
+      s->next_at = cloud_now_cs() + s->interval_cs;
+      snprintf(out->url, sizeof out->url, "%s", s->dev.verify_url);
+      snprintf(out->code, sizeof out->code, "%s", s->dev.user_code);
+    }
+  } else {
+    uint8_t rnd[32], h[32];
+    char    challenge[48], authorize[300];
+    s->flow = 1;
+    if (!cloud_random(rnd, sizeof rnd))
+      e = cloud_error(0x1E4, "CloudNoRandom:No random numbers", NULL);
+    if (e == NULL) {
+      b64url(rnd, 32, s->verifier);
+      if (!cloud_random(rnd, 16))
+        e = cloud_error(0x1E4, "CloudNoRandom:No random numbers", NULL);
+      b64url(rnd, 16, s->state);
+    }
+    if (e == NULL) {
+      if (_kernel_simd_begin() != 0)
+        e = cloud_error(0x1E4, "CloudNoRandom:No random numbers", NULL);
+      else {
+        mbedtls_sha256((const unsigned char *)s->verifier, strlen(s->verifier), h, 0);
+        _kernel_simd_end();
+        b64url(h, 32, challenge);
+      }
+    }
+    if (e == NULL)
+      e = listen_loopback(s);
+    if (e == NULL) {
+      /* a test server stands in for the service's sign-in page too */
+      snprintf(authorize, sizeof authorize, "%s", p->oauth.authorize);
+      if (s->client.test[0] != '\0') {
+        const char *path = strchr(strstr(p->oauth.authorize, "://") + 3, '/');
+        snprintf(authorize, sizeof authorize, "%s%s", s->client.test, path != NULL ? path : "/");
+      }
+      {
+        cloud_provider_t q = *p;
+        q.oauth.authorize = authorize;
+        if (!oauth_authorize_url(&q, s->client.id, s->redirect, s->state, challenge, out->url,
+                                 sizeof out->url))
+          e = mem();
+      }
+    }
+  }
+  free(r);
+  if (e != NULL)
+    goto fail;
+  out->flow = s->flow;
+  *handle = s->handle;
+  cloud_log("CloudFS: signing in to %s by %s", p->name, s->flow == 0 ? "device code" : "browser");
+  return NULL;
+fail:
+  {
+    static _kernel_oserror copy;
+    copy = *e;
+    mtx_lock(&lock);
+    end(s);
+    mtx_unlock(&lock);
+    return &copy;
+  }
+}
+
+static _kernel_oserror *finish(session_t *s, json_t *j, int *state, char *secret, size_t size)
+{
+  ctoken_t        *t = malloc(sizeof *t);
+  _kernel_oserror *e = NULL;
+
+  if (t == NULL)
+    return mem();
+  if (oauth_token_reply(j, t)) {
+    if (!oauth_secret_make(t->refresh, s->p->oauth.refresh ? NULL : t->access, t->host, secret,
+                           size))
+      e = mem();
+    else {
+      *state = 1;
+      cloud_log("CloudFS: signed in to %s", s->p->name);
+    }
+  } else if (strcmp(t->error, "authorization_pending") == 0) {
+    *state = 0;
+  } else if (strcmp(t->error, "slow_down") == 0) {
+    *state = 0;
+    s->interval_cs += 500;
+  } else {
+    cloud_log("CloudFS: signing in to %s failed (%s)", s->p->name, t->error);
+    e = cloud_error(CLOUD_E_DENIED, "CloudSignInFailed:Signing in to %0 did not work: refused or too late",
+                    s->p->label);
+  }
+  memset(t, 0, sizeof *t);
+  free(t);
+  return e;
+}
+
+/* The browser's request, if it has come: the code, or an error. */
+static _kernel_oserror *loopback(session_t *s, int *state, char *secret, size_t size)
+{
+  uint8_t          sa[16];
+  long             len = 16, c = -1, got = 0, zero = 0;
+  char             req[2048], code[1024], st[64];
+  size_t           n = 0;
+  bool             ok;
+  _kernel_oserror *e;
+  static const char page_ok[] =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
+    "<!doctype html><title>Signed in</title><body style=\"font-family:sans-serif\">"
+    "<h1>Signed in</h1><p>RiscOS-64 has your permission. You can close this window.</p>";
+  static const char page_bad[] =
+    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
+    "<!doctype html><title>Not signed in</title><body style=\"font-family:sans-serif\">"
+    "<h1>Not signed in</h1><p>Signing in did not finish. Try again from Online Accounts.</p>";
+
+  *state = 0;
+  memset(sa, 0, sizeof sa);
+  if (_swix(Socket_Accept, _INR(0, 2) | _OUT(0), s->listener, sa, &len, &c) != NULL || c < 0)
+    return NULL;                      /* nobody yet */
+  {
+    long tv[2] = { 5, 0 };
+    (void)_swix(Socket_Ioctl, _INR(0, 2), c, FIONBIO, &zero);
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), c, SOL_SOCKET, SO_RCVTIMEO, tv, 16L);
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), c, SOL_SOCKET, SO_SNDTIMEO, tv, 16L);
+  }
+  while (n + 1 < sizeof req && memchr(req, '\n', n) == NULL) {
+    if (_swix(Socket_Recv, _INR(0, 3) | _OUT(0), c, req + n, (long)(sizeof req - 1 - n), 0L,
+              &got) != NULL || got <= 0)
+      break;
+    n += (size_t)got;
+  }
+  req[n] = '\0';
+  ok = oauth_loopback_line(req, code, sizeof code, st, sizeof st) && strcmp(st, s->state) == 0;
+  (void)_swix(Socket_Send, _INR(0, 3), c, ok ? page_ok : page_bad,
+              (long)(ok ? sizeof page_ok : sizeof page_bad) - 1, 0L);
+  (void)_swix(Socket_Close, _IN(0), c);
+  memset(req, 0, sizeof req);
+  if (!ok) {
+    /* a stray request (a favicon) is not the end; a refusal is */
+    if (code[0] != '\0' || st[0] != '\0') {
+      cloud_log("CloudFS: signing in to %s failed in the browser (%s)", s->p->name,
+                code[0] != '\0' ? "refused" : "wrong state");
+      return cloud_error(CLOUD_E_DENIED, "CloudSignInFailed:Signing in to %0 did not work: refused or too late",
+                         s->p->label);
+    }
+    return NULL;
+  }
+  {
+    creq_t *r = malloc(sizeof *r);
+    json_t  j;
+    int     status = 0;
+    if (r == NULL)
+      return mem();
+    if (!oauth_code_request(s->p, s->client.id, s->client.secret, code, s->verifier, s->redirect, r))
+      e = mem();
+    else
+      e = post(s, r, &j, &status);
+    memset(code, 0, sizeof code);
+    memset(r, 0, sizeof *r);
+    free(r);
+    if (e != NULL)
+      return e;
+    e = finish(s, &j, state, secret, size);
+    json_text_free(&j);
+    if (e == NULL && *state == 0)
+      e = cloud_error(CLOUD_E_DENIED, "CloudSignInFailed:Signing in to %0 did not work: refused or too late",
+                      s->p->label);
+    return e;
+  }
+}
+
+_kernel_oserror *signin_poll(long handle, int *state, char *secret, size_t size)
+{
+  session_t       *s;
+  _kernel_oserror *e = NULL;
+
+  lock_init();
+  *state = 0;
+  mtx_lock(&lock);
+  s = find(handle);
+  mtx_unlock(&lock);
+  if (s == NULL)
+    return cloud_error(CLOUD_E_DENIED, "CloudNoSignIn:That sign-in has finished", NULL);
+  if (cloud_now_cs() - s->started > LIFE_CS ||
+      (s->flow == 0 && cloud_now_cs() - s->started > (unsigned long)s->dev.expires_in * 100))
+    e = cloud_error(CLOUD_E_DENIED, "CloudSignInFailed:Signing in to %0 did not work: refused or too late",
+                    s->p->label);
+  else if (s->flow == 0) {
+    if ((long)(cloud_now_cs() - s->next_at) >= 0) {
+      creq_t *r = malloc(sizeof *r);
+      json_t  j;
+      int     status = 0;
+      if (r == NULL)
+        return mem();
+      if (!oauth_device_poll(s->p, s->client.id, s->dev.device_code, r))
+        e = mem();
+      else
+        e = post(s, r, &j, &status);
+      free(r);
+      if (e == NULL) {
+        e = finish(s, &j, state, secret, size);
+        json_text_free(&j);
+      }
+      s->next_at = cloud_now_cs() + s->interval_cs;
+    }
+  } else
+    e = loopback(s, state, secret, size);
+  if (e != NULL || *state == 1) {
+    static _kernel_oserror copy;
+    if (e != NULL)
+      copy = *e;
+    mtx_lock(&lock);
+    end(s);
+    mtx_unlock(&lock);
+    return e != NULL ? &copy : NULL;
+  }
+  return NULL;
+}
+
+void signin_cancel(long handle)
+{
+  session_t *s;
+
+  lock_init();
+  mtx_lock(&lock);
+  if ((s = find(handle)) != NULL)
+    end(s);
+  mtx_unlock(&lock);
+}
+
+void signin_final(void)
+{
+  if (!lock_made)
+    return;
+  mtx_lock(&lock);
+  for (unsigned i = 0; i < SESSIONS; i++)
+    if (sessions[i].used)
+      end(&sessions[i]);
+  mtx_unlock(&lock);
+}

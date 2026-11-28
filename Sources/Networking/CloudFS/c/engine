@@ -1,0 +1,1112 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* engine.c: a provider's disc as c.davfs sees it (h.dav remote_ops_t):
+ * each operation turned into the provider's requests (h.cloud), sent
+ * over c.http with the account's bearer token, and the replies read back
+ * into WebDAV's terms.  Doc.Plans.CloudDrives 2, 3 and 5.
+ *
+ *   - Tokens.  The access token lives here only, renewed from the refresh
+ *     token a minute before it expires and whenever a request is refused
+ *     (401), once; a renewed refresh token is kept and flagged so that
+ *     CloudFS_Client 10 gives it to Network to save.  Never logged.
+ *   - Connections.  For each side (the caller's, the worker's) one per
+ *     host the provider uses (API, content) and one for wherever a
+ *     download is sent (a 302, pCloud's link), which never gets the
+ *     token; the token endpoint's own under the token lock.
+ *   - IDs.  For Google Drive and Box a map of path to ID, filled from
+ *     every listing and walked from the root on a miss.  Two items of one
+ *     name in one folder (Google allows it) are shown as name~2 and on.
+ *   - Paths from c.davfs are %-encoded from "/", a directory's ending
+ *     "/"; the account's folder (cloud:onedrive/Work) is put in front. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "dav.h"
+#include "cloud.h"
+#include "cloudfs.h"
+
+#define JSON_MOST   (8u << 20)
+#define EARLY_CS    6000ul            /* renew this long before expiry */
+#define SPACE_CS    6000ul            /* free space asked for again after */
+#define PATH_MOST   2048u
+
+typedef struct {
+  char *path;                         /* from the drive's root, decoded */
+  char  id[160];
+  bool  dir;
+} idmap_t;
+
+struct cloud {
+  const cloud_provider_t *p;
+  cloud_client_t client;
+  char          folder[512];          /* "" or "/Work" */
+  char          url[600];
+  mtx_t         token_lock;
+  char          access[2048];
+  unsigned long access_until;         /* 0: renew first */
+  bool          access_forever;       /* pCloud's tokens do not expire */
+  char          refresh[2048];
+  bool          rotated;
+  char          host[128];            /* pCloud's data centre */
+  http_conn_t   conn[2][H_HOSTS], link[2], auth;
+  mtx_t         ids_lock;
+  idmap_t      *ids;
+  unsigned      nids, idroom;
+  bool          have_space;
+  unsigned long space_at;
+  uint64_t      used, total;
+  char          last[160];
+};
+
+/* --- helpers -------------------------------------------------------------------- */
+
+static _kernel_oserror *cerr(int number, const char *token_default, const char *p0)
+{
+  return cloud_error(number, token_default, p0);
+}
+
+static bool is_auth_error(const _kernel_oserror *e)
+{
+  return e != NULL && e->errnum == CLOUD_ERROR(0xBD);
+}
+
+/* The request path c.davfs gave, as the provider's path; dir if it ended "/". */
+static bool path_from(cloud_t *c, const char *req, char *out, size_t size, bool *dir)
+{
+  char   tmp[PATH_MOST];
+  size_t n;
+
+  snprintf(tmp, sizeof tmp, "%s", req);
+  cloud_decode(tmp);
+  n = strlen(tmp);
+  if (dir != NULL)
+    *dir = n > 0 && tmp[n - 1] == '/';
+  while (n > 0 && tmp[n - 1] == '/')
+    tmp[--n] = '\0';
+  return (size_t)snprintf(out, size, "%s%s", c->folder, tmp) < size;
+}
+
+/* parent and leaf of a provider path ("/a/b" -> "/a", "b"; "/a" -> "", "a") */
+static void split(const char *path, char *parent, size_t psize, const char **leaf)
+{
+  const char *slash = strrchr(path, '/');
+
+  if (slash == NULL) {
+    parent[0] = '\0';
+    *leaf = path;
+    return;
+  }
+  snprintf(parent, psize, "%.*s", (int)(slash - path), path);
+  *leaf = slash + 1;
+}
+
+static http_conn_t *conn_for(cloud_t *c, http_conn_t *k, int which)
+{
+  const char *host = which == H_API || which == H_CONTENT ?
+                     (c->host[0] != '\0' ? c->host : c->p->hosts[which]) : c->p->hosts[which];
+
+  if (c->client.test[0] != '\0') {
+    /* A test server for every host (*Cloud Client ... -Test), said each time. */
+    if (k->host[0] == '\0') {
+      http_conn_t t;
+      http_init(&t);
+      if (http_parse_url(c->client.test, &t)) {
+        snprintf(k->host, sizeof k->host, "%s", t.host);
+        k->port = t.port;
+        k->tls = t.tls;
+        cloud_log("CloudFS: TEST: %s's requests go to %s", c->p->name, c->client.test);
+      }
+    }
+    return k;
+  }
+  if (strcmp(k->host, host) != 0) {
+    http_close(k);
+    snprintf(k->host, sizeof k->host, "%s", host);
+    k->port = 443;
+    k->tls = true;
+  }
+  return k;
+}
+
+/* --- tokens --------------------------------------------------------------------- */
+
+static _kernel_oserror *send_raw(http_conn_t *k, const creq_t *r, const char *auth,
+                                 const http_body_t *file, http_reply_t *reply);
+
+/* With the token lock: a new access token from the refresh token. */
+static _kernel_oserror *renew(cloud_t *c)
+{
+  creq_t          *r;
+  http_reply_t     reply;
+  json_t           j;
+  ctoken_t        *t;
+  _kernel_oserror *e;
+
+  if (c->access_forever && c->access[0] != '\0')
+    return cerr(CLOUD_E_SIGNIN, "CloudSignIn:%0 needs you to sign in again (Online Accounts)",
+                c->p->label);
+  if (c->refresh[0] == '\0')
+    return cerr(CLOUD_E_SIGNIN, "CloudSignIn:%0 needs you to sign in again (Online Accounts)",
+                c->p->label);
+  r = malloc(sizeof *r);
+  t = malloc(sizeof *t);
+  if (r == NULL || t == NULL) {
+    free(r);
+    free(t);
+    return cerr(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+  }
+  e = NULL;
+  if (!oauth_refresh_request(c->p, c->client.id, c->client.secret, c->refresh, r))
+    e = cerr(CLOUD_E_SIGNIN, "CloudSignIn:%0 needs you to sign in again (Online Accounts)",
+             c->p->label);
+  memset(&reply, 0, sizeof reply);
+  reply.limit = 65536;
+  if (e == NULL)
+    e = send_raw(conn_for(c, &c->auth, H_AUTH), r, NULL, NULL, &reply);
+  if (e == NULL && json_parse(&j, reply.data, reply.length)) {
+    if (oauth_token_reply(&j, t)) {
+      snprintf(c->access, sizeof c->access, "%s", t->access);
+      c->access_until = cloud_now_cs() +
+                        (t->expires_in > 120 ? (unsigned long)t->expires_in * 100 - EARLY_CS : 3000ul);
+      if (t->refresh[0] != '\0' && strcmp(t->refresh, c->refresh) != 0) {
+        snprintf(c->refresh, sizeof c->refresh, "%s", t->refresh);
+        c->rotated = true;
+      }
+    } else {
+      cloud_log("CloudFS: %s refused to renew the token (%s)", c->p->name, t->error);
+      e = cerr(CLOUD_E_SIGNIN, "CloudSignIn:%0 needs you to sign in again (Online Accounts)",
+               c->p->label);
+    }
+    json_free(&j);
+  } else if (e == NULL)
+    e = cerr(CLOUD_ERROR(0xC7), "CloudReply:%0's answer could not be read", c->p->label);
+  if (reply.data != NULL)
+    memset(reply.data, 0, reply.length);
+  http_reply_free(&reply);
+  memset(r, 0, sizeof *r);
+  memset(t, 0, sizeof *t);
+  free(r);
+  free(t);
+  return e;
+}
+
+/* The access token, renewed if it is due (or force); copied to out. */
+static _kernel_oserror *token(cloud_t *c, bool force, char *out, size_t size)
+{
+  _kernel_oserror *e = NULL;
+
+  mtx_lock(&c->token_lock);
+  if (force || c->access[0] == '\0' ||
+      (!c->access_forever && (long)(cloud_now_cs() - c->access_until) >= 0))
+    e = renew(c);
+  if (e == NULL)
+    snprintf(out, size, "%s", c->access);
+  mtx_unlock(&c->token_lock);
+  return e;
+}
+
+/* --- sending -------------------------------------------------------------------- */
+
+typedef struct {
+  const creq_t      *r;
+  const http_body_t *file;
+} upload_t;
+
+static long upload_read(void *ctx, uint64_t offset, void *buf, size_t size)
+{
+  const upload_t *u = ctx;
+  uint64_t        flen = u->file != NULL ? u->file->length : 0;
+  size_t          done = 0;
+
+  while (done < size) {
+    uint64_t at = offset + done;
+    if (at < u->r->body_len) {
+      size_t n = (size_t)(u->r->body_len - at);
+      if (n > size - done)
+        n = size - done;
+      memcpy((char *)buf + done, u->r->body + at, n);
+      done += n;
+    } else if (at < u->r->body_len + flen) {
+      uint64_t fa = at - u->r->body_len;
+      size_t   n = size - done;
+      long     got;
+      if (n > flen - fa)
+        n = (size_t)(flen - fa);
+      if (u->file->data != NULL) {
+        memcpy((char *)buf + done, u->file->data + fa, n);
+        got = (long)n;
+      } else
+        got = u->file->read(u->file->ctx, fa, (char *)buf + done, n);
+      if (got <= 0)
+        return done > 0 ? (long)done : -1;
+      done += (size_t)got;
+    } else if (at < u->r->body_len + flen + u->r->tail_len) {
+      size_t ta = (size_t)(at - u->r->body_len - flen);
+      size_t n = u->r->tail_len - ta;
+      if (n > size - done)
+        n = size - done;
+      memcpy((char *)buf + done, u->r->tail + ta, n);
+      done += n;
+    } else
+      break;
+  }
+  return (long)done;
+}
+
+static _kernel_oserror *send_raw(http_conn_t *k, const creq_t *r, const char *auth,
+                                 const http_body_t *file, http_reply_t *reply)
+{
+  char            *extra = malloc(4608);
+  http_body_t      body;
+  upload_t         u;
+  bool             has_body;
+  _kernel_oserror *e;
+
+  if (extra == NULL)
+    return cerr(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+  snprintf(extra, 4608, "%s%s%s%sAccept: application/json\r\n", r->headers,
+           auth != NULL ? "Authorization: Bearer " : "", auth != NULL ? auth : "",
+           auth != NULL ? "\r\n" : "");
+  memset(&body, 0, sizeof body);
+  has_body = r->upload || r->body_len > 0 || strcmp(r->method, "POST") == 0 ||
+             strcmp(r->method, "PUT") == 0 || strcmp(r->method, "PATCH") == 0;
+  if (r->upload) {
+    u.r = r;
+    u.file = file;
+    body.length = r->body_len + (file != NULL ? file->length : 0) + r->tail_len;
+    body.read = upload_read;
+    body.ctx = &u;
+  } else {
+    body.data = r->body;
+    body.length = r->body_len;
+  }
+  body.type = r->ctype[0] != '\0' ? r->ctype : NULL;
+  e = http_request(k, r->method, r->target, extra, has_body ? &body : NULL, reply);
+  memset(extra, 0, 4608);
+  free(extra);
+  return e;
+}
+
+/* Where a download's bytes go: forwarded to the caller's reply only once
+ * the status says they are the file's (2xx), else kept small (an error's
+ * JSON, a 302's body, pCloud's link). */
+typedef struct {
+  http_conn_t  *k;
+  http_reply_t *real;
+  http_reply_t  side;                 /* the JSON kept */
+  bool          to_real;
+} split_t;
+
+static bool grow(http_reply_t *r, const void *data, size_t length)
+{
+  size_t keep = length;
+
+  if (r->limit != 0 && r->length + keep > r->limit)
+    keep = r->limit > r->length ? r->limit - r->length : 0;
+  if (keep == 0)
+    return true;
+  {
+    char *more = realloc(r->data, r->length + keep + 1);
+    if (more == NULL)
+      return false;
+    r->data = more;
+    memcpy(r->data + r->length, data, keep);
+    r->length += keep;
+    r->data[r->length] = '\0';
+  }
+  return true;
+}
+
+static bool split_sink(void *ctx, const void *data, size_t length)
+{
+  split_t *s = ctx;
+
+  if (s->to_real && s->k->status >= 200 && s->k->status < 300) {
+    if (s->real->sink != NULL)
+      return s->real->sink(s->real->ctx, data, length);
+    return grow(s->real, data, length);
+  }
+  return grow(&s->side, data, length);
+}
+
+/* One request with the token, renewed and sent again once on a 401.  The
+ * reply's JSON (if any) is parsed into j (json_free after) unless the
+ * bytes went to real; status is the provider's in WebDAV's terms. */
+static _kernel_oserror *call(cloud_t *c, int side, const creq_t *r, const http_body_t *file,
+                             http_reply_t *real, bool to_real, json_t *j, int *status,
+                             char *location, size_t lsize)
+{
+  char            *tok = malloc(2048);
+  split_t          s;
+  http_reply_t     reply;
+  http_conn_t     *k = conn_for(c, &c->conn[side][r->host], r->host);
+  _kernel_oserror *e;
+
+  memset(j, 0, sizeof *j);
+  if (tok == NULL)
+    return cerr(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (!r->no_auth && (e = token(c, attempt > 0, tok, 2048)) != NULL)
+      break;
+    memset(&s, 0, sizeof s);
+    s.k = k;
+    s.real = real;
+    s.to_real = to_real && real != NULL;
+    s.side.limit = JSON_MOST;
+    memset(&reply, 0, sizeof reply);
+    reply.sink = split_sink;
+    reply.ctx = &s;
+    e = send_raw(k, r, r->no_auth ? NULL : tok, file, &reply);
+    if (is_auth_error(e) && attempt == 0 && !r->no_auth) {
+      http_reply_free(&s.side);
+      continue;                         /* the token is renewed and the request sent again */
+    }
+    if (is_auth_error(e))
+      e = cerr(CLOUD_E_SIGNIN, "CloudSignIn:%0 needs you to sign in again (Online Accounts)",
+               c->p->label);
+    break;
+  }
+  memset(tok, 0, 2048);
+  free(tok);
+  if (e == NULL) {
+    *status = k->status;
+    if (location != NULL)
+      snprintf(location, lsize, "%s", k->location);
+    if (s.side.length > 0 && json_parse(j, s.side.data, s.side.length)) {
+      /* j points into side's buffer: kept until json_done */
+      j->text = s.side.data;
+      s.side.data = NULL;
+    }
+    if (c->p->status_of != NULL && j->tok != NULL)
+      *status = c->p->status_of(*status, j);
+    else if (c->p->status_of != NULL) {
+      json_t none = { 0 };
+      *status = c->p->status_of(*status, &none);
+    }
+    if (*status >= 400)
+      snprintf(c->last, sizeof c->last, "%s %s: %d", r->method, r->target, *status);
+  }
+  http_reply_free(&s.side);
+  return e;
+}
+
+static void json_done(json_t *j)
+{
+  if (j->tok != NULL)
+    free((void *)j->text);
+  json_free(j);
+  j->text = NULL;
+}
+
+static void res_status(remote_res_t *res, int status, int ok_as)
+{
+  res->status = status >= 200 && status < 300 ? ok_as : status;
+  snprintf(res->reason, sizeof res->reason, "%s", status >= 400 ? "(from the service)" : "");
+}
+
+/* --- IDs ------------------------------------------------------------------------- */
+
+static bool id_find(cloud_t *c, const char *path, char *id, size_t size, bool *dir)
+{
+  bool found = false;
+
+  mtx_lock(&c->ids_lock);
+  for (unsigned i = 0; i < c->nids && !found; i++)
+    if (strcmp(c->ids[i].path, path) == 0) {
+      snprintf(id, size, "%s", c->ids[i].id);
+      if (dir != NULL)
+        *dir = c->ids[i].dir;
+      found = true;
+    }
+  mtx_unlock(&c->ids_lock);
+  return found;
+}
+
+static void id_set(cloud_t *c, const char *path, const char *id, bool dir)
+{
+  mtx_lock(&c->ids_lock);
+  for (unsigned i = 0; i < c->nids; i++)
+    if (strcmp(c->ids[i].path, path) == 0) {
+      snprintf(c->ids[i].id, sizeof c->ids[i].id, "%s", id);
+      c->ids[i].dir = dir;
+      mtx_unlock(&c->ids_lock);
+      return;
+    }
+  if (c->nids == c->idroom) {
+    unsigned room = c->idroom != 0 ? c->idroom * 2 : 64;
+    idmap_t *more = realloc(c->ids, room * sizeof *more);
+    if (more == NULL) {
+      mtx_unlock(&c->ids_lock);
+      return;
+    }
+    c->ids = more;
+    c->idroom = room;
+  }
+  if ((c->ids[c->nids].path = malloc(strlen(path) + 1)) != NULL) {
+    strcpy(c->ids[c->nids].path, path);
+    snprintf(c->ids[c->nids].id, sizeof c->ids[c->nids].id, "%s", id);
+    c->ids[c->nids].dir = dir;
+    c->nids++;
+  }
+  mtx_unlock(&c->ids_lock);
+}
+
+/* path and everything under it forgotten (removed or moved) */
+static void id_forget(cloud_t *c, const char *path)
+{
+  size_t n = strlen(path);
+
+  mtx_lock(&c->ids_lock);
+  for (unsigned i = 0; i < c->nids;) {
+    if (strncmp(c->ids[i].path, path, n) == 0 &&
+        (c->ids[i].path[n] == '\0' || c->ids[i].path[n] == '/')) {
+      free(c->ids[i].path);
+      c->ids[i] = c->ids[--c->nids];
+    } else
+      i++;
+  }
+  mtx_unlock(&c->ids_lock);
+}
+
+typedef struct {
+  cloud_t    *c;
+  const char *dir;                    /* the folder listed */
+  const char *href;                   /* its request path, ending "/" */
+  bool      (*each)(void *ctx, const dav_prop_t *p);
+  void       *ctx;
+  char      **seen;                   /* names given, for name~2 */
+  unsigned    nseen, seenroom;
+  bool        stop;
+} lister_t;
+
+static bool seen_add(lister_t *l, const char *name)
+{
+  for (unsigned i = 0; i < l->nseen; i++)
+    if (strcasecmp(l->seen[i], name) == 0)
+      return false;
+  if (l->nseen == l->seenroom) {
+    unsigned room = l->seenroom != 0 ? l->seenroom * 2 : 64;
+    char   **more = realloc(l->seen, room * sizeof *more);
+    if (more == NULL)
+      return true;
+    l->seen = more;
+    l->seenroom = room;
+  }
+  if ((l->seen[l->nseen] = malloc(strlen(name) + 1)) != NULL)
+    strcpy(l->seen[l->nseen++], name);
+  return true;
+}
+
+static bool listed(void *ctx, const centry_t *e)
+{
+  lister_t  *l = ctx;
+  char       name[300], path[PATH_MOST], enc[900];
+  dav_prop_t p;
+
+  if (l->stop)
+    return false;
+  if (e->readonly)
+    return true;                      /* Google's own documents: not yet (Doc.Plans.CloudDrives 2) */
+  snprintf(name, sizeof name, "%s", e->name);
+  for (unsigned k = 2; !seen_add(l, name) && k < 1000; k++)
+    snprintf(name, sizeof name, "%.240s~%u", e->name, k);
+  snprintf(path, sizeof path, "%s/%s", l->dir, name);
+  if (e->id[0] != '\0' && l->c->p->by_id)
+    id_set(l->c, path, e->id, e->dir);
+  if (l->each == NULL)
+    return true;
+  memset(&p, 0, sizeof p);
+  cloud_encode(name, enc, sizeof enc, false);
+  snprintf(p.href, sizeof p.href, "%s%s%s", l->href, enc, e->dir ? "/" : "");
+  p.collection = e->dir;
+  p.have_length = e->have_size;
+  p.length = e->size;
+  p.have_date = e->mtime >= 0;
+  p.mtime = e->mtime;
+  snprintf(p.etag, sizeof p.etag, "%s", e->version);
+  if (!l->each(l->ctx, &p))
+    l->stop = true;
+  return !l->stop;
+}
+
+static void lister_free(lister_t *l)
+{
+  for (unsigned i = 0; i < l->nseen; i++)
+    free(l->seen[i]);
+  free(l->seen);
+}
+
+/* Every page of dir's listing through l; status the last request's. */
+static _kernel_oserror *list_all(cloud_t *c, int side, const char *dir, const char *id,
+                                 lister_t *l, bool first_only, int *status)
+{
+  creq_t          *r = malloc(sizeof *r);
+  char            *cursor = malloc(2048);
+  cargs_t          a;
+  json_t           j;
+  _kernel_oserror *e = NULL;
+
+  if (r == NULL || cursor == NULL) {
+    free(r);
+    free(cursor);
+    return cerr(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+  }
+  memset(&a, 0, sizeof a);
+  a.path = dir;
+  a.id = id;
+  a.dir = true;
+  cursor[0] = '\0';
+  for (unsigned page = 0; page < 1000; page++) {
+    if (!c->p->list(&a, cursor, r)) {
+      e = cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+      break;
+    }
+    if ((e = call(c, side, r, NULL, NULL, false, &j, status, NULL, 0)) != NULL)
+      break;
+    if (*status != 200) {
+      json_done(&j);
+      break;
+    }
+    if (j.tok == NULL || !c->p->list_reply(&j, listed, l, cursor, 2048)) {
+      json_done(&j);
+      e = cerr(CLOUD_ERROR(0xC7), "CloudReply:%0's answer could not be read", c->p->label);
+      break;
+    }
+    json_done(&j);
+    if (cursor[0] == '\0' || first_only || l->stop)
+      break;
+  }
+  free(r);
+  free(cursor);
+  return e;
+}
+
+/* The ID of path (by_id services), finding it if it is not known. */
+static _kernel_oserror *resolve(cloud_t *c, int side, const char *path, char *id, size_t size,
+                                bool *found)
+{
+  char             parent[PATH_MOST], pid[160];
+  const char      *leaf;
+  bool             pfound;
+  lister_t         l;
+  int              status = 0;
+  _kernel_oserror *e;
+
+  *found = true;
+  if (path[0] == '\0') {
+    snprintf(id, size, "%s", c->p->root_id);
+    return NULL;
+  }
+  if (id_find(c, path, id, size, NULL))
+    return NULL;
+  split(path, parent, sizeof parent, &leaf);
+  if ((e = resolve(c, side, parent, pid, sizeof pid, &pfound)) != NULL)
+    return e;
+  if (!pfound) {
+    *found = false;
+    return NULL;
+  }
+  memset(&l, 0, sizeof l);
+  l.c = c;
+  l.dir = parent;
+  e = list_all(c, side, parent, pid, &l, false, &status);
+  lister_free(&l);
+  if (e != NULL)
+    return e;
+  if (!id_find(c, path, id, size, NULL))
+    *found = false;
+  (void)leaf;
+  return NULL;
+}
+
+/* --- the operations ------------------------------------------------------------- */
+
+static _kernel_oserror *op_list(void *rc, int side, const char *path, int depth,
+                                bool (*each)(void *ctx, const dav_prop_t *p), void *ctx,
+                                remote_res_t *res)
+{
+  cloud_t         *c = rc;
+  char             dir[PATH_MOST], id[160] = "";
+  bool             found = true;
+  lister_t         l;
+  dav_prop_t       self;
+  int              status = 0;
+  _kernel_oserror *e;
+
+  if (!path_from(c, path, dir, sizeof dir, NULL))
+    return cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+  if (c->p->by_id && (e = resolve(c, side, dir, id, sizeof id, &found)) != NULL)
+    return e;
+  if (!found) {
+    res_status(res, 404, 404);
+    return NULL;
+  }
+  memset(&l, 0, sizeof l);
+  l.c = c;
+  l.dir = dir;
+  l.href = path;
+  l.each = depth > 0 ? each : NULL;
+  l.ctx = ctx;
+  e = list_all(c, side, dir, id, &l, depth == 0, &status);
+  lister_free(&l);
+  if (e == NULL && status == 200) {
+    /* the folder itself, with the account's space at the top */
+    memset(&self, 0, sizeof self);
+    snprintf(self.href, sizeof self.href, "%s", path);
+    self.collection = true;
+    if (strcmp(path, "/") == 0) {
+      if (!c->have_space || cloud_now_cs() - c->space_at > SPACE_CS) {
+        creq_t *r = malloc(sizeof *r);
+        json_t  j;
+        int     st = 0;
+        if (r != NULL && c->p->space(r) &&
+            call(c, side, r, NULL, NULL, false, &j, &st, NULL, 0) == NULL) {
+          if (st == 200 && j.tok != NULL && c->p->space_reply(&j, &c->used, &c->total)) {
+            c->have_space = true;
+            c->space_at = cloud_now_cs();
+          }
+          json_done(&j);
+        }
+        free(r);
+      }
+      if (c->have_space) {
+        self.have_quota = true;
+        self.quota_used = c->used;
+        self.quota_free = c->total == UINT64_MAX ? UINT64_MAX - c->used
+                        : c->total > c->used ? c->total - c->used : 0;
+      }
+    }
+    (void)each(ctx, &self);
+  }
+  res_status(res, status, 207);
+  return e;
+}
+
+/* The provider's arguments for path: its parent, leaf and the IDs. */
+typedef struct {
+  char    path[PATH_MOST], parent[PATH_MOST], id[160], pid[160];
+  bool    found, pfound, dir;
+  cargs_t a;
+} target_t;
+
+static _kernel_oserror *target(cloud_t *c, int side, const char *req, target_t *t)
+{
+  const char      *leaf;
+  _kernel_oserror *e;
+
+  memset(t, 0, sizeof *t);
+  if (!path_from(c, req, t->path, sizeof t->path, &t->dir))
+    return cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+  split(t->path, t->parent, sizeof t->parent, &leaf);
+  t->found = t->pfound = true;
+  if (c->p->by_id) {
+    if ((e = resolve(c, side, t->parent, t->pid, sizeof t->pid, &t->pfound)) != NULL)
+      return e;
+    if (t->pfound && (e = resolve(c, side, t->path, t->id, sizeof t->id, &t->found)) != NULL)
+      return e;
+  }
+  t->a.path = t->path;
+  t->a.id = t->id;
+  t->a.parent_path = t->parent;
+  t->a.parent_id = t->pid;
+  t->a.name = leaf;
+  t->a.dir = t->dir;
+  return NULL;
+}
+
+static _kernel_oserror *op_get(void *rc, int side, const char *path, uint64_t from,
+                               uint64_t length, http_reply_t *reply, remote_res_t *res)
+{
+  cloud_t         *c = rc;
+  target_t        *t = malloc(sizeof *t);
+  creq_t          *r = malloc(sizeof *r);
+  char            *location = malloc(1024);
+  json_t           j;
+  int              status = 0;
+  _kernel_oserror *e = NULL;
+
+  if (t == NULL || r == NULL || location == NULL) {
+    e = cerr(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+    goto out;
+  }
+  if ((e = target(c, side, path, t)) != NULL)
+    goto out;
+  if (!t->found || !t->pfound) {
+    res_status(res, 404, 404);
+    goto out;
+  }
+  t->a.from = from;
+  t->a.count = length;
+  if (!c->p->get(&t->a, r)) {
+    e = cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+    goto out;
+  }
+  e = call(c, side, r, NULL, reply, c->p->get_link == NULL, &j, &status, location, 1024);
+  if (e == NULL && c->p->get_link != NULL && status == 200) {
+    if (j.tok == NULL || !c->p->get_link(&j, location, 1024))
+      status = 502;
+    else
+      status = 302;
+  }
+  json_done(&j);
+  if (e == NULL && (status == 301 || status == 302 || status == 303 || status == 307)) {
+    /* The bytes are elsewhere, with their own authorisation: no token there. */
+    http_conn_t *k = &c->link[side];
+    http_conn_t  t2;
+    creq_t      *r2 = r;
+    http_init(&t2);
+    if (location[0] == '/' && c->client.test[0] != '\0') {
+      /* a test server's own path */
+      snprintf(r2->target, sizeof r2->target, "%s", location);
+      k = conn_for(c, &c->conn[side][H_CONTENT], H_CONTENT);
+    } else if (!http_parse_url(location, &t2)) {
+      e = cerr(CLOUD_ERROR(0xC7), "CloudReply:%0's answer could not be read", c->p->label);
+      goto out;
+    } else {
+      const char *q = strstr(location, "://");
+      q = q != NULL ? strchr(q + 3, '/') : NULL;
+      if (strcmp(k->host, t2.host) != 0 || k->port != t2.port || k->tls != t2.tls) {
+        http_close(k);
+        snprintf(k->host, sizeof k->host, "%s", t2.host);
+        k->port = t2.port;
+        k->tls = t2.tls;
+      }
+      snprintf(r2->target, sizeof r2->target, "%s", q != NULL ? q : "/");
+    }
+    snprintf(r2->method, sizeof r2->method, "GET");
+    r2->body_len = 0;
+    r2->upload = false;
+    r2->ctype[0] = '\0';
+    /* only the Range is kept */
+    {
+      char *range = strstr(r2->headers, "Range: ");
+      char  keep[128] = "";
+      if (range != NULL)
+        snprintf(keep, sizeof keep, "%.*s", (int)(strcspn(range, "\r") + 2), range);
+      snprintf(r2->headers, sizeof r2->headers, "%s", keep);
+    }
+    {
+      split_t      s;
+      http_reply_t rp;
+      memset(&s, 0, sizeof s);
+      s.k = k;
+      s.real = reply;
+      s.to_real = true;
+      s.side.limit = 65536;
+      memset(&rp, 0, sizeof rp);
+      rp.sink = split_sink;
+      rp.ctx = &s;
+      e = send_raw(k, r2, NULL, NULL, &rp);
+      status = k->status;
+      http_reply_free(&s.side);
+    }
+  }
+  if (e == NULL) {
+    res->status = status == 206 ? 206 : status == 416 ? 416 : status;
+    snprintf(res->reason, sizeof res->reason, "%s", status >= 400 ? "(from the service)" : "");
+  }
+out:
+  free(t);
+  free(r);
+  free(location);
+  return e;
+}
+
+static _kernel_oserror *op_put(void *rc, int side, const char *path, const http_body_t *body,
+                               remote_res_t *res)
+{
+  cloud_t         *c = rc;
+  target_t        *t = malloc(sizeof *t);
+  creq_t          *r = malloc(sizeof *r);
+  json_t           j;
+  centry_t         ent;
+  int              status = 0;
+  _kernel_oserror *e = NULL;
+
+  if (t == NULL || r == NULL) {
+    e = cerr(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+    goto out;
+  }
+  if ((e = target(c, side, path, t)) != NULL)
+    goto out;
+  if (!t->pfound) {
+    res_status(res, 409, 409);
+    goto out;
+  }
+  t->a.length = body->length;
+  if (!c->p->put(&t->a, t->found && t->id[0] != '\0', r)) {
+    e = cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+    goto out;
+  }
+  if ((e = call(c, side, r, body, NULL, false, &j, &status, NULL, 0)) != NULL)
+    goto out;
+  if (status >= 200 && status < 300 && j.tok != NULL && c->p->entry_reply != NULL &&
+      c->p->entry_reply(&j, &ent)) {
+    snprintf(res->etag, sizeof res->etag, "%s", ent.version);
+    if (c->p->by_id && ent.id[0] != '\0')
+      id_set(c, t->path, ent.id, false);
+  }
+  json_done(&j);
+  res_status(res, status, 201);
+out:
+  free(t);
+  free(r);
+  return e;
+}
+
+static _kernel_oserror *simple(cloud_t *c, int side, const char *path, int which,
+                               remote_res_t *res)
+{
+  target_t        *t = malloc(sizeof *t);
+  creq_t          *r = malloc(sizeof *r);
+  json_t           j;
+  centry_t         ent;
+  int              status = 0;
+  bool             ok;
+  _kernel_oserror *e = NULL;
+
+  if (t == NULL || r == NULL) {
+    e = cerr(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+    goto out;
+  }
+  if ((e = target(c, side, path, t)) != NULL)
+    goto out;
+  if (which == 0) {                                   /* mkdir */
+    if (!t->pfound) {
+      res_status(res, 409, 409);
+      goto out;
+    }
+    if (c->p->by_id && t->found) {
+      res_status(res, 405, 405);
+      goto out;
+    }
+    ok = c->p->mkdir(&t->a, r);
+  } else {                                            /* remove */
+    if (!t->found || !t->pfound) {
+      res_status(res, 404, 404);
+      goto out;
+    }
+    if (c->p->by_id) {
+      bool dir = false;
+      if (id_find(c, t->path, t->id, sizeof t->id, &dir))
+        t->a.dir = dir;
+    }
+    ok = c->p->remove(&t->a, r);
+  }
+  if (!ok) {
+    e = cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+    goto out;
+  }
+  if ((e = call(c, side, r, NULL, NULL, false, &j, &status, NULL, 0)) != NULL)
+    goto out;
+  if (which == 0 && status >= 200 && status < 300 && c->p->by_id && j.tok != NULL &&
+      c->p->entry_reply != NULL && c->p->entry_reply(&j, &ent) && ent.id[0] != '\0')
+    id_set(c, t->path, ent.id, true);
+  if (which == 1 && status >= 200 && status < 300)
+    id_forget(c, t->path);
+  json_done(&j);
+  res_status(res, status, which == 0 ? 201 : 204);
+out:
+  free(t);
+  free(r);
+  return e;
+}
+
+static _kernel_oserror *op_mkdir(void *rc, int side, const char *path, remote_res_t *res)
+{
+  return simple(rc, side, path, 0, res);
+}
+
+static _kernel_oserror *op_remove(void *rc, int side, const char *path, remote_res_t *res)
+{
+  return simple(rc, side, path, 1, res);
+}
+
+static _kernel_oserror *op_move(void *rc, int side, const char *from, const char *to,
+                                remote_res_t *res)
+{
+  cloud_t         *c = rc;
+  target_t        *a = malloc(sizeof *a), *b = malloc(sizeof *b);
+  creq_t          *r = malloc(sizeof *r);
+  json_t           j;
+  int              status = 0;
+  _kernel_oserror *e = NULL;
+
+  if (a == NULL || b == NULL || r == NULL) {
+    e = cerr(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+    goto out;
+  }
+  if ((e = target(c, side, from, a)) != NULL || (e = target(c, side, to, b)) != NULL)
+    goto out;
+  if (!a->found || !a->pfound) {
+    res_status(res, 404, 404);
+    goto out;
+  }
+  if (!b->pfound) {
+    res_status(res, 409, 409);
+    goto out;
+  }
+  if (c->p->by_id && b->found && b->id[0] != '\0') {
+    res_status(res, 412, 412);          /* Overwrite: F, as WebDAV's MOVE is sent */
+    goto out;
+  }
+  if (c->p->by_id) {
+    bool dir = false;
+    if (id_find(c, a->path, a->id, sizeof a->id, &dir))
+      a->a.dir = dir;
+  }
+  b->a.dir = a->a.dir;
+  if (!c->p->move(&a->a, &b->a, r)) {
+    e = cerr(CLOUD_ERROR(0xCC), "CloudBadName:Bad name", NULL);
+    goto out;
+  }
+  if ((e = call(c, side, r, NULL, NULL, false, &j, &status, NULL, 0)) != NULL)
+    goto out;
+  json_done(&j);
+  if (status >= 200 && status < 300) {
+    char id[160];
+    bool dir = a->a.dir;
+    snprintf(id, sizeof id, "%s", a->id);
+    id_forget(c, a->path);
+    if (c->p->by_id && id[0] != '\0')
+      id_set(c, b->path, id, dir);
+  }
+  res_status(res, status, 201);
+out:
+  free(a);
+  free(b);
+  free(r);
+  return e;
+}
+
+static void op_release(void *rc)
+{
+  cloud_t *c = rc;
+
+  for (int s = 0; s < 2; s++) {
+    for (int h = 0; h < H_HOSTS; h++)
+      http_close(&c->conn[s][h]);
+    http_close(&c->link[s]);
+  }
+  http_close(&c->auth);
+  for (unsigned i = 0; i < c->nids; i++)
+    free(c->ids[i].path);
+  free(c->ids);
+  mtx_destroy(&c->token_lock);
+  mtx_destroy(&c->ids_lock);
+  memset(c, 0, sizeof *c);
+  free(c);
+}
+
+static const remote_ops_t cloud_ops = {
+  "Cloud", op_list, op_get, op_put, op_mkdir, op_remove, op_move, op_release
+};
+
+/* --- mounting and the rest -------------------------------------------------------- */
+
+_kernel_oserror *cloud_mount(const char *address, const char *label, const char *account,
+                             const char *secret, char *name_out, size_t size)
+{
+  const cloud_provider_t *p = cloud_provider_named(address != NULL ? address : "");
+  cloud_t                *c;
+  const char             *folder;
+  _kernel_oserror        *e;
+
+  if (p == NULL)
+    return cerr(CLOUD_ERROR(0xCC), "CloudAddress:That is not a cloud: address CloudFS knows", NULL);
+  if ((c = calloc(1, sizeof *c)) == NULL)
+    return cerr(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+  c->p = p;
+  if (!cloud_client_of(p, &c->client)) {
+    free(c);
+    return cerr(CLOUD_E_NOCLIENT, "CloudNoClient:This computer has no %0 client ID (*Cloud Client)",
+                p->label);
+  }
+  if (secret == NULL ||
+      !oauth_secret_read(secret, c->refresh, sizeof c->refresh, c->access, sizeof c->access,
+                         c->host, sizeof c->host)) {
+    free(c);
+    return cerr(CLOUD_E_SIGNIN, "CloudSignIn:%0 needs you to sign in again (Online Accounts)",
+                p->label);
+  }
+  c->access_forever = !p->oauth.refresh;
+  c->access_until = 0;
+  if (c->access_forever && c->access[0] == '\0') {
+    free(c);
+    return cerr(CLOUD_E_SIGNIN, "CloudSignIn:%0 needs you to sign in again (Online Accounts)",
+                p->label);
+  }
+  folder = strchr(address, '/');
+  if (folder != NULL && strncasecmp(address, "cloud:", 6) == 0) {
+    snprintf(c->folder, sizeof c->folder, "%s", folder);
+    cloud_decode(c->folder);
+    while (strlen(c->folder) > 1 && c->folder[strlen(c->folder) - 1] == '/')
+      c->folder[strlen(c->folder) - 1] = '\0';
+    if (strcmp(c->folder, "/") == 0)
+      c->folder[0] = '\0';
+  }
+  mtx_init(&c->token_lock, mtx_plain);
+  mtx_init(&c->ids_lock, mtx_plain);
+  for (int s = 0; s < 2; s++) {
+    for (int h = 0; h < H_HOSTS; h++)
+      http_init(&c->conn[s][h]);
+    http_init(&c->link[s]);
+  }
+  http_init(&c->auth);
+  snprintf(c->url, sizeof c->url, "%s%s%s%s", p->scheme, c->folder,
+           account != NULL && *account != '\0' ? " " : "", account != NULL ? account : "");
+  {
+    char url[600];
+    snprintf(url, sizeof url, "%s", c->url);
+    e = davfs_mount_remote(&cloud_ops, c, url, label, p->name, name_out, size);
+  }
+  return e;
+}
+
+/* A renewed refresh token for a mounted disc, given once (Network saves it). */
+bool cloud_rotated(const char *disc, char *secret, size_t size)
+{
+  cloud_t *c = davfs_remote_of(disc);
+  bool     got = false;
+
+  if (c == NULL)
+    return false;
+  mtx_lock(&c->token_lock);
+  if (c->rotated && oauth_secret_make(c->refresh, c->access_forever ? c->access : NULL, c->host,
+                                      secret, size)) {
+    c->rotated = false;
+    got = true;
+  }
+  mtx_unlock(&c->token_lock);
+  return got;
+}
+
+const char *cloud_provider_of(const char *disc)
+{
+  cloud_t *c = davfs_remote_of(disc);
+  return c != NULL ? c->p->label : NULL;
+}

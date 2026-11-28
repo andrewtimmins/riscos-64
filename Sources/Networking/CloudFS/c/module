@@ -1,0 +1,533 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: the CloudFS module (Doc.Plans.CloudDrives): its SWI, *Cloud,
+ * the client IDs, the worker (write-back of files closed after writing,
+ * c.davfs's) and the ticker that wakes it.
+ *
+ * CloudFS_Client (&821C0) takes ShareFS_Client's reason numbers, as
+ * WebDAV_Client and SFTP_Client do, and adds its own:
+ *   0  on: nothing to start
+ *   1  a disc heard: none, R1 -1
+ *   2  mount: R1 the address (cloud:onedrive, cloud:googledrive/Work,
+ *      ...), R2 a name for the disc or 0, R3 a 32-byte buffer, R4 the
+ *      account's name to show (its e-mail) or 0, R5 the account's secret
+ *      (from reason 8, kept in Network.Secrets) -> the name it is mounted
+ *      as (Cloud::<name>)
+ *   3  dismount: R1 the mounted name
+ *   4  a disc mounted: R1 which (from 0), R2 a 32-byte buffer for its
+ *      name, R3 a 600-byte buffer for its address -> R1 the next (-1 at
+ *      the end), R4 0, R5 flags (bit 0 gone, bit 1 https), R6 files
+ *      waiting to be sent back
+ *   5  log on: nothing (the service's sign-in is reasons 7 to 9)
+ *   6  check: R1 the mounted name -> R5 flags (bit 0 gone)
+ *   7  start signing in: R1 the service (OneDrive, GoogleDrive, Dropbox,
+ *      pCloud, Box), R2 a 1600-byte buffer for the address the person
+ *      goes to, R3 a 32-byte buffer for the code they enter there ("" for
+ *      the browser flow) -> R1 a handle, R4 0 device code (show the code
+ *      and address), 1 browser (open the address)
+ *   8  poll: R1 the handle, R2 a buffer for the secret (at least 4400
+ *      bytes), R3 its size -> R4 0 still waiting (ask again in a second),
+ *      1 signed in (the secret filled in: save it, owner-only, never show
+ *      it); an error if refused or too late
+ *   9  cancel: R1 the handle
+ *  10  a renewed secret: R1 the mounted name, R2 a buffer, R3 its size ->
+ *      R4 1 if the service renewed the account's token since the last
+ *      ask (save the new secret), else 0
+ *  11  a service's client: R1 the service, R2 the client ID, R3 its
+ *      secret or 0, R4 a test server's address or 0 (testing only)
+ * Secrets and tokens are kept in the module's memory and never logged. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "mbedtls_riscos64.h"
+
+#include "CloudFSHdr.h"
+#include "dav.h"
+#include "cloud.h"
+#include "cloudfs.h"
+
+void *Resources(void);
+
+
+static messages_t     messages = MESSAGES_INIT("Resources:$.Resources.CloudFS.Messages");
+static unsigned long  worker;
+static volatile int   pending;
+static bool           ticking;
+static cloud_client_t clients[8];
+static bool           client_set[8];
+static mtx_t          clients_lock;
+
+unsigned long cloud_now_cs(void)
+{
+  unsigned long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return t;
+}
+
+/* c.davfs and c.http's names for the same things */
+unsigned long dav_now_cs(void)
+{
+  return cloud_now_cs();
+}
+
+_kernel_oserror *cloud_error(int number, const char *token_default, const char *p0)
+{
+  return messages_error(&messages, number, token_default, p0, NULL);
+}
+
+_kernel_oserror *dav_error(int number, const char *token_default, const char *p0)
+{
+  return cloud_error(number, token_default, p0);
+}
+
+static void vlog(const char *fmt, va_list ap)
+{
+  static void (*out)(long c);
+  char        line[400];
+
+  vsnprintf(line, sizeof line, fmt, ap);
+  if (out == NULL) {
+    long r0 = 0, r1 = 0;
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    out = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = line; *c != '\0'; c++)
+    out((unsigned char)*c);
+  out('\r');
+  out('\n');
+}
+
+void cloud_log(const char *fmt, ...)
+{
+  va_list ap;
+
+  va_start(ap, fmt);
+  vlog(fmt, ap);
+  va_end(ap);
+}
+
+void dav_log(const char *fmt, ...)
+{
+  va_list ap;
+
+  va_start(ap, fmt);
+  vlog(fmt, ap);
+  va_end(ap);
+}
+
+bool cloud_random(void *buf, size_t n)
+{
+  return mbedtls_riscos64_random(buf, n);
+}
+
+void cloud_wake_worker(void)
+{
+  __atomic_store_n(&pending, 1, __ATOMIC_RELEASE);
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+void dav_wake_worker(void)
+{
+  cloud_wake_worker();
+}
+
+/* --- client IDs (Doc.Plans.CloudDrives 4) ------------------------------------ */
+
+static int provider_index(const cloud_provider_t *p)
+{
+  for (int i = 0; cloud_providers[i] != NULL && i < 8; i++)
+    if (cloud_providers[i] == p)
+      return i;
+  return -1;
+}
+
+bool cloud_client_of(const cloud_provider_t *p, cloud_client_t *out)
+{
+  int  i = provider_index(p);
+  bool ok;
+
+  if (i < 0)
+    return false;
+  mtx_lock(&clients_lock);
+  ok = client_set[i];
+  if (ok)
+    *out = clients[i];
+  mtx_unlock(&clients_lock);
+  return ok;
+}
+
+_kernel_oserror *cloud_client_set(const char *provider, const char *id, const char *secret,
+                                  const char *test)
+{
+  const cloud_provider_t *p = cloud_provider_named(provider != NULL ? provider : "");
+  int                     i = p != NULL ? provider_index(p) : -1;
+
+  if (i < 0)
+    return cloud_error(CLOUD_ERROR(0xCC), "CloudAddress:That is not a cloud: address CloudFS knows", NULL);
+  mtx_lock(&clients_lock);
+  memset(&clients[i], 0, sizeof clients[i]);
+  snprintf(clients[i].id, sizeof clients[i].id, "%s", id != NULL ? id : "");
+  snprintf(clients[i].secret, sizeof clients[i].secret, "%s", secret != NULL ? secret : "");
+  snprintf(clients[i].test, sizeof clients[i].test, "%s", test != NULL ? test : "");
+  client_set[i] = clients[i].id[0] != '\0';
+  mtx_unlock(&clients_lock);
+  if (test != NULL && *test != '\0')
+    cloud_log("CloudFS: TEST: %s's requests will go to %s, not the service", p->name, test);
+  return NULL;
+}
+
+/* --- the worker and the ticker ------------------------------------------------- */
+
+_kernel_oserror *cloudfs_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  __atomic_store_n(&pending, 0, __ATOMIC_RELEASE);
+  if (davfs_work())
+    __atomic_store_n(&pending, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+_kernel_oserror *cloudfs_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (__atomic_load_n(&pending, __ATOMIC_ACQUIRE) != 0 && worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  return NULL;
+}
+
+extern void cloudfs_free_entry(void);
+
+_kernel_oserror *cloudfs_init(const char *tail, int podule_base, void *pw)
+{
+  (void)tail;
+  (void)podule_base;
+  mtx_init(&clients_lock, mtx_plain);
+  resourcefiles_register(Resources());
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, cloudfs_work_entry, pw, "CloudFS", -1L, &worker) !=
+      NULL)
+    worker = 0;
+  ticking = _swix(OS_CallEvery, _INR(0, 2), 49L, cloudfs_tick_entry, pw) == NULL;
+  (void)_swix(Free_Register, _INR(0, 2), (long)CLOUD_FS_NUMBER, cloudfs_free_entry, pw);
+  return NULL;
+}
+
+_kernel_oserror *cloudfs_final(int fatal, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)fatal;
+  (void)podule;
+  if ((e = davfs_final()) != NULL)
+    return e;
+  signin_final();
+  (void)_swix(Free_DeRegister, _INR(0, 2), (long)CLOUD_FS_NUMBER, cloudfs_free_entry, pw);
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), cloudfs_tick_entry, pw);
+  ticking = false;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  memset(clients, 0, sizeof clients);
+  messages_close(&messages);
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void cloudfs_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service_number, r, Resources());
+}
+
+/* --- CloudFS_Client ---------------------------------------------------------------- */
+
+static _kernel_oserror *client(_kernel_swi_regs *r)
+{
+  static _kernel_oserror bad = { 0x1E6, "Unknown CloudFS_Client reason" };
+
+  switch (r->r[0]) {
+  case 0:
+    return NULL;
+  case 1:
+    r->r[1] = -1;
+    return NULL;
+  case 2: {
+    char             name[32];
+    _kernel_oserror *e = cloud_mount((const char *)r->r[1], (const char *)r->r[2],
+                                     (const char *)r->r[4], (const char *)r->r[5], name,
+                                     sizeof name);
+    if (e == NULL && r->r[3] != 0)
+      snprintf((char *)r->r[3], 32, "%s", name);
+    return e;
+  }
+  case 3:
+    return davfs_dismount((const char *)r->r[1]);
+  case 4: {
+    dav_disc_info_t d;
+    unsigned        at = (unsigned)r->r[1];
+    if (r->r[1] < 0 || !davfs_at(at, &d)) {
+      r->r[1] = -1;
+      return NULL;
+    }
+    if (r->r[2] != 0)
+      snprintf((char *)r->r[2], 32, "%s", d.name);
+    if (r->r[3] != 0)
+      snprintf((char *)r->r[3], 600, "%s", d.url);
+    r->r[1] = (long)(at + 1);
+    r->r[4] = 0;
+    r->r[5] = 2;
+    r->r[6] = (long)d.dirty;
+    return NULL;
+  }
+  case 5:
+    return NULL;
+  case 6: {
+    bool             gone = false;
+    _kernel_oserror *e = davfs_check((const char *)r->r[1], &gone);
+    r->r[5] = gone ? 1 : 0;
+    return e;
+  }
+  case 7: {
+    cloud_signin_t  *s = malloc(sizeof *s);
+    long             handle = 0;
+    _kernel_oserror *e;
+    if (s == NULL)
+      return cloud_error(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+    e = signin_start((const char *)r->r[1], &handle, s);
+    if (e == NULL) {
+      if (r->r[2] != 0)
+        snprintf((char *)r->r[2], 1600, "%s", s->url);
+      if (r->r[3] != 0)
+        snprintf((char *)r->r[3], 32, "%s", s->code);
+      r->r[1] = handle;
+      r->r[4] = s->flow;
+    }
+    free(s);
+    return e;
+  }
+  case 8: {
+    int              state = 0;
+    _kernel_oserror *e;
+    if (r->r[2] == 0 || r->r[3] < 4400)
+      return cloud_error(0x1E4, "CloudSmall:The buffer is too small", NULL);
+    e = signin_poll(r->r[1], &state, (char *)r->r[2], (size_t)r->r[3]);
+    r->r[4] = state;
+    return e;
+  }
+  case 9:
+    signin_cancel(r->r[1]);
+    return NULL;
+  case 10:
+    r->r[4] = r->r[2] != 0 && cloud_rotated((const char *)r->r[1], (char *)r->r[2],
+                                            (size_t)r->r[3]) ? 1 : 0;
+    return NULL;
+  case 11:
+    return cloud_client_set((const char *)r->r[1], (const char *)r->r[2], (const char *)r->r[3],
+                            (const char *)r->r[4]);
+  }
+  return &bad;
+}
+
+_kernel_oserror *cloudfs_swi(int number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (number == 0)
+    return client(r);
+  return NULL;
+}
+
+/* --- *Cloud -------------------------------------------------------------------- */
+
+static void sleep_cs(unsigned cs)
+{
+  struct timespec ts = { (time_t)(cs / 100), (long)(cs % 100) * 10000000L };
+  (void)thrd_sleep(&ts, NULL);
+}
+
+static bool escape(void)
+{
+  long c = 0;
+  /* OS_ReadEscapeState: C set if Escape pressed */
+  (void)_swix(OS_ReadEscapeState, _OUT(_FLAGS), &c);
+  return (c & 2) != 0;
+}
+
+static _kernel_oserror *signin_command(const char *service, const char *label)
+{
+  cloud_signin_t  *s = malloc(sizeof *s);
+  char            *secret = malloc(4500);
+  long             handle = 0;
+  int              state = 0;
+  _kernel_oserror *e;
+  char             name[32];
+
+  if (s == NULL || secret == NULL) {
+    free(s);
+    free(secret);
+    return cloud_error(0x4B3, "CloudMem:CloudFS has no memory for that", NULL);
+  }
+  if ((e = signin_start(service, &handle, s)) != NULL)
+    goto out;
+  if (s->flow == 0)
+    printf("Go to %s and enter the code %s\r\n", s->url, s->code);
+  else
+    printf("Open this address in a browser on this computer and sign in:\r\n%s\r\n", s->url);
+  printf("Waiting (Escape stops)...\r\n");
+  for (unsigned i = 0; i < 3000 && state == 0; i++) {
+    if (escape()) {
+      signin_cancel(handle);
+      (void)_swix(OS_Byte, _IN(0), 124L);
+      e = cloud_error(17, "Escape", NULL);
+      goto out;
+    }
+    if ((e = signin_poll(handle, &state, secret, 4500)) != NULL)
+      goto out;
+    if (state == 0)
+      sleep_cs(100);
+  }
+  if (state != 1) {
+    signin_cancel(handle);
+    e = cloud_error(CLOUD_E_DENIED, "CloudSignInFailed:Signing in to %0 did not work: refused or too late",
+                    service);
+    goto out;
+  }
+  {
+    const cloud_provider_t *p = cloud_provider_named(service);
+    e = cloud_mount(p->scheme, label, NULL, secret, name, sizeof name);
+    if (e == NULL)
+      printf("Signed in: Cloud::%s is mounted for this session (add the account in Online "
+             "Accounts to keep it)\r\n", name);
+  }
+out:
+  if (secret != NULL)
+    memset(secret, 0, 4500);
+  free(secret);
+  free(s);
+  return e;
+}
+
+_kernel_oserror *cloudfs_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char  args[1024], *w[10];
+  int   n = 0;
+  char *p = args;
+
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  snprintf(args, sizeof args, "%s", arg_string);
+  for (char *c = args; *c != '\0'; c++)
+    if (*c < ' ') {
+      *c = '\0';
+      break;
+    }
+  while (n < 10) {
+    while (*p == ' ')
+      p++;
+    if (*p < ' ')
+      break;
+    w[n++] = p;
+    while (*p > ' ')
+      p++;
+    if (*p == ' ')
+      *p++ = '\0';
+    else
+      *p = '\0';
+  }
+  if (n == 0 || strcasecmp(w[0], "Mounts") == 0) {
+    dav_disc_info_t d;
+    unsigned        i = 0;
+    for (; davfs_at(i, &d); i++)
+      printf("Cloud::%-16s %s  %lu requests, %llu KB in, %llu KB out, %llu KB cached%s%s%s\r\n"
+             "                         cache: %s\r\n",
+             d.name, d.url, d.requests, (unsigned long long)(d.bytes_in >> 10),
+             (unsigned long long)(d.bytes_out >> 10), (unsigned long long)(d.cache_bytes >> 10),
+             d.dirty != 0 ? ", files waiting to go back" : "", d.last_error[0] != '\0' ? "; last: " : "",
+             d.last_error, d.cache_path);
+    if (i == 0)
+      printf("No Cloud discs are mounted.\r\n");
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Mount") == 0 && n >= 2) {
+    const char      *label = NULL, *secret = NULL, *account = NULL;
+    char             name[32];
+    _kernel_oserror *e;
+    for (int i = 2; i < n; i++) {
+      if (strcasecmp(w[i], "-Secret") == 0 && i + 1 < n)
+        secret = w[++i];
+      else if (strcasecmp(w[i], "-Account") == 0 && i + 1 < n)
+        account = w[++i];
+      else if (w[i][0] != '-' && label == NULL)
+        label = w[i];
+    }
+    e = cloud_mount(w[1], label, account, secret, name, sizeof name);
+    memset(args, 0, sizeof args);
+    if (e == NULL)
+      printf("Mounted as Cloud::%s\r\n", name);
+    return e;
+  }
+  if (strcasecmp(w[0], "Dismount") == 0 && n >= 2)
+    return davfs_dismount(w[1]);
+  if (strcasecmp(w[0], "SignIn") == 0 && n >= 2)
+    return signin_command(w[1], n >= 3 ? w[2] : NULL);
+  if (strcasecmp(w[0], "Client") == 0 && n >= 3) {
+    const char *secret = NULL, *test = NULL;
+    for (int i = 3; i < n; i++) {
+      if (strcasecmp(w[i], "-Test") == 0 && i + 1 < n)
+        test = w[++i];
+      else if (secret == NULL)
+        secret = w[i];
+    }
+    return cloud_client_set(w[1], w[2], secret, test);
+  }
+  if (strcasecmp(w[0], "Clients") == 0) {
+    for (int i = 0; cloud_providers[i] != NULL; i++) {
+      cloud_client_t c;
+      bool           set = cloud_client_of(cloud_providers[i], &c);
+      printf("%-14s %s%s\r\n", cloud_providers[i]->label, set ? "client ID set" : "no client ID",
+             set && c.test[0] != '\0' ? " (TEST server)" : "");
+    }
+    return NULL;
+  }
+  if (strcasecmp(w[0], "CacheLimit") == 0) {
+    if (n >= 2)
+      davfs_set_cache_limit((uint64_t)strtoul(w[1], NULL, 10) << 20);
+    printf("CloudFS keeps at most %llu MB of files not in use.\r\n",
+           (unsigned long long)(davfs_cache_limit() >> 20));
+    return NULL;
+  }
+  return cloud_error(0xDC, "CloudSyntax:Syntax: *Cloud [Mounts | Mount <address> [<name>] -Secret <secret> | Dismount <disc> | SignIn <service> [<name>] | Client <service> <id> [<secret>] [-Test <url>] | Clients | CacheLimit [<MB>]]", NULL);
+}
