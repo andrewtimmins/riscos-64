@@ -8,11 +8,12 @@
 # and PerfTest in Scratch.tgpu3 (Sources.Utilities.PerfTest work/PerfTest).
 # meas.py and gears.py beside it read *TaskInfo, *WimpSurfaces and *Profile.
 S=$(cd "$(dirname "$0")" && pwd)
+D=${SCRATCH:-ADFS::HardDisc.$.Scratch.tgpu3}   # where PerfTest is
 RD="$S/../rd 192.168.0.82 cmd"
 cd $S
 F='Engine copies\|Composition'
-$RD 'RMLoad ADFS::HardDisc.$.Scratch.tgpu3.PerfTest'
-$RD 'PanfrostLog' | grep -E 'PanEngine: (blend|1920|self-test: [0-9]+ passed)|Panfrost: self-test: [0-9]'
+$RD "RMLoad $D.PerfTest"
+$RD 'PanfrostLog' | grep -E 'PanEngine: (blend|fill|1920|self-test: ([0-9]+ passed|variant|FAIL))|Panfrost: self-test: [0-9]'
 for drags in Off On; do
   $RD "WimpEffects Drags $drags"
   python3 meas.py "CPU drags=$drags" "WimpCompose Engine Default Windows Off Frame Off Present Off Check Off" | head -1
