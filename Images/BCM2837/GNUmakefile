@@ -340,6 +340,7 @@ components:
 	@$(MAKE) -s -C $(REMOTEDBG)
 	@$(MAKE) -s -C ../../Sources/HWSupport/GPIO
 	@$(MAKE) -s -C ../../Sources/HWSupport/CPUPerf
+	@$(MAKE) -s -C ../../Sources/HWSupport/Portable
 	@$(MAKE) -s -C ../../Sources/Programmer/TryBoot
 	@$(MAKE) -s -C $(HAL)
 
@@ -353,6 +354,9 @@ MODULES  += ../../Sources/HWSupport/GPIO/$(WORK)/GPIO
 # the RK3399: an idle Pi runs cool and slow, and has the heat to spare for
 # its full clock under load (tnative, 26/11/2026).
 MODULES  += ../../Sources/HWSupport/CPUPerf/$(WORK)/CPUPerf
+# Portable, for *Sleep only (no battery: Doc.Plans.Sleep "The Pi"),
+# after CPUPerf, which answers its Service_Portable Freeze.
+MODULES  += ../../Sources/HWSupport/Portable/$(WORK)/Portable
 
 # The card's !Boot (Doc.Plans.Boot): RISC OS 5.30's universal one, checked
 # byte for byte against the list of what 5.30 ships (and the zip, where

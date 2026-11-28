@@ -330,6 +330,47 @@ static void test_none(void)
   check(HAL_VideoInfo(&v) == 0, "small: no room, no display");
 }
 
+static void test_plane(void)
+{
+  vop_found_t      f;
+  vop_plane_read_t r;
+
+  uboot_lit(VOP_BIG, 0xF7800000u);
+  W(VOP_BIG, VOP_WIN0_SCL_FACTOR, 0x10001000u);
+  W(VOP_BIG, VOP_WIN0_CTRL1, 0x00000500u);
+  W(VOP_BIG, VOP_WIN1_SRC_ALPHA, 0x69u);
+  vop_probe(vop(VOP_BIG), &f);
+  W(VOP_BIG, VOP_REG_CFG_DONE, 0);
+  check(vop_plane_set(vop(VOP_BIG), &f, 0x30001000u, 4000u, 600u, 400u, 100, 50, false),
+        "plane: a window on the panel taken");
+  check(R(VOP_BIG, VOP_REG_CFG_DONE) == 0, "plane: no REG_CFG_DONE (the caller's)");
+  check((R(VOP_BIG, VOP_WIN1_CTRL0) & (VOP_WIN_ENABLE | VOP_WIN_FORMAT_MASK | VOP_WIN_RB_SWAP)) ==
+            (VOP_WIN_ENABLE | VOP_WIN_RB_SWAP), "plane: on, ARGB8888, red low (swap)");
+  check(R(VOP_BIG, VOP_WIN1_YRGB_MST) == 0x30001000u, "plane: its pixels");
+  check((R(VOP_BIG, VOP_WIN1_VIR) & 0x3FFFu) == 1000u, "plane: 1000 words a row");
+  check(R(VOP_BIG, VOP_WIN1_ACT_INFO) == (599u | 399u << 16) &&
+        R(VOP_BIG, VOP_WIN1_DSP_INFO) == (599u | 399u << 16), "plane: 600 by 400, unscaled");
+  check(R(VOP_BIG, VOP_WIN1_DSP_ST) == ((80u + 100u) | (21u + 50u) << 16), "plane: placed");
+  check(R(VOP_BIG, VOP_WIN1_SRC_ALPHA) == 0 && R(VOP_BIG, VOP_WIN1_DST_ALPHA) == 0, "plane: opaque");
+  check(R(VOP_BIG, VOP_WIN1_SCL_FACTOR) == 0x10001000u && R(VOP_BIG, VOP_WIN1_CTRL1) == 0x500u,
+        "plane: window 0's scale and CTRL1");
+  vop_plane_read(vop(VOP_BIG), &f, &r);
+  check(r.on && r.bus == 0x30001000u && r.pitch == 4000u && r.width == 600u && r.height == 400u &&
+        r.x == 100 && r.y == 50 && r.src_alpha == 0, "plane: read back as set");
+  check(!vop_plane_set(vop(VOP_BIG), &f, 0x30001000u, 4000u, 600u, 400u, 1400, 50, false),
+        "plane: off the right refused");
+  check(!vop_plane_set(vop(VOP_BIG), &f, 0x30001000u, 4000u, 600u, 400u, -1, 50, false),
+        "plane: off the left refused");
+  check(!vop_plane_set(vop(VOP_BIG), &f, 0xFFFFF000u, 4000u, 600u, 400u, 0, 0, false),
+        "plane: above 4 GB refused");
+  check(R(VOP_BIG, VOP_WIN1_YRGB_MST) == 0x30001000u, "plane: a refusal writes nothing");
+  check(vop_plane_set(vop(VOP_BIG), &f, 0x30001000u, 4000u, 600u, 400u, 0, 0, true) &&
+        (R(VOP_BIG, VOP_WIN1_CTRL0) & VOP_WIN_RB_SWAP) == 0, "plane: XRGB, no swap");
+  vop_plane_off(vop(VOP_BIG));
+  vop_plane_read(vop(VOP_BIG), &f, &r);
+  check(!r.on, "plane: off");
+}
+
 int main(void)
 {
   void *area = calloc(1, RK_PERIPHERALS_SIZE);
@@ -343,6 +384,7 @@ int main(void)
   test_take();
   test_none();
   test_cursor();
+  test_plane();
   printf("voptest: %u checks, %u failed\n", checks, failures);
   return failures != 0;
 }

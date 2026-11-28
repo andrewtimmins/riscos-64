@@ -59,15 +59,24 @@
 #define WG_X     16u
 #define WG_Y     8u
 
-/* Fill and blend each twice: 1 and 2 pixels an invocation; the module
- * measures both at its start and uses the faster (14.12). */
-enum { OP_COPY, OP_FILL, OP_BLEND, OP_FILL2, OP_BLEND2, OPS };
-static const char *const op_name[OPS] = { "copy", "fill", "blend", "fill2", "blend2" };
-static const unsigned op_kind[OPS] = { OP_COPY, OP_FILL, OP_BLEND, OP_FILL, OP_BLEND };
+/* Fill and blend five ways each: scalar at 1 and 2 pixels an invocation
+ * (14.12), and with the four bytes of a pixel as one vector (Midgard's
+ * ALUs are 4 by 32 bits wide, so over() is a handful of vector
+ * instructions instead of four times as many scalar ones) at 1, 2 and 4
+ * pixels an invocation (14.13).  The module times them all at its start
+ * and uses the fastest of those its self-test found exact. */
+enum { OP_COPY, OP_FILL, OP_BLEND, OP_FILL2, OP_BLEND2,
+       OP_FILLV, OP_BLENDV, OP_FILLV2, OP_BLENDV2, OP_FILLV4, OP_BLENDV4, OPS };
+static const char *const op_name[OPS] = { "copy", "fill", "blend", "fill2", "blend2",
+	"fillv", "blendv", "fillv2", "blendv2", "fillv4", "blendv4" };
+static const unsigned op_kind[OPS] = { OP_COPY, OP_FILL, OP_BLEND, OP_FILL, OP_BLEND,
+	OP_FILL, OP_BLEND, OP_FILL, OP_BLEND, OP_FILL, OP_BLEND };
+static const bool op_vec[OPS] = { false, false, false, false, false,
+	true, true, true, true, true, true };
 /* Pixels an invocation, side by side, by operation: 4 for the copy (414
- * against 260 Mpx/s), 1 or 2 for fill and blend (they need more registers, and
- * fewer threads ran: 14.9). */
-static const unsigned PXS[OPS] = { 4u, 1u, 1u, 2u, 2u };
+ * against 260 Mpx/s), 1 or 2 for scalar fill and blend (they need more
+ * registers, and fewer threads ran: 14.9), 1, 2 or 4 for the vector ones. */
+static const unsigned PXS[OPS] = { 4u, 1u, 1u, 2u, 2u, 1u, 1u, 2u, 2u, 4u, 4u };
 
 /* (x * y + 127) / 255 for x, y in 0..255, without a divide:
  * floor(t / 255) = (t + 1 + (t >> 8)) >> 8 for 0 <= t < 65536. */
@@ -94,6 +103,23 @@ static nir_def *over(nir_builder *b, nir_def *s, nir_def *d, nir_def *a)
 	return out;
 }
 
+/* The same on all four bytes at once: the pixel's bytes as a vector of
+ * four 32-bit lanes, each lane's arithmetic exactly the scalar's. */
+static nir_def *over_vec(nir_builder *b, nir_def *s, nir_def *d, nir_def *a)
+{
+	nir_def *sh = nir_imm_ivec4(b, 0, 8, 16, 24);
+	nir_def *sv = nir_iand_imm(b, nir_ushr(b, nir_vec4(b, s, s, s, s), sh), 0xFF);
+	nir_def *dv = nir_iand_imm(b, nir_ushr(b, nir_vec4(b, d, d, d, d), sh), 0xFF);
+	nir_def *av = nir_vec4(b, a, a, a, a);
+	nir_def *nav = nir_isub(b, nir_imm_ivec4(b, 255, 255, 255, 255), av);
+	nir_def *m = nir_umin(b, nir_iadd(b, muld(b, sv, av), muld(b, dv, nav)),
+			      nir_imm_ivec4(b, 255, 255, 255, 255));
+
+	m = nir_ishl(b, m, sh);
+	return nir_ior(b, nir_ior(b, nir_channel(b, m, 0), nir_channel(b, m, 1)),
+		       nir_ior(b, nir_channel(b, m, 2), nir_channel(b, m, 3)));
+}
+
 static nir_def *addr64(nir_builder *b, nir_def *lo, nir_def *hi, nir_def *off)
 {
 	return nir_iadd(b, nir_pack_64_2x32_split(b, lo, hi), nir_u2u64(b, off));
@@ -101,6 +127,7 @@ static nir_def *addr64(nir_builder *b, nir_def *lo, nir_def *hi, nir_def *off)
 
 static nir_shader *build(unsigned op)
 {
+	nir_def *(*ov)(nir_builder *, nir_def *, nir_def *, nir_def *) = op_vec[op] ? over_vec : over;
 	nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &midgard_nir_options,
 						       "panengine_%s", op_name[op]);
 	nir_def *gid, *x, *y, *p0, *p1, *p2, *dst, *doff;
@@ -132,7 +159,7 @@ static nir_shader *build(unsigned op)
 			dst = addr64(&b, nir_channel(&b, p0, 0), nir_channel(&b, p0, 1), doff);
 			if (op_kind[op] == OP_FILL) {
 				nir_def *d = nir_load_global(&b, dst, 4, 1, 32);
-				nir_store_global(&b, dst, 4, over(&b, nir_channel(&b, p2, 0), d,
+				nir_store_global(&b, dst, 4, ov(&b, nir_channel(&b, p2, 0), d,
 								  nir_channel(&b, p2, 1)), 1);
 			} else {
 				nir_def *soff = nir_iadd(&b, nir_imul(&b, y, nir_channel(&b, p1, 1)),
@@ -151,7 +178,7 @@ static nir_shader *build(unsigned op)
 					nir_def *a = nir_bcsel(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 2), 0),
 							       muld(&b, ga, nir_ushr_imm(&b, s, 24)), ga);
 					nir_def *d = nir_load_global(&b, dst, 4, 1, 32);
-					nir_store_global(&b, dst, 4, over(&b, s, d, a), 1);
+					nir_store_global(&b, dst, 4, ov(&b, s, d, a), 1);
 				}
 			}
 		}
@@ -205,8 +232,10 @@ int main(int argc, char **argv)
 	fprintf(f, "/* h.engine_bin: made by shaders.mkengine (shaders.build.sh) with Mesa 25.2.8's\n"
 		   " * Midgard compiler on the build machine.  Do not edit: run build.sh. */\n\n");
 	fprintf(f, "#define PE_WG_X %uu\n#define PE_WG_Y %uu\n#define PE_OPS %u\n"
-		   "static const uint32_t pe_px[PE_OPS] = { %uu, %uu, %uu, %uu, %uu };\n\n", WG_X, WG_Y,
-		OPS, PXS[0], PXS[1], PXS[2], PXS[3], PXS[4]);
+		   "static const uint32_t pe_px[PE_OPS] = {", WG_X, WG_Y, OPS);
+	for (unsigned op = 0; op < OPS; op++)
+		fprintf(f, " %uu,", PXS[op]);
+	fprintf(f, " };\n\n");
 
 	for (unsigned op = 0; op < OPS; op++) {
 		nir_shader *s = build(op);
