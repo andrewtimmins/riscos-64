@@ -337,6 +337,17 @@ static void test_root(void)
   r = hc->ops->root_reset(hc, 1);
   check(r == (int)USB_SPEED_HIGH && !port_po, "a high-speed device stays, high speed");
   check((op[EHCI_PORTSC(0) / 4] & EHCI_PS_PE) != 0, "and its port is enabled");
+
+  /* That device swapped for another between two looks: still connected,
+   * the connect change noted for the explore. */
+  (void)hc->ops->root_changed(hc);
+  (void)usb_hc_root_take_change(hc, 1);
+  op[EHCI_PORTSC(0) / 4] |= EHCI_PS_CSC;
+  check(hc->ops->root_changed(hc), "a disconnect and reconnect within one look is a change");
+  check(hc->ops->root_connected(hc, 1), "though the port is connected now");
+  check(usb_hc_root_take_change(hc, 1) && !usb_hc_root_take_change(hc, 1),
+        "the connect change noted for the explore, once");
+  check((op[EHCI_PORTSC(0) / 4] & EHCI_PS_CSC) == 0, "CSC cleared in the port");
 }
 
 static void test_control(void)
