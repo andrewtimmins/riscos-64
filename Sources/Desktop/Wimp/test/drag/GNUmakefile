@@ -17,6 +17,8 @@
 # this computer.  c.window makes no SWI calls (host/swis.h is empty) and
 # what else it calls is stubbed (stubs.c).
 #
+# icontexttest.c: the copies of icons' text (c.icontext), 29/11/2026.
+#
 # cornertest.c: the adjust-size icon without scroll bars (WF2_ADJUSTCORNER)
 # against the same c.window.
 #
@@ -24,9 +26,10 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -Ihost -D_DEFAULT_SOURCE
 
-all: work/dragtest work/cornertest
+all: work/dragtest work/cornertest work/icontexttest
 	./work/dragtest
 	./work/cornertest
+	./work/icontexttest
 
 work/inc:
 	@mkdir -p work/inc
@@ -42,6 +45,11 @@ work/dragtest: dragtest.c stubs.c work/window.o | work/inc
 
 work/cornertest: cornertest.c stubs.c work/window.o | work/inc
 	$(CC) $(CFLAGS) -o $@ cornertest.c stubs.c work/window.o
+
+# icontexttest.c: how much of an icon's text the Wimp copies (c.icontext),
+# under AddressSanitizer so a copy too short for its typing shows.
+work/icontexttest: icontexttest.c ../../c/icontext ../../h/wimp | work/inc
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ icontexttest.c -x c ../../c/icontext
 
 clean:
 	rm -rf work
