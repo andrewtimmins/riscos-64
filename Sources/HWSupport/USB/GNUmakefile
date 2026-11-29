@@ -26,7 +26,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := usb hcd hcbus ehci ohci xhci hidcons hidtouch input inputmerge consumer usbdi client hub keyboard keymap mouse storage ether cdce lan78xx smsc95xx lan9514 r8152 r8152usb
+SOURCES  := usb hcd hcbus ehci ohci xhci hidcons hidtouch input inputmerge consumer usbdi client program hub keyboard keymap mouse storage ether cdce lan78xx smsc95xx lan9514 r8152 r8152usb
 # The HID report descriptor reader is the Bluetooth module's (its c.hidparse
 # and h.hidparse, which use nothing of that module's own), for the mouse.
 BTDIR    := ../Bluetooth
