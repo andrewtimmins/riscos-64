@@ -14,7 +14,7 @@
 #
 # KBFlash: *KBFlash, the Pinebook Pro keyboard and touchpad firmware updater.
 #
-#   gmake          build work/KBFlash (RMLoad it from the card; not in the ROM)
+#   gmake          build work/KBFlash (in the RK3399 ROM; Configure's Board page also carries a copy)
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
