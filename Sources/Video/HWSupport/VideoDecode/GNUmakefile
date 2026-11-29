@@ -39,7 +39,7 @@ ENGINE   := hantro rkengine hevc rkvdec mpeg2 vp8 vp8tables vp9 vp9tables
 ENGINE_CFLAGS := -DVDEC_RKVDEC
 endif
 OBJ      := $(WORK)/o
-SOURCES  := module h264 h264cabac v4l2 pool $(ENGINE)
+SOURCES  := module h264 h264cabac v4l2 pool frames $(ENGINE)
 OBJECTS  := $(OBJ)/VideoDecodeHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) $(ENGINE_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/work/inc
