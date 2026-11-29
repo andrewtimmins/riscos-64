@@ -36,6 +36,9 @@ m%?12=7:m%?13=2:m%?14=7:m%?15=0:m%!16=300:m%!20=44:m%!24=0
 m%!28=0:m%!32=-1:m%!36=&07000121:m%!40=mt%:m%!44=-1:m%!48=121
 m%!52=&84:m%!56=-1:m%!60=&07000121:m%!64=mw%:m%!68=-1:m%!72=100
 lastt%=-1:lastm%=-1
+REM gone by itself after three minutes, so a test leaves nothing behind
+SYS "OS_ReadMonotonicTime" TO end%
+end%+=18000
 quit%=FALSE
 REPEAT
 SYS "OS_ReadMonotonicTime" TO now%
@@ -50,7 +53,7 @@ WHEN 8:SYS "Wimp_ProcessKey",b%!24:PROCstatus
 WHEN 9:lastm%=-1:PROCstatus
 WHEN 17,18:IF b%!16=0 THEN quit%=TRUE
 ENDCASE
-UNTIL quit%
+UNTIL quit% OR now%-end%>0
 SYS "Wimp_CloseDown",task%,&4B534154
 END
 DEF PROCfill(a%,n%)
