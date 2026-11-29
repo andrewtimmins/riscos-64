@@ -129,7 +129,7 @@ $(WORK)/simple-damage: $(OBJ)/weston/clients/simple-damage.o $(OBJ)/weston/share
 # Our own test clients (test/clients), one file each, on CLib and libwayland.
 # wl-stress, wl-test, wl-clip, and step 5's (Doc.Plans.Wayland 12.9), each on wl-common.h.
 STEP5         := wl-viewport wl-fracscale wl-presentation wl-alpha wl-dmabuf wl-mozsub
-OUR_CLIENTS   := wl-stress wl-test wl-clip wl-kdedeco $(STEP5)
+OUR_CLIENTS   := wl-stress wl-test wl-clip wl-kdedeco wl-fullscreen wl-vdec $(STEP5)
 OWN_CFLAGS    := $(SDK_FLAGS) -MMD -MP -std=gnu11 -O2 -g -D_GNU_SOURCE -Wall -Wextra \
                  -Wno-unused-parameter -Wno-missing-field-initializers -Itest/clients
 $(OBJ)/clients/%.o: test/clients/%.c test/clients/wl-common.h $(SDK_LIBC) | ports
