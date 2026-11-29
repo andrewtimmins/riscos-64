@@ -49,6 +49,9 @@ void wimp_composite_all(void) {}
 bool wimp_config_iconbar_flipped(void) { return false; }
 void wimp_icon_drop_sprites(wimp_win_t *w) { (void)w; }
 void wimp_icon_hold_text(wimp_win_t *w, unsigned i) { (void)w; (void)i; }
+bool wimp_icon_set_text(wimp_win_t *w, unsigned i, const char *s, size_t n, size_t room)
+{ (void)w; (void)i; (void)s; (void)n; (void)room; return true; }
+void wimp_icon_drop_texts(wimp_win_t *w) { (void)w; }
 bool wimp_iconise_button(void) { return false; }
 void wimp_input_window_gone(wimp_win_t *w) { (void)w; }
 void wimp_log(const char *f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); }
