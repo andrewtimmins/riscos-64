@@ -63,9 +63,16 @@ $(OBJ)/%.o: c/% $(OBJ)/FilerHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/%.o: c/% $(OBJ)/FilerHdr.h $(SDK_LIBC) | headers
+# KernelLib's h.drives alone (plain C: the network filing systems, which
+# !Network gives their icons), not its other headers, which are the
+# kernel side's and would shadow CLib's.
+$(OBJ)/sdkinc/drives.h: $(KERNELLIB)/h/drives
+	@mkdir -p $(OBJ)/sdkinc
+	cp $< $@
+
+$(OBJ)/sdk/%.o: c/% $(OBJ)/FilerHdr.h $(OBJ)/sdkinc/drives.h $(SDK_LIBC) | headers
 	@mkdir -p $(OBJ)/sdk
-	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -I$(OBJ)/sdkinc -x c -c -o $@ $<
 
 # The Filer itself: an ELF program at &8000, entered at the C library's
 # _start.
