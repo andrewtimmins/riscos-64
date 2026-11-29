@@ -403,6 +403,189 @@ static void reset_filtered(void)
   releases = 0;
 }
 
+/* --- tracking (29/11/2026): the Pinebook Pro's pad as the board logged it,
+ * a report every 7 or 8 ms, scan time 0, slow movement in steps --- */
+
+/* One finger's stroke on the Pinebook shape: n frames of (dx, dy) units
+ * each, every step_a/step_b ms by turns; the pointer's movement in each
+ * frame into per[] (if given). */
+static void stroke(int *x, int *y, unsigned *ms, unsigned n, int dx, int dy, unsigned step_a,
+                   unsigned step_b, int *per)
+{
+  for (unsigned i = 0; i < n; i++) {
+    int before = sum_dx;
+    *x += dx;
+    *y += dy;
+    *ms += (i & 1u) ? step_b : step_a;
+    pfeed(*x, *y, true, 0, 1, false, *ms);
+    if (per != NULL)
+      per[i] = sum_dx - before;
+  }
+}
+
+static void tracking(void)
+{
+  char                what[160];
+  hidtouch_settings_t s;
+  int                 x, y, per[40];
+  unsigned            ms;
+
+  pfeed_scan_zero = true;
+  check(hidtouch_parse(pbp, sizeof pbp, &P), "the Pinebook shape again");
+  check(P.width_mm100 == 4800 && P.height_mm100 == 3200, "its descriptor says 48 by 32 mm");
+  check(hidtouch_quirk(&P, 0x258A, 0x001E) && P.width_mm100 == 9333 && P.height_mm100 == 6093,
+        "the Pinebook Pro's pad put right: 1400 by 914 at 15 units a mm, 93 by 61 mm");
+  {
+    hidtouch_layout_t q = P;
+    check(!hidtouch_quirk(&q, 0x1234, 0x5678) && q.width_mm100 == 9333, "another pad is left alone");
+  }
+
+  /* A steady finger at 20 units a frame (about 170 mm/s), the frames 7 and
+   * 8 ms apart by turns: each frame's movement much the same once the
+   * speed is known, not swinging with the frame's length.  On the
+   * centisecond clock the frames were 0 or 10 ms apart and the movement
+   * swung between one and three times as far. */
+  s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+  nofilt(&s);
+  reset();
+  hidtouch_engine_init(&E, &s);
+  x = 200, y = 400, ms = 50000;
+  pfeed(x, y, true, 0, 1, false, ms);
+  stroke(&x, &y, &ms, 30, 20, 0, 7, 8, per);
+  {
+    int lo = per[10], hi = per[10];
+    for (unsigned i = 10; i < 30; i++) {
+      if (per[i] < lo) lo = per[i];
+      if (per[i] > hi) hi = per[i];
+    }
+    snprintf(what, sizeof what, "a steady finger, frames 7 and 8 ms apart: each frame %d to %d counts", lo, hi);
+    check(lo > 0 && hi - lo <= lo / 5 + 1, what);
+  }
+  pfeed(x, y, false, 0, 1, false, ms + 8);
+
+  /* The same frames stamped as the old clock did (0, 10, 20 ms apart)
+   * still move the pointer evenly: the speed is over 60 ms, not a frame. */
+  reset();
+  hidtouch_engine_init(&E, &s);
+  x = 200, y = 400, ms = 60000;
+  pfeed(x, y, true, 0, 1, false, ms);
+  stroke(&x, &y, &ms, 30, 20, 0, 0, 10, per);
+  {
+    int lo = per[10], hi = per[10];
+    for (unsigned i = 10; i < 30; i++) {
+      if (per[i] < lo) lo = per[i];
+      if (per[i] > hi) hi = per[i];
+    }
+    snprintf(what, sizeof what, "the same on a coarse clock: each frame %d to %d counts", lo, hi);
+    check(lo > 0 && hi - lo <= lo / 3 + 1, what);
+  }
+  pfeed(x, y, false, 0, 1, false, ms + 8);
+
+  /* Slow, one unit a frame (about 9 mm/s): 150 units is 10 mm, which at
+   * speed 5 (12 counts a mm, no acceleration) is 120 counts; nothing lost
+   * to rounding a frame at a time. */
+  reset();
+  hidtouch_engine_init(&E, &s);
+  x = 200, y = 400, ms = 70000;
+  pfeed(x, y, true, 0, 1, false, ms);
+  stroke(&x, &y, &ms, 150, 1, 0, 7, 8, NULL);
+  snprintf(what, sizeof what, "a slow finger, 1 unit a frame for 10 mm: %d counts (120)", sum_dx);
+  check(sum_dx >= 118 && sum_dx <= 121, what);
+  pfeed(x, y, false, 0, 1, false, ms + 8);
+
+  /* Faster goes further: 10 mm at 20 units a frame against the same 10 mm
+   * slowly, up to three times as far. */
+  {
+    int slow = sum_dx;
+    reset();
+    hidtouch_engine_init(&E, &s);
+    x = 200, y = 400, ms = 80000;
+    pfeed(x, y, true, 0, 1, false, ms);
+    stroke(&x, &y, &ms, 15, 10, 0, 7, 8, NULL);
+    stroke(&x, &y, &ms, 15, 0, 0, 7, 8, NULL);
+    snprintf(what, sizeof what, "10 mm at 10 units a frame goes %d counts, slowly %d", sum_dx, slow);
+    check(sum_dx > slow * 3 / 2 && sum_dx <= slow * 3, what);
+    pfeed(x, y, false, 0, 1, false, ms + 8);
+  }
+
+  /* The pad's slow movement, steps of 3 units with frames of none between
+   * (the board's log): with the dead band and smoothing on (Andy's
+   * settings), the pointer still moves, nearly the whole way, and in more
+   * than one step a pad step once smoothed. */
+  s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+  s.jitter = s.smooth = true;
+  s.settle = s.edge = false;
+  reset();
+  hidtouch_engine_init(&E, &s);
+  x = 400, y = 400, ms = 90000;
+  pfeed(x, y, true, 0, 1, false, ms);
+  {
+    unsigned moves = 0;
+    for (unsigned i = 0; i < 40; i++) {
+      int before = sum_dx;
+      if (i % 3 == 0)
+        x += 3;
+      ms += (i & 1u) ? 8 : 7;
+      pfeed(x, y, true, 0, 1, false, ms);
+      if (sum_dx != before)
+        moves++;
+    }
+    for (unsigned i = 0; i < 6; i++) {
+      ms += 8;
+      pfeed(x, y, true, 0, 1, false, ms);
+    }
+    /* 42 units = 2.8 mm = 33.6 counts, less the 0.2 mm dead band (2.4). */
+    snprintf(what, sizeof what, "slow steps through the dead band and smoothing: %d counts in %u moves",
+             sum_dx, moves);
+    check(sum_dx >= 28 && sum_dx <= 34 && moves > 14, what);
+  }
+  pfeed(x, y, false, 0, 1, false, ms + 8);
+
+  /* Once moving the dead band is behind it: a finger that has passed it
+   * and turns back moves the pointer back at once, with no band to cross. */
+  s.smooth = false;                          /* the dead band alone */
+  reset();
+  hidtouch_engine_init(&E, &s);
+  x = 400, y = 400, ms = 95000;
+  pfeed(x, y, true, 0, 1, false, ms);
+  stroke(&x, &y, &ms, 10, 2, 0, 7, 8, NULL);
+  {
+    int at = sum_dx;
+    stroke(&x, &y, &ms, 2, -2, 0, 7, 8, NULL);
+    snprintf(what, sizeof what, "a moving finger turning back moves the pointer back at once (%d then %d)",
+             at, sum_dx);
+    check(sum_dx < at, what);
+  }
+  pfeed(x, y, false, 0, 1, false, ms + 8);
+
+  /* Smoothing does not hold a quick stroke back: by the stroke's end the
+   * pointer has gone nearly as far as without it. */
+  {
+    int plain, smoothed;
+    s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+    nofilt(&s);
+    reset();
+    hidtouch_engine_init(&E, &s);
+    x = 200, y = 400, ms = 100000;
+    pfeed(x, y, true, 0, 1, false, ms);
+    stroke(&x, &y, &ms, 20, 15, 0, 7, 8, NULL);
+    plain = sum_dx;
+    pfeed(x, y, false, 0, 1, false, ms + 8);
+    s.smooth = true;
+    reset();
+    hidtouch_engine_init(&E, &s);
+    x = 200, y = 400, ms = 110000;
+    pfeed(x, y, true, 0, 1, false, ms);
+    stroke(&x, &y, &ms, 20, 15, 0, 7, 8, NULL);
+    smoothed = sum_dx;
+    pfeed(x, y, false, 0, 1, false, ms + 8);
+    snprintf(what, sizeof what, "a quick stroke smoothed goes %d counts by its end, unsmoothed %d",
+             smoothed, plain);
+    check(smoothed * 100 >= plain * 95, what);
+  }
+  pfeed_scan_zero = false;
+}
+
 int main(void)
 {
   uint8_t mode[8];
@@ -534,11 +717,11 @@ int main(void)
 
     reset();
     feed(two, 2, 2, false, 10000);
-    for (unsigned i = 1; i <= 10; i++) {
-      two[0].y = two[1].y = 1000 + (int)i * 70;   /* 10 mm down in all */
+    for (unsigned i = 1; i <= 16; i++) {
+      two[0].y = two[1].y = 1000 + (int)i * 70;   /* 16 mm down in all */
       feed(two, 2, 2, false, 10000 + i * 10);
     }
-    snprintf(what, sizeof what, "two fingers 10 mm down turn the wheel about 4 notches down (%d)",
+    snprintf(what, sizeof what, "two fingers 16 mm down turn the wheel about 4 notches down (%d)",
              sum_wheel);
     check(sum_wheel >= 3 && sum_wheel <= 5 && sum_dx == 0 && sum_dy == 0, what);
     two[0].tip = two[1].tip = false;
@@ -598,7 +781,7 @@ int main(void)
     {
       f_t sc[2] = { { 1500, 1000, true, true, 1 }, { 2200, 1000, true, true, 2 } };
       feed(sc, 2, 2, false, 21000);
-      for (unsigned i = 1; i <= 10; i++) {
+      for (unsigned i = 1; i <= 16; i++) {
         sc[0].y = sc[1].y = 1000 + (int)i * 70;
         feed(sc, 2, 2, false, 21000 + i * 10);
       }
@@ -848,6 +1031,7 @@ int main(void)
   }
 
   pinebook();
+  tracking();
 
   printf("hidtouchtest: %d checks, %d failed\n", checks, failed);
   return failed != 0;
