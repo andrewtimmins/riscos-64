@@ -23,10 +23,13 @@
  * order at the given rate, each buffer queued to the decoder again when
  * the server releases it, as a player does.
  *
- *   wl-vdec [-f] [-r <fps>] [-n <frames>] [-l <loops>] <stream.h264>
+ *   wl-vdec [-f] [-s <w>x<h>] [-r <fps>] [-n <frames>] [-l <loops>] <stream.h264>
  *
- * -f full screen.  Prints the frames decoded and shown, the releases, the
- * time and the frame rate reached; exit 1 on any failure. */
+ * -f full screen (scaled to the screen with wp_viewport if the server
+ * configures a size); -s shown at w by h (wp_viewport's destination: the
+ * server scales).  Prints the decoder's format and colours, the frames
+ * decoded and shown, the releases, the time and the frame rate reached;
+ * exit 1 on any failure. */
 
 #include "wl-common.h"
 
@@ -147,6 +150,8 @@ static bool next_au(const uint8_t *d, size_t n, size_t *at, size_t *len)
 int main(int argc, char *argv[])
 {
   bool     full = false;
+  int      dst_w = 0, dst_h = 0, vp_w = 0, vp_h = 0;
+  struct wp_viewport *vp = NULL;
   double   fps = 25.0;
   long     limit = -1, loops = 1;
   int      a = 1;
@@ -163,6 +168,9 @@ int main(int argc, char *argv[])
   for (; a < argc && argv[a][0] == '-'; a++) {
     if (strcmp(argv[a], "-f") == 0)
       full = true;
+    else if (strcmp(argv[a], "-s") == 0 && a + 1 < argc &&
+             sscanf(argv[a + 1], "%dx%d", &dst_w, &dst_h) == 2 && dst_w > 0 && dst_h > 0)
+      a++;
     else if (strcmp(argv[a], "-r") == 0 && a + 1 < argc)
       fps = atof(argv[++a]);
     else if (strcmp(argv[a], "-n") == 0 && a + 1 < argc)
@@ -171,7 +179,7 @@ int main(int argc, char *argv[])
       loops = atol(argv[++a]);
   }
   if (a >= argc)
-    fail("usage: wl-vdec [-f] [-r <fps>] [-n <frames>] [-l <loops>] <stream.h264>");
+    fail("usage: wl-vdec [-f] [-s <w>x<h>] [-r <fps>] [-n <frames>] [-l <loops>] <stream.h264>");
   if ((f = fopen(argv[a], "rb")) == NULL)
     fail("cannot open the stream");
   fseek(f, 0, SEEK_END);
@@ -186,6 +194,10 @@ int main(int argc, char *argv[])
     fail("the server has no zwp_linux_dmabuf_v1 v3");
   if (full)
     xdg_toplevel_set_fullscreen(wl.toplevel, NULL);
+  if ((dst_w > 0 || full) && wl.viewporter != NULL)
+    vp = wp_viewporter_get_viewport(wl.viewporter, wl.surface);
+  if (vp != NULL && dst_w > 0)
+    wp_viewport_set_destination(vp, dst_w, dst_h);
 
   if ((vfd = open("/dev/video10", O_RDWR | O_NONBLOCK)) < 0)
     fail("cannot open /dev/video10");
@@ -298,8 +310,11 @@ int main(int argc, char *argv[])
         }
         crop_w &= ~1u;
         crop_h &= ~1u;
-        printf("decoder: %ux%u (shown %ux%u), %u bytes a line, %.4s, %u buffers\n", width,
-               height, crop_w, crop_h, bpl, (const char *)&pixfmt, ncap);
+        printf("decoder: %ux%u (shown %ux%u), %u bytes a line, %.4s, %u buffers; colours: "
+               "colorspace %u, ycbcr_enc %u, quantization %u\n", width, height, crop_w, crop_h,
+               bpl, (const char *)&pixfmt, ncap, fmt.fmt.pix.colorspace, fmt.fmt.pix.ycbcr_enc,
+               fmt.fmt.pix.quantization);
+
         if (pixfmt != PIX_YU12 && pixfmt != PIX_NV12)
           fail("a CAPTURE format that is neither YU12 nor NV12");
         for (unsigned i = 0; i < ncap; i++) {
@@ -374,6 +389,14 @@ int main(int argc, char *argv[])
       if (best >= 0) {
         cap[best].ready = false;
         cap[best].with_server = true;
+        /* Full screen: the frame scaled to the size the server gave. */
+        if (vp != NULL && full && dst_w == 0 && wl.config_w > 0 && wl.config_h > 0 &&
+            (wl.config_w != vp_w || wl.config_h != vp_h)) {
+          vp_w = wl.config_w;
+          vp_h = wl.config_h;
+          wp_viewport_set_destination(vp, vp_w, vp_h);
+          printf("full screen: shown at %dx%d\n", vp_w, vp_h);
+        }
         wl_surface_attach(wl.surface, cap[best].wb, 0, 0);
         wl_surface_damage(wl.surface, 0, 0, INT32_MAX, INT32_MAX);
         wl_surface_commit(wl.surface);
