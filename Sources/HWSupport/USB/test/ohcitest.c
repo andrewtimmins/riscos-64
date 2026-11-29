@@ -266,6 +266,25 @@ static void test_root(void)
     check(!hc->ops->root_changed(hc) && !hc->root_lost[0], "nor with no device on the port");
     reg[OHCI_RH_PORT_STATUS(0) / 4] = OHCI_PS_CCS | OHCI_PS_PPS | OHCI_PS_PES;
   }
+
+  /* Unplugged and plugged in again between two looks (the keyboard into
+   * its ISP loader, 29/11/2026): connected at both, but its connect
+   * change noted for the explore, which then drops the old device. */
+  {
+    static usbd_device_t on_port;
+    hc->root[0] = &on_port;
+    (void)usb_hc_root_take_change(hc, 1);
+    (void)hc->ops->root_changed(hc);
+    (void)usb_hc_root_take_change(hc, 1);
+    check(!usb_hc_root_take_change(hc, 1), "no connect change noted with none set");
+    reg[OHCI_RH_PORT_STATUS(0) / 4] = OHCI_PS_CCS | OHCI_PS_PPS | OHCI_PS_PES | OHCI_PS_CSC;
+    check(hc->ops->root_changed(hc), "a disconnect and reconnect within one look is a change");
+    check(hc->ops->root_connected(hc, 1), "though the port is connected now");
+    check(usb_hc_root_take_change(hc, 1), "and the connect change is noted for the explore");
+    check(!usb_hc_root_take_change(hc, 1), "taken once");
+    check((reg[OHCI_RH_PORT_STATUS(0) / 4] & OHCI_PS_CSC) == 0, "CSC cleared in the port");
+    hc->root[0] = NULL;
+  }
 }
 
 static void test_control(void)

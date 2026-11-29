@@ -610,6 +610,9 @@ int main(void)
   check(hc->ops->root_ports(hc) == 2, "two root ports");
   check(hc->ops->root_changed(hc), "port 1's connection is a change");
   check(!hc->ops->root_changed(hc), "and is cleared once seen");
+  check(usb_hc_root_take_change(hc, 1) && !usb_hc_root_take_change(hc, 1) &&
+            !usb_hc_root_take_change(hc, 2),
+        "port 1's connect change noted for the explore, once; none on port 2");
   check(hc->ops->root_connected(hc, 1) && !hc->ops->root_connected(hc, 2),
         "a device on port 1, none on port 2");
   check(hc->ops->root_reset(hc, 1) == (int)USB_SPEED_HIGH, "port 1 resets at high speed");
@@ -833,6 +836,15 @@ int main(void)
             usb3_warm_resets == 0,
         "a trained USB 3 link is given a hot reset and answers SuperSpeed");
   check((reg[(OPB + XHCI_PORTSC(2)) / 4] & XHCI_PS_CHANGES) == 0, "its changes are cleared");
+
+  /* That device swapped for another between two looks: the port connected
+   * at both, the connect change noted for the explore. */
+  (void)usb_hc_root_take_change(hc, 2);
+  reg[(OPB + XHCI_PORTSC(2)) / 4] |= XHCI_PS_CSC;
+  check(hc->ops->root_changed(hc) && hc->ops->root_connected(hc, 2),
+        "a disconnect and reconnect within one look is a change, the port connected now");
+  check(usb_hc_root_take_change(hc, 2) && !usb_hc_root_take_change(hc, 2),
+        "the connect change noted for the explore, once");
 
   /* A link stuck in SS.Inactive, no connection seen: warm reset (WPR). */
   reg[(OPB + XHCI_PORTSC(2)) / 4] = XHCI_PS_PP | ((uint32_t)USB_SS_LINK_INACTIVE << 5) |

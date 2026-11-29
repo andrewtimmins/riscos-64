@@ -238,9 +238,13 @@ int usbd_new_device_try(usbd_device_t *parent, unsigned port, unsigned speed,
   return USBD_NORMAL_COMPLETION;
 }
 
+static unsigned disconnects[PORTS + 1];
+
 void usbd_disconnect(usbd_device_t *dev)
 {
   dev->gone = true;
+  if (dev->port <= PORTS)
+    disconnects[dev->port]++;
 }
 
 const usb_endpoint_descriptor_t *usbd_find_endpoint(usbd_interface_t *iface, unsigned type,
@@ -309,6 +313,7 @@ static void counts_clear(void)
   memset(tries_count, 0, sizeof tries_count);
   memset(refuse_device, 0, sizeof refuse_device);
   memset(children, 0, sizeof children);
+  memset(disconnects, 0, sizeof disconnects);
 }
 
 int main(void)
@@ -337,6 +342,25 @@ int main(void)
   check(made_count[3] == 0 && made_count[4] == 0, "nothing made for empty ports");
   check(fh.port[1].warm_resets == 0, "a USB 2 hub's port is never warm reset");
   check(fh.port[3].change == 0, "an empty port's stray reset and resume changes are cleared");
+
+  /* Port 1's device unplugged and another plugged in before the next
+   * explore: connected at both looks, C_PORT_CONNECTION set.  The old
+   * device is dropped and the new one enumerated (USB 2.0 11.24.2.7.2.1).
+   * The explore is asked for through port 2's reattach, which has its
+   * own reason to look at port 2 and must leave port 1's change to it. */
+  fh.port[1].change |= USB_PORT_STS_CONNECTION;
+  fh.port[1].speed_bits = 0;            /* full speed now, as an ISP loader */
+  fh.port[1].enabled = false;
+  children[2].parent = h;
+  children[1].gone = false;
+  check(uhub_reattach(&children[2]), "an explore is asked for");
+  uhub_explore_pending();
+  check(disconnects[1] == 1, "a disconnect and reconnect within one explore drops the old device");
+  check(made_count[1] == 2 && made_speed[1] == USB_SPEED_FULL,
+        "and enumerates the new one afresh, at its own speed");
+  check((fh.port[1].change & USB_PORT_STS_CONNECTION) == 0, "the connect change cleared");
+  check(disconnects[3] == 0 && made_count[3] == 0 && disconnects[4] == 0,
+        "nothing done to unchanged ports");
   uhub_driver.detach(h, h->softc);
 
   /* A USB 3 hub's SuperSpeed side, at depth 1 (behind another hub). */
