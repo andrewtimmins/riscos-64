@@ -14,18 +14,20 @@
 #
 # SDCard's host tests: c.dwmmc (the RK3399's SD slot) against a model of
 # the DesignWare controller with an SD card behind it, and c.emmc (the
-# eMMC: adopted, read, written, flushed, boot partitions) against a model SDHCI and eMMC.
+# eMMC: adopted, read, written, flushed, boot partitions) against a model SDHCI and eMMC,
+# and c.sdlock (the card's lock) with host threads.
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -DDWMMC_HOST_TEST
 
-all: work/dwmmctest work/emmctest
+all: work/dwmmctest work/emmctest work/sdlocktest
 	./work/dwmmctest
 	./work/emmctest
+	./work/sdlocktest
 
 work/inc:
 	@mkdir -p work/inc
-	@for h in dwmmc sd sdcard sdhci; do ln -sf "$$(cd .. && pwd)/h/$$h" work/inc/$$h.h; done
+	@for h in dwmmc sd sdcard sdhci sdlock; do ln -sf "$$(cd .. && pwd)/h/$$h" work/inc/$$h.h; done
 	@ln -sf "$$(pwd)/stub-kernel.h" work/inc/kernel.h
 
 work/dwmmctest: dwmmctest.c ../c/dwmmc ../h/dwmmc ../h/sd ../h/sdcard | work/inc
@@ -33,6 +35,9 @@ work/dwmmctest: dwmmctest.c ../c/dwmmc ../h/dwmmc ../h/sd ../h/sdcard | work/inc
 
 work/emmctest: emmctest.c ../c/emmc ../h/sdhci ../h/sd ../h/sdcard | work/inc
 	$(CC) $(CFLAGS) -DEMMC_HOST_TEST -o $@ emmctest.c -x c ../c/emmc -x none
+
+work/sdlocktest: sdlocktest.c ../c/sdlock ../h/sdlock | work/inc
+	$(CC) $(CFLAGS) -DSDLOCK_HOST_TEST -pthread -o $@ sdlocktest.c -x c ../c/sdlock -x none
 
 clean:
 	rm -rf work
