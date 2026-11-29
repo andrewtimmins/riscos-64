@@ -24,8 +24,9 @@ OUT      := $(WORK)/Configure
 WIFI     := ../../../Networking/WiFi
 BT       := ../../../HWSupport/Bluetooth
 TRYBOOT  := ../../../Programmer/TryBoot
+KBFLASH  := ../../../Programmer/KBFlash
 
-.PHONY: all clean test
+.PHONY: all clean test FORCE
 .SECONDARY:
 
 all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
@@ -33,7 +34,7 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!VNCSetup/!RunImage,e1f $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
      $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f $(OUT)/!WindSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
-     $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!ShareSetup/!RunImage,e1f \
+     $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!BoardSetup/KBFlash,ffa $(OUT)/!ShareSetup/!RunImage,e1f \
      $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
@@ -50,6 +51,20 @@ $(WORK)/inc/winereg.h: h/winereg
 	cp $< $@
 
 $(WORK)/inc/rows.h: h/rows
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+# The Board page's keyboard firmware (c.kbfiles, c.kbfetch) and KBFlash's
+# SWIs.
+$(WORK)/inc/kbfiles.h: h/kbfiles
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/kbfetch.h: h/kbfetch
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/kbflash.h: $(KBFLASH)/h/kbflash
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
@@ -114,7 +129,8 @@ $(WORK)/inc/inetstat.h: ../../../Lib/KernelLib/h/inetstat
 $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
              $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h \
              $(WORK)/inc/bootcopy.h $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(WORK)/inc/drives.h \
-             $(WORK)/inc/winereg.h $(SDK_LIBC)
+             $(WORK)/inc/winereg.h $(WORK)/inc/kbfiles.h $(WORK)/inc/kbfetch.h $(WORK)/inc/kbflash.h \
+             $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -197,8 +213,17 @@ $(eval $(call page,CPUSetup,cpusetup,CPUSetup))
 # eMMC (c.bootcopy and c.adfsmap, tested here by test.boardtest and
 # test.gcopy), published as
 # !BoardSetup with its own icon (mkicons' grid_board: a circuit board).
-EXTRA_BoardSetup := $(OBJ)/bootcopy.o $(OBJ)/adfsmap.o
+# And the keyboard and touchpad firmware (c.kbfiles, tested here by
+# test.kbtest; c.kbfetch, HTTPS through AcornSSL) on KBFlash's SWIs, the
+# module carried in !BoardSetup and loaded when wanted.
+EXTRA_BoardSetup := $(OBJ)/bootcopy.o $(OBJ)/adfsmap.o $(OBJ)/kbfiles.o $(OBJ)/kbfetch.o
 $(eval $(call page,BoardSetup,boardsetup,BoardSetup))
+
+$(KBFLASH)/$(WORK)/KBFlash: FORCE
+	@$(MAKE) -s -C $(KBFLASH)
+
+$(OUT)/!BoardSetup/KBFlash,ffa: $(KBFLASH)/$(WORK)/KBFlash $(OUT)/!BoardSetup/!RunImage,e1f
+	cp $< $@
 # File sharing (c.sharesetup; Doc.Plans.FileSharing), the shares list's
 # text from KernelLib (c.shares), its icon mkicons' co_share.
 EXTRA_ShareSetup := $(OBJ)/shares.o

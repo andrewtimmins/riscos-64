@@ -53,7 +53,13 @@ $(OBJ)/KBFlashHdr.s $(OBJ)/KBFlashHdr.h &: cmhg/KBFlashHdr VersionNum | tools li
 $(OBJ)/KBFlashHdr.o: $(OBJ)/KBFlashHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% $(OBJ)/KBFlashHdr.h | libraries
+# The SWIs' numbers and values (h.kbflash), which Configure's Board page
+# copies too.
+$(OBJ)/kbflash.h: h/kbflash
+	@mkdir -p $(OBJ)
+	cp $< $@
+
+$(OBJ)/%.o: c/% $(OBJ)/KBFlashHdr.h $(OBJ)/kbflash.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(WORK)/KBFlash.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)

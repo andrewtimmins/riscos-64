@@ -23,7 +23,8 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -D_DEFAULT_SOURCE
 
-all: work/screentest work/nettest work/netshots work/mousetest work/boardtest
+all: work/screentest work/nettest work/netshots work/mousetest work/boardtest work/kbtest
+	./work/kbtest $(KB_FIRMWARE)
 	./work/screentest
 	./work/mousetest
 	./work/boardtest
@@ -87,3 +88,17 @@ work/netshots: netshots.c ../c/netlayout ../c/netmodel ../c/netfiles work/inc/ne
 
 clean:
 	rm -rf work
+
+# The keyboard firmware's plain C (c.kbfiles): SHA-256, the next step from
+# each state, and with KB_FIRMWARE=<a clone's firmware directory> the
+# pinned files' sizes and SHA-256.
+work/inc/kbfiles.h: ../h/kbfiles
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/kbflash.h: ../../../../Programmer/KBFlash/h/kbflash
+	@mkdir -p work/inc
+	cp $< $@
+
+work/kbtest: kbtest.c ../c/kbfiles work/inc/kbfiles.h work/inc/kbflash.h
+	$(CC) $(CFLAGS) -o $@ kbtest.c -x c ../c/kbfiles
