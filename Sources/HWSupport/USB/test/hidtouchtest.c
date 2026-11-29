@@ -27,15 +27,17 @@
 
 #include "hidtouch.h"
 
-/* The settings these checks were written against: the defaults with speed
- * 5 (12 counts a mm) and the touch-down settle on.  The shipped defaults
- * (Andy's Pinebook Pro settings, 29/11/2026: speed 10, settle off) are
- * checked on their own in main. */
+/* The settings these checks were written against: speed 5 (12 counts a
+ * mm), the jitter filter and smoothing off, the touch-down settle on.  The
+ * shipped defaults (Andy's Pinebook Pro settings, 29/11/2026) are checked on
+ * their own in main. */
 static hidtouch_settings_t base(void)
 {
   hidtouch_settings_t s = HIDTOUCH_SETTINGS_DEFAULT;
 
   s.speed = 5;
+  s.jitter = false;
+  s.smooth = false;
   s.settle = true;
   return s;
 }
@@ -622,9 +624,9 @@ int main(void)
         "the Input Mode report sets 3, touchpad");
   {
     hidtouch_settings_t d = HIDTOUCH_SETTINGS_DEFAULT;
-    check(d.speed == 10 && !d.jitter && !d.smooth && !d.settle && d.tap && d.tapdrag &&
+    check(d.speed == 6 && d.jitter && d.smooth && !d.settle && d.tap && d.tapdrag &&
           d.tap2_menu && d.tap3_adjust && d.zones && d.scroll && !d.natural && d.palm && d.edge,
-          "the shipped defaults are Andy's Pinebook Pro settings (speed 10; jitter, smoothing, settle off)");
+          "the shipped defaults are Andy's Pinebook Pro settings (speed 6; jitter, smoothing on; settle off)");
   }
 
 
