@@ -27,6 +27,19 @@
 
 #include "hidtouch.h"
 
+/* The settings these checks were written against: the defaults with speed
+ * 5 (12 counts a mm) and the touch-down settle on.  The shipped defaults
+ * (Andy's Pinebook Pro settings, 29/11/2026: speed 10, settle off) are
+ * checked on their own in main. */
+static hidtouch_settings_t base(void)
+{
+  hidtouch_settings_t s = HIDTOUCH_SETTINGS_DEFAULT;
+
+  s.speed = 5;
+  s.settle = true;
+  return s;
+}
+
 static int checks, failed;
 
 static void check(int ok, const char *what)
@@ -138,7 +151,7 @@ static void nofilt(hidtouch_settings_t *s)
 
 static void reset(void)
 {
-  hidtouch_settings_t s = HIDTOUCH_SETTINGS_DEFAULT;
+  hidtouch_settings_t s = base();
   nofilt(&s);
   hidtouch_gather_init(&G);
   hidtouch_engine_init(&E, &s);
@@ -395,7 +408,7 @@ static hidtouch_contact_t con(int32_t x, int32_t y, uint8_t id)
 
 static void reset_filtered(void)
 {
-  hidtouch_settings_t s = HIDTOUCH_SETTINGS_DEFAULT;
+  hidtouch_settings_t s = base();
   hidtouch_gather_init(&G);
   hidtouch_engine_init(&E, &s);
   sum_dx = sum_dy = sum_wheel = 0;
@@ -445,7 +458,7 @@ static void tracking(void)
    * speed is known, not swinging with the frame's length.  On the
    * centisecond clock the frames were 0 or 10 ms apart and the movement
    * swung between one and three times as far. */
-  s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+  s = base();
   nofilt(&s);
   reset();
   hidtouch_engine_init(&E, &s);
@@ -512,7 +525,7 @@ static void tracking(void)
    * (the board's log): with the dead band and smoothing on (Andy's
    * settings), the pointer still moves, nearly the whole way, and in more
    * than one step a pad step once smoothed. */
-  s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+  s = base();
   s.jitter = s.smooth = true;
   s.settle = s.edge = false;
   reset();
@@ -562,7 +575,7 @@ static void tracking(void)
    * pointer has gone nearly as far as without it. */
   {
     int plain, smoothed;
-    s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+    s = base();
     nofilt(&s);
     reset();
     hidtouch_engine_init(&E, &s);
@@ -607,6 +620,13 @@ int main(void)
   check(L.mode_found && L.mode_id == 4 && L.mode_bytes == 2, "Input Mode is report 4, 2 bytes");
   check(hidtouch_mode_report(&L, mode, sizeof mode) == 2 && mode[0] == 4 && mode[1] == 3,
         "the Input Mode report sets 3, touchpad");
+  {
+    hidtouch_settings_t d = HIDTOUCH_SETTINGS_DEFAULT;
+    check(d.speed == 10 && !d.jitter && !d.smooth && !d.settle && d.tap && d.tapdrag &&
+          d.tap2_menu && d.tap3_adjust && d.zones && d.scroll && !d.natural && d.palm && d.edge,
+          "the shipped defaults are Andy's Pinebook Pro settings (speed 10; jitter, smoothing, settle off)");
+  }
+
 
   /* --- taps --- */
   {
@@ -652,7 +672,7 @@ int main(void)
     check(presses[HIDTOUCH_SELECT] == 0, "a long touch is not a tap");
 
     {
-      hidtouch_settings_t off = HIDTOUCH_SETTINGS_DEFAULT;
+      hidtouch_settings_t off = base();
       nofilt(&off);
       off.tap = false;
       reset();
@@ -761,7 +781,7 @@ int main(void)
     a0 = a; b0 = b;
     a0.tip = b0.tip = false;
 
-    s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+    s = base();
     nofilt(&s);
     s.tap2_menu = false;
     reset();
@@ -773,7 +793,7 @@ int main(void)
     check(presses[HIDTOUCH_MENU] == 0 && releases == 0, "two-finger tap off: no Menu");
 
     /* Two fingers down: the wheel up with natural scrolling. */
-    s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+    s = base();
     nofilt(&s);
     s.natural = true;
     reset();
@@ -803,7 +823,7 @@ int main(void)
     }
 
     /* A palm moves the pointer once palm rejection is off. */
-    s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+    s = base();
     nofilt(&s);
     s.palm = false;
     reset();
@@ -831,7 +851,7 @@ int main(void)
       feed(&bm, 1, 1, true, 25100);
       feed(&bm, 1, 1, false, 25200);
       check(presses[HIDTOUCH_MENU] == 1, "a click at the bottom middle is Menu");
-      s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+      s = base();
       nofilt(&s);
       s.zones = false;
       reset();
@@ -855,7 +875,7 @@ int main(void)
     feed(&a0, 1, 1, false, 27300);
     check(releases == 2, "and lifting lets it go");
     a.x -= 400;
-    s = (hidtouch_settings_t)HIDTOUCH_SETTINGS_DEFAULT;
+    s = base();
     nofilt(&s);
     s.tapdrag = false;
     reset();
