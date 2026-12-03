@@ -371,6 +371,84 @@ static void test_plane(void)
   check(!r.on, "plane: off");
 }
 
+/* Window 1 as an NV12 video picture (Doc.Plans.VideoDisplay stage 5):
+ * the factors and modes worked by hand from Linux's sums (rockchip_drm_
+ * vop.h scl_cal_scale, scl_get_vskiplines, scl_get_bili_dn_vskip). */
+static void test_yuv(void)
+{
+  vop_found_t      f;
+  vop_plane_read_t r;
+  vop_yuv_t        v = { 0 };
+
+  uboot_lit(VOP_BIG, 0xF7800000u);
+  W(VOP_BIG, VOP_WIN0_SCL_FACTOR, 0x10001000u);
+  W(VOP_BIG, VOP_WIN0_CTRL1, 0x00000500u);
+  W(VOP_BIG, VOP_YUV2YUV_WIN, 0x2u);
+  vop_probe(vop(VOP_BIG), &f);
+  /* 1280 by 720 up to 1920 by 1080, BT.601 limited range. */
+  v.ybus = 0x40000000u;
+  v.cbus = 0x40000000u + 1280u * 720u;
+  v.ypitch = v.cpitch = 1280u;
+  v.src_w = 1280u;
+  v.src_h = 720u;
+  v.w = 1920u;
+  v.h = 1080u;
+  check(f.panel_width >= 1920u && f.panel_height >= 1080u, "yuv: a 1080p panel to test on");
+  W(VOP_BIG, VOP_REG_CFG_DONE, 0);
+  check(vop_yuv_set(vop(VOP_BIG), &f, &v), "yuv: 720p shown at 1080p taken");
+  check(R(VOP_BIG, VOP_REG_CFG_DONE) == 0, "yuv: no REG_CFG_DONE (the caller's)");
+  check((R(VOP_BIG, VOP_WIN1_CTRL0) & ((7u << 1) | (7u << 5) | 1u | VOP_WIN_RB_SWAP | (1u << 15))) ==
+            (1u | 4u << 1 | 1u << 5), "yuv: on, YUV420SP, line buffer YUV 2560x8, no swaps");
+  check(R(VOP_BIG, VOP_WIN1_CTRL1) == (0x00000500u | 0x45450000u),
+        "yuv: CTRL1 bicubic up both ways, luma and chroma; window 0's other fields");
+  check(R(VOP_BIG, VOP_WIN1_SCL_FACTOR) == (0xAA8Eu | 0xAA78u << 16), "yuv: luma factors");
+  check(R(VOP_BIG, VOP_WIN1_SCL_FACTOR_CBR) == (0x552Du | 0x550Eu << 16), "yuv: chroma factors");
+  check(R(VOP_BIG, VOP_WIN1_YRGB_MST) == 0x40000000u && R(VOP_BIG, VOP_WIN1_CBR_MST) == 0x400E1000u,
+        "yuv: luma and chroma starts");
+  check(R(VOP_BIG, VOP_WIN1_VIR) == (320u | 320u << 16), "yuv: 320 words a row each");
+  check(R(VOP_BIG, VOP_WIN1_ACT_INFO) == (1279u | 719u << 16) &&
+        R(VOP_BIG, VOP_WIN1_DSP_INFO) == (1919u | 1079u << 16), "yuv: source and shown sizes");
+  check(R(VOP_BIG, VOP_YUV2YUV_WIN) == (0x2u | 1u << 9), "yuv: window 1's conversion on, window 0's kept");
+  check(R(VOP_BIG, VOP_WIN1_YUV2YUV_Y2R) == 0x000004A8u &&
+        R(VOP_BIG, VOP_WIN1_YUV2YUV_Y2R + 8u) == 0x1CBF1E6Fu &&
+        R(VOP_BIG, VOP_WIN1_YUV2YUV_Y2R + 28u) == 0x002EB127u, "yuv: Linux's BT.601 table");
+  vop_plane_read(vop(VOP_BIG), &f, &r);
+  check(r.on && r.bus == 0x40000000u && r.cbus == 0x400E1000u && r.pitch == 1280u &&
+        r.cpitch == 1280u && r.width == 1280u && r.height == 720u && r.dsp_width == 1920u &&
+        r.dsp_height == 1080u && r.y2r && r.csc[7] == 0x002EB127u, "yuv: read back as set");
+  /* 1080p down to 960 by 540, BT.709: two lines skipped down the luma. */
+  v.ypitch = v.cpitch = 1920u;
+  v.src_w = 1920u;
+  v.src_h = 1080u;
+  v.w = 960u;
+  v.h = 540u;
+  v.x = 100;
+  v.y = 40;
+  v.colour = VOP_CSC_BT709;
+  check(vop_yuv_set(vop(VOP_BIG), &f, &v), "yuv: 1080p shown at 960x540 taken");
+  check(R(VOP_BIG, VOP_WIN1_CTRL1) == (0x00000500u | 0x404A0020u),
+        "yuv: CTRL1 luma down both ways with two lines skipped, chroma unscaled");
+  check(R(VOP_BIG, VOP_WIN1_SCL_FACTOR) == (8194u | 4097u << 16) &&
+        R(VOP_BIG, VOP_WIN1_SCL_FACTOR_CBR) == 0x10001000u, "yuv: factors down");
+  check(R(VOP_BIG, VOP_WIN1_DSP_ST) == ((80u + 100u) | (21u + 40u) << 16), "yuv: placed");
+  check(R(VOP_BIG, VOP_WIN1_YUV2YUV_Y2R + 4u) == 0x04A8072Cu, "yuv: BT.709's Cr to R");
+  /* Refusals, nothing written. */
+  v.w = 100u;
+  check(!vop_yuv_set(vop(VOP_BIG), &f, &v), "yuv: more than eight times smaller refused");
+  v.w = 960u;
+  v.x = 1000;
+  check(!vop_yuv_set(vop(VOP_BIG), &f, &v), "yuv: off the right refused");
+  v.x = 0;
+  v.src_w = 1919u;
+  check(!vop_yuv_set(vop(VOP_BIG), &f, &v), "yuv: an odd width refused");
+  check(R(VOP_BIG, VOP_WIN1_DSP_ST) == ((80u + 100u) | (21u + 40u) << 16), "yuv: refusals write nothing");
+  /* An RGB window after it: conversion off, window 0's scaling again. */
+  check(vop_plane_set(vop(VOP_BIG), &f, 0x30001000u, 4000u, 600u, 400u, 100, 50, false) &&
+        R(VOP_BIG, VOP_YUV2YUV_WIN) == 0x2u && R(VOP_BIG, VOP_WIN1_SCL_FACTOR) == 0x10001000u &&
+        R(VOP_BIG, VOP_WIN1_CTRL1) == 0x500u && R(VOP_BIG, VOP_WIN1_VIR) == 1000u,
+        "yuv: an RGB window afterwards has none of it");
+}
+
 int main(void)
 {
   void *area = calloc(1, RK_PERIPHERALS_SIZE);
@@ -385,6 +463,7 @@ int main(void)
   test_none();
   test_cursor();
   test_plane();
+  test_yuv();
   printf("voptest: %u checks, %u failed\n", checks, failures);
   return failures != 0;
 }
