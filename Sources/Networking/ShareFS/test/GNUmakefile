@@ -54,8 +54,13 @@ $(WORK)/sharefs: $(wildcard $(SFS_CLIENT_TREE)/libsfs/src/*.c) $(SFS_CLIENT_TREE
 	$(HOSTCC) -std=gnu11 -O1 -g -w -I$(SFS_CLIENT_TREE)/libsfs/include -o $@ \
 	  $(SFS_CLIENT_TREE)/libsfs/src/*.c $(SFS_CLIENT_TREE)/client/cli/main.c
 
-test: $(WORK)/sharefs-host $(WORK)/sharefs $(WORK)/sharestest $(WORK)/sfs-client
+# Freeway's REQUEST (c.proto).
+$(WORK)/freewaytest: c/freewaytest ../c/proto ../h/sfs | $(WORK)/inc/sfs.h
+	$(HOSTCC) $(CFLAGS) -o $@ -x c c/freewaytest -x c ../c/proto
+
+test: $(WORK)/sharefs-host $(WORK)/sharefs $(WORK)/sharestest $(WORK)/sfs-client $(WORK)/freewaytest
 	$(WORK)/sharestest
+	$(WORK)/freewaytest
 	python3 -I run $(WORK)
 
 clean:
