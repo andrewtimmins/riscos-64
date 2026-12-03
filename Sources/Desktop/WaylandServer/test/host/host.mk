@@ -29,13 +29,14 @@ WL_PROTO  := $(addprefix $(HOST)/wl/,wayland-protocol.o xdg-shell-protocol.o \
 .PHONY: test
 .SECONDARY:
 
-$(HOST)/inc/wayland-version.h: h/keys h/ext h/iconbar h/frames
+$(HOST)/inc/wayland-version.h: h/keys h/ext h/iconbar h/frames h/xwm
 	@mkdir -p $(HOST)/inc
 	cp $(WL)/riscos64/wayland-version.h $@
 	cp h/keys $(HOST)/inc/keys.h
 	cp h/ext $(HOST)/inc/ext.h
 	cp h/iconbar $(HOST)/inc/iconbar.h
 	cp h/frames $(HOST)/inc/frames.h
+	cp h/xwm $(HOST)/inc/xwm.h
 
 # Upstream's sources include "../config.h": compiled from a copy beside one.
 $(HOST)/wlsrc/src/%.c: $(WL)/upstream/src/%.c
@@ -51,7 +52,7 @@ $(HOST)/wl/%.o: $(WL)/riscos64/%.c
 	@mkdir -p $(HOST)/wl
 	$(CC_HOST) $(WL_FLAGS) -c -o $@ $<
 
-$(HOST)/server.o: c/server h/keys h/ext h/frames h/iconbar $(HOST)/inc/wayland-version.h
+$(HOST)/server.o: c/server h/keys h/ext h/frames h/iconbar h/xwm $(HOST)/inc/wayland-version.h
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
 
@@ -75,7 +76,7 @@ $(HOST)/frames.o: c/frames h/frames h/iconbar $(HOST)/inc/wayland-version.h
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
 
-$(HOST)/fakewimp.o: test/host/fakewimp.c
+$(HOST)/fakewimp.o: test/host/fakewimp.c h/xwm $(HOST)/inc/wayland-version.h
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -c -o $@ $<
 

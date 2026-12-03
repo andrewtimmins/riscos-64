@@ -16,6 +16,7 @@
 # (cmhg, the C library, GNU ld with Tools.mk.module/ld, then modlink).
 #
 #   gmake          build work/FontManager
+#   gmake test     the host test of the rasteriser (test/GNUmakefile)
 #   gmake clean
 
 include ../../../../../Tools/mk/aarch64.mk
@@ -40,7 +41,7 @@ $(OBJ)/blendv.o: CFLAGS := $(SIMD_CFLAGS) -I. -I$(OBJ) -I$(WORK)/inc -I$(KERNELL
 # relinked when one of them has changed.
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools test clean FORCE
 .SECONDARY:
 
 all: $(WORK)/FontManager
@@ -133,5 +134,9 @@ $(WORK)/FontManager: $(WORK)/FontManager.elf | tools
 
 -include $(wildcard $(OBJ)/*.d)
 
+test:
+	@$(MAKE) -s -C test
+
 clean:
 	rm -rf $(WORK)
+	@$(MAKE) -s -C test clean

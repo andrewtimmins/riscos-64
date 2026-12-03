@@ -46,18 +46,21 @@
 
 /* --- the stack's lock -------------------------------------------------------- */
 
-static pthread_mutex_t stack_mutex = PTHREAD_MUTEX_INITIALIZER;
-static atomic_int      lock_held;
+/* Whether the calling thread holds it: a Transmit on the sender while the
+ * test's own thread has the lock is what the sender is for, not a fault
+ * (one run in two failed on that under load, 03/12/2026). */
+static pthread_mutex_t       stack_mutex = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int     lock_held;
 
 void inet_lock(void)
 {
   pthread_mutex_lock(&stack_mutex);
-  atomic_store(&lock_held, 1);
+  lock_held = 1;
 }
 
 void inet_unlock(void)
 {
-  atomic_store(&lock_held, 0);
+  lock_held = 0;
   pthread_mutex_unlock(&stack_mutex);
 }
 
@@ -145,7 +148,7 @@ static _kernel_oserror *driver_transmit(const dci_buf_t *b)
   int n = atomic_fetch_add(&transmits, 1) + 1;
   int seq;
 
-  if (atomic_load(&lock_held))
+  if (lock_held)
     atomic_fetch_add(&sent_in_lock, 1);
   atomic_store(&in_transmit, 1);
   while (atomic_load(&block_forever))
