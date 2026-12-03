@@ -761,3 +761,35 @@ bool oscond_wait(oscond_t *c, osmutex_t *m, int64_t ns)
   }
   return pthread_cond_timedwait(&c->c, &m->m, &ts) == 0;
 }
+
+/* --- c.xwm: no Xwayland on the host, so the window manager is absent ------ */
+
+#include "xwm.h"
+
+void xwm_init(struct wl_display *display, const char *runtime, uint32_t uid, bool publish)
+{
+  (void)display;
+  (void)runtime;
+  (void)uid;
+  (void)publish;
+}
+
+bool xwm_is_xwayland(struct wl_client *client)
+{
+  (void)client;
+  return false;
+}
+
+void xwm_surface_created(surface_t *s, struct wl_client *client, uint32_t id)
+{
+  (void)s;
+  (void)client;
+  (void)id;
+}
+
+void xwm_surface_gone(xwin_t *w) { (void)w; }
+void xwm_client_gone(struct wl_client *client) { (void)client; }
+void xwm_moved(xwin_t *w, int32_t x, int32_t y) { (void)w; (void)x; (void)y; }
+void xwm_resized(xwin_t *w, int32_t width, int32_t height) { (void)w; (void)width; (void)height; }
+void xwm_close(xwin_t *w) { (void)w; }
+void xwm_focus(xwin_t *w) { (void)w; }

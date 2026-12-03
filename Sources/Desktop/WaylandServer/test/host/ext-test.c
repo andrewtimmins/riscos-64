@@ -104,10 +104,18 @@ _kernel_oserror *_swix(int swi, unsigned mask, ...)
     va_end(ap);
     return NULL;
   }
-  if (swi == Wimp_Extend) {               /* 65, 10: ImportBO */
-    long *out;
+  if (swi == Wimp_Extend) {
+    long *out, reason;
 
-    for (int i = 0; i < 8; i++)
+    (void)va_arg(ap, long);               /* 65 */
+    reason = va_arg(ap, long);
+    if (reason == 0) {                    /* 65, 0: R3 flags, no YUV here */
+      out = va_arg(ap, long *);
+      *out = 0;
+      va_end(ap);
+      return NULL;
+    }
+    for (int i = 2; i < 8; i++)           /* 65, 10: ImportBO */
       (void)va_arg(ap, long);
     out = va_arg(ap, long *);
     *out = 7;
