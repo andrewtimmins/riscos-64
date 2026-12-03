@@ -637,6 +637,11 @@ class Writer(Disc):
                 extra = {}
                 if meta is not None:
                     extra["attributes"], extra["mode"] = meta(full, st, False, ftype)
+                elif ftype == 0xE1F:
+                    # A program: typed &E1F is what x means (Kernel c.ospath,
+                    # chmod types a file with an x bit &E1F), and G keeps a
+                    # mode, so give it 0755 or nobody but root may run it.
+                    extra["mode"] = 0o100755
                 with open(full, "rb") as h:
                     self.add_file(parent, name, h.read(), ftype, st.st_mtime_ns, **extra)
 
