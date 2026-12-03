@@ -17,6 +17,7 @@
 # with Tools.mk.module/ld, then modlink).
 #
 #   gmake          build work/ColourTrans
+#   gmake test     the host test of the dither patterns (test/)
 #   gmake clean
 
 include ../../../../Tools/mk/aarch64.mk
@@ -26,7 +27,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := colours mode palettes
+SOURCES  := colours mode palettes dither
 OBJECTS  := $(OBJ)/ColoursHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -35,7 +36,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/i
 # relinked when one of them has changed.
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools test clean FORCE
 .SECONDARY:
 
 all: $(WORK)/ColourTrans
@@ -72,5 +73,9 @@ $(WORK)/ColourTrans: $(WORK)/ColourTrans.elf | tools
 
 -include $(wildcard $(OBJ)/*.d)
 
+test:
+	@$(MAKE) -s -C test
+
 clean:
 	rm -rf $(WORK)
+	@$(MAKE) -s -C test clean
