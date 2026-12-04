@@ -430,6 +430,18 @@ $(WORK)/spellicons: $(WORK)/icons/BootLoader/CoSprite11 $(OUT)/!SpellSetup/!RunI
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/SpellSetup/$$s $(OUT)/!SpellSetup/$$s,ff9 || exit 1; done
 	touch $@
 
+# Microphone (c.micsetup; ModernGaps A4): the sound inputs' level and a
+# level meter, beside 5.30's Sound page; its own templates (MicSetup
+# mkmic) and the Sound page's icon, co_sound.
+all: $(OUT)/!MicSetup/!RunImage,e1f
+
+$(WORK)/res/MicSetup/Templates: MicSetup/mkmic ../../../../Tools/mk/wimpgrid.py
+	@mkdir -p $(WORK)/res/MicSetup
+	@python3 -I MicSetup/mkmic $@
+
+EXTRA_MicSetup := -lm
+$(eval $(call page,MicSetup,micsetup,MicSetup))
+
 -include $(wildcard $(OBJ)/*.d)
 
 clean:

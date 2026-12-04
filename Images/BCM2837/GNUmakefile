@@ -423,6 +423,9 @@ boot: components
 	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f $(USERS)/$(WORK)/bin/sudo,e1f $(KEYRING)/$(WORK)/bin/keyring,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
 	@# locate, over the file index (Doc.Plans.FileSearch 6).
 	@cp $(FILEINDEX)/$(WORK)/locate,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
+	@# The tree's own applications in $.Apps: !Camera, !Remote, !Scan
+	@# (Tools.mkdiscapps), where a person finds them.
+	@CROSS=$(CROSS) bash ../../Tools/mkdiscapps '$(WORK)/disc/Apps'
 	@# /lib/ld-musl-aarch64.so.1, musl's libc.so, which is its own dynamic
 	@# loader, and libc.so, a second copy, for dynamically linked ports (FAT
 	@# has no links; Doc.Plans.UnixEnv 1.3).  Our own programs are static.

@@ -30,7 +30,7 @@ WORK     := work
 OBJ      := $(WORK)/o
 UOBJ     := $(WORK)/u
 SOURCES  := module entries tree sink probe compat tmpfile fmtzip fmtlib $(notdir $(wildcard c/fmtspark c/fmtarcfs c/lzw))
-OBJECTS  := $(OBJ)/ArchiveFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
+OBJECTS  := $(OBJ)/ArchiveFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
 U        := upstream
 UINC     := -isystem $(U)/zlib -isystem $(U)/bzip2 -isystem $(U)/xz/liblzma/api \
@@ -106,6 +106,19 @@ $(WORK)/ArchiveFS: $(WORK)/ArchiveFS.elf | tools
 
 test:
 	@$(MAKE) -s -C test
+
+# The archive types' icons (mksprites, on the Modern theme's mkicons), in
+# ResourceFS as Resources.ArchiveFS.Sprites, Sprites22 and Sprites11 for
+# the module's *IconSprites at start (c.module).
+$(WORK)/spr/Sprites,ff9 $(WORK)/spr/Sprites22,ff9 $(WORK)/spr/Sprites11,ff9 &: mksprites \
+               ../../SystemRes/DesktopBoot/Themes/mkicons
+	@python3 -I mksprites $(WORK)/spr
+RES_NAME  := ArchiveFS
+RES_FILES :=
+RES_EXTRA := $(WORK)/spr/Sprites,ff9 Resources.ArchiveFS.Sprites \
+             $(WORK)/spr/Sprites22,ff9 Resources.ArchiveFS.Sprites22 \
+             $(WORK)/spr/Sprites11,ff9 Resources.ArchiveFS.Sprites11
+include $(TOOLS)/mk/resources.mk
 
 -include $(wildcard $(OBJ)/*.d) $(wildcard $(UOBJ)/*.d)
 

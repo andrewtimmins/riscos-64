@@ -68,15 +68,19 @@ $(OBJ)/sdkinc/fileindex.h: h/fileindex
 	@mkdir -p $(OBJ)/sdkinc
 	cp $< $@
 
-$(OBJ)/sdk/%.o: c/% $(OBJ)/sdkinc/fileindex.h $(SDK_LIBC)
+$(OBJ)/sdkinc/searchpanel.h: h/searchpanel
+	@mkdir -p $(OBJ)/sdkinc
+	cp $< $@
+
+$(OBJ)/sdk/%.o: c/% $(OBJ)/sdkinc/fileindex.h $(OBJ)/sdkinc/searchpanel.h $(SDK_LIBC)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(OBJ)/sdkinc -x c -c -o $@ $<
 
 $(WORK)/IndexerProg: $(OBJ)/sdk/indexer.o $(OBJ)/sdk/search.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/indexer.o $(OBJ)/sdk/search.o
 
-$(WORK)/SearchProg: $(OBJ)/sdk/searchtask.o $(SDK_LIBC)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/searchtask.o
+$(WORK)/SearchProg: $(OBJ)/sdk/searchtask.o $(OBJ)/sdk/searchpanel.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/searchtask.o $(OBJ)/sdk/searchpanel.o
 
 $(WORK)/locateProg: $(OBJ)/sdk/locate.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/locate.o
