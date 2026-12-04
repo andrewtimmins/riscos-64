@@ -257,7 +257,7 @@ $(eval $(call page,WindowSetup,windsetup,WindSetup))
 # on 8.00 as the Users page takes Lock's (decision N1; disc manager D2),
 # with 5.30's own co_network icon (copied in iconsdone) and its sprites
 # (mkicons' ns_*).
-EXTRA_NetSetup := $(OBJ)/netlayout.o $(OBJ)/netmodel.o $(OBJ)/netfiles.o
+EXTRA_NetSetup := $(OBJ)/netlayout.o $(OBJ)/netmodel.o $(OBJ)/netfiles.o $(OBJ)/uikit.o
 $(eval $(call page,NetSetup,netsetup,InetSetup))
 # Mouse (c.mousesetup, its boot file c.mousefiles), published as
 # !MousSetup in 5.30 Mouse's place on 8.00 as the Users page takes Lock's
