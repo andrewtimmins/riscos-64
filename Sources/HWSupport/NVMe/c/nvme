@@ -1,0 +1,421 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* An NVM Express controller (h.nvme), written from the NVM Express Base
+ * Specification 2.0 and the NVM Command Set Specification 1.0: the
+ * registers (3.1), queues and their phase tags (3.3, 4.1-4.6), the admin
+ * commands Identify, Set Features (Number of Queues), Create I/O
+ * Completion and Submission Queue (5), and the NVM commands Read, Write,
+ * Flush and Dataset Management (NVM Command Set 3).
+ *
+ * Commands are waited for by polling the completion queue's phase tag:
+ * first briefly without sleeping (a read of 4 KB from flash takes tens of
+ * microseconds), then sleeping 200 us at a time.  The caller serialises
+ * (one I/O queue). */
+
+#include <stdio.h>
+#include <string.h>
+
+#include "nvme.h"
+
+#define PAGE          4096u
+#define PG_ASQ        0u
+#define PG_ACQ        1u
+#define PG_IOSQ       2u
+#define PG_IOCQ       3u
+#define PG_DATA       4u
+#define PG_PRP        5u
+#define PG_BOUNCE     7u
+
+#define OP_FLUSH      0x00u
+#define OP_WRITE      0x01u
+#define OP_READ       0x02u
+#define OP_DSM        0x09u
+#define OP_CREATE_SQ  0x01u
+#define OP_CREATE_CQ  0x05u
+#define OP_IDENTIFY   0x06u
+#define OP_SET_FEAT   0x09u
+
+#define COMMAND_TIMEOUT_MS 30000u
+
+static uint32_t rd(nvme_t *n, unsigned off) { return n->p->rd32(n->p->ctx, off); }
+static void wr(nvme_t *n, unsigned off, uint32_t v) { n->p->wr32(n->p->ctx, off, v); }
+
+static void barrier(void)
+{
+#ifdef __aarch64__
+  __asm__ volatile("dsb sy" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+static uint8_t *page(nvme_t *n, unsigned pg) { return n->mem + (size_t)pg * PAGE; }
+static uint64_t page_phys(nvme_t *n, unsigned pg) { return n->phys + (uint64_t)pg * PAGE; }
+
+static const char *fail(nvme_t *n, const char *why)
+{
+  snprintf(n->why, sizeof n->why, "%s", why);
+  return n->why;
+}
+
+/* Waits for the controller's ready bit to be want, up to CAP.TO. */
+static bool wait_ready(nvme_t *n, bool want)
+{
+  uint64_t end = n->p->now_ns(n->p->ctx) + (uint64_t)n->timeout_ms * 1000000u;
+
+  for (;;) {
+    uint32_t csts = rd(n, NVME_CSTS);
+    if (csts != 0xFFFFFFFFu && ((csts & NVME_CSTS_RDY) != 0) == want)
+      return true;
+    if (n->p->now_ns(n->p->ctx) > end)
+      return false;
+    n->p->sleep_us(n->p->ctx, 1000);
+  }
+}
+
+/* --- one command, submitted and waited for --------------------------------- */
+
+typedef struct {
+  uint32_t dw[16];
+} sqe_t;
+
+static const char *submit(nvme_t *n, bool admin, sqe_t *c, uint32_t *result)
+{
+  unsigned  entries = admin ? NVME_ADMIN_ENTRIES : n->io_entries;
+  unsigned *tail = admin ? &n->asq_tail : &n->iosq_tail;
+  unsigned *head = admin ? &n->acq_head : &n->iocq_head;
+  bool     *phase = admin ? &n->acq_phase : &n->iocq_phase;
+  uint8_t  *sq = page(n, admin ? PG_ASQ : PG_IOSQ);
+  uint8_t  *cq = page(n, admin ? PG_ACQ : PG_IOCQ);
+  unsigned  qid = admin ? 0u : 1u;
+  uint16_t  cid = n->next_cid++;
+  uint64_t  start, waited_ns;
+  unsigned  spins = 0;
+
+  if (n->dead)
+    return n->why[0] != 0 ? n->why : "NVMe: the controller has failed";
+  c->dw[0] = (c->dw[0] & 0xFFFFu) | ((uint32_t)cid << 16);
+  memcpy(sq + (size_t)*tail * 64u, c, 64);
+  *tail = (*tail + 1u) % entries;
+  barrier();
+  wr(n, NVME_DOORBELL + (2u * qid) * n->dstrd, *tail);
+  n->commands++;
+
+  start = n->p->now_ns(n->p->ctx);
+  for (;;) {
+    volatile uint32_t *e = (volatile uint32_t *)(void *)(cq + (size_t)*head * 16u);
+    uint32_t           dw3 = e[3];
+
+    if (((dw3 >> 16) & 1u) == (*phase ? 1u : 0u)) {
+      uint32_t status = dw3 >> 17;
+      if (result != NULL)
+        *result = e[0];
+      *head = (*head + 1u) % entries;
+      if (*head == 0)
+        *phase = !*phase;
+      barrier();
+      wr(n, NVME_DOORBELL + (2u * qid + 1u) * n->dstrd, *head);
+      if ((uint16_t)dw3 != cid) {
+        n->errors++;
+        return fail(n, "NVMe: a completion for another command");
+      }
+      if ((status & 0x7FFu) != 0) {       /* SC and SCT */
+        n->errors++;
+        n->last_status = status;
+        snprintf(n->why, sizeof n->why, "NVMe: the command failed (status type %u, code &%02X)",
+                 (unsigned)((status >> 8) & 7u), (unsigned)(status & 0xFFu));
+        return n->why;
+      }
+      return NULL;
+    }
+    waited_ns = n->p->now_ns(n->p->ctx) - start;
+    if ((rd(n, NVME_CSTS) & NVME_CSTS_CFS) != 0) {
+      n->dead = true;
+      return fail(n, "NVMe: the controller reports a fatal status (CSTS.CFS)");
+    }
+    if (waited_ns > (uint64_t)COMMAND_TIMEOUT_MS * 1000000u) {
+      n->timeouts++;
+      n->dead = true;
+      return fail(n, "NVMe: a command did not complete in 30 s; the drive is no longer used");
+    }
+    if (++spins > 200u)
+      n->p->sleep_us(n->p->ctx, 200);
+  }
+}
+
+/* --- start ----------------------------------------------------------------- */
+
+static void ident_string(char *to, const uint8_t *from, size_t n)
+{
+  memcpy(to, from, n);
+  to[n] = 0;
+  while (n > 0 && (to[n - 1] == ' ' || to[n - 1] == 0))
+    to[--n] = 0;
+}
+
+const char *nvme_start(nvme_t *n, const nvme_platform_t *p, const nvme_memory_t *m)
+{
+  uint64_t cap;
+  uint32_t cc;
+  sqe_t    c;
+  uint8_t *id;
+  unsigned mpsmin, mqes;
+  const char *e;
+
+  memset(n, 0, sizeof *n);
+  n->p = p;
+  n->mem = m->log;
+  n->phys = m->phys;
+  memset(n->mem, 0, NVME_MEMORY);
+
+  cap = rd(n, NVME_CAP) | ((uint64_t)rd(n, NVME_CAP + 4u) << 32);
+  if (cap == 0xFFFFFFFFFFFFFFFFull || cap == 0)
+    return fail(n, "NVMe: the controller's registers do not answer");
+  n->version = rd(n, NVME_VS);
+  n->timeout_ms = (unsigned)((cap >> 24) & 0xFFu) * 500u;
+  if (n->timeout_ms == 0)
+    n->timeout_ms = 500;
+  n->dstrd = 4u << ((cap >> 32) & 0xFu);
+  mpsmin = (unsigned)((cap >> 48) & 0xFu);
+  mqes = (unsigned)(cap & 0xFFFFu) + 1u;
+  if (((cap >> 37) & 1u) == 0)
+    return fail(n, "NVMe: the controller does not offer the NVM command set");
+  if (mpsmin != 0)
+    return fail(n, "NVMe: the controller's smallest page is larger than 4 KB");
+  n->io_entries = mqes < NVME_IO_ENTRIES ? mqes : NVME_IO_ENTRIES;
+  if (mqes < NVME_ADMIN_ENTRIES)
+    return fail(n, "NVMe: the controller's queues are too small");
+
+  /* Disable, then the admin queue, then enable (3.5.1). */
+  cc = rd(n, NVME_CC);
+  if ((cc & NVME_CC_EN) != 0) {
+    wr(n, NVME_CC, cc & ~NVME_CC_EN);
+    if (!wait_ready(n, false))
+      return fail(n, "NVMe: the controller did not stop (CSTS.RDY stayed 1)");
+  }
+  wr(n, NVME_INTMS, 0xFFFFFFFFu);        /* polled: interrupts masked */
+  wr(n, NVME_AQA, ((NVME_ADMIN_ENTRIES - 1u) << 16) | (NVME_ADMIN_ENTRIES - 1u));
+  wr(n, NVME_ASQ, (uint32_t)page_phys(n, PG_ASQ));
+  wr(n, NVME_ASQ + 4u, (uint32_t)(page_phys(n, PG_ASQ) >> 32));
+  wr(n, NVME_ACQ, (uint32_t)page_phys(n, PG_ACQ));
+  wr(n, NVME_ACQ + 4u, (uint32_t)(page_phys(n, PG_ACQ) >> 32));
+  n->acq_phase = n->iocq_phase = true;
+  barrier();
+  wr(n, NVME_CC, NVME_CC_IOSQES | NVME_CC_IOCQES | NVME_CC_EN);
+  if (!wait_ready(n, true)) {
+    if ((rd(n, NVME_CSTS) & NVME_CSTS_CFS) != 0)
+      return fail(n, "NVMe: the controller failed as it started (CSTS.CFS)");
+    return fail(n, "NVMe: the controller did not become ready");
+  }
+
+  /* Identify Controller (CNS 1). */
+  id = page(n, PG_DATA);
+  memset(&c, 0, sizeof c);
+  c.dw[0] = OP_IDENTIFY;
+  c.dw[6] = (uint32_t)page_phys(n, PG_DATA);
+  c.dw[7] = (uint32_t)(page_phys(n, PG_DATA) >> 32);
+  c.dw[10] = 1;
+  if ((e = submit(n, true, &c, NULL)) != NULL)
+    return e;
+  n->vendor = (uint16_t)(id[0] | (id[1] << 8));
+  n->subvendor = (uint16_t)(id[2] | (id[3] << 8));
+  ident_string(n->serial, id + 4, 20);
+  ident_string(n->model, id + 24, 40);
+  ident_string(n->firmware, id + 64, 8);
+  n->max_transfer = id[77] == 0 || id[77] >= 6 ? NVME_BOUNCE : (PAGE << id[77]);
+  if (n->max_transfer > NVME_BOUNCE)
+    n->max_transfer = NVME_BOUNCE;
+  n->dsm = ((id[520] | (id[521] << 8)) & 4u) != 0;
+  n->vwc = (id[525] & 1u) != 0;
+
+  /* Identify Namespace 1 (CNS 0). */
+  memset(&c, 0, sizeof c);
+  c.dw[0] = OP_IDENTIFY;
+  c.dw[1] = 1;
+  c.dw[6] = (uint32_t)page_phys(n, PG_DATA);
+  c.dw[7] = (uint32_t)(page_phys(n, PG_DATA) >> 32);
+  c.dw[10] = 0;
+  if ((e = submit(n, true, &c, NULL)) != NULL)
+    return e;
+  memcpy(&n->sectors, id, 8);
+  {
+    unsigned flbas = id[26] & 0xFu;
+    const uint8_t *lbaf = id + 128 + 4u * flbas;
+    unsigned lbads = lbaf[2];
+    if ((lbaf[0] | lbaf[1]) != 0)
+      return fail(n, "NVMe: namespace 1 uses metadata in its sectors; not supported");
+    if (lbads < 9 || lbads > 12)
+      return fail(n, "NVMe: namespace 1's sector size is not 512 to 4096 bytes");
+    n->sector_size = 1u << lbads;
+  }
+  if (n->sectors == 0)
+    return fail(n, "NVMe: namespace 1 is empty (no namespace made on the drive)");
+
+  /* One I/O queue pair: Number of Queues (FID 7), then CQ 1, then SQ 1. */
+  memset(&c, 0, sizeof c);
+  c.dw[0] = OP_SET_FEAT;
+  c.dw[10] = 7;
+  c.dw[11] = 0;
+  if ((e = submit(n, true, &c, NULL)) != NULL)
+    return e;
+  memset(&c, 0, sizeof c);
+  c.dw[0] = OP_CREATE_CQ;
+  c.dw[6] = (uint32_t)page_phys(n, PG_IOCQ);
+  c.dw[7] = (uint32_t)(page_phys(n, PG_IOCQ) >> 32);
+  c.dw[10] = ((n->io_entries - 1u) << 16) | 1u;
+  c.dw[11] = 1u;                        /* physically contiguous, interrupts off */
+  if ((e = submit(n, true, &c, NULL)) != NULL)
+    return e;
+  memset(&c, 0, sizeof c);
+  c.dw[0] = OP_CREATE_SQ;
+  c.dw[6] = (uint32_t)page_phys(n, PG_IOSQ);
+  c.dw[7] = (uint32_t)(page_phys(n, PG_IOSQ) >> 32);
+  c.dw[10] = ((n->io_entries - 1u) << 16) | 1u;
+  c.dw[11] = (1u << 16) | 1u;           /* CQ 1, physically contiguous */
+  if ((e = submit(n, true, &c, NULL)) != NULL)
+    return e;
+  return NULL;
+}
+
+/* --- I/O ------------------------------------------------------------------- */
+
+/* One Read or Write of the bounce buffer's first `bytes`. */
+static const char *io(nvme_t *n, uint8_t op, uint64_t sector, uint32_t count)
+{
+  uint32_t  bytes = count * n->sector_size;
+  uint64_t  b = page_phys(n, PG_BOUNCE);
+  uint64_t *list = (uint64_t *)(void *)page(n, PG_PRP);
+  sqe_t     c;
+
+  memset(&c, 0, sizeof c);
+  c.dw[0] = op;
+  c.dw[1] = 1;
+  c.dw[6] = (uint32_t)b;
+  c.dw[7] = (uint32_t)(b >> 32);
+  if (bytes > 2u * PAGE) {
+    /* PRP2 is a list of the second page onwards. */
+    unsigned pages = (bytes + PAGE - 1u) / PAGE;
+    for (unsigned i = 1; i < pages; i++)
+      list[i - 1u] = b + (uint64_t)i * PAGE;
+    c.dw[8] = (uint32_t)page_phys(n, PG_PRP);
+    c.dw[9] = (uint32_t)(page_phys(n, PG_PRP) >> 32);
+  } else if (bytes > PAGE) {
+    c.dw[8] = (uint32_t)(b + PAGE);
+    c.dw[9] = (uint32_t)((b + PAGE) >> 32);
+  }
+  c.dw[10] = (uint32_t)sector;
+  c.dw[11] = (uint32_t)(sector >> 32);
+  c.dw[12] = count - 1u;
+  return submit(n, false, &c, NULL);
+}
+
+static uint32_t chunk(nvme_t *n)
+{
+  return n->max_transfer / n->sector_size;
+}
+
+const char *nvme_read(nvme_t *n, uint64_t sector, uint32_t count, void *to)
+{
+  uint8_t *out = to;
+
+  while (count > 0) {
+    uint32_t    k = count < chunk(n) ? count : chunk(n);
+    const char *e = io(n, OP_READ, sector, k);
+    if (e != NULL)
+      return e;
+    memcpy(out, page(n, PG_BOUNCE), (size_t)k * n->sector_size);
+    out += (size_t)k * n->sector_size;
+    sector += k;
+    count -= k;
+  }
+  return NULL;
+}
+
+const char *nvme_write(nvme_t *n, uint64_t sector, uint32_t count, const void *from)
+{
+  const uint8_t *in = from;
+
+  while (count > 0) {
+    uint32_t    k = count < chunk(n) ? count : chunk(n);
+    const char *e;
+    memcpy(page(n, PG_BOUNCE), in, (size_t)k * n->sector_size);
+    barrier();
+    if ((e = io(n, OP_WRITE, sector, k)) != NULL)
+      return e;
+    in += (size_t)k * n->sector_size;
+    sector += k;
+    count -= k;
+  }
+  return NULL;
+}
+
+const char *nvme_flush(nvme_t *n)
+{
+  sqe_t c;
+
+  if (!n->vwc)
+    return NULL;
+  memset(&c, 0, sizeof c);
+  c.dw[0] = OP_FLUSH;
+  c.dw[1] = 1;
+  return submit(n, false, &c, NULL);
+}
+
+/* Ranges of at most 2^32 - 1 sectors, 256 to a command (one 4 KB page). */
+const char *nvme_discard(nvme_t *n, uint64_t sector, uint64_t count)
+{
+  while (n->dsm && count > 0) {
+    uint32_t   *r = (uint32_t *)(void *)page(n, PG_DATA);
+    unsigned    ranges = 0;
+    sqe_t       c;
+    const char *e;
+
+    memset(r, 0, PAGE);
+    while (count > 0 && ranges < 256u) {
+      uint32_t len = count > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)count;
+      r[4u * ranges + 1u] = len;
+      r[4u * ranges + 2u] = (uint32_t)sector;
+      r[4u * ranges + 3u] = (uint32_t)(sector >> 32);
+      ranges++;
+      sector += len;
+      count -= len;
+    }
+    memset(&c, 0, sizeof c);
+    c.dw[0] = OP_DSM;
+    c.dw[1] = 1;
+    c.dw[6] = (uint32_t)page_phys(n, PG_DATA);
+    c.dw[7] = (uint32_t)(page_phys(n, PG_DATA) >> 32);
+    c.dw[10] = ranges - 1u;
+    c.dw[11] = 4u;                      /* AD: deallocate */
+    if ((e = submit(n, false, &c, NULL)) != NULL)
+      return e;
+  }
+  return NULL;
+}
+
+void nvme_shutdown(nvme_t *n)
+{
+  uint64_t end;
+
+  if (n->p == NULL || n->dead)
+    return;
+  wr(n, NVME_CC, (rd(n, NVME_CC) & ~(3u << 14)) | NVME_CC_SHN_NORMAL);
+  end = n->p->now_ns(n->p->ctx) + 10000000000ull;
+  while ((rd(n, NVME_CSTS) & NVME_CSTS_SHST) != NVME_CSTS_SHST_DONE &&
+         n->p->now_ns(n->p->ctx) < end)
+    n->p->sleep_us(n->p->ctx, 1000);
+}
