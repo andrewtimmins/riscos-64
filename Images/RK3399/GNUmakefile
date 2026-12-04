@@ -112,6 +112,8 @@ LINUXSS  := ../../Sources/Linux/LinuxSubsystem
 WINSS    := ../../Sources/Windows/WindowsSubsystem
 # Keyring: each account's saved passwords (Doc.Plans.Keyring).
 KEYRING  := ../../Sources/Programmer/Keyring
+# SpellCheck: the desktop's spell checking (Doc.Plans.SpellCheck).
+SPELL    := ../../Sources/Desktop/SpellCheck
 VDU      := ../../Sources/Video/Render/VDU
 SPREXTEND := ../../Sources/Video/Render/SprExtend
 HOURGLASS := ../../Sources/Video/Render/Hourglass
@@ -170,7 +172,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
             $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash \
-            $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem $(KEYRING)/$(WORK)/Keyring \
+            $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem $(KEYRING)/$(WORK)/Keyring $(SPELL)/$(WORK)/SpellCheck \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend \
             $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(RKVIDEO)/$(WORK)/RKVideo \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
@@ -193,7 +195,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
 
 COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $(TERRMGR) \
               $(TERRUK) $(RAMFS) $(PIPEFS) $(PROCFS) $(FREE) $(OBEY) $(BOOTCMDS) $(USERS) \
-              $(SQUASH) $(TRANSLATOR) $(TERMINAL) $(DASH) $(LINUXSS) $(WINSS) $(KEYRING) $(VDU) $(SPREXTEND) \
+              $(SQUASH) $(TRANSLATOR) $(TERMINAL) $(DASH) $(LINUXSS) $(WINSS) $(KEYRING) $(SPELL) $(VDU) $(SPREXTEND) \
               $(HOURGLASS) $(SCRBLANK) $(SCRMODES) $(COLOURS) $(DRAW) $(FONTS) $(WIMP) \
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
