@@ -294,6 +294,28 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 test:
 	$(MAKE) -C test
 
+# Spelling (c.spellsetup, Doc.Plans.SpellCheck 2.7), the SpellCheck
+# module's SWIs (Desktop.SpellCheck h.spellcheck); its icon mkicons'
+# co_spell.
+SPELLCHECK := ../../../Desktop/SpellCheck
+
+all: $(OUT)/!SpellSetup/!RunImage,e1f $(WORK)/spellicons
+
+$(WORK)/inc/spellcheck.h: $(SPELLCHECK)/h/spellcheck
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/spellsetup.o: $(WORK)/inc/spellcheck.h
+
+$(WORK)/res/SpellSetup/Templates: mkres ../../../../Tools/mk/wimpgrid.py
+	@python3 -I mkres $(WORK)/res > /dev/null
+
+$(eval $(call page,SpellSetup,spellsetup,SpellSetup))
+
+$(WORK)/spellicons: $(WORK)/icons/BootLoader/CoSprite11 $(OUT)/!SpellSetup/!RunImage,e1f
+	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/SpellSetup/$$s $(OUT)/!SpellSetup/$$s,ff9 || exit 1; done
+	touch $@
+
 -include $(wildcard $(OBJ)/*.d)
 
 clean:
