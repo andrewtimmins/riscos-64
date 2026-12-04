@@ -339,6 +339,46 @@ static void test_hid_incoming(void)
   }
 }
 
+/* A game controller paired before: its descriptor is no keyboard's or
+ * mouse's, so it goes to the Joystick module, report mode, its reports
+ * after it, and its going when a channel closes. */
+extern int joy_adds, joy_reports, joy_removes;
+extern uint8_t joy_last[64];
+extern size_t joy_last_len;
+static void test_hid_gamepad(void)
+{
+  static const uint8_t pad_desc[] = {
+    0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00, 0x25,
+    0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00,
+    0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x02, 0x81, 0x02, 0xC0
+  };
+  uint16_t ctrl, intr;
+  uint8_t  rep[4] = { 0xA1, 0x05, 0x80, 0x7F };
+  int      report_mode = 0;
+
+  memcpy(kept_desc, pad_desc, sizeof pad_desc);
+  kept_len = sizeof pad_desc;
+  joy_adds = joy_reports = joy_removes = 0;
+  sent_count = 0;
+  ctrl = incoming(0x0011, 0x0074);
+  intr = incoming(0x0013, 0x0075);
+  for (unsigned i = 0; i < sent_count; i++)
+    if (get16(sent[i] + 2 + 2) == 0x0074 && sent[i][2 + 4] == 0x71)
+      report_mode = 1;
+  CHECK(ctrl != 0 && intr != 0 && joy_adds == 1 && report_mode,
+        "HID: a game controller goes to the Joystick module, in report mode");
+  data_in(intr, rep, sizeof rep);
+  CHECK(joy_reports == 1 && joy_last_len == 3 && joy_last[0] == 0x05 && joy_last[2] == 0x7F,
+        "HID: its report goes to the Joystick module as it came");
+  {
+    uint8_t d[4];
+    put16(d, intr); put16(d + 2, 0x0075);
+    sig_in(0x06, ids++, d, 4);
+  }
+  CHECK(joy_removes == 1, "HID: the controller's going is told to the Joystick module");
+  kept_len = 0;
+}
+
 /* A paired device with no descriptor kept: its record is asked for; with
  * no answer, boot reports as before. */
 static void test_hid_no_descriptor(void)
@@ -2035,6 +2075,7 @@ int main(void)
   test_hidparse();
   test_hid_incoming();
   test_hid_no_descriptor();
+  test_hid_gamepad();
   test_sdp_then_hid();
   test_inquiry();
   test_sdp_server();

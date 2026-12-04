@@ -491,7 +491,9 @@ static long io_control(long fd, unsigned long request, void *arg)
 		if ((swi = riscos_drm_swi(source)) == 0) return -ENOTTY;
 		__riscos_regs(r);
 		r[0] = 0; r[1] = h; r[2] = (long)(unsigned)request; r[3] = (long)arg;
-		return __riscos_call(swi, r);
+		if ((e = __riscos_call(swi, r)) < 0) return e;
+		/* evdev's answers that are lengths (Joystick_Evdev's R0). */
+		return source == RISCOS_JOYSTICK_SOURCE ? r[0] : 0;
 	}
 	}
 }

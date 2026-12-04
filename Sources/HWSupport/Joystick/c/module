@@ -1,0 +1,1067 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Joystick: game controllers (Doc.Plans.GameControllers).  RiscOS-64's
+ * own module, in 5.30 Joystick's place: its title and SWI chunk (&43F40),
+ * so 5.30's programs that call Joystick_Read work unchanged.
+ *
+ *   - Pads come from USB (a class driver on the USB module's client
+ *     interface, h.usbclient: HID interfaces with a Joystick or Game Pad
+ *     collection, and the Xbox 360's and Xbox One's vendor interfaces)
+ *     and from Bluetooth (the Bluetooth module's HID host hands over a
+ *     descriptor it cannot read with Joystick_Device 0, then the reports).
+ *   - Four at once: the first is joystick 0 to Joystick_Read, and
+ *     /dev/input/event0 to Linux programs (OS_Descriptor 31).
+ *   - Reports arrive in USB's interrupt or the Bluetooth module's worker;
+ *     each is copied into its pad's ring and this module's worker reads
+ *     them (c.gamepad), keeps the state, gives each reader of the pad's
+ *     evdev device its events (c.evdev) and wakes whatever waits on them
+ *     (OS_Descriptor 21).  The lock masks interrupts and is held only to
+ *     copy.
+ *   - Each open() of /dev/input/eventN is a handle of this module's
+ *     source (OS_Descriptor 20, chunk &43F40): 16 at once.  read() never
+ *     waits (EAGAIN: SDL and libinput set O_NONBLOCK and poll).  ioctl
+ *     comes from CLib to Joystick_Evdev (&43F4E, chunk + &E as the DRM
+ *     convention, riscos_drm_swi).
+ *
+ * Joystick_Read's words are c.gamepad's gp_read8 and gp_read16. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "kernel.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "JoystickHdr.h"
+#include "evdev.h"
+#include "gamepad.h"
+#include "selftest.h"
+#include "usb.h"
+#include "usbclient.h"
+#include "usbdi.h"
+
+#define CHUNK        0x43F40u
+#define PADS         4u
+#define READERS      16u
+#define RING         16u                    /* reports waiting for the worker */
+#define REPORT_MAX   64u
+#define DESC_MAX     1024u
+
+#define TRANSPORT_HID  1u
+#define TRANSPORT_X360 2u
+#define TRANSPORT_GIP  3u
+#define TRANSPORT_BT   5u
+
+#define EPOLLIN_   0x001u
+#define EPOLLOUT_  0x004u
+#define EPOLLERR_  0x008u
+#define EPOLLHUP_  0x010u
+#define EPOLLNVAL_ 0x020u
+
+#define E_AGAIN 11
+#define E_FAULT 14
+#define E_NODEV 19
+#define E_INVAL 22
+
+typedef struct {
+  bool               used;
+  unsigned           transport;
+  unsigned           number;                /* /dev/input/event<number>: the slot */
+  bool               named;                 /* its /dev name made */
+  gp_hid_t           hid;                   /* a HID pad's layout */
+  gp_caps_t          caps;
+  gp_state_t         state;                 /* as the last report left it */
+  evdev_ident_t      ident;
+  evdev_reader_t    *grab;
+  /* USB */
+  usbd_interface_t  *iface;
+  usbd_pipe_t       *in, *out;
+  uint8_t            gip_seq;
+  /* reports waiting */
+  unsigned           head, tail;
+  uint16_t           length[RING];
+  uint8_t            ring[RING][REPORT_MAX];
+  uint64_t           reports, dropped;
+} pad_t;
+
+typedef struct {
+  bool            used;
+  unsigned        pad;
+  evdev_reader_t *r;
+} reader_t;
+
+static void           *private_word;
+static unsigned        worker;
+static pad_t           pads[PADS];
+static reader_t        readers[READERS];
+static volatile int    held;
+static bool            source_registered;
+static const usb_client_t *usb;
+static bool            usb_registered;
+static volatile int    wake_descriptors;
+
+extern void joy_work_entry(void);
+
+/* --- the lock: interrupts masked, held only to copy -------------------------- */
+
+static uint64_t lock(void)
+{
+  uint64_t daif;
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #3" : "=r"(daif) : : "memory");
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  return daif;
+}
+
+static void unlock(uint64_t daif)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+static void say(const char *line)
+{
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+static void wake(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, (long)worker);
+}
+
+static _kernel_oserror *errno_error(int e)
+{
+  static _kernel_oserror errors[64];
+  static const char *const text[] = {
+    [E_AGAIN] = "Joystick: no events to read (EAGAIN)",
+    [E_FAULT] = "Joystick: bad address (EFAULT)",
+    [E_NODEV] = "Joystick: the controller has gone (ENODEV)",
+    [E_INVAL] = "Joystick: bad request (EINVAL)",
+  };
+  _kernel_oserror *b;
+
+  if (e < 2 || e >= 64)
+    e = E_INVAL;
+  b = &errors[e];
+  b->errnum = (int)(CHUNK + (unsigned)e);
+  snprintf(b->errmess, sizeof b->errmess, "%s",
+           (size_t)e < sizeof text / sizeof text[0] && text[e] != NULL ? text[e]
+                                                                       : "Joystick: refused");
+  return b;
+}
+
+static _kernel_oserror *bad_joystick(void)
+{
+  static _kernel_oserror e = { (int)(CHUNK + 1u), "Joystick number out of range" };
+  return &e;
+}
+
+/* --- pads -------------------------------------------------------------------- */
+
+static pad_t *pad_claim(void)
+{
+  uint64_t f = lock();
+  pad_t   *p = NULL;
+
+  for (unsigned i = 0; i < PADS && p == NULL; i++)
+    if (!pads[i].used) {
+      p = &pads[i];
+      memset(p, 0, sizeof *p);
+      p->used = true;
+      p->number = i;
+    }
+  unlock(f);
+  return p;
+}
+
+static void centre_state(pad_t *p)
+{
+  memset(&p->state, 0, sizeof p->state);
+  for (unsigned i = 0; i < p->caps.axes; i++) {
+    const gp_axis_t *a = &p->caps.axis[i];
+    p->state.axis[i] = a->min == -1 && a->max == 1 ? 0 : (int32_t)(((int64_t)a->min + a->max) / 2);
+  }
+}
+
+/* A report from the pad's transport: into its ring, for the worker. */
+static void pad_report(pad_t *p, const uint8_t *r, unsigned n)
+{
+  uint64_t f;
+
+  if (n == 0)
+    return;
+  if (n > REPORT_MAX)
+    n = REPORT_MAX;
+  f = lock();
+  if (p->used) {
+    unsigned next = (p->head + 1) % RING;
+    if (next == p->tail) {
+      p->dropped++;                         /* the oldest goes */
+      p->tail = (p->tail + 1) % RING;
+    }
+    memcpy(p->ring[p->head], r, n);
+    p->length[p->head] = (uint16_t)n;
+    p->head = next;
+  }
+  unlock(f);
+  wake();
+}
+
+static _kernel_oserror *evdev_open(unsigned flags, void *ws, unsigned *handle);
+
+static void pad_name(pad_t *p)
+{
+  char             name[24];
+  _kernel_oserror *e;
+
+  if (!source_registered)
+    return;
+  snprintf(name, sizeof name, "input/event%u", p->number);
+  e = _swix(OS_Descriptor, _INR(0, 5), 31L, (long)CHUNK, name, evdev_open,
+            (void *)(uintptr_t)p->number, (long)((64u + p->number) | 13u << 8));
+  p->named = e == NULL;
+  if (e != NULL) {
+    char line[160];
+    snprintf(line, sizeof line, "Joystick: /dev/%s not made: %s", name, e->errmess);
+    say(line);
+  }
+}
+
+static void pad_announce(const pad_t *p)
+{
+  char line[200];
+
+  snprintf(line, sizeof line, "Joystick: %s (%04X:%04X, %s) is joystick %u, /dev/input/event%u: "
+           "%u axes, %u buttons", p->ident.name, p->ident.vendor, p->ident.product,
+           p->transport == TRANSPORT_BT ? "Bluetooth" : p->transport == TRANSPORT_HID ? "USB HID"
+           : p->transport == TRANSPORT_X360 ? "USB Xbox 360" : "USB Xbox One",
+           p->number, p->number, p->caps.axes, p->caps.buttons);
+  say(line);
+}
+
+/* A pad gone: its name withdrawn, its readers left to see ENODEV. */
+static void pad_release(pad_t *p)
+{
+  char     name[24];
+  uint64_t f;
+
+  if (p->named) {
+    snprintf(name, sizeof name, "input/event%u", p->number);
+    (void)_swix(OS_Descriptor, _INR(0, 5), 31L, (long)CHUNK, name, 0L, 0L, 0L);
+    p->named = false;
+  }
+  f = lock();
+  for (unsigned i = 0; i < READERS; i++)
+    if (readers[i].used && readers[i].pad == p->number && readers[i].r != NULL)
+      readers[i].r->revoked = true;
+  p->used = false;
+  unlock(f);
+  __atomic_store_n(&wake_descriptors, 1, __ATOMIC_RELEASE);
+  wake();
+}
+
+/* --- the worker: reports read, readers fed ------------------------------------- */
+
+static void now(int64_t *real_s, int64_t *real_us, int64_t *mono_s, int64_t *mono_us)
+{
+  int64_t ns = 0;
+
+  (void)_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 0L, &ns);
+  *real_s = ns / 1000000000;
+  *real_us = (ns % 1000000000) / 1000;
+  ns = 0;
+  (void)_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 1L, &ns);
+  *mono_s = ns / 1000000000;
+  *mono_us = (ns % 1000000000) / 1000;
+}
+
+static bool read_report(pad_t *p, const uint8_t *r, unsigned n, gp_state_t *s)
+{
+  switch (p->transport) {
+  case TRANSPORT_HID:
+  case TRANSPORT_BT:
+    return gp_hid_report(&p->hid, r, n, s);
+  case TRANSPORT_X360:
+    return gp_x360_report(r, n, s);
+  case TRANSPORT_GIP:
+    return gp_gip_report(r, n, s);
+  default:
+    return false;
+  }
+}
+
+_kernel_oserror *joy_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *joy_work(_kernel_swi_regs *r, void *pw)
+{
+  static evdev_event_t ev[GP_AXES_MAX + GP_BUTTONS_MAX + 1];
+  bool                 any = false;
+  int64_t              rs, rus, ms, mus;
+
+  (void)r;
+  (void)pw;
+  now(&rs, &rus, &ms, &mus);
+  for (unsigned i = 0; i < PADS; i++) {
+    pad_t *p = &pads[i];
+    for (;;) {
+      uint8_t    report[REPORT_MAX];
+      unsigned   n, events;
+      gp_state_t was, is;
+      uint64_t   f = lock();
+
+      if (!p->used || p->head == p->tail) {
+        unlock(f);
+        break;
+      }
+      n = p->length[p->tail];
+      memcpy(report, p->ring[p->tail], n);
+      p->tail = (p->tail + 1) % RING;
+      was = is = p->state;
+      unlock(f);
+      if (!read_report(p, report, n, &is))
+        continue;
+      f = lock();
+      if (!p->used) {
+        unlock(f);
+        break;
+      }
+      p->state = is;
+      p->reports++;
+      for (unsigned k = 0; k < READERS; k++) {
+        reader_t *rd = &readers[k];
+        if (!rd->used || rd->r == NULL || rd->pad != i || (p->grab != NULL && p->grab != rd->r))
+          continue;
+        events = evdev_changes(&p->caps, &was, &is, rd->r->clock == 0 ? rs : ms,
+                               rd->r->clock == 0 ? rus : mus, ev, sizeof ev / sizeof ev[0]);
+        if (events > 0) {
+          (void)evdev_push(rd->r, ev, events);
+          any = true;
+        }
+      }
+      unlock(f);
+    }
+  }
+  if (any || __atomic_exchange_n(&wake_descriptors, 0, __ATOMIC_ACQ_REL) != 0)
+    (void)_swix(OS_Descriptor, _IN(0), 21L);
+  return NULL;
+}
+
+/* --- evdev: the source's routines -------------------------------------------- */
+
+static uint32_t evdev_ready(unsigned handle, void *ws)
+{
+  uint32_t answer;
+  uint64_t f;
+
+  (void)ws;
+  if (handle >= READERS)
+    return EPOLLNVAL_;
+  f = lock();
+  if (!readers[handle].used || readers[handle].r == NULL)
+    answer = EPOLLNVAL_;
+  else if (readers[handle].r->revoked)
+    answer = EPOLLIN_ | EPOLLHUP_ | EPOLLERR_;
+  else
+    answer = EPOLLOUT_ | (evdev_readable(readers[handle].r) ? EPOLLIN_ : 0u);
+  unlock(f);
+  return answer;
+}
+
+static void evdev_release(unsigned handle, void *ws)
+{
+  evdev_reader_t *r = NULL;
+  uint64_t        f;
+
+  (void)ws;
+  if (handle >= READERS)
+    return;
+  f = lock();
+  if (readers[handle].used) {
+    r = readers[handle].r;
+    for (unsigned i = 0; i < PADS; i++)
+      if (pads[i].grab == r)
+        pads[i].grab = NULL;
+    readers[handle].used = false;
+    readers[handle].r = NULL;
+  }
+  unlock(f);
+  free(r);
+}
+
+/* May the caller read or write [p, p + n)?  As it sees its memory. */
+static bool user_ok(uint64_t p, uint64_t n)
+{
+  unsigned long flags = 0;
+
+  if (n == 0)
+    return true;
+  if (p + n < p)
+    return false;
+  if (_swix(OS_ValidateAddress, _INR(0, 1) | _OUT(_FLAGS), (long)p, (long)(p + n), &flags) != NULL)
+    return false;
+  return (flags & _C) == 0;
+}
+
+static _kernel_oserror *evdev_rw(unsigned handle, bool write, void *buffer, uint64_t length,
+                                 uint64_t *done, void *ws)
+{
+  uint8_t        bounce[64 * sizeof(evdev_event_t)];   /* each caller its own */
+  int            e;
+  uint64_t       f;
+
+  (void)ws;
+  *done = 0;
+  if (write)
+    return errno_error(E_INVAL);             /* no events are written to a pad yet */
+  if (handle >= READERS)
+    return errno_error(E_INVAL);
+  if (!user_ok((uint64_t)(uintptr_t)buffer, length))
+    return errno_error(E_FAULT);
+  if (length > sizeof bounce)
+    length = sizeof bounce;
+  /* Into a buffer of ours under the lock, then out: the caller's memory
+   * is never touched with interrupts masked. */
+  f = lock();
+  if (!readers[handle].used || readers[handle].r == NULL) {
+    unlock(f);
+    return errno_error(E_NODEV);
+  }
+  e = evdev_read(readers[handle].r, bounce, length, done);
+  unlock(f);
+  if (e < 0)
+    return errno_error(-e);
+  memcpy(buffer, bounce, (size_t)*done);
+  return NULL;
+}
+
+static _kernel_oserror *evdev_open(unsigned flags, void *ws, unsigned *handle)
+{
+  unsigned        number = (unsigned)(uintptr_t)ws;
+  evdev_reader_t *r = malloc(sizeof *r);
+  uint64_t        f;
+
+  (void)flags;
+  if (r == NULL)
+    return errno_error(12);
+  evdev_reader_init(r);
+  f = lock();
+  if (number >= PADS || !pads[number].used) {
+    unlock(f);
+    free(r);
+    return errno_error(E_NODEV);
+  }
+  for (unsigned i = 0; i < READERS; i++)
+    if (!readers[i].used) {
+      readers[i].used = true;
+      readers[i].pad = number;
+      readers[i].r = r;
+      unlock(f);
+      *handle = i;
+      return NULL;
+    }
+  unlock(f);
+  free(r);
+  return errno_error(23);                   /* ENFILE */
+}
+
+/* Joystick_Evdev 0: an ioctl from CLib.  The block is checked in the
+ * caller's memory, copied in, answered on our copy and copied out, so
+ * nothing of the caller's is touched with the lock held. */
+static _kernel_oserror *evdev_swi(_kernel_swi_regs *r)
+{
+  uint8_t   block[256];
+  uint32_t  request = (uint32_t)r->r[2];
+  uint64_t  arg = (uint64_t)r->r[3];
+  unsigned  handle = (unsigned)r->r[1], size = EVDEV_IOC_SIZE(request);
+  long      answer;
+  uint64_t  f;
+
+  if (r->r[0] != 0)
+    return errno_error(E_INVAL);
+  if (handle >= READERS)
+    return errno_error(E_INVAL);
+  if (size > sizeof block)
+    size = sizeof block;
+  if (!user_ok(arg, size))
+    return errno_error(E_FAULT);
+  memset(block, 0, sizeof block);
+  if ((EVDEV_IOC_DIR(request) & EVDEV_IOC_WRITE) != 0)
+    memcpy(block, (const void *)(uintptr_t)arg, size);
+  f = lock();
+  if (!readers[handle].used || readers[handle].r == NULL) {
+    unlock(f);
+    return errno_error(E_NODEV);
+  }
+  {
+    reader_t *rd = &readers[handle];
+    pad_t    *p = &pads[rd->pad];
+    if (!p->used || rd->r->revoked) {
+      unlock(f);
+      return errno_error(E_NODEV);
+    }
+    answer = evdev_ioctl(&p->caps, &p->state, &p->ident, rd->r, &p->grab, request, block);
+  }
+  unlock(f);
+  if (answer < 0)
+    return errno_error((int)-answer);
+  if ((EVDEV_IOC_DIR(request) & EVDEV_IOC_READ) != 0)
+    memcpy((void *)(uintptr_t)arg, block, size);
+  r->r[0] = answer;
+  return NULL;
+}
+
+/* --- USB ------------------------------------------------------------------------ */
+
+static void usb_intr(usbd_xfer_t *x, void *priv, int status)
+{
+  if (status == USBD_NORMAL_COMPLETION && x->actual > 0)
+    pad_report(priv, x->buffer, x->actual);
+}
+
+static bool joy_match(usbd_interface_t *iface)
+{
+  const usb_interface_descriptor_t *i = iface->idesc;
+
+  if (i->interface_class == USB_CLASS_HID)
+    return true;                            /* attach reads the descriptor */
+  if (i->interface_class == 0xFFu && i->interface_subclass == 0x5Du &&
+      i->interface_protocol == 0x01u)
+    return true;                            /* Xbox 360 (XInput) */
+  return i->interface_class == 0xFFu && i->interface_subclass == 0x47u &&
+         i->interface_protocol == 0xD0u;     /* Xbox One / Series (GIP) */
+}
+
+static int hid_class_request(usbd_interface_t *iface, unsigned request, unsigned value)
+{
+  usb_setup_t req;
+
+  req.type = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
+  req.request = (uint8_t)request;
+  req.value = (uint16_t)value;
+  req.index = iface->idesc->number;
+  req.length = 0;
+  return usb->do_request(iface->device, &req, NULL, NULL);
+}
+
+/* A packet out of the vendor pads' interrupt OUT endpoint, waited for. */
+static void send_out(pad_t *p, const uint8_t *data, unsigned n)
+{
+  usbd_xfer_t *x;
+
+  if (p->out == NULL || n == 0 || (x = usb->alloc_xfer(p->iface->device, 64)) == NULL)
+    return;
+  memcpy(x->buffer, data, n);
+  usb->setup_xfer(x, p->out, p, n, USBD_SYNCHRONOUS, 100, NULL);
+  (void)usb->transfer(x);
+  usb->free_xfer(x);
+}
+
+static bool joy_attach(usbd_interface_t *iface)
+{
+  static uint8_t                   desc[DESC_MAX];   /* attach is one at a time */
+  const usb_interface_descriptor_t *id = iface->idesc;
+  const usb_endpoint_descriptor_t  *in = usb->find_endpoint(iface, UE_INTERRUPT, UE_DIR_IN);
+  const usb_endpoint_descriptor_t  *out = usb->find_endpoint(iface, UE_INTERRUPT, 0);
+  usbd_device_t                    *dev = iface->device;
+  unsigned                          length, actual = 0;
+  pad_t                            *p;
+
+  if (in == NULL || (p = pad_claim()) == NULL)
+    return false;
+  p->iface = iface;
+  if (id->interface_class == USB_CLASS_HID) {
+    usb_setup_t req;
+    req.type = USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_INTERFACE;
+    req.request = USB_GET_DESCRIPTOR;
+    req.value = (uint16_t)(0x22u << 8);     /* the report descriptor */
+    req.index = id->number;
+    req.length = DESC_MAX;
+    if (usb->do_request(dev, &req, desc, &actual) != USBD_NORMAL_COMPLETION ||
+        !gp_hid_parse(desc, actual, &p->hid)) {
+      p->used = false;                      /* not a pad: someone else's */
+      return false;
+    }
+    p->transport = TRANSPORT_HID;
+    p->caps = p->hid.caps;
+    (void)hid_class_request(iface, USB_HID_SET_IDLE, 0);
+  } else {
+    p->transport = id->interface_subclass == 0x5Du ? TRANSPORT_X360 : TRANSPORT_GIP;
+    gp_xinput_caps(&p->caps, p->transport == TRANSPORT_GIP);
+  }
+  centre_state(p);
+  p->ident.bus = GP_BUS_USB;
+  p->ident.vendor = dev->ddesc.vendor;
+  p->ident.product = dev->ddesc.product;
+  p->ident.version = dev->ddesc.device;
+  snprintf(p->ident.name, sizeof p->ident.name, "%s%s%s", dev->vendor,
+           dev->vendor[0] != '\0' && dev->product[0] != '\0' ? " " : "",
+           dev->product[0] != '\0' ? dev->product : "USB game controller");
+  snprintf(p->ident.phys, sizeof p->ident.phys, "usb-riscos64-%u/input%u", dev->address,
+           id->number);
+  if (out != NULL && p->transport != TRANSPORT_HID &&
+      usb->open_pipe(iface, out->address, &p->out) != USBD_NORMAL_COMPLETION)
+    p->out = NULL;
+  length = (unsigned)(in->max_packet & 0x7FFu);
+  if (length == 0 || length > REPORT_MAX)
+    length = REPORT_MAX;
+  if (usb->open_pipe_intr(iface, in->address, p, length, usb_intr, &p->in) !=
+      USBD_NORMAL_COMPLETION) {
+    if (p->out != NULL)
+      usb->close_pipe(p->out);
+    p->used = false;
+    return false;
+  }
+  if (p->transport == TRANSPORT_GIP) {
+    uint8_t start[8];
+    size_t  n = gp_gip_start(start, sizeof start, ++p->gip_seq);
+    send_out(p, start, (unsigned)n);
+  } else if (p->transport == TRANSPORT_X360) {
+    uint8_t led[4];
+    size_t  n = gp_x360_led(led, sizeof led, p->number);
+    send_out(p, led, (unsigned)n);
+  }
+  iface->softc = p;
+  pad_name(p);
+  pad_announce(p);
+  return true;
+}
+
+static void joy_detach(usbd_device_t *dev, void *softc)
+{
+  pad_t *p = softc;
+  char   line[120];
+
+  (void)dev;
+  if (p == NULL || !p->used)
+    return;
+  if (p->in != NULL)
+    usb->close_pipe(p->in);
+  if (p->out != NULL)
+    usb->close_pipe(p->out);
+  p->in = p->out = NULL;
+  snprintf(line, sizeof line, "Joystick: joystick %u (%s) has gone", p->number, p->ident.name);
+  say(line);
+  pad_release(p);
+}
+
+static const usbd_driver_t joy_driver = {
+  "Joystick", NULL, NULL, joy_match, joy_attach, joy_detach
+};
+
+static void usb_connect(void)
+{
+  _kernel_swi_regs r;
+
+  if (usb != NULL)
+    return;
+  memset(&r, 0, sizeof r);
+  r.r[0] = Service_USB_ClientInterface;
+  r.r[1] = Service_USB;
+  if (_kernel_swi(OS_ServiceCall, &r, &r) != NULL || r.r[1] != 0 || r.r[2] == 0 ||
+      r.r[3] < 2)
+    return;                                 /* no USB yet, or one without open_pipe_intr */
+  usb = (const usb_client_t *)(uintptr_t)r.r[2];
+  if (usb->register_driver(&joy_driver) == USBD_NORMAL_COMPLETION)
+    usb_registered = true;
+  else
+    usb = NULL;
+}
+
+/* --- Joystick_Device: pads other modules carry (Bluetooth) --------------------- */
+
+static _kernel_oserror *device_swi(_kernel_swi_regs *r)
+{
+  pad_t *p;
+  unsigned id;
+
+  switch (r->r[0]) {
+  case 0: {                                 /* Add */
+    const uint8_t *d = (const uint8_t *)(uintptr_t)r->r[1];
+    size_t         n = (size_t)r->r[2];
+    const char    *name = (const char *)(uintptr_t)r->r[3];
+    static gp_hid_t parsed;                 /* serial: callers are module workers */
+    if (d == NULL || n == 0 || n > DESC_MAX || !gp_hid_parse(d, n, &parsed))
+      return errno_error(E_INVAL);
+    if ((p = pad_claim()) == NULL)
+      return errno_error(16);               /* EBUSY: four already */
+    p->hid = parsed;
+    p->caps = parsed.caps;
+    p->transport = r->r[5] == (long)GP_BUS_BLUETOOTH ? TRANSPORT_BT : TRANSPORT_HID;
+    centre_state(p);
+    p->ident.bus = (uint16_t)(r->r[5] != 0 ? r->r[5] : GP_BUS_BLUETOOTH);
+    p->ident.vendor = (uint16_t)((uint64_t)r->r[4] >> 16);
+    p->ident.product = (uint16_t)r->r[4];
+    snprintf(p->ident.name, sizeof p->ident.name, "%s",
+             name != NULL && name[0] != '\0' ? name : "Bluetooth game controller");
+    pad_name(p);
+    pad_announce(p);
+    r->r[0] = (long)(p->number + 1);
+    return NULL;
+  }
+  case 1:                                   /* Report */
+  case 2:                                   /* Remove */
+    id = (unsigned)r->r[1];
+    if (id < 1 || id > PADS || !pads[id - 1].used || pads[id - 1].iface != NULL)
+      return errno_error(E_INVAL);
+    p = &pads[id - 1];
+    if (r->r[0] == 1)
+      pad_report(p, (const uint8_t *)(uintptr_t)r->r[2], (unsigned)r->r[3]);
+    else {
+      char line[120];
+      snprintf(line, sizeof line, "Joystick: joystick %u (%s) has gone", p->number, p->ident.name);
+      say(line);
+      pad_release(p);
+    }
+    return NULL;
+  default:
+    return errno_error(E_INVAL);
+  }
+}
+
+/* --- SWIs ------------------------------------------------------------------------ */
+
+#define STATE_SIZE 336u
+
+static _kernel_oserror *info_swi(_kernel_swi_regs *r)
+{
+  if (r->r[0] == 0) {
+    unsigned count = 0, mask = 0;
+    for (unsigned i = 0; i < PADS; i++)
+      if (pads[i].used) {
+        count++;
+        mask |= 1u << i;
+      }
+    r->r[0] = count;
+    r->r[1] = mask;
+    return NULL;
+  }
+  if (r->r[0] == 1) {
+    unsigned  i = (unsigned)r->r[1];
+    uint8_t  *b = (uint8_t *)(uintptr_t)r->r[2];
+    uint8_t   block[88];
+    uint32_t  w;
+    uint64_t  f;
+    if (i >= PADS || (size_t)r->r[3] < sizeof block)
+      return bad_joystick();
+    memset(block, 0, sizeof block);
+    f = lock();
+    if (!pads[i].used) {
+      unlock(f);
+      return bad_joystick();
+    }
+    w = 1;
+    memcpy(block + 0, &w, 4);
+    w = pads[i].transport;
+    memcpy(block + 4, &w, 4);
+    memcpy(block + 8, &pads[i].ident.vendor, 2);
+    memcpy(block + 10, &pads[i].ident.product, 2);
+    w = pads[i].caps.axes;
+    memcpy(block + 12, &w, 4);
+    w = pads[i].caps.buttons;
+    memcpy(block + 16, &w, 4);
+    w = pads[i].named ? pads[i].number : 0xFFFFFFFFu;
+    memcpy(block + 20, &w, 4);
+    memcpy(block + 24, pads[i].ident.name, 63);
+    unlock(f);
+    memcpy(b, block, sizeof block);
+    r->r[0] = sizeof block;
+    return NULL;
+  }
+  return errno_error(E_INVAL);
+}
+
+static _kernel_oserror *state_swi(_kernel_swi_regs *r)
+{
+  unsigned  i = (unsigned)r->r[0];
+  uint8_t  *b = (uint8_t *)(uintptr_t)r->r[1];
+  uint8_t   block[STATE_SIZE];
+  uint64_t  f;
+  uint32_t  w;
+
+  if (i >= PADS)
+    return bad_joystick();
+  memset(block, 0, sizeof block);
+  f = lock();
+  if (!pads[i].used) {
+    unlock(f);
+    return bad_joystick();
+  }
+  {
+    const pad_t *p = &pads[i];
+    w = p->caps.axes;
+    memcpy(block + 0, &w, 4);
+    w = p->caps.buttons;
+    memcpy(block + 4, &w, 4);
+    memcpy(block + 8, &p->state.buttons, 4);
+    w = gp_read8(&p->caps, &p->state);
+    memcpy(block + 12, &w, 4);
+    for (unsigned k = 0; k < p->caps.axes; k++) {
+      int32_t a[4] = { p->caps.axis[k].code, p->state.axis[k], p->caps.axis[k].min,
+                       p->caps.axis[k].max };
+      memcpy(block + 16 + 16 * k, a, 16);
+    }
+    for (unsigned k = 0; k < p->caps.buttons; k++)
+      memcpy(block + 272 + 2 * k, &p->caps.button[k], 2);
+  }
+  unlock(f);
+  memcpy(b, block, sizeof block);
+  r->r[0] = STATE_SIZE;
+  return NULL;
+}
+
+static _kernel_oserror *read_swi(_kernel_swi_regs *r)
+{
+  unsigned i = (unsigned)r->r[0] & 0xFFu;
+  bool     sixteen = ((unsigned)r->r[0] & 0x100u) != 0;
+  uint32_t w, buttons = 0;
+  uint64_t f;
+
+  if (i >= PADS)
+    return bad_joystick();
+  f = lock();
+  if (!pads[i].used) {
+    unlock(f);
+    return bad_joystick();
+  }
+  if (sixteen)
+    w = gp_read16(&pads[i].caps, &pads[i].state, &buttons);
+  else
+    w = gp_read8(&pads[i].caps, &pads[i].state);
+  unlock(f);
+  r->r[0] = (long)w;
+  if (sixteen)
+    r->r[1] = (long)buttons;
+  return NULL;
+}
+
+_kernel_oserror *joy_swi(int swi_offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *joy_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (swi_offset) {
+  case 0: return read_swi(r);
+  case 1:
+  case 2: return NULL;                      /* calibration: a HID pad gives its own range */
+  case 3: return info_swi(r);
+  case 4: return state_swi(r);
+  case 5: return device_swi(r);
+  case 14: return evdev_swi(r);
+  default: {
+    static _kernel_oserror bad = { 0x1E6, "Unknown Joystick operation" };   /* 5.30's BadSWI */
+    return &bad;
+  }
+  }
+}
+
+/* --- commands ------------------------------------------------------------------ */
+
+/* *JoystickFake: a pad with no hardware, through Joystick_Device as the
+ * Bluetooth module's are, for trying the page, Joystick_Read and evdev
+ * on a machine with no controller. */
+static unsigned fake_id;
+
+static _kernel_oserror *fake_command(const char *arg, int argc)
+{
+  _kernel_swi_regs r;
+  _kernel_oserror *e;
+  char             line[120];
+
+  if (argc == 0) {
+    size_t n;
+    const uint8_t *d = joy_test_descriptor(&n);
+    if (fake_id != 0 && pads[fake_id - 1].used)
+      return NULL;
+    memset(&r, 0, sizeof r);
+    r.r[0] = 0;
+    r.r[1] = (long)(uintptr_t)d;
+    r.r[2] = (long)n;
+    r.r[3] = (long)(uintptr_t)"Test pad (no hardware)";
+    r.r[4] = 0x00790006L;
+    r.r[5] = GP_BUS_USB;
+    if ((e = device_swi(&r)) != NULL)
+      return e;
+    fake_id = (unsigned)r.r[0];
+    snprintf(line, sizeof line, "Joystick: the test pad is joystick %u", fake_id - 1);
+    say(line);
+    return NULL;
+  }
+  if (fake_id == 0 || !pads[fake_id - 1].used)
+    return errno_error(E_NODEV);
+  memset(&r, 0, sizeof r);
+  r.r[1] = (long)fake_id;
+  if ((arg[0] | 0x20) == 'o' && (arg[1] | 0x20) == 'f') {
+    r.r[0] = 2;
+    fake_id = 0;
+    return device_swi(&r);
+  }
+  {
+    uint8_t  report[REPORT_MAX];
+    unsigned n = 0;
+    for (const char *p = arg; *p > ' ' && n < sizeof report; p += 2) {
+      unsigned v = 0;
+      for (int k = 0; k < 2; k++) {
+        char c = p[k];
+        if (c >= '0' && c <= '9') v = v * 16 + (unsigned)(c - '0');
+        else if ((c | 0x20) >= 'a' && (c | 0x20) <= 'f') v = v * 16 + (unsigned)((c | 0x20) - 'a' + 10);
+        else return errno_error(E_INVAL);
+      }
+      report[n++] = (uint8_t)v;
+    }
+    r.r[0] = 1;
+    r.r[2] = (long)(uintptr_t)report;
+    r.r[3] = (long)n;
+    return device_swi(&r);
+  }
+}
+
+_kernel_oserror *joy_command(const char *arg_string, int argc, int cmd_no, void *pw);
+_kernel_oserror *joy_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char     line[200];
+  unsigned open = 0, count = 0;
+
+  (void)arg_string;
+  (void)argc;
+  (void)pw;
+  if (cmd_no == CMD_JoystickTest) {
+    (void)joy_selftest(say);
+    return NULL;
+  }
+  if (cmd_no == CMD_JoystickFake)
+    return fake_command(arg_string, argc);
+  snprintf(line, sizeof line, "USB: %s", usb_registered ? "a class driver on USB's client interface"
+                                                        : "not registered (no USB module, or an older one)");
+  say(line);
+  for (unsigned i = 0; i < READERS; i++)
+    if (readers[i].used)
+      open++;
+  snprintf(line, sizeof line, "evdev: %s, %u reader%s open",
+           source_registered ? "/dev/input/event0 to event3 as pads come" : "not registered",
+           open, open == 1 ? "" : "s");
+  say(line);
+  for (unsigned i = 0; i < PADS; i++) {
+    const pad_t *p = &pads[i];
+    uint32_t     buttons, w;
+    if (!p->used)
+      continue;
+    count++;
+    pad_announce(p);
+    w = gp_read16(&p->caps, &p->state, &buttons);
+    snprintf(line, sizeof line, "  %llu reports, %llu dropped; Joystick_Read 16-bit X &%04X Y "
+             "&%04X, buttons &%X", (unsigned long long)p->reports,
+             (unsigned long long)p->dropped, (unsigned)(w >> 16), (unsigned)(w & 0xFFFFu),
+             (unsigned)buttons);
+    say(line);
+  }
+  if (count == 0)
+    say("No game controllers connected");
+  return NULL;
+}
+
+/* --- the module ------------------------------------------------------------------- */
+
+void joy_service(int service_number, _kernel_swi_regs *r, void *pw);
+void joy_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number != Service_USB)
+    return;
+  switch ((unsigned)r->r[0]) {
+  case Service_USB_USBDriverStarting:
+    usb_connect();
+    break;
+  case Service_USB_USBDriverDying:
+    usb = NULL;                             /* USB has detached our pads already */
+    usb_registered = false;
+    break;
+  default:
+    break;
+  }
+}
+
+static void say_failures(const char *line)
+{
+  size_t n = strlen(line);
+  if (n >= 6 && strcmp(line + n - 6, "FAILED") == 0)
+    say(line);
+}
+
+_kernel_oserror *joy_init(const char *cmd_tail, int podule_base, void *pw);
+_kernel_oserror *joy_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  _kernel_oserror *e;
+  unsigned         failed;
+
+  (void)cmd_tail;
+  (void)podule_base;
+  private_word = pw;
+  failed = joy_selftest(say_failures);
+  if ((e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, joy_work_entry, pw, "Joystick", -1L,
+                 &worker)) != NULL) {
+    worker = 0;
+    return e;
+  }
+  e = _swix(OS_Descriptor, _INR(0, 7), 20L, 0L, (long)READERS, evdev_ready, pw, evdev_release,
+            (long)CHUNK, evdev_rw);
+  source_registered = e == NULL;
+  if (e != NULL) {
+    char line[160];
+    snprintf(line, sizeof line, "Joystick: no /dev/input for Linux programs (OS_Descriptor 20: %s)",
+             e->errmess);
+    say(line);
+  }
+  usb_connect();
+  {
+    char line[160];
+    snprintf(line, sizeof line, "Joystick: 5.30's Joystick SWIs and /dev/input; %s; self-test %s",
+             usb_registered ? "USB pads taken" : "no USB client interface yet",
+             failed == 0 ? "passed" : "FAILED");
+    say(line);
+  }
+  return NULL;
+}
+
+_kernel_oserror *joy_final(int fatal, int podule, void *pw);
+_kernel_oserror *joy_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (usb != NULL && usb_registered)
+    usb->deregister_driver(&joy_driver);    /* detaches every USB pad */
+  usb_registered = false;
+  usb = NULL;
+  for (unsigned i = 0; i < PADS; i++)
+    if (pads[i].used)
+      pad_release(&pads[i]);
+  if (source_registered)
+    (void)_swix(OS_Descriptor, _INR(0, 3), 20L, (long)CHUNK, 0L, 0L);
+  source_registered = false;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, (long)worker);
+  worker = 0;
+  for (unsigned i = 0; i < READERS; i++) {
+    free(readers[i].r);
+    readers[i].r = NULL;
+    readers[i].used = false;
+  }
+  return NULL;
+}

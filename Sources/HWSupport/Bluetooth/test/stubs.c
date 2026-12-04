@@ -151,6 +151,21 @@ void bt_mouse_report(const uint8_t *r, size_t n) { memcpy(last_mouse, r, n > 4 ?
 void bt_mouse_release(void) {}
 unsigned moved_buttons; int32_t moved_dx, moved_dy, moved_dz; int mouse_moves;
 void bt_mouse_move(unsigned b, int32_t dx, int32_t dy, int32_t dz) { moved_buttons = b; moved_dx = dx; moved_dy = dy; moved_dz = dz; mouse_moves++; }
+/* The Joystick module (c.os bt_joystick_*): a descriptor with a Game Pad
+ * collection (Generic Desktop 5, application) is taken as id 3. */
+int joy_adds, joy_reports, joy_removes; uint8_t joy_last[64]; size_t joy_last_len;
+unsigned bt_joystick_add(const uint8_t *d, size_t n, const char *name)
+{
+  (void)name;
+  for (size_t i = 0; i + 5 < n; i++)
+    if (d[i] == 0x05 && d[i + 1] == 0x01 && d[i + 2] == 0x09 && d[i + 3] == 0x05 && d[i + 4] == 0xA1 && d[i + 5] == 0x01) {
+      joy_adds++;
+      return 3;
+    }
+  return 0;
+}
+void bt_joystick_report(unsigned id, const uint8_t *r, size_t n) { if (id == 3) { joy_reports++; joy_last_len = n < sizeof joy_last ? n : sizeof joy_last; memcpy(joy_last, r, joy_last_len); } }
+void bt_joystick_remove(unsigned id) { if (id == 3) joy_removes++; }
 uint8_t kept_desc[1024]; size_t kept_len; int desc_keeps;
 void store_descriptor_keep(const bdaddr_t *a, const uint8_t *d, size_t n) { (void)a; desc_keeps++; kept_len = d != NULL && n <= sizeof kept_desc ? n : 0; if (kept_len) memcpy(kept_desc, d, n); }
 size_t store_descriptor_load(const bdaddr_t *a, uint8_t *d, size_t size) { (void)a; if (kept_len == 0 || kept_len > size) return 0; memcpy(d, kept_desc, kept_len); return kept_len; }

@@ -75,12 +75,20 @@
 #define RISCOS_VDEC_SOURCE 0x82200
 #define VDEC_V4L2          0x8220E
 
+/* The Joystick module's /dev/input/eventN (evdev, 04/12/2026, Doc.Plans.
+ * GameControllers): the same convention in 5.30 Joystick's chunk, &43F40;
+ * Joystick_Evdev (&43F4E) takes the ioctl (0) and gives its answer in R0
+ * (EVIOCGNAME and EVIOCGBIT answer with a length, which SDL checks).  Its
+ * errors are &43F40 plus Linux's errno from 2 (&43F41 is 5.30's BadJoy). */
+#define RISCOS_JOYSTICK_SOURCE 0x43F40
+#define JOYSTICK_EVDEV         0x43F4E
+
 /* The device SWI for descriptors of source, or 0 if it is no such
- * driver's (a GPU's DRM, or the video decoder's V4L2). */
+ * driver's (a GPU's DRM, the video decoder's V4L2, a pad's evdev). */
 static inline unsigned long riscos_drm_swi(long source)
 {
 	return source == RISCOS_V3D_SOURCE || source == RISCOS_PANFROST_SOURCE ||
-	       source == RISCOS_VDEC_SOURCE
+	       source == RISCOS_VDEC_SOURCE || source == RISCOS_JOYSTICK_SOURCE
 	       ? (unsigned long)source + RISCOS_DRM_SWI_OFFSET : 0;
 }
 
