@@ -36,7 +36,7 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
      $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!BoardSetup/KBFlash,ffa $(OUT)/!ShareSetup/!RunImage,e1f \
      $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!PinSetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f \
-     $(OUT)/!DeskSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone $(WORK)/App/!Configure/!RunImage,e1f
+     $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone $(WORK)/App/!Configure/!RunImage,e1f
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -75,7 +75,7 @@ $(WORK)/inc/themefiles.h: h/themefiles
 # The pages made in the Network page's manner (h.uipage: c.uikit, c.uipage)
 # and their own headers.
 UI_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/jobpage.h $(WORK)/inc/firepage.h $(WORK)/inc/deskpage.h \
-              $(WORK)/inc/filerpage.h $(WORK)/inc/pinpage.h $(WORK)/inc/themepage.h
+              $(WORK)/inc/filerpage.h $(WORK)/inc/pinpage.h $(WORK)/inc/themepage.h $(WORK)/inc/sndpage.h
 UI_OBJS    := $(OBJ)/uikit.o $(OBJ)/uipage.o
 
 $(WORK)/inc/uipage.h: h/uipage
@@ -95,6 +95,10 @@ $(WORK)/inc/filerpage.h: h/filerpage
 	cp $< $@
 
 $(WORK)/inc/deskpage.h: h/deskpage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/sndpage.h: h/sndpage
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
@@ -203,7 +207,7 @@ $(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/Way
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
 $(WORK)/res/MouseSetup/Templates $(WORK)/res/BoardSetup/Templates \
 $(WORK)/res/ShareSetup/Templates $(WORK)/res/AcctSetup/Templates $(WORK)/res/WineSetup/Templates \
-$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/DeskSetup/Templates $(WORK)/res/ConfigApp/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/DeskSetup/Templates $(WORK)/res/SoundSetup/Templates $(WORK)/res/ConfigApp/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -312,6 +316,12 @@ $(eval $(call page,FireSetup,firesetup,FireSetup))
 # mkicons' co_desks.
 EXTRA_DeskSetup := $(OBJ)/desklayout.o $(UI_OBJS)
 $(eval $(call page,DeskSetup,desksetup,DeskSetup))
+# Sound in the Modern look (c.sndsetup, c.sndlayout), published as
+# !SoundSetup beside 5.30's !SndSetup: Configure lists one or the other by
+# the look (c.configure), so Classic keeps 5.30's page; its icon 5.30's
+# co_sound (the Modern theme's own in Modern).
+EXTRA_SoundSetup := $(OBJ)/sndlayout.o $(UI_OBJS)
+$(eval $(call page,SoundSetup,sndsetup,SoundSetup))
 # Configure itself (c.configure), !Configure for !Boot.RO800Hook.Res
 # (Tools.mkboot puts work/App/!Configure there), on the page toolkit.
 $(WORK)/ConfigApp.elf: $(OBJ)/configure.o $(OBJ)/plugin.o $(UI_OBJS) $(SDK_LIBC)
@@ -390,7 +400,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!ShareSetup/!RunImage,e1f \
                    $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f \
                    $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!PinSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f \
-                   $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f
+                   $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!ThmeSetup/$$s,ff9" $(OUT)/!ThmeSetup/ || exit 1; done
 	cp $(WORK)/icons/ThemeSetup/Sprites $(OUT)/!ThmeSetup/Sprites,ff9
@@ -412,6 +422,8 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!FilrSetup/$$s,ff9" $(OUT)/!FilrSetup/ || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!PinSetup/$$s,ff9" $(OUT)/!PinSetup/ || exit 1; done
+	for s in CoSprite CoSprite22 CoSprite11; do \
+	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!SndSetup/$$s,ff9" $(OUT)/!SoundSetup/ || exit 1; done
 	rm -rf $(OUT)/!ArchSetup             # the Archives page, a Filer section since 04/12/2026
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done
