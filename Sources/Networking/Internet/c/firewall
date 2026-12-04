@@ -1,0 +1,546 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The firewall (Doc.Plans.Firewall), 04/12/2026: what comes in over
+ * TCP and UDP, IPv4 and IPv6, is let in only if it answers something this
+ * machine sent (a flow), or goes to a port a rule opens, from where the
+ * rule says (the local networks, or anywhere).  Everything goes out.
+ * ICMP, ICMPv6, IGMP and MLD are never stopped (c.ip, c.ip6 call this
+ * for TCP and UDP only), nor anything on the loopback.
+ *
+ * Flows: each TCP segment and UDP datagram sent records (or refreshes)
+ * its addresses and ports in a table of FLOWS, by a hash; an inbound one
+ * matches the reverse.  A TCP flow is kept two hours after its last
+ * segment, a minute once a FIN or RST has gone either way; a UDP one three
+ * minutes.  When the table is full the oldest entry goes.
+ *
+ * A TCP segment to a listening port the rules open makes no flow until
+ * this machine answers it (its SYN-ACK), so the rule is asked again only
+ * for the first segment. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "inet.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+
+#define FLOWS        512u
+#define TCP_LIFE_CS  (2ul * 3600 * 100)
+#define FIN_LIFE_CS  (60ul * 100)
+#define UDP_LIFE_CS  (180ul * 100)
+#define RULES        48u
+
+typedef struct {
+  bool          used;
+  uint8_t       proto;
+  bool          v6;
+  bool          closing;
+  uint16_t      lport, fport;
+  uint8_t       laddr[16], faddr[16];   /* v4 in the first four, host order */
+  unsigned long until;
+} flow_t;
+
+typedef struct {
+  bool     used;
+  char     name[16];
+  uint16_t first, last;
+  unsigned flags;                       /* FWR_ */
+  unsigned hits;
+} rule_t;
+
+static flow_t   flows[FLOWS];
+static rule_t   rules[RULES];
+static bool     fw_on = true, fw_log;
+static uint64_t fw_passed, fw_dropped;
+static unsigned fw_flows;
+
+/* The services we ship, with their modules' ports (read from their
+ * sources, 04/12/2026). */
+static const struct {
+  const char *name;
+  uint16_t    first, last;
+  unsigned    protos;
+} services[] = {
+  { "ShareFS", 32770, 32771, FWR_UDP },        /* ShareFS SFS_PORT_FREEWAY, SFS_PORT_AUTH */
+  { "ShareFS", 49171, 49171, FWR_UDP },        /* SFS_PORT_RPC */
+  { "SSH",     22,    22,    FWR_TCP },        /* SSHServer */
+  { "VNC",     5900,  5901,  FWR_TCP },        /* VNCServer, VNCDisplay DEFAULT_PORT */
+  { "SMB",     445,   445,   FWR_TCP },        /* SMB SMB_PORT */
+  { "SMB",     5357,  5357,  FWR_TCP },        /* WSD_HTTP_PORT */
+  { "SMB",     3702,  3702,  FWR_UDP },        /* WSD_PORT */
+  { "NFS",     2049,  2049,  FWR_TCP | FWR_UDP },   /* NFS_PORT */
+  { "NFS",     111,   111,   FWR_TCP | FWR_UDP },   /* PORTMAP_PORT */
+  { "NFS",     20048, 20048, FWR_TCP | FWR_UDP },   /* MOUNT_PORT */
+  { "Remote",  5400,  5400,  FWR_TCP },        /* RemoteDebug DEFAULT_PORT (rd) */
+};
+#define SERVICES (sizeof services / sizeof services[0])
+
+static const char *const default_allowed[] = { "ShareFS", "SSH", "VNC", "SMB", "NFS", "Remote" };
+
+/* --- flows ------------------------------------------------------------------- */
+
+static void key_addr(const naddr_t *a, uint8_t out[16])
+{
+  if (a->v6)
+    memcpy(out, a->a6.b, 16);
+  else {
+    memset(out, 0, 16);
+    put32(out, a->v4);
+  }
+}
+
+static unsigned hash(unsigned proto, const uint8_t l[16], uint16_t lport, const uint8_t f[16],
+                     uint16_t fport)
+{
+  uint32_t h = 2166136261u ^ proto;
+
+  for (unsigned i = 0; i < 16; i++)
+    h = (h ^ l[i]) * 16777619u;
+  for (unsigned i = 0; i < 16; i++)
+    h = (h ^ f[i]) * 16777619u;
+  h = (h ^ lport) * 16777619u;
+  h = (h ^ fport) * 16777619u;
+  return h % FLOWS;
+}
+
+/* The flow (local, foreign) for proto; NULL if none.  Linear probing
+ * from the hash, eight places at most. */
+static flow_t *flow_find(unsigned proto, bool v6, const uint8_t l[16], uint16_t lport,
+                         const uint8_t f[16], uint16_t fport, flow_t **free_slot)
+{
+  unsigned      h = hash(proto, l, lport, f, fport);
+  unsigned long now = inet_now();
+  flow_t       *oldest = NULL;
+
+  if (free_slot != NULL)
+    *free_slot = NULL;
+  for (unsigned i = 0; i < 8; i++) {
+    flow_t *e = &flows[(h + i) % FLOWS];
+    if (e->used && (long)(now - e->until) >= 0) {
+      e->used = false;
+      fw_flows--;
+    }
+    if (!e->used) {
+      if (free_slot != NULL && *free_slot == NULL)
+        *free_slot = e;
+      continue;
+    }
+    if (e->proto == proto && e->v6 == v6 && e->lport == lport && e->fport == fport &&
+        memcmp(e->laddr, l, 16) == 0 && memcmp(e->faddr, f, 16) == 0)
+      return e;
+    if (oldest == NULL || (long)(e->until - oldest->until) < 0)
+      oldest = e;
+  }
+  if (free_slot != NULL && *free_slot == NULL && oldest != NULL) {
+    oldest->used = false;                 /* full here: the oldest goes */
+    fw_flows--;
+    *free_slot = oldest;
+  }
+  return NULL;
+}
+
+void fw_output(const naddr_t *src, const naddr_t *dst, unsigned proto, const uint8_t *th,
+               size_t len)
+{
+  uint8_t  l[16], f[16];
+  uint16_t lport, fport;
+  flow_t  *e, *slot;
+  bool     ending;
+
+  if (!fw_on || len < 4 || (proto != IPPROTO_TCP && proto != IPPROTO_UDP))
+    return;
+  if (src->v6 ? in6_multicast(&dst->a6) : (IN_MULTICAST(dst->v4) || dst->v4 == 0xFFFFFFFFu)) {
+    /* To a group or a broadcast: the answers come from anyone, to our
+     * port; a flow with no foreign address (any) stands for them. */
+    memset(f, 0, sizeof f);
+    fport = 0;
+  } else {
+    key_addr(dst, f);
+    fport = get16(th + 2);
+  }
+  key_addr(src, l);
+  lport = get16(th);
+  ending = proto == IPPROTO_TCP && len >= 14 && (th[13] & 0x05u) != 0;   /* FIN or RST */
+  if ((e = flow_find(proto, src->v6, l, lport, f, fport, &slot)) == NULL) {
+    if (slot == NULL || ending)
+      return;
+    e = slot;
+    memset(e, 0, sizeof *e);
+    e->used = true;
+    e->proto = (uint8_t)proto;
+    e->v6 = src->v6;
+    e->lport = lport;
+    e->fport = fport;
+    memcpy(e->laddr, l, 16);
+    memcpy(e->faddr, f, 16);
+    fw_flows++;
+  }
+  if (ending)
+    e->closing = true;
+  e->until = inet_now() + (proto == IPPROTO_UDP ? UDP_LIFE_CS : e->closing ? FIN_LIFE_CS
+                                                                            : TCP_LIFE_CS);
+}
+
+/* --- rules ---------------------------------------------------------------------- */
+
+static bool local_source(const naddr_t *a)
+{
+  if (a->v6)
+    return ip6_local_net(&a->a6);
+  if (a->v4 == 0 || (a->v4 >> 24) == 127 || (a->v4 >> 16) == 0xA9FEu)   /* 169.254/16 */
+    return true;
+  for (unsigned i = 0; i < IFNETS; i++) {
+    const ifnet_t *ifp = &ifnets[i];
+    if (ifp->used && !ifp->gone && ifp->addr != 0 && ifp->netmask != 0 &&
+        (a->v4 & ifp->netmask) == (ifp->addr & ifp->netmask))
+      return true;
+  }
+  return false;
+}
+
+static void say_drop(const naddr_t *src, unsigned proto, unsigned dport)
+{
+  static unsigned long last;
+  char line[120], a[48];
+
+  if (!fw_log || inet_now() - last < 100)
+    return;
+  last = inet_now();
+  snprintf(line, sizeof line, "Firewall: dropped %s from %s to port %u",
+           proto == IPPROTO_TCP ? "TCP" : "UDP",
+           src->v6 ? in6_ntoa_r(&src->a6, a) : inet_ntoa_r(src->v4, a), dport);
+  inet_log(line);
+}
+
+bool fw_input(ifnet_t *ifp, const naddr_t *src, const naddr_t *dst, unsigned proto,
+              const uint8_t *th, size_t len)
+{
+  uint8_t  l[16], f[16], any[16];
+  uint16_t sport, dport;
+  bool     local;
+
+  if (!fw_on || ifp == loif || len < 4) {
+    fw_passed++;
+    return true;
+  }
+  sport = get16(th);
+  dport = get16(th + 2);
+  key_addr(dst, l);
+  key_addr(src, f);
+  memset(any, 0, sizeof any);
+  /* A reply to something sent: the flow; or to a group or broadcast we
+   * sent from this port (the flow with no foreign address). */
+  {
+    flow_t *e = flow_find(proto, src->v6, l, dport, f, sport, NULL);
+    if (e == NULL && proto == IPPROTO_UDP)
+      e = flow_find(proto, src->v6, l, dport, any, 0, NULL);
+    if (e == NULL && proto == IPPROTO_UDP && !src->v6) {
+      /* An answer to a broadcast comes to our own address, not the
+       * broadcast's: the flow was recorded from it (or from 0.0.0.0). */
+      naddr_t mine = *dst;
+      mine.v4 = ifp->addr;
+      key_addr(&mine, l);
+      e = flow_find(proto, false, l, dport, any, 0, NULL);
+    }
+    if (e != NULL) {
+      if (proto == IPPROTO_TCP && len >= 14 && (th[13] & 0x05u) != 0) {
+        e->closing = true;
+        e->until = inet_now() + FIN_LIFE_CS;
+      }
+      fw_passed++;
+      return true;
+    }
+  }
+  /* DHCP and DHCPv6 replies to the client port; mDNS. */
+  if (proto == IPPROTO_UDP &&
+      ((sport == 67 && dport == 68) || (sport == 547 && dport == 546) || dport == 5353)) {
+    fw_passed++;
+    return true;
+  }
+  /* A TCP segment that is not a SYN, with no flow: a stray (or for a
+   * connection made before the firewall went on, which its next segment
+   * out makes a flow for).  Dropped like the rest. */
+  local = local_source(src);
+  for (unsigned i = 0; i < RULES; i++) {
+    rule_t *r = &rules[i];
+    if (!r->used || dport < r->first || dport > r->last)
+      continue;
+    if ((proto == IPPROTO_TCP && (r->flags & FWR_TCP) == 0) ||
+        (proto == IPPROTO_UDP && (r->flags & FWR_UDP) == 0))
+      continue;
+    if (!local && (r->flags & FWR_ANY) == 0)
+      continue;
+    r->hits++;
+    fw_passed++;
+    return true;
+  }
+  fw_dropped++;
+  say_drop(src, proto, dport);
+  return false;
+}
+
+void fw_timer(void)
+{
+  unsigned long now = inet_now();
+  static unsigned at;
+
+  /* A sixteenth of the table a second: stale flows go. */
+  for (unsigned n = 0; n < FLOWS / 16; n++, at = (at + 1) % FLOWS)
+    if (flows[at].used && (long)(now - flows[at].until) >= 0) {
+      flows[at].used = false;
+      fw_flows--;
+    }
+}
+
+static int rule_add(const char *name, unsigned first, unsigned last, unsigned flags)
+{
+  rule_t *slot = NULL;
+
+  for (unsigned i = 0; i < RULES; i++) {
+    rule_t *r = &rules[i];
+    if (r->used && r->first == first && r->last == last && strcmp(r->name, name) == 0 &&
+        (r->flags & (FWR_TCP | FWR_UDP)) == (flags & (FWR_TCP | FWR_UDP))) {
+      r->flags = flags;                   /* local or any changed */
+      return 0;
+    }
+    if (!r->used && slot == NULL)
+      slot = r;
+  }
+  if (slot == NULL)
+    return ENOBUFS;
+  memset(slot, 0, sizeof *slot);
+  slot->used = true;
+  snprintf(slot->name, sizeof slot->name, "%s", name);
+  slot->first = (uint16_t)first;
+  slot->last = (uint16_t)last;
+  slot->flags = flags;
+  return 0;
+}
+
+static void rules_default(void)
+{
+  memset(rules, 0, sizeof rules);
+  for (unsigned d = 0; d < sizeof default_allowed / sizeof default_allowed[0]; d++)
+    for (unsigned i = 0; i < SERVICES; i++)
+      if (strcmp(services[i].name, default_allowed[d]) == 0)
+        (void)rule_add(services[i].name, services[i].first, services[i].last,
+                       services[i].protos);
+}
+
+void fw_init(void)
+{
+  rules_default();
+}
+
+/* --- *Firewall ------------------------------------------------------------------ */
+
+static bool ieq(const char *a, const char *b)
+{
+  for (; *a != 0 && *b != 0; a++, b++)
+    if ((*a | 0x20) != (*b | 0x20))
+      return false;
+  return *a == 0 && *b == 0;
+}
+
+/* <what>: a service's name, or port[-port][/tcp|/udp]. */
+static int parse_what(const char *w, const char **service, unsigned *first, unsigned *last,
+                      unsigned *protos)
+{
+  char *end;
+
+  *service = NULL;
+  for (unsigned i = 0; i < SERVICES; i++)
+    if (ieq(w, services[i].name)) {
+      *service = services[i].name;
+      return 0;
+    }
+  *first = (unsigned)strtoul(w, &end, 10);
+  *last = *first;
+  if (end == w || *first == 0 || *first > 65535)
+    return EINVAL;
+  if (*end == '-') {
+    const char *s = end + 1;
+    *last = (unsigned)strtoul(s, &end, 10);
+    if (end == s || *last < *first || *last > 65535)
+      return EINVAL;
+  }
+  *protos = FWR_TCP | FWR_UDP;
+  if (*end == '/') {
+    if (ieq(end + 1, "tcp"))
+      *protos = FWR_TCP;
+    else if (ieq(end + 1, "udp"))
+      *protos = FWR_UDP;
+    else
+      return EINVAL;
+  } else if (*end != 0)
+    return EINVAL;
+  return 0;
+}
+
+static void show(void)
+{
+  char line[120];
+
+  snprintf(line, sizeof line, "Firewall: %s, logging %s; %llu let in, %llu dropped, %u flows",
+           fw_on ? "on" : "off", fw_log ? "on" : "off", (unsigned long long)fw_passed,
+           (unsigned long long)fw_dropped, fw_flows);
+  inet_say(line);
+  inet_say("Allowed in (besides replies, DHCP, mDNS, ICMP):");
+  for (unsigned i = 0; i < RULES; i++) {
+    const rule_t *r = &rules[i];
+    char ports[16];
+    if (!r->used)
+      continue;
+    if (r->first == r->last)
+      snprintf(ports, sizeof ports, "%u", r->first);
+    else
+      snprintf(ports, sizeof ports, "%u-%u", r->first, r->last);
+    snprintf(line, sizeof line, "  %-8s %-11s %-7s from %-8s %u let in",
+             r->name[0] != 0 ? r->name : "port", ports,
+             (r->flags & (FWR_TCP | FWR_UDP)) == (FWR_TCP | FWR_UDP) ? "tcp/udp"
+             : (r->flags & FWR_TCP) != 0 ? "tcp" : "udp",
+             (r->flags & FWR_ANY) != 0 ? "anywhere" : "local", r->hits);
+    inet_say(line);
+  }
+}
+
+/* Called holding the stack's lock; tail is the command's arguments. */
+_kernel_oserror *fw_command(const char *tail)
+{
+  static _kernel_oserror err;
+  char        w[4][40];
+  int         n = 0;
+  const char *p = tail;
+
+  while (*p != 0 && *p != '\r' && *p != '\n' && n < 4) {
+    unsigned k = 0;
+    while (*p == ' ')
+      p++;
+    if (*p < ' ')
+      break;
+    while (*p > ' ' && k < sizeof w[0] - 1)
+      w[n][k++] = *p++;
+    w[n][k] = 0;
+    n++;
+  }
+  if (n == 0) {
+    show();
+    return NULL;
+  }
+  err.errnum = 0x20E00 + EINVAL;
+  if (ieq(w[0], "on") || ieq(w[0], "off")) {
+    fw_on = ieq(w[0], "on");
+    inet_log(fw_on ? "Firewall: on" : "Firewall: off");
+    return NULL;
+  }
+  if (ieq(w[0], "log") && n == 2) {
+    fw_log = ieq(w[1], "on");
+    return NULL;
+  }
+  if (ieq(w[0], "reset")) {
+    rules_default();
+    fw_on = true;
+    return NULL;
+  }
+  if ((ieq(w[0], "allow") || ieq(w[0], "deny")) && n >= 2) {
+    const char *service;
+    unsigned    first = 0, last = 0, protos = 0, any = 0;
+    if (parse_what(w[1], &service, &first, &last, &protos) != 0) {
+      snprintf(err.errmess, sizeof err.errmess,
+               "Firewall: '%s' is neither a service (ShareFS, SSH, VNC, SMB, NFS, Remote) nor "
+               "port[-port][/tcp|/udp]", w[1]);
+      return &err;
+    }
+    if (n >= 3) {
+      if (ieq(w[2], "any") || ieq(w[2], "anywhere"))
+        any = FWR_ANY;
+      else if (!ieq(w[2], "local")) {
+        snprintf(err.errmess, sizeof err.errmess, "Firewall: from local or any, not '%s'", w[2]);
+        return &err;
+      }
+    }
+    for (unsigned i = 0; i < RULES; i++) {   /* deny, or allow again: the old ones go */
+      rule_t *r = &rules[i];
+      if (!r->used)
+        continue;
+      if (service != NULL ? strcmp(r->name, service) == 0
+                          : (r->name[0] == 0 && r->first == first && r->last == last &&
+                             (r->flags & (FWR_TCP | FWR_UDP)) == protos))
+        r->used = false;
+    }
+    if (ieq(w[0], "deny"))
+      return NULL;
+    if (service != NULL) {
+      for (unsigned i = 0; i < SERVICES; i++)
+        if (strcmp(services[i].name, service) == 0 &&
+            rule_add(service, services[i].first, services[i].last, services[i].protos | any) != 0)
+          goto full;
+      return NULL;
+    }
+    if (rule_add("", first, last, protos | any) == 0)
+      return NULL;
+  full:
+    snprintf(err.errmess, sizeof err.errmess, "Firewall: no room for another rule");
+    return &err;
+  }
+  snprintf(err.errmess, sizeof err.errmess,
+           "Syntax: *Firewall [on|off | log on|off | reset | allow <what> [local|any] | deny <what>]");
+  return &err;
+}
+
+/* Socket_Sysctl INETCTL_FIREWALL: one inetstat_fw_t, then a record for
+ * each rule.  Returns the bytes given; *need the bytes the whole takes. */
+unsigned fw_table(void *out, size_t room, size_t *need)
+{
+  inetstat_fw_t head;
+  unsigned      count = 0;
+  size_t        at = 0;
+
+  for (unsigned i = 0; i < RULES; i++)
+    if (rules[i].used)
+      count++;
+  memset(&head, 0, sizeof head);
+  head.flags = (fw_on ? FW_ON : 0u) | (fw_log ? FW_LOG : 0u) | (ip6_enabled ? FW_IPV6_ON : 0u) |
+               (ip6_temporary ? FW_TEMP_ON : 0u);
+  head.rules = count;
+  head.passed = fw_passed;
+  head.dropped = fw_dropped;
+  head.flows = fw_flows;
+  *need = sizeof head + count * sizeof(inetstat_fwrule_t);
+  if (out == NULL || room < sizeof head)
+    return 0;
+  memcpy(out, &head, sizeof head);
+  at = sizeof head;
+  for (unsigned i = 0; i < RULES; i++) {
+    inetstat_fwrule_t r;
+    if (!rules[i].used)
+      continue;
+    if (at + sizeof r > room)
+      break;
+    memset(&r, 0, sizeof r);
+    snprintf(r.name, sizeof r.name, "%s", rules[i].name);
+    r.first = rules[i].first;
+    r.last = rules[i].last;
+    r.flags = rules[i].flags;
+    r.hits = rules[i].hits;
+    memcpy((uint8_t *)out + at, &r, sizeof r);
+    at += sizeof r;
+  }
+  return (unsigned)at;
+}

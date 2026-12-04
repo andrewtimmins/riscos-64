@@ -121,6 +121,9 @@ void inet_softnet(void) {}
 void inet_changed(void) {}
 void ip_input(ifnet_t *ifp, pkt_t *p) { (void)ifp; pkt_free(p); }
 void arp_input(ifnet_t *ifp, pkt_t *p) { (void)ifp; pkt_free(p); }
+void ip6_input(ifnet_t *ifp, pkt_t *p) { (void)ifp; pkt_free(p); }
+void nd6_ifup(ifnet_t *ifp) { (void)ifp; }
+void nd6_ifdown(ifnet_t *ifp) { (void)ifp; }
 void route_if_changed(ifnet_t *ifp) { (void)ifp; }
 void inet_log(const char *line) { (void)line; }
 void inet_status(unsigned reason, ifnet_t *ifp) { (void)reason; (void)ifp; }

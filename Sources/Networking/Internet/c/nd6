@@ -1,0 +1,1118 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Neighbour Discovery (RFC 4861), stateless address autoconfiguration
+ * (RFC 4862) with temporary addresses (RFC 8981), RDNSS (RFC 8106) and
+ * stateless DHCPv6 (RFC 8415 Information-request), written from the RFCs
+ * for Doc.Plans.IPv6, 04/12/2026.
+ *
+ *   - An interface that comes up gets fe80::<EUI-64> (RFC 4291 appendix
+ *     A), tentative until Duplicate Address Detection has sent one NS
+ *     from :: and heard nothing for a second (RFC 4862 5.4); then it
+ *     sends up to three router solicitations, four seconds apart.
+ *   - A router advertisement gives the hop limit, reachable time and
+ *     retransmission timer, the MTU, a default route (its lifetime), its
+ *     prefixes (on-link routes; for a /64 with A set, a stable address,
+ *     the EUI-64 one, and a temporary one with a random identifier,
+ *     valid 2 days and preferred 1 day at most, made again before it
+ *     deprecates), and DNS servers (RDNSS).  With O set and no RDNSS,
+ *     DHCPv6 is asked for the servers (Information-request to
+ *     ff02::1:2, port 547).  Lifetimes are aged here: preferred over,
+ *     the address is deprecated; valid over, it goes.  The two-hour rule
+ *     of RFC 4862 5.5.3 e) keeps a forged RA from ending an address.
+ *   - The neighbour cache: INCOMPLETE (NS to the solicited-node group,
+ *     three times a second apart, one datagram held), REACHABLE (for the
+ *     reachable time after an NA that answered us), STALE, DELAY (five
+ *     seconds after use), PROBE (unicast NS, three times).  Frames to a
+ *     multicast address go to 33:33 and its last four bytes.
+ *   - Inet$Resolvers6 is the DNS servers learnt, separated by spaces, a
+ *     link-local one with %<interface>; set once the stack's lock is let
+ *     go, with Service_InternetStatus AddressChanged for an interface
+ *     whose addresses changed. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "inet.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+#define ND_RS      133u
+#define ND_RA      134u
+#define ND_NS      135u
+#define ND_NA      136u
+
+#define OPT_SLLA   1u
+#define OPT_TLLA   2u
+#define OPT_PREFIX 3u
+#define OPT_MTU    5u
+#define OPT_RDNSS  25u
+
+#define MAX_RTR_SOLICITATIONS  3u
+#define RTR_SOLICITATION_CS    400ul
+#define RETRANS_CS             100ul
+#define REACHABLE_CS           3000ul
+#define DELAY_CS               500ul
+#define MAX_PROBES             3u
+#define TEMP_VALID_CS          (2ul * 24 * 3600 * 100)
+#define TEMP_PREFERRED_CS      (1ul * 24 * 3600 * 100)
+#define REGEN_ADVANCE_CS       (5ul * 100)
+#define TWO_HOURS_CS           (2ul * 3600 * 100)
+
+/* --- the random source: HAL_Random once, then SplitMix64 -------------------- */
+
+static uint64_t rand_state;
+static bool     rand_seeded;
+
+uint64_t inet_random(void)
+{
+  uint64_t z;
+
+  if (!rand_seeded) {
+    uint32_t words[4] = { 0 };
+    long     got = 0;
+    rand_seeded = true;
+    if (_swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), words, 4L, 0L, 135L, &got) != NULL)
+      got = 0;
+    rand_state = (uint64_t)words[0] << 32 ^ words[1] ^ (uint64_t)words[2] << 17 ^ words[3];
+    rand_state ^= (uint64_t)inet_now() * 0x9E3779B97F4A7C15ull;
+    for (unsigned i = 0; i < IFNETS; i++)
+      for (unsigned j = 0; j < 6; j++)
+        rand_state = rand_state * 31u + ifnets[i].mac[j];
+  }
+  z = (rand_state += 0x9E3779B97F4A7C15ull);
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  return z ^ (z >> 31);
+}
+
+/* --- the variables and status, after the lock (inet_unlock) ----------------- */
+
+#define DNS6 4
+
+static struct {
+  bool          used;
+  in6_t         addr;
+  uint32_t      scope;
+  unsigned long until;                    /* 0 for ever */
+} dns6[DNS6];
+
+static volatile int vars_due;
+static volatile uint32_t status_due;       /* bit i: ifnets[i]'s addresses changed */
+static char resolvers6[DNS6 * 56];
+
+static void dns6_text(void)
+{
+  char *o = resolvers6, a[46];
+
+  *o = 0;
+  for (unsigned i = 0; i < DNS6; i++) {
+    ifnet_t *ifp;
+    if (!dns6[i].used)
+      continue;
+    if (o != resolvers6)
+      *o++ = ' ';
+    o += sprintf(o, "%s", in6_ntoa_r(&dns6[i].addr, a));
+    if (in6_linklocal(&dns6[i].addr) && (ifp = if_by_index(dns6[i].scope)) != NULL)
+      o += sprintf(o, "%%%s", ifp->name);
+  }
+  __atomic_store_n(&vars_due, 1, __ATOMIC_RELEASE);
+}
+
+static void changed(ifnet_t *ifp)
+{
+  __atomic_fetch_or(&status_due, 1u << (ifp - ifnets), __ATOMIC_RELEASE);
+}
+
+void nd6_vars_flush(void)
+{
+  uint32_t bits;
+
+  if (__atomic_exchange_n(&vars_due, 0, __ATOMIC_ACQ_REL) != 0) {
+    char copy[sizeof resolvers6];
+    inet_lock();
+    memcpy(copy, resolvers6, sizeof copy);
+    inet_unlock();
+    if (copy[0] != 0)
+      (void)_swix(OS_SetVarVal, _INR(0, 4), "Inet$Resolvers6", copy, (long)strlen(copy), 0L, 0L);
+    else
+      (void)_swix(OS_SetVarVal, _INR(0, 4), "Inet$Resolvers6", NULL, -1L, 0L, 0L);
+  }
+  bits = __atomic_exchange_n(&status_due, 0u, __ATOMIC_ACQ_REL);
+  for (unsigned i = 0; bits != 0 && i < IFNETS; i++)
+    if ((bits & (1u << i)) != 0) {
+      bits &= ~(1u << i);
+      if (ifnets[i].used && !ifnets[i].gone)
+        inet_status(InternetStatus_AddressChanged, &ifnets[i]);
+    }
+}
+
+static void dns6_add(const in6_t *a, uint32_t scope, unsigned long life_cs)
+{
+  unsigned free_at = DNS6;
+
+  for (unsigned i = 0; i < DNS6; i++) {
+    if (dns6[i].used && in6_eq(&dns6[i].addr, a)) {
+      if (life_cs == 0)
+        dns6[i].used = false;
+      else
+        dns6[i].until = life_cs == ~0ul ? 0 : (inet_now() + life_cs) | 1u;
+      dns6_text();
+      return;
+    }
+    if (!dns6[i].used && free_at == DNS6)
+      free_at = i;
+  }
+  if (life_cs == 0 || free_at == DNS6)
+    return;
+  dns6[free_at].used = true;
+  dns6[free_at].addr = *a;
+  dns6[free_at].scope = scope;
+  dns6[free_at].until = life_cs == ~0ul ? 0 : (inet_now() + life_cs) | 1u;
+  dns6_text();
+}
+
+/* --- addresses --------------------------------------------------------------- */
+
+static void solicited_node(const in6_t *a, in6_t *g)
+{
+  static const uint8_t head[13] = { 0xFF, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xFF };
+  memcpy(g->b, head, 13);
+  memcpy(g->b + 13, a->b + 13, 3);
+}
+
+static void log_addr(ifnet_t *ifp, const char *what, const in6_t *a, unsigned plen)
+{
+  char line[120], t[46];
+  snprintf(line, sizeof line, "Internet: %s %s %s/%u", ifp->name, what, in6_ntoa_r(a, t), plen);
+  inet_log(line);
+}
+
+static struct ifaddr6 *addr_find(ifnet_t *ifp, const in6_t *a)
+{
+  for (unsigned j = 0; j < IF_ADDR6; j++)
+    if (ifp->a6[j].used && in6_eq(&ifp->a6[j].addr, a))
+      return &ifp->a6[j];
+  return NULL;
+}
+
+static void addr_remove(ifnet_t *ifp, struct ifaddr6 *a)
+{
+  log_addr(ifp, "loses", &a->addr, a->plen);
+  a->used = false;
+  changed(ifp);
+}
+
+/* A new address, tentative: DAD starts after a random delay of up to a
+ * second (RFC 4862 5.4.2), the first NS of it being sent by nd6_timer. */
+static struct ifaddr6 *addr_add(ifnet_t *ifp, const in6_t *a, unsigned plen, unsigned flags,
+                                unsigned long valid_cs, unsigned long pref_cs)
+{
+  struct ifaddr6 *slot = NULL;
+  unsigned long   now = inet_now();
+
+  if ((slot = addr_find(ifp, a)) != NULL)
+    return slot;
+  for (unsigned j = 0; j < IF_ADDR6 && slot == NULL; j++)
+    if (!ifp->a6[j].used)
+      slot = &ifp->a6[j];
+  if (slot == NULL) {
+    /* Full: the oldest deprecated temporary one makes room. */
+    for (unsigned j = 0; j < IF_ADDR6; j++) {
+      struct ifaddr6 *e = &ifp->a6[j];
+      if ((e->flags & ADDR6_TEMPORARY) != 0 && (e->flags & ADDR6_DEPRECATED) != 0 &&
+          (slot == NULL || e->created < slot->created))
+        slot = e;
+    }
+    if (slot == NULL)
+      return NULL;
+    addr_remove(ifp, slot);
+  }
+  memset(slot, 0, sizeof *slot);
+  slot->used = true;
+  slot->addr = *a;
+  slot->plen = plen;
+  slot->flags = flags | ADDR6_TENTATIVE;
+  slot->valid_until = valid_cs == ~0ul ? 0 : (now + valid_cs) | 1u;
+  slot->pref_until = pref_cs == ~0ul ? 0 : (now + pref_cs) | 1u;
+  slot->created = now;
+  slot->dad_left = 1;
+  slot->dad_next = now + (unsigned long)(inet_random() % 100u);
+  if (ifp->dib == NULL) {                 /* the loopback: no DAD */
+    slot->flags &= ~(unsigned)ADDR6_TENTATIVE;
+    slot->dad_left = 0;
+  }
+  log_addr(ifp, (flags & ADDR6_TEMPORARY) != 0 ? "tries temporary" : "tries", a, plen);
+  return slot;
+}
+
+static void make_temporary(ifnet_t *ifp, const in6_t *prefix, unsigned long valid_cs,
+                           unsigned long pref_cs)
+{
+  in6_t    t = *prefix;
+  uint64_t r = inet_random();
+  unsigned long desync = (unsigned long)(inet_random() % (TEMP_PREFERRED_CS / 40u));
+
+  for (unsigned i = 0; i < 8; i++)
+    t.b[8 + i] = (uint8_t)(r >> (8 * i));
+  t.b[8] &= (uint8_t)~0x02u;              /* RFC 8981 3.3.1: not a universal identifier */
+  if (valid_cs > TEMP_VALID_CS)
+    valid_cs = TEMP_VALID_CS;
+  if (pref_cs > TEMP_PREFERRED_CS - desync)
+    pref_cs = TEMP_PREFERRED_CS - desync;
+  if (pref_cs <= REGEN_ADVANCE_CS)
+    return;
+  (void)addr_add(ifp, &t, 64, ADDR6_TEMPORARY | ADDR6_AUTOCONF, valid_cs, pref_cs);
+}
+
+/* --- frames -------------------------------------------------------------------- */
+
+static void multicast_mac(const in6_t *a, uint8_t mac[6])
+{
+  mac[0] = 0x33;
+  mac[1] = 0x33;
+  memcpy(mac + 2, a->b + 12, 4);
+}
+
+static const in6_t *link_local_of(const ifnet_t *ifp)
+{
+  for (unsigned j = 0; j < IF_ADDR6; j++)
+    if (ifp->a6[j].used && in6_linklocal(&ifp->a6[j].addr) &&
+        (ifp->a6[j].flags & (ADDR6_TENTATIVE | ADDR6_DUPLICATE)) == 0)
+      return &ifp->a6[j].addr;
+  return NULL;
+}
+
+static void put_lla(uint8_t *o, unsigned type, const uint8_t mac[6])
+{
+  o[0] = (uint8_t)type;
+  o[1] = 1;                               /* eight bytes */
+  memcpy(o + 2, mac, 6);
+}
+
+/* An NS for target: to its solicited-node group (resolution, DAD) or to
+ * it (unicast probe); from :: for DAD (dad set). */
+static void send_ns(ifnet_t *ifp, const in6_t *target, bool unicast, bool dad)
+{
+  pkt_t       *p = pkt_get();
+  in6_t        dst, src = in6_any;
+  const in6_t *ll;
+
+  if (p == NULL)
+    return;
+  if (unicast)
+    dst = *target;
+  else
+    solicited_node(target, &dst);
+  if (!dad) {
+    if (addr_find(ifp, target) == NULL && ip6_source_for(target, if_index(ifp), &src))
+      ;
+    else if ((ll = link_local_of(ifp)) != NULL)
+      src = *ll;
+    if (in6_unspec(&src)) {
+      pkt_free(p);
+      return;
+    }
+  }
+  memset(p->data, 0, 24);
+  p->data[0] = ND_NS;
+  memcpy(p->data + 8, target->b, 16);
+  p->len = 24;
+  if (!dad) {
+    put_lla(p->data + 24, OPT_SLLA, ifp->mac);
+    p->len += 8;
+  }
+  (void)icmp6_send(ifp, &src, &dst, p, 255);
+}
+
+static void send_na(ifnet_t *ifp, const in6_t *target, const in6_t *to, bool solicited)
+{
+  pkt_t *p = pkt_get();
+
+  if (p == NULL)
+    return;
+  memset(p->data, 0, 24);
+  p->data[0] = ND_NA;
+  p->data[4] = (uint8_t)((solicited ? 0x40u : 0u) | 0x20u);   /* S, O */
+  memcpy(p->data + 8, target->b, 16);
+  put_lla(p->data + 24, OPT_TLLA, ifp->mac);
+  p->len = 32;
+  (void)icmp6_send(ifp, target, to, p, 255);
+}
+
+static void send_rs(ifnet_t *ifp)
+{
+  pkt_t       *p = pkt_get();
+  const in6_t *ll = link_local_of(ifp);
+
+  if (p == NULL)
+    return;
+  memset(p->data, 0, 8);
+  p->data[0] = ND_RS;
+  p->len = 8;
+  if (ll != NULL) {
+    put_lla(p->data + 8, OPT_SLLA, ifp->mac);
+    p->len += 8;
+  }
+  (void)icmp6_send(ifp, ll != NULL ? ll : &in6_any, &in6_allrouters, p, 255);
+}
+
+/* --- the neighbour cache ---------------------------------------------------- */
+
+#define NBRS 64
+enum { NB_INCOMPLETE, NB_REACHABLE, NB_STALE, NB_DELAY, NB_PROBE };
+
+typedef struct {
+  bool          used;
+  ifnet_t      *ifp;
+  in6_t         addr;
+  uint8_t       mac[6];
+  unsigned      state;
+  bool          router;
+  unsigned long t;                        /* when the state's time is up */
+  unsigned      probes;
+  pkt_t        *hold;
+  unsigned long last_used;
+} nbr_t;
+
+static nbr_t nbrs[NBRS];
+
+static nbr_t *nbr_find(ifnet_t *ifp, const in6_t *a)
+{
+  for (unsigned i = 0; i < NBRS; i++)
+    if (nbrs[i].used && nbrs[i].ifp == ifp && in6_eq(&nbrs[i].addr, a))
+      return &nbrs[i];
+  return NULL;
+}
+
+static void nbr_free(nbr_t *n)
+{
+  if (n->hold != NULL)
+    pkt_free(n->hold);
+  memset(n, 0, sizeof *n);
+}
+
+static nbr_t *nbr_new(ifnet_t *ifp, const in6_t *a)
+{
+  nbr_t *n = NULL;
+
+  for (unsigned i = 0; i < NBRS && n == NULL; i++)
+    if (!nbrs[i].used)
+      n = &nbrs[i];
+  if (n == NULL) {                        /* the least recently used, not a router */
+    for (unsigned i = 0; i < NBRS; i++)
+      if (!nbrs[i].router && (n == NULL || nbrs[i].last_used < n->last_used))
+        n = &nbrs[i];
+    if (n == NULL)
+      n = &nbrs[0];
+    nbr_free(n);
+  }
+  n->used = true;
+  n->ifp = ifp;
+  n->addr = *a;
+  n->state = NB_INCOMPLETE;
+  n->last_used = inet_now();
+  return n;
+}
+
+static void nbr_send_held(nbr_t *n)
+{
+  pkt_t *p = n->hold;
+
+  n->hold = NULL;
+  if (p != NULL)
+    (void)if_output_frame(n->ifp, ETHERTYPE_IPV6, n->mac, p);
+}
+
+int nd6_output(ifnet_t *ifp, const in6_t *nexthop, pkt_t *p)
+{
+  uint8_t mac[6];
+  nbr_t  *n;
+
+  if (in6_multicast(nexthop)) {
+    multicast_mac(nexthop, mac);
+    return if_output_frame(ifp, ETHERTYPE_IPV6, mac, p);
+  }
+  n = nbr_find(ifp, nexthop);
+  if (n == NULL) {
+    n = nbr_new(ifp, nexthop);
+    n->hold = p;
+    n->probes = 1;
+    n->t = inet_now() + (ifp->retrans_cs != 0 ? ifp->retrans_cs : RETRANS_CS);
+    send_ns(ifp, nexthop, false, false);
+    return 0;
+  }
+  n->last_used = inet_now();
+  if (n->state == NB_INCOMPLETE) {
+    if (n->hold != NULL)
+      pkt_free(n->hold);
+    n->hold = p;
+    return 0;
+  }
+  if (n->state == NB_STALE) {
+    n->state = NB_DELAY;
+    n->t = inet_now() + DELAY_CS;
+  }
+  return if_output_frame(ifp, ETHERTYPE_IPV6, n->mac, p);
+}
+
+/* An option of type in the options from o to end; NULL if none. */
+static const uint8_t *find_opt(const uint8_t *o, const uint8_t *end, unsigned type)
+{
+  while (o + 8 <= end) {
+    size_t l = (size_t)o[1] * 8;
+    if (l == 0 || o + l > end)
+      return NULL;
+    if (o[0] == type)
+      return o;
+    o += l;
+  }
+  return NULL;
+}
+
+static bool opts_ok(const uint8_t *o, const uint8_t *end)
+{
+  while (o < end) {
+    size_t l;
+    if (o + 2 > end || (l = (size_t)o[1] * 8) == 0 || o + l > end)
+      return false;
+    o += l;
+  }
+  return true;
+}
+
+/* What an NS, NA, RS or RA said of the sender's MAC (RFC 4861 7.2.3,
+ * 7.2.5, 6.3.4). */
+static nbr_t *learn(ifnet_t *ifp, const in6_t *who, const uint8_t *mac, bool create)
+{
+  nbr_t *n = nbr_find(ifp, who);
+
+  if (n == NULL) {
+    if (!create)
+      return NULL;
+    n = nbr_new(ifp, who);
+    memcpy(n->mac, mac, 6);
+    n->state = NB_STALE;
+    return n;
+  }
+  if (n->state == NB_INCOMPLETE) {
+    memcpy(n->mac, mac, 6);
+    n->state = NB_STALE;
+    nbr_send_held(n);
+  } else if (memcmp(n->mac, mac, 6) != 0) {
+    memcpy(n->mac, mac, 6);
+    n->state = NB_STALE;
+  }
+  return n;
+}
+
+static void dad_failed(ifnet_t *ifp, struct ifaddr6 *a)
+{
+  log_addr(ifp, "found another machine with", &a->addr, a->plen);
+  a->flags = (a->flags & ~(unsigned)ADDR6_TENTATIVE) | ADDR6_DUPLICATE;
+  changed(ifp);
+}
+
+static void ra_input(ifnet_t *ifp, const uint8_t *m, size_t len, const in6_t *src);
+static void dhcp6_ask(ifnet_t *ifp);
+
+void nd6_input(ifnet_t *ifp, pkt_t *p, const in6_t *src, const in6_t *dst, size_t off,
+               size_t len, unsigned hlim)
+{
+  const uint8_t *m = p->data + off, *end = m + len;
+
+  (void)dst;
+  if (hlim != 255 || m[1] != 0 || ifp == loif || ifp->dib == NULL) {
+    pkt_free(p);
+    return;
+  }
+  switch (m[0]) {
+  case ND_NS: {
+    in6_t           target;
+    struct ifaddr6 *a;
+    const uint8_t  *slla;
+    if (len < 24 || !opts_ok(m + 24, end))
+      break;
+    memcpy(target.b, m + 8, 16);
+    if (in6_multicast(&target) || (a = addr_find(ifp, &target)) == NULL)
+      break;
+    slla = find_opt(m + 24, end, OPT_SLLA);
+    if (in6_unspec(src)) {
+      /* Another machine's DAD for this address. */
+      if ((a->flags & ADDR6_TENTATIVE) != 0)
+        dad_failed(ifp, a);
+      else
+        send_na(ifp, &target, &in6_allnodes, false);
+      break;
+    }
+    if ((a->flags & (ADDR6_TENTATIVE | ADDR6_DUPLICATE)) != 0)
+      break;
+    if (slla != NULL)
+      (void)learn(ifp, src, slla + 2, true);
+    send_na(ifp, &target, src, true);
+    break;
+  }
+  case ND_NA: {
+    in6_t           target;
+    struct ifaddr6 *a;
+    const uint8_t  *tlla;
+    nbr_t          *n;
+    bool            solicited, override, router;
+    if (len < 24 || !opts_ok(m + 24, end))
+      break;
+    memcpy(target.b, m + 8, 16);
+    if ((a = addr_find(ifp, &target)) != NULL) {
+      if ((a->flags & ADDR6_TENTATIVE) != 0)
+        dad_failed(ifp, a);
+      break;
+    }
+    router = (m[4] & 0x80) != 0;
+    solicited = (m[4] & 0x40) != 0;
+    override = (m[4] & 0x20) != 0;
+    tlla = find_opt(m + 24, end, OPT_TLLA);
+    if ((n = nbr_find(ifp, &target)) == NULL)
+      break;
+    if (n->state == NB_INCOMPLETE) {
+      if (tlla == NULL)
+        break;
+      memcpy(n->mac, tlla + 2, 6);
+      n->state = solicited ? NB_REACHABLE : NB_STALE;
+      n->t = inet_now() + (ifp->reachable_cs != 0 ? ifp->reachable_cs : REACHABLE_CS);
+      n->router = router;
+      nbr_send_held(n);
+      break;
+    }
+    if (tlla != NULL && memcmp(tlla + 2, n->mac, 6) != 0 && !override) {
+      if (n->state == NB_REACHABLE)
+        n->state = NB_STALE;
+      break;
+    }
+    if (tlla != NULL)
+      memcpy(n->mac, tlla + 2, 6);
+    if (solicited) {
+      n->state = NB_REACHABLE;
+      n->probes = 0;
+      n->t = inet_now() + (ifp->reachable_cs != 0 ? ifp->reachable_cs : REACHABLE_CS);
+    } else if (tlla != NULL)
+      n->state = NB_STALE;
+    n->router = router;
+    break;
+  }
+  case ND_RA:
+    if (!in6_linklocal(src) || len < 16 || !opts_ok(m + 16, end))
+      break;
+    ra_input(ifp, m, len, src);
+    break;
+  default:                                /* RS (we are no router), redirect */
+    break;
+  }
+  pkt_free(p);
+}
+
+static void ra_input(ifnet_t *ifp, const uint8_t *m, size_t len, const in6_t *src)
+{
+  const uint8_t *o = m + 16, *end = m + len;
+  unsigned       router_life = get16(m + 6);
+  uint32_t       reachable = get32(m + 8), retrans = get32(m + 12);
+  bool           rdnss = false;
+  char           line[120], t[46];
+  bool           was_other = ifp->other;
+
+  if (m[4] != 0)
+    ifp->hoplimit6 = m[4];
+  ifp->managed = (m[5] & 0x80) != 0;
+  ifp->other = (m[5] & 0x40) != 0;
+  if (reachable != 0 && reachable < 3600000u)
+    ifp->reachable_cs = reachable / 10u;
+  if (retrans != 0 && retrans < 60000u)
+    ifp->retrans_cs = retrans / 10u < 10u ? 10u : retrans / 10u;
+  ifp->rs_left = 0;                       /* answered: no more solicitations */
+  /* The router's own MAC, and its default route. */
+  {
+    const uint8_t *slla = find_opt(o, end, OPT_SLLA);
+    nbr_t         *n = slla != NULL ? learn(ifp, src, slla + 2, true) : nbr_find(ifp, src);
+    if (n != NULL)
+      n->router = router_life != 0;
+  }
+  if (router_life != 0)
+    (void)ip6_route_add(&in6_any, 0, src, ifp, RTF_DYNAMIC, (unsigned long)router_life * 100u);
+  else                                    /* no longer a default router: gone in a moment */
+    (void)ip6_route_add(&in6_any, 0, src, ifp, RTF_DYNAMIC, 1);
+  while (o + 8 <= end) {
+    size_t l = (size_t)o[1] * 8;
+    if (l == 0 || o + l > end)
+      break;
+    if (o[0] == OPT_MTU && l == 8) {
+      uint32_t mtu = get32(o + 4);
+      if (mtu >= 1280 && mtu <= ifp->mtu)
+        ifp->mtu6 = mtu;
+    } else if (o[0] == OPT_RDNSS && l >= 24) {
+      uint32_t life = get32(o + 4);
+      for (const uint8_t *a = o + 8; a + 16 <= o + l; a += 16) {
+        in6_t server;
+        memcpy(server.b, a, 16);
+        dns6_add(&server, in6_linklocal(&server) ? if_index(ifp) : 0,
+                 life == 0xFFFFFFFFu ? ~0ul : (unsigned long)life * 100u);
+        rdnss = true;
+      }
+    } else if (o[0] == OPT_PREFIX && l == 32) {
+      unsigned plen = o[2];
+      bool     onlink = (o[3] & 0x80) != 0, autonomous = (o[3] & 0x40) != 0;
+      uint32_t valid = get32(o + 4), pref = get32(o + 8);
+      in6_t    prefix;
+      memcpy(prefix.b, o + 16, 16);
+      if (in6_linklocal(&prefix) || pref > valid || plen > 128)
+        goto next;
+      if (onlink) {
+        if (valid == 0)
+          (void)ip6_route_delete(&prefix, plen);
+        else
+          (void)ip6_route_add(&prefix, plen, NULL, ifp, RTF_DYNAMIC,
+                              valid == 0xFFFFFFFFu ? 0 : (unsigned long)valid * 100u);
+      }
+      if (autonomous && plen == 64) {
+        in6_t           stable = prefix;
+        struct ifaddr6 *a;
+        unsigned long   vcs = valid == 0xFFFFFFFFu ? ~0ul : (unsigned long)valid * 100u;
+        unsigned long   pcs = pref == 0xFFFFFFFFu ? ~0ul : (unsigned long)pref * 100u;
+        bool            have_temp = false;
+        memcpy(stable.b + 8, ifp->iid, 8);
+        if ((a = addr_find(ifp, &stable)) == NULL) {
+          if (valid != 0) {
+            snprintf(line, sizeof line, "Internet: %s has prefix %s/64 from a router", ifp->name,
+                     in6_ntoa_r(&prefix, t));
+            inet_log(line);
+            (void)addr_add(ifp, &stable, 64, ADDR6_AUTOCONF, vcs, pcs);
+          }
+        } else {
+          /* RFC 4862 5.5.3 e): the valid lifetime is not cut below two
+           * hours by an advertisement. */
+          unsigned long now = inet_now();
+          unsigned long left = a->valid_until == 0 ? ~0ul : a->valid_until - now;
+          if (vcs > TWO_HOURS_CS || vcs > left)
+            a->valid_until = vcs == ~0ul ? 0 : (now + vcs) | 1u;
+          else if (left > TWO_HOURS_CS)
+            a->valid_until = (now + TWO_HOURS_CS) | 1u;
+          a->pref_until = pcs == ~0ul ? 0 : (now + pcs) | 1u;
+          if (pcs != 0 && (a->flags & ADDR6_DEPRECATED) != 0) {
+            a->flags &= ~(unsigned)ADDR6_DEPRECATED;
+            changed(ifp);
+          }
+        }
+        /* RFC 8981 3.4: the temporary ones' lifetimes follow the
+         * prefix's, never beyond their own maximum. */
+        for (unsigned j = 0; j < IF_ADDR6; j++) {
+          struct ifaddr6 *e = &ifp->a6[j];
+          unsigned long   now = inet_now();
+          if (!e->used || (e->flags & ADDR6_TEMPORARY) == 0 ||
+              !in6_prefix_eq(&e->addr, &prefix, 64))
+            continue;
+          if (vcs != ~0ul && (e->valid_until == 0 || e->valid_until - now > vcs))
+            e->valid_until = (now + vcs) | 1u;
+          if (pcs != ~0ul && (e->pref_until == 0 || e->pref_until - now > pcs))
+            e->pref_until = (now + pcs) | 1u;
+          if ((e->flags & (ADDR6_DEPRECATED | ADDR6_DUPLICATE)) == 0)
+            have_temp = true;
+        }
+        if (ip6_temporary && !have_temp && valid != 0 && pref != 0)
+          make_temporary(ifp, &prefix, vcs == ~0ul ? TEMP_VALID_CS : vcs,
+                         pcs == ~0ul ? TEMP_PREFERRED_CS : pcs);
+      }
+    }
+  next:
+    o += l;
+  }
+  if (ifp->other && !rdnss && !was_other)
+    dhcp6_ask(ifp);
+}
+
+/* --- DHCPv6, stateless (RFC 8415 18.2.6: Information-request) --------------- */
+
+static uint32_t dhcp6_xid;
+static const in6_t all_dhcp = { { 0xFF, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2 } };
+
+static void dhcp6_ask(ifnet_t *ifp)
+{
+  uint8_t      m[64], *o = m;
+  const in6_t *ll = link_local_of(ifp);
+
+  if (ll == NULL)
+    return;
+  dhcp6_xid = (uint32_t)inet_random() & 0xFFFFFFu;
+  *o++ = 11;                              /* Information-request */
+  *o++ = (uint8_t)(dhcp6_xid >> 16);
+  *o++ = (uint8_t)(dhcp6_xid >> 8);
+  *o++ = (uint8_t)dhcp6_xid;
+  put16(o, 1);                            /* Client Identifier: DUID-LL, Ethernet */
+  put16(o + 2, 10);
+  put16(o + 4, 3);
+  put16(o + 6, 1);
+  memcpy(o + 8, ifp->mac, 6);
+  o += 14;
+  put16(o, 6);                            /* Option Request: DNS servers, domain list */
+  put16(o + 2, 4);
+  put16(o + 4, 23);
+  put16(o + 6, 24);
+  o += 8;
+  put16(o, 8);                            /* Elapsed Time */
+  put16(o + 2, 2);
+  put16(o + 4, 0);
+  o += 6;
+  (void)udp6_output_if(ifp, ll, 546, &all_dhcp, 547, m, (size_t)(o - m), 1);
+  inet_log("Internet: asked DHCPv6 for DNS servers");
+}
+
+void nd6_dhcp6_input(ifnet_t *ifp, const uint8_t *m, size_t len)
+{
+  const uint8_t *o, *end = m + len;
+  unsigned long  life = 86400ul * 100u;
+
+  if (len < 4 || m[0] != 7 ||
+      ((uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3]) != dhcp6_xid || dhcp6_xid == 0)
+    return;
+  for (o = m + 4; o + 4 <= end;) {        /* Information Refresh Time first */
+    unsigned code = get16(o), l = get16(o + 2);
+    if (o + 4 + l > end)
+      break;
+    if (code == 32 && l == 4)
+      life = (unsigned long)get32(o + 4) * 100u;
+    o += 4 + l;
+  }
+  for (o = m + 4; o + 4 <= end;) {
+    unsigned code = get16(o), l = get16(o + 2);
+    if (o + 4 + l > end)
+      break;
+    if (code == 23)
+      for (unsigned i = 0; i + 16 <= l; i += 16) {
+        in6_t server;
+        memcpy(server.b, o + 4 + i, 16);
+        dns6_add(&server, in6_linklocal(&server) ? if_index(ifp) : 0, life);
+      }
+    o += 4 + l;
+  }
+  dhcp6_xid = 0;
+  inet_log("Internet: DHCPv6 answered");
+}
+
+/* --- interfaces coming and going ------------------------------------------- */
+
+void nd6_ifup(ifnet_t *ifp)
+{
+  in6_t ll = { { 0xFE, 0x80 } };
+
+  if (ifp == loif) {
+    ifp->v6 = true;
+    (void)addr_add(ifp, &in6_loopback, 128, 0, ~0ul, ~0ul);
+    return;
+  }
+  if (!ip6_enabled || ifp->dib == NULL || ifp->v6)
+    return;
+  ifp->iid[0] = ifp->mac[0] ^ 0x02u;
+  ifp->iid[1] = ifp->mac[1];
+  ifp->iid[2] = ifp->mac[2];
+  ifp->iid[3] = 0xFF;
+  ifp->iid[4] = 0xFE;
+  ifp->iid[5] = ifp->mac[3];
+  ifp->iid[6] = ifp->mac[4];
+  ifp->iid[7] = ifp->mac[5];
+  memcpy(ll.b + 8, ifp->iid, 8);
+  ifp->v6 = true;
+  ifp->mtu6 = ifp->mtu;
+  ifp->hoplimit6 = 64;
+  ifp->reachable_cs = REACHABLE_CS;
+  ifp->retrans_cs = RETRANS_CS;
+  ifp->rs_left = MAX_RTR_SOLICITATIONS;
+  ifp->rs_next = 0;
+  ifp->managed = ifp->other = false;
+  (void)addr_add(ifp, &ll, 64, 0, ~0ul, ~0ul);
+}
+
+void nd6_ifdown(ifnet_t *ifp)
+{
+  for (unsigned i = 0; i < NBRS; i++)
+    if (nbrs[i].used && nbrs[i].ifp == ifp)
+      nbr_free(&nbrs[i]);
+  ip6_routes_if_gone(ifp);
+  for (unsigned i = 0; i < DNS6; i++)
+    if (dns6[i].used && dns6[i].scope == if_index(ifp)) {
+      dns6[i].used = false;
+      dns6_text();
+    }
+  if (ifp->v6 && ifp != loif) {
+    for (unsigned j = 0; j < IF_ADDR6; j++)
+      ifp->a6[j].used = false;
+    changed(ifp);
+  }
+  if (ifp != loif)
+    ifp->v6 = false;
+}
+
+void nd6_set_enabled(bool on)
+{
+  if (on == ip6_enabled)
+    return;
+  ip6_enabled = on;
+  for (unsigned i = 0; i < IFNETS; i++) {
+    ifnet_t *ifp = &ifnets[i];
+    if (!ifp->used || ifp->gone || ifp == loif)
+      continue;
+    if (on && (ifp->flags & IFF_UP) != 0)
+      nd6_ifup(ifp);
+    else if (!on)
+      nd6_ifdown(ifp);
+  }
+  for (unsigned i = 0; i < DNS6 && !on; i++)
+    dns6[i].used = false;
+  dns6_text();
+  inet_log(on ? "Internet: IPv6 on" : "Internet: IPv6 off");
+}
+
+int nd6_add_manual(ifnet_t *ifp, const in6_t *a, unsigned plen)
+{
+  if (!ifp->v6)
+    return ENETDOWN;
+  if (in6_multicast(a) || in6_unspec(a) || plen == 0 || plen > 128)
+    return EINVAL;
+  if (addr_add(ifp, a, plen, ADDR6_MANUAL, ~0ul, ~0ul) == NULL)
+    return ENOBUFS;
+  if (plen < 128 && !in6_linklocal(a))
+    (void)ip6_route_add(a, plen, NULL, ifp, RTF_STATIC, 0);
+  return 0;
+}
+
+int nd6_delete(ifnet_t *ifp, const in6_t *a)
+{
+  struct ifaddr6 *e = addr_find(ifp, a);
+
+  if (e == NULL)
+    return EADDRNOTAVAIL;
+  if ((e->flags & ADDR6_MANUAL) != 0 && e->plen < 128)
+    (void)ip6_route_delete(a, e->plen);
+  addr_remove(ifp, e);
+  return 0;
+}
+
+/* --- the timer ------------------------------------------------------------ */
+
+void nd6_timer(void)
+{
+  unsigned long now = inet_now();
+
+  for (unsigned i = 0; i < IFNETS; i++) {
+    ifnet_t *ifp = &ifnets[i];
+    bool     ll_ready = false;
+    if (!ifp->used || ifp->gone)
+      continue;
+    if (ifp != loif && ifp->dib != NULL && ip6_enabled && !ifp->v6 && (ifp->flags & IFF_UP) != 0)
+      nd6_ifup(ifp);
+    if (!ifp->v6 || ifp->dib == NULL)
+      continue;
+    for (unsigned j = 0; j < IF_ADDR6; j++) {
+      struct ifaddr6 *a = &ifp->a6[j];
+      if (!a->used)
+        continue;
+      if ((a->flags & ADDR6_TENTATIVE) != 0 && (long)(now - a->dad_next) >= 0) {
+        if (a->dad_left > 0) {
+          in6_t g;
+          solicited_node(&a->addr, &g);
+          if (a->dad_left == 1)
+            mld_report(ifp, &g, false);
+          send_ns(ifp, &a->addr, false, true);
+          a->dad_left--;
+          a->dad_next = now + (ifp->retrans_cs != 0 ? ifp->retrans_cs : RETRANS_CS);
+        } else {
+          a->flags &= ~(unsigned)ADDR6_TENTATIVE;
+          log_addr(ifp, (a->flags & ADDR6_TEMPORARY) != 0 ? "has temporary" : "has", &a->addr,
+                   a->plen);
+          changed(ifp);
+          if (in6_linklocal(&a->addr))
+            ll_ready = true;
+          mld_report(ifp, NULL, false);
+        }
+        continue;
+      }
+      if (a->valid_until != 0 && (long)(now - a->valid_until) >= 0) {
+        addr_remove(ifp, a);
+        continue;
+      }
+      if (a->pref_until != 0 && (long)(now - a->pref_until) >= 0 &&
+          (a->flags & ADDR6_DEPRECATED) == 0) {
+        a->flags |= ADDR6_DEPRECATED;
+        log_addr(ifp, "deprecates", &a->addr, a->plen);
+        changed(ifp);
+      }
+      /* A temporary one about to deprecate: its successor made (RFC
+       * 8981 3.5), with the prefix's remaining lifetimes as the stable
+       * address of that prefix has them. */
+      if ((a->flags & ADDR6_TEMPORARY) != 0 && a->regen == 0 && ip6_temporary &&
+          a->pref_until != 0 && (long)(now + REGEN_ADVANCE_CS - a->pref_until) >= 0 &&
+          (a->flags & ADDR6_DUPLICATE) == 0) {
+        in6_t stable = a->addr;
+        struct ifaddr6 *s;
+        a->regen = 1;
+        memcpy(stable.b + 8, ifp->iid, 8);
+        if ((s = addr_find(ifp, &stable)) != NULL && (s->flags & ADDR6_DEPRECATED) == 0)
+          make_temporary(ifp, &a->addr,
+                         s->valid_until == 0 ? TEMP_VALID_CS : s->valid_until - now,
+                         s->pref_until == 0 ? TEMP_PREFERRED_CS : s->pref_until - now);
+      }
+      /* A duplicate temporary one: another tried (RFC 8981 3.4 TEMP_IDGEN_RETRIES). */
+      if ((a->flags & (ADDR6_TEMPORARY | ADDR6_DUPLICATE)) == (ADDR6_TEMPORARY | ADDR6_DUPLICATE) &&
+          a->regen == 0) {
+        a->regen = 1;
+        make_temporary(ifp, &a->addr, TEMP_VALID_CS, TEMP_PREFERRED_CS);
+      }
+    }
+    if (ll_ready && ifp->rs_left > 0)
+      ifp->rs_next = now + (unsigned long)(inet_random() % 100u);
+    if (ifp->rs_left > 0 && ifp->rs_next != 0 && (long)(now - ifp->rs_next) >= 0 &&
+        link_local_of(ifp) != NULL) {
+      send_rs(ifp);
+      ifp->rs_left--;
+      ifp->rs_next = ifp->rs_left > 0 ? now + RTR_SOLICITATION_CS : 0;
+    }
+  }
+  for (unsigned i = 0; i < NBRS; i++) {
+    nbr_t *n = &nbrs[i];
+    if (!n->used || (long)(now - n->t) < 0)
+      continue;
+    switch (n->state) {
+    case NB_INCOMPLETE:
+      if (n->probes >= MAX_PROBES) {
+        nbr_free(n);
+        break;
+      }
+      n->probes++;
+      n->t = now + (n->ifp->retrans_cs != 0 ? n->ifp->retrans_cs : RETRANS_CS);
+      send_ns(n->ifp, &n->addr, false, false);
+      break;
+    case NB_REACHABLE:
+      n->state = NB_STALE;
+      n->t = now + 20ul * 60 * 100;       /* a stale one kept twenty minutes unused */
+      break;
+    case NB_STALE:
+      if (now - n->last_used > 20ul * 60 * 100 && !n->router)
+        nbr_free(n);
+      else
+        n->t = now + 60ul * 100;
+      break;
+    case NB_DELAY:
+      n->state = NB_PROBE;
+      n->probes = 1;
+      n->t = now + (n->ifp->retrans_cs != 0 ? n->ifp->retrans_cs : RETRANS_CS);
+      send_ns(n->ifp, &n->addr, true, false);
+      break;
+    case NB_PROBE:
+      if (n->probes >= MAX_PROBES) {
+        nbr_free(n);
+        break;
+      }
+      n->probes++;
+      n->t = now + (n->ifp->retrans_cs != 0 ? n->ifp->retrans_cs : RETRANS_CS);
+      send_ns(n->ifp, &n->addr, true, false);
+      break;
+    }
+  }
+  for (unsigned i = 0; i < DNS6; i++)
+    if (dns6[i].used && dns6[i].until != 0 && (long)(now - dns6[i].until) >= 0) {
+      dns6[i].used = false;
+      dns6_text();
+    }
+}
+
+/* --- the tables and *IfConfig's lines ---------------------------------------- */
+
+unsigned nd6_addr_list(inetstat_addr6_t *out, unsigned room)
+{
+  unsigned      n = 0;
+  unsigned long now = inet_now();
+
+  for (unsigned i = 0; i < IFNETS; i++) {
+    const ifnet_t *ifp = &ifnets[i];
+    if (!ifp->used || ifp->gone || !ifp->v6)
+      continue;
+    for (unsigned j = 0; j < IF_ADDR6; j++) {
+      const struct ifaddr6 *a = &ifp->a6[j];
+      if (!a->used)
+        continue;
+      if (n < room) {
+        inetstat_addr6_t *o = &out[n];
+        memset(o, 0, sizeof *o);
+        memcpy(o->addr, a->addr.b, 16);
+        snprintf(o->ifname, sizeof o->ifname, "%s", ifp->name);
+        o->index = i + 1;
+        o->prefixlen = a->plen;
+        o->scope = in6_isloop(&a->addr) ? ADDR6_SCOPE_HOST
+                 : in6_linklocal(&a->addr) ? ADDR6_SCOPE_LINK : ADDR6_SCOPE_GLOBAL;
+        o->flags = a->flags;
+        o->valid_s = a->valid_until == 0 ? 0xFFFFFFFFu
+                   : (long)(a->valid_until - now) > 0 ? (uint32_t)((a->valid_until - now) / 100u) : 0;
+        o->preferred_s = a->pref_until == 0 ? 0xFFFFFFFFu
+                   : (long)(a->pref_until - now) > 0 ? (uint32_t)((a->pref_until - now) / 100u) : 0;
+      }
+      n++;
+    }
+  }
+  return n;
+}
+
+unsigned nd6_neigh_list(inetstat_neigh6_t *out, unsigned room)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < NBRS; i++) {
+    const nbr_t *e = &nbrs[i];
+    if (!e->used)
+      continue;
+    if (n < room) {
+      inetstat_neigh6_t *o = &out[n];
+      memset(o, 0, sizeof *o);
+      memcpy(o->addr, e->addr.b, 16);
+      memcpy(o->mac, e->mac, 6);
+      o->state = e->state;
+      o->router = e->router;
+      snprintf(o->ifname, sizeof o->ifname, "%s", e->ifp->name);
+    }
+    n++;
+  }
+  return n;
+}
+
+void nd6_show(void)
+{
+  static const char *const states[] = { "incomplete", "reachable", "stale", "delay", "probe" };
+  char line[160], t[46];
+
+  inet_say("IPv6 neighbours:");
+  for (unsigned i = 0; i < NBRS; i++) {
+    const nbr_t *e = &nbrs[i];
+    if (!e->used)
+      continue;
+    snprintf(line, sizeof line, "  %-40s %02x:%02x:%02x:%02x:%02x:%02x %-4s %s%s",
+             in6_ntoa_r(&e->addr, t), e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4],
+             e->mac[5], e->ifp->name, states[e->state], e->router ? " router" : "");
+    inet_say(line);
+  }
+  inet_say("IPv6 DNS servers (Inet$Resolvers6):");
+  for (unsigned i = 0; i < DNS6; i++)
+    if (dns6[i].used) {
+      snprintf(line, sizeof line, "  %s", in6_ntoa_r(&dns6[i].addr, t));
+      inet_say(line);
+    }
+}

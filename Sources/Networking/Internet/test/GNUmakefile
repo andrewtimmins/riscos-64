@@ -49,7 +49,7 @@ work/inc:
 work/sendtest: sendtest.c ../c/if ../h/inet | work/inc
 	$(CC) $(CFLAGS) -o $@ sendtest.c
 
-work/socktest: socktest.c ../c/socket ../c/tcp ../c/udp ../c/cksum ../h/inet | work/inc
+work/socktest: socktest.c ../c/socket ../c/tcp ../c/udp ../c/cksum ../c/ip6 ../c/firewall v6stubs.h ../h/inet | work/inc
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ socktest.c
 
 clean:

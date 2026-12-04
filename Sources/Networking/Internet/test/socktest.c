@@ -43,6 +43,9 @@
 #include "../c/tcp"
 #include "../c/udp"
 #include "../c/cksum"
+#include "../c/ip6"
+#include "../c/firewall"
+#include "v6stubs.h"
 
 /* --- what the rest of the stack would be ------------------------------------ */
 
@@ -81,6 +84,9 @@ void          igmp_drop_all(struct socket *so) { (void)so; }
 struct ifnet *igmp_out_if(const struct socket *so, uint32_t g) { (void)so; (void)g; return loif; }
 void          icmp_error(pkt_t *p, unsigned t, unsigned c) { (void)t; (void)c; pkt_free(p); }
 uint16_t      ip_next_id(void) { return 1; }
+void          if_loop_output(pkt_t *p) { pkt_free(p); }
+bool          inet_aton_(const char *s, uint32_t *a, const char **end)
+{ (void)s; (void)a; (void)end; return false; }
 uint32_t      in_pseudo(uint32_t src, uint32_t dst, unsigned proto, size_t len)   /* c.ip's */
 {
   return (src >> 16) + (src & 0xFFFFu) + (dst >> 16) + (dst & 0xFFFFu) + proto + (uint32_t)len;
