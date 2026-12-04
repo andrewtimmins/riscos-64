@@ -442,6 +442,15 @@ $(WORK)/res/MicSetup/Templates: MicSetup/mkmic ../../../../Tools/mk/wimpgrid.py
 EXTRA_MicSetup := -lm
 $(eval $(call page,MicSetup,micsetup,MicSetup))
 
+# Configure lists a plug-in from its CoSprite as well as its Messages: the
+# page had none, so it was not in Configure's window (Pi, 04/12/2026).
+# The Sound page's co_sound, as its Messages say.
+all: $(WORK)/micicons
+$(WORK)/micicons: $(OUT)/!MicSetup/!RunImage,e1f
+	for s in CoSprite CoSprite22 CoSprite11; do \
+	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!SndSetup/$$s,ff9" $(OUT)/!MicSetup/ || exit 1; done
+	touch $@
+
 -include $(wildcard $(OBJ)/*.d)
 
 clean:
