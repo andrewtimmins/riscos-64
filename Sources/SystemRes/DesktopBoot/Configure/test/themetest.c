@@ -196,7 +196,8 @@ int main(void)
              "Set Wimp$FontSize 192\n"
              "Set Wimp$FontWidth 192\n"
              "X WimpTheme -Modern -Accent &2A6FDB -Palette "
-             "BootResources:!ThemeDefs.Themes.Modern.Palette\n", a);
+             "BootResources:!ThemeDefs.Themes.Modern.Palette\n"
+             "X WimpTheme -Icons BootResources:!ThemeDefs.Themes.Modern.Icons\n", a);
     same_text(text, want, "Modern Light Blue: the file");
   }
   themefiles_defaults(&r);
@@ -207,6 +208,9 @@ int main(void)
   themefiles_wimptheme(out, sizeof out, &c);
   same_text(out, "WimpTheme -Modern -Accent &2A6FDB -Palette BootResources:!ThemeDefs.Themes.Modern.Palette",
             "Modern Light Blue: *WimpTheme");
+  themefiles_wimpicons(out, sizeof out, &c);
+  same_text(out, "WimpTheme -Icons BootResources:!ThemeDefs.Themes.Modern.Icons",
+            "Modern Light Blue: the theme's icons (Doc.Plans.ModernTheme2 3.4)");
   themefiles_wall(text, sizeof text, &c);
   check(strstr(text, "\nX Backdrop -Scale BootResources:!ThemeDefs.Themes.Modern.Backdrop\n") != NULL,
         "the wallpaper: *Backdrop -Scale the theme's Backdrop");
