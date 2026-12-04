@@ -1,0 +1,765 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The WireGuard protocol, from the paper (Donenfeld, NDSS 2017, rev.
+ * e2da747) and Noise (rev. 34, IKpsk2), section by section:
+ *
+ *   5.1  cryptokey routing: wg_route, and the source check on receipt
+ *   5.4.2 handshake initiation   (type 1, 148 bytes)
+ *   5.4.3 handshake response     (type 2, 92 bytes)
+ *   5.4.4 mac1 and mac2; 5.4.7 cookie reply (type 3, 64 bytes)
+ *   5.4.5 transport keys; 5.4.6 transport data (type 4), padded to 16
+ *   6.1  the timer constants; 6.2-6.5 rekeying, keepalives, expiry
+ *   RFC 6479's bitmap for the replay window (5.4.6's sliding window)
+ *
+ * One thread calls everything here (the module's worker, or the host
+ * test), so nothing in it locks.  What it needs of the machine is in
+ * d->ops. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "wg.h"
+
+#define NS             1000000000ull
+#define REKEY_AFTER_MESSAGES  (1ull << 60)
+#define REJECT_AFTER_MESSAGES (~0ull - 8192ull)
+#define REKEY_AFTER_TIME      (120 * NS)
+#define REJECT_AFTER_TIME     (180 * NS)
+#define REKEY_ATTEMPT_TIME    (90 * NS)
+#define REKEY_TIMEOUT         (5 * NS)
+#define KEEPALIVE_TIMEOUT     (10 * NS)
+#define COOKIE_AGE            (120 * NS)
+#define INITIATIONS_GAP       (NS / 50)   /* the paper's flood limit: 50 a second a peer */
+
+#define MSG_INIT     1
+#define MSG_RESPONSE 2
+#define MSG_COOKIE   3
+#define MSG_DATA     4
+#define INIT_LEN     148
+#define RESPONSE_LEN 92
+#define COOKIE_LEN   64
+#define DATA_HDR     16
+
+static const char construction[] = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+static const char identifier[] = "WireGuard v1 zx2c4 Jason@zx2c4.com";
+static const char label_mac1[] = "mac1----";
+static const char label_cookie[] = "cookie--";
+
+static uint8_t ck0[32], h0[32];          /* HASH(construction), HASH(ck0 || identifier) */
+
+/* --- small helpers -------------------------------------------------------- */
+
+static void put32le(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t get32le(const uint8_t *p)
+{
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void put64le(uint8_t *p, uint64_t v)
+{
+  for (unsigned i = 0; i < 8; i++)
+    p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static uint64_t get64le(const uint8_t *p)
+{
+  uint64_t v = 0;
+
+  for (unsigned i = 0; i < 8; i++)
+    v |= (uint64_t)p[i] << (8 * i);
+  return v;
+}
+
+static uint32_t get32be(const uint8_t *p)
+{
+  return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* HASH(a || b) */
+static void hash2(uint8_t out[32], const void *a, size_t alen, const void *b, size_t blen)
+{
+  blake2s_t s;
+
+  blake2s_init(&s, 32, NULL, 0);
+  blake2s_update(&s, a, alen);
+  blake2s_update(&s, b, blen);
+  blake2s_final(&s, out);
+}
+
+static void mix_hash(uint8_t h[32], const void *data, size_t n)
+{
+  hash2(h, h, 32, data, n);
+}
+
+static void wipe(void *p, size_t n)
+{
+  volatile uint8_t *q = p;
+
+  while (n-- > 0)
+    *q++ = 0;
+}
+
+static uint64_t now(const wg_dev_t *d)
+{
+  return d->ops->now_ns(d->ctx);
+}
+
+static void say(const wg_dev_t *d, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+#include <stdarg.h>
+static void say(const wg_dev_t *d, const char *fmt, ...)
+{
+  char    line[160];
+  va_list a;
+
+  if (d->ops->log == NULL)
+    return;
+  va_start(a, fmt);
+  vsnprintf(line, sizeof line, fmt, a);
+  va_end(a);
+  d->ops->log(d->ctx, line);
+}
+
+static void tai64n(const wg_dev_t *d, uint8_t out[12])
+{
+  uint64_t ns = d->ops->unix_ns(d->ctx);
+  uint64_t secs = 0x400000000000000Aull + ns / NS;
+  uint32_t nanos = (uint32_t)(ns % NS);
+
+  for (unsigned i = 0; i < 8; i++)
+    out[i] = (uint8_t)(secs >> (56 - 8 * i));
+  out[8] = (uint8_t)(nanos >> 24); out[9] = (uint8_t)(nanos >> 16);
+  out[10] = (uint8_t)(nanos >> 8); out[11] = (uint8_t)nanos;
+}
+
+/* --- the device and its peers ------------------------------------------- */
+
+void wg_dev_init(wg_dev_t *d, const uint8_t priv[32], const wg_ops_t *ops, void *ctx)
+{
+  memset(d, 0, sizeof *d);
+  d->ops = ops;
+  d->ctx = ctx;
+  memcpy(d->priv, priv, 32);
+  wg_clamp(d->priv);
+  wg_x25519_public(d->pub, d->priv);
+  hash2(d->mac1_key, label_mac1, 8, d->pub, 32);
+  hash2(d->cookie_key, label_cookie, 8, d->pub, 32);
+  (void)ops->random(ctx, d->cookie_secret, 32);
+  blake2s(ck0, 32, NULL, 0, construction, strlen(construction));
+  hash2(h0, ck0, 32, identifier, strlen(identifier));
+}
+
+wg_peer_t *wg_peer_add(wg_dev_t *d, const uint8_t pub[32], const uint8_t *psk)
+{
+  for (unsigned i = 0; i < WG_PEERS; i++) {
+    wg_peer_t *p = &d->peers[i];
+    if (p->used)
+      continue;
+    memset(p, 0, sizeof *p);
+    p->used = true;
+    memcpy(p->pub, pub, 32);
+    if (psk != NULL)
+      memcpy(p->psk, psk, 32);
+    wg_x25519(p->ss, d->priv, pub);
+    hash2(p->mac1_key, label_mac1, 8, pub, 32);
+    hash2(p->cookie_key, label_cookie, 8, pub, 32);
+    return p;
+  }
+  return NULL;
+}
+
+static void drop_staged(wg_peer_t *p)
+{
+  for (unsigned i = 0; i < p->nstaged; i++)
+    free(p->staged[i]);
+  p->nstaged = 0;
+}
+
+void wg_dev_clear(wg_dev_t *d)
+{
+  for (unsigned i = 0; i < WG_PEERS; i++)
+    if (d->peers[i].used)
+      drop_staged(&d->peers[i]);
+  wipe(d, sizeof *d);
+}
+
+wg_peer_t *wg_route(wg_dev_t *d, uint32_t addr)
+{
+  wg_peer_t *best = NULL;
+  uint32_t   best_mask = 0;
+  bool       found = false;
+
+  for (unsigned i = 0; i < WG_PEERS; i++) {
+    wg_peer_t *p = &d->peers[i];
+    if (!p->used)
+      continue;
+    for (unsigned k = 0; k < p->nallowed; k++)
+      if ((addr & p->allowed[k].mask) == p->allowed[k].addr &&
+          (!found || p->allowed[k].mask > best_mask)) {
+        best = p;
+        best_mask = p->allowed[k].mask;
+        found = true;
+      }
+  }
+  return best;
+}
+
+static bool index_used(const wg_dev_t *d, uint32_t idx)
+{
+  for (unsigned i = 0; i < WG_PEERS; i++) {
+    const wg_peer_t *p = &d->peers[i];
+    if (!p->used)
+      continue;
+    if ((p->hs_state != 0 && p->hs_local == idx) ||
+        (p->cur.valid && p->cur.local_index == idx) ||
+        (p->prev.valid && p->prev.local_index == idx) ||
+        (p->next.valid && p->next.local_index == idx))
+      return true;
+  }
+  return false;
+}
+
+static uint32_t new_index(wg_dev_t *d)
+{
+  uint32_t idx;
+
+  do
+    (void)d->ops->random(d->ctx, (uint8_t *)&idx, sizeof idx);
+  while (idx == 0 || index_used(d, idx));
+  return idx;
+}
+
+/* mac1 and mac2 on a handshake message of len bytes (5.4.4). */
+static void add_macs(wg_dev_t *d, wg_peer_t *p, uint8_t *msg, size_t len)
+{
+  uint8_t *mac1 = msg + len - 32, *mac2 = msg + len - 16;
+
+  blake2s(mac1, 16, p->mac1_key, 32, msg, len - 32);
+  memcpy(p->last_mac1, mac1, 16);
+  if (p->have_cookie && now(d) - p->cookie_ns < COOKIE_AGE)
+    blake2s(mac2, 16, p->cookie, 16, msg, len - 16);
+  else
+    memset(mac2, 0, 16);
+}
+
+static bool mac1_ok(const wg_dev_t *d, const uint8_t *msg, size_t len)
+{
+  uint8_t mac[16];
+
+  blake2s(mac, 16, d->mac1_key, 32, msg, len - 32);
+  return wg_equal(mac, msg + len - 32, 16);
+}
+
+static void send_to(wg_dev_t *d, wg_peer_t *p, const uint8_t *msg, size_t n)
+{
+  if (p->ep_addr == 0)
+    return;
+  d->ops->send(d->ctx, p->ep_addr, p->ep_port, msg, n);
+  p->last_tx_ns = now(d);
+}
+
+/* --- the handshake (5.4.2, 5.4.3) ----------------------------------------- */
+
+static void send_initiation(wg_dev_t *d, wg_peer_t *p)
+{
+  uint8_t msg[INIT_LEN], epub[32], k[32], dh[32], ts[12];
+  uint64_t t = now(d);
+
+  if (p->ep_addr == 0)
+    return;
+  memset(msg, 0, sizeof msg);
+  (void)d->ops->random(d->ctx, p->hs_epriv, 32);
+  wg_clamp(p->hs_epriv);
+  wg_x25519_public(epub, p->hs_epriv);
+  memcpy(p->hs_ck, ck0, 32);
+  hash2(p->hs_h, h0, 32, p->pub, 32);
+  wg_kdf(p->hs_ck, NULL, NULL, p->hs_ck, epub, 32);
+  mix_hash(p->hs_h, epub, 32);
+  wg_x25519(dh, p->hs_epriv, p->pub);
+  wg_kdf(p->hs_ck, k, NULL, p->hs_ck, dh, 32);
+  wg_aead_seal(msg + 40, k, 0, d->pub, 32, p->hs_h, 32);
+  mix_hash(p->hs_h, msg + 40, 48);
+  wg_kdf(p->hs_ck, k, NULL, p->hs_ck, p->ss, 32);
+  tai64n(d, ts);
+  wg_aead_seal(msg + 88, k, 0, ts, 12, p->hs_h, 32);
+  mix_hash(p->hs_h, msg + 88, 28);
+  p->hs_local = new_index(d);
+  p->hs_state = 1;
+  msg[0] = MSG_INIT;
+  put32le(msg + 4, p->hs_local);
+  memcpy(msg + 8, epub, 32);
+  add_macs(d, p, msg, INIT_LEN);
+  p->init_sent_ns = t;
+  if (p->attempt_ns == 0)
+    p->attempt_ns = t;
+  send_to(d, p, msg, INIT_LEN);
+  wipe(k, 32);
+  wipe(dh, 32);
+}
+
+/* A handshake if one may be sent now (no more than one each Rekey-Timeout). */
+static void want_handshake(wg_dev_t *d, wg_peer_t *p)
+{
+  p->want_handshake = true;
+  if (p->hs_state == 1 && now(d) - p->init_sent_ns < REKEY_TIMEOUT)
+    return;
+  if (p->init_sent_ns != 0 && now(d) - p->init_sent_ns < REKEY_TIMEOUT)
+    return;
+  send_initiation(d, p);
+}
+
+static void keypair_from(wg_keypair_t *kp, const uint8_t ck[32], bool initiator, uint32_t local,
+                         uint32_t remote, uint64_t t)
+{
+  uint8_t t1[32], t2[32];
+
+  wg_kdf(t1, t2, NULL, ck, NULL, 0);
+  memset(kp, 0, sizeof *kp);
+  kp->valid = true;
+  kp->initiator = initiator;
+  kp->confirmed = initiator;
+  memcpy(kp->send_key, initiator ? t1 : t2, 32);
+  memcpy(kp->recv_key, initiator ? t2 : t1, 32);
+  kp->local_index = local;
+  kp->remote_index = remote;
+  kp->birth_ns = t;
+  wipe(t1, 32);
+  wipe(t2, 32);
+}
+
+static void send_data(wg_dev_t *d, wg_peer_t *p, const uint8_t *ip, size_t n);
+
+static void flush_staged(wg_dev_t *d, wg_peer_t *p)
+{
+  unsigned n = p->nstaged;
+
+  p->nstaged = 0;
+  for (unsigned i = 0; i < n; i++) {
+    send_data(d, p, p->staged[i], p->staged_len[i]);
+    free(p->staged[i]);
+  }
+}
+
+static void consume_initiation(wg_dev_t *d, uint32_t from, uint16_t port, const uint8_t *msg)
+{
+  uint8_t    ck[32], h[32], k[32], dh[32], spub[32], ts[12], tau[32];
+  uint8_t    out[RESPONSE_LEN], epriv[32], epub[32], empty[16];
+  wg_peer_t *p = NULL;
+  uint64_t   t = now(d);
+
+  memcpy(ck, ck0, 32);
+  hash2(h, h0, 32, d->pub, 32);
+  wg_kdf(ck, NULL, NULL, ck, msg + 8, 32);
+  mix_hash(h, msg + 8, 32);
+  wg_x25519(dh, d->priv, msg + 8);
+  wg_kdf(ck, k, NULL, ck, dh, 32);
+  if (!wg_aead_open(spub, k, 0, msg + 40, 48, h, 32))
+    goto drop;
+  mix_hash(h, msg + 40, 48);
+  for (unsigned i = 0; i < WG_PEERS && p == NULL; i++)
+    if (d->peers[i].used && wg_equal(d->peers[i].pub, spub, 32))
+      p = &d->peers[i];
+  if (p == NULL)
+    goto drop;
+  wg_kdf(ck, k, NULL, ck, p->ss, 32);
+  if (!wg_aead_open(ts, k, 0, msg + 88, 28, h, 32))
+    goto drop;
+  mix_hash(h, msg + 88, 28);
+  /* 5.1's replay and flood rules: a timestamp greater than any before,
+   * and no more than 50 a second. */
+  if (memcmp(ts, p->last_tai, 12) <= 0 ||
+      (p->last_init_rx_ns != 0 && t - p->last_init_rx_ns < INITIATIONS_GAP))
+    goto drop;
+  memcpy(p->last_tai, ts, 12);
+  p->last_init_rx_ns = t;
+  p->ep_addr = from;
+  p->ep_port = port;
+  p->last_rx_ns = t;
+
+  /* The response (5.4.3). */
+  memset(out, 0, sizeof out);
+  (void)d->ops->random(d->ctx, epriv, 32);
+  wg_clamp(epriv);
+  wg_x25519_public(epub, epriv);
+  wg_kdf(ck, NULL, NULL, ck, epub, 32);
+  mix_hash(h, epub, 32);
+  wg_x25519(dh, epriv, msg + 8);
+  wg_kdf(ck, NULL, NULL, ck, dh, 32);
+  wg_x25519(dh, epriv, p->pub);
+  wg_kdf(ck, NULL, NULL, ck, dh, 32);
+  wg_kdf(ck, tau, k, ck, p->psk, 32);
+  mix_hash(h, tau, 32);
+  wg_aead_seal(empty, k, 0, NULL, 0, h, 32);
+  mix_hash(h, empty, 16);
+  out[0] = MSG_RESPONSE;
+  {
+    uint32_t local = new_index(d);
+    put32le(out + 4, local);
+    memcpy(out + 8, msg + 4, 4);
+    memcpy(out + 12, epub, 32);
+    memcpy(out + 44, empty, 16);
+    add_macs(d, p, out, RESPONSE_LEN);
+    /* The new keys wait as next until the initiator uses them (5.4.6). */
+    keypair_from(&p->next, ck, false, local, get32le(msg + 4), t);
+  }
+  p->hs_state = 0;
+  send_to(d, p, out, RESPONSE_LEN);
+  p->handshakes++;
+  say(d, "WireGuard: answered a handshake from %u.%u.%u.%u:%u", from >> 24, from >> 16 & 255,
+      from >> 8 & 255, from & 255, port);
+drop:
+  wipe(ck, 32); wipe(h, 32); wipe(k, 32); wipe(dh, 32); wipe(tau, 32); wipe(epriv, 32);
+}
+
+static void consume_response(wg_dev_t *d, uint32_t from, uint16_t port, const uint8_t *msg)
+{
+  uint32_t   idx = get32le(msg + 8);
+  wg_peer_t *p = NULL;
+  uint8_t    ck[32], h[32], k[32], dh[32], tau[32];
+  uint64_t   t = now(d);
+
+  for (unsigned i = 0; i < WG_PEERS && p == NULL; i++)
+    if (d->peers[i].used && d->peers[i].hs_state == 1 && d->peers[i].hs_local == idx)
+      p = &d->peers[i];
+  if (p == NULL)
+    return;
+  memcpy(ck, p->hs_ck, 32);
+  memcpy(h, p->hs_h, 32);
+  wg_kdf(ck, NULL, NULL, ck, msg + 12, 32);
+  mix_hash(h, msg + 12, 32);
+  wg_x25519(dh, p->hs_epriv, msg + 12);
+  wg_kdf(ck, NULL, NULL, ck, dh, 32);
+  wg_x25519(dh, d->priv, msg + 12);
+  wg_kdf(ck, NULL, NULL, ck, dh, 32);
+  wg_kdf(ck, tau, k, ck, p->psk, 32);
+  mix_hash(h, tau, 32);
+  if (!wg_aead_open(tau, k, 0, msg + 44, 16, h, 32))       /* nothing comes out */
+    goto drop;
+  p->prev = p->cur;
+  keypair_from(&p->cur, ck, true, idx, get32le(msg + 4), t);
+  memset(&p->next, 0, sizeof p->next);
+  p->hs_state = 0;
+  wipe(p->hs_epriv, 32);
+  p->attempt_ns = 0;
+  p->want_handshake = false;
+  p->handshake_ns = t;
+  p->handshake_unix = d->ops->unix_ns(d->ctx) / NS;
+  p->handshakes++;
+  p->ep_addr = from;
+  p->ep_port = port;
+  p->last_rx_ns = t;
+  say(d, "WireGuard: handshake done with %u.%u.%u.%u:%u", from >> 24, from >> 16 & 255,
+      from >> 8 & 255, from & 255, port);
+  /* What waited goes now; with nothing waiting, a keepalive, so the
+   * responder may use its keys (6.2's "confirmation"). */
+  if (p->nstaged > 0)
+    flush_staged(d, p);
+  else
+    send_data(d, p, NULL, 0);
+drop:
+  wipe(ck, 32); wipe(h, 32); wipe(k, 32); wipe(dh, 32); wipe(tau, 32);
+}
+
+static void consume_cookie(wg_dev_t *d, const uint8_t *msg)
+{
+  uint32_t idx = get32le(msg + 4);
+
+  for (unsigned i = 0; i < WG_PEERS; i++) {
+    wg_peer_t *p = &d->peers[i];
+    if (!p->used)
+      continue;
+    if ((p->hs_state == 1 && p->hs_local == idx) ||
+        (p->next.valid && p->next.local_index == idx)) {
+      uint8_t cookie[16];
+      if (wg_xaead_open(cookie, p->cookie_key, msg + 8, msg + 32, 32, p->last_mac1, 16)) {
+        memcpy(p->cookie, cookie, 16);
+        p->cookie_ns = now(d);
+        p->have_cookie = true;
+        say(d, "WireGuard: the peer is under load and sent a cookie");
+      }
+      return;
+    }
+  }
+}
+
+/* --- transport data (5.4.6) ------------------------------------------------ */
+
+static bool usable(const wg_dev_t *d, const wg_keypair_t *kp)
+{
+  return kp->valid && kp->confirmed && now(d) - kp->birth_ns < REJECT_AFTER_TIME &&
+         kp->send_counter < REJECT_AFTER_MESSAGES;
+}
+
+static void send_data(wg_dev_t *d, wg_peer_t *p, const uint8_t *ip, size_t n)
+{
+  uint8_t       msg[DATA_HDR + WG_MAX_PACKET + 16 + 16];
+  uint8_t       plain[WG_MAX_PACKET + 16];
+  size_t        padded = (n + 15) & ~(size_t)15;
+  wg_keypair_t *kp = &p->cur;
+  uint64_t      t = now(d);
+
+  if (n > WG_MAX_PACKET)
+    return;
+  if (!usable(d, kp)) {
+    if (n > 0) {                          /* stage it and ask for keys */
+      uint8_t *copy = malloc(n);
+      if (copy != NULL) {
+        if (p->nstaged == WG_STAGED) {
+          free(p->staged[0]);
+          memmove(p->staged, p->staged + 1, (WG_STAGED - 1) * sizeof p->staged[0]);
+          memmove(p->staged_len, p->staged_len + 1, (WG_STAGED - 1) * sizeof p->staged_len[0]);
+          p->nstaged--;
+        }
+        memcpy(copy, ip, n);
+        p->staged[p->nstaged] = copy;
+        p->staged_len[p->nstaged++] = (uint16_t)n;
+      }
+    }
+    want_handshake(d, p);
+    return;
+  }
+  if (padded > WG_MAX_PACKET)
+    padded = n;
+  memset(plain, 0, padded);
+  if (n > 0)
+    memcpy(plain, ip, n);
+  msg[0] = MSG_DATA;
+  msg[1] = msg[2] = msg[3] = 0;
+  put32le(msg + 4, kp->remote_index);
+  put64le(msg + 8, kp->send_counter);
+  wg_aead_seal(msg + DATA_HDR, kp->send_key, kp->send_counter, plain, padded, NULL, 0);
+  kp->send_counter++;
+  send_to(d, p, msg, DATA_HDR + padded + 16);
+  if (n > 0) {
+    p->tx_bytes += n;
+    p->last_data_tx_ns = t;
+  }
+  /* 6.2: the initiator rekeys after Rekey-After-Time or -Messages. */
+  if (kp->initiator && (t - kp->birth_ns >= REKEY_AFTER_TIME ||
+                        kp->send_counter >= REKEY_AFTER_MESSAGES))
+    want_handshake(d, p);
+}
+
+/* RFC 6479: whether counter c is new, and if take, mark it seen. */
+static bool replay_ok(wg_keypair_t *kp, uint64_t c, bool take)
+{
+  const unsigned bits = WG_WINDOW, words = WG_WINDOW / 32;
+
+  if (c >= REJECT_AFTER_MESSAGES)
+    return false;
+  if (c + 1 > kp->recv_max) {
+    if (take) {
+      uint64_t first = kp->recv_max == 0 ? 0 : (kp->recv_max - 1) / 32, last = c / 32;
+      uint64_t n = kp->recv_max == 0 ? words : last - first;
+      if (n > words)
+        n = words;
+      for (uint64_t i = 1; i <= n; i++)
+        kp->bitmap[(first + i) % words] = 0;
+      kp->recv_max = c + 1;
+    }
+  } else if (kp->recv_max - c > bits - 32)
+    return false;
+  if ((kp->bitmap[(c / 32) % words] >> (c % 32) & 1u) != 0)
+    return false;
+  if (take)
+    kp->bitmap[(c / 32) % words] |= 1u << (c % 32);
+  return true;
+}
+
+static void consume_data(wg_dev_t *d, uint32_t from, uint16_t port, uint8_t *msg, size_t n)
+{
+  uint32_t      idx = get32le(msg + 4);
+  uint64_t      c = get64le(msg + 8), t = now(d);
+  wg_peer_t    *p = NULL;
+  wg_keypair_t *kp = NULL;
+  uint8_t      *plain = msg + DATA_HDR;
+  size_t        plen = n - DATA_HDR - 16;
+
+  for (unsigned i = 0; i < WG_PEERS && p == NULL; i++) {
+    wg_peer_t *q = &d->peers[i];
+    if (!q->used)
+      continue;
+    if (q->cur.valid && q->cur.local_index == idx)
+      kp = &q->cur;
+    else if (q->prev.valid && q->prev.local_index == idx)
+      kp = &q->prev;
+    else if (q->next.valid && q->next.local_index == idx)
+      kp = &q->next;
+    if (kp != NULL)
+      p = q;
+  }
+  if (p == NULL || t - kp->birth_ns >= REJECT_AFTER_TIME || !replay_ok(kp, c, false) ||
+      !wg_aead_open(plain, kp->recv_key, c, msg + DATA_HDR, n - DATA_HDR, NULL, 0) ||
+      !replay_ok(kp, c, true)) {
+    d->rx_dropped++;
+    return;
+  }
+  if (kp == &p->next) {                   /* the initiator has used our keys: confirmed */
+    p->prev = p->cur;
+    p->cur = p->next;
+    p->cur.confirmed = true;
+    memset(&p->next, 0, sizeof p->next);
+    kp = &p->cur;
+    p->handshake_ns = t;
+    p->handshake_unix = d->ops->unix_ns(d->ctx) / NS;
+    p->attempt_ns = 0;
+    if (p->nstaged > 0)
+      flush_staged(d, p);
+  }
+  p->ep_addr = from;                      /* roaming (5.1) */
+  p->ep_port = port;
+  p->last_rx_ns = t;
+  /* 6.2: the initiator's keys about to be too old to receive with. */
+  if (kp->initiator && t - kp->birth_ns >= REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT)
+    want_handshake(d, p);
+  if (plen == 0)
+    return;                               /* a keepalive */
+  if (plen < 20 || (plain[0] >> 4) != 4) {
+    d->rx_dropped++;
+    return;
+  }
+  {
+    size_t     len = (size_t)plain[2] << 8 | plain[3];
+    wg_peer_t *owner;
+    if (len < 20 || len > plen) {
+      d->rx_dropped++;
+      return;
+    }
+    owner = wg_route(d, get32be(plain + 12));
+    if (owner != p) {                     /* cryptokey routing: not its address */
+      d->rx_dropped++;
+      return;
+    }
+    p->rx_bytes += len;
+    p->last_data_rx_ns = t;
+    d->ops->deliver(d->ctx, plain, len);
+  }
+}
+
+/* --- in and out ------------------------------------------------------------- */
+
+void wg_rx(wg_dev_t *d, uint32_t addr, uint16_t port, uint8_t *p, size_t n)
+{
+  if (n < 4 || p[1] != 0 || p[2] != 0 || p[3] != 0) {
+    d->rx_errors++;
+    return;
+  }
+  switch (p[0]) {
+  case MSG_INIT:
+    if (n == INIT_LEN && mac1_ok(d, p, n))
+      consume_initiation(d, addr, port, p);
+    else
+      d->rx_errors++;
+    break;
+  case MSG_RESPONSE:
+    if (n == RESPONSE_LEN && mac1_ok(d, p, n))
+      consume_response(d, addr, port, p);
+    else
+      d->rx_errors++;
+    break;
+  case MSG_COOKIE:
+    if (n == COOKIE_LEN)
+      consume_cookie(d, p);
+    break;
+  case MSG_DATA:
+    if (n >= DATA_HDR + 16)
+      consume_data(d, addr, port, p, n);
+    else
+      d->rx_errors++;
+    break;
+  default:
+    d->rx_errors++;
+    break;
+  }
+}
+
+void wg_tx(wg_dev_t *d, const uint8_t *ip, size_t n)
+{
+  wg_peer_t *p;
+
+  if (n < 20 || (ip[0] >> 4) != 4) {
+    d->tx_errors++;
+    return;
+  }
+  p = wg_route(d, get32be(ip + 16));
+  if (p == NULL || p->ep_addr == 0) {
+    d->tx_errors++;
+    return;
+  }
+  send_data(d, p, ip, n);
+}
+
+/* 6.2 to 6.5. */
+void wg_timers(wg_dev_t *d)
+{
+  uint64_t t = now(d);
+
+  for (unsigned i = 0; i < WG_PEERS; i++) {
+    wg_peer_t *p = &d->peers[i];
+    if (!p->used)
+      continue;
+    /* An initiation not answered: again after Rekey-Timeout, until
+     * Rekey-Attempt-Time has passed; then what waited is dropped. */
+    if (p->hs_state == 1 && t - p->init_sent_ns >= REKEY_TIMEOUT) {
+      if (t - p->attempt_ns >= REKEY_ATTEMPT_TIME) {
+        p->hs_state = 0;
+        p->attempt_ns = 0;
+        p->want_handshake = false;
+        drop_staged(p);
+        say(d, "WireGuard: no answer from the peer for 90 s: giving up for now");
+      } else
+        send_initiation(d, p);
+    } else if (p->want_handshake && p->hs_state != 1 && t - p->init_sent_ns >= REKEY_TIMEOUT)
+      send_initiation(d, p);
+    /* Data received and nothing sent back for Keepalive-Timeout: a keepalive. */
+    if (p->last_data_rx_ns > p->last_tx_ns && t - p->last_data_rx_ns >= KEEPALIVE_TIMEOUT &&
+        usable(d, &p->cur))
+      send_data(d, p, NULL, 0);
+    /* Data sent and nothing heard for Keepalive-Timeout + Rekey-Timeout:
+     * a new handshake. */
+    if (p->last_data_tx_ns > p->last_rx_ns &&
+        t - p->last_data_tx_ns >= KEEPALIVE_TIMEOUT + REKEY_TIMEOUT && p->hs_state != 1 &&
+        t - p->init_sent_ns >= REKEY_TIMEOUT) {
+      p->last_rx_ns = t;                  /* once for this silence */
+      send_initiation(d, p);
+    }
+    /* Persistent keepalive. */
+    if (p->keepalive != 0 && p->ep_addr != 0 &&
+        (p->last_tx_ns == 0 || t - p->last_tx_ns >= (uint64_t)p->keepalive * NS)) {
+      if (usable(d, &p->cur))
+        send_data(d, p, NULL, 0);
+      else
+        want_handshake(d, p);
+    }
+    /* Keys older than three times Reject-After-Time are forgotten. */
+    if (p->cur.valid && t - p->cur.birth_ns >= 3 * REJECT_AFTER_TIME) {
+      wipe(&p->cur, sizeof p->cur);
+      wipe(&p->prev, sizeof p->prev);
+      wipe(&p->next, sizeof p->next);
+    }
+    if (p->next.valid && t - p->next.birth_ns >= REJECT_AFTER_TIME)
+      wipe(&p->next, sizeof p->next);
+  }
+}
