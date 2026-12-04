@@ -1,0 +1,627 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* fmtzip.c: ZIP, read and written by ArchiveFS itself, from PKWARE's
+ * APPNOTE.TXT (6.3.10): the end of central directory record (4.3.16), the
+ * Zip64 locator and record (4.3.14, 4.3.15), the central directory
+ * headers (4.3.12), local headers (4.3.7), the Zip64 extra field
+ * (4.5.3) and the extended timestamp (0x5455, 4.6.x "third party
+ * mappings").
+ *
+ * RISC OS's types: the extra field SparkFS and !Zip write (APPNOTE 4.6.x
+ * lists 0x4341 as "Acorn/SparkFS"): ID 0x4341 ("AC"), 20 bytes: "ARC0",
+ * the load address, the exec address, the attributes, and a word of 0.
+ * Seen in the 32-bit tree's own ZIPs (SystemRes.Fonts.Portrhouse.Standard
+ * .Masters, FileSys.CDFS.CDFS.Doc.TestISOs.zip: "AC" 14 00 "ARC0" ...).
+ *
+ * Read: stored (0), deflate (8, zlib), bzip2 (12), LZMA (14), zstd (93),
+ * xz (95).  Written: every entry again, those not changed copied packed
+ * as they were (whatever their method), new or changed ones deflated (or
+ * stored if that is smaller), each with the RISC OS extra field. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "archivefs.h"
+#include "entries.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "time.h"
+
+#include "bzlib.h"
+#include "lzma.h"
+#include "zlib.h"
+#include "zstd.h"
+
+#define SIG_LOCAL   0x04034B50u
+#define SIG_CENTRAL 0x02014B50u
+#define SIG_END     0x06054B50u
+#define SIG_END64   0x06064B50u
+#define SIG_LOC64   0x07064B50u
+
+#define EXTRA_ZIP64  0x0001u
+#define EXTRA_TIME   0x5455u
+#define EXTRA_RISCOS 0x4341u
+#define ARC0         0x30435241u          /* "ARC0" */
+
+/* What a ZIP entry carries that the node does not. */
+typedef struct {
+  uint16_t flags, needed, made_by;
+  uint16_t dos_time, dos_date;
+  uint32_t external;
+} zip_entry_t;
+
+static uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t get32(const uint8_t *p) { return (uint32_t)get16(p) | (uint32_t)get16(p + 2) << 16; }
+static uint64_t get64(const uint8_t *p) { return (uint64_t)get32(p) | (uint64_t)get32(p + 4) << 32; }
+static void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put32(uint8_t *p, uint32_t v) { put16(p, v); put16(p + 2, v >> 16); }
+
+static bool zip_probe(const uint8_t *head, size_t n, uint64_t extent)
+{
+  (void)extent;
+  if (n >= 4 && (get32(head) == SIG_LOCAL || get32(head) == SIG_END))
+    return true;
+  return false;
+}
+
+/* --- dates ----------------------------------------------------------------- */
+
+static int64_t from_dos(uint16_t date, uint16_t t)
+{
+  struct tm tm;
+
+  memset(&tm, 0, sizeof tm);
+  tm.tm_year = ((date >> 9) & 0x7F) + 80;
+  tm.tm_mon = ((date >> 5) & 0x0F) - 1;
+  tm.tm_mday = date & 0x1F;
+  tm.tm_hour = (t >> 11) & 0x1F;
+  tm.tm_min = (t >> 5) & 0x3F;
+  tm.tm_sec = (t & 0x1F) * 2;
+  if (tm.tm_mon < 0 || tm.tm_mday == 0)
+    return 315532800;                    /* 1980 */
+  return (int64_t)timegm(&tm);
+}
+
+static void to_dos(int64_t when, uint16_t *date, uint16_t *t)
+{
+  struct tm tm;
+  time_t    w = (time_t)when;
+
+  if (when < 315532800)
+    w = 315532800;
+  gmtime_r(&w, &tm);
+  *date = (uint16_t)(((tm.tm_year - 80) << 9) | ((tm.tm_mon + 1) << 5) | tm.tm_mday);
+  *t = (uint16_t)((tm.tm_hour << 11) | (tm.tm_min << 5) | (tm.tm_sec / 2));
+}
+
+/* --- reading the catalogue -------------------------------------------------- */
+
+/* The leaf's ",xxx" typed-name suffix (our Unix side's): the type, and
+ * the suffix cut off; -1 if there is none. */
+static int typed_suffix(char *leaf)
+{
+  size_t len = strlen(leaf);
+  int    type = 0;
+
+  if (len < 5 || leaf[len - 4] != ',')
+    return -1;
+  for (size_t i = len - 3; i < len; i++) {
+    int c = leaf[i], d;
+    if (c >= '0' && c <= '9') d = c - '0';
+    else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+    else return -1;
+    type = type * 16 + d;
+  }
+  leaf[len - 4] = 0;
+  return type;
+}
+
+static _kernel_oserror *find_end(afs_image_t *img, uint64_t *cd_at, uint64_t *cd_size,
+                                 uint64_t *count)
+{
+  uint8_t         *tail;
+  size_t           n = img->extent < 65557 ? (size_t)img->extent : 65557;
+  uint64_t         base = img->extent - n;
+  _kernel_oserror *e;
+  long             i;
+
+  if (n < 22)
+    return afs_error_corrupt();
+  if ((tail = malloc(n)) == NULL)
+    return afs_error_memory();
+  if ((e = afs_read(img, base, tail, n)) != NULL) {
+    free(tail);
+    return e;
+  }
+  for (i = (long)n - 22; i >= 0 && get32(tail + i) != SIG_END; i--)
+    ;
+  if (i < 0) {
+    free(tail);
+    return afs_error_corrupt();
+  }
+  *count = get16(tail + i + 10);
+  *cd_size = get32(tail + i + 12);
+  *cd_at = get32(tail + i + 16);
+  /* Zip64: the locator just before the end record. */
+  if (i >= 20 && get32(tail + i - 20) == SIG_LOC64) {
+    uint8_t  rec[56];
+    uint64_t at = get64(tail + i - 20 + 8);
+    if ((e = afs_read(img, at, rec, sizeof rec)) == NULL && get32(rec) == SIG_END64) {
+      *count = get64(rec + 32);
+      *cd_size = get64(rec + 40);
+      *cd_at = get64(rec + 48);
+    }
+  }
+  free(tail);
+  return NULL;
+}
+
+static _kernel_oserror *zip_load(afs_image_t *img)
+{
+  uint64_t         cd_at = 0, cd_size = 0, count = 0, at = 0;
+  uint8_t         *cd;
+  _kernel_oserror *e;
+
+  if (img->extent == 0)
+    return NULL;                          /* a new, empty one */
+  if ((e = find_end(img, &cd_at, &cd_size, &count)) != NULL)
+    return e;
+  if (cd_at + cd_size > img->extent)
+    return afs_error_corrupt();
+  if ((cd = malloc(cd_size + 1)) == NULL)
+    return afs_error_memory();
+  if ((e = afs_read(img, cd_at, cd, cd_size)) != NULL) {
+    free(cd);
+    return e;
+  }
+  for (uint64_t i = 0; i < count && e == NULL; i++) {
+    uint32_t     nlen, xlen, clen;
+    uint64_t     csize, usize, offset;
+    char         name[1024];
+    afs_node_t  *node;
+    zip_entry_t *z;
+    bool         riscos = false, dir;
+    uint32_t     load = 0, exec = 0, attr = 0;
+    int64_t      mtime = -1;
+    const uint8_t *h = cd + at, *x;
+
+    if (at + 46 > cd_size || get32(h) != SIG_CENTRAL) {
+      e = afs_error_corrupt();
+      break;
+    }
+    nlen = get16(h + 28);
+    xlen = get16(h + 30);
+    clen = get16(h + 32);
+    if (at + 46 + nlen + xlen + clen > cd_size) {
+      e = afs_error_corrupt();
+      break;
+    }
+    csize = get32(h + 20);
+    usize = get32(h + 24);
+    offset = get32(h + 42);
+    for (x = h + 46 + nlen; x + 4 <= h + 46 + nlen + xlen; x += 4 + get16(x + 2)) {
+      uint32_t id = get16(x), len = get16(x + 2);
+      const uint8_t *d = x + 4, *end = x + 4 + len;
+      if (end > h + 46 + nlen + xlen)
+        break;
+      if (id == EXTRA_ZIP64) {
+        if (usize == 0xFFFFFFFFu && d + 8 <= end) { usize = get64(d); d += 8; }
+        if (csize == 0xFFFFFFFFu && d + 8 <= end) { csize = get64(d); d += 8; }
+        if (offset == 0xFFFFFFFFu && d + 8 <= end) { offset = get64(d); d += 8; }
+      } else if (id == EXTRA_RISCOS && len >= 16 && get32(d) == ARC0) {
+        riscos = true;
+        load = get32(d + 4);
+        exec = get32(d + 8);
+        attr = get32(d + 12);
+      } else if (id == EXTRA_TIME && len >= 5 && (d[0] & 1))
+        mtime = (int64_t)(int32_t)get32(d + 1);
+    }
+    if (nlen >= sizeof name)
+      nlen = sizeof name - 1;
+    memcpy(name, h + 46, nlen);
+    name[nlen] = 0;
+    for (char *p = name; *p != 0; p++)
+      if (*p == '\\')
+        *p = '/';                        /* DOS tools' separators */
+    dir = nlen > 0 && name[nlen - 1] == '/';
+    if ((node = afs_add_path(img, name, dir ? AFS_DIR : AFS_FILE)) == NULL) {
+      e = afs_error_memory();
+      break;
+    }
+    if (node == &img->root) {
+      at += 46 + nlen + xlen + clen;
+      continue;
+    }
+    if (node->kind == AFS_FILE) {
+      int type = typed_suffix(node->name);
+      node->size = usize;
+      node->csize = csize;
+      node->offset = offset;
+      node->method = get16(h + 10);
+      node->crc = get32(h + 16);
+      node->index = i;
+      if (riscos) {
+        node->load = load;
+        node->exec = exec;
+      } else {
+        if (mtime < 0)
+          mtime = from_dos(get16(h + 14), get16(h + 12));
+        afs_stamp(node, type >= 0 ? (uint32_t)type : afs_type_from_name(node->name), mtime);
+      }
+      node->attr = riscos ? (attr & 0xFFu) : AFS_ATTR_FILE;
+      if ((z = calloc(1, sizeof *z)) == NULL) {
+        e = afs_error_memory();
+        break;
+      }
+      z->flags = get16(h + 8);
+      z->needed = get16(h + 6);
+      z->made_by = get16(h + 4);
+      z->dos_time = get16(h + 12);
+      z->dos_date = get16(h + 14);
+      z->external = get32(h + 38);
+      free(node->priv);
+      node->priv = z;
+    } else if (riscos) {
+      node->load = load;
+      node->exec = exec;
+      node->attr = attr & 0xFFu;
+    } else {
+      if (mtime < 0)
+        mtime = from_dos(get16(h + 14), get16(h + 12));
+      afs_stamp(node, 0x1000, mtime);
+      node->load = 0xFFFFFD00u | (node->load & 0xFFu);
+    }
+    at += 46 + nlen + xlen + clen;
+  }
+  free(cd);
+  return e;
+}
+
+/* --- reading a file --------------------------------------------------------- */
+
+static _kernel_oserror *data_at(afs_image_t *img, afs_node_t *n, uint64_t *at)
+{
+  uint8_t          h[30];
+  _kernel_oserror *e;
+
+  if ((e = afs_read(img, n->offset, h, sizeof h)) != NULL)
+    return e;
+  if (get32(h) != SIG_LOCAL)
+    return afs_error_corrupt();
+  *at = n->offset + 30 + get16(h + 26) + get16(h + 28);
+  return NULL;
+}
+
+static _kernel_oserror *unpack(uint32_t method, const uint8_t *in, uint64_t csize,
+                               uint8_t *out, uint64_t size)
+{
+  switch (method) {
+  case 0:
+    if (csize != size)
+      return afs_error_corrupt();
+    memcpy(out, in, (size_t)size);
+    return NULL;
+  case 8: {
+    z_stream z;
+    int      r;
+    memset(&z, 0, sizeof z);
+    if (inflateInit2(&z, -15) != Z_OK)
+      return afs_error_memory();
+    z.next_in = (Bytef *)(uintptr_t)in;
+    z.avail_in = (uInt)csize;
+    z.next_out = out;
+    z.avail_out = (uInt)size;
+    r = inflate(&z, Z_FINISH);
+    inflateEnd(&z);
+    return (r == Z_STREAM_END || (r == Z_BUF_ERROR && z.avail_out == 0 && size == 0)) &&
+           z.total_out == size ? NULL : afs_error_corrupt();
+  }
+  case 12: {
+    unsigned int got = (unsigned int)size;
+    int r = BZ2_bzBuffToBuffDecompress((char *)out, &got, (char *)(uintptr_t)in,
+                                       (unsigned int)csize, 0, 0);
+    return r == BZ_OK && got == size ? NULL : afs_error_corrupt();
+  }
+  case 14: {
+    /* APPNOTE 5.8.8: version (2), properties' size (2), properties, then
+     * LZMA's raw stream: given to liblzma as an .lzma ("alone") stream,
+     * the five property bytes then the length. */
+    lzma_stream s = LZMA_STREAM_INIT;
+    uint8_t     alone[13];
+    lzma_ret    r;
+    uint32_t    psize;
+    if (csize < 4 || (psize = get16(in + 2)) != 5 || csize < 4 + psize)
+      return afs_error_corrupt();
+    memcpy(alone, in + 4, 5);
+    for (int i = 0; i < 8; i++)
+      alone[5 + i] = (uint8_t)(size >> (8 * i));
+    if (lzma_alone_decoder(&s, UINT64_MAX) != LZMA_OK)
+      return afs_error_memory();
+    s.next_in = alone;
+    s.avail_in = sizeof alone;
+    s.next_out = out;
+    s.avail_out = (size_t)size;
+    r = lzma_code(&s, LZMA_RUN);
+    if (r == LZMA_OK) {
+      s.next_in = in + 4 + psize;
+      s.avail_in = (size_t)(csize - 4 - psize);
+      r = lzma_code(&s, LZMA_FINISH);
+    }
+    lzma_end(&s);
+    return (r == LZMA_STREAM_END || r == LZMA_OK) && s.avail_out == 0 ? NULL
+                                                                      : afs_error_corrupt();
+  }
+  case 93: {
+    size_t r = ZSTD_decompress(out, (size_t)size, in, (size_t)csize);
+    return !ZSTD_isError(r) && r == size ? NULL : afs_error_corrupt();
+  }
+  case 95: {
+    uint64_t memlimit = UINT64_MAX;
+    size_t   in_pos = 0, out_pos = 0;
+    lzma_ret r = lzma_stream_buffer_decode(&memlimit, 0, NULL, in, &in_pos, (size_t)csize,
+                                           out, &out_pos, (size_t)size);
+    return r == LZMA_OK && out_pos == size ? NULL : afs_error_corrupt();
+  }
+  default:
+    return afs_error_method();
+  }
+}
+
+static _kernel_oserror e_encrypted = { 0xA8, "This file is encrypted: ArchiveFS cannot open it" };
+
+static _kernel_oserror *zip_extract(afs_image_t *img, afs_node_t *n, uint8_t *to)
+{
+  uint64_t         at;
+  uint8_t         *packed;
+  _kernel_oserror *e;
+  zip_entry_t     *z = n->priv;
+
+  if (z != NULL && (z->flags & 1u))
+    return &e_encrypted;
+  if ((e = data_at(img, n, &at)) != NULL)
+    return e;
+  if (n->method == 0)
+    e = afs_read(img, at, to, (size_t)n->size);
+  else {
+    if ((packed = malloc(n->csize != 0 ? (size_t)n->csize : 1)) == NULL)
+      return afs_error_memory();
+    if ((e = afs_read(img, at, packed, (size_t)n->csize)) == NULL)
+      e = unpack(n->method, packed, n->csize, to, n->size);
+    free(packed);
+  }
+  if (e == NULL && crc32(0, to, (uInt)n->size) != n->crc)
+    e = afs_error_corrupt();
+  return e;
+}
+
+/* --- writing ---------------------------------------------------------------- */
+
+typedef struct {
+  afs_image_t *img;
+  afs_sink_t  *out;
+  afs_sink_t  *cd;                       /* the central directory, built beside */
+  uint64_t     count;
+} save_t;
+
+static _kernel_oserror *put_entry(save_t *s, afs_node_t *n)
+{
+  char             name[1024];
+  uint8_t          h[46], x[24];
+  uint8_t         *packed = NULL, *data = NULL;
+  size_t           len = 0;
+  uint64_t         csize = 0, offset = afs_sink_offset(s->out);
+  uint32_t         method = 0, crc = 0, flags = 0, needed = 20;
+  uint16_t         date, t;
+  _kernel_oserror *e = NULL;
+  bool             copy = n->kind == AFS_FILE && !n->modified && n->priv != NULL;
+  zip_entry_t     *z = n->priv;
+
+  afs_archive_path(n, true, name, sizeof name);
+  if (copy) {
+    uint64_t at;
+    if ((e = data_at(s->img, n, &at)) != NULL)
+      return e;
+    csize = n->csize;
+    if ((packed = malloc(csize != 0 ? (size_t)csize : 1)) == NULL)
+      return afs_error_memory();
+    if ((e = afs_read(s->img, at, packed, (size_t)csize)) != NULL) {
+      free(packed);
+      return e;
+    }
+    method = n->method;
+    crc = n->crc;
+    flags = z->flags & ~(1u << 3);        /* sizes are in the header now */
+    needed = z->needed;
+  } else if (n->kind == AFS_FILE) {
+    if ((e = afs_node_data(s->img, n, &data, &len)) != NULL)
+      return e;
+    crc = (uint32_t)crc32(0, data, (uInt)len);
+    {
+      uLong bound = compressBound((uLong)len);
+      z_stream zs;
+      if ((packed = malloc(bound + 16)) == NULL) {
+        free(data);
+        return afs_error_memory();
+      }
+      memset(&zs, 0, sizeof zs);
+      if (len >= 64 && deflateInit2(&zs, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) == Z_OK) {
+        zs.next_in = data;
+        zs.avail_in = (uInt)len;
+        zs.next_out = packed;
+        zs.avail_out = (uInt)(bound + 16);
+        if (deflate(&zs, Z_FINISH) == Z_STREAM_END && zs.total_out < len) {
+          method = 8;
+          csize = zs.total_out;
+        }
+        deflateEnd(&zs);
+      }
+      if (method == 0) {
+        memcpy(packed, data, len);
+        csize = len;
+      }
+    }
+    free(data);
+  }
+  if (offset > 0xFFFFFFFEu || csize > 0xFFFFFFFEu || n->size > 0xFFFFFFFEu) {
+    free(packed);
+    return afs_error_memory();            /* Zip64 is read, not written */
+  }
+  {
+    int64_t when = afs_unix_time(n);
+    if (when != 0)
+      to_dos(when, &date, &t);
+    else if (z != NULL) {
+      date = z->dos_date;
+      t = z->dos_time;
+    } else
+      to_dos(time(NULL), &date, &t);
+  }
+  /* RISC OS's extra field. */
+  put16(x, EXTRA_RISCOS);
+  put16(x + 2, 20);
+  put32(x + 4, ARC0);
+  put32(x + 8, n->load);
+  put32(x + 12, n->exec);
+  put32(x + 16, n->attr);
+  put32(x + 20, 0);
+
+  /* The local header. */
+  memset(h, 0, sizeof h);
+  put32(h, SIG_LOCAL);
+  put16(h + 4, needed);
+  put16(h + 6, flags);
+  put16(h + 8, method);
+  put16(h + 10, t);
+  put16(h + 12, date);
+  put32(h + 14, crc);
+  put32(h + 18, (uint32_t)csize);
+  put32(h + 22, n->kind == AFS_FILE ? (uint32_t)n->size : 0);
+  put16(h + 26, (uint32_t)strlen(name));
+  put16(h + 28, sizeof x);
+  if ((e = afs_sink_write(s->out, h, 30)) == NULL &&
+      (e = afs_sink_write(s->out, name, strlen(name))) == NULL &&
+      (e = afs_sink_write(s->out, x, sizeof x)) == NULL && csize != 0)
+    e = afs_sink_write(s->out, packed, (size_t)csize);
+  free(packed);
+  if (e != NULL)
+    return e;
+
+  /* Its central directory header: made by Unix (3), 6.3, so unzip gives
+   * Unix permissions from the external attributes. */
+  memset(h, 0, sizeof h);
+  put32(h, SIG_CENTRAL);
+  put16(h + 4, (3u << 8) | 63u);
+  put16(h + 6, needed);
+  put16(h + 8, flags);
+  put16(h + 10, method);
+  put16(h + 12, t);
+  put16(h + 14, date);
+  put32(h + 16, crc);
+  put32(h + 20, (uint32_t)csize);
+  put32(h + 24, n->kind == AFS_FILE ? (uint32_t)n->size : 0);
+  put16(h + 28, (uint32_t)strlen(name));
+  put16(h + 30, sizeof x);
+  {
+    /* RISC OS attributes to Unix permissions: owner r/w (bits 0, 1),
+     * public r/w (bits 4, 5). */
+    uint32_t mode = n->kind == AFS_DIR ? 040755u : 0100000u;
+    if (n->kind == AFS_FILE) {
+      mode |= (n->attr & 1u) ? 0400u : 0;
+      mode |= (n->attr & 2u) ? 0200u : 0;
+      mode |= (n->attr & 0x10u) ? 0044u : 0;
+      mode |= (n->attr & 0x20u) ? 0022u : 0;
+      if ((mode & 0666u) == 0)
+        mode |= 0644u;
+    }
+    put32(h + 38, mode << 16 | (n->kind == AFS_DIR ? 0x10u : 0));
+  }
+  put32(h + 42, (uint32_t)offset);
+  if ((e = afs_sink_write(s->cd, h, 46)) == NULL &&
+      (e = afs_sink_write(s->cd, name, strlen(name))) == NULL)
+    e = afs_sink_write(s->cd, x, sizeof x);
+  if (e != NULL)
+    return e;
+  s->count++;
+
+  /* Where it is now, for reading after the save. */
+  if (n->kind == AFS_FILE) {
+    n->offset = offset;
+    n->csize = csize;
+    n->method = method;
+    n->crc = crc;
+    if (z == NULL && (z = calloc(1, sizeof *z)) != NULL)
+      n->priv = z;
+    if (z != NULL) {
+      z->flags = (uint16_t)flags;
+      z->needed = (uint16_t)needed;
+      z->dos_date = date;
+      z->dos_time = t;
+    }
+  }
+  return NULL;
+}
+
+static _kernel_oserror *put_tree(save_t *s, afs_node_t *dir)
+{
+  _kernel_oserror *e = NULL;
+
+  for (afs_node_t *n = dir->child; n != NULL && e == NULL; n = n->sibling) {
+    e = put_entry(s, n);
+    if (e == NULL && n->kind == AFS_DIR)
+      e = put_tree(s, n);
+  }
+  return e;
+}
+
+static _kernel_oserror *zip_save(afs_image_t *img, afs_sink_t *out)
+{
+  save_t           s;
+  uint8_t          end[22];
+  uint64_t         cd_at;
+  _kernel_oserror *e;
+
+  memset(&s, 0, sizeof s);
+  s.img = img;
+  s.out = out;
+  if ((s.cd = afs_sink_new()) == NULL)
+    return afs_error_memory();
+  e = put_tree(&s, &img->root);
+  cd_at = afs_sink_offset(out);
+  if (e == NULL)
+    e = afs_sink_write(out, afs_sink_bytes(s.cd), (size_t)afs_sink_offset(s.cd));
+  if (e == NULL && (s.count > 0xFFFE || cd_at > 0xFFFFFFFEu))
+    e = afs_error_memory();
+  if (e == NULL) {
+    memset(end, 0, sizeof end);
+    put32(end, SIG_END);
+    put16(end + 8, (uint32_t)s.count);
+    put16(end + 10, (uint32_t)s.count);
+    put32(end + 12, (uint32_t)afs_sink_offset(s.cd));
+    put32(end + 16, (uint32_t)cd_at);
+    e = afs_sink_write(out, end, sizeof end);
+  }
+  afs_sink_free(s.cd);
+  return e;
+}
+
+const afs_format_t afs_format_zip = {
+  "Zip", zip_probe, zip_load, zip_extract, zip_save, NULL
+};
