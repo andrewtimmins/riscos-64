@@ -196,7 +196,8 @@ int main(void)
              "Set Wimp$FontSize 192\n"
              "Set Wimp$FontWidth 192\n"
              "X WimpTheme -Modern -Accent &2A6FDB -Palette "
-             "BootResources:!ThemeDefs.Themes.Modern.Palette\n", a);
+             "BootResources:!ThemeDefs.Themes.Modern.Palette\n"
+             "X WimpTheme -Icons BootResources:!ThemeDefs.Themes.Modern.Icons\n", a);
     same_text(text, want, "Modern Light Blue: the file");
   }
   themefiles_defaults(&r);
@@ -207,6 +208,9 @@ int main(void)
   themefiles_wimptheme(out, sizeof out, &c);
   same_text(out, "WimpTheme -Modern -Accent &2A6FDB -Palette BootResources:!ThemeDefs.Themes.Modern.Palette",
             "Modern Light Blue: *WimpTheme");
+  themefiles_wimpicons(out, sizeof out, &c);
+  same_text(out, "WimpTheme -Icons BootResources:!ThemeDefs.Themes.Modern.Icons",
+            "Modern Light Blue: the theme's icons (Doc.Plans.ModernTheme2 3.4)");
   themefiles_wall(text, sizeof text, &c);
   check(strstr(text, "\nX Backdrop -Scale BootResources:!ThemeDefs.Themes.Modern.Backdrop\n") != NULL,
         "the wallpaper: *Backdrop -Scale the theme's Backdrop");
@@ -235,14 +239,15 @@ int main(void)
   check(themefiles_read(text, &r, NULL, 0, &rf) && r.modern && r.dark && r.accent == 0x7B52D3 &&
           !r.wallpaper && r.linux && rf.size == 224,
         "Modern Dark Purple read back");
-  check(strcmp(themefiles_env_modern(&c, 0), "RiscOS-ModernDark") == 0 &&
-          strcmp(themefiles_env_modern(&c, 1), "Noto Sans 10") == 0 &&
-          strcmp(themefiles_env_modern(&c, 2), "Fusion") == 0,
-        "Modern Dark's Linux variables");
+  check(strcmp(themefiles_env_modern(&c, 0), "RiscOS-PaperDark") == 0 &&
+          strcmp(themefiles_env_modern(&c, 1), "Inter 10") == 0 &&
+          strcmp(themefiles_env_modern(&c, 2), "Fusion") == 0 &&
+          strcmp(themefiles_env_modern(&c, 3), "#7B52D3") == 0,
+        "Modern Dark's Linux variables: Paper dark, Inter, Fusion, the accent");
 
   /* --- the Linux variables kept, and PinSetup's backdrop -------------- */
   {
-    const char *was[THEME_ENV_COUNT] = { "Adwaita:dark", "", "kvantum" };
+    const char *was[THEME_ENV_COUNT] = { "Adwaita:dark", "", "kvantum", "" };
     char        back[THEME_ENV_COUNT][96];
 
     themefiles_env_write(text, sizeof text, was);

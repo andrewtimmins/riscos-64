@@ -30,13 +30,16 @@ ZLIB := ../../Lib/zlib/upstream
 ZSRC := adler32 crc32 inflate inffast inftrees zutil
 OBJS := $(OBJ)/remote.o $(OBJ)/rfb.o $(OBJ)/zrle.o $(OBJ)/net.o $(OBJ)/plugin.o $(OBJ)/des.o \
         $(addprefix $(OBJ)/z_,$(addsuffix .o,$(ZSRC)))
-HEADERS := $(WORK)/inc/plugin.h $(WORK)/inc/rfb.h $(WORK)/inc/net.h $(WORK)/inc/vnc.h
+HEADERS := $(WORK)/inc/plugin.h $(WORK)/inc/uipage.h $(WORK)/inc/rfb.h $(WORK)/inc/net.h $(WORK)/inc/vnc.h
 
 .PHONY: all clean test
 all: $(APP)/!RunImage,e1f $(APP)/Templates,fec $(APP)/Messages,fff $(APP)/!Run,feb \
      $(APP)/!Boot,feb $(APP)/!Help,fff $(APP)/!Sprites,ff9
 
 $(WORK)/inc/plugin.h: $(CFG)/h/plugin
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+$(WORK)/inc/uipage.h: $(CFG)/h/uipage
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 $(WORK)/inc/rfb.h: h/rfb

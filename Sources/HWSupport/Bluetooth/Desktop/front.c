@@ -812,6 +812,9 @@ static void put_on_bar(void)
   if ((e = _swix(Wimp_CreateIcon, _INR(0, 1) | _OUT(0), (long)PRIORITY, &ic, &out)) != NULL)
     give_up("Wimp_CreateIcon", e);
   bar_icon = (int32_t)out;
+  /* A status item in the Modern panel, after Wi-Fi (Wimp_Extend 67,
+   * Desktop.Wimp c.panel); Classic ignores it. */
+  (void)_swix(Wimp_Extend, _INR(0, 2), 67L, out, 20L);
 }
 
 int main(void)

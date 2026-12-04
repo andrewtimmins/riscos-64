@@ -30,12 +30,15 @@ all: $(WORK)/Setup/winsetup $(WORK)/Setup/Templates $(WORK)/Setup/Messages $(WOR
 $(WORK)/inc/plugin.h: $(CFG)/h/plugin
 	@mkdir -p $(WORK)/inc
 	cp $< $@
+$(WORK)/inc/uipage.h: $(CFG)/h/uipage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
 
 $(OBJ)/winsetup.o: c/winsetup $(WORK)/inc/plugin.h $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(OBJ)/plugin.o: $(CFG)/c/plugin $(WORK)/inc/plugin.h $(SDK_LIBC)
+$(OBJ)/plugin.o: $(CFG)/c/plugin $(WORK)/inc/plugin.h $(WORK)/inc/uipage.h $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
