@@ -79,6 +79,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "hcd.h"
@@ -95,6 +96,22 @@
 #define TD_DATA_MAX   8u                /* data TRBs in one TD */
 #define SCRATCH_MAX   16u
 #define CMD_WAIT_US   500000u
+/* An isochronous pipe's ring: 4 KB, aligned to 4 KB, so never across a
+ * 64 KB boundary (xHCI 6.5), holding many TDs, one a service interval. */
+#define ISO_RING_TRBS 256u
+
+/* An Isoch TD on the ring, one packet of a transfer (h.usbdi
+ * usbd_isoc_frame_t): one Isoch TRB, or two if its buffer crosses a 64 KB
+ * boundary (an Isoch TRB chained to a Normal TRB, xHCI 4.11.2.2). */
+typedef struct {
+  usbd_xfer_t       *xf;
+  unsigned           frame;             /* which of its packets */
+  uint64_t           first_bus, last_bus;
+  unsigned           len1, len;         /* the first TRB's bytes; the packet's */
+  unsigned           trbs;
+  bool               shorted;           /* short on its first TRB of two */
+  unsigned           short_actual;
+} xtd_t;
 
 typedef struct {
   volatile uint32_t *trb;
@@ -117,6 +134,12 @@ typedef struct xep {
   bool               needs_reset;       /* halted: reset before the next transfer */
   bool               restart;           /* finished inside a command: start the next later */
   bool               configured;        /* in the device's context */
+  unsigned           trbs;              /* its ring's: RING_TRBS, or ISO_RING_TRBS */
+  /* An isochronous pipe's TDs on the ring, oldest first (a ring of
+   * trbs of them), and the TRBs they hold; many TDs of many transfers are
+   * on the ring at once, which is what keeps the stream going. */
+  xtd_t             *td;
+  unsigned           td_head, td_count, ring_used;
 } xep_t;
 
 typedef struct {
@@ -164,6 +187,7 @@ typedef struct {
   unsigned           cmd_cc, cmd_slot;
   bool               in_command;        /* waiting for one: nothing may start another */
   unsigned long      interrupts, transfers, errors, shorts, stalls, aborts, commands, events;
+  unsigned long      iso_packets, iso_errors, iso_missed, iso_dry;   /* isochronous */
   unsigned           last_cc, last_cmd_cc;
 } xhci_t;
 
@@ -357,6 +381,11 @@ static unsigned interval_of(const usbd_pipe_t *p)
     return 0;
   if (p->device->speed == USB_SPEED_HIGH || p->device->speed == USB_SPEED_SUPER)
     return b >= 1u && b <= 16u ? b - 1u : 3u;
+  /* A full-speed isochronous endpoint's bInterval is 2 to the power of
+   * it less one, in frames (USB 2.0 9.6.6): xHCI 6.2.3.6 has bInterval - 1
+   * + 3. */
+  if (p->type == UE_ISOCHRONOUS)
+    return b >= 1u && b <= 16u ? b - 1u + 3u : 3u;
   if (b == 0)
     b = 1;
   while (i < 10u && (1u << (i + 1u)) <= b * 8u)
@@ -374,6 +403,10 @@ static void ep_words(const usbd_pipe_t *p, const xep_t *ep, uint32_t *w)
   unsigned mps = p->max_packet & 0x7FFu;
   bool     ss = p->device->speed == USB_SPEED_SUPER;
   unsigned burst = ss && p->max_burst <= 15u ? p->max_burst : 0u;
+  /* A high-speed isochronous endpoint's Max Burst Size is its Mult, the
+   * extra transactions a microframe (xHCI 6.2.3.4). */
+  if (p->type == UE_ISOCHRONOUS && p->device->speed == USB_SPEED_HIGH)
+    burst = p->mult;
   /* An interrupt endpoint's most in one service interval: a SuperSpeed
    * one says it (wBytesPerInterval), otherwise its packet times its
    * burst (xHCI 6.2.3.8). */
@@ -385,7 +418,8 @@ static void ep_words(const usbd_pipe_t *p, const xep_t *ep, uint32_t *w)
   w[2] = (uint32_t)deq;
   w[3] = (uint32_t)(deq >> 32);
   w[4] = EP_AVG_TRB(p->type == UE_BULK ? 1024u : mps) |
-         (p->type == UE_INTERRUPT ? EP_ESIT_LO(esit & 0xFFFFu) : 0u);
+         (p->type == UE_INTERRUPT || p->type == UE_ISOCHRONOUS ? EP_ESIT_LO(esit & 0xFFFFu)
+                                                               : 0u);
 }
 
 static void put_words(volatile uint32_t *to, const uint32_t *w, unsigned n)
@@ -403,6 +437,7 @@ static void in_clear(xhci_t *x, xslot_t *s)
 
 static void finish(xhci_t *x, usbd_xfer_t *xf, int status);
 static void ep_start(xhci_t *x, xep_t *ep);
+static void iso_event(xhci_t *x, xep_t *ep, uint64_t ptr, unsigned cc, unsigned residue);
 
 static void transfer_event(xhci_t *x, const volatile uint32_t *t)
 {
@@ -417,6 +452,10 @@ static void transfer_event(xhci_t *x, const volatile uint32_t *t)
   if (slot == 0 || slot > x->slots || !x->slot[slot].used || dci == 0 || dci > 31)
     return;
   ep = x->slot[slot].ep[dci];
+  if (ep != NULL && ep->pipe->type == UE_ISOCHRONOUS) {
+    iso_event(x, ep, ptr, cc, residue);
+    return;
+  }
   if (ep == NULL || (xf = ep->active) == NULL)
     return;
   x->last_cc = cc;
@@ -732,12 +771,217 @@ static bool data_trbs(xhci_t *x, xep_t *ep, uint64_t bus, unsigned length, bool 
   return true;
 }
 
+/* --- isochronous transfers ---------------------------------------------- */
+
+/* Every packet of an isochronous transfer is a TD of its own (xHCI
+ * 4.11.2.5), one each service interval, Start Isoch ASAP set on each so
+ * that the controller puts each in the interval after the one before it
+ * (and the first in the next it can).  Every TD has an event on
+ * completion (IOC; all but a transfer's last with BEI, so the interrupt
+ * comes once a transfer), so each packet's length comes back in its own
+ * Transfer Event; a TD with no event before a later one's was missed.  Isochronous endpoints
+ * never halt: an error is the packet's, not the pipe's (4.10.2). */
+
+/* The TD at the head is done: the packet's length and status, and its
+ * transfer finished with its last packet. */
+static void iso_td_done(xhci_t *x, xep_t *ep, unsigned actual, int status)
+{
+  xtd_t             *t = &ep->td[ep->td_head];
+  usbd_xfer_t       *xf = t->xf;
+  usbd_isoc_frame_t *f = &xf->frames[t->frame];
+
+  f->actual = (uint16_t)(actual <= t->len ? actual : t->len);
+  f->status = status;
+  xf->actual += f->actual;
+  x->iso_packets++;
+  if (status != USBD_NORMAL_COMPLETION)
+    x->iso_errors++;
+  ep->ring_used -= t->trbs;
+  ep->td_head = (ep->td_head + 1u) % ep->trbs;
+  ep->td_count--;
+  if (t->frame + 1u == xf->nframes) {
+    bool any = false;
+    for (unsigned i = 0; i < xf->nframes && !any; i++)
+      any = xf->frames[i].status == USBD_NORMAL_COMPLETION;
+    finish(x, xf, any ? USBD_NORMAL_COMPLETION : USBD_IOERROR);
+    ep->restart = true;
+  }
+}
+
+static void iso_event(xhci_t *x, xep_t *ep, uint64_t ptr, unsigned cc, unsigned residue)
+{
+  unsigned k;
+  xtd_t   *t;
+
+  x->last_cc = cc;
+  if (cc == CC_STOPPED || cc == CC_STOPPED_LENGTH)
+    return;                             /* an abort's: abort finishes them */
+  if (cc == CC_RING_UNDERRUN || cc == CC_RING_OVERRUN) {
+    x->iso_dry++;                       /* nothing queued: it waits for more (4.10.3.1) */
+    return;
+  }
+  if (cc == CC_MISSED_SERVICE)
+    x->iso_missed++;
+  if (ep->td == NULL)
+    return;
+  for (k = 0; k < ep->td_count; k++) {
+    t = &ep->td[(ep->td_head + k) % ep->trbs];
+    if (t->first_bus == ptr || t->last_bus == ptr)
+      break;
+  }
+  if (k == ep->td_count)
+    return;                             /* not one of ours (a missed service's may name none) */
+  /* Those before it had no event: missed, unless one came back short on
+   * its first TRB and its last said nothing more. */
+  while (k-- > 0) {
+    t = &ep->td[ep->td_head];
+    if (t->shorted)
+      iso_td_done(x, ep, t->short_actual, USBD_NORMAL_COMPLETION);
+    else
+      iso_td_done(x, ep, 0, USBD_IOERROR);
+  }
+  t = &ep->td[ep->td_head];
+  if (ptr == t->first_bus && t->trbs > 1u) {
+    /* The first of two: only a short packet (ISP) or an error says
+     * anything here. */
+    if (cc == CC_SHORT_PACKET) {
+      t->shorted = true;
+      t->short_actual = residue < t->len1 ? t->len1 - residue : 0u;
+    } else if (cc != CC_SUCCESS) {
+      iso_td_done(x, ep, 0, USBD_IOERROR);
+    }
+    return;
+  }
+  if (t->shorted) {
+    iso_td_done(x, ep, t->short_actual, USBD_NORMAL_COMPLETION);
+  } else if (cc == CC_SUCCESS || cc == CC_SHORT_PACKET) {
+    unsigned before = t->trbs > 1u ? t->len1 : 0u, trb = t->len - before;
+    iso_td_done(x, ep, before + (residue < trb ? trb - residue : 0u), USBD_NORMAL_COMPLETION);
+  } else {
+    iso_td_done(x, ep, 0, USBD_IOERROR);
+  }
+}
+
+/* As many of the pipe's waiting transfers as the ring has room for, in
+ * order, each written whole, its first TRB's cycle bit flipped last. */
+static void iso_start(xhci_t *x, xep_t *ep)
+{
+  usbd_pipe_t *p = ep->pipe;
+  unsigned     mps = (p->max_packet & 0x7FFu) != 0 ? p->max_packet & 0x7FFu : 1u;
+  unsigned     burst = p->device->speed == USB_SPEED_SUPER
+                           ? (p->max_burst <= 15u ? p->max_burst : 0u)
+                           : p->device->speed == USB_SPEED_HIGH ? p->mult : 0u;
+  bool         rung = false;
+
+  if (!ep->configured || ep->td == NULL)
+    return;
+  for (usbd_xfer_t *xf = p->queue; xf != NULL; xf = xf->next) {
+    unsigned need = 0, off = 0, first = 0;
+
+    if (xf->in_process)
+      continue;
+    if (xf->frames == NULL || xf->nframes == 0)
+      break;                            /* usbd_transfer lets none of these by */
+    for (unsigned i = 0; i < xf->nframes; i++) {
+      uint64_t at = xf->buffer_dma + off;
+      unsigned len = xf->frames[i].length;
+      need += len != 0 && (unsigned)(at & 0xFFFFu) + len > 0x10000u ? 2u : 1u;
+      off += len;
+    }
+    /* Room for all of it, the Link TRB's place and one kept empty. */
+    if (ep->ring_used + need + 2u > ep->trbs || ep->td_count + xf->nframes > ep->trbs)
+      break;
+    off = 0;
+    for (unsigned i = 0; i < xf->nframes; i++) {
+      uint64_t at = xf->buffer_dma + off;
+      unsigned len = xf->frames[i].length;
+      bool     two = len != 0 && (unsigned)(at & 0xFFFFu) + len > 0x10000u;
+      unsigned len1 = two ? 0x10000u - (unsigned)(at & 0xFFFFu) : len;
+      /* Packets in the TD (a TD of no bytes is one packet), and so its
+       * bursts (4.11.2.3): TBC the bursts less one, TLBPC the packets in
+       * the last burst less one. */
+      unsigned packets = len == 0 ? 1u : (len + mps - 1u) / mps;
+      unsigned tbc = (packets + burst) / (burst + 1u) - 1u;
+      unsigned last = packets % (burst + 1u) == 0 ? burst : packets % (burst + 1u) - 1u;
+      xtd_t   *t = &ep->td[(ep->td_head + ep->td_count) % ep->trbs];
+      unsigned idx;
+      /* Only a transfer's last packet interrupts; the others' events wait
+       * on the event ring for it (a short one's still interrupts). */
+      uint32_t bei = i + 1u < xf->nframes ? TRB_BEI : 0u;
+
+      t->xf = xf;
+      t->frame = i;
+      t->len = len;
+      t->len1 = len1;
+      t->trbs = two ? 2u : 1u;
+      t->shorted = false;
+      t->short_actual = 0;
+      t->first_bus = ring_put(&ep->ring, ep->trbs, (uint32_t)at, (uint32_t)(at >> 32),
+                              TRB_LEN(len1) |
+                                  TRB_TDSIZE(two ? packets - (len1 + mps - 1u) / mps : 0u),
+                              TRB_TYPE(TRB_ISOCH) | TRB_SIA | TRB_TBC(tbc) | TRB_TLBPC(last) |
+                                  TRB_ISP | (two ? TRB_CH : TRB_IOC | bei),
+                              i == 0, two, &idx);
+      if (i == 0)
+        first = idx;
+      t->last_bus = two ? ring_put(&ep->ring, ep->trbs, (uint32_t)(at + len1),
+                                   (uint32_t)((at + len1) >> 32), TRB_LEN(len - len1),
+                                   TRB_TYPE(TRB_NORMAL) | TRB_ISP | TRB_IOC | bei, false, false,
+                                   NULL)
+                        : t->first_bus;
+      ep->td_count++;
+      off += len;
+    }
+    ep->ring_used += need;
+    xf->in_process = true;
+    usb_hc_barrier();
+    ep->ring.trb[4u * first + 3] ^= TRB_CYCLE;      /* the transfer is the controller's */
+    rung = true;
+  }
+  if (rung) {
+    usb_hc_barrier();
+    wr(x, x->db + 4u * ep->slot, ep->dci);
+  }
+}
+
+/* Every TD taken off the ring (the endpoint stopped and its dequeue
+ * pointer moved to where the next will go): the transfers that were on it
+ * finished with status, or, if keep, put back to wait, to be written
+ * again from their first packet; except that one, which is finished. */
+static void iso_drop(xhci_t *x, xep_t *ep, usbd_xfer_t *one, int status, bool keep)
+{
+  usbd_pipe_t *p = ep->pipe;
+
+  (void)command(x, 0, 0, 0, TRB_TYPE(TRB_STOP_EP) | TRB_EP(ep->dci) | TRB_SLOT(ep->slot), NULL);
+  ep_set_dequeue(x, ep);
+  ep->td_head = ep->td_count = ep->ring_used = 0;
+  for (usbd_xfer_t *xf = p->queue, *next; xf != NULL; xf = next) {
+    next = xf->next;
+    if (!xf->in_process)
+      continue;
+    if (keep && xf != one) {
+      xf->in_process = false;
+      xf->actual = 0;
+      for (unsigned i = 0; i < xf->nframes; i++) {
+        xf->frames[i].actual = 0;
+        xf->frames[i].status = USBD_IN_PROGRESS;
+      }
+    } else {
+      finish(x, xf, status);
+    }
+  }
+}
+
 /* The pipe's next transfer onto the ring, if it is idle. */
 static void ep_start(xhci_t *x, xep_t *ep)
 {
   usbd_pipe_t *p = ep->pipe;
   usbd_xfer_t *xf;
 
+  if (p->type == UE_ISOCHRONOUS) {
+    iso_start(x, ep);
+    return;
+  }
   while (ep->active == NULL && !ep->needs_reset && ep->configured && (xf = p->queue) != NULL) {
     unsigned first, start_enq = ep->ring.enq;
     uint32_t start_cycle = ep->ring.cycle;
@@ -893,21 +1137,29 @@ static void x_pipe_init(usb_hc_t *hc, usbd_pipe_t *p)
     return;
   memset(ep, 0, sizeof *ep);
   ep->pipe = p;
-  if (!ring_init(&ep->ring, RING_TRBS)) {
+  ep->trbs = p->type == UE_ISOCHRONOUS ? ISO_RING_TRBS : RING_TRBS;
+  if (p->type == UE_ISOCHRONOUS && (ep->td = calloc(ep->trbs, sizeof *ep->td)) == NULL) {
+    hcd_dma_free(ep, sizeof *ep);
+    return;
+  }
+  if (!ring_init(&ep->ring, ep->trbs)) {
+    free(ep->td);
     hcd_dma_free(ep, sizeof *ep);
     return;
   }
   daif = usb_hc_lock(&x->lock);
   if (!x->running) {
     usb_hc_unlock(&x->lock, daif);
-    ring_free(&ep->ring, RING_TRBS);
+    ring_free(&ep->ring, ep->trbs);
+    free(ep->td);
     hcd_dma_free(ep, sizeof *ep);
     return;
   }
   if ((p->endpoint & 0x0Fu) == 0) {
     if (!slot_open(x, p, ep)) {
       usb_hc_unlock(&x->lock, daif);
-      ring_free(&ep->ring, RING_TRBS);
+      ring_free(&ep->ring, ep->trbs);
+      free(ep->td);
       hcd_dma_free(ep, sizeof *ep);
       return;
     }
@@ -916,7 +1168,8 @@ static void x_pipe_init(usb_hc_t *hc, usbd_pipe_t *p)
     unsigned dci = (p->endpoint & 0x0Fu) * 2u + ((p->endpoint & UE_DIR_IN) != 0 ? 1u : 0u);
     if (slot == 0 || x->slot[slot].ep[dci] != NULL) {
       usb_hc_unlock(&x->lock, daif);
-      ring_free(&ep->ring, RING_TRBS);
+      ring_free(&ep->ring, ep->trbs);
+      free(ep->td);
       hcd_dma_free(ep, sizeof *ep);
       return;
     }
@@ -926,7 +1179,8 @@ static void x_pipe_init(usb_hc_t *hc, usbd_pipe_t *p)
     if (configure_ep(x, ep, false) != CC_SUCCESS) {
       x->slot[slot].ep[dci] = NULL;
       usb_hc_unlock(&x->lock, daif);
-      ring_free(&ep->ring, RING_TRBS);
+      ring_free(&ep->ring, ep->trbs);
+      free(ep->td);
       hcd_dma_free(ep, sizeof *ep);
       return;
     }
@@ -955,6 +1209,8 @@ static void x_pipe_close(usb_hc_t *hc, usbd_pipe_t *p)
       finish(x, ep->active, USBD_CANCELLED);
       ep->active = NULL;
     }
+    if (ep->td_count != 0)
+      iso_drop(x, ep, NULL, USBD_CANCELLED, false);
     if (ep->dci == 1) {
       unsigned slot = ep->slot;
       /* The device has gone or is being let go: its other pipes are its
@@ -970,7 +1226,8 @@ static void x_pipe_close(usb_hc_t *hc, usbd_pipe_t *p)
   }
   usb_hc_unlock(&x->lock, daif);
   p->hc_priv = NULL;
-  ring_free(&ep->ring, RING_TRBS);
+  ring_free(&ep->ring, ep->trbs);
+  free(ep->td);
   hcd_dma_free(ep, sizeof *ep);
   deliver(x);
 }
@@ -1020,7 +1277,16 @@ static void x_abort(usb_hc_t *hc, usbd_xfer_t *xf, int status)
     return;
   }
   x->aborts++;
-  if (ep != NULL && ep->active == xf && x->running) {
+  if (ep != NULL && ep->pipe->type == UE_ISOCHRONOUS) {
+    /* Off the ring with every TD on it; the others go back on after. */
+    if (xf->in_process && x->running) {
+      iso_drop(x, ep, xf, status, true);
+      if (!ep->pipe->closing)
+        iso_start(x, ep);
+    } else {
+      finish(x, xf, status);
+    }
+  } else if (ep != NULL && ep->active == xf && x->running) {
     /* Stopped, its dequeue moved past the TD, then finished. */
     (void)command(x, 0, 0, 0, TRB_TYPE(TRB_STOP_EP) | TRB_EP(ep->dci) | TRB_SLOT(ep->slot),
                   NULL);
@@ -1048,7 +1314,7 @@ static bool x_idle(usb_hc_t *hc, const usbd_pipe_t *p)
   if (ep == NULL)
     return true;
   daif = usb_hc_lock(&x->lock);
-  idle = ep->active == NULL;
+  idle = ep->active == NULL && ep->td_count == 0;
   usb_hc_unlock(&x->lock, daif);
   return idle;
 }
@@ -1369,6 +1635,12 @@ static void x_describe(usb_hc_t *hc, char *to, unsigned size)
            "%lu transfers, %lu short, %lu stalls, %lu errors (last code %u), %lu aborted",
            x->dwc3 ? " (DWC3)" : "", x->ports, x->slots, x->interrupts, x->events, x->commands,
            x->last_cmd_cc, x->transfers, x->shorts, x->stalls, x->errors, x->last_cc, x->aborts);
+  if (x->iso_packets != 0 || x->iso_dry != 0) {
+    size_t at = strlen(to);
+    if (at < size)
+      snprintf(to + at, size - at, "; isochronous %lu packets, %lu failed, %lu missed, %lu dry",
+               x->iso_packets, x->iso_errors, x->iso_missed, x->iso_dry);
+  }
 }
 
 static const usb_hc_ops_t xhci_ops = {
