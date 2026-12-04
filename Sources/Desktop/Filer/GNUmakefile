@@ -80,6 +80,10 @@ $(OBJ)/sdk/%.o: c/% $(OBJ)/FilerHdr.h $(OBJ)/sdkinc/drives.h $(SDK_LIBC) | heade
 PORT_LIBS := $(SDK_DIR)/riscos64/lib/libz.a $(SDK_DIR)/riscos64/lib/libpng.a \
              $(SDK_DIR)/riscos64/lib/libjpeg.a
 
+# The thumbnailer includes their headers, which their installs put in the
+# SDK: built after them (a clean gmake -j8 compiled it first, 04/12/2026).
+$(OBJ)/sdk/thumbnailer.o: | $(PORT_LIBS)
+
 $(SDK_DIR)/riscos64/lib/libz.a: | $(SDK_LIBC)
 	$(MAKE) -s -C ../../Lib/zlib install
 $(SDK_DIR)/riscos64/lib/libpng.a: $(SDK_DIR)/riscos64/lib/libz.a
