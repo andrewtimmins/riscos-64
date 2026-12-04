@@ -1,0 +1,764 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* SoundStream's input side (Doc.Plans.AudioInput 2): sound input devices,
+ * registered by their drivers (Common h.soundinput), and input streams
+ * programs open on them and read.  RiscOS-64's own.
+ *
+ * A device's driver calls push with what it captured; push converts it to
+ * each open stream's rate (h.resample) into that stream's ring, which the
+ * program empties with SoundStream_Read.  A ring has one producer (push,
+ * on the driver's thread) and one consumer (the reading thread); head
+ * and tail are byte counts that only go up.  A full ring drops what does
+ * not fit, counted as overruns.  A device is started when its first
+ * stream opens and stopped when its last closes.
+ *
+ * Input stream handles have bit 7 of the low byte set, so Close and Info
+ * (c.module) send them here. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "input.h"
+#include "resample.h"
+#include "soundinput.h"
+#include "soundsys.h"
+
+#define MAX_INPUTS        8
+#define MAX_ISTREAMS      16
+#define NAME_LEN          48
+#define RING_MIN          16384u
+#define RING_MAX          262144u
+#define DEFAULT_BLOCK     2048u
+#define WAIT_SLICE_NS     20000000L
+#define INPUT_FLAG        0x80u
+
+#define ERR_BAD_HANDLE    0x81EC0u
+#define ERR_NO_STREAMS    0x81EC1u
+#define ERR_NO_MEMORY     0x81EC3u
+#define ERR_NO_INPUT      0x81EC4u
+#define ERR_BAD_DEVICE    0x81EC5u
+#define ERR_INPUT_GONE    0x81EC6u
+#define ERR_NOT_STARTED   0x81EC7u
+
+typedef struct {
+  bool                        used;
+  uint32_t                    generation;
+  const soundstream_input_t  *drv;
+  uint32_t                    streams;      /* open on it */
+  bool                        running;
+  volatile uint32_t           peak;         /* since last asked */
+  uint64_t                    frames;       /* pushed */
+  uint32_t                    pushes;
+  char                        name[NAME_LEN];
+} input_t;
+
+typedef struct {
+  bool               used, dead;
+  uint32_t           users;
+  uint32_t           generation;
+  input_t           *dev;                   /* NULL once its device has gone */
+  uint32_t           rate;
+  uint32_t          *ring;
+  uint32_t           size;
+  volatile uint32_t  head, tail;
+  volatile uint32_t  waiting;
+  resample_t         rs;
+  uint32_t           overruns;
+  uint64_t           captured, read;
+  uint32_t           task;
+  char               name[32];
+} istream_t;
+
+static input_t           inputs[MAX_INPUTS];
+static istream_t         istreams[MAX_ISTREAMS];
+static uint32_t          generations;
+static volatile uint32_t lock_word;       /* both tables */
+static uint32_t          default_input;   /* a device number, 0 none */
+static char              default_name[NAME_LEN];
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&lock_word, 1u, __ATOMIC_ACQUIRE) != 0)
+    while (__atomic_load_n(&lock_word, __ATOMIC_RELAXED) != 0)
+      sound_cpu_relax();
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&lock_word, 0u, __ATOMIC_RELEASE);
+}
+
+static _kernel_oserror *error(uint32_t number, const char *text)
+{
+  static _kernel_oserror e;
+
+  e.errnum = (int)number;
+  snprintf(e.errmess, sizeof e.errmess, "%s", text);
+  return &e;
+}
+
+static void futex_wake(volatile uint32_t *word)
+{
+  (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)word, 0x7FFFFFFFL);
+}
+
+static void futex_wait(volatile uint32_t *word, uint32_t value, long ns)
+{
+  (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)word, (long)value, ns);
+}
+
+static uint32_t current_task(void)
+{
+  long task = 0, thread = 0;
+
+  if (_swix(OS_Process, _IN(0) | _OUTR(0, 1), 5L, &task, &thread) != NULL)
+    return 0;
+  return (uint32_t)task;
+}
+
+static uint32_t number_of(const input_t *d)
+{
+  return (d->generation << 8) | (uint32_t)(d - inputs + 1);
+}
+
+/* Under the lock. */
+static input_t *device(uint32_t number)
+{
+  uint32_t index = number & 0xFFu;
+  input_t *d;
+
+  if (index < 1 || index > MAX_INPUTS)
+    return NULL;
+  d = &inputs[index - 1];
+  return d->used && d->generation == (number >> 8) ? d : NULL;
+}
+
+static input_t *default_device(void)
+{
+  input_t *d = device(default_input);
+
+  for (int i = 0; d == NULL && i < MAX_INPUTS; i++)
+    if (inputs[i].used)
+      d = &inputs[i];
+  return d;
+}
+
+static uint32_t handle_of(const istream_t *s)
+{
+  return (s->generation << 8) | INPUT_FLAG | (uint32_t)(s - istreams);
+}
+
+bool input_handle(long handle)
+{
+  return ((uint32_t)handle & INPUT_FLAG) != 0;
+}
+
+static istream_t *acquire(long handle)
+{
+  uint32_t   index = (uint32_t)handle & 0x7Fu;
+  istream_t *s = NULL;
+
+  lock();
+  if (input_handle(handle) && index < MAX_ISTREAMS) {
+    s = &istreams[index];
+    if (!s->used || s->dead || s->generation != ((uint32_t)handle >> 8))
+      s = NULL;
+    else
+      s->users++;
+  }
+  unlock();
+  return s;
+}
+
+static void finish_locked(istream_t *s, uint32_t **ring)
+{
+  *ring = s->ring;
+  s->ring = NULL;
+  s->used = false;
+  s->dead = false;
+}
+
+static void put(istream_t *s)
+{
+  uint32_t *ring = NULL;
+
+  lock();
+  if (--s->users == 0 && s->dead)
+    finish_locked(s, &ring);
+  unlock();
+  free(ring);
+}
+
+/* The stream goes; its device is stopped if it was the last on it. */
+static void release(istream_t *s)
+{
+  uint32_t                  *ring = NULL;
+  const soundstream_input_t *stop = NULL;
+
+  lock();
+  if (!s->used || s->dead) {
+    unlock();
+    return;
+  }
+  s->dead = true;
+  if (s->dev != NULL && --s->dev->streams == 0 && s->dev->running) {
+    s->dev->running = false;
+    stop = s->dev->drv;
+  }
+  s->dev = NULL;
+  if (s->users == 0)
+    finish_locked(s, &ring);
+  unlock();
+  futex_wake(&s->head);
+  if (stop != NULL && stop->stop != NULL)
+    stop->stop(stop->ctx);
+  free(ring);
+}
+
+/* --- push, on the driver's thread ------------------------------------------------- */
+
+typedef struct {
+  istream_t *s;
+  uint32_t   head, mask, room;
+} sink_t;
+
+static void put_frame(void *ctx, int16_t l, int16_t r)
+{
+  sink_t *k = ctx;
+
+  if (k->room < 4u) {
+    k->s->overruns++;
+    return;
+  }
+  k->s->ring[(k->head & k->mask) >> 2] = (uint32_t)(uint16_t)l | ((uint32_t)(uint16_t)r << 16);
+  k->head += 4u;
+  k->room -= 4u;
+}
+
+static void push(uint32_t number, const int16_t *frames, uint32_t count)
+{
+  input_t *d;
+  uint32_t peak = 0, channels;
+
+  lock();
+  if ((d = device(number)) == NULL || count == 0) {
+    unlock();
+    return;
+  }
+  channels = d->drv->channels > 1 ? 2u : 1u;
+  for (uint32_t i = 0; i < count * channels; i++) {
+    int32_t v = frames[i];
+    uint32_t a = (uint32_t)(v < 0 ? -v : v);
+    if (a > peak)
+      peak = a;
+  }
+  if (peak > 32767u)
+    peak = 32767u;
+  if (peak > d->peak)
+    d->peak = peak;
+  d->frames += count;
+  d->pushes++;
+  for (int i = 0; i < MAX_ISTREAMS; i++) {
+    istream_t *s = &istreams[i];
+    sink_t     k;
+    uint32_t   before;
+
+    if (!s->used || s->dead || s->dev != d)
+      continue;
+    k.s = s;
+    k.head = s->head;
+    k.mask = s->size - 1u;
+    k.room = s->size - (k.head - __atomic_load_n(&s->tail, __ATOMIC_ACQUIRE));
+    before = k.head;
+    (void)resample_run(&s->rs, frames, count, channels, put_frame, &k);
+    s->captured += k.head - before;
+    __atomic_store_n(&s->head, k.head, __ATOMIC_RELEASE);
+  }
+  unlock();
+  for (int i = 0; i < MAX_ISTREAMS; i++)
+    if (istreams[i].used && __atomic_load_n(&istreams[i].waiting, __ATOMIC_ACQUIRE) != 0)
+      futex_wake(&istreams[i].head);
+}
+
+/* --- SWIs ------------------------------------------------------------------------- */
+
+_kernel_oserror *input_open(_kernel_swi_regs *r)
+{
+  uint32_t                   flags = (uint32_t)r->r[0], rate = (uint32_t)r->r[1];
+  const char                *name = (const char *)(uintptr_t)r->r[2];
+  uint32_t                   block = (uint32_t)r->r[3], size = RING_MIN, number;
+  uint32_t                  *ring;
+  input_t                   *d;
+  istream_t                 *s = NULL;
+  const soundstream_input_t *start = NULL;
+
+  if (block == 0)
+    block = DEFAULT_BLOCK;
+  while (size < 4u * block && size < RING_MAX)
+    size <<= 1;
+  if ((ring = malloc(size)) == NULL)
+    return error(ERR_NO_MEMORY, "Not enough memory for a sound stream");
+  lock();
+  d = (flags & 1u) != 0 ? device((uint32_t)r->r[4]) : default_device();
+  if (d == NULL) {
+    unlock();
+    free(ring);
+    return (flags & 1u) != 0 ? error(ERR_BAD_DEVICE, "No such sound input")
+                             : error(ERR_NO_INPUT, "There is no sound input");
+  }
+  for (int i = 0; i < MAX_ISTREAMS && s == NULL; i++)
+    if (!istreams[i].used)
+      s = &istreams[i];
+  if (s == NULL) {
+    unlock();
+    free(ring);
+    return error(ERR_NO_STREAMS, "Too many sound streams");
+  }
+  memset(s, 0, sizeof *s);
+  s->used = true;
+  s->generation = (++generations) & 0xFFFFFFu;
+  s->ring = ring;
+  s->size = size;
+  s->rate = rate != 0 ? rate : d->drv->rate;
+  s->dev = d;
+  s->task = current_task();
+  snprintf(s->name, sizeof s->name, "%s", name != NULL && name[0] != '\0' ? name : "SoundStream");
+  resample_init(&s->rs, d->drv->rate, s->rate);
+  if (d->streams++ == 0 && !d->running) {
+    d->running = true;
+    start = d->drv;
+  }
+  number = number_of(d);
+  r->r[0] = (long)handle_of(s);
+  r->r[1] = (long)s->rate;
+  r->r[2] = (long)size;
+  r->r[3] = (long)d->drv->rate;
+  r->r[4] = (long)number;
+  unlock();
+  if (start != NULL && start->start != NULL && !start->start(start->ctx)) {
+    istream_t *t = acquire(r->r[0]);
+    if (t != NULL) {
+      release(t);
+      put(t);
+    }
+    return error(ERR_NOT_STARTED, "The sound input could not be started");
+  }
+  return NULL;
+}
+
+_kernel_oserror *input_read(_kernel_swi_regs *r)
+{
+  istream_t *s = acquire(r->r[0]);
+  uint32_t  *out = (uint32_t *)(uintptr_t)r->r[1];
+  uint32_t   bytes = (uint32_t)r->r[2] & ~3u, flags = (uint32_t)r->r[3], done = 0;
+  bool       gone = false;
+
+  if (s == NULL)
+    return error(ERR_BAD_HANDLE, "Bad sound stream handle");
+  while (done < bytes) {
+    uint32_t head = __atomic_load_n(&s->head, __ATOMIC_ACQUIRE);
+    uint32_t have = head - s->tail, n, mask = s->size - 1u;
+
+    if (have == 0) {
+      gone = s->dev == NULL;
+      if (gone || (flags & 1u) == 0 || done > 0)
+        break;
+      __atomic_store_n(&s->waiting, 1u, __ATOMIC_RELEASE);
+      if (__atomic_load_n(&s->head, __ATOMIC_ACQUIRE) == head)
+        futex_wait(&s->head, head, WAIT_SLICE_NS);
+      __atomic_store_n(&s->waiting, 0u, __ATOMIC_RELEASE);
+      continue;
+    }
+    n = bytes - done;
+    if (n > have)
+      n = have;
+    for (uint32_t i = 0; i < n; i += 4)
+      out[(done + i) >> 2] = s->ring[((s->tail + i) & mask) >> 2];
+    __atomic_store_n(&s->tail, s->tail + n, __ATOMIC_RELEASE);
+    s->read += n;
+    done += n;
+  }
+  r->r[2] = (long)done;
+  put(s);
+  if (done == 0 && gone)
+    return error(ERR_INPUT_GONE, "The sound input has gone");
+  return NULL;
+}
+
+_kernel_oserror *input_close(_kernel_swi_regs *r)
+{
+  istream_t *s = acquire(r->r[0]);
+
+  if (s == NULL)
+    return error(ERR_BAD_HANDLE, "Bad sound stream handle");
+  release(s);
+  put(s);
+  return NULL;
+}
+
+_kernel_oserror *input_info(_kernel_swi_regs *r)
+{
+  istream_t *s = acquire(r->r[0]);
+
+  if (s == NULL)
+    return error(ERR_BAD_HANDLE, "Bad sound stream handle");
+  r->r[1] = (long)(s->head - s->tail);
+  r->r[2] = (long)s->size;
+  r->r[3] = (long)s->overruns;
+  r->r[4] = (long)(uint32_t)s->read;
+  r->r[5] = (long)s->rate;
+  put(s);
+  return NULL;
+}
+
+static void level_of(const input_t *d, int32_t *gain, bool *mute)
+{
+  *gain = 0;
+  *mute = false;
+  if ((d->drv->flags & SOUNDINPUT_HAS_LEVEL) != 0 && d->drv->get_level != NULL)
+    d->drv->get_level(d->drv->ctx, gain, mute);
+}
+
+/* The driver's level calls are made outside the lock, with the device
+ * looked up again: a driver deregisters only from its own module's
+ * finalisation or a USB detach, and keeps its structure until then. */
+_kernel_oserror *input_control(_kernel_swi_regs *r)
+{
+  input_t *d;
+
+  switch (r->r[0]) {
+  case 0: {                                 /* enumerate */
+    long     index = r->r[1], n = 0;
+    input_t *def;
+
+    lock();
+    def = default_device();
+    r->r[1] = 0;
+    for (int i = 0; i < MAX_INPUTS; i++) {
+      if (!inputs[i].used || n++ != index)
+        continue;
+      d = &inputs[i];
+      int32_t gain;
+      bool    mute;
+      unlock();
+      level_of(d, &gain, &mute);
+      lock();
+      if (!d->used)
+        break;
+      r->r[1] = (long)number_of(d);
+      r->r[2] = (long)(uintptr_t)d->name;
+      r->r[3] = (long)d->drv->rate;
+      r->r[4] = (long)d->drv->channels;
+      r->r[5] = (long)((d == def ? 1u : 0u) |
+                       ((d->drv->flags & SOUNDINPUT_HAS_LEVEL) != 0 ? 2u : 0u) |
+                       (mute ? 4u : 0u) | (d->running ? 8u : 0u));
+      r->r[6] = (long)gain;
+      r->r[7] = (long)(((uint32_t)d->drv->max_gain << 16) | ((uint32_t)d->drv->min_gain & 0xFFFFu));
+      break;
+    }
+    unlock();
+    return NULL;
+  }
+  case 1: {                                 /* level and peak */
+    int32_t  gain;
+    bool     mute;
+    uint32_t peak;
+
+    lock();
+    d = device((uint32_t)r->r[1]);
+    if (d == NULL) {
+      unlock();
+      return error(ERR_BAD_DEVICE, "No such sound input");
+    }
+    peak = __atomic_exchange_n(&d->peak, 0u, __ATOMIC_ACQ_REL);
+    unlock();
+    level_of(d, &gain, &mute);
+    r->r[2] = (long)gain;
+    r->r[3] = mute ? 1 : 0;
+    r->r[4] = (long)peak;
+    return NULL;
+  }
+  case 2: {                                 /* set level */
+    int32_t gain, old;
+    bool    mute, oldmute;
+
+    lock();
+    d = device((uint32_t)r->r[1]);
+    unlock();
+    if (d == NULL)
+      return error(ERR_BAD_DEVICE, "No such sound input");
+    if ((d->drv->flags & SOUNDINPUT_HAS_LEVEL) == 0 || d->drv->set_level == NULL)
+      return NULL;
+    level_of(d, &old, &oldmute);
+    gain = (int32_t)r->r[2] == SOUNDINPUT_KEEP_GAIN ? old : (int32_t)r->r[2];
+    mute = (int32_t)r->r[3] < 0 ? oldmute : r->r[3] != 0;
+    if (gain < d->drv->min_gain)
+      gain = d->drv->min_gain;
+    if (gain > d->drv->max_gain)
+      gain = d->drv->max_gain;
+    d->drv->set_level(d->drv->ctx, gain, mute);
+    return NULL;
+  }
+  case 3:                                   /* the default */
+    lock();
+    d = default_device();
+    r->r[1] = d != NULL ? (long)number_of(d) : 0;
+    unlock();
+    return NULL;
+  case 4:                                   /* set the default */
+    lock();
+    d = device((uint32_t)r->r[1]);
+    if (d != NULL) {
+      default_input = number_of(d);
+      snprintf(default_name, sizeof default_name, "%s", d->name);
+    }
+    unlock();
+    return d != NULL ? NULL : error(ERR_BAD_DEVICE, "No such sound input");
+  default:
+    return error(0x1E6, "Bad reason for SoundStream_Input");
+  }
+}
+
+_kernel_oserror *input_register(_kernel_swi_regs *r)
+{
+  const soundstream_input_t *drv = (const soundstream_input_t *)(uintptr_t)r->r[0];
+  input_t                   *d = NULL;
+  char                       line[120];
+
+  if (drv == NULL || drv->version != SOUNDINPUT_VERSION || drv->rate == 0 ||
+      drv->channels < 1 || drv->channels > 2)
+    return error(ERR_BAD_DEVICE, "Bad sound input description");
+  lock();
+  for (int i = 0; i < MAX_INPUTS && d == NULL; i++)
+    if (!inputs[i].used)
+      d = &inputs[i];
+  if (d == NULL) {
+    unlock();
+    return error(ERR_NO_STREAMS, "Too many sound inputs");
+  }
+  memset(d, 0, sizeof *d);
+  d->used = true;
+  d->generation = (++generations) & 0xFFFFFFu;
+  d->drv = drv;
+  snprintf(d->name, sizeof d->name, "%s", drv->name != NULL ? drv->name : "Sound input");
+  if (default_input == 0 || device(default_input) == NULL ||
+      (default_name[0] != '\0' && strcmp(default_name, d->name) == 0))
+    default_input = number_of(d);
+  r->r[0] = (long)number_of(d);
+  r->r[1] = (long)(uintptr_t)push;
+  unlock();
+  snprintf(line, sizeof line, "SoundStream: sound input %u \"%s\", %u Hz, %u channel%s\r\n",
+           (unsigned)(r->r[0] & 0xFF), d->name, (unsigned)drv->rate, (unsigned)drv->channels,
+           drv->channels == 1 ? "" : "s");
+  (void)_swix(OS_Write0, _IN(0), line);
+  return NULL;
+}
+
+_kernel_oserror *input_deregister(_kernel_swi_regs *r)
+{
+  input_t                   *d;
+  const soundstream_input_t *stop = NULL;
+
+  lock();
+  if ((d = device((uint32_t)r->r[0])) == NULL) {
+    unlock();
+    return error(ERR_BAD_DEVICE, "No such sound input");
+  }
+  for (int i = 0; i < MAX_ISTREAMS; i++)
+    if (istreams[i].used && istreams[i].dev == d)
+      istreams[i].dev = NULL;
+  if (d->running)
+    stop = d->drv;
+  d->used = false;
+  d->running = false;
+  d->streams = 0;
+  if (default_input == number_of(d))
+    default_input = 0;
+  unlock();
+  for (int i = 0; i < MAX_ISTREAMS; i++)
+    if (istreams[i].used)
+      futex_wake(&istreams[i].head);
+  if (stop != NULL && stop->stop != NULL)
+    stop->stop(stop->ctx);
+  return NULL;
+}
+
+void input_task_ended(uint32_t task)
+{
+  for (int i = 0; i < MAX_ISTREAMS; i++)
+    if (istreams[i].used && !istreams[i].dead && istreams[i].task == task)
+      release(&istreams[i]);
+}
+
+void input_final(void)
+{
+  for (int i = 0; i < MAX_ISTREAMS; i++)
+    if (istreams[i].used)
+      release(&istreams[i]);
+}
+
+/* --- *SoundInput -------------------------------------------------------------------- */
+
+static void say(const char *line)
+{
+  (void)_swix(OS_Write0, _IN(0), line);
+}
+
+/* The next word of s (quoted or not) into w; answers what follows it. */
+static const char *word(const char *s, char *w, size_t size)
+{
+  size_t n = 0;
+  char   q = 0;
+
+  while (*s == ' ')
+    s++;
+  if (*s == '"')
+    q = *s++;
+  while (*s >= ' ' && (q != 0 ? *s != q : *s != ' ')) {
+    if (n + 1 < size)
+      w[n++] = *s;
+    s++;
+  }
+  if (q != 0 && *s == q)
+    s++;
+  w[n] = '\0';
+  return s;
+}
+
+static input_t *by_name(const char *name)
+{
+  input_t *d = NULL;
+
+  lock();
+  for (int i = 0; i < MAX_INPUTS && d == NULL; i++)
+    if (inputs[i].used && strcmp(inputs[i].name, name) == 0)
+      d = &inputs[i];
+  unlock();
+  return d;
+}
+
+static void list(void)
+{
+  char     line[200];
+  input_t *def;
+  int      n = 0;
+
+  lock();
+  def = default_device();
+  unlock();
+  for (int i = 0; i < MAX_INPUTS; i++) {
+    input_t *d = &inputs[i];
+    int32_t  gain;
+    bool     mute;
+
+    if (!d->used)
+      continue;
+    n++;
+    level_of(d, &gain, &mute);
+    snprintf(line, sizeof line,
+             "  %u %-28s%s %u Hz, %u ch; level %d.%02d dB%s (%d to %d); %s, %u stream%s; "
+             "%llu frames in %u pushes, peak %u\r\n",
+             (unsigned)(number_of(d) & 0xFF), d->name, d == def ? " (default)" : "",
+             (unsigned)d->drv->rate, (unsigned)d->drv->channels, (int)(gain / 16),
+             (int)((gain < 0 ? -gain : gain) % 16) * 100 / 16, mute ? ", muted" : "",
+             (int)(d->drv->min_gain / 16), (int)(d->drv->max_gain / 16),
+             d->running ? "running" : "stopped", (unsigned)d->streams, d->streams == 1 ? "" : "s",
+             (unsigned long long)d->frames, (unsigned)d->pushes, (unsigned)d->peak);
+    say(line);
+  }
+  if (n == 0)
+    say("  no sound inputs\r\n");
+  if (default_name[0] != '\0') {
+    snprintf(line, sizeof line, "  default chosen: \"%s\"\r\n", default_name);
+    say(line);
+  }
+  for (int i = 0; i < MAX_ISTREAMS; i++) {
+    istream_t *s = &istreams[i];
+
+    if (!s->used)
+      continue;
+    snprintf(line, sizeof line,
+             "  stream %-22s task %u, %u Hz from %s; waiting %u of %u bytes; captured %llu, "
+             "read %llu bytes; overruns %u\r\n",
+             s->name, (unsigned)s->task, (unsigned)s->rate,
+             s->dev != NULL ? s->dev->name : "(gone)", (unsigned)(s->head - s->tail),
+             (unsigned)s->size, (unsigned long long)s->captured, (unsigned long long)s->read,
+             (unsigned)s->overruns);
+    say(line);
+  }
+}
+
+_kernel_oserror *input_command(const char *args)
+{
+  char     w[NAME_LEN];
+  input_t *d = NULL;
+  bool     any = false;
+
+  for (;;) {
+    _kernel_swi_regs r;
+
+    args = word(args, w, sizeof w);
+    if (w[0] == '\0')
+      break;
+    any = true;
+    if (strcmp(w, "-device") == 0 || strcmp(w, "-default") == 0) {
+      bool make_default = w[2] == 'e' && w[3] == 'f';
+      args = word(args, w, sizeof w);
+      d = by_name(w);
+      if (make_default) {
+        lock();
+        snprintf(default_name, sizeof default_name, "%s", w);
+        if (d != NULL)
+          default_input = number_of(d);
+        unlock();
+      }
+    } else if (strcmp(w, "-level") == 0 || strcmp(w, "-mute") == 0) {
+      bool level = w[1] == 'l';
+      args = word(args, w, sizeof w);
+      if (d == NULL) {
+        lock();
+        d = default_device();
+        unlock();
+      }
+      if (d == NULL)
+        continue;
+      r.r[0] = 2;
+      r.r[1] = (long)number_of(d);
+      if (level) {
+        r.r[2] = (long)(strtol(w, NULL, 10) * 16);
+        r.r[3] = -1;
+      } else {
+        r.r[2] = (long)SOUNDINPUT_KEEP_GAIN;
+        r.r[3] = strcmp(w, "on") == 0 || strcmp(w, "On") == 0 ? 1 : 0;
+      }
+      (void)input_control(&r);
+    } else {
+      return error(0x81EC8u, "Syntax: *SoundInput [-device <name>] [-default <name>] "
+                             "[-level <dB>] [-mute on|off]");
+    }
+  }
+  if (!any)
+    list();
+  return NULL;
+}

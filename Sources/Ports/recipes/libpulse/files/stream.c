@@ -33,9 +33,13 @@
  * to the program's main loop (pa__context_wake), where every callback is
  * made, as the interface requires.
  *
- * Recording and sample uploads are not here yet: SoundStream has no
- * input (Doc.Plans.Audio 4).  RiscOS-64's own, from the interface's
- * documentation. */
+ * A record stream is one SoundStream input stream (Doc.Plans.AudioInput
+ * 3) on the source's device, at the stream's own rate (SoundStream
+ * converts it): a reader thread takes 16-bit stereo from it a few
+ * milliseconds at a time, makes it the stream's format and channels, and
+ * keeps it for pa_stream_peek and pa_stream_drop, telling the main loop
+ * when there is a fragment to read.  Sample uploads are not here.
+ * RiscOS-64's own, from the interface's documentation. */
 
 #include <errno.h>
 #include <math.h>
@@ -51,6 +55,8 @@
 #define XSoundStream_Close         0xA1EC1L
 #define XSoundStream_Write         0xA1EC2L
 #define XSoundStream_Info          0xA1EC3L
+#define XSoundStream_OpenInput     0xA1EC4L
+#define XSoundStream_Read          0xA1EC5L
 #define XSharedSound_HandlerInfo   0x6B442L
 #define XSharedSound_HandlerVolume 0x6B443L
 
@@ -121,6 +127,11 @@ struct pa_stream {
   int                     want_ready, want_started, want_underflow, want_request, want_drained;
   pa_operation           *drain_op;
   int                     wrote_last;     /* the program wrote in its last write callback */
+
+  /* recording */
+  size_t                  peeked;         /* bytes given by pa_stream_peek, not yet dropped */
+  int                     want_read, want_overflow;
+  int64_t                 captured;       /* bytes the reader has kept */
 
   pa_time_event          *timing_event;
   pa_timing_info          timing;
@@ -389,6 +400,85 @@ static void convert(const pa_stream *s, const uint8_t *in, int16_t *out, size_t 
   }
 }
 
+/* The other way, for recording: a sample in the stream's format. */
+static void put_sample(uint8_t *p, pa_sample_format_t f, float v)
+{
+  union { uint32_t u; float f; } x;
+  int32_t i;
+
+  if (v > 1.0f) v = 1.0f;
+  if (v < -1.0f) v = -1.0f;
+  switch (f) {
+  case PA_SAMPLE_U8:
+    p[0] = (uint8_t)(lrintf(v * 127.0f) + 128);
+    break;
+  case PA_SAMPLE_S16LE: case PA_SAMPLE_S16BE:
+    i = lrintf(v * 32767.0f);
+    if (f == PA_SAMPLE_S16LE) { p[0] = (uint8_t)i; p[1] = (uint8_t)(i >> 8); }
+    else { p[1] = (uint8_t)i; p[0] = (uint8_t)(i >> 8); }
+    break;
+  case PA_SAMPLE_FLOAT32LE: case PA_SAMPLE_FLOAT32BE:
+    x.f = v;
+    if (f == PA_SAMPLE_FLOAT32LE) { p[0] = (uint8_t)x.u; p[1] = (uint8_t)(x.u >> 8); p[2] = (uint8_t)(x.u >> 16); p[3] = (uint8_t)(x.u >> 24); }
+    else { p[3] = (uint8_t)x.u; p[2] = (uint8_t)(x.u >> 8); p[1] = (uint8_t)(x.u >> 16); p[0] = (uint8_t)(x.u >> 24); }
+    break;
+  case PA_SAMPLE_S32LE: case PA_SAMPLE_S32BE:
+    i = (int32_t)lrint((double)v * 2147483647.0);
+    if (f == PA_SAMPLE_S32LE) { p[0] = (uint8_t)i; p[1] = (uint8_t)(i >> 8); p[2] = (uint8_t)(i >> 16); p[3] = (uint8_t)(i >> 24); }
+    else { p[3] = (uint8_t)i; p[2] = (uint8_t)(i >> 8); p[1] = (uint8_t)(i >> 16); p[0] = (uint8_t)(i >> 24); }
+    break;
+  case PA_SAMPLE_S24LE: case PA_SAMPLE_S24BE:
+    i = lrintf(v * 8388607.0f);
+    if (f == PA_SAMPLE_S24LE) { p[0] = (uint8_t)i; p[1] = (uint8_t)(i >> 8); p[2] = (uint8_t)(i >> 16); }
+    else { p[2] = (uint8_t)i; p[1] = (uint8_t)(i >> 8); p[0] = (uint8_t)(i >> 16); }
+    break;
+  case PA_SAMPLE_S24_32LE: case PA_SAMPLE_S24_32BE:
+    i = lrintf(v * 8388607.0f);
+    if (f == PA_SAMPLE_S24_32LE) { p[0] = (uint8_t)i; p[1] = (uint8_t)(i >> 8); p[2] = (uint8_t)(i >> 16); p[3] = (uint8_t)(i >> 24); }
+    else { p[3] = (uint8_t)i; p[2] = (uint8_t)(i >> 8); p[1] = (uint8_t)(i >> 16); p[0] = (uint8_t)(i >> 24); }
+    break;
+  default:
+    memset(p, 0, pa_sample_size_of_format(f));
+    break;
+  }
+}
+
+/* 16-bit stereo to frames of the stream's format and channels: a channel
+ * on the left takes the left, on the right the right, anything else
+ * (mono, centre, LFE, rear centre, aux) both halved.  The common case,
+ * S16LE stereo, is a copy. */
+static void unconvert(const pa_stream *s, const int16_t *in, uint8_t *out, size_t frames)
+{
+  unsigned ch = s->ss.channels;
+  size_t   bs = pa_sample_size(&s->ss);
+
+  if (s->ss.format == PA_SAMPLE_S16LE && ch == 2) {
+    memcpy(out, in, frames * 4);
+    return;
+  }
+  for (size_t f = 0; f < frames; f++) {
+    float l = in[2 * f] / 32768.0f, r = in[2 * f + 1] / 32768.0f;
+    for (unsigned c = 0; c < ch; c++) {
+      pa_channel_position_t p = c < s->map.channels ? s->map.map[c] : PA_CHANNEL_POSITION_MONO;
+      float v;
+      switch (p) {
+      case PA_CHANNEL_POSITION_FRONT_LEFT: case PA_CHANNEL_POSITION_REAR_LEFT:
+      case PA_CHANNEL_POSITION_SIDE_LEFT: case PA_CHANNEL_POSITION_FRONT_LEFT_OF_CENTER:
+      case PA_CHANNEL_POSITION_TOP_FRONT_LEFT: case PA_CHANNEL_POSITION_TOP_REAR_LEFT:
+        v = l; break;
+      case PA_CHANNEL_POSITION_FRONT_RIGHT: case PA_CHANNEL_POSITION_REAR_RIGHT:
+      case PA_CHANNEL_POSITION_SIDE_RIGHT: case PA_CHANNEL_POSITION_FRONT_RIGHT_OF_CENTER:
+      case PA_CHANNEL_POSITION_TOP_FRONT_RIGHT: case PA_CHANNEL_POSITION_TOP_REAR_RIGHT:
+        v = r; break;
+      default:
+        v = (l + r) * 0.5f; break;
+      }
+      put_sample(out, s->ss.format, v);
+      out += bs;
+    }
+  }
+}
+
 /* --- SoundStream -------------------------------------------------------------------- */
 
 static int ss_open(pa_stream *s, uint32_t rate)
@@ -578,6 +668,82 @@ static void *feeder(void *arg)
   return NULL;
 }
 
+/* The reader thread of a record stream: SoundStream's input stream into
+ * the stream's buffer, a few milliseconds at a time (SoundStream_Read
+ * without its wait, so a stream being torn down is never left inside
+ * it).  A full buffer loses its oldest bytes (an overflow), unless the
+ * program has some of them peeked, when the newest are lost instead. */
+static void *recorder(void *arg)
+{
+  pa_stream *s = arg;
+  size_t     fs = frame_size(s), chunk = s->chunk_frames;
+  int16_t   *in = pa_xmalloc(chunk * 4u);
+  uint8_t   *out = pa_xmalloc(chunk * fs);
+
+  pthread_mutex_lock(&s->lock);
+  while (!s->quit) {
+    long   r[8] = { s->handle, (long)(uintptr_t)in, (long)(chunk * 4u), 0 };
+    size_t frames, n;
+
+    pthread_mutex_unlock(&s->lock);
+    if (pa__swi(XSoundStream_Read, r)) {
+      if (debug())
+        fprintf(stderr, "libpulse: SoundStream_Read: %s\n", (const char *)(r[0] + 4));
+      r[2] = 0;
+    }
+    frames = (size_t)r[2] / 4u;
+    if (frames > 0)
+      unconvert(s, in, out, frames);
+    pthread_mutex_lock(&s->lock);
+    if (frames == 0) {
+      struct timespec ts;
+      clock_gettime(CLOCK_REALTIME, &ts);
+      ts.tv_nsec += (long)(CHUNK_MS * 1000000L / 2);
+      if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+      }
+      pthread_cond_timedwait(&s->cond, &s->lock, &ts);
+      continue;
+    }
+    if (s->corked)
+      continue;
+    n = frames * fs;
+    if (s->len + n > s->cap) {
+      size_t over = s->len + n - s->cap;
+      if (s->peeked > 0 || over > s->len) {
+        n = s->cap - s->len;               /* the newest lost */
+        n -= n % fs;
+      } else {
+        s->rd = (s->rd + over) % s->cap;   /* the oldest lost */
+        s->len -= over;
+        s->read_index += (int64_t)over;
+      }
+      s->want_overflow = 1;
+    }
+    {
+      size_t wr = (s->rd + s->len) % s->cap, first = s->cap - wr < n ? s->cap - wr : n;
+      memcpy(s->buf + wr, out, first);
+      memcpy(s->buf, out + first, n - first);
+    }
+    s->len += n;
+    s->captured += (int64_t)n;
+    s->write_index += (int64_t)n;
+    if (!s->playing) {
+      s->playing = 1;
+      s->want_started = 1;
+    }
+    if (s->len >= s->attr.fragsize || s->want_overflow) {
+      s->want_read = 1;
+      wake_loop(s);
+    }
+  }
+  pthread_mutex_unlock(&s->lock);
+  pa_xfree(in);
+  pa_xfree(out);
+  return NULL;
+}
+
 /* --- in the program's main loop ----------------------------------------------------- */
 
 static void fill_timing(pa_stream *s)
@@ -587,6 +753,16 @@ static void fill_timing(pa_stream *s)
   memset(t, 0, sizeof *t);
   pa_gettimeofday(&t->timestamp);
   t->synchronized_clocks = 1;
+  if (s->direction == PA_STREAM_RECORD) {
+    pthread_mutex_lock(&s->lock);
+    t->playing = !s->corked;
+    t->write_index = s->write_index;      /* captured */
+    t->read_index = s->read_index;        /* read by the program */
+    t->source_usec = pa_bytes_to_usec((uint64_t)ss_queued(s) / 4u * frame_size(s), &s->ss);
+    pthread_mutex_unlock(&s->lock);
+    s->timing_valid = 1;
+    return;
+  }
   update_played(s);
   played = s->played / 4u + s->offset_frames;
   t->sink_usec = SINK_LATENCY + (pa_usec_t)ss_queued(s) / 4u * PA_USEC_PER_SEC / (s->ss.rate ? s->ss.rate : 1);
@@ -623,6 +799,8 @@ void pa__stream_dispatch(pa_stream *s)
   if (debug())
     fprintf(stderr, "libpulse: stream dispatch\n");
   pthread_mutex_lock(&s->lock);
+  int read = s->want_read, overflow = s->want_overflow;
+  s->want_read = s->want_overflow = 0;
   ready = s->want_ready;
   started = s->want_started;
   underflow = s->want_underflow;
@@ -646,6 +824,16 @@ void pa__stream_dispatch(pa_stream *s)
       s->started_cb(s, s->started_ud);
     if (underflow && s->underflow_cb)
       s->underflow_cb(s, s->underflow_ud);
+    if (overflow && s->overflow_cb)
+      s->overflow_cb(s, s->overflow_ud);
+    if (read && s->read_cb != NULL && s->direction == PA_STREAM_RECORD) {
+      size_t n;
+      pthread_mutex_lock(&s->lock);
+      n = s->len;
+      pthread_mutex_unlock(&s->lock);
+      if (n > 0)
+        s->read_cb(s, n, s->read_ud);
+    }
     if (request) {
       size_t w;
       pthread_mutex_lock(&s->lock);
@@ -900,11 +1088,82 @@ EXPORT int pa_stream_connect_playback(pa_stream *s, const char *dev, const pa_bu
 
 EXPORT int pa_stream_connect_record(pa_stream *s, const char *dev, const pa_buffer_attr *attr, unsigned flags)
 {
-  (void)dev;
-  (void)attr;
-  (void)flags;
-  pa__context_set_error(s->c, PA_ERR_NOTSUPPORTED);
-  return -PA_ERR_NOTSUPPORTED;
+  size_t   fs, bps;
+  long     device = 0;
+  char     name[32];
+  const char *app;
+  long     r[8] = { 0 };
+
+  if (s->state != PA_STREAM_UNCONNECTED || pa_context_get_state(s->c) != PA_CONTEXT_READY) {
+    pa__context_set_error(s->c, PA_ERR_BADSTATE);
+    return -PA_ERR_BADSTATE;
+  }
+  if (dev != NULL && (device = pa__source_device(dev)) < 0) {
+    pa__context_set_error(s->c, PA_ERR_NOENTITY);
+    return -PA_ERR_NOENTITY;
+  }
+  if (s->ss.rate < 8000 || s->ss.rate > 192000 || s->ss.format == PA_SAMPLE_ALAW ||
+      s->ss.format == PA_SAMPLE_ULAW) {
+    pa__context_set_error(s->c, PA_ERR_NOTSUPPORTED);
+    return -PA_ERR_NOTSUPPORTED;
+  }
+  s->direction = PA_STREAM_RECORD;
+  s->flags = flags;
+  s->chunk_frames = s->ss.rate * CHUNK_MS / 1000u;
+  fs = frame_size(s);
+  bps = pa_bytes_per_second(&s->ss);
+  s->attr.maxlength = attr && attr->maxlength != (uint32_t)-1 && attr->maxlength ? attr->maxlength
+                                                                                 : (uint32_t)(bps * 2);
+  if (s->attr.maxlength > MAX_BUFFER)
+    s->attr.maxlength = MAX_BUFFER;
+  if (s->attr.maxlength < 4u * s->chunk_frames * fs)
+    s->attr.maxlength = (uint32_t)(4u * s->chunk_frames * fs);
+  s->attr.maxlength -= s->attr.maxlength % (uint32_t)fs;
+  /* A fragment: what the program asked, else 20 ms (the read callback's
+   * pace). */
+  s->attr.fragsize = attr && attr->fragsize != (uint32_t)-1 && attr->fragsize ? attr->fragsize
+                                                                              : (uint32_t)(bps / 50);
+  if (s->attr.fragsize < fs)
+    s->attr.fragsize = (uint32_t)fs;
+  if (s->attr.fragsize > s->attr.maxlength / 2)
+    s->attr.fragsize = s->attr.maxlength / 2;
+  s->attr.fragsize -= s->attr.fragsize % (uint32_t)fs;
+  s->attr.tlength = s->attr.prebuf = s->attr.minreq = (uint32_t)-1;
+  app = pa__context_name(s->c);
+  snprintf(name, sizeof name, "%s", app != NULL && app[0] ? app : (s->name ? s->name : "PulseAudio"));
+  r[0] = device > 0 ? 1 : 0;
+  r[1] = (long)s->ss.rate;
+  r[2] = (long)(uintptr_t)name;
+  r[3] = (long)(s->chunk_frames * 4u * 2u);
+  r[4] = device;
+  if (pa__swi(XSoundStream_OpenInput, r)) {
+    if (debug())
+      fprintf(stderr, "libpulse: SoundStream_OpenInput: %s\n", (const char *)(r[0] + 4));
+    pa__context_set_error(s->c, PA_ERR_NOENTITY);
+    return -PA_ERR_NOENTITY;
+  }
+  s->handle = r[0];
+  s->ring_bytes = (uint32_t)r[2];
+  if (debug())
+    fprintf(stderr, "libpulse: SoundStream_OpenInput %u Hz -> handle %lx, device %ld at %ld Hz\n",
+            s->ss.rate, r[0], r[4] & 0xFF, r[3]);
+  s->cap = s->attr.maxlength;
+  s->buf = pa_xmalloc(s->cap);
+  s->corked = (flags & PA_STREAM_START_CORKED) != 0;
+  s->index = next_index++;
+  if (pthread_create(&s->feeder, NULL, recorder, s) != 0) {
+    ss_close(s, 1);
+    pa__context_set_error(s->c, PA_ERR_INTERNAL);
+    return -PA_ERR_INTERNAL;
+  }
+  s->feeder_running = 1;
+  set_state(s, PA_STREAM_CREATING);
+  pthread_mutex_lock(&s->lock);
+  s->want_ready = 1;
+  pthread_mutex_unlock(&s->lock);
+  pa__context_wake(s->c);
+  pa__context_notify_source_output(s->c, PA_SUBSCRIPTION_EVENT_NEW, s->index);
+  return 0;
 }
 
 EXPORT int pa_stream_connect_upload(pa_stream *s, size_t length)
@@ -928,7 +1187,10 @@ EXPORT int pa_stream_disconnect(pa_stream *s)
   }
   pa_stream_ref(s);
   teardown(s);
-  pa__context_notify_sink_input(s->c, PA_SUBSCRIPTION_EVENT_REMOVE, s->index);
+  if (s->direction == PA_STREAM_RECORD)
+    pa__context_notify_source_output(s->c, PA_SUBSCRIPTION_EVENT_REMOVE, s->index);
+  else
+    pa__context_notify_sink_input(s->c, PA_SUBSCRIPTION_EVENT_REMOVE, s->index);
   set_state(s, PA_STREAM_TERMINATED);
   /* With a server the change arrives as a reply that ends the program's
    * poll; programs iterate once more, blocking, before they look at the
@@ -1044,26 +1306,63 @@ EXPORT int pa_stream_write(pa_stream *s, const void *data, size_t nbytes, pa_fre
   return pa_stream_write_ext_free(s, data, nbytes, free_cb, (void *)data, offset, seek);
 }
 
+/* --- reading ------------------------------------------------------------------------ */
+
+/* The next run of the buffer that is in one piece (the buffer is a ring:
+ * the rest comes at the next peek); a NULL and 0 if there is nothing. */
 EXPORT int pa_stream_peek(pa_stream *s, const void **data, size_t *nbytes)
 {
   if (data)
     *data = NULL;
   if (nbytes)
     *nbytes = 0;
-  pa__context_set_error(s->c, PA_ERR_BADSTATE);
-  return -PA_ERR_BADSTATE;
+  if (s->state != PA_STREAM_READY || s->direction != PA_STREAM_RECORD || data == NULL ||
+      nbytes == NULL) {
+    pa__context_set_error(s->c, PA_ERR_BADSTATE);
+    return -PA_ERR_BADSTATE;
+  }
+  pthread_mutex_lock(&s->lock);
+  if (s->len > 0) {
+    size_t n = s->cap - s->rd < s->len ? s->cap - s->rd : s->len;
+    *data = s->buf + s->rd;
+    *nbytes = n;
+    s->peeked = n;
+  }
+  pthread_mutex_unlock(&s->lock);
+  return 0;
 }
 
 EXPORT int pa_stream_drop(pa_stream *s)
 {
-  pa__context_set_error(s->c, PA_ERR_BADSTATE);
-  return -PA_ERR_BADSTATE;
+  if (s->state != PA_STREAM_READY || s->direction != PA_STREAM_RECORD || s->peeked == 0) {
+    pa__context_set_error(s->c, PA_ERR_BADSTATE);
+    return -PA_ERR_BADSTATE;
+  }
+  pthread_mutex_lock(&s->lock);
+  s->rd = (s->rd + s->peeked) % s->cap;
+  s->len -= s->peeked;
+  s->read_index += (int64_t)s->peeked;
+  s->peeked = 0;
+  if (s->len >= s->attr.fragsize) {         /* more already there: say so */
+    s->want_read = 1;
+    wake_loop(s);
+  }
+  pthread_mutex_unlock(&s->lock);
+  return 0;
 }
 
-EXPORT size_t pa_stream_readable_size(const pa_stream *s)
+EXPORT size_t pa_stream_readable_size(const pa_stream *cs)
 {
-  pa__context_set_error(s->c, PA_ERR_BADSTATE);
-  return (size_t)-1;
+  pa_stream *s = (pa_stream *)cs;
+  size_t     n;
+  if (s->state != PA_STREAM_READY || s->direction != PA_STREAM_RECORD) {
+    pa__context_set_error(s->c, PA_ERR_BADSTATE);
+    return (size_t)-1;
+  }
+  pthread_mutex_lock(&s->lock);
+  n = s->len;
+  pthread_mutex_unlock(&s->lock);
+  return n;
 }
 
 /* --- control ------------------------------------------------------------------------ */
@@ -1112,6 +1411,16 @@ EXPORT pa_operation *pa_stream_cork(pa_stream *s, int b, pa_stream_success_cb_t 
 EXPORT pa_operation *pa_stream_flush(pa_stream *s, pa_stream_success_cb_t cb, void *userdata)
 {
   STREAM_READY(s);
+  if (s->direction == PA_STREAM_RECORD) {
+    pthread_mutex_lock(&s->lock);
+    if (s->peeked == 0) {
+      s->read_index += (int64_t)s->len;
+      s->len = 0;
+      s->rd = 0;
+    }
+    pthread_mutex_unlock(&s->lock);
+    return pa__stream_op(s->c, s, (void *)cb, userdata, PA_OK);
+  }
   pthread_mutex_lock(&s->lock);
   s->offset_frames += s->len / frame_size(s);
   s->read_index += (int64_t)s->len;
@@ -1214,6 +1523,16 @@ EXPORT int pa_stream_get_time(pa_stream *s, pa_usec_t *r_usec)
     pa__context_set_error(s->c, PA_ERR_BADSTATE);
     return -PA_ERR_BADSTATE;
   }
+  if (s->direction == PA_STREAM_RECORD) {
+    /* What the program has read, as time (PulseAudio's for a record
+     * stream: the read index plus what waits in the buffer). */
+    pthread_mutex_lock(&s->lock);
+    t = pa_bytes_to_usec((uint64_t)(s->read_index + (int64_t)s->len), &s->ss);
+    pthread_mutex_unlock(&s->lock);
+    if (r_usec)
+      *r_usec = t;
+    return 0;
+  }
   update_played(s);
   t = (s->played / 4u + s->offset_frames) * PA_USEC_PER_SEC / s->ss.rate;
   t = t > SINK_LATENCY ? t - SINK_LATENCY : 0;
@@ -1231,6 +1550,16 @@ EXPORT int pa_stream_get_latency(pa_stream *s, pa_usec_t *r_usec, int *negative)
   int r = pa_stream_get_time(s, &t);
   if (r != 0)
     return r;
+  if (s->direction == PA_STREAM_RECORD) {
+    /* What waits to be read, here and in SoundStream's ring. */
+    pthread_mutex_lock(&s->lock);
+    w = pa_bytes_to_usec((uint64_t)s->len, &s->ss);
+    pthread_mutex_unlock(&s->lock);
+    w += pa_bytes_to_usec((uint64_t)ss_queued(s) / 4u * frame_size(s), &s->ss);
+    if (r_usec) *r_usec = w;
+    if (negative) *negative = 0;
+    return 0;
+  }
   w = pa_bytes_to_usec((uint64_t)s->write_index, &s->ss);
   if (w >= t) {
     if (r_usec) *r_usec = w - t;

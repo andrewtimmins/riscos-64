@@ -234,6 +234,51 @@ int main(void)
   fail_at = 3;
   check(!es8316_start(reg_write, delay, NULL, 0), "a failed write fails the set-up");
 
+  /* The capture side (Doc.Plans.AudioInput 4). */
+  {
+    size_t   len = pl330_cyclic_rx_program(code, sizeof code, RING_BUS, FIFO_BUS, 8, 2048, 3, true);
+    unsigned ldp = 0, st = 0, sev = 0;
+    check(len > 0 && code[0] == PL330_DMAMOV && code[1] == 1 && rd32(code + 2) == pl330_ccr_rx(true),
+          "the receive program: CCR first");
+    check(code[6] == PL330_DMAMOV && code[7] == 0 && rd32(code + 8) == FIFO_BUS,
+          "  SAR the FIFO");
+    check((pl330_ccr_rx(false) & 1u) == 0 && (pl330_ccr_rx(false) & (1u << 14)) != 0,
+          "  source fixed, destination incrementing");
+    for (size_t i = 0; i + 1 < len; i++) {
+      if (code[i] == PL330_DMALDP_B && code[i + 1] == (3u << 3))
+        ldp++;
+      if (code[i] == PL330_DMAST)
+        st++;
+      if (code[i] == PL330_DMASEV)
+        sev++;
+    }
+    check(ldp == 8 && st >= 8 && sev == 0, "  a load from the peripheral and a store each period, no event");
+    check(code[len - 1] == PL330_DMAEND, "  it ends with DMAEND");
+  }
+  {
+    unsigned pga, adc;
+    es8316_gain_split(0, &pga, &adc);
+    check(pga == 1 && adc == 0, "0 dB: PGA 0 dB, ADC 0 dB");
+    es8316_gain_split(24 * 16, &pga, &adc);
+    check(pga == 10 && adc == 0 && es8316_gain_join(pga, adc) == 24 * 16, "+24 dB: the PGA's most");
+    es8316_gain_split(17 * 16, &pga, &adc);
+    check(pga == 7 && es8316_gain_join(pga, adc) == 16 * 16, "+17 dB: +16 on the PGA (none over)");
+    es8316_gain_split(-10 * 16, &pga, &adc);
+    check(pga == 1 && adc == 20 && es8316_gain_join(pga, adc) == -10 * 16, "-10 dB: on the ADC");
+    es8316_gain_split(-200 * 16, &pga, &adc);
+    check(adc == 0xC0, "no lower than -96 dB");
+    memset(regs, 0, sizeof regs);
+    fail_at = 1000;
+    writes = 0;
+    check(es8316_capture(reg_write, NULL, true, ES8316_INPUT_MIC1_BOOST) &&
+          regs[ES8316_ADC_PDN_LINSEL] == 0x20 && regs[ES8316_SYS_PDN] == 0 &&
+          regs[ES8316_SERDATA_ADC] == 0x0C && regs[ES8316_ADCOSR] == 0x20,
+          "capture on: MIC1 boosted, ADC and mic bias powered, 16 bits, oversampling 32");
+    check(es8316_capture(reg_write, NULL, false, ES8316_INPUT_MIC1) &&
+          regs[ES8316_ADC_PDN_LINSEL] == 0xC0 && regs[ES8316_SYS_PDN] == 0x26,
+          "capture off: the ADC and mic bias down, playback's references kept");
+  }
+
   printf("rksoundtest: %u checks, %u failed\n", checks, failures);
   return failures != 0;
 }

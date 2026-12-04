@@ -60,6 +60,7 @@
 #include "RKSoundHdr.h"
 #include "rksound.h"
 #include "soundsys.h"
+#include "soundinput.h"
 
 #define AUDIO_LEVEL 7L
 
@@ -148,7 +149,7 @@ static uint32_t          pio_off, pio_period, said_periods;
 static uint64_t          start_at_ns;
 static char              abort_tag;        /* the abort line's handler's private word */
 
-enum { CMD_START, CMD_STOP, CMD_MIX };
+enum { CMD_START, CMD_STOP, CMD_MIX, CMD_CAP_START, CMD_CAP_STOP, CMD_CAP_LEVEL };
 
 typedef struct {
   volatile uint32_t ready;
@@ -190,6 +191,62 @@ typedef struct {
 } stats_t;
 
 static stats_t stats;
+
+/* --- capture (Doc.Plans.AudioInput 4) ------------------------------------------------ */
+
+/* The ES8316's ADC through I2S1's receive side into a ring of uncached
+ * memory, filled for ever by PL330 channel 1 on I2S1's receive request
+ * (rk3399-base.dtsi: dmas = <&dmac_bus 2>, <&dmac_bus 3>, "tx", "rx"),
+ * with no interrupt: the worker reads the channel's DAR each time it
+ * wakes (every period while playing, and a ticker every centisecond while
+ * capturing) and pushes what has arrived to SoundStream as the device
+ * "Built-in microphone".  While capturing, the transmitter is kept running
+ * (it is not stopped for silence): with CKR's TRCM the receiver is framed
+ * by the transmitter's LRCK, the one LRCK the codec has. */
+#define CAP_CHANNEL 1u
+#define CAP_PERIODS 8u
+#define CAP_WORDS   2048u                 /* frames a period: 42.7 ms */
+#define CAP_RING    (CAP_PERIODS * CAP_WORDS * 4u)
+
+static uint8_t             *cap_ring, *cap_program;
+static uint64_t             cap_phys;
+static volatile bool        capturing;
+static bool                 cap_ticking;
+static uint32_t             cap_off;
+static uint32_t             cap_device;   /* SoundStream's number, 0 not registered */
+static soundstream_push_fn *cap_push;
+static soundstream_input_t  cap_desc;
+/* The built-in microphone is on MIC1 (LIN1/RIN1): the Pinebook Pro's
+ * schematic v2.1, "Custom ES8316": MIC_IN1P/N from the microphone's
+ * connector, fed from VCC_MICBIAS through R143, with Q15 across it driven
+ * by MIC_CUT from the keyboard's controller (Fn+F10 turns the microphone
+ * off and on; the Caps Lock light flashes three times for off, twice for
+ * on).  MIC2 is the headset jack's (HP_HOOK). */
+static unsigned             cap_input = ES8316_INPUT_MIC1_BOOST;
+static volatile int32_t     cap_gain = 10 * 16;   /* +10 dB on the PGA, after the 20 dB boost */
+static volatile uint32_t    cap_mute;
+static uint64_t             cap_frames, cap_polls, cap_starts;
+static uint32_t             cap_peak;
+static uint32_t             cap_dar_bad;
+
+/* The ADC's slot alignment, checked at each start.  Powered up, the
+ * ES8316's ADC came up in one of two states, alternately from one
+ * power-up to the next (04/12/2026, the Pinebook Pro): in one, the same
+ * sample in both of I2S1's halves (the ADC is mono and fills both slots);
+ * in the other, bits from the wrong place in the slot.  Kept powered, it
+ * stays as it came up.  So the first CHECK_FRAMES after a start are only
+ * looked at: both halves equal in most of them, it is aligned and the
+ * samples go to SoundStream; if not, the ADC is powered down and up again
+ * and looked at again (at most CHECK_TRIES times).  Zeros are pushed
+ * meanwhile, so the stream's time runs on. */
+#define CHECK_FRAMES 2400u                /* 50 ms */
+#define CHECK_TRIES  6u
+static bool                 cap_aligned;
+static uint32_t             cap_check_seen, cap_check_equal, cap_check_tries;
+static uint64_t             cap_realigns;
+
+static uint32_t rx_xfer(void)  { return capturing ? I2S_XFER_RXS : 0u; }
+static uint32_t rx_dmacr(void) { return capturing ? I2S_DMACR_RDL(16) | I2S_DMACR_RDE : 0u; }
 
 /* --- helpers --------------------------------------------------------------------------- */
 
@@ -642,7 +699,7 @@ static void do_stop(void)
   }
   if (!streaming)
     return;
-  i2s_wr(I2S_XFER, 0);
+  i2s_wr(I2S_XFER, rx_xfer());
   i2s_wr(I2S_INTCR, 0);
   if (pio)
     hal(EntryNo_HAL_IRQDisable, (long)info.i2s_device, 0, 0, 0);
@@ -650,7 +707,7 @@ static void do_stop(void)
     dma_stop();
     lines(false);
   }
-  i2s_wr(I2S_DMACR, I2S_DMACR_TDL(16));
+  i2s_wr(I2S_DMACR, I2S_DMACR_TDL(16) | rx_dmacr());
   i2s_clear_tx();
   (void)hal(EntryNo_HAL_Audio, HAL_AUDIO_AMPLIFIER, 0, 0, 0);
   jack = -1;
@@ -696,11 +753,16 @@ static void do_start(const uint8_t *first)
     say("RKSound: starting: I2S1 at &%lX, %u periods of %u frames, by %s", (unsigned long)info.i2s_base,
         (unsigned)periods, (unsigned)frames, pio ? "PIO (I2S1's interrupt)" : "DMA (PL330 channel 0)");
   }
+  /* Both stopped, and started again together below: the receiver started
+   * on its own, mid-frame, put the ADC's slot in either half of its words
+   * from one start to the next (04/12/2026). */
   i2s_wr(I2S_XFER, 0);
   i2s_clear_tx();
   i2s_wr(I2S_TXCR, I2S_TXCR_VDW(16));
-  i2s_wr(I2S_CKR, I2S_CKR_MDIV(info.mclk / (RATE * 64u)) | I2S_CKR_TSD(64) | I2S_CKR_RSD(64));
-  i2s_wr(I2S_DMACR, pio ? I2S_DMACR_TDL(16) : I2S_DMACR_TDL(16) | I2S_DMACR_TDE);
+  if (!capturing)                         /* else set already, and the receiver running on it */
+    i2s_wr(I2S_CKR, I2S_CKR_MDIV(info.mclk / (RATE * 64u)) | I2S_CKR_TSD(64) | I2S_CKR_RSD(64) |
+                    I2S_CKR_TRCM_TX);
+  i2s_wr(I2S_DMACR, (pio ? I2S_DMACR_TDL(16) : I2S_DMACR_TDL(16) | I2S_DMACR_TDE) | rx_dmacr());
   __atomic_store_n(&done, 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&produced, first != NULL ? 1u : periods, __ATOMIC_RELEASE);
   if (first == NULL) {
@@ -723,7 +785,7 @@ static void do_start(const uint8_t *first)
     pio_feed();
     i2s_wr(I2S_INTCR, I2S_INTCR_TXEIE | I2S_INTCR_TFT(16) | I2S_INTCR_TXUIC);
     streaming = true;
-    i2s_wr(I2S_XFER, I2S_XFER_TXS);
+    i2s_wr(I2S_XFER, I2S_XFER_TXS | rx_xfer());
     hal(EntryNo_HAL_IRQEnable, (long)info.i2s_device, 0, 0, 0);
     jack_check();
     return;
@@ -735,7 +797,7 @@ static void do_start(const uint8_t *first)
     do_start(first);
     return;
   }
-  i2s_wr(I2S_XFER, I2S_XFER_TXS);
+  i2s_wr(I2S_XFER, I2S_XFER_TXS | rx_xfer());
   streaming = true;
   jack_check();
 }
@@ -765,7 +827,7 @@ static void rksound_probe_off(void)
 static void do_suspend(void)
 {
   __atomic_store_n(&want_suspend, 0u, __ATOMIC_RELEASE);
-  if (!streaming || suspended)
+  if (!streaming || suspended || capturing)  /* the receiver needs the transmitter's LRCK */
     return;
   if (!probe_ticking) {
     if (_swix(OS_CallEvery, _INR(0, 2), PROBE_CS - 1L, rksound_probe_entry, pw_saved) != NULL)
@@ -829,6 +891,291 @@ static void probe(void)
   }
 }
 
+/* --- capture, on the worker ------------------------------------------------------- */
+
+/* The ticker that wakes the worker while capturing (a ticker must not wait). */
+_kernel_oserror *rksound_cap_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rksound_cap_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (capturing)
+    wake_worker();
+  return NULL;
+}
+
+/* The input: RKSound$Mic "1" or "2" (MIC1 or MIC2), with "B" after for the
+ * 20 dB boost, else what this was built with. */
+static unsigned cap_input_chosen(void)
+{
+  char v[8];
+  long n = 0;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "RKSound$Mic", v, (long)sizeof v - 1, 0L, 3L,
+            &n) == NULL && n > 0) {
+    v[n] = 0;
+    if (v[0] == '1' || v[0] == '2')
+      return (v[0] == '1' ? ES8316_INPUT_MIC1 : ES8316_INPUT_MIC2) +
+             (v[1] == 'B' || v[1] == 'b' ? 2u : 0u);
+  }
+  return cap_input;
+}
+
+static void cap_level(void)
+{
+  unsigned pga, adc;
+
+  es8316_gain_split(cap_gain, &pga, &adc);
+  if (codec_ok)
+    (void)es8316_capture_level(codec_write, NULL, pga, adc);
+}
+
+/* frames 32-bit words of the ring: how many have both halves equal. */
+static uint32_t equal_halves(const uint32_t *w, uint32_t frames)
+{
+  uint32_t n = 0;
+
+  for (uint32_t k = 0; k < frames; k++)
+    if ((w[k] & 0xFFFFu) == (w[k] >> 16))
+      n++;
+  return n;
+}
+
+static void cap_stop_now(void);
+static void cap_start_now(void);
+
+/* Powering the ADC down and up again alone left it as it was; the whole
+ * capture stopped and started again (codec, receiver, transmitter and
+ * DMA) comes up in the other state (04/12/2026). */
+static void cap_realign(void)
+{
+  uint32_t tries = cap_check_tries;
+
+  cap_realigns++;
+  cap_stop_now();
+  cap_start_now();
+  cap_check_tries = tries;
+}
+
+/* The mono samples (the high halves) of frames words, pushed. */
+static void push_mono(const uint32_t *w, uint32_t frames)
+{
+  int16_t mono[256];
+
+  for (uint32_t k = 0; k < frames;) {
+    uint32_t n = frames - k < 256u ? frames - k : 256u;
+    for (uint32_t i = 0; i < n; i++)
+      mono[i] = cap_mute != 0 || !cap_aligned ? 0 : (int16_t)(w[k + i] >> 16);
+    cap_push(cap_device, mono, n);
+    k += n;
+  }
+}
+
+static void cap_poll(void)
+{
+  uint32_t dar, off;
+
+  if (!capturing)
+    return;
+  cap_polls++;
+  dar = dma_rd(PL330_DAR(CAP_CHANNEL));
+  if (dar < (uint32_t)cap_phys || dar > (uint32_t)cap_phys + CAP_RING) {
+    cap_dar_bad++;
+    return;
+  }
+  off = (dar - (uint32_t)cap_phys) & ~3u;
+  if (off == CAP_RING)
+    off = 0;
+  while (cap_off != off) {
+    uint32_t       bytes = off > cap_off ? off - cap_off : CAP_RING - cap_off;
+    const int16_t *f = (const int16_t *)(const void *)(cap_ring + cap_off);
+    uint32_t       frames = bytes / 4u;
+
+    for (uint32_t k = 1; k < frames * 2u; k += 2u) {
+      uint32_t a = f[k] < 0 ? (uint32_t)(-(int32_t)f[k]) : (uint32_t)f[k];
+      if (a > cap_peak)
+        cap_peak = a;
+    }
+    cap_frames += frames;
+    if (!cap_aligned) {
+      cap_check_seen += frames;
+      cap_check_equal += equal_halves((const uint32_t *)(const void *)f, frames);
+      if (cap_check_seen >= CHECK_FRAMES) {
+        if (cap_check_equal * 10u >= cap_check_seen * 9u || cap_check_tries >= CHECK_TRIES) {
+          cap_aligned = true;
+          if (cap_starts <= 12u)
+            say("RKSound: capture aligned after %u tr%s (%u of %u frames with both halves equal)",
+                (unsigned)cap_check_tries, cap_check_tries == 1 ? "y" : "ies",
+                (unsigned)cap_check_equal, (unsigned)cap_check_seen);
+        }
+        else {
+          cap_check_tries++;
+          cap_realign();
+          return;                         /* the ring starts again */
+        }
+        cap_check_seen = cap_check_equal = 0;
+      }
+    }
+    if (cap_push != NULL && cap_device != 0)
+      push_mono((const uint32_t *)(const void *)f, frames);
+    cap_off = (cap_off + bytes) % CAP_RING;
+  }
+}
+
+static void cap_stop_now(void)
+{
+  uint32_t i0, i1;
+
+  if (!capturing)
+    return;
+  i2s_wr(I2S_DMACR, i2s[I2S_DMACR / 4u] & ~(I2S_DMACR_RDE | (0x1Fu << 16)));
+  i2s_wr(I2S_XFER, i2s[I2S_XFER / 4u] & ~I2S_XFER_RXS);
+  pl330_dmakill(CAP_CHANNEL, &i0, &i1);
+  (void)dbg_run(i0, i1);
+  i2s_wr(I2S_CLR, I2S_CLR_RXC);
+  for (unsigned i = 0; i < 10000u && (i2s[I2S_CLR / 4u] & I2S_CLR_RXC) != 0; i++)
+    sound_cpu_relax();
+  capturing = false;
+  if (codec_ok)
+    (void)es8316_capture(codec_write, NULL, false, cap_input_chosen());
+  if (cap_ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), rksound_cap_tick_entry, pw_saved);
+  cap_ticking = false;
+}
+
+static void cap_start_now(void)
+{
+  uint32_t i0, i1;
+  size_t   len;
+
+  if (capturing || cap_ring == NULL)
+    return;
+  if (codec_ok) {
+    (void)es8316_capture(codec_write, NULL, true, cap_input_chosen());
+    cap_level();
+  }
+  len = pl330_cyclic_rx_program(cap_program, PROGRAM, (uint32_t)cap_phys,
+                                (uint32_t)(info.i2s_base + I2S_RXDR), CAP_PERIODS, CAP_WORDS,
+                                info.dma_request + 1u, dma_ns);
+  if (len == 0) {
+    say("RKSound: the receive program did not fit");
+    return;
+  }
+  memset(cap_ring, 0, CAP_RING);
+  dsb();
+  i2s_wr(I2S_XFER, 0);                    /* both: started again together, below */
+  i2s_wr(I2S_CLR, I2S_CLR_RXC);
+  for (unsigned i = 0; i < 10000u && (i2s[I2S_CLR / 4u] & I2S_CLR_RXC) != 0; i++)
+    sound_cpu_relax();
+  i2s_wr(I2S_RXCR, I2S_TXCR_VDW(16));
+  i2s_wr(I2S_CKR, I2S_CKR_MDIV(info.mclk / (RATE * 64u)) | I2S_CKR_TSD(64) | I2S_CKR_RSD(64) |
+                    I2S_CKR_TRCM_TX);
+  pl330_dmago(CAP_CHANNEL, (uint32_t)(cap_phys + CAP_RING), dma_ns, &i0, &i1);
+  if (!dbg_run(i0, i1)) {
+    say("RKSound: the PL330 would not start the receive channel");
+    return;
+  }
+  cap_off = 0;
+  cap_aligned = false;
+  cap_check_seen = cap_check_equal = cap_check_tries = 0;
+  capturing = true;
+  cap_starts++;
+  i2s_wr(I2S_DMACR, i2s[I2S_DMACR / 4u] | I2S_DMACR_RDL(16) | I2S_DMACR_RDE);
+  if (streaming)
+    i2s_wr(I2S_XFER, I2S_XFER_TXS | I2S_XFER_RXS);
+  else if (__atomic_load_n(&running, __ATOMIC_ACQUIRE) != 0) {
+    if (suspended)
+      stats.resumes++;
+    do_start(NULL);                       /* the transmitter makes the frame clock */
+    if (streaming)
+      fill();
+  }
+  if (!cap_ticking &&
+      _swix(OS_CallEvery, _INR(0, 2), 0L, rksound_cap_tick_entry, pw_saved) == NULL)
+    cap_ticking = true;
+  if (cap_starts <= 3u)
+    say("RKSound: capturing from the ES8316's MIC%u%s: I2S1 receiving, PL330 channel %u on "
+        "request %u into %u periods of %u frames", (cap_input_chosen() & 1u) + 1u,
+        cap_input_chosen() >= 2u ? " (20 dB boost)" : "", CAP_CHANNEL,
+        (unsigned)info.dma_request + 1u, CAP_PERIODS, CAP_WORDS);
+}
+
+/* SoundStream's calls (Common h.soundinput), on the caller's thread: each
+ * is posted to the worker, which owns the hardware. */
+static bool cap_start(void *ctx)
+{
+  (void)ctx;
+  post(CMD_CAP_START, 0);
+  return true;
+}
+
+static void cap_stop(void *ctx)
+{
+  (void)ctx;
+  post(CMD_CAP_STOP, 0);
+}
+
+static void cap_set_level(void *ctx, int32_t gain, bool mute)
+{
+  (void)ctx;
+  cap_gain = gain;
+  cap_mute = mute ? 1u : 0u;
+  post(CMD_CAP_LEVEL, 0);
+}
+
+static void cap_get_level(void *ctx, int32_t *gain, bool *mute)
+{
+  unsigned pga, adc;
+
+  (void)ctx;
+  es8316_gain_split(cap_gain, &pga, &adc);
+  *gain = es8316_gain_join(pga, adc);
+  *mute = cap_mute != 0;
+}
+
+/* Registered with SoundStream when both are there: at start, and when
+ * SoundStream starts after this (Service_ModulePostInit). */
+static void cap_register(void)
+{
+  long number = 0, push = 0;
+
+  if (cap_device != 0 || !codec_ok || cap_ring == NULL)
+    return;
+  cap_desc.version = SOUNDINPUT_VERSION;
+  cap_desc.flags = SOUNDINPUT_HAS_LEVEL;
+  cap_desc.rate = RATE;
+  cap_desc.channels = 1;                /* the ES8316's ADC is mono */
+  cap_desc.name = "Built-in microphone";
+  cap_desc.min_gain = ES8316_GAIN_MIN;
+  cap_desc.max_gain = ES8316_GAIN_MAX;
+  cap_desc.ctx = NULL;
+  cap_desc.start = cap_start;
+  cap_desc.stop = cap_stop;
+  cap_desc.set_level = cap_set_level;
+  cap_desc.get_level = cap_get_level;
+  if (_swix(SoundStream_Register, _IN(0) | _OUTR(0, 1), &cap_desc, &number, &push) != NULL)
+    return;
+  cap_push = (soundstream_push_fn *)(uintptr_t)push;
+  cap_device = (uint32_t)number;
+}
+
+void rksound_service(int service_number, _kernel_swi_regs *r, void *pw);
+void rksound_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  const char *title = (const char *)(uintptr_t)r->r[2];
+
+  (void)pw;
+  if (title == NULL || strcmp(title, "SoundStream") != 0)
+    return;
+  if (service_number == Service_ModulePostInit)
+    cap_register();
+  else if (service_number == Service_ModulePostFinal) {
+    cap_device = 0;
+    cap_push = NULL;
+    post(CMD_CAP_STOP, 0);
+  }
+}
+
 _kernel_oserror *rksound_work(_kernel_swi_regs *r, void *pw);
 _kernel_oserror *rksound_work(_kernel_swi_regs *r, void *pw)
 {
@@ -848,6 +1195,12 @@ _kernel_oserror *rksound_work(_kernel_swi_regs *r, void *pw)
       do_stop();
     else if (c->kind == CMD_MIX)
       apply_mix();
+    else if (c->kind == CMD_CAP_START)
+      cap_start_now();
+    else if (c->kind == CMD_CAP_STOP)
+      cap_stop_now();
+    else if (c->kind == CMD_CAP_LEVEL)
+      cap_level();
     __atomic_store_n(&c->ready, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&commands_out, out + 1, __ATOMIC_RELEASE);
   }
@@ -886,6 +1239,7 @@ _kernel_oserror *rksound_work(_kernel_swi_regs *r, void *pw)
       do_suspend();
   } else if (suspended && __atomic_load_n(&running, __ATOMIC_ACQUIRE) != 0)
     probe();
+  cap_poll();
   return NULL;
 }
 
@@ -939,15 +1293,20 @@ static _kernel_oserror *audio_custom_dma_enable(audio_device_t *d, uint32_t size
 static mixer_features_t mixer_features(mixer_device_t *m, uint32_t channel)
 {
   mixer_features_t f = { 0, MixerCategory_System };
+  mixer_features_t mic = { MixerFeaturesFlag_Mono, MixerCategory_Mic };
   (void)m;
-  (void)channel;
-  return f;
+  return channel == 1 ? mic : f;
 }
 
 static void mixer_set(mixer_device_t *m, uint32_t channel, mixer_state_t state)
 {
   (void)m;
-  (void)channel;
+  if (channel == 1) {                   /* the microphone: SoundStream's level for it */
+    cap_set_level(NULL, state.gain < ES8316_GAIN_MIN ? ES8316_GAIN_MIN
+                        : state.gain > ES8316_GAIN_MAX ? ES8316_GAIN_MAX : state.gain,
+                  state.mute != 0);
+    return;
+  }
   if (state.gain > 0)
     state.gain = 0;
   if (state.gain < -0xC0 * 8)
@@ -960,16 +1319,21 @@ static void mixer_set(mixer_device_t *m, uint32_t channel, mixer_state_t state)
 static mixer_state_t mixer_get(mixer_device_t *m, uint32_t channel)
 {
   (void)m;
-  (void)channel;
+  if (channel == 1) {
+    mixer_state_t st;
+    bool          mute;
+    cap_get_level(NULL, &st.gain, &mute);
+    st.mute = mute ? 1u : 0u;
+    return st;
+  }
   return mix;
 }
 
 static void mixer_limits(mixer_device_t *m, uint32_t channel, mixer_limits_t *l)
 {
   (void)m;
-  (void)channel;
   l->mingain = -0xC0 * 8;               /* -96 dB */
-  l->maxgain = 0;
+  l->maxgain = channel == 1 ? ES8316_GAIN_MAX : 0;   /* the microphone: the PGA to +24 dB */
   l->step = 8;                          /* 0.5 dB */
 }
 
@@ -1009,7 +1373,7 @@ static void devices_set_up(void)
   mixer.dev.sleep = audio_sleep;
   mixer.dev.device = -1;
   mixer.ctrlr = &audio;
-  mixer.nchannels = 1;
+  mixer.nchannels = 2;                  /* the output, and the microphone */
   mixer.get_features = mixer_features;
   mixer.set_mix = mixer_set;
   mixer.get_mix = mixer_get;
@@ -1076,11 +1440,15 @@ _kernel_oserror *rksound_init(const char *tail, int podule, void *pw)
         (unsigned)stats.last_fsrd, (unsigned)stats.last_fsrc, (unsigned)stats.last_ftrd);
   dma_wr(PL330_INTEN, 0);
   dma_wr(PL330_INTCLR, 0xFFFFFFFFu);
-  if ((e = _swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), (long)(KMAX * SLOT_SIZE + PROGRAM),
-                 4096L, 0L, &ring, &ring_phys)) != NULL)
+  if ((e = _swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1),
+                 (long)(KMAX * SLOT_SIZE + PROGRAM + CAP_RING + PROGRAM), 4096L, 0L, &ring,
+                 &ring_phys)) != NULL)
     return e;
   program = ring + KMAX * SLOT_SIZE;
-  memset(ring, 0, KMAX * SLOT_SIZE + PROGRAM);
+  cap_ring = program + PROGRAM;
+  cap_phys = ring_phys + KMAX * SLOT_SIZE + PROGRAM;
+  cap_program = cap_ring + CAP_RING;
+  memset(ring, 0, KMAX * SLOT_SIZE + PROGRAM + CAP_RING + PROGRAM);
   (void)hal(EntryNo_HAL_Audio, HAL_AUDIO_CLOCKS, 0, 0, 0);
   codec_ok = es8316_start(codec_write, codec_delay, NULL, dac_volume(mix.gain));
   jack = -1;
@@ -1114,6 +1482,7 @@ _kernel_oserror *rksound_init(const char *tail, int podule, void *pw)
   if ((e = _swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceAdd)) != NULL)
     goto fail;
   audio_added = true;
+  cap_register();                       /* if SoundStream is there already */
   return NULL;
 
 fail:
@@ -1135,6 +1504,7 @@ fail:
   worker = 0;
   (void)_swix(PCI_RAMFree, _IN(0), ring);
   ring = NULL;
+  cap_ring = NULL;
   return e;
 }
 
@@ -1142,6 +1512,10 @@ _kernel_oserror *rksound_final(int fatal, int podule, void *pw)
 {
   (void)fatal;
   (void)podule;
+  if (cap_device != 0)
+    (void)_swix(SoundStream_Deregister, _IN(0), (long)cap_device);
+  cap_device = 0;
+  cap_push = NULL;
   if (audio_added)
     (void)_swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceRemove);
   audio_added = false;
@@ -1153,6 +1527,7 @@ _kernel_oserror *rksound_final(int fatal, int podule, void *pw)
   if (worker != 0)
     (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
   worker = 0;
+  cap_stop_now();
   do_stop();
   if (codec_ok)
     (void)es8316_stop(codec_write, NULL);
@@ -1175,6 +1550,7 @@ _kernel_oserror *rksound_final(int fatal, int podule, void *pw)
   if (ring != NULL)
     (void)_swix(PCI_RAMFree, _IN(0), ring);
   ring = NULL;
+  cap_ring = NULL;
   return NULL;
 }
 
@@ -1334,6 +1710,24 @@ _kernel_oserror *rksound_command(const char *arg_string, int argc, int cmd_no, v
   say("  loudest sample since last asked: %u of 32767 (%s)", (unsigned)s.peak,
       s.peak == 0 ? "silence" : "sound reaching RKSound");
   stats.peak = 0;
+  say("  capture: %s, MIC%u%s, level %d/16 dB%s; SoundStream device %u; started %llu times, "
+      "%llu frames in %llu looks, loudest %u since last asked; DAR &%08X (ring &%08X), %u bad; "
+      "aligned %s after %u tries, %llu realigns in all",
+      capturing ? "on" : "off", (cap_input_chosen() & 1u) + 1u,
+      cap_input_chosen() >= 2u ? " +20 dB" : "", (int)cap_gain, cap_mute ? ", muted" : "",
+      (unsigned)(cap_device & 0xFFu), (unsigned long long)cap_starts,
+      (unsigned long long)cap_frames, (unsigned long long)cap_polls, (unsigned)cap_peak,
+      dma != NULL ? (unsigned)dma_rd(PL330_DAR(CAP_CHANNEL)) : 0u, (unsigned)cap_phys,
+      (unsigned)cap_dar_bad, cap_aligned ? "yes" : "no", (unsigned)cap_check_tries,
+      (unsigned long long)cap_realigns);
+  say("  capture registers: RX FIFO %u words, XFER &%X, DMACR &%08X, CKR &%08X, RXCR &%08X, "
+      "CSR1 &%08X", i2s != NULL ? (unsigned)I2S_FIFOLR_RFL(i2s[I2S_FIFOLR / 4u]) : 0u,
+      i2s != NULL ? (unsigned)i2s[I2S_XFER / 4u] : 0u,
+      i2s != NULL ? (unsigned)i2s[I2S_DMACR / 4u] : 0u,
+      i2s != NULL ? (unsigned)i2s[I2S_CKR / 4u] : 0u,
+      i2s != NULL ? (unsigned)i2s[I2S_RXCR / 4u] : 0u,
+      dma != NULL ? (unsigned)dma_rd(PL330_CSR(CAP_CHANNEL)) : 0u);
+  cap_peak = 0;
   if (argc == 1 && strncmp(arg_string, "-reset", 6) == 0) {
     memset(&stats, 0, sizeof stats);
     stats.ahead_min = UINT32_MAX;

@@ -19,13 +19,16 @@
  * server a program sees is described from RISC OS itself: one sink,
  * "riscos", at SharedSound's rate, whose volume and mute are
  * SoundControl's system mixer (the machine's volume, as the keys and
- * Configure set it); its monitor source, which cannot be recorded from
- * yet; this program's own streams as the sink inputs.  Every answer is
+ * Configure set it); its monitor source, which cannot be recorded from;
+ * a source for each of SoundStream's sound inputs (Doc.Plans.AudioInput
+ * 3), the default one SoundStream's default, their level and mute its
+ * own; this program's own streams as the sink inputs.  Every answer is
  * given in the program's main loop, never inside the call, as a server's
  * would be.  Written from the interface's documentation; RiscOS-64's own. */
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -259,6 +262,119 @@ static void fill_sink(pa_sink_info *i, pa_proplist *pl, pa_format_info *f, pa_fo
   i->formats = fl;
 }
 
+/* SoundStream's sound inputs, as sources 1 onwards (0 is the monitor). */
+#define XSoundStream_Input 0xA1EC6L
+#define INPUTS_MAX 8
+#define INPUT_PREFIX "riscos.input."
+
+typedef struct {
+  long     device;                        /* SoundStream's number */
+  char     name[48], description[48];
+  uint32_t rate, channels;
+  int      is_default, muted, has_level;
+  int32_t  gain, min_gain, max_gain;      /* dB x 16 */
+} input_t;
+
+static int inputs_read(input_t *in, int max)
+{
+  int n = 0;
+  for (long i = 0; n < max; i++) {
+    long r[8] = { 0, i };
+    if (pa__swi(XSoundStream_Input, r) || r[1] == 0)
+      break;
+    in[n].device = r[1];
+    snprintf(in[n].name, sizeof in[n].name, INPUT_PREFIX "%d", n + 1);
+    snprintf(in[n].description, sizeof in[n].description, "%.47s", (const char *)(uintptr_t)r[2]);
+    in[n].rate = (uint32_t)r[3];
+    in[n].channels = (uint32_t)r[4];
+    in[n].is_default = (r[5] & 1) != 0;
+    in[n].has_level = (r[5] & 2) != 0;
+    in[n].muted = (r[5] & 4) != 0;
+    in[n].gain = (int32_t)r[6];
+    in[n].max_gain = (int16_t)((uint32_t)r[7] >> 16);
+    in[n].min_gain = (int16_t)((uint32_t)r[7] & 0xFFFFu);
+    n++;
+  }
+  return n;
+}
+
+/* A source's name or index to its input (0-based), -1 the monitor, -2 none. */
+static int source_lookup(const char *name, uint32_t idx, const input_t *in, int n)
+{
+  if (name != NULL) {
+    if (strcmp(name, MONITOR_NAME) == 0 || strcmp(name, "@DEFAULT_MONITOR@") == 0)
+      return -1;
+    if (strcmp(name, "@DEFAULT_SOURCE@") == 0 || strcmp(name, "default") == 0) {
+      for (int k = 0; k < n; k++)
+        if (in[k].is_default)
+          return k;
+      return n > 0 ? 0 : -1;
+    }
+    for (int k = 0; k < n; k++)
+      if (strcmp(name, in[k].name) == 0)
+        return k;
+    return -2;
+  }
+  if (idx == PA_INVALID_INDEX || idx == 0)
+    return -1;
+  return (int)idx - 1 < n ? (int)idx - 1 : -2;
+}
+
+/* For stream.c: the SoundStream device a record stream on this source
+ * name opens (0: the default), or -1. */
+long pa__source_device(const char *name)
+{
+  input_t in[INPUTS_MAX];
+  int     n = inputs_read(in, INPUTS_MAX), k;
+
+  if (name == NULL || strcmp(name, "@DEFAULT_SOURCE@") == 0 || strcmp(name, "default") == 0)
+    return 0;
+  k = source_lookup(name, PA_INVALID_INDEX, in, n);
+  return k >= 0 ? in[k].device : -1;
+}
+
+static pa_volume_t gain_to_volume(int32_t gain)
+{
+  return gain <= -96 * 16 ? PA_VOLUME_MUTED : pa_sw_volume_from_dB(gain / 16.0);
+}
+
+static void fill_input(pa_source_info *i, const input_t *in, uint32_t index, pa_proplist *pl,
+                       pa_format_info *f, pa_format_info **fl)
+{
+  memset(i, 0, sizeof *i);
+  i->name = in->name;
+  i->index = index;
+  i->description = in->description;
+  i->sample_spec.format = PA_SAMPLE_S16LE;
+  i->sample_spec.rate = in->rate;
+  i->sample_spec.channels = (uint8_t)in->channels;
+  if (in->channels == 1)
+    pa_channel_map_init_mono(&i->channel_map);
+  else
+    pa_channel_map_init_stereo(&i->channel_map);
+  i->owner_module = PA_INVALID_INDEX;
+  pa_cvolume_set(&i->volume, (unsigned)in->channels, gain_to_volume(in->gain));
+  i->mute = in->muted;
+  i->monitor_of_sink = PA_INVALID_INDEX;
+  i->monitor_of_sink_name = NULL;
+  i->latency = 0;
+  i->driver = "SoundStream";
+  i->flags = 0x02 | 0x04 | (in->has_level ? 0x01 | 0x10 | 0x20 : 0); /* latency, hardware, hw volume, hw mute, dB */
+  pa_proplist_sets(pl, "device.description", in->description);
+  pa_proplist_sets(pl, "device.class", "sound");
+  pa_proplist_sets(pl, "device.api", "riscos");
+  pa_proplist_sets(pl, "device.icon_name", "audio-input-microphone");
+  i->proplist = pl;
+  i->base_volume = PA_VOLUME_NORM;
+  i->state = 0;
+  i->n_volume_steps = 65537;
+  i->card = PA_INVALID_INDEX;
+  f->encoding = PA_ENCODING_PCM;
+  fl[0] = f;
+  i->n_formats = 1;
+  i->formats = fl;
+}
+
 static void fill_source(pa_source_info *i, pa_proplist *pl, pa_format_info *f, pa_format_info **fl)
 {
   memset(i, 0, sizeof *i);
@@ -296,12 +412,18 @@ static int is_sink(const char *name, uint32_t idx)
   return idx == 0 || idx == PA_INVALID_INDEX;
 }
 
-static int is_source(const char *name, uint32_t idx)
+/* The default source's name: SoundStream's default input, or the monitor. */
+static const char *default_source_name(void)
 {
-  if (name != NULL)
-    return strcmp(name, MONITOR_NAME) == 0 || strcmp(name, "@DEFAULT_SOURCE@") == 0 ||
-           strcmp(name, "@DEFAULT_MONITOR@") == 0;
-  return idx == 0 || idx == PA_INVALID_INDEX;
+  static char name[48];
+  input_t     in[INPUTS_MAX];
+  int         n = inputs_read(in, INPUTS_MAX);
+  for (int k = 0; k < n; k++)
+    if (in[k].is_default) {
+      snprintf(name, sizeof name, "%s", in[k].name);
+      return name;
+    }
+  return MONITOR_NAME;
 }
 
 static void run_one(pa_operation *o)
@@ -337,7 +459,7 @@ static void run_one(pa_operation *o)
     i.sample_spec.rate = rate_now();
     i.sample_spec.channels = 2;
     i.default_sink_name = SINK_NAME;
-    i.default_source_name = MONITOR_NAME;
+    i.default_source_name = default_source_name();
     i.cookie = 0x52495343u;
     pa_channel_map_init_stereo(&i.channel_map);
     if (o->cb != NULL)
@@ -366,15 +488,22 @@ static void run_one(pa_operation *o)
   }
   case RUN_SOURCE: {
     pa_source_info_cb_t cb = (pa_source_info_cb_t)o->cb;
-    if (o->list || is_source(o->name, o->idx)) {
-      pa_source_info i;
-      pa_proplist *pl = pa_proplist_new();
-      pa_format_info f = { PA_ENCODING_PCM, pa_proplist_new() }, *fl[1];
-      fill_source(&i, pl, &f, fl);
-      if (cb != NULL)
-        cb(c, &i, 0, o->userdata);
-      pa_proplist_free(pl);
-      pa_proplist_free(f.plist);
+    input_t in[INPUTS_MAX];
+    int     n = inputs_read(in, INPUTS_MAX), k = source_lookup(o->name, o->idx, in, n);
+    if (o->list || k != -2) {
+      for (int j = o->list ? -1 : k; j <= (o->list ? n - 1 : k); j++) {
+        pa_source_info i;
+        pa_proplist *pl = pa_proplist_new();
+        pa_format_info f = { PA_ENCODING_PCM, pa_proplist_new() }, *fl[1];
+        if (j < 0)
+          fill_source(&i, pl, &f, fl);
+        else
+          fill_input(&i, &in[j], (uint32_t)j + 1u, pl, &f, fl);
+        if (cb != NULL && o->state == PA_OPERATION_RUNNING)
+          cb(c, &i, 0, o->userdata);
+        pa_proplist_free(pl);
+        pa_proplist_free(f.plist);
+      }
       if (cb != NULL && o->state == PA_OPERATION_RUNNING)
         cb(c, NULL, 1, o->userdata);
     } else {
@@ -511,6 +640,14 @@ const char *pa__context_name(pa_context *c)
 pa_stream *pa__context_streams(pa_context *c)
 {
   return c->streams;
+}
+
+void pa__context_notify_source_output(pa_context *c, int what, uint32_t index)
+{
+  if (c->subscribe_cb != NULL && (c->subscribed & PA_SUBSCRIPTION_MASK_SOURCE_OUTPUT) &&
+      c->state == PA_CONTEXT_READY)
+    c->subscribe_cb(c, (pa_subscription_event_type_t)(PA_SUBSCRIPTION_EVENT_SOURCE_OUTPUT | what),
+                    index, c->subscribe_userdata);
 }
 
 void pa__context_notify_sink_input(pa_context *c, int what, uint32_t index)
@@ -1025,7 +1162,62 @@ EXPORT pa_operation *pa_context_set_default_sink(pa_context *c, const char *name
 
 EXPORT pa_operation *pa_context_set_default_source(pa_context *c, const char *name, pa_context_success_cb_t cb, void *userdata)
 {
-  return is_source(name, 0) ? succeed(c, cb, userdata) : fail(c, PA_ERR_NOENTITY, cb, userdata);
+  input_t in[INPUTS_MAX];
+  int     n = inputs_read(in, INPUTS_MAX), k = source_lookup(name, PA_INVALID_INDEX, in, n);
+  if (k >= 0) {
+    long r[8] = { 4, in[k].device };
+    (void)pa__swi(XSoundStream_Input, r);
+  }
+  return k != -2 ? succeed(c, cb, userdata) : fail(c, PA_ERR_NOENTITY, cb, userdata);
+}
+
+/* A source's level and mute: SoundStream_Input 2 (the device's own). */
+static pa_operation *set_source(pa_context *c, const char *name, uint32_t idx, const pa_cvolume *v,
+                                int mute, pa_context_success_cb_t cb, void *userdata)
+{
+  input_t in[INPUTS_MAX];
+  int     n = inputs_read(in, INPUTS_MAX), k = source_lookup(name, idx, in, n);
+  long    r[8] = { 2, 0, (long)(int32_t)0x80000000, -1 };
+
+  if (k == -1)                            /* the monitor: its level is the sink's */
+    return succeed(c, cb, userdata);
+  if (k < 0)
+    return fail(c, PA_ERR_NOENTITY, cb, userdata);
+  r[1] = in[k].device;
+  if (v != NULL) {
+    double db = pa_sw_volume_to_dB(pa_cvolume_max(v));
+    long   g = isfinite(db) ? lround(db * 16.0) : in[k].min_gain;
+    r[2] = g < in[k].min_gain ? in[k].min_gain : g > in[k].max_gain ? in[k].max_gain : g;
+  }
+  if (mute >= 0)
+    r[3] = mute ? 1 : 0;
+  if (pa__swi(XSoundStream_Input, r))
+    return fail(c, PA_ERR_INVALID, cb, userdata);
+  return succeed(c, cb, userdata);
+}
+
+EXPORT pa_operation *pa_context_set_source_volume_by_index(pa_context *c, uint32_t idx, const pa_cvolume *v,
+                                                           pa_context_success_cb_t cb, void *userdata)
+{
+  return set_source(c, NULL, idx, v, -1, cb, userdata);
+}
+
+EXPORT pa_operation *pa_context_set_source_volume_by_name(pa_context *c, const char *name, const pa_cvolume *v,
+                                                          pa_context_success_cb_t cb, void *userdata)
+{
+  return set_source(c, name, PA_INVALID_INDEX, v, -1, cb, userdata);
+}
+
+EXPORT pa_operation *pa_context_set_source_mute_by_index(pa_context *c, uint32_t idx, int mute,
+                                                         pa_context_success_cb_t cb, void *userdata)
+{
+  return set_source(c, NULL, idx, NULL, mute != 0, cb, userdata);
+}
+
+EXPORT pa_operation *pa_context_set_source_mute_by_name(pa_context *c, const char *name, int mute,
+                                                        pa_context_success_cb_t cb, void *userdata)
+{
+  return set_source(c, name, PA_INVALID_INDEX, NULL, mute != 0, cb, userdata);
 }
 
 /* What a server does that nothing here can: refused, in the loop. */
@@ -1036,10 +1228,6 @@ EXPORT pa_operation *pa_context_set_default_source(pa_context *c, const char *na
   EXPORT pa_operation *fn(pa_context *c, const char *name, T, pa_context_success_cb_t cb, void *userdata) \
   { (void)name; (void)a; return fail(c, PA_ERR_NOTSUPPORTED, cb, userdata); }
 
-NOT_HERE_IDX(pa_context_set_source_volume_by_index, const pa_cvolume *a)
-NOT_HERE_NAME(pa_context_set_source_volume_by_name, const pa_cvolume *a)
-NOT_HERE_IDX(pa_context_set_source_mute_by_index, int a)
-NOT_HERE_NAME(pa_context_set_source_mute_by_name, int a)
 NOT_HERE_IDX(pa_context_set_source_output_volume, const pa_cvolume *a)
 NOT_HERE_IDX(pa_context_set_source_output_mute, int a)
 NOT_HERE_IDX(pa_context_move_sink_input_by_name, const char *a)
