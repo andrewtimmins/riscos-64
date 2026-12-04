@@ -841,6 +841,8 @@ static void test_dp_adaptor(void)
   }
   usbpd_contract(&mv, &ma);
   CHECK(mv == 0 && dp_now().state == USBPD_DP_OFF, "not PD: contract %u", mv);
+  CHECK(!usbpd_on() && (f.reg[0x02] & 0xC3) == 0xC0 && usbpd_service() == 100000,
+        "not PD: PD still on, or Rp gone (Switches0 &%02X)", f.reg[0x02]);
 }
 
 /* What goes wrong on the way. */
