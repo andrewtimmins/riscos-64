@@ -1,0 +1,505 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* usbglue.c: MTPFS's class driver on the USB module's client interface
+ * (HWSupport.USB h.usbclient; Doc.Plans.Phones 3 and 4), the one file
+ * here that knows USB.
+ *
+ *   - match: a Still Image interface (class 6, subclass 1, protocol 1),
+ *     or a vendor interface (&FF/&FF) whose string is "MTP", as Android's
+ *     MTP function names its own; either with a bulk IN and a bulk OUT
+ *     endpoint.
+ *   - attach (USB's worker): the pipes opened and the transfers made;
+ *     the session is the module's worker's (c.module), never USB's.
+ *   - The transport (h.ptp): each bulk transfer queued without
+ *     USBD_SYNCHRONOUS, whose wait spins in the controller's poll, and
+ *     waited for here by yielding and then sleeping a millisecond at a
+ *     time: a phone may take seconds to answer (a big file written to its
+ *     flash, or a prompt on its screen), and the caller is a program's
+ *     thread in a file operation.
+ *   - detach (USB's worker): the phone marked gone and its pipes aborted,
+ *     so a transfer under way ends now; then, once no transaction is in
+ *     its pipes (the device's io lock), the pipes closed.  The discs are
+ *     dismounted by the worker. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "usbclient.h"
+#include "mtpfs.h"
+#include "mtpglue.h"
+
+#define XFER_MOST 65536u             /* each transfer's DMA buffer */
+#define XFER_LEAST 16384u
+
+typedef struct {
+  mtp_dev_t         dev;
+  usbd_interface_t *iface;
+  usbd_device_t    *udev;
+  usbd_pipe_t      *in, *out;
+  usbd_xfer_t      *xin, *xout;
+  unsigned          xsize;
+  bool              attached;         /* USB's: cleared by detach */
+} glue_t;
+
+static glue_t              glue[MTP_DEVICES];
+static const usb_client_t *usb;
+static char                usb_state[200] = "USB has not been asked yet";
+static mtx_t               slots_lock;
+static bool                slots_made;
+
+static void wait_done(usbd_xfer_t *x, glue_t *g, usbd_pipe_t *pipe, unsigned ms, bool *timed_out)
+{
+  unsigned long start = mtp_now_cs(), limit = (ms + 9) / 10;
+  unsigned      spins = 0;
+
+  *timed_out = false;
+  while (!__atomic_load_n(&x->done, __ATOMIC_ACQUIRE)) {
+    if (g->dev.gone || mtp_now_cs() - start > limit) {
+      *timed_out = !g->dev.gone;
+      usb->abort_pipe(pipe);
+      /* The abort completes it; bounded all the same. */
+      for (unsigned long until = mtp_now_cs() + 20;
+           !__atomic_load_n(&x->done, __ATOMIC_ACQUIRE) && mtp_now_cs() < until;)
+        thrd_yield();
+      return;
+    }
+    if (++spins < 200)
+      thrd_yield();
+    else
+      mtp_sleep_ms(1);
+  }
+}
+
+static int status_io(glue_t *g, int status, bool timed_out)
+{
+  if (g->dev.gone || !g->attached)
+    return PTP_IO_GONE;
+  if (timed_out)
+    return PTP_IO_TIMEOUT;
+  switch (status) {
+  case USBD_NORMAL_COMPLETION:
+  case USBD_SHORT_XFER:
+    return PTP_IO_OK;
+  case USBD_TIMEOUT:
+  case USBD_CANCELLED:
+    return PTP_IO_TIMEOUT;
+  case USBD_NOMEM:
+    return PTP_IO_NOMEM;
+  }
+  return PTP_IO_ERROR;
+}
+
+static void no_callback(usbd_xfer_t *xfer, void *priv, int status)
+{
+  (void)xfer;
+  (void)priv;
+  (void)status;
+}
+
+/* One transfer through x on pipe: n bytes out of, or up to n into, the
+ * transfer's buffer; *got how many moved. */
+static int one(glue_t *g, usbd_pipe_t *pipe, usbd_xfer_t *x, unsigned n, bool in, unsigned ms,
+               unsigned *got)
+{
+  bool timed_out = false;
+  int  st;
+
+  *got = 0;
+  usb->setup_xfer(x, pipe, g, n, in ? USBD_SHORT_XFER_OK : 0, (ms + 9) / 10, no_callback);
+  st = usb->transfer(x);
+  if (st == USBD_IN_PROGRESS) {
+    wait_done(x, g, pipe, ms, &timed_out);
+    st = x->status;
+  }
+  *got = x->actual;
+  return status_io(g, st, timed_out);
+}
+
+static int t_out(void *ctx, const void *buf, size_t n, unsigned ms)
+{
+  glue_t       *g = ctx;
+  const uint8_t *b = buf;
+  size_t        at = 0;
+  unsigned      got;
+  int           e;
+
+  if (g->dev.gone || g->out == NULL)
+    return PTP_IO_GONE;
+  if (n == 0)
+    return one(g, g->out, g->xout, 0, false, ms, &got);
+  /* In pieces of whole packets (n is whole packets but for its last). */
+  while (at < n) {
+    size_t take = n - at > g->xsize ? g->xsize : n - at;
+    memcpy(g->xout->buffer, b + at, take);
+    if ((e = one(g, g->out, g->xout, (unsigned)take, false, ms, &got)) != PTP_IO_OK)
+      return e;
+    at += take;
+  }
+  return PTP_IO_OK;
+}
+
+static int t_in(void *ctx, void *buf, size_t max, size_t *got, unsigned ms)
+{
+  glue_t  *g = ctx;
+  uint8_t *b = buf;
+  int      e;
+
+  *got = 0;
+  if (g->dev.gone || g->in == NULL)
+    return PTP_IO_GONE;
+  /* Transfers until max or one ends short: as one transfer of max. */
+  while (*got < max) {
+    size_t   want = max - *got > g->xsize ? g->xsize : max - *got;
+    unsigned n = 0;
+    if ((e = one(g, g->in, g->xin, (unsigned)want, true, ms, &n)) != PTP_IO_OK)
+      return e;
+    memcpy(b + *got, g->xin->buffer, n);
+    *got += n;
+    if (n < want)
+      break;
+  }
+  return PTP_IO_OK;
+}
+
+/* After a failed transaction: both bulk endpoints' halts cleared, as
+ * the Still Image class's recovery has it. */
+static void recover(void *ctx)
+{
+  glue_t *g = ctx;
+
+  if (g->dev.gone || g->udev == NULL)
+    return;
+  for (unsigned k = 0; k < 2; k++) {
+    usbd_pipe_t *p = k == 0 ? g->in : g->out;
+    usb_setup_t  req;
+    if (p == NULL)
+      continue;
+    req.type = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_ENDPOINT;
+    req.request = USB_CLEAR_FEATURE;
+    req.value = USB_FEATURE_ENDPOINT_HALT;
+    req.index = (uint16_t)p->endpoint;
+    req.length = 0;
+    (void)usb->do_request(g->udev, &req, NULL, NULL);
+    p->data_toggle = 0;
+  }
+}
+
+/* --- matching -------------------------------------------------------------------- */
+
+/* The interface's string, as ASCII ("" if none). */
+static void interface_string(usbd_interface_t *iface, char *out, size_t size)
+{
+  uint8_t  d[64];
+  unsigned got = 0, n = 0;
+
+  out[0] = '\0';
+  if (iface->idesc->string == 0 ||
+      usb->get_descriptor(iface->device, USB_DESC_STRING, iface->idesc->string, d, sizeof d,
+                          &got) != USBD_NORMAL_COMPLETION || got < 2)
+    return;
+  for (unsigned i = 2; i + 1 < got && i + 1 < d[0] && n + 1 < size; i += 2)
+    out[n++] = d[i + 1] == 0 && d[i] >= ' ' && d[i] < 127 ? (char)d[i] : '?';
+  out[n] = '\0';
+}
+
+static bool mtp_match(usbd_interface_t *iface)
+{
+  const usb_interface_descriptor_t *id = iface->idesc;
+  char                              s[32];
+
+  if (usb->find_endpoint(iface, UE_BULK, UE_DIR_IN) == NULL ||
+      usb->find_endpoint(iface, UE_BULK, 0) == NULL)
+    return false;
+  if (id->interface_class == 6 && id->interface_subclass == 1 && id->interface_protocol == 1)
+    return true;
+  if (id->interface_class != 0xFF || id->interface_subclass != 0xFF)
+    return false;
+  interface_string(iface, s, sizeof s);
+  return strcmp(s, "MTP") == 0;
+}
+
+static void slots_init(void)
+{
+  if (!slots_made && mtx_init(&slots_lock, mtx_plain) == thrd_success)
+    slots_made = true;
+}
+
+static bool mtp_attach(usbd_interface_t *iface)
+{
+  const usb_endpoint_descriptor_t *ein = usb->find_endpoint(iface, UE_BULK, UE_DIR_IN);
+  const usb_endpoint_descriptor_t *eout = usb->find_endpoint(iface, UE_BULK, 0);
+  glue_t                          *g = NULL;
+  ptp_transport_t                  t;
+
+  slots_init();
+  mtx_lock(&slots_lock);
+  for (unsigned i = 0; i < MTP_DEVICES && g == NULL; i++)
+    if (!glue[i].dev.used)
+      g = &glue[i];
+  if (g == NULL) {
+    mtx_unlock(&slots_lock);
+    mtp_log("MTP: device %u left alone: %u phones at once at most", iface->device->address,
+            MTP_DEVICES);
+    return false;
+  }
+  memset(g, 0, sizeof *g);
+  g->dev.used = true;                 /* the slot is ours from here */
+  mtx_unlock(&slots_lock);
+  g->iface = iface;
+  g->udev = iface->device;
+  if (usb->open_pipe(iface, ein->address, &g->in) != USBD_NORMAL_COMPLETION ||
+      usb->open_pipe(iface, eout->address, &g->out) != USBD_NORMAL_COMPLETION)
+    goto fail;
+  for (g->xsize = XFER_MOST; g->xsize >= XFER_LEAST; g->xsize /= 2) {
+    g->xin = usb->alloc_xfer(iface->device, g->xsize);
+    g->xout = usb->alloc_xfer(iface->device, g->xsize);
+    if (g->xin != NULL && g->xout != NULL)
+      break;
+    if (g->xin != NULL)
+      usb->free_xfer(g->xin);
+    if (g->xout != NULL)
+      usb->free_xfer(g->xout);
+    g->xin = g->xout = NULL;
+  }
+  if (g->xin == NULL)
+    goto fail;
+  t.ctx = g;
+  t.packet = ein->max_packet != 0 ? ein->max_packet : 512;
+  t.out = t_out;
+  t.in = t_in;
+  if (!ptp_init(&g->dev.ptp, &t))
+    goto fail;
+  g->dev.recover = recover;
+  g->dev.ctx = g;
+  g->dev.address = iface->device->address;
+  g->attached = true;
+  iface->softc = g;
+  mtp_log("MTP: device %u (%04X:%04X \"%s\") interface %u.%u:%u, bulk %u IN and %u OUT, "
+          "packets of %u, transfers of %u KB",
+          iface->device->address, (unsigned)iface->device->ddesc.vendor,
+          (unsigned)iface->device->ddesc.product, iface->device->product,
+          (unsigned)iface->idesc->interface_class, (unsigned)iface->idesc->interface_subclass,
+          (unsigned)iface->idesc->interface_protocol, (unsigned)(ein->address & 15),
+          (unsigned)(eout->address & 15), t.packet, g->xsize >> 10);
+  mtp_glue_wake();
+  return true;
+
+fail:
+  if (g->in != NULL)
+    usb->close_pipe(g->in);
+  if (g->out != NULL)
+    usb->close_pipe(g->out);
+  if (g->xin != NULL)
+    usb->free_xfer(g->xin);
+  if (g->xout != NULL)
+    usb->free_xfer(g->xout);
+  mtp_log("MTP: device %u: its pipes or transfers could not be made", iface->device->address);
+  memset(g, 0, sizeof *g);
+  return false;
+}
+
+static void mtp_detach(usbd_device_t *udev, void *softc)
+{
+  glue_t *g = softc;
+
+  if (g == NULL || g->udev != udev || !g->attached)
+    return;
+  g->dev.gone = true;
+  if (g->in != NULL)
+    usb->abort_pipe(g->in);
+  if (g->out != NULL)
+    usb->abort_pipe(g->out);
+  if (g->dev.io_made)
+    mtx_lock(&g->dev.io);             /* no transaction in the pipes now */
+  usb->close_pipe(g->in);
+  usb->close_pipe(g->out);
+  usb->free_xfer(g->xin);
+  usb->free_xfer(g->xout);
+  g->in = g->out = NULL;
+  g->xin = g->xout = NULL;
+  g->attached = false;
+  g->udev = NULL;
+  if (g->dev.io_made)
+    mtx_unlock(&g->dev.io);
+  mtp_log("MTP: device %u (%s %s) has gone", g->dev.address, g->dev.info.manufacturer,
+          g->dev.info.model);
+  mtp_glue_wake();
+}
+
+static const usbd_driver_t driver = { "mtp", NULL, NULL, mtp_match, mtp_attach, mtp_detach };
+static bool                registered;
+
+/* --- for c.module -------------------------------------------------------------------- */
+
+void mtp_glue_connect(void)
+{
+  _kernel_swi_regs r;
+
+  slots_init();
+  if (usb != NULL)
+    return;
+  memset(&r, 0, sizeof r);
+  r.r[0] = Service_USB_ClientInterface;
+  r.r[1] = Service_USB;
+  _kernel_oserror *e = _kernel_swi(OS_ServiceCall, &r, &r);
+  if (e != NULL || r.r[1] != 0 || r.r[2] == 0 || r.r[3] < 1L) {   /* version 1 has all we use */
+    snprintf(usb_state, sizeof usb_state,
+             "USB did not answer for its client interface (R1 %ld R2 &%lX R3 %ld%s%s)", r.r[1],
+             (unsigned long)r.r[2], r.r[3], e != NULL ? "; " : "", e != NULL ? e->errmess : "");
+    return;                           /* no USB yet: Starting will say */
+  }
+  usb = (const usb_client_t *)(uintptr_t)r.r[2];
+  {
+    int st = usb->register_driver(&driver);
+    if (st == USBD_NORMAL_COMPLETION) {
+      registered = true;
+      snprintf(usb_state, sizeof usb_state, "registered with USB");
+      mtp_log("MTP: waiting for a phone or camera on USB");
+    } else {
+      snprintf(usb_state, sizeof usb_state, "USB refused the class driver (%s)",
+               usb->errstr != NULL ? usb->errstr(st) : "?");
+      usb = NULL;
+    }
+  }
+}
+
+void mtp_glue_disconnect(bool usb_dying)
+{
+  if (usb != NULL && registered && !usb_dying)
+    usb->deregister_driver(&driver);  /* detaches every phone of ours */
+  if (usb_dying)
+    for (unsigned i = 0; i < MTP_DEVICES; i++)
+      if (glue[i].dev.used) {
+        glue[i].dev.gone = true;      /* USB has detached us already */
+        glue[i].attached = false;
+        glue[i].in = glue[i].out = NULL;
+      }
+  registered = false;
+  usb = NULL;
+  snprintf(usb_state, sizeof usb_state, usb_dying ? "USB has gone" : "not registered");
+}
+
+/* The worker's round: each phone started, scanned or let go. */
+void mtp_glue_work(bool rescan)
+{
+  for (unsigned i = 0; i < MTP_DEVICES; i++) {
+    glue_t          *g = &glue[i];
+    unsigned         n = 0;
+    _kernel_oserror *e;
+    mtp_disc_info_t  info;
+    bool             any = false;
+
+    if (!g->dev.used)
+      continue;
+    if (g->dev.gone) {
+      if (mtp_dev_stop(&g->dev)) {
+        ptp_close(&g->dev.ptp);
+        if (g->dev.io_made)
+          mtx_destroy(&g->dev.io);
+        mtx_lock(&slots_lock);
+        memset(g, 0, sizeof *g);
+        mtx_unlock(&slots_lock);
+      }
+      continue;
+    }
+    if (!g->dev.started) {
+      if (g->dev.failures > 20)
+        continue;                     /* said already; replug to try again */
+      if ((e = mtp_dev_start(&g->dev)) != NULL) {
+        g->dev.failures++;
+        mtp_log("MTP: device %u: no session yet: %s", g->dev.address, e->errmess);
+        if (g->dev.failures > 20)
+          mtp_log("MTP: device %u: given up; unplug it and plug it in again", g->dev.address);
+        continue;
+      }
+    }
+    for (unsigned s = 0; s < MTP_STORAGES; s++)
+      any = any || mtp_disc_at(&g->dev, s, &info);
+    if (!any || rescan) {
+      if ((e = mtp_dev_scan(&g->dev, &n)) != NULL)
+        mtp_log("MTP: device %u: its storage could not be read: %s", g->dev.address, e->errmess);
+    }
+  }
+}
+
+bool mtp_glue_busy(void)
+{
+  for (unsigned i = 0; i < MTP_DEVICES; i++)
+    if (glue[i].dev.used)
+      return true;
+  return false;
+}
+
+/* Every phone let go (module ending): false if a disc is in use. */
+bool mtp_glue_final(void)
+{
+  bool all = true;
+
+  mtp_glue_disconnect(false);
+  for (unsigned i = 0; i < MTP_DEVICES; i++) {
+    glue[i].dev.gone = true;
+    if (glue[i].dev.used && !mtp_dev_stop(&glue[i].dev))
+      all = false;
+  }
+  if (!all)
+    return false;
+  for (unsigned i = 0; i < MTP_DEVICES; i++)
+    if (glue[i].dev.used) {
+      ptp_close(&glue[i].dev.ptp);
+      memset(&glue[i], 0, sizeof glue[i]);
+    }
+  return true;
+}
+
+void mtp_glue_info(void)
+{
+  bool any = false;
+
+  printf("MTP: %s\r\n", usb_state);
+  for (unsigned i = 0; i < MTP_DEVICES; i++) {
+    const mtp_dev_t *d = &glue[i].dev;
+    mtp_disc_info_t  info;
+    if (!d->used)
+      continue;
+    any = true;
+    printf("Device %u: %s %s, version %s, serial %s%s\r\n", d->address,
+           d->info.manufacturer[0] ? d->info.manufacturer : "?",
+           d->info.model[0] ? d->info.model : "?", d->info.version, d->info.serial,
+           d->gone ? " (gone)" : d->started ? "" : " (no session yet)");
+    printf("  %lu transactions, %llu KB in, %llu KB out, %lu busy retries, %lu failures\r\n",
+           d->ptp.transactions, (unsigned long long)(d->ptp.bytes_in >> 10),
+           (unsigned long long)(d->ptp.bytes_out >> 10), d->busy_retries, d->failures);
+    for (unsigned s = 0; s < MTP_STORAGES; s++)
+      if (mtp_disc_at(d, s, &info))
+        printf("  MTP::%-24s %s, %llu MB of %llu MB free%s, %u objects known\r\n", info.name,
+               info.description, (unsigned long long)(info.free_bytes >> 20),
+               (unsigned long long)(info.capacity >> 20), info.read_only ? ", read only" : "",
+               info.nodes);
+    if (d->last_error[0] != '\0')
+      printf("  last: %s\r\n", d->last_error);
+  }
+  if (!any)
+    printf("No phone or camera is attached.  An Android phone offers its files only "
+           "when \"File transfer\" is chosen on it.\r\n");
+}
