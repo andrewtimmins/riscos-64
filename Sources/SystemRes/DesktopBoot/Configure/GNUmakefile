@@ -35,7 +35,7 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f $(OUT)/!WindSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
      $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!BoardSetup/KBFlash,ffa $(OUT)/!ShareSetup/!RunImage,e1f \
-     $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(OUT)/!ArchSetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f \
+     $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!ArchSetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f \
      $(WORK)/stubs $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
@@ -163,7 +163,7 @@ $(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/Way
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
 $(WORK)/res/MouseSetup/Templates $(WORK)/res/BoardSetup/Templates \
 $(WORK)/res/ShareSetup/Templates $(WORK)/res/AcctSetup/Templates $(WORK)/res/WineSetup/Templates \
-$(WORK)/res/ArchSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/CameraSetup/Templates $(WORK)/res/ArchSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -235,6 +235,9 @@ $(eval $(call page,CPUSetup,cpusetup,CPUSetup))
 # Controllers (c.joysetup, Doc.Plans.GameControllers 3): the Joystick
 # module's pads and a live test of each; its icon mkicons' grid_joy.
 $(eval $(call page,JoySetup,joysetup,JoySetup))
+# Camera (c.camsetup; the Camera module, HWSupport.Camera; Doc.Plans.Webcam
+# 2f), published as !CamSetup, with its own icon (mkicons' grid_camera).
+$(eval $(call page,CameraSetup,camsetup,CamSetup))
 # Board (c.boardsetup): what the board is, from its HAL, and Install to
 # eMMC (c.bootcopy and c.adfsmap, tested here by test.boardtest and
 # test.gcopy), published as
@@ -282,13 +285,16 @@ $(WORK)/OpenApp.elf: $(OBJ)/openapp.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/openapp.o
 
 $(WORK)/stubs: $(WORK)/OpenApp.elf $(TRYBOOT)/$(WORK)/TryBoot BTSetup/!Run,feb \
-              BTSetup/Messages $(OUT)/!BootLoader/!RunImage,e1f
-	@mkdir -p $(OUT)/!BTSetup
+              BTSetup/Messages RecordSetup/!Run,feb RecordSetup/Messages $(OUT)/!BootLoader/!RunImage,e1f
+	@mkdir -p $(OUT)/!BTSetup $(OUT)/!RecordSetup
 	rm -rf $(OUT)/!WiFiSetup             # where an older build put Wi-Fi's entry
 	cp $(TRYBOOT)/$(WORK)/TryBoot $(OUT)/!BootLoader/TryBoot,ffa
 	cp BTSetup/!Run,feb $(OUT)/!BTSetup/
 	$(CROSS)strip -o $(OUT)/!BTSetup/OpenApp,e1f $(WORK)/OpenApp.elf
 	cp BTSetup/Messages $(OUT)/!BTSetup/Messages,fff
+	cp RecordSetup/!Run,feb $(OUT)/!RecordSetup/
+	$(CROSS)strip -o $(OUT)/!RecordSetup/OpenApp,e1f $(WORK)/OpenApp.elf
+	cp RecordSetup/Messages $(OUT)/!RecordSetup/Messages,fff
 	touch $@
 
 # The icons, to 5.30's standard (mkicons): each page's CoSprite, CoSprite22
@@ -306,8 +312,9 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
                    $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!ShareSetup/!RunImage,e1f \
                    $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f \
-                   $(OUT)/!ArchSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f
+                   $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!ArchSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/CPUSetup/$$s $(OUT)/!CPUSetup/$$s,ff9 || exit 1; done
+	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/CameraSetup/$$s $(OUT)/!CamSetup/$$s,ff9 || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/BoardSetup/$$s $(OUT)/!BoardSetup/$$s,ff9 || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/Resources/Configure/!InetSetup/$$s,ff9" $(OUT)/!InetSetup/ || exit 1; done
@@ -323,7 +330,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done
 	cp $(WORK)/icons/DiscManager/Sprites $(OUT)/!DiscSetup/Sprites,ff9
-	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup FireSetup JoySetup JobSetup ArchSetup; do \
+	for p in BootLoader UnixSetup BTSetup RecordSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup FireSetup JoySetup JobSetup ArchSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done

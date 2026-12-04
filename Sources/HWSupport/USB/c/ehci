@@ -119,6 +119,8 @@ typedef struct {
   uint64_t           dead_bus;
   usbd_xfer_t       *done, *done_tail;
   bool               running;
+  struct eiso       *iso;               /* the isochronous stream, if one is running */
+  uint32_t           periodic_link;     /* where the frame list's entries lead after it */
   uint32_t           port_change;       /* PCD seen, not yet looked at */
   unsigned long      interrupts, transfers, errors, shorts, stalls, aborts;
   uint32_t           last_error_token;
@@ -233,8 +235,15 @@ static void qh_clear_overlay(eqh_t *q, uint32_t toggle)
   }
 }
 
+static void iso_relink(ehci_t *e);
+
 static void periodic_point_frames(ehci_t *e, uint32_t link)
 {
+  e->periodic_link = link;
+  if (e->iso != NULL) {
+    iso_relink(e);                      /* the iTDs lead to it, the frames to them */
+    return;
+  }
   for (unsigned f = 0; f < EHCI_FRAMES; f++)
     e->frames[f] = link;
 }
@@ -292,6 +301,9 @@ static void qh_unlink(ehci_t *e, eqh_t *q)
 }
 
 /* --- transfers ------------------------------------------------------------ */
+
+static void iso_service(ehci_t *e);
+static void iso_deliver(ehci_t *e);
 
 static void etd_free(eqh_t *q)
 {
@@ -596,6 +608,7 @@ static void service(ehci_t *e)
     if (q->state == QH_LINKED && q->active != NULL)
       qh_check(e, q);
   unlink_progress(e, (sts & EHCI_STS_IAA) != 0);
+  iso_service(e);
 }
 
 static void deliver(ehci_t *e)
@@ -619,6 +632,260 @@ static void deliver(ehci_t *e)
 
 /* --- the routines h.usbhc asks for ----------------------------------------- */
 
+static ehci_t *of_hc(usb_hc_t *hc)
+{
+  return (ehci_t *)hc->priv;
+}
+
+/* --- isochronous streams (3.3, 4.7) ----------------------------------------- */
+
+/* One isochronous IN stream a controller (a webcam's video), its iTDs in
+ * the frame list ahead of the interrupt QHs.  A ring of ISO_ITDS iTDs:
+ * frame f runs iTD f % ISO_ITDS, so each runs every ISO_ITDS ms; each has
+ * its own 7 pages of buffer, a transaction's packet at a fixed stride
+ * (max packet times mult) from the start, so that 8 of the largest
+ * (3 x 1024) fit in 6 pages and the seventh is there for the last to run
+ * into.
+ *
+ * An iTD is IDLE (to be armed), ARMED (given to the controller) or DONE
+ * (run, its packets waiting to be handed to the driver).  The service
+ * routine takes the iTDs in the order the controller runs them, from
+ * next: an ARMED one whose transactions are all inactive is DONE, queued
+ * for delivery, and next moves on; one still active stops it.  An IDLE
+ * one at next is armed if its frame is far enough ahead that the
+ * controller is not in it (iso_safe), else passed over: its frame's data
+ * is lost, which happens only at the start and after the driver has
+ * fallen a whole ring behind.  Packets are handed over outside the lock,
+ * in order, by one caller at a time, and each iTD armed again straight
+ * after, about ISO_ITDS - 2 frames before it is next run. */
+#define ISO_ITDS 32u
+#define ISO_PAGES 7u
+enum { ISO_IDLE, ISO_ARMED, ISO_DONE };
+
+typedef struct eiso {
+  usbd_pipe_t       *pipe;
+  volatile uint32_t *itd[ISO_ITDS];
+  uint64_t           itd_bus[ISO_ITDS];
+  uint8_t           *buf[ISO_ITDS];
+  uint64_t           buf_bus[ISO_ITDS];
+  uint8_t            state[ISO_ITDS];
+  unsigned           next;              /* the next the controller will finish */
+  unsigned           queue[ISO_ITDS];   /* DONE ones, oldest first */
+  unsigned           queue_head, queue_count;
+  volatile int       delivering;
+  unsigned           stride;            /* bytes a microframe */
+  uint8_t            uframes;           /* which microframes have a transaction */
+  bool               stopping;
+} eiso_t;
+
+static eiso_t isos[EHCI_MAX];
+
+/* Whether iTD i's frame is at least two frames ahead of the controller. */
+static bool iso_safe(ehci_t *e, unsigned i)
+{
+  unsigned now = (frindex(e) >> 3) % ISO_ITDS;
+  return ((i + ISO_ITDS - now) % ISO_ITDS) >= 2u;
+}
+
+static void iso_arm(eiso_t *s, unsigned i)
+{
+  volatile uint32_t *t = s->itd[i];
+  unsigned           last = 0;
+
+  for (unsigned u = 0; u < 8; u++)
+    if ((s->uframes & (1u << u)) != 0)
+      last = u;
+  for (unsigned u = 0; u < 8; u++) {
+    unsigned at = u * s->stride;
+    uint32_t w = 0;
+    if ((s->uframes & (1u << u)) != 0) {
+      w = ITD_ACTIVE | ITD_LENGTH(s->stride) | ITD_PG(at >> 12) | ITD_OFFSET(at);
+      if (u == last && (i % 4u) == 3u)
+        w |= ITD_IOC;                   /* an interrupt every 4 ms */
+    }
+    t[ITD_TRANS(u)] = w;
+  }
+  usb_hc_barrier();
+  s->state[i] = ISO_ARMED;
+}
+
+/* Every iTD's link to the interrupt QHs, and every frame to its iTD. */
+static void iso_relink(ehci_t *e)
+{
+  eiso_t *s = e->iso;
+
+  for (unsigned i = 0; i < ISO_ITDS; i++)
+    s->itd[i][ITD_NEXT] = e->periodic_link;
+  usb_hc_barrier();
+  for (unsigned f = 0; f < EHCI_FRAMES; f++)
+    e->frames[f] = lo32(s->itd_bus[f % ISO_ITDS]) | EHCI_LINK_ITD;
+  usb_hc_barrier();
+}
+
+/* With the lock held: finished iTDs queued, idle ones armed. */
+static void iso_service(ehci_t *e)
+{
+  eiso_t *s = e->iso;
+
+  if (s == NULL || s->stopping)
+    return;
+  for (unsigned n = 0; n < ISO_ITDS; n++) {
+    unsigned i = s->next;
+    if (s->state[i] == ISO_ARMED) {
+      bool active = false;
+      for (unsigned u = 0; u < 8; u++)
+        if ((s->itd[i][ITD_TRANS(u)] & ITD_ACTIVE) != 0)
+          active = true;
+      if (active)
+        break;
+      s->state[i] = ISO_DONE;
+      s->queue[(s->queue_head + s->queue_count) % ISO_ITDS] = i;
+      s->queue_count++;
+    } else if (s->state[i] == ISO_IDLE) {
+      if (iso_safe(e, i)) {
+        iso_arm(s, i);                  /* ahead of the controller: it runs next */
+        break;
+      }
+      s->pipe->isoc_missed++;           /* the controller is there: its frame is lost */
+    } else {
+      break;                            /* DONE: the driver is a whole ring behind */
+    }
+    s->next = (i + 1u) % ISO_ITDS;
+  }
+  /* Any other idle one far enough ahead armed now: next reaches it in
+   * frame order whenever it runs. */
+  for (unsigned i = 0; i < ISO_ITDS; i++)
+    if (s->state[i] == ISO_IDLE && iso_safe(e, i))
+      iso_arm(s, i);
+}
+
+/* Without the lock: DONE iTDs' packets handed to the driver, in order,
+ * and each armed again. */
+static void iso_deliver(ehci_t *e)
+{
+  eiso_t *s = e->iso;
+
+  if (s == NULL || __atomic_exchange_n(&s->delivering, 1, __ATOMIC_ACQUIRE) != 0)
+    return;
+  for (;;) {
+    uint64_t     daif = usb_hc_lock(&e->lock);
+    unsigned     i;
+    usbd_pipe_t *p = s->pipe;
+
+    if (s->queue_count == 0 || s->stopping) {
+      usb_hc_unlock(&e->lock, daif);
+      break;
+    }
+    i = s->queue[s->queue_head];
+    s->queue_head = (s->queue_head + 1u) % ISO_ITDS;
+    s->queue_count--;
+    usb_hc_unlock(&e->lock, daif);
+
+    for (unsigned u = 0; u < 8; u++) {
+      uint32_t w = s->itd[i][ITD_TRANS(u)];
+      unsigned length;
+      int      status = USBD_NORMAL_COMPLETION;
+      if ((s->uframes & (1u << u)) == 0)
+        continue;
+      length = ITD_LENGTH_OF(w);
+      if (length > s->stride)
+        length = s->stride;
+      if ((w & (ITD_DBE | ITD_BABBLE | ITD_XACT)) != 0) {
+        status = USBD_IOERROR;
+        p->isoc_errors++;
+      }
+      p->isoc_packets++;
+      p->isoc_bytes += length;
+      if (p->isoc_callback != NULL)
+        p->isoc_callback(p->isoc_priv, s->buf[i] + u * s->stride, length, status);
+    }
+
+    daif = usb_hc_lock(&e->lock);
+    if (!s->stopping) {
+      if (iso_safe(e, i))
+        iso_arm(s, i);
+      else
+        s->state[i] = ISO_IDLE;
+    }
+    usb_hc_unlock(&e->lock, daif);
+  }
+  __atomic_store_n(&s->delivering, 0, __ATOMIC_RELEASE);
+}
+
+static int e_isoc_start(usb_hc_t *hc, usbd_pipe_t *p)
+{
+  ehci_t        *e = of_hc(hc);
+  eiso_t        *s = &isos[e - ehcis];
+  usbd_device_t *d = p->device;
+  unsigned       interval, step;
+  uint64_t       daif;
+
+  if (e->iso != NULL || p->isoc_mem == NULL ||
+      p->isoc_mem_size < ISO_ITDS * ISO_PAGES * 4096u + ISO_ITDS * 128u ||
+      p->max_packet * p->isoc_mult > 3u * 1024u)
+    return USBD_INVAL;
+  memset(s, 0, sizeof *s);
+  s->pipe = p;
+  s->stride = p->max_packet * p->isoc_mult;
+  /* bInterval: 2^(n-1) microframes (USB 2.0 9.6.6); 8 or more, once a frame. */
+  interval = p->interval >= 1u && p->interval <= 16u ? 1u << (p->interval - 1u) : 1u;
+  step = interval >= 8u ? 8u : interval;
+  for (unsigned u = 0; u < 8; u += step)
+    s->uframes |= (uint8_t)(1u << u);
+  for (unsigned i = 0; i < ISO_ITDS; i++) {
+    volatile uint32_t *t;
+    s->buf[i] = p->isoc_mem + (size_t)i * ISO_PAGES * 4096u;
+    s->buf_bus[i] = p->isoc_mem_bus + (uint64_t)i * ISO_PAGES * 4096u;
+    s->itd[i] = t = (volatile uint32_t *)(p->isoc_mem + ISO_ITDS * ISO_PAGES * 4096u + i * 128u);
+    s->itd_bus[i] = p->isoc_mem_bus + ISO_ITDS * ISO_PAGES * 4096u + i * 128u;
+    for (unsigned w = 0; w < ITD_WORDS; w++)
+      t[w] = 0;
+    for (unsigned n = 0; n < ISO_PAGES; n++)
+      t[ITD_BUF(n)] = lo32(s->buf_bus[i] + n * 4096u) & ~0xFFFu;
+    t[ITD_BUF(0)] |= ITD_ADDR(d->address) | ITD_ENDPT(p->endpoint);
+    t[ITD_BUF(1)] |= ITD_MAXP(p->max_packet) | ((p->endpoint & UE_DIR_IN) != 0 ? ITD_DIR_IN : 0);
+    t[ITD_BUF(2)] |= ITD_MULT(p->isoc_mult);
+    s->state[i] = ISO_IDLE;
+  }
+  daif = usb_hc_lock(&e->lock);
+  if (!e->running) {
+    usb_hc_unlock(&e->lock, daif);
+    return USBD_IOERROR;
+  }
+  for (unsigned i = 0; i < ISO_ITDS; i++)
+    if (iso_safe(e, i))
+      iso_arm(s, i);
+  s->next = ((frindex(e) >> 3) + 2u) % ISO_ITDS;
+  e->iso = s;
+  p->hc_priv = s;
+  iso_relink(e);
+  usb_hc_unlock(&e->lock, daif);
+  return USBD_NORMAL_COMPLETION;
+}
+
+/* The stream out of the frame list; the controller has let go after the
+ * frame it is in (two frames, as for a periodic QH). */
+static void iso_stop(ehci_t *e, eiso_t *s)
+{
+  uint64_t daif = usb_hc_lock(&e->lock);
+  uint32_t then;
+
+  s->stopping = true;
+  e->iso = NULL;
+  for (unsigned f = 0; f < EHCI_FRAMES; f++)
+    e->frames[f] = e->periodic_link;
+  usb_hc_barrier();
+  then = frindex(e);
+  usb_hc_unlock(&e->lock, daif);
+  for (unsigned waited = 0; waited < 100 && e->running && !two_frames_since(e, then); waited++)
+    usb_hc_delay_us(100);
+  while (__atomic_load_n(&s->delivering, __ATOMIC_ACQUIRE) != 0)
+    usb_hc_delay_us(100);
+  s->pipe->hc_priv = NULL;
+  s->pipe = NULL;
+}
+
+
 static ehci_t *of(usb_hc_t *hc)
 {
   return (ehci_t *)hc->priv;
@@ -633,10 +900,8 @@ static void e_pipe_init(usb_hc_t *hc, usbd_pipe_t *p)
 
   p->channel = -1;
   p->hc_priv = NULL;
-  /* No isochronous transfers here yet (Doc.Plans.AudioInput 5): the pipe
-   * is left without a queue head, and its transfers are refused. */
   if (p->type == UE_ISOCHRONOUS)
-    return;
+    return;                             /* iTDs, from e_isoc_start */
   /* The QH's software half and its hardware half in one piece: the
    * hardware's 68 bytes first (32-byte aligned), this after it. */
   hw = hcd_dma_alloc_aligned(128u + sizeof(eqh_t), 64u, &bus);
@@ -671,6 +936,11 @@ static void e_pipe_close(usb_hc_t *hc, usbd_pipe_t *p)
   eqh_t   *q = p->hc_priv;
   uint64_t daif;
 
+  if (p->type == UE_ISOCHRONOUS) {
+    if (p->hc_priv != NULL)
+      iso_stop(e, (eiso_t *)p->hc_priv);
+    return;
+  }
   if (q == NULL)
     return;
   daif = usb_hc_lock(&e->lock);
@@ -723,7 +993,7 @@ static int e_enqueue(usb_hc_t *hc, usbd_xfer_t *x)
   x->done = false;
   x->status = USBD_IN_PROGRESS;
   x->hc_priv = NULL;
-  if (q == NULL)
+  if (q == NULL || p->type == UE_ISOCHRONOUS)
     return USBD_NOMEM;
   daif = usb_hc_lock(&e->lock);
   if (!e->running) {
@@ -774,7 +1044,7 @@ static bool e_idle(usb_hc_t *hc, const usbd_pipe_t *p)
   bool     idle;
   uint64_t daif;
 
-  if (q == NULL)
+  if (q == NULL || p->type == UE_ISOCHRONOUS)
     return true;
   daif = usb_hc_lock(&e->lock);
   idle = q->active == NULL && q->state != QH_UNLINKING;
@@ -791,6 +1061,7 @@ static void e_interrupt(usb_hc_t *hc)
   service(e);
   usb_hc_unlock(&e->lock, daif);
   deliver(e);
+  iso_deliver(e);
 }
 
 static void e_poll(usb_hc_t *hc)
@@ -914,7 +1185,8 @@ static void e_describe(usb_hc_t *hc, char *to, unsigned size)
 
 static const usb_hc_ops_t ehci_ops = {
   "EHCI", e_pipe_init, e_pipe_close, e_enqueue, e_abort, e_idle, e_interrupt, e_poll,
-  e_frame, e_stop, e_root_ports, e_root_changed, e_root_connected, e_root_reset, e_describe
+  e_frame, e_stop, e_root_ports, e_root_changed, e_root_connected, e_root_reset, e_describe,
+  e_isoc_start
 };
 
 /* --- starting it ------------------------------------------------------------ */

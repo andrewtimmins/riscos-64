@@ -1,0 +1,583 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* VideoEncode: video encoding by the machine's video block
+ * (Doc.Plans.VideoEncode, ModernGaps B4, 04/12/2026).  The engine is the
+ * board's (c.vcenc: the Pi's VideoCore through MMAL; c.noenc: none yet on
+ * the RK3399); this file has the SWIs, *VEncTest and *VEncInfo:
+ *
+ *   VideoEncode_Engines (0)  -> R0 bit 0 H.264; R1, R2 the largest picture
+ *   VideoEncode_Open    (1)  R0 width, R1 height, R2 the input format (a
+ *                            fourcc: YU12, NV12, XB24 or XR24), R3 bits a
+ *                            second, R4 frames a second times 1000, R5 a key
+ *                            frame every n -> R0 the session; R1 the line
+ *                            length and R2 the lines the engine's buffer has
+ *   VideoEncode_Frame   (2)  R0 session, R1 the frame, R2 its line length,
+ *                            R3 its time (us), R4 flags (bit 0 a key frame
+ *                            now), R5 a buffer for the access unit, R6 its
+ *                            size -> R1 the bytes in it (Annex B, the SPS
+ *                            and PPS before each key frame), R2 flags (bit 0
+ *                            key frame), R3 the engine's time (us)
+ *   VideoEncode_Close   (3)  R0 session
+ *   VideoEncode_V4L2   (14)  /dev/video11 (c.v4l2)
+ *
+ * Errors are the chunk plus Linux's errno, as VideoDecode's.  The engine
+ * has one session at a time; a SWI session whose program has gone (no
+ * frame for 10 s) is taken over by the next open. */
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "VideoEncodeHdr.h"
+#include "venc.h"
+
+static _kernel_oserror err_swi = { (int)(VENC_ERROR_BASE + EINVAL), "VideoEncode: unknown SWI" };
+
+/* --- memory -------------------------------------------------------------------- */
+
+#define DMA_RECORDS 64u
+static venc_dma_t        dma_records[DMA_RECORDS];
+static struct venc_mutex dma_lock;
+
+bool venc_dma_alloc(venc_dma_t *d, uint32_t bytes)
+{
+  void *log = NULL;
+  long  phys = 0;
+  memset(d, 0, sizeof *d);
+  if (_swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), (long)bytes, 4096L, 0L, &log, &phys) != NULL ||
+      log == NULL)
+    return false;
+  if ((uint64_t)phys + bytes > 0x100000000ull) {
+    (void)_swix(PCI_RAMFree, _IN(0), log);
+    return false;
+  }
+  d->logical = log;
+  d->phys = (uint32_t)phys;
+  d->bytes = bytes;
+  venc_mutex_lock(&dma_lock);
+  for (unsigned i = 0; i < DMA_RECORDS; i++)
+    if (dma_records[i].logical == NULL) {
+      dma_records[i] = *d;
+      break;
+    }
+  venc_mutex_unlock(&dma_lock);
+  return true;
+}
+
+void venc_dma_free(venc_dma_t *d)
+{
+  if (d->logical != NULL) {
+    venc_mutex_lock(&dma_lock);
+    for (unsigned i = 0; i < DMA_RECORDS; i++)
+      if (dma_records[i].logical == d->logical)
+        memset(&dma_records[i], 0, sizeof dma_records[i]);
+    venc_mutex_unlock(&dma_lock);
+    (void)_swix(PCI_RAMFree, _IN(0), d->logical);
+  }
+  memset(d, 0, sizeof *d);
+}
+
+bool venc_dma_owns(uint64_t at, uint64_t bytes)
+{
+  bool yes = false;
+  venc_mutex_lock(&dma_lock);
+  for (unsigned i = 0; i < DMA_RECORDS && !yes; i++) {
+    uint64_t b = (uint64_t)(uintptr_t)dma_records[i].logical;
+    yes = b != 0 && at >= b && at + bytes <= b + ((dma_records[i].bytes + 4095u) & ~4095u);
+  }
+  venc_mutex_unlock(&dma_lock);
+  return yes;
+}
+
+void venc_mutex_lock(struct venc_mutex *m)
+{
+  uint32_t c = 0;
+  if (__atomic_compare_exchange_n(&m->state, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    return;
+  if (c != 2)
+    c = __atomic_exchange_n(&m->state, 2u, __ATOMIC_ACQUIRE);
+  while (c != 0) {
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&m->state, 2L, 100000000L);
+    c = __atomic_exchange_n(&m->state, 2u, __ATOMIC_ACQUIRE);
+  }
+}
+
+void venc_mutex_unlock(struct venc_mutex *m)
+{
+  if (__atomic_fetch_sub(&m->state, 1u, __ATOMIC_RELEASE) != 1) {
+    __atomic_store_n(&m->state, 0u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&m->state, 1L);
+  }
+}
+
+#define LOG_LINES 8u
+static char              log_lines[LOG_LINES][120];
+static unsigned          log_next;
+static struct venc_mutex log_lock;
+
+void venc_log(const char *fmt, ...)
+{
+  va_list a;
+  venc_mutex_lock(&log_lock);
+  va_start(a, fmt);
+  vsnprintf(log_lines[log_next % LOG_LINES], sizeof log_lines[0], fmt, a);
+  va_end(a);
+  log_next++;
+  venc_mutex_unlock(&log_lock);
+}
+
+uint64_t venc_us(void)
+{
+  uint64_t v, f;
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return v / (f ? f : 19200000u) * 1000000u + v % (f ? f : 19200000u) * 1000000u / (f ? f : 19200000u);
+}
+
+/* --- the SWI session --------------------------------------------------------------- */
+
+#define SESSION_ID 0x56454E31L                 /* "VEN1" */
+static struct venc_mutex swi_lock;
+static bool              swi_open;
+static venc_params_t     swi_params;
+static uint64_t          swi_last_us;
+
+/* Whether the engine is free for a new SWI session (a stale one closed). */
+static int swi_take_engine(void)
+{
+  if (swi_open && venc_us() - swi_last_us > 10000000u) {
+    venc_log("VideoEncode: a session idle for 10 s closed for a new one");
+    eng_close();
+    swi_open = false;
+  }
+  return swi_open ? -EBUSY : 0;
+}
+
+/* The caller's frame into the engine's buffer, at its layout. */
+static void copy_in(const venc_params_t *p, uint8_t *dst, const uint8_t *src, uint32_t src_stride)
+{
+  uint32_t stride, rows, bytes;
+  venc_layout(p, &stride, &rows, &bytes);
+  if (p->fourcc == VENC_XBGR || p->fourcc == VENC_XRGB) {
+    uint32_t n = p->width * 4u;
+    for (uint32_t y = 0; y < p->height; y++)
+      memcpy(dst + y * stride, src + y * src_stride, n);
+    return;
+  }
+  /* YUV: Y, then the chroma (U and V planes, or UV interleaved), each
+   * source plane following the last at the source's line length. */
+  for (uint32_t y = 0; y < p->height; y++)
+    memcpy(dst + y * stride, src + y * src_stride, p->width);
+  src += src_stride * p->height;
+  dst += stride * rows;
+  if (p->fourcc == VENC_NV12) {
+    for (uint32_t y = 0; y < (p->height + 1) / 2; y++)
+      memcpy(dst + y * stride, src + y * src_stride, (p->width + 1) & ~1u);
+  } else {
+    for (unsigned plane = 0; plane < 2; plane++) {
+      for (uint32_t y = 0; y < (p->height + 1) / 2; y++)
+        memcpy(dst + y * (stride / 2), src + y * (src_stride / 2), (p->width + 1) / 2);
+      src += (src_stride / 2) * ((p->height + 1) / 2);
+      dst += (stride / 2) * (rows / 2);
+    }
+  }
+}
+
+static bool user_ok(uint64_t p, uint64_t n)
+{
+  unsigned long flags = 0;
+  if (n == 0)
+    return true;
+  if (p == 0 || p + n < p)
+    return false;
+  if (_swix(OS_ValidateAddress, _INR(0, 1) | _OUT(_FLAGS), (long)p, (long)(p + n), &flags) != NULL)
+    return false;
+  return (flags & _C) == 0;
+}
+
+/* Whether p, n bytes, is in the screen's memory (the frame store, mapped
+ * above 4 GB and not the program's: OS_ValidateAddress says no to it, but
+ * a screen recorder passes it).  ScreenStart and TotalScreenSize (148,
+ * 150; the address 8 bytes: Doc.Interface.ABI). */
+static bool in_screen(uint64_t p, uint64_t n)
+{
+  static const int32_t vars[] = { 148, 150, -1 };
+  struct { uint64_t start; int32_t total; int32_t pad; } v = { 0, 0, 0 };
+  if (_swix(OS_ReadVduVariables, _INR(0, 1), vars, &v) != NULL || v.start == 0 || v.total <= 0)
+    return false;
+  return p >= v.start && p + n >= p && p + n <= v.start + (uint64_t)(uint32_t)v.total;
+}
+
+static int swi_open_call(long *r)
+{
+  venc_params_t p;
+  uint32_t      stride, rows, bytes;
+  int           e;
+  memset(&p, 0, sizeof p);
+  p.width = (uint32_t)r[0];
+  p.height = (uint32_t)r[1];
+  p.fourcc = (uint32_t)r[2];
+  p.bitrate = (uint32_t)r[3];
+  p.fps_milli = (uint32_t)r[4];
+  p.gop = (uint32_t)r[5];
+  venc_mutex_lock(&swi_lock);
+  if ((e = swi_take_engine()) == 0 && (e = eng_open(&p)) == 0) {
+    swi_open = true;
+    swi_params = p;
+    swi_last_us = venc_us();
+    venc_layout(&p, &stride, &rows, &bytes);
+    r[0] = SESSION_ID;
+    r[1] = (long)stride;
+    r[2] = (long)rows;
+  }
+  venc_mutex_unlock(&swi_lock);
+  return e;
+}
+
+static int swi_frame_call(long *r)
+{
+  const uint8_t *src = (const uint8_t *)(uintptr_t)r[1], *au;
+  uint32_t       src_stride = (uint32_t)r[2], in_bytes = 0, au_bytes = 0, us = 0;
+  uint8_t       *out = (uint8_t *)(uintptr_t)r[5], *in;
+  uint64_t       out_size = (uint64_t)r[6];
+  uint64_t       src_bytes;
+  bool           key = false;
+  int            e;
+
+  venc_mutex_lock(&swi_lock);
+  if (!swi_open || r[0] != SESSION_ID) {
+    venc_mutex_unlock(&swi_lock);
+    return -EBADF;
+  }
+  swi_last_us = venc_us();
+  src_bytes = (uint64_t)src_stride * swi_params.height;
+  if (swi_params.fourcc != VENC_XBGR && swi_params.fourcc != VENC_XRGB)
+    src_bytes = src_bytes * 3u / 2u;
+  if (src_stride < (swi_params.fourcc == VENC_XBGR || swi_params.fourcc == VENC_XRGB ? swi_params.width * 4u
+                                                                                    : swi_params.width) ||
+      !(user_ok((uint64_t)(uintptr_t)src, src_bytes) || in_screen((uint64_t)(uintptr_t)src, src_bytes)) ||
+      !user_ok((uint64_t)(uintptr_t)out, out_size)) {
+    venc_mutex_unlock(&swi_lock);
+    return -EFAULT;
+  }
+  if ((in = eng_input(&in_bytes)) == NULL) {
+    venc_mutex_unlock(&swi_lock);
+    return -EIO;
+  }
+  copy_in(&swi_params, in, src, src_stride);
+  {
+    uint32_t stride, rows, bytes;
+    venc_layout(&swi_params, &stride, &rows, &bytes);
+    e = eng_encode(NULL, bytes, (int64_t)r[3], (r[4] & 1) != 0, &au, &au_bytes, &key, &us);
+  }
+  if (e == 0) {
+    if (au_bytes > out_size)
+      e = -ENOSPC;
+    else {
+      memcpy(out, au, au_bytes);
+      r[1] = (long)au_bytes;
+      r[2] = key ? 1 : 0;
+      r[3] = (long)us;
+    }
+  }
+  venc_mutex_unlock(&swi_lock);
+  return e;
+}
+
+static int swi_close_call(long *r)
+{
+  venc_mutex_lock(&swi_lock);
+  if (!swi_open || r[0] != SESSION_ID) {
+    venc_mutex_unlock(&swi_lock);
+    return -EBADF;
+  }
+  eng_close();
+  swi_open = false;
+  venc_mutex_unlock(&swi_lock);
+  return 0;
+}
+
+/* --- *VEncTest ------------------------------------------------------------------- */
+
+/* OS_Process 16's header and CPU records (Doc.Reference.OS, Usage; as
+ * ProcFS c.text reads them). */
+typedef struct {
+  uint32_t header_bytes, cpu_bytes, task_bytes;
+  uint32_t cpus, tasks, tasks_all;
+  uint64_t now_ns, kernel_ns;
+  uint32_t kernel_threads, threads, runnable, created;
+  uint64_t switches;
+} usage_header_t;
+typedef struct {
+  uint32_t number, flags;
+  uint64_t busy_ns, idle_ns;
+  uint64_t switches, ipis, ticks;
+} usage_cpu_t;
+typedef struct {
+  usage_header_t h;
+  usage_cpu_t    cpu[16];
+} usage_t;
+
+static bool busy_idle(uint64_t *busy, uint64_t *idle)
+{
+  static usage_t u;
+  *busy = *idle = 0;
+  if (_swix(OS_Process, _INR(0, 2), 16L, &u, (long)sizeof u) != NULL)
+    return false;
+  for (unsigned i = 0; i < u.h.cpus && i < 16; i++) {
+    *busy += u.cpu[i].busy_ns;
+    *idle += u.cpu[i].idle_ns;
+  }
+  return true;
+}
+
+/* A moving test pattern into the engine's buffer: colour bars with a
+ * bright square crossing them and a gradient that moves, I420. */
+static void pattern(uint8_t *buf, uint32_t stride, uint32_t rows, uint32_t w, uint32_t h, unsigned n)
+{
+  static const uint8_t bars[8][3] = { { 235, 128, 128 }, { 210, 16, 146 }, { 170, 166, 16 },
+                                      { 145, 54, 34 },   { 106, 202, 222 }, { 81, 90, 240 },
+                                      { 41, 240, 110 },  { 16, 128, 128 } };
+  uint8_t *u = buf + stride * rows, *v = u + (stride / 2) * (rows / 2);
+  uint32_t sq = h / 6, sx = (n * 7u) % (w > sq ? w - sq : 1), sy = (n * 3u) % (h > sq ? h - sq : 1);
+  for (uint32_t y = 0; y < h; y++) {
+    uint8_t *row = buf + y * stride;
+    for (uint32_t x = 0; x < w; x++) {
+      unsigned b = x * 8u / w;
+      uint8_t  luma = y < h * 2 / 3 ? bars[b][0] : (uint8_t)(16u + ((x + n * 4u) & 0xFFu) * 219u / 255u);
+      if (x >= sx && x < sx + sq && y >= sy && y < sy + sq)
+        luma = 235;
+      row[x] = luma;
+    }
+  }
+  for (uint32_t y = 0; y < h / 2; y++)
+    for (uint32_t x = 0; x < w / 2; x++) {
+      unsigned b = x * 2u * 8u / w;
+      bool     in_sq = x * 2 >= sx && x * 2 < sx + sq && y * 2 >= sy && y * 2 < sy + sq;
+      u[y * (stride / 2) + x] = in_sq || y * 2 >= h * 2 / 3 ? 128 : bars[b][1];
+      v[y * (stride / 2) + x] = in_sq || y * 2 >= h * 2 / 3 ? 128 : bars[b][2];
+    }
+}
+
+static _kernel_oserror *venc_test(unsigned frames, const char *file, uint32_t w, uint32_t h, uint32_t kbps)
+{
+  static _kernel_oserror err_test = { (int)(VENC_ERROR_BASE + EIO), "VideoEncode: the test failed" };
+  venc_params_t p;
+  uint8_t      *out = NULL, *in;
+  size_t        used = 0, size = 32u * 1024u * 1024u;
+  uint32_t      in_bytes, stride, rows, bytes, us_hw = 0, us_max = 0, keys = 0;
+  uint64_t      us_pattern = 0, t0, t_all, b0, i0, b1, i1;
+  int           e = 0;
+  unsigned      done = 0;
+
+  memset(&p, 0, sizeof p);
+  p.width = w;
+  p.height = h;
+  p.fourcc = VENC_I420;
+  p.bitrate = kbps * 1000u;
+  p.fps_milli = 30000;
+  p.gop = 30;
+  venc_mutex_lock(&swi_lock);
+  if ((e = swi_take_engine()) != 0) {
+    venc_mutex_unlock(&swi_lock);
+    printf("VideoEncode: the encoder is in use\n");
+    return &err_test;
+  }
+  if ((out = malloc(size)) == NULL) {
+    venc_mutex_unlock(&swi_lock);
+    printf("VideoEncode: no memory for the output\n");
+    return &err_test;
+  }
+  t0 = venc_us();
+  if ((e = eng_open(&p)) != 0) {
+    venc_mutex_unlock(&swi_lock);
+    printf("VideoEncode: the encoder would not open (%d); *VEncInfo has its log\n", e);
+    free(out);
+    return &err_test;
+  }
+  printf("VideoEncode: opened %ux%u at %u kbit/s in %llu ms (%s)\n", (unsigned)w, (unsigned)h,
+         (unsigned)kbps, (unsigned long long)((venc_us() - t0) / 1000u), venc_engine_name);
+  venc_layout(&p, &stride, &rows, &bytes);
+  in = eng_input(&in_bytes);
+  (void)busy_idle(&b0, &i0);
+  t_all = venc_us();
+  for (unsigned n = 0; n < frames && e == 0; n++) {
+    const uint8_t *au;
+    uint32_t       au_bytes = 0, us = 0;
+    bool           key = false;
+    uint64_t       tp = venc_us();
+    pattern(in, stride, rows, w, h, n);
+    us_pattern += venc_us() - tp;
+    e = eng_encode(NULL, bytes, (int64_t)n * 33333, false, &au, &au_bytes, &key, &us);
+    if (e != 0)
+      break;
+    if (used + au_bytes > size) {
+      printf("VideoEncode: the output passed %u MB; stopped\n", (unsigned)(size >> 20));
+      break;
+    }
+    memcpy(out + used, au, au_bytes);
+    used += au_bytes;
+    us_hw += us;
+    if (us > us_max)
+      us_max = us;
+    keys += key;
+    done++;
+    if (n < 3)
+      printf("VideoEncode: frame %u: %u bytes%s, %u us\n", n, (unsigned)au_bytes, key ? " (key)" : "",
+             (unsigned)us);
+  }
+  t_all = venc_us() - t_all;
+  (void)busy_idle(&b1, &i1);
+  eng_close();
+  venc_mutex_unlock(&swi_lock);
+  if (e != 0)
+    printf("VideoEncode: frame %u failed (%d); *VEncInfo has the log\n", done, e);
+  if (done != 0) {
+    uint64_t busy = b1 - b0, idle = i1 - i0;
+    printf("VideoEncode: %u frames (%u key), %u bytes (%llu kbit/s at 30 frames a second); the VideoCore "
+           "%u us a frame (most %u), %llu frames a second; making the pattern %llu us a frame; all %llu ms; "
+           "CPUs busy %llu%% (all four cores)\n", done, keys, (unsigned)used,
+           (unsigned long long)((uint64_t)used * 8u * 30u / done / 1000u), us_hw / done, us_max,
+           (unsigned long long)(us_hw ? (uint64_t)done * 1000000u / us_hw : 0),
+           (unsigned long long)(us_pattern / done), (unsigned long long)(t_all / 1000u),
+           (unsigned long long)(busy + idle ? busy * 100u / (busy + idle) : 0));
+    {
+      _kernel_oserror *oe = _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, file, 0xFFDL, (long)(uintptr_t)out,
+                                  (long)(uintptr_t)(out + used));
+      if (oe != NULL)
+        printf("VideoEncode: %s\n", oe->errmess);
+      else
+        printf("VideoEncode: the H.264 stream written to %s\n", file);
+    }
+  }
+  free(out);
+  return e != 0 ? &err_test : NULL;
+}
+
+_kernel_oserror *venc_command(const char *arg, int argc, int cmd_no, void *pw);
+_kernel_oserror *venc_command(const char *arg, int argc, int cmd_no, void *pw)
+{
+  char a[5][256];
+  int  n = 0;
+  (void)pw;
+  (void)argc;
+  memset(a, 0, sizeof a);
+  for (const char *p = arg; *p >= ' ' && n < 5;) {
+    size_t k = 0;
+    while (*p == ' ')
+      p++;
+    if (*p < ' ')
+      break;
+    while (*p > ' ' && k + 1 < sizeof a[0])
+      a[n][k++] = *p++;
+    n++;
+  }
+  if (cmd_no == CMD_VEncInfo) {
+    uint32_t mw, mh, caps = eng_caps(&mw, &mh);
+    eng_describe();
+    printf("  can encode: %s", (caps & 1u) ? "H.264" : "nothing");
+    if (caps & 1u)
+      printf(" to %ux%u", (unsigned)mw, (unsigned)mh);
+    printf("; a SWI session %s\n", swi_open ? "open" : "not open");
+    venc_v4l2_describe();
+    for (unsigned i = log_next > LOG_LINES ? log_next - LOG_LINES : 0; i < log_next; i++)
+      printf("  %s\n", log_lines[i % LOG_LINES]);
+    return NULL;
+  }
+  return venc_test((unsigned)atoi(a[0]), a[1], n > 2 ? (uint32_t)atoi(a[2]) : 1280u,
+                   n > 3 ? (uint32_t)atoi(a[3]) : 720u, n > 4 ? (uint32_t)atoi(a[4]) : 4000u);
+}
+
+/* --- the module ------------------------------------------------------------------- */
+
+_kernel_oserror *venc_init(const char *tail, int podule, void *pw);
+_kernel_oserror *venc_init(const char *tail, int podule, void *pw)
+{
+  uint32_t mw, mh;
+  (void)tail;
+  (void)podule;
+  eng_setup(pw);
+  /* /dev/video11 only where there is an encoder to give it. */
+  if ((eng_caps(&mw, &mh) & 1u) != 0)
+    venc_v4l2_init(pw);
+  return NULL;
+}
+
+_kernel_oserror *venc_final(int fatal, int podule, void *pw);
+_kernel_oserror *venc_final(int fatal, int podule, void *pw)
+{
+  static _kernel_oserror in_use = { (int)(VENC_ERROR_BASE + EBUSY),
+                                    "VideoEncode is in use: a program has /dev/video11 open" };
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (venc_v4l2_open_count() != 0)
+    return &in_use;
+  venc_v4l2_final();
+  eng_final();
+  swi_open = false;
+  return NULL;
+}
+
+_kernel_oserror *venc_swi(int swi_offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *venc_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  static _kernel_oserror errors[128];
+  int ret;
+  (void)pw;
+  switch (swi_offset) {
+    case 0: {
+      uint32_t mw = 0, mh = 0;
+      r->r[0] = (long)eng_caps(&mw, &mh);
+      r->r[1] = (long)mw;
+      r->r[2] = (long)mh;
+      return NULL;
+    }
+    case 1: ret = swi_open_call(r->r); break;
+    case 2: ret = swi_frame_call(r->r); break;
+    case 3: ret = swi_close_call(r->r); break;
+    case 14: ret = venc_v4l2_swi(r->r); break;
+    default: return &err_swi;
+  }
+  if (ret >= 0)
+    return NULL;
+  {
+    static const char *const names[] = { [ENODEV] = "this machine has no video encoder",
+                                         [EBUSY] = "the encoder is in use",
+                                         [EINVAL] = "a size or format the encoder does not take",
+                                         [EBADF] = "no such session",
+                                         [EFAULT] = "a frame or buffer outside the program's memory",
+                                         [ENOSPC] = "the buffer is too small for the encoded frame",
+                                         [ETIMEDOUT] = "the encoder did not answer",
+                                         [EIO] = "the encoder failed" };
+    unsigned e = (unsigned)(-ret) & 127u;
+    errors[e].errnum = (int)(VENC_ERROR_BASE + e);
+    snprintf(errors[e].errmess, sizeof errors[e].errmess, "VideoEncode: %s",
+             e < sizeof names / sizeof names[0] && names[e] != NULL ? names[e] : "error");
+    if (e >= sizeof names / sizeof names[0] || names[e] == NULL)
+      snprintf(errors[e].errmess, sizeof errors[e].errmess, "VideoEncode: error %u", e);
+    return &errors[e];
+  }
+}

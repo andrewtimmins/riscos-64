@@ -1,0 +1,913 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* vcenc.c: the Pi's VideoCore H.264 encoder as VideoEncode's engine
+ * (Doc.Plans.VideoEncode), the firmware's MMAL component
+ * "ril.video_encode" over VCHIQ, as VideoDecode's c.vcengine drives
+ * "ril.video_decode" (the protocol: HWSupport.MMAL c.mmal's comment).
+ *
+ *   - Everything that talks to the VideoCore runs on this module's worker
+ *     (OS_Worker): the VCHIQ callback copies each message into a ring and
+ *     wakes it, and a caller's open, encode or close is handed to it as a
+ *     request and waited for (a futex on a counter), never done on the
+ *     caller's own thread, which may hold the RISC OS lock that VCHIQ's
+ *     doorbell needs (c.mmal says why).
+ *   - One input buffer (PCI_RAMAlloc, the frame at the port's stride and
+ *     slice height), sent with BUFFER_FROM_HOST and a bulk transmit; two
+ *     output buffers, given empty, whose data comes back by bulk receive
+ *     (or in the message itself when it is short: payload_in_message).
+ *   - A frame is encoded one in, one out (no B frames): the request ends
+ *     when an output buffer flagged FRAME_END (and not CONFIG) has come
+ *     back and the input buffer is free again.  CONFIG buffers (the SPS
+ *     and PPS) are kept and put before the frame that follows them.
+ *
+ * The parameters (MMAL_PARAMETER_*: the video group from &20000, in the
+ * order of Raspberry Pi userland's interface/mmal/mmal_parameters_video.h,
+ * BSD licence; the profile and level numbers from its MMAL_VIDEO_PROFILE_T
+ * and MMAL_VIDEO_LEVEL_T; the set message from interface/mmal/vc/
+ * mmal_vc_msgs.h mmal_worker_port_param_set) were computed from those
+ * headers with the host's compiler, 04/12/2026. */
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "mmalmsg.h"
+#include "venc.h"
+
+const char venc_engine_name[] = "BCM2837 VideoCore IV H.264 encoder (MMAL)";
+
+#define VCHI_FLAGS_NONE                      0x0
+#define VCHI_FLAGS_CALLBACK_WHEN_OP_COMPLETE 0x2
+#define VCHI_FLAGS_BLOCK_UNTIL_QUEUED        0x4
+#define CB_MSG_AVAILABLE            1
+#define CB_BULK_RECEIVED            4
+#define CB_BULK_SENT                5
+#define CB_SERVICE_CLOSED           8
+#define CB_BULK_RECEIVE_ABORTED     18
+#define CB_BULK_TRANSMIT_ABORTED    19
+
+/* userland: mmal_buffer.h MMAL_BUFFER_HEADER_FLAG_CONFIG; mmal_encodings.h. */
+#define MMAL_BUFFER_HEADER_FLAG_CONFIG (1u << 5)
+#define MMAL_ENCODING_NV12  MMAL_FOURCC('N', 'V', '1', '2')
+#define MMAL_ENCODING_RGBA  MMAL_FOURCC('R', 'G', 'B', 'A')
+#define MMAL_ENCODING_BGRA  MMAL_FOURCC('B', 'G', 'R', 'A')
+
+/* userland mmal_parameters_video.h / _common.h (see above). */
+#define MMAL_PARAMETER_PROFILE                     0x20002u
+#define MMAL_PARAMETER_INTRAPERIOD                 0x20003u
+#define MMAL_PARAMETER_VIDEO_REQUEST_I_FRAME       0x2000Bu
+#define MMAL_PARAMETER_VIDEO_BIT_RATE              0x2000Eu
+#define MMAL_PARAMETER_VIDEO_ENCODE_INLINE_HEADER  0x2002Au
+#define MMAL_PARAMETER_VIDEO_ENCODE_HEADER_ON_OPEN 0x20021u
+#define MMAL_VIDEO_PROFILE_H264_HIGH               0x1Cu
+#define MMAL_VIDEO_LEVEL_H264_4                    0x1Cu
+#define MMAL_VIDEO_LEVEL_H264_42                   0x1Eu
+
+typedef struct {
+  struct { uint32_t version, version_min; } version;
+  int32_t  service_id;
+  void    *connection;
+  uint32_t rx_fifo_size, tx_fifo_size;
+  void   (*callback)(void *param, int reason, void *handle);
+  void    *callback_param;
+  int32_t  want_unaligned_bulk_rx, want_unaligned_bulk_tx, want_crc;
+} service_creation_t;
+
+/* mmal_worker_port_param_set: the header, the component and port, the
+ * parameter's id and size (its own header counted), then its value. */
+typedef struct {
+  mmal_msg_header_t h;
+  uint32_t component_handle, port_handle;
+  uint32_t id, size;
+  uint32_t value[96];
+} param_msg_t;
+_Static_assert(sizeof(param_msg_t) <= MMAL_MSG_MAX_SIZE, "parameter message");
+
+#define OUTPUTS    2u
+#define CTX_IN     1u
+#define CTX_OUT    100u                 /* client_context of output buffer i: 101 + i */
+#define AU_MAX     (4u * 1024u * 1024u)
+
+/* --- events from the VCHIQ callback ------------------------------------------- */
+
+enum { EV_MESSAGE, EV_BULK_RECEIVED, EV_BULK_SENT, EV_BULK_ABORTED, EV_CLOSED };
+typedef struct {
+  uint32_t   kind, length;
+  uintptr_t  bulk;
+  mmal_msg_t msg;
+} event_t;
+
+#define EVENTS 128u
+static event_t           ring[EVENTS];
+static volatile uint32_t ring_in, ring_out, events_ready;
+static unsigned long     ring_lost;
+static void             *service;
+static long              instance;
+static unsigned long     worker;
+
+static uint64_t ticks(void)
+{
+  uint64_t v;
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+  return v;
+}
+
+static uint64_t us_of(uint64_t t)
+{
+  uint64_t f;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return t * 1000000u / (f ? f : 19200000u);
+}
+
+static void wake_worker(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, (long)worker);
+}
+
+static void push(uint32_t kind, uintptr_t bulk)
+{
+  uint32_t in = ring_in;
+  event_t *e;
+  if (in - __atomic_load_n(&ring_out, __ATOMIC_ACQUIRE) >= EVENTS) {
+    static mmal_msg_t scratch;
+    long size = 0;
+    ring_lost++;
+    if (kind == EV_MESSAGE)
+      (void)_swix(VCHIQ_MsgDequeue, _INR(0, 3) | _OUT(2), (long)(uintptr_t)service, &scratch,
+                  (long)sizeof scratch, (long)VCHI_FLAGS_NONE, &size);
+    return;
+  }
+  e = &ring[in % EVENTS];
+  e->kind = kind;
+  e->bulk = bulk;
+  e->length = 0;
+  if (kind == EV_MESSAGE) {
+    long size = 0;
+    if (_swix(VCHIQ_MsgDequeue, _INR(0, 3) | _OUT(2), (long)(uintptr_t)service, &e->msg,
+              (long)sizeof e->msg, (long)VCHI_FLAGS_NONE, &size) != NULL)
+      return;
+    e->length = (uint32_t)size;
+  }
+  __atomic_store_n(&ring_in, in + 1, __ATOMIC_RELEASE);
+  __atomic_add_fetch(&events_ready, 1u, __ATOMIC_RELEASE);
+  (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&events_ready, 1L);
+}
+
+static void service_callback(void *param, int reason, void *handle)
+{
+  (void)param;
+  switch (reason) {
+    case CB_MSG_AVAILABLE: push(EV_MESSAGE, 0); break;
+    case CB_BULK_RECEIVED: push(EV_BULK_RECEIVED, (uintptr_t)handle); break;
+    case CB_BULK_SENT: push(EV_BULK_SENT, (uintptr_t)handle); break;
+    case CB_BULK_RECEIVE_ABORTED:
+    case CB_BULK_TRANSMIT_ABORTED: push(EV_BULK_ABORTED, (uintptr_t)handle); break;
+    case CB_SERVICE_CLOSED: push(EV_CLOSED, 0); break;
+    default: break;
+  }
+}
+
+static event_t *next_event(unsigned ms)
+{
+  uint64_t start = ticks();
+  for (;;) {
+    uint32_t out = ring_out, c;
+    if (out != __atomic_load_n(&ring_in, __ATOMIC_ACQUIRE))
+      return &ring[out % EVENTS];
+    if (us_of(ticks() - start) >= (uint64_t)ms * 1000u)
+      return NULL;
+    c = __atomic_load_n(&events_ready, __ATOMIC_ACQUIRE);
+    if (out != __atomic_load_n(&ring_in, __ATOMIC_ACQUIRE))
+      continue;
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&events_ready, (long)c, 20000000L);
+  }
+}
+
+static void done_event(void)
+{
+  __atomic_store_n(&ring_out, ring_out + 1, __ATOMIC_RELEASE);
+}
+
+/* --- the session --------------------------------------------------------------- */
+
+typedef struct {
+  venc_dma_t mem;
+  bool       with_vc, receiving;
+  uint32_t   length, flags;
+} outbuf_t;
+
+static venc_params_t params;
+static bool          open_now;                /* a component made and enabled */
+static uint32_t      component, port_control, port_input, port_output, next_context = 1;
+static mmal_msg_t    input_info, output_info;
+static venc_dma_t    input;                   /* the frame, at the port's layout */
+static bool          input_with_vc;
+static outbuf_t      outs[OUTPUTS];
+static uint8_t      *au;                      /* the access unit being gathered */
+static uint32_t      au_used, au_cfg;         /* au_cfg: CONFIG bytes at its start */
+static bool          au_done, au_key, au_overflow;
+static bool          vc_silent, vc_failed;
+static uint32_t      in_stride, in_rows, in_bytes;
+static const char *volatile phase = "idle";
+static uint64_t      n_frames, n_bytes, n_keys, us_total, n_other, n_errors_vc;
+
+static void note_other(const event_t *e)
+{
+  n_other++;
+  if (n_other <= 12) {
+    if (e->kind == EV_MESSAGE && e->msg.h.msgid == MMAL_MSG_EVENT_TO_HOST) {
+      char c[5];
+      memcpy(c, &e->msg.u.event.cmd, 4);
+      c[4] = 0;
+      venc_log("VideoEncode: MMAL event %s on port type %u, %u bytes", c,
+               (unsigned)e->msg.u.event.port_type, (unsigned)e->msg.u.event.length);
+    } else
+      venc_log("VideoEncode: MMAL %s %u, status %u, unexpected",
+               e->kind == EV_MESSAGE ? "message" : "bulk event",
+               e->kind == EV_MESSAGE ? (unsigned)e->msg.h.msgid : (unsigned)e->kind,
+               (unsigned)e->msg.h.status);
+  }
+}
+
+static _kernel_oserror *send(void *m, uint32_t msgid, size_t payload)
+{
+  mmal_msg_header_t *h = m;
+  h->magic = MMAL_MAGIC;
+  h->msgid = msgid;
+  h->control_service = 0;
+  h->status = 0;
+  h->dummy = 0;
+  return _swix(VCHIQ_MsgQueue, _INR(0, 3), (long)(uintptr_t)service, m,
+               (long)(sizeof(mmal_msg_header_t) + payload), (long)VCHI_FLAGS_BLOCK_UNTIL_QUEUED);
+}
+
+static void handle_async(event_t *e);
+
+static bool request(void *msg, uint32_t msgid, size_t payload, mmal_msg_t *reply, const char *what)
+{
+  mmal_msg_header_t *h = msg;
+  uint32_t context = next_context++;
+  uint64_t start;
+  h->context = context;
+  phase = what;
+  if (send(msg, msgid, payload) != NULL) {
+    venc_log("VideoEncode: MMAL %s: not sent", what);
+    return false;
+  }
+  if (vc_silent)
+    return false;
+  start = ticks();
+  for (;;) {
+    uint64_t gone = us_of(ticks() - start) / 1000u;
+    event_t *e = gone < 5000u ? next_event(5000u - (unsigned)gone) : NULL;
+    if (e == NULL) {
+      venc_log("VideoEncode: MMAL %s: no reply in 5 s", what);
+      vc_silent = true;
+      return false;
+    }
+    if (e->kind == EV_MESSAGE && e->msg.h.msgid == msgid && e->msg.h.context == context) {
+      memcpy(reply, &e->msg, e->length < sizeof *reply ? e->length : sizeof *reply);
+      done_event();
+      if (reply->h.status != 0) {
+        venc_log("VideoEncode: MMAL %s: status %u", what, (unsigned)reply->h.status);
+        return false;
+      }
+      return true;
+    }
+    handle_async(e);
+  }
+}
+
+static bool port_info_get(uint32_t type, mmal_msg_t *reply, const char *what)
+{
+  mmal_msg_t m;
+  memset(&m, 0, sizeof m);
+  m.u.port_info_get.component_handle = component;
+  m.u.port_info_get.port_type = type;
+  m.u.port_info_get.index = 0;
+  return request(&m, MMAL_MSG_PORT_INFO_GET, sizeof m.u.port_info_get, reply, what) &&
+         reply->u.port_info.status == 0;
+}
+
+static bool port_info_set(uint32_t type, mmal_msg_t *info, const char *what)
+{
+  mmal_msg_t m, reply;
+  memset(&m, 0, sizeof m);
+  m.u.port_info_set.component_handle = component;
+  m.u.port_info_set.port_type = type;
+  m.u.port_info_set.index = 0;
+  m.u.port_info_set.port = info->u.port_info.port;
+  m.u.port_info_set.format = info->u.port_info.format;
+  m.u.port_info_set.es = info->u.port_info.es;
+  return request(&m, MMAL_MSG_PORT_INFO_SET, sizeof m.u.port_info_set, &reply, what) &&
+         reply.u.port_info.status == 0;
+}
+
+static bool port_action(uint32_t port, mmal_msg_t *info, uint32_t action, const char *what)
+{
+  mmal_msg_t m, reply;
+  memset(&m, 0, sizeof m);
+  m.u.port_action.component_handle = component;
+  m.u.port_action.port_handle = port;
+  m.u.port_action.action = action;
+  if (info != NULL)
+    m.u.port_action.port = info->u.port_info.port;
+  return request(&m, MMAL_MSG_PORT_ACTION, sizeof m.u.port_action, &reply, what) &&
+         reply.u.reply.status == 0;
+}
+
+static bool param_set(uint32_t port, uint32_t id, const uint32_t *value, unsigned words, const char *what)
+{
+  param_msg_t m;
+  mmal_msg_t  reply;
+  memset(&m, 0, sizeof m);
+  m.component_handle = component;
+  m.port_handle = port;
+  m.id = id;
+  m.size = 8u + 4u * words;
+  memcpy(m.value, value, 4u * words);
+  return request(&m, MMAL_MSG_PORT_PARAMETER_SET, 16u + 4u * words, &reply, what) &&
+         reply.u.reply.status == 0;
+}
+
+static bool send_buffer(uint32_t context, uint32_t port, const venc_dma_t *mem, uint32_t length,
+                        uint32_t flags, int64_t pts)
+{
+  mmal_msg_t m;
+  memset(&m, 0, sizeof m);
+  m.u.buffer.drvbuf.magic = MMAL_MAGIC;
+  m.u.buffer.drvbuf.component_handle = component;
+  m.u.buffer.drvbuf.port_handle = port;
+  m.u.buffer.drvbuf.client_context = context;
+  m.u.buffer.buffer_header.data = mem->phys + 0xC0000000u;
+  m.u.buffer.buffer_header.alloc_size = mem->bytes;
+  m.u.buffer.buffer_header.length = length;
+  m.u.buffer.buffer_header.flags = flags;
+  m.u.buffer.buffer_header.pts = pts;
+  m.u.buffer.buffer_header.dts = MMAL_TIME_UNKNOWN;
+  phase = "buffer to the VideoCore";
+  if (send(&m, MMAL_MSG_BUFFER_FROM_HOST, sizeof m.u.buffer) != NULL)
+    return false;
+  phase = "bulk transmit";
+  if (length != 0 &&
+      _swix(VCHIQ_BulkQueueTransmit, _INR(0, 4), (long)(uintptr_t)service, mem->logical,
+            (long)((length + 3u) & ~3u), (long)VCHI_FLAGS_BLOCK_UNTIL_QUEUED, 0L) != NULL)
+    return false;
+  return true;
+}
+
+static void give_outputs(void)
+{
+  for (unsigned i = 0; i < OUTPUTS; i++)
+    if (!outs[i].with_vc && outs[i].mem.logical != NULL) {
+      outs[i].with_vc = true;
+      if (!send_buffer(CTX_OUT + 1 + i, port_output, &outs[i].mem, 0, 0, MMAL_TIME_UNKNOWN)) {
+        outs[i].with_vc = false;
+        venc_log("VideoEncode: MMAL: an output buffer was not sent");
+      }
+    }
+}
+
+/* An output buffer's bytes, added to the access unit. */
+static void take(const uint8_t *data, uint32_t len, uint32_t flags)
+{
+  if (len != 0) {
+    if (au_used + len > AU_MAX)
+      au_overflow = true;
+    else {
+      memcpy(au + au_used, data, len);
+      au_used += len;
+      if ((flags & MMAL_BUFFER_HEADER_FLAG_CONFIG) != 0 && au_used == au_cfg + len)
+        au_cfg = au_used;
+    }
+  }
+  if ((flags & MMAL_BUFFER_HEADER_FLAG_KEYFRAME) != 0)
+    au_key = true;
+  if ((flags & MMAL_BUFFER_HEADER_FLAG_FRAME_END) != 0 && (flags & MMAL_BUFFER_HEADER_FLAG_CONFIG) == 0 &&
+      au_used > au_cfg)
+    au_done = true;
+}
+
+static void buffer_back(event_t *e)
+{
+  mmal_msg_t *m = &e->msg;
+  uint32_t    ctx = m->u.buffer.drvbuf.client_context, len = m->u.buffer.buffer_header.length;
+
+  if (ctx == CTX_IN) {
+    input_with_vc = false;
+    return;
+  }
+  if (ctx > CTX_OUT && ctx <= CTX_OUT + OUTPUTS) {
+    outbuf_t *o = &outs[ctx - CTX_OUT - 1];
+    o->length = len;
+    o->flags = m->u.buffer.buffer_header.flags;
+    if (m->h.status != 0) {
+      o->with_vc = false;
+      return;
+    }
+    if (m->u.buffer.payload_in_message != 0) {
+      uint32_t n = len <= MMAL_VC_SHORT_DATA ? len : MMAL_VC_SHORT_DATA;
+      take(m->u.buffer.short_data, n, o->flags);
+      o->with_vc = false;
+      return;
+    }
+    if (len != 0) {
+      uint32_t rx = (len + 3u) & ~3u;
+      if (rx > o->mem.bytes)
+        rx = o->mem.bytes;
+      o->receiving = true;
+      if (_swix(VCHIQ_BulkQueueReceive, _INR(0, 4), (long)(uintptr_t)service, o->mem.logical, (long)rx,
+                (long)(VCHI_FLAGS_CALLBACK_WHEN_OP_COMPLETE | VCHI_FLAGS_BLOCK_UNTIL_QUEUED),
+                (long)ctx) == NULL)
+        return;
+      o->receiving = false;
+    }
+    take(NULL, 0, o->flags);
+    o->with_vc = false;
+    return;
+  }
+  note_other(e);
+}
+
+static void bulk_received(uintptr_t ctx)
+{
+  outbuf_t *o;
+  if (ctx <= CTX_OUT || ctx > CTX_OUT + OUTPUTS)
+    return;
+  o = &outs[ctx - CTX_OUT - 1];
+  o->receiving = false;
+  o->with_vc = false;
+  take(o->mem.logical, o->length, o->flags);
+}
+
+static void handle_async(event_t *e)
+{
+  switch (e->kind) {
+    case EV_MESSAGE:
+      if (e->msg.h.msgid == MMAL_MSG_BUFFER_TO_HOST)
+        buffer_back(e);
+      else if (e->msg.h.msgid == MMAL_MSG_EVENT_TO_HOST && e->msg.u.event.cmd == MMAL_EVENT_ERROR) {
+        uint32_t status = 0;
+        if (e->msg.u.event.length >= 4)
+          memcpy(&status, e->msg.u.event.data, 4);
+        n_errors_vc++;
+        venc_log("VideoEncode: MMAL error event, status %u%s", (unsigned)status,
+                 status == 1 ? " (ENOMEM: the VideoCore's memory, gpu_mem, is too small)" : "");
+        vc_failed = true;
+      } else
+        note_other(e);
+      break;
+    case EV_BULK_RECEIVED:
+      bulk_received(e->bulk);
+      break;
+    case EV_BULK_ABORTED:
+      note_other(e);
+      if (e->bulk > CTX_OUT && e->bulk <= CTX_OUT + OUTPUTS) {
+        outs[e->bulk - CTX_OUT - 1].receiving = false;
+        outs[e->bulk - CTX_OUT - 1].with_vc = false;
+      }
+      break;
+    case EV_CLOSED:
+      vc_failed = true;
+      break;
+    default:
+      break;
+  }
+  done_event();
+}
+
+static uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1u) & ~(a - 1u); }
+
+void venc_layout(const venc_params_t *p, uint32_t *stride, uint32_t *rows, uint32_t *bytes)
+{
+  /* The VideoCore's: lines a multiple of 32 pixels, 16 lines a slice. */
+  uint32_t w = align(p->width, 32u), h = align(p->height, 16u);
+  if (VENC_IS_RGB(p->fourcc)) {
+    *stride = w * 4u;
+    *rows = h;
+    *bytes = w * 4u * h;
+  } else {
+    *stride = w;
+    *rows = h;
+    *bytes = w * h * 3u / 2u;
+  }
+}
+
+static void teardown(void);
+
+static int setup(void)
+{
+  service_creation_t sc;
+  mmal_msg_t         m, reply;
+  long               handle = 0;
+  uint32_t           v[2];
+
+  phase = "setup";
+  vc_silent = vc_failed = false;
+  __atomic_store_n(&ring_out, __atomic_load_n(&ring_in, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+  if (_swix(VCHIQ_Initialise, _IN(0) | _OUT(0), 0L, &instance) != NULL ||
+      _swix(VCHIQ_Connect, _INR(0, 2), 0L, 0L, instance) != NULL) {
+    venc_log("VideoEncode: no VCHIQ instance");
+    instance = 0;
+    return -ENODEV;
+  }
+  memset(&sc, 0, sizeof sc);
+  sc.version.version = MMAL_SERVICE_VERSION;
+  sc.version.version_min = MMAL_SERVICE_MINIMUM;
+  sc.service_id = MMAL_SERVICE_FOURCC;
+  sc.callback = service_callback;
+  if (_swix(VCHIQ_ServiceOpen, _INR(0, 1) | _OUT(0), instance, &sc, &handle) != NULL) {
+    venc_log("VideoEncode: the MMAL service would not open");
+    return -ENODEV;
+  }
+  service = (void *)handle;
+  memset(&m, 0, sizeof m);
+  m.u.component_create.client_component = 1;
+  strcpy(m.u.component_create.name, "ril.video_encode");
+  if (!request(&m, MMAL_MSG_COMPONENT_CREATE, sizeof m.u.component_create, &reply, "create") ||
+      reply.u.component_create_reply.status != 0)
+    return -ENODEV;
+  component = reply.u.component_create_reply.component_handle;
+  if (!port_info_get(MMAL_PORT_TYPE_CONTROL, &reply, "control info"))
+    return -EIO;
+  port_control = reply.u.port_info.port_handle;
+  if (!port_action(port_control, &reply, MMAL_PORT_ACTION_ENABLE, "control enable"))
+    return -EIO;
+
+  /* The output first (userland's encoder examples do): H.264, its bit rate. */
+  if (!port_info_get(MMAL_PORT_TYPE_OUTPUT, &output_info, "output info"))
+    return -EIO;
+  port_output = output_info.u.port_info.port_handle;
+  output_info.u.port_info.format.type = MMAL_ES_TYPE_VIDEO;
+  output_info.u.port_info.format.encoding = MMAL_ENCODING_H264;
+  output_info.u.port_info.format.encoding_variant = 0;
+  output_info.u.port_info.format.bitrate = params.bitrate;
+  output_info.u.port_info.es.video.width = align(params.width, 32u);
+  output_info.u.port_info.es.video.height = align(params.height, 16u);
+  output_info.u.port_info.es.video.crop.x = 0;
+  output_info.u.port_info.es.video.crop.y = 0;
+  output_info.u.port_info.es.video.crop.width = (int32_t)params.width;
+  output_info.u.port_info.es.video.crop.height = (int32_t)params.height;
+  output_info.u.port_info.es.video.frame_rate.num = (int32_t)params.fps_milli;
+  output_info.u.port_info.es.video.frame_rate.den = 1000;
+  if (!port_info_set(MMAL_PORT_TYPE_OUTPUT, &output_info, "output set") ||
+      !port_info_get(MMAL_PORT_TYPE_OUTPUT, &output_info, "output info again"))
+    return -EINVAL;
+
+  /* The input: the frame's format and layout. */
+  if (!port_info_get(MMAL_PORT_TYPE_INPUT, &input_info, "input info"))
+    return -EIO;
+  port_input = input_info.u.port_info.port_handle;
+  input_info.u.port_info.format.type = MMAL_ES_TYPE_VIDEO;
+  input_info.u.port_info.format.encoding =
+      /* MMAL's RGBA/BGRA name the 32-bit word from its top byte down, it
+       * proved: the RISC OS screen (bytes R, G, B, x) sent as RGBA came
+       * out with red and blue swapped (a Pi recording, 04/12/2026). */
+      params.fourcc == VENC_XBGR ? MMAL_ENCODING_BGRA : params.fourcc == VENC_XRGB ? MMAL_ENCODING_RGBA
+      : params.fourcc == VENC_NV12 ? MMAL_ENCODING_NV12 : MMAL_ENCODING_I420;
+  input_info.u.port_info.format.encoding_variant = 0;
+  input_info.u.port_info.es.video.width = align(params.width, 32u);
+  input_info.u.port_info.es.video.height = align(params.height, 16u);
+  input_info.u.port_info.es.video.crop.x = 0;
+  input_info.u.port_info.es.video.crop.y = 0;
+  input_info.u.port_info.es.video.crop.width = (int32_t)params.width;
+  input_info.u.port_info.es.video.crop.height = (int32_t)params.height;
+  input_info.u.port_info.es.video.frame_rate.num = (int32_t)params.fps_milli;
+  input_info.u.port_info.es.video.frame_rate.den = 1000;
+  if (!port_info_set(MMAL_PORT_TYPE_INPUT, &input_info, "input set") ||
+      !port_info_get(MMAL_PORT_TYPE_INPUT, &input_info, "input info again"))
+    return -EINVAL;
+  venc_layout(&params, &in_stride, &in_rows, &in_bytes);
+  if (input_info.u.port_info.port.buffer_size_min > in_bytes) {
+    venc_log("VideoEncode: MMAL wants input buffers of %u bytes, a frame is %u",
+             (unsigned)input_info.u.port_info.port.buffer_size_min, (unsigned)in_bytes);
+    in_bytes = input_info.u.port_info.port.buffer_size_min;
+  }
+  input_info.u.port_info.port.buffer_num = 1;
+  input_info.u.port_info.port.buffer_size = in_bytes;
+  if (!port_info_set(MMAL_PORT_TYPE_INPUT, &input_info, "input buffers"))
+    return -EINVAL;
+
+  /* The encoder's parameters, on its output port. */
+  v[0] = MMAL_VIDEO_PROFILE_H264_HIGH;
+  v[1] = params.width * params.height > 1920u * 1088u ? MMAL_VIDEO_LEVEL_H264_42 : MMAL_VIDEO_LEVEL_H264_4;
+  if (!param_set(port_output, MMAL_PARAMETER_PROFILE, v, 2, "profile"))
+    venc_log("VideoEncode: the profile was not taken");
+  v[0] = params.gop != 0 ? params.gop : 60u;
+  if (!param_set(port_output, MMAL_PARAMETER_INTRAPERIOD, v, 1, "intra period"))
+    venc_log("VideoEncode: the key frame period was not taken");
+  v[0] = 1;
+  if (!param_set(port_output, MMAL_PARAMETER_VIDEO_ENCODE_INLINE_HEADER, v, 1, "inline header"))
+    venc_log("VideoEncode: inline headers were not taken");
+  v[0] = params.bitrate;
+  (void)param_set(port_output, MMAL_PARAMETER_VIDEO_BIT_RATE, v, 1, "bit rate");
+
+  output_info.u.port_info.port.buffer_num = OUTPUTS;
+  output_info.u.port_info.port.buffer_size = output_info.u.port_info.port.buffer_size_recommended;
+  if (output_info.u.port_info.port.buffer_size < 256u * 1024u)
+    output_info.u.port_info.port.buffer_size = 256u * 1024u;
+  if (!port_info_set(MMAL_PORT_TYPE_OUTPUT, &output_info, "output buffers"))
+    return -EINVAL;
+
+  /* Our buffers. */
+  if (!venc_dma_alloc(&input, (in_bytes + 4095u) & ~4095u))
+    return -ENOMEM;
+  for (unsigned i = 0; i < OUTPUTS; i++)
+    if (!venc_dma_alloc(&outs[i].mem, (output_info.u.port_info.port.buffer_size + 4095u) & ~4095u))
+      return -ENOMEM;
+  if (au == NULL && (au = malloc(AU_MAX)) == NULL)
+    return -ENOMEM;
+
+  if (!port_action(port_input, &input_info, MMAL_PORT_ACTION_ENABLE, "input enable") ||
+      !port_action(port_output, &output_info, MMAL_PORT_ACTION_ENABLE, "output enable"))
+    return -EIO;
+  memset(&m, 0, sizeof m);
+  m.u.component.component_handle = component;
+  if (!request(&m, MMAL_MSG_COMPONENT_ENABLE, sizeof m.u.component, &reply, "enable"))
+    return -EIO;
+  au_used = au_cfg = 0;
+  au_done = au_key = au_overflow = false;
+  give_outputs();
+  phase = "open";
+  return 0;
+}
+
+static void teardown(void)
+{
+  mmal_msg_t m, reply;
+  if (component != 0 && !vc_silent) {
+    memset(&m, 0, sizeof m);
+    m.u.component.component_handle = component;
+    (void)request(&m, MMAL_MSG_COMPONENT_DISABLE, sizeof m.u.component, &reply, "disable");
+    (void)port_action(port_input, &input_info, MMAL_PORT_ACTION_DISABLE, "input disable");
+    (void)port_action(port_output, &output_info, MMAL_PORT_ACTION_DISABLE, "output disable");
+    phase = "teardown drain";
+    {
+      uint64_t start = ticks();
+      while (us_of(ticks() - start) < 1000000u) {
+        event_t *e = next_event(100);
+        if (e == NULL)
+          break;
+        handle_async(e);
+      }
+    }
+    memset(&m, 0, sizeof m);
+    m.u.component.component_handle = component;
+    (void)request(&m, MMAL_MSG_COMPONENT_DESTROY, sizeof m.u.component, &reply, "destroy");
+  }
+  if (service != NULL)
+    (void)_swix(VCHIQ_ServiceClose, _IN(0), (long)(uintptr_t)service);
+  if (instance != 0)
+    (void)_swix(VCHIQ_Disconnect, _IN(0), instance);
+  service = NULL;
+  instance = 0;
+  component = 0;
+  __atomic_store_n(&ring_out, __atomic_load_n(&ring_in, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+  /* Any bulk receive still queued into these is over: the service is closed. */
+  venc_dma_free(&input);
+  for (unsigned i = 0; i < OUTPUTS; i++) {
+    venc_dma_free(&outs[i].mem);
+    outs[i].with_vc = outs[i].receiving = false;
+  }
+  input_with_vc = false;
+  phase = "idle";
+}
+
+/* One frame, on the worker. */
+static int encode(const venc_dma_t *src, uint32_t bytes, int64_t pts, bool force_key, uint32_t *us)
+{
+  uint64_t t0 = ticks();
+  if (vc_failed || vc_silent)
+    return -EIO;
+  if (input_with_vc)
+    return -EBUSY;
+  if (force_key) {
+    uint32_t one = 1;
+    (void)param_set(port_output, MMAL_PARAMETER_VIDEO_REQUEST_I_FRAME, &one, 1, "key frame");
+  }
+  /* What came before (the SPS and PPS at the start) stays at the front. */
+  if (au_done) {
+    au_used = au_cfg = 0;
+    au_done = au_key = au_overflow = false;
+  }
+  give_outputs();
+  input_with_vc = true;
+  if (!send_buffer(CTX_IN, port_input, src != NULL ? src : &input, bytes,
+                   MMAL_BUFFER_HEADER_FLAG_FRAME_END | MMAL_BUFFER_HEADER_FLAG_FRAME_START, pts)) {
+    input_with_vc = false;
+    return -EIO;
+  }
+  phase = "encoding";
+  while (!au_done || input_with_vc) {
+    event_t *e = next_event(3000);
+    if (e == NULL) {
+      venc_log("VideoEncode: MMAL: no frame back in 3 s (%s, input %s)", au_done ? "frame in" : "no frame",
+               input_with_vc ? "still with the VideoCore" : "back");
+      vc_failed = true;
+      return -ETIMEDOUT;
+    }
+    handle_async(e);
+    if (vc_failed)
+      return -EIO;
+    if (!au_done)
+      give_outputs();
+  }
+  give_outputs();
+  phase = "open";
+  *us = (uint32_t)us_of(ticks() - t0);
+  if (au_overflow)
+    return -ENOSPC;
+  return 0;
+}
+
+/* --- requests from callers, done on the worker ----------------------------------- */
+
+enum { OP_NONE, OP_OPEN, OP_ENCODE, OP_CLOSE };
+static struct venc_mutex  op_lock;            /* one request at a time */
+static volatile uint32_t  op, op_done;
+static int                op_result;
+static uint32_t           op_bytes, op_us;
+static int64_t            op_pts;
+static const venc_dma_t  *op_src;
+static bool               op_key;
+
+_kernel_oserror *venc_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *venc_work(_kernel_swi_regs *r, void *pw)
+{
+  uint32_t what = __atomic_load_n(&op, __ATOMIC_ACQUIRE);
+  (void)r;
+  (void)pw;
+  if (what == OP_NONE)
+    return NULL;
+  switch (what) {
+    case OP_OPEN:
+      op_result = setup();
+      if (op_result == 0)
+        open_now = true;
+      else {
+        teardown();
+        open_now = false;
+      }
+      break;
+    case OP_ENCODE:
+      op_result = open_now ? encode(op_src, op_bytes, op_pts, op_key, &op_us) : -EBADF;
+      break;
+    case OP_CLOSE:
+      if (open_now || service != NULL)
+        teardown();
+      open_now = false;
+      op_result = 0;
+      break;
+  }
+  __atomic_store_n(&op, OP_NONE, __ATOMIC_RELEASE);
+  __atomic_add_fetch(&op_done, 1u, __ATOMIC_RELEASE);
+  (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&op_done, 8L);
+  return NULL;
+}
+
+/* Hands what to the worker and waits up to ms for it. */
+static int call(uint32_t what, unsigned ms)
+{
+  uint32_t seen;
+  uint64_t start = ticks();
+  if (worker == 0)
+    return -ENODEV;
+  seen = __atomic_load_n(&op_done, __ATOMIC_ACQUIRE);
+  __atomic_store_n(&op, what, __ATOMIC_RELEASE);
+  wake_worker();
+  while (__atomic_load_n(&op_done, __ATOMIC_ACQUIRE) == seen) {
+    if (us_of(ticks() - start) >= (uint64_t)ms * 1000u) {
+      venc_log("VideoEncode: the worker did not answer in %u ms (%s)", ms, phase);
+      return -ETIMEDOUT;
+    }
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&op_done, (long)seen, 100000000L);
+  }
+  return op_result;
+}
+
+uint32_t eng_caps(uint32_t *max_w, uint32_t *max_h)
+{
+  *max_w = 1920;
+  *max_h = 1088;
+  return worker != 0 ? 1u : 0u;
+}
+
+int eng_open(const venc_params_t *p)
+{
+  int r;
+  if (p->width < 32 || p->height < 32 || p->width > 1920 || p->height > 1088)
+    return -EINVAL;
+  if (p->fourcc != VENC_I420 && p->fourcc != VENC_NV12 && !VENC_IS_RGB(p->fourcc))
+    return -EINVAL;
+  venc_mutex_lock(&op_lock);
+  if (open_now) {
+    venc_mutex_unlock(&op_lock);
+    return -EBUSY;
+  }
+  params = *p;
+  if (params.fps_milli == 0)
+    params.fps_milli = 30000;
+  if (params.bitrate == 0)
+    params.bitrate = 8000000;
+  r = call(OP_OPEN, 20000);
+  venc_mutex_unlock(&op_lock);
+  return r;
+}
+
+uint8_t *eng_input(uint32_t *bytes)
+{
+  if (!open_now)
+    return NULL;
+  *bytes = input.bytes;
+  return input.logical;
+}
+
+int eng_encode(const venc_dma_t *src, uint32_t bytes, int64_t pts_us, bool force_key, const uint8_t **out, uint32_t *out_bytes,
+               bool *key, uint32_t *us)
+{
+  int r;
+  venc_mutex_lock(&op_lock);
+  op_src = src;
+  op_bytes = bytes;
+  op_pts = pts_us;
+  op_key = force_key;
+  op_us = 0;
+  r = call(OP_ENCODE, 10000);
+  if (r == 0) {
+    *out = au;
+    *out_bytes = au_used;
+    *key = au_key || au_cfg != 0;
+    *us = op_us;
+    n_frames++;
+    n_bytes += au_used;
+    n_keys += *key;
+    us_total += op_us;
+  }
+  venc_mutex_unlock(&op_lock);
+  return r;
+}
+
+void eng_close(void)
+{
+  venc_mutex_lock(&op_lock);
+  (void)call(OP_CLOSE, 20000);
+  venc_mutex_unlock(&op_lock);
+}
+
+bool eng_busy(void) { return open_now; }
+
+void eng_setup(void *pw)
+{
+  extern void venc_work_entry(void);
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, venc_work_entry, pw, "VideoEncode", -1L, &worker) != NULL)
+    worker = 0;
+}
+
+void eng_final(void)
+{
+  if (open_now || service != NULL)
+    eng_close();
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, (long)worker);
+  worker = 0;
+  free(au);
+  au = NULL;
+}
+
+void eng_describe(void)
+{
+  printf("VideoEncode: %s: worker %s; %s (%s)\n", venc_engine_name, worker != 0 ? "started" : "NOT started",
+         open_now ? "a session open" : "idle", phase);
+  if (open_now)
+    printf("  session: %ux%u, input %.4s at %u bytes a line, %u lines; %u bit/s, %u.%03u frames a second, "
+           "a key frame every %u\n", (unsigned)params.width, (unsigned)params.height,
+           (const char *)&params.fourcc, (unsigned)in_stride, (unsigned)in_rows, (unsigned)params.bitrate,
+           (unsigned)(params.fps_milli / 1000u), (unsigned)(params.fps_milli % 1000u), (unsigned)params.gop);
+  printf("  %llu frames encoded (%llu key frames), %llu bytes, %llu us in the VideoCore (%llu us a frame); "
+         "%llu unexpected events, %lu lost, %llu errors\n", (unsigned long long)n_frames,
+         (unsigned long long)n_keys, (unsigned long long)n_bytes, (unsigned long long)us_total,
+         (unsigned long long)(n_frames ? us_total / n_frames : 0), (unsigned long long)n_other, ring_lost,
+         (unsigned long long)n_errors_vc);
+}

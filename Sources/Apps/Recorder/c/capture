@@ -1,0 +1,312 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* capture.c: a recording (h.capture; Doc.Plans.ScreenRecording 2).
+ *
+ *   - The pixels are the screen's own, where the display shows them from
+ *     (OS_ReadVduVariables: DisplayStart &95, LineLength, XWindLimit,
+ *     YWindLimit, the eigen factors, Log2BPP and ModeFlags; 32 bits a
+ *     pixel only, its order from ModeFlags bit 14, Kernel hdr.VduExt
+ *     ModeFlag_DataFormatSub_RGB: 0 &xBGR, 1 &xRGB), read afresh each
+ *     frame (a mode change or a new bank moves them).
+ *   - Each frame goes to VideoEncode_Frame as it is: the module copies it
+ *     into the video block's buffer, and the VideoCore converts RGB to
+ *     YUV; nothing is converted on the CPU.
+ *   - An area is the screen's rectangle; a window is followed as it moves
+ *     (Wimp_GetWindowOutline each frame), at the size it had when the
+ *     recording started, kept on the screen.
+ *   - Frames are taken at the rate asked, each at its own time (the
+ *     monotonic clock): one late is not made up, it is counted as dropped,
+ *     and the MP4's sample times are the real ones.
+ *   - Sound, when asked and there is an input (c.audio), is read without
+ *     waiting after each frame and written between them. */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "filenames.h"
+#include "kernel.h"
+#include "swis.h"
+
+#include "audio.h"
+#include "capture.h"
+#include "mp4.h"
+
+#define VideoEncode_Engines 0x82640
+#define VideoEncode_Open    0x82641
+#define VideoEncode_Frame   0x82642
+#define VideoEncode_Close   0x82643
+#define FOURCC_XB24 0x34324258u            /* DRM XBGR8888: bytes R, G, B, x */
+#define FOURCC_XR24 0x34325258u            /* DRM XRGB8888: bytes B, G, R, x */
+#define MODEFLAG_RGB (1u << 14)
+#define AU_BYTES (4u * 1024u * 1024u)
+
+typedef struct {
+  uint8_t *base;
+  uint32_t line, width, height, xeig, yeig, log2bpp, flags;
+} screen_t;
+
+static struct {
+  bool       on;
+  rec_what_t what;
+  screen_t   s;
+  long       session;
+  uint32_t   w, h;                       /* the picture, pixels */
+  int32_t    px, py;                     /* its top left on the screen, pixels */
+  int32_t    win_dx, win_dy;             /* a window's outline from (px, py) */
+  mp4_t     *mp4;
+  uint8_t   *au;
+  uint64_t   t0, next, interval, last;
+  bool       sound;
+  int16_t    pcm[4096 * 2];
+  rec_stats_t st;
+  uint64_t   busy0, idle0;
+  char       error[160];
+} r;
+
+static uint64_t now_us(void)
+{
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+
+/* Every core's busy and idle time so far (OS_Process 16, as ProcFS's
+ * /proc/stat reads it). */
+static bool cpu_times(uint64_t *busy, uint64_t *idle)
+{
+  static struct {
+    uint32_t header_bytes, cpu_bytes, task_bytes, cpus, tasks, tasks_all;
+    uint64_t now_ns, kernel_ns;
+    uint32_t kernel_threads, threads, runnable, created;
+    uint64_t switches;
+    struct { uint32_t number, flags; uint64_t busy_ns, idle_ns, switches, ipis, ticks; } cpu[16];
+  } u;
+  *busy = *idle = 0;
+  if (_swix(OS_Process, _INR(0, 2), 16L, &u, (long)sizeof u) != NULL)
+    return false;
+  for (unsigned i = 0; i < u.cpus && i < 16; i++) {
+    *busy += u.cpu[i].busy_ns;
+    *idle += u.cpu[i].idle_ns;
+  }
+  return true;
+}
+
+/* The output block: DisplayStart 8 bytes (aligned to 8), every other
+ * variable a word (Doc.Interface.ABI, "OS_ReadVduVariables and
+ * OS_ReadModeVariable"). */
+static bool read_screen(screen_t *s)
+{
+  static const int32_t vars[] = { 149, 6, 11, 12, 4, 5, 9, 0, -1 };
+  struct {
+    uint64_t start;
+    int32_t  line, xlimit, ylimit, xeig, yeig, log2bpp, flags;
+  } v;
+  if (_swix(OS_ReadVduVariables, _INR(0, 1), vars, &v) != NULL)
+    return false;
+  s->base = (uint8_t *)(uintptr_t)v.start;
+  s->line = (uint32_t)v.line;
+  s->width = (uint32_t)v.xlimit + 1;
+  s->height = (uint32_t)v.ylimit + 1;
+  s->xeig = (uint32_t)v.xeig;
+  s->yeig = (uint32_t)v.yeig;
+  s->log2bpp = (uint32_t)v.log2bpp;
+  s->flags = (uint32_t)v.flags;
+  return s->base != NULL;
+}
+
+const char *rec_encoder(void)
+{
+  long caps = 0;
+  if (_swix(VideoEncode_Engines, _OUT(0), &caps) != NULL || (caps & 1) == 0)
+    return NULL;
+  return "the video block's H.264 encoder";
+}
+
+/* The picture's top left for this frame: a window's outline where it is now. */
+static void place(void)
+{
+  if (r.what.window != 0) {
+    int32_t o[5] = { r.what.window, 0, 0, 0, 0 };
+    if (_swix(Wimp_GetWindowOutline, _IN(1), o) == NULL) {
+      int32_t x = (o[1] >> r.s.xeig), top = (int32_t)r.s.height - (o[4] >> r.s.yeig);
+      r.px = x;
+      r.py = top;
+    }
+  }
+  if (r.px < 0)
+    r.px = 0;
+  if (r.py < 0)
+    r.py = 0;
+  if ((uint32_t)r.px + r.w > r.s.width)
+    r.px = (int32_t)(r.s.width - r.w);
+  if ((uint32_t)r.py + r.h > r.s.height)
+    r.py = (int32_t)(r.s.height - r.h);
+}
+
+static const char *fail(const char *why)
+{
+  snprintf(r.error, sizeof r.error, "%s", why);
+  return r.error;
+}
+
+const char *rec_start(const rec_what_t *w)
+{
+  _kernel_oserror *e;
+  long             caps = 0, maxw = 0, maxh = 0;
+  int32_t          x0, y0, x1, y1;
+  uint32_t         fourcc;
+
+  if (r.on)
+    return fail("A recording is already going");
+  memset(&r.st, 0, sizeof r.st);
+  r.error[0] = 0;
+  r.what = *w;
+  if (_swix(VideoEncode_Engines, _OUTR(0, 2), &caps, &maxw, &maxh) != NULL || (caps & 1) == 0)
+    return fail("This machine has no video encoder that Recorder can use (VideoEncode_Engines says none)");
+  if (!read_screen(&r.s))
+    return fail("The screen could not be read");
+  if (r.s.log2bpp != 5)
+    return fail("Recorder records 16 million colour (32 bits a pixel) screen modes only");
+  fourcc = (r.s.flags & MODEFLAG_RGB) != 0 ? FOURCC_XR24 : FOURCC_XB24;
+  /* The rectangle, OS units to pixels. */
+  if (w->window != 0) {
+    int32_t o[5] = { w->window, 0, 0, 0, 0 };
+    if (_swix(Wimp_GetWindowOutline, _IN(1), o) != NULL)
+      return fail("That window could not be found");
+    x0 = o[1], y0 = o[2], x1 = o[3], y1 = o[4];
+  } else if (w->x1 > w->x0 && w->y1 > w->y0) {
+    x0 = w->x0, y0 = w->y0, x1 = w->x1, y1 = w->y1;
+  } else {
+    x0 = 0, y0 = 0, x1 = (int32_t)(r.s.width << r.s.xeig), y1 = (int32_t)(r.s.height << r.s.yeig);
+  }
+  {
+    int32_t px0 = x0 >> r.s.xeig, px1 = x1 >> r.s.xeig;
+    int32_t top = (int32_t)r.s.height - (y1 >> r.s.yeig), bottom = (int32_t)r.s.height - (y0 >> r.s.yeig);
+    if (px0 < 0) px0 = 0;
+    if (top < 0) top = 0;
+    if (px1 > (int32_t)r.s.width) px1 = (int32_t)r.s.width;
+    if (bottom > (int32_t)r.s.height) bottom = (int32_t)r.s.height;
+    r.w = (uint32_t)(px1 - px0) & ~1u;
+    r.h = (uint32_t)(bottom - top) & ~1u;
+    r.px = px0;
+    r.py = top;
+  }
+  if (r.w < 32 || r.h < 32)
+    return fail("The area is too small to record (32 by 32 pixels at least)");
+  if (r.w > (uint32_t)maxw || r.h > (uint32_t)maxh)
+    return fail("The area is larger than the video encoder takes: choose a smaller area or a smaller screen mode");
+  if (r.au == NULL && (r.au = malloc(AU_BYTES)) == NULL)
+    return fail("No memory for the encoded frames");
+  e = _swix(VideoEncode_Open, _INR(0, 5) | _OUT(0), (long)r.w, (long)r.h, (long)fourcc, (long)w->bitrate,
+            (long)w->fps * 1000L, (long)w->fps * 2L, &r.session);
+  if (e != NULL)
+    return fail(e->errmess);
+  r.sound = w->sound && audio_open();
+  {
+    char posix[320];                     /* stdio takes POSIX names (CLib filenames.h) */
+    if (filename_to_posix(w->path, posix, sizeof posix) != 0)
+      snprintf(posix, sizeof posix, "%s", w->path);
+    r.mp4 = mp4_open(posix, r.w, r.h, r.sound ? AUDIO_RATE : 0);
+  }
+  if (r.mp4 == NULL) {
+    (void)_swix(VideoEncode_Close, _IN(0), r.session);
+    audio_close();
+    return fail("The recording's file could not be made");
+  }
+  r.st.width = r.w;
+  r.st.height = r.h;
+  r.st.sound = r.sound;
+  r.interval = 1000000u / (w->fps ? w->fps : 15);
+  r.t0 = r.next = now_us();
+  r.last = r.t0;
+  (void)cpu_times(&r.busy0, &r.idle0);
+  r.on = true;
+  return NULL;
+}
+
+bool rec_running(void) { return r.on; }
+
+uint32_t rec_seconds(void) { return r.on ? (uint32_t)((now_us() - r.t0) / 1000000u) : 0; }
+
+static void one_frame(uint64_t t)
+{
+  _kernel_oserror *e;
+  long             bytes = 0, flags = 0, us = 0;
+  const uint8_t   *src;
+  (void)read_screen(&r.s);
+  place();
+  src = r.s.base + (size_t)r.py * r.s.line + (size_t)r.px * 4u;
+  e = _swix(VideoEncode_Frame, _INR(0, 6) | _OUTR(1, 3), r.session, src, (long)r.s.line, (long)(t - r.t0), 0L,
+            r.au, (long)AU_BYTES, &bytes, &flags, &us);
+  if (e != NULL) {
+    snprintf(r.error, sizeof r.error, "%s", e->errmess);
+    return;
+  }
+  r.st.us_encode += (uint64_t)us;
+  r.st.bytes += (uint64_t)bytes;
+  if (!mp4_video(r.mp4, r.au, (size_t)bytes, (int64_t)(t - r.t0), (flags & 1) != 0))
+    snprintf(r.error, sizeof r.error, "The recording could not be written (the disc full?)");
+  r.st.frames++;
+  r.last = t;
+  if (r.sound) {
+    size_t n;
+    while ((n = audio_read(r.pcm, sizeof r.pcm / 4u)) > 0)
+      (void)mp4_audio(r.mp4, r.pcm, n);
+  }
+}
+
+unsigned long rec_tick(void)
+{
+  uint64_t t = now_us();
+  unsigned long cs = 0;
+  if (r.on && t >= r.next) {
+    one_frame(t);
+    r.next += r.interval;
+    t = now_us();
+    while (r.next <= t) {                  /* late: not made up */
+      r.next += r.interval;
+      r.st.dropped++;
+    }
+  }
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &cs);
+  return cs + (unsigned long)((r.next > t ? r.next - t : 0) / 10000u);
+}
+
+const char *rec_stop(rec_stats_t *s)
+{
+  uint64_t busy = 0, idle = 0;
+  bool     ok;
+  if (!r.on)
+    return fail("Not recording");
+  r.on = false;
+  r.st.us = r.last - r.t0;
+  if (cpu_times(&busy, &idle) && busy + idle > r.busy0 + r.idle0)
+    r.st.cpu_percent = (uint32_t)((busy - r.busy0) * 100u / ((busy - r.busy0) + (idle - r.idle0)));
+  (void)_swix(VideoEncode_Close, _IN(0), r.session);
+  audio_close();
+  ok = mp4_close(r.mp4, NULL);
+  r.mp4 = NULL;
+  if (s != NULL)
+    *s = r.st;
+  if (!ok)
+    return fail("The recording could not be finished (the disc full?)");
+  return r.error[0] != 0 ? r.error : NULL;
+}

@@ -71,6 +71,9 @@ PANFROST  := ../../Sources/Video/HWSupport/Panfrost
 # Doc.Plans.VideoDecode); after PCI, whose memory it uses.  It touches the
 # VPU only when a decode asks.
 VDEC      := ../../Sources/Video/HWSupport/VideoDecode
+# VideoEncode (Doc.Plans.VideoEncode): the SWIs say there is no encoder
+# until the VPU's VEPU2 is driven, and /dev/video11 is not made.
+VENC      := ../../Sources/Video/HWSupport/VideoEncode
 DHCP      := ../../Sources/Networking/DHCP
 BLUETOOTH := ../../Sources/HWSupport/Bluetooth
 VNCSERVER := ../../Sources/Networking/VNCServer
@@ -170,6 +173,9 @@ WAYLAND  := ../../Sources/Desktop/WaylandServer
 # keyboard, touchpad and USB ports (Doc.Plans.PinebookPro M5).
 PCI      := ../../Sources/HWSupport/PCI
 USB      := ../../Sources/HWSupport/USB
+# Cameras (Doc.Plans.Webcam): after USB, whose client interface it uses for
+# the built-in UVC camera; /dev/video0.
+CAMERA   := ../../Sources/HWSupport/Camera
 # The wireless chip on SDIO0 (DesignWare host, c.sdiodw).
 WIFI     := ../../Sources/Networking/WiFi
 # The battery, charger and power key (HAL_BMU), PortableHAL's SWIs.
@@ -201,10 +207,10 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DRAWFILE)/$(WORK)/DrawFile \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap $(VNCSERVER)/$(WORK)/VNCServer $(SSHSERVER)/$(WORK)/SSHServer $(KBFLASH)/$(WORK)/KBFlash $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
-            $(PCI)/$(WORK)/PCI $(RGA)/$(WORK)/RGA $(PANFROST)/$(WORK)/Panfrost $(VDEC)/$(WORK)/VideoDecode \
+            $(PCI)/$(WORK)/PCI $(RGA)/$(WORK)/RGA $(PANFROST)/$(WORK)/Panfrost $(VDEC)/$(WORK)/VideoDecode $(VENC)/$(WORK)/VideoEncode \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS \
             $(TRYBOOT)/$(WORK)/TryBootRK \
-            $(USB)/$(WORK)/USB $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth $(PORTABLE)/$(WORK)/Portable $(CPUPERF)/$(WORK)/CPUPerf \
+            $(USB)/$(WORK)/USB $(CAMERA)/$(WORK)/Camera $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth $(PORTABLE)/$(WORK)/Portable $(CPUPERF)/$(WORK)/CPUPerf \
             $(SOUNDMODS) \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
@@ -215,8 +221,8 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILEINDEX) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
               $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SSHSERVER) $(KBFLASH) $(SHAREFS) $(NFS) $(SMB) $(ACORNSSL) $(WEBDAV) $(SFTPFS) $(MTPFS) $(JOYSTICK) $(CLOUDFS) $(WIREGUARD) $(FatFS) $(NTFS) $(ADFS) $(ARCHIVEFS) $(DEBUGGER) \
-              $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RGA) $(PANFROST) $(VDEC) $(TRYBOOT) $(DESKTOP) $(WAYLAND) \
-              $(PCI) $(USB) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(CPUPERF) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
+              $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RGA) $(PANFROST) $(VDEC) $(VENC) $(TRYBOOT) $(DESKTOP) $(WAYLAND) \
+              $(PCI) $(USB) $(CAMERA) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(CPUPERF) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 
 .PHONY: all components boot card clean
 

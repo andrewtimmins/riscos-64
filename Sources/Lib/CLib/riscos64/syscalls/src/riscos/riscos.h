@@ -83,12 +83,24 @@
 #define RISCOS_JOYSTICK_SOURCE 0x43F40
 #define JOYSTICK_EVDEV         0x43F4E
 
+/* The Camera module's /dev/video0 (V4L2 capture, 04/12/2026,
+ * Doc.Plans.Webcam): the same convention in its chunk, &82600. */
+#define RISCOS_CAMERA_SOURCE 0x82600
+#define CAMERA_V4L2          0x8260E
+
+/* The VideoEncode module's /dev/video11 (V4L2 encoder, 04/12/2026,
+ * Doc.Plans.VideoEncode 2): the same convention in its chunk, &82640. */
+#define RISCOS_VENC_SOURCE 0x82640
+#define VENC_V4L2          0x8264E
+
 /* The device SWI for descriptors of source, or 0 if it is no such
- * driver's (a GPU's DRM, the video decoder's V4L2, a pad's evdev). */
+ * driver's (a GPU's DRM, the video decoder's or encoder's V4L2, the
+ * camera's V4L2, a pad's evdev). */
 static inline unsigned long riscos_drm_swi(long source)
 {
 	return source == RISCOS_V3D_SOURCE || source == RISCOS_PANFROST_SOURCE ||
-	       source == RISCOS_VDEC_SOURCE || source == RISCOS_JOYSTICK_SOURCE
+	       source == RISCOS_VDEC_SOURCE || source == RISCOS_JOYSTICK_SOURCE ||
+	       source == RISCOS_CAMERA_SOURCE || source == RISCOS_VENC_SOURCE
 	       ? (unsigned long)source + RISCOS_DRM_SWI_OFFSET : 0;
 }
 

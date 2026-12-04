@@ -97,6 +97,12 @@ hidden long __riscos_error(const void *error)
 	/* The Joystick module's evdev: from &43F42 (&43F41 is BadJoy). */
 	if (number > RISCOS_JOYSTICK_SOURCE + 1 && number < RISCOS_JOYSTICK_SOURCE + 0x40)
 		return -(long)(number - RISCOS_JOYSTICK_SOURCE);
+	/* The Camera module's: the same. */
+	if (number > RISCOS_CAMERA_SOURCE && number < RISCOS_CAMERA_SOURCE + 0x40)
+		return -(long)(number - RISCOS_CAMERA_SOURCE);
+	/* The VideoEncode module's: the same. */
+	if (number > RISCOS_VENC_SOURCE && number < RISCOS_VENC_SOURCE + 0x80)
+		return -(long)(number - RISCOS_VENC_SOURCE);
 	value = __riscos_errno_of_error(number);
 	return -(value != 0 ? value : EIO);
 }

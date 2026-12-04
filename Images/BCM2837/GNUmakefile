@@ -180,6 +180,10 @@ MMAL     := ../../Sources/HWSupport/MMAL
 # registers /dev/video10 and opens VCHIQ only when a decode asks.  Its
 # BCM2837 build lives in its own work directory.
 VDEC     := ../../Sources/Video/HWSupport/VideoDecode
+# VideoEncode for the VideoCore (BOARD=bcm2837: MMAL's ril.video_encode,
+# the VideoEncode SWIs and /dev/video11; Doc.Plans.VideoEncode), after
+# VCHIQ; it opens VCHIQ only when an encode asks.
+VENC     := ../../Sources/Video/HWSupport/VideoEncode
 # ScreenModes before the display driver, so that it hears the driver
 # arrive (Service_DisplayChanged), as Video.UserI.ScrModes c.ScrModes
 # (service_displaychanged) says it must be.
@@ -188,6 +192,8 @@ USB      := ../../Sources/HWSupport/USB
 # The DisplayLink USB 2 display driver, after USB, whose client interface
 # it registers with (HWSupport.USB h.usbclient).  Not yet run on an adapter.
 DISPLAYLINK := ../../Sources/Video/HWSupport/DisplayLink
+# Cameras (Doc.Plans.Webcam): a USB webcam through USB's client interface.
+CAMERA   := ../../Sources/HWSupport/Camera
 # Bluetooth, after USB, whose key map it builds again (Doc.Interface.Bluetooth).
 BLUETOOTH := ../../Sources/HWSupport/Bluetooth
 SDCARD   := ../../Sources/HWSupport/SDCard
@@ -259,7 +265,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
             $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SCHEDULER)/$(WORK)/Scheduler $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem $(KEYRING)/$(WORK)/Keyring $(SPELL)/$(WORK)/SpellCheck \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(BCMVIDEO)/$(WORK)/BCMVideo $(VIDEOCORE)/$(WORK)/VideoCore \
-            $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(VDEC)/work-bcm2837/VideoDecode $(SOUNDMODS) \
+            $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(VDEC)/work-bcm2837/VideoDecode $(VENC)/work-bcm2837/VideoEncode $(SOUNDMODS) \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
             $(WIMP)/$(WORK)/Wimp $(DRAGASPR)/$(WORK)/DragASprite \
             $(DRAGANOBJ)/$(WORK)/DragAnObject $(TASKWIN)/$(WORK)/TaskWindow \
@@ -268,7 +274,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(PINBOARD)/$(WORK)/Pinboard $(WINDOWSCROLL)/$(WORK)/WindowScroll $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display \
             $(DESKTOP)/$(WORK)/Desktop \
             $(DEMO)/$(WORK)/WimpDemo $(WAYLAND)/$(WORK)/WaylandServer \
-            $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB $(DISPLAYLINK)/$(WORK)/DisplayLink \
+            $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB $(DISPLAYLINK)/$(WORK)/DisplayLink $(CAMERA)/$(WORK)/Camera \
             $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth \
             $(DRAWFILE)/$(WORK)/DrawFile \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
@@ -316,6 +322,7 @@ components:
 	  $(MAKE) -s -C $(SOUND)/$$m || exit 1; done
 	@$(MAKE) -s -C $(MMAL)
 	@$(MAKE) -s -C $(VDEC) BOARD=bcm2837
+	@$(MAKE) -s -C $(VENC) BOARD=bcm2837
 	@$(MAKE) -s -C $(COLOURS)
 	@$(MAKE) -s -C $(DRAW)
 	@$(MAKE) -s -C $(FONTS)
@@ -339,6 +346,7 @@ components:
 	@$(MAKE) -s -C $(PERFTEST)
 	@$(MAKE) -s -C $(USB)
 	@$(MAKE) -s -C $(DISPLAYLINK)
+	@$(MAKE) -s -C $(CAMERA)
 	@$(MAKE) -s -C $(BLUETOOTH)
 	@$(MAKE) -s -C $(DRAWFILE)
 	@$(MAKE) -s -C $(WIFI)

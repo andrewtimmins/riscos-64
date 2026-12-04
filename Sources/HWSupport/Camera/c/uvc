@@ -1,0 +1,719 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* uvc.c: USB Video Class cameras, through the USB module's client
+ * interface (HWSupport.USB h.usbclient, version 2 for the isochronous
+ * pipes).  A camera is its VideoControl interface (class 14 subclass 1),
+ * which this driver is offered, and the streaming interface its header
+ * names, which is claimed with it.
+ *
+ * Streaming (UVC 1.5 4.3.1.1): the streaming interface back to setting 0;
+ * the probe control set to the format, frame and interval wanted, read
+ * back for the frame and payload sizes the camera will use, and set as
+ * the commit control; then the alternate setting whose endpoint moves at
+ * least the payload size a microframe, and its isochronous pipe opened.
+ * A camera whose streaming endpoint is bulk (setting 0) is read with two
+ * bulk transfers of the payload size kept queued.
+ *
+ * Controls (UVC 1.5 A.9.4 and A.9.5): the processing unit's and camera
+ * terminal's that the descriptors say are there, each read for its
+ * minimum, maximum, resolution and default at attach, by V4L2's ids. */
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+#include "time.h"
+
+#include "usb.h"
+#include "usbclient.h"
+#include "usbdi.h"
+
+#include "camera.h"
+#include "uvcparse.h"
+
+cam_t cam_list[CAM_MAX];
+
+static const usb_client_t *usb;
+static bool                registered;
+static const usbd_driver_t uvc_driver;
+
+/* The requests (UVC 1.5 A.8) and the streaming interface's selectors. */
+#define SET_CUR 0x01u
+#define GET_CUR 0x81u
+#define GET_MIN 0x82u
+#define GET_MAX 0x83u
+#define GET_RES 0x84u
+#define GET_DEF 0x87u
+#define VS_PROBE_CONTROL  1u
+#define VS_COMMIT_CONTROL 2u
+
+/* The controls this knows: V4L2's id, which entity (1 the camera
+ * terminal, 2 the processing unit), the bit in its bmControls, the
+ * selector and size (UVC 1.5 A.9.4, A.9.5; 3.7.2.3 and 3.7.2.5 for the
+ * bits). */
+typedef struct {
+  uint32_t    id;
+  const char *name;
+  uint8_t     entity, bit, selector, size;
+  bool        is_signed, boolean, menu;
+} known_t;
+
+#define CID_EXPOSURE_AUTO 0x009A0901u
+
+static const known_t known[] = {
+  { 0x00980900u, "Brightness",                 2,  0, 0x02, 2, true,  false, false },
+  { 0x00980901u, "Contrast",                   2,  1, 0x03, 2, false, false, false },
+  { 0x00980902u, "Saturation",                 2,  3, 0x07, 2, false, false, false },
+  { 0x00980903u, "Hue",                        2,  2, 0x06, 2, true,  false, false },
+  { 0x0098091Bu, "Sharpness",                  2,  4, 0x08, 2, false, false, false },
+  { 0x00980910u, "Gamma",                      2,  5, 0x09, 2, false, false, false },
+  { 0x00980913u, "Gain",                       2,  9, 0x04, 2, false, false, false },
+  { 0x0098090Cu, "White Balance, Automatic",   2, 12, 0x0B, 1, false, true,  false },
+  { 0x0098091Au, "White Balance Temperature",  2,  6, 0x0A, 2, false, false, false },
+  { 0x0098091Cu, "Backlight Compensation",     2,  8, 0x01, 2, false, false, false },
+  { 0x00980918u, "Power Line Frequency",       2, 10, 0x05, 1, false, false, true  },
+  { CID_EXPOSURE_AUTO, "Auto Exposure",        1,  1, 0x02, 1, false, false, true  },
+  { 0x009A0902u, "Exposure Time, Absolute",    1,  3, 0x04, 4, false, false, false },
+};
+#define KNOWN (sizeof known / sizeof known[0])
+
+/* --- requests -------------------------------------------------------------------- */
+
+static int request(cam_t *c, unsigned req, unsigned interface, unsigned entity,
+                   unsigned selector, void *data, unsigned length)
+{
+  usb_setup_t s;
+
+  s.type = (uint8_t)(((req & 0x80u) != 0 ? USB_DIR_IN : USB_DIR_OUT) | USB_TYPE_CLASS |
+                     USB_RECIP_INTERFACE);
+  s.request = (uint8_t)req;
+  s.value = (uint16_t)(selector << 8);
+  s.index = (uint16_t)(entity << 8 | interface);
+  s.length = (uint16_t)length;
+  return usb->do_request_timeout((usbd_device_t *)c->dev, &s, data, NULL, 100);
+}
+
+static unsigned entity_id(cam_t *c, unsigned entity)
+{
+  return entity == 1 ? c->desc.ct_id : c->desc.pu_id;
+}
+
+static int32_t value_of(const uint8_t *b, unsigned size, bool is_signed)
+{
+  uint32_t v = 0;
+  for (unsigned i = 0; i < size; i++)
+    v |= (uint32_t)b[i] << (8 * i);
+  if (is_signed && size == 2)
+    return (int16_t)v;
+  if (is_signed && size == 1)
+    return (int8_t)v;
+  return (int32_t)v;
+}
+
+/* The camera terminal's AE mode is a bitmap (1 manual, 2 auto, 4 shutter
+ * priority, 8 aperture priority); V4L2's EXPOSURE_AUTO is 0 auto, 1
+ * manual, 2 shutter priority, 3 aperture priority. */
+static int32_t ae_to_v4l2(int32_t ae)
+{
+  return ae == 1 ? 1 : ae == 2 ? 0 : ae == 4 ? 2 : ae == 8 ? 3 : 0;
+}
+static int32_t ae_from_v4l2(int32_t v)
+{
+  return v == 1 ? 1 : v == 0 ? 2 : v == 2 ? 4 : 8;
+}
+
+static void controls_read(cam_t *c)
+{
+  c->ncontrols = 0;
+  for (unsigned k = 0; k < KNOWN && c->ncontrols < CAM_CONTROLS_MAX; k++) {
+    const known_t *n = &known[k];
+    uint32_t       bits = n->entity == 1 ? c->desc.ct_controls : c->desc.pu_controls;
+    cam_control_t *t = &c->control[c->ncontrols];
+    uint8_t        b[4];
+    if (entity_id(c, n->entity) == 0 || (bits & (1u << n->bit)) == 0)
+      continue;
+    memset(t, 0, sizeof *t);
+    t->id = n->id;
+    t->name = n->name;
+    t->unit = (uint8_t)entity_id(c, n->entity);
+    t->selector = n->selector;
+    t->size = n->size;
+    t->is_signed = n->is_signed;
+    t->boolean = n->boolean;
+    t->menu = n->menu;
+    if (n->id == CID_EXPOSURE_AUTO) {
+      t->min = 0;
+      t->max = 3;
+      t->step = 1;
+      memset(b, 0, sizeof b);
+      t->def = request(c, GET_DEF, c->desc.vc_interface, t->unit, t->selector, b, 1) ==
+                       USBD_NORMAL_COMPLETION ? ae_to_v4l2(b[0]) : 0;
+    } else if (n->boolean) {
+      t->min = 0;
+      t->max = 1;
+      t->step = 1;
+      memset(b, 0, sizeof b);
+      t->def = request(c, GET_DEF, c->desc.vc_interface, t->unit, t->selector, b, 1) ==
+                       USBD_NORMAL_COMPLETION ? b[0] : 1;
+    } else if (n->menu) {             /* power line: 0 off, 1 50 Hz, 2 60 Hz */
+      t->min = 0;
+      t->max = 2;
+      t->step = 1;
+      memset(b, 0, sizeof b);
+      t->def = request(c, GET_DEF, c->desc.vc_interface, t->unit, t->selector, b, 1) ==
+                       USBD_NORMAL_COMPLETION ? b[0] : 1;
+    } else {
+      bool ok = true;
+      memset(b, 0, sizeof b);
+      ok = ok && request(c, GET_MIN, c->desc.vc_interface, t->unit, t->selector, b, t->size) ==
+                     USBD_NORMAL_COMPLETION;
+      t->min = value_of(b, t->size, t->is_signed);
+      memset(b, 0, sizeof b);
+      ok = ok && request(c, GET_MAX, c->desc.vc_interface, t->unit, t->selector, b, t->size) ==
+                     USBD_NORMAL_COMPLETION;
+      t->max = value_of(b, t->size, t->is_signed);
+      memset(b, 0, sizeof b);
+      if (request(c, GET_RES, c->desc.vc_interface, t->unit, t->selector, b, t->size) ==
+          USBD_NORMAL_COMPLETION)
+        t->step = value_of(b, t->size, false);
+      memset(b, 0, sizeof b);
+      if (request(c, GET_DEF, c->desc.vc_interface, t->unit, t->selector, b, t->size) ==
+          USBD_NORMAL_COMPLETION)
+        t->def = value_of(b, t->size, t->is_signed);
+      if (!ok || t->max < t->min)
+        continue;                       /* it would not say its range: left out */
+      if (t->step <= 0)
+        t->step = 1;
+    }
+    c->ncontrols++;
+  }
+}
+
+const cam_control_t *cam_control_find(cam_t *c, uint32_t id)
+{
+  for (unsigned i = 0; i < c->ncontrols; i++)
+    if (c->control[i].id == id)
+      return &c->control[i];
+  return NULL;
+}
+
+int cam_control_get(cam_t *c, uint32_t id, int32_t *value)
+{
+  const cam_control_t *t = cam_control_find(c, id);
+  uint8_t              b[4] = { 0, 0, 0, 0 };
+
+  if (t == NULL || !c->present)
+    return -EINVAL;
+  if (request(c, GET_CUR, c->desc.vc_interface, t->unit, t->selector, b, t->size) !=
+      USBD_NORMAL_COMPLETION)
+    return -EIO;
+  *value = value_of(b, t->size, t->is_signed);
+  if (id == CID_EXPOSURE_AUTO)
+    *value = ae_to_v4l2(*value);
+  return 0;
+}
+
+int cam_control_set(cam_t *c, uint32_t id, int32_t value)
+{
+  const cam_control_t *t = cam_control_find(c, id);
+  uint8_t              b[4];
+  uint32_t             v;
+
+  if (t == NULL || !c->present)
+    return -EINVAL;
+  if (value < t->min)
+    value = t->min;
+  if (value > t->max)
+    value = t->max;
+  v = (uint32_t)(id == CID_EXPOSURE_AUTO ? ae_from_v4l2(value) : value);
+  for (unsigned i = 0; i < 4; i++)
+    b[i] = (uint8_t)(v >> (8 * i));
+  return request(c, SET_CUR, c->desc.vc_interface, t->unit, t->selector, b, t->size) ==
+                 USBD_NORMAL_COMPLETION ? 0 : -EIO;
+}
+
+/* --- frames ---------------------------------------------------------------------- */
+
+/* The assembler's whole frame: it becomes the middle slot, and the
+ * assembler goes on in the one that was there. */
+static uint8_t *frame_done(void *priv, uint8_t *frame, uint32_t bytes)
+{
+  cam_t   *c = priv;
+  unsigned w = c->w;
+  uint32_t old;
+
+  (void)frame;
+  c->slot_bytes[w] = bytes;
+  c->slot_time[w] = cam_now_ns();
+  c->slot_seq[w] = c->seq + 1u;
+  old = __atomic_exchange_n(&c->mid, w | 4u, __ATOMIC_ACQ_REL);
+  c->w = old & 3u;
+  __atomic_add_fetch(&c->seq, 1u, __ATOMIC_RELEASE);
+  return c->slot[c->w];
+}
+
+static void packet(void *priv, const uint8_t *p, unsigned length, int status)
+{
+  cam_t *c = priv;
+  if (c->streaming)
+    uvc_asm_packet(&c->as, p, length, status != USBD_NORMAL_COMPLETION);
+}
+
+/* Bulk: each transfer is one payload; queued again until the stream stops. */
+#define BULK_XFERS 2u
+static usbd_xfer_t *bulk_xfer[CAM_MAX][BULK_XFERS];
+
+static void bulk_done(usbd_xfer_t *x, void *priv, int status)
+{
+  cam_t *c = priv;
+  if (!c->streaming || status == USBD_CANCELLED)
+    return;
+  if (status == USBD_NORMAL_COMPLETION || status == USBD_SHORT_XFER)
+    uvc_asm_packet(&c->as, x->buffer, x->actual, false);
+  usb->setup_xfer(x, (usbd_pipe_t *)c->pipe, c, c->payload_max, USBD_SHORT_XFER_OK, 0,
+                  bulk_done);
+  (void)usb->transfer(x);
+}
+
+const uint8_t *cam_take(cam_t *c, uint32_t *seq, uint32_t *bytes, uint64_t *time_ns)
+{
+  uint32_t m = __atomic_load_n(&c->mid, __ATOMIC_ACQUIRE);
+  unsigned r;
+
+  if (!c->streaming)
+    return NULL;
+  if ((m & 4u) != 0) {
+    uint32_t old = __atomic_exchange_n(&c->mid, c->r, __ATOMIC_ACQ_REL);
+    c->r = old & 3u;
+  }
+  r = c->r;
+  if (c->slot_seq[r] == 0 || (*seq != 0 && c->slot_seq[r] <= *seq))
+    return NULL;
+  *seq = c->slot_seq[r];
+  *bytes = c->slot_bytes[r];
+  if (time_ns != NULL)
+    *time_ns = c->slot_time[r];
+  return c->slot[r];
+}
+
+bool cam_wait(cam_t *c, uint32_t seq, unsigned centiseconds)
+{
+  struct timespec ts = { 0, 2000000 };
+  uint64_t        until = cam_now_ns() + (uint64_t)centiseconds * 10000000ull;
+
+  for (;;) {
+    if (!c->streaming)
+      return false;
+    if (__atomic_load_n(&c->seq, __ATOMIC_ACQUIRE) != seq)
+      return true;
+    if (cam_now_ns() >= until)
+      return false;
+    (void)thrd_sleep(&ts, NULL);
+  }
+}
+
+/* --- streaming --------------------------------------------------------------------- */
+
+static _kernel_oserror *err(int e, const char *text)
+{
+  static _kernel_oserror block;
+  block.errnum = (int)(CAM_ERROR_BASE + (unsigned)e);
+  snprintf(block.errmess, sizeof block.errmess, "Camera: %s", text);
+  return &block;
+}
+
+static void stream_free(cam_t *c)
+{
+  for (unsigned i = 0; i < 3; i++) {
+    free(c->slot[i]);
+    c->slot[i] = NULL;
+  }
+}
+
+/* With the lock held: the stream stopped and the camera's streaming
+ * interface back to setting 0 (no bandwidth). */
+static void stream_stop(cam_t *c)
+{
+  unsigned n = (unsigned)(c - cam_list);
+
+  if (!c->streaming && c->pipe == NULL)
+    return;
+  c->streaming = false;
+  if (c->pipe != NULL && usb != NULL) {
+    usb->close_pipe((usbd_pipe_t *)c->pipe);
+    c->pipe = NULL;
+  }
+  for (unsigned i = 0; i < BULK_XFERS; i++)
+    if (bulk_xfer[n][i] != NULL && usb != NULL) {
+      usb->free_xfer(bulk_xfer[n][i]);
+      bulk_xfer[n][i] = NULL;
+    }
+  if (c->present && usb != NULL)
+    (void)usb->set_interface((usbd_interface_t *)c->vs, 0);
+  stream_free(c);
+  c->refs = 0;
+  c->mode = NULL;
+}
+
+_kernel_oserror *cam_open(cam_t *c, uint32_t fourcc, unsigned width, unsigned height,
+                          uint32_t interval)
+{
+  const uvc_mode_t *m;
+  const uvc_alt_t  *a;
+  uint8_t           probe[48];
+  unsigned          plen, n = (unsigned)(c - cam_list);
+  uint32_t          expect = 0;
+  int               s;
+  char              line[160];
+
+  if (cam_privacy())
+    return err(EACCES, "the camera is turned off (Configure, Camera)");
+  cam_lock();
+  if (!c->present || usb == NULL) {
+    cam_unlock();
+    return err(ENODEV, "that camera is not there");
+  }
+  m = uvc_pick(&c->desc, fourcc, width, height);
+  if (m == NULL) {
+    cam_unlock();
+    return err(EINVAL, "the camera has no such format");
+  }
+  if (c->refs > 0) {
+    if (m == c->mode && (interval == 0 || interval == c->interval)) {
+      c->refs++;
+      cam_unlock();
+      return NULL;
+    }
+    cam_unlock();
+    return err(EBUSY, "the camera is in use at another size or format");
+  }
+
+  (void)usb->set_interface((usbd_interface_t *)c->vs, 0);
+  plen = uvc_probe_length(c->desc.bcd_uvc);
+  uvc_probe_fill(probe, plen, m, interval);
+  if ((s = request(c, SET_CUR, c->desc.vs_interface, 0, VS_PROBE_CONTROL, probe, plen)) !=
+      USBD_NORMAL_COMPLETION ||
+      (s = request(c, GET_CUR, c->desc.vs_interface, 0, VS_PROBE_CONTROL, probe, plen)) !=
+      USBD_NORMAL_COMPLETION ||
+      (s = request(c, SET_CUR, c->desc.vs_interface, 0, VS_COMMIT_CONTROL, probe, plen)) !=
+      USBD_NORMAL_COMPLETION) {
+    cam_unlock();
+    snprintf(line, sizeof line, "the camera would not take the format (probe and commit: %s)",
+             usb->errstr(s));
+    return err(EIO, line);
+  }
+  c->interval = uvc_probe_interval(probe);
+  c->frame_max = uvc_probe_frame_size(probe);
+  c->payload_max = uvc_probe_payload_size(probe);
+  if (m->fourcc == UVC_FOURCC_YUYV)
+    expect = (uint32_t)m->width * m->height * 2u;
+  else if (m->fourcc == UVC_FOURCC_NV12)
+    expect = (uint32_t)m->width * m->height * 3u / 2u;
+  if (c->frame_max < expect)
+    c->frame_max = expect;
+  if (c->frame_max == 0 || c->frame_max > 16u * 1024u * 1024u)
+    c->frame_max = m->max_frame != 0 ? m->max_frame : (uint32_t)m->width * m->height * 2u;
+  c->slot_size = c->frame_max;
+  for (unsigned i = 0; i < 3; i++) {
+    c->slot[i] = malloc(c->slot_size);
+    c->slot_bytes[i] = 0;
+    c->slot_seq[i] = 0;
+  }
+  if (c->slot[0] == NULL || c->slot[1] == NULL || c->slot[2] == NULL) {
+    stream_free(c);
+    cam_unlock();
+    return err(ENOMEM, "no memory for the camera's frames");
+  }
+  c->w = 0;
+  c->mid = 1;
+  c->r = 2;
+  c->seq = 0;
+  uvc_asm_init(&c->as, c->slot[0], c->slot_size, expect, m->fourcc == UVC_FOURCC_MJPG,
+               frame_done, c);
+  c->mode = m;
+  c->started_ns = cam_now_ns();
+
+  if (c->desc.alts > 0 && (c->desc.alt[0].attributes & 3u) == 1u) {
+    usbd_pipe_t *p = NULL;
+    a = uvc_pick_alt(&c->desc, c->payload_max);
+    if (a == NULL || (s = usb->set_interface((usbd_interface_t *)c->vs, a->alternate)) !=
+                         USBD_NORMAL_COMPLETION) {
+      stream_free(c);
+      c->mode = NULL;
+      cam_unlock();
+      return err(EIO, "the camera's streaming setting could not be chosen");
+    }
+    c->alt = a->alternate;
+    c->streaming = true;
+    s = usb->open_pipe_isoc((usbd_interface_t *)c->vs, a->endpoint, c, packet, &p);
+    if (s != USBD_NORMAL_COMPLETION) {
+      c->streaming = false;
+      (void)usb->set_interface((usbd_interface_t *)c->vs, 0);
+      stream_free(c);
+      c->mode = NULL;
+      cam_unlock();
+      snprintf(line, sizeof line, "its isochronous stream would not start (%s)",
+               usb->errstr(s));
+      return err(EIO, line);
+    }
+    c->pipe = p;
+  } else {
+    usbd_pipe_t *p = NULL;
+    unsigned     ep = c->desc.vs_endpoint != 0 ? c->desc.vs_endpoint
+                                               : (c->desc.alts > 0 ? c->desc.alt[0].endpoint : 0);
+    c->alt = 0;
+    if (c->payload_max == 0 || c->payload_max > 512u * 1024u)
+      c->payload_max = 64u * 1024u;
+    if (usb->open_pipe((usbd_interface_t *)c->vs, ep, &p) != USBD_NORMAL_COMPLETION) {
+      stream_free(c);
+      c->mode = NULL;
+      cam_unlock();
+      return err(EIO, "its bulk stream would not open");
+    }
+    c->pipe = p;
+    c->streaming = true;
+    for (unsigned i = 0; i < BULK_XFERS; i++) {
+      bulk_xfer[n][i] = usb->alloc_xfer((usbd_device_t *)c->dev, c->payload_max);
+      if (bulk_xfer[n][i] != NULL) {
+        usb->setup_xfer(bulk_xfer[n][i], p, c, c->payload_max, USBD_SHORT_XFER_OK, 0, bulk_done);
+        (void)usb->transfer(bulk_xfer[n][i]);
+      }
+    }
+  }
+  c->refs = 1;
+  snprintf(line, sizeof line, "Camera: camera %u streaming %.4s %ux%u, %u.%u fps, frames up to "
+           "%u bytes, %u bytes a microframe (setting %u)", c->number, (const char *)&m->fourcc,
+           m->width, m->height, c->interval != 0 ? 10000000u / c->interval : 0,
+           c->interval != 0 ? (100000000u / c->interval) % 10u : 0, (unsigned)c->frame_max,
+           (unsigned)c->payload_max, c->alt);
+  cam_unlock();
+  cam_log("%s", line);
+  return NULL;
+}
+
+void cam_close(cam_t *c)
+{
+  cam_lock();
+  if (c->refs > 0 && --c->refs == 0)
+    stream_stop(c);
+  cam_unlock();
+}
+
+void cam_stop_all(void)
+{
+  cam_lock();
+  for (unsigned i = 0; i < CAM_MAX; i++)
+    stream_stop(&cam_list[i]);
+  cam_unlock();
+}
+
+/* --- attach and detach -------------------------------------------------------------- */
+
+static bool uvc_match(usbd_interface_t *iface)
+{
+  return iface->idesc->interface_class == 14u && iface->idesc->interface_subclass == 1u;
+}
+
+static void say_modes(cam_t *c)
+{
+  char     line[200];
+  unsigned at = 0;
+
+  for (unsigned i = 0; i < c->desc.modes; i++) {
+    const uvc_mode_t *m = &c->desc.mode[i];
+    if (at == 0)
+      at = (unsigned)snprintf(line, sizeof line, "Camera: camera %u", c->number);
+    at += (unsigned)snprintf(line + at, sizeof line - at, " %.4s %ux%u@%u", (const char *)&m->fourcc,
+                             m->width, m->height,
+                             m->interval[0] != 0 ? 10000000u / m->interval[0] : 0);
+    if (at > 140 || i + 1 == c->desc.modes) {
+      cam_log("%s", line);
+      at = 0;
+    }
+  }
+}
+
+static bool uvc_attach(usbd_interface_t *iface)
+{
+  usbd_device_t    *dev = iface->device;
+  usbd_interface_t *vs = NULL;
+  cam_t            *c = NULL;
+
+  for (unsigned i = 0; i < CAM_MAX && c == NULL; i++)
+    if (!cam_list[i].present && cam_list[i].refs == 0)
+      c = &cam_list[i];
+  if (c == NULL)
+    return false;
+  memset(c, 0, sizeof *c);
+  if (!uvc_parse(dev->cdesc, dev->cdesc_length, iface->idesc->number, &c->desc)) {
+    cam_log("Camera: device %u (%04X:%04X) is a video device with no format this "
+            "understands", dev->address, dev->ddesc.vendor, dev->ddesc.product);
+    return false;
+  }
+  for (unsigned i = 0; i < dev->interfaces; i++)
+    if (dev->iface[i].idesc != NULL && dev->iface[i].idesc->number == c->desc.vs_interface)
+      vs = &dev->iface[i];
+  if (vs == NULL || vs->driver != NULL)
+    return false;
+  c->dev = dev;
+  c->vc = iface;
+  c->vs = vs;
+  c->number = (unsigned)(c - cam_list) + 1u;
+  snprintf(c->name, sizeof c->name, "%s", dev->product[0] != 0 ? dev->product : "USB camera");
+  iface->softc = c;
+  vs->softc = c;
+  vs->driver = &uvc_driver;              /* claimed with the control interface */
+  controls_read(c);
+  c->present = true;
+  cam_log("Camera: camera %u is %s (%04X:%04X, UVC %x.%02x, device %u): %u modes, %u "
+          "controls, %s streaming", c->number, c->name, dev->ddesc.vendor, dev->ddesc.product,
+          c->desc.bcd_uvc >> 8, c->desc.bcd_uvc & 0xFFu, dev->address, c->desc.modes,
+          c->ncontrols, c->desc.alts > 0 && (c->desc.alt[0].attributes & 3u) == 1u
+                            ? "isochronous" : "bulk");
+  say_modes(c);
+  cam_changed();
+  return true;
+}
+
+static void uvc_detach(usbd_device_t *dev, void *softc)
+{
+  cam_t *c = softc;
+
+  (void)dev;
+  if (c == NULL || !c->present)
+    return;
+  cam_lock();
+  c->present = false;
+  c->streaming = false;
+  if (c->pipe != NULL) {
+    usb->close_pipe((usbd_pipe_t *)c->pipe);
+    c->pipe = NULL;
+  }
+  cam_unlock();
+  v4l2_camera_gone(c);
+  cam_lock();
+  stream_free(c);
+  c->refs = 0;
+  c->mode = NULL;
+  cam_unlock();
+  cam_log("Camera: camera %u (%s) has gone", c->number, c->name);
+  cam_changed();
+}
+
+static const usbd_driver_t uvc_driver = {
+  "Camera", NULL, NULL, uvc_match, uvc_attach, uvc_detach
+};
+
+void uvc_connect(void)
+{
+  _kernel_swi_regs r;
+
+  if (usb != NULL)
+    return;
+  memset(&r, 0, sizeof r);
+  r.r[0] = Service_USB_ClientInterface;
+  r.r[1] = Service_USB;
+  if (_kernel_swi(OS_ServiceCall, &r, &r) != NULL || r.r[1] != 0 || r.r[2] == 0)
+    return;                               /* no USB yet: Starting will say */
+  if (r.r[3] < 2) {
+    cam_log("Camera: the USB module is too old for cameras (client interface %ld, 2 needed)",
+            (long)r.r[3]);
+    return;
+  }
+  usb = (const usb_client_t *)(uintptr_t)r.r[2];
+  if (usb->register_driver(&uvc_driver) == USBD_NORMAL_COMPLETION)
+    registered = true;
+  else
+    usb = NULL;
+}
+
+void uvc_disconnect(bool usb_going)
+{
+  if (usb_going) {
+    /* USB has detached us already (h.usbclient). */
+    usb = NULL;
+    registered = false;
+    return;
+  }
+  if (usb != NULL && registered) {
+    cam_stop_all();
+    usb->deregister_driver(&uvc_driver);
+  }
+  usb = NULL;
+  registered = false;
+}
+
+void uvc_describe(void)
+{
+  unsigned found = 0;
+
+  for (unsigned i = 0; i < CAM_MAX; i++) {
+    cam_t *c = &cam_list[i];
+    if (!c->present)
+      continue;
+    found++;
+    printf("Camera %u: %s, USB %04X:%04X, UVC %x.%02x, %s\n", c->number, c->name,
+           ((usbd_device_t *)c->dev)->ddesc.vendor, ((usbd_device_t *)c->dev)->ddesc.product,
+           c->desc.bcd_uvc >> 8, c->desc.bcd_uvc & 0xFFu,
+           c->desc.bulk ? "bulk" : "isochronous");
+    printf("  VideoControl interface %u (camera terminal %u, controls &%X; processing unit %u, "
+           "controls &%X), VideoStreaming interface %u\n", c->desc.vc_interface, c->desc.ct_id,
+           (unsigned)c->desc.ct_controls, c->desc.pu_id, (unsigned)c->desc.pu_controls,
+           c->desc.vs_interface);
+    for (unsigned k = 0; k < c->desc.modes; k++) {
+      const uvc_mode_t *m = &c->desc.mode[k];
+      printf("  %2u: %.4s %4ux%-4u frames to %u bytes, fps", k, (const char *)&m->fourcc,
+             m->width, m->height, (unsigned)m->max_frame);
+      for (unsigned v = 0; v < m->intervals; v++)
+        printf(" %u", m->interval[v] != 0 ? (unsigned)(10000000u / m->interval[v]) : 0);
+      printf("\n");
+    }
+    for (unsigned k = 0; k < c->desc.alts; k++)
+      printf("  setting %u: endpoint &%02X %s, %u bytes a microframe\n", c->desc.alt[k].alternate,
+             c->desc.alt[k].endpoint, (c->desc.alt[k].attributes & 3u) == 1u ? "isochronous" : "bulk",
+             (unsigned)c->desc.alt[k].bandwidth);
+    for (unsigned k = 0; k < c->ncontrols; k++) {
+      const cam_control_t *t = &c->control[k];
+      int32_t              v = 0;
+      bool                 got = cam_control_get(c, t->id, &v) == 0;
+      printf("  control &%08X %-26s %d to %d step %d, default %d, now %s%d\n", (unsigned)t->id,
+             t->name, (int)t->min, (int)t->max, (int)t->step, (int)t->def, got ? "" : "unread ",
+             (int)v);
+    }
+    if (c->streaming && c->mode != NULL) {
+      uint64_t secs = (cam_now_ns() - c->started_ns) / 1000000000ull;
+      usbd_pipe_t *p = c->pipe;
+      printf("  streaming %.4s %ux%u (%u open): %lu frames in %lu s, %lu dropped, %lu bad "
+             "headers, %lu payload errors, %lu overflows\n", (const char *)&c->mode->fourcc,
+             c->mode->width, c->mode->height, c->refs, c->as.frames, (unsigned long)secs,
+             c->as.dropped, c->as.bad_headers, c->as.errors, c->as.overflows);
+      if (p != NULL && !c->desc.bulk)
+        printf("  isochronous: %lu packets, %lu bytes, %lu bus errors, %lu frames missed\n",
+               p->isoc_packets, p->isoc_bytes, p->isoc_errors, p->isoc_missed);
+    }
+  }
+  if (found == 0)
+    printf("No camera%s\n", usb == NULL ? " (USB's client interface not found)" : "");
+}

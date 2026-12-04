@@ -1,0 +1,595 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* mp4.c: !Recorder's MP4 writer (h.mp4; Doc.Plans.ScreenRecording 2).
+ * Ours, from the published structure (ISO/IEC 14496-12, the ISO base
+ * media file format: ftyp, mdat, moov with mvhd and a trak for each
+ * track; 14496-15 for H.264's "avc1" sample entry and its avcC):
+ *
+ *   - ftyp "isom" (compatible isom, iso2, avc1, mp41), then one mdat
+ *     with a 64-bit size, filled as the recording goes and its size
+ *     written at the end; the moov after it ("faststart" is not needed
+ *     for a file played from a disc).
+ *   - Video: each access unit's NAL units (Annex B start codes) become
+ *     4-byte length prefixed (avcC's lengthSizeMinusOne 3); the SPS and
+ *     PPS (and access unit delimiters) are taken out of the samples, the
+ *     first SPS and PPS go in avcC.  Timescale 90 kHz: each sample's
+ *     duration the time to the next (stts), key frames in stss, a chunk a
+ *     sample (stsc one entry, co64 every offset).
+ *   - Sound (if asked): 16-bit stereo PCM, little-endian ("sowt", which
+ *     FFmpeg, mpv and VLC play), its timescale the sample rate, each
+ *     block written a chunk of its own (stsc an entry where the count
+ *     changes).
+ *
+ * Plain C and stdio, so test.mp4test runs it on the host and ffprobe
+ * reads what it wrote. */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "mp4.h"
+
+#define VIDEO_SCALE 90000u
+
+typedef struct {
+  uint8_t *b;
+  size_t   n, size;
+  bool     failed;
+} buf_t;
+
+struct mp4 {
+  FILE     *f;
+  bool      failed;
+  uint32_t  width, height, rate;
+  uint64_t  at;                         /* the file's length so far */
+  uint64_t  mdat_at;
+  /* video */
+  uint8_t  *sps, *pps;
+  size_t    sps_n, pps_n;
+  uint32_t  nv, vsize_room;
+  uint32_t *vsize;
+  uint64_t *voff;
+  int64_t  *vtime;
+  uint32_t *sync, nsync;
+  buf_t     sample;
+  /* sound */
+  uint32_t  na, aroom;
+  uint64_t *aoff;
+  uint32_t *aframes;
+  uint64_t  aframes_all;
+};
+
+/* --- growing buffers ------------------------------------------------------- */
+
+static void put(buf_t *b, const void *p, size_t n)
+{
+  if (b->failed)
+    return;
+  if (b->n + n > b->size) {
+    size_t   s = b->size ? b->size * 2 : 4096;
+    uint8_t *nb;
+    while (s < b->n + n)
+      s *= 2;
+    if ((nb = realloc(b->b, s)) == NULL) {
+      b->failed = true;
+      return;
+    }
+    b->b = nb;
+    b->size = s;
+  }
+  memcpy(b->b + b->n, p, n);
+  b->n += n;
+}
+
+static void u8(buf_t *b, unsigned v) { uint8_t c = (uint8_t)v; put(b, &c, 1); }
+static void u16(buf_t *b, unsigned v) { u8(b, v >> 8); u8(b, v); }
+static void u32(buf_t *b, uint32_t v) { u16(b, v >> 16); u16(b, v & 0xFFFFu); }
+static void u64(buf_t *b, uint64_t v) { u32(b, (uint32_t)(v >> 32)); u32(b, (uint32_t)v); }
+static void fourcc(buf_t *b, const char *s) { put(b, s, 4); }
+static void zeros(buf_t *b, size_t n) { while (n-- > 0) u8(b, 0); }
+
+/* A box: begun with its type, its size written when it ends. */
+static size_t open_box(buf_t *b, const char *type)
+{
+  size_t at = b->n;
+  u32(b, 0);
+  fourcc(b, type);
+  return at;
+}
+
+static size_t open_full(buf_t *b, const char *type, unsigned version, uint32_t flags)
+{
+  size_t at = open_box(b, type);
+  u32(b, (uint32_t)version << 24 | (flags & 0xFFFFFFu));
+  return at;
+}
+
+static void close_box(buf_t *b, size_t at)
+{
+  uint32_t n = (uint32_t)(b->n - at);
+  if (b->failed)
+    return;
+  b->b[at] = (uint8_t)(n >> 24);
+  b->b[at + 1] = (uint8_t)(n >> 16);
+  b->b[at + 2] = (uint8_t)(n >> 8);
+  b->b[at + 3] = (uint8_t)n;
+}
+
+static bool grow(void **p, uint32_t *room, uint32_t want, size_t each)
+{
+  void *np;
+  uint32_t r;
+  if (want <= *room)
+    return true;
+  r = *room ? *room * 2 : 1024;
+  while (r < want)
+    r *= 2;
+  if ((np = realloc(*p, r * each)) == NULL)
+    return false;
+  *p = np;
+  *room = r;
+  return true;
+}
+
+static void file_write(mp4_t *m, const void *p, size_t n)
+{
+  if (m->failed)
+    return;
+  if (n != 0 && fwrite(p, 1, n, m->f) != n)
+    m->failed = true;
+  m->at += n;
+}
+
+/* --- the file ---------------------------------------------------------------- */
+
+mp4_t *mp4_open(const char *path, uint32_t width, uint32_t height, uint32_t audio_rate)
+{
+  mp4_t *m = calloc(1, sizeof *m);
+  buf_t  b = { 0 };
+  size_t at;
+  if (m == NULL)
+    return NULL;
+  if ((m->f = fopen(path, "wb")) == NULL) {
+    free(m);
+    return NULL;
+  }
+  m->width = width;
+  m->height = height;
+  m->rate = audio_rate;
+  at = open_box(&b, "ftyp");
+  fourcc(&b, "isom");
+  u32(&b, 0x200);
+  fourcc(&b, "isom");
+  fourcc(&b, "iso2");
+  fourcc(&b, "avc1");
+  fourcc(&b, "mp41");
+  close_box(&b, at);
+  /* mdat with a 64-bit size (size 1, then the large size), filled in at
+   * the end. */
+  u32(&b, 1);
+  fourcc(&b, "mdat");
+  u64(&b, 0);
+  m->mdat_at = b.n - 16;
+  file_write(m, b.b, b.n);
+  free(b.b);
+  if (b.failed || m->failed) {
+    fclose(m->f);
+    free(m);
+    return NULL;
+  }
+  return m;
+}
+
+/* The next NAL unit from *at: its start (after the start code) and length;
+ * false at the end. */
+static bool next_nal(const uint8_t *d, size_t n, size_t *at, size_t *start, size_t *len)
+{
+  size_t i = *at;
+  while (i + 3 <= n && !(d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1))
+    i++;
+  if (i + 3 > n)
+    return false;
+  *start = i + 3;
+  i = *start;
+  while (i + 3 <= n && !(d[i] == 0 && d[i + 1] == 0 && (d[i + 2] == 1 || (d[i + 2] == 0 && i + 3 < n && d[i + 3] == 1))))
+    i++;
+  if (i + 3 > n)
+    i = n;
+  *len = i - *start;
+  *at = i;
+  return true;
+}
+
+bool mp4_video(mp4_t *m, const uint8_t *au, size_t bytes, int64_t us, bool key)
+{
+  size_t at = 0, start, len;
+  if (m == NULL || m->failed)
+    return false;
+  m->sample.n = 0;
+  while (next_nal(au, bytes, &at, &start, &len)) {
+    unsigned type;
+    if (len == 0)
+      continue;
+    type = au[start] & 0x1Fu;
+    if (type == 7 || type == 8) {
+      uint8_t **keep = type == 7 ? &m->sps : &m->pps;
+      size_t   *kn = type == 7 ? &m->sps_n : &m->pps_n;
+      if (*keep == NULL && (*keep = malloc(len)) != NULL) {
+        memcpy(*keep, au + start, len);
+        *kn = len;
+      }
+      continue;
+    }
+    if (type == 9)
+      continue;
+    {
+      uint8_t l[4] = { (uint8_t)(len >> 24), (uint8_t)(len >> 16), (uint8_t)(len >> 8), (uint8_t)len };
+      put(&m->sample, l, 4);
+      put(&m->sample, au + start, len);
+    }
+  }
+  if (m->sample.failed)
+    return !(m->failed = true);
+  if (m->sample.n == 0)
+    return true;                         /* parameter sets alone: kept for avcC */
+  if (m->nv == 0 && (m->sps == NULL || m->pps == NULL))
+    return true;                         /* nothing decodable before the first SPS and PPS */
+  if (!grow((void **)&m->vsize, &m->vsize_room, m->nv + 1, sizeof *m->vsize) ||
+      (m->voff = realloc(m->voff, m->vsize_room * sizeof *m->voff)) == NULL ||
+      (m->vtime = realloc(m->vtime, m->vsize_room * sizeof *m->vtime)) == NULL ||
+      (m->sync = realloc(m->sync, m->vsize_room * sizeof *m->sync)) == NULL)
+    return !(m->failed = true);
+  m->vsize[m->nv] = (uint32_t)m->sample.n;
+  m->voff[m->nv] = m->at;
+  m->vtime[m->nv] = us;
+  if (key || m->nv == 0)
+    m->sync[m->nsync++] = m->nv + 1;
+  m->nv++;
+  file_write(m, m->sample.b, m->sample.n);
+  return !m->failed;
+}
+
+bool mp4_audio(mp4_t *m, const int16_t *pcm, size_t frames)
+{
+  if (m == NULL || m->failed || m->rate == 0 || frames == 0)
+    return m != NULL && !m->failed;
+  if (!grow((void **)&m->aframes, &m->aroom, m->na + 1, sizeof *m->aframes) ||
+      (m->aoff = realloc(m->aoff, m->aroom * sizeof *m->aoff)) == NULL)
+    return !(m->failed = true);
+  m->aoff[m->na] = m->at;
+  m->aframes[m->na] = (uint32_t)frames;
+  m->na++;
+  m->aframes_all += frames;
+  /* "sowt" is little-endian, as the samples are in memory here. */
+  file_write(m, pcm, frames * 4u);
+  return !m->failed;
+}
+
+/* The video's sample durations in 90 kHz units: each the time to the next,
+ * the last the one before it (or a 30th of a second alone). */
+static uint32_t vduration(const mp4_t *m, uint32_t i)
+{
+  int64_t d;
+  if (i + 1 < m->nv)
+    d = m->vtime[i + 1] - m->vtime[i];
+  else if (m->nv > 1)
+    d = m->vtime[i] - m->vtime[i - 1];
+  else
+    d = 33333;
+  if (d <= 0)
+    d = 1;
+  return (uint32_t)((d * VIDEO_SCALE + 500000) / 1000000);
+}
+
+static void matrix(buf_t *b)
+{
+  static const uint32_t unity[9] = { 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000 };
+  for (unsigned i = 0; i < 9; i++)
+    u32(b, unity[i]);
+}
+
+static void tkhd(buf_t *b, uint32_t id, uint64_t duration_ms, bool video, const mp4_t *m)
+{
+  size_t at = open_full(b, "tkhd", 0, 3);      /* enabled, in the movie */
+  u32(b, 0);
+  u32(b, 0);
+  u32(b, id);
+  u32(b, 0);
+  u32(b, (uint32_t)duration_ms);
+  zeros(b, 8);
+  u16(b, 0);                                   /* layer */
+  u16(b, 0);                                   /* alternate group */
+  u16(b, video ? 0 : 0x0100);                  /* volume */
+  u16(b, 0);
+  matrix(b);
+  u32(b, video ? m->width << 16 : 0);
+  u32(b, video ? m->height << 16 : 0);
+  close_box(b, at);
+}
+
+static void mdhd_hdlr(buf_t *b, uint32_t scale, uint64_t duration, bool video)
+{
+  size_t at = open_full(b, "mdhd", 0, 0);
+  u32(b, 0);
+  u32(b, 0);
+  u32(b, scale);
+  u32(b, (uint32_t)duration);
+  u16(b, 0x55C4);                              /* "und" */
+  u16(b, 0);
+  close_box(b, at);
+  at = open_full(b, "hdlr", 0, 0);
+  u32(b, 0);
+  fourcc(b, video ? "vide" : "soun");
+  zeros(b, 12);
+  put(b, video ? "VideoHandler" : "SoundHandler", 13);
+  close_box(b, at);
+}
+
+static void dinf(buf_t *b)
+{
+  size_t at = open_box(b, "dinf"), dr = open_full(b, "dref", 0, 0), u;
+  u32(b, 1);
+  u = open_full(b, "url ", 0, 1);              /* the data is in this file */
+  close_box(b, u);
+  close_box(b, dr);
+  close_box(b, at);
+}
+
+static void video_trak(buf_t *b, const mp4_t *m, uint64_t *duration_ms)
+{
+  uint64_t dur = 0;
+  size_t   trak, mdia, minf, stbl, at, e;
+  for (uint32_t i = 0; i < m->nv; i++)
+    dur += vduration(m, i);
+  *duration_ms = dur * 1000u / VIDEO_SCALE;
+  trak = open_box(b, "trak");
+  tkhd(b, 1, *duration_ms, true, m);
+  mdia = open_box(b, "mdia");
+  mdhd_hdlr(b, VIDEO_SCALE, dur, true);
+  minf = open_box(b, "minf");
+  at = open_full(b, "vmhd", 0, 1);
+  zeros(b, 8);
+  close_box(b, at);
+  dinf(b);
+  stbl = open_box(b, "stbl");
+  at = open_full(b, "stsd", 0, 0);
+  u32(b, 1);
+  e = open_box(b, "avc1");
+  zeros(b, 6);
+  u16(b, 1);                                   /* data reference index */
+  zeros(b, 16);
+  u16(b, m->width);
+  u16(b, m->height);
+  u32(b, 0x00480000);                          /* 72 dpi */
+  u32(b, 0x00480000);
+  u32(b, 0);
+  u16(b, 1);                                   /* frames a sample */
+  {
+    char name[32] = { 0 };
+    name[0] = 11;
+    memcpy(name + 1, "RiscOS H264", 11);
+    put(b, name, 32);
+  }
+  u16(b, 0x18);                                /* depth */
+  u16(b, 0xFFFF);
+  {
+    size_t c = open_box(b, "avcC");
+    u8(b, 1);
+    u8(b, m->sps_n > 1 ? m->sps[1] : 100);     /* profile, compatibility, level */
+    u8(b, m->sps_n > 2 ? m->sps[2] : 0);
+    u8(b, m->sps_n > 3 ? m->sps[3] : 40);
+    u8(b, 0xFC | 3);                           /* four-byte lengths */
+    u8(b, 0xE0 | 1);
+    u16(b, (unsigned)m->sps_n);
+    put(b, m->sps, m->sps_n);
+    u8(b, 1);
+    u16(b, (unsigned)m->pps_n);
+    put(b, m->pps, m->pps_n);
+    if (m->sps_n > 1 && (m->sps[1] == 100 || m->sps[1] == 110 || m->sps[1] == 122 || m->sps[1] == 144)) {
+      u8(b, 0xFC | 1);                         /* 4:2:0, 8 bits (what the encoders give) */
+      u8(b, 0xF8);
+      u8(b, 0xF8);
+      u8(b, 0);
+    }
+    close_box(b, c);
+  }
+  close_box(b, e);
+  close_box(b, at);
+  /* stts: runs of equal durations. */
+  {
+    size_t   st = open_full(b, "stts", 0, 0), count_at = b->n;
+    uint32_t runs = 0;
+    u32(b, 0);
+    for (uint32_t i = 0; i < m->nv;) {
+      uint32_t d = vduration(m, i), n = 1;
+      while (i + n < m->nv && vduration(m, i + n) == d)
+        n++;
+      u32(b, n);
+      u32(b, d);
+      runs++;
+      i += n;
+    }
+    if (!b->failed) {
+      b->b[count_at] = (uint8_t)(runs >> 24);
+      b->b[count_at + 1] = (uint8_t)(runs >> 16);
+      b->b[count_at + 2] = (uint8_t)(runs >> 8);
+      b->b[count_at + 3] = (uint8_t)runs;
+    }
+    close_box(b, st);
+  }
+  at = open_full(b, "stss", 0, 0);
+  u32(b, m->nsync);
+  for (uint32_t i = 0; i < m->nsync; i++)
+    u32(b, m->sync[i]);
+  close_box(b, at);
+  at = open_full(b, "stsz", 0, 0);
+  u32(b, 0);
+  u32(b, m->nv);
+  for (uint32_t i = 0; i < m->nv; i++)
+    u32(b, m->vsize[i]);
+  close_box(b, at);
+  at = open_full(b, "stsc", 0, 0);
+  u32(b, 1);
+  u32(b, 1);                                   /* from chunk 1: a sample a chunk */
+  u32(b, 1);
+  u32(b, 1);
+  close_box(b, at);
+  at = open_full(b, "co64", 0, 0);
+  u32(b, m->nv);
+  for (uint32_t i = 0; i < m->nv; i++)
+    u64(b, m->voff[i]);
+  close_box(b, at);
+  close_box(b, stbl);
+  close_box(b, minf);
+  close_box(b, mdia);
+  close_box(b, trak);
+}
+
+static void audio_trak(buf_t *b, const mp4_t *m, uint64_t *duration_ms)
+{
+  size_t trak, mdia, minf, stbl, at, e;
+  *duration_ms = m->aframes_all * 1000u / m->rate;
+  trak = open_box(b, "trak");
+  tkhd(b, 2, *duration_ms, false, m);
+  mdia = open_box(b, "mdia");
+  mdhd_hdlr(b, m->rate, m->aframes_all, false);
+  minf = open_box(b, "minf");
+  at = open_full(b, "smhd", 0, 0);
+  u32(b, 0);
+  close_box(b, at);
+  dinf(b);
+  stbl = open_box(b, "stbl");
+  at = open_full(b, "stsd", 0, 0);
+  u32(b, 1);
+  e = open_box(b, "sowt");
+  zeros(b, 6);
+  u16(b, 1);
+  zeros(b, 8);                                 /* version 0 */
+  u16(b, 2);                                   /* channels */
+  u16(b, 16);                                  /* bits */
+  u16(b, 0);
+  u16(b, 0);
+  u32(b, m->rate << 16);
+  close_box(b, e);
+  close_box(b, at);
+  at = open_full(b, "stts", 0, 0);
+  u32(b, 1);
+  u32(b, (uint32_t)m->aframes_all);            /* every sample (a frame of 4 bytes) one tick */
+  u32(b, 1);
+  close_box(b, at);
+  at = open_full(b, "stsz", 0, 0);
+  u32(b, 4);                                   /* every sample 4 bytes */
+  u32(b, (uint32_t)m->aframes_all);
+  close_box(b, at);
+  {
+    size_t   st = open_full(b, "stsc", 0, 0), count_at = b->n;
+    uint32_t entries = 0, last = 0;
+    u32(b, 0);
+    for (uint32_t i = 0; i < m->na; i++)
+      if (i == 0 || m->aframes[i] != last) {
+        u32(b, i + 1);
+        u32(b, m->aframes[i]);
+        u32(b, 1);
+        last = m->aframes[i];
+        entries++;
+      }
+    if (!b->failed) {
+      b->b[count_at] = (uint8_t)(entries >> 24);
+      b->b[count_at + 1] = (uint8_t)(entries >> 16);
+      b->b[count_at + 2] = (uint8_t)(entries >> 8);
+      b->b[count_at + 3] = (uint8_t)entries;
+    }
+    close_box(b, st);
+  }
+  at = open_full(b, "co64", 0, 0);
+  u32(b, m->na);
+  for (uint32_t i = 0; i < m->na; i++)
+    u64(b, m->aoff[i]);
+  close_box(b, at);
+  close_box(b, stbl);
+  close_box(b, minf);
+  close_box(b, mdia);
+  close_box(b, trak);
+}
+
+bool mp4_close(mp4_t *m, uint32_t *frames)
+{
+  buf_t    b = { 0 };
+  bool     ok;
+  uint64_t mdat_end, vms = 0, ams = 0;
+  size_t   moov, at;
+  if (m == NULL)
+    return false;
+  if (frames != NULL)
+    *frames = m->nv;
+  mdat_end = m->at;
+  moov = open_box(&b, "moov");
+  at = open_full(&b, "mvhd", 0, 0);
+  u32(&b, 0);
+  u32(&b, 0);
+  u32(&b, 1000);
+  {
+    size_t dur_at = b.n;
+    u32(&b, 0);                                /* the duration: filled below */
+    u32(&b, 0x00010000);                       /* rate 1.0 */
+    u16(&b, 0x0100);                           /* volume 1.0 */
+    zeros(&b, 10);
+    matrix(&b);
+    zeros(&b, 24);
+    u32(&b, m->rate != 0 && m->na != 0 ? 3 : 2); /* next track id */
+    close_box(&b, at);
+    if (m->nv != 0 && m->sps != NULL && m->pps != NULL)
+      video_trak(&b, m, &vms);
+    if (m->rate != 0 && m->na != 0)
+      audio_trak(&b, m, &ams);
+    if (!b.failed) {
+      uint32_t d = (uint32_t)(vms > ams ? vms : ams);
+      b.b[dur_at] = (uint8_t)(d >> 24);
+      b.b[dur_at + 1] = (uint8_t)(d >> 16);
+      b.b[dur_at + 2] = (uint8_t)(d >> 8);
+      b.b[dur_at + 3] = (uint8_t)d;
+    }
+  }
+  close_box(&b, moov);
+  if (b.failed)
+    m->failed = true;
+  file_write(m, b.b, b.n);
+  /* The mdat's size, from its header to the end of the samples. */
+  if (!m->failed) {
+    uint8_t  s[8];
+    uint64_t size = mdat_end - m->mdat_at;
+    for (unsigned i = 0; i < 8; i++)
+      s[i] = (uint8_t)(size >> (56 - 8 * i));
+    if (fseek(m->f, (long)(m->mdat_at + 8), SEEK_SET) != 0 || fwrite(s, 1, 8, m->f) != 8)
+      m->failed = true;
+  }
+  ok = !m->failed;
+  if (fclose(m->f) != 0)
+    ok = false;
+  free(b.b);
+  free(m->sample.b);
+  free(m->sps);
+  free(m->pps);
+  free(m->vsize);
+  free(m->voff);
+  free(m->vtime);
+  free(m->sync);
+  free(m->aoff);
+  free(m->aframes);
+  free(m);
+  return ok;
+}

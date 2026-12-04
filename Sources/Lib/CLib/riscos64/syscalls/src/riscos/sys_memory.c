@@ -345,6 +345,14 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 			__riscos_regs(r);
 			r[0] = 3; r[1] = a; r[2] = b;
 			if (__riscos_call(VDEC_V4L2, r) == 0 && r[0] == 1) return 0;
+			/* The Camera module's /dev/video0 buffers: the same. */
+			__riscos_regs(r);
+			r[0] = 3; r[1] = a; r[2] = b;
+			if (__riscos_call(CAMERA_V4L2, r) == 0 && r[0] == 1) return 0;
+			/* VideoEncode's /dev/video11: the same question. */
+			__riscos_regs(r);
+			r[0] = 3; r[1] = a; r[2] = b;
+			if (__riscos_call(VENC_V4L2, r) == 0 && r[0] == 1) return 0;
 		}
 		return vm(VM_RELEASE, a, b, 0, 0, 0, 0, NULL);
 	}
