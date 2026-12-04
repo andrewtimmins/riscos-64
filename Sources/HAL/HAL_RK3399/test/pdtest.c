@@ -46,6 +46,30 @@ static struct {
   uint32_t caps[7];
   unsigned ncaps;
   unsigned src_id;
+  /* A scripted partner for the alternate mode (Doc.Plans.USBPD): it
+   * answers what we send at once, as a partner within its 24 ms would. */
+  struct {
+    bool     on;
+    bool     dr_accept;                 /* our DR_Swap: Accept, else Reject */
+    bool     modal;                     /* Discover Identity: modal operation supported */
+    unsigned vid, pid;
+    uint16_t svids[16];
+    unsigned nsvids;
+    uint32_t modes[6];
+    unsigned nmodes;
+    uint32_t status;                    /* the DP Status VDO it answers with */
+    unsigned nak_cmd;                   /* NAK this command */
+    unsigned busy_cmd, busy_n;          /* BUSY this command so many times */
+    unsigned silent_cmd;                /* never answer this command */
+    unsigned unack_cmd;                 /* no GoodCRC for this command */
+    bool     sink;                      /* it is a sink: Requests our capabilities */
+    unsigned req_pos, req_ma;
+    unsigned seen[32];                  /* VDM commands we sent it */
+    unsigned svid_asks;
+    uint32_t conf;                      /* the Configure VDO we sent */
+    unsigned dr_swaps, accepts, ps_rdys, rejects, src_caps;
+    uint32_t src_pdo;
+  } p;
 } f;
 
 static unsigned failures, checks;
@@ -84,6 +108,95 @@ static void check_request(void)
   CHECK(op * 10u <= 2500u && max * 10u <= 2500u, "Request above 2.5 A: %u %u", op, max);
 }
 
+static void source_sends(unsigned type, unsigned n, const uint32_t *obj, int id);
+
+/* The scripted partner's answer to what we just sent (f.sent_*). */
+static void partner_answers(void)
+{
+  if (f.sent_n == 0) {
+    if (f.sent_type == 9) {             /* DR_Swap */
+      f.p.dr_swaps++;
+      source_sends(f.p.dr_accept ? 3 : 4, 0, NULL, -1);
+    } else if (f.sent_type == 3) {
+      f.p.accepts++;
+    } else if (f.sent_type == 6) {
+      f.p.ps_rdys++;
+    } else if (f.sent_type == 4) {
+      f.p.rejects++;
+    }
+    return;
+  }
+  if (f.sent_type == 1 && f.sent_n == 1) {   /* our Source_Capabilities */
+    f.p.src_caps++;
+    f.p.src_pdo = f.sent_obj[0];
+    if (f.p.sink) {
+      uint32_t rdo = ((uint32_t)f.p.req_pos << 28) | (1u << 25) | ((f.p.req_ma / 10u) << 10) |
+                     (f.p.req_ma / 10u);
+      source_sends(2, 1, &rdo, -1);
+    }
+    return;
+  }
+  if (f.sent_type != 15)
+    return;
+  {
+    uint32_t h = f.sent_obj[0], o[7];
+    unsigned cmd = h & 0x1Fu, n = 1, cmdt = 1;
+
+    CHECK((h & 0x8000u) != 0 && ((h >> 6) & 3u) == 0 && ((h >> 13) & 3u) == 0,
+          "VDM: not a structured version 1.0 request: &%08X", (unsigned)h);
+    if (cmd < 32)
+      f.p.seen[cmd]++;
+    if (cmd == f.p.silent_cmd)
+      return;
+    if (cmd == f.p.busy_cmd && f.p.busy_n > 0) {
+      f.p.busy_n--;
+      cmdt = 3;
+    } else if (cmd == f.p.nak_cmd) {
+      cmdt = 2;
+    } else {
+      switch (cmd) {
+      case 1:
+        CHECK((h >> 16) == 0xFF00u, "Discover Identity not to the PD SID: &%08X", (unsigned)h);
+        o[1] = (f.p.modal ? 1u << 26 : 0u) | (2u << 27) | f.p.vid;
+        o[2] = 0;
+        o[3] = (uint32_t)f.p.pid << 16;
+        n = 4;
+        break;
+      case 2: {
+        unsigned from = f.p.svid_asks * 12u, k;
+        f.p.svid_asks++;
+        for (k = 0; k < 6 && from + 2 * k < f.p.nsvids; k++)
+          o[1 + k] = (uint32_t)f.p.svids[from + 2 * k] << 16 |
+                     (from + 2 * k + 1 < f.p.nsvids ? f.p.svids[from + 2 * k + 1] : 0u);
+        if (k < 6 && (from + 2 * k >= f.p.nsvids) && (f.p.nsvids % 2 == 0 || k == 0))
+          o[1 + k++] = 0;                 /* the end */
+        n = 1 + k;
+        break;
+      }
+      case 3:
+        CHECK((h >> 16) == 0xFF01u, "Discover Modes not for DisplayPort");
+        for (unsigned k = 0; k < f.p.nmodes; k++)
+          o[1 + k] = f.p.modes[k];
+        n = 1 + f.p.nmodes;
+        break;
+      case 16:
+        CHECK(f.sent_n == 2 && (f.sent_obj[1] & 3u) == 1u, "Status Update: our status &%08X",
+              (unsigned)f.sent_obj[1]);
+        o[1] = f.p.status;
+        n = 2;
+        break;
+      case 17:
+        f.p.conf = f.sent_n >= 2 ? f.sent_obj[1] : 0;
+        break;
+      default:
+        break;
+      }
+    }
+    o[0] = (h & 0xFFFF0000u) | 0x8000u | (h & 0x0700u) | (cmdt << 6) | cmd;
+    source_sends(15, n, o, -1);
+  }
+}
+
 /* The FIFO written: one packet, parsed from its tokens. */
 static void transmit(void)
 {
@@ -100,7 +213,11 @@ static void transmit(void)
   f.sent_n = (hdr >> 12) & 7u;
   f.sent_id = (hdr >> 9) & 7u;
   CHECK(len == 2 + 4 * f.sent_n, "TX: PACKSYM %u for %u objects", len, f.sent_n);
-  CHECK((hdr & 0x0100) == 0 && (hdr & 0x0020) == 0, "TX: not sink/UFP: &%04X", hdr);
+  /* Our header's roles are the ones the automatic GoodCRC uses
+   * (Switches1 POWERROLE bit 7, DATAROLE bit 4), always. */
+  CHECK(((hdr >> 8) & 1u) == ((f.reg[0x03] >> 7) & 1u) &&
+        ((hdr >> 5) & 1u) == ((f.reg[0x03] >> 4) & 1u),
+        "TX: header roles &%04X against Switches1 &%02X", hdr, f.reg[0x03]);
   CHECK(((hdr >> 6) & 3u) == 1u, "TX: not revision 2.0: &%04X", hdr);
   i += 2;
   for (unsigned o = 0; o < f.sent_n; o++, i += 4)
@@ -111,8 +228,15 @@ static void transmit(void)
   f.sent++;
   if (f.sent_type == 2 && f.sent_n == 1)
     check_request();
-  f.reg[0x3E] |= f.ack ? 0x04 : 0x10;    /* I_TXSENT or I_RETRYFAIL */
-  f.tx_n = 0;
+  {
+    bool ack = f.ack;
+    if (f.p.on && f.sent_type == 15 && f.sent_n >= 1 && (f.sent_obj[0] & 0x1Fu) == f.p.unack_cmd)
+      ack = false;
+    f.reg[0x3E] |= ack ? 0x04 : 0x10;    /* I_TXSENT or I_RETRYFAIL */
+    f.tx_n = 0;
+    if (f.p.on && ack)
+      partner_answers();
+  }
 }
 
 int typec_i2c_read(unsigned reg, uint8_t *value)
@@ -486,6 +610,342 @@ static void test_detach(void)
   CHECK(usbpd_service() == 100000, "detached: interval");
 }
 
+
+/* --- DisplayPort alternate mode ------------------------------------------- */
+
+#define CAP_UFP_D(pins, receptacle) \
+  ((receptacle) ? ((uint32_t)(pins) << 16) | (1u << 6) | (1u << 2) | 1u \
+                : ((uint32_t)(pins) << 8) | (1u << 2) | 1u)
+#define PINC (1u << 2)
+#define PIND (1u << 3)
+#define PINE (1u << 4)
+
+static usbpd_dp_t dp_now(void)
+{
+  usbpd_dp_t d;
+  memset(&d, 0, sizeof d);
+  usbpd_dp_state(&d);
+  return d;
+}
+
+/* A powered dock or monitor: a source with Dual-Role Data in its first
+ * PDO, DisplayPort with pin assignments C and D. */
+static void dock(void)
+{
+  fresh();
+  f.caps[0] = fixed(5000, 3000) | (1u << 26) | (1u << 25);
+  f.p.on = true;
+  f.p.dr_accept = true;
+  f.p.modal = true;
+  f.p.vid = 0x1234;
+  f.p.pid = 0x5678;
+  f.p.svids[0] = 0x8087;
+  f.p.svids[1] = 0xFF01;
+  f.p.nsvids = 2;
+  f.p.modes[0] = CAP_UFP_D(PINC | PIND, true);
+  f.p.nmodes = 1;
+  f.p.status = 0x1Au | (1u << 7);      /* connected UFP_D, enabled, multi-function; HPD high */
+}
+
+static void contract_now(void)
+{
+  send_caps();
+  run_answer();
+  source_sends(3, 0, NULL, -1);
+  source_sends(6, 0, NULL, -1);
+  run_ms(10);
+}
+
+static void test_dp_dock(void)
+{
+  char line[600];
+  usbpd_dp_t d;
+
+  dock();
+  contract_now();
+  CHECK(mv_now() == 5000, "dock: no contract");
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_DISCOVERING && f.p.dr_swaps == 0, "dock: DR_Swap too soon");
+  run_ms(400);
+  CHECK(f.p.dr_swaps == 1, "dock: DR_Swaps %u", f.p.dr_swaps);
+  CHECK((f.reg[0x03] & 0x10) != 0 && (f.reg[0x03] & 0x80) == 0, "dock: Switches1 &%02X",
+        f.reg[0x03]);
+  CHECK(f.p.seen[1] == 1 && f.p.seen[2] == 1 && f.p.seen[3] == 1 && f.p.seen[4] == 1 &&
+        f.p.seen[16] == 1 && f.p.seen[17] == 1, "dock: VDMs %u %u %u %u %u %u", f.p.seen[1],
+        f.p.seen[2], f.p.seen[3], f.p.seen[4], f.p.seen[16], f.p.seen[17]);
+  CHECK(f.p.conf == ((PIND << 8) | (1u << 2) | 2u), "dock: Configure &%08X", (unsigned)f.p.conf);
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_CONFIGURED && d.pin == 'D' && d.lanes == 2 && d.hpd == 1 &&
+        d.flip == 0 && d.vid == 0x1234 && d.pid == 0x5678, "dock: state %u pin %c lanes %u "
+        "hpd %u vid %X pid %X", d.state, d.pin ? (char)d.pin : '-', d.lanes, d.hpd, d.vid, d.pid);
+  usbpd_describe(line, sizeof line);
+  CHECK(strncmp(line, "USB PD contract: 5.00 V at 2.50 A", 33) == 0 &&
+        strstr(line, "USB-C DisplayPort: pin assignment D, 2 lanes, HPD high") != NULL,
+        "dock: describe: %s", line);
+  CHECK(usbpd_service() <= 4000, "dock: active interval");
+
+  /* Attention: HPD low, then high with IRQ_HPD. */
+  {
+    unsigned before = d.changes;
+    uint32_t o[2] = { 0xFF018106u, 0x1Au };       /* Attention, object 1, request */
+    source_sends(15, 2, o, -1);
+    run_ms(10);
+    d = dp_now();
+    CHECK(d.hpd == 0 && d.changes == before + 1, "Attention HPD low: hpd %u changes %u", d.hpd,
+          d.changes - before);
+    o[1] = 0x1Au | (1u << 7) | (1u << 8);
+    source_sends(15, 2, o, -1);
+    run_ms(10);
+    d = dp_now();
+    CHECK(d.hpd == 1 && d.irq_hpd == 1, "Attention HPD high + IRQ: hpd %u irq %u", d.hpd,
+          d.irq_hpd);
+    /* An exit request: Exit Mode sent, DP gone. */
+    o[1] = 0x1Au | (1u << 6);
+    source_sends(15, 2, o, -1);
+    run_ms(10);
+    d = dp_now();
+    CHECK(f.p.seen[5] == 1 && d.state == USBPD_DP_NONE && d.pin == 0 && d.hpd == 0,
+          "exit request: Exit Mode %u state %u", f.p.seen[5], d.state);
+  }
+  usbpd_detach();
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_OFF, "detach: DP state %u", d.state);
+}
+
+/* A dock that swaps itself: we accept, and send no DR_Swap of our own. */
+static void test_dp_dock_swaps(void)
+{
+  usbpd_dp_t d;
+
+  dock();
+  contract_now();
+  source_sends(9, 0, NULL, -1);          /* DR_Swap from the dock */
+  run_answer();
+  CHECK(f.sent_type == 3, "DR_Swap from the partner: answered %u", f.sent_type);
+  CHECK((f.reg[0x03] & 0x10) != 0, "DR_Swap accepted but not DFP: &%02X", f.reg[0x03]);
+  run_ms(300);
+  d = dp_now();
+  CHECK(f.p.dr_swaps == 0 && d.state == USBPD_DP_CONFIGURED && d.pin == 'D',
+        "dock that swaps: our DR_Swaps %u, state %u", f.p.dr_swaps, d.state);
+  /* A second DR_Swap now we are the DFP: Reject. */
+  source_sends(9, 0, NULL, -1);
+  run_answer();
+  CHECK(f.sent_type == 4 && (f.reg[0x03] & 0x10) != 0, "DR_Swap as DFP: answered %u",
+        f.sent_type);
+
+  /* Our DR_Swap refused. */
+  dock();
+  f.p.dr_accept = false;
+  contract_now();
+  run_ms(400);
+  d = dp_now();
+  CHECK(f.p.dr_swaps == 1 && d.state == USBPD_DP_NONE && (f.reg[0x03] & 0x10) == 0 &&
+        f.p.seen[1] == 0, "DR_Swap refused: swaps %u state %u", f.p.dr_swaps, d.state);
+}
+
+/* A plain charger (no Dual-Role Data): exactly what happened before. */
+static void test_dp_charger(void)
+{
+  char line[600];
+  usbpd_dp_t d;
+
+  fresh();
+  f.p.on = true;
+  contract_now();
+  {
+    unsigned before = f.sent;
+    run_ms(2000);
+    CHECK(f.sent == before && f.p.dr_swaps == 0 && f.p.seen[1] == 0,
+          "charger: sent %u more (DR_Swaps %u)", f.sent - before, f.p.dr_swaps);
+  }
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_OFF, "charger: DP state %u", d.state);
+  usbpd_describe(line, sizeof line);
+  CHECK(strstr(line, "DisplayPort") == NULL, "charger: describe mentions DP: %s", line);
+}
+
+/* An unpowered USB-C to HDMI adaptor: we are the source; it is a plug
+ * whose assignments are in bits 15-8 (C only). */
+static void adaptor(unsigned pin)
+{
+  usbpd_detach();
+  memset(&f, 0, sizeof f);
+  f.ack = true;
+  f.now = 1000000;
+  f.reg[0x06] = 0x24;
+  f.p.on = true;
+  f.p.sink = true;
+  f.p.req_pos = 1;
+  f.p.req_ma = 900;
+  f.p.modal = true;
+  f.p.vid = 0x2109;
+  f.p.svids[0] = 0xFF01;
+  f.p.nsvids = 1;
+  f.p.modes[0] = CAP_UFP_D(PINC, false) | ((uint32_t)PINE << 16);   /* E as a DFP_D: not ours */
+  f.p.nmodes = 1;
+  f.p.status = 0x1Au | (1u << 7);
+  CHECK(usbpd_attach_source(pin), "attach as source");
+}
+
+static void test_dp_adaptor(void)
+{
+  char line[600];
+  usbpd_dp_t d;
+  unsigned mv, ma;
+
+  adaptor(1);
+  CHECK((f.reg[0x03] & 0x90) == 0x90 && (f.reg[0x02] & 0xC4) == 0xC4,
+        "source: Switches1 &%02X Switches0 &%02X", f.reg[0x03], f.reg[0x02]);
+  run_ms(200);
+  CHECK(f.p.src_caps == 1 && f.p.src_pdo == ((1u << 26) | (100u << 10) | 140u),
+        "source: capabilities %u, PDO &%08X", f.p.src_caps, (unsigned)f.p.src_pdo);
+  CHECK(f.p.accepts == 1 && f.p.ps_rdys == 1, "source: Accept %u PS_RDY %u", f.p.accepts,
+        f.p.ps_rdys);
+  usbpd_contract(&mv, &ma);
+  CHECK(mv == 5000 && ma == 900, "source: contract %u %u", mv, ma);
+  run_ms(200);
+  d = dp_now();
+  CHECK(f.p.dr_swaps == 0 && d.state == USBPD_DP_CONFIGURED && d.pin == 'C' && d.lanes == 4 &&
+        d.flip == 0 && d.hpd == 1, "adaptor: swaps %u state %u pin %c lanes %u",
+        f.p.dr_swaps, d.state, d.pin ? (char)d.pin : '-', d.lanes);
+  CHECK(f.p.conf == ((PINC << 8) | (1u << 2) | 2u), "adaptor: Configure &%08X",
+        (unsigned)f.p.conf);
+  usbpd_describe(line, sizeof line);
+  CHECK(strncmp(line, "USB PD contract: we give 5.00 V at 0.90 A", 41) == 0 &&
+        strstr(line, "pin assignment C, 4 lanes") != NULL, "adaptor: describe: %s", line);
+
+  /* Upside down: flip. */
+  adaptor(2);
+  run_ms(400);
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_CONFIGURED && d.flip == 1, "flipped: state %u flip %u", d.state,
+        d.flip);
+
+  /* Too much asked for: Reject, no contract. */
+  adaptor(1);
+  f.p.req_ma = 1500;
+  run_ms(300);
+  usbpd_contract(&mv, &ma);
+  CHECK(f.p.rejects >= 1 && mv == 0 && f.p.seen[1] == 0, "1.5 A asked: rejects %u contract %u",
+        f.p.rejects, mv);
+
+  /* Not PD at all (a USB stick in an adaptor): 50 offers, then quiet. */
+  adaptor(1);
+  f.ack = false;
+  run_ms(10000);
+  CHECK(f.p.src_caps == 0 && f.sent == 50, "not PD: %u offers", f.sent);
+  {
+    unsigned before = f.sent;
+    run_ms(5000);
+    CHECK(f.sent == before, "not PD: still offering");
+  }
+  usbpd_contract(&mv, &ma);
+  CHECK(mv == 0 && dp_now().state == USBPD_DP_OFF, "not PD: contract %u", mv);
+}
+
+/* What goes wrong on the way. */
+static void test_dp_failures(void)
+{
+  usbpd_dp_t d;
+  char line[600];
+
+  /* No DisplayPort SVID. */
+  adaptor(1);
+  f.p.svids[0] = 0x1234;
+  run_ms(400);
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_NONE && f.p.seen[3] == 0 && strstr(d.why, "not DisplayPort"),
+        "no &FF01: state %u why %s", d.state, d.why);
+  /* Not modal. */
+  adaptor(1);
+  f.p.modal = false;
+  run_ms(400);
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_NONE && f.p.seen[2] == 0, "not modal: state %u", d.state);
+  /* NAK to Discover Identity. */
+  adaptor(1);
+  f.p.nak_cmd = 1;
+  run_ms(400);
+  CHECK(dp_now().state == USBPD_DP_NONE && f.p.seen[2] == 0, "Identity NAK");
+  /* NAK to Enter Mode. */
+  adaptor(1);
+  f.p.nak_cmd = 4;
+  run_ms(400);
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_NONE && f.p.seen[16] == 0 && d.pin == 0, "Enter NAK: state %u",
+        d.state);
+  /* BUSY twice, then fine; four times, given up. */
+  adaptor(1);
+  f.p.busy_cmd = 3;
+  f.p.busy_n = 2;
+  for (unsigned guard = 0; guard < 400 && f.p.seen[3] == 0; guard++)
+    run_ms(1);
+  run_ms(30);
+  CHECK(f.p.seen[3] == 1, "BUSY: asked again too soon (%u)", f.p.seen[3]);
+  run_ms(400);
+  CHECK(dp_now().state == USBPD_DP_CONFIGURED && f.p.seen[3] == 3, "BUSY x2: state %u asks %u",
+        dp_now().state, f.p.seen[3]);
+  adaptor(1);
+  f.p.busy_cmd = 3;
+  f.p.busy_n = 9;
+  run_ms(800);
+  CHECK(dp_now().state == USBPD_DP_NONE && f.p.seen[3] == 4, "BUSY x4: state %u asks %u",
+        dp_now().state, f.p.seen[3]);
+  /* No answer to Discover SVIDs. */
+  adaptor(1);
+  f.p.silent_cmd = 2;
+  run_ms(400);
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_NONE && strstr(d.why, "no answer to Discover SVIDs"),
+        "silent: %s", d.why);
+  /* No GoodCRC for Discover Identity (an adaptor wanting VCONN). */
+  adaptor(1);
+  f.p.unack_cmd = 1;
+  run_ms(400);
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_NONE && strstr(d.why, "VCONN"), "unacknowledged: %s", d.why);
+  /* No usable mode: a DFP_D only, or pin assignment A/B only. */
+  adaptor(1);
+  f.p.modes[0] = ((uint32_t)PINC << 8) | 2u;                 /* DFP_D capable only */
+  f.p.modes[1] = CAP_UFP_D(1u | 2u, true);                   /* A and B only */
+  f.p.nmodes = 2;
+  run_ms(400);
+  CHECK(dp_now().state == USBPD_DP_NONE && f.p.seen[4] == 0, "no usable mode");
+  /* The second mode is the usable one: its object position is entered. */
+  adaptor(1);
+  f.p.modes[0] = ((uint32_t)PINC << 8) | 2u;
+  f.p.modes[1] = CAP_UFP_D(PINC | PINE, true);
+  f.p.nmodes = 2;
+  run_ms(400);
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_CONFIGURED && d.pin == 'C' && d.caps == f.p.modes[1],
+        "second mode: state %u pin %c", d.state, d.pin ? (char)d.pin : '-');
+  /* More than twelve SVIDs, DP in the second batch. */
+  adaptor(1);
+  for (unsigned k = 0; k < 13; k++)
+    f.p.svids[k] = (uint16_t)(0x1000 + k);
+  f.p.svids[13] = 0xFF01;
+  f.p.nsvids = 14;
+  run_ms(400);
+  CHECK(f.p.svid_asks == 2 && dp_now().state == USBPD_DP_CONFIGURED, "14 SVIDs: asks %u state %u",
+        f.p.svid_asks, dp_now().state);
+  /* A Hard Reset ends it, and it starts again after the new contract. */
+  {
+    unsigned before = dp_now().changes;
+    f.reg[0x3E] |= 0x01;
+    run_ms(5);
+    d = dp_now();
+    CHECK(d.state == USBPD_DP_OFF && d.changes > before && (f.reg[0x03] & 0x90) == 0x90,
+          "Hard Reset: state %u Switches1 &%02X", d.state, f.reg[0x03]);
+    memset(f.p.seen, 0, sizeof f.p.seen);
+    f.p.svid_asks = 0;
+    run_ms(600);
+    CHECK(dp_now().state == USBPD_DP_CONFIGURED, "after Hard Reset: state %u", dp_now().state);
+  }
+  usbpd_describe(line, sizeof line);
+  CHECK(strstr(line, "USB-C DisplayPort: pin assignment C") != NULL, "describe: %s", line);
+}
+
 int main(void)
 {
   test_contract();
@@ -495,6 +955,11 @@ int main(void)
   test_hard_reset();
   test_soft_reset();
   test_detach();
+  test_dp_dock();
+  test_dp_dock_swaps();
+  test_dp_charger();
+  test_dp_adaptor();
+  test_dp_failures();
   printf("pdtest: %u checks, %u failures\n", checks, failures);
   return failures != 0;
 }
