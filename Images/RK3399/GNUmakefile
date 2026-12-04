@@ -261,6 +261,9 @@ boot: components
 	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f $(USERS)/$(WORK)/bin/sudo,e1f $(KEYRING)/$(WORK)/bin/keyring,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
 	@# locate, over the file index (Doc.Plans.FileSearch 6).
 	@cp $(FILEINDEX)/$(WORK)/locate,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
+	@# The tree's own applications in $.Apps: !Camera, !Remote, !Scan
+	@# (Tools.mkdiscapps), where a person finds them.
+	@CROSS=$(CROSS) bash ../../Tools/mkdiscapps '$(WORK)/disc/Apps'
 	@$(MAKE) -s -C $(CLIB) sdk
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/lib'
 	@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/ld-musl-aarch64.so.1,ffd'
