@@ -1,0 +1,440 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c (cmhg.RKDisplayPortHdr): the USB-C DisplayPort output's link.
+ *
+ *   ticker   OS_CallEvery, every half second: wakes the worker.
+ *   worker   OS_Worker: reads the PD side's DP state (HAL_BMU 13); when a
+ *            mode is configured and HPD is high, brings the link up:
+ *            controller power (HAL_BMU 14, 1), firmware (c.cdndp), the
+ *            PHY's lanes (HAL_BMU 14, 2), host capabilities, HPD, DPCD,
+ *            EDID, training; when either goes, brings it down (firmware
+ *            standby, HAL_BMU 14, 0).  A failed bring-up is not tried
+ *            again until the PD side's state changes.
+ *
+ * Only the worker touches the hardware; *DPInfo reads a copy under the
+ * lock. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cdndp.h"
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+#include "time.h"
+
+#include "RKDisplayPortHdr.h"
+
+/* Resources(): this module's ResourceFS files (Tools.mk resources.mk). */
+extern const void *Resources(void);
+
+#define EntryNo_HAL_BMU   137
+#define HAL_BMU_DP_STATE  13          /* HAL_RK3399 h.usbpd */
+#define HAL_BMU_DP_LANES  14
+#define DP_CONFIGURED     4u          /* USBPD_DP_CONFIGURED */
+#define CDNDP_BASE        0xFEC00000u
+#define CDNDP_SIZE        0x40000u
+#define CORE_MHZ          100u        /* the HAL sets SCLK_DP_CORE to 100 MHz */
+#define FIRMWARE          "Resources:$.Resources.RKDisplayPort.dptx"
+#define TICK_CS           50
+
+/* HAL_RK3399 h.usbpd usbpd_dp_t, as HAL_BMU 13 gives it. */
+typedef struct {
+  uint32_t size, state, pin, lanes, flip, hpd, irq_hpd, changes, vid, pid, caps;
+  char     why[80];
+} dp_state_t;
+
+extern void rkdp_work_entry(void);
+extern void rkdp_tick_entry(void);
+
+static struct {
+  void             *pw;
+  int               worker;
+  bool              ticking, lock_made, resources;
+  mtx_t             lock;
+  volatile uint32_t *regs;
+  /* The worker's own. */
+  bool              up, failed;
+  uint32_t          failed_at, seen_irq;
+  /* For *DPInfo, under the lock. */
+  dp_state_t        pd;
+  uint32_t          fw_version;
+  unsigned          rate, lanes;
+  uint8_t           dpcd[16];
+  bool              have_dpcd, have_edid;
+  char              monitor[20];
+  char              status[160];
+} dp;
+
+static void lock(void)   { if (dp.lock_made) (void)mtx_lock(&dp.lock); }
+static void unlock(void) { if (dp.lock_made) (void)mtx_unlock(&dp.lock); }
+
+static void say(const char *line)
+{
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+/* Into the boot log and the serial line, as the HAL's lines are. */
+static void logline(const char *line)
+{
+  (void)_swix(OS_Write0, _IN(0), "RKDisplayPort: ");
+  say(line);
+}
+
+static void set_status(const char *s)
+{
+  lock();
+  snprintf(dp.status, sizeof dp.status, "%s", s);
+  unlock();
+  logline(s);
+}
+
+static long bmu(long reason, long a2, long a3)
+{
+  long r = 0;
+  if (_swix(OS_Hardware, _INR(0, 2) | _INR(8, 9) | _OUT(0), reason, a2, a3, 0L,
+            (long)EntryNo_HAL_BMU, &r) != NULL)
+    return 0;
+  return r;
+}
+
+/* --- c.cdndp's io ----------------------------------------------------- */
+
+static uint32_t io_rd(void *ctx, uint32_t o)            { (void)ctx; return dp.regs[o / 4u]; }
+static void     io_wr(void *ctx, uint32_t o, uint32_t v) { (void)ctx; dp.regs[o / 4u] = v; }
+static void     io_delay(void *ctx, unsigned us)
+{
+  struct timespec t = { 0, (long)us * 1000L };
+  (void)ctx;
+  (void)thrd_sleep(&t, NULL);
+}
+
+static const cdndp_io_t io = { io_rd, io_wr, io_delay, NULL };
+
+static bool map_regs(void)
+{
+  long at = 0;
+  if (dp.regs != NULL)
+    return true;
+  if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)CDNDP_BASE, (long)CDNDP_SIZE, &at) !=
+      NULL || at == 0)
+    return false;
+  dp.regs = (volatile uint32_t *)(uintptr_t)at;
+  return true;
+}
+
+static uint8_t *load_firmware(size_t *size)
+{
+  long     type = 0, length = 0;
+  uint8_t *fw;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, FIRMWARE, &type, &length) != NULL ||
+      type != 1 || length <= 0)
+    return NULL;
+  if ((fw = malloc((size_t)length)) == NULL)
+    return NULL;
+  if (_swix(OS_File, _INR(0, 3), 16L, FIRMWARE, fw, 0L) != NULL) {
+    free(fw);
+    return NULL;
+  }
+  *size = (size_t)length;
+  return fw;
+}
+
+/* --- up and down ------------------------------------------------------- */
+
+static void bring_down(const char *why)
+{
+  if (dp.up && dp.regs != NULL)
+    (void)cdndp_standby(&io);
+  (void)bmu(HAL_BMU_DP_LANES, 0, 0);
+  dp.up = false;
+  lock();
+  dp.rate = dp.lanes = 0;
+  dp.have_dpcd = dp.have_edid = false;
+  dp.monitor[0] = 0;
+  unlock();
+  set_status(why);
+}
+
+static bool fail(const char *step, const char *e, uint32_t changes)
+{
+  char line[160];
+  snprintf(line, sizeof line, "%s: %s; not tried again until the USB-C port changes", step, e);
+  (void)bmu(HAL_BMU_DP_LANES, 0, 0);
+  dp.up = false;
+  dp.failed = true;
+  dp.failed_at = changes;
+  set_status(line);
+  return false;
+}
+
+static bool bring_up(const dp_state_t *s)
+{
+  uint8_t    *fw;
+  size_t      size = 0;
+  const char *e;
+  uint32_t    ver = 0;
+  bool        hpd = false;
+  uint8_t     dpcd[16], edid[128];
+  unsigned    rate = 0, lanes = 0;
+  char        line[160], name[20] = "";
+
+  snprintf(line, sizeof line, "pin assignment %c, %u lanes, %s plug, HPD high: bringing the "
+           "link up", (char)s->pin, (unsigned)s->lanes, s->flip ? "flipped" : "unflipped");
+  set_status(line);
+  if (bmu(HAL_BMU_DP_LANES, 1, 0) != 1)
+    return fail("the DP controller", "the HAL would not power it (see the HAL's DP lines)",
+                s->changes);
+  if (!map_regs())
+    return fail("the DP controller", "its registers could not be mapped", s->changes);
+  if ((fw = load_firmware(&size)) == NULL)
+    return fail("the DP firmware", "Resources:$.Resources.RKDisplayPort.dptx could not be read",
+                s->changes);
+  e = cdndp_start(&io, fw, size, CORE_MHZ, &ver);
+  free(fw);
+  if (e != NULL)
+    return fail("the DP firmware", e, s->changes);
+  lock();
+  dp.fw_version = ver;
+  unlock();
+  if (bmu(HAL_BMU_DP_LANES, 2, 0) != 1)
+    return fail("TCPHY0", "the HAL could not give the lanes to DP (see the HAL's DP lines)",
+                s->changes);
+  if ((e = cdndp_host_caps(&io, s->lanes, s->flip != 0)) != NULL)
+    return fail("the link's capabilities", e, s->changes);
+  if ((e = cdndp_hpd(&io, &hpd)) != NULL)
+    return fail("HPD", e, s->changes);
+  if (!hpd)
+    return fail("HPD", "the controller sees HPD low although the monitor said high",
+                s->changes);
+  if ((e = cdndp_dpcd_read(&io, 0, dpcd, sizeof dpcd)) != NULL)
+    return fail("the monitor's DPCD", e, s->changes);
+  if ((e = cdndp_edid(&io, 0, edid)) == NULL)
+    cdndp_edid_name(edid, name, sizeof name);
+  lock();
+  memcpy(dp.dpcd, dpcd, sizeof dpcd);
+  dp.have_dpcd = true;
+  dp.have_edid = e == NULL;
+  snprintf(dp.monitor, sizeof dp.monitor, "%s", name);
+  unlock();
+  if ((e = cdndp_train(&io, &rate, &lanes)) != NULL)
+    return fail("link training", e, s->changes);
+  lock();
+  dp.rate = rate;
+  dp.lanes = lanes;
+  unlock();
+  dp.up = true;
+  dp.seen_irq = s->irq_hpd;
+  snprintf(line, sizeof line, "link trained: %s, %u lanes at %s; DPCD %u.%u; the desktop is not "
+           "yet extended onto it (Doc.Plans.Displays 6.4, D8.4)", name[0] ? name : "a monitor",
+           lanes, rate == 0x14 ? "5.4 Gb/s" : rate == 0x0A ? "2.7 Gb/s" : "1.62 Gb/s",
+           dpcd[0] >> 4, dpcd[0] & 15u);
+  set_status(line);
+  return true;
+}
+
+/* --- the worker and the ticker ---------------------------------------- */
+
+_kernel_oserror *rkdp_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rkdp_work(_kernel_swi_regs *r, void *pw)
+{
+  dp_state_t s;
+  bool       want;
+
+  (void)r;
+  (void)pw;
+  memset(&s, 0, sizeof s);
+  if (bmu(HAL_BMU_DP_STATE, (long)(uintptr_t)&s, (long)sizeof s) <= 0)
+    return NULL;                        /* a HAL without the DP state */
+  lock();
+  dp.pd = s;
+  unlock();
+  want = s.state == DP_CONFIGURED && s.hpd != 0 && s.lanes != 0;
+  if (dp.failed && s.changes != dp.failed_at)
+    dp.failed = false;
+  if (want && !dp.up && !dp.failed)
+    (void)bring_up(&s);
+  else if (!want && dp.up)
+    bring_down(s.state == DP_CONFIGURED ? "the monitor's HPD went low: link down"
+                                        : "the DisplayPort mode ended: link down");
+  else if (dp.up && s.irq_hpd != dp.seen_irq) {
+    uint8_t st[3];
+    dp.seen_irq = s.irq_hpd;
+    /* IRQ_HPD: the monitor wants attention; lane status read, and the
+     * link trained again if it has gone. */
+    if (cdndp_dpcd_read(&io, 0x202, st, sizeof st) == NULL &&
+        ((st[0] & 0x77u) != 0x77u || (s.lanes == 4u && (st[1] & 0x77u) != 0x77u))) {
+      unsigned rate = 0, lanes = 0;
+      const char *e = cdndp_train(&io, &rate, &lanes);
+      set_status(e == NULL ? "IRQ_HPD: the link had gone; trained again" : e);
+    }
+  }
+  return NULL;
+}
+
+_kernel_oserror *rkdp_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rkdp_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (dp.worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, dp.worker);
+  return NULL;
+}
+
+/* --- *DPInfo ------------------------------------------------------------ */
+
+_kernel_oserror *rkdp_command(const char *arg_string, int argc, int cmd_no, void *pw);
+_kernel_oserror *rkdp_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char       line[200];
+  dp_state_t s;
+  uint8_t    dpcd[16];
+  bool       have_dpcd, have_edid;
+  uint32_t   ver;
+  unsigned   rate, lanes;
+  char       monitor[20], status[160];
+  static const char *const states[] = { "off", "discovering", "none", "entering", "configured" };
+
+  (void)arg_string;
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  lock();
+  s = dp.pd;
+  memcpy(dpcd, dp.dpcd, sizeof dpcd);
+  have_dpcd = dp.have_dpcd;
+  have_edid = dp.have_edid;
+  ver = dp.fw_version;
+  rate = dp.rate;
+  lanes = dp.lanes;
+  snprintf(monitor, sizeof monitor, "%s", dp.monitor);
+  snprintf(status, sizeof status, "%s", dp.status);
+  unlock();
+  if (s.size == 0) {
+    say("USB-C DisplayPort: the HAL gives no DisplayPort state (not a Pinebook Pro?)");
+    return NULL;
+  }
+  s.why[sizeof s.why - 1] = 0;
+  snprintf(line, sizeof line, "USB PD side:   %s (%s)", s.state < 5 ? states[s.state] : "?",
+           s.why);
+  say(line);
+  if (s.vid != 0 || s.pid != 0) {
+    snprintf(line, sizeof line, "Partner:       USB vendor &%04X, product &%04X; DP capabilities "
+             "&%08X", (unsigned)s.vid, (unsigned)s.pid, (unsigned)s.caps);
+    say(line);
+  }
+  if (s.state == DP_CONFIGURED) {
+    snprintf(line, sizeof line, "Mode:          pin assignment %c, %u lanes, %s plug; HPD %s; "
+             "%u IRQ_HPDs", (char)s.pin, (unsigned)s.lanes, s.flip ? "flipped" : "unflipped",
+             s.hpd ? "high" : "low", (unsigned)s.irq_hpd);
+    say(line);
+  }
+  snprintf(line, sizeof line, "Link:          %s", status[0] ? status : "down (nothing to drive)");
+  say(line);
+  if (ver != 0) {
+    snprintf(line, sizeof line, "Firmware:      Rockchip dptx.bin, version %u.%u, library %u.%u",
+             (unsigned)(ver >> 8 & 0xFFu), (unsigned)(ver & 0xFFu), (unsigned)(ver >> 24),
+             (unsigned)(ver >> 16 & 0xFFu));
+    say(line);
+  }
+  if (have_dpcd) {
+    snprintf(line, sizeof line, "Monitor DPCD:  revision %u.%u, up to %s, %u lanes%s",
+             dpcd[0] >> 4, dpcd[0] & 15u, dpcd[1] == 0x14 ? "5.4 Gb/s" : dpcd[1] == 0x0A ?
+             "2.7 Gb/s" : "1.62 Gb/s", dpcd[2] & 0x1Fu, have_edid ? "" : "; no EDID");
+    say(line);
+  }
+  if (monitor[0]) {
+    snprintf(line, sizeof line, "Monitor:       %s", monitor);
+    say(line);
+  }
+  if (rate != 0) {
+    snprintf(line, sizeof line, "Trained:       %u lanes, link rate code &%02X", lanes, rate);
+    say(line);
+  }
+  return NULL;
+}
+
+/* --- start and end ------------------------------------------------------ */
+
+void rkdp_service(int service_number, _kernel_swi_regs *r, void *pw);
+void rkdp_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number == Service_ResourceFSStarting)
+    resourcefiles_service(service_number, r, Resources());
+}
+
+_kernel_oserror *rkdp_init(const char *cmd_tail, int podule_base, void *pw);
+_kernel_oserror *rkdp_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  _kernel_oserror *e;
+  dp_state_t       s;
+
+  (void)cmd_tail;
+  (void)podule_base;
+  dp.pw = pw;
+  /* Only where the HAL has a USB-C DisplayPort state to give. */
+  memset(&s, 0, sizeof s);
+  if (bmu(HAL_BMU_DP_STATE, (long)(uintptr_t)&s, (long)sizeof s) <= 0) {
+    static _kernel_oserror none = { 0x1E6, "RKDisplayPort: this machine has no USB-C DisplayPort" };
+    return &none;
+  }
+  if (mtx_init(&dp.lock, mtx_plain) == thrd_success)
+    dp.lock_made = true;
+  resourcefiles_register(Resources());
+  dp.resources = true;
+  if ((e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, rkdp_work_entry, pw, "RKDisplayPort", -1L,
+                 &dp.worker)) != NULL) {
+    dp.worker = 0;
+    return e;
+  }
+  if (_swix(OS_CallEvery, _INR(0, 2), (long)(TICK_CS - 1), rkdp_tick_entry, pw) == NULL)
+    dp.ticking = true;
+  snprintf(dp.status, sizeof dp.status, "down (nothing to drive)");
+  return NULL;
+}
+
+_kernel_oserror *rkdp_final(int fatal, int podule, void *pw);
+_kernel_oserror *rkdp_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  if (dp.ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), rkdp_tick_entry, pw);
+  dp.ticking = false;
+  if (dp.worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, dp.worker);
+  dp.worker = 0;
+  if (dp.up)
+    bring_down("the module is going: link down");
+  if (dp.resources)
+    resourcefiles_deregister(Resources());
+  dp.resources = false;
+  if (dp.lock_made)
+    mtx_destroy(&dp.lock);
+  dp.lock_made = false;
+  return NULL;
+}

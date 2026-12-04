@@ -723,6 +723,34 @@ static void test_pd_attach(void)
   CHECK(typec_state() == TYPEC_UNATTACHED, "pd off: state %d", typec_state());
 }
 
+
+/* We power a sink (an unpowered USB-C to HDMI adaptor, 04/12/2026): the
+ * worker's call turns PD on there as the source and DFP; the looks then
+ * keep the measured pin and Rp on both pins; an open pin is the unplug,
+ * at the very next look as before: PD off and our 5 V off. */
+static void test_pd_source(void)
+{
+  fresh();
+  looks(3, "before the adaptor");
+  f.cc[2] = T_RD;
+  looks(10, "adaptor");
+  CHECK(typec_state() == TYPEC_SOURCE && f.gpio, "pd source: state %d", typec_state());
+  CHECK(!usbpd_on(), "pd source: on before the worker's call");
+  (void)typec_service();
+  CHECK(usbpd_on() && usbpd_source() && usbpd_pin() == 2, "pd source: not on CC2");
+  CHECK(f.reg[0x02] == (0xC0 | 0x08), "pd source: Switches0 &%02X", f.reg[0x02]);
+  CHECK((f.reg[0x03] & 0x90) == 0x90, "pd source: Switches1 &%02X", f.reg[0x03]);
+  looks(10, "pd source powered");
+  CHECK(f.reg[0x02] == (0xC0 | 0x08) && f.gpio && typec_state() == TYPEC_SOURCE,
+        "pd source: a look moved Switches0 (&%02X) or dropped 5 V", f.reg[0x02]);
+  f.cc[2] = T_OPEN;
+  looks(1, "adaptor gone");
+  CHECK(!f.gpio && !usbpd_on() && typec_state() == TYPEC_DISCHARGE,
+        "pd source: unplug: 5 V %d, PD %d, state %d", f.gpio, usbpd_on(), typec_state());
+  looks(3, "after the adaptor");
+  CHECK(typec_state() == TYPEC_UNATTACHED, "pd source: after: state %d", typec_state());
+}
+
 /* 27/11/2026: a charger unplugged, and the empty port then read an Rd on
  * CC1, and VBUS above 0.84 V while we presented Rp to it, falling again
  * under our Rd: sink, unattached, attach-wait, sink, over 1100 times in an
@@ -884,6 +912,7 @@ int main(void)
   test_firmware_kept();
   test_advertised_current();
   test_pd_attach();
+  test_pd_source();
   test_phantom_flap();
   test_stale_reads();
   test_flapping_source();

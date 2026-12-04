@@ -165,6 +165,8 @@ ADFS     := ../../Sources/FileSys/ADFS
 # server for !UnixGUI's programs.  Input comes with USB (milestone 5).
 SDCARD   := ../../Sources/HWSupport/SDCard
 RKVIDEO  := ../../Sources/Video/HWSupport/RKVideo
+# 04/12/2026 (tnvme, D8): the USB-C DisplayPort link (Doc.Plans.Displays 6.4).
+RKDP     := ../../Sources/Video/HWSupport/RKDisplayPort
 TRYBOOT  := ../../Sources/Programmer/TryBoot
 DESKTOP  := ../../Sources/Desktop/Desktop
 WAYLAND  := ../../Sources/Desktop/WaylandServer
@@ -172,6 +174,9 @@ WAYLAND  := ../../Sources/Desktop/WaylandServer
 # uncached, no PCI bus), then USB with its EHCI and OHCI drivers for the
 # keyboard, touchpad and USB ports (Doc.Plans.PinebookPro M5).
 PCI      := ../../Sources/HWSupport/PCI
+# 04/12/2026 (tnvme): NVMe drives in the PCIe slot once *PCIe On has
+# brought the bus up (Doc.Plans.NVMe).
+NVME     := ../../Sources/HWSupport/NVMe
 USB      := ../../Sources/HWSupport/USB
 # Cameras (Doc.Plans.Webcam): after USB, whose client interface it uses for
 # the built-in UVC camera; /dev/video0.
@@ -195,7 +200,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SCHEDULER)/$(WORK)/Scheduler $(SQUASH)/$(WORK)/Squash \
             $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem $(KEYRING)/$(WORK)/Keyring $(SPELL)/$(WORK)/SpellCheck \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend \
-            $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(RKVIDEO)/$(WORK)/RKVideo \
+            $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(RKVIDEO)/$(WORK)/RKVideo $(RKDP)/$(WORK)/RKDisplayPort \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
             $(WIMP)/$(WORK)/Wimp $(DRAGASPR)/$(WORK)/DragASprite \
             $(DRAGANOBJ)/$(WORK)/DragAnObject $(TASKWIN)/$(WORK)/TaskWindow \
@@ -208,7 +213,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap $(VNCSERVER)/$(WORK)/VNCServer $(SSHSERVER)/$(WORK)/SSHServer $(KBFLASH)/$(WORK)/KBFlash $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
             $(PCI)/$(WORK)/PCI $(RGA)/$(WORK)/RGA $(PANFROST)/$(WORK)/Panfrost $(VDEC)/$(WORK)/VideoDecode $(VENC)/$(WORK)/VideoEncode \
-            $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS \
+            $(SDCARD)/$(WORK)/SDCard $(NVME)/$(WORK)/NVMe $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS \
             $(TRYBOOT)/$(WORK)/TryBootRK \
             $(USB)/$(WORK)/USB $(CAMERA)/$(WORK)/Camera $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth $(PORTABLE)/$(WORK)/Portable $(CPUPERF)/$(WORK)/CPUPerf \
             $(SOUNDMODS) \
@@ -221,8 +226,8 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILEINDEX) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
               $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SSHSERVER) $(KBFLASH) $(SHAREFS) $(NFS) $(SMB) $(ACORNSSL) $(WEBDAV) $(SFTPFS) $(MTPFS) $(JOYSTICK) $(CLOUDFS) $(WIREGUARD) $(FatFS) $(NTFS) $(ADFS) $(ARCHIVEFS) $(DEBUGGER) \
-              $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RGA) $(PANFROST) $(VDEC) $(VENC) $(TRYBOOT) $(DESKTOP) $(WAYLAND) \
-              $(PCI) $(USB) $(CAMERA) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(CPUPERF) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
+              $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RKDP) $(RGA) $(PANFROST) $(VDEC) $(VENC) $(TRYBOOT) $(DESKTOP) $(WAYLAND) \
+              $(PCI) $(NVME) $(USB) $(CAMERA) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(CPUPERF) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 
 .PHONY: all components boot card clean
 

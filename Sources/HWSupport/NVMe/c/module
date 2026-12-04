@@ -1,0 +1,392 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* NVMe: the module (Doc.Plans.NVMe 3.2).  Finds an NVM Express
+ * controller on the PCI module's bus (PCI_FindByClass &010802), maps its
+ * registers (PCI_HardwareAddress), turns bus mastering on, gives c.nvme a
+ * run of PCI_RAMAlloc memory, and adds namespace 1 to the block layer
+ * (OS_VFS 32) as NVMe0, with flush and TRIM (block driver version 3).
+ *
+ * It looks when it starts and again on Service_PCIBusReady, which the PCI
+ * module issues once *PCIe On has brought the bus up; Service_ShutDown
+ * shuts the drive down properly (CC.SHN) so its cache is on flash before
+ * the power goes. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "services.h"
+#include "swis.h"
+#include "vfs.h"
+
+#include "NVMeHdr.h"
+#include "nvme.h"
+
+#define CLASS_NVME    0x010802u
+#define CFG_COMMAND   0x04u
+
+static void         *pw_saved;
+static nvme_t        drive;
+static bool          running;           /* drive started and added */
+static void         *device;            /* the block layer's */
+static uint32_t      handle;            /* its PCI function */
+static volatile uint32_t *regs;
+static void         *memory_log;
+static uint64_t      memory_phys;
+static char          last_why[96];
+
+static _kernel_oserror err_io = { 0x81F300, "" };
+
+/* --- saying ----------------------------------------------------------------- */
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  static void (*put)(long c);
+  char        line[200];
+  va_list     ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+static void out(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void out(const char *fmt, ...)
+{
+  char    line[256];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+/* --- the platform c.nvme is given ------------------------------------------- */
+
+static uint32_t p_rd32(void *ctx, unsigned off)
+{
+  (void)ctx;
+  return regs[off / 4u];
+}
+
+static void p_wr32(void *ctx, unsigned off, uint32_t v)
+{
+  (void)ctx;
+  regs[off / 4u] = v;
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static uint64_t p_now(void *ctx)
+{
+  uint64_t t, f;
+  (void)ctx;
+  __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f == 0 ? 0 : (uint64_t)((__uint128_t)t * 1000000000u / f);
+}
+
+static void p_sleep(void *ctx, unsigned us)
+{
+  (void)ctx;
+  (void)_swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, (long)us * 1000L);
+}
+
+static const nvme_platform_t platform = { p_rd32, p_wr32, p_now, p_sleep, NULL };
+
+/* --- the lock: one command at a time (one I/O queue) ------------------------ */
+
+static volatile uint32_t lock_word;
+
+static void lock(void)
+{
+  uint32_t c = 0;
+
+  if (__atomic_compare_exchange_n(&lock_word, &c, 1u, false, __ATOMIC_ACQUIRE,
+                                  __ATOMIC_RELAXED))
+    return;
+  if (c != 2)
+    c = __atomic_exchange_n(&lock_word, 2u, __ATOMIC_ACQUIRE);
+  while (c != 0) {
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&lock_word, 2L, 1000000000L);
+    c = __atomic_exchange_n(&lock_word, 2u, __ATOMIC_ACQUIRE);
+  }
+}
+
+static void unlock(void)
+{
+  if (__atomic_fetch_sub(&lock_word, 1u, __ATOMIC_RELEASE) != 1) {
+    __atomic_store_n(&lock_word, 0u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&lock_word, 1L);
+  }
+}
+
+static const void *as_error(const char *why)
+{
+  if (why == NULL)
+    return NULL;
+  snprintf(err_io.errmess, sizeof err_io.errmess, "%s", why);
+  return &err_io;
+}
+
+/* --- what the block layer calls ---------------------------------------------- */
+
+static const void *b_read(void *h, uint64_t sector, uint32_t count, void *to)
+{
+  const char *e;
+  (void)h;
+  lock();
+  e = nvme_read(&drive, sector, count, to);
+  unlock();
+  return as_error(e);
+}
+
+static const void *b_write(void *h, uint64_t sector, uint32_t count, const void *from)
+{
+  const char *e;
+  (void)h;
+  lock();
+  e = nvme_write(&drive, sector, count, from);
+  unlock();
+  return as_error(e);
+}
+
+static const void *b_flush(void *h)
+{
+  const char *e;
+  (void)h;
+  lock();
+  e = nvme_flush(&drive);
+  unlock();
+  return as_error(e);
+}
+
+static const void *b_discard(void *h, uint64_t sector, uint64_t count)
+{
+  const char *e;
+  (void)h;
+  lock();
+  e = nvme_discard(&drive, sector, count);
+  unlock();
+  return as_error(e);
+}
+
+/* Who made it, from its PCI vendor id (the PCI-SIG's list). */
+static const char *maker(uint16_t v)
+{
+  switch (v) {
+  case 0x144D: return "Samsung";
+  case 0x15B7: return "Western Digital";
+  case 0x8086: return "Intel";
+  case 0x1C5C: return "SK hynix";
+  case 0x1987: return "Phison";
+  case 0x126F: return "Silicon Motion";
+  case 0x2646: return "Kingston";
+  case 0x1344: return "Micron";
+  case 0x1E0F: return "Kioxia";
+  default:     return NULL;
+  }
+}
+
+static bool b_identify(void *h, block_identity_t *to)
+{
+  const char *m = maker(drive.vendor);
+
+  (void)h;
+  if (m != NULL)
+    snprintf(to->maker, sizeof to->maker, "%s", m);
+  else
+    snprintf(to->maker, sizeof to->maker, "&%04X", drive.vendor);
+  snprintf(to->model, sizeof to->model, "%s", drive.model);
+  snprintf(to->revision, sizeof to->revision, "%s", drive.firmware);
+  snprintf(to->serial, sizeof to->serial, "%s", drive.serial);
+  snprintf(to->details, sizeof to->details,
+           "Bus\tPCI Express, NVMe %u.%u\nSector size\t%u bytes\nLargest transfer\t%u KB\n"
+           "Write cache\t%s\nTRIM\t%s\nQueues\t1 admin, 1 I/O of %u\n",
+           (unsigned)(drive.version >> 16), (unsigned)((drive.version >> 8) & 0xFFu),
+           (unsigned)drive.sector_size, (unsigned)(drive.max_transfer / 1024u),
+           drive.vwc ? "yes (flushed on sync)" : "none", drive.dsm ? "yes" : "no",
+           drive.io_entries);
+  return true;
+}
+
+static block_driver_t driver = {
+  BLOCK_DRIVER_VERSION, 0, "NVMe", NULL, 0, 512, 0, b_read, b_write, b_identify,
+  b_flush, b_discard
+};
+
+/* --- finding the drive ------------------------------------------------------------ */
+
+static void probe(void)
+{
+  long             h = 0, flags = 0, pciaddr = 0, size = 0, logical = 0, cmd = 0, phys = 0,
+                   log = 0;
+  const char      *why;
+  _kernel_oserror *e;
+  long            dev = 0;
+
+  if (running)
+    return;
+  if (_swix(PCI_FindByClass, _INR(0, 1) | _IN(3) | _OUT(3), (long)CLASS_NVME, 0xFFFFFFL, 0L,
+            &h) != NULL || h == 0)
+    return;                                  /* no bus yet, or no drive on it */
+  handle = (uint32_t)h;
+  say("NVMe: a controller at PCI function %u", (unsigned)handle);
+  if ((e = _swix(PCI_HardwareAddress, _INR(0, 1) | _IN(3) | _OUT(0) | _OUTR(1, 2) | _OUT(4), 0L,
+                 0L, h, &flags, &pciaddr, &size, &logical)) != NULL) {
+    snprintf(last_why, sizeof last_why, "its registers (BAR 0) could not be mapped: %s",
+             e->errmess);
+    say("NVMe: %s", last_why);
+    return;
+  }
+  regs = (volatile uint32_t *)(uintptr_t)logical;
+  /* Memory space and bus mastering on: the controller reads its queues. */
+  (void)_swix(PCI_ConfigurationRead, _INR(0, 3) | _OUT(1), (long)CFG_COMMAND, 0L, 2L, h, &cmd);
+  (void)_swix(PCI_ConfigurationWrite, _INR(0, 3), (long)CFG_COMMAND, (cmd | 6L) & ~0x400L, 2L, h);
+  if (memory_log == NULL) {
+    if ((e = _swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), (long)NVME_MEMORY, 4096L, 0L, &log,
+                   &phys)) != NULL) {
+      snprintf(last_why, sizeof last_why, "no memory for its queues: %s", e->errmess);
+      say("NVMe: %s", last_why);
+      return;
+    }
+    memory_log = (void *)(uintptr_t)log;
+    memory_phys = (uint64_t)phys;
+  }
+  {
+    nvme_memory_t m = { memory_log, memory_phys };
+    lock();
+    why = nvme_start(&drive, &platform, &m);
+    unlock();
+  }
+  if (why != NULL) {
+    snprintf(last_why, sizeof last_why, "%s", why);
+    say("%s", why);
+    return;
+  }
+  say("NVMe: %s %s, firmware %s, serial %s: %llu sectors of %u bytes (%llu MB)%s%s",
+      maker(drive.vendor) != NULL ? maker(drive.vendor) : "", drive.model, drive.firmware,
+      drive.serial, (unsigned long long)drive.sectors, (unsigned)drive.sector_size,
+      (unsigned long long)(drive.sectors * drive.sector_size / 1048576u),
+      drive.vwc ? ", write cache" : "", drive.dsm ? ", TRIM" : "");
+  driver.sectors = drive.sectors;
+  driver.sector_size = drive.sector_size;
+  running = true;
+  if ((e = _swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_AddBlock, &driver, &dev)) != NULL) {
+    snprintf(last_why, sizeof last_why, "the block layer refused it: %s", e->errmess);
+    say("NVMe: %s", last_why);
+    running = false;
+    return;
+  }
+  device = (void *)(uintptr_t)dev;
+}
+
+/* --- the module ------------------------------------------------------------------- */
+
+void nvme_service(int service, _kernel_swi_regs *r, void *pw);
+void nvme_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (service == Service_PCIBusReady) {
+    probe();
+    return;
+  }
+  if (service == 0x7E && running) {         /* Service_ShutDown */
+    lock();
+    (void)nvme_flush(&drive);
+    nvme_shutdown(&drive);
+    unlock();
+    say("NVMe: shut down (its cache is on flash)");
+  }
+}
+
+_kernel_oserror *nvme_command(const char *arg, int argc, int cmd_no, void *pw);
+_kernel_oserror *nvme_command(const char *arg, int argc, int cmd_no, void *pw)
+{
+  (void)arg;
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  if (!running) {
+    out("No NVMe drive%s%s", last_why[0] != 0 ? ": " : " (the PCI bus is not up, or has none)",
+        last_why);
+    return NULL;
+  }
+  out("NVMe0: %s%s%s, firmware %s, serial %s (PCI function %u)",
+      maker(drive.vendor) != NULL ? maker(drive.vendor) : "",
+      maker(drive.vendor) != NULL ? " " : "", drive.model, drive.firmware, drive.serial,
+      (unsigned)handle);
+  out("  NVMe %u.%u; %llu sectors of %u bytes, %llu MB", (unsigned)(drive.version >> 16),
+      (unsigned)((drive.version >> 8) & 0xFFu), (unsigned long long)drive.sectors,
+      (unsigned)drive.sector_size,
+      (unsigned long long)(drive.sectors * drive.sector_size / 1048576u));
+  out("  Largest transfer %u KB; write cache %s; TRIM %s; I/O queue of %u",
+      (unsigned)(drive.max_transfer / 1024u), drive.vwc ? "yes" : "no",
+      drive.dsm ? "yes" : "no", drive.io_entries);
+  out("  Commands %llu, failed %llu, timed out %llu%s%s", (unsigned long long)drive.commands,
+      (unsigned long long)drive.errors, (unsigned long long)drive.timeouts,
+      drive.dead ? "; no longer used: " : "", drive.dead ? drive.why : "");
+  return NULL;
+}
+
+_kernel_oserror *nvme_init(const char *tail, int podule, void *pw);
+_kernel_oserror *nvme_init(const char *tail, int podule, void *pw)
+{
+  (void)tail;
+  (void)podule;
+  pw_saved = pw;
+  probe();
+  return NULL;
+}
+
+_kernel_oserror *nvme_final(int fatal, int podule, void *pw);
+_kernel_oserror *nvme_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (device != NULL)
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveBlock, device);
+  device = NULL;
+  if (running) {
+    lock();
+    nvme_shutdown(&drive);
+    unlock();
+  }
+  running = false;
+  if (memory_log != NULL)
+    (void)_swix(PCI_RAMFree, _IN(0), (long)(uintptr_t)memory_log);
+  memory_log = NULL;
+  return NULL;
+}
