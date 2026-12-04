@@ -1,0 +1,233 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Each connection as a DCI 4 point-to-point driver unit, "wg0" to "wg3"
+ * (Doc.Plans.VPN 2.1), the shape of WiFi's c.dci and 5.30's PPP
+ * (Networking.Modem.PPP c.pppmodule): dib_inquire INQ_POINTOPOINT, so the
+ * Internet module claims IP alone and sends with no ARP.  Frames carry
+ * IP (&0800) only; there are no link addresses.
+ *
+ * Transmit never calls the Internet module: it copies the packet onto
+ * the unit's queue and wakes the module's worker, which encrypts and
+ * sends it (c.module), since Transmit may be called with the stack's
+ * lock held (c.if's sending without a sender) and the socket SWIs take
+ * that lock. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dci.h"
+#include "kernel.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "wgmod.h"
+
+#define ETHERTYPE_IP 0x0800u
+
+static _kernel_oserror bad_unit = { DCI4ERRORBLOCK + 0x13, "No such WireGuard unit" };
+static _kernel_oserror in_use   = { DCI4ERRORBLOCK + 0x30, "That frame type is claimed already" };
+static _kernel_oserror too_big  = { DCI4ERRORBLOCK + 0x28, "WireGuard: the packet is too big" };
+static _kernel_oserror bad_swi  = { 0x1E6, "Unknown WireGuard operation" };
+
+void dci_init_unit(conn_t *c, unsigned unit)
+{
+  memset(&c->dib, 0, sizeof c->dib);
+  memset(c->mac, 0, sizeof c->mac);
+  c->dib.dib_swibase = WG_SWI_BASE;
+  c->dib.dib_name = (unsigned char *)"wg";
+  c->dib.dib_unit = unit;
+  c->dib.dib_address = c->mac;
+  c->dib.dib_module = (unsigned char *)"WireGuard";
+  c->dib.dib_location = (unsigned char *)"WireGuard VPN tunnel";
+  c->dib.dib_inquire = INQ_POINTOPOINT | INQ_VIRTUAL | INQ_HASSTATS;
+  c->handler = NULL;
+  c->pushed = NULL;
+  c->queued = 0;
+}
+
+void dci_attach(conn_t *c)
+{
+  if (c->attached)
+    return;
+  c->attached = true;
+  (void)_swix(OS_ServiceCall, _INR(0, 3), &c->dib, (long)Service_DCIDriverStatus,
+              (long)DCIDRIVER_STARTING, (long)DCIVERSION);
+}
+
+void dci_detach(conn_t *c)
+{
+  txpkt_t *p;
+
+  if (!c->attached)
+    return;
+  (void)_swix(OS_ServiceCall, _INR(0, 3), &c->dib, (long)Service_DCIDriverStatus,
+              (long)DCIDRIVER_DYING, (long)DCIVERSION);
+  c->attached = false;
+  c->handler = NULL;
+  p = __atomic_exchange_n(&c->pushed, (txpkt_t *)NULL, __ATOMIC_ACQUIRE);
+  while (p != NULL) {
+    txpkt_t *next = p->next;
+    free(p);
+    p = next;
+  }
+  c->queued = 0;
+}
+
+/* A packet out of the tunnel, to whoever claimed IP: the receive header,
+ * then the packet (the frame after its non-existent link header). */
+void dci_deliver(conn_t *c, const uint8_t *ip, size_t n)
+{
+  RxHdr          rx;
+  dci_buf_t      first, second;
+  dci_handler_t *h = c->handler;
+
+  if (h == NULL)
+    return;
+  memset(&rx, 0, sizeof rx);
+  rx.rx_frame_type = ETHERTYPE_IP;
+  first.next = &second;
+  first.data = &rx;
+  first.length = sizeof rx;
+  second.next = NULL;
+  second.data = (void *)(uintptr_t)ip;
+  second.length = n;
+  c->rx_frames++;
+  c->rx_bytes += n;
+  h(&c->dib, &first, c->handler_pw);
+}
+
+static _kernel_oserror *filter(conn_t *c, _kernel_swi_regs *r)
+{
+  unsigned flags = (unsigned)r->r[0];
+  unsigned level = GET_FRAMELEVEL(r->r[2]), type = GET_FRAMETYPE(r->r[2]);
+
+  if (level != FRMLVL_E2SPECIFIC || type != ETHERTYPE_IP)
+    return NULL;                          /* ARP and the rest: nothing ever comes */
+  if ((flags & FILTER_RELEASE) != 0) {
+    if (c->handler_pw == (void *)r->r[5])
+      c->handler = NULL;
+    return NULL;
+  }
+  if (c->handler != NULL)
+    return &in_use;
+  c->handler_pw = (void *)r->r[5];
+  __atomic_store_n(&c->handler, (dci_handler_t *)r->r[6], __ATOMIC_RELEASE);
+  return NULL;
+}
+
+static _kernel_oserror *transmit(conn_t *c, _kernel_swi_regs *r)
+{
+  txpkt_t         *p, *top;
+  size_t           len = 0;
+  const dci_buf_t *b;
+
+  if ((unsigned)r->r[2] != ETHERTYPE_IP)
+    return NULL;
+  for (b = (const dci_buf_t *)r->r[3]; b != NULL; b = b->next)
+    len += b->length;
+  if (len > WG_MAX_PACKET)
+    return &too_big;
+  if (c->state != CS_UP || __atomic_load_n(&c->queued, __ATOMIC_RELAXED) >= WG_TXQ_MAX ||
+      (p = malloc(sizeof *p)) == NULL) {
+    c->tx_dropped++;
+    return NULL;                          /* dropped, as a full queue drops (IF_DROP) */
+  }
+  len = 0;
+  for (b = (const dci_buf_t *)r->r[3]; b != NULL; b = b->next) {
+    memcpy(p->data + len, b->data, b->length);
+    len += b->length;
+  }
+  p->len = (uint16_t)len;
+  __atomic_add_fetch(&c->queued, 1u, __ATOMIC_RELAXED);
+  top = __atomic_load_n(&c->pushed, __ATOMIC_RELAXED);
+  do
+    p->next = top;
+  while (!__atomic_compare_exchange_n(&c->pushed, &top, p, true, __ATOMIC_RELEASE,
+                                      __ATOMIC_RELAXED));
+  wgm_wake();
+  return NULL;
+}
+
+_kernel_oserror *dci_swi(int offset, _kernel_swi_regs *r)
+{
+  conn_t *c;
+
+  if (offset == DCI4Version) {
+    r->r[1] = DCIVERSION;
+    return NULL;
+  }
+  if (offset > DCI4MulticastRequest)
+    return &bad_swi;
+  if (r->r[1] < 0 || r->r[1] >= WG_UNITS || conns[r->r[1]].state == CS_FREE)
+    return &bad_unit;
+  c = &conns[r->r[1]];
+  switch (offset) {
+  case DCI4Inquire:
+    r->r[2] = c->dib.dib_inquire;
+    return NULL;
+  case DCI4GetNetworkMTU:
+    r->r[2] = c->mtu;
+    return NULL;
+  case DCI4SetNetworkMTU:
+    if (r->r[2] < 576 || r->r[2] > (long)WG_MTU + 60)
+      return &too_big;
+    c->mtu = (unsigned)r->r[2];
+    return NULL;
+  case DCI4Transmit:
+    return transmit(c, r);
+  case DCI4Filter:
+    return filter(c, r);
+  case DCI4Stats:
+    if ((r->r[0] & 1) == 0)
+      memset((void *)r->r[2], 0xFF, sizeof(dci_stats_t));
+    else {
+      dci_stats_t *s = (dci_stats_t *)r->r[2];
+      memset(s, 0, sizeof *s);
+      s->st_interface_type = 0;           /* none of DCI 4's media */
+      s->st_link_status = c->state == CS_UP ? 3u : 0u;
+      s->st_tx_frames = c->tx_frames;
+      s->st_tx_bytes = (unsigned)c->tx_bytes;
+      s->st_tx_general_errors = c->tx_dropped;
+      s->st_rx_frames = c->rx_frames;
+      s->st_rx_bytes = (unsigned)c->rx_bytes;
+    }
+    return NULL;
+  case DCI4MulticastRequest:
+    return NULL;
+  default:
+    return &bad_swi;
+  }
+}
+
+/* Service_EnumerateNetworkDrivers: a chaindib for each attached unit. */
+void dci_enumerate(_kernel_swi_regs *r)
+{
+  for (unsigned i = 0; i < WG_UNITS; i++) {
+    chaindib_t *c = NULL;
+    if (!conns[i].attached)
+      continue;
+    if (_swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6L, (long)sizeof *c, &c) != NULL || c == NULL)
+      return;
+    c->chd_next = (chaindib_t *)r->r[0];
+    c->chd_dib = &conns[i].dib;
+    r->r[0] = (long)c;
+  }
+}

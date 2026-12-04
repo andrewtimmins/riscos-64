@@ -1,0 +1,1060 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The WireGuard module (Doc.Plans.VPN 2.2): its commands and SWIs, and the
+ * worker that does the work.
+ *
+ * Who does what.  A command or SWI only reads the .conf file and fills in
+ * a free connection (conns, one for each unit, wg0 to wg3), or asks for
+ * one to go down; everything else is the worker's (OS_Worker, "Wire-
+ * Guard"), which runs with no task and so as root: the UDP socket, the
+ * Resolver, the interface's address and routes (Socket_Ioctl SIOCSIFADDR,
+ * SIOCAIFRT and the rest, which want an administrator's socket),
+ * Inet$Resolvers, and the protocol (c.noise).  Anyone may connect a VPN,
+ * as anyone may join a Wi-Fi network (Doc.Plans.Network 5); the file is
+ * the person's own.  The worker is woken by Transmit (c.dci), by the
+ * Internet event for its sockets (EventV, Event_Internet SocketAsync), and
+ * by a ticker every 5 cs for the timers.
+ *
+ * Bring-up: the socket bound to ListenPort (or any), the protocol made
+ * from the file, the unit attached (Service_DCIDriverStatus), the first
+ * Address set on it, a route out of it for each AllowedIPs entry
+ * (0.0.0.0/0 as 0.0.0.0/1 and 128.0.0.0/1, with a host route to the
+ * endpoint through the gateway the default route used, so the default
+ * route itself, and every network on a cable, are left as they were:
+ * ej0 is the lifeline), and DNS as Inet$Resolvers, with Inet$Resolvers-
+ * Fixed so DHCP leaves it be.  Bring-down puts every one of those back. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+
+#include "inetstat.h"
+#include "mbedtls_riscos64.h"
+#include "WireGuardHdr.h"
+#include "wgmod.h"
+
+#define Socket_Creat      0x41200
+#define Socket_Bind       0x41201
+#define Socket_Recvfrom   0x41206
+#define Socket_Sendto     0x41209
+#define Socket_Close      0x41210
+#define Socket_Ioctl      0x41212
+#define Socket_Sysctl     0x4121A
+#define Resolver_GetHost  0x46001
+#define AF_INET           2
+#define SOCK_DGRAM        2
+#define FIONBIO           0x8004667EL      /* Internet h.inet IOCC(IOC_IN, 'f', 126, 4) */
+#define FIOASYNC          0x8004667DL      /* IOCC(IOC_IN, 'f', 125, 4) */
+#define SIOCSIFADDR       0x8020690CL      /* IOCC(IOC_IN, 'i', 12, 32) */
+#define SIOCSIFNETMASK    0x80206916L      /* IOCC(IOC_IN, 'i', 22, 32) */
+#define SIOCADDRT         0x8040720AL      /* IOCC(IOC_IN, 'r', 10, 64) */
+#define SIOCDELRT         0x8040720BL
+#define SIOCAIFRT         0x8018720CL      /* IOCC(IOC_IN, 'r', 12, 24): ours */
+#define SIOCDIFRT         0x8018720DL
+#define RTF_UP            0x1
+#define RTF_GATEWAY       0x2
+#define RTF_HOST          0x4
+#define EINPROGRESS       36
+#define EventV            16
+#define Event_Internet    19
+#define SocketAsync       1
+#define EXISTS_ROUTE      (0x20E00 + 17)   /* EEXIST: the interface's own network */
+
+conn_t conns[WG_UNITS];
+void  *wgm_pw;
+
+static unsigned long worker;
+static volatile int  stopping;
+
+typedef struct {
+  uint8_t  len, family;
+  uint16_t port;                           /* network order */
+  uint32_t addr;                           /* network order */
+  uint8_t  zero[8];
+} sin_t;
+
+typedef struct {
+  char  name[16];
+  sin_t addr;
+} ifreq_t;
+
+typedef struct {
+  unsigned long hash;
+  sin_t         dst, gateway;
+  short         flags, refcnt;
+  unsigned long use;
+  void         *ifp;
+} ortentry_t;
+
+typedef struct {
+  char     ifname[16];
+  uint32_t dst, mask;                      /* network order */
+} ifroute_t;
+
+static uint32_t swap32(uint32_t x)
+{
+  return x << 24 | (x & 0xFF00u) << 8 | (x >> 8 & 0xFF00u) | x >> 24;
+}
+
+static sin_t sin_of(uint32_t addr, uint16_t port)
+{
+  sin_t s;
+
+  memset(&s, 0, sizeof s);
+  s.len = 16;
+  s.family = AF_INET;
+  s.port = (uint16_t)(port << 8 | port >> 8);
+  s.addr = swap32(addr);
+  return s;
+}
+
+static char *dotted(uint32_t a, char *buf)
+{
+  sprintf(buf, "%u.%u.%u.%u", a >> 24, a >> 16 & 255, a >> 8 & 255, a & 255);
+  return buf;
+}
+
+static unsigned long now_cs(void)
+{
+  uint64_t ns = 0;
+
+  (void)_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 1L, &ns);
+  return (unsigned long)(ns / 10000000u);
+}
+
+/* The serial log (OS_ReadSysInfo 11's output routine), as the Internet
+ * module's inet_log: boot shows everything. */
+void wgm_say(const char *fmt, ...)
+{
+  static void (*put)(long c);
+  char    line[200];
+  va_list a;
+
+  va_start(a, fmt);
+  vsnprintf(line, sizeof line, fmt, a);
+  va_end(a);
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+static void print(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void print(const char *fmt, ...)
+{
+  char    line[256];
+  va_list a;
+
+  va_start(a, fmt);
+  vsnprintf(line, sizeof line, fmt, a);
+  va_end(a);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+void wgm_wake(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+/* --- what the protocol needs (wg_ops_t) ------------------------------------- */
+
+static void op_send(void *ctx, uint32_t addr, uint16_t port, const uint8_t *p, size_t n)
+{
+  conn_t *c = ctx;
+  sin_t   to = sin_of(addr, port);
+
+  if (c->sock >= 0)
+    (void)_swix(Socket_Sendto, _INR(0, 5), (long)c->sock, p, (long)n, 0L, &to, 16L);
+  c->tx_frames++;
+}
+
+static void op_deliver(void *ctx, const uint8_t *p, size_t n)
+{
+  dci_deliver(ctx, p, n);
+}
+
+static uint64_t op_now(void *ctx)
+{
+  uint64_t ns = 0;
+
+  (void)ctx;
+  (void)_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 1L, &ns);
+  return ns;
+}
+
+static uint64_t op_unix(void *ctx)
+{
+  uint64_t ns = 0;
+
+  (void)ctx;
+  (void)_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 0L, &ns);
+  return ns;
+}
+
+static bool op_random(void *ctx, uint8_t *p, size_t n)
+{
+  (void)ctx;
+  return mbedtls_riscos64_random(p, n);
+}
+
+static void op_log(void *ctx, const char *line)
+{
+  conn_t *c = ctx;
+
+  wgm_say("%s (%s, wg%u)", line, c->name, c->dib.dib_unit);
+}
+
+static const wg_ops_t ops = { op_send, op_deliver, op_now, op_unix, op_random, op_log };
+
+/* --- the stack, from the worker ---------------------------------------------- */
+
+static _kernel_oserror *ioctl(conn_t *c, long cmd, void *arg)
+{
+  return _swix(Socket_Ioctl, _INR(0, 2), (long)c->sock, cmd, arg);
+}
+
+static void ifname(conn_t *c, char out[16])
+{
+  memset(out, 0, 16);
+  snprintf(out, 16, "wg%u", c->dib.dib_unit);
+}
+
+static void route_if(conn_t *c, uint32_t dst, uint32_t mask, bool add)
+{
+  ifroute_t        r;
+  _kernel_oserror *e;
+  char             a[16], m[16];
+
+  memset(&r, 0, sizeof r);
+  ifname(c, r.ifname);
+  r.dst = swap32(dst);
+  r.mask = swap32(mask);
+  e = ioctl(c, add ? SIOCAIFRT : SIOCDIFRT, &r);
+  if (add && e == NULL && c->nroutes < sizeof c->routes / sizeof c->routes[0]) {
+    c->routes[c->nroutes].dst = dst;
+    c->routes[c->nroutes].mask = mask;
+    c->routes[c->nroutes].gw = false;
+    c->nroutes++;
+  }
+  if (add && e != NULL && e->errnum != EXISTS_ROUTE)
+    wgm_say("WireGuard: wg%u: route %s/%s not added: %s", c->dib.dib_unit, dotted(dst, a),
+            dotted(mask, m), e->errmess);
+}
+
+/* The gateway the default route uses now (Socket_Sysctl 102), 0 if none. */
+static uint32_t default_gateway(void)
+{
+  static inetstat_route_t r[32];
+  int    mib[4] = { INETSTAT_CTL_NET, INETSTAT_PF_INET, 0, INETCTL_ROUTES };
+  size_t size = sizeof r;
+
+  if (_swix(Socket_Sysctl, _INR(0, 5), mib, 4L, r, &size, 0L, 0L) != NULL)
+    return 0;
+  for (size_t i = 0; i < size / sizeof r[0] && i < 32; i++)
+    if (r[i].mask == 0 && r[i].dst == 0 && (r[i].flags & RTF_GATEWAY) != 0 &&
+        strncmp(r[i].ifname, "wg", 2) != 0)
+      return r[i].gateway;
+  return 0;
+}
+
+static void host_route_via(conn_t *c, uint32_t dst, uint32_t gw)
+{
+  ortentry_t       rt;
+  _kernel_oserror *e;
+  char             a[16], b[16];
+
+  memset(&rt, 0, sizeof rt);
+  rt.dst = sin_of(dst, 0);
+  rt.gateway = sin_of(gw, 0);
+  rt.flags = RTF_UP | RTF_GATEWAY | RTF_HOST;
+  e = ioctl(c, SIOCADDRT, &rt);
+  if (e == NULL && c->nroutes < sizeof c->routes / sizeof c->routes[0]) {
+    c->routes[c->nroutes].dst = dst;
+    c->routes[c->nroutes].mask = 0xFFFFFFFFu;
+    c->routes[c->nroutes].gw = true;
+    c->nroutes++;
+    wgm_say("WireGuard: wg%u: the endpoint %s stays reached through %s", c->dib.dib_unit,
+            dotted(dst, a), dotted(gw, b));
+  }
+}
+
+static void readvar(const char *name, char *to, size_t size)
+{
+  long len = 0;
+
+  to[0] = '\0';
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), name, to, (long)size - 1, 0L, 0L, &len) != NULL)
+    len = 0;
+  to[len < 0 ? 0 : len] = '\0';
+}
+
+static void setvar(const char *name, const char *value)
+{
+  if (value == NULL || value[0] == '\0')
+    (void)_swix(OS_SetVarVal, _INR(0, 4), name, NULL, -1L, 0L, 0L);
+  else
+    (void)_swix(OS_SetVarVal, _INR(0, 4), name, value, (long)strlen(value), 0L, 0L);
+}
+
+static void set_dns(conn_t *c)
+{
+  char list[128] = "", a[16];
+
+  if (c->conf.ndns == 0)
+    return;
+  readvar("Inet$Resolvers", c->old_resolvers, sizeof c->old_resolvers);
+  readvar("Inet$ResolversFixed", c->old_fixed, sizeof c->old_fixed);
+  for (unsigned i = 0; i < c->conf.ndns; i++) {
+    if (i > 0)
+      strcat(list, " ");
+    strcat(list, dotted(c->conf.dns[i], a));
+  }
+  setvar("Inet$Resolvers", list);
+  setvar("Inet$ResolversFixed", "WireGuard");
+  c->dns_set = true;
+  wgm_say("WireGuard: wg%u: name servers %s while it is up", c->dib.dib_unit, list);
+}
+
+static void restore_dns(conn_t *c)
+{
+  if (!c->dns_set)
+    return;
+  setvar("Inet$Resolvers", c->old_resolvers);
+  setvar("Inet$ResolversFixed", c->old_fixed);
+  c->dns_set = false;
+}
+
+/* The peer's endpoint, if its name is a dotted quad: true if done. */
+static bool endpoint_literal(wg_peer_t *p, const char *ep)
+{
+  char        host[96];
+  const char *colon = strrchr(ep, ':');
+  uint32_t    a;
+
+  if (colon == NULL || (size_t)(colon - ep) >= sizeof host)
+    return false;
+  memcpy(host, ep, (size_t)(colon - ep));
+  host[colon - ep] = '\0';
+  if (host[0] == '[' || !wg_parse_addr(host, &a))
+    return false;
+  p->ep_addr = a;
+  p->ep_port = (uint16_t)atoi(colon + 1);
+  return true;
+}
+
+/* The Resolver for endpoint i (a name): true once it has answered (or
+ * failed: then error is set). */
+static bool resolve(conn_t *c, unsigned i)
+{
+  struct hostent_ {
+    char  *h_name;
+    char **h_aliases;
+    int    h_addrtype, h_length;
+    char **h_addr_list;
+  }          *h = NULL;
+  char        host[96];
+  const char *ep = c->conf.peers[i].endpoint;
+  const char *colon = strrchr(ep, ':');
+  long        status = 0;
+
+  memcpy(host, ep, (size_t)(colon - ep));
+  host[colon - ep] = '\0';
+  if (_swix(Resolver_GetHost, _IN(0) | _OUTR(0, 1), host, &status, &h) != NULL || status < 0) {
+    snprintf(c->error, sizeof c->error, "%s could not be looked up", host);
+    return true;
+  }
+  if (status == EINPROGRESS || h == NULL) {
+    if (now_cs() - c->resolve_began > 1500) {
+      snprintf(c->error, sizeof c->error, "%s could not be looked up (no answer)", host);
+      return true;
+    }
+    return false;
+  }
+  if (h->h_addr_list != NULL && h->h_addr_list[0] != NULL) {
+    const uint8_t *b = (const uint8_t *)h->h_addr_list[0];
+    c->dev.peers[i].ep_addr = (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+    c->dev.peers[i].ep_port = (uint16_t)atoi(colon + 1);
+    wgm_say("WireGuard: wg%u: %s is %u.%u.%u.%u", c->dib.dib_unit, host, b[0], b[1], b[2], b[3]);
+  }
+  return true;
+}
+
+static bool wants_everything(const conn_t *c, unsigned i)
+{
+  for (unsigned k = 0; k < c->conf.peers[i].nallowed; k++)
+    if (c->conf.peers[i].allowed[k].mask == 0)
+      return true;
+  return false;
+}
+
+/* The routes for peer i, once its endpoint is known. */
+static void peer_routes(conn_t *c, unsigned i)
+{
+  const wg_conf_peer_t *p = &c->conf.peers[i];
+
+  if (wants_everything(c, i) && c->dev.peers[i].ep_addr != 0) {
+    uint32_t gw = default_gateway();
+    if (gw != 0)
+      host_route_via(c, c->dev.peers[i].ep_addr, gw);
+  }
+  for (unsigned k = 0; k < p->nallowed; k++) {
+    if (p->allowed[k].mask == 0) {
+      route_if(c, 0x00000000u, 0x80000000u, true);
+      route_if(c, 0x80000000u, 0x80000000u, true);
+    } else
+      route_if(c, p->allowed[k].addr, p->allowed[k].mask, true);
+  }
+}
+
+static void bring_down(conn_t *c)
+{
+  for (unsigned i = c->nroutes; i-- > 0;) {
+    if (c->routes[i].gw) {
+      ortentry_t rt;
+      memset(&rt, 0, sizeof rt);
+      rt.dst = sin_of(c->routes[i].dst, 0);
+      rt.flags = RTF_UP | RTF_GATEWAY | RTF_HOST;
+      (void)ioctl(c, SIOCDELRT, &rt);
+    } else
+      route_if(c, c->routes[i].dst, c->routes[i].mask, false);
+  }
+  c->nroutes = 0;
+  restore_dns(c);
+  dci_detach(c);
+  if (c->sock >= 0)
+    (void)_swix(Socket_Close, _IN(0), (long)c->sock);
+  c->sock = -1;
+  wg_dev_clear(&c->dev);
+  wgm_say("WireGuard: wg%u (%s) is down", c->dib.dib_unit, c->name);
+  memset(&c->conf, 0, sizeof c->conf);
+  __atomic_store_n(&c->state, CS_FREE, __ATOMIC_RELEASE);
+}
+
+static void fail(conn_t *c, const char *what, const _kernel_oserror *e)
+{
+  snprintf(c->error, sizeof c->error, "%s%s%s", what, e != NULL ? ": " : "",
+           e != NULL ? e->errmess : "");
+  wgm_say("WireGuard: wg%u (%s) could not start: %s", c->dib.dib_unit, c->name, c->error);
+  bring_down(c);
+}
+
+static void bring_up(conn_t *c)
+{
+  _kernel_oserror *e;
+  long             s = -1, one = 1;
+  sin_t            me = sin_of(0, (uint16_t)c->conf.port);
+  ifreq_t          ifr;
+  char             a[16];
+
+  c->sock = -1;
+  c->nroutes = 0;
+  c->dns_set = false;
+  if ((e = _swix(Socket_Creat, _INR(0, 2) | _OUT(0), (long)AF_INET, (long)SOCK_DGRAM, 0L, &s)) != NULL)
+    return fail(c, "no socket", e);
+  c->sock = (int)s;
+  if ((e = _swix(Socket_Bind, _INR(0, 2), s, &me, 16L)) != NULL)
+    return fail(c, "the listening port is in use", e);
+  (void)ioctl(c, FIONBIO, &one);
+  (void)ioctl(c, FIOASYNC, &one);
+  wg_dev_init(&c->dev, c->conf.priv, &ops, c);
+  for (unsigned i = 0; i < c->conf.npeers; i++) {
+    const wg_conf_peer_t *cp = &c->conf.peers[i];
+    wg_peer_t            *p = wg_peer_add(&c->dev, cp->pub, cp->have_psk ? cp->psk : NULL);
+    if (p == NULL)
+      break;
+    memcpy(p->allowed, cp->allowed, sizeof p->allowed);
+    p->nallowed = cp->nallowed;
+    p->keepalive = cp->keepalive;
+    if (cp->endpoint[0] != '\0')
+      (void)endpoint_literal(p, cp->endpoint);
+  }
+  dci_attach(c);
+  if (c->conf.naddr > 0) {
+    memset(&ifr, 0, sizeof ifr);
+    ifname(c, ifr.name);
+    ifr.addr = sin_of(c->conf.addr[0].addr, 0);
+    if ((e = ioctl(c, SIOCSIFADDR, &ifr)) != NULL)
+      return fail(c, "the address could not be set", e);
+    ifr.addr = sin_of(c->conf.addr[0].mask, 0);
+    (void)ioctl(c, SIOCSIFNETMASK, &ifr);
+  }
+  set_dns(c);
+  c->resolve_peer = 0;
+  c->resolve_began = now_cs();
+  c->up_since = now_cs();
+  wgm_say("WireGuard: wg%u (%s) is up: %s, port %u, %u peer%s", c->dib.dib_unit, c->name,
+          c->conf.naddr > 0 ? dotted(c->conf.addr[0].addr, a) : "no address", c->conf.port,
+          c->conf.npeers, c->conf.npeers == 1 ? "" : "s");
+  __atomic_store_n(&c->state, CS_RESOLVING, __ATOMIC_RELEASE);
+}
+
+/* Endpoints by name, one at a time; each peer's routes once it is known. */
+static void resolving(conn_t *c)
+{
+  while (c->resolve_peer < c->conf.npeers) {
+    unsigned i = c->resolve_peer;
+    if (c->conf.peers[i].endpoint[0] != '\0' && c->dev.peers[i].ep_addr == 0 && c->error[0] == '\0' &&
+        !resolve(c, i))
+      return;
+    peer_routes(c, i);
+    c->resolve_peer++;
+    c->resolve_began = now_cs();
+  }
+  __atomic_store_n(&c->state, CS_UP, __ATOMIC_RELEASE);
+}
+
+static void run(conn_t *c)
+{
+  txpkt_t *p, *in_order = NULL;
+
+  /* What the stack sent, in order. */
+  p = __atomic_exchange_n(&c->pushed, (txpkt_t *)NULL, __ATOMIC_ACQUIRE);
+  while (p != NULL) {
+    txpkt_t *next = p->next;
+    p->next = in_order;
+    in_order = p;
+    p = next;
+  }
+  while (in_order != NULL) {
+    txpkt_t *next = in_order->next;
+    __atomic_sub_fetch(&c->queued, 1u, __ATOMIC_RELAXED);
+    c->tx_bytes += in_order->len;
+    wg_tx(&c->dev, in_order->data, in_order->len);
+    free(in_order);
+    in_order = next;
+  }
+  /* What came. */
+  for (unsigned n = 0; n < 256 && c->sock >= 0; n++) {
+    static uint8_t buf[2048];
+    sin_t          from;
+    long           fromlen = 16, got = 0;
+    if (_swix(Socket_Recvfrom, _INR(0, 5) | _OUT(0), (long)c->sock, buf, (long)sizeof buf, 0L,
+              &from, &fromlen, &got) != NULL || got <= 0)
+      break;
+    wg_rx(&c->dev, swap32(from.addr), (uint16_t)(from.port << 8 | from.port >> 8), buf, (size_t)got);
+  }
+  wg_timers(&c->dev);
+}
+
+/* The worker: each connection as its state says. */
+_kernel_oserror *wgm_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  for (unsigned i = 0; i < WG_UNITS && !stopping; i++) {
+    conn_t *c = &conns[i];
+    switch (__atomic_load_n(&c->state, __ATOMIC_ACQUIRE)) {
+    case CS_STARTING:
+      bring_up(c);
+      break;
+    case CS_RESOLVING:
+      if (c->want_down)
+        bring_down(c);
+      else {
+        run(c);
+        resolving(c);
+      }
+      break;
+    case CS_UP:
+      if (c->want_down)
+        bring_down(c);
+      else
+        run(c);
+      break;
+    default:
+      break;
+    }
+  }
+  return NULL;
+}
+
+_kernel_oserror *wgm_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  for (unsigned i = 0; i < WG_UNITS; i++)
+    if (conns[i].state != CS_FREE) {
+      wgm_wake();
+      break;
+    }
+  return NULL;
+}
+
+/* EventV: Event_Internet SocketAsync on one of our sockets wakes the worker. */
+int wgm_event(_kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (r->r[0] != Event_Internet || r->r[1] != SocketAsync)
+    return 1;
+  for (unsigned i = 0; i < WG_UNITS; i++)
+    if (conns[i].state != CS_FREE && conns[i].sock >= 0 && conns[i].sock == r->r[2]) {
+      wgm_wake();
+      return 0;
+    }
+  return 1;
+}
+
+/* --- files --------------------------------------------------------------- */
+
+static _kernel_oserror err_nofile = { 0x82600, "WireGuard: no such connection or file" };
+static _kernel_oserror err_bad    = { 0x82601, "" };
+static _kernel_oserror err_full   = { 0x82602, "WireGuard: four connections are up already" };
+static _kernel_oserror err_up     = { 0x82603, "WireGuard: that connection is up already" };
+static _kernel_oserror err_notup  = { 0x82604, "WireGuard: that connection is not up" };
+static _kernel_oserror err_name   = { 0x82605, "WireGuard: a connection's name is letters, digits, - and _" };
+
+/* A connection's file: a full name (with '.', ':' or '$') as it is, else
+ * Choices:Network.VPN.<name>. */
+static void file_for(const char *name, char *out, size_t size)
+{
+  if (strpbrk(name, ".:$<") != NULL)
+    snprintf(out, size, "%s", name);
+  else
+    snprintf(out, size, "Choices:Network.VPN.%s", name);
+}
+
+/* The leaf of a file name, less any /conf, as a connection's name. */
+static void name_from(const char *file, char *out, size_t size)
+{
+  const char *leaf = file;
+
+  for (const char *p = file; *p != '\0'; p++)
+    if (*p == '.' || *p == ':')
+      leaf = p + 1;
+  snprintf(out, size, "%s", leaf);
+  {
+    char *slash = strchr(out, '/');
+    if (slash != NULL)
+      *slash = '\0';
+  }
+}
+
+static bool good_name(const char *n)
+{
+  if (n[0] == '\0' || strlen(n) > 30)
+    return false;
+  for (const char *p = n; *p != '\0'; p++)
+    if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') ||
+          *p == '-' || *p == '_'))
+      return false;
+  return true;
+}
+
+/* The whole file into a new block, NUL-terminated. */
+static char *load(const char *file, _kernel_oserror **e)
+{
+  long  type = 0, len = 0;
+  char *text;
+
+  *e = _swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, file, &type, &len);
+  if (*e != NULL)
+    return NULL;
+  if (type != 1 || len <= 0 || len > 65536) {
+    *e = &err_nofile;
+    return NULL;
+  }
+  if ((text = malloc((size_t)len + 1)) == NULL)
+    return NULL;
+  if ((*e = _swix(OS_File, _INR(0, 3), 16L, file, text, 0L)) != NULL) {
+    free(text);
+    return NULL;
+  }
+  text[len] = '\0';
+  return text;
+}
+
+static _kernel_oserror *parse_file(const char *file, wg_conf_t *conf)
+{
+  _kernel_oserror *e = NULL;
+  char            *text = load(file, &e);
+  const char      *why;
+  unsigned         line;
+
+  if (text == NULL)
+    return e != NULL ? e : &err_nofile;
+  why = wg_conf_parse(conf, text, &line);
+  free(text);
+  if (why == NULL)
+    return NULL;
+  if (line != 0)
+    snprintf(err_bad.errmess, sizeof err_bad.errmess, "WireGuard: %s, line %u: %s", file, line, why);
+  else
+    snprintf(err_bad.errmess, sizeof err_bad.errmess, "WireGuard: %s: %s", file, why);
+  return &err_bad;
+}
+
+static conn_t *by_name(const char *name)
+{
+  for (unsigned i = 0; i < WG_UNITS; i++)
+    if (conns[i].state != CS_FREE && strcasecmp(conns[i].name, name) == 0)
+      return &conns[i];
+  return NULL;
+}
+
+/* WireGuard_Connect's and *WGUp's work: the file read and a unit given. */
+static _kernel_oserror *connect(const char *what, long *unit)
+{
+  char             file[256], name[32];
+  conn_t          *c = NULL;
+  _kernel_oserror *e;
+  static wg_conf_t conf;                  /* read before a unit is taken */
+
+  file_for(what, file, sizeof file);
+  name_from(what, name, sizeof name);
+  if (by_name(name) != NULL)
+    return &err_up;
+  if ((e = parse_file(file, &conf)) != NULL)
+    return e;
+  /* A free unit taken (held as stopping, which the worker passes by,
+   * while it is filled in). */
+  for (unsigned i = 0; i < WG_UNITS && c == NULL; i++) {
+    int free_state = CS_FREE;
+    if (__atomic_compare_exchange_n(&conns[i].state, &free_state, CS_STOPPING, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      c = &conns[i];
+  }
+  if (c == NULL)
+    return &err_full;
+  memset((uint8_t *)c + sizeof c->state, 0, sizeof *c - sizeof c->state);
+  c->sock = -1;
+  c->conf = conf;
+  c->mtu = conf.mtu != 0 ? conf.mtu : WG_MTU;
+  snprintf(c->name, sizeof c->name, "%s", name);
+  dci_init_unit(c, (unsigned)(c - conns));
+  *unit = c - conns;
+  __atomic_store_n(&c->state, CS_STARTING, __ATOMIC_RELEASE);
+  wgm_wake();
+  return NULL;
+}
+
+static _kernel_oserror *disconnect(const char *name)
+{
+  bool any = false;
+
+  for (unsigned i = 0; i < WG_UNITS; i++) {
+    conn_t *c = &conns[i];
+    if (c->state == CS_FREE || (name != NULL && name[0] != '\0' && strcasecmp(c->name, name) != 0))
+      continue;
+    c->want_down = true;
+    any = true;
+  }
+  if (!any && name != NULL && name[0] != '\0')
+    return &err_notup;
+  wgm_wake();
+  return NULL;
+}
+
+static _kernel_oserror *import(const char *file, const char *given)
+{
+  char             name[32], to[256];
+  wg_conf_t       *conf = malloc(sizeof *conf);
+  _kernel_oserror *e;
+  char            *text;
+
+  if (conf == NULL)
+    return NULL;
+  e = parse_file(file, conf);
+  free(conf);
+  if (e != NULL)
+    return e;
+  if (given != NULL && given[0] != '\0')
+    snprintf(name, sizeof name, "%s", given);
+  else
+    name_from(file, name, sizeof name);
+  if (!good_name(name))
+    return &err_name;
+  if ((text = load(file, &e)) == NULL)
+    return e;
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, "<Choices$Write>.Network", 0L);
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, "<Choices$Write>.Network.VPN", 0L);
+  snprintf(to, sizeof to, "<Choices$Write>.Network.VPN.%s", name);
+  e = _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, to, 0xFFFL, text, text + strlen(text));
+  free(text);
+  if (e != NULL)
+    return e;
+  /* Owner read and write only: the file holds the private key. */
+  (void)_swix(OS_File, _INR(0, 1) | _IN(5), 4L, to, 3L);
+  print("WireGuard: kept as connection \"%s\" (%s); *WGUp %s connects it", name, to, name);
+  return NULL;
+}
+
+/* --- *WGShow --------------------------------------------------------------- */
+
+static void show(const conn_t *c)
+{
+  static const char *states[] = { "down", "starting", "looking up the endpoint", "up", "stopping" };
+  char     k[45], a[16], m[16];
+  uint64_t now = op_now(NULL);
+
+  print("interface: wg%u (%s), %s", c->dib.dib_unit, c->name, states[c->state]);
+  wg_key_to_base64(k, c->dev.pub);
+  print("  public key: %s", k);
+  print("  listening port: %u", c->conf.port);
+  if (c->conf.naddr > 0)
+    print("  address: %s/%s", dotted(c->conf.addr[0].addr, a), dotted(c->conf.addr[0].mask, m));
+  if (c->error[0] != '\0')
+    print("  problem: %s", c->error);
+  for (unsigned i = 0; i < WG_PEERS; i++) {
+    const wg_peer_t *p = &c->dev.peers[i];
+    char             list[200] = "";
+    if (!p->used)
+      continue;
+    wg_key_to_base64(k, p->pub);
+    print("peer: %s", k);
+    if (p->ep_addr != 0)
+      print("  endpoint: %s:%u", dotted(p->ep_addr, a), p->ep_port);
+    for (unsigned n = 0; n < p->nallowed; n++) {
+      unsigned bits = 0;
+      for (uint32_t mm = p->allowed[n].mask; mm != 0; mm <<= 1)
+        bits++;
+      snprintf(list + strlen(list), sizeof list - strlen(list), "%s%s/%u", n > 0 ? ", " : "",
+               dotted(p->allowed[n].addr, a), bits);
+    }
+    print("  allowed ips: %s", list);
+    if (p->handshake_ns != 0)
+      print("  latest handshake: %llu seconds ago",
+            (unsigned long long)((now - p->handshake_ns) / 1000000000ull));
+    else
+      print("  latest handshake: none yet");
+    print("  transfer: %llu B received, %llu B sent", (unsigned long long)p->rx_bytes,
+          (unsigned long long)p->tx_bytes);
+    if (p->keepalive != 0)
+      print("  persistent keepalive: every %u seconds", p->keepalive);
+  }
+}
+
+static _kernel_oserror *genkey(void)
+{
+  uint8_t priv[32], pub[32];
+  char    a[45], b[45];
+
+  if (!mbedtls_riscos64_random(priv, 32))
+    return &err_bad;
+  wg_clamp(priv);
+  wg_x25519_public(pub, priv);
+  wg_key_to_base64(a, priv);
+  wg_key_to_base64(b, pub);
+  print("PrivateKey = %s", a);
+  print("PublicKey  = %s", b);
+  memset(priv, 0, sizeof priv);
+  memset(a, 0, sizeof a);
+  return NULL;
+}
+
+/* --- the module's entries ----------------------------------------------------- */
+
+_kernel_oserror *wgm_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  char w[2][256] = { "", "" };
+  int  n = 0;
+
+  (void)argc;
+  (void)pw;
+  /* Up to two words, a quoted one with spaces kept. */
+  while (*args != '\0' && *args >= ' ' && n < 2) {
+    size_t at = 0;
+    bool   q = false;
+    while (*args == ' ')
+      args++;
+    if (*args < ' ')
+      break;
+    if (*args == '"') {
+      q = true;
+      args++;
+    }
+    while (*args >= ' ' && (q ? *args != '"' : *args != ' ') && at < 255)
+      w[n][at++] = *args++;
+    if (q && *args == '"')
+      args++;
+    w[n++][at] = '\0';
+  }
+  switch (cmd_no) {
+  case CMD_WGUp: {
+    long             unit = 0;
+    _kernel_oserror *e = connect(w[0], &unit);
+    if (e != NULL)
+      return e;
+    print("WireGuard: connecting as wg%ld; *WGShow says how it goes", unit);
+    return NULL;
+  }
+  case CMD_WGDown:
+    return disconnect(n > 0 ? w[0] : NULL);
+  case CMD_WGShow: {
+    bool any = false;
+    for (unsigned i = 0; i < WG_UNITS; i++)
+      if (conns[i].state != CS_FREE && (n == 0 || strcasecmp(conns[i].name, w[0]) == 0)) {
+        show(&conns[i]);
+        any = true;
+      }
+    if (!any)
+      print("No WireGuard connection is up.");
+    return NULL;
+  }
+  case CMD_WGImport:
+    return import(w[0], n > 1 ? w[1] : NULL);
+  case CMD_WGGenKey:
+    return genkey();
+  default:
+    return NULL;
+  }
+}
+
+/* WireGuard_Status (&82608): R0 the unit (0 to 3), R1 a block, R2 its
+ * size -> R0 the state (0 free, 1 starting, 2 looking up, 3 up, 4
+ * stopping), the block filled as wg_status_t. */
+typedef struct {
+  uint32_t state;
+  char     name[32];
+  char     error[96];
+  uint32_t addr, mask;                    /* host order */
+  uint32_t endpoint, port;                /* the first peer's */
+  uint32_t handshake_age;                 /* seconds, &FFFFFFFF none */
+  uint32_t peers;
+  uint64_t rx_bytes, tx_bytes;
+  uint32_t everything;                    /* 1 if it carries the default route */
+  uint32_t reserved[3];
+} wg_status_t;
+
+_kernel_oserror *wgm_swi(int offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (offset < 8)
+    return dci_swi(offset, r);
+  switch (offset) {
+  case 8: {
+    wg_status_t s;
+    conn_t     *c;
+    if (r->r[0] < 0 || r->r[0] >= WG_UNITS)
+      return &err_notup;
+    c = &conns[r->r[0]];
+    memset(&s, 0, sizeof s);
+    s.state = (uint32_t)c->state;
+    s.handshake_age = 0xFFFFFFFFu;
+    if (s.state != CS_FREE) {
+      memcpy(s.name, c->name, sizeof s.name);
+      memcpy(s.error, c->error, sizeof s.error);
+      if (c->conf.naddr > 0) {
+        s.addr = c->conf.addr[0].addr;
+        s.mask = c->conf.addr[0].mask;
+      }
+      for (unsigned i = 0; i < WG_PEERS; i++) {
+        const wg_peer_t *p = &c->dev.peers[i];
+        if (!p->used)
+          continue;
+        if (s.peers == 0) {
+          s.endpoint = p->ep_addr;
+          s.port = p->ep_port;
+        }
+        s.peers++;
+        if (p->handshake_ns != 0) {
+          uint32_t age = (uint32_t)((op_now(NULL) - p->handshake_ns) / 1000000000ull);
+          if (age < s.handshake_age)
+            s.handshake_age = age;
+        }
+        s.rx_bytes += p->rx_bytes;
+        s.tx_bytes += p->tx_bytes;
+      }
+      for (unsigned i = 0; i < c->conf.npeers; i++)
+        if (wants_everything(c, i))
+          s.everything = 1;
+    }
+    if (r->r[1] != 0)
+      memcpy((void *)r->r[1], &s, (size_t)r->r[2] < sizeof s ? (size_t)r->r[2] : sizeof s);
+    r->r[0] = (long)s.state;
+    return NULL;
+  }
+  case 9: {                               /* Connect: R0 the name or file -> R0 the unit */
+    long             unit = 0;
+    _kernel_oserror *e = connect((const char *)r->r[0], &unit);
+    if (e == NULL)
+      r->r[0] = unit;
+    return e;
+  }
+  case 10:                                /* Disconnect: R0 the name, or 0 for all */
+    return disconnect((const char *)r->r[0]);
+  default:
+    return &err_bad;
+  }
+}
+
+void wgm_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service == Service_EnumerateNetworkDrivers)
+    dci_enumerate(r);
+}
+
+_kernel_oserror *wgm_init(const char *tail, int base, void *pw)
+{
+  _kernel_oserror *e;
+  unsigned long    w = 0;
+
+  (void)tail;
+  (void)base;
+  wgm_pw = pw;
+  for (unsigned i = 0; i < WG_UNITS; i++) {
+    memset(&conns[i], 0, sizeof conns[i]);
+    conns[i].sock = -1;
+  }
+  if ((e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, wgm_work_entry, pw, "WireGuard", -1L, &w)) != NULL)
+    return e;
+  worker = w;
+  if ((e = _swix(OS_CallEvery, _INR(0, 2), 4L, wgm_tick_entry, pw)) != NULL ||
+      (e = _swix(OS_Claim, _INR(0, 2), (long)EventV, wgm_event_entry, pw)) != NULL) {
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), wgm_tick_entry, pw);
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+    worker = 0;
+    return e;
+  }
+  (void)_swix(OS_Byte, _INR(0, 1), 14L, (long)Event_Internet);
+  wgm_say("WireGuard: ready (wg0 to wg%u, SWIs &%X)", WG_UNITS - 1, WG_SWI_BASE);
+  return NULL;
+}
+
+_kernel_oserror *wgm_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  stopping = 1;
+  (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), wgm_tick_entry, pw);
+  (void)_swix(OS_Byte, _INR(0, 1), 13L, (long)Event_Internet);
+  (void)_swix(OS_Release, _INR(0, 2), (long)EventV, wgm_event_entry, pw);
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  for (unsigned i = 0; i < WG_UNITS; i++)
+    if (conns[i].state != CS_FREE)
+      bring_down(&conns[i]);
+  return NULL;
+}
