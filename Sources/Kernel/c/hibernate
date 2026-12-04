@@ -1,0 +1,1140 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Hibernation: the machine to the card and back (h.hibernate;
+ * Doc.Plans.Hibernate, which this follows step by step).
+ *
+ * The image is ADFS::HardDisc.$.Hibernate: a 4 KB header, then a stream
+ * of a page bitmap (a bit a page of RAM, set for each page saved) and a
+ * record for each page saved (a 4-byte word: bit 31 set for a page of
+ * zeros and nothing more, else the length of its data, 4096 for a page
+ * stored as it is; then the data, c.hiblz).  The file keeps its length
+ * between hibernations, so that writing an image never allocates.
+ *
+ * Taking it: the drivers told (Service_Portable PowerDown 2), every CPU
+ * but 0 offline, interrupts masked, CPU 0's context saved (hib_save),
+ * every page in use compressed into a buffer of free pages; then
+ * everything back (PowerUp 2), the stream and the header written, and the
+ * machine restarted or powered off.
+ *
+ * Putting it back, at the next boot (hibernate_boot_check): the header
+ * checked and marked used on the card first, so it is tried once; the
+ * stream read and checked; each page put in place, straight to its own
+ * page where this boot is not using that page, else to a safe page (in
+ * neither this boot's use nor the image) and listed; the drivers stopped
+ * (PowerDown 3, and the modules in STOP killed), the other CPUs off,
+ * interrupts masked, the caches cleaned, the MMU off, s.hibernate's copy
+ * loop run from a safe page, and mmu_switch into the image's resume
+ * block: hib_resume, and hib_save returns 1 in the restored kernel. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "block.h"
+#include "cache.h"
+#include "cli.h"
+#include "clock.h"
+#include "console.h"
+#include "cpu.h"
+#include "cred.h"
+#include "deadline.h"
+#include "hal.h"
+#include "hiblz.h"
+#include "hibernate.h"
+#include "hotplug.h"
+#include "image.h"
+#include "irq.h"
+#include "kmessages.h"
+#include "log.h"
+#include "memmap.h"
+#include "mmu.h"
+#include "module.h"
+#include "output.h"
+#include "pages.h"
+#include "process.h"
+#include "ram.h"
+#include "reclaim.h"
+#include "sched.h"
+#include "services.h"
+#include "stdio.h"
+#include "thread.h"
+#include "tick.h"
+#include "timer.h"
+#include "vfscore.h"
+#include "vfsfile.h"
+#include "watchdog.h"
+
+#define FS_NAME     "ADFS"
+#define DISC_NAME   "HardDisc"
+#define FILE_NAME   "Hibernate"
+#define WHERE       FS_NAME "::" DISC_NAME ".$." FILE_NAME
+#define VERSION     1u
+#define STATE_USED  0u
+#define STATE_VALID 1u
+#define STATE_CHECK 2u
+#define HEADER      4096u
+#define ZERO_PAGE   0x80000000u
+#define PROBATION_S 120u
+#define RESERVE     8192u                /* pages left free while the image is taken: 32 MB */
+#define BOUNCE      256u                 /* pages: the 1 MB the file is read and written through */
+
+/* The modules whose hardware writes to memory, stopped (killed) in the
+ * boot kernel before the image goes in, and started again (*RMReInit)
+ * in the restored one, since they do not answer PowerUp 4 yet.  SDCard
+ * answers it (its discs must stay), and the display drivers' hardware
+ * only reads. */
+static const char *const STOP[] = {
+  "DisplayLink", "Bluetooth", "WiFi", "USB", "RKSound", "BCMSound", "HDMIAudio",
+  "Panfrost", "V3D", "RGA", "VideoDecode", "VideoEncode", NULL
+};
+
+typedef struct {
+  char     magic[8];
+  uint32_t version, state;
+  uint64_t identity;                     /* the kernel's code, hiblz_fnv */
+  uint64_t ram_hash;                     /* the RAM blocks */
+  uint64_t npages;                       /* pages the bitmap covers */
+  uint64_t pages;                        /* pages saved */
+  uint64_t zero_pages, stored_pages;
+  uint64_t bitmap_bytes, stream_bytes;   /* the stream: the bitmap, then the records */
+  uint64_t checksum;                     /* of the stream */
+  uint64_t resume_pa, handover_pa;
+  uint64_t saved_ns;                     /* the monotonic clock when taken */
+  int64_t  saved_realtime;
+  char     machine[48];
+  uint64_t header_sum;                   /* of everything above */
+} header_t;
+
+/* Written by the boot kernel into the restored one's memory. */
+typedef struct {
+  uint64_t magic;
+  int64_t  realtime_ns;                  /* the boot kernel's date, 0 if it had none */
+  uint64_t counter;                      /* the counter when it was read */
+} handover_t;
+#define HANDOVER_MAGIC 0x4F4E524556444E48ull
+
+/* --- kept in the image ---------------------------------------------------- */
+
+static hib_context_t     context;
+static mmu_boot_t        resume_block;
+static volatile handover_t handover;
+static uint8_t           irq_on[256 / 8];
+static uint64_t          saved_counter, saved_ns_at;
+static int64_t           saved_realtime_at;
+static uint64_t         *buf_list;       /* the buffer's pages (physical) */
+static uint64_t          buf_count, buf_list_pages, buf_list_pa;
+static uint64_t          excl_pa, excl_pages;
+static volatile bool     restored_now, probation, keep;
+static bool              offline_cpu[CPU_MAX];
+static header_t          made;           /* the last image taken */
+static char              last_boot[200]; /* what the boot found */
+static char              last_restore[200];
+
+/* --- small things --------------------------------------------------------- */
+
+static uint64_t identity(void)
+{
+  return hiblz_fnv(HIBLZ_FNV_START, __image_start,
+                   (uint64_t)(__image_rodata_start - __image_start));
+}
+
+static uint64_t ram_hash(uint64_t *npages)
+{
+  uint64_t h = HIBLZ_FNV_START, top = 0, s, e;
+
+  for (unsigned i = 0; i < ram_count(); i++) {
+    ram_block(i, &s, &e);
+    h = hiblz_fnv(h, &s, 8);
+    h = hiblz_fnv(h, &e, 8);
+    if (e > top)
+      top = e;
+  }
+  *npages = top / PAGE_SIZE;
+  return h;
+}
+
+static uint64_t header_sum(const header_t *h)
+{
+  return hiblz_fnv(HIBLZ_FNV_START, h, offsetof(header_t, header_sum));
+}
+
+/* The OS image's start (the HAL's): nothing below it is saved, since
+ * that is the firmware's (TF-A's BL31 on the RK3399, the armstub and its
+ * spin table on the Pi). */
+static uint64_t image_low(void)
+{
+  uintptr_t start, end;
+
+  hal_image(&start, &end);
+  return mmu_image_physical(start) & ~(uint64_t)(PAGE_SIZE - 1);
+}
+
+/* Whether page pa is saved: in a RAM block, at or above the HAL (never
+ * the firmware's area below it), and in use. */
+static bool saveable(uint64_t pa, uint64_t low)
+{
+  return pa >= low && pages_is_used(pa);
+}
+
+static bool bit(const uint8_t *map, uint64_t page)
+{
+  return (map[page >> 3] >> (page & 7)) & 1;
+}
+
+static void set_bit(uint8_t *map, uint64_t page)
+{
+  map[page >> 3] |= (uint8_t)(1u << (page & 7));
+}
+
+static void service(unsigned reason, unsigned occasion, bool *claimed)
+{
+  uint64_t regs[10] = { 0 };
+
+  regs[1] = Service_Portable;
+  regs[2] = reason;
+  regs[3] = HIB_PORTS_ALL;
+  regs[4] = occasion;
+  regs[5] = HIB_SERVICE_TAG;
+  module_service(regs);
+  if (claimed != NULL)
+    *claimed = regs[1] == 0;
+}
+
+static void sleep_ms(unsigned ms)
+{
+  sched_sleep(clock_monotonic_ns() + (uint64_t)ms * 1000000u);
+}
+
+/* The image's file, found (and made, if make), and opened. */
+static const os_error_t *open_file(bool make, vfs_file_t **f, uint64_t *size)
+{
+  vfs_mount_t      *m = vfs_find_mount(FS_NAME, DISC_NAME);
+  vfs_node_t       *root, *n = NULL;
+  const os_error_t *e;
+  vfs_attr_t        attr;
+
+  *f = NULL;
+  if (m == NULL)
+    return kernel_error(0x528, "HibNoDisc:There is no " FS_NAME "::" DISC_NAME " to hibernate to");
+  root = vfs_node_get(m, m->root);
+  if (root == NULL) {
+    vfs_mount_put(m);
+    return kernel_error(0x528, "HibNoDisc:There is no " FS_NAME "::" DISC_NAME " to hibernate to");
+  }
+  e = vfs_lookup(root, FILE_NAME, &n);
+  if (e == NULL && n == NULL && make) {
+    memset(&attr, 0, sizeof attr);
+    attr.kind = VFS_FILE;
+    attr.access = 3;                     /* WR/ for its owner only */
+    attr.load = 0xFFFFFD00u;             /* type &FFD, data */
+    e = vfs_create(root, FILE_NAME, &attr, &n);
+  }
+  if (e == NULL && n == NULL)
+    e = kernel_error(0x529, "HibNoFile:There is no hibernation file (" WHERE ")");
+  if (e == NULL)
+    e = vfs_open(n, VFS_OPEN_READ | VFS_OPEN_WRITE, NULL, f);
+  if (e == NULL && size != NULL)
+    e = vfs_extent(*f, size);
+  if (n != NULL)
+    vfs_node_put(n);
+  vfs_node_put(root);
+  vfs_mount_put(m);
+  return e;
+}
+
+/* --- the stream over a list of pages -------------------------------------- */
+
+typedef struct {
+  const uint64_t *pa;
+  uint64_t        count, pos;
+  bool            full;
+} stream_t;
+
+static void put(stream_t *s, const void *data, uint64_t length)
+{
+  const uint8_t *from = data;
+
+  while (length != 0 && !s->full) {
+    uint64_t page = s->pos / PAGE_SIZE, off = s->pos % PAGE_SIZE, n = PAGE_SIZE - off;
+
+    if (page >= s->count) {
+      s->full = true;
+      return;
+    }
+    if (n > length)
+      n = length;
+    memcpy((uint8_t *)phys_to_virt(s->pa[page]) + off, from, n);
+    from += n;
+    s->pos += n;
+    length -= n;
+  }
+}
+
+static bool get(stream_t *s, void *data, uint64_t length)
+{
+  uint8_t *to = data;
+
+  while (length != 0) {
+    uint64_t page = s->pos / PAGE_SIZE, off = s->pos % PAGE_SIZE, n = PAGE_SIZE - off;
+
+    if (page >= s->count)
+      return false;
+    if (n > length)
+      n = length;
+    memcpy(to, (uint8_t *)phys_to_virt(s->pa[page]) + off, n);
+    to += n;
+    s->pos += n;
+    length -= n;
+  }
+  return true;
+}
+
+/* The stream to or from the file at offset, through a bounce buffer. */
+static const os_error_t *stream_file(vfs_file_t *f, uint64_t offset, stream_t *s, uint64_t length,
+                                     bool write, uint64_t *sum)
+{
+  uint64_t          bounce = pages_alloc(BOUNCE), done_bytes = 0;
+  unsigned          bpages = BOUNCE;
+  const os_error_t *e = NULL;
+  uint8_t          *b;
+
+  if (bounce == 0) {
+    bpages = 16;
+    if ((bounce = pages_alloc(bpages)) == 0)
+      return kernel_error(0x52A, "HibNoMem:Not enough memory to hibernate");
+  }
+  b = phys_to_virt(bounce);
+  s->pos = 0;
+  while (done_bytes < length && e == NULL) {
+    uint64_t n = length - done_bytes, got = 0;
+
+    if (n > (uint64_t)bpages * PAGE_SIZE)
+      n = (uint64_t)bpages * PAGE_SIZE;
+    if (write) {
+      (void)get(s, b, n);
+      e = vfs_write_kernel(f, offset + done_bytes, b, n);
+    } else {
+      e = vfs_read_kernel(f, offset + done_bytes, b, n, &got);
+      if (e == NULL && got != n)
+        e = kernel_error(0x52B, "HibShort:The hibernation file is shorter than its header says");
+      if (e == NULL)
+        put(s, b, n);
+    }
+    if (sum != NULL)
+      *sum = hiblz_fnv(*sum, b, n);
+    done_bytes += n;
+    if ((done_bytes & ((64u << 20) - 1u)) == 0)
+      klog("hibernate: %lu MB of %lu %s", (unsigned long)(done_bytes >> 20),
+           (unsigned long)(length >> 20), write ? "written" : "read");
+  }
+  pages_free(bounce, bpages);
+  return e;
+}
+
+/* --- interrupts, CPUs ----------------------------------------------------- */
+
+static void irq_record(void)
+{
+  int max = irq_max();
+
+  memset(irq_on, 0, sizeof irq_on);
+  for (int d = 0; d < max && d < 256; d++)
+    if (hal_irq_disable(d)) {
+      irq_on[d >> 3] |= (uint8_t)(1u << (d & 7));
+      hal_irq_enable(d);
+    }
+}
+
+static void irq_restore(void)
+{
+  int max = irq_max();
+
+  for (int d = 0; d < max && d < 256; d++)
+    hal_irq_disable(d);
+  for (int d = 0; d < max && d < 256; d++)
+    if ((irq_on[d >> 3] >> (d & 7)) & 1)
+      hal_irq_enable(d);
+}
+
+static const char *cpus_offline(void)
+{
+  const char *why = NULL;
+
+  hotplug_release_mode(true);
+  for (unsigned i = 0; i < CPU_MAX; i++) {
+    unsigned k = CPU_MAX - 1u - i;
+
+    offline_cpu[k] = false;
+    if (k == 0 || !cpu_block(k)->online)
+      continue;
+    why = hotplug_offline(k);
+    if (why != NULL)
+      break;
+    offline_cpu[k] = true;
+  }
+  return why;
+}
+
+static void cpus_online(void)
+{
+  for (unsigned k = 1; k < CPU_MAX; k++)
+    if (offline_cpu[k]) {
+      const char *why = hotplug_online(k);
+      if (why != NULL)
+        klog("hibernate: CPU %u did not come back: %s", k, why);
+      offline_cpu[k] = false;
+    }
+  hotplug_release_mode(false);
+}
+
+void hibernate_release_cpu(unsigned n)
+{
+  mmu_boot_t b;
+
+  mmu_boot_block(&b);
+  hib_dcache_clean_all();
+  /* The firmware's spin table (the Pi's armstub: &D8 + 8n, HAL_BCM2837
+   * h.bcm2837 SPIN_TABLE), which HAL_SMPStartup writes to start it. */
+  hib_mmu_off_jump(b.ttbr0, mmu_image_physical((uintptr_t)hib_mmu_off_stub),
+                   mmu_image_physical((uintptr_t)hib_spin), 0xD8u + 8u * n, 0, 0, 0);
+}
+
+/* --- taking the image ----------------------------------------------------- */
+
+/* Interrupts masked, CPU 0 alone: 0 once the stream is made, 1 in the
+ * restored kernel. */
+static int snapshot(stream_t *s, uint64_t low, uint64_t npages)
+{
+  uint8_t      *excl = phys_to_virt(excl_pa);
+  uint64_t      bitmap_bytes = (npages + 7) / 8, pa, start, end;
+  hiblz_work_t *work;
+  uint8_t      *out;
+  static uint8_t page_out[HIBLZ_PAGE];
+  static hiblz_work_t work_space;
+
+  irq_record();
+  saved_counter = clock_counter();
+  saved_ns_at = clock_monotonic_ns();
+  saved_realtime_at = clock_realtime_ns();
+  mmu_boot_block(&resume_block);
+  resume_block.entry = (uint64_t)(uintptr_t)hib_resume;
+  resume_block.arg = (uint64_t)(uintptr_t)&context;
+  handover.magic = 0;
+  restored_now = false;
+  if (hib_save(&context) != 0)
+    return 1;
+  resume_block.sp = context.sp;
+
+  /* The bitmap first, at the start of the buffer (which is excluded from
+   * it), then a record for every page it has. */
+  work = &work_space;
+  out = page_out;
+  s->pos = 0;
+  s->full = false;
+  for (uint64_t i = 0; i < bitmap_bytes; i++) {
+    uint8_t v = 0;
+    for (unsigned b = 0; b < 8; b++) {
+      uint64_t page = i * 8u + b;
+      if (page < npages && !bit(excl, page) && saveable(page * PAGE_SIZE, low))
+        v |= (uint8_t)(1u << b);
+    }
+    put(s, &v, 1);
+  }
+  made.pages = made.zero_pages = made.stored_pages = 0;
+  for (unsigned r = 0; r < ram_count() && !s->full; r++) {
+    ram_block(r, &start, &end);
+    for (pa = (start + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1); pa + PAGE_SIZE <= end && !s->full;
+         pa += PAGE_SIZE) {
+      const uint64_t *w;
+      bool            zero = true;
+      uint32_t        word;
+      unsigned        n;
+
+      if (pa / PAGE_SIZE >= npages || bit(excl, pa / PAGE_SIZE) || !saveable(pa, low))
+        continue;
+      w = phys_to_virt(pa);
+      for (unsigned i = 0; i < PAGE_SIZE / 8u; i++)
+        if (w[i] != 0) {
+          zero = false;
+          break;
+        }
+      made.pages++;
+      if ((made.pages & 4095u) == 0)
+        watchdog_pat_now();
+      if (zero) {
+        word = ZERO_PAGE;
+        put(s, &word, 4);
+        made.zero_pages++;
+        continue;
+      }
+      n = hiblz_compress(work, (const uint8_t *)w, out);
+      word = n;
+      put(s, &word, 4);
+      if (n == HIBLZ_PAGE) {
+        put(s, w, PAGE_SIZE);
+        made.stored_pages++;
+      } else
+        put(s, out, n);
+    }
+  }
+  made.bitmap_bytes = bitmap_bytes;
+  made.stream_bytes = s->pos;
+  return 0;
+}
+
+static void free_buffer(void)
+{
+  for (uint64_t i = 0; i < buf_count; i++)
+    pages_free(buf_list[i], 1);
+  if (buf_list_pa != 0)
+    pages_free(buf_list_pa, (unsigned)buf_list_pages);
+  if (excl_pa != 0)
+    pages_free(excl_pa, (unsigned)excl_pages);
+  buf_list = NULL;
+  buf_count = buf_list_pa = excl_pa = 0;
+}
+
+static void probation_thread(void *arg)
+{
+  (void)arg;
+  for (unsigned i = 0; i < PROBATION_S * 10u; i++) {
+    if (__atomic_load_n(&keep, __ATOMIC_ACQUIRE))
+      thread_exit();
+    sleep_ms(100);
+  }
+  klog("hibernate: no *Hibernate -Keep within %u s of the restore (-Test): restarting", PROBATION_S);
+  (void)block_flush(NULL);
+  console_sync();
+  hal_reset();
+}
+
+static volatile bool restore_done;
+
+static void restore_drivers(void *arg)
+{
+  bool claimed;
+
+  service(ServicePortable_PowerUp, HIB_OCCASION_RESTORED, &claimed);
+  for (unsigned i = 0; STOP[i] != NULL; i++) {
+    char line[48];
+    const os_error_t *e;
+
+    if (!module_present(STOP[i]))
+      continue;
+    snprintf(line, sizeof line, "RMReInit %s", STOP[i]);
+    e = cli_run(line);
+    klog("hibernate: *%s: %s", line, e != NULL ? e->errmess : "done");
+  }
+  __atomic_store_n(&restore_done, true, __ATOMIC_RELEASE);
+  if (arg != NULL)
+    thread_exit();
+}
+
+/* The restored kernel, on the thread that took the image. */
+static void carry_on(void)
+{
+  uint64_t raw = timer_count();
+
+  clock_carry_on(saved_counter);
+  irq_restore();
+  hal_timer_set_period(0, tick_period());
+  __asm__ volatile("msr daifclr, #0xf" : : : "memory");
+  deadline_changed(0);
+  restored_now = true;
+  klog("hibernate: RESTORED: CPU 0 back in the image taken %lu s after its boot; the monotonic "
+       "clock carries on from there; interrupts as they were", (unsigned long)(saved_ns_at / 1000000000u));
+  if (handover.magic == HANDOVER_MAGIC && handover.realtime_ns > saved_realtime_at) {
+    int64_t now = handover.realtime_ns +
+                  (int64_t)clock_ticks_to_ns(raw >= handover.counter ? raw - handover.counter : 0);
+    clock_set_realtime_ns(now);
+    klog("hibernate: the date from the boot that restored it (%ld s later than the image)",
+         (long)((now - saved_realtime_at) / 1000000000));
+  } else
+    klog("hibernate: the boot that restored it had no later date; the date carries on from the "
+         "image until something sets it");
+  free_buffer();
+  cpus_online();
+  /* The drivers on a kernel thread of their own, whose output is the
+   * console: this thread's may be a file on the card that SDCard is
+   * holding its lock for until its PowerUp is done. */
+  restore_done = false;
+  if (thread_create("Hibernate restore", restore_drivers, (void *)1, 1, 0) == NULL)
+    restore_drivers(NULL);
+  for (unsigned i = 0; i < 6000u && !__atomic_load_n(&restore_done, __ATOMIC_ACQUIRE); i++)
+    sleep_ms(10);
+  snprintf(last_restore, sizeof last_restore, "restored an image of %lu pages; %u CPUs online",
+           (unsigned long)made.pages, cpu_online_count());
+  klog("hibernate: %s", last_restore);
+  if (probation) {
+    klog("hibernate: -Test: restarting in %u s unless *Hibernate -Keep", PROBATION_S);
+    (void)thread_create("Hibernate probation", probation_thread, NULL, 1, -1);
+  }
+}
+
+static const os_error_t *take(bool off, bool check)
+{
+  uint64_t          low = image_low(), npages, hash = ram_hash(&npages), used = 0, size = 0,
+                    want, bitmap_bytes = (npages + 7) / 8, start, end, daif, free_now;
+  vfs_file_t       *f = NULL;
+  const os_error_t *e;
+  const char       *why;
+  stream_t          s;
+  bool              claimed;
+  int               r;
+
+  memset(&made, 0, sizeof made);
+  (void)block_flush(NULL);
+  (void)reclaim_now(pages_free_count() + (1u << 20), true);
+  for (unsigned i = 0; i < ram_count(); i++) {
+    ram_block(i, &start, &end);
+    for (uint64_t pa = (start + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1); pa + PAGE_SIZE <= end;
+         pa += PAGE_SIZE)
+      if (saveable(pa, low))
+        used++;
+  }
+  /* The file at a length the image will fit (the guess: two thirds of the
+   * pages in use, plus the bitmap), set now, before anything is saved, so
+   * that writing the image allocates nothing. */
+  want = (HEADER + bitmap_bytes + used * 2730u + (16u << 20)) & ~(uint64_t)((16u << 20) - 1u);
+  if ((e = open_file(true, &f, &size)) != NULL)
+    return e;
+  if (size < want) {
+    klog("hibernate: the file " WHERE " set to %lu MB (it was %lu MB)", (unsigned long)(want >> 20),
+         (unsigned long)(size >> 20));
+    if ((e = vfs_set_extent(f, want)) != NULL) {
+      vfs_close(f);
+      return e;
+    }
+    size = want;
+  }
+  (void)vfs_sync(f);
+  (void)block_flush(NULL);
+
+  /* The buffer: free pages, less a reserve, up to the file's size. */
+  free_now = pages_free_count();
+  excl_pages = (bitmap_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+  if (free_now < RESERVE + excl_pages + 64u) {
+    vfs_close(f);
+    return kernel_error(0x52A, "HibNoMem:Not enough memory to hibernate");
+  }
+  buf_count = free_now - RESERVE - excl_pages;
+  if (buf_count > (size - HEADER) / PAGE_SIZE)
+    buf_count = (size - HEADER) / PAGE_SIZE;
+  buf_list_pages = (buf_count * 8u + PAGE_SIZE - 1) / PAGE_SIZE;
+  buf_count -= buf_list_pages;
+  excl_pa = pages_alloc((unsigned)excl_pages);
+  buf_list_pa = pages_alloc((unsigned)buf_list_pages);
+  if (excl_pa == 0 || buf_list_pa == 0) {
+    free_buffer();
+    vfs_close(f);
+    return kernel_error(0x52A, "HibNoMem:Not enough memory to hibernate (no contiguous run for "
+                        "its lists)");
+  }
+  memset(phys_to_virt(excl_pa), 0, excl_pages * PAGE_SIZE);
+  buf_list = phys_to_virt(buf_list_pa);
+  for (uint64_t i = 0; i < buf_count; i++) {
+    uint64_t pa = pages_alloc(1);
+    if (pa == 0) {
+      buf_count = i;
+      break;
+    }
+    buf_list[i] = pa;
+    set_bit(phys_to_virt(excl_pa), pa / PAGE_SIZE);
+  }
+  klog("hibernate: %lu pages in use to save (%lu MB); a buffer of %lu pages (%lu MB); the file "
+       "%lu MB", (unsigned long)used, (unsigned long)(used >> 8), (unsigned long)buf_count,
+       (unsigned long)(buf_count >> 8), (unsigned long)(size >> 20));
+  s.pa = buf_list;
+  s.count = buf_count;
+
+  service(ServicePortable_PowerDown, HIB_OCCASION_SNAPSHOT, &claimed);
+  if (claimed) {
+    service(ServicePortable_PowerUp, HIB_OCCASION_SNAPSHOT, NULL);
+    free_buffer();
+    vfs_close(f);
+    return kernel_error(0x52C, "HibRefused:A driver refused to power down; not hibernated");
+  }
+  if ((why = cpus_offline()) != NULL) {
+    cpus_online();
+    service(ServicePortable_PowerUp, HIB_OCCASION_SNAPSHOT, NULL);
+    free_buffer();
+    vfs_close(f);
+    return kernel_error(0x52C, "HibRefused:A CPU would not go offline (%0); not hibernated", why);
+  }
+  console_sync();
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0xf" : "=r"(daif) : : "memory");
+  r = snapshot(&s, low, npages);
+  if (r == 1) {
+    carry_on();
+    vfs_close(f);
+    return NULL;
+  }
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  cpus_online();
+  service(ServicePortable_PowerUp, HIB_OCCASION_SNAPSHOT, NULL);
+  klog("hibernate: taken: %lu pages (%lu of zeros, %lu stored as they are), the stream %lu MB%s",
+       (unsigned long)made.pages, (unsigned long)made.zero_pages, (unsigned long)made.stored_pages,
+       (unsigned long)(made.stream_bytes >> 20), s.full ? " and FULL: it did not fit" : "");
+  if (s.full) {
+    free_buffer();
+    /* Bigger next time: now, while no image is pending. */
+    (void)vfs_set_extent(f, size * 2u);
+    vfs_close(f);
+    return kernel_error(0x52D, "HibFull:The memory in use did not fit the hibernation file or the "
+                        "free memory; the file has been made bigger, try again");
+  }
+
+  /* The stream, then the header that makes it valid. */
+  memcpy(made.magic, "RO64HIB1", 8);
+  made.version = VERSION;
+  made.state = check ? STATE_CHECK : STATE_VALID;
+  made.identity = identity();
+  made.ram_hash = hash;
+  made.npages = npages;
+  made.checksum = HIBLZ_FNV_START;
+  made.resume_pa = mmu_image_physical((uintptr_t)&resume_block);
+  made.handover_pa = mmu_image_physical((uintptr_t)&handover);
+  made.saved_ns = saved_ns_at;
+  made.saved_realtime = saved_realtime_at;
+  snprintf(made.machine, sizeof made.machine, "%s", hal_platform_name() != NULL ? hal_platform_name() : "");
+  e = stream_file(f, HEADER, &s, made.stream_bytes, true, &made.checksum);
+  if (e == NULL)
+    e = vfs_sync(f);
+  if (e == NULL) {
+    static uint8_t head[HEADER];
+    made.header_sum = header_sum(&made);
+    memset(head, 0, sizeof head);
+    memcpy(head, &made, sizeof made);
+    e = vfs_write_kernel(f, 0, head, HEADER);
+    if (e == NULL)
+      e = vfs_sync(f);
+  }
+  free_buffer();
+  vfs_close(f);
+  if (e != NULL)
+    return e;
+  klog("hibernate: the image is on the card (%lu MB, checksum &%016lX)%s; %s",
+       (unsigned long)((made.stream_bytes + HEADER) >> 20), (unsigned long)made.checksum,
+       check ? ", marked to be checked, not restored" : "",
+       off && hal_can_power_off() ? "powering off" : "restarting");
+  output_printf("Hibernated: %lu MB written; %s\n",
+                (unsigned long)((made.stream_bytes + HEADER) >> 20),
+                off && hal_can_power_off() ? "powering off" : "restarting");
+  {
+    uint64_t regs[10] = { 0 };
+    regs[1] = Service_PreReset;
+    module_service(regs);
+  }
+  (void)block_flush(NULL);
+  console_sync();
+  if (off)
+    hal_power_off_now();
+  hal_reset();
+}
+
+/* --- putting it back ------------------------------------------------------ */
+
+extern char mmu_switch[];
+static const uint8_t *dest_map;         /* the image's bitmap */
+static uint64_t       dest_npages, safe_cursor, safe_low;
+
+static bool is_dest(uint64_t pa)
+{
+  uint64_t page = pa / PAGE_SIZE;
+  return page < dest_npages && bit(dest_map, page);
+}
+
+/* A page in neither this boot's use nor the image's: from the top down. */
+static uint64_t safe_take(void)
+{
+  while (safe_cursor > safe_low) {
+    uint64_t pa;
+
+    safe_cursor -= PAGE_SIZE;
+    pa = safe_cursor;
+    if (!pages_is_used(pa) && !is_dest(pa) && pages_take(pa, false) == 0)
+      return pa;
+  }
+  return 0;
+}
+
+typedef struct chain_page {
+  uint64_t count, next;
+  uint64_t pair[255][2];
+} chain_page_t;
+
+static uint64_t chain_first, chain_last;
+static unsigned chain_pairs;
+
+static bool chain_add(uint64_t from, uint64_t to)
+{
+  chain_page_t *c = chain_last != 0 ? phys_to_virt(chain_last) : NULL;
+
+  if (c == NULL || c->count == 255u) {
+    uint64_t pa = safe_take();
+    chain_page_t *n;
+
+    if (pa == 0)
+      return false;
+    n = phys_to_virt(pa);
+    n->count = 0;
+    n->next = 0;
+    if (c != NULL)
+      c->next = pa;
+    else
+      chain_first = pa;
+    chain_last = pa;
+    c = n;
+  }
+  c->pair[c->count][0] = from;
+  c->pair[c->count][1] = to;
+  c->count++;
+  chain_pairs++;
+  return true;
+}
+
+/* Where the page that will be at pa is now, for patching it. */
+static void *now_at(uint64_t pa)
+{
+  for (uint64_t p = chain_first; p != 0; p = ((chain_page_t *)phys_to_virt(p))->next) {
+    chain_page_t *c = phys_to_virt(p);
+    for (uint64_t i = 0; i < c->count; i++)
+      if (c->pair[i][1] == (pa & ~(uint64_t)(PAGE_SIZE - 1)))
+        return (uint8_t *)phys_to_virt(c->pair[i][0]) + (pa & (PAGE_SIZE - 1));
+  }
+  return phys_to_virt(pa);
+}
+
+static void say_boot(const char *what)
+{
+  snprintf(last_boot, sizeof last_boot, "%s", what);
+  klog("hibernate: at boot: %s", what);
+}
+
+static void mark_used(vfs_file_t *f, header_t *h)
+{
+  static uint8_t head[HEADER];
+
+  h->state = STATE_USED;
+  h->header_sum = header_sum(h);
+  memset(head, 0, sizeof head);
+  memcpy(head, h, sizeof *h);
+  (void)vfs_write_kernel(f, 0, head, HEADER);
+  (void)vfs_sync(f);
+  (void)block_flush(NULL);
+}
+
+void hibernate_boot_check(void)
+{
+  static uint8_t    head[HEADER];
+  static uint8_t    page[HIBLZ_PAGE + 8];
+  header_t          h;
+  vfs_file_t       *f = NULL;
+  uint64_t          size = 0, got = 0, npages, sum = HIBLZ_FNV_START, list_pages, *list, list_pa,
+                    stream_pages, low = image_low(), code_lo, code_hi, put_direct = 0, staged = 0,
+                    same = 0, daif;
+  const os_error_t *e;
+  stream_t          s;
+  bool              check, claimed;
+  char              line[200];
+  mmu_boot_t        b;
+  uint64_t          code_pa;
+
+  if (open_file(false, &f, &size) != NULL) {
+    klog("hibernate: at boot: no " WHERE "; nothing to restore");
+    return;
+  }
+  e = size >= HEADER ? vfs_read_kernel(f, 0, head, HEADER, &got) : NULL;
+  memcpy(&h, head, sizeof h);
+  if (e != NULL || got != HEADER || memcmp(h.magic, "RO64HIB1", 8) != 0 || h.version != VERSION ||
+      h.header_sum != header_sum(&h)) {
+    say_boot("the file has no image in it");
+    vfs_close(f);
+    return;
+  }
+  if (h.state == STATE_USED) {
+    say_boot("the image in it has been used or was never finished; nothing to restore");
+    vfs_close(f);
+    return;
+  }
+  check = h.state == STATE_CHECK;
+  mark_used(f, &h);                      /* tried once only, whatever happens */
+  if (h.identity != identity() || h.ram_hash != ram_hash(&npages) || h.npages != npages ||
+      h.resume_pa != mmu_image_physical((uintptr_t)&resume_block) ||
+      h.handover_pa != mmu_image_physical((uintptr_t)&handover)) {
+    say_boot("the image was taken by another kernel or on other RAM: discarded");
+    vfs_close(f);
+    return;
+  }
+  if (HEADER + h.stream_bytes > size || h.bitmap_bytes != (npages + 7) / 8) {
+    say_boot("the image is longer than its file: discarded");
+    vfs_close(f);
+    return;
+  }
+  stream_pages = (h.stream_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+  list_pages = (stream_pages * 8u + PAGE_SIZE - 1) / PAGE_SIZE;
+  klog("hibernate: at boot: an image of %lu pages (%lu MB of stream), taken %ld s after its boot, "
+       "%s; reading it", (unsigned long)h.pages, (unsigned long)(h.stream_bytes >> 20),
+       (long)(h.saved_ns / 1000000000u), check ? "to be checked only" : "to be restored");
+
+  /* The bitmap first, so that every page this boot keeps for the image
+   * is outside it. */
+  list_pa = pages_alloc((unsigned)list_pages);
+  {
+    uint64_t bm_pages = (h.bitmap_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint64_t bm_pa = pages_alloc((unsigned)bm_pages);
+
+    if (list_pa == 0 || bm_pa == 0) {
+      say_boot("not enough memory to read the image: discarded");
+      vfs_close(f);
+      return;
+    }
+    e = vfs_read_kernel(f, HEADER, phys_to_virt(bm_pa), h.bitmap_bytes, &got);
+    if (e != NULL || got != h.bitmap_bytes) {
+      say_boot("the image's bitmap could not be read: discarded");
+      vfs_close(f);
+      return;
+    }
+    dest_map = phys_to_virt(bm_pa);
+    dest_npages = npages;
+  }
+  safe_low = low;
+  safe_cursor = npages * PAGE_SIZE;
+  list = phys_to_virt(list_pa);
+  for (uint64_t i = 0; i < stream_pages; i++)
+    if ((list[i] = safe_take()) == 0) {
+      say_boot("not enough memory outside the image to read it: discarded");
+      vfs_close(f);
+      return;
+    }
+  s.pa = list;
+  s.count = stream_pages;
+  s.full = false;
+  e = stream_file(f, HEADER, &s, h.stream_bytes, false, &sum);
+  vfs_close(f);
+  if (e != NULL || sum != h.checksum) {
+    snprintf(line, sizeof line, "the image could not be read (%s): discarded",
+             e != NULL ? e->errmess : "its checksum is wrong");
+    say_boot(line);
+    return;
+  }
+  if (check) {
+    /* Each record decompressed and checked too, nothing put anywhere. */
+    uint64_t pages = 0, bad = 0;
+    s.pos = h.bitmap_bytes;
+    for (uint64_t p = 0; p < npages; p++) {
+      uint32_t word;
+      if (!bit(dest_map, p))
+        continue;
+      pages++;
+      if (!get(&s, &word, 4)) {
+        bad++;
+        break;
+      }
+      if (word & ZERO_PAGE)
+        continue;
+      if (word > HIBLZ_PAGE || !get(&s, page, word))
+        bad++;
+      else if (word < HIBLZ_PAGE) {
+        static uint8_t outp[HIBLZ_PAGE];
+        if (hiblz_decompress(page, word, outp) != 0)
+          bad++;
+      }
+    }
+    snprintf(line, sizeof line, "CHECKED the image (-Check): checksum right, %lu pages, %lu that "
+             "would not decompress; not restored, the boot carries on", (unsigned long)pages,
+             (unsigned long)bad);
+    say_boot(line);
+    return;
+  }
+
+  /* Pass 1, the MMU on. */
+  code_lo = mmu_image_physical((uintptr_t)__image_start);
+  code_hi = mmu_image_physical((uintptr_t)__image_rodata_start);
+  s.pos = h.bitmap_bytes;
+  chain_first = chain_last = 0;
+  chain_pairs = 0;
+  for (uint64_t p = 0; p < npages; p++) {
+    uint64_t pa = p * PAGE_SIZE;
+    uint32_t word;
+    uint8_t *to;
+    bool     direct;
+
+    if (!bit(dest_map, p))
+      continue;
+    if (!get(&s, &word, 4) || (!(word & ZERO_PAGE) && (word > HIBLZ_PAGE || !get(&s, page, word)))) {
+      say_boot("the image ended early: discarded (some pages are lost to this boot)");
+      return;
+    }
+    direct = !pages_is_used(pa) && pages_take(pa, false) == 0;
+    if (direct) {
+      to = phys_to_virt(pa);
+      put_direct++;
+    } else {
+      uint64_t sp = safe_take();
+      if (sp == 0) {
+        say_boot("not enough memory outside the image to put it back: discarded");
+        return;
+      }
+      to = phys_to_virt(sp);
+      if (!chain_add(sp, pa)) {
+        say_boot("not enough memory outside the image to list it: discarded");
+        return;
+      }
+      staged++;
+    }
+    if (word & ZERO_PAGE)
+      memset(to, 0, PAGE_SIZE);
+    else if (hiblz_decompress(page, word, to) != 0) {
+      say_boot("a page of the image would not decompress: discarded");
+      return;
+    }
+    /* The code is the same in both (the identity says so): left alone. */
+    if (!direct && pa >= code_lo && pa + PAGE_SIZE <= code_hi &&
+        memcmp(to, phys_to_virt(pa), PAGE_SIZE) == 0) {
+      chain_page_t *c = phys_to_virt(chain_last);
+      c->count--;
+      chain_pairs--;
+      staged--;
+      same++;
+    }
+  }
+  {
+    volatile handover_t *hv = now_at(h.handover_pa);
+    hv->magic = HANDOVER_MAGIC;
+    hv->realtime_ns = clock_realtime_ns();
+    hv->counter = timer_count();
+  }
+  snprintf(line, sizeof line, "putting it back: %lu pages straight to their places, %lu to copy "
+           "once everything has stopped, %lu of code left as they are", (unsigned long)put_direct,
+           (unsigned long)staged, (unsigned long)same);
+  say_boot(line);
+
+  /* Everything stopped. */
+  service(ServicePortable_PowerDown, HIB_OCCASION_HANDOVER, &claimed);
+  for (unsigned i = 0; STOP[i] != NULL; i++)
+    if (module_present(STOP[i])) {
+      char cmd[48];
+      snprintf(cmd, sizeof cmd, "RMKill %s", STOP[i]);
+      e = cli_run(cmd);
+      klog("hibernate: *%s: %s", cmd, e != NULL ? e->errmess : "done");
+    }
+  if (module_present("SDCard"))
+    (void)cli_run("RMKill SDCard");
+  if (cpus_offline() != NULL)
+    klog("hibernate: a CPU would not go offline; going on with it running is not safe: restarting");
+  code_pa = safe_take();
+  if (code_pa == 0 || cpu_online_count() != 1) {
+    klog("hibernate: cannot put the image back now; restarting");
+    console_sync();
+    hal_reset();
+  }
+  memcpy(phys_to_virt(code_pa), hib_copy, (size_t)(hib_copy_end - hib_copy));
+  mmu_boot_block(&b);
+  klog("hibernate: everything stopped; the MMU off, %u pages copied, then into the image "
+       "(resume block &%lX)", chain_pairs, (unsigned long)h.resume_pa);
+  console_sync();
+  watchdog_pat_now();
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0xf" : "=r"(daif) : : "memory");
+  (void)daif;
+  hib_dcache_clean_all();
+  hib_mmu_off_jump(b.ttbr0, mmu_image_physical((uintptr_t)hib_mmu_off_stub), code_pa,
+                   chain_first, h.resume_pa, mmu_image_physical((uintptr_t)mmu_switch), 0);
+}
+
+/* --- the commands --------------------------------------------------------- */
+
+static bool word_is(const char *s, const char *w, const char **after)
+{
+  size_t n = strlen(w);
+
+  for (size_t i = 0; i < n; i++)
+    if ((s[i] | 0x20) != (w[i] | 0x20))
+      return false;
+  if (s[n] != 0 && s[n] != ' ' && (unsigned char)s[n] >= ' ')
+    return false;
+  *after = s + n;
+  return true;
+}
+
+const os_error_t *hibernate_command(const char *tail)
+{
+  bool        off = true, check = false, test = false;
+  process_t  *p = process_self();
+  const char *after;
+
+  if (p != NULL && !cred_admin(p))
+    return cred_not_permitted();
+  for (;;) {
+    while (*tail == ' ')
+      tail++;
+    if ((unsigned char)*tail < ' ')
+      break;
+    if (word_is(tail, "-off", &after))
+      off = true;
+    else if (word_is(tail, "-reset", &after))
+      off = false;
+    else if (word_is(tail, "-check", &after)) {
+      check = true;
+      off = false;
+    } else if (word_is(tail, "-test", &after)) {
+      test = true;
+      off = false;
+    } else if (word_is(tail, "-keep", &after)) {
+      __atomic_store_n(&keep, true, __ATOMIC_RELEASE);
+      output_printf("Hibernate: kept%s\n", probation ? "" : " (no restart was due)");
+      return NULL;
+    } else
+      return kernel_error(0x1EA, "BadParm:Bad parameters");
+    tail = after;
+  }
+  probation = test;
+  keep = false;
+  return take(off, check);
+}
+
+const os_error_t *hibernate_info(void)
+{
+  vfs_file_t *f = NULL;
+  uint64_t    size = 0, got = 0;
+  static uint8_t head[HEADER];
+  header_t    h;
+
+  if (open_file(false, &f, &size) != NULL)
+    output_printf("Hibernation file: none (" WHERE " is made by the first *Hibernate)\n");
+  else {
+    memset(&h, 0, sizeof h);
+    if (vfs_read_kernel(f, 0, head, HEADER, &got) == NULL && got == HEADER)
+      memcpy(&h, head, sizeof h);
+    vfs_close(f);
+    output_printf("Hibernation file: " WHERE ", %lu MB\n", (unsigned long)(size >> 20));
+    if (memcmp(h.magic, "RO64HIB1", 8) == 0 && h.header_sum == header_sum(&h))
+      output_printf("Its image: %lu pages, %lu MB, %s, %s\n", (unsigned long)h.pages,
+                    (unsigned long)((h.stream_bytes + HEADER) >> 20),
+                    h.state == STATE_VALID ? "waiting to be restored"
+                    : h.state == STATE_CHECK ? "waiting to be checked" : "used",
+                    h.identity == identity() ? "this kernel's" : "another kernel's");
+    else
+      output_printf("Its image: none\n");
+  }
+  output_printf("At this boot: %s\n", last_boot[0] != 0 ? last_boot : "nothing was found");
+  output_printf("Restored: %s\n", restored_now ? last_restore : "not since this boot");
+  if (probation && restored_now)
+    output_printf("Probation: %s\n", keep ? "kept" : "restarting unless *Hibernate -Keep");
+  return NULL;
+}
