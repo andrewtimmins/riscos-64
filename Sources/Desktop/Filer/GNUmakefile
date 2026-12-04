@@ -74,14 +74,45 @@ $(OBJ)/sdk/%.o: c/% $(OBJ)/FilerHdr.h $(OBJ)/sdkinc/drives.h $(SDK_LIBC) | heade
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -I$(OBJ)/sdkinc -x c -c -o $@ $<
 
+# The image libraries the thumbnails are read and made with (Doc.Plans.
+# Thumbnails): CLib's ports, static, installed in the SDK if they are not
+# there yet.
+PORT_LIBS := $(SDK_DIR)/riscos64/lib/libz.a $(SDK_DIR)/riscos64/lib/libpng.a \
+             $(SDK_DIR)/riscos64/lib/libjpeg.a
+
+$(SDK_DIR)/riscos64/lib/libz.a: | $(SDK_LIBC)
+	$(MAKE) -s -C ../../Lib/zlib install
+$(SDK_DIR)/riscos64/lib/libpng.a: $(SDK_DIR)/riscos64/lib/libz.a
+	$(MAKE) -s -C ../../Lib/libpng install
+$(SDK_DIR)/riscos64/lib/libjpeg.a: | $(SDK_LIBC)
+	$(MAKE) -s -C ../../Lib/libjpeg install
+
 # The Filer itself: an ELF program at &8000, entered at the C library's
 # _start.
 TASK_OBJS := $(OBJ)/sdk/filer.o $(OBJ)/sdk/dir.o $(OBJ)/sdk/clicks.o $(OBJ)/sdk/menu.o $(OBJ)/sdk/action.o \
              $(OBJ)/sdk/recache.o \
-             $(OBJ)/sdk/keys.o $(OBJ)/sdk/rename.o $(OBJ)/sdk/close.o $(OBJ)/sdk/cpm.o $(OBJ)/sdk/discmenu.o
+             $(OBJ)/sdk/keys.o $(OBJ)/sdk/rename.o $(OBJ)/sdk/close.o $(OBJ)/sdk/cpm.o $(OBJ)/sdk/discmenu.o \
+             $(OBJ)/sdk/thumbs.o $(OBJ)/sdk/thumbname.o
 
-$(WORK)/FilerTask: $(TASK_OBJS) $(SDK_LIBC)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
+$(TASK_OBJS) $(THUMB_OBJS): $(PORT_LIBS)
+
+$(WORK)/FilerTask: $(TASK_OBJS) $(SDK_LIBC) $(PORT_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS) -lpng -lz -lm
+
+# The Thumbnailer: the pictures made, in the background (c.thumbnailer).
+THUMB_OBJS := $(OBJ)/sdk/thumbnailer.o $(OBJ)/sdk/gif.o $(OBJ)/sdk/thumbname.o
+
+$(WORK)/ThumbnailerTask: $(THUMB_OBJS) $(SDK_LIBC) $(PORT_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(THUMB_OBJS) -ljpeg -lpng -lz -lm
+
+$(WORK)/Thumbnailer,e1f: $(WORK)/ThumbnailerTask
+	$(CROSS)strip -o $@ $<
+
+# Host tests: MD5 against RFC 1321, the URI, the GIF decoder against
+# files made with PIL (test/).
+.PHONY: test
+test:
+	$(MAKE) -C test
 
 # Without its debugging information, and typed &E1F by its name, which is
 # what makes *Run run it (Tools.resgen).
@@ -91,6 +122,7 @@ $(WORK)/Filer,e1f: $(WORK)/FilerTask
 RES_NAME  := Filer
 RES_FILES :=
 RES_EXTRA := $(WORK)/Filer,e1f Resources.Filer.Filer \
+             $(WORK)/Thumbnailer,e1f Resources.Filer.Thumbnailer \
              Resources/UK/Templates,fec Resources.Filer.Templates \
              Resources/UK/Messages Resources.Filer.Messages
 include $(TOOLS)/mk/resources.mk

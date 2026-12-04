@@ -1,0 +1,40 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# The thumbnails' host tests (Doc.Plans.Thumbnails 5): MD5 against RFC
+# 1321's suite, the URI and Thumb::MTime, the PNG text reader, the
+# resampler, and the GIF decoder against pictures PIL makes and reads.
+#
+#   gmake          build and run
+
+WORK := work
+
+.PHONY: all clean
+all: $(WORK)/thumbtest
+	python3 mkgifs $(WORK)
+	$(WORK)/thumbtest $(WORK)
+
+$(WORK)/inc/thumbname.h: ../h/thumbname
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+$(WORK)/inc/gif.h: ../h/gif
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/thumbtest: c/thumbtest ../c/thumbname ../c/gif $(WORK)/inc/thumbname.h $(WORK)/inc/gif.h
+	gcc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -DTHUMBNAME_HOST -I$(WORK)/inc \
+	    -o $@ -x c c/thumbtest -x c ../c/thumbname -x c ../c/gif
+
+clean:
+	rm -rf $(WORK)
