@@ -1,0 +1,642 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Mobile broadband (h.mobile, Doc.Plans.MobileBroadband): one modem and
+ * one tethered phone or dongle at a time, the settings, the commands, the
+ * SWI EtherUSB_Mobile, and the module's "USB mobile" worker.
+ *
+ * Everything that talks to a modem happens on the worker: connecting
+ * (which may take half a minute while the modem registers), the status
+ * looks every ten seconds (woken by the ticker, mobile_tick), and taking
+ * a connection down.  The commands and the SWI only set what is wanted
+ * and wake it.  Once a modem says it is connected, its address is set on
+ * its "ww" interface with *IfConfig (the netmask wide enough to hold the
+ * gateway, so that *Route can reach it), a default route is added only
+ * if the machine has none (*Route add default: refused while ej0 has
+ * the default route, which is how the board's lifeline stays where it
+ * is), and the modem's name servers become Inet$Resolvers only if that
+ * is empty.  A tethered phone (NCM, RNDIS) is an Ethernet: it is given
+ * metric 100, so that DHCP ranks it after a wired adaptor, and
+ * *DHCPExecute. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ether.h"
+#include "kernel.h"
+#include "mobile.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "usb.h"
+#include "usbdi.h"
+
+extern void *usb_private_word;
+extern void  usb_mobile_entry(void);
+
+#define CDC_SEND_ENCAPSULATED_COMMAND 0x00u
+#define CDC_GET_ENCAPSULATED_RESPONSE 0x01u
+#define UDESC_CS_INTERFACE            0x24u
+#define UDESC_INTERFACE               0x04u
+#define STATUS_EVERY_CS               1000u
+
+static _kernel_oserror bad_reason = { 0x1E6, "Unknown EtherUSB_Mobile reason" };
+static _kernel_oserror too_small  = { 0x1E6, "EtherUSB_Mobile: the buffer is too small" };
+
+/* The modem, the tethered device, and what the worker is asked to do. */
+static const mobile_ops_t *modem_ops;
+static void               *modem_sc;
+static ether_dev_t        *modem_dev, *tether_dev;
+static mobile_status_t     status;
+static volatile int        status_held;
+static mobile_settings_t   settings;
+static char                apn_override[64];
+static volatile int        want_connect, want_disconnect, want_status, want_tether;
+static volatile int        in_modem;               /* the worker is using modem_sc */
+static volatile unsigned long worker;
+static unsigned            ticks;
+static bool                added_default;          /* the modem's default route is ours to delete */
+
+static void hold(void)
+{
+  while (__atomic_exchange_n(&status_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void release(void)
+{
+  __atomic_store_n(&status_held, 0, __ATOMIC_RELEASE);
+}
+
+static void say(const char *line)
+{
+  usb_say(line);
+}
+
+static void wake(void)
+{
+  unsigned long w = __atomic_load_n(&worker, __ATOMIC_ACQUIRE);
+
+  if (w != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, w);
+}
+
+static void start_worker(void)
+{
+  unsigned long w = 0;
+
+  if (__atomic_load_n(&worker, __ATOMIC_ACQUIRE) != 0 || usb_private_word == NULL)
+    return;
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, usb_mobile_entry, usb_private_word,
+            "USB mobile", -1L, &w) != NULL)
+    w = 0;
+  __atomic_store_n(&worker, w, __ATOMIC_RELEASE);
+}
+
+/* --- the settings file -------------------------------------------------------- */
+
+static void load_settings(void)
+{
+  char    *text = malloc(2048);
+  long     handle = 0, left = 0;
+  size_t   got = 0;
+
+  mobile_settings_default(&settings);
+  if (text == NULL)
+    return;
+  if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4FL, MOBILE_SETTINGS_READ, &handle) == NULL &&
+      handle != 0) {
+    if (_swix(OS_GBPB, _INR(0, 3) | _OUT(3), 4L, handle, text, 2047L, &left) == NULL)
+      got = (size_t)(2047 - left);
+    (void)_swix(OS_Find, _INR(0, 1), 0L, handle);
+  }
+  text[got] = 0;
+  mobile_settings_parse(&settings, text);
+  free(text);
+}
+
+/* --- control requests ------------------------------------------------------- */
+
+bool mobile_send_encap(usbd_device_t *dev, unsigned iface, const void *msg, size_t length)
+{
+  usb_setup_t req;
+
+  req.type = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
+  req.request = CDC_SEND_ENCAPSULATED_COMMAND;
+  req.value = 0;
+  req.index = (uint16_t)iface;
+  req.length = (uint16_t)length;
+  return usbd_do_request_timeout(dev, &req, (void *)(uintptr_t)msg, NULL, 200) ==
+         USBD_NORMAL_COMPLETION;
+}
+
+/* GET_ENCAPSULATED_RESPONSE until something comes or cs have gone: a
+ * device with nothing to say answers with nothing (CDC 1.2 6.2.2) or
+ * refuses, and is asked again a centisecond or two later. */
+size_t mobile_get_encap(usbd_device_t *dev, unsigned iface, void *to, size_t size, unsigned cs)
+{
+  usb_setup_t req;
+  long        start = 0, now = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &start);
+  for (;;) {
+    unsigned actual = 0;
+    int      e;
+    req.type = USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
+    req.request = CDC_GET_ENCAPSULATED_RESPONSE;
+    req.value = 0;
+    req.index = (uint16_t)iface;
+    req.length = (uint16_t)(size > 0xFFFFu ? 0xFFFFu : size);
+    e = usbd_do_request_timeout(dev, &req, to, &actual, 100);
+    if ((e == USBD_NORMAL_COMPLETION || e == USBD_SHORT_XFER) && actual != 0)
+      return actual;
+    if (dev->gone)
+      return 0;
+    (void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
+    if ((unsigned long)(now - start) >= cs)
+      return 0;
+    usb_wait(2);
+  }
+}
+
+/* The class descriptor of this subtype among those after interface iface's
+ * descriptor (alternate 0), before the next interface. */
+const uint8_t *mobile_cs_descriptor(usbd_device_t *dev, unsigned iface, unsigned subtype)
+{
+  bool in = false;
+
+  for (unsigned at = dev->cdesc_length != 0 ? dev->cdesc[0] : 0; at + 3 <= dev->cdesc_length;) {
+    const uint8_t *d = dev->cdesc + at;
+    if (d[0] < 2 || at + d[0] > dev->cdesc_length)
+      break;
+    if (d[1] == UDESC_INTERFACE && d[0] >= 4)
+      in = d[2] == iface && d[3] == 0;
+    else if (in && d[1] == UDESC_CS_INTERFACE && d[2] == subtype)
+      return d;
+    at += d[0];
+  }
+  return NULL;
+}
+
+/* --- coming and going --------------------------------------------------------- */
+
+void mobile_attach(const mobile_ops_t *ops, void *sc, ether_dev_t *dev, const char *product)
+{
+  char line[160];
+
+  start_worker();
+  hold();
+  modem_ops = ops;
+  modem_sc = sc;
+  modem_dev = dev;
+  memset(&status, 0, sizeof status);
+  status.present = MOBILE_MODEM;
+  snprintf(status.kind, sizeof status.kind, "%s", ops->kind);
+  snprintf(status.product, sizeof status.product, "%s", product != NULL ? product : "");
+  ether_name(dev, status.ifname, sizeof status.ifname);
+  status.signal_dbm = MOBILE_SIGNAL_UNKNOWN;
+  status.state = MOBILE_IDLE;
+  release();
+  snprintf(line, sizeof line, "Mobile: %s modem %s is %s; *MobileConnect connects it",
+           ops->kind, product != NULL ? product : "", status.ifname);
+  say(line);
+  load_settings();
+  __atomic_store_n(&want_status, 1, __ATOMIC_RELEASE);
+  if (settings.autoconnect && settings.apn[0] != 0)
+    __atomic_store_n(&want_connect, 1, __ATOMIC_RELEASE);
+  wake();
+}
+
+void mobile_detach(void *sc)
+{
+  if (sc == NULL || sc != modem_sc)
+    return;
+  hold();
+  modem_sc = NULL;                        /* the worker takes no new look at it */
+  modem_ops = NULL;
+  modem_dev = NULL;
+  release();
+  while (__atomic_load_n(&in_modem, __ATOMIC_ACQUIRE) != 0)
+    usb_wait(1);                          /* its requests fail fast now it has gone */
+  hold();
+  if (tether_dev == NULL)
+    memset(&status, 0, sizeof status);
+  else
+    status.state = MOBILE_IDLE;
+  release();
+  say("Mobile: the modem has gone");
+}
+
+void mobile_tethering(ether_dev_t *dev, const char *kind, const char *product)
+{
+  start_worker();
+  hold();
+  if (modem_sc == NULL) {
+    memset(&status, 0, sizeof status);
+    status.present = MOBILE_TETHER;
+    snprintf(status.kind, sizeof status.kind, "%s", kind);
+    snprintf(status.product, sizeof status.product, "%s", product != NULL ? product : "");
+    ether_name(dev, status.ifname, sizeof status.ifname);
+    status.signal_dbm = MOBILE_SIGNAL_UNKNOWN;
+  }
+  tether_dev = dev;
+  release();
+  __atomic_store_n(&want_tether, 1, __ATOMIC_RELEASE);
+  wake();
+}
+
+void mobile_tether_gone(ether_dev_t *dev)
+{
+  hold();
+  if (tether_dev == dev) {
+    tether_dev = NULL;
+    if (status.present == MOBILE_TETHER)
+      memset(&status, 0, sizeof status);
+  }
+  release();
+}
+
+/* --- the worker ----------------------------------------------------------------- */
+
+static void cli(const char *line)
+{
+  char log[200];
+
+  snprintf(log, sizeof log, "Mobile: *%s", line);
+  say(log);
+  (void)_swix(OS_CLI, _IN(0), line);
+}
+
+static char *dotted(uint32_t a, char *buf)
+{
+  sprintf(buf, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16 & 255u),
+          (unsigned)(a >> 8 & 255u), (unsigned)(a & 255u));
+  return buf;
+}
+
+/* The longest netmask that holds both the address and the gateway, and
+ * no shorter than the modem's own prefix asks. */
+static uint32_t mask_for(uint32_t addr, uint32_t gateway, unsigned prefix)
+{
+  unsigned bits = prefix != 0 && prefix <= 32 ? prefix : 32;
+
+  if (gateway != 0)
+    while (bits > 8 && ((addr ^ gateway) >> (32 - bits)) != 0)
+      bits--;
+  return bits == 0 ? 0 : 0xFFFFFFFFu << (32 - bits);
+}
+
+static void configure(const char *ifname, const mobile_ip_t *ip)
+{
+  char     line[160], a[16], m[16], g[16], d0[16], d1[16], now[160];
+  uint32_t mask = mask_for(ip->addr, ip->gateway, ip->prefix);
+  long     len = 0;
+
+  snprintf(line, sizeof line, "IfConfig %s %s netmask %s up", ifname, dotted(ip->addr, a),
+           dotted(mask, m));
+  cli(line);
+  added_default = false;
+  if (ip->gateway != 0) {
+    /* Refused if there is a default route already (ej0's): -e puts the
+     * refusal in Inet$Error, which says whether this one was added. */
+    (void)_swix(OS_SetVarVal, _INR(0, 4), "Inet$Error", NULL, -1L, 0L, 0L);
+    snprintf(line, sizeof line, "Route -e add default %s", dotted(ip->gateway, g));
+    cli(line);
+    len = 0;
+    if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Inet$Error", now, (long)sizeof now - 1, 0L,
+              0L, &len) != NULL)
+      len = 0;
+    added_default = len == 0;
+    if (!added_default)
+      say("Mobile: the machine has a default route already; the modem carries only its own network");
+  }
+  now[0] = 0;
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Inet$Resolvers", now, (long)sizeof now - 1, 0L,
+            0L, &len) != NULL)
+    len = 0;
+  now[len] = 0;
+  if (now[0] == 0 && ip->ndns != 0) {
+    snprintf(line, sizeof line, "%s%s%s", dotted(ip->dns[0], d0), ip->ndns > 1 ? " " : "",
+             ip->ndns > 1 ? dotted(ip->dns[1], d1) : "");
+    (void)_swix(OS_SetVarVal, _INR(0, 4), "Inet$Resolvers", line, (long)strlen(line), 0L, 0L);
+    cli("ResolverConfig");
+  }
+}
+
+/* The address taken off the interface, which takes its network route and
+ * any route through the modem's gateway with it (Internet c.route). */
+static void unconfigure(const char *ifname)
+{
+  char line[120];
+
+  if (added_default) {
+    cli("Route -e delete default");
+    added_default = false;
+  }
+  snprintf(line, sizeof line, "IfConfig %s 0.0.0.0 down", ifname);
+  cli(line);
+}
+
+static void do_connect(void)
+{
+  mobile_ip_t ip;
+  char        why[96] = "", line[200], ifname[8], a[16];
+  bool        ok;
+  mobile_settings_t s;
+
+  load_settings();
+  s = settings;
+  if (apn_override[0] != 0)
+    snprintf(s.apn, sizeof s.apn, "%s", apn_override);
+  hold();
+  if (modem_sc == NULL) {
+    release();
+    return;
+  }
+  __atomic_store_n(&in_modem, 1, __ATOMIC_RELEASE);
+  status.state = MOBILE_CONNECTING;
+  snprintf(status.apn, sizeof status.apn, "%s", s.apn);
+  status.reason[0] = 0;
+  snprintf(ifname, sizeof ifname, "%s", status.ifname);
+  release();
+  snprintf(line, sizeof line, "Mobile: connecting %s with APN \"%s\"", ifname, s.apn);
+  say(line);
+  memset(&ip, 0, sizeof ip);
+  ok = modem_ops->connect(modem_sc, &s, &ip, why, sizeof why);
+  __atomic_store_n(&in_modem, 0, __ATOMIC_RELEASE);
+  hold();
+  if (modem_sc == NULL) {
+    release();
+    return;
+  }
+  status.state = ok ? MOBILE_CONNECTED : MOBILE_FAILED;
+  if (ok) {
+    status.addr = ip.addr;
+    status.gateway = ip.gateway;
+    status.dns[0] = ip.ndns > 0 ? ip.dns[0] : 0;
+    status.dns[1] = ip.ndns > 1 ? ip.dns[1] : 0;
+    status.prefix = ip.prefix;
+  } else
+    snprintf(status.reason, sizeof status.reason, "%s", why);
+  release();
+  if (ok) {
+    ether_link(modem_dev, true, 0, ETHER_DUPLEX_UNKNOWN);
+    snprintf(line, sizeof line, "Mobile: connected, %s is %s", ifname, dotted(ip.addr, a));
+    say(line);
+    configure(ifname, &ip);
+  } else {
+    snprintf(line, sizeof line, "Mobile: not connected: %s", why);
+    say(line);
+  }
+}
+
+static void do_disconnect(void)
+{
+  char ifname[8];
+
+  hold();
+  if (modem_sc == NULL || status.state == MOBILE_IDLE) {
+    release();
+    return;
+  }
+  __atomic_store_n(&in_modem, 1, __ATOMIC_RELEASE);
+  status.state = MOBILE_DISCONNECTING;
+  snprintf(ifname, sizeof ifname, "%s", status.ifname);
+  release();
+  unconfigure(ifname);
+  ether_link(modem_dev, false, 0, ETHER_DUPLEX_UNKNOWN);
+  modem_ops->disconnect(modem_sc);
+  __atomic_store_n(&in_modem, 0, __ATOMIC_RELEASE);
+  hold();
+  status.state = MOBILE_IDLE;
+  status.addr = status.gateway = status.dns[0] = status.dns[1] = 0;
+  snprintf(status.reason, sizeof status.reason, "Disconnected");
+  release();
+  say("Mobile: disconnected");
+}
+
+static void do_status(void)
+{
+  int      dbm = MOBILE_SIGNAL_UNKNOWN;
+  unsigned reg = MOBILE_REG_UNKNOWN;
+  char     op[48] = "";
+
+  hold();
+  if (modem_sc == NULL) {
+    release();
+    return;
+  }
+  __atomic_store_n(&in_modem, 1, __ATOMIC_RELEASE);
+  release();
+  modem_ops->status(modem_sc, &dbm, &reg, op, sizeof op);
+  __atomic_store_n(&in_modem, 0, __ATOMIC_RELEASE);
+  hold();
+  status.signal_dbm = dbm;
+  status.registration = reg;
+  snprintf(status.operator_name, sizeof status.operator_name, "%s", op);
+  release();
+}
+
+static void do_tether(void)
+{
+  char ifname[8], line[80];
+
+  hold();
+  if (tether_dev == NULL) {
+    release();
+    return;
+  }
+  ether_name(tether_dev, ifname, sizeof ifname);
+  release();
+  snprintf(line, sizeof line, "IfConfig %s metric 100", ifname);
+  cli(line);
+  snprintf(line, sizeof line, "DHCPExecute -e %s", ifname);
+  cli(line);
+}
+
+_kernel_oserror *usb_mobile_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *usb_mobile_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (__atomic_exchange_n(&want_tether, 0, __ATOMIC_ACQ_REL) != 0)
+    do_tether();
+  if (__atomic_exchange_n(&want_disconnect, 0, __ATOMIC_ACQ_REL) != 0)
+    do_disconnect();
+  if (__atomic_exchange_n(&want_connect, 0, __ATOMIC_ACQ_REL) != 0)
+    do_connect();
+  if (__atomic_exchange_n(&want_status, 0, __ATOMIC_ACQ_REL) != 0)
+    do_status();
+  return NULL;
+}
+
+/* Each centisecond from c.usb's ticker: a status look every 10 s while
+ * there is a modem.  Never waits. */
+void mobile_tick(void)
+{
+  if (++ticks % STATUS_EVERY_CS != 0 || modem_sc == NULL)
+    return;
+  __atomic_store_n(&want_status, 1, __ATOMIC_RELEASE);
+  wake();
+}
+
+void mobile_final(void)
+{
+  unsigned long w = __atomic_exchange_n(&worker, 0ul, __ATOMIC_ACQ_REL);
+
+  if (w != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, w);
+}
+
+/* --- the commands and the SWI ------------------------------------------------- */
+
+static void connect_request(const char *apn)
+{
+  size_t n = 0;
+
+  while (apn != NULL && apn[n] > ' ' && n + 1 < sizeof apn_override) {
+    apn_override[n] = apn[n];
+    n++;
+  }
+  apn_override[n] = 0;
+  __atomic_store_n(&want_connect, 1, __ATOMIC_RELEASE);
+  wake();
+}
+
+static const char *state_name(unsigned s)
+{
+  switch (s) {
+  case MOBILE_CONNECTING:    return "connecting";
+  case MOBILE_CONNECTED:     return "connected";
+  case MOBILE_FAILED:        return "not connected (the last try failed)";
+  case MOBILE_DISCONNECTING: return "disconnecting";
+  default:                   return "not connected";
+  }
+}
+
+static const char *reg_name(unsigned r)
+{
+  switch (r) {
+  case MOBILE_REG_NONE:      return "not registered";
+  case MOBILE_REG_SEARCHING: return "searching";
+  case MOBILE_REG_HOME:      return "home network";
+  case MOBILE_REG_ROAMING:   return "roaming";
+  case MOBILE_REG_DENIED:    return "registration denied";
+  default:                   return "unknown";
+  }
+}
+
+static void info(void)
+{
+  mobile_status_t s;
+  char            line[200], a[16], g[16];
+
+  hold();
+  s = status;
+  release();
+  if (s.present == MOBILE_NONE) {
+    say("No mobile broadband device is connected (a USB modem using MBIM or QMI, or a phone "
+        "or dongle using NCM or RNDIS).");
+    return;
+  }
+  snprintf(line, sizeof line, "%s: %s %s (%s)", s.ifname,
+           s.present == MOBILE_MODEM ? "modem" : "tethered device", s.product, s.kind);
+  say(line);
+  if (s.present == MOBILE_TETHER) {
+    say("  An Ethernet to this machine: DHCP gives its address (*IfConfig, *DHCPInfo).");
+    return;
+  }
+  if (s.signal_dbm != MOBILE_SIGNAL_UNKNOWN)
+    snprintf(line, sizeof line, "  Signal %d dBm, %s%s%s", (int)s.signal_dbm, reg_name(s.registration),
+             s.operator_name[0] != 0 ? ", " : "", s.operator_name);
+  else
+    snprintf(line, sizeof line, "  Signal unknown, %s%s%s", reg_name(s.registration),
+             s.operator_name[0] != 0 ? ", " : "", s.operator_name);
+  say(line);
+  snprintf(line, sizeof line, "  %s%s%s", state_name(s.state), s.apn[0] != 0 ? ", APN " : "",
+           s.apn);
+  say(line);
+  if (s.state == MOBILE_CONNECTED) {
+    snprintf(line, sizeof line, "  Address %s/%u, gateway %s", dotted(s.addr, a), (unsigned)s.prefix,
+             dotted(s.gateway, g));
+    say(line);
+  } else if (s.reason[0] != 0) {
+    snprintf(line, sizeof line, "  %s", s.reason);
+    say(line);
+  }
+}
+
+void mobile_command(int which, const char *tail)
+{
+  switch (which) {
+  case MOBILE_CMD_CONNECT:
+    if (modem_sc == NULL) {
+      say(tether_dev != NULL ? "The mobile device is tethered: it is connected as an Ethernet."
+                             : "No mobile broadband modem is connected.");
+      return;
+    }
+    connect_request(tail);
+    say("Connecting: *MobileInfo says how it went.");
+    return;
+  case MOBILE_CMD_DISCONNECT:
+    __atomic_store_n(&want_disconnect, 1, __ATOMIC_RELEASE);
+    wake();
+    return;
+  default:
+    info();
+    return;
+  }
+}
+
+/* EtherUSB_Mobile (&5520C): R0 the reason.
+ *   0  Read state: R1 a buffer, R2 its size (at least sizeof
+ *      mobile_status_t, h.mobile) -> the state in it, R2 the size used.
+ *   1  Connect: R1 an APN (0: the settings file's).  Returns at once.
+ *   2  Disconnect.  Returns at once.
+ *   3  Settings changed (the page wrote <Choices$Write>.Network.Mobile):
+ *      nothing to do today, since every connection reads the file
+ *      afresh; kept so that the page need not know that. */
+_kernel_oserror *mobile_swi(_kernel_swi_regs *r)
+{
+  switch (r->r[0]) {
+  case 0: {
+    mobile_status_t *to = (mobile_status_t *)r->r[1];
+    if ((size_t)r->r[2] < sizeof *to)
+      return &too_small;
+    hold();
+    *to = status;
+    release();
+    to->size = (uint32_t)sizeof *to;
+    r->r[2] = (long)sizeof *to;
+    return NULL;
+  }
+  case 1:
+    if (modem_sc == NULL)
+      return NULL;
+    connect_request(r->r[1] != 0 ? (const char *)r->r[1] : NULL);
+    return NULL;
+  case 2:
+    __atomic_store_n(&want_disconnect, 1, __ATOMIC_RELEASE);
+    wake();
+    return NULL;
+  case 3:
+    return NULL;
+  default:
+    return &bad_reason;
+  }
+}

@@ -1,0 +1,280 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* CDC NCM (USB-IF Network Control Model 1.0; Doc.Plans.MobileBroadband):
+ * iPhones' and newer Android phones' USB tethering, 4G and 5G dongles in
+ * "router" mode, and fast USB Ethernet adaptors.  An Ethernet through
+ * c.ether ("ej"), written from the specification.
+ *
+ * The communication interface is class 2 subclass &0D; its union
+ * descriptor names the data interface, its Ethernet networking
+ * descriptor (&0F) the string holding the MAC address.  GET_NTB_
+ * PARAMETERS gives the device's block sizes and OUT alignment; the data
+ * interface's alternate setting 1 starts the function (NCM 1.0 7.2).
+ * Frames cross in NTB16 blocks (c.mbcodec): several coming in, one to a
+ * block going out.  The link follows NETWORK_CONNECTION on the interrupt
+ * endpoint, as c.cdce's does.  A device whose configuration also offers
+ * CDC Ethernet is c.cdce's, which comes first. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ether.h"
+#include "mbcodec.h"
+#include "mobile.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "usb.h"
+#include "usbdi.h"
+
+extern const usbd_driver_t cdcncm_driver;
+
+#define UICLASS_COMM     0x02u
+#define UISUBCLASS_NCM   0x0Du
+#define UDESCSUB_UNION   0x06u
+#define UDESCSUB_ENF     0x0Fu
+#define UCDC_SET_ETHERNET_PACKET_FILTER 0x43u
+#define NCM_GET_NTB_PARAMETERS 0x80u
+#define NCM_SET_NTB_FORMAT     0x84u
+#define NCM_SET_NTB_INPUT_SIZE 0x86u
+#define UCDC_N_NETWORK_CONNECTION      0x00u
+#define UCDC_N_CONNECTION_SPEED_CHANGE 0x2Au
+
+#define RX_XFERS 2u
+#define TX_XFERS 8u
+#define RX_BYTES 16384u
+#define TX_BYTES 2048u
+
+typedef struct {
+  usbd_device_t    *udev;
+  usbd_interface_t *ctl, *data;
+  usbd_pipe_t      *rx, *tx, *intr;
+  usbd_xfer_t      *rxx[RX_XFERS], *txx[TX_XFERS];
+  volatile int      tx_busy[TX_XFERS];
+  unsigned          out_divisor, sequence, rx_bytes;
+  ether_dev_t      *dev;
+} ncm_t;
+
+static bool ncm_match(usbd_interface_t *iface)
+{
+  return iface->idesc->interface_class == UICLASS_COMM &&
+         iface->idesc->interface_subclass == UISUBCLASS_NCM && iface->idesc->alternate == 0;
+}
+
+static void rx_dgram(void *ctx, unsigned session, const uint8_t *d, size_t n)
+{
+  ncm_t *sc = ctx;
+
+  (void)session;
+  if (n >= ETHER_HDR_LEN)
+    ether_receive(sc->dev, d, n);
+  else
+    ether_rx_error(sc->dev);
+}
+
+static void rx_done(usbd_xfer_t *x, void *priv, int status)
+{
+  ncm_t *sc = priv;
+
+  if (status == USBD_CANCELLED || sc->udev->gone)
+    return;
+  if ((status == USBD_NORMAL_COMPLETION || status == USBD_SHORT_XFER) && x->actual != 0 &&
+      ntb_parse(x->buffer, x->actual, NDP16_NCM_NOCRC, rx_dgram, sc) < 0)
+    ether_rx_error(sc->dev);
+  usbd_setup_xfer(x, sc->rx, sc, sc->rx_bytes, USBD_SHORT_XFER_OK, 0, rx_done);
+  (void)usbd_transfer(x);
+}
+
+static void tx_done(usbd_xfer_t *x, void *priv, int status)
+{
+  ncm_t *sc = priv;
+
+  (void)status;
+  for (unsigned i = 0; i < TX_XFERS; i++)
+    if (sc->txx[i] == x)
+      __atomic_store_n(&sc->tx_busy[i], 0, __ATOMIC_RELEASE);
+}
+
+static bool ncm_transmit(ether_dev_t *dev, const uint8_t *frame, size_t length)
+{
+  ncm_t *sc = ether_softc(dev);
+
+  for (unsigned i = 0; i < TX_XFERS; i++) {
+    usbd_xfer_t  *x = sc->txx[i];
+    ntb_builder_t b;
+    size_t        n;
+    if (__atomic_exchange_n(&sc->tx_busy[i], 1, __ATOMIC_ACQUIRE) != 0)
+      continue;
+    ntb_begin(&b, x->buffer, TX_BYTES, sc->out_divisor, NDP16_NCM_NOCRC);
+    if (!ntb_add(&b, frame, length) ||
+        (n = ntb_finish(&b, __atomic_fetch_add(&sc->sequence, 1u, __ATOMIC_RELAXED))) == 0) {
+      __atomic_store_n(&sc->tx_busy[i], 0, __ATOMIC_RELEASE);
+      return false;
+    }
+    usbd_setup_xfer(x, sc->tx, sc, (unsigned)n, 0, 0, tx_done);
+    if (usbd_transfer(x) != USBD_IN_PROGRESS) {
+      __atomic_store_n(&sc->tx_busy[i], 0, __ATOMIC_RELEASE);
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+static const ether_backend_t ncm_backend = { "cdcncm", ncm_transmit };
+
+static void intr_done(usbd_xfer_t *x, void *priv, int status)
+{
+  ncm_t         *sc = priv;
+  const uint8_t *n = x->buffer;
+
+  if ((status != USBD_NORMAL_COMPLETION && status != USBD_SHORT_XFER) || sc->dev == NULL ||
+      x->actual < 8 || n[0] != 0xA1u)
+    return;
+  if (n[1] == UCDC_N_NETWORK_CONNECTION)
+    ether_link(sc->dev, (n[2] | n[3] << 8) != 0, 0, ETHER_DUPLEX_UNKNOWN);
+  else if (n[1] == UCDC_N_CONNECTION_SPEED_CHANGE && x->actual >= 16) {
+    uint32_t bps = mb_get32(n + 8);
+    if (bps != 0)
+      ether_link(sc->dev, true, bps / 1000000u, ETHER_DUPLEX_UNKNOWN);
+  }
+}
+
+static int hexdigit(char c)
+{
+  return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10
+       : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 0;
+}
+
+static usbd_interface_t *interface_numbered(usbd_device_t *dev, unsigned number)
+{
+  for (unsigned i = 0; i < dev->interfaces; i++)
+    if (dev->iface[i].idesc->number == number)
+      return &dev->iface[i];
+  return NULL;
+}
+
+static void class_request(usbd_device_t *dev, unsigned dir, unsigned request, unsigned value,
+                          unsigned iface, void *data, unsigned length, unsigned *actual)
+{
+  usb_setup_t req;
+
+  req.type = (uint8_t)(dir | USB_TYPE_CLASS | USB_RECIP_INTERFACE);
+  req.request = (uint8_t)request;
+  req.value = (uint16_t)value;
+  req.index = (uint16_t)iface;
+  req.length = (uint16_t)length;
+  (void)usbd_do_request(dev, &req, data, actual);
+}
+
+static bool ncm_attach(usbd_interface_t *iface)
+{
+  usbd_device_t                   *dev = iface->device;
+  unsigned                         control = iface->idesc->number;
+  const uint8_t                   *u = mobile_cs_descriptor(dev, control, UDESCSUB_UNION);
+  const uint8_t                   *enf = mobile_cs_descriptor(dev, control, UDESCSUB_ENF);
+  const usb_endpoint_descriptor_t *in, *out, *notify;
+  ncm_t                           *sc;
+  uint8_t                          ntb[28], mac[ETHER_ADDR_LEN] = { 0x02, 0, 0, 0, 0, 0 };
+  unsigned                         got = 0;
+  char                             text[40], line[160];
+
+  if (u == NULL || u[0] < 5)
+    return false;
+  sc = calloc(1, sizeof *sc);
+  if (sc == NULL)
+    return false;
+  sc->udev = dev;
+  sc->ctl = iface;
+  sc->data = interface_numbered(dev, u[4]);
+  sc->out_divisor = 4;
+  sc->rx_bytes = RX_BYTES;
+  if (sc->data == NULL) {
+    free(sc);
+    return false;
+  }
+  if (enf != NULL && enf[0] >= 13 &&
+      usbd_get_string(dev, enf[3], text, sizeof text) == USBD_NORMAL_COMPLETION && strlen(text) >= 12)
+    for (unsigned i = 0; i < 6; i++)
+      mac[i] = (uint8_t)(hexdigit(text[2 * i]) << 4 | hexdigit(text[2 * i + 1]));
+
+  class_request(dev, USB_DIR_IN, NCM_GET_NTB_PARAMETERS, 0, control, ntb, sizeof ntb, &got);
+  if (got >= 28) {
+    uint32_t in_max = mb_get32(ntb + 4);
+    sc->out_divisor = mb_get16(ntb + 18) >= 4 ? mb_get16(ntb + 18) : 4u;
+    if (in_max >= 2048 && in_max < RX_BYTES)
+      sc->rx_bytes = in_max;
+    if (in_max > RX_BYTES) {
+      uint8_t size[4];
+      mb_put32(size, RX_BYTES);
+      class_request(dev, USB_DIR_OUT, NCM_SET_NTB_INPUT_SIZE, 0, control, size, 4, NULL);
+    }
+  }
+  class_request(dev, USB_DIR_OUT, NCM_SET_NTB_FORMAT, 0, control, NULL, 0, NULL);   /* NTB16 */
+  class_request(dev, USB_DIR_OUT, UCDC_SET_ETHERNET_PACKET_FILTER, 0x000E, control, NULL, 0, NULL);
+  if (usbd_set_interface(sc->data, 1) != USBD_NORMAL_COMPLETION) {
+    free(sc);
+    return false;
+  }
+  in = usbd_find_endpoint(sc->data, UE_BULK, UE_DIR_IN);
+  out = usbd_find_endpoint(sc->data, UE_BULK, 0);
+  notify = usbd_find_endpoint(sc->ctl, UE_INTERRUPT, UE_DIR_IN);
+  if (in == NULL || out == NULL || usbd_open_pipe(sc->data, in->address, &sc->rx) != USBD_NORMAL_COMPLETION ||
+      usbd_open_pipe(sc->data, out->address, &sc->tx) != USBD_NORMAL_COMPLETION) {
+    free(sc);
+    return false;
+  }
+  for (unsigned i = 0; i < RX_XFERS; i++)
+    sc->rxx[i] = usbd_alloc_xfer(dev, sc->rx_bytes);
+  for (unsigned i = 0; i < TX_XFERS; i++)
+    if ((sc->txx[i] = usbd_alloc_xfer(dev, TX_BYTES)) == NULL)
+      sc->tx_busy[i] = 1;
+  sc->ctl->driver = sc->data->driver = &cdcncm_driver;
+  sc->ctl->softc = sc->data->softc = sc;
+  snprintf(line, sizeof line, "cdcncm: device %u is CDC NCM: control interface %u, data %u, "
+           "blocks of %u bytes in, OUT alignment %u", dev->address, control,
+           sc->data->idesc->number, sc->rx_bytes, sc->out_divisor);
+  usb_say(line);
+  sc->dev = ether_attach(&ncm_backend, sc, dev, mac, "CDC NCM");
+  if (sc->dev == NULL)
+    return true;
+  ether_link(sc->dev, true, 0, ETHER_DUPLEX_UNKNOWN);
+  if (notify != NULL)
+    (void)usbd_open_pipe_intr(sc->ctl, notify->address, sc, 16, intr_done, &sc->intr);
+  for (unsigned i = 0; i < RX_XFERS; i++)
+    if (sc->rxx[i] != NULL) {
+      usbd_setup_xfer(sc->rxx[i], sc->rx, sc, sc->rx_bytes, USBD_SHORT_XFER_OK, 0, rx_done);
+      (void)usbd_transfer(sc->rxx[i]);
+    }
+  mobile_tethering(sc->dev, "NCM", dev->product[0] != 0 ? dev->product : "CDC NCM");
+  return true;
+}
+
+static void ncm_detach(usbd_device_t *dev, void *softc)
+{
+  ncm_t *sc = softc;
+
+  (void)dev;
+  if (sc == NULL || sc->dev == NULL)
+    return;
+  mobile_tether_gone(sc->dev);
+  ether_detach(sc->dev);
+  sc->dev = NULL;
+}
+
+const usbd_driver_t cdcncm_driver = { "cdcncm", NULL, NULL, ncm_match, ncm_attach, ncm_detach };

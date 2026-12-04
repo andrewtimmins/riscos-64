@@ -1,0 +1,470 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Qualcomm QMI modems (Doc.Plans.MobileBroadband): Quectel, Sierra
+ * Wireless, Telit and others' modules in their default mode.  The
+ * protocol as the libqmi project documents it, facts only, nothing of
+ * any driver's code.
+ *
+ * QMI has no class of its own: the modem's network function is a vendor
+ * interface (class &FF) with a bulk pair and an interrupt endpoint, and
+ * which interface it is depends on the product, so the devices are named
+ * in a table (VID, PID, interface), the numbers their makers publish.
+ * QMUX messages go as CDC encapsulated commands to that interface;
+ * client ids for WDS (data), NAS (network), DMS (device, the PIN) and
+ * WDA (the data format) are allocated through CTL.  WDA's Set Data
+ * Format asks for raw IP; a modem that refuses it frames packets in
+ * Ethernet headers (802.3 mode), which this then adds and removes.  The
+ * unit is a raw-IP "ww" one (c.ether), up once WDS has a connection. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ether.h"
+#include "mbcodec.h"
+#include "mobile.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "usb.h"
+#include "usbdi.h"
+
+extern const usbd_driver_t qmi_driver;
+
+#define RX_XFERS  4u
+#define TX_XFERS  8u
+#define XFER_BYTES 2048u
+#define CTL_BYTES 2048u
+
+/* The QMI interfaces makers publish for their modules. */
+static const struct { uint16_t vendor, product; uint8_t iface; const char *name; } known[] = {
+  { 0x2C7C, 0x0125, 4, "Quectel EC25/EG25" },
+  { 0x2C7C, 0x0121, 4, "Quectel EC21" },
+  { 0x2C7C, 0x0296, 4, "Quectel BG96" },
+  { 0x2C7C, 0x0306, 4, "Quectel EP06/EG06" },
+  { 0x2C7C, 0x0512, 4, "Quectel EG12/EM12" },
+  { 0x2C7C, 0x0800, 4, "Quectel RM500Q" },
+  { 0x05C6, 0x9215, 4, "Quectel EC20 (Qualcomm ID)" },
+  { 0x1199, 0x9071, 8, "Sierra Wireless MC7455/EM7455" },
+  { 0x1199, 0x9079, 8, "Sierra Wireless EM7455" },
+  { 0x1199, 0x68C0, 8, "Sierra Wireless MC7304" },
+  { 0x1BC7, 0x1201, 2, "Telit LE910C1" },
+};
+#define KNOWN (sizeof known / sizeof known[0])
+
+typedef struct {
+  usbd_device_t    *udev;
+  usbd_interface_t *iface;
+  unsigned          number;
+  usbd_pipe_t      *rx, *tx;
+  usbd_xfer_t      *rxx[RX_XFERS], *txx[TX_XFERS];
+  volatile int      tx_busy[TX_XFERS];
+  ether_dev_t      *dev;
+  bool              ether_framing;         /* WDA refused raw IP */
+  unsigned          wds, nas, dms, wda;    /* client ids, 0 none */
+  unsigned          tid;
+  uint32_t          handle;                /* WDS packet data handle, 0 none */
+  uint8_t          *msg, *reply;
+  const char       *name;
+} qmi_t;
+
+static int known_index(const usbd_interface_t *iface)
+{
+  const usbd_device_t *d = iface->device;
+
+  if (iface->idesc->interface_class != 0xFF || iface->idesc->alternate != 0)
+    return -1;
+  for (unsigned i = 0; i < KNOWN; i++)
+    if (known[i].vendor == d->ddesc.vendor && known[i].product == d->ddesc.product &&
+        known[i].iface == iface->idesc->number)
+      return (int)i;
+  return -1;
+}
+
+static bool qmi_match(usbd_interface_t *iface)
+{
+  return known_index(iface) >= 0;
+}
+
+/* --- data ------------------------------------------------------------------------ */
+
+static void rx_done(usbd_xfer_t *x, void *priv, int status)
+{
+  qmi_t *sc = priv;
+
+  if (status == USBD_CANCELLED || sc->udev->gone)
+    return;
+  if ((status == USBD_NORMAL_COMPLETION || status == USBD_SHORT_XFER) && x->actual != 0) {
+    const uint8_t *p = x->buffer;
+    size_t         n = x->actual;
+    if (sc->ether_framing) {
+      if (n > ETHER_HDR_LEN)
+        ether_receive_ip(sc->dev, p + ETHER_HDR_LEN, n - ETHER_HDR_LEN);
+    } else
+      ether_receive_ip(sc->dev, p, n);
+  }
+  usbd_setup_xfer(x, sc->rx, sc, XFER_BYTES, USBD_SHORT_XFER_OK, 0, rx_done);
+  (void)usbd_transfer(x);
+}
+
+static void tx_done(usbd_xfer_t *x, void *priv, int status)
+{
+  qmi_t *sc = priv;
+
+  (void)status;
+  for (unsigned i = 0; i < TX_XFERS; i++)
+    if (sc->txx[i] == x)
+      __atomic_store_n(&sc->tx_busy[i], 0, __ATOMIC_RELEASE);
+}
+
+static bool qmi_transmit(ether_dev_t *dev, const uint8_t *packet, size_t length)
+{
+  qmi_t *sc = ether_softc(dev);
+
+  for (unsigned i = 0; i < TX_XFERS; i++) {
+    usbd_xfer_t *x = sc->txx[i];
+    uint8_t     *b;
+    size_t       n = length;
+    if (__atomic_exchange_n(&sc->tx_busy[i], 1, __ATOMIC_ACQUIRE) != 0)
+      continue;
+    b = x->buffer;
+    if (sc->ether_framing) {               /* to anyone, from us, IPv4 or IPv6 */
+      memset(b, 0xFF, 6);
+      memset(b + 6, 0, 6);
+      b[6] = 0x02;
+      b[12] = (packet[0] >> 4) == 6 ? 0x86 : 0x08;
+      b[13] = (packet[0] >> 4) == 6 ? 0xDD : 0x00;
+      memcpy(b + ETHER_HDR_LEN, packet, length);
+      n += ETHER_HDR_LEN;
+    } else
+      memcpy(b, packet, length);
+    usbd_setup_xfer(x, sc->tx, sc, (unsigned)n, 0, 0, tx_done);
+    if (usbd_transfer(x) != USBD_IN_PROGRESS) {
+      __atomic_store_n(&sc->tx_busy[i], 0, __ATOMIC_RELEASE);
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+static const ether_backend_t qmi_backend = { "qmi", qmi_transmit };
+
+/* --- QMUX transactions ------------------------------------------------------------ */
+
+static bool transact(qmi_t *sc, qmi_msg_t *m, qmi_reply_t *r, unsigned cs, char *why,
+                     size_t why_size)
+{
+  size_t   n = qmi_finish(m);
+  unsigned service = m->buf[4], client = m->buf[5];
+  unsigned tid = m->ctl ? m->buf[7] : mb_get16(m->buf + 7);
+  long     start = 0, now = 0;
+
+  if (n == 0 || !mobile_send_encap(sc->udev, sc->number, m->buf, n)) {
+    snprintf(why, why_size, "The modem did not take the request");
+    return false;
+  }
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &start);
+  for (;;) {
+    size_t got;
+    (void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
+    if ((unsigned long)(now - start) >= cs || sc->udev->gone)
+      break;
+    got = mobile_get_encap(sc->udev, sc->number, sc->reply, CTL_BYTES, cs - (unsigned)(now - start));
+    if (got == 0)
+      break;
+    if (!qmi_parse(sc->reply, got, r) || r->service != service || r->tid != tid ||
+        (service != QMI_CTL && r->client != client))
+      continue;
+    if ((service == QMI_CTL && (r->flags & 1u) == 0) || (service != QMI_CTL && (r->flags & 2u) == 0))
+      continue;                            /* an indication */
+    if (r->has_result && r->result != 0) {
+      snprintf(why, why_size, "The modem refused (QMI error %u)", r->error);
+      return false;
+    }
+    return true;
+  }
+  snprintf(why, why_size, "The modem did not answer");
+  return false;
+}
+
+static void begin(qmi_t *sc, qmi_msg_t *m, unsigned service, unsigned client, unsigned message)
+{
+  sc->tid = (sc->tid + 1u) & (service == QMI_CTL ? 0xFFu : 0xFFFFu);
+  if (sc->tid == 0)
+    sc->tid = 1;
+  qmi_begin(m, sc->msg, CTL_BYTES, service, client, sc->tid, message);
+}
+
+static unsigned client_id(qmi_t *sc, unsigned service)
+{
+  qmi_msg_t      m;
+  qmi_reply_t    r;
+  const uint8_t *v;
+  size_t         n;
+  char           why[80];
+
+  begin(sc, &m, QMI_CTL, 0, QMI_CTL_GET_CLIENT_ID);
+  qmi_tlv8(&m, 0x01, service);
+  if (!transact(sc, &m, &r, 300, why, sizeof why) || (v = qmi_find_tlv(&r, 0x01, &n)) == NULL ||
+      n < 2 || v[0] != service)
+    return 0;
+  return v[1];
+}
+
+static uint32_t le32(const qmi_reply_t *r, unsigned type)
+{
+  size_t         n;
+  const uint8_t *v = qmi_find_tlv(r, type, &n);
+
+  return v != NULL && n >= 4 ? mb_get32(v) : 0;
+}
+
+/* NAS Get Serving System: the registration and the operator's name. */
+static unsigned serving(qmi_t *sc, bool *roaming, char *op, size_t op_size)
+{
+  qmi_msg_t      m;
+  qmi_reply_t    r;
+  const uint8_t *v;
+  size_t         n;
+  char           why[80];
+  unsigned       reg = MOBILE_REG_UNKNOWN;
+
+  *roaming = false;
+  if (sc->nas == 0)
+    return reg;
+  begin(sc, &m, QMI_NAS, sc->nas, QMI_NAS_GET_SERVING);
+  if (!transact(sc, &m, &r, 300, why, sizeof why))
+    return reg;
+  if ((v = qmi_find_tlv(&r, 0x01, &n)) != NULL && n >= 1)
+    reg = v[0] == 1 ? MOBILE_REG_HOME : v[0] == 0 ? MOBILE_REG_NONE : v[0] == 2 ? MOBILE_REG_SEARCHING
+        : v[0] == 3 ? MOBILE_REG_DENIED : MOBILE_REG_UNKNOWN;
+  if ((v = qmi_find_tlv(&r, 0x10, &n)) != NULL && n >= 1 && v[0] == 0)
+    *roaming = true;                       /* the roaming indicator: 0 is on */
+  if (reg == MOBILE_REG_HOME && *roaming)
+    reg = MOBILE_REG_ROAMING;
+  if (op != NULL && (v = qmi_find_tlv(&r, 0x12, &n)) != NULL && n >= 5) {
+    size_t len = v[4] < n - 5 ? v[4] : n - 5, k = 0;
+    for (size_t i = 0; i < len && k + 1 < op_size; i++)
+      op[k++] = (char)(v[5 + i] >= 32 && v[5 + i] < 127 ? v[5 + i] : '?');
+    op[k] = 0;
+  }
+  return reg;
+}
+
+static bool qmi_connect(void *ctx, const mobile_settings_t *s, mobile_ip_t *ip, char *why,
+                        size_t why_size)
+{
+  qmi_t       *sc = ctx;
+  qmi_msg_t    m;
+  qmi_reply_t  r;
+  bool         roaming;
+  uint32_t     mask;
+
+  if (s->apn[0] == 0) {
+    snprintf(why, why_size, "No APN is set (Configure, Network, Mobile)");
+    return false;
+  }
+  if (sc->wds == 0) {
+    snprintf(why, why_size, "The modem gave no data client");
+    return false;
+  }
+  if (s->pin[0] != 0 && sc->dms != 0) {
+    uint8_t pin[16];
+    size_t  n = strlen(s->pin) < 12 ? strlen(s->pin) : 12;
+    pin[0] = 1;                              /* PIN1 */
+    pin[1] = (uint8_t)n;
+    memcpy(pin + 2, s->pin, n);
+    begin(sc, &m, QMI_DMS, sc->dms, QMI_DMS_VERIFY_PIN);
+    qmi_tlv(&m, 0x01, pin, n + 2);
+    (void)transact(sc, &m, &r, 500, why, why_size);   /* refused if it was not locked */
+  }
+  for (unsigned tries = 0;; tries++) {
+    unsigned reg = serving(sc, &roaming, NULL, 0);
+    if (reg == MOBILE_REG_ROAMING && !s->roaming) {
+      snprintf(why, why_size, "Roaming, which the settings do not allow");
+      return false;
+    }
+    if (reg == MOBILE_REG_HOME || reg == MOBILE_REG_ROAMING)
+      break;
+    if (reg == MOBILE_REG_DENIED) {
+      snprintf(why, why_size, "The network refused the SIM");
+      return false;
+    }
+    if (tries >= 15 || sc->udev->gone || sc->nas == 0) {
+      if (sc->nas == 0)
+        break;                               /* nothing to ask: try anyway */
+      snprintf(why, why_size, "The modem found no network to register with");
+      return false;
+    }
+    usb_wait(200);
+  }
+  begin(sc, &m, QMI_WDS, sc->wds, QMI_WDS_START_NETWORK);
+  qmi_tlv(&m, 0x14, s->apn, strlen(s->apn));
+  if (s->auth != MOBILE_AUTH_NONE)
+    qmi_tlv8(&m, 0x16, s->auth == MOBILE_AUTH_PAP ? 1u : 2u);
+  if (s->user[0] != 0)
+    qmi_tlv(&m, 0x17, s->user, strlen(s->user));
+  if (s->password[0] != 0)
+    qmi_tlv(&m, 0x18, s->password, strlen(s->password));
+  qmi_tlv8(&m, 0x19, 4);                     /* IPv4 */
+  if (!transact(sc, &m, &r, 6000, why, why_size)) {
+    size_t         n;
+    const uint8_t *v = qmi_find_tlv(&r, 0x10, &n);
+    if (v != NULL && n >= 2)
+      snprintf(why, why_size, "The operator ended the call (reason %u; APN \"%s\")", mb_get16(v),
+               s->apn);
+    return false;
+  }
+  sc->handle = le32(&r, 0x01);
+  begin(sc, &m, QMI_WDS, sc->wds, QMI_WDS_GET_RUNTIME);
+  qmi_tlv32(&m, 0x10, 0x10u | 0x100u | 0x200u | 0x2000u);   /* DNS, address, gateway, MTU */
+  if (!transact(sc, &m, &r, 500, why, why_size) || le32(&r, 0x1E) == 0) {
+    snprintf(why, why_size, "Connected, but the modem gave no IPv4 address");
+    return false;
+  }
+  ip->addr = le32(&r, 0x1E);
+  ip->gateway = le32(&r, 0x20);
+  mask = le32(&r, 0x21);
+  ip->prefix = 0;
+  while (ip->prefix < 32 && (mask & (0x80000000u >> ip->prefix)) != 0)
+    ip->prefix++;
+  ip->dns[0] = le32(&r, 0x15);
+  ip->dns[1] = le32(&r, 0x16);
+  ip->ndns = ip->dns[0] == 0 ? 0u : ip->dns[1] == 0 ? 1u : 2u;
+  ip->mtu = le32(&r, 0x29);
+  return true;
+}
+
+static void qmi_disconnect(void *ctx)
+{
+  qmi_t      *sc = ctx;
+  qmi_msg_t   m;
+  qmi_reply_t r;
+  char        why[80];
+
+  if (sc->wds == 0 || sc->handle == 0)
+    return;
+  begin(sc, &m, QMI_WDS, sc->wds, QMI_WDS_STOP_NETWORK);
+  qmi_tlv32(&m, 0x01, sc->handle);
+  (void)transact(sc, &m, &r, 500, why, sizeof why);
+  sc->handle = 0;
+}
+
+static void qmi_status(void *ctx, int *dbm, unsigned *registration, char *op, size_t op_size)
+{
+  qmi_t         *sc = ctx;
+  qmi_msg_t      m;
+  qmi_reply_t    r;
+  const uint8_t *v;
+  size_t         n;
+  bool           roaming;
+  char           why[80];
+
+  if (sc->nas == 0)
+    return;
+  begin(sc, &m, QMI_NAS, sc->nas, QMI_NAS_GET_SIGNAL);
+  if (transact(sc, &m, &r, 300, why, sizeof why) && (v = qmi_find_tlv(&r, 0x01, &n)) != NULL &&
+      n >= 1)
+    *dbm = (int8_t)v[0];
+  *registration = serving(sc, &roaming, op, op_size);
+}
+
+static const mobile_ops_t qmi_ops = { "QMI", qmi_connect, qmi_disconnect, qmi_status };
+
+/* --- attach ---------------------------------------------------------------------- */
+
+static bool qmi_attach(usbd_interface_t *iface)
+{
+  usbd_device_t                   *dev = iface->device;
+  const usb_endpoint_descriptor_t *in, *out;
+  qmi_t                           *sc;
+  qmi_msg_t                        m;
+  qmi_reply_t                      r;
+  char                             line[200], why[80];
+  int                              k = known_index(iface);
+
+  in = usbd_find_endpoint(iface, UE_BULK, UE_DIR_IN);
+  out = usbd_find_endpoint(iface, UE_BULK, 0);
+  if (k < 0 || in == NULL || out == NULL)
+    return false;
+  sc = calloc(1, sizeof *sc);
+  if (sc == NULL)
+    return false;
+  sc->udev = dev;
+  sc->iface = iface;
+  sc->number = iface->idesc->number;
+  sc->name = known[k].name;
+  sc->msg = malloc(CTL_BYTES);
+  sc->reply = malloc(CTL_BYTES);
+  if (sc->msg == NULL || sc->reply == NULL ||
+      usbd_open_pipe(iface, in->address, &sc->rx) != USBD_NORMAL_COMPLETION ||
+      usbd_open_pipe(iface, out->address, &sc->tx) != USBD_NORMAL_COMPLETION) {
+    free(sc->msg);
+    free(sc->reply);
+    free(sc);
+    return false;
+  }
+  sc->wds = client_id(sc, QMI_WDS);
+  sc->nas = client_id(sc, QMI_NAS);
+  sc->dms = client_id(sc, QMI_DMS);
+  sc->wda = client_id(sc, QMI_WDA);
+  sc->ether_framing = true;
+  if (sc->wda != 0) {
+    begin(sc, &m, QMI_WDA, sc->wda, QMI_WDA_SET_DATA_FORMAT);
+    qmi_tlv32(&m, 0x11, 2);                  /* link layer protocol: raw IP */
+    if (transact(sc, &m, &r, 300, why, sizeof why) && le32(&r, 0x11) == 2)
+      sc->ether_framing = false;
+  }
+  for (unsigned i = 0; i < RX_XFERS; i++)
+    sc->rxx[i] = usbd_alloc_xfer(dev, XFER_BYTES);
+  for (unsigned i = 0; i < TX_XFERS; i++)
+    if ((sc->txx[i] = usbd_alloc_xfer(dev, XFER_BYTES)) == NULL)
+      sc->tx_busy[i] = 1;
+  iface->softc = sc;
+  snprintf(line, sizeof line, "qmi: device %u interface %u is a QMI modem (%s): clients WDS %u, "
+           "NAS %u, DMS %u, WDA %u; %s", dev->address, sc->number, sc->name, sc->wds, sc->nas,
+           sc->dms, sc->wda, sc->ether_framing ? "802.3 framing" : "raw IP");
+  usb_say(line);
+  sc->dev = ether_attach_ip(&qmi_backend, sc, dev, "QMI modem");
+  if (sc->dev == NULL)
+    return true;
+  ether_link(sc->dev, false, 0, ETHER_DUPLEX_UNKNOWN);
+  for (unsigned i = 0; i < RX_XFERS; i++)
+    if (sc->rxx[i] != NULL) {
+      usbd_setup_xfer(sc->rxx[i], sc->rx, sc, XFER_BYTES, USBD_SHORT_XFER_OK, 0, rx_done);
+      (void)usbd_transfer(sc->rxx[i]);
+    }
+  mobile_attach(&qmi_ops, sc, sc->dev, dev->product[0] != 0 ? dev->product : sc->name);
+  return true;
+}
+
+static void qmi_detach(usbd_device_t *dev, void *softc)
+{
+  qmi_t *sc = softc;
+
+  (void)dev;
+  if (sc == NULL)
+    return;
+  mobile_detach(sc);
+  if (sc->dev != NULL)
+    ether_detach(sc->dev);
+  sc->dev = NULL;
+}
+
+const usbd_driver_t qmi_driver = { "qmi", NULL, NULL, qmi_match, qmi_attach, qmi_detach };
