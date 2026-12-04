@@ -89,3 +89,24 @@ void wimp_menu_window_gone(const wimp_win_t *w) { (void)w; }
 void wimp_canvas_box(wimp_box_t *b) { wimp_screen_box(b); }
 void effects_opened(const wimp_win_t *w) { (void)w; }
 bool wimp_screenlock_allows(const wimp_win_t *w) { (void)w; return true; }
+/* Since 04/12/2026: what c.desks (built with WIMP_HOST_TEST) calls, which
+ * c.window now calls for every open (Doc.Plans.VirtualDesktops).  The
+ * desktest's own checks set these; the other tests leave them alone. */
+int32_t      wimp_caretdata[6] = { -1, -1, 0, 0, 0, 0 };
+uint32_t     wimp_input_word;
+bool         wimp_running = true;
+_kernel_oserror wimp_err_bad_task_handle = { 0x298, "BadTaskHandle" };
+_kernel_oserror wimp_err_bad_reason_code = { 0x297, "BadReasonCode" };
+bool stub_menu_up;
+bool wimp_menu_up(void) { return stub_menu_up; }
+void wimp_menu_close(void) { stub_menu_up = false; }
+void wimp_planes_forget(void) {}
+bool wimp_screenlock_on(void) { return false; }
+wimp_task_t *wimp_task_find(int32_t h) { (void)h; return NULL; }
+int32_t stub_posted[8];
+int     stub_posts;
+bool wimp_task_post_open(wimp_task_t *t, const int32_t *b)
+{ (void)t; memcpy(stub_posted, b, sizeof stub_posted); stub_posts++; return true; }
+static wimp_display_t stub_display = { .number = 0, .primary = true, .box = { 0, 0, 3840, 2160 } };
+const wimp_display_t *wimp_display_at(int32_t x, int32_t y) { (void)x; (void)y; return &stub_display; }
+const wimp_display_t *wimp_display_of(const wimp_box_t *b) { (void)b; return &stub_display; }
