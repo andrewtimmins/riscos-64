@@ -1,0 +1,478 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* A DHCP server for one interface: the hotspot's (Doc.Plans.Hotspot 2.2).
+ * RiscOS-64's own, written from RFC 2131 and RFC 2132; 5.30 has none.
+ *
+ * *DHCPServe <if> <first> <last> [<name server>] hands out the addresses
+ * first to last (at most 100, on the interface's network) for an hour,
+ * with the interface's own address as the router and, unless one is
+ * given, the first of Inet$Resolvers as the name server (the stack has no
+ * name server of its own; the hotspot's NAT carries the lookups out).
+ * *DHCPServe Off stops it, and forgets the leases.
+ *
+ * A request is answered with DHCPOFFER, DHCPACK or DHCPNAK; DHCPRELEASE
+ * frees the address, DHCPDECLINE keeps it from being offered for ten
+ * minutes.  Answers go to the interface's broadcast address (a client has
+ * no address to unicast to and cannot answer ARP yet; RFC 2131 4.1's
+ * broadcast case), or to ciaddr for a renewal.  Requests that come in
+ * from another interface are kept away by the Internet module's sharing
+ * (c.nat drops UDP to port 67 from any interface but the inside one).
+ *
+ * The socket (UDP 67) is made and closed by the module's ticker, as the
+ * client's is (c.module, open_socket); the work is in the module's
+ * callback, under the module's lock (dhcp_callback). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+
+#include "server.h"
+
+#define Socket_Creat      0x41200
+#define Socket_Bind       0x41201
+#define Socket_Recvfrom   0x41206
+#define Socket_Sendto     0x41209
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define Socket_Ioctl      0x41212
+#define FIONBIO           0x8004667EL
+#define SIOCGIFADDR       0xC0206921u
+#define SIOCGIFNETMASK    0xC0206925u
+
+#define LEASES     100u
+#define LEASE_S    3600u
+#define DECLINE_CS (600u * 100u)
+
+#define DHCPDISCOVER 1
+#define DHCPOFFER    2
+#define DHCPREQUEST  3
+#define DHCPDECLINE  4
+#define DHCPACK      5
+#define DHCPNAK      6
+#define DHCPRELEASE  7
+
+typedef struct {
+  uint8_t  op, htype, hlen, hops;
+  uint32_t xid;
+  uint16_t secs, flags;
+  uint32_t ciaddr, yiaddr, siaddr, giaddr;     /* network order */
+  uint8_t  chaddr[16];
+  char     sname[64];
+  char     file[128];
+  uint8_t  options[312];
+} __attribute__((packed)) msg_t;
+
+typedef struct {
+  bool          used, declined;
+  uint8_t       mac[6];
+  unsigned long until;                         /* centiseconds */
+} lease_t;
+
+static volatile bool  wanted;                  /* *DHCPServe on */
+static long           sock = -1;
+static char           ifname[16];
+static uint32_t       first, last, dns_given;  /* host order */
+static lease_t        leases[LEASES];
+static unsigned       offers, acks, naks;
+
+static unsigned long now_cs(void)
+{
+  long t = 0;
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+static uint32_t swap32(uint32_t x)
+{
+  return x << 24 | (x & 0xFF00u) << 8 | (x >> 8 & 0xFF00u) | x >> 24;
+}
+
+static bool aton(const char *s, uint32_t *a)
+{
+  uint32_t v = 0;
+  for (int i = 0; i < 4; i++) {
+    unsigned n = 0, d = 0;
+    while (*s >= '0' && *s <= '9' && d < 3)
+      n = n * 10u + (unsigned)(*s++ - '0'), d++;
+    if (d == 0 || n > 255 || (i < 3 && *s++ != '.'))
+      return false;
+    v = v << 8 | n;
+  }
+  if (*s > ' ')
+    return false;
+  *a = v;
+  return true;
+}
+
+static char *ntoa(uint32_t a, char *b)
+{
+  snprintf(b, 16, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16 & 255u),
+           (unsigned)(a >> 8 & 255u), (unsigned)(a & 255u));
+  return b;
+}
+
+static void say(const char *text)
+{
+  (void)_swix(OS_Write0, _IN(0), text);
+  (void)_swix(OS_NewLine, 0);
+}
+
+/* The interface's address and netmask, host order (0 if none). */
+static void if_address(uint32_t *addr, uint32_t *mask)
+{
+  struct { char name[16]; uint8_t sa[16]; } req;
+  *addr = *mask = 0;
+  if (sock < 0)
+    return;
+  memset(&req, 0, sizeof req);
+  strncpy(req.name, ifname, sizeof req.name - 1);
+  if (_swix(Socket_Ioctl, _INR(0, 2), sock, (long)SIOCGIFADDR, &req) == NULL)
+    *addr = swap32((uint32_t)req.sa[4] | (uint32_t)req.sa[5] << 8 | (uint32_t)req.sa[6] << 16 |
+                   (uint32_t)req.sa[7] << 24);
+  memset(req.sa, 0, sizeof req.sa);
+  if (_swix(Socket_Ioctl, _INR(0, 2), sock, (long)SIOCGIFNETMASK, &req) == NULL)
+    *mask = swap32((uint32_t)req.sa[4] | (uint32_t)req.sa[5] << 8 | (uint32_t)req.sa[6] << 16 |
+                   (uint32_t)req.sa[7] << 24);
+}
+
+static uint32_t name_server(uint32_t own)
+{
+  char     v[96];
+  long     len = 0;
+  uint32_t a;
+  if (dns_given != 0)
+    return dns_given;
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Inet$Resolvers", v, (long)sizeof v - 1, 0L, 0L,
+            &len) == NULL && len > 0) {
+    v[len] = 0;
+    {
+      char *p = v;
+      while (*p == ' ')
+        p++;
+      char *e = p;
+      while (*e > ' ')
+        e++;
+      *e = 0;
+      if (aton(p, &a))
+        return a;
+    }
+  }
+  return own;
+}
+
+static const uint8_t *option(const msg_t *m, size_t len, unsigned code)
+{
+  const uint8_t *o = m->options + 4, *end = (const uint8_t *)m + len;
+  if (len < 240 || memcmp(m->options, "\x63\x82\x53\x63", 4) != 0)
+    return NULL;
+  while (o < end && *o != 255) {
+    if (*o == 0) {
+      o++;
+      continue;
+    }
+    if (o + 2 > end || o + 2 + o[1] > end)
+      return NULL;
+    if (*o == code)
+      return o;
+    o += 2 + o[1];
+  }
+  return NULL;
+}
+
+static uint32_t option_addr(const msg_t *m, size_t len, unsigned code)
+{
+  const uint8_t *o = option(m, len, code);
+  return o != NULL && o[1] == 4 ? (uint32_t)o[2] << 24 | (uint32_t)o[3] << 16 |
+                                  (uint32_t)o[4] << 8 | o[5] : 0;
+}
+
+static lease_t *lease_of(uint32_t a)
+{
+  return a >= first && a <= last ? &leases[a - first] : NULL;
+}
+
+static uint32_t addr_of(const lease_t *l)
+{
+  return first + (uint32_t)(l - leases);
+}
+
+/* The address for this client: its own lease, else the one it asks for
+ * if free, else the first free; 0 if the pool is full. */
+static uint32_t choose(const uint8_t mac[6], uint32_t asked, unsigned long now)
+{
+  lease_t *l;
+  for (unsigned i = 0; i <= last - first; i++)
+    if (leases[i].used && !leases[i].declined && memcmp(leases[i].mac, mac, 6) == 0)
+      return addr_of(&leases[i]);
+  if ((l = lease_of(asked)) != NULL && (!l->used || (long)(now - l->until) >= 0))
+    return asked;
+  for (unsigned i = 0; i <= last - first; i++)
+    if (!leases[i].used || (long)(now - leases[i].until) >= 0)
+      return addr_of(&leases[i]);
+  return 0;
+}
+
+static void put_opt(uint8_t **o, unsigned code, uint32_t v, unsigned bytes)
+{
+  *(*o)++ = (uint8_t)code;
+  *(*o)++ = (uint8_t)bytes;
+  for (unsigned i = bytes; i-- > 0;)
+    *(*o)++ = (uint8_t)(v >> (8 * i));
+}
+
+static void reply(const msg_t *req, unsigned type, uint32_t yiaddr, uint32_t own, uint32_t mask)
+{
+  msg_t    m;
+  uint8_t *o, sa[16];
+  uint32_t to;
+
+  memset(&m, 0, sizeof m);
+  m.op = 2;
+  m.htype = req->htype;
+  m.hlen = req->hlen;
+  m.xid = req->xid;
+  m.flags = req->flags;
+  m.ciaddr = type == DHCPNAK ? 0 : req->ciaddr;
+  m.yiaddr = swap32(yiaddr);
+  m.siaddr = type == DHCPNAK ? 0 : swap32(own);
+  memcpy(m.chaddr, req->chaddr, 16);
+  o = m.options;
+  *o++ = 0x63; *o++ = 0x82; *o++ = 0x53; *o++ = 0x63;
+  put_opt(&o, 53, type, 1);
+  put_opt(&o, 54, own, 4);
+  if (type != DHCPNAK) {
+    put_opt(&o, 51, LEASE_S, 4);
+    put_opt(&o, 58, LEASE_S / 2, 4);
+    put_opt(&o, 59, LEASE_S * 7 / 8, 4);
+    put_opt(&o, 1, mask, 4);
+    put_opt(&o, 3, own, 4);
+    put_opt(&o, 6, name_server(own), 4);
+  }
+  *o++ = 255;
+  /* RFC 2131 4.1: a renewal (ciaddr) is unicast; otherwise broadcast,
+   * here the interface's own broadcast so that it leaves by it. */
+  to = req->ciaddr != 0 && type != DHCPNAK ? swap32(req->ciaddr) : (own | ~mask);
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = 0;
+  sa[3] = 68;
+  sa[4] = (uint8_t)(to >> 24);
+  sa[5] = (uint8_t)(to >> 16);
+  sa[6] = (uint8_t)(to >> 8);
+  sa[7] = (uint8_t)to;
+  (void)_swix(Socket_Sendto, _INR(0, 5), sock, &m, 300L, 0L, sa, 16L);
+}
+
+static void handle(const msg_t *m, size_t len)
+{
+  const uint8_t *t = option(m, len, 53);
+  uint32_t       own, mask, sid, asked, a;
+  unsigned long  now = now_cs();
+  lease_t       *l;
+  char           line[120], b[16];
+
+  if (m->op != 1 || m->htype != 1 || m->hlen != 6 || m->giaddr != 0 || t == NULL || t[1] != 1)
+    return;
+  if_address(&own, &mask);
+  if (own == 0 || (first & mask) != (own & mask))
+    return;
+  sid = option_addr(m, len, 54);
+  asked = option_addr(m, len, 50);
+  if (asked == 0)
+    asked = swap32(m->ciaddr);
+  switch (t[2]) {
+  case DHCPDISCOVER:
+    if ((a = choose(m->chaddr, asked, now)) == 0)
+      return;
+    l = lease_of(a);
+    l->used = true;
+    l->declined = false;
+    memcpy(l->mac, m->chaddr, 6);
+    l->until = now + 6000;                    /* held for a minute while offered */
+    offers++;
+    reply(m, DHCPOFFER, a, own, mask);
+    break;
+  case DHCPREQUEST:
+    if (sid != 0 && sid != own) {             /* another server's offer was taken */
+      for (unsigned i = 0; i <= last - first; i++)
+        if (leases[i].used && memcmp(leases[i].mac, m->chaddr, 6) == 0 &&
+            (long)(now - leases[i].until) < 0 && leases[i].until - now <= 6000)
+          leases[i].used = false;
+      return;
+    }
+    l = lease_of(asked);
+    if (l == NULL || (l->used && memcmp(l->mac, m->chaddr, 6) != 0 &&
+                      (long)(now - l->until) < 0) || l->declined) {
+      naks++;
+      reply(m, DHCPNAK, 0, own, mask);
+      return;
+    }
+    l->used = true;
+    memcpy(l->mac, m->chaddr, 6);
+    l->until = now + LEASE_S * 100ul;
+    acks++;
+    reply(m, DHCPACK, asked, own, mask);
+    snprintf(line, sizeof line, "DHCP server: %s leased to %02X:%02X:%02X:%02X:%02X:%02X",
+             ntoa(asked, b), m->chaddr[0], m->chaddr[1], m->chaddr[2], m->chaddr[3],
+             m->chaddr[4], m->chaddr[5]);
+    dhcp_server_log(line);
+    break;
+  case DHCPRELEASE:
+    if ((l = lease_of(swap32(m->ciaddr))) != NULL && memcmp(l->mac, m->chaddr, 6) == 0)
+      l->used = false;
+    break;
+  case DHCPDECLINE:
+    if ((l = lease_of(asked)) != NULL) {
+      l->used = true;
+      l->declined = true;
+      memset(l->mac, 0, 6);
+      l->until = now + DECLINE_CS;
+    }
+    break;
+  }
+}
+
+/* --- the module's calls (h.server) --------------------------------------------- */
+
+/* From the ticker: the socket made or closed; whether the server wants
+ * the callback. */
+bool dhcp_server_tick(void)
+{
+  if (wanted && sock < 0) {
+    uint8_t sa[16];
+    int     one = 1;
+    long    s = -1;
+    if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 2L, 0L, &s) != NULL)
+      return false;
+    memset(sa, 0, sizeof sa);
+    sa[0] = 16;
+    sa[1] = 2;
+    sa[3] = 67;
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, 0xFFFFL, 0x20L /* SO_BROADCAST */, &one, 4L);
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, 0xFFFFL, 0x04L /* SO_REUSEADDR */, &one, 4L);
+    (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one);
+    if (_swix(Socket_Bind, _INR(0, 2), s, sa, 16L) != NULL) {
+      (void)_swix(Socket_Close, _IN(0), s);
+      return false;
+    }
+    __atomic_store_n(&sock, s, __ATOMIC_RELEASE);
+  } else if (!wanted && sock >= 0) {
+    long s = __atomic_exchange_n(&sock, -1L, __ATOMIC_ACQ_REL);
+    (void)_swix(Socket_Close, _IN(0), s);
+  }
+  return wanted && sock >= 0;
+}
+
+/* From the callback, under the module's lock: the requests answered. */
+void dhcp_server_poll(void)
+{
+  msg_t m;
+  long  got = 0;
+
+  if (!wanted || sock < 0)
+    return;
+  for (;;) {
+    memset(&m, 0, sizeof m);
+    if (_swix(Socket_Recvfrom, _INR(0, 5) | _OUT(0), sock, &m, (long)sizeof m, 0L, NULL, NULL,
+              &got) != NULL || got <= 0)
+      return;
+    if (got >= 240)
+      handle(&m, (size_t)got);
+  }
+}
+
+void dhcp_server_final(void)
+{
+  wanted = false;
+  if (sock >= 0)
+    (void)_swix(Socket_Close, _IN(0), sock);
+  sock = -1;
+}
+
+/* *DHCPServe <if> <first> <last> [<name server>] | Off | (nothing: show). */
+_kernel_oserror *dhcp_server_command(const char *tail, bool admin)
+{
+  static _kernel_oserror syntax = { 0xDC, "Syntax: *DHCPServe [<interface> <first> <last> [<name server>] | Off]" };
+  static _kernel_oserror range  = { 0x816C10, "DHCPServe: the range is at most 100 addresses, first to last" };
+  static _kernel_oserror perm   = { 0x46D, "Only an administrator may start or stop the DHCP server" };
+  char     w[4][32], line[160], a[16], b[16];
+  unsigned n = 0;
+  uint32_t f, l, d = 0;
+
+  memset(w, 0, sizeof w);
+  while (n < 4) {
+    unsigned i = 0;
+    while (*tail == ' ')
+      tail++;
+    if (*tail < ' ')
+      break;
+    while (*tail > ' ' && i < sizeof w[0] - 1)
+      w[n][i++] = *tail++;
+    n++;
+  }
+  if (n == 0) {
+    unsigned held = 0;
+    unsigned long now = now_cs();
+    if (!wanted) {
+      say("The DHCP server is off");
+      return NULL;
+    }
+    for (unsigned i = 0; i <= last - first; i++)
+      held += leases[i].used && !leases[i].declined && (long)(now - leases[i].until) < 0 ? 1u : 0u;
+    snprintf(line, sizeof line, "Serving %s: %s to %s, %u leased; %u offers, %u acks, %u naks",
+             ifname, ntoa(first, a), ntoa(last, b), held, offers, acks, naks);
+    say(line);
+    for (unsigned i = 0; i <= last - first; i++)
+      if (leases[i].used && !leases[i].declined && (long)(now - leases[i].until) < 0) {
+        snprintf(line, sizeof line, "  %-15s %02X:%02X:%02X:%02X:%02X:%02X  %lu s left",
+                 ntoa(first + i, a), leases[i].mac[0], leases[i].mac[1], leases[i].mac[2],
+                 leases[i].mac[3], leases[i].mac[4], leases[i].mac[5],
+                 (leases[i].until - now) / 100);
+        say(line);
+      }
+    return NULL;
+  }
+  if (!admin)
+    return &perm;
+  if (n == 1 && strcasecmp(w[0], "Off") == 0) {
+    wanted = false;
+    return NULL;
+  }
+  if (n < 3 || !aton(w[1], &f) || !aton(w[2], &l) || (n == 4 && !aton(w[3], &d)))
+    return &syntax;
+  if (l < f || l - f >= LEASES || (f & 0xFFFFFF00u) != (l & 0xFFFFFF00u))
+    return &range;
+  wanted = false;
+  memset(leases, 0, sizeof leases);
+  strncpy(ifname, w[0], sizeof ifname - 1);
+  first = f;
+  last = l;
+  dns_given = d;
+  offers = acks = naks = 0;
+  wanted = true;
+  snprintf(line, sizeof line, "DHCP server: on %s, %s to %s", ifname, ntoa(f, a), ntoa(l, b));
+  dhcp_server_log(line);
+  return NULL;
+}

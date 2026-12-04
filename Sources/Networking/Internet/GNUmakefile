@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module if arp route ip cksum icmp igmp udp tcp socket commands inetstat
+SOURCES  := module if arp route ip cksum icmp igmp udp tcp socket commands inetstat nat
 OBJECTS  := $(OBJ)/InetHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
