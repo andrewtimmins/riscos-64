@@ -1,0 +1,358 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* swenc.c: !Recorder's own H.264 encoder (h.swenc), used where the video
+ * block is not driven (VideoEncode_Engines says none: the RK3399 until
+ * its VEPU2 is, Video.HWSupport.VideoEncode c.noenc).  It is made for
+ * the screen, where most of a frame is the last one again:
+ *
+ *   - Constrained Baseline, CAVLC, one slice a picture, the deblocking
+ *     filter off (disable_deblocking_filter_idc 1);
+ *   - a key frame (IDR) is every macroblock as I_PCM: its samples as
+ *     they are, so the picture decoded is exactly the one given;
+ *   - every other frame is a P slice in which a macroblock whose pixels
+ *     have not changed since the last frame is P_Skip (its motion vector
+ *     predicted 0, as every neighbour's is 0 or intra: H.264 8.4.1.1 and
+ *     8.4.1.3, so it is the reference's pixels), and one that has is
+ *     I_PCM again.
+ *
+ * Nothing is transformed or quantised, so there is no loss and little
+ * work: the CPU compares each frame with the last and converts only
+ * what changed (BT.601, studio range, chroma the mean of each 2 x 2).
+ * The cost is the size of a frame that changes a lot (384 bytes a
+ * macroblock, 3 MB for the whole of a 1920 x 1080 screen); the quality
+ * setting has nothing to choose.  Tested on the host against FFmpeg's
+ * decoder (test/swenctest.c: the pictures decoded are the ones made). */
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "swenc.h"
+
+struct swenc {
+  uint32_t w, h, mbw, mbh, gop, n, frame_num, idr_id;
+  bool     xrgb, have_last;
+  uint8_t *last;                           /* what the decoder has, packed w * 4 a line */
+  const uint8_t *src;                      /* this frame, as given */
+  uint32_t stride;
+  uint8_t *rbsp;                           /* a NAL's payload before emulation prevention */
+  size_t   rbsp_size;
+};
+
+/* --- bits ------------------------------------------------------------------------- */
+
+typedef struct {
+  uint8_t *p, *end;
+  uint64_t acc;
+  unsigned n;                              /* bits in acc */
+  bool     over;
+} bits_t;
+
+static void put_bits(bits_t *b, uint32_t v, unsigned count)
+{
+  while (count > 0) {
+    unsigned take = count > 24 ? 24 : count;
+    count -= take;
+    b->acc = (b->acc << take) | ((v >> count) & ((1u << take) - 1u));
+    b->n += take;
+    while (b->n >= 8) {
+      b->n -= 8;
+      if (b->p < b->end)
+        *b->p++ = (uint8_t)(b->acc >> b->n);
+      else
+        b->over = true;
+    }
+  }
+}
+
+static void put_ue(bits_t *b, uint32_t v)
+{
+  uint32_t x = v + 1;
+  unsigned len = 0;
+  while ((x >> len) > 1)
+    len++;
+  put_bits(b, 0, len);
+  put_bits(b, x, len + 1);
+}
+
+static void put_se(bits_t *b, int32_t v)
+{
+  put_ue(b, v > 0 ? (uint32_t)(2 * v - 1) : (uint32_t)(-2 * v));
+}
+
+static void align_zero(bits_t *b)
+{
+  if (b->n & 7u)
+    put_bits(b, 0, 8u - (b->n & 7u));
+}
+
+static void trailing(bits_t *b)
+{
+  put_bits(b, 1, 1);
+  align_zero(b);
+}
+
+/* bytes after an aligned point */
+static void put_bytes(bits_t *b, const uint8_t *s, size_t n)
+{
+  if ((size_t)(b->end - b->p) < n) {
+    b->over = true;
+    return;
+  }
+  memcpy(b->p, s, n);
+  b->p += n;
+}
+
+/* A NAL unit from the RBSP, with its start code and emulation prevention. */
+static size_t nal(uint8_t *out, size_t room, unsigned ref_idc, unsigned type, const uint8_t *r, size_t n)
+{
+  size_t at = 0;
+  unsigned zeros = 0;
+  if (room < 5 + n + n / 2)
+    return 0;
+  out[at++] = 0;
+  out[at++] = 0;
+  out[at++] = 0;
+  out[at++] = 1;
+  out[at++] = (uint8_t)(ref_idc << 5 | type);
+  for (size_t i = 0; i < n; i++) {
+    if (zeros >= 2 && r[i] <= 3) {
+      out[at++] = 3;
+      zeros = 0;
+    }
+    out[at++] = r[i];
+    zeros = r[i] == 0 ? zeros + 1 : 0;
+  }
+  return at;
+}
+
+/* --- the session ------------------------------------------------------------------- */
+
+swenc_t *swenc_open(uint32_t width, uint32_t height, bool xrgb, uint32_t gop)
+{
+  swenc_t *e = calloc(1, sizeof *e);
+  size_t   frame;
+  if (e == NULL || width < 16 || height < 16 || (width & 1u) || (height & 1u))
+    goto fail;
+  e->w = width;
+  e->h = height;
+  e->mbw = (width + 15) / 16;
+  e->mbh = (height + 15) / 16;
+  e->xrgb = xrgb;
+  e->gop = gop ? gop : 1;
+  frame = (size_t)width * height * 4u;
+  e->rbsp_size = (size_t)e->mbw * e->mbh * 392u + 256u;
+  e->last = malloc(frame);
+  e->rbsp = malloc(e->rbsp_size);
+  if (e->last == NULL || e->rbsp == NULL)
+    goto fail;
+  return e;
+fail:
+  swenc_close(e);
+  return NULL;
+}
+
+void swenc_close(swenc_t *e)
+{
+  if (e == NULL)
+    return;
+  free(e->last);
+  free(e->rbsp);
+  free(e);
+}
+
+size_t swenc_max_bytes(const swenc_t *e)
+{
+  /* The worst case of emulation prevention is one byte in three. */
+  return e->rbsp_size + e->rbsp_size / 2u + 128u;
+}
+
+static size_t sps_pps(swenc_t *e, uint8_t *out, size_t room)
+{
+  bits_t   b = { e->rbsp, e->rbsp + e->rbsp_size, 0, 0, false };
+  size_t   at, n;
+  uint32_t crop_r = (e->mbw * 16 - e->w) / 2, crop_b = (e->mbh * 16 - e->h) / 2;
+
+  put_bits(&b, 66, 8);                     /* profile_idc: Baseline */
+  put_bits(&b, 0xC0, 8);                   /* constraint_set0 and 1: Constrained Baseline */
+  put_bits(&b, 51, 8);                     /* level 5.1 (the frame size; the rate is a screen's) */
+  put_ue(&b, 0);                           /* seq_parameter_set_id */
+  put_ue(&b, 12);                          /* log2_max_frame_num_minus4: 16 bits */
+  put_ue(&b, 2);                           /* pic_order_cnt_type 2: output order is decode order */
+  put_ue(&b, 1);                           /* max_num_ref_frames */
+  put_bits(&b, 0, 1);                      /* gaps_in_frame_num_value_allowed_flag */
+  put_ue(&b, e->mbw - 1);
+  put_ue(&b, e->mbh - 1);
+  put_bits(&b, 1, 1);                      /* frame_mbs_only_flag */
+  put_bits(&b, 1, 1);                      /* direct_8x8_inference_flag */
+  put_bits(&b, crop_r || crop_b ? 1 : 0, 1);
+  if (crop_r || crop_b) {
+    put_ue(&b, 0);
+    put_ue(&b, crop_r);
+    put_ue(&b, 0);
+    put_ue(&b, crop_b);
+  }
+  put_bits(&b, 0, 1);                      /* vui_parameters_present_flag */
+  trailing(&b);
+  if ((at = nal(out, room, 3, 7, e->rbsp, (size_t)(b.p - e->rbsp))) == 0)
+    return 0;
+
+  b = (bits_t){ e->rbsp, e->rbsp + e->rbsp_size, 0, 0, false };
+  put_ue(&b, 0);                           /* pic_parameter_set_id */
+  put_ue(&b, 0);                           /* seq_parameter_set_id */
+  put_bits(&b, 0, 1);                      /* entropy_coding_mode_flag: CAVLC */
+  put_bits(&b, 0, 1);                      /* bottom_field_pic_order_in_frame_present_flag */
+  put_ue(&b, 0);                           /* num_slice_groups_minus1 */
+  put_ue(&b, 0);                           /* num_ref_idx_l0_default_active_minus1 */
+  put_ue(&b, 0);                           /* num_ref_idx_l1_default_active_minus1 */
+  put_bits(&b, 0, 1);                      /* weighted_pred_flag */
+  put_bits(&b, 0, 2);                      /* weighted_bipred_idc */
+  put_se(&b, 0);                           /* pic_init_qp_minus26 */
+  put_se(&b, 0);                           /* pic_init_qs_minus26 */
+  put_se(&b, 0);                           /* chroma_qp_index_offset */
+  put_bits(&b, 1, 1);                      /* deblocking_filter_control_present_flag */
+  put_bits(&b, 0, 1);                      /* constrained_intra_pred_flag */
+  put_bits(&b, 0, 1);                      /* redundant_pic_cnt_present_flag */
+  trailing(&b);
+  if ((n = nal(out + at, room - at, 3, 8, e->rbsp, (size_t)(b.p - e->rbsp))) == 0)
+    return 0;
+  return at + n;
+}
+
+/* The macroblock at (mx, my) of the frame as I_PCM samples: 256 luma, 64 Cb,
+ * 64 Cr, each in raster order; outside the picture its last column and
+ * row repeated (the decoder crops them away). */
+static void pcm(const swenc_t *e, uint32_t mx, uint32_t my, uint8_t s[384])
+{
+  const unsigned ri = e->xrgb ? 2 : 0, bi = e->xrgb ? 0 : 2;
+  uint8_t *y = s, *u = s + 256, *v = s + 320;
+  for (unsigned j = 0; j < 16; j++) {
+    uint32_t py = my * 16 + j < e->h ? my * 16 + j : e->h - 1;
+    const uint8_t *line = e->src + (size_t)py * e->stride;
+    for (unsigned i = 0; i < 16; i++) {
+      uint32_t       px = mx * 16 + i < e->w ? mx * 16 + i : e->w - 1;
+      const uint8_t *p = line + px * 4u;
+      int            r = p[ri], g = p[1], bl = p[bi];
+      y[j * 16 + i] = (uint8_t)(((66 * r + 129 * g + 25 * bl + 128) >> 8) + 16);
+    }
+  }
+  for (unsigned j = 0; j < 8; j++)
+    for (unsigned i = 0; i < 8; i++) {
+      int r = 0, g = 0, bl = 0;
+      for (unsigned k = 0; k < 4; k++) {
+        uint32_t py = my * 16 + j * 2 + (k >> 1), px = mx * 16 + i * 2 + (k & 1u);
+        const uint8_t *p;
+        if (py >= e->h) py = e->h - 1;
+        if (px >= e->w) px = e->w - 1;
+        p = e->src + (size_t)py * e->stride + (size_t)px * 4u;
+        r += p[ri];
+        g += p[1];
+        bl += p[bi];
+      }
+      r = (r + 2) >> 2;
+      g = (g + 2) >> 2;
+      bl = (bl + 2) >> 2;
+      u[j * 8 + i] = (uint8_t)(((-38 * r - 74 * g + 112 * bl + 128) >> 8) + 128);
+      v[j * 8 + i] = (uint8_t)(((112 * r - 94 * g - 18 * bl + 128) >> 8) + 128);
+    }
+}
+
+/* Whether the macroblock's pixels differ from the last frame's. */
+static bool changed(const swenc_t *e, uint32_t mx, uint32_t my)
+{
+  uint32_t x0 = mx * 16, y0 = my * 16;
+  uint32_t n = (x0 + 16 <= e->w ? 16 : e->w - x0) * 4u, rows = y0 + 16 <= e->h ? 16 : e->h - y0;
+  for (uint32_t j = 0; j < rows; j++)
+    if (memcmp(e->src + (size_t)(y0 + j) * e->stride + x0 * 4u, e->last + ((size_t)(y0 + j) * e->w + x0) * 4u,
+               n) != 0)
+      return true;
+  return false;
+}
+
+/* The macroblock's pixels kept as what the decoder now has. */
+static void keep(swenc_t *e, uint32_t mx, uint32_t my)
+{
+  uint32_t x0 = mx * 16, y0 = my * 16;
+  uint32_t n = (x0 + 16 <= e->w ? 16 : e->w - x0) * 4u, rows = y0 + 16 <= e->h ? 16 : e->h - y0;
+  for (uint32_t j = 0; j < rows; j++)
+    memcpy(e->last + ((size_t)(y0 + j) * e->w + x0) * 4u, e->src + (size_t)(y0 + j) * e->stride + x0 * 4u, n);
+}
+
+size_t swenc_frame(swenc_t *e, const uint8_t *src, uint32_t stride, bool force_key, uint8_t *out,
+                   size_t out_size, bool *key)
+{
+  bits_t   b;
+  size_t   at = 0, n;
+  bool     idr = force_key || !e->have_last || e->n % e->gop == 0;
+  uint32_t skip = 0;
+  uint8_t  s[384];
+
+  e->src = src;
+  e->stride = stride;
+  if (idr) {
+    e->n = 0;
+    e->frame_num = 0;
+    if ((at = sps_pps(e, out, out_size)) == 0)
+      return 0;
+  }
+  b = (bits_t){ e->rbsp, e->rbsp + e->rbsp_size, 0, 0, false };
+  put_ue(&b, 0);                           /* first_mb_in_slice */
+  put_ue(&b, idr ? 7 : 5);                 /* slice_type: I or P, every slice the same */
+  put_ue(&b, 0);                           /* pic_parameter_set_id */
+  put_bits(&b, e->frame_num & 0xFFFFu, 16);
+  if (idr)
+    put_ue(&b, e->idr_id & 1u);            /* idr_pic_id: two IDRs in a row differ */
+  else {
+    put_bits(&b, 0, 1);                    /* num_ref_idx_active_override_flag */
+    put_bits(&b, 0, 1);                    /* ref_pic_list_modification_flag_l0 */
+  }
+  if (idr) {
+    put_bits(&b, 0, 1);                    /* no_output_of_prior_pics_flag */
+    put_bits(&b, 0, 1);                    /* long_term_reference_flag */
+  } else
+    put_bits(&b, 0, 1);                    /* adaptive_ref_pic_marking_mode_flag */
+  put_se(&b, 0);                           /* slice_qp_delta */
+  put_ue(&b, 1);                           /* disable_deblocking_filter_idc */
+  for (uint32_t my = 0; my < e->mbh; my++)
+    for (uint32_t mx = 0; mx < e->mbw; mx++) {
+      if (!idr && !changed(e, mx, my)) {
+        skip++;
+        continue;
+      }
+      if (!idr) {
+        put_ue(&b, skip);
+        skip = 0;
+        put_ue(&b, 5 + 25);                /* mb_type I_PCM in a P slice */
+      } else
+        put_ue(&b, 25);                    /* I_PCM */
+      align_zero(&b);                      /* pcm_alignment_zero_bit */
+      pcm(e, mx, my, s);
+      put_bytes(&b, s, sizeof s);
+      keep(e, mx, my);
+    }
+  if (skip > 0)
+    put_ue(&b, skip);
+  trailing(&b);
+  if (b.over || (n = nal(out + at, out_size - at, 3, idr ? 5 : 1, e->rbsp, (size_t)(b.p - e->rbsp))) == 0)
+    return 0;
+  if (idr)
+    e->idr_id++;
+  e->frame_num = (e->frame_num + 1) & 0xFFFFu;
+  e->n++;
+  e->have_last = true;
+  *key = idr;
+  return at + n;
+}
