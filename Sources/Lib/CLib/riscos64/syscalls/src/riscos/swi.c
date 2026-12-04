@@ -94,6 +94,9 @@ hidden long __riscos_error(const void *error)
 	/* The VideoDecode module's: the same. */
 	if (number > RISCOS_VDEC_SOURCE && number < RISCOS_VDEC_SOURCE + 0x80)
 		return -(long)(number - RISCOS_VDEC_SOURCE);
+	/* The VideoEncode module's: the same. */
+	if (number > RISCOS_VENC_SOURCE && number < RISCOS_VENC_SOURCE + 0x80)
+		return -(long)(number - RISCOS_VENC_SOURCE);
 	value = __riscos_errno_of_error(number);
 	return -(value != 0 ? value : EIO);
 }
