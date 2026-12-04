@@ -124,6 +124,8 @@ DRAGANOBJ := ../../Sources/Desktop/DragAnObject
 TASKWIN  := ../../Sources/Desktop/TaskWindow
 FILER    := ../../Sources/Desktop/Filer
 FILERSWIS := ../../Sources/Desktop/FilerSWIs
+# FileIndex (Doc.Plans.FileSearch): the file index, *Find and the Search task.
+FILEINDEX := ../../Sources/FileSys/FileIndex
 FILERACT := ../../Sources/Desktop/FilerAct
 SHELLCLI := ../../Sources/Desktop/ShellCLI
 SWITCHER := ../../Sources/Desktop/Switcher
@@ -174,7 +176,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
             $(WIMP)/$(WORK)/Wimp $(DRAGASPR)/$(WORK)/DragASprite \
             $(DRAGANOBJ)/$(WORK)/DragAnObject $(TASKWIN)/$(WORK)/TaskWindow \
-            $(FILER)/$(WORK)/Filer $(FILERSWIS)/$(WORK)/FilerSWIs $(FILERACT)/$(WORK)/FilerAct $(RESFILER)/$(WORK)/ResFiler \
+            $(FILER)/$(WORK)/Filer $(FILERSWIS)/$(WORK)/FilerSWIs $(FILEINDEX)/$(WORK)/FileIndex $(FILERACT)/$(WORK)/FilerAct $(RESFILER)/$(WORK)/ResFiler \
             $(SWITCHER)/$(WORK)/Switcher \
             $(PINBOARD)/$(WORK)/Pinboard $(WINDOWSCROLL)/$(WORK)/WindowScroll $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display \
             $(DESKTOP)/$(WORK)/Desktop $(WAYLAND)/$(WORK)/WaylandServer \
@@ -193,7 +195,7 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(TERRUK) $(RAMFS) $(PIPEFS) $(PROCFS) $(FREE) $(OBEY) $(BOOTCMDS) $(USERS) \
               $(SQUASH) $(TRANSLATOR) $(TERMINAL) $(DASH) $(LINUXSS) $(WINSS) $(VDU) $(SPREXTEND) \
               $(HOURGLASS) $(SCRBLANK) $(SCRMODES) $(COLOURS) $(DRAW) $(FONTS) $(WIMP) \
-              $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILERACT) $(RESFILER) \
+              $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILEINDEX) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
               $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SSHSERVER) $(KBFLASH) $(SHAREFS) $(NFS) $(SMB) $(ACORNSSL) $(WEBDAV) $(SFTPFS) $(CLOUDFS) $(FatFS) $(NTFS) $(ADFS) $(DEBUGGER) \
               $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RGA) $(PANFROST) $(VDEC) $(TRYBOOT) $(DESKTOP) $(WAYLAND) \
@@ -229,6 +231,8 @@ boot: components
 	   --modules $(MODULES)
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/bin'
 	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f $(USERS)/$(WORK)/bin/sudo,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
+	@# locate, over the file index (Doc.Plans.FileSearch 6).
+	@cp $(FILEINDEX)/$(WORK)/locate,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
 	@$(MAKE) -s -C $(CLIB) sdk
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/lib'
 	@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/ld-musl-aarch64.so.1,ffd'

@@ -1,0 +1,642 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: the FileIndex module (Doc.Plans.FileSearch 1, 3).
+ *
+ * It holds each account's index as that account's Indexer publishes it,
+ * and searches only the caller's own: the Indexer runs with the person's
+ * ids, so what it could read is what it put in, and a search by another
+ * account never sees it.  It watches UpCall_ModifyingFile (FileSys.
+ * FileSwitch h.upcall) and keeps a ring of the directories changed,
+ * which each Indexer reads from its own place in the ring.  And it
+ * carries the Search task and the Indexer in ResourceFS, starting Search
+ * on every desktop as the Filer module starts the Filer.
+ *
+ * SMP: the SWIs run on the callers' threads, the UpCall handler on
+ * whichever thread changed a file.  The ring has a spin lock of its own
+ * (held for a copy, never across a SWI); the indexes a mutex.
+ */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+#include "desktopoffer.h"
+
+#include "fileindex.h"
+#include "FileIndexHdr.h"
+
+const void *Resources(void);
+
+#define UpCallV 0x1Du
+#define UpCall_ModifyingFile   3u        /* hdr.UpCall */
+#define upfsfile_Delete        0x006u
+#define upfsfile_CreateDir     0x008u
+#define upfsopen_CreateUpdate  0x101u
+#define upfsopen_Update        0x102u
+#define upfsclose              0x103u
+#define upfsfunc_Rename        0x208u
+#define upfsfunc_Access        0x209u
+
+#define SLOTS     8u                      /* accounts with an index */
+#define RING      256u                    /* directories changed, kept */
+#define NAME_MAX_ 256u
+
+static _kernel_oserror err_bad_index = { 0x82600, "That is not a file index, or it is damaged" };
+static _kernel_oserror err_no_room   = { 0x82601, "There is not enough memory for the file index" };
+static _kernel_oserror err_no_index  = { 0x82602, "There is no file index for this account yet: the desktop's Search task makes it" };
+static _kernel_oserror err_full      = { 0x82603, "Too many accounts have a file index" };
+
+typedef struct {
+  bool      used;
+  uint32_t  uid;
+  uint8_t  *block;
+  size_t    size;
+  uint32_t *dirs;
+  uint32_t  state;
+  uint64_t  cursor;                       /* the ring's sequence it has read to */
+  bool      rebuild;
+  uint32_t  published_lo;                 /* when (OS_Word 14's low word) */
+} slot_t;
+
+static slot_t slot[SLOTS];
+static mtx_t  slots_lock;
+
+typedef struct {
+  uint32_t fs;                            /* the filing system, or 0 for whole */
+  char     name[NAME_MAX_];
+} change_t;
+
+static change_t         *ring;
+static volatile uint64_t ring_seq;        /* changes ever put in */
+static volatile uint32_t ring_lock;
+
+static void ring_take(void)
+{
+  while (__atomic_exchange_n(&ring_lock, 1u, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void ring_give(void)
+{
+  __atomic_store_n(&ring_lock, 0u, __ATOMIC_RELEASE);
+}
+
+/* --- the serial log -------------------------------------------------------- */
+
+static void boot_log(const char *format, ...)
+{
+  static void (*put)(long c);
+  char        line[200];
+  va_list     ap;
+
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  va_start(ap, format);
+  (void)vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+/* --- whose index ----------------------------------------------------------- */
+
+/* The caller's real user id; root is given the console's account, as
+ * root may read it all anyway (Doc.Plans.FileSearch 5). */
+static uint32_t caller_uid(bool map_root)
+{
+  uint32_t ids[6];
+
+  memset(ids, 0, sizeof ids);
+  if (_swix(OS_Process, _INR(0, 3), 20L, 0L, ids, (long)sizeof ids) != NULL)
+    return 0;
+  if (ids[0] == 0 && map_root) {
+    memset(ids, 0, sizeof ids);
+    if (_swix(OS_Process, _INR(0, 3), 20L, -1L, ids, (long)sizeof ids) != NULL)
+      return 0;
+  }
+  return ids[0];
+}
+
+/* The slot for uid, under slots_lock; made if make. */
+static slot_t *find_slot(uint32_t uid, bool make)
+{
+  slot_t *spare = NULL;
+
+  for (unsigned i = 0; i < SLOTS; i++) {
+    if (slot[i].used && slot[i].uid == uid)
+      return &slot[i];
+    if (!slot[i].used && spare == NULL)
+      spare = &slot[i];
+  }
+  if (!make || spare == NULL)
+    return NULL;
+  memset(spare, 0, sizeof *spare);
+  spare->used = true;
+  spare->uid = uid;
+  spare->cursor = __atomic_load_n(&ring_seq, __ATOMIC_ACQUIRE);
+  return spare;
+}
+
+static uint32_t time_now_lo(void)
+{
+  uint8_t t[8];
+
+  memset(t, 0, sizeof t);
+  t[0] = 3;
+  (void)_swix(OS_Word, _INR(0, 1), 14L, t);
+  return (uint32_t)t[0] | ((uint32_t)t[1] << 8) | ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
+}
+
+/* --- the ring of changes ---------------------------------------------------- */
+
+/* name (a filing system's, ":Disc.$.a.b", or a whole one if fs is 0)
+ * cut to its directory, and put in the ring unless it is the last one
+ * already. */
+static void note(uint32_t fs, const char *name)
+{
+  char   dir[NAME_MAX_];
+  size_t n = 0, cut = 0;
+
+  if (name == NULL || ring == NULL)
+    return;
+  while (name[n] > ' ' && n + 1 < sizeof dir) {
+    dir[n] = name[n];
+    if (name[n] == '.')
+      cut = n;
+    n++;
+  }
+  if (cut == 0)
+    return;
+  /* The parent: a change to a.b.c is a change to a.b's listing. */
+  dir[cut] = 0;
+  ring_take();
+  {
+    uint64_t  seq = ring_seq;
+    change_t *last = seq != 0 ? &ring[(seq - 1) % RING] : NULL;
+
+    if (last == NULL || last->fs != fs || strcmp(last->name, dir) != 0) {
+      change_t *c = &ring[seq % RING];
+
+      c->fs = fs;
+      memcpy(c->name, dir, cut + 1);
+      __atomic_store_n(&ring_seq, seq + 1, __ATOMIC_RELEASE);
+    }
+  }
+  ring_give();
+}
+
+int fileindex_upcall(_kernel_swi_regs *r, void *pw);
+int fileindex_upcall(_kernel_swi_regs *r, void *pw)
+{
+  unsigned reason;
+  uint32_t fs;
+
+  (void)pw;
+  if (r->r[0] != UpCall_ModifyingFile)
+    return 1;
+  reason = (unsigned)r->r[9];
+  fs = (uint32_t)r->r[8] & 0xFFu;
+  if (reason <= upfsfile_CreateDir || reason == upfsopen_CreateUpdate ||
+      reason == upfsopen_Update || reason == upfsfunc_Access) {
+    note(fs, (const char *)(uintptr_t)r->r[1]);
+  } else if (reason == upfsfunc_Rename) {
+    note(fs, (const char *)(uintptr_t)r->r[1]);
+    note(fs, (const char *)(uintptr_t)r->r[2]);
+  } else if (reason == upfsclose) {
+    /* A handle: its whole name, as the Filer finds it (Desktop.Filer
+     * c.upcall, needs_pathname). */
+    char path[NAME_MAX_];
+    long spare = 0;
+
+    if (_swix(OS_Args, _INR(0, 2) | _IN(5) | _OUT(5), 7L, (long)r->r[1], path,
+              (long)sizeof path, &spare) == NULL && spare > 0)
+      note(0, path);
+  }
+  return 1;
+}
+
+/* --- SWIs ------------------------------------------------------------------- */
+
+static _kernel_oserror *swi_publish(_kernel_swi_regs *r)
+{
+  const uint8_t *in = (const uint8_t *)(uintptr_t)r->r[0];
+  size_t         size = (size_t)r->r[1];
+  uint32_t       uid = caller_uid(true);
+  uint8_t       *block = NULL;
+  uint32_t      *dirs = NULL;
+  slot_t        *s;
+
+  if (in != NULL) {
+    const fi_header_t *h = (const fi_header_t *)in;
+
+    if (size < sizeof *h || h->magic != FI_MAGIC || h->dirs > size / 2u)
+      return &err_bad_index;
+    block = malloc(size);
+    dirs = malloc(((size_t)h->dirs + 1u) * sizeof *dirs);
+    if (block == NULL || dirs == NULL) {
+      free(block);
+      free(dirs);
+      return &err_no_room;
+    }
+    memcpy(block, in, size);
+    if (!fi_check(block, size, dirs)) {
+      free(block);
+      free(dirs);
+      return &err_bad_index;
+    }
+  }
+  mtx_lock(&slots_lock);
+  s = find_slot(uid, block != NULL);
+  if (s == NULL) {
+    mtx_unlock(&slots_lock);
+    free(block);
+    free(dirs);
+    return block != NULL ? &err_full : NULL;
+  }
+  {
+    uint8_t  *old_block = s->block;
+    uint32_t *old_dirs = s->dirs;
+
+    s->block = block;
+    s->dirs = dirs;
+    s->size = size;
+    s->published_lo = time_now_lo();
+    mtx_unlock(&slots_lock);
+    free(old_block);
+    free(old_dirs);
+  }
+  return NULL;
+}
+
+/* R0 flags, R1 query, R2 buffer, R3 size, R4 max, R5 first -> R0
+ * written, R1 found, R2 microseconds. */
+static _kernel_oserror *swi_search(_kernel_swi_regs *r)
+{
+  char       words[256], in[256], typename[32];
+  fi_query_t q;
+  fi_index_t ix;
+  uint32_t   found = 0, written = 0, uid = caller_uid(true);
+  uint64_t   t0 = 0, t1 = 0;
+  slot_t    *s;
+
+  fi_parse((const char *)(uintptr_t)r->r[1], words, sizeof words, in, sizeof in,
+           typename, sizeof typename, &q.type);
+  if (q.type == -2) {
+    long type = -1;
+
+    /* A type's name: OS_FSControl 31. */
+    if (_swix(OS_FSControl, _INR(0, 1) | _OUT(2), 31L, typename, &type) != NULL)
+      type = 0x7FFF;                       /* none matches */
+    q.type = (int32_t)type;
+  }
+  q.words = words;
+  q.flags = (unsigned)r->r[0];
+  q.in = in[0] != 0 ? in : NULL;
+  q.first = (uint32_t)r->r[5];
+  q.max = r->r[4] != 0 ? (uint32_t)r->r[4] : 0xFFFFFFFFu;
+  (void)_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 1L, &t0);   /* CLOCK_MONOTONIC, ns */
+  mtx_lock(&slots_lock);
+  s = find_slot(uid, false);
+  if (s == NULL || s->block == NULL) {
+    mtx_unlock(&slots_lock);
+    return &err_no_index;
+  }
+  ix.block = s->block;
+  ix.header = (const fi_header_t *)s->block;
+  ix.dir_offset = s->dirs;
+  fi_search(&ix, &q, (uint8_t *)(uintptr_t)r->r[2], (size_t)r->r[3], &found, &written);
+  mtx_unlock(&slots_lock);
+  (void)_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 1L, &t1);
+  r->r[0] = written;
+  r->r[1] = found;
+  r->r[2] = (t1 - t0) / 1000u;           /* microseconds */
+  return NULL;
+}
+
+/* R0 buffer, R1 size -> R0 how many, R1 flags.  The changes since the
+ * caller's account last asked, as whole directory names. */
+static _kernel_oserror *swi_changes(_kernel_swi_regs *r)
+{
+  char    *out = (char *)(uintptr_t)r->r[0];
+  size_t   size = (size_t)r->r[1], used = 0;
+  uint32_t uid = caller_uid(true), count = 0, flags = 0;
+  uint64_t cursor, seq;
+  slot_t  *s;
+
+  mtx_lock(&slots_lock);
+  s = find_slot(uid, true);
+  if (s == NULL) {
+    mtx_unlock(&slots_lock);
+    return &err_full;
+  }
+  cursor = s->cursor;
+  if (s->rebuild) {
+    flags |= FI_CHANGES_REBUILD;
+    s->rebuild = false;
+  }
+  seq = __atomic_load_n(&ring_seq, __ATOMIC_ACQUIRE);
+  if (seq - cursor > RING) {
+    flags |= FI_CHANGES_OVERFLOW;
+    cursor = seq;
+  }
+  while (cursor < seq) {
+    change_t c;
+    char     whole[NAME_MAX_ + 16];
+    size_t   n;
+
+    ring_take();
+    c = ring[cursor % RING];
+    ring_give();
+    if (c.fs != 0) {
+      char fsname[16];
+
+      fsname[0] = 0;
+      if (_swix(OS_FSControl, _INR(0, 3), 33L, (long)c.fs, fsname, (long)sizeof fsname) != NULL ||
+          fsname[0] == 0) {
+        cursor++;
+        continue;
+      }
+      snprintf(whole, sizeof whole, "%s:%s", fsname, c.name);
+    } else {
+      snprintf(whole, sizeof whole, "%s", c.name);
+    }
+    n = strlen(whole) + 1;
+    if (out == NULL || used + n > size)
+      break;                               /* the rest next time */
+    memcpy(out + used, whole, n);
+    used += n;
+    count++;
+    cursor++;
+  }
+  s->cursor = cursor;
+  mtx_unlock(&slots_lock);
+  r->r[0] = count;
+  r->r[1] = flags;
+  return NULL;
+}
+
+static _kernel_oserror *swi_status(_kernel_swi_regs *r)
+{
+  uint32_t uid = caller_uid(true);
+  slot_t  *s;
+
+  mtx_lock(&slots_lock);
+  s = find_slot(uid, false);
+  if (s == NULL || s->block == NULL) {
+    r->r[1] = r->r[2] = r->r[3] = r->r[4] = 0;
+    r->r[5] = s != NULL ? s->state : FI_STATE_NONE;
+  } else {
+    const fi_header_t *h = (const fi_header_t *)s->block;
+
+    r->r[1] = h->records;
+    r->r[2] = h->dirs;
+    r->r[3] = h->time_lo;
+    r->r[4] = s->size;
+    r->r[5] = s->state;
+  }
+  mtx_unlock(&slots_lock);
+  return NULL;
+}
+
+static _kernel_oserror *swi_set_state(_kernel_swi_regs *r, bool rebuild)
+{
+  uint32_t uid = caller_uid(true);
+  slot_t  *s;
+
+  mtx_lock(&slots_lock);
+  s = find_slot(uid, true);
+  if (s != NULL) {
+    if (rebuild)
+      s->rebuild = true;
+    else
+      s->state = (uint32_t)r->r[0];
+  }
+  mtx_unlock(&slots_lock);
+  return s == NULL ? &err_full : NULL;
+}
+
+_kernel_oserror *fileindex_swi(int number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (number) {
+    case 0: return swi_search(r);
+    case 1: return swi_publish(r);
+    case 2: return swi_changes(r);
+    case 3: return swi_status(r);
+    case 4: return swi_set_state(r, false);
+    case 5: return swi_set_state(r, true);
+    default: return error_BAD_SWI;
+  }
+}
+
+/* --- commands ---------------------------------------------------------------- */
+
+static _kernel_oserror *cmd_find(const char *args)
+{
+  char      query[256];
+  unsigned  flags = 0;
+  long      max = 0;
+  size_t    n = 0;
+  const char *p = args;
+  uint8_t  *buffer;
+  _kernel_oserror *e;
+  long      written = 0, found = 0, us = 0;
+
+  while (*p == ' ')
+    p++;
+  for (;;) {
+    if (strncmp(p, "-names", 6) == 0 && (p[6] == ' ' || p[6] < ' ')) {
+      flags |= FI_NAMES_ONLY;
+      p += 6;
+    } else if (strncmp(p, "-max", 4) == 0 && p[4] == ' ') {
+      p += 4;
+      while (*p == ' ')
+        p++;
+      max = atoi(p);
+      while (*p > ' ')
+        p++;
+    } else {
+      break;
+    }
+    while (*p == ' ')
+      p++;
+  }
+  while (p[n] >= ' ' && n + 1 < sizeof query) {
+    query[n] = p[n];
+    n++;
+  }
+  query[n] = 0;
+  buffer = malloc(64 * 1024);
+  if (buffer == NULL)
+    return &err_no_room;
+  e = _swix(FileIndex_Search, _INR(0, 5) | _OUTR(0, 2), (long)flags, query, buffer,
+            64L * 1024, max, 0L, &written, &found, &us);
+  if (e == NULL) {
+    size_t at = 0;
+
+    for (long i = 0; i < written; i++) {
+      const fi_result_t *res = (const fi_result_t *)(buffer + at);
+
+      printf("%s\n", (const char *)(res + 1));
+      at += res->size;
+    }
+    printf("%ld found (%ld shown) in %ld ms\n", found, written, us / 1000);
+  }
+  free(buffer);
+  return e;
+}
+
+static const char *state_name(uint32_t state)
+{
+  switch (state) {
+    case FI_STATE_WALKING: return "reading the discs";
+    case FI_STATE_IDLE:    return "up to date, watching for changes";
+    case FI_STATE_BATTERY: return "paused: on battery";
+    case FI_STATE_BUSY:    return "paused: the machine is busy";
+    default:               return "not running";
+  }
+}
+
+static _kernel_oserror *cmd_status(void)
+{
+  long records = 0, dirs = 0, size = 0, state = 0, when = 0;
+  _kernel_oserror *e = _swix(FileIndex_Status, _IN(0) | _OUTR(1, 5), 0L, &records, &dirs,
+                             &when, &size, &state);
+
+  if (e != NULL)
+    return e;
+  printf("File index: %ld objects in %ld directories, %ld KB; the indexer is %s\n",
+         records, dirs, (size + 1023) / 1024, state_name((uint32_t)state));
+  {
+    long changes = (long)__atomic_load_n(&ring_seq, __ATOMIC_ACQUIRE);
+
+    printf("Directories changed since the machine started: %ld\n", changes);
+  }
+  return NULL;
+}
+
+/* Message_FileIndexOpen to every task: the Search task opens its window. */
+static _kernel_oserror *cmd_search(const char *args)
+{
+  uint32_t block[64];
+  size_t   n = 0;
+  char    *q = (char *)&block[5];
+
+  memset(block, 0, sizeof block);
+  while (args[n] >= ' ' && n + 1 < sizeof block - 20) {
+    q[n] = args[n];
+    n++;
+  }
+  q[n] = 0;
+  block[0] = (uint32_t)((20 + n + 1 + 3) & ~3u);
+  block[4] = Message_FileIndexOpen;
+  return _swix(Wimp_SendMessage, _INR(0, 2), 17L, block, 0L);
+}
+
+static _kernel_oserror *start_task(const char *path)
+{
+  struct {
+    uint32_t flags, group;
+    uint64_t mask, signals;
+  } attributes;
+
+  memset(&attributes, 0, sizeof attributes);
+  attributes.flags = 16u;                  /* detached, as the Filer's */
+  return _swix(OS_Process, _INR(0, 4), 1L, path, 2L, 0L, &attributes);
+}
+
+_kernel_oserror *fileindex_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  (void)argc;
+  (void)pw;
+  switch (cmd_no) {
+    case CMD_Find:             return cmd_find(args);
+    case CMD_FileIndex:        return cmd_status();
+    case CMD_FileIndexRebuild: return _swix(FileIndex_Rebuild, 0);
+    case CMD_Search:           return cmd_search(args);
+    case CMD_Desktop_Search:   return start_task("Resources:$.Resources.FileIndex.Search");
+    default:                   return NULL;
+  }
+}
+
+/* --- start and end ------------------------------------------------------------ */
+
+static char           start_command[] = "Desktop_Search";
+static desktopoffer_t offer;
+
+void fileindex_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service_number, r, Resources());
+  desktopoffer_service(&offer, service_number, r);
+  if (service_number == Service_StartWimp && desktopoffer_claim(&offer)) {
+    r->r[0] = (uint64_t)(uintptr_t)start_command;
+    r->r[1] = 0;
+  }
+}
+
+_kernel_oserror *fileindex_init(const char *tail, int podule_base, void *pw)
+{
+  (void)tail;
+  (void)podule_base;
+  if (mtx_init(&slots_lock, mtx_plain) != thrd_success)
+    return &err_no_room;
+  ring = calloc(RING, sizeof *ring);
+  if (ring == NULL)
+    return &err_no_room;
+  resourcefiles_register(Resources());
+  (void)_swix(OS_Claim, _INR(0, 2), (long)UpCallV, fileindex_upcall_entry, pw);
+  boot_log("FileIndex: watching FileSwitch's changes; the index is the desktop's Search task's");
+  return NULL;
+}
+
+_kernel_oserror *fileindex_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)_swix(OS_Release, _INR(0, 2), (long)UpCallV, fileindex_upcall_entry, pw);
+  resourcefiles_deregister(Resources());
+  mtx_lock(&slots_lock);
+  for (unsigned i = 0; i < SLOTS; i++) {
+    free(slot[i].block);
+    free(slot[i].dirs);
+    memset(&slot[i], 0, sizeof slot[i]);
+  }
+  mtx_unlock(&slots_lock);
+  ring_take();
+  free(ring);
+  ring = NULL;
+  ring_give();
+  mtx_destroy(&slots_lock);
+  return NULL;
+}

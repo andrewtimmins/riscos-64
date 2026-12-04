@@ -1,0 +1,970 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* indexer.c: the Indexer (Doc.Plans.FileSearch 1, 2).
+ *
+ * One task for each desktop session, started by the Search task, so it
+ * runs with the person's ids: the kernel refuses it whatever another
+ * account keeps private (owner and mode on ADFS G and RAMFS), so what
+ * it publishes is only what the person could have opened anyway.
+ *
+ * It keeps the index as directories, each with its objects, in a hash
+ * table by name; a directory read again keeps the words of every file
+ * whose load, exec and length are unchanged, so only new and changed
+ * text is read.  The whole is flattened into the block FileIndex_Publish
+ * takes (h.fileindex) whenever it has changed, at most every 5 seconds,
+ * and saved to <home>/.cache/FileIndex/Index at most every minute.
+ *
+ *   Indexer [-once]       -once: one walk, publish, save and stop (a
+ *                         test, and *FileIndexRebuild's fallback)
+ */
+
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "kernel.h"
+#include "swis.h"
+#include "filenames.h"
+#include "osthread.h"
+
+#include "fileindex.h"
+
+#define OSFile_ReadNoPath   23
+#define WORDS_PER_FILE      4000u
+#define TEXT_READ           (256u * 1024u)
+#define ROOTS_MAX           16u
+#define EXCLUDES_MAX        32u
+#define NAME_LEN            1024u
+
+#define PortableBMUV_Flags       10
+#define PortableBMUF_ChargerPresent (1u << 7)
+#define PortableBMUF_BatteryPresent (1u << 6)
+
+typedef struct {
+  char     *name;                         /* leaf */
+  uint32_t  load, exec, length, attr;
+  uint8_t   object;
+  char     *words;                        /* NULL: none */
+  uint32_t  words_length;
+} object_t;
+
+typedef struct dir {
+  char       *name;                       /* whole RISC OS name */
+  object_t   *object;
+  unsigned    count;
+  bool        used;
+  bool        seen;                       /* in this walk */
+} dir_t;
+
+static dir_t    *table;                   /* open addressing */
+static unsigned  table_size, table_used;
+
+static char      roots[ROOTS_MAX][NAME_LEN];
+static unsigned  root_count;
+static char      excludes[EXCLUDES_MAX][NAME_LEN];
+static unsigned  exclude_count;
+static bool      content = true, hidden = false;
+static char      home[NAME_LEN], index_dir[NAME_LEN], index_file[NAME_LEN];
+static bool      dirty;
+static unsigned  files_since_rest;
+static uint32_t  state = FI_STATE_NONE;
+
+static void log_line(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void log_line(const char *format, ...)
+{
+  va_list ap;
+
+  va_start(ap, format);
+  fputs("Indexer: ", stderr);
+  vfprintf(stderr, format, ap);
+  fputc('\n', stderr);
+  va_end(ap);
+}
+
+static void set_state(uint32_t s)
+{
+  if (s != state) {
+    state = s;
+    (void)_swix(FileIndex_SetState, _IN(0), (long)s);
+  }
+}
+
+static uint64_t now_ns(void)
+{
+  uint64_t ns = 0;
+
+  (void)_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 1L, &ns);
+  return ns;
+}
+
+static void sleep_ms(unsigned ms)
+{
+  (void)_swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, (long)ms * 1000000L);
+}
+
+/* --- names ------------------------------------------------------------------ */
+
+static int ci_compare(const char *a, const char *b)
+{
+  while (*a != 0 && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
+    a++;
+    b++;
+  }
+  return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+/* Is name dir itself, or under it? */
+static bool is_under(const char *name, const char *dir)
+{
+  size_t n = strlen(dir);
+
+  while (n > 0 && dir[n - 1] == '.')
+    n--;
+  if (n == 0 || strlen(name) < n)
+    return false;
+  for (size_t i = 0; i < n; i++)
+    if (tolower((unsigned char)name[i]) != tolower((unsigned char)dir[i]))
+      return false;
+  return name[n] == 0 || name[n] == '.';
+}
+
+static bool excluded(const char *name)
+{
+  for (unsigned i = 0; i < exclude_count; i++)
+    if (is_under(name, excludes[i]))
+      return true;
+  if (index_dir[0] != 0 && is_under(name, index_dir))
+    return true;
+  return false;
+}
+
+static bool in_roots(const char *name)
+{
+  for (unsigned i = 0; i < root_count; i++)
+    if (is_under(name, roots[i]))
+      return true;
+  return false;
+}
+
+/* --- the table of directories ------------------------------------------------ */
+
+static uint32_t hash(const char *s)
+{
+  uint32_t h = 2166136261u;
+
+  for (; *s != 0; s++)
+    h = (h ^ (uint32_t)tolower((unsigned char)*s)) * 16777619u;
+  return h;
+}
+
+static void free_objects(dir_t *d)
+{
+  for (unsigned i = 0; i < d->count; i++) {
+    free(d->object[i].name);
+    free(d->object[i].words);
+  }
+  free(d->object);
+  d->object = NULL;
+  d->count = 0;
+}
+
+static dir_t *lookup(const char *name, bool make);
+
+static void grow(void)
+{
+  dir_t   *old = table;
+  unsigned old_size = table_size;
+
+  table_size = table_size == 0 ? 1024 : table_size * 2;
+  table = calloc(table_size, sizeof *table);
+  if (table == NULL) {
+    log_line("out of memory");
+    exit(1);
+  }
+  table_used = 0;
+  for (unsigned i = 0; i < old_size; i++) {
+    if (old[i].used) {
+      dir_t *d = lookup(old[i].name, true);
+
+      d->object = old[i].object;
+      d->count = old[i].count;
+      d->seen = old[i].seen;
+      free(old[i].name);
+    }
+  }
+  free(old);
+}
+
+static dir_t *lookup(const char *name, bool make)
+{
+  uint32_t h;
+
+  if (make && (table_used + 1) * 2 > table_size)
+    grow();
+  if (table_size == 0)
+    return NULL;
+  h = hash(name) & (table_size - 1);
+  while (table[h].used) {
+    if (ci_compare(table[h].name, name) == 0)
+      return &table[h];
+    h = (h + 1) & (table_size - 1);
+  }
+  if (!make)
+    return NULL;
+  table[h].used = true;
+  table[h].name = strdup(name);
+  table[h].object = NULL;
+  table[h].count = 0;
+  table[h].seen = false;
+  table_used++;
+  return &table[h];
+}
+
+/* Removing from open addressing: the entries after it in its run are
+ * put back. */
+static void remove_dir(dir_t *d)
+{
+  unsigned i = (unsigned)(d - table);
+
+  free_objects(d);
+  free(d->name);
+  d->used = false;
+  table_used--;
+  for (unsigned j = (i + 1) & (table_size - 1); table[j].used; j = (j + 1) & (table_size - 1)) {
+    dir_t moved = table[j];
+    dir_t *to;
+
+    table[j].used = false;
+    table_used--;
+    to = lookup(moved.name, true);
+    free(to->name);
+    *to = moved;
+  }
+}
+
+/* Every directory at or under name gone. */
+static void remove_tree(const char *name)
+{
+  bool again = true;
+
+  while (again) {
+    again = false;
+    for (unsigned i = 0; i < table_size; i++) {
+      if (table[i].used && is_under(table[i].name, name)) {
+        remove_dir(&table[i]);
+        again = true;
+        break;
+      }
+    }
+  }
+}
+
+/* --- text ------------------------------------------------------------------- */
+
+static bool ends_with(const char *name, const char *suffix)
+{
+  size_t n = strlen(name), m = strlen(suffix);
+
+  return n > m && ci_compare(name + n - m, suffix) == 0;
+}
+
+static bool text_like(const object_t *o)
+{
+  static const char *const suffixes[] = {
+    "/txt", "/md", "/c", "/h", "/cc", "/cpp", "/py", "/sh", "/json", "/xml", "/csv",
+    "/html", "/htm", "/css", "/js", "/log", "/ini", "/conf", NULL
+  };
+  int32_t type = fi_type_of(o->object, o->load);
+
+  if (o->object != 1)
+    return false;
+  if (type == 0xFFF || type == 0xFEB || type == 0xFAF || type == 0xDFE || type == 0xF79 ||
+      type == 0xFFE || type == 0x102 || type == 0xA73 || type == 0xFD1)
+    return true;
+  for (unsigned i = 0; suffixes[i] != NULL; i++)
+    if (ends_with(o->name, suffixes[i]))
+      return true;
+  return false;
+}
+
+/* The distinct words in data, lower case, joined by spaces. */
+static void words_of(const unsigned char *data, size_t n, object_t *o)
+{
+  enum { BUCKETS = 8192 };
+  static uint32_t seen_hash[BUCKETS];
+  static uint32_t seen_gen[BUCKETS];
+  static uint32_t generation;
+  char    *out = malloc(n + 1);
+  size_t   used = 0;
+  unsigned count = 0;
+  size_t   i = 0;
+
+  if (out == NULL)
+    return;
+  generation++;
+  while (i < n && count < WORDS_PER_FILE) {
+    char     w[33];
+    unsigned len = 0;
+    uint32_t h = 2166136261u, b;
+    bool     clash = false;
+
+    while (i < n && !isalnum(data[i]))
+      i++;
+    while (i < n && isalnum(data[i])) {
+      if (len < 32)
+        w[len] = (char)tolower(data[i]);
+      len++;
+      i++;
+    }
+    if (len < 2 || len > 32)
+      continue;
+    for (unsigned k = 0; k < len; k++)
+      h = (h ^ (unsigned char)w[k]) * 16777619u;
+    if (h == 0)
+      h = 1;
+    for (b = h % BUCKETS; seen_gen[b] == generation; b = (b + 1) % BUCKETS) {
+      if (seen_hash[b] == h) {
+        clash = true;
+        break;
+      }
+    }
+    if (clash)
+      continue;
+    seen_gen[b] = generation;
+    seen_hash[b] = h;
+    if (used != 0)
+      out[used++] = ' ';
+    memcpy(out + used, w, len);
+    used += len;
+    count++;
+  }
+  if (used == 0) {
+    free(out);
+    return;
+  }
+  o->words = realloc(out, used);
+  if (o->words == NULL)
+    o->words = out;
+  o->words_length = (uint32_t)used;
+}
+
+static void read_words(const char *whole, object_t *o)
+{
+  static unsigned char *buffer;
+  long                  handle = 0, left = 0;
+  size_t                want = o->length < TEXT_READ ? o->length : TEXT_READ;
+
+  if (want == 0)
+    return;
+  if (buffer == NULL && (buffer = malloc(TEXT_READ)) == NULL)
+    return;
+  /* OS_Find &4F: open for reading, no path, errors if it is not there. */
+  if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4FL, whole, &handle) != NULL || handle == 0)
+    return;
+  if (_swix(OS_GBPB, _INR(0, 3) | _OUT(3), 4L, handle, buffer, (long)want, &left) == NULL)
+    words_of(buffer, want - (size_t)left, o);
+  (void)_swix(OS_Find, _INR(0, 1), 0L, handle);
+}
+
+/* --- reading a directory ------------------------------------------------------ */
+
+static void pause_if_needed(void);
+
+static bool hidden_name(const char *leaf)
+{
+  return leaf[0] == '/' || leaf[0] == '.';
+}
+
+/* The directory read into d, keeping the words of objects unchanged;
+ * its subdirectories walked too if recurse (and any new one always). */
+static void read_dir(const char *name, bool recurse);
+
+static void read_dir(const char *name, bool recurse)
+{
+  static uint8_t buffer[8192];
+  dir_t   *d;
+  object_t *old;
+  unsigned  old_count;
+  object_t *now = NULL;
+  unsigned  count = 0, room = 0;
+  long      offset = 0;
+  char    **subdirs = NULL;
+  unsigned  subdir_count = 0;
+  bool      changed = false;
+
+  if (excluded(name))
+    return;
+  pause_if_needed();
+  d = lookup(name, true);
+  d->seen = true;
+  old = d->object;
+  old_count = d->count;
+  do {
+    long    read = 0;
+    uint8_t *p = buffer;
+
+    if (_swix(OS_GBPB, _INR(0, 6) | _OUTR(3, 4), 10L, name, buffer, 64L, offset,
+              (long)sizeof buffer, "*", &read, &offset) != NULL) {
+      /* Gone, or not ours to read: nothing under it. */
+      d->object = now;
+      d->count = count;
+      for (unsigned i = 0; i < old_count; i++) {
+        free(old[i].name);
+        free(old[i].words);
+      }
+      free(old);
+      if (old_count != 0)
+        dirty = true;
+      return;
+    }
+    for (long i = 0; i < read; i++) {
+      const uint32_t *w = (const uint32_t *)p;
+      const char     *leaf = (const char *)(p + 20);
+      object_t        o;
+      object_t       *match = NULL;
+      size_t          n = strlen(leaf);
+
+      p += (20 + n + 1 + 3) & ~(size_t)3;
+      if (!hidden && hidden_name(leaf))
+        continue;
+      if (strcmp(leaf, "!Scrap") == 0 || n > 255)
+        continue;
+      memset(&o, 0, sizeof o);
+      o.load = w[0];
+      o.exec = w[1];
+      o.length = w[2];
+      o.attr = w[3];
+      o.object = (uint8_t)w[4];
+      for (unsigned k = 0; k < old_count; k++) {
+        if (old[k].name != NULL && strcmp(old[k].name, leaf) == 0) {
+          match = &old[k];
+          break;
+        }
+      }
+      if (match != NULL && match->load == o.load && match->exec == o.exec &&
+          match->length == o.length && match->object == o.object && match->attr == o.attr) {
+        o = *match;
+        match->name = NULL;
+        match->words = NULL;
+      } else {
+        o.name = strdup(leaf);
+        if (o.name == NULL)
+          continue;
+        changed = true;
+        if (content && text_like(&o)) {
+          char whole[NAME_LEN];
+
+          snprintf(whole, sizeof whole, "%s.%s", name, leaf);
+          read_words(whole, &o);
+        }
+        if (match != NULL) {
+          free(match->name);
+          free(match->words);
+          match->name = NULL;
+          match->words = NULL;
+        }
+      }
+      if (count == room) {
+        object_t *grown;
+
+        room = room == 0 ? 32 : room * 2;
+        grown = realloc(now, room * sizeof *now);
+        if (grown == NULL) {
+          free(o.name);
+          free(o.words);
+          break;
+        }
+        now = grown;
+      }
+      now[count++] = o;
+      if (o.object == 2 || o.object == 3) {
+        char  whole[NAME_LEN];
+        char **grown;
+
+        snprintf(whole, sizeof whole, "%s.%s", name, leaf);
+        if (o.object == 2 && (recurse || lookup(whole, false) == NULL)) {
+          grown = realloc(subdirs, (subdir_count + 1) * sizeof *subdirs);
+          if (grown != NULL) {
+            subdirs = grown;
+            subdirs[subdir_count++] = strdup(whole);
+          }
+        }
+      }
+      if (++files_since_rest >= 50) {
+        files_since_rest = 0;
+        sleep_ms(2);
+      }
+    }
+  } while (offset != -1);
+
+  /* What is left of the old is what has gone; a directory gone takes
+   * everything under it with it. */
+  for (unsigned i = 0; i < old_count; i++) {
+    if (old[i].name != NULL) {
+      changed = true;
+      if (old[i].object == 2) {
+        char whole[NAME_LEN];
+
+        snprintf(whole, sizeof whole, "%s.%s", name, old[i].name);
+        remove_tree(whole);
+        d = lookup(name, false);        /* the table may have moved */
+      }
+      free(old[i].name);
+      free(old[i].words);
+    }
+  }
+  free(old);
+  d = lookup(name, true);
+  d->object = now;
+  d->count = count;
+  d->seen = true;
+  if (changed || count != old_count)
+    dirty = true;
+  for (unsigned i = 0; i < subdir_count; i++) {
+    if (subdirs[i] != NULL) {
+      read_dir(subdirs[i], recurse);
+      free(subdirs[i]);
+    }
+  }
+  free(subdirs);
+}
+
+/* --- the block --------------------------------------------------------------- */
+
+static uint8_t *build(size_t *size_out, uint32_t *records_out, uint32_t *dirs_out)
+{
+  size_t    size = sizeof(fi_header_t), dirs_size = 0;
+  uint32_t  dirs = 0, records = 0;
+  uint8_t  *block, *p;
+  fi_header_t *h;
+  uint32_t  index = 0;
+
+  for (unsigned i = 0; i < table_size; i++) {
+    if (!table[i].used)
+      continue;
+    dirs++;
+    dirs_size += 2 + strlen(table[i].name);
+    for (unsigned k = 0; k < table[i].count; k++) {
+      const object_t *o = &table[i].object[k];
+      fi_record_t     r;
+
+      r.name_length = (uint8_t)strlen(o->name);
+      r.words_length = o->words_length;
+      size += fi_record_size(&r);
+      records++;
+    }
+  }
+  dirs_size = (dirs_size + 3u) & ~(size_t)3u;
+  size += dirs_size;
+  block = calloc(1, size);
+  if (block == NULL)
+    return NULL;
+  h = (fi_header_t *)block;
+  h->magic = FI_MAGIC;
+  h->version = FI_VERSION;
+  h->dirs = dirs;
+  h->records = records;
+  {
+    uint8_t t[8];
+
+    memset(t, 0, sizeof t);
+    t[0] = 3;
+    (void)_swix(OS_Word, _INR(0, 1), 14L, t);
+    h->time_lo = (uint32_t)t[0] | ((uint32_t)t[1] << 8) | ((uint32_t)t[2] << 16) |
+                 ((uint32_t)t[3] << 24);
+    h->time_hi = t[4];
+  }
+  h->dirs_offset = sizeof *h;
+  h->records_offset = (uint32_t)(sizeof *h + dirs_size);
+  h->size = (uint32_t)size;
+  p = block + h->dirs_offset;
+  for (unsigned i = 0; i < table_size; i++) {
+    size_t n;
+
+    if (!table[i].used)
+      continue;
+    n = strlen(table[i].name);
+    p[0] = (uint8_t)n;
+    p[1] = (uint8_t)(n >> 8);
+    memcpy(p + 2, table[i].name, n);
+    p += 2 + n;
+  }
+  p = block + h->records_offset;
+  for (unsigned i = 0; i < table_size; i++) {
+    if (!table[i].used)
+      continue;
+    for (unsigned k = 0; k < table[i].count; k++) {
+      const object_t *o = &table[i].object[k];
+      fi_record_t    *r = (fi_record_t *)p;
+
+      r->dir = index;
+      r->load = o->load;
+      r->exec = o->exec;
+      r->length = o->length;
+      r->attr = o->attr;
+      r->object = o->object;
+      r->name_length = (uint8_t)strlen(o->name);
+      r->words_length = o->words_length;
+      memcpy(p + sizeof *r, o->name, r->name_length);
+      if (o->words_length != 0)
+        memcpy(p + sizeof *r + r->name_length, o->words, o->words_length);
+      p += fi_record_size(r);
+    }
+    index++;
+  }
+  *size_out = size;
+  *records_out = records;
+  *dirs_out = dirs;
+  return block;
+}
+
+/* A saved block read back into the table, so a restart reads only what
+ * has changed. */
+static void load_saved(void)
+{
+  long       type = 0, length = 0;
+  uint8_t   *block;
+  uint32_t  *dirs;
+  fi_index_t ix;
+  size_t     at;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), OSFile_ReadNoPath, index_file, &type,
+            &length) != NULL || type != 1 || length < (long)sizeof(fi_header_t))
+    return;
+  block = malloc((size_t)length);
+  if (block == NULL)
+    return;
+  if (_swix(OS_File, _INR(0, 3), 16L, index_file, block, 0L) != NULL) {
+    free(block);
+    return;
+  }
+  dirs = malloc((((const fi_header_t *)block)->dirs + 1u) * sizeof *dirs);
+  if (dirs == NULL || ((const fi_header_t *)block)->dirs > (size_t)length / 2 ||
+      !fi_check(block, (size_t)length, dirs)) {
+    log_line("the saved index is damaged; it is made again");
+    free(block);
+    free(dirs);
+    return;
+  }
+  /* Published at once, so a search works before the first walk. */
+  (void)_swix(FileIndex_Publish, _INR(0, 1), block, length);
+  ix.block = block;
+  ix.header = (const fi_header_t *)block;
+  ix.dir_offset = dirs;
+  at = ix.header->records_offset;
+  for (uint32_t i = 0; i < ix.header->records; i++) {
+    const fi_record_t *r = (const fi_record_t *)(block + at);
+    unsigned           dl;
+    const char        *dn = fi_dir(&ix, r->dir, &dl);
+    char               name[NAME_LEN];
+    dir_t             *d;
+    object_t          *grown;
+
+    at += fi_record_size(r);
+    if (dl >= sizeof name)
+      continue;
+    memcpy(name, dn, dl);
+    name[dl] = 0;
+    d = lookup(name, true);
+    grown = realloc(d->object, (d->count + 1) * sizeof *grown);
+    if (grown == NULL)
+      break;
+    d->object = grown;
+    memset(&d->object[d->count], 0, sizeof d->object[d->count]);
+    d->object[d->count].name = strndup(fi_record_name(r), r->name_length);
+    d->object[d->count].load = r->load;
+    d->object[d->count].exec = r->exec;
+    d->object[d->count].length = r->length;
+    d->object[d->count].attr = r->attr;
+    d->object[d->count].object = r->object;
+    if (r->words_length != 0) {
+      d->object[d->count].words = malloc(r->words_length);
+      if (d->object[d->count].words != NULL) {
+        memcpy(d->object[d->count].words, fi_record_words(r), r->words_length);
+        d->object[d->count].words_length = r->words_length;
+      }
+    }
+    d->count++;
+  }
+  /* Empty directories are in the table too. */
+  for (uint32_t i = 0; i < ix.header->dirs; i++) {
+    unsigned    dl;
+    const char *dn = fi_dir(&ix, i, &dl);
+    char        name[NAME_LEN];
+
+    if (dl < sizeof name) {
+      memcpy(name, dn, dl);
+      name[dl] = 0;
+      (void)lookup(name, true);
+    }
+  }
+  log_line("%u objects from the saved index, published", ix.header->records);
+  free(dirs);
+  free(block);
+}
+
+static void publish(bool save)
+{
+  size_t   size = 0;
+  uint32_t records = 0, dirs = 0;
+  uint8_t *block = build(&size, &records, &dirs);
+  _kernel_oserror *e;
+
+  if (block == NULL) {
+    log_line("no memory for the index");
+    return;
+  }
+  e = _swix(FileIndex_Publish, _INR(0, 1), block, (long)size);
+  if (e != NULL)
+    log_line("publish: %s", e->errmess);
+  if (save) {
+    char temp[NAME_LEN];
+
+    /* A new name, then renamed over the old, so a reader never sees half
+     * (OS_File 10 saves typed; OS_FSControl 25 renames). */
+    snprintf(temp, sizeof temp, "%s/new", index_file);
+    (void)_swix(OS_File, _INR(0, 1), 8L, index_dir);
+    if (_swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, temp, 0xFFDL, block,
+              block + size) == NULL) {
+      (void)_swix(OS_File, _INR(0, 1), 6L, index_file);
+      (void)_swix(OS_FSControl, _INR(0, 2), 25L, temp, index_file);
+    }
+  }
+  free(block);
+  dirty = false;
+}
+
+/* --- choices ------------------------------------------------------------------ */
+
+static void read_choices(void)
+{
+  FILE *f;
+  char  line[NAME_LEN + 32];
+  char  posix[NAME_LEN];
+
+  root_count = exclude_count = 0;
+  content = true;
+  hidden = false;
+  if (filename_to_posix("Choices:FileIndex", posix, sizeof posix) == 0 &&
+      (f = fopen(posix, "r")) != NULL) {
+    while (fgets(line, sizeof line, f) != NULL) {
+      char *v;
+
+      line[strcspn(line, "\r\n")] = 0;
+      v = strchr(line, ' ');
+      if (v == NULL)
+        continue;
+      *v++ = 0;
+      while (*v == ' ')
+        v++;
+      if (ci_compare(line, "Root") == 0 && root_count < ROOTS_MAX && *v != 0)
+        snprintf(roots[root_count++], NAME_LEN, "%s", v);
+      else if (ci_compare(line, "Exclude") == 0 && exclude_count < EXCLUDES_MAX && *v != 0)
+        snprintf(excludes[exclude_count++], NAME_LEN, "%s", v);
+      else if (ci_compare(line, "Content") == 0)
+        content = ci_compare(v, "off") != 0;
+      else if (ci_compare(line, "Hidden") == 0)
+        hidden = ci_compare(v, "on") == 0;
+    }
+    fclose(f);
+  }
+  /* The home is always a root. */
+  {
+    bool have = false;
+
+    for (unsigned i = 0; i < root_count; i++)
+      if (ci_compare(roots[i], home) == 0)
+        have = true;
+    if (!have && root_count < ROOTS_MAX)
+      snprintf(roots[root_count++], NAME_LEN, "%s", home);
+  }
+}
+
+/* --- pausing ------------------------------------------------------------------ */
+
+static bool on_battery(void)
+{
+  long flags = 0;
+
+  if (_swix(Portable_ReadBMUVariable, _IN(0) | _OUT(1), (long)PortableBMUV_Flags, &flags) != NULL ||
+      flags < 0)
+    return false;
+  return (flags & PortableBMUF_BatteryPresent) != 0 && (flags & PortableBMUF_ChargerPresent) == 0;
+}
+
+static bool busy(void)
+{
+  double load[1];
+  long   cpus = sysconf(_SC_NPROCESSORS_ONLN);
+
+  if (getloadavg(load, 1) != 1)
+    return false;
+  return load[0] > (double)(cpus > 0 ? cpus : 1);
+}
+
+static uint32_t walk_state = FI_STATE_WALKING;
+
+/* While the machine is on battery or busy, wait (checked at most every
+ * second while walking). */
+static void pause_if_needed(void)
+{
+  static uint64_t last;
+  uint64_t        t = now_ns();
+
+  if (t - last < 1000000000ull)
+    return;
+  last = t;
+  for (;;) {
+    if (on_battery())
+      set_state(FI_STATE_BATTERY);
+    else if (busy())
+      set_state(FI_STATE_BUSY);
+    else
+      break;
+    sleep_ms(10000);
+  }
+  set_state(walk_state);
+}
+
+/* --- walking ------------------------------------------------------------------ */
+
+static void full_walk(void)
+{
+  uint64_t t0 = now_ns();
+
+  walk_state = FI_STATE_WALKING;
+  set_state(FI_STATE_WALKING);
+  for (unsigned i = 0; i < table_size; i++)
+    table[i].seen = false;
+  for (unsigned i = 0; i < root_count; i++)
+    read_dir(roots[i], true);
+  /* What was not seen has gone, or is no longer a root. */
+  for (bool again = true; again;) {
+    again = false;
+    for (unsigned i = 0; i < table_size; i++) {
+      if (table[i].used && !table[i].seen) {
+        remove_dir(&table[i]);
+        dirty = true;
+        again = true;
+        break;
+      }
+    }
+  }
+  walk_state = FI_STATE_IDLE;
+  set_state(FI_STATE_IDLE);
+  log_line("walked %u roots, %u directories, in %llu ms", root_count, table_used,
+           (unsigned long long)((now_ns() - t0) / 1000000u));
+}
+
+static bool once, unsaved;
+
+int main(int argc, char **argv)
+{
+  const char *h = getenv("HOME");
+  char        posix[NAME_LEN];
+  uint64_t    last_walk, last_publish = 0, last_save = 0;
+
+  for (int i = 1; i < argc; i++)
+    if (strcmp(argv[i], "-once") == 0)
+      once = true;
+  /* The lowest time-shared priority (Doc.Interface.Programs, OS_Thread 9). */
+  (void)osthread_set_scheduling(0, OSTHREAD_TIMESHARED, 0, -1);
+  if (h == NULL || filename_to_riscos(h, home, sizeof home, NULL) != 0) {
+    log_line("no home (HOME is not set): nothing to index");
+    return 1;
+  }
+  snprintf(posix, sizeof posix, "%s/.cache", h);
+  if (filename_to_riscos(posix, index_dir, sizeof index_dir, NULL) == 0)
+    (void)_swix(OS_File, _INR(0, 1), 8L, index_dir);
+  snprintf(posix, sizeof posix, "%s/.cache/FileIndex", h);
+  if (filename_to_riscos(posix, index_dir, sizeof index_dir, NULL) != 0)
+    index_dir[0] = 0;
+  snprintf(index_file, sizeof index_file, "%s.Index", index_dir);
+  read_choices();
+  log_line("indexing %u roots for %s; the index is %s", root_count, home, index_file);
+  load_saved();
+  {
+    long n = 0, flags = 0;
+
+    /* What was changed before now is covered by the walk. */
+    (void)_swix(FileIndex_Changes, _INR(0, 1) | _OUTR(0, 1), 0L, 0L, &n, &flags);
+  }
+  full_walk();
+  publish(true);
+  last_walk = last_save = last_publish = now_ns();
+  if (once)
+    return 0;
+  for (;;) {
+    static char buffer[16384];
+    long        n = 0, flags = 0;
+    uint64_t    t;
+
+    sleep_ms(5000);
+    pause_if_needed();
+    do {
+      if (_swix(FileIndex_Changes, _INR(0, 1) | _OUTR(0, 1), buffer, (long)sizeof buffer, &n,
+                &flags) != NULL)
+        break;
+      if ((flags & (FI_CHANGES_OVERFLOW | FI_CHANGES_REBUILD)) != 0) {
+        if ((flags & FI_CHANGES_REBUILD) != 0) {
+          log_line("asked to read everything again");
+          read_choices();
+        }
+        full_walk();
+        last_walk = now_ns();
+        break;
+      }
+      {
+        const char *p = buffer;
+
+        for (long i = 0; i < n; i++) {
+          if (in_roots(p) && !excluded(p))
+            read_dir(p, false);
+          p += strlen(p) + 1;
+        }
+      }
+    } while (n > 0);
+    t = now_ns();
+    if (t - last_walk > 3600ull * 1000000000ull) {
+      full_walk();
+      last_walk = t;
+    }
+    /* Published at most every 5 s, saved at most every minute. */
+    if (dirty && t - last_publish >= 5ull * 1000000000ull) {
+      bool save = t - last_save >= 60ull * 1000000000ull;
+
+      publish(save);
+      last_publish = t;
+      if (save) {
+        last_save = t;
+        unsaved = false;
+      } else {
+        unsaved = true;
+      }
+    } else if (unsaved && !dirty && t - last_save >= 60ull * 1000000000ull) {
+      publish(true);
+      last_save = last_publish = t;
+      unsaved = false;
+    }
+  }
+}
