@@ -176,8 +176,8 @@ int main(void)
   c.modern = true;
   coflags("Modern", args, sizeof args);
   check(strstr(args, "-WOC") != NULL, "Modern's CoFlags read from the tree");
-  snprintf(font.font, sizeof font.font, "NotoSans.Regular");
-  font.size = font.width = 192;
+  snprintf(font.font, sizeof font.font, "Inter.Medium");
+  font.size = font.width = 173;
   themefiles_setup(text, sizeof text, &c, args, NULL, &font);
   {
     char want[1200], a[600];
@@ -192,9 +192,9 @@ int main(void)
              "| Modern: Variant Light, Accent &2A6FDB, Wallpaper 1, Linux 1\n"
              "WimpVisualFlags %s\n"
              "Set Wimp$IconTheme Modern.\n"
-             "Set Wimp$Font NotoSans.Regular\n"
-             "Set Wimp$FontSize 192\n"
-             "Set Wimp$FontWidth 192\n"
+             "Set Wimp$Font Inter.Medium\n"
+             "Set Wimp$FontSize 173\n"
+             "Set Wimp$FontWidth 173\n"
              "X WimpTheme -Modern -Accent &2A6FDB -Palette "
              "BootResources:!ThemeDefs.Themes.Modern.Palette\n"
              "X WimpTheme -Icons BootResources:!ThemeDefs.Themes.Modern.Icons\n", a);
@@ -203,7 +203,7 @@ int main(void)
   themefiles_defaults(&r);
   check(themefiles_read(text, &r, wvf_args, sizeof wvf_args, &rf) && r.modern && !r.dark &&
           r.accent == 0x2A6FDB && r.wallpaper && r.linux && strcmp(r.theme, "Sovereign") == 0 &&
-          strcmp(rf.font, "NotoSans.Regular") == 0 && rf.size == 192,
+          strcmp(rf.font, "Inter.Medium") == 0 && rf.size == 173,
         "Modern Light Blue read back, the Classic theme left alone");
   themefiles_wimptheme(out, sizeof out, &c);
   same_text(out, "WimpTheme -Modern -Accent &2A6FDB -Palette BootResources:!ThemeDefs.Themes.Modern.Palette",
