@@ -36,7 +36,7 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
      $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!BoardSetup/KBFlash,ffa $(OUT)/!ShareSetup/!RunImage,e1f \
      $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!PinSetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f \
-     $(OUT)/!DeskSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone
+     $(OUT)/!DeskSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone $(WORK)/App/!Configure/!RunImage,e1f
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -199,7 +199,7 @@ $(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/Way
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
 $(WORK)/res/MouseSetup/Templates $(WORK)/res/BoardSetup/Templates \
 $(WORK)/res/ShareSetup/Templates $(WORK)/res/AcctSetup/Templates $(WORK)/res/WineSetup/Templates \
-$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/DeskSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/DeskSetup/Templates $(WORK)/res/ConfigApp/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -257,7 +257,7 @@ $(eval $(call page,WindowSetup,windsetup,WindSetup))
 # on 8.00 as the Users page takes Lock's (decision N1; disc manager D2),
 # with 5.30's own co_network icon (copied in iconsdone) and its sprites
 # (mkicons' ns_*).
-EXTRA_NetSetup := $(OBJ)/netlayout.o $(OBJ)/netmodel.o $(OBJ)/netfiles.o
+EXTRA_NetSetup := $(OBJ)/netlayout.o $(OBJ)/netmodel.o $(OBJ)/netfiles.o $(OBJ)/uikit.o
 $(eval $(call page,NetSetup,netsetup,InetSetup))
 # Mouse (c.mousesetup, its boot file c.mousefiles), published as
 # !MousSetup in 5.30 Mouse's place on 8.00 as the Users page takes Lock's
@@ -308,6 +308,20 @@ $(eval $(call page,FireSetup,firesetup,FireSetup))
 # mkicons' co_desks.
 EXTRA_DeskSetup := $(OBJ)/desklayout.o $(UI_OBJS)
 $(eval $(call page,DeskSetup,desksetup,DeskSetup))
+# Configure itself (c.configure), !Configure for !Boot.RO800Hook.Res
+# (Tools.mkboot puts work/App/!Configure there), on the page toolkit.
+$(WORK)/ConfigApp.elf: $(OBJ)/configure.o $(OBJ)/plugin.o $(UI_OBJS) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/configure.o $(OBJ)/plugin.o $(UI_OBJS)
+
+$(WORK)/App/!Configure/!RunImage,e1f: $(WORK)/ConfigApp.elf $(WORK)/res/ConfigApp/Templates ConfigApp/!Run,feb \
+                                     ConfigApp/!Boot,feb ConfigApp/Messages ConfigApp/!Help
+	@mkdir -p $(WORK)/App/!Configure
+	$(CROSS)strip -o $@ $<
+	cp ConfigApp/!Run,feb ConfigApp/!Boot,feb $(WORK)/App/!Configure/
+	cp ConfigApp/Messages $(WORK)/App/!Configure/Messages,fff
+	cp ConfigApp/!Help $(WORK)/App/!Configure/!Help,fff
+	cp $(WORK)/res/ConfigApp/Templates $(WORK)/App/!Configure/Templates,fec
+
 # Scheduled jobs (c.jobsetup; Doc.Plans.ScheduledJobs 5), on the Scheduler
 # module's SWIs, with its rules (c.when) to show them; its icon mkicons'
 # co_jobs.
@@ -332,7 +346,7 @@ $(eval $(call page,PinSetup,pinsetup,PinSetup))
 # 5.30 Theme's place on 8.00 as the Windows page takes Windows', with 5.30
 # Theme's own icon, co_theme (copied in iconsdone), and the accent
 # swatches (mkicons' th_acc*) in its Sprites.
-EXTRA_ThemeSetup := $(OBJ)/themefiles.o
+EXTRA_ThemeSetup := $(OBJ)/themefiles.o $(OBJ)/uicards.o $(UI_OBJS)
 $(eval $(call page,ThemeSetup,themesetup,ThmeSetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.

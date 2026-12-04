@@ -34,6 +34,8 @@
 #include "pinpage.h"
 
 static FILE *out;
+static ui_item_t items[512];
+static int       nitems;
 static int   failed, checks, icons, width = 1600;
 static char  messages[64 * 1024];
 static char  texts[64 * 1024];
@@ -81,8 +83,6 @@ void ui_icon(ui_kind_t kind, int x0, int y0, int x1, int y1, const char *text, u
              bool on, bool shaded, unsigned room, const char *extra, int role, int index)
 {
   (void)room;
-  (void)role;
-  (void)index;
   icons++;
   checks++;
   if (x0 < 0 || x1 > width || y1 > 0 || x1 <= x0 || y1 <= y0) {
@@ -91,10 +91,35 @@ void ui_icon(ui_kind_t kind, int x0, int y0, int x1, int y1, const char *text, u
   }
   if (text != NULL && ntexts + strlen(text) + 2 < sizeof texts)
     ntexts += (size_t)sprintf(texts + ntexts, "%s\n", text);
-  if (out == NULL)
+  if (out == NULL || nitems >= 512)
     return;
-  fprintf(out, "%d %d %d %d %d %u %u %d %d|%s|%s\n", (int)kind, x0, y0, x1, y1, fg, bg, on ? 1 : 0,
-          shaded ? 1 : 0, text, extra != NULL ? extra : "");
+  {
+    ui_item_t *i = &items[nitems++];
+
+    memset(i, 0, sizeof *i);
+    i->kind = (int)kind;
+    i->box[0] = x0;
+    i->box[1] = y0;
+    i->box[2] = x1;
+    i->box[3] = y1;
+    i->fg = fg;
+    i->bg = bg;
+    i->on = on;
+    i->shaded = shaded;
+    i->role = role;
+    i->index = index;
+    snprintf(i->text, sizeof i->text, "%s", text != NULL ? text : "");
+    snprintf(i->extra, sizeof i->extra, "%s", extra != NULL ? extra : "");
+  }
+}
+
+/* The Modern style's cards (CARDS=1 in the environment), as c.uipage
+ * makes them. */
+bool ui_cards(void)
+{
+  const char *c = getenv("CARDS");
+
+  return c != NULL && c[0] == '1';
 }
 
 void ui_target(int which)
@@ -127,10 +152,17 @@ static void shot(const char *name, int w, void (*toolbar)(const void *), int (*l
   icons = 0;
   ntexts = 0;
   texts[0] = 0;
+  nitems = 0;
   if (toolbar != NULL)
     toolbar(model);
   h = layout(model);
   if (out != NULL) {
+    if (ui_cards())
+      h += uk_cards(items, &nitems, 512);
+    for (int k = 0; k < nitems; k++)
+      fprintf(out, "%d %d %d %d %d %u %u %d %d|%s|%s\n", items[k].kind, items[k].box[0], items[k].box[1],
+              items[k].box[2], items[k].box[3], items[k].fg, items[k].bg, items[k].on ? 1 : 0,
+              items[k].shaded ? 1 : 0, items[k].text, items[k].extra);
     fprintf(out, "# %d %d\n", h, w);
     fclose(out);
     out = NULL;
@@ -485,7 +517,7 @@ static void filer(void)
   CHECK(!fl_add_dir(s.roots, &s.nroots, "", &why) && strcmp(why, "NoFolder") == 0);
   fl_write_index(&s, "Root old\nHotKey &1EB\nContent on\n", text, sizeof text);
   CHECK(strcmp(text, "Root ADFS::HardDisc.$.Projects\nRoot SDFS::Card.$.Photos\n"
-                     "Exclude ADFS::HardDisc.$.Home.andy.Mail\nContent off\nHidden off\nHotKey &1EB\n") == 0);
+                     "Exclude ADFS::HardDisc.$.Home.andy.Mail\nScope disc\nContent off\nHidden off\nHotKey &1EB\n") == 0);
   fl_remove_dir(s.roots, &s.nroots, 0);
   CHECK(s.nroots == 1 && strcmp(s.roots[0], "SDFS::Card.$.Photos") == 0);
   fl_key_name(0x1EB, text, sizeof text);
