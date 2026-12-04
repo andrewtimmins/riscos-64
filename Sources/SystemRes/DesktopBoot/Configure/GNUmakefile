@@ -35,7 +35,8 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f $(OUT)/!WindSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
      $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!BoardSetup/KBFlash,ffa $(OUT)/!ShareSetup/!RunImage,e1f \
-     $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone
+     $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f \
+     $(WORK)/stubs $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -140,7 +141,8 @@ $(WORK)/res/VNCSetup/Templates $(WORK)/res/DisplaySetup/Templates \
 $(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/WaylandSetup/Templates $(WORK)/res/CPUSetup/Templates \
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
 $(WORK)/res/MouseSetup/Templates $(WORK)/res/BoardSetup/Templates \
-$(WORK)/res/ShareSetup/Templates $(WORK)/res/AcctSetup/Templates $(WORK)/res/WineSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/ShareSetup/Templates $(WORK)/res/AcctSetup/Templates $(WORK)/res/WineSetup/Templates \
+$(WORK)/res/JoySetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -209,6 +211,9 @@ $(eval $(call page,MouseSetup,mousesetup,MousSetup))
 # Processor (c.cpusetup; CPUPerf, HWSupport.CPUPerf), published as
 # !CPUSetup, with its own icon (mkicons' grid_cpu: a chip with ARM on it).
 $(eval $(call page,CPUSetup,cpusetup,CPUSetup))
+# Controllers (c.joysetup, Doc.Plans.GameControllers 3): the Joystick
+# module's pads and a live test of each; its icon mkicons' grid_joy.
+$(eval $(call page,JoySetup,joysetup,JoySetup))
 # Board (c.boardsetup): what the board is, from its HAL, and Install to
 # eMMC (c.bootcopy and c.adfsmap, tested here by test.boardtest and
 # test.gcopy), published as
@@ -266,7 +271,8 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!WindSetup/!RunImage,e1f $(OUT)/!InetSetup/!RunImage,e1f \
                    $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
                    $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!ShareSetup/!RunImage,e1f \
-                   $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f
+                   $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f \
+                   $(OUT)/!JoySetup/!RunImage,e1f
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/CPUSetup/$$s $(OUT)/!CPUSetup/$$s,ff9 || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/BoardSetup/$$s $(OUT)/!BoardSetup/$$s,ff9 || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
@@ -283,7 +289,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done
 	cp $(WORK)/icons/DiscManager/Sprites $(OUT)/!DiscSetup/Sprites,ff9
-	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup; do \
+	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup JoySetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done

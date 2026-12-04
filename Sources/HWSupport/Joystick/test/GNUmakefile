@@ -19,7 +19,13 @@ HOSTCC ?= cc
 WORK   := work
 INC    := $(WORK)/inc
 
-.PHONY: all clean
+# evtest, a native program for the machine (on the SDK's CLib): what
+# /dev/input/event0 answers and the events it gives (*JoystickFake makes
+# a pad to try it on with no hardware).
+include ../../../../Tools/mk/aarch64.mk
+include ../../../../Tools/mk/sdk.mk
+
+.PHONY: all clean evtest
 
 all: $(WORK)/joytest
 	$(WORK)/joytest
@@ -29,6 +35,13 @@ $(WORK)/joytest: joytest.c ../c/gamepad ../c/evdev ../c/selftest ../h/gamepad ..
 	@for h in gamepad evdev selftest; do ln -sf "$$(cd ../h && pwd)/$$h" $(INC)/$$h.h; done
 	$(HOSTCC) -std=c11 -O2 -Wall -Wextra -Werror -Wshadow -fsanitize=address,undefined -I$(INC) \
 	    joytest.c -x c ../c/gamepad ../c/evdev ../c/selftest -o $@
+
+evtest: $(WORK)/evtest,ff8
+
+$(WORK)/evtest,ff8: evtest.c $(SDK_LIBC)
+	@mkdir -p $(WORK)
+	$(CC) $(SDK_CFLAGS) -o $(WORK)/evtest.elf evtest.c
+	$(CROSS)strip -o $@ $(WORK)/evtest.elf
 
 clean:
 	rm -rf $(WORK)
