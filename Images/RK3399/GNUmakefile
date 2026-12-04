@@ -136,6 +136,9 @@ RESOLVER := ../../Sources/Networking/Resolver
 MIMEMAP  := ../../Sources/Networking/MimeMap
 FatFS    := ../../Sources/FileSys/FatFS
 NTFS     := ../../Sources/FileSys/NTFS
+# ArchiveFS: archives opened as folders (Doc.Plans.Archives), after FileSwitch
+# and MimeMap, which it uses.
+ARCHIVEFS := ../../Sources/FileSys/ArchiveFS
 ADFS     := ../../Sources/FileSys/ADFS
 # Milestones 3 and 4 (Doc.Plans.PinebookPro 9.2): the SD slot (SDCard's
 # c.dwmmc), the panel U-Boot lit (RKVideo on the HAL's c.video), *TryBoot
@@ -183,7 +186,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap $(VNCSERVER)/$(WORK)/VNCServer $(SSHSERVER)/$(WORK)/SSHServer $(KBFLASH)/$(WORK)/KBFlash $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(CLOUDFS)/$(WORK)/CloudFS \
             $(PCI)/$(WORK)/PCI $(RGA)/$(WORK)/RGA $(PANFROST)/$(WORK)/Panfrost $(VDEC)/$(WORK)/VideoDecode \
-            $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
+            $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS \
             $(TRYBOOT)/$(WORK)/TryBootRK \
             $(USB)/$(WORK)/USB $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth $(PORTABLE)/$(WORK)/Portable $(CPUPERF)/$(WORK)/CPUPerf \
             $(SOUNDMODS) \
@@ -195,7 +198,7 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(HOURGLASS) $(SCRBLANK) $(SCRMODES) $(COLOURS) $(DRAW) $(FONTS) $(WIMP) \
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
-              $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SSHSERVER) $(KBFLASH) $(SHAREFS) $(NFS) $(SMB) $(ACORNSSL) $(WEBDAV) $(SFTPFS) $(CLOUDFS) $(FatFS) $(NTFS) $(ADFS) $(DEBUGGER) \
+              $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SSHSERVER) $(KBFLASH) $(SHAREFS) $(NFS) $(SMB) $(ACORNSSL) $(WEBDAV) $(SFTPFS) $(CLOUDFS) $(FatFS) $(NTFS) $(ADFS) $(ARCHIVEFS) $(DEBUGGER) \
               $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RGA) $(PANFROST) $(VDEC) $(TRYBOOT) $(DESKTOP) $(WAYLAND) \
               $(PCI) $(USB) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(CPUPERF) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 

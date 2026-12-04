@@ -185,6 +185,9 @@ SDCARD   := ../../Sources/HWSupport/SDCard
 FatFS    := ../../Sources/FileSys/FatFS
 # NTFS, read only, beside FatFS: it registers with Free as FatFS does.
 NTFS     := ../../Sources/FileSys/NTFS
+# ArchiveFS: archives opened as folders (Doc.Plans.Archives), after FileSwitch
+# and MimeMap, which it uses.
+ARCHIVEFS := ../../Sources/FileSys/ArchiveFS
 ADFS     := ../../Sources/FileSys/ADFS
 # Networking: TCP/IP, then its DHCP client and DNS resolver.  The USB
 # Ethernet drivers are in the USB module, which comes first, so that the
@@ -255,7 +258,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
             $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(CLOUDFS)/$(WORK)/CloudFS \
-            $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
+            $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
 components:
@@ -336,6 +339,7 @@ components:
 	@$(MAKE) -s -C $(SDCARD)
 	@$(MAKE) -s -C $(FatFS)
 	@$(MAKE) -s -C $(NTFS)
+	@$(MAKE) -s -C $(ARCHIVEFS)
 	@$(MAKE) -s -C $(ADFS)
 	@$(MAKE) -s -C $(DEBUGGER)
 	@$(MAKE) -s -C $(REMOTEDBG)
