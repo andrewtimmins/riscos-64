@@ -73,7 +73,7 @@ $(OBJ)/sdk/%.o: c/% $(OBJ)/FilerActHdr.h $(SDK_LIBC) | headers
 # and Chains, with dbox and msgs for the RISC_OSLib it used.
 TASK_OBJS := $(OBJ)/sdk/initialise.o $(OBJ)/sdk/actionwind.o $(OBJ)/sdk/buttons.o \
              $(OBJ)/sdk/listfiles.o $(OBJ)/sdk/memmanage.o $(OBJ)/sdk/chains.o \
-             $(OBJ)/sdk/dbox.o $(OBJ)/sdk/msgs.o
+             $(OBJ)/sdk/dbox.o $(OBJ)/sdk/msgs.o $(OBJ)/sdk/modern.o
 
 $(WORK)/FilerActTask: $(TASK_OBJS) $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
