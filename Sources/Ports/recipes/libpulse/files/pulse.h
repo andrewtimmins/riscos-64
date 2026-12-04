@@ -154,13 +154,15 @@ typedef enum {
 
 typedef enum {
   PA_SUBSCRIPTION_EVENT_SINK = 0, PA_SUBSCRIPTION_EVENT_SOURCE = 1,
-  PA_SUBSCRIPTION_EVENT_SINK_INPUT = 2, PA_SUBSCRIPTION_EVENT_SERVER = 7,
+  PA_SUBSCRIPTION_EVENT_SINK_INPUT = 2, PA_SUBSCRIPTION_EVENT_SOURCE_OUTPUT = 3,
+  PA_SUBSCRIPTION_EVENT_SERVER = 7,
   PA_SUBSCRIPTION_EVENT_NEW = 0, PA_SUBSCRIPTION_EVENT_CHANGE = 0x10,
   PA_SUBSCRIPTION_EVENT_REMOVE = 0x20
 } pa_subscription_event_type_t;
 
 #define PA_SUBSCRIPTION_MASK_SINK       0x0001u
 #define PA_SUBSCRIPTION_MASK_SINK_INPUT 0x0004u
+#define PA_SUBSCRIPTION_MASK_SOURCE_OUTPUT 0x0008u
 #define PA_SUBSCRIPTION_MASK_SERVER     0x0080u
 
 typedef enum { PA_UPDATE_SET, PA_UPDATE_MERGE, PA_UPDATE_REPLACE } pa_update_mode_t;
@@ -342,10 +344,12 @@ int         pa_proplist_sets(pa_proplist *p, const char *key, const char *value)
 void        pa_proplist_update(pa_proplist *p, pa_update_mode_t mode, const pa_proplist *other);
 size_t      pa_frame_size(const pa_sample_spec *spec);
 size_t      pa_sample_size(const pa_sample_spec *spec);
+size_t      pa_sample_size_of_format(pa_sample_format_t f);
 int         pa_sample_spec_valid(const pa_sample_spec *spec);
 int         pa_channel_map_valid(const pa_channel_map *map);
 pa_channel_map *pa_channel_map_init_auto(pa_channel_map *m, unsigned channels, pa_channel_map_def_t def);
 pa_channel_map *pa_channel_map_init_stereo(pa_channel_map *m);
+pa_channel_map *pa_channel_map_init_mono(pa_channel_map *m);
 pa_cvolume *pa_cvolume_set(pa_cvolume *a, unsigned channels, pa_volume_t v);
 int         pa_cvolume_valid(const pa_cvolume *v);
 pa_volume_t pa_cvolume_max(const pa_cvolume *a);
@@ -410,5 +414,7 @@ uint32_t     pa__stream_index(pa_stream *s);
 int          pa__stream_set_volume(pa_stream *s, const pa_cvolume *v, int mute, int set_volume, int set_mute);
 const char  *pa__context_name(pa_context *c);
 void         pa__context_notify_sink_input(pa_context *c, int what, uint32_t index);
+void         pa__context_notify_source_output(pa_context *c, int what, uint32_t index);
+long         pa__source_device(const char *name);
 
 #endif

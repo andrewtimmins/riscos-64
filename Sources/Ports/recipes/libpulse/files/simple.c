@@ -15,8 +15,8 @@
  */
 
 /* libpulse-simple: the blocking pa_simple interface, on libpulse's own
- * threaded main loop, context and stream (so on SoundStream).  Playback
- * only, as libpulse.  RiscOS-64's own, from the interface's documentation. */
+ * threaded main loop, context and stream (so on SoundStream): playback,
+ * and recording from a SoundStream sound input.  RiscOS-64's own, from the interface's documentation. */
 
 #include <string.h>
 
@@ -47,6 +47,10 @@ void pa_stream_unref(pa_stream *s);
 pa_stream_state_t pa_stream_get_state(const pa_stream *s);
 void pa_stream_set_state_callback(pa_stream *s, pa_stream_notify_cb_t cb, void *userdata);
 void pa_stream_set_write_callback(pa_stream *s, pa_stream_request_cb_t cb, void *userdata);
+void pa_stream_set_read_callback(pa_stream *s, pa_stream_request_cb_t cb, void *userdata);
+int  pa_stream_connect_record(pa_stream *s, const char *dev, const pa_buffer_attr *attr, unsigned flags);
+int  pa_stream_peek(pa_stream *s, const void **data, size_t *nbytes);
+int  pa_stream_drop(pa_stream *s);
 void pa_stream_set_latency_update_callback(pa_stream *s, pa_stream_notify_cb_t cb, void *userdata);
 size_t pa_stream_writable_size(const pa_stream *s);
 int  pa_stream_write(pa_stream *s, const void *data, size_t nbytes, pa_free_cb_t free_cb, int64_t offset,
@@ -62,6 +66,8 @@ typedef struct pa_simple {
   pa_context           *c;
   pa_stream            *s;
   int                   op_success;
+  const void           *read_data;        /* a fragment peeked, not all read */
+  size_t                read_length, read_index;
 } pa_simple;
 
 static void context_state(pa_context *c, void *userdata)
@@ -125,7 +131,7 @@ EXPORT pa_simple *pa_simple_new(const char *server, const char *name, pa_stream_
   pa_simple *p;
   int error = PA_ERR_INTERNAL;
 
-  if (dir != PA_STREAM_PLAYBACK) {
+  if (dir != PA_STREAM_PLAYBACK && dir != PA_STREAM_RECORD) {
     if (rerror)
       *rerror = PA_ERR_NOTSUPPORTED;
     return NULL;
@@ -163,7 +169,10 @@ EXPORT pa_simple *pa_simple_new(const char *server, const char *name, pa_stream_
   }
   pa_stream_set_state_callback(p->s, stream_state, p);
   pa_stream_set_write_callback(p->s, stream_request, p);
-  if (pa_stream_connect_playback(p->s, dev, attr, PA_STREAM_ADJUST_LATENCY, NULL, NULL) < 0) {
+  pa_stream_set_read_callback(p->s, stream_request, p);
+  if ((dir == PA_STREAM_PLAYBACK
+         ? pa_stream_connect_playback(p->s, dev, attr, PA_STREAM_ADJUST_LATENCY, NULL, NULL)
+         : pa_stream_connect_record(p->s, dev, attr, PA_STREAM_ADJUST_LATENCY)) < 0) {
     error = pa_context_errno(p->c);
     goto unlock_fail;
   }
@@ -255,14 +264,46 @@ EXPORT int pa_simple_flush(pa_simple *p, int *rerror)
   return run_op(p, pa_stream_flush, rerror);
 }
 
+/* Blocks until bytes have been read, a fragment at a time, keeping any
+ * part of a fragment left over for the next call. */
 EXPORT int pa_simple_read(pa_simple *p, void *data, size_t bytes, int *rerror)
 {
-  (void)p;
-  (void)data;
-  (void)bytes;
-  if (rerror)
-    *rerror = PA_ERR_NOTSUPPORTED;
-  return -1;
+  uint8_t *d = data;
+  pa_threaded_mainloop_lock(p->m);
+  while (bytes > 0) {
+    const void *frag;
+    size_t      n;
+    if (!stream_good(p, rerror)) {
+      pa_threaded_mainloop_unlock(p->m);
+      return -1;
+    }
+    if (p->read_data == NULL) {
+      if (pa_stream_peek(p->s, &p->read_data, &p->read_length) < 0) {
+        if (rerror)
+          *rerror = pa_context_errno(p->c);
+        pa_threaded_mainloop_unlock(p->m);
+        return -1;
+      }
+      if (p->read_data == NULL) {
+        pa_threaded_mainloop_wait(p->m);
+        continue;
+      }
+      p->read_index = 0;
+    }
+    frag = (const uint8_t *)p->read_data + p->read_index;
+    n = p->read_length - p->read_index < bytes ? p->read_length - p->read_index : bytes;
+    memcpy(d, frag, n);
+    d += n;
+    bytes -= n;
+    p->read_index += n;
+    if (p->read_index == p->read_length) {
+      p->read_data = NULL;
+      p->read_length = p->read_index = 0;
+      pa_stream_drop(p->s);
+    }
+  }
+  pa_threaded_mainloop_unlock(p->m);
+  return 0;
 }
 
 EXPORT pa_usec_t pa_simple_get_latency(pa_simple *p, int *rerror)

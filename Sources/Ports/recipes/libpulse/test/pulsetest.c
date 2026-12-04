@@ -22,6 +22,11 @@
  *                                     (as Firefox's cubeb and Chromium do),
  *                                     printing latency and timing as it goes
  *   pulsetest wav <file.wav>          a WAV through pa_simple (as paplay)
+ *   pulsetest rec <secs> [rate] [ch]  records through pa_simple (as parec), S16LE,
+ *                                     and prints each channel's RMS
+ *   pulsetest arec <secs> [rate] [ch] records float32 through the threaded main loop,
+ *                                     the read callback, pa_stream_peek and _drop
+ *                                     (as Firefox's cubeb, Chromium and PortAudio)
  *
  * Built against libpulse.so.0 with the same header as the library. */
 
@@ -76,6 +81,11 @@ pa_simple *pa_simple_new(const char *server, const char *name, int dir, const ch
                          const pa_sample_spec *ss, const pa_channel_map *map, const pa_buffer_attr *attr, int *error);
 int  pa_simple_write(pa_simple *s, const void *data, size_t bytes, int *error);
 int  pa_simple_drain(pa_simple *s, int *error);
+int  pa_simple_read(pa_simple *s, void *data, size_t bytes, int *error);
+int  pa_stream_connect_record(pa_stream *s, const char *dev, const pa_buffer_attr *attr, unsigned flags);
+void pa_stream_set_read_callback(pa_stream *s, pa_stream_request_cb_t cb, void *userdata);
+int  pa_stream_peek(pa_stream *s, const void **data, size_t *nbytes);
+int  pa_stream_drop(pa_stream *s);
 pa_usec_t pa_simple_get_latency(pa_simple *s, int *error);
 void pa_simple_free(pa_simple *s);
 
@@ -114,7 +124,12 @@ static void source_cb(pa_context *c, const void *i, int eol, void *u)
 {
   (void)c; (void)u;
   if (eol) { done_info++; signal_loop(); return; }
-  printf("source: %s\n", *(const char *const *)i);
+  /* pa_source_info: name, index, description, then the sample spec. */
+  {
+    const struct { const char *name; uint32_t index; const char *description; pa_sample_spec ss; } *p = i;
+    printf("source %u: %s \"%s\", %u Hz %u ch\n", (unsigned)p->index, p->name, p->description,
+           (unsigned)p->ss.rate, (unsigned)p->ss.channels);
+  }
 }
 
 static void input_cb(pa_context *c, const pa_sink_input_info *i, int eol, void *u)
@@ -339,6 +354,122 @@ static int wav(const char *name)
   return 0;
 }
 
+static void report(const char *how, const double *sum, const double *sq, size_t frames, unsigned ch)
+{
+  for (unsigned c = 0; c < ch; c++) {
+    double mean = frames ? sum[c] / frames : 0, rms = frames ? sqrt(sq[c] / frames - mean * mean) : 0;
+    printf("%s: channel %u: %zu frames, RMS %.6f (%.1f dBFS), mean %.6f\n", how, c, frames, rms,
+           rms > 0 ? 20 * log10(rms) : -999.0, mean);
+  }
+}
+
+static int rec(double secs, unsigned rate)
+{
+  pa_sample_spec ss = { PA_SAMPLE_S16LE, rate, (uint8_t)channels };
+  pa_simple *p;
+  int error = 0;
+  size_t frames = (size_t)(secs * rate), got = 0, skip = rate / 5;
+  int16_t buf[1024 * 8];
+  double sum[8] = { 0 }, sq[8] = { 0 }, t0;
+
+  if ((p = pa_simple_new(NULL, "pulsetest", PA_STREAM_RECORD, NULL, "Record", &ss, NULL, NULL, &error)) == NULL) {
+    printf("pa_simple_new (record): %s\n", pa_strerror(error));
+    return 1;
+  }
+  t0 = now();
+  while (got < frames) {
+    size_t n = frames - got < 1024 ? frames - got : 1024;
+    if (pa_simple_read(p, buf, n * channels * 2, &error) < 0) {
+      printf("pa_simple_read: %s\n", pa_strerror(error));
+      return 1;
+    }
+    for (size_t f = 0; f < n; f++)
+      if (got + f >= skip)
+        for (unsigned c = 0; c < channels; c++) {
+          double v = buf[f * channels + c] / 32768.0;
+          sum[c] += v;
+          sq[c] += v * v;
+        }
+    got += n;
+  }
+  printf("rec: %zu frames at %u Hz in %.2f s, latency %llu us\n", got, rate, now() - t0,
+         (unsigned long long)pa_simple_get_latency(p, &error));
+  report("rec", sum, sq, got - skip, channels);
+  pa_simple_free(p);
+  return 0;
+}
+
+static size_t arec_left, arec_got, arec_calls, arec_skip;
+static double arec_sum[8], arec_sq[8];
+
+static void read_cb(pa_stream *s, size_t n, void *u)
+{
+  const void *data;
+  size_t      bytes;
+  (void)n; (void)u;
+  arec_calls++;
+  while (pa_stream_peek(s, &data, &bytes) == 0 && bytes > 0) {
+    const float *f = data;
+    size_t frames = bytes / (sizeof(float) * channels);
+    if (data != NULL)
+      for (size_t k = 0; k < frames && arec_left > 0; k++, arec_left--, arec_got++)
+        if (arec_got >= arec_skip)
+          for (unsigned c = 0; c < channels; c++) {
+            arec_sum[c] += f[k * channels + c];
+            arec_sq[c] += (double)f[k * channels + c] * f[k * channels + c];
+          }
+    pa_stream_drop(s);
+  }
+  if (arec_left == 0)
+    signal_loop();
+}
+
+static int arec(double secs, unsigned rate)
+{
+  pa_context *c = connect_ctx();
+  pa_sample_spec ss = { PA_SAMPLE_FLOAT32LE, rate, (uint8_t)channels };
+  pa_buffer_attr a = { (uint32_t)-1, (uint32_t)-1, (uint32_t)-1, (uint32_t)-1, (uint32_t)-1 };
+  pa_stream *s;
+  double t0;
+
+  a.fragsize = (uint32_t)(rate / 100 * sizeof(float) * channels);    /* 10 ms */
+  arec_left = (size_t)(secs * rate);
+  arec_skip = rate / 5;
+  s = pa_stream_new(c, "Record", &ss, NULL);
+  pa_stream_set_state_callback(s, st_state, NULL);
+  pa_stream_set_read_callback(s, read_cb, NULL);
+  if (pa_stream_connect_record(s, NULL, &a, PA_STREAM_ADJUST_LATENCY) < 0) {
+    printf("connect_record: %s\n", pa_strerror(pa_context_errno(c)));
+    return 1;
+  }
+  while (pa_stream_get_state(s) != PA_STREAM_READY) {
+    if (pa_stream_get_state(s) >= PA_STREAM_FAILED) {
+      printf("stream failed: %s\n", pa_strerror(pa_context_errno(c)));
+      return 1;
+    }
+    pa_threaded_mainloop_wait(m);
+  }
+  {
+    const pa_buffer_attr *b = pa_stream_get_buffer_attr(s);
+    printf("record stream ready: %u Hz %u ch float32; maxlength %u fragsize %u\n", rate, channels,
+           (unsigned)b->maxlength, (unsigned)b->fragsize);
+  }
+  t0 = now();
+  while (arec_left > 0)
+    pa_threaded_mainloop_wait(m);
+  {
+    pa_usec_t lat = 0;
+    int neg = 0;
+    pa_stream_get_latency(s, &lat, &neg);
+    printf("arec: %zu frames in %.2f s, %zu read callbacks, latency %.1f ms\n", arec_got, now() - t0,
+           arec_calls, lat / 1000.0);
+  }
+  report("arec", arec_sum, arec_sq, arec_got - arec_skip, channels);
+  pa_stream_disconnect(s);
+  pa_threaded_mainloop_unlock(m);
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   setvbuf(stdout, NULL, _IONBF, 0);
@@ -353,6 +484,13 @@ int main(int argc, char **argv)
   }
   if (argc >= 3 && !strcmp(argv[1], "wav"))
     return wav(argv[2]);
-  printf("pulsetest info | tone [secs] [rate] [channels] | wav <file.wav>\n");
+  if (argc >= 3 && (!strcmp(argv[1], "rec") || !strcmp(argv[1], "arec"))) {
+    if (argc >= 5)
+      channels = (unsigned)atoi(argv[4]);
+    if (channels < 1 || channels > 8)
+      channels = 2;
+    return (argv[1][0] == 'a' ? arec : rec)(atof(argv[2]), argc >= 4 ? (unsigned)atoi(argv[3]) : 48000);
+  }
+  printf("pulsetest info | tone [secs] [rate] [channels] | wav <file.wav> | rec|arec <secs> [rate] [channels]\n");
   return 2;
 }
