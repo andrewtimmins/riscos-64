@@ -1,0 +1,368 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The hotspot's WPA2-PSK authenticator on the host, for firmware with no
+ * authenticator of its own (the Pinebook Pro's BCM43456 image: no
+ * "idauth" in its "cap"): Doc.Plans.Hotspot 2.5, stage two.  RiscOS-64's
+ * own, from IEEE 802.11-2020 12.7.6 (the 4-way handshake) with
+ * Networking.Supplicant's crypto (PRF-384, HMAC-SHA1, AES key wrap):
+ *
+ *   M1  ack, pairwise, ANonce                       (key info &008A)
+ *   M2  the station's SNonce and MIC: the PTK made, the MIC checked
+ *   M3  ack, MIC, install, secure, encrypted: ANonce, our RSN element and
+ *       the GTK KDE wrapped with the KEK            (key info &13CA)
+ *   M4  MIC checked: the pairwise key into the firmware for that station
+ *
+ * CCMP only, key descriptor version 2, one GTK made at start and given to
+ * the firmware as the group key.  M1 and M3 are sent again each second,
+ * three times, then the station is let go.  The frames come and go as
+ * data (ethertype &888E), as the station side's do (c.join).  Everything
+ * runs on the worker with the bus held (ap_auth_service), the frames
+ * queued from the receive path (ap_auth_data). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "stdio.h"
+
+#include "wpacrypto.h"
+#include "wifi.h"
+
+#define ETH_P_EAPOL       0x888Eu
+#define KI_PAIRWISE       (1u << 3)
+#define KI_INSTALL        (1u << 6)
+#define KI_ACK            (1u << 7)
+#define KI_MIC            (1u << 8)
+#define KI_SECURE         (1u << 9)
+#define KI_ENCRYPTED      (1u << 12)
+#define KI_VERSION2       2u
+#define STATIONS          8u
+#define RETRY_CS          100
+#define TRIES             4u
+#define WSEC_KEY_SIZE     164u
+#define CRYPTO_ALGO_AES   4u
+#define BRCMF_PRIMARY_KEY (1u << 1)
+
+/* The RSN element the firmware puts in its beacons for WPA2-PSK with
+ * CCMP, which M3 must carry unchanged (12.7.6.4). */
+static const uint8_t rsne[] = { 48, 20, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 4,
+                                1, 0, 0x00, 0x0F, 0xAC, 2, 0, 0 };
+
+typedef struct {
+  bool     used, done;
+  int      step;                   /* 1 M1 sent, 3 M3 sent */
+  uint8_t  mac[6];
+  uint8_t  anonce[32], ptk[48];
+  uint64_t replay;
+  unsigned tries;
+  long     next;                   /* cs: send again */
+} sta_t;
+
+static bool    on;
+static uint8_t own[6], pmk[32], gtk[16];
+static sta_t   sta[STATIONS];
+
+/* Frames and stations from the receive path, for the worker. */
+#define QUEUE 8u
+static struct { uint8_t kind; uint8_t src[6]; uint16_t len; uint8_t pdu[300]; } q[QUEUE];
+static volatile unsigned q_head, q_tail;
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+  p[2] = (uint8_t)(v >> 16);
+  p[3] = (uint8_t)(v >> 24);
+}
+
+static void put16(uint8_t *p, unsigned v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static unsigned get16(const uint8_t *p) { return (unsigned)p[0] << 8 | p[1]; }
+
+/* "wsec_key" (struct brcmf_wsec_key_le: index 0, len 4, data 8, algo 112,
+ * flags 116, iv_initialized 132, ea 156), as c.join's d_key fills it. */
+static bool key(unsigned index, const uint8_t *k, const uint8_t *addr, bool group)
+{
+  uint8_t b[WSEC_KEY_SIZE];
+  int32_t st = 0;
+  _kernel_oserror *e;
+  memset(b, 0, sizeof b);
+  put_le32(b + 0, index);
+  put_le32(b + 4, 16);
+  memcpy(b + 8, k, 16);
+  put_le32(b + 112, CRYPTO_ALGO_AES);
+  if (group) {
+    put_le32(b + 116, BRCMF_PRIMARY_KEY);
+  } else
+    memcpy(b + 156, addr, 6);
+  e = bcdc_iovar_set("wsec_key", b, sizeof b, &st);
+  wpa_wipe(b, sizeof b);
+  if (e != NULL || st != 0) {
+    wifi_say("WiFi: hotspot: \"wsec_key\" refused (%s, firmware status %d)",
+             e != NULL ? e->errmess : "", (int)st);
+    return false;
+  }
+  return true;
+}
+
+/* Started by c.ap with the bus held: the PMK and our address kept, a GTK
+ * made and given to the firmware. */
+bool ap_auth_start(const uint8_t mac[6], const uint8_t key_pmk[32])
+{
+  memcpy(own, mac, 6);
+  memcpy(pmk, key_pmk, 32);
+  memset(sta, 0, sizeof sta);
+  q_tail = q_head;
+  if (!wifi_random(gtk, sizeof gtk))
+    return false;
+  on = true;
+  return key(1, gtk, NULL, true);
+}
+
+void ap_auth_stop(void)
+{
+  on = false;
+  wpa_wipe(pmk, sizeof pmk);
+  wpa_wipe(gtk, sizeof gtk);
+  wpa_wipe(sta, sizeof sta);
+}
+
+bool ap_auth_on(void) { return on; }
+
+static void enqueue(uint8_t kind, const uint8_t src[6], const uint8_t *pdu, size_t len)
+{
+  unsigned next = (q_head + 1u) % QUEUE;
+  if (next == q_tail || len > sizeof q[0].pdu)
+    return;
+  q[q_head].kind = kind;
+  memcpy(q[q_head].src, src, 6);
+  q[q_head].len = (uint16_t)len;
+  if (len != 0)
+    memcpy(q[q_head].pdu, pdu, len);
+  __atomic_store_n(&q_head, next, __ATOMIC_RELEASE);
+  wifi_wake();
+}
+
+/* From the receive path: an EAPOL frame for us? */
+bool ap_auth_data(const uint8_t *frame, uint32_t len)
+{
+  if (!on || len < 14 + 4 || get16(frame + 12) != ETH_P_EAPOL)
+    return false;
+  enqueue(1, frame + 6, frame + 14, len - 14u);
+  return true;
+}
+
+/* From the events (c.ap): a station associated (1) or left (2). */
+void ap_auth_station(const uint8_t mac[6], bool joined)
+{
+  if (on)
+    enqueue(joined ? 2 : 3, mac, NULL, 0);
+}
+
+static sta_t *find(const uint8_t mac[6], bool make)
+{
+  sta_t *free_one = NULL;
+  for (unsigned i = 0; i < STATIONS; i++) {
+    if (sta[i].used && memcmp(sta[i].mac, mac, 6) == 0)
+      return &sta[i];
+    if (!sta[i].used && free_one == NULL)
+      free_one = &sta[i];
+  }
+  if (make && free_one != NULL) {
+    memset(free_one, 0, sizeof *free_one);
+    free_one->used = true;
+    memcpy(free_one->mac, mac, 6);
+  }
+  return make ? free_one : NULL;
+}
+
+/* An EAPOL-Key frame: header (4), descriptor type 2, key info, key length
+ * 16, replay counter, nonce, IV, RSC, reserved, MIC, key data length, key
+ * data (12.7.2).  With a MIC (HMAC-SHA1-128 over the frame with the MIC
+ * zero, by the KCK) if kck is given. */
+static void send_key(sta_t *s, unsigned info, const uint8_t *data, size_t dlen, const uint8_t *kck)
+{
+  uint8_t f[14 + 99 + 128];
+  uint8_t *k = f + 14;
+  size_t   body = 95 + dlen;
+
+  if (dlen > 128)
+    return;
+  memset(f, 0, sizeof f);
+  memcpy(f, s->mac, 6);
+  memcpy(f + 6, own, 6);
+  put16(f + 12, ETH_P_EAPOL);
+  k[0] = 2;                                    /* 802.1X-2004 */
+  k[1] = 3;                                    /* EAPOL-Key */
+  put16(k + 2, (unsigned)body);
+  k[4] = 2;                                    /* RSN */
+  put16(k + 5, info);
+  put16(k + 7, 16);
+  for (unsigned i = 0; i < 8; i++)
+    k[9 + i] = (uint8_t)(s->replay >> (56 - 8 * i));
+  memcpy(k + 17, s->anonce, 32);
+  put16(k + 97, (unsigned)dlen);
+  if (dlen != 0)
+    memcpy(k + 99, data, dlen);
+  if (kck != NULL) {
+    uint8_t h[20];
+    wpa_hmac_sha1(kck, 16, k, 4 + body, h);
+    memcpy(k + 81, h, 16);
+  }
+  (void)bcdc_send_data(f, (uint32_t)(14 + 4 + body));
+}
+
+static void send_m1(sta_t *s, long now)
+{
+  s->replay++;
+  s->step = 1;
+  send_key(s, KI_VERSION2 | KI_PAIRWISE | KI_ACK, NULL, 0, NULL);
+  s->next = now + RETRY_CS;
+}
+
+static void send_m3(sta_t *s, long now)
+{
+  uint8_t plain[64], wrapped[72];
+  size_t  n = 0;
+
+  memcpy(plain, rsne, sizeof rsne);
+  n = sizeof rsne;
+  plain[n++] = 0xDD;                           /* GTK KDE */
+  plain[n++] = 22;
+  plain[n++] = 0x00; plain[n++] = 0x0F; plain[n++] = 0xAC; plain[n++] = 1;
+  plain[n++] = 1;                              /* key id 1, not for transmit */
+  plain[n++] = 0;
+  memcpy(plain + n, gtk, 16);
+  n += 16;
+  plain[n++] = 0xDD;                           /* padding (12.7.2 j) */
+  while (n % 8 != 0)
+    plain[n++] = 0;
+  wpa_aes_wrap(s->ptk + 16, plain, n, wrapped);
+  wpa_wipe(plain, sizeof plain);
+  s->replay++;
+  s->step = 3;
+  send_key(s, KI_VERSION2 | KI_PAIRWISE | KI_INSTALL | KI_ACK | KI_MIC | KI_SECURE | KI_ENCRYPTED,
+           wrapped, n + 8, s->ptk);
+  s->next = now + RETRY_CS;
+}
+
+static bool mic_ok(const sta_t *s, const uint8_t *pdu, size_t len, const uint8_t *ptk)
+{
+  uint8_t copy[300], h[20];
+  if (len > sizeof copy || len < 99)
+    return false;
+  memcpy(copy, pdu, len);
+  memset(copy + 81, 0, 16);
+  wpa_hmac_sha1(ptk, 16, copy, len, h);
+  (void)s;
+  return wpa_equal(h, pdu + 81, 16);
+}
+
+static void receive(sta_t *s, const uint8_t *pdu, size_t len, long now)
+{
+  unsigned info;
+  uint64_t replay = 0;
+
+  if (len < 99 || pdu[1] != 3 || pdu[4] != 2)
+    return;
+  len = 4 + get16(pdu + 2) <= len ? 4 + get16(pdu + 2) : len;
+  info = get16(pdu + 5);
+  for (unsigned i = 0; i < 8; i++)
+    replay = replay << 8 | pdu[9 + i];
+  if ((info & KI_MIC) == 0 || (info & KI_ACK) != 0 || replay != s->replay)
+    return;
+  if (s->step == 1 && (info & KI_SECURE) == 0) {
+    /* M2: the PTK from the station's SNonce, then its MIC. */
+    uint8_t data[76], ptk[48];
+    const uint8_t *sn = pdu + 17;
+    bool a_first = memcmp(own, s->mac, 6) < 0, n_first = memcmp(s->anonce, sn, 32) < 0;
+    memcpy(data, a_first ? own : s->mac, 6);
+    memcpy(data + 6, a_first ? s->mac : own, 6);
+    memcpy(data + 12, n_first ? s->anonce : sn, 32);
+    memcpy(data + 44, n_first ? sn : s->anonce, 32);
+    wpa_prf_sha1(pmk, 32, "Pairwise key expansion", data, sizeof data, ptk, 48);
+    if (!mic_ok(s, pdu, len, ptk)) {
+      wifi_say("WiFi: hotspot: %02X:%02X:%02X:%02X:%02X:%02X: message 2's MIC is wrong "
+               "(the wrong passphrase?)", s->mac[0], s->mac[1], s->mac[2], s->mac[3], s->mac[4],
+               s->mac[5]);
+      wpa_wipe(ptk, sizeof ptk);
+      return;
+    }
+    memcpy(s->ptk, ptk, 48);
+    wpa_wipe(ptk, sizeof ptk);
+    s->tries = 0;
+    send_m3(s, now);
+  } else if (s->step == 3 && (info & KI_SECURE) != 0) {
+    /* M4: done; the pairwise key in. */
+    if (!mic_ok(s, pdu, len, s->ptk))
+      return;
+    s->step = 4;
+    s->done = true;
+    s->next = 0;
+    if (key(0, s->ptk + 32, s->mac, false))
+      wifi_say("WiFi: hotspot: %02X:%02X:%02X:%02X:%02X:%02X: the handshake is done", s->mac[0],
+               s->mac[1], s->mac[2], s->mac[3], s->mac[4], s->mac[5]);
+  }
+}
+
+/* On the worker, with the bus held: queued frames and stations, then
+ * what is due; the next time anything is due (cs), 0 for none. */
+long ap_auth_service(void)
+{
+  long now = wifi_now_cs(), due = 0;
+
+  while (q_tail != __atomic_load_n(&q_head, __ATOMIC_ACQUIRE)) {
+    unsigned t = q_tail;
+    if (on) {
+      sta_t *s = find(q[t].src, q[t].kind == 2);
+      if (q[t].kind == 2 && s != NULL) {
+        s->done = false;
+        s->tries = 0;
+        if (!wifi_random(s->anonce, 32))
+          s->used = false;
+        else
+          send_m1(s, now);
+      } else if (q[t].kind == 3 && s != NULL) {
+        wpa_wipe(s, sizeof *s);
+      } else if (q[t].kind == 1 && s != NULL) {
+        receive(s, q[t].pdu, q[t].len, now);
+      }
+    }
+    __atomic_store_n(&q_tail, (t + 1u) % QUEUE, __ATOMIC_RELEASE);
+  }
+  for (unsigned i = 0; on && i < STATIONS; i++) {
+    sta_t *s = &sta[i];
+    if (!s->used || s->done || s->next == 0)
+      continue;
+    if (now - s->next >= 0) {
+      if (++s->tries >= TRIES) {
+        wifi_say("WiFi: hotspot: %02X:%02X:%02X:%02X:%02X:%02X did not finish the handshake",
+                 s->mac[0], s->mac[1], s->mac[2], s->mac[3], s->mac[4], s->mac[5]);
+        wpa_wipe(s, sizeof *s);
+        continue;
+      }
+      if (s->step == 1)
+        send_m1(s, now);
+      else
+        send_m3(s, now);
+    }
+    if (s->used && (due == 0 || s->next - due < 0))
+      due = s->next;
+  }
+  return due;
+}
