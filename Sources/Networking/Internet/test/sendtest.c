@@ -125,6 +125,7 @@ void ip6_input(ifnet_t *ifp, pkt_t *p) { (void)ifp; pkt_free(p); }
 void nd6_ifup(ifnet_t *ifp) { (void)ifp; }
 void nd6_ifdown(ifnet_t *ifp) { (void)ifp; }
 void route_if_changed(ifnet_t *ifp) { (void)ifp; }
+void route_if_gone(ifnet_t *ifp) { (void)ifp; }
 void inet_log(const char *line) { (void)line; }
 void inet_status(unsigned reason, ifnet_t *ifp) { (void)reason; (void)ifp; }
 void inet_retry_soon(void) { atomic_fetch_add(&retries, 1); }

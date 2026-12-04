@@ -240,6 +240,9 @@ SFTPFS    := ../../Sources/Networking/SFTPFS
 MTPFS     := ../../Sources/FileSys/MTPFS
 # Joystick (Doc.Plans.GameControllers): game controllers, 5.30's SWIs and /dev/input.
 JOYSTICK  := ../../Sources/HWSupport/Joystick
+
+# WireGuard (Doc.Plans.VPN): VPN tunnels, wg0 to wg3.
+WIREGUARD := ../../Sources/Networking/WireGuard
 # CloudFS (Doc.Plans.CloudDrives): Cloud:: discs, OneDrive, Google Drive,
 # Dropbox, pCloud and Box, on WebDAV's c.davfs.
 CLOUDFS   := ../../Sources/Networking/CloudFS
@@ -262,7 +265,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DRAWFILE)/$(WORK)/DrawFile \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
             $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB \
-            $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS \
+            $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
@@ -344,6 +347,7 @@ components:
 	@$(MAKE) -s -C $(SFTPFS)
 	@$(MAKE) -s -C $(MTPFS)
 	@$(MAKE) -s -C $(JOYSTICK)
+	@$(MAKE) -s -C $(WIREGUARD)
 	@$(MAKE) -s -C $(CLOUDFS)
 	@$(MAKE) -s -C $(SDCARD)
 	@$(MAKE) -s -C $(FatFS)

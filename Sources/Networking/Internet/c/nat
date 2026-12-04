@@ -1,0 +1,294 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Sharing a connection: forwarding with source NAT from one inside
+ * interface (the hotspot's wl0) to whichever interface the route goes
+ * out of (Doc.Plans.Hotspot 2.3).  RiscOS-64's own; the behaviour is
+ * RFC 3022's NAPT with RFC 4787's endpoint-independent mapping:
+ *
+ *   - out: a TCP or UDP datagram, or an ICMP echo request, from the
+ *     inside network to anywhere not this machine gets the outgoing
+ *     interface's address and a port (an echo id) from 40000 to 59999,
+ *     one per inside address and port, kept while it is used (TCP 2
+ *     hours, UDP 60 s, ICMP 30 s idle);
+ *   - in: one arriving for one of this machine's addresses on such a
+ *     port is given back its inside address and port and sent on;
+ *   - nothing else is forwarded, either way.  A DHCP request (UDP to 67)
+ *     from any other interface is dropped while sharing is on, so that
+ *     the hotspot's DHCP server never answers the uplink's network.
+ *
+ * It runs from ip_input, under the stack's lock, before the "for us"
+ * test; the table is under the same lock (*InetNAT takes it). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "inet.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "string.h"
+#include "strings.h"
+
+#define NAT_ENTRIES 512u
+#define NAT_PORT0   40000u
+#define NAT_PORTS   20000u
+#define TCP_IDLE    (2u * 3600u * 100u)
+#define UDP_IDLE    (60u * 100u)
+#define ICMP_IDLE   (30u * 100u)
+
+typedef struct {
+  bool          used;
+  uint8_t       proto;
+  uint32_t      in_addr;
+  uint16_t      in_port, out_port;
+  unsigned long last;
+} nat_t;
+
+static nat_t    table[NAT_ENTRIES];
+static char     inside[16];              /* "" off */
+static uint16_t next_port;
+static unsigned nat_out, nat_in, nat_dropped;
+
+static unsigned long idle_for(unsigned proto)
+{
+  return proto == IPPROTO_TCP ? TCP_IDLE : proto == IPPROTO_UDP ? UDP_IDLE : ICMP_IDLE;
+}
+
+static bool live(const nat_t *n, unsigned long now)
+{
+  return n->used && now - n->last < idle_for(n->proto);
+}
+
+static nat_t *by_inside(unsigned proto, uint32_t addr, uint16_t port, unsigned long now)
+{
+  for (unsigned i = 0; i < NAT_ENTRIES; i++)
+    if (live(&table[i], now) && table[i].proto == proto && table[i].in_addr == addr &&
+        table[i].in_port == port)
+      return &table[i];
+  return NULL;
+}
+
+static nat_t *by_outside(unsigned proto, uint16_t port, unsigned long now)
+{
+  for (unsigned i = 0; i < NAT_ENTRIES; i++)
+    if (live(&table[i], now) && table[i].proto == proto && table[i].out_port == port)
+      return &table[i];
+  return NULL;
+}
+
+static nat_t *make(unsigned proto, uint32_t addr, uint16_t port, unsigned long now)
+{
+  nat_t *n = NULL, *oldest = &table[0];
+
+  for (unsigned i = 0; i < NAT_ENTRIES && n == NULL; i++)
+    if (!live(&table[i], now))
+      n = &table[i];
+    else if (table[i].last < oldest->last)
+      oldest = &table[i];
+  if (n == NULL)
+    n = oldest;                           /* full: the longest idle goes */
+  for (unsigned tries = 0; tries < NAT_PORTS; tries++) {
+    uint16_t p = (uint16_t)(NAT_PORT0 + next_port);
+    next_port = (uint16_t)((next_port + 1u) % NAT_PORTS);
+    if (by_outside(proto, p, now) == NULL &&
+        !(proto != IPPROTO_ICMP && in_pcblookup_port(proto, 0, p))) {
+      n->used = true;
+      n->proto = (uint8_t)proto;
+      n->in_addr = addr;
+      n->in_port = port;
+      n->out_port = p;
+      n->last = now;
+      return n;
+    }
+  }
+  return NULL;
+}
+
+/* Where a transport's port (or the echo id) is, in host order and at. */
+static uint8_t *port_field(uint8_t *l4, unsigned proto, bool source)
+{
+  if (proto == IPPROTO_ICMP)
+    return l4 + 4;
+  return source ? l4 : l4 + 2;
+}
+
+/* The checksums made again: the IP header's, then the transport's. */
+static void sums(uint8_t *ip, size_t hlen, size_t total)
+{
+  uint8_t *l4 = ip + hlen;
+  size_t   len = total - hlen;
+  unsigned proto = ip[9];
+
+  put16(ip + 10, 0);
+  put16(ip + 10, in_cksum(ip, hlen, 0));
+  if (proto == IPPROTO_TCP) {
+    put16(l4 + 16, 0);
+    put16(l4 + 16, in_cksum(l4, len, in_pseudo(get32(ip + 12), get32(ip + 16), proto, len)));
+  } else if (proto == IPPROTO_UDP) {
+    if (get16(l4 + 6) != 0) {             /* 0: the sender sent none */
+      uint16_t c;
+      put16(l4 + 6, 0);
+      c = in_cksum(l4, len, in_pseudo(get32(ip + 12), get32(ip + 16), proto, len));
+      put16(l4 + 6, c == 0 ? 0xFFFFu : c);
+    }
+  } else {
+    put16(l4 + 2, 0);
+    put16(l4 + 2, in_cksum(l4, len, 0));
+  }
+}
+
+static void drop(pkt_t *p)
+{
+  nat_dropped++;
+  pkt_free(p);
+}
+
+/* From ip_input (header checked, length trimmed), before "for us":
+ * true if the packet was NAT's (sent on or dropped). */
+bool nat_input(ifnet_t *ifp, pkt_t *p, bool local)
+{
+  uint8_t      *ip = p->data, *l4, *pf;
+  size_t        hlen = (size_t)(ip[0] & 15u) * 4u, total = p->len;
+  unsigned      proto = ip[9];
+  ifnet_t      *in;
+  unsigned long now;
+
+  if (inside[0] == 0 || (in = if_by_name(inside)) == NULL || in->addr == 0)
+    return false;
+  if (proto != IPPROTO_TCP && proto != IPPROTO_UDP && proto != IPPROTO_ICMP)
+    return false;
+  if (total < hlen + (proto == IPPROTO_UDP ? 8u : proto == IPPROTO_TCP ? 20u : 8u))
+    return false;
+  l4 = ip + hlen;
+  now = inet_now();
+
+  if (ifp != in) {
+    nat_t *n;
+    if (proto == IPPROTO_UDP && get16(l4 + 2) == 67) {
+      pkt_free(p);                        /* another network's DHCP: not our server's */
+      return true;
+    }
+    if (!local || if_for_address(get32(ip + 16)) == NULL)
+      return false;
+    if (proto == IPPROTO_ICMP && l4[0] != 0)
+      return false;                       /* only echo replies come back in */
+    pf = port_field(l4, proto, false);
+    if ((n = by_outside(proto, get16(pf), now)) == NULL)
+      return false;                       /* not ours: the machine's own */
+    if (ip[8] <= 1) {
+      drop(p);
+      return true;
+    }
+    n->last = now;
+    ip[8]--;
+    put32(ip + 16, n->in_addr);
+    put16(pf, n->in_port);
+    sums(ip, hlen, total);
+    nat_in++;
+    (void)arp_output(in, n->in_addr, p);
+    return true;
+  }
+
+  /* From the inside: the machine's own business if it is for us. */
+  if (local)
+    return false;
+  {
+    uint32_t dst = get32(ip + 16), src = get32(ip + 12);
+    route_t *rt;
+    nat_t   *n;
+    if ((src & in->netmask) != (in->addr & in->netmask) || IN_MULTICAST(dst) ||
+        (get16(ip + 6) & 0x3FFFu) != 0) {
+      drop(p);
+      return true;
+    }
+    if (proto == IPPROTO_ICMP && l4[0] != 8) {
+      drop(p);                            /* only echo requests go out */
+      return true;
+    }
+    rt = rtalloc(dst);
+    if (rt == NULL || rt->ifp == NULL || rt->ifp == in || rt->ifp->addr == 0 ||
+        total > rt->ifp->mtu || ip[8] <= 1) {
+      drop(p);
+      return true;
+    }
+    pf = port_field(l4, proto, true);
+    if ((n = by_inside(proto, src, get16(pf), now)) == NULL &&
+        (n = make(proto, src, get16(pf), now)) == NULL) {
+      drop(p);
+      return true;
+    }
+    n->last = now;
+    ip[8]--;
+    put32(ip + 12, rt->ifp->addr);
+    put16(pf, n->out_port);
+    sums(ip, hlen, total);
+    nat_out++;
+    (void)arp_output(rt->ifp, (rt->flags & RTF_GATEWAY) != 0 ? rt->gateway : dst, p);
+    return true;
+  }
+}
+
+/* *InetNAT <inside-interface> | Off: sharing on or off; with nothing,
+ * what it is doing. */
+_kernel_oserror *nat_command(const char *tail)
+{
+  static _kernel_oserror no_if = { DCI4ERRORBLOCK + ENXIO_IF, "InetNAT: interface does not exist" };
+  static _kernel_oserror perm  = { DCI4ERRORBLOCK + EPERM, "Operation not permitted" };
+  char     name[16];
+  unsigned n = 0;
+  char     line[120];
+
+  while (*tail == ' ')
+    tail++;
+  while (*tail > ' ' && n < sizeof name - 1)
+    name[n++] = *tail++;
+  name[n] = 0;
+  if (n == 0) {
+    unsigned live_now = 0;
+    inet_lock();
+    for (unsigned i = 0; i < NAT_ENTRIES; i++)
+      live_now += live(&table[i], inet_now()) ? 1u : 0u;
+    snprintf(line, sizeof line, inside[0] != 0
+             ? "Sharing from %s: %u mappings; %u packets out, %u in, %u dropped"
+             : "Sharing is off%s: %u mappings; %u packets out, %u in, %u dropped",
+             inside, live_now, nat_out, nat_in, nat_dropped);
+    inet_unlock();
+    inet_say(line);
+    return NULL;
+  }
+  if (!inet_caller_admin())
+    return &perm;
+  inet_lock();
+  if (strcasecmp(name, "Off") == 0) {
+    inside[0] = 0;
+    memset(table, 0, sizeof table);
+    inet_unlock();
+    inet_say("Sharing off");
+    return NULL;
+  }
+  if (if_by_name(name) == NULL) {
+    inet_unlock();
+    return &no_if;
+  }
+  memset(table, 0, sizeof table);
+  strcpy(inside, name);
+  nat_out = nat_in = nat_dropped = 0;
+  inet_unlock();
+  snprintf(line, sizeof line, "Sharing from %s through the default route", name);
+  inet_say(line);
+  return NULL;
+}

@@ -1,0 +1,346 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Access point mode: the hotspot (Doc.Plans.Hotspot 2.1).  RiscOS-64's
+ * own; the chip's interface is what brcmfmac drives (facts, nothing
+ * copied): the dongle commands DOWN (3), UP (2), SET_INFRA (20), SET_AP
+ * (118), SET_SSID (26), SET_CHANNEL (30), SET_WSEC_PMK (268) and the
+ * iovars "mpc", "apsta", "chanspec", "wsec", "wpa_auth", "mfp".
+ *
+ * The protected hotspot needs the firmware's own authenticator ("idauth"
+ * in its "cap" list): it is given the PSK as brcmfmac's brcmf_set_pmk
+ * gives it for firmware authentication, the 32-byte PMK (PBKDF2 of the
+ * passphrase and the name, c.join join_make_pmk) as 64 hexadecimal
+ * characters with the passphrase flag, and does the 4-way handshake with
+ * each station itself.  A firmware without it (the Pinebook Pro's
+ * BCM43456 image) is refused: a host authenticator is the plan's second
+ * stage.
+ *
+ * Everything here runs with the bus held (c.module's lock), as the
+ * station's join does.  The chip is one radio: while it is an access
+ * point it joins nothing (c.join refuses, and the module's join policy
+ * stands aside); stopping puts it back as a station. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "stdio.h"
+
+#include "wifi.h"
+
+#define BRCMF_C_GET_VERSION     1u
+#define BRCMF_C_UP              2u
+#define BRCMF_C_DOWN            3u
+#define BRCMF_C_SET_INFRA       20u
+#define BRCMF_C_SET_SSID        26u
+#define BRCMF_C_SET_CHANNEL     30u
+#define BRCMF_C_SET_AP          118u
+#define BRCMF_C_SET_WSEC_PMK    268u
+#define BRCMF_IOCTL_VER_D11AC   2u          /* GET_VERSION: the chanspec encoding */
+#define WSEC_PASSPHRASE         1u          /* brcmf_wsec_pmk_le flags */
+#define PMK_LE_SIZE             (2 + 2 + 128)
+#define AES_ENABLED             0x0004u
+#define WPA2_AUTH_PSK           0x0080u
+#define BRCMF_E_SET_SSID        0u
+#define BRCMF_E_DEAUTH_IND      6u
+#define BRCMF_E_ASSOC_IND       8u
+#define BRCMF_E_REASSOC_IND     10u
+#define BRCMF_E_DISASSOC_IND    12u
+#define BRCMF_E_LINK            16u
+#define AP_CLIENTS              16u
+
+static _kernel_oserror err_noap   = { 0x81CE1, "WiFi: this wireless chip's firmware cannot be an access point" };
+static _kernel_oserror err_noauth = { 0x81CE2, "WiFi: this Wi-Fi chip's firmware cannot run a protected hotspot (it has no authenticator of its own)" };
+static _kernel_oserror err_apfw   = { 0x81CE3, "WiFi: the wireless firmware refused to start the hotspot" };
+static _kernel_oserror err_chan   = { 0x81CE4, "WiFi: a hotspot channel is 1 to 13" };
+static _kernel_oserror err_name   = { 0x81CD0, "WiFi: a network name is 1 to 32 characters" };
+static _kernel_oserror err_pass   = { 0x81CD1, "WiFi: a WPA2 passphrase is 8 to 63 characters" };
+
+static volatile int  ap_state;            /* 0 off, 1 starting, 2 on, 3 failed */
+static char          ap_ssid[33];
+static unsigned      ap_channel;
+static char          ap_reason[80];
+static uint8_t       clients[AP_CLIENTS][6];
+static volatile unsigned nclients;
+static bool          host_auth;           /* c.apauth does the 4-way handshake */
+
+int         ap_status(void) { return ap_state; }
+bool        ap_active(void) { return ap_state == 1 || ap_state == 2; }
+const char *ap_name(void) { return ap_ssid; }
+const char *ap_why(void) { return ap_reason; }
+unsigned    ap_clients(void) { return nclients; }
+unsigned    ap_chan(void) { return ap_channel; }
+
+/* What the firmware can do, from its "cap" list (c.module). */
+static bool has_cap(const char *caps, const char *word)
+{
+  size_t n = strlen(word);
+  for (const char *p = caps; (p = strstr(p, word)) != NULL; p += n)
+    if ((p == caps || p[-1] == ' ') && (p[n] == ' ' || p[n] == 0 || p[n] == '\n'))
+      return true;
+  return false;
+}
+
+bool ap_can(const char *caps, bool protected_)
+{
+  return has_cap(caps, "ap") && (!protected_ || has_cap(caps, "idauth"));
+}
+
+static void say_refused(const char *what, _kernel_oserror *e, int32_t st)
+{
+  wifi_say("WiFi: hotspot: %s %s (firmware status %d)", what, e != NULL ? e->errmess : "refused",
+           (int)st);
+}
+
+static bool cmd_int(uint32_t cmd, uint32_t v, const char *what)
+{
+  int32_t          st = 0;
+  _kernel_oserror *e = bcdc_cmd_int_set(cmd, v, &st);
+  if (e != NULL || st != 0) {
+    say_refused(what, e, st);
+    return false;
+  }
+  return true;
+}
+
+static bool iovar_int(const char *name, uint32_t v)
+{
+  int32_t          st = 0;
+  _kernel_oserror *e = bcdc_iovar_int_set(name, v, &st);
+  if (e != NULL || st != 0) {
+    say_refused(name, e, st);
+    return false;
+  }
+  return true;
+}
+
+/* A 20 MHz 2.4 GHz chanspec in the chip's encoding (brcmu_d11.h's two):
+ * 802.11ac's (bandwidth 20 &1000, band 2G 0, no sideband) or 802.11n's
+ * (bandwidth 20 &0800, band 2G &2000, sideband none &0300). */
+static uint32_t chanspec(unsigned channel)
+{
+  uint32_t ver = 0;
+  int32_t  st = 0;
+  if (bcdc_cmd_int_get(BRCMF_C_GET_VERSION, &ver, &st) == NULL && st == 0 &&
+      ver == BRCMF_IOCTL_VER_D11AC)
+    return 0x1000u | channel;
+  return 0x2B00u | channel;
+}
+
+/* struct brcmf_ssid_le: the length (le32) and 32 bytes. */
+static _kernel_oserror *set_ssid(const char *name, size_t n, int32_t *st)
+{
+  uint8_t s[36];
+  memset(s, 0, sizeof s);
+  s[0] = (uint8_t)n;
+  memcpy(s + 4, name, n);
+  return bcdc_cmd(BRCMF_C_SET_SSID, true, s, sizeof s, 0, st);
+}
+
+/* On, with the bus held: the chip made an access point for name,
+ * protected by pass (NULL or "" for an open one) on channel. */
+_kernel_oserror *ap_start(const char *caps, const uint8_t mac[6], const char *name, const char *pass,
+                          unsigned channel)
+{
+  size_t           n = strlen(name);
+  bool             secure = pass != NULL && *pass != 0;
+  uint8_t          pmk[32];
+  int32_t          st = 0;
+  _kernel_oserror *e;
+
+  if (n == 0 || n > 32)
+    return &err_name;
+  if (secure && (strlen(pass) < 8 || strlen(pass) > 63))
+    return &err_pass;
+  if (channel == 0)
+    channel = 6;
+  if (channel > 13)
+    return &err_chan;
+  if (!has_cap(caps, "ap"))
+    return &err_noap;
+  if (secure && !has_cap(caps, "idauth") && mac == NULL)
+    return &err_noauth;
+  if (secure && (e = join_make_pmk(name, pass, pmk)) != NULL)
+    return e;
+  host_auth = secure && !has_cap(caps, "idauth");
+
+  (void)join_leave();                     /* the station's network, and its profile, go */
+  ap_state = 1;
+  nclients = 0;
+  ap_reason[0] = 0;
+  memcpy(ap_ssid, name, n + 1);
+  ap_channel = channel;
+
+  /* The events a hotspot hears: stations coming (ASSOC_IND, REASSOC_IND). */
+  {
+    uint8_t mask[(147 + 7) / 8];
+    memset(mask, 0, sizeof mask);
+    if (bcdc_iovar_get("event_msgs", mask, sizeof mask, &st) == NULL && st == 0) {
+      mask[BRCMF_E_ASSOC_IND / 8] |= (uint8_t)(1u << (BRCMF_E_ASSOC_IND % 8));
+      mask[BRCMF_E_REASSOC_IND / 8] |= (uint8_t)(1u << (BRCMF_E_REASSOC_IND % 8));
+      (void)bcdc_iovar_set("event_msgs", mask, sizeof mask, &st);
+    }
+  }
+  if (!cmd_int(BRCMF_C_DOWN, 1, "down"))
+    goto failed;
+  (void)iovar_int("mpc", 0);
+  (void)iovar_int("apsta", 0);
+  if (!cmd_int(BRCMF_C_SET_INFRA, 1, "infra") || !cmd_int(BRCMF_C_SET_AP, 1, "ap"))
+    goto failed;
+  if (!iovar_int("chanspec", chanspec(channel)) &&
+      !cmd_int(BRCMF_C_SET_CHANNEL, channel, "channel"))
+    goto failed;
+  if (!cmd_int(BRCMF_C_UP, 1, "up"))
+    goto failed;
+  if (secure) {
+    uint8_t pmk_le[PMK_LE_SIZE];
+    if (!iovar_int("wsec", AES_ENABLED) || !iovar_int("wpa_auth", WPA2_AUTH_PSK))
+      goto failed;
+    (void)iovar_int("mfp", 0);
+    if (host_auth) {
+      /* No authenticator in the firmware: the host's (c.apauth). */
+      (void)iovar_int("sup_wpa", 0);
+      if (!ap_auth_start(mac, pmk)) {
+        memset(pmk, 0, sizeof pmk);
+        say_refused("the group key", NULL, 0);
+        goto failed;
+      }
+      memset(pmk, 0, sizeof pmk);
+    } else {
+    memset(pmk_le, 0, sizeof pmk_le);
+    pmk_le[0] = 64;                        /* key_len: 64 hexadecimal characters */
+    pmk_le[2] = WSEC_PASSPHRASE;
+    for (unsigned i = 0; i < 32; i++) {
+      static const char hex[] = "0123456789abcdef";
+      pmk_le[4 + 2 * i] = (uint8_t)hex[pmk[i] >> 4];
+      pmk_le[5 + 2 * i] = (uint8_t)hex[pmk[i] & 15u];
+    }
+    e = bcdc_cmd(BRCMF_C_SET_WSEC_PMK, true, pmk_le, sizeof pmk_le, 0, &st);
+    memset(pmk_le, 0, sizeof pmk_le);
+    memset(pmk, 0, sizeof pmk);
+    if (e != NULL || st != 0) {
+      say_refused("the passphrase", e, st);
+      goto failed;
+    }
+    }
+  } else {
+    if (!iovar_int("wsec", 0) || !iovar_int("wpa_auth", 0))
+      goto failed;
+  }
+  /* Setting the name starts the BSS; the SET_SSID event says how it went. */
+  e = set_ssid(name, n, &st);
+  if (e != NULL || st != 0) {
+    say_refused("the network name", e, st);
+    goto failed;
+  }
+  wifi_say("WiFi: hotspot %s starting on channel %u (%s)", ap_ssid, channel,
+           !secure ? "open" : host_auth ? "WPA2-PSK, the host's authenticator"
+                                        : "WPA2-PSK, the firmware's authenticator");
+  return NULL;
+
+failed:
+  memset(pmk, 0, sizeof pmk);
+  ap_state = 3;
+  strcpy(ap_reason, "the firmware refused it");
+  (void)ap_stop();
+  ap_state = 3;
+  return &err_apfw;
+}
+
+/* Off, with the bus held: a station again, joined to nothing. */
+_kernel_oserror *ap_stop(void)
+{
+  int32_t st = 0;
+
+  if (ap_state == 0)
+    return NULL;
+  if (host_auth)
+    ap_auth_stop();
+  host_auth = false;
+  (void)set_ssid("", 0, &st);
+  (void)bcdc_cmd_int_set(BRCMF_C_DOWN, 1, &st);
+  (void)bcdc_cmd_int_set(BRCMF_C_SET_AP, 0, &st);
+  (void)bcdc_cmd_int_set(BRCMF_C_SET_INFRA, 1, &st);
+  (void)bcdc_iovar_int_set("wsec", 0, &st);
+  (void)bcdc_iovar_int_set("wpa_auth", 0, &st);
+  (void)bcdc_cmd_int_set(BRCMF_C_UP, 1, &st);
+  (void)bcdc_iovar_int_set("mpc", 1, &st);
+  if (ap_state != 3)
+    wifi_say("WiFi: hotspot %s stopped", ap_ssid);
+  ap_state = 0;
+  nclients = 0;
+  return NULL;
+}
+
+/* The firmware's events while it is an access point (inside bcdc_poll). */
+void ap_event(const wifi_event_t *ev, const uint8_t *data)
+{
+  (void)data;
+  if (ap_state == 0)
+    return;
+  switch (ev->type) {
+  case BRCMF_E_SET_SSID:
+    if (ap_state == 1) {
+      if (ev->status == 0) {
+        ap_state = 2;
+        wifi_say("WiFi: hotspot %s is on", ap_ssid);
+      } else {
+        ap_state = 3;
+        snprintf(ap_reason, sizeof ap_reason, "the firmware would not start it (status %u)",
+                 (unsigned)ev->status);
+        wifi_say("WiFi: hotspot %s: %s", ap_ssid, ap_reason);
+      }
+    }
+    break;
+  case BRCMF_E_LINK:
+    /* An access point's BSS coming up says link up too. */
+    if (ap_state == 1 && (ev->flags & 1u) != 0)
+      ap_state = 2;
+    break;
+  case BRCMF_E_ASSOC_IND:
+  case BRCMF_E_REASSOC_IND: {
+    unsigned i;
+    for (i = 0; i < nclients; i++)
+      if (memcmp(clients[i], ev->addr, 6) == 0)
+        break;
+    ap_auth_station(ev->addr, true);
+    if (i == nclients && nclients < AP_CLIENTS) {
+      memcpy(clients[nclients], ev->addr, 6);
+      nclients++;
+      wifi_say("WiFi: hotspot: %02X:%02X:%02X:%02X:%02X:%02X joined (%u connected)",
+               ev->addr[0], ev->addr[1], ev->addr[2], ev->addr[3], ev->addr[4], ev->addr[5],
+               nclients);
+    }
+    break;
+  }
+  case BRCMF_E_DEAUTH_IND:
+  case BRCMF_E_DISASSOC_IND:
+    ap_auth_station(ev->addr, false);
+    for (unsigned i = 0; i < nclients; i++)
+      if (memcmp(clients[i], ev->addr, 6) == 0) {
+        memmove(clients[i], clients[i + 1], (nclients - i - 1) * 6u);
+        nclients--;
+        wifi_say("WiFi: hotspot: %02X:%02X:%02X:%02X:%02X:%02X left (%u connected)",
+                 ev->addr[0], ev->addr[1], ev->addr[2], ev->addr[3], ev->addr[4], ev->addr[5],
+                 nclients);
+        break;
+      }
+    break;
+  }
+}

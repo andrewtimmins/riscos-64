@@ -1,0 +1,452 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* MBIM modems (USB-IF Mobile Broadband Interface Model 1.0; Doc.Plans.
+ * MobileBroadband): most 4G and 5G USB dongles and M.2 modems in their
+ * standard mode.  Written from the specification.
+ *
+ * The communication interface (class 2, subclass &0E) carries MBIM
+ * messages as CDC encapsulated commands (c.mobile mobile_send_encap and
+ * mobile_get_encap); its MBIM functional descriptor (&1B) gives the
+ * largest control message.  The data interface's alternate setting 1 has
+ * the bulk endpoints, and IP packets cross them in NTB16 blocks whose
+ * NDP16 is "IPS" and the session, 0 here (c.mbcodec).  The unit is a raw
+ * IP "ww" one (c.ether), down until a connection is made.
+ *
+ * Connecting (mbim_connect, on the mobile worker): RADIO_STATE on,
+ * SUBSCRIBER_READY_STATUS (a locked SIM given the PIN), REGISTER_STATE
+ * until home or roaming (roaming only if allowed), PACKET_SERVICE attach,
+ * CONNECT activate with the APN, then IP_CONFIGURATION. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ether.h"
+#include "mbcodec.h"
+#include "mobile.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "usb.h"
+#include "usbdi.h"
+
+extern const usbd_driver_t mbim_driver;
+
+#define UICLASS_COMM       0x02u
+#define UISUBCLASS_MBIM    0x0Eu
+#define UDESCSUB_UNION     0x06u
+#define UDESCSUB_MBIM      0x1Bu
+#define CDC_RESET_FUNCTION 0x05u
+#define NCM_GET_NTB_PARAMETERS 0x80u
+#define NCM_SET_NTB_INPUT_SIZE 0x86u
+
+#define RX_XFERS   2u
+#define TX_XFERS   8u
+#define RX_BYTES   16384u
+#define TX_BYTES   2048u
+#define CTL_BYTES  4096u
+
+typedef struct {
+  usbd_device_t    *udev;
+  usbd_interface_t *ctl, *data;
+  unsigned          ctl_number;
+  usbd_pipe_t      *rx, *tx;
+  usbd_xfer_t      *rxx[RX_XFERS], *txx[TX_XFERS];
+  volatile int      tx_busy[TX_XFERS];
+  unsigned          out_divisor, sequence, max_control;
+  ether_dev_t      *dev;
+  uint32_t          tid;
+  uint8_t          *msg, *reply;           /* CTL_BYTES each */
+} mbim_t;
+
+static bool mbim_match(usbd_interface_t *iface)
+{
+  return iface->idesc->interface_class == UICLASS_COMM &&
+         iface->idesc->interface_subclass == UISUBCLASS_MBIM && iface->idesc->alternate == 0;
+}
+
+/* --- data ----------------------------------------------------------------------- */
+
+static void rx_dgram(void *ctx, unsigned session, const uint8_t *d, size_t n)
+{
+  mbim_t *sc = ctx;
+
+  if (session == 0)
+    ether_receive_ip(sc->dev, d, n);
+}
+
+static void rx_done(usbd_xfer_t *x, void *priv, int status)
+{
+  mbim_t *sc = priv;
+
+  if (status == USBD_CANCELLED || sc->udev->gone)
+    return;
+  if ((status == USBD_NORMAL_COMPLETION || status == USBD_SHORT_XFER) && x->actual != 0) {
+    if (ntb_parse(x->buffer, x->actual, NDP16_MBIM_IPS(0), rx_dgram, sc) < 0)
+      ether_rx_error(sc->dev);
+  }
+  usbd_setup_xfer(x, sc->rx, sc, RX_BYTES, USBD_SHORT_XFER_OK, 0, rx_done);
+  (void)usbd_transfer(x);
+}
+
+static void tx_done(usbd_xfer_t *x, void *priv, int status)
+{
+  mbim_t *sc = priv;
+
+  (void)status;
+  for (unsigned i = 0; i < TX_XFERS; i++)
+    if (sc->txx[i] == x)
+      __atomic_store_n(&sc->tx_busy[i], 0, __ATOMIC_RELEASE);
+}
+
+/* One packet a block: simple, and what a modem's own small transfers are. */
+static bool mbim_transmit(ether_dev_t *dev, const uint8_t *packet, size_t length)
+{
+  mbim_t *sc = ether_softc(dev);
+
+  for (unsigned i = 0; i < TX_XFERS; i++) {
+    usbd_xfer_t  *x = sc->txx[i];
+    ntb_builder_t b;
+    size_t        n;
+    if (__atomic_exchange_n(&sc->tx_busy[i], 1, __ATOMIC_ACQUIRE) != 0)
+      continue;
+    ntb_begin(&b, x->buffer, TX_BYTES, sc->out_divisor, NDP16_MBIM_IPS(0));
+    if (!ntb_add(&b, packet, length) ||
+        (n = ntb_finish(&b, __atomic_fetch_add(&sc->sequence, 1u, __ATOMIC_RELAXED))) == 0) {
+      __atomic_store_n(&sc->tx_busy[i], 0, __ATOMIC_RELEASE);
+      return false;
+    }
+    usbd_setup_xfer(x, sc->tx, sc, (unsigned)n, 0, 0, tx_done);
+    if (usbd_transfer(x) != USBD_IN_PROGRESS) {
+      __atomic_store_n(&sc->tx_busy[i], 0, __ATOMIC_RELEASE);
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+static const ether_backend_t mbim_backend = { "mbim", mbim_transmit };
+
+/* --- control ------------------------------------------------------------------- */
+
+/* A message out and its answer back: the reply with the same transaction
+ * id, indications and others' answers passed over.  false and why if it
+ * did not come or said no. */
+static bool transact(mbim_t *sc, size_t length, mbim_reply_t *r, unsigned cs, char *why,
+                     size_t why_size)
+{
+  uint32_t tid = mb_get32(sc->msg + 8);
+  long     start = 0, now = 0;
+
+  if (!mobile_send_encap(sc->udev, sc->ctl_number, sc->msg, length)) {
+    snprintf(why, why_size, "The modem did not take the command");
+    return false;
+  }
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &start);
+  for (;;) {
+    size_t n;
+    (void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
+    if ((unsigned long)(now - start) >= cs || sc->udev->gone)
+      break;
+    n = mobile_get_encap(sc->udev, sc->ctl_number, sc->reply, CTL_BYTES,
+                         cs - (unsigned)(now - start));
+    if (n == 0)
+      break;
+    if (!mbim_parse(sc->reply, n, r) || r->tid != tid || r->type == MBIM_INDICATE_STATUS_MSG)
+      continue;
+    if (r->type == MBIM_FUNCTION_ERROR_MSG) {
+      snprintf(why, why_size, "The modem reported error %u", (unsigned)r->status);
+      return false;
+    }
+    if (r->status != 0) {
+      snprintf(why, why_size, "The modem refused (MBIM status %u)", (unsigned)r->status);
+      return false;
+    }
+    return true;
+  }
+  snprintf(why, why_size, "The modem did not answer");
+  return false;
+}
+
+static bool command(mbim_t *sc, uint32_t cid, uint32_t type, const uint8_t *info, size_t len,
+                    mbim_reply_t *r, unsigned cs, char *why, size_t why_size)
+{
+  size_t n = mbim_command(sc->msg, CTL_BYTES, ++sc->tid, cid, type, info, len);
+
+  if (n == 0) {
+    snprintf(why, why_size, "The command is too big for the modem");
+    return false;
+  }
+  return transact(sc, n, r, cs, why, why_size);
+}
+
+static unsigned registration_of(uint32_t mbim)
+{
+  switch (mbim) {
+  case 1:                     return MOBILE_REG_NONE;
+  case 2:                     return MOBILE_REG_SEARCHING;
+  case MBIM_REGISTER_HOME:    return MOBILE_REG_HOME;
+  case MBIM_REGISTER_ROAMING:
+  case MBIM_REGISTER_PARTNER: return MOBILE_REG_ROAMING;
+  case 6:                     return MOBILE_REG_DENIED;
+  default:                    return MOBILE_REG_UNKNOWN;
+  }
+}
+
+static bool mbim_connect(void *ctx, const mobile_settings_t *s, mobile_ip_t *ip, char *why,
+                         size_t why_size)
+{
+  mbim_t         *sc = ctx;
+  mbim_reply_t    r;
+  uint8_t         info[400];
+  size_t          n;
+  uint32_t        ready = 0, activation = 0;
+  mbim_register_t reg;
+  mb_ipv4_t       v4;
+
+  if (s->apn[0] == 0) {
+    snprintf(why, why_size, "No APN is set (Configure, Network, Mobile)");
+    return false;
+  }
+  mb_put32(info, 1);                                  /* MBIMRadioOn */
+  (void)command(sc, MBIM_CID_RADIO_STATE, MBIM_SET, info, 4, &r, 500, why, why_size);
+  if (command(sc, MBIM_CID_SUBSCRIBER_READY_STATUS, MBIM_QUERY, NULL, 0, &r, 300, why, why_size) &&
+      mbim_parse_ready(r.info, r.info_length, &ready)) {
+    if (ready == 2) {
+      snprintf(why, why_size, "No SIM card is in the modem");
+      return false;
+    }
+    if (ready == 6) {                                  /* device locked: the PIN */
+      if (s->pin[0] == 0) {
+        snprintf(why, why_size, "The SIM wants its PIN (Configure, Network, Mobile)");
+        return false;
+      }
+      n = mbim_pin_info(info, sizeof info, s->pin);
+      if (!command(sc, MBIM_CID_PIN, MBIM_SET, info, n, &r, 500, why, why_size)) {
+        snprintf(why, why_size, "The SIM refused the PIN");
+        return false;
+      }
+    }
+  }
+  for (unsigned tries = 0;; tries++) {               /* up to 30 s to register */
+    if (command(sc, MBIM_CID_REGISTER_STATE, MBIM_QUERY, NULL, 0, &r, 300, why, why_size) &&
+        mbim_parse_register(r.info, r.info_length, &reg)) {
+      if (reg.register_state == MBIM_REGISTER_HOME)
+        break;
+      if (reg.register_state == MBIM_REGISTER_ROAMING || reg.register_state == MBIM_REGISTER_PARTNER) {
+        if (s->roaming)
+          break;
+        snprintf(why, why_size, "Roaming, which the settings do not allow");
+        return false;
+      }
+      if (reg.register_state == 6) {
+        snprintf(why, why_size, "The network refused the SIM");
+        return false;
+      }
+    }
+    if (tries >= 15 || sc->udev->gone) {
+      snprintf(why, why_size, "The modem found no network to register with");
+      return false;
+    }
+    usb_wait(200);
+  }
+  mb_put32(info, 0);                                  /* MBIMPacketServiceActionAttach */
+  if (!command(sc, MBIM_CID_PACKET_SERVICE, MBIM_SET, info, 4, &r, 3000, why, why_size))
+    return false;
+  n = mbim_connect_info(info, sizeof info, 0, true, s->apn, s->user, s->password,
+                        s->auth == MOBILE_AUTH_PAP ? MBIM_AUTH_PAP
+                        : s->auth == MOBILE_AUTH_CHAP ? MBIM_AUTH_CHAP : MBIM_AUTH_NONE);
+  if (n == 0 || !command(sc, MBIM_CID_CONNECT, MBIM_SET, info, n, &r, 6000, why, why_size))
+    return false;
+  if (!mbim_parse_connect(r.info, r.info_length, &activation) || activation != MBIM_ACTIVATED) {
+    snprintf(why, why_size, "The operator did not activate the connection (APN \"%s\")", s->apn);
+    return false;
+  }
+  n = mbim_ip_query_info(info, sizeof info, 0);
+  if (!command(sc, MBIM_CID_IP_CONFIGURATION, MBIM_QUERY, info, n, &r, 500, why, why_size) ||
+      !mbim_parse_ip(r.info, r.info_length, &v4)) {
+    snprintf(why, why_size, "Connected, but the modem gave no IPv4 address");
+    return false;
+  }
+  ip->addr = v4.addr;
+  ip->prefix = v4.prefix;
+  ip->gateway = v4.gateway;
+  ip->ndns = v4.ndns;
+  ip->dns[0] = v4.dns[0];
+  ip->dns[1] = v4.dns[1];
+  ip->mtu = v4.mtu;
+  return true;
+}
+
+static void mbim_disconnect(void *ctx)
+{
+  mbim_t      *sc = ctx;
+  mbim_reply_t r;
+  uint8_t      info[200];
+  char         why[80];
+  size_t       n = mbim_connect_info(info, sizeof info, 0, false, NULL, NULL, NULL, MBIM_AUTH_NONE);
+
+  (void)command(sc, MBIM_CID_CONNECT, MBIM_SET, info, n, &r, 500, why, sizeof why);
+}
+
+static void mbim_status(void *ctx, int *dbm, unsigned *registration, char *op, size_t op_size)
+{
+  mbim_t         *sc = ctx;
+  mbim_reply_t    r;
+  mbim_register_t reg;
+  char            why[80];
+
+  if (command(sc, MBIM_CID_SIGNAL_STATE, MBIM_QUERY, NULL, 0, &r, 300, why, sizeof why))
+    (void)mbim_parse_signal(r.info, r.info_length, dbm);
+  if (command(sc, MBIM_CID_REGISTER_STATE, MBIM_QUERY, NULL, 0, &r, 300, why, sizeof why) &&
+      mbim_parse_register(r.info, r.info_length, &reg)) {
+    *registration = registration_of(reg.register_state);
+    snprintf(op, op_size, "%s", reg.provider);
+  }
+}
+
+static const mobile_ops_t mbim_ops = { "MBIM", mbim_connect, mbim_disconnect, mbim_status };
+
+/* --- attach ---------------------------------------------------------------------- */
+
+static usbd_interface_t *interface_numbered(usbd_device_t *dev, unsigned number)
+{
+  for (unsigned i = 0; i < dev->interfaces; i++)
+    if (dev->iface[i].idesc->number == number)
+      return &dev->iface[i];
+  return NULL;
+}
+
+static bool mbim_attach(usbd_interface_t *iface)
+{
+  usbd_device_t                   *dev = iface->device;
+  const uint8_t                   *u = mobile_cs_descriptor(dev, iface->idesc->number, UDESCSUB_UNION);
+  const uint8_t                   *f = mobile_cs_descriptor(dev, iface->idesc->number, UDESCSUB_MBIM);
+  const usb_endpoint_descriptor_t *in, *out;
+  mbim_t                          *sc;
+  usb_setup_t                      req;
+  uint8_t                          ntb[28];
+  unsigned                         got = 0;
+  uint32_t                         in_max = RX_BYTES;
+  mbim_reply_t                     r;
+  char                             line[160], why[80];
+  size_t                           n;
+
+  if (u == NULL || u[0] < 5)
+    return false;
+  sc = calloc(1, sizeof *sc);
+  if (sc == NULL)
+    return false;
+  sc->udev = dev;
+  sc->ctl = iface;
+  sc->ctl_number = iface->idesc->number;
+  sc->data = interface_numbered(dev, u[4]);
+  sc->max_control = f != NULL && f[0] >= 12 ? mb_get16(f + 5) : 512u;
+  if (sc->max_control < 64 || sc->max_control > CTL_BYTES)
+    sc->max_control = sc->max_control > CTL_BYTES ? CTL_BYTES : 512u;
+  sc->msg = malloc(CTL_BYTES);
+  sc->reply = malloc(CTL_BYTES);
+  sc->out_divisor = 4;
+  if (sc->data == NULL || sc->msg == NULL || sc->reply == NULL)
+    goto fail;
+
+  /* GET_NTB_PARAMETERS (NCM 1.0 6.2.1, which MBIM uses): the device's
+   * largest IN block and its OUT datagram alignment. */
+  req.type = USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
+  req.request = NCM_GET_NTB_PARAMETERS;
+  req.value = 0;
+  req.index = (uint16_t)sc->ctl_number;
+  req.length = sizeof ntb;
+  if (usbd_do_request(dev, &req, ntb, &got) == USBD_NORMAL_COMPLETION && got >= 28) {
+    in_max = mb_get32(ntb + 4);
+    sc->out_divisor = mb_get16(ntb + 18) >= 4 ? mb_get16(ntb + 18) : 4u;
+  }
+  if (in_max > RX_BYTES) {
+    uint8_t size[4];
+    mb_put32(size, RX_BYTES);                         /* SET_NTB_INPUT_SIZE: ours */
+    req.type = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
+    req.request = NCM_SET_NTB_INPUT_SIZE;
+    req.length = 4;
+    (void)usbd_do_request(dev, &req, size, NULL);
+  }
+
+  /* MBIM 1.0 9.3: RESET_FUNCTION, then OPEN. */
+  req.type = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
+  req.request = CDC_RESET_FUNCTION;
+  req.length = 0;
+  (void)usbd_do_request(dev, &req, NULL, NULL);
+  n = mbim_open(sc->msg, CTL_BYTES, ++sc->tid, sc->max_control);
+  if (!transact(sc, n, &r, 500, why, sizeof why) || r.type != MBIM_OPEN_DONE) {
+    snprintf(line, sizeof line, "mbim: device %u would not open: %s", dev->address, why);
+    usb_say(line);
+    goto fail;
+  }
+
+  /* The data interface's setting with the bulk endpoints. */
+  if (usbd_set_interface(sc->data, 1) != USBD_NORMAL_COMPLETION)
+    goto fail;
+  in = usbd_find_endpoint(sc->data, UE_BULK, UE_DIR_IN);
+  out = usbd_find_endpoint(sc->data, UE_BULK, 0);
+  if (in == NULL || out == NULL || usbd_open_pipe(sc->data, in->address, &sc->rx) != USBD_NORMAL_COMPLETION ||
+      usbd_open_pipe(sc->data, out->address, &sc->tx) != USBD_NORMAL_COMPLETION)
+    goto fail;
+  for (unsigned i = 0; i < RX_XFERS; i++)
+    sc->rxx[i] = usbd_alloc_xfer(dev, RX_BYTES);
+  for (unsigned i = 0; i < TX_XFERS; i++)
+    if ((sc->txx[i] = usbd_alloc_xfer(dev, TX_BYTES)) == NULL)
+      sc->tx_busy[i] = 1;
+  sc->ctl->driver = sc->data->driver = &mbim_driver;
+  sc->ctl->softc = sc->data->softc = sc;
+  snprintf(line, sizeof line, "mbim: device %u is an MBIM modem: control interface %u, data "
+           "interface %u, %u-byte control messages", dev->address, sc->ctl_number,
+           sc->data->idesc->number, sc->max_control);
+  usb_say(line);
+  sc->dev = ether_attach_ip(&mbim_backend, sc, dev, "MBIM modem");
+  if (sc->dev == NULL)
+    return true;                                       /* claimed, but no unit: said */
+  ether_link(sc->dev, false, 0, ETHER_DUPLEX_UNKNOWN);
+  for (unsigned i = 0; i < RX_XFERS; i++)
+    if (sc->rxx[i] != NULL) {
+      usbd_setup_xfer(sc->rxx[i], sc->rx, sc, RX_BYTES, USBD_SHORT_XFER_OK, 0, rx_done);
+      (void)usbd_transfer(sc->rxx[i]);
+    }
+  mobile_attach(&mbim_ops, sc, sc->dev, dev->product[0] != 0 ? dev->product : "MBIM modem");
+  return true;
+
+fail:
+  free(sc->msg);
+  free(sc->reply);
+  free(sc);
+  return false;
+}
+
+static void mbim_detach(usbd_device_t *dev, void *softc)
+{
+  mbim_t *sc = softc;
+
+  (void)dev;
+  if (sc == NULL)
+    return;
+  mobile_detach(sc);
+  if (sc->dev != NULL)
+    ether_detach(sc->dev);
+  sc->dev = NULL;
+}
+
+const usbd_driver_t mbim_driver = { "mbim", NULL, NULL, mbim_match, mbim_attach, mbim_detach };

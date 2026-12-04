@@ -17,16 +17,20 @@
 #   uaudiodrvtest c.uaudiodrv, the USB Audio Class driver, on a fake usbdi
 #                 and SoundStream: attach, start's requests, the transfers'
 #                 samples to push, levels, stop, detach (UAC 1 and 2)
+#   mbcodectest   c.mbcodec: NCM's NTB16, RNDIS, MBIM and QMUX messages against
+#                 bytes worked out from their specifications, and c.mobileset's
+#                 settings file (mobile broadband)
 #   ethertest     a USB Ethernet link's rate, driver to DCI type to the
 #                 Mb/s INETCTL_LINKS gives (h.dci, the 2.5 Gb/s fault)
 #
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
-HEADERS := uaudio dwc2 smsc95xx r8152 ehci ohci usb usbdi usbhc hcd hidcons hidtouch inputmerge xhci hub usbpointer
+HEADERS := uaudio dwc2 smsc95xx r8152 ehci ohci usb usbdi usbhc hcd hidcons hidtouch inputmerge xhci hub usbpointer mbcodec mobile
 HCFLAGS := $(CFLAGS) -DUSB_HC_TEST -Wno-unused-function -I.
 
-all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest work/hubtest work/ethertest work/uaudiotest work/uaudiodrvtest work/dwc2test
+all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest work/hubtest work/ethertest work/uaudiotest work/uaudiodrvtest work/dwc2test work/mbcodectest
+
 	./work/smsc95xxtest
 	./work/r8152test
 	./work/ehcitest
@@ -40,6 +44,7 @@ all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconste
 	./work/uaudiotest
 	./work/uaudiodrvtest
 	./work/dwc2test
+	./work/mbcodectest
 # The headers' links, made again whenever this file changes (a work/inc
 # made before a header was added had no link to it, 23/11/2026).
 work/inc: work/inc/.links
@@ -64,6 +69,9 @@ work/xhcitest: xhcitest.c hcmodel.c hcmodel.h ../c/xhci ../h/xhci ../h/usbhc ../
 
 work/ethertest: ethertest.c ../../../Networking/DCI/h/dci | work/inc
 	$(CC) $(CFLAGS) -o $@ ethertest.c
+
+work/mbcodectest: mbcodectest.c ../c/mbcodec ../h/mbcodec ../c/mobileset ../h/mobile | work/inc
+	$(CC) $(CFLAGS) -DMOBILE_HOST_TEST -o $@ mbcodectest.c -x c ../c/mbcodec ../c/mobileset -x none
 
 work/hubtest: hubtest.c ../c/hub ../h/hub ../h/usb ../h/usbdi | work/inc
 	$(CC) $(CFLAGS) -o $@ hubtest.c -x c ../c/hub -x none

@@ -1,0 +1,257 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* RNDIS (Microsoft's Remote NDIS 1.0 specification; Doc.Plans.
+ * MobileBroadband): an Android phone's USB tethering, and dongles in
+ * their "router" mode.  An Ethernet through c.ether ("ej"), given DHCP
+ * by c.mobile (mobile_tethering), as the phone runs a DHCP server.
+ *
+ * The control interface is class &E0 subclass 1 protocol 3 (Android),
+ * &EF/4/1 (Microsoft's own code for RNDIS over Ethernet), or &02/2/&FF
+ * (CDC ACM with a vendor protocol, older phones); the data interface is
+ * the one its union descriptor names, or the next.  Control messages are
+ * CDC encapsulated commands: INITIALIZE, QUERY of the permanent address
+ * (this end's MAC), SET of the packet filter.  Frames cross the data
+ * interface's bulk pair as REMOTE_NDIS_PACKET_MSG, several to a transfer
+ * coming in. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ether.h"
+#include "mbcodec.h"
+#include "mobile.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "usb.h"
+#include "usbdi.h"
+
+extern const usbd_driver_t rndis_driver;
+
+#define UDESCSUB_UNION 0x06u
+#define RX_XFERS   2u
+#define TX_XFERS   8u
+#define TX_BYTES   (ETHER_MAX_LEN + RNDIS_PACKET_HDR + 8u)
+#define CTL_BYTES  1024u
+#define RX_MOST    16384u
+
+typedef struct {
+  usbd_device_t    *udev;
+  usbd_interface_t *ctl, *data;
+  usbd_pipe_t      *rx, *tx;
+  usbd_xfer_t      *rxx[RX_XFERS], *txx[TX_XFERS];
+  volatile int      tx_busy[TX_XFERS];
+  unsigned          rx_bytes, tx_max_packet;
+  ether_dev_t      *dev;
+} rndis_t;
+
+static bool rndis_match(usbd_interface_t *iface)
+{
+  const usb_interface_descriptor_t *d = iface->idesc;
+
+  if (d->alternate != 0)
+    return false;
+  return (d->interface_class == 0xE0 && d->interface_subclass == 0x01 && d->interface_protocol == 0x03) ||
+         (d->interface_class == 0xEF && d->interface_subclass == 0x04 && d->interface_protocol == 0x01) ||
+         (d->interface_class == 0x02 && d->interface_subclass == 0x02 && d->interface_protocol == 0xFF);
+}
+
+static void rx_frame(void *ctx, const uint8_t *frame, size_t length)
+{
+  rndis_t *sc = ctx;
+
+  if (length >= ETHER_HDR_LEN)
+    ether_receive(sc->dev, frame, length);
+  else
+    ether_rx_error(sc->dev);
+}
+
+static void rx_done(usbd_xfer_t *x, void *priv, int status)
+{
+  rndis_t *sc = priv;
+
+  if (status == USBD_CANCELLED || sc->udev->gone)
+    return;
+  if ((status == USBD_NORMAL_COMPLETION || status == USBD_SHORT_XFER) && x->actual != 0 &&
+      rndis_parse_packets(x->buffer, x->actual, rx_frame, sc) < 0)
+    ether_rx_error(sc->dev);
+  usbd_setup_xfer(x, sc->rx, sc, sc->rx_bytes, USBD_SHORT_XFER_OK, 0, rx_done);
+  (void)usbd_transfer(x);
+}
+
+static void tx_done(usbd_xfer_t *x, void *priv, int status)
+{
+  rndis_t *sc = priv;
+
+  (void)status;
+  for (unsigned i = 0; i < TX_XFERS; i++)
+    if (sc->txx[i] == x)
+      __atomic_store_n(&sc->tx_busy[i], 0, __ATOMIC_RELEASE);
+}
+
+static bool rndis_transmit(ether_dev_t *dev, const uint8_t *frame, size_t length)
+{
+  rndis_t *sc = ether_softc(dev);
+
+  for (unsigned i = 0; i < TX_XFERS; i++) {
+    usbd_xfer_t *x = sc->txx[i];
+    size_t       n;
+    if (__atomic_exchange_n(&sc->tx_busy[i], 1, __ATOMIC_ACQUIRE) != 0)
+      continue;
+    n = rndis_packet(x->buffer, TX_BYTES, frame, length);
+    /* A transfer that would end on a whole packet gets a byte more, the
+     * message's length unchanged, rather than a packet of none. */
+    if (n != 0 && sc->tx_max_packet != 0 && n % sc->tx_max_packet == 0)
+      ((uint8_t *)x->buffer)[n++] = 0;
+    usbd_setup_xfer(x, sc->tx, sc, (unsigned)n, 0, 0, tx_done);
+    if (n == 0 || usbd_transfer(x) != USBD_IN_PROGRESS) {
+      __atomic_store_n(&sc->tx_busy[i], 0, __ATOMIC_RELEASE);
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+static const ether_backend_t rndis_backend = { "rndis", rndis_transmit };
+
+/* A control message and its completion: KEEPALIVEs from the device are
+ * answered on the way, and INDICATE_STATUS passed over. */
+static bool request(rndis_t *sc, uint8_t *msg, size_t length, uint8_t *reply, rndis_reply_t *r)
+{
+  uint32_t id = mb_get32(msg + 8);
+
+  if (!mobile_send_encap(sc->udev, sc->ctl->idesc->number, msg, length))
+    return false;
+  for (unsigned tries = 0; tries < 8; tries++) {
+    size_t n = mobile_get_encap(sc->udev, sc->ctl->idesc->number, reply, CTL_BYTES, 300);
+    if (n == 0)
+      return false;
+    if (!rndis_parse_reply(reply, n, r))
+      continue;
+    if (r->type == RNDIS_KEEPALIVE_MSG) {
+      uint8_t ack[16];
+      size_t  k = rndis_keepalive_cmplt(ack, sizeof ack, r->request_id);
+      (void)mobile_send_encap(sc->udev, sc->ctl->idesc->number, ack, k);
+      continue;
+    }
+    if ((r->type & RNDIS_COMPLETION) != 0 && r->request_id == id)
+      return r->status == RNDIS_STATUS_SUCCESS;
+  }
+  return false;
+}
+
+static usbd_interface_t *interface_numbered(usbd_device_t *dev, unsigned number)
+{
+  for (unsigned i = 0; i < dev->interfaces; i++)
+    if (dev->iface[i].idesc->number == number)
+      return &dev->iface[i];
+  return NULL;
+}
+
+static bool rndis_attach(usbd_interface_t *iface)
+{
+  usbd_device_t                   *dev = iface->device;
+  const uint8_t                   *u = mobile_cs_descriptor(dev, iface->idesc->number, UDESCSUB_UNION);
+  const usb_endpoint_descriptor_t *in, *out;
+  rndis_t                         *sc;
+  uint8_t                         *msg = malloc(CTL_BYTES), *reply = malloc(CTL_BYTES);
+  uint8_t                          mac[ETHER_ADDR_LEN];
+  rndis_reply_t                    r;
+  uint32_t                         filter = NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_ALL_MULTICAST |
+                                            NDIS_PACKET_TYPE_BROADCAST;
+  char                             line[160];
+  size_t                           n;
+  bool                             ok = false;
+
+  sc = calloc(1, sizeof *sc);
+  if (sc == NULL || msg == NULL || reply == NULL)
+    goto done;
+  sc->udev = dev;
+  sc->ctl = iface;
+  sc->data = interface_numbered(dev, u != NULL && u[0] >= 5 ? u[4] : iface->idesc->number + 1u);
+  if (sc->data == NULL)
+    goto done;
+  in = usbd_find_endpoint(sc->data, UE_BULK, UE_DIR_IN);
+  out = usbd_find_endpoint(sc->data, UE_BULK, 0);
+  if (in == NULL || out == NULL)
+    goto done;
+
+  n = rndis_initialize(msg, CTL_BYTES, 1, RX_MOST);
+  if (!request(sc, msg, n, reply, &r) || r.type != (RNDIS_INITIALIZE_MSG | RNDIS_COMPLETION)) {
+    snprintf(line, sizeof line, "rndis: device %u did not initialise", dev->address);
+    usb_say(line);
+    goto done;
+  }
+  sc->rx_bytes = r.max_transfer >= 2048 && r.max_transfer <= RX_MOST ? r.max_transfer : RX_MOST;
+  n = rndis_query(msg, CTL_BYTES, 2, OID_802_3_PERMANENT_ADDRESS);
+  if (!request(sc, msg, n, reply, &r) || r.info_length < 6)
+    goto done;
+  memcpy(mac, r.info, 6);
+  n = rndis_set(msg, CTL_BYTES, 3, OID_GEN_CURRENT_PACKET_FILTER, &filter, 4);
+  if (!request(sc, msg, n, reply, &r))
+    goto done;
+
+  if (usbd_open_pipe(sc->data, in->address, &sc->rx) != USBD_NORMAL_COMPLETION ||
+      usbd_open_pipe(sc->data, out->address, &sc->tx) != USBD_NORMAL_COMPLETION)
+    goto done;
+  sc->tx_max_packet = out->max_packet & 0x7FFu;
+  for (unsigned i = 0; i < RX_XFERS; i++)
+    sc->rxx[i] = usbd_alloc_xfer(dev, sc->rx_bytes);
+  for (unsigned i = 0; i < TX_XFERS; i++)
+    if ((sc->txx[i] = usbd_alloc_xfer(dev, TX_BYTES)) == NULL)
+      sc->tx_busy[i] = 1;
+  sc->ctl->driver = sc->data->driver = &rndis_driver;
+  sc->ctl->softc = sc->data->softc = sc;
+  snprintf(line, sizeof line, "rndis: device %u is RNDIS (control interface %u, data %u), "
+           "transfers of up to %u bytes", dev->address, iface->idesc->number,
+           sc->data->idesc->number, sc->rx_bytes);
+  usb_say(line);
+  sc->dev = ether_attach(&rndis_backend, sc, dev, mac, "RNDIS (USB tethering)");
+  ok = true;
+  if (sc->dev == NULL)
+    goto done;
+  ether_link(sc->dev, true, 0, ETHER_DUPLEX_UNKNOWN);
+  for (unsigned i = 0; i < RX_XFERS; i++)
+    if (sc->rxx[i] != NULL) {
+      usbd_setup_xfer(sc->rxx[i], sc->rx, sc, sc->rx_bytes, USBD_SHORT_XFER_OK, 0, rx_done);
+      (void)usbd_transfer(sc->rxx[i]);
+    }
+  mobile_tethering(sc->dev, "RNDIS", dev->product[0] != 0 ? dev->product : "USB tethering");
+
+done:
+  free(msg);
+  free(reply);
+  if (!ok)
+    free(sc);
+  return ok;
+}
+
+static void rndis_detach(usbd_device_t *dev, void *softc)
+{
+  rndis_t *sc = softc;
+
+  (void)dev;
+  if (sc == NULL || sc->dev == NULL)
+    return;
+  mobile_tether_gone(sc->dev);
+  ether_detach(sc->dev);
+  sc->dev = NULL;
+}
+
+const usbd_driver_t rndis_driver = { "rndis", NULL, NULL, rndis_match, rndis_attach, rndis_detach };

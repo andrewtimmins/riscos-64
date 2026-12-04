@@ -26,7 +26,7 @@ KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module if arp route ip cksum icmp igmp udp tcp socket commands inetstat \
-            ip6 icmp6 nd6 firewall
+            ip6 icmp6 nd6 firewall nat
 OBJECTS  := $(OBJ)/InetHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc

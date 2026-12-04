@@ -76,6 +76,8 @@ int           route_add(uint32_t d, uint32_t m, uint32_t g, unsigned f)
 { (void)d; (void)m; (void)g; (void)f; return 0; }
 int           route_delete(uint32_t d, uint32_t m) { (void)d; (void)m; return 0; }
 void          route_if_changed(ifnet_t *ifp) { (void)ifp; }
+int           route_add_if(uint32_t d, uint32_t m, ifnet_t *i, unsigned f)
+{ (void)d; (void)m; (void)i; (void)f; return 0; }
 uint32_t      ip_source_for(uint32_t dst) { (void)dst; return loif->addr; }
 bool          igmp_member(const struct ifnet *ifp, uint32_t g) { (void)ifp; (void)g; return false; }
 int           igmp_join(struct socket *so, uint32_t g, uint32_t i) { (void)so; (void)g; (void)i; return 0; }
