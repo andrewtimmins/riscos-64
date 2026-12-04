@@ -75,7 +75,7 @@ $(WORK)/inc/themefiles.h: h/themefiles
 # The pages made in the Network page's manner (h.uipage: c.uikit, c.uipage)
 # and their own headers.
 UI_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/jobpage.h $(WORK)/inc/firepage.h $(WORK)/inc/deskpage.h \
-              $(WORK)/inc/filerpage.h $(WORK)/inc/pinpage.h
+              $(WORK)/inc/filerpage.h $(WORK)/inc/pinpage.h $(WORK)/inc/themepage.h
 UI_OBJS    := $(OBJ)/uikit.o $(OBJ)/uipage.o
 
 $(WORK)/inc/uipage.h: h/uipage
@@ -83,6 +83,10 @@ $(WORK)/inc/uipage.h: h/uipage
 	cp $< $@
 
 $(WORK)/inc/pinpage.h: h/pinpage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/themepage.h: h/themepage
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
@@ -345,8 +349,9 @@ $(eval $(call page,PinSetup,pinsetup,PinSetup))
 # test.themetest; Doc.Plans.ModernTheme 3.5), published as !ThmeSetup in
 # 5.30 Theme's place on 8.00 as the Windows page takes Windows', with 5.30
 # Theme's own icon, co_theme (copied in iconsdone), and the accent
-# swatches (mkicons' th_acc*) in its Sprites.
-EXTRA_ThemeSetup := $(OBJ)/themefiles.o $(OBJ)/uicards.o $(UI_OBJS)
+# swatches (mkicons' tha*, 32 bits with alpha) in its Sprites; laid out by
+# c.themelayout (h.themepage), opened inside Configure's window.
+EXTRA_ThemeSetup := $(OBJ)/themefiles.o $(OBJ)/themelayout.o $(UI_OBJS)
 $(eval $(call page,ThemeSetup,themesetup,ThmeSetup))
 
 # The kernel's *TryBoot, which !BootLoader loads if it is not there.
