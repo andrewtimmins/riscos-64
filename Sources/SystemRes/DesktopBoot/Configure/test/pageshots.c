@@ -642,6 +642,7 @@ static void pinboard(void)
 /* --- Theme ---------------------------------------------------------------------- */
 
 static int tp_layout_v(const void *m) { return tp_layout(m); }
+static int tp_dialogue_v(const void *m) { return tp_dialogue(m); }
 
 static void theme(void)
 {
@@ -661,13 +662,18 @@ static void theme(void)
   snprintf(m.page.picture, sizeof m.page.picture, "Pastel");
   shot("theme-modern", TP_WIDTH, NULL, tp_layout_v, &m);
   CHECK(showed("Modern dark") && showed("Title bar buttons") && showed("RISC OS (both sides)") &&
-        showed("Translucent menus and icon bar") &&
-        showed("BootResources:!ThemeDefs.Themes.Modern.Pastel"));
+        showed("Translucent menus and icon bar") && showed("Pastel"));
   m.page.dark = true;
   m.page.arrows = true;
   m.page.buttons = THEME_BUTTONS_RIGHT;
   shot("theme-dark", TP_WIDTH, NULL, tp_layout_v, &m);
-  CHECK(showed("BootResources:!ThemeDefs.Themes.ModernDark.Pastel") && showed("All on the right"));
+  CHECK(showed("Pastel") && showed("All on the right"));
+  snprintf(m.page.picture, sizeof m.page.picture, "ADFS::HardDisc.$.Pictures.Dune");
+  shot("theme-own-picture", TP_WIDTH, NULL, tp_layout_v, &m);
+  CHECK(showed("Dune"));
+  snprintf(m.ed_path, sizeof m.ed_path, "ADFS::HardDisc.$.Pictures.Dune");
+  shot("theme-picture-dialogue", TP_DWIDTH, NULL, tp_dialogue_v, &m);
+  CHECK(showed("drag a sprite or JPEG"));
   m.page.modern = false;
   shot("theme-classic", TP_WIDTH, NULL, tp_layout_v, &m);
   CHECK(showed("Sovereign") && showed("3D window borders") && !showed("Title bar buttons"));
