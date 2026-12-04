@@ -33,13 +33,14 @@ SOURCES  := module sdio sdiodw chip bcdc scan join dci known networks watch
 # The host supplicant, Networking.Supplicant: no Broadcom's, compiled in as
 # any Wi-Fi driver may (its h files linked into work/inc with the rest).
 SUPP     := ../Supplicant
-SUPP_SOURCES := supplicant wpacrypto p256 sae
+SUPP_SOURCES := supplicant wpacrypto p256 sae eap eaptls mschapv2
+MBEDTLS  := ../../Lib/mbedTLS
 OBJECTS  := $(OBJ)/WiFiHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(addprefix $(OBJ)/supp-,$(addsuffix .o,$(SUPP_SOURCES))) $(OBJ)/resources.s.o
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -Ih -I$(KERNELLIB)/$(WORK)/inc
 
-LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
+LIBRARIES := $(MBEDTLS)/$(WORK)/libmbedtls.a $(KERNELLIB)/$(WORK)/libkernellib.a
 
 .PHONY: all headers libraries tools clean test FORCE
 .SECONDARY:
@@ -71,8 +72,11 @@ $(OBJ)/WiFiHdr.o: $(OBJ)/WiFiHdr.s
 $(OBJ)/%.o: c/% h/wifi h/known $(OBJ)/WiFiHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# The Supplicant's EAP (c.eaptls) is on mbedTLS, AcornSSL's library with its
+# configuration.
 $(OBJ)/supp-%.o: $(SUPP)/c/% $(wildcard $(SUPP)/h/*) $(OBJ)/WiFiHdr.h | libraries headers
-	$(CC) $(CFLAGS) -x c -c -o $@ $<
+	$(CC) $(CFLAGS) -I$(MBEDTLS)/riscos64 -I$(MBEDTLS)/upstream/include \
+	      -DMBEDTLS_USER_CONFIG_FILE='"riscos64_config.h"' -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
 $(OBJ)/sdk/%.o: c/% h/known $(SDK_LIBC) | headers

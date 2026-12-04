@@ -63,8 +63,8 @@ work/mschaptest: mschaptest.c $(SRC)/c/mschapv2 $(SRC)/c/wpacrypto $(KERNELLIB)/
 work/eaptest: eaptest.c $(EAP_SRC) $(wildcard $(SRC)/h/*) work/libmbedtls.a | links
 	$(CC) $(CFLAGS) -D_DEFAULT_SOURCE -I$(MBEDTLS)/include -o $@ eaptest.c -x c $(EAP_SRC) -x none work/libmbedtls.a
 
-work/supptest: supptest.c $(SRC)/c/supplicant $(SRC)/c/sae $(SRC)/c/p256 $(SRC)/c/wpacrypto $(wildcard $(SRC)/h/*) | links
-	$(CC) $(CFLAGS) -o $@ supptest.c -x c $(SRC)/c/supplicant $(SRC)/c/sae $(SRC)/c/p256 $(SRC)/c/wpacrypto -x none
+work/supptest: supptest.c $(SRC)/c/supplicant $(SRC)/c/sae $(SRC)/c/p256 $(EAP_SRC) $(wildcard $(SRC)/h/*) work/libmbedtls.a | links
+	$(CC) $(CFLAGS) -I$(MBEDTLS)/include -o $@ supptest.c -x c $(SRC)/c/supplicant $(SRC)/c/sae $(SRC)/c/p256 $(EAP_SRC) -x none work/libmbedtls.a
 
 work/saetest: saetest.c $(SRC)/c/sae $(SRC)/c/p256 $(SRC)/c/wpacrypto $(wildcard $(SRC)/h/*) | links
 	$(CC) $(CFLAGS) -o $@ saetest.c -x c $(SRC)/c/sae $(SRC)/c/p256 $(SRC)/c/wpacrypto -x none

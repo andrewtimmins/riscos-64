@@ -503,6 +503,87 @@ static void test_rsne(void)
   check(supp_rsne(&r, true, false, &akm, own) == 0, "SAE without PMF is never offered");
 }
 
+/* WPA2/WPA3-Enterprise: the RSN element for AKMs 1 and 5, and the 802.1X
+ * glue (EAPOL-Start, EAP-Packet to c.eap and back, no 4-way before EAP
+ * succeeds, no success without a finished method).  The EAP methods
+ * themselves are eaptest's, against FreeRADIUS. */
+static void test_8021x(void)
+{
+  static const uint8_t ent[] = { 48, 20, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC,
+                                 4, 1, 0, 0x00, 0x0F, 0xAC, 1, 0, 0 };
+  static const uint8_t ent_pmf[] = { 48, 24, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC,
+                                     4, 2, 0, 0x00, 0x0F, 0xAC, 1, 0x00, 0x0F, 0xAC, 5, 0x80, 0 };
+  supp_rsn_t   r;
+  supp_t       s;
+  uint8_t      own[40], f[64];
+  unsigned     akm = 0, before;
+  size_t       n;
+  eap_config_t cfg;
+
+  check(supp_parse_rsne(ent, sizeof ent, &r) && supp_is_8021x(&r), "a WPA2-Enterprise AP is 802.1X");
+  check(supp_rsne(&r, true, true, &akm, own) == 0, "it offers no PSK or SAE");
+  check(supp_rsne_8021x(&r, false, &akm, own) == 22 && akm == SUPP_AKM_8021X && own[19] == 1,
+        "our element for it: AKM 1");
+  check(supp_parse_rsne(ent_pmf, sizeof ent_pmf, &r) && supp_is_8021x(&r),
+        "a WPA2/WPA3-Enterprise AP (AKMs 1 and 5, MFPC) parses");
+  check(supp_rsne_8021x(&r, true, &akm, own) != 0 && akm == SUPP_AKM_8021X_SHA256 &&
+        (own[20] & SUPP_MFPC) != 0, "with PMF: AKM 5 and MFPC");
+  check(supp_rsne_8021x(&r, false, &akm, own) != 0 && akm == SUPP_AKM_8021X,
+        "without PMF: AKM 1");
+  supp_parse_rsne(AP_RSNE_PSK, sizeof AP_RSNE_PSK, &r);
+  check(!supp_is_8021x(&r) && supp_rsne_8021x(&r, true, &akm, own) == 0,
+        "a PSK AP is not 802.1X");
+
+  memset(&cfg, 0, sizeof cfg);
+  cfg.method = EAP_TYPE_PEAP;
+  strcpy(cfg.identity, "alice");
+  strcpy(cfg.anonymous, "anonymous@example.ac.uk");
+  strcpy(cfg.password, "correct horse");
+  supp_parse_rsne(ent, sizeof ent, &r);
+  n = supp_rsne_8021x(&r, false, &akm, own);
+  memset(&out, 0, sizeof out);
+  supp_init(&s, &drv_sae);
+  check(supp_start_8021x(&s, STA, AP, akm, own, n, ent, sizeof ent, &cfg) && out.sent == 1 &&
+        out.frame[1] == 1 && out.len == 4, "802.1X: EAPOL-Start sent");
+  /* EAP-Request/Identity, in EAPOL (version 2, type 0). */
+  memcpy(f, (const uint8_t[]){ 2, 0, 0, 5, 1, 7, 0, 5, 1 }, 9);
+  supp_receive(&s, AP, f, 9);
+  check(out.sent == 2 && out.frame[1] == 0 && out.frame[4] == 2 && out.frame[5] == 7 &&
+        out.frame[8] == 1 && out.len == 9 + strlen(cfg.anonymous) &&
+        memcmp(out.frame + 9, cfg.anonymous, strlen(cfg.anonymous)) == 0,
+        "802.1X: the Identity request answered with the anonymous identity");
+  before = out.sent;
+  {
+    uint8_t key[99];
+    memset(key, 0, sizeof key);
+    key[0] = 2; key[1] = 3; key[3] = 95; key[4] = 2; key[5] = 0x00; key[6] = 0x8A;
+    supp_receive(&s, AP, key, sizeof key);
+  }
+  check(out.sent == before && !out.done, "802.1X: a key frame before EAP has finished is ignored");
+  memcpy(f, (const uint8_t[]){ 2, 0, 0, 4, 3, 8, 0, 4 }, 8);       /* EAP-Success, too soon */
+  supp_receive(&s, AP, f, 8);
+  check(out.done && !out.ok && strstr(out.why, "before the login finished") != NULL,
+        "802.1X: EAP-Success before any method finished is a failure, not a join");
+  supp_stop(&s);
+
+  memset(&out, 0, sizeof out);
+  supp_init(&s, &drv_sae);
+  supp_start_8021x(&s, STA, AP, akm, own, n, ent, sizeof ent, &cfg);
+  memcpy(f, (const uint8_t[]){ 2, 0, 0, 4, 4, 1, 0, 4 }, 8);       /* EAP-Failure */
+  supp_receive(&s, AP, f, 8);
+  check(out.done && !out.ok && strstr(out.why, "refused") != NULL,
+        "802.1X: EAP-Failure fails the join, saying the server refused");
+  supp_stop(&s);
+
+  cfg.password[0] = 0;
+  memset(&out, 0, sizeof out);
+  supp_init(&s, &drv_sae);
+  check(!supp_start_8021x(&s, STA, AP, akm, own, n, ent, sizeof ent, &cfg) && out.done &&
+        !out.ok && strstr(out.why, "password") != NULL,
+        "802.1X: no password: refused before anything is sent, saying so");
+  supp_stop(&s);
+}
+
 /* WPA3: SAE through the supplicant against an AP of c.sae's own, then the
  * 4-way with AKM 8 on the PMK both made. */
 static void test_sae(bool h2e, bool wrong)
@@ -593,6 +674,7 @@ int main(int argc, char **argv)
     supp_receive(&s, AP, f, len);
     check(out.sent == 0 && out.done && !out.ok, "no random source: no message 2, the join fails");
   }
+  test_8021x();
   test_sae(false, false);
   test_sae(true, false);
   test_sae(true, true);
