@@ -257,6 +257,51 @@ static void permissions(void)
   check(!known_is_admin(ids, 2, 38), "admin: the real group does not count");
 }
 
+/* Enterprise networks: the settings kept beside the list, in their own
+ * file, through a round trip; flags changes keep KNOWN_EAP; a PSK
+ * remembered over one clears its settings. */
+static void enterprise(void)
+{
+  static known_list_t l, back;
+  static char         text[8192], eap[8192];
+  static const uint8_t pmk[32] = { 1 };
+  bool                small;
+  size_t              n, e;
+
+  known_init(&l);
+  check(known_remember(&l, "Home", pmk, 1000, KNOWN_AUTO) == 0, "eap: a PSK network first");
+  check(known_remember_eap(&l, "eduroam", "Method PEAP\nIdentity alice@uni.ac.uk\nNTHash "
+                           "8846f7eaee8fb117ad06bdd830b7586c\n", 1001, KNOWN_AUTO) == 1 &&
+        l.net[1].flags == (KNOWN_AUTO | KNOWN_EAP), "eap: an Enterprise network, flags 3");
+  check(known_set_flags(&l, "eduroam", 0) && l.net[1].flags == KNOWN_EAP,
+        "eap: auto-join off keeps KNOWN_EAP");
+  n = known_text(&l, text, sizeof text);
+  e = known_eap_text(&l, eap, sizeof eap, &small);
+  check(n != 0 && e != 0 && !small && strstr(eap, "Network eduroam\nMethod PEAP\n") == eap &&
+        strstr(eap, "End\n") != NULL && strstr(eap, "Home") == NULL,
+        "eap: the Enterprise file has the one block");
+  known_init(&back);
+  check(known_parse(&back, text, n, false) == 2 && known_parse_eap(&back, eap, e) == 1,
+        "eap: both files read back");
+  check(strcmp(back.net[1].eap, l.net[1].eap) == 0 && back.net[1].flags == KNOWN_EAP &&
+        back.net[0].eap[0] == 0, "eap: the settings come back as they were");
+  check(known_eap_text(&l, eap, 20, &small) == 0 && small, "eap: too small a buffer says so");
+  check(known_remember(&l, "eduroam", pmk, 1001, KNOWN_AUTO) == 1 && l.net[1].eap[0] == 0 &&
+        l.net[1].flags == KNOWN_AUTO, "eap: a PSK remembered over it clears the settings");
+  {
+    char big[KNOWN_EAP_MAX + 10];
+    memset(big, 'x', sizeof big - 1);
+    big[sizeof big - 1] = 0;
+    check(known_remember_eap(&l, "Big", big, 0, 0) == -3, "eap: settings too long refused");
+  }
+  /* A block for a network that is not KNOWN_EAP is skipped. */
+  known_init(&back);
+  (void)known_parse(&back, text, n, false);
+  back.net[1].flags = 0;
+  check(known_parse_eap(&back, "Network eduroam\nMethod TLS\nEnd\n", 32) == 0 &&
+        back.net[1].eap[0] == 0, "eap: a block for a PSK network is skipped");
+}
+
 int main(void)
 {
   old_format();
@@ -266,6 +311,7 @@ int main(void)
   changes();
   settings();
   permissions();
+  enterprise();
   printf("knowntest: %d checks, %d failed\n", checks, failed);
   return failed != 0;
 }

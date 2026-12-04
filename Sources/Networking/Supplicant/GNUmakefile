@@ -13,10 +13,12 @@
 # limitations under the License.
 #
 # Supplicant: the WPA2/WPA3 key handshakes for any Wi-Fi driver whose chip
-# leaves them to the host (h.supplicant says how a driver uses it).  No
-# chip, bus or RISC OS calls: a driver module compiles c/* in (as
-# Networking.WiFi does), or links work/libsupplicant.a, built for modules
-# (Tools.mk.aarch64 PRIVILEGED_CFLAGS).
+# leaves them to the host (h.supplicant says how a driver uses it), and
+# 802.1X/EAP for Enterprise networks (h.eap: PEAP, TTLS, EAP-TLS on
+# mbedTLS, Sources.Lib.mbedTLS, which a driver links too; MD4 is
+# KernelLib's c.ntlm).  No chip, bus or RISC OS calls: a driver module
+# compiles c/* in (as Networking.WiFi does), or links work/libsupplicant.a,
+# built for modules (Tools.mk.aarch64 PRIVILEGED_CFLAGS).
 #
 #   gmake          build work/libsupplicant.a
 #   gmake test     the host tests (test/)
@@ -27,9 +29,12 @@ include ../../../Tools/mk/aarch64.mk
 KERNELLIB := ../../Lib/KernelLib
 WORK      := work
 OBJ       := $(WORK)/o
-SOURCES   := wpacrypto supplicant p256 sae
+MBEDTLS   := ../../Lib/mbedTLS
+SOURCES   := wpacrypto supplicant p256 sae eap eaptls mschapv2
 OBJECTS   := $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
-CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
+CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc \
+             -I$(MBEDTLS)/riscos64 -I$(MBEDTLS)/upstream/include \
+             -DMBEDTLS_USER_CONFIG_FILE='"riscos64_config.h"'
 
 .PHONY: all headers test clean
 

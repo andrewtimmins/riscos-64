@@ -1,0 +1,851 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The EAP peer (h.eap), written from the documents:
+ *
+ *   RFC 3748   EAP: packets, Identity, Notification, Nak, duplicates (4.1)
+ *   RFC 5216   EAP-TLS: the flags (L 0x80, M 0x40, S 0x20), fragments and
+ *              their acknowledgements (2.1.5), the MSK (2.3: TLS-PRF-128
+ *              "client EAP encryption", the first 64 bytes)
+ *   [MS-PEAP]  PEAP v0: the low three flag bits are the version; inside
+ *              the tunnel EAP packets go without their header (2.2.2.1,
+ *              "compression"), except Extensions (type 33) packets; the
+ *              Result TLV (2.2.8.1, type 3, status 1 success, 2 failure)
+ *              answered in kind; the MSK as EAP-TLS's (no crypto binding:
+ *              a server that asks for it is told so in the log)
+ *   RFC 5281   EAP-TTLS v0: AVPs (10.1: code, flags V 0x80 M 0x40, a
+ *              24-bit length without the padding, the vendor, the data,
+ *              padded to 4); PAP's User-Name and User-Password (11.2.5),
+ *              MSCHAPv2's challenge from TLS-PRF "ttls challenge" (17
+ *              bytes: 16 of challenge and the identifier, 11.2.4), the
+ *              MSK from "ttls keying material" (8)
+ *   RFC 2759, draft-kamath-pppext-eap-mschapv2  EAP-MSCHAPv2's opcodes
+ *              (Challenge 1, Response 2, Success 3, Failure 4) and their
+ *              layout (c.mschapv2 does the arithmetic)
+ *   RFC 2548   the Microsoft vendor (311) AVPs TTLS carries:
+ *              MS-CHAP-Challenge 11, MS-CHAP2-Response 25,
+ *              MS-CHAP2-Success 26, MS-CHAP-Error 2 */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "stdio.h"
+
+#include "eap.h"
+#include "eaptls.h"
+#include "mschapv2.h"
+#include "wpacrypto.h"
+
+#define F_LENGTH  0x80u
+#define F_MORE    0x40u
+#define F_START   0x20u
+#define F_VERSION 0x07u
+
+#define FRAG      1000u                 /* TLS bytes in one packet we send */
+#define PKT_MAX   (FRAG + 16u)
+#define REASM_MAX (64u * 1024u)
+
+#define MS_VENDOR 311u
+
+struct eap_peer {
+  eap_config_t cfg;                     /* its certificate pointers to our own copies */
+  uint8_t     *copies[3];               /* the CA, certificate and key */
+  eap_io_t     io;
+  int          state;
+  unsigned     method;                  /* running: EAP_TYPE_TLS, _PEAP, _TTLS or 0 */
+  eaptls_t    *tls;
+  uint8_t      id;                      /* the request being answered */
+  /* the server's fragments, gathered */
+  uint8_t     *in;
+  size_t       in_len, in_total;
+  /* what we send, in fragments */
+  uint8_t     *out;
+  size_t       out_len, out_at;
+  /* the last response, for a repeated request */
+  bool         have_last;
+  uint8_t      last_id, last_type;
+  uint8_t      last[PKT_MAX];
+  size_t       last_len;
+  /* the methods' state */
+  bool         ok_to_succeed;           /* the method has finished well */
+  bool         ttls_sent;
+  bool         have_hash;
+  uint8_t      nt_hash[16];
+  uint8_t      ms_auth[16], ms_peer[16], ms_resp[24];
+  bool         ms_answered, ms_verified;
+  uint8_t      msk[64];
+  char         why[200];
+};
+
+static void say(eap_peer_t *p, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+#include <stdarg.h>
+static void say(eap_peer_t *p, const char *fmt, ...)
+{
+  char    line[200];
+  va_list ap;
+  if (p->io.log == NULL)
+    return;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  p->io.log(p->io.ctx, line);
+}
+
+static uint16_t be16(const uint8_t *q) { return (uint16_t)(q[0] << 8 | q[1]); }
+static uint32_t be24(const uint8_t *q) { return (uint32_t)q[0] << 16 | (uint32_t)q[1] << 8 | q[2]; }
+static uint32_t be32(const uint8_t *q) { return (uint32_t)q[0] << 24 | be24(q + 1); }
+static void put16(uint8_t *q, unsigned v) { q[0] = (uint8_t)(v >> 8); q[1] = (uint8_t)v; }
+static void put32(uint8_t *q, uint32_t v)
+{
+  q[0] = (uint8_t)(v >> 24); q[1] = (uint8_t)(v >> 16); q[2] = (uint8_t)(v >> 8); q[3] = (uint8_t)v;
+}
+
+static const char *method_name(unsigned m)
+{
+  return m == EAP_TYPE_PEAP ? "PEAP" : m == EAP_TYPE_TTLS ? "TTLS" : m == EAP_TYPE_TLS ? "EAP-TLS" :
+         "?";
+}
+
+static void fail(eap_peer_t *p, const char *why)
+{
+  if (p->state != EAP_GOING)
+    return;
+  p->state = EAP_FAILED;
+  if (p->why[0] == 0)
+    snprintf(p->why, sizeof p->why, "%s", why);
+  say(p, "eap: failed: %s", p->why);
+}
+
+/* A Response: code 2, the request's identifier, type and data. */
+static void respond(eap_peer_t *p, unsigned type, const uint8_t *data, size_t n)
+{
+  uint8_t pkt[PKT_MAX];
+  if (n + 5 > sizeof pkt)
+    return;
+  pkt[0] = EAP_CODE_RESPONSE;
+  pkt[1] = p->id;
+  put16(pkt + 2, (unsigned)(n + 5));
+  pkt[4] = (uint8_t)type;
+  if (n != 0)
+    memcpy(pkt + 5, data, n);
+  memcpy(p->last, pkt, n + 5);
+  p->last_len = n + 5;
+  p->last_id = p->id;
+  p->last_type = (uint8_t)type;
+  p->have_last = true;
+  if (p->io.send(p->io.ctx, pkt, n + 5) != 0)
+    say(p, "eap: a response could not be sent");
+}
+
+/* --- the TLS methods' framing (RFC 5216 2.1.5, 3.1) -------------------------------- */
+
+static uint8_t version_bits(const eap_peer_t *p)
+{
+  (void)p;
+  return 0;                             /* PEAP v0, TTLS v0: our only versions */
+}
+
+static void send_fragment(eap_peer_t *p)
+{
+  uint8_t d[FRAG + 5];
+  size_t  left = p->out_len - p->out_at, n = left > FRAG ? FRAG : left, at = 1;
+
+  d[0] = version_bits(p);
+  if (p->out_at == 0 && left > FRAG) {
+    d[0] |= F_LENGTH;
+    put32(d + 1, (uint32_t)p->out_len);
+    at = 5;
+  }
+  if (left > FRAG)
+    d[0] |= F_MORE;
+  memcpy(d + at, p->out + p->out_at, n);
+  p->out_at += n;
+  respond(p, p->method, d, at + n);
+  if (p->out_at == p->out_len) {
+    free(p->out);
+    p->out = NULL;
+    p->out_len = p->out_at = 0;
+  }
+}
+
+/* Whatever TLS has for the server, or an acknowledgement if nothing. */
+static void send_tls(eap_peer_t *p)
+{
+  size_t n = eaptls_pending(p->tls);
+  if (n == 0) {
+    uint8_t f = version_bits(p);
+    respond(p, p->method, &f, 1);
+    return;
+  }
+  free(p->out);
+  if ((p->out = malloc(n)) == NULL) {
+    fail(p, "no memory");
+    return;
+  }
+  p->out_len = eaptls_take(p->tls, p->out, n);
+  p->out_at = 0;
+  send_fragment(p);
+}
+
+/* --- MSCHAPv2 (PEAP's inner EAP method; TTLS's through AVPs) ----------------------- */
+
+static const char *ms_error(const uint8_t *m, size_t n)
+{
+  /* "E=691 R=0 C=... V=3 M=..." (RFC 2759 6) */
+  if (n >= 5 && m[0] == 'E' && m[1] == '=') {
+    if (memcmp(m + 2, "691", 3) == 0) return "the server refused the identity or password";
+    if (memcmp(m + 2, "648", 3) == 0) return "the password has expired: change it elsewhere";
+    if (memcmp(m + 2, "647", 3) == 0) return "the account is disabled";
+    if (memcmp(m + 2, "649", 3) == 0) return "the account may not log in at this time";
+    if (memcmp(m + 2, "646", 3) == 0) return "the account may not log in at this time";
+  }
+  return "the server refused the login (MSCHAPv2)";
+}
+
+/* An EAP-MSCHAPv2 request (from its OpCode) to its response's data (from
+ * its OpCode), in out; the length, 0 for none. */
+static size_t mschapv2(eap_peer_t *p, const uint8_t *d, size_t n, uint8_t *out)
+{
+  if (n < 4)
+    return 0;
+  switch (d[0]) {
+  case 1: {                                     /* Challenge */
+    size_t ulen = strlen(p->cfg.identity);
+    if (n < 5 + 16 || d[4] != 16) {
+      fail(p, "the server's MSCHAPv2 challenge is not 16 bytes");
+      return 0;
+    }
+    if (!p->have_hash) {
+      fail(p, "no password");
+      return 0;
+    }
+    memcpy(p->ms_auth, d + 5, 16);
+    if (!p->io.random(p->io.ctx, p->ms_peer, 16)) {
+      fail(p, "no random source");
+      return 0;
+    }
+    ms_nt_response(p->ms_auth, p->ms_peer, p->cfg.identity, p->nt_hash, p->ms_resp);
+    out[0] = 2;                                 /* Response */
+    out[1] = d[1];                              /* MS-CHAPv2-ID */
+    put16(out + 2, (unsigned)(4 + 1 + 49 + ulen));
+    out[4] = 49;                                /* Value-Size */
+    memcpy(out + 5, p->ms_peer, 16);
+    memset(out + 21, 0, 8);
+    memcpy(out + 29, p->ms_resp, 24);
+    out[53] = 0;                                /* Flags */
+    memcpy(out + 54, p->cfg.identity, ulen);
+    p->ms_answered = true;
+    say(p, "eap: MSCHAPv2 challenge answered for %s", p->cfg.identity);
+    return 54 + ulen;
+  }
+  case 3:                                       /* Success: "S=<40 hex> M=..." */
+    if (!p->ms_answered ||
+        !ms_auth_check(p->nt_hash, p->ms_resp, p->ms_peer, p->ms_auth, p->cfg.identity,
+                       (const char *)d + 4, n - 4)) {
+      fail(p, "the server did not prove it knows the password (MSCHAPv2): not this network's server?");
+      return 0;
+    }
+    p->ms_verified = true;
+    say(p, "eap: MSCHAPv2: the server's response checks");
+    out[0] = 3;
+    return 1;
+  case 4:                                       /* Failure */
+    snprintf(p->why, sizeof p->why, "%s", ms_error(d + 4, n - 4));
+    say(p, "eap: MSCHAPv2 failure: %.*s", (int)(n - 4 > 60 ? 60 : n - 4), (const char *)d + 4);
+    out[0] = 4;
+    return 1;
+  }
+  return 0;
+}
+
+/* --- PEAP inside the tunnel ([MS-PEAP] 2.2, 3.2.5) --------------------------------- */
+
+static void tunnel_send(eap_peer_t *p, const uint8_t *d, size_t n)
+{
+  if (!eaptls_write(p->tls, d, n))
+    fail(p, eaptls_why(p->tls));
+}
+
+static void peap_tlv(eap_peer_t *p, uint8_t id, const uint8_t *d, size_t n)
+{
+  unsigned result = 0;
+  bool     binding = false;
+  uint8_t  r[11];
+
+  for (size_t at = 0; at + 4 <= n;) {
+    unsigned type = be16(d + at) & 0x3FFFu, len = be16(d + at + 2);
+    if (at + 4 + len > n)
+      break;
+    if (type == 3 && len == 2)
+      result = be16(d + at + 4);
+    else if (type == 12)
+      binding = true;
+    at += 4 + len;
+  }
+  if (binding)
+    say(p, "eap: the server sent a Crypto-Binding TLV; not done here (answered without it)");
+  if (result == 1 && !p->ms_verified) {
+    say(p, "eap: the server says success before MSCHAPv2 finished: answering failure");
+    result = 2;
+  }
+  r[0] = EAP_CODE_RESPONSE;
+  r[1] = id;
+  put16(r + 2, 11);
+  r[4] = EAP_TYPE_TLV;
+  put16(r + 5, 0x8003);                         /* Result, mandatory */
+  put16(r + 7, 2);
+  put16(r + 9, result == 1 ? 1 : 2);
+  tunnel_send(p, r, sizeof r);
+  if (result == 1) {
+    p->ok_to_succeed = true;
+    say(p, "eap: PEAP result: success");
+  } else if (p->why[0] == 0) {
+    /* FreeRADIUS (mschap send_error = no, its default) sends no MSCHAPv2
+     * Failure: a failed Result after our answer is the password's. */
+    snprintf(p->why, sizeof p->why, "%s", p->ms_answered ?
+             "the server refused the identity or password" : "the server refused the login");
+  }
+}
+
+static void peap_inner(eap_peer_t *p, const uint8_t *d, size_t n)
+{
+  uint8_t        full[2048], out[PKT_MAX];
+  const uint8_t *e;
+  size_t         m, olen;
+
+  /* A whole packet only for Extensions (type 33); otherwise the type and
+   * data, its header implied (the outer identifier). */
+  if (n >= 5 && d[0] >= 1 && d[0] <= 4 && be16(d + 2) == n && d[4] == EAP_TYPE_TLV) {
+    e = d;
+    m = n;
+  } else {
+    if (n + 4 > sizeof full || n == 0)
+      return;
+    full[0] = EAP_CODE_REQUEST;
+    full[1] = p->id;
+    put16(full + 2, (unsigned)(n + 4));
+    memcpy(full + 4, d, n);
+    e = full;
+    m = n + 4;
+  }
+  if (e[0] != EAP_CODE_REQUEST || m < 5)
+    return;
+  switch (e[4]) {
+  case EAP_TYPE_IDENTITY:
+    say(p, "eap: PEAP: the inner identity %s", p->cfg.identity);
+    out[0] = EAP_TYPE_IDENTITY;
+    olen = strlen(p->cfg.identity);
+    memcpy(out + 1, p->cfg.identity, olen);
+    tunnel_send(p, out, olen + 1);
+    break;
+  case EAP_TYPE_MSCHAPV2:
+    if (p->cfg.inner != EAP_INNER_MSCHAPV2)
+      goto nak;
+    out[0] = EAP_TYPE_MSCHAPV2;
+    if ((olen = mschapv2(p, e + 5, m - 5, out + 1)) != 0)
+      tunnel_send(p, out, olen + 1);
+    break;
+  case EAP_TYPE_TLV:
+    peap_tlv(p, e[1], e + 5, m - 5);
+    break;
+  default:
+  nak:
+    say(p, "eap: PEAP: the server asked for inner method %u: offering MSCHAPv2", e[4]);
+    out[0] = EAP_TYPE_NAK;
+    out[1] = EAP_TYPE_MSCHAPV2;
+    tunnel_send(p, out, 2);
+    break;
+  }
+}
+
+/* --- TTLS inside the tunnel (RFC 5281 10, 11) -------------------------------------- */
+
+static size_t avp(uint8_t *q, unsigned code, unsigned vendor, const void *data, size_t n)
+{
+  size_t h = vendor != 0 ? 12 : 8, len = h + n;
+  put32(q, code);
+  q[4] = (uint8_t)(0x40u | (vendor != 0 ? 0x80u : 0u));       /* M, and V */
+  q[5] = (uint8_t)(len >> 16);
+  q[6] = (uint8_t)(len >> 8);
+  q[7] = (uint8_t)len;
+  if (vendor != 0)
+    put32(q + 8, vendor);
+  memcpy(q + h, data, n);
+  while (len % 4 != 0)
+    q[len++] = 0;
+  return len;
+}
+
+static void ttls_start(eap_peer_t *p)
+{
+  uint8_t a[600];
+  size_t  n = 0, ulen = strlen(p->cfg.identity);
+
+  n += avp(a + n, 1, 0, p->cfg.identity, ulen);                 /* User-Name */
+  if (p->cfg.inner == EAP_INNER_PAP) {
+    uint8_t pw[EAP_TEXT + 16];
+    size_t  pl = strlen(p->cfg.password), padded = (pl + 15) / 16 * 16;
+    if (padded == 0)
+      padded = 16;
+    memset(pw, 0, sizeof pw);
+    memcpy(pw, p->cfg.password, pl);
+    n += avp(a + n, 2, 0, pw, padded);                          /* User-Password */
+    wpa_wipe(pw, sizeof pw);
+    p->ok_to_succeed = true;            /* PAP has no answer but Success or Failure */
+    say(p, "eap: TTLS: PAP for %s", p->cfg.identity);
+  } else {
+    uint8_t ch[17], r[50];
+    if (!eaptls_prf(p->tls, "ttls challenge", ch, sizeof ch) ||
+        !p->io.random(p->io.ctx, p->ms_peer, 16)) {
+      fail(p, "the TTLS challenge could not be made");
+      return;
+    }
+    if (!p->have_hash) {
+      fail(p, "no password");
+      return;
+    }
+    memcpy(p->ms_auth, ch, 16);
+    ms_nt_response(p->ms_auth, p->ms_peer, p->cfg.identity, p->nt_hash, p->ms_resp);
+    r[0] = ch[16];                      /* Ident */
+    r[1] = 0;                           /* Flags */
+    memcpy(r + 2, p->ms_peer, 16);
+    memset(r + 18, 0, 8);
+    memcpy(r + 26, p->ms_resp, 24);
+    n += avp(a + n, 11, MS_VENDOR, ch, 16);                     /* MS-CHAP-Challenge */
+    n += avp(a + n, 25, MS_VENDOR, r, sizeof r);                /* MS-CHAP2-Response */
+    p->ms_answered = true;
+    say(p, "eap: TTLS: MSCHAPv2 for %s", p->cfg.identity);
+  }
+  p->ttls_sent = true;
+  tunnel_send(p, a, n);
+  wpa_wipe(a, sizeof a);
+}
+
+static void ttls_inner(eap_peer_t *p, const uint8_t *d, size_t n)
+{
+  for (size_t at = 0; at + 8 <= n;) {
+    uint32_t code = be32(d + at), len = be24(d + at + 5), vendor = 0;
+    size_t   h = 8;
+    if (len < 8 || at + len > n)
+      break;
+    if (d[at + 4] & 0x80u) {
+      if (len < 12)
+        break;
+      vendor = be32(d + at + 8);
+      h = 12;
+    }
+    if (vendor == MS_VENDOR && code == 26 && len - h >= 43) {   /* MS-CHAP2-Success */
+      if (!p->ms_answered ||
+          !ms_auth_check(p->nt_hash, p->ms_resp, p->ms_peer, p->ms_auth, p->cfg.identity,
+                         (const char *)d + at + h + 1, len - h - 1)) {
+        fail(p, "the server did not prove it knows the password (MSCHAPv2): not this network's server?");
+        return;
+      }
+      p->ms_verified = true;
+      p->ok_to_succeed = true;
+      say(p, "eap: TTLS: MSCHAPv2: the server's response checks");
+    } else if (vendor == MS_VENDOR && code == 2 && len - h >= 2) {   /* MS-CHAP-Error */
+      snprintf(p->why, sizeof p->why, "%s", ms_error(d + at + h + 1, len - h - 1));
+    } else if (vendor == 0 && code == 18) {                     /* Reply-Message */
+      say(p, "eap: TTLS: the server says \"%.*s\"", (int)(len - h > 80 ? 80 : len - h),
+          (const char *)d + at + h);
+    }
+    at += (len + 3u) & ~3u;
+  }
+}
+
+/* --- a TLS method's request -------------------------------------------------------- */
+
+static void tls_progress(eap_peer_t *p)
+{
+  uint8_t buf[2048];
+  long    n;
+
+  if (!eaptls_done(p->tls)) {
+    int r = eaptls_handshake(p->tls);
+    if (r < 0) {
+      snprintf(p->why, sizeof p->why, "%s", eaptls_why(p->tls));
+      if (eaptls_pending(p->tls) != 0)
+        send_tls(p);                    /* the alert, so the server knows why */
+      fail(p, p->why);
+      return;
+    }
+    if (r == 1) {
+      say(p, "eap: %s: the TLS tunnel is up", method_name(p->method));
+      if (p->method == EAP_TYPE_TTLS)
+        ttls_start(p);
+      else if (p->method == EAP_TYPE_TLS)
+        p->ok_to_succeed = true;
+    }
+  }
+  while (p->state == EAP_GOING && eaptls_done(p->tls) &&
+         (n = eaptls_read(p->tls, buf, sizeof buf)) != 0) {
+    if (n < 0) {
+      fail(p, eaptls_why(p->tls));
+      return;
+    }
+    if (p->method == EAP_TYPE_PEAP)
+      peap_inner(p, buf, (size_t)n);
+    else if (p->method == EAP_TYPE_TTLS)
+      ttls_inner(p, buf, (size_t)n);
+  }
+  if (p->state == EAP_GOING)
+    send_tls(p);
+}
+
+static void tls_request(eap_peer_t *p, unsigned type, const uint8_t *d, size_t n)
+{
+  size_t at = 1;
+  if (n < 1)
+    return;
+  if (d[0] & F_START) {
+    char why[200];
+    eaptls_free(p->tls);
+    free(p->in);
+    free(p->out);
+    p->in = p->out = NULL;
+    p->in_len = p->in_total = p->out_len = p->out_at = 0;
+    p->ok_to_succeed = p->ttls_sent = p->ms_answered = p->ms_verified = false;
+    p->method = type;
+    if ((p->tls = eaptls_new(&p->cfg, type == EAP_TYPE_TLS, why, sizeof why)) == NULL) {
+      fail(p, why);
+      return;
+    }
+    say(p, "eap: %s starts (server version %u, ours 0)", method_name(type), d[0] & F_VERSION);
+    tls_progress(p);
+    return;
+  }
+  if (p->tls == NULL || type != p->method)
+    return;
+  /* An acknowledgement of our fragment: the next one. */
+  if (p->out != NULL && n == 1 && (d[0] & (F_LENGTH | F_MORE)) == 0) {
+    send_fragment(p);
+    return;
+  }
+  if (d[0] & F_LENGTH) {
+    if (n < 5)
+      return;
+    if (p->in_len == 0)
+      p->in_total = be32(d + 1);
+    at = 5;
+  }
+  if (n > at) {
+    uint8_t *q;
+    if (p->in_len + (n - at) > REASM_MAX || (q = realloc(p->in, p->in_len + (n - at))) == NULL) {
+      fail(p, "the server's TLS message is too long");
+      return;
+    }
+    p->in = q;
+    memcpy(p->in + p->in_len, d + at, n - at);
+    p->in_len += n - at;
+  }
+  if (d[0] & F_MORE) {
+    uint8_t f = version_bits(p);
+    respond(p, type, &f, 1);            /* more to come: acknowledged */
+    return;
+  }
+  if (p->in_total != 0 && p->in_total != p->in_len)
+    say(p, "eap: the server said %u bytes and sent %u", (unsigned)p->in_total, (unsigned)p->in_len);
+  if (!eaptls_put(p->tls, p->in, p->in_len)) {
+    fail(p, "no memory for the TLS tunnel");
+    return;
+  }
+  free(p->in);
+  p->in = NULL;
+  p->in_len = p->in_total = 0;
+  tls_progress(p);
+}
+
+/* --- the peer ---------------------------------------------------------------------- */
+
+eap_peer_t *eap_new(const eap_config_t *cfg, const eap_io_t *io, char *why, size_t wlen)
+{
+  eap_peer_t *p;
+
+  if (cfg->method != EAP_TYPE_PEAP && cfg->method != EAP_TYPE_TTLS && cfg->method != EAP_TYPE_TLS) {
+    snprintf(why, wlen, "the method must be PEAP, TTLS or TLS");
+    return NULL;
+  }
+  if (cfg->identity[0] == 0) {
+    snprintf(why, wlen, "an identity is needed");
+    return NULL;
+  }
+  if ((p = calloc(1, sizeof *p)) == NULL) {
+    snprintf(why, wlen, "no memory");
+    return NULL;
+  }
+  p->cfg = *cfg;
+  p->io = *io;
+  {
+    const uint8_t **ptr[3] = { &p->cfg.ca, &p->cfg.cert, &p->cfg.key };
+    size_t          len[3] = { cfg->ca_len, cfg->cert_len, cfg->key_len };
+    for (unsigned i = 0; i < 3; i++) {
+      if (*ptr[i] == NULL || len[i] == 0)
+        continue;
+      if ((p->copies[i] = malloc(len[i])) == NULL) {
+        snprintf(why, wlen, "no memory");
+        eap_free(p);
+        return NULL;
+      }
+      memcpy(p->copies[i], *ptr[i], len[i]);
+      *ptr[i] = p->copies[i];
+    }
+  }
+  if (cfg->method == EAP_TYPE_PEAP)
+    p->cfg.inner = EAP_INNER_MSCHAPV2;
+  if (cfg->method != EAP_TYPE_TLS) {
+    if (cfg->have_nt_hash) {
+      memcpy(p->nt_hash, cfg->nt_hash, 16);
+      p->have_hash = true;
+    } else if (cfg->password[0] != 0) {
+      p->have_hash = ms_nt_hash(cfg->password, p->nt_hash);
+    }
+    if (p->cfg.inner == EAP_INNER_PAP && cfg->password[0] == 0) {
+      snprintf(why, wlen, "PAP needs the password itself");
+      eap_free(p);
+      return NULL;
+    }
+    if (p->cfg.inner == EAP_INNER_MSCHAPV2 && !p->have_hash) {
+      snprintf(why, wlen, "a password is needed");
+      eap_free(p);
+      return NULL;
+    }
+  }
+  /* The certificates parsed now, so that a bad one fails here rather
+   * than at the network; each Start makes the tunnel afresh. */
+  {
+    eaptls_t *t = eaptls_new(&p->cfg, cfg->method == EAP_TYPE_TLS, why, wlen);
+    if (t == NULL) {
+      eap_free(p);
+      return NULL;
+    }
+    eaptls_free(t);
+  }
+  if (cfg->ca == NULL || cfg->ca_len == 0)
+    say(p, "eap: no CA certificate given: the server is not checked");
+  p->method = 0;
+  p->state = EAP_GOING;
+  return p;
+}
+
+int eap_receive(eap_peer_t *p, const uint8_t *pkt, size_t len)
+{
+  unsigned code, type, plen;
+
+  if (p->state != EAP_GOING || len < 4)
+    return p->state;
+  code = pkt[0];
+  plen = be16(pkt + 2);
+  if (plen < 4 || plen > len)
+    return p->state;
+  len = plen;
+
+  switch (code) {
+  case EAP_CODE_SUCCESS:
+    if (p->method == 0 || !p->ok_to_succeed) {
+      fail(p, "the network said success before the login finished");
+      return p->state;
+    }
+    if (!eaptls_prf(p->tls, p->method == EAP_TYPE_TTLS ? "ttls keying material" :
+                                                           "client EAP encryption", p->msk, 64)) {
+      fail(p, "the keys could not be made");
+      return p->state;
+    }
+    p->state = EAP_SUCCEEDED;
+    say(p, "eap: %s succeeded", method_name(p->method));
+    return p->state;
+  case EAP_CODE_FAILURE:
+    fail(p, p->method == EAP_TYPE_TLS ? "the server refused the certificate" :
+            "the server refused the identity or password");
+    return p->state;
+  case EAP_CODE_REQUEST:
+    break;
+  default:
+    return p->state;
+  }
+  if (len < 5)
+    return p->state;
+  type = pkt[4];
+  /* A repeated request (RFC 3748 4.1): the same answer again. */
+  if (p->have_last && pkt[1] == p->last_id && type == p->last_type && type != EAP_TYPE_IDENTITY) {
+    say(p, "eap: request %u again: answered again", pkt[1]);
+    (void)p->io.send(p->io.ctx, p->last, p->last_len);
+    return p->state;
+  }
+  p->id = pkt[1];
+  if (type == EAP_TYPE_IDENTITY) {
+    const char *who = p->cfg.anonymous[0] != 0 ? p->cfg.anonymous : p->cfg.identity;
+    say(p, "eap: identity %s", who);
+    respond(p, EAP_TYPE_IDENTITY, (const uint8_t *)who, strlen(who));
+  } else if (type == EAP_TYPE_NOTIFICATION) {
+    say(p, "eap: the network says \"%.*s\"", (int)(len - 5 > 100 ? 100 : len - 5),
+        (const char *)pkt + 5);
+    respond(p, EAP_TYPE_NOTIFICATION, NULL, 0);
+  } else if (type == p->cfg.method) {
+    tls_request(p, type, pkt + 5, len - 5);
+  } else {
+    uint8_t want = (uint8_t)p->cfg.method;
+    say(p, "eap: the server offers method %u: asking for %s", type, method_name(p->cfg.method));
+    respond(p, EAP_TYPE_NAK, &want, 1);
+  }
+  return p->state;
+}
+
+int eap_state(const eap_peer_t *p)
+{
+  return p->state;
+}
+
+const uint8_t *eap_msk(const eap_peer_t *p)
+{
+  return p->state == EAP_SUCCEEDED ? p->msk : NULL;
+}
+
+const char *eap_why(const eap_peer_t *p)
+{
+  return p->why;
+}
+
+void eap_free(eap_peer_t *p)
+{
+  if (p == NULL)
+    return;
+  eaptls_free(p->tls);
+  free(p->in);
+  free(p->out);
+  for (unsigned i = 0; i < 3; i++) {
+    size_t n = i == 0 ? p->cfg.ca_len : i == 1 ? p->cfg.cert_len : p->cfg.key_len;
+    if (p->copies[i] != NULL) {
+      wpa_wipe(p->copies[i], n);
+      free(p->copies[i]);
+    }
+  }
+  wpa_wipe(p, sizeof *p);
+  free(p);
+}
+
+/* --- the configuration's text ------------------------------------------------------ */
+
+static bool same(const char *a, const char *b)
+{
+  for (; *a && *b; a++, b++) {
+    char x = *a >= 'a' && *a <= 'z' ? (char)(*a - 32) : *a;
+    char y = *b >= 'a' && *b <= 'z' ? (char)(*b - 32) : *b;
+    if (x != y)
+      return false;
+  }
+  return *a == *b;
+}
+
+/* v into to (size bytes); false if it does not fit. */
+static bool copy(char *to, size_t size, const char *v)
+{
+  size_t n = strlen(v);
+  if (n >= size)
+    return false;
+  memcpy(to, v, n + 1);
+  return true;
+}
+
+bool eap_parse_config(const char *text, size_t len, eap_config_t *cfg, char *ca_file,
+                      char *cert_file, char *key_file, char *why, size_t wlen)
+{
+  size_t at = 0;
+
+  memset(cfg, 0, sizeof *cfg);
+  cfg->method = EAP_TYPE_PEAP;
+  cfg->inner = EAP_INNER_MSCHAPV2;
+  ca_file[0] = cert_file[0] = key_file[0] = 0;
+  while (at < len) {
+    char   line[EAP_TEXT * 2 + 32], key[32], *v;
+    size_t n = 0, k = 0;
+    bool   ok = true;
+    while (at < len && text[at] != '\n' && text[at] != '\r') {
+      if (n + 1 < sizeof line)
+        line[n++] = text[at];
+      at++;
+    }
+    while (at < len && (text[at] == '\n' || text[at] == '\r'))
+      at++;
+    line[n] = 0;
+    v = line;
+    while (*v == ' ' || *v == '\t')
+      v++;
+    if (*v == 0 || *v == '#')
+      continue;
+    while (*v != 0 && *v != ' ' && *v != '\t' && k + 1 < sizeof key)
+      key[k++] = *v++;
+    key[k] = 0;
+    while (*v == ' ' || *v == '\t')
+      v++;
+    for (char *e = v + strlen(v); e > v && (e[-1] == ' ' || e[-1] == '\t');)
+      *--e = 0;
+    if (strlen(v) >= EAP_TEXT * 2) {
+      snprintf(why, wlen, "%s is too long", key);
+      return false;
+    }
+    if (same(key, "Method")) {
+      if (same(v, "PEAP")) cfg->method = EAP_TYPE_PEAP;
+      else if (same(v, "TTLS")) cfg->method = EAP_TYPE_TTLS;
+      else if (same(v, "TLS")) cfg->method = EAP_TYPE_TLS;
+      else { snprintf(why, wlen, "Method is PEAP, TTLS or TLS"); return false; }
+    } else if (same(key, "Phase2") || same(key, "Inner")) {
+      if (same(v, "MSCHAPV2")) cfg->inner = EAP_INNER_MSCHAPV2;
+      else if (same(v, "PAP")) cfg->inner = EAP_INNER_PAP;
+      else { snprintf(why, wlen, "Phase2 is MSCHAPV2 or PAP"); return false; }
+    } else if (same(key, "Identity")) {
+      ok = copy(cfg->identity, EAP_TEXT, v);
+    } else if (same(key, "Anonymous")) {
+      ok = copy(cfg->anonymous, EAP_TEXT, v);
+    } else if (same(key, "Password")) {
+      ok = copy(cfg->password, EAP_TEXT, v);
+    } else if (same(key, "NTHash")) {
+      if (strlen(v) != 32) { snprintf(why, wlen, "NTHash is 32 hex digits"); return false; }
+      for (unsigned i = 0; i < 16; i++) {
+        unsigned b = 0;
+        for (unsigned j = 0; j < 2; j++) {
+          char c = v[2 * i + j];
+          b = b << 4 | (unsigned)(c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ?
+                                  c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 0);
+        }
+        cfg->nt_hash[i] = (uint8_t)b;
+      }
+      cfg->have_nt_hash = true;
+    } else if (same(key, "Domain")) {
+      ok = copy(cfg->domain, EAP_TEXT, v);
+    } else if (same(key, "CACert")) {
+      ok = copy(ca_file, EAP_TEXT * 2, v);
+    } else if (same(key, "ClientCert")) {
+      ok = copy(cert_file, EAP_TEXT * 2, v);
+    } else if (same(key, "ClientKey")) {
+      ok = copy(key_file, EAP_TEXT * 2, v);
+    } else if (same(key, "KeyPassword")) {
+      ok = copy(cfg->key_password, EAP_TEXT, v);
+    } else {
+      snprintf(why, wlen, "%s is not a setting this knows", key);
+      return false;
+    }
+    if (!ok) {
+      snprintf(why, wlen, "%s is too long", key);
+      return false;
+    }
+  }
+  return true;
+}

@@ -1,0 +1,397 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The TLS tunnel for EAP (h.eaptls), on mbedTLS 3.6 (Sources.Lib.mbedTLS,
+ * the library AcornSSL uses, with the same configuration):
+ *
+ *   - TLS 1.2 only: RFC 5216 2.1.1 allows any version, but the keying
+ *     material below is TLS 1.2's (RFC 9190 changes it for 1.3, and RFC
+ *     9427 for PEAP and TTLS; not done), and servers in use negotiate 1.2.
+ *   - Records move through two buffers, not a socket (mbedtls_ssl_set_bio
+ *     with our own send and receive: receive says WANT_READ when the
+ *     buffer is empty, so the handshake stops until the next EAP packet).
+ *   - The server: its chain must reach the CA given (authmode REQUIRED),
+ *     and a dNSName of its certificate (else its CN) must equal the domain
+ *     or end in "." and the domain (what wpa_supplicant's
+ *     domain_suffix_match does, which eduroam's profiles rely on), checked
+ *     in the verify callback so a wrong server fails the handshake.  No CA
+ *     given: not checked at all (authmode NONE), as a person asked.
+ *   - The master secret and both randoms are taken at the handshake's end
+ *     (mbedtls_ssl_set_export_keys_cb, MBEDTLS_SSL_KEY_EXPORT_TLS12_MASTER_
+ *     SECRET) for the keying material: TLS-PRF(master, label, client random
+ *     || server random) (RFC 5216 2.3, RFC 5281 8). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "stdio.h"
+
+#include "mbedtls/ctr_drbg.h"
+#include "mbedtls/entropy.h"
+#include "mbedtls/error.h"
+#include "mbedtls/oid.h"
+#include "mbedtls/pk.h"
+#include "mbedtls/ssl.h"
+#include "mbedtls/x509_crt.h"
+#include "psa/crypto.h"
+
+#include "eaptls.h"
+#include "wpacrypto.h"
+
+#define BUF_MAX (64u * 1024u)              /* a whole flight, either way */
+
+typedef struct {
+  uint8_t *p;
+  size_t   len, at, size;                  /* bytes held, read from at */
+} buf_t;
+
+struct eaptls {
+  mbedtls_ssl_context      ssl;
+  mbedtls_ssl_config       conf;
+  mbedtls_x509_crt         ca, cert;
+  mbedtls_pk_context       key;
+  mbedtls_entropy_context  entropy;
+  mbedtls_ctr_drbg_context drbg;
+  buf_t                    in, out;
+  bool                     done, have_master, checked;
+  uint8_t                  master[48], randoms[64];
+  mbedtls_tls_prf_types    prf;
+  char                     domain[EAP_TEXT];
+  char                     why[200];
+};
+
+static bool buf_add(buf_t *b, const uint8_t *p, size_t n)
+{
+  if (b->at > 0 && b->at == b->len)
+    b->at = b->len = 0;
+  if (b->len + n > b->size) {
+    size_t   want = b->len + n;
+    uint8_t *q;
+    if (want > BUF_MAX)
+      return false;
+    want = want < 4096 ? 4096 : want;
+    if ((q = realloc(b->p, want)) == NULL)
+      return false;
+    b->p = q;
+    b->size = want;
+  }
+  memcpy(b->p + b->len, p, n);
+  b->len += n;
+  return true;
+}
+
+static void buf_free(buf_t *b)
+{
+  if (b->p != NULL) {
+    wpa_wipe(b->p, b->size);
+    free(b->p);
+  }
+  memset(b, 0, sizeof *b);
+}
+
+static int bio_send(void *ctx, const unsigned char *p, size_t n)
+{
+  eaptls_t *t = ctx;
+  return buf_add(&t->out, p, n) ? (int)n : MBEDTLS_ERR_SSL_ALLOC_FAILED;
+}
+
+static int bio_recv(void *ctx, unsigned char *p, size_t n)
+{
+  eaptls_t *t = ctx;
+  size_t    have = t->in.len - t->in.at;
+  if (have == 0)
+    return MBEDTLS_ERR_SSL_WANT_READ;
+  if (n > have)
+    n = have;
+  memcpy(p, t->in.p + t->in.at, n);
+  t->in.at += n;
+  return (int)n;
+}
+
+static void keys_cb(void *ctx, mbedtls_ssl_key_export_type type, const unsigned char *secret,
+                    size_t secret_len, const unsigned char client_random[32],
+                    const unsigned char server_random[32], mbedtls_tls_prf_types prf)
+{
+  eaptls_t *t = ctx;
+  if (type != MBEDTLS_SSL_KEY_EXPORT_TLS12_MASTER_SECRET || secret_len != 48)
+    return;
+  memcpy(t->master, secret, 48);
+  memcpy(t->randoms, client_random, 32);
+  memcpy(t->randoms + 32, server_random, 32);
+  t->prf = prf;
+  t->have_master = true;
+}
+
+/* name equals domain, or ends in "." domain; case-insensitive (DNS). */
+static bool name_matches(const char *name, size_t n, const char *domain)
+{
+  size_t d = strlen(domain);
+  if (n < d)
+    return false;
+  for (size_t i = 0; i < d; i++) {
+    char a = name[n - d + i], b = domain[i];
+    if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+    if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+    if (a != b)
+      return false;
+  }
+  return n == d || name[n - d - 1] == '.';
+}
+
+static bool cert_matches(const mbedtls_x509_crt *crt, const char *domain)
+{
+  const mbedtls_x509_sequence *s;
+  bool                         any_dns = false;
+
+  for (s = &crt->subject_alt_names; s != NULL && s->buf.p != NULL; s = s->next) {
+    if (s->buf.tag != (MBEDTLS_ASN1_CONTEXT_SPECIFIC | MBEDTLS_X509_SAN_DNS_NAME))
+      continue;
+    any_dns = true;
+    if (name_matches((const char *)s->buf.p, s->buf.len, domain))
+      return true;
+  }
+  if (any_dns)
+    return false;                       /* RFC 6125 6.4.4: the CN only without dNSNames */
+  for (const mbedtls_x509_name *n = &crt->subject; n != NULL; n = n->next)
+    if (MBEDTLS_OID_CMP(MBEDTLS_OID_AT_CN, &n->oid) == 0 &&
+        name_matches((const char *)n->val.p, n->val.len, domain))
+      return true;
+  return false;
+}
+
+static int verify_cb(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags)
+{
+  eaptls_t *t = ctx;
+  if (depth == 0 && t->domain[0] != 0) {
+    t->checked = true;
+    if (!cert_matches(crt, t->domain))
+      *flags |= MBEDTLS_X509_BADCERT_CN_MISMATCH;
+  }
+  return 0;
+}
+
+static void say_err(eaptls_t *t, const char *what, int r)
+{
+  char e[80];
+  mbedtls_strerror(r, e, sizeof e);
+  snprintf(t->why, sizeof t->why, "%s (%s, -0x%04X)", what, e, (unsigned)-r);
+}
+
+eaptls_t *eaptls_new(const eap_config_t *cfg, bool use_cert, char *why, size_t wlen)
+{
+  eaptls_t *t = calloc(1, sizeof *t);
+  int       r;
+
+  if (t == NULL) {
+    snprintf(why, wlen, "no memory for the TLS tunnel");
+    return NULL;
+  }
+  (void)psa_crypto_init();               /* mbedTLS 3.6 with TLS 1.3 compiled in wants it */
+  mbedtls_ssl_init(&t->ssl);
+  mbedtls_ssl_config_init(&t->conf);
+  mbedtls_x509_crt_init(&t->ca);
+  mbedtls_x509_crt_init(&t->cert);
+  mbedtls_pk_init(&t->key);
+  mbedtls_entropy_init(&t->entropy);
+  mbedtls_ctr_drbg_init(&t->drbg);
+  snprintf(t->domain, sizeof t->domain, "%s", cfg->domain);
+
+  if ((r = mbedtls_ctr_drbg_seed(&t->drbg, mbedtls_entropy_func, &t->entropy,
+                                 (const unsigned char *)"RiscOS-64 EAP", 13)) != 0) {
+    say_err(t, "no random source for TLS", r);
+    goto fail;
+  }
+  if ((r = mbedtls_ssl_config_defaults(&t->conf, MBEDTLS_SSL_IS_CLIENT,
+                                       MBEDTLS_SSL_TRANSPORT_STREAM,
+                                       MBEDTLS_SSL_PRESET_DEFAULT)) != 0) {
+    say_err(t, "TLS would not start", r);
+    goto fail;
+  }
+  mbedtls_ssl_conf_min_tls_version(&t->conf, MBEDTLS_SSL_VERSION_TLS1_2);
+  mbedtls_ssl_conf_max_tls_version(&t->conf, MBEDTLS_SSL_VERSION_TLS1_2);
+  mbedtls_ssl_conf_rng(&t->conf, mbedtls_ctr_drbg_random, &t->drbg);
+  if (cfg->ca != NULL && cfg->ca_len != 0) {
+    if ((r = mbedtls_x509_crt_parse(&t->ca, cfg->ca, cfg->ca_len)) < 0) {
+      say_err(t, "the CA certificate could not be read", r);
+      goto fail;
+    }
+    mbedtls_ssl_conf_ca_chain(&t->conf, &t->ca, NULL);
+    mbedtls_ssl_conf_authmode(&t->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+    mbedtls_ssl_conf_verify(&t->conf, verify_cb, t);
+  } else {
+    mbedtls_ssl_conf_authmode(&t->conf, MBEDTLS_SSL_VERIFY_NONE);
+  }
+  if (use_cert) {
+    if (cfg->cert == NULL || cfg->key == NULL) {
+      snprintf(t->why, sizeof t->why, "EAP-TLS needs a certificate and its key");
+      goto fail;
+    }
+    if ((r = mbedtls_x509_crt_parse(&t->cert, cfg->cert, cfg->cert_len)) < 0) {
+      say_err(t, "the certificate could not be read", r);
+      goto fail;
+    }
+    if ((r = mbedtls_pk_parse_key(&t->key, cfg->key, cfg->key_len,
+                                  (const unsigned char *)cfg->key_password,
+                                  strlen(cfg->key_password), mbedtls_ctr_drbg_random,
+                                  &t->drbg)) != 0) {
+      say_err(t, r == MBEDTLS_ERR_PK_PASSWORD_MISMATCH || r == MBEDTLS_ERR_PK_PASSWORD_REQUIRED ?
+                 "the key's password is wrong" : "the private key could not be read", r);
+      goto fail;
+    }
+    if ((r = mbedtls_ssl_conf_own_cert(&t->conf, &t->cert, &t->key)) != 0) {
+      say_err(t, "the certificate and key do not go together", r);
+      goto fail;
+    }
+  }
+  if ((r = mbedtls_ssl_setup(&t->ssl, &t->conf)) != 0) {
+    say_err(t, "TLS would not start", r);
+    goto fail;
+  }
+  /* No host name: the server's name is checked against the domain in
+   * verify_cb, by EAP's rule, not TLS's; mbedTLS 3.6 wants that said
+   * (MBEDTLS_ERR_SSL_CERTIFICATE_VERIFICATION_WITHOUT_HOSTNAME otherwise). */
+  if ((r = mbedtls_ssl_set_hostname(&t->ssl, NULL)) != 0) {
+    say_err(t, "TLS would not start", r);
+    goto fail;
+  }
+  mbedtls_ssl_set_bio(&t->ssl, t, bio_send, bio_recv, NULL);
+  mbedtls_ssl_set_export_keys_cb(&t->ssl, keys_cb, t);
+  return t;
+
+fail:
+  snprintf(why, wlen, "%s", t->why);
+  eaptls_free(t);
+  return NULL;
+}
+
+bool eaptls_put(eaptls_t *t, const uint8_t *in, size_t n)
+{
+  return n == 0 || buf_add(&t->in, in, n);
+}
+
+int eaptls_handshake(eaptls_t *t)
+{
+  int r;
+  if (t->done)
+    return 1;
+  r = mbedtls_ssl_handshake(&t->ssl);
+  if (r == 0) {
+    if (!t->have_master) {
+      snprintf(t->why, sizeof t->why, "TLS finished without its keys");
+      return -1;
+    }
+    t->done = true;
+    return 1;
+  }
+  if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)
+    return 0;
+  if (r == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
+    uint32_t f = mbedtls_ssl_get_verify_result(&t->ssl);
+    if (f & MBEDTLS_X509_BADCERT_CN_MISMATCH)
+      snprintf(t->why, sizeof t->why, "the server's certificate is not for %.100s", t->domain);
+    else if (f & MBEDTLS_X509_BADCERT_NOT_TRUSTED)
+      snprintf(t->why, sizeof t->why, "the server's certificate is not signed by the CA given");
+    else if (f & (MBEDTLS_X509_BADCERT_EXPIRED | MBEDTLS_X509_BADCERT_FUTURE))
+      snprintf(t->why, sizeof t->why, "the server's certificate is out of date (or the clock is)");
+    else
+      snprintf(t->why, sizeof t->why, "the server's certificate was refused (flags &%X)",
+               (unsigned)f);
+    return -1;
+  }
+  say_err(t, "the TLS handshake failed", r);
+  return -1;
+}
+
+bool eaptls_done(const eaptls_t *t)
+{
+  return t->done;
+}
+
+bool eaptls_write(eaptls_t *t, const uint8_t *p, size_t n)
+{
+  while (n > 0) {
+    int r = mbedtls_ssl_write(&t->ssl, p, n);
+    if (r <= 0) {
+      say_err(t, "the tunnel could not send", r);
+      return false;
+    }
+    p += r;
+    n -= (size_t)r;
+  }
+  return true;
+}
+
+long eaptls_read(eaptls_t *t, uint8_t *p, size_t room)
+{
+  int r = mbedtls_ssl_read(&t->ssl, p, room);
+  if (r > 0)
+    return r;
+  if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)
+    return 0;
+  if (r == 0 || r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+    snprintf(t->why, sizeof t->why, "the server closed the tunnel");
+    return -1;
+  }
+  say_err(t, "the tunnel's data could not be read", r);
+  return -1;
+}
+
+size_t eaptls_pending(const eaptls_t *t)
+{
+  return t->out.len - t->out.at;
+}
+
+size_t eaptls_take(eaptls_t *t, uint8_t *out, size_t room)
+{
+  size_t n = eaptls_pending(t);
+  if (n > room)
+    n = room;
+  memcpy(out, t->out.p + t->out.at, n);
+  t->out.at += n;
+  return n;
+}
+
+bool eaptls_prf(const eaptls_t *t, const char *label, uint8_t *out, size_t n)
+{
+  if (!t->have_master)
+    return false;
+  return mbedtls_ssl_tls_prf(t->prf, t->master, 48, label, t->randoms, 64, out, n) == 0;
+}
+
+const char *eaptls_why(const eaptls_t *t)
+{
+  return t->why;
+}
+
+void eaptls_free(eaptls_t *t)
+{
+  if (t == NULL)
+    return;
+  mbedtls_ssl_free(&t->ssl);
+  mbedtls_ssl_config_free(&t->conf);
+  mbedtls_x509_crt_free(&t->ca);
+  mbedtls_x509_crt_free(&t->cert);
+  mbedtls_pk_free(&t->key);
+  mbedtls_ctr_drbg_free(&t->drbg);
+  mbedtls_entropy_free(&t->entropy);
+  buf_free(&t->in);
+  buf_free(&t->out);
+  wpa_wipe(t, sizeof *t);
+  free(t);
+}

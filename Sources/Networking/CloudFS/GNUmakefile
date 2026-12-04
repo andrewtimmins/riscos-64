@@ -48,6 +48,7 @@ all: $(WORK)/CloudFS
 
 headers:
 	$(call link_headers,$(WORK)/inc)
+	$(call link_headers,$(WORK)/inc,../Internet)
 	$(call link_headers,$(WORK)/inc,$(WEBDAV))
 
 libraries: $(LIBRARIES)

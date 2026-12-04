@@ -42,6 +42,7 @@ all: $(WORK)/WebDAV
 
 headers:
 	$(call link_headers,$(WORK)/inc)
+	$(call link_headers,$(WORK)/inc,../Internet)
 
 libraries: $(LIBRARIES)
 

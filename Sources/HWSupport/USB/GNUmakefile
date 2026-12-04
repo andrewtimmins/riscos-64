@@ -47,6 +47,7 @@ all: $(WORK)/USB
 headers:
 	$(call link_headers,$(WORK)/inc)
 	$(call link_headers,$(WORK)/inc,../../Networking/DCI)
+	@ln -sf "$$(cd ../../Networking/Internet/h && pwd)/wol" $(WORK)/inc/wol.h
 	@ln -sf "$$(cd $(BTDIR)/h && pwd)/hidparse" $(WORK)/inc/hidparse.h
 	@ln -sf "$$(cd ../Sound/Common/h && pwd)/soundinput" $(WORK)/inc/soundinput.h
 	@ln -sf "$$(cd ../Sound/Common/h && pwd)/soundsys" $(WORK)/inc/soundsys.h

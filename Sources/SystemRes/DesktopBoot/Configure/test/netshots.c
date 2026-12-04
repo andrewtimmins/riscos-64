@@ -455,7 +455,18 @@ int main(void)
   m.startup.servers_fixed = true;
   m.server_selected = 0;
   shot(&m, "names");
+  m.section = NS_PROXY;
+  m.proxy.mode = NF_PROXY_MANUAL;
+  strcpy(m.proxy.http, "proxy.example.com:3128");
+  m.proxy.same = true;
+  strcpy(m.proxy.none, "<local>, .lan, 192.168.0.0/16");
+  shot(&m, "proxy");
+  m.proxy.mode = NF_PROXY_OFF;
+  shot(&m, "proxy-off");
   m.section = NS_STATUS;
+  m.wol.nhosts = 1;
+  strcpy(m.wol.hosts[0], "b8:27:eb:12:34:56");
+  strcpy(m.wake_mac, "b8:27:eb:12:34:56");
   shot(&m, "status");
   /* VPN, Hotspot and Mobile (Doc.Plans.VPN 2.4, Hotspot 2.4, MobileBroadband 5). */
   m.section = NS_VPN;
@@ -496,6 +507,10 @@ int main(void)
   m.mb_addr = 0x0A0B0C0Du;
   snprintf(m.mb_apn, sizeof m.mb_apn, "internet");
   shot(&m, "mobile");
+  m.section = NS_ADAPTERS;
+  m.selected = 0;
+  m.wol.on = true;
+  shot(&m, "adapters-wol");
   speeds();
   cancel();
   printf("netshots: %d checks, %d failed\n", checks, failed);

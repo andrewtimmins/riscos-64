@@ -31,14 +31,17 @@ CC      := cc
 CFLAGS  := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -pthread -Iwork/inc
 KLIB    := $(abspath ../../../Lib/KernelLib)
 
-all: work/sendtest work/socktest work/ip6test
+all: work/sendtest work/socktest work/ip6test work/proxytest
 	./work/sendtest
 	./work/socktest
 	./work/ip6test
+	./work/proxytest
 
 work/inc:
 	@mkdir -p work/inc
 	@ln -sf "$$(cd .. && pwd)/h/inet" work/inc/inet.h
+	@ln -sf "$$(cd .. && pwd)/h/proxy" work/inc/proxy.h
+	@ln -sf "$$(cd .. && pwd)/h/wol" work/inc/wol.h
 	@ln -sf "$$(cd ../../DCI && pwd)/h/dci" work/inc/dci.h
 	@ln -sf "$(KLIB)/h/kernel" work/inc/kernel.h
 	@ln -sf "$(KLIB)/h/swis" work/inc/swis.h
@@ -55,6 +58,8 @@ work/socktest: socktest.c ../c/socket ../c/tcp ../c/udp ../c/cksum ../c/ip6 ../c
 
 work/ip6test: ip6test.c ../c/socket ../c/tcp ../c/udp ../c/cksum ../c/ip6 ../c/firewall v6stubs.h ../h/inet | work/inc
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ ip6test.c
+work/proxytest: proxytest.c ../h/proxy ../h/wol | work/inc
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ proxytest.c
 
 clean:
 	rm -rf work
