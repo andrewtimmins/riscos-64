@@ -1,0 +1,857 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* entries.c: ArchiveFS's image filing system entries (OS_FSControl 35;
+ * hdr.LowFSI's reasons, as FileSwitch c.fsmodule calls them), the open
+ * images, and their write-back.
+ *
+ * The entries are called as Doc.Interface.ABI's "Handlers registered with
+ * the kernel": X0 to X7 as R0 to R7, X12 R3 of the declaration, on any
+ * CPU at once (SMP-safe module).  R6 is the image's handle, ours (1 to
+ * IMAGES), given back by NewImage.  Names are from the image's root ("" is
+ * the root, "a.b" a file in a directory).  Files are buffered, 4096 bytes
+ * (hdr.LowFSI Max_BuffSize): getbytes and putbytes move whole buffers.
+ *
+ * Locks: images_lock for the table; each image's own for its tree and
+ * files.  An entry takes the image's for the whole call.
+ *
+ * Write-back: a change marks the image dirty; the worker (OS_Worker) writes
+ * the archive again once it has been left alone for a second with no file
+ * open for writing in it, and at ImageClosing at the latest.  Then the
+ * archive file is let go (Service_CloseFile on its name, as SparkFS's
+ * callback does), so it can be copied or opened by other programs. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "archivefs.h"
+#include "entries.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+
+#define BUFFER  4096u
+#define IMAGES  64u
+#define HANDLES 256u
+
+#define FSOPEN_WRITE (1u << 31)
+#define FSOPEN_READ  (1u << 30)
+
+#define Service_CloseFile 0x68            /* hdr.Services */
+
+typedef struct {
+  afs_image_t img;
+  mtx_t       lock;
+  bool        used;
+  bool        busy;                       /* being written back */
+  int64_t     changed;                    /* monotonic cs of the last change */
+} image_t;
+
+typedef struct {
+  image_t    *image;                      /* NULL: free */
+  afs_node_t *node;
+  bool        write;
+} handle_t;
+
+static mtx_t    images_lock;
+static image_t  images[IMAGES];
+static handle_t handles[HANDLES];
+static unsigned worker;                   /* OS_Worker's handle, 0: none */
+
+static _kernel_oserror e_channel   = { 0xDE, "Channel" };
+static _kernel_oserror e_not_found = { 0xD6, "Not found" };
+static _kernel_oserror e_not_empty = { 0xB4, "Directory not empty" };
+static _kernel_oserror e_exists    = { 0xC4, "Already exists" };
+static _kernel_oserror e_open      = { 0xC2, "This file is already open" };
+static _kernel_oserror e_too_many  = { 0xC0, "Too many open files" };
+static _kernel_oserror e_unsupported = { 0x40E, "Filing system does not support this operation" };
+
+static int64_t now_cs(void)
+{
+  long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (int64_t)(uint32_t)t;
+}
+
+/* --- the tree --------------------------------------------------------------- */
+
+static bool same(const char *a, size_t n, const char *b)
+{
+  size_t i;
+
+  for (i = 0; i < n && b[i] != 0; i++) {
+    int ca = (unsigned char)a[i], cb = (unsigned char)b[i];
+    ca += (ca >= 'A' && ca <= 'Z') ? 32 : 0;
+    cb += (cb >= 'A' && cb <= 'Z') ? 32 : 0;
+    if (ca != cb)
+      return false;
+  }
+  return i == n && b[i] == 0;
+}
+
+/* name's node from the image's root, or NULL; *parent the directory it is
+ * or would be in, *leaf its last part. */
+static afs_node_t *find(afs_node_t *root, const char *name, afs_node_t **parent,
+                        const char **leaf)
+{
+  afs_node_t *dir, *n = root;
+  const char *p = name;
+
+  if (parent != NULL)
+    *parent = NULL;
+  if (leaf != NULL)
+    *leaf = "";
+  while (*p != 0) {
+    const char *end = strchr(p, '.');
+    size_t      len = end != NULL ? (size_t)(end - p) : strlen(p);
+    if (n == NULL || n->kind != AFS_DIR)
+      return NULL;
+    dir = n;
+    if (parent != NULL)
+      *parent = dir;
+    if (leaf != NULL)
+      *leaf = p;
+    for (n = dir->child; n != NULL && !same(p, len, n->name); n = n->sibling)
+      ;
+    p += len;
+    if (*p == '.') {
+      p++;
+      if (n == NULL) {
+        if (parent != NULL)
+          *parent = NULL;
+        return NULL;
+      }
+    }
+  }
+  return n;
+}
+
+static void unlink_node(afs_node_t *n)
+{
+  for (afs_node_t **p = &n->parent->child; *p != NULL; p = &(*p)->sibling)
+    if (*p == n) {
+      *p = n->sibling;
+      break;
+    }
+  n->sibling = NULL;
+}
+
+static void free_node(afs_node_t *n)
+{
+  while (n->child != NULL) {
+    afs_node_t *c = n->child;
+    n->child = c->sibling;
+    free_node(c);
+  }
+  if (n->parent != NULL) {
+    free(n->name);
+    free(n->priv);
+    free(n->data);
+    free(n);
+  }
+}
+
+static bool is_open(afs_node_t *n, bool for_write)
+{
+  for (unsigned h = 0; h < HANDLES; h++)
+    if (handles[h].node == n && (!for_write || handles[h].write))
+      return true;
+  return false;
+}
+
+static bool open_inside(const afs_node_t *n)
+{
+  for (unsigned h = 0; h < HANDLES; h++)
+    for (const afs_node_t *p = handles[h].node; p != NULL; p = p->parent)
+      if (p == n)
+        return true;
+  return false;
+}
+
+static bool grow(afs_node_t *n, uint64_t size)
+{
+  if (size > n->allocated || n->data == NULL) {
+    size_t   want = (size_t)((size + BUFFER) & ~(uint64_t)(BUFFER - 1));
+    uint8_t *d = realloc(n->data, want);
+    if (d == NULL)
+      return false;
+    memset(d + n->allocated, 0, want - n->allocated);
+    n->data = d;
+    n->allocated = want;
+  }
+  return true;
+}
+
+/* n's data in memory, from the archive if it is not there yet. */
+static _kernel_oserror *load_data(image_t *im, afs_node_t *n)
+{
+  _kernel_oserror *e;
+
+  if (n->data != NULL)
+    return NULL;
+  if (!grow(n, n->size))
+    return afs_error_memory();
+  if (n->size == 0 || n->modified)
+    return NULL;
+  if ((e = im->img.format->extract(&im->img, n, n->data)) != NULL) {
+    free(n->data);
+    n->data = NULL;
+    n->allocated = 0;
+  }
+  return e;
+}
+
+static void changed(image_t *im)
+{
+  im->img.dirty = true;
+  im->changed = now_cs();
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1, worker);
+}
+
+/* --- core services for the formats ----------------------------------------- */
+
+_kernel_oserror *afs_read(afs_image_t *img, uint64_t at, void *to, size_t n)
+{
+  long             left = 0;
+  _kernel_oserror *e;
+
+  if (n == 0)
+    return NULL;
+  if (at + n > img->extent)
+    return afs_error_corrupt();
+  e = _swix(OS_GBPB, _INR(0, 4) | _OUT(3), 3, img->handle, to, n, at, &left);
+  if (e == NULL && left != 0)
+    e = afs_error_corrupt();
+  return e;
+}
+
+_kernel_oserror *afs_node_data(afs_image_t *img, afs_node_t *n, uint8_t **data, size_t *len)
+{
+  _kernel_oserror *e;
+
+  *data = NULL;
+  *len = (size_t)n->size;
+  if (n->data != NULL || n->modified) {
+    if ((*data = malloc(n->size != 0 ? (size_t)n->size : 1)) == NULL)
+      return afs_error_memory();
+    if (n->size != 0)
+      memcpy(*data, n->data, (size_t)n->size);
+    return NULL;
+  }
+  if ((*data = malloc(n->size != 0 ? (size_t)n->size : 1)) == NULL)
+    return afs_error_memory();
+  if (n->size != 0 && (e = img->format->extract(img, n, *data)) != NULL) {
+    free(*data);
+    *data = NULL;
+    return e;
+  }
+  return NULL;
+}
+
+/* --- writing an image back ------------------------------------------------- */
+
+static void forget_unopened(afs_node_t *n)
+{
+  for (afs_node_t *c = n->child; c != NULL; c = c->sibling) {
+    c->modified = false;
+    if (c->kind == AFS_FILE && c->data != NULL && !is_open(c, false)) {
+      free(c->data);
+      c->data = NULL;
+      c->allocated = 0;
+    }
+    forget_unopened(c);
+  }
+}
+
+/* With im->lock.  The new archive made in memory, then written over the
+ * old one through FileSwitch's handle, its extent set.  The format's save
+ * leaves each node's place pointing into the new archive. */
+static _kernel_oserror *write_back(image_t *im)
+{
+  afs_sink_t      *sink;
+  _kernel_oserror *e;
+
+  if (!im->img.dirty)
+    return NULL;
+  if (im->img.format->save == NULL)
+    return afs_error_readonly();
+  if ((sink = afs_sink_new()) == NULL)
+    return afs_error_memory();
+  e = im->img.format->save(&im->img, sink);
+  if (e == NULL)
+    e = afs_sink_put(sink, im->img.handle);
+  if (e == NULL) {
+    im->img.extent = afs_sink_offset(sink);
+    im->img.dirty = false;
+    forget_unopened(&im->img.root);
+  }
+  afs_sink_free(sink);
+  return e;
+}
+
+/* The worker: every dirty image left alone for a second written back, then
+ * let go; round again while any is still dirty. */
+void afs_worker_run(void)
+{
+  for (;;) {
+    bool waiting = false;
+    for (unsigned i = 0; i < IMAGES; i++) {
+      image_t *im = &images[i];
+      char     name[512];
+      bool     release = false;
+      mtx_lock(&images_lock);
+      if (!im->used || !im->img.dirty || im->busy) {
+        mtx_unlock(&images_lock);
+        continue;
+      }
+      im->busy = true;
+      mtx_unlock(&images_lock);
+      mtx_lock(&im->lock);
+      if (im->img.dirty) {
+        bool writing = false;
+        for (unsigned h = 0; h < HANDLES; h++)
+          writing = writing || (handles[h].image == im && handles[h].write);
+        if (writing || now_cs() - im->changed < 100)
+          waiting = true;
+        else if (write_back(im) == NULL) {
+          release = true;
+          for (unsigned h = 0; h < HANDLES; h++)
+            release = release && handles[h].image != im;
+          name[0] = 0;
+          if (release &&
+              _swix(OS_Args, _INR(0, 2) | _IN(5), 7, im->img.handle, name, sizeof name) != NULL)
+            release = false;
+        }
+      }
+      mtx_unlock(&im->lock);
+      mtx_lock(&images_lock);
+      im->busy = false;
+      mtx_unlock(&images_lock);
+      if (release && name[0] != 0)
+        (void)_swix(OS_ServiceCall, _INR(1, 3), Service_CloseFile, name, 0);
+    }
+    if (!waiting)
+      return;
+    {
+      struct timespec half = { 0, 500000000 };
+      (void)thrd_sleep(&half, NULL);
+    }
+  }
+}
+
+void afs_worker_set(unsigned handle)
+{
+  worker = handle;
+}
+
+/* --- the entries ------------------------------------------------------------ */
+
+static image_t *image_for(uint64_t r6)
+{
+  if (r6 == 0 || r6 > IMAGES || !images[r6 - 1].used)
+    return NULL;
+  return &images[r6 - 1];
+}
+
+static handle_t *handle_of(uint64_t h)
+{
+  return h >= 1 && h <= HANDLES && handles[h - 1].image != NULL ? &handles[h - 1] : NULL;
+}
+
+static _kernel_oserror *do_open(image_t *im, afs_regs_t *r)
+{
+  afs_node_t      *parent, *n;
+  const char      *leaf;
+  unsigned         h;
+  _kernel_oserror *e;
+  bool             write = r->r[0] != 0;
+
+  if (write && im->img.readonly)
+    return afs_error_readonly();
+  n = find(&im->img.root, (const char *)r->r[1], &parent, &leaf);
+  if (n == NULL && r->r[0] == 1 && parent != NULL && parent->kind == AFS_DIR) {
+    if ((n = afs_add(parent, leaf, AFS_FILE)) == NULL)
+      return afs_error_memory();
+    afs_stamp(n, 0xFFD, 0);
+    n->modified = true;
+    changed(im);
+  }
+  if (n == NULL || n->kind != AFS_FILE) {
+    r->r[1] = 0;                          /* not found */
+    return NULL;
+  }
+  if (write && is_open(n, false))
+    return &e_open;
+  for (h = 0; h < HANDLES && handles[h].image != NULL; h++)
+    ;
+  if (h == HANDLES)
+    return &e_too_many;
+  if ((e = load_data(im, n)) != NULL)
+    return e;
+  if (r->r[0] == 1 && n->size != 0) {     /* OpenOut: from nothing */
+    n->size = 0;
+    n->modified = true;
+    changed(im);
+  }
+  handles[h].image = im;
+  handles[h].node = n;
+  handles[h].write = write;
+  r->r[0] = FSOPEN_READ | (write ? FSOPEN_WRITE : 0);
+  r->r[1] = h + 1;
+  r->r[2] = BUFFER;
+  r->r[3] = n->size;
+  r->r[4] = n->allocated;
+  return NULL;
+}
+
+static _kernel_oserror *do_get(handle_t *h, afs_regs_t *r)
+{
+  afs_node_t *n = h->node;
+  uint8_t    *to = (uint8_t *)r->r[2];
+
+  for (uint64_t i = 0; i < r->r[3]; i++) {
+    uint64_t at = r->r[4] + i;
+    to[i] = at < n->size && n->data != NULL ? n->data[at] : 0;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *do_put(handle_t *h, afs_regs_t *r)
+{
+  afs_node_t *n = h->node;
+
+  if (!h->write)
+    return &e_channel;
+  if (!grow(n, r->r[4] + r->r[3]))
+    return afs_error_memory();
+  memcpy(n->data + r->r[4], (const void *)r->r[2], r->r[3]);
+  n->modified = true;
+  changed(h->image);
+  return NULL;
+}
+
+static _kernel_oserror *do_args(handle_t *h, afs_regs_t *r)
+{
+  afs_node_t *n = h->node;
+
+  switch (r->r[0]) {
+  case 0: r->r[2] = 0; return NULL;                                   /* ReadPTR */
+  case 1: return NULL;                                                /* SetPTR */
+  case 2: r->r[2] = n->size; return NULL;                             /* ReadEXT */
+  case 3:                                                             /* SetEXT */
+    if (!h->write)
+      return &e_channel;
+    if (!grow(n, r->r[2]))
+      return afs_error_memory();
+    if (r->r[2] < n->size)
+      memset(n->data + r->r[2], 0, (size_t)(n->size - r->r[2]));
+    n->size = r->r[2];
+    n->modified = true;
+    changed(h->image);
+    return NULL;
+  case 4: r->r[2] = n->allocated; return NULL;                        /* ReadSize */
+  case 5: r->r[2] = 0; return NULL;                                   /* EOFCheck */
+  case 6: return NULL;                                                /* Flush */
+  case 7:                                                             /* EnsureSize */
+    if (!grow(n, r->r[2]))
+      return afs_error_memory();
+    r->r[2] = n->allocated;
+    return NULL;
+  case 8:                                                             /* WriteZeroes */
+    if (!h->write)
+      return &e_channel;
+    if (!grow(n, r->r[2] + r->r[3]))
+      return afs_error_memory();
+    memset(n->data + r->r[2], 0, r->r[3]);
+    return NULL;
+  case 9: r->r[2] = n->load; r->r[3] = n->exec; return NULL;          /* ReadLoadExec */
+  default: return &e_unsupported;
+  }
+}
+
+static _kernel_oserror *do_close(handle_t *h, afs_regs_t *r)
+{
+  afs_node_t *n = h->node;
+  image_t    *im = h->image;
+
+  if (r->r[2] != 0 || r->r[3] != 0) {
+    n->load = (uint32_t)r->r[2];
+    n->exec = (uint32_t)r->r[3];
+    if (h->write)
+      changed(im);
+  }
+  h->image = NULL;
+  h->node = NULL;
+  if (h->write)
+    changed(im);
+  if (!n->modified && !is_open(n, false) && n->data != NULL) {
+    free(n->data);
+    n->data = NULL;
+    n->allocated = 0;
+  }
+  return NULL;
+}
+
+static void info_out(afs_node_t *n, afs_regs_t *r)
+{
+  if (n == NULL) {
+    r->r[0] = 0;
+    return;
+  }
+  r->r[0] = n->kind;
+  r->r[2] = n->load;
+  r->r[3] = n->exec;
+  r->r[4] = n->kind == AFS_FILE ? n->size : 0;
+  r->r[5] = n->attr;
+}
+
+static _kernel_oserror *do_file(image_t *im, afs_regs_t *r)
+{
+  afs_node_t *root = &im->img.root, *parent, *n;
+  const char *leaf;
+
+  n = find(root, (const char *)r->r[1], &parent, &leaf);
+  switch (r->r[0]) {
+  case 5: case 9:                                                     /* ReadInfo */
+    info_out(n, r);
+    return NULL;
+  case 1: case 2: case 3: case 4:                                     /* WriteInfo... */
+    if (n == NULL)
+      return &e_not_found;
+    if (im->img.readonly)
+      return afs_error_readonly();
+    if (is_open(n, true))
+      return &e_open;
+    if (r->r[0] == 1 || r->r[0] == 2)
+      n->load = (uint32_t)r->r[2];
+    if (r->r[0] == 1 || r->r[0] == 3)
+      n->exec = (uint32_t)r->r[3];
+    if (r->r[0] == 1 || r->r[0] == 4)
+      n->attr = (uint32_t)r->r[5];
+    changed(im);
+    return NULL;
+  case 6:                                                             /* Delete */
+    info_out(n, r);
+    if (n == NULL || n == root)
+      return NULL;
+    if (im->img.readonly)
+      return afs_error_readonly();
+    if (n->kind == AFS_DIR && n->child != NULL)
+      return &e_not_empty;
+    if (open_inside(n))
+      return &e_open;
+    unlink_node(n);
+    free(n->name);
+    free(n->priv);
+    free(n->data);
+    free(n);
+    changed(im);
+    return NULL;
+  case 7: case 8: {                                                   /* Create, CreateDir */
+    unsigned kind = r->r[0] == 8 ? AFS_DIR : AFS_FILE;
+    if (im->img.readonly)
+      return afs_error_readonly();
+    if (n != NULL && n->kind != kind)
+      return &e_exists;
+    if (n == NULL) {
+      if (parent == NULL || parent->kind != AFS_DIR)
+        return &e_not_found;
+      if ((n = afs_add(parent, leaf, kind)) == NULL)
+        return afs_error_memory();
+    } else if (kind == AFS_FILE && is_open(n, false))
+      return &e_open;
+    n->load = (uint32_t)r->r[2];
+    n->exec = (uint32_t)r->r[3];
+    if (kind == AFS_FILE) {
+      uint64_t size = r->r[5] - r->r[4];
+      if (!grow(n, size))
+        return afs_error_memory();
+      memset(n->data, 0, (size_t)size);
+      n->size = size;
+      n->modified = true;
+    }
+    changed(im);
+    return NULL;
+  }
+  default:
+    return &e_unsupported;
+  }
+}
+
+static _kernel_oserror *new_image(afs_regs_t *r)
+{
+  image_t         *im = NULL;
+  _kernel_oserror *e;
+  unsigned         k;
+
+  mtx_lock(&images_lock);
+  for (k = 0; k < IMAGES && images[k].used; k++)
+    ;
+  if (k < IMAGES) {
+    im = &images[k];
+    memset(&im->img, 0, sizeof im->img);
+    im->used = true;
+    im->busy = true;                      /* until it is read */
+  }
+  mtx_unlock(&images_lock);
+  if (im == NULL)
+    return &e_too_many;
+  im->img.handle = (int)r->r[1];
+  im->img.root.kind = AFS_DIR;
+  im->img.root.name = (char *)"";
+  e = afs_open_image(&im->img);
+  mtx_lock(&images_lock);
+  im->busy = false;
+  if (e != NULL)
+    im->used = false;
+  mtx_unlock(&images_lock);
+  if (e == NULL)
+    r->r[1] = k + 1;
+  return e;
+}
+
+static _kernel_oserror *image_closing(image_t *im)
+{
+  _kernel_oserror *e = NULL;
+
+  /* Wait for the worker to be done with it. */
+  for (;;) {
+    bool busy;
+    mtx_lock(&images_lock);
+    busy = im->busy;
+    if (!busy)
+      im->busy = true;
+    mtx_unlock(&images_lock);
+    if (!busy)
+      break;
+    struct timespec t = { 0, 10000000 };
+    (void)thrd_sleep(&t, NULL);
+  }
+  mtx_lock(&im->lock);
+  if (im->img.dirty)
+    e = write_back(im);
+  for (unsigned h = 0; h < HANDLES; h++)
+    if (handles[h].image == im) {
+      handles[h].image = NULL;
+      handles[h].node = NULL;
+    }
+  free_node(&im->img.root);
+  if (im->img.format != NULL && im->img.format->close != NULL)
+    im->img.format->close(&im->img);
+  mtx_unlock(&im->lock);
+  mtx_lock(&images_lock);
+  im->used = false;
+  im->busy = false;
+  mtx_unlock(&images_lock);
+  return e;
+}
+
+static _kernel_oserror *do_func(image_t *im, afs_regs_t *r)
+{
+  afs_node_t *root, *n, *parent, *to_parent;
+  const char *leaf, *to_leaf;
+
+  switch (r->r[0]) {
+  case 8: {                                                           /* Rename */
+    root = &im->img.root;
+    if (im->img.readonly)
+      return afs_error_readonly();
+    n = find(root, (const char *)r->r[1], &parent, &leaf);
+    if (n == NULL || n == root ||
+        find(root, (const char *)r->r[2], &to_parent, &to_leaf) != NULL ||
+        to_parent == NULL || to_parent->kind != AFS_DIR) {
+      r->r[1] = 1;                                                    /* not renamed */
+      return NULL;
+    }
+    for (afs_node_t *p = to_parent; p != NULL; p = p->parent)
+      if (p == n) {
+        r->r[1] = 1;                                                  /* into itself */
+        return NULL;
+      }
+    char *name = malloc(strlen(to_leaf) + 1);
+    if (name == NULL)
+      return afs_error_memory();
+    strcpy(name, to_leaf);
+    unlink_node(n);
+    free(n->name);
+    n->name = name;
+    n->parent = to_parent;
+    {
+      afs_node_t **tail = &to_parent->child;
+      while (*tail != NULL)
+        tail = &(*tail)->sibling;
+      *tail = n;
+    }
+    r->r[1] = 0;
+    changed(im);
+    return NULL;
+  }
+  case 15: {                                                          /* ReadDirEntriesInfo */
+    uint8_t    *to = (uint8_t *)r->r[2];
+    uint32_t    want = (uint32_t)r->r[3], start = (uint32_t)r->r[4], room = (uint32_t)r->r[5];
+    uint32_t    index = 0, got = 0;
+    afs_node_t *c;
+    n = find(&im->img.root, (const char *)r->r[1], NULL, NULL);
+    if (n == NULL || n->kind != AFS_DIR)
+      return &e_not_found;
+    for (c = n->child; c != NULL && index < start; c = c->sibling)
+      index++;
+    for (; c != NULL && got < want; c = c->sibling, index++) {
+      uint32_t size = 20 + (((uint32_t)strlen(c->name) + 4) & ~3u);
+      uint32_t w[5] = { c->load, c->exec, c->kind == AFS_FILE ? (uint32_t)c->size : 0, c->attr,
+                        c->kind };
+      if (size > room)
+        break;
+      memcpy(to, w, 20);
+      memset(to + 20, 0, size - 20);
+      strcpy((char *)to + 20, c->name);
+      to += size;
+      room -= size;
+      got++;
+    }
+    r->r[3] = got;
+    r->r[4] = c == NULL ? (uint64_t)0xFFFFFFFFu : index;
+    return NULL;
+  }
+  default:
+    return &e_unsupported;
+  }
+}
+
+_kernel_oserror *afs_entry(unsigned kind, afs_regs_t *r)
+{
+  _kernel_oserror *e;
+  image_t         *im;
+  handle_t        *h;
+
+  switch (kind) {
+  case AFS_E_FUNC:
+    if (r->r[0] == 21)
+      return new_image(r);
+    if (r->r[0] == 22) {
+      if ((im = image_for(r->r[1])) == NULL)
+        return &e_channel;
+      return image_closing(im);
+    }
+    /* fall through */
+  case AFS_E_OPEN:
+  case AFS_E_FILE:
+    if ((im = image_for(r->r[6])) == NULL)
+      return &e_channel;
+    mtx_lock(&im->lock);
+    e = kind == AFS_E_OPEN ? do_open(im, r) : kind == AFS_E_FILE ? do_file(im, r) : do_func(im, r);
+    mtx_unlock(&im->lock);
+    return e;
+  case AFS_E_GET:
+  case AFS_E_PUT:
+  case AFS_E_ARGS:
+  case AFS_E_CLOSE:
+    if ((h = handle_of(r->r[1])) == NULL)
+      return &e_channel;
+    im = h->image;
+    mtx_lock(&im->lock);
+    if (h->image != im)
+      e = &e_channel;
+    else if (kind == AFS_E_GET)
+      e = do_get(h, r);
+    else if (kind == AFS_E_PUT)
+      e = do_put(h, r);
+    else if (kind == AFS_E_ARGS)
+      e = do_args(h, r);
+    else
+      e = do_close(h, r);
+    mtx_unlock(&im->lock);
+    return e;
+  default:
+    return &e_unsupported;
+  }
+}
+
+void afs_entries_init(void)
+{
+  mtx_init(&images_lock, mtx_plain);
+  for (unsigned i = 0; i < IMAGES; i++)
+    mtx_init(&images[i].lock, mtx_plain);
+}
+
+/* Every image written back (finalisation: FileSwitch has already closed
+ * them through OS_FSControl 36, which calls ImageClosing). */
+void afs_entries_final(void)
+{
+  for (unsigned i = 0; i < IMAGES; i++)
+    mtx_destroy(&images[i].lock);
+  mtx_destroy(&images_lock);
+}
+
+/* *ArchiveInfo: the open images. */
+void afs_entries_show(void)
+{
+  for (unsigned i = 0; i < IMAGES; i++) {
+    image_t *im = &images[i];
+    char     name[256];
+    if (!im->used)
+      continue;
+    name[0] = 0;
+    (void)_swix(OS_Args, _INR(0, 2) | _IN(5), 7, im->img.handle, name, sizeof name);
+    printf("%2u  %-8s %s%s\n", i + 1, im->img.format != NULL ? im->img.format->name : "?",
+           name, im->img.dirty ? "  (changed, not yet written)" : "");
+  }
+}
+
+#ifdef __aarch64__                        /* (the host test calls afs_entry) */
+__asm__(".text\n"
+        ".balign 4\n"
+        ".global afs_e_open, afs_e_get, afs_e_put, afs_e_args, afs_e_close, afs_e_file, afs_e_func\n"
+        ".hidden afs_e_open, afs_e_get, afs_e_put, afs_e_args, afs_e_close, afs_e_file, afs_e_func\n"
+        "afs_e_open:  mov w16, #0\n  b afs_e_common\n"
+        "afs_e_get:   mov w16, #1\n  b afs_e_common\n"
+        "afs_e_put:   mov w16, #2\n  b afs_e_common\n"
+        "afs_e_args:  mov w16, #3\n  b afs_e_common\n"
+        "afs_e_close: mov w16, #4\n  b afs_e_common\n"
+        "afs_e_file:  mov w16, #5\n  b afs_e_common\n"
+        "afs_e_func:  mov w16, #6\n  b afs_e_common\n"
+        "afs_e_common:\n"
+        "  stp x29, x30, [sp, #-96]!\n"
+        "  mov x29, sp\n"
+        "  stp x0, x1, [sp, #16]\n"
+        "  stp x2, x3, [sp, #32]\n"
+        "  stp x4, x5, [sp, #48]\n"
+        "  stp x6, x7, [sp, #64]\n"
+        "  mrs x0, nzcv\n"
+        "  str x0, [sp, #80]\n"
+        "  mov w0, w16\n"
+        "  add x1, sp, #16\n"
+        "  bl afs_entry\n"
+        "  ldr x16, [sp, #80]\n"
+        "  and x16, x16, #0xE0000000\n"
+        "  cbz x0, 1f\n"
+        "  orr x16, x16, #0x10000000\n"
+        "  str x0, [sp, #16]\n"
+        "1:\n"
+        "  ldp x0, x1, [sp, #16]\n"
+        "  ldp x2, x3, [sp, #32]\n"
+        "  ldp x4, x5, [sp, #48]\n"
+        "  ldp x6, x7, [sp, #64]\n"
+        "  msr nzcv, x16\n"
+        "  ldp x29, x30, [sp], #96\n"
+        "  ret\n");
+#endif
