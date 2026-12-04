@@ -35,8 +35,8 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f $(OUT)/!WindSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
      $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!BoardSetup/KBFlash,ffa $(OUT)/!ShareSetup/!RunImage,e1f \
-     $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!ArchSetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f \
-     $(WORK)/stubs $(WORK)/iconsdone
+     $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!PinSetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f \
+     $(OUT)/!DeskSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -69,6 +69,36 @@ $(OBJ)/when.o: $(SCHEDULER)/c/when $(WORK)/inc/when.h $(SDK_LIBC)
 
 # The Theme page's files (c.themefiles), which test.themetest checks.
 $(WORK)/inc/themefiles.h: h/themefiles
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+# The pages made in the Network page's manner (h.uipage: c.uikit, c.uipage)
+# and their own headers.
+UI_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/jobpage.h $(WORK)/inc/firepage.h $(WORK)/inc/deskpage.h \
+              $(WORK)/inc/filerpage.h $(WORK)/inc/pinpage.h
+UI_OBJS    := $(OBJ)/uikit.o $(OBJ)/uipage.o
+
+$(WORK)/inc/uipage.h: h/uipage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/pinpage.h: h/pinpage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/filerpage.h: h/filerpage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/deskpage.h: h/deskpage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/firepage.h: h/firepage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/jobpage.h: h/jobpage
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
@@ -135,7 +165,7 @@ $(WORK)/inc/usbpointer.h: ../../../HWSupport/USB/h/usbpointer
 
 # The Network page's headers, and the modules' it reads: DHCP_Status's
 # record and the Internet module's Socket_Sysctl records.
-NET_HEADERS := $(WORK)/inc/netfiles.h $(WORK)/inc/netpage.h $(WORK)/inc/dhcpstatus.h $(WORK)/inc/inetstat.h
+NET_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/netfiles.h $(WORK)/inc/netpage.h $(WORK)/inc/dhcpstatus.h $(WORK)/inc/inetstat.h
 
 $(WORK)/inc/netfiles.h: h/netfiles
 	@mkdir -p $(WORK)/inc
@@ -157,7 +187,8 @@ $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
              $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h \
              $(WORK)/inc/bootcopy.h $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(WORK)/inc/drives.h \
              $(WORK)/inc/winereg.h $(WORK)/inc/kbfiles.h $(WORK)/inc/kbfetch.h $(WORK)/inc/kbflash.h \
-             $(WORK)/inc/themefiles.h $(WORK)/inc/archfiles.h $(WORK)/inc/scheduler.h $(WORK)/inc/when.h $(SDK_LIBC)
+             $(WORK)/inc/themefiles.h $(WORK)/inc/archfiles.h $(WORK)/inc/scheduler.h $(WORK)/inc/when.h \
+             $(UI_HEADERS) $(SDK_LIBC)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -168,7 +199,7 @@ $(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/Way
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
 $(WORK)/res/MouseSetup/Templates $(WORK)/res/BoardSetup/Templates \
 $(WORK)/res/ShareSetup/Templates $(WORK)/res/AcctSetup/Templates $(WORK)/res/WineSetup/Templates \
-$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/ArchSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/DeskSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -270,17 +301,32 @@ EXTRA_WineSetup := $(OBJ)/winereg.o
 $(eval $(call page,WineSetup,winesetup,WineSetup))
 # Firewall (c.firesetup; Doc.Plans.Firewall), the Internet module's, its
 # icon mkicons' co_firewall.
+EXTRA_FireSetup := $(OBJ)/firelayout.o $(UI_OBJS)
 $(eval $(call page,FireSetup,firesetup,FireSetup))
+# Desktops (c.desksetup, c.desklayout; Doc.Plans.VirtualDesktops), its own
+# entry since 04/12/2026, the desktops taken off the Windows page; its icon
+# mkicons' co_desks.
+EXTRA_DeskSetup := $(OBJ)/desklayout.o $(UI_OBJS)
+$(eval $(call page,DeskSetup,desksetup,DeskSetup))
 # Scheduled jobs (c.jobsetup; Doc.Plans.ScheduledJobs 5), on the Scheduler
 # module's SWIs, with its rules (c.when) to show them; its icon mkicons'
 # co_jobs.
-EXTRA_JobSetup := $(OBJ)/when.o
+EXTRA_JobSetup := $(OBJ)/when.o $(OBJ)/joblayout.o $(UI_OBJS)
 $(eval $(call page,JobSetup,jobsetup,JobSetup))
-# Archives (c.archsetup, its text c.archfiles; Doc.Plans.Archives 2):
-# which archives ArchiveFS opens as folders.  Its icon is 5.30's own
-# Archive file icon (mkicons, archive_sizes), co_archive.
-EXTRA_ArchSetup := $(OBJ)/archfiles.o
-$(eval $(call page,ArchSetup,archsetup,ArchSetup))
+# Filer (c.filersetup, c.filerlayout), published as !FilrSetup in 5.30
+# Filer's place on 8.00 as the Users page takes Lock's, with 5.30 Filer's
+# own icon, co_filer (copied in iconsdone): 5.30's Filer settings, and
+# since 04/12/2026 the Archives page (c.archfiles; Doc.Plans.Archives 2),
+# file search (Doc.Plans.FileSearch 5) and thumbnails (Doc.Plans.
+# Thumbnails 4) as its sections.  The Archives entry (!ArchSetup) went.
+EXTRA_FilerSetup := $(OBJ)/filerlayout.o $(OBJ)/archfiles.o $(UI_OBJS)
+$(eval $(call page,FilerSetup,filersetup,FilrSetup))
+# Pinboard (c.pinsetup, c.pinlayout), published as !PinSetup in 5.30
+# Pinboard's place on 8.00, with 5.30 Pinboard's own icon, co_pinboard
+# (copied in iconsdone): its list of backdrops has the themes' pictures,
+# and shows the one in use (Andy, 04/12/2026).
+EXTRA_PinSetup := $(OBJ)/pinlayout.o $(UI_OBJS)
+$(eval $(call page,PinSetup,pinsetup,PinSetup))
 # Theme (c.themesetup, its files c.themefiles, tested here by
 # test.themetest; Doc.Plans.ModernTheme 3.5), published as !ThmeSetup in
 # 5.30 Theme's place on 8.00 as the Windows page takes Windows', with 5.30
@@ -324,8 +370,8 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
                    $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!ShareSetup/!RunImage,e1f \
                    $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f \
-                   $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!ArchSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f \
-                   $(OUT)/!ThmeSetup/!RunImage,e1f
+                   $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!PinSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f \
+                   $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!ThmeSetup/$$s,ff9" $(OUT)/!ThmeSetup/ || exit 1; done
 	cp $(WORK)/icons/ThemeSetup/Sprites $(OUT)/!ThmeSetup/Sprites,ff9
@@ -344,9 +390,14 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!ScrnSetup/$$s,ff9" $(OUT)/!ScrnSetup/ || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
+	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!FilrSetup/$$s,ff9" $(OUT)/!FilrSetup/ || exit 1; done
+	for s in CoSprite CoSprite22 CoSprite11; do \
+	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!PinSetup/$$s,ff9" $(OUT)/!PinSetup/ || exit 1; done
+	rm -rf $(OUT)/!ArchSetup             # the Archives page, a Filer section since 04/12/2026
+	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done
 	cp $(WORK)/icons/DiscManager/Sprites $(OUT)/!DiscSetup/Sprites,ff9
-	for p in BootLoader UnixSetup BTSetup RecordSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup FireSetup JoySetup JobSetup ArchSetup; do \
+	for p in BootLoader UnixSetup BTSetup RecordSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup FireSetup JoySetup JobSetup DeskSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done
