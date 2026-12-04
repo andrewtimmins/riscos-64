@@ -35,7 +35,7 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f $(OUT)/!WindSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
      $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!BoardSetup/KBFlash,ffa $(OUT)/!ShareSetup/!RunImage,e1f \
-     $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f \
+     $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!PinSetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f \
      $(OUT)/!DeskSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone
 
 $(WORK)/inc/plugin.h: h/plugin
@@ -75,10 +75,14 @@ $(WORK)/inc/themefiles.h: h/themefiles
 # The pages made in the Network page's manner (h.uipage: c.uikit, c.uipage)
 # and their own headers.
 UI_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/jobpage.h $(WORK)/inc/firepage.h $(WORK)/inc/deskpage.h \
-              $(WORK)/inc/filerpage.h
+              $(WORK)/inc/filerpage.h $(WORK)/inc/pinpage.h
 UI_OBJS    := $(OBJ)/uikit.o $(OBJ)/uipage.o
 
 $(WORK)/inc/uipage.h: h/uipage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/pinpage.h: h/pinpage
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
@@ -195,7 +199,7 @@ $(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/Way
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
 $(WORK)/res/MouseSetup/Templates $(WORK)/res/BoardSetup/Templates \
 $(WORK)/res/ShareSetup/Templates $(WORK)/res/AcctSetup/Templates $(WORK)/res/WineSetup/Templates \
-$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/DeskSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/DeskSetup/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -317,6 +321,12 @@ $(eval $(call page,JobSetup,jobsetup,JobSetup))
 # Thumbnails 4) as its sections.  The Archives entry (!ArchSetup) went.
 EXTRA_FilerSetup := $(OBJ)/filerlayout.o $(OBJ)/archfiles.o $(UI_OBJS)
 $(eval $(call page,FilerSetup,filersetup,FilrSetup))
+# Pinboard (c.pinsetup, c.pinlayout), published as !PinSetup in 5.30
+# Pinboard's place on 8.00, with 5.30 Pinboard's own icon, co_pinboard
+# (copied in iconsdone): its list of backdrops has the themes' pictures,
+# and shows the one in use (Andy, 04/12/2026).
+EXTRA_PinSetup := $(OBJ)/pinlayout.o $(UI_OBJS)
+$(eval $(call page,PinSetup,pinsetup,PinSetup))
 # Theme (c.themesetup, its files c.themefiles, tested here by
 # test.themetest; Doc.Plans.ModernTheme 3.5), published as !ThmeSetup in
 # 5.30 Theme's place on 8.00 as the Windows page takes Windows', with 5.30
@@ -360,7 +370,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
                    $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!ShareSetup/!RunImage,e1f \
                    $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f \
-                   $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f \
+                   $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!PinSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f \
                    $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!ThmeSetup/$$s,ff9" $(OUT)/!ThmeSetup/ || exit 1; done
@@ -381,6 +391,8 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!ScrnSetup/$$s,ff9" $(OUT)/!ScrnSetup/ || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!FilrSetup/$$s,ff9" $(OUT)/!FilrSetup/ || exit 1; done
+	for s in CoSprite CoSprite22 CoSprite11; do \
+	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!PinSetup/$$s,ff9" $(OUT)/!PinSetup/ || exit 1; done
 	rm -rf $(OUT)/!ArchSetup             # the Archives page, a Filer section since 04/12/2026
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done

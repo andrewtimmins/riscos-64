@@ -88,7 +88,10 @@ $(WORK)/Switcher,e1f: $(WORK)/SwitcherTask
 # are the Task Manager's windows, drawn by whoever drew them, and the
 # text is the text a person has read on a RISC OS machine for thirty
 # years.  Porting the task manager means using them, not making
-# something that looks like them.
+# something that looks like them.  One change: M08's "^<&8B>F12" (the
+# System font's Shift arrow) reads "^Shift F12": the outline desktop fonts
+# have no glyph at &8B, so Shutdown showed ^F12 as Task window does (audit,
+# 04/12/2026).
 #
 # RiscOS-64's own Usage window is added to them (c.usage): its window
 # goes into the Templates file here (mkusage), every one of the

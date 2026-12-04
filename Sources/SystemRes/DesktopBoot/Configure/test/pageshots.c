@@ -31,6 +31,7 @@
 #include "firepage.h"
 #include "deskpage.h"
 #include "filerpage.h"
+#include "pinpage.h"
 
 static FILE *out;
 static int   failed, checks, icons, width = 1600;
@@ -531,8 +532,77 @@ static void filer(void)
   shot("filer-add-folder", FL_DWIDTH, NULL, fl_dialogue_v, &m);
 }
 
+/* --- Pinboard ------------------------------------------------------------------- */
+
+static void pp_toolbar_v(const void *m) { pp_toolbar(m); }
+static int  pp_layout_v(const void *m) { return pp_layout(m); }
+static int  pp_dialogue_v(const void *m) { return pp_dialogue(m); }
+
+static void pinboard(void)
+{
+  static pp_model_t m;
+  static char       text[1200];
+  pp_settings_t     s;
+  /* The Pi's files, 04/12/2026: PinSetup's texture 1, then the Modern
+   * theme's ThemeWall over it. */
+  static const char pinsetup[] =
+    "PinboardOptions -G -ITBR -ISV -TTBR -TSV\n"
+    "Backdrop -T BootResources:Configure.Textures.T1 -Colour &77777700  -TextColour &ffffff00\n";
+  static const char wall[] =
+    "| Written by Configure's Theme page (!ThmeSetup): the Modern theme's wallpaper.\n"
+    "X Backdrop -Scale BootResources:!ThemeDefs.Themes.Modern.Backdrop\n";
+
+  load_messages("PinSetup");
+  memset(&m, 0, sizeof m);
+  snprintf(m.theme_leaf[0], 32, "Modern");
+  snprintf(m.theme_name[0], 48, "Modern (light)");
+  snprintf(m.theme_leaf[1], 32, "ModernDark");
+  snprintf(m.theme_name[1], 48, "Modern (dark)");
+  m.nthemes = 2;
+  m.ntiles = 7;
+  pp_defaults(&s);
+  pp_read(pinsetup, &s, m.theme_leaf, m.nthemes);
+  CHECK(s.kind == PK_TILE && s.index == 1 && !s.lighter && s.colour == 0x77777700u && s.text == 0xffffff00u);
+  CHECK(s.grid && s.iconise_to == 5 && s.iconise_vertical && s.tidy_to == 3 && s.tidy_vertical);
+  pp_commands(&s, &m, text, sizeof text);
+  CHECK(strcmp(text, pinsetup) == 0);                       /* 5.30's own lines, byte for byte */
+  CHECK(pp_read_wall(wall, &s, m.theme_leaf, m.nthemes));
+  CHECK(s.kind == PK_THEME && s.index == 0 && s.fit == PF_SCALE);
+  CHECK(pp_row_of(&m, &s) == 0);
+  pp_read("Backdrop -T BootResources:Configure.Textures.T4L\n", &s, m.theme_leaf, m.nthemes);
+  CHECK(s.kind == PK_TILE && s.index == 4 && s.lighter && pp_row_of(&m, &s) == 2 + 3);
+  pp_read("Backdrop -C ADFS::HardDisc.$.Home.andy.Pictures.Hills -Colour &00000000\n", &s, m.theme_leaf,
+          m.nthemes);
+  CHECK(s.kind == PK_OWN && s.fit == PF_CENTRE && strcmp(s.own, "ADFS::HardDisc.$.Home.andy.Pictures.Hills") == 0);
+  CHECK(pp_row_of(&m, &s) == pp_rows(&m) - 1);
+  pp_read("Backdrop -Remove -Colour &99440000\n", &s, m.theme_leaf, m.nthemes);
+  CHECK(s.kind == PK_COLOUR && s.colour == 0x99440000u);
+  s.kind = PK_THEME;
+  s.index = 1;
+  s.fit = PF_SCALE;
+  pp_commands(&s, &m, text, sizeof text);
+  CHECK(strstr(text, "\nBackdrop -S BootResources:!ThemeDefs.Themes.ModernDark.Backdrop -Colour &99440000 ") != NULL);
+
+  pp_defaults(&m.now);
+  pp_read(pinsetup, &m.now, m.theme_leaf, m.nthemes);
+  (void)pp_read_wall(wall, &m.now, m.theme_leaf, m.nthemes);
+  m.page = m.now;
+  shot("pinboard-backdrop", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+  CHECK(showed("Modern (light)") && showed("Modern (dark)") && showed("In use") && showed("Texture 7"));
+  m.page.kind = PK_TILE;
+  m.page.index = 3;
+  shot("pinboard-texture", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+  CHECK(showed("Changes are used when you click Set."));
+  m.section = PP_SEC_ICONS;
+  shot("pinboard-icons", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+  CHECK(showed("The bottom right corner"));
+  m.editing = true;
+  shot("pinboard-own", PP_DWIDTH, NULL, pp_dialogue_v, &m);
+}
+
 int main(void)
 {
+  pinboard();
   filer();
   desktops();
   jobs();
