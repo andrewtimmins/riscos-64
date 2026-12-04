@@ -96,6 +96,28 @@ int main(void)
   s.wake_ticks = 5;
   check(ticks(&s, 1, 10) == SL_NONE, "the timer while awake asks nothing");
 
+  /* *LidHibernate: closed for its time, hibernate, once. */
+  sleep_init(&s);
+  (void)sleep_tick(&s, 1);
+  s.hibernate_ticks = 50;
+  check(ticks(&s, 0, SLEEP_DEBOUNCE) == SL_SLEEP, "closing still sleeps first");
+  s.level = SLEEP_FROZEN;
+  check(ticks(&s, 0, 40) == SL_NONE, "closed for less than its time: nothing more");
+  check(ticks(&s, 0, 20) == SL_HIBERNATE, "closed for its time: hibernate");
+  check(ticks(&s, 0, 200) == SL_NONE, "asked once only");
+  check(ticks(&s, 1, SLEEP_DEBOUNCE) == SL_WAKE, "opening wakes");
+  s.level = SLEEP_AWAKE;
+  check(ticks(&s, 0, SLEEP_DEBOUNCE + 30) == SL_SLEEP, "closed again: sleep");
+  s.level = SLEEP_FROZEN;
+  check(ticks(&s, 1, SLEEP_DEBOUNCE) == SL_WAKE, "opened before its time");
+  s.level = SLEEP_AWAKE;
+  check(ticks(&s, 0, SLEEP_DEBOUNCE + 30) == SL_SLEEP, "closed again, the count from the start");
+  check(ticks(&s, 0, 10) == SL_NONE, "not yet");
+  check(ticks(&s, 0, 20) == SL_HIBERNATE, "then hibernate");
+  sleep_init(&s);
+  (void)sleep_tick(&s, 1);
+  check(ticks(&s, 0, 500) == SL_SLEEP, "never, by default");
+
   printf("sleeptest: %u checks, %u failed\n", checks, failures);
   return failures != 0;
 }
