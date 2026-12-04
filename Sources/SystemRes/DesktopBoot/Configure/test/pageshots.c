@@ -517,7 +517,7 @@ static void filer(void)
   CHECK(!fl_add_dir(s.roots, &s.nroots, "", &why) && strcmp(why, "NoFolder") == 0);
   fl_write_index(&s, "Root old\nHotKey &1EB\nContent on\n", text, sizeof text);
   CHECK(strcmp(text, "Root ADFS::HardDisc.$.Projects\nRoot SDFS::Card.$.Photos\n"
-                     "Exclude ADFS::HardDisc.$.Home.andy.Mail\nContent off\nHidden off\nHotKey &1EB\n") == 0);
+                     "Exclude ADFS::HardDisc.$.Home.andy.Mail\nScope disc\nContent off\nHidden off\nHotKey &1EB\n") == 0);
   fl_remove_dir(s.roots, &s.nroots, 0);
   CHECK(s.nroots == 1 && strcmp(s.roots[0], "SDFS::Card.$.Photos") == 0);
   fl_key_name(0x1EB, text, sizeof text);
