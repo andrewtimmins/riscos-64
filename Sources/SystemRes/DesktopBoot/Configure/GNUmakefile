@@ -248,13 +248,16 @@ $(WORK)/OpenApp.elf: $(OBJ)/openapp.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/openapp.o
 
 $(WORK)/stubs: $(WORK)/OpenApp.elf $(TRYBOOT)/$(WORK)/TryBoot BTSetup/!Run,feb \
-              BTSetup/Messages $(OUT)/!BootLoader/!RunImage,e1f
-	@mkdir -p $(OUT)/!BTSetup
+              BTSetup/Messages RecordSetup/!Run,feb RecordSetup/Messages $(OUT)/!BootLoader/!RunImage,e1f
+	@mkdir -p $(OUT)/!BTSetup $(OUT)/!RecordSetup
 	rm -rf $(OUT)/!WiFiSetup             # where an older build put Wi-Fi's entry
 	cp $(TRYBOOT)/$(WORK)/TryBoot $(OUT)/!BootLoader/TryBoot,ffa
 	cp BTSetup/!Run,feb $(OUT)/!BTSetup/
 	$(CROSS)strip -o $(OUT)/!BTSetup/OpenApp,e1f $(WORK)/OpenApp.elf
 	cp BTSetup/Messages $(OUT)/!BTSetup/Messages,fff
+	cp RecordSetup/!Run,feb $(OUT)/!RecordSetup/
+	$(CROSS)strip -o $(OUT)/!RecordSetup/OpenApp,e1f $(WORK)/OpenApp.elf
+	cp RecordSetup/Messages $(OUT)/!RecordSetup/Messages,fff
 	touch $@
 
 # The icons, to 5.30's standard (mkicons): each page's CoSprite, CoSprite22
@@ -290,7 +293,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done
 	cp $(WORK)/icons/DiscManager/Sprites $(OUT)/!DiscSetup/Sprites,ff9
-	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup; do \
+	for p in BootLoader UnixSetup BTSetup RecordSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done

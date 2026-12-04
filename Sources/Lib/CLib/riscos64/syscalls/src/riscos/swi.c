@@ -97,6 +97,9 @@ hidden long __riscos_error(const void *error)
 	/* The Camera module's: the same. */
 	if (number > RISCOS_CAMERA_SOURCE && number < RISCOS_CAMERA_SOURCE + 0x80)
 		return -(long)(number - RISCOS_CAMERA_SOURCE);
+	/* The VideoEncode module's: the same. */
+	if (number > RISCOS_VENC_SOURCE && number < RISCOS_VENC_SOURCE + 0x80)
+		return -(long)(number - RISCOS_VENC_SOURCE);
 	value = __riscos_errno_of_error(number);
 	return -(value != 0 ? value : EIO);
 }

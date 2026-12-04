@@ -171,6 +171,10 @@ MMAL     := ../../Sources/HWSupport/MMAL
 # registers /dev/video10 and opens VCHIQ only when a decode asks.  Its
 # BCM2837 build lives in its own work directory.
 VDEC     := ../../Sources/Video/HWSupport/VideoDecode
+# VideoEncode for the VideoCore (BOARD=bcm2837: MMAL's ril.video_encode,
+# the VideoEncode SWIs and /dev/video11; Doc.Plans.VideoEncode), after
+# VCHIQ; it opens VCHIQ only when an encode asks.
+VENC     := ../../Sources/Video/HWSupport/VideoEncode
 # ScreenModes before the display driver, so that it hears the driver
 # arrive (Service_DisplayChanged), as Video.UserI.ScrModes c.ScrModes
 # (service_displaychanged) says it must be.
@@ -242,7 +246,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
             $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(BCMVIDEO)/$(WORK)/BCMVideo $(VIDEOCORE)/$(WORK)/VideoCore \
-            $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(VDEC)/work-bcm2837/VideoDecode $(SOUNDMODS) \
+            $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(VDEC)/work-bcm2837/VideoDecode $(VENC)/work-bcm2837/VideoEncode $(SOUNDMODS) \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
             $(WIMP)/$(WORK)/Wimp $(DRAGASPR)/$(WORK)/DragASprite \
             $(DRAGANOBJ)/$(WORK)/DragAnObject $(TASKWIN)/$(WORK)/TaskWindow \
@@ -296,6 +300,7 @@ components:
 	  $(MAKE) -s -C $(SOUND)/$$m || exit 1; done
 	@$(MAKE) -s -C $(MMAL)
 	@$(MAKE) -s -C $(VDEC) BOARD=bcm2837
+	@$(MAKE) -s -C $(VENC) BOARD=bcm2837
 	@$(MAKE) -s -C $(COLOURS)
 	@$(MAKE) -s -C $(DRAW)
 	@$(MAKE) -s -C $(FONTS)
