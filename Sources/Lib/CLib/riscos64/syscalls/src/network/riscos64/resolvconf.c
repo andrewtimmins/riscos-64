@@ -10,7 +10,9 @@
 /* RiscOS-64: with no /etc/resolv.conf, the servers and the domain are the
  * Resolver module's own, Inet$Resolvers (addresses separated by spaces,
  * which DHCP or !Internet sets) and Inet$LocalDomain (Sources.Networking.
- * Resolver c.module), so a program finds names as the desktop does. */
+ * Resolver c.module), and the IPv6 servers in Inet$Resolvers6 (the
+ * Internet module's, from router advertisements or DHCPv6), so a program
+ * finds names as the desktop does. */
 static size_t riscos_var(const char *name, char *to, size_t size)
 {
 	long r[10];
@@ -98,17 +100,27 @@ int __get_resolv_conf(struct resolvconf *conf, char *search, size_t search_sz)
 	__fclose_ca(f);
 
 no_resolv_conf:
-	if (!nns && riscos_var("Inet$Resolvers", line, sizeof line)) {
-		char *p = line, *z;
-		while (*p && nns < MAXNS) {
-			while (*p == ' ' || *p == ',') p++;
-			for (z = p; *z && *z != ' ' && *z != ','; z++);
-			if (z == p) break;
-			char c = *z; *z = 0;
-			if (__lookup_ipliteral(conf->ns+nns, p, AF_UNSPEC) > 0) nns++;
-			*z = c; p = z;
+	if (!nns) {
+		/* Inet$Resolvers (IPv4, DHCP's or !Internet's), then
+		 * Inet$Resolvers6 (IPv6: RDNSS or DHCPv6, Doc.Plans.IPv6; a
+		 * link-local one carries %ifname, which __lookup_ipliteral
+		 * takes), up to MAXNS in all. */
+		static const char *const vars[] = { "Inet$Resolvers", "Inet$Resolvers6" };
+		int found = 0;
+		for (int v = 0; v < 2 && nns < MAXNS; v++) {
+			if (!riscos_var(vars[v], line, sizeof line)) continue;
+			found = 1;
+			char *p = line, *z;
+			while (*p && nns < MAXNS) {
+				while (*p == ' ' || *p == ',') p++;
+				for (z = p; *z && *z != ' ' && *z != ','; z++);
+				if (z == p) break;
+				char c = *z; *z = 0;
+				if (__lookup_ipliteral(conf->ns+nns, p, AF_UNSPEC) > 0) nns++;
+				*z = c; p = z;
+			}
 		}
-		if (search && !*search && riscos_var("Inet$LocalDomain", line, sizeof line)
+		if (found && search && !*search && riscos_var("Inet$LocalDomain", line, sizeof line)
 		    && strlen(line) < search_sz)
 			memcpy(search, line, strlen(line)+1);
 	}

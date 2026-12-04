@@ -10,7 +10,8 @@
  * Linux's struct sockaddr_in is 4.3BSD's shape, a 16-bit family then the
  * port and address, which the module takes and gives through its
  * original SWIs (c.socket get_sockaddr, put_sockaddr), so addresses pass
- * as they are.  Option levels and names, message flags and ioctls are
+ * as they are; sockaddr_in6 likewise (Linux's 28 bytes, family 10).
+ * Option levels and names, message flags and ioctls are
  * 4.4BSD's in the module and are given it as such; its errors are
  * 4.4BSD's errno, which __riscos_error turns into Linux's. */
 
@@ -114,6 +115,22 @@ static long bsd_option(long level, long name, long *bsd_level)
 		case IP_MULTICAST_LOOP: return 11;
 		case IP_ADD_MEMBERSHIP: return 12;
 		case IP_DROP_MEMBERSHIP: return 13;
+		default: return -1;
+		}
+	}
+	if (level == IPPROTO_IPV6) {
+		/* Linux's numbers (netinet/in.h) to 4.4BSD/KAME's, which the
+		 * module has (Doc.Plans.IPv6). */
+		*bsd_level = IPPROTO_IPV6;
+		switch (name) {
+		case IPV6_UNICAST_HOPS: return 4;
+		case IPV6_MULTICAST_IF: return 9;
+		case IPV6_MULTICAST_HOPS: return 10;
+		case IPV6_MULTICAST_LOOP: return 11;
+		case IPV6_ADD_MEMBERSHIP: return 12;    /* = IPV6_JOIN_GROUP */
+		case IPV6_DROP_MEMBERSHIP: return 13;   /* = IPV6_LEAVE_GROUP */
+		case IPV6_V6ONLY: return 27;
+		case IPV6_TCLASS: return 61;
 		default: return -1;
 		}
 	}
@@ -267,7 +284,8 @@ hidden long __riscos_sys_socket(long n, long a, long b, long c, long d, long e, 
 	switch (n) {
 	case SYS_socket:
 		if (a == AF_UNIX) return __riscos_unix_socket(b, c);   /* the kernel's (sys_unix.c) */
-		if (a != AF_INET) return -EAFNOSUPPORT;
+		/* AF_INET6: Linux's 10, which the module takes as it is. */
+		if (a != AF_INET && a != AF_INET6) return -EAFNOSUPPORT;
 		if (b & ~(0xf | SOCK_NONBLOCK | SOCK_CLOEXEC)) return -EINVAL;
 		return made(sock(Socket_Creat, a, b & 0xf, c, 0, 0, 0), b);
 	case SYS_socketpair:
