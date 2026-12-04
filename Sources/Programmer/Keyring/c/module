@@ -1,0 +1,946 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* Keyring: each account's saved passwords (Doc.Plans.Keyring).
+ *
+ * One keyring an account, <home>.Choices.Keyring.Login, 0600, the
+ * account's, sealed with a key made from the account's password (c.store).
+ * The Users module unlocks it at the log-in, the lock screen and *Unlock,
+ * locks it at the log-off and re-seals it when the password changes; while
+ * it is unlocked its items are kept here (c.items), one keyring a uid.
+ *
+ * SWIs (chunk &827C0):
+ *
+ *   0 Unlock          R0 flags, R1 name (0 the caller's), R2 password.
+ *                     No file yet: the password is checked by Users_Check
+ *                     and a new keyring is made.
+ *   1 Lock            R0 flags, R1 name (0).
+ *   2 Status          R0 flags, R1 name (0) -> R0 bit 0 there is a file, 1
+ *                     unlocked, 2 the account has no password, 3 the last
+ *                     unlock failed; R1 the number of items (if unlocked).
+ *   3 Store           R0 flags (bit 0 replace the item with exactly these
+ *                     attributes), R1 label, R2 attributes ("name\0value\0"
+ *                     ... "\0"), R3 secret, R4 its length, R5 content type
+ *                     (0 "text/plain") -> R0 the item's id.
+ *   4 Search          R0 flags, R1 attributes to match (0 or "\0": all), R2
+ *                     0 or the id to go on after -> R0 the next id, or 0.
+ *   5 Read            R0 what (0 label, 1 attributes, 2 secret, 3 content
+ *                     type, 4 created and modified: two 8-byte numbers of
+ *                     seconds since 1970), R1 id, R2 buffer, R3 size -> R3
+ *                     the whole length.
+ *   6 Delete          R1 id.
+ *   7 Modify          R0 what (0 label, 1 attributes, 2 secret), R1 id, R2
+ *                     data, R3 length (0: the string's own, label only).
+ *   8 ChangePassword  R0 flags, R1 name (0), R2 old, R3 new.
+ *   9 Reset           R0 flags, R1 name (0), R2 the current password: the
+ *                     file kept as Login-old and a new empty keyring made.
+ *  10 SelfTest        -> R0 the number of checks that failed.
+ *
+ * Only the account itself (by its effective uid) or root reaches a
+ * keyring; root names one by R1.  Every unlock, lock and failure is said
+ * on the serial log, never a password or a secret.
+ *
+ * SMP-safe: the keyrings are behind one mutex, held across each SWI's
+ * work (a file is small; the PBKDF2 of an unlock is done outside it). */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+#include "time.h"
+#include "userdb.h"
+
+#include "mbedtls_riscos64.h"
+
+#include "KeyringHdr.h"
+#include "keyring.h"
+
+const void *Resources(void);
+
+#define ERROR_BASE    0x827C0
+#define ERR_LOCKED    (ERROR_BASE + 0)
+#define ERR_BADPASS   (ERROR_BASE + 1)
+#define ERR_NOITEM    (ERROR_BASE + 2)
+#define ERR_NOTYOURS  (ERROR_BASE + 3)
+#define ERR_DAMAGED   (ERROR_BASE + 4)
+#define ERR_NOHOME    (ERROR_BASE + 5)
+#define ERR_NOMEM     (ERROR_BASE + 6)
+#define ERR_BADARGS   (ERROR_BASE + 7)
+
+#define Users_Check   0x81E12
+
+#define MAX_SECRET    (1u << 20)
+#define FLAG_C        (1ul << 29)       /* OS_ReadLine32: Escape */
+
+static messages_t messages = MESSAGES_INIT("Resources:$.Resources.Keyring.Messages");
+
+typedef struct ring {
+  struct ring *next;
+  uint32_t     uid, gid;
+  bool         unlocked;
+  bool         failed;                   /* the last unlock's password did not open it */
+  keyring_t    k;
+} ring_t;
+
+static mtx_t   lock;
+static ring_t *rings;
+
+bool kr_random(uint8_t *out, size_t length)
+{
+  return mbedtls_riscos64_random(out, length);
+}
+
+/* --- small things ------------------------------------------------------ */
+
+static void klog(const char *format, ...)
+{
+  static void (*put)(long c);
+  char        line[300];
+  va_list     ap;
+
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+static _kernel_oserror *err(int number, const char *token_default, const char *p0)
+{
+  return messages_error(&messages, number, token_default, p0, NULL);
+}
+
+static _kernel_oserror *from_result(kr_result_t r)
+{
+  switch (r) {
+  case KR_OK:      return NULL;
+  case KR_BADPASS: return err(ERR_BADPASS, "BadPass:The password does not open the keyring", NULL);
+  case KR_NOITEM:  return err(ERR_NOITEM, "NoItem:There is no such item in the keyring", NULL);
+  case KR_NOMEM:   return err(ERR_NOMEM, "NoMem:Not enough memory for the keyring", NULL);
+  default:         return err(ERR_DAMAGED, "Damaged:The keyring file is damaged", NULL);
+  }
+}
+
+static uint64_t now(void)
+{
+  time_t t = time(NULL);
+
+  return t > 0 ? (uint64_t)t : 0;
+}
+
+static void read_var(const char *name, char *out, size_t size)
+{
+  long got = 0;
+
+  out[0] = 0;
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), name, out, (long)size - 1, 0L, 3L, &got) != NULL ||
+      got < 0 || (size_t)got >= size)
+    got = 0;
+  out[got] = 0;
+}
+
+/* The caller's effective uid. */
+static uint32_t caller_euid(void)
+{
+  uint32_t ids[6];
+
+  if (_swix(OS_Process, _INR(0, 3), 20L, 0L, ids, (long)sizeof ids) != NULL)
+    return 0xFFFFFFFFu;
+  return ids[1];
+}
+
+typedef struct {
+  char     name[33];
+  uint32_t uid, gid;
+  char     home[160];                    /* POSIX */
+} who_t;
+
+static bool who_by(int field, const char *value, who_t *w)
+{
+  userdb_file_t f;
+  char          line[USERDB_LINE], *fields[7];
+  bool          found = false;
+
+  if (userdb_load(USERDB_PASSWD, &f) != NULL)
+    return false;
+  if (userdb_find(&f, field, value, line, sizeof line) && userdb_split(line, fields, 7) >= 6) {
+    snprintf(w->name, sizeof w->name, "%s", fields[0]);
+    w->uid = (uint32_t)strtoul(fields[2], NULL, 10);
+    w->gid = (uint32_t)strtoul(fields[3], NULL, 10);
+    snprintf(w->home, sizeof w->home, "%s", fields[5]);
+    found = true;
+  }
+  userdb_free(&f);
+  return found;
+}
+
+/* Whose keyring a call is for: R1's account (root only, or the caller's
+ * own name) or the caller's. */
+static _kernel_oserror *whose(uint64_t name_ptr, who_t *w)
+{
+  uint32_t euid = caller_euid();
+  char     number[16];
+
+  if (name_ptr != 0 && ((const char *)(uintptr_t)name_ptr)[0] != '\0') {
+    char name[40];
+
+    snprintf(name, sizeof name, "%s", (const char *)(uintptr_t)name_ptr);
+    if (!who_by(0, name, w))
+      return err(ERR_NOTYOURS, "NoUser:There is no account called %0", name);
+    if (euid != 0 && euid != w->uid)
+      return err(ERR_NOTYOURS, "NotYours:Only the account itself or root may use its keyring", NULL);
+    return NULL;
+  }
+  snprintf(number, sizeof number, "%u", (unsigned)euid);
+  if (!who_by(2, number, w))
+    return err(ERR_NOTYOURS, "NoAccount:The caller has no account, so no keyring", NULL);
+  return NULL;
+}
+
+/* The account's home as a RISC OS name, as the Users module makes it
+ * (Programmer.Users c.accounts account_home_riscos). */
+static bool home_riscos(const who_t *w, char *out, size_t size)
+{
+  char        base[200];
+  const char *rest;
+
+  if (strncmp(w->home, "/home/", 6) == 0) {
+    read_var("UnixFS$/home", base, sizeof base);
+    if (base[0] == '\0') {
+      size_t n;
+
+      read_var("Boot$Dir", base, sizeof base);
+      n = strlen(base);
+      if (n < 7 || strcmp(base + n - 6, ".!Boot") != 0)
+        return false;
+      strcpy(base + n - 6, ".Home");
+    }
+    rest = w->home + 6;
+  } else if (strncmp(w->home, "/root", 5) == 0) {
+    read_var("UnixFS$/root", base, sizeof base);
+    if (base[0] == '\0')
+      return false;
+    rest = w->home[5] == '/' ? w->home + 6 : "";
+  } else
+    return false;
+  if ((size_t)snprintf(out, size, "%s%s%s", base, rest[0] != '\0' ? "." : "", rest) >= size)
+    return false;
+  for (char *p = out + strlen(base); *p != '\0'; p++)
+    if (*p == '/')
+      *p = '.';
+  return true;
+}
+
+/* <home>.Choices.Keyring and its Login (leaf may be "Login", "Login-old",
+ * "Login-new"). */
+static bool keyring_path(const who_t *w, const char *leaf, char *out, size_t size)
+{
+  char home[256];
+
+  if (!home_riscos(w, home, sizeof home))
+    return false;
+  if (leaf == NULL)
+    return (size_t)snprintf(out, size, "%s.Choices.Keyring", home) < size;
+  return (size_t)snprintf(out, size, "%s.Choices.Keyring.%s", home, leaf) < size;
+}
+
+/* A RISC OS name's POSIX one (/FS/Disc/a/b), as Users' account_posix_name. */
+static bool posix_name(const char *riscos, char *out, size_t size)
+{
+  char       *canonical = malloc(512);    /* the RMA: FileSwitch checks it */
+  const char *colons, *dollar, *p;
+  size_t      used;
+  bool        ok = false;
+
+  if (canonical == NULL)
+    return false;
+  if (_swix(OS_FSControl, _INR(0, 5), 37L, riscos, canonical, 0L, 0L, 512L) == NULL &&
+      (colons = strstr(canonical, "::")) != NULL && (dollar = strstr(colons, ".$")) != NULL) {
+    used = (size_t)snprintf(out, size, "/%.*s/%.*s", (int)(colons - canonical), canonical,
+                            (int)(dollar - colons - 2), colons + 2);
+    for (p = dollar + 2; *p != '\0' && used + 2 < size; p++)
+      out[used++] = *p == '.' ? '/' : *p == '/' ? '.' : *p;
+    out[used] = '\0';
+    ok = used + 2 < size;
+  }
+  free(canonical);
+  return ok;
+}
+
+/* Owner and mode, as the Users module sets them (OS_Path 15 and 14). */
+static void own(const char *riscos, const who_t *w, long mode)
+{
+  char posix[512];
+
+  if (!posix_name(riscos, posix, sizeof posix))
+    return;
+  if (caller_euid() == 0)
+    (void)_swix(OS_Path, _INR(0, 3) | _INR(6, 7), 15L, posix, (long)w->uid, (long)w->gid, -1L, 0L);
+  (void)_swix(OS_Path, _INR(0, 2) | _INR(6, 7), 14L, posix, mode, -1L, 0L);
+}
+
+/* The file's bytes (malloc'd), or NULL with *missing if there is none. */
+static uint8_t *load(const char *name, size_t *length, bool *missing)
+{
+  long     type = 0, size = 0;
+  uint8_t *buf;
+
+  *missing = false;
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, name, &type, &size) != NULL ||
+      type != 1) {
+    *missing = type == 0;
+    return NULL;
+  }
+  if (size <= 0 || size > 64L * 1024 * 1024 || (buf = malloc((size_t)size)) == NULL)
+    return NULL;
+  if (_swix(OS_File, _INR(0, 3), 16L, name, buf, 0L) != NULL) {
+    free(buf);
+    return NULL;
+  }
+  *length = (size_t)size;
+  return buf;
+}
+
+/* The keyring written: Login-new, then renamed over Login (POSIX rename,
+ * OS_Path 4), so a failure part way leaves the old file whole. */
+static _kernel_oserror *save(const who_t *w, const keyring_t *k)
+{
+  char             dir[300], name[300], tmp[300], from[512], to[512];
+  uint8_t         *file = NULL;
+  size_t           length = 0;
+  kr_result_t      r;
+  _kernel_oserror *e;
+  long             type = 0;
+
+  if (!keyring_path(w, NULL, dir, sizeof dir) || !keyring_path(w, "Login", name, sizeof name) ||
+      !keyring_path(w, "Login-new", tmp, sizeof tmp))
+    return err(ERR_NOHOME, "NoHome:%0 has no home directory for a keyring", w->name);
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0), 17L, dir, &type) != NULL || type == 0) {
+    if ((e = _swix(OS_File, _INR(0, 1) | _IN(4), 8L, dir, 0L)) != NULL)
+      return e;
+    own(dir, w, 0700);
+  }
+  if ((r = kr_seal(k, &file, &length)) != KR_OK)
+    return from_result(r);
+  e = _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, tmp, 0xFFDL, file, file + length);
+  free(file);
+  if (e != NULL)
+    return e;
+  own(tmp, w, 0600);
+  if (posix_name(tmp, from, sizeof from) && posix_name(dir, to, sizeof to) &&
+      strlen(to) + 7 < sizeof to) {
+    strcat(to, "/Login");
+    if (_swix(OS_Path, _INR(0, 1) | _IN(2), 4L, from, to) == NULL)
+      return NULL;
+  }
+  /* No POSIX rename: delete and rename, RISC OS's way. */
+  (void)_swix(OS_File, _INR(0, 1), 6L, name);
+  return _swix(OS_FSControl, _INR(0, 2), 25L, tmp, name);
+}
+
+static ring_t *find_ring(uint32_t uid)
+{
+  for (ring_t *r = rings; r != NULL; r = r->next)
+    if (r->uid == uid)
+      return r;
+  return NULL;
+}
+
+static ring_t *ring_for(const who_t *w)
+{
+  ring_t *r = find_ring(w->uid);
+
+  if (r == NULL && (r = calloc(1, sizeof *r)) != NULL) {
+    r->uid = w->uid;
+    r->gid = w->gid;
+    r->next = rings;
+    rings = r;
+  }
+  return r;
+}
+
+static bool has_password(const char *name)
+{
+  /* Users_Check with the empty password succeeds only for an account
+   * with none (flags 0: the console's rule).  Its 2 s on a failure are
+   * the price; Status is not called often. */
+  long uid = 0;
+
+  return _swix(Users_Check, _INR(0, 4) | _OUT(0), name, "", 0L, 0L, 0L, &uid) != NULL;
+}
+
+/* --- the operations ---------------------------------------------------- */
+
+static _kernel_oserror *do_unlock(const who_t *w, const char *password)
+{
+  char             name[300];
+  uint8_t         *file;
+  size_t           length = 0;
+  bool             missing;
+  keyring_t        k;
+  kr_result_t      r;
+  ring_t          *ring;
+  _kernel_oserror *e = NULL;
+  bool             kept = false;
+
+  if (!keyring_path(w, "Login", name, sizeof name))
+    return err(ERR_NOHOME, "NoHome:%0 has no home directory for a keyring", w->name);
+  mtx_lock(&lock);
+  ring = find_ring(w->uid);
+  mtx_unlock(&lock);
+  if (ring != NULL && ring->unlocked)
+    return NULL;
+  file = load(name, &length, &missing);
+  if (file == NULL && !missing)
+    return err(ERR_DAMAGED, "Damaged:The keyring file is damaged", NULL);
+  if (file == NULL) {
+    /* None yet: made, with a password the Users module accepts. */
+    if ((e = _swix(Users_Check, _INR(0, 4), w->name, password, 0L, 0L, 0L)) != NULL) {
+      klog("keyring: %s: no keyring yet, and the password was refused", w->name);
+      return e;
+    }
+    if ((r = kr_create(&k, password, 0)) != KR_OK)
+      return from_result(r);
+    if ((e = save(w, &k)) != NULL) {
+      kr_free(&k);
+      klog("keyring: %s's new keyring could not be saved: %s", w->name, e->errmess);
+      return e;
+    }
+    klog("keyring: %s's keyring made", w->name);
+  } else {
+    r = kr_open(&k, file, length, password);
+    kr_wipe(file, length);
+    free(file);
+    if (r != KR_OK) {
+      mtx_lock(&lock);
+      if ((ring = ring_for(w)) != NULL && r == KR_BADPASS)
+        ring->failed = true;
+      mtx_unlock(&lock);
+      klog("keyring: %s's keyring not unlocked (%s)", w->name,
+           r == KR_BADPASS ? "not that password" : "damaged");
+      return from_result(r);
+    }
+  }
+  mtx_lock(&lock);
+  ring = ring_for(w);
+  if (ring == NULL)
+    e = from_result(KR_NOMEM);
+  else if (!ring->unlocked) {            /* else another unlock won: its copy is kept */
+    ring->k = k;
+    ring->unlocked = true;
+    ring->failed = false;
+    kept = true;
+  }
+  mtx_unlock(&lock);
+  if (!kept)
+    kr_free(&k);
+  if (e == NULL)
+    klog("keyring: %s's keyring unlocked (%u items)", w->name,
+         ring != NULL ? (unsigned)ring->k.count : 0u);
+  return e;
+}
+
+static void do_lock(const who_t *w)
+{
+  ring_t *r;
+
+  mtx_lock(&lock);
+  if ((r = find_ring(w->uid)) != NULL && r->unlocked) {
+    kr_free(&r->k);
+    r->unlocked = false;
+    klog("keyring: %s's keyring locked", w->name);
+  }
+  mtx_unlock(&lock);
+}
+
+/* With the lock held: the caller's unlocked ring, or an error. */
+static _kernel_oserror *unlocked(const who_t *w, ring_t **out)
+{
+  ring_t *r = find_ring(w->uid);
+
+  if (r == NULL || !r->unlocked)
+    return err(ERR_LOCKED, "Locked:The keyring is locked: unlock it with your password first", NULL);
+  *out = r;
+  return NULL;
+}
+
+static size_t give(uint64_t buffer, size_t size, const void *data, size_t length)
+{
+  if (buffer != 0 && size != 0)
+    memcpy((void *)(uintptr_t)buffer, data, length < size ? length : size);
+  return length;
+}
+
+_kernel_oserror *keyring_swi(int number, _kernel_swi_regs *r, void *pw)
+{
+  who_t            w;
+  ring_t          *ring;
+  _kernel_oserror *e;
+  char             password[256], password2[256];
+  (void)pw;
+
+  if (number == 10) {                    /* SelfTest */
+    extern unsigned keyring_self_test(void);
+    r->r[0] = (int)keyring_self_test();
+    return NULL;
+  }
+  if (number > 10)
+    return err(ERR_BADARGS, "BadSWI:Keyring has no SWI of that number", NULL);
+  if ((number <= 2 || number == 8 || number == 9) && (e = whose(r->r[1], &w)) != NULL)
+    return e;
+  if (number >= 3 && number <= 7 && (e = whose(0, &w)) != NULL)
+    return e;
+
+  switch (number) {
+  case 0:                                /* Unlock */
+    snprintf(password, sizeof password, "%s", r->r[2] != 0 ? (const char *)(uintptr_t)r->r[2] : "");
+    e = do_unlock(&w, password);
+    kr_wipe(password, sizeof password);
+    return e;
+
+  case 1:                                /* Lock */
+    do_lock(&w);
+    return NULL;
+
+  case 2: {                              /* Status */
+    char     name[300];
+    long     type = 0;
+    uint32_t flags = 0, items = 0;
+
+    if (keyring_path(&w, "Login", name, sizeof name) &&
+        _swix(OS_File, _INR(0, 1) | _OUT(0), 17L, name, &type) == NULL && type == 1)
+      flags |= 1;
+    mtx_lock(&lock);
+    if ((ring = find_ring(w.uid)) != NULL) {
+      if (ring->unlocked) {
+        flags |= 2;
+        items = (uint32_t)ring->k.count;
+      }
+      if (ring->failed)
+        flags |= 8;
+    }
+    mtx_unlock(&lock);
+    if ((r->r[0] & 1) != 0 && !has_password(w.name))
+      flags |= 4;
+    r->r[0] = (int)flags;
+    r->r[1] = (int)items;
+    return NULL;
+  }
+
+  case 3: {                              /* Store */
+    const char *attrs = (const char *)(uintptr_t)r->r[2];
+    size_t      attrs_len;
+    uint32_t    id = 0;
+    kr_result_t res;
+
+    if (attrs == NULL || (size_t)r->r[4] > MAX_SECRET || (r->r[4] != 0 && r->r[3] == 0) ||
+        (attrs_len = kr_attrs_length(attrs, 64 * 1024)) == 0)
+      return err(ERR_BADARGS, "BadArgs:The keyring was given a bad item", NULL);
+    mtx_lock(&lock);
+    if ((e = unlocked(&w, &ring)) == NULL) {
+      res = kr_store(&ring->k, (const char *)(uintptr_t)r->r[1], attrs, attrs_len,
+                     (const uint8_t *)(uintptr_t)r->r[3], (size_t)r->r[4],
+                     (const char *)(uintptr_t)r->r[5], (r->r[0] & 1) != 0, now(), &id);
+      e = from_result(res);
+      if (e == NULL && (e = save(&w, &ring->k)) != NULL)
+        (void)kr_delete(&ring->k, id);   /* not kept if it could not be saved */
+    }
+    mtx_unlock(&lock);
+    if (e == NULL) {
+      r->r[0] = (int)id;
+      klog("keyring: %s stored item %u", w.name, (unsigned)id);
+    }
+    return e;
+  }
+
+  case 4: {                              /* Search */
+    const char *match = (const char *)(uintptr_t)r->r[1];
+    size_t      match_len = 1;
+
+    if (match == NULL)
+      match = "";
+    else if ((match_len = kr_attrs_length(match, 64 * 1024)) == 0)
+      return err(ERR_BADARGS, "BadArgs:The keyring was given a bad item", NULL);
+    mtx_lock(&lock);
+    if ((e = unlocked(&w, &ring)) == NULL)
+      r->r[0] = (int)kr_search(&ring->k, match, match_len, (uint32_t)r->r[2]);
+    mtx_unlock(&lock);
+    return e;
+  }
+
+  case 5: {                              /* Read */
+    kr_item_t *it;
+    size_t     n = 0;
+
+    mtx_lock(&lock);
+    if ((e = unlocked(&w, &ring)) == NULL) {
+      if ((it = kr_find(&ring->k, (uint32_t)r->r[1])) == NULL)
+        e = from_result(KR_NOITEM);
+      else
+        switch (r->r[0]) {
+        case 0: n = give(r->r[2], (size_t)r->r[3], it->label, strlen(it->label) + 1); break;
+        case 1: n = give(r->r[2], (size_t)r->r[3], it->attrs, it->attrs_len); break;
+        case 2: n = give(r->r[2], (size_t)r->r[3], it->secret, it->secret_len); break;
+        case 3: n = give(r->r[2], (size_t)r->r[3], it->type, strlen(it->type) + 1); break;
+        case 4: {
+          uint64_t t[2] = { it->created, it->modified };
+          n = give(r->r[2], (size_t)r->r[3], t, sizeof t);
+          break;
+        }
+        default:
+          e = err(ERR_BADARGS, "BadArgs:The keyring was given a bad item", NULL);
+        }
+    }
+    mtx_unlock(&lock);
+    if (e == NULL)
+      r->r[3] = (int)n;
+    return e;
+  }
+
+  case 6: {                              /* Delete */
+    mtx_lock(&lock);
+    if ((e = unlocked(&w, &ring)) == NULL && (e = from_result(kr_delete(&ring->k,
+                                                                   (uint32_t)r->r[1]))) == NULL)
+      e = save(&w, &ring->k);
+    mtx_unlock(&lock);
+    if (e == NULL)
+      klog("keyring: %s deleted item %u", w.name, (unsigned)r->r[1]);
+    return e;
+  }
+
+  case 7: {                              /* Modify */
+    size_t length = (size_t)r->r[3];
+    char   *data = (char *)(uintptr_t)r->r[2];
+
+    if (data == NULL || length > MAX_SECRET)
+      return err(ERR_BADARGS, "BadArgs:The keyring was given a bad item", NULL);
+    if (length == 0 && r->r[0] == 0)
+      length = strlen(data) + 1;
+    if (r->r[0] == 1 && length == 0)
+      length = kr_attrs_length(data, 64 * 1024);
+    mtx_lock(&lock);
+    if ((e = unlocked(&w, &ring)) == NULL &&
+        (e = from_result(kr_modify(&ring->k, (uint32_t)r->r[1], (int)r->r[0], data, length,
+                                   now()))) == NULL)
+      e = save(&w, &ring->k);
+    mtx_unlock(&lock);
+    return e;
+  }
+
+  case 8: {                              /* ChangePassword */
+    char        name[300];
+    uint8_t    *file;
+    size_t      length = 0;
+    bool        missing;
+    keyring_t   k;
+    kr_result_t res;
+    bool        opened = false, kept = false;
+
+    snprintf(password, sizeof password, "%s", r->r[2] != 0 ? (const char *)(uintptr_t)r->r[2] : "");
+    snprintf(password2, sizeof password2, "%s", r->r[3] != 0 ? (const char *)(uintptr_t)r->r[3] : "");
+    if (!keyring_path(&w, "Login", name, sizeof name)) {
+      e = err(ERR_NOHOME, "NoHome:%0 has no home directory for a keyring", w.name);
+    } else if ((file = load(name, &length, &missing)) == NULL) {
+      e = missing ? NULL : err(ERR_DAMAGED, "Damaged:The keyring file is damaged", NULL);
+    } else {
+      res = kr_open(&k, file, length, password);
+      free(file);
+      opened = res == KR_OK;
+      if (res == KR_OK)
+        res = kr_rekey(&k, password2);
+      e = from_result(res);
+      if (e == NULL && (e = save(&w, &k)) == NULL) {
+        /* What is in memory now matches the new file. */
+        mtx_lock(&lock);
+        if ((ring = ring_for(&w)) != NULL) {
+          if (ring->unlocked)
+            kr_free(&ring->k);
+          ring->k = k;
+          ring->unlocked = true;
+          ring->failed = false;
+          kept = true;
+        }
+        mtx_unlock(&lock);
+        klog("keyring: %s's keyring sealed with the new password", w.name);
+      }
+      if (opened && !kept)
+        kr_free(&k);
+    }
+    kr_wipe(password, sizeof password);
+    kr_wipe(password2, sizeof password2);
+    return e;
+  }
+
+  case 9: {                              /* Reset */
+    char      name[300], old[300];
+    keyring_t k;
+    bool      made, kept = false;
+
+    snprintf(password, sizeof password, "%s", r->r[2] != 0 ? (const char *)(uintptr_t)r->r[2] : "");
+    if ((e = _swix(Users_Check, _INR(0, 4), w.name, password, 0L, 0L, 0L)) != NULL) {
+      kr_wipe(password, sizeof password);
+      return e;
+    }
+    if (!keyring_path(&w, "Login", name, sizeof name) ||
+        !keyring_path(&w, "Login-old", old, sizeof old)) {
+      kr_wipe(password, sizeof password);
+      return err(ERR_NOHOME, "NoHome:%0 has no home directory for a keyring", w.name);
+    }
+    (void)_swix(OS_File, _INR(0, 1), 6L, old);
+    (void)_swix(OS_FSControl, _INR(0, 2), 25L, name, old);
+    e = from_result(kr_create(&k, password, 0));
+    made = e == NULL;
+    kr_wipe(password, sizeof password);
+    if (e == NULL && (e = save(&w, &k)) == NULL) {
+      mtx_lock(&lock);
+      if ((ring = ring_for(&w)) != NULL) {
+        if (ring->unlocked)
+          kr_free(&ring->k);
+        ring->k = k;
+        ring->unlocked = true;
+        ring->failed = false;
+        kept = true;
+      }
+      mtx_unlock(&lock);
+      klog("keyring: %s's keyring started again (the old one kept as Login-old)", w.name);
+    }
+    if (made && !kept)
+      kr_free(&k);
+    return e;
+  }
+  }
+  return NULL;
+}
+
+/* --- commands ---------------------------------------------------------- */
+
+static void say(const char *line)
+{
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+/* The attributes as "name=value, ..." */
+static void attrs_text(const kr_item_t *it, char *out, size_t size)
+{
+  size_t at = 0, used = 0;
+
+  out[0] = '\0';
+  while (at < it->attrs_len && it->attrs[at] != '\0' && used + 4 < size) {
+    const char *n = it->attrs + at, *v = n + strlen(n) + 1;
+
+    used += (size_t)snprintf(out + used, size - used, "%s%s=%s", used != 0 ? ", " : "", n, v);
+    if (used >= size)
+      used = size - 1;
+    at = (size_t)(v - it->attrs) + strlen(v) + 1;
+  }
+}
+
+static _kernel_oserror *cmd_keyring(const char *tail)
+{
+  who_t            w;
+  ring_t          *ring;
+  _kernel_oserror *e;
+  char             line[400], attrs[300];
+
+  if ((e = whose(0, &w)) != NULL)
+    return e;
+  while (*tail == ' ')
+    tail++;
+  if (strncmp(tail, "-delete", 7) == 0 || strncmp(tail, "-Delete", 7) == 0) {
+    uint32_t id = (uint32_t)strtoul(tail + 7, NULL, 10);
+
+    mtx_lock(&lock);
+    if ((e = unlocked(&w, &ring)) == NULL && (e = from_result(kr_delete(&ring->k, id))) == NULL)
+      e = save(&w, &ring->k);
+    mtx_unlock(&lock);
+    if (e == NULL)
+      klog("keyring: %s deleted item %u", w.name, (unsigned)id);
+    return e;
+  }
+  mtx_lock(&lock);
+  ring = find_ring(w.uid);
+  if (ring == NULL || !ring->unlocked) {
+    snprintf(line, sizeof line, "%s's keyring is locked%s.", w.name,
+             ring != NULL && ring->failed ? " (the password given last did not open it)" : "");
+    mtx_unlock(&lock);
+    say(line);
+    return NULL;
+  }
+  snprintf(line, sizeof line, "%s's keyring is unlocked: %u item%s.", w.name,
+           (unsigned)ring->k.count, ring->k.count == 1 ? "" : "s");
+  say(line);
+  for (size_t i = 0; i < ring->k.count; i++) {
+    const kr_item_t *it = &ring->k.items[i];
+
+    attrs_text(it, attrs, sizeof attrs);
+    snprintf(line, sizeof line, "%5u  %-24s %s", (unsigned)it->id, it->label, attrs);
+    say(line);
+  }
+  mtx_unlock(&lock);
+  return NULL;
+}
+
+/* A password from the command line, or asked for without echo. */
+static bool ask(const char *tail, char *out, size_t size)
+{
+  long          length = 0;
+  unsigned long flags = 0;
+
+  while (*tail == ' ')
+    tail++;
+  if (*tail >= ' ') {
+    size_t n = 0;
+
+    while (tail[n] >= ' ' && n + 1 < size) {
+      out[n] = tail[n];
+      n++;
+    }
+    out[n] = '\0';
+    return true;
+  }
+  (void)_swix(OS_Write0, _IN(0), "Password: ");
+  if (_swix(OS_ReadLine32, _INR(0, 4) | _OUT(1) | _OUT(_FLAGS), out, (long)size - 1, 32L, 255L,
+            (long)(1ul << 30), &length, &flags) != NULL || (flags & FLAG_C) != 0) {
+    if ((flags & FLAG_C) != 0)
+      (void)_swix(OS_Byte, _IN(0), 126L);
+    (void)_swix(OS_NewLine, 0);
+    return false;
+  }
+  (void)_swix(OS_NewLine, 0);
+  out[length] = '\0';
+  return true;
+}
+
+_kernel_oserror *keyring_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  char             tail[256], password[256];
+  who_t            w;
+  _kernel_oserror *e;
+  (void)argc;
+  (void)pw;
+
+  snprintf(tail, sizeof tail, "%s", args != NULL ? args : "");
+  for (char *p = tail; *p != '\0'; p++)
+    if (*p < ' ')
+      *p = '\0';
+  switch (cmd_no) {
+  case CMD_Keyring:
+    return cmd_keyring(tail);
+  case CMD_KeyringLock:
+    if ((e = whose(0, &w)) != NULL)
+      return e;
+    do_lock(&w);
+    return NULL;
+  case CMD_KeyringUnlock:
+    if ((e = whose(0, &w)) != NULL)
+      return e;
+    if (!ask(tail, password, sizeof password))
+      return NULL;
+    e = do_unlock(&w, password);
+    kr_wipe(password, sizeof password);
+    return e;
+  case CMD_KeyringTest: {
+    extern unsigned keyring_self_test(void);
+    unsigned failed = keyring_self_test();
+    char     line[80];
+
+    snprintf(line, sizeof line, "Keyring self-test: %u failed", failed);
+    say(line);
+    return NULL;
+  }
+  }
+  return NULL;
+}
+
+/* --- start and end ----------------------------------------------------- */
+
+_kernel_oserror *keyring_init(const char *tail, int podule, void *pw)
+{
+  extern unsigned keyring_self_test(void);
+  (void)tail;
+  (void)podule;
+  (void)pw;
+
+  if (mtx_init(&lock, mtx_plain) != thrd_success)
+    return err(ERR_NOMEM, "NoMem:Not enough memory for the keyring", NULL);
+  if (!mbedtls_riscos64_init())
+    klog("keyring: mbedTLS's PSA layer did not start (the keyring does not use it)");
+  resourcefiles_register(Resources());
+  klog("Keyring: started; self-test: %u failed", keyring_self_test());
+  return NULL;
+}
+
+_kernel_oserror *keyring_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  mtx_lock(&lock);
+  while (rings != NULL) {
+    ring_t *r = rings;
+
+    rings = r->next;
+    if (r->unlocked)
+      kr_free(&r->k);
+    free(r);
+  }
+  mtx_unlock(&lock);
+  mtx_destroy(&lock);
+  mbedtls_riscos64_final();
+  messages_close(&messages);
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void keyring_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service_number, r, Resources());
+  /* The person logged off (the Users module, R2 uid, R3 name): their
+   * keyring is locked (Doc.Plans.Keyring 4). */
+  if (service_number == Service_UserLoggedOff) {
+    ring_t *ring;
+
+    mtx_lock(&lock);
+    if ((ring = find_ring((uint32_t)r->r[2])) != NULL && ring->unlocked) {
+      kr_free(&ring->k);
+      ring->unlocked = false;
+      klog("keyring: uid %u logged off: the keyring is locked", (unsigned)r->r[2]);
+    }
+    mtx_unlock(&lock);
+  }
+}

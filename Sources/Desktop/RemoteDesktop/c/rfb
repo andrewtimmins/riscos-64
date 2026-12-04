@@ -1,0 +1,720 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* rfb: the Remote Framebuffer Protocol's client side, RFC 6143 (section
+ * numbers are the RFC's), with VeNCrypt's TLS (Doc.Plans.RemoteDesktop 3).
+ *
+ * The handshake reads with the transport waiting; afterwards rfb_poll
+ * takes whatever has arrived into one buffer and acts on each message
+ * once all of it is there, so a big rectangle may take several polls
+ * and nothing is decoded twice.  The picture is the caller's (h.rfb,
+ * rfb_view_t), in the pixel format asked for in SetPixelFormat, which is
+ * RISC OS's own 32bpp sprite format, so Raw rectangles are copied as
+ * they come. */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "zlib.h"
+
+#include "rfb.h"
+
+#define IN_MOST (64u * 1024u * 1024u)   /* the most held unread */
+
+struct rfb {
+  rfb_io_t   io;
+  rfb_view_t view;
+  int        minor;                     /* 3, 7 or 8 */
+  int        w, h;
+  uint32_t  *fb;
+  char       name[256];
+  char       security[48];
+  uint8_t   *in;                        /* what has arrived, from in_pos to in_len */
+  size_t     in_pos, in_len, in_room;
+  int        rects_left;                /* in the FramebufferUpdate being read; -1 none */
+  int        dmg_x0, dmg_y0, dmg_x1, dmg_y1;
+  z_stream   z;
+  bool       z_made;
+  uint8_t   *zout;                      /* ZRLE's inflated rectangle */
+  size_t     zout_room;
+  unsigned long      updates;
+  unsigned long long bytes;
+};
+
+static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+static uint32_t be32(const uint8_t *p)
+{
+  return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static void put16(uint8_t *p, unsigned v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void put32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+static bool fail(char *why, size_t size, const char *text)
+{
+  if (why != NULL && size > 0)
+    snprintf(why, size, "%s", text);
+  return false;
+}
+
+rfb_t *rfb_new(const rfb_io_t *io, const rfb_view_t *view)
+{
+  rfb_t *c = calloc(1, sizeof *c);
+
+  if (c == NULL)
+    return NULL;
+  c->io = *io;
+  c->view = *view;
+  c->rects_left = -1;
+  c->in_room = 64 * 1024;
+  if ((c->in = malloc(c->in_room)) == NULL) {
+    free(c);
+    return NULL;
+  }
+  return c;
+}
+
+void rfb_free(rfb_t *c)
+{
+  if (c == NULL)
+    return;
+  if (c->z_made)
+    inflateEnd(&c->z);
+  free(c->zout);
+  free(c->in);
+  free(c);
+}
+
+int rfb_width(const rfb_t *c) { return c->w; }
+int rfb_height(const rfb_t *c) { return c->h; }
+const char *rfb_name(const rfb_t *c) { return c->name; }
+const char *rfb_security(const rfb_t *c) { return c->security; }
+unsigned long rfb_updates(const rfb_t *c) { return c->updates; }
+unsigned long long rfb_bytes(const rfb_t *c) { return c->bytes; }
+
+/* --- the input buffer ---------------------------------------------------- */
+
+static size_t avail(const rfb_t *c) { return c->in_len - c->in_pos; }
+
+/* Room for at least more bytes after in_len, what has been used moved
+ * out of the way first. */
+static bool room_for(rfb_t *c, size_t more)
+{
+  if (c->in_pos > 0 && (c->in_pos == c->in_len || c->in_pos > c->in_room / 2)) {
+    memmove(c->in, c->in + c->in_pos, c->in_len - c->in_pos);
+    c->in_len -= c->in_pos;
+    c->in_pos = 0;
+  }
+  if (c->in_len + more > c->in_room) {
+    size_t   room = c->in_room;
+    uint8_t *n;
+
+    while (room < c->in_len + more)
+      room *= 2;
+    if (room > IN_MOST || (n = realloc(c->in, room)) == NULL)
+      return false;
+    c->in = n;
+    c->in_room = room;
+  }
+  return true;
+}
+
+/* Waiting: at least n bytes there, or false (closed, failed, timed out). */
+static bool need(rfb_t *c, size_t n, char *why, size_t why_size)
+{
+  while (avail(c) < n) {
+    long got;
+
+    if (!room_for(c, n - avail(c) < 4096 ? 4096 : n - avail(c)))
+      return fail(why, why_size, "There is not enough memory");
+    got = c->io.recv(c->io.ctx, c->in + c->in_len, c->in_room - c->in_len);
+    if (got == 0)
+      return fail(why, why_size, "The server closed the connection");
+    if (got < 0)
+      return fail(why, why_size, "The server did not answer in time, or the connection failed");
+    c->in_len += (size_t)got;
+    c->bytes += (unsigned long long)got;
+  }
+  return true;
+}
+
+static const uint8_t *take(rfb_t *c, size_t n)
+{
+  const uint8_t *p = c->in + c->in_pos;
+
+  c->in_pos += n;
+  return p;
+}
+
+/* A reason (a u32 length, then the text), as 7.1.2 and 7.1.3 send it. */
+static bool reason(rfb_t *c, const char *what, char *why, size_t why_size)
+{
+  uint32_t n;
+  char     text[200];
+
+  if (!need(c, 4, why, why_size))
+    return false;
+  n = be32(take(c, 4));
+  if (n > 4096 || !need(c, n, why, why_size))
+    return fail(why, why_size, what);
+  snprintf(text, sizeof text, "%s: %.*s", what, (int)(n < 150 ? n : 150), (const char *)take(c, n));
+  return fail(why, why_size, text);
+}
+
+/* --- security -------------------------------------------------------------- */
+
+static bool vnc_auth(rfb_t *c, const char *password, char *why, size_t why_size)
+{
+  uint8_t key[8], response[16];
+  size_t  n = strlen(password);
+
+  if (n == 0)
+    return fail(why, why_size, "The server asks for a password: give one in the Connect window");
+  memset(key, 0, sizeof key);
+  memcpy(key, password, n > 8 ? 8 : n);
+  if (!need(c, 16, why, why_size))
+    return false;
+  des_vnc_response(key, take(c, 16), response);
+  memset(key, 0, sizeof key);
+  return c->io.send(c->io.ctx, response, 16) ? true : fail(why, why_size, "The connection failed");
+}
+
+static bool security_result(rfb_t *c, bool none, char *why, size_t why_size)
+{
+  uint32_t r;
+
+  if (none && c->minor < 8)
+    return true;                          /* 3.3 and 3.7 send none for None */
+  if (!need(c, 4, why, why_size))
+    return false;
+  r = be32(take(c, 4));
+  if (r == 0)
+    return true;
+  if (c->minor >= 8)
+    return reason(c, "The server refused the connection", why, why_size);
+  return fail(why, why_size, "The server refused the connection (a wrong password?)");
+}
+
+/* VeNCrypt: version 0.2, the subtypes, TLS, then the inner part. */
+static bool vencrypt(rfb_t *c, const char *password, const char *user, char *why, size_t why_size)
+{
+  static const uint8_t version[2] = { 0, 2 };
+  const uint8_t *p;
+  uint8_t        n, out[4];
+  uint32_t       chosen = 0, offered[32];
+  int            have = 0;
+
+  if (c->io.start_tls == NULL)
+    return fail(why, why_size, "TLS is not available here");
+  if (!need(c, 2, why, why_size))
+    return false;
+  p = take(c, 2);
+  if (p[0] == 0 && p[1] < 2)
+    return fail(why, why_size, "The server's VeNCrypt is too old (0.1)");
+  if (!c->io.send(c->io.ctx, version, 2) || !need(c, 1, why, why_size))
+    return fail(why, why_size, "The connection failed");
+  if (*take(c, 1) != 0)
+    return fail(why, why_size, "The server did not accept VeNCrypt 0.2");
+  if (!need(c, 1, why, why_size))
+    return false;
+  n = *take(c, 1);
+  if (n == 0 || !need(c, (size_t)n * 4, why, why_size))
+    return fail(why, why_size, "The server offered no VeNCrypt security");
+  for (int i = 0; i < n; i++) {
+    uint32_t t = be32(take(c, 4));
+    if (have < 32)
+      offered[have++] = t;
+  }
+  /* X509Vnc with a password, X509Plain with a user, X509None otherwise;
+   * whichever of them the server has, in that order of preference. */
+  {
+    uint32_t want[3];
+    int      k = 0;
+
+    if (user[0] != '\0')
+      want[k++] = VENCRYPT_X509PLAIN;
+    if (password[0] != '\0')
+      want[k++] = VENCRYPT_X509VNC;
+    want[k++] = VENCRYPT_X509NONE;
+    for (int j = 0; j < k && chosen == 0; j++)
+      for (int i = 0; i < have; i++)
+        if (offered[i] == want[j])
+          chosen = want[j];
+    for (int i = 0; i < have && chosen == 0; i++)
+      if (offered[i] == VENCRYPT_X509VNC || offered[i] == VENCRYPT_X509PLAIN)
+        chosen = offered[i];
+  }
+  if (chosen == 0)
+    return fail(why, why_size, "The server offers VeNCrypt only without certificates (anonymous "
+                               "TLS), which this computer does not use");
+  put32(out, chosen);
+  if (!c->io.send(c->io.ctx, out, 4) || !need(c, 1, why, why_size))
+    return fail(why, why_size, "The connection failed");
+  if (*take(c, 1) != 1)
+    return fail(why, why_size, "The server could not start TLS");
+  if (avail(c) != 0)
+    return fail(why, why_size, "The server sent more than it should before TLS");
+  if (!c->io.start_tls(c->io.ctx, why, why_size))
+    return false;
+  if (chosen == VENCRYPT_X509VNC) {
+    snprintf(c->security, sizeof c->security, "TLS, VNC password");
+    if (!vnc_auth(c, password, why, why_size))
+      return false;
+  } else if (chosen == VENCRYPT_X509PLAIN) {
+    uint8_t lens[8];
+    size_t  ul = strlen(user), pl = strlen(password);
+
+    snprintf(c->security, sizeof c->security, "TLS, user and password");
+    put32(lens, (uint32_t)ul);
+    put32(lens + 4, (uint32_t)pl);
+    if (!c->io.send(c->io.ctx, lens, 8) || !c->io.send(c->io.ctx, user, ul) ||
+        !c->io.send(c->io.ctx, password, pl))
+      return fail(why, why_size, "The connection failed");
+  } else
+    snprintf(c->security, sizeof c->security, "TLS");
+  /* VeNCrypt always ends with a SecurityResult, whatever the version. */
+  {
+    int minor = c->minor;
+    bool ok;
+
+    c->minor = 8;
+    ok = security_result(c, false, why, why_size);
+    c->minor = minor;
+    return ok;
+  }
+}
+
+/* --- the handshake --------------------------------------------------------- */
+
+bool rfb_handshake(rfb_t *c, int security, const char *password, const char *user, char *why,
+                   size_t why_size)
+{
+  const uint8_t *p;
+  char           reply[13];
+  int            major, minor;
+  int            type = 0;
+
+  /* 7.1.1 ProtocolVersion. */
+  if (!need(c, 12, why, why_size))
+    return false;
+  p = take(c, 12);
+  if (memcmp(p, "RFB ", 4) != 0 || sscanf((const char *)p + 4, "%3d.%3d", &major, &minor) != 2)
+    return fail(why, why_size, "That is not a VNC server");
+  if (major != 3 || minor < 3)
+    return fail(why, why_size, "The server's protocol version is not one this computer speaks");
+  c->minor = minor >= 8 ? 8 : minor >= 7 ? 7 : 3;
+  snprintf(reply, sizeof reply, "RFB 003.00%d\n", c->minor);
+  if (!c->io.send(c->io.ctx, reply, 12))
+    return fail(why, why_size, "The connection failed");
+
+  /* 7.1.2 Security. */
+  if (c->minor == 3) {
+    if (!need(c, 4, why, why_size))
+      return false;
+    type = (int)be32(take(c, 4));
+    if (type == 0)
+      return reason(c, "The server refused the connection", why, why_size);
+  } else {
+    uint8_t n, offered[256];
+    static const int order[4][3] = {
+      { RFB_TYPE_VENCRYPT, RFB_TYPE_VNC, RFB_TYPE_NONE },   /* automatic */
+      { RFB_TYPE_NONE, 0, 0 },
+      { RFB_TYPE_VNC, 0, 0 },
+      { RFB_TYPE_VENCRYPT, 0, 0 } };
+
+    if (!need(c, 1, why, why_size))
+      return false;
+    n = *take(c, 1);
+    if (n == 0)
+      return reason(c, "The server refused the connection", why, why_size);
+    if (!need(c, n, why, why_size))
+      return false;
+    memcpy(offered, take(c, n), n);
+    if (security < 0 || security > 3)
+      security = 0;
+    for (int j = 0; j < 3 && type == 0; j++)
+      for (int i = 0; i < n; i++)
+        if (order[security][j] != 0 && offered[i] == order[security][j] &&
+            (offered[i] != RFB_TYPE_VENCRYPT || c->io.start_tls != NULL))
+          type = offered[i];
+    if (type == 0) {
+      char list[64] = "";
+      for (int i = 0; i < n && strlen(list) < 50; i++)
+        snprintf(list + strlen(list), sizeof list - strlen(list), "%s%d", i ? ", " : "", offered[i]);
+      snprintf(why, why_size, "The server offers none of the security chosen (its types: %s)",
+               list);
+      return false;
+    }
+    {
+      uint8_t t = (uint8_t)type;
+      if (!c->io.send(c->io.ctx, &t, 1))
+        return fail(why, why_size, "The connection failed");
+    }
+  }
+  if (type == RFB_TYPE_NONE) {
+    snprintf(c->security, sizeof c->security, "none");
+    if (!security_result(c, true, why, why_size))
+      return false;
+  } else if (type == RFB_TYPE_VNC) {
+    snprintf(c->security, sizeof c->security, "VNC password");
+    if (!vnc_auth(c, password, why, why_size) || !security_result(c, false, why, why_size))
+      return false;
+  } else if (type == RFB_TYPE_VENCRYPT) {
+    if (!vencrypt(c, password, user, why, why_size))
+      return false;
+  } else {
+    snprintf(why, why_size, "The server asks for security type %d, which this computer does not have",
+             type);
+    return false;
+  }
+
+  /* 7.3.1 ClientInit (shared), 7.3.2 ServerInit. */
+  {
+    uint8_t shared = 1;
+    uint32_t n;
+
+    if (!c->io.send(c->io.ctx, &shared, 1) || !need(c, 24, why, why_size))
+      return fail(why, why_size, "The connection failed");
+    p = take(c, 24);
+    c->w = be16(p);
+    c->h = be16(p + 2);
+    n = be32(p + 20);
+    if (!need(c, n, why, why_size))
+      return false;
+    snprintf(c->name, sizeof c->name, "%.*s", (int)(n < 255 ? n : 255), (const char *)take(c, n));
+    if (c->w <= 0 || c->h <= 0 || c->w > 8192 || c->h > 8192)
+      return fail(why, why_size, "The server's screen is a size this computer cannot show");
+    if ((c->fb = c->view.resize(c->view.owner, c->w, c->h)) == NULL)
+      return fail(why, why_size, "There is not enough memory for the server's screen");
+  }
+
+  /* 7.5.1 SetPixelFormat: RISC OS's 32bpp, &00BBGGRR. */
+  {
+    uint8_t m[20];
+
+    memset(m, 0, sizeof m);
+    m[0] = 0;
+    m[4] = 32;                            /* bits per pixel */
+    m[5] = 24;                            /* depth */
+    m[6] = 0;                             /* little-endian */
+    m[7] = 1;                             /* true colour */
+    put16(m + 8, 255);
+    put16(m + 10, 255);
+    put16(m + 12, 255);
+    m[14] = 0;                            /* red shift */
+    m[15] = 8;
+    m[16] = 16;
+    if (!c->io.send(c->io.ctx, m, 20))
+      return fail(why, why_size, "The connection failed");
+  }
+  /* 7.5.2 SetEncodings. */
+  {
+    static const int32_t enc[] = { RFB_ENC_ZRLE, RFB_ENC_COPYRECT, RFB_ENC_RAW,
+                                   RFB_ENC_DESKTOPSIZE };
+    uint8_t m[4 + 4 * 4];
+
+    m[0] = 2;
+    m[1] = 0;
+    put16(m + 2, 4);
+    for (int i = 0; i < 4; i++)
+      put32(m + 4 + 4 * i, (uint32_t)enc[i]);
+    if (!c->io.send(c->io.ctx, m, sizeof m))
+      return fail(why, why_size, "The connection failed");
+  }
+  {
+    uint8_t m[10];
+
+    m[0] = 3;
+    m[1] = 0;                             /* the whole of it */
+    put16(m + 2, 0);
+    put16(m + 4, 0);
+    put16(m + 6, (unsigned)c->w);
+    put16(m + 8, (unsigned)c->h);
+    if (!c->io.send(c->io.ctx, m, 10))
+      return fail(why, why_size, "The connection failed");
+  }
+  if (c->io.nonblocking != NULL)
+    c->io.nonblocking(c->io.ctx);
+  return true;
+}
+
+/* --- after it -------------------------------------------------------------- */
+
+static bool request(rfb_t *c, bool incremental)
+{
+  uint8_t m[10];
+
+  m[0] = 3;
+  m[1] = incremental ? 1 : 0;
+  put16(m + 2, 0);
+  put16(m + 4, 0);
+  put16(m + 6, (unsigned)c->w);
+  put16(m + 8, (unsigned)c->h);
+  return c->io.send(c->io.ctx, m, 10);
+}
+
+static void damage(rfb_t *c, int x, int y, int w, int h)
+{
+  if (w <= 0 || h <= 0)
+    return;
+  if (c->dmg_x1 <= c->dmg_x0) {
+    c->dmg_x0 = x; c->dmg_y0 = y; c->dmg_x1 = x + w; c->dmg_y1 = y + h;
+  } else {
+    if (x < c->dmg_x0) c->dmg_x0 = x;
+    if (y < c->dmg_y0) c->dmg_y0 = y;
+    if (x + w > c->dmg_x1) c->dmg_x1 = x + w;
+    if (y + h > c->dmg_y1) c->dmg_y1 = y + h;
+  }
+}
+
+static void flush_damage(rfb_t *c)
+{
+  if (c->dmg_x1 > c->dmg_x0 && c->dmg_y1 > c->dmg_y0)
+    c->view.damage(c->view.owner, c->dmg_x0, c->dmg_y0, c->dmg_x1 - c->dmg_x0,
+                   c->dmg_y1 - c->dmg_y0);
+  c->dmg_x0 = c->dmg_y0 = c->dmg_x1 = c->dmg_y1 = 0;
+}
+
+/* ZRLE's stream inflated: all of len bytes, into zout; its length, or -1. */
+static long inflate_rect(rfb_t *c, const uint8_t *data, size_t len, size_t most)
+{
+  if (!c->z_made) {
+    memset(&c->z, 0, sizeof c->z);
+    if (inflateInit(&c->z) != Z_OK)
+      return -1;
+    c->z_made = true;
+  }
+  if (c->zout_room < most) {
+    uint8_t *n = realloc(c->zout, most);
+    if (n == NULL)
+      return -1;
+    c->zout = n;
+    c->zout_room = most;
+  }
+  c->z.next_in = (Bytef *)(uintptr_t)data;
+  c->z.avail_in = (uInt)len;
+  c->z.next_out = c->zout;
+  c->z.avail_out = (uInt)c->zout_room;
+  while (c->z.avail_in > 0) {
+    int r = inflate(&c->z, Z_SYNC_FLUSH);
+    if (r != Z_OK && r != Z_BUF_ERROR)
+      return -1;
+    if (c->z.avail_out == 0 || (r == Z_BUF_ERROR && c->z.avail_in > 0))
+      return -1;
+  }
+  return (long)(c->zout_room - c->z.avail_out);
+}
+
+/* One rectangle of an update, if all of it is there: 1 done, 0 not yet,
+ * -1 wrong. */
+static int rectangle(rfb_t *c, char *why, size_t why_size)
+{
+  const uint8_t *p;
+  int            x, y, w, h;
+  int32_t        enc;
+
+  if (avail(c) < 12)
+    return 0;
+  p = c->in + c->in_pos;
+  x = be16(p);
+  y = be16(p + 2);
+  w = be16(p + 4);
+  h = be16(p + 6);
+  enc = (int32_t)be32(p + 8);
+  p += 12;
+  if (enc == RFB_ENC_DESKTOPSIZE) {
+    c->in_pos += 12;
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192)
+      return fail(why, why_size, "The server's screen changed to a size this computer cannot show"),
+             -1;
+    if ((c->fb = c->view.resize(c->view.owner, w, h)) == NULL)
+      return fail(why, why_size, "There is not enough memory for the server's screen"), -1;
+    c->w = w;
+    c->h = h;
+    c->dmg_x0 = c->dmg_y0 = c->dmg_x1 = c->dmg_y1 = 0;
+    return 1;
+  }
+  if (enc == RFB_ENC_CURSOR) {                 /* not asked for: skipped */
+    size_t n = (size_t)w * (size_t)h * 4 + (size_t)((w + 7) / 8) * (size_t)h;
+    if (avail(c) < 12 + n)
+      return 0;
+    c->in_pos += 12 + n;
+    return 1;
+  }
+  if (x + w > c->w || y + h > c->h)
+    return fail(why, why_size, "The server sent a rectangle outside its screen"), -1;
+  if (enc == RFB_ENC_RAW) {
+    size_t n = (size_t)w * (size_t)h * 4;
+    if (avail(c) < 12 + n)
+      return 0;
+    for (int r = 0; r < h; r++)
+      memcpy(c->fb + (size_t)(y + r) * (size_t)c->w + x, p + (size_t)r * (size_t)w * 4,
+             (size_t)w * 4);
+    c->in_pos += 12 + n;
+  } else if (enc == RFB_ENC_COPYRECT) {
+    int sx, sy;
+    if (avail(c) < 16)
+      return 0;
+    sx = be16(p);
+    sy = be16(p + 2);
+    c->in_pos += 16;
+    if (sx + w > c->w || sy + h > c->h)
+      return fail(why, why_size, "The server sent a copy from outside its screen"), -1;
+    if (sy < y)
+      for (int r = h - 1; r >= 0; r--)
+        memmove(c->fb + (size_t)(y + r) * (size_t)c->w + x,
+                c->fb + (size_t)(sy + r) * (size_t)c->w + sx, (size_t)w * 4);
+    else
+      for (int r = 0; r < h; r++)
+        memmove(c->fb + (size_t)(y + r) * (size_t)c->w + x,
+                c->fb + (size_t)(sy + r) * (size_t)c->w + sx, (size_t)w * 4);
+  } else if (enc == RFB_ENC_ZRLE) {
+    uint32_t n;
+    size_t   tiles = (size_t)((w + 63) / 64) * (size_t)((h + 63) / 64);
+    long     got;
+    if (avail(c) < 16)
+      return 0;
+    n = be32(p);
+    if (avail(c) < 16 + (size_t)n)
+      return 0;
+    got = inflate_rect(c, p + 4, n, tiles * (1 + 127 * 3) + (size_t)w * (size_t)h * 4 + 64);
+    c->in_pos += 16 + (size_t)n;
+    if (got < 0 || !zrle_decode(c->zout, (size_t)got, c->fb, c->w, x, y, w, h))
+      return fail(why, why_size, "The server sent ZRLE data this computer could not read"), -1;
+  } else {
+    snprintf(why, why_size, "The server sent encoding %d, which was not asked for", (int)enc);
+    return -1;
+  }
+  damage(c, x, y, w, h);
+  return 1;
+}
+
+bool rfb_poll(rfb_t *c, char *why, size_t why_size)
+{
+  size_t taken = 0;
+
+  /* What has arrived, up to 16 MB a poll so that the desktop is answered. */
+  while (taken < 16u * 1024u * 1024u) {
+    long got;
+
+    if (!room_for(c, 256 * 1024))
+      return fail(why, why_size, "There is not enough memory");
+    got = c->io.recv(c->io.ctx, c->in + c->in_len, c->in_room - c->in_len);
+    if (got == RFB_IO_AGAIN)
+      break;
+    if (got == 0)
+      return fail(why, why_size, "The server closed the connection");
+    if (got < 0)
+      return fail(why, why_size, "The connection failed");
+    c->in_len += (size_t)got;
+    c->bytes += (unsigned long long)got;
+    taken += (size_t)got;
+  }
+
+  for (;;) {
+    if (c->rects_left >= 0) {
+      while (c->rects_left > 0) {
+        int r = rectangle(c, why, why_size);
+        if (r < 0)
+          return false;
+        if (r == 0)
+          break;
+        c->rects_left--;
+      }
+      if (c->rects_left > 0)
+        break;
+      c->rects_left = -1;
+      c->updates++;
+      flush_damage(c);
+      if (!request(c, true))
+        return fail(why, why_size, "The connection failed");
+      continue;
+    }
+    if (avail(c) < 1)
+      break;
+    switch (c->in[c->in_pos]) {
+    case 0:                                       /* 7.6.1 FramebufferUpdate */
+      if (avail(c) < 4)
+        goto wait;
+      c->rects_left = be16(c->in + c->in_pos + 2);
+      c->in_pos += 4;
+      break;
+    case 1: {                                     /* 7.6.2 SetColourMapEntries */
+      size_t n;
+      if (avail(c) < 6)
+        goto wait;
+      n = 6 + 6 * (size_t)be16(c->in + c->in_pos + 4);
+      if (avail(c) < n)
+        goto wait;
+      c->in_pos += n;
+      break;
+    }
+    case 2:                                       /* 7.6.3 Bell */
+      c->in_pos++;
+      if (c->view.bell != NULL)
+        c->view.bell(c->view.owner);
+      break;
+    case 3: {                                     /* 7.6.4 ServerCutText */
+      size_t n;
+      if (avail(c) < 8)
+        goto wait;
+      n = 8 + (size_t)be32(c->in + c->in_pos + 4);
+      if (avail(c) < n)
+        goto wait;
+      c->in_pos += n;
+      break;
+    }
+    default: {
+      char t[80];
+      snprintf(t, sizeof t, "The server sent message type %d, which this computer does not know",
+               c->in[c->in_pos]);
+      return fail(why, why_size, t);
+    }
+    }
+  }
+wait:
+  flush_damage(c);
+  return true;
+}
+
+bool rfb_key(rfb_t *c, uint32_t keysym, bool down)
+{
+  uint8_t m[8];
+
+  m[0] = 4;
+  m[1] = down ? 1 : 0;
+  m[2] = m[3] = 0;
+  put32(m + 4, keysym);
+  return c->io.send(c->io.ctx, m, 8);
+}
+
+bool rfb_pointer(rfb_t *c, int x, int y, unsigned buttons)
+{
+  uint8_t m[6];
+
+  if (x < 0) x = 0;
+  if (y < 0) y = 0;
+  if (x >= c->w) x = c->w - 1;
+  if (y >= c->h) y = c->h - 1;
+  m[0] = 5;
+  m[1] = (uint8_t)buttons;
+  put16(m + 2, (unsigned)x);
+  put16(m + 4, (unsigned)y);
+  return c->io.send(c->io.ctx, m, 6);
+}
