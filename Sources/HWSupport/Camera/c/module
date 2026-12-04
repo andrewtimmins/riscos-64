@@ -1,0 +1,459 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: the Camera module (Doc.Plans.Webcam): its SWIs (chunk &82600,
+ * Doc.Plans.Allocations), its commands, the privacy switch, and the USB
+ * module's comings and goings (Service_USB).
+ *
+ *   Camera_Enumerate (0)  R0 index from 0 -> R0 camera (1 on) or -1 when
+ *                         there are no more, R1 its name, R2 its modes,
+ *                         R3 bit 0 streaming, R4 the list's generation
+ *                         (it changes as cameras come and go)
+ *   Camera_Formats   (1)  R0 camera, R1 mode index -> R0 fourcc (0 past the
+ *                         last), R1 width, R2 height, R3 the default frame
+ *                         interval (100 ns units), R4 how many intervals,
+ *                         R5 a pointer to them (words)
+ *   Camera_Open      (2)  R0 camera, R1 fourcc (0 any), R2 width, R3 height
+ *                         (0, 0 the largest), R4 interval (0 the default)
+ *                         -> R0 the stream (the camera's number), R1 the
+ *                         fourcc, R2 width, R3 height, R4 interval
+ *   Camera_Frame     (3)  R0 stream, R1 the last sequence number seen (0
+ *                         none), R2 centiseconds to wait for a newer one
+ *                         -> R0 the frame's address or 0 if none came, R1
+ *                         its bytes, R2 its sequence number, R3 its time
+ *                         (ns, monotonic); held until the next call
+ *   Camera_Close     (4)  R0 stream
+ *   Camera_Control   (5)  R0 camera, R1 reason: 0 enumerate (R2 index ->
+ *                         R2 id or 0, R3 min, R4 max, R5 step, R6
+ *                         default, R7 name), 1 read (R2 id -> R3 value),
+ *                         2 write (R2 id, R3 value); ids are V4L2's
+ *   Camera_Privacy   (6)  R0 -1 read, 0 cameras allowed, 1 every camera off
+ *                         -> R0 the state before
+ *   Camera_V4L2     (14)  /dev/video0's ioctls and mmap (c.v4l2)
+ *
+ * Errors are &82600 plus Linux's errno, as VideoDecode's. */
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "usbclient.h"
+
+#include "camera.h"
+#include "CameraHdr.h"
+
+static mtx_t    lock;
+static bool     lock_made;
+static uint32_t generation = 1;
+
+/* The privacy switch: -1 not yet read from Choices, 0 allowed, 1 off. */
+static int      privacy = -1;
+
+void cam_lock(void)
+{
+  if (lock_made)
+    (void)mtx_lock(&lock);
+}
+
+void cam_unlock(void)
+{
+  if (lock_made)
+    (void)mtx_unlock(&lock);
+}
+
+void cam_log(const char *fmt, ...)
+{
+  char    line[256];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+uint64_t cam_now_ns(void)
+{
+  uint64_t f, t;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t) : : "memory");
+  return f != 0 ? (t / f) * 1000000000ull + (t % f) * 1000000000ull / f : 0;
+}
+
+/* Cameras came or went: the generation Camera_Enumerate gives changes, so
+ * the Camera app and the Configure page see it.  (No service call: this
+ * is called from USB's worker with its client lock held, under which
+ * nothing may take the RISC OS lock, h.usbclient.) */
+void cam_changed(void)
+{
+  __atomic_add_fetch(&generation, 1u, __ATOMIC_RELEASE);
+}
+
+/* Choices:Camera.Settings, written by the Configure page: a line "Off"
+ * keeps every camera off from the start.  Read the first time it matters
+ * once Choices: is there (not at ROM initialisation). */
+#define SETTINGS "Choices:Camera.Settings"
+
+bool cam_privacy(void)
+{
+  if (privacy < 0) {
+    char   buf[64];
+    long   type = 0, length = 0;
+    if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, SETTINGS, &type, &length) == NULL) {
+      privacy = 0;
+      if (type == 1 && length > 0 && length < (long)sizeof buf &&
+          _swix(OS_File, _INR(0, 3), 16L, SETTINGS, buf, 0L) == NULL) {
+        buf[length] = '\0';
+        if (strstr(buf, "Off") != NULL)
+          privacy = 1;
+      }
+    }
+    if (privacy < 0)
+      return false;                     /* no Choices yet: allowed, asked again later */
+  }
+  return privacy == 1;
+}
+
+static void privacy_set(int on)
+{
+  privacy = on ? 1 : 0;
+  if (on)
+    cam_stop_all();
+  cam_changed();
+}
+
+/* --- SWIs ------------------------------------------------------------------------ */
+
+static _kernel_oserror *error(int e, const char *text)
+{
+  static _kernel_oserror block;
+  block.errnum = (int)(CAM_ERROR_BASE + (unsigned)e);
+  snprintf(block.errmess, sizeof block.errmess, "Camera: %s", text);
+  return &block;
+}
+
+static cam_t *camera(long n)
+{
+  return n >= 1 && n <= (long)CAM_MAX && cam_list[n - 1].present ? &cam_list[n - 1] : NULL;
+}
+
+_kernel_oserror *cam_swi(int swi_offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *cam_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  cam_t *c;
+
+  (void)pw;
+  switch (swi_offset) {
+  case 0: {                                             /* Enumerate */
+    long want = r->r[0], seen = 0;
+    r->r[0] = -1;
+    r->r[4] = (long)__atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < CAM_MAX; i++)
+      if (cam_list[i].present && seen++ == want) {
+        r->r[0] = (long)cam_list[i].number;
+        r->r[1] = (long)(uintptr_t)cam_list[i].name;
+        r->r[2] = (long)cam_list[i].desc.modes;
+        r->r[3] = cam_list[i].streaming ? 1 : 0;
+        break;
+      }
+    return NULL;
+  }
+  case 1:                                               /* Formats */
+    if ((c = camera(r->r[0])) == NULL)
+      return error(ENODEV, "no such camera");
+    if (r->r[1] < 0 || r->r[1] >= (long)c->desc.modes) {
+      r->r[0] = 0;
+      return NULL;
+    }
+    {
+      const uvc_mode_t *m = &c->desc.mode[r->r[1]];
+      r->r[0] = (long)m->fourcc;
+      r->r[1] = m->width;
+      r->r[2] = m->height;
+      r->r[3] = (long)m->default_interval;
+      r->r[4] = (long)m->intervals;
+      r->r[5] = (long)(uintptr_t)m->interval;
+    }
+    return NULL;
+  case 2: {                                             /* Open */
+    _kernel_oserror *e;
+    if ((c = camera(r->r[0])) == NULL)
+      return error(ENODEV, "no such camera");
+    if ((e = cam_open(c, (uint32_t)r->r[1], (unsigned)r->r[2], (unsigned)r->r[3],
+                      (uint32_t)r->r[4])) != NULL)
+      return e;
+    r->r[0] = (long)c->number;
+    r->r[1] = c->mode != NULL ? (long)c->mode->fourcc : 0;
+    r->r[2] = c->mode != NULL ? c->mode->width : 0;
+    r->r[3] = c->mode != NULL ? c->mode->height : 0;
+    r->r[4] = (long)c->interval;
+    return NULL;
+  }
+  case 3: {                                             /* Frame */
+    uint32_t       seq = (uint32_t)r->r[1], bytes = 0;
+    uint64_t       t = 0;
+    const uint8_t *f;
+    if ((c = camera(r->r[0])) == NULL)
+      return error(ENODEV, "no such camera");
+    if (!c->streaming)
+      return error(EPIPE, "the camera is not streaming");
+    cam_lock();
+    f = cam_take(c, &seq, &bytes, &t);
+    cam_unlock();
+    if (f == NULL && r->r[2] > 0 && cam_wait(c, seq == (uint32_t)r->r[1] ? c->seq : seq,
+                                             (unsigned)r->r[2])) {
+      cam_lock();
+      f = cam_take(c, &seq, &bytes, &t);
+      cam_unlock();
+    }
+    r->r[0] = (long)(uintptr_t)f;
+    r->r[1] = f != NULL ? (long)bytes : 0;
+    r->r[2] = (long)seq;
+    r->r[3] = (long)t;
+    return NULL;
+  }
+  case 4:                                               /* Close */
+    if (r->r[0] >= 1 && r->r[0] <= (long)CAM_MAX)
+      cam_close(&cam_list[r->r[0] - 1]);
+    return NULL;
+  case 5: {                                             /* Control */
+    int32_t v = 0;
+    int     ret;
+    if ((c = camera(r->r[0])) == NULL)
+      return error(ENODEV, "no such camera");
+    switch (r->r[1]) {
+    case 0:
+      if (r->r[2] < 0 || r->r[2] >= (long)c->ncontrols) {
+        r->r[2] = 0;
+        return NULL;
+      }
+      {
+        const cam_control_t *t = &c->control[r->r[2]];
+        r->r[2] = (long)t->id;
+        r->r[3] = t->min;
+        r->r[4] = t->max;
+        r->r[5] = t->step;
+        r->r[6] = t->def;
+        r->r[7] = (long)(uintptr_t)t->name;
+      }
+      return NULL;
+    case 1:
+      if ((ret = cam_control_get(c, (uint32_t)r->r[2], &v)) != 0)
+        return error(-ret, "the camera would not say");
+      r->r[3] = v;
+      return NULL;
+    case 2:
+      if ((ret = cam_control_set(c, (uint32_t)r->r[2], (int32_t)r->r[3])) != 0)
+        return error(-ret, "the camera would not take it");
+      return NULL;
+    default:
+      return error(EINVAL, "unknown Camera_Control reason");
+    }
+  }
+  case 6: {                                             /* Privacy */
+    long before = cam_privacy() ? 1 : 0;
+    if (r->r[0] == 0 || r->r[0] == 1)
+      privacy_set((int)r->r[0]);
+    r->r[0] = before;
+    return NULL;
+  }
+  case 14: {                                            /* V4L2 */
+    long regs[10];
+    int  ret;
+    for (unsigned i = 0; i < 10; i++)
+      regs[i] = r->r[i];
+    ret = v4l2_swi(regs);
+    if (ret < 0)
+      return error(-ret, "V4L2 call failed");
+    for (unsigned i = 0; i < 10; i++)
+      r->r[i] = regs[i];
+    return NULL;
+  }
+  default:
+    return error(EINVAL, "unknown SWI");
+  }
+}
+
+/* --- commands --------------------------------------------------------------------- */
+
+static uint32_t fourcc_of(const char *s)
+{
+  char f[4] = { ' ', ' ', ' ', ' ' };
+  for (unsigned i = 0; i < 4 && s[i] > ' '; i++)
+    f[i] = (char)(s[i] >= 'a' && s[i] <= 'z' ? s[i] - 32 : s[i]);
+  if (memcmp(f, "YUY2", 4) == 0)
+    return UVC_FOURCC_YUYV;
+  return (uint32_t)(uint8_t)f[0] | (uint32_t)(uint8_t)f[1] << 8 | (uint32_t)(uint8_t)f[2] << 16 |
+         (uint32_t)(uint8_t)f[3] << 24;
+}
+
+static _kernel_oserror *grab(const char *args)
+{
+  char             file[256], fmt[8] = "";
+  unsigned         w = 0, h = 0, n = 1;
+  cam_t           *c;
+  _kernel_oserror *e;
+  uint32_t         seq = 0, bytes = 0;
+  const uint8_t   *f = NULL;
+  uint64_t         t0;
+  int              got;
+
+  {
+    const char *a = args;
+    unsigned   *nums[3] = { &w, &h, &n };
+    got = 0;
+    while (*a == ' ')
+      a++;
+    for (unsigned i = 0; *a > ' ' && i < sizeof file - 1; i++, a++) {
+      file[i] = *a;
+      file[i + 1] = '\0';
+      got = 1;
+    }
+    while (*a == ' ')
+      a++;
+    for (unsigned i = 0; *a > ' ' && i < sizeof fmt - 1; i++, a++) {
+      fmt[i] = *a;
+      fmt[i + 1] = '\0';
+    }
+    for (unsigned k = 0; k < 3; k++) {
+      char *end;
+      long  v = strtol(a, &end, 10);
+      if (end == a)
+        break;
+      *nums[k] = (unsigned)v;
+      a = end;
+    }
+  }
+  if (got < 1)
+    return error(EINVAL, "Syntax: *CameraGrab <file> [<format> [<width> <height> [<camera>]]]");
+  if ((c = camera((long)n)) == NULL)
+    return error(ENODEV, "no such camera (*CameraInfo lists them)");
+  t0 = cam_now_ns();
+  if ((e = cam_open(c, fmt[0] != 0 ? fourcc_of(fmt) : 0, w, h, 0)) != NULL)
+    return e;
+  /* The first frames after a start are often dark while the exposure
+   * settles: the fifth is kept, waiting up to 5 s for it. */
+  for (unsigned k = 0; k < 5; k++) {
+    if (!cam_wait(c, seq, 500))
+      break;
+    cam_lock();
+    f = cam_take(c, &seq, &bytes, NULL);
+    cam_unlock();
+    if (f == NULL)
+      k--;
+  }
+  if (f == NULL) {
+    printf("No frame came from camera %u in 5 s (%lu dropped, %lu bad headers, %lu errors)\n",
+           c->number, c->as.dropped, c->as.bad_headers, c->as.errors);
+    cam_close(c);
+    return NULL;
+  }
+  {
+    uint32_t type = c->mode->fourcc == UVC_FOURCC_MJPG ? 0xC85u : 0xFFDu;
+    e = _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, file, (long)type, (long)(uintptr_t)f,
+              (long)(uintptr_t)(f + bytes));
+  }
+  printf("Frame %u: %.4s %ux%u, %u bytes, %lu ms after the start; %lu frames, %lu dropped\n",
+         (unsigned)seq, (const char *)&c->mode->fourcc, c->mode->width, c->mode->height,
+         (unsigned)bytes, (unsigned long)((cam_now_ns() - t0) / 1000000ull), c->as.frames,
+         c->as.dropped);
+  cam_close(c);
+  return e;
+}
+
+_kernel_oserror *cam_command(const char *arg_string, int argc, int cmd_no, void *pw);
+_kernel_oserror *cam_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  (void)pw;
+  switch (cmd_no) {
+  case CMD_CameraInfo:
+    printf("Cameras are %s\n", cam_privacy() ? "off (privacy)" : "allowed");
+    uvc_describe();
+    v4l2_describe();
+    return NULL;
+  case CMD_CameraGrab:
+    return grab(arg_string);
+  case CMD_CameraOff:
+    if (argc == 0) {
+      printf("Cameras are %s\n", cam_privacy() ? "off" : "allowed");
+      return NULL;
+    }
+    if ((arg_string[0] == 'O' || arg_string[0] == 'o') &&
+        (arg_string[1] == 'n' || arg_string[1] == 'N'))
+      privacy_set(1);
+    else if ((arg_string[0] == 'O' || arg_string[0] == 'o') &&
+             (arg_string[1] == 'f' || arg_string[1] == 'F'))
+      privacy_set(0);
+    else
+      return error(EINVAL, "Syntax: *CameraOff [On|Off]");
+    return NULL;
+  default:
+    return NULL;
+  }
+}
+
+/* --- the module ------------------------------------------------------------------- */
+
+void cam_service(int service_number, _kernel_swi_regs *r, void *pw);
+void cam_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number != Service_USB)
+    return;
+  switch ((unsigned)r->r[0]) {
+  case Service_USB_USBDriverStarting:
+    uvc_connect();
+    break;
+  case Service_USB_USBDriverDying:
+    uvc_disconnect(true);
+    break;
+  default:
+    break;
+  }
+}
+
+_kernel_oserror *cam_init(const char *cmd_tail, int podule_base, void *pw);
+_kernel_oserror *cam_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  (void)cmd_tail;
+  (void)podule_base;
+  if (mtx_init(&lock, mtx_plain) == thrd_success)
+    lock_made = true;
+  v4l2_init(pw);
+  uvc_connect();
+  return NULL;
+}
+
+_kernel_oserror *cam_final(int fatal, int podule, void *pw);
+_kernel_oserror *cam_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  v4l2_final();
+  uvc_disconnect(false);
+  return NULL;
+}

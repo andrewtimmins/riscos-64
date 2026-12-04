@@ -179,6 +179,8 @@ USB      := ../../Sources/HWSupport/USB
 # The DisplayLink USB 2 display driver, after USB, whose client interface
 # it registers with (HWSupport.USB h.usbclient).  Not yet run on an adapter.
 DISPLAYLINK := ../../Sources/Video/HWSupport/DisplayLink
+# Cameras (Doc.Plans.Webcam): a USB webcam through USB's client interface.
+CAMERA   := ../../Sources/HWSupport/Camera
 # Bluetooth, after USB, whose key map it builds again (Doc.Interface.Bluetooth).
 BLUETOOTH := ../../Sources/HWSupport/Bluetooth
 SDCARD   := ../../Sources/HWSupport/SDCard
@@ -249,7 +251,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(PINBOARD)/$(WORK)/Pinboard $(WINDOWSCROLL)/$(WORK)/WindowScroll $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display \
             $(DESKTOP)/$(WORK)/Desktop \
             $(DEMO)/$(WORK)/WimpDemo $(WAYLAND)/$(WORK)/WaylandServer \
-            $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB $(DISPLAYLINK)/$(WORK)/DisplayLink \
+            $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB $(DISPLAYLINK)/$(WORK)/DisplayLink $(CAMERA)/$(WORK)/Camera \
             $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth \
             $(DRAWFILE)/$(WORK)/DrawFile \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
@@ -316,6 +318,7 @@ components:
 	@$(MAKE) -s -C $(PERFTEST)
 	@$(MAKE) -s -C $(USB)
 	@$(MAKE) -s -C $(DISPLAYLINK)
+	@$(MAKE) -s -C $(CAMERA)
 	@$(MAKE) -s -C $(BLUETOOTH)
 	@$(MAKE) -s -C $(DRAWFILE)
 	@$(MAKE) -s -C $(WIFI)
