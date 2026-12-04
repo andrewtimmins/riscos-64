@@ -46,6 +46,7 @@ all: $(WORK)/USB
 headers:
 	$(call link_headers,$(WORK)/inc)
 	$(call link_headers,$(WORK)/inc,../../Networking/DCI)
+	@ln -sf "$$(cd ../../Networking/Internet/h && pwd)/wol" $(WORK)/inc/wol.h
 	@ln -sf "$$(cd $(BTDIR)/h && pwd)/hidparse" $(WORK)/inc/hidparse.h
 
 libraries: $(LIBRARIES)

@@ -631,6 +631,91 @@ static void board(void)
   free(t);
 }
 
+/* Doc.Plans.Proxy and Doc.Plans.WakeOnLAN: the two Obey files, written
+ * and read back, and the POSIX variables derived. */
+static void proxy_wol(void)
+{
+  nf_proxy_t p, q;
+  nf_wol_t   w, v;
+  char       out[4096], mac[18];
+
+  memset(&p, 0, sizeof p);
+  p.mode = NF_PROXY_MANUAL;
+  snprintf(p.http, sizeof p.http, "proxy.lan:3128");
+  p.same = true;
+  snprintf(p.socks, sizeof p.socks, "10.0.0.9:1080");
+  snprintf(p.none, sizeof p.none, "<local>, .lan 192.168.0.0/16");
+  CHECK(nf_proxy_write(&p, out, sizeof out) > 0);
+  CHECK(strstr(out, "Set Inet$ProxyMode Manual\n") != NULL);
+  CHECK(strstr(out, "Set Inet$ProxyHTTPS proxy.lan:3128\n") != NULL);
+  CHECK(strstr(out, "Set Inet$ProxyNone |<local>, .lan 192.168.0.0/16\n") != NULL);
+  CHECK(strstr(out, "Set PosixEnv$http_proxy http://proxy.lan:3128/\n") != NULL);
+  CHECK(strstr(out, "Set PosixEnv$HTTPS_PROXY http://proxy.lan:3128/\n") != NULL);
+  CHECK(strstr(out, "Set PosixEnv$all_proxy socks5h://10.0.0.9:1080/\n") != NULL);
+  CHECK(strstr(out, "Set PosixEnv$no_proxy .lan,192.168.0.0/16\n") != NULL);
+  CHECK(strstr(out, "Unset PosixEnv$auto_proxy\n") != NULL);
+  CHECK(strstr(out, "Unset Inet$ProxyPAC\n") != NULL);
+  nf_proxy_read(out, &q);
+  CHECK(q.mode == NF_PROXY_MANUAL && q.same);
+  SAME(q.http, "proxy.lan:3128");
+  SAME(q.socks, "10.0.0.9:1080");
+  SAME(q.none, "<local>, .lan 192.168.0.0/16");
+  /* A separate HTTPS proxy; then Auto, and Off leaves POSIX programs none. */
+  snprintf(p.https, sizeof p.https, "secure.lan:8443");
+  p.same = false;
+  CHECK(nf_proxy_write(&p, out, sizeof out) > 0);
+  nf_proxy_read(out, &q);
+  CHECK(!q.same);
+  SAME(q.https, "secure.lan:8443");
+  p.mode = NF_PROXY_AUTO;
+  snprintf(p.pac, sizeof p.pac, "http://wpad.lan/wpad.dat");
+  CHECK(nf_proxy_write(&p, out, sizeof out) > 0);
+  CHECK(strstr(out, "Set PosixEnv$auto_proxy http://wpad.lan/wpad.dat\n") != NULL);
+  CHECK(strstr(out, "Unset PosixEnv$http_proxy\n") != NULL);
+  nf_proxy_read(out, &q);
+  CHECK(q.mode == NF_PROXY_AUTO);
+  SAME(q.pac, "http://wpad.lan/wpad.dat");
+  SAME(q.http, "proxy.lan:3128");          /* kept for when Manual comes back */
+  p.mode = NF_PROXY_OFF;
+  CHECK(nf_proxy_write(&p, out, sizeof out) > 0);
+  CHECK(strstr(out, "Set Inet$ProxyMode Off\n") != NULL && strstr(out, "Unset PosixEnv$http_proxy\n") != NULL &&
+        strstr(out, "Unset PosixEnv$NO_PROXY\n") != NULL);
+  nf_proxy_read("", &q);
+  CHECK(q.mode == NF_PROXY_OFF && q.http[0] == 0 && q.same);
+  CHECK(nf_valid_proxy("") && nf_valid_proxy("proxy:3128") && nf_valid_proxy("10.0.0.1:80"));
+  CHECK(!nf_valid_proxy("proxy") && !nf_valid_proxy("proxy:0") && !nf_valid_proxy("pro xy:80") &&
+        !nf_valid_proxy(":80") && !nf_valid_proxy("proxy:70000"));
+  CHECK(nf_proxy_write(&p, out, 40) == 0);
+
+  CHECK(nf_valid_mac("B8-27-EB-12-34-56", mac));
+  SAME(mac, "b8:27:eb:12:34:56");
+  CHECK(nf_valid_mac("b827eb123456", mac) && !nf_valid_mac("b8:27:eb:12:34", mac) &&
+        !nf_valid_mac("01:00:5e:00:00:01", mac) && !nf_valid_mac("b8:27:eb:12:34:56:", mac));
+  memset(&w, 0, sizeof w);
+  w.on = true;
+  nf_wol_remember(&w, "00:e0:4c:68:00:01");
+  nf_wol_remember(&w, "b8:27:eb:12:34:56");
+  nf_wol_remember(&w, "00-E0-4C-68-00-01");               /* again: to the front */
+  CHECK(w.nhosts == 2);
+  SAME(w.hosts[0], "00:e0:4c:68:00:01");
+  for (int i = 0; i < 10; i++) {
+    char t[18];
+    snprintf(t, sizeof t, "02:00:00:00:00:%02x", i);
+    nf_wol_remember(&w, t);
+  }
+  CHECK(w.nhosts == NF_WOL_HOSTS);
+  SAME(w.hosts[0], "02:00:00:00:00:09");
+  CHECK(nf_wol_write(&w, out, sizeof out) > 0);
+  CHECK(strstr(out, "Set Inet$WakeOnLAN On\n") != NULL);
+  nf_wol_read(out, &v);
+  CHECK(v.on && v.nhosts == NF_WOL_HOSTS);
+  SAME(v.hosts[7], "02:00:00:00:00:02");
+  w.on = false;
+  w.nhosts = 0;
+  CHECK(nf_wol_write(&w, out, sizeof out) > 0);
+  CHECK(strstr(out, "Set Inet$WakeOnLAN Off\nUnset Inet$WakeOnLANHosts\n") != NULL);
+}
+
 int main(void)
 {
   board();
@@ -640,6 +725,7 @@ int main(void)
   checks_();
   routes();
   hosts();
+  proxy_wol();
   printf("nettest: %d checks, %d failed\n", checks, failed);
   return failed != 0;
 }
