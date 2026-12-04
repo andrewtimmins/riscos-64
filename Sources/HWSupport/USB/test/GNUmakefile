@@ -9,16 +9,18 @@
 #   hidconstest   c.hidcons, media keys' consumer-control reports
 #   hubtest       c.hub against a fake hub, USB 2 and a USB 3 hub's
 #                 SuperSpeed side
+#   uaudiotest    c.uaudio, the USB Audio Class descriptors (UAC 1 and 2):
+#                 ADC1 appendix B's microphone and two headsets, by hand
 #   ethertest     a USB Ethernet link's rate, driver to DCI type to the
 #                 Mb/s INETCTL_LINKS gives (h.dci, the 2.5 Gb/s fault)
 #
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
-HEADERS := smsc95xx r8152 ehci ohci usb usbdi usbhc hcd hidcons hidtouch inputmerge xhci hub usbpointer
+HEADERS := uaudio smsc95xx r8152 ehci ohci usb usbdi usbhc hcd hidcons hidtouch inputmerge xhci hub usbpointer
 HCFLAGS := $(CFLAGS) -DUSB_HC_TEST -Wno-unused-function -I.
 
-all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest work/hubtest work/ethertest
+all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest work/hubtest work/ethertest work/uaudiotest
 	./work/smsc95xxtest
 	./work/r8152test
 	./work/ehcitest
@@ -29,6 +31,7 @@ all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconste
 	./work/xhcitest
 	./work/hubtest
 	./work/ethertest
+	./work/uaudiotest
 # The headers' links, made again whenever this file changes (a work/inc
 # made before a header was added had no link to it, 23/11/2026).
 work/inc: work/inc/.links
@@ -54,6 +57,9 @@ work/ethertest: ethertest.c ../../../Networking/DCI/h/dci | work/inc
 
 work/hubtest: hubtest.c ../c/hub ../h/hub ../h/usb ../h/usbdi | work/inc
 	$(CC) $(CFLAGS) -o $@ hubtest.c -x c ../c/hub -x none
+
+work/uaudiotest: uaudiotest.c ../c/uaudio ../h/uaudio | work/inc
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -o $@ uaudiotest.c -x c ../c/uaudio -x none
 
 work/hidconstest: hidconstest.c ../c/hidcons ../h/hidcons | work/inc
 	$(CC) $(CFLAGS) -o $@ hidconstest.c -x c ../c/hidcons -x none
