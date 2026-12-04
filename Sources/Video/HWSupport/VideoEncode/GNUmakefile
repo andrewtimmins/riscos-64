@@ -36,7 +36,8 @@ ENGINE   := noenc
 endif
 OBJ      := $(WORK)/o
 SOURCES  := module v4l2 $(ENGINE)
-OBJECTS  := $(OBJ)/VideoEncodeHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
+OBJECTS  := $(OBJ)/VideoEncodeHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
+            $(OBJ)/resources.s.o
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/work/inc
 
@@ -69,6 +70,26 @@ $(OBJ)/VideoEncodeHdr.o: $(OBJ)/VideoEncodeHdr.s
 
 $(OBJ)/%.o: c/% h/venc h/mmalmsg $(OBJ)/VideoEncodeHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# !Recorder, the screen recorder (Apps.Recorder, Doc.Plans.ScreenRecording),
+# built there on the SDK and carried in ResourceFS as Apps.!Recorder, which
+# Configure's "Screen recording" entry starts (RecordSetup).
+RECORDER := ../../../Apps/Recorder
+$(RECORDER)/work/RecorderApp,e1f $(RECORDER)/work/Templates $(RECORDER)/work/Sprites,ff9 \
+$(RECORDER)/work/Sprites11,ff9: FORCE
+	@$(MAKE) -s -C $(RECORDER) all work/Sprites,ff9
+
+RES_NAME  := VideoEncode
+RES_FILES :=
+RES_EXTRA := $(RECORDER)/work/RecorderApp,e1f Apps.!Recorder.RecorderApp \
+             $(RECORDER)/Resources/!Run,feb Apps.!Recorder.!Run \
+             $(RECORDER)/Resources/!Boot,feb Apps.!Recorder.!Boot \
+             $(RECORDER)/Resources/Messages Apps.!Recorder.Messages \
+             $(RECORDER)/Resources/!Help Apps.!Recorder.!Help \
+             $(RECORDER)/work/Sprites,ff9 Apps.!Recorder.!Sprites \
+             $(RECORDER)/work/Sprites11,ff9 Apps.!Recorder.!Sprites11 \
+             $(RECORDER)/work/Templates Apps.!Recorder.Templates
+include $(TOOLS)/mk/resources.mk
 
 $(WORK)/VideoEncode.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJECTS) $(LIBRARIES) \
