@@ -110,6 +110,8 @@ LINUXSS  := ../../Sources/Linux/LinuxSubsystem
 # WindowsSubsystem), in the ROM as LinuxSubsystem is (Andy, 27/11/2026);
 # !Win carries only Wine's files.
 WINSS    := ../../Sources/Windows/WindowsSubsystem
+# Keyring: each account's saved passwords (Doc.Plans.Keyring).
+KEYRING  := ../../Sources/Programmer/Keyring
 VDU      := ../../Sources/Video/Render/VDU
 SPREXTEND := ../../Sources/Video/Render/SprExtend
 HOURGLASS := ../../Sources/Video/Render/Hourglass
@@ -168,7 +170,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
             $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash \
-            $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem \
+            $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem $(KEYRING)/$(WORK)/Keyring \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend \
             $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(RKVIDEO)/$(WORK)/RKVideo \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
@@ -191,7 +193,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
 
 COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $(TERRMGR) \
               $(TERRUK) $(RAMFS) $(PIPEFS) $(PROCFS) $(FREE) $(OBEY) $(BOOTCMDS) $(USERS) \
-              $(SQUASH) $(TRANSLATOR) $(TERMINAL) $(DASH) $(LINUXSS) $(WINSS) $(VDU) $(SPREXTEND) \
+              $(SQUASH) $(TRANSLATOR) $(TERMINAL) $(DASH) $(LINUXSS) $(WINSS) $(KEYRING) $(VDU) $(SPREXTEND) \
               $(HOURGLASS) $(SCRBLANK) $(SCRMODES) $(COLOURS) $(DRAW) $(FONTS) $(WIMP) \
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) \
@@ -228,7 +230,7 @@ boot: components
 	   --utility $(OSVER) --translator $(TRANSLATOR) --report $(WORK)/rmensure \
 	   --modules $(MODULES)
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/bin'
-	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f $(USERS)/$(WORK)/bin/sudo,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
+	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f $(USERS)/$(WORK)/bin/sudo,e1f $(KEYRING)/$(WORK)/bin/keyring,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
 	@$(MAKE) -s -C $(CLIB) sdk
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/lib'
 	@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/ld-musl-aarch64.so.1,ffd'

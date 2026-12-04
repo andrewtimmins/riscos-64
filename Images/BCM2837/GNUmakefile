@@ -105,6 +105,8 @@ LINUXSS  := ../../Sources/Linux/LinuxSubsystem
 # WindowsSubsystem), in the ROM as LinuxSubsystem is (Andy, 27/11/2026);
 # !Win carries only Wine's files.
 WINSS    := ../../Sources/Windows/WindowsSubsystem
+# Keyring: each account's saved passwords (Doc.Plans.Keyring).
+KEYRING  := ../../Sources/Programmer/Keyring
 VDU      := ../../Sources/Video/Render/VDU
 SPREXTEND := ../../Sources/Video/Render/SprExtend
 HOURGLASS := ../../Sources/Video/Render/Hourglass
@@ -238,7 +240,7 @@ CLOUDFS   := ../../Sources/Networking/CloudFS
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
-            $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem \
+            $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem $(KEYRING)/$(WORK)/Keyring \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(BCMVIDEO)/$(WORK)/BCMVideo $(VIDEOCORE)/$(WORK)/VideoCore \
             $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(VDEC)/work-bcm2837/VideoDecode $(SOUNDMODS) \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
@@ -280,6 +282,7 @@ components:
 	@$(MAKE) -s -C $(DASH)
 	@$(MAKE) -s -C $(LINUXSS)
 	@$(MAKE) -s -C $(WINSS)
+	@$(MAKE) -s -C $(KEYRING)
 	@$(MAKE) -s -C $(VDU)
 	@$(MAKE) -s -C $(SPREXTEND)
 	@$(MAKE) -s -C $(HOURGLASS)
@@ -385,7 +388,7 @@ boot: components
 	@# passwd, su and sudo, over the Users SWIs (Doc.Plans.Users2, 3.5;
 	@# Doc.Plans.RunAs), in !Unix's bin.
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/bin'
-	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f $(USERS)/$(WORK)/bin/sudo,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
+	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f $(USERS)/$(WORK)/bin/sudo,e1f $(KEYRING)/$(WORK)/bin/keyring,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
 	@# /lib/ld-musl-aarch64.so.1, musl's libc.so, which is its own dynamic
 	@# loader, and libc.so, a second copy, for dynamically linked ports (FAT
 	@# has no links; Doc.Plans.UnixEnv 1.3).  Our own programs are static.
