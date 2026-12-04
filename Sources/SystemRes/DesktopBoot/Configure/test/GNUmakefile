@@ -23,7 +23,8 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -D_DEFAULT_SOURCE
 
-all: work/screentest work/nettest work/netshots work/mousetest work/boardtest work/kbtest
+all: work/screentest work/nettest work/netshots work/mousetest work/boardtest work/kbtest work/archtest
+	./work/archtest
 	./work/kbtest $(KB_FIRMWARE)
 	./work/screentest
 	./work/mousetest
@@ -54,6 +55,15 @@ work/inc/usbpointer.h: ../../../../HWSupport/USB/h/usbpointer
 
 work/mousetest: mousetest.c ../c/mousefiles work/inc/mousefiles.h work/inc/usbpointer.h
 	$(CC) $(CFLAGS) -o $@ mousetest.c -x c ../c/mousefiles
+
+# The Archives page's text (c.archfiles): *ArchiveFormats read, the
+# command and the boot file.
+work/inc/archfiles.h: ../h/archfiles
+	@mkdir -p work/inc
+	cp $< $@
+
+work/archtest: archtest.c ../c/archfiles work/inc/archfiles.h
+	$(CC) $(CFLAGS) -o $@ archtest.c -x c ../c/archfiles
 
 # The Board page's Install to eMMC (c.bootcopy): two image files in work/,
 # a card laid out as Tools.rk3399.mkcard lays it out and an "eMMC".
