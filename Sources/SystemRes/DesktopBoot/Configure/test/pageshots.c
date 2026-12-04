@@ -32,6 +32,7 @@
 #include "deskpage.h"
 #include "filerpage.h"
 #include "pinpage.h"
+#include "themepage.h"
 
 static FILE *out;
 static ui_item_t items[512];
@@ -586,11 +587,13 @@ static void pinboard(void)
 
   load_messages("PinSetup");
   memset(&m, 0, sizeof m);
-  snprintf(m.theme_leaf[0], 32, "Modern");
+  snprintf(m.theme_leaf[0], 32, "Modern.Backdrop");
   snprintf(m.theme_name[0], 48, "Modern (light)");
-  snprintf(m.theme_leaf[1], 32, "ModernDark");
+  snprintf(m.theme_leaf[1], 32, "ModernDark.Backdrop");
   snprintf(m.theme_name[1], 48, "Modern (dark)");
-  m.nthemes = 2;
+  snprintf(m.theme_leaf[2], 32, "Modern.Pastel");
+  snprintf(m.theme_name[2], 48, "Modern (light): Pastel");
+  m.nthemes = 3;
   m.ntiles = 7;
   pp_defaults(&s);
   pp_read(pinsetup, &s, m.theme_leaf, m.nthemes);
@@ -601,8 +604,12 @@ static void pinboard(void)
   CHECK(pp_read_wall(wall, &s, m.theme_leaf, m.nthemes));
   CHECK(s.kind == PK_THEME && s.index == 0 && s.fit == PF_SCALE);
   CHECK(pp_row_of(&m, &s) == 0);
+  /* The Theme page's other picture, written in ThemeWall, is found and in use. */
+  CHECK(pp_read_wall("X Backdrop -Scale BootResources:!ThemeDefs.Themes.Modern.Pastel\n", &s, m.theme_leaf,
+                     m.nthemes));
+  CHECK(s.kind == PK_THEME && s.index == 2 && pp_row_of(&m, &s) == 2);
   pp_read("Backdrop -T BootResources:Configure.Textures.T4L\n", &s, m.theme_leaf, m.nthemes);
-  CHECK(s.kind == PK_TILE && s.index == 4 && s.lighter && pp_row_of(&m, &s) == 2 + 3);
+  CHECK(s.kind == PK_TILE && s.index == 4 && s.lighter && pp_row_of(&m, &s) == 3 + 3);
   pp_read("Backdrop -C ADFS::HardDisc.$.Home.andy.Pictures.Hills -Colour &00000000\n", &s, m.theme_leaf,
           m.nthemes);
   CHECK(s.kind == PK_OWN && s.fit == PF_CENTRE && strcmp(s.own, "ADFS::HardDisc.$.Home.andy.Pictures.Hills") == 0);
@@ -632,8 +639,49 @@ static void pinboard(void)
   shot("pinboard-own", PP_DWIDTH, NULL, pp_dialogue_v, &m);
 }
 
+/* --- Theme ---------------------------------------------------------------------- */
+
+static int tp_layout_v(const void *m) { return tp_layout(m); }
+static int tp_dialogue_v(const void *m) { return tp_dialogue(m); }
+
+static void theme(void)
+{
+  static tp_model_t m;
+
+  load_messages("ThemeSetup");
+  memset(&m, 0, sizeof m);
+  themefiles_defaults(&m.page);
+  snprintf(m.themes[0], THEME_NAME_LEN, "Sovereign");
+  m.nthemes = 1;
+  snprintf(m.pictures[0], 32, "Backdrop");
+  snprintf(m.picture_names[0], 48, "Waves (the theme's own)");
+  snprintf(m.pictures[1], 32, "Pastel");
+  snprintf(m.picture_names[1], 48, "Pastel");
+  m.npictures = 2;
+  m.page.modern = true;
+  snprintf(m.page.picture, sizeof m.page.picture, "Pastel");
+  shot("theme-modern", TP_WIDTH, NULL, tp_layout_v, &m);
+  CHECK(showed("Modern dark") && showed("Title bar buttons") && showed("RISC OS (both sides)") &&
+        showed("Translucent menus and icon bar") && showed("Pastel"));
+  m.page.dark = true;
+  m.page.arrows = true;
+  m.page.buttons = THEME_BUTTONS_RIGHT;
+  shot("theme-dark", TP_WIDTH, NULL, tp_layout_v, &m);
+  CHECK(showed("Pastel") && showed("All on the right"));
+  snprintf(m.page.picture, sizeof m.page.picture, "ADFS::HardDisc.$.Pictures.Dune");
+  shot("theme-own-picture", TP_WIDTH, NULL, tp_layout_v, &m);
+  CHECK(showed("Dune"));
+  snprintf(m.ed_path, sizeof m.ed_path, "ADFS::HardDisc.$.Pictures.Dune");
+  shot("theme-picture-dialogue", TP_DWIDTH, NULL, tp_dialogue_v, &m);
+  CHECK(showed("drag a sprite or JPEG"));
+  m.page.modern = false;
+  shot("theme-classic", TP_WIDTH, NULL, tp_layout_v, &m);
+  CHECK(showed("Sovereign") && showed("3D window borders") && !showed("Title bar buttons"));
+}
+
 int main(void)
 {
+  theme();
   pinboard();
   filer();
   desktops();

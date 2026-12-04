@@ -19,6 +19,7 @@
 #   gmake clean
 
 include ../../../../Tools/mk/aarch64.mk
+include ../../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -70,8 +71,34 @@ $(WORK)/SoundControl.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 $(WORK)/SoundControl: $(WORK)/SoundControl.elf | tools
 	$(BIN)/modlink -o $@ $<
 
+# !Volume, the volume control on the Modern icon bar (App: c.volume, mkapp,
+# Resources), in Apps as !Power is (HWSupport.Portable): a program at
+# &8000 on CLib, its Templates and sprites made by mkapp, carried in
+# ResourceFS as Apps.!Volume and started by *Desktop_Volume.
+$(OBJ)/sdk/%.o: App/c/% $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(WORK)/inc -x c -c -o $@ $<
+
+$(WORK)/VolumeTask: $(OBJ)/sdk/volume.o $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/volume.o
+
+$(WORK)/VolumeApp,e1f: $(WORK)/VolumeTask
+	$(CROSS)strip -o $@ $<
+
+$(WORK)/Templates $(WORK)/Sprites,ff9 $(WORK)/Sprites11,ff9 &: App/mkapp $(TOOLS)/mk/wimpgrid.py
+	@mkdir -p $(WORK)
+	@python3 App/mkapp $(WORK)/Templates $(WORK)/Sprites,ff9 $(WORK)/Sprites11,ff9 > /dev/null
+
 RES_NAME  := SoundCtrl
 RES_FILES := Messages
+RES_EXTRA := $(WORK)/VolumeApp,e1f Apps.!Volume.VolumeApp \
+             App/Resources/!Run,feb Apps.!Volume.!Run \
+             App/Resources/!Boot,feb Apps.!Volume.!Boot \
+             App/Resources/Messages Apps.!Volume.Messages \
+             App/Resources/!Help Apps.!Volume.!Help \
+             $(WORK)/Sprites,ff9 Apps.!Volume.!Sprites \
+             $(WORK)/Sprites11,ff9 Apps.!Volume.!Sprites11 \
+             $(WORK)/Templates Apps.!Volume.Templates
 include $(TOOLS)/mk/resources.mk
 
 -include $(wildcard $(OBJ)/*.d)

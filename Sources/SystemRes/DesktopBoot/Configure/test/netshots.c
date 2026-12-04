@@ -32,6 +32,15 @@
 #include "inetstat.h"
 #include "netpage.h"
 
+/* The Modern style's cards (CARDS=1 in the environment), as c.uipage
+ * makes them (c.netlayout asks since 970e7baa; as pageshots.c). */
+bool ui_cards(void)
+{
+  const char *c = getenv("CARDS");
+
+  return c != NULL && c[0] == '1';
+}
+
 static FILE *out;
 static int   failed, checks, icons;
 static char  messages[64 * 1024];

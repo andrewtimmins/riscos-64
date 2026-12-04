@@ -14,8 +14,8 @@
 #
 # The Screen page's host test: c.screenfiles, the text of the PreDesk
 # configure file (Choices:Boot.PreDesk.Configure.Monitor) and of
-# Choices:Boot.Tasks.ScrnSetup, built for this computer; themetest and
-# themetpl, the Theme page's ThemeSetup files and its window; and nettest, the
+# Choices:Boot.Tasks.ScrnSetup, built for this computer; themetest, the
+# Theme page's ThemeSetup files (its window is pageshots'); and nettest, the
 # Network page's Startup, Routes and Hosts files (c.netfiles).  It holds the
 # 21/11/2026 fault: Set with the monitor type Auto wrote an empty Monitor
 # file (the next boot came up in mode 28) and dropped the screen saver.
@@ -39,9 +39,6 @@ all: work/screentest work/nettest work/netshots work/pageshots work/mousetest wo
 	python3 -I netrender work/shots
 	python3 -I ../mkres work/res > /dev/null
 	python3 -I tplrender work/res/BoardSetup/Templates work/shots boardtexts
-	@[ -f work/icons/ThemeSetup/Sprites ] || python3 -I ../mkicons work/icons > /dev/null
-	python3 -I themetpl work/res/ThemeSetup/Templates work/icons/ThemeSetup/Sprites
-	python3 -I tplrender work/res/ThemeSetup/Templates work/shots
 
 work/inc/screenfiles.h: ../h/screenfiles
 	@mkdir -p work/inc
@@ -111,10 +108,14 @@ work/inc/uipage.h: ../h/uipage
 # out here by pageshots and drawn with netrender: Scheduled jobs (c.
 # joblayout, with the Scheduler's rules, c.when).
 SCHEDULER := ../../../../Programmer/Scheduler
-PAGE_HEADERS := work/inc/uipage.h work/inc/jobpage.h work/inc/when.h work/inc/firepage.h work/inc/inetstat.h work/inc/deskpage.h work/inc/filerpage.h work/inc/archfiles.h work/inc/pinpage.h
-PAGE_SOURCES := ../c/uikit ../c/joblayout $(SCHEDULER)/c/when ../c/firelayout ../c/desklayout ../c/filerlayout ../c/archfiles ../c/pinlayout
+PAGE_HEADERS := work/inc/uipage.h work/inc/jobpage.h work/inc/when.h work/inc/firepage.h work/inc/inetstat.h work/inc/deskpage.h work/inc/filerpage.h work/inc/archfiles.h work/inc/pinpage.h work/inc/themepage.h work/inc/themefiles.h
+PAGE_SOURCES := ../c/uikit ../c/joblayout $(SCHEDULER)/c/when ../c/firelayout ../c/desklayout ../c/filerlayout ../c/archfiles ../c/pinlayout ../c/themelayout ../c/themefiles
 
 work/inc/pinpage.h: ../h/pinpage
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/themepage.h: ../h/themepage
 	@mkdir -p work/inc
 	cp $< $@
 
