@@ -110,3 +110,5 @@ bool wimp_task_post_open(wimp_task_t *t, const int32_t *b)
 static wimp_display_t stub_display = { .number = 0, .primary = true, .box = { 0, 0, 3840, 2160 } };
 const wimp_display_t *wimp_display_at(int32_t x, int32_t y) { (void)x; (void)y; return &stub_display; }
 const wimp_display_t *wimp_display_of(const wimp_box_t *b) { (void)b; return &stub_display; }
+void wimp_lock(void) {}
+void wimp_unlock(void) {}
