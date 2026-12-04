@@ -9,6 +9,9 @@
 #   hidconstest   c.hidcons, media keys' consumer-control reports
 #   hubtest       c.hub against a fake hub, USB 2 and a USB 3 hub's
 #                 SuperSpeed side
+#   dwc2test      c.hcd (the Pi's DWC) against a model of its channels:
+#                 isochronous IN and OUT, ODDFRM, high bandwidth, a bulk
+#                 transfer beside a stream, splits refused
 #   uaudiotest    c.uaudio, the USB Audio Class descriptors (UAC 1 and 2):
 #                 ADC1 appendix B's microphone and two headsets, by hand
 #   uaudiodrvtest c.uaudiodrv, the USB Audio Class driver, on a fake usbdi
@@ -20,10 +23,10 @@
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
-HEADERS := uaudio smsc95xx r8152 ehci ohci usb usbdi usbhc hcd hidcons hidtouch inputmerge xhci hub usbpointer
+HEADERS := uaudio dwc2 smsc95xx r8152 ehci ohci usb usbdi usbhc hcd hidcons hidtouch inputmerge xhci hub usbpointer
 HCFLAGS := $(CFLAGS) -DUSB_HC_TEST -Wno-unused-function -I.
 
-all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest work/hubtest work/ethertest work/uaudiotest work/uaudiodrvtest
+all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest work/hubtest work/ethertest work/uaudiotest work/uaudiodrvtest work/dwc2test
 	./work/smsc95xxtest
 	./work/r8152test
 	./work/ehcitest
@@ -36,6 +39,7 @@ all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconste
 	./work/ethertest
 	./work/uaudiotest
 	./work/uaudiodrvtest
+	./work/dwc2test
 # The headers' links, made again whenever this file changes (a work/inc
 # made before a header was added had no link to it, 23/11/2026).
 work/inc: work/inc/.links
@@ -65,6 +69,8 @@ work/hubtest: hubtest.c ../c/hub ../h/hub ../h/usb ../h/usbdi | work/inc
 
 work/uaudiotest: uaudiotest.c uaudiodesc.h ../c/uaudio ../h/uaudio | work/inc
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -o $@ uaudiotest.c -x c ../c/uaudio -x none
+work/dwc2test: dwc2test.c stub/kernel.h stub/swis.h ../c/hcd ../h/hcd ../h/dwc2 ../h/usbdi | work/inc
+	$(CC) -Istub $(HCFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -o $@ dwc2test.c -x c ../c/hcd -x none
 # c.uaudiodrv's SWIs go to the test's fake_swix (stub.kernel, stub.swis first).
 work/uaudiodrvtest: uaudiodrvtest.c uaudiodesc.h stub/kernel.h stub/swis.h ../c/uaudiodrv ../c/uaudio ../h/uaudio ../h/usbdi | work/inc
 	$(CC) -Istub $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -o $@ uaudiodrvtest.c -x c ../c/uaudiodrv ../c/uaudio -x none

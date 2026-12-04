@@ -7,7 +7,11 @@
 #define _INR(a, b)  ((1u << (a)) | (1u << (b)))
 #define _OUT(n)     (0x10000u << (n))
 #define _OUTR(a, b) ((0x10000u << (a)) | (0x10000u << (b)))
-#define OS_Worker 0x89
+/* As KernelLib swinums_os.h numbers them. */
+#define OS_ReadSysInfo 0x58
+#define OS_Clock       0x85
+#define OS_Debug       0x89
+#define OS_Worker      0x8D
 _kernel_oserror *fake_swix(int swi, unsigned mask, ...);
 #define _swix fake_swix
 #endif
