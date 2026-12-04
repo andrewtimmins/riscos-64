@@ -35,6 +35,7 @@ all: work/screentest work/nettest work/netshots work/mousetest work/boardtest wo
 	python3 -I netrender work/shots
 	python3 -I ../mkres work/res > /dev/null
 	python3 -I tplrender work/res/BoardSetup/Templates work/shots boardtexts
+	python3 -I tplrender work/res/FireSetup/Templates work/shots firetexts
 
 work/inc/screenfiles.h: ../h/screenfiles
 	@mkdir -p work/inc
