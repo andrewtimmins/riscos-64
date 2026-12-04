@@ -92,13 +92,17 @@ int main(void)
 
   riscos_clear_regs(r);
   r[0] = 64;
-  if (riscos_swi(Wimp_ReadSysInfo | RISCOS_X_BIT, r) & RISCOS_FLAG_V)
+  if (riscos_swi(Wimp_ReadSysInfo | RISCOS_X_BIT, r) & RISCOS_FLAG_V) {
+    fprintf(stderr, "wimptheme: %s\n", (const char *)(r[0] + 4));
     return 1;
+  }
   flags = (unsigned long)r[0];
   accent = (unsigned long)r[1];
   /* A Wimp without reason 64 leaves R0 as it was given, 64: not ours. */
-  if (flags & ~3ul)
+  if (flags & ~3ul) {
+    fprintf(stderr, "wimptheme: Wimp_ReadSysInfo 64 gave R0 &%lX\n", flags);
     return 1;
+  }
   if (!(flags & 1ul)) {
     puts("classic");
     return 0;
