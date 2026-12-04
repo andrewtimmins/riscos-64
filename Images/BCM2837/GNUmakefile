@@ -92,6 +92,9 @@ BOOTCMDS := ../../Sources/Programmer/BootCmds
 # Users: log-ins, accounts and homes (Doc.Plans.Users2), before the Desktop,
 # which asks it whether someone must log in.
 USERS    := ../../Sources/Programmer/Users
+# Scheduler (Doc.Plans.ScheduledJobs): scheduled jobs, each account's and
+# the machine's.
+SCHEDULER := ../../Sources/Programmer/Scheduler
 CLIB     := ../../Sources/Lib/CLib
 SQUASH   := ../../Sources/Programmer/Squash
 TRANSLATOR := ../../Sources/Programmer/Translator
@@ -251,7 +254,7 @@ CLOUDFS   := ../../Sources/Networking/CloudFS
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
-            $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem $(KEYRING)/$(WORK)/Keyring $(SPELL)/$(WORK)/SpellCheck \
+            $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SCHEDULER)/$(WORK)/Scheduler $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem $(KEYRING)/$(WORK)/Keyring $(SPELL)/$(WORK)/SpellCheck \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(BCMVIDEO)/$(WORK)/BCMVideo $(VIDEOCORE)/$(WORK)/VideoCore \
             $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(VDEC)/work-bcm2837/VideoDecode $(SOUNDMODS) \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
@@ -287,6 +290,7 @@ components:
 	@$(MAKE) -s -C $(OBEY)
 	@$(MAKE) -s -C $(BOOTCMDS)
 	@$(MAKE) -s -C $(USERS)
+	@$(MAKE) -s -C $(SCHEDULER)
 	@$(MAKE) -s -C $(SQUASH)
 	@$(MAKE) -s -C $(TRANSLATOR)
 	@$(MAKE) -s -C $(TERMINAL)

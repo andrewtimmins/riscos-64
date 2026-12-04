@@ -22,14 +22,18 @@
 # cornertest.c: the adjust-size icon without scroll bars (WF2_ADJUSTCORNER)
 # against the same c.window.
 #
+# desktest.c: several desktops and snapping (c.desks, built with
+# WIMP_HOST_TEST, whose SWIs and clock are then the test's), 04/12/2026.
+#
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -Ihost -D_DEFAULT_SOURCE
 
-all: work/dragtest work/cornertest work/icontexttest
+all: work/dragtest work/cornertest work/icontexttest work/desktest
 	./work/dragtest
 	./work/cornertest
 	./work/icontexttest
+	./work/desktest
 
 work/inc:
 	@mkdir -p work/inc
@@ -40,11 +44,17 @@ work/inc:
 work/window.o: ../../c/window ../../h/wimp | work/inc
 	$(CC) -std=c11 -O1 -g -w -Iwork/inc -Ihost -c -x c ../../c/window -o $@
 
-work/dragtest: dragtest.c stubs.c work/window.o | work/inc
-	$(CC) $(CFLAGS) -o $@ dragtest.c stubs.c work/window.o
+work/desks.o: ../../c/desks ../../h/wimp | work/inc
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -DWIMP_HOST_TEST -D_DEFAULT_SOURCE -Iwork/inc -Ihost -c -x c ../../c/desks -o $@
 
-work/cornertest: cornertest.c stubs.c work/window.o | work/inc
-	$(CC) $(CFLAGS) -o $@ cornertest.c stubs.c work/window.o
+work/dragtest: dragtest.c stubs.c work/window.o work/desks.o | work/inc
+	$(CC) $(CFLAGS) -o $@ dragtest.c stubs.c work/window.o work/desks.o
+
+work/cornertest: cornertest.c stubs.c work/window.o work/desks.o | work/inc
+	$(CC) $(CFLAGS) -o $@ cornertest.c stubs.c work/window.o work/desks.o
+
+work/desktest: desktest.c stubs.c work/window.o work/desks.o | work/inc
+	$(CC) $(CFLAGS) -o $@ desktest.c stubs.c work/window.o work/desks.o
 
 # icontexttest.c: how much of an icon's text the Wimp copies (c.icontext),
 # under AddressSanitizer so a copy too short for its typing shows.
