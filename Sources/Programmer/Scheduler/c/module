@@ -1,0 +1,1321 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: the Scheduler module (Doc.Plans.ScheduledJobs).
+ *
+ * The lists are in memory, one for the machine (lists[0], the system's)
+ * and one for each account that has a home, read from their files when
+ * the worker first runs with <Boot$ChoicesRW> set, and again at each
+ * log-in.  The SWIs run on their caller's thread with the caller's ids:
+ * they change the lists in memory, under one lock, and wake the worker.
+ * The worker (OS_Worker, a kernel thread of no task, so root) does
+ * everything else: it writes the lists and logs (and gives an account's
+ * to the account), starts each job as its account through Users_RunAs,
+ * and sleeps on a futex until the soonest job, at most a minute at a
+ * time, so that a clock set by hand is noticed (h.when has the rules:
+ * the next run is always worked out afresh from the last). */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "runtime.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+#include "userdb.h"
+
+#include "SchedulerHdr.h"
+#include "scheduler.h"
+#include "when.h"
+
+#define Users_ReadConsole 0x81E09         /* Programmer.Users c.module */
+#define Users_RunAs       0x81E10         /* Doc.Plans.RunAs 3 */
+
+#define ReadTimeZones_Extension       0x454E4F5Au   /* "ZONE" */
+#define DaylightSaving_Read           0
+#define DaylightSaving_AutoDSTBit     (1u << 1)
+#define DaylightSaving_GetBounds      5
+
+#define GID_WHEEL   10u
+#define NAME_MOST   33
+#define DIR_MOST    256
+#define LISTS       33                    /* the system's and 32 accounts' */
+#define LOG_MOST    65536
+#define WAIT_MOST   60                    /* seconds the worker sleeps at most */
+#define TIME_1900   2208988800ll          /* seconds from 1900 to 1970 */
+
+typedef struct {
+  unsigned id;
+  bool     on;
+  char     as[NAME_MOST];                 /* the system's: root or an account */
+  int64_t  made, done;                    /* UTC seconds; done: runs dealt with up to here */
+  int64_t  ran;                           /* the last real run, this boot (0 none) */
+  when_t   when;
+  char     command[SCHEDULER_COMMAND];
+} job_t;
+
+typedef struct {
+  bool     system;
+  uint32_t uid, gid;
+  char     name[NAME_MOST];               /* the account; "root" for the system's */
+  char     dir[DIR_MOST];                 /* <home>.Choices.Scheduler, or the machine's */
+  unsigned count, next_id;
+  bool     dirty;
+  job_t    job[SCHEDULER_MOST];
+} list_t;
+
+static void              *private_word;
+static long               worker;
+static mtx_t              lock;
+static list_t            *lists[LISTS];
+static volatile uint32_t  wakes;
+static volatile bool      stopping, loaded, login_seen, reload;
+static volatile uint32_t  login_events;       /* Service_BootChoicesVarsSet since the start */
+static uint32_t           console_uid = 0xFFFFFFFFu;
+static bool               console_known;
+static bool               accounts_read;      /* /etc/passwd was there (!Unix has started) */
+static unsigned           account_tries;      /* passes without it: given up after 120 (10 min) */
+
+/* Run now: the list (by owner uid, 0 the system's) and the job. */
+#define RUNS 16
+static struct { uint32_t uid; unsigned id; bool system; } runs[RUNS];
+static unsigned run_count;
+
+/* --- errors and the log --------------------------------------------------- */
+
+static _kernel_oserror errors[8];
+
+static _kernel_oserror *fail(unsigned number, const char *text)
+{
+  _kernel_oserror *e = &errors[number & 7];
+
+  e->errnum = (int)number;
+  snprintf(e->errmess, sizeof e->errmess, "%s", text);
+  return e;
+}
+
+/* A line on the serial log (the kernel's, OS_ReadSysInfo 11), as the
+ * Users module says its. */
+static void say(const char *format, ...)
+{
+  static void (*put)(long c);
+  char        line[400];
+  va_list     ap;
+
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c < ' ' ? '?' : (unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+static void wake(void)
+{
+  __atomic_add_fetch(&wakes, 1u, __ATOMIC_RELEASE);
+  runtime_futex_wake(&wakes, UINT64_MAX);
+}
+
+/* --- time ------------------------------------------------------------------ */
+
+static int64_t now_utc(void)
+{
+  long ns = 0;
+
+  (void)_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 0L, &ns);      /* CLOCK_REALTIME */
+  return ns / 1000000000;
+}
+
+/* The local time, from the Territory manager: the offset now, and with
+ * automatic summer time its standard and summer offsets and each year's
+ * bounds (Territory_DaylightSaving 5), so the offset at any instant. */
+static struct {
+  int32_t now, standard, summer;
+  bool    rules;
+  size_t  tz;
+  struct { int year; bool ok; int64_t start, end; } year[4];
+} zone;
+
+static int64_t five_byte(const uint8_t b[5])
+{
+  uint64_t cs = 0;
+
+  for (int i = 4; i >= 0; i--)
+    cs = cs << 8 | b[i];
+  return (int64_t)(cs / 100) - TIME_1900;
+}
+
+static void zone_read(void)
+{
+  long offset = 0, tz = (long)ReadTimeZones_Extension, flags = 0, standard = 0, summer = 0;
+
+  memset(&zone, 0, sizeof zone);
+  if (_swix(Territory_ReadCurrentTimeZone, _INR(0, 2) | _OUTR(1, 2), -1L, 0L, tz, &offset,
+            &tz) == NULL)
+    zone.now = (int32_t)(offset / 100);
+  if (tz >= 0 && tz < 64 &&
+      _swix(Territory_DaylightSaving, _INR(0, 1) | _OUT(0), -1L, (long)DaylightSaving_Read,
+            &flags) == NULL &&
+      (flags & DaylightSaving_AutoDSTBit) != 0 &&
+      _swix(Territory_ReadTimeZones, _INR(0, 1) | _IN(4) | _OUTR(2, 3), -1L, tz,
+            (long)ReadTimeZones_Extension, &standard, &summer) == NULL) {
+    zone.rules = true;
+    zone.tz = (size_t)tz;
+    zone.standard = (int32_t)(standard / 100);
+    zone.summer = (int32_t)(summer / 100);
+  }
+}
+
+static int32_t local_offset(int64_t utc, void *context)
+{
+  int y, m, d;
+  int slot;
+
+  (void)context;
+  if (!zone.rules)
+    return zone.now;
+  when_civil(utc >= 0 ? utc / 86400 : -1, &y, &m, &d);
+  slot = y & 3;
+  if (zone.year[slot].year != y) {
+    uint8_t start[5], end[5];
+
+    zone.year[slot].year = y;
+    zone.year[slot].ok =
+        _swix(Territory_DaylightSaving, _INR(0, 5), -1L, (long)DaylightSaving_GetBounds,
+              (long)zone.tz, (long)y, start, end) == NULL;
+    if (zone.year[slot].ok) {
+      zone.year[slot].start = five_byte(start);
+      zone.year[slot].end = five_byte(end);
+    }
+  }
+  if (!zone.year[slot].ok)
+    return zone.standard;
+  if (zone.year[slot].start <= zone.year[slot].end)          /* the north */
+    return utc >= zone.year[slot].start && utc < zone.year[slot].end ? zone.summer : zone.standard;
+  return utc >= zone.year[slot].end && utc < zone.year[slot].start ? zone.standard : zone.summer;
+}
+
+static const when_zone_t local = { local_offset, NULL };
+
+/* The next run of a job: 0 for none. */
+static int64_t job_next(const job_t *j)
+{
+  if (!j->on || j->when.kind == WHEN_LOGIN)
+    return 0;
+  if (j->when.kind == WHEN_ONCE)
+    return j->done != 0 ? 0 : when_next(&j->when, 0, j->made, &local);
+  return when_next(&j->when, j->done > j->made ? j->done : j->made, j->made, &local);
+}
+
+/* --- accounts and files ------------------------------------------------------- */
+
+static bool variable(const char *name, char *out, size_t size)
+{
+  long got = 0;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), name, out, (long)size - 1, 0L, 3L, &got) != NULL ||
+      got <= 0)
+    return false;
+  out[got] = 0;
+  return true;
+}
+
+/* An account's home's RISC OS name, as the Users module makes it
+ * (Programmer.Users c.accounts, account_home_riscos). */
+static bool home_riscos(const char *home, char *out, size_t size)
+{
+  char        base[200];
+  const char *rest;
+
+  if (strncmp(home, "/home/", 6) == 0) {
+    if (!variable("UnixFS$/home", base, sizeof base)) {
+      size_t n;
+
+      if (!variable("Boot$Dir", base, sizeof base))
+        return false;
+      n = strlen(base);
+      if (n < 7 || strcmp(base + n - 6, ".!Boot") != 0)
+        return false;
+      strcpy(base + n - 6, ".Home");
+    }
+    rest = home + 6;
+  } else
+    return false;
+  if ((size_t)snprintf(out, size, "%s.%s", base, rest) >= size)
+    return false;
+  for (char *p = out + strlen(base) + 1; *p != 0; p++)
+    if (*p == '/')
+      *p = '.';
+  return true;
+}
+
+/* passwd's line for a uid or a name: its name, uid, gid and home. */
+static bool account(const char *name, uint32_t uid, char *out_name, uint32_t *out_uid,
+                    uint32_t *out_gid, char *home, size_t home_size)
+{
+  userdb_file_t f;
+  size_t        at = 0;
+  char          line[USERDB_LINE];
+  bool          found = false;
+
+  if (userdb_load(USERDB_PASSWD, &f) != NULL)
+    return false;
+  while (!found && userdb_next(&f, &at, line, sizeof line)) {
+    char *field[7];
+
+    if (userdb_split(line, field, 7) < 7)
+      continue;
+    if (name != NULL ? strcmp(field[0], name) == 0 : strtoul(field[2], NULL, 10) == uid) {
+      found = true;
+      if (out_name != NULL)
+        snprintf(out_name, NAME_MOST, "%s", field[0]);
+      if (out_uid != NULL)
+        *out_uid = (uint32_t)strtoul(field[2], NULL, 10);
+      if (out_gid != NULL)
+        *out_gid = (uint32_t)strtoul(field[3], NULL, 10);
+      if (home != NULL)
+        snprintf(home, home_size, "%s", field[5]);
+    }
+  }
+  userdb_free(&f);
+  return found;
+}
+
+/* A RISC OS name's POSIX one (FS::Disc.$.a.b -> /FS/Disc/a/b, Doc.
+ * Interface.Programs, one VFS), for OS_Path. */
+static bool posix_name(const char *riscos, char *out, size_t size)
+{
+  char       *canonical = malloc(512);
+  const char *colons, *dollar;
+  size_t      n;
+  bool        ok = false;
+
+  if (canonical == NULL)
+    return false;
+  if (_swix(OS_FSControl, _INR(0, 5), 37L, riscos, canonical, 0L, 0L, 512L) == NULL &&
+      (colons = strstr(canonical, "::")) != NULL && (dollar = strstr(colons, ".$")) != NULL) {
+    n = (size_t)snprintf(out, size, "/%.*s/%.*s%s", (int)(colons - canonical), canonical,
+                         (int)(dollar - colons - 2), colons + 2, dollar + 2);
+    if (n < size) {
+      for (char *p = out + (dollar - canonical) - (colons - canonical) + 1; *p != 0; p++)
+        if (*p == '.')
+          *p = '/';
+        else if (*p == '/')
+          *p = '.';
+      ok = true;
+    }
+  }
+  free(canonical);
+  return ok;
+}
+
+/* A file or directory of an account's given to it (OS_Path 15), as the
+ * Users module gives a home's (account-files-owned-by-account). */
+static void give(const list_t *l, const char *riscos)
+{
+  char posix[512];
+
+  if (l->system || !posix_name(riscos, posix, sizeof posix))
+    return;
+  (void)_swix(OS_Path, _INR(0, 3) | _INR(6, 7), 15L, posix, (long)l->uid, (long)l->gid, -1L, 0L);
+}
+
+static void make_dir(const list_t *l)
+{
+  char parent[DIR_MOST];
+  long type = 0;
+  char *dot;
+
+  snprintf(parent, sizeof parent, "%s", l->dir);
+  if ((dot = strrchr(parent, '.')) != NULL) {
+    *dot = 0;
+    if (_swix(OS_File, _INR(0, 1) | _OUT(0), 17L, parent, &type) == NULL && type == 0) {
+      (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, parent, 0L);
+      give(l, parent);
+    }
+  }
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0), 17L, l->dir, &type) == NULL && type == 0) {
+    (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, l->dir, 0L);
+    give(l, l->dir);
+  }
+}
+
+/* A line on the list's log: the date and time, then the text. */
+static void log_line(const list_t *l, const char *format, ...)
+{
+  char    name[DIR_MOST + 8], line[700], stamp[40];
+  va_list ap;
+  long    handle = 0, extent = 0;
+  int     n;
+
+  {
+    int64_t t = now_utc();
+
+    when_show(t, &local, stamp, sizeof stamp);
+    n = snprintf(line, sizeof line, "%s:%02d ", stamp, (int)(t % 60));
+  }
+  va_start(ap, format);
+  vsnprintf(line + n, sizeof line - (size_t)n, format, ap);
+  va_end(ap);
+  say("scheduler: %s: %s", l->name, line + n);
+  n = (int)strlen(line);
+  if ((size_t)n + 1 < sizeof line)
+    line[n++] = '\n';
+  make_dir(l);
+  snprintf(name, sizeof name, "%s.Log", l->dir);
+  if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0xCFL, name, &handle) != NULL || handle == 0) {
+    if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0x8FL, name, &handle) != NULL || handle == 0)
+      return;
+    (void)_swix(OS_Find, _INR(0, 1), 0L, handle);
+    (void)_swix(OS_File, _INR(0, 2), 18L, name, 0xFFFL);
+    give(l, name);
+    if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0xCFL, name, &handle) != NULL || handle == 0)
+      return;
+  }
+  (void)_swix(OS_Args, _INR(0, 1) | _OUT(2), 2L, handle, &extent);
+  (void)_swix(OS_Args, _INR(0, 2), 1L, handle, extent);
+  (void)_swix(OS_GBPB, _INR(0, 3), 2L, handle, line, (long)n);
+  (void)_swix(OS_Find, _INR(0, 1), 0L, handle);
+  if (extent + n > LOG_MOST) {
+    /* Too long: its newest half kept, from a line's start. */
+    char *text = malloc((size_t)extent + (size_t)n + 1);
+    long  length = 0;
+
+    if (text != NULL &&
+        _swix(OS_File, _INR(0, 3) | _OUT(4), 16L, name, text, 0L, &length) == NULL) {
+      char *from = text + length / 2, *nl = memchr(from, '\n', (size_t)(text + length - from));
+
+      if (nl != NULL) {
+        from = nl + 1;
+        (void)_swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, name, 0xFFFL, from, text + length);
+      }
+    }
+    free(text);
+  }
+}
+
+/* --- the lists' files ----------------------------------------------------------- */
+
+static void list_parse(list_t *l, char *text)
+{
+  char *line = text, *next;
+
+  l->count = 0;
+  l->next_id = 1;
+  for (; line != NULL && *line != 0; line = next) {
+    char  *field[7];
+    int    n = 0;
+    job_t *j;
+
+    if ((next = strchr(line, '\n')) != NULL)
+      *next++ = 0;
+    if (line[0] == '#' || line[0] == 0 || l->count >= SCHEDULER_MOST)
+      continue;
+    field[n++] = line;
+    for (char *p = line; *p != 0 && n < 7; p++)
+      if (*p == '\t') {
+        *p = 0;
+        field[n++] = p + 1;
+      }
+    if (n < 7)
+      continue;
+    j = &l->job[l->count];
+    memset(j, 0, sizeof *j);
+    j->id = (unsigned)strtoul(field[0], NULL, 10);
+    j->on = strcmp(field[1], "on") == 0;
+    snprintf(j->as, sizeof j->as, "%s", field[2]);
+    j->made = strtoll(field[3], NULL, 10);
+    j->done = strtoll(field[4], NULL, 10);
+    if (j->id == 0 || !when_parse(field[5], &j->when, NULL))
+      continue;
+    snprintf(j->command, sizeof j->command, "%s", field[6]);
+    if (j->id >= l->next_id)
+      l->next_id = j->id + 1;
+    l->count++;
+  }
+}
+
+static void list_load(list_t *l)
+{
+  char  name[DIR_MOST + 8];
+  long  type = 0, length = 0;
+  char *text;
+
+  l->count = 0;
+  l->next_id = 1;
+  snprintf(name, sizeof name, "%s.Jobs", l->dir);
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, name, &type, &length) != NULL ||
+      type != 1 || length <= 0 || length > 256 * 1024 || (text = malloc((size_t)length + 1)) == NULL)
+    return;
+  if (_swix(OS_File, _INR(0, 3), 16L, name, text, 0L) == NULL) {
+    text[length] = 0;
+    list_parse(l, text);
+  }
+  free(text);
+}
+
+/* The list as its file's text, into a new block (the caller frees it). */
+static char *list_text(const list_t *l, size_t *size)
+{
+  size_t most = 200 + (size_t)l->count * (SCHEDULER_COMMAND + 160), used;
+  char  *text = malloc(most);
+
+  if (text == NULL)
+    return NULL;
+  used = (size_t)snprintf(text, most,
+                          "# Scheduled jobs (the Scheduler module, Doc.Plans.ScheduledJobs): id, on,\n"
+                          "# run as, made, done (UTC seconds), when, command; tab separated.\n");
+  for (unsigned i = 0; i < l->count; i++) {
+    const job_t *j = &l->job[i];
+    char         when[60];
+
+    (void)when_format(&j->when, when, sizeof when);
+    used += (size_t)snprintf(text + used, most - used, "%u\t%s\t%s\t%lld\t%lld\t%s\t%s\n", j->id,
+                             j->on ? "on" : "off", j->as, (long long)j->made, (long long)j->done,
+                             when, j->command);
+  }
+  *size = used;
+  return text;
+}
+
+/* Under the lock: the list's text if it is to be written. */
+static char *list_take(list_t *l, size_t *size)
+{
+  if (!l->dirty)
+    return NULL;
+  l->dirty = false;
+  return list_text(l, size);
+}
+
+static void list_write(const list_t *l, const char *text, size_t size)
+{
+  char             name[DIR_MOST + 8];
+  _kernel_oserror *e;
+
+  make_dir(l);
+  snprintf(name, sizeof name, "%s.Jobs", l->dir);
+  e = _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, name, 0xFFFL, text, text + size);
+  if (e != NULL)
+    say("scheduler: %s could not be written: %s", name, e->errmess);
+  else
+    give(l, name);
+}
+
+/* --- finding the lists -------------------------------------------------------------- */
+
+static list_t *list_new(bool system, uint32_t uid, uint32_t gid, const char *name, const char *dir)
+{
+  for (int i = 0; i < LISTS; i++)
+    if (lists[i] == NULL) {
+      list_t *l = calloc(1, sizeof *l);
+
+      if (l == NULL)
+        return NULL;
+      l->system = system;
+      l->uid = uid;
+      l->gid = gid;
+      l->next_id = 1;
+      snprintf(l->name, sizeof l->name, "%s", name);
+      snprintf(l->dir, sizeof l->dir, "%s", dir);
+      lists[i] = l;
+      return l;
+    }
+  return NULL;
+}
+
+/* Under the lock: an account's list, by uid; read from its file if it was
+ * not there (an account made since the lists were read). */
+static list_t *list_of(uint32_t uid, bool make)
+{
+  char     name[NAME_MOST], home[200], dir[DIR_MOST];
+  uint32_t gid = 0;
+  list_t  *l;
+
+  for (int i = 1; i < LISTS; i++)
+    if (lists[i] != NULL && lists[i]->uid == uid)
+      return lists[i];
+  if (!make || !account(NULL, uid, name, NULL, &gid, home, sizeof home) ||
+      !home_riscos(home, dir, sizeof dir - 30))
+    return NULL;
+  strcat(dir, ".Choices.Scheduler");
+  if ((l = list_new(false, uid, gid, name, dir)) != NULL)
+    list_load(l);
+  return l;
+}
+
+/* The worker: every list read afresh, the system's and each account's
+ * with a home (uid 1000 and up, as the Users module makes them). */
+static bool lists_load(void)
+{
+  char          dir[DIR_MOST];
+  userdb_file_t f;
+  size_t        at = 0;
+  char          line[USERDB_LINE];
+  list_t       *fresh[LISTS];
+  int           made = 0;
+
+  if (!variable("Boot$ChoicesRW", dir, sizeof dir - 20))
+    return false;
+  strcat(dir, ".Scheduler");
+  memset(fresh, 0, sizeof fresh);
+  if ((fresh[made] = calloc(1, sizeof(list_t))) == NULL)
+    return false;
+  fresh[made]->system = true;
+  snprintf(fresh[made]->name, NAME_MOST, "system");
+  snprintf(fresh[made]->dir, DIR_MOST, "%s", dir);
+  list_load(fresh[made++]);
+  accounts_read = userdb_load(USERDB_PASSWD, &f) == NULL;
+  if (accounts_read) {
+    while (made < LISTS && userdb_next(&f, &at, line, sizeof line)) {
+      char    *field[7];
+      uint32_t uid;
+
+      if (userdb_split(line, field, 7) < 7 || (uid = (uint32_t)strtoul(field[2], NULL, 10)) < 1000 ||
+          uid >= 60000 || !home_riscos(field[5], dir, sizeof dir - 30))
+        continue;
+      strcat(dir, ".Choices.Scheduler");
+      if ((fresh[made] = calloc(1, sizeof(list_t))) == NULL)
+        break;
+      fresh[made]->uid = uid;
+      fresh[made]->gid = (uint32_t)strtoul(field[3], NULL, 10);
+      snprintf(fresh[made]->name, NAME_MOST, "%s", field[0]);
+      snprintf(fresh[made]->dir, DIR_MOST, "%s", dir);
+      list_load(fresh[made++]);
+    }
+    userdb_free(&f);
+  }
+  mtx_lock(&lock);
+  /* A list changed since it was read keeps its changes. */
+  for (int i = 0; i < LISTS; i++)
+    if (lists[i] != NULL && lists[i]->dirty)
+      for (int k = 0; k < made; k++)
+        if (fresh[k] != NULL && lists[i] != NULL && fresh[k]->system == lists[i]->system &&
+            fresh[k]->uid == lists[i]->uid) {
+          free(fresh[k]);
+          fresh[k] = lists[i];
+          lists[i] = NULL;
+        }
+  for (int i = 0; i < LISTS; i++) {
+    free(lists[i]);
+    lists[i] = fresh[i];
+  }
+  mtx_unlock(&lock);
+  return true;
+}
+
+/* --- running ------------------------------------------------------------------------- */
+
+/* A job started as its account (Users_RunAs, from this worker, which is
+ * root, so no password), and said in the log. */
+static void run(list_t *l, const job_t *j, const char *why)
+{
+  const char      *as = l->system ? j->as : l->name;
+  long             task = 0;
+  _kernel_oserror *e;
+
+  e = _swix(Users_RunAs, _INR(0, 3) | _OUT(0), 0L, strcmp(as, "root") == 0 ? NULL : as, NULL,
+            j->command, &task);
+  if (e != NULL)
+    log_line(l, "job %u (%s) could not start as %s: %s: %s", j->id, why, as, e->errmess,
+             j->command);
+  else
+    log_line(l, "job %u (%s) started as %s, task %ld: %s", j->id, why, as, task, j->command);
+}
+
+typedef struct {
+  list_t  *list;
+  job_t    job;
+  const char *why;
+} start_t;
+
+/* The worker's pass: what is due, under the lock, then started without
+ * it.  The soonest next run, or 0. */
+static int64_t pass(bool login, uint32_t login_uid)
+{
+  start_t *start = malloc(sizeof(start_t) * 32);
+  int      starts = 0;
+  int64_t  now = now_utc(), soonest = 0;
+  char    *text[LISTS];
+  size_t   size[LISTS];
+  list_t  *which[LISTS];
+  int      writes = 0;
+  struct { list_t *l; unsigned id; int64_t late; } missed[16];
+  int      misses = 0;
+
+  if (start == NULL)
+    return now + WAIT_MOST;
+  mtx_lock(&lock);
+  /* Run now. */
+  for (unsigned r = 0; r < run_count; r++) {
+    list_t *l = runs[r].system ? lists[0] : list_of(runs[r].uid, false);
+
+    for (unsigned i = 0; l != NULL && i < l->count && starts < 32; i++)
+      if (l->job[i].id == runs[r].id) {
+        start[starts].list = l;
+        start[starts].job = l->job[i];
+        start[starts++].why = "run now";
+      }
+  }
+  run_count = 0;
+  for (int k = 0; k < LISTS; k++) {
+    list_t *l = lists[k];
+
+    if (l == NULL)
+      continue;
+    for (unsigned i = 0; i < l->count; i++) {
+      job_t     *j = &l->job[i];
+      int64_t    next;
+      when_due_t due;
+
+      if (!j->on)
+        continue;
+      if (j->when.kind == WHEN_LOGIN) {
+        if (login && (l->system || l->uid == login_uid) && starts < 32) {
+          start[starts].list = l;
+          start[starts].job = *j;
+          start[starts++].why = "at log-in";
+        }
+        continue;
+      }
+      next = job_next(j);
+      due = when_due(&j->when, next, now);
+      if (due == WHEN_RUN || due == WHEN_RUN_LATE) {
+        if (starts < 32) {
+          start[starts].list = l;
+          start[starts].job = *j;
+          start[starts++].why = due == WHEN_RUN ? "on time" : "late";
+        }
+        j->done = now > next ? now : next;
+        j->ran = now;
+        l->dirty = true;
+        next = job_next(j);
+      } else if (due == WHEN_MISSED) {
+        if (misses < 16) {
+          missed[misses].l = l;
+          missed[misses].id = j->id;
+          missed[misses++].late = now - next;
+        }
+        j->done = now;
+        l->dirty = true;
+        next = job_next(j);
+      }
+      if (next != 0 && (soonest == 0 || next < soonest))
+        soonest = next;
+    }
+  }
+  for (int k = 0; k < LISTS; k++)
+    if (lists[k] != NULL && (text[writes] = list_take(lists[k], &size[writes])) != NULL)
+      which[writes++] = lists[k];
+  mtx_unlock(&lock);
+  /* The lists live as long as the module (lists_load frees only those it
+   * replaces, on this thread), so they may be used without the lock. */
+  for (int i = 0; i < misses; i++)
+    log_line(missed[i].l, "job %u missed: due %lld minutes ago (the machine was off, or its clock moved)",
+             missed[i].id, (long long)(missed[i].late / 60));
+  for (int i = 0; i < starts; i++)
+    run(start[i].list, &start[i].job, start[i].why);
+  for (int i = 0; i < writes; i++) {
+    list_write(which[i], text[i], size[i]);
+    free(text[i]);
+  }
+  free(start);
+  return soonest;
+}
+
+_kernel_oserror *scheduler_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *scheduler_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  while (!__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) {
+    uint32_t seen = __atomic_load_n(&wakes, __ATOMIC_ACQUIRE);
+    int64_t  soonest, wait;
+    bool     login = false;
+    uint32_t login_uid = 0;
+
+    zone_read();
+    /* Until the accounts can be read (UnixFS$/etc is set by !Unix's boot,
+     * after <Boot$ChoicesRW>), the lists are read again each pass. */
+    if (!loaded || (!accounts_read && account_tries++ < 120) ||
+        __atomic_exchange_n(&reload, false, __ATOMIC_ACQ_REL)) {
+      bool had_accounts = accounts_read;
+
+      if (lists_load()) {
+        if (!loaded || accounts_read != had_accounts) {
+          unsigned n = 0, jobs = 0;
+
+          for (int i = 0; i < LISTS; i++)
+            if (lists[i] != NULL)
+              n++, jobs += lists[i]->count;
+          say("scheduler: %u lists read, %u jobs%s", n, jobs,
+              accounts_read ? "" : " (no accounts yet: /etc is not there)");
+        }
+        __atomic_store_n(&loaded, true, __ATOMIC_RELEASE);
+      }
+    }
+    if (!loaded) {
+      (void)runtime_futex_wait(&wakes, seen, 5000000000ll);
+      continue;
+    }
+    if (__atomic_exchange_n(&login_seen, false, __ATOMIC_ACQ_REL)) {
+      char name[NAME_MOST];
+      long uid = 0, flags = 0;
+
+      if (_swix(Users_ReadConsole, _INR(1, 2) | _OUT(0) | _OUT(3), name, (long)sizeof name, &uid,
+                &flags) == NULL) {
+        /* The first look: someone already logged in when the module
+         * started (an RMReInit) has not just logged in, unless a log-in
+         * was announced since. */
+        if ((flags & 1) != 0 && (uint32_t)uid != console_uid &&
+            (console_known || __atomic_load_n(&login_events, __ATOMIC_ACQUIRE) != 0)) {
+          login = true;
+          login_uid = (uint32_t)uid;
+        }
+        console_uid = (flags & 1) != 0 ? (uint32_t)uid : 0xFFFFFFFFu;
+        console_known = true;
+      }
+      if (login) {
+        say("scheduler: %s logged in: the log-in jobs", name);
+        (void)lists_load();
+      }
+    }
+    soonest = pass(login, login_uid);
+    wait = soonest == 0 ? WAIT_MOST : soonest - now_utc();
+    if (wait > WAIT_MOST)
+      wait = WAIT_MOST;
+    if (!accounts_read && account_tries < 120 && wait > 5)
+      wait = 5;
+    if (wait < 1)
+      wait = 1;
+    (void)runtime_futex_wait(&wakes, seen, wait * 1000000000ll);
+  }
+  return NULL;
+}
+
+/* --- the caller ------------------------------------------------------------------------ */
+
+/* The caller's effective uid, and whether it is an administrator (root,
+ * or group wheel, as Configure's pages decide). */
+static uint32_t caller(bool *admin)
+{
+  uint32_t ids[6 + 32];
+
+  memset(ids, 0, sizeof ids);
+  *admin = false;
+  if (_swix(OS_Process, _INR(0, 3), 20L, 0L, ids, (long)sizeof ids) != NULL)
+    return 0xFFFFFFFFu;
+  *admin = ids[1] == 0 || ids[4] == GID_WHEEL;
+  for (unsigned i = 6; i < sizeof ids / sizeof ids[0]; i++)
+    if (ids[i] == GID_WHEEL)
+      *admin = true;
+  return ids[1];
+}
+
+/* Under the lock: the list a call is about.  The caller's own (root's is
+ * the system's), or the system's, which only an administrator changes. */
+static _kernel_oserror *which_list(unsigned flags, bool change, list_t **l)
+{
+  bool     admin;
+  uint32_t uid = caller(&admin);
+
+  *l = NULL;
+  if (!__atomic_load_n(&loaded, __ATOMIC_ACQUIRE) || lists[0] == NULL)
+    return fail(SCHEDULER_E_NOT_READY, "The scheduler has not read its lists yet");
+  if ((flags & SCHEDULER_SYSTEM) != 0 || uid == 0) {
+    if (change && !admin)
+      return fail(SCHEDULER_E_NOT_ADMIN, "Only an administrator may change the system's jobs");
+    *l = lists[0];
+    return NULL;
+  }
+  if ((*l = list_of(uid, true)) == NULL)
+    return fail(SCHEDULER_E_ACCOUNT, "You have no account with a home to keep jobs in");
+  return NULL;
+}
+
+static job_t *find(list_t *l, unsigned id)
+{
+  for (unsigned i = 0; i < l->count; i++)
+    if (l->job[i].id == id)
+      return &l->job[i];
+  return NULL;
+}
+
+/* A job's rule, command and account checked and set. */
+static _kernel_oserror *fill(list_t *l, job_t *j, unsigned flags, const char *when,
+                             const char *command, const char *as)
+{
+  when_t w;
+
+  if (when == NULL || !when_parse(when, &w, NULL))
+    return fail(SCHEDULER_E_BAD_TIME,
+                "When is daily HH:MM, weekly Mon,Fri HH:MM, every <minutes>, once DD/MM/YYYY HH:MM or login");
+  if (command == NULL || command[0] == 0 || strlen(command) >= SCHEDULER_COMMAND ||
+      strpbrk(command, "\t\n\r") != NULL)
+    return fail(SCHEDULER_E_COMMAND, "The command must be one line of up to 511 characters");
+  if (w.kind == WHEN_ONCE && when_next(&w, now_utc(), 0, &local) == 0)
+    return fail(SCHEDULER_E_BAD_TIME, "That time has passed");
+  if (l->system) {
+    if (as == NULL || as[0] == 0)
+      as = "root";
+    if (strlen(as) >= NAME_MOST ||
+        (strcmp(as, "root") != 0 && !account(as, 0, NULL, NULL, NULL, NULL, 0)))
+      return fail(SCHEDULER_E_ACCOUNT, "There is no such account to run it as");
+  } else
+    as = l->name;
+  j->when = w;
+  j->on = (flags & SCHEDULER_OFF) == 0;
+  snprintf(j->as, sizeof j->as, "%s", as);
+  snprintf(j->command, sizeof j->command, "%s", command);
+  j->made = now_utc();
+  j->done = 0;
+  return NULL;
+}
+
+/* --- the SWIs ------------------------------------------------------------------------- */
+
+static _kernel_oserror *swi_list(_kernel_swi_regs *r)
+{
+  list_t          *l;
+  _kernel_oserror *e;
+  char            *buffer = (char *)(uintptr_t)r->r[1];
+  size_t           size = (size_t)r->r[2], used = 0;
+  char             line[SCHEDULER_COMMAND + 200];
+
+  mtx_lock(&lock);
+  if ((e = which_list((unsigned)r->r[0], false, &l)) == NULL) {
+    for (unsigned i = 0; i < l->count; i++) {
+      const job_t *j = &l->job[i];
+      char         when[60];
+      int          n;
+
+      (void)when_format(&j->when, when, sizeof when);
+      n = snprintf(line, sizeof line, "%u\t%s\t%s\t%s\t%lld\t%lld\t%s\n", j->id,
+                   j->on ? "on" : "off", j->as, when, (long long)job_next(j),
+                   (long long)(j->ran != 0 ? j->ran : j->done), j->command);
+      if (buffer != NULL && used + (size_t)n < size)
+        memcpy(buffer + used, line, (size_t)n);
+      used += (size_t)n;
+    }
+    if (buffer != NULL && used < size)
+      buffer[used] = 0;
+    else if (buffer != NULL && size > 0)
+      buffer[size - 1] = 0;
+    r->r[2] = (long)(used + 1);
+  }
+  mtx_unlock(&lock);
+  return e;
+}
+
+static _kernel_oserror *swi_add(unsigned flags, const char *when, const char *command,
+                                const char *as, long *id)
+{
+  list_t          *l;
+  _kernel_oserror *e;
+  char             who[NAME_MOST] = "";
+
+  mtx_lock(&lock);
+  if ((e = which_list(flags, true, &l)) == NULL) {
+    snprintf(who, sizeof who, "%s", l->name);
+    if (l->count >= SCHEDULER_MOST)
+      e = fail(SCHEDULER_E_TOO_MANY, "There are 64 jobs in this list already");
+    else {
+      job_t *j = &l->job[l->count];
+
+      memset(j, 0, sizeof *j);
+      if ((e = fill(l, j, flags, when, command, as)) == NULL) {
+        j->id = l->next_id++;
+        l->count++;
+        l->dirty = true;
+        *id = (long)j->id;
+      }
+    }
+  }
+  mtx_unlock(&lock);
+  if (e == NULL) {
+    say("scheduler: %s added job %ld: %s: %s", who, *id, when, command);
+    wake();
+  }
+  return e;
+}
+
+static _kernel_oserror *swi_change(unsigned flags, unsigned id, const char *when,
+                                   const char *command, const char *as)
+{
+  list_t          *l;
+  job_t           *j, saved;
+  _kernel_oserror *e;
+  char             who[NAME_MOST] = "";
+
+  mtx_lock(&lock);
+  if ((e = which_list(flags, true, &l)) == NULL) {
+    snprintf(who, sizeof who, "%s", l->name);
+    if ((j = find(l, id)) == NULL)
+      e = fail(SCHEDULER_E_NO_JOB, "There is no such job");
+    else {
+      saved = *j;
+      if ((e = fill(l, j, flags, when, command, as)) != NULL)
+        *j = saved;
+      else {
+        j->id = id;
+        /* The same rule again keeps when it last ran. */
+        if (memcmp(&saved.when, &j->when, sizeof j->when) == 0) {
+          j->made = saved.made;
+          j->done = saved.done;
+          j->ran = saved.ran;
+        }
+        l->dirty = true;
+      }
+    }
+  }
+  mtx_unlock(&lock);
+  if (e == NULL) {
+    say("scheduler: %s changed job %u: %s: %s", who, id, when, command);
+    wake();
+  }
+  return e;
+}
+
+static _kernel_oserror *swi_remove(unsigned flags, unsigned id)
+{
+  list_t          *l;
+  job_t           *j;
+  _kernel_oserror *e;
+  char             who[NAME_MOST] = "";
+
+  mtx_lock(&lock);
+  if ((e = which_list(flags, true, &l)) == NULL) {
+    snprintf(who, sizeof who, "%s", l->name);
+    if ((j = find(l, id)) == NULL)
+      e = fail(SCHEDULER_E_NO_JOB, "There is no such job");
+    else {
+      size_t at = (size_t)(j - l->job);
+
+      memmove(j, j + 1, (l->count - at - 1) * sizeof *j);
+      l->count--;
+      l->dirty = true;
+    }
+  }
+  mtx_unlock(&lock);
+  if (e == NULL) {
+    say("scheduler: %s removed job %u", who, id);
+    wake();
+  }
+  return e;
+}
+
+static _kernel_oserror *swi_run(unsigned flags, unsigned id)
+{
+  list_t          *l;
+  _kernel_oserror *e;
+
+  mtx_lock(&lock);
+  if ((e = which_list(flags, true, &l)) == NULL) {
+    if (find(l, id) == NULL)
+      e = fail(SCHEDULER_E_NO_JOB, "There is no such job");
+    else if (run_count >= RUNS)
+      e = fail(SCHEDULER_E_TOO_MANY, "Too many jobs are waiting to run now");
+    else {
+      runs[run_count].uid = l->uid;
+      runs[run_count].system = l->system;
+      runs[run_count++].id = id;
+    }
+  }
+  mtx_unlock(&lock);
+  if (e == NULL)
+    wake();
+  return e;
+}
+
+/* A string a caller gave, copied (the worker may read it after the call). */
+static void copy_in(char *to, size_t size, long from)
+{
+  if (from == 0)
+    to[0] = 0;
+  else
+    snprintf(to, size, "%s", (const char *)(uintptr_t)from);
+}
+
+_kernel_oserror *scheduler_swi(int swi_offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *scheduler_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  char when[80], as[NAME_MOST];
+  char *command;
+  long id = 0;
+  _kernel_oserror *e;
+
+  (void)pw;
+  switch (swi_offset) {
+  case 0:
+    return swi_list(r);
+  case 1:
+  case 2:
+    if ((command = malloc(SCHEDULER_COMMAND + 1)) == NULL)
+      return fail(SCHEDULER_E_TOO_MANY, "No memory");
+    if (swi_offset == 1) {
+      copy_in(when, sizeof when, r->r[1]);
+      copy_in(command, SCHEDULER_COMMAND + 1, r->r[2]);
+      copy_in(as, sizeof as, r->r[3]);
+      e = swi_add((unsigned)r->r[0], when, command, as, &id);
+      if (e == NULL)
+        r->r[0] = id;
+    } else {
+      copy_in(when, sizeof when, r->r[2]);
+      copy_in(command, SCHEDULER_COMMAND + 1, r->r[3]);
+      copy_in(as, sizeof as, r->r[4]);
+      e = swi_change((unsigned)r->r[0], (unsigned)r->r[1], when, command, as);
+    }
+    free(command);
+    return e;
+  case 3:
+    return swi_remove((unsigned)r->r[0], (unsigned)r->r[1]);
+  case 4:
+    return swi_run((unsigned)r->r[0], (unsigned)r->r[1]);
+  default:
+    return fail(SCHEDULER_E_COMMAND, "No such Scheduler SWI");
+  }
+}
+
+/* --- the commands ------------------------------------------------------------------------ */
+
+static const char *word(const char *args, char *out, size_t size)
+{
+  size_t n = 0;
+
+  while (*args == ' ')
+    args++;
+  while ((unsigned char)*args > ' ' && n < size - 1)
+    out[n++] = *args++;
+  out[n] = 0;
+  while (*args == ' ')
+    args++;
+  return args;
+}
+
+/* The switches in front: -System, -As <user>, -Off. */
+static const char *switches(const char *args, unsigned *flags, char *as, size_t as_size)
+{
+  char w[40];
+
+  *flags = 0;
+  as[0] = 0;
+  for (;;) {
+    const char *after = word(args, w, sizeof w);
+
+    if (strcasecmp(w, "-System") == 0)
+      *flags |= SCHEDULER_SYSTEM;
+    else if (strcasecmp(w, "-Off") == 0)
+      *flags |= SCHEDULER_OFF;
+    else if (strcasecmp(w, "-As") == 0) {
+      after = word(after, as, as_size);
+      *flags |= SCHEDULER_SYSTEM;
+    } else
+      return args;
+    args = after;
+  }
+}
+
+/* The command line as cmhg gives it: up to its end (a control character). */
+static char *line_copy(const char *args)
+{
+  size_t n = 0;
+  char  *copy;
+
+  while ((unsigned char)args[n] >= ' ')
+    n++;
+  while (n > 0 && args[n - 1] == ' ')
+    n--;
+  if ((copy = malloc(n + 1)) == NULL)
+    return NULL;
+  memcpy(copy, args, n);
+  copy[n] = 0;
+  return copy;
+}
+
+static _kernel_oserror *cmd_list(unsigned flags)
+{
+  _kernel_swi_regs r;
+  _kernel_oserror *e;
+  char            *buffer, *line, *next;
+  size_t           size = 32768;
+
+  if ((buffer = malloc(size)) == NULL)
+    return fail(SCHEDULER_E_TOO_MANY, "No memory");
+  r.r[0] = flags;
+  r.r[1] = (long)(uintptr_t)buffer;
+  r.r[2] = (long)size;
+  if ((e = swi_list(&r)) != NULL) {
+    free(buffer);
+    return e;
+  }
+  {
+    bool admin;
+
+    printf("%s jobs:\r\n", (flags & SCHEDULER_SYSTEM) != 0 || caller(&admin) == 0 ? "The system's" : "Your");
+  }
+  if (buffer[0] == 0)
+    printf("  none\r\n");
+  for (line = buffer; line != NULL && *line != 0; line = next) {
+    char   *field[SCHEDULER_FIELDS];
+    int     n = 0;
+    char    next_run[40] = "-", last_run[40] = "never";
+    int64_t t;
+
+    if ((next = strchr(line, '\n')) != NULL)
+      *next++ = 0;
+    field[n++] = line;
+    for (char *p = line; *p != 0 && n < SCHEDULER_FIELDS; p++)
+      if (*p == '\t') {
+        *p = 0;
+        field[n++] = p + 1;
+      }
+    if (n < SCHEDULER_FIELDS)
+      continue;
+    if ((t = strtoll(field[SCHEDULER_F_NEXT], NULL, 10)) != 0)
+      when_show(t, &local, next_run, sizeof next_run);
+    if ((t = strtoll(field[SCHEDULER_F_LAST], NULL, 10)) != 0)
+      when_show(t, &local, last_run, sizeof last_run);
+    printf("%3s %-3s %-26s next %-16s last %-16s as %s\r\n      %s\r\n", field[SCHEDULER_F_ID],
+           field[SCHEDULER_F_ON], field[SCHEDULER_F_WHEN], next_run, last_run,
+           field[SCHEDULER_F_AS], field[SCHEDULER_F_COMMAND]);
+  }
+  free(buffer);
+  return NULL;
+}
+
+_kernel_oserror *scheduler_command(const char *args, int argc, int cmd_no, void *pw);
+_kernel_oserror *scheduler_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  char             as[NAME_MOST], w[40], *copy;
+  unsigned         flags;
+  const char      *rest, *command;
+  when_t           when;
+  _kernel_oserror *e = NULL;
+  long             id = 0;
+
+  (void)argc;
+  (void)pw;
+  if ((copy = line_copy(args)) == NULL)
+    return fail(SCHEDULER_E_TOO_MANY, "No memory");
+  rest = switches(copy, &flags, as, sizeof as);
+  switch (cmd_no) {
+  case CMD_Scheduled:
+    e = cmd_list(flags);
+    break;
+  case CMD_ScheduleAdd:
+  case CMD_ScheduleChange: {
+    char text[80];
+    unsigned job = 0;
+
+    if (cmd_no == CMD_ScheduleChange) {
+      rest = word(rest, w, sizeof w);
+      job = (unsigned)strtoul(w, NULL, 10);
+    }
+    if (!when_parse(rest, &when, &command) || command[0] == 0) {
+      e = fail(SCHEDULER_E_BAD_TIME,
+               "Syntax: *ScheduleAdd [-System] [-As <user>] [-Off] daily HH:MM | weekly <days> HH:MM | "
+               "every <minutes> | once DD/MM/YYYY HH:MM | login <command>");
+      break;
+    }
+    (void)when_format(&when, text, sizeof text);
+    if (cmd_no == CMD_ScheduleAdd) {
+      if ((e = swi_add(flags, text, command, as, &id)) == NULL)
+        printf("Job %ld added.\r\n", id);
+    } else
+      e = swi_change(flags, job, text, command, as);
+    break;
+  }
+  case CMD_ScheduleRemove:
+  case CMD_ScheduleRun:
+    (void)word(rest, w, sizeof w);
+    if (cmd_no == CMD_ScheduleRemove)
+      e = swi_remove(flags, (unsigned)strtoul(w, NULL, 10));
+    else
+      e = swi_run(flags, (unsigned)strtoul(w, NULL, 10));
+    break;
+  }
+  free(copy);
+  return e;
+}
+
+/* --- the module -------------------------------------------------------------------------- */
+
+void scheduler_service(int service_number, _kernel_swi_regs *r, void *pw);
+void scheduler_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (service_number == 0x810C2) {          /* Service_BootChoicesVarsSet */
+    __atomic_add_fetch(&login_events, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&login_seen, true, __ATOMIC_RELEASE);
+    wake();
+  }
+}
+
+_kernel_oserror *scheduler_init(const char *tail, int podule, void *pw);
+_kernel_oserror *scheduler_init(const char *tail, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)tail;
+  (void)podule;
+  private_word = pw;
+  mtx_init(&lock, mtx_plain);
+  e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, scheduler_work_entry, pw, "Scheduler", -1L,
+            &worker);
+  if (e != NULL) {
+    worker = 0;
+    return e;
+  }
+  /* The console's person read at the first pass (but not taken for a
+   * log-in: worker, console_known). */
+  __atomic_store_n(&login_seen, true, __ATOMIC_RELEASE);
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  return NULL;
+}
+
+_kernel_oserror *scheduler_final(int fatal, int podule, void *pw);
+_kernel_oserror *scheduler_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
+  wake();
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  mtx_lock(&lock);
+  for (int i = 0; i < LISTS; i++) {
+    free(lists[i]);
+    lists[i] = NULL;
+  }
+  mtx_unlock(&lock);
+  return NULL;
+}
