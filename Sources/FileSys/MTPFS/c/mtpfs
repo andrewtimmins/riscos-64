@@ -1,0 +1,1824 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* mtpfs.c: MTP::<disc>, a phone's storage as a disc on the VFS (Doc.Plans.
+ * Phones 4), made as SFTPFS's discs are: a format driver whose "disc" is
+ * a tree on the far side of a protocol, listed on demand and kept for a
+ * moment, so the Filer, RISC OS programs and POSIX programs all reach it
+ * the same way.
+ *
+ *   - Objects.  Inos are this driver's (the root 1, each object as it is
+ *     first seen); each node keeps the phone's handle for it, which is
+ *     the object's for the session.  A folder is listed with
+ *     GetObjectHandles; GetObjectInfo is asked only for handles not seen
+ *     before (and again for a file whose attributes are older than
+ *     FRESH_CS), as a phone's camera folder can hold thousands.
+ *   - Reads.  GetPartialObject in pieces, with a window read ahead for
+ *     small reads; GetPartialObject64 past 4 GB; GetObject of the whole
+ *     file on a phone without either.
+ *   - Writes.  MTP sends a file whole, its size said first, so what is
+ *     written is kept (the node's spool) and sent at the commit points a
+ *     writer reaches: set_attr (OS_File's save ends with it, so a full
+ *     phone is the saver's error), the last close, and forget.  Sending
+ *     a file again replaces it: the new object first, then the old one
+ *     deleted, the node keeping its ino with the new handle.
+ *   - The phone does one transaction at a time (the device's io lock);
+ *     the nodes have their own lock, never held across a transaction. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "mtpfs.h"
+
+#define ROOT_INO      1u
+#define ROOT_HANDLE   0xFFFFFFFFu
+#define FRESH_CS      200ul           /* a listing, or a file's attributes, kept this long */
+#define RELIST_CS     50ul            /* a folder read again from its start: at most this often */
+#define BUCKETS       256u
+#define PIECE         (1u << 20)      /* the most asked for in one GetPartialObject */
+#define WINDOW        (256u << 10)    /* read ahead for small reads */
+#define BUSY_TRIES    20u
+#define BUSY_MS       100u
+
+typedef struct {
+  uint8_t *buf;
+  uint64_t len, cap;
+  uint64_t covered;                   /* written from 0 on, while not loaded */
+  uint64_t oldsize;                   /* the phone's object's size when this began */
+  bool     loaded;                    /* buf holds the whole file */
+  bool     dirty;                     /* not sent yet */
+} spool_t;
+
+typedef struct {
+  uint64_t      parent;               /* 0 for the root */
+  uint32_t      handle;               /* 0: not on the phone yet */
+  char         *leaf, *wire;
+  bool          exists, dir, have;
+  uint64_t      size;
+  uint32_t      type;
+  int64_t       mtime;                /* seconds since 1970, or -1 */
+  unsigned long at;
+  uint64_t     *kids;
+  unsigned      nkids;
+  unsigned long listed_at;
+  spool_t      *spool;
+  unsigned      writers;
+  unsigned      wgen;                 /* bumped by every change: read windows */
+  uint32_t      next_name, next_handle;   /* hash chains: index + 1 */
+} node_t;
+
+struct mtp_disc {
+  mtp_dev_t        *dev;
+  uint32_t          storage;
+  ptp_storageinfo_t si;
+  bool              read_only;
+  char              name[32];
+  void             *mount;
+  mtx_t             lock;
+  node_t           *nodes;
+  unsigned          nnodes, room;
+  uint32_t          by_name[BUCKETS], by_handle[BUCKETS];
+};
+
+typedef struct {
+  uint8_t *win;
+  uint64_t win_at;
+  size_t   win_len;
+  unsigned win_gen;
+  bool     write;
+} open_t;
+
+/* Disc names in use, and the storages a person dismounted (not mounted
+ * again until the phone comes again). */
+static mtx_t names_lock;
+static bool  names_made;
+static char  names[MTP_DEVICES * MTP_STORAGES][32];
+
+static void names_init(void)
+{
+  if (!names_made && mtx_init(&names_lock, mtx_plain) == thrd_success)
+    names_made = true;
+}
+
+/* --- errors ---------------------------------------------------------------------- */
+
+static _kernel_oserror *e_not_found(void) { return mtp_error(MTP_ERROR(0xD6), "MTPNotFound:Not found", NULL); }
+static _kernel_oserror *e_bad_name(void)  { return mtp_error(MTP_ERROR(0xCC), "MTPBadName:Bad name", NULL); }
+static _kernel_oserror *e_memory(void)    { return mtp_error(0x4B3, "MTPMem:MTPFS has no memory for that", NULL); }
+static _kernel_oserror *e_gone(void)      { return mtp_error(MTP_E_GONE, "MTPGone:The phone has been disconnected", NULL); }
+static _kernel_oserror *e_too_big(void)   { return mtp_error(MTP_E_TOOBIG, "MTPTooBig:That file is too large to send to the phone in one piece", NULL); }
+
+static _kernel_oserror *io_error(mtp_dev_t *dev, int io)
+{
+  _kernel_oserror *e;
+
+  if (io == PTP_IO_GONE || dev->gone)
+    e = e_gone();
+  else if (io == PTP_IO_TIMEOUT)
+    e = mtp_error(MTP_E_TIMEOUT, "MTPTimeout:The phone did not answer", NULL);
+  else if (io == PTP_IO_NOMEM)
+    e = e_memory();
+  else
+    e = mtp_error(MTP_E_TIMEOUT, "MTPProto:The phone's answer made no sense (%0)",
+                  io == PTP_IO_PROTO ? "not PTP" : "a USB transfer failed");
+  snprintf(dev->last_error, sizeof dev->last_error, "%s", e->errmess);
+  return e;
+}
+
+static _kernel_oserror *rc_error(mtp_dev_t *dev, uint16_t code)
+{
+  _kernel_oserror *e;
+
+  switch (code) {
+  case PTP_RC_OK:
+    return NULL;
+  case PTP_RC_InvalidObjectHandle:
+  case PTP_RC_InvalidParentObject:
+    e = e_not_found();
+    break;
+  case PTP_RC_StoreFull:
+    e = mtp_error(MTP_ERROR(0xC6), "MTPFull:The phone is full", NULL);
+    break;
+  case PTP_RC_StoreReadOnly:
+  case PTP_RC_ObjectWriteProtected:
+    e = mtp_error(MTP_ERROR(0xC9), "MTPReadOnly:The phone's storage is read-only", NULL);
+    break;
+  case PTP_RC_AccessDenied:
+    e = mtp_error(MTP_ERROR(0xBD), "MTPDenied:The phone refused that", NULL);
+    break;
+  case PTP_RC_OperationNotSupported:
+    e = mtp_error(MTP_ERROR(0xC7), "MTPUnsupported:The phone cannot do that", NULL);
+    break;
+  case PTP_RC_DeviceBusy:
+    e = mtp_error(MTP_E_BUSY, "MTPBusy:The phone is busy", NULL);
+    break;
+  case PTP_RC_StoreNotAvailable:
+    e = mtp_error(MTP_E_BUSY, "MTPLocked:The phone's storage is not available (unlock the phone)", NULL);
+    break;
+  default: {
+    char what[48];
+    snprintf(what, sizeof what, "%s (&%04X)", ptp_rc_name(code), (unsigned)code);
+    e = mtp_error(MTP_E_SAID, "MTPSaid:The phone said %0", what);
+    break;
+  }
+  }
+  snprintf(dev->last_error, sizeof dev->last_error, "%s", e->errmess);
+  return e;
+}
+
+/* --- transactions ------------------------------------------------------------------ */
+
+/* One transaction, DeviceBusy waited out; the response's code in r.
+ * Errors here are the transport's only. */
+static _kernel_oserror *run(mtp_dev_t *dev, uint16_t op, const uint32_t *p, unsigned np,
+                            const void *out, uint64_t out_len, ptp_sink_fn sink, void *ctx,
+                            ptp_resp_t *r)
+{
+  int io = PTP_IO_OK;
+
+  if (dev->gone)
+    return e_gone();
+  mtx_lock(&dev->io);
+  for (unsigned tries = 0;; tries++) {
+    io = ptp_transact(&dev->ptp, op, p, np, out, out_len, sink, ctx, r);
+    if (io != PTP_IO_OK) {
+      dev->failures++;
+      if (dev->recover != NULL && !dev->gone)
+        dev->recover(dev->ctx);
+      ptp_reset(&dev->ptp);
+      break;
+    }
+    if (r->code != PTP_RC_DeviceBusy || tries + 1 >= BUSY_TRIES || sink != NULL)
+      break;
+    dev->busy_retries++;
+    mtx_unlock(&dev->io);
+    mtp_sleep_ms(BUSY_MS);
+    if (dev->gone)
+      return e_gone();
+    mtx_lock(&dev->io);
+  }
+  mtx_unlock(&dev->io);
+  return io == PTP_IO_OK ? NULL : io_error(dev, io);
+}
+
+/* run, then the response as an error. */
+static _kernel_oserror *call(mtp_dev_t *dev, uint16_t op, const uint32_t *p, unsigned np,
+                             const void *out, uint64_t out_len, ptp_sink_fn sink, void *ctx,
+                             ptp_resp_t *r)
+{
+  ptp_resp_t       own;
+  _kernel_oserror *e;
+
+  if (r == NULL)
+    r = &own;
+  for (unsigned tries = 0;; tries++) {
+    if ((e = run(dev, op, p, np, out, out_len, sink, ctx, r)) != NULL)
+      return e;
+    /* A data phase in is read again from its start when the phone was
+     * busy (the sink has seen nothing: a busy phone sends no data). */
+    if (r->code == PTP_RC_DeviceBusy && sink != NULL && tries + 1 < BUSY_TRIES) {
+      dev->busy_retries++;
+      mtp_sleep_ms(BUSY_MS);
+      continue;
+    }
+    return rc_error(dev, r->code);
+  }
+}
+
+/* A growing buffer for a data phase in. */
+typedef struct {
+  uint8_t *b;
+  size_t   n, cap, most;
+  bool     over;
+} grow_t;
+
+static bool grow_sink(void *ctx, const uint8_t *data, size_t n)
+{
+  grow_t *g = ctx;
+
+  if (g->n + n > g->most) {
+    g->over = true;
+    return false;
+  }
+  if (g->n + n > g->cap) {
+    size_t   cap = g->cap != 0 ? g->cap : 4096;
+    uint8_t *b;
+    while (cap < g->n + n)
+      cap *= 2;
+    if ((b = realloc(g->b, cap)) == NULL) {
+      g->over = true;
+      return false;
+    }
+    g->b = b;
+    g->cap = cap;
+  }
+  memcpy(g->b + g->n, data, n);
+  g->n += n;
+  return true;
+}
+
+/* A fixed buffer for a data phase in. */
+typedef struct {
+  uint8_t *b;
+  size_t   n, size;
+} fixed_t;
+
+static bool fixed_sink(void *ctx, const uint8_t *data, size_t n)
+{
+  fixed_t *f = ctx;
+  size_t   take = f->size - f->n < n ? f->size - f->n : n;
+
+  memcpy(f->b + f->n, data, take);
+  f->n += take;
+  return true;
+}
+
+static _kernel_oserror *get_dataset(mtp_dev_t *dev, uint16_t op, const uint32_t *p, unsigned np,
+                                    grow_t *g)
+{
+  _kernel_oserror *e;
+
+  memset(g, 0, sizeof *g);
+  g->most = 4u << 20;
+  e = call(dev, op, p, np, NULL, 0, grow_sink, g, NULL);
+  if (e == NULL && g->over)
+    e = e_memory();
+  if (e != NULL) {
+    free(g->b);
+    g->b = NULL;
+  }
+  return e;
+}
+
+/* --- nodes (disc lock held) -------------------------------------------------------- */
+
+static unsigned name_hash(uint64_t parent, const char *leaf)
+{
+  unsigned h = (unsigned)parent * 31u;
+  for (const unsigned char *p = (const unsigned char *)leaf; *p != '\0'; p++)
+    h = h * 33u + (unsigned)(*p >= 'A' && *p <= 'Z' ? *p + 32 : *p);
+  return h % BUCKETS;
+}
+
+static unsigned handle_hash(uint32_t handle)
+{
+  return (handle * 2654435761u) >> 24;
+}
+
+static node_t *node_of(mtp_disc_t *d, uint64_t ino)
+{
+  return ino >= 1 && ino <= d->nnodes && d->nodes[ino - 1].leaf != NULL ? &d->nodes[ino - 1] : NULL;
+}
+
+static long find_name(mtp_disc_t *d, uint64_t parent, const char *leaf)
+{
+  for (uint32_t i = d->by_name[name_hash(parent, leaf)]; i != 0; i = d->nodes[i - 1].next_name) {
+    node_t *n = &d->nodes[i - 1];
+    if (n->leaf != NULL && n->parent == parent && strcasecmp(n->leaf, leaf) == 0)
+      return (long)i - 1;
+  }
+  return -1;
+}
+
+static long find_handle(mtp_disc_t *d, uint32_t handle)
+{
+  if (handle == 0)
+    return -1;
+  for (uint32_t i = d->by_handle[handle_hash(handle)]; i != 0; i = d->nodes[i - 1].next_handle)
+    if (d->nodes[i - 1].handle == handle && d->nodes[i - 1].leaf != NULL)
+      return (long)i - 1;
+  return -1;
+}
+
+static void unhash_name(mtp_disc_t *d, unsigned index)
+{
+  node_t   *n = &d->nodes[index];
+  uint32_t *at = &d->by_name[name_hash(n->parent, n->leaf)];
+
+  while (*at != 0 && *at != index + 1)
+    at = &d->nodes[*at - 1].next_name;
+  if (*at != 0)
+    *at = n->next_name;
+  n->next_name = 0;
+}
+
+static void hash_name(mtp_disc_t *d, unsigned index)
+{
+  unsigned b = name_hash(d->nodes[index].parent, d->nodes[index].leaf);
+  d->nodes[index].next_name = d->by_name[b];
+  d->by_name[b] = index + 1;
+}
+
+static void unhash_handle(mtp_disc_t *d, unsigned index)
+{
+  node_t   *n = &d->nodes[index];
+  uint32_t *at;
+
+  if (n->handle == 0)
+    return;
+  at = &d->by_handle[handle_hash(n->handle)];
+  while (*at != 0 && *at != index + 1)
+    at = &d->nodes[*at - 1].next_handle;
+  if (*at != 0)
+    *at = n->next_handle;
+  n->next_handle = 0;
+}
+
+static void set_handle(mtp_disc_t *d, unsigned index, uint32_t handle)
+{
+  unsigned b;
+
+  unhash_handle(d, index);
+  d->nodes[index].handle = handle;
+  if (handle == 0 || handle == ROOT_HANDLE)
+    return;
+  b = handle_hash(handle);
+  d->nodes[index].next_handle = d->by_handle[b];
+  d->by_handle[b] = index + 1;
+}
+
+static char *dup(const char *s)
+{
+  size_t n = strlen(s) + 1;
+  char  *c = malloc(n);
+  if (c != NULL)
+    memcpy(c, s, n);
+  return c;
+}
+
+/* A node for leaf in parent (found or made); 0 if no memory. */
+static uint64_t node_get(mtp_disc_t *d, uint64_t parent, const char *leaf, const char *wire)
+{
+  long    i = find_name(d, parent, leaf);
+  node_t *n;
+
+  if (i >= 0)
+    return (uint64_t)i + 1;
+  if (d->nnodes == d->room) {
+    unsigned room = d->room != 0 ? d->room * 2 : 64;
+    node_t  *nodes = realloc(d->nodes, room * sizeof *nodes);
+    if (nodes == NULL)
+      return 0;
+    d->nodes = nodes;
+    d->room = room;
+  }
+  n = &d->nodes[d->nnodes];
+  memset(n, 0, sizeof *n);
+  n->parent = parent;
+  n->leaf = dup(leaf);
+  n->wire = wire != NULL ? dup(wire) : NULL;
+  n->mtime = -1;
+  if (n->leaf == NULL || (wire != NULL && n->wire == NULL)) {
+    free(n->leaf);
+    free(n->wire);
+    n->leaf = NULL;
+    return 0;
+  }
+  d->nnodes++;
+  hash_name(d, d->nnodes - 1);
+  return d->nnodes;
+}
+
+static void rename_node(mtp_disc_t *d, uint64_t ino, uint64_t parent, const char *leaf,
+                        const char *wire)
+{
+  node_t *n = node_of(d, ino);
+  char   *l, *w;
+
+  if (n == NULL)
+    return;
+  if (n->parent == parent && strcmp(n->leaf, leaf) == 0 && n->wire != NULL &&
+      strcmp(n->wire, wire) == 0)
+    return;
+  if ((l = dup(leaf)) == NULL || (w = dup(wire)) == NULL) {
+    free(l);
+    return;
+  }
+  unhash_name(d, (unsigned)(ino - 1));
+  free(n->leaf);
+  free(n->wire);
+  n->leaf = l;
+  n->wire = w;
+  n->parent = parent;
+  hash_name(d, (unsigned)(ino - 1));
+}
+
+static void kid_drop(mtp_disc_t *d, uint64_t dir, uint64_t ino)
+{
+  node_t *p = node_of(d, dir);
+
+  if (p == NULL)
+    return;
+  for (unsigned i = 0; i < p->nkids; i++)
+    if (p->kids[i] == ino) {
+      memmove(&p->kids[i], &p->kids[i + 1], (p->nkids - i - 1) * sizeof p->kids[0]);
+      p->nkids--;
+      return;
+    }
+}
+
+static void kid_add(mtp_disc_t *d, uint64_t dir, uint64_t ino)
+{
+  node_t   *p = node_of(d, dir);
+  uint64_t *k;
+
+  if (p == NULL || p->listed_at == 0)
+    return;                           /* listed in full next time */
+  for (unsigned i = 0; i < p->nkids; i++)
+    if (p->kids[i] == ino)
+      return;
+  if ((k = realloc(p->kids, (p->nkids + 1) * sizeof *k)) == NULL) {
+    p->listed_at = 0;
+    return;
+  }
+  p->kids = k;
+  p->kids[p->nkids++] = ino;
+}
+
+static void spool_free(node_t *n)
+{
+  if (n->spool != NULL) {
+    free(n->spool->buf);
+    free(n->spool);
+    n->spool = NULL;
+  }
+}
+
+/* RISC OS's load and exec for a type and a time (cs since 1900). */
+static void stamp(uint32_t type, int64_t secs, bool dir, uint32_t *load, uint32_t *exec)
+{
+  uint64_t cs = secs >= 0 ? ((uint64_t)secs + 2208988800ull) * 100u : 0;
+
+  if (dir)
+    type = 0xFFD;
+  *load = 0xFFF00000u | (type & 0xFFFu) << 8 | (uint32_t)(cs >> 32 & 0xFF);
+  *exec = (uint32_t)cs;
+}
+
+static int64_t secs_of(uint32_t load, uint32_t exec)
+{
+  uint64_t cs = ((uint64_t)(load & 0xFF) << 32) | exec;
+  return (int64_t)(cs / 100u) - 2208988800ll;
+}
+
+static void attr_of(const node_t *n, vfs_attr_t *a)
+{
+  memset(a, 0, sizeof *a);
+  a->kind = !n->exists ? VFS_NOT_FOUND : n->dir ? VFS_DIRECTORY : VFS_FILE;
+  a->access = n->dir ? 0x13u : 0x33u;
+  stamp(n->type, n->mtime, n->dir, &a->load, &a->exec);
+  a->size = n->dir ? 0 : n->spool != NULL ? n->spool->len : n->size;
+  if (n->mtime >= 0) {
+    a->have = VFS_ATTR_TIMES;
+    a->mtime = a->ctime = a->atime = n->mtime * 1000000000ll;
+  }
+}
+
+/* The node's attributes from an ObjectInfo. */
+static void set_from(mtp_disc_t *d, node_t *n, const ptp_objectinfo_t *o, uint64_t size64)
+{
+  char     leaf[300];
+  uint32_t type = 0xFFF;
+
+  n->dir = o->format == PTP_OFC_Association;
+  (void)mtp_name_from_wire(o->name, n->dir, leaf, sizeof leaf, &type);
+  n->exists = true;
+  n->type = n->dir ? 0xFFD : type;
+  if (n->spool == NULL)
+    n->size = n->dir ? 0 : o->size32 == 0xFFFFFFFFu ? size64 : o->size32;
+  n->mtime = ptp_time_parse(o->modified[0] != '\0' ? o->modified : o->created);
+  n->have = true;
+  n->at = mtp_now_cs();
+  (void)d;
+}
+
+/* --- asking the phone about objects --------------------------------------------- */
+
+static _kernel_oserror *object_info(mtp_disc_t *d, uint32_t handle, ptp_objectinfo_t *o,
+                                    uint64_t *size64)
+{
+  grow_t           g;
+  uint32_t         p[2] = { handle, MTP_OPC_ObjectSize };
+  _kernel_oserror *e;
+  bool             ok;
+
+  *size64 = 0;
+  if ((e = get_dataset(d->dev, PTP_OC_GetObjectInfo, p, 1, &g)) != NULL)
+    return e;
+  ok = ptp_parse_objectinfo(g.b, g.n, o);
+  free(g.b);
+  if (!ok)
+    return io_error(d->dev, PTP_IO_PROTO);
+  /* 4 GB or more: MTP's ObjectSize property says how much. */
+  if (o->size32 == 0xFFFFFFFFu && ptp_device_has(&d->dev->info, MTP_OC_GetObjectPropValue) &&
+      get_dataset(d->dev, MTP_OC_GetObjectPropValue, p, 2, &g) == NULL) {
+    ptp_reader_t r = { g.b, g.n, 0, false };
+    uint64_t     v = ptp_r64(&r);
+    if (!r.bad)
+      *size64 = v;
+    free(g.b);
+  }
+  return NULL;
+}
+
+/* A folder's objects asked for again (not more often than fresh). */
+static _kernel_oserror *ensure_listing(mtp_disc_t *d, uint64_t dir, unsigned long fresh)
+{
+  node_t          *n;
+  uint32_t         handle, p[3], *handles = NULL, count = 0;
+  grow_t           g;
+  _kernel_oserror *e;
+  uint64_t        *kids;
+  unsigned         nkids = 0;
+
+  mtx_lock(&d->lock);
+  n = node_of(d, dir);
+  if (n == NULL || !n->exists || !n->dir) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  if (n->listed_at != 0 && mtp_now_cs() - n->listed_at < fresh) {
+    mtx_unlock(&d->lock);
+    return NULL;
+  }
+  handle = n->handle;
+  mtx_unlock(&d->lock);
+  if (handle == 0)
+    return NULL;                      /* made here, not on the phone yet: nothing in it */
+  p[0] = d->storage;
+  p[1] = 0;                           /* every format */
+  p[2] = handle;                      /* &FFFFFFFF: the storage's root */
+  if ((e = get_dataset(d->dev, PTP_OC_GetObjectHandles, p, 3, &g)) != NULL)
+    return e;
+  {
+    ptp_reader_t r = { g.b, g.n, 0, false };
+    count = ptp_r32(&r);
+    if (r.bad || (uint64_t)count * 4u > g.n - 4u) {
+      free(g.b);
+      return io_error(d->dev, PTP_IO_PROTO);
+    }
+    handles = (uint32_t *)malloc((count != 0 ? count : 1) * sizeof *handles);
+    if (handles == NULL) {
+      free(g.b);
+      return e_memory();
+    }
+    for (uint32_t i = 0; i < count; i++)
+      handles[i] = ptp_r32(&r);
+  }
+  free(g.b);
+  /* Each handle not known yet: its ObjectInfo. */
+  for (uint32_t i = 0; i < count; i++) {
+    long             known;
+    ptp_objectinfo_t o;
+    uint64_t         size64, ino;
+    char             leaf[300];
+    uint32_t         type;
+
+    mtx_lock(&d->lock);
+    known = find_handle(d, handles[i]);
+    mtx_unlock(&d->lock);
+    if (known >= 0)
+      continue;
+    if ((e = object_info(d, handles[i], &o, &size64)) != NULL) {
+      if ((e->errnum & 0xFF) == 0xD6)
+        continue;                     /* gone since it was listed */
+      free(handles);
+      return e;
+    }
+    if (!mtp_name_from_wire(o.name, o.format == PTP_OFC_Association, leaf, sizeof leaf, &type))
+      continue;                       /* a name RISC OS cannot hold: left out */
+    mtx_lock(&d->lock);
+    ino = node_get(d, dir, leaf, o.name);
+    if (ino != 0) {
+      node_t *k = node_of(d, ino);
+      if (k->handle != 0 && k->handle != handles[i] && find_handle(d, k->handle) >= 0) {
+        /* Two of the phone's names for one of ours ("a.txt" and
+         * "a.txt,fff"): the first stays. */
+        mtx_unlock(&d->lock);
+        continue;
+      }
+      if (k->wire == NULL || strcmp(k->wire, o.name) != 0) {
+        char *w = dup(o.name);
+        if (w != NULL) {
+          free(k->wire);
+          k->wire = w;
+        }
+      }
+      set_handle(d, (unsigned)(ino - 1), handles[i]);
+      set_from(d, k, &o, size64);
+    }
+    mtx_unlock(&d->lock);
+  }
+  /* The folder's list: the handles listed, and what was made here and is
+   * not on the phone yet. */
+  mtx_lock(&d->lock);
+  kids = malloc((count + 1) * sizeof *kids);
+  n = node_of(d, dir);
+  if (kids == NULL || n == NULL) {
+    mtx_unlock(&d->lock);
+    free(kids);
+    free(handles);
+    return kids == NULL ? e_memory() : e_not_found();
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    long k = find_handle(d, handles[i]);
+    if (k >= 0 && d->nodes[k].parent == dir)
+      kids[nkids++] = (uint64_t)k + 1;
+  }
+  for (unsigned i = 0; i < n->nkids; i++) {
+    node_t *k = node_of(d, n->kids[i]);
+    bool    listed = false;
+    if (k == NULL)
+      continue;
+    for (unsigned j = 0; j < nkids && !listed; j++)
+      listed = kids[j] == n->kids[i];
+    if (listed)
+      continue;
+    if (k->handle == 0 && k->exists) {
+      uint64_t *more = realloc(kids, (nkids + 1) * sizeof *kids);
+      if (more != NULL) {
+        kids = more;
+        kids[nkids++] = n->kids[i];
+      }
+    } else if (k->spool == NULL || !k->spool->dirty)
+      k->exists = false;              /* deleted on the phone */
+  }
+  free(n->kids);
+  n->kids = kids;
+  n->nkids = nkids;
+  n->listed_at = mtp_now_cs();
+  if (n->listed_at == 0)
+    n->listed_at = 1;
+  mtx_unlock(&d->lock);
+  free(handles);
+  return NULL;
+}
+
+/* --- reading the phone --------------------------------------------------------------- */
+
+static bool can_partial(const mtp_dev_t *dev)
+{
+  return ptp_device_has(&dev->info, PTP_OC_GetPartialObject);
+}
+
+/* length bytes at offset of handle into buf: *done how many there were. */
+static _kernel_oserror *read_phone(mtp_disc_t *d, uint32_t handle, uint64_t offset, uint8_t *buf,
+                                   size_t length, size_t *done)
+{
+  mtp_dev_t       *dev = d->dev;
+  _kernel_oserror *e = NULL;
+
+  *done = 0;
+  while (*done < length) {
+    uint64_t   at = offset + *done;
+    size_t     want = length - *done > PIECE ? PIECE : length - *done;
+    fixed_t    f = { buf + *done, 0, want };
+    ptp_resp_t r;
+
+    if (at + want <= 0xFFFFFFFFull) {
+      uint32_t p[3] = { handle, (uint32_t)at, (uint32_t)want };
+      e = call(dev, PTP_OC_GetPartialObject, p, 3, NULL, 0, fixed_sink, &f, &r);
+    } else if (ptp_device_has(&dev->info, ANDROID_OC_GetPartialObject64)) {
+      uint32_t p[4] = { handle, (uint32_t)at, (uint32_t)(at >> 32), (uint32_t)want };
+      e = call(dev, ANDROID_OC_GetPartialObject64, p, 4, NULL, 0, fixed_sink, &f, &r);
+    } else
+      e = mtp_error(MTP_ERROR(0xC7), "MTPPast4G:The phone cannot read past 4 GB of a file", NULL);
+    if (e != NULL)
+      break;
+    *done += f.n;
+    if (f.n < want)
+      break;                          /* the end of the file */
+  }
+  return e;
+}
+
+/* The whole object into a spool that is loaded (a phone without
+ * GetPartialObject; or the rest of a file being rewritten). */
+static _kernel_oserror *spool_fill(mtp_disc_t *d, uint32_t handle, spool_t *s)
+{
+  uint64_t         from = s->covered, to = s->oldsize < s->len ? s->oldsize : s->len;
+  _kernel_oserror *e;
+
+  if (s->loaded)
+    return NULL;
+  if (handle == 0 || from >= to) {
+    s->loaded = true;
+    return NULL;
+  }
+  if (can_partial(d->dev)) {
+    size_t got = 0;
+    if ((e = read_phone(d, handle, from, s->buf + from, (size_t)(to - from), &got)) != NULL)
+      return e;
+  } else {
+    grow_t g;
+    uint32_t p[1] = { handle };
+    memset(&g, 0, sizeof g);
+    g.most = MTP_WHOLE_MOST > s->oldsize + 1 ? (size_t)MTP_WHOLE_MOST : (size_t)s->oldsize + 1;
+    if ((e = call(d->dev, PTP_OC_GetObject, p, 1, NULL, 0, grow_sink, &g, NULL)) != NULL ||
+        g.over) {
+      free(g.b);
+      return e != NULL ? e : e_too_big();
+    }
+    if (g.n > from)
+      memcpy(s->buf + from, g.b + from, (size_t)((g.n < to ? g.n : to) - from));
+    free(g.b);
+  }
+  s->loaded = true;
+  return NULL;
+}
+
+/* The spool's buffer at least n bytes, zeros past its length. */
+static bool spool_room(spool_t *s, uint64_t n)
+{
+  if (n > MTP_SPOOL_MOST)
+    return false;
+  if (n > s->cap) {
+    uint64_t cap = s->cap != 0 ? s->cap : 65536;
+    uint8_t *b;
+    while (cap < n)
+      cap *= 2;
+    if (cap > MTP_SPOOL_MOST)
+      cap = MTP_SPOOL_MOST;
+    if ((b = realloc(s->buf, (size_t)cap)) == NULL)
+      return false;
+    memset(b + s->cap, 0, (size_t)(cap - s->cap));
+    s->buf = b;
+    s->cap = cap;
+  }
+  return true;
+}
+
+/* A spool begun for n (lock held). */
+static spool_t *spool_begin(node_t *n)
+{
+  spool_t *s;
+
+  if (n->spool != NULL)
+    return n->spool;
+  if ((s = calloc(1, sizeof *s)) == NULL)
+    return NULL;
+  s->oldsize = n->handle != 0 ? n->size : 0;
+  s->len = s->oldsize;
+  s->loaded = s->oldsize == 0;
+  if (!spool_room(s, s->len)) {
+    free(s);
+    return NULL;
+  }
+  n->spool = s;
+  return s;
+}
+
+/* --- sending a file ------------------------------------------------------------------ */
+
+static uint32_t handle_of_dir(mtp_disc_t *d, uint64_t dir)
+{
+  node_t *p = node_of(d, dir);
+  return p == NULL ? 0 : p->handle;
+}
+
+/* The node's spool sent as the object: SendObjectInfo then SendObject;
+ * the old object (if any) deleted after.  Called with no lock held. */
+static _kernel_oserror *send_spool(mtp_disc_t *d, uint64_t ino)
+{
+  node_t          *n;
+  ptp_objectinfo_t o;
+  uint8_t          info[1200];
+  size_t           ilen;
+  uint32_t         p[2], old, parent_handle;
+  ptp_resp_t       r;
+  _kernel_oserror *e;
+  uint8_t         *data;
+  uint64_t         len;
+  int64_t          now;
+
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n == NULL || n->spool == NULL || !n->spool->dirty) {
+    mtx_unlock(&d->lock);
+    return NULL;
+  }
+  parent_handle = handle_of_dir(d, n->parent);
+  if (parent_handle == 0) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  old = n->handle;
+  memset(&o, 0, sizeof o);
+  o.storage = d->storage;
+  o.format = PTP_OFC_Undefined;
+  o.parent = parent_handle;
+  snprintf(o.name, sizeof o.name, "%s", n->wire != NULL ? n->wire : n->leaf);
+  now = n->mtime >= 0 ? n->mtime : 0;
+  ptp_time_make(now, o.modified, sizeof o.modified);
+  mtx_unlock(&d->lock);
+
+  /* The rest of the old file, if only its start was written. */
+  if ((e = spool_fill(d, old, n->spool)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n == NULL || n->spool == NULL) {
+    mtx_unlock(&d->lock);
+    return NULL;
+  }
+  len = n->spool->len;
+  data = n->spool->buf;
+  n->spool->dirty = false;            /* a write while it goes makes it dirty again */
+  mtx_unlock(&d->lock);
+  o.size32 = len > 0xFFFFFFFEull ? 0xFFFFFFFFu : (uint32_t)len;
+  if ((ilen = ptp_make_objectinfo(&o, info, sizeof info)) == 0)
+    return e_bad_name();
+
+  p[0] = d->storage;
+  p[1] = parent_handle;
+  e = call(d->dev, PTP_OC_SendObjectInfo, p, 2, info, ilen, NULL, NULL, &r);
+  if (e != NULL && old != 0 && r.code != 0 && r.code != PTP_RC_StoreFull &&
+      r.code != PTP_RC_StoreReadOnly) {
+    /* A phone that will not hold two objects of one name: the old one
+     * goes first. */
+    uint32_t del[1] = { old };
+    if (call(d->dev, PTP_OC_DeleteObject, del, 1, NULL, 0, NULL, NULL, NULL) == NULL) {
+      mtx_lock(&d->lock);
+      if ((n = node_of(d, ino)) != NULL)
+        set_handle(d, (unsigned)(ino - 1), 0);
+      mtx_unlock(&d->lock);
+      old = 0;
+      e = call(d->dev, PTP_OC_SendObjectInfo, p, 2, info, ilen, NULL, NULL, &r);
+    }
+  }
+  if (e == NULL && r.nparams < 3)
+    e = io_error(d->dev, PTP_IO_PROTO);
+  if (e == NULL) {
+    static const uint8_t none[1];
+    e = call(d->dev, PTP_OC_SendObject, NULL, 0, data != NULL ? data : none, len, NULL, NULL,
+             NULL);
+  }
+  if (e != NULL) {
+    mtx_lock(&d->lock);
+    if ((n = node_of(d, ino)) != NULL && n->spool != NULL)
+      n->spool->dirty = true;
+    mtx_unlock(&d->lock);
+    return e;
+  }
+  if (old != 0) {
+    uint32_t del[1] = { old };
+    if ((e = call(d->dev, PTP_OC_DeleteObject, del, 1, NULL, 0, NULL, NULL, NULL)) != NULL)
+      mtp_log("MTP::%s: the old copy of %s was not deleted: %s", d->name, o.name, e->errmess);
+  }
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    set_handle(d, (unsigned)(ino - 1), r.param[2]);
+    n->size = len;
+    n->exists = true;
+    n->have = true;
+    n->at = mtp_now_cs();
+    n->wgen++;
+    /* Kept while someone writes; else what was sent is let go. */
+    if (n->writers == 0 && n->spool != NULL && !n->spool->dirty)
+      spool_free(n);
+    else if (n->spool != NULL) {
+      n->spool->oldsize = len;
+      n->spool->loaded = true;
+    }
+  }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+/* --- the driver -------------------------------------------------------------------- */
+
+static _kernel_oserror *gone_check(mtp_disc_t *d)
+{
+  return d->dev->gone ? e_gone() : NULL;
+}
+
+static _kernel_oserror *c_lookup(void *disc, uint64_t dir, const char *name, uint64_t *ino)
+{
+  mtp_disc_t      *d = disc;
+  long             i;
+  _kernel_oserror *e;
+
+  *ino = 0;
+  if ((e = gone_check(d)) != NULL || (e = ensure_listing(d, dir, FRESH_CS)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  i = find_name(d, dir, name);
+  if (i >= 0 && d->nodes[i].exists)
+    *ino = (uint64_t)i + 1;
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_get_attr(void *disc, uint64_t ino, vfs_attr_t *attr)
+{
+  mtp_disc_t      *d = disc;
+  node_t          *n;
+  uint32_t         handle;
+  ptp_objectinfo_t o;
+  uint64_t         size64;
+  _kernel_oserror *e;
+
+  if ((e = gone_check(d)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  if (ino == ROOT_INO || n->handle == 0 || n->dir || n->spool != NULL ||
+      (n->have && mtp_now_cs() - n->at < FRESH_CS)) {
+    attr_of(n, attr);
+    mtx_unlock(&d->lock);
+    return n->exists ? NULL : e_not_found();
+  }
+  handle = n->handle;
+  mtx_unlock(&d->lock);
+  e = object_info(d, handle, &o, &size64);
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n != NULL && e == NULL && n->handle == handle)
+    set_from(d, n, &o, size64);
+  else if (n != NULL && e != NULL && (e->errnum & 0xFF) == 0xD6)
+    n->exists = false;
+  if (n != NULL)
+    attr_of(n, attr);
+  mtx_unlock(&d->lock);
+  if (e != NULL && (e->errnum & 0xFF) != 0xD6)
+    return e;
+  return n != NULL && n->exists ? NULL : e_not_found();
+}
+
+/* The object's name on the phone set to wire (SetObjectPropValue). */
+static _kernel_oserror *rename_on_phone(mtp_disc_t *d, uint32_t handle, const char *wire)
+{
+  uint8_t      buf[600];
+  ptp_writer_t w = { buf, 0, sizeof buf, false };
+  uint32_t     p[2] = { handle, MTP_OPC_ObjectFileName };
+
+  if (!ptp_device_has(&d->dev->info, MTP_OC_SetObjectPropValue))
+    return mtp_error(MTP_E_NORENAME, "MTPNoRename:The phone cannot rename files", NULL);
+  ptp_wstr(&w, wire);
+  if (w.bad)
+    return e_bad_name();
+  return call(d->dev, MTP_OC_SetObjectPropValue, p, 2, buf, w.n, NULL, NULL, NULL);
+}
+
+static _kernel_oserror *c_set_attr(void *disc, uint64_t ino, const vfs_attr_t *attr)
+{
+  mtp_disc_t      *d = disc;
+  node_t          *n;
+  char             wire[300];
+  uint32_t         type = (attr->load >> 8) & 0xFFF, handle;
+  bool             typed = (attr->load & 0xFFF00000u) == 0xFFF00000u, rename_it = false;
+  _kernel_oserror *e;
+
+  if ((e = gone_check(d)) != NULL)
+    return e;
+  if (ino == ROOT_INO)
+    return NULL;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  if (!n->dir && typed && n->type != type) {
+    mtp_name_to_wire(n->leaf, true, type, wire, sizeof wire);
+    rename_it = n->wire == NULL || strcmp(wire, n->wire) != 0;
+    n->type = type;
+  }
+  if (typed && !n->dir)
+    n->mtime = secs_of(attr->load, attr->exec);
+  handle = n->handle;
+  if (rename_it && handle == 0) {
+    char *w = dup(wire);
+    if (w != NULL) {
+      free(n->wire);
+      n->wire = w;
+    }
+    rename_it = false;
+  }
+  mtx_unlock(&d->lock);
+  if (rename_it) {
+    if ((e = rename_on_phone(d, handle, wire)) != NULL)
+      return e;
+    mtx_lock(&d->lock);
+    if ((n = node_of(d, ino)) != NULL) {
+      char *w = dup(wire);
+      if (w != NULL) {
+        free(n->wire);
+        n->wire = w;
+      }
+    }
+    mtx_unlock(&d->lock);
+  }
+  /* The commit point of a save (FileSwitch c.fsobject: the write, then
+   * the attributes): what was written goes to the phone now, so a full
+   * phone is the saver's error. */
+  return send_spool(d, ino);
+}
+
+static _kernel_oserror *c_create(void *disc, uint64_t dir, const char *name,
+                                 const vfs_attr_t *attr, uint64_t *ino)
+{
+  mtp_disc_t      *d = disc;
+  bool             isdir = attr->kind == VFS_DIRECTORY;
+  bool             typed = (attr->load & 0xFFF00000u) == 0xFFF00000u;
+  uint32_t         type = typed ? (attr->load >> 8) & 0xFFF : 0xFFD, parent_handle, made = 0;
+  char             wire[300];
+  _kernel_oserror *e;
+  node_t          *n;
+
+  *ino = 0;
+  if ((e = gone_check(d)) != NULL)
+    return e;
+  if (attr->kind != VFS_FILE && attr->kind != VFS_DIRECTORY)
+    return mtp_error(MTP_ERROR(0xC7), "MTPUnsupported:The phone cannot do that", NULL);
+  mtp_name_to_wire(name, !isdir, type, wire, sizeof wire);
+  mtx_lock(&d->lock);
+  parent_handle = handle_of_dir(d, dir);
+  mtx_unlock(&d->lock);
+  if (parent_handle == 0)
+    return e_not_found();             /* a folder made here and not sent: cannot hold one */
+  if (isdir) {
+    ptp_objectinfo_t o;
+    uint8_t          info[1200];
+    size_t           ilen;
+    uint32_t         p[2] = { d->storage, parent_handle };
+    ptp_resp_t       r;
+
+    memset(&o, 0, sizeof o);
+    o.storage = d->storage;
+    o.format = PTP_OFC_Association;
+    o.assoc_type = PTP_AT_GenericFolder;
+    o.parent = parent_handle;
+    snprintf(o.name, sizeof o.name, "%.255s", wire);
+    if ((ilen = ptp_make_objectinfo(&o, info, sizeof info)) == 0)
+      return e_bad_name();
+    if ((e = call(d->dev, PTP_OC_SendObjectInfo, p, 2, info, ilen, NULL, NULL, &r)) != NULL)
+      return e;
+    if (r.nparams < 3)
+      return io_error(d->dev, PTP_IO_PROTO);
+    made = r.param[2];
+  }
+  mtx_lock(&d->lock);
+  *ino = node_get(d, dir, name, wire);
+  if (*ino != 0) {
+    n = node_of(d, *ino);
+    n->exists = true;
+    n->dir = isdir;
+    n->size = 0;
+    n->type = isdir ? 0xFFD : type;
+    n->mtime = typed ? secs_of(attr->load, attr->exec) : -1;
+    n->have = true;
+    n->at = mtp_now_cs();
+    n->wgen++;
+    set_handle(d, (unsigned)(*ino - 1), made);
+    if (n->wire == NULL || strcmp(n->wire, wire) != 0) {
+      char *w = dup(wire);
+      if (w != NULL) {
+        free(n->wire);
+        n->wire = w;
+      }
+    }
+    if (isdir) {
+      free(n->kids);
+      n->kids = NULL;
+      n->nkids = 0;
+      n->listed_at = mtp_now_cs() | 1;
+    } else {
+      /* A file is sent at its first commit point, empty or not. */
+      spool_free(n);
+      if (spool_begin(n) != NULL) {
+        n->spool->dirty = true;
+        n->spool->loaded = true;
+      }
+    }
+    kid_add(d, dir, *ino);
+  }
+  mtx_unlock(&d->lock);
+  return *ino == 0 ? e_memory() : NULL;
+}
+
+static _kernel_oserror *c_remove(void *disc, uint64_t dir, const char *name, uint64_t ino)
+{
+  mtp_disc_t      *d = disc;
+  node_t          *n;
+  uint32_t         handle;
+  _kernel_oserror *e;
+
+  (void)name;
+  if ((e = gone_check(d)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  handle = n->handle;
+  mtx_unlock(&d->lock);
+  if (handle != 0) {
+    uint32_t p[2] = { handle, 0 };
+    if ((e = call(d->dev, PTP_OC_DeleteObject, p, 1, NULL, 0, NULL, NULL, NULL)) != NULL)
+      return e;
+  }
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL) {
+    n->exists = false;
+    spool_free(n);
+    set_handle(d, (unsigned)(ino - 1), 0);
+    kid_drop(d, dir, ino);
+  }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_rename(void *disc, uint64_t ino, uint64_t from_dir, const char *from,
+                                 uint64_t to_dir, const char *to)
+{
+  mtp_disc_t      *d = disc;
+  node_t          *n;
+  char             wire[300];
+  uint32_t         handle, to_handle;
+  bool             dir;
+  _kernel_oserror *e;
+
+  (void)from;
+  if ((e = gone_check(d)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n == NULL) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  dir = n->dir;
+  handle = n->handle;
+  mtp_name_to_wire(to, !dir, n->type, wire, sizeof wire);
+  to_handle = handle_of_dir(d, to_dir);
+  mtx_unlock(&d->lock);
+  if (to_handle == 0)
+    return e_not_found();
+  if (handle != 0 && from_dir != to_dir) {
+    uint32_t p[3] = { handle, d->storage, to_handle };
+    if (!ptp_device_has(&d->dev->info, PTP_OC_MoveObject))
+      return mtp_error(MTP_E_NORENAME, "MTPNoMove:The phone cannot move files between folders", NULL);
+    if ((e = call(d->dev, PTP_OC_MoveObject, p, 3, NULL, 0, NULL, NULL, NULL)) != NULL)
+      return e;
+  }
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  {
+    bool same = n != NULL && n->wire != NULL && strcmp(n->wire, wire) == 0;
+    mtx_unlock(&d->lock);
+    if (handle != 0 && !same && (e = rename_on_phone(d, handle, wire)) != NULL)
+      return e;
+  }
+  mtx_lock(&d->lock);
+  if (node_of(d, ino) != NULL) {
+    long old = find_name(d, to_dir, to);
+    if (old >= 0 && (uint64_t)old + 1 != ino) {
+      d->nodes[old].exists = false;
+      kid_drop(d, to_dir, (uint64_t)old + 1);
+    }
+    kid_drop(d, from_dir, ino);
+    rename_node(d, ino, to_dir, to, wire);
+    kid_add(d, to_dir, ino);
+  }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_read_dir(void *disc, uint64_t dir, uint64_t *index, vfs_entry_t *entry,
+                                   bool *end)
+{
+  mtp_disc_t      *d = disc;
+  node_t          *n;
+  _kernel_oserror *e;
+
+  *end = false;
+  if ((e = gone_check(d)) != NULL)
+    return e;
+  if (*index == 0 && (e = ensure_listing(d, dir, RELIST_CS)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  for (;;) {
+    node_t *k;
+    if ((n = node_of(d, dir)) == NULL || *index >= n->nkids) {
+      mtx_unlock(&d->lock);
+      *end = true;
+      return NULL;
+    }
+    k = node_of(d, n->kids[*index]);
+    (*index)++;
+    if (k == NULL || !k->exists)
+      continue;
+    attr_of(k, &entry->attr);
+    snprintf(entry->name, sizeof entry->name, "%s", k->leaf);
+    break;
+  }
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_open(void *disc, uint64_t ino, unsigned flags, const char *special,
+                               void **data)
+{
+  mtp_disc_t      *d = disc;
+  node_t          *n;
+  open_t          *f;
+  _kernel_oserror *e;
+
+  (void)special;
+  *data = NULL;
+  if ((flags & VFS_OPEN_PATH) != 0)
+    return NULL;
+  if ((e = gone_check(d)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  if (n == NULL || n->dir || ino == ROOT_INO) {
+    bool isdir = n != NULL;
+    mtx_unlock(&d->lock);
+    return isdir ? NULL : e_not_found();
+  }
+  if ((f = calloc(1, sizeof *f)) == NULL) {
+    mtx_unlock(&d->lock);
+    return e_memory();
+  }
+  f->write = (flags & VFS_OPEN_WRITE) != 0;
+  if (f->write)
+    n->writers++;
+  mtx_unlock(&d->lock);
+  *data = f;
+  return NULL;
+}
+
+static void commit_log(mtp_disc_t *d, uint64_t ino, _kernel_oserror *e)
+{
+  node_t *n;
+
+  if (e == NULL)
+    return;
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  mtp_log("MTP::%s: %s was not sent to the phone: %s", d->name, n != NULL ? n->leaf : "?",
+          e->errmess);
+  mtx_unlock(&d->lock);
+  snprintf(d->dev->last_error, sizeof d->dev->last_error, "%s", e->errmess);
+}
+
+static void c_close(void *disc, uint64_t ino, void *data)
+{
+  mtp_disc_t *d = disc;
+  open_t     *f = data;
+  node_t     *n;
+  bool        last = false;
+
+  if (f == NULL)
+    return;
+  if (f->write) {
+    mtx_lock(&d->lock);
+    if ((n = node_of(d, ino)) != NULL && n->writers > 0)
+      last = --n->writers == 0;
+    mtx_unlock(&d->lock);
+  }
+  if (last && !d->dev->gone)
+    commit_log(d, ino, send_spool(d, ino));
+  /* A spool nobody writes and that holds nothing unsent (a phone that
+   * reads whole files) is let go with the last writer or reader. */
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) != NULL && n->spool != NULL && !n->spool->dirty && n->writers == 0)
+    spool_free(n);
+  mtx_unlock(&d->lock);
+  free(f->win);
+  free(f);
+}
+
+static _kernel_oserror *c_read(void *disc, uint64_t ino, void *data, uint64_t offset, void *buffer,
+                               uint64_t length, uint64_t *done)
+{
+  mtp_disc_t      *d = disc;
+  open_t          *f = data;
+  node_t          *n;
+  uint32_t         handle;
+  uint64_t         size;
+  unsigned         wgen;
+  _kernel_oserror *e = NULL;
+  size_t           got = 0;
+
+  *done = 0;
+  if (length == 0)
+    return NULL;
+  if ((e = gone_check(d)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  handle = n->handle;
+  size = n->size;
+  wgen = n->wgen;
+  /* Something written and not sent, or a phone that reads only whole
+   * files: from the spool, filled first. */
+  if (n->spool == NULL && handle != 0 && !can_partial(d->dev)) {
+    if (size > MTP_WHOLE_MOST) {
+      mtx_unlock(&d->lock);
+      return e_too_big();
+    }
+    if (spool_begin(n) == NULL) {
+      mtx_unlock(&d->lock);
+      return e_memory();
+    }
+  }
+  if (n->spool != NULL) {
+    spool_t *s = n->spool;
+    mtx_unlock(&d->lock);
+    if (!s->loaded && (e = spool_fill(d, handle, s)) != NULL)
+      return e;
+    mtx_lock(&d->lock);
+    if ((n = node_of(d, ino)) != NULL && n->spool != NULL && offset < n->spool->len) {
+      got = (size_t)(n->spool->len - offset < length ? n->spool->len - offset : length);
+      memcpy(buffer, n->spool->buf + offset, got);
+    }
+    mtx_unlock(&d->lock);
+    *done = got;
+    return NULL;
+  }
+  mtx_unlock(&d->lock);
+  if (handle == 0 || offset >= size)
+    return NULL;
+  if (length > size - offset)
+    length = size - offset;
+  if (f == NULL || length >= WINDOW) {
+    e = read_phone(d, handle, offset, buffer, (size_t)length, &got);
+    *done = got;
+    return got > 0 ? NULL : e;
+  }
+  if (f->win == NULL || f->win_gen != wgen || offset < f->win_at ||
+      offset + length > f->win_at + f->win_len) {
+    size_t want = size - offset < WINDOW ? (size_t)(size - offset) : WINDOW;
+    if (f->win == NULL && (f->win = malloc(WINDOW)) == NULL)
+      return e_memory();
+    f->win_len = 0;
+    if ((e = read_phone(d, handle, offset, f->win, want, &got)) != NULL && got == 0)
+      return e;
+    f->win_at = offset;
+    f->win_len = got;
+    f->win_gen = wgen;
+  }
+  if (offset >= f->win_at + f->win_len)
+    return NULL;
+  got = (size_t)(f->win_at + f->win_len - offset);
+  if (got > length)
+    got = (size_t)length;
+  memcpy(buffer, f->win + (offset - f->win_at), got);
+  *done = got;
+  return NULL;
+}
+
+static _kernel_oserror *c_write(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                const void *buffer, uint64_t length)
+{
+  mtp_disc_t      *d = disc;
+  node_t          *n;
+  spool_t         *s;
+  uint32_t         handle;
+  _kernel_oserror *e;
+
+  (void)data;
+  if (length == 0)
+    return NULL;
+  if ((e = gone_check(d)) != NULL)
+    return e;
+  if (d->read_only)
+    return rc_error(d->dev, PTP_RC_StoreReadOnly);
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL || n->dir) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  if ((s = spool_begin(n)) == NULL) {
+    mtx_unlock(&d->lock);
+    return e_memory();
+  }
+  handle = n->handle;
+  /* A write past what was written from the start: the old file's bytes
+   * are needed under it, read now. */
+  if (!s->loaded && offset > s->covered) {
+    mtx_unlock(&d->lock);
+    if ((e = spool_fill(d, handle, s)) != NULL)
+      return e;
+    mtx_lock(&d->lock);
+    if ((n = node_of(d, ino)) == NULL || n->spool != s) {
+      mtx_unlock(&d->lock);
+      return e_not_found();
+    }
+  }
+  if (offset + length > MTP_SPOOL_MOST || !spool_room(s, offset + length)) {
+    mtx_unlock(&d->lock);
+    return offset + length > MTP_SPOOL_MOST ? e_too_big() : e_memory();
+  }
+  memcpy(s->buf + offset, buffer, (size_t)length);
+  if (offset + length > s->len)
+    s->len = offset + length;
+  if (!s->loaded && offset <= s->covered && offset + length > s->covered)
+    s->covered = offset + length;
+  s->dirty = true;
+  n->wgen++;
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_truncate(void *disc, uint64_t ino, uint64_t size)
+{
+  mtp_disc_t      *d = disc;
+  node_t          *n;
+  spool_t         *s;
+  _kernel_oserror *e;
+
+  if ((e = gone_check(d)) != NULL)
+    return e;
+  mtx_lock(&d->lock);
+  if ((n = node_of(d, ino)) == NULL || n->dir) {
+    mtx_unlock(&d->lock);
+    return e_not_found();
+  }
+  if (n->spool == NULL && n->handle != 0 && size == n->size) {
+    mtx_unlock(&d->lock);
+    return NULL;                      /* nothing to change */
+  }
+  if ((s = spool_begin(n)) == NULL || size > MTP_SPOOL_MOST || !spool_room(s, size)) {
+    mtx_unlock(&d->lock);
+    return size > MTP_SPOOL_MOST ? e_too_big() : e_memory();
+  }
+  if (size < s->len)
+    memset(s->buf + size, 0, (size_t)(s->len - size));
+  s->len = size;
+  if (size == 0)
+    s->loaded = true;                 /* nothing of the old file is wanted */
+  if (!s->loaded && s->covered > size)
+    s->covered = size;
+  s->dirty = true;
+  n->wgen++;
+  mtx_unlock(&d->lock);
+  return NULL;
+}
+
+static _kernel_oserror *c_space(void *disc, uint64_t *free_bytes, uint64_t *size)
+{
+  mtp_disc_t      *d = disc;
+  grow_t           g;
+  uint32_t         p[1] = { d->storage };
+  ptp_storageinfo_t si;
+
+  if (!d->dev->gone && get_dataset(d->dev, PTP_OC_GetStorageInfo, p, 1, &g) == NULL) {
+    if (ptp_parse_storageinfo(g.b, g.n, &si))
+      d->si = si;
+    free(g.b);
+  }
+  *free_bytes = d->si.free_bytes;
+  *size = d->si.capacity;
+  return NULL;
+}
+
+static void c_forget(void *disc, uint64_t ino)
+{
+  mtp_disc_t *d = disc;
+  node_t     *n;
+  bool        pending;
+
+  mtx_lock(&d->lock);
+  n = node_of(d, ino);
+  pending = n != NULL && n->spool != NULL && n->spool->dirty && n->writers == 0;
+  mtx_unlock(&d->lock);
+  if (pending && !d->dev->gone)
+    commit_log(d, ino, send_spool(d, ino));
+}
+
+static _kernel_oserror *c_dismount(void *disc);
+
+const vfs_driver_t mtp_driver = {
+  VFS_DRIVER_VERSION, VFS_DRIVER_DISC_OPS, "MTPFS", "MTP", MTP_FS_NUMBER,
+  c_lookup, c_get_attr, c_set_attr, c_create, c_remove, c_rename,
+  c_read_dir, c_read, c_write, c_truncate, c_space, c_forget,
+  c_open, c_close,
+  NULL, NULL, NULL,
+  NULL, NULL, NULL, NULL,
+  c_dismount, NULL,
+  NULL, NULL
+};
+
+/* --- discs ---------------------------------------------------------------------------- */
+
+static void disc_free(mtp_disc_t *d)
+{
+  for (unsigned i = 0; i < d->nnodes; i++) {
+    free(d->nodes[i].leaf);
+    free(d->nodes[i].wire);
+    free(d->nodes[i].kids);
+    spool_free(&d->nodes[i]);
+  }
+  free(d->nodes);
+  mtx_destroy(&d->lock);
+  free(d);
+}
+
+static bool name_claim(const char *name)
+{
+  unsigned free_slot = MTP_DEVICES * MTP_STORAGES;
+
+  names_init();
+  mtx_lock(&names_lock);
+  for (unsigned i = 0; i < MTP_DEVICES * MTP_STORAGES; i++) {
+    if (strcasecmp(names[i], name) == 0) {
+      mtx_unlock(&names_lock);
+      return false;
+    }
+    if (names[i][0] == '\0' && free_slot == MTP_DEVICES * MTP_STORAGES)
+      free_slot = i;
+  }
+  if (free_slot < MTP_DEVICES * MTP_STORAGES)
+    snprintf(names[free_slot], sizeof names[free_slot], "%s", name);
+  mtx_unlock(&names_lock);
+  return free_slot < MTP_DEVICES * MTP_STORAGES;
+}
+
+static void name_release(const char *name)
+{
+  names_init();
+  mtx_lock(&names_lock);
+  for (unsigned i = 0; i < MTP_DEVICES * MTP_STORAGES; i++)
+    if (strcasecmp(names[i], name) == 0)
+      names[i][0] = '\0';
+  mtx_unlock(&names_lock);
+}
+
+/* Dismounted (refused while in use) and freed; the device's slot
+ * cleared. */
+static _kernel_oserror *disc_dismount(mtp_disc_t *d)
+{
+  mtp_dev_t       *dev = d->dev;
+  _kernel_oserror *e;
+
+  if (d->mount != NULL && (e = mtp_os_dismount(d->mount, d->name)) != NULL)
+    return e;
+  mtp_log("MTP::%s dismounted", d->name);
+  for (unsigned i = 0; i < MTP_STORAGES; i++)
+    if (dev->disc[i] == d)
+      dev->disc[i] = NULL;
+  name_release(d->name);
+  disc_free(d);
+  return NULL;
+}
+
+/* The person's Dismount (the Filer's, OS_VFS 52). */
+static _kernel_oserror *c_dismount(void *disc)
+{
+  return disc_dismount(disc);
+}
+
+static _kernel_oserror *disc_mount(mtp_dev_t *dev, unsigned slot, uint32_t storage,
+                                   const ptp_storageinfo_t *si, unsigned nth)
+{
+  mtp_disc_t      *d;
+  char             name[32], base[28];
+  _kernel_oserror *e;
+
+  if ((d = calloc(1, sizeof *d)) == NULL)
+    return e_memory();
+  if (mtx_init(&d->lock, mtx_plain) != thrd_success) {
+    free(d);
+    return e_memory();
+  }
+  d->dev = dev;
+  d->storage = storage;
+  d->si = *si;
+  d->read_only = si->access != PTP_AC_ReadWrite;
+  /* The phone's name; a second storage "_SD" if removable, else "_2". */
+  if (nth == 0)
+    snprintf(base, sizeof base, "%s", dev->base);
+  else
+    snprintf(base, sizeof base, "%.20s_%s", dev->base,
+             si->type == 2 || si->type == 4 ? "SD" : nth == 1 ? "2" : nth == 2 ? "3" : "4");
+  snprintf(name, sizeof name, "%s", base);
+  for (unsigned k = 2; !name_claim(name); k++) {
+    if (k > 9) {
+      free(d);
+      return mtp_error(MTP_ERROR(0xCC), "MTPNames:No name is free for the phone's disc", NULL);
+    }
+    snprintf(name, sizeof name, "%.24s_%u", base, k);
+  }
+  snprintf(d->name, sizeof d->name, "%s", name);
+  if (node_get(d, 0, "$", NULL) != ROOT_INO) {
+    name_release(name);
+    disc_free(d);
+    return e_memory();
+  }
+  d->nodes[0].exists = true;
+  d->nodes[0].dir = true;
+  d->nodes[0].type = 0xFFD;
+  d->nodes[0].handle = ROOT_HANDLE;
+  dev->disc[slot] = d;
+  if ((e = mtp_os_mount(d, d->name, d->read_only, &d->mount)) != NULL) {
+    static _kernel_oserror copy;
+    copy = *e;
+    dev->disc[slot] = NULL;
+    name_release(name);
+    disc_free(d);
+    return &copy;
+  }
+  mtp_log("MTP: %s %s, storage &%08X \"%s\" (%llu MB, %llu MB free%s) mounted as MTP::%s",
+          dev->info.manufacturer, dev->info.model, (unsigned)storage, si->description,
+          (unsigned long long)(si->capacity >> 20), (unsigned long long)(si->free_bytes >> 20),
+          d->read_only ? ", read only" : "", d->name);
+  return NULL;
+}
+
+_kernel_oserror *mtp_dev_start(mtp_dev_t *d)
+{
+  grow_t           g;
+  uint32_t         p[1] = { 1 };
+  _kernel_oserror *e;
+  bool             ok;
+
+  if (!d->io_made) {
+    if (mtx_init(&d->io, mtx_plain) != thrd_success)
+      return e_memory();
+    d->io_made = true;
+  }
+  if ((e = get_dataset(d, PTP_OC_GetDeviceInfo, NULL, 0, &g)) != NULL)
+    return e;
+  ok = ptp_parse_deviceinfo(g.b, g.n, &d->info);
+  free(g.b);
+  if (!ok)
+    return io_error(d, PTP_IO_PROTO);
+  {
+    ptp_resp_t r;
+    if ((e = run(d, PTP_OC_OpenSession, p, 1, NULL, 0, NULL, NULL, &r)) != NULL)
+      return e;
+    if (r.code != PTP_RC_OK && r.code != PTP_RC_SessionAlreadyOpen)
+      return rc_error(d, r.code);
+  }
+  mtp_disc_name(d->info.model, d->base, sizeof d->base);
+  d->started = true;
+  mtp_log("MTP: device %u is %s %s (%s), %s; %u operations%s%s", d->address,
+          d->info.manufacturer, d->info.model, d->info.version,
+          d->info.vendor_ext == 6 ? "MTP" : "PTP", d->info.nops,
+          can_partial(d) ? ", partial reads" : ", whole reads only",
+          ptp_device_has(&d->info, MTP_OC_SetObjectPropValue) ? ", renames" : ", no renames");
+  return NULL;
+}
+
+_kernel_oserror *mtp_dev_scan(mtp_dev_t *d, unsigned *count)
+{
+  grow_t           g;
+  _kernel_oserror *e;
+  uint32_t         ids[MTP_STORAGES];
+  unsigned         n = 0;
+
+  *count = 0;
+  if (d->gone || !d->started)
+    return d->gone ? e_gone() : NULL;
+  if ((e = get_dataset(d, PTP_OC_GetStorageIDs, NULL, 0, &g)) != NULL)
+    return e;
+  {
+    ptp_reader_t r = { g.b, g.n, 0, false };
+    uint32_t     total = ptp_r32(&r);
+    for (uint32_t i = 0; i < total && !r.bad; i++) {
+      uint32_t id = ptp_r32(&r);
+      /* An ID whose low half is 0 is a storage that is not there (PTP
+       * 5.5.3: "logical storage" 0 means no media). */
+      if ((id & 0xFFFFu) != 0 && n < MTP_STORAGES)
+        ids[n++] = id;
+    }
+  }
+  free(g.b);
+  /* Gone storages dismounted. */
+  for (unsigned s = 0; s < MTP_STORAGES; s++) {
+    bool there = false;
+    if (d->disc[s] == NULL)
+      continue;
+    for (unsigned i = 0; i < n; i++)
+      there = there || ids[i] == d->disc[s]->storage;
+    if (!there)
+      (void)disc_dismount(d->disc[s]);
+  }
+  /* New ones mounted. */
+  for (unsigned i = 0; i < n; i++) {
+    bool              known = false;
+    unsigned          slot = MTP_STORAGES;
+    uint32_t          p[1] = { ids[i] };
+    ptp_storageinfo_t si;
+    for (unsigned s = 0; s < MTP_STORAGES; s++) {
+      if (d->disc[s] != NULL && d->disc[s]->storage == ids[i])
+        known = true;
+      if (d->disc[s] == NULL && slot == MTP_STORAGES)
+        slot = s;
+    }
+    if (known || slot == MTP_STORAGES)
+      continue;
+    if ((e = get_dataset(d, PTP_OC_GetStorageInfo, p, 1, &g)) != NULL)
+      continue;                       /* not available (locked): asked again later */
+    if (ptp_parse_storageinfo(g.b, g.n, &si))
+      (void)disc_mount(d, slot, ids[i], &si, i);
+    free(g.b);
+  }
+  if (n == 0 && !d->said_locked) {
+    d->said_locked = true;
+    mtp_log("MTP: %s %s shows no storage yet: unlock the phone, or choose \"File transfer\" on it",
+            d->info.manufacturer, d->info.model);
+  }
+  *count = n;
+  return NULL;
+}
+
+bool mtp_dev_stop(mtp_dev_t *d)
+{
+  bool all = true;
+
+  for (unsigned s = 0; s < MTP_STORAGES; s++)
+    if (d->disc[s] != NULL && disc_dismount(d->disc[s]) != NULL)
+      all = false;
+  if (all && d->started && !d->gone) {
+    ptp_resp_t r;
+    (void)run(d, PTP_OC_CloseSession, NULL, 0, NULL, 0, NULL, NULL, &r);
+    d->started = false;
+  }
+  return all;
+}
+
+bool mtp_disc_at(const mtp_dev_t *d, unsigned i, mtp_disc_info_t *out)
+{
+  const mtp_disc_t *disc;
+
+  if (i >= MTP_STORAGES || (disc = d->disc[i]) == NULL)
+    return false;
+  memset(out, 0, sizeof *out);
+  snprintf(out->name, sizeof out->name, "%s", disc->name);
+  snprintf(out->description, sizeof out->description, "%s", disc->si.description);
+  out->free_bytes = disc->si.free_bytes;
+  out->capacity = disc->si.capacity;
+  out->read_only = disc->read_only;
+  out->nodes = disc->nnodes;
+  return true;
+}
