@@ -1,0 +1,542 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* pageshots.c: the pages made in the Network page's manner (h.uipage:
+ * Scheduled jobs, Firewall, Desktops, Filer, Pinboard), laid out here from
+ * models like Andy's machines, with each page's own Messages, and written
+ * as icon lists work/shots/<name>.txt that test.netrender draws to PNG
+ * files to be looked at beside the Network page's.  It checks what can be
+ * checked without eyes: every icon inside its window, every message token
+ * found, the lists' rows, and each page's plain C (the job rules, the
+ * firewall's rules and commands, the boot files). */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "uipage.h"
+#include "jobpage.h"
+#include "firepage.h"
+#include "deskpage.h"
+#include "filerpage.h"
+
+static FILE *out;
+static int   failed, checks, icons, width = 1600;
+static char  messages[64 * 1024];
+static char  texts[64 * 1024];
+static size_t ntexts;
+
+#define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failed++; } } while (0)
+
+static void load_messages(const char *page)
+{
+  char   path[200];
+  FILE  *f;
+  size_t n;
+
+  snprintf(path, sizeof path, "../%s/Messages", page);
+  f = fopen(path, "rb");
+  messages[0] = '\n';
+  n = f != NULL ? fread(messages + 1, 1, sizeof messages - 2, f) : 0;
+  messages[n + 1] = 0;
+  if (f != NULL)
+    fclose(f);
+  CHECK(n > 0);
+}
+
+const char *uk_msg(const char *token)
+{
+  static char ring[24][256];
+  static int  next;
+  char        want[80];
+  const char *p;
+
+  snprintf(want, sizeof want, "\n%s:", token);
+  p = strstr(messages, want);
+  if (p == NULL) {
+    printf("FAIL no message %s\n", token);
+    failed++;
+    return token;
+  }
+  p += strlen(want);
+  next = (next + 1) % 24;
+  snprintf(ring[next], sizeof ring[next], "%.*s", (int)strcspn(p, "\n"), p);
+  return ring[next];
+}
+
+void ui_icon(ui_kind_t kind, int x0, int y0, int x1, int y1, const char *text, unsigned fg, unsigned bg,
+             bool on, bool shaded, unsigned room, const char *extra, int role, int index)
+{
+  (void)room;
+  (void)role;
+  (void)index;
+  icons++;
+  checks++;
+  if (x0 < 0 || x1 > width || y1 > 0 || x1 <= x0 || y1 <= y0) {
+    printf("FAIL icon outside the window or empty: %d %d %d %d [%s]\n", x0, y0, x1, y1, text);
+    failed++;
+  }
+  if (text != NULL && ntexts + strlen(text) + 2 < sizeof texts)
+    ntexts += (size_t)sprintf(texts + ntexts, "%s\n", text);
+  if (out == NULL)
+    return;
+  fprintf(out, "%d %d %d %d %d %u %u %d %d|%s|%s\n", (int)kind, x0, y0, x1, y1, fg, bg, on ? 1 : 0,
+          shaded ? 1 : 0, text, extra != NULL ? extra : "");
+}
+
+void ui_target(int which)
+{
+  (void)which;                     /* the toolbar is drawn over the window's top */
+}
+
+static bool showed(const char *want)
+{
+  return strstr(texts, want) != NULL;
+}
+
+/* A window's icons into work/shots/<name>.txt (name NULL: not written). */
+static void shot(const char *name, int w, void (*toolbar)(const void *), int (*layout)(const void *),
+                 const void *model)
+{
+  char path[256];
+  int  h;
+
+  out = NULL;
+  if (name != NULL) {
+    snprintf(path, sizeof path, "work/shots/%s.txt", name);
+    if ((out = fopen(path, "w")) == NULL) {
+      printf("FAIL cannot write %s\n", path);
+      failed++;
+      return;
+    }
+  }
+  width = w;
+  icons = 0;
+  ntexts = 0;
+  texts[0] = 0;
+  if (toolbar != NULL)
+    toolbar(model);
+  h = layout(model);
+  if (out != NULL) {
+    fprintf(out, "# %d %d\n", h, w);
+    fclose(out);
+    out = NULL;
+  }
+  CHECK(h > 0 && h < 4000);
+  CHECK(icons > 5 && icons < 320);                    /* c.uipage ICONS */
+  if (name != NULL)
+    printf("pageshots: %s: %d icons, %d high\n", name, icons, h);
+}
+
+/* --- Scheduled jobs ---------------------------------------------------------- */
+
+static void jp_toolbar_v(const void *m) { jp_toolbar(m); }
+static int  jp_layout_v(const void *m) { return jp_layout(m); }
+static int  jp_dialogue_v(const void *m) { return jp_dialogue(m); }
+
+static void add_job(jp_model_t *m, unsigned id, bool on, const char *as, const char *when, const char *next,
+                    const char *last, const char *command)
+{
+  jp_job_t *j = &m->jobs[m->njobs++];
+
+  memset(j, 0, sizeof *j);
+  j->id = id;
+  j->on = on;
+  snprintf(j->as, sizeof j->as, "%s", as);
+  snprintf(j->when, sizeof j->when, "%s", when);
+  jp_describe(when, j->when_text, sizeof j->when_text);
+  snprintf(j->next_text, sizeof j->next_text, "%s", next);
+  snprintf(j->last_text, sizeof j->last_text, "%s", last);
+  snprintf(j->command, sizeof j->command, "%s", command);
+}
+
+static void jobs(void)
+{
+  static jp_model_t m;
+  jp_edit_t         e;
+  char              rule[80];
+  const char       *why;
+
+  load_messages("JobSetup");
+  memset(&m, 0, sizeof m);
+  m.module = true;
+  m.admin = true;
+  m.selected = 1;
+  add_job(&m, 1, true, "andy", "daily 07:30", "05/12/2026 07:30", "04/12/2026 07:30",
+          "Run <Choices$Write>.Backup.Nightly");
+  add_job(&m, 2, true, "andy", "weekly Mon,Tue,Wed,Thu,Fri 09:00", "07/12/2026 09:00", "",
+          "Filer_OpenDir ADFS::HardDisc.$.Home.andy.Work");
+  add_job(&m, 3, false, "andy", "every 15", "Off", "03/12/2026 22:15", "Wget -q https://example.org/feed");
+  add_job(&m, 4, true, "andy", "login", "At the next log-in", "04/12/2026 08:02", "Desktop_Remind");
+  shot("jobs-mine", JP_WIDTH, jp_toolbar_v, jp_layout_v, &m);
+  CHECK(showed("Every day at 07:30") && showed("Weekdays at 09:00") && showed("Every 15 minutes") && showed("At log-in"));
+  CHECK(showed("Add...") && showed("Edit...") && showed("Remove") && showed("Run now"));
+
+  m.section = JP_MACHINE;
+  m.njobs = 0;
+  m.selected = 0;
+  add_job(&m, 1, true, "root", "daily 03:00", "05/12/2026 03:00", "04/12/2026 03:00", "PkgUpdate -quiet");
+  add_job(&m, 2, true, "root", "every 120", "04/12/2026 12:00", "04/12/2026 10:00", "NTP_Sync");
+  shot("jobs-machine", JP_WIDTH, jp_toolbar_v, jp_layout_v, &m);
+  CHECK(showed("Every 2 hours"));
+  m.admin = false;
+  shot("jobs-machine-notadmin", JP_WIDTH, jp_toolbar_v, jp_layout_v, &m);
+  CHECK(showed("Only an administrator"));
+  m.admin = true;
+
+  m.njobs = 0;
+  m.section = JP_MINE;
+  m.selected = -1;
+  shot("jobs-empty", JP_WIDTH, jp_toolbar_v, jp_layout_v, &m);
+
+  /* History, from a log as the module writes it. */
+  m.section = JP_HISTORY;
+  snprintf(m.log_name, sizeof m.log_name, "ADFS::HardDisc.$.Home.andy.Choices.Scheduler.Log");
+  jp_log(&m, "03/12/2026 07:30:00 job 1 (due) started as andy, task 412: Run <Choices$Write>.Backup.Nightly\n"
+             "04/12/2026 07:30:01 job 1 (due) started as andy, task 977: Run <Choices$Write>.Backup.Nightly\n"
+             "04/12/2026 08:02:13 job 4 (log-in) started as andy, task 1022: Desktop_Remind\n"
+             "04/12/2026 09:00:00 job 2 missed: due 75 minutes ago (the machine was off, or its clock moved)\n");
+  CHECK(m.nlog == 4);
+  CHECK(strcmp(m.log_time[0], "04/12/2026 09:00:00") == 0);
+  CHECK(strncmp(m.log_text[0], "job 2 missed", 12) == 0);
+  CHECK(strcmp(m.log_time[3], "03/12/2026 07:30:00") == 0);
+  shot("jobs-history", JP_WIDTH, jp_toolbar_v, jp_layout_v, &m);
+
+  /* The dialogue's rules, both ways. */
+  jp_defaults(&e, 1796382000);                       /* 04/12/2026 11:00 local */
+  CHECK(e.kind == JK_DAILY && strcmp(e.time, "11:05") == 0 && strcmp(e.date, "04/12/2026") == 0);
+  CHECK(e.days == 0x1F && e.on);
+  CHECK(!jp_rule(&e, rule, sizeof rule, &why) && strcmp(why, "NoCommand") == 0);
+  snprintf(e.command, sizeof e.command, "Echo hello");
+  CHECK(jp_rule(&e, rule, sizeof rule, &why) && strcmp(rule, "daily 11:05") == 0);
+  e.kind = JK_WEEKLY;
+  e.days = 0x11;
+  CHECK(jp_rule(&e, rule, sizeof rule, &why) && strcmp(rule, "weekly Mon,Fri 11:05") == 0);
+  e.days = 0;
+  CHECK(!jp_rule(&e, rule, sizeof rule, &why) && strcmp(why, "NoDays") == 0);
+  e.kind = JK_EVERY;
+  snprintf(e.minutes, sizeof e.minutes, "0");
+  CHECK(!jp_rule(&e, rule, sizeof rule, &why) && strcmp(why, "BadWhen") == 0);
+  snprintf(e.minutes, sizeof e.minutes, "15");
+  CHECK(jp_rule(&e, rule, sizeof rule, &why) && strcmp(rule, "every 15") == 0);
+  e.kind = JK_ONCE;
+  snprintf(e.time, sizeof e.time, "25:00");
+  CHECK(!jp_rule(&e, rule, sizeof rule, &why));
+  snprintf(e.time, sizeof e.time, "02:30");
+  CHECK(jp_rule(&e, rule, sizeof rule, &why) && strcmp(rule, "once 04/12/2026 02:30") == 0);
+  e.kind = JK_LOGIN;
+  CHECK(jp_rule(&e, rule, sizeof rule, &why) && strcmp(rule, "login") == 0);
+  memset(&e, 0, sizeof e);
+  CHECK(jp_from_rule("weekly Sat,Sun 10:15", &e) && e.kind == JK_WEEKLY && e.days == 0x60 &&
+        strcmp(e.time, "10:15") == 0);
+  CHECK(jp_from_rule("once 25/12/2026 08:00", &e) && e.kind == JK_ONCE && strcmp(e.date, "25/12/2026") == 0);
+  CHECK(jp_from_rule("every 45", &e) && e.kind == JK_EVERY && strcmp(e.minutes, "45") == 0);
+  CHECK(!jp_from_rule("sometimes", &e));
+
+  /* The dialogue, adding to one's own and editing a machine job. */
+  m.section = JP_MINE;
+  m.editing = m.adding = true;
+  jp_defaults(&m.ed, 1796382000);
+  shot("jobs-add", JP_DWIDTH, NULL, jp_dialogue_v, &m);
+  CHECK(showed("Every day") && showed("Add job"));
+  m.section = JP_MACHINE;
+  m.adding = false;
+  m.ed.kind = JK_WEEKLY;
+  m.ed.days = 0x41;
+  snprintf(m.ed.command, sizeof m.ed.command, "PkgUpdate -quiet");
+  snprintf(m.ed.as, sizeof m.ed.as, "root");
+  snprintf(m.ed_error, sizeof m.ed_error, "%s", uk_msg("NoDays"));
+  shot("jobs-edit-machine", JP_DWIDTH, NULL, jp_dialogue_v, &m);
+  CHECK(showed("Save"));
+}
+
+/* --- Firewall ----------------------------------------------------------------- */
+
+static void fp_toolbar_v(const void *m) { fp_toolbar(m); }
+static int  fp_layout_v(const void *m) { return fp_layout(m); }
+static int  fp_dialogue_v(const void *m) { return fp_dialogue(m); }
+
+static void firewall(void)
+{
+  static fp_model_t m;
+  static char       text[4096];
+  fp_set_t          std, s;
+  fp_rule_t         r;
+  const char       *why;
+  /* The module's table on the Pi, 04/12/2026 (*Firewall): the standard
+   * rules, SSH from anywhere, 8080 from the local network, 5353/udp any. */
+  inetstat_fw_t     head = { FW_ON, 0, 120344, 41, 18, { 0 } };
+  inetstat_fwrule_t rules[] = {
+    { "ShareFS", 32770, 32771, FWR_UDP, 0, { 0 } }, { "ShareFS", 49171, 49171, FWR_UDP, 0, { 0 } },
+    { "SSH", 22, 22, FWR_TCP | FWR_ANY, 0, { 0 } },  { "VNC", 5900, 5901, FWR_TCP, 0, { 0 } },
+    { "SMB", 445, 445, FWR_TCP, 0, { 0 } },          { "SMB", 5357, 5357, FWR_TCP, 0, { 0 } },
+    { "SMB", 3702, 3702, FWR_UDP, 0, { 0 } },        { "Remote", 5400, 5400, FWR_TCP, 0, { 0 } },
+    { "", 8080, 8080, FWR_TCP | FWR_UDP, 0, { 0 } }, { "", 5353, 5353, FWR_UDP | FWR_ANY, 0, { 0 } },
+  };
+
+  load_messages("FireSetup");
+  fp_standard(&std);
+  CHECK(std.on && std.n == FP_SERVICES && std.rules[0].allow && !std.rules[0].any);
+  fp_from_table(&head, rules, sizeof rules / sizeof rules[0], &s);
+  CHECK(s.on && !s.log && s.n == FP_SERVICES + 2);
+  CHECK(s.rules[1].allow && s.rules[1].any);                    /* SSH from anywhere */
+  CHECK(!s.rules[4].allow);                                     /* NFS: no rule, blocked */
+  CHECK(s.rules[6].first == 8080 && s.rules[6].protocols == (FWR_TCP | FWR_UDP) && !s.rules[6].any);
+  CHECK(s.rules[7].first == 5353 && s.rules[7].protocols == FWR_UDP && s.rules[7].any);
+  CHECK(!fp_same(&s, &std));
+  /* From the standard rules to the Pi's, and back: only what differs. */
+  CHECK(fp_commands(&std, &s, text, sizeof text) == 5);
+  CHECK(strcmp(text, "Firewall deny SSH\nFirewall allow SSH any\nFirewall deny NFS\n"
+                     "Firewall allow 8080 local\nFirewall allow 5353/udp any\n") == 0);
+  CHECK(fp_commands(&s, &std, text, sizeof text) == 5);
+  CHECK(strstr(text, "Firewall allow NFS local\n") != NULL && strstr(text, "Firewall deny 5353/udp\n") != NULL);
+  CHECK(fp_commands(&s, &s, text, sizeof text) == 0 && text[0] == 0);
+  /* Off: off first; on: on last, after its rules are open. */
+  std.on = false;
+  CHECK(fp_commands(&s, &std, text, sizeof text) == 6 && strncmp(text, "Firewall off\n", 13) == 0);
+  CHECK(fp_commands(&std, &s, text, sizeof text) == 6 && strstr(text, "Firewall on\n") != NULL &&
+        strcmp(strstr(text, "Firewall on\n"), "Firewall on\n") == 0);
+  fp_boot(&s, text, sizeof text);
+  CHECK(strstr(text, "X Firewall reset\nX Firewall allow SSH any\nX Firewall deny NFS\n"
+                     "X Firewall allow 8080 local\nX Firewall allow 5353/udp any\n") != NULL);
+  CHECK(strstr(text, "Firewall off") == NULL && strstr(text, "log on") == NULL);
+  /* Ports, and putting a rule in. */
+  memset(&r, 0, sizeof r);
+  r.service = -1;
+  CHECK(fp_parse_ports("6000-6010", &r) && r.first == 6000 && r.last == 6010);
+  CHECK(fp_parse_ports(" 8080 ", &r) && r.first == 8080 && r.last == 8080);
+  CHECK(!fp_parse_ports("0", &r) && !fp_parse_ports("70000", &r) && !fp_parse_ports("10-5", &r) &&
+        !fp_parse_ports("http", &r));
+  r.protocols = FWR_TCP;
+  fp_from_table(&head, rules, sizeof rules / sizeof rules[0], &s);
+  r.protocols = FWR_TCP | FWR_UDP;
+  CHECK(!fp_put(&s, &r, true, -1, &why) && strcmp(why, "Already") == 0);
+  r.protocols = 0;
+  CHECK(!fp_put(&s, &r, true, -1, &why) && strcmp(why, "BadProtocol") == 0);
+  r.first = r.last = 6000;
+  r.protocols = FWR_TCP;
+  CHECK(fp_put(&s, &r, true, -1, &why) && s.n == FP_SERVICES + 3);
+  r.service = 4;                                                /* NFS allowed again, from anywhere */
+  r.allow = true;
+  r.any = true;
+  CHECK(fp_put(&s, &r, true, -1, &why) && s.rules[4].allow && s.rules[4].any && s.n == FP_SERVICES + 3);
+
+  memset(&m, 0, sizeof m);
+  m.admin = m.available = true;
+  fp_from_table(&head, rules, sizeof rules / sizeof rules[0], &m.now);
+  m.page = m.now;
+  m.passed = 120344;
+  m.dropped = 41;
+  m.flows = 18;
+  m.selected = 1;
+  shot("firewall-rules", FP_WIDTH, fp_toolbar_v, fp_layout_v, &m);
+  CHECK(showed("Firewall on") && showed("ShareFS") && showed("5353") && showed("Anywhere") && showed("Block"));
+  m.page.rules[2].allow = false;
+  shot("firewall-rules-changed", FP_WIDTH, fp_toolbar_v, fp_layout_v, &m);
+  CHECK(showed("Changes are used when you click Set."));
+  m.page = m.now;
+  m.section = FP_SEC_STATUS;
+  shot("firewall-status", FP_WIDTH, fp_toolbar_v, fp_layout_v, &m);
+  CHECK(showed("120344") && showed("Log what is dropped"));
+  m.section = FP_SEC_RULES;
+  m.admin = false;
+  m.page.on = false;
+  shot("firewall-off-notadmin", FP_WIDTH, fp_toolbar_v, fp_layout_v, &m);
+  CHECK(showed("The firewall is off"));
+  m.admin = true;
+  m.page.on = true;
+  m.available = false;
+  shot("firewall-none", FP_WIDTH, fp_toolbar_v, fp_layout_v, &m);
+  m.available = true;
+
+  /* The dialogue: new ports; a service being blocked. */
+  m.editing = m.adding = true;
+  memset(&m.ed, 0, sizeof m.ed);
+  m.ed.service = -1;
+  m.ed.protocols = FWR_TCP;
+  m.ed.allow = true;
+  snprintf(m.ed_ports, sizeof m.ed_ports, "6000-6010");
+  shot("firewall-add", FP_DWIDTH, NULL, fp_dialogue_v, &m);
+  CHECK(showed("Add rule") && showed("Both"));
+  m.adding = false;
+  m.ed = m.page.rules[4];
+  m.ed_ports[0] = 0;
+  shot("firewall-edit-service", FP_DWIDTH, NULL, fp_dialogue_v, &m);
+  CHECK(showed("NFS") && showed("The service's own"));
+}
+
+/* --- Desktops ------------------------------------------------------------------- */
+
+static void dp_toolbar_v(const void *m) { dp_toolbar(m); }
+static int  dp_layout_v(const void *m) { return dp_layout(m); }
+
+static void desktops(void)
+{
+  static dp_model_t m;
+  char              text[600];
+
+  load_messages("DeskSetup");
+  memset(&m, 0, sizeof m);
+  m.have = true;
+  m.now_count = m.count = 4;
+  m.now_showing = 2;
+  m.selected = 1;
+  m.now_snap = m.snap = true;
+  m.now_keys = m.keys = true;
+  snprintf(m.count_text, sizeof m.count_text, "4");
+  CHECK(!dp_changed(&m));
+  shot("desks", DP_WIDTH, dp_toolbar_v, dp_layout_v, &m);
+  CHECK(showed("Desktop 2") && showed("Showing now") && showed("Win+Ctrl+4") && showed("Showing desktop 2 of 4"));
+  m.count = 6;
+  snprintf(m.count_text, sizeof m.count_text, "6");
+  CHECK(dp_changed(&m));
+  shot("desks-more", DP_WIDTH, dp_toolbar_v, dp_layout_v, &m);
+  CHECK(showed("When you click Set") && showed("Changes are used when you click Set."));
+  dp_command(&m, text, sizeof text);
+  CHECK(strcmp(text, "WimpDesktops 6 Snap On Keys On") == 0);
+  m.snap = false;
+  dp_boot(&m, text, sizeof text);
+  CHECK(strstr(text, "\nX WimpDesktops 6 Snap Off Keys On\n") != NULL);
+  m.section = DP_SEC_SNAP;
+  shot("desks-snap", DP_WIDTH, dp_toolbar_v, dp_layout_v, &m);
+  CHECK(showed("Win+Ctrl+Shift+Left or Right") && showed("Snap windows dragged"));
+  m.have = false;
+  m.section = DP_SEC_DESKS;
+  shot("desks-none", DP_WIDTH, dp_toolbar_v, dp_layout_v, &m);
+  /* The Windows page's old line taken out, the rest kept. */
+  CHECK(dp_strip("| x\nX WimpEffects Shadows On\nX WimpDesktops 4 Snap On Keys On\nX WimpCompose Engine Default\n",
+                 text, sizeof text));
+  CHECK(strcmp(text, "| x\nX WimpEffects Shadows On\nX WimpCompose Engine Default\n") == 0);
+  CHECK(!dp_strip("X WimpEffects Shadows On\n", text, sizeof text) && strcmp(text, "X WimpEffects Shadows On\n") == 0);
+}
+
+/* --- Filer ------------------------------------------------------------------------ */
+
+static void fl_toolbar_v(const void *m) { fl_toolbar(m); }
+static int  fl_layout_v(const void *m) { return fl_layout(m); }
+static int  fl_dialogue_v(const void *m) { return fl_dialogue(m); }
+
+static void filer(void)
+{
+  static fl_model_t    m;
+  static char          text[4096];
+  fl_settings_t        s;
+  const char          *why;
+  /* A FlrSetup as 5.30's page writes it, with a line of the person's own. */
+  static const char old[] =
+    "Filer_Options -ConfirmDeletes -Verbose -Newer\n"
+    "Filer_Truncation -LargeIconDisplay 300 -SmallIconDisplay 400 -FullInfoDisplay 4096\n"
+    "Filer_Layout -SmallIcons -SortByDate -ReverseSort\n"
+    "Filer_DClickHold 30\n"
+    "Filer_Visibility -ExcludeOS\n"
+    "Echo mine\n";
+
+  load_messages("FilerSetup");
+  fl_defaults(&s);
+  CHECK(s.display == FL_LARGE && s.sort == FL_BY_NAME && s.multitask && s.verbose && s.newer && !s.confirm);
+  CHECK(s.large_width == 256 && s.small_width == 256 && s.full_width == 4096 && s.dclick_secs == 2);
+  fl_read_filer(old, &s);
+  CHECK(s.confirm && s.confirm_deletes && s.verbose && s.newer && !s.force && !s.faster);
+  CHECK(s.large_width == 300 && s.small_width == 400);
+  CHECK(s.display == FL_SMALL && s.sort == FL_BY_DATE && s.reverse && !s.numerical);
+  CHECK(s.dclick && s.dclick_secs == 3 && s.hide_os);
+  fl_read_filer("Filer_Layout -FI -SBS -NS\n", &s);              /* the abbreviations */
+  CHECK(s.display == FL_FULL && s.sort == FL_BY_SIZE && s.numerical && !s.reverse);
+  fl_read_filer(old, &s);
+  fl_write_filer(&s, old, text, sizeof text);
+  CHECK(strcmp(text, "Filer_Options -ConfirmDeletes -Verbose -Newer\n"
+                     "Filer_Truncation -LargeIconDisplay 300 -SmallIconDisplay 400 -FullInfoDisplay 4096\n"
+                     "Filer_Layout -SmallIcons -SortByDate -ReverseSort\n"
+                     "Filer_DClickHold 30\n"
+                     "Filer_Visibility -ExcludeOS\n"
+                     "Echo mine\n") == 0);
+  s.dclick = false;
+  s.confirm = false;
+  fl_filer_commands(&s, text, sizeof text);
+  CHECK(strstr(text, "Filer_DClickHold 0\n") != NULL && strstr(text, "Filer_Options -Verbose -Newer\n") != NULL);
+  /* CMOS &1C: bit 2 set is not multitasking, bit 1 solid drags. */
+  s.multitask = true;
+  s.solid = true;
+  CHECK(fl_cmos(&s, 0x84) == 0x82);
+  s.multitask = false;
+  s.solid = false;
+  CHECK(fl_cmos(&s, 0x02) == 0x04);
+  fl_from_cmos(&s, 0x02);
+  CHECK(s.multitask && s.solid);
+  /* Choices:FileIndex, the HotKey line kept. */
+  fl_read_index("Root ADFS::HardDisc.$.Projects\nExclude ADFS::HardDisc.$.Home.andy.Mail\nContent off\n"
+                "HotKey &1EB\n", &s);
+  CHECK(s.nroots == 1 && s.nexcludes == 1 && !s.content && !s.hidden && s.hotkey == 0x1EB);
+  CHECK(fl_add_dir(s.roots, &s.nroots, "SDFS::Card.$.Photos", &why) && s.nroots == 2);
+  CHECK(!fl_add_dir(s.roots, &s.nroots, "sdfs::card.$.photos", &why) && strcmp(why, "Already") == 0);
+  CHECK(!fl_add_dir(s.roots, &s.nroots, "", &why) && strcmp(why, "NoFolder") == 0);
+  fl_write_index(&s, "Root old\nHotKey &1EB\nContent on\n", text, sizeof text);
+  CHECK(strcmp(text, "Root ADFS::HardDisc.$.Projects\nRoot SDFS::Card.$.Photos\n"
+                     "Exclude ADFS::HardDisc.$.Home.andy.Mail\nContent off\nHidden off\nHotKey &1EB\n") == 0);
+  fl_remove_dir(s.roots, &s.nroots, 0);
+  CHECK(s.nroots == 1 && strcmp(s.roots[0], "SDFS::Card.$.Photos") == 0);
+  fl_key_name(0x1EB, text, sizeof text);
+  CHECK(strcmp(text, "Ctrl+F11") == 0);
+  fl_key_name(0x1DC, text, sizeof text);
+  CHECK(strcmp(text, "Shift+F12") == 0);
+  fl_from_thumb_vars(&s, 1, 128);
+  fl_thumbs_command(&s, text, sizeof text);
+  CHECK(strcmp(text, "Filer_Thumbnails -On -Limit 128 -NoVideo") == 0);
+
+  memset(&m, 0, sizeof m);
+  fl_defaults(&m.now);
+  fl_read_filer(old, &m.now);
+  fl_read_index("Root ADFS::HardDisc.$.Projects\nExclude ADFS::HardDisc.$.Home.andy.Mail\nHotKey &1EB\n", &m.now);
+  m.page = m.now;
+  m.archivefs = m.indexer = true;
+  snprintf(m.index_state, sizeof m.index_state, "40512 objects in 3208 directories; the indexer is up to date");
+  snprintf(m.large_text, sizeof m.large_text, "300");
+  snprintf(m.small_text, sizeof m.small_text, "400");
+  snprintf(m.secs_text, sizeof m.secs_text, "3");
+  snprintf(m.limit_text, sizeof m.limit_text, "64");
+  m.archive_selected = 6;
+  m.root_selected = m.exclude_selected = -1;
+  m.page.archive[6] = false;
+  shot("filer-windows", FL_WIDTH, fl_toolbar_v, fl_layout_v, &m);
+  CHECK(showed("Small icons") && showed("Date") && showed("Changes are used when you click Set."));
+  m.section = FL_SEC_OPS;
+  shot("filer-ops", FL_WIDTH, fl_toolbar_v, fl_layout_v, &m);
+  CHECK(showed("only deletes") && showed("Make file operations multitask"));
+  m.section = FL_SEC_ARCHIVES;
+  shot("filer-archives", FL_WIDTH, fl_toolbar_v, fl_layout_v, &m);
+  CHECK(showed("RAR (read only)") && showed("A file") && showed("Zip (&A91)"));
+  m.section = FL_SEC_SEARCH;
+  m.root_selected = 0;
+  shot("filer-search", FL_WIDTH, fl_toolbar_v, fl_layout_v, &m);
+  CHECK(showed("Your home directory (always)") && showed("Ctrl+F11") && showed("ADFS::HardDisc.$.Projects"));
+  m.section = FL_SEC_THUMBS;
+  m.page = m.now;
+  shot("filer-thumbs", FL_WIDTH, fl_toolbar_v, fl_layout_v, &m);
+  CHECK(showed("Clear the cache"));
+  m.editing = true;
+  m.adding_exclude = true;
+  snprintf(m.ed_dir, sizeof m.ed_dir, "ADFS::HardDisc.$.Home.andy.Scratch");
+  shot("filer-add-folder", FL_DWIDTH, NULL, fl_dialogue_v, &m);
+}
+
+int main(void)
+{
+  filer();
+  desktops();
+  jobs();
+  firewall();
+  printf("pageshots: %d checks, %d failed\n", checks, failed);
+  return failed != 0;
+}
