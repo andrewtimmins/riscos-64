@@ -1,0 +1,705 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The USB Audio Class driver (Doc.Plans.AudioInput 5): RiscOS-64's own,
+ * from the USB-IF's class definitions (h.uaudio names them), on c.uaudio's
+ * descriptor reader.
+ *
+ * It claims an audio function's AudioControl interface (class 1 subclass
+ * 1, UAC 1 or 2) and with it the function's AudioStreaming interfaces.
+ * For each capture stream (an IN data endpoint) it chooses a setting
+ * (48 kHz 16-bit if it has one, else the nearest: ua_choose) and registers
+ * a sound input device with SoundStream as "USB: <product>" (Sound.Common
+ * h.soundinput).  The device's level is its feature unit's volume and mute.
+ *
+ * Capture.  SoundStream calls start when the first stream opens: the
+ * alternate setting is selected, the rate set (UAC1: SET_CUR sampling
+ * frequency on the endpoint, ADC1 5.2.3.2.3.1; UAC2: CUR on the clock
+ * source's CS_SAM_FREQ_CONTROL, ADC2 5.2.5.1.1), the endpoint's pipe
+ * opened and eight isochronous transfers of 1 ms queued on it.  Each one
+ * that comes back has its packets made 16-bit (the top 16 bits of each
+ * subslot: FMT1 2.2.3 and FMT2 2.3.1.5 put the valid bits at the top) and
+ * put in a ring, and is queued again at once; the driver's worker
+ * (OS_Worker, "USBAudio") takes the ring and calls SoundStream's push,
+ * never in the transfer's callback.  stop closes the pipe and selects
+ * alternate setting 0, the zero-bandwidth one (ADC1 3.7.2.1).
+ *
+ * Playback is not done yet: a playback stream is read and shown by
+ * *USBInfo, but no HAL audio controller is made for it (see the report of
+ * 04/12/2026; Doc.Plans.AudioInput 5).
+ *
+ * Unplugged: detach deregisters (SoundStream ends the device's streams,
+ * calling stop first), the pipe is closed, and the device is let go. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+#include "soundinput.h"
+#include "uaudio.h"
+#include "usb.h"
+#include "usbdi.h"
+
+extern void *usb_private_word;
+extern void  usb_audio_entry(void);
+
+#ifndef OS_Worker
+#define OS_Worker 0x89
+#endif
+
+/* Transfers kept queued on a capture pipe, each 1 ms of packets. */
+#define XFERS      8u
+/* The ring between the transfers' callbacks and the worker: 16-bit
+ * samples, a power of two, about 340 ms of 48 kHz stereo. */
+#define RING_SAMPLES 32768u
+
+#define DEVICES_MAX 4u
+
+typedef struct uaudio uaudio_t;
+
+/* One capture stream of a device, as one SoundStream input device. */
+typedef struct {
+  uaudio_t            *sc;
+  const ua_stream_t   *stream;
+  int                  chosen;            /* index into stream->alt, -1 none */
+  uint32_t             rate;
+  unsigned             channels;          /* pushed: 1 or 2 */
+  const ua_entity_t   *feature;
+  unsigned             clock;             /* UAC2's clock source, 0 none */
+  usbd_interface_t    *iface;
+  /* SoundStream. */
+  soundstream_input_t  input;
+  char                 name[64];
+  uint32_t             number;            /* its device number, 0 not registered */
+  soundstream_push_fn *push;
+  int32_t              gain;              /* dB x 16, as last set or read */
+  bool                 mute;
+  /* While running. */
+  volatile bool        running;
+  usbd_pipe_t         *pipe;
+  usbd_xfer_t         *xfer[XFERS];
+  usbd_isoc_frame_t    frames[XFERS][8];
+  unsigned             packets;           /* packets in a transfer */
+  unsigned             packet_bytes;      /* asked for in each */
+  /* The ring: written by the callbacks, read by the worker. */
+  int16_t             *ring;
+  volatile uint32_t    head, tail;        /* samples, free running */
+  unsigned long        packets_in, bytes_in, overruns, errors;
+} capture_t;
+
+struct uaudio {
+  usbd_device_t    *dev;
+  usbd_interface_t *control;
+  ua_function_t     f;
+  int               chosen[UA_STREAMS_MAX];   /* each stream's setting, -1 none */
+  uint32_t          rate[UA_STREAMS_MAX];
+  unsigned          captures;
+  capture_t         capture[UA_STREAMS_MAX];
+  bool              gone;
+};
+
+static uaudio_t     *devices[DEVICES_MAX];
+static unsigned long worker;              /* "USBAudio", 0 not started */
+static volatile int  work_wanted;
+
+static void say(const char *line)
+{
+  usb_say(line);
+}
+
+/* --- class requests ------------------------------------------------------ */
+
+static int request(uaudio_t *sc, unsigned type, unsigned req, unsigned value, unsigned index,
+                   void *data, unsigned length)
+{
+  usb_setup_t s;
+  unsigned    got = 0;
+  int         status;
+
+  if (sc->gone || sc->dev->gone)
+    return USBD_CANCELLED;
+  s.type = (uint8_t)type;
+  s.request = (uint8_t)req;
+  s.value = (uint16_t)value;
+  s.index = (uint16_t)index;
+  s.length = (uint16_t)length;
+  status = usbd_do_request(sc->dev, &s, data, &got);
+  if (status == USBD_NORMAL_COMPLETION && (type & USB_DIR_IN) != 0 && got < length)
+    memset((uint8_t *)data + got, 0, length - got);
+  return status;
+}
+
+#define CLASS_IF_OUT (USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE)
+#define CLASS_IF_IN  (USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE)
+#define CLASS_EP_OUT (USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_ENDPOINT)
+
+/* A feature unit control's wIndex: the unit in the high byte, the
+ * AudioControl interface in the low (ADC1 5.2.2.4.1, ADC2 5.2.2). */
+static unsigned fu_index(const capture_t *c)
+{
+  return (unsigned)c->feature->id << 8 | c->sc->f.control_interface;
+}
+
+/* The channel a level is set on: the master if it has the control, else
+ * channel 1 (and channel 2 with it for a level, as a pair). */
+static unsigned level_channel(const capture_t *c, uint16_t mask)
+{
+  (void)c;
+  return (mask & 1u) != 0 ? 0u : 1u;
+}
+
+static int volume_get(capture_t *c, unsigned what, int16_t *v)
+{
+  uint8_t  b[8];
+  unsigned ch = level_channel(c, c->feature->volume_mask);
+  int      status;
+
+  if (c->sc->f.version == 1) {
+    /* ADC1 5.2.2.4.3.2: GET_CUR, GET_MIN, GET_MAX, two bytes. */
+    status = request(c->sc, CLASS_IF_IN, what, UA_FU_VOLUME_CONTROL << 8 | ch, fu_index(c), b, 2);
+    if (status == USBD_NORMAL_COMPLETION)
+      *v = (int16_t)(b[0] | b[1] << 8);
+    return status;
+  }
+  /* ADC2 5.2.5.7.2: CUR is two bytes; RANGE is layout 2, wNumSubRanges
+   * then MIN, MAX, RES; the first subrange is taken. */
+  if (what == UA1_GET_CUR) {
+    status = request(c->sc, CLASS_IF_IN, UA2_CUR, UA_FU_VOLUME_CONTROL << 8 | ch, fu_index(c), b,
+                     2);
+    if (status == USBD_NORMAL_COMPLETION)
+      *v = (int16_t)(b[0] | b[1] << 8);
+    return status;
+  }
+  status = request(c->sc, CLASS_IF_IN, UA2_RANGE, UA_FU_VOLUME_CONTROL << 8 | ch, fu_index(c),
+                   b, 8);
+  if (status == USBD_NORMAL_COMPLETION)
+    *v = what == UA1_GET_MIN ? (int16_t)(b[2] | b[3] << 8) : (int16_t)(b[4] | b[5] << 8);
+  return status;
+}
+
+static void volume_set(capture_t *c, int16_t v)
+{
+  uint8_t  b[2] = { (uint8_t)v, (uint8_t)((uint16_t)v >> 8) };
+  unsigned req = c->sc->f.version == 1 ? UA1_SET_CUR : UA2_CUR;
+
+  if ((c->feature->volume_mask & 1u) != 0) {
+    (void)request(c->sc, CLASS_IF_OUT, req, UA_FU_VOLUME_CONTROL << 8, fu_index(c), b, 2);
+    return;
+  }
+  for (unsigned ch = 1; ch <= c->feature->fu_channels && ch < 16; ch++)
+    if ((c->feature->volume_mask & (1u << ch)) != 0)
+      (void)request(c->sc, CLASS_IF_OUT, req, UA_FU_VOLUME_CONTROL << 8 | ch, fu_index(c), b, 2);
+}
+
+static void mute_set(capture_t *c, bool mute)
+{
+  uint8_t  b = mute ? 1u : 0u;
+  unsigned req = c->sc->f.version == 1 ? UA1_SET_CUR : UA2_CUR;
+
+  if ((c->feature->mute_mask & 1u) != 0) {
+    (void)request(c->sc, CLASS_IF_OUT, req, UA_FU_MUTE_CONTROL << 8, fu_index(c), &b, 1);
+    return;
+  }
+  for (unsigned ch = 1; ch <= c->feature->fu_channels && ch < 16; ch++)
+    if ((c->feature->mute_mask & (1u << ch)) != 0)
+      (void)request(c->sc, CLASS_IF_OUT, req, UA_FU_MUTE_CONTROL << 8 | ch, fu_index(c), &b, 1);
+}
+
+static bool mute_get(capture_t *c)
+{
+  uint8_t  b = 0;
+  unsigned ch = level_channel(c, c->feature->mute_mask);
+
+  (void)request(c->sc, CLASS_IF_IN, c->sc->f.version == 1 ? UA1_GET_CUR : UA2_CUR,
+                UA_FU_MUTE_CONTROL << 8 | ch, fu_index(c), &b, 1);
+  return b != 0;
+}
+
+/* The rate: UAC1 on the endpoint (ADC1 5.2.3.2.3.1, three bytes), if it
+ * says it has the control; UAC2 on the clock source (ADC2 5.2.5.1.1, four
+ * bytes). */
+static void rate_set(capture_t *c)
+{
+  const ua_alt_t *a = &c->stream->alt[c->chosen];
+  uint8_t         b[4] = { (uint8_t)c->rate, (uint8_t)(c->rate >> 8), (uint8_t)(c->rate >> 16),
+                           (uint8_t)(c->rate >> 24) };
+
+  if (c->sc->f.version == 1) {
+    if (a->ep_sampling_freq || a->continuous || a->nrates > 1)
+      (void)request(c->sc, CLASS_EP_OUT, UA1_SET_CUR, UA1_EP_SAMPLING_FREQ_CONTROL << 8,
+                    a->ep_address, b, 3);
+  } else if (c->clock != 0) {
+    (void)request(c->sc, CLASS_IF_OUT, UA2_CUR, UA2_CS_SAM_FREQ_CONTROL << 8,
+                  c->clock << 8 | c->sc->f.control_interface, b, 4);
+  }
+}
+
+/* --- capture ------------------------------------------------------------- */
+
+/* A sample as 16 bits: the top two bytes of its subslot, little-endian. */
+static int16_t sample16(const uint8_t *p, unsigned subframe)
+{
+  if (subframe == 1)
+    return (int16_t)((int8_t)p[0] * 256);
+  return (int16_t)(p[subframe - 2] | p[subframe - 1] << 8);
+}
+
+/* A transfer back: its packets into the ring, then it is queued again.
+ * In the controller's interrupt: short, and it waits for nothing. */
+static void capture_done(usbd_xfer_t *x, void *priv, int status)
+{
+  capture_t      *c = priv;
+  const ua_alt_t *a;
+  unsigned        frame_bytes, devch, off = 0;
+
+  if (status == USBD_CANCELLED || !c->running || c->sc->gone)
+    return;
+  a = &c->stream->alt[c->chosen];
+  devch = a->channels;
+  frame_bytes = devch * a->subframe;
+  for (unsigned i = 0; i < x->nframes; i++) {
+    const uint8_t *p = (const uint8_t *)x->buffer + off;
+    unsigned       n = frame_bytes != 0 ? x->frames[i].actual / frame_bytes : 0;
+    off += x->frames[i].length;
+    if (x->frames[i].status != USBD_NORMAL_COMPLETION) {
+      c->errors++;
+      continue;
+    }
+    c->packets_in++;
+    c->bytes_in += x->frames[i].actual;
+    for (unsigned k = 0; k < n; k++, p += frame_bytes) {
+      uint32_t head = c->head;
+      if (head - __atomic_load_n(&c->tail, __ATOMIC_ACQUIRE) + c->channels > RING_SAMPLES) {
+        c->overruns++;
+        break;
+      }
+      c->ring[head & (RING_SAMPLES - 1u)] = sample16(p, a->subframe);
+      if (c->channels == 2)
+        c->ring[(head + 1u) & (RING_SAMPLES - 1u)] =
+            sample16(devch >= 2 ? p + a->subframe : p, a->subframe);
+      __atomic_store_n(&c->head, head + c->channels, __ATOMIC_RELEASE);
+    }
+  }
+  /* Again, its packets as they were. */
+  for (unsigned i = 0; i < x->nframes; i++)
+    x->frames[i].length = (uint16_t)c->packet_bytes;
+  usbd_setup_isoc_xfer(x, c->pipe, c, x->frames, x->nframes, 0, capture_done);
+  (void)usbd_transfer(x);
+  if (worker != 0 && __atomic_exchange_n(&work_wanted, 1, __ATOMIC_ACQ_REL) == 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+static void capture_stop_pipe(capture_t *c)
+{
+  c->running = false;
+  if (c->pipe != NULL) {
+    usbd_close_pipe(c->pipe);
+    c->pipe = NULL;
+  }
+  for (unsigned i = 0; i < XFERS; i++) {
+    usbd_free_xfer(c->xfer[i]);
+    c->xfer[i] = NULL;
+  }
+}
+
+static bool capture_start(void *ctx)
+{
+  capture_t      *c = ctx;
+  const ua_alt_t *a;
+  unsigned        per_ms, b;
+  char            line[120];
+
+  if (c->sc->gone || c->chosen < 0 || c->iface == NULL)
+    return false;
+  if (c->running)
+    return true;
+  a = &c->stream->alt[c->chosen];
+  if (usbd_set_interface(c->iface, a->alternate) != USBD_NORMAL_COMPLETION) {
+    snprintf(line, sizeof line, "USB audio: device %u would not take setting %u of interface %u",
+             c->sc->dev->address, a->alternate, c->stream->interface);
+    say(line);
+    return false;
+  }
+  rate_set(c);
+  /* Packets a millisecond: one a frame at full speed; at high speed
+   * 2^(bInterval - 1) microframes a packet (USB 2.0 9.6.6). */
+  b = a->ep_interval >= 1u && a->ep_interval <= 4u ? a->ep_interval : 1u;
+  per_ms = c->sc->dev->speed == USB_SPEED_FULL ? 1u : 8u >> (b - 1u);
+  if (per_ms == 0)
+    per_ms = 1;
+  c->packets = per_ms;
+  c->packet_bytes = (a->ep_max_packet & 0x7FFu) * (1u + ((a->ep_max_packet >> 11) & 3u));
+  c->head = c->tail = 0;
+  if (usbd_open_pipe(c->iface, a->ep_address, &c->pipe) != USBD_NORMAL_COMPLETION) {
+    c->pipe = NULL;
+    (void)usbd_set_interface(c->iface, 0);
+    return false;
+  }
+  c->running = true;
+  for (unsigned i = 0; i < XFERS; i++) {
+    for (unsigned k = 0; k < c->packets; k++)
+      c->frames[i][k].length = (uint16_t)c->packet_bytes;
+    c->xfer[i] = usbd_alloc_xfer(c->sc->dev, c->packets * c->packet_bytes);
+    if (c->xfer[i] == NULL)
+      break;
+    usbd_setup_isoc_xfer(c->xfer[i], c->pipe, c, c->frames[i], c->packets, 0, capture_done);
+    if (usbd_transfer(c->xfer[i]) != USBD_IN_PROGRESS) {
+      snprintf(line, sizeof line, "USB audio: device %u's controller takes no isochronous "
+               "transfers", c->sc->dev->address);
+      say(line);
+      capture_stop_pipe(c);
+      (void)usbd_set_interface(c->iface, 0);
+      return false;
+    }
+  }
+  return true;
+}
+
+static void capture_stop(void *ctx)
+{
+  capture_t *c = ctx;
+
+  capture_stop_pipe(c);
+  if (!c->sc->gone && !c->sc->dev->gone && c->iface != NULL)
+    (void)usbd_set_interface(c->iface, 0);    /* zero bandwidth (ADC1 3.7.2.1) */
+}
+
+static void capture_set_level(void *ctx, int32_t gain, bool mute)
+{
+  capture_t *c = ctx;
+
+  if (c->feature == NULL)
+    return;
+  if (gain != SOUNDINPUT_KEEP_GAIN && c->feature->volume_mask != 0) {
+    if (gain < c->input.min_gain)
+      gain = c->input.min_gain;
+    if (gain > c->input.max_gain)
+      gain = c->input.max_gain;
+    volume_set(c, ua_volume_from_db16(gain));
+    c->gain = gain;
+  }
+  if (c->feature->mute_mask != 0) {
+    mute_set(c, mute);
+    c->mute = mute;
+  }
+}
+
+static void capture_get_level(void *ctx, int32_t *gain, bool *mute)
+{
+  capture_t *c = ctx;
+  int16_t    v;
+
+  if (c->feature != NULL && c->feature->volume_mask != 0 &&
+      volume_get(c, UA1_GET_CUR, &v) == USBD_NORMAL_COMPLETION)
+    c->gain = ua_db16_from_volume(v);
+  if (c->feature != NULL && c->feature->mute_mask != 0)
+    c->mute = mute_get(c);
+  *gain = c->gain;
+  *mute = c->mute;
+}
+
+/* The worker: every running capture's ring to SoundStream. */
+_kernel_oserror *usb_audio(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *usb_audio(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  __atomic_store_n(&work_wanted, 0, __ATOMIC_RELEASE);
+  for (unsigned d = 0; d < DEVICES_MAX; d++) {
+    uaudio_t *sc = devices[d];
+    if (sc == NULL)
+      continue;
+    for (unsigned i = 0; i < sc->captures; i++) {
+      capture_t *c = &sc->capture[i];
+      uint32_t   head, tail;
+      if (c->push == NULL || c->ring == NULL)
+        continue;
+      head = __atomic_load_n(&c->head, __ATOMIC_ACQUIRE);
+      tail = c->tail;
+      while (head != tail) {
+        uint32_t at = tail & (RING_SAMPLES - 1u);
+        uint32_t n = head - tail;
+        if (n > RING_SAMPLES - at)
+          n = RING_SAMPLES - at;               /* to the ring's end, then the rest */
+        n -= n % c->channels;
+        if (n == 0)
+          break;
+        c->push(c->number, c->ring + at, n / c->channels);
+        tail += n;
+        __atomic_store_n(&c->tail, tail, __ATOMIC_RELEASE);
+      }
+    }
+  }
+  return NULL;
+}
+
+/* --- attach and detach --------------------------------------------------- */
+
+/* A UAC2 stream's rates: the clock source's RANGE (ADC2 5.2.5.1.1). */
+static void clock_rates(uaudio_t *sc, ua_stream_t *s, unsigned clock)
+{
+  uint8_t  head[2], *block;
+  unsigned n, bytes;
+
+  if (request(sc, CLASS_IF_IN, UA2_RANGE, UA2_CS_SAM_FREQ_CONTROL << 8,
+              clock << 8 | sc->f.control_interface, head, 2) != USBD_NORMAL_COMPLETION)
+    return;
+  n = (unsigned)head[0] | (unsigned)head[1] << 8;
+  if (n == 0 || n > 32u)
+    return;
+  bytes = 2u + 12u * n;
+  if ((block = malloc(bytes)) == NULL)
+    return;
+  if (request(sc, CLASS_IF_IN, UA2_RANGE, UA2_CS_SAM_FREQ_CONTROL << 8,
+              clock << 8 | sc->f.control_interface, block, bytes) == USBD_NORMAL_COMPLETION)
+    for (unsigned i = 0; i < s->alts; i++)
+      (void)ua_parse_range(block, bytes, &s->alt[i]);
+  free(block);
+}
+
+static usbd_interface_t *interface_of(usbd_device_t *dev, unsigned number)
+{
+  for (unsigned i = 0; i < dev->interfaces; i++)
+    if (dev->iface[i].idesc->number == number)
+      return &dev->iface[i];
+  return NULL;
+}
+
+static void capture_register(capture_t *c)
+{
+  const char *product = c->sc->dev->product[0] != 0 ? c->sc->dev->product : "audio device";
+  long        number = 0, push = 0;
+  int16_t     v;
+  char        line[160];
+
+  snprintf(c->name, sizeof c->name, "USB: %s", product);
+  if (c->sc->captures > 1)
+    snprintf(c->name + strlen(c->name), sizeof c->name - strlen(c->name), " %u",
+             (unsigned)(c - c->sc->capture) + 1u);
+  c->ring = calloc(RING_SAMPLES, sizeof *c->ring);
+  if (c->ring == NULL)
+    return;
+  c->input.version = SOUNDINPUT_VERSION;
+  c->input.rate = c->rate;
+  c->input.channels = c->channels;
+  c->input.name = c->name;
+  c->input.min_gain = c->input.max_gain = 0;
+  c->input.ctx = c;
+  c->input.start = capture_start;
+  c->input.stop = capture_stop;
+  c->input.set_level = capture_set_level;
+  c->input.get_level = capture_get_level;
+  if (c->feature != NULL) {
+    c->input.flags |= SOUNDINPUT_HAS_LEVEL;
+    if (c->feature->volume_mask != 0) {
+      if (volume_get(c, UA1_GET_MIN, &v) == USBD_NORMAL_COMPLETION)
+        c->input.min_gain = ua_db16_from_volume(v);
+      if (volume_get(c, UA1_GET_MAX, &v) == USBD_NORMAL_COMPLETION)
+        c->input.max_gain = ua_db16_from_volume(v);
+      if (c->input.min_gain < -2048)
+        c->input.min_gain = -2048;           /* silence is not a gain */
+      if (volume_get(c, UA1_GET_CUR, &v) == USBD_NORMAL_COMPLETION)
+        c->gain = ua_db16_from_volume(v);
+    }
+    if (c->feature->mute_mask != 0)
+      c->mute = mute_get(c);
+  }
+  if (_swix(SoundStream_Register, _IN(0) | _OUTR(0, 1), &c->input, &number, &push) != NULL ||
+      number == 0) {
+    snprintf(line, sizeof line, "USB audio: %s not registered (no SoundStream input)", c->name);
+    say(line);
+    return;
+  }
+  c->number = (uint32_t)number;
+  c->push = (soundstream_push_fn *)push;
+}
+
+static bool uaudio_match(usbd_interface_t *iface)
+{
+  return iface->idesc->interface_class == UA_CLASS_AUDIO &&
+         iface->idesc->interface_subclass == UA_SUBCLASS_CONTROL;
+}
+
+static bool uaudio_attach(usbd_interface_t *iface)
+{
+  usbd_device_t *dev = iface->device;
+  uaudio_t      *sc;
+  unsigned       slot;
+  int            r;
+  char           line[240];
+
+  for (slot = 0; slot < DEVICES_MAX && devices[slot] != NULL; slot++)
+    ;
+  if (slot == DEVICES_MAX || dev->cdesc == NULL)
+    return false;
+  if ((sc = calloc(1, sizeof *sc)) == NULL)
+    return false;
+  sc->dev = dev;
+  sc->control = iface;
+  r = ua_parse(dev->cdesc, dev->cdesc_length, iface->idesc->number, &sc->f);
+  if (r != UA_OK) {
+    snprintf(line, sizeof line, "USB audio: device %u interface %u: %s", dev->address,
+             iface->idesc->number,
+             r == UA_NO_STREAMS ? "nothing to stream" : "its descriptors could not be read");
+    say(line);
+    free(sc);
+    return false;
+  }
+  /* The streaming interfaces are this driver's too. */
+  for (unsigned i = 0; i < sc->f.streams; i++) {
+    usbd_interface_t *s = interface_of(dev, sc->f.stream[i].interface);
+    if (s != NULL && s->driver == NULL) {
+      s->driver = &uaudio_driver;
+      s->softc = NULL;
+    }
+  }
+  devices[slot] = sc;
+  if (worker == 0)
+    (void)_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, usb_audio_entry, usb_private_word,
+                "USBAudio", -1L, &worker);
+  for (unsigned i = 0; i < sc->f.streams; i++) {
+    ua_stream_t *s = &sc->f.stream[i];
+    unsigned     clock = sc->f.version == 2 ? ua_clock_for(&sc->f, &s->alt[0]) : 0u;
+    capture_t   *c;
+    uint32_t     rate = 0;
+    int          chosen;
+
+    if (clock != 0)
+      clock_rates(sc, s, clock);
+    chosen = ua_choose(s, &rate);
+    sc->chosen[i] = chosen;
+    sc->rate[i] = rate;
+    ua_describe_stream(&sc->f, s, chosen, rate, line, sizeof line);
+    {
+      char said[300];
+      snprintf(said, sizeof said, "USB audio: device %u (UAC %u) %s", dev->address,
+               sc->f.version, line);
+      say(said);
+    }
+    if (!s->in || chosen < 0 || sc->captures >= UA_STREAMS_MAX)
+      continue;
+    c = &sc->capture[sc->captures++];
+    c->sc = sc;
+    c->stream = s;
+    c->chosen = chosen;
+    c->rate = rate;
+    c->channels = s->alt[chosen].channels >= 2 ? 2u : 1u;
+    c->feature = ua_feature_for(&sc->f, s, &s->alt[chosen]);
+    c->clock = clock;
+    c->iface = interface_of(dev, s->interface);
+    capture_register(c);
+  }
+  iface->softc = sc;
+  return true;
+}
+
+static void uaudio_detach(usbd_device_t *dev, void *softc)
+{
+  uaudio_t *sc = softc;
+
+  (void)dev;
+  if (sc == NULL)
+    return;                               /* a streaming interface: the control's does it */
+  for (unsigned i = 0; i < sc->captures; i++) {
+    capture_t *c = &sc->capture[i];
+    if (c->number != 0)
+      (void)_swix(SoundStream_Deregister, _IN(0), (long)c->number);
+    c->number = 0;
+    c->push = NULL;
+  }
+  sc->gone = true;
+  for (unsigned i = 0; i < sc->captures; i++)
+    capture_stop_pipe(&sc->capture[i]);
+  for (unsigned d = 0; d < DEVICES_MAX; d++)
+    if (devices[d] == sc)
+      devices[d] = NULL;
+  /* The worker may be in the middle of a push from this one's ring: it is
+   * stopped and started again around the free (OS_Worker 2 waits). */
+  if (worker != 0) {
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+    worker = 0;
+    for (unsigned d = 0; d < DEVICES_MAX; d++)
+      if (devices[d] != NULL) {
+        (void)_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, usb_audio_entry, usb_private_word,
+                    "USBAudio", -1L, &worker);
+        break;
+      }
+  }
+  for (unsigned i = 0; i < sc->captures; i++)
+    free(sc->capture[i].ring);
+  free(sc);
+}
+
+const usbd_driver_t uaudio_driver = {
+  "USB audio", NULL, NULL, uaudio_match, uaudio_attach, uaudio_detach
+};
+
+/* --- *USBInfo and the module's end ---------------------------------------- */
+
+void uaudio_info(const usbd_device_t *dev, void (*out)(const char *line))
+{
+  char line[300], described[240];
+
+  for (unsigned d = 0; d < DEVICES_MAX; d++) {
+    uaudio_t *sc = devices[d];
+    if (sc == NULL || sc->dev != dev)
+      continue;
+    for (unsigned i = 0; i < sc->f.streams; i++) {
+      const ua_stream_t *s = &sc->f.stream[i];
+      const capture_t   *c = NULL;
+      for (unsigned k = 0; k < sc->captures; k++)
+        if (sc->capture[k].stream == s)
+          c = &sc->capture[k];
+      ua_describe_stream(&sc->f, s, sc->chosen[i], sc->rate[i], described, sizeof described);
+      snprintf(line, sizeof line, "      Audio (UAC %u): %s", sc->f.version, described);
+      out(line);
+      if (c != NULL) {
+        snprintf(line, sizeof line,
+                 "        %s: SoundStream input %u%s, feature unit %u, %s; %lu packets, %lu "
+                 "bytes, %lu failed, %lu overruns",
+                 c->name, (unsigned)c->number, c->number == 0 ? " (not registered)" : "",
+                 c->feature != NULL ? c->feature->id : 0u, c->running ? "running" : "stopped",
+                 c->packets_in, c->bytes_in, c->errors, c->overruns);
+        out(line);
+      } else if (!s->in) {
+        out("        Playback: not done yet (no HAL audio controller for USB audio)");
+      }
+    }
+  }
+}
+
+void uaudio_final(void)
+{
+  for (unsigned d = 0; d < DEVICES_MAX; d++) {
+    uaudio_t *sc = devices[d];
+    if (sc == NULL)
+      continue;
+    for (unsigned i = 0; i < sc->captures; i++)
+      if (sc->capture[i].number != 0) {
+        (void)_swix(SoundStream_Deregister, _IN(0), (long)sc->capture[i].number);
+        sc->capture[i].number = 0;
+        sc->capture[i].push = NULL;
+      }
+  }
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+}
