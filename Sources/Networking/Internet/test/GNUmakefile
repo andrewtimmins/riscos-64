@@ -31,9 +31,10 @@ CC      := cc
 CFLAGS  := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -pthread -Iwork/inc
 KLIB    := $(abspath ../../../Lib/KernelLib)
 
-all: work/sendtest work/socktest
+all: work/sendtest work/socktest work/ip6test
 	./work/sendtest
 	./work/socktest
+	./work/ip6test
 
 work/inc:
 	@mkdir -p work/inc
@@ -51,6 +52,9 @@ work/sendtest: sendtest.c ../c/if ../h/inet | work/inc
 
 work/socktest: socktest.c ../c/socket ../c/tcp ../c/udp ../c/cksum ../c/ip6 ../c/firewall v6stubs.h ../h/inet | work/inc
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ socktest.c
+
+work/ip6test: ip6test.c ../c/socket ../c/tcp ../c/udp ../c/cksum ../c/ip6 ../c/firewall v6stubs.h ../h/inet | work/inc
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ ip6test.c
 
 clean:
 	rm -rf work
