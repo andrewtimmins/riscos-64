@@ -156,6 +156,49 @@ static unsigned take_slot(zspan_t *z)
   return 0;                                   /* not reached: z had room */
 }
 
+/* A reserve for the store, as Linux lets reclaim dip below its min mark:
+ * when memory is gone the store still needs pages to put what it takes
+ * in, and without them nothing could be taken at all (both boards, 04/12/
+ * 2026 06:14: a program writing faster than the reclaimer ran memory to
+ * nothing, and direct reclaim then found no page for the store).  Chunks
+ * of SPAN_PAGES contiguous pages, taken when pages_alloc finds none and
+ * filled again by the reclaimer as memory is given back. */
+#define RESERVE_CHUNKS 64u                    /* 1 MB of 4-page chunks */
+static uint64_t   reserve[RESERVE_CHUNKS];
+static unsigned   reserved;
+static spinlock_t reserve_lock = SPINLOCK_INIT;
+
+static uint64_t reserve_take(unsigned pages)
+{
+  uint64_t pa = 0, state = spinlock_acquire(&reserve_lock);
+  if (reserved != 0)
+    pa = reserve[--reserved];
+  spinlock_release(&reserve_lock, state);
+  if (pa != 0 && pages < SPAN_PAGES)
+    pages_free(pa + (uint64_t)pages * PAGE_SIZE, SPAN_PAGES - pages);   /* the rest back */
+  return pa;
+}
+
+static void reserve_fill(void)
+{
+  for (;;) {
+    uint64_t pa, state;
+    if (__atomic_load_n(&reserved, __ATOMIC_RELAXED) >= RESERVE_CHUNKS ||
+        pages_free_count() < 4096u || (pa = pages_alloc(SPAN_PAGES)) == 0)
+      return;
+    state = spinlock_acquire(&reserve_lock);
+    if (reserved < RESERVE_CHUNKS) {
+      reserve[reserved++] = pa;
+      pa = 0;
+    }
+    spinlock_release(&reserve_lock, state);
+    if (pa != 0) {
+      pages_free(pa, SPAN_PAGES);
+      return;
+    }
+  }
+}
+
 /* Room for len bytes, copied from data: the span and slot, or false if
  * there is no memory for a new span.  No lock held on entry. */
 static bool store_put(const void *data, unsigned len, zspan_t **out, uint16_t *slot)
@@ -168,7 +211,7 @@ static bool store_put(const void *data, unsigned len, zspan_t **out, uint16_t *s
     uint64_t pa;
     spinlock_release(&store_lock, state);
     /* A new span, outside the lock: its pages and its record. */
-    if ((pa = pages_alloc(cls[c].pages)) == 0)
+    if ((pa = pages_alloc(cls[c].pages)) == 0 && (pa = reserve_take(cls[c].pages)) == 0)
       return false;
     z = system_heap_claim(sizeof *z + cls[c].slots * sizeof(uint16_t));
     if (z == NULL) {
@@ -296,6 +339,7 @@ static uint64_t ceiling_pages;
 static uint64_t held_pages;                    /* STORED and ZERO, over every task */
 static uint64_t n_compressed, n_restored, n_refused, n_zero;
 static uint64_t next_gen = 1;
+static uint64_t why[8];                        /* evict's refusals, by reason (*Swap) */
 
 static bool in_private_range(uint64_t va)
 {
@@ -698,11 +742,16 @@ static int evict(process_t *p, uint64_t va)
   uint16_t      slot = 0;
   uint8_t       kind;
 
-  if (__atomic_load_n(&held_pages, __ATOMIC_RELAXED) >= ceiling_pages)
+  if (__atomic_load_n(&held_pages, __ATOMIC_RELAXED) >= ceiling_pages) {
+    why[0]++;
     return -1;
-  if (!table_ready(p) || (e = system_heap_claim(sizeof *e)) == NULL)
+  }
+  if (!table_ready(p) || (e = system_heap_claim(sizeof *e)) == NULL) {
+    why[1]++;
     return -1;
+  }
   if ((sc = scratch_take()) < 0) {
+    why[2]++;
     system_heap_free(e);
     return -1;
   }
@@ -713,6 +762,7 @@ static int evict(process_t *p, uint64_t va)
   t = p->swap;
   if (t->forking || p->no_swap || find(t, va) != NULL ||
       (pa = mmu_space_evict(&p->space, va, &attrs)) == 0) {
+    why[3]++;
     spinlock_release(&p->vm.lock, state);
     system_heap_free(e);
     scratch_give(sc);
@@ -749,6 +799,7 @@ static int evict(process_t *p, uint64_t va)
       kind = len == 0 ? 0 : STORED;
       if (kind == STORED && !store_put(scratch[sc].out, (unsigned)len, &span, &slot)) {
         kind = 0;
+        why[4]++;
         result = -1;                     /* no memory for the store: stop for now */
       }
     }
@@ -832,6 +883,7 @@ static bool walk_task(process_t *p, unsigned tables, uint64_t want, uint64_t *gi
       break;
     }
     n = mmu_space_age(&p->space, &a, end, cold, COLD_BATCH, 8, &aged);
+    why[6] += n;
     if (aged != 0)
       __atomic_store_n(&swap_aging, true, __ATOMIC_RELAXED);
     for (unsigned i = 0; i < n && *given < want; i++) {
@@ -862,6 +914,9 @@ static uint64_t scan(uint64_t want, bool direct)
    * any CPU that found no page): every step is under the task's locks. */
   if (!enabled || want == 0)
     return 0;
+  if (!direct)
+    reserve_fill();
+  why[5]++;
   /* Round the tasks, at most three times: the first round may only clear
    * flags (every page was touched since it was mapped), the second finds
    * what was not touched since. */
@@ -875,8 +930,21 @@ static uint64_t scan(uint64_t want, bool direct)
       }
       cursor_id = p->id;
       seen++;
-      if (!p->no_swap && process_is_running(p))
+      if (!p->no_swap && process_is_running(p)) {
+        /* The same window twice: the first walk clears the flags, the
+         * second takes what was not touched between.  Walked once each,
+         * a task with more tables than the budget (a program with
+         * gigabytes) never had a window seen twice, and nothing of it
+         * was ever taken (Pinebook, 04/12/2026 06:05). */
+        uint64_t from = p->swap_cursor, before = given;
+        why[7]++;
         (void)walk_task(p, direct ? 64u : 512u, want, &given, &stop);
+        if (given < want && !stop) {
+          p->swap_cursor = from;
+          (void)walk_task(p, direct ? 64u : 512u, want, &given, &stop);
+        }
+        (void)before;
+      }
       process_unpin(p);
       if (given >= want || stop)
         break;
@@ -884,6 +952,8 @@ static uint64_t scan(uint64_t want, bool direct)
     }
     (void)seen;
   }
+  if (!direct)
+    reserve_fill();
   return given;
 }
 
@@ -928,6 +998,7 @@ void swap_start(void)
   class_shapes();
   ceiling_pages = ram_pages() / 2;
   enabled = true;
+  reserve_fill();
   reclaim_set_last(&shrinker);
   klog("swap: compressed memory on, up to %lu MB of pages held (half the RAM); LZ4, "
        "%u size classes of %u bytes", (unsigned long)(ceiling_pages * PAGE_SIZE >> 20),
@@ -1076,6 +1147,11 @@ const os_error_t *swap_command(const char *tail, unsigned count)
                 (unsigned long)st.compressed, (unsigned long)n_zero,
                 (unsigned long)st.restored, (unsigned long)st.refused);
   output_printf("Free memory: %lu KB\n", (unsigned long)(pages_free_count() * PAGE_SIZE >> 10));
+  output_printf("Not taken: ceiling %lu, no record %lu, no scratch %lu, gone or touched %lu, "
+                "no store memory %lu; scans %lu, cold pages found %lu, tasks walked %lu\n",
+                (unsigned long)why[0], (unsigned long)why[1], (unsigned long)why[2],
+                (unsigned long)why[3], (unsigned long)why[4], (unsigned long)why[5],
+                (unsigned long)why[6], (unsigned long)why[7]);
   /* Each task holding pages. */
   {
     unsigned id = 0;
