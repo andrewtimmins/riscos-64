@@ -29,6 +29,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "inetstat.h"
 #include "netpage.h"
 
 static FILE *out;
@@ -225,6 +226,23 @@ static void machine(ns_model_t *m)
   m->nresults = 2;
   strcpy(m->result[0], "192.168.0.254: 4 sent, 4 replies, 0.6 / 0.8 / 1.3 ms");
   strcpy(m->result[1], "www.riscosopen.org = 151.101.2.133 (192.168.0.254, 31 ms)");
+
+  /* IPv6 (Doc.Plans.IPv6): on, privacy addresses on; ej0 with its
+   * link-local, a ULA prefix from the host's router advertisement (as
+   * tipv6 tests with), a temporary and an old deprecated temporary one;
+   * wl0 link-local still in DAD. */
+  m->ip6_known = m->ip6_on = m->ip6_temp = m->ip6_cfg_on = m->ip6_cfg_temp = true;
+  m->naddr6 = 5;
+  m->addr6[0] = (ns_addr6_t){ { 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0xba, 0x27, 0xeb, 0xff, 0xfe, 0x9a, 0x10, 0x44 },
+                              "ej0", 64, ADDR6_SCOPE_LINK, 0, 0xFFFFFFFFu, 0xFFFFFFFFu };
+  m->addr6[1] = (ns_addr6_t){ { 0xfd, 0x64, 0x12, 0x34, 0x56, 0x78, 0, 1, 0xba, 0x27, 0xeb, 0xff, 0xfe, 0x9a, 0x10, 0x44 },
+                              "ej0", 64, ADDR6_SCOPE_GLOBAL, ADDR6_AUTOCONF, 2591940u, 604740u };
+  m->addr6[2] = (ns_addr6_t){ { 0xfd, 0x64, 0x12, 0x34, 0x56, 0x78, 0, 1, 0x7f, 0x3a, 0x91, 0xc2, 0x4b, 0x1e, 0x22, 0xd0 },
+                              "ej0", 64, ADDR6_SCOPE_GLOBAL, ADDR6_AUTOCONF | ADDR6_TEMPORARY, 172000u, 85600u };
+  m->addr6[3] = (ns_addr6_t){ { 0xfd, 0x64, 0x12, 0x34, 0x56, 0x78, 0, 1, 0x1c, 0x05, 0xe2, 0x6b, 0x90, 0x3d, 0x71, 0xa8 },
+                              "ej0", 64, ADDR6_SCOPE_GLOBAL, ADDR6_AUTOCONF | ADDR6_TEMPORARY | ADDR6_DEPRECATED, 86000u, 0u };
+  m->addr6[4] = (ns_addr6_t){ { 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0xba, 0x27, 0xeb, 0xff, 0xfe, 0x12, 0x34, 0x56 },
+                              "wl0", 64, ADDR6_SCOPE_LINK, ADDR6_TENTATIVE, 0xFFFFFFFFu, 0xFFFFFFFFu };
 }
 
 /* The last layout showed an icon whose text has want in it. */
@@ -399,6 +417,37 @@ int main(void)
   shot(&m, "adapters-notadmin-wifioff");
   m.section = NS_WIFI;
   shot(&m, "wifi-notadmin-off");
+  /* IPv6 (Doc.Plans.IPv6): the addresses with their kinds; off; and an
+   * Internet module with no IPv6 at all. */
+  machine(&m);
+  shot(&m, "adapters-ipv6");
+  CHECK(showed("fe80::ba27:ebff:fe9a:1044/64"));
+  CHECK(showed("fd64:1234:5678:1:7f3a:91c2:4b1e:22d0/64"));
+  CHECK(showed("temporary, deprecated"));
+  CHECK(showed("Privacy addresses"));
+  CHECK(!showed("fe80::ba27:ebff:fe12:3456"));     /* wl0's, not ej0's */
+  m.selected = 1;
+  shot(&m, "adapters-ipv6-wifi");
+  CHECK(showed("link-local, tentative"));
+  m.selected = 0;
+  m.ip6_on = m.ip6_cfg_on = false;
+  shot(&m, "adapters-ipv6-off");
+  CHECK(showed("IPv6 is off."));
+  m.ip6_known = false;
+  shot(&m, "adapters-ipv6-none");
+  CHECK(showed("IPv6 is not available"));
+  machine(&m);
+  m.ip6_cfg_on = false;
+  m.changed = true;
+  {
+    static nf_startup_t st;
+    static nf_hosts_t   ho;
+
+    st = m.startup;
+    ho = m.hosts;
+    ns_revert(&m, &st, &ho);
+  }
+  CHECK(m.ip6_cfg_on && !m.changed);                /* Cancel: the switches as they are now */
   machine(&m);
   m.section = NS_ROUTES;
   shot(&m, "routes");
