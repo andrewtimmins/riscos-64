@@ -502,6 +502,17 @@ static void test_phones_as_they_are(void)
   }
   teardown();
 
+  printf("a phone that forgets its session\n");
+  setup(populate);
+  CHECK(mtp_dev_start(&dev) == NULL && mtp_dev_scan(&dev, &n) == NULL);
+  d = disc_named("Pixel_7");
+  if (d != NULL) {
+    phone.session = false;
+    ino = look(d, 1, "notes/txt");
+    CHECK(ino != 0 && phone.session);
+  }
+  teardown();
+
   printf("a busy phone\n");
   setup(busy);
   CHECK(mtp_dev_start(&dev) == NULL && mtp_dev_scan(&dev, &n) == NULL && n == 1);
