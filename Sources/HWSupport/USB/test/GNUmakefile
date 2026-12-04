@@ -48,6 +48,7 @@ work/inc/.links: GNUmakefile
 	@for h in $(HEADERS); do ln -sf "$$(cd .. && pwd)/h/$$h" work/inc/$$h.h; done
 	@ln -sf "$$(cd ../../../Networking/DCI && pwd)/h/dci" work/inc/dci.h
 	@ln -sf "$$(cd ../../Sound/Common/h && pwd)/soundinput" work/inc/soundinput.h
+	@ln -sf "$$(cd ../../Sound/Common/h && pwd)/soundsys" work/inc/soundsys.h
 	@: > work/inc/kernel.h; : > work/inc/swis.h   # c.hub includes them and uses neither here
 	@touch $@
 work/smsc95xxtest: smsc95xxtest.c ../c/smsc95xx ../h/smsc95xx | work/inc

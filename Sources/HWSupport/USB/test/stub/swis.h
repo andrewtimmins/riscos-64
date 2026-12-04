@@ -12,6 +12,9 @@
 #define OS_Clock       0x85
 #define OS_Debug       0x89
 #define OS_Worker      0x8D
+#define OS_Hardware    0x7A
+/* As KernelLib swinums.h numbers it. */
+#define Sound_SelectDefaultController 0x40148
 _kernel_oserror *fake_swix(int swi, unsigned mask, ...);
 #define _swix fake_swix
 #endif

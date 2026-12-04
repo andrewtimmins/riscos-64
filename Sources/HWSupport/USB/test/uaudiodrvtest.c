@@ -72,11 +72,13 @@ _kernel_oserror *fake_swix(int swi, unsigned mask, ...)
   va_start(a, mask);
   if (swi == OS_Worker) {
     long reason = va_arg(a, long);
-    if (reason == 0) {
+    if (reason == 0 || reason == 3) {   /* 3: with a real-time level, as the driver asks */
       (void)va_arg(a, void *);
       (void)va_arg(a, void *);
       (void)va_arg(a, const char *);
       (void)va_arg(a, long);
+      if (reason == 3)
+        (void)va_arg(a, long);
       *va_arg(a, unsigned long *) = 77;
       workers_started++;
     } else if (reason == 1) {
@@ -166,6 +168,20 @@ int usbd_do_request(usbd_device_t *dev, const usb_setup_t *req, void *data, unsi
   if (actual != NULL)
     *actual = req->length;
   return USBD_NORMAL_COMPLETION;
+}
+
+void usb_wait(unsigned centiseconds)
+{
+  (void)centiseconds;
+}
+
+/* As c.usbdi's: the interface's endpoint of that address. */
+const usb_endpoint_descriptor_t *usbd_endpoint(usbd_interface_t *iface, unsigned address)
+{
+  for (unsigned i = 0; i < iface->endpoints; i++)
+    if (iface->edesc[i] != NULL && iface->edesc[i]->address == address)
+      return iface->edesc[i];
+  return NULL;
 }
 
 int usbd_set_interface(usbd_interface_t *iface, unsigned alternate)
