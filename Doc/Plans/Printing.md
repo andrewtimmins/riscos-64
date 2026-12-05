@@ -514,6 +514,35 @@ PDriver_SelectJob makes a PDF job in the queue when it closes the file;
 PDriver_EndJob tells the spool the copies and page count first
 (SetJobOptions on the handle: "copies=N", "pdriver-pages=N").
 
+### 4.4 Older printers (P4, built 05/12, tprintold0512)
+
+5.30 printer definitions and PDumpers drive printers that have no IPP. All
+of 5.30's own interfaces are kept, so the printer definitions and PDumpers
+are used as they are:
+- `c/prdefs` is the &FC6 reader;
+- `pdumper:` is the NetPrinters back end;
+- PDumperSupport is in C;
+- Translator_Call32 runs the 32-bit PDumper;
+- `c/usblp` is the USB printer class link;
+- Configure has "Add an older printer...".
+
+The details are in Doc.PRM.3-Desktop.07-Printing, "Older printers".
+
+Licence:
+- 5.30's PDumpers, PDumperSupport, PrinterManager (with the palettes) and
+  !PrintDefs are Apache 2.0 (the ROOL sources' headers).
+- The palettes are in the tree with a NOTICE.
+- The PDumper binaries are not in the tree. The same Apache 2.0 terms would
+  allow them, but they are 32-bit builds. !Boot's copies (HardDisc4
+  `!Printers.PDumpers`) are loaded through the translator.
+
+Still to do:
+- Strip type 3 (multi-pass).
+- Proof on a real printer: no USB or parallel printer is at the boards on
+  05/12.
+- Choose a PDumper binary's home on the card (Printers:PDumpers needs
+  !Printers' 5.30 tree, or a copy in !Boot).
+
 ## 5. The print dialogue (P5)
 
 Built 05/12 in !Printers (Sources.Desktop.Printers c.printers, c.qlayout;

@@ -225,6 +225,100 @@ Errors: &4B5 (administrator only, or a message such as "Buffer too small"),
 `*NetPrinters [Status | Discover | Found | Info <uri> | Caps <uri> | Validate <uri> [<type>] | Print <uri> <file> [-Type <mime>] [-Raster] [-Hold] [-TwoStep] | Jobs <uri> [Completed] | Cancel <uri> <id> | Raw <host>[:<port>] <file> | LPR <host> <queue> <file> | Share <printer> On|Off | Shares | Log | SelfTest]`
 (`cmhg/NetPrintersHdr`).
 
+## Older printers: RISC OS 5.30 printer drivers (new)
+
+A printer that 5.30 drove through `!Printers` and a PDumper (dot-matrix,
+inkjet and PCL printers of the 1990s and 2000s) is printed to as 5.30 did,
+with 5.30's own pieces:
+
+- **Printer definitions**: the `&FC6` files in `!PrintDefs` (on the path
+  `PrintDefs:`, `<PrintDefs$Dir>.Printers.<Maker>.<Model>`), read by
+  NetPrinters' `c/prdefs`. All 158 files that 5.30 ships parse. PostScript
+  definitions (class `ps`) are not printed this way: add those printers by
+  network address.
+- **PDumpers**: 5.30's 32-bit modules (PDumperLJ, PDumperDM, PDumperE2
+  and so on), loaded through the translator. The back end looks for each
+  in turn in `Printers:PDumpers.`, `<Printers$Dir>.PDumpers.` and
+  `<PrintDefs$Dir>.PDumpers.`, if it is not loaded already. They register
+  with PDriver as before. A back end reads the list with
+  `PDriver_MiscOpForDriver` R8 21, R0 `&80000100`.
+- **PDumperSupport** (`&41B00`, `Sources/Printing/PDumperSpt`) is ours, in
+  C. It provides the same ten SWIs as 5.30's: `PDumper_Info`, `Claim`,
+  `Free`, `Find`, `StartJob`, `TidyJob`, `SetColour`, `PrepareStrip`,
+  `LookupError` and `CopyFilename`. It supports the same strip types
+  (monochrome, grey, 256-colour, 16-bit and 24-bit) and the same
+  halftoning, diffusion and calibration. It carries 5.30's palette files
+  (`Resources.Printers.Palettes.N` in ResourceFS; Apache 2.0, see their
+  NOTICE).
+- **Translator_Call32** (`&81D81`, Doc.PRM.2-Translation 5) is how native
+  code calls a PDumper's branch.
+
+### The address
+
+    pdumper:<number>:<device>
+
+| Part | Meaning |
+|---|---|
+| `<number>` | The PDumper number, from the definition's mode |
+| `file:<path>` | The device is a file: the printer's language is written to it |
+| `socket://host[:port]` | The device is a raw network printer (port 9100 by default) |
+| `lpd://host/queue` | The device is an LPR printer (RFC 1179) |
+| `usb-printer:USB<n>` | The device is a USB printer-class device (see below) |
+
+The printer's defaults (PrintSpool_SetPrinter) carry:
+- `riscos-definition=<path of the &FC6 file>`;
+- `riscos-mode=<graphics mode, from 1>`;
+- `media=<IPP keyword>`.
+
+A job can also give `print-color-mode=monochrome`.
+
+### How a job is printed
+
+NetPrinters' "RISC OS printers" back end (scheme `pdumper`,
+`c/pdumper`) takes the job's PDF. For each page it:
+- draws the page at the mode's resolution (`c/render`, separate x and y
+  resolution);
+- calls the PDumper as 5.30's PDriverDP did. The calls are SetDriver with
+  the configuration !Printers would have given, then StartJob, then
+  StartPage, then OutputDump strip by strip in the chunk size PDriverDP
+  used, then EndPage. At the end comes AbortJob with R3 = 1, or with
+  2 | 1<<24 for a cancelled job.
+
+The job record, the configuration block, the strings and the strip are all
+in the RMA, which translated code can read. The PDumper writes into a file;
+the file then goes to the device. The page geometry uses 5.30's paper table
+(PaperRO): A4, Letter, Legal, A3 and A5.
+
+### USB printer class (c/usblp)
+
+NetPrinters lists USB printer-class interfaces: class 7, subclass 1,
+protocol 1 (unidirectional) or 2 (bidirectional). For each it reads the
+IEEE 1284 device ID (GET_DEVICE_ID) and sends the printer's language on
+the bulk OUT endpoint. A device that also offers IPP over USB (7/1/4) is
+left to IPP over USB. Each printer is announced to PrintSpool as found,
+as `usb-printer:USB<n>`, with `printer-device-id=` and
+`usb-id=VVVVPPPP` (the vendor and product IDs, which `!PrintDefs.USBMap`
+maps to a definition).
+
+### Configure
+
+On the Printers page, **Add an older printer...** opens a dialogue:
+- Maker, Model and Quality lists from `!PrintDefs`. A USB printer's model
+  is preselected from USBMap.
+- How the printer is connected: a USB printer found, network raw, LPR, or
+  a file.
+- Add.
+
+**Add** on a found `usb-printer:` printer opens the same dialogue.
+`!Printers` lists these printers with the rest.
+
+### Limits
+
+- Multi-pass strip type 3 (some 5.30 PDumpers' colour modes) is refused.
+- For monochrome strips (type 0) a pixel is black when ColourSet's dither
+  pattern for its colour has bit 0 set. This is close to 5.30's mono
+  output, not identical.
+
 ## !Printers and the print dialogue
 
 `!Printers` (`Sources/Desktop/Printers/c/printers`) is started at every
