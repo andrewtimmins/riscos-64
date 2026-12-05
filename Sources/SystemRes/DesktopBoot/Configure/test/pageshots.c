@@ -33,6 +33,7 @@
 #include "filerpage.h"
 #include "pinpage.h"
 #include "themepage.h"
+#include "sndpage.h"
 
 static FILE *out;
 static ui_item_t items[512];
@@ -679,9 +680,48 @@ static void theme(void)
   CHECK(showed("Sovereign") && showed("3D window borders") && !showed("Title bar buttons"));
 }
 
+/* --- Sound (c.sndlayout) ------------------------------------------------------ */
+
+static void sp_toolbar_v(const void *m) { sp_toolbar(m); }
+static int  sp_layout_v(const void *m) { return sp_layout(m); }
+
+static void sound(void)
+{
+  static sp_model_t m;
+
+  load_messages("SoundSetup");
+  memset(&m, 0, sizeof m);
+  m.nout = 2;
+  m.out_now = m.out_sel = 0;
+  snprintf(m.out_name[0], sizeof m.out_name[0], "VC4 HDMI audio controller");
+  snprintf(m.out_name[1], sizeof m.out_name[1], "VCHIQ analogue/HDMI audio");
+  m.have_mixer = true;
+  m.vol = 60;
+  m.nin = 1;
+  m.in_sel = m.in_now = 0;
+  snprintf(m.in_name[0], sizeof m.in_name[0], "USB microphone");
+  m.in_min[0] = -60;
+  m.in_max[0] = 30;
+  m.in_level = 0;
+  m.nvoice = 2;
+  m.voice_sel = 0;
+  snprintf(m.voice_name[0], sizeof m.voice_name[0], "WaveSynth-Beep");
+  snprintf(m.voice_name[1], sizeof m.voice_name[1], "Percussion-Soft");
+  m.beep_errors = true;
+  shot("sound-output", SP_WIDTH, sp_toolbar_v, sp_layout_v, &m);
+  CHECK(showed("System volume") && showed("60%") && showed("VC4 HDMI audio controller"));
+  m.section = SP_SEC_IN;
+  shot("sound-input", SP_WIDTH, sp_toolbar_v, sp_layout_v, &m);
+  CHECK(showed("Input level") && showed("0 dB") && showed("USB microphone"));
+  m.section = SP_SEC_BEEP;
+  shot("sound-beeps", SP_WIDTH, sp_toolbar_v, sp_layout_v, &m);
+  CHECK(showed("Beep when an error box opens") && showed("WaveSynth-Beep"));
+}
+
 int main(void)
 {
   theme();
+  sound();
   pinboard();
   filer();
   desktops();
