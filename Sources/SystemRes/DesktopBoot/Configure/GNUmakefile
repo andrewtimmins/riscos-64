@@ -42,6 +42,11 @@ $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
+# Configure's Find index, which the desktop search shares (FileIndex).
+$(WORK)/inc/pagewords.h: h/pagewords
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
 $(WORK)/inc/screenfiles.h: h/screenfiles
 	@mkdir -p $(WORK)/inc
 	cp $< $@
@@ -208,7 +213,7 @@ $(WORK)/inc/inetstat.h: ../../../Lib/KernelLib/h/inetstat
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
+$(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/pagewords.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
              $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h \
              $(WORK)/inc/bootcopy.h $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(WORK)/inc/drives.h \
              $(WORK)/inc/winereg.h $(WORK)/inc/kbfiles.h $(WORK)/inc/kbfetch.h $(WORK)/inc/kbflash.h \

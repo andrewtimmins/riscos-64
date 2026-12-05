@@ -42,6 +42,9 @@
 
 #include <stdlib.h>
 #include <string.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include "swenc.h"
 
@@ -67,9 +70,26 @@ struct swenc {
   uint8_t  *ref[3], *cur[3];               /* decoded pictures: the reference and this one */
   mbinfo_t *mb;
   int       qp, base_qp, max_qp;
+  int       steps;                         /* diamond steps at most: the search's cost */
   size_t    target;                        /* bytes a frame, 0 for no limit */
   mv_t      global;                        /* the last frame's commonest motion */
+  /* Two slices a picture where there are rows enough, the second coded on
+   * a thread of its own (the RK3399's second core): a slice predicts
+   * nothing from another, so the two are independent (H.264 7.4.3). */
+  unsigned  slices;
+  uint32_t  slice_row[3];                  /* slice k is rows slice_row[k] to slice_row[k + 1] - 1 */
+  uint8_t  *slice_of;                      /* each row's slice */
+  uint8_t  *sbuf[2];                       /* each slice's RBSP */
+  size_t    sbuf_size[2];
+  struct slice_job *job;                   /* the worker's, when there is one */
 };
+
+/* Whether row my - 1 is in row my's slice: what is above is available
+ * to predict from (6.4.10: an address in another slice is not). */
+static bool up_ok(const swenc_t *e, uint32_t my)
+{
+  return my > 0 && e->slice_of[my - 1] == e->slice_of[my];
+}
 
 /* --- bits ------------------------------------------------------------------------- */
 
@@ -297,11 +317,6 @@ static const uint8_t chroma_qp[52] = {
   26, 27, 28, 29, 29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39
 };
 
-static int pclass(int k)                   /* raster position in a 4x4 */
-{
-  int i = k >> 2, j = k & 3;
-  return (i & 1) == 0 && (j & 1) == 0 ? 0 : (i & 1) && (j & 1) ? 1 : 2;
-}
 
 static void fdct(const int *r, int *c)
 {
@@ -358,12 +373,32 @@ static int quant(int c, int m, int qbits, int f)
 
 /* A 4x4 block's residual r (raster) quantised into level (raster), the DC
  * left out if skip_dc; the number not zero returned. */
+static const uint8_t pclass_of[16] = { 0, 2, 0, 2, 2, 1, 2, 1, 0, 2, 0, 2, 2, 1, 2, 1 };
+
 static int quant4(const int *r, int *coef, int *level, int qp, bool intra, bool skip_dc)
 {
-  int qbits = 15 + qp / 6, f = (1 << qbits) / (intra ? 3 : 6), n = 0;
+  int qbits = 15 + qp / 6, f = (1 << qbits) / (intra ? 3 : 6), n = 0, sum = 0;
+  const int *m = mf[qp % 6];
+
+  /* Every coefficient is at most 4 times the sum of the residual's
+   * magnitudes (each of the two passes at most doubles it), and the
+   * largest multiplier is m[0]: when even that quantises to 0, every
+   * level is 0 and the transform is not needed.  The DC is worked out
+   * all the same for Intra 16x16 and chroma, whose DCs are coded apart. */
+  for (int k = 0; k < 16; k++)
+    sum += r[k] < 0 ? -r[k] : r[k];
+  if (((int64_t)4 * sum * m[0] + f) >> qbits == 0) {
+    memset(level, 0, 16 * sizeof *level);
+    if (skip_dc) {
+      memset(coef, 0, 16 * sizeof *coef);
+      for (int k = 0; k < 16; k++)
+        coef[0] += r[k];
+    }
+    return 0;
+  }
   fdct(r, coef);
   for (int k = skip_dc ? 1 : 0; k < 16; k++) {
-    level[k] = quant(coef[k], mf[qp % 6][pclass(k)], qbits, f);
+    level[k] = quant(coef[k], m[pclass_of[k]], qbits, f);
     n += level[k] != 0;
   }
   if (skip_dc)
@@ -376,12 +411,15 @@ static int quant4(const int *r, int *coef, int *level, int qp, bool intra, bool 
 static void scale4(const int *level, int *d, int qp, bool have_dc, int dc)
 {
   for (int k = 0; k < 16; k++)
-    d[k] = (level[k] * vs[qp % 6][pclass(k)]) << (qp / 6);
+    d[k] = (level[k] * vs[qp % 6][pclass_of[k]]) << (qp / 6);
   if (have_dc)
     d[0] = dc;
 }
 
 /* --- the session ------------------------------------------------------------------- */
+
+static void worker_start(swenc_t *e);
+static void worker_stop(swenc_t *e);
 
 swenc_t *swenc_open(uint32_t width, uint32_t height, bool xrgb, uint32_t gop)
 {
@@ -401,9 +439,25 @@ swenc_t *swenc_open(uint32_t width, uint32_t height, bool xrgb, uint32_t gop)
   luma = (size_t)e->pw * e->ph;
   /* The most a macroblock can take: 384 coefficients of 28 bits at most
    * (levels are held to 2047), and its header. */
-  e->rbsp_size = (size_t)e->mbw * e->mbh * 1400u + 256u;
+  e->rbsp_size = 1024u;                   /* the SPS and PPS's */
   e->last = malloc(frame);
   e->rbsp = malloc(e->rbsp_size);
+  /* Two slices of about half the rows each, where there are 8 rows or
+   * more; one otherwise. */
+  e->slices = e->mbh >= 8 ? 2u : 1u;
+  e->slice_row[0] = 0;
+  e->slice_row[1] = e->slices == 2 ? e->mbh / 2 : e->mbh;
+  e->slice_row[2] = e->mbh;
+  e->slice_of = malloc(e->mbh);
+  if (e->slice_of == NULL)
+    goto fail;
+  for (unsigned k = 0; k < e->slices; k++) {
+    for (uint32_t r = e->slice_row[k]; r < e->slice_row[k + 1]; r++)
+      e->slice_of[r] = (uint8_t)k;
+    e->sbuf_size[k] = (size_t)e->mbw * (e->slice_row[k + 1] - e->slice_row[k]) * 1400u + 256u;
+    if ((e->sbuf[k] = malloc(e->sbuf_size[k])) == NULL)
+      goto fail;
+  }
   e->mb = calloc((size_t)e->mbw * e->mbh, sizeof *e->mb);
   for (int i = 0; i < 3; i++) {
     e->ref[i] = malloc(i == 0 ? luma : luma / 4);
@@ -414,6 +468,8 @@ swenc_t *swenc_open(uint32_t width, uint32_t height, bool xrgb, uint32_t gop)
   if (e->last == NULL || e->rbsp == NULL || e->mb == NULL)
     goto fail;
   swenc_quality(e, 1, 0, 0);
+  if (e->slices > 1)
+    worker_start(e);                       /* without one the second slice is coded after the first */
   return e;
 fail:
   swenc_close(e);
@@ -426,6 +482,10 @@ void swenc_quality(swenc_t *e, int quality, uint32_t bitrate, uint32_t fps)
   e->base_qp = base[quality < 0 || quality > 2 ? 1 : quality];
   e->max_qp = e->base_qp + 12;
   e->qp = e->base_qp;
+  /* A cheaper search at the smaller qualities: the candidates (a scroll's
+   * motion, the neighbours', the last frame's) find what a desktop does;
+   * the diamond only polishes them. */
+  e->steps = quality >= 2 ? 16 : quality == 1 ? 6 : 3;
   e->target = bitrate != 0 && fps != 0 ? bitrate / 8u / fps : 0;
 }
 
@@ -433,9 +493,13 @@ void swenc_close(swenc_t *e)
 {
   if (e == NULL)
     return;
+  worker_stop(e);
   free(e->last);
   free(e->rbsp);
   free(e->mb);
+  free(e->slice_of);
+  free(e->sbuf[0]);
+  free(e->sbuf[1]);
   for (int i = 0; i < 3; i++) {
     free(e->ref[i]);
     free(e->cur[i]);
@@ -446,7 +510,8 @@ void swenc_close(swenc_t *e)
 size_t swenc_max_bytes(const swenc_t *e)
 {
   /* The worst case of emulation prevention is one byte in three. */
-  return e->rbsp_size + e->rbsp_size / 2u + 128u;
+  size_t n = e->rbsp_size + e->sbuf_size[0] + e->sbuf_size[1];
+  return n + n / 2u + 128u;
 }
 
 void swenc_decoded(const swenc_t *e, uint8_t *y, uint8_t *u, uint8_t *v)
@@ -516,9 +581,56 @@ static size_t sps_pps(swenc_t *e, uint8_t *out, size_t room)
 /* The macroblock at (mx, my) of the frame given, as Y'CbCr (BT.601,
  * studio range, chroma the mean of each 2 x 2); outside the picture its
  * last column and row repeated (the decoder crops them away). */
+/* The same for a macroblock wholly inside the picture: no edge to repeat,
+ * the luma sixteen samples at a time with NEON where there is NEON, and
+ * exactly the arithmetic below. */
+static void source_inside(const swenc_t *e, uint32_t mx, uint32_t my, uint8_t *y, uint8_t *u,
+                          uint8_t *v)
+{
+  const unsigned ri = e->xrgb ? 2 : 0, bi = e->xrgb ? 0 : 2;
+  const uint8_t *base = e->src + (size_t)my * 16 * e->stride + (size_t)mx * 64u;
+
+  for (unsigned j = 0; j < 16; j++) {
+    const uint8_t *line = base + (size_t)j * e->stride;
+#ifdef __ARM_NEON
+    uint8x16x4_t px = vld4q_u8(line);
+    uint8x16_t   r = px.val[ri], g = px.val[1], b = px.val[bi];
+    uint16x8_t   lo = vmull_u8(vget_low_u8(r), vdup_n_u8(66)), hi = vmull_u8(vget_high_u8(r), vdup_n_u8(66));
+    lo = vmlal_u8(lo, vget_low_u8(g), vdup_n_u8(129));
+    hi = vmlal_u8(hi, vget_high_u8(g), vdup_n_u8(129));
+    lo = vmlal_u8(lo, vget_low_u8(b), vdup_n_u8(25));
+    hi = vmlal_u8(hi, vget_high_u8(b), vdup_n_u8(25));
+    lo = vaddq_u16(lo, vdupq_n_u16(128));
+    hi = vaddq_u16(hi, vdupq_n_u16(128));
+    vst1q_u8(y + j * 16, vaddq_u8(vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8)), vdupq_n_u8(16)));
+#else
+    for (unsigned i = 0; i < 16; i++) {
+      const uint8_t *p = line + i * 4u;
+      y[j * 16 + i] = (uint8_t)(((66 * p[ri] + 129 * p[1] + 25 * p[bi] + 128) >> 8) + 16);
+    }
+#endif
+  }
+  for (unsigned j = 0; j < 8; j++) {
+    const uint8_t *l0 = base + (size_t)(j * 2) * e->stride, *l1 = l0 + e->stride;
+    for (unsigned i = 0; i < 8; i++) {
+      const uint8_t *a = l0 + i * 8u, *c = l1 + i * 8u;
+      int r = (a[ri] + a[4 + ri] + c[ri] + c[4 + ri] + 2) >> 2;
+      int g = (a[1] + a[5] + c[1] + c[5] + 2) >> 2;
+      int bl = (a[bi] + a[4 + bi] + c[bi] + c[4 + bi] + 2) >> 2;
+      u[j * 8 + i] = (uint8_t)(((-38 * r - 74 * g + 112 * bl + 128) >> 8) + 128);
+      v[j * 8 + i] = (uint8_t)(((112 * r - 94 * g - 18 * bl + 128) >> 8) + 128);
+    }
+  }
+}
+
 static void source(const swenc_t *e, uint32_t mx, uint32_t my, uint8_t *y, uint8_t *u, uint8_t *v)
 {
   const unsigned ri = e->xrgb ? 2 : 0, bi = e->xrgb ? 0 : 2;
+
+  if (mx * 16 + 16 <= e->w && my * 16 + 16 <= e->h) {
+    source_inside(e, mx, my, y, u, v);
+    return;
+  }
   for (unsigned j = 0; j < 16; j++) {
     uint32_t py = my * 16 + j < e->h ? my * 16 + j : e->h - 1;
     const uint8_t *line = e->src + (size_t)py * e->stride;
@@ -623,7 +735,7 @@ static bool intra16_pred(const swenc_t *e, uint32_t mx, uint32_t my, int mode, u
 {
   const uint8_t *y = e->cur[0];
   size_t         W = e->pw, at = (size_t)my * 16 * W + mx * 16;
-  bool           top = my > 0, left = mx > 0;
+  bool           top = up_ok(e, my), left = mx > 0;
 
   if (mode == 0) {
     if (!top)
@@ -653,7 +765,7 @@ static bool intra16_pred(const swenc_t *e, uint32_t mx, uint32_t my, int mode, u
 static bool chroma_pred(const swenc_t *e, uint32_t mx, uint32_t my, int mode, uint8_t *pu, uint8_t *pv)
 {
   size_t W = e->pw / 2, at = (size_t)my * 8 * W + mx * 8;
-  bool   top = my > 0, left = mx > 0;
+  bool   top = up_ok(e, my), left = mx > 0;
 
   if ((mode == 1 && !left) || (mode == 2 && !top))
     return false;
@@ -688,8 +800,30 @@ static bool chroma_pred(const swenc_t *e, uint32_t mx, uint32_t my, int mode, ui
   return true;
 }
 
+#ifdef __ARM_NEON
+/* Sixteen samples' SAD at once (the A72's NEON). */
+static unsigned sad16(const uint8_t *a, const uint8_t *b)
+{
+  return vaddlvq_u8(vabdq_u8(vld1q_u8(a), vld1q_u8(b)));
+}
+#else
+static unsigned sad16(const uint8_t *a, const uint8_t *b)
+{
+  unsigned s = 0;
+  for (int i = 0; i < 16; i++)
+    s += (unsigned)abs((int)a[i] - (int)b[i]);
+  return s;
+}
+#endif
+
 static unsigned sad(const uint8_t *a, const uint8_t *b, int n)
 {
+  if ((n & 15) == 0) {
+    unsigned s = 0;
+    for (int i = 0; i < n; i += 16)
+      s += sad16(a + i, b + i);
+    return s;
+  }
   unsigned s = 0;
   for (int i = 0; i < n; i++)
     s += (unsigned)abs((int)a[i] - (int)b[i]);
@@ -706,7 +840,7 @@ static unsigned sad_at(const swenc_t *e, uint32_t mx, uint32_t my, int dx, int d
 
   if (x0 >= 0 && y0 >= 0 && x0 + 16 <= W && y0 + 16 <= H) {
     for (int j = 0; j < 16 && s < best; j++)
-      s += sad(sy + j * 16, e->ref[0] + (size_t)(y0 + j) * W + x0, 16);
+      s += sad16(sy + j * 16, e->ref[0] + (size_t)(y0 + j) * W + x0);
     return s;
   }
   {
@@ -724,10 +858,10 @@ typedef struct {
   mv_t  mv;
 } nb_t;
 
-static nb_t nb(const swenc_t *e, int mx, int my)
+static nb_t nb(const swenc_t *e, int mx, int my, int cur_my)
 {
   nb_t n = { false, -1, { 0, 0 } };
-  if (mx < 0 || my < 0 || mx >= (int)e->mbw)
+  if (mx < 0 || my < 0 || mx >= (int)e->mbw || e->slice_of[my] != e->slice_of[cur_my])
     return n;
   n.avail = true;
   n.ref = e->mb[my * (int)e->mbw + mx].ref;
@@ -742,12 +876,12 @@ static int median3(int a, int b, int c)
 
 static mv_t mv_pred(const swenc_t *e, int mx, int my, mv_t *skip)
 {
-  nb_t a = nb(e, mx - 1, my), b = nb(e, mx, my - 1), c = nb(e, mx + 1, my - 1);
+  nb_t a = nb(e, mx - 1, my, my), b = nb(e, mx, my - 1, my), c = nb(e, mx + 1, my - 1, my);
   mv_t p;
   int  match;
 
   if (!c.avail)
-    c = nb(e, mx - 1, my - 1);
+    c = nb(e, mx - 1, my - 1, my);
   if (!b.avail && !c.avail && a.avail)
     b = c = a;
   match = (a.ref == 0) + (b.ref == 0) + (c.ref == 0);
@@ -756,7 +890,7 @@ static mv_t mv_pred(const swenc_t *e, int mx, int my, mv_t *skip)
   else
     p = (mv_t){ (int16_t)median3(a.mv.x, b.mv.x, c.mv.x), (int16_t)median3(a.mv.y, b.mv.y, c.mv.y) };
   if (skip != NULL) {
-    nb_t sa = nb(e, mx - 1, my), sb = nb(e, mx, my - 1);
+    nb_t sa = nb(e, mx - 1, my, my), sb = nb(e, mx, my - 1, my);
     if (!sa.avail || !sb.avail || (sa.ref == 0 && sa.mv.x == 0 && sa.mv.y == 0) ||
         (sb.ref == 0 && sb.mv.x == 0 && sb.mv.y == 0))
       *skip = (mv_t){ 0, 0 };
@@ -778,7 +912,7 @@ static int nc_luma(const swenc_t *e, int mx, int my, const mbinfo_t *m, int bx, 
     na = e->mb[my * (int)e->mbw + mx - 1].nz[by * 4 + 3];
   if (by > 0)
     nb_ = m->nz[(by - 1) * 4 + bx];
-  else if (my > 0)
+  else if (up_ok(e, (uint32_t)my))
     nb_ = e->mb[(my - 1) * (int)e->mbw + mx].nz[12 + bx];
   return na >= 0 && nb_ >= 0 ? (na + nb_ + 1) >> 1 : na >= 0 ? na : nb_ >= 0 ? nb_ : 0;
 }
@@ -792,7 +926,7 @@ static int nc_chroma(const swenc_t *e, int mx, int my, const mbinfo_t *m, int c,
     na = e->mb[my * (int)e->mbw + mx - 1].nzc[c][by * 2 + 1];
   if (by > 0)
     nb_ = m->nzc[c][bx];
-  else if (my > 0)
+  else if (up_ok(e, (uint32_t)my))
     nb_ = e->mb[(my - 1) * (int)e->mbw + mx].nzc[c][2 + bx];
   return na >= 0 && nb_ >= 0 ? (na + nb_ + 1) >> 1 : na >= 0 ? na : nb_ >= 0 ? nb_ : 0;
 }
@@ -1083,44 +1217,45 @@ static mv_t commonest(const swenc_t *e)
  * neighbours'), without scanning every macroblock of a new picture. */
 #define SCANS 48u
 
-size_t swenc_frame(swenc_t *e, const uint8_t *src, uint32_t stride, bool force_key, uint8_t *out,
-                   size_t out_size, bool *key)
-{
-  bits_t   b;
-  size_t   at = 0, n;
-  bool     idr = force_key || !e->have_last || e->n % e->gop == 0;
-  uint32_t skip = 0;
-  uint8_t  sy[256], su[64], sv[64], py[256], pu[64], pv[64];
-  mv_t     global = idr ? (mv_t){ 0, 0 } : commonest(e);
-  unsigned scans = 0;                      /* axis scans made this frame */
+/* One slice's coding: its header and its rows' macroblocks into sl->b.
+ * Run on the caller's thread for the first slice and on the worker's
+ * for the second; each writes only its own rows of cur, last and mb, and
+ * reads only its own rows of them (up_ok, nb). */
+typedef struct {
+  swenc_t *e;
+  uint32_t row0, row1, skip;
+  unsigned scans;                          /* axis scans made this frame */
+  bool     idr;
+  mv_t     global;
+  bits_t   b[1];
+} slice_t;
 
-  e->src = src;
-  e->stride = stride;
-  if (idr) {
-    e->n = 0;
-    e->frame_num = 0;
-    if ((at = sps_pps(e, out, out_size)) == 0)
-      return 0;
-  }
-  b = (bits_t){ e->rbsp, e->rbsp + e->rbsp_size, 0, 0, false };
-  put_ue(&b, 0);                           /* first_mb_in_slice */
-  put_ue(&b, idr ? 7 : 5);                 /* slice_type: I or P, every slice the same */
-  put_ue(&b, 0);                           /* pic_parameter_set_id */
-  put_bits(&b, e->frame_num & 0xFFFFu, 16);
-  if (idr)
-    put_ue(&b, e->idr_id & 1u);            /* idr_pic_id: two IDRs in a row differ */
+static void encode_slice(slice_t *sl)
+{
+  swenc_t *e = sl->e;
+  bits_t  *b = sl->b;
+  uint8_t  sy[256], su[64], sv[64], py[256], pu[64], pv[64];
+
+  put_ue(b, sl->row0 * e->mbw);            /* first_mb_in_slice */
+  put_ue(b, sl->idr ? 7 : 5);              /* slice_type: I or P, every slice the same */
+  put_ue(b, 0);                            /* pic_parameter_set_id */
+  put_bits(b, e->frame_num & 0xFFFFu, 16);
+  if (sl->idr)
+    put_ue(b, e->idr_id & 1u);             /* idr_pic_id: two IDRs in a row differ */
   else {
-    put_bits(&b, 0, 1);                    /* num_ref_idx_active_override_flag */
-    put_bits(&b, 0, 1);                    /* ref_pic_list_modification_flag_l0 */
+    put_bits(b, 0, 1);                     /* num_ref_idx_active_override_flag */
+    put_bits(b, 0, 1);                     /* ref_pic_list_modification_flag_l0 */
   }
-  if (idr) {
-    put_bits(&b, 0, 1);                    /* no_output_of_prior_pics_flag */
-    put_bits(&b, 0, 1);                    /* long_term_reference_flag */
+  if (sl->idr) {
+    put_bits(b, 0, 1);                     /* no_output_of_prior_pics_flag */
+    put_bits(b, 0, 1);                     /* long_term_reference_flag */
   } else
-    put_bits(&b, 0, 1);                    /* adaptive_ref_pic_marking_mode_flag */
-  put_se(&b, e->qp - 26);                  /* slice_qp_delta */
-  put_ue(&b, 1);                           /* disable_deblocking_filter_idc */
-  for (uint32_t my = 0; my < e->mbh; my++)
+    put_bits(b, 0, 1);                     /* adaptive_ref_pic_marking_mode_flag */
+  put_se(b, e->qp - 26);                   /* slice_qp_delta */
+  put_ue(b, 1);                            /* disable_deblocking_filter_idc */
+  sl->skip = 0;
+  sl->scans = 0;
+  for (uint32_t my = sl->row0; my < sl->row1; my++)
     for (uint32_t mx = 0; mx < e->mbw; mx++) {
       mbinfo_t *m = &e->mb[my * e->mbw + mx];
       mv_t      pskip, mvp, best;
@@ -1128,9 +1263,9 @@ size_t swenc_frame(swenc_t *e, const uint8_t *src, uint32_t stride, bool force_k
       bool      moved;
       res_t     r;
 
-      if (idr) {
+      if (sl->idr) {
         source(e, mx, my, sy, su, sv);
-        put_intra(&b, e, mx, my, false, sy, su, sv);
+        put_intra(b, e, mx, my, false, sy, su, sv);
         keep(e, mx, my);
         continue;
       }
@@ -1153,25 +1288,25 @@ size_t swenc_frame(swenc_t *e, const uint8_t *src, uint32_t stride, bool force_k
         m->ref = 0;
         m->mv = (mv_t){ 0, 0 };
         if (pskip.x == 0 && pskip.y == 0) {
-          skip++;
+          sl->skip++;
           continue;
         }
-        put_ue(&b, skip);
-        skip = 0;
-        put_ue(&b, 0);                     /* P_L0_16x16 */
-        put_se(&b, -mvp.x);
-        put_se(&b, -mvp.y);
-        put_ue(&b, inter_cbp_code[0]);
+        put_ue(b, sl->skip);
+        sl->skip = 0;
+        put_ue(b, 0);                     /* P_L0_16x16 */
+        put_se(b, -mvp.x);
+        put_se(b, -mvp.y);
+        put_ue(b, inter_cbp_code[0]);
         continue;
       }
       source(e, mx, my, sy, su, sv);
       /* The motion: the candidates, then a diamond about the best. */
       {
-        mv_t cand[7] = { { 0, 0 }, pskip, mvp, global, m->mv, { 0, 0 }, { 0, 0 } };
+        mv_t cand[7] = { { 0, 0 }, pskip, mvp, sl->global, m->mv, { 0, 0 }, { 0, 0 } };
         int  nc = 5;
         if (mx > 0)
           cand[nc++] = e->mb[my * e->mbw + mx - 1].mv;
-        if (my > 0)
+        if (up_ok(e, my))
           cand[nc++] = e->mb[(my - 1) * e->mbw + mx].mv;
         best = (mv_t){ 0, 0 };
         bsad = sad_at(e, mx, my, 0, 0, sy, ~0u);
@@ -1189,8 +1324,8 @@ size_t swenc_frame(swenc_t *e, const uint8_t *src, uint32_t stride, bool force_k
         /* Still far off: along each axis, which is how a screen moves
          * (a scroll, a drag along a line); what is found here becomes the
          * next frame's commonest candidate. */
-        if (bsad > 2048u && scans < SCANS)
-          for (int d = (scans++, -RANGE); d <= RANGE; d++) {
+        if (bsad > 2048u && sl->scans < SCANS)
+          for (int d = (sl->scans++, -RANGE); d <= RANGE; d++) {
             unsigned s;
             if (d == 0)
               continue;
@@ -1203,7 +1338,7 @@ size_t swenc_frame(swenc_t *e, const uint8_t *src, uint32_t stride, bool force_k
               best = (mv_t){ (int16_t)(d * 4), 0 };
             }
           }
-        for (int step = 0; step < 16 && bsad > 0; step++) {
+        for (int step = 0; step < e->steps && bsad > 0; step++) {
           static const int8_t dia[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } };
           mv_t was = best;
           for (int i = 0; i < 4; i++) {
@@ -1229,9 +1364,9 @@ size_t swenc_frame(swenc_t *e, const uint8_t *src, uint32_t stride, bool force_k
         (void)choose_intra(e, mx, my, sy, su, sv, ty, tu, tv, &cm, &icost);
       }
       if (icost + 512u < bsad + sad(su, pu, 64) + sad(sv, pv, 64)) {
-        put_ue(&b, skip);
-        skip = 0;
-        put_intra(&b, e, mx, my, true, sy, su, sv);
+        put_ue(b, sl->skip);
+        sl->skip = 0;
+        put_intra(b, e, mx, my, true, sy, su, sv);
         keep(e, mx, my);
         continue;
       }
@@ -1243,24 +1378,169 @@ size_t swenc_frame(swenc_t *e, const uint8_t *src, uint32_t stride, bool force_k
       if (r.cbp_luma == 0 && r.cbp_chroma == 0 && best.x == pskip.x && best.y == pskip.y) {
         memset(m->nz, 0, sizeof m->nz);
         memset(m->nzc, 0, sizeof m->nzc);
-        skip++;
+        sl->skip++;
         continue;
       }
-      put_ue(&b, skip);
-      skip = 0;
-      put_ue(&b, 0);                       /* P_L0_16x16 */
-      put_se(&b, best.x - mvp.x);
-      put_se(&b, best.y - mvp.y);
-      put_ue(&b, inter_cbp_code[r.cbp_luma | r.cbp_chroma << 4]);
+      put_ue(b, sl->skip);
+      sl->skip = 0;
+      put_ue(b, 0);                       /* P_L0_16x16 */
+      put_se(b, best.x - mvp.x);
+      put_se(b, best.y - mvp.y);
+      put_ue(b, inter_cbp_code[r.cbp_luma | r.cbp_chroma << 4]);
       if (r.cbp_luma != 0 || r.cbp_chroma != 0)
-        put_se(&b, 0);                     /* mb_qp_delta */
-      put_residual(&b, e, (int)mx, (int)my, m, &r, false);
+        put_se(b, 0);                     /* mb_qp_delta */
+      put_residual(b, e, (int)mx, (int)my, m, &r, false);
     }
-  if (skip > 0)
-    put_ue(&b, skip);
-  trailing(&b);
-  if (b.over || (n = nal(out + at, out_size - at, 3, idr ? 5 : 1, e->rbsp, (size_t)(b.p - e->rbsp))) == 0)
-    return 0;
+  if (sl->skip > 0)
+    put_ue(b, sl->skip);
+  trailing(b);
+}
+
+/* --- the second slice's thread ----------------------------------------------------- */
+
+#if defined(__aarch64__) && !defined(__linux__)
+#include "osthread.h"
+#define HAVE_OSTHREAD 1
+typedef osmutex_t lock_t;
+typedef oscond_t  cond_t;
+#define LOCK_INIT OSMUTEX_INIT
+#define COND_INIT OSCOND_INIT
+static void lock(lock_t *m) { osmutex_lock(m); }
+static void unlock(lock_t *m) { osmutex_unlock(m); }
+static void wait_on(cond_t *c, lock_t *m) { (void)oscond_wait(c, m, -1); }
+static void wake(cond_t *c) { oscond_broadcast(c); }
+#else
+#include <pthread.h>
+typedef pthread_mutex_t lock_t;
+typedef pthread_cond_t  cond_t;
+#define LOCK_INIT PTHREAD_MUTEX_INITIALIZER
+#define COND_INIT PTHREAD_COND_INITIALIZER
+static void lock(lock_t *m) { pthread_mutex_lock(m); }
+static void unlock(lock_t *m) { pthread_mutex_unlock(m); }
+static void wait_on(cond_t *c, lock_t *m) { pthread_cond_wait(c, m); }
+static void wake(cond_t *c) { pthread_cond_broadcast(c); }
+#endif
+
+struct slice_job {
+  lock_t   m;
+  cond_t   c;
+  slice_t *work;                           /* given to the worker; NULL when done */
+  bool     quit, started;
+#ifdef HAVE_OSTHREAD
+  osthread_t t;
+#else
+  pthread_t  t;
+#endif
+};
+
+static void worker_loop(struct slice_job *j)
+{
+  lock(&j->m);
+  for (;;) {
+    while (j->work == NULL && !j->quit)
+      wait_on(&j->c, &j->m);
+    if (j->quit)
+      break;
+    unlock(&j->m);
+    encode_slice(j->work);
+    lock(&j->m);
+    j->work = NULL;
+    wake(&j->c);
+  }
+  unlock(&j->m);
+}
+
+#ifdef HAVE_OSTHREAD
+static void worker_entry(void *arg) { worker_loop(arg); }
+#else
+static void *worker_entry(void *arg) { worker_loop(arg); return NULL; }
+#endif
+
+static void worker_start(swenc_t *e)
+{
+  struct slice_job *j = calloc(1, sizeof *j);
+
+  if (j == NULL)
+    return;
+  j->m = (lock_t)LOCK_INIT;
+  j->c = (cond_t)COND_INIT;
+#ifdef HAVE_OSTHREAD
+  {
+    osthread_attr_t a = OSTHREAD_ATTR_DEFAULT;
+    a.stack_size = 256 * 1024;
+    a.name = "Recorder encoder";
+    j->started = osthread_create(&j->t, &a, worker_entry, j) == NULL;
+  }
+#else
+  j->started = pthread_create(&j->t, NULL, worker_entry, j) == 0;
+#endif
+  if (!j->started) {
+    free(j);
+    return;
+  }
+  e->job = j;
+}
+
+static void worker_stop(swenc_t *e)
+{
+  struct slice_job *j = e->job;
+
+  if (j == NULL)
+    return;
+  lock(&j->m);
+  j->quit = true;
+  wake(&j->c);
+  unlock(&j->m);
+#ifdef HAVE_OSTHREAD
+  (void)osthread_join(&j->t);
+#else
+  (void)pthread_join(j->t, NULL);
+#endif
+  free(j);
+  e->job = NULL;
+}
+
+size_t swenc_frame(swenc_t *e, const uint8_t *src, uint32_t stride, bool force_key, uint8_t *out,
+                   size_t out_size, bool *key)
+{
+  size_t   at = 0, n = 0;
+  bool     idr = force_key || !e->have_last || e->n % e->gop == 0;
+  mv_t     global = idr ? (mv_t){ 0, 0 } : commonest(e);
+  slice_t  sl[2];
+
+  e->src = src;
+  e->stride = stride;
+  if (idr) {
+    e->n = 0;
+    e->frame_num = 0;
+    if ((at = sps_pps(e, out, out_size)) == 0)
+      return 0;
+  }
+  for (unsigned k = 0; k < e->slices; k++) {
+    sl[k] = (slice_t){ .e = e, .row0 = e->slice_row[k], .row1 = e->slice_row[k + 1], .idr = idr,
+                       .global = global };
+    sl[k].b[0] = (bits_t){ e->sbuf[k], e->sbuf[k] + e->sbuf_size[k], 0, 0, false };
+  }
+  if (e->slices > 1 && e->job != NULL) {
+    lock(&e->job->m);
+    e->job->work = &sl[1];
+    wake(&e->job->c);
+    unlock(&e->job->m);
+    encode_slice(&sl[0]);
+    lock(&e->job->m);
+    while (e->job->work != NULL)
+      wait_on(&e->job->c, &e->job->m);
+    unlock(&e->job->m);
+  } else
+    for (unsigned k = 0; k < e->slices; k++)
+      encode_slice(&sl[k]);
+  for (unsigned k = 0; k < e->slices; k++) {
+    size_t m;
+    if (sl[k].b->over || (m = nal(out + at + n, out_size - at - n, 3, idr ? 5 : 1, e->sbuf[k],
+                                  (size_t)(sl[k].b->p - e->sbuf[k]))) == 0)
+      return 0;
+    n += m;
+  }
   /* This picture is the next one's reference. */
   for (int i = 0; i < 3; i++) {
     uint8_t *t = e->ref[i];
