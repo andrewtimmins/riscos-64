@@ -460,14 +460,31 @@ static void handle(const char *line, size_t len)
   }
 }
 
+/* The two keys and the timestamp, for settling the key's byte order
+ * against what the phone shows (test/live). */
+static void keys_line(void)
+{
+  char a[1024], b[1024];
+
+  for (size_t i = 0; i < link_.my_key_len && i < 500; i++)
+    sprintf(a + i * 2, "%02x", link_.my_key[i]);
+  for (size_t i = 0; i < link_.peer_key_len && i < 500; i++)
+    sprintf(b + i * 2, "%02x", link_.peer_key[i]);
+  a[link_.my_key_len < 500 ? link_.my_key_len * 2 : 1000] = 0;
+  b[link_.peer_key_len < 500 ? link_.peer_key_len * 2 : 1000] = 0;
+  ev("keys ts %lld mine %s theirs %s", (long long)link_.pair_time, a, b);
+}
+
 static void command(char *s)
 {
   char *arg = strchr(s, ' ');
 
   if (arg != NULL)
     *arg++ = 0;
-  if (strcmp(s, "pair") == 0)
+  if (strcmp(s, "pair") == 0) {
     ev("pair-sent %d key %s", kdc_pair_request(&link_, now_s()), link_.key);
+    keys_line();
+  }
   else if (strcmp(s, "accept") == 0 || strcmp(s, "reject") == 0) {
     bool yes = s[0] == 'a';
     if (kdc_pair_answer(&link_, yes) && yes) {
