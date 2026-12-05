@@ -72,15 +72,34 @@ $(OBJ)/sdkinc/searchpanel.h: h/searchpanel
 	@mkdir -p $(OBJ)/sdkinc
 	cp $< $@
 
-$(OBJ)/sdk/%.o: c/% $(OBJ)/sdkinc/fileindex.h $(OBJ)/sdkinc/searchpanel.h $(SDK_LIBC)
+# Configure's Find index (its words for each page), shared with the
+# desktop search's Settings group.
+CONFIGURE := ../../SystemRes/DesktopBoot/Configure
+
+$(OBJ)/sdkinc/%.h: h/%
+	@mkdir -p $(OBJ)/sdkinc
+	cp $< $@
+
+$(OBJ)/sdkinc/pagewords.h: $(CONFIGURE)/h/pagewords
+	@mkdir -p $(OBJ)/sdkinc
+	cp $< $@
+
+SDK_HEADERS := $(OBJ)/sdkinc/fileindex.h $(OBJ)/sdkinc/searchpanel.h $(OBJ)/sdkinc/calc.h \
+               $(OBJ)/sdkinc/recent.h $(OBJ)/sdkinc/pagewords.h $(OBJ)/sdkinc/searchwins.h
+
+$(OBJ)/sdk/%.o: c/% $(SDK_HEADERS) $(SDK_LIBC)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(OBJ)/sdkinc -x c -c -o $@ $<
 
 $(WORK)/IndexerProg: $(OBJ)/sdk/indexer.o $(OBJ)/sdk/search.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/indexer.o $(OBJ)/sdk/search.o
 
-$(WORK)/SearchProg: $(OBJ)/sdk/searchtask.o $(OBJ)/sdk/searchpanel.o $(SDK_LIBC)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/searchtask.o $(OBJ)/sdk/searchpanel.o
+SEARCH_OBJS := $(OBJ)/sdk/searchtask.o $(OBJ)/sdk/searchpanel.o $(OBJ)/sdk/calc.o \
+               $(OBJ)/sdk/recent.o $(OBJ)/sdk/preview.o $(OBJ)/sdk/emoji.o $(OBJ)/sdk/emojidata.o \
+               $(OBJ)/sdk/cliphist.o
+
+$(WORK)/SearchProg: $(SEARCH_OBJS) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(SEARCH_OBJS) -lm
 
 $(WORK)/locateProg: $(OBJ)/sdk/locate.o $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/locate.o
@@ -88,10 +107,28 @@ $(WORK)/locateProg: $(OBJ)/sdk/locate.o $(SDK_LIBC)
 $(WORK)/%,e1f: $(WORK)/%Prog
 	$(CROSS)strip -o $@ $<
 
+# The emoji picker's pictures, Noto Color Emoji's (SIL Open Font Licence
+# 1.1, the build machine's fonts-noto-color-emoji) drawn as sprites by
+# mkemoji, with the licence beside them.
+EMOJI_FONT := /usr/share/fonts/truetype/noto/NotoColorEmoji.ttf
+EMOJI_COPYRIGHT := /usr/share/doc/fonts-noto-color-emoji/copyright
+
+$(WORK)/Emoji,ff9: mkemoji $(EMOJI_FONT)
+	@mkdir -p $(WORK)
+	python3 mkemoji sprites $@
+
+$(WORK)/EmojiLicence,fff: $(EMOJI_COPYRIGHT)
+	@mkdir -p $(WORK)
+	{ echo "The emoji picker's pictures are drawn from Noto Color Emoji,"; \
+	  echo "Copyright 2013-2017 Google Inc., Arjen Nienhuis."; echo; \
+	  sed -n '/This Font Software is licensed/,$$p' $< | sed 's/^ //; s/^\.$$//'; } > $@
+
 RES_NAME  := FileIndex
 RES_FILES :=
 RES_EXTRA := $(WORK)/Indexer,e1f Resources.FileIndex.Indexer \
-             $(WORK)/Search,e1f Resources.FileIndex.Search
+             $(WORK)/Search,e1f Resources.FileIndex.Search \
+             $(WORK)/Emoji,ff9 Resources.FileIndex.Emoji \
+             $(WORK)/EmojiLicence,fff Resources.FileIndex.EmojiLicence
 include $(TOOLS)/mk/resources.mk
 
 all: $(RES_SOURCES)
@@ -112,8 +149,15 @@ $(WORK)/hosttest: test/hosttest.c c/search h/fileindex
 	cc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I$(WORK)/hostinc -o $@ \
 	   test/hosttest.c -x c c/search
 
-test: $(WORK)/hosttest
+$(WORK)/calctest: test/calctest.c c/calc h/calc
+	@mkdir -p $(WORK)/hostinc
+	cp h/calc $(WORK)/hostinc/calc.h
+	cc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I$(WORK)/hostinc -o $@ \
+	   test/calctest.c -x c c/calc -lm
+
+test: $(WORK)/hosttest $(WORK)/calctest
 	$(WORK)/hosttest
+	$(WORK)/calctest
 
 -include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 

@@ -421,7 +421,7 @@ static int  dp_layout_v(const void *m) { return dp_layout(m); }
 static void desktops(void)
 {
   static dp_model_t m;
-  char              text[600];
+  char              text[2400];
 
   load_messages("DeskSetup");
   memset(&m, 0, sizeof m);
@@ -448,6 +448,35 @@ static void desktops(void)
   m.section = DP_SEC_SNAP;
   shot("desks-snap", DP_WIDTH, dp_toolbar_v, dp_layout_v, &m);
   CHECK(showed("Win+Ctrl+Shift+Left or Right") && showed("Snap windows dragged"));
+  /* Notifications (Doc.Plans.Notifications): the section, the command and
+   * the boot file's line. */
+  m.note_have = true;
+  m.now_toasts = m.toasts = true;
+  m.now_pos = m.pos = 0;
+  m.apps = 2;
+  snprintf(m.app[0].name, sizeof m.app[0].name, "Wi-Fi");
+  m.app[0].on = m.app[0].now_on = true;
+  snprintf(m.app[1].name, sizeof m.app[1].name, "Recorder");
+  m.app[1].on = m.app[1].now_on = true;
+  m.app_selected = 1;
+  m.snap = true;
+  m.count = m.now_count;
+  CHECK(!dp_changed(&m) && !dp_note_changed(&m));
+  m.section = DP_SEC_NOTE;
+  shot("desks-notify", DP_WIDTH, dp_toolbar_v, dp_layout_v, &m);
+  CHECK(showed("Show notifications as pop-ups") && showed("Top right") && showed("Recorder") &&
+        showed("Do not disturb") && showed("Turn off"));
+  m.app[1].on = false;
+  m.dnd = true;
+  m.pos = 1;
+  CHECK(dp_note_changed(&m) && dp_changed(&m));
+  dp_note_command(&m, text, sizeof text);
+  CHECK(strcmp(text, "NotifyConfig -toasts on -position br -dnd on -app \"Wi-Fi\" on -app \"Recorder\" off") == 0);
+  dp_boot(&m, text, sizeof text);
+  CHECK(strstr(text, "\nX NotifyConfig -toasts on -position br -dnd on") != NULL);
+  shot("desks-notify-off", DP_WIDTH, dp_toolbar_v, dp_layout_v, &m);
+  CHECK(showed("Turn on"));
+  m.note_have = false;
   m.have = false;
   m.section = DP_SEC_DESKS;
   shot("desks-none", DP_WIDTH, dp_toolbar_v, dp_layout_v, &m);
