@@ -440,9 +440,26 @@ call (X2 points at the ten registers, in and out).
 | On entry | nothing |
 | On exit | registers preserved |
 | Use | Internal. The Translator's own tasks run at EL0 and cannot wake a module worker (OS_Worker 1 is EL1 only); this SWI wakes the worker that writes the translator's log lines to the debug port |
-| Errors | &1E6 "SWI not known" for any other offset in the chunk |
+| Errors | &1E6 "SWI not known" for any offset in the chunk other than 0 and 1 |
 | Re-entrancy | the module is SMP-safe; callable from any thread |
 | Source | `cmhg/TranslatorHdr`; `c/module`, `translator_swi`; `c/host`, `host_log_wake` |
+
+### Translator_Call32 (SWI &81D81)
+
+**New in RiscOS-64.** Lets native code call 32-bit module code by
+address, the way RISC OS 5.30's own modules called each other's entry
+points (PDriverDP calling a PDumper's branch code with `LDMIA R12,{R12,PC}`).
+NetPrinters' older-printer back end uses it to drive 5.30's PDumpers
+(`Doc/Plans/Printing.md` 4.1).
+
+| | |
+|---|---|
+| On entry | R0 = flags, must be 0; R1 = address of 32-bit code in the shared area; R2 = pointer to 13 words: R0 to R12 for the code |
+| On exit | the 13 words hold R0 to R12 as the code returned them; R0 = the N, Z, C and V flags it returned with (bits 28 to 31) |
+| Use | The code runs in SVC mode, as module entry points did on 5.30, with R14 a return trap; it returns with `MOV PC, R14` (or `LDMFD ..., PC`). It holds the 32-bit world's lock while it runs, which it lets go of across its own native SWIs. From a translated task it runs in that task; from native code (any thread that may wait) in the host task, as a filing system entry does (`c/fsthunk`) |
+| Errors | V set on return: R0 pointed at an error block, which is copied and returned. &1E5 "Translator_Call32 is only for 32-bit module code" for an address outside the shared area or not word-aligned; &1E5 "Translator_Call32's flags must be 0"; the host's errors (above) |
+| Re-entrancy | the module is SMP-safe; one native caller at a time is served by the host, others wait |
+| Source | `cmhg/TranslatorHdr`; `c/module`, `translator_swi`; `c/host`, `host_call32`, `call32_run`, REASON_CALL |
 
 ## Related
 

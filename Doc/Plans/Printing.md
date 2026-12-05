@@ -514,6 +514,46 @@ PDriver_SelectJob makes a PDF job in the queue when it closes the file;
 PDriver_EndJob tells the spool the copies and page count first
 (SetJobOptions on the handle: "copies=N", "pdriver-pages=N").
 
+### 4.4 Older printers (P4, built 05/12, tprintold0512)
+
+5.30 printer definitions and PDumpers drive printers that have no IPP. All
+of 5.30's own interfaces are kept, so the printer definitions and PDumpers
+are used as they are:
+- `c/prdefs` is the &FC6 reader;
+- `pdumper:` is the NetPrinters back end;
+- PDumperSupport is in C;
+- Translator_Call32 runs the 32-bit PDumper;
+- `c/usblp` is the USB printer class link;
+- Configure has "Add an older printer...".
+
+The details are in Doc.PRM.3-Desktop.07-Printing, "Older printers".
+
+Licence:
+- 5.30's PDumpers, PDumperSupport, PrinterManager (with the palettes) and
+  !PrintDefs are Apache 2.0 (the ROOL sources' headers).
+- The palettes are in the tree with a NOTICE.
+- The PDumper binaries are not in the tree. The same Apache 2.0 terms would
+  allow them, but they are 32-bit builds. !Boot's copies (HardDisc4
+  `!Printers.PDumpers`) are loaded through the translator.
+
+Proven (05/12):
+- On the build computer, `pdhost` runs 5.30's PDumperLJ, PDumperDM and
+  PDumperE2 for four printers. The output is well-formed, at the
+  definition's resolution and the paper's size.
+- In RPCEmu, 5.30's own PDriverDP, given the same configuration, writes
+  the same PCL prologue and epilogue byte for byte. The ESC/P has the
+  same framing and extent, and the shapes are in the same places within
+  1 dot.
+
+Still to do:
+- Strip type 3 (multi-pass): not reached with 5.30's PDumpers, which offer
+  the single-pass type 5 when 32bpp sprites exist.
+- Proof on a real printer: no USB or parallel printer is at the boards on
+  05/12.
+- Decide whether the PDumper binaries ship. The same Apache 2.0 terms
+  allow it; today they are put in `!Boot.Resources.!PrintDefs.PDumpers` by
+  hand.
+
 ## 5. The print dialogue (P5)
 
 Built 05/12 in !Printers (Sources.Desktop.Printers c.printers, c.qlayout;

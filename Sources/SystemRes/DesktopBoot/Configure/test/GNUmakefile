@@ -24,8 +24,9 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -D_DEFAULT_SOURCE
 
-all: work/screentest work/nettest work/netshots work/pageshots work/mousetest work/boardtest work/kbtest work/archtest work/themetest work/clicktest
+all: work/screentest work/nettest work/netshots work/pageshots work/mousetest work/boardtest work/kbtest work/archtest work/themetest work/clicktest work/oldertest
 	./work/clicktest
+	./work/oldertest '$(PRINTDEFS)'
 	./work/archtest
 	./work/themetest
 	./work/kbtest $(KB_FIRMWARE)
@@ -188,6 +189,21 @@ work/clickinc:
 
 work/clicktest: clicktest.c ../c/configure ../c/uipage ../c/uikit ../h/plugin ../h/uipage ../h/pagewords | work/clickinc
 	$(CC) $(CFLAGS) -Iwork/clickinc -Wno-format-truncation -Wno-restrict -fsanitize=address,undefined -o $@ clicktest.c -x c ../c/uipage -x c ../c/uikit
+
+# The Printers page's "Add an older printer" lists (c.prntsetup) against
+# every definition in !Boot's !PrintDefs: each model offered and read, with
+# all its modes, for all seven of 5.30's PDumpers (oldertest.c).
+NETPRINTERS := ../../../../Networking/NetPrinters
+PRINTDEFS   := ../../HardDisc4/!Boot/Resources/!PrintDefs
+
+work/olderinc:
+	@mkdir -p work/olderinc
+	@ln -sf "$(abspath $(NETPRINTERS))/h/netprint" work/olderinc/netprint.h
+
+work/oldertest: oldertest.c ../c/prntsetup ../c/prntlayout ../c/uikit $(NETPRINTERS)/c/prdefs $(NETPRINTERS)/h/netprint \
+                work/inc/prntpage.h work/inc/printspool.h | work/clickinc work/olderinc
+	$(CC) $(CFLAGS) -Iwork/clickinc -Iwork/olderinc -Wno-format-truncation -fsanitize=address,undefined -o $@ oldertest.c \
+	  -x c ../c/prntlayout -x c ../c/uikit -x c $(NETPRINTERS)/c/prdefs
 
 clean:
 	rm -rf work
