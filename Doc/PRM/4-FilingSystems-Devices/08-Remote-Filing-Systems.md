@@ -9,7 +9,7 @@ POSIX programs all reach them in the same way.
 | CloudFS | `Cloud::<name>`: OneDrive, Google Drive, Dropbox, pCloud, Box, MEGA | 158 | CloudFS_Client &821C0 | `Sources/Networking/CloudFS/` |
 | SFTPFS | `SFTP::<name>`: SSH servers | 157 | SFTP_Client &82180 | `Sources/Networking/SFTPFS/` |
 | WebDAV | `WebDAV::<name>`: http(s)/dav(s) | 155 | WebDAV_Client &820C0 | `Sources/Networking/WebDAV/` |
-| ShareFS client | `ShareFS::<name>` (Acorn ShareFS) | (5.30) | ShareFS_Client &47AC4 | Volume 5 |
+| ShareFS client | `ShareFS::<name>` (Acorn ShareFS) | 99 | ShareFS_Client &47AC4 | Volume 5 |
 | NFS client | `NFS::<name>` | 33 | NFS_Client &410C7 | Volume 5 |
 | SMB client | `SMB::<name>` (SMB 2/3) | 156 | SMB_Client &82140 | Volume 5 |
 
