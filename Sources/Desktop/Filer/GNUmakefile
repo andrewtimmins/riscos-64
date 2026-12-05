@@ -96,7 +96,8 @@ $(SDK_DIR)/riscos64/lib/libjpeg.a: | $(SDK_LIBC)
 TASK_OBJS := $(OBJ)/sdk/filer.o $(OBJ)/sdk/dir.o $(OBJ)/sdk/clicks.o $(OBJ)/sdk/menu.o $(OBJ)/sdk/action.o \
              $(OBJ)/sdk/recache.o \
              $(OBJ)/sdk/keys.o $(OBJ)/sdk/rename.o $(OBJ)/sdk/close.o $(OBJ)/sdk/cpm.o $(OBJ)/sdk/discmenu.o \
-             $(OBJ)/sdk/thumbs.o $(OBJ)/sdk/thumbname.o
+             $(OBJ)/sdk/thumbs.o $(OBJ)/sdk/thumbname.o \
+             $(OBJ)/sdk/bin.o $(OBJ)/sdk/undo.o $(OBJ)/sdk/binwin.o
 
 $(TASK_OBJS) $(THUMB_OBJS): $(PORT_LIBS)
 
@@ -128,8 +129,18 @@ RES_FILES :=
 RES_EXTRA := $(WORK)/Filer,e1f Resources.Filer.Filer \
              $(WORK)/Thumbnailer,e1f Resources.Filer.Thumbnailer \
              Resources/UK/Templates,fec Resources.Filer.Templates \
-             Resources/UK/Messages Resources.Filer.Messages
+             Resources/UK/Messages Resources.Filer.Messages \
+             Bin/!Run,feb Apps.!Bin.!Run \
+             Bin/!Help Apps.!Bin.!Help \
+             $(WORK)/BinSprites,ff9 Apps.!Bin.!Sprites \
+             $(WORK)/BinSprites11,ff9 Apps.!Bin.!Sprites11
 include $(TOOLS)/mk/resources.mk
+
+# The Bin's application (c.binwin): what the pinboard shows, which opens
+# the Bin's window.  Its sprites are drawn by Bin/mkbin.
+$(WORK)/BinSprites,ff9 $(WORK)/BinSprites11,ff9 &: Bin/mkbin
+	@mkdir -p $(WORK)
+	python3 Bin/mkbin $(WORK)/BinSprites,ff9 $(WORK)/BinSprites11,ff9
 
 all: $(RES_SOURCES)
 

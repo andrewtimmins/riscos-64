@@ -36,7 +36,7 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
      $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!BoardSetup/KBFlash,ffa $(OUT)/!ShareSetup/!RunImage,e1f \
      $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!PinSetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f \
-     $(OUT)/!PrntSetup/!RunImage,e1f $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone $(WORK)/App/!Configure/!RunImage,e1f
+     $(OUT)/!PrntSetup/!RunImage,e1f $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(OUT)/!BinSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone $(WORK)/App/!Configure/!RunImage,e1f
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -76,7 +76,8 @@ $(WORK)/inc/themefiles.h: h/themefiles
 # and their own headers.
 UI_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/jobpage.h $(WORK)/inc/firepage.h $(WORK)/inc/deskpage.h \
               $(WORK)/inc/filerpage.h $(WORK)/inc/pinpage.h $(WORK)/inc/themepage.h $(WORK)/inc/sndpage.h \
-              $(WORK)/inc/prntpage.h $(WORK)/inc/printspool.h
+              $(WORK)/inc/prntpage.h $(WORK)/inc/printspool.h \
+              $(WORK)/inc/binpage.h $(WORK)/inc/bin.h
 UI_OBJS    := $(OBJ)/uikit.o $(OBJ)/uipage.o
 
 $(WORK)/inc/uipage.h: h/uipage
@@ -86,6 +87,22 @@ $(WORK)/inc/uipage.h: h/uipage
 $(WORK)/inc/pinpage.h: h/pinpage
 	@mkdir -p $(WORK)/inc
 	cp $< $@
+
+# The Bin page's (h.binpage) and the Bin's own code (Desktop.Filer c.bin,
+# h.bin), shared with the Filer and Filer_Action.
+FILER := ../../../Desktop/Filer
+
+$(WORK)/inc/binpage.h: h/binpage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/bin.h: $(FILER)/h/bin
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/bin.o: $(FILER)/c/bin $(WORK)/inc/bin.h $(SDK_LIBC)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
 $(WORK)/inc/themepage.h: h/themepage
 	@mkdir -p $(WORK)/inc
@@ -208,7 +225,7 @@ $(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/Way
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
 $(WORK)/res/MouseSetup/Templates $(WORK)/res/BoardSetup/Templates \
 $(WORK)/res/ShareSetup/Templates $(WORK)/res/AcctSetup/Templates $(WORK)/res/WineSetup/Templates \
-$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/PrntSetup/Templates $(WORK)/res/DeskSetup/Templates $(WORK)/res/SoundSetup/Templates $(WORK)/res/ConfigApp/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/PrntSetup/Templates $(WORK)/res/DeskSetup/Templates $(WORK)/res/SoundSetup/Templates $(WORK)/res/BinSetup/Templates $(WORK)/res/ConfigApp/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -367,6 +384,10 @@ $(eval $(call page,FilerSetup,filersetup,FilrSetup))
 # and shows the one in use (Andy, 04/12/2026).
 EXTRA_PinSetup := $(OBJ)/pinlayout.o $(UI_OBJS)
 $(eval $(call page,PinSetup,pinsetup,PinSetup))
+# The Bin (c.binsetup, c.binlayout; Desktop.Filer h.bin), its own page
+# (Andy, 05/12/2026), its icon mkicons' co_bin.
+EXTRA_BinSetup := $(OBJ)/binlayout.o $(OBJ)/bin.o $(UI_OBJS)
+$(eval $(call page,BinSetup,binsetup,BinSetup))
 # Theme (c.themesetup, its files c.themefiles, tested here by
 # test.themetest; Doc.Plans.ModernTheme 3.5), published as !ThmeSetup in
 # 5.30 Theme's place on 8.00 as the Windows page takes Windows', with 5.30
@@ -410,7 +431,8 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!ShareSetup/!RunImage,e1f \
                    $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f \
                    $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!PinSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f \
-                   $(OUT)/!PrntSetup/!RunImage,e1f $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f
+                   $(OUT)/!PrntSetup/!RunImage,e1f $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f \
+                   $(OUT)/!BinSetup/!RunImage,e1f
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!ThmeSetup/$$s,ff9" $(OUT)/!ThmeSetup/ || exit 1; done
 	cp $(WORK)/icons/ThemeSetup/Sprites $(OUT)/!ThmeSetup/Sprites,ff9
@@ -438,7 +460,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done
 	cp $(WORK)/icons/DiscManager/Sprites $(OUT)/!DiscSetup/Sprites,ff9
-	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup FireSetup JoySetup JobSetup PrntSetup DeskSetup; do \
+	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup FireSetup JoySetup JobSetup PrntSetup DeskSetup BinSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done

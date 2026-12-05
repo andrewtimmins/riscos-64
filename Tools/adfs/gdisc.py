@@ -49,6 +49,8 @@ ROOT_NODE = 52                 # disc record +52: the root's link node, or 0
 KIND_FILE, KIND_DIR, KIND_SYMLINK, KIND_LINKED, KIND_FIFO, KIND_SOCKET = 0, 1, 2, 3, 4, 5
 ATTR_R, ATTR_W, ATTR_L, ATTR_D, ATTR_PR, ATTR_PW = 1, 2, 4, 8, 16, 32
 FLAG_XATTR = 1                 # entry +62 bit 0: it has extended attributes
+FLAG_BTIME = 2                 # bit 1: a creation time's record after the name (and address)
+BTIME_RECORD = 12              # int64 ns since 1970, CRC-32C over b"Brth" + those 8 bytes
 XATTR_HEAD = 16                # "XAtt", CRC, size, count
 XATTR_MOST = 128 * 1024        # an attribute object's most
 XATTR_NAME_MOST = 255
@@ -1135,6 +1137,14 @@ class Checker(Disc):
             name_at, nlen, flags = struct.unpack_from("<IHH", raw, 56)
             kind = (tw >> 12) & 0xF
             run = nlen + (4 if flags & FLAG_XATTR else 0)
+            if flags & FLAG_BTIME and name_at + run <= names_size:
+                rec = b[heap_at + name_at + run:heap_at + name_at + run + BTIME_RECORD]
+                if (name_at + run + BTIME_RECORD <= names_size and
+                        crc32c(b"Brth" + rec[0:8]) == struct.unpack_from("<I", rec, 8)[0]):
+                    run += BTIME_RECORD
+                else:
+                    self.bad("an entry of %s says it keeps when it was made and its record "
+                             "is not there" % path)
             if name_at + run > names_size or nlen == 0:
                 self.bad("an entry of %s has its name outside the heap" % path)
                 self.unsure.append("an entry of %s cannot be read" % path)
@@ -1148,7 +1158,7 @@ class Checker(Disc):
             last = key
             if tw >> 16:
                 self.bad("%s has reserved type bits set" % where)
-            if flags & ~FLAG_XATTR:
+            if flags & ~(FLAG_XATTR | FLAG_BTIME):
                 self.bad("%s has reserved flag bits set" % where)
             if kind == KIND_LINKED:
                 if length or (tw & 0xFFF) or mode or atts or uid or gid or links or flags:
@@ -1329,6 +1339,17 @@ class Checker(Disc):
                 self.notes.append("%s: the entry %s, which led to an object that had gone, "
                                   "is taken out" % (path, name.decode("utf-8", "replace")))
                 continue
+            if flags & FLAG_BTIME:
+                at = heap_at + name_at + nlen + (4 if flags & FLAG_XATTR else 0)
+                rec = bytes(b[at:at + BTIME_RECORD])
+                if (at + BTIME_RECORD <= heap_at + names_size and
+                        crc32c(b"Brth" + rec[0:8]) == struct.unpack_from("<I", rec, 8)[0]):
+                    btime = rec
+                else:
+                    btime = b""
+                    flags &= ~FLAG_BTIME
+            else:
+                btime = b""
             if i in strip:
                 flags &= ~FLAG_XATTR
                 extra = b""
@@ -1336,7 +1357,7 @@ class Checker(Disc):
                                   "cleared" % (path, name.decode("utf-8", "replace")))
             struct.pack_into("<IHH", raw, 56, len(heap), nlen, flags)
             table += raw
-            heap += name + extra
+            heap += name + extra + btime
             kept += 1
         out = bytearray(size)
         out[0:entries_at] = b[0:entries_at]

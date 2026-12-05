@@ -98,8 +98,11 @@ int main(void)
   }
   flags = (unsigned long)r[0];
   accent = (unsigned long)r[1];
-  /* A Wimp without reason 64 leaves R0 as it was given, 64: not ours. */
-  if (flags & ~3ul) {
+  /* A Wimp without reason 64 leaves R0 as it was given, 64: not ours.
+   * Bits 0 to 2 are the Wimp's (Modern, dark, translucent menus and icon
+   * bar); bit 2 came after this was written, and with it set every
+   * Linux program was told "no answer" and left out of Paper (05/12/2026). */
+  if (flags & ~7ul) {
     fprintf(stderr, "wimptheme: Wimp_ReadSysInfo 64 gave R0 &%lX\n", flags);
     return 1;
   }
