@@ -540,8 +540,9 @@ Still to do:
 - Strip type 3 (multi-pass).
 - Proof on a real printer: no USB or parallel printer is at the boards on
   05/12.
-- Choose a PDumper binary's home on the card (Printers:PDumpers needs
-  !Printers' 5.30 tree, or a copy in !Boot).
+- Decide whether the PDumper binaries ship. The same Apache 2.0 terms
+  allow it; today they are put in `!Boot.Resources.!PrintDefs.PDumpers` by
+  hand.
 
 ## 5. The print dialogue (P5)
 

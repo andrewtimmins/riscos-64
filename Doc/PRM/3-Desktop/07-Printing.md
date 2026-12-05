@@ -239,7 +239,9 @@ with 5.30's own pieces:
 - **PDumpers**: 5.30's 32-bit modules (PDumperLJ, PDumperDM, PDumperE2
   and so on), loaded through the translator. The back end looks for each
   in turn in `Printers:PDumpers.`, `<Printers$Dir>.PDumpers.` and
-  `<PrintDefs$Dir>.PDumpers.`, if it is not loaded already. They register
+  `<PrintDefs$Dir>.PDumpers.`, if it is not loaded already. Our
+  `Printers$Dir` is in ResourceFS, so the place on the card for them is
+  `!Boot.Resources.!PrintDefs.PDumpers`. They register
   with PDriver as before. A back end reads the list with
   `PDriver_MiscOpForDriver` R8 21, R0 `&80000100`.
 - **PDumperSupport** (`&41B00`, `Sources/Printing/PDumperSpt`) is ours, in
