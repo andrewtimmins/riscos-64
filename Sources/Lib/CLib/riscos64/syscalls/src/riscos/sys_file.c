@@ -112,23 +112,73 @@ static void kstat_of(const unsigned char *b, struct kstat *st)
 	st->st_ctime_sec = t[4]; st->st_ctime_nsec = t[5];
 }
 
-static long stat_at(long dirfd, const char *name, struct kstat *st, long flags)
+/* The kernel's 128-byte block for dirfd and name, as fstatat's flags say. */
+static long stat_block(long dirfd, const char *name, unsigned char *block, long flags)
 {
-	unsigned char block[128];
 	char stem[RISCOS_TYPED_STEM];
 	long r[10], e;
 
-	if ((flags & AT_EMPTY_PATH) && name != NULL && *name == 0) {
-		if ((e = descriptor(D_STAT, dirfd, (long)block, 0, NULL)) < 0) return e;
-		kstat_of(block, st);
-		return 0;
-	}
+	if ((flags & AT_EMPTY_PATH) && name != NULL && *name == 0)
+		return descriptor(D_STAT, dirfd, (long)block, 0, NULL);
 	name = __riscos_typed_name(dirfd, name, stem, sizeof stem);   /* "foo,ffb" (sys_types.c) */
 	__riscos_regs(r);
 	r[0] = P_STATAT; r[1] = (long)name; r[2] = (long)block;
 	r[6] = dirfd_of(dirfd); r[7] = flags & AT_SYMLINK_NOFOLLOW;
 	if ((e = call(OS_Path, r)) < 0) return e;
+	return 0;
+}
+
+static long stat_at(long dirfd, const char *name, struct kstat *st, long flags)
+{
+	unsigned char block[128];
+	long e;
+
+	if ((e = stat_block(dirfd, name, block, flags)) < 0) return e;
 	kstat_of(block, st);
+	return 0;
+}
+
+/* statx: the same block, with when the object was made (stx_btime) where
+ * its disc keeps that: the kernel's +108 bit 0, then seconds at +112 and
+ * nanoseconds at +120 (Kernel h.ospath STAT_HAVE; Doc.Plans.CreationTime).
+ * Without it STATX_BTIME is left out of stx_mask, as Linux leaves it for a
+ * filing system that keeps no such time. */
+static long statx_at(long dirfd, const char *name, long flags, struct statx *stx)
+{
+	unsigned char block[128];
+	struct kstat st;
+	uint32_t have;
+	int64_t bt[2];
+	long e;
+
+	if (stx == NULL) return -EFAULT;
+	if (name == NULL) return -EFAULT;
+	if ((e = stat_block(dirfd, name, block, flags)) < 0) return e;
+	kstat_of(block, &st);
+	memset(stx, 0, sizeof *stx);
+	stx->stx_mask = STATX_BASIC_STATS;
+	stx->stx_blksize = st.st_blksize;
+	stx->stx_nlink = st.st_nlink;
+	stx->stx_uid = st.st_uid;
+	stx->stx_gid = st.st_gid;
+	stx->stx_mode = st.st_mode;
+	stx->stx_ino = st.st_ino;
+	stx->stx_size = st.st_size;
+	stx->stx_blocks = st.st_blocks;
+	stx->stx_atime.tv_sec = st.st_atime_sec; stx->stx_atime.tv_nsec = st.st_atime_nsec;
+	stx->stx_mtime.tv_sec = st.st_mtime_sec; stx->stx_mtime.tv_nsec = st.st_mtime_nsec;
+	stx->stx_ctime.tv_sec = st.st_ctime_sec; stx->stx_ctime.tv_nsec = st.st_ctime_nsec;
+	stx->stx_rdev_major = (uint32_t)((st.st_rdev >> 8) & 0xfff) | (uint32_t)((st.st_rdev >> 32) & ~0xfffu);
+	stx->stx_rdev_minor = (uint32_t)(st.st_rdev & 0xff) | (uint32_t)((st.st_rdev >> 12) & ~0xffu);
+	stx->stx_dev_major = (uint32_t)((st.st_dev >> 8) & 0xfff) | (uint32_t)((st.st_dev >> 32) & ~0xfffu);
+	stx->stx_dev_minor = (uint32_t)(st.st_dev & 0xff) | (uint32_t)((st.st_dev >> 12) & ~0xffu);
+	memcpy(&have, block + 108, 4);
+	if (have & 1u) {
+		memcpy(bt, block + 112, sizeof bt);
+		stx->stx_btime.tv_sec = bt[0];
+		stx->stx_btime.tv_nsec = (uint32_t)bt[1];
+		stx->stx_mask |= STATX_BTIME;
+	}
 	return 0;
 }
 
@@ -698,6 +748,8 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		return stat_at(a, "", (struct kstat *)b, AT_EMPTY_PATH);
 	case SYS_newfstatat:
 		return stat_at(a, (const char *)b, (struct kstat *)c, d);
+	case SYS_statx:
+		return statx_at(a, (const char *)b, c, (struct statx *)e);
 	case SYS_openat:
 		return open_at(a, (const char *)b, c, d);
 	case SYS_ftruncate:
