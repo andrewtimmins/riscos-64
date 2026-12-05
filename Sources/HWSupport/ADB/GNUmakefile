@@ -26,7 +26,7 @@ MBEDTLS   := ../../Lib/mbedTLS
 USB       := ../USB
 WORK      := work
 OBJ       := $(WORK)/o
-SOURCES   := module adb adbkey adbtls adbpair spake2 usbglue
+SOURCES   := module adb adbkey adbtls adbpair spake2 usbglue adbmdns adbfind
 OBJECTS   := $(OBJ)/ADBHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
 INCLUDES  := -I$(OBJ) -I$(WORK)/inc -I$(MBEDTLS)/riscos64 -I$(MBEDTLS)/upstream/include \
@@ -34,7 +34,7 @@ INCLUDES  := -I$(OBJ) -I$(WORK)/inc -I$(MBEDTLS)/riscos64 -I$(MBEDTLS)/upstream/
 CFLAGS    := $(PRIVILEGED_CFLAGS) $(INCLUDES)
 
 LIBRARIES := $(MBEDTLS)/$(WORK)/libmbedtls.a $(KERNELLIB)/$(WORK)/libkernellib.a
-HEADERS   := $(OBJ)/ADBHdr.h h/adb h/adbkey h/adbmod h/adbtls h/adbpair h/spake2
+HEADERS   := $(OBJ)/ADBHdr.h h/adb h/adbkey h/adbmod h/adbtls h/adbpair h/spake2 h/adbmdns
 
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:

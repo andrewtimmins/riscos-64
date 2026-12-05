@@ -45,6 +45,7 @@
 
 #include "adb.h"
 #include "adbkey.h"
+#include "adbmdns.h"
 #include "adbpair.h"
 #include "adbtls.h"
 #include "scrcpy.h"
@@ -209,6 +210,47 @@ static int unit(void)
       fclose(f);
     }
     adbkey_free(&k);
+  }
+  /* c.adbmdns: the question, and an answer as Android's responder gives
+   * one (PTR, SRV with its target compressed, A in the additionals) */
+  {
+    uint8_t         q[128], a[512];
+    size_t          n = adbmdns_query(q, sizeof q, 0x1234, ADBMDNS_PAIRING, true), at = 12, srv_rd;
+    adbmdns_found_t f[ADBMDNS_MOST];
+    unsigned        nf;
+    static const char type[] = "\x10_adb-tls-pairing\x04_tcp\x05local";
+    CHECK(n == 12 + 29 + 4 && q[0] == 0x12 && q[1] == 0x34 && q[5] == 1);
+    CHECK(memcmp(q + 12, type, 28) == 0 && q[40] == 0 && q[42] == 12 && q[43] == 0x80 && q[44] == 1);
+    memset(a, 0, sizeof a);
+    a[2] = 0x84;                                    /* response, authoritative */
+    a[7] = 2;                                       /* PTR, SRV */
+    a[11] = 1;                                      /* A */
+    memcpy(a + at, type, 29);                       /* the type's name at 12 */
+    at += 29;
+    a[at + 1] = 12; a[at + 3] = 1; a[at + 7] = 120; /* PTR IN 120 */
+    a[at + 9] = 13;
+    at += 10;
+    a[at++] = 10; memcpy(a + at, "studio-abc", 10); at += 10;
+    a[at++] = 0xC0; a[at++] = 12;                   /* the instance at 51 */
+    a[at++] = 0xC0; a[at++] = 51;                   /* SRV's name */
+    a[at + 1] = 33; a[at + 2] = 0x80; a[at + 3] = 1; a[at + 7] = 120;
+    a[at + 9] = 6 + 14;
+    at += 10;
+    srv_rd = at;
+    a[at + 4] = 37123 >> 8; a[at + 5] = 37123 & 255;
+    at += 6;
+    a[at++] = 11; memcpy(a + at, "Android_xyz", 11); at += 11;
+    a[at++] = 0xC0; a[at++] = 12 + 22;              /* "local" */
+    a[at++] = 0xC0; a[at++] = (uint8_t)(srv_rd + 6);
+    a[at + 1] = 1; a[at + 3] = 1; a[at + 7] = 120; a[at + 9] = 4;
+    at += 10;
+    a[at++] = 192; a[at++] = 168; a[at++] = 0; a[at++] = 42;
+    nf = adbmdns_heard(a, at, 0x0A000001u, ADBMDNS_PAIRING, f, 0);
+    CHECK(nf == 1 && strcmp(f[0].instance, "studio-abc") == 0 && f[0].port == 37123);
+    CHECK(nf == 1 && strcmp(f[0].host, "Android_xyz.local") == 0 && f[0].addr == 0xC0A8002Au);
+    CHECK(adbmdns_heard(a, at, 0x0A000001u, ADBMDNS_CONNECT, f, 0) == 0);   /* not the type asked */
+    a[2] = 0;                                       /* a question is not an answer */
+    CHECK(adbmdns_heard(a, at, 0x0A000001u, ADBMDNS_PAIRING, f, 0) == 0);
   }
   printf("Mirror unit: %d checks, %d failed\n", checks, failed);
   return failed != 0;
