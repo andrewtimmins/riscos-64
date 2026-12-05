@@ -49,7 +49,7 @@ printer status), so a slow printer never holds up the server.
     c.usbipp   IPP over USB (USB-IF IPP USB, class 7/1/4): interfaces found
                through USB_ControlRequest, HTTP on their bulk endpoints
                through USB_Transfer, usb-ipp://USB<n>/ipp/print, scanned
-               every minute.  Not yet proved on a printer.
+               at start and every 5 minutes.  Not yet proved on a printer.
     c.jobs     PrintSpool back ends and their worker.
     c.net      sockets, AcornSSL, the network worker.
 
