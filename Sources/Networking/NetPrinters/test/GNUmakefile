@@ -90,6 +90,11 @@ pdumpers: $(WORK)/pdhost
 	  $(WORK)/stylus.prn iso_a4_210x297mm
 	python3 -I prncheck $(WORK)/stylus.prn $(WORK)/stylus.png | tee $(WORK)/stylus.txt
 	grep -q 'ESC/P2: 360 x 360 dpi' $(WORK)/stylus.txt
+	@# a PDumper that is nowhere: the job fails with an error that says where it belongs
+	@mkdir -p $(WORK)/nodumpers
+	! $(WORK)/pdhost $(WORK)/nodumpers $(PDUMPSPT)/Resources/Palettes '$(PRINTDEFS)/HP/LasJet-4,fc6' 2 files/shapes.pdf \
+	  $(WORK)/none.prn > $(WORK)/none.txt 2>&1
+	grep -q 'needs the printer dumper PDumperLJ, which is not in !Boot.Resources.!PrintDefs.PDumpers' $(WORK)/none.txt
 
 $(WORK)/inc/.made:
 	@mkdir -p $(WORK)/inc
