@@ -51,6 +51,7 @@ headers:
 	$(call link_headers,$(WORK)/inc)
 	$(call link_headers,$(WORK)/inc,App)
 	@ln -sf $(abspath ../../SystemRes/DesktopBoot/Configure/h/uipage) $(WORK)/inc/uipage.h
+	@ln -sf $(abspath ../../SystemRes/DesktopBoot/Configure/h/plugin) $(WORK)/inc/plugin.h
 
 libraries: $(LIBRARIES)
 
@@ -76,12 +77,28 @@ $(OBJ)/%.o: c/% $(HEADERS) | libraries headers
 # Resources), as !Power is (HWSupport.Portable): a program on CLib, its
 # Templates and Classic sprites made by mkapp, carried in ResourceFS as
 # Apps.!PhoneLink and started by *Desktop_PhoneLink.
-$(OBJ)/sdk/%.o: App/c/% h/phonelinkapi App/h/sendpage $(SDK_LIBC) | headers
+# !PhoneLink is made as Configure's pages are: its c.plugin, and the
+# Network page's c.uikit and c.uipage making App c.devlayout's and
+# c.sendlayout's icons (as Desktop.Printers is).  The headers are linked
+# into work/inc by the headers rule.
+CFG       := ../../SystemRes/DesktopBoot/Configure
+APP_HDRS  := $(CFG)/h/plugin $(CFG)/h/uipage App/h/devpage App/h/sendpage
+APP_OBJS  := $(OBJ)/sdk/phonelink.o $(OBJ)/sdk/devlayout.o $(OBJ)/sdk/sendwin.o $(OBJ)/sdk/sendlayout.o \
+             $(OBJ)/sdk/plugin.o $(OBJ)/sdk/uikit.o $(OBJ)/sdk/uipage.o
+
+$(OBJ)/sdk/%.o: App/c/% h/phonelinkapi $(APP_HDRS) $(SDK_LIBC) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/sdk/plugin.o: $(CFG)/c/plugin $(APP_HDRS) $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/sdk/uikit.o: $(CFG)/c/uikit $(APP_HDRS) $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/sdk/uipage.o: $(CFG)/c/uipage $(APP_HDRS) $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-# The Send window (c.sendwin, c.sendlayout) is its own two files.
-APP_OBJS := $(OBJ)/sdk/phonelink.o $(OBJ)/sdk/sendwin.o $(OBJ)/sdk/sendlayout.o
 $(WORK)/PhoneLinkTask: $(APP_OBJS) $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(APP_OBJS)
 
@@ -98,6 +115,7 @@ RES_EXTRA := $(WORK)/PhoneLinkApp,e1f Apps.!PhoneLink.PhoneLinkApp \
              App/Resources/!Run,feb Apps.!PhoneLink.!Run \
              App/Resources/!Boot,feb Apps.!PhoneLink.!Boot \
              App/Resources/!Help Apps.!PhoneLink.!Help \
+             App/Resources/Messages Apps.!PhoneLink.Messages \
              $(WORK)/Sprites,ff9 Apps.!PhoneLink.!Sprites \
              $(WORK)/Sprites,ff9 Apps.!PhoneLink.Sprites \
              $(WORK)/Templates Apps.!PhoneLink.Templates

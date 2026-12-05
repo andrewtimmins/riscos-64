@@ -74,7 +74,7 @@ static void shot(const char *name, const sp_model_t *m)
   CHECK(h > 200 && h < 2000);
   CHECK(icons > 10 && icons < 120);
   CHECK(strstr(texts, m->phone) != NULL);
-  CHECK(strstr(texts, "Close") != NULL && strstr(texts, "Open home folder") != NULL);
+  CHECK(strstr(texts, "Open home folder") != NULL);   /* no Close: the window's close icon */
   printf("sendshots: %s: %d icons, %d high\n", name, icons, h);
 }
 

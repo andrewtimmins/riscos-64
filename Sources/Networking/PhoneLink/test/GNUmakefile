@@ -39,7 +39,10 @@ test: $(WORK)/unit $(WORK)/payloadhost $(WORK)/sendshots
 	./$(WORK)/unit
 	python3 -I phonepeer.py
 	./$(WORK)/sendshots
-	python3 -I shots.py $(WORK)/shots
+	@mkdir -p $(WORK)/plsprites
+	python3 ../App/mkapp $(WORK)/plsprites/Templates $(WORK)/plsprites/Sprites \
+	        $(WORK)/plsprites/preview.png $(WORK)/plsprites > /dev/null
+	SPRITES=$(WORK)/plsprites python3 -I shots.py $(WORK)/shots
 
 $(WORK)/inc/.made:
 	@mkdir -p $(WORK)/inc
