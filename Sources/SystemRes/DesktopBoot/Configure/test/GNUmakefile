@@ -164,8 +164,9 @@ work/clickinc:
 	@ln -sf "$(abspath $(KLIB))/work/inc/swinums_os.h" work/clickinc/swinums_os.h
 	@ln -sf "$(abspath ..)/h/plugin" work/clickinc/plugin.h
 	@ln -sf "$(abspath ..)/h/uipage" work/clickinc/uipage.h
+	@ln -sf "$(abspath ..)/h/pagewords" work/clickinc/pagewords.h
 
-work/clicktest: clicktest.c ../c/configure ../c/uipage ../c/uikit ../h/plugin ../h/uipage | work/clickinc
+work/clicktest: clicktest.c ../c/configure ../c/uipage ../c/uikit ../h/plugin ../h/uipage ../h/pagewords | work/clickinc
 	$(CC) $(CFLAGS) -Iwork/clickinc -Wno-format-truncation -Wno-restrict -fsanitize=address,undefined -o $@ clicktest.c -x c ../c/uipage -x c ../c/uikit
 
 clean:
