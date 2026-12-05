@@ -479,6 +479,39 @@ static void refresh_rows(void)
   shade(devices_window, I_FORGET, selected < 0 || !(rows[selected].flags & 1u));
 }
 
+/* A device that has come into use: a notification (Desktop.Notify,
+ * Notify_Send &82800).  The devices in use the last time are kept by
+ * address; none at the start, so what is already connected is not
+ * announced. */
+static void notify_connections(void)
+{
+  static uint8_t was[ROWS][6];
+  static int     nwas = -1;
+  uint8_t        now[ROWS][6];
+  int            n = 0;
+
+  for (int i = 0; i < ROWS; i++) {
+    bool before = false;
+
+    if (!rows[i].used || (rows[i].flags & 2u) == 0)
+      continue;
+    memcpy(now[n++], rows[i].addr, 6);
+    for (int k = 0; k < nwas; k++)
+      if (memcmp(was[k], rows[i].addr, 6) == 0)
+        before = true;
+    if (!before && nwas >= 0) {
+      char t[100], b[140];
+
+      text("NConn:%0 connected", t, sizeof t, rows[i].name[0] ? rows[i].name : "A device");
+      text("NConnB:%0 is connected over Bluetooth.", b, sizeof b,
+           rows[i].name[0] ? rows[i].name : "A device");
+      (void)_swix(0x82800, _INR(0, 7), 1L, "Bluetooth", t, b, "bt_conn", -1L, 0L, 0L);
+    }
+  }
+  memcpy(was, now, sizeof now);
+  nwas = n;
+}
+
 static void refresh_state(void)
 {
   long  state = 0, kind = 0, number = 0, job = 0;
@@ -495,6 +528,7 @@ static void refresh_state(void)
   for (int i = 0; i < ROWS; i++)
     if (rows[i].used && (rows[i].flags & 2u))
       connected = true;
+  notify_connections();
   {
     const char *want = state != 2 ? "Sbt_off" : connected ? "Sbt_conn" : "Sbt_on";
     if (strcmp(icon_valid, want) != 0) {

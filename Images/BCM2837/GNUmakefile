@@ -136,6 +136,9 @@ PINBOARD := ../../Sources/Desktop/Pinboard
 # with the desktop, and 5.30's Mouse configure page looks for it.
 WINDOWSCROLL := ../../Sources/Desktop/WindowScroll
 DISPLAY  := ../../Sources/Video/UserI/Display
+# Notify (Doc.Plans.Notifications): the desktop's notifications, quick
+# settings and the volume display.
+NOTIFY   := ../../Sources/Desktop/Notify
 DESKTOP  := ../../Sources/Desktop/Desktop
 DEMO     := ../../Sources/Desktop/Demo
 # The Wayland server (Doc.Plans.Wayland), idle until *WaylandServer Start.
@@ -272,7 +275,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(FILER)/$(WORK)/Filer $(FILERSWIS)/$(WORK)/FilerSWIs $(FILEINDEX)/$(WORK)/FileIndex $(FILERACT)/$(WORK)/FilerAct $(RESFILER)/$(WORK)/ResFiler \
             $(SWITCHER)/$(WORK)/Switcher \
             $(PINBOARD)/$(WORK)/Pinboard $(WINDOWSCROLL)/$(WORK)/WindowScroll $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display \
-            $(DESKTOP)/$(WORK)/Desktop \
+            $(NOTIFY)/$(WORK)/Notify $(DESKTOP)/$(WORK)/Desktop \
             $(DEMO)/$(WORK)/WimpDemo $(WAYLAND)/$(WORK)/WaylandServer \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB $(DISPLAYLINK)/$(WORK)/DisplayLink $(CAMERA)/$(WORK)/Camera \
             $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth \
@@ -340,6 +343,7 @@ components:
 	@$(MAKE) -s -C $(WINDOWSCROLL)
 	@$(MAKE) -s -C $(SHELLCLI)
 	@$(MAKE) -s -C $(DISPLAY)
+	@$(MAKE) -s -C $(NOTIFY)
 	@$(MAKE) -s -C $(DESKTOP)
 	@$(MAKE) -s -C $(DEMO)
 	@$(MAKE) -s -C $(WAYLAND)
