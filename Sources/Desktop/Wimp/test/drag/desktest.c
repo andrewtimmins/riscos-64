@@ -233,6 +233,23 @@ int main(void)
     check(!wimp_desk_key_event(0x64, true), "Right without Win is not taken");
   }
 
+  /* Window handles as Wimp_OpenWindow and Wimp_GetWindowState take
+   * them (checkhandle_iconbar): -2 the icon bar, the other icon bar
+   * positions not windows, so a program's "no window yet" -1 is refused
+   * instead of moving the icon bar (05/12/2026: Mirror's Connect window). */
+  {
+    _kernel_oserror *started = wimp_iconbar_start();
+    wimp_win_t      *bar = wimp_iconbar();
+
+    check(started == NULL && bar != NULL && wimp_win_find(-1) == bar,
+          "the icon bar is made; -1 still finds it for Wimp_CreateIcon");
+    check(wimp_win_find_window(-2) == bar, "-2 is the icon bar to Wimp_OpenWindow and GetWindowState");
+    check(wimp_win_find_window(-1) == NULL && wimp_win_find_window(-3) == NULL &&
+          wimp_win_find_window(-8) == NULL, "-1 and -3 to -8 are no window to them");
+    check(wimp_win_find_window(a->handle) == a && wimp_win_find_window(-9) == wimp_win_find(-9),
+          "a window's own handle as before");
+  }
+
   printf("%s\n", failures == 0 ? "desktest: all passed" : "desktest: FAILURES");
   return failures != 0;
 }

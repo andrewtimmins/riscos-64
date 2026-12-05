@@ -37,7 +37,9 @@ static wimp_tools_t tools = {
   .iconbar_height = 132,
 };
 const wimp_tools_t *wimp_tools(void) { return &tools; }
-const wimp_iconbar_def_t *wimp_tools_iconbar(void) { return NULL; }
+/* The Classic icon bar's window, 132 high (desktest makes the icon bar). */
+static wimp_iconbar_def_t iconbar_def = { .visible_y1 = 132, .extent_y1 = 132 };
+const wimp_iconbar_def_t *wimp_tools_iconbar(void) { return &iconbar_def; }
 void *wimp_buffer_get(unsigned bytes) { return calloc(1, bytes ? bytes : 1); }
 void wimp_buffer_free(void *b) { free(b); }
 bool wimp_buffer_holds(const void *b) { (void)b; return true; }
