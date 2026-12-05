@@ -314,12 +314,47 @@ On the Printers page, **Add an older printer...** opens a dialogue:
 **Add** on a found `usb-printer:` printer opens the same dialogue.
 `!Printers` lists these printers with the rest.
 
+### From the command line
+
+    *NetPrinters PDumper <definition> <mode> <PDF> <device> [<media>]
+
+prints a PDF through the back end, without PrintSpool, to a device given as
+in the address (`file:<path>`, `socket://host`, `lpd://host/queue` or
+`usb-printer:USB<n>`). The mode is given as `riscos-mode=` gives it.
+
 ### Limits
 
-- Multi-pass strip type 3 (some 5.30 PDumpers' colour modes) is refused.
+- Multi-pass strip type 3 is refused. A definition only asks for it when
+  its PDumper does not offer the single-pass 24-bit strip (type 5). 5.30's
+  PDumpers offer type 5 whenever the 32bpp sprite mode word `&301680B5` is
+  valid (they ask OS_ReadModeVariable at registration), so they register
+  with strip types `&37` here and type 3 is not reached.
 - For monochrome strips (type 0) a pixel is black when ColourSet's dither
   pattern for its colour has bit 0 set. This is close to 5.30's mono
   output, not identical.
+- StartPage passes R0 = 1, as 5.30's PDriverDP does from DrawPage: each
+  further copy is the page sent again, so PDumperLJ writes `ESC&l1X`.
+
+### Testing
+
+`Sources.Networking.NetPrinters.test`:
+- `gmake prdefs` reads every `&FC6` file in `!PrintDefs` (158 files).
+- `gmake pdumpers` builds `pdhost`, which runs `c/pdumper`, `c/render`,
+  our PDumperSupport and the translator's ARM interpreter on the build
+  computer. It loads 5.30's own PDumper modules (from a 5.30 HardDisc4,
+  `PDUMPERS=`), unsqueezed as the translator does, and answers their SWIs.
+  It prints `files/oldprinter.pdf` for a LaserJet 4 (PCL, 300 dpi, grey),
+  an FX-80 (ESC/P, 60 x 72 dpi), a DeskJet 850C (PCL, 4 planes) and a
+  Stylus Colour (ESC/P2, 360 dpi). `test/prncheck` decodes each stream to
+  an image and checks its resolution and size.
+- `PDHOST_SETDRIVER=<file>` makes `pdhost` write out the SetDriver
+  configuration it gave the PDumper. `files/rpc530-lj4.bas` and
+  `files/rpc530-fx80.bas` give that configuration to RISC OS 5.30's own
+  PDriverDP in RPCEmu and draw `files/shapes.ps`'s shapes. On 05/12 the
+  PCL prologue and epilogue were byte-identical to ours; the FX-80 output
+  had the same ESC/P framing and the same extent (422 x 722 dots); and
+  every shape was in the same place within 1 dot, at the same density
+  within 1%.
 
 ## !Printers and the print dialogue
 
