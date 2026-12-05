@@ -1,0 +1,2149 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* PrintSpool (cmhg.PrintSpoolHdr): the print queue, RiscOS-64's own
+ * (Doc.Plans.Printing 3; the interface is there and in Lib.KernelLib
+ * h.printspool).
+ *
+ * Jobs are kept as documents (PDF, PostScript, PCL, raw or text) on disc,
+ * per person, so that the queue outlives a reboot:
+ *
+ *   <Boot$ChoicesRW>.Printing.Printers           the machine's printers
+ *   <Boot$ChoicesRW>.Printing.Spool.<uid>.<id>   one directory a job:
+ *        Document   the document, Job   its record and options
+ *
+ * SWIs change the queue in memory under one lock and wake the worker
+ * (OS_Worker: a thread of no task, so root), which writes the records,
+ * moves documents, runs the built-in Print to PDF back end (pdf:),
+ * issues Service_PrintSpoolChanged and tells the watchers.  No SWI waits
+ * on a printer: back ends are modules with threads of their own, which
+ * take jobs with PrintSpool_NextJob when their work word is set. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "runtime.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "PrintSpoolHdr.h"
+#include "printspool.h"
+#include "spool.h"
+
+#define GID_WHEEL      10u
+#define MAXPRINTERS    32u
+#define MAXBACKENDS    16u
+#define MAXWATCHERS    8u
+#define KEEP_FINISHED  20u               /* a person's finished jobs kept for reprint */
+#define KEEP_SECONDS   (7 * 24 * 3600)
+#define REQUEUE_CS     3000              /* 30 s */
+#define Wimp_EPollWord 13
+#define Service_PrintSpoolChanged  0x81C50
+#define Service_PrintSpoolStarting 0x81C51
+#define Service_BootChoicesVarsSet 0x810C2
+
+static void *private_word;
+static mtx_t lock;
+static long  worker;
+static volatile uint32_t wakes;
+static volatile bool     stopping;
+
+void ps_lock(void)   { mtx_lock(&lock); }
+void ps_unlock(void) { mtx_unlock(&lock); }
+
+/* --- the state ---------------------------------------------------------------------- */
+
+typedef struct job {
+  struct job *next;
+  ps_job_t    rec;
+  char       *options;               /* the job's own "key=value\n" lines */
+  char        dir[256];              /* its spool directory */
+  char        home[200];             /* the owner's, for pdf: */
+  int         backend;               /* processing by, else -1 */
+  uint32_t    retry_at;              /* centiseconds (OS_ReadMonotonicTime), requeued */
+  bool        dirty;                 /* Job file to be written */
+  bool        gone;                  /* directory to be removed */
+  uint8_t    *pending_doc;           /* document still to be written (from memory) */
+  size_t      pending_len;
+} job_t;
+
+typedef struct {
+  bool     used;
+  ps_printer_t rec;
+  char    *attributes;               /* the back end's report */
+  char    *defaults;                 /* the machine's defaults for it */
+} printer_t;
+
+typedef struct {
+  bool               used;
+  char               name[32];
+  char               schemes[96];
+  char               formats[128];
+  uint32_t           flags;
+  volatile uint32_t *word;           /* RMA */
+} backend_t;
+
+static job_t     *jobs;
+static printer_t  printers[MAXPRINTERS];
+static backend_t  backends[MAXBACKENDS];
+static uint32_t   next_id = 1;
+static bool       loaded;
+static char       root[256];         /* <Boot$ChoicesRW>.Printing, translated */
+static volatile uint32_t *watch_word;
+static int32_t    watchers[MAXWATCHERS];
+static bool       changed;           /* watchers to be told */
+static bool       printers_dirty;
+
+/* the person's current printer, per uid */
+typedef struct { uint32_t uid; char name[32]; } current_t;
+static current_t current[16];
+
+/* changes for the worker to announce */
+typedef struct { uint32_t reason, job; char printer[32]; char keyword[32]; } event_t;
+#define EVENTS 64u
+static event_t events[EVENTS];
+static unsigned nevents;
+
+static _kernel_oserror err;
+
+static char *strdup(const char *s)
+{
+  size_t n = strlen(s) + 1;
+  char  *p = malloc(n);
+
+  if (p != NULL)
+    memcpy(p, s, n);
+  return p;
+}
+
+static _kernel_oserror *fail(unsigned n, const char *fmt, ...)
+{
+  va_list ap;
+
+  err.errnum = (int)n;
+  va_start(ap, fmt);
+  vsnprintf(err.errmess, sizeof err.errmess, fmt, ap);
+  va_end(ap);
+  return &err;
+}
+
+void ps_wake(void)
+{
+  __atomic_add_fetch(&wakes, 1u, __ATOMIC_RELEASE);
+  runtime_futex_wake(&wakes, UINT64_MAX);
+}
+
+static void event(uint32_t reason, uint32_t job, const char *printer, const char *keyword)
+{
+  changed = true;
+  if (nevents == EVENTS)
+    return;
+  event_t *e = &events[nevents++];
+  e->reason = reason;
+  e->job = job;
+  snprintf(e->printer, sizeof e->printer, "%s", printer != NULL ? printer : "");
+  snprintf(e->keyword, sizeof e->keyword, "%s", keyword != NULL ? keyword : "");
+}
+
+static void read_var(const char *name, char *buf, size_t size)
+{
+  long len = 0;
+
+  buf[0] = 0;
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), name, buf, (long)size - 1, 0L, 3L, &len) != NULL)
+    len = 0;
+  if (len < 0 || (size_t)len >= size)
+    len = 0;
+  while (len > 0 && buf[len - 1] == ' ')
+    len--;
+  buf[len] = 0;
+}
+
+static void now_time(uint8_t t[8])
+{
+  memset(t, 0, 8);
+  t[0] = 3;
+  (void)_swix(OS_Word, _INR(0, 1), 14L, (long)(uintptr_t)t);
+}
+
+static uint32_t monotonic(void)
+{
+  long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (uint32_t)t;
+}
+
+/* The caller's effective uid; whether an administrator; its home. */
+uint32_t ps_caller(bool *admin, char *home, size_t home_size)
+{
+  uint32_t ids[6 + 32];
+
+  memset(ids, 0, sizeof ids);
+  *admin = false;
+  if (home != NULL && home_size != 0) {
+    read_var("Users$Home", home, home_size);
+    if (home[0] == 0)
+      snprintf(home, home_size, "%s", "ADFS::HardDisc.$");
+  }
+  if (_swix(OS_Process, _INR(0, 3), 20L, 0L, ids, (long)sizeof ids) != NULL)
+    return 0;
+  *admin = ids[1] == 0 || ids[4] == GID_WHEEL;
+  for (unsigned i = 6; i < sizeof ids / sizeof ids[0]; i++)
+    if (ids[i] == GID_WHEEL)
+      *admin = true;
+  return ids[1];
+}
+
+/* --- options text ------------------------------------------------------------------- */
+
+/* the value of key in "key=value\n" text, copied; false if absent */
+static bool opt_get(const char *text, const char *key, char *out, size_t size)
+{
+  size_t k = strlen(key);
+
+  for (const char *p = text; p != NULL && *p != 0;) {
+    const char *e = p;
+
+    while (*e != 0 && *e != '\n' && *e != '\r')
+      e++;
+    if ((size_t)(e - p) > k && strncmp(p, key, k) == 0 && p[k] == '=') {
+      size_t n = (size_t)(e - p) - k - 1;
+
+      if (n >= size)
+        n = size - 1;
+      memcpy(out, p + k + 1, n);
+      out[n] = 0;
+      return true;
+    }
+    p = *e != 0 ? e + 1 : e;
+  }
+  return false;
+}
+
+/* base with over's keys replaced and added; malloc'd */
+static char *opt_merge(const char *base, const char *over, const char *drop)
+{
+  size_t lb = base != NULL ? strlen(base) : 0, lo = over != NULL ? strlen(over) : 0;
+  char  *out = malloc(lb + lo + 4), *w = out;
+
+  if (out == NULL)
+    return NULL;
+  for (int pass = 0; pass < 2; pass++) {
+    const char *t = pass == 0 ? base : over;
+
+    for (const char *p = t; p != NULL && *p != 0;) {
+      const char *e = p, *eq;
+      bool        keep = true;
+      char        key[64];
+
+      while (*e != 0 && *e != '\n' && *e != '\r')
+        e++;
+      eq = memchr(p, '=', (size_t)(e - p));
+      if (eq == NULL || eq == p || (size_t)(eq - p) >= sizeof key)
+        keep = false;
+      else {
+        memcpy(key, p, (size_t)(eq - p));
+        key[eq - p] = 0;
+        if (pass == 0 && over != NULL) {
+          char tmp[4];
+          if (opt_get(over, key, tmp, sizeof tmp))
+            keep = false;
+        }
+        if (drop != NULL) {
+          size_t kl = strlen(key);
+
+          for (const char *d = drop; *d != 0;) {
+            const char *de = strchr(d, ',');
+            size_t      dl = de != NULL ? (size_t)(de - d) : strlen(d);
+
+            if (dl == kl && strncmp(d, key, kl) == 0)
+              keep = false;
+            d += dl + (de != NULL ? 1 : 0);
+          }
+        }
+      }
+      if (keep) {
+        memcpy(w, p, (size_t)(e - p));
+        w += e - p;
+        *w++ = '\n';
+      }
+      p = *e != 0 ? e + 1 : e;
+    }
+  }
+  *w = 0;
+  return out;
+}
+
+/* --- printers ------------------------------------------------------------------------ */
+
+static printer_t *printer_named(const char *name)
+{
+  for (unsigned i = 0; i < MAXPRINTERS; i++)
+    if (printers[i].used && strcasecmp(printers[i].rec.name, name) == 0)
+      return &printers[i];
+  return NULL;
+}
+
+static printer_t *printer_by_uri(const char *uri)
+{
+  for (unsigned i = 0; i < MAXPRINTERS; i++)
+    if (printers[i].used && strcmp(printers[i].rec.uri, uri) == 0)
+      return &printers[i];
+  return NULL;
+}
+
+static printer_t *default_printer(void)
+{
+  printer_t *first = NULL;
+
+  for (unsigned i = 0; i < MAXPRINTERS; i++)
+    if (printers[i].used && !(printers[i].rec.flags & PS_PRINTER_FOUND)) {
+      if (printers[i].rec.flags & PS_PRINTER_DEFAULT_FLAG)
+        return &printers[i];
+      if (first == NULL)
+        first = &printers[i];
+    }
+  return first;
+}
+
+static printer_t *current_printer(uint32_t uid)
+{
+  for (unsigned i = 0; i < 16; i++)
+    if (current[i].name[0] != 0 && current[i].uid == uid) {
+      printer_t *p = printer_named(current[i].name);
+      if (p != NULL)
+        return p;
+    }
+  return default_printer();
+}
+
+static int backend_for_uri(const char *uri)
+{
+  const char *colon = strchr(uri, ':');
+  size_t      n = colon != NULL ? (size_t)(colon - uri) : strlen(uri);
+
+  for (unsigned i = 0; i < MAXBACKENDS; i++) {
+    if (!backends[i].used)
+      continue;
+    for (const char *s = backends[i].schemes; *s != 0;) {
+      const char *e = strchr(s, ',');
+      size_t      l = e != NULL ? (size_t)(e - s) : strlen(s);
+
+      if (l == n && strncasecmp(s, uri, n) == 0)
+        return (int)i;
+      s += l + (e != NULL ? 1 : 0);
+    }
+  }
+  return -1;
+}
+
+static bool builtin_scheme(const char *uri)
+{
+  return strncmp(uri, "pdf:", 4) == 0;
+}
+
+static void printer_refresh(printer_t *p)
+{
+  int b = backend_for_uri(p->rec.uri);
+
+  p->rec.backend = b >= 0 ? (uint32_t)b + 1 : 0;
+  if (b < 0 && !builtin_scheme(p->rec.uri))
+    p->rec.flags |= PS_PRINTER_NO_BACKEND;
+  else
+    p->rec.flags &= ~PS_PRINTER_NO_BACKEND;
+  p->rec.queued = 0;
+  for (job_t *j = jobs; j != NULL; j = j->next)
+    if (strcasecmp(j->rec.printer, p->rec.name) == 0 && j->rec.state <= PS_JOB_STOPPED &&
+        j->rec.state >= PS_JOB_PENDING)
+      p->rec.queued++;
+}
+
+static printer_t *add_printer(const char *name, const char *uri, const char *model, bool found)
+{
+  for (unsigned i = 0; i < MAXPRINTERS; i++)
+    if (!printers[i].used) {
+      printer_t *p = &printers[i];
+
+      memset(p, 0, sizeof *p);
+      p->used = true;
+      snprintf(p->rec.name, sizeof p->rec.name, "%s", name);
+      snprintf(p->rec.uri, sizeof p->rec.uri, "%s", uri);
+      snprintf(p->rec.model, sizeof p->rec.model, "%s", model != NULL ? model : "");
+      p->rec.state = PS_PRINTER_IDLE;
+      p->rec.flags = PS_PRINTER_ACCEPTING | (found ? PS_PRINTER_FOUND : 0);
+      if (strncmp(uri, "pdf:", 4) == 0)
+        p->rec.flags |= PS_PRINTER_COLOUR;
+      printer_refresh(p);
+      return p;
+    }
+  return NULL;
+}
+
+/* --- files --------------------------------------------------------------------------- */
+
+static bool posix_name(const char *riscos, char *out, size_t size)
+{
+  char       *canonical = malloc(512);
+  const char *colons, *dollar;
+  size_t      n;
+  bool        ok = false;
+
+  if (canonical == NULL)
+    return false;
+  if (_swix(OS_FSControl, _INR(0, 5), 37L, riscos, canonical, 0L, 0L, 512L) == NULL &&
+      (colons = strstr(canonical, "::")) != NULL && (dollar = strstr(colons, ".$")) != NULL) {
+    n = (size_t)snprintf(out, size, "/%.*s/%.*s%s", (int)(colons - canonical), canonical,
+                         (int)(dollar - colons - 2), colons + 2, dollar + 2);
+    if (n < size) {
+      for (char *p = out + (dollar - canonical) - (colons - canonical) + 1; *p != 0; p++)
+        if (*p == '.')
+          *p = '/';
+        else if (*p == '/')
+          *p = '.';
+      ok = true;
+    }
+  }
+  free(canonical);
+  return ok;
+}
+
+static void give(const char *riscos, uint32_t uid)
+{
+  char posix[512];
+
+  if (uid == 0 || !posix_name(riscos, posix, sizeof posix))
+    return;
+  (void)_swix(OS_Path, _INR(0, 3) | _INR(6, 7), 15L, posix, (long)uid, -1L, -1L, 0L);
+}
+
+static void make_dir(const char *path)
+{
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, path, 0L);
+}
+
+static char *load_file(const char *path, size_t *len)
+{
+  long  type = 0, length = 0;
+  char *p;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, path, &type, &length) != NULL ||
+      type != 1 || length < 0)
+    return NULL;
+  if ((p = malloc((size_t)length + 1)) == NULL)
+    return NULL;
+  if (length > 0 && _swix(OS_File, _INR(0, 3), 16L, path, (long)(uintptr_t)p, 0L) != NULL) {
+    free(p);
+    return NULL;
+  }
+  p[length] = 0;
+  if (len != NULL)
+    *len = (size_t)length;
+  return p;
+}
+
+static _kernel_oserror *save_file(const char *path, const void *data, size_t len, unsigned type)
+{
+  return _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, path, (long)type, (long)(uintptr_t)data,
+               (long)(uintptr_t)data + (long)len);
+}
+
+static void remove_tree(const char *dir)
+{
+  (void)_swix(OS_FSControl, _INR(0, 3), 27L, dir, 0L, 0x1L | 0x2L);   /* Wipe, recurse, force */
+}
+
+static void hex5(char *out, const uint8_t t[8])
+{
+  snprintf(out, 11, "%02X%02X%02X%02X%02X", t[4], t[3], t[2], t[1], t[0]);
+}
+
+static void unhex5(const char *s, uint8_t t[8])
+{
+  memset(t, 0, 8);
+  for (int i = 0; i < 5 && s[0] && s[1]; i++, s += 2) {
+    unsigned v = 0;
+
+    for (int k = 0; k < 2; k++) {
+      char c = s[k];
+      v = v * 16 + (unsigned)(c >= 'A' ? (c & 0x5F) - 'A' + 10 : c - '0');
+    }
+    t[4 - i] = (uint8_t)v;
+  }
+}
+
+static void job_save(job_t *j)
+{
+  char  path[300], sub[11], fin[11];
+  char *text;
+  size_t n, cap;
+
+  hex5(sub, j->rec.submitted);
+  hex5(fin, j->rec.finished);
+  cap = 1024 + (j->options != NULL ? strlen(j->options) : 0);
+  if ((text = malloc(cap)) == NULL)
+    return;
+  n = (size_t)snprintf(text, cap,
+      "id=%u\nstate=%u\nflags=%u\nowner=%u\npages=%u\ndone=%u\ncopies=%u\nsize=%u\n"
+      "submitted=%s\nfinished=%s\nformat=%u\nfiletype=%u\nprinter=%s\ntitle=%s\nreason=%s\n"
+      "home=%s\n--\n%s",
+      j->rec.id, j->rec.state, j->rec.flags, j->rec.owner, j->rec.pages, j->rec.pages_done,
+      j->rec.copies, j->rec.size, sub, fin, j->rec.format, j->rec.filetype, j->rec.printer,
+      j->rec.title, j->rec.reason, j->home, j->options != NULL ? j->options : "");
+  snprintf(path, sizeof path, "%s.Job", j->dir);
+  if (save_file(path, text, n, 0xFFF) == NULL)
+    give(path, j->rec.owner);
+  free(text);
+}
+
+static job_t *job_load(const char *dir)
+{
+  char   path[300], v[128];
+  char  *text;
+  job_t *j;
+
+  snprintf(path, sizeof path, "%s.Job", dir);
+  if ((text = load_file(path, NULL)) == NULL)
+    return NULL;
+  if ((j = calloc(1, sizeof *j)) == NULL) {
+    free(text);
+    return NULL;
+  }
+  char *sep = strstr(text, "\n--\n");
+  if (sep != NULL) {
+    *sep = 0;
+    j->options = strdup(sep + 4);
+  }
+#define U(k, f) if (opt_get(text, k, v, sizeof v)) j->rec.f = (uint32_t)strtoul(v, NULL, 10)
+  U("id", id); U("state", state); U("flags", flags); U("owner", owner); U("pages", pages);
+  U("done", pages_done); U("copies", copies); U("size", size); U("format", format);
+  U("filetype", filetype);
+#undef U
+  if (opt_get(text, "submitted", v, sizeof v)) unhex5(v, j->rec.submitted);
+  if (opt_get(text, "finished", v, sizeof v)) unhex5(v, j->rec.finished);
+  (void)opt_get(text, "printer", j->rec.printer, sizeof j->rec.printer);
+  (void)opt_get(text, "title", j->rec.title, sizeof j->rec.title);
+  (void)opt_get(text, "reason", j->rec.reason, sizeof j->rec.reason);
+  (void)opt_get(text, "home", j->home, sizeof j->home);
+  free(text);
+  snprintf(j->dir, sizeof j->dir, "%s", dir);
+  j->backend = -1;
+  if (j->rec.id == 0) {
+    free(j->options);
+    free(j);
+    return NULL;
+  }
+  /* what was being printed when the machine stopped goes back to the
+   * queue, held if pages had come out, so nothing prints twice unasked */
+  if (j->rec.state == PS_JOB_PROCESSING) {
+    j->rec.state = j->rec.pages_done != 0 ? PS_JOB_HELD : PS_JOB_PENDING;
+    j->dirty = true;
+  }
+  return j;
+}
+
+static void printers_save(void)
+{
+  char   path[300];
+  char  *text;
+  size_t n = 0, cap = 4096;
+
+  for (unsigned i = 0; i < MAXPRINTERS; i++)
+    if (printers[i].used && printers[i].defaults != NULL)
+      cap += strlen(printers[i].defaults) * 2;
+  if ((text = malloc(cap)) == NULL)
+    return;
+  n += (size_t)snprintf(text + n, cap - n, "# PrintSpool's printers (Doc.Plans.Printing 2)\n");
+  for (unsigned i = 0; i < MAXPRINTERS; i++) {
+    printer_t *p = &printers[i];
+
+    if (!p->used || (p->rec.flags & PS_PRINTER_FOUND))
+      continue;
+    n += (size_t)snprintf(text + n, cap - n, "printer=%s\nuri=%s\nmodel=%s\ndefault=%u\npaused=%u\n",
+                          p->rec.name, p->rec.uri, p->rec.model,
+                          (p->rec.flags & PS_PRINTER_DEFAULT_FLAG) ? 1u : 0u,
+                          (p->rec.flags & PS_PRINTER_PAUSED) ? 1u : 0u);
+    for (const char *d = p->defaults; d != NULL && *d != 0;) {
+      const char *e = strchr(d, '\n');
+      size_t      l = e != NULL ? (size_t)(e - d) : strlen(d);
+
+      if (l != 0)
+        n += (size_t)snprintf(text + n, cap - n, "opt.%.*s\n", (int)l, d);
+      d += l + (e != NULL ? 1 : 0);
+    }
+    n += (size_t)snprintf(text + n, cap - n, "end\n");
+  }
+  snprintf(path, sizeof path, "%s.Printers", root);
+  (void)save_file(path, text, n, 0xFFF);
+  free(text);
+}
+
+static void printers_load(void)
+{
+  char       path[300];
+  char      *text, *p;
+  printer_t *cur = NULL;
+
+  snprintf(path, sizeof path, "%s.Printers", root);
+  if ((text = load_file(path, NULL)) == NULL) {
+    /* the first start: Print to PDF, the default */
+    printer_t *pdf = add_printer("PDF", "pdf:", "Save as PDF", false);
+
+    if (pdf != NULL)
+      pdf->rec.flags |= PS_PRINTER_DEFAULT_FLAG;
+    printers_dirty = true;
+    return;
+  }
+  for (p = text; *p != 0;) {
+    char *e = strchr(p, '\n');
+
+    if (e != NULL)
+      *e = 0;
+    if (strncmp(p, "printer=", 8) == 0)
+      cur = add_printer(p + 8, "", "", false);
+    else if (cur != NULL && strncmp(p, "uri=", 4) == 0) {
+      snprintf(cur->rec.uri, sizeof cur->rec.uri, "%s", p + 4);
+      if (strncmp(cur->rec.uri, "pdf:", 4) == 0)
+        cur->rec.flags |= PS_PRINTER_COLOUR;
+    } else if (cur != NULL && strncmp(p, "model=", 6) == 0)
+      snprintf(cur->rec.model, sizeof cur->rec.model, "%s", p + 6);
+    else if (cur != NULL && strcmp(p, "default=1") == 0)
+      cur->rec.flags |= PS_PRINTER_DEFAULT_FLAG;
+    else if (cur != NULL && strcmp(p, "paused=1") == 0)
+      cur->rec.flags |= PS_PRINTER_PAUSED;
+    else if (cur != NULL && strncmp(p, "opt.", 4) == 0) {
+      char *m = opt_merge(cur->defaults, p + 4, NULL);
+
+      if (m != NULL) {
+        free(cur->defaults);
+        cur->defaults = m;
+      }
+    } else if (strcmp(p, "end") == 0 && cur != NULL) {
+      printer_refresh(cur);
+      cur = NULL;
+    }
+    if (e == NULL)
+      break;
+    p = e + 1;
+  }
+  free(text);
+}
+
+/* every job directory under Spool.<uid> */
+static void jobs_load(void)
+{
+  char spool[300];
+  char names[1024];
+
+  snprintf(spool, sizeof spool, "%s.Spool", root);
+  make_dir(spool);
+  for (long at = 0; at != -1;) {
+    long n = 0;
+
+    if (_swix(OS_GBPB, _INR(0, 6) | _OUTR(3, 4), 9L, spool, names, 64L, at, (long)sizeof names,
+              "*", &n, &at) != NULL)
+      break;
+    const char *q = names;
+    for (long i = 0; i < n; i++) {
+      char user[300], jobnames[1024];
+
+      snprintf(user, sizeof user, "%s.%s", spool, q);
+      q += strlen(q) + 1;
+      for (long at2 = 0; at2 != -1;) {
+        long m = 0;
+
+        if (_swix(OS_GBPB, _INR(0, 6) | _OUTR(3, 4), 9L, user, jobnames, 64L, at2,
+                  (long)sizeof jobnames, "*", &m, &at2) != NULL)
+          break;
+        const char *jn = jobnames;
+        for (long k = 0; k < m; k++) {
+          char   dir[300];
+          job_t *j;
+
+          snprintf(dir, sizeof dir, "%s.%s", user, jn);
+          jn += strlen(jn) + 1;
+          if ((j = job_load(dir)) != NULL) {
+            job_t **pp = &jobs;
+
+            while (*pp != NULL && (*pp)->rec.id < j->rec.id)
+              pp = &(*pp)->next;
+            j->next = *pp;
+            *pp = j;
+            if (j->rec.id >= next_id)
+              next_id = j->rec.id + 1;
+          }
+        }
+      }
+    }
+  }
+}
+
+/* <Boot$ChoicesRW> is set by the boot sequence after the ROM's modules
+ * have started: the worker tries until it is there. */
+static bool state_load(void)
+{
+  char raw[256];
+
+  read_var("Boot$ChoicesRW", raw, sizeof raw);
+  if (raw[0] == 0)
+    return false;
+  snprintf(root, sizeof root, "%s.Printing", raw);
+  make_dir(root);
+  printers_load();
+  jobs_load();
+  for (unsigned i = 0; i < MAXPRINTERS; i++)
+    if (printers[i].used)
+      printer_refresh(&printers[i]);
+  return true;
+}
+
+/* --- jobs ------------------------------------------------------------------------------ */
+
+static job_t *job_by_id(uint32_t id)
+{
+  for (job_t *j = jobs; j != NULL; j = j->next)
+    if (j->rec.id == id)
+      return j;
+  return NULL;
+}
+
+static bool finished(const job_t *j)
+{
+  return j->rec.state >= PS_JOB_CANCELLED;
+}
+
+static void job_state(job_t *j, uint32_t state, const char *reason)
+{
+  j->rec.state = state;
+  if (reason != NULL)
+    snprintf(j->rec.reason, sizeof j->rec.reason, "%s", reason);
+  if (state >= PS_JOB_CANCELLED)
+    now_time(j->rec.finished);
+  j->dirty = true;
+  event(PS_CHANGE_JOB_STATE, j->rec.id, j->rec.printer, reason);
+  printer_t *p = printer_named(j->rec.printer);
+  if (p != NULL)
+    printer_refresh(p);
+}
+
+static unsigned format_of(const uint8_t *p, size_t n)
+{
+  if (n >= 5 && memcmp(p, "%PDF-", 5) == 0)
+    return PS_FORMAT_PDF;
+  if (n >= 2 && p[0] == '%' && p[1] == '!')
+    return PS_FORMAT_POSTSCRIPT;
+  if (n >= 2 && p[0] == 27 && (p[1] == 'E' || p[1] == '%'))
+    return PS_FORMAT_PCL;
+  for (size_t i = 0; i < n && i < 512; i++)
+    if (p[i] < 9 || (p[i] > 13 && p[i] < 32 && p[i] != 27))
+      return PS_FORMAT_RAW;
+  return PS_FORMAT_TEXT;
+}
+
+static unsigned pdf_pages(const uint8_t *p, size_t n)
+{
+  /* "/Type /Page" not followed by "s": good enough for the queue's count */
+  unsigned c = 0;
+
+  for (size_t i = 0; i + 11 < n; i++)
+    if (p[i] == '/' && memcmp(p + i, "/Type /Page", 11) == 0 && p[i + 11] != 's')
+      c++;
+  return c;
+}
+
+static job_t *job_new(uint32_t owner, const char *home, printer_t *pr, const char *title)
+{
+  job_t *j = calloc(1, sizeof *j);
+
+  if (j == NULL)
+    return NULL;
+  j->rec.id = next_id++;
+  j->rec.state = PS_JOB_PENDING;
+  j->rec.owner = owner;
+  j->rec.copies = 1;
+  j->rec.filetype = 0xFFFFFFFFu;
+  j->rec.flags = PS_JOB_KEPT;
+  now_time(j->rec.submitted);
+  snprintf(j->rec.printer, sizeof j->rec.printer, "%s", pr->rec.name);
+  snprintf(j->rec.title, sizeof j->rec.title, "%s", title != NULL && title[0] ? title : "Untitled");
+  snprintf(j->home, sizeof j->home, "%s", home != NULL ? home : "");
+  snprintf(j->dir, sizeof j->dir, "%s.Spool.%u.%u", root, (unsigned)owner, (unsigned)j->rec.id);
+  j->backend = -1;
+  j->dirty = true;
+  /* at the end of the list */
+  job_t **pp = &jobs;
+  while (*pp != NULL)
+    pp = &(*pp)->next;
+  *pp = j;
+  return j;
+}
+
+static void apply_options(job_t *j, const char *options)
+{
+  char v[32];
+
+  if (options == NULL || *options == 0)
+    return;
+  char *m = opt_merge(j->options, options, "pdriver-pages");
+  if (m != NULL) {
+    free(j->options);
+    j->options = m;
+  }
+  if (opt_get(options, "copies", v, sizeof v))
+    j->rec.copies = (uint32_t)strtoul(v, NULL, 10);
+  if (j->rec.copies == 0)
+    j->rec.copies = 1;
+  if (opt_get(options, "pdriver-pages", v, sizeof v)) {
+    j->rec.pages = (uint32_t)strtoul(v, NULL, 10);
+    j->rec.flags |= PS_JOB_FROM_PDRIVER;
+  }
+  if (opt_get(options, "job-hold-until", v, sizeof v) && strcmp(v, "indefinite") == 0 &&
+      j->rec.state == PS_JOB_PENDING) {
+    j->rec.state = PS_JOB_HELD;
+    j->rec.flags |= PS_JOB_HELD_BY_PERSON;
+  }
+  j->dirty = true;
+}
+
+/* the PrintJob filing system's close (c.fs), lock held */
+_kernel_oserror *ps_new_job_from_memory(uint8_t *data, size_t len, const char *printer,
+                                        const char *options, const char *title, uint32_t owner,
+                                        const char *home, uint32_t *id)
+{
+  printer_t *pr;
+  job_t     *j;
+
+  if (!loaded) {
+    free(data);
+    return fail(ErrorNumber_PrintSpool_SpoolWrite, "The print queue is not ready yet (no Boot$ChoicesRW)");
+  }
+  pr = printer != NULL ? printer_named(printer) : current_printer(owner);
+  if (pr == NULL) {
+    free(data);
+    return fail(ErrorNumber_PrintSpool_NoSuchPrinter, "There is no printer %s", printer != NULL ? printer : "set up");
+  }
+  if ((j = job_new(owner, home, pr, title)) == NULL) {
+    free(data);
+    return fail(0x101, "No room in RMA");
+  }
+  j->rec.format = format_of(data, len);
+  j->rec.size = len > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)len;
+  if (j->rec.format == PS_FORMAT_PDF && j->rec.pages == 0)
+    j->rec.pages = pdf_pages(data, len);
+  apply_options(j, options);
+  j->pending_doc = data;
+  j->pending_len = len;
+  *id = j->rec.id;
+  event(PS_CHANGE_JOB_ADDED, j->rec.id, pr->rec.name, NULL);
+  printer_refresh(pr);
+  ps_wake();
+  return NULL;
+}
+
+/* --- the worker ------------------------------------------------------------------------ */
+
+static void tell_watchers(void)
+{
+  uint32_t block[64];
+
+  if (watch_word == NULL)
+    return;
+  for (unsigned i = 0; i < MAXWATCHERS; i++) {
+    int32_t task = watchers[i];
+
+    if (task == 0 && i != 0)
+      continue;
+    if (__atomic_fetch_or(&watch_word[i], 1u, __ATOMIC_ACQ_REL) != 0 || task == 0)
+      continue;
+    memset(block, 0, sizeof block);
+    block[0] = (uint32_t)(uintptr_t)&watch_word[i];
+    block[1] = 1;
+    if (_swix(Wimp_SendMessage, _INR(0, 2), (long)Wimp_EPollWord, block, (long)task) != NULL)
+      watchers[i] = 0;
+  }
+}
+
+/* Print to PDF, the built-in back end: the document copied to the
+ * directory the URI names after "pdf:", else the owner's Printed
+ * directory in their home. */
+static void run_pdf(job_t *j, printer_t *pr)
+{
+  char dir[300], leaf[64], path[400], doc[300];
+  size_t n = 0;
+
+  if (pr->rec.uri[4] != 0)
+    snprintf(dir, sizeof dir, "%s", pr->rec.uri + 4);
+  else
+    snprintf(dir, sizeof dir, "%s.Printed", j->home[0] ? j->home : "ADFS::HardDisc.$");
+  make_dir(dir);
+  give(dir, j->rec.owner);
+  for (const char *t = j->rec.title; *t != 0 && n < 40; t++) {
+    char c = *t;
+    if (c == '.' || c == ':' || c == '$' || c == '&' || c == '@' || c == '^' || c == '%' ||
+        c == '\\' || c == '#' || c == '*' || c == '"' || c == '|' || c <= ' ')
+      c = '_';
+    leaf[n++] = c;
+  }
+  leaf[n] = 0;
+  if (n == 0)
+    snprintf(leaf, sizeof leaf, "Job%u", (unsigned)j->rec.id);
+  snprintf(doc, sizeof doc, "%s.Document", j->dir);
+  for (unsigned k = 0; k < 100; k++) {
+    long type = 0;
+
+    if (k == 0)
+      snprintf(path, sizeof path, "%s.%s/pdf", dir, leaf);
+    else
+      snprintf(path, sizeof path, "%s.%s-%u/pdf", dir, leaf, k);
+    if (_swix(OS_File, _INR(0, 1) | _OUT(0), 17L, path, &type) != NULL || type == 0)
+      break;
+  }
+  _kernel_oserror *e = _swix(OS_FSControl, _INR(0, 3), 26L, doc, path, 0x2L);  /* Copy, force */
+  ps_lock();
+  if (e != NULL)
+    job_state(j, PS_JOB_ABORTED, e->errmess);
+  else {
+    (void)_swix(OS_File, _INR(0, 2), 18L, path, 0xADFL);
+    give(path, j->rec.owner);
+    j->rec.pages_done = j->rec.pages;
+    snprintf(j->rec.reason, sizeof j->rec.reason, "%s", path);
+    job_state(j, PS_JOB_COMPLETED, NULL);
+    snprintf(j->rec.reason, sizeof j->rec.reason, "Saved as %s", path);
+    event(PS_CHANGE_JOB_STATE, j->rec.id, j->rec.printer, "job-completed");
+  }
+  ps_unlock();
+}
+
+static void housekeeping(void)
+{
+  /* the newest KEEP_FINISHED finished jobs a person, at most 7 days old */
+  uint32_t owners[64];
+  unsigned nowners = 0;
+  uint8_t  t[8];
+  uint64_t now;
+
+  now_time(t);
+  now = (uint64_t)t[0] | (uint64_t)t[1] << 8 | (uint64_t)t[2] << 16 | (uint64_t)t[3] << 24 |
+        (uint64_t)t[4] << 32;
+  for (job_t *j = jobs; j != NULL; j = j->next) {
+    bool seen = false;
+
+    for (unsigned i = 0; i < nowners; i++)
+      seen |= owners[i] == j->rec.owner;
+    if (!seen && nowners < 64)
+      owners[nowners++] = j->rec.owner;
+  }
+  for (unsigned o = 0; o < nowners; o++) {
+    unsigned count = 0;
+
+    for (job_t *j = jobs; j != NULL; j = j->next)
+      if (j->rec.owner == owners[o] && finished(j))
+        count++;
+    for (job_t *j = jobs; j != NULL; j = j->next) {
+      uint64_t f;
+
+      if (j->rec.owner != owners[o] || !finished(j) || j->gone)
+        continue;
+      f = (uint64_t)j->rec.finished[0] | (uint64_t)j->rec.finished[1] << 8 |
+          (uint64_t)j->rec.finished[2] << 16 | (uint64_t)j->rec.finished[3] << 24 |
+          (uint64_t)j->rec.finished[4] << 32;
+      if (count > KEEP_FINISHED || (f != 0 && now > f && now - f > (uint64_t)KEEP_SECONDS * 100)) {
+        j->gone = true;
+        count--;
+      }
+    }
+  }
+}
+
+_kernel_oserror *ps_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *ps_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  while (!__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) {
+    uint32_t seen = __atomic_load_n(&wakes, __ATOMIC_ACQUIRE);
+    event_t  ev[EVENTS];
+    unsigned nev;
+    bool     tell;
+
+    if (!loaded) {
+      ps_lock();
+      if (state_load()) {
+        loaded = true;
+        changed = true;
+      }
+      ps_unlock();
+      if (loaded) {
+        (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_PrintSpoolStarting, 0L);
+      } else {
+        (void)runtime_futex_wait(&wakes, seen, 2000000000ll);
+        continue;
+      }
+    }
+
+    /* documents to write, records to save, directories to remove */
+    for (;;) {
+      job_t   *todo = NULL;
+      uint8_t *doc = NULL;
+      size_t   len = 0;
+      char     dir[256];
+      uint32_t owner = 0;
+
+      ps_lock();
+      for (job_t *j = jobs; j != NULL && todo == NULL; j = j->next)
+        if (j->pending_doc != NULL) {
+          todo = j;
+          doc = j->pending_doc;
+          len = j->pending_len;
+          j->pending_doc = NULL;
+          snprintf(dir, sizeof dir, "%s", j->dir);
+          owner = j->rec.owner;
+        }
+      ps_unlock();
+      if (todo == NULL)
+        break;
+      {
+        char user[300], path[300];
+
+        snprintf(user, sizeof user, "%s.Spool.%u", root, (unsigned)owner);
+        make_dir(user);
+        give(user, owner);
+        make_dir(dir);
+        give(dir, owner);
+        snprintf(path, sizeof path, "%s.Document", dir);
+        if (save_file(path, doc, len, 0xADF) == NULL)
+          give(path, owner);
+        free(doc);
+      }
+    }
+    ps_lock();
+    for (job_t **pp = &jobs; *pp != NULL;) {
+      job_t *j = *pp;
+
+      if (j->gone) {
+        char d[256];
+
+        *pp = j->next;
+        snprintf(d, sizeof d, "%s", j->dir);
+        event(PS_CHANGE_JOB_REMOVED, j->rec.id, j->rec.printer, NULL);
+        free(j->options);
+        free(j->pending_doc);
+        free(j);
+        ps_unlock();
+        remove_tree(d);
+        ps_lock();
+        continue;
+      }
+      if (j->dirty) {
+        j->dirty = false;
+        job_save(j);
+      }
+      pp = &j->next;
+    }
+    if (printers_dirty) {
+      printers_dirty = false;
+      printers_save();
+    }
+
+    /* the built-in back end, and work for the others */
+    {
+      uint32_t now = monotonic();
+      job_t   *pdf = NULL;
+
+      for (job_t *j = jobs; j != NULL; j = j->next) {
+        printer_t *pr;
+        int        b;
+
+        if (j->rec.state != PS_JOB_PENDING || j->pending_doc != NULL)
+          continue;
+        if (j->retry_at != 0 && (int32_t)(now - j->retry_at) < 0)
+          continue;
+        if ((pr = printer_named(j->rec.printer)) == NULL || (pr->rec.flags & PS_PRINTER_PAUSED))
+          continue;
+        if (builtin_scheme(pr->rec.uri) && backend_for_uri(pr->rec.uri) < 0) {
+          if (pdf == NULL) {
+            pdf = j;
+            j->rec.state = PS_JOB_PROCESSING;
+            j->dirty = true;
+          }
+        } else if ((b = backend_for_uri(pr->rec.uri)) >= 0 && backends[b].word != NULL) {
+          __atomic_store_n(backends[b].word, 1u, __ATOMIC_RELEASE);
+          runtime_futex_wake(backends[b].word, UINT64_MAX);
+        }
+      }
+      if (pdf != NULL) {
+        printer_t *pr = printer_named(pdf->rec.printer);
+
+        event(PS_CHANGE_JOB_STATE, pdf->rec.id, pdf->rec.printer, NULL);
+        ps_unlock();
+        run_pdf(pdf, pr);
+        ps_lock();
+        ps_wake();                       /* look again: there may be more */
+      }
+    }
+    housekeeping();
+    nev = nevents;
+    memcpy(ev, events, nev * sizeof ev[0]);
+    nevents = 0;
+    tell = changed;
+    changed = false;
+    ps_unlock();
+
+    for (unsigned i = 0; i < nev; i++)
+      (void)_swix(OS_ServiceCall, _INR(1, 5), (long)Service_PrintSpoolChanged, (long)ev[i].reason,
+                  (long)ev[i].job, ev[i].printer[0] ? ev[i].printer : NULL,
+                  ev[i].keyword[0] ? ev[i].keyword : NULL);
+    if (tell)
+      tell_watchers();
+    (void)runtime_futex_wait(&wakes, seen, 5000000000ll);
+  }
+  return NULL;
+}
+
+/* --- the SWIs -------------------------------------------------------------------------- */
+
+static _kernel_oserror *may_control(const job_t *j)
+{
+  bool     admin;
+  uint32_t uid = ps_caller(&admin, NULL, 0);
+
+  if (admin || uid == j->rec.owner)
+    return NULL;
+  return fail(ErrorNumber_PrintSpool_NotYourJob, "That print job is not yours");
+}
+
+static _kernel_oserror *not_admin(void)
+{
+  return fail(ErrorNumber_PrintSpool_NotAllowed, "Only an administrator can change the printers");
+}
+
+static _kernel_oserror *swi_submit(_kernel_swi_regs *r)
+{
+  const char *path = (const char *)(uintptr_t)r->r[1];
+  const char *pname = (const char *)(uintptr_t)r->r[2];
+  const char *options = (const char *)(uintptr_t)r->r[3];
+  const char *title = (const char *)(uintptr_t)r->r[4];
+  uint32_t    flags = (uint32_t)r->r[0];
+  printer_t  *pr;
+  job_t      *j;
+  bool        admin;
+  char        home[200], leafbuf[96];
+  uint32_t    owner = ps_caller(&admin, home, sizeof home);
+  uint8_t    *data;
+  size_t      len;
+
+  if (path == NULL)
+    return fail(ErrorNumber_PrintSpool_BadOptions, "No document was given");
+  if (!loaded)
+    return fail(ErrorNumber_PrintSpool_SpoolWrite, "The print queue is not ready yet");
+  pr = pname != NULL ? printer_named(pname) : current_printer(owner);
+  if (pr == NULL)
+    return fail(ErrorNumber_PrintSpool_NoSuchPrinter, "There is no printer %s", pname != NULL ? pname : "set up");
+  if (title == NULL) {
+    const char *leaf = strrchr(path, '.');
+    snprintf(leafbuf, sizeof leafbuf, "%s", leaf != NULL ? leaf + 1 : path);
+    title = leafbuf;
+  }
+  /* the document read now, as the caller (it may be theirs only) */
+  if ((data = (uint8_t *)load_file(path, &len)) == NULL)
+    return fail(ErrorNumber_PrintSpool_BadOptions, "The document %s cannot be read", path);
+  if ((j = job_new(owner, home, pr, title)) == NULL) {
+    free(data);
+    return fail(0x101, "No room in RMA");
+  }
+  if (flags & PS_SUBMIT_FILETYPE) {
+    j->rec.format = PS_FORMAT_RISCOS;
+    j->rec.filetype = (uint32_t)r->r[5] & 0xFFFu;
+    j->rec.flags |= PS_JOB_RISCOS_FILE;
+  } else
+    j->rec.format = format_of(data, len);
+  j->rec.size = len > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)len;
+  if (j->rec.format == PS_FORMAT_PDF)
+    j->rec.pages = pdf_pages(data, len);
+  apply_options(j, options);
+  if (flags & PS_SUBMIT_HOLD) {
+    j->rec.state = PS_JOB_HELD;
+    j->rec.flags |= PS_JOB_HELD_BY_PERSON;
+  }
+  j->pending_doc = data;
+  j->pending_len = len;
+  if (flags & PS_SUBMIT_TAKE)
+    (void)_swix(OS_File, _INR(0, 1), 6L, path);
+  event(PS_CHANGE_JOB_ADDED, j->rec.id, pr->rec.name, NULL);
+  printer_refresh(pr);
+  r->r[0] = j->rec.id;
+  ps_wake();
+  return NULL;
+}
+
+static _kernel_oserror *swi_control(_kernel_swi_regs *r)
+{
+  unsigned reason = (unsigned)r->r[0];
+  job_t   *j;
+  _kernel_oserror *e;
+
+  if (reason == PS_CONTROL_PAUSE_PRINTER || reason == PS_CONTROL_RESUME_PRINTER) {
+    bool       admin;
+    printer_t *p = printer_named((const char *)(uintptr_t)r->r[1]);
+
+    (void)ps_caller(&admin, NULL, 0);
+    if (p == NULL)
+      return fail(ErrorNumber_PrintSpool_NoSuchPrinter, "There is no such printer");
+    if (!admin)
+      return not_admin();
+    if (reason == PS_CONTROL_PAUSE_PRINTER)
+      p->rec.flags |= PS_PRINTER_PAUSED;
+    else
+      p->rec.flags &= ~PS_PRINTER_PAUSED;
+    printers_dirty = true;
+    event(PS_CHANGE_PRINTER_STATE, 0, p->rec.name, NULL);
+    ps_wake();
+    return NULL;
+  }
+  if ((j = job_by_id((uint32_t)r->r[1])) == NULL || j->gone)
+    return fail(ErrorNumber_PrintSpool_NoSuchJob, "There is no print job %u", (unsigned)r->r[1]);
+  if ((e = may_control(j)) != NULL)
+    return e;
+  switch (reason) {
+    case PS_CONTROL_PAUSE:
+      if (j->rec.state == PS_JOB_PENDING || j->rec.state == PS_JOB_PROCESSING) {
+        j->rec.flags |= PS_JOB_PAUSED;
+        if (j->rec.state == PS_JOB_PENDING)
+          job_state(j, PS_JOB_STOPPED, "paused");
+      }
+      break;
+    case PS_CONTROL_RESUME:
+      j->rec.flags &= ~PS_JOB_PAUSED;
+      if (j->rec.state == PS_JOB_STOPPED)
+        job_state(j, PS_JOB_PENDING, "");
+      break;
+    case PS_CONTROL_HOLD:
+      if (j->rec.state == PS_JOB_PENDING || j->rec.state == PS_JOB_STOPPED) {
+        j->rec.flags |= PS_JOB_HELD_BY_PERSON;
+        job_state(j, PS_JOB_HELD, "held");
+      }
+      break;
+    case PS_CONTROL_RELEASE:
+      if (j->rec.state == PS_JOB_HELD) {
+        j->rec.flags &= ~PS_JOB_HELD_BY_PERSON;
+        job_state(j, PS_JOB_PENDING, "");
+      }
+      break;
+    case PS_CONTROL_CANCEL:
+      if (!finished(j))
+        job_state(j, PS_JOB_CANCELLED, "cancelled");
+      break;
+    case PS_CONTROL_REPRINT: {
+      printer_t *pr = printer_named(j->rec.printer);
+      job_t     *n;
+      char       from[300], *data;
+      size_t     len;
+
+      if (!finished(j))
+        return fail(ErrorNumber_PrintSpool_BadReason, "That job has not finished");
+      if (pr == NULL && (pr = default_printer()) == NULL)
+        return fail(ErrorNumber_PrintSpool_NoSuchPrinter, "There is no printer");
+      snprintf(from, sizeof from, "%s.Document", j->dir);
+      if ((data = load_file(from, &len)) == NULL)
+        return fail(ErrorNumber_PrintSpool_NoSuchJob, "That job's document has gone");
+      if ((n = job_new(j->rec.owner, j->home, pr, j->rec.title)) == NULL) {
+        free(data);
+        return fail(0x101, "No room in RMA");
+      }
+      n->rec.format = j->rec.format;
+      n->rec.filetype = j->rec.filetype;
+      n->rec.pages = j->rec.pages;
+      n->rec.size = j->rec.size;
+      n->rec.copies = j->rec.copies;
+      n->rec.flags |= j->rec.flags & (PS_JOB_FROM_PDRIVER | PS_JOB_RISCOS_FILE);
+      n->options = j->options != NULL ? strdup(j->options) : NULL;
+      n->pending_doc = (uint8_t *)data;
+      n->pending_len = len;
+      event(PS_CHANGE_JOB_ADDED, n->rec.id, pr->rec.name, NULL);
+      printer_refresh(pr);
+      r->r[0] = n->rec.id;
+      break;
+    }
+    case PS_CONTROL_MOVE: {
+      printer_t *to = printer_named((const char *)(uintptr_t)r->r[2]);
+
+      if (to == NULL)
+        return fail(ErrorNumber_PrintSpool_NoSuchPrinter, "There is no such printer");
+      if (j->rec.state != PS_JOB_PENDING && j->rec.state != PS_JOB_HELD)
+        return fail(ErrorNumber_PrintSpool_BadReason, "Only a waiting job can be moved");
+      printer_t *was = printer_named(j->rec.printer);
+      snprintf(j->rec.printer, sizeof j->rec.printer, "%s", to->rec.name);
+      j->dirty = true;
+      if (was != NULL)
+        printer_refresh(was);
+      printer_refresh(to);
+      event(PS_CHANGE_JOB_STATE, j->rec.id, to->rec.name, NULL);
+      break;
+    }
+    case PS_CONTROL_DELETE:
+      if (!finished(j))
+        return fail(ErrorNumber_PrintSpool_BadReason, "Cancel the job first");
+      j->gone = true;
+      changed = true;
+      break;
+    default:
+      return fail(ErrorNumber_PrintSpool_BadReason, "Unknown PrintSpool_Control reason");
+  }
+  ps_wake();
+  return NULL;
+}
+
+static _kernel_oserror *swi_enumerate_jobs(_kernel_swi_regs *r)
+{
+  uint32_t    flags = (uint32_t)r->r[0];
+  const char *pname = (const char *)(uintptr_t)r->r[1];
+  uint8_t    *buf = (uint8_t *)(uintptr_t)r->r[2];
+  size_t      room = (size_t)r->r[3] / sizeof(ps_job_t);
+  long        start = (long)r->r[4], index = 0, written = 0, next = -1;
+  bool        admin;
+  uint32_t    uid = ps_caller(&admin, NULL, 0);
+
+  /* waiting and printing first, then the finished, each oldest first */
+  for (int pass = 0; pass < 2; pass++)
+    for (job_t *j = jobs; j != NULL; j = j->next) {
+      if (j->gone || finished(j) != (pass == 1))
+        continue;
+      if (pass == 1 && !(flags & PS_ENUM_FINISHED))
+        continue;
+      if (!((flags & PS_ENUM_EVERYONE) && admin) && j->rec.owner != uid)
+        continue;
+      if (pname != NULL && strcasecmp(pname, j->rec.printer) != 0)
+        continue;
+      if (index++ < start)
+        continue;
+      if ((size_t)written == room) {
+        if (next < 0)
+          next = index - 1;
+        continue;
+      }
+      memcpy(buf + written * sizeof(ps_job_t), &j->rec, sizeof(ps_job_t));
+      written++;
+    }
+  r->r[4] = (uint64_t)next;
+  r->r[5] = (uint64_t)written;
+  return NULL;
+}
+
+static _kernel_oserror *swi_job_info(_kernel_swi_regs *r)
+{
+  static char path[300];
+  job_t      *j = job_by_id((uint32_t)r->r[0]);
+  uint8_t    *buf = (uint8_t *)(uintptr_t)r->r[1];
+  size_t      size = (size_t)r->r[2], need = sizeof(ps_job_t);
+  bool        admin;
+  uint32_t    uid = ps_caller(&admin, NULL, 0);
+
+  if (j == NULL || j->gone)
+    return fail(ErrorNumber_PrintSpool_NoSuchJob, "There is no print job %u", (unsigned)r->r[0]);
+  if (!admin && uid != j->rec.owner)
+    return fail(ErrorNumber_PrintSpool_NotYourJob, "That print job is not yours");
+  if (r->r[3] & 1u)
+    need += (j->options != NULL ? strlen(j->options) : 0) + 1;
+  if (size < need) {
+    r->r[2] = need;
+    return fail(ErrorNumber_PrintSpool_BufferSmall, "Buffer too small");
+  }
+  memcpy(buf, &j->rec, sizeof(ps_job_t));
+  if (r->r[3] & 1u)
+    strcpy((char *)buf + sizeof(ps_job_t), j->options != NULL ? j->options : "");
+  snprintf(path, sizeof path, "%s.Document", j->dir);
+  r->r[4] = (uint64_t)(uintptr_t)path;
+  r->r[5] = j->rec.size;
+  return NULL;
+}
+
+static _kernel_oserror *swi_set_job_options(_kernel_swi_regs *r)
+{
+  const char *options = (const char *)(uintptr_t)r->r[2];
+  const char *title = (const char *)(uintptr_t)r->r[3];
+  job_t      *j;
+  _kernel_oserror *e;
+
+  if (!(r->r[0] & PS_OPTIONS_JOBID)) {
+    /* a file open on PrintJob: its job is made when it is closed */
+    if (!fs_options_for_handle((uint32_t)r->r[1], options, title))
+      return fail(ErrorNumber_PrintSpool_NoSuchJob, "That file is not a print job");
+    r->r[0] = 0;
+    return NULL;
+  }
+  if ((j = job_by_id((uint32_t)r->r[1])) == NULL || j->gone)
+    return fail(ErrorNumber_PrintSpool_NoSuchJob, "There is no print job %u", (unsigned)r->r[1]);
+  if ((e = may_control(j)) != NULL)
+    return e;
+  if (j->rec.state != PS_JOB_PENDING && j->rec.state != PS_JOB_HELD)
+    return fail(ErrorNumber_PrintSpool_BadReason, "That job has started");
+  apply_options(j, options);
+  if (title != NULL)
+    snprintf(j->rec.title, sizeof j->rec.title, "%s", title);
+  event(PS_CHANGE_JOB_STATE, j->rec.id, j->rec.printer, NULL);
+  r->r[0] = j->rec.id;
+  ps_wake();
+  return NULL;
+}
+
+static _kernel_oserror *swi_enumerate_printers(_kernel_swi_regs *r)
+{
+  uint8_t *buf = (uint8_t *)(uintptr_t)r->r[1];
+  size_t   room = (size_t)r->r[2] / sizeof(ps_printer_t);
+  long     start = (long)r->r[3], index = 0, written = 0, next = -1;
+
+  for (unsigned i = 0; i < MAXPRINTERS; i++) {
+    printer_t *p = &printers[i];
+
+    if (!p->used || ((p->rec.flags & PS_PRINTER_FOUND) && !(r->r[0] & PS_ENUM_FOUND)))
+      continue;
+    if (index++ < start)
+      continue;
+    if ((size_t)written == room) {
+      if (next < 0)
+        next = index - 1;
+      continue;
+    }
+    printer_refresh(p);
+    memcpy(buf + written * sizeof(ps_printer_t), &p->rec, sizeof(ps_printer_t));
+    written++;
+  }
+  r->r[3] = (uint64_t)next;
+  r->r[4] = (uint64_t)written;
+  return NULL;
+}
+
+static _kernel_oserror *swi_printer_attributes(_kernel_swi_regs *r)
+{
+  const char *name = (const char *)(uintptr_t)r->r[1];
+  printer_t  *p = name != NULL ? printer_named(name) : NULL;
+  const char *text;
+  size_t      n;
+
+  if (p == NULL && name != NULL)
+    p = printer_by_uri(name);
+  if (p == NULL)
+    return fail(ErrorNumber_PrintSpool_NoSuchPrinter, "There is no printer %s", name != NULL ? name : "");
+  text = (r->r[0] & PS_ATTR_DEFAULTS) ? p->defaults : p->attributes;
+  if (text == NULL)
+    text = "";
+  n = strlen(text);
+  r->r[4] = n;
+  if ((size_t)r->r[3] < n + 1) {
+    if (r->r[2] == 0)
+      return NULL;
+    return fail(ErrorNumber_PrintSpool_BufferSmall, "Buffer too small");
+  }
+  memcpy((void *)(uintptr_t)r->r[2], text, n + 1);
+  return NULL;
+}
+
+static _kernel_oserror *swi_set_printer(_kernel_swi_regs *r)
+{
+  unsigned    reason = (unsigned)r->r[0];
+  const char *name = (const char *)(uintptr_t)r->r[1];
+  printer_t  *p = name != NULL ? printer_named(name) : NULL;
+  bool        admin;
+  char        home[200];
+  uint32_t    uid = ps_caller(&admin, home, sizeof home);
+
+  switch (reason) {
+    case PS_PRINTER_ADD: {
+      const char *uri = (const char *)(uintptr_t)r->r[2];
+
+      if (!admin)
+        return not_admin();
+      if (name == NULL || uri == NULL || name[0] == 0)
+        return fail(ErrorNumber_PrintSpool_BadOptions, "A printer needs a name and an address");
+      if (p != NULL && !(p->rec.flags & PS_PRINTER_FOUND))
+        return fail(ErrorNumber_PrintSpool_BadOptions, "There is a printer called %s already", name);
+      if (p == NULL) {
+        printer_t *f = printer_by_uri(uri);           /* a found one, now added */
+
+        if (f != NULL && (f->rec.flags & PS_PRINTER_FOUND)) {
+          p = f;
+          snprintf(p->rec.name, sizeof p->rec.name, "%s", name);
+        } else if ((p = add_printer(name, uri, (const char *)(uintptr_t)r->r[3], false)) == NULL)
+          return fail(ErrorNumber_PrintSpool_BadOptions, "Too many printers");
+      }
+      p->rec.flags &= ~PS_PRINTER_FOUND;
+      if (r->r[3] != 0)
+        snprintf(p->rec.model, sizeof p->rec.model, "%s", (const char *)(uintptr_t)r->r[3]);
+      if (r->r[4] != 0) {
+        free(p->defaults);
+        p->defaults = strdup((const char *)(uintptr_t)r->r[4]);
+      }
+      if (default_printer() == p || default_printer() == NULL)
+        p->rec.flags |= PS_PRINTER_DEFAULT_FLAG;
+      printer_refresh(p);
+      printers_dirty = true;
+      event(PS_CHANGE_PRINTER_ADDED, 0, p->rec.name, NULL);
+      break;
+    }
+    case PS_PRINTER_REMOVE:
+      if (!admin)
+        return not_admin();
+      if (p == NULL)
+        return fail(ErrorNumber_PrintSpool_NoSuchPrinter, "There is no printer %s", name != NULL ? name : "");
+      for (job_t *j = jobs; j != NULL; j = j->next)
+        if (strcasecmp(j->rec.printer, p->rec.name) == 0 && !finished(j) &&
+            j->rec.state != PS_JOB_PROCESSING)
+          job_state(j, PS_JOB_CANCELLED, "printer removed");
+      event(PS_CHANGE_PRINTER_REMOVED, 0, p->rec.name, NULL);
+      free(p->attributes);
+      free(p->defaults);
+      p->used = false;
+      if (default_printer() != NULL)
+        default_printer()->rec.flags |= PS_PRINTER_DEFAULT_FLAG;
+      printers_dirty = true;
+      break;
+    case PS_PRINTER_DEFAULT:
+      if (!admin)
+        return not_admin();
+      if (p == NULL)
+        return fail(ErrorNumber_PrintSpool_NoSuchPrinter, "There is no printer %s", name != NULL ? name : "");
+      for (unsigned i = 0; i < MAXPRINTERS; i++)
+        printers[i].rec.flags &= ~PS_PRINTER_DEFAULT_FLAG;
+      p->rec.flags |= PS_PRINTER_DEFAULT_FLAG;
+      printers_dirty = true;
+      event(PS_CHANGE_DEFAULT, 0, p->rec.name, NULL);
+      break;
+    case PS_PRINTER_DEFAULTS: {
+      if (!admin)
+        return not_admin();
+      if (p == NULL)
+        return fail(ErrorNumber_PrintSpool_NoSuchPrinter, "There is no printer %s", name != NULL ? name : "");
+      char *m = opt_merge(p->defaults, (const char *)(uintptr_t)r->r[2], NULL);
+      if (m != NULL) {
+        free(p->defaults);
+        p->defaults = m;
+      }
+      printers_dirty = true;
+      event(PS_CHANGE_PRINTER_STATE, 0, p->rec.name, NULL);
+      break;
+    }
+    case PS_PRINTER_CURRENT: {
+      unsigned slot = 16;
+
+      if (name != NULL && p == NULL)
+        return fail(ErrorNumber_PrintSpool_NoSuchPrinter, "There is no printer %s", name);
+      for (unsigned i = 0; i < 16 && slot == 16; i++)
+        if (current[i].name[0] != 0 && current[i].uid == uid)
+          slot = i;
+      for (unsigned i = 0; i < 16 && slot == 16; i++)
+        if (current[i].name[0] == 0)
+          slot = i;
+      if (slot < 16) {
+        current[slot].uid = uid;
+        snprintf(current[slot].name, sizeof current[slot].name, "%s", p != NULL ? p->rec.name : "");
+      }
+      event(PS_CHANGE_DEFAULT, 0, p != NULL ? p->rec.name : NULL, NULL);
+      break;
+    }
+    case PS_PRINTER_RENAME: {
+      const char *to = (const char *)(uintptr_t)r->r[2];
+
+      if (!admin)
+        return not_admin();
+      if (p == NULL || to == NULL || to[0] == 0 || printer_named(to) != NULL)
+        return fail(ErrorNumber_PrintSpool_BadOptions, "That printer cannot be renamed so");
+      for (job_t *j = jobs; j != NULL; j = j->next)
+        if (strcasecmp(j->rec.printer, p->rec.name) == 0) {
+          snprintf(j->rec.printer, sizeof j->rec.printer, "%s", to);
+          j->dirty = true;
+        }
+      snprintf(p->rec.name, sizeof p->rec.name, "%s", to);
+      printers_dirty = true;
+      event(PS_CHANGE_PRINTER_STATE, 0, to, NULL);
+      break;
+    }
+    case PS_PRINTER_READ_CURRENT: {
+      printer_t *c = current_printer(uid);
+      static char nm[32];
+
+      snprintf(nm, sizeof nm, "%s", c != NULL ? c->rec.name : "");
+      r->r[1] = (uint64_t)(uintptr_t)nm;
+      return NULL;
+    }
+    case PS_PRINTER_TEST_PAGE: {
+      uint8_t *doc;
+      size_t   len;
+      uint32_t id = 0;
+      _kernel_oserror *e;
+
+      if (p == NULL)
+        return fail(ErrorNumber_PrintSpool_NoSuchPrinter, "There is no printer %s", name != NULL ? name : "");
+      if ((doc = testpage_pdf(p->rec.name, p->rec.uri, &len)) == NULL)
+        return fail(0x101, "No room in RMA");
+      e = ps_new_job_from_memory(doc, len, p->rec.name, NULL, "Test page", uid, home, &id);
+      r->r[0] = id;
+      return e;
+    }
+    default:
+      return fail(ErrorNumber_PrintSpool_BadReason, "Unknown PrintSpool_SetPrinter reason");
+  }
+  ps_wake();
+  return NULL;
+}
+
+static _kernel_oserror *swi_watch(_kernel_swi_regs *r)
+{
+  int32_t task = (int32_t)r->r[1];
+
+  if (watch_word == NULL) {
+    void *p = NULL;
+    _kernel_oserror *e = _swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6L,
+                               (long)(MAXWATCHERS * sizeof(uint32_t)), &p);
+    if (e != NULL)
+      return e;
+    watch_word = p;
+    memset((void *)watch_word, 0, MAXWATCHERS * sizeof(uint32_t));
+  }
+  if (r->r[0] == 0) {
+    unsigned slot = MAXWATCHERS;
+
+    for (unsigned i = 1; i < MAXWATCHERS && slot == MAXWATCHERS; i++)
+      if (watchers[i] == task)
+        slot = i;
+    for (unsigned i = 1; i < MAXWATCHERS && slot == MAXWATCHERS; i++)
+      if (watchers[i] == 0)
+        slot = i;
+    if (task == 0)
+      slot = 0;                          /* a module's: one shared word */
+    r->r[0] = 0;
+    if (slot < MAXWATCHERS) {
+      watch_word[slot] = 1;              /* read at once */
+      watchers[slot] = task;
+      r->r[0] = (uint64_t)(uintptr_t)&watch_word[slot];
+    }
+  } else {
+    for (unsigned i = 1; i < MAXWATCHERS; i++)
+      if (watchers[i] == task)
+        watchers[i] = 0;
+  }
+  return NULL;
+}
+
+/* --- back ends --------------------------------------------------------------------------- */
+
+static backend_t *backend_of(uint64_t h)
+{
+  return h >= 1 && h <= MAXBACKENDS && backends[h - 1].used ? &backends[h - 1] : NULL;
+}
+
+static _kernel_oserror *swi_register_backend(_kernel_swi_regs *r)
+{
+  const char *name = (const char *)(uintptr_t)r->r[1];
+  const char *schemes = (const char *)(uintptr_t)r->r[2];
+  const char *formats = (const char *)(uintptr_t)r->r[3];
+  unsigned    slot = MAXBACKENDS;
+
+  if (name == NULL || schemes == NULL)
+    return fail(ErrorNumber_PrintSpool_BadOptions, "A back end needs a name and its schemes");
+  for (unsigned i = 0; i < MAXBACKENDS && slot == MAXBACKENDS; i++)
+    if (backends[i].used && strcasecmp(backends[i].name, name) == 0)
+      slot = i;
+  for (unsigned i = 0; i < MAXBACKENDS && slot == MAXBACKENDS; i++)
+    if (!backends[i].used)
+      slot = i;
+  if (slot == MAXBACKENDS)
+    return fail(ErrorNumber_PrintSpool_BadOptions, "Too many back ends");
+  backend_t *b = &backends[slot];
+  if (b->word == NULL) {
+    void *p = NULL;
+    _kernel_oserror *e = _swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6L, 16L, &p);
+    if (e != NULL)
+      return e;
+    b->word = p;
+  }
+  b->used = true;
+  b->flags = (uint32_t)r->r[0];
+  snprintf(b->name, sizeof b->name, "%s", name);
+  snprintf(b->schemes, sizeof b->schemes, "%s", schemes);
+  snprintf(b->formats, sizeof b->formats, "%s", formats != NULL ? formats : "application/pdf");
+  *b->word = 1;                          /* look for work at once */
+  for (unsigned i = 0; i < MAXPRINTERS; i++)
+    if (printers[i].used)
+      printer_refresh(&printers[i]);
+  changed = true;
+  r->r[0] = slot + 1;
+  r->r[1] = (uint64_t)(uintptr_t)b->word;
+  ps_wake();
+  return NULL;
+}
+
+static _kernel_oserror *swi_deregister_backend(_kernel_swi_regs *r)
+{
+  backend_t *b = backend_of(r->r[0]);
+  int        idx = (int)r->r[0] - 1;
+
+  if (b == NULL)
+    return NULL;
+  for (job_t *j = jobs; j != NULL; j = j->next)
+    if (j->backend == idx && j->rec.state == PS_JOB_PROCESSING) {
+      j->backend = -1;
+      job_state(j, j->rec.pages_done != 0 ? PS_JOB_HELD : PS_JOB_PENDING, "back end stopped");
+    }
+  b->used = false;                       /* the word stays: a thread may be on it */
+  for (unsigned i = 0; i < MAXPRINTERS; i++)
+    if (printers[i].used)
+      printer_refresh(&printers[i]);
+  changed = true;
+  ps_wake();
+  return NULL;
+}
+
+static bool uri_served_by(const char *uri, int b)
+{
+  return backend_for_uri(uri) == b;
+}
+
+static _kernel_oserror *swi_next_job(_kernel_swi_regs *r)
+{
+  int       b = (int)r->r[0] - 1;
+  uint8_t  *buf = (uint8_t *)(uintptr_t)r->r[1];
+  size_t    size = (size_t)r->r[2];
+  uint32_t  now = monotonic();
+
+  if (backend_of(r->r[0]) == NULL)
+    return fail(ErrorNumber_PrintSpool_NoBackend, "Not a registered back end");
+  r->r[0] = 0;
+  for (job_t *j = jobs; j != NULL; j = j->next) {
+    printer_t *pr;
+    char       path[300], *opts;
+    size_t     need;
+
+    if (j->rec.state != PS_JOB_PENDING || j->pending_doc != NULL || j->rec.format == PS_FORMAT_RISCOS)
+      continue;
+    if (j->retry_at != 0 && (int32_t)(now - j->retry_at) < 0)
+      continue;
+    if ((pr = printer_named(j->rec.printer)) == NULL || (pr->rec.flags & PS_PRINTER_PAUSED) ||
+        !uri_served_by(pr->rec.uri, b))
+      continue;
+    snprintf(path, sizeof path, "%s.Document", j->dir);
+    opts = opt_merge(pr->defaults, j->options,
+                     (j->rec.flags & PS_JOB_FROM_PDRIVER)
+                         ? "pdriver-pages,page-ranges,number-up,booklet,print-scaling"
+                         : "pdriver-pages");
+    need = sizeof(ps_job_t) + strlen(pr->rec.uri) + 1 + strlen(path) + 1 +
+           (opts != NULL ? strlen(opts) : 0) + 1;
+    if (size < need) {
+      free(opts);
+      r->r[2] = need;
+      return fail(ErrorNumber_PrintSpool_BufferSmall, "Buffer too small");
+    }
+    memcpy(buf, &j->rec, sizeof(ps_job_t));
+    size_t at = sizeof(ps_job_t);
+    strcpy((char *)buf + at, pr->rec.uri);
+    at += strlen(pr->rec.uri) + 1;
+    r->r[3] = at;
+    strcpy((char *)buf + at, path);
+    at += strlen(path) + 1;
+    r->r[4] = at;
+    strcpy((char *)buf + at, opts != NULL ? opts : "");
+    free(opts);
+    j->backend = b;
+    j->retry_at = 0;
+    job_state(j, PS_JOB_PROCESSING, "");
+    pr->rec.state = PS_PRINTER_PROCESSING;
+    r->r[0] = j->rec.id;
+    ps_wake();
+    return NULL;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *swi_job_progress(_kernel_swi_regs *r)
+{
+  job_t *j = job_by_id((uint32_t)r->r[1]);
+
+  if (j == NULL || j->backend != (int)r->r[0] - 1)
+    return fail(ErrorNumber_PrintSpool_NoSuchJob, "That job is not this back end's");
+  if (j->rec.state == PS_JOB_CANCELLED)
+    return fail(ErrorNumber_PrintSpool_Cancelled, "Print job cancelled");
+  j->rec.pages_done = (uint32_t)r->r[2];
+  if (r->r[3] != 0) {
+    const char *k = (const char *)(uintptr_t)r->r[3];
+
+    snprintf(j->rec.reason, sizeof j->rec.reason, "%s", k);
+    if (strcmp(k, "none") != 0 && k[0] != 0) {
+      j->rec.flags |= PS_JOB_ATTENTION;
+      event(PS_CHANGE_ATTENTION, j->rec.id, j->rec.printer, k);
+    } else
+      j->rec.flags &= ~PS_JOB_ATTENTION;
+  }
+  j->dirty = true;
+  changed = true;
+  r->r[0] = (j->rec.flags & PS_JOB_PAUSED) ? 1 : 0;
+  ps_wake();
+  return NULL;
+}
+
+static _kernel_oserror *swi_job_done(_kernel_swi_regs *r)
+{
+  job_t *j = job_by_id((uint32_t)r->r[1]);
+  const _kernel_oserror *e = (const _kernel_oserror *)(uintptr_t)r->r[2];
+  printer_t *pr;
+
+  if (j == NULL || j->backend != (int)r->r[0] - 1)
+    return fail(ErrorNumber_PrintSpool_NoSuchJob, "That job is not this back end's");
+  j->backend = -1;
+  j->rec.flags &= ~PS_JOB_ATTENTION;
+  if ((pr = printer_named(j->rec.printer)) != NULL)
+    pr->rec.state = PS_PRINTER_IDLE;
+  if (j->rec.state == PS_JOB_CANCELLED) {
+    /* stays cancelled */
+  } else if (r->r[3] & PS_DONE_REQUEUE) {
+    j->retry_at = monotonic() + REQUEUE_CS;
+    if (j->retry_at == 0)
+      j->retry_at = 1;
+    job_state(j, (j->rec.flags & PS_JOB_PAUSED) ? PS_JOB_STOPPED : PS_JOB_PENDING,
+              e != NULL ? e->errmess : "waiting for the printer");
+  } else if (e != NULL)
+    job_state(j, PS_JOB_ABORTED, e->errmess);
+  else {
+    job_state(j, PS_JOB_COMPLETED, "");
+    event(PS_CHANGE_JOB_STATE, j->rec.id, j->rec.printer, "job-completed");
+  }
+  ps_wake();
+  return NULL;
+}
+
+static _kernel_oserror *swi_printer_found(_kernel_swi_regs *r)
+{
+  const char *uri = (const char *)(uintptr_t)r->r[2];
+  const char *name = (const char *)(uintptr_t)r->r[3];
+  const char *model = (const char *)(uintptr_t)r->r[4];
+  const char *attrs = (const char *)(uintptr_t)r->r[5];
+  printer_t  *p;
+
+  if (backend_of(r->r[0]) == NULL)
+    return fail(ErrorNumber_PrintSpool_NoBackend, "Not a registered back end");
+  if (uri == NULL)
+    return NULL;
+  p = printer_by_uri(uri);
+  if (r->r[1] & PS_FOUND_LOST) {
+    if (p != NULL && (p->rec.flags & PS_PRINTER_FOUND)) {
+      event(PS_CHANGE_PRINTER_REMOVED, 0, p->rec.name, NULL);
+      free(p->attributes);
+      free(p->defaults);
+      p->used = false;
+    } else if (p != NULL) {
+      p->rec.state = PS_PRINTER_STOPPED;
+      snprintf(p->rec.reason, sizeof p->rec.reason, "offline-report");
+      event(PS_CHANGE_PRINTER_STATE, 0, p->rec.name, "offline-report");
+    }
+    ps_wake();
+    return NULL;
+  }
+  if (p == NULL) {
+    char nm[32];
+
+    snprintf(nm, sizeof nm, "%s", name != NULL && name[0] ? name : "Printer");
+    for (unsigned k = 2; printer_named(nm) != NULL && k < 100; k++)
+      snprintf(nm, sizeof nm, "%.28s %u", name != NULL && name[0] ? name : "Printer", k);
+    if ((p = add_printer(nm, uri, model, true)) == NULL)
+      return NULL;
+    event(PS_CHANGE_PRINTER_ADDED, 0, p->rec.name, NULL);
+  } else if (p->rec.state == PS_PRINTER_STOPPED && strcmp(p->rec.reason, "offline-report") == 0) {
+    p->rec.state = PS_PRINTER_IDLE;
+    p->rec.reason[0] = 0;
+  }
+  if (model != NULL && model[0] != 0)
+    snprintf(p->rec.model, sizeof p->rec.model, "%s", model);
+  if (attrs != NULL) {
+    char *m = opt_merge(p->attributes, attrs, NULL);
+    if (m != NULL) {
+      free(p->attributes);
+      p->attributes = m;
+    }
+  }
+  changed = true;
+  ps_wake();
+  return NULL;
+}
+
+static _kernel_oserror *swi_printer_status(_kernel_swi_regs *r)
+{
+  const char *uri = (const char *)(uintptr_t)r->r[1];
+  const char *attrs = (const char *)(uintptr_t)r->r[2];
+  printer_t  *p;
+  char        v[64], lv[256], lowv[256], names[256];
+
+  if (backend_of(r->r[0]) == NULL)
+    return fail(ErrorNumber_PrintSpool_NoBackend, "Not a registered back end");
+  if (uri == NULL || attrs == NULL || (p = printer_by_uri(uri)) == NULL)
+    return NULL;
+  char *m = opt_merge(p->attributes, attrs, NULL);
+  if (m != NULL) {
+    free(p->attributes);
+    p->attributes = m;
+  }
+  if (opt_get(attrs, "printer-state", v, sizeof v)) {
+    uint32_t s = (uint32_t)strtoul(v, NULL, 10);
+    if (s >= 3 && s <= 5)
+      p->rec.state = s;
+  }
+  if (opt_get(attrs, "printer-state-reasons", v, sizeof v)) {
+    char *comma = strchr(v, ',');
+    if (comma != NULL)
+      *comma = 0;
+    if (strcmp(p->rec.reason, v) != 0) {
+      snprintf(p->rec.reason, sizeof p->rec.reason, "%s", v);
+      if (strcmp(v, "none") != 0 && v[0] != 0)
+        event(PS_CHANGE_ATTENTION, 0, p->rec.name, v);
+    }
+  }
+  if (opt_get(attrs, "print-color-mode-supported", v, sizeof v) && strstr(v, "color") != NULL)
+    p->rec.flags |= PS_PRINTER_COLOUR;
+  if (opt_get(attrs, "sides-supported", v, sizeof v) && strstr(v, "two-sided") != NULL)
+    p->rec.flags |= PS_PRINTER_DUPLEX;
+  if (opt_get(attrs, "marker-levels", lv, sizeof lv)) {
+    p->rec.flags |= PS_PRINTER_MARKERS;
+    /* a supply at or below its low level: marker-supply-low */
+    if (opt_get(p->attributes, "marker-low-levels", lowv, sizeof lowv)) {
+      const char *a = lv, *b = lowv;
+      bool        low = false;
+
+      while (*a && *b) {
+        long x = strtol(a, NULL, 10), y = strtol(b, NULL, 10);
+
+        if (x >= 0 && x <= y)
+          low = true;
+        a = strchr(a, ',');
+        b = strchr(b, ',');
+        if (a == NULL || b == NULL)
+          break;
+        a++;
+        b++;
+      }
+      (void)names;
+      if (low)
+        event(PS_CHANGE_PRINTER_STATE, 0, p->rec.name, "marker-supply-low");
+    }
+  }
+  event(PS_CHANGE_PRINTER_STATE, 0, p->rec.name, NULL);
+  if (p->rec.state == PS_PRINTER_IDLE)
+    for (job_t *j = jobs; j != NULL; j = j->next)
+      if (j->retry_at != 0 && strcasecmp(j->rec.printer, p->rec.name) == 0)
+        j->retry_at = 0;                 /* free again: try now */
+  ps_wake();
+  return NULL;
+}
+
+static _kernel_oserror *swi_selftest(_kernel_swi_regs *r)
+{
+  unsigned failures = 0;
+
+  if (sizeof(ps_job_t) != 256 || sizeof(ps_printer_t) != 256)
+    failures++;
+  if (!loaded)
+    failures++;
+  else {
+    char path[300];
+    long type = 0;
+
+    snprintf(path, sizeof path, "%s.Spool", root);
+    if (_swix(OS_File, _INR(0, 1) | _OUT(0), 17L, path, &type) != NULL || type != 2)
+      failures++;
+  }
+  {
+    char t[64];
+    char *m = opt_merge("copies=1\nmedia=a\n", "copies=2\n", "media");
+
+    if (m == NULL || !opt_get(m, "copies", t, sizeof t) || strcmp(t, "2") != 0 ||
+        opt_get(m, "media", t, sizeof t))
+      failures++;
+    free(m);
+  }
+  r->r[0] = failures;
+  return NULL;
+}
+
+_kernel_oserror *ps_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)pw;
+  ps_lock();
+  switch (swi_offset) {
+    case 0:  e = swi_submit(r); break;
+    case 1:  e = swi_control(r); break;
+    case 2:  e = swi_enumerate_jobs(r); break;
+    case 3:  e = swi_job_info(r); break;
+    case 4:  e = swi_set_job_options(r); break;
+    case 5:  e = swi_enumerate_printers(r); break;
+    case 6:  e = swi_printer_attributes(r); break;
+    case 7:  e = swi_set_printer(r); break;
+    case 8:  e = swi_watch(r); break;
+    case 9:  e = swi_register_backend(r); break;
+    case 10: e = swi_deregister_backend(r); break;
+    case 11: e = swi_next_job(r); break;
+    case 12: e = swi_job_progress(r); break;
+    case 13: e = swi_job_done(r); break;
+    case 14: e = swi_printer_found(r); break;
+    case 15: e = swi_printer_status(r); break;
+    case 16: e = swi_selftest(r); break;
+    default: e = fail(ErrorNumber_PrintSpool_BadReason, "Unknown PrintSpool SWI"); break;
+  }
+  ps_unlock();
+  return e;
+}
+
+/* --- * commands ---------------------------------------------------------------------- */
+
+static const char *state_name(uint32_t s)
+{
+  static const char *names[] = { "?", "?", "?", "waiting", "held", "printing", "paused",
+                                 "cancelled", "failed", "done" };
+  return s < 10 ? names[s] : "?";
+}
+
+_kernel_oserror *ps_command(const char *arg, int argc, int number, void *pw)
+{
+  (void)argc;
+  (void)pw;
+  if (number == 0) {                                     /* *PrintQueue */
+    bool     admin;
+    uint32_t uid = ps_caller(&admin, NULL, 0);
+
+    ps_lock();
+    printf("Printers%s:\n", loaded ? "" : " (the queue is not ready: no Boot$ChoicesRW yet)");
+    for (unsigned i = 0; i < MAXPRINTERS; i++) {
+      printer_t *p = &printers[i];
+
+      if (!p->used)
+        continue;
+      printer_refresh(p);
+      printf("  %-20s %s%s%s%s  %s  (%u queued)\n", p->rec.name,
+             p->rec.state == PS_PRINTER_IDLE ? "idle" : p->rec.state == PS_PRINTER_PROCESSING ? "printing" : "stopped",
+             (p->rec.flags & PS_PRINTER_DEFAULT_FLAG) ? ", default" : "",
+             (p->rec.flags & PS_PRINTER_FOUND) ? ", found" : "",
+             (p->rec.flags & PS_PRINTER_NO_BACKEND) ? ", no back end" : "",
+             p->rec.uri, (unsigned)p->rec.queued);
+    }
+    printf("Jobs:\n");
+    for (job_t *j = jobs; j != NULL; j = j->next)
+      if (!j->gone && (admin || j->rec.owner == uid))
+        printf("  %4u %-9s %-16s %3u page(s) %8u bytes  %s%s%s\n", (unsigned)j->rec.id,
+               state_name(j->rec.state), j->rec.printer, (unsigned)j->rec.pages,
+               (unsigned)j->rec.size, j->rec.title, j->rec.reason[0] ? "  - " : "", j->rec.reason);
+    for (unsigned i = 0; i < MAXBACKENDS; i++)
+      if (backends[i].used)
+        printf("Back end %s: %s\n", backends[i].name, backends[i].schemes);
+    ps_unlock();
+    return NULL;
+  }
+  if (number == 1) {                                     /* *PrintFile <file> [<printer>] */
+    char file[256], printer[64];
+    _kernel_swi_regs r;
+    int  n = 0;
+
+    file[0] = printer[0] = 0;
+    while (*arg == ' ')
+      arg++;
+    while (*arg > ' ' && n < 255)
+      file[n++] = *arg++;
+    file[n] = 0;
+    while (*arg == ' ')
+      arg++;
+    n = 0;
+    while (*arg >= ' ' && n < 63)
+      printer[n++] = *arg++;
+    printer[n] = 0;
+    memset(&r, 0, sizeof r);
+    r.r[1] = (uint64_t)(uintptr_t)file;
+    r.r[2] = printer[0] ? (uint64_t)(uintptr_t)printer : 0;
+    ps_lock();
+    _kernel_oserror *e = swi_submit(&r);
+    ps_unlock();
+    if (e == NULL)
+      printf("Print job %u queued\n", (unsigned)r.r[0]);
+    return e;
+  }
+  return NULL;
+}
+
+/* --- the module ------------------------------------------------------------------------ */
+
+void ps_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (service == 0x40)                                   /* Service_FSRedeclare */
+    (void)fs_declare(private_word);
+  else if (service == Service_BootChoicesVarsSet)
+    ps_wake();
+}
+
+_kernel_oserror *ps_init(const char *tail, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)tail;
+  (void)podule;
+  private_word = pw;
+  mtx_init(&lock, mtx_recursive);
+  if ((e = fs_declare(pw)) != NULL)
+    return e;
+  /* printer: is PrintJob: unless the boot says otherwise */
+  (void)_swix(OS_SetVarVal, _INR(0, 4), "Printer$Path", "PrintJob:", 9L, 0L, 0L);
+  (void)_swix(OS_SetVarVal, _INR(0, 4), "Printer$", "PDF", 3L, 0L, 0L);
+  e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, ps_work_entry, pw, "PrintSpool", -1L, &worker);
+  if (e != NULL) {
+    worker = 0;
+    fs_remove();
+    return e;
+  }
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  return NULL;
+}
+
+_kernel_oserror *ps_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
+  ps_wake();
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  ps_lock();
+  fs_remove();
+  while (jobs != NULL) {
+    job_t *j = jobs;
+
+    jobs = j->next;
+    free(j->options);
+    free(j->pending_doc);
+    free(j);
+  }
+  for (unsigned i = 0; i < MAXPRINTERS; i++) {
+    free(printers[i].attributes);
+    free(printers[i].defaults);
+    printers[i].used = false;
+  }
+  ps_unlock();
+  return NULL;
+}
