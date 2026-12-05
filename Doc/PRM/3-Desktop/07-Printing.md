@@ -99,7 +99,8 @@ The print queue (`Sources/Printing/PrintSpool/c/module`; interface
 - SWIs change the queue in memory under one mutex and wake a worker
   (OS_Worker, a thread of no task, so root), which writes records, moves
   documents, runs the built-in Print to PDF back end, issues
-  Service_PrintSpoolChanged and tells the watchers.
+  Service_PrintSpoolChanged, broadcasts Message_PrintSpoolChanged and tells
+  the watchers.
 - **No SWI waits on a printer.** Back ends are modules with their own
   threads; they take jobs with PrintSpool_NextJob when their work word is
   set.
@@ -174,7 +175,7 @@ Source: `Sources/Printing/PrintSpool/c/module`, the `swi_*` functions.
 | Message | Number | Contents |
 |---|---|---|
 | Message_PrintSpoolOpen | &82741 | To !Printers: +20 = 1 and a path at +24: open the print dialogue for that file; otherwise open the queue window (`Sources/Desktop/Printers/c/printers`) |
-| Message_PrintSpoolChanged | &82740 | Defined in `h/printspool`; **not sent by any code in the tree**: watchers are told through their word and event 13 instead |
+| Message_PrintSpoolChanged | &82740 | Broadcast by PrintSpool's worker (sender 0) for each change it announces: +20 what (as the service's R2), +24 the job's id or 0, +28 the printer's name (32 bytes) or empty. A change with no event of its own (a back end coming or going, a job's progress) is sent as 5, printer state. Nobody need reply. !Printers refreshes its queue window on it instead of polling; watchers registered with PrintSpool_Watch are still told through their word and event 13 |
 
 ### * Commands
 

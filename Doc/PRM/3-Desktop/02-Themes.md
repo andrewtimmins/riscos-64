@@ -113,13 +113,12 @@ conventions of the theme files, not rules the Wimp enforces):
 | `badge_<name>`, `sbadge_<name>` | Filer badges, large and small (see [chapter 6](06-Filer.md)) |
 | `bin`, `binfull` | the Bin |
 
-**`ib_<task>`: what the code does.** `mkpaper` says a text-only icon on the
-right of the panel "shows its `ib_` symbol" named from the task's name (for
-example `ib_memorydis`) and ships that sprite. The Wimp does not look such
-names up: the panel draws a text-only icon's text, and uses `ib_task` only
-for an icon with neither sprite nor text (`c/panel`, `bar_glyph`, comment
-dated 05/12/2026). `ib_memorydis` is therefore unused by the Wimp at
-present.
+**No per-task `ib_` symbols.** The panel shows a text-only icon's text
+(MemNow's figure is its display) and uses `ib_task` only for an icon with
+neither sprite nor text (`c/panel`, `bar_glyph`). Earlier versions of
+`mkpaper` also made an `ib_memorydis` sprite for a per-task lookup that the
+Wimp never did; it was removed on 05/12/2026 rather than implemented, as a
+per-task symbol would replace the text that text-only icons show by design (05/12/2026).
 
 ### The Modern icon bar panel
 
@@ -224,12 +223,14 @@ See [chapter 1](01-Wimp.md).
 
 | Command | Syntax |
 |---|---|
-| *WimpTheme | `*WimpTheme [-Modern\|-Classic] [-Dark\|-Light] [-Accent &RRGGBB] [-Frame &RRGGBB] [-Palette <file>] [-Icons <file>]` and the keys in the table above |
+| *WimpTheme | `*WimpTheme [-Modern\|-Classic] [-Dark\|-Light] [-Accent &RRGGBB] [-Frame &RRGGBB] [-Palette <file>] [-Icons <file>] [-Buttons RISCOS\|Right\|Left] [-Arrows\|-NoArrows] [-Iconise\|-NoIconise] [-Panel\|-NoPanel] [-Translucent\|-Opaque]` |
 | *WimpPalette | `*WimpPalette <filename>` |
 | *WimpEffects | `*WimpEffects [Engine On\|Off] [Shadows On\|Off [<strength%> [<size>]]] [Menus On\|Off [<opacity%>]] [Drags On\|Off [<opacity%>]] [Smooth On\|Off] [Zoom On\|Off [<ms>]] [Magnifier On\|Off [<times>]]` |
 
-The cmhg syntax line for *WimpTheme lists only six keys; the parser takes
-all seventeen (`c/theme`, `keys`).
+`*Help WimpTheme` and the syntax message list all seventeen keys, as the
+parser takes them (`c/theme`, `keys`); the command accepts up to 16
+arguments, enough for every key at once (it was 12 until 05/12/2026, too
+few for every key with its value).
 
 ## Application notes
 
