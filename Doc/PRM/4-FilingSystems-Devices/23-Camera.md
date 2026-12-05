@@ -30,7 +30,15 @@ Offsets 7-13 are reserved.
 
 ## * Commands and services
 
-- `*CameraInfo` (**New**).
+All commands are **New**:
+
+| Command | Meaning |
+|---|---|
+| `*CameraInfo` | Cameras, modes and controls |
+| `*CameraGrab <file> [<format> [<width> <height> [<camera>]]]` | Save a frame: JPEG (&C85) from MJPEG, otherwise the raw frame |
+| `*CameraOff [On\|Off]` | Privacy switch (Camera_Privacy) |
+| `*CameraControl <camera> <id> [<value>]` | Read or set a V4L2 control |
+
 - Camera follows USB device arrival and departure through `Service_USB`
   (&D2).
 - Configure has a Camera page (`Sources/SystemRes/DesktopBoot/Configure/c/camsetup`).

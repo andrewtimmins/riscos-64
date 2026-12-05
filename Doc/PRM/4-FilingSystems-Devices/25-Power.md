@@ -124,6 +124,9 @@ time left and charger.
 - `*Sleep [-Blank] [-Wake <seconds>]`
 - `*Wake`
 - `*LidSwitch Closed|Open|Real`
+- `*LidAction [Sleep|Blank|Nothing]`. The choice is kept in `Choices:Boot.PreDesk.LidAction`.
+- `*LidHibernate [<minutes>|Never]`: hibernates (the kernel's `*Hibernate`) after the lid has been closed that long
+- `*PanelTest [<count>]`, `*PanelSource [Big|Little]` (RK3399 VOP) and `*SuspendTest`: test commands
 - `*SleepInfo`
 - `*LowHibernate [On|Off]`
 
