@@ -32,7 +32,7 @@ FTSRC   := $(addprefix $(FT)/src/,base/ftbase.c base/ftinit.c base/ftdebug.c bas
 FTFLAGS := -DFT2_BUILD_LIBRARY '-DFT_CONFIG_MODULES_H=<ftmodule.h>' '-DFT_CONFIG_OPTIONS_H=<ftoption.h>' -I$(abspath ../ft) -I$(abspath $(FT)/include)
 SOURCES := $(addprefix ../c/,$(PORTABLE)) c/hostnet
 
-.PHONY: all test clean
+.PHONY: all test fuzz clean
 
 all: $(WORK)/np-host
 
@@ -49,6 +49,15 @@ $(WORK)/libft.a: | $(WORK)/inc/.made
 	@mkdir -p $(WORK)/ft
 	cd $(WORK)/ft && for f in $(abspath $(FTSRC)); do $(HOSTCC) -O1 -w $(FTFLAGS) -c $$f || exit 1; done
 	ar rcs $@ $(WORK)/ft/*.o
+
+# np-fuzz: the same files under AddressSanitizer and UBSan, fed what other
+# machines send, mutated (c/fuzz; "gmake fuzz").
+$(WORK)/np-fuzz: $(SOURCES) c/fuzz ../h/netprint ../h/pdfint $(WORK)/libft.a | $(WORK)/inc/.made
+	$(HOSTCC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize=signed-integer-overflow -fno-sanitize-recover=undefined -DZ_SOLO -Dmain=hostnet_main \
+	  -o $@ $(foreach s,$(SOURCES),-x c $(s)) -x c c/fuzz -x c $(ZSRC) -x none $(WORK)/libft.a
+
+fuzz: $(WORK)/np-fuzz
+	./fuzz
 
 test: $(WORK)/np-host
 	./run
