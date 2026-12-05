@@ -103,6 +103,11 @@ WEBDAV    := ../../Sources/Networking/WebDAV
 SFTPFS    := ../../Sources/Networking/SFTPFS
 # MTPFS (Doc.Plans.Phones): an Android phone's storage as MTP:: discs.
 MTPFS     := ../../Sources/FileSys/MTPFS
+# PhoneLink and ADB (Doc.Plans.PhoneLink): an Android phone linked over the
+# network (KDE Connect's protocol: !PhoneLink, the Phone page), and an ADB
+# host for !Mirror, the phone's screen in a window.
+PHONELINK := ../../Sources/Networking/PhoneLink
+ADB       := ../../Sources/HWSupport/ADB
 # Joystick (Doc.Plans.GameControllers): game controllers, 5.30's SWIs and /dev/input.
 JOYSTICK  := ../../Sources/HWSupport/Joystick
 
@@ -220,7 +225,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug \
             $(DRAWFILE)/$(WORK)/DrawFile $(PDRIVER)/$(WORK)/PDriver $(PRINTSPOOL)/$(WORK)/PrintSpool \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap $(VNCSERVER)/$(WORK)/VNCServer $(SSHSERVER)/$(WORK)/SSHServer $(KBFLASH)/$(WORK)/KBFlash $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters \
-            $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
+            $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(PHONELINK)/$(WORK)/PhoneLink $(ADB)/$(WORK)/ADB $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
             $(PCI)/$(WORK)/PCI $(RGA)/$(WORK)/RGA $(PANFROST)/$(WORK)/Panfrost $(VDEC)/$(WORK)/VideoDecode $(VENC)/$(WORK)/VideoEncode \
             $(SDCARD)/$(WORK)/SDCard $(NVME)/$(WORK)/NVMe $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS \
             $(TRYBOOT)/$(WORK)/TryBootRK \
@@ -234,7 +239,7 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(HOURGLASS) $(SCRBLANK) $(SCRMODES) $(COLOURS) $(DRAW) $(FONTS) $(WIMP) \
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILEINDEX) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) $(PDRIVER) $(PRINTSPOOL) \
-              $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SSHSERVER) $(KBFLASH) $(SHAREFS) $(NFS) $(SMB) $(NETPRINTERS) $(ACORNSSL) $(WEBDAV) $(SFTPFS) $(MTPFS) $(JOYSTICK) $(CLOUDFS) $(WIREGUARD) $(FatFS) $(NTFS) $(ADFS) $(ARCHIVEFS) $(DEBUGGER) \
+              $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SSHSERVER) $(KBFLASH) $(SHAREFS) $(NFS) $(SMB) $(NETPRINTERS) $(ACORNSSL) $(WEBDAV) $(SFTPFS) $(MTPFS) $(PHONELINK) $(ADB) $(JOYSTICK) $(CLOUDFS) $(WIREGUARD) $(FatFS) $(NTFS) $(ADFS) $(ARCHIVEFS) $(DEBUGGER) \
               $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RKDP) $(RGA) $(PANFROST) $(VDEC) $(VENC) $(TRYBOOT) $(NOTIFY) $(DESKTOP) $(WAYLAND) \
               $(PCI) $(NVME) $(USB) $(CAMERA) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(CPUPERF) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 

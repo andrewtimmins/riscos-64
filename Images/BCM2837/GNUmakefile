@@ -261,6 +261,11 @@ WEBDAV    := ../../Sources/Networking/WebDAV
 SFTPFS    := ../../Sources/Networking/SFTPFS
 # MTPFS (Doc.Plans.Phones): an Android phone's storage as MTP:: discs.
 MTPFS     := ../../Sources/FileSys/MTPFS
+# PhoneLink and ADB (Doc.Plans.PhoneLink): an Android phone linked over the
+# network (KDE Connect's protocol: !PhoneLink, the Phone page), and an ADB
+# host for !Mirror, the phone's screen in a window.
+PHONELINK := ../../Sources/Networking/PhoneLink
+ADB       := ../../Sources/HWSupport/ADB
 # Joystick (Doc.Plans.GameControllers): game controllers, 5.30's SWIs and /dev/input.
 JOYSTICK  := ../../Sources/HWSupport/Joystick
 
@@ -288,7 +293,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DRAWFILE)/$(WORK)/DrawFile $(PDRIVER)/$(WORK)/PDriver $(PRINTSPOOL)/$(WORK)/PrintSpool \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
             $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters \
-            $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
+            $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(PHONELINK)/$(WORK)/PhoneLink $(ADB)/$(WORK)/ADB $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
@@ -377,6 +382,8 @@ components:
 	@$(MAKE) -s -C $(WEBDAV)
 	@$(MAKE) -s -C $(SFTPFS)
 	@$(MAKE) -s -C $(MTPFS)
+	@$(MAKE) -s -C $(PHONELINK)
+	@$(MAKE) -s -C $(ADB)
 	@$(MAKE) -s -C $(JOYSTICK)
 	@$(MAKE) -s -C $(WIREGUARD)
 	@$(MAKE) -s -C $(CLOUDFS)
