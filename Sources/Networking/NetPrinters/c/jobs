@@ -1,0 +1,596 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* jobs.c: NetPrinters as PrintSpool's back ends (Doc.Plans.Printing 3.7)
+ * and the thread that does their work.
+ *
+ *   IPP      ipp, ipps: IPP Everywhere, AirPrint and Mopria printers, and
+ *            CUPS queues; the document as PDF when the printer takes it,
+ *            else as PWG raster or Apple raster made from it (c.render)
+ *   Socket   socket: port 9100, PostScript or PCL
+ *   LPR      lpd: RFC 1179, PostScript or PCL
+ *
+ * One worker (OS_Worker "NetPrinters jobs") sleeps on the IPP back end's
+ * work word (OS_Futex) and looks at the others' each time it wakes, at
+ * least four times a second; takes each ready job with NextJob, sends
+ * it, follows it on the printer until it is done (JobProgress, which
+ * also says when the person cancelled), and says JobDone.  The same
+ * thread tells PrintSpool of printers mDNS finds (PrinterFound, with
+ * what Get-Printer-Attributes says of them) and how the printers it
+ * serves are (PrinterStatus: state, reasons, supplies), every ten
+ * minutes and after each job. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+
+#include "printspool.h"
+#include "netprint.h"
+#include "npmod.h"
+
+#define FUTEX_WAIT_SHARED 0x100L
+#define POLL_CS           60000ul             /* printer status: ten minutes */
+#define JOB_WATCH_CS      (30ul * 60ul * 100ul)
+#define KNOWN_MOST        16u
+
+enum { B_IPP, B_SOCKET, B_LPR, BACKENDS };
+
+static const struct {
+  const char *name, *schemes, *formats;
+} backends[BACKENDS] = {
+  { "IPP", "ipp,ipps", "application/pdf,application/postscript,application/vnd.hp-pcl" },
+  { "Socket", "socket", "application/pdf,application/postscript,application/vnd.hp-pcl" },
+  { "LPR", "lpd", "application/pdf,application/postscript,application/vnd.hp-pcl" },
+};
+
+static long              handle[BACKENDS];
+static volatile uint32_t *work[BACKENDS];
+static uint32_t          idle_word;
+static long              worker;
+static volatile uint32_t stop;
+static volatile bool     running;
+static volatile uint32_t found_dirty;
+
+/* Printers we have told PrintSpool of, or served, and when we last
+ * looked at them. */
+typedef struct {
+  char          uri[300];
+  unsigned long polled;
+  bool          told;
+} known_t;
+static known_t known[KNOWN_MOST];
+
+void npmod_found_changed(void)
+{
+  __atomic_store_n(&found_dirty, 1u, __ATOMIC_RELEASE);
+}
+
+/* --- files ----------------------------------------------------------------------- */
+
+bool np_file_open(np_file_t *f, const char *path, long *length)
+{
+  long h = 0, ext = 0;
+
+  f->handle = 0;
+  if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4FL, path, &h) != NULL || h == 0)
+    return false;
+  if (length != NULL && _swix(OS_Args, _INR(0, 1) | _OUT(2), 2L, h, &ext) == NULL)
+    *length = ext;
+  f->handle = h;
+  return true;
+}
+
+long np_file_read(void *ctx, void *buf, size_t size)
+{
+  np_file_t *f = ctx;
+  long       left = 0;
+
+  if (_swix(OS_GBPB, _INR(0, 3) | _OUT(3), 4L, f->handle, buf, (long)size, &left) != NULL)
+    return -1;
+  return (long)size - left;
+}
+
+bool np_file_rewind(void *ctx)
+{
+  np_file_t *f = ctx;
+
+  return _swix(OS_Args, _INR(0, 2), 1L, f->handle, 0L) == NULL;
+}
+
+void np_file_close(np_file_t *f)
+{
+  if (f->handle != 0)
+    (void)_swix(OS_Find, _INR(0, 1), 0L, f->handle);
+  f->handle = 0;
+}
+
+void np_user_name(char *out, size_t size)
+{
+  long len = 0;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "User$Name", out, (long)size - 1, 0L, 3L, &len) ==
+          NULL && len > 0) {
+    out[len] = '\0';
+    return;
+  }
+  snprintf(out, size, "riscos");
+}
+
+/* --- registering ------------------------------------------------------------------ */
+
+void np_jobs_register(void)
+{
+  for (int b = 0; b < BACKENDS; b++) {
+    long  h = 0;
+    void *w = NULL;
+    if (_swix(PrintSpool_RegisterBackend, _INR(0, 3) | _OUTR(0, 1),
+              b == B_IPP || b == B_SOCKET ? (long)PS_BACKEND_DISCOVERS : 0L, backends[b].name,
+              backends[b].schemes, backends[b].formats, &h, &w) == NULL) {
+      handle[b] = h;
+      work[b] = w;
+    } else {
+      handle[b] = 0;
+      work[b] = NULL;
+    }
+  }
+  if (handle[B_IPP] != 0) {
+    np_log("registered with PrintSpool: IPP (ipp, ipps), Socket (socket), LPR (lpd)");
+    for (unsigned i = 0; i < KNOWN_MOST; i++)
+      known[i].told = false;
+    npmod_found_changed();
+  }
+}
+
+void np_jobs_deregister(void)
+{
+  for (int b = 0; b < BACKENDS; b++)
+    if (handle[b] != 0) {
+      (void)_swix(PrintSpool_DeregisterBackend, _IN(0), handle[b]);
+      handle[b] = 0;
+      work[b] = NULL;
+    }
+}
+
+bool np_jobs_registered(void)
+{
+  return handle[B_IPP] != 0;
+}
+
+/* --- attributes text (Doc.Plans.Printing 3.6) ------------------------------------- */
+
+static void caps_text(const np_caps_t *c, char *out, size_t size)
+{
+  size_t n = 0;
+  char   names[512], levels[256];
+  size_t nn = 0, nl = 0;
+
+#define ADD(...) do { if (n < size) n += (size_t)snprintf(out + n, size - n, __VA_ARGS__); } while (0)
+  ADD("printer-state=%d\n", strcmp(c->state, "idle") == 0 ? 3 : strcmp(c->state, "processing") == 0 ? 4 : 5);
+  ADD("printer-state-reasons=%s\n", c->reasons[0] != '\0' ? c->reasons : "none");
+  if (c->make_model[0] != '\0')
+    ADD("printer-make-and-model=%s\n", c->make_model);
+  if (c->location[0] != '\0')
+    ADD("printer-location=%s\n", c->location);
+  if (c->media[0] != '\0')
+    ADD("media-supported=%s\n", c->media);
+  if (c->media_default[0] != '\0')
+    ADD("media-default=%s\n", c->media_default);
+  if (c->sides[0] != '\0')
+    ADD("sides-supported=%s\n", c->sides);
+  if (c->color_modes[0] != '\0')
+    ADD("print-color-mode-supported=%s\n", c->color_modes);
+  ADD("copies-supported=1-%d\n", c->copies_max > 0 ? c->copies_max : 1);
+  ADD("document-format-supported=%s%s%s%s%s\n", c->formats & NP_FMT_PDF ? "application/pdf," : "",
+      c->formats & NP_FMT_PWG ? "image/pwg-raster," : "", c->formats & NP_FMT_URF ? "image/urf," : "",
+      c->formats & NP_FMT_PS ? "application/postscript," : "",
+      c->formats & NP_FMT_PCL ? "application/vnd.hp-pcl," : "");
+  /* Supplies: "name level%;" pairs from c.client into two lists. */
+  names[0] = levels[0] = '\0';
+  for (const char *p = c->markers; *p != '\0';) {
+    const char *semi = strchr(p, ';'), *sp;
+    if (semi == NULL)
+      break;
+    sp = semi;
+    while (sp > p && sp[-1] != ' ')
+      sp--;
+    if (sp > p) {
+      nn += (size_t)snprintf(names + nn, sizeof names - nn, "%s%.*s", nn > 0 ? "," : "", (int)(sp - p - 1), p);
+      nl += (size_t)snprintf(levels + nl, sizeof levels - nl, "%s%ld", nl > 0 ? "," : "",
+                             strtol(sp, NULL, 10));
+    }
+    p = semi + 1;
+  }
+  if (names[0] != '\0') {
+    ADD("marker-names=%s\n", names);
+    ADD("marker-levels=%s\n", levels);
+  }
+#undef ADD
+  if (n >= size)
+    out[size - 1] = '\0';
+}
+
+static known_t *known_of(const char *uri, bool make)
+{
+  known_t *free_one = NULL;
+
+  for (unsigned i = 0; i < KNOWN_MOST; i++) {
+    if (known[i].uri[0] == '\0') {
+      if (free_one == NULL)
+        free_one = &known[i];
+    } else if (strcmp(known[i].uri, uri) == 0)
+      return &known[i];
+  }
+  if (!make)
+    return NULL;
+  if (free_one == NULL)
+    free_one = &known[0];
+  memset(free_one, 0, sizeof *free_one);
+  snprintf(free_one->uri, sizeof free_one->uri, "%s", uri);
+  return free_one;
+}
+
+static void status_of(const char *uri, int b)
+{
+  np_caps_t *c = malloc(sizeof *c);
+  char      *text = malloc(2048), err[160];
+
+  if (c != NULL && text != NULL && np_get_caps(uri, c, err, sizeof err)) {
+    caps_text(c, text, 2048);
+    (void)_swix(PrintSpool_PrinterStatus, _INR(0, 2), handle[b], uri, text);
+  }
+  free(c);
+  free(text);
+}
+
+/* Each printer found that PrintSpool has not heard of: PrinterFound,
+ * with its attributes for an IPP one. */
+static void tell_found(void)
+{
+  np_found_t f;
+
+  for (unsigned i = 0; np_mdns_found(i, &f); i++) {
+    char     uri[300], text[2048], model[128], name[96];
+    known_t *k;
+    int      b;
+    np_found_uri(&f, false, uri, sizeof uri);
+    if (uri[0] == '\0')
+      continue;
+    k = known_of(uri, true);
+    if (k->told)
+      continue;
+    b = strncmp(uri, "ipp", 3) == 0 ? B_IPP : strncmp(uri, "socket", 6) == 0 ? B_SOCKET : B_LPR;
+    text[0] = '\0';
+    if (b == B_IPP) {
+      np_caps_t *c = malloc(sizeof *c);
+      char       err[160];
+      if (c != NULL && np_get_caps(uri, c, err, sizeof err))
+        caps_text(c, text, sizeof text);
+      else
+        np_log("found %s at %s, but: %s", f.instance, uri, c != NULL ? err : "no memory");
+      free(c);
+    } else
+      snprintf(text, sizeof text, "printer-state=3\ndocument-format-supported=%s\n", f.pdl);
+    snprintf(model, sizeof model, "%s", f.ty[0] != '\0' ? f.ty : "Network printer");
+    snprintf(name, sizeof name, "%s", f.instance);
+    if (handle[b] != 0 &&
+        _swix(PrintSpool_PrinterFound, _INR(0, 5), handle[b], 0L, uri, name, model,
+              text[0] != '\0' ? text : NULL) == NULL) {
+      k->told = true;
+      k->polled = np_now_cs();
+      np_log("found %s (%s) at %s", name, model, uri);
+    }
+  }
+}
+
+/* --- options -------------------------------------------------------------------- */
+
+typedef struct {
+  char media[64], sides[32], color[16];
+  int  copies;
+  bool hold;
+} opts_t;
+
+static void parse_options(const char *text, opts_t *o)
+{
+  memset(o, 0, sizeof *o);
+  while (text != NULL && *text != '\0') {
+    size_t      n = strcspn(text, "\r\n");
+    char        line[160];
+    const char *eq;
+    snprintf(line, sizeof line, "%.*s", (int)(n < sizeof line - 1 ? n : sizeof line - 1), text);
+    eq = strchr(line, '=');
+    if (eq != NULL) {
+      size_t k = (size_t)(eq - line);
+      const char *v = eq + 1;
+      if (k == 6 && strncmp(line, "copies", 6) == 0)
+        o->copies = atoi(v);
+      else if (k == 5 && strncmp(line, "media", 5) == 0)
+        snprintf(o->media, sizeof o->media, "%s", v);
+      else if (k == 5 && strncmp(line, "sides", 5) == 0)
+        snprintf(o->sides, sizeof o->sides, "%s", v);
+      else if (k == 16 && strncmp(line, "print-color-mode", 16) == 0)
+        snprintf(o->color, sizeof o->color, "%s", v);
+      else if (k == 14 && strncmp(line, "job-hold-until", 14) == 0)
+        o->hold = strcmp(v, "indefinite") == 0;
+    }
+    text += n;
+    while (*text == '\r' || *text == '\n')
+      text++;
+  }
+}
+
+/* --- one job ---------------------------------------------------------------------- */
+
+static const char *mime_of(uint32_t format)
+{
+  switch (format) {
+  case PS_FORMAT_PDF:        return "application/pdf";
+  case PS_FORMAT_POSTSCRIPT: return "application/postscript";
+  case PS_FORMAT_PCL:        return "application/vnd.hp-pcl";
+  case PS_FORMAT_TEXT:       return "text/plain";
+  }
+  return "application/octet-stream";
+}
+
+/* What JobProgress says: 0 go on, 1 paused, -1 cancelled. */
+static int progress(int b, uint32_t id, unsigned pages, const char *reason)
+{
+  long             out = 0;
+  _kernel_oserror *e = _swix(PrintSpool_JobProgress, _INR(0, 3) | _OUT(0), handle[b], (long)id,
+                             (long)pages, reason, &out);
+
+  if (e != NULL)
+    return (e->errnum & 0xFFFFFF) == ErrorNumber_PrintSpool_Cancelled ? -1 : 0;
+  return out == 1 ? 1 : 0;
+}
+
+static void done(int b, uint32_t id, const char *error, bool requeue)
+{
+  static _kernel_oserror e;
+
+  if (error != NULL) {
+    e.errnum = 0x4B5;
+    snprintf(e.errmess, sizeof e.errmess, "%s", error);
+  }
+  (void)_swix(PrintSpool_JobDone, _INR(0, 3), handle[b], (long)id, error != NULL ? &e : NULL,
+              requeue ? (long)PS_DONE_REQUEUE : 0L);
+}
+
+static void ipp_job(const ps_job_t *job, const char *uri, const char *path, const char *options)
+{
+  np_caps_t   *c = malloc(sizeof *c);
+  char         err[200];
+  opts_t       o;
+  np_jobopts_t jo;
+  const char  *format = mime_of(job->format);
+  np_file_t    f;
+  long         length = -1;
+  int          remote = -1;
+  bool         ok;
+
+  if (c == NULL) {
+    done(B_IPP, job->id, "No memory", true);
+    return;
+  }
+  if (!np_get_caps(uri, c, err, sizeof err)) {
+    np_log("job %u: %s: %s", job->id, uri, err);
+    /* Not there (off, asleep): back to the queue to try again. */
+    done(B_IPP, job->id, NULL, true);
+    free(c);
+    return;
+  }
+  parse_options(options, &o);
+  if (job->format == PS_FORMAT_PDF && (c->formats & NP_FMT_PDF) == 0) {
+    /* A raster-only printer (IPP Everywhere's minimum): PWG raster or
+     * Apple raster from the PDF, by c.render. */
+    snprintf(err, sizeof err, "%s takes only %s%s raster: printing a PDF to it needs the PDF "
+             "renderer, which is not in this build", c->make_model,
+             c->formats & NP_FMT_PWG ? "PWG" : "", c->formats & NP_FMT_URF ? " or Apple" : "");
+    np_log("job %u: %s", job->id, err);
+    done(B_IPP, job->id, err, false);
+    free(c);
+    return;
+  }
+  memset(&jo, 0, sizeof jo);
+  jo.format = format;
+  jo.job_name = job->title;
+  jo.copies = o.copies;
+  jo.media = o.media[0] != '\0' && strstr(c->media, o.media) != NULL ? o.media : NULL;
+  jo.sides = o.sides[0] != '\0' && c->duplex ? o.sides : NULL;
+  jo.color_mode = o.color[0] != '\0' && strstr(c->color_modes, o.color) != NULL ? o.color : NULL;
+  jo.hold = o.hold && c->hold;
+  if (!np_file_open(&f, path, &length)) {
+    done(B_IPP, job->id, "The document could not be read from the spool", false);
+    free(c);
+    return;
+  }
+  ok = np_print(uri, &jo, np_file_read, &f, length, &remote, err, sizeof err);
+  np_file_close(&f);
+  if (!ok) {
+    np_log("job %u to %s: %s", job->id, uri, err);
+    done(B_IPP, job->id, err, false);
+    free(c);
+    return;
+  }
+  np_log("job %u \"%s\" sent to %s as %s, its job %d", job->id, job->title, uri, format, remote);
+  /* Followed on the printer until it is done. */
+  {
+    unsigned long start = np_now_cs();
+    np_job_t      j;
+    char          last[128] = "";
+    for (;;) {
+      int p;
+      np_sleep_cs(200);
+      if (!np_get_job(uri, remote, &j, err, sizeof err)) {
+        /* Many printers forget a job as soon as it is printed. */
+        done(B_IPP, job->id, NULL, false);
+        break;
+      }
+      p = progress(B_IPP, job->id, j.pages > 0 ? (unsigned)j.pages : 0,
+                   strcmp(j.reasons, "none") != 0 ? j.reasons : NULL);
+      if (strcmp(j.reasons, last) != 0) {
+        snprintf(last, sizeof last, "%s", j.reasons);
+        np_log("job %u (%d on the printer): %s, %s", job->id, remote, j.state, j.reasons);
+      }
+      if (p < 0) {
+        (void)np_cancel(uri, remote, NULL, err, sizeof err);
+        done(B_IPP, job->id, NULL, false);
+        break;
+      }
+      if (strcmp(j.state, "completed") == 0) {
+        done(B_IPP, job->id, NULL, false);
+        break;
+      }
+      if (strcmp(j.state, "canceled") == 0 || strcmp(j.state, "aborted") == 0) {
+        snprintf(err, sizeof err, "The printer %s the job (%s)", strcmp(j.state, "canceled") == 0 ?
+                 "cancelled" : "aborted", j.reasons);
+        done(B_IPP, job->id, err, false);
+        break;
+      }
+      if (strcmp(j.state, "held") == 0 && jo.hold) {
+        /* Held on the printer, as asked: PrintSpool's part is done. */
+        done(B_IPP, job->id, NULL, false);
+        break;
+      }
+      if (np_now_cs() - start > JOB_WATCH_CS) {
+        done(B_IPP, job->id, NULL, false);
+        break;
+      }
+    }
+  }
+  status_of(uri, B_IPP);
+  free(c);
+}
+
+static void direct_job(int b, const ps_job_t *job, const char *uri, const char *path)
+{
+  np_uri_t  u;
+  np_file_t f;
+  long      length = -1;
+  char      err[200];
+  bool      ok;
+
+  if (!np_parse_uri(uri, &u)) {
+    done(b, job->id, "The printer's address is not a socket:// or lpd:// one", false);
+    return;
+  }
+  if (!np_file_open(&f, path, &length)) {
+    done(b, job->id, "The document could not be read from the spool", false);
+    return;
+  }
+  /* PostScript, PCL and raw go as they are.  A PDF goes as it is too:
+   * most network PostScript printers take PDF on 9100 and LPR as well;
+   * PDF to PostScript for those that do not is c.render's. */
+  if (b == B_SOCKET)
+    ok = np_raw_send(u.host, u.port, np_file_read, &f, err, sizeof err);
+  else
+    ok = np_lpr_send(u.host, u.port, u.path[0] == '/' ? u.path + 1 : u.path, NULL, job->title,
+                     np_file_read, &f, length, err, sizeof err);
+  np_file_close(&f);
+  if (ok)
+    (void)progress(b, job->id, job->pages, NULL);
+  done(b, job->id, ok ? NULL : err, false);
+}
+
+static void next_jobs(int b)
+{
+  uint8_t *buf = malloc(8192);
+
+  if (buf == NULL)
+    return;
+  for (int n = 0; n < 8 && handle[b] != 0; n++) {
+    long id = 0, path_at = 0, opts_at = 0;
+    if (_swix(PrintSpool_NextJob, _INR(0, 2) | _OUT(0) | _OUTR(3, 4), handle[b], buf, 8191L, &id,
+              &path_at, &opts_at) != NULL || id == 0)
+      break;
+    buf[8191] = 0;
+    {
+      ps_job_t    job;
+      const char *uri = (const char *)buf + 256;
+      memcpy(&job, buf, sizeof job);
+      job.title[sizeof job.title - 1] = '\0';
+      np_log("job %ld \"%s\" for %s", id, job.title, uri);
+      if (b == B_IPP)
+        ipp_job(&job, uri, (const char *)buf + path_at, (const char *)buf + opts_at);
+      else
+        direct_job(b, &job, uri, (const char *)buf + path_at);
+      known_of(uri, true);
+    }
+  }
+  free(buf);
+}
+
+/* --- the worker --------------------------------------------------------------------- */
+
+_kernel_oserror *np_jobs(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  while (__atomic_load_n(&stop, __ATOMIC_ACQUIRE) == 0) {
+    volatile uint32_t *w = work[B_IPP] != NULL ? work[B_IPP] : &idle_word;
+    long               result = 0;
+
+    if (*w == 0 && _swix(OS_Futex, _INR(0, 3) | _OUT(0), FUTEX_WAIT_SHARED, w, 0L, 250000000L,
+                          &result) != NULL)
+      np_sleep_cs(25);
+    for (int b = 0; b < BACKENDS; b++)
+      if (work[b] != NULL && __atomic_exchange_n(work[b], 0u, __ATOMIC_ACQ_REL) != 0)
+        next_jobs(b);
+    if (__atomic_exchange_n(&found_dirty, 0u, __ATOMIC_ACQ_REL) != 0 && handle[B_IPP] != 0)
+      tell_found();
+    for (unsigned i = 0; i < KNOWN_MOST; i++)
+      if (known[i].uri[0] != '\0' && strncmp(known[i].uri, "ipp", 3) == 0 &&
+          np_now_cs() - known[i].polled > POLL_CS && handle[B_IPP] != 0) {
+        known[i].polled = np_now_cs();
+        status_of(known[i].uri, B_IPP);
+      }
+  }
+  return NULL;
+}
+
+_kernel_oserror *np_jobs_start(void)
+{
+  static _kernel_oserror no_worker = { 0x4B5, "NetPrinters could not start its job thread" };
+
+  if (running)
+    return NULL;
+  __atomic_store_n(&stop, 0u, __ATOMIC_RELEASE);
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, np_jobs_entry, npmod_private_word(),
+            "NetPrinters jobs", -1L, &worker) != NULL) {
+    worker = 0;
+    return &no_worker;
+  }
+  running = true;
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  return NULL;
+}
+
+void np_jobs_stop(void)
+{
+  if (running) {
+    __atomic_store_n(&stop, 1u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+    worker = 0;
+    running = false;
+  }
+}

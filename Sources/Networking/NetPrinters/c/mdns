@@ -1,0 +1,608 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* mdns.c: DNS-SD over multicast DNS (RFC 6762, RFC 6763; the message
+ * format RFC 1035) for printers: the browser for _ipp._tcp, _ipps._tcp,
+ * _pdl-datastream._tcp and _printer._tcp, and the responder for the
+ * printers this machine shares (_ipp._tcp, with the _universal._sub
+ * subtype AirPrint clients look for, and _print._sub).  The same
+ * message handling as the SMB and NFS modules' c.mdns (our own code),
+ * made general over several services and TXT records; it is kept to this
+ * one file so that it can move to NetDiscovery (Doc.Plans.FileSharing,
+ * step 4) with the others.
+ *
+ * Browsing asks from an ephemeral port (a "legacy unicast" query, RFC
+ * 6762 6.7), so the answers come straight back to the asker and the
+ * module needs no share of port 5353 to find printers; c.net still
+ * listens on 5353 while sharing, to answer. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+
+#include "netprint.h"
+
+#define TYPE_A      1u
+#define TYPE_PTR    12u
+#define TYPE_TXT    16u
+#define TYPE_AAAA   28u
+#define TYPE_SRV    33u
+#define TYPE_ANY    255u
+#define CLASS_IN    1u
+#define TTL         120u
+#define TTL_HOST    120u
+#define FOUND_MOST  32u
+
+static const char *const kinds[4] = {
+  "_ipp._tcp.local", "_ipps._tcp.local", "_pdl-datastream._tcp.local", "_printer._tcp.local"
+};
+static const char services[] = "_services._dns-sd._udp.local";
+
+static np_found_t   found[FOUND_MOST];
+static volatile int held;
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+/* --- messages ------------------------------------------------------------- */
+
+typedef struct {
+  uint8_t *buf;
+  size_t   len, at;
+  bool     err;
+} msg_t;
+
+static void mput8(msg_t *m, unsigned v)
+{
+  if (m->at + 1 > m->len) {
+    m->err = true;
+    return;
+  }
+  m->buf[m->at++] = (uint8_t)v;
+}
+
+static void mput16(msg_t *m, unsigned v)
+{
+  mput8(m, v >> 8 & 255);
+  mput8(m, v & 255);
+}
+
+static void mput32(msg_t *m, uint32_t v)
+{
+  mput16(m, v >> 16);
+  mput16(m, v & 0xFFFFu);
+}
+
+/* A name: label (one label, which may hold dots) then the dotted rest. */
+static void put_name(msg_t *m, const char *label, const char *rest)
+{
+  if (label != NULL) {
+    size_t n = strlen(label);
+    if (n > 63)
+      n = 63;
+    mput8(m, (unsigned)n);
+    for (size_t i = 0; i < n; i++)
+      mput8(m, (uint8_t)label[i]);
+  }
+  while (rest != NULL && *rest != '\0') {
+    size_t n = strcspn(rest, ".");
+    mput8(m, (unsigned)n);
+    for (size_t i = 0; i < n; i++)
+      mput8(m, (uint8_t)rest[i]);
+    rest += n;
+    if (*rest == '.')
+      rest++;
+  }
+  mput8(m, 0);
+}
+
+static size_t rdata_start(msg_t *m, const char *label, const char *rest, unsigned type,
+                          bool flush, uint32_t ttl)
+{
+  put_name(m, label, rest);
+  mput16(m, type);
+  mput16(m, CLASS_IN | (flush ? 0x8000u : 0));
+  mput32(m, ttl);
+  mput16(m, 0);
+  return m->at;
+}
+
+static void rdata_end(msg_t *m, size_t start)
+{
+  size_t n = m->at - start;
+
+  if (!m->err) {
+    m->buf[start - 2] = (uint8_t)(n >> 8);
+    m->buf[start - 1] = (uint8_t)n;
+  }
+}
+
+/* A name at *at: its first label into first, the rest dotted into rest. */
+static bool read_name(const uint8_t *buf, size_t len, size_t *at, char *first, size_t fsize,
+                      char *rest, size_t rsize)
+{
+  size_t p = *at, n = 0, labels = 0;
+  bool   jumped = false;
+  int    hops = 0;
+
+  first[0] = '\0';
+  rest[0] = '\0';
+  for (;;) {
+    unsigned l;
+    if (p >= len)
+      return false;
+    l = buf[p];
+    if ((l & 0xC0u) == 0xC0u) {
+      if (p + 1 >= len || ++hops > 16)
+        return false;
+      if (!jumped)
+        *at = p + 2;
+      jumped = true;
+      p = (l & 0x3Fu) << 8 | buf[p + 1];
+      continue;
+    }
+    p++;
+    if (l == 0)
+      break;
+    if (p + l > len)
+      return false;
+    if (labels == 0)
+      snprintf(first, fsize, "%.*s", (int)l, (const char *)buf + p);
+    else {
+      if (n > 0 && n + 1 < rsize)
+        rest[n++] = '.';
+      for (unsigned i = 0; i < l && n + 1 < rsize; i++)
+        rest[n++] = (char)buf[p + i];
+      rest[n] = '\0';
+    }
+    labels++;
+    p += l;
+  }
+  if (!jumped)
+    *at = p;
+  return true;
+}
+
+static void whole(const char *first, const char *rest, char *out, size_t size)
+{
+  if (rest[0] != '\0')
+    snprintf(out, size, "%s.%s", first, rest);
+  else
+    snprintf(out, size, "%s", first);
+}
+
+static unsigned mget16(const uint8_t *p)
+{
+  return (unsigned)p[0] << 8 | p[1];
+}
+
+/* --- the browser -------------------------------------------------------------- */
+
+size_t np_mdns_query(uint8_t *buf, size_t size, uint16_t id)
+{
+  msg_t m = { buf, size, 12, false };
+
+  if (size < 12)
+    return 0;
+  memset(buf, 0, 12);
+  buf[0] = (uint8_t)(id >> 8);
+  buf[1] = (uint8_t)id;
+  buf[5] = 4;                                   /* four questions */
+  for (unsigned k = 0; k < 4; k++) {
+    put_name(&m, NULL, kinds[k]);
+    mput16(&m, TYPE_PTR);
+    mput16(&m, CLASS_IN);
+  }
+  return m.err ? 0 : m.at;
+}
+
+static int kind_of(const char *rest)
+{
+  for (int k = 0; k < 4; k++)
+    if (strcasecmp(rest, kinds[k]) == 0)
+      return k;
+  return -1;
+}
+
+static np_found_t *found_named(const char *instance, bool make)
+{
+  np_found_t *free_one = NULL;
+
+  for (unsigned i = 0; i < FOUND_MOST; i++) {
+    if (found[i].instance[0] == '\0') {
+      if (free_one == NULL)
+        free_one = &found[i];
+      continue;
+    }
+    if (strcasecmp(found[i].instance, instance) == 0)
+      return &found[i];
+  }
+  if (!make || free_one == NULL)
+    return NULL;
+  memset(free_one, 0, sizeof *free_one);
+  snprintf(free_one->instance, sizeof free_one->instance, "%s", instance);
+  return free_one;
+}
+
+/* A TXT record's key=value strings into f (RFC 6763 6). */
+static void take_txt(np_found_t *f, const uint8_t *p, size_t len)
+{
+  size_t at = 0;
+
+  while (at < len) {
+    unsigned    l = p[at++];
+    char        kv[256];
+    const char *v;
+    if (at + l > len)
+      return;
+    snprintf(kv, sizeof kv, "%.*s", (int)l, (const char *)p + at);
+    at += l;
+    v = strchr(kv, '=');
+    if (v == NULL)
+      continue;
+    v++;
+#define KEY(k) (strncasecmp(kv, k "=", sizeof k) == 0)
+    if (KEY("rp"))
+      snprintf(f->rp, sizeof f->rp, "%s", v);
+    else if (KEY("ty"))
+      snprintf(f->ty, sizeof f->ty, "%s", v);
+    else if (KEY("pdl"))
+      snprintf(f->pdl, sizeof f->pdl, "%s", v);
+    else if (KEY("URF"))
+      snprintf(f->urf, sizeof f->urf, "%s", v);
+    else if (KEY("note"))
+      snprintf(f->note, sizeof f->note, "%s", v);
+    else if (KEY("UUID"))
+      snprintf(f->uuid, sizeof f->uuid, "%s", v);
+    else if (KEY("Color"))
+      f->color = *v == 'T' || *v == 't';
+    else if (KEY("Duplex"))
+      f->duplex = *v == 'T' || *v == 't';
+    else if (KEY("TLS"))
+      f->tls_only = false;
+#undef KEY
+  }
+}
+
+void np_mdns_heard(const uint8_t *buf, size_t len, uint32_t from)
+{
+  unsigned qd, an, ns, ar;
+  size_t   at = 12;
+  struct { char host[96]; uint32_t addr; } hosts[8];
+  unsigned nhosts = 0;
+  unsigned long now = np_now_cs();
+
+  if (len < 12 || (mget16(buf + 2) & 0x8000u) == 0)
+    return;                                     /* not a response */
+  qd = mget16(buf + 4);
+  an = mget16(buf + 6);
+  ns = mget16(buf + 8);
+  ar = mget16(buf + 10);
+  for (unsigned i = 0; i < qd; i++) {
+    char a[96], b[256];
+    if (!read_name(buf, len, &at, a, sizeof a, b, sizeof b) || at + 4 > len)
+      return;
+    at += 4;
+  }
+  lock();
+  for (unsigned i = 0; i < an + ns + ar; i++) {
+    char     first[96], rest[256];
+    unsigned type, rdlen;
+    size_t   rd;
+    int      k;
+    if (!read_name(buf, len, &at, first, sizeof first, rest, sizeof rest) || at + 10 > len)
+      break;
+    type = mget16(buf + at);
+    rdlen = mget16(buf + at + 8);
+    rd = at + 10;
+    if (rd + rdlen > len)
+      break;
+    at = rd + rdlen;
+    if (type == TYPE_PTR) {
+      char tf[96], tr[256];
+      size_t p = rd;
+      char   name[300];
+      whole(first, rest, name, sizeof name);
+      if ((k = kind_of(name)) >= 0 && read_name(buf, len, &p, tf, sizeof tf, tr, sizeof tr) &&
+          strcasecmp(tr, kinds[k]) == 0) {
+        np_found_t *f = found_named(tf, true);
+        if (f != NULL) {
+          f->kinds |= 1u << k;
+          f->heard = now;
+        }
+      }
+    } else if (type == TYPE_SRV && rdlen >= 7 && (k = kind_of(rest)) >= 0) {
+      np_found_t *f = found_named(first, true);
+      char        tf[96], tr[256];
+      size_t      p = rd + 6;
+      if (f != NULL && read_name(buf, len, &p, tf, sizeof tf, tr, sizeof tr)) {
+        f->kinds |= 1u << k;
+        f->port[k] = (uint16_t)mget16(buf + rd + 4);
+        whole(tf, tr, f->host, sizeof f->host);
+        f->heard = now;
+      }
+    } else if (type == TYPE_TXT && (k = kind_of(rest)) >= 0) {
+      np_found_t *f = found_named(first, true);
+      if (f != NULL && (k == 0 || k == 1 || f->rp[0] == '\0'))
+        take_txt(f, buf + rd, rdlen);
+    } else if (type == TYPE_A && rdlen == 4 && nhosts < 8) {
+      whole(first, rest, hosts[nhosts].host, sizeof hosts[nhosts].host);
+      hosts[nhosts].addr = (uint32_t)buf[rd] << 24 | (uint32_t)buf[rd + 1] << 16 |
+                           (uint32_t)buf[rd + 2] << 8 | buf[rd + 3];
+      nhosts++;
+    }
+  }
+  for (unsigned i = 0; i < FOUND_MOST; i++) {
+    np_found_t *f = &found[i];
+    if (f->instance[0] == '\0' || f->host[0] == '\0')
+      continue;
+    for (unsigned h = 0; h < nhosts; h++)
+      if (strcasecmp(hosts[h].host, f->host) == 0)
+        f->addr = hosts[h].addr;
+    if (f->addr == 0 && f->heard == now)
+      f->addr = from;
+  }
+  unlock();
+}
+
+bool np_mdns_found(unsigned i, np_found_t *out)
+{
+  unsigned n = 0;
+  bool     ok = false;
+
+  lock();
+  for (unsigned k = 0; k < FOUND_MOST && !ok; k++)
+    if (found[k].instance[0] != '\0' && found[k].addr != 0 && n++ == i) {
+      *out = found[k];
+      ok = true;
+    }
+  unlock();
+  return ok;
+}
+
+void np_mdns_forget(void)
+{
+  lock();
+  memset(found, 0, sizeof found);
+  unlock();
+}
+
+void np_found_uri(const np_found_t *f, bool prefer_tls, char *out, size_t size)
+{
+  char addr[20];
+
+  snprintf(addr, sizeof addr, "%u.%u.%u.%u", (unsigned)(f->addr >> 24), (unsigned)(f->addr >> 16 & 255),
+           (unsigned)(f->addr >> 8 & 255), (unsigned)(f->addr & 255));
+  if ((f->kinds & NP_KIND_IPPS) != 0 && (prefer_tls || (f->kinds & NP_KIND_IPP) == 0))
+    snprintf(out, size, "ipps://%s:%u/%s", addr, f->port[1], f->rp[0] != '\0' ? f->rp : "ipp/print");
+  else if ((f->kinds & NP_KIND_IPP) != 0)
+    snprintf(out, size, "ipp://%s:%u/%s", addr, f->port[0], f->rp[0] != '\0' ? f->rp : "ipp/print");
+  else if ((f->kinds & NP_KIND_RAW) != 0)
+    snprintf(out, size, "socket://%s:%u", addr, f->port[2] != 0 ? f->port[2] : 9100);
+  else if ((f->kinds & NP_KIND_LPR) != 0)
+    snprintf(out, size, "lpd://%s:%u/%s", addr, f->port[3] != 0 ? f->port[3] : 515,
+             f->rp[0] != '\0' ? f->rp : "lp");
+  else
+    out[0] = '\0';
+}
+
+/* --- the responder ------------------------------------------------------------- */
+
+#define ADVERTS_MOST 8u
+static np_advert_t adverts[ADVERTS_MOST];
+static unsigned    nadverts;
+static char        host[64];
+
+static const char ipp_type[] = "_ipp._tcp.local";
+static const char sub_universal[] = "_universal._sub._ipp._tcp.local";
+static const char sub_print[] = "_print._sub._ipp._tcp.local";
+
+void np_mdns_set_adverts(const np_advert_t *a, unsigned n, const char *host_label)
+{
+  lock();
+  nadverts = n < ADVERTS_MOST ? n : ADVERTS_MOST;
+  if (nadverts > 0)
+    memcpy(adverts, a, nadverts * sizeof *a);
+  snprintf(host, sizeof host, "%s", host_label);
+  unlock();
+}
+
+static void txt_kv(msg_t *m, const char *k, const char *v)
+{
+  size_t kl = strlen(k), vl = strlen(v);
+
+  if (kl + 1 + vl > 255)
+    vl = 255 - kl - 1;
+  mput8(m, (unsigned)(kl + 1 + vl));
+  for (size_t i = 0; i < kl; i++)
+    mput8(m, (uint8_t)k[i]);
+  mput8(m, '=');
+  for (size_t i = 0; i < vl; i++)
+    mput8(m, (uint8_t)v[i]);
+}
+
+/* SRV and TXT for one advert (TTL 0 says goodbye). */
+static void put_instance(msg_t *m, const np_advert_t *a, uint32_t ttl, unsigned *count)
+{
+  size_t s;
+
+  s = rdata_start(m, a->instance, ipp_type, TYPE_SRV, true, ttl);
+  mput16(m, 0);
+  mput16(m, 0);
+  mput16(m, a->port);
+  put_name(m, host, "local");
+  rdata_end(m, s);
+  s = rdata_start(m, a->instance, ipp_type, TYPE_TXT, true, ttl);
+  txt_kv(m, "txtvers", "1");
+  txt_kv(m, "qtotal", "1");
+  txt_kv(m, "rp", a->rp);
+  txt_kv(m, "ty", a->txt_ty);
+  txt_kv(m, "product", "(RISC OS)");
+  txt_kv(m, "pdl", a->pdl);
+  txt_kv(m, "Color", a->color ? "T" : "F");
+  txt_kv(m, "Duplex", a->duplex ? "T" : "F");
+  txt_kv(m, "kind", "document");
+  txt_kv(m, "priority", "50");
+  txt_kv(m, "URF", "none");
+  rdata_end(m, s);
+  *count += 2;
+}
+
+static void put_ptrs(msg_t *m, const char *type, uint32_t ttl, unsigned *count)
+{
+  for (unsigned i = 0; i < nadverts; i++) {
+    size_t s = rdata_start(m, NULL, type, TYPE_PTR, false, ttl);
+    put_name(m, adverts[i].instance, ipp_type);
+    rdata_end(m, s);
+    (*count)++;
+  }
+}
+
+static void put_addrs(msg_t *m, const uint32_t *addrs, unsigned n, uint32_t ttl, unsigned *count)
+{
+  for (unsigned i = 0; i < n; i++) {
+    size_t s = rdata_start(m, host, "local", TYPE_A, true, ttl);
+    mput32(m, addrs[i]);
+    rdata_end(m, s);
+    (*count)++;
+  }
+}
+
+static void header(uint8_t *buf, uint16_t id, unsigned answers, unsigned extra)
+{
+  buf[0] = (uint8_t)(id >> 8);
+  buf[1] = (uint8_t)id;
+  buf[2] = 0x84;                                /* a response, authoritative */
+  buf[3] = 0;
+  buf[4] = buf[5] = 0;
+  buf[6] = (uint8_t)(answers >> 8);
+  buf[7] = (uint8_t)answers;
+  buf[8] = buf[9] = 0;
+  buf[10] = (uint8_t)(extra >> 8);
+  buf[11] = (uint8_t)extra;
+}
+
+size_t np_mdns_answer(const uint8_t *q, size_t qlen, uint16_t from_port, uint8_t *buf, size_t size,
+                      const uint32_t *addrs, unsigned naddrs, bool *unicast)
+{
+  msg_t    m = { buf, size, 12, false };
+  unsigned qd, answers = 0, extra = 0;
+  size_t   at = 12;
+  bool     want_extra = false;
+  char     hostname[80];
+
+  *unicast = from_port != 5353;
+  if (qlen < 12 || (mget16(q + 2) & 0x8000u) != 0)
+    return 0;
+  lock();
+  if (nadverts == 0) {
+    unlock();
+    return 0;
+  }
+  snprintf(hostname, sizeof hostname, "%s.local", host);
+  qd = mget16(q + 4);
+  for (unsigned i = 0; i < qd && i < 16; i++) {
+    char     first[96], rest[256], name[300];
+    unsigned type, klass;
+    if (!read_name(q, qlen, &at, first, sizeof first, rest, sizeof rest) || at + 4 > qlen)
+      break;
+    type = mget16(q + at);
+    klass = mget16(q + at + 2);
+    at += 4;
+    if ((klass & 0x8000u) != 0)
+      *unicast = true;
+    whole(first, rest, name, sizeof name);
+    if (type == TYPE_PTR || type == TYPE_ANY) {
+      if (strcasecmp(name, ipp_type) == 0 || strcasecmp(name, sub_universal) == 0 ||
+          strcasecmp(name, sub_print) == 0) {
+        put_ptrs(&m, name, TTL, &answers);
+        want_extra = true;
+        continue;
+      }
+      if (strcasecmp(name, services) == 0) {
+        size_t s = rdata_start(&m, NULL, services, TYPE_PTR, false, TTL);
+        put_name(&m, NULL, ipp_type);
+        rdata_end(&m, s);
+        answers++;
+        continue;
+      }
+    }
+    if ((type == TYPE_A || type == TYPE_ANY) && strcasecmp(name, hostname) == 0) {
+      put_addrs(&m, addrs, naddrs, TTL_HOST, &answers);
+      continue;
+    }
+    if ((type == TYPE_SRV || type == TYPE_TXT || type == TYPE_ANY) && strcasecmp(rest, ipp_type) == 0)
+      for (unsigned k = 0; k < nadverts; k++)
+        if (strcasecmp(first, adverts[k].instance) == 0) {
+          put_instance(&m, &adverts[k], TTL, &answers);
+          want_extra = true;
+        }
+  }
+  if (answers > 0 && want_extra) {
+    /* RFC 6763 12: the SRV, TXT and address records in the additional
+     * section, so that one answer is enough. */
+    for (unsigned k = 0; k < nadverts; k++)
+      put_instance(&m, &adverts[k], TTL, &extra);
+    put_addrs(&m, addrs, naddrs, TTL_HOST, &extra);
+  }
+  unlock();
+  if (m.err || answers == 0)
+    return 0;
+  header(buf, *unicast && from_port != 5353 ? (uint16_t)mget16(q) : 0, answers, extra);
+  if (*unicast && from_port != 5353) {
+    /* A legacy unicast answer repeats the questions (RFC 6762 6.7); ours
+     * needs none of them to be understood, so it has none, as many do. */
+  }
+  return m.at;
+}
+
+size_t np_mdns_announce(uint8_t *buf, size_t size, const uint32_t *addrs, unsigned naddrs,
+                        bool goodbye)
+{
+  msg_t    m = { buf, size, 12, false };
+  unsigned answers = 0;
+  uint32_t ttl = goodbye ? 0 : TTL;
+
+  lock();
+  if (nadverts == 0) {
+    unlock();
+    return 0;
+  }
+  put_ptrs(&m, ipp_type, ttl, &answers);
+  put_ptrs(&m, sub_universal, ttl, &answers);
+  for (unsigned k = 0; k < nadverts; k++)
+    put_instance(&m, &adverts[k], ttl, &answers);
+  if (!goodbye)
+    put_addrs(&m, addrs, naddrs, TTL_HOST, &answers);
+  unlock();
+  if (m.err)
+    return 0;
+  header(buf, 0, answers, 0);
+  return m.at;
+}
