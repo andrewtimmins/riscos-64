@@ -116,6 +116,7 @@ RES_EXTRA := $(WORK)/PhoneLinkApp,e1f Apps.!PhoneLink.PhoneLinkApp \
              App/Resources/!Run,feb Apps.!PhoneLink.!Run \
              App/Resources/!Boot,feb Apps.!PhoneLink.!Boot \
              App/Resources/!Help Apps.!PhoneLink.!Help \
+             App/Resources/Messages Apps.!PhoneLink.Messages \
              $(WORK)/Sprites,ff9 Apps.!PhoneLink.!Sprites \
              $(WORK)/Sprites,ff9 Apps.!PhoneLink.Sprites \
              $(WORK)/Templates Apps.!PhoneLink.Templates
