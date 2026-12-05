@@ -24,7 +24,8 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -D_DEFAULT_SOURCE
 
-all: work/screentest work/nettest work/netshots work/pageshots work/mousetest work/boardtest work/kbtest work/archtest work/themetest
+all: work/screentest work/nettest work/netshots work/pageshots work/mousetest work/boardtest work/kbtest work/archtest work/themetest work/clicktest
+	./work/clicktest
 	./work/archtest
 	./work/themetest
 	./work/kbtest $(KB_FIRMWARE)
@@ -153,6 +154,23 @@ work/pageshots: pageshots.c $(PAGE_SOURCES) $(PAGE_HEADERS)
 work/netshots: netshots.c ../c/netlayout ../c/netmodel ../c/netfiles work/inc/netpage.h work/inc/netfiles.h work/inc/uipage.h \
                work/inc/inetstat.h
 	$(CC) $(CFLAGS) -o $@ netshots.c -x c ../c/netlayout -x c ../c/netmodel -x c ../c/netfiles
+
+# Configure's own window (c.configure) through c.uipage and c.uikit into a
+# small Wimp, every page icon clicked in Classic and Modern (clicktest.c);
+# the SWI names from KernelLib's headers (built by the image's build).
+KLIB := ../../../../Lib/KernelLib
+
+work/clickinc:
+	@mkdir -p work/clickinc
+	@ln -sf "$(abspath $(KLIB))/h/kernel" work/clickinc/kernel.h
+	@ln -sf "$(abspath $(KLIB))/h/swis" work/clickinc/swis.h
+	@ln -sf "$(abspath $(KLIB))/work/inc/swinums.h" work/clickinc/swinums.h
+	@ln -sf "$(abspath $(KLIB))/work/inc/swinums_os.h" work/clickinc/swinums_os.h
+	@ln -sf "$(abspath ..)/h/plugin" work/clickinc/plugin.h
+	@ln -sf "$(abspath ..)/h/uipage" work/clickinc/uipage.h
+
+work/clicktest: clicktest.c ../c/configure ../c/uipage ../c/uikit ../h/plugin ../h/uipage | work/clickinc
+	$(CC) $(CFLAGS) -Iwork/clickinc -Wno-format-truncation -Wno-restrict -fsanitize=address,undefined -o $@ clicktest.c -x c ../c/uipage -x c ../c/uikit
 
 clean:
 	rm -rf work
