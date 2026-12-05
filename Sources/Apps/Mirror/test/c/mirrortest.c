@@ -45,6 +45,7 @@
 
 #include "adb.h"
 #include "adbkey.h"
+#include "adbmdns.h"
 #include "adbpair.h"
 #include "adbtls.h"
 #include "scrcpy.h"
@@ -210,6 +211,47 @@ static int unit(void)
       fclose(f);
     }
     adbkey_free(&k);
+  }
+  /* c.adbmdns: the question, and an answer as Android's responder gives
+   * one (PTR, SRV with its target compressed, A in the additionals) */
+  {
+    uint8_t         q[128], a[512];
+    size_t          n = adbmdns_query(q, sizeof q, 0x1234, ADBMDNS_PAIRING, true), at = 12, srv_rd;
+    adbmdns_found_t f[ADBMDNS_MOST];
+    unsigned        nf;
+    static const char type[] = "\x10_adb-tls-pairing\x04_tcp\x05local";
+    CHECK(n == 12 + 29 + 4 && q[0] == 0x12 && q[1] == 0x34 && q[5] == 1);
+    CHECK(memcmp(q + 12, type, 28) == 0 && q[40] == 0 && q[42] == 12 && q[43] == 0x80 && q[44] == 1);
+    memset(a, 0, sizeof a);
+    a[2] = 0x84;                                    /* response, authoritative */
+    a[7] = 2;                                       /* PTR, SRV */
+    a[11] = 1;                                      /* A */
+    memcpy(a + at, type, 29);                       /* the type's name at 12 */
+    at += 29;
+    a[at + 1] = 12; a[at + 3] = 1; a[at + 7] = 120; /* PTR IN 120 */
+    a[at + 9] = 13;
+    at += 10;
+    a[at++] = 10; memcpy(a + at, "studio-abc", 10); at += 10;
+    a[at++] = 0xC0; a[at++] = 12;                   /* the instance at 51 */
+    a[at++] = 0xC0; a[at++] = 51;                   /* SRV's name */
+    a[at + 1] = 33; a[at + 2] = 0x80; a[at + 3] = 1; a[at + 7] = 120;
+    a[at + 9] = 6 + 14;
+    at += 10;
+    srv_rd = at;
+    a[at + 4] = 37123 >> 8; a[at + 5] = 37123 & 255;
+    at += 6;
+    a[at++] = 11; memcpy(a + at, "Android_xyz", 11); at += 11;
+    a[at++] = 0xC0; a[at++] = 12 + 22;              /* "local" */
+    a[at++] = 0xC0; a[at++] = (uint8_t)(srv_rd + 6);
+    a[at + 1] = 1; a[at + 3] = 1; a[at + 7] = 120; a[at + 9] = 4;
+    at += 10;
+    a[at++] = 192; a[at++] = 168; a[at++] = 0; a[at++] = 42;
+    nf = adbmdns_heard(a, at, 0x0A000001u, ADBMDNS_PAIRING, f, 0);
+    CHECK(nf == 1 && strcmp(f[0].instance, "studio-abc") == 0 && f[0].port == 37123);
+    CHECK(nf == 1 && strcmp(f[0].host, "Android_xyz.local") == 0 && f[0].addr == 0xC0A8002Au);
+    CHECK(adbmdns_heard(a, at, 0x0A000001u, ADBMDNS_CONNECT, f, 0) == 0);   /* not the type asked */
+    a[2] = 0;                                       /* a question is not an answer */
+    CHECK(adbmdns_heard(a, at, 0x0A000001u, ADBMDNS_PAIRING, f, 0) == 0);
   }
   test_delayed_ack();
   printf("Mirror unit: %d checks, %d failed\n", checks, failed);
@@ -555,7 +597,10 @@ static int tcp_to(const char *host, int port)
   return fd;
 }
 
-/* mirrortest pair <host> <port> <code> */
+/* mirrortest pair <host> <port> <code>, or pairpw with a password taken
+ * whole (the QR code's P:, as Android Studio pairs) */
+static bool whole_password;
+
 static int pair(const char *host, int port, const char *code)
 {
   adbkey_t        k;
@@ -575,7 +620,8 @@ static int pair(const char *host, int port, const char *code)
   }
   clock_gettime(CLOCK_MONOTONIC, &ts);
   start = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-  if (!adbpair(&t, &k, code, name, sizeof name, err, sizeof err)) {
+  if (!(whole_password ? adbpair_password(&t, &k, code, name, sizeof name, err, sizeof err)
+                       : adbpair(&t, &k, code, name, sizeof name, err, sizeof err))) {
     ev("pair-failed %s", err);
     return 1;
   }
@@ -760,6 +806,10 @@ int main(int argc, char **argv)
     return unit();
   if (argc >= 5 && strcmp(argv[1], "pair") == 0)
     return pair(argv[2], atoi(argv[3]), argv[4]);
+  if (argc >= 5 && strcmp(argv[1], "pairpw") == 0) {
+    whole_password = true;
+    return pair(argv[2], atoi(argv[3]), argv[4]);
+  }
   if (argc >= 6 && strcmp(argv[1], "live") == 0)
     return live(argv[2], atoi(argv[3]), argv[4], argv[5], argc >= 7 ? atoi(argv[6]) : 5);
   fprintf(stderr, "mirrortest unit | pair <host> <port> <code> | live <host> <port> <jar> <out.h264> [seconds]\n");

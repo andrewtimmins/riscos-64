@@ -24,16 +24,33 @@ ADB     := ../../../HWSupport/ADB
 MBED    := ../../../Lib/mbedTLS/upstream
 CFLAGS  := -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -O1 -g -Wall -Wextra -Wno-unused-parameter \
            -I$(WORK)/inc -I$(MBED)/include $(EXTRA)
-CORE    := $(ADB)/c/adb $(ADB)/c/adbkey $(ADB)/c/adbtls $(ADB)/c/adbpair $(ADB)/c/spake2 ../c/scrcpy
+CORE    := $(ADB)/c/adb $(ADB)/c/adbkey $(ADB)/c/adbtls $(ADB)/c/adbpair $(ADB)/c/spake2 $(ADB)/c/adbmdns ../c/scrcpy
 MBED_SRC := $(wildcard $(MBED)/library/*.c)
 MBED_OBJ := $(patsubst $(MBED)/library/%.c,$(WORK)/mbed/%.o,$(MBED_SRC))
 
-.PHONY: all test clean
+.PHONY: all test shots clean
 
-all: $(WORK)/mirrortest
+all: $(WORK)/mirrortest $(WORK)/qrtest
 
-test: $(WORK)/mirrortest
+# qrcheck: c.qrcode module for module against python3-qrcode at every
+# mask, and read back by libzbar (Debian's libzbar0).
+test: $(WORK)/mirrortest $(WORK)/qrtest
 	./$(WORK)/mirrortest unit
+	python3 -I qrcheck $(WORK)/qrtest
+
+$(WORK)/qrtest: c/qrtest.c ../c/qrcode ../h/qrcode | $(WORK)/inc/.made
+	$(HOSTCC) $(CFLAGS) -o $@ c/qrtest.c -x c ../c/qrcode
+
+# The Connect window drawn on this computer (c.connect's layout, Configure's
+# c.uikit and uk_cards): work/shots/connect-{qr,other}-{classic,light,dark}.png.
+CFG := ../../../SystemRes/DesktopBoot/Configure
+$(WORK)/connshots: c/connshots.c ../c/connect ../h/connect ../c/qrcode ../h/qrcode $(CFG)/c/uikit $(CFG)/h/uipage | $(WORK)/inc/.made
+	$(HOSTCC) $(CFLAGS) -DCONNECT_HOST -o $@ c/connshots.c -x c ../c/connect -x c ../c/qrcode -x c $(CFG)/c/uikit
+
+shots: $(WORK)/connshots
+	@mkdir -p $(WORK)/shots
+	./$(WORK)/connshots $(WORK)/shots
+	python3 -I connrender $(WORK)/shots ../../../SystemRes/DesktopBoot/Themes $(WORK)/shots
 
 $(WORK)/inc/.made: GNUmakefile
 	@mkdir -p $(WORK)/inc
@@ -42,7 +59,11 @@ $(WORK)/inc/.made: GNUmakefile
 	ln -sf $(abspath $(ADB)/h/adbtls) $(WORK)/inc/adbtls.h
 	ln -sf $(abspath $(ADB)/h/adbpair) $(WORK)/inc/adbpair.h
 	ln -sf $(abspath $(ADB)/h/spake2) $(WORK)/inc/spake2.h
+	ln -sf $(abspath $(ADB)/h/adbmdns) $(WORK)/inc/adbmdns.h
 	ln -sf $(abspath ../h/scrcpy) $(WORK)/inc/scrcpy.h
+	ln -sf $(abspath ../h/qrcode) $(WORK)/inc/qrcode.h
+	ln -sf $(abspath ../h/connect) $(WORK)/inc/connect.h
+	ln -sf $(abspath ../../../SystemRes/DesktopBoot/Configure/h/uipage) $(WORK)/inc/uipage.h
 	touch $@
 
 $(WORK)/mbed/%.o: $(MBED)/library/%.c
@@ -53,7 +74,7 @@ $(WORK)/libmbed.a: $(MBED_OBJ)
 	rm -f $@
 	ar rcs $@ $^
 
-$(WORK)/mirrortest: c/mirrortest.c $(CORE) $(ADB)/h/adb $(ADB)/h/adbkey $(ADB)/h/adbtls $(ADB)/h/adbpair $(ADB)/h/spake2 ../h/scrcpy $(WORK)/libmbed.a | $(WORK)/inc/.made
+$(WORK)/mirrortest: c/mirrortest.c $(CORE) $(ADB)/h/adb $(ADB)/h/adbkey $(ADB)/h/adbtls $(ADB)/h/adbpair $(ADB)/h/spake2 $(ADB)/h/adbmdns ../h/scrcpy $(WORK)/libmbed.a | $(WORK)/inc/.made
 	$(HOSTCC) $(CFLAGS) -o $@ c/mirrortest.c $(foreach s,$(CORE),-x c $(s)) -x none $(WORK)/libmbed.a
 
 clean:
