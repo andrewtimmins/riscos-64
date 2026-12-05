@@ -124,9 +124,13 @@ Print-Job, Get-Jobs and Cancel-Job locally; no PPDs (driverless, as CUPS
 (cupsGetDests + cupsPrintFile), Chromium (the Dest calls) and Wine's
 winspool (cupsGetDests, cupsPrintFile) need nothing else.
 
-Not yet: the HTTP layer GTK's CUPS print backend drives its own requests
-with (httpPost, httpUpdate, ippRead/ippWrite on a connection); until then a
-Debian GTK program's print dialogue lists no CUPS printers.
+Not yet: GTK.  RiscOS-64's GTK 3 is built with no print backends (recipes/
+gtk3), and Debian's GTK CUPS backend drives its own HTTP requests
+(httpPost, httpUpdate, ippRead/ippWrite on a connection), which this
+library does not have.  The way on: a PrintSpool print backend built into
+our GTK (from its file backend), or those HTTP calls here against
+NetPrinters' server on 127.0.0.1:631.  test/gtkprint, a GTK program using
+GtkPrintOperation's export and cupsPrintFile, crashed on the board.
 
 ## 4. Not done tonight
 
@@ -153,6 +157,19 @@ PrintSpool to a raster-only and a PDF printer (drawn, sent, followed to
 completed, "Printed" logged); PrintSpool's PDF printer shared: avahi-browse
 on the host saw it with its TXT, ipptool's get-printer-attributes test
 passed, the host printed to it and PrintSpool's pdf: back end saved the PDF.
+
+Pinebook Pro (RMLoad, 05/12 04:22-04:29): the same: self-test twice,
+discovery, Caps on the NAS, a job through PrintSpool drawn as PWG raster
+and followed to completed, PrintSpool's PDF printer shared and printed to
+from the host (lpstat -h listed it).  libcups's cupstest on the board
+(from Sh): cupsGetDests listed PDF and EveRaster with their options,
+cupsPrintFile and the Create-Job / StartDocument / WriteRequestData /
+FinishDocument flow put jobs on PrintSpool, cupsDoRequest CUPS-Get-Printers
+answered, lpr queued a job, cupsGetJobs listed them all.  The File sharing
+page's Printers group drawn (Classic); its tick then read nothing (fixed:
+NetPrinters_Share 2).  test/gtkprint (a GTK 3 program printing through
+libcups) crashed (SIGSEGV) in this board's GTK before printing, with and
+without the launcher's environment: GTK printing is not proved.
 
 Host (test/run, every run): the self-test; two ippeveprinter printers (PDF
 and raster-only): Get-Printer-Attributes, Validate-Job accepting PDF and
