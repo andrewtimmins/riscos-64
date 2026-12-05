@@ -142,6 +142,13 @@ reference-check: SWIs $(SWIGEN)
 	  echo "Doc/Reference/OS is out of date: run gmake -C Sources/Kernel reference"; exit 1; fi
 	@echo "Doc/Reference/OS: up to date with the SWI definitions"
 
+# The splash's "Self-tests: n of m": m is the number of boot self-tests
+# c.start reports (h.bootscreen), counted here so that it cannot fall
+# behind a test added there.
+BOOT_TESTS := $(shell grep -o 'BOOT_TEST\(_SCREEN\)\?([a-z_0-9]*)' c/start | wc -l)
+$(OBJ)/bootscreen.o: CFLAGS += -DBOOTSCREEN_SELFTESTS=$(BOOT_TESTS)u
+$(OBJ)/bootscreen.o: c/start
+
 $(OBJ)/%.o: c/% | headers libraries generated
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
