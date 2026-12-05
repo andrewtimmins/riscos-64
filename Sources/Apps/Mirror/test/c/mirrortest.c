@@ -124,6 +124,7 @@ static void on_packet(void *ctx, const uint8_t *data, size_t len, bool config, b
 }
 
 static void test_spake2(void);
+static void test_delayed_ack(void);
 
 static int unit(void)
 {
@@ -210,8 +211,222 @@ static int unit(void)
     }
     adbkey_free(&k);
   }
+  test_delayed_ack();
   printf("Mirror unit: %d checks, %d failed\n", checks, failed);
   return failed != 0;
+}
+
+/* --- delayed_ack (c.adb), against a device in this program ------------------ *
+ * The device side as AOSP's adbd does it (adb.cpp handle_packet,
+ * sockets.cpp local_socket_flush_outgoing/incoming, send_ready): it
+ * lists delayed_ack in its CNXN, takes an OPEN's arg1 as what it may send
+ * ahead (CLSE if that does not match the feature), answers with an OKAY
+ * giving its own window (32 MB, INITIAL_DELAYED_ACK_BYTES), sends while
+ * its window is above 0 (one read past it), takes a 4-byte OKAY payload
+ * as bytes given back, and OKAYs each WRTE of ours with the bytes taken.
+ * Without the feature: one WRTE until an empty OKAY, both ways. */
+
+typedef struct {
+  bool     feature;                 /* the device lists delayed_ack */
+  bool     delayed;                 /* both do */
+  uint8_t *out;                     /* bytes for the host to read */
+  size_t   out_len, out_pos, out_cap;
+  int64_t  credit;                  /* what it may still send */
+  uint32_t host_id;
+  size_t   total, sent;             /* the stream it sends */
+  bool     waiting;                 /* classic: its WRTE not yet OKAYed */
+  bool     seen_okay;
+  unsigned ahead, ahead_most;       /* WRTEs sent since the host's last OKAY */
+  unsigned okays, bad;
+  size_t   took;                    /* bytes of the host's WRTEs */
+} fdev_t;
+
+static void fdev_put32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t fdev_get32(const uint8_t *p)
+{
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void fdev_msg(fdev_t *d, uint32_t cmd, uint32_t a0, uint32_t a1, const void *data, size_t len)
+{
+  if (d->out_len + 24 + len > d->out_cap) {
+    d->out_cap = (d->out_len + 24 + len) * 2;
+    d->out = realloc(d->out, d->out_cap);
+  }
+  fdev_put32(d->out + d->out_len, cmd);
+  fdev_put32(d->out + d->out_len + 4, a0);
+  fdev_put32(d->out + d->out_len + 8, a1);
+  fdev_put32(d->out + d->out_len + 12, (uint32_t)len);
+  fdev_put32(d->out + d->out_len + 16, 0);
+  fdev_put32(d->out + d->out_len + 20, cmd ^ 0xFFFFFFFFu);
+  if (len != 0)
+    memcpy(d->out + d->out_len + 24, data, len);
+  d->out_len += 24 + len;
+}
+
+static void fdev_stream(fdev_t *d)
+{
+  static uint8_t chunk[60000];
+
+  while (d->sent < d->total && (d->delayed ? d->credit > 0 : !d->waiting)) {
+    size_t n = d->total - d->sent < sizeof chunk ? d->total - d->sent : sizeof chunk;
+
+    for (size_t i = 0; i < n; i++)
+      chunk[i] = (uint8_t)((d->sent + i) * 7 + 3);
+    fdev_msg(d, ADB_WRTE, 77, d->host_id, chunk, n);
+    d->sent += n;
+    d->credit -= (int64_t)n;
+    d->waiting = true;
+    if (++d->ahead > d->ahead_most)
+      d->ahead_most = d->ahead;
+  }
+}
+
+static long fdev_send(void *ctx, const void *buf, size_t len)
+{
+  fdev_t        *d = ctx;
+  const uint8_t *m = buf, *data = m + 24;
+  uint32_t       cmd = fdev_get32(m), a0 = fdev_get32(m + 4), a1 = fdev_get32(m + 8), n = fdev_get32(m + 12);
+
+  if (len != 24 + n)
+    d->bad++;
+  switch (cmd) {
+  case ADB_CNXN: {
+    char banner[600];
+    /* longer than the host keeps, with the feature at the end */
+    snprintf(banner, sizeof banner, "device::ro.product.name=fake;ro.product.model=Fake phone;"
+             "ro.product.device=fake;features=sendrecv_v2_brotli,remount_shell,sendrecv_v2,abb_exec,"
+             "fixed_push_mkdir,fixed_push_symlink_timestamp,abb,shell_v2,cmd,ls_v2,apex,stat_v2,"
+             "sendrecv_v2_lz4,sendrecv_v2_zstd,sendrecv_v2_dry_run_send,openscreen_mdns,track_app%s",
+             d->feature ? ",delayed_ack" : "");
+    d->delayed = d->feature && memmem(data, n, "delayed_ack", 11) != NULL;
+    fdev_msg(d, ADB_CNXN, ADB_VERSION, 1024 * 1024, banner, strlen(banner));
+    break;
+  }
+  case ADB_OPEN:
+    d->host_id = a0;
+    if ((a1 != 0) != d->delayed) {
+      d->bad++;
+      fdev_msg(d, ADB_CLSE, 0, a0, NULL, 0);
+      break;
+    }
+    d->credit = a1;
+    if (d->delayed) {
+      uint8_t w[4];
+      fdev_put32(w, 32u * 1024u * 1024u);
+      fdev_msg(d, ADB_OKAY, 77, a0, w, 4);
+    } else
+      fdev_msg(d, ADB_OKAY, 77, a0, NULL, 0);
+    fdev_stream(d);
+    break;
+  case ADB_OKAY:
+    d->okays++;
+    d->ahead = 0;
+    if (d->delayed) {
+      if (n != 4)
+        d->bad++;
+      else
+        d->credit += (int32_t)fdev_get32(data);
+    } else {
+      if (n != 0)
+        d->bad++;
+      d->waiting = false;
+    }
+    fdev_stream(d);
+    break;
+  case ADB_WRTE:
+    d->took += n;
+    if (d->delayed) {
+      uint8_t w[4];
+      fdev_put32(w, n);
+      fdev_msg(d, ADB_OKAY, 77, a0, w, 4);
+    } else
+      fdev_msg(d, ADB_OKAY, 77, a0, NULL, 0);
+    break;
+  default:
+    break;
+  }
+  return (long)len;
+}
+
+static long fdev_recv(void *ctx, void *buf, size_t len, unsigned timeout_ms)
+{
+  fdev_t *d = ctx;
+  size_t  n = d->out_len - d->out_pos;
+
+  (void)timeout_ms;
+  if (n == 0)
+    return 0;
+  /* in pieces, as TCP gives them */
+  if (n > len)
+    n = len;
+  if (n > 3000)
+    n = 3000;
+  memcpy(buf, d->out + d->out_pos, n);
+  d->out_pos += n;
+  if (d->out_pos == d->out_len)
+    d->out_pos = d->out_len = 0;
+  return (long)n;
+}
+
+static void delayed_ack_run(bool feature)
+{
+  static fdev_t   d;
+  static adb_t    a;
+  static uint8_t  buf[70000];
+  adb_transport_t t = { fdev_send, fdev_recv, &d };
+  size_t          got = 0, bad_bytes = 0;
+  int             s;
+  bool            wrote;
+  static uint8_t  big[700000];
+
+  memset(&d, 0, sizeof d);
+  d.feature = feature;
+  d.total = 3 * 1024 * 1024 + 123;
+  adb_init(&a, &t, NULL);
+  CHECK(adb_connect(&a, 1000));
+  CHECK(a.delayed_ack == feature);
+  CHECK(strlen(a.banner) == sizeof a.banner - 1);       /* cut short, the feature found anyway */
+  s = adb_open(&a, "shell:fake", 1000);
+  CHECK(s >= 0);
+  while (s >= 0 && got < d.total) {
+    long n = adb_read(&a, s, buf, sizeof buf, 1000);
+    if (n <= 0)
+      break;
+    for (long i = 0; i < n; i++)
+      if (buf[i] != (uint8_t)((got + (size_t)i) * 7 + 3))
+        bad_bytes++;
+    got += (size_t)n;
+  }
+  CHECK(got == d.total);
+  CHECK(bad_bytes == 0);
+  CHECK(a.error[0] == 0);
+  CHECK(d.bad == 0);
+  if (feature)
+    CHECK(d.ahead_most > 3);                /* several WRTEs before an OKAY */
+  else
+    CHECK(d.ahead_most == 1);
+  wrote = s >= 0 && adb_write(&a, s, big, sizeof big, 1000);
+  CHECK(wrote);
+  while (d.out_len != d.out_pos)
+    (void)adb_pump(&a, 0);
+  CHECK(d.took == sizeof big);
+  CHECK(d.bad == 0);
+  ev("delayed_ack %s: %zu bytes read in order, at most %u WRTEs before an OKAY, %u OKAYs; %zu written",
+     feature ? "on" : "off", got, d.ahead_most, d.okays, d.took);
+  adb_close(&a, s);
+  adb_free(&a);
+  free(d.out);
+}
+
+static void test_delayed_ack(void)
+{
+  delayed_ack_run(true);
+  delayed_ack_run(false);
 }
 
 /* --- SPAKE2 (c.spake2) ---------------------------------------------------- */
