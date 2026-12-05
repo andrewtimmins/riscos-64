@@ -227,6 +227,7 @@ RESOLVER := ../../Sources/Networking/Resolver
 DRAWFILE := ../../Sources/Video/Render/DrawFile
 # Printing (Doc.Plans.Printing): the PDF printer driver and the print queue.
 PDRIVER  := ../../Sources/Printing/PDriver
+PDUMPSPT := ../../Sources/Printing/PDumperSpt
 PRINTSPOOL := ../../Sources/Printing/PrintSpool
 # MimeMap, after the resolver as in 32-bit RISC OS's ROM (BuildSys
 # Components.ROOL.BCM2835:144-149).
@@ -285,7 +286,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DEMO)/$(WORK)/WimpDemo $(WAYLAND)/$(WORK)/WaylandServer \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB $(DISPLAYLINK)/$(WORK)/DisplayLink $(CAMERA)/$(WORK)/Camera \
             $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth \
-            $(DRAWFILE)/$(WORK)/DrawFile $(PDRIVER)/$(WORK)/PDriver $(PRINTSPOOL)/$(WORK)/PrintSpool \
+            $(DRAWFILE)/$(WORK)/DrawFile $(PDRIVER)/$(WORK)/PDriver $(PDUMPSPT)/$(WORK)/PDumperSpt $(PRINTSPOOL)/$(WORK)/PrintSpool \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
             $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
@@ -360,6 +361,7 @@ components:
 	@$(MAKE) -s -C $(BLUETOOTH)
 	@$(MAKE) -s -C $(DRAWFILE)
 	@$(MAKE) -s -C $(PDRIVER)
+	@$(MAKE) -s -C $(PDUMPSPT)
 	@$(MAKE) -s -C $(PRINTSPOOL)
 	@$(MAKE) -s -C $(WIFI)
 	@$(MAKE) -s -C $(INTERNET)
