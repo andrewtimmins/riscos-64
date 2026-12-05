@@ -35,7 +35,7 @@ MBED_OBJ := $(patsubst $(MBED)/library/%.c,$(WORK)/mbed/%.o,$(MBED_SRC))
 
 all: $(WORK)/unit $(WORK)/peer $(WORK)/payloadhost $(WORK)/sendshots
 
-test: $(WORK)/unit $(WORK)/payloadhost
+test: $(WORK)/unit $(WORK)/payloadhost $(WORK)/sendshots
 	./$(WORK)/unit
 	python3 -I phonepeer.py
 	./$(WORK)/sendshots
