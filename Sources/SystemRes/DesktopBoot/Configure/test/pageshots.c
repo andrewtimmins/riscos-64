@@ -34,6 +34,7 @@
 #include "pinpage.h"
 #include "binpage.h"
 #include "phonepage.h"
+#include "devpage.h"
 #include "themepage.h"
 #include "sndpage.h"
 #include "prntpage.h"
@@ -1152,6 +1153,166 @@ static void queue(void)
   CHECK(showed("Page 1 of 3") && showed("Save as PDF") && showed("Per sheet"));
 }
 
+/* --- !PhoneLink's windows (Networking.PhoneLink App c.devlayout) -------------------- */
+
+/* The desktop font's widths as DejaVu Sans at 13 pixels draws them
+ * (netrender's stand-in), in OS units. */
+static int pl_width(const char *t)
+{
+  int w = 0;
+
+  for (; *t != 0; t++) {
+    unsigned char c = (unsigned char)*t;
+
+    w += strchr("iljI.,:;'|! ", c) != NULL ? 8 : strchr("mwMW", c) != NULL ? 22 : c >= 'A' && c <= 'Z' ? 18 : 15;
+  }
+  return w;
+}
+
+static bool pl_dark(void)
+{
+  const char *d = getenv("DARK");
+
+  return d != NULL && d[0] == '1';
+}
+
+static int plw_layout_v(const void *m) { return plw_layout(m); }
+static int plw_reply_v(const void *m) { return plw_reply(m); }
+
+/* Messages as it is on the screen: the conversations' pane at its left,
+ * the conversation, the compose bar along its foot (each laid out in
+ * its own window's coordinates, moved here to where the Wimp puts
+ * them). */
+static int dm_window_v(const void *mv)
+{
+  const dm_model_t *m = mv;
+  int               mark, h, lh;
+
+  ui_icon(UI_RULE, 0, -m->height, DM_LIST_W - 48, 0, "", 7, 0, false, false, 0, NULL, UK_NONE, 0);
+  ui_icon(UI_RULE, DM_LIST_W - 48, -m->height, DM_LIST_W - 4, 0, "", 7, 2, false, false, 0, NULL, UK_NONE, 0);
+  lh = dm_list(m);
+  CHECK(lh > 0);
+  h = dm_conversation(m);
+  mark = nitems;
+  (void)dm_compose(m, m->width - DM_LIST_W);
+  for (int i = mark; i < nitems; i++) {
+    items[i].box[0] += DM_LIST_W;
+    items[i].box[2] += DM_LIST_W;
+    items[i].box[1] -= m->height - DM_COMPOSE_H;
+    items[i].box[3] -= m->height - DM_COMPOSE_H;
+  }
+  return h > m->height ? m->height : h;
+}
+
+static void phonelink(void)
+{
+  static plw_model_t d;
+  static dm_model_t g;
+  static const struct { const char *app, *when, *title, *text; bool reply; } notes[] = {
+    { "Messages", "14:31", "Sam Taylor", "Lunch at one? The usual place.", true },
+    { "Calendar", "14:05", "Team meeting in 25 minutes", "Room 2, and online", false },
+    { "Photos", "13:12", "Backup complete", "42 photos backed up", false },
+  };
+  /* Invented people and numbers (Ofcom's drama range, 07700 900xxx). */
+  static const struct { const char *name, *number, *preview, *when; bool unread; } convs[] = {
+    { "Sam Taylor", "07700 900123", "Lunch at one? The usual place.", "14:31", true },
+    { "Alex Morgan", "07700 900456", "You: See you on Saturday", "11:02", false },
+    { "07700 900789", "07700 900789", "Your parcel is out for delivery today", "Yesterday", false },
+    { "Jo Patel", "07700 900321", "Thanks for the photos!", "03/12", false },
+  };
+  static const struct { const char *body, *time, *day; bool ours; } msgs[] = {
+    { "Are we still on for this week?", "18:40", "Friday 4 December", false },
+    { "Yes, Saturday works. Shall I book?", "18:52", "", true },
+    { "Please do, the window table if they have it.", "18:55", "", false },
+    { "Booked for 12:30.", "19:03", "", true },
+    { "Lunch at one? The usual place.", "14:31", "Today", false },
+  };
+
+  plw_width = pl_width;
+  memset(&d, 0, sizeof d);
+  d.modern = ui_cards();
+  d.dark = pl_dark();
+  d.dot = " \xB7 ";
+  d.have = d.connected = true;
+  snprintf(d.name, sizeof d.name, "Pixel 7");
+  snprintf(d.sprite, sizeof d.sprite, "phonechg");
+  snprintf(d.state, sizeof d.state, "Connected over Wi-Fi \xB7 Battery 57%%, charging");
+  snprintf(d.paired, sizeof d.paired, "Paired \xB7 at 192.168.0.31");
+  d.media_known = d.playing = true;
+  snprintf(d.media_title, sizeof d.media_title, "Sunrise");
+  snprintf(d.media_line, sizeof d.media_line, "The Band \xB7 Spotify, playing");
+  d.nnotes = 3;
+  for (int i = 0; i < 3; i++) {
+    snprintf(d.note[i].app, sizeof d.note[i].app, "%s", notes[i].app);
+    snprintf(d.note[i].when, sizeof d.note[i].when, "%s", notes[i].when);
+    snprintf(d.note[i].title, sizeof d.note[i].title, "%s", notes[i].title);
+    snprintf(d.note[i].text, sizeof d.note[i].text, "%s", notes[i].text);
+    d.note[i].reply = notes[i].reply;
+  }
+  shot("phonelink-device", PLW_WIDTH, NULL, plw_layout_v, &d);
+  CHECK(showed("Send file...") && showed("Messages...") && showed("Sunrise") && showed("Pause") &&
+        showed("Lunch at one? The usual place.") && showed("Reply") && showed("Dismiss"));
+  /* the buttons as wide as their words, none past the window */
+  {
+    int n = 0, right = 0;
+
+    for (int i = 0; i < nitems; i++)
+      if ((items[i].kind == UI_BUTTON || items[i].kind == UI_DEFAULT) && items[i].role >= PLR_SEND &&
+          items[i].role <= PLR_MESSAGES) {
+        n++;
+        CHECK(items[i].box[2] - items[i].box[0] >= pl_width(items[i].text) + 48);
+        if (items[i].box[2] > right)
+          right = items[i].box[2];
+      }
+    CHECK(n == 5 && right <= PLW_WIDTH - 16);
+  }
+  /* nothing playing, no notifications, not connected: the window shrinks */
+  d.connected = false;
+  d.media_known = false;
+  d.nnotes = 0;
+  shot("phonelink-device-off", PLW_WIDTH, NULL, plw_layout_v, &d);
+  CHECK(showed("Not connected.") && showed("No notifications from the phone."));
+  snprintf(d.reply_to, sizeof d.reply_to, "Reply to Sam Taylor in Messages");
+  shot("phonelink-reply", PLW_DWIDTH, NULL, plw_reply_v, &d);
+  CHECK(showed("Reply to Sam Taylor") && showed("Send"));
+
+  memset(&g, 0, sizeof g);
+  g.modern = ui_cards();
+  g.dark = pl_dark();
+  g.dot = " \xB7 ";
+  snprintf(g.phone, sizeof g.phone, "Pixel 7");
+  g.nconv = 4;
+  for (int i = 0; i < 4; i++) {
+    snprintf(g.conv[i].name, sizeof g.conv[i].name, "%s", convs[i].name);
+    snprintf(g.conv[i].number, sizeof g.conv[i].number, "%s", convs[i].number);
+    snprintf(g.conv[i].preview, sizeof g.conv[i].preview, "%s", convs[i].preview);
+    snprintf(g.conv[i].when, sizeof g.conv[i].when, "%s", convs[i].when);
+    dm_initials(g.conv[i].name, g.conv[i].initials, sizeof g.conv[i].initials);
+    g.conv[i].unread = convs[i].unread;
+    g.conv[i].thread = i + 1;
+  }
+  CHECK(strcmp(g.conv[0].initials, "ST") == 0 && strcmp(g.conv[2].initials, "#") == 0);
+  g.selected = 1;
+  g.nmsg = 5;
+  for (int i = 0; i < 5; i++) {
+    snprintf(g.msg[i].body, sizeof g.msg[i].body, "%s", msgs[i].body);
+    snprintf(g.msg[i].time, sizeof g.msg[i].time, "%s", msgs[i].time);
+    snprintf(g.msg[i].day, sizeof g.msg[i].day, "%s", msgs[i].day);
+    g.msg[i].ours = msgs[i].ours;
+  }
+  snprintf(g.text, sizeof g.text, "Perfect, see you there");
+  g.width = 1640;
+  g.height = 1000;
+  shot("phonelink-messages", 1640, NULL, dm_window_v, &g);
+  CHECK(showed("Alex Morgan") && showed("07700 900456") && showed("Booked for 12:30.") && showed("Today") &&
+        showed("Send") && showed("New"));
+  g.new_message = true;
+  g.nmsg = 0;
+  g.text[0] = 0;
+  shot("phonelink-messages-new", 1640, NULL, dm_window_v, &g);
+  CHECK(showed("To") && showed("Type the number"));
+}
+
 int main(void)
 {
   theme();
@@ -1159,6 +1320,7 @@ int main(void)
   pinboard();
   bin();
   phone();
+  phonelink();
   filer();
   desktops();
   jobs();

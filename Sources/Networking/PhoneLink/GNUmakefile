@@ -69,12 +69,39 @@ $(OBJ)/%.o: c/% $(HEADERS) | libraries headers
 # Resources), as !Power is (HWSupport.Portable): a program on CLib, its
 # Templates and Classic sprites made by mkapp, carried in ResourceFS as
 # Apps.!PhoneLink and started by *Desktop_PhoneLink.
-$(OBJ)/sdk/%.o: App/c/% h/phonelinkapi $(SDK_LIBC) | headers
+# !PhoneLink is made as Configure's pages are: its c.plugin, and the
+# Network page's c.uikit and c.uipage making App c.devlayout's icons
+# (as Desktop.Printers is).
+CFG       := ../../SystemRes/DesktopBoot/Configure
+APP_HDRS  := $(WORK)/inc/plugin.h $(WORK)/inc/uipage.h $(WORK)/inc/devpage.h
+APP_OBJS  := $(OBJ)/sdk/phonelink.o $(OBJ)/sdk/devlayout.o $(OBJ)/sdk/plugin.o $(OBJ)/sdk/uikit.o \
+             $(OBJ)/sdk/uipage.o
+
+$(WORK)/inc/plugin.h: $(CFG)/h/plugin
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+$(WORK)/inc/uipage.h: $(CFG)/h/uipage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+$(WORK)/inc/devpage.h: App/h/devpage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/sdk/%.o: App/c/% h/phonelinkapi $(APP_HDRS) $(SDK_LIBC) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/sdk/plugin.o: $(CFG)/c/plugin $(APP_HDRS) $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/sdk/uikit.o: $(CFG)/c/uikit $(APP_HDRS) $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/sdk/uipage.o: $(CFG)/c/uipage $(APP_HDRS) $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(WORK)/PhoneLinkTask: $(OBJ)/sdk/phonelink.o $(SDK_LIBC)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/phonelink.o
+$(WORK)/PhoneLinkTask: $(APP_OBJS) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(APP_OBJS)
 
 $(WORK)/PhoneLinkApp,e1f: $(WORK)/PhoneLinkTask
 	$(CROSS)strip -o $@ $<
