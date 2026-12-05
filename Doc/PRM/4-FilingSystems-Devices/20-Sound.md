@@ -399,14 +399,17 @@ flowchart LR
   on a full ring.
 - **PortAudio**:
   `Sources/Ports/recipes/portaudio/files/pa_riscos_soundstream.c`.
-- **ALSA**. The plan (`Doc/Plans/LinuxBinaries` 6.2) was Debian's
-  unmodified libasound with its pulse plugin as "default". The code
-  found only sets `ALSA_CONFIG_PATH`, for apps that bring
-  `share/alsa/alsa.conf` (`Sources/Ports/apps/mkdebapp/debcore.py`,
-  around line 1319). Its comment says "with it there are simply no
-  ALSA devices". No in-tree recipe configures the pulse plugin. Treat
-  ALSA output as **not available** unless an application supplies
-  that configuration itself.
+- **ALSA** (`Doc/Plans/LinuxBinaries` 6.2). A Debian program using
+  Debian's `libasound.so.2` directly plays through SoundStream: the launcher (`Sources/Ports/apps/UnixGUI/launch`, after `prepare`) appends
+  `/opt/unixgui/share/alsa/riscos.conf` to `ALSA_CONFIG_PATH` (after the
+  program's own `alsa.conf`, or Debian's in `!UnixGUI.share.alsa` for one that
+  carries none) and sets `ALSA_PLUGIN_DIR` to `/opt/unixgui/lib/alsa-lib`.
+  `riscos.conf` makes ALSA's `default` PCM and control Debian's alsa-plugins
+  `pulse` plugins, unmodified, which talk to our `libpulse.so.0`: each PCM is
+  one SoundStream stream mixed by SharedSound, its rate stepped there, and the
+  control is the system mixer (SoundControl). ALSA adds no mixing, resampling
+  or volume of its own (05/12/2026; packaged by `mkappsunix`).
+  A person's `~/.asoundrc` is still read last and may override.
 - **OSS and PipeWire** have no implementation.
 
 ### Video and audio synchronisation (mpv and hardware decode)

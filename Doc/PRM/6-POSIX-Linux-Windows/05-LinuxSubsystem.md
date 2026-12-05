@@ -315,11 +315,18 @@ and [SoundStream](../4-FilingSystems-Devices/21-SoundStream.md), for the archite
 - **SDL programs**: our `libSDL2-2.0.so.0` with the `riscos` audio driver.
 - **PortAudio programs** and openal-soft's PortAudio backend: our
   `libportaudio.so.2`.
-- **ALSA programs**: not routed. Debian's `libasound.so.2` is carried by
-  applications that need it, pointed at an `alsa.conf` with no devices,
-  so the program runs silently unless it falls back to PulseAudio
-  (`mkdebapp/debcore.py`). The plan to route ALSA's default device to
-  libpulse (`Doc/Plans/LinuxBinaries` 6.2) is not in the code.
+- **ALSA programs**: Debian's `libasound.so.2`, carried by the
+  applications that need it, gets ALSA's default device as Debian's
+  alsa-plugins `pulse` plugin on our libpulse (`Doc/Plans/LinuxBinaries`
+  6.2): the launcher (`Sources/Ports/apps/UnixGUI/launch`, after `prepare`) appends
+  `/opt/unixgui/share/alsa/riscos.conf` to `ALSA_CONFIG_PATH` (after the
+  program's own `alsa.conf`, or Debian's in `!UnixGUI.share.alsa` for one that
+  carries none) and sets `ALSA_PLUGIN_DIR` to `/opt/unixgui/lib/alsa-lib`.
+  `riscos.conf` makes ALSA's `default` PCM and control Debian's alsa-plugins
+  `pulse` plugins, unmodified, which talk to our `libpulse.so.0`: each PCM is
+  one SoundStream stream mixed by SharedSound, its rate stepped there, and the
+  control is the system mixer (SoundControl). ALSA adds no mixing, resampling
+  or volume of its own (05/12/2026; packaged by `mkappsunix`).
 
 ### Limitations
 

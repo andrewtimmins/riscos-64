@@ -156,9 +156,11 @@ defined then. Our own boot-time programs do not depend on `!Unix` at all.
 **Do Linux programs get RISC OS file types?** Ported ones (on CLib) do,
 through `,xxx` names. Debian binaries and Windows programs do not.
 
-**Why does my Debian program have no sound?** It probably uses ALSA,
-which is not routed to SoundStream yet. PulseAudio, SDL and PortAudio
-programs play. See [Chapter 4](04-PortingLinuxSoftware.md).
+**Why does my Debian program have no sound?** ALSA, PulseAudio, SDL and
+PortAudio programs all play through SoundStream (ALSA since 05/12/2026,
+through Debian's pulse plugin on our libpulse). Check `*SoundStreams`
+while it plays, and that `!UnixGUI` has `lib.alsa-lib` and
+`share.alsa.riscos/conf`. See [Chapter 4](04-PortingLinuxSoftware.md).
 
 **Can I run x86 Linux or Windows programs?** No. There is no x86
 translator. Only AArch64 Linux and ARM64 Windows binaries run.

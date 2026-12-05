@@ -328,13 +328,12 @@ resamples or keeps a volume of its own. The architecture is in
 | SDL2_mixer | On our SDL2 | Nothing |
 | PortAudio | `recipes/portaudio`: a RiscOS-64 host API on SoundStream, any rate 8 to 192 kHz (SoundStream resamples); `libportaudio.so.2` under Debian's soname | Nothing; Audacity uses it |
 | PulseAudio client API (`libpulse.so.0`, `libpulse-simple.so.0`, `libpulse-mainloop-glib.so.0`) | `recipes/libpulse`: our own client libraries with no server, all 388 names of Debian's libpulse0 17.0 under `PULSE_0`. A `pa_stream` is one SoundStream stream (`files/stream.c`); a record stream is a SoundStream input stream; volume is `SharedSound_HandlerVolume`; the one sink's volume is SoundControl's mixer. Only the sample format and channel layout are converted (to 16-bit stereo), never the rate | For a port with a choice of backend, build its PulseAudio backend (or SDL), not ALSA. Debian programs (Firefox, Chromium, VLC, mpv, GStreamer, libcanberra) need nothing |
-| ALSA (`libasound.so.2`) | Not routed yet. A Debian program carrying Debian's own libasound is pointed by the launcher at its own `alsa.conf` (`ALSA_CONFIG_PATH`, `mkdebapp/debcore.py`), and then finds no ALSA devices: it starts, but is silent unless it can fall back to PulseAudio | Do not build an ALSA backend; use SDL, PortAudio or PulseAudio |
+| ALSA (`libasound.so.2`) | Debian's own libasound, carried by the program, with ALSA's `default` PCM and control as Debian's alsa-plugins `pulse` plugins (`!UnixGUI.lib.alsa-lib`) on our libpulse: the launcher adds `share/alsa/riscos.conf` to `ALSA_CONFIG_PATH` and sets `ALSA_PLUGIN_DIR` (`Sources/Ports/apps/UnixGUI/launch`). One SoundStream stream per PCM, no mixing, resampling or volume in ALSA | Do not build an ALSA backend for a port; use SDL, PortAudio or PulseAudio. Debian ALSA programs need nothing |
 | PipeWire's own API, OSS `/dev/dsp`, JACK | Not provided | Use one of the above |
 
-Note on ALSA: `Doc/Plans/LinuxBinaries` 6.2 plans Debian's libasound
-with its pulse plugin as the default device, so ALSA programs would
-reach SoundStream through our libpulse; no such configuration is in the
-tree on 05/12/2026, and the code gives ALSA programs no devices.
+Note on ALSA: this is `Doc/Plans/LinuxBinaries` 6.2's plan, done on
+05/12/2026 (Debian's libasound and its pulse plugin, unmodified, with our
+libpulse underneath). Until then ALSA programs found no devices.
 
 **Printing: libcups.** `recipes/libcups` is our own CUPS client library on
 PrintSpool, with no CUPS server, under Debian's soname `libcups.so.2`:
