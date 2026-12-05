@@ -514,13 +514,33 @@ PDriver_EndJob tells the spool the copies and page count first
 
 ## 5. The print dialogue (P5)
 
-h.printdialog in CLib's RISC OS layer: printdialog_open(task, title, page
-count, render callback) shows the Paper-style dialogue: printer list
-(PrintSpool), copies, pages, paper, two-sided, colour, quality, N-up,
-booklet, scaling, and a live preview made by calling the application's
-render callback into a sprite through PDriver's own PDF recorder (the
-same drawing the print will make).  On Print it opens printer:, calls
-SetJobOptions, and the application prints as usual through PDriver.
+Built 05/12 in !Printers (Sources.Desktop.Printers c.printers, c.qlayout;
+mock-up Theme-screens/0512/tprint1/mockup-printing-paper.png), on the
+Network page's c.uikit and c.uipage so it is the same family as the
+Printers page.  It opens for a file dropped on the printer icon, for a
+program's PrintSave that bounces (a program that cannot print the file
+itself, as Edit: the document comes by DataSaveAck and DataLoad), and for
+"!Printers -print <file>".  PDF and PostScript go to the queue as they
+are, without it.
+
+- The preview: the page drawn into a sprite at 45 dpi (four OS units a
+  pixel, 32 bits) with output switched to it, then plotted scaled into the
+  frame by the window's redraw (the dialogue is not auto-redraw); < and >
+  go through the pages.  The same routine (doc_draw) draws the print, so
+  the preview is what prints.
+- Printer (from PrintSpool, the person's current one first), copies, all
+  pages or a range, paper (A4, Letter: PDriver_SetPageSize, and media=),
+  two-sided, colour, 1, 2 or 4 pages to a sheet, Save as PDF (the pdf:
+  printer).
+- Printing: PrintJob:<printer> opened, PrintSpool_SetJobOptions on the
+  handle (copies, sides, print-color-mode, media, number-up), then
+  PDriver as any program: each page one rectangle; two to a sheet are
+  turned a quarter and shrunk by 1/root 2, four at half size, which is
+  5.30's GiveRectangle doing N-up.
+
+For other 64-bit programs: c.printers' document and dialogue code is the
+library to lift into CLib's RISC OS layer (h.printdialog, a render
+callback in place of doc_draw); not done tonight.
 
 ## 6. Changes to this interface
 
