@@ -22,8 +22,10 @@
 HOSTCC  ?= cc
 WORK    := work
 CFLAGS  := -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -DNP_HOST_TEST -O1 -g -Wall -Wextra \
-           -Wno-unused-parameter -I../h -I$(WORK)/inc
-PORTABLE := ipp http client mdns raster direct server selftest
+           -Wno-unused-parameter -I../h -I$(WORK)/inc -I$(ZLIB)
+PORTABLE := ipp http client mdns raster direct server selftest pdf render convert
+ZLIB    := ../../../Lib/zlib/upstream
+ZSRC    := $(addprefix $(ZLIB)/,inflate.c inftrees.c inffast.c adler32.c crc32.c zutil.c)
 SOURCES := $(addprefix ../c/,$(PORTABLE)) c/hostnet
 
 .PHONY: all test clean
@@ -33,10 +35,11 @@ all: $(WORK)/np-host
 $(WORK)/inc/.made:
 	@mkdir -p $(WORK)/inc
 	ln -sf $(abspath ../h/netprint) $(WORK)/inc/netprint.h
+	ln -sf $(abspath ../h/pdfint) $(WORK)/inc/pdfint.h
 	touch $@
 
-$(WORK)/np-host: $(SOURCES) ../h/netprint | $(WORK)/inc/.made
-	$(HOSTCC) $(CFLAGS) -o $@ $(foreach s,$(SOURCES),-x c $(s))
+$(WORK)/np-host: $(SOURCES) ../h/netprint ../h/pdfint | $(WORK)/inc/.made
+	$(HOSTCC) $(CFLAGS) -DZ_SOLO -o $@ $(foreach s,$(SOURCES),-x c $(s)) -x c $(ZSRC)
 
 test: $(WORK)/np-host
 	./run

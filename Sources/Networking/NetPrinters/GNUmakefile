@@ -24,8 +24,11 @@ BIN       := $(TOOLS)/work/bin
 KERNELLIB := ../../Lib/KernelLib
 WORK      := work
 OBJ       := $(WORK)/o
-SOURCES   := module net jobs ipp http client mdns raster direct server selftest
-OBJECTS   := $(OBJ)/NetPrintersHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
+SOURCES   := module net jobs ipp http client mdns raster direct server selftest pdf render convert
+ZLIB      := ../../Lib/zlib/upstream
+ZSOURCES  := inflate inftrees inffast adler32 crc32 zutil
+OBJECTS   := $(OBJ)/NetPrintersHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
+             $(addprefix $(OBJ)/z_,$(addsuffix .o,$(ZSOURCES)))
 
 CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
@@ -56,8 +59,14 @@ $(OBJ)/NetPrintersHdr.s $(OBJ)/NetPrintersHdr.h &: cmhg/NetPrintersHdr VersionNu
 $(OBJ)/NetPrintersHdr.o: $(OBJ)/NetPrintersHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% $(OBJ)/NetPrintersHdr.h h/netprint h/npmod | libraries headers
-	$(CC) $(CFLAGS) -x c -c -o $@ $<
+$(OBJ)/%.o: c/% $(OBJ)/NetPrintersHdr.h h/netprint h/npmod h/pdfint | libraries headers
+	$(CC) $(CFLAGS) -I$(ZLIB) -x c -c -o $@ $<
+
+# zlib's inflate (Sources.Lib.zlib, unchanged) for c.pdf, built as a
+# module's code: Z_SOLO, with c.pdf's allocator.
+$(OBJ)/z_%.o: $(ZLIB)/%.c | libraries headers
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -DZ_SOLO -Wno-error -w -c -o $@ $<
 
 $(WORK)/NetPrinters.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJECTS) $(LIBRARIES) \

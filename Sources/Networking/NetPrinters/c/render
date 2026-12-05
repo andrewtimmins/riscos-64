@@ -1,0 +1,1206 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* render.c: a PDF's pages drawn as pixels (ISO 32000-1 8 to 11, written
+ * from the standard alone), for printers that take only raster (PWG,
+ * Apple raster), for PostScript and PCL made from a PDF, and for the old
+ * PDumpers.
+ *
+ * What it draws: paths (m l c v y h re) filled (non-zero and even-odd)
+ * and stroked (width, caps and joins as round, dashes), anti-aliased four
+ * times vertically and exactly across; clipping to the bounding box of a
+ * clip path (exact for the rectangles RISC OS's PDriver and most programs
+ * clip with); the device colour spaces (Gray, RGB, CMYK, and ICCBased by
+ * their component count); images (8-bit and 1-bit, Gray, RGB, CMYK,
+ * Indexed, Flate or unfiltered, with a soft mask or as a stencil mask);
+ * form XObjects; Type 3 fonts, whose glyphs are content streams.  Not
+ * drawn, and counted so the caller can say so: text in other fonts (Type
+ * 1, TrueType, CFF: no glyph rasteriser here yet), shadings, patterns,
+ * DCT (JPEG) images, which are drawn as a grey box.
+ *
+ * Fixed point throughout (fx, 24 fractional bits; device coordinates 24.8
+ * in the scan converter): modules have no floating point. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+
+#include "netprint.h"
+#include "pdfint.h"
+
+#define SUB        4                     /* vertical samples a pixel */
+#define STACK_MOST 32
+#define ARGS_MOST  32
+#define DEPTH_MOST 8
+
+typedef struct { fx a, b, c, d, e, f; } mat_t;
+
+typedef struct {
+  mat_t   ctm;
+  uint8_t fill[3], stroke[3];
+  int     fill_cs, stroke_cs;            /* components: 1, 3, 4; 0 pattern */
+  fx      line_width;
+  fx      dash[8];
+  unsigned ndash;
+  fx      dash_phase;
+  int     clip[4];                       /* device pixels: x0, y0, x1, y1 (exclusive) */
+  /* text */
+  obj_t  *font;
+  fx      font_size, char_space, word_space, hscale, leading, rise;
+} gstate_t;
+
+typedef struct { int32_t x0, y0, x1, y1; int dir; } edge_t;   /* 24.8 device */
+
+typedef struct {
+  pdf_t     *pdf;
+  uint8_t   *px;
+  unsigned   width, height, bpp;
+  size_t     stride;
+  gstate_t   gs[STACK_MOST];
+  int        sp;
+  /* the current path, in device 24.8 */
+  int32_t   *pts;
+  uint8_t   *starts;                     /* 1 where a subpath starts */
+  uint8_t   *closed;                     /* 1 where the subpath ending here was closed */
+  size_t     npts, room;
+  fx         cx, cy;                     /* current point, user space */
+  fx         sx, sy;                     /* subpath start */
+  int        pending_clip;               /* 0, 1 non-zero, 2 even-odd */
+  edge_t    *edges;
+  size_t     nedges, eroom;
+  uint16_t  *cover;
+  int        depth;
+  unsigned   skipped_text, skipped_other;
+  /* text state */
+  mat_t      tm, tlm;
+} ren_t;
+
+/* --- matrices ------------------------------------------------------------------- */
+
+static mat_t mat_mul(mat_t m, mat_t n)       /* m then n */
+{
+  mat_t r;
+  r.a = fx_mul(m.a, n.a) + fx_mul(m.b, n.c);
+  r.b = fx_mul(m.a, n.b) + fx_mul(m.b, n.d);
+  r.c = fx_mul(m.c, n.a) + fx_mul(m.d, n.c);
+  r.d = fx_mul(m.c, n.b) + fx_mul(m.d, n.d);
+  r.e = fx_mul(m.e, n.a) + fx_mul(m.f, n.c) + n.e;
+  r.f = fx_mul(m.e, n.b) + fx_mul(m.f, n.d) + n.f;
+  return r;
+}
+
+static void apply(const mat_t *m, fx x, fx y, fx *ox, fx *oy)
+{
+  *ox = fx_mul(x, m->a) + fx_mul(y, m->c) + m->e;
+  *oy = fx_mul(x, m->b) + fx_mul(y, m->d) + m->f;
+}
+
+static bool invert(const mat_t *m, mat_t *out)
+{
+  fx det = fx_mul(m->a, m->d) - fx_mul(m->b, m->c);
+
+  if (det == 0)
+    return false;
+  out->a = fx_div(m->d, det);
+  out->b = -fx_div(m->b, det);
+  out->c = -fx_div(m->c, det);
+  out->d = fx_div(m->a, det);
+  out->e = -(fx_mul(m->e, out->a) + fx_mul(m->f, out->c));
+  out->f = -(fx_mul(m->e, out->b) + fx_mul(m->f, out->d));
+  return true;
+}
+
+static uint64_t isqrt(uint64_t v)
+{
+  uint64_t r = 0, bit = (uint64_t)1 << 62;
+
+  while (bit > v)
+    bit >>= 2;
+  while (bit != 0) {
+    if (v >= r + bit) {
+      v -= r + bit;
+      r = (r >> 1) + bit;
+    } else
+      r >>= 1;
+    bit >>= 2;
+  }
+  return r;
+}
+
+/* How much the CTM scales a length (the square root of |det|). */
+static fx ctm_scale(const mat_t *m)
+{
+  fx det = fx_mul(m->a, m->d) - fx_mul(m->b, m->c);
+
+  if (det < 0)
+    det = -det;
+  return (fx)isqrt((uint64_t)det << 24);
+}
+
+/* --- the path ---------------------------------------------------------------------- */
+
+static void path_reset(ren_t *r)
+{
+  r->npts = 0;
+}
+
+static void path_point(ren_t *r, fx ux, fx uy, bool start)
+{
+  fx dx, dy;
+
+  if (r->npts == r->room) {
+    size_t   room = r->room == 0 ? 256 : r->room * 2;
+    int32_t *p = realloc(r->pts, room * 2 * sizeof *p);
+    uint8_t *s = realloc(r->starts, room);
+    uint8_t *c = realloc(r->closed, room);
+    if (p != NULL) r->pts = p;
+    if (s != NULL) r->starts = s;
+    if (c != NULL) r->closed = c;
+    if (p == NULL || s == NULL || c == NULL)
+      return;
+    r->room = room;
+  }
+  apply(&r->gs[r->sp].ctm, ux, uy, &dx, &dy);
+  r->pts[r->npts * 2] = (int32_t)(dx >> 16);           /* 24.8 */
+  r->pts[r->npts * 2 + 1] = (int32_t)(dy >> 16);
+  r->starts[r->npts] = start;
+  r->closed[r->npts] = 0;
+  r->npts++;
+}
+
+static void path_curve(ren_t *r, fx x1, fx y1, fx x2, fx y2, fx x3, fx y3)
+{
+  fx  x0 = r->cx, y0 = r->cy, dx0, dy0, dx3, dy3;
+  int n;
+
+  /* Segments by the curve's size on the device: about one per 4 pixels. */
+  apply(&r->gs[r->sp].ctm, x0, y0, &dx0, &dy0);
+  apply(&r->gs[r->sp].ctm, x3, y3, &dx3, &dy3);
+  {
+    fx  ex = dx3 > dx0 ? dx3 - dx0 : dx0 - dx3, ey = dy3 > dy0 ? dy3 - dy0 : dy0 - dy0;
+    fx  ax, ay, bx, by;
+    apply(&r->gs[r->sp].ctm, x1, y1, &ax, &ay);
+    apply(&r->gs[r->sp].ctm, x2, y2, &bx, &by);
+    ex += (ax > dx0 ? ax - dx0 : dx0 - ax) + (bx > dx3 ? bx - dx3 : dx3 - bx);
+    ey += (ay > dy0 ? ay - dy0 : dy0 - ay) + (by > dy3 ? by - dy3 : dy3 - by);
+    (void)ey;
+    n = (int)((ex + (dy3 > dy0 ? dy3 - dy0 : dy0 - dy3)) >> 26) + 4;
+    if (n > 64)
+      n = 64;
+  }
+  for (int i = 1; i <= n; i++) {
+    fx t = fx_div(FX(i), FX(n)), u = FX_ONE - t;
+    fx b0 = fx_mul(fx_mul(u, u), u), b1 = 3 * fx_mul(fx_mul(u, u), t), b2 = 3 * fx_mul(fx_mul(u, t), t),
+       b3 = fx_mul(fx_mul(t, t), t);
+    fx x = fx_mul(b0, x0) + fx_mul(b1, x1) + fx_mul(b2, x2) + fx_mul(b3, x3);
+    fx y = fx_mul(b0, y0) + fx_mul(b1, y1) + fx_mul(b2, y2) + fx_mul(b3, y3);
+    path_point(r, x, y, false);
+  }
+  r->cx = x3;
+  r->cy = y3;
+}
+
+/* --- scan conversion ----------------------------------------------------------------- */
+
+static void edge_add(ren_t *r, int32_t x0, int32_t y0, int32_t x1, int32_t y1)
+{
+  edge_t *e;
+
+  if (y0 == y1)
+    return;
+  if (r->nedges == r->eroom) {
+    size_t  room = r->eroom == 0 ? 1024 : r->eroom * 2;
+    edge_t *more = realloc(r->edges, room * sizeof *more);
+    if (more == NULL)
+      return;
+    r->edges = more;
+    r->eroom = room;
+  }
+  e = &r->edges[r->nedges++];
+  if (y0 < y1) {
+    e->x0 = x0; e->y0 = y0; e->x1 = x1; e->y1 = y1; e->dir = 1;
+  } else {
+    e->x0 = x1; e->y0 = y1; e->x1 = x0; e->y1 = y0; e->dir = -1;
+  }
+}
+
+/* Every subpath of the path as edges (closed for filling). */
+static void edges_of_path(ren_t *r)
+{
+  size_t start = 0;
+
+  r->nedges = 0;
+  for (size_t i = 0; i < r->npts; i++) {
+    bool last = i + 1 == r->npts || r->starts[i + 1];
+    if (!r->starts[i] || i != start) {
+      if (i > start)
+        edge_add(r, r->pts[(i - 1) * 2], r->pts[(i - 1) * 2 + 1], r->pts[i * 2], r->pts[i * 2 + 1]);
+    }
+    if (last) {
+      edge_add(r, r->pts[i * 2], r->pts[i * 2 + 1], r->pts[start * 2], r->pts[start * 2 + 1]);
+      start = i + 1;
+    }
+  }
+}
+
+static int cmp_i32(const void *a, const void *b)
+{
+  int32_t x = *(const int32_t *)a, y = *(const int32_t *)b;
+  return x < y ? -1 : x > y;
+}
+
+static int cmp_edge(const void *a, const void *b)
+{
+  int32_t x = ((const edge_t *)a)->y0, y = ((const edge_t *)b)->y0;
+  return x < y ? -1 : x > y;
+}
+
+typedef struct { int32_t x; int dir; } cross_t;
+
+static int cmp_cross(const void *a, const void *b)
+{
+  return cmp_i32(a, b);
+}
+
+/* Coverage added for [xa, xb) (24.8) on one sub-row: 64 a whole pixel. */
+static void span(uint16_t *cover, int width, int32_t xa, int32_t xb)
+{
+  int pa, pb;
+
+  if (xa < 0)
+    xa = 0;
+  if (xb > width * 256)
+    xb = width * 256;
+  if (xb <= xa)
+    return;
+  pa = xa >> 8;
+  pb = xb >> 8;
+  if (pa == pb) {
+    cover[pa] += (uint16_t)(((xb - xa) * 64) >> 8);
+    return;
+  }
+  cover[pa] += (uint16_t)(((256 - (xa & 255)) * 64) >> 8);
+  for (int x = pa + 1; x < pb; x++)
+    cover[x] += 64;
+  if (pb < width)
+    cover[pb] += (uint16_t)(((xb & 255) * 64) >> 8);
+}
+
+static void fill_edges(ren_t *r, const uint8_t rgb[3], bool even_odd)
+{
+  const int *clip = r->gs[r->sp].clip;
+  int32_t    ymin = INT32_MAX, ymax = INT32_MIN;
+  cross_t   *xs;
+  size_t     nx;
+  int        y0, y1, x0 = clip[0], x1 = clip[2];
+
+  if (r->nedges == 0)
+    return;
+  for (size_t i = 0; i < r->nedges; i++) {
+    if (r->edges[i].y0 < ymin) ymin = r->edges[i].y0;
+    if (r->edges[i].y1 > ymax) ymax = r->edges[i].y1;
+  }
+  y0 = ymin >> 8;
+  y1 = (ymax + 255) >> 8;
+  if (y0 < clip[1]) y0 = clip[1];
+  if (y1 > clip[3]) y1 = clip[3];
+  if (y0 >= y1 || x0 >= x1)
+    return;
+  /* Sorted by top, so each row looks only at edges that can reach it. */
+  qsort(r->edges, r->nedges, sizeof *r->edges, cmp_edge);
+  if ((xs = malloc(r->nedges * sizeof *xs)) == NULL)
+    return;
+  for (int y = y0; y < y1; y++) {
+    bool any = false;
+    int  lo = x1, hi = x0;
+    for (int s = 0; s < SUB; s++) {
+      int32_t sy = y * 256 + s * (256 / SUB) + 256 / (2 * SUB);
+      nx = 0;
+      for (size_t i = 0; i < r->nedges; i++) {
+        const edge_t *e = &r->edges[i];
+        if (sy < e->y0)
+          break;                                  /* sorted by top: none further reach */
+        if (sy >= e->y1)
+          continue;
+        xs[nx].x = e->x0 + (int32_t)(((int64_t)(sy - e->y0) * (e->x1 - e->x0)) / (e->y1 - e->y0));
+        xs[nx].dir = e->dir;
+        nx++;
+      }
+      if (nx < 2)
+        continue;
+      qsort(xs, nx, sizeof *xs, cmp_cross);
+      {
+        int wind = 0;
+        for (size_t i = 0; i + 1 < nx; i++) {
+          wind = even_odd ? wind ^ 1 : wind + xs[i].dir;
+          if (wind != 0) {
+            int32_t a = xs[i].x, b = xs[i + 1].x;
+            if (a < x0 * 256) a = x0 * 256;
+            if (b > x1 * 256) b = x1 * 256;
+            if (b > a) {
+              span(r->cover, (int)r->width, a, b);
+              any = true;
+              if ((a >> 8) < lo) lo = a >> 8;
+              if (((b + 255) >> 8) > hi) hi = (b + 255) >> 8;
+            }
+          }
+        }
+      }
+    }
+    if (!any)
+      continue;
+    if (hi > (int)r->width)
+      hi = (int)r->width;
+    {
+      uint8_t *row = r->px + (size_t)y * r->stride;
+      for (int x = lo; x < hi; x++) {
+        unsigned c = r->cover[x];
+        if (c == 0)
+          continue;
+        r->cover[x] = 0;
+        if (c > 256)
+          c = 256;
+        if (r->bpp == 3) {
+          uint8_t *p = row + x * 3;
+          for (int k = 0; k < 3; k++)
+            p[k] = (uint8_t)((p[k] * (256 - c) + rgb[k] * c) >> 8);
+        } else {
+          unsigned g = (rgb[0] * 77u + rgb[1] * 151u + rgb[2] * 28u) >> 8;
+          row[x] = (uint8_t)((row[x] * (256 - c) + g * c) >> 8);
+        }
+      }
+    }
+  }
+  free(xs);
+}
+
+/* --- stroking ------------------------------------------------------------------------- */
+
+/* A quad from a to b, half-width hw (24.8), anticlockwise. */
+static void quad(ren_t *r, int32_t ax, int32_t ay, int32_t bx, int32_t by, int32_t hw)
+{
+  int64_t dx = bx - ax, dy = by - ay;
+  int64_t len = (int64_t)isqrt((uint64_t)(dx * dx + dy * dy));
+  int32_t nx, ny;
+
+  if (len == 0)
+    return;
+  nx = (int32_t)(-dy * hw / len);
+  ny = (int32_t)(dx * hw / len);
+  /* Each shape on its own, wound the same way, so that non-zero joins them. */
+  {
+    int32_t p[4][2] = { { ax + nx, ay + ny }, { bx + nx, by + ny }, { bx - nx, by - ny }, { ax - nx, ay - ny } };
+    int64_t area = 0;
+    for (int i = 0; i < 4; i++)
+      area += (int64_t)p[i][0] * p[(i + 1) % 4][1] - (int64_t)p[(i + 1) % 4][0] * p[i][1];
+    for (int i = 0; i < 4; i++) {
+      int j = area > 0 ? (i + 1) % 4 : (i + 3) % 4;
+      edge_add(r, p[i][0], p[i][1], p[j][0], p[j][1]);
+    }
+  }
+}
+
+static void disc(ren_t *r, int32_t cx, int32_t cy, int32_t rad)
+{
+  /* sixteen sides, anticlockwise (as quad's turn out on a y-down device) */
+  static const int16_t c16[16][2] = {
+    { 256, 0 }, { 237, 98 }, { 181, 181 }, { 98, 237 }, { 0, 256 }, { -98, 237 }, { -181, 181 }, { -237, 98 },
+    { -256, 0 }, { -237, -98 }, { -181, -181 }, { -98, -237 }, { 0, -256 }, { 98, -237 }, { 181, -181 }, { 237, -98 },
+  };
+  int32_t p[16][2];
+  int64_t area = 0;
+
+  for (int i = 0; i < 16; i++) {
+    p[i][0] = cx + c16[i][0] * rad / 256;
+    p[i][1] = cy + c16[i][1] * rad / 256;
+  }
+  for (int i = 0; i < 16; i++)
+    area += (int64_t)p[i][0] * p[(i + 1) % 16][1] - (int64_t)p[(i + 1) % 16][0] * p[i][1];
+  for (int i = 0; i < 16; i++) {
+    int j = area > 0 ? (i + 1) % 16 : (i + 15) % 16;
+    edge_add(r, p[i][0], p[i][1], p[j][0], p[j][1]);
+  }
+}
+
+static void stroke_path(ren_t *r)
+{
+  gstate_t *g = &r->gs[r->sp];
+  int32_t   hw = (int32_t)(fx_mul(g->line_width, ctm_scale(&g->ctm)) >> 17);   /* half, 24.8 */
+  int64_t   dash_len = 0;
+  size_t    start = 0;
+
+  if (hw < 128)
+    hw = 128;                                     /* at least a pixel wide */
+  for (unsigned i = 0; i < g->ndash; i++)
+    dash_len += (int64_t)(fx_mul(g->dash[i], ctm_scale(&g->ctm)) >> 16);
+  r->nedges = 0;
+  for (size_t i = 0; i < r->npts; i++) {
+    bool    last = i + 1 == r->npts || r->starts[i + 1];
+    int64_t along = (int64_t)(fx_mul(g->dash_phase, ctm_scale(&g->ctm)) >> 16);
+    if (i == start) {
+      if (last)
+        start = i + 1;
+      continue;
+    }
+    {
+      int32_t ax = r->pts[(i - 1) * 2], ay = r->pts[(i - 1) * 2 + 1], bx = r->pts[i * 2], by = r->pts[i * 2 + 1];
+      if (dash_len > 0) {
+        /* Dashes: the segment cut where the pattern says on and off. */
+        int64_t dx = bx - ax, dy = by - ay, len = (int64_t)isqrt((uint64_t)(dx * dx + dy * dy)), t = 0;
+        (void)along;
+        while (t < len) {
+          int64_t  pos = r->depth >= 0 ? 0 : 0, cycle = 0;
+          unsigned k = 0;
+          int64_t  seg;
+          (void)pos;
+          cycle = t % dash_len;
+          for (k = 0; k < g->ndash; k++) {
+            seg = (int64_t)(fx_mul(g->dash[k], ctm_scale(&g->ctm)) >> 16);
+            if (cycle < seg)
+              break;
+            cycle -= seg;
+          }
+          if (k == g->ndash)
+            k = 0;
+          seg = (int64_t)(fx_mul(g->dash[k], ctm_scale(&g->ctm)) >> 16) - cycle;
+          if (seg <= 0)
+            seg = 1;
+          if (t + seg > len)
+            seg = len - t;
+          if ((k & 1) == 0)
+            quad(r, (int32_t)(ax + dx * t / len), (int32_t)(ay + dy * t / len),
+                 (int32_t)(ax + dx * (t + seg) / len), (int32_t)(ay + dy * (t + seg) / len), hw);
+          t += seg;
+        }
+      } else {
+        quad(r, ax, ay, bx, by, hw);
+        if (hw >= 192)
+          disc(r, bx, by, hw);
+        if (hw >= 192 && i == start + 1)
+          disc(r, ax, ay, hw);
+      }
+    }
+    if (last) {
+      if (r->closed[i] && i > start) {
+        int32_t ax = r->pts[i * 2], ay = r->pts[i * 2 + 1], bx = r->pts[start * 2], by = r->pts[start * 2 + 1];
+        if (ax != bx || ay != by)
+          quad(r, ax, ay, bx, by, hw);
+      }
+      start = i + 1;
+    }
+  }
+  fill_edges(r, g->stroke, false);
+}
+
+/* --- colours ------------------------------------------------------------------------- */
+
+static uint8_t to8(fx v)
+{
+  if (v <= 0)
+    return 0;
+  if (v >= FX_ONE)
+    return 255;
+  return (uint8_t)((v * 255 + (FX_ONE >> 1)) >> 24);
+}
+
+static void set_colour(uint8_t out[3], int n, const fx *v)
+{
+  if (n == 1)
+    out[0] = out[1] = out[2] = to8(v[0]);
+  else if (n == 3) {
+    out[0] = to8(v[0]);
+    out[1] = to8(v[1]);
+    out[2] = to8(v[2]);
+  } else if (n == 4) {
+    for (int k = 0; k < 3; k++) {
+      fx c = v[k] + v[3];
+      out[k] = to8(FX_ONE - (c > FX_ONE ? FX_ONE : c));
+    }
+  } else
+    out[0] = out[1] = out[2] = 128;              /* a pattern: mid grey */
+}
+
+static int components_of(ren_t *r, obj_t *resources, obj_t *cs)
+{
+  obj_t *res_cs;
+
+  cs = pdf_resolve(r->pdf, cs);
+  if (cs == NULL)
+    return 1;
+  if (cs->type == O_NAME) {
+    if (strcmp(cs->name, "DeviceGray") == 0 || strcmp(cs->name, "G") == 0 || strcmp(cs->name, "CalGray") == 0)
+      return 1;
+    if (strcmp(cs->name, "DeviceRGB") == 0 || strcmp(cs->name, "RGB") == 0 || strcmp(cs->name, "CalRGB") == 0)
+      return 3;
+    if (strcmp(cs->name, "DeviceCMYK") == 0 || strcmp(cs->name, "CMYK") == 0)
+      return 4;
+    if (strcmp(cs->name, "Pattern") == 0)
+      return 0;
+    res_cs = pdf_get(r->pdf, pdf_get(r->pdf, resources, "ColorSpace"), cs->name);
+    if (res_cs != NULL && res_cs != cs)
+      return components_of(r, NULL, res_cs);
+    return 3;
+  }
+  if (cs->type == O_ARRAY && cs->len >= 1) {
+    obj_t *kind = pdf_resolve(r->pdf, cs->items[0]);
+    if (pdf_is_name(kind, "ICCBased") && cs->len >= 2) {
+      fx n = pdf_num(pdf_get(r->pdf, cs->items[1], "N"), FX(3));
+      return (int)(n >> 24);
+    }
+    if (pdf_is_name(kind, "CalRGB") || pdf_is_name(kind, "Lab"))
+      return 3;
+    if (pdf_is_name(kind, "CalGray"))
+      return 1;
+    if (pdf_is_name(kind, "Pattern"))
+      return 0;
+    if (pdf_is_name(kind, "Indexed") || pdf_is_name(kind, "Separation") || pdf_is_name(kind, "DeviceN"))
+      return -1;                                  /* one component, looked up: shown as grey */
+  }
+  return 3;
+}
+
+/* --- images ------------------------------------------------------------------------- */
+
+static void draw_image(ren_t *r, obj_t *img, obj_t *resources)
+{
+  gstate_t *g = &r->gs[r->sp];
+  long      w = (long)(pdf_num(pdf_get(r->pdf, img, "Width"), 0) >> 24);
+  long      h = (long)(pdf_num(pdf_get(r->pdf, img, "Height"), 0) >> 24);
+  long      bpc = (long)(pdf_num(pdf_get(r->pdf, img, "BitsPerComponent"), FX(8)) >> 24);
+  obj_t    *mask_flag = pdf_get(r->pdf, img, "ImageMask"), *cs = pdf_get(r->pdf, img, "ColorSpace");
+  obj_t    *smask = pdf_get(r->pdf, img, "SMask");
+  bool      stencil = mask_flag != NULL && mask_flag->num != 0;
+  int       n = stencil ? 1 : components_of(r, resources, cs);
+  uint8_t  *data = NULL, *alpha = NULL, *pal = NULL;
+  size_t    dlen = 0, alen = 0, plen = 0;
+  long      aw = 0, ah = 0;
+  mat_t     inv;
+  fx        corners[4][2];
+  int       bx0 = INT32_MAX, by0 = INT32_MAX, bx1 = INT32_MIN, by1 = INT32_MIN;
+  int       ncomp = n;
+  bool      dct = false;
+
+  if (w <= 0 || h <= 0 || w > 20000 || h > 20000)
+    return;
+  {
+    obj_t *f = pdf_get(r->pdf, img, "Filter");
+    if (pdf_is_name(f, "DCTDecode") || (f != NULL && f->type == O_ARRAY && f->len > 0 &&
+                                        pdf_is_name(pdf_resolve(r->pdf, f->items[f->len - 1]), "DCTDecode")))
+      dct = true;
+  }
+  if (!dct && !pdf_decode(r->pdf, img, &data, &dlen))
+    dct = true;                                   /* a filter not read here: drawn as grey */
+  if (dct)
+    r->skipped_other++;
+  if (n == -1) {
+    /* Indexed: base, hival, lookup */
+    obj_t *arr = pdf_resolve(r->pdf, cs);
+    ncomp = 1;
+    if (arr != NULL && arr->type == O_ARRAY && arr->len >= 4 && pdf_is_name(pdf_resolve(r->pdf, arr->items[0]), "Indexed")) {
+      obj_t *lookup = pdf_resolve(r->pdf, arr->items[3]);
+      n = components_of(r, resources, arr->items[1]);
+      if (lookup != NULL && lookup->type == O_STRING) {
+        pal = (uint8_t *)lookup->str;
+        plen = lookup->len;
+      } else if (lookup != NULL && lookup->type == O_STREAM)
+        (void)pdf_decode(r->pdf, lookup, &pal, &plen);
+    } else
+      n = 1;
+  }
+  if (n <= 0)
+    n = ncomp = 1;
+  if (smask != NULL && smask->type == O_STREAM) {
+    aw = (long)(pdf_num(pdf_get(r->pdf, smask, "Width"), 0) >> 24);
+    ah = (long)(pdf_num(pdf_get(r->pdf, smask, "Height"), 0) >> 24);
+    if (!pdf_decode(r->pdf, smask, &alpha, &alen) || (size_t)(aw * ah) > alen)
+      alpha = NULL;
+  }
+  /* The unit square's corners on the device; then each device pixel in
+   * their box mapped back into the image (nearest sample). */
+  {
+    static const int u[4][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } };
+    for (int k = 0; k < 4; k++) {
+      apply(&g->ctm, FX(u[k][0]), FX(u[k][1]), &corners[k][0], &corners[k][1]);
+      int px = (int)(corners[k][0] >> 24), py = (int)(corners[k][1] >> 24);
+      if (px < bx0) bx0 = px;
+      if (py < by0) by0 = py;
+      if (px + 1 > bx1) bx1 = px + 1;
+      if (py + 1 > by1) by1 = py + 1;
+    }
+  }
+  if (bx0 < g->clip[0]) bx0 = g->clip[0];
+  if (by0 < g->clip[1]) by0 = g->clip[1];
+  if (bx1 > g->clip[2]) bx1 = g->clip[2];
+  if (by1 > g->clip[3]) by1 = g->clip[3];
+  if (!invert(&g->ctm, &inv))
+    return;
+  {
+    size_t row_bytes = (size_t)((w * ncomp * bpc + 7) / 8);
+    for (int y = by0; y < by1; y++) {
+      uint8_t *out = r->px + (size_t)y * r->stride;
+      for (int x = bx0; x < bx1; x++) {
+        fx       ux, uy;
+        long     ix, iy;
+        uint8_t  rgb[3];
+        unsigned a = 255;
+        apply(&inv, FX(x) + (FX_ONE >> 1), FX(y) + (FX_ONE >> 1), &ux, &uy);
+        if (ux < 0 || uy < 0 || ux >= FX_ONE || uy >= FX_ONE)
+          continue;
+        ix = (long)((ux * w) >> 24);
+        iy = (long)(((FX_ONE - uy) * h) >> 24);       /* image rows run top down */
+        if (iy >= h) iy = h - 1;
+        if (ix >= w) ix = w - 1;
+        if (dct || data == NULL) {
+          rgb[0] = rgb[1] = rgb[2] = 192;
+        } else if (stencil || bpc == 1) {
+          size_t at = (size_t)iy * row_bytes + (size_t)(ix / 8);
+          unsigned bit = at < dlen ? (data[at] >> (7 - ix % 8)) & 1 : 1;
+          if (stencil) {
+            /* Decode [0 1] (the default): 0 paints. */
+            obj_t *dec = pdf_get(r->pdf, img, "Decode");
+            bool   inv01 = dec != NULL && dec->type == O_ARRAY && dec->len >= 1 && pdf_num(pdf_resolve(r->pdf, dec->items[0]), 0) != 0;
+            if ((bit != 0) != inv01)
+              continue;
+            memcpy(rgb, g->fill, 3);
+          } else
+            rgb[0] = rgb[1] = rgb[2] = bit ? 255 : 0;
+        } else {
+          size_t at = (size_t)iy * row_bytes + (size_t)ix * (size_t)ncomp * (size_t)(bpc / 8);
+          if (at + (size_t)ncomp > dlen)
+            continue;
+          if (pal != NULL) {
+            size_t pi = (size_t)data[at] * (size_t)n;
+            fx     v[4] = { 0, 0, 0, 0 };
+            for (int k = 0; k < n && k < 4; k++)
+              v[k] = pi + (size_t)k < plen ? (fx)pal[pi + (size_t)k] * FX_ONE / 255 : 0;
+            set_colour(rgb, n, v);
+          } else {
+            fx v[4];
+            for (int k = 0; k < ncomp && k < 4; k++)
+              v[k] = (fx)data[at + (size_t)k * (size_t)(bpc / 8)] * FX_ONE / 255;
+            set_colour(rgb, ncomp, v);
+          }
+        }
+        if (alpha != NULL) {
+          long ax = ix * aw / w, ay = iy * ah / h;
+          a = alpha[(size_t)ay * (size_t)aw + (size_t)ax];
+          if (a == 0)
+            continue;
+        }
+        if (r->bpp == 3) {
+          uint8_t *p = out + x * 3;
+          for (int k = 0; k < 3; k++)
+            p[k] = (uint8_t)((p[k] * (255 - a) + rgb[k] * a) / 255);
+        } else {
+          unsigned gv = (rgb[0] * 77u + rgb[1] * 151u + rgb[2] * 28u) >> 8;
+          out[x] = (uint8_t)((out[x] * (255 - a) + gv * a) / 255);
+        }
+      }
+    }
+  }
+}
+
+/* --- the content stream ------------------------------------------------------------- */
+
+static void run(ren_t *r, const uint8_t *d, size_t len, obj_t *resources);
+
+static void clip_to_path(ren_t *r)
+{
+  gstate_t *g = &r->gs[r->sp];
+  int32_t   x0 = INT32_MAX, y0 = INT32_MAX, x1 = INT32_MIN, y1 = INT32_MIN;
+
+  if (r->npts == 0)
+    return;
+  for (size_t i = 0; i < r->npts; i++) {
+    if (r->pts[i * 2] < x0) x0 = r->pts[i * 2];
+    if (r->pts[i * 2] > x1) x1 = r->pts[i * 2];
+    if (r->pts[i * 2 + 1] < y0) y0 = r->pts[i * 2 + 1];
+    if (r->pts[i * 2 + 1] > y1) y1 = r->pts[i * 2 + 1];
+  }
+  {
+    int cx0 = (x0 + 128) >> 8, cy0 = (y0 + 128) >> 8, cx1 = (x1 + 128) >> 8, cy1 = (y1 + 128) >> 8;
+    if (cx0 > g->clip[0]) g->clip[0] = cx0;
+    if (cy0 > g->clip[1]) g->clip[1] = cy0;
+    if (cx1 < g->clip[2]) g->clip[2] = cx1;
+    if (cy1 < g->clip[3]) g->clip[3] = cy1;
+  }
+}
+
+static void end_path(ren_t *r)
+{
+  if (r->pending_clip != 0)
+    clip_to_path(r);
+  r->pending_clip = 0;
+  path_reset(r);
+}
+
+/* Type 3 text: each glyph's procedure run with the font's matrix. */
+static void show_text(ren_t *r, const uint8_t *s, size_t n, obj_t *resources)
+{
+  gstate_t *g = &r->gs[r->sp];
+  obj_t    *font = g->font, *sub = pdf_get(r->pdf, font, "Subtype");
+
+  if (font == NULL || !pdf_is_name(sub, "Type3") || r->depth >= DEPTH_MOST) {
+    r->skipped_text += (unsigned)n;
+    return;
+  }
+  {
+    obj_t *fm = pdf_get(r->pdf, font, "FontMatrix"), *procs = pdf_get(r->pdf, font, "CharProcs");
+    obj_t *enc = pdf_get(r->pdf, font, "Encoding"), *diffs = pdf_get(r->pdf, enc, "Differences");
+    obj_t *widths = pdf_get(r->pdf, font, "Widths"), *fres = pdf_get(r->pdf, font, "Resources");
+    long   first = (long)(pdf_num(pdf_get(r->pdf, font, "FirstChar"), 0) >> 24);
+    mat_t  fmat = { FX_ONE / 1000, 0, 0, FX_ONE / 1000, 0, 0 };
+    if (fm != NULL && fm->type == O_ARRAY && fm->len >= 6) {
+      fx v[6];
+      for (int k = 0; k < 6; k++)
+        v[k] = pdf_num(pdf_resolve(r->pdf, fm->items[k]), 0);
+      fmat = (mat_t){ v[0], v[1], v[2], v[3], v[4], v[5] };
+    }
+    for (size_t i = 0; i < n; i++) {
+      unsigned    code = s[i];
+      const char *gname = NULL;
+      obj_t      *proc;
+      fx          wx = 0;
+      /* The glyph's name from the Differences array. */
+      if (diffs != NULL && diffs->type == O_ARRAY) {
+        long at = 0;
+        for (size_t k = 0; k < diffs->len; k++) {
+          obj_t *it = pdf_resolve(r->pdf, diffs->items[k]);
+          if (it != NULL && it->type == O_NUM)
+            at = (long)(it->num >> 24);
+          else if (it != NULL && it->type == O_NAME) {
+            if (at == (long)code)
+              gname = it->name;
+            at++;
+          }
+        }
+      }
+      proc = gname != NULL ? pdf_get(r->pdf, procs, gname) : NULL;
+      if (widths != NULL && widths->type == O_ARRAY && (long)code >= first && (size_t)((long)code - first) < widths->len)
+        wx = pdf_num(pdf_resolve(r->pdf, widths->items[code - (unsigned)first]), 0);
+      if (proc != NULL && proc->type == O_STREAM) {
+        uint8_t *gd;
+        size_t   gl;
+        mat_t    trm = { fx_mul(g->font_size, g->hscale), 0, 0, g->font_size, 0, g->rise };
+        if (pdf_decode(r->pdf, proc, &gd, &gl) && r->sp + 1 < STACK_MOST) {
+          r->gs[r->sp + 1] = r->gs[r->sp];
+          r->sp++;
+          r->gs[r->sp].ctm = mat_mul(mat_mul(fmat, mat_mul(trm, r->tm)), r->gs[r->sp - 1].ctm);
+          r->depth++;
+          run(r, gd, gl, fres != NULL ? fres : resources);
+          r->depth--;
+          r->sp--;
+          path_reset(r);
+        }
+      }
+      /* Advance: the width in glyph space through the font matrix. */
+      {
+        fx tx = fx_mul(fx_mul(wx, fmat.a), g->font_size) + g->char_space + (code == 32 ? g->word_space : 0);
+        tx = fx_mul(tx, g->hscale);
+        r->tm.e += fx_mul(tx, r->tm.a);
+        r->tm.f += fx_mul(tx, r->tm.b);
+      }
+    }
+  }
+}
+
+static obj_t *resource(ren_t *r, obj_t *resources, const char *kind, const char *name)
+{
+  return pdf_get(r->pdf, pdf_get(r->pdf, resources, kind), name);
+}
+
+static bool op_is(const obj_t *op, const char *s)
+{
+  size_t n = strlen(s);
+  return op->len == n && memcmp(op->str, s, n) == 0;
+}
+
+static void run(ren_t *r, const uint8_t *d, size_t len, obj_t *resources)
+{
+  obj_t *args[ARGS_MOST];
+  int    nargs = 0;
+  size_t at = 0;
+  int    base_sp = r->sp;
+
+#define NUM(i) (nargs > (i) && args[i]->type == O_NUM ? args[i]->num : 0)
+  while (at < len) {
+    obj_t *o;
+    pdf_skip(d, len, &at);
+    if (at >= len)
+      break;
+    /* Inline images: BI ... ID <data> EI, skipped. */
+    if (at + 2 <= len && d[at] == 'B' && d[at + 1] == 'I' && (at + 2 == len || d[at + 2] <= ' ')) {
+      size_t e = at + 2;
+      while (e + 3 < len && !(d[e] <= ' ' && d[e + 1] == 'E' && d[e + 2] == 'I' && (d[e + 3] <= ' ')))
+        e++;
+      at = e + 3;
+      r->skipped_other++;
+      nargs = 0;
+      continue;
+    }
+    if ((o = pdf_parse(r->pdf, d, len, &at)) == NULL)
+      continue;
+    if (o->type != O_OP) {
+      if (nargs < ARGS_MOST)
+        args[nargs++] = o;
+      continue;
+    }
+    {
+      gstate_t *g = &r->gs[r->sp];
+      if (op_is(o, "q")) {
+        if (r->sp + 1 < STACK_MOST) {
+          r->gs[r->sp + 1] = *g;
+          r->sp++;
+        }
+      } else if (op_is(o, "Q")) {
+        if (r->sp > base_sp)
+          r->sp--;
+      } else if (op_is(o, "cm") && nargs >= 6) {
+        mat_t m = { NUM(0), NUM(1), NUM(2), NUM(3), NUM(4), NUM(5) };
+        g->ctm = mat_mul(m, g->ctm);
+      } else if (op_is(o, "w") && nargs >= 1)
+        g->line_width = NUM(0);
+      else if (op_is(o, "d") && nargs >= 2) {
+        obj_t *arr = args[0];
+        g->ndash = 0;
+        if (arr->type == O_ARRAY)
+          for (size_t k = 0; k < arr->len && g->ndash < 8; k++)
+            g->dash[g->ndash++] = pdf_num(pdf_resolve(r->pdf, arr->items[k]), 0);
+        g->dash_phase = NUM(1);
+        {
+          fx sum = 0;
+          for (unsigned k = 0; k < g->ndash; k++)
+            sum += g->dash[k];
+          if (sum <= 0)
+            g->ndash = 0;
+        }
+      } else if (op_is(o, "m") && nargs >= 2) {
+        r->cx = r->sx = NUM(0);
+        r->cy = r->sy = NUM(1);
+        path_point(r, r->cx, r->cy, true);
+      } else if (op_is(o, "l") && nargs >= 2) {
+        r->cx = NUM(0);
+        r->cy = NUM(1);
+        path_point(r, r->cx, r->cy, r->npts == 0);
+      } else if (op_is(o, "c") && nargs >= 6)
+        path_curve(r, NUM(0), NUM(1), NUM(2), NUM(3), NUM(4), NUM(5));
+      else if (op_is(o, "v") && nargs >= 4)
+        path_curve(r, r->cx, r->cy, NUM(0), NUM(1), NUM(2), NUM(3));
+      else if (op_is(o, "y") && nargs >= 4)
+        path_curve(r, NUM(0), NUM(1), NUM(2), NUM(3), NUM(2), NUM(3));
+      else if (op_is(o, "h")) {
+        if (r->npts > 0) {
+          r->closed[r->npts - 1] = 1;
+          r->cx = r->sx;
+          r->cy = r->sy;
+        }
+      } else if (op_is(o, "re") && nargs >= 4) {
+        fx x = NUM(0), y = NUM(1), w = NUM(2), h = NUM(3);
+        path_point(r, x, y, true);
+        path_point(r, x + w, y, false);
+        path_point(r, x + w, y + h, false);
+        path_point(r, x, y + h, false);
+        r->closed[r->npts - 1] = 1;
+        r->cx = r->sx = x;
+        r->cy = r->sy = y;
+      } else if (op_is(o, "f") || op_is(o, "F") || op_is(o, "f*")) {
+        edges_of_path(r);
+        fill_edges(r, g->fill, op_is(o, "f*"));
+        end_path(r);
+      } else if (op_is(o, "S") || op_is(o, "s")) {
+        if (op_is(o, "s") && r->npts > 0)
+          r->closed[r->npts - 1] = 1;
+        stroke_path(r);
+        end_path(r);
+      } else if (op_is(o, "B") || op_is(o, "B*") || op_is(o, "b") || op_is(o, "b*")) {
+        if ((o->str[0] == 'b') && r->npts > 0)
+          r->closed[r->npts - 1] = 1;
+        edges_of_path(r);
+        fill_edges(r, g->fill, o->len == 2);
+        stroke_path(r);
+        end_path(r);
+      } else if (op_is(o, "n"))
+        end_path(r);
+      else if (op_is(o, "W"))
+        r->pending_clip = 1;
+      else if (op_is(o, "W*"))
+        r->pending_clip = 2;
+      else if (op_is(o, "g") && nargs >= 1) {
+        fx v[1] = { NUM(0) };
+        set_colour(g->fill, 1, v);
+        g->fill_cs = 1;
+      } else if (op_is(o, "G") && nargs >= 1) {
+        fx v[1] = { NUM(0) };
+        set_colour(g->stroke, 1, v);
+        g->stroke_cs = 1;
+      } else if (op_is(o, "rg") && nargs >= 3) {
+        fx v[3] = { NUM(0), NUM(1), NUM(2) };
+        set_colour(g->fill, 3, v);
+        g->fill_cs = 3;
+      } else if (op_is(o, "RG") && nargs >= 3) {
+        fx v[3] = { NUM(0), NUM(1), NUM(2) };
+        set_colour(g->stroke, 3, v);
+        g->stroke_cs = 3;
+      } else if (op_is(o, "k") && nargs >= 4) {
+        fx v[4] = { NUM(0), NUM(1), NUM(2), NUM(3) };
+        set_colour(g->fill, 4, v);
+        g->fill_cs = 4;
+      } else if (op_is(o, "K") && nargs >= 4) {
+        fx v[4] = { NUM(0), NUM(1), NUM(2), NUM(3) };
+        set_colour(g->stroke, 4, v);
+        g->stroke_cs = 4;
+      } else if ((op_is(o, "cs") || op_is(o, "CS")) && nargs >= 1) {
+        int n = components_of(r, resources, args[0]);
+        uint8_t black[3] = { 0, 0, 0 };
+        if (o->str[0] == 'c') {
+          g->fill_cs = n;
+          memcpy(g->fill, black, 3);
+        } else {
+          g->stroke_cs = n;
+          memcpy(g->stroke, black, 3);
+        }
+      } else if (op_is(o, "sc") || op_is(o, "scn") || op_is(o, "SC") || op_is(o, "SCN")) {
+        bool fill = o->str[0] == 's';
+        int  n = fill ? g->fill_cs : g->stroke_cs;
+        fx   v[4] = { 0, 0, 0, 0 };
+        int  k = 0;
+        for (int i = 0; i < nargs && k < 4; i++)
+          if (args[i]->type == O_NUM)
+            v[k++] = args[i]->num;
+        if (n < 0)
+          n = 1;                                   /* separations, indexed: as grey */
+        if (n == 0 || k == 0) {
+          r->skipped_other += n == 0;
+          n = 0;
+        }
+        set_colour(fill ? g->fill : g->stroke, n, v);
+      } else if (op_is(o, "Do") && nargs >= 1 && args[0]->type == O_NAME) {
+        obj_t *x = resource(r, resources, "XObject", args[0]->name);
+        obj_t *sub = pdf_get(r->pdf, x, "Subtype");
+        if (pdf_is_name(sub, "Image"))
+          draw_image(r, x, resources);
+        else if (pdf_is_name(sub, "Form") && x->type == O_STREAM && r->depth < DEPTH_MOST &&
+                 r->sp + 1 < STACK_MOST) {
+          uint8_t *fd;
+          size_t   fl;
+          obj_t   *fm = pdf_get(r->pdf, x, "Matrix"), *fres = pdf_get(r->pdf, x, "Resources");
+          r->gs[r->sp + 1] = *g;
+          r->sp++;
+          if (fm != NULL && fm->type == O_ARRAY && fm->len >= 6) {
+            mat_t m;
+            fx    v[6];
+            for (int k = 0; k < 6; k++)
+              v[k] = pdf_num(pdf_resolve(r->pdf, fm->items[k]), 0);
+            m = (mat_t){ v[0], v[1], v[2], v[3], v[4], v[5] };
+            r->gs[r->sp].ctm = mat_mul(m, r->gs[r->sp].ctm);
+          }
+          if (pdf_decode(r->pdf, x, &fd, &fl)) {
+            r->depth++;
+            run(r, fd, fl, fres != NULL ? fres : resources);
+            r->depth--;
+          }
+          r->sp--;
+          path_reset(r);
+        }
+      } else if (op_is(o, "BT")) {
+        r->tm = r->tlm = (mat_t){ FX_ONE, 0, 0, FX_ONE, 0, 0 };
+      } else if (op_is(o, "Tf") && nargs >= 2 && args[0]->type == O_NAME) {
+        g->font = resource(r, resources, "Font", args[0]->name);
+        g->font_size = NUM(1);
+      } else if (op_is(o, "Tc") && nargs >= 1)
+        g->char_space = NUM(0);
+      else if (op_is(o, "Tw") && nargs >= 1)
+        g->word_space = NUM(0);
+      else if (op_is(o, "Tz") && nargs >= 1)
+        g->hscale = NUM(0) / 100;
+      else if (op_is(o, "TL") && nargs >= 1)
+        g->leading = NUM(0);
+      else if (op_is(o, "Ts") && nargs >= 1)
+        g->rise = NUM(0);
+      else if (op_is(o, "Tm") && nargs >= 6)
+        r->tm = r->tlm = (mat_t){ NUM(0), NUM(1), NUM(2), NUM(3), NUM(4), NUM(5) };
+      else if ((op_is(o, "Td") || op_is(o, "TD")) && nargs >= 2) {
+        mat_t t = { FX_ONE, 0, 0, FX_ONE, NUM(0), NUM(1) };
+        if (o->str[1] == 'D')
+          g->leading = -NUM(1);
+        r->tm = r->tlm = mat_mul(t, r->tlm);
+      } else if (op_is(o, "T*")) {
+        mat_t t = { FX_ONE, 0, 0, FX_ONE, 0, -g->leading };
+        r->tm = r->tlm = mat_mul(t, r->tlm);
+      } else if ((op_is(o, "Tj") || op_is(o, "'") || op_is(o, "\"")) && nargs >= 1) {
+        obj_t *s = args[nargs - 1];
+        if (o->str[0] != 'T') {
+          mat_t t = { FX_ONE, 0, 0, FX_ONE, 0, -g->leading };
+          r->tm = r->tlm = mat_mul(t, r->tlm);
+        }
+        if (s->type == O_STRING)
+          show_text(r, s->str, s->len, resources);
+      } else if (op_is(o, "TJ") && nargs >= 1 && args[0]->type == O_ARRAY) {
+        obj_t *arr = args[0];
+        for (size_t k = 0; k < arr->len; k++) {
+          obj_t *it = pdf_resolve(r->pdf, arr->items[k]);
+          if (it == NULL)
+            continue;
+          if (it->type == O_STRING)
+            show_text(r, it->str, it->len, resources);
+          else if (it->type == O_NUM) {
+            fx tx = fx_mul(fx_mul(-it->num / 1000, g->font_size), g->hscale);
+            r->tm.e += fx_mul(tx, r->tm.a);
+            r->tm.f += fx_mul(tx, r->tm.b);
+          }
+        }
+      } else if (op_is(o, "sh"))
+        r->skipped_other++;
+      nargs = 0;
+    }
+  }
+  r->sp = base_sp;
+#undef NUM
+}
+
+/* --- the page ------------------------------------------------------------------------- */
+
+bool np_pdf_page(void *doc, unsigned index, unsigned dpi, unsigned bpp, np_page_t *out,
+                 unsigned *not_drawn, char *err, size_t errsize)
+{
+  pdf_t   *p = doc;
+  ren_t   *r;
+  fx       box[4];
+  page_t  *pg;
+  obj_t   *contents, *rot;
+  uint8_t *px;
+  long     wpx, hpx, rotate = 0;
+
+  if (index >= p->npages) {
+    snprintf(err, errsize, "No page %u", index + 1);
+    return false;
+  }
+  pg = &p->pages[index];
+  pdf_page_box(p, index, box);
+  rot = pdf_get(p, pg->node, "Rotate");
+  if (rot != NULL)
+    rotate = ((long)(rot->num >> 24) % 360 + 360) % 360;
+  wpx = (long)(fx_mul(box[2] - box[0], FX(dpi) / 72) >> 24);
+  hpx = (long)(fx_mul(box[3] - box[1], FX(dpi) / 72) >> 24);
+  if (rotate == 90 || rotate == 270) {
+    long t = wpx;
+    wpx = hpx;
+    hpx = t;
+  }
+  if (wpx <= 0 || hpx <= 0 || wpx > 20000 || hpx > 20000) {
+    snprintf(err, errsize, "The page is %ldx%ld pixels", wpx, hpx);
+    return false;
+  }
+  r = calloc(1, sizeof *r);
+  px = malloc((size_t)wpx * (size_t)hpx * bpp);
+  if (r == NULL || px == NULL || (r->cover = calloc((size_t)wpx + 2, sizeof *r->cover)) == NULL) {
+    free(px);
+    if (r != NULL)
+      free(r->cover);
+    free(r);
+    snprintf(err, errsize, "No memory for a %ldx%ld page", wpx, hpx);
+    return false;
+  }
+  memset(px, 255, (size_t)wpx * (size_t)hpx * bpp);
+  r->pdf = p;
+  r->px = px;
+  r->width = (unsigned)wpx;
+  r->height = (unsigned)hpx;
+  r->bpp = bpp;
+  r->stride = (size_t)wpx * bpp;
+  /* Points to pixels, y down, the box's corner at the origin, rotated. */
+  {
+    fx    s = FX(dpi) / 72;
+    mat_t base = { s, 0, 0, -s, -fx_mul(box[0], s), fx_mul(box[3], s) };
+    if (rotate == 90)
+      base = (mat_t){ 0, s, s, 0, -fx_mul(box[1], s), -fx_mul(box[0], s) };
+    else if (rotate == 180)
+      base = (mat_t){ -s, 0, 0, s, fx_mul(box[2], s), -fx_mul(box[1], s) };
+    else if (rotate == 270)
+      base = (mat_t){ 0, -s, -s, 0, fx_mul(box[3], s), fx_mul(box[2], s) };
+    r->gs[0].ctm = base;
+  }
+  r->gs[0].line_width = FX_ONE;
+  r->gs[0].hscale = FX_ONE;
+  r->gs[0].fill_cs = r->gs[0].stroke_cs = 1;
+  r->gs[0].clip[2] = (int)wpx;
+  r->gs[0].clip[3] = (int)hpx;
+  contents = pdf_get(p, pg->node, "Contents");
+  if (contents != NULL && contents->type == O_STREAM) {
+    uint8_t *d;
+    size_t   l;
+    if (pdf_decode(p, contents, &d, &l))
+      run(r, d, l, pg->resources);
+  } else if (contents != NULL && contents->type == O_ARRAY) {
+    /* The pieces are one stream: joined first (an operator may be split). */
+    size_t   total = 0, at = 0;
+    uint8_t *all;
+    for (size_t k = 0; k < contents->len; k++) {
+      obj_t   *c = pdf_resolve(p, contents->items[k]);
+      uint8_t *d;
+      size_t   l;
+      if (c != NULL && c->type == O_STREAM && pdf_decode(p, c, &d, &l))
+        total += l + 1;
+    }
+    if ((all = malloc(total + 1)) != NULL) {
+      for (size_t k = 0; k < contents->len; k++) {
+        obj_t   *c = pdf_resolve(p, contents->items[k]);
+        uint8_t *d;
+        size_t   l;
+        if (c != NULL && c->type == O_STREAM && pdf_decode(p, c, &d, &l)) {
+          memcpy(all + at, d, l);
+          at += l;
+          all[at++] = '\n';
+        }
+      }
+      run(r, all, at, pg->resources);
+      free(all);
+    }
+  }
+  out->pixels = px;
+  out->width = (unsigned)wpx;
+  out->height = (unsigned)hpx;
+  out->bpp = bpp;
+  out->stride = (size_t)wpx * bpp;
+  out->dpi = dpi;
+  if (not_drawn != NULL)
+    *not_drawn = r->skipped_text + r->skipped_other;
+  free(r->pts);
+  free(r->starts);
+  free(r->closed);
+  free(r->edges);
+  free(r->cover);
+  free(r);
+  return true;
+}
+
+void *np_pdf_open(const uint8_t *data, size_t len, unsigned *pages, char *err, size_t errsize)
+{
+  pdf_t *p = pdf_open(data, len, err, errsize);
+
+  if (p != NULL && pages != NULL)
+    *pages = pdf_pages(p);
+  return p;
+}
+
+void np_pdf_close(void *doc)
+{
+  pdf_close(doc);
+}
