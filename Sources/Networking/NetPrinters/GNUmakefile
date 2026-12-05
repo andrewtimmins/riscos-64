@@ -24,9 +24,9 @@ BIN       := $(TOOLS)/work/bin
 KERNELLIB := ../../Lib/KernelLib
 WORK      := work
 OBJ       := $(WORK)/o
-SOURCES   := module net jobs usbipp ipp http client mdns raster direct server selftest pdf render convert
+SOURCES   := module net jobs usbipp ipp http client mdns raster direct server selftest pdf render convert topdf
 ZLIB      := ../../Lib/zlib/upstream
-ZSOURCES  := inflate inftrees inffast adler32 crc32 zutil
+ZSOURCES  := inflate inftrees inffast adler32 crc32 zutil deflate trees
 FT        := ../../Lib/freetype/upstream
 FTSOURCES := base/ftbase base/ftinit base/ftdebug base/ftbitmap base/ftmm truetype/truetype type1/type1 cff/cff psaux/psaux \
              psnames/psnames sfnt/sfnt

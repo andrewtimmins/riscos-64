@@ -23,9 +23,9 @@ HOSTCC  ?= cc
 WORK    := work
 CFLAGS  = -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -DNP_HOST_TEST -O1 -g -Wall -Wextra \
            -Wno-unused-parameter -I../h -I$(WORK)/inc -I$(ZLIB) -I$(FT)/include
-PORTABLE := ipp http client mdns raster direct server selftest pdf render convert
+PORTABLE := ipp http client mdns raster direct server selftest pdf render convert topdf
 ZLIB    := ../../../Lib/zlib/upstream
-ZSRC    := $(addprefix $(ZLIB)/,inflate.c inftrees.c inffast.c adler32.c crc32.c zutil.c)
+ZSRC    := $(addprefix $(ZLIB)/,inflate.c inftrees.c inffast.c adler32.c crc32.c zutil.c deflate.c trees.c)
 FT      := ../../../Lib/freetype/upstream
 FTSRC   := $(addprefix $(FT)/src/,base/ftbase.c base/ftinit.c base/ftdebug.c base/ftsystem.c base/ftbitmap.c base/ftmm.c \
            truetype/truetype.c type1/type1.c cff/cff.c psaux/psaux.c psnames/psnames.c sfnt/sfnt.c)
