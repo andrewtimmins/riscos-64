@@ -687,7 +687,7 @@ static void bin(void)
   memset(&m, 0, sizeof m);
   /* The file round trip, and the off list kept tidy. */
   bp_defaults(&s, true);
-  CHECK(s.enabled && s.days == 30 && s.max_mb == 1024 && s.pinned && s.off[0] == 0);
+  CHECK(s.enabled && s.days == 30 && s.max_mb == 1024 && s.off[0] == 0);
   bp_set_disc(&s, "Stick", false);
   bp_set_disc(&s, "Card", false);
   CHECK(strcmp(s.off, ",Stick,Card,") == 0 && bp_disc_off(&s, "stick") && !bp_disc_off(&s, "Stic"));
@@ -696,11 +696,12 @@ static void bin(void)
   s.days = 7;
   s.max_mb = 0;
   bp_file(&s, text, sizeof text);
-  CHECK(strstr(text, "Set Bin$Enabled On\nSet Bin$Days 7\nSet Bin$MaxMB 0\nSet Bin$Pin On\nSet Bin$Off ,Card,\n") != NULL);
+  CHECK(strstr(text, "Set Bin$Enabled On\nSet Bin$Days 7\nSet Bin$MaxMB 0\nSet Bin$Off ,Card,\n") != NULL);
   bp_defaults(&r, false);
-  CHECK(!r.enabled);
+  CHECK(r.enabled);                    /* on by default in Classic too */
+  r.enabled = false;
   bp_read(text, &r);
-  CHECK(r.enabled && r.days == 7 && r.max_mb == 0 && r.pinned && strcmp(r.off, ",Card,") == 0);
+  CHECK(r.enabled && r.days == 7 && r.max_mb == 0 && strcmp(r.off, ",Card,") == 0);
   bp_set_disc(&s, "Card", true);
   bp_file(&s, text, sizeof text);
   CHECK(strstr(text, "Unset Bin$Off\n") != NULL);
@@ -725,7 +726,7 @@ static void bin(void)
   snprintf(m.disc[2].root, 96, "ShareFS::Office.$");
   m.disc[2].kind = 1;
   shot("bin-general", BP_WIDTH, bp_toolbar_v, bp_layout_v, &m);
-  CHECK(showed("Deleted items go to the Bin") && showed("5 items, 14.1 MB") && showed("Empty now"));
+  CHECK(showed("Use the Bin: deleted items go to it, and its icon is on the icon bar") && showed("5 items, 14.1 MB") && showed("Empty now"));
   m.section = BP_SEC_DISCS;
   shot("bin-discs", BP_WIDTH, bp_toolbar_v, bp_layout_v, &m);
   CHECK(showed("FatFS::Stick.$") && showed("No Bin (network: deleted for good)") && showed("Empty this disc's Bin"));
