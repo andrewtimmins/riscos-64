@@ -45,7 +45,12 @@
 
 #include "adb.h"
 #include "adbkey.h"
+#include "adbpair.h"
+#include "adbtls.h"
 #include "scrcpy.h"
+#include "spake2.h"
+#include "mbedtls/sha256.h"
+#include "mbedtls/sha512.h"
 
 static int failed, checks;
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failed++; } } while (0)
@@ -118,6 +123,8 @@ static void on_packet(void *ctx, const uint8_t *data, size_t len, bool config, b
     fwrite(data, 1, len, h264);
 }
 
+static void test_spake2(void);
+
 static int unit(void)
 {
   uint8_t      m[400];
@@ -127,6 +134,8 @@ static int unit(void)
   uint8_t      stream[200];
   size_t       n = 0;
   unsigned     w, h;
+
+  test_spake2();
 
   CHECK(scr_msg_key(m, SCR_DOWN, AK_HOME, 0, 0) == 14 && m[0] == 0 && m[1] == 0 && m[5] == 3);
   CHECK(scr_msg_touch(m, SCR_DOWN, SCR_POINTER_MOUSE, 360, 760, 720, 1520, 1.0f, SCR_BUTTON_PRIMARY,
@@ -205,6 +214,163 @@ static int unit(void)
   return failed != 0;
 }
 
+/* --- SPAKE2 (c.spake2) ---------------------------------------------------- */
+
+static int fixed_rng(void *ctx, unsigned char *out, size_t len)
+{
+  unsigned *seed = ctx;
+  for (size_t i = 0; i < len; i++) {
+    *seed = *seed * 1103515245u + 12345u;
+    out[i] = (uint8_t)(*seed >> 16);
+  }
+  return 0;
+}
+
+static void unhex(const char *h, uint8_t *out, size_t n)
+{
+  for (size_t i = 0; i < n; i++) {
+    unsigned v;
+    sscanf(h + 2 * i, "%2x", &v);
+    out[i] = (uint8_t)v;
+  }
+}
+
+static void test_spake2(void)
+{
+  uint8_t  sk[32], h[64], pub[32], want[32], one[32], enc[32], v[32];
+  spake2_t a, b;
+  uint8_t  ma[32], mb[32], ka[64], kb[64];
+  unsigned s1 = 1, s2 = 2;
+  static const char cn[] = "adb pair client", sn[] = "adb pair server";
+
+  /* RFC 8032 7.1 test 1: the public key of a secret key */
+  unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", sk, 32);
+  unhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", want, 32);
+  mbedtls_sha512(sk, 32, h, 0);
+  h[0] &= 0xF8;
+  h[31] = (uint8_t)((h[31] & 0x7F) | 0x40);
+  CHECK(spake2_scalarmult_enc(pub, spake2_B, h));
+  CHECK(memcmp(pub, want, 32) == 0);
+
+  /* M and N: the first of the SHA-256 chain from their seed that is a
+   * point (re-encoded by multiplying by one) */
+  memset(one, 0, sizeof one);
+  one[0] = 1;
+  for (int which = 0; which < 2; which++) {
+    const char *seed = which ? "edwards25519 point generation seed (N)" : "edwards25519 point generation seed (M)";
+    mbedtls_sha256((const unsigned char *)seed, strlen(seed), enc, 0);
+    for (int i = 0; i < 100 && !spake2_scalarmult_enc(v, enc, one); i++)
+      mbedtls_sha256(enc, 32, enc, 0);
+    CHECK(memcmp(v, which ? spake2_N : spake2_M, 32) == 0);
+    CHECK(memcmp(enc, which ? spake2_N : spake2_M, 32) == 0);
+  }
+
+  /* the two sides agree on the same password, not on different ones */
+  CHECK(spake2_start(&a, SPAKE2_ALICE, cn, sizeof cn, sn, sizeof sn, (const uint8_t *)"123456", 6, fixed_rng, &s1, ma));
+  CHECK(spake2_start(&b, SPAKE2_BOB, sn, sizeof sn, cn, sizeof cn, (const uint8_t *)"123456", 6, fixed_rng, &s2, mb));
+  CHECK(spake2_finish(&a, mb, ka));
+  CHECK(spake2_finish(&b, ma, kb));
+  CHECK(memcmp(ka, kb, 64) == 0);
+  s1 = 3;
+  s2 = 4;
+  CHECK(spake2_start(&a, SPAKE2_ALICE, cn, sizeof cn, sn, sizeof sn, (const uint8_t *)"123456", 6, fixed_rng, &s1, ma));
+  CHECK(spake2_start(&b, SPAKE2_BOB, sn, sizeof sn, cn, sizeof cn, (const uint8_t *)"123457", 6, fixed_rng, &s2, mb));
+  CHECK(spake2_finish(&a, mb, ka));
+  CHECK(spake2_finish(&b, ma, kb));
+  CHECK(memcmp(ka, kb, 64) != 0);
+  /* not a point: y = p (all ones but the top byte 0x7f, low 0xed) */
+  memset(enc, 0xFF, 32);
+  enc[0] = 0xED;
+  enc[31] = 0x7F;
+  CHECK(!spake2_finish(&a, enc, ka));
+}
+
+/* --- wireless debugging: STLS and pairing -------------------------------- */
+
+static adbtls_t *live_tls;
+
+static bool host_starttls(adb_t *a, void *ctx)
+{
+  adbkey_t *k = ctx;
+  char      err[160];
+
+  if ((live_tls = adbtls_start(&a->t, &k->pk, 10000, err, sizeof err)) == NULL) {
+    ev("tls-failed %s", err);
+    snprintf(a->error, sizeof a->error, "%.90s", err);
+    return false;
+  }
+  adbtls_transport(live_tls, &a->t);
+  ev("tls-up");
+  return true;
+}
+
+static bool load_key(adbkey_t *k)
+{
+  char  pem[4096];
+  long  len;
+  FILE *f;
+
+  if ((f = fopen("work/adbkey.pem", "r")) != NULL) {
+    len = (long)fread(pem, 1, sizeof pem - 1, f);
+    fclose(f);
+  } else {
+    len = adbkey_make(pem, sizeof pem);
+    if (len > 0 && (f = fopen("work/adbkey.pem", "w")) != NULL) {
+      fwrite(pem, 1, (size_t)len, f);
+      fclose(f);
+    }
+  }
+  return len > 0 && adbkey_load(k, pem, (size_t)len, "mirrortest@riscos64");
+}
+
+static int tcp_to(const char *host, int port)
+{
+  struct sockaddr_in sa;
+  int                fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+
+  memset(&sa, 0, sizeof sa);
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons((uint16_t)port);
+  inet_pton(AF_INET, host, &sa.sin_addr);
+  if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+    close(fd);
+    return -1;
+  }
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  return fd;
+}
+
+/* mirrortest pair <host> <port> <code> */
+static int pair(const char *host, int port, const char *code)
+{
+  adbkey_t        k;
+  int             fd;
+  adb_transport_t t = { tcp_send, tcp_recv, &fd };
+  char            err[160], name[200];
+  long            start = 0;
+  struct timespec ts;
+
+  if (!load_key(&k)) {
+    ev("no-key");
+    return 1;
+  }
+  if ((fd = tcp_to(host, port)) < 0) {
+    ev("connect-failed %s", strerror(errno));
+    return 1;
+  }
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  start = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+  if (!adbpair(&t, &k, code, name, sizeof name, err, sizeof err)) {
+    ev("pair-failed %s", err);
+    return 1;
+  }
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  ev("paired with \"%s\" in %ld ms", name, ts.tv_sec * 1000 + ts.tv_nsec / 1000000 - start);
+  close(fd);
+  adbkey_free(&k);
+  return 0;
+}
+
 /* --- live ------------------------------------------------------------------- */
 
 static long now_ms(void)
@@ -257,6 +423,8 @@ static int live(const char *host, int port, const char *jar_path, const char *ou
   }
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   adb_init(&a, &t, &k.key);
+  a.starttls = host_starttls;
+  a.starttls_ctx = &k;
   start = now_ms();
   if (!adb_connect(&a, 30000)) {
     ev("adb-failed state %d: %s", a.state, a.error);
@@ -375,8 +543,10 @@ int main(int argc, char **argv)
   mkdir("work", 0755);
   if (argc >= 2 && strcmp(argv[1], "unit") == 0)
     return unit();
+  if (argc >= 5 && strcmp(argv[1], "pair") == 0)
+    return pair(argv[2], atoi(argv[3]), argv[4]);
   if (argc >= 6 && strcmp(argv[1], "live") == 0)
     return live(argv[2], atoi(argv[3]), argv[4], argv[5], argc >= 7 ? atoi(argv[6]) : 5);
-  fprintf(stderr, "mirrortest unit | live <host> <port> <jar> <out.h264> [seconds]\n");
+  fprintf(stderr, "mirrortest unit | pair <host> <port> <code> | live <host> <port> <jar> <out.h264> [seconds]\n");
   return 2;
 }

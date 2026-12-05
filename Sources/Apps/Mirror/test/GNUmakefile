@@ -24,7 +24,7 @@ ADB     := ../../../HWSupport/ADB
 MBED    := ../../../Lib/mbedTLS/upstream
 CFLAGS  := -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -O1 -g -Wall -Wextra -Wno-unused-parameter \
            -I$(WORK)/inc -I$(MBED)/include $(EXTRA)
-CORE    := $(ADB)/c/adb $(ADB)/c/adbkey ../c/scrcpy
+CORE    := $(ADB)/c/adb $(ADB)/c/adbkey $(ADB)/c/adbtls $(ADB)/c/adbpair $(ADB)/c/spake2 ../c/scrcpy
 MBED_SRC := $(wildcard $(MBED)/library/*.c)
 MBED_OBJ := $(patsubst $(MBED)/library/%.c,$(WORK)/mbed/%.o,$(MBED_SRC))
 
@@ -35,10 +35,13 @@ all: $(WORK)/mirrortest
 test: $(WORK)/mirrortest
 	./$(WORK)/mirrortest unit
 
-$(WORK)/inc/.made:
+$(WORK)/inc/.made: GNUmakefile
 	@mkdir -p $(WORK)/inc
 	ln -sf $(abspath $(ADB)/h/adb) $(WORK)/inc/adb.h
 	ln -sf $(abspath $(ADB)/h/adbkey) $(WORK)/inc/adbkey.h
+	ln -sf $(abspath $(ADB)/h/adbtls) $(WORK)/inc/adbtls.h
+	ln -sf $(abspath $(ADB)/h/adbpair) $(WORK)/inc/adbpair.h
+	ln -sf $(abspath $(ADB)/h/spake2) $(WORK)/inc/spake2.h
 	ln -sf $(abspath ../h/scrcpy) $(WORK)/inc/scrcpy.h
 	touch $@
 
@@ -50,7 +53,7 @@ $(WORK)/libmbed.a: $(MBED_OBJ)
 	rm -f $@
 	ar rcs $@ $^
 
-$(WORK)/mirrortest: c/mirrortest.c $(CORE) $(ADB)/h/adb $(ADB)/h/adbkey ../h/scrcpy $(WORK)/libmbed.a | $(WORK)/inc/.made
+$(WORK)/mirrortest: c/mirrortest.c $(CORE) $(ADB)/h/adb $(ADB)/h/adbkey $(ADB)/h/adbtls $(ADB)/h/adbpair $(ADB)/h/spake2 ../h/scrcpy $(WORK)/libmbed.a | $(WORK)/inc/.made
 	$(HOSTCC) $(CFLAGS) -o $@ c/mirrortest.c $(foreach s,$(CORE),-x c $(s)) -x none $(WORK)/libmbed.a
 
 clean:
