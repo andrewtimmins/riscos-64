@@ -112,3 +112,16 @@ const wimp_display_t *wimp_display_at(int32_t x, int32_t y) { (void)x; (void)y; 
 const wimp_display_t *wimp_display_of(const wimp_box_t *b) { (void)b; return &stub_display; }
 void wimp_lock(void) {}
 void wimp_unlock(void) {}
+
+/* The Classic look, the panel off (c.panel, c.frame, c.theme): what the
+ * tests measure is the Wimp's own window code, 5.30's furniture. */
+bool     wimp_theme_modern(void) { return false; }
+bool     wimp_panel_on(void) { return false; }
+int32_t  wimp_iconbar_reserve(void) { return tools.iconbar_height; }
+void     wimp_panel_layout(wimp_win_t *bar) { (void)bar; }
+void     wimp_panel_stale(void) {}
+void     wimp_panel_window(const wimp_box_t *screen, wimp_box_t *visible) { (void)screen; *visible = (wimp_box_t){0}; }
+void     wimp_panel_box(wimp_box_t *b) { *b = (wimp_box_t){0}; }
+int32_t  wimp_frame_title_furniture(void) { return 0; }
+int32_t  wimp_frame_buttons_width(const wimp_win_t *w) { (void)w; return 0; }
+unsigned wimp_frame_edges_at(const wimp_win_t *w, int32_t x, int32_t y) { (void)w; (void)x; (void)y; return 0; }
