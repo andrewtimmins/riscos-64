@@ -33,6 +33,7 @@
 #include "filerpage.h"
 #include "pinpage.h"
 #include "binpage.h"
+#include "phonepage.h"
 #include "themepage.h"
 #include "sndpage.h"
 #include "prntpage.h"
@@ -321,6 +322,7 @@ static void firewall(void)
     { "SSH", 22, 22, FWR_TCP | FWR_ANY, 0, { 0 } },  { "VNC", 5900, 5901, FWR_TCP, 0, { 0 } },
     { "SMB", 445, 445, FWR_TCP, 0, { 0 } },          { "SMB", 5357, 5357, FWR_TCP, 0, { 0 } },
     { "SMB", 3702, 3702, FWR_UDP, 0, { 0 } },        { "Remote", 5400, 5400, FWR_TCP, 0, { 0 } },
+    { "Phone", 1714, 1764, FWR_TCP | FWR_UDP, 0, { 0 } },
     { "", 8080, 8080, FWR_TCP | FWR_UDP, 0, { 0 } }, { "", 5353, 5353, FWR_UDP | FWR_ANY, 0, { 0 } },
   };
 
@@ -331,8 +333,8 @@ static void firewall(void)
   CHECK(s.on && !s.log && s.n == FP_SERVICES + 2);
   CHECK(s.rules[1].allow && s.rules[1].any);                    /* SSH from anywhere */
   CHECK(!s.rules[4].allow);                                     /* NFS: no rule, blocked */
-  CHECK(s.rules[6].first == 8080 && s.rules[6].protocols == (FWR_TCP | FWR_UDP) && !s.rules[6].any);
-  CHECK(s.rules[7].first == 5353 && s.rules[7].protocols == FWR_UDP && s.rules[7].any);
+  CHECK(s.rules[FP_SERVICES].first == 8080 && s.rules[FP_SERVICES].protocols == (FWR_TCP | FWR_UDP) && !s.rules[FP_SERVICES].any);
+  CHECK(s.rules[FP_SERVICES + 1].first == 5353 && s.rules[FP_SERVICES + 1].protocols == FWR_UDP && s.rules[FP_SERVICES + 1].any);
   CHECK(!fp_same(&s, &std));
   /* From the standard rules to the Pi's, and back: only what differs. */
   CHECK(fp_commands(&std, &s, text, sizeof text) == 5);
@@ -799,6 +801,74 @@ static void bin(void)
   CHECK(showed("FatFS::Stick.$") && showed("No Bin (network: deleted for good)") && showed("Empty this disc's Bin"));
 }
 
+/* --- Phone ----------------------------------------------------------------------- */
+
+static void ph_toolbar_v(const void *m) { ph_toolbar(m); }
+static int  ph_layout_v(const void *m) { return ph_layout(m); }
+
+static void phone(void)
+{
+  static ph_model_t m;
+  ph_settings_t     s;
+  char              key[16], text[120];
+  ph_phone_t        p;
+
+  load_messages("PhoneSetup");
+  memset(&m, 0, sizeof m);
+  ph_defaults(&s, "ADFS::HardDisc4.$.Home.andy.Downloads");
+  CHECK(s.on && s.bar && s.notify && s.plugins == 0x3FF && s.ncommands == 1);
+  CHECK(strcmp(s.command[0].key, "lock") == 0 && strcmp(s.command[0].command, "Lock") == 0);
+  ph_command_key(&s, "Lock the screen!", key, sizeof key);
+  CHECK(strcmp(key, "lockthescre") == 0);
+  ph_command_key(&s, "LOCK", key, sizeof key);
+  CHECK(strcmp(key, "lock2") == 0);
+  ph_command_key(&s, "***", key, sizeof key);
+  CHECK(strcmp(key, "c") == 0);
+  memset(&p, 0, sizeof p);
+  p.state = 1u | 2u | 16u;
+  p.battery = 82;
+  ph_state_text(&p, text, sizeof text);
+  CHECK(strcmp(text, "Paired, connected, battery 82%, charging") == 0);
+  p.state = 1u | 4u;
+  snprintf(p.key, sizeof p.key, "31728A07");
+  ph_state_text(&p, text, sizeof text);
+  CHECK(strcmp(text, "Asks to pair, key 31728A07") == 0);
+  CHECK(!ph_changed(&s, &s));
+  m.now = s;
+  m.page = s;
+  m.page.plugins &= ~ph_plugin_bit(5);
+  CHECK(ph_changed(&m.now, &m.page));
+  m.page = s;
+  m.running = true;
+  m.admin = true;
+  m.nphones = 2;
+  m.selected = 1;
+  snprintf(m.phone[0].name, 64, "Pixel 7");
+  m.phone[0].state = 1u | 2u;
+  m.phone[0].battery = 82;
+  snprintf(m.phone[0].address, 48, "192.168.0.31");
+  snprintf(m.phone[1].name, 64, "Galaxy Tab A");
+  m.phone[1].state = 1u | 4u;
+  snprintf(m.phone[1].key, 12, "31728A07");
+  snprintf(m.phone[1].address, 48, "192.168.0.44");
+  m.selected_command = -1;
+  shot("phone-phones", PH_WIDTH, ph_toolbar_v, ph_layout_v, &m);
+  CHECK(showed("Pixel 7") && showed("Paired, connected, battery 82%") && showed("Accept") &&
+        showed("Asks to pair, key 31728A07") && showed("Received files go to"));
+  m.section = PH_SEC_FEATURES;
+  shot("phone-features", PH_WIDTH, ph_toolbar_v, ph_layout_v, &m);
+  CHECK(showed("The clipboard, both ways") && showed("The phone as touchpad and keyboard") &&
+        showed("USB debugging or wireless debugging"));
+  m.section = PH_SEC_COMMANDS;
+  shot("phone-commands", PH_WIDTH, ph_toolbar_v, ph_layout_v, &m);
+  CHECK(showed("Lock the screen") && showed("Name on the phone"));
+  /* not an administrator: everything but pairing shaded, and said */
+  m.admin = false;
+  m.section = PH_SEC_PHONES;
+  shot(NULL, PH_WIDTH, ph_toolbar_v, ph_layout_v, &m);
+  CHECK(showed("Only an administrator may change these settings"));
+}
+
 /* --- Theme ---------------------------------------------------------------------- */
 
 static int tp_layout_v(const void *m) { return tp_layout(m); }
@@ -1031,6 +1101,7 @@ int main(void)
   sound();
   pinboard();
   bin();
+  phone();
   filer();
   desktops();
   jobs();
