@@ -32,6 +32,7 @@
 #include "deskpage.h"
 #include "filerpage.h"
 #include "pinpage.h"
+#include "binpage.h"
 #include "themepage.h"
 #include "sndpage.h"
 
@@ -669,6 +670,65 @@ static void pinboard(void)
   shot("pinboard-own", PP_DWIDTH, NULL, pp_dialogue_v, &m);
 }
 
+/* --- Bin ------------------------------------------------------------------------ */
+
+static void bp_toolbar_v(const void *m) { bp_toolbar(m); }
+static int  bp_layout_v(const void *m) { return bp_layout(m); }
+
+static void bin(void)
+{
+  static bp_model_t m;
+  static char       text[600];
+  bp_settings_t     s, r;
+
+  load_messages("BinSetup");
+  memset(&m, 0, sizeof m);
+  /* The file round trip, and the off list kept tidy. */
+  bp_defaults(&s, true);
+  CHECK(s.enabled && s.days == 30 && s.max_mb == 1024 && s.pinned && s.off[0] == 0);
+  bp_set_disc(&s, "Stick", false);
+  bp_set_disc(&s, "Card", false);
+  CHECK(strcmp(s.off, ",Stick,Card,") == 0 && bp_disc_off(&s, "stick") && !bp_disc_off(&s, "Stic"));
+  bp_set_disc(&s, "Stick", true);
+  CHECK(strcmp(s.off, ",Card,") == 0 && !bp_disc_off(&s, "Stick"));
+  s.days = 7;
+  s.max_mb = 0;
+  bp_file(&s, text, sizeof text);
+  CHECK(strstr(text, "Set Bin$Enabled On\nSet Bin$Days 7\nSet Bin$MaxMB 0\nSet Bin$Pin On\nSet Bin$Off ,Card,\n") != NULL);
+  bp_defaults(&r, false);
+  CHECK(!r.enabled);
+  bp_read(text, &r);
+  CHECK(r.enabled && r.days == 7 && r.max_mb == 0 && r.pinned && strcmp(r.off, ",Card,") == 0);
+  bp_set_disc(&s, "Card", true);
+  bp_file(&s, text, sizeof text);
+  CHECK(strstr(text, "Unset Bin$Off\n") != NULL);
+
+  bp_defaults(&m.now, true);
+  m.page = m.now;
+  snprintf(m.days_text, sizeof m.days_text, "30");
+  snprintf(m.mb_text, sizeof m.mb_text, "1024");
+  m.items = 5;
+  m.bytes = 14889779;
+  m.ndiscs = 3;
+  m.selected = 1;
+  snprintf(m.disc[0].name, 40, "HardDisc");
+  snprintf(m.disc[0].root, 96, "ADFS::HardDisc.$");
+  m.disc[0].items = 4;
+  m.disc[0].bytes = 14790000;
+  snprintf(m.disc[1].name, 40, "Stick");
+  snprintf(m.disc[1].root, 96, "FatFS::Stick.$");
+  m.disc[1].items = 1;
+  m.disc[1].bytes = 99779;
+  snprintf(m.disc[2].name, 40, "Office");
+  snprintf(m.disc[2].root, 96, "ShareFS::Office.$");
+  m.disc[2].kind = 1;
+  shot("bin-general", BP_WIDTH, bp_toolbar_v, bp_layout_v, &m);
+  CHECK(showed("Deleted items go to the Bin") && showed("5 items, 14.1 MB") && showed("Empty now"));
+  m.section = BP_SEC_DISCS;
+  shot("bin-discs", BP_WIDTH, bp_toolbar_v, bp_layout_v, &m);
+  CHECK(showed("FatFS::Stick.$") && showed("No Bin (network: deleted for good)") && showed("Empty this disc's Bin"));
+}
+
 /* --- Theme ---------------------------------------------------------------------- */
 
 static int tp_layout_v(const void *m) { return tp_layout(m); }
@@ -752,6 +812,7 @@ int main(void)
   theme();
   sound();
   pinboard();
+  bin();
   filer();
   desktops();
   jobs();

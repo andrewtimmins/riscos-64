@@ -27,7 +27,7 @@ include ../../../Tools/mk/sdk.mk
 TOOLS    := ../../../Tools
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := main capture mp4 audio swenc
+SOURCES  := main capture mp4 audio swenc shot
 OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 .PHONY: all headers test clean
@@ -38,12 +38,18 @@ all: $(WORK)/RecorderApp,e1f $(WORK)/Templates
 headers:
 	$(call link_headers,$(WORK)/inc)
 
-$(OBJ)/%.o: c/% h/capture h/mp4 h/audio h/swenc $(SDK_LIBC) | headers
+# zlib (CLib's port, static) for the screenshots' PNGs (c.shot), installed
+# in the SDK if it is not there yet.
+ZLIB := $(SDK_DIR)/riscos64/lib/libz.a
+$(ZLIB): | $(SDK_LIBC)
+	$(MAKE) -s -C ../../Lib/zlib install
+
+$(OBJ)/%.o: c/% h/capture h/mp4 h/audio h/swenc h/shot $(SDK_LIBC) $(ZLIB) | headers
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(WORK)/inc -x c -c -o $@ $<
 
-$(WORK)/RecorderApp: $(OBJECTS) $(SDK_LIBC)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJECTS)
+$(WORK)/RecorderApp: $(OBJECTS) $(SDK_LIBC) $(ZLIB)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJECTS) -lz
 
 $(WORK)/RecorderApp,e1f: $(WORK)/RecorderApp
 	$(CROSS)strip -o $@ $<

@@ -65,7 +65,7 @@ $(OBJ)/%.o: c/% $(OBJ)/FilerActHdr.h | libraries headers
 # The programs, on CLib (Tools.mk.sdk/mk).
 $(OBJ)/sdk/%.o: c/% $(OBJ)/FilerActHdr.h $(SDK_LIBC) | headers
 	@mkdir -p $(OBJ)/sdk
-	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -I$(OBJ)/bininc -x c -c -o $@ $<
 
 # The action window itself: an ELF program at &8000, entered at the C
 # library's _start.  Its parts are 32-bit RISC OS's (Desktop.FilerAct
@@ -73,7 +73,18 @@ $(OBJ)/sdk/%.o: c/% $(OBJ)/FilerActHdr.h $(SDK_LIBC) | headers
 # and Chains, with dbox and msgs for the RISC_OSLib it used.
 TASK_OBJS := $(OBJ)/sdk/initialise.o $(OBJ)/sdk/actionwind.o $(OBJ)/sdk/buttons.o \
              $(OBJ)/sdk/listfiles.o $(OBJ)/sdk/memmanage.o $(OBJ)/sdk/chains.o \
-             $(OBJ)/sdk/dbox.o $(OBJ)/sdk/msgs.o $(OBJ)/sdk/modern.o
+             $(OBJ)/sdk/dbox.o $(OBJ)/sdk/msgs.o $(OBJ)/sdk/modern.o $(OBJ)/sdk/bin.o
+
+# The Bin (Desktop.Filer c.bin, h.bin), shared with the Filer and Configure.
+$(OBJ)/bininc/bin.h: ../Filer/h/bin
+	@mkdir -p $(OBJ)/bininc
+	cp $< $@
+
+$(OBJ)/sdk/bin.o: ../Filer/c/bin $(OBJ)/bininc/bin.h $(SDK_LIBC) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(OBJ)/bininc -x c -c -o $@ $<
+
+$(OBJ)/sdk/actionwind.o $(OBJ)/sdk/modern.o: $(OBJ)/bininc/bin.h
 
 $(WORK)/FilerActTask: $(TASK_OBJS) $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
