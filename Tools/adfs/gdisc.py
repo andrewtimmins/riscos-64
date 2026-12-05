@@ -516,7 +516,13 @@ class Writer(Disc):
                     if frag[2] is None and want > 0:
                         piece = usable(frag, want)
                         if piece < least:
-                            continue
+                            # The last few bits wanted are fewer than a
+                            # fragment can be: take a fragment of the least
+                            # size (or the whole of one that would leave
+                            # less than that), as the driver rounds up.
+                            if frag[1] < least:
+                                continue
+                            piece = frag[1] if frag[1] - least < least else least
                         self.take(zz, frag, piece, fid)
                         want -= piece
                 if want <= 0:
