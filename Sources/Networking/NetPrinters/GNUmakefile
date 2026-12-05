@@ -27,8 +27,14 @@ OBJ       := $(WORK)/o
 SOURCES   := module net jobs ipp http client mdns raster direct server selftest pdf render convert
 ZLIB      := ../../Lib/zlib/upstream
 ZSOURCES  := inflate inftrees inffast adler32 crc32 zutil
+FT        := ../../Lib/freetype/upstream
+FTSOURCES := base/ftbase base/ftinit base/ftdebug base/ftbitmap base/ftmm truetype/truetype type1/type1 cff/cff psaux/psaux \
+             psnames/psnames sfnt/sfnt
+FTFLAGS   := -DFT2_BUILD_LIBRARY '-DFT_CONFIG_MODULES_H=<ftmodule.h>' '-DFT_CONFIG_OPTIONS_H=<ftoption.h>' \
+             '-DFT_CONFIG_STANDARD_LIBRARY_H=<ftstdlib.h>' -Ift -I$(FT)/include
 OBJECTS   := $(OBJ)/NetPrintersHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
-             $(addprefix $(OBJ)/z_,$(addsuffix .o,$(ZSOURCES)))
+             $(addprefix $(OBJ)/z_,$(addsuffix .o,$(ZSOURCES))) \
+             $(addprefix $(OBJ)/ft_,$(addsuffix .o,$(notdir $(FTSOURCES)))) $(OBJ)/ft_ftsystem.o $(OBJ)/ftjmp.o
 
 CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
@@ -60,7 +66,25 @@ $(OBJ)/NetPrintersHdr.o: $(OBJ)/NetPrintersHdr.s
 	$(AS) -o $@ $<
 
 $(OBJ)/%.o: c/% $(OBJ)/NetPrintersHdr.h h/netprint h/npmod h/pdfint | libraries headers
-	$(CC) $(CFLAGS) -I$(ZLIB) -x c -c -o $@ $<
+	$(CC) $(CFLAGS) -I$(ZLIB) $(FTFLAGS) -x c -c -o $@ $<
+
+# FreeType (Sources.Lib.freetype, unchanged), only what reads TrueType,
+# Type 1 and CFF outlines, for fonts embedded in PDFs: its C library and
+# memory are ft/ftstdlib.h and ft/ftsystem.c, its setjmp ft/ftjmp.s.
+define ft_rule
+$(OBJ)/ft_$(notdir $(1)).o: $(FT)/src/$(1).c ft/ftstdlib.h ft/ftmodule.h | libraries headers
+	@mkdir -p $(OBJ)
+	$$(CC) $$(CFLAGS) $$(FTFLAGS) -Wno-error -w -c -o $$@ $$<
+endef
+$(foreach f,$(FTSOURCES),$(eval $(call ft_rule,$(f))))
+
+$(OBJ)/ft_ftsystem.o: ft/ftsystem.c ft/ftstdlib.h | libraries headers
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) $(FTFLAGS) -Wno-error -w -c -o $@ $<
+
+$(OBJ)/ftjmp.o: ft/ftjmp.s
+	@mkdir -p $(OBJ)
+	$(AS) -o $@ $<
 
 # zlib's inflate (Sources.Lib.zlib, unchanged) for c.pdf, built as a
 # module's code: Z_SOLO, with c.pdf's allocator.

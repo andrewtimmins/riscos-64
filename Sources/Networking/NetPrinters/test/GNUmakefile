@@ -21,11 +21,15 @@
 
 HOSTCC  ?= cc
 WORK    := work
-CFLAGS  := -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -DNP_HOST_TEST -O1 -g -Wall -Wextra \
-           -Wno-unused-parameter -I../h -I$(WORK)/inc -I$(ZLIB)
+CFLAGS  = -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -DNP_HOST_TEST -O1 -g -Wall -Wextra \
+           -Wno-unused-parameter -I../h -I$(WORK)/inc -I$(ZLIB) -I$(FT)/include
 PORTABLE := ipp http client mdns raster direct server selftest pdf render convert
 ZLIB    := ../../../Lib/zlib/upstream
 ZSRC    := $(addprefix $(ZLIB)/,inflate.c inftrees.c inffast.c adler32.c crc32.c zutil.c)
+FT      := ../../../Lib/freetype/upstream
+FTSRC   := $(addprefix $(FT)/src/,base/ftbase.c base/ftinit.c base/ftdebug.c base/ftsystem.c base/ftbitmap.c base/ftmm.c \
+           truetype/truetype.c type1/type1.c cff/cff.c psaux/psaux.c psnames/psnames.c sfnt/sfnt.c)
+FTFLAGS := -DFT2_BUILD_LIBRARY '-DFT_CONFIG_MODULES_H=<ftmodule.h>' '-DFT_CONFIG_OPTIONS_H=<ftoption.h>' -I$(abspath ../ft) -I$(abspath $(FT)/include)
 SOURCES := $(addprefix ../c/,$(PORTABLE)) c/hostnet
 
 .PHONY: all test clean
@@ -38,8 +42,13 @@ $(WORK)/inc/.made:
 	ln -sf $(abspath ../h/pdfint) $(WORK)/inc/pdfint.h
 	touch $@
 
-$(WORK)/np-host: $(SOURCES) ../h/netprint ../h/pdfint | $(WORK)/inc/.made
-	$(HOSTCC) $(CFLAGS) -DZ_SOLO -o $@ $(foreach s,$(SOURCES),-x c $(s)) -x c $(ZSRC)
+$(WORK)/np-host: $(SOURCES) ../h/netprint ../h/pdfint $(WORK)/libft.a | $(WORK)/inc/.made
+	$(HOSTCC) $(CFLAGS) -DZ_SOLO -o $@ $(foreach s,$(SOURCES),-x c $(s)) -x c $(ZSRC) -x none $(WORK)/libft.a
+
+$(WORK)/libft.a: | $(WORK)/inc/.made
+	@mkdir -p $(WORK)/ft
+	cd $(WORK)/ft && for f in $(abspath $(FTSRC)); do $(HOSTCC) -O1 -w $(FTFLAGS) -c $$f || exit 1; done
+	ar rcs $@ $(WORK)/ft/*.o
 
 test: $(WORK)/np-host
 	./run
