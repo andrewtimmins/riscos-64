@@ -50,7 +50,7 @@ Each reason has its own level, given in its heading.
 
 **Callers:** restricted; a caller of the wrong kind gets NotPrivileged (&44E): "OS_VFS is for modules, not programs".
 
-RiscOS-64's own; &80 to &BF are unallocated in RISC OS 5.  For modules only: a program's call is refused, as the handles are the kernel's own.  The RISC OS library's vfs.h describes drivers, handles and locking (Doc.Kernel. Architecture, "Storage").  Every mount, node and file handle given out is counted, and must be released; the kernel checks Read and Write's buffers as the program on whose behalf they run sees them.
+RiscOS-64's own; &80 to &BF are unallocated in RISC OS 5; the number is RiscOS-64's own (Doc.Plans.Allocations).  For modules only: a program's call is refused, as the handles are the kernel's own.  The RISC OS library's vfs.h describes drivers, handles and locking (Doc.Kernel. Architecture, "Storage").  Every mount, node and file handle given out is counted, and must be released; the kernel checks Read and Write's buffers as the program on whose behalf they run sees them.
 
 **Errors:**
 

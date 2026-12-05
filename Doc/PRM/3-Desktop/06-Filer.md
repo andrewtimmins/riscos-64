@@ -71,10 +71,10 @@ module's console id; 0 with no Users):
 | Bin$MaxMB | 1024 | size limit; 0 none | `BIN_MAX_MB` |
 | Bin$Off | (unset) | discs with no Bin, `,Name,Name,` | `bin_settings` |
 
-*Note:* `Doc/Interface/Desktop` says the Bin is off by default in Classic
-and mentions a Bin$Pin variable. The code turns the Bin on in either style
-unless Bin$Enabled says otherwise ("On unless turned off, in either look
-(Andy, 05/12/2026)", `bin_settings`), and no code reads Bin$Pin.
+The Bin is on in either style unless Bin$Enabled says otherwise
+(`bin_settings`); its icon is the Filer's own on the icon bar
+(`c/binicon`), and there is no Bin$Pin variable (`Doc/Interface/Desktop`
+corrected to match on 05/12/2026).
 
 Configure's Bin page (`!BinSetup`,
 `Sources/SystemRes/DesktopBoot/Configure/c/binsetup`) sets these in

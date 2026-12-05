@@ -92,22 +92,26 @@ Each is drawn from the kernel source's own record of a problem met.
 | Expecting a tick-accurate sleep only | Deadlines are met to within microseconds by CPU 0's one-shot timer; code that assumed 10 ms granularity may run faster | `Sources/Kernel/h/deadline` |
 | Assuming the module chain or service list may change under an SMP-safe SWI | They change only under the RISC OS lock, which SMP-safe SWIs do not hold: read module state only through SWIs | `Sources/Kernel/c/module` |
 
-## Where the definitions and the code disagree
+## Where the definitions and the code disagreed
 
-This manual follows the code. These differences were found while writing it:
+These differences were found while writing this manual and corrected on
+05/12/2026, the documents brought into line with the code:
 
-| Topic | The document says | The code does |
-|---|---|---|
-| Kernel stack size | 16 KB in a 32 KB slot (`Doc/Interface/ABI`, "Processor state" and "Address space"; `Doc/Kernel/Architecture`, "The core"; `Sources/Kernel/ReadMe`) | 64 KB in a 128 KB slot, the guard detected by bit 16 (`Sources/Kernel/h/stacks`, `h/memmap` `STACK_SIZE`, `STACK_SLOT`) |
-| OS_VM writable and executable | Refused always (&4E5) (`Sources/Kernel/SWIs`, &86 reason 4) | Refused for RISC OS programs; allowed for POSIX programs (started through a dynamic loader, or a subsystem's) (`Sources/Kernel/c/vm`, `wx_allowed`) |
-| OS_Worker reasons | 0 Start, 1 Wake, 2 Stop (`Sources/Kernel/SWIs`, &8D) | Also 3: Start at the scheduler level in R5, 1 to 33 (`Sources/Kernel/c/worker`, `swi_worker`) |
-| SWI safety PRIMARY | "Only on the boot CPU" (`Sources/Kernel/h/swi`, `Doc/Kernel/Architecture`) | Treated as every level below SAFE: run under the RISC OS lock on the calling CPU (`Sources/Kernel/c/swi`, `call`) |
-| ELF loader | "Not yet: position-independent programs, and those with an interpreter" (`Sources/Kernel/h/elf`, header) | Programs naming an interpreter are loaded with it in the private range (the comment on the loading function in the same header; `Sources/Kernel/c/elf`, the `PT_INTERP` path) |
-| SMP-safe interrupt handlers | "An SMP-safe handler runs in the interrupt, as the kernel's own do" (`Doc/Kernel/Architecture`) | True of the kernel's own handlers only; OS_ClaimDeviceVector always installs the legacy path, so a module's handler runs on the legacy interrupt thread under the RISC OS lock (`Sources/Kernel/c/devices`) |
-| Tickers of SMP-safe modules | Not distinguished in the design | Always called holding the RISC OS lock (`Sources/Kernel/c/ticker`) |
-| Module entry preservation | Entries preserve X0 to X11, X13 to X15, X18 to X29 (`Doc/Interface/ABI`, "Entry points") | The kernel's caller relies only on X19 to X29 and SP being kept, and reloads what it needs (`Sources/Kernel/s/modcall`). Follow the stricter rule |
-| Initialisation X11 | "instance or podule base" (`Doc/Interface/ABI`) | The number of instances already started (0 for the first) (`Sources/Kernel/c/module`, `call_init`) |
-| Registering numbers | Several SWI definitions say a number "needs registering with RISC OS Open" | RiscOS-64 allocates its own numbers; `Doc/Plans/Allocations` is the register. These remarks are left out of chapters 11 and 12 |
+| Topic | Now stated as the code does it |
+|---|---|
+| Kernel stack size | 64 KB in a 128 KB slot, the guard detected by bit 16 (`Doc/Interface/ABI`, `Doc/Kernel/Architecture`, `Sources/Kernel/ReadMe`; `h/memmap` `STACK_SIZE`, `STACK_SLOT`) |
+| OS_VM writable and executable | Refused for RISC OS programs; allowed for POSIX programs, started through a dynamic loader or a subsystem's, and their forks (`Sources/Kernel/SWIs` &86 reason 4; `c/vm` `wx_allowed`). The code is intended (24/11/2026, JITs), so the definition was changed |
+| Missing reasons | OS_Worker 3, OS_VFS 32 to 60, OS_Process 19, OS_VM 10, OS_Hardware 2 to 5, OS_Memory 12 and 23 added to `Sources/Kernel/SWIs` from their handlers |
+| SWI safety PRIMARY | Treated as every level below SAFE: under the RISC OS lock on the calling CPU (`h/swi`, `Doc/Kernel/Architecture`; `c/swi` `call`) |
+| ELF loader | Programs naming an interpreter, and PIEs too big for application space, go in the private range (`h/elf` header; `c/elf`) |
+| Module interrupt handlers and tickers | A module's handler always takes the legacy path; its tickers are called holding the RISC OS lock; the kernel's own handlers run in the interrupt (`Doc/Kernel/Architecture`; `c/devices`, `c/ticker`) |
+| Initialisation X11 | The number of instances already started, 0 for the first (`Doc/Interface/ABI`; `c/module` `call_init`) |
+| Registering numbers | The "needs registering with RISC OS Open" remarks are gone from `Sources/Kernel/SWIs`: RiscOS-64 allocates its own numbers, and `Doc/Plans/Allocations` is the register |
+
+One difference remains by design: `Doc/Interface/ABI` ("Entry points")
+asks module entries to preserve X0 to X11, X13 to X15 and X18 to X29,
+while the kernel's caller relies only on X19 to X29 and SP
+(`Sources/Kernel/s/modcall`). Follow the stricter rule.
 
 ## Related
 

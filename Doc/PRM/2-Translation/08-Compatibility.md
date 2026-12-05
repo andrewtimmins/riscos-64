@@ -41,20 +41,20 @@ From the code (each with its source):
 
 ## Discrepancies between the code and older notes
 
-Where these disagree, the code is what this volume documents.
-
-| Note | Says | Code does |
-|------|------|-----------|
-| `Sources/Programmer/Translator/ReadMe`, "How a 32-bit program runs" | the translator's area is "at the top of the space, below the native stack" | the native stack is at the top of the program's space below &0200_0000; the translator's area is &0300_0000 to &0380_0000 above the shared area (`c/module`, `main`; `h/translator`) |
-| `ReadMe`, "The JIT" | `Translator$JIT` unset means off until measured | `JIT_DEFAULT` is `JIT_ON` (`h/jit`) |
-| `ReadMe`, "Not yet" | vectors, callbacks, tickers for 32-bit modules refused; native callers' SWIs | vectors, callbacks and tickers for routines in the shared area are supported (`c/host`); native callers are still refused |
-| `c/bridge` header comment | vectors, tickers, callbacks refused | supported for the shared area (body of `swi`) |
-| `Doc/Interface/ABI`, "Registers and errors" | SWIs the OS would call back (OS_Claim, OS_AddCallBack and the like) are refused | only OS_ClaimDeviceVector / OS_ReleaseDeviceVector and routines outside the shared area are refused |
-| `c/mod32`, comment above `mod32_service` | the translator calls 32-bit modules' services "before the OS gives the call to the native modules" | the kernel offers native modules first, then the 32-bit ones (`Sources/Kernel/c/module`, `module_service`) |
-| `cmhg/TranslatorHdr` help for *Translate | a header-less Absolute is 26-bit; Utility and load/exec files 32-bit | agrees |
-| `Sources/Kernel/SWIs`, OS_Process | no entry for reason 19 (IOFor) | implemented (`Sources/Kernel/c/osprocess`, case 19) |
-| `bridge_raise` comment | MineHunt's sound modules ask for Sound_InstallVoice, "which this machine does not have" | SoundChannels implements Sound_InstallVoice but refuses non-native voices |
-| `Doc/Kernel/Architecture`, "Software from 32-bit RISC OS" | the Shared C Library runs "as the program's own code, inside the translator" | it is a module in the shared area, shared by all 32-bit tasks (26-bit tasks get their own 4.98 copy) |
+The older notes this volume found out of date were corrected on
+05/12/2026 to match the code: the translator's area (`ReadMe`, "How a
+32-bit program runs": &0300_0000 to &0380_0000 above the shared area,
+the native stack at the top of the program's space); the JIT's default
+(`ReadMe`, "The JIT": on, `h/jit` `JIT_DEFAULT`); vectors, tickers and
+callbacks for routines in the shared area (`ReadMe`, "Not yet"; the
+`c/bridge` header; `Doc/Interface/ABI`, "Registers and errors": run by
+the host task, `c/host`); the order services reach 32-bit modules (the
+comment above `c/mod32` `mod32_service`: after the native modules);
+Sound_InstallVoice (`bridge_raise`: SoundChannels refuses a 32-bit
+voice); the Shared C Library (`Doc/Kernel/Architecture`, "Software from
+32-bit RISC OS": a module in the shared area); and OS_Process 19 (IOFor),
+now in `Sources/Kernel/SWIs`. Where a note and the code still disagree,
+the code is what this volume documents.
 
 ## Debugging aids
 

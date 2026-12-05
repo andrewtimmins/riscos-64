@@ -99,10 +99,7 @@ cooperative tasks is passed by them rather than held up
 one each, now shared between tasks that really do run at once. A second
 task's Wimp_CreateMenu while another task's menu is open closes the first
 tree and tells its owner (Message_MenusDeleted), as RISC OS 5.30's
-`trymenusdeleted` does (`c/menu`, `wimp_menu_create`). *Note:
-`Doc/Interface/Desktop` ("The single-instance things") says such a call is
-refused; the code replaces the tree, and the code is what is described
-here.*
+`trymenusdeleted` does (`c/menu`, `wimp_menu_create`).
 
 **Messages between address spaces.** Every task has its own address space.
 Message blocks are copied into each receiver's queue when sent. Protocols

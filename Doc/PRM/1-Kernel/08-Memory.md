@@ -108,8 +108,7 @@ read-write at EL1 in the kernel's half for the Wimp's surfaces.
 executable at once (&4E5); it writes code, then protects it executable, and the kernel
 makes the caches agree. A POSIX program (one started through a dynamic loader, or a
 subsystem's) **may**, as Linux allows, because JITs need it; it keeps its instruction
-cache right itself (`wx_allowed` in `Sources/Kernel/c/vm`). The SWI definitions' note
-that W+X is always refused predates this.
+cache right itself (`wx_allowed` in `Sources/Kernel/c/vm`). Its forks inherit this.
 
 RLIMIT_AS (OS_Process 17) limits what OS_VM has reserved for a task.
 

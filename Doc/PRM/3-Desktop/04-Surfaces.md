@@ -77,8 +77,8 @@ handle", &29B "Access to window denied" (not the caller's window), &298
 Source: `Sources/Desktop/Wimp/c/surface`, `wimp_surface_swi`,
 `create_buffer`, `import_buffer`, `import_bo`, `import_yuv`.
 
-*Note:* `Doc/Interface/Desktop` gives Info's R0 as 2 and omits reasons 11
-and 12; the code returns 3 and implements both.
+Info returns 3 in R0: reasons 9 to 13 are there (`Doc/Interface/Desktop`
+corrected to match on 05/12/2026).
 
 ## Wimp_Poll reason 64: Surface_Event
 
