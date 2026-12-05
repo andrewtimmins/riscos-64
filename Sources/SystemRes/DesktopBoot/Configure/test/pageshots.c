@@ -670,6 +670,73 @@ static void pinboard(void)
   CHECK(showed("The bottom right corner"));
   m.editing = true;
   shot("pinboard-own", PP_DWIDTH, NULL, pp_dialogue_v, &m);
+  m.editing = false;
+
+  /* The desktop's settings (tpin0512): Classic's defaults are 5.30's,
+   * Modern's the modern desktop; each style keeps its own section, and
+   * the widgets keep their places. */
+  {
+    static char   desk[4096], wid[1024];
+    pp_settings_t c, d;
+
+    memset(&c, 0, sizeof c);
+    pp_defaults(&c);
+    CHECK(!c.modern && !c.folder && !c.stacks && !c.menu && !c.list_min && c.wall == PW_BACKDROP && c.sort == PS_NONE);
+    d = c;
+    d.modern = true;
+    pp_defaults(&d);
+    CHECK(d.modern && d.folder && d.list_min && d.wall == PW_THEME && d.sort == PS_NAME && d.grid);
+    d.stacks = true;
+    d.wall = PW_PAIR;
+    snprintf(d.light, sizeof d.light, "ADFS::HardDisc.$.Pictures.Day");
+    snprintf(d.dark, sizeof d.dark, "ADFS::HardDisc.$.Pictures.Night");
+    d.widget[0] = true;
+    pp_desk_file("[Classic]\nFolder 1\nMenu 1\n[Modern]\nStacks 0\n", &d, desk, sizeof desk);
+    CHECK(strstr(desk, "[Classic]\nFolder 1\nMenu 1\n") != NULL && strstr(desk, "Stacks 0") == NULL);
+    CHECK(strstr(desk, "[Modern]\n") != NULL && strstr(desk, "Stacks 1\n") != NULL &&
+          strstr(desk, "Wallpaper Pair\n") != NULL && strstr(desk, "Dark ADFS::HardDisc.$.Pictures.Night\n") != NULL);
+    memset(&c, 0, sizeof c);
+    c.modern = true;
+    pp_defaults(&c);
+    pp_desk_read(desk, &c);
+    CHECK(c.stacks && c.wall == PW_PAIR && strcmp(c.dark, d.dark) == 0 && c.folder);
+    memset(&c, 0, sizeof c);
+    pp_defaults(&c);
+    pp_desk_read(desk, &c);
+    CHECK(!c.modern && c.folder && c.menu && !c.stacks && c.wall == PW_BACKDROP);
+    pp_widgets_file("[Classic]\nNotes 1 5 6\n[Modern]\nClock 0 900 1000\nNotes 1 10 20\n", &d, wid, sizeof wid);
+    CHECK(strstr(wid, "[Classic]\nNotes 1 5 6\n") != NULL);
+    CHECK(strstr(wid, "[Modern]\nClock 1 900 1000\n") != NULL && strstr(wid, "Notes 0 10 20\n") != NULL &&
+          strstr(wid, "Weather 0 -1 -1\n") != NULL);
+    c.modern = true;
+    pp_widgets_read(wid, &c);
+    CHECK(c.widget[0] && !c.widget[4]);
+    c.modern = false;
+    pp_widgets_read(wid, &c);
+    CHECK(!c.widget[0] && c.widget[4]);
+    {
+      uint32_t rgb = 0;
+      char     t[16];
+
+      CHECK(pp_rgb_of("&3B4A6B", &rgb) && rgb == 0x6B4A3B00u);
+      pp_rgb_text(rgb, t, sizeof t);
+      CHECK(strcmp(t, "&3B4A6B") == 0);
+    }
+    m.page = d;
+    m.now = d;
+    m.section = PP_SEC_WALLPAPER;
+    shot("pinboard-wallpaper", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+    CHECK(showed("A picture (light and dark pair)") && showed("Dark picture"));
+    m.section = PP_SEC_DESKTOP;
+    shot("pinboard-desktop", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+    CHECK(showed("Show the files in my Desktop folder") && showed("Keep them arranged"));
+    m.section = PP_SEC_WIDGETS;
+    shot("pinboard-widgets", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+    CHECK(showed("Clock and calendar") && showed("Weather for"));
+    m.section = PP_SEC_ICONS;
+    shot("pinboard-icons-modern", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+    CHECK(showed("Send minimised windows to the window list and Alt+Tab"));
+  }
 }
 
 /* --- Bin ------------------------------------------------------------------------ */
