@@ -32,9 +32,18 @@ FTSRC   := $(addprefix $(FT)/src/,base/ftbase.c base/ftinit.c base/ftdebug.c bas
 FTFLAGS := -DFT2_BUILD_LIBRARY '-DFT_CONFIG_MODULES_H=<ftmodule.h>' '-DFT_CONFIG_OPTIONS_H=<ftoption.h>' -I$(abspath ../ft) -I$(abspath $(FT)/include)
 SOURCES := $(addprefix ../c/,$(PORTABLE)) c/hostnet
 
-.PHONY: all test fuzz clean
+.PHONY: all test fuzz clean prdefs
 
-all: $(WORK)/np-host
+all: $(WORK)/np-host $(WORK)/prdefstest
+
+# prdefstest: c.prdefs against every printer definition (&FC6) file in
+# !Boot's !PrintDefs (RISC OS 5.30's), plus hand-worked values.
+PRINTDEFS := ../../../SystemRes/DesktopBoot/HardDisc4/!Boot/Resources/!PrintDefs/Printers
+$(WORK)/prdefstest: ../c/prdefs c/prdefstest ../h/netprint | $(WORK)/inc/.made
+	$(HOSTCC) $(CFLAGS) -fsanitize=address,undefined -o $@ -x c ../c/prdefs -x c c/prdefstest
+
+prdefs: $(WORK)/prdefstest
+	$(WORK)/prdefstest '$(PRINTDEFS)'
 
 $(WORK)/inc/.made:
 	@mkdir -p $(WORK)/inc
@@ -59,7 +68,7 @@ $(WORK)/np-fuzz: $(SOURCES) c/fuzz ../h/netprint ../h/pdfint $(WORK)/libft.a | $
 fuzz: $(WORK)/np-fuzz
 	./fuzz
 
-test: $(WORK)/np-host
+test: $(WORK)/np-host prdefs
 	./run
 
 clean:
