@@ -1,0 +1,1144 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* net.c: PhoneLink's network worker (OS_Worker "PhoneLink", a kernel
+ * thread of no task), Doc.Plans.PhoneLink 4.2:
+ *   - UDP 1716: phones' identities (each one we have no link to is
+ *     connected to at its tcpPort), and ours, broadcast at the start,
+ *     every two minutes and when asked (PhoneLink_Send 11);
+ *   - TCP, the first free port from 1716: phones connecting to us;
+ *   - each link: the plain identity line, TLS through AcornSSL (the side
+ *     that opened the TCP connection is the TLS server: CreateSession_
+ *     Server on our connections, CreateSession New with our certificate
+ *     on theirs; SO_ACORNSSL_PEERCHECK either way, since a phone's
+ *     certificate is signed by itself and pinned here, c.store), then
+ *     JSON lines through c.kdc;
+ *   - once a second: pairing lapses, the desktop notifications' chosen
+ *     actions (Notify_State) sent back to the phone.
+ * Everything is waited on with Socket_Select (in the Internet module,
+ * without the RISC OS lock); pl_lock guards the links, notes and
+ * clipboard, which the SWIs read and send through. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "json.h"
+#include "kdc.h"
+#include "phonelink.h"
+
+#define Socket_Creat       0x41200
+#define Socket_Bind        0x41201
+#define Socket_Listen      0x41202
+#define Socket_Accept      0x41203
+#define Socket_Connect     0x41204
+#define Socket_Recv        0x41205
+#define Socket_Recvfrom    0x41206
+#define Socket_Send        0x41208
+#define Socket_Sendto      0x41209
+#define Socket_Setsockopt  0x4120C
+#define Socket_Close       0x41210
+#define Socket_Select      0x41211
+#define Socket_Ioctl       0x41212
+#define SOL_SOCKET         0xFFFFL
+#define SO_REUSEADDR       0x0004L
+#define SO_BROADCAST       0x0020L
+#define SO_SNDTIMEO        0x1005L
+#define SO_RCVTIMEO        0x1006L
+#define IPPROTO_TCP        6L
+#define TCP_NODELAY        1L
+#define FIONBIO            0x8004667EL
+
+#define AcornSSL_Creat         0x50F80
+#define AcornSSL_Close         0x50F84
+#define AcornSSL_CreateSession 0x50F88
+#define AcornSSL_Setsockopt    0x50F8B
+#define AcornSSL_Recv          0x50F87
+#define AcornSSL_Send          0x50F8F
+#define AcornSSL_Certificate   0x50F93
+#define AcornSSL_Handshake     0x50F94
+#define AcornSSL_Info          0x50F95
+#define SO_ACORNSSL_PEERCHECK  0x11EBL
+#define CreateSession_New      0L
+#define CreateSession_Server   2L
+#define MSG_DONTWAIT           0x80L
+#define EWOULDBLOCK_ERR        (0x20E00 + 35)
+
+#define Notify_State           0x82809
+
+#define ANNOUNCE_CS            12000      /* every two minutes */
+
+pl_link_t         pl_links[PL_LINKS];
+mtx_t             pl_lock;
+kdc_self_t        pl_self;
+volatile uint32_t pl_changes;
+phonelink_note_t  pl_notes[PL_NOTES];
+unsigned          pl_nnotes;
+char             *pl_clip;
+uint32_t          pl_clip_serial;
+
+static long          udp = -1, listener = -1, tmpl;
+static unsigned      tcp_port;
+static long          worker;
+static volatile uint32_t stop;
+extern void          pl_net_entry(void);
+
+/* Desktop notifications of ours that are not the phone's notes: a
+ * pairing request, a received file or link (what !PhoneLink opens). */
+typedef struct {
+  uint32_t notify_id;
+  enum { PN_PAIR, PN_FILE, PN_URL } kind;
+  char     device[40];
+  char     what[256];                     /* the file's name or the URL */
+} pl_ours_t;
+#define PL_OURS 16
+static pl_ours_t ours[PL_OURS];
+static unsigned  ours_next;
+
+/* The commands a phone asked for, for !PhoneLink to run as its user. */
+#define PL_RUNQ 8
+static char     runq[PL_RUNQ][192];
+static unsigned runq_head, runq_len;
+
+void net_changed(uint32_t bits)
+{
+  __atomic_or_fetch(&pl_changes, bits, __ATOMIC_RELEASE);
+}
+
+static void put_addr(uint8_t sa[16], uint32_t ip_be, unsigned port)
+{
+  memset(sa, 0, 16);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  memcpy(sa + 4, &ip_be, 4);
+}
+
+static void addr_text(const uint8_t sa[16], char *out, size_t size)
+{
+  snprintf(out, size, "%u.%u.%u.%u", sa[4], sa[5], sa[6], sa[7]);
+}
+
+/* --- sockets ------------------------------------------------------------------ */
+
+static long make_socket(long type)
+{
+  long s = -1, one = 1;
+
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, type, 0L, &s) != NULL)
+    return -1;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_REUSEADDR, &one, 4L);
+  return s;
+}
+
+static void close_socket(long *s)
+{
+  if (*s >= 0)
+    (void)_swix(Socket_Close, _IN(0), *s);
+  *s = -1;
+}
+
+static void timeouts(long s, long seconds)
+{
+  int64_t tv[2] = { seconds, 0 };
+
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_RCVTIMEO, tv, 16L);
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_SNDTIMEO, tv, 16L);
+}
+
+static bool open_sockets(void)
+{
+  uint8_t sa[16];
+  long    one = 1;
+
+  if ((udp = make_socket(2)) < 0)
+    return false;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), udp, SOL_SOCKET, SO_BROADCAST, &one, 4L);
+  (void)_swix(Socket_Ioctl, _INR(0, 2), udp, FIONBIO, &one);
+  put_addr(sa, 0, KDC_UDP_PORT);
+  if (_swix(Socket_Bind, _INR(0, 2), udp, sa, 16L) != NULL)
+    pl_log("PhoneLink: UDP %d is taken: phones will not find this machine by broadcast", KDC_UDP_PORT);
+  if ((listener = make_socket(1)) < 0)
+    return false;
+  for (tcp_port = KDC_TCP_FIRST; tcp_port <= KDC_TCP_LAST; tcp_port++) {
+    put_addr(sa, 0, tcp_port);
+    if (_swix(Socket_Bind, _INR(0, 2), listener, sa, 16L) == NULL)
+      break;
+  }
+  if (tcp_port > KDC_TCP_LAST || _swix(Socket_Listen, _INR(0, 1), listener, 4L) != NULL)
+    return false;
+  (void)_swix(Socket_Ioctl, _INR(0, 2), listener, FIONBIO, &one);
+  pl_self.tcp_port = tcp_port;
+  return true;
+}
+
+/* The template our TLS server sessions are made from: our certificate,
+ * any peer's taken (pinned by us). */
+static bool make_template(void)
+{
+  size_t cl, kl;
+  const char *cert = store_cert(&cl), *key = store_key(&kl);
+  long   one = 1, r = 0;
+
+  if (_swix(AcornSSL_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &tmpl) != NULL)
+    return false;
+  if (_swix(AcornSSL_Setsockopt, _INR(0, 4), tmpl, SOL_SOCKET, SO_ACORNSSL_PEERCHECK, &one, 4L) != NULL ||
+      _swix(AcornSSL_Certificate, _INR(0, 5) | _OUT(0), tmpl, cert, (long)cl, key, (long)kl, 0L, &r) != NULL) {
+    (void)_swix(AcornSSL_Close, _IN(0), tmpl);
+    tmpl = 0;
+    return false;
+  }
+  return true;
+}
+
+/* --- sending -------------------------------------------------------------------- */
+
+static void send_line(kdc_link_t *k, const char *line, size_t len)
+{
+  pl_link_t *l = k->user;
+  size_t     done = 0;
+
+  while (l->tls != 0 && done < len) {
+    long n = 0;
+    if (_swix(AcornSSL_Send, _INR(0, 3) | _OUT(0), l->tls, line + done, (long)(len - done), 0L, &n) != NULL ||
+        n <= 0) {
+      pl_log("PhoneLink: %s: the link failed while sending", l->k.name);
+      l->ready = false;
+      return;
+    }
+    done += (size_t)n;
+  }
+}
+
+/* --- the links ------------------------------------------------------------------- */
+
+static void free_link(pl_link_t *l)
+{
+  if (l->tls != 0)
+    (void)_swix(AcornSSL_Close, _IN(0), l->tls);
+  close_socket(&l->sock);
+  kdc_link_free(&l->k);
+  free(l->rx);
+  memset(l, 0, sizeof *l);
+  l->sock = -1;
+}
+
+void net_disconnect(pl_link_t *l)
+{
+  if (l != NULL && l->used) {
+    pl_log("PhoneLink: %s: disconnected", l->k.name);
+    input_release();
+    free_link(l);
+    net_changed(PLC_DEVICES);
+  }
+}
+
+pl_link_t *net_find(const char *id)
+{
+  for (int i = 0; i < PL_LINKS; i++) {
+    pl_link_t *l = &pl_links[i];
+    if (!l->used || !l->ready)
+      continue;
+    if (id == NULL || id[0] == 0 ? l->k.pair == KP_PAIRED : strcmp(l->k.id, id) == 0)
+      return l;
+  }
+  return NULL;
+}
+
+static pl_link_t *free_slot(void)
+{
+  for (int i = 0; i < PL_LINKS; i++)
+    if (!pl_links[i].used)
+      return &pl_links[i];
+  return NULL;
+}
+
+static bool linked(const char *id)
+{
+  for (int i = 0; i < PL_LINKS; i++)
+    if (pl_links[i].used && strcmp(pl_links[i].k.id, id) == 0)
+      return true;
+  return false;
+}
+
+/* TLS is up on l: the keys, the pinning, the second identity. */
+static void tls_up(pl_link_t *l)
+{
+  uint8_t    *der = malloc(4096), *pk = malloc(600);
+  long        derlen = 0, pklen = 0;
+  pl_known_t *known;
+  char        fp[65];
+
+  if (der == NULL || pk == NULL ||
+      _swix(AcornSSL_Info, _INR(0, 3) | _OUT(0), l->tls, 7L, der, 4096L, &derlen) != NULL ||
+      _swix(AcornSSL_Info, _INR(0, 3) | _OUT(0), l->tls, 8L, pk, 600L, &pklen) != NULL || derlen <= 0 ||
+      pklen <= 0) {
+    pl_log("PhoneLink: %s gave no certificate", l->k.name);
+    free(der);
+    free(pk);
+    free_link(l);
+    return;
+  }
+  store_fingerprint(der, (size_t)derlen, fp);
+  known = store_find(l->k.id);
+  if (known != NULL && known->cert[0] != 0 && strcmp(known->cert, fp) != 0) {
+    /* A paired phone with another certificate: not the phone we paired
+     * (or it was reset).  Treated as unpaired, and said so. */
+    pl_log("PhoneLink: %s: its certificate is not the one paired; pair it again", l->k.name);
+    kdc_set_trusted(&l->k, false);
+  } else
+    kdc_set_trusted(&l->k, known != NULL && known->cert[0] != 0);
+  {
+    /* Our own certificate's key, as the phone sees it (AcornSSL Info 9),
+     * for the verification key. */
+    uint8_t mine[600];
+    long    ml = 0;
+    if (_swix(AcornSSL_Info, _INR(0, 3) | _OUT(0), l->tls, 9L, mine, 600L, &ml) != NULL || ml <= 0 ||
+        !kdc_tls_up(&l->k, mine, (size_t)ml, pk, (size_t)pklen)) {
+      free(der);
+      free(pk);
+      free_link(l);
+      return;
+    }
+  }
+  free(der);
+  free(pk);
+  if (l->k.state == KL_READY)
+    l->ready = true;
+  pl_log("PhoneLink: %s (%s) at %s: TLS up, %s", l->k.name, l->k.id, l->address,
+         l->k.pair == KP_PAIRED ? "paired" : "not paired");
+  net_changed(PLC_DEVICES);
+}
+
+/* We connect to a phone that announced itself: our plain identity, then
+ * we are the TLS server. */
+static void connect_to(const uint8_t from[16], kdc_link_t *probe)
+{
+  pl_link_t *l = free_slot();
+  uint8_t    sa[16];
+  char      *line;
+  size_t     n;
+  long       s, one = 1;
+
+  if (l == NULL)
+    return;
+  memcpy(sa, from, 16);
+  sa[2] = (uint8_t)(probe->tcp_port >> 8);
+  sa[3] = (uint8_t)probe->tcp_port;
+  if ((s = make_socket(1)) < 0)
+    return;
+  timeouts(s, 5);
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, IPPROTO_TCP, TCP_NODELAY, &one, 4L);
+  if (_swix(Socket_Connect, _INR(0, 2), s, sa, 16L) != NULL) {
+    close_socket(&s);
+    return;
+  }
+  memset(l, 0, sizeof *l);
+  l->used = true;
+  l->sock = s;
+  memcpy(l->addr, sa, 16);
+  addr_text(sa, l->address, sizeof l->address);
+  l->k = *probe;
+  l->k.user = l;
+  l->k.send = send_line;
+  l->k.self = &pl_self;
+  line = kdc_identity_plain(&pl_self, probe->id, probe->protocol, &n);
+  if (line == NULL || _swix(Socket_Send, _INR(0, 3), s, line, (long)n, 0L) != NULL) {
+    free(line);
+    free_link(l);
+    return;
+  }
+  free(line);
+  if (_swix(AcornSSL_CreateSession, _INR(0, 2) | _OUT(0), s, CreateSession_Server, tmpl, &l->tls) != NULL ||
+      _swix(AcornSSL_Handshake, _IN(0), l->tls) != NULL) {
+    pl_log("PhoneLink: %s at %s: the TLS handshake failed", probe->name, l->address);
+    free_link(l);
+    return;
+  }
+  tls_up(l);
+}
+
+/* A phone connected to us: its plain identity line, then we are the TLS
+ * client with our certificate. */
+static void accept_one(void)
+{
+  uint8_t    sa[16];
+  long       salen = 16, s = -1, one = 1, zero = 0;
+  pl_link_t *l = free_slot();
+  char       line[4096];
+  size_t     n = 0;
+  size_t     cl, kl;
+  const char *cert = store_cert(&cl), *key = store_key(&kl);
+
+  if (_swix(Socket_Accept, _INR(0, 2) | _OUT(0), listener, sa, &salen, &s) != NULL || s < 0)
+    return;
+  if (l == NULL) {
+    close_socket(&s);
+    return;
+  }
+  (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &zero);
+  timeouts(s, 5);
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, IPPROTO_TCP, TCP_NODELAY, &one, 4L);
+  while (n < sizeof line - 1) {
+    long got = 0;
+    if (_swix(Socket_Recv, _INR(0, 3) | _OUT(0), s, line + n, 1L, 0L, &got) != NULL || got <= 0) {
+      close_socket(&s);
+      return;
+    }
+    if (line[n] == '\n')
+      break;
+    n++;
+  }
+  memset(l, 0, sizeof *l);
+  l->sock = s;
+  kdc_link_init(&l->k, &pl_self, send_line, l);
+  if (!kdc_take_identity(&l->k, &pl_self, line, n) || linked(l->k.id)) {
+    close_socket(&s);
+    memset(l, 0, sizeof *l);
+    l->sock = -1;
+    return;
+  }
+  l->used = true;
+  l->k.incoming = true;
+  memcpy(l->addr, sa, 16);
+  addr_text(sa, l->address, sizeof l->address);
+  if (_swix(AcornSSL_CreateSession, _INR(0, 2) | _OUT(0), s, CreateSession_New, 0L, &l->tls) != NULL ||
+      _swix(AcornSSL_Setsockopt, _INR(0, 4), l->tls, SOL_SOCKET, SO_ACORNSSL_PEERCHECK, &one, 4L) != NULL ||
+      _swix(AcornSSL_Certificate, _INR(0, 5), l->tls, cert, (long)cl, key, (long)kl, 0L) != NULL ||
+      _swix(AcornSSL_Handshake, _IN(0), l->tls) != NULL) {
+    pl_log("PhoneLink: %s at %s: the TLS handshake failed", l->k.name, l->address);
+    free_link(l);
+    return;
+  }
+  tls_up(l);
+}
+
+static void read_udp(void)
+{
+  for (;;) {
+    char       buf[4096];
+    uint8_t    from[16];
+    long       fl = 16, n = 0;
+    kdc_link_t probe;
+
+    if (_swix(Socket_Recvfrom, _INR(0, 5) | _OUT(0), udp, buf, (long)sizeof buf - 1, 0L, from, &fl, &n) !=
+            NULL || n <= 0)
+      return;
+    buf[n] = 0;
+    if ((pl_config.flags & PLF_ON) == 0)
+      continue;
+    kdc_link_init(&probe, &pl_self, send_line, NULL);
+    if (!kdc_take_identity(&probe, &pl_self, buf, (size_t)n))
+      continue;
+    mtx_lock(&pl_lock);
+    if (!linked(probe.id)) {
+      char a[24];
+      addr_text(from, a, sizeof a);
+      pl_log("PhoneLink: %s (%s) announced itself at %s", probe.name, probe.id, a);
+      connect_to(from, &probe);
+    }
+    mtx_unlock(&pl_lock);
+    kdc_link_free(&probe);
+  }
+}
+
+bool net_discover(const char *address)
+{
+  uint8_t sa[16];
+  size_t  n;
+  char   *id;
+  bool    ok;
+
+  if (udp < 0 || (id = kdc_identity_udp(&pl_self, &n)) == NULL)
+    return false;
+  if (address != NULL && address[0] != 0) {
+    uint8_t     ip[4];
+    const char *p = address;
+    for (int k = 0; k < 4; k++) {
+      char *end;
+      long  v = strtol(p, &end, 10);
+      if (end == p || v < 0 || v > 255 || (k < 3 && *end != '.')) {
+        free(id);
+        return false;
+      }
+      ip[k] = (uint8_t)v;
+      p = end + 1;
+    }
+    put_addr(sa, 0, KDC_UDP_PORT);
+    memcpy(sa + 4, ip, 4);
+  } else
+    put_addr(sa, 0xFFFFFFFFu, KDC_UDP_PORT);
+  ok = _swix(Socket_Sendto, _INR(0, 5), udp, id, (long)n, 0L, sa, 16L) == NULL;
+  free(id);
+  return ok;
+}
+
+/* --- what arrives ---------------------------------------------------------------- */
+
+static phonelink_note_t *note_find(const char *dev, const char *nid)
+{
+  for (unsigned i = 0; i < pl_nnotes; i++)
+    if (strcmp(pl_notes[i].device, dev) == 0 && strcmp(pl_notes[i].id, nid) == 0)
+      return &pl_notes[i];
+  return NULL;
+}
+
+static void note_remove(phonelink_note_t *n)
+{
+  unsigned i = (unsigned)(n - pl_notes);
+
+  if (n->notify_id != 0)
+    pl_notify_close(n->notify_id);
+  memmove(&pl_notes[i], &pl_notes[i + 1], (pl_nnotes - i - 1) * sizeof pl_notes[0]);
+  pl_nnotes--;
+}
+
+static void copy(char *to, size_t size, const char *from)
+{
+  size_t n = from != NULL ? strlen(from) : 0;
+
+  if (n >= size)
+    n = size - 1;
+  memcpy(to, from != NULL ? from : "", n);
+  to[n] = 0;
+}
+
+static uint32_t ours_add(int kind, const char *device, const char *what, const char *title,
+                         const char *body, const char *actions)
+{
+  uint32_t   id = pl_notify(title, body, actions, 0);
+  pl_ours_t *o = &ours[ours_next++ % PL_OURS];
+
+  o->notify_id = id;
+  o->kind = kind;
+  copy(o->device, sizeof o->device, device);
+  copy(o->what, sizeof o->what, what);
+  return id;
+}
+
+static void got_note(pl_link_t *l, const kdc_event_t *e)
+{
+  const jv_t       *b = e->body, *acts = json_get(b, "actions");
+  phonelink_note_t *n = note_find(l->k.id, e->text);
+  char              actions[160];
+  size_t            an = 0;
+  char              title[200];
+  const char       *text;
+  unsigned          i = 0;
+
+  if (n == NULL) {
+    if (pl_nnotes == PL_NOTES)
+      note_remove(&pl_notes[0]);           /* the oldest makes room */
+    n = &pl_notes[pl_nnotes++];
+    memset(n, 0, sizeof *n);
+  }
+  copy(n->device, sizeof n->device, l->k.id);
+  copy(n->id, sizeof n->id, e->text);
+  copy(n->app, sizeof n->app, json_str(b, "appName", ""));
+  copy(n->title, sizeof n->title, json_str(b, "title", ""));
+  text = json_str(b, "text", "");
+  if (text[0] == 0)
+    text = json_str(b, "ticker", "");      /* some apps give only the ticker */
+  copy(n->text, sizeof n->text, text);
+  copy(n->reply_id, sizeof n->reply_id, json_str(b, "requestReplyId", ""));
+  memset(n->actions, 0, sizeof n->actions);
+  if (acts != NULL && acts->type == J_ARR)
+    for (const jv_t *a = acts->child; a != NULL && i < PLN_ACTIONS; a = a->next)
+      if (a->type == J_STR)
+        copy(n->actions[i++], sizeof n->actions[0], a->str);
+  n->time = (uint32_t)(json_int(b, "time", pl_now_ms()) / 1000);
+  net_changed(PLC_NOTES);
+  if ((pl_config.flags & PLF_NOTIFY) == 0 || json_bool(b, "silent", false))
+    return;
+  /* The desktop's notification: Reply (if the phone takes one), the
+   * phone's first action, Dismiss (if it may be cleared): three at most. */
+  if (n->reply_id[0] != 0) {
+    memcpy(actions + an, "reply\0Reply\0", 12);
+    an += 12;
+  }
+  if (n->actions[0][0] != 0 && an + 4 + strlen(n->actions[0]) < sizeof actions - 20) {
+    memcpy(actions + an, "a0", 3);
+    an += 3;
+    strcpy(actions + an, n->actions[0]);
+    an += strlen(n->actions[0]) + 1;
+  }
+  if (json_bool(b, "isClearable", true)) {
+    memcpy(actions + an, "dismiss\0Dismiss\0", 16);
+    an += 16;
+  }
+  actions[an] = 0;
+  snprintf(title, sizeof title, "%s%s%s", n->app, n->title[0] != 0 ? ": " : "", n->title);
+  n->notify_id = pl_notify(title, n->text, an != 0 ? actions : NULL, n->notify_id);
+}
+
+static uint32_t keysym_of_special(unsigned s)
+{
+  static const uint32_t map[33] = {
+    0, 0xFF08, 0xFF09, 0xFF0D, 0xFF51, 0xFF52, 0xFF53, 0xFF54, 0xFF55, 0xFF56, 0xFF50, 0xFF57,
+    0xFF0D, 0xFFFF, 0xFF1B, 0xFF61, 0xFF14, 0xFFE3, 0xFFE9, 0xFFE1, 0xFFEB,
+    0xFFBE, 0xFFBF, 0xFFC0, 0xFFC1, 0xFFC2, 0xFFC3, 0xFFC4, 0xFFC5, 0xFFC6, 0xFFC7, 0xFFC8, 0xFFC9
+  };
+  return s <= 32 ? map[s] : 0;
+}
+
+/* One UTF-8 character's code; *p moved past it. */
+static uint32_t utf8_next(const char **p)
+{
+  const uint8_t *s = (const uint8_t *)*p;
+  uint32_t       c = *s++;
+  int            more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+
+  if (more != 0)
+    c &= 0x3Fu >> more;
+  while (more-- > 0 && (*s & 0xC0) == 0x80)
+    c = c << 6 | (*s++ & 0x3F);
+  *p = (const char *)s;
+  return c;
+}
+
+static void got_key(const kdc_event_t *e)
+{
+  static const uint32_t mods[4][2] = { { KK_SHIFT, 0xFFE1 }, { KK_CTRL, 0xFFE3 }, { KK_ALT, 0xFFE9 },
+                                       { KK_SUPER, 0xFFEB } };
+
+  for (int i = 0; i < 4; i++)
+    if (e->mods & mods[i][0])
+      input_key(mods[i][1], true);
+  if (e->special != 0) {
+    uint32_t k = keysym_of_special(e->special);
+    if (k != 0) {
+      input_key(k, true);
+      input_key(k, false);
+    }
+  } else if (e->text != NULL) {
+    const char *p = e->text;
+    while (*p != 0) {
+      uint32_t c = utf8_next(&p);
+      /* Latin-1 is RISC OS's alphabet and X's keysyms for it; others
+       * are left out (no key makes them). */
+      if (c >= 0x20 && c <= 0xFF && c != 0x7F) {
+        input_key(c, true);
+        input_key(c, false);
+      }
+    }
+  }
+  for (int i = 3; i >= 0; i--)
+    if (e->mods & mods[i][0])
+      input_key(mods[i][1], false);
+}
+
+static void got_mouse(const kdc_event_t *e)
+{
+  if (e->scroll) {
+    /* dy is the scroll: away from the user is up */
+    input_wheel(e->dy > 0 ? 1 : e->dy < 0 ? -1 : 0);
+    return;
+  }
+  input_move(e->dx, e->dy);
+  if (e->buttons & KM_CLICK) {
+    input_buttons(1);
+    input_buttons(0);
+  }
+  if (e->buttons & KM_DOUBLE) {
+    input_buttons(1); input_buttons(0);
+    input_buttons(1); input_buttons(0);
+  }
+  if (e->buttons & KM_MIDDLE) {          /* RISC OS's Menu */
+    input_buttons(2);
+    input_buttons(0);
+  }
+  if (e->buttons & KM_RIGHT) {           /* the phone's right click: Adjust */
+    input_buttons(4);
+    input_buttons(0);
+  }
+  if (e->buttons & KM_HOLD)
+    input_buttons(1);
+  if (e->buttons & KM_RELEASE)
+    input_buttons(0);
+}
+
+static void send_commands(pl_link_t *l)
+{
+  const char *keys[PL_COMMANDS], *names[PL_COMMANDS], *cmds[PL_COMMANDS];
+
+  for (unsigned i = 0; i < pl_ncommands; i++) {
+    keys[i] = pl_commands[i].key;
+    names[i] = pl_commands[i].name;
+    cmds[i] = pl_commands[i].command;
+  }
+  (void)kdc_send_commands(&l->k, keys, names, cmds, pl_ncommands);
+}
+
+static void paired_now(pl_link_t *l)
+{
+  send_commands(l);
+  (void)kdc_send_notification_request(&l->k);
+  (void)kdc_send_keyboard_state(&l->k, (pl_config.plugins & KC_MOUSEPAD) != 0);
+  (void)kdc_send_mpris_list_request(&l->k);
+}
+
+static void handle(pl_link_t *l, const char *line, size_t len)
+{
+  kdc_event_t e;
+  char        text[300];
+
+  switch (kdc_receive(&l->k, line, len, pl_now_s(), &e)) {
+  case KE_CLOSE:
+    pl_log("PhoneLink: %s: a packet that was not one; closed", l->k.name);
+    net_disconnect(l);
+    return;
+  case KE_READY:
+    l->ready = true;
+    if (l->k.pair == KP_PAIRED)
+      paired_now(l);
+    net_changed(PLC_DEVICES);
+    break;
+  case KE_PAIR_REQUEST:
+    snprintf(text, sizeof text, "Check that the phone shows the key %s, then choose Accept.", l->k.key);
+    {
+      char title[120];
+      snprintf(title, sizeof title, "%s wants to pair", l->k.name);
+      ours_add(PN_PAIR, l->k.id, "", title, text, "accept\0Accept\0reject\0Reject\0");
+    }
+    net_changed(PLC_DEVICES | PLC_PAIRING);
+    break;
+  case KE_PAIRED: {
+    uint8_t *der = malloc(4096);
+    long     dl = 0;
+    char     fp[65];
+    if (der != NULL && _swix(AcornSSL_Info, _INR(0, 3) | _OUT(0), l->tls, 7L, der, 4096L, &dl) == NULL &&
+        dl > 0) {
+      store_fingerprint(der, (size_t)dl, fp);
+      store_paired(l->k.id, l->k.name, l->k.type, fp);
+    }
+    free(der);
+    snprintf(text, sizeof text, "Paired with %s", l->k.name);
+    (void)pl_notify(text, "Notifications, the clipboard and files are shared with it now.", NULL, 0);
+    paired_now(l);
+    net_changed(PLC_DEVICES);
+    break;
+  }
+  case KE_UNPAIRED:
+    store_unpaired(l->k.id);
+    net_changed(PLC_DEVICES);
+    break;
+  case KE_BATTERY:
+    net_changed(PLC_DEVICES);
+    break;
+  case KE_NOTIFICATION:
+    if (pl_config.plugins & KC_NOTIFICATION)
+      got_note(l, &e);
+    break;
+  case KE_NOTIFICATION_GONE: {
+    phonelink_note_t *n = note_find(l->k.id, e.text);
+    if (n != NULL) {
+      note_remove(n);
+      net_changed(PLC_NOTES);
+    }
+    break;
+  }
+  case KE_CLIPBOARD:
+    if ((pl_config.plugins & KC_CLIPBOARD) == 0)
+      break;
+    free(pl_clip);
+    if ((pl_clip = malloc(strlen(e.text) + 1)) != NULL) {
+      strcpy(pl_clip, e.text);
+      pl_clip_serial++;
+      l->k.clip_time = pl_now_ms();
+      net_changed(PLC_CLIPBOARD);
+    }
+    break;
+  case KE_PING:
+    snprintf(text, sizeof text, "Ping from %s", l->k.name);
+    (void)pl_notify(text, e.text != NULL ? e.text : "", NULL, 0);
+    break;
+  case KE_FIND_ME:
+    snprintf(text, sizeof text, "%s is looking for this computer", l->k.name);
+    (void)pl_notify(text, "Here it is.", NULL, 0);
+    for (int i = 0; i < 3; i++)
+      (void)_swix(OS_WriteC, _IN(0), 7L);
+    break;
+  case KE_SHARE_FILE:
+    if (pl_config.plugins & KC_SHARE)
+      (void)files_fetch(l->k.id, e.text, l->addr, e.port, e.size);
+    break;
+  case KE_SHARE_URL:
+    if (pl_config.plugins & KC_SHARE) {
+      snprintf(text, sizeof text, "A link from %s", l->k.name);
+      ours_add(PN_URL, l->k.id, e.text, text, e.text, "open\0Open\0");
+    }
+    break;
+  case KE_SHARE_TEXT:
+    if (pl_config.plugins & KC_SHARE) {
+      /* Text shared from the phone goes on the clipboard, as KDE Connect's
+       * desktop clients do, and says so. */
+      free(pl_clip);
+      if ((pl_clip = malloc(strlen(e.text) + 1)) != NULL) {
+        strcpy(pl_clip, e.text);
+        pl_clip_serial++;
+        net_changed(PLC_CLIPBOARD);
+      }
+      snprintf(text, sizeof text, "Text from %s is on the clipboard", l->k.name);
+      (void)pl_notify(text, e.text, NULL, 0);
+    }
+    break;
+  case KE_MPRIS:
+    net_changed(PLC_DEVICES);
+    break;
+  case KE_MOUSE:
+    if (pl_config.plugins & KC_MOUSEPAD)
+      got_mouse(&e);
+    break;
+  case KE_KEY:
+    if (pl_config.plugins & KC_MOUSEPAD) {
+      got_key(&e);
+      if (json_bool(e.body, "sendAck", false))
+        (void)kdc_send_mousepad_echo(&l->k, &e);
+    }
+    break;
+  case KE_RUN_COMMAND:
+    if ((pl_config.plugins & KC_RUNCOMMAND) == 0)
+      break;
+    for (unsigned i = 0; i < pl_ncommands; i++)
+      if (strcmp(pl_commands[i].key, e.text) == 0 && runq_len < PL_RUNQ) {
+        copy(runq[(runq_head + runq_len) % PL_RUNQ], sizeof runq[0], pl_commands[i].command);
+        runq_len++;
+        net_changed(PLC_CONFIG);
+        pl_log("PhoneLink: %s asks to run \"%s\"", l->k.name, pl_commands[i].name);
+      }
+    break;
+  default:
+    break;
+  }
+}
+
+/* Whatever the link has to read, without waiting. */
+static void drain(pl_link_t *l)
+{
+  for (;;) {
+    char             buf[8192];
+    long             n = 0;
+    _kernel_oserror *e = _swix(AcornSSL_Recv, _INR(0, 3) | _OUT(0), l->tls, buf, (long)sizeof buf,
+                               MSG_DONTWAIT, &n);
+    char            *nl;
+
+    if (e != NULL) {
+      if (e->errnum == EWOULDBLOCK_ERR)
+        return;
+      net_disconnect(l);
+      return;
+    }
+    if (n <= 0) {
+      net_disconnect(l);                    /* the phone closed it */
+      return;
+    }
+    l->last_cs = pl_now_cs();
+    if (l->rx_len + (size_t)n + 1 > l->rx_cap) {
+      size_t cap = l->rx_cap != 0 ? l->rx_cap : 16384;
+      char  *b;
+      while (l->rx_len + (size_t)n + 1 > cap)
+        cap *= 2;
+      if (cap > KDC_MAX_LINE || (b = realloc(l->rx, cap)) == NULL) {
+        net_disconnect(l);
+        return;
+      }
+      l->rx = b;
+      l->rx_cap = cap;
+    }
+    memcpy(l->rx + l->rx_len, buf, (size_t)n);
+    l->rx_len += (size_t)n;
+    while (l->used && (nl = memchr(l->rx, '\n', l->rx_len)) != NULL) {
+      size_t len = (size_t)(nl - l->rx);
+      handle(l, l->rx, len);
+      if (!l->used)
+        return;
+      memmove(l->rx, nl + 1, l->rx_len - len - 1);
+      l->rx_len -= len + 1;
+    }
+  }
+}
+
+/* Once a second: pairings lapse; actions chosen on the desktop's
+ * notifications go back to the phone. */
+static void tick(void)
+{
+  char chosen[32];
+
+  for (int i = 0; i < PL_LINKS; i++)
+    if (pl_links[i].used && pl_links[i].ready && kdc_tick(&pl_links[i].k, pl_now_s()))
+      net_changed(PLC_DEVICES);
+  for (unsigned i = 0; i < pl_nnotes; i++) {
+    phonelink_note_t *n = &pl_notes[i];
+    long              state = 0;
+    pl_link_t        *l;
+
+    if (n->notify_id == 0 ||
+        _swix(Notify_State, _INR(0, 2) | _OUT(0), (long)n->notify_id, chosen, (long)sizeof chosen, &state) != NULL)
+      continue;
+    if (state == 1) {                       /* closed on the desktop: nothing to tell */
+      n->notify_id = 0;
+      continue;
+    }
+    if (state != 2)
+      continue;
+    l = net_find(n->device);
+    n->notify_id = 0;
+    if (l == NULL)
+      continue;
+    if (strcmp(chosen, "dismiss") == 0) {
+      (void)kdc_send_notification_dismiss(&l->k, n->id);
+      note_remove(n);
+      i--;
+      net_changed(PLC_NOTES);
+    } else if (chosen[0] == 'a' && chosen[1] >= '0' && chosen[1] <= '2' && chosen[2] == 0)
+      (void)kdc_send_notification_action(&l->k, n->id, n->actions[chosen[1] - '0']);
+    /* "reply" is !PhoneLink's: it asks for the words (Message_NotifyAction). */
+  }
+  for (unsigned i = 0; i < PL_OURS; i++) {
+    pl_ours_t *o = &ours[i];
+    long       state = 0;
+    pl_link_t *l;
+
+    if (o->notify_id == 0 || o->kind != PN_PAIR ||
+        _swix(Notify_State, _INR(0, 2) | _OUT(0), (long)o->notify_id, chosen, (long)sizeof chosen, &state) != NULL)
+      continue;
+    if (state == 0)
+      continue;
+    o->notify_id = 0;
+    if (state == 2 && (l = net_find(o->device)) != NULL && l->k.pair == KP_ASKED) {
+      bool yes = strcmp(chosen, "accept") == 0;
+      if (kdc_pair_answer(&l->k, yes) && yes) {
+        uint8_t *der = malloc(4096);
+        long     dl = 0;
+        char     fp[65];
+        if (der != NULL && _swix(AcornSSL_Info, _INR(0, 3) | _OUT(0), l->tls, 7L, der, 4096L, &dl) == NULL) {
+          store_fingerprint(der, (size_t)dl, fp);
+          store_paired(l->k.id, l->k.name, l->k.type, fp);
+        }
+        free(der);
+        paired_now(l);
+      }
+      net_changed(PLC_DEVICES);
+    }
+  }
+}
+
+bool net_ours(uint32_t notify_id, char *out, size_t size, int *kind)
+{
+  for (unsigned i = 0; i < PL_OURS; i++)
+    if (ours[i].notify_id == notify_id && notify_id != 0) {
+      copy(out, size, ours[i].what);
+      *kind = ours[i].kind;
+      return true;
+    }
+  return false;
+}
+
+bool net_next_command(char *out, size_t size)
+{
+  if (runq_len == 0)
+    return false;
+  copy(out, size, runq[runq_head]);
+  runq_head = (runq_head + 1) % PL_RUNQ;
+  runq_len--;
+  return true;
+}
+
+static bool started;
+
+static void nap(long cs)
+{
+  int64_t tv[2] = { cs / 100, (cs % 100) * 10000 };
+
+  (void)_swix(Socket_Select, _INR(0, 4), 0L, 0L, 0L, 0L, tv);
+}
+
+/* Started in the worker, not at initialisation: the choices (Boot$
+ * ChoicesRW, which !Boot sets) and AcornSSL may not be there yet when
+ * the module starts from the ROM.  Tried every two seconds until they
+ * are, said once. */
+static bool start_up(void)
+{
+  bool said = false;
+
+  while (__atomic_load_n(&stop, __ATOMIC_ACQUIRE) == 0) {
+    long             n = 0;
+    char             v[8];
+    _kernel_oserror *e = NULL;
+
+    if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Boot$ChoicesRW", v, (long)sizeof v, 0L, 0L, &n) == NULL &&
+        n > 0 && (e = store_load()) == NULL) {
+      pl_module_named();
+      if (open_sockets() && make_template()) {
+        pl_log("PhoneLink: listening on TCP %u and UDP %d as \"%s\" (%s)", tcp_port, KDC_UDP_PORT,
+               pl_self.name, pl_self.id);
+        net_changed(PLC_DEVICES | PLC_CONFIG);
+        return true;
+      }
+      e = NULL;
+      close_socket(&udp);
+      close_socket(&listener);
+      if (!said)
+        pl_log("PhoneLink: could not open its ports or its TLS (AcornSSL 2.01 or later); trying again");
+    } else if (!said)
+      pl_log("PhoneLink: waiting for %s", e != NULL ? e->errmess : "the choices (Boot$ChoicesRW)");
+    said = true;
+    nap(200);
+  }
+  return false;
+}
+
+_kernel_oserror *pl_net(_kernel_swi_regs *r, void *pw)
+{
+  unsigned long last_tick = pl_now_cs(), last_announce = 0;
+
+  (void)r;
+  (void)pw;
+  if (!started && !(started = start_up()))
+    return NULL;
+  while (__atomic_load_n(&stop, __ATOMIC_ACQUIRE) == 0) {
+    uint8_t set[32];
+    int64_t tv[2] = { 0, 200000 };
+    long    found = 0, most = 0;
+    unsigned long now;
+
+#define ADD(s) do { if ((s) >= 0 && (s) < 256) { set[(s) >> 3] |= (uint8_t)(1u << ((s) & 7)); if ((s) + 1 > most) most = (s) + 1; } } while (0)
+#define HAS(s) ((s) >= 0 && (s) < 256 && (set[(s) >> 3] >> ((s) & 7) & 1) != 0)
+    memset(set, 0, sizeof set);
+    ADD(udp);
+    if (pl_config.flags & PLF_ON)
+      ADD(listener);
+    for (int i = 0; i < PL_LINKS; i++)
+      if (pl_links[i].used && pl_links[i].tls != 0)
+        ADD(pl_links[i].sock);
+    if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), most, set, 0L, 0L, tv, &found) != NULL)
+      found = 0;
+    if (found > 0 && HAS(udp))
+      read_udp();
+    if (found > 0 && HAS(listener) && (pl_config.flags & PLF_ON)) {
+      mtx_lock(&pl_lock);
+      accept_one();
+      mtx_unlock(&pl_lock);
+    }
+    mtx_lock(&pl_lock);
+    for (int i = 0; i < PL_LINKS; i++)
+      /* every link, not only those the socket says: TLS may hold lines
+       * already decrypted that the socket does not show */
+      if (pl_links[i].used && pl_links[i].tls != 0)
+        drain(&pl_links[i]);
+    now = pl_now_cs();
+    if (now - last_tick >= 100) {
+      tick();
+      last_tick = now;
+    }
+    mtx_unlock(&pl_lock);
+    if ((pl_config.flags & PLF_ON) && (last_announce == 0 || now - last_announce >= ANNOUNCE_CS)) {
+      (void)net_discover(NULL);
+      last_announce = now;
+    }
+  }
+  return NULL;
+}
+
+_kernel_oserror *net_start(void)
+{
+  static _kernel_oserror no_worker = { (int)(PL_ERROR_BASE + 4), "PhoneLink could not start its worker" };
+
+  for (int i = 0; i < PL_LINKS; i++)
+    pl_links[i].sock = -1;
+  __atomic_store_n(&stop, 0u, __ATOMIC_RELEASE);
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, pl_net_entry, pl_pw, "PhoneLink", -1L, &worker) != NULL) {
+    worker = 0;
+    return &no_worker;
+  }
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  return NULL;
+}
+
+bool net_started(void)
+{
+  return started;
+}
+
+void net_stop(void)
+{
+  __atomic_store_n(&stop, 1u, __ATOMIC_RELEASE);
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  mtx_lock(&pl_lock);
+  for (int i = 0; i < PL_LINKS; i++)
+    if (pl_links[i].used)
+      free_link(&pl_links[i]);
+  for (unsigned i = 0; i < pl_nnotes; i++)
+    if (pl_notes[i].notify_id != 0)
+      pl_notify_close(pl_notes[i].notify_id);
+  pl_nnotes = 0;
+  mtx_unlock(&pl_lock);
+  if (tmpl != 0)
+    (void)_swix(AcornSSL_Close, _IN(0), tmpl);
+  tmpl = 0;
+  close_socket(&udp);
+  close_socket(&listener);
+  free(pl_clip);
+  pl_clip = NULL;
+  started = false;
+}
+
+void net_info(void)
+{
+  printf("PhoneLink: \"%s\" (%s), TCP %u, UDP %d, %s\n", pl_self.name, pl_self.id, tcp_port, KDC_UDP_PORT,
+         (pl_config.flags & PLF_ON) ? "on" : "off");
+  mtx_lock(&pl_lock);
+  for (int i = 0; i < PL_LINKS; i++) {
+    pl_link_t *l = &pl_links[i];
+    if (!l->used)
+      continue;
+    printf("  %-24s %-8s %s v%d %s%s battery %d%%%s\n", l->k.name, l->k.type, l->address, l->k.protocol,
+           l->k.pair == KP_PAIRED ? "paired" : l->k.pair == KP_ASKED ? "asks to pair" :
+           l->k.pair == KP_REQUESTED ? "asked" : "not paired",
+           l->ready ? "" : " (starting)", l->k.battery, l->k.charging ? " charging" : "");
+    if (l->k.pair == KP_ASKED || l->k.pair == KP_REQUESTED)
+      printf("    key %s\n", l->k.key);
+  }
+  for (unsigned i = 0; i < PL_KNOWN; i++)
+    if (pl_known[i].id[0] != 0 && pl_known[i].cert[0] != 0 && !linked(pl_known[i].id))
+      printf("  %-24s %-8s paired, not connected\n", pl_known[i].name, pl_known[i].type);
+  printf("  %u notification%s held\n", pl_nnotes, pl_nnotes == 1 ? "" : "s");
+  mtx_unlock(&pl_lock);
+}
+
+long net_template(void)
+{
+  return tmpl;
+}
+
+uint32_t net_ours_file(const char *device, const char *path, const char *title, const char *body)
+{
+  uint32_t id;
+
+  mtx_lock(&pl_lock);
+  id = ours_add(PN_FILE, device, path, title, body, "show\0Show\0open\0Open\0");
+  mtx_unlock(&pl_lock);
+  return id;
+}
