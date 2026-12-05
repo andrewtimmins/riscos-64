@@ -36,7 +36,7 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
      $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!BoardSetup/KBFlash,ffa $(OUT)/!ShareSetup/!RunImage,e1f \
      $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!PinSetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f \
-     $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(OUT)/!BinSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone $(WORK)/App/!Configure/!RunImage,e1f
+     $(OUT)/!PrntSetup/!RunImage,e1f $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(OUT)/!BinSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone $(WORK)/App/!Configure/!RunImage,e1f
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -81,6 +81,7 @@ $(WORK)/inc/themefiles.h: h/themefiles
 # and their own headers.
 UI_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/jobpage.h $(WORK)/inc/firepage.h $(WORK)/inc/deskpage.h \
               $(WORK)/inc/filerpage.h $(WORK)/inc/pinpage.h $(WORK)/inc/themepage.h $(WORK)/inc/sndpage.h \
+              $(WORK)/inc/prntpage.h $(WORK)/inc/printspool.h \
               $(WORK)/inc/binpage.h $(WORK)/inc/bin.h
 UI_OBJS    := $(OBJ)/uikit.o $(OBJ)/uipage.o
 
@@ -229,7 +230,7 @@ $(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/Way
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
 $(WORK)/res/MouseSetup/Templates $(WORK)/res/BoardSetup/Templates \
 $(WORK)/res/ShareSetup/Templates $(WORK)/res/AcctSetup/Templates $(WORK)/res/WineSetup/Templates \
-$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/DeskSetup/Templates $(WORK)/res/SoundSetup/Templates $(WORK)/res/BinSetup/Templates $(WORK)/res/ConfigApp/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/PrntSetup/Templates $(WORK)/res/DeskSetup/Templates $(WORK)/res/SoundSetup/Templates $(WORK)/res/BinSetup/Templates $(WORK)/res/ConfigApp/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -363,6 +364,17 @@ $(WORK)/App/!Configure/!RunImage,e1f: $(WORK)/ConfigApp.elf $(WORK)/res/ConfigAp
 # co_jobs.
 EXTRA_JobSetup := $(OBJ)/when.o $(OBJ)/joblayout.o $(UI_OBJS)
 $(eval $(call page,JobSetup,jobsetup,JobSetup))
+# Printers (c.prntsetup, c.prntlayout; Doc.Plans.Printing 5), on the
+# PrintSpool module's SWIs (Lib.KernelLib h.printspool); its icon mkicons'
+# co_printers.
+$(WORK)/inc/prntpage.h: h/prntpage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+$(WORK)/inc/printspool.h: ../../../Lib/KernelLib/h/printspool
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+EXTRA_PrntSetup := $(OBJ)/prntlayout.o $(UI_OBJS)
+$(eval $(call page,PrntSetup,prntsetup,PrntSetup))
 # Filer (c.filersetup, c.filerlayout), published as !FilrSetup in 5.30
 # Filer's place on 8.00 as the Users page takes Lock's, with 5.30 Filer's
 # own icon, co_filer (copied in iconsdone): 5.30's Filer settings, and
@@ -424,7 +436,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!ShareSetup/!RunImage,e1f \
                    $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f \
                    $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!PinSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f \
-                   $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f \
+                   $(OUT)/!PrntSetup/!RunImage,e1f $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f \
                    $(OUT)/!BinSetup/!RunImage,e1f
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!ThmeSetup/$$s,ff9" $(OUT)/!ThmeSetup/ || exit 1; done
@@ -453,7 +465,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done
 	cp $(WORK)/icons/DiscManager/Sprites $(OUT)/!DiscSetup/Sprites,ff9
-	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup FireSetup JoySetup JobSetup DeskSetup BinSetup; do \
+	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup FireSetup JoySetup JobSetup PrntSetup DeskSetup BinSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done

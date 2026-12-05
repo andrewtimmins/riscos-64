@@ -109,8 +109,8 @@ work/inc/uipage.h: ../h/uipage
 # out here by pageshots and drawn with netrender: Scheduled jobs (c.
 # joblayout, with the Scheduler's rules, c.when).
 SCHEDULER := ../../../../Programmer/Scheduler
-PAGE_HEADERS := work/inc/uipage.h work/inc/jobpage.h work/inc/when.h work/inc/firepage.h work/inc/inetstat.h work/inc/deskpage.h work/inc/filerpage.h work/inc/archfiles.h work/inc/pinpage.h work/inc/themepage.h work/inc/themefiles.h work/inc/sndpage.h work/inc/binpage.h
-PAGE_SOURCES := ../c/uikit ../c/joblayout $(SCHEDULER)/c/when ../c/firelayout ../c/desklayout ../c/filerlayout ../c/archfiles ../c/pinlayout ../c/themelayout ../c/themefiles ../c/sndlayout ../c/binlayout
+PAGE_HEADERS := work/inc/uipage.h work/inc/qpage.h work/inc/prntpage.h work/inc/printspool.h work/inc/jobpage.h work/inc/when.h work/inc/firepage.h work/inc/inetstat.h work/inc/deskpage.h work/inc/filerpage.h work/inc/archfiles.h work/inc/pinpage.h work/inc/themepage.h work/inc/themefiles.h work/inc/sndpage.h work/inc/binpage.h
+PAGE_SOURCES := ../c/uikit ../c/prntlayout ../../../../Desktop/Printers/c/qlayout ../c/joblayout $(SCHEDULER)/c/when ../c/firelayout ../c/desklayout ../c/filerlayout ../c/archfiles ../c/pinlayout ../c/themelayout ../c/themefiles ../c/sndlayout ../c/binlayout
 
 work/inc/pinpage.h: ../h/pinpage
 	@mkdir -p work/inc
@@ -137,6 +137,18 @@ work/inc/deskpage.h: ../h/deskpage
 	cp $< $@
 
 work/inc/firepage.h: ../h/firepage
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/qpage.h: ../../../../Desktop/Printers/h/qpage
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/prntpage.h: ../h/prntpage
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/printspool.h: ../../../../Lib/KernelLib/h/printspool
 	@mkdir -p work/inc
 	cp $< $@
 

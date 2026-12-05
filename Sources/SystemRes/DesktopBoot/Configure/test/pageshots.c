@@ -35,6 +35,8 @@
 #include "binpage.h"
 #include "themepage.h"
 #include "sndpage.h"
+#include "prntpage.h"
+#include "qpage.h"
 
 static FILE *out;
 static ui_item_t items[512];
@@ -807,6 +809,154 @@ static void sound(void)
   CHECK(showed("Beep when an error box opens") && showed("WaveSynth-Beep"));
 }
 
+/* --- Printers (Doc.Plans.Printing 5) ------------------------------------------ */
+
+static void prp_toolbar_v(const void *m) { prp_toolbar(m); }
+static int  prp_layout_v(const void *m) { return prp_layout(m); }
+static int  prp_dialogue_v(const void *m) { return prp_dialogue(m); }
+
+static void add_printer(prp_model_t *m, const char *name, const char *model, const char *uri, uint32_t flags,
+                        uint32_t state, unsigned queued)
+{
+  ps_printer_t *p = &m->printers[m->nprinters++];
+
+  memset(p, 0, sizeof *p);
+  snprintf(p->name, sizeof p->name, "%s", name);
+  snprintf(p->model, sizeof p->model, "%s", model);
+  snprintf(p->uri, sizeof p->uri, "%s", uri);
+  p->flags = flags;
+  p->state = state;
+  p->queued = queued;
+}
+
+static void printers(void)
+{
+  static prp_model_t m;
+  prp_settings_t     s;
+  char              text[300], ink[200];
+
+  load_messages("PrntSetup");
+  memset(&m, 0, sizeof m);
+  m.module = true;
+  m.admin = true;
+  m.selected = 0;
+  add_printer(&m, "Office", "HP OfficeJet 8010", "ipp://office.local/ipp/print",
+              PS_PRINTER_DEFAULT_FLAG | PS_PRINTER_COLOUR | PS_PRINTER_DUPLEX | PS_PRINTER_MARKERS,
+              PS_PRINTER_PROCESSING, 2);
+  add_printer(&m, "PDF", "", "pdf:", PS_PRINTER_COLOUR, PS_PRINTER_IDLE, 0);
+  add_printer(&m, "Label printer", "Brother QL-820NWB", "socket://192.168.0.40:9100", PS_PRINTER_NO_BACKEND,
+              PS_PRINTER_IDLE, 0);
+  prp_ink("marker-names=Black,Cyan,Magenta,Yellow\nmarker-levels=80,45,60,10\n"
+         "marker-low-levels=15,15,15,15\n", ink, sizeof ink);
+  CHECK(strstr(ink, "Black 80%") != NULL && strstr(ink, "Yellow 10% (low)") != NULL);
+  snprintf(m.state, sizeof m.state, "Office: Network printer (IPP), ipp://office.local/ipp/print");
+  snprintf(m.ink, sizeof m.ink, "Ink: %.180s", ink);
+  shot("printers", PRP_WIDTH, prp_toolbar_v, prp_layout_v, &m);
+  CHECK(showed("Office (default)") && showed("Make default") && showed("Test page"));
+  m.admin = false;
+  shot("printers-notadmin", PRP_WIDTH, prp_toolbar_v, prp_layout_v, &m);
+  CHECK(showed("Only an administrator may change the printers."));
+  m.admin = true;
+  m.section = PRP_FOUND;
+  m.nprinters = 0;
+  add_printer(&m, "Hall laser", "Brother HL-L2350DW", "ipp://hall-laser.local/ipp/print", PS_PRINTER_FOUND,
+              PS_PRINTER_IDLE, 0);
+  shot("printers-found", PRP_WIDTH, prp_toolbar_v, prp_layout_v, &m);
+  m.nprinters = 0;
+  shot("printers-found-none", PRP_WIDTH, prp_toolbar_v, prp_layout_v, &m);
+  CHECK(showed("No printers found."));
+  /* the settings, and their text both ways */
+  memset(&s, 0, sizeof s);
+  s.paper = PRPS_LETTER;
+  s.sides = PR_SIDES_LONG;
+  s.colour = false;
+  s.quality = PR_Q_HIGH;
+  prp_settings_text(&s, text, sizeof text);
+  CHECK(strstr(text, "media=na_letter_8.5x11in") != NULL && strstr(text, "sides=two-sided-long-edge") != NULL &&
+        strstr(text, "print-color-mode=monochrome") != NULL && strstr(text, "print-quality=5") != NULL);
+  memset(&m.set, 0, sizeof m.set);
+  prp_settings_from(text, &m.set);
+  CHECK(m.set.paper == PRPS_LETTER && m.set.sides == PR_SIDES_LONG && !m.set.colour && m.set.quality == PR_Q_HIGH);
+  m.set.can_colour = m.set.can_duplex = true;
+  m.dialogue = PRD_SETTINGS;
+  shot("printers-settings", PRP_DWIDTH, NULL, prp_dialogue_v, &m);
+  m.dialogue = PRD_ADD;
+  snprintf(m.d_uri, sizeof m.d_uri, "ipp://");
+  shot("printers-add", PRP_DWIDTH, NULL, prp_dialogue_v, &m);
+}
+
+/* --- !Printers' queue and print dialogue (Desktop.Printers c.qlayout) ---------- */
+
+static void qp_toolbar_v(const void *m) { qp_toolbar(m); }
+static int  qp_layout_v(const void *m) { return qp_layout(m); }
+static int  qp_dialogue_v(const void *m) { return qp_dialogue(m); }
+
+static void add_qjob(qp_model_t *m, unsigned id, const char *title, const char *printer, uint32_t state,
+                     unsigned pages, unsigned done, const char *reason)
+{
+  ps_job_t *j = &m->jobs[m->njobs++];
+
+  memset(j, 0, sizeof *j);
+  j->id = id;
+  snprintf(j->title, sizeof j->title, "%s", title);
+  snprintf(j->printer, sizeof j->printer, "%s", printer);
+  j->state = state;
+  j->pages = pages;
+  j->pages_done = done;
+  snprintf(j->reason, sizeof j->reason, "%s", reason);
+}
+
+static void queue(void)
+{
+  static qp_model_t m;
+  char              ink[200];
+
+  load_messages("../../../Desktop/Printers");
+  memset(&m, 0, sizeof m);
+  m.module = true;
+  m.nprinters = 2;
+  snprintf(m.printers[0].name, sizeof m.printers[0].name, "Office");
+  m.printers[0].flags = PS_PRINTER_DEFAULT_FLAG;
+  snprintf(m.printers[1].name, sizeof m.printers[1].name, "PDF");
+  snprintf(m.printers[1].uri, sizeof m.printers[1].uri, "pdf:");
+  add_qjob(&m, 41, "Holiday letter", "Office", PS_JOB_PROCESSING, 3, 1, "");
+  add_qjob(&m, 42, "Invoice 1182.pdf", "Office", PS_JOB_PENDING, 1, 0, "");
+  add_qjob(&m, 43, "Garden plan", "Office", PS_JOB_HELD, 2, 0, "");
+  add_qjob(&m, 44, "Photos", "PDF", PS_JOB_PENDING, 6, 0, "");
+  m.selected = 0;
+  qp_ink("marker-names=Black,Cyan,Magenta,Yellow\nmarker-levels=80,45,60,10\nmarker-low-levels=15,15,15,15\n",
+         ink, sizeof ink);
+  CHECK(strstr(ink, "Yellow 10% (low)") != NULL);
+  snprintf(m.ink, sizeof m.ink, "Ink: %.180s", ink);
+  snprintf(m.printer_state, sizeof m.printer_state, "Office is printing");
+  shot("queue", QP_WIDTH, qp_toolbar_v, qp_layout_v, &m);
+  CHECK(showed("Printing page 2 of 3") && showed("Held") && showed("Pause"));
+  m.section = QP_FINISHED;
+  m.njobs = 0;
+  add_qjob(&m, 40, "Minutes", "PDF", PS_JOB_COMPLETED, 2, 2, "Saved as ADFS::HardDisc.$.Printed.Minutes/pdf");
+  add_qjob(&m, 39, "Label", "Office", PS_JOB_ABORTED, 1, 0, "Printer not responding");
+  shot("queue-finished", QP_WIDTH, qp_toolbar_v, qp_layout_v, &m);
+  CHECK(showed("Reprint") && showed("Failed: Printer not responding"));
+  m.section = QP_WAITING;
+  m.njobs = 0;
+  m.selected = -1;
+  shot("queue-empty", QP_WIDTH, qp_toolbar_v, qp_layout_v, &m);
+  CHECK(showed("Nothing waiting to print."));
+  /* the print dialogue */
+  memset(&m.d, 0, sizeof m.d);
+  snprintf(m.d.title, sizeof m.d.title, "ReadMe");
+  m.d.pages = 3;
+  m.d.page = 1;
+  m.d.all = true;
+  snprintf(m.d.copies, sizeof m.d.copies, "1");
+  snprintf(m.d.from, sizeof m.d.from, "1");
+  snprintf(m.d.to, sizeof m.d.to, "3");
+  m.d.colour = true;
+  m.d.nup = 1;
+  shot("print-dialogue", QP_DWIDTH, NULL, qp_dialogue_v, &m);
+  CHECK(showed("Page 1 of 3") && showed("Save as PDF") && showed("Per sheet"));
+}
+
 int main(void)
 {
   theme();
@@ -817,6 +967,8 @@ int main(void)
   desktops();
   jobs();
   firewall();
+  printers();
+  queue();
   printf("pageshots: %d checks, %d failed\n", checks, failed);
   return failed != 0;
 }
