@@ -59,7 +59,8 @@ RISC OS name into a VFS node and calls `OS_VFS`.
 | Filing system modules (OS_FSControl 12) | **Supported.** Each module's entries are bridged to the VFS as a driver of its own (`c/fsmodule`). 26/32-bit modules work through translator thunks (`Sources/Programmer/Translator/c/fsthunk`). | native |
 | Image filing systems (OS_FSControl 35/36) | **Supported.** Opening an image mounts its contents as a hidden `VFS_MOUNT_IMAGE` mount, reached only through the file. | native |
 | Secondary filing systems (OS_FSControl 17, 30) | Refused with "registers with the VFS" | supported |
-| Defect lists, used-space maps, StampImage, ObjectAtOffset (41, 42, 46, 51, 52, 56, 57) | Not supported (no FileCore). See the defect note below. | FileCore |
+| Defect lists, used-space map, StampImage (41, 42, 46, 51, 56, 57) | Passed to the filing system as 5.30 does: to an image filing system always, to a filing system module only if it declares the multi-FS extensions (`fsinfo` bit 23). Native VFS drivers have no such entry and give "Filing system does not support this operation" (&40E). See below. | FileCore |
+| ObjectAtOffset (52) | "Filing system does not support this operation" (&40E) | FileCore |
 | CreateHandle, SetContexts (29, 34) | Bad reason, as 5.30's own table says | Bad reason |
 | *Run of ELF files | `File$Type_E1F` is "ELF"; ELF programs run natively through `OS_Process` | n/a |
 | *Run of 26/32-bit code | Given to the translator (`Alias$@RunType_FF8`, `_FFC` set by it; `*Translate` for load/exec addresses). Refused if the translator is absent. | native |
@@ -68,12 +69,21 @@ RISC OS name into a VFS node and calls `OS_VFS`.
 | Temporary filing system | One per thread (OS_FSControl 11, 19) | global |
 | `*Rename` onto an existing name | Refused, as RISC OS does. POSIX rename (OS_Path 10) replaces. | same |
 
-> **Defect found while documenting.** In `c/fscontrol` (around line 702),
-> OS_FSControl reasons 41, 42, 46, 56 and 57 fall through to `case 50`
-> (NameDisc) and call `name_disc()`. The comment above says they should
-> give "Filing system does not support this operation". They do not:
-> they treat R1 and R2 as a disc spec and a new name. Do not call these
-> reasons. This needs fixing in the source.
+### Defect lists, used-space map and image stamping (41, 42, 46, 51, 56, 57)
+
+As in 5.30 (`s.FSControl`, `DefectListEntry` and the entries that share
+it), FileSwitch resolves R1 to the disc or image it names and calls the
+filing system's func entry (`fsfunc` 25, 26, 29, 32, 36, 37). A filing
+system module gets the call only if its information word has the
+multi-FS extensions bit; an image filing system always gets it. Every
+other disc, which includes every native VFS driver, gives "Filing system
+does not support this operation" (&40E). The buffers of 41, 46 and 56
+pass through one of FileSwitch's own, so a 26/32-bit module is given an
+address it can reach; 46's buffer is zeroed first, as 5.30 zeroes it. 56
+returns the number of defects in R1.
+
+Until 05/12/2026 these reasons fell through to NameDisc (`c/fscontrol`);
+that is fixed.
 
 ### Filing system modules (OS_FSControl 12)
 
