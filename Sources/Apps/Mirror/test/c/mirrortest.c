@@ -266,7 +266,13 @@ static int unit(void)
  * giving its own window (32 MB, INITIAL_DELAYED_ACK_BYTES), sends while
  * its window is above 0 (one read past it), takes a 4-byte OKAY payload
  * as bytes given back, and OKAYs each WRTE of ours with the bytes taken.
- * Without the feature: one WRTE until an empty OKAY, both ways. */
+ * Without the feature: one WRTE until an empty OKAY, both ways.
+ * The host's banner is read as parse_banner and CanUseFeature do (split
+ * at ':', ';', '=' and ',', every byte kept, a NUL too): 06/12/2026 the
+ * board's push failed because ours ended "delayed_ack\0", which adbd
+ * does not take, so it refused the OPEN that carried a window.  "sync:"
+ * is file_sync_service's SEND: "path,mode", DATA of at most 64 KB, DONE,
+ * then OKAY (or FAIL with why), QUIT. */
 
 typedef struct {
   bool     feature;                 /* the device lists delayed_ack */
@@ -281,7 +287,136 @@ typedef struct {
   unsigned ahead, ahead_most;       /* WRTEs sent since the host's last OKAY */
   unsigned okays, bad;
   size_t   took;                    /* bytes of the host's WRTEs */
+  bool     sync;                    /* the stream is "sync:" */
+  uint8_t *in;                      /* sync: requests not yet whole */
+  size_t   in_len, in_cap;
+  char     spec[256];               /* SEND's "path,mode" */
+  size_t   file_got;                /* DATA bytes */
+  unsigned file_bad, sync_bad, datas;
+  bool     done, quit;
 } fdev_t;
+
+static void     fdev_put32(uint8_t *p, uint32_t v);
+static uint32_t fdev_get32(const uint8_t *p);
+static void     fdev_msg(fdev_t *d, uint32_t cmd, uint32_t a0, uint32_t a1, const void *data, size_t len);
+
+/* parse_banner then CanUseFeature: the host lists the feature exactly. */
+static bool fdev_host_lists(const uint8_t *b, size_t n, const char *feature)
+{
+  size_t at = 0, colons = 0, end, fl = strlen(feature);
+
+  while (at < n && colons < 2)                  /* pieces[2] */
+    if (b[at++] == ':')
+      colons++;
+  if (colons < 2)
+    return false;
+  for (end = at; end < n && b[end] != ':'; end++)
+    ;
+  while (at < end) {                            /* each "key=value" */
+    size_t pe = at, eq = 0, eqat = 0;
+
+    while (pe < end && b[pe] != ';')
+      pe++;
+    for (size_t i = at; i < pe; i++)
+      if (b[i] == '=') {
+        eq++;
+        eqat = i;
+      }
+    if (eq == 1 && eqat - at == 8 && memcmp(b + at, "features", 8) == 0)
+      for (size_t f = eqat + 1; f <= pe; ) {
+        size_t fe = f;
+
+        while (fe < pe && b[fe] != ',')
+          fe++;
+        if (fe - f == fl && memcmp(b + f, feature, fl) == 0)
+          return true;
+        f = fe + 1;
+      }
+    at = pe + 1;
+  }
+  return false;
+}
+
+/* The pattern a pushed file's byte i has. */
+static uint8_t push_byte(size_t i)
+{
+  return (uint8_t)(i * 13 + (i >> 9) + 5);
+}
+
+static void fdev_sync_reply(fdev_t *d, const char *id, const char *why)
+{
+  uint8_t r[8 + 64];
+  size_t  wl = why != NULL ? strlen(why) : 0;
+
+  memcpy(r, id, 4);
+  fdev_put32(r + 4, (uint32_t)wl);
+  memcpy(r + 8, why != NULL ? why : "", wl);
+  if (d->delayed && d->credit <= 0)
+    d->sync_bad++;                    /* adbd would wait for the host's OKAY */
+  fdev_msg(d, ADB_WRTE, 77, d->host_id, r, 8 + wl);
+  d->credit -= (int64_t)(8 + wl);
+}
+
+/* The sync service reading what the host wrote. */
+static void fdev_sync(fdev_t *d, const uint8_t *data, size_t n)
+{
+  size_t at = 0;
+
+  if (d->in_len + n > d->in_cap) {
+    d->in_cap = (d->in_len + n) * 2;
+    d->in = realloc(d->in, d->in_cap);
+  }
+  memcpy(d->in + d->in_len, data, n);
+  d->in_len += n;
+  while (d->in_len - at >= 8) {
+    const uint8_t *q = d->in + at;
+    uint32_t       len = fdev_get32(q + 4);
+
+    if (memcmp(q, "SEND", 4) == 0) {
+      if (len > 1024 || len >= sizeof d->spec) {
+        d->sync_bad++;
+        fdev_sync_reply(d, "FAIL", "path too long");
+        break;
+      }
+      if (d->in_len - at < 8 + len)
+        break;
+      memcpy(d->spec, q + 8, len);
+      d->spec[len] = 0;
+      if (strchr(d->spec, ',') == NULL) {
+        d->sync_bad++;
+        fdev_sync_reply(d, "FAIL", "missing , in ID_SEND_V1");
+      }
+      at += 8 + len;
+    } else if (memcmp(q, "DATA", 4) == 0) {
+      if (d->spec[0] == 0 || len > 64 * 1024) {
+        d->sync_bad++;
+        fdev_sync_reply(d, "FAIL", "invalid data message");
+        break;
+      }
+      if (d->in_len - at < 8 + len)
+        break;
+      for (uint32_t i = 0; i < len; i++)
+        if (q[8 + i] != push_byte(d->file_got + i))
+          d->file_bad++;
+      d->file_got += len;
+      d->datas++;
+      at += 8 + len;
+    } else if (memcmp(q, "DONE", 4) == 0) {
+      d->done = true;
+      fdev_sync_reply(d, "OKAY", NULL);
+      at += 8;
+    } else if (memcmp(q, "QUIT", 4) == 0) {
+      d->quit = true;
+      at += 8;
+    } else {
+      d->sync_bad++;
+      fdev_sync_reply(d, "FAIL", "unknown request");
+      break;
+    }
+  }
+  memmove(d->in, d->in + at, d->in_len - at);
+  d->in_len -= at;
+}
 
 static void fdev_put32(uint8_t *p, uint32_t v)
 {
@@ -345,11 +480,16 @@ static long fdev_send(void *ctx, const void *buf, size_t len)
              "fixed_push_mkdir,fixed_push_symlink_timestamp,abb,shell_v2,cmd,ls_v2,apex,stat_v2,"
              "sendrecv_v2_lz4,sendrecv_v2_zstd,sendrecv_v2_dry_run_send,openscreen_mdns,track_app%s",
              d->feature ? ",delayed_ack" : "");
-    d->delayed = d->feature && memmem(data, n, "delayed_ack", 11) != NULL;
+    d->delayed = d->feature && fdev_host_lists(data, n, "delayed_ack");
     fdev_msg(d, ADB_CNXN, ADB_VERSION, 1024 * 1024, banner, strlen(banner));
     break;
   }
-  case ADB_OPEN:
+  case ADB_OPEN: {
+    size_t sl = n;
+
+    while (sl > 0 && data[sl - 1] == 0)         /* StripTrailingNulls */
+      sl--;
+    d->sync = sl == 5 && memcmp(data, "sync:", 5) == 0;
     d->host_id = a0;
     if ((a1 != 0) != d->delayed) {
       d->bad++;
@@ -365,6 +505,7 @@ static long fdev_send(void *ctx, const void *buf, size_t len)
       fdev_msg(d, ADB_OKAY, 77, a0, NULL, 0);
     fdev_stream(d);
     break;
+  }
   case ADB_OKAY:
     d->okays++;
     d->ahead = 0;
@@ -388,6 +529,8 @@ static long fdev_send(void *ctx, const void *buf, size_t len)
       fdev_msg(d, ADB_OKAY, 77, a0, w, 4);
     } else
       fdev_msg(d, ADB_OKAY, 77, a0, NULL, 0);
+    if (d->sync)
+      fdev_sync(d, data, n);
     break;
   default:
     break;
@@ -432,6 +575,7 @@ static void delayed_ack_run(bool feature)
   adb_init(&a, &t, NULL);
   CHECK(adb_connect(&a, 1000));
   CHECK(a.delayed_ack == feature);
+  CHECK(d.delayed == feature);                          /* the device takes ours too */
   CHECK(strlen(a.banner) == sizeof a.banner - 1);       /* cut short, the feature found anyway */
   s = adb_open(&a, "shell:fake", 1000);
   CHECK(s >= 0);
@@ -465,10 +609,60 @@ static void delayed_ack_run(bool feature)
   free(d.out);
 }
 
+/* adb_push as !Mirror does it (ADB_Push: scrcpy-server, 717 KB in the
+ * ROM), against file_sync_service. */
+static void push_run(bool feature)
+{
+  static fdev_t   d;
+  static adb_t    a;
+  static uint8_t  file[734120];
+  adb_transport_t t = { fdev_send, fdev_recv, &d };
+  bool            ok;
+
+  memset(&d, 0, sizeof d);
+  d.feature = feature;
+  for (size_t i = 0; i < sizeof file; i++)
+    file[i] = push_byte(i);
+  adb_init(&a, &t, NULL);
+  CHECK(adb_connect(&a, 1000));
+  CHECK(a.delayed_ack == feature && d.delayed == feature);
+  ok = adb_push(&a, file, sizeof file, "/data/local/tmp/scrcpy-server.jar", 0644, 1765000000u, 1000);
+  CHECK(ok);
+  CHECK(a.error[0] == 0);
+  CHECK(strcmp(d.spec, "/data/local/tmp/scrcpy-server.jar,420") == 0);
+  CHECK(d.file_got == sizeof file);
+  CHECK(d.file_bad == 0);
+  CHECK(d.datas == (sizeof file + 65535) / 65536);
+  CHECK(d.done && d.quit);
+  CHECK(d.sync_bad == 0 && d.bad == 0);
+  ev("push, delayed_ack %s: %zu bytes in %u DATA, %s", feature ? "on" : "off", d.file_got, d.datas,
+     ok ? "OKAY" : a.error);
+  adb_free(&a);
+  free(d.out);
+  free(d.in);
+}
+
+/* The banner as adbd reads it, and the 06/12/2026 fault: with the NUL
+ * sent, the feature is not taken. */
+static void test_banner(void)
+{
+  static const char ours[] = "host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_push_mkdir,delayed_ack";
+
+  CHECK(fdev_host_lists((const uint8_t *)ours, sizeof ours - 1, "delayed_ack"));
+  CHECK(!fdev_host_lists((const uint8_t *)ours, sizeof ours, "delayed_ack"));       /* NUL sent */
+  CHECK(fdev_host_lists((const uint8_t *)ours, sizeof ours, "shell_v2"));
+  CHECK(!fdev_host_lists((const uint8_t *)"host::features=delayed_ackx", 27, "delayed_ack"));
+  CHECK(fdev_host_lists((const uint8_t *)"host::a=b;features=x,delayed_ack;c=d", 36, "delayed_ack"));
+  CHECK(!fdev_host_lists((const uint8_t *)"host:features=delayed_ack", 25, "delayed_ack"));
+}
+
 static void test_delayed_ack(void)
 {
+  test_banner();
   delayed_ack_run(true);
   delayed_ack_run(false);
+  push_run(true);
+  push_run(false);
 }
 
 /* --- SPAKE2 (c.spake2) ---------------------------------------------------- */
