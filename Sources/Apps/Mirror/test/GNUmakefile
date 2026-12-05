@@ -30,13 +30,14 @@ MBED_OBJ := $(patsubst $(MBED)/library/%.c,$(WORK)/mbed/%.o,$(MBED_SRC))
 
 .PHONY: all test shots clean
 
-all: $(WORK)/mirrortest $(WORK)/qrtest
+all: $(WORK)/mirrortest $(WORK)/qrtest $(WORK)/connflow
 
 # qrcheck: c.qrcode module for module against python3-qrcode at every
 # mask, and read back by libzbar (Debian's libzbar0).
-test: $(WORK)/mirrortest $(WORK)/qrtest
+test: $(WORK)/mirrortest $(WORK)/qrtest $(WORK)/connflow
 	./$(WORK)/mirrortest unit
 	python3 -I qrcheck $(WORK)/qrtest
+	./$(WORK)/connflow
 
 $(WORK)/qrtest: c/qrtest.c ../c/qrcode ../h/qrcode | $(WORK)/inc/.made
 	$(HOSTCC) $(CFLAGS) -o $@ c/qrtest.c -x c ../c/qrcode
@@ -46,6 +47,15 @@ $(WORK)/qrtest: c/qrtest.c ../c/qrcode ../h/qrcode | $(WORK)/inc/.made
 CFG := ../../../SystemRes/DesktopBoot/Configure
 $(WORK)/connshots: c/connshots.c ../c/connect ../h/connect ../c/qrcode ../h/qrcode $(CFG)/c/uikit $(CFG)/h/uipage | $(WORK)/inc/.made
 	$(HOSTCC) $(CFLAGS) -DCONNECT_HOST -o $@ c/connshots.c -x c ../c/connect -x c ../c/qrcode -x c $(CFG)/c/uikit
+
+# connflow: c.connect's way to the phone with its SWIs answered here (a
+# pretend ADB module and Wimp): which window, when, which page, what it
+# says, for each way a start can go.
+SDKINC := ../../../Lib/CLib/work/sdk/riscos64/include
+$(WORK)/connflow: c/connflow.c ../c/connect ../h/connect ../c/qrcode ../h/qrcode $(CFG)/c/uikit $(CFG)/h/uipage stub/osthread.h | $(WORK)/inc/.made
+	@mkdir -p $(WORK)/sdkinc
+	for h in kernel swis swinums swinums_os; do ln -sf $(abspath $(SDKINC))/$$h.h $(WORK)/sdkinc/$$h.h; done
+	$(HOSTCC) $(CFLAGS) -pthread -Istub -I$(WORK)/sdkinc -o $@ c/connflow.c -x c ../c/qrcode -x c $(CFG)/c/uikit
 
 shots: $(WORK)/connshots
 	@mkdir -p $(WORK)/shots
