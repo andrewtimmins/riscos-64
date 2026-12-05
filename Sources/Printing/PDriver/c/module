@@ -1,0 +1,909 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* PDriver (cmhg.PDriverHdr): 5.30's printer driver SWIs, chunk &80140,
+ * with one driver behind them that records each page and writes vector
+ * PDF (Doc.Plans.Printing 4; the facts in Doc.Plans.Printing-530 2 and 3).
+ *
+ * A job is the open file given to PDriver_SelectJob, as 5.30's.  What is
+ * ours: interception is per thread.  5.30 took the whole machine's
+ * graphics while a job was selected; here only the thread that selected
+ * it is redirected, so other tasks go on drawing on the screen while one
+ * prints.  The vectors (WrchV, VduV for OS_Plot, OS_SetColour and
+ * OS_SpriteOp, DrawV, ColourV) are claimed only while some thread has a
+ * job selected, and Service_Print tells the Font Manager the same.
+ *
+ * At PDriver_EndJob the pages go out as PDF through the job's handle.  If
+ * that file is a PrintSpool job (printer:, which is PrintJob:), the
+ * copies asked for are given to the spool with PrintSpool_SetJobOptions
+ * rather than drawn again.
+ *
+ * The sharer's part (DeclareDriver and the rest) is kept for programs
+ * that ask: this driver is the one declared, type 21, PDF.  PDumpers that
+ * register for the DP driver (MiscOpForDriver, R8 7, &80000000) are kept
+ * in a list the PDumper back end reads (Doc.Plans.Printing 4.1). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "PDriverHdr.h"
+#include "pdriver.h"
+#include "printspool.h"
+
+#define PDRIVER_TYPE_PDF   21u
+#define PDRIVER_TYPE_DP    7u
+#define PDRIVER_VERSION    100u
+
+#define WrchV    0x03
+#define DrawV    0x20
+#define ColourV  0x22
+#define VduV     0x2E
+
+#define SWI_OS_Plot       0x45
+#define SWI_OS_SetColour  0x61
+#define SWI_OS_SpriteOp   0x2E
+
+#define Service_Print            0x41
+#define Service_WimpReportError  0x57
+#define Service_PDriverStarting  0x65
+#define Service_PDriverChanged   0x7F
+
+#define CT_SET_GCOL      3
+#define CT_SET_OPP_GCOL  8
+
+#define FEATURES ((1u << 0) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 25) | \
+                  (1u << 27) | (1u << 28) | (1u << 29))
+
+static void *private_word;
+static mtx_t lock;
+
+/* --- errors (5.30's hdr.NewErrors &5C0 onwards) -------------------------------- */
+
+static _kernel_oserror err_features   = { 0x5C0, "This printer driver lacks the requested features" };
+static _kernel_oserror err_nojob      = { 0x5C2, "No current print job" };
+static _kernel_oserror err_nosuchjob  = { 0x5C3, "Requested print job doesn't exist" };
+static _kernel_oserror err_nopage     = { 0x5C4, "Not printing a page" };
+static _kernel_oserror err_inpage     = { 0x5C5, "Page currently being printed" };
+static _kernel_oserror err_cannot     = { 0x5C7, "Requested operation invalid for printer drivers" };
+static _kernel_oserror err_cancelled  = { 0x5C9, "Print cancelled" };
+static _kernel_oserror err_nomem      = { 0x5CD, "Not enough free memory" };
+static _kernel_oserror err_notonepage = { 0x5CE, "Print job doesn't contain exactly one page" };
+static _kernel_oserror err_badmiscop  = { 0x5D1, "Unknown call to MiscOp" };
+static _kernel_oserror err_toomany    = { 0x5D0, "Buffer overflow" };
+
+/* --- the settings jobs start with ---------------------------------------------- */
+
+static uint32_t set_xres = 600, set_yres = 600, set_features = FEATURES, set_printer = 0;
+static char     set_name[32] = "PDF";
+static int32_t  set_page[6] = { 595276, 841890, 0, 0, 595276, 841890 };   /* A4, no margins */
+
+/* --- jobs and which thread has which ------------------------------------------- */
+
+static pd_job_t *jobs;
+
+#define MAXSEL 32
+typedef struct {
+  uint64_t  thread;               /* 0: free */
+  pd_job_t *job;
+  int       busy;                 /* the driver's own calls pass */
+} sel_t;
+static sel_t sel[MAXSEL];
+static unsigned selected;         /* threads with a job */
+static bool     intercepting;
+static volatile int wimp_error;   /* an error box is open: hands off */
+
+/* PDumpers registered for the DP driver */
+typedef struct {
+  uint32_t number, version;
+  uint64_t workspace, branch;
+  uint32_t reasons, strips;
+} pdumper_t;
+#define MAXPDUMPERS 32
+static pdumper_t pdumpers[MAXPDUMPERS];
+static unsigned  npdumpers;
+
+static sel_t *my_sel(void)
+{
+  uint64_t t = _kernel_thread_handle();
+
+  for (unsigned i = 0; i < MAXSEL; i++)
+    if (sel[i].thread == t)
+      return &sel[i];
+  return NULL;
+}
+
+pd_job_t *pd_drawing_job(void)
+{
+  sel_t *s;
+
+  if (__atomic_load_n(&selected, __ATOMIC_ACQUIRE) == 0 || wimp_error != 0)
+    return NULL;
+  if ((s = my_sel()) == NULL || s->busy != 0 || s->job == NULL || s->job->to_sprite)
+    return NULL;
+  return s->job;
+}
+
+void pd_busy(bool on)
+{
+  sel_t *s = my_sel();
+
+  if (s != NULL)
+    s->busy += on ? 1 : -1;
+}
+
+void pd_job_fail(pd_job_t *job, const char *text)
+{
+  if (job->has_error)
+    return;
+  job->error.errnum = err_nomem.errnum;
+  snprintf(job->error.errmess, sizeof job->error.errmess, "%s", text);
+  job->has_error = true;
+}
+
+/* the date for the document information */
+void pd_date(char out[24])
+{
+  uint8_t time[8] = { 3 };
+  char    t[32];
+
+  out[0] = 0;
+  if (_swix(OS_Word, _INR(0, 1), 14L, (long)(uintptr_t)time) != NULL)
+    return;
+  if (_swix(OS_ConvertDateAndTime, _INR(0, 3), (long)(uintptr_t)time, (long)(uintptr_t)t,
+            (long)sizeof t, "%CE%YR%MN%DY%24%MI%SE") != NULL)
+    return;
+  snprintf(out, 24, "D:%.14s", t);
+}
+
+/* --- interception on and off ------------------------------------------------------ */
+
+static void intercept(bool on)
+{
+  if (on == intercepting)
+    return;
+  intercepting = on;
+  if (on) {
+    (void)_swix(OS_Claim, _INR(0, 2), (long)WrchV, pd_wrch_entry, private_word);
+    (void)_swix(OS_Claim, _INR(0, 2), (long)VduV, pd_vduv_entry, private_word);
+    (void)_swix(OS_Claim, _INR(0, 2), (long)DrawV, pd_drawv_entry, private_word);
+    (void)_swix(OS_Claim, _INR(0, 2), (long)ColourV, pd_colourv_entry, private_word);
+    (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_Print, 1L);
+  } else {
+    (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_Print, 0L);
+    (void)_swix(OS_Release, _INR(0, 2), (long)WrchV, pd_wrch_entry, private_word);
+    (void)_swix(OS_Release, _INR(0, 2), (long)VduV, pd_vduv_entry, private_word);
+    (void)_swix(OS_Release, _INR(0, 2), (long)DrawV, pd_drawv_entry, private_word);
+    (void)_swix(OS_Release, _INR(0, 2), (long)ColourV, pd_colourv_entry, private_word);
+  }
+}
+
+static void recount(void)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < MAXSEL; i++)
+    if (sel[i].thread != 0 && sel[i].job != NULL)
+      n++;
+  __atomic_store_n(&selected, n, __ATOMIC_RELEASE);
+  intercept(n != 0);
+}
+
+/* this thread's selection, made if wanted */
+static sel_t *sel_for(bool make)
+{
+  sel_t   *s = my_sel();
+  uint64_t t = _kernel_thread_handle();
+
+  if (s != NULL || !make)
+    return s;
+  for (unsigned i = 0; i < MAXSEL; i++)
+    if (sel[i].thread == 0) {
+      sel[i].job = NULL;
+      sel[i].busy = 0;
+      sel[i].thread = t;
+      return &sel[i];
+    }
+  return NULL;
+}
+
+static pd_job_t *find_job(uint32_t handle)
+{
+  for (pd_job_t *j = jobs; j != NULL; j = j->next)
+    if (j->handle == handle)
+      return j;
+  return NULL;
+}
+
+static void free_job(pd_job_t *job)
+{
+  pd_job_t **p = &jobs;
+
+  while (*p != NULL && *p != job)
+    p = &(*p)->next;
+  if (*p == job)
+    *p = job->next;
+  for (unsigned i = 0; i < MAXSEL; i++)
+    if (sel[i].job == job) {
+      sel[i].job = NULL;
+      if (sel[i].busy == 0)
+        sel[i].thread = 0;
+    }
+  pdf_free_job_pages(job);
+  free(job);
+  recount();
+}
+
+static pd_job_t *current_job(void)
+{
+  sel_t *s = my_sel();
+
+  return s != NULL ? s->job : NULL;
+}
+
+/* --- the page loop ------------------------------------------------------------------- */
+
+/* GetRectangle's shared part: the next rectangle, or the page done. */
+static _kernel_oserror *next_rectangle(pd_job_t *job, _kernel_swi_regs *r)
+{
+  int32_t *box = (int32_t *)(uintptr_t)r->r[1];
+
+  if (job->plotting)
+    vdu_end_rectangle(job);
+  if (job->nextrect < job->nrects) {
+    pd_rect_t *rr = &job->rects[job->nextrect++];
+
+    vdu_reset_rectangle(job, rr);
+    if (box != NULL)
+      memcpy(box, rr->box, 16);
+    r->r[2] = (uint32_t)rr->id;
+    r->r[0] = 1;                                   /* one more to draw: this */
+    return NULL;
+  }
+  job->in_page = false;
+  job->plotting = false;
+  job->nrects = 0;
+  job->nextrect = 0;
+  r->r[0] = 0;
+  return NULL;
+}
+
+static _kernel_oserror *give_rectangle(pd_job_t *job, _kernel_swi_regs *r)
+{
+  pd_rect_t      *rr;
+  const int32_t *box = (const int32_t *)(uintptr_t)r->r[1];
+  const int32_t *m = (const int32_t *)(uintptr_t)r->r[2];
+  const int32_t *pos = (const int32_t *)(uintptr_t)r->r[3];
+
+  if (job->in_page)
+    return &err_inpage;
+  if (job->nrects >= PD_MAXRECTS)
+    return &err_toomany;
+  if (box == NULL || m == NULL || pos == NULL)
+    return &err_cannot;
+  rr = &job->rects[job->nrects++];
+  rr->id = (int32_t)r->r[0];
+  memcpy(rr->box, box, 16);
+  memcpy(rr->matrix, m, 16);
+  memcpy(rr->pos, pos, 8);
+  rr->bg = (uint32_t)r->r[4];
+  return NULL;
+}
+
+static _kernel_oserror *draw_page(pd_job_t *job, _kernel_swi_regs *r)
+{
+  uint32_t   copies = (uint32_t)r->r[0] & 0xFFFFFFu;
+  pd_page_t *pg;
+
+  if (job->in_page)
+    return &err_inpage;
+  if (copies == 0) {
+    job->nrects = 0;
+    r->r[0] = 0;
+    return NULL;
+  }
+  if (job->illustration && job->npages >= 1)
+    return &err_notonepage;
+  if ((pg = pdf_new_page(job)) == NULL)
+    return &err_nomem;
+  if (r->r[3] != 0) {
+    const char *l = (const char *)(uintptr_t)r->r[3];
+    unsigned    n = 0;
+
+    while (n < sizeof pg->label - 1 && l[n] > 32 && l[n] < 127) {
+      pg->label[n] = l[n];
+      n++;
+    }
+    pg->label[n] = 0;
+  }
+  if (copies > job->copies)
+    job->copies = copies;
+  job->in_page = true;
+  job->nextrect = 0;
+  job->plotting = false;
+  return next_rectangle(job, r);
+}
+
+/* --- ending a job: the PDF ----------------------------------------------------------- */
+
+typedef struct {
+  uint32_t handle;
+} out_t;
+
+static _kernel_oserror *write_handle(void *ctx, const void *p, size_t n)
+{
+  out_t *o = ctx;
+
+  while (n != 0) {
+    size_t chunk = n > (1u << 20) ? (1u << 20) : n;
+    _kernel_oserror *e = _swix(OS_GBPB, _INR(0, 3), 2L, (long)o->handle, (long)(uintptr_t)p,
+                               (long)chunk);
+    if (e != NULL)
+      return e;
+    p = (const uint8_t *)p + chunk;
+    n -= chunk;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *end_job(pd_job_t *job)
+{
+  out_t            o = { job->handle };
+  _kernel_oserror *e;
+  char             opts[64];
+
+  if (job->in_page)
+    return &err_inpage;
+  if (job->illustration && job->npages != 1)
+    return &err_notonepage;
+  sel_t *s = my_sel();
+  if (s != NULL)
+    s->busy++;
+  e = pdf_write_document(job, write_handle, &o);
+  if (s != NULL)
+    s->busy--;
+  if (e != NULL)
+    return e;
+  /* a spool job is told the copies and the page count; any other file
+   * says it is not one, and that is fine */
+  snprintf(opts, sizeof opts, "copies=%u\npdriver-pages=%u\n",
+           (unsigned)(job->copies != 0 ? job->copies : 1), job->npages);
+  (void)_swix(PrintSpool_SetJobOptions, _INR(0, 3), 0L, (long)job->handle, opts,
+              job->title[0] ? (long)(uintptr_t)job->title : 0L);
+  return NULL;
+}
+
+/* --- SelectJob ------------------------------------------------------------------------- */
+
+static _kernel_oserror *select_job(_kernel_swi_regs *r, bool illustration)
+{
+  uint32_t  handle = (uint32_t)r->r[0];
+  sel_t    *s = sel_for(handle != 0);
+  pd_job_t *old = s != NULL ? s->job : NULL, *job;
+
+  r->r[0] = old != NULL ? old->handle : 0;
+  if (handle == 0) {
+    if (s != NULL) {
+      s->job = NULL;
+      if (s->busy == 0)
+        s->thread = 0;
+    }
+    recount();
+    return NULL;
+  }
+  if (s == NULL)
+    return &err_nomem;
+  if ((job = find_job(handle)) == NULL) {
+    const char *title = (const char *)(uintptr_t)r->r[1];
+    unsigned    n = 0;
+
+    if ((job = calloc(1, sizeof *job)) == NULL)
+      return &err_nomem;
+    job->handle = handle;
+    job->illustration = illustration;
+    while (title != NULL && n < sizeof job->title - 1 && title[n] >= 32 && title[n] < 127) {
+      job->title[n] = title[n];
+      n++;
+    }
+    job->title[n] = 0;
+    job->features = set_features;
+    job->xres = set_xres;
+    job->yres = set_yres;
+    memcpy(job->page, set_page, sizeof job->page);
+    job->g.fg_rgb = 0;                             /* black ink */
+    job->g.bg_rgb = 0xFFFFFF00u;
+    job->g.charw = 16;
+    job->g.charh = 32;
+    {
+      /* the system font's size, as the screen has it (VDU 5 text) */
+      long v[3] = { 162, 163, -1 }, out[2] = { 0, 0 };
+
+      s->busy++;
+      if (_swix(OS_ReadVduVariables, _INR(0, 1), (long)(uintptr_t)v, (long)(uintptr_t)out) == NULL &&
+          out[0] > 0 && out[1] > 0) {
+        long xe = 1, ye = 1;
+
+        (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 4L, &xe);
+        (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 5L, &ye);
+        job->g.charw = (int32_t)(out[0] << xe);
+        job->g.charh = (int32_t)(out[1] << ye);
+      }
+      s->busy--;
+    }
+    job->next = jobs;
+    jobs = job;
+  }
+  s->job = job;
+  recount();
+  return NULL;
+}
+
+/* --- MiscOp: the font lists, and the PDumpers -------------------------------------------- */
+
+static _kernel_oserror *misc_op(_kernel_swi_regs *r, uint32_t type)
+{
+  uint32_t reason = (uint32_t)r->r[0];
+
+  if (type == PDRIVER_TYPE_DP) {
+    if (reason == 0x80000000u) {                   /* PDumperMiscOp_AddPDumper */
+      unsigned i;
+
+      for (i = 0; i < npdumpers; i++)
+        if (pdumpers[i].number == (uint32_t)r->r[1])
+          break;
+      if (i == npdumpers) {
+        if (npdumpers == MAXPDUMPERS)
+          return &err_toomany;
+        npdumpers++;
+      }
+      pdumpers[i].number = (uint32_t)r->r[1];
+      pdumpers[i].version = (uint32_t)r->r[2];
+      pdumpers[i].workspace = r->r[3];
+      pdumpers[i].branch = r->r[4];
+      pdumpers[i].reasons = (uint32_t)r->r[5];
+      pdumpers[i].strips = (uint32_t)r->r[6];
+      return NULL;
+    }
+    if (reason == 0x80000001u) {                   /* RemovePDumper */
+      for (unsigned i = 0; i < npdumpers; i++)
+        if (pdumpers[i].number == (uint32_t)r->r[1]) {
+          pdumpers[i] = pdumpers[--npdumpers];
+          break;
+        }
+      return NULL;
+    }
+    return &err_badmiscop;
+  }
+  if (type != PDRIVER_TYPE_PDF)
+    return &err_cannot;
+  switch (reason) {
+    case 0:                                        /* AddFont: noted, nothing to map */
+    case 1:                                        /* RemoveFonts */
+      return NULL;
+    case 2:                                        /* ListFonts: none */
+      if (r->r[1] == 0)
+        r->r[2] = 0;
+      r->r[3] = 0;
+      return NULL;
+    case 0x80000100u:                              /* ours: the PDumpers, R1 index */
+      if ((uint32_t)r->r[1] >= npdumpers) {
+        r->r[1] = (uint64_t)-1;
+        return NULL;
+      }
+      {
+        pdumper_t *p = &pdumpers[r->r[1]];
+
+        r->r[1] = r->r[1] + 1;
+        r->r[2] = p->number;
+        r->r[3] = p->workspace;
+        r->r[4] = p->branch;
+        r->r[5] = p->reasons;
+        r->r[6] = p->strips;
+        r->r[7] = p->version;
+      }
+      return NULL;
+    default:
+      return &err_badmiscop;
+  }
+}
+
+/* --- the SWIs ---------------------------------------------------------------------------- */
+
+static _kernel_oserror *job_ok(pd_job_t *job)
+{
+  if (job == NULL)
+    return &err_nojob;
+  if (job->has_error)
+    return &job->error;
+  return NULL;
+}
+
+_kernel_oserror *pd_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  _kernel_oserror *e = NULL;
+  pd_job_t        *job;
+
+  (void)pw;
+  /* PDriver_FontSWI: the Font Manager asking; quick, and without the lock
+   * when this thread is not printing */
+  if (swi_offset == 7) {
+    bool taken = false;
+
+    if ((job = pd_drawing_job()) == NULL)
+      return NULL;
+    mtx_lock(&lock);
+    e = font_intercept(job, (uint64_t *)r->r, &taken);
+    mtx_unlock(&lock);
+    if (taken)
+      r->r[8] = 0;
+    return e;
+  }
+  if (swi_offset == 29) {                          /* PDriver_JPEGSWI */
+    if ((job = pd_drawing_job()) == NULL)
+      return NULL;
+    mtx_lock(&lock);
+    e = jpeg_intercept(job, (uint64_t *)r->r);
+    mtx_unlock(&lock);
+    return e;
+  }
+
+  mtx_lock(&lock);
+  job = current_job();
+  switch (swi_offset) {
+    case 0: {                                      /* Info */
+      static char name[32];
+      bool        j = job != NULL;
+
+      r->r[0] = (PDRIVER_TYPE_PDF << 16) | PDRIVER_VERSION;
+      r->r[1] = j ? job->xres : set_xres;
+      r->r[2] = j ? job->yres : set_yres;
+      r->r[3] = j ? job->features : set_features;
+      snprintf(name, sizeof name, "%s", set_name);
+      r->r[4] = (uint64_t)(uintptr_t)name;
+      r->r[5] = r->r[1];
+      r->r[6] = r->r[2];
+      r->r[7] = set_printer;
+      break;
+    }
+    case 1:                                        /* SetInfo */
+      if (r->r[1] > 0) set_xres = (uint32_t)r->r[1];
+      if (r->r[2] > 0) set_yres = (uint32_t)r->r[2];
+      set_features = (set_features & ~1u) | ((uint32_t)r->r[3] & 1u);
+      if (r->r[4] != 0)
+        snprintf(set_name, sizeof set_name, "%s", (const char *)(uintptr_t)r->r[4]);
+      set_printer = (uint32_t)r->r[7];
+      break;
+    case 2: {                                      /* CheckFeatures */
+      uint32_t mask = (uint32_t)r->r[0], want = (uint32_t)r->r[1];
+      uint32_t have = job != NULL ? job->features : set_features;
+
+      if ((have & mask) != (want & mask))
+        e = &err_features;
+      break;
+    }
+    case 3: {                                      /* PageSize */
+      const int32_t *p = job != NULL ? job->page : set_page;
+
+      for (int i = 0; i < 6; i++)
+        r->r[1 + i] = (uint32_t)p[i];
+      break;
+    }
+    case 4:                                        /* SetPageSize */
+      for (int i = 0; i < 6; i++)
+        set_page[i] = (int32_t)r->r[1 + i];
+      break;
+    case 5:                                        /* SelectJob */
+      e = select_job(r, false);
+      break;
+    case 19:                                       /* SelectIllustration */
+      e = select_job(r, true);
+      break;
+    case 6:                                        /* CurrentJob */
+      r->r[0] = job != NULL ? job->handle : 0;
+      break;
+    case 8:                                        /* EndJob */
+    case 9: {                                      /* AbortJob */
+      pd_job_t *j = find_job((uint32_t)r->r[0]);
+
+      if (j == NULL) {
+        e = &err_nosuchjob;
+        break;
+      }
+      if (swi_offset == 8) {
+        if (j->has_error) {
+          e = &j->error;
+          break;
+        }
+        e = end_job(j);
+        if (e == &err_inpage)
+          break;
+      }
+      free_job(j);
+      break;
+    }
+    case 10:                                       /* Reset */
+      while (jobs != NULL)
+        free_job(jobs);
+      break;
+    case 11:                                       /* GiveRectangle */
+      if ((e = job_ok(job)) == NULL)
+        e = give_rectangle(job, r);
+      break;
+    case 12:                                       /* DrawPage */
+      if ((e = job_ok(job)) == NULL)
+        e = draw_page(job, r);
+      break;
+    case 13:                                       /* GetRectangle */
+      if ((e = job_ok(job)) == NULL)
+        e = job->in_page ? next_rectangle(job, r) : &err_nopage;
+      break;
+    case 14:                                       /* CancelJob */
+    case 18: {                                     /* CancelJobWithError */
+      pd_job_t *j = find_job((uint32_t)r->r[0]);
+
+      if (j == NULL) {
+        e = &err_nosuchjob;
+        break;
+      }
+      if (swi_offset == 18 && r->r[1] != 0)
+        memcpy(&j->error, (const void *)(uintptr_t)r->r[1], sizeof j->error);
+      else
+        j->error = err_cancelled;
+      j->has_error = true;
+      break;
+    }
+    case 15:                                       /* ScreenDump */
+    case 20:                                       /* InsertIllustration */
+    case 17:                                       /* SetPrinter */
+      e = &err_cannot;
+      break;
+    case 16: {                                     /* EnumerateJobs */
+      pd_job_t *j = jobs;
+
+      if (r->r[0] != 0) {
+        j = find_job((uint32_t)r->r[0]);
+        j = j != NULL ? j->next : NULL;
+      }
+      r->r[0] = j != NULL ? j->handle : 0;
+      break;
+    }
+    case 21:                                       /* DeclareFont: noted */
+      if (job != NULL && job->in_page)
+        e = &err_inpage;
+      else if (job != NULL)
+        job->declared++;
+      break;
+    case 22:                                       /* DeclareDriver */
+    case 23:                                       /* RemoveDriver */
+      /* one driver here; a declaration is accepted and changes nothing */
+      break;
+    case 24:                                       /* SelectDriver */
+      if ((int64_t)(int32_t)r->r[0] == -1 || (uint32_t)r->r[0] == PDRIVER_TYPE_PDF)
+        r->r[0] = PDRIVER_TYPE_PDF;
+      else
+        e = &err_cannot;
+      break;
+    case 25:                                       /* EnumerateDrivers: R0 0 or the last */
+      r->r[0] = r->r[0] == 0 ? 1 : 0;
+      r->r[1] = PDRIVER_TYPE_PDF;
+      break;
+    case 26:                                       /* MiscOp */
+      e = misc_op(r, PDRIVER_TYPE_PDF);
+      break;
+    case 27:                                       /* MiscOpForDriver */
+      e = misc_op(r, (uint32_t)r->r[8]);
+      break;
+    case 28:                                       /* SetDriver: nothing to set */
+      break;
+    default:
+      e = &err_cannot;
+      break;
+  }
+  mtx_unlock(&lock);
+  return e;
+}
+
+/* --- the vectors ------------------------------------------------------------------------ */
+
+/* 1 passes the call on, 0 claims it. */
+int pd_wrch(_kernel_swi_regs *r, void *pw)
+{
+  pd_job_t *job;
+
+  (void)pw;
+  if ((job = pd_drawing_job()) == NULL)
+    return 1;
+  mtx_lock(&lock);
+  vdu_byte(job, (unsigned)r->r[0]);
+  mtx_unlock(&lock);
+  return 0;
+}
+
+int pd_vduv(_kernel_swi_regs *r, void *pw)
+{
+  pd_job_t *job;
+  int       pass = 1;
+
+  (void)pw;
+  if ((job = pd_drawing_job()) == NULL)
+    return 1;
+  mtx_lock(&lock);
+  switch ((unsigned)r->r[9]) {
+    case SWI_OS_Plot:
+      vdu_plot(job, (unsigned)r->r[0], (int32_t)r->r[1], (int32_t)r->r[2]);
+      pass = 0;
+      break;
+    case SWI_OS_SetColour: {
+      uint32_t flags = (uint32_t)r->r[0];
+
+      if (flags & (1u << 6))                       /* reading: the screen's */
+        break;
+      pass = 0;
+      if (flags & ((1u << 7) | (1u << 5)))         /* text colour, or a pattern */
+        break;
+      {
+        long log2bpp = 5;
+        uint32_t c = (uint32_t)r->r[1], rgb;
+
+        pd_busy(true);
+        (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 9L, &log2bpp);
+        if (log2bpp == 5)
+          rgb = (c & 0xFFFFFFu) << 8;              /* &00BBGGRR */
+        else if (log2bpp == 4)
+          rgb = ((((c >> 10) & 31u) * 255u / 31u) << 24) | ((((c >> 5) & 31u) * 255u / 31u) << 16) |
+                (((c & 31u) * 255u / 31u) << 8);
+        else {
+          long phys = 0;
+
+          if (_swix(ColourTrans_ConvertDeviceColour, _IN(0) | _IN(3) | _OUT(3), -1L, (long)c,
+                    &phys) != NULL)
+            phys = 0;
+          rgb = (uint32_t)phys;
+        }
+        pd_busy(false);
+        vdu_set_colour(job, (flags & (1u << 4)) != 0, rgb, flags & 15u);
+      }
+      break;
+    }
+    case SWI_OS_SpriteOp: {
+      uint32_t reason = (uint32_t)r->r[0] & 0xFFu;
+      bool     taken = false;
+
+      if (reason == 60 || reason == 61) {
+        /* output to a sprite (R2 not 0) or back to the screen: the
+         * driver lets go of the thread meanwhile, as 5.30's does */
+        break;
+      }
+      (void)sprite_intercept(job, (uint64_t *)r->r, &taken);
+      pass = taken ? 0 : 1;
+      break;
+    }
+    default:
+      break;
+  }
+  mtx_unlock(&lock);
+  return pass;
+}
+
+int pd_drawv(_kernel_swi_regs *r, void *pw)
+{
+  pd_job_t *job;
+  bool      taken = false;
+
+  (void)pw;
+  if ((job = pd_drawing_job()) == NULL)
+    return 1;
+  mtx_lock(&lock);
+  (void)draw_intercept(job, (uint64_t *)r->r, (unsigned)r->r[8], &taken);
+  mtx_unlock(&lock);
+  if (taken)
+    r->r[0] = 0;
+  return taken ? 0 : 1;
+}
+
+/* ColourTrans calls ColourV with R8 the reason while a printer driver is
+ * active (Video.Render.Colours, Service_Print); a claimant that answers
+ * sets R8 to -1 (ours: the vector cannot say it was claimed). */
+int pd_colourv(_kernel_swi_regs *r, void *pw)
+{
+  pd_job_t *job;
+  unsigned  reason = (unsigned)r->r[8];
+
+  (void)pw;
+  if (reason != CT_SET_GCOL && reason != CT_SET_OPP_GCOL)
+    return 1;
+  if ((job = pd_drawing_job()) == NULL)
+    return 1;
+  mtx_lock(&lock);
+  {
+    uint32_t rgb = (uint32_t)r->r[0], flags = (uint32_t)r->r[3];
+
+    if (reason == CT_SET_OPP_GCOL)
+      rgb ^= 0xFFFFFF00u;
+    vdu_set_colour(job, (flags & (1u << 7)) != 0, rgb, (unsigned)r->r[4]);
+  }
+  mtx_unlock(&lock);
+  r->r[0] = 0;
+  r->r[8] = (uint64_t)-1;
+  return 0;
+}
+
+/* --- the module ----------------------------------------------------------------------- */
+
+void pd_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service == Service_WimpReportError)
+    wimp_error = (int)r->r[0];
+}
+
+_kernel_oserror *pd_starting(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  /* drivers and PDumpers declare themselves now (s.PDriver: callback) */
+  (void)_swix(OS_ServiceCall, _IN(1), (long)Service_PDriverStarting);
+  return NULL;
+}
+
+_kernel_oserror *pd_init(const char *tail, int podule_base, void *pw)
+{
+  (void)tail;
+  (void)podule_base;
+  private_word = pw;
+  mtx_init(&lock, mtx_recursive);
+  (void)_swix(OS_AddCallBack, _INR(0, 1), pd_starting_entry, pw);
+  return NULL;
+}
+
+_kernel_oserror *pd_final(int fatal, int podule_base, void *pw)
+{
+  (void)fatal;
+  (void)podule_base;
+  (void)_swix(OS_RemoveCallBack, _INR(0, 1), pd_starting_entry, pw);
+  mtx_lock(&lock);
+  while (jobs != NULL)
+    free_job(jobs);
+  intercept(false);
+  mtx_unlock(&lock);
+  return NULL;
+}
+
+/* *PDriverInfo: what the driver has, for the serial log and people */
+_kernel_oserror *pd_command(const char *arg, int argc, int number, void *pw)
+{
+  (void)arg;
+  (void)argc;
+  (void)pw;
+  if (number != 0)
+    return NULL;
+  mtx_lock(&lock);
+  printf("PDriver: PDF driver (type %u) %u x %u dpi, page %d x %d (1/72000 in)\n",
+         PDRIVER_TYPE_PDF, (unsigned)set_xres, (unsigned)set_yres, (int)set_page[0], (int)set_page[1]);
+  for (pd_job_t *j = jobs; j != NULL; j = j->next)
+    printf("  job %u \"%s\": %u page(s), %u image(s)%s\n", (unsigned)j->handle, j->title,
+           j->npages, j->nimages, j->has_error ? ", stopped by an error" : "");
+  printf("  %u thread(s) printing; %u PDumper(s) registered\n", selected, npdumpers);
+  mtx_unlock(&lock);
+  return NULL;
+}
