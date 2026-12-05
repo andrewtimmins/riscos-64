@@ -18,6 +18,7 @@
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS     := ../../../Tools
 BIN       := $(TOOLS)/work/bin
@@ -25,7 +26,7 @@ KERNELLIB := ../../Lib/KernelLib
 WORK      := work
 OBJ       := $(WORK)/o
 SOURCES   := module fs testpage
-OBJECTS   := $(OBJ)/PrintSpoolHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
+OBJECTS   := $(OBJ)/PrintSpoolHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 HEADERS   := $(OBJ)/PrintSpoolHdr.h $(OBJ)/spool.h $(OBJ)/printspool.h
 
 CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
@@ -71,6 +72,27 @@ $(WORK)/PrintSpool.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 
 $(WORK)/PrintSpool: $(WORK)/PrintSpool.elf | tools
 	$(BIN)/modlink -o $@ $<
+
+# !Printers (Sources.Desktop.Printers), the queue's desktop face, carried
+# in ResourceFS as Resources:$.Apps.!Printers and offered to every desktop
+# (*Desktop_Printers), as the Notify module carries !Notify.
+PRINTERS := ../../Desktop/Printers
+PAPP     := $(PRINTERS)/work/!Printers
+
+$(PAPP)/!RunImage,e1f $(PAPP)/Templates,fec $(PAPP)/Messages,fff $(PAPP)/!Sprites,ff9 \
+$(PAPP)/!Boot,feb $(PAPP)/!Run,feb $(PAPP)/!Help,fff &: FORCE
+	@$(MAKE) -s -C $(PRINTERS)
+
+RES_NAME  := PrintSpool
+RES_FILES :=
+RES_EXTRA := $(PAPP)/!RunImage,e1f Apps.!Printers.!RunImage \
+             $(PAPP)/Templates,fec Apps.!Printers.Templates \
+             $(PAPP)/Messages,fff Apps.!Printers.Messages \
+             $(PAPP)/!Sprites,ff9 Apps.!Printers.!Sprites \
+             $(PAPP)/!Boot,feb Apps.!Printers.!Boot \
+             $(PAPP)/!Run,feb Apps.!Printers.!Run \
+             $(PAPP)/!Help,fff Apps.!Printers.!Help
+include $(TOOLS)/mk/resources.mk
 
 -include $(wildcard $(OBJ)/*.d)
 
