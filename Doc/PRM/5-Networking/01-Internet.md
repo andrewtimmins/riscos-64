@@ -55,6 +55,9 @@ flowchart LR
   - `wl0`: Wi-Fi;
   - `wg0` to `wg3`: WireGuard.
 - The loopback interface is `lo0`, 127.0.0.1.
+- **DCI 4 is changed:** there is no MbufManager. Packets cross as
+  `dci_buf_t` chains and are always copied, and the receive handler is
+  a C function. See [Programmer notes](09-Programmer-Notes.md#dci-4-drivers-changed).
 - The module claims IP (&0800), ARP (&0806) and IPv6 frames through
   each driver's Filter SWI.
 - `*IfConfig` and the `SIOC*` ioctls set addresses. Setting them needs
