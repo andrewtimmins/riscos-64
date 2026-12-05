@@ -32,7 +32,7 @@ FTSRC   := $(addprefix $(FT)/src/,base/ftbase.c base/ftinit.c base/ftdebug.c bas
 FTFLAGS := -DFT2_BUILD_LIBRARY '-DFT_CONFIG_MODULES_H=<ftmodule.h>' '-DFT_CONFIG_OPTIONS_H=<ftoption.h>' -I$(abspath ../ft) -I$(abspath $(FT)/include)
 SOURCES := $(addprefix ../c/,$(PORTABLE)) c/hostnet
 
-.PHONY: all test fuzz clean prdefs
+.PHONY: all test fuzz clean prdefs pdumpers
 
 all: $(WORK)/np-host $(WORK)/prdefstest
 
@@ -44,6 +44,52 @@ $(WORK)/prdefstest: ../c/prdefs c/prdefstest ../h/netprint | $(WORK)/inc/.made
 
 prdefs: $(WORK)/prdefstest
 	$(WORK)/prdefstest '$(PRINTDEFS)'
+
+# pdhost: c.pdumper (the older-printer back end) on this computer with RISC
+# OS 5.30's own PDumper modules run by the translator's ARM interpreter
+# (Programmer.Translator c.arm) and our PDumperSupport (Printing.PDumperSpt)
+# built here; the SWIs are c/pdhost's.  "gmake pdumpers" prints
+# files/oldprinter.pdf through an HP LaserJet 4 (PDumperLJ, PCL) and an
+# Epson FX-80 (PDumperDM, ESC/P), an HP DeskJet 850C in colour (PCL
+# planes) and an Epson Stylus Colour (PDumperE2, ESC/P2) to work/*.prn,
+# and prncheck decodes each to work/*.png and checks its resolution.  The PDumpers are not in the tree: PDUMPERS is a 5.30
+# !Printers.PDumpers (HardDisc4).
+TRANSLATOR := ../../../Programmer/Translator
+PDUMPSPT   := ../../../Printing/PDumperSpt
+PDUMPERS   ?= /projects/riscos-64/Reference/HardDisc4-5.30/HardDisc4/Printing/!Printers/PDumpers
+PDSOURCES  := c/pdhost ../c/pdumper ../c/prdefs ../c/pdf ../c/render $(TRANSLATOR)/c/arm $(PDUMPSPT)/c/pdspt \
+              $(PDUMPSPT)/c/module
+# 5.30's PDumpers are squeezed: the translator's unsqueeze (c.mod32,
+# from SQ_NIBS_LONG to the end of unsqueeze), lifted out as it is.
+$(WORK)/inc/unsqueeze.c: $(TRANSLATOR)/c/mod32 | $(WORK)/inc/.made
+	sed -n '/^#define SQ_NIBS_LONG/,/^  return o == out;/p' $< > $@
+	echo '}' >> $@
+	grep -q 'static bool unsqueeze' $@
+
+$(WORK)/pdhost: $(PDSOURCES) ../h/netprint ../h/npmod $(wildcard pdshim/*) $(WORK)/libft.a $(WORK)/inc/unsqueeze.c | $(WORK)/inc/.made
+	ln -sf $(abspath $(TRANSLATOR)/h/arm) $(WORK)/inc/arm.h
+	ln -sf $(abspath $(PDUMPSPT)/h/pdspt) $(WORK)/inc/pdspt.h
+	ln -sf $(abspath ../h/npmod) $(WORK)/inc/npmod.h
+	$(HOSTCC) $(CFLAGS) -no-pie -fno-pie -iquote pdshim -DZ_SOLO -o $@ $(foreach s,$(PDSOURCES),-x c $(s)) \
+	  -x c $(ZSRC) -x none $(WORK)/libft.a
+
+pdumpers: $(WORK)/pdhost
+	$(WORK)/pdhost '$(PDUMPERS)' $(PDUMPSPT)/Resources/Palettes '$(PRINTDEFS)/HP/LasJet-4,fc6' 2 files/oldprinter.pdf \
+	  $(WORK)/lj4.prn iso_a4_210x297mm
+	python3 -I prncheck $(WORK)/lj4.prn $(WORK)/lj4.png | tee $(WORK)/lj4.txt
+	grep -q 'PCL: 300 dpi, raster width 2344 px' $(WORK)/lj4.txt
+	$(WORK)/pdhost '$(PDUMPERS)' $(PDUMPSPT)/Resources/Palettes '$(PRINTDEFS)/Epson/FX-80,fc6' 0 files/oldprinter.pdf \
+	  $(WORK)/fx80.prn iso_a4_210x297mm
+	python3 -I prncheck $(WORK)/fx80.prn $(WORK)/fx80.png | tee $(WORK)/fx80.txt
+	grep -q 'ESC/P: 60 x 72 dpi' $(WORK)/fx80.txt
+	$(WORK)/pdhost '$(PDUMPERS)' $(PDUMPSPT)/Resources/Palettes '$(PRINTDEFS)/HP/DJ850C,fc6' 0 files/oldprinter.pdf \
+	  $(WORK)/dj850c.prn iso_a4_210x297mm
+	python3 -I prncheck $(WORK)/dj850c.prn $(WORK)/dj850c.png | tee $(WORK)/dj850c.txt
+	grep -q 'PCL: 300 dpi, raster width 2344 px, .* 4 planes' $(WORK)/dj850c.txt
+	$(WORK)/pdhost '$(PDUMPERS)' $(PDUMPSPT)/Resources/Palettes '$(PRINTDEFS)/Epson/Stylus-Col,fc6' 2 files/oldprinter.pdf \
+	  $(WORK)/stylus.prn iso_a4_210x297mm
+	python3 -I prncheck $(WORK)/stylus.prn $(WORK)/stylus.png | tee $(WORK)/stylus.txt
+	grep -q 'ESC/P2: 360 x 360 dpi' $(WORK)/stylus.txt
 
 $(WORK)/inc/.made:
 	@mkdir -p $(WORK)/inc
