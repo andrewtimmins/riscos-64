@@ -1,0 +1,542 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* pipeline.c: h.pipeline.  The phone's picture from packet to screen,
+ * built for latency (Andy, 05/12/2026: "seconds upon seconds of lag":
+ * the reader, the decoder, the colour conversion and the plot were one
+ * after another, the plot holding a lock the conversion wanted, so the
+ * stream backed up in ADB, TCP and the phone, and what was shown was
+ * seconds old):
+ *   - the reader (c.main's phone thread) only reads ADB and queues each
+ *     packet here, so that the stream is taken as fast as it comes;
+ *   - a decoder thread decodes every packet in order (each frame needs
+ *     the ones before it; VideoDecode takes about 3 ms a frame);
+ *   - only the newest decoded frame becomes a picture, and only when no
+ *     newer packet is waiting (or a tenth of a second has gone by without
+ *     one), made at the size the window shows it, so the plot is not
+ *     scaled; the frame's rows are copied out of VideoDecode's uncached
+ *     buffer whole, then converted from cached memory;
+ *   - three pictures: the one being made, the newest made, and the one
+ *     on the screen, so that neither side waits for the other and nothing
+ *     older than the newest is ever shown;
+ *   - a queue that has fallen behind is dropped up to the next key frame,
+ *     and one that is full is dropped whole and waits for one.
+ * Each stage is timed; pipe_report gives the counts and the times. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "kernel.h"
+#include "osthread.h"
+#include "swis.h"
+
+#include "decode.h"
+#include "pipeline.h"
+
+#define QMAX        240                        /* packets: eight seconds at 30 a second */
+#define QBYTES      (8u * 1024u * 1024u)
+#define BEHIND_US   100000u                    /* the oldest queued this old: drop to a key frame */
+#define STALE_US    100000u                    /* a picture made at least this often */
+#define ROW_MAX     4096u
+#define REPORT_US   5000000u
+
+typedef struct {
+  uint8_t *data;
+  size_t   len;
+  uint64_t pts, arrived;
+  bool     key;
+} packet_t;
+
+typedef struct {
+  uint8_t  *area;                              /* sprite area: one 32 bit sprite */
+  uint32_t *pixels;
+  unsigned  w, h;
+  int       xeig, yeig;
+  uint64_t  pts, arrived, made;
+  bool      shown;
+} picture_t;
+
+typedef struct {
+  unsigned in, decoded, made, skipped, drawn, dropped, qmax;
+  uint64_t wait_sum, wait_max, dec_sum, dec_max, make_sum, make_max, plot_sum, plot_max;
+  uint64_t screen_sum, screen_max, lag_sum, lag_max;
+} stats_t;
+
+static osmutex_t         qlock = OSMUTEX_INIT;
+static oscond_t          qcond = OSCOND_INIT;
+static packet_t          queue[QMAX];
+static unsigned          qhead, qlen;
+static size_t            qbytes;
+static bool              need_key;
+static uint8_t          *config;
+static size_t            config_len;
+static int64_t           base;                 /* the least (arrived - pts) seen */
+static bool              have_base;
+
+static decoder_t        *dec;
+static osthread_t        thread;
+static volatile bool     stopping, started;
+static volatile uint32_t *word;
+static uint32_t          word_bit;
+static int32_t           task;
+
+static osmutex_t         plock = OSMUTEX_INIT;   /* the three pictures' roles */
+static picture_t         pics[3];
+static int               back = 0, ready = 1, front = 2;
+static bool              ready_new;
+
+static volatile unsigned target_w, target_h;
+static volatile int      target_xeig = 1, target_yeig = 1;
+
+/* The decoder thread's own. */
+static uint64_t          cur_pts, cur_arrived, made_us, last_made;
+static unsigned          xmap[ROW_MAX];
+static unsigned          xmap_w, xmap_tw;
+static uint8_t           yrow[ROW_MAX], uvrow[ROW_MAX];
+static int16_t           ys[ROW_MAX], us[ROW_MAX], vs[ROW_MAX];
+
+static osmutex_t         slock = OSMUTEX_INIT;
+static stats_t           st;
+static uint64_t          st_since;
+
+uint64_t pipe_now_us(void)
+{
+  struct timespec ts;
+
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static void most(uint64_t *sum, uint64_t *max, uint64_t v)
+{
+  *sum += v;
+  if (v > *max)
+    *max = v;
+}
+
+/* --- the queue (the reader's side) ------------------------------------------------------- */
+
+static void drop_queued(void)
+{
+  while (qlen > 0) {
+    free(queue[qhead].data);
+    qhead = (qhead + 1) % QMAX;
+    qlen--;
+    st.dropped++;
+  }
+  qbytes = 0;
+}
+
+void pipe_packet(const uint8_t *data, size_t len, bool is_config, bool key, uint64_t pts)
+{
+  packet_t p;
+  uint64_t now = pipe_now_us();
+
+  if (is_config) {
+    uint8_t *c = malloc(len);
+    if (c != NULL)
+      memcpy(c, data, len);
+    osmutex_lock(&qlock);
+    free(config);
+    config = c;
+    config_len = c != NULL ? len : 0;
+    osmutex_unlock(&qlock);
+    return;
+  }
+  osmutex_lock(&qlock);
+  p.len = len + (key ? config_len : 0);
+  p.data = malloc(p.len);
+  if (p.data == NULL) {
+    osmutex_unlock(&qlock);
+    return;
+  }
+  if (key && config_len != 0)
+    memcpy(p.data, config, config_len);
+  memcpy(p.data + (key ? config_len : 0), data, len);
+  p.pts = pts;
+  p.arrived = now;
+  p.key = key;
+  if (!have_base || (int64_t)(now - pts) < base) {
+    base = (int64_t)(now - pts);
+    have_base = true;
+  }
+  osmutex_lock(&slock);
+  st.in++;
+  /* A key frame needs nothing before it: what is still queued is old. */
+  if (key && qlen > 0 && now - queue[qhead].arrived >= BEHIND_US)
+    drop_queued();
+  /* Full: everything goes, and nothing until a key frame. */
+  if (qlen == QMAX || qbytes + p.len > QBYTES) {
+    drop_queued();
+    need_key = true;
+  }
+  if (need_key && !key) {
+    st.dropped++;
+    osmutex_unlock(&slock);
+    osmutex_unlock(&qlock);
+    free(p.data);
+    return;
+  }
+  need_key = false;
+  queue[(qhead + qlen) % QMAX] = p;
+  qlen++;
+  qbytes += p.len;
+  if (qlen > st.qmax)
+    st.qmax = qlen;
+  osmutex_unlock(&slock);
+  oscond_signal(&qcond);
+  osmutex_unlock(&qlock);
+}
+
+/* --- pictures (the decoder thread's side) ------------------------------------------------- */
+
+/* A picture's sprite area for w x h, its pixels the screen's size at
+ * its eigen factors (the mode word's dots per inch, PRM 5a-120). */
+static bool size_picture(picture_t *p, unsigned w, unsigned h, int xeig, int yeig)
+{
+  size_t   bytes = 16 + 44 + (size_t)w * h * 4;
+  int32_t *s;
+
+  if (p->area != NULL && p->w == w && p->h == h && p->xeig == xeig && p->yeig == yeig)
+    return true;
+  free(p->area);
+  p->area = malloc(bytes);
+  if (p->area == NULL) {
+    p->w = p->h = 0;
+    p->pixels = NULL;
+    return false;
+  }
+  s = (int32_t *)p->area;
+  s[0] = (int32_t)bytes;
+  s[1] = 1;
+  s[2] = 16;
+  s[3] = (int32_t)bytes;
+  s = (int32_t *)(p->area + 16);
+  s[0] = (int32_t)(44 + w * h * 4);
+  memset(&s[1], 0, 12);
+  memcpy(&s[1], "phone", 5);
+  s[4] = (int32_t)w - 1;                       /* words - 1 */
+  s[5] = (int32_t)h - 1;
+  s[6] = 0;
+  s[7] = 31;
+  s[8] = 44;
+  s[9] = 44;                                   /* no mask */
+  s[10] = (int32_t)((6u << 27) | ((unsigned)(180 >> yeig) << 14) | ((unsigned)(180 >> xeig) << 1) | 1u);
+  p->pixels = (uint32_t *)(p->area + 16 + 44);
+  p->w = w;
+  p->h = h;
+  p->xeig = xeig;
+  p->yeig = yeig;
+  return true;
+}
+
+/* One row of samples to pixels (BT.601, video range), written so that
+ * the compiler does it eight at a time with NEON. */
+#pragma GCC push_options
+#pragma GCC optimize("O3")
+static void convert_row(const int16_t *y, const int16_t *u, const int16_t *v, uint32_t *out, unsigned n)
+{
+  for (unsigned x = 0; x < n; x++) {
+    int c = (y[x] - 16) * 298 + 128, d = u[x] - 128, e = v[x] - 128;
+    int r = (c + 409 * e) >> 8, g = (c - 100 * d - 208 * e) >> 8, b = (c + 516 * d) >> 8;
+
+    r = r < 0 ? 0 : r > 255 ? 255 : r;
+    g = g < 0 ? 0 : g > 255 ? 255 : g;
+    b = b < 0 ? 0 : b > 255 ? 255 : b;
+    out[x] = (uint32_t)r | (uint32_t)g << 8 | (uint32_t)b << 16;
+  }
+}
+#pragma GCC pop_options
+
+/* The NV12 frame into p at tw x th, nearest sample: each source row
+ * wanted copied once out of the uncached buffer with memcpy's wide loads
+ * (a byte at a time from uncached memory was most of the old cost). */
+static void make_picture(picture_t *p, const uint8_t *nv12, unsigned w, unsigned h, unsigned stride,
+                         unsigned coded_h, unsigned tw, unsigned th)
+{
+  const uint8_t *uvbase = nv12 + (size_t)stride * coded_h;
+  unsigned       last_sy = ~0u, last_cy = ~0u;
+
+  if (xmap_w != w || xmap_tw != tw) {
+    for (unsigned x = 0; x < tw; x++)
+      xmap[x] = (unsigned)((uint64_t)x * w / tw);
+    xmap_w = w;
+    xmap_tw = tw;
+  }
+  for (unsigned y = 0; y < th; y++) {
+    unsigned sy = (unsigned)((uint64_t)y * h / th), cy = sy / 2;
+
+    if (sy != last_sy) {
+      memcpy(yrow, nv12 + (size_t)sy * stride, w);
+      last_sy = sy;
+    }
+    if (cy != last_cy) {
+      memcpy(uvrow, uvbase + (size_t)cy * stride, w);
+      last_cy = cy;
+    }
+    for (unsigned x = 0; x < tw; x++) {
+      unsigned sx = xmap[x], cx = sx & ~1u;
+
+      ys[x] = yrow[sx];
+      us[x] = uvrow[cx];
+      vs[x] = uvrow[cx + 1];
+    }
+    convert_row(ys, us, vs, p->pixels + (size_t)y * tw, tw);
+  }
+}
+
+static void post_word(void)
+{
+  if (word == NULL)
+    return;
+  /* The word, and Pollword_NonZero posted as this tree's modules post it
+   * (TaskWindow's reader thread does the same), so that a Wimp that
+   * looks at words seldom, or not at all, still wakes the task at once. */
+  if (__atomic_fetch_or(word, word_bit, __ATOMIC_ACQ_REL) == 0 && task != 0) {
+    uint32_t b[64];
+
+    memset(b, 0, sizeof b);
+    b[0] = (uint32_t)(uintptr_t)word;
+    b[1] = word_bit;
+    (void)_swix(Wimp_SendMessage, _INR(0, 2), 13L, b, (long)task);
+  }
+}
+
+static void on_frame(void *ctx, const uint8_t *nv12, unsigned w, unsigned h, unsigned stride, unsigned coded_h)
+{
+  uint64_t   t0 = pipe_now_us(), t1;
+  unsigned   tw = target_w, th = target_h, waiting;
+  int        xe = target_xeig, ye = target_yeig;
+  picture_t *p;
+
+  (void)ctx;
+  osmutex_lock(&slock);
+  st.decoded++;
+  osmutex_unlock(&slock);
+  if (w == 0 || h == 0 || w > ROW_MAX || stride < w)
+    return;
+  osmutex_lock(&qlock);
+  waiting = qlen;
+  osmutex_unlock(&qlock);
+  /* Newer packets waiting: this frame would be old before it was shown. */
+  if (waiting > 0 && t0 - last_made < STALE_US) {
+    osmutex_lock(&slock);
+    st.skipped++;
+    osmutex_unlock(&slock);
+    return;
+  }
+  /* Made at the window's size, or the frame's own if the window is the
+   * larger (then the plot scales it up). */
+  if (tw == 0 || th == 0 || tw > w || th > h) {
+    tw = w;
+    th = h;
+  }
+  p = &pics[back];
+  if (!size_picture(p, tw, th, xe, ye))
+    return;
+  make_picture(p, nv12, w, h, stride, coded_h, tw, th);
+  t1 = pipe_now_us();
+  p->pts = cur_pts;
+  p->arrived = cur_arrived;
+  p->made = t1;
+  p->shown = false;
+  made_us += t1 - t0;
+  last_made = t1;
+  osmutex_lock(&plock);
+  {
+    int t = back;
+    back = ready;
+    ready = t;
+  }
+  ready_new = true;
+  osmutex_unlock(&plock);
+  osmutex_lock(&slock);
+  st.made++;
+  most(&st.make_sum, &st.make_max, t1 - t0);
+  osmutex_unlock(&slock);
+  post_word();
+}
+
+static void decoder_thread(void *arg)
+{
+  (void)arg;
+  while (!stopping) {
+    packet_t p;
+    uint64_t t0, t1;
+
+    osmutex_lock(&qlock);
+    while (qlen == 0 && !stopping)
+      (void)oscond_wait(&qcond, &qlock, 200000000);
+    if (stopping) {
+      osmutex_unlock(&qlock);
+      break;
+    }
+    p = queue[qhead];
+    qhead = (qhead + 1) % QMAX;
+    qlen--;
+    qbytes -= p.len;
+    osmutex_unlock(&qlock);
+
+    cur_pts = p.pts;
+    cur_arrived = p.arrived;
+    made_us = 0;
+    t0 = pipe_now_us();
+    (void)decoder_feed(dec, p.data, p.len, p.pts);
+    t1 = pipe_now_us();
+    free(p.data);
+    osmutex_lock(&slock);
+    most(&st.wait_sum, &st.wait_max, t0 - p.arrived);
+    most(&st.dec_sum, &st.dec_max, t1 - t0 - made_us);
+    osmutex_unlock(&slock);
+  }
+}
+
+bool pipe_start(volatile uint32_t *w, uint32_t bit, int32_t t, char *why, size_t why_size)
+{
+  osthread_attr_t attr = OSTHREAD_ATTR_DEFAULT;
+
+  word = w;
+  word_bit = bit;
+  task = t;
+  if ((dec = decoder_open(on_frame, NULL, why, why_size)) == NULL)
+    return false;
+  stopping = false;
+  st_since = pipe_now_us();
+  attr.name = "Mirror decoder";
+  attr.stack_size = 128 * 1024;
+  if (osthread_create(&thread, &attr, decoder_thread, NULL) != NULL) {
+    snprintf(why, why_size, "Could not start the decoder's thread");
+    decoder_close(dec);
+    dec = NULL;
+    return false;
+  }
+  started = true;
+  return true;
+}
+
+void pipe_stop(void)
+{
+  if (!started)
+    return;
+  osmutex_lock(&qlock);
+  stopping = true;
+  oscond_signal(&qcond);
+  osmutex_unlock(&qlock);
+  (void)osthread_join(&thread);
+  started = false;
+  decoder_close(dec);
+  dec = NULL;
+  osmutex_lock(&qlock);
+  drop_queued();
+  osmutex_unlock(&qlock);
+}
+
+/* --- the Wimp task's side ----------------------------------------------------------------- */
+
+void pipe_target(unsigned w, unsigned h, int xeig, int yeig)
+{
+  target_xeig = xeig;
+  target_yeig = yeig;
+  target_w = w;
+  target_h = h;
+}
+
+bool pipe_swap(void)
+{
+  bool fresh;
+
+  osmutex_lock(&plock);
+  fresh = ready_new;
+  if (fresh) {
+    int t = front;
+    front = ready;
+    ready = t;
+    ready_new = false;
+  }
+  osmutex_unlock(&plock);
+  return fresh;
+}
+
+const uint8_t *pipe_front(unsigned *w, unsigned *h)
+{
+  const picture_t *p = &pics[front];
+
+  if (p->area == NULL || p->w == 0)
+    return NULL;
+  *w = p->w;
+  *h = p->h;
+  return p->area;
+}
+
+void pipe_drawn(uint64_t plot_us)
+{
+  picture_t *p = &pics[front];
+  uint64_t   now = pipe_now_us();
+
+  if (p->area == NULL || p->shown)
+    return;
+  p->shown = true;
+  osmutex_lock(&slock);
+  st.drawn++;
+  most(&st.plot_sum, &st.plot_max, plot_us);
+  most(&st.screen_sum, &st.screen_max, now - p->arrived);
+  if (have_base) {
+    int64_t lag = (int64_t)(now - p->pts) - base;
+    most(&st.lag_sum, &st.lag_max, lag > 0 ? (uint64_t)lag : 0);
+  }
+  osmutex_unlock(&slock);
+}
+
+void pipe_report(void (*say)(const char *fmt, ...))
+{
+  uint64_t now = pipe_now_us();
+  stats_t  s;
+  unsigned depth;
+
+  if (now - st_since < REPORT_US)
+    return;
+  osmutex_lock(&slock);
+  s = st;
+  memset(&st, 0, sizeof st);
+  osmutex_unlock(&slock);
+  osmutex_lock(&qlock);
+  depth = qlen;
+  osmutex_unlock(&qlock);
+  if (s.in == 0 && s.drawn == 0) {
+    st_since = now;
+    return;
+  }
+#define AVG(sum, n) ((n) != 0 ? (unsigned)((sum) / (n) / 100u) : 0u)   /* tenths of a ms */
+  say("%u.%us: packets %u, decoded %u, made %u (skipped %u), shown %u, dropped %u; queue now %u, most %u",
+      (unsigned)((now - st_since) / 1000000u), (unsigned)((now - st_since) / 100000u % 10u), s.in, s.decoded,
+      s.made, s.skipped, s.drawn, s.dropped, depth, s.qmax);
+  say("ms avg/most: queued %u.%u/%u, decode %u.%u/%u, make %u.%u/%u, plot %u.%u/%u; arrival to screen %u.%u/%u, "
+      "lag over the quickest %u.%u/%u",
+      AVG(s.wait_sum, s.decoded ? s.decoded : 1) / 10u, AVG(s.wait_sum, s.decoded ? s.decoded : 1) % 10u,
+      (unsigned)(s.wait_max / 1000u), AVG(s.dec_sum, s.decoded) / 10u, AVG(s.dec_sum, s.decoded) % 10u,
+      (unsigned)(s.dec_max / 1000u), AVG(s.make_sum, s.made) / 10u, AVG(s.make_sum, s.made) % 10u,
+      (unsigned)(s.make_max / 1000u), AVG(s.plot_sum, s.drawn) / 10u, AVG(s.plot_sum, s.drawn) % 10u,
+      (unsigned)(s.plot_max / 1000u), AVG(s.screen_sum, s.drawn) / 10u, AVG(s.screen_sum, s.drawn) % 10u,
+      (unsigned)(s.screen_max / 1000u), AVG(s.lag_sum, s.drawn) / 10u, AVG(s.lag_sum, s.drawn) % 10u,
+      (unsigned)(s.lag_max / 1000u));
+#undef AVG
+  st_since = now;
+}

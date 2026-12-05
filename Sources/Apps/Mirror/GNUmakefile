@@ -27,7 +27,7 @@ include ../../../Tools/mk/sdk.mk
 TOOLS    := ../../../Tools
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := main scrcpy decode
+SOURCES  := main scrcpy decode pipeline
 OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 .PHONY: all headers test clean
@@ -38,7 +38,7 @@ all: $(WORK)/MirrorApp,e1f $(WORK)/Sprites,ff9
 headers:
 	$(call link_headers,$(WORK)/inc)
 
-$(OBJ)/%.o: c/% h/scrcpy h/decode $(SDK_LIBC) | headers
+$(OBJ)/%.o: c/% h/scrcpy h/decode h/pipeline $(SDK_LIBC) | headers
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(WORK)/inc -I../../Lib/CLib/riscos64/h -x c -c -o $@ $<
 
