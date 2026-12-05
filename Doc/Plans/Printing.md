@@ -474,6 +474,44 @@ page as one rectangle; at EndJob the recorded pages are written as PDF
 or DCT) through the job's handle, with the job's options applied (3.5).
 AbortJob/CancelJob discard.
 
+### 4.1 What the other modules do for it (built 05/12)
+
+- Font Manager: while Service_Print says a driver is on (R2 non-zero) and
+  no Wimp error box is open (Service_WimpReportError), Font_Paint and
+  Font_Caret go to PDriver_FontSWI first, R8 the SWI's offset.  Ours: the
+  driver gives R8 0 back if it took the call, and leaves it alone if this
+  thread is not printing, so the Font Manager paints as usual.  Its
+  Font_SwitchOutputToBuffer is kept to the thread that switched it, so
+  the driver's own painting into a buffer never takes another task's
+  text off the screen.
+- ColourTrans: SetGCOL and SetOppGCOL go along ColourV (R8 the reason,
+  5.30's numbers) while a driver is on; a claimant that answers sets R8
+  to -1.  The rest of ColourTrans is not routed (the PDF driver needs only
+  the RGB the program asked for).
+- SpriteExtend: JPEG_PDriverIntercept (5.30's) is honoured; the four JPEG
+  plots go to PDriver_JPEGSWI first, R8 the offset, R8 0 back if taken.
+- Draw: its SWIs already go along DrawV (5.30's).
+- The VDU: OS_Plot, OS_SetColour and OS_SpriteOp along VduV, the bytes
+  along WrchV (both the kernel's already).
+
+### 4.2 PDumpers
+
+PDumpers register as 5.30's do, PDriver_MiscOpForDriver with R8 7 (DP),
+R0 &80000000 (R1 number, R2 version, R3 workspace, R4 branch code, R5
+reasons, R6 strip types) and &80000001 to go.  PDriver keeps the list; a
+back end reads it with PDriver_MiscOpForDriver R8 21 (PDF), R0 &80000100,
+R1 an index from 0 -> R1 the next index (-1: no more), R2 number, R3
+workspace, R4 branch code, R5 reasons, R6 strips, R7 version (tprint2's
+PDumper back end, P4).
+
+### 4.3 printer:
+
+PrintSpool sets Printer$Path to "PrintJob:" and Printer$ to "PDF" as it
+starts.  A program that opens printer: and gives the handle to
+PDriver_SelectJob makes a PDF job in the queue when it closes the file;
+PDriver_EndJob tells the spool the copies and page count first
+(SetJobOptions on the handle: "copies=N", "pdriver-pages=N").
+
 ## 5. The print dialogue (P5)
 
 h.printdialog in CLib's RISC OS layer: printdialog_open(task, title, page
@@ -486,4 +524,7 @@ SetJobOptions, and the application prints as usual through PDriver.
 
 ## 6. Changes to this interface
 
-(none yet)
+05/12 (tprint1): SetJobOptions on a handle open on PrintJob: returns R0 0
+(the job is made when the file is closed, and takes the options then).
+The key "pdriver-pages" is PDriver's own (sets the page count and job
+flag bit 4) and is never given to a back end.

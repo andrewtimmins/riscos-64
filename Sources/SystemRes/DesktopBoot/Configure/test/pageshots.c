@@ -34,6 +34,7 @@
 #include "pinpage.h"
 #include "themepage.h"
 #include "sndpage.h"
+#include "prntpage.h"
 
 static FILE *out;
 static ui_item_t items[512];
@@ -718,6 +719,82 @@ static void sound(void)
   CHECK(showed("Beep when an error box opens") && showed("WaveSynth-Beep"));
 }
 
+/* --- Printers (Doc.Plans.Printing 5) ------------------------------------------ */
+
+static void pp_toolbar_v(const void *m) { pp_toolbar(m); }
+static int  pp_layout_v(const void *m) { return pp_layout(m); }
+static int  pp_dialogue_v(const void *m) { return pp_dialogue(m); }
+
+static void add_printer(pp_model_t *m, const char *name, const char *model, const char *uri, uint32_t flags,
+                        uint32_t state, unsigned queued)
+{
+  ps_printer_t *p = &m->printers[m->nprinters++];
+
+  memset(p, 0, sizeof *p);
+  snprintf(p->name, sizeof p->name, "%s", name);
+  snprintf(p->model, sizeof p->model, "%s", model);
+  snprintf(p->uri, sizeof p->uri, "%s", uri);
+  p->flags = flags;
+  p->state = state;
+  p->queued = queued;
+}
+
+static void printers(void)
+{
+  static pp_model_t m;
+  pp_settings_t     s;
+  char              text[300], ink[200];
+
+  load_messages("PrntSetup");
+  memset(&m, 0, sizeof m);
+  m.module = true;
+  m.admin = true;
+  m.selected = 0;
+  add_printer(&m, "Office", "HP OfficeJet 8010", "ipp://office.local/ipp/print",
+              PS_PRINTER_DEFAULT_FLAG | PS_PRINTER_COLOUR | PS_PRINTER_DUPLEX | PS_PRINTER_MARKERS,
+              PS_PRINTER_PROCESSING, 2);
+  add_printer(&m, "PDF", "", "pdf:", PS_PRINTER_COLOUR, PS_PRINTER_IDLE, 0);
+  add_printer(&m, "Label printer", "Brother QL-820NWB", "socket://192.168.0.40:9100", PS_PRINTER_NO_BACKEND,
+              PS_PRINTER_IDLE, 0);
+  pp_ink("marker-names=Black,Cyan,Magenta,Yellow\nmarker-levels=80,45,60,10\n"
+         "marker-low-levels=15,15,15,15\n", ink, sizeof ink);
+  CHECK(strstr(ink, "Black 80%") != NULL && strstr(ink, "Yellow 10% (low)") != NULL);
+  snprintf(m.state, sizeof m.state, "Office: Network printer (IPP), ipp://office.local/ipp/print");
+  snprintf(m.ink, sizeof m.ink, "Ink: %s", ink);
+  shot("printers", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+  CHECK(showed("Office (default)") && showed("Make default") && showed("Test page"));
+  m.admin = false;
+  shot("printers-notadmin", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+  CHECK(showed("Only an administrator may change the printers."));
+  m.admin = true;
+  m.section = PP_FOUND;
+  m.nprinters = 0;
+  add_printer(&m, "Hall laser", "Brother HL-L2350DW", "ipp://hall-laser.local/ipp/print", PS_PRINTER_FOUND,
+              PS_PRINTER_IDLE, 0);
+  shot("printers-found", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+  m.nprinters = 0;
+  shot("printers-found-none", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+  CHECK(showed("No printers found."));
+  /* the settings, and their text both ways */
+  memset(&s, 0, sizeof s);
+  s.paper = PS_LETTER;
+  s.sides = SIDES_LONG;
+  s.colour = false;
+  s.quality = Q_HIGH;
+  pp_settings_text(&s, text, sizeof text);
+  CHECK(strstr(text, "media=na_letter_8.5x11in") != NULL && strstr(text, "sides=two-sided-long-edge") != NULL &&
+        strstr(text, "print-color-mode=monochrome") != NULL && strstr(text, "print-quality=5") != NULL);
+  memset(&m.set, 0, sizeof m.set);
+  pp_settings_from(text, &m.set);
+  CHECK(m.set.paper == PS_LETTER && m.set.sides == SIDES_LONG && !m.set.colour && m.set.quality == Q_HIGH);
+  m.set.can_colour = m.set.can_duplex = true;
+  m.dialogue = PD_SETTINGS;
+  shot("printers-settings", PP_DWIDTH, NULL, pp_dialogue_v, &m);
+  m.dialogue = PD_ADD;
+  snprintf(m.d_uri, sizeof m.d_uri, "ipp://");
+  shot("printers-add", PP_DWIDTH, NULL, pp_dialogue_v, &m);
+}
+
 int main(void)
 {
   theme();
@@ -727,6 +804,7 @@ int main(void)
   desktops();
   jobs();
   firewall();
+  printers();
   printf("pageshots: %d checks, %d failed\n", checks, failed);
   return failed != 0;
 }
