@@ -122,10 +122,36 @@ RiscOS-64's own; &80 to &BF are unallocated in RISC OS 5.  For modules only: a p
 | &17 | Space | SAFE | on | Reads a disc's free space and size. |
 | &18 | NodeMount | SAFE | on | Gives a node's mount, not counted: it lasts as the node does. |
 | &19 | FileNode | SAFE | on | Gives a file's node, not counted: it lasts as the file does. |
+| &1A | Renumber | SAFE | on | Says that an object's number has changed. |
+| &20 | AddBlock | SAFE | on | Adds a block device, which the kernel then looks for partitions on. |
+| &21 | RemoveBlock | SAFE | on | Removes a block device, announcing it first. |
+| &22 | FindBlock | SAFE | on | Finds a block device by name. |
+| &23 | NextBlock | SAFE | on | The block devices, one at a time. |
+| &24 | BlockInfo | SAFE | on | Describes a block device. |
+| &25 | BlockRead | SAFE | on | Reads sectors from a block device, through its sector cache. |
+| &26 | BlockWrite | SAFE | on | Writes sectors to a block device, through its sector cache. |
+| &27 | AddLoop | SAFE | on | Makes a block device of a file. |
+| &28 | BlockScan | SAFE | on | Looks for partitions on a block device again. |
 | &29 | FilingSystem | SAFE | on | The filing systems there are, one at a time. |
 | &2A | MountNames | SAFE | on | The mounted discs, with their names copied out. |
-| &1A | Renumber | SAFE | on | Says that an object's number has changed. |
+| &2B | BlockFlush | SAFE | on | Writes back what the sector cache holds for a device, now. |
 | &2C | DismountGone | SAFE | on | Dismounts a disc that has gone, even while it is in use. |
+| &2D | Sync | SAFE | on | Puts what has been written to a file on its disc. |
+| &2E | Changed | SAFE | on | Says an object changed behind the kernel's back, or is about to. |
+| &2F | BlockStats | SAFE | on | A block device's I/O so far. |
+| &30 | MountDevice | SAFE | on | Where a mounted disc is: the block device under it, if any. |
+| &31 | DeviceNames | SAFE | on | Every block device, mounted or not, one at a time. |
+| &32 | DeviceStats | SAFE | on | A block device's I/O so far, by name. |
+| &33 | DeviceIdentity | SAFE | on | Describes a block device's hardware, by name. |
+| &34 | DismountDisc | SAFE | on | Dismounts a disc by name, through its driver. |
+| &35 | NameDisc | SAFE | on | Renames a disc, on the disc and in the kernel's list. |
+| &36 | CheckDisc | SAFE | on | Checks a disc through its driver, with a report. |
+| &37 | FormatDevice | SAFE | on | Makes a new disc on a block device. |
+| &38 | ReadPartitions | SAFE | on | Reads a whole device's partition table, from the device. |
+| &39 | WritePartitions | SAFE | on | Writes a whole device's partition table. |
+| &3A | Sectors | SAFE | on | Reads or writes raw sectors of a device, by name. |
+| &3B | Lock | SAFE | on | Byte-range locks for a module, shared with programs' POSIX record locks. |
+| &3C | Discard | SAFE | on | Says a block device's sectors are no longer wanted (TRIM). |
 
 #### OS_VFS &00: AddDriver
 
@@ -413,6 +439,115 @@ A directory with a disc mounted at it gives that disc's root (Doc.Interface.Disc
 | On entry | R1 (X1) | pointer | the file |
 | On exit | R0 (X0) | pointer | its node |
 
+#### OS_VFS &1A: Renumber
+
+*Says that an object's number has changed.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &1A |
+| On entry | R1 (X1) | pointer | the mount |
+| On entry | R2 (X2) | uint64 | the number it had |
+| On entry | R3 (X3) | uint64 | the number it has now |
+
+For a driver whose numbers say where an object is rather than which object it is.  Moving a file on an old-map ADFS disc gives it a new disc address and so a new number, and whatever has the file open is holding the old one; this makes that node follow the object, so that it stays the same file.  Nothing happens if the kernel has no node on the old number.
+
+#### OS_VFS &20: AddBlock
+
+*Adds a block device, which the kernel then looks for partitions on.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &20 |
+| On entry | R1 (X1) | pointer | the block_driver_t (vfs.h, h.block) |
+| On exit | R0 (X0) | pointer | the device |
+
+A block driver is a module that reads and writes numbered sectors (an SD card, a USB stick, a file).  The kernel adds a device for each partition it finds, and offers each to the format drivers.
+
+#### OS_VFS &21: RemoveBlock
+
+*Removes a block device, announcing it first.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &21 |
+| On entry | R1 (X1) | pointer | the device |
+
+Service_BlockDeviceRemoved goes round first, so what is mounted on it dismounts (OS_VFS 44).
+
+#### OS_VFS &22: FindBlock
+
+*Finds a block device by name.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &22 |
+| On entry | R1 (X1) | string | its name: "SD0", "SD0/1", "USB0", "Loop0" |
+| On exit | R0 (X0) | pointer | the device, or 0 if there is none |
+
+#### OS_VFS &23: NextBlock
+
+*The block devices, one at a time.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &23 |
+| On entry | R1 (X1) | pointer | the device to start after, or 0 for the first |
+| On exit | R0 (X0) | pointer | the next, or 0 at the end |
+
+#### OS_VFS &24: BlockInfo
+
+*Describes a block device.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &24 |
+| On entry | R1 (X1) | pointer | the device |
+| On entry | R2 (X2) | pointer | a block_info_t to fill in |
+
+#### OS_VFS &25: BlockRead
+
+*Reads sectors from a block device, through its sector cache.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &25 |
+| On entry | R1 (X1) | pointer | the device |
+| On entry | R2 (X2) | uint64 | the first sector |
+| On entry | R3 (X3) | uint32 | how many |
+| On entry | R4 (X4) | pointer | the buffer, checked as the caller sees it |
+
+#### OS_VFS &26: BlockWrite
+
+*Writes sectors to a block device, through its sector cache.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &26 |
+| On entry | R1 (X1) | pointer | the device |
+| On entry | R2 (X2) | uint64 | the first sector |
+| On entry | R3 (X3) | uint32 | how many |
+| On entry | R4 (X4) | pointer | the data, checked as the caller sees it |
+
+#### OS_VFS &27: AddLoop
+
+*Makes a block device of a file.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &27 |
+| On entry | R1 (X1) | pointer | the VFS file |
+| On exit | R0 (X0) | pointer | the device ("Loop0" and on) |
+
+#### OS_VFS &28: BlockScan
+
+*Looks for partitions on a block device again.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &28 |
+| On entry | R1 (X1) | pointer | the device |
+
 #### OS_VFS &29: FilingSystem
 
 *The filing systems there are, one at a time.* SAFE; interrupts on while it runs.
@@ -448,18 +583,16 @@ OS_VFS 7 hands back pointers into the kernel's own memory, which a module can re
 |---|---|---|---|
 | &411 | CoreNotWriteable | EFAULT | Buffer not writeable |
 
-#### OS_VFS &1A: Renumber
+#### OS_VFS &2B: BlockFlush
 
-*Says that an object's number has changed.* SAFE; interrupts on while it runs.
+*Writes back what the sector cache holds for a device, now.* SAFE; interrupts on while it runs.
 
 | | Register | Width | Meaning |
 |---|---|---|---|
-| On entry | R0 (X0) | uint32 | &1A |
-| On entry | R1 (X1) | pointer | the mount |
-| On entry | R2 (X2) | uint64 | the number it had |
-| On entry | R3 (X3) | uint64 | the number it has now |
+| On entry | R0 (X0) | uint32 | &2B |
+| On entry | R1 (X1) | pointer | the device, or 0 for every device |
 
-For a driver whose numbers say where an object is rather than which object it is.  Moving a file on an old-map ADFS disc gives it a new disc address and so a new number, and whatever has the file open is holding the old one; this makes that node follow the object, so that it stays the same file.  Nothing happens if the kernel has no node on the old number.
+Writes are otherwise written back a second after the last one; *ShutDown and OS_Reset call this (Kernel c.blockcache).
 
 #### OS_VFS &2C: DismountGone
 
@@ -471,6 +604,232 @@ For a driver whose numbers say where an object is rather than which object it is
 | On entry | R1 (X1) | pointer | the mount |
 
 For a disc taken out of the machine: a format driver calls it on Service_BlockDeviceRemoved (Doc.Interface.Discs).  The disc is off the list at once, so it cannot be found and the Filer sees it go; whatever still holds a node or a file on it gets DiscNotPresent from then on, the format driver is not called for it again, and the last use frees it.
+
+#### OS_VFS &2D: Sync
+
+*Puts what has been written to a file on its disc.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &2D |
+| On entry | R1 (X1) | pointer | the file |
+
+When it returns the data is on the disc, or the error that stopped a deferred write of it is given, once, to this caller.  FileSwitch's close and flush (OS_Find 0, OS_Args 255), which RISC OS promises put the data on the disc.
+
+#### OS_VFS &2E: Changed
+
+*Says an object changed behind the kernel's back, or is about to.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &2E |
+| On entry | R1 (X1) | pointer | the mount |
+| On entry | R2 (X2) | uint64 | the object's number |
+
+A program running from it keeps a copy read now, and the kernel's cached pages of it go, so the next read or run sees the driver's data again (ResourceFS deregistering a module's files).  Call it while the old data can still be read.
+
+#### OS_VFS &2F: BlockStats
+
+*A block device's I/O so far.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &2F |
+| On entry | R1 (X1) | pointer | the device |
+| On entry | R2 (X2) | pointer | a block_stats_t to fill in |
+| On entry | R3 (X3) | size | its size |
+| On exit | R0 (X0) | size | the size of the kernel's block_stats_t |
+
+#### OS_VFS &30: MountDevice
+
+*Where a mounted disc is: the block device under it, if any.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &30 |
+| On entry | R1 (X1) | uint32 | which disc, as OS_VFS 42's R1 (the first listed at or after it) |
+| On entry | R2 (X2) | pointer | a block_info_t to fill in |
+| On exit | R0 (X0) | uint32 | 1 if the disc is on a block device (described in R2), else 0 |
+
+A program may call it: it copies.  How the Configure Discs page says where each disc is.
+
+| Error | Name | errno | Message |
+|---|---|---|---|
+| &411 | CoreNotWriteable | EFAULT | Buffer not writeable |
+
+#### OS_VFS &31: DeviceNames
+
+*Every block device, mounted or not, one at a time.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &31 |
+| On entry | R1 (X1) | uint32 | which, 0 for the first |
+| On entry | R2 (X2) | pointer | a block_info_t to fill in |
+| On entry | R3 (X3) | pointer | a vfs_device_use_t to fill in, or 0 |
+| On exit | R0 (X0) | uint32 | the one after it, or 0 at the end |
+
+Whole devices and their partitions, in the order they were added, each followed by its partitions.  A program may call it.
+
+| Error | Name | errno | Message |
+|---|---|---|---|
+| &411 | CoreNotWriteable | EFAULT | Buffer not writeable |
+
+#### OS_VFS &32: DeviceStats
+
+*A block device's I/O so far, by name.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &32 |
+| On entry | R1 (X1) | string | the device's name ("SD0", "USB0/1") |
+| On entry | R2 (X2) | pointer | a block_stats_t to fill in |
+| On entry | R3 (X3) | size | its size |
+| On exit | R0 (X0) | size | the size of the kernel's block_stats_t, or 0 if there is no such device |
+
+A program may call it.
+
+#### OS_VFS &33: DeviceIdentity
+
+*Describes a block device's hardware, by name.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &33 |
+| On entry | R1 (X1) | string | the device's name |
+| On entry | R2 (X2) | pointer | a block_identity_t to fill in |
+| On exit | R0 (X0) | uint32 | 1 if its driver described it, 0 if not or there is no such device |
+
+A partition is described as its whole device is.  A program may call it.
+
+#### OS_VFS &34: DismountDisc
+
+*Dismounts a disc by name, through its driver.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &34 |
+| On entry | R1 (X1) | string | the filing system |
+| On entry | R2 (X2) | string | the disc's name |
+
+A program may call it: anyone for a disc on a removable device that is not an SD card (a USB disc, an image), otherwise an administrator only (Doc.Plans.DiscManager D4).
+
+#### OS_VFS &35: NameDisc
+
+*Renames a disc, on the disc and in the kernel's list.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &35 |
+| On entry | R1 (X1) | string | the filing system |
+| On entry | R2 (X2) | string | the disc's name |
+| On entry | R3 (X3) | string | the new name: 1 to 31 characters, none of space . : $ / & @ ^ % \ |
+
+An administrator only.  FileSwitch's *NameDisc and OS_FSControl 50.
+
+#### OS_VFS &36: CheckDisc
+
+*Checks a disc through its driver, with a report.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &36 |
+| On entry | R1 (X1) | string | the filing system |
+| On entry | R2 (X2) | string | the disc's name |
+| On entry | R3 (X3) | bits32 | VFS_CHECK_ flags |
+| On entry | R4 (X4) | pointer | a buffer for the report |
+| On entry | R5 (X5) | size | its size |
+
+A program may call it; repairing is an administrator's.
+
+#### OS_VFS &37: FormatDevice
+
+*Makes a new disc on a block device.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &37 |
+| On entry | R1 (X1) | string | the block device's name |
+| On entry | R2 (X2) | string | the filing system to format it as |
+| On entry | R3 (X3) | string | the new disc's name |
+| On entry | R4 (X4) | bits32 | the format's variant in the low byte; VFS_FORMAT_BOOT_OK |
+| On entry | R5 (X5) | pointer | a buffer for the report |
+| On entry | R6 (X6) | size | its size |
+
+An administrator's only; refused while anything on the device is mounted, and on the device the computer runs from unless VFS_FORMAT_BOOT_OK says its name was typed.
+
+#### OS_VFS &38: ReadPartitions
+
+*Reads a whole device's partition table, from the device.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &38 |
+| On entry | R1 (X1) | string | the whole device's name |
+| On entry | R2 (X2) | pointer | a vfs_partition_table_t to fill in |
+| On entry | R3 (X3) | size | its size |
+| On exit | R0 (X0) | size | the size of the kernel's vfs_partition_table_t |
+
+Read again, not remembered, with VFS_PART_ flags saying what each partition is to this machine.  Anyone may read it.
+
+#### OS_VFS &39: WritePartitions
+
+*Writes a whole device's partition table.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &39 |
+| On entry | R1 (X1) | string | the whole device's name |
+| On entry | R2 (X2) | pointer | the vfs_partition_table_t |
+| On entry | R3 (X3) | bits32 | VFS_FORMAT_BOOT_OK |
+
+MBR, or GPT with both its copies and the protective MBR; then the device's partitions are found again and announced.  An administrator's only; refused while any disc on the device is mounted, on the boot device without VFS_FORMAT_BOOT_OK, and outright if the Loader partition's extent would change.
+
+#### OS_VFS &3A: Sectors
+
+*Reads or writes raw sectors of a device, by name.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &3A |
+| On entry | R1 (X1) | string | the device's name, whole or a partition |
+| On entry | R2 (X2) | bits32 | VFS_SECTORS_WRITE, VFS_SECTORS_SYNC, VFS_SECTORS_RESCAN, VFS_FORMAT_BOOT_OK |
+| On entry | R3 (X3) | uint64 | the first sector |
+| On entry | R4 (X4) | uint32 | how many, at most VFS_SECTORS_MAX bytes' worth |
+| On entry | R5 (X5) | pointer | the buffer |
+
+For disc images and the benchmark.  An administrator's only; writing is refused while a disc on the device is mounted, on the Loader partition and the whole boot device always, and on the boot device's other partitions without VFS_FORMAT_BOOT_OK.
+
+#### OS_VFS &3B: Lock
+
+*Byte-range locks for a module, shared with programs' POSIX record locks.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &3B |
+| On entry | R1 (X1) | pointer | the node (0 with R2 2 or 3: every node) |
+| On entry | R2 (X2) | uint32 | 0 set, 1 test, 2 release the owner's, 3 release the domain's |
+| On entry | R3 (X3) | uint32 | VFS_LOCK_READ, VFS_LOCK_WRITE or VFS_LOCK_UNLOCK |
+| On entry | R4 (X4) | uint64 | the first byte |
+| On entry | R5 (X5) | uint64 | the last byte (all ones: to the end) |
+| On entry | R6 (X6) | uint64 | the owner |
+| On entry | R7 (X7) | uint64 | the domain |
+| On exit | R0 (X0) | uint32 | test: 1 if another's lock is in the way (R3 to R7 then describe it), 0 if not |
+
+Set gives &4DC ("Part of that file is locked by another task") if another's lock is in the way. A file server's for its clients (Doc.Plans.FileSharing 7).  Set never waits.  A module lets its locks on a node go before it releases the node; 3 is for the module ending.
+
+#### OS_VFS &3C: Discard
+
+*Says a block device's sectors are no longer wanted (TRIM).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &3C |
+| On entry | R1 (X1) | pointer | the device |
+| On entry | R2 (X2) | uint64 | the first sector |
+| On entry | R3 (X3) | uint64 | how many |
+
+The device's cache is written back, then its driver is told; nothing happens on a device whose driver cannot.
 
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/osvfs.
 
@@ -532,6 +891,7 @@ RiscOS-64's own, beside OS_VFS.  A task is a program in a process of its own, kn
 | &0E | ABI | SAFE | on | Reads a task's ABI, or sets the caller's own (Linux's personality). |
 | &0F | MayWait | SAFE | on | Whether the calling thread may wait. |
 | &12 | Holding | SAFE | on | Says the calling thread holds, or has let go of, a lock another task's code may want. |
+| &13 | IOFor | SAFE | on | Says whose standard input and output the calling thread's console reads and writes are. |
 | &11 | Limits | SAFE | on | Reads or sets one of the caller's resource limits (getrlimit, setrlimit). |
 | &10 | Usage | SAFE | on | Where the CPUs' time has gone, and each task's time, threads and memory. |
 | &18 | Describe | SAFE | on | Describes a task: what /proc/&lt;pid&gt; shows (Doc.Plans.UnixEnv 2.3). |
@@ -750,6 +1110,22 @@ The width of the code the task runs.  A task starts at 64, and a new image (a ch
 | On exit | R0 (X0) | uint32 | how many it holds now (counted; never below 0) |
 
 RiscOS-64's own.  While the count is not 0, MayWait (reason &0F) says the thread may not wait, so a module that would wait for another thread's code on its behalf (the translator's host task, for a 32-bit module's service or vector) defers the work, and transient callbacks due as the thread lets go of the RISC OS lock are run by the kernel's callback thread, not on it.  The Window Manager holds its lock across calls that reach other modules (switching output to a window's buffer issues Service_SwitchingOutputToSprite); waiting there for the host, while the host's 32-bit module code waited for that lock, stopped the desktop (07/11/2026).  Only the caller's own thread.
+
+#### OS_Process &13: IOFor
+
+*Says whose standard input and output the calling thread's console reads and writes are.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &13 |
+| On entry | R1 (X1) | uint32 | the task, or 0 for the thread's own again |
+| On exit | R0 (X0) | uint32 | the task it was, 0 for its own |
+
+RiscOS-64's own.  For a host running another task's * command (the translator's host, Programmer.Translator c.host): on 5.30 a module's command runs in its caller, so what it prints goes where the caller's output does, a task window's included; here the host runs it and says whose it is.  The task is held until the thread names another or 0.  Only the caller's own thread.
+
+| Error | Name | errno | Message |
+|---|---|---|---|
+| &455 | NoTask | ESRCH | There is no task &lt;id&gt; |
 
 #### OS_Process &11: Limits
 
@@ -1533,6 +1909,7 @@ RiscOS-64's own (Doc.Interface.Programs, "Memory").  Application space at &8000 
 | &07 | Sync | SAFE | on | Writes a shared mapping's changes back. |
 | &08 | MapShared | SAFE | on | Maps a file's pages for privileged code (c.vmshared). |
 | &09 | UnmapShared | SAFE | on | Undoes a MapShared. |
+| &0A | Prefetch | SAFE | on | Start-up prefetch: records the pages a start touches, and reads them back next time. |
 
 #### OS_VM &00: Reserve
 
@@ -1596,7 +1973,7 @@ What was in it is gone: committing it again gives zeroed pages.
 | On entry | R2 (X2) | size | how many bytes |
 | On entry | R3 (X3) | bits32 | 1 read, 2 write, 4 execute; 0 for none |
 
-Writable and executable at once is refused (&4E5), so a program that makes code writes it, then protects it executable.  The kernel makes the caches agree as it does so, which is why OS_SynchroniseCodeAreas is not needed for it.
+For a RISC OS program writable and executable at once is refused (&4E5), so a program that makes code writes it, then protects it executable; the kernel makes the caches agree as it does so, which is why OS_SynchroniseCodeAreas is not needed for it.  A POSIX program (one started through a dynamic loader, PT_INTERP, or a subsystem's), and its forks, may have it, as Linux lets any process map PROT_WRITE \| PROT_EXEC (JavaScript JITs: Bun, Firefox; c.vm wx_allowed, 24/11/2026); such a program keeps its instruction cache right itself, as on Linux.  Commit and MapFile follow the same rule.
 
 #### OS_VM &05: Query
 
@@ -1668,6 +2045,24 @@ From privileged code only (a module; from a program: &4E0).  The pages are the p
 | On entry | R1 (X1) | uint64 | the handle |
 
 From privileged code only.  Unmapped on every CPU; the pages and the file let go.
+
+#### OS_VM &0A: Prefetch
+
+*Start-up prefetch: records the pages a start touches, and reads them back next time.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &0A |
+| On entry | R1 (X1) | uint32 | 0 Record, 1 Collect, 2 Replay |
+| On entry | R2 (X2) | any | Record: a task id (the caller's or its parent's); Collect: the tag; Replay: the trace |
+| On entry | R3 (X3) | any | Record: how long, in centiseconds (at most 120 s); Collect: a buffer, or 0 to ask; Replay: the trace's size |
+| On entry | R4 (X4) | size | Collect: the buffer's size |
+| On exit | R0 (X0) | uint64 | Record: the recording's tag; Collect: the bytes the trace takes; Replay: files read |
+| On exit | R1 (X1) | uint32 | Replay: files passed over |
+| On exit | R2 (X2) | uint32 | Replay: KB read from the disc |
+| On exit | R3 (X3) | uint32 | Replay: KB that were in memory already |
+
+RiscOS-64's own (h.prefetch, c.prefetch).  Record watches a task and every task it makes from then on; up to four recordings at once, a fifth ends the oldest.  Collect ends the recording and gives the trace ("RPF1", OS_VM 10's own format), nothing written if it does not fit.  Replay reads a trace into the page cache, passing over any file whose size or stamp has changed, and puts the files on the kept list.  The trace is only ever a hint.
 
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/osvm.
 
@@ -3521,6 +3916,7 @@ RiscOS-64's own (Doc.Interface.Programs, "Module workers").  For SMP-safe module
 | &00 | Start | SAFE | on | Starts a worker, waiting for its first wake. |
 | &01 | Wake | SAFE | on | Wakes a worker: its routine is called once more. |
 | &02 | Stop | SAFE | on | Stops a worker, waiting for its routine to return if it is running. |
+| &03 | StartAt | SAFE | on | Starts a worker at a time-shared level above programs', waiting for its first wake. |
 
 #### OS_Worker &00: Start
 
@@ -3556,6 +3952,22 @@ From any module code at EL1, a ticker or an interrupt handler too: it does not w
 | On entry | R1 (X1) | uint32 | the handle |
 
 It waits without the RISC OS lock, so a module's finalisation may stop its workers; it must not hold a lock of its own that the routine takes.  The handle is gone once it returns.
+
+#### OS_Worker &03: StartAt
+
+*Starts a worker at a time-shared level above programs', waiting for its first wake.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &03 |
+| On entry | R1 (X1) | address | its routine, in an SMP-safe module's code |
+| On entry | R2 (X2) | uint64 | its R12 |
+| On entry | R3 (X3) | string | its name, for *Threads: 23 characters are kept |
+| On entry | R4 (X4) | int32 | the CPU it runs on, or -1 for any |
+| On entry | R5 (X5) | uint32 | its level, 1 (programs', as Start) to 33 (below callbacks and timers) |
+| On exit | R0 (X0) | uint32 | its handle |
+
+For work with a deadline, which must not wait behind programs (the splash's copy at a VSync, Video.Render.VDU c.splash).  A level outside 1 to 33 gives "Bad OS_Worker call".
 
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/worker.
 

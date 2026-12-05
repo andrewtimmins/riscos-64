@@ -3365,8 +3365,10 @@ A page number is the physical address divided by the page size, which is what it
 
 | Reason | Name | Safety | Interrupts | Summary |
 |---|---|---|---|---|
+| &C | RecommendPage | SAFE | on | Finds a physically contiguous run of RAM, for DMA. |
 | &D | MapIO | SAFE | on | Maps a device's registers, and keeps them mapped. |
 | &15 | MapIO64 | SAFE | on | The same, with the size in R3. |
+| &17 | ReservePages | SAFE | on | Keeps pages of RAM from everything else, or lets them go. |
 | &0 | Convert | SAFE | on | Between page numbers, logical and physical addresses. |
 | &6 | PhysicalSize | SAFE | on | How big the memory arrangement table is. |
 | &7 | ReadPhysical | SAFE | on | The memory arrangement table. |
@@ -3374,6 +3376,24 @@ A page number is the physical address divided by the page size, which is what it
 | &10 | AreaInfo | SAFE | on | Where one of the kernel's low-level areas is. |
 | &40 | Convert64 | SAFE | on | As Convert, with 64-bit entries. |
 | &41 | LogicalToPhysical | SAFE | on | One logical address, whatever maps it. |
+
+#### OS_Memory &C: RecommendPage
+
+*Finds a physically contiguous run of RAM, for DMA.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &C |
+| On entry | R0 (X0) | bits32 | bit 8: must be DMA-able; bit 9: R4 to R7 give the acceptable range |
+| On entry | R1 (X1) | size | how many bytes |
+| On entry | R2 (X2) | uint32 | the log2 of its alignment, at most 30 |
+| On entry | R4 (X4) | uint32 | with bit 9: the lowest acceptable physical address, low word |
+| On entry | R5 (X5) | uint32 | its high word |
+| On entry | R6 (X6) | uint32 | with bit 9: the highest acceptable physical address (for the run's end), low word |
+| On entry | R7 (X7) | uint32 | its high word |
+| On exit | R3 (X3) | uint32 | the first page's number |
+
+As 5.30's (s.MemInfo:881-895).  Without bit 9 the run is in the low 4 GB, as 5.30's default.  "No chunk available" if there is none.
 
 #### OS_Memory &D: MapIO
 
@@ -3401,6 +3421,19 @@ How a driver reaches its hardware.  Only a module may: a program that could map 
 | On exit | R3 (X3) | address | where they are now |
 
 The 32-bit kernel has this because its reason 13 takes a 32-bit physical address and this one takes 64 bits in a pair of registers.  An address is 64 bits here, so the two are the same call but for where the size is.
+
+#### OS_Memory &17: ReservePages
+
+*Keeps pages of RAM from everything else, or lets them go.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &17 |
+| On entry | R0 (X0) | bits32 | bit 8 clear to reserve, set to let the reservation go |
+| On entry | R1 (X1) | uint32 | the first page's number |
+| On entry | R2 (X2) | uint32 | how many |
+
+As 5.30's (s.MemInfo:2115-2154).  Only a module may.
 
 #### OS_Memory &0: Convert
 
@@ -3802,6 +3835,10 @@ Each reason has its own level, given in its heading.
 |---|---|---|---|---|
 | &0 | CallHAL | UNSAFE | off | Calls a HAL entry (Sources.Kernel h.halapi). |
 | &1 | LookupRoutine | UNSAFE | off | Finds a HAL entry. |
+| &2 | DeviceAdd | UNSAFE | off | Adds a device to the kernel's device list, telling everyone. |
+| &3 | DeviceRemove | UNSAFE | off | Removes a device from the list, unless a client refuses. |
+| &4 | DeviceEnumerate | UNSAFE | off | Finds devices of a type, newest first. |
+| &5 | DeviceEnumerateChrono | UNSAFE | off | Finds devices of a type, oldest first. |
 
 #### OS_Hardware &0: CallHAL
 
@@ -3824,6 +3861,52 @@ Each reason has its own level, given in its heading.
 | On entry | R9 (X9) | uint32 | the entry's number |
 | On exit | R0 (X0) | code | the entry |
 | On exit | R1 (X1) | uint64 | 0: AArch64 HALs have no static base |
+
+#### OS_Hardware &2: DeviceAdd
+
+*Adds a device to the kernel's device list, telling everyone.* UNSAFE; interrupts off on the calling CPU while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R8 (X8) | uint32 | &2 |
+| On entry | R0 (X0) | pointer | the device (hdr.HALDevice: type a halfword at 0, version a word at 8) |
+
+As 32-bit RISC OS's (Kernel s.HAL, HardwareDeviceAdd): a device already at that address is removed first; then Service_Hardware (R0 0, R2 the device).  New devices are enumerated first.  The HAL here gives its own devices through its entries, so the list holds what modules add (the sound drivers).  At most 64.
+
+#### OS_Hardware &3: DeviceRemove
+
+*Removes a device from the list, unless a client refuses.* UNSAFE; interrupts off on the calling CPU while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R8 (X8) | uint32 | &3 |
+| On entry | R0 (X0) | pointer | the device |
+
+Service_Hardware (R0 1, R2 the device) goes round first; a client that claims it refuses the removal, and its error (R0) is given. A device not in the list is not an error.
+
+#### OS_Hardware &4: DeviceEnumerate
+
+*Finds devices of a type, newest first.* UNSAFE; interrupts off on the calling CPU while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R8 (X8) | uint32 | &4 |
+| On entry | R0 (X0) | bits32 | the type in bits 0 to 15, the highest major version understood in 16 to 31 |
+| On entry | R1 (X1) | int32 | where to carry on from, 0 to start |
+| On exit | R1 (X1) | int32 | where to carry on, -1 when there are no more |
+| On exit | R2 (X2) | pointer | the device |
+
+#### OS_Hardware &5: DeviceEnumerateChrono
+
+*Finds devices of a type, oldest first.* UNSAFE; interrupts off on the calling CPU while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R8 (X8) | uint32 | &5 |
+| On entry | R0 (X0) | bits32 | the type in bits 0 to 15, the highest major version understood in 16 to 31 |
+| On entry | R1 (X1) | int32 | where to carry on from, 0 to start |
+| On exit | R1 (X1) | int32 | where to carry on, -1 when there are no more |
+| On exit | R2 (X2) | pointer | the device |
 
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/hal.
 
