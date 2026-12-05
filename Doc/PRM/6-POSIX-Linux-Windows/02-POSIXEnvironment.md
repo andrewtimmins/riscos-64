@@ -25,9 +25,9 @@ flowchart LR
     P[Native program] -->|"open, read, fork, pthread_create..."| M[musl 1.2.6]
     P -->|"_swix, _kernel_swi, oslib/*.h"| R[RISC OS layer: libriscos.a]
     M -->|"__riscos_syscall(n, ...)"| S["Syscall layer: riscos64/syscalls/src/riscos/sys_*.c"]
-    S -->|SVC #0, number in X10| K[Kernel SWIs: OS_Descriptor, OS_Path, OS_Process, OS_Thread, OS_Futex, OS_Signal, OS_Clock, OS_VM, OS_MessageQueue]
+    S -->|SVC 0, number in X10| K[Kernel SWIs: OS_Descriptor, OS_Path, OS_Process, OS_Thread, OS_Futex, OS_Signal, OS_Clock, OS_VM, OS_MessageQueue]
     S -->|Socket_* SWIs| I[Internet module]
-    R -->|SVC #0, number in X10| K
+    R -->|SVC 0, number in X10| K
     R --> W[Wimp, FileSwitch and every other module]
 ```
 

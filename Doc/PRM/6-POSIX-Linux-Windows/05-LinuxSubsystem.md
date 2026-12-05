@@ -43,13 +43,13 @@ flowchart TD
     G -- no --> MM["musl mode (our dynamic ports)"]
     GM --> LC{"Object is Linux-built? (build-id / ABI tag / Go note / NEEDED libc.so.6)"}
     LC -- yes --> AC["OS_Subsystem 5 AddCode: its text is Linux code"]
-    AC --> SV1["SVC #0 from that text -> LinuxSubsystem -> libc.so's dispatcher (Attach v2)"]
+    AC --> SV1["SVC 0 from that text -> LinuxSubsystem -> libc.so's dispatcher (Attach v2)"]
     I -- "no: static" --> C{"Kernel's claim: EI_OSABI 3, ABI tag, Go note, or ET_EXEC not at &8000/&0300_0000?"}
     C -- no --> NS["Native static program"]
     C -- yes --> R{"Subsystem Linux registered?"}
     R -- no --> E["Error &519 NoSubsystem"]
     R -- yes --> H["Helper loaded above 4 GB as interpreter; its range is native code"]
-    H --> SV2["SVC #0 from the program -> LinuxSubsystem (EL1) -> helper dispatcher (EL0)"]
+    H --> SV2["SVC 0 from the program -> LinuxSubsystem (EL1) -> helper dispatcher (EL0)"]
     SV1 --> T["__riscos_syscall: CLib's translation onto SWIs"]
     SV2 --> T
 ```
@@ -86,7 +86,7 @@ sequenceDiagram
     participant M as LinuxSubsystem linux_syscall (EL1)
     participant H as Helper dispatcher (EL0, same task)
     participant C as CLib __riscos_syscall (in helper)
-    P->>K: SVC #0, number in X8
+    P->>K: SVC 0, number in X8
     K->>M: subsystem task, PC outside native ranges
     M->>M: count, trace if *LinuxTrace on
     M->>P: save X0-X30, SP, PC, PSTATE below SP (no red zone on AArch64)
