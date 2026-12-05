@@ -532,14 +532,20 @@ Licence:
 - 5.30's PDumpers, PDumperSupport, PrinterManager (with the palettes) and
   !PrintDefs are Apache 2.0 (the ROOL sources' headers).
 - The palettes are in the tree with a NOTICE.
-- The PDumper binaries are not in the tree. The same Apache 2.0 terms would
-  allow them, but they are 32-bit builds. !Boot's copies (HardDisc4
-  `!Printers.PDumpers`) are loaded through the translator.
+- The PDumper binaries ship (Andy, 05/12: "ship them of course - we need
+  this backwards compatibility"). They are not in the tree: `Tools.mkboot`
+  copies 5.30's seven (CX, CX2, DM, E2, IW, LJ, PCL) unchanged from
+  `HardDisc4.5.30.zip` into `!Boot.Resources.!PrintDefs.PDumpers` and
+  checks each against its SHA-256. The Apache 2.0 `LICENSE` and a `NOTICE`
+  (`Sources.SystemRes.DesktopBoot.PDumpers`) go beside them. They are
+  loaded through the translator when a printer needs one.
 
 Proven (05/12):
-- On the build computer, `pdhost` runs 5.30's PDumperLJ, PDumperDM and
-  PDumperE2 for four printers. The output is well-formed, at the
-  definition's resolution and the paper's size.
+- On the build computer, `pdhost` runs all seven of 5.30's PDumpers (the
+  copies !Boot ships among them), for eight printers. The PCL, ESC/P and
+  ESC/P2 output is decoded and is well-formed, at the definition's
+  resolution and the paper's size. Canon BJ (CX, CX2) and ImageWriter (IW)
+  output is produced but not decoded.
 - In RPCEmu, 5.30's own PDriverDP, given the same configuration, writes
   the same PCL prologue and epilogue byte for byte. The ESC/P has the
   same framing and extent, and the shapes are in the same places within
@@ -550,9 +556,6 @@ Still to do:
   the single-pass type 5 when 32bpp sprites exist.
 - Proof on a real printer: no USB or parallel printer is at the boards on
   05/12.
-- Decide whether the PDumper binaries ship. The same Apache 2.0 terms
-  allow it; today they are put in `!Boot.Resources.!PrintDefs.PDumpers` by
-  hand.
 
 ## 5. The print dialogue (P5)
 

@@ -236,14 +236,23 @@ with 5.30's own pieces:
   NetPrinters' `c/prdefs`. All 158 files that 5.30 ships parse. PostScript
   definitions (class `ps`) are not printed this way: add those printers by
   network address.
-- **PDumpers**: 5.30's 32-bit modules (PDumperLJ, PDumperDM, PDumperE2
-  and so on), loaded through the translator. The back end looks for each
-  in turn in `Printers:PDumpers.`, `<Printers$Dir>.PDumpers.` and
-  `<PrintDefs$Dir>.PDumpers.`, if it is not loaded already. Our
-  `Printers$Dir` is in ResourceFS, so the place on the card for them is
-  `!Boot.Resources.!PrintDefs.PDumpers`. They register
-  with PDriver as before. A back end reads the list with
-  `PDriver_MiscOpForDriver` R8 21, R0 `&80000100`.
+- **PDumpers**: 5.30's seven 32-bit modules, unchanged: PDumperCX, CX2,
+  DM, E2, IW, LJ and PCL. Every definition 5.30 ships names one of them.
+  !Boot carries them in `!Boot.Resources.!PrintDefs.PDumpers`, with
+  their Apache 2.0 `LICENSE` and a `NOTICE`. `Tools.mkboot` copies them at
+  build time from RISC OS Open's `HardDisc4.5.30.zip`
+  (`Printing.!Printers.PDumpers`) and checks each against its SHA-256;
+  the binaries are not kept in the source tree.
+  - **Loading.** A PDumper is loaded when a job needs it, as an
+    `*RMEnsure` would: if it has not registered, the back end `*RMLoad`s
+    it through the translator. It looks in turn in `Printers:PDumpers.`
+    (a 5.30 `!Printers` that has been seen sets `Printers$Path`),
+    `<Printers$Dir>.PDumpers.` and `<PrintDefs$Dir>.PDumpers.`.
+  - **Missing.** A PDumper that is in none of these places fails the job
+    with "*printer* needs the printer dumper *name*, which is not in
+    !Boot.Resources.!PrintDefs.PDumpers or would not load".
+  - They register with PDriver as before. A back end reads the list with
+    `PDriver_MiscOpForDriver` R8 21, R0 `&80000100`.
 - **PDumperSupport** (`&41B00`, `Sources/Printing/PDumperSpt`) is ours, in
   C. It provides the same ten SWIs as 5.30's: `PDumper_Info`, `Claim`,
   `Free`, `Find`, `StartJob`, `TidyJob`, `SetColour`, `PrepareStrip`,
@@ -305,8 +314,11 @@ maps to a definition).
 ### Configure
 
 On the Printers page, **Add an older printer...** opens a dialogue:
-- Maker, Model and Quality lists from `!PrintDefs`. A USB printer's model
-  is preselected from USBMap.
+- Maker, Model and Quality lists from `!PrintDefs`. The Model list has
+  every definition in the maker's directory and one directory down,
+  where 5.30 keeps a printer with its `!ReadMe` (`Epson.StyCol600`); that
+  is all 158 definitions. A USB printer's model is preselected from
+  USBMap.
 - How the printer is connected: a USB printer found, network raw, LPR, or
   a file.
 - Add.
@@ -346,7 +358,17 @@ in the address (`file:<path>`, `socket://host`, `lpd://host/queue` or
   It prints `files/oldprinter.pdf` for a LaserJet 4 (PCL, 300 dpi, grey),
   an FX-80 (ESC/P, 60 x 72 dpi), a DeskJet 850C (PCL, 4 planes) and a
   Stylus Colour (ESC/P2, 360 dpi). `test/prncheck` decodes each stream to
-  an image and checks its resolution and size.
+  an image and checks its resolution and size. It then prints
+  `files/shapes.pdf` with the other four PDumpers (a Canon BJC-210 (CX), a
+  BJC-5500 (CX2), an ImageWriter II (IW) and an i-Sensys MF4690PL (PCL,
+  decoded)). Last, it checks that a PDumper that is nowhere gives the
+  error above. With `PDUMPERS='<image>/work/disc/!Boot/Resources/!PrintDefs/PDumpers'`
+  it runs the copies that !Boot ships.
+- `Sources.SystemRes.DesktopBoot.Configure.test`'s `oldertest` runs the
+  dialogue's own lists (`c/prntsetup`) over `!PrintDefs`. All 158
+  definitions must be offered and read, with all their modes. That covers
+  every model of all seven PDumpers: CX 20, CX2 16, DM 43, E2 12, IW 1,
+  LJ 37 and PCL 1.
 - `PDHOST_SETDRIVER=<file>` makes `pdhost` write out the SetDriver
   configuration it gave the PDumper. `files/rpc530-lj4.bas` and
   `files/rpc530-fx80.bas` give that configuration to RISC OS 5.30's own

@@ -90,6 +90,21 @@ pdumpers: $(WORK)/pdhost
 	  $(WORK)/stylus.prn iso_a4_210x297mm
 	python3 -I prncheck $(WORK)/stylus.prn $(WORK)/stylus.png | tee $(WORK)/stylus.txt
 	grep -q 'ESC/P2: 360 x 360 dpi' $(WORK)/stylus.txt
+	@# the other four of 5.30's seven: each loads, registers and prints a page
+	@# (Canon BJ and ImageWriter streams are not decoded here)
+	$(WORK)/pdhost '$(PDUMPERS)' $(PDUMPSPT)/Resources/Palettes '$(PRINTDEFS)/Canon/BJC-210,fc6' 0 files/shapes.pdf \
+	  $(WORK)/cx.prn iso_a4_210x297mm
+	test -s $(WORK)/cx.prn
+	$(WORK)/pdhost '$(PDUMPERS)' $(PDUMPSPT)/Resources/Palettes '$(PRINTDEFS)/Canon/BJC5500_A2,fc6' 0 files/shapes.pdf \
+	  $(WORK)/cx2.prn iso_a4_210x297mm
+	test -s $(WORK)/cx2.prn
+	$(WORK)/pdhost '$(PDUMPERS)' $(PDUMPSPT)/Resources/Palettes '$(PRINTDEFS)/Apple/ImgWriteII,fc6' 0 files/shapes.pdf \
+	  $(WORK)/iw.prn iso_a4_210x297mm
+	test -s $(WORK)/iw.prn
+	$(WORK)/pdhost '$(PDUMPERS)' $(PDUMPSPT)/Resources/Palettes '$(PRINTDEFS)/Canon/MF4690PL,fc6' 0 files/shapes.pdf \
+	  $(WORK)/pcl.prn iso_a4_210x297mm
+	python3 -I prncheck $(WORK)/pcl.prn $(WORK)/pcl.png | tee $(WORK)/pcl.txt
+	grep -q 'PCL: 150 dpi, raster width 1176 px' $(WORK)/pcl.txt
 	@# a PDumper that is nowhere: the job fails with an error that says where it belongs
 	@mkdir -p $(WORK)/nodumpers
 	! $(WORK)/pdhost $(WORK)/nodumpers $(PDUMPSPT)/Resources/Palettes '$(PRINTDEFS)/HP/LasJet-4,fc6' 2 files/shapes.pdf \
