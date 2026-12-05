@@ -72,8 +72,8 @@ $(OBJ)/%.o: c/% h/venc h/mmalmsg $(OBJ)/VideoEncodeHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # !Recorder, the screen recorder (Apps.Recorder, Doc.Plans.ScreenRecording),
-# built there on the SDK and carried in ResourceFS as Apps.!Recorder, which
-# Configure's "Screen recording" entry starts (RecordSetup).
+# built there on the SDK and carried in ResourceFS as Apps.!Recorder (and
+# in the card's $.Apps by Tools.mkdiscapps).
 RECORDER := ../../../Apps/Recorder
 $(RECORDER)/work/RecorderApp,e1f $(RECORDER)/work/Templates $(RECORDER)/work/Sprites,ff9 \
 $(RECORDER)/work/Sprites11,ff9: FORCE
