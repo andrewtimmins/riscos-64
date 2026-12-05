@@ -1320,7 +1320,9 @@ def build(a):
         # Debian's ALSA library reads /usr/share/alsa/alsa.conf, which is not
         # here (share/alsa is not mapped: a system directory); without it
         # Debian's PortAudio asserts as it lists devices (Xournal++ on the
-        # Pinebook, 25/11/2026).  With it there are simply no ALSA devices.
+        # Pinebook, 25/11/2026).  !UnixGUI's launcher then adds its own
+        # share/alsa/riscos.conf after it, making ALSA's default device the
+        # pulse plugin on our libpulse (05/12/2026, LinuxBinaries 6.2).
         L.append("  export ALSA_CONFIG_PATH=$A/share/alsa/alsa.conf ALSA_CONFIG_DIR=$A/share/alsa")
     if terminal:
         L.append("  export TERMINFO_DIRS=$A/share/terminfo${TERMINFO_DIRS:+:$TERMINFO_DIRS}")

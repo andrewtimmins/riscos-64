@@ -1,0 +1,288 @@
+# 7. Printing
+
+## Introduction
+
+A RISC OS 5.30 program prints by selecting a job on an open file with the
+PDriver SWIs, drawing each page with ordinary graphics calls, and ending
+the job; the printer driver turns the drawing into the printer's language
+and the printer manager (!Printers) sends it. RiscOS-64 keeps **that front
+door unchanged** and replaces everything behind it:
+
+- **PDriver** (chunk &80140, RISC OS 5.30's) records each page and writes
+  vector **PDF**.
+- What a program writes to `printer:` arrives at the **PrintJob** filing
+  system and becomes a job in **PrintSpool** (chunk &82740, new), the print
+  queue, kept on disc per person.
+- **Back ends** (modules) take jobs from the queue: PrintSpool's own
+  "Print to PDF", and **NetPrinters** (chunk &830C0, new) for IPP, IPP over
+  USB, raw socket (port 9100) and LPR printers.
+- **!Printers** is the queue's desktop face and speaks RISC OS 5.30's
+  printer manager protocol, so old programs' Print still works.
+- **libcups** gives Linux programs a CUPS client library on PrintSpool.
+
+```mermaid
+flowchart LR
+  A[RISC OS program] -->|PDriver_SelectJob on printer:| P[PDriver: pages -> PDF]
+  P -->|writes PDF to printer: = PrintJob:| FS[PrintJob filing system 14]
+  X[*PrintFile / !Printers / libcups] -->|PrintSpool_Submit| Q
+  FS -->|on close| Q[PrintSpool queue<br/>Choices Printing.Spool.uid.id]
+  Q -->|work word set| B1[built-in pdf: back end]
+  Q -->|work word set| B2[NetPrinters: IPP, Socket, LPR]
+  B2 -->|PrintSpool_NextJob / JobProgress / JobDone| Q
+  B2 --> PR[(printer)]
+```
+
+## PDriver (changed)
+
+### Technical details
+
+`PDriver` has every RISC OS 5.30 SWI from PDriver_Info to PDriver_JPEGSWI
+at the same numbers (`Sources/Printing/PDriver/cmhg/PDriverHdr`). The
+differences (`Sources/Printing/PDriver/c/module`, header):
+
+- **One driver, PDF.** Printer type 21 (PDF), a new type beside RISC OS
+  5.30's 0 to 20; driver version 100. The sharer's calls (DeclareDriver
+  and the rest) are kept for programs that ask; this driver is the one
+  declared.
+- **Interception is per thread.** RISC OS 5.30 takes the whole machine's
+  graphics while a job is selected. Here only the thread that selected the
+  job is redirected; other tasks keep drawing on the screen while one
+  prints. WrchV, VduV (for OS_Plot, OS_SetColour, OS_SpriteOp), DrawV and
+  ColourV are claimed only while some thread has a job selected, and
+  Service_Print tells the Font Manager the same.
+- **At PDriver_EndJob** the pages go out as PDF through the job's file
+  handle. If that file is a PrintSpool job (`printer:`), the copies asked
+  for are given to the spool with PrintSpool_SetJobOptions instead of
+  being drawn again.
+- **PDumpers** registering for the DP driver (MiscOpForDriver, R8 = 7,
+  reason &80000000) are kept in a list that a PDumper back end can read.
+- Errors are RISC OS 5.30's (&5C0 onwards).
+- Module is SMP-safe.
+
+### PDriver_MiscOp reason &80000100 (new)
+
+| | |
+|---|---|
+| On entry | R0 = &80000100; R1 index (0 first) |
+| On exit | R1 next index, or -1 at the end; R2 PDumper number; R3 workspace; R4 branch address; R5 reasons; R6 strip types; R7 version, as registered |
+| Source | `Sources/Printing/PDriver/c/module`, MiscOp |
+
+MiscOp 0 (AddFont) and 1 (RemoveFonts) are accepted and do nothing; 2
+(ListFonts) lists none.
+
+### * Commands
+
+`*PDriverInfo`: the driver, its page size and its jobs.
+
+## The PrintJob filing system (new)
+
+Filing system number 14 (RISC OS 5.30's `fsnumber_printer`, whose successor
+this is). Printer$Path is `PrintJob:`, so whatever a program writes to
+`printer:` arrives here: a file opened for output is a new job, its bytes
+kept in memory; closing it hands the document to the queue.
+`PrintJob:<name>` names a printer; with no name it is the person's current
+printer. Source: `Sources/Printing/PrintSpool/c/fs`.
+
+## PrintSpool (new)
+
+### Overview
+
+The print queue (`Sources/Printing/PrintSpool/c/module`; interface
+`Sources/Lib/KernelLib/h/printspool`):
+
+```
+<Boot$ChoicesRW>.Printing.Printers             the machine's printers
+<Boot$ChoicesRW>.Printing.Spool.<uid>.<id>     one directory per job:
+      Document   the document     Job   its record and options
+```
+
+- SWIs change the queue in memory under one mutex and wake a worker
+  (OS_Worker, a thread of no task, so root), which writes records, moves
+  documents, runs the built-in Print to PDF back end, issues
+  Service_PrintSpoolChanged, broadcasts Message_PrintSpoolChanged and tells
+  the watchers.
+- **No SWI waits on a printer.** Back ends are modules with their own
+  threads; they take jobs with PrintSpool_NextJob when their work word is
+  set.
+- Formats: PDF, PostScript, PCL, raw, text, or a RISC OS file kept with its
+  type (`PS_FORMAT_*`). The format is detected from the content unless
+  Submit's bit 2 gives a file type.
+- A person sees and changes their own jobs; an administrator (uid 0 or group
+  wheel, gid 10) everyone's and the printers (`ps_caller`).
+- Up to 32 printers, 16 back ends, 8 watchers; a person's last 20 finished
+  jobs are kept for a week for reprinting.
+- The built-in printer **PDF** (`pdf:`) copies the document to the
+  directory named after `pdf:`, or else the owner's `Printed` directory in
+  their home (`run_pdf`).
+- Options are text, `key=value` lines, using IPP's keyword names (`copies`,
+  `sides`, `media`, `print-color-mode`, `number-up`, `page-ranges`, ...).
+
+### Records
+
+`ps_job_t` (256 bytes): id, state (IPP job-state: 3 pending, 4 held, 5
+processing, 6 stopped, 7 cancelled, 8 aborted, 9 completed), flags (bit 0
+held by person, 1 paused, 2 kept, 3 needs attention, 4 from PDriver, 5
+RISC OS file), owner uid, pages, pages done, copies, size, submitted and
+finished times (5-byte RISC OS times in 8 bytes), format, file type,
+printer name [32], title [96], reason [72].
+
+`ps_printer_t` (256 bytes): flags (bit 0 default, 1 found on the network, 2
+accepting, 3 colour, 4 duplex, 5 marker levels, 6 no back end, 7 paused),
+state (IPP: 3 idle, 4 processing, 5 stopped), jobs queued, back end, name
+[32], model [64], URI [112], reason [32].
+
+### SWI calls
+
+All PrintSpool SWIs are SMP-safe, take the queue's mutex briefly, never
+block on a printer, and may be called from any thread, task or module.
+Errors (`ErrorNumber_PrintSpool_*`): &82740 no such job, &82741 no such
+printer, &82742 not your job, &82743 cancelled, &82744 not allowed
+(administrator only), &82745 buffer too small, &82746 not a registered back
+end, &82747 spool write (queue not ready), &82748 bad options, &82749 bad
+reason.
+
+| SWI | Name | On entry | On exit |
+|---|---|---|---|
+| &82740 | Submit | R0 flags: bit 0 take (delete the file after reading), bit 1 hold, bit 2 R5 is a file type; R1 document path; R2 printer name or 0 (current); R3 options text or 0; R4 title or 0 (the leaf); R5 file type | R0 job id. The document is read at once, as the caller |
+| &82741 | Control | R0 reason: 0 pause, 1 resume, 2 hold, 3 release, 4 cancel, 5 reprint (out R0 new id), 6 move (R2 printer), 7 pause printer, 8 resume printer (R1 printer name; administrators), 9 delete; R1 job id (or printer name) | |
+| &82742 | EnumerateJobs | R0 flags: bit 0 everyone's (administrators), bit 1 finished jobs; R1 printer or 0; R2 buffer; R3 size; R4 start index | R4 next index or -1; R5 records written (each a `ps_job_t`) |
+| &82743 | JobInfo | R0 job id; R1 buffer; R2 size; R3 bit 0 also the job's options | Buffer: the `ps_job_t`, then (bit 0) its options text; R2 size needed on BufferSmall; R4 pointer to the document's path; R5 its size |
+| &82744 | SetJobOptions | R0 bit 0: R1 is a job id (else a PrintJob file handle); R1; R2 options; R3 title | R0 job id (0 for a handle) |
+| &82745 | EnumeratePrinters | R0 bit 0 include printers found on the network; R1 buffer; R2 size; R3 start | R3 next or -1; R4 written (each a `ps_printer_t`) |
+| &82746 | PrinterAttributes | R0 bit 0 the machine's defaults (else the back end's report); R1 printer; R2 buffer; R3 size | R4 length; text copied (R2 = 0 to ask the size) |
+| &82747 | SetPrinter | R0 reason: 0 add (R1 name, R2 URI, R3 model, R4 defaults), 1 remove, 2 make default, 3 set defaults (R2 options merged), 4 make current for the caller, 5 rename (R2 new name), 6 read current (out R1 name), 7 test page (out R0 job id). Add, remove, default, defaults and rename are administrator only | |
+| &82748 | Watch | R0 0 start, else stop; R1 task handle, or 0 for a module (one shared word) | R0 address of the watcher's word (0 if no slot). Set to 1 at once. When the queue changes the word is set and, for a task, event 13 is posted with `Wimp_SendMessage` |
+| &82749 | RegisterBackend | R0 flags: bit 0 discovers printers; R1 name; R2 URI schemes, comma separated; R3 formats (MIME types) | R0 back end handle; R1 address of its work word (RMA), set when there may be work |
+| &8274A | DeregisterBackend | R0 handle | |
+| &8274B | NextJob | R0 handle; R1 buffer; R2 size | R0 job id (0 none). Buffer: the `ps_job_t`, then printer URI, document path and merged options, each zero-terminated; R3, R4 offsets of the path and options. R2 size needed on BufferSmall |
+| &8274C | JobProgress | R0 handle; R1 job; R2 pages done; R3 IPP keyword or 0 (a printer-state reason) | R0 1 if the job is paused. Error Cancelled if cancelled |
+| &8274D | JobDone | R0 handle; R1 job; R2 error block or 0; R3 bit 0 requeue (try again in 30 s) | |
+| &8274E | PrinterFound | R0 handle; R1 bit 0 lost; R2 URI; R3 name; R4 model; R5 attributes text | |
+| &8274F | PrinterStatus | R0 handle; R1 URI; R2 attributes text | |
+| &82750 | SelfTest | | R0 failures |
+
+Source: `Sources/Printing/PrintSpool/c/module`, the `swi_*` functions.
+
+### Service calls
+
+| Service | Number | Meaning |
+|---|---|---|
+| Service_PrintSpoolChanged | &81C50 | Issued by the worker: R2 what (0 job added, 1 job state, 2 job removed, 3 printer added, 4 printer removed, 5 printer state, 6 default changed, 7 needs attention), R3 job id, R4 printer name or 0, R5 IPP keyword or 0 |
+| Service_PrintSpoolStarting | &81C51 | Issued when the queue is ready: back ends should register now |
+
+### Wimp messages
+
+| Message | Number | Contents |
+|---|---|---|
+| Message_PrintSpoolOpen | &82741 | To !Printers: +20 = 1 and a path at +24: open the print dialogue for that file; otherwise open the queue window (`Sources/Desktop/Printers/c/printers`) |
+| Message_PrintSpoolChanged | &82740 | Broadcast by PrintSpool's worker (sender 0) for each change it announces: +20 what (as the service's R2), +24 the job's id or 0, +28 the printer's name (32 bytes) or empty. A change with no event of its own (a back end coming or going, a job's progress) is sent as 5, printer state. Nobody need reply. !Printers refreshes its queue window on it instead of polling; watchers registered with PrintSpool_Watch are still told through their word and event 13 |
+
+### * Commands
+
+| Command | Syntax |
+|---|---|
+| *PrintQueue | lists printers and your jobs (an administrator's: everyone's) |
+| *PrintFile | `*PrintFile <file> [<printer>]`: PDF, PostScript, PCL or text to the queue |
+| *Desktop_Printers | starts !Printers (use *Desktop) |
+
+## Writing a back end
+
+1. On Service_PrintSpoolStarting (and at initialisation, in case the queue
+   is already running), call PrintSpool_RegisterBackend with the URI
+   schemes you serve and the MIME types you accept. Keep the handle and the
+   work word.
+2. In your own thread, wait for the work word to become non-zero (for
+   example with OS_Futex), clear it, and call PrintSpool_NextJob until it
+   returns 0.
+3. Send the document; report with JobProgress (stop if it returns
+   Cancelled; wait while it says paused) and finish with JobDone.
+4. If you discover printers, set bit 0 at registration and call
+   PrinterFound and PrinterStatus.
+
+NetPrinters registers three back ends this way: IPP (`ipp,ipps,usb-ipp`,
+discovers), Socket (`socket`, discovers) and LPR (`lpd`), each taking
+`application/pdf,application/postscript,application/vnd.hp-pcl`
+(`Sources/Networking/NetPrinters/c/jobs`, `backends`).
+
+## NetPrinters (new)
+
+Printers on the network and on USB (IPP over USB), and sharing PrintSpool
+printers with other computers over IPP. Module is SMP-safe; its work runs
+on its own worker threads (`np_net`, `np_jobs`). Source:
+`Sources/Networking/NetPrinters/c/module`, `c/jobs`, `c/mdns`, `c/ipp`,
+`c/server`, `c/usbipp`.
+
+| SWI | Name | On entry | On exit |
+|---|---|---|---|
+| &830C0 | NetPrinters_Found | R0 index; R1 buffer; R2 size | R0 next index, or -1 at the end; buffer `instance\0uri\0make-and-model\0`; R3 length |
+| &830C1 | NetPrinters_Share | R0 0: R1 printer, out R0 1 if shared. R0 1: R1 printer, R2 1 share / 0 stop (administrators). R0 2: R1 buffer, R2 size; out the shared names comma separated, R3 length | |
+| &830C2 | NetPrinters_SelfTest | | R0 failures |
+
+Errors: &4B5 (administrator only, or a message such as "Buffer too small"),
+&1E6 unknown SWI. Shared printers are kept in
+`<Boot$ChoicesRW>.Printing.Shared` (at most 8).
+
+`*NetPrinters [Status | Discover | Found | Info <uri> | Caps <uri> | Validate <uri> [<type>] | Print <uri> <file> [-Type <mime>] [-Raster] [-Hold] [-TwoStep] | Jobs <uri> [Completed] | Cancel <uri> <id> | Raw <host>[:<port>] <file> | LPR <host> <queue> <file> | Share <printer> On|Off | Shares | Log | SelfTest]`
+(`cmhg/NetPrintersHdr`).
+
+## !Printers and the print dialogue
+
+`!Printers` (`Sources/Desktop/Printers/c/printers`) is started at every
+desktop by PrintSpool (`*Desktop_Printers`). It puts a printer icon on the
+right of the icon bar (Select the queue window, Menu its menu, Adjust
+nothing) and implements RISC OS 5.30's printer manager protocol:
+
+- **Message_PrintSave** (&80142) from a program: answered with
+  **Message_PrintTypeOdd** (&80145), "the printer is free: print it yourself
+  now, through PDriver, to `printer:`". A program that can answers
+  Message_PrintTypeKnown (&80146) and prints. If the message bounces,
+  DataSaveAck asks for the document and !Printers prints it itself.
+- **DataSave** on the icon, then the same; **DataLoad** of a file from the
+  Filer: printed as it is.
+- What it prints itself goes through PDriver like any program: text in
+  Corpus, Draw files through DrawFile, sprites and JPEGs. PDF, PostScript
+  and PCL go to the queue as they are (PrintSpool_Submit).
+
+**The print dialogue** (new): a preview (the page drawn into a 90 dpi,
+32-bit sprite), printer, copies (1 to 99), page range, sides, colour,
+paper (A4 or US Letter), pages per sheet or booklet, and Print or Save as
+PDF. Print submits with the options `copies`, `sides`, `print-color-mode`,
+`media`, and `number-up` or `booklet=true` (`dialogue_print`). Start it for
+a file with `!Printers -print <file>`; a second copy given `-print` sends
+Message_PrintSpoolOpen to the first.
+
+## libcups (new, for Linux programs)
+
+`libcups.so.2` (`Sources/Ports/recipes/libcups`, `files/cups.c`) is
+RiscOS-64's own CUPS client library on PrintSpool, written from CUPS's
+published API documentation, with no CUPS server. Debian programs
+(LibreOffice, Chromium, Wine's winspool) see the machine's printers and
+print to PrintSpool's queue:
+
+- destinations: cupsGetDests(2), cupsGetNamedDest, cupsGetDest,
+  cupsEnumDests, cupsGetDefault(2), from PrintSpool_EnumeratePrinters;
+- printing: cupsPrintFile(s), and Create-Job with its documents
+  (cupsCreateDestJob, cupsStartDestDocument, cupsWriteRequestData,
+  cupsFinishDestDocument), to PrintSpool_Submit with IPP options;
+- jobs: cupsGetJobs(2), cupsCancelJob(2);
+- IPP message calls, with cupsDoRequest answering CUPS-Get-Printers,
+  CUPS-Get-Default, Get-Printer-Attributes, Print-Job, Get-Jobs and
+  Cancel-Job locally. PPD calls find no PPD (printers are driverless).
+- `lpr` and `lp` commands are built from the same library.
+
+Not yet: the HTTP connection calls GTK's CUPS print backend uses (httpPost,
+httpUpdate, ippRead and ippWrite on a connection) (`Recipe`, header).
+
+## Application notes
+
+- An existing RISC OS program needs no change: print through PDriver to
+  `printer:` as before. The result is a PDF job in the queue.
+- A native program that already has a PDF (or PostScript, PCL, text) should
+  call PrintSpool_Submit directly rather than drawing it through PDriver.
+- To offer a print dialogue, start `!Printers -print <file>` with the file.
+- To follow the queue, use PrintSpool_Watch and re-read with
+  EnumerateJobs when your word is set.
+
+## Related
+
+- `Doc/Plans/Printing`, `Doc/Plans/Printing-530.md`, `Doc/Plans/Printing-Network.md` (design; code wins)

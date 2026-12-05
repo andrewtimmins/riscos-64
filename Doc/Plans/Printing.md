@@ -126,9 +126,11 @@ fails with Buffer too small (&82745) if it was too small.
             &82748 Bad option text        &82749 Unknown reason
 
     Messages
-      &82740  Message_PrintSpoolChanged  broadcast by !Printers after a
-              Watch word changes: +20 reason (as the service), +24 job id,
-              +28 printer name (32).  Others may listen; none need reply.
+      &82740  Message_PrintSpoolChanged  broadcast by PrintSpool's worker
+              for each change (05/12/2026; first planned as !Printers'
+              after a Watch word changed): +20 reason (as the service),
+              +24 job id, +28 printer name (32).  Others may listen;
+              none need reply.
       &82741  Message_PrintSpoolOpen     sent to !Printers (or broadcast):
               open the queue window; +20 job id to show, or 0.
 
