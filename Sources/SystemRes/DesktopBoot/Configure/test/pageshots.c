@@ -35,6 +35,7 @@
 #include "themepage.h"
 #include "sndpage.h"
 #include "prntpage.h"
+#include "qpage.h"
 
 static FILE *out;
 static ui_item_t items[512];
@@ -795,6 +796,78 @@ static void printers(void)
   shot("printers-add", PRP_DWIDTH, NULL, prp_dialogue_v, &m);
 }
 
+/* --- !Printers' queue and print dialogue (Desktop.Printers c.qlayout) ---------- */
+
+static void qp_toolbar_v(const void *m) { qp_toolbar(m); }
+static int  qp_layout_v(const void *m) { return qp_layout(m); }
+static int  qp_dialogue_v(const void *m) { return qp_dialogue(m); }
+
+static void add_qjob(qp_model_t *m, unsigned id, const char *title, const char *printer, uint32_t state,
+                     unsigned pages, unsigned done, const char *reason)
+{
+  ps_job_t *j = &m->jobs[m->njobs++];
+
+  memset(j, 0, sizeof *j);
+  j->id = id;
+  snprintf(j->title, sizeof j->title, "%s", title);
+  snprintf(j->printer, sizeof j->printer, "%s", printer);
+  j->state = state;
+  j->pages = pages;
+  j->pages_done = done;
+  snprintf(j->reason, sizeof j->reason, "%s", reason);
+}
+
+static void queue(void)
+{
+  static qp_model_t m;
+  char              ink[200];
+
+  load_messages("../../../Desktop/Printers");
+  memset(&m, 0, sizeof m);
+  m.module = true;
+  m.nprinters = 2;
+  snprintf(m.printers[0].name, sizeof m.printers[0].name, "Office");
+  m.printers[0].flags = PS_PRINTER_DEFAULT_FLAG;
+  snprintf(m.printers[1].name, sizeof m.printers[1].name, "PDF");
+  snprintf(m.printers[1].uri, sizeof m.printers[1].uri, "pdf:");
+  add_qjob(&m, 41, "Holiday letter", "Office", PS_JOB_PROCESSING, 3, 1, "");
+  add_qjob(&m, 42, "Invoice 1182.pdf", "Office", PS_JOB_PENDING, 1, 0, "");
+  add_qjob(&m, 43, "Garden plan", "Office", PS_JOB_HELD, 2, 0, "");
+  add_qjob(&m, 44, "Photos", "PDF", PS_JOB_PENDING, 6, 0, "");
+  m.selected = 0;
+  qp_ink("marker-names=Black,Cyan,Magenta,Yellow\nmarker-levels=80,45,60,10\nmarker-low-levels=15,15,15,15\n",
+         ink, sizeof ink);
+  CHECK(strstr(ink, "Yellow 10% (low)") != NULL);
+  snprintf(m.ink, sizeof m.ink, "Ink: %.180s", ink);
+  snprintf(m.printer_state, sizeof m.printer_state, "Office is printing");
+  shot("queue", QP_WIDTH, qp_toolbar_v, qp_layout_v, &m);
+  CHECK(showed("Printing page 2 of 3") && showed("Held") && showed("Pause"));
+  m.section = QP_FINISHED;
+  m.njobs = 0;
+  add_qjob(&m, 40, "Minutes", "PDF", PS_JOB_COMPLETED, 2, 2, "Saved as ADFS::HardDisc.$.Printed.Minutes/pdf");
+  add_qjob(&m, 39, "Label", "Office", PS_JOB_ABORTED, 1, 0, "Printer not responding");
+  shot("queue-finished", QP_WIDTH, qp_toolbar_v, qp_layout_v, &m);
+  CHECK(showed("Reprint") && showed("Failed: Printer not responding"));
+  m.section = QP_WAITING;
+  m.njobs = 0;
+  m.selected = -1;
+  shot("queue-empty", QP_WIDTH, qp_toolbar_v, qp_layout_v, &m);
+  CHECK(showed("Nothing waiting to print."));
+  /* the print dialogue */
+  memset(&m.d, 0, sizeof m.d);
+  snprintf(m.d.title, sizeof m.d.title, "ReadMe");
+  m.d.pages = 3;
+  m.d.page = 1;
+  m.d.all = true;
+  snprintf(m.d.copies, sizeof m.d.copies, "1");
+  snprintf(m.d.from, sizeof m.d.from, "1");
+  snprintf(m.d.to, sizeof m.d.to, "3");
+  m.d.colour = true;
+  m.d.nup = 1;
+  shot("print-dialogue", QP_DWIDTH, NULL, qp_dialogue_v, &m);
+  CHECK(showed("Page 1 of 3") && showed("Save as PDF") && showed("Per sheet"));
+}
+
 int main(void)
 {
   theme();
@@ -805,6 +878,7 @@ int main(void)
   jobs();
   firewall();
   printers();
+  queue();
   printf("pageshots: %d checks, %d failed\n", checks, failed);
   return failed != 0;
 }
