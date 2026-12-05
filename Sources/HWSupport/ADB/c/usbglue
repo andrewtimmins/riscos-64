@@ -1,0 +1,290 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* usbglue.c: the ADB module's class driver on the USB module's client
+ * interface (HWSupport.USB h.usbclient), after MTPFS's c.usbglue:
+ *   - match: Android's ADB interface, class &FF, subclass &42, protocol
+ *     1, with a bulk IN and a bulk OUT endpoint (a phone with "USB
+ *     debugging" on shows it beside MTP, which MTPFS takes);
+ *   - attach (USB's worker): the pipes and transfers made, a device slot
+ *     taken; nothing is said to the phone until a program connects;
+ *   - the transport: a message's header and its data as two bulk OUT
+ *     transfers, a zero-length one after data that fills whole packets
+ *     (as adb's own hosts end one); IN transfers as they come, short ones
+ *     allowed, the protocol's reader (c.adb) putting messages together;
+ *     each waited for by yielding, then sleeping a millisecond at a time;
+ *   - detach: the device marked gone, its pipes aborted and closed. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "swis.h"
+#include "threads.h"
+
+#define ADB_MODULE
+#include "usbclient.h"
+#include "adb.h"
+#include "adbmod.h"
+
+#define XFER_SIZE 65536u
+
+typedef struct {
+  bool              used, attached, gone;
+  adb_dev_t        *dev;
+  usbd_interface_t *iface;
+  usbd_device_t    *udev;
+  usbd_pipe_t      *in, *out;
+  usbd_xfer_t      *xin, *xout;
+  unsigned          packet;
+  /* what an IN transfer brought that the reader has not taken */
+  size_t            have, from;
+} glue_t;
+
+static glue_t              glue[ADB_DEVICES];
+static const usb_client_t *usb;
+static char                usb_state[160] = "USB has not been asked yet";
+static bool                registered;
+
+static void no_callback(usbd_xfer_t *xfer, void *priv, int status)
+{
+  (void)xfer;
+  (void)priv;
+  (void)status;
+}
+
+/* One transfer; false if it failed or the phone went.  *got moved. */
+static bool one(glue_t *g, usbd_pipe_t *pipe, usbd_xfer_t *x, unsigned n, bool in, unsigned ms,
+                unsigned *got, bool *timed_out)
+{
+  unsigned long start = adbm_now_cs(), limit = (ms + 9) / 10;
+  unsigned      spins = 0;
+  int           st;
+
+  *got = 0;
+  *timed_out = false;
+  usb->setup_xfer(x, pipe, g, n, in ? USBD_SHORT_XFER_OK : 0, 0, no_callback);
+  st = usb->transfer(x);
+  if (st == USBD_IN_PROGRESS) {
+    while (!__atomic_load_n(&x->done, __ATOMIC_ACQUIRE)) {
+      if (g->gone || adbm_now_cs() - start > limit) {
+        *timed_out = !g->gone;
+        usb->abort_pipe(pipe);
+        for (unsigned long until = adbm_now_cs() + 20;
+             !__atomic_load_n(&x->done, __ATOMIC_ACQUIRE) && adbm_now_cs() < until;)
+          thrd_yield();
+        return false;
+      }
+      if (++spins < 200)
+        thrd_yield();
+      else
+        adbm_sleep_ms(1);
+    }
+    st = x->status;
+  }
+  *got = x->actual;
+  return !g->gone && (st == USBD_NORMAL_COMPLETION || st == USBD_SHORT_XFER);
+}
+
+static long t_send(void *ctx, const void *buf, size_t len)
+{
+  glue_t        *g = ctx;
+  const uint8_t *b = buf;
+  unsigned       got;
+  bool           to;
+  size_t         at = 24;
+
+  if (g->gone || len < 24)
+    return -1;
+  memcpy(g->xout->buffer, b, 24);
+  if (!one(g, g->out, g->xout, 24, false, 5000, &got, &to))
+    return -1;
+  while (at < len) {
+    size_t take = len - at > XFER_SIZE ? XFER_SIZE : len - at;
+    memcpy(g->xout->buffer, b + at, take);
+    if (!one(g, g->out, g->xout, (unsigned)take, false, 5000, &got, &to))
+      return -1;
+    at += take;
+  }
+  if (len > 24 && ((len - 24) % g->packet) == 0 && !one(g, g->out, g->xout, 0, false, 5000, &got, &to))
+    return -1;
+  return (long)len;
+}
+
+static long t_recv(void *ctx, void *buf, size_t len, unsigned timeout_ms)
+{
+  glue_t  *g = ctx;
+  unsigned got = 0;
+  bool     to = false;
+  size_t   n;
+
+  if (g->gone)
+    return -1;
+  if (g->have == 0) {
+    if (!one(g, g->in, g->xin, XFER_SIZE, true, timeout_ms != 0 ? timeout_ms : 1, &got, &to))
+      return to ? 0 : -1;
+    g->have = got;
+    g->from = 0;
+    if (got == 0)
+      return 0;
+  }
+  n = len < g->have ? len : g->have;
+  memcpy(buf, (uint8_t *)g->xin->buffer + g->from, n);
+  g->from += n;
+  g->have -= n;
+  return (long)n;
+}
+
+const adb_transport_t *adb_glue_transport(void *ctx, adb_transport_t *t)
+{
+  t->send = t_send;
+  t->recv = t_recv;
+  t->ctx = ctx;
+  return t;
+}
+
+/* --- matching ------------------------------------------------------------------- */
+
+static bool adb_match(usbd_interface_t *iface)
+{
+  const usb_interface_descriptor_t *id = iface->idesc;
+
+  return id->interface_class == 0xFF && id->interface_subclass == 0x42 && id->interface_protocol == 1 &&
+         usb->find_endpoint(iface, UE_BULK, UE_DIR_IN) != NULL && usb->find_endpoint(iface, UE_BULK, 0) != NULL;
+}
+
+static bool adb_attach(usbd_interface_t *iface)
+{
+  const usb_endpoint_descriptor_t *ein = usb->find_endpoint(iface, UE_BULK, UE_DIR_IN);
+  const usb_endpoint_descriptor_t *eout = usb->find_endpoint(iface, UE_BULK, 0);
+  glue_t                          *g = NULL;
+  adb_dev_t                       *d;
+
+  for (unsigned i = 0; i < ADB_DEVICES && g == NULL; i++)
+    if (!glue[i].used)
+      g = &glue[i];
+  if (g == NULL || (d = adbm_new_device()) == NULL)
+    return false;
+  memset(g, 0, sizeof *g);
+  g->used = true;
+  g->iface = iface;
+  g->udev = iface->device;
+  g->packet = eout->max_packet != 0 ? eout->max_packet : 512;
+  if (usb->open_pipe(iface, ein->address, &g->in) != USBD_NORMAL_COMPLETION ||
+      usb->open_pipe(iface, eout->address, &g->out) != USBD_NORMAL_COMPLETION ||
+      (g->xin = usb->alloc_xfer(iface->device, XFER_SIZE)) == NULL ||
+      (g->xout = usb->alloc_xfer(iface->device, XFER_SIZE)) == NULL) {
+    if (g->in != NULL)
+      usb->close_pipe(g->in);
+    if (g->out != NULL)
+      usb->close_pipe(g->out);
+    if (g->xin != NULL)
+      usb->free_xfer(g->xin);
+    memset(g, 0, sizeof *g);
+    adbm_device_gone(d);
+    adbm_log("ADB: device %u: its pipes could not be made", iface->device->address);
+    return false;
+  }
+  g->dev = d;
+  g->attached = true;
+  d->usb = true;
+  d->glue = g;
+  snprintf(d->where, sizeof d->where, "USB %u", iface->device->address);
+  iface->softc = g;
+  adbm_log("ADB: device %u (%04X:%04X \"%s\") has USB debugging", iface->device->address,
+           (unsigned)iface->device->ddesc.vendor, (unsigned)iface->device->ddesc.product,
+           iface->device->product);
+  return true;
+}
+
+static void adb_detach(usbd_device_t *udev, void *softc)
+{
+  glue_t *g = softc;
+
+  if (g == NULL || g->udev != udev || !g->attached)
+    return;
+  g->gone = true;
+  usb->abort_pipe(g->in);
+  usb->abort_pipe(g->out);
+  if (g->dev != NULL) {
+    mtx_lock(&g->dev->lock);              /* no call in the pipes now */
+    if (g->dev->a_made)
+      g->dev->a.state = ADB_GONE;
+  }
+  usb->close_pipe(g->in);
+  usb->close_pipe(g->out);
+  usb->free_xfer(g->xin);
+  usb->free_xfer(g->xout);
+  g->attached = false;
+  if (g->dev != NULL) {
+    adb_dev_t *d = g->dev;
+    d->glue = NULL;
+    mtx_unlock(&d->lock);
+    adbm_device_gone(d);
+  }
+  adbm_log("ADB: USB device %u has gone", udev->address);
+  memset(g, 0, sizeof *g);
+}
+
+static const usbd_driver_t driver = { "adb", NULL, NULL, adb_match, adb_attach, adb_detach };
+
+void adb_glue_connect(void)
+{
+  _kernel_swi_regs r;
+  _kernel_oserror *e;
+
+  if (usb != NULL)
+    return;
+  memset(&r, 0, sizeof r);
+  r.r[0] = Service_USB_ClientInterface;
+  r.r[1] = Service_USB;
+  e = _kernel_swi(OS_ServiceCall, &r, &r);
+  if (e != NULL || r.r[1] != 0 || r.r[2] == 0 || r.r[3] < 1L) {
+    snprintf(usb_state, sizeof usb_state, "USB did not answer for its client interface");
+    return;
+  }
+  usb = (const usb_client_t *)(uintptr_t)r.r[2];
+  if (usb->register_driver(&driver) == USBD_NORMAL_COMPLETION) {
+    registered = true;
+    snprintf(usb_state, sizeof usb_state, "registered with USB");
+  } else {
+    snprintf(usb_state, sizeof usb_state, "USB refused the class driver");
+    usb = NULL;
+  }
+}
+
+void adb_glue_disconnect(bool usb_dying)
+{
+  if (usb != NULL && registered && !usb_dying)
+    usb->deregister_driver(&driver);
+  if (usb_dying)
+    for (unsigned i = 0; i < ADB_DEVICES; i++)
+      if (glue[i].used) {
+        glue[i].gone = true;
+        glue[i].attached = false;
+      }
+  registered = false;
+  usb = NULL;
+  snprintf(usb_state, sizeof usb_state, usb_dying ? "USB has gone" : "not registered");
+}
+
+void adb_glue_info(void)
+{
+  printf("ADB over USB: %s\r\n", usb_state);
+}

@@ -1,0 +1,382 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* mirrortest.c: the ADB host (HWSupport.ADB c.adb, c.adbkey) and the
+ * scrcpy client (c.scrcpy) on this computer, against a phone or an
+ * emulator's adbd over TCP, as the ADB module and !Mirror use them on
+ * the boards:
+ *
+ *   mirrortest unit                    the encodings, without a device
+ *   mirrortest live <host> <port> <jar> <out.h264> [seconds]
+ *       connect (CNXN, AUTH with our key if asked), push the server,
+ *       start it, open video and control, write the stream to out.h264
+ *       (Annex B, what VideoDecode is fed), then press Home and Back,
+ *       touch the screen's centre, type text, and say what came back.
+ *
+ * Lines beginning "EV " are for test/live to read. */
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "adb.h"
+#include "adbkey.h"
+#include "scrcpy.h"
+
+static int failed, checks;
+#define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failed++; } } while (0)
+
+static void ev(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void ev(const char *fmt, ...)
+{
+  va_list ap;
+  printf("EV ");
+  va_start(ap, fmt);
+  vprintf(fmt, ap);
+  va_end(ap);
+  printf("\n");
+  fflush(stdout);
+}
+
+/* --- a TCP transport ------------------------------------------------------- */
+
+static long tcp_send(void *ctx, const void *buf, size_t len)
+{
+  int    fd = *(int *)ctx;
+  size_t done = 0;
+
+  while (done < len) {
+    ssize_t n = send(fd, (const char *)buf + done, len - done, MSG_NOSIGNAL);
+    if (n <= 0)
+      return -1;
+    done += (size_t)n;
+  }
+  return (long)done;
+}
+
+static long tcp_recv(void *ctx, void *buf, size_t len, unsigned timeout_ms)
+{
+  int           fd = *(int *)ctx;
+  struct pollfd p = { fd, POLLIN, 0 };
+  int           r = poll(&p, 1, (int)timeout_ms);
+  ssize_t       n;
+
+  if (r == 0)
+    return 0;
+  if (r < 0)
+    return errno == EINTR ? 0 : -1;
+  n = recv(fd, buf, len, 0);
+  return n <= 0 ? -1 : (long)n;
+}
+
+/* --- unit ------------------------------------------------------------------ */
+
+static unsigned sessions, packets, configs, keys;
+static FILE    *h264;
+
+static void on_session(void *ctx, unsigned w, unsigned h)
+{
+  (void)ctx;
+  sessions++;
+  ev("session %ux%u", w, h);
+}
+
+static void on_packet(void *ctx, const uint8_t *data, size_t len, bool config, bool key, uint64_t pts)
+{
+  (void)ctx;
+  (void)pts;
+  packets++;
+  if (config)
+    configs++;
+  if (key)
+    keys++;
+  if (h264 != NULL)
+    fwrite(data, 1, len, h264);
+}
+
+static int unit(void)
+{
+  uint8_t      m[400];
+  char         cmd[600], *clip;
+  scr_video_t  v;
+  scr_sink_t   sink = { on_session, on_packet, NULL };
+  uint8_t      stream[200];
+  size_t       n = 0;
+  unsigned     w, h;
+
+  CHECK(scr_msg_key(m, SCR_DOWN, AK_HOME, 0, 0) == 14 && m[0] == 0 && m[1] == 0 && m[5] == 3);
+  CHECK(scr_msg_touch(m, SCR_DOWN, SCR_POINTER_MOUSE, 360, 760, 720, 1520, 1.0f, SCR_BUTTON_PRIMARY,
+                      SCR_BUTTON_PRIMARY) == 32);
+  CHECK(m[0] == 2 && m[2] == 0xFF && m[9] == 0xFF);                     /* pointer -1 */
+  CHECK(m[10] == 0 && m[13] == 0x68 && m[17] == 0xF8);                  /* x 360, y 760 */
+  CHECK(m[18] == 0x02 && m[19] == 0xD0 && m[20] == 0x05 && m[21] == 0xF0);  /* 720 x 1520 */
+  CHECK(m[22] == 0xFF && m[23] == 0xFF);                                /* pressure 1.0 */
+  CHECK(scr_msg_scroll(m, 1, 2, 3, 4, 0, -1.0f, 0) == 21 && m[0] == 3);
+  CHECK(m[15] == 0xF8 && m[16] == 0x00);                                /* -1/16 = -0x0800 */
+  CHECK(scr_msg_text(m, sizeof m, "h\xc3\xa9llo") == 11 && m[4] == 6);
+  CHECK(scr_msg_back(m, SCR_DOWN) == 2 && m[0] == 4);
+  CHECK(scr_msg_simple(m, SCR_ROTATE) == 1 && m[0] == 11);
+  CHECK(scr_msg_set_clipboard(m, sizeof m, 7, true, "abc") == 17 && m[0] == 9 && m[8] == 7 && m[9] == 1);
+  {
+    static const uint8_t dm[] = { 0, 0, 0, 0, 3, 'x', 'y', 'z', 1 };
+    CHECK(scr_device_msg(dm, 4, &clip) == 0 && clip == NULL);
+    CHECK(scr_device_msg(dm, sizeof dm, &clip) == 8 && clip != NULL && strcmp(clip, "xyz") == 0);
+    free(clip);
+  }
+  CHECK(scr_server_command(cmd, sizeof cmd, 0x12345678, 1024, 4000000, "h264") > 0);
+  CHECK(strstr(cmd, "scid=12345678") != NULL && strstr(cmd, "Server 5.0.1 ") != NULL);
+  CHECK(strstr(cmd, "tunnel_forward=true") != NULL && strstr(cmd, "audio=false") != NULL);
+  scr_socket_name(cmd, sizeof cmd, 0x92345678);
+  CHECK(strcmp(cmd, "localabstract:scrcpy_12345678") == 0);
+
+  /* a stream: dummy, name, codec, session, config packet, key frame, split anywhere */
+  stream[n++] = 0;
+  memset(stream + n, 0, 64);
+  memcpy(stream + n, "Pixel 7", 7);
+  n += 64;
+  memcpy(stream + n, "\x68\x32\x36\x34", 4); n += 4;
+  memcpy(stream + n, "\x80\0\0\0\0\0\x02\xd0\0\0\x05\xf0", 12); n += 12;
+  memcpy(stream + n, "\x40\0\0\0\0\0\0\0\0\0\0\x04", 12); n += 12;
+  memcpy(stream + n, "\0\0\0\x01", 4); n += 4;
+  memcpy(stream + n, "\x20\0\0\0\0\0\x10\0\0\0\0\x05", 12); n += 12;
+  memcpy(stream + n, "\0\0\0\x01\x65", 5); n += 5;
+  scr_video_init(&v, true);
+  for (size_t i = 0; i < n; i++)
+    CHECK(scr_video_feed(&v, stream + i, 1, &sink));
+  CHECK(strcmp(v.name, "Pixel 7") == 0 && v.codec == SCR_CODEC_H264);
+  CHECK(sessions == 1 && v.width == 720 && v.height == 1520);
+  CHECK(packets == 2 && configs == 1 && keys == 1);
+  scr_video_free(&v);
+  scr_fit(720, 1520, 400, 400, &w, &h);
+  CHECK(w == 189 && h == 400);
+  scr_fit(1520, 720, 400, 400, &w, &h);
+  CHECK(w == 400 && h == 189);
+
+  /* adbd's key form: 524 bytes base64'd (700 characters with padding) */
+  {
+    char pem[4096], name[] = "test@riscos64";
+    adbkey_t k;
+    uint8_t  token[20] = { 1, 2, 3 }, sig[512];
+    long     len = adbkey_make(pem, sizeof pem);
+    FILE    *f;
+    CHECK(len > 0 && adbkey_load(&k, pem, (size_t)len, name));
+    CHECK(strlen(k.pubkey) == 700 + 1 + strlen(name));
+    CHECK(k.key.sign(k.key.ctx, token, sig, sizeof sig) == 256);
+    /* for test/live: python checks the form and the signature */
+    if ((f = fopen("work/key.pem", "w")) != NULL) {
+      fputs(pem, f);
+      fclose(f);
+    }
+    if ((f = fopen("work/key.pub", "w")) != NULL) {
+      fputs(k.pubkey, f);
+      fclose(f);
+    }
+    if ((f = fopen("work/token.sig", "wb")) != NULL) {
+      fwrite(sig, 1, 256, f);
+      fclose(f);
+    }
+    adbkey_free(&k);
+  }
+  printf("Mirror unit: %d checks, %d failed\n", checks, failed);
+  return failed != 0;
+}
+
+/* --- live ------------------------------------------------------------------- */
+
+static long now_ms(void)
+{
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int live(const char *host, int port, const char *jar_path, const char *out, int seconds)
+{
+  struct sockaddr_in sa;
+  int                fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+  adb_transport_t    t = { tcp_send, tcp_recv, &fd };
+  adb_t              a;
+  adbkey_t           k;
+  char               pem[4096], sock[64], cmd[700], text[4096];
+  FILE              *f;
+  long               len, start;
+  uint8_t           *jar;
+  struct stat        st;
+  int                server, video, control;
+  uint32_t           scid;
+  scr_video_t        v;
+  scr_sink_t         sink = { on_session, on_packet, NULL };
+  uint8_t            m[400];
+
+  /* the key: made once, kept in work/ */
+  if ((f = fopen("work/adbkey.pem", "r")) != NULL) {
+    len = (long)fread(pem, 1, sizeof pem - 1, f);
+    fclose(f);
+  } else {
+    len = adbkey_make(pem, sizeof pem);
+    if (len > 0 && (f = fopen("work/adbkey.pem", "w")) != NULL) {
+      fwrite(pem, 1, (size_t)len, f);
+      fclose(f);
+    }
+  }
+  if (len <= 0 || !adbkey_load(&k, pem, (size_t)len, "mirrortest@riscos64")) {
+    ev("no-key");
+    return 1;
+  }
+  memset(&sa, 0, sizeof sa);
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons((uint16_t)port);
+  inet_pton(AF_INET, host, &sa.sin_addr);
+  if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+    ev("connect-failed %s", strerror(errno));
+    return 1;
+  }
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  adb_init(&a, &t, &k.key);
+  start = now_ms();
+  if (!adb_connect(&a, 30000)) {
+    ev("adb-failed state %d: %s", a.state, a.error);
+    return 1;
+  }
+  ev("adb online in %ld ms, version %08x, max %u, auth %s: %.60s", now_ms() - start, a.version,
+     a.max_payload, a.sent_pubkey ? "public key" : a.sent_signature ? "signature" : "none", a.banner);
+  adb_shell(&a, "getprop ro.build.version.release", text, sizeof text, 5000);
+  ev("android %s", strtok(text, "\r\n"));
+
+  if (stat(jar_path, &st) != 0 || (jar = malloc((size_t)st.st_size)) == NULL ||
+      (f = fopen(jar_path, "rb")) == NULL || fread(jar, 1, (size_t)st.st_size, f) != (size_t)st.st_size) {
+    ev("no-jar");
+    return 1;
+  }
+  fclose(f);
+  start = now_ms();
+  if (!adb_push(&a, jar, (size_t)st.st_size, SCR_JAR_DEVICE, 0644, (uint32_t)time(NULL), 10000)) {
+    ev("push-failed: %s", a.error);
+    return 1;
+  }
+  ev("pushed %lld bytes in %ld ms", (long long)st.st_size, now_ms() - start);
+  adb_shell(&a, "ls -l " SCR_JAR_DEVICE, text, sizeof text, 5000);
+  ev("on phone: %s", strtok(text, "\r\n"));
+
+  srand((unsigned)time(NULL));
+  scid = (uint32_t)rand() & 0x7FFFFFFFu;
+  scr_server_command(cmd, sizeof cmd, scid, 1024, 4000000, "h264");
+  {
+    char service[800];
+    snprintf(service, sizeof service, "shell:%s", cmd);
+    if ((server = adb_open(&a, service, 5000)) < 0) {
+      ev("server-failed");
+      return 1;
+    }
+  }
+  /* the server needs a moment to listen */
+  scr_socket_name(sock, sizeof sock, scid);
+  video = -1;
+  for (int tries = 0; tries < 50 && video < 0; tries++) {
+    char log[2048];
+    long n = adb_read(&a, server, log, sizeof log - 1, 100);
+    if (n > 0) {
+      log[n] = 0;
+      printf("SERVER %s", log);
+    }
+    video = adb_open(&a, sock, 2000);
+  }
+  if (video < 0) {
+    ev("video-socket-failed");
+    return 1;
+  }
+  if ((control = adb_open(&a, sock, 5000)) < 0) {
+    ev("control-socket-failed");
+    return 1;
+  }
+  ev("sockets open: video %d control %d", video, control);
+  h264 = fopen(out, "wb");
+  scr_video_init(&v, true);
+  start = now_ms();
+  {
+    bool pressed = false;
+    while (now_ms() - start < seconds * 1000L) {
+      uint8_t buf[65536];
+      long    n = adb_read(&a, video, buf, sizeof buf, 100);
+      if (n < 0) {
+        ev("video-closed");
+        break;
+      }
+      if (n > 0 && !scr_video_feed(&v, buf, (size_t)n, &sink)) {
+        ev("video-bad");
+        break;
+      }
+      /* the server's log, if any */
+      {
+        char log[2048];
+        long ln = adb_read(&a, server, log, sizeof log - 1, 0);
+        if (ln > 0) {
+          log[ln] = 0;
+          printf("SERVER %s", log);
+        }
+      }
+      /* input after a second: Home, then a touch at the centre */
+      if (!pressed && now_ms() - start > 1000 && v.width != 0) {
+        size_t l;
+        pressed = true;
+        l = scr_msg_key(m, SCR_DOWN, AK_HOME, 0, 0);
+        l += scr_msg_key(m + l, SCR_UP, AK_HOME, 0, 0);
+        ev("home-sent %d", adb_write(&a, control, m, l, 2000));
+        l = scr_msg_touch(m, SCR_DOWN, SCR_POINTER_MOUSE, (int)v.width / 2, (int)v.height / 2, v.width,
+                          v.height, 1.0f, SCR_BUTTON_PRIMARY, SCR_BUTTON_PRIMARY);
+        l += scr_msg_touch(m + l, SCR_UP, SCR_POINTER_MOUSE, (int)v.width / 2, (int)v.height / 2, v.width,
+                           v.height, 0.0f, SCR_BUTTON_PRIMARY, 0);
+        ev("touch-sent %d", adb_write(&a, control, m, l, 2000));
+      }
+    }
+  }
+  fclose(h264);
+  h264 = NULL;
+  ev("stream: device \"%s\" codec %08x %ux%u, %u packets (%u config, %u key), %ld ms", v.name, v.codec,
+     v.width, v.height, packets, configs, keys, now_ms() - start);
+  adb_shell(&a, "dumpsys window | grep -m1 mCurrentFocus", text, sizeof text, 5000);
+  ev("focus %s", strtok(text, "\r\n"));
+  adb_close(&a, control);
+  adb_close(&a, video);
+  adb_close(&a, server);
+  scr_video_free(&v);
+  adb_free(&a);
+  adbkey_free(&k);
+  close(fd);
+  return 0;
+}
+
+int main(int argc, char **argv)
+{
+  mkdir("work", 0755);
+  if (argc >= 2 && strcmp(argv[1], "unit") == 0)
+    return unit();
+  if (argc >= 6 && strcmp(argv[1], "live") == 0)
+    return live(argv[2], atoi(argv[3]), argv[4], argv[5], argc >= 7 ? atoi(argv[6]) : 5);
+  fprintf(stderr, "mirrortest unit | live <host> <port> <jar> <out.h264> [seconds]\n");
+  return 2;
+}

@@ -1,0 +1,57 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# !Mirror's host test: the ADB host (HWSupport.ADB c.adb, c.adbkey) and
+# the scrcpy client (c.scrcpy) built on this computer with mbedTLS.
+# "make test" runs the encodings and the key; test/live (Doc.Plans.
+# PhoneLink 9) runs "mirrortest live" against an emulator's adbd and
+# decodes what came back with GStreamer to look at.
+
+HOSTCC  ?= cc
+WORK    := work
+ADB     := ../../../HWSupport/ADB
+MBED    := ../../../Lib/mbedTLS/upstream
+CFLAGS  := -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -O1 -g -Wall -Wextra -Wno-unused-parameter \
+           -I$(WORK)/inc -I$(MBED)/include $(EXTRA)
+CORE    := $(ADB)/c/adb $(ADB)/c/adbkey ../c/scrcpy
+MBED_SRC := $(wildcard $(MBED)/library/*.c)
+MBED_OBJ := $(patsubst $(MBED)/library/%.c,$(WORK)/mbed/%.o,$(MBED_SRC))
+
+.PHONY: all test clean
+
+all: $(WORK)/mirrortest
+
+test: $(WORK)/mirrortest
+	./$(WORK)/mirrortest unit
+
+$(WORK)/inc/.made:
+	@mkdir -p $(WORK)/inc
+	ln -sf $(abspath $(ADB)/h/adb) $(WORK)/inc/adb.h
+	ln -sf $(abspath $(ADB)/h/adbkey) $(WORK)/inc/adbkey.h
+	ln -sf $(abspath ../h/scrcpy) $(WORK)/inc/scrcpy.h
+	touch $@
+
+$(WORK)/mbed/%.o: $(MBED)/library/%.c
+	@mkdir -p $(WORK)/mbed
+	@$(HOSTCC) -O2 -I$(MBED)/include -I$(MBED)/library -c -o $@ $<
+
+$(WORK)/libmbed.a: $(MBED_OBJ)
+	rm -f $@
+	ar rcs $@ $^
+
+$(WORK)/mirrortest: c/mirrortest.c $(CORE) $(ADB)/h/adb $(ADB)/h/adbkey ../h/scrcpy $(WORK)/libmbed.a | $(WORK)/inc/.made
+	$(HOSTCC) $(CFLAGS) -o $@ c/mirrortest.c $(foreach s,$(CORE),-x c $(s)) -x none $(WORK)/libmbed.a
+
+clean:
+	rm -rf $(WORK)

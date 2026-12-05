@@ -1,0 +1,635 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: ADB, an Android Debug Bridge host for RiscOS-64 (Doc.Plans.
+ * PhoneLink 7), our own code from the wire protocol's description
+ * (c.adb), SMP-safe.  Phones with USB debugging on, by USB (c.usbglue)
+ * or by TCP (a phone that listens on 5555: "adb tcpip", or an
+ * emulator), for !Mirror and anything else:
+ *   SWIs   ADB_Devices, Connect, Open, Read, Write, Close, Disconnect,
+ *          Push (h.adbmod)
+ *   *ADBDevices, *ADBConnect <host[:port]>, *ADBShell <device> <command>
+ * The host's RSA key (2048 bits, mbedTLS) is the machine's, made once
+ * in <Boot$ChoicesRW>.ADB.Key, owner-only; the phone asks "Allow USB
+ * debugging?" the first time it sees it.  Each call is made in the
+ * caller's thread with the device's lock held; a read waits in slices
+ * so that another thread's write (!Mirror's input) goes between. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "modlog.h"
+#include "resourcefiles.h"
+#include "simd.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+#include "time.h"
+
+#include "mbedtls_riscos64.h"
+
+#define ADB_MODULE
+#include "ADBHdr.h"
+#include "adb.h"
+#include "adbkey.h"
+#include "adbmod.h"
+#include "usbclient.h"
+
+#define Socket_Creat       0x41200
+#define Socket_Connect     0x41204
+#define Socket_Recv        0x41205
+#define Socket_Send        0x41208
+#define Socket_Setsockopt  0x4120C
+#define Socket_Close       0x41210
+#define Socket_Select      0x41211
+#define SOL_SOCKET         0xFFFFL
+#define SO_SNDTIMEO        0x1005L
+#define SO_RCVTIMEO        0x1006L
+#define IPPROTO_TCP        6L
+#define TCP_NODELAY        1L
+#define Resolver_GetHostByName 0x46000
+#define KEY_FILE           "<Boot$ChoicesRW>.ADB.Key"
+
+adb_dev_t       adb_devs[ADB_DEVICES];
+static mtx_t    devs_lock, key_lock;
+static adbkey_t key;
+static bool     key_ready;
+static void    *private_word;
+extern const void *Resources(void);       /* resources.mk: Apps.!Mirror */
+
+void adbm_log(const char *fmt, ...)
+{
+  char    line[300];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  modlog_say(line);
+}
+
+unsigned long adbm_now_cs(void)
+{
+  long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+void adbm_sleep_ms(unsigned ms)
+{
+  struct timespec t = { (time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000l };
+
+  (void)thrd_sleep(&t, NULL);
+}
+
+adb_dev_t *adbm_new_device(void)
+{
+  adb_dev_t *d = NULL;
+
+  mtx_lock(&devs_lock);
+  for (unsigned i = 0; i < ADB_DEVICES && d == NULL; i++)
+    if (!adb_devs[i].used) {
+      d = &adb_devs[i];
+      d->used = true;
+      d->usb = false;
+      d->a_made = false;
+      d->sock = -1;
+      d->glue = NULL;
+      d->where[0] = 0;
+    }
+  mtx_unlock(&devs_lock);
+  return d;
+}
+
+void adbm_device_gone(adb_dev_t *d)
+{
+  mtx_lock(&d->lock);
+  if (d->a_made)
+    adb_free(&d->a);
+  d->a_made = false;
+  if (d->sock >= 0)
+    (void)_swix(Socket_Close, _IN(0), d->sock);
+  d->sock = -1;
+  d->glue = NULL;
+  mtx_unlock(&d->lock);
+  mtx_lock(&devs_lock);
+  d->used = false;
+  mtx_unlock(&devs_lock);
+}
+
+/* --- the key ----------------------------------------------------------------------- */
+
+static _kernel_oserror err_key = { (int)(ADB_ERROR_BASE + 1), "ADB could not make or read its key" };
+
+static _kernel_oserror *get_key(void)
+{
+  char             name[80] = "riscos64@";
+  long             n = 0;
+  size_t           len = 0;
+  char            *pem;
+  long             type = 0, size = 0;
+  _kernel_oserror *e = NULL;
+
+  mtx_lock(&key_lock);
+  if (key_ready) {
+    mtx_unlock(&key_lock);
+    return NULL;
+  }
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Inet$HostName", name + 9, (long)sizeof name - 10, 0L, 0L, &n) ==
+          NULL && n > 0)
+    name[9 + n] = 0;
+  else
+    strcpy(name + 9, "machine");
+  if ((pem = malloc(4096)) == NULL) {
+    mtx_unlock(&key_lock);
+    return &err_key;
+  }
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, KEY_FILE, &type, &size) == NULL && type == 1 &&
+      size > 0 && size < 4096 && _swix(OS_File, _INR(0, 3), 16L, KEY_FILE, pem, 0L) == NULL)
+    len = (size_t)size;
+  if (_kernel_simd_begin() != 0) {
+    free(pem);
+    mtx_unlock(&key_lock);
+    return &err_key;
+  }
+  if (len == 0) {
+    long made;
+    adbm_log("ADB: making this machine's key (a few seconds, once)");
+    made = adbkey_make(pem, 4096);
+    if (made > 0) {
+      len = (size_t)made;
+      (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, "<Boot$ChoicesRW>.ADB", 0L);
+      (void)_swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, KEY_FILE, 0xFFFL, pem, pem + len);
+      (void)_swix(OS_File, _INR(0, 1) | _IN(5), 4L, KEY_FILE, 3L);
+    }
+  }
+  if (len == 0 || !adbkey_load(&key, pem, len, name))
+    e = &err_key;
+  else
+    key_ready = true;
+  _kernel_simd_end();
+  memset(pem, 0, 4096);
+  free(pem);
+  mtx_unlock(&key_lock);
+  return e;
+}
+
+/* The signature needs mbedTLS, inside a claim of the SIMD unit. */
+static long sign_claimed(void *ctx, const uint8_t token[20], uint8_t *sig, size_t size)
+{
+  long n = -1;
+
+  if (_kernel_simd_begin() == 0) {
+    n = key.key.sign(ctx, token, sig, size);
+    _kernel_simd_end();
+  }
+  return n;
+}
+
+static adb_key_t claimed_key;
+
+/* --- TCP ------------------------------------------------------------------------- */
+
+static long tcp_send(void *ctx, const void *buf, size_t len)
+{
+  adb_dev_t *d = ctx;
+  size_t     done = 0;
+
+  while (done < len) {
+    long n = 0;
+    if (_swix(Socket_Send, _INR(0, 3) | _OUT(0), d->sock, (const char *)buf + done, (long)(len - done), 0L, &n) !=
+            NULL || n <= 0)
+      return -1;
+    done += (size_t)n;
+  }
+  return (long)done;
+}
+
+static long tcp_recv(void *ctx, void *buf, size_t len, unsigned timeout_ms)
+{
+  adb_dev_t *d = ctx;
+  uint8_t    set[32];
+  int64_t    tv[2] = { timeout_ms / 1000, (int64_t)(timeout_ms % 1000) * 1000 };
+  long       found = 0, n = 0;
+
+  memset(set, 0, sizeof set);
+  if (d->sock < 0 || d->sock >= 256)
+    return -1;
+  set[d->sock >> 3] |= (uint8_t)(1u << (d->sock & 7));
+  if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), d->sock + 1, set, 0L, 0L, tv, &found) != NULL)
+    return -1;
+  if (found <= 0)
+    return 0;
+  if (_swix(Socket_Recv, _INR(0, 3) | _OUT(0), d->sock, buf, (long)len, 0L, &n) != NULL || n <= 0)
+    return -1;
+  return n;
+}
+
+static _kernel_oserror err_host = { (int)(ADB_ERROR_BASE + 2), "The phone could not be found or did not answer on that port" };
+static _kernel_oserror err_dev  = { (int)(ADB_ERROR_BASE + 3), "No such ADB device" };
+static _kernel_oserror err_auth = { (int)(ADB_ERROR_BASE + 4), "Allow USB debugging on the phone (it asks once for this computer), then try again" };
+static _kernel_oserror err_open = { (int)(ADB_ERROR_BASE + 5), "The phone refused that service" };
+static _kernel_oserror err_strm = { (int)(ADB_ERROR_BASE + 6), "No such ADB stream" };
+static _kernel_oserror err_io   = { (int)(ADB_ERROR_BASE + 7), "The phone stopped answering" };
+static _kernel_oserror err_many = { (int)(ADB_ERROR_BASE + 8), "Too many ADB devices" };
+static _kernel_oserror err_file = { (int)(ADB_ERROR_BASE + 9), "The file could not be read or the phone would not take it" };
+static _kernel_oserror err_tls  = { (int)(ADB_ERROR_BASE + 10), "This phone wants wireless debugging's TLS pairing, which is not supported yet: use USB, or \"adb tcpip 5555\" from USB once" };
+
+static _kernel_oserror *tcp_device(const char *spec, adb_dev_t **out)
+{
+  char      host[128];
+  unsigned  port = 5555;
+  char     *colon;
+  long      status = -1, s = -1, one = 1;
+  struct { char *name; char **aliases; int type, length; char **addrs; } *he = NULL;
+  uint8_t   sa[16];
+  int64_t   tv[2] = { 10, 0 };
+  adb_dev_t *d;
+
+  snprintf(host, sizeof host, "%s", spec);
+  if ((colon = strrchr(host, ':')) != NULL) {
+    port = (unsigned)strtol(colon + 1, NULL, 10);
+    *colon = 0;
+  }
+  if (_swix(Resolver_GetHostByName, _IN(1) | _OUTR(0, 1), host, &status, &he) != NULL || status != 0 ||
+      he == NULL || he->addrs == NULL || he->addrs[0] == NULL)
+    return &err_host;
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  memcpy(sa + 4, he->addrs[0], 4);
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &s) != NULL)
+    return &err_host;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_SNDTIMEO, tv, 16L);
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, IPPROTO_TCP, TCP_NODELAY, &one, 4L);
+  if (_swix(Socket_Connect, _INR(0, 2), s, sa, 16L) != NULL) {
+    (void)_swix(Socket_Close, _IN(0), s);
+    return &err_host;
+  }
+  if ((d = adbm_new_device()) == NULL) {
+    (void)_swix(Socket_Close, _IN(0), s);
+    return &err_many;
+  }
+  d->sock = s;
+  snprintf(d->where, sizeof d->where, "%s:%u", host, port);
+  *out = d;
+  return NULL;
+}
+
+/* With d->lock: CNXN, and AUTH as the phone asks. */
+static _kernel_oserror *online(adb_dev_t *d)
+{
+  _kernel_oserror *e;
+  adb_transport_t  t;
+
+  if (d->a_made && d->a.state == ADB_ONLINE)
+    return NULL;
+  if (d->a_made && d->a.state == ADB_GONE)
+    return &err_io;
+  if ((e = get_key()) != NULL)
+    return e;
+  if (!d->a_made) {
+    claimed_key = key.key;
+    claimed_key.sign = sign_claimed;
+    if (d->usb)
+      adb_glue_transport(d->glue, &t);
+    else {
+      t.send = tcp_send;
+      t.recv = tcp_recv;
+      t.ctx = d;
+    }
+    adb_init(&d->a, &t, &claimed_key);
+    d->a_made = true;
+  }
+  if (adb_connect(&d->a, 3000)) {
+    adbm_log("ADB: %s online: %.80s", d->where, d->a.banner);
+    return NULL;
+  }
+  if (strstr(d->a.error, "TLS") != NULL)
+    return &err_tls;
+  return d->a.state == ADB_AUTHORISING ? &err_auth : &err_io;
+}
+
+static adb_dev_t *device(long n)
+{
+  if (n < 1 || n > ADB_DEVICES || !adb_devs[n - 1].used)
+    return NULL;
+  return &adb_devs[n - 1];
+}
+
+/* Streams are (device << 8) | (index + 1). */
+static adb_dev_t *stream(long h, int *s)
+{
+  adb_dev_t *d = device(h >> 8);
+
+  *s = (int)(h & 0xFF) - 1;
+  if (d == NULL || *s < 0 || *s >= ADB_STREAMS)
+    return NULL;
+  return d;
+}
+
+static void model_of(const char *banner, char *out, size_t size)
+{
+  const char *m = strstr(banner, "ro.product.model=");
+  size_t      n = 0;
+
+  out[0] = 0;
+  if (m == NULL)
+    return;
+  m += 17;
+  while (m[n] != 0 && m[n] != ';' && n + 1 < size)
+    n++;
+  memcpy(out, m, n);
+  out[n] = 0;
+}
+
+/* --- the SWIs ----------------------------------------------------------------------- */
+
+_kernel_oserror *adbm_swi(int number, _kernel_swi_regs *r, void *pw)
+{
+  adb_dev_t       *d;
+  _kernel_oserror *e = NULL;
+  int              s;
+
+  (void)pw;
+  switch (number) {
+  case 0: {                                  /* Devices */
+    adb_device_info_t *info = (adb_device_info_t *)r->r[1];
+    long               i = r->r[0];
+    for (; i < ADB_DEVICES; i++)
+      if (adb_devs[i].used)
+        break;
+    if (i >= ADB_DEVICES) {
+      r->r[0] = -1;
+      return NULL;
+    }
+    d = &adb_devs[i];
+    memset(info, 0, sizeof *info);
+    info->number = (uint32_t)i + 1;
+    info->usb = d->usb;
+    snprintf(info->where, sizeof info->where, "%s", d->where);
+    mtx_lock(&d->lock);
+    info->state = !d->a_made ? ADBD_ATTACHED : d->a.state == ADB_ONLINE ? ADBD_ONLINE
+                : d->a.state == ADB_GONE ? ADBD_GONE : ADBD_AUTHORISING;
+    if (d->a_made) {
+      model_of(d->a.banner, info->model, sizeof info->model);
+      snprintf(info->error, sizeof info->error, "%s", d->a.error);
+    }
+    mtx_unlock(&d->lock);
+    r->r[0] = i + 1;
+    return NULL;
+  }
+  case 1: {                                  /* Connect */
+    if ((unsigned long)r->r[0] <= ADB_DEVICES) {
+      if ((d = device(r->r[0])) == NULL)
+        return &err_dev;
+    } else {
+      const char *spec = (const char *)r->r[0];
+      d = NULL;
+      for (unsigned i = 0; i < ADB_DEVICES; i++)
+        if (adb_devs[i].used && !adb_devs[i].usb && strncmp(adb_devs[i].where, spec, strlen(spec)) == 0)
+          d = &adb_devs[i];
+      if (d == NULL && (e = tcp_device(spec, &d)) != NULL)
+        return e;
+    }
+    mtx_lock(&d->lock);
+    e = online(d);
+    mtx_unlock(&d->lock);
+    r->r[0] = (long)(d - adb_devs) + 1;
+    return e;
+  }
+  case 2:                                    /* Open */
+    if ((d = device(r->r[0])) == NULL)
+      return &err_dev;
+    mtx_lock(&d->lock);
+    if ((e = online(d)) == NULL) {
+      s = adb_open(&d->a, (const char *)r->r[1], 5000);
+      if (s < 0)
+        e = &err_open;
+      else
+        r->r[0] = (long)((d - adb_devs) + 1) << 8 | (s + 1);
+    }
+    mtx_unlock(&d->lock);
+    return e;
+  case 3: {                                  /* Read */
+    unsigned long until = adbm_now_cs() + (unsigned long)r->r[3];
+    long          n;
+    if ((d = stream(r->r[0], &s)) == NULL)
+      return &err_strm;
+    do {
+      mtx_lock(&d->lock);
+      if (!d->a_made) {
+        mtx_unlock(&d->lock);
+        return &err_strm;
+      }
+      n = adb_read(&d->a, s, (void *)r->r[1], (size_t)r->r[2], 0);
+      if (n == 0 && !adb_pump(&d->a, 20))
+        n = -1;
+      if (n == 0)
+        n = adb_read(&d->a, s, (void *)r->r[1], (size_t)r->r[2], 0);
+      mtx_unlock(&d->lock);
+    } while (n == 0 && (long)(until - adbm_now_cs()) > 0);
+    r->r[0] = n;
+    return NULL;
+  }
+  case 4:                                    /* Write */
+    if ((d = stream(r->r[0], &s)) == NULL)
+      return &err_strm;
+    mtx_lock(&d->lock);
+    if (!d->a_made || !adb_write(&d->a, s, (const void *)r->r[1], (size_t)r->r[2], 5000))
+      e = &err_io;
+    mtx_unlock(&d->lock);
+    return e;
+  case 5:                                    /* Close */
+    if ((d = stream(r->r[0], &s)) == NULL)
+      return &err_strm;
+    mtx_lock(&d->lock);
+    if (d->a_made)
+      adb_close(&d->a, s);
+    mtx_unlock(&d->lock);
+    return NULL;
+  case 6:                                    /* Disconnect */
+    if ((d = device(r->r[0])) == NULL)
+      return &err_dev;
+    if (!d->usb)
+      adbm_device_gone(d);
+    else {
+      mtx_lock(&d->lock);
+      if (d->a_made)
+        adb_free(&d->a);
+      d->a_made = false;
+      mtx_unlock(&d->lock);
+    }
+    return NULL;
+  case 7: {                                  /* Push */
+    long  type = 0, size = 0;
+    char *data;
+    if ((d = device(r->r[0])) == NULL)
+      return &err_dev;
+    if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, (const char *)r->r[1], &type, &size) != NULL ||
+        type != 1 || size < 0 || (data = malloc((size_t)size + 1)) == NULL)
+      return &err_file;
+    if (_swix(OS_File, _INR(0, 3), 16L, (const char *)r->r[1], data, 0L) != NULL) {
+      free(data);
+      return &err_file;
+    }
+    mtx_lock(&d->lock);
+    if ((e = online(d)) == NULL &&
+        !adb_push(&d->a, data, (size_t)size, (const char *)r->r[2], (unsigned)r->r[3], (uint32_t)time(NULL), 15000))
+      e = &err_file;
+    mtx_unlock(&d->lock);
+    free(data);
+    return e;
+  }
+  }
+  return &err_dev;
+}
+
+/* --- commands ------------------------------------------------------------------------ */
+
+_kernel_oserror *adbm_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char             args[512], *rest;
+  _kernel_swi_regs r;
+  _kernel_oserror *e;
+
+  (void)argc;
+  (void)pw;
+  snprintf(args, sizeof args, "%s", arg_string != NULL ? arg_string : "");
+  for (char *p = args; *p != 0; p++)
+    if ((unsigned char)*p < ' ') {
+      *p = 0;
+      break;
+    }
+  memset(&r, 0, sizeof r);
+  switch (cmd_no) {
+  case CMD_ADBDevices: {
+    adb_device_info_t info;
+    static const char *const states[] = { "attached", "waiting for the phone to allow it", "online", "gone" };
+    bool any = false;
+    adb_glue_info();
+    r.r[0] = 0;
+    r.r[1] = (long)&info;
+    while (adbm_swi(0, &r, pw) == NULL && r.r[0] != -1) {
+      printf("%u  %-24s %s%s%s\r\n", (unsigned)info.number, info.where, states[info.state & 3],
+             info.model[0] ? "  " : "", info.model);
+      any = true;
+    }
+    if (!any)
+      printf("No phone.  Turn on USB debugging (Developer options) and plug it in, or *ADBConnect <address>.\r\n");
+    return NULL;
+  }
+  case CMD_ADBConnect:
+    r.r[0] = (long)args;
+    if ((e = adbm_swi(1, &r, pw)) != NULL)
+      return e;
+    printf("Device %ld online\r\n", r.r[0]);
+    return NULL;
+  case CMD_ADBShell: {
+    long dev = strtol(args, &rest, 10);
+    char service[600], buf[1024];
+    long st;
+    while (*rest == ' ')
+      rest++;
+    snprintf(service, sizeof service, "shell:%s", rest);
+    r.r[0] = dev;
+    r.r[1] = (long)service;
+    if ((e = adbm_swi(2, &r, pw)) != NULL)
+      return e;
+    st = r.r[0];
+    for (;;) {
+      memset(&r, 0, sizeof r);
+      r.r[0] = st;
+      r.r[1] = (long)buf;
+      r.r[2] = (long)sizeof buf - 1;
+      r.r[3] = 500;
+      if (adbm_swi(3, &r, pw) != NULL || r.r[0] <= 0)
+        break;
+      buf[r.r[0]] = 0;
+      for (char *p = buf; *p != 0; p++)
+        if (*p == '\n')
+          printf("\r\n");
+        else
+          printf("%c", *p);
+    }
+    r.r[0] = st;
+    (void)adbm_swi(5, &r, pw);
+    return NULL;
+  }
+  }
+  return NULL;
+}
+
+/* --- initialisation --------------------------------------------------------------------- */
+
+_kernel_oserror *adbm_init_module(const char *tail, int podule_base, void *pw)
+{
+  (void)tail;
+  (void)podule_base;
+  private_word = pw;
+  resourcefiles_register(Resources());
+  mtx_init(&devs_lock, mtx_plain);
+  mtx_init(&key_lock, mtx_plain);
+  for (unsigned i = 0; i < ADB_DEVICES; i++) {
+    mtx_init(&adb_devs[i].lock, mtx_plain);
+    adb_devs[i].sock = -1;
+  }
+  if (_kernel_simd_begin() == 0) {
+    (void)mbedtls_riscos64_init();
+    _kernel_simd_end();
+  }
+  adb_glue_connect();
+  return NULL;
+}
+
+_kernel_oserror *adbm_final_module(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  adb_glue_disconnect(false);
+  for (unsigned i = 0; i < ADB_DEVICES; i++)
+    if (adb_devs[i].used)
+      adbm_device_gone(&adb_devs[i]);
+  if (key_ready && _kernel_simd_begin() == 0) {
+    adbkey_free(&key);
+    _kernel_simd_end();
+  }
+  key_ready = false;
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void adbm_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number == Service_USB) {
+    if (r->r[0] == Service_USB_USBDriverStarting)
+      adb_glue_connect();
+    else if (r->r[0] == Service_USB_USBDriverDying)
+      adb_glue_disconnect(true);
+    return;
+  }
+  resourcefiles_service(service_number, r, Resources());
+}
