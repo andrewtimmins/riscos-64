@@ -28,22 +28,30 @@ BIN       := $(TOOLS)/work/bin
 KERNELLIB := ../../Lib/KernelLib
 WORK      := work
 OBJ       := $(WORK)/o
-SOURCES   := module net files store input kdc json sha256
+SOURCES   := module net files payload store input kdc json sha256
 OBJECTS   := $(OBJ)/PhoneLinkHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
 INCLUDES  := -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 CFLAGS    := $(PRIVILEGED_CFLAGS) $(INCLUDES)
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
-HEADERS   := $(OBJ)/PhoneLinkHdr.h h/json h/kdc h/phonelink h/phonelinkapi
+HEADERS   := $(OBJ)/PhoneLinkHdr.h h/json h/kdc h/payload h/phonelink h/phonelinkapi
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools clean test FORCE
 .SECONDARY:
 
 all: $(WORK)/PhoneLink
 
+# The host tests (test/GNUmakefile): the core, the payloads against a
+# pretend phone, the Send window's layout.
+test:
+	@$(MAKE) -C test test
+
 headers:
 	$(call link_headers,$(WORK)/inc)
+	$(call link_headers,$(WORK)/inc,App)
+	@ln -sf $(abspath ../../SystemRes/DesktopBoot/Configure/h/uipage) $(WORK)/inc/uipage.h
+	@ln -sf $(abspath ../../SystemRes/DesktopBoot/Configure/h/plugin) $(WORK)/inc/plugin.h
 
 libraries: $(LIBRARIES)
 
@@ -70,22 +78,13 @@ $(OBJ)/%.o: c/% $(HEADERS) | libraries headers
 # Templates and Classic sprites made by mkapp, carried in ResourceFS as
 # Apps.!PhoneLink and started by *Desktop_PhoneLink.
 # !PhoneLink is made as Configure's pages are: its c.plugin, and the
-# Network page's c.uikit and c.uipage making App c.devlayout's icons
-# (as Desktop.Printers is).
+# Network page's c.uikit and c.uipage making App c.devlayout's and
+# c.sendlayout's icons (as Desktop.Printers is).  The headers are linked
+# into work/inc by the headers rule.
 CFG       := ../../SystemRes/DesktopBoot/Configure
-APP_HDRS  := $(WORK)/inc/plugin.h $(WORK)/inc/uipage.h $(WORK)/inc/devpage.h
-APP_OBJS  := $(OBJ)/sdk/phonelink.o $(OBJ)/sdk/devlayout.o $(OBJ)/sdk/plugin.o $(OBJ)/sdk/uikit.o \
-             $(OBJ)/sdk/uipage.o
-
-$(WORK)/inc/plugin.h: $(CFG)/h/plugin
-	@mkdir -p $(WORK)/inc
-	cp $< $@
-$(WORK)/inc/uipage.h: $(CFG)/h/uipage
-	@mkdir -p $(WORK)/inc
-	cp $< $@
-$(WORK)/inc/devpage.h: App/h/devpage
-	@mkdir -p $(WORK)/inc
-	cp $< $@
+APP_HDRS  := $(CFG)/h/plugin $(CFG)/h/uipage App/h/devpage App/h/sendpage
+APP_OBJS  := $(OBJ)/sdk/phonelink.o $(OBJ)/sdk/devlayout.o $(OBJ)/sdk/sendwin.o $(OBJ)/sdk/sendlayout.o \
+             $(OBJ)/sdk/plugin.o $(OBJ)/sdk/uikit.o $(OBJ)/sdk/uipage.o
 
 $(OBJ)/sdk/%.o: App/c/% h/phonelinkapi $(APP_HDRS) $(SDK_LIBC) | headers
 	@mkdir -p $(OBJ)/sdk
