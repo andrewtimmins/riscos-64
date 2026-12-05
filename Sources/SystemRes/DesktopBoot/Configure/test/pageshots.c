@@ -951,6 +951,63 @@ static void printers(void)
   m.dialogue = PRD_ADD;
   snprintf(m.d_uri, sizeof m.d_uri, "ipp://");
   shot("printers-add", PRP_DWIDTH, NULL, prp_dialogue_v, &m);
+  /* Add an older printer (5.30 printer definitions, NetPrinters c.pdumper) */
+  {
+    static const char *const mk[] = { "Acorn", "Apple", "Brother", "Canon", "Citizen", "Epson", "HP", "IBM", "NEC" };
+    static const char *const md[][2] = { { "DJ340", "HP DeskJet 340" }, { "DJ540", "HP DeskJet 540" },
+                                         { "DJ850C", "HP DeskJet 850C" }, { "LasJet-4", "HP LaserJet 4" },
+                                         { "LasJet-5", "HP LaserJet 5" }, { "LasJet-6", "HP LaserJet 6" },
+                                         { "PaintJet", "HP PaintJet" }, { "DJ6940", "DeskJet PCL" } };
+    static const char *const mo[] = { "EconoFast", "Normal", "Best", "Normal (special paper)",
+                                      "Best (special paper)" };
+    prp_older_t *o = &m.old;
+    const char  *why = "";
+    char         uri[200], defs[300], mkr[16], leaf[16];
+
+    memset(o, 0, sizeof *o);
+    for (unsigned i = 0; i < sizeof mk / sizeof mk[0]; i++)
+      snprintf(o->makers[o->nmakers++], sizeof o->makers[0], "%s", mk[i]);
+    o->maker = 6;
+    o->maker_top = 2;
+    for (unsigned i = 0; i < sizeof md / sizeof md[0]; i++) {
+      snprintf(o->model_leaf[o->nmodels], sizeof o->model_leaf[0], "%s", md[i][0]);
+      snprintf(o->model_name[o->nmodels++], sizeof o->model_name[0], "%s", md[i][1]);
+    }
+    o->model = 2;
+    for (unsigned i = 0; i < sizeof mo / sizeof mo[0]; i++)
+      snprintf(o->mode_name[o->nmodes++], sizeof o->mode_name[0], "%s", mo[i]);
+    o->mode = 1;
+    o->dumper = 2;
+    snprintf(o->usb_uri[0], sizeof o->usb_uri[0], "usb-printer:USB3");
+    snprintf(o->usb_name[0], sizeof o->usb_name[0], "HP DeskJet 850C (USB3)");
+    o->nusb = 1;
+    o->kind = PROC_USB;
+    snprintf(m.d_name, sizeof m.d_name, "DeskJet");
+    m.d_error[0] = 0;
+    CHECK(prp_older_uri(o, uri, sizeof uri, &why) && strcmp(uri, "pdumper:2:usb-printer:USB3") == 0);
+    prp_older_defaults(o, "SDFS::Card.$.!Boot.Resources.!PrintDefs.Printers", defs, sizeof defs);
+    CHECK(strstr(defs, "riscos-definition=SDFS::Card.$.!Boot.Resources.!PrintDefs.Printers.HP.DJ850C\n") != NULL &&
+          strstr(defs, "riscos-mode=2\n") != NULL);
+    o->kind = PROC_RAW;
+    CHECK(!prp_older_uri(o, uri, sizeof uri, &why) && strcmp(why, "ONeedAddress") == 0);
+    snprintf(o->address, sizeof o->address, "192.168.0.40");
+    CHECK(prp_older_uri(o, uri, sizeof uri, &why) && strcmp(uri, "pdumper:2:socket://192.168.0.40:9100") == 0);
+    o->kind = PROC_LPR;
+    CHECK(prp_older_uri(o, uri, sizeof uri, &why) && strcmp(uri, "pdumper:2:lpd://192.168.0.40/lp") == 0);
+    o->kind = PROC_FILE;
+    snprintf(o->file, sizeof o->file, "$.Scratch.out");
+    CHECK(prp_older_uri(o, uri, sizeof uri, &why) && strcmp(uri, "pdumper:2:file:$.Scratch.out") == 0);
+    CHECK(prp_usbmap("# x\n04A9106B:Canon.BJ-S520\r\n03F01004:HP.DJ850C\n", "03f01004", mkr, sizeof mkr, leaf,
+                     sizeof leaf) && strcmp(mkr, "HP") == 0 && strcmp(leaf, "DJ850C") == 0);
+    CHECK(!prp_usbmap("04A9106B:Canon.BJ-S520\n", "04A9106C", mkr, sizeof mkr, leaf, sizeof leaf));
+    o->kind = PROC_USB;
+    m.dialogue = PRD_OLDER;
+    shot("printers-older", PRP_DWIDTH, NULL, prp_dialogue_v, &m);
+    CHECK(showed("HP DeskJet 850C, Normal.") && showed("USB: HP DeskJet 850C (USB3)") && showed("3 to 9 of 9"));
+    o->ps = true;
+    shot("printers-older-ps", PRP_DWIDTH, NULL, prp_dialogue_v, &m);
+    CHECK(showed("A PostScript printer"));
+  }
 }
 
 /* --- !Printers' queue and print dialogue (Desktop.Printers c.qlayout) ---------- */

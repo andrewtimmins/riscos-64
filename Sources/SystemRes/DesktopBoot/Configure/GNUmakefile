@@ -81,7 +81,7 @@ $(WORK)/inc/themefiles.h: h/themefiles
 # and their own headers.
 UI_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/jobpage.h $(WORK)/inc/firepage.h $(WORK)/inc/deskpage.h \
               $(WORK)/inc/filerpage.h $(WORK)/inc/pinpage.h $(WORK)/inc/themepage.h $(WORK)/inc/sndpage.h \
-              $(WORK)/inc/prntpage.h $(WORK)/inc/printspool.h \
+              $(WORK)/inc/prntpage.h $(WORK)/inc/printspool.h $(WORK)/inc/netprint.h \
               $(WORK)/inc/binpage.h $(WORK)/inc/bin.h
 UI_OBJS    := $(OBJ)/uikit.o $(OBJ)/uipage.o
 
@@ -373,7 +373,16 @@ $(WORK)/inc/prntpage.h: h/prntpage
 $(WORK)/inc/printspool.h: ../../../Lib/KernelLib/h/printspool
 	@mkdir -p $(WORK)/inc
 	cp $< $@
-EXTRA_PrntSetup := $(OBJ)/prntlayout.o $(UI_OBJS)
+# The older-printer dialogue reads 5.30 printer definitions with
+# NetPrinters' reader (c.prdefs), the one c.pdumper prints with.
+NETPRINTERS := ../../../Networking/NetPrinters
+$(WORK)/inc/netprint.h: $(NETPRINTERS)/h/netprint
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+$(OBJ)/prdefs.o: $(NETPRINTERS)/c/prdefs $(WORK)/inc/netprint.h $(SDK_LIBC)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+EXTRA_PrntSetup := $(OBJ)/prntlayout.o $(OBJ)/prdefs.o $(UI_OBJS)
 $(eval $(call page,PrntSetup,prntsetup,PrntSetup))
 # Filer (c.filersetup, c.filerlayout), published as !FilrSetup in 5.30
 # Filer's place on 8.00 as the Users page takes Lock's, with 5.30 Filer's
