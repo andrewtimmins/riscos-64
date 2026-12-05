@@ -16,17 +16,22 @@
 
 /* files.c: PhoneLink's payloads (Doc.Plans.PhoneLink 4.5), in a worker
  * of their own ("PhoneLink files") so a big file never holds up the
- * links.  A payload goes over a TCP connection of its own, TLS again,
- * the side that offers it listening (a port from 1739) and being the
- * TLS server:
+ * links.  The transfer itself, and its decisions, are c.payload's (plain
+ * C, run by the host test against a pretend phone); this file gives it
+ * AcornSSL, the Internet module and the file system:
  *   - the phone's file: we connect to the port its packet gave and are
- *     the TLS client, with our certificate; the bytes go into the
- *     downloads folder under the name it gave (made safe and unique,
- *     '.' and '/' swapped, the type from its extension by MimeMap), the
- *     file is given to the folder's owner, and a notification says so
- *     with Show and Open (which !PhoneLink does);
- *   - our file: a port opened, the share packet sent with it, the
- *     phone's connection taken within a minute, the bytes sent. */
+ *     the TLS client, with our certificate, the phone's pinned; exactly
+ *     payloadSize bytes go into the downloads folder under the name it
+ *     gave (made safe and unique, '.' and '/' swapped, the type from its
+ *     extension by MimeMap), the file is given to the folder's owner, and
+ *     a notification says so with Show and Open (which !PhoneLink does);
+ *     several at once (numberOfFiles) share one notification;
+ *   - our file: a port from 1739 opened, the share packet sent with it,
+ *     the phone's connection taken within a minute (its certificate
+ *     pinned; none taken only from its link's address), the bytes sent.
+ * Every transfer is in a table (PhoneLink_Transfers) for !PhoneLink's
+ * Send window: waiting, how far, done or why it failed; each can be
+ * cancelled. */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -39,6 +44,7 @@
 #include "swis.h"
 
 #include "kdc.h"
+#include "payload.h"
 #include "phonelink.h"
 
 #define Socket_Creat       0x41200
@@ -61,77 +67,238 @@
 #define AcornSSL_Send          0x50F8F
 #define AcornSSL_Certificate   0x50F93
 #define AcornSSL_Handshake     0x50F94
+#define AcornSSL_Info          0x50F95
 #define SO_ACORNSSL_PEERCHECK  0x11EBL
 #define MimeMap_Translate      0x50B00
 
-#define JOBS 8
+#define JOBS      16
+#define TRANSFERS 24
+#define WAIT_S    60                      /* for the phone to come for ours */
 
 typedef struct {
   bool     fetch;                         /* the phone's file, else ours */
+  uint32_t id;                            /* its transfer's */
   char     device[40];
   char     name[256];                     /* its name (fetch) or our file's RISC OS name */
   uint8_t  addr[16];
   unsigned port;
   int64_t  size;
+  unsigned files;                         /* numberOfFiles (fetch) */
 } job_t;
 
-static job_t             jobs[JOBS];
-static unsigned          head, count;
-static mtx_t             jobs_lock;
-static long              worker;
-static volatile uint32_t stop;
-static unsigned          done_in, done_out;
-static uint64_t          bytes_in, bytes_out;
-extern void              pl_files_entry(void);
+static job_t                jobs[JOBS];
+static unsigned             head, count;
+static mtx_t                jobs_lock;    /* the jobs and the transfers */
+static phonelink_transfer_t xfers[TRANSFERS];
+static bool                 cancelled[TRANSFERS];
+static unsigned             nxfers;
+static uint32_t             next_id = 1;
+static long                 worker;
+static volatile uint32_t    stop;
+static unsigned             done_in, done_out;
+static uint64_t             bytes_in, bytes_out;
+extern void                 pl_files_entry(void);
 
-static bool queue(const job_t *j)
+/* --- the transfers ----------------------------------------------------------- */
+
+static void copy(char *to, size_t size, const char *from)
 {
-  bool ok = false;
+  snprintf(to, size, "%s", from != NULL ? from : "");
+}
+
+static const char *leaf_of(const char *path)
+{
+  const char *p = strrchr(path, '.');
+
+  return p != NULL ? p + 1 : path;
+}
+
+/* With jobs_lock: a new row, the oldest finished one making room. */
+static phonelink_transfer_t *xfer_new(const job_t *j)
+{
+  phonelink_transfer_t *t;
+  unsigned              i;
+
+  if (nxfers == TRANSFERS) {
+    for (i = 0; i < nxfers; i++)
+      if (xfers[i].flags & (PLT_DONE | PLT_FAILED))
+        break;
+    if (i == nxfers)
+      return NULL;
+    memmove(&xfers[i], &xfers[i + 1], (nxfers - i - 1) * sizeof xfers[0]);
+    memmove(&cancelled[i], &cancelled[i + 1], (nxfers - i - 1) * sizeof cancelled[0]);
+    nxfers--;
+  }
+  t = &xfers[nxfers];
+  cancelled[nxfers] = false;
+  nxfers++;
+  memset(t, 0, sizeof *t);
+  t->id = next_id++;
+  t->flags = PLT_WAITING | (j->fetch ? 0 : PLT_OUT);
+  t->size = j->size;
+  copy(t->device, sizeof t->device, j->device);
+  if (j->fetch)
+    copy(t->name, sizeof t->name, j->name);
+  else {
+    copy(t->name, sizeof t->name, leaf_of(j->name));
+    for (char *p = t->name; *p != 0; p++)
+      if (*p == '/')
+        *p = '.';
+    copy(t->path, sizeof t->path, j->name);
+  }
+  return t;
+}
+
+/* With jobs_lock. */
+static int xfer_index(uint32_t id)
+{
+  for (unsigned i = 0; i < nxfers; i++)
+    if (xfers[i].id == id)
+      return (int)i;
+  return -1;
+}
+
+static void xfer_set(uint32_t id, uint32_t set, uint32_t clear, int64_t size, int64_t done,
+                     const char *path, const char *reason)
+{
+  int i;
 
   mtx_lock(&jobs_lock);
-  if (count < JOBS) {
+  if ((i = xfer_index(id)) >= 0) {
+    xfers[i].flags = (xfers[i].flags & ~clear) | set;
+    if (size >= 0)
+      xfers[i].size = size;
+    if (done >= 0)
+      xfers[i].done = done;
+    if (path != NULL)
+      copy(xfers[i].path, sizeof xfers[i].path, path);
+    if (reason != NULL)
+      copy(xfers[i].reason, sizeof xfers[i].reason, reason);
+  }
+  mtx_unlock(&jobs_lock);
+  net_changed(PLC_TRANSFERS);
+}
+
+static bool xfer_cancelled(uint32_t id)
+{
+  int  i;
+  bool c = false;
+
+  mtx_lock(&jobs_lock);
+  if ((i = xfer_index(id)) >= 0)
+    c = cancelled[i];
+  mtx_unlock(&jobs_lock);
+  return c || __atomic_load_n(&stop, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* PhoneLink_Transfers (c.module). */
+_kernel_oserror *files_transfers(_kernel_swi_regs *r)
+{
+  static _kernel_oserror bad = { (int)(PL_ERROR_BASE + 1), "Bad PhoneLink_Transfers reason" };
+  long                   index = r->r[1];
+  int                    i;
+
+  mtx_lock(&jobs_lock);
+  switch (r->r[0]) {
+  case 0:                                 /* read: R1 index, R2 buffer, R3 size -> R1 next or -1 */
+    if (index >= 0 && (unsigned long)index < nxfers) {
+      /* newest first */
+      const phonelink_transfer_t *t = &xfers[nxfers - 1 - (unsigned long)index];
+      if (r->r[2] != 0 && (size_t)r->r[3] >= sizeof *t)
+        memcpy((void *)r->r[2], t, sizeof *t);
+      r->r[1] = index + 1;
+    } else
+      r->r[1] = -1;
+    break;
+  case 1:                                 /* cancel R1 */
+    if ((i = xfer_index((uint32_t)r->r[1])) >= 0 && (xfers[i].flags & (PLT_DONE | PLT_FAILED)) == 0)
+      cancelled[i] = true;
+    break;
+  case 2:                                 /* forget the finished ones */
+    for (unsigned k = 0; k < nxfers;)
+      if (xfers[k].flags & (PLT_DONE | PLT_FAILED)) {
+        memmove(&xfers[k], &xfers[k + 1], (nxfers - k - 1) * sizeof xfers[0]);
+        memmove(&cancelled[k], &cancelled[k + 1], (nxfers - k - 1) * sizeof cancelled[0]);
+        nxfers--;
+      } else
+        k++;
+    break;
+  default:
+    mtx_unlock(&jobs_lock);
+    return &bad;
+  }
+  mtx_unlock(&jobs_lock);
+  if (r->r[0] != 0)
+    net_changed(PLC_TRANSFERS);
+  return NULL;
+}
+
+/* --- the queue --------------------------------------------------------------- */
+
+static bool queue(job_t *j)
+{
+  bool                  ok = false;
+  phonelink_transfer_t *t;
+
+  mtx_lock(&jobs_lock);
+  if (count < JOBS && (t = xfer_new(j)) != NULL) {
+    j->id = t->id;
     jobs[(head + count) % JOBS] = *j;
     count++;
     ok = true;
   }
   mtx_unlock(&jobs_lock);
-  if (ok && worker != 0)
-    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  if (ok) {
+    net_changed(PLC_TRANSFERS);
+    if (worker != 0)
+      (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  }
   return ok;
 }
 
 bool files_fetch(const char *device, const char *name, const uint8_t addr[16], unsigned port,
-                 int64_t size)
+                 int64_t size, unsigned files)
 {
   job_t j;
 
   memset(&j, 0, sizeof j);
   j.fetch = true;
-  snprintf(j.device, sizeof j.device, "%s", device);
-  snprintf(j.name, sizeof j.name, "%s", name);
+  copy(j.device, sizeof j.device, device);
+  copy(j.name, sizeof j.name, name);
   memcpy(j.addr, addr, 16);
   j.port = port;
   j.size = size;
+  j.files = files;
   return queue(&j);
 }
 
 bool files_offer(const char *device, const char *path)
 {
   job_t j;
+  long  type = 0, size = 0;
 
+  /* Only a file; its size for the window at once. */
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, path, &type, &size) != NULL || type != 1)
+    return false;
   memset(&j, 0, sizeof j);
-  snprintf(j.device, sizeof j.device, "%s", device != NULL ? device : "");
-  snprintf(j.name, sizeof j.name, "%s", path);
+  copy(j.device, sizeof j.device, device);
+  copy(j.name, sizeof j.name, path);
+  j.size = size;
   return queue(&j);
 }
 
 /* --- names ------------------------------------------------------------------ */
 
-static bool exists(const char *leaf, void *ctx)
+static void riscos_leaf(const char *in, char *out, size_t size);
+
+/* Whether the phone's name (candidate, "IMG_1 (2).jpg" as c.kdc makes
+ * them) is taken in the folder, as the RISC OS leaf it becomes. */
+static bool exists(const char *candidate, void *ctx)
 {
-  char name[600];
+  char name[600], leaf[300];
   long type = 0;
 
+  riscos_leaf(candidate, leaf, sizeof leaf);
   snprintf(name, sizeof name, "%s.%s", (const char *)ctx, leaf);
   return _swix(OS_File, _INR(0, 1) | _OUT(0), 17L, name, &type) == NULL && type != 0;
 }
@@ -165,46 +332,343 @@ static long type_of(const char *name)
   return type;
 }
 
-/* --- the phone's file ----------------------------------------------------------- */
-
-static long connect_tls(const uint8_t addr[16], unsigned port, long *sock)
+static const char *phone_name(const char *device, char *out, size_t size)
 {
+  pl_link_t  *l;
+  pl_known_t *k;
+
+  copy(out, size, "the phone");
+  mtx_lock(&pl_lock);
+  if ((l = net_find(device)) != NULL && l->k.name[0] != 0)
+    copy(out, size, l->k.name);
+  else if ((k = store_find(device)) != NULL && k->name[0] != 0)
+    copy(out, size, k->name);
+  mtx_unlock(&pl_lock);
+  return out;
+}
+
+static void sizes(int64_t n, char *out, size_t size)
+{
+  if (n < 1024)
+    snprintf(out, size, "%lld bytes", (long long)n);
+  else if (n < 1024 * 1024)
+    snprintf(out, size, "%lld KB", (long long)((n + 1023) / 1024));
+  else
+    snprintf(out, size, "%lld.%lld MB", (long long)(n / (1024 * 1024)),
+             (long long)((n % (1024 * 1024)) * 10 / (1024 * 1024)));
+}
+
+/* --- the operations c.payload needs ----------------------------------------- */
+
+typedef struct {
+  const job_t  *j;
+  long          sock;                     /* the connection's plain socket */
+  long          file;
+  char          path[600];
+  unsigned long last_cs;
+  uint8_t       der[4096];
+} ctx_t;
+
+static void socket_timeouts(long s, int seconds)
+{
+  int64_t tv[2] = { seconds, 0 };
+
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_RCVTIMEO, tv, 16L);
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_SNDTIMEO, tv, 16L);
+}
+
+static long op_connect_tls(void *c_, unsigned port)
+{
+  ctx_t      *c = c_;
   uint8_t     sa[16];
   long        s = -1, tls = 0, one = 1;
-  int64_t     tv[2] = { 30, 0 };
   size_t      cl, kl;
   const char *cert = store_cert(&cl), *key = store_key(&kl);
 
-  memcpy(sa, addr, 16);
+  memcpy(sa, c->j->addr, 16);
   sa[2] = (uint8_t)(port >> 8);
   sa[3] = (uint8_t)port;
   if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &s) != NULL)
     return 0;
-  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_RCVTIMEO, tv, 16L);
-  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_SNDTIMEO, tv, 16L);
-  if (_swix(Socket_Connect, _INR(0, 2), s, sa, 16L) != NULL ||
-      _swix(AcornSSL_CreateSession, _INR(0, 2) | _OUT(0), s, 0L, 0L, &tls) != NULL ||
+  socket_timeouts(s, 30);
+  if (_swix(Socket_Connect, _INR(0, 2), s, sa, 16L) != NULL) {
+    (void)_swix(Socket_Close, _IN(0), s);
+    return 0;
+  }
+  if (_swix(AcornSSL_CreateSession, _INR(0, 2) | _OUT(0), s, 0L, 0L, &tls) != NULL ||
       _swix(AcornSSL_Setsockopt, _INR(0, 4), tls, SOL_SOCKET, SO_ACORNSSL_PEERCHECK, &one, 4L) != NULL ||
       _swix(AcornSSL_Certificate, _INR(0, 5), tls, cert, (long)cl, key, (long)kl, 0L) != NULL ||
       _swix(AcornSSL_Handshake, _IN(0), tls) != NULL) {
     if (tls != 0)
       (void)_swix(AcornSSL_Close, _IN(0), tls);
     (void)_swix(Socket_Close, _IN(0), s);
-    return 0;
+    return -1;
   }
-  *sock = s;
+  c->sock = s;
   return tls;
 }
 
+static long op_listen(void *c_, unsigned first, unsigned last, unsigned *port_out)
+{
+  long     ls = -1, one = 1;
+  unsigned port;
+  uint8_t  sa[16];
+
+  (void)c_;
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &ls) != NULL)
+    return -1;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), ls, SOL_SOCKET, SO_REUSEADDR, &one, 4L);
+  for (port = first; port <= last; port++) {
+    memset(sa, 0, sizeof sa);
+    sa[0] = 16;
+    sa[1] = 2;
+    sa[2] = (uint8_t)(port >> 8);
+    sa[3] = (uint8_t)port;
+    if (_swix(Socket_Bind, _INR(0, 2), ls, sa, 16L) == NULL)
+      break;
+  }
+  if (port > last || _swix(Socket_Listen, _INR(0, 1), ls, 1L) != NULL) {
+    (void)_swix(Socket_Close, _IN(0), ls);
+    return -1;
+  }
+  *port_out = port;
+  return ls;
+}
+
+static long op_accept(void *c_, long ls, int seconds, bool *from_link)
+{
+  ctx_t   *c = c_;
+  uint8_t  set[32], sa[16];
+  long     found = 0, s = -1, salen = 16;
+  uint8_t  link[16];
+  bool     have = false;
+
+  memset(link, 0, sizeof link);
+  mtx_lock(&pl_lock);
+  {
+    pl_link_t *l = net_find(c->j->device);
+    if (l != NULL) {
+      memcpy(link, l->addr, 16);
+      have = true;
+    }
+  }
+  mtx_unlock(&pl_lock);
+  /* A second at a time, so that Cancel is seen. */
+  for (int waited = 0; waited < seconds && s < 0; waited++) {
+    int64_t tv[2] = { 1, 0 };
+    if (xfer_cancelled(c->j->id))
+      return 0;
+    memset(set, 0, sizeof set);
+    if (ls >= 256)
+      return 0;
+    set[ls >> 3] |= (uint8_t)(1u << (ls & 7));
+    if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), ls + 1, set, 0L, 0L, tv, &found) != NULL)
+      return 0;
+    if (found > 0 && _swix(Socket_Accept, _INR(0, 2) | _OUT(0), ls, sa, &salen, &s) != NULL)
+      s = -1;
+  }
+  if (s < 0)
+    return 0;
+  *from_link = have && memcmp(sa + 4, link + 4, 4) == 0;
+  socket_timeouts(s, 30);
+  c->sock = s;
+  return s;
+}
+
+static long op_server_tls(void *c_, long s)
+{
+  ctx_t *c = c_;
+  long   tls = 0;
+
+  if (_swix(AcornSSL_CreateSession, _INR(0, 2) | _OUT(0), s, 2L, net_template(), &tls) != NULL ||
+      _swix(AcornSSL_Handshake, _IN(0), tls) != NULL) {
+    if (tls != 0)
+      (void)_swix(AcornSSL_Close, _IN(0), tls);
+    (void)_swix(Socket_Close, _IN(0), s);
+    c->sock = -1;
+    return -1;
+  }
+  return tls;
+}
+
+static void op_close_listener(void *c_, long ls)
+{
+  (void)c_;
+  (void)_swix(Socket_Close, _IN(0), ls);
+}
+
+static bool op_announce(void *c_, unsigned port)
+{
+  ctx_t     *c = c_;
+  char       name[256];
+  bool       ok;
+  pl_link_t *l;
+
+  copy(name, sizeof name, leaf_of(c->j->name));
+  for (char *p = name; *p != 0; p++)
+    if (*p == '/')
+      *p = '.';
+  mtx_lock(&pl_lock);
+  l = net_find(c->j->device);
+  ok = l != NULL && kdc_send_share_file(&l->k, name, c->j->size, port, 0, false);
+  mtx_unlock(&pl_lock);
+  return ok;
+}
+
+static bool op_peer_fingerprint(void *c_, long tls, char fp[65])
+{
+  ctx_t *c = c_;
+  long   n = 0;
+
+  if (_swix(AcornSSL_Info, _INR(0, 3) | _OUT(0), tls, 7L, c->der, (long)sizeof c->der, &n) != NULL || n <= 0)
+    return false;
+  store_fingerprint(c->der, (size_t)n, fp);
+  return true;
+}
+
+static long op_recv(void *c_, long tls, void *buf, size_t len)
+{
+  long n = 0;
+
+  (void)c_;
+  if (_swix(AcornSSL_Recv, _INR(0, 3) | _OUT(0), tls, buf, (long)len, 0L, &n) != NULL)
+    return -1;
+  return n;
+}
+
+static long op_send(void *c_, long tls, const void *buf, size_t len)
+{
+  long n = 0;
+
+  (void)c_;
+  if (_swix(AcornSSL_Send, _INR(0, 3) | _OUT(0), tls, buf, (long)len, 0L, &n) != NULL)
+    return -1;
+  return n;
+}
+
+static void op_close(void *c_, long tls)
+{
+  ctx_t *c = c_;
+
+  (void)_swix(AcornSSL_Close, _IN(0), tls);
+  if (c->sock >= 0)
+    (void)_swix(Socket_Close, _IN(0), c->sock);
+  c->sock = -1;
+}
+
+static bool op_open(void *c_, bool write)
+{
+  ctx_t *c = c_;
+
+  c->file = 0;
+  return _swix(OS_Find, _INR(0, 1) | _OUT(0), write ? 0x8FL : 0x4FL, c->path, &c->file) == NULL &&
+         c->file != 0;
+}
+
+static bool op_write(void *c_, const void *buf, size_t len)
+{
+  ctx_t *c = c_;
+
+  return _swix(OS_GBPB, _INR(0, 3), 2L, c->file, buf, (long)len) == NULL;
+}
+
+static long op_read(void *c_, void *buf, size_t len)
+{
+  ctx_t *c = c_;
+  long   left = 0;
+
+  if (_swix(OS_GBPB, _INR(0, 3) | _OUT(3), 4L, c->file, buf, (long)len, &left) != NULL)
+    return -1;
+  return (long)len - left;
+}
+
+static void op_close_file(void *c_)
+{
+  ctx_t *c = c_;
+
+  if (c->file != 0)
+    (void)_swix(OS_Find, _INR(0, 1), 0L, c->file);
+  c->file = 0;
+}
+
+static void op_remove_file(void *c_)
+{
+  ctx_t *c = c_;
+
+  (void)_swix(OS_File, _INR(0, 1), 6L, c->path);
+}
+
+static bool op_stopped(void *c_)
+{
+  ctx_t *c = c_;
+
+  return xfer_cancelled(c->j->id);
+}
+
+static void op_progress(void *c_, int64_t done, int64_t total)
+{
+  ctx_t        *c = c_;
+  unsigned long now = pl_now_cs();
+
+  /* The window told twice a second at most, and at the end. */
+  if (done != total && done != 0 && now - c->last_cs < 50)
+    return;
+  c->last_cs = now;
+  xfer_set(c->j->id, 0, PLT_WAITING, total, done, NULL, NULL);
+}
+
+static void op_log(void *c_, const char *text)
+{
+  (void)c_;
+  pl_log("PhoneLink: %s", text);
+}
+
+static const pp_ops_t ops = {
+  NULL, op_connect_tls, op_listen, op_accept, op_server_tls, op_close_listener, op_announce,
+  op_peer_fingerprint, op_recv, op_send, op_close, op_open, op_write, op_read, op_close_file,
+  op_remove_file, op_stopped, op_progress, op_log
+};
+
+static void paired_fp(const char *device, char out[65])
+{
+  pl_known_t *k;
+
+  out[0] = 0;
+  mtx_lock(&pl_lock);
+  if ((k = store_find(device)) != NULL)
+    copy(out, 65, k->cert);
+  mtx_unlock(&pl_lock);
+}
+
+/* --- the phone's file ----------------------------------------------------------- */
+
+/* Several files from the phone at once (its numberOfFiles): one
+ * notification for them, counted. */
+static struct {
+  char     device[40];
+  unsigned expected, got, failed;
+  uint32_t notify;
+} batch;
+
 static void fetch(const job_t *j)
 {
-  char    safe[256], leaf[256], uniq[300], path[600], title[200];
-  long    sock = -1, tls, file = 0;
-  int64_t got = 0;
-  char   *buf;
+  char        safe[256], leaf[256], uniq[300], title[200], body[200], phone[64], folder_text[300];
+  char        home[256], fp[65];
   const char *folder = pl_config.downloads;
-  char        home[256];
+  ctx_t       c;
+  pp_ops_t    o = ops;
+  pp_result_t r;
+  int64_t     got = 0;
+  bool        many;
 
+  phone_name(j->device, phone, sizeof phone);
+  if (strcmp(batch.device, j->device) != 0 || batch.got + batch.failed >= batch.expected) {
+    copy(batch.device, sizeof batch.device, j->device);
+    batch.expected = j->files > 0 ? j->files : 1;
+    batch.got = batch.failed = 0;
+    batch.notify = 0;
+  }
+  many = batch.expected > 1;
   /* None set on the Phone page: the person's Downloads (Andy's phone,
    * 05/12/2026: a share from the phone went nowhere, as no folder had
    * been chosen). */
@@ -217,156 +681,108 @@ static void fetch(const job_t *j)
     } else
       snprintf(home, sizeof home, "$.Downloads");
     folder = home;
-    pl_log("PhoneLink: no folder for received files is set (the Phone page): %s", folder);
   }
   (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, folder, 0L);
   kdc_safe_name(j->name, safe, sizeof safe);
-  riscos_leaf(safe, leaf, sizeof leaf);
-  if (!kdc_unique_name(leaf, exists, (void *)folder, uniq, sizeof uniq))
-    return;
-  snprintf(path, sizeof path, "%s.%s", folder, uniq);
-  if ((buf = malloc(65536)) == NULL)
-    return;
-  if ((tls = connect_tls(j->addr, j->port, &sock)) == 0) {
-    pl_log("PhoneLink: could not fetch %s from the phone (port %u)", j->name, j->port);
-    snprintf(title, sizeof title, "Could not receive %s", safe);
-    (void)pl_notify(title, "The phone did not let this computer fetch it. Try sending it again.", NULL, 0);
-    free(buf);
+  memset(&c, 0, sizeof c);
+  c.j = j;
+  c.sock = -1;
+  /* unique as the phone names it ("IMG_1 (2).jpg"), then made a leaf
+   * ("IMG_1_(2)/jpg"), so the extension stays the extension */
+  if (!kdc_unique_name(safe, exists, (void *)folder, uniq, sizeof uniq)) {
+    xfer_set(j->id, PLT_FAILED, PLT_WAITING, -1, -1, NULL, "No free name in the folder.");
     return;
   }
-  if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0x8FL, path, &file) != NULL || file == 0) {
-    pl_log("PhoneLink: could not write %s", path);
-    free(buf);
-    (void)_swix(AcornSSL_Close, _IN(0), tls);
-    (void)_swix(Socket_Close, _IN(0), sock);
+  riscos_leaf(uniq, leaf, sizeof leaf);
+  snprintf(c.path, sizeof c.path, "%s.%s", folder, leaf);
+  xfer_set(j->id, 0, 0, -1, -1, c.path, NULL);
+  if (many)
+    snprintf(title, sizeof title, "Receiving %u of %u files from %s", batch.got + batch.failed + 1,
+             batch.expected, phone);
+  else
+    snprintf(title, sizeof title, "Receiving %s from %s", safe, phone);
+  sizes(j->size, body, sizeof body);
+  batch.notify = pl_notify(title, body, NULL, batch.notify);
+  paired_fp(j->device, fp);
+  o.ctx = &c;
+  r = payload_fetch(&o, j->port, j->size, fp, &got);
+  if (r != PP_OK) {
+    pl_log("PhoneLink: %s from %s (port %u): %s (%lld of %lld bytes)", j->name, phone, j->port,
+           payload_reason(r), (long long)got, (long long)j->size);
+    xfer_set(j->id, PLT_FAILED, PLT_WAITING, -1, got, NULL, payload_reason(r));
+    batch.failed++;
+    snprintf(title, sizeof title, "Could not receive %s from %s", safe, phone);
+    snprintf(body, sizeof body, "%s Try sending it again.", payload_reason(r));
+    pl_notify_close(batch.notify);
+    batch.notify = 0;
+    (void)pl_notify(title, body, NULL, 0);
     return;
   }
-  while (got < j->size && __atomic_load_n(&stop, __ATOMIC_ACQUIRE) == 0) {
-    long want = j->size - got < 65536 ? (long)(j->size - got) : 65536, n = 0;
-    if (_swix(AcornSSL_Recv, _INR(0, 3) | _OUT(0), tls, buf, want, 0L, &n) != NULL || n <= 0)
-      break;
-    if (_swix(OS_GBPB, _INR(0, 3), 2L, file, buf, n) != NULL)
-      break;
-    got += n;
-  }
-  (void)_swix(OS_Find, _INR(0, 1), 0L, file);
-  (void)_swix(AcornSSL_Close, _IN(0), tls);
-  (void)_swix(Socket_Close, _IN(0), sock);
-  free(buf);
-  if (got != j->size) {
-    pl_log("PhoneLink: %s: only %lld of %lld bytes came; removed", j->name, (long long)got, (long long)j->size);
-    snprintf(title, sizeof title, "Could not receive %s", safe);
-    (void)pl_notify(title, "The transfer stopped part way. Try sending it again.", NULL, 0);
-    (void)_swix(OS_File, _INR(0, 1), 6L, path);
-    return;
-  }
-  (void)_swix(OS_File, _INR(0, 2), 18L, path, type_of(safe));
-  store_give_to_folder_owner(path, folder);
+  (void)_swix(OS_File, _INR(0, 2), 18L, c.path, type_of(safe));
+  store_give_to_folder_owner(c.path, folder);
   done_in++;
   bytes_in += (uint64_t)got;
-  pl_log("PhoneLink: received %s (%lld bytes) into %s", j->name, (long long)got, path);
-  {
-    pl_link_t *l;
-    const char *phone = "the phone";
-    mtx_lock(&pl_lock);
-    if ((l = net_find(j->device)) != NULL)
-      phone = l->k.name;
+  batch.got++;
+  xfer_set(j->id, PLT_DONE, PLT_WAITING, -1, got, NULL, NULL);
+  pl_log("PhoneLink: received %s (%lld bytes) into %s", j->name, (long long)got, c.path);
+  if (pl_config.downloads[0] == 0)
+    snprintf(folder_text, sizeof folder_text, "In your Downloads folder.");
+  else
+    snprintf(folder_text, sizeof folder_text, "In %.280s.", folder);
+  if (many && batch.got + batch.failed < batch.expected)
+    return;                                /* "Receiving n of m" stays up until the last */
+  pl_notify_close(batch.notify);
+  batch.notify = 0;
+  if (many)
+    snprintf(title, sizeof title, "Received %u files from %s", batch.got, phone);
+  else
     snprintf(title, sizeof title, "Received %s from %s", safe, phone);
-    mtx_unlock(&pl_lock);
-  }
-  (void)net_ours_file(j->device, path, title, "In your Downloads folder.");
+  (void)net_ours_file(j->device, c.path, title, folder_text);
 }
 
 /* --- our file ------------------------------------------------------------------- */
 
 static void offer(const job_t *j)
 {
-  long        ls = -1, s = -1, tls = 0, file = 0, one = 1, size = 0, type = 0;
-  unsigned    port;
-  uint8_t     sa[16];
-  const char *leaf = strrchr(j->name, '.') != NULL ? strrchr(j->name, '.') + 1 : j->name;
-  char        name[256];
-  char       *buf;
+  char        name[256], phone[64], title[200], body[200], fp[65];
+  ctx_t       c;
+  pp_ops_t    o = ops;
+  pp_result_t r;
   int64_t     sent = 0;
-  bool        ok = false;
+  uint32_t    note;
 
-  /* The name the phone sees: '/' back to '.' */
-  snprintf(name, sizeof name, "%s", leaf);
+  copy(name, sizeof name, leaf_of(j->name));
   for (char *p = name; *p != 0; p++)
     if (*p == '/')
       *p = '.';
-  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, j->name, &type, &size) != NULL || type != 1)
-    return;
-  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &ls) != NULL)
-    return;
-  (void)_swix(Socket_Setsockopt, _INR(0, 4), ls, SOL_SOCKET, SO_REUSEADDR, &one, 4L);
-  for (port = KDC_PAYLOAD_FIRST; port <= KDC_PAYLOAD_LAST; port++) {
-    memset(sa, 0, sizeof sa);
-    sa[0] = 16;
-    sa[1] = 2;
-    sa[2] = (uint8_t)(port >> 8);
-    sa[3] = (uint8_t)port;
-    if (_swix(Socket_Bind, _INR(0, 2), ls, sa, 16L) == NULL)
-      break;
-  }
-  if (port > KDC_PAYLOAD_LAST || _swix(Socket_Listen, _INR(0, 1), ls, 1L) != NULL) {
-    (void)_swix(Socket_Close, _IN(0), ls);
-    return;
-  }
-  mtx_lock(&pl_lock);
-  {
-    pl_link_t *l = net_find(j->device);
-    ok = l != NULL && kdc_send_share_file(&l->k, name, size, port, 0, false);
-  }
-  mtx_unlock(&pl_lock);
-  if (ok) {
-    uint8_t set[32];
-    int64_t tv[2] = { 60, 0 };
-    long    found = 0;
-    memset(set, 0, sizeof set);
-    if (ls < 256)
-      set[ls >> 3] |= (uint8_t)(1u << (ls & 7));
-    ok = _swix(Socket_Select, _INR(0, 4) | _OUT(0), ls + 1, set, 0L, 0L, tv, &found) == NULL && found > 0 &&
-         _swix(Socket_Accept, _INR(0, 2) | _OUT(0), ls, 0L, 0L, &s) == NULL && s >= 0;
-  }
-  (void)_swix(Socket_Close, _IN(0), ls);
-  if (!ok) {
-    pl_log("PhoneLink: the phone did not take %s", name);
-    return;
-  }
-  if (_swix(AcornSSL_CreateSession, _INR(0, 2) | _OUT(0), s, 2L, net_template(), &tls) != NULL ||
-      _swix(AcornSSL_Handshake, _IN(0), tls) != NULL ||
-      _swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4FL, j->name, &file) != NULL || file == 0 ||
-      (buf = malloc(65536)) == NULL) {
-    if (file != 0)
-      (void)_swix(OS_Find, _INR(0, 1), 0L, file);
-    if (tls != 0)
-      (void)_swix(AcornSSL_Close, _IN(0), tls);
-    (void)_swix(Socket_Close, _IN(0), s);
-    return;
-  }
-  while (sent < size && __atomic_load_n(&stop, __ATOMIC_ACQUIRE) == 0) {
-    long left = 0, n = 65536 < size - sent ? 65536 : (long)(size - sent), done = 0;
-    if (_swix(OS_GBPB, _INR(0, 3) | _OUT(3), 4L, file, buf, n, &left) != NULL)
-      break;
-    n -= left;
-    while (done < n) {
-      long w = 0;
-      if (_swix(AcornSSL_Send, _INR(0, 3) | _OUT(0), tls, buf + done, n - done, 0L, &w) != NULL || w <= 0)
-        break;
-      done += w;
+  phone_name(j->device, phone, sizeof phone);
+  memset(&c, 0, sizeof c);
+  c.j = j;
+  c.sock = -1;
+  copy(c.path, sizeof c.path, j->name);
+  snprintf(title, sizeof title, "Sending %s to %s", name, phone);
+  sizes(j->size, body, sizeof body);
+  note = pl_notify(title, body, NULL, 0);
+  paired_fp(j->device, fp);
+  o.ctx = &c;
+  r = payload_offer(&o, j->size, fp, WAIT_S, &sent);
+  pl_notify_close(note);
+  if (r != PP_OK) {
+    pl_log("PhoneLink: %s to %s: %s (%lld of %lld bytes)", name, phone, payload_reason(r), (long long)sent,
+           (long long)j->size);
+    xfer_set(j->id, PLT_FAILED, PLT_WAITING, -1, sent, NULL, payload_reason(r));
+    if (r != PP_STOPPED) {
+      snprintf(title, sizeof title, "Could not send %s to %s", name, phone);
+      (void)pl_notify(title, payload_reason(r), NULL, 0);
     }
-    if (done < n)
-      break;
-    sent += n;
+    return;
   }
-  free(buf);
-  (void)_swix(OS_Find, _INR(0, 1), 0L, file);
-  (void)_swix(AcornSSL_Close, _IN(0), tls);
-  (void)_swix(Socket_Close, _IN(0), s);
   done_out++;
   bytes_out += (uint64_t)sent;
-  pl_log("PhoneLink: sent %s (%lld of %ld bytes) on port %u", name, (long long)sent, size, port);
+  xfer_set(j->id, PLT_DONE, PLT_WAITING, -1, sent, NULL, NULL);
+  pl_log("PhoneLink: sent %s (%lld bytes) to %s", name, (long long)sent, phone);
+  snprintf(title, sizeof title, "Sent %s to %s", name, phone);
+  (void)pl_notify(title, body, NULL, 0);
 }
 
 _kernel_oserror *pl_files(_kernel_swi_regs *r, void *pw)
@@ -387,6 +803,10 @@ _kernel_oserror *pl_files(_kernel_swi_regs *r, void *pw)
     mtx_unlock(&jobs_lock);
     if (!have)
       break;                                  /* woken again when there is more */
+    if (xfer_cancelled(j.id)) {
+      xfer_set(j.id, PLT_FAILED, PLT_WAITING, -1, -1, NULL, payload_reason(PP_STOPPED));
+      continue;
+    }
     if (j.fetch)
       fetch(&j);
     else

@@ -28,22 +28,29 @@ BIN       := $(TOOLS)/work/bin
 KERNELLIB := ../../Lib/KernelLib
 WORK      := work
 OBJ       := $(WORK)/o
-SOURCES   := module net files store input kdc json sha256
+SOURCES   := module net files payload store input kdc json sha256
 OBJECTS   := $(OBJ)/PhoneLinkHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
 INCLUDES  := -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 CFLAGS    := $(PRIVILEGED_CFLAGS) $(INCLUDES)
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
-HEADERS   := $(OBJ)/PhoneLinkHdr.h h/json h/kdc h/phonelink h/phonelinkapi
+HEADERS   := $(OBJ)/PhoneLinkHdr.h h/json h/kdc h/payload h/phonelink h/phonelinkapi
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools clean test FORCE
 .SECONDARY:
 
 all: $(WORK)/PhoneLink
 
+# The host tests (test/GNUmakefile): the core, the payloads against a
+# pretend phone, the Send window's layout.
+test:
+	@$(MAKE) -C test test
+
 headers:
 	$(call link_headers,$(WORK)/inc)
+	$(call link_headers,$(WORK)/inc,App)
+	@ln -sf $(abspath ../../SystemRes/DesktopBoot/Configure/h/uipage) $(WORK)/inc/uipage.h
 
 libraries: $(LIBRARIES)
 
@@ -69,12 +76,14 @@ $(OBJ)/%.o: c/% $(HEADERS) | libraries headers
 # Resources), as !Power is (HWSupport.Portable): a program on CLib, its
 # Templates and Classic sprites made by mkapp, carried in ResourceFS as
 # Apps.!PhoneLink and started by *Desktop_PhoneLink.
-$(OBJ)/sdk/%.o: App/c/% h/phonelinkapi $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: App/c/% h/phonelinkapi App/h/sendpage $(SDK_LIBC) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(WORK)/inc -x c -c -o $@ $<
 
-$(WORK)/PhoneLinkTask: $(OBJ)/sdk/phonelink.o $(SDK_LIBC)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/phonelink.o
+# The Send window (c.sendwin, c.sendlayout) is its own two files.
+APP_OBJS := $(OBJ)/sdk/phonelink.o $(OBJ)/sdk/sendwin.o $(OBJ)/sdk/sendlayout.o
+$(WORK)/PhoneLinkTask: $(APP_OBJS) $(SDK_LIBC)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(APP_OBJS)
 
 $(WORK)/PhoneLinkApp,e1f: $(WORK)/PhoneLinkTask
 	$(CROSS)strip -o $@ $<
