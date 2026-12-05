@@ -28,7 +28,7 @@ CORE    := $(ADB)/c/adb $(ADB)/c/adbkey $(ADB)/c/adbtls $(ADB)/c/adbpair $(ADB)/
 MBED_SRC := $(wildcard $(MBED)/library/*.c)
 MBED_OBJ := $(patsubst $(MBED)/library/%.c,$(WORK)/mbed/%.o,$(MBED_SRC))
 
-.PHONY: all test clean
+.PHONY: all test shots clean
 
 all: $(WORK)/mirrortest $(WORK)/qrtest
 
@@ -41,6 +41,17 @@ test: $(WORK)/mirrortest $(WORK)/qrtest
 $(WORK)/qrtest: c/qrtest.c ../c/qrcode ../h/qrcode | $(WORK)/inc/.made
 	$(HOSTCC) $(CFLAGS) -o $@ c/qrtest.c -x c ../c/qrcode
 
+# The Connect window drawn on this computer (c.connect's layout, Configure's
+# c.uikit and uk_cards): work/shots/connect-{qr,other}-{classic,light,dark}.png.
+CFG := ../../../SystemRes/DesktopBoot/Configure
+$(WORK)/connshots: c/connshots.c ../c/connect ../h/connect ../c/qrcode ../h/qrcode $(CFG)/c/uikit $(CFG)/h/uipage | $(WORK)/inc/.made
+	$(HOSTCC) $(CFLAGS) -DCONNECT_HOST -o $@ c/connshots.c -x c ../c/connect -x c ../c/qrcode -x c $(CFG)/c/uikit
+
+shots: $(WORK)/connshots
+	@mkdir -p $(WORK)/shots
+	./$(WORK)/connshots $(WORK)/shots
+	python3 -I connrender $(WORK)/shots ../../../SystemRes/DesktopBoot/Themes $(WORK)/shots
+
 $(WORK)/inc/.made: GNUmakefile
 	@mkdir -p $(WORK)/inc
 	ln -sf $(abspath $(ADB)/h/adb) $(WORK)/inc/adb.h
@@ -51,6 +62,8 @@ $(WORK)/inc/.made: GNUmakefile
 	ln -sf $(abspath $(ADB)/h/adbmdns) $(WORK)/inc/adbmdns.h
 	ln -sf $(abspath ../h/scrcpy) $(WORK)/inc/scrcpy.h
 	ln -sf $(abspath ../h/qrcode) $(WORK)/inc/qrcode.h
+	ln -sf $(abspath ../h/connect) $(WORK)/inc/connect.h
+	ln -sf $(abspath ../../../SystemRes/DesktopBoot/Configure/h/uipage) $(WORK)/inc/uipage.h
 	touch $@
 
 $(WORK)/mbed/%.o: $(MBED)/library/%.c

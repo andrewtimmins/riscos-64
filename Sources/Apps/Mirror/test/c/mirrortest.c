@@ -382,7 +382,10 @@ static int tcp_to(const char *host, int port)
   return fd;
 }
 
-/* mirrortest pair <host> <port> <code> */
+/* mirrortest pair <host> <port> <code>, or pairpw with a password taken
+ * whole (the QR code's P:, as Android Studio pairs) */
+static bool whole_password;
+
 static int pair(const char *host, int port, const char *code)
 {
   adbkey_t        k;
@@ -402,7 +405,8 @@ static int pair(const char *host, int port, const char *code)
   }
   clock_gettime(CLOCK_MONOTONIC, &ts);
   start = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-  if (!adbpair(&t, &k, code, name, sizeof name, err, sizeof err)) {
+  if (!(whole_password ? adbpair_password(&t, &k, code, name, sizeof name, err, sizeof err)
+                       : adbpair(&t, &k, code, name, sizeof name, err, sizeof err))) {
     ev("pair-failed %s", err);
     return 1;
   }
@@ -587,6 +591,10 @@ int main(int argc, char **argv)
     return unit();
   if (argc >= 5 && strcmp(argv[1], "pair") == 0)
     return pair(argv[2], atoi(argv[3]), argv[4]);
+  if (argc >= 5 && strcmp(argv[1], "pairpw") == 0) {
+    whole_password = true;
+    return pair(argv[2], atoi(argv[3]), argv[4]);
+  }
   if (argc >= 6 && strcmp(argv[1], "live") == 0)
     return live(argv[2], atoi(argv[3]), argv[4], argv[5], argc >= 7 ? atoi(argv[6]) : 5);
   fprintf(stderr, "mirrortest unit | pair <host> <port> <code> | live <host> <port> <jar> <out.h264> [seconds]\n");
