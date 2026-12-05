@@ -68,10 +68,13 @@ test: | headers
 	test "$$($(FFPROBE) -v error -select_streams v -show_entries stream=r_frame_rate -of csv=p=0 $(WORK)/test/v.mp4)" = 30/1
 	test "$$($(FFPROBE) -v error -select_streams a -show_entries stream=codec_name -of csv=p=0 $(WORK)/test/va.mp4)" = pcm_s16le
 	$(FFMPEG) -v error -i $(WORK)/test/va.mp4 -an -c:v rawvideo -f null -
-	cc -O2 -Wall -Wextra -Werror -I$(WORK)/inc -x c c/swenc -x c test/swenctest.c -o $(WORK)/test/swenctest
-	$(WORK)/test/swenctest 330 250 20 7 $(WORK)/test/s.h264 $(WORK)/test/s-expected.yuv
-	$(FFMPEG) -v error -y -i $(WORK)/test/s.h264 -f rawvideo -pix_fmt yuv420p $(WORK)/test/s-decoded.yuv
-	cmp $(WORK)/test/s-decoded.yuv $(WORK)/test/s-expected.yuv
+	cc -O2 -Wall -Wextra -Werror -I$(WORK)/inc -x c c/swenc -x c test/swenctest.c -lm -o $(WORK)/test/swenctest
+	set -e; for t in "330 250 20 7 1" "330 250 40 13 0" "330 250 40 13 2" "1280 720 30 100 1" "64 48 10 3 1"; do \
+	  set -- $$t; \
+	  $(WORK)/test/swenctest $$1 $$2 $$3 $$4 $(WORK)/test/s.h264 $(WORK)/test/s-expected.yuv $$5; \
+	  $(FFMPEG) -v error -y -i $(WORK)/test/s.h264 -f rawvideo -pix_fmt yuv420p $(WORK)/test/s-decoded.yuv; \
+	  cmp $(WORK)/test/s-decoded.yuv $(WORK)/test/s-expected.yuv; \
+	done
 	@echo "Recorder: mp4 and own-encoder tests passed"
 
 -include $(wildcard $(OBJ)/*.d)
