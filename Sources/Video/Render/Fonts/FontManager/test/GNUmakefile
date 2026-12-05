@@ -15,9 +15,46 @@ NOTO_SRC := notosanstest.c $(MKSPLASH)/c/riscos ../c/outlines ../c/raster ../c/e
 HEADERS  := $(wildcard $(MKSPLASH)/h/*) ../h/font $(KERNEL_H)/version
 FONTS    := ../Resources/UK/Fonts
 NOTOSANS := ../../../../../SystemRes/DesktopBoot/Fonts/NotoSans
-all: work/rastertest work/notosanstest work/fonts/.made
+all: work/rastertest work/notosanstest work/fonts/.made facetest
 	./work/rastertest $(FONTS)
 	./work/notosanstest work/fonts
+
+# The readers of modern fonts (h.face, facetest.c), with AddressSanitizer
+# and UndefinedBehaviorSanitizer: each real font the build machine has of
+# each kind opened and every glyph drawn (facetest info), then damaged
+# copies of each read (facetest fuzz; FUZZ=n for a longer run).  Fonts not
+# on the machine are left out.  The WOFF is made here from DejaVu Serif.
+FACE_SRC   := facetest.c ../c/sfnt ../c/cff ../c/type1 ../c/woff ../c/inflate ../c/png
+BROTLI_SRC := $(wildcard ../upstream/brotli/c/common/*.c ../upstream/brotli/c/dec/*.c)
+HB         := ../../../../../Lib/harfbuzz/upstream/test
+FACE_FONTS := $(wildcard /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+                /usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf \
+                /usr/share/fonts/truetype/noto/NotoSans-Regular.ttf \
+                ../../../../../Ports/recipes/font-inter/Inter-Regular.ttf \
+                /usr/share/fonts/opentype/urw-base35/NimbusRoman-Regular.otf \
+                /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
+                $(HB)/subset/data/fonts/AdobeVFPrototype.otf \
+                /usr/share/fonts/X11/Type1/NimbusSans-Regular.pfb \
+                /usr/share/fonts/X11/Type1/c0419bt_.pfb \
+                /usr/share/fonts/truetype/noto/NotoColorEmoji.ttf \
+                $(HB)/api/fonts/chromacheck-sbix.ttf $(HB)/api/fonts/chromacheck-colr.ttf \
+                $(HB)/api/fonts/chromacheck-cbdt.ttf \
+                /projects/rpcemu-website/public/assets/fonts/archivo.woff2) work/DejaVuSerif.woff
+FUZZ       ?= 150
+facetest: work/facetest work/DejaVuSerif.woff
+	AGL=../Resources/UK/Fonts/Encodings/UTF8Full ./work/facetest info $(FACE_FONTS)
+	@for f in $(FACE_FONTS); do \
+	   AGL=../Resources/UK/Fonts/Encodings/UTF8Full ./work/facetest fuzz $$f $(FUZZ) 1 || exit 1; \
+	 done
+work/facetest: $(FACE_SRC) ../h/face ../h/facepriv $(BROTLI_SRC)
+	@mkdir -p work/finc
+	@for h in face facepriv; do ln -sf "$$(cd ../h && pwd)/$$h" work/finc/$$h.h; done
+	$(CC) -std=gnu11 -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+	      -Wall -Wextra -Wshadow -Iwork/finc -I../upstream/brotli/include -o $@ \
+	      $(foreach f,$(FACE_SRC),-x c $(f)) -x none $(BROTLI_SRC)
+work/DejaVuSerif.woff: mkwoff
+	@mkdir -p work
+	python3 mkwoff /usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf $@
 notosans.pgm: work/notosanstest work/fonts/.made
 	./work/notosanstest work/fonts work/notosans.pgm
 # The Font Manager's own files and NotoSans in one directory, as Font$Path

@@ -27,11 +27,20 @@ KERNELLIB     := ../../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := font cache outlines raster encoding paint blend blendv painttest listfonts fontpath \
-            scan fields bitmap
+            scan fields bitmap faces sfnt cff type1 woff inflate png colour
+# Brotli's decoder (MIT, upstream/brotli, unchanged), for WOFF2 (c.woff).
+BROTLI   := $(addprefix upstream/brotli/c/common/,constants context dictionary platform \
+              shared_dictionary transform) \
+            $(addprefix upstream/brotli/c/dec/,bit_reader decode huffman state)
+UOBJECTS := $(addprefix $(OBJ)/u_,$(addsuffix .o,$(notdir $(BROTLI))))
 OBJECTS  := $(OBJ)/FontHdr.o $(OBJ)/resources.s.o \
-            $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
+            $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(UOBJECTS)
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I. -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I. -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc \
+            -Iupstream/brotli/include
+# Upstream's: unchanged sources, their own warnings not ours to fix.
+UCFLAGS  := $(filter-out -Werror -Wall -Wextra -Wshadow -Wstrict-prototypes -std=c11,$(PRIVILEGED_CFLAGS)) \
+            -std=gnu11 -w -DBROTLI_BUILD_PORTABLE -Icompat -I$(KERNELLIB)/$(WORK)/inc -Iupstream/brotli/include
 
 # The NEON rows (c.blendv), called only inside an OS_SIMD claim
 # (Doc.Plans.KernelSIMD, 4); everything else stays -mgeneral-regs-only.
@@ -68,6 +77,13 @@ $(OBJ)/FontHdr.o: $(OBJ)/FontHdr.s
 
 $(OBJ)/%.o: c/% $(OBJ)/FontHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+define brotli_rule
+$(OBJ)/u_$(notdir $(1)).o: $(1).c | libraries headers
+	@mkdir -p $(OBJ)
+	$(CC) $(UCFLAGS) -c -o $$@ $$<
+endef
+$(foreach f,$(BROTLI),$(eval $(call brotli_rule,$(f))))
 
 RES_NAME  := Fonts
 RES_FILES :=
