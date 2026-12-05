@@ -1,0 +1,700 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* server.c: printers shared over IPP (Doc.Plans.Printing P7), so that
+ * other computers print to a printer this machine has: an IPP/2.0
+ * printer object for each share, at ipp://<machine>.local:631/printers/
+ * <name>, written from RFC 8011 and PWG 5100.14's minimum set alone.
+ *
+ * It answers Get-Printer-Attributes, Validate-Job, Print-Job, Create-Job
+ * with Send-Document, Get-Jobs, Get-Job-Attributes and Cancel-Job.  A
+ * document (PDF: what PrintSpool takes) is saved to a file and handed to
+ * the submit routine (c.module's: PrintSpool's queue for that printer),
+ * which gives back its own job id; jobs here keep only what Get-Jobs
+ * shows.  No log-on (uri-authentication-supported none) and no TLS: the
+ * File sharing page says the printer is open to the local network. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+
+#include "netprint.h"
+
+#define SHARES_MOST 8u
+#define JOBS_MOST   32u
+#define BODY_MOST   (64u * 1024u * 1024u)
+
+typedef struct {
+  int           id;                     /* ours, from 1 */
+  int           spool_id;               /* PrintSpool's, -1 before the document */
+  unsigned      share;
+  int           state;                  /* RFC 8011 job-state: 3 pending ... 9 completed */
+  char          name[96];
+  char          user[64];
+  unsigned long created;
+} sjob_t;
+
+static np_share_t          shares[SHARES_MOST];
+static unsigned            nshares;
+static np_server_submit_t  submit_fn;
+static sjob_t              jobs[JOBS_MOST];
+static int                 next_job = 1;
+static unsigned long       up_since;
+
+void np_server_set_shares(const np_share_t *s, unsigned n, np_server_submit_t submit)
+{
+  nshares = n < SHARES_MOST ? n : SHARES_MOST;
+  if (nshares > 0)
+    memcpy(shares, s, nshares * sizeof *s);
+  submit_fn = submit;
+  if (up_since == 0)
+    up_since = np_now_cs();
+}
+
+/* --- HTTP ------------------------------------------------------------------- */
+
+static const char *find_end(const uint8_t *req, size_t len)
+{
+  for (size_t i = 0; i + 3 < len; i++)
+    if (memcmp(req + i, "\r\n\r\n", 4) == 0)
+      return (const char *)req + i;
+  return NULL;
+}
+
+static bool head_value(const char *head, const char *end, const char *name, char *out, size_t size)
+{
+  size_t nl = strlen(name);
+
+  for (const char *p = head; p < end;) {
+    const char *eol = strstr(p, "\r\n");
+    if (eol == NULL || eol > end)
+      eol = end;
+    if ((size_t)(eol - p) > nl && strncasecmp(p, name, nl) == 0 && p[nl] == ':') {
+      const char *v = p + nl + 1;
+      while (*v == ' ')
+        v++;
+      snprintf(out, size, "%.*s", (int)(eol - v), v);
+      return true;
+    }
+    p = eol + 2;
+  }
+  return false;
+}
+
+/* How many bytes the whole request is; chunked bodies are taken whole
+ * once the last chunk has come. */
+size_t np_server_need(const uint8_t *req, size_t len)
+{
+  const char *end = find_end(req, len);
+  char        v[32];
+  size_t      start;
+
+  if (end == NULL)
+    return 0;
+  start = (size_t)(end - (const char *)req) + 4;
+  if (head_value((const char *)req, end, "Content-Length", v, sizeof v)) {
+    size_t n = (size_t)strtoul(v, NULL, 10);
+    return n > BODY_MOST ? (size_t)-1 : start + n;
+  }
+  if (head_value((const char *)req, end, "Transfer-Encoding", v, sizeof v) && strstr(v, "chunked")) {
+    size_t at = start;
+    for (;;) {
+      const uint8_t *eol;
+      size_t         n;
+      if (at >= len || (eol = memchr(req + at, '\n', len - at)) == NULL)
+        return 0;
+      n = (size_t)strtoul((const char *)req + at, NULL, 16);
+      at = (size_t)(eol - req) + 1;
+      if (n == 0) {
+        /* the last chunk, then an empty line */
+        if (at + 2 > len)
+          return 0;
+        return at + 2;
+      }
+      if (n > BODY_MOST)
+        return (size_t)-1;
+      at += n + 2;
+    }
+  }
+  return start;
+}
+
+bool np_server_expects_continue(const uint8_t *req, size_t len)
+{
+  const char *end = find_end(req, len);
+  char        v[32];
+
+  return end != NULL && head_value((const char *)req, end, "Expect", v, sizeof v) &&
+         strncasecmp(v, "100-continue", 12) == 0;
+}
+
+static uint8_t *body_of(const uint8_t *req, size_t len, size_t *blen)
+{
+  const char *end = find_end(req, len);
+  char        v[32];
+  size_t      start;
+  uint8_t    *b;
+
+  if (end == NULL)
+    return NULL;
+  start = (size_t)(end - (const char *)req) + 4;
+  if (head_value((const char *)req, end, "Transfer-Encoding", v, sizeof v) && strstr(v, "chunked")) {
+    size_t at = start, out = 0;
+    if ((b = malloc(len - start + 1)) == NULL)
+      return NULL;
+    for (;;) {
+      const uint8_t *eol = at < len ? memchr(req + at, '\n', len - at) : NULL;
+      size_t         n;
+      if (eol == NULL)
+        break;
+      n = (size_t)strtoul((const char *)req + at, NULL, 16);
+      at = (size_t)(eol - req) + 1;
+      if (n == 0 || at > len || n > len - at)       /* never past the end, however large n */
+        break;
+      memcpy(b + out, req + at, n);
+      out += n;
+      at += n + 2;
+    }
+    *blen = out;
+    return b;
+  }
+  *blen = len - start;
+  if ((b = malloc(*blen + 1)) == NULL)
+    return NULL;
+  memcpy(b, req + start, *blen);
+  return b;
+}
+
+static bool reply_http(ipp_out_t *o, uint8_t **reply, size_t *rlen)
+{
+  char head[200];
+  int  n;
+
+  if (o->err)
+    return false;
+  n = snprintf(head, sizeof head,
+               "HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: %zu\r\n"
+               "Connection: close\r\nServer: RiscOS-64-NetPrinters/0.01\r\n\r\n", o->len);
+  if ((*reply = malloc((size_t)n + o->len)) == NULL)
+    return false;
+  memcpy(*reply, head, (size_t)n);
+  memcpy(*reply + n, o->buf, o->len);
+  *rlen = (size_t)n + o->len;
+  return true;
+}
+
+static bool reply_plain(unsigned code, const char *why, uint8_t **reply, size_t *rlen)
+{
+  char text[300];
+  int  n = snprintf(text, sizeof text,
+                    "HTTP/1.1 %u %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\n"
+                    "Connection: close\r\n\r\n%s", code, why, strlen(why), why);
+  if ((*reply = malloc((size_t)n)) == NULL)
+    return false;
+  memcpy(*reply, text, (size_t)n);
+  *rlen = (size_t)n;
+  return true;
+}
+
+/* --- the printer's attributes ------------------------------------------------- */
+
+static void printer_attrs(ipp_out_t *o, const np_share_t *s, unsigned index, const char *me,
+                          const ipp_attr_t *wanted)
+{
+  char     uri[200], uuid[64];
+  unsigned queued = 0;
+  bool     all = wanted == NULL || ipp_has(wanted, "all");
+#define WANT(name) (all || ipp_has(wanted, name) || ipp_has(wanted, "printer-description"))
+
+  for (unsigned i = 0; i < JOBS_MOST; i++)
+    queued += jobs[i].id != 0 && jobs[i].share == index && jobs[i].state <= 5;
+  snprintf(uri, sizeof uri, "ipp://%s/printers/%s", me, s->name);
+  memcpy(uuid, "urn:uuid:", 9);
+  np_share_uuid(s->name, index, uuid + 9, sizeof uuid - 9);
+  ipp_out_group(o, IPP_TAG_PRINTER);
+  if (WANT("printer-uri-supported"))
+    ipp_out_str(o, IPP_V_URI, "printer-uri-supported", uri);
+  if (WANT("uri-security-supported"))
+    ipp_out_str(o, IPP_V_KEYWORD, "uri-security-supported", "none");
+  if (WANT("uri-authentication-supported"))
+    ipp_out_str(o, IPP_V_KEYWORD, "uri-authentication-supported", "none");
+  if (WANT("printer-name"))
+    ipp_out_str(o, IPP_V_NAME, "printer-name", s->name);
+  if (WANT("printer-info"))
+    ipp_out_str(o, IPP_V_TEXT, "printer-info", s->name);
+  if (WANT("printer-location"))
+    ipp_out_str(o, IPP_V_TEXT, "printer-location", s->location);
+  if (WANT("printer-make-and-model"))
+    ipp_out_str(o, IPP_V_TEXT, "printer-make-and-model", s->make_model);
+  if (WANT("printer-uuid"))
+    ipp_out_str(o, IPP_V_URI, "printer-uuid", uuid);
+  if (WANT("printer-state"))
+    ipp_out_int(o, IPP_V_ENUM, "printer-state", queued > 0 ? 4 : 3);
+  if (WANT("printer-state-reasons"))
+    ipp_out_str(o, IPP_V_KEYWORD, "printer-state-reasons", "none");
+  if (WANT("printer-is-accepting-jobs"))
+    ipp_out_bool(o, "printer-is-accepting-jobs", true);
+  if (WANT("queued-job-count"))
+    ipp_out_int(o, IPP_V_INTEGER, "queued-job-count", (int32_t)queued);
+  if (WANT("printer-up-time"))
+    ipp_out_int(o, IPP_V_INTEGER, "printer-up-time", (int32_t)((np_now_cs() - up_since) / 100 + 1));
+  if (WANT("ipp-versions-supported")) {
+    ipp_out_str(o, IPP_V_KEYWORD, "ipp-versions-supported", "1.1");
+    ipp_out_more_str(o, IPP_V_KEYWORD, "2.0");
+  }
+  if (WANT("ipp-features-supported"))
+    ipp_out_str(o, IPP_V_KEYWORD, "ipp-features-supported", "ipp-everywhere");
+  if (WANT("operations-supported")) {
+    static const int ops[] = { IPP_OP_PRINT_JOB, IPP_OP_VALIDATE_JOB, IPP_OP_CREATE_JOB,
+                               IPP_OP_SEND_DOCUMENT, IPP_OP_CANCEL_JOB, IPP_OP_GET_JOB_ATTRIBUTES,
+                               IPP_OP_GET_JOBS, IPP_OP_GET_PRINTER_ATTRIBUTES };
+    ipp_out_int(o, IPP_V_ENUM, "operations-supported", ops[0]);
+    for (size_t i = 1; i < sizeof ops / sizeof ops[0]; i++)
+      ipp_out_more_int(o, IPP_V_ENUM, ops[i]);
+  }
+  if (WANT("charset-configured"))
+    ipp_out_str(o, IPP_V_CHARSET, "charset-configured", "utf-8");
+  if (WANT("charset-supported"))
+    ipp_out_str(o, IPP_V_CHARSET, "charset-supported", "utf-8");
+  if (WANT("natural-language-configured"))
+    ipp_out_str(o, IPP_V_LANGUAGE, "natural-language-configured", "en-gb");
+  if (WANT("generated-natural-language-supported"))
+    ipp_out_str(o, IPP_V_LANGUAGE, "generated-natural-language-supported", "en-gb");
+  if (WANT("document-format-default"))
+    ipp_out_str(o, IPP_V_MIMETYPE, "document-format-default", "application/pdf");
+  if (WANT("document-format-supported")) {
+    ipp_out_str(o, IPP_V_MIMETYPE, "document-format-supported", "application/pdf");
+    ipp_out_more_str(o, IPP_V_MIMETYPE, "image/pwg-raster");
+    ipp_out_more_str(o, IPP_V_MIMETYPE, "image/urf");
+    ipp_out_more_str(o, IPP_V_MIMETYPE, "application/octet-stream");
+  }
+  /* What raster it takes (PWG 5102.4; AirPrint's urf-supported). */
+  if (WANT("pwg-raster-document-resolution-supported"))
+    ipp_out_res(o, "pwg-raster-document-resolution-supported", 300, 300, 3);
+  if (WANT("pwg-raster-document-type-supported")) {
+    ipp_out_str(o, IPP_V_KEYWORD, "pwg-raster-document-type-supported", "sgray_8");
+    ipp_out_more_str(o, IPP_V_KEYWORD, "srgb_8");
+  }
+  if (WANT("pwg-raster-document-sheet-back"))
+    ipp_out_str(o, IPP_V_KEYWORD, "pwg-raster-document-sheet-back", "normal");
+  if (WANT("urf-supported")) {
+    ipp_out_str(o, IPP_V_KEYWORD, "urf-supported", "V1.4");
+    ipp_out_more_str(o, IPP_V_KEYWORD, "W8");
+    ipp_out_more_str(o, IPP_V_KEYWORD, "SRGB24");
+    ipp_out_more_str(o, IPP_V_KEYWORD, "RS300");
+    ipp_out_more_str(o, IPP_V_KEYWORD, "CP1");
+    ipp_out_more_str(o, IPP_V_KEYWORD, "MT1");
+    if (s->duplex)
+      ipp_out_more_str(o, IPP_V_KEYWORD, "DM1");
+  }
+  if (WANT("pdl-override-supported"))
+    ipp_out_str(o, IPP_V_KEYWORD, "pdl-override-supported", "attempted");
+  if (WANT("compression-supported"))
+    ipp_out_str(o, IPP_V_KEYWORD, "compression-supported", "none");
+  if (WANT("multiple-document-jobs-supported"))
+    ipp_out_bool(o, "multiple-document-jobs-supported", false);
+  if (WANT("color-supported"))
+    ipp_out_bool(o, "color-supported", s->color);
+  if (WANT("print-color-mode-supported")) {
+    ipp_out_str(o, IPP_V_KEYWORD, "print-color-mode-supported", "monochrome");
+    if (s->color)
+      ipp_out_more_str(o, IPP_V_KEYWORD, "color");
+  }
+  if (WANT("print-color-mode-default"))
+    ipp_out_str(o, IPP_V_KEYWORD, "print-color-mode-default", s->color ? "color" : "monochrome");
+  if (WANT("sides-supported")) {
+    ipp_out_str(o, IPP_V_KEYWORD, "sides-supported", "one-sided");
+    if (s->duplex) {
+      ipp_out_more_str(o, IPP_V_KEYWORD, "two-sided-long-edge");
+      ipp_out_more_str(o, IPP_V_KEYWORD, "two-sided-short-edge");
+    }
+  }
+  if (WANT("sides-default"))
+    ipp_out_str(o, IPP_V_KEYWORD, "sides-default", "one-sided");
+  if (WANT("media-supported")) {
+    ipp_out_str(o, IPP_V_KEYWORD, "media-supported", "iso_a4_210x297mm");
+    ipp_out_more_str(o, IPP_V_KEYWORD, "na_letter_8.5x11in");
+    ipp_out_more_str(o, IPP_V_KEYWORD, "iso_a5_148x210mm");
+  }
+  if (WANT("media-default"))
+    ipp_out_str(o, IPP_V_KEYWORD, "media-default", "iso_a4_210x297mm");
+  if (WANT("media-col-default") || WANT("media-col-ready")) {
+    /* A4 with 5 mm margins, in hundredths of a millimetre (PWG 5100.7). */
+    for (int k = 0; k < 2; k++) {
+      if (!WANT(k == 0 ? "media-col-default" : "media-col-ready"))
+        continue;
+      ipp_out_coll_begin(o, k == 0 ? "media-col-default" : "media-col-ready");
+      ipp_out_member(o, "media-size");
+      ipp_out_coll_begin(o, "");
+      ipp_out_member(o, "x-dimension");
+      ipp_out_int(o, IPP_V_INTEGER, "", 21000);
+      ipp_out_member(o, "y-dimension");
+      ipp_out_int(o, IPP_V_INTEGER, "", 29700);
+      ipp_out_coll_end(o);
+      ipp_out_member(o, "media-top-margin");
+      ipp_out_int(o, IPP_V_INTEGER, "", 500);
+      ipp_out_member(o, "media-bottom-margin");
+      ipp_out_int(o, IPP_V_INTEGER, "", 500);
+      ipp_out_member(o, "media-left-margin");
+      ipp_out_int(o, IPP_V_INTEGER, "", 500);
+      ipp_out_member(o, "media-right-margin");
+      ipp_out_int(o, IPP_V_INTEGER, "", 500);
+      ipp_out_member(o, "media-source");
+      ipp_out_str(o, IPP_V_KEYWORD, "", "auto");
+      ipp_out_member(o, "media-type");
+      ipp_out_str(o, IPP_V_KEYWORD, "", "stationery");
+      ipp_out_coll_end(o);
+    }
+  }
+  if (WANT("printer-more-info")) {
+    char info[200];
+    snprintf(info, sizeof info, "http://%s/printers/%s", me, s->name);
+    ipp_out_str(o, IPP_V_URI, "printer-more-info", info);
+  }
+  if (WANT("media-ready"))
+    ipp_out_str(o, IPP_V_KEYWORD, "media-ready", "iso_a4_210x297mm");
+  if (WANT("copies-supported"))
+    ipp_out_range(o, "copies-supported", 1, 99);
+  if (WANT("copies-default"))
+    ipp_out_int(o, IPP_V_INTEGER, "copies-default", 1);
+  if (WANT("job-hold-until-supported"))
+    ipp_out_str(o, IPP_V_KEYWORD, "job-hold-until-supported", "no-hold");
+  if (WANT("printer-resolution-supported"))
+    ipp_out_res(o, "printer-resolution-supported", 300, 300, 3);
+  if (WANT("printer-resolution-default"))
+    ipp_out_res(o, "printer-resolution-default", 300, 300, 3);
+  if (WANT("print-quality-supported")) {
+    ipp_out_int(o, IPP_V_ENUM, "print-quality-supported", 4);
+  }
+  if (WANT("job-creation-attributes-supported")) {
+    ipp_out_str(o, IPP_V_KEYWORD, "job-creation-attributes-supported", "copies");
+    ipp_out_more_str(o, IPP_V_KEYWORD, "media");
+    ipp_out_more_str(o, IPP_V_KEYWORD, "sides");
+    ipp_out_more_str(o, IPP_V_KEYWORD, "print-color-mode");
+  }
+  if (WANT("which-jobs-supported")) {
+    ipp_out_str(o, IPP_V_KEYWORD, "which-jobs-supported", "completed");
+    ipp_out_more_str(o, IPP_V_KEYWORD, "not-completed");
+  }
+#undef WANT
+}
+
+void np_share_uuid(const char *name, unsigned index, char *out, size_t size)
+{
+  /* RFC 4122's layout, version 4 and variant bits, from the name. */
+  uint32_t h = 2166136261u;
+
+  for (const char *p = name; *p != '\0'; p++)
+    h = (h ^ (uint8_t)*p) * 16777619u;
+  snprintf(out, size, "52495343-4f53-4400-8000-%04x%08x", index, (unsigned)h);
+}
+
+/* --- jobs ----------------------------------------------------------------------- */
+
+static sjob_t *job_new(unsigned share, const char *name, const char *user)
+{
+  sjob_t *oldest = &jobs[0];
+
+  for (unsigned i = 0; i < JOBS_MOST; i++) {
+    if (jobs[i].id == 0) {
+      oldest = &jobs[i];
+      break;
+    }
+    if (jobs[i].created < oldest->created)
+      oldest = &jobs[i];
+  }
+  memset(oldest, 0, sizeof *oldest);
+  oldest->id = next_job++;
+  oldest->spool_id = -1;
+  oldest->share = share;
+  oldest->state = 3;
+  oldest->created = np_now_cs();
+  snprintf(oldest->name, sizeof oldest->name, "%s", name);
+  snprintf(oldest->user, sizeof oldest->user, "%s", user);
+  return oldest;
+}
+
+static sjob_t *job_find(unsigned share, int id)
+{
+  for (unsigned i = 0; i < JOBS_MOST; i++)
+    if (jobs[i].id == id && jobs[i].share == share)
+      return &jobs[i];
+  return NULL;
+}
+
+static void job_attrs(ipp_out_t *o, const sjob_t *j, const char *me)
+{
+  char uri[200];
+
+  ipp_out_group(o, IPP_TAG_JOB);
+  ipp_out_int(o, IPP_V_INTEGER, "job-id", j->id);
+  snprintf(uri, sizeof uri, "ipp://%s/printers/%s/%d", me, shares[j->share].name, j->id);
+  ipp_out_str(o, IPP_V_URI, "job-uri", uri);
+  ipp_out_int(o, IPP_V_ENUM, "job-state", j->state);
+  ipp_out_str(o, IPP_V_KEYWORD, "job-state-reasons",
+              j->state == 9 ? "job-completed-successfully" : j->state == 7 ? "job-canceled-by-user"
+              : j->state == 8 ? "aborted-by-system" : j->state == 3 ? "job-incoming" : "none");
+  ipp_out_str(o, IPP_V_NAME, "job-name", j->name);
+  ipp_out_str(o, IPP_V_NAME, "job-originating-user-name", j->user);
+}
+
+/* The document: saved, then handed on. */
+static bool is_raster(const char *format)
+{
+  return strcasecmp(format, "image/urf") == 0 || strcasecmp(format, "image/pwg-raster") == 0;
+}
+
+static bool format_taken(const char *format)
+{
+  return strcasecmp(format, "application/pdf") == 0 || strcasecmp(format, "application/octet-stream") == 0 ||
+         is_raster(format);
+}
+
+static void take_document(sjob_t *j, const uint8_t *doc, size_t len, const char *format, int copies)
+{
+  char     path[256], why[160];
+  uint8_t *pdf = NULL;
+  size_t   pdflen = 0;
+
+  /* Raster from phones and Windows: made PDF here (c.topdf), as
+   * PrintSpool takes PDF. */
+  if (is_raster(format) || (len >= 8 && (memcmp(doc, "UNIRAST", 7) == 0 || memcmp(doc, "RaS2", 4) == 0))) {
+    if (!np_raster_to_pdf(doc, len, &pdf, &pdflen, why, sizeof why)) {
+      j->state = 8;
+      np_log("server: job %d: the raster could not be read: %s", j->id, why);
+      return;
+    }
+    doc = pdf;
+    len = pdflen;
+    format = "application/pdf";
+  }
+  np_temp_path(path, sizeof path, j->id);
+  if (!np_save_file(path, doc, len)) {
+    free(pdf);
+    j->state = 8;
+    np_log("server: job %d: the document could not be saved to %s", j->id, path);
+    return;
+  }
+  free(pdf);
+  j->spool_id = submit_fn != NULL
+                  ? submit_fn(&shares[j->share], path, format, j->name, j->user, copies, why, sizeof why)
+                  : -1;
+  if (j->spool_id < 0) {
+    j->state = 8;
+    np_log("server: job %d for %s: %s", j->id, shares[j->share].name,
+           submit_fn != NULL ? why : "nothing takes jobs");
+  } else {
+    j->state = 9;                               /* handed on: PrintSpool has it from here */
+    np_log("server: job %d \"%s\" from %s, %zu bytes, to %s (spool job %d)", j->id, j->name, j->user,
+           len, shares[j->share].name, j->spool_id);
+  }
+}
+
+/* --- requests -------------------------------------------------------------------- */
+
+static void op_status(ipp_out_t *o, const ipp_msg_t *m, unsigned status, const char *message)
+{
+  ipp_out_begin(o, m->version >= 0x0200 ? 0x0200 : 0x0101, (uint16_t)status, m->id);
+  ipp_out_group(o, IPP_TAG_OPERATION);
+  ipp_out_str(o, IPP_V_CHARSET, "attributes-charset", "utf-8");
+  ipp_out_str(o, IPP_V_LANGUAGE, "attributes-natural-language", "en-gb");
+  if (message != NULL)
+    ipp_out_str(o, IPP_V_TEXT, "status-message", message);
+}
+
+static const char *op_str(const ipp_msg_t *m, const char *name, char *buf, size_t size)
+{
+  ipp_attr_t *a = ipp_find(m, IPP_TAG_OPERATION, name);
+
+  if (a == NULL || a->count == 0)
+    return NULL;
+  return ipp_str(&a->values[0], buf, size);
+}
+
+static int which_share(const char *path, const ipp_msg_t *m)
+{
+  char        uri[300];
+  const char *p = path;
+
+  if (op_str(m, "printer-uri", uri, sizeof uri) != NULL) {
+    const char *q = strstr(uri, "/printers/");
+    if (q != NULL)
+      p = q;
+  }
+  if (strncmp(p, "/printers/", 10) == 0) {
+    p += 10;
+    for (unsigned i = 0; i < nshares; i++) {
+      size_t n = strlen(shares[i].name);
+      if (strncasecmp(p, shares[i].name, n) == 0 && (p[n] == '\0' || p[n] == '/'))
+        return (int)i;
+    }
+    return -1;
+  }
+  /* /ipp/print, the IPP Everywhere default path, is the first share. */
+  return nshares > 0 && (strcmp(path, "/ipp/print") == 0 || strcmp(path, "/") == 0) ? 0 : -1;
+}
+
+bool np_server_request(const uint8_t *req, size_t len, const char *me, uint8_t **reply,
+                       size_t *rlen)
+{
+  const char *end = find_end(req, len);
+  char        path[256], format[64], name[96], user[64], ctype[64];
+  uint8_t    *body;
+  size_t      blen;
+  ipp_msg_t   m;
+  ipp_out_t   o;
+  int         share;
+  bool        ok;
+
+  *reply = NULL;
+  *rlen = 0;
+  if (end == NULL)
+    return reply_plain(400, "Bad Request", reply, rlen);
+  if (strncmp((const char *)req, "POST ", 5) == 0) {
+    size_t n = strcspn((const char *)req + 5, " \r\n");
+    snprintf(path, sizeof path, "%.*s", (int)(n < sizeof path - 1 ? n : sizeof path - 1),
+             (const char *)req + 5);
+  } else {
+    if (strncmp((const char *)req, "GET ", 4) == 0)
+      return reply_plain(200, "RISC OS shared printers: print to ipp://this machine/printers/<name>",
+                         reply, rlen);
+    return reply_plain(405, "Method Not Allowed", reply, rlen);
+  }
+  if (!head_value((const char *)req, end, "Content-Type", ctype, sizeof ctype) ||
+      strncasecmp(ctype, "application/ipp", 15) != 0)
+    return reply_plain(400, "Bad Request", reply, rlen);
+  if ((body = body_of(req, len, &blen)) == NULL)
+    return reply_plain(500, "Internal Server Error", reply, rlen);
+  if (!ipp_parse(&m, body, blen)) {
+    ipp_free(&m);
+    return reply_plain(400, "Bad Request", reply, rlen);
+  }
+  share = which_share(path, &m);
+  if (op_str(&m, "requesting-user-name", user, sizeof user) == NULL)
+    snprintf(user, sizeof user, "anonymous");
+  if (m.version >> 8 < 1 || m.version >> 8 > 2) {
+    op_status(&o, &m, 0x0503, "IPP 1.1 and 2.0 only");
+  } else if (m.code == 0x4002 || m.code == 0x4001) {
+    /* CUPS-Get-Printers and CUPS-Get-Default (CUPS's own operations, which
+     * its lpstat and printer setup ask a server): every shared printer, or
+     * the first. */
+    op_status(&o, &m, nshares > 0 || m.code == 0x4002 ? IPP_OK : IPP_NOT_FOUND, NULL);
+    for (unsigned i = 0; i < nshares && (m.code == 0x4002 || i == 0); i++)
+      printer_attrs(&o, &shares[i], i, me, ipp_find(&m, IPP_TAG_OPERATION, "requested-attributes"));
+  } else if (share < 0) {
+    op_status(&o, &m, IPP_NOT_FOUND, "No such shared printer");
+  } else
+    switch (m.code) {
+    case IPP_OP_GET_PRINTER_ATTRIBUTES:
+      op_status(&o, &m, IPP_OK, NULL);
+      printer_attrs(&o, &shares[share], (unsigned)share, me,
+                    ipp_find(&m, IPP_TAG_OPERATION, "requested-attributes"));
+      break;
+    case IPP_OP_VALIDATE_JOB:
+    case IPP_OP_PRINT_JOB:
+    case IPP_OP_CREATE_JOB: {
+      ipp_attr_t *copies = ipp_find(&m, IPP_TAG_JOB, "copies");
+      int         n = copies != NULL && copies->count > 0 ? ipp_int(&copies->values[0]) : 1;
+      if (op_str(&m, "document-format", format, sizeof format) == NULL)
+        snprintf(format, sizeof format, "application/pdf");
+      if (op_str(&m, "job-name", name, sizeof name) == NULL)
+        snprintf(name, sizeof name, "Untitled");
+      if (m.code != IPP_OP_CREATE_JOB && !format_taken(format)) {
+        op_status(&o, &m, IPP_FORMAT_UNSUPPORTED, "PDF, PWG raster or Apple raster");
+        break;
+      }
+      if (n < 1 || n > 99) {
+        op_status(&o, &m, IPP_ATTRIBUTES_UNSUPPORTED, "copies 1 to 99");
+        break;
+      }
+      if (m.code == IPP_OP_VALIDATE_JOB) {
+        op_status(&o, &m, IPP_OK, NULL);
+        break;
+      }
+      {
+        sjob_t *j = job_new((unsigned)share, name, user);
+        if (m.code == IPP_OP_PRINT_JOB) {
+          j->state = 5;
+          take_document(j, m.raw + m.data_at, m.rawlen - m.data_at, format, n);
+        }
+        op_status(&o, &m, IPP_OK, NULL);
+        job_attrs(&o, j, me);
+      }
+      break;
+    }
+    case IPP_OP_SEND_DOCUMENT: {
+      ipp_attr_t *id = ipp_find(&m, IPP_TAG_OPERATION, "job-id");
+      sjob_t     *j = id != NULL && id->count > 0 ? job_find((unsigned)share, ipp_int(&id->values[0])) : NULL;
+      if (op_str(&m, "document-format", format, sizeof format) == NULL)
+        snprintf(format, sizeof format, "application/pdf");
+      if (j == NULL) {
+        op_status(&o, &m, IPP_NOT_FOUND, "No such job");
+      } else if (j->state != 3) {
+        op_status(&o, &m, IPP_NOT_POSSIBLE, "The job has its document");
+      } else if (!format_taken(format)) {
+        j->state = 8;
+        op_status(&o, &m, IPP_FORMAT_UNSUPPORTED, "PDF, PWG raster or Apple raster");
+      } else {
+        j->state = 5;
+        take_document(j, m.raw + m.data_at, m.rawlen - m.data_at, format, 1);
+        op_status(&o, &m, IPP_OK, NULL);
+        job_attrs(&o, j, me);
+      }
+      break;
+    }
+    case IPP_OP_GET_JOB_ATTRIBUTES:
+    case IPP_OP_CANCEL_JOB: {
+      ipp_attr_t *id = ipp_find(&m, IPP_TAG_OPERATION, "job-id");
+      sjob_t     *j = id != NULL && id->count > 0 ? job_find((unsigned)share, ipp_int(&id->values[0])) : NULL;
+      if (j == NULL) {
+        op_status(&o, &m, IPP_NOT_FOUND, "No such job");
+      } else if (m.code == IPP_OP_CANCEL_JOB) {
+        if (j->state >= 7)
+          op_status(&o, &m, IPP_NOT_POSSIBLE, "The job has finished");
+        else {
+          j->state = 7;
+          op_status(&o, &m, IPP_OK, NULL);
+        }
+      } else {
+        op_status(&o, &m, IPP_OK, NULL);
+        job_attrs(&o, j, me);
+      }
+      break;
+    }
+    case IPP_OP_GET_JOBS: {
+      bool completed = op_str(&m, "which-jobs", format, sizeof format) != NULL &&
+                       strcmp(format, "completed") == 0;
+      op_status(&o, &m, IPP_OK, NULL);
+      for (unsigned i = 0; i < JOBS_MOST; i++)
+        if (jobs[i].id != 0 && jobs[i].share == (unsigned)share && (jobs[i].state >= 7) == completed)
+          job_attrs(&o, &jobs[i], me);
+      break;
+    }
+    default:
+      op_status(&o, &m, IPP_OP_UNSUPPORTED, NULL);
+      break;
+    }
+  ipp_out_end(&o);
+  ipp_free(&m);
+  ok = reply_http(&o, reply, rlen);
+  ipp_out_free(&o);
+  return ok;
+}

@@ -1,0 +1,835 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* pdf.c: reading a PDF (ISO 32000-1, written from the standard alone)
+ * enough to draw its pages: the objects (found by scanning for "n g obj",
+ * so a broken or incremental cross-reference does not matter; object
+ * streams read too), the page tree with inherited resources and boxes,
+ * and streams decoded (FlateDecode through zlib, with the PNG predictors;
+ * ASCIIHexDecode; no filter).  c.render draws what this reads.
+ *
+ * No floating point (modules are built general-registers only): every
+ * number is fixed point with 24 fractional bits in 64 bits (fx). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+
+#include "netprint.h"
+#include "pdfint.h"
+
+#ifndef Z_SOLO
+#define Z_SOLO
+#endif
+#include "zlib.h"
+
+/* --- the arena ------------------------------------------------------------------ */
+
+typedef struct chunk {
+  struct chunk *next;
+  size_t        used, size;
+  uint8_t       data[];
+} chunk_t;
+
+static void *arena(pdf_t *p, size_t n)
+{
+  chunk_t *c = p->chunks;
+
+  n = (n + 15) & ~(size_t)15;
+  if (c == NULL || c->used + n > c->size) {
+    size_t size = n > 65536 ? n : 65536;
+    if ((c = malloc(sizeof *c + size)) == NULL)
+      return NULL;
+    c->next = p->chunks;
+    c->used = 0;
+    c->size = size;
+    p->chunks = c;
+  }
+  c->used += n;
+  return c->data + c->used - n;
+}
+
+/* --- lexing ---------------------------------------------------------------------- */
+
+static bool is_white(uint8_t c)
+{
+  return c == 0 || c == 9 || c == 10 || c == 12 || c == 13 || c == 32;
+}
+
+static bool is_delim(uint8_t c)
+{
+  return c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' ||
+         c == '}' || c == '/' || c == '%';
+}
+
+void pdf_skip(const uint8_t *d, size_t len, size_t *at)
+{
+  while (*at < len) {
+    if (is_white(d[*at]))
+      (*at)++;
+    else if (d[*at] == '%') {
+      while (*at < len && d[*at] != '\n' && d[*at] != '\r')
+        (*at)++;
+    } else
+      break;
+  }
+}
+
+/* A number into fx; *is_int says it had no point. */
+static bool number(const uint8_t *d, size_t len, size_t *at, fx *out, bool *is_int)
+{
+  bool    neg = false, point = false, any = false;
+  int64_t whole = 0, frac = 0, scale = 1;
+
+  if (*at < len && (d[*at] == '-' || d[*at] == '+')) {
+    neg = d[*at] == '-';
+    (*at)++;
+  }
+  while (*at < len) {
+    uint8_t c = d[*at];
+    if (c >= '0' && c <= '9') {
+      any = true;
+      if (!point) {
+        if (whole < (1ll << 30))                  /* larger means nothing on a page */
+          whole = whole * 10 + (c - '0');
+      } else if (scale < 100000000ll) {
+        frac = frac * 10 + (c - '0');
+        scale *= 10;
+      }
+    } else if (c == '.' && !point)
+      point = true;
+    else
+      break;
+    (*at)++;
+  }
+  if (!any && !point)
+    return false;
+  *out = (fx)(whole << 24) + (fx)((frac << 24) / scale);
+  if (neg)
+    *out = -*out;
+  if (is_int != NULL)
+    *is_int = !point;
+  return true;
+}
+
+static obj_t *new_obj(pdf_t *p, int type)
+{
+  obj_t *o = arena(p, sizeof *o);
+
+  if (o != NULL) {
+    memset(o, 0, sizeof *o);
+    o->type = type;
+  }
+  return o;
+}
+
+static obj_t *parse(pdf_t *p, const uint8_t *d, size_t len, size_t *at, int depth);
+
+static obj_t *parse_string(pdf_t *p, const uint8_t *d, size_t len, size_t *at)
+{
+  obj_t   *o = new_obj(p, O_STRING);
+  size_t   start = *at, n = 0;
+  int      nest = 0;
+  uint8_t *s;
+
+  if (o == NULL)
+    return NULL;
+  /* At most as long as the source. */
+  if (d[*at] == '(') {
+    size_t e = *at + 1;
+    int    k = 0;
+    while (e < len && !(d[e] == ')' && k == 0)) {
+      if (d[e] == '\\')
+        e++;
+      else if (d[e] == '(')
+        k++;
+      else if (d[e] == ')')
+        k--;
+      e++;
+    }
+    if ((s = arena(p, e - start + 1)) == NULL)
+      return NULL;
+    (*at)++;
+    while (*at < len) {
+      uint8_t c = d[(*at)++];
+      if (c == '(')
+        nest++;
+      else if (c == ')') {
+        if (nest-- == 0)
+          break;
+      } else if (c == '\\' && *at < len) {
+        c = d[(*at)++];
+        switch (c) {
+        case 'n': c = '\n'; break;
+        case 'r': c = '\r'; break;
+        case 't': c = '\t'; break;
+        case 'b': c = '\b'; break;
+        case 'f': c = '\f'; break;
+        case '\r':
+          if (*at < len && d[*at] == '\n')
+            (*at)++;
+          continue;
+        case '\n':
+          continue;
+        default:
+          if (c >= '0' && c <= '7') {
+            unsigned v = c - '0';
+            for (int k2 = 0; k2 < 2 && *at < len && d[*at] >= '0' && d[*at] <= '7'; k2++)
+              v = v * 8 + (d[(*at)++] - '0');
+            c = (uint8_t)v;
+          }
+        }
+      }
+      s[n++] = c;
+    }
+  } else {                                        /* <hex> */
+    int hi = -1;
+    if ((s = arena(p, len - *at + 1)) == NULL)
+      return NULL;
+    (*at)++;
+    while (*at < len && d[*at] != '>') {
+      uint8_t c = d[(*at)++];
+      int     v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+      if (v < 0)
+        continue;
+      if (hi < 0)
+        hi = v;
+      else {
+        s[n++] = (uint8_t)(hi << 4 | v);
+        hi = -1;
+      }
+    }
+    if (hi >= 0)
+      s[n++] = (uint8_t)(hi << 4);
+    if (*at < len)
+      (*at)++;
+  }
+  o->str = s;
+  o->len = n;
+  return o;
+}
+
+static obj_t *parse(pdf_t *p, const uint8_t *d, size_t len, size_t *at, int depth)
+{
+  obj_t  *o;
+  uint8_t c;
+
+  pdf_skip(d, len, at);
+  if (*at >= len || depth > 64)
+    return NULL;
+  c = d[*at];
+  if (c == '/') {
+    size_t s = ++(*at);
+    char  *n;
+    while (*at < len && !is_white(d[*at]) && !is_delim(d[*at]))
+      (*at)++;
+    o = new_obj(p, O_NAME);
+    if (o == NULL || (n = arena(p, *at - s + 1)) == NULL)
+      return NULL;
+    /* #xx escapes */
+    {
+      size_t k = 0;
+      for (size_t i = s; i < *at; i++) {
+        if (d[i] == '#' && i + 2 < *at) {
+          char hx[3] = { (char)d[i + 1], (char)d[i + 2], 0 };
+          n[k++] = (char)strtol(hx, NULL, 16);
+          i += 2;
+        } else
+          n[k++] = (char)d[i];
+      }
+      n[k] = '\0';
+    }
+    o->name = n;
+    return o;
+  }
+  if (c == '(' || (c == '<' && *at + 1 < len && d[*at + 1] != '<'))
+    return parse_string(p, d, len, at);
+  if (c == '[') {
+    obj_t **items = NULL;
+    size_t  n = 0, room = 0;
+    (*at)++;
+    o = new_obj(p, O_ARRAY);
+    for (;;) {
+      obj_t *item;
+      pdf_skip(d, len, at);
+      if (*at >= len)
+        break;
+      if (d[*at] == ']') {
+        (*at)++;
+        break;
+      }
+      if ((item = parse(p, d, len, at, depth + 1)) == NULL)
+        break;
+      if (n == room) {
+        obj_t **more = arena(p, (room + 16) * sizeof *more);
+        if (more == NULL)
+          break;
+        if (n > 0)
+          memcpy(more, items, n * sizeof *more);
+        items = more;
+        room += 16;
+      }
+      items[n++] = item;
+    }
+    if (o != NULL) {
+      o->items = items;
+      o->len = n;
+    }
+    return o;
+  }
+  if (c == '<') {                                 /* << dict >> */
+    obj_t **items = NULL;
+    size_t  n = 0, room = 0;
+    *at += 2;
+    o = new_obj(p, O_DICT);
+    for (;;) {
+      obj_t *key, *val;
+      pdf_skip(d, len, at);
+      if (*at + 1 >= len)
+        break;
+      if (d[*at] == '>' && d[*at + 1] == '>') {
+        *at += 2;
+        break;
+      }
+      if ((key = parse(p, d, len, at, depth + 1)) == NULL || key->type != O_NAME)
+        break;
+      if ((val = parse(p, d, len, at, depth + 1)) == NULL)
+        break;
+      if (n + 2 > room) {
+        obj_t **more = arena(p, (room + 16) * sizeof *more);
+        if (more == NULL)
+          break;
+        if (n > 0)
+          memcpy(more, items, n * sizeof *more);
+        items = more;
+        room += 16;
+      }
+      items[n++] = key;
+      items[n++] = val;
+    }
+    if (o == NULL)
+      return NULL;
+    o->items = items;
+    o->len = n;
+    /* A stream follows its dictionary. */
+    {
+      size_t s = *at;
+      pdf_skip(d, len, &s);
+      if (s + 6 <= len && memcmp(d + s, "stream", 6) == 0) {
+        obj_t *l = pdf_get(p, o, "Length");
+        size_t start = s + 6, length;
+        if (start < len && d[start] == '\r')
+          start++;
+        if (start < len && d[start] == '\n')
+          start++;
+        length = l != NULL && l->type == O_NUM && l->num > 0 ? (size_t)(l->num >> 24) : 0;
+        /* A wrong /Length is common: trust "endstream" when they differ. */
+        if (start + length > len || length == 0 ||
+            (start + length + 9 <= len && memcmp(d + start + length, "endstream", 9) != 0 &&
+             !(start + length + 10 <= len && memcmp(d + start + length + 1, "endstream", 9) == 0) &&
+             !(start + length + 11 <= len && memcmp(d + start + length + 2, "endstream", 9) == 0))) {
+          size_t e = start;
+          while (e + 9 <= len && memcmp(d + e, "endstream", 9) != 0)
+            e++;
+          length = e - start;
+          while (length > 0 && (d[start + length - 1] == '\n' || d[start + length - 1] == '\r'))
+            length--;
+        }
+        o->type = O_STREAM;
+        o->sdata = d + start;
+        o->slen = length;
+        *at = start + length;
+      }
+    }
+    return o;
+  }
+  if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.') {
+    fx     v;
+    bool   is_int;
+    size_t save;
+    if (!number(d, len, at, &v, &is_int))
+      return NULL;
+    o = new_obj(p, O_NUM);
+    if (o == NULL)
+      return NULL;
+    o->num = v;
+    /* "n g R" */
+    save = *at;
+    if (is_int && v >= 0) {
+      fx   g;
+      bool gi;
+      pdf_skip(d, len, at);
+      if (*at < len && d[*at] >= '0' && d[*at] <= '9' && number(d, len, at, &g, &gi) && gi) {
+        pdf_skip(d, len, at);
+        if (*at < len && d[*at] == 'R' && (*at + 1 >= len || is_white(d[*at + 1]) || is_delim(d[*at + 1]))) {
+          (*at)++;
+          o->type = O_REF;
+          o->ref = (unsigned)(v >> 24);
+          return o;
+        }
+      }
+    }
+    *at = save;
+    return o;
+  }
+  /* true, false, null, or an operator (in content streams) */
+  {
+    size_t s = *at;
+    while (*at < len && !is_white(d[*at]) && !is_delim(d[*at]))
+      (*at)++;
+    if (*at == s) {
+      (*at)++;
+      return NULL;
+    }
+    if (*at - s == 4 && memcmp(d + s, "true", 4) == 0) {
+      o = new_obj(p, O_BOOL);
+      if (o != NULL)
+        o->num = 1;
+      return o;
+    }
+    if (*at - s == 5 && memcmp(d + s, "false", 5) == 0)
+      return new_obj(p, O_BOOL);
+    if (*at - s == 4 && memcmp(d + s, "null", 4) == 0)
+      return new_obj(p, O_NULL);
+    o = new_obj(p, O_OP);
+    if (o != NULL) {
+      o->str = d + s;
+      o->len = *at - s;
+    }
+    return o;
+  }
+}
+
+obj_t *pdf_parse(pdf_t *p, const uint8_t *d, size_t len, size_t *at)
+{
+  return parse(p, d, len, at, 0);
+}
+
+/* --- objects -------------------------------------------------------------------- */
+
+static void index_add(pdf_t *p, unsigned num, size_t at, obj_t *direct)
+{
+  if (num >= p->nobjs) {
+    size_t    n = num + 64;
+    objent_t *more = realloc(p->objs, n * sizeof *more);
+    if (more == NULL)
+      return;
+    memset(more + p->nobjs, 0, (n - p->nobjs) * sizeof *more);
+    p->objs = more;
+    p->nobjs = n;
+  }
+  /* A later definition (an incremental update) replaces an earlier one. */
+  p->objs[num].at = at;
+  p->objs[num].obj = direct;
+  p->objs[num].known = true;
+}
+
+static void scan_objects(pdf_t *p)
+{
+  const uint8_t *d = p->data;
+  size_t         len = p->len;
+
+  for (size_t i = 0; i + 4 < len; i++) {
+    if (d[i] != 'o' || d[i + 1] != 'b' || d[i + 2] != 'j' || (i > 0 && !is_white(d[i - 1])))
+      continue;
+    /* back over "num gen " */
+    {
+      size_t   j = i;
+      unsigned num = 0, mult = 1;
+      while (j > 0 && is_white(d[j - 1]))
+        j--;
+      while (j > 0 && d[j - 1] >= '0' && d[j - 1] <= '9')
+        j--;                                      /* generation */
+      while (j > 0 && is_white(d[j - 1]))
+        j--;
+      if (j == 0 || d[j - 1] < '0' || d[j - 1] > '9')
+        continue;
+      while (j > 0 && d[j - 1] >= '0' && d[j - 1] <= '9') {
+        num += (unsigned)(d[j - 1] - '0') * mult;
+        mult *= 10;
+        j--;
+        if (mult > 100000000u)
+          break;
+      }
+      if (num > 0 && num < 10000000u)
+        index_add(p, num, i + 3, NULL);
+    }
+  }
+}
+
+obj_t *pdf_resolve(pdf_t *p, obj_t *o)
+{
+  for (int hops = 0; o != NULL && o->type == O_REF && hops < 16; hops++) {
+    unsigned n = o->ref;
+    if (n >= p->nobjs || !p->objs[n].known)
+      return NULL;
+    if (p->objs[n].obj == NULL) {
+      size_t at = p->objs[n].at;
+      if (p->objs[n].in_stream != 0) {
+        /* In an object stream: parsed from its decoded bytes. */
+        obj_t   *st = pdf_resolve(p, &(obj_t){ .type = O_REF, .ref = p->objs[n].in_stream });
+        uint8_t *dec;
+        size_t   dlen;
+        if (st == NULL || st->type != O_STREAM || !pdf_decode(p, st, &dec, &dlen))
+          return NULL;
+        p->objs[n].obj = parse(p, dec, dlen, &at, 0);
+      } else
+        p->objs[n].obj = parse(p, p->data, p->len, &at, 0);
+      if (p->objs[n].obj == NULL)
+        p->objs[n].obj = new_obj(p, O_NULL);
+    }
+    o = p->objs[n].obj;
+  }
+  return o;
+}
+
+obj_t *pdf_get(pdf_t *p, obj_t *dict, const char *key)
+{
+  dict = pdf_resolve(p, dict);
+  if (dict == NULL || (dict->type != O_DICT && dict->type != O_STREAM))
+    return NULL;
+  for (size_t i = 0; i + 1 < dict->len; i += 2)
+    if (strcmp(dict->items[i]->name, key) == 0)
+      return pdf_resolve(p, dict->items[i + 1]);
+  return NULL;
+}
+
+bool pdf_is_name(obj_t *o, const char *name)
+{
+  return o != NULL && o->type == O_NAME && strcmp(o->name, name) == 0;
+}
+
+fx pdf_num(obj_t *o, fx dflt)
+{
+  return o != NULL && o->type == O_NUM ? o->num : dflt;
+}
+
+/* Object streams (PDF 1.5): each object in one is indexed by its stream. */
+static void read_object_streams(pdf_t *p)
+{
+  size_t n = p->nobjs;
+
+  for (unsigned i = 1; i < n; i++) {
+    obj_t   *o, *type, *count, *first;
+    uint8_t *dec;
+    size_t   dlen, at = 0;
+    if (!p->objs[i].known || p->objs[i].in_stream != 0)
+      continue;
+    o = pdf_resolve(p, &(obj_t){ .type = O_REF, .ref = i });
+    if (o == NULL || o->type != O_STREAM)
+      continue;
+    type = pdf_get(p, o, "Type");
+    if (!pdf_is_name(type, "ObjStm"))
+      continue;
+    count = pdf_get(p, o, "N");
+    first = pdf_get(p, o, "First");
+    if (count == NULL || first == NULL || !pdf_decode(p, o, &dec, &dlen))
+      continue;
+    for (long k = 0; k < (long)(count->num >> 24); k++) {
+      fx   num, off;
+      bool is_int;
+      pdf_skip(dec, dlen, &at);
+      if (!number(dec, dlen, &at, &num, &is_int))
+        break;
+      pdf_skip(dec, dlen, &at);
+      if (!number(dec, dlen, &at, &off, &is_int))
+        break;
+      {
+        unsigned on = (unsigned)(num >> 24);
+        if (on < p->nobjs && p->objs[on].known && p->objs[on].in_stream == 0 && p->objs[on].obj != NULL)
+          continue;                               /* defined directly as well */
+        index_add(p, on, (size_t)((first->num >> 24) + (off >> 24)), NULL);
+        if (on < p->nobjs)
+          p->objs[on].in_stream = i;
+      }
+    }
+  }
+}
+
+/* --- streams ------------------------------------------------------------------------- */
+
+static void *z_alloc(void *opaque, unsigned items, unsigned size)
+{
+  (void)opaque;
+  return malloc((size_t)items * size);
+}
+
+static void z_free(void *opaque, void *address)
+{
+  (void)opaque;
+  free(address);
+}
+
+static bool inflate_all(pdf_t *p, const uint8_t *in, size_t inlen, uint8_t **out, size_t *outlen)
+{
+  z_stream z;
+  size_t   size = inlen * 4 + 4096, n = 0;
+  uint8_t *buf = malloc(size);
+  int      r;
+
+  if (buf == NULL)
+    return false;
+  memset(&z, 0, sizeof z);
+  z.zalloc = z_alloc;
+  z.zfree = z_free;
+  if (inflateInit(&z) != Z_OK) {
+    free(buf);
+    return false;
+  }
+  z.next_in = (uint8_t *)in;
+  z.avail_in = (unsigned)inlen;
+  do {
+    if (n == size) {
+      uint8_t *more = realloc(buf, size * 2);
+      if (more == NULL)
+        break;
+      buf = more;
+      size *= 2;
+    }
+    z.next_out = buf + n;
+    z.avail_out = (unsigned)(size - n);
+    r = inflate(&z, Z_NO_FLUSH);
+    n = size - z.avail_out;
+  } while (r == Z_OK);
+  inflateEnd(&z);
+  if (n == 0) {
+    free(buf);
+    return false;
+  }
+  /* Kept with the document: freed with it. */
+  {
+    uint8_t *keep = arena(p, n);
+    if (keep == NULL) {
+      free(buf);
+      return false;
+    }
+    memcpy(keep, buf, n);
+    free(buf);
+    *out = keep;
+    *outlen = n;
+  }
+  return true;
+}
+
+/* PNG predictors (DecodeParms Predictor >= 10) undone in place. */
+static void unpredict(pdf_t *p, obj_t *parms, uint8_t **data, size_t *len)
+{
+  long     pred = (long)(pdf_num(pdf_get(p, parms, "Predictor"), 1 << 24) >> 24);
+  long     colors = (long)(pdf_num(pdf_get(p, parms, "Colors"), 1 << 24) >> 24);
+  long     bpc = (long)(pdf_num(pdf_get(p, parms, "BitsPerComponent"), 8 << 24) >> 24);
+  long     cols = (long)(pdf_num(pdf_get(p, parms, "Columns"), 1 << 24) >> 24);
+  size_t   bpp = (size_t)((colors * bpc + 7) / 8), row = (size_t)((colors * bpc * cols + 7) / 8);
+  uint8_t *out, *prev;
+  size_t   rows;
+
+  if (pred < 10 || row == 0)
+    return;
+  rows = *len / (row + 1);
+  if ((out = arena(p, rows * row + 1)) == NULL)
+    return;
+  prev = NULL;
+  for (size_t y = 0; y < rows; y++) {
+    const uint8_t *in = *data + y * (row + 1);
+    uint8_t       *o = out + y * row, type = in[0];
+    in++;
+    for (size_t x = 0; x < row; x++) {
+      unsigned a = x >= bpp ? o[x - bpp] : 0, b = prev != NULL ? prev[x] : 0,
+               c = prev != NULL && x >= bpp ? prev[x - bpp] : 0, v = in[x];
+      switch (type) {
+      case 1: v += a; break;
+      case 2: v += b; break;
+      case 3: v += (a + b) / 2; break;
+      case 4: {
+        int pa = (int)b - (int)c, pb = (int)a - (int)c, pc = (int)a + (int)b - 2 * (int)c;
+        if (pa < 0) pa = -pa;
+        if (pb < 0) pb = -pb;
+        if (pc < 0) pc = -pc;
+        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        break;
+      }
+      }
+      o[x] = (uint8_t)v;
+    }
+    prev = o;
+  }
+  *data = out;
+  *len = rows * row;
+}
+
+bool pdf_decode(pdf_t *p, obj_t *s, uint8_t **out, size_t *outlen)
+{
+  obj_t   *filter = pdf_get(p, s, "Filter"), *parms = pdf_get(p, s, "DecodeParms");
+  uint8_t *data = (uint8_t *)s->sdata;
+  size_t   len = s->slen;
+  size_t   nf = filter == NULL ? 0 : filter->type == O_ARRAY ? filter->len : 1;
+
+  if (s->decoded != NULL) {
+    *out = s->decoded;
+    *outlen = s->dlen;
+    return true;
+  }
+  for (size_t i = 0; i < nf; i++) {
+    obj_t *f = filter->type == O_ARRAY ? pdf_resolve(p, filter->items[i]) : filter;
+    obj_t *pa = parms != NULL && parms->type == O_ARRAY ? pdf_resolve(p, parms->items[i]) : parms;
+    if (pdf_is_name(f, "FlateDecode") || pdf_is_name(f, "Fl")) {
+      if (!inflate_all(p, data, len, &data, &len))
+        return false;
+      if (pa != NULL)
+        unpredict(p, pa, &data, &len);
+    } else if (pdf_is_name(f, "ASCIIHexDecode") || pdf_is_name(f, "AHx")) {
+      size_t   at = 0;
+      obj_t   *str;
+      uint8_t *tmp = arena(p, len + 2);
+      if (tmp == NULL)
+        return false;
+      tmp[0] = '<';
+      memcpy(tmp + 1, data, len);
+      tmp[len + 1] = '>';
+      str = parse_string(p, tmp, len + 2, &at);
+      if (str == NULL)
+        return false;
+      data = (uint8_t *)str->str;
+      len = str->len;
+    } else
+      return false;                             /* DCT and the rest: the caller decides */
+  }
+  s->decoded = data;
+  s->dlen = len;
+  *out = data;
+  *outlen = len;
+  return true;
+}
+
+/* --- the document --------------------------------------------------------------------- */
+
+static void add_pages(pdf_t *p, obj_t *node, obj_t *res, obj_t *box, int depth)
+{
+  obj_t *kids, *type;
+
+  node = pdf_resolve(p, node);
+  if (node == NULL || depth > 32)
+    return;
+  if (pdf_get(p, node, "Resources") != NULL)
+    res = pdf_get(p, node, "Resources");
+  if (pdf_get(p, node, "MediaBox") != NULL)
+    box = pdf_get(p, node, "MediaBox");
+  type = pdf_get(p, node, "Type");
+  kids = pdf_get(p, node, "Kids");
+  if (kids != NULL && kids->type == O_ARRAY && !pdf_is_name(type, "Page")) {
+    for (size_t i = 0; i < kids->len; i++)
+      add_pages(p, kids->items[i], res, box, depth + 1);
+    return;
+  }
+  if (p->npages % 32 == 0) {
+    page_t *more = realloc(p->pages, (p->npages + 32) * sizeof *more);
+    if (more == NULL)
+      return;
+    p->pages = more;
+  }
+  p->pages[p->npages].node = node;
+  p->pages[p->npages].resources = res;
+  p->pages[p->npages].box = box;
+  p->npages++;
+}
+
+pdf_t *pdf_open(const uint8_t *data, size_t len, char *err, size_t errsize)
+{
+  pdf_t *p = calloc(1, sizeof *p);
+  obj_t *root = NULL;
+
+  if (p == NULL) {
+    snprintf(err, errsize, "No memory");
+    return NULL;
+  }
+  p->data = data;
+  p->len = len;
+  if (len < 8 || memcmp(data, "%PDF-", 5) != 0) {
+    snprintf(err, errsize, "Not a PDF");
+    pdf_close(p);
+    return NULL;
+  }
+  scan_objects(p);
+  read_object_streams(p);
+  /* The catalogue: the trailer's /Root, else any /Type /Catalog. */
+  {
+    const uint8_t *t = NULL;
+    for (size_t i = len >= 7 ? len - 7 : 0; i > 0; i--)
+      if (memcmp(data + i, "trailer", 7) == 0) {
+        t = data + i + 7;
+        break;
+      }
+    if (t != NULL) {
+      size_t at = (size_t)(t - data);
+      obj_t *tr = parse(p, data, len, &at, 0);
+      root = pdf_get(p, tr, "Root");
+    }
+    for (unsigned i = 1; root == NULL && i < p->nobjs; i++) {
+      obj_t *o;
+      if (!p->objs[i].known)
+        continue;
+      o = pdf_resolve(p, &(obj_t){ .type = O_REF, .ref = i });
+      if (o != NULL && o->type == O_STREAM && pdf_is_name(pdf_get(p, o, "Type"), "XRef"))
+        root = pdf_get(p, o, "Root");
+      else if (o != NULL && o->type == O_DICT && pdf_is_name(pdf_get(p, o, "Type"), "Catalog"))
+        root = o;
+    }
+  }
+  if (root != NULL)
+    add_pages(p, pdf_get(p, root, "Pages"), NULL, NULL, 0);
+  if (p->npages == 0) {
+    snprintf(err, errsize, "The PDF has no pages that can be read");
+    pdf_close(p);
+    return NULL;
+  }
+  return p;
+}
+
+void pdf_close(pdf_t *p)
+{
+  if (p == NULL)
+    return;
+  while (p->chunks != NULL) {
+    chunk_t *c = p->chunks;
+    p->chunks = c->next;
+    free(c);
+  }
+  free(p->objs);
+  free(p->pages);
+  free(p);
+}
+
+unsigned pdf_pages(pdf_t *p)
+{
+  return p->npages;
+}
+
+/* A page's box in points (fx): x0, y0, x1, y1. */
+void pdf_page_box(pdf_t *p, unsigned i, fx box[4])
+{
+  obj_t *b = i < p->npages ? p->pages[i].box : NULL;
+
+  box[0] = box[1] = 0;
+  box[2] = (fx)595 << 24;
+  box[3] = (fx)842 << 24;
+  if (b != NULL && b->type == O_ARRAY && b->len >= 4)
+    for (int k = 0; k < 4; k++)
+      box[k] = pdf_num(pdf_resolve(p, b->items[k]), box[k]);
+}

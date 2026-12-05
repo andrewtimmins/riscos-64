@@ -1,0 +1,741 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* net.c: the NetPrinters module's platform (h.netprint's last part) on
+ * RISC OS, and its network worker.
+ *
+ * TCP connections are the Internet module's sockets, or AcornSSL's for
+ * ipps (TLS is AcornSSL: its SWIs are the socket SWIs' twins).  A
+ * printer's certificate is nearly always its own (self-signed), which
+ * AcornSSL refuses unless CertExcept holds it; c.module then says so and
+ * offers ipp:// on the same printer.
+ *
+ * The worker (OS_Worker "NetPrinters", a thread of no task) waits on
+ * every socket at once: the browse socket (an ephemeral port, whose
+ * legacy-unicast mDNS answers come back to it), and while printers are
+ * shared, UDP 5353 in 224.0.0.251 (answering for them) and TCP 631 (the
+ * IPP server, c.server, one whole request then the answer and the
+ * close).  Jobs are not done here: c.module's job worker does them, so a
+ * slow printer never holds up the server or discovery. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+
+#include "netprint.h"
+#include "npmod.h"
+
+#define Socket_Creat      0x41200
+#define Socket_Bind       0x41201
+#define Socket_Listen     0x41202
+#define Socket_Accept     0x41203
+#define Socket_Connect    0x41204
+#define Socket_Recv       0x41205
+#define Socket_Recvfrom   0x41206
+#define Socket_Send       0x41208
+#define Socket_Sendto     0x41209
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define Socket_Select     0x41211
+#define Socket_Ioctl      0x41212
+#define AcornSSL_Creat      0x50F80
+#define AcornSSL_Connect    0x50F82
+#define AcornSSL_Close      0x50F84
+#define AcornSSL_Recv       0x50F87
+#define AcornSSL_Setsockopt 0x50F8B
+#define AcornSSL_Send       0x50F8F
+
+#define SOL_SOCKET    0xFFFFL
+#define SO_REUSEADDR  0x0004L
+#define SO_SNDTIMEO   0x1005L
+#define SO_RCVTIMEO   0x1006L
+#define SO_ACORNSSL_HOSTNAME   0x11E0L
+#define SO_ACORNSSL_PROMPTTIME 0x11E1L
+#define SO_ACORNSSL_ALPN       0x11E8L
+#define IPPROTO_IP    0L
+#define IP_TTL        4L
+#define IP_MULTICAST_TTL 10L
+#define IP_ADD_MEMBERSHIP 12L
+#define FIONBIO       0x8004667EL
+#define SIOCGIFCONF   0xC0106924L
+#define SIOCGIFFLAGS  0xC0206911L
+#define SIOCGIFNETMASK 0xC0206925L
+#define IFF_UP        0x1
+#define IFF_LOOPBACK  0x8
+#define EWOULDBLOCK   35
+#define MDNS_GROUP    0xE00000FBu
+#define CONNS         8u
+#define REQ_MOST      (64u * 1024u * 1024u)
+
+/* --- the clock and the log ------------------------------------------------------ */
+
+unsigned long np_now_cs(void)
+{
+  long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+#define RECENT      64u
+#define RECENT_LINE 200u
+static char         recent[RECENT][RECENT_LINE];
+static unsigned     recent_next;
+static volatile int recent_held;
+
+void np_log(const char *format, ...)
+{
+  static void (*put)(long c);
+  char        line[400];
+  va_list     ap;
+
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  while (__atomic_exchange_n(&recent_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  snprintf(recent[recent_next % RECENT], RECENT_LINE, "%lu %s", np_now_cs() / 100, line);
+  recent_next++;
+  __atomic_store_n(&recent_held, 0, __ATOMIC_RELEASE);
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = "netprinters: "; *c != 0; c++)
+    put((unsigned char)*c);
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+void np_log_show(void)
+{
+  unsigned first = recent_next > RECENT ? recent_next - RECENT : 0;
+
+  for (unsigned i = first; i < recent_next; i++)
+    printf("%s\n", recent[i % RECENT]);
+}
+
+void np_sleep_cs(unsigned cs)
+{
+  (void)_swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, (long)cs * 10000000L);
+}
+
+/* --- TCP ----------------------------------------------------------------------- */
+
+/* A handle here is the socket with bit 30 set for AcornSSL's. */
+#define TLS_BIT 0x40000000L
+
+static _kernel_oserror *resolve(const char *host, uint32_t *addr)
+{
+  static _kernel_oserror none = { 0x4B5, "That printer's name could not be found" };
+  unsigned q4[4] = { 0, 0, 0, 0 }, part = 0;
+  bool     dotted = true;
+  struct {
+    char  *h_name;
+    char **h_aliases;
+    int    h_addrtype, h_length;
+    char **h_addr_list;
+  }       *he = NULL;
+  long     status = -1;
+
+  for (const char *p = host; *p != '\0' && dotted; p++) {
+    if (*p == '.') {
+      dotted = ++part < 4;
+    } else if (*p >= '0' && *p <= '9') {
+      q4[part] = q4[part] * 10 + (unsigned)(*p - '0');
+      dotted = q4[part] < 256;
+    } else
+      dotted = false;
+  }
+  if (dotted && part == 3) {
+    *addr = q4[0] << 24 | q4[1] << 16 | q4[2] << 8 | q4[3];
+    return NULL;
+  }
+  /* A .local name: the printers found by mDNS know their addresses. */
+  {
+    np_found_t f;
+    for (unsigned i = 0; np_mdns_found(i, &f); i++)
+      if (strcasecmp(f.host, host) == 0) {
+        *addr = f.addr;
+        return NULL;
+      }
+  }
+  if (_swix(0x46000 /* Resolver_GetHostByName */, _IN(1) | _OUTR(0, 1), host, &status, &he) != NULL ||
+      status != 0 || he == NULL || he->h_addr_list == NULL || he->h_addr_list[0] == NULL)
+    return &none;
+  {
+    const uint8_t *q = (const uint8_t *)he->h_addr_list[0];
+    *addr = (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3];
+  }
+  return NULL;
+}
+
+long np_tcp_open(const char *host, unsigned port, bool tls, unsigned timeout_cs, char *err,
+                 size_t errsize)
+{
+  uint8_t          sa[16];
+  uint32_t         addr = 0;
+  long             s = -1;
+  int64_t          tv[2] = { (int64_t)(timeout_cs / 100), 0 };
+  _kernel_oserror *e;
+
+  if ((e = resolve(host, &addr)) != NULL) {
+    snprintf(err, errsize, "%s could not be found", host);
+    return -1;
+  }
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  sa[4] = (uint8_t)(addr >> 24);
+  sa[5] = (uint8_t)(addr >> 16);
+  sa[6] = (uint8_t)(addr >> 8);
+  sa[7] = (uint8_t)addr;
+  if (tls) {
+    uint32_t zero = 0;
+    if ((e = _swix(AcornSSL_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &s)) != NULL) {
+      snprintf(err, errsize, "ipps needs the AcornSSL module (%s)", e->errmess);
+      return -1;
+    }
+    (void)_swix(AcornSSL_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_ACORNSSL_HOSTNAME, host, 8L);
+    (void)_swix(AcornSSL_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_ACORNSSL_PROMPTTIME, &zero, 4L);
+    (void)_swix(AcornSSL_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_ACORNSSL_ALPN, "http/1.1", 8L);
+    (void)_swix(AcornSSL_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_RCVTIMEO, tv, 16L);
+    if ((e = _swix(AcornSSL_Connect, _INR(0, 2), s, sa, 16L)) != NULL) {
+      snprintf(err, errsize, "%s:%u over TLS: %s", host, port, e->errmess);
+      (void)_swix(AcornSSL_Close, _IN(0), s);
+      return -1;
+    }
+    return s | TLS_BIT;
+  }
+  if ((e = _swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &s)) != NULL) {
+    snprintf(err, errsize, "no socket: %s", e->errmess);
+    return -1;
+  }
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_RCVTIMEO, tv, 16L);
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_SNDTIMEO, tv, 16L);
+  if ((e = _swix(Socket_Connect, _INR(0, 2), s, sa, 16L)) != NULL) {
+    snprintf(err, errsize, "%s:%u: %s", host, port, e->errmess);
+    (void)_swix(Socket_Close, _IN(0), s);
+    return -1;
+  }
+  return s;
+}
+
+static char last_error[160];
+
+const char *np_last_error(void)
+{
+  return last_error;
+}
+
+bool np_tcp_send(long s, const void *data, size_t len)
+{
+  const char *p = data;
+  bool        tls = (s & TLS_BIT) != 0;
+
+  s &= ~TLS_BIT;
+  last_error[0] = '\0';
+  while (len > 0) {
+    long             n = 0;
+    _kernel_oserror *e = _swix(tls ? AcornSSL_Send : Socket_Send, _INR(0, 3) | _OUT(0), s, p, (long)len,
+                               0L, &n);
+    if (e != NULL) {
+      /* AcornSSL's handshake ends on the first send: a printer's own
+       * (self-signed) certificate is refused here. */
+      snprintf(last_error, sizeof last_error, "%s%s", e->errmess,
+               tls ? " (a printer's own certificate is trusted only once it is in CertExcept)" : "");
+      return false;
+    }
+    if (n <= 0)
+      return false;
+    p += n;
+    len -= (size_t)n;
+  }
+  return true;
+}
+
+long np_tcp_recv(long s, void *buf, size_t size)
+{
+  long n = 0;
+  bool tls = (s & TLS_BIT) != 0;
+
+  s &= ~TLS_BIT;
+  if (_swix(tls ? AcornSSL_Recv : Socket_Recv, _INR(0, 3) | _OUT(0), s, buf, (long)size, 0L, &n) !=
+      NULL)
+    return -1;
+  return n;
+}
+
+void np_tcp_close(long s)
+{
+  bool tls = (s & TLS_BIT) != 0;
+
+  if (s >= 0)
+    (void)_swix(tls ? AcornSSL_Close : Socket_Close, _IN(0), s & ~TLS_BIT);
+}
+
+/* --- files ----------------------------------------------------------------------- */
+
+void np_temp_path(char *out, size_t size, int id)
+{
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, "<Boot$ChoicesRW>.Printing", 0L);
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, "<Boot$ChoicesRW>.Printing.Received", 0L);
+  snprintf(out, size, "<Boot$ChoicesRW>.Printing.Received.J%d_%lu", id, np_now_cs() % 100000ul);
+}
+
+bool np_save_file(const char *path, const void *data, size_t len)
+{
+  return _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, path, 0xADFL, data, (const char *)data + len) ==
+         NULL;
+}
+
+/* --- interfaces ------------------------------------------------------------------- */
+
+unsigned np_interfaces(uint32_t *addrs, uint32_t *masks, unsigned most)
+{
+  uint8_t  reqs[8][32];
+  struct { int len; uint8_t *buf; } ifc = { (int)sizeof reqs, &reqs[0][0] };
+  unsigned n = 0;
+  long     s = -1;
+
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 2L, 0L, &s) != NULL)
+    return 0;
+  if (_swix(Socket_Ioctl, _INR(0, 2), s, SIOCGIFCONF, &ifc) == NULL)
+    for (int at = 0; at + 32 <= ifc.len && n < most; at += 32) {
+      uint8_t  req[32];
+      uint16_t flags;
+      uint32_t a;
+      memcpy(req, &reqs[0][0] + at, 32);
+      a = (uint32_t)req[20] << 24 | (uint32_t)req[21] << 16 | (uint32_t)req[22] << 8 | req[23];
+      if (_swix(Socket_Ioctl, _INR(0, 2), s, SIOCGIFFLAGS, req) != NULL)
+        continue;
+      memcpy(&flags, req + 16, 2);
+      if ((flags & IFF_UP) == 0 || (flags & IFF_LOOPBACK) != 0 || a == 0 || a >> 24 == 127)
+        continue;
+      memcpy(req, &reqs[0][0] + at, 32);
+      if (_swix(Socket_Ioctl, _INR(0, 2), s, SIOCGIFNETMASK, req) != NULL)
+        continue;
+      addrs[n] = a;
+      masks[n] = (uint32_t)req[20] << 24 | (uint32_t)req[21] << 16 | (uint32_t)req[22] << 8 | req[23];
+      n++;
+    }
+  (void)_swix(Socket_Close, _IN(0), s);
+  return n;
+}
+
+/* --- the worker ----------------------------------------------------------------- */
+
+typedef struct {
+  long          sock;                 /* -1: free */
+  bool          continued;            /* "100 Continue" sent */
+  uint8_t      *in;
+  size_t        have, size;
+  uint32_t      peer, local;
+  unsigned long last;
+} conn_t;
+
+enum { S_BROWSE, S_MDNS, S_IPP, SOCKS };
+
+static long              socks[SOCKS] = { -1, -1, -1 };
+static conn_t            conns[CONNS];
+static long              worker;
+static volatile uint32_t stop;
+static volatile bool     running;
+static volatile bool     serving;
+static volatile bool     browse_now;
+static uint8_t          *dgram;
+static unsigned          announce_left;
+static unsigned long     announce_at, browse_at;
+
+static long open_socket(bool tcp, uint16_t port)
+{
+  uint8_t sa[16];
+  int     one = 1;
+  long    s = -1;
+
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, tcp ? 1L : 2L, 0L, &s) != NULL)
+    return -1;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_REUSEADDR, &one, 4L);
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  if (_swix(Socket_Bind, _INR(0, 2), s, sa, 16L) != NULL ||
+      (tcp && _swix(Socket_Listen, _INR(0, 1), s, 8L) != NULL)) {
+    (void)_swix(Socket_Close, _IN(0), s);
+    return -1;
+  }
+  (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one);
+  return s;
+}
+
+static void udp_send(long s, const void *buf, size_t len, uint32_t addr, uint16_t port)
+{
+  uint8_t sa[16];
+
+  if (s < 0 || len == 0)
+    return;
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  sa[4] = (uint8_t)(addr >> 24);
+  sa[5] = (uint8_t)(addr >> 16);
+  sa[6] = (uint8_t)(addr >> 8);
+  sa[7] = (uint8_t)addr;
+  (void)_swix(Socket_Sendto, _INR(0, 5), s, buf, (long)len, 0L, sa, 16L);
+}
+
+static void browse(void)
+{
+  uint8_t q[256];
+  size_t  n = np_mdns_query(q, sizeof q, (uint16_t)(np_now_cs() & 0xFFFF));
+
+  udp_send(socks[S_BROWSE], q, n, MDNS_GROUP, 5353);
+  browse_at = np_now_cs();
+}
+
+static void announce(bool goodbye)
+{
+  uint32_t addrs[8], masks[8];
+  unsigned n = np_interfaces(addrs, masks, 8);
+  uint8_t  buf[1500];
+  size_t   len = np_mdns_announce(buf, sizeof buf, addrs, n, goodbye);
+
+  udp_send(socks[S_MDNS], buf, len, MDNS_GROUP, 5353);
+}
+
+static void drain_udp(int which)
+{
+  for (int k = 0; k < 32; k++) {
+    uint8_t  sa[16];
+    int      salen = 16;
+    long     got = 0;
+    uint32_t addr;
+    uint16_t port;
+
+    memset(sa, 0, sizeof sa);
+    if (_swix(Socket_Recvfrom, _INR(0, 5) | _OUT(0), socks[which], dgram, 8999L, 0L, sa, &salen,
+              &got) != NULL || got <= 0)
+      return;
+    addr = (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7];
+    port = (uint16_t)(sa[2] << 8 | sa[3]);
+    if ((dgram[2] & 0x80u) != 0) {
+      np_mdns_heard(dgram, (size_t)got, addr);
+      npmod_found_changed();
+    } else if (which == S_MDNS && serving) {
+      uint32_t addrs[8], masks[8], mine[8];
+      unsigned n = np_interfaces(addrs, masks, 8), m = 0;
+      uint8_t  out[1500];
+      bool     unicast;
+      size_t   len;
+      /* Only our addresses on the asker's network. */
+      for (unsigned i = 0; i < n; i++)
+        if ((addrs[i] & masks[i]) == (addr & masks[i]))
+          mine[m++] = addrs[i];
+      if (m == 0 && n > 0)
+        mine[m++] = addrs[0];
+      len = np_mdns_answer(dgram, (size_t)got, port, out, sizeof out, mine, m, &unicast);
+      if (len > 0)
+        udp_send(socks[S_MDNS], out, len, unicast ? addr : MDNS_GROUP, unicast ? port : 5353);
+    }
+  }
+}
+
+static void close_conn(conn_t *c)
+{
+  if (c->sock >= 0)
+    (void)_swix(Socket_Close, _IN(0), c->sock);
+  free(c->in);
+  memset(c, 0, sizeof *c);
+  c->sock = -1;
+}
+
+static uint32_t local_of(uint32_t peer)
+{
+  uint32_t addrs[8], masks[8];
+  unsigned n = np_interfaces(addrs, masks, 8);
+
+  for (unsigned i = 0; i < n; i++)
+    if ((addrs[i] & masks[i]) == (peer & masks[i]))
+      return addrs[i];
+  return n > 0 ? addrs[0] : 0;
+}
+
+static void accept_on(void)
+{
+  for (int k = 0; k < 4; k++) {
+    uint8_t sa[16];
+    int     salen = 16;
+    long    s = -1;
+    int     one = 1;
+    conn_t *c = NULL;
+
+    if (_swix(Socket_Accept, _INR(0, 2) | _OUT(0), socks[S_IPP], sa, &salen, &s) != NULL || s < 0)
+      return;
+    for (unsigned i = 0; i < CONNS && c == NULL; i++)
+      if (conns[i].sock < 0)
+        c = &conns[i];
+    if (c == NULL) {
+      (void)_swix(Socket_Close, _IN(0), s);
+      continue;
+    }
+    (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one);
+    c->sock = s;
+    c->peer = (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7];
+    c->local = local_of(c->peer);
+    c->last = np_now_cs();
+  }
+}
+
+static void answer(conn_t *c)
+{
+  char     me[64], host[64];
+  uint8_t *reply = NULL;
+  size_t   rlen = 0;
+
+  npmod_host_label(host, sizeof host);
+  (void)host;
+  snprintf(me, sizeof me, "%u.%u.%u.%u:631", (unsigned)(c->local >> 24), (unsigned)(c->local >> 16 & 255),
+           (unsigned)(c->local >> 8 & 255), (unsigned)(c->local & 255));
+  if (np_server_request(c->in, c->have, me, &reply, &rlen)) {
+    /* The answer is small: sent with the socket blocking. */
+    int zero = 0;
+    (void)_swix(Socket_Ioctl, _INR(0, 2), c->sock, FIONBIO, &zero);
+    (void)np_tcp_send(c->sock, reply, rlen);
+    free(reply);
+  }
+  close_conn(c);
+}
+
+static void read_conn(conn_t *c)
+{
+  for (int rounds = 0; rounds < 64; rounds++) {
+    long             got = 0;
+    _kernel_oserror *e;
+    size_t           need;
+
+    if (c->size - c->have < 16384) {
+      size_t   want = c->size == 0 ? 65536 : c->size * 2;
+      uint8_t *more;
+      if (want > REQ_MOST + 65536 || (more = realloc(c->in, want)) == NULL) {
+        close_conn(c);
+        return;
+      }
+      c->in = more;
+      c->size = want;
+    }
+    e = _swix(Socket_Recv, _INR(0, 3) | _OUT(0), c->sock, c->in + c->have, (long)(c->size - c->have),
+              0L, &got);
+    if (e != NULL) {
+      if ((e->errnum & 0xFF) != EWOULDBLOCK)
+        close_conn(c);
+      return;
+    }
+    if (got == 0) {
+      close_conn(c);
+      return;
+    }
+    c->have += (size_t)got;
+    c->last = np_now_cs();
+    need = np_server_need(c->in, c->have);
+    if (need == (size_t)-1) {
+      close_conn(c);
+      return;
+    }
+    if (need != 0 && c->have >= need) {
+      answer(c);
+      return;
+    }
+    if (need != 0 && !c->continued && np_server_expects_continue(c->in, c->have)) {
+      static const char go_on[] = "HTTP/1.1 100 Continue\r\n\r\n";
+      c->continued = true;
+      (void)_swix(Socket_Send, _INR(0, 3), c->sock, go_on, (long)(sizeof go_on - 1), 0L);
+    }
+  }
+}
+
+_kernel_oserror *np_net(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  while (__atomic_load_n(&stop, __ATOMIC_ACQUIRE) == 0) {
+    uint8_t rset[32];
+    int64_t tv[2] = { 0, 250000 };
+    long    found = 0, most = 0;
+    unsigned long now;
+
+#define SET(set, s)                                                        \
+    do {                                                                   \
+      if ((s) >= 0 && (s) < 256) {                                         \
+        set[(s) >> 3] |= (uint8_t)(1u << ((s) & 7));                       \
+        if ((s) + 1 > most)                                                \
+          most = (s) + 1;                                                  \
+      }                                                                    \
+    } while (0)
+#define ISSET(set, s) ((s) >= 0 && (s) < 256 && (set[(s) >> 3] >> ((s) & 7) & 1) != 0)
+
+    memset(rset, 0, sizeof rset);
+    for (int i = 0; i < SOCKS; i++)
+      SET(rset, socks[i]);
+    for (unsigned i = 0; i < CONNS; i++)
+      SET(rset, conns[i].sock);
+    if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), most, rset, 0L, 0L, tv, &found) == NULL &&
+        found > 0) {
+      if (ISSET(rset, socks[S_BROWSE]))
+        drain_udp(S_BROWSE);
+      if (ISSET(rset, socks[S_MDNS]))
+        drain_udp(S_MDNS);
+      if (ISSET(rset, socks[S_IPP]))
+        accept_on();
+      for (unsigned i = 0; i < CONNS; i++)
+        if (conns[i].sock >= 0 && ISSET(rset, conns[i].sock))
+          read_conn(&conns[i]);
+    }
+    now = np_now_cs();
+    if (browse_now || now - browse_at >= 12000ul) {   /* every 2 minutes, and when asked */
+      browse_now = false;
+      browse();
+    }
+    if (serving && announce_left > 0 && now - announce_at >= 100) {
+      announce(false);
+      announce_left--;
+      announce_at = now;
+    }
+    for (unsigned i = 0; i < CONNS; i++)
+      if (conns[i].sock >= 0 && now - conns[i].last > 3000)
+        close_conn(&conns[i]);
+  }
+  return NULL;
+}
+
+_kernel_oserror *np_net_start(void)
+{
+  static _kernel_oserror no_worker = { 0x4B5, "NetPrinters could not start its worker thread" };
+  static _kernel_oserror no_memory = { 0x4B5, "NetPrinters has no memory for its buffers" };
+
+  if (running)
+    return NULL;
+  for (unsigned i = 0; i < CONNS; i++)
+    conns[i].sock = -1;
+  if (dgram == NULL && (dgram = malloc(9000)) == NULL)
+    return &no_memory;
+  socks[S_BROWSE] = open_socket(false, 0);
+  __atomic_store_n(&stop, 0u, __ATOMIC_RELEASE);
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, np_net_entry, npmod_private_word(), "NetPrinters",
+            -1L, &worker) != NULL) {
+    worker = 0;
+    (void)_swix(Socket_Close, _IN(0), socks[S_BROWSE]);
+    socks[S_BROWSE] = -1;
+    return &no_worker;
+  }
+  running = true;
+  browse_now = true;
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  return NULL;
+}
+
+void np_net_stop(void)
+{
+  if (serving) {
+    announce(true);
+    serving = false;
+    (void)_swix(OS_CLI, _IN(0), "Firewall deny 631/tcp");
+  }
+  if (running) {
+    __atomic_store_n(&stop, 1u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+    worker = 0;
+    running = false;
+  }
+  for (unsigned i = 0; i < CONNS; i++)
+    if (conns[i].sock >= 0)
+      close_conn(&conns[i]);
+  for (int i = 0; i < SOCKS; i++)
+    if (socks[i] >= 0) {
+      (void)_swix(Socket_Close, _IN(0), socks[i]);
+      socks[i] = -1;
+    }
+}
+
+void np_net_browse(void)
+{
+  browse_now = true;
+}
+
+/* Sharing on or off: 631 and 5353 opened or closed (called with the
+ * worker running; it sees the new sockets on its next round). */
+_kernel_oserror *np_net_serve(bool on)
+{
+  static _kernel_oserror busy = { 0x4B5, "Port 631 is another program's: is another print server running?" };
+
+  if (on && !serving) {
+    long s = open_socket(true, NP_SERVER_PORT);
+    if (s < 0)
+      return &busy;
+    socks[S_IPP] = s;
+    socks[S_MDNS] = open_socket(false, 5353);
+    if (socks[S_MDNS] >= 0) {
+      int     ttl = 255;
+      uint8_t group[8] = { 224, 0, 0, 251, 0, 0, 0, 0 };
+      (void)_swix(Socket_Setsockopt, _INR(0, 4), socks[S_MDNS], IPPROTO_IP, IP_TTL, &ttl, 4L);
+      (void)_swix(Socket_Setsockopt, _INR(0, 4), socks[S_MDNS], IPPROTO_IP, IP_MULTICAST_TTL, &ttl, 4L);
+      (void)_swix(Socket_Setsockopt, _INR(0, 4), socks[S_MDNS], IPPROTO_IP, IP_ADD_MEMBERSHIP, group, 8L);
+    } else
+      np_log("mDNS's port 5353 could not be had: shared printers are not announced");
+    serving = true;
+    announce_left = 3;
+    announce_at = 0;
+    /* The firewall (Internet c.firewall) lets nothing in that it was not
+     * told of: IPP from the local network while printers are shared. */
+    (void)_swix(OS_CLI, _IN(0), "Firewall allow 631/tcp local");
+    np_log("sharing: IPP on TCP 631 (the firewall lets it in from the local network)");
+  } else if (!on && serving) {
+    announce(true);
+    serving = false;
+    for (int i = S_MDNS; i <= S_IPP; i++)
+      if (socks[i] >= 0) {
+        long s = socks[i];
+        socks[i] = -1;
+        (void)_swix(Socket_Close, _IN(0), s);
+      }
+    (void)_swix(OS_CLI, _IN(0), "Firewall deny 631/tcp");
+    np_log("sharing stopped");
+  } else if (on)
+    announce_left = 2;                         /* the list changed: announce again */
+  return NULL;
+}
+
+bool np_net_serving(void)
+{
+  return serving;
+}
