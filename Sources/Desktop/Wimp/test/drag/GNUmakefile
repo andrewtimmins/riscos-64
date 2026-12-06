@@ -25,15 +25,19 @@
 # desktest.c: several desktops and snapping (c.desks, built with
 # WIMP_HOST_TEST, whose SWIs and clock are then the test's), 04/12/2026.
 #
+# closedowntest.c: what Wimp_CloseDown takes with a task (c.closedown),
+# 06/12/2026.
+#
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -Ihost -D_DEFAULT_SOURCE
 
-all: work/dragtest work/cornertest work/icontexttest work/desktest
+all: work/dragtest work/cornertest work/icontexttest work/desktest work/closedowntest
 	./work/dragtest
 	./work/cornertest
 	./work/icontexttest
 	./work/desktest
+	./work/closedowntest
 
 work/inc:
 	@mkdir -p work/inc
@@ -60,6 +64,9 @@ work/desktest: desktest.c stubs.c work/window.o work/desks.o | work/inc
 # under AddressSanitizer so a copy too short for its typing shows.
 work/icontexttest: icontexttest.c ../../c/icontext ../../h/wimp | work/inc
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ icontexttest.c -x c ../../c/icontext
+
+work/closedowntest: closedowntest.c ../../c/closedown ../../h/wimp | work/inc
+	$(CC) $(CFLAGS) -o $@ closedowntest.c -x c ../../c/closedown
 
 clean:
 	rm -rf work
