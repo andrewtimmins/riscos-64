@@ -47,6 +47,10 @@ static struct {
   int              opens;
   bool             online;              /* bit 16 seen: main would open the phone's window */
   long             shown_cs;            /* when the window first opened (cs from the start) */
+  bool             modern;              /* Wimp_ReadSysInfo 64 bit 0 */
+  int              rects;               /* OS_Plot 101s in the last redraw */
+  long             first[4];            /* the first one (the QR's white square) */
+  long             mv[2];
 } wd;
 
 static pthread_mutex_t wd_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -115,7 +119,25 @@ _kernel_oserror *_swix(int swi, unsigned mask, ...)
     pthread_mutex_unlock(&wd_lock);
     return NULL;
   case Wimp_ReadSysInfo:
-    OUT(0, 0);                          /* the Classic style */
+    OUT(0, wd.modern ? 1 : 0);
+    return NULL;
+  case Wimp_RedrawWindow: {
+    /* one rectangle, the whole window: visible 200,100 to 1560,100+900 */
+    int32_t *b = (int32_t *)in[1];
+    b[1] = 200, b[2] = 100, b[3] = 200 + CN_WIDTH, b[4] = 1000, b[5] = 0, b[6] = 0;
+    b[7] = b[1], b[8] = b[2], b[9] = b[3], b[10] = b[4];
+    wd.rects = 0;
+    OUT(0, 1);
+    return NULL;
+  }
+  case Wimp_GetRectangle:
+    OUT(0, 0);
+    return NULL;
+  case OS_Plot:
+    if (in[0] == 4)
+      wd.mv[0] = in[1], wd.mv[1] = in[2];
+    else if (in[0] == 101 && wd.rects++ == 0)
+      wd.first[0] = wd.mv[0], wd.first[1] = wd.mv[1], wd.first[2] = in[1], wd.first[3] = in[2];
     return NULL;
   case Wimp_CreateWindow:
     wd.made = true;
@@ -449,6 +471,69 @@ static void qr_pairs(void)
   pthread_join(th, NULL);
 }
 
+/* Whether any icon is over the QR: the Wimp paints a window's icons over
+ * what the task plots (c.redraw wimp_redraw_next), so one there hides it.
+ * A Classic group's border icon is not filled: only its title counts. */
+static bool qr_under_no_icon(void)
+{
+  const ui_item_t *q = NULL;
+
+  for (int i = 0; i < nitems; i++)
+    if (items[i].role == CN_QR)
+      q = &items[i];
+  if (q == NULL)
+    return false;
+  for (int i = 0; i < nitems; i++) {
+    const ui_item_t *w = &items[i];
+    int              b[4] = { w->box[0], w->box[1], w->box[2], w->box[3] };
+    if (w == q)
+      continue;
+    if (w->kind == UI_GROUP)
+      b[1] = b[3] - 20, b[3] += 16;
+    if (b[0] < q->box[2] && b[2] > q->box[0] && b[1] < q->box[3] && b[3] > q->box[1]) {
+      printf("       (item %d, kind %d \"%s\", %d,%d %d,%d is over the QR %d,%d %d,%d)\n", i, w->kind, w->text, b[0],
+             b[1], b[2], b[3], q->box[0], q->box[1], q->box[2], q->box[3]);
+      return false;
+    }
+  }
+  return true;
+}
+
+static void qr_shows(bool modern)
+{
+  pthread_t th;
+  int32_t   req[11] = { 0x1000 };
+  int       side;
+  wd.modern = modern;
+  th = start();
+  run(200);
+  check(wd.open && !other, "the QR card is open");
+  check(qr_under_no_icon(), "no icon over the QR");
+  check(cn_event(1, req), "a Redraw_Window_Request is the Connect window's");
+  side = (cn_qr.size + 2 * QR_QUIET) * module;
+  check(wd.rects > cn_qr.size, "the QR plotted: its white square, then the modules' runs");
+  {
+    const ui_item_t *q = NULL;
+    for (int i = 0; i < nitems; i++)
+      if (items[i].role == CN_QR)
+        q = &items[i];
+    check(q != NULL && wd.first[0] == 200 + q->box[0] && wd.first[3] == 1000 + q->box[3] - 1 &&
+              wd.first[2] - wd.first[0] + 1 == side && wd.first[3] - wd.first[1] + 1 == side,
+          "the white square where the QR's box is, its size");
+  }
+  finish(th);
+}
+
+static void qr_shows_classic(void)
+{
+  qr_shows(false);
+}
+
+static void qr_shows_modern(void)
+{
+  qr_shows(true);
+}
+
 static const struct {
   const char *name;
   void (*fn)(void);
@@ -464,6 +549,8 @@ static const struct {
   { "a phone on USB that refuses", usb_fails },
   { "Connect chosen in the other ways, no answer", chosen_connect_fails },
   { "the QR code scanned", qr_pairs },
+  { "Classic: the QR shows", qr_shows_classic },
+  { "Modern: the QR shows (no card over it)", qr_shows_modern },
 };
 
 int main(void)
