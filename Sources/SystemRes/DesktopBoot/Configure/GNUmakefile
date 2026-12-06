@@ -82,7 +82,7 @@ $(WORK)/inc/themefiles.h: h/themefiles
 UI_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/jobpage.h $(WORK)/inc/firepage.h $(WORK)/inc/deskpage.h \
               $(WORK)/inc/filerpage.h $(WORK)/inc/pinpage.h $(WORK)/inc/themepage.h $(WORK)/inc/sndpage.h \
               $(WORK)/inc/prntpage.h $(WORK)/inc/printspool.h $(WORK)/inc/netprint.h \
-              $(WORK)/inc/binpage.h $(WORK)/inc/bin.h $(WORK)/inc/phonepage.h
+              $(WORK)/inc/binpage.h $(WORK)/inc/bin.h $(WORK)/inc/phonepage.h $(WORK)/inc/weather.h
 UI_OBJS    := $(OBJ)/uikit.o $(OBJ)/uipage.o
 
 $(WORK)/inc/uipage.h: h/uipage
@@ -92,6 +92,19 @@ $(WORK)/inc/uipage.h: h/uipage
 $(WORK)/inc/pinpage.h: h/pinpage
 	@mkdir -p $(WORK)/inc
 	cp $< $@
+
+# The Pinboard page says which place the weather card found for the name
+# typed, from the Pinboard's own reading of Choices:Pinboard.Weather
+# (Desktop.Pinboard c.weather, h.weather).
+PINBOARD := ../../../Desktop/Pinboard
+
+$(WORK)/inc/weather.h: $(PINBOARD)/h/weather
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/weather.o: $(PINBOARD)/c/weather $(WORK)/inc/weather.h $(SDK_LIBC)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
 # The Bin page's (h.binpage) and the Bin's own code (Desktop.Filer c.bin,
 # h.bin), shared with the Filer and Filer_Action.
@@ -400,7 +413,7 @@ $(eval $(call page,FilerSetup,filersetup,FilrSetup))
 # Pinboard's place on 8.00, with 5.30 Pinboard's own icon, co_pinboard
 # (copied in iconsdone): its list of backdrops has the themes' pictures,
 # and shows the one in use (Andy, 04/12/2026).
-EXTRA_PinSetup := $(OBJ)/pinlayout.o $(UI_OBJS)
+EXTRA_PinSetup := $(OBJ)/pinlayout.o $(OBJ)/weather.o $(UI_OBJS)
 $(eval $(call page,PinSetup,pinsetup,PinSetup))
 # The Bin (c.binsetup, c.binlayout; Desktop.Filer h.bin), its own page
 # (Andy, 05/12/2026), its icon mkicons' co_bin.
