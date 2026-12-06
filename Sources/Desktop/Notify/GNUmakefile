@@ -73,11 +73,11 @@ $(WORK)/Notify: $(WORK)/Notify.elf | tools
 
 # !Notify (App: c.notify, mkapp, Resources): a program at &8000 on CLib,
 # as !Volume is (HWSupport.Sound.SoundControl), started by *Desktop_Notify.
-$(OBJ)/sdk/%.o: App/c/% $(OBJ)/inc/notify.h $(SDK_LIBC)
+$(OBJ)/sdk/%.o: App/c/% $(OBJ)/inc/notify.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(OBJ)/inc -x c -c -o $@ $<
 
-$(WORK)/NotifyTask: $(OBJ)/sdk/notify.o $(SDK_LIBC)
+$(WORK)/NotifyTask: $(OBJ)/sdk/notify.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/notify.o
 
 $(WORK)/NotifyApp,e1f: $(WORK)/NotifyTask

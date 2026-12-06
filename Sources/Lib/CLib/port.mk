@@ -50,7 +50,11 @@ all: lib tests
 
 lib: $(WORK)/lib$(PORT).a
 
-$(SDKDIR)/lib/libc.a:
+# What the specs file links into every program: a test relinks when
+# either changes (musl, or our RISC OS layer).
+SDK_LINKED := $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
+
+$(SDK_LINKED):
 	@echo "$(PORT): build the SDK first (gmake -C $(SDKROOT))"; exit 1
 
 $(OBJ)/%.o: %.c $(SDKDIR)/lib/libc.a GNUmakefile
@@ -62,13 +66,15 @@ $(WORK)/lib$(PORT).a: $(PORT_OBJS)
 	$(AR) rcs $@ $^
 
 # Into the SDK beside the C library, so that a program links it with
-# -l$(PORT) and includes its headers as upstream names them.
+# -l$(PORT) and includes its headers as upstream names them.  cp -p: an
+# install of an unchanged library keeps its time, so what links it is
+# not relinked (WaylandServer installs libffi and libwayland every make).
 install: lib
 	mkdir -p $(SDKDIR)/include $(SDKDIR)/lib
-	cp $(WORK)/lib$(PORT).a $(SDKDIR)/lib/
+	cp -p $(WORK)/lib$(PORT).a $(SDKDIR)/lib/
 	@for h in $(PORT_HEADERS); do \
 	  from=$${h%%=*}; to=$${h#*=}; mkdir -p $$(dirname $(SDKDIR)/include/$$to); \
-	  echo "cp $$from $(SDKDIR)/include/$$to"; cp $$from $(SDKDIR)/include/$$to; done
+	  echo "cp -p $$from $(SDKDIR)/include/$$to"; cp -p $$from $(SDKDIR)/include/$$to; done
 
 # A test: TEST_<name> names its sources (with or without .c, as the
 # tree's own have none); TESTFLAGS_<name> and TESTLIBS_<name> any more
@@ -88,9 +94,9 @@ $(call test_obj,$(1),$(2)): $(2) $(SDKDIR)/lib/libc.a GNUmakefile
 endef
 
 define port_test
-$(TESTOUT)/$(1).elf: $(OBJ)/portrun_$(1).o $(foreach f,$(TEST_$(1)),$(call test_obj,$(1),$(f))) $(WORK)/lib$(PORT).a
+$(TESTOUT)/$(1).elf: $(OBJ)/portrun_$(1).o $(foreach f,$(TEST_$(1)),$(call test_obj,$(1),$(f))) $(WORK)/lib$(PORT).a $(SDK_LINKED)
 	@mkdir -p $(TESTOUT)
-	$(CC) $(USE_SDK) -o $$@ $$^ $(TESTLIBS_$(1)) -lm
+	$(CC) $(USE_SDK) -o $$@ $$(filter-out $(SDK_LINKED),$$^) $(TESTLIBS_$(1)) -lm
 $(foreach f,$(TEST_$(1)),$(eval $(call port_test_source,$(1),$(f))))
 endef
 $(foreach t,$(PORT_TESTS),$(eval $(call port_test,$(t))))

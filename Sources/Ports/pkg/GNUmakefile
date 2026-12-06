@@ -83,11 +83,11 @@ sysroot-check: $(SYSROOT_DEP)
 
 TCFLAGS := $(SDK_CFLAGS) -DPKG_RISCOS -I$(WORK)/inc -isystem $(SYSROOT)/usr/include
 
-$(OBJ)/%.o: c/% $(SDK_LIBC) | headers sysroot-check
+$(OBJ)/%.o: c/% $(SDK_LIBS) | headers sysroot-check
 	@mkdir -p $(OBJ)
 	$(CC) $(TCFLAGS) -x c -c -o $@ $<
 
-$(WORK)/pkg.elf: $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(SDK_LIBC) | sysroot-check
+$(WORK)/pkg.elf: $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(SDK_LIBS) | sysroot-check
 	$(CC) $(SDK_LDFLAGS) -o $@ $(filter %.o,$^) -L$(SYSROOT)/usr/lib \
 	      $(addprefix -l,$(STAGE_LIBS))
 

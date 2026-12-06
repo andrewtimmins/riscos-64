@@ -87,21 +87,21 @@ $(OBJ)/sdkinc/pagewords.h: $(CONFIGURE)/h/pagewords
 SDK_HEADERS := $(OBJ)/sdkinc/fileindex.h $(OBJ)/sdkinc/searchpanel.h $(OBJ)/sdkinc/calc.h \
                $(OBJ)/sdkinc/recent.h $(OBJ)/sdkinc/pagewords.h $(OBJ)/sdkinc/searchwins.h
 
-$(OBJ)/sdk/%.o: c/% $(SDK_HEADERS) $(SDK_LIBC)
+$(OBJ)/sdk/%.o: c/% $(SDK_HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(OBJ)/sdkinc -x c -c -o $@ $<
 
-$(WORK)/IndexerProg: $(OBJ)/sdk/indexer.o $(OBJ)/sdk/search.o $(SDK_LIBC)
+$(WORK)/IndexerProg: $(OBJ)/sdk/indexer.o $(OBJ)/sdk/search.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/indexer.o $(OBJ)/sdk/search.o
 
 SEARCH_OBJS := $(OBJ)/sdk/searchtask.o $(OBJ)/sdk/searchpanel.o $(OBJ)/sdk/calc.o \
                $(OBJ)/sdk/recent.o $(OBJ)/sdk/preview.o $(OBJ)/sdk/emoji.o $(OBJ)/sdk/emojidata.o \
                $(OBJ)/sdk/cliphist.o
 
-$(WORK)/SearchProg: $(SEARCH_OBJS) $(SDK_LIBC)
+$(WORK)/SearchProg: $(SEARCH_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(SEARCH_OBJS) -lm
 
-$(WORK)/locateProg: $(OBJ)/sdk/locate.o $(SDK_LIBC)
+$(WORK)/locateProg: $(OBJ)/sdk/locate.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/locate.o
 
 $(WORK)/%,e1f: $(WORK)/%Prog

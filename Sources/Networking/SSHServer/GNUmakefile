@@ -88,7 +88,7 @@ FORCE:
 
 # --- dropbear ---------------------------------------------------------------
 
-$(DB_SRC)/.patched: riscos64/dropbear.patch | $(SDK_LIBC)
+$(DB_SRC)/.patched: riscos64/dropbear.patch | $(SDK_LIBS)
 	rm -rf $(DB_SRC)
 	@mkdir -p $(WORK)
 	cp -a upstream/dropbear $(DB_SRC)
@@ -103,11 +103,11 @@ $(DB_BUILD)/Makefile: $(DB_SRC)/.patched
 	    CFLAGS="$(DB_CFLAGS)" > configure.log 2>&1
 	sed -i 's/-Wundef //' $(DB_BUILD)/Makefile
 
-$(OBJ)/session.o: riscos64/session.c riscos64/riscos64.h $(SDK_LIBC)
+$(OBJ)/session.o: riscos64/session.c riscos64/riscos64.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I riscos64 -c -o $@ $<
 
-$(OBJ)/glue.o: riscos64/glue.c riscos64/riscos64.h $(SDK_LIBC)
+$(OBJ)/glue.o: riscos64/glue.c riscos64/riscos64.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I riscos64 -c -o $@ $<
 
@@ -135,7 +135,7 @@ $(WORK)/dropbearkey,e1f: $(DB_BUILD)/dropbearkey
 
 # --- OpenSSH's sftp-server and scp -------------------------------------------
 
-$(OS_BUILD)/Makefile: | $(SDK_LIBC)
+$(OS_BUILD)/Makefile: | $(SDK_LIBS)
 	rm -rf $(OS_BUILD)
 	@mkdir -p $(OS_BUILD)
 	@# A fresh checkout's times are the checkout's: configure refuses to run
@@ -144,7 +144,10 @@ $(OS_BUILD)/Makefile: | $(SDK_LIBC)
 	cd $(OS_BUILD) && $(HERE)/upstream/openssh/configure $(OS_CONFIGURE) CC="$(SDKCC)" \
 	    CFLAGS="-O2" > configure.log 2>&1
 
-$(OS_BUILD)/sftp-server $(OS_BUILD)/scp &: $(OS_BUILD)/Makefile
+# Upstream's makefile does not know the SDK's libraries: a changed one
+# relinks by removing the programs first.
+$(OS_BUILD)/sftp-server $(OS_BUILD)/scp &: $(OS_BUILD)/Makefile $(SDK_LIBS)
+	rm -f $(OS_BUILD)/sftp-server $(OS_BUILD)/scp
 	$(MAKE) -C $(OS_BUILD) sftp-server scp > $(OS_BUILD)/make.log 2>&1 \
 	    || (tail -40 $(OS_BUILD)/make.log; false)
 
@@ -155,11 +158,11 @@ $(WORK)/scp,e1f: $(OS_BUILD)/scp
 	$(CROSS)strip -o $@ $<
 
 # The board test's account maker (test/testuser.c), not in the ROM.
-$(OBJ)/testuser.o: test/testuser.c $(SDK_LIBC)
+$(OBJ)/testuser.o: test/testuser.c $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -c -o $@ $<
 
-$(WORK)/testuser,e1f: $(OBJ)/testuser.o
+$(WORK)/testuser,e1f: $(OBJ)/testuser.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $(WORK)/testuser.elf $<
 	$(CROSS)strip -o $@ $(WORK)/testuser.elf
 

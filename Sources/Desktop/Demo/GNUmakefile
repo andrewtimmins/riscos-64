@@ -59,7 +59,7 @@ $(OBJ)/%.o: c/% $(OBJ)/DemoHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/%.o: c/% $(OBJ)/DemoHdr.h $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: c/% $(OBJ)/DemoHdr.h $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(OBJ) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -68,7 +68,7 @@ headers:
 
 # The Filer itself: an ELF program at &8000, entered at the C library's
 # _start.
-$(WORK)/DemoTask: $(OBJ)/sdk/wimpdemo.o $(SDK_LIBC)
+$(WORK)/DemoTask: $(OBJ)/sdk/wimpdemo.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/wimpdemo.o
 
 # Without its debugging information, and typed &E1F by its name, which is
@@ -84,20 +84,20 @@ $(WORK)/Templates: mktemplates
 
 # The SMP showcase (*WimpDemo SMP): c.smpdemo, the window and the icon
 # bar, and c.smpwork, the workload and its clocks.
-$(WORK)/SMPTask: $(OBJ)/sdk/smpdemo.o $(OBJ)/sdk/smpwork.o $(SDK_LIBC)
+$(WORK)/SMPTask: $(OBJ)/sdk/smpdemo.o $(OBJ)/sdk/smpwork.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/smpdemo.o $(OBJ)/sdk/smpwork.o
 
 $(WORK)/SMPDemo,e1f: $(WORK)/SMPTask
 	$(CROSS)strip -o $@ $<
 
 # The surface demo (*WimpDemo Surface): c.surfdemo.
-$(WORK)/SurfTask: $(OBJ)/sdk/surfdemo.o $(SDK_LIBC)
+$(WORK)/SurfTask: $(OBJ)/sdk/surfdemo.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/surfdemo.o
 
 $(WORK)/SurfDemo,e1f: $(WORK)/SurfTask
 	$(CROSS)strip -o $@ $<
 
-$(WORK)/TmplTask: $(OBJ)/sdk/tmpldemo.o $(SDK_LIBC)
+$(WORK)/TmplTask: $(OBJ)/sdk/tmpldemo.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/tmpldemo.o
 
 $(WORK)/TmplDemo,e1f: $(WORK)/TmplTask
@@ -107,7 +107,7 @@ $(WORK)/TmplDemo,e1f: $(WORK)/TmplTask
 # a window from its Templates, a menu with a Program info window on it,
 # and Quit.  Its window templates and its icon sprite are made by
 # mkexample so that both are written down and not binaries.
-$(WORK)/ExampleTask: $(OBJ)/sdk/example.o $(SDK_LIBC)
+$(WORK)/ExampleTask: $(OBJ)/sdk/example.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/example.o
 
 $(WORK)/Example,e1f: $(WORK)/ExampleTask

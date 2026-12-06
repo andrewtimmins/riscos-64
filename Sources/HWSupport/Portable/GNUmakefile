@@ -69,11 +69,11 @@ $(OBJ)/%.o: c/% h/bmu h/sleep $(OBJ)/PortableHdr.h | libraries headers
 # in Apps as !WiFi is (Networking.WiFi): a program at &8000 on CLib, its
 # Templates and sprites made by mkapp, its Messages, !Boot, !Run and !Help,
 # carried in ResourceFS as Apps.!Power and started by *Desktop_Power.
-$(OBJ)/sdk/%.o: App/c/% h/powerrule $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: App/c/% h/powerrule $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(WORK)/PowerTask: $(OBJ)/sdk/power.o $(OBJ)/sdk/powerrule.o $(SDK_LIBC)
+$(WORK)/PowerTask: $(OBJ)/sdk/power.o $(OBJ)/sdk/powerrule.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/power.o $(OBJ)/sdk/powerrule.o
 
 $(WORK)/PowerApp,e1f: $(WORK)/PowerTask

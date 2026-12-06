@@ -34,25 +34,25 @@ $(WORK)/inc/uipage.h: $(CFG)/h/uipage
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(OBJ)/winsetup.o: c/winsetup $(WORK)/inc/plugin.h $(SDK_LIBC)
+$(OBJ)/winsetup.o: c/winsetup $(WORK)/inc/plugin.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(OBJ)/plugin.o: $(CFG)/c/plugin $(WORK)/inc/plugin.h $(WORK)/inc/uipage.h $(SDK_LIBC)
+$(OBJ)/plugin.o: $(CFG)/c/plugin $(WORK)/inc/plugin.h $(WORK)/inc/uipage.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(OBJ)/rostool.o: ../../AppStore/rostool.c $(SDK_LIBC)
+$(OBJ)/rostool.o: ../../AppStore/rostool.c $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -x c -c -o $@ $<
 
-$(WORK)/Setup/winsetup: $(OBJ)/winsetup.o $(OBJ)/plugin.o $(SDK_LIBC)
+$(WORK)/Setup/winsetup: $(OBJ)/winsetup.o $(OBJ)/plugin.o $(SDK_LIBS)
 	@mkdir -p $(WORK)/Setup
 	$(CC) $(SDK_LDFLAGS) -o $@.elf $(OBJ)/winsetup.o $(OBJ)/plugin.o
 	$(CROSS)strip -o $@ $@.elf
 	rm -f $@.elf
 
-$(WORK)/rostool: $(OBJ)/rostool.o $(SDK_LIBC)
+$(WORK)/rostool: $(OBJ)/rostool.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@.elf $(OBJ)/rostool.o
 	$(CROSS)strip -o $@ $@.elf
 	rm -f $@.elf

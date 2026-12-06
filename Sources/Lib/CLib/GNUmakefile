@@ -307,28 +307,28 @@ tests: $(TESTOUT)/t_blend$(comma)e1f $(TESTOUT)/t_random$(comma)e1f $(TESTOUT)/p
 hosttest:
 	$(MAKE) -C test/host CC=cc
 
-$(TESTOUT)/t_blend.elf: test/c/t_blend $(SPECS) $(SDKDIR)/lib/libriscos.a
+$(TESTOUT)/t_blend.elf: test/c/t_blend $(SPECS) $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)
 	$(CC) $(CFLAGS) -Wno-format-truncation -D_GNU_SOURCE -x c -o $@ $< -x none -lm
 
-$(TESTOUT)/portexec.elf: test/c/portexec $(SPECS) $(SDKDIR)/lib/libriscos.a
+$(TESTOUT)/portexec.elf: test/c/portexec $(SPECS) $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)
 	$(CC) $(CFLAGS) -x c -o $@ $<
 
-$(TESTOUT)/t_random.elf: test/c/t_random $(SPECS) $(SDKDIR)/lib/libriscos.a
+$(TESTOUT)/t_random.elf: test/c/t_random $(SPECS) $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)
 	$(CC) $(CFLAGS) -x c -o $@ $<
 
 # t_high: a program linked above the 32-bit module area (-appspace-high).
-$(TESTOUT)/t_high.elf: test/c/t_high $(SPECS) $(SDKDIR)/lib/libriscos.a
+$(TESTOUT)/t_high.elf: test/c/t_high $(SPECS) $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)
 	$(CC) $(CFLAGS) -appspace-high -x c -o $@ $<
 
-$(TESTOUT)/Example.elf: $(DEMO)/c/example $(SPECS) $(SDKDIR)/lib/libriscos.a
+$(TESTOUT)/Example.elf: $(DEMO)/c/example $(SPECS) $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)
 	$(CC) $(CFLAGS) -x c -o $@ $<
 
-$(TESTOUT)/posix/%.elf: test/posix/%.c $(SPECS) $(SDKDIR)/lib/libriscos.a
+$(TESTOUT)/posix/%.elf: test/posix/%.c $(SPECS) $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)/posix
 	$(CC) $(USE_SDK) -O2 -Wall -Wextra -Werror -o $@ $< -lm $(TEST_LDFLAGS)
 
@@ -341,12 +341,12 @@ $(DYNOUT)/lib%.so: test/dyn/%.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc
 	@mkdir -p $(DYNOUT)
 	$(CC) $(DYN_SDK) -O2 -Wall -Wextra -Werror -fPIC -shared -o $@ $<
 
-$(DYNOUT)/t_dynlib.elf: test/dyn/t_dynlib.c $(DYNOUT)/libt_mylib.so $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libriscos.a
+$(DYNOUT)/t_dynlib.elf: test/dyn/t_dynlib.c $(DYNOUT)/libt_mylib.so $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
 	$(CC) $(DYN_SDK) -O2 -Wall -Wextra -Werror -o $@ $< -L$(DYNOUT) -lt_mylib
 
 # t_dltls's plug-in reaches its dependency's TLS by initial-exec code, as
 # VLC's plug-ins reach libgomp's, and finds it beside itself ($ORIGIN).
-$(DYNOUT)/libt_tlsplug.so: test/dyn/t_tlsplug.c $(DYNOUT)/libt_tlsdep.so $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a
+$(DYNOUT)/libt_tlsplug.so: test/dyn/t_tlsplug.c $(DYNOUT)/libt_tlsdep.so $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
 	$(CC) $(DYN_SDK) -O2 -Wall -Wextra -Werror -fPIC -shared -o $@ $< -L$(DYNOUT) -lt_tlsdep -Wl,-rpath,'$$ORIGIN'
 
 $(DYNOUT)/t_dltls.elf: test/dyn/t_dltls.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
@@ -356,7 +356,7 @@ $(DYNOUT)/t_dltls.elf: test/dyn/t_dltls.c $(SDK)/riscos64-dynamic.specs $(SDKDIR
 # t_linuxsvc and its library are Linux-built as far as the loader can tell:
 # a GNU build-id (Linux code inside a native task, Doc.Plans.LinuxBinaries
 # 7.3; it needs LinuxSubsystem).
-$(DYNOUT)/libt_linuxlib.so: test/dyn/t_linuxlib.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a
+$(DYNOUT)/libt_linuxlib.so: test/dyn/t_linuxlib.c $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(DYNOUT)
 	$(CC) $(DYN_SDK) -O2 -Wall -Wextra -Werror -fPIC -shared -Wl,--build-id -o $@ $<
 
@@ -421,9 +421,9 @@ CXX_LIBS  := libstdc++.a libsupc++.a libstdc++exp.a libstdc++fs.a libstdc++-symb
 CXX       := $(or $(shell command -v $(CROSS)g++ 2>/dev/null),$(TOOLCHAIN)/bin/$(CROSS)g++)
 
 cxx: sdk
-	cp $(addprefix $(CXX_STAGE)$(TOOLCHAIN)/lib/gcc/aarch64-elf/$(GCC_VER)/,libgcc.a crtbegin.o crtend.o) \
+	cp -p $(addprefix $(CXX_STAGE)$(TOOLCHAIN)/lib/gcc/aarch64-elf/$(GCC_VER)/,libgcc.a crtbegin.o crtend.o) \
 	   $(SDKDIR)/lib/
-	cp $(addprefix $(CXX_STAGE)$(TOOLCHAIN)/$(CXX_HOST)/lib/,$(CXX_LIBS)) $(SDKDIR)/lib/
+	cp -p $(addprefix $(CXX_STAGE)$(TOOLCHAIN)/$(CXX_HOST)/lib/,$(CXX_LIBS)) $(SDKDIR)/lib/
 	rm -rf $(SDKDIR)/include/c++
 	mkdir -p $(SDKDIR)/include/c++
 	cp -a $(CXX_STAGE)$(TOOLCHAIN)/$(CXX_HOST)/include/c++/$(GCC_VER) $(SDKDIR)/include/c++/
@@ -435,7 +435,7 @@ cxx: sdk
 	  cp $(GCC_STAGE)$(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/cc1plus \
 	     $(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/
 
-$(TESTOUT)/t_cxx.elf: test/cxx/t_cxx $(SPECS) $(SDKDIR)/lib/libstdc++.a
+$(TESTOUT)/t_cxx.elf: test/cxx/t_cxx $(SPECS) $(SDKDIR)/lib/libstdc++.a $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)
 	$(CXX) $(USE_SDK) -std=c++17 -O2 -g -Wall -Wextra -Werror -x c++ -o $@ $<
 

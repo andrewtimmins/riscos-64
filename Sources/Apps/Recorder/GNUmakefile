@@ -41,14 +41,14 @@ headers:
 # zlib (CLib's port, static) for the screenshots' PNGs (c.shot), installed
 # in the SDK if it is not there yet.
 ZLIB := $(SDK_DIR)/riscos64/lib/libz.a
-$(ZLIB): | $(SDK_LIBC)
+$(ZLIB): | $(SDK_LIBS)
 	$(MAKE) -s -C ../../Lib/zlib install
 
-$(OBJ)/%.o: c/% h/capture h/mp4 h/audio h/swenc h/shot $(SDK_LIBC) $(ZLIB) | headers
+$(OBJ)/%.o: c/% h/capture h/mp4 h/audio h/swenc h/shot $(SDK_LIBS) $(ZLIB) | headers
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(WORK)/inc -x c -c -o $@ $<
 
-$(WORK)/RecorderApp: $(OBJECTS) $(SDK_LIBC) $(ZLIB)
+$(WORK)/RecorderApp: $(OBJECTS) $(SDK_LIBS) $(ZLIB)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJECTS) -lz
 
 $(WORK)/RecorderApp,e1f: $(WORK)/RecorderApp

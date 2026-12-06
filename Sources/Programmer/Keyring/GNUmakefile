@@ -78,11 +78,11 @@ $(WORK)/Keyring: $(WORK)/Keyring.elf | tools
 
 # keyring (c.keyring): the keyring from a shell, a program on CLib for
 # !Unix's bin, as Users' passwd is.
-$(OBJ)/sdk/%.o: c/% $(SDK_LIBC)
+$(OBJ)/sdk/%.o: c/% $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -x c -c -o $@ $<
 
-$(WORK)/bin/%,e1f: $(OBJ)/sdk/%.o $(SDK_LIBC)
+$(WORK)/bin/%,e1f: $(OBJ)/sdk/%.o $(SDK_LIBS)
 	@mkdir -p $(WORK)/bin
 	$(CC) $(SDK_LDFLAGS) -o $(WORK)/$*.elf $<
 	$(CROSS)strip -o $@ $(WORK)/$*.elf

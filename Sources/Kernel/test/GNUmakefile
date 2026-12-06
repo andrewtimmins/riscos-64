@@ -120,7 +120,7 @@ $(OBJ)/testfs.o: c/testfs $(OBJ)/TestFSHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/testapp.o: c/testapp $(SDK_LIBC)
+$(OBJ)/sdk/testapp.o: c/testapp $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(OBJ) -x c -c -o $@ $<
 
@@ -262,19 +262,19 @@ MUSL_STRING := strlen strnlen memchr memrchr memcmp strchr strchrnul strrchr str
                strcpy stpcpy memmove
 MUSL_OBJS   := $(addprefix $(OBJ)/sdk/musl_,$(addsuffix .o,$(MUSL_STRING))) $(OBJ)/sdk/muslcopy.o
 
-$(OBJ)/sdk/musl_%.o: ../../Lib/CLib/upstream/src/string/%.c c/musl_rename $(SDK_LIBC)
+$(OBJ)/sdk/musl_%.o: ../../Lib/CLib/upstream/src/string/%.c c/musl_rename $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(filter-out -Wall -Wextra -Werror -Wshadow,$(SDK_CFLAGS)) -w -include c/musl_rename -c -o $@ $<
 
-$(OBJ)/sdk/muslcopy.o: s/muslcopy $(SDK_LIBC)
+$(OBJ)/sdk/muslcopy.o: s/muslcopy $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -w -x assembler-with-cpp -c -o $@ $<
 
-$(OBJ)/sdk/testappstr.o: c/testappstr $(SDK_LIBC)
+$(OBJ)/sdk/testappstr.o: c/testappstr $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -D_GNU_SOURCE -fno-builtin -x c -c -o $@ $<
 
-$(WORK)/TestApp: $(OBJ)/sdk/testapp.o $(OBJ)/sdk/testappstr.o $(MUSL_OBJS) $(OBJ)/testappfp.o $(SDK_LIBC)
+$(WORK)/TestApp: $(OBJ)/sdk/testapp.o $(OBJ)/sdk/testappstr.o $(MUSL_OBJS) $(OBJ)/testappfp.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/testapp.o $(OBJ)/sdk/testappstr.o $(MUSL_OBJS) $(OBJ)/testappfp.o
 
 $(WORK)/TestApp,e1f: $(WORK)/TestApp

@@ -54,20 +54,20 @@ $(WORK)/inc/vnc.h:
 	@mkdir -p $(WORK)/inc
 	printf '#include "rfb.h"\n' > $@
 
-$(OBJ)/%.o: c/% $(HEADERS) $(SDK_LIBC)
+$(OBJ)/%.o: c/% $(HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(ZLIB) -x c -c -o $@ $<
-$(OBJ)/plugin.o: $(CFG)/c/plugin $(HEADERS) $(SDK_LIBC)
+$(OBJ)/plugin.o: $(CFG)/c/plugin $(HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
-$(OBJ)/des.o: $(VNC)/c/des $(HEADERS) $(SDK_LIBC)
+$(OBJ)/des.o: $(VNC)/c/des $(HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
-$(OBJ)/z_%.o: $(ZLIB)/%.c $(SDK_LIBC)
+$(OBJ)/z_%.o: $(ZLIB)/%.c $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_FLAGS) -O2 -DHAVE_UNISTD_H -DHAVE_STDARG_H -I$(ZLIB) -c -o $@ $<
 
-$(WORK)/Remote.elf: $(OBJS) $(SDK_LIBC)
+$(WORK)/Remote.elf: $(OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJS)
 
 $(APP)/!RunImage,e1f: $(WORK)/Remote.elf

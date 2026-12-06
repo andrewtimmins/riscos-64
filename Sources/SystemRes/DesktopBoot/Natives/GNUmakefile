@@ -34,12 +34,12 @@ $(WORK)/inc/common.h: h/common
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(OBJ)/%.o: c/% $(WORK)/inc/common.h $(SDK_LIBC)
+$(OBJ)/%.o: c/% $(WORK)/inc/common.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
 define program
-$(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/common.o $(SDK_LIBC)
+$(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/common.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $$@ $(OBJ)/$(2).o $(OBJ)/common.o
 
 $(WORK)/Utils/$(1),e1f: $(WORK)/$(1).elf

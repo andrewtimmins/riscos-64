@@ -61,11 +61,11 @@ $(OBJ)/%.o: c/% $(OBJ)/PerfTestHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/%.o: c/% $(OBJ)/PerfTestHdr.h $(SDK_LIBC)
+$(OBJ)/sdk/%.o: c/% $(OBJ)/PerfTestHdr.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(OBJ) -x c -c -o $@ $<
 
-$(WORK)/EditTask.elf: $(OBJ)/sdk/edittask.o $(SDK_LIBC)
+$(WORK)/EditTask.elf: $(OBJ)/sdk/edittask.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/edittask.o
 
 $(WORK)/EditTask,e1f: $(WORK)/EditTask.elf

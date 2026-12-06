@@ -70,7 +70,7 @@ $(OBJ)/sdkinc/drives.h: $(KERNELLIB)/h/drives
 	@mkdir -p $(OBJ)/sdkinc
 	cp $< $@
 
-$(OBJ)/sdk/%.o: c/% $(OBJ)/FilerHdr.h $(OBJ)/sdkinc/drives.h $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: c/% $(OBJ)/FilerHdr.h $(OBJ)/sdkinc/drives.h $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -I$(OBJ)/sdkinc -x c -c -o $@ $<
 
@@ -84,11 +84,11 @@ PORT_LIBS := $(SDK_DIR)/riscos64/lib/libz.a $(SDK_DIR)/riscos64/lib/libpng.a \
 # SDK: built after them (a clean gmake -j8 compiled it first, 04/12/2026).
 $(OBJ)/sdk/thumbnailer.o: | $(PORT_LIBS)
 
-$(SDK_DIR)/riscos64/lib/libz.a: | $(SDK_LIBC)
+$(SDK_DIR)/riscos64/lib/libz.a: | $(SDK_LIBS)
 	$(MAKE) -s -C ../../Lib/zlib install
 $(SDK_DIR)/riscos64/lib/libpng.a: $(SDK_DIR)/riscos64/lib/libz.a
 	$(MAKE) -s -C ../../Lib/libpng install
-$(SDK_DIR)/riscos64/lib/libjpeg.a: | $(SDK_LIBC)
+$(SDK_DIR)/riscos64/lib/libjpeg.a: | $(SDK_LIBS)
 	$(MAKE) -s -C ../../Lib/libjpeg install
 
 # The Filer itself: an ELF program at &8000, entered at the C library's
@@ -101,13 +101,13 @@ TASK_OBJS := $(OBJ)/sdk/filer.o $(OBJ)/sdk/dir.o $(OBJ)/sdk/clicks.o $(OBJ)/sdk/
 
 $(TASK_OBJS) $(THUMB_OBJS): $(PORT_LIBS)
 
-$(WORK)/FilerTask: $(TASK_OBJS) $(SDK_LIBC) $(PORT_LIBS)
+$(WORK)/FilerTask: $(TASK_OBJS) $(SDK_LIBS) $(PORT_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS) -lpng -lz -lm
 
 # The Thumbnailer: the pictures made, in the background (c.thumbnailer).
 THUMB_OBJS := $(OBJ)/sdk/thumbnailer.o $(OBJ)/sdk/gif.o $(OBJ)/sdk/thumbname.o
 
-$(WORK)/ThumbnailerTask: $(THUMB_OBJS) $(SDK_LIBC) $(PORT_LIBS)
+$(WORK)/ThumbnailerTask: $(THUMB_OBJS) $(SDK_LIBS) $(PORT_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(THUMB_OBJS) -ljpeg -lpng -lz -lm
 
 $(WORK)/Thumbnailer,e1f: $(WORK)/ThumbnailerTask

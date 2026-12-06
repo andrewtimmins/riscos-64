@@ -70,7 +70,7 @@ $(WORK)/Users: $(WORK)/Users.elf | tools
 
 # The log-in window (c.login): a program on CLib (Tools.mk.sdk/mk), carried
 # in ResourceFS as the Filer carries its own, with its Templates (mklogin).
-$(WORK)/LoginTask: $(OBJ)/sdk/login.o $(SDK_LIBC)
+$(WORK)/LoginTask: $(OBJ)/sdk/login.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/login.o
 
 $(WORK)/Login,e1f: $(WORK)/LoginTask
@@ -78,7 +78,7 @@ $(WORK)/Login,e1f: $(WORK)/LoginTask
 
 # The Run as window (c.runaswin, Doc.Plans.RunAs), carried the same way;
 # its window is the Templates file's RunAs (mklogin).
-$(WORK)/RunAsTask: $(OBJ)/sdk/runaswin.o $(SDK_LIBC)
+$(WORK)/RunAsTask: $(OBJ)/sdk/runaswin.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/runaswin.o
 
 $(WORK)/RunAs,e1f: $(WORK)/RunAsTask
@@ -97,11 +97,11 @@ $(WORK)/Sprites,ff9: mkpicture ../../SystemRes/DesktopBoot/Configure/mkicons \
 # passwd and su (c.passwd, c.su): programs on CLib for !Unix's bin, over
 # the Users SWIs, so neither is set-user-ID (Images.BCM2837's boot puts
 # them there).
-$(OBJ)/sdk/%.o: c/% $(SDK_LIBC)
+$(OBJ)/sdk/%.o: c/% $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -x c -c -o $@ $<
 
-$(WORK)/bin/%,e1f: $(OBJ)/sdk/%.o $(SDK_LIBC)
+$(WORK)/bin/%,e1f: $(OBJ)/sdk/%.o $(SDK_LIBS)
 	@mkdir -p $(WORK)/bin
 	$(CC) $(SDK_LDFLAGS) -o $(WORK)/$*.elf $<
 	$(CROSS)strip -o $@ $(WORK)/$*.elf

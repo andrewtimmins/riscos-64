@@ -63,7 +63,7 @@ $(OBJ)/%.o: c/% $(OBJ)/PinboardHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/%.o: c/% $(OBJ)/PinboardHdr.h $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: c/% $(OBJ)/PinboardHdr.h $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
 
@@ -77,7 +77,7 @@ TASK_OBJS := $(OBJ)/sdk/startloop.o $(OBJ)/sdk/messages.o $(OBJ)/sdk/help.o $(OB
              $(OBJ)/sdk/tail.o $(OBJ)/sdk/bufferi.o $(OBJ)/sdk/desktop.o $(OBJ)/sdk/wallpaper.o \
              $(OBJ)/sdk/widgets.o $(OBJ)/sdk/look.o $(OBJ)/sdk/weather.o $(OBJ)/sdk/wxcard.o
 
-$(WORK)/PinboardTask: $(TASK_OBJS) $(SDK_LIBC)
+$(WORK)/PinboardTask: $(TASK_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # The module's Messages: the original's, with the * commands' help

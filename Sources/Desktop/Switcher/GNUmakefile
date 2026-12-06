@@ -63,7 +63,7 @@ $(OBJ)/%.o: c/% $(OBJ)/SwitcherHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/%.o: c/% $(OBJ)/SwitcherHdr.h $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: c/% $(OBJ)/SwitcherHdr.h $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
 
@@ -75,7 +75,7 @@ TASK_OBJS := $(OBJ)/sdk/switcher.o $(OBJ)/sdk/display.o $(OBJ)/sdk/menus.o $(OBJ
              $(OBJ)/sdk/savebox.o $(OBJ)/sdk/usage.o \
              $(OBJ)/sdk/shutdown.o $(OBJ)/sdk/info.o $(OBJ)/sdk/hardware.o $(OBJ)/sdk/altswitch.o
 
-$(WORK)/SwitcherTask: $(TASK_OBJS) $(SDK_LIBC)
+$(WORK)/SwitcherTask: $(TASK_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # Without its debugging information, and typed &E1F by its name, which is

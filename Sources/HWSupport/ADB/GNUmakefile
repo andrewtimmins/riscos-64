@@ -68,8 +68,13 @@ $(OBJ)/%.o: c/% $(HEADERS) | libraries headers
 # !Mirror (Apps.Mirror), built there on the SDK and carried here in
 # ResourceFS as Apps.!Mirror, with scrcpy's server and its licence.
 MIRROR := ../../Apps/Mirror
-$(MIRROR)/work/MirrorApp,e1f $(MIRROR)/work/Sprites,ff9 &: FORCE
+# One make there, for both; not a grouped target (&:), which GNU make
+# 4.3 counts as changed whenever its recipe runs: that rebuilt the
+# resources and relinked the module on every make.  Each file's own time
+# decides.
+$(MIRROR)/work/MirrorApp,e1f: FORCE
 	@$(MAKE) -s -C $(MIRROR) work/MirrorApp,e1f work/Sprites,ff9
+$(MIRROR)/work/Sprites,ff9: $(MIRROR)/work/MirrorApp,e1f ;
 
 RES_NAME  := ADB
 RES_FILES :=

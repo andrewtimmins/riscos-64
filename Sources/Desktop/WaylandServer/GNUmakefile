@@ -60,7 +60,7 @@ FORCE:
 
 # libffi, then libwayland, into the SDK, every time (each is up to date
 # quickly); the programs are relinked when either library changed.
-$(SDKLIB)/libffi.a: FORCE $(SDK_LIBC)
+$(SDKLIB)/libffi.a: FORCE $(SDK_LIBS)
 	@$(MAKE) -s -C $(FFI) install > /dev/null
 
 $(SDKLIB)/libwayland.a: FORCE $(SDKLIB)/libffi.a
@@ -84,7 +84,7 @@ SERVER_CFLAGS := $(SDK_CFLAGS) -I$(WORK)/inc -Ih -Wno-unused-parameter
 headers:
 	$(call link_headers,$(WORK)/inc)
 
-$(OBJ)/sdk/%.o: c/% h/keys h/ext h/iconbar h/frames h/xwm $(SDK_LIBC) | ports headers
+$(OBJ)/sdk/%.o: c/% h/keys h/ext h/iconbar h/frames h/xwm $(SDK_LIBS) | ports headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SERVER_CFLAGS) -x c -c -o $@ $<
 
@@ -95,7 +95,7 @@ $(OBJ)/sdk/keymap.o: s/keymap Resources/Keymaps/gb
 
 SERVER_OBJS := $(OBJ)/sdk/server.o $(OBJ)/sdk/keys.o $(OBJ)/sdk/keymap.o $(OBJ)/sdk/ext.o \
                $(OBJ)/sdk/iconbar.o $(OBJ)/sdk/frames.o $(OBJ)/sdk/xwm.o
-$(WORK)/ServerTask: $(SERVER_OBJS) $(SDKLIB)/libwayland.a $(SDKLIB)/libffi.a
+$(WORK)/ServerTask: $(SERVER_OBJS) $(SDKLIB)/libwayland.a $(SDKLIB)/libffi.a $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(SERVER_OBJS) -lwayland -lffi
 
 $(WORK)/Server,e1f: $(WORK)/ServerTask
@@ -106,7 +106,7 @@ WESTON        := test/weston
 CLIENT_CFLAGS := $(SDK_FLAGS) -MMD -MP -std=gnu11 -O2 -g -D_GNU_SOURCE -Wall \
                  -Wno-unused-parameter -Wno-missing-field-initializers \
                  -include test/riscos64/config.h -Itest/riscos64 -I$(WESTON) -I$(WESTON)/include
-$(OBJ)/weston/%.o: $(WESTON)/%.c $(SDK_LIBC) | ports
+$(OBJ)/weston/%.o: $(WESTON)/%.c $(SDK_LIBS) | ports
 	@mkdir -p $(dir $@)
 	$(CC) $(CLIENT_CFLAGS) -c -o $@ $<
 
@@ -114,16 +114,16 @@ $(OBJ)/weston/%.o: $(WESTON)/%.c $(SDK_LIBC) | ports
 # nothing said.  wl_display_connect is wrapped (test/riscos64/connect.c) to
 # say so and exit, upstream's files left as they are.
 CONNECT_WRAP := -Wl,--wrap=wl_display_connect
-$(OBJ)/connect.o: test/riscos64/connect.c $(SDK_LIBC) | ports
+$(OBJ)/connect.o: test/riscos64/connect.c $(SDK_LIBS) | ports
 	@mkdir -p $(OBJ)
 	$(CC) $(CLIENT_CFLAGS) -c -o $@ $<
 
 $(WORK)/simple-shm: $(OBJ)/weston/clients/simple-shm.o $(OBJ)/weston/shared/os-compatibility.o \
-                    $(OBJ)/connect.o $(SDKLIB)/libwayland.a
+                    $(OBJ)/connect.o $(SDKLIB)/libwayland.a $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) $(CONNECT_WRAP) -o $@ $(filter %.o,$^) -lwayland -lffi
 
 $(WORK)/simple-damage: $(OBJ)/weston/clients/simple-damage.o $(OBJ)/weston/shared/os-compatibility.o \
-                       $(OBJ)/connect.o $(SDKLIB)/libwayland.a
+                       $(OBJ)/connect.o $(SDKLIB)/libwayland.a $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) $(CONNECT_WRAP) -o $@ $(filter %.o,$^) -lwayland -lffi -lm
 
 # Our own test clients (test/clients), one file each, on CLib and libwayland.
@@ -132,11 +132,11 @@ STEP5         := wl-viewport wl-fracscale wl-presentation wl-alpha wl-dmabuf wl-
 OUR_CLIENTS   := wl-stress wl-test wl-clip wl-kdedeco wl-fullscreen wl-vdec $(STEP5)
 OWN_CFLAGS    := $(SDK_FLAGS) -MMD -MP -std=gnu11 -O2 -g -D_GNU_SOURCE -Wall -Wextra \
                  -Wno-unused-parameter -Wno-missing-field-initializers -Itest/clients
-$(OBJ)/clients/%.o: test/clients/%.c test/clients/wl-common.h $(SDK_LIBC) | ports
+$(OBJ)/clients/%.o: test/clients/%.c test/clients/wl-common.h $(SDK_LIBS) | ports
 	@mkdir -p $(dir $@)
 	$(CC) $(OWN_CFLAGS) -c -o $@ $<
 
-$(addprefix $(WORK)/,$(OUR_CLIENTS)): $(WORK)/%: $(OBJ)/clients/%.o $(SDKLIB)/libwayland.a
+$(addprefix $(WORK)/,$(OUR_CLIENTS)): $(WORK)/%: $(OBJ)/clients/%.o $(SDKLIB)/libwayland.a $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $< -lwayland -lffi -lm
 
 $(WORK)/%,e1f: $(WORK)/%

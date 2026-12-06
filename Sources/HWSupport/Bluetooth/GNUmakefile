@@ -85,17 +85,17 @@ $(WORK)/Messages: Resources/UK/Messages Resources/UK/CmdHelp
 # by its name (Tools.resgen), with its Templates and sprites made by
 # Desktop.mkres, all in ResourceFS as Apps.!Bluetooth, which is where the
 # Apps icon shows it.
-$(OBJ)/sdk/%.o: Desktop/%.c $(OBJ)/BluetoothHdr.h $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: Desktop/%.c $(OBJ)/BluetoothHdr.h $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -c -o $@ $<
 
-$(WORK)/FrontTask: $(OBJ)/sdk/front.o $(SDK_LIBC)
+$(WORK)/FrontTask: $(OBJ)/sdk/front.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/front.o
 
 $(WORK)/Front,e1f: $(WORK)/FrontTask
 	$(CROSS)strip -o $@ $<
 
-$(WORK)/SetupTask: $(OBJ)/sdk/setup.o $(SDK_LIBC)
+$(WORK)/SetupTask: $(OBJ)/sdk/setup.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/setup.o
 
 $(WORK)/Setup,e1f: $(WORK)/SetupTask

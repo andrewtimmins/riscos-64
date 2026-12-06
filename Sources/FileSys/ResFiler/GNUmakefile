@@ -62,14 +62,14 @@ $(OBJ)/%.o: c/% $(OBJ)/ResFilerHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/%.o: c/% $(OBJ)/ResFilerHdr.h $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: c/% $(OBJ)/ResFilerHdr.h $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
 
 # The task: an ELF program at &8000, entered at the C library's _start.
 TASK_OBJS := $(OBJ)/sdk/resfiler.o
 
-$(WORK)/ResFilerTask: $(TASK_OBJS) $(SDK_LIBC)
+$(WORK)/ResFilerTask: $(TASK_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # Without its debugging information, and typed &E1F by its name, which is

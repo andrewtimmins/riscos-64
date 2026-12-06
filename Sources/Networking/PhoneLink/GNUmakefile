@@ -86,20 +86,20 @@ APP_HDRS  := $(CFG)/h/plugin $(CFG)/h/uipage App/h/devpage App/h/sendpage
 APP_OBJS  := $(OBJ)/sdk/phonelink.o $(OBJ)/sdk/devlayout.o $(OBJ)/sdk/sendwin.o $(OBJ)/sdk/sendlayout.o \
              $(OBJ)/sdk/plugin.o $(OBJ)/sdk/uikit.o $(OBJ)/sdk/uipage.o
 
-$(OBJ)/sdk/%.o: App/c/% h/phonelinkapi $(APP_HDRS) $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: App/c/% h/phonelinkapi $(APP_HDRS) $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(WORK)/inc -x c -c -o $@ $<
-$(OBJ)/sdk/plugin.o: $(CFG)/c/plugin $(APP_HDRS) $(SDK_LIBC) | headers
+$(OBJ)/sdk/plugin.o: $(CFG)/c/plugin $(APP_HDRS) $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
-$(OBJ)/sdk/uikit.o: $(CFG)/c/uikit $(APP_HDRS) $(SDK_LIBC) | headers
+$(OBJ)/sdk/uikit.o: $(CFG)/c/uikit $(APP_HDRS) $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
-$(OBJ)/sdk/uipage.o: $(CFG)/c/uipage $(APP_HDRS) $(SDK_LIBC) | headers
+$(OBJ)/sdk/uipage.o: $(CFG)/c/uipage $(APP_HDRS) $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(WORK)/PhoneLinkTask: $(APP_OBJS) $(SDK_LIBC)
+$(WORK)/PhoneLinkTask: $(APP_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(APP_OBJS)
 
 $(WORK)/PhoneLinkApp,e1f: $(WORK)/PhoneLinkTask

@@ -79,7 +79,7 @@ $(OBJ)/supp-%.o: $(SUPP)/c/% $(wildcard $(SUPP)/h/*) $(OBJ)/WiFiHdr.h | librarie
 	      -DMBEDTLS_USER_CONFIG_FILE='"riscos64_config.h"' -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/%.o: c/% h/known $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: c/% h/known $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
 
@@ -88,7 +88,7 @@ $(OBJ)/sdk/%.o: c/% h/known $(SDK_LIBC) | headers
 # mkapp, its Messages, !Boot and !Run.  The remembered networks are the
 # module's (c.networks, WiFi_Networks); only c.known's administrator test
 # is linked in, so the program and the module decide it the same way.
-$(WORK)/WiFiTask: $(OBJ)/sdk/app.o $(OBJ)/sdk/known.o $(SDK_LIBC)
+$(WORK)/WiFiTask: $(OBJ)/sdk/app.o $(OBJ)/sdk/known.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/app.o $(OBJ)/sdk/known.o
 
 $(WORK)/WiFiApp,e1f: $(WORK)/WiFiTask

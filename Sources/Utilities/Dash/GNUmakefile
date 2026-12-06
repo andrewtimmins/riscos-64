@@ -70,7 +70,7 @@ $(GEN)/token.h $(GEN)/token_vars.h &: $(SRC)/mktokens
 	@mkdir -p $(GEN)
 	cd $(GEN) && TMPDIR=. sh ../../$(SRC)/mktokens
 
-$(GEN)/builtins.def: $(SRC)/builtins.def.in riscos64/config.h $(SDK_LIBC)
+$(GEN)/builtins.def: $(SRC)/builtins.def.in riscos64/config.h $(SDK_LIBS)
 	@mkdir -p $(GEN)
 	$(CC) $(SDK_FLAGS) $(DASH_CPPFLAGS) -E -x c -o $@ $<
 
@@ -94,7 +94,7 @@ $(GEN)/signames.c: $(GEN)/mksignames
 
 GEN_HEADERS := $(GEN)/token.h $(GEN)/token_vars.h $(GEN)/builtins.h $(GEN)/nodes.h $(GEN)/syntax.h
 
-$(OBJ)/dash/%.o: $(SRC)/%.c $(GEN_HEADERS) riscos64/config.h $(SDK_LIBC)
+$(OBJ)/dash/%.o: $(SRC)/%.c $(GEN_HEADERS) riscos64/config.h $(SDK_LIBS)
 	@mkdir -p $(dir $@)
 	$(CC) $(DASH_CFLAGS) $(FLAGS_$*) -c -o $@ $<
 
@@ -104,11 +104,11 @@ $(OBJ)/dash/%.o: $(SRC)/%.c $(GEN_HEADERS) riscos64/config.h $(SDK_LIBC)
 # glibc's.  Only the preprocessor's warnings are left out, and only here.
 FLAGS_expand := -Wp,-w
 
-$(OBJ)/gen/%.o: $(GEN)/%.c $(GEN_HEADERS) riscos64/config.h $(SDK_LIBC)
+$(OBJ)/gen/%.o: $(GEN)/%.c $(GEN_HEADERS) riscos64/config.h $(SDK_LIBS)
 	@mkdir -p $(dir $@)
 	$(CC) $(DASH_CFLAGS) -c -o $@ $<
 
-$(WORK)/dash.elf: $(DASH_OBJS) $(SDK_LIBC)
+$(WORK)/dash.elf: $(DASH_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(DASH_OBJS)
 
 $(WORK)/sh,e1f: $(WORK)/dash.elf
@@ -116,11 +116,11 @@ $(WORK)/sh,e1f: $(WORK)/dash.elf
 
 # shtest: /bin/sh from C (system, popen, posix_spawn, execve), run on the
 # machine by hand; not in the ROM.
-$(OBJ)/sdk/shtest.o: test/shtest.c $(SDK_LIBC)
+$(OBJ)/sdk/shtest.o: test/shtest.c $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -c -o $@ $<
 
-$(WORK)/shtest,e1f: $(OBJ)/sdk/shtest.o $(SDK_LIBC)
+$(WORK)/shtest,e1f: $(OBJ)/sdk/shtest.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $(WORK)/shtest.elf $(OBJ)/sdk/shtest.o
 	$(CROSS)strip -o $@ $(WORK)/shtest.elf
 

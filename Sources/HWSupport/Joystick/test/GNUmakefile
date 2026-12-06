@@ -38,7 +38,7 @@ $(WORK)/joytest: joytest.c ../c/gamepad ../c/evdev ../c/selftest ../h/gamepad ..
 
 evtest: $(WORK)/evtest,ff8
 
-$(WORK)/evtest,ff8: evtest.c $(SDK_LIBC)
+$(WORK)/evtest,ff8: evtest.c $(SDK_LIBS)
 	@mkdir -p $(WORK)
 	$(CC) $(SDK_CFLAGS) -o $(WORK)/evtest.elf evtest.c
 	$(CROSS)strip -o $@ $(WORK)/evtest.elf

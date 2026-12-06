@@ -60,13 +60,13 @@ $(OBJ)/%.o: c/% $(OBJ)/DisplayHdr.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/%.o: c/% $(OBJ)/DisplayHdr.h $(SDK_LIBC)
+$(OBJ)/sdk/%.o: c/% $(OBJ)/DisplayHdr.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(OBJ) -x c -c -o $@ $<
 
 # The Display itself: an ELF program at &8000, entered at the C library's
 # _start.
-$(WORK)/DisplayTask: $(OBJ)/sdk/display.o $(SDK_LIBC)
+$(WORK)/DisplayTask: $(OBJ)/sdk/display.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/display.o
 
 # Without its debugging information, and typed &E1F by its name, which is

@@ -89,7 +89,7 @@ $(OBJ)/helperstart.o: helper/start.s
 	@mkdir -p $(OBJ)
 	$(AS) -o $@ $<
 
-$(RES)/Helper,ffd: $(OBJ)/helperstart.o $(OBJ)/helper.o helper/helper.ld $(SDK_LIBC)
+$(RES)/Helper,ffd: $(OBJ)/helperstart.o $(OBJ)/helper.o helper/helper.ld $(SDK_LIBS)
 	@mkdir -p $(RES)
 	$(LD) -pie --no-dynamic-linker -z max-page-size=4096 -T helper/helper.ld -o $@ \
 	      $(OBJ)/helperstart.o $(OBJ)/helper.o $(SDK_LIBC) $(LIBGCC)

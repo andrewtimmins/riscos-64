@@ -64,7 +64,7 @@ $(OBJ)/%.o: c/% $(OBJ)/TaskWindowHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib.
-$(OBJ)/sdk/%.o: c/% $(OBJ)/TaskWindowHdr.h $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: c/% $(OBJ)/TaskWindowHdr.h $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
 
@@ -74,7 +74,7 @@ $(OBJ)/sdk/%.o: c/% $(OBJ)/TaskWindowHdr.h $(SDK_LIBC) | headers
 TASK_OBJS := $(OBJ)/sdk/taskwin.o $(OBJ)/sdk/window.o $(OBJ)/sdk/term.o $(OBJ)/sdk/vt.o \
              $(OBJ)/sdk/config.o $(OBJ)/sdk/selftest.o
 
-$(WORK)/TaskWindowTask: $(TASK_OBJS) $(SDK_LIBC)
+$(WORK)/TaskWindowTask: $(TASK_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # Without its debugging information, and typed &E1F by its name, which is
@@ -89,7 +89,7 @@ $(WORK)/TaskWindow,e1f: $(WORK)/TaskWindowTask
 # program like the window's own, carried in the same place.
 CLI_OBJS := $(OBJ)/sdk/cli.o
 
-$(WORK)/CLITask: $(CLI_OBJS) $(SDK_LIBC)
+$(WORK)/CLITask: $(CLI_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(CLI_OBJS)
 
 $(WORK)/CLI,e1f: $(WORK)/CLITask

@@ -75,11 +75,11 @@ $(WORK)/SoundControl: $(WORK)/SoundControl.elf | tools
 # Resources), in Apps as !Power is (HWSupport.Portable): a program at
 # &8000 on CLib, its Templates and sprites made by mkapp, carried in
 # ResourceFS as Apps.!Volume and started by *Desktop_Volume.
-$(OBJ)/sdk/%.o: App/c/% $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: App/c/% $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(WORK)/inc -x c -c -o $@ $<
 
-$(WORK)/VolumeTask: $(OBJ)/sdk/volume.o $(SDK_LIBC)
+$(WORK)/VolumeTask: $(OBJ)/sdk/volume.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/volume.o
 
 $(WORK)/VolumeApp,e1f: $(WORK)/VolumeTask

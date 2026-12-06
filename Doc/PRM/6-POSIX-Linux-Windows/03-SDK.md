@@ -81,7 +81,8 @@ after `Tools/mk/aarch64.mk` and uses:
 | `SDK_FLAGS` | `-B$(SDK_DIR)/ -specs=riscos64.specs` |
 | `SDK_CFLAGS` | `SDK_FLAGS -MMD -MP -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow -Wstrict-prototypes -D_GNU_SOURCE -fno-builtin` |
 | `SDK_LDFLAGS` | `SDK_FLAGS` |
-| `SDK_LIBC` | the SDK's `libc.a`, a dependency that builds the SDK if needed |
+| `SDK_LIBS` | the SDK's `libc.a` and `libriscos.a`: every program and object depends on these, so a change in musl or in the RISC OS layer relinks it; builds the SDK if needed |
+| `SDK_LIBC` | the SDK's `libc.a` alone, for a makefile that names it on its own link line |
 
 (`-fno-builtin` so GCC does not second-guess a deliberate truncation into
 a Wimp block's fixed field, `Tools/mk/sdk.mk`.)

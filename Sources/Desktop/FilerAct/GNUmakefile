@@ -63,7 +63,7 @@ $(OBJ)/%.o: c/% $(OBJ)/FilerActHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/%.o: c/% $(OBJ)/FilerActHdr.h $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: c/% $(OBJ)/FilerActHdr.h $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -I$(OBJ)/bininc -x c -c -o $@ $<
 
@@ -80,13 +80,13 @@ $(OBJ)/bininc/bin.h: ../Filer/h/bin
 	@mkdir -p $(OBJ)/bininc
 	cp $< $@
 
-$(OBJ)/sdk/bin.o: ../Filer/c/bin $(OBJ)/bininc/bin.h $(SDK_LIBC) | headers
+$(OBJ)/sdk/bin.o: ../Filer/c/bin $(OBJ)/bininc/bin.h $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(OBJ)/bininc -x c -c -o $@ $<
 
 $(OBJ)/sdk/actionwind.o $(OBJ)/sdk/modern.o: $(OBJ)/bininc/bin.h
 
-$(WORK)/FilerActTask: $(TASK_OBJS) $(SDK_LIBC)
+$(WORK)/FilerActTask: $(TASK_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # Without its debugging information, and typed &E1F by its name, which is

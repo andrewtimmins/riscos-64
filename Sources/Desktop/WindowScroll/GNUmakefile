@@ -67,11 +67,11 @@ $(OBJ)/%.o: c/% $(OBJ)/WindowScrollHdr.h | libraries headers
 # The task: an ELF program at &8000, on CLib: c.task and c.utils.
 TASK_OBJS := $(OBJ)/sdk/task.o $(OBJ)/sdk/utils.o
 
-$(OBJ)/sdk/%.o: c/% $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: c/% $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(WORK)/WindowScrollTask: $(TASK_OBJS) $(SDK_LIBC)
+$(WORK)/WindowScrollTask: $(TASK_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # Without its debugging information, and typed &E1F by its name, which is

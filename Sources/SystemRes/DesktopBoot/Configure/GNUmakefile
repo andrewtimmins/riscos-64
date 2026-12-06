@@ -68,7 +68,7 @@ $(WORK)/inc/when.h: $(SCHEDULER)/h/when
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(OBJ)/when.o: $(SCHEDULER)/c/when $(WORK)/inc/when.h $(SDK_LIBC)
+$(OBJ)/when.o: $(SCHEDULER)/c/when $(WORK)/inc/when.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -102,7 +102,7 @@ $(WORK)/inc/weather.h: $(PINBOARD)/h/weather
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(OBJ)/weather.o: $(PINBOARD)/c/weather $(WORK)/inc/weather.h $(SDK_LIBC)
+$(OBJ)/weather.o: $(PINBOARD)/c/weather $(WORK)/inc/weather.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -122,7 +122,7 @@ $(WORK)/inc/bin.h: $(FILER)/h/bin
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(OBJ)/bin.o: $(FILER)/c/bin $(WORK)/inc/bin.h $(SDK_LIBC)
+$(OBJ)/bin.o: $(FILER)/c/bin $(WORK)/inc/bin.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -190,11 +190,11 @@ $(WORK)/inc/drives.h: ../../../Lib/KernelLib/h/drives
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(OBJ)/drives.o: ../../../Lib/KernelLib/c/drives $(WORK)/inc/drives.h $(SDK_LIBC)
+$(OBJ)/drives.o: ../../../Lib/KernelLib/c/drives $(WORK)/inc/drives.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(OBJ)/shares.o: ../../../Lib/KernelLib/c/shares $(WORK)/inc/shares.h $(SDK_LIBC)
+$(OBJ)/shares.o: ../../../Lib/KernelLib/c/shares $(WORK)/inc/shares.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -236,7 +236,7 @@ $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/pagewords.h $(WORK)/inc/screenf
              $(WORK)/inc/bootcopy.h $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(WORK)/inc/drives.h \
              $(WORK)/inc/winereg.h $(WORK)/inc/kbfiles.h $(WORK)/inc/kbfetch.h $(WORK)/inc/kbflash.h \
              $(WORK)/inc/themefiles.h $(WORK)/inc/archfiles.h $(WORK)/inc/scheduler.h $(WORK)/inc/when.h \
-             $(UI_HEADERS) $(SDK_LIBC)
+             $(UI_HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
@@ -253,7 +253,7 @@ $(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/F
 # A page: its source directory (1), its C file (2) and the name it is
 # published under in RO800Hook.Res.Configure (3).
 define page
-$(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/plugin.o $(EXTRA_$(1)) $(SDK_LIBC)
+$(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/plugin.o $(EXTRA_$(1)) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $$@ $(OBJ)/$(2).o $(OBJ)/plugin.o $(EXTRA_$(1))
 
 $(OUT)/!$(3)/!RunImage,e1f: $(WORK)/$(1).elf $(WORK)/res/$(1)/Templates $(1)/!Run,feb $(1)/Messages
@@ -364,7 +364,7 @@ EXTRA_SoundSetup := $(OBJ)/sndlayout.o $(UI_OBJS)
 $(eval $(call page,SoundSetup,sndsetup,SoundSetup))
 # Configure itself (c.configure), !Configure for !Boot.RO800Hook.Res
 # (Tools.mkboot puts work/App/!Configure there), on the page toolkit.
-$(WORK)/ConfigApp.elf: $(OBJ)/configure.o $(OBJ)/plugin.o $(UI_OBJS) $(SDK_LIBC)
+$(WORK)/ConfigApp.elf: $(OBJ)/configure.o $(OBJ)/plugin.o $(UI_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/configure.o $(OBJ)/plugin.o $(UI_OBJS)
 
 $(WORK)/App/!Configure/!RunImage,e1f: $(WORK)/ConfigApp.elf $(WORK)/res/ConfigApp/Templates ConfigApp/!Run,feb \
@@ -396,7 +396,7 @@ NETPRINTERS := ../../../Networking/NetPrinters
 $(WORK)/inc/netprint.h: $(NETPRINTERS)/h/netprint
 	@mkdir -p $(WORK)/inc
 	cp $< $@
-$(OBJ)/prdefs.o: $(NETPRINTERS)/c/prdefs $(WORK)/inc/netprint.h $(SDK_LIBC)
+$(OBJ)/prdefs.o: $(NETPRINTERS)/c/prdefs $(WORK)/inc/netprint.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 EXTRA_PrntSetup := $(OBJ)/prntlayout.o $(OBJ)/prdefs.o $(UI_OBJS)
@@ -436,7 +436,7 @@ $(eval $(call page,ThemeSetup,themesetup,ThmeSetup))
 # The Bluetooth entry: the ROM program's Messages and sprites, so
 # Configure lists it, and a !Run that starts the ROM's.  (Wi-Fi's entry,
 # !WiFiSetup, went with Doc.Plans.Network 7: Wi-Fi is on the Network page.)
-$(WORK)/OpenApp.elf: $(OBJ)/openapp.o $(SDK_LIBC)
+$(WORK)/OpenApp.elf: $(OBJ)/openapp.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/openapp.o
 
 $(WORK)/stubs: $(WORK)/OpenApp.elf $(TRYBOOT)/$(WORK)/TryBoot BTSetup/!Run,feb \

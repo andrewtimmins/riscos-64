@@ -43,20 +43,20 @@ $(WORK)/inc/printspool.h: $(KLIB)/h/printspool
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(OBJ)/%.o: c/% $(HEADERS) $(SDK_LIBC)
+$(OBJ)/%.o: c/% $(HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(WORK)/inc -x c -c -o $@ $<
-$(OBJ)/plugin.o: $(CFG)/c/plugin $(HEADERS) $(SDK_LIBC)
+$(OBJ)/plugin.o: $(CFG)/c/plugin $(HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
-$(OBJ)/uikit.o: $(CFG)/c/uikit $(HEADERS) $(SDK_LIBC)
+$(OBJ)/uikit.o: $(CFG)/c/uikit $(HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
-$(OBJ)/uipage.o: $(CFG)/c/uipage $(HEADERS) $(SDK_LIBC)
+$(OBJ)/uipage.o: $(CFG)/c/uipage $(HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(WORK)/Printers.elf: $(OBJS) $(SDK_LIBC)
+$(WORK)/Printers.elf: $(OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJS)
 
 $(APP)/!RunImage,e1f: $(WORK)/Printers.elf

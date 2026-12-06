@@ -79,9 +79,14 @@ $(WORK)/PrintSpool: $(WORK)/PrintSpool.elf | tools
 PRINTERS := ../../Desktop/Printers
 PAPP     := $(PRINTERS)/work/!Printers
 
-$(PAPP)/!RunImage,e1f $(PAPP)/Templates,fec $(PAPP)/Messages,fff $(PAPP)/!Sprites,ff9 \
-$(PAPP)/!Boot,feb $(PAPP)/!Run,feb $(PAPP)/!Help,fff &: FORCE
+# One make there, for !RunImage, and the other files after it; not a
+# grouped target (&:), which GNU make 4.3 counts as changed whenever its
+# recipe runs: that rebuilt the resources and relinked the module on
+# every make.  Each file's own time decides.
+$(PAPP)/!RunImage,e1f: FORCE
 	@$(MAKE) -s -C $(PRINTERS)
+$(PAPP)/Templates,fec $(PAPP)/Messages,fff $(PAPP)/!Sprites,ff9 \
+$(PAPP)/!Boot,feb $(PAPP)/!Run,feb $(PAPP)/!Help,fff: $(PAPP)/!RunImage,e1f ;
 
 RES_NAME  := PrintSpool
 RES_FILES :=

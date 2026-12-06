@@ -72,11 +72,11 @@ $(OBJ)/%.o: c/% $(OBJ)/FreeHdr.h | libraries headers
 TASK_OBJS := $(OBJ)/sdk/startloop.o $(OBJ)/sdk/messages.o $(OBJ)/sdk/tail.o \
              $(OBJ)/sdk/worker.o
 
-$(OBJ)/sdk/%.o: c/% $(OBJ)/FreeHdr.h $(SDK_LIBC) | headers
+$(OBJ)/sdk/%.o: c/% $(OBJ)/FreeHdr.h $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
 
-$(WORK)/FreeTask: $(TASK_OBJS) $(SDK_LIBC)
+$(WORK)/FreeTask: $(TASK_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
 
 # Without its debugging information, and typed &E1F by its name, which is
