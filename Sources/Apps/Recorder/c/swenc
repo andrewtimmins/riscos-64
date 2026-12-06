@@ -52,11 +52,17 @@ typedef struct {
   int16_t x, y;                            /* quarter samples */
 } mv_t;
 
+/* Slices a picture at most: one on the caller's thread and one on each
+ * worker.  Four keeps the RK3399's two A72s and some of its A53s busy,
+ * and all four of the Pi's cores; each slice has 8 rows at least. */
+#define SLICES 4u
+
 typedef struct {
   mv_t    mv;
   int8_t  ref;                             /* 0, or -1 for an intra macroblock */
   uint8_t nz[16];                          /* luma 4x4 blocks' TotalCoeff, raster */
   uint8_t nzc[2][4];                       /* chroma AC blocks', raster */
+  bool    same;                            /* unchanged, and so not coded, in the last frame */
 } mbinfo_t;
 
 struct swenc {
@@ -73,16 +79,36 @@ struct swenc {
   int       steps;                         /* diamond steps at most: the search's cost */
   size_t    target;                        /* bytes a frame, 0 for no limit */
   mv_t      global;                        /* the last frame's commonest motion */
-  /* Two slices a picture where there are rows enough, the second coded on
-   * a thread of its own (the RK3399's second core): a slice predicts
-   * nothing from another, so the two are independent (H.264 7.4.3). */
+  /* Up to SLICES slices a picture where there are rows enough, every one
+   * but the first coded on a thread of its own (the other cores): a slice
+   * predicts nothing from another, so they are independent (H.264
+   * 7.4.3). */
   unsigned  slices;
-  uint32_t  slice_row[3];                  /* slice k is rows slice_row[k] to slice_row[k + 1] - 1 */
+  uint32_t  slice_row[SLICES + 1];         /* slice k is rows slice_row[k] to slice_row[k + 1] - 1 */
   uint8_t  *slice_of;                      /* each row's slice */
-  uint8_t  *sbuf[2];                       /* each slice's RBSP */
-  size_t    sbuf_size[2];
-  struct slice_job *job;                   /* the worker's, when there is one */
+  uint8_t  *sbuf[SLICES];                  /* each slice's RBSP */
+  size_t    sbuf_size[SLICES];
+  struct slice_job *job[SLICES];           /* slice k's worker (k >= 1), when there is one */
+  uint8_t  *chg;                           /* each macroblock's changed(), a row at a time (row_changed) */
+  uint64_t  slice_us[SLICES];              /* each slice's time, all frames (swenc_timing) */
+  uint64_t  wait_us;                       /* the caller's wait for the workers */
 };
+
+#include <time.h>
+static uint64_t us_now(void)
+{
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+
+void swenc_timing(const swenc_t *e, unsigned *slices, uint64_t *slice_us, uint64_t *wait_us)
+{
+  *slices = e->slices;
+  for (unsigned k = 0; k < SLICES; k++)
+    slice_us[k] = e->slice_us[k];
+  *wait_us = e->wait_us;
+}
 
 /* Whether row my - 1 is in row my's slice: what is above is available
  * to predict from (6.4.10: an address in another slice is not). */
@@ -418,8 +444,8 @@ static void scale4(const int *level, int *d, int qp, bool have_dc, int dc)
 
 /* --- the session ------------------------------------------------------------------- */
 
-static void worker_start(swenc_t *e);
-static void worker_stop(swenc_t *e);
+static void worker_start(swenc_t *e, unsigned k);
+static void worker_stop(swenc_t *e, unsigned k);
 
 swenc_t *swenc_open(uint32_t width, uint32_t height, bool xrgb, uint32_t gop)
 {
@@ -442,12 +468,15 @@ swenc_t *swenc_open(uint32_t width, uint32_t height, bool xrgb, uint32_t gop)
   e->rbsp_size = 1024u;                   /* the SPS and PPS's */
   e->last = malloc(frame);
   e->rbsp = malloc(e->rbsp_size);
-  /* Two slices of about half the rows each, where there are 8 rows or
-   * more; one otherwise. */
-  e->slices = e->mbh >= 8 ? 2u : 1u;
-  e->slice_row[0] = 0;
-  e->slice_row[1] = e->slices == 2 ? e->mbh / 2 : e->mbh;
-  e->slice_row[2] = e->mbh;
+  /* As many slices as there are 8 rows, up to SLICES, of about the same
+   * number of rows each. */
+  e->slices = e->mbh / 8u;
+  if (e->slices < 1)
+    e->slices = 1;
+  if (e->slices > SLICES)
+    e->slices = SLICES;
+  for (unsigned k = 0; k <= e->slices; k++)
+    e->slice_row[k] = e->mbh * k / e->slices;
   e->slice_of = malloc(e->mbh);
   if (e->slice_of == NULL)
     goto fail;
@@ -459,6 +488,9 @@ swenc_t *swenc_open(uint32_t width, uint32_t height, bool xrgb, uint32_t gop)
       goto fail;
   }
   e->mb = calloc((size_t)e->mbw * e->mbh, sizeof *e->mb);
+  e->chg = malloc((size_t)e->mbw * e->mbh);
+  if (e->chg == NULL)
+    goto fail;
   for (int i = 0; i < 3; i++) {
     e->ref[i] = malloc(i == 0 ? luma : luma / 4);
     e->cur[i] = malloc(i == 0 ? luma : luma / 4);
@@ -468,8 +500,8 @@ swenc_t *swenc_open(uint32_t width, uint32_t height, bool xrgb, uint32_t gop)
   if (e->last == NULL || e->rbsp == NULL || e->mb == NULL)
     goto fail;
   swenc_quality(e, 1, 0, 0);
-  if (e->slices > 1)
-    worker_start(e);                       /* without one the second slice is coded after the first */
+  for (unsigned k = 1; k < e->slices; k++)
+    worker_start(e, k);                    /* without one a slice is coded after the others */
   return e;
 fail:
   swenc_close(e);
@@ -493,13 +525,15 @@ void swenc_close(swenc_t *e)
 {
   if (e == NULL)
     return;
-  worker_stop(e);
+  for (unsigned k = 1; k < SLICES; k++)
+    worker_stop(e, k);
   free(e->last);
   free(e->rbsp);
   free(e->mb);
+  free(e->chg);
   free(e->slice_of);
-  free(e->sbuf[0]);
-  free(e->sbuf[1]);
+  for (unsigned k = 0; k < SLICES; k++)
+    free(e->sbuf[k]);
   for (int i = 0; i < 3; i++) {
     free(e->ref[i]);
     free(e->cur[i]);
@@ -510,7 +544,9 @@ void swenc_close(swenc_t *e)
 size_t swenc_max_bytes(const swenc_t *e)
 {
   /* The worst case of emulation prevention is one byte in three. */
-  size_t n = e->rbsp_size + e->sbuf_size[0] + e->sbuf_size[1];
+  size_t n = e->rbsp_size;
+  for (unsigned k = 0; k < e->slices; k++)
+    n += e->sbuf_size[k];
   return n + n / 2u + 128u;
 }
 
@@ -667,11 +703,73 @@ static bool changed(const swenc_t *e, uint32_t mx, uint32_t my)
 {
   uint32_t x0 = mx * 16, y0 = my * 16;
   uint32_t n = (x0 + 16 <= e->w ? 16 : e->w - x0) * 4u, rows = y0 + 16 <= e->h ? 16 : e->h - y0;
+#ifdef __ARM_NEON
+  /* A whole macroblock: sixty-four bytes a row, four rows a turn, one
+   * test a turn.  Most of a screen is unchanged, so every byte of every
+   * macroblock is read here each frame: memcmp's call and set-up for
+   * every row cost more than the compare (RK3399, 06/12/2026). */
+  if (n == 64 && rows == 16) {
+    const uint8_t *a = e->src + (size_t)y0 * e->stride + x0 * 4u, *b = e->last + ((size_t)y0 * e->w + x0) * 4u;
+    size_t         bs = (size_t)e->w * 4u;
+    for (uint32_t j = 0; j < 16; j += 4) {
+      uint8x16_t d = vdupq_n_u8(0);
+      for (uint32_t k = 0; k < 4; k++) {
+        const uint8_t *p = a + (size_t)(j + k) * e->stride, *q = b + (size_t)(j + k) * bs;
+        d = vorrq_u8(d, veorq_u8(vld1q_u8(p), vld1q_u8(q)));
+        d = vorrq_u8(d, veorq_u8(vld1q_u8(p + 16), vld1q_u8(q + 16)));
+        d = vorrq_u8(d, veorq_u8(vld1q_u8(p + 32), vld1q_u8(q + 32)));
+        d = vorrq_u8(d, veorq_u8(vld1q_u8(p + 48), vld1q_u8(q + 48)));
+      }
+      if (vmaxvq_u8(d) != 0)
+        return true;
+    }
+    return false;
+  }
+#endif
   for (uint32_t j = 0; j < rows; j++)
     if (memcmp(e->src + (size_t)(y0 + j) * e->stride + x0 * 4u, e->last + ((size_t)(y0 + j) * e->w + x0) * 4u,
                n) != 0)
       return true;
   return false;
+}
+
+/* changed() for every macroblock of row my, into e->chg: the sixteen
+ * lines read one after another from end to end, which the cores'
+ * prefetchers follow, where a macroblock at a time reads sixteen lines
+ * sixty-four bytes each and waits for memory at every one (on the RK3399
+ * a quarter of a still 1920 by 1080 picture took 8 to 14 ms that way,
+ * 06/12/2026). */
+static void row_changed(swenc_t *e, uint32_t my)
+{
+  uint8_t *flags = e->chg + (size_t)my * e->mbw;
+#ifdef __ARM_NEON
+  uint32_t full = e->w / 16u;              /* macroblocks wholly inside, across */
+  if (my * 16 + 16 <= e->h && full > 0) {
+    size_t     bs = (size_t)e->w * 4u;
+    uint8x16_t acc[256];                   /* one a macroblock: 4096 pixels across at most */
+    if (full <= 256) {
+      for (uint32_t mx = 0; mx < full; mx++)
+        acc[mx] = vdupq_n_u8(0);
+      for (uint32_t j = 0; j < 16; j++) {
+        const uint8_t *p = e->src + (size_t)(my * 16 + j) * e->stride, *q = e->last + (size_t)(my * 16 + j) * bs;
+        for (uint32_t mx = 0; mx < full; mx++, p += 64, q += 64) {
+          uint8x16_t d = veorq_u8(vld1q_u8(p), vld1q_u8(q));
+          d = vorrq_u8(d, veorq_u8(vld1q_u8(p + 16), vld1q_u8(q + 16)));
+          d = vorrq_u8(d, veorq_u8(vld1q_u8(p + 32), vld1q_u8(q + 32)));
+          d = vorrq_u8(d, veorq_u8(vld1q_u8(p + 48), vld1q_u8(q + 48)));
+          acc[mx] = vorrq_u8(acc[mx], d);
+        }
+      }
+      for (uint32_t mx = 0; mx < full; mx++)
+        flags[mx] = vmaxvq_u8(acc[mx]) != 0;
+      for (uint32_t mx = full; mx < e->mbw; mx++)
+        flags[mx] = changed(e, mx, my);
+      return;
+    }
+  }
+#endif
+  for (uint32_t mx = 0; mx < e->mbw; mx++)
+    flags[mx] = changed(e, mx, my);
 }
 
 static void keep(swenc_t *e, uint32_t mx, uint32_t my)
@@ -1230,7 +1328,15 @@ typedef struct {
   bits_t   b[1];
 } slice_t;
 
+static void encode_slice_in(slice_t *sl);
 static void encode_slice(slice_t *sl)
+{
+  uint64_t t = us_now();
+  encode_slice_in(sl);
+  sl->e->slice_us[sl->row0 == 0 ? 0 : sl->e->slice_of[sl->row0]] += us_now() - t;
+}
+
+static void encode_slice_in(slice_t *sl)
 {
   swenc_t *e = sl->e;
   bits_t  *b = sl->b;
@@ -1255,7 +1361,9 @@ static void encode_slice(slice_t *sl)
   put_ue(b, 1);                            /* disable_deblocking_filter_idc */
   sl->skip = 0;
   sl->scans = 0;
-  for (uint32_t my = sl->row0; my < sl->row1; my++)
+  for (uint32_t my = sl->row0; my < sl->row1; my++) {
+    if (!sl->idr)
+      row_changed(e, my);
     for (uint32_t mx = 0; mx < e->mbw; mx++) {
       mbinfo_t *m = &e->mb[my * e->mbw + mx];
       mv_t      pskip, mvp, best;
@@ -1264,18 +1372,23 @@ static void encode_slice(slice_t *sl)
       res_t     r;
 
       if (sl->idr) {
+        m->same = false;
         source(e, mx, my, sy, su, sv);
         put_intra(b, e, mx, my, false, sy, su, sv);
         keep(e, mx, my);
         continue;
       }
       mvp = mv_pred(e, (int)mx, (int)my, &pskip);
-      moved = changed(e, mx, my);
+      moved = e->chg[my * e->mbw + mx] != 0;
       if (!moved) {
         /* The same pixels: what the decoder has stays, as P_Skip if its
          * predicted motion is none, else P 16x16 with motion 0 and no
-         * residual. */
-        {
+         * residual.  Its decoded pixels are copied from the reference
+         * into this picture, unless it was the same in the last frame
+         * too: then the reference's are a copy of the picture before it,
+         * which is the one this picture is being made in (the two are
+         * swapped each frame), and are there already. */
+        if (!m->same) {
           size_t W = e->pw;
           for (int j = 0; j < 16; j++)
             memcpy(e->cur[0] + (my * 16 + j) * W + mx * 16, e->ref[0] + (my * 16 + j) * W + mx * 16, 16);
@@ -1287,6 +1400,7 @@ static void encode_slice(slice_t *sl)
         memset(m->nzc, 0, sizeof m->nzc);
         m->ref = 0;
         m->mv = (mv_t){ 0, 0 };
+        m->same = true;
         if (pskip.x == 0 && pskip.y == 0) {
           sl->skip++;
           continue;
@@ -1299,6 +1413,7 @@ static void encode_slice(slice_t *sl)
         put_ue(b, inter_cbp_code[0]);
         continue;
       }
+      m->same = false;
       source(e, mx, my, sy, su, sv);
       /* The motion: the candidates, then a diamond about the best. */
       {
@@ -1391,6 +1506,7 @@ static void encode_slice(slice_t *sl)
         put_se(b, 0);                     /* mb_qp_delta */
       put_residual(b, e, (int)mx, (int)my, m, &r, false);
     }
+  }
   if (sl->skip > 0)
     put_ue(b, sl->skip);
   trailing(b);
@@ -1456,7 +1572,7 @@ static void worker_entry(void *arg) { worker_loop(arg); }
 static void *worker_entry(void *arg) { worker_loop(arg); return NULL; }
 #endif
 
-static void worker_start(swenc_t *e)
+static void worker_start(swenc_t *e, unsigned k)
 {
   struct slice_job *j = calloc(1, sizeof *j);
 
@@ -1478,12 +1594,12 @@ static void worker_start(swenc_t *e)
     free(j);
     return;
   }
-  e->job = j;
+  e->job[k] = j;
 }
 
-static void worker_stop(swenc_t *e)
+static void worker_stop(swenc_t *e, unsigned k)
 {
-  struct slice_job *j = e->job;
+  struct slice_job *j = e->job[k];
 
   if (j == NULL)
     return;
@@ -1497,7 +1613,7 @@ static void worker_stop(swenc_t *e)
   (void)pthread_join(j->t, NULL);
 #endif
   free(j);
-  e->job = NULL;
+  e->job[k] = NULL;
 }
 
 size_t swenc_frame(swenc_t *e, const uint8_t *src, uint32_t stride, bool force_key, uint8_t *out,
@@ -1506,7 +1622,7 @@ size_t swenc_frame(swenc_t *e, const uint8_t *src, uint32_t stride, bool force_k
   size_t   at = 0, n = 0;
   bool     idr = force_key || !e->have_last || e->n % e->gop == 0;
   mv_t     global = idr ? (mv_t){ 0, 0 } : commonest(e);
-  slice_t  sl[2];
+  slice_t  sl[SLICES];
 
   e->src = src;
   e->stride = stride;
@@ -1521,19 +1637,26 @@ size_t swenc_frame(swenc_t *e, const uint8_t *src, uint32_t stride, bool force_k
                        .global = global };
     sl[k].b[0] = (bits_t){ e->sbuf[k], e->sbuf[k] + e->sbuf_size[k], 0, 0, false };
   }
-  if (e->slices > 1 && e->job != NULL) {
-    lock(&e->job->m);
-    e->job->work = &sl[1];
-    wake(&e->job->c);
-    unlock(&e->job->m);
-    encode_slice(&sl[0]);
-    lock(&e->job->m);
-    while (e->job->work != NULL)
-      wait_on(&e->job->c, &e->job->m);
-    unlock(&e->job->m);
-  } else
-    for (unsigned k = 0; k < e->slices; k++)
+  for (unsigned k = 1; k < e->slices; k++)
+    if (e->job[k] != NULL) {
+      lock(&e->job[k]->m);
+      e->job[k]->work = &sl[k];
+      wake(&e->job[k]->c);
+      unlock(&e->job[k]->m);
+    }
+  encode_slice(&sl[0]);
+  for (unsigned k = 1; k < e->slices; k++)
+    if (e->job[k] == NULL)
       encode_slice(&sl[k]);
+  uint64_t t0 = us_now();
+  for (unsigned k = 1; k < e->slices; k++)
+    if (e->job[k] != NULL) {
+      lock(&e->job[k]->m);
+      while (e->job[k]->work != NULL)
+        wait_on(&e->job[k]->c, &e->job[k]->m);
+      unlock(&e->job[k]->m);
+    }
+  e->wait_us += us_now() - t0;
   for (unsigned k = 0; k < e->slices; k++) {
     size_t m;
     if (sl[k].b->over || (m = nal(out + at + n, out_size - at - n, 3, idr ? 5 : 1, e->sbuf[k],
