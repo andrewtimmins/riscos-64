@@ -30,14 +30,15 @@ MBED_OBJ := $(patsubst $(MBED)/library/%.c,$(WORK)/mbed/%.o,$(MBED_SRC))
 
 .PHONY: all test shots clean
 
-all: $(WORK)/mirrortest $(WORK)/qrtest $(WORK)/connflow
+all: $(WORK)/mirrortest $(WORK)/qrtest $(WORK)/connflow $(WORK)/phonestest
 
 # qrcheck: c.qrcode module for module against python3-qrcode at every
 # mask, and read back by libzbar (Debian's libzbar0).
-test: $(WORK)/mirrortest $(WORK)/qrtest $(WORK)/connflow
+test: $(WORK)/mirrortest $(WORK)/qrtest $(WORK)/connflow $(WORK)/phonestest
 	./$(WORK)/mirrortest unit
 	python3 -I qrcheck $(WORK)/qrtest
 	./$(WORK)/connflow
+	./$(WORK)/phonestest
 
 $(WORK)/qrtest: c/qrtest.c ../c/qrcode ../h/qrcode | $(WORK)/inc/.made
 	$(HOSTCC) $(CFLAGS) -o $@ c/qrtest.c -x c ../c/qrcode
@@ -56,6 +57,15 @@ $(WORK)/connflow: c/connflow.c ../c/connect ../h/connect ../c/qrcode ../h/qrcode
 	@mkdir -p $(WORK)/sdkinc
 	for h in kernel swis swinums swinums_os; do ln -sf $(abspath $(SDKINC))/$$h.h $(WORK)/sdkinc/$$h.h; done
 	$(HOSTCC) $(CFLAGS) -pthread -Istub -I$(WORK)/sdkinc -o $@ c/connflow.c -x c ../c/qrcode -x c $(CFG)/c/uikit
+
+# phonestest: the ADB module's phones remembered (c.adbfind), OS_File
+# answered from a directory here: what a connect writes is what is read
+# after a reboot.
+$(WORK)/phonestest: c/phonestest.c $(ADB)/c/adbfind $(ADB)/c/adbmdns $(ADB)/h/adbmod $(ADB)/h/adbmdns | $(WORK)/inc/.made
+	@mkdir -p $(WORK)/sdkinc
+	for h in kernel swis swinums swinums_os; do ln -sf $(abspath $(SDKINC))/$$h.h $(WORK)/sdkinc/$$h.h; done
+	ln -sf $(abspath $(ADB)/h/adbmod) $(WORK)/sdkinc/adbmod.h
+	$(HOSTCC) $(CFLAGS) -I$(WORK)/sdkinc -o $@ c/phonestest.c -x c $(ADB)/c/adbmdns
 
 shots: $(WORK)/connshots
 	@mkdir -p $(WORK)/shots
