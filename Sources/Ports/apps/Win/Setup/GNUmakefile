@@ -14,8 +14,10 @@
 #
 # !Win.Setup: the first-run window (c.winsetup, Doc.Plans.WindowsSubsystem
 # 8.3), on the Configure pages' c.plugin, and bin/rostool (types the
-# ",xxx" names winapps writes): work/Setup/ and work/rostool, which mkwin
-# copies into !Win.
+# ",xxx" names winapps writes) and bin/wintheme (the desktop's look in a
+# Wine prefix's registry: c.wintheme, c.winpaper, Doc.Plans.WindowsSubsystem
+# 7.12): work/Setup/, work/rostool and work/wintheme, which mkwin copies
+# into !Win.
 
 include ../../../../../Tools/mk/aarch64.mk
 include ../../../../../Tools/mk/sdk.mk
@@ -25,7 +27,7 @@ OBJ  := $(WORK)/o
 CFG  := ../../../../SystemRes/DesktopBoot/Configure
 
 .PHONY: all clean
-all: $(WORK)/Setup/winsetup $(WORK)/Setup/Templates $(WORK)/Setup/Messages $(WORK)/rostool
+all: $(WORK)/Setup/winsetup $(WORK)/Setup/Templates $(WORK)/Setup/Messages $(WORK)/rostool $(WORK)/wintheme
 
 $(WORK)/inc/plugin.h: $(CFG)/h/plugin
 	@mkdir -p $(WORK)/inc
@@ -41,6 +43,30 @@ $(OBJ)/winsetup.o: c/winsetup $(WORK)/inc/plugin.h $(SDK_LIBS)
 $(OBJ)/plugin.o: $(CFG)/c/plugin $(WORK)/inc/plugin.h $(WORK)/inc/uipage.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+
+$(WORK)/inc/winpaper.h: h/winpaper
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+$(WORK)/inc/winereg.h: $(CFG)/h/winereg
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/wintheme.o: c/wintheme $(WORK)/inc/winpaper.h $(WORK)/inc/winereg.h $(SDK_LIBS)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+
+$(OBJ)/winpaper.o: c/winpaper $(WORK)/inc/winpaper.h $(SDK_LIBS)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+
+$(OBJ)/winereg.o: $(CFG)/c/winereg $(WORK)/inc/winereg.h $(SDK_LIBS)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+
+$(WORK)/wintheme: $(OBJ)/wintheme.o $(OBJ)/winpaper.o $(OBJ)/winereg.o $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $@.elf $(OBJ)/wintheme.o $(OBJ)/winpaper.o $(OBJ)/winereg.o
+	$(CROSS)strip -o $@ $@.elf
+	rm -f $@.elf
 
 $(OBJ)/rostool.o: ../../AppStore/rostool.c $(SDK_LIBS)
 	@mkdir -p $(OBJ)

@@ -15,8 +15,9 @@ all: work/hello.exe work/winhello.exe work/wintone.exe
 WS  := ../../../../Windows/WindowsSubsystem
 CFG := ../../../../SystemRes/DesktopBoot/Configure
 .PHONY: hosttest
-hosttest: work/hosttest
+hosttest: work/hosttest work/papertest
 	work/hosttest
+	work/papertest
 	python3 -I test_win.py $(DL)
 
 work/hosttest: c/hosttest $(WS)/c/types $(WS)/h/types $(CFG)/c/winereg $(CFG)/h/winereg
@@ -25,6 +26,11 @@ work/hosttest: c/hosttest $(WS)/c/types $(WS)/h/types $(CFG)/c/winereg $(CFG)/h/
 	cp $(CFG)/h/winereg work/inc/winereg.h
 	cc -std=c11 -O1 -Wall -Wextra -Werror -Istub -Iwork/inc -o $@ \
 	  -x c c/hosttest -x c $(WS)/c/types -x c $(CFG)/c/winereg
+
+work/papertest: c/papertest ../Setup/c/winpaper ../Setup/h/winpaper
+	@mkdir -p work/inc
+	cp ../Setup/h/winpaper work/inc/winpaper.h
+	cc -std=c11 -O1 -Wall -Wextra -Werror -D_GNU_SOURCE -Iwork/inc -o $@ -x c c/papertest -x c ../Setup/c/winpaper
 
 work/hello.exe: hello.c
 	@mkdir -p work
