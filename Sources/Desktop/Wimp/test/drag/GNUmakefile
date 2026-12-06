@@ -41,7 +41,7 @@ all: work/dragtest work/cornertest work/icontexttest work/desktest work/closedow
 
 work/inc:
 	@mkdir -p work/inc
-	@for h in wimp buffers planes effects surface; do ln -sf "$$(cd ../.. && pwd)/h/$$h" work/inc/$$h.h; done
+	@for h in wimp buffers planes effects surface motion; do ln -sf "$$(cd ../.. && pwd)/h/$$h" work/inc/$$h.h; done
 	@ln -sf "$$(cd ../../../../Lib/KernelLib && pwd)/h/kernel" work/inc/kernel.h
 
 # c.window as the module has it, its own warnings not this test's.

@@ -199,8 +199,22 @@ int main(void)
              "X WimpTheme -Modern -Light -Accent &2A6FDB -Palette "
              "BootResources:!ThemeDefs.Themes.Modern.Palette -Buttons RISCOS -NoArrows\n"
              "X WimpTheme -Icons BootResources:!ThemeDefs.Themes.Modern.Icons\n"
-             "X WimpTheme -Translucent\n", a);
+             "X WimpTheme -Translucent\n"
+             "X WimpMotion Reduce Off Corner On\n", a);
     same_text(text, want, "Modern Light Blue: the file");
+  }
+  {
+    /* Motion's line read back (Reduce motion on, the corner off). */
+    theme_choice_t mc = c, mr;
+    char           mt[2400];
+
+    mc.reduce_motion = true;
+    mc.hot_corner = false;
+    themefiles_setup(mt, sizeof mt, &mc, args, NULL, &font);
+    themefiles_defaults(&mr);
+    check(strstr(mt, "X WimpMotion Reduce On Corner Off\n") != NULL &&
+            themefiles_read(mt, &mr, NULL, 0, NULL) && mr.reduce_motion && !mr.hot_corner,
+          "Modern: Reduce motion and the hot corner written and read back");
   }
   themefiles_defaults(&r);
   check(themefiles_read(text, &r, wvf_args, sizeof wvf_args, &rf) && r.modern && !r.dark &&
