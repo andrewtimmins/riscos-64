@@ -26,7 +26,12 @@
  *     newest first (the page cache's list, freed by rm), timed on the
  *     heap alone (it grows as the square of the count) and as the system
  *     heap now does it;
- *   - a million claims and frees of mixed sizes, with the slowest one. */
+ *   - a million claims and frees of mixed sizes, with the slowest one;
+ *   - a program's heap whose descriptor is 16 bytes before a page it has
+ *     not touched, its last byte pages further on: OS_Heap 0 pages in
+ *     what heap_init looks at and succeeds (06/12/2026, !PhoneLink's
+ *     "Templates: failed": the entry paged in 16 bytes, heap_init looked
+ *     at 24, and the page after was never brought in). */
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -36,7 +41,10 @@
 #include <time.h>
 
 #include "heap.h"
+#include "hostpages.h"
 #include "slab.h"
+#include "swi.h"
+#include "swihandlers.h"
 
 static unsigned failures, checks;
 
@@ -319,8 +327,56 @@ static void test_million(void)
   check(worst < 0.002, "none of them over 2 ms");
 }
 
+/* --- A program's descriptor at a page's edge ------------------------------ */
+
+host_pages_t *host_pages;
+
+static _Alignas(4096) uint8_t prog_memory[4 * 4096];
+
+/* OS_Heap from a program (EL0) with the registers given; its error. */
+static const os_error_t *program_heap(uint64_t reason, uint8_t *hpd, uint64_t r2, uint64_t r3)
+{
+  uint64_t          r[10] = { reason, (uint64_t)(uintptr_t)hpd, r2, r3 };
+  exception_frame_t frame = { 0, 0 };     /* SPSR EL0t */
+  swi_t             s = { &frame, r };
+
+  return swi_heap(&s);
+}
+
+static void test_descriptor_at_page_edge(void)
+{
+  host_pages_t pages;
+  uint8_t     *hpd = prog_memory + 4096 - 16;
+  uint64_t     largest = 0;
+
+  memset(&pages, 0, sizeof pages);
+  pages.base = (uintptr_t)prog_memory;
+  pages.pages = 4;
+  host_pages = &pages;
+  /* 16 bytes of page 0, page 1 untouched, the last byte in page 3. */
+  check(program_heap(0, hpd, 0, 3 * 4096) == NULL,
+        "OS_Heap 0 with the descriptor 16 bytes before an untouched page");
+  check(pages.in[1], "the page after the descriptor was brought in");
+  check(!pages.in[2], "and no page between it and the last byte");
+  {
+    uint64_t          r[10] = { 1, (uint64_t)(uintptr_t)hpd, 0, 0 };
+    exception_frame_t frame = { 0, 0 };
+    swi_t             s = { &frame, r };
+
+    check(swi_heap(&s) == NULL, "OS_Heap 1 on it");
+    largest = r[2];
+  }
+  check(largest >= 2 * 4096, "the heap describes itself as the size given");
+  /* Outside what the program has: refused, as before. */
+  memset(&pages.in, 0, sizeof pages.in);
+  check(program_heap(0, prog_memory + 4 * 4096 - 16, 0, 64) != NULL,
+        "OS_Heap 0 with the descriptor running off the program's memory is refused");
+  host_pages = NULL;
+}
+
 int main(void)
 {
+  test_descriptor_at_page_edge();
   test_classes();
   test_refusals();
   test_churn();
