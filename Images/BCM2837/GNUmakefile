@@ -136,6 +136,9 @@ PINBOARD := ../../Sources/Desktop/Pinboard
 # with the desktop, and 5.30's Mouse configure page looks for it.
 WINDOWSCROLL := ../../Sources/Desktop/WindowScroll
 DISPLAY  := ../../Sources/Video/UserI/Display
+# ColourPicker: the colour picker dialogue on 5.30's interface (the Theme
+# page's custom accent, the Toolbox's ColourDbox).
+PICKER   := ../../Sources/Video/UserI/Picker
 # Notify (Doc.Plans.Notifications): the desktop's notifications, quick
 # settings and the volume display.
 NOTIFY   := ../../Sources/Desktop/Notify
@@ -286,7 +289,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DRAGANOBJ)/$(WORK)/DragAnObject $(TASKWIN)/$(WORK)/TaskWindow \
             $(FILER)/$(WORK)/Filer $(FILERSWIS)/$(WORK)/FilerSWIs $(FILEINDEX)/$(WORK)/FileIndex $(FILERACT)/$(WORK)/FilerAct $(RESFILER)/$(WORK)/ResFiler \
             $(SWITCHER)/$(WORK)/Switcher \
-            $(PINBOARD)/$(WORK)/Pinboard $(WINDOWSCROLL)/$(WORK)/WindowScroll $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display \
+            $(PINBOARD)/$(WORK)/Pinboard $(WINDOWSCROLL)/$(WORK)/WindowScroll $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display $(PICKER)/$(WORK)/ColourPicker \
             $(NOTIFY)/$(WORK)/Notify $(DESKTOP)/$(WORK)/Desktop \
             $(DEMO)/$(WORK)/WimpDemo $(WAYLAND)/$(WORK)/WaylandServer \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB $(DISPLAYLINK)/$(WORK)/DisplayLink $(CAMERA)/$(WORK)/Camera \
@@ -355,6 +358,7 @@ components:
 	@$(MAKE) -s -C $(WINDOWSCROLL)
 	@$(MAKE) -s -C $(SHELLCLI)
 	@$(MAKE) -s -C $(DISPLAY)
+	@$(MAKE) -s -C $(PICKER)
 	@$(MAKE) -s -C $(NOTIFY)
 	@$(MAKE) -s -C $(DESKTOP)
 	@$(MAKE) -s -C $(DEMO)
