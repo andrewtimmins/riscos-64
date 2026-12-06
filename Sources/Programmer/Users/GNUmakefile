@@ -70,8 +70,33 @@ $(WORK)/Users: $(WORK)/Users.elf | tools
 
 # The log-in window (c.login): a program on CLib (Tools.mk.sdk/mk), carried
 # in ResourceFS as the Filer carries its own, with its Templates (mklogin).
-$(WORK)/LoginTask: $(OBJ)/sdk/login.o $(SDK_LIBS)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/login.o
+$(WORK)/LoginTask: $(OBJ)/sdk/login.o $(OBJ)/sdk/paper.o $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/login.o $(OBJ)/sdk/paper.o
+
+# First-run setup (c.firstrun), carried the same way: Paper drawing
+# (c.paper) shared with the log-in window, the Theme page's file writer
+# (Configure c.themefiles) and !Mirror's QR code (Apps.Mirror c.qrcode).
+CONFIGURE := ../../SystemRes/DesktopBoot/Configure
+MIRROR    := ../../Apps/Mirror
+$(OBJ)/sdk/themefiles.o: $(CONFIGURE)/c/themefiles $(CONFIGURE)/h/themefiles $(SDK_LIBS)
+	@mkdir -p $(OBJ)/sdk $(WORK)/frinc
+	cp $(CONFIGURE)/h/themefiles $(WORK)/frinc/themefiles.h
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/frinc -x c -c -o $@ $<
+
+$(OBJ)/sdk/qrcode.o: $(MIRROR)/c/qrcode $(MIRROR)/h/qrcode $(SDK_LIBS)
+	@mkdir -p $(OBJ)/sdk $(WORK)/frinc
+	cp $(MIRROR)/h/qrcode $(WORK)/frinc/qrcode.h
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/frinc -x c -c -o $@ $<
+
+$(OBJ)/sdk/firstrun.o: c/firstrun $(WORK)/frinc/paper.h $(OBJ)/sdk/themefiles.o $(OBJ)/sdk/qrcode.o $(SDK_LIBS)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/frinc -x c -c -o $@ $<
+
+$(WORK)/FirstRunTask: $(OBJ)/sdk/firstrun.o $(OBJ)/sdk/paper.o $(OBJ)/sdk/themefiles.o $(OBJ)/sdk/qrcode.o $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/firstrun.o $(OBJ)/sdk/paper.o $(OBJ)/sdk/themefiles.o $(OBJ)/sdk/qrcode.o
+
+$(WORK)/FirstRun,e1f: $(WORK)/FirstRunTask
+	$(CROSS)strip -o $@ $<
 
 $(WORK)/Login,e1f: $(WORK)/LoginTask
 	$(CROSS)strip -o $@ $<
@@ -97,9 +122,13 @@ $(WORK)/Sprites,ff9: mkpicture ../../SystemRes/DesktopBoot/Configure/mkicons \
 # passwd and su (c.passwd, c.su): programs on CLib for !Unix's bin, over
 # the Users SWIs, so neither is set-user-ID (Images.BCM2837's boot puts
 # them there).
-$(OBJ)/sdk/%.o: c/% $(SDK_LIBS)
+$(WORK)/frinc/paper.h: h/paper
+	@mkdir -p $(WORK)/frinc
+	cp $< $@
+
+$(OBJ)/sdk/%.o: c/% $(WORK)/frinc/paper.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
-	$(CC) $(SDK_CFLAGS) -x c -c -o $@ $<
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/frinc -x c -c -o $@ $<
 
 $(WORK)/bin/%,e1f: $(OBJ)/sdk/%.o $(SDK_LIBS)
 	@mkdir -p $(WORK)/bin
@@ -112,6 +141,7 @@ all: $(WORK)/bin/passwd,e1f $(WORK)/bin/su,e1f $(WORK)/bin/sudo,e1f $(WORK)/bin/
 RES_NAME  := Users
 RES_FILES := Messages
 RES_EXTRA := $(WORK)/Login,e1f Resources.Users.Login \
+             $(WORK)/FirstRun,e1f Resources.Users.FirstRun \
              $(WORK)/RunAs,e1f Resources.Users.RunAs \
              $(WORK)/Templates,fec Resources.Users.Templates \
              $(WORK)/Sprites,ff9 Resources.Users.Sprites
