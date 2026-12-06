@@ -24,7 +24,7 @@ ADB     := ../../../HWSupport/ADB
 MBED    := ../../../Lib/mbedTLS/upstream
 CFLAGS  := -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -O1 -g -Wall -Wextra -Wno-unused-parameter \
            -I$(WORK)/inc -I$(MBED)/include $(EXTRA)
-CORE    := $(ADB)/c/adb $(ADB)/c/adbkey $(ADB)/c/adbtls $(ADB)/c/adbpair $(ADB)/c/spake2 $(ADB)/c/adbmdns ../c/scrcpy
+CORE    := $(ADB)/c/adb $(ADB)/c/adbkey $(ADB)/c/adbtls $(ADB)/c/adbpair $(ADB)/c/spake2 $(ADB)/c/adbmdns ../c/scrcpy ../c/rate
 MBED_SRC := $(wildcard $(MBED)/library/*.c)
 MBED_OBJ := $(patsubst $(MBED)/library/%.c,$(WORK)/mbed/%.o,$(MBED_SRC))
 
@@ -71,6 +71,7 @@ $(WORK)/inc/.made: GNUmakefile
 	ln -sf $(abspath $(ADB)/h/spake2) $(WORK)/inc/spake2.h
 	ln -sf $(abspath $(ADB)/h/adbmdns) $(WORK)/inc/adbmdns.h
 	ln -sf $(abspath ../h/scrcpy) $(WORK)/inc/scrcpy.h
+	ln -sf $(abspath ../h/rate) $(WORK)/inc/rate.h
 	ln -sf $(abspath ../h/qrcode) $(WORK)/inc/qrcode.h
 	ln -sf $(abspath ../h/connect) $(WORK)/inc/connect.h
 	ln -sf $(abspath ../../../SystemRes/DesktopBoot/Configure/h/uipage) $(WORK)/inc/uipage.h
@@ -84,7 +85,7 @@ $(WORK)/libmbed.a: $(MBED_OBJ)
 	rm -f $@
 	ar rcs $@ $^
 
-$(WORK)/mirrortest: c/mirrortest.c $(CORE) $(ADB)/h/adb $(ADB)/h/adbkey $(ADB)/h/adbtls $(ADB)/h/adbpair $(ADB)/h/spake2 $(ADB)/h/adbmdns ../h/scrcpy $(WORK)/libmbed.a | $(WORK)/inc/.made
+$(WORK)/mirrortest: c/mirrortest.c $(CORE) $(ADB)/h/adb $(ADB)/h/adbkey $(ADB)/h/adbtls $(ADB)/h/adbpair $(ADB)/h/spake2 $(ADB)/h/adbmdns ../h/scrcpy ../h/rate $(WORK)/libmbed.a | $(WORK)/inc/.made
 	$(HOSTCC) $(CFLAGS) -o $@ c/mirrortest.c $(foreach s,$(CORE),-x c $(s)) -x none $(WORK)/libmbed.a
 
 clean:

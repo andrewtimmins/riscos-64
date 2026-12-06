@@ -28,7 +28,7 @@ TOOLS    := ../../../Tools
 WORK     := work
 OBJ      := $(WORK)/o
 CFG      := ../../SystemRes/DesktopBoot/Configure
-SOURCES  := main scrcpy decode pipeline connect qrcode
+SOURCES  := main scrcpy decode pipeline connect qrcode rate
 OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/uikit.o
 
 .PHONY: all headers test clean
@@ -40,7 +40,7 @@ headers:
 	$(call link_headers,$(WORK)/inc)
 	@ln -sf $(abspath $(CFG)/h/uipage) $(WORK)/inc/uipage.h
 
-$(OBJ)/%.o: c/% h/scrcpy h/decode h/pipeline h/connect h/qrcode $(CFG)/h/uipage $(SDK_LIBC) | headers
+$(OBJ)/%.o: c/% h/scrcpy h/decode h/pipeline h/connect h/qrcode h/rate $(CFG)/h/uipage $(SDK_LIBC) | headers
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(WORK)/inc -I../../Lib/CLib/riscos64/h -x c -c -o $@ $<
 
