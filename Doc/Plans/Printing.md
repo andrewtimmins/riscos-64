@@ -590,3 +590,91 @@ callback in place of doc_draw); not done tonight.
 (the job is made when the file is closed, and takes the options then).
 The key "pdriver-pages" is PDriver's own (sets the page count and job
 flag bit 4) and is never given to a back end.
+
+
+## 7. GTK programs (06/12, tprint0612)
+
+GTK's print dialogue lists PrintSpool's printers and prints to them.  The
+smallest correct way, chosen over the two Printing-Network.md 3 named:
+
+- Not GTK's own CUPS backend.  It makes CUPS's HTTP requests itself
+  (httpPost, httpUpdate, ippRead and ippWrite on a connection), which would
+  mean a CUPS server: an IPP endpoint on 127.0.0.1:631 answering CUPS's
+  own operations, always running.  More code, and a second way into the
+  queue.
+- A print backend of ours, `riscos` (recipes/gtk3-printbackends,
+  files/gtkprintbackendriscos.c), loaded by GTK as its backends always are:
+  a module, `lib/gtk-3.0/3.0.0/printbackends/libprintbackend-riscos.so`.
+  Its printers are libcups's cupsGetDests (PrintSpool_EnumeratePrinters
+  underneath: name, model, location, state, default); GTK draws the job as
+  PDF with cairo; the backend hands the file to cupsPrintFile
+  (PrintSpool_Submit), with copies, sides and print-color-mode.  GTK does
+  page ranges, order, scaling and pages to a sheet itself.  The dialogue
+  shows Two-sided and Colour on its Page Setup tab.
+- GTK's stock `file` backend (Print to File: PDF, PostScript, SVG) is
+  built beside it from GTK's own source, unchanged.
+- Which backends GTK loads is its setting gtk-print-backends.  !UnixGUI's
+  launcher writes `file,riscos` into the settings.ini it makes for every
+  start (XDG_CONFIG_HOME, which wins over any other), and puts
+  !UnixGUI.lib.gtk-3.0 on GTK_PATH beside GTK's own /usr/lib/gtk-3.0.
+  (A line in the theme's settings.ini was not enough: the launcher
+  replaces XDG_CONFIG_DIRS and copies that file only when it is newer.)
+- libcups.so.2 must be recipes/libcups's (on PrintSpool), in !Unix.lib.
+  The libcups.so.2 that mkdebapp put in !LibreOffice.lib on the cards is
+  the old compatibility stub (24 names, no printers).
+- Debian programs made by mkdebapp (Mousepad) preload libdebstubs.so,
+  which still exports the compatibility stubs' cupsGetDests, cupsPrintFile2,
+  ippErrorString and the rest: preloaded names win.  So the backend binds
+  libcups with dlopen("libcups.so.2") and dlsym on that handle (beside its
+  own directory if not on the library path), and libcups is built with
+  -fno-semantic-interposition, so its calls to its own names (cupsPrintFile
+  to cupsPrintFile2) stay its own (no PLT calls to its exported names left).
+- The backend announces each printer (printer-added, then
+  printer-list-changed): GTK's get_printer_list collects its answer before
+  it asks the backend, so printers only added to the table never show.
+  printer_get_options is first called with no settings.
+- Proved on the Pinebook 06/12: Mousepad's Print dialogue lists Print to
+  File, PDF (default, Ready) and StoragePR4 (Ready), with Two-sided and
+  Colour; Print sent "Mousepad job #1" through the riscos backend to
+  PrintSpool, job 16, saved by the PDF printer as a 1-page A4 cairo PDF.
+  PrintSpool counted it as 0 pages (cairo 1.18 puts its page objects in
+  compressed object streams, which pdf_pages does not look inside).
+
+What it reaches: every GTK 3 program on the shared libgtk-3.so.0 (the
+ports built link=shared, and Debian's GTK programs).  A statically linked
+GTK program (Inkscape, Audacity, Lite XL) cannot load a module and has no
+printers until it is shared (shared-libs-for-apps: the 32 MB limit).
+
+## 8. Real printers (06/12, tprint0612)
+
+The LAN's printer, StoragePR4, is a CUPS raw queue on the NAS (CUPS
+2.1.3, make-and-model "Local Raw Printer") in front of an HP LaserJet
+M14-M17 on USB.  A raw queue lists PDF and everything CUPS knows but passes
+the bytes as they are; the printer takes PCLmS, URF and PWG (HP's data
+sheet; hplip drives it as Hbpl1/PCLm), not PDF.  So NetPrinters sends a
+raw queue PWG raster, 8-bit grey at 600 dpi, unless the printer's
+defaults say otherwise (c.jobs; *NetPrinters Add ... -Raster says the
+same).  A page with no media named is called by its size (A4 within 2
+points: iso_a4_210x297mm) in the PWG header.
+
+Proved: on the build computer, PDriver PDFs from the board through
+NetPrinters' converter at 600 dpi, read back by our own decoder and by
+cups-filters' pwgtoraster; on the Pi, the same job to an ippeveprinter on
+the build computer, the received raster decoded and looked at; then one
+page each to StoragePR4 (8.1).
+
+Fixed on the way: printer: as a file.  FileSwitch reads a written file's
+catalogue entry to stamp it as it closes, and *Copy sets the type after;
+PrintSpool said "nothing there", so every print from Draw ended in
+"'$.Default' not found" and *Copy x printer: failed.  PrintSpool now says a
+name is a file while it is open and for 5 seconds after (never otherwise:
+05/12 showed that stops the boot).  VDU 5 text in PDriver's PDF was an
+unembedded Courier that a raster printer never drew: each character is now
+the system font's own glyph as rectangles, with the Courier kept invisible
+for searching.
+
+### 8.1 Pages printed
+
+1. 06/12 18:18, the Pi: test1 (text) through !Printers' dialogue, native.
+2. the Pinebook: test2 (a Draw file) from 5.30's !Draw through the
+   translator.
