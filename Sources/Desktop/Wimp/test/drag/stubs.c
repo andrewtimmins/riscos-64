@@ -90,6 +90,9 @@ void wimp_surface_window_gone(wimp_win_t *w) { (void)w; }
 void wimp_menu_window_gone(const wimp_win_t *w) { (void)w; }
 void wimp_canvas_box(wimp_box_t *b) { wimp_screen_box(b); }
 void effects_opened(const wimp_win_t *w) { (void)w; }
+void effects_closing(const wimp_win_t *w, bool to_bar) { (void)w; (void)to_bar; }
+void effects_slide(const wimp_win_t *w) { (void)w; }
+void wimp_overview_toggle(void) {}
 bool wimp_screenlock_allows(const wimp_win_t *w) { (void)w; return true; }
 /* Since 04/12/2026: what c.desks (built with WIMP_HOST_TEST) calls, which
  * c.window now calls for every open (Doc.Plans.VirtualDesktops).  The
