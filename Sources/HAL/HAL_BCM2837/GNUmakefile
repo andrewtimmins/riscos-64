@@ -53,6 +53,12 @@ endif
 ifneq ($(THDMI_STRESS),)
   TESTFLAGS += -DTHDMI_STRESS=$(THDMI_STRESS)
 endif
+# HVS_DEFER_TEST=S (environment, diagnostic only): the take-over at boot is
+# left out and the late one (Doc.Plans.HDMIHotplug) is not offered until S
+# seconds after the start, as when a monitor answers late.  Clean-build.
+ifneq ($(HVS_DEFER_TEST),)
+  TESTFLAGS += -DHVS_DEFER_TEST=$(HVS_DEFER_TEST)
+endif
 # NO_BOOT_WATCHDOG=1 (environment, diagnostic builds only): the watchdog is
 # not armed at the HAL's entry, so with *Configure Watchdog Off nothing ever
 # arms it and a machine that stops stays stopped, for someone to look at
