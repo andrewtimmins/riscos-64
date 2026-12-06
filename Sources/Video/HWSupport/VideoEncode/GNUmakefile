@@ -35,8 +35,8 @@ else
 ENGINE   := noenc
 endif
 OBJ      := $(WORK)/o
-SOURCES  := module v4l2 $(ENGINE)
-OBJECTS  := $(OBJ)/VideoEncodeHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
+SOURCES  := module v4l2 rgbyuv $(ENGINE)
+OBJECTS  := $(OBJ)/VideoEncodeHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/rgbyuv_neon.o \
             $(OBJ)/resources.s.o
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/work/inc
@@ -70,6 +70,11 @@ $(OBJ)/VideoEncodeHdr.o: $(OBJ)/VideoEncodeHdr.s
 
 $(OBJ)/%.o: c/% h/venc h/mmalmsg $(OBJ)/VideoEncodeHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# The NEON conversion (c.rgbyuv), called only inside an OS_SIMD claim
+# (Doc.Plans.KernelSIMD); everything else stays -mgeneral-regs-only.
+$(OBJ)/rgbyuv_neon.o: c/rgbyuv h/venc | libraries headers
+	$(CC) $(SIMD_CFLAGS) -DVENC_NEON -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/work/inc -x c -c -o $@ $<
 
 # !Recorder, the screen recorder (Apps.Recorder, Doc.Plans.ScreenRecording),
 # built there on the SDK and carried in ResourceFS as Apps.!Recorder (and

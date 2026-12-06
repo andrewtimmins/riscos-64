@@ -228,6 +228,10 @@ static outbuf_t      outs[OUTPUTS];
 static uint8_t      *au;                      /* the access unit being gathered */
 static uint32_t      au_used, au_cfg;         /* au_cfg: CONFIG bytes at its start */
 static bool          au_done, au_key, au_overflow;
+static bool          ahead_out;               /* a frame given ahead, its access unit not yet taken */
+static uint8_t      *au_ret;                  /* the access unit eng_encode_ahead returns */
+static uint32_t      ret_used;
+static bool          ret_key, ret_got;
 static bool          vc_silent, vc_failed;
 static uint32_t      in_stride, in_rows, in_bytes;
 static const char *volatile phase = "idle";
@@ -639,6 +643,9 @@ static int setup(void)
       return -ENOMEM;
   if (au == NULL && (au = malloc(AU_MAX)) == NULL)
     return -ENOMEM;
+  if (au_ret == NULL && (au_ret = malloc(AU_MAX)) == NULL)
+    return -ENOMEM;
+  ahead_out = false;
 
   if (!port_action(port_input, &input_info, MMAL_PORT_ACTION_ENABLE, "input enable") ||
       !port_action(port_output, &output_info, MMAL_PORT_ACTION_ENABLE, "output enable"))
@@ -692,6 +699,7 @@ static void teardown(void)
     outs[i].with_vc = outs[i].receiving = false;
   }
   input_with_vc = false;
+  ahead_out = false;
   phase = "idle";
 }
 
@@ -742,9 +750,90 @@ static int encode(const venc_dma_t *src, uint32_t bytes, int64_t pts, bool force
   return 0;
 }
 
+/* Events handled until done() says so: false on a failure. */
+static bool wait_until(bool (*done)(void))
+{
+  while (!done()) {
+    event_t *e = next_event(3000);
+    if (e == NULL) {
+      venc_log("VideoEncode: MMAL: no frame back in 3 s (%s, input %s)", au_done ? "frame in" : "no frame",
+               input_with_vc ? "still with the VideoCore" : "back");
+      vc_failed = true;
+      return false;
+    }
+    handle_async(e);
+    if (vc_failed)
+      return false;
+    if (!au_done)
+      give_outputs();
+  }
+  return true;
+}
+
+static bool au_complete(void) { return au_done; }
+static bool input_back(void) { return !input_with_vc; }
+
+/* One frame a frame ahead (eng_encode_ahead), on the worker: the access
+ * unit of the frame given last time is waited for and kept in au_ret, then this frame is given and waited for only until
+ * the VideoCore has taken it.  The VideoCore encodes it while the caller
+ * converts the next: 27 frames a second at 1920 by 1080 on the Pi 3B+,
+ * 15 when each call waited for its own frame (06/12/2026). */
+static int encode_ahead(bool flush, uint32_t bytes, int64_t pts, bool force_key, uint32_t *us)
+{
+  uint64_t t0 = ticks();
+  ret_got = false;
+  if (vc_failed || vc_silent)
+    return -EIO;
+  if (ahead_out) {
+    phase = "encoding (the frame before)";
+    if (!wait_until(au_complete))
+      return vc_failed ? -EIO : -ETIMEDOUT;
+    ahead_out = false;
+    if (au_overflow) {
+      au_used = au_cfg = 0;
+      au_done = au_key = au_overflow = false;
+      return -ENOSPC;
+    }
+    memcpy(au_ret, au, au_used);
+    ret_used = au_used;
+    ret_key = au_key || au_cfg != 0;
+    ret_got = true;
+    au_used = au_cfg = 0;
+    au_done = au_key = au_overflow = false;
+  }
+  if (!flush) {
+    if (input_with_vc)
+      return -EBUSY;
+    if (force_key) {
+      uint32_t one = 1;
+      (void)param_set(port_output, MMAL_PARAMETER_VIDEO_REQUEST_I_FRAME, &one, 1, "key frame");
+    }
+    give_outputs();
+    input_with_vc = true;
+    if (!send_buffer(CTX_IN, port_input, &input, bytes,
+                     MMAL_BUFFER_HEADER_FLAG_FRAME_END | MMAL_BUFFER_HEADER_FLAG_FRAME_START, pts)) {
+      input_with_vc = false;
+      return -EIO;
+    }
+    /* Waited for only until the VideoCore has taken it (the buffer is
+     * the next frame's).  Two buffers, this one not waited for, was
+     * slower (24 frames a second, not 27): the VideoCore's copy and the
+     * conversion then share the memory, and the VideoCore needs about
+     * 34 ms a frame from taking it to giving the encoded frame back
+     * either way (06/12/2026). */
+    ahead_out = true;
+    phase = "sending";
+    if (!wait_until(input_back))
+      return vc_failed ? -EIO : -ETIMEDOUT;
+  }
+  phase = "open";
+  *us = (uint32_t)us_of(ticks() - t0);
+  return 0;
+}
+
 /* --- requests from callers, done on the worker ----------------------------------- */
 
-enum { OP_NONE, OP_OPEN, OP_ENCODE, OP_CLOSE };
+enum { OP_NONE, OP_OPEN, OP_ENCODE, OP_CLOSE, OP_AHEAD, OP_FLUSH };
 static struct venc_mutex  op_lock;            /* one request at a time */
 static volatile uint32_t  op, op_done;
 static int                op_result;
@@ -772,7 +861,11 @@ _kernel_oserror *venc_work(_kernel_swi_regs *r, void *pw)
       }
       break;
     case OP_ENCODE:
-      op_result = open_now ? encode(op_src, op_bytes, op_pts, op_key, &op_us) : -EBADF;
+      op_result = open_now && !ahead_out ? encode(op_src, op_bytes, op_pts, op_key, &op_us) : -EBADF;
+      break;
+    case OP_AHEAD:
+    case OP_FLUSH:
+      op_result = open_now ? encode_ahead(what == OP_FLUSH, op_bytes, op_pts, op_key, &op_us) : -EBADF;
       break;
     case OP_CLOSE:
       if (open_now || service != NULL)
@@ -832,6 +925,33 @@ int eng_open(const venc_params_t *p)
   if (params.bitrate == 0)
     params.bitrate = 8000000;
   r = call(OP_OPEN, 20000);
+  venc_mutex_unlock(&op_lock);
+  return r;
+}
+
+int eng_encode_ahead(bool flush, uint32_t bytes, int64_t pts_us, bool force_key, const uint8_t **out,
+                     uint32_t *out_bytes, bool *key, uint32_t *us, bool *got)
+{
+  int r;
+  venc_mutex_lock(&op_lock);
+  op_bytes = bytes;
+  op_pts = pts_us;
+  op_key = force_key;
+  op_us = 0;
+  r = call(flush ? OP_FLUSH : OP_AHEAD, 10000);
+  *got = r == 0 && ret_got;
+  if (*got) {
+    *out = au_ret;
+    *out_bytes = ret_used;
+    *key = ret_key;
+    n_frames++;
+    n_bytes += ret_used;
+    n_keys += ret_key;
+  }
+  if (r == 0) {
+    *us = op_us;
+    us_total += op_us;
+  }
   venc_mutex_unlock(&op_lock);
   return r;
 }

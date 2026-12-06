@@ -22,13 +22,14 @@
  *     pixel only, its order from ModeFlags bit 14, Kernel hdr.VduExt
  *     ModeFlag_DataFormatSub_RGB: 0 &xBGR, 1 &xRGB), read afresh each
  *     frame (a mode change or a new bank moves them).
- *   - Each frame goes to VideoEncode_Frame as it is: the module copies it
- *     into the video block's buffer, and the VideoCore converts RGB to
- *     YUV; nothing is converted on the CPU.  Where VideoEncode has no
- *     engine (the RK3399 until its VEPU2 is driven) the frame goes to
- *     Recorder's own encoder instead (c.swenc: lossy at the quality's
- *     quantiser, with motion and skipped macroblocks), so recording
- *     works on every machine.
+ *   - Each frame goes to VideoEncode_Frame as it is: the module converts
+ *     it to YUV into the video block's buffer (its c.rgbyuv), a frame
+ *     ahead (R4 bit 1: the VideoCore encodes one while the next is
+ *     converted).  Where VideoEncode has no engine (the RK3399 until its
+ *     VEPU2 is driven) the frame goes to Recorder's own encoder instead
+ *     (c.swenc: lossy at the quality's quantiser, with motion and skipped
+ *     macroblocks), on a thread of its own while the next frame is taken
+ *     (enc_*), so recording works on every machine.
  *   - An area is the screen's rectangle; a window is followed as it moves
  *     (Wimp_GetWindowOutline each frame), at the size it had when the
  *     recording started, kept on the screen.
@@ -47,6 +48,7 @@
 
 #include "filenames.h"
 #include "kernel.h"
+#include "osthread.h"
 #include "swis.h"
 
 #include "audio.h"
@@ -74,8 +76,9 @@ static struct {
   screen_t   s;
   long       session;
   swenc_t   *sw;                         /* Recorder's own encoder, where VideoEncode has none */
-  uint8_t   *grab;                       /* its sprite area: the screen is not the program's to read */
+  uint8_t   *grab[2];                    /* its sprite areas: the screen is not the program's to read */
   size_t     grab_bytes;
+  unsigned   cur;                        /* the grab area the next frame goes in */
   size_t     au_bytes;                   /* r.au's size */
   uint32_t   w, h;                       /* the picture, pixels */
   int32_t    px, py;                     /* its top left on the screen, pixels */
@@ -86,6 +89,12 @@ static struct {
   bool       sound;
   bool       planes_off;                 /* *WimpPlanes Off given (rec_start) */
   int16_t    pcm[4096 * 2];
+  /* VideoEncode a frame ahead (R4 bit 1): each call returns the frame
+   * before's access unit, so the VideoCore encodes one while the next is
+   * converted.  Known from the first call: an older module returns its
+   * own frame's (bytes there), and is then used as it is. */
+  int        ahead;                      /* -1 not known yet, 0 no, 1 yes */
+  uint64_t   ahead_t;                    /* the time of the frame given last */
   rec_stats_t st;
   uint64_t   busy0, idle0;
   char       error[160];
@@ -180,6 +189,8 @@ static const char *fail(const char *why)
   return r.error;
 }
 
+static void enc_start(void);
+
 const char *rec_start(const rec_what_t *w)
 {
   _kernel_oserror *e;
@@ -240,9 +251,15 @@ const char *rec_start(const rec_what_t *w)
     swenc_quality(r.sw, w->bitrate <= 2000000u ? 0 : w->bitrate >= 12000000u ? 2 : 1, w->bitrate,
                   w->fps ? w->fps : 15);
     if (r.grab_bytes < g) {
-      free(r.grab);
+      free(r.grab[0]);
+      free(r.grab[1]);
       r.grab_bytes = 0;
-      if ((r.grab = malloc(g)) == NULL) {
+      r.grab[0] = malloc(g);
+      r.grab[1] = malloc(g);
+      if (r.grab[0] == NULL || r.grab[1] == NULL) {
+        free(r.grab[0]);
+        free(r.grab[1]);
+        r.grab[0] = r.grab[1] = NULL;
         swenc_close(r.sw);
         r.sw = NULL;
         return fail("No memory for Recorder's own encoder: choose a smaller area");
@@ -299,6 +316,10 @@ const char *rec_start(const rec_what_t *w)
   r.t0 = r.next = now_us();
   r.last = r.t0;
   (void)cpu_times(&r.busy0, &r.idle0);
+  r.cur = 0;
+  r.ahead = -1;
+  if (r.sw != NULL)
+    enc_start();
   r.on = true;
   return NULL;
 }
@@ -306,6 +327,132 @@ const char *rec_start(const rec_what_t *w)
 bool rec_running(void) { return r.on; }
 
 uint32_t rec_seconds(void) { return r.on ? (uint32_t)((now_us() - r.t0) / 1000000u) : 0; }
+
+/* --- Recorder's own encoder on a thread of its own ---------------------------- */
+
+/* A frame is taken from the screen while the one before it is encoded:
+ * the grab goes into the other of two sprite areas, then the frame
+ * before is waited for and written, and this one handed over.  So a
+ * frame costs the longer of the grab and the encoding, not the two
+ * added, and between frames the task is back in Wimp_Poll. */
+static struct {
+  osmutex_t      m;
+  oscond_t       c;
+  osthread_t     th;
+  bool           started, quit;
+  bool           given, done;            /* a frame handed over; it is encoded */
+  bool           pending;                /* handed over and not yet written (the task's own) */
+  const uint8_t *src;
+  uint32_t       stride;
+  uint64_t       t, us;
+  size_t         bytes;
+  bool           key;
+} enc = { .m = OSMUTEX_INIT, .c = OSCOND_INIT };
+
+static void enc_encode(void)
+{
+  uint64_t t1 = now_us();
+  enc.bytes = swenc_frame(r.sw, enc.src, enc.stride, false, r.au, r.au_bytes, &enc.key);
+  enc.us = now_us() - t1;
+}
+
+static void enc_loop(void *arg)
+{
+  (void)arg;
+  osmutex_lock(&enc.m);
+  for (;;) {
+    while (!enc.given && !enc.quit)
+      (void)oscond_wait(&enc.c, &enc.m, -1);
+    if (enc.quit)
+      break;
+    osmutex_unlock(&enc.m);
+    enc_encode();
+    osmutex_lock(&enc.m);
+    enc.given = false;
+    enc.done = true;
+    oscond_broadcast(&enc.c);
+  }
+  osmutex_unlock(&enc.m);
+}
+
+static void enc_start(void)
+{
+  osthread_attr_t a = OSTHREAD_ATTR_DEFAULT;
+  a.stack_size = 256 * 1024;
+  a.name = "Recorder frames";
+  enc.quit = enc.given = enc.done = enc.pending = false;
+  enc.started = osthread_create(&enc.th, &a, enc_loop, NULL) == NULL;
+}
+
+static void enc_stop(void)
+{
+  if (!enc.started)
+    return;
+  osmutex_lock(&enc.m);
+  enc.quit = true;
+  oscond_broadcast(&enc.c);
+  osmutex_unlock(&enc.m);
+  (void)osthread_join(&enc.th);
+  enc.started = false;
+}
+
+static void put_frame(size_t bytes, bool key, uint64_t us, uint64_t t);
+
+/* The frame handed over last, when there is one: waited for and written. */
+static void enc_collect(void)
+{
+  if (!enc.pending)
+    return;
+  if (enc.started) {
+    osmutex_lock(&enc.m);
+    while (!enc.done)
+      (void)oscond_wait(&enc.c, &enc.m, -1);
+    enc.done = false;
+    osmutex_unlock(&enc.m);
+  }
+  enc.pending = false;
+  if (enc.bytes == 0) {
+    snprintf(r.error, sizeof r.error, "Recorder's encoder failed");
+    return;
+  }
+  put_frame(enc.bytes, enc.key, enc.us, enc.t);
+}
+
+static void enc_give(const uint8_t *src, uint32_t stride, uint64_t t)
+{
+  enc.src = src;
+  enc.stride = stride;
+  enc.t = t;
+  enc.pending = true;
+  if (!enc.started) {
+    enc_encode();                        /* no thread: here and now */
+    return;
+  }
+  osmutex_lock(&enc.m);
+  enc.given = true;
+  oscond_broadcast(&enc.c);
+  osmutex_unlock(&enc.m);
+}
+
+/* An encoded frame into the file, and the sound that has come since. */
+static void put_frame(size_t bytes, bool key, uint64_t us, uint64_t t)
+{
+  r.st.us_encode += us;
+  r.st.bytes += (uint64_t)bytes;
+  {
+    uint64_t t3 = now_us();
+    if (!mp4_video(r.mp4, r.au, bytes, (int64_t)(t - r.t0), key))
+      snprintf(r.error, sizeof r.error, "The recording could not be written (the disc full?)");
+    r.st.us_write += now_us() - t3;
+  }
+  r.st.frames++;
+  r.last = t;
+  if (r.sound) {
+    size_t n;
+    while ((n = audio_read(r.pcm, sizeof r.pcm / 4u)) > 0)
+      (void)mp4_audio(r.mp4, r.pcm, n);
+  }
+}
 
 static void one_frame(uint64_t t)
 {
@@ -316,15 +463,15 @@ static void one_frame(uint64_t t)
   place();
   src = r.s.base + (size_t)r.py * r.s.line + (size_t)r.px * 4u;
   if (r.sw != NULL) {
-    bool     key = false;
     uint64_t t1 = now_us();
     uint32_t stride = 0;
+    uint8_t *grab = r.grab[r.cur];
     /* The screen's memory is the kernel's, not the program's (a read of
      * it faulted on the RK3399, 04/12/2026): the picture is taken into a
      * sprite of our own by OS_SpriteOp 16 (Get sprite, user coordinates),
      * the screen's own pixels at its own depth. */
     {
-      uint32_t *area = (uint32_t *)(void *)r.grab;
+      uint32_t *area = (uint32_t *)(void *)grab;
       long      x0 = (long)r.px << r.s.xeig, y1 = (long)((int32_t)r.s.height - r.py) << r.s.yeig;
       long      x1 = (long)(r.px + (int32_t)r.w) << r.s.xeig, y0 = (long)((int32_t)r.s.height - r.py - (int32_t)r.h) << r.s.yeig;
       area[0] = (uint32_t)r.grab_bytes;
@@ -336,7 +483,7 @@ static void one_frame(uint64_t t)
         return;
       }
       {
-        uint8_t *sp = r.grab + area[2];
+        uint8_t *sp = grab + area[2];
         uint32_t words, off;
         memcpy(&words, sp + 16, 4);
         memcpy(&off, sp + 32, 4);
@@ -344,32 +491,30 @@ static void one_frame(uint64_t t)
         src = sp + off;
       }
     }
-    bytes = (long)swenc_frame(r.sw, src, stride, false, r.au, r.au_bytes, &key);
-    us = (long)(now_us() - t1);
-    flags = key ? 1 : 0;
-    if (bytes == 0) {
-      snprintf(r.error, sizeof r.error, "Recorder's encoder failed");
-      return;
-    }
+    r.st.us_grab += now_us() - t1;
+    enc_collect();                       /* the frame before: encoded meanwhile */
+    enc_give(src, stride, t);
+    r.cur ^= 1u;
+    return;
   } else {
-    e = _swix(VideoEncode_Frame, _INR(0, 6) | _OUTR(1, 3), r.session, src, (long)r.s.line, (long)(t - r.t0), 0L,
-              r.au, (long)r.au_bytes, &bytes, &flags, &us);
+    uint64_t t1 = now_us(), was = r.ahead_t;
+    e = _swix(VideoEncode_Frame, _INR(0, 6) | _OUTR(1, 3), r.session, src, (long)r.s.line, (long)(t - r.t0),
+              r.ahead != 0 ? 2L : 0L, r.au, (long)r.au_bytes, &bytes, &flags, &us);
+    us = (long)(now_us() - t1);            /* the whole call: the copy in and the engine's time */
     if (e != NULL) {
       snprintf(r.error, sizeof r.error, "%s", e->errmess);
       return;
     }
+    if (r.ahead < 0)
+      r.ahead = bytes == 0 ? 1 : 0;
+    r.ahead_t = t;
+    if (r.ahead == 1) {
+      if (bytes != 0)
+        put_frame((size_t)bytes, (flags & 1) != 0, (uint64_t)us, was);
+      return;
+    }
   }
-  r.st.us_encode += (uint64_t)us;
-  r.st.bytes += (uint64_t)bytes;
-  if (!mp4_video(r.mp4, r.au, (size_t)bytes, (int64_t)(t - r.t0), (flags & 1) != 0))
-    snprintf(r.error, sizeof r.error, "The recording could not be written (the disc full?)");
-  r.st.frames++;
-  r.last = t;
-  if (r.sound) {
-    size_t n;
-    while ((n = audio_read(r.pcm, sizeof r.pcm / 4u)) > 0)
-      (void)mp4_audio(r.mp4, r.pcm, n);
-  }
+  put_frame((size_t)bytes, (flags & 1) != 0, (uint64_t)us, t);
 }
 
 unsigned long rec_tick(void)
@@ -380,7 +525,12 @@ unsigned long rec_tick(void)
     one_frame(t);
     r.next += r.interval;
     t = now_us();
-    while (r.next <= t) {                  /* late: not made up */
+    /* Late: a frame whose time has wholly gone by is not made up, but one
+     * due less than a frame ago is taken at once, at its real time (the
+     * MP4's sample times are the real ones).  Dropping that one too made
+     * a machine that needs 32 ms a frame record 22 frames a second of 30
+     * (Pi 3B+, 06/12/2026). */
+    while (r.next + r.interval <= t) {
       r.next += r.interval;
       r.st.dropped++;
     }
@@ -396,10 +546,29 @@ const char *rec_stop(rec_stats_t *s)
   if (!r.on)
     return fail("Not recording");
   r.on = false;
+  if (r.sw != NULL) {
+    enc_collect();                       /* the last frame */
+    enc_stop();
+  } else if (r.ahead == 1) {
+    long bytes = 0, flags = 0, us = 0;     /* the last frame, flushed */
+    if (_swix(VideoEncode_Frame, _INR(0, 6) | _OUTR(1, 3), r.session, 0L, 0L, 0L, 2L, r.au, (long)r.au_bytes,
+              &bytes, &flags, &us) == NULL && bytes != 0)
+      put_frame((size_t)bytes, (flags & 1) != 0, 0, r.ahead_t);
+  }
   r.st.us = r.last - r.t0;
   if (cpu_times(&busy, &idle) && busy + idle > r.busy0 + r.idle0)
     r.st.cpu_percent = (uint32_t)((busy - r.busy0) * 100u / ((busy - r.busy0) + (idle - r.idle0)));
   if (r.sw != NULL) {
+    unsigned n = 0;
+    uint64_t sus[4], wus = 0;
+    char     t[160];
+    int      at;
+    swenc_timing(r.sw, &n, sus, &wus);
+    at = snprintf(t, sizeof t, "%u slices, us a frame:", n);
+    for (unsigned k = 0; k < n && k < 4; k++)
+      at += snprintf(t + at, sizeof t - (size_t)at, " %llu", (unsigned long long)(r.st.frames ? sus[k] / r.st.frames : 0));
+    snprintf(t + at, sizeof t - (size_t)at, "; wait %llu", (unsigned long long)(r.st.frames ? wus / r.st.frames : 0));
+    (void)_swix(OS_SetVarVal, _INR(0, 4), "Recorder$Timing", t, (long)strlen(t), 0L, 4L);
     swenc_close(r.sw);
     r.sw = NULL;
   } else

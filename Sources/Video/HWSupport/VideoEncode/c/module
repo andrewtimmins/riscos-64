@@ -53,6 +53,7 @@
 #include "VideoEncodeHdr.h"
 #include "resourcefiles.h"
 #include "venc.h"
+#include "simd.h"
 
 static _kernel_oserror err_swi = { (int)(VENC_ERROR_BASE + EINVAL), "VideoEncode: unknown SWI" };
 
@@ -162,7 +163,8 @@ uint64_t venc_us(void)
 #define SESSION_ID 0x56454E31L                 /* "VEN1" */
 static struct venc_mutex swi_lock;
 static bool              swi_open;
-static venc_params_t     swi_params;
+static venc_params_t     swi_params;     /* the caller's */
+static venc_params_t     swi_engine;     /* the engine's: I420 where the caller's is RGB */
 static uint64_t          swi_last_us;
 
 /* Whether the engine is free for a new SWI session (a stale one closed). */
@@ -176,10 +178,26 @@ static int swi_take_engine(void)
   return swi_open ? -EBUSY : 0;
 }
 
-/* The caller's frame into the engine's buffer, at its layout. */
+/* The caller's frame into the engine's buffer, at its layout.  RGB is
+ * given to the engine as I420, converted here (c.rgbyuv): the Pi's
+ * VideoCore converts RGB itself and took 44 ms a 1920 by 1080 frame doing
+ * it (06/12/2026); a frame also crosses to it in 3 MB, not 8. */
 static void copy_in(const venc_params_t *p, uint8_t *dst, const uint8_t *src, uint32_t src_stride)
 {
   uint32_t stride, rows, bytes;
+  if (VENC_IS_RGB(p->fourcc) && swi_engine.fourcc == VENC_I420) {
+    uint8_t *u, *v;
+    venc_layout(&swi_engine, &stride, &rows, &bytes);
+    u = dst + (size_t)stride * rows;
+    v = u + (size_t)(stride / 2) * (rows / 2);
+    if (_kernel_simd_begin() == 0) {
+      venc_rgb_to_i420_neon(src, src_stride, p->width, p->height, p->fourcc == VENC_XRGB, dst, u, v, stride,
+                            rows);
+      _kernel_simd_end();
+    } else
+      venc_rgb_to_i420(src, src_stride, p->width, p->height, p->fourcc == VENC_XRGB, dst, u, v, stride, rows);
+    return;
+  }
   venc_layout(p, &stride, &rows, &bytes);
   if (p->fourcc == VENC_XBGR || p->fourcc == VENC_XRGB) {
     uint32_t n = p->width * 4u;
@@ -255,7 +273,10 @@ static int swi_open_call(long *r)
   p.fps_milli = (uint32_t)r[4];
   p.gop = (uint32_t)r[5];
   venc_mutex_lock(&swi_lock);
-  if ((e = swi_take_engine()) == 0 && (e = eng_open(&p)) == 0) {
+  swi_engine = p;
+  if (VENC_IS_RGB(p.fourcc))
+    swi_engine.fourcc = VENC_I420;
+  if ((e = swi_take_engine()) == 0 && (e = eng_open(&swi_engine)) == 0) {
     swi_open = true;
     swi_params = p;
     swi_last_us = venc_us();
@@ -266,6 +287,21 @@ static int swi_open_call(long *r)
   }
   venc_mutex_unlock(&swi_lock);
   return e;
+}
+
+/* An access unit into the caller's buffer: R1 its bytes, R2 bit 0 a key
+ * frame, R3 the engine's time. */
+static int put_au(long *r, uint8_t *out, uint64_t out_size, const uint8_t *au, uint32_t au_bytes, bool key,
+                  uint32_t us)
+{
+  if (au_bytes > out_size)
+    return -ENOSPC;
+  if (au_bytes != 0)
+    memcpy(out, au, au_bytes);
+  r[1] = (long)au_bytes;
+  r[2] = key ? 1 : 0;
+  r[3] = (long)us;
+  return 0;
 }
 
 static int swi_frame_call(long *r)
@@ -284,6 +320,18 @@ static int swi_frame_call(long *r)
     return -EBADF;
   }
   swi_last_us = venc_us();
+  if ((r[4] & 2) != 0 && src == NULL) {
+    /* A frame ahead, flushed: the last frame's access unit. */
+    bool got = false;
+    if (!user_ok((uint64_t)(uintptr_t)out, out_size))
+      e = -EFAULT;
+    else
+      e = eng_encode_ahead(true, 0, 0, false, &au, &au_bytes, &key, &us, &got);
+    if (e == 0)
+      e = put_au(r, out, out_size, got ? au : NULL, got ? au_bytes : 0, key, us);
+    venc_mutex_unlock(&swi_lock);
+    return e;
+  }
   src_bytes = (uint64_t)src_stride * swi_params.height;
   if (swi_params.fourcc != VENC_XBGR && swi_params.fourcc != VENC_XRGB)
     src_bytes = src_bytes * 3u / 2u;
@@ -301,17 +349,18 @@ static int swi_frame_call(long *r)
   copy_in(&swi_params, in, src, src_stride);
   {
     uint32_t stride, rows, bytes;
-    venc_layout(&swi_params, &stride, &rows, &bytes);
-    e = eng_encode(NULL, bytes, (int64_t)r[3], (r[4] & 1) != 0, &au, &au_bytes, &key, &us);
-  }
-  if (e == 0) {
-    if (au_bytes > out_size)
-      e = -ENOSPC;
-    else {
-      memcpy(out, au, au_bytes);
-      r[1] = (long)au_bytes;
-      r[2] = key ? 1 : 0;
-      r[3] = (long)us;
+    venc_layout(&swi_engine, &stride, &rows, &bytes);
+    if ((r[4] & 2) != 0) {
+      /* A frame ahead: the engine encodes this one while the caller
+       * takes and converts the next (R1 0 for the first frame). */
+      bool got = false;
+      e = eng_encode_ahead(false, bytes, (int64_t)r[3], (r[4] & 1) != 0, &au, &au_bytes, &key, &us, &got);
+      if (e == 0)
+        e = put_au(r, out, out_size, got ? au : NULL, got ? au_bytes : 0, key, us);
+    } else {
+      e = eng_encode(NULL, bytes, (int64_t)r[3], (r[4] & 1) != 0, &au, &au_bytes, &key, &us);
+      if (e == 0)
+        e = put_au(r, out, out_size, au, au_bytes, key, us);
     }
   }
   venc_mutex_unlock(&swi_lock);
