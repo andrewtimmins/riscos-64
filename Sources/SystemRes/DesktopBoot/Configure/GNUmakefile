@@ -530,7 +530,7 @@ $(WORK)/spellicons: $(WORK)/icons/BootLoader/CoSprite11 $(OUT)/!SpellSetup/!RunI
 
 # Microphone (c.micsetup; ModernGaps A4): the sound inputs' level and a
 # level meter, beside 5.30's Sound page; its own templates (MicSetup
-# mkmic) and the Sound page's icon, co_sound.
+# mkmic) and the Sound page's picture renamed co_mic.
 all: $(OUT)/!MicSetup/!RunImage,e1f
 
 $(WORK)/res/MicSetup/Templates: MicSetup/mkmic ../../../../Tools/mk/wimpgrid.py
@@ -542,11 +542,14 @@ $(eval $(call page,MicSetup,micsetup,MicSetup))
 
 # Configure lists a plug-in from its CoSprite as well as its Messages: the
 # page had none, so it was not in Configure's window (Pi, 04/12/2026).
-# The Sound page's co_sound, as its Messages say.
+# The Sound page's picture under the page's own name, co_mic (its
+# Messages, 06/12/2026, tpaudit), so the Modern theme's layer can give
+# Microphone a microphone (Themes.mkpaper) while Classic keeps 5.30's.
 all: $(WORK)/micicons
-$(WORK)/micicons: $(OUT)/!MicSetup/!RunImage,e1f
+$(WORK)/micicons: $(OUT)/!MicSetup/!RunImage,e1f MicSetup/rename
 	for s in CoSprite CoSprite22 CoSprite11; do \
-	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!SndSetup/$$s,ff9" $(OUT)/!MicSetup/ || exit 1; done
+	  python3 -I MicSetup/rename "../HardDisc4/!Boot/RO500Hook/Res/Configure/!SndSetup/$$s,ff9" \
+	    $(OUT)/!MicSetup/$$s,ff9 co_sound co_mic || exit 1; done
 	touch $@
 
 -include $(wildcard $(OBJ)/*.d)

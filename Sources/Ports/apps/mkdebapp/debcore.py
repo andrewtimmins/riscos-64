@@ -58,6 +58,7 @@ KEYS = ["https://ftp-master.debian.org/keys/archive-key-13.asc",
         "https://ftp-master.debian.org/keys/archive-key-13-security.asc"]
 MIMEMAP = os.environ.get("MKDEBAPP_MIMEMAP") or os.path.join(TREE, "Sources/SystemRes/DesktopBoot/HardDisc4/!Boot/Resources/!Internet/files/MimeMap,fff")
 PNG2SPRITE = os.path.join(TREE, "Sources/Ports/apps/png2sprite.py")
+PAPER_THEME = os.path.join(TREE, "Sources/SystemRes/DesktopBoot/Themes/Modern")
 CROSS = os.environ.get("CROSS", "aarch64-elf-")
 MULTI = "usr/lib/aarch64-linux-gnu"
 # The C++ runtime a Debian C++ program gets from Debian, whatever we give.
@@ -1393,7 +1394,7 @@ def build(a):
     B = ["| !%s.!Boot: its icon, the runtime the Unix desktop programs share" % name,
          "| (!Boot.Resources.!UnixGUI) if the Filer has not seen it yet, and where",
          "| the directories its programs name (Debian's paths) are.  Made by mkdebapp.",
-         "Set %s$Dir <Obey$Dir>" % name, "IconSprites <Obey$Dir>.!Sprites",
+         "Set %s$Dir <Obey$Dir>" % name, purepy.paper_boot_line(),
          'If "<UnixGUI$Dir>" = "" Then IfThere <Boot$Dir>.Resources.!UnixGUI.!Boot Then /<Boot$Dir>.Resources.!UnixGUI.!Boot']
     if maps:
         B.append("| Debian's places for its data, compiled into its programs (Kernel c.ospath).")
@@ -1429,6 +1430,10 @@ def build(a):
     if png:
         try:
             purepy.sprites("!" + name.lower(), png, A)
+            # Paper's family in Modern (purepy.paper_sprites): the theme's
+            # tile for a kind of program it draws, else the icon on one.
+            purepy.paper_sprites("!" + name.lower(), purepy.png_read(png), A, keys.get("Icon"),
+                                 PAPER_THEME if os.path.isdir(PAPER_THEME) else None)
         except Exception as e:  # noqa: BLE001
             note("the icon %s could not be made into sprites: %s" % (png, e))
     else:

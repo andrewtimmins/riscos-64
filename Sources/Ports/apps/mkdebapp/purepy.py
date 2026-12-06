@@ -519,3 +519,183 @@ def sprites_image(name, img, out):
         body = b"".join(sp)
         with open(os.path.join(out, leaf), "wb") as f:
             f.write(struct.pack("<III", len(sp), 16, 16 + len(body)) + body)
+
+
+# ---- Paper icons for the Modern theme ------------------------------------------
+
+# A Linux program's icon among Paper's (Doc.Plans.ModernPolish 2, 06/12/2026,
+# tpaudit): Paper's own tile where the theme has one for what the icon names
+# (PAPER_ART, the freedesktop names for kinds of program, not any program's
+# own artwork), otherwise the program's own icon on a light Paper tile, the
+# shape and size of Themes.mkpaper's (tile(): a rounded square 4.5 to 43.5
+# on the 48 grid, radius 10, a hairline edge), so every program on the icon
+# bar and in the Filer is the same family.  32 bits a pixel with straight
+# alpha, as the theme's layer is, so nothing is blended onto a grey that
+# shows as a halo on the dark bar.  !SpritesP, !SpritesP22 and !SpritesP11,
+# which the application's !Boot gives to *IconSprites while Wimp$Theme is
+# Modern or ModernDark (paper_boot_line).
+
+PAPER_ART = {
+    # freedesktop icon name -> the Paper sprite in Themes.Modern's Icons
+    "accessories-calculator": "!scicalc", "utilities-terminal": "!taskwin",
+    "accessories-text-editor": "!edit", "accessories-character-map": "!chars",
+    "help-browser": "!help", "preferences-desktop": "!configure",
+    "system-file-manager": "ic_filer",
+}
+
+_PAPER_SETS = (("!SpritesP,ff9", 1, 2), ("!SpritesP22,ff9", 1, 1), ("!SpritesP11,ff9", 0, 0))
+
+
+def _ro5_mode(xx, yy):
+    """A RISC OS 5 mode word, 32 bits a pixel with alpha (Themes.mkpaper)."""
+    return 0x78000001 | (6 << 20) | 0x8000 | (yy << 6) | (xx << 4)
+
+
+def _sprite32(name, rows, mode):
+    w, h = len(rows[0]), len(rows)
+    data = bytearray()
+    for row in rows:
+        for r, g, b, a in row:
+            data += struct.pack("<I", r | g << 8 | b << 16 | a << 24)
+    return struct.pack("<I12sIIIIIII", 44 + len(data), name.encode("latin-1")[:12].ljust(12, b"\0"),
+                       w - 1, h - 1, 0, 31, 44, 44, mode) + bytes(data)
+
+
+def _rrect_cover(x, y, x0, y0, x1, y1, r):
+    """Whether the point is inside the rounded rectangle."""
+    if x < x0 or x > x1 or y < y0 or y > y1:
+        return False
+    cx = x0 + r if x < x0 + r else (x1 - r if x > x1 - r else x)
+    cy = y0 + r if y < y0 + r else (y1 - r if y > y1 - r else y)
+    return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
+
+
+def _over(dst, src):
+    """src (straight alpha) over dst (straight alpha)."""
+    sr, sg, sb, sa = src
+    dr, dg, db, da = dst
+    a = sa + da * (255 - sa) // 255
+    if a == 0:
+        return (0, 0, 0, 0)
+    return tuple((s * sa + d * da * (255 - sa) // 255) // a for s, d in zip((sr, sg, sb), (dr, dg, db))) + (a,)
+
+
+def _paper_tile(img, s):
+    """The icon on Paper's light tile, s by s pixels."""
+    ss = 4
+    k = s / 48.0
+    x0, y0, x1, y1, rad = 4.5 * k, 4.5 * k, 43.5 * k, 43.5 * k, 10 * k
+    edge = 0.75 if s >= 30 else 0.5
+    rows = []
+    for y in range(s):
+        row = []
+        for x in range(s):
+            outer = inner = 0
+            for j in range(ss):
+                for i in range(ss):
+                    px, py = x + (i + 0.5) / ss, y + (j + 0.5) / ss
+                    if _rrect_cover(px, py, x0, y0, x1, y1, rad):
+                        outer += 1
+                        if _rrect_cover(px, py, x0 + edge, y0 + edge, x1 - edge, y1 - edge, max(rad - edge, 0)):
+                            inner += 1
+            n = ss * ss
+            t = (y + 0.5 - y0) / max(y1 - y0, 1)
+            face = tuple(int(round(a + (b - a) * min(max(t, 0), 1))) for a, b in ((255, 238), (255, 240), (255, 245)))
+            line = (0x1C, 0x24, 0x30)                     # the hairline: Paper's 12% ink
+            if outer == 0:
+                row.append((0, 0, 0, 0))
+                continue
+            f = inner / outer
+            col = tuple(int(round(fc * f + lc * (1 - f) * 0.35 + fc * (1 - f) * 0.65)) for fc, lc in zip(face, line))
+            row.append(col + (255 * outer // n,))
+        rows.append(row)
+    # the program's own icon, two thirds of the tile, in its middle
+    w = max(int(round(s * 0.64)), 1)
+    icon = _resize(img, w, w)
+    off = (s - w) // 2
+    for yy in range(w):
+        for xx in range(w):
+            p = icon[yy][xx]
+            if p[3]:
+                rows[off + yy][off + xx] = _over(rows[off + yy][off + xx], p)
+    return rows
+
+
+def _halve_rows(rows):
+    """Half as tall (the old rectangular modes), each pair averaged."""
+    out = []
+    for y in range(0, len(rows) - 1, 2):
+        a, b = rows[y], rows[y + 1]
+        row = []
+        for p, q in zip(a, b):
+            al = p[3] + q[3]
+            if al == 0:
+                row.append((0, 0, 0, 0))
+            else:
+                row.append(tuple((p[c] * p[3] + q[c] * q[3]) // al for c in range(3)) + (al // 2,))
+        out.append(row)
+    if len(rows) % 2:
+        out.append(rows[-1])
+    return out
+
+
+def _theme_sprite(theme_dir, leaf, name):
+    """A sprite of the theme's layer, as rows of (r, g, b, a), or None."""
+    path = os.path.join(theme_dir, leaf)
+    if not os.path.exists(path):
+        return None
+    data = open(path, "rb").read()
+    count, first, _ = struct.unpack_from("<III", data, 0)
+    at = first - 4
+    for _ in range(count):
+        nx, nm, ww, h1, fb, lb, io, mo, mode = struct.unpack_from("<I12sIIIIIII", data, at)
+        if nm.split(b"\0")[0].decode("latin-1").lower() == name and lb == 31 and fb == 0:
+            w, h = ww + 1, h1 + 1
+            rows = []
+            for y in range(h):
+                row = []
+                for x in range(w):
+                    v, = struct.unpack_from("<I", data, at + io + (y * w + x) * 4)
+                    row.append((v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24))
+                rows.append(row)
+            return rows
+        at += nx
+    return None
+
+
+def paper_sprites(name, img, out, icon=None, theme_dir=None):
+    """!SpritesP, !SpritesP22 and !SpritesP11 for an application: the
+    theme's own drawing when icon (the entry's Icon) is one PAPER_ART
+    names and theme_dir (Themes.Modern) has it, else img (as png_read
+    gives it) on Paper's tile."""
+    name = name.lower()[:12]
+    small = "sm" + name[:10]
+    art = PAPER_ART.get(icon or "")
+    os.makedirs(out, exist_ok=True)
+    for leaf, xx, yy in _PAPER_SETS:
+        scale = 2 if xx == 0 else 1
+        big = sm = None
+        if art and theme_dir:
+            src = {"!SpritesP,ff9": "Icons,ff9", "!SpritesP22,ff9": "Icons22,ff9",
+                   "!SpritesP11,ff9": "Icons11,ff9"}[leaf]
+            big = _theme_sprite(theme_dir, src, art)
+            sm = _theme_sprite(theme_dir, src, "sm" + art) or None
+        if big is None:
+            big = _paper_tile(img, 34 * scale)
+            if yy == 2:
+                big = _halve_rows(big)
+        if sm is None:
+            sm = _paper_tile(img, 17 * scale)
+            if yy == 2:
+                sm = _halve_rows(sm)
+        mode = _ro5_mode(xx, yy)
+        sp = [_sprite32(name, big, mode), _sprite32(small, sm, mode)]
+        body = b"".join(sp)
+        with open(os.path.join(out, leaf), "wb") as f:
+            f.write(struct.pack("<III", len(sp), 16, 16 + len(body)) + body)
+
+
+def paper_boot_line(dollar_dir="<Obey$Dir>"):
+    """The !Boot line that gives the Filer the Paper icons in Modern."""
+    return ('If "<Wimp$Theme>" LEFT 6 = "Modern" Then IconSprites %s.!SpritesP '
+            'Else IconSprites %s.!Sprites' % (dollar_dir, dollar_dir))

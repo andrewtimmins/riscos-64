@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""png2sprite.py <name> <image> <out dir>: an application's icon, as a
+"""png2sprite.py <name> <image> <out dir> [<icon name>]: an application's icon, as a
 freedesktop program ships it (a hicolor PNG), made into the three sprite
 files a RISC OS 5.30 application carries, laid out as !Unix's are
 (Sources.SystemRes.DesktopBoot.Unix.App.Themes):
@@ -32,6 +32,8 @@ import sys
 from PIL import Image
 
 BACKGROUND = (0xDD, 0xDD, 0xDD)
+PAPER_THEME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SystemRes",
+                           "DesktopBoot", "Themes", "Modern")
 
 
 def prepare(src, w, h):
@@ -95,10 +97,11 @@ def area(sprites):
 
 
 def main():
-    if len(sys.argv) != 4:
+    if len(sys.argv) not in (4, 5):
         sys.stderr.write(__doc__)
         sys.exit(2)
     name, path, out = sys.argv[1].lower()[:12], sys.argv[2], sys.argv[3]
+    icon = sys.argv[4] if len(sys.argv) == 5 else None
     src = Image.open(path).convert("RGBA")
     # An image with nothing in it at least half opaque makes sprites that
     # draw nothing: an icon that takes its room on the icon bar and shows
@@ -117,7 +120,16 @@ def main():
     for leaf, sprites in files.items():
         with open(os.path.join(out, leaf), "wb") as f:
             f.write(area(sprites))
-    print("png2sprite: %s from %s -> %s (!Sprites, !Sprites22, !Sprites11)" % (name, path, out))
+    # The Modern theme's: the same icon as one of Paper's family (mkdebapp
+    # purepy.paper_sprites; the application's !Boot gives these to
+    # *IconSprites while Wimp$Theme is Modern).
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "mkdebapp"))
+    import purepy
+    rgba = src.convert("RGBA")
+    img = (rgba.width, rgba.height, [list(rgba.getdata())[y * rgba.width:(y + 1) * rgba.width]
+                                     for y in range(rgba.height)])
+    purepy.paper_sprites(name, img, out, icon, PAPER_THEME if os.path.isdir(PAPER_THEME) else None)
+    print("png2sprite: %s from %s -> %s (!Sprites, !Sprites22, !Sprites11, !SpritesP*)" % (name, path, out))
 
 
 if __name__ == "__main__":
