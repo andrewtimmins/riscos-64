@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""wifirate: TCP throughput to and from a RiscOS-64 machine on Wi-Fi, from
+this host (twifirate, 06/12/2026: the Pinebook Pro's Wi-Fi ran at ~1 Mbps).
+
+  wifirate HOST [-b BYTES] [-p PORT] [--me ADDR] [--pm LIST] [--no-ping]
+           [--rounds N]
+
+HOST is the machine (name or address; RemoteDebug's port as Tools/pi/rd,
+RD_PORT).  Nothing is installed on it: it needs RemoteDebug listening and
+allowing this host, the Internet module's *InetFetch and *Firewall, and
+the WiFi module's *WiFiInfo, all in the ROM.
+
+Each round, for each power save mode in --pm (WiFi$PowerSave, which the
+WiFi module applies within 5 s of a change from twifirate's kernel on;
+"-" leaves the variable alone, the default):
+
+  1. ping from here, 20 one second apart and 25 at 0.2 s: in power save
+     the one-second pings wait for the chip's next beacon (up to ~100 ms),
+     the quick ones need not (PM 2 sleeps after 200 ms idle; PM 1 always)
+  2. host -> machine: this script serves BYTES over HTTP on PORT and the
+     machine fetches them (*InetFetch -crc http://ME:PORT/); the rate from
+     here (request to the machine's close) and the machine's own, the CRC
+     compared, and this end's TCP_INFO as it sends: round trip time, the
+     window the machine offers, retransmissions, and how long the sender
+     was held by that window (rwnd_limited)
+  3. machine -> host: the machine sends BYTES (*InetFetch -listen PORT+1
+     BYTES, with *Firewall allow PORT+1/tcp local for the run) and this
+     script reads them; the rate, the CRC, this end's TCP_INFO as it reads
+  4. *WiFiInfo and *InetStat -s before and after, and every counter in
+     them that changed
+
+Things to know:
+  - the SDIO clock (WiFi$SDIOClock, MHz) needs *WiFiOn, which takes the
+    link down: not from here over Wi-Fi; use the serial line or the dock's
+    Ethernet, then run this again
+  - rd cmd waits at most 100 s (RemoteDebug CMD_LIMIT_CS): keep BYTES
+    small enough for the slowest rate expected (4 MB at 1 Mbps is 34 s)
+  - the board is Andy's when he is testing: ask before running this
+Exit status: 0 if every transfer finished with the right CRC, 1 if not,
+2 on a usage error.
+"""
+import argparse
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+RD = os.path.join(HERE, "..", "pi", "rd")
+TCP_INFO = getattr(socket, "TCP_INFO", 11)
+
+
+def rd_cmd(host, line, timeout=150):
+    """A * command on the machine through Tools/pi/rd; what it printed."""
+    p = subprocess.run([RD, host, "cmd", line], capture_output=True, timeout=timeout)
+    out = p.stdout.decode("latin-1")
+    if p.returncode != 0:
+        out += "[rd: %s]" % p.stderr.decode("latin-1").strip()
+    return out
+
+
+def tcp_info(s):
+    """The fields of Linux's struct tcp_info that say why a transfer went
+    at the rate it did (include/uapi/linux/tcp.h; offsets from it)."""
+    try:
+        b = s.getsockopt(socket.IPPROTO_TCP, TCP_INFO, 232)
+    except OSError:
+        return {}
+    u32 = lambda o: struct.unpack_from("<I", b, o)[0] if len(b) >= o + 4 else None
+    u64 = lambda o: struct.unpack_from("<Q", b, o)[0] if len(b) >= o + 8 else None
+    return {
+        "rto_us": u32(8), "snd_mss": u32(16), "unacked": u32(24), "lost": u32(32),
+        "rtt_us": u32(68), "rttvar_us": u32(72), "snd_cwnd": u32(80),
+        "rcv_rtt_us": u32(92), "rcv_space": u32(96), "total_retrans": u32(100),
+        "min_rtt_us": u32(148), "busy_us": u64(168), "rwnd_limited_us": u64(176),
+        "sndbuf_limited_us": u64(184), "bytes_retrans": u64(208),
+        "rcv_ooopack": u32(224), "snd_wnd": u32(228),
+    }
+
+
+def pattern(n):
+    """*InetFetch -listen's bytes: byte i is i*7 + i/256 (Internet c.commands)."""
+    out = bytearray(n)
+    for i in range(n):
+        out[i] = (i * 7 + (i >> 8)) & 0xFF
+    return bytes(out)
+
+
+def ping(host, count, interval):
+    try:
+        p = subprocess.run(["ping", "-n", "-q", "-c", str(count), "-i", str(interval), host],
+                           capture_output=True, timeout=count * interval + 15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "ping failed: %s" % e
+    text = p.stdout.decode("latin-1")
+    m = re.search(r"(\d+)% packet loss.*?= ([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+) ms", text, re.S)
+    if not m:
+        return text.strip().splitlines()[-1] if text.strip() else "no answer"
+    return "loss %s%%, min %s avg %s max %s mdev %s ms" % m.groups()
+
+
+def summarise(samples, field, scale=1.0, unit=""):
+    vals = [s[field] for s in samples if s.get(field) is not None]
+    if not vals:
+        return "-"
+    return "min %.1f median %.1f max %.1f%s" % (min(vals) * scale,
+                                                sorted(vals)[len(vals) // 2] * scale,
+                                                max(vals) * scale, unit)
+
+
+def host_to_machine(host, me, port, nbytes):
+    """Serve nbytes over HTTP; the machine fetches them with *InetFetch."""
+    body = os.urandom(nbytes)
+    crc = zlib.crc32(body) & 0xFFFFFFFF
+    result = {"samples": [], "error": None}
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("", port))
+    srv.listen(1)
+    srv.settimeout(60)
+
+    def serve():
+        try:
+            c, _ = srv.accept()
+            c.settimeout(120)
+            req = b""
+            while b"\r\n\r\n" not in req:
+                d = c.recv(4096)
+                if not d:
+                    raise OSError("the request ended early")
+                req += d
+            t0 = time.time()
+            c.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                      b"Content-Length: %d\r\nConnection: close\r\n\r\n" % nbytes)
+            at, last = 0, 0.0
+            while at < nbytes:
+                n = c.send(body[at:at + 65536])
+                at += n
+                if time.time() - last >= 0.05:
+                    last = time.time()
+                    result["samples"].append(tcp_info(c))
+            c.shutdown(socket.SHUT_WR)
+            while True:                      # until the machine has it all and closes
+                info = tcp_info(c)
+                result["samples"].append(info)
+                c.settimeout(0.05)
+                try:
+                    if not c.recv(4096):
+                        break
+                except socket.timeout:
+                    continue
+            result["seconds"] = time.time() - t0
+            result["final"] = tcp_info(c)
+            c.close()
+        except OSError as e:
+            result["error"] = str(e)
+        finally:
+            srv.close()
+
+    t = threading.Thread(target=serve)
+    t.start()
+    out = rd_cmd(host, "InetFetch -crc http://%s:%d/" % (me, port))
+    t.join(150)
+    result["machine"] = out.strip()
+    m = re.search(r"CRC-32 &([0-9A-Fa-f]{8})", out)
+    result["crc_ok"] = bool(m) and int(m.group(1), 16) == crc
+    return result
+
+
+def machine_to_host(host, port, nbytes):
+    """The machine sends nbytes (*InetFetch -listen PORT BYTES); read them."""
+    want = zlib.crc32(pattern(nbytes)) & 0xFFFFFFFF
+    result = {"samples": [], "error": None}
+    out = {}
+    rd_cmd(host, "Firewall allow %d/tcp local" % port)
+    t = threading.Thread(target=lambda: out.update(
+        text=rd_cmd(host, "InetFetch -listen %d %d" % (port, nbytes))))
+    t.start()
+    s = None
+    for _ in range(100):                     # until the machine is listening
+        try:
+            s = socket.create_connection((host, port), timeout=5)
+            break
+        except OSError:
+            time.sleep(0.1)
+    if s is None:
+        result["error"] = "could not connect to port %d" % port
+    else:
+        got, crc, t0, last = 0, 0, None, 0.0
+        s.settimeout(120)
+        try:
+            while True:
+                d = s.recv(1 << 16)
+                if not d:
+                    break
+                if t0 is None:
+                    t0 = time.time()
+                got += len(d)
+                crc = zlib.crc32(d, crc)
+                if time.time() - last >= 0.05:
+                    last = time.time()
+                    result["samples"].append(tcp_info(s))
+        except OSError as e:
+            result["error"] = str(e)
+        result["seconds"] = time.time() - (t0 or time.time())
+        result["final"] = tcp_info(s)
+        result["got"] = got
+        result["crc_ok"] = got == nbytes and (crc & 0xFFFFFFFF) == want
+        s.close()
+    t.join(150)
+    rd_cmd(host, "Firewall deny %d/tcp" % port)
+    result["machine"] = out.get("text", "").strip()
+    return result
+
+
+NUMBER = re.compile(r"(-?\d+)")
+
+
+def counters_changed(before, after):
+    """Lines of *InetStat -s and *WiFiInfo whose numbers moved."""
+    b_lines, a_lines = before.splitlines(), after.splitlines()
+    out = []
+    for b, a in zip(b_lines, a_lines):
+        if NUMBER.sub("#", b) != NUMBER.sub("#", a):
+            continue                         # not the same line
+        nb, na = [int(x) for x in NUMBER.findall(b)], [int(x) for x in NUMBER.findall(a)]
+        if nb != na:
+            deltas = ", ".join("%+d" % (y - x) for x, y in zip(nb, na) if y != x)
+            out.append("  %s   (%s)" % (a.strip(), deltas))
+    return out
+
+
+def report(title, r, nbytes):
+    print("  %s:" % title)
+    if r.get("error"):
+        print("    error: %s" % r["error"])
+    if "seconds" in r and r["seconds"] > 0:
+        print("    %d bytes in %.2f s: %.0f KB/s, %.2f Mbit/s, CRC %s" % (
+            nbytes, r["seconds"], nbytes / r["seconds"] / 1024, nbytes * 8 / r["seconds"] / 1e6,
+            "right" if r.get("crc_ok") else "WRONG or incomplete"))
+    print("    the machine said: %s" % (r.get("machine") or "-").replace("\n", " | "))
+    s = r["samples"]
+    if s:
+        print("    rtt (this end's estimate): %s" % summarise(s, "rtt_us", 0.001, " ms"))
+        if s[0].get("snd_wnd"):
+            print("    window the machine offers: %s" % summarise(s, "snd_wnd", 1 / 1024, " KB"))
+            print("    congestion window: %s segments" % summarise(s, "snd_cwnd"))
+        if s[0].get("rcv_rtt_us"):
+            print("    receiver's rtt: %s" % summarise(s, "rcv_rtt_us", 0.001, " ms"))
+    f = r.get("final") or {}
+    if f:
+        keys = ("total_retrans", "bytes_retrans", "lost", "rcv_ooopack", "busy_us",
+                "rwnd_limited_us", "sndbuf_limited_us", "min_rtt_us")
+        print("    at the end: " + ", ".join("%s %s" % (k, f[k]) for k in keys
+                                             if f.get(k) is not None))
+        if f.get("busy_us"):
+            print("    held by the machine's window %.0f%% of the time" %
+                  (100.0 * (f.get("rwnd_limited_us") or 0) / f["busy_us"]))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("host")
+    ap.add_argument("-b", "--bytes", type=int, default=4 << 20)
+    ap.add_argument("-p", "--port", type=int, default=5401)
+    ap.add_argument("--me", help="this host's address as the machine reaches it")
+    ap.add_argument("--pm", default="-",
+                    help="power save modes to try, e.g. 2,0,1 (WiFi$PowerSave); - leaves it")
+    ap.add_argument("--rounds", type=int, default=1)
+    ap.add_argument("--no-ping", action="store_true")
+    a = ap.parse_args()
+    host = a.host.split(":")[0]
+    if a.me is None:
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.connect((host, 9))
+        a.me = u.getsockname()[0]
+        u.close()
+    if ":" in a.host:
+        os.environ["RD_PORT"] = a.host.split(":")[1]
+    ok = True
+    print("wifirate: %s from %s, %d bytes each way, %s" % (host, a.me, a.bytes,
+                                                        time.strftime("%d/%m/%Y %H:%M:%S")))
+    for rnd in range(a.rounds):
+        for pm in a.pm.split(","):
+            if pm != "-":
+                print(rd_cmd(host, "Set WiFi$PowerSave %s" % pm).strip())
+                time.sleep(6)                # the WiFi worker looks every 5 s
+            print("\n== round %d, WiFi$PowerSave %s ==" % (rnd + 1, pm))
+            wifi_before = rd_cmd(host, "WiFiInfo")
+            stat_before = rd_cmd(host, "InetStat -s")
+            for line in wifi_before.splitlines():
+                if line.startswith(("Chip:", "Bus:", "Power save:", "wl0:", "Network:")):
+                    print("  " + line.strip())
+            if not a.no_ping:
+                print("  ping, 1 s apart:   %s" % ping(host, 20, 1))
+                print("  ping, 0.2 s apart: %s" % ping(host, 25, 0.2))
+            r = host_to_machine(host, a.me, a.port, a.bytes)
+            report("host -> machine (*InetFetch)", r, a.bytes)
+            ok &= bool(r.get("crc_ok"))
+            r = machine_to_host(host, a.port + 1, a.bytes)
+            report("machine -> host (*InetFetch -listen)", r, a.bytes)
+            ok &= bool(r.get("crc_ok"))
+            changed = counters_changed(wifi_before + "\n" + stat_before,
+                                       rd_cmd(host, "WiFiInfo") + "\n" +
+                                       rd_cmd(host, "InetStat -s"))
+            print("  counters that moved (WiFiInfo, InetStat -s):")
+            print("\n".join(changed) if changed else "  (none)")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(1)

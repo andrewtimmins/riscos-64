@@ -315,6 +315,19 @@ int main(void)
 
   h->stop();
   check(R(0x10) == 0, "stopped: the clock off");
+
+  /* clk_sdio from GPLL (HAL_RK3399 c.pbp, 06/12/2026): 594 MHz / 6 is
+   * 99 MHz, 49.5 MHz after Rockchip's halving.  Identification just under
+   * 400 kHz, default speed 24.75 MHz, high speed 49.5 MHz. */
+  e = h->start(0x1000, 99000000u);
+  check(e == NULL && R(0x08) == 62, "400 kHz from 49.5 MHz is CLKDIV 62 (399 kHz)");
+  e = h->set_clock(25000000u, &made);
+  check(e == NULL && R(0x08) == 1 && made == 24750000u, "25 MHz asked: 24.75 MHz, CLKDIV 1");
+  e = h->set_clock(50000000u, &made);
+  check(e == NULL && R(0x08) == 0 && made == 49500000u, "50 MHz asked: 49.5 MHz, undivided");
+  e = h->set_clock(12000000u, &made);
+  check(e == NULL && R(0x08) == 3 && made <= 12000000u, "12 MHz asked: 8.25 MHz, CLKDIV 3");
+  h->stop();
   printf("sdiodwtest: %u checks, %u failed\n", checks, failures);
   return failures != 0;
 }
