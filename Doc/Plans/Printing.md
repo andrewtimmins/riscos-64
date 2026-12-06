@@ -613,8 +613,15 @@ smallest correct way, chosen over the two Printing-Network.md 3 named:
   shows Two-sided and Colour on its Page Setup tab.
 - GTK's stock `file` backend (Print to File: PDF, PostScript, SVG) is
   built beside it from GTK's own source, unchanged.
-- Which backends GTK loads is its setting gtk-print-backends; the RISC OS
-  settings.ini (recipes/gtk3-theme-riscos) says `file,riscos`.
+- Which backends GTK loads is its setting gtk-print-backends.  !UnixGUI's
+  launcher writes `file,riscos` into the settings.ini it makes for every
+  start (XDG_CONFIG_HOME, which wins over any other), and puts
+  !UnixGUI.lib.gtk-3.0 on GTK_PATH beside GTK's own /usr/lib/gtk-3.0.
+  (A line in the theme's settings.ini was not enough: the launcher
+  replaces XDG_CONFIG_DIRS and copies that file only when it is newer.)
+- libcups.so.2 must be recipes/libcups's (on PrintSpool), in !Unix.lib.
+  The libcups.so.2 that mkdebapp put in !LibreOffice.lib on the cards is
+  the old compatibility stub (24 names, no printers).
 
 What it reaches: every GTK 3 program on the shared libgtk-3.so.0 (the
 ports built link=shared, and Debian's GTK programs).  A statically linked
