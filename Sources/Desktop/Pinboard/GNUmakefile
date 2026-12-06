@@ -17,6 +17,7 @@
 # its own, on KernelLib (Tools.mk.resources/mk).
 #
 #   gmake          build work/Pinboard (the module) and work/PinboardTask
+#   gmake test     the weather card's host test (test.GNUmakefile)
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
@@ -32,7 +33,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(WORK)/inc -I$(OBJ) -I$(KERNELLIB)/$(WORK)/i
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools clean test FORCE
 .SECONDARY:
 
 all: $(WORK)/Pinboard
@@ -74,7 +75,7 @@ TASK_OBJS := $(OBJ)/sdk/startloop.o $(OBJ)/sdk/messages.o $(OBJ)/sdk/help.o $(OB
              $(OBJ)/sdk/backdrop.o $(OBJ)/sdk/icons.o $(OBJ)/sdk/buffered.o $(OBJ)/sdk/mouse.o \
              $(OBJ)/sdk/drag.o $(OBJ)/sdk/menu.o $(OBJ)/sdk/menuselect.o $(OBJ)/sdk/tidy.o \
              $(OBJ)/sdk/tail.o $(OBJ)/sdk/bufferi.o $(OBJ)/sdk/desktop.o $(OBJ)/sdk/wallpaper.o \
-             $(OBJ)/sdk/widgets.o $(OBJ)/sdk/look.o
+             $(OBJ)/sdk/widgets.o $(OBJ)/sdk/look.o $(OBJ)/sdk/weather.o $(OBJ)/sdk/wxcard.o
 
 $(WORK)/PinboardTask: $(TASK_OBJS) $(SDK_LIBC)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
@@ -84,6 +85,11 @@ $(WORK)/PinboardTask: $(TASK_OBJS) $(SDK_LIBC)
 $(WORK)/Messages: Resources/UK/Messages Resources/UK/CmdHelp
 	@mkdir -p $(WORK)
 	cat Resources/UK/Messages Resources/UK/CmdHelp > $@
+
+# The weather card's plain C (c.weather, c.wxcard), tested on this
+# computer by test.weathertest.
+test:
+	$(MAKE) -C test
 
 # Without its debugging information, and typed &E1F by its name, which is
 # what makes *Run run it (Tools.resgen).

@@ -50,7 +50,8 @@ force is read with Wimp_ReadSysInfo 64 before the backdrop is first drawn
 | Fit | `Scale`, `Centre`, `Tile` |
 | Slides, Minutes | slideshow folder and interval (default 30) |
 | Colour, Colour2 | `&RRGGBB` |
-| Place | weather location `lat,lon` (empty hides the weather card) |
+| Place | the weather's place: a name (`Bristol`, `Leeds, UK`) or `lat,lon`; empty: the card asks for one |
+| Units | `C` (the default) or `F`, the weather's temperatures |
 | FolderPath | another folder instead of `Users$Home.Desktop` |
 | Display1 to Display3 | a picture for each further display |
 
@@ -59,7 +60,10 @@ force is read with Wimp_ReadSysInfo 64 before the backdrop is first drawn
 Other files: `Choices:Pinboard.Widgets` (one line per widget,
 `<name> <on> <x> <y>`, in `[Classic]` and `[Modern]` sections),
 `Choices:Pinboard.Notes` (the notes card's text), `Choices:Pinboard.Places`
-(where the Desktop folder's files are placed) (`h/desktop`).
+(where the Desktop folder's files are placed) (`h/desktop`),
+`Choices:Pinboard.Weather` (the places the weather's names were found to
+be: what was typed, latitude, longitude, name, region, country, separated
+by tabs, the newest first, eight at most; `h/weather`).
 
 ### The Desktop folder
 
@@ -89,10 +93,26 @@ Wimp would.
 Cards drawn on the backdrop, behind every window: Clock (with the month's
 calendar), Weather, Status (battery and network), Recent files, Notes.
 Each is off until turned on from the desktop's menu (Widgets) or the
-Pinboard page, and is moved by dragging. The weather comes from Open-Meteo
-(no key), fetched every half hour on a worker thread with the Internet
-module's SWIs; only the two numbers of the place typed on the Pinboard page
-are sent, and with no place nothing is fetched (`c/widgets`, header).
+Pinboard page, and is moved by dragging.
+
+The weather comes from Open-Meteo (open data, no key, plain HTTP), on a
+worker thread with the Internet module's SWIs (`c/widgets`). The place is
+typed on the Pinboard page as a name, looked up once with Open-Meteo's
+geocoding service (`geocoding-api.open-meteo.com`, sent the name and
+nothing else; `UK` after a comma is asked as `GB`) and remembered in
+`Choices:Pinboard.Weather`, or as two numbers. The forecast
+(`api.open-meteo.com`) is sent only the latitude and longitude rounded to
+two places, every half hour. The card is always shown when it is on, and
+says what it is doing (`c/wxcard`): with no place, "Choose a place..."
+(a click opens the Pinboard page at the place, through `PinSetup$Show`);
+while asking, "Getting the weather for <place>..."; on a failure, why (No
+network, Place not found, No answer from the weather service) and "Click
+to try again", asked again by itself after 30 seconds, then longer each
+time up to the half hour; answered, the place, the temperature, the day's
+high and low, the weather in words and as an icon, and when it was
+updated. A reading that cannot be renewed stays for three hours, saying
+so. The replies' parsing and the card are plain C, tested on the build
+machine against captured replies (`test/`, `gmake test`).
 
 ### Wallpapers
 

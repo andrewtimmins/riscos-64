@@ -735,7 +735,41 @@ static void pinboard(void)
     CHECK(showed("Show the files in my Desktop folder") && showed("Keep them arranged"));
     m.section = PP_SEC_WIDGETS;
     shot("pinboard-widgets", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
-    CHECK(showed("Clock and calendar") && showed("Weather for"));
+    CHECK(showed("Clock and calendar") && showed("Weather for") && showed("Celsius") && !showed("Found:"));
+    /* The weather card's place as a name, its units, and the place the
+     * Pinboard found for it (Choices:Pinboard.Weather; Andy, 06/12/2026:
+     * the card did nothing, and wanted two numbers for its place). */
+    {
+      static char   again[4096];
+      pp_settings_t w = d;
+
+      w.widget[1] = true;
+      snprintf(w.place, sizeof w.place, "Leeds, UK");
+      w.fahrenheit = true;
+      pp_desk_file(NULL, &w, desk, sizeof desk);
+      CHECK(strstr(desk, "Place Leeds, UK\n") != NULL && strstr(desk, "Units F\n") != NULL);
+      memset(&c, 0, sizeof c);
+      c.modern = true;
+      pp_defaults(&c);
+      CHECK(!c.fahrenheit && c.place[0] == 0);
+      pp_desk_read(desk, &c);
+      CHECK(c.fahrenheit && strcmp(c.place, "Leeds, UK") == 0);
+      w.fahrenheit = false;
+      pp_desk_file(desk, &w, again, sizeof again);
+      CHECK(strstr(again, "Units C\n") != NULL && strstr(again, "Units F\n") == NULL);
+      m.page = w;
+      m.now = w;
+      snprintf(m.wx_cache, sizeof m.wx_cache, "| The weather's places\nBristol\t51.4552\t-2.5967\tBristol\tEngland\t"
+               "United Kingdom\nleeds, uk\t53.7965\t-1.5479\tLeeds\tEngland\tUnited Kingdom\n");
+      m.section = PP_SEC_WIDGETS;
+      shot("pinboard-weather", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+      CHECK(showed("Found: Leeds, England, United Kingdom") && showed("Fahrenheit") &&
+            showed("Only the place you type and its rounded position are sent, to Open-Meteo."));
+      snprintf(m.page.place, sizeof m.page.place, "51.45,-2.59");
+      shot(NULL, PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+      CHECK(!showed("Found:"));
+      m.wx_cache[0] = 0;
+    }
     m.section = PP_SEC_ICONS;
     shot("pinboard-icons-modern", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
     CHECK(showed("Send minimised windows to the window list and Alt+Tab"));
