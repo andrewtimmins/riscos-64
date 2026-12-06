@@ -926,8 +926,10 @@ static void theme(void)
   m.page.modern = true;
   snprintf(m.page.picture, sizeof m.page.picture, "Pastel");
   shot("theme-modern", TP_WIDTH, NULL, tp_layout_v, &m);
-  CHECK(showed("Modern dark") && showed("Title bar buttons") && showed("RISC OS (both sides)") &&
+  CHECK(showed("Dark") && showed("Auto") && showed("Title bar buttons") && showed("RISC OS (both sides)") &&
         showed("Translucent menus and icon bar") && showed("Pastel"));
+  /* Doc.Plans.Accent: the accessibility group */
+  CHECK(showed("Accessibility") && showed("High contrast") && showed("Text size") && showed("Larger"));
   m.page.dark = true;
   m.page.arrows = true;
   m.page.buttons = THEME_BUTTONS_RIGHT;
@@ -939,6 +941,11 @@ static void theme(void)
   snprintf(m.ed_path, sizeof m.ed_path, "ADFS::HardDisc.$.Pictures.Dune");
   shot("theme-picture-dialogue", TP_DWIDTH, NULL, tp_dialogue_v, &m);
   CHECK(showed("drag a sprite or JPEG"));
+  m.dkind = 1;
+  snprintf(m.ed_colour, sizeof m.ed_colour, "&123456");
+  shot("theme-accent-dialogue", TP_DWIDTH, NULL, tp_dialogue_v, &m);
+  CHECK(showed("&RRGGBB") && showed("Your own colour"));
+  m.dkind = 0;
   m.page.modern = false;
   shot("theme-classic", TP_WIDTH, NULL, tp_layout_v, &m);
   CHECK(showed("Sovereign") && showed("3D window borders") && !showed("Title bar buttons"));
