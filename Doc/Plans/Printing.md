@@ -622,6 +622,23 @@ smallest correct way, chosen over the two Printing-Network.md 3 named:
 - libcups.so.2 must be recipes/libcups's (on PrintSpool), in !Unix.lib.
   The libcups.so.2 that mkdebapp put in !LibreOffice.lib on the cards is
   the old compatibility stub (24 names, no printers).
+- Debian programs made by mkdebapp (Mousepad) preload libdebstubs.so,
+  which still exports the compatibility stubs' cupsGetDests, cupsPrintFile2,
+  ippErrorString and the rest: preloaded names win.  So the backend binds
+  libcups with dlopen("libcups.so.2") and dlsym on that handle (beside its
+  own directory if not on the library path), and libcups is built with
+  -fno-semantic-interposition, so its calls to its own names (cupsPrintFile
+  to cupsPrintFile2) stay its own (no PLT calls to its exported names left).
+- The backend announces each printer (printer-added, then
+  printer-list-changed): GTK's get_printer_list collects its answer before
+  it asks the backend, so printers only added to the table never show.
+  printer_get_options is first called with no settings.
+- Proved on the Pinebook 06/12: Mousepad's Print dialogue lists Print to
+  File, PDF (default, Ready) and StoragePR4 (Ready), with Two-sided and
+  Colour; Print sent "Mousepad job #1" through the riscos backend to
+  PrintSpool, job 16, saved by the PDF printer as a 1-page A4 cairo PDF.
+  PrintSpool counted it as 0 pages (cairo 1.18 puts its page objects in
+  compressed object streams, which pdf_pages does not look inside).
 
 What it reaches: every GTK 3 program on the shared libgtk-3.so.0 (the
 ports built link=shared, and Debian's GTK programs).  A statically linked

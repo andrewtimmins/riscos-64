@@ -27,6 +27,8 @@
  * shared libgtk-3.so.0 (the ports built link=shared, and Debian's GTK
  * programs); a statically linked GTK program cannot load it. */
 
+#define _GNU_SOURCE 1 /* dladdr */
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -51,14 +53,62 @@ typedef struct {
   int            num_options;
   cups_option_t *options;
 } cups_dest_t;
-extern int         cupsGetDests (cups_dest_t **dests);
-extern void        cupsFreeDests (int num_dests, cups_dest_t *dests);
-extern const char *cupsGetOption (const char *name, int num_options, cups_option_t *options);
-extern int         cupsAddOption (const char *name, const char *value, int num_options, cups_option_t **options);
-extern void        cupsFreeOptions (int num_options, cups_option_t *options);
-extern int         cupsPrintFile (const char *name, const char *filename, const char *title,
-                                  int num_options, cups_option_t *options);
-extern const char *cupsLastErrorString (void);
+/* Bound from libcups.so.2 itself (dlopen and dlsym on its handle), not by
+ * name through the program: mkdebapp's Debian programs preload
+ * libdebstubs.so, whose cupsGetDests (the old compatibility stub) says
+ * there are no printers and would win over libcups's (06/12). */
+static struct {
+  gboolean     tried, ok;
+  int         (*GetDests) (cups_dest_t **);
+  void        (*FreeDests) (int, cups_dest_t *);
+  const char *(*GetOption) (const char *, int, cups_option_t *);
+  int         (*AddOption) (const char *, const char *, int, cups_option_t **);
+  void        (*FreeOptions) (int, cups_option_t *);
+  int         (*PrintFile) (const char *, const char *, const char *, int, cups_option_t *);
+  const char *(*LastErrorString) (void);
+} cups;
+
+static gboolean
+cups_bind (void)
+{
+  void *h;
+
+  if (cups.tried)
+    return cups.ok;
+  cups.tried = TRUE;
+  h = dlopen ("libcups.so.2", RTLD_NOW | RTLD_LOCAL);
+  if (h == NULL)
+    {
+      /* Not on the library path: beside the backends' directory. */
+      Dl_info  info;
+      char    *dir, *path;
+
+      if (dladdr ((void *) cups_bind, &info) && info.dli_fname != NULL)
+        {
+          dir = g_path_get_dirname (info.dli_fname);
+          path = g_build_filename (dir, "..", "libcups.so.2", NULL);
+          h = dlopen (path, RTLD_NOW | RTLD_LOCAL);
+          g_free (path);
+          g_free (dir);
+        }
+    }
+  if (h == NULL)
+    {
+      g_warning ("RiscOS print backend: %s", dlerror ());
+      return FALSE;
+    }
+  cups.GetDests = dlsym (h, "cupsGetDests");
+  cups.FreeDests = dlsym (h, "cupsFreeDests");
+  cups.GetOption = dlsym (h, "cupsGetOption");
+  cups.AddOption = dlsym (h, "cupsAddOption");
+  cups.FreeOptions = dlsym (h, "cupsFreeOptions");
+  cups.PrintFile = dlsym (h, "cupsPrintFile");
+  cups.LastErrorString = dlsym (h, "cupsLastErrorString");
+  cups.ok = cups.GetDests != NULL && cups.FreeDests != NULL && cups.GetOption != NULL &&
+            cups.AddOption != NULL && cups.FreeOptions != NULL && cups.PrintFile != NULL &&
+            cups.LastErrorString != NULL;
+  return cups.ok;
+}
 
 #define GTK_TYPE_PRINT_BACKEND_RISCOS (print_backend_riscos_type)
 #define GTK_PRINT_BACKEND_RISCOS(o)   (G_TYPE_CHECK_INSTANCE_CAST ((o), GTK_TYPE_PRINT_BACKEND_RISCOS, GtkPrintBackendRiscos))
@@ -74,15 +124,15 @@ static void
 riscos_request_printer_list (GtkPrintBackend *backend)
 {
   cups_dest_t *dests = NULL;
-  int          n = cupsGetDests (&dests);
+  int          n = cups_bind () ? cups.GetDests (&dests) : 0;
 
   for (int i = 0; i < n; i++)
     {
       cups_dest_t *d = &dests[i];
-      const char  *model = cupsGetOption ("printer-make-and-model", d->num_options, d->options);
-      const char  *where = cupsGetOption ("printer-location", d->num_options, d->options);
-      const char  *state = cupsGetOption ("printer-state", d->num_options, d->options);
-      const char  *accepting = cupsGetOption ("printer-is-accepting-jobs", d->num_options, d->options);
+      const char  *model = cups.GetOption ("printer-make-and-model", d->num_options, d->options);
+      const char  *where = cups.GetOption ("printer-location", d->num_options, d->options);
+      const char  *state = cups.GetOption ("printer-state", d->num_options, d->options);
+      const char  *accepting = cups.GetOption ("printer-is-accepting-jobs", d->num_options, d->options);
       GtkPrinter  *printer;
 
       if (d->instance != NULL || gtk_print_backend_find_printer (backend, d->name) != NULL)
@@ -99,10 +149,17 @@ riscos_request_printer_list (GtkPrintBackend *backend)
       gtk_printer_set_is_accepting_jobs (printer, accepting == NULL || strcmp (accepting, "false") != 0);
       gtk_printer_set_state_message (printer, state != NULL && strcmp (state, "4") == 0 ? "Printing"
                                      : state != NULL && strcmp (state, "5") == 0 ? "Stopped" : "Ready");
+      /* get_printer_list collected its answer before asking: announce. */
       gtk_print_backend_add_printer (backend, printer);
+      gtk_printer_set_is_new (printer, TRUE);
+      g_signal_emit_by_name (backend, "printer-added", printer);
+      gtk_printer_set_is_new (printer, FALSE);
       g_object_unref (printer);
     }
-  cupsFreeDests (n, dests);
+  if (cups.ok)
+    cups.FreeDests (n, dests);
+  if (n > 0)
+    g_signal_emit_by_name (backend, "printer-list-changed");
   gtk_print_backend_set_list_done (backend);
 }
 
@@ -134,7 +191,7 @@ riscos_printer_get_options (GtkPrinter          *printer,
 
   o = gtk_printer_option_new ("gtk-duplex", "Two-sided", GTK_PRINTER_OPTION_TYPE_PICKONE);
   gtk_printer_option_choices_from_array (o, 3, (char **) sides, (char **) sides_text);
-  v = gtk_print_settings_get (settings, "riscos-sides");
+  v = settings != NULL ? gtk_print_settings_get (settings, "riscos-sides") : NULL;  /* NULL at first */
   gtk_printer_option_set (o, v != NULL ? v : "one-sided");
   o->group = g_strdup ("GtkPrintDialogExtension");
   gtk_printer_option_set_add (set, o);
@@ -142,7 +199,7 @@ riscos_printer_get_options (GtkPrinter          *printer,
 
   o = gtk_printer_option_new ("gtk-color", "Colour", GTK_PRINTER_OPTION_TYPE_PICKONE);
   gtk_printer_option_choices_from_array (o, 2, (char **) colour, (char **) colour_text);
-  v = gtk_print_settings_get (settings, "riscos-color");
+  v = settings != NULL ? gtk_print_settings_get (settings, "riscos-color") : NULL;
   gtk_printer_option_set (o, v != NULL ? v : "color");
   o->group = g_strdup ("GtkPrintDialogExtension");
   gtk_printer_option_set_add (set, o);
@@ -275,17 +332,19 @@ riscos_print_stream (GtkPrintBackend        *backend,
         }
       close (fd);
     }
+  if (error == NULL && !cups_bind ())
+    error = g_error_new_literal (GTK_PRINT_ERROR, GTK_PRINT_ERROR_GENERAL, "libcups.so.2 is not there");
   if (error == NULL)
     {
       snprintf (copies, sizeof copies, "%d", gtk_print_settings_get_n_copies (settings));
-      nopts = cupsAddOption ("copies", copies, nopts, &opts);
+      nopts = cups.AddOption ("copies", copies, nopts, &opts);
       if ((v = gtk_print_settings_get (settings, "riscos-sides")) != NULL)
-        nopts = cupsAddOption ("sides", v, nopts, &opts);
+        nopts = cups.AddOption ("sides", v, nopts, &opts);
       if ((v = gtk_print_settings_get (settings, "riscos-color")) != NULL)
-        nopts = cupsAddOption ("print-color-mode", v, nopts, &opts);
-      if (cupsPrintFile (gtk_printer_get_name (printer), path, gtk_print_job_get_title (job), nopts, opts) == 0)
-        error = g_error_new (GTK_PRINT_ERROR, GTK_PRINT_ERROR_GENERAL, "%s", cupsLastErrorString ());
-      cupsFreeOptions (nopts, opts);
+        nopts = cups.AddOption ("print-color-mode", v, nopts, &opts);
+      if (cups.PrintFile (gtk_printer_get_name (printer), path, gtk_print_job_get_title (job), nopts, opts) == 0)
+        error = g_error_new (GTK_PRINT_ERROR, GTK_PRINT_ERROR_GENERAL, "%s", cups.LastErrorString ());
+      cups.FreeOptions (nopts, opts);
     }
   if (path != NULL)
     {
