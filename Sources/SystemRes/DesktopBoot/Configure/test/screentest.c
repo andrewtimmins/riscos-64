@@ -77,6 +77,51 @@ int main(void)
   CHECK(screen_parse_wimpmode(out, &x, &y, &l2, &rate));
   CHECK(x == 1600 && y == 900 && l2 == 4 && rate == 50);
 
+  /* The desktop's scale (Doc.Plans.SVGTheme 2.2, 7). */
+  {
+    uint32_t sc, fx, fy, px, py;
+    bool     au;
+
+    /* 100%, not Auto: the same text as before, so Classic's file is unchanged. */
+    screen_monitor_text_scaled(out, sizeof out, NULL, 1920, 1080, 5, 60, 100, false);
+    SAME(out, "WimpMode X1920 Y1080 C16M F60\n");
+    screen_monitor_text_scaled(out, sizeof out, NULL, 1920, 1080, 5, 60, 200, false);
+    SAME(out, "Set Desktop$Scale 200\nWimpMode X1920 Y1080 C16M F60 EX0 EY0\n");
+    screen_monitor_text_scaled(out, sizeof out, NULL, 1920, 1080, 5, 60, 150, true);
+    SAME(out, "Set Desktop$Scale Auto 150\nWimpMode X2560 Y1440 C16M EX0 EY0\n");
+    screen_monitor_text_scaled(out, sizeof out, NULL, 1920, 1080, 5, 60, 100, true);
+    SAME(out, "Set Desktop$Scale Auto 100\nWimpMode X1920 Y1080 C16M F60\n");
+    CHECK(screen_monitor_text_scaled(out, 30, NULL, 1920, 1080, 5, 60, 200, false) == 0);
+    CHECK(screen_parse_wimpmode("WimpMode X2560 Y1440 C16M EX0 EY0\n", &x, &y, &l2, &rate));
+    CHECK(x == 2560 && y == 1440 && l2 == 5 && rate == 0);
+    CHECK(screen_parse_wimpmode("WimpMode X1920 Y1080 C16M F60 EX0 EY0", &x, &y, &l2, &rate));
+    CHECK(rate == 60);
+    CHECK(screen_parse_scale("Set Desktop$Scale Auto 150\n", &sc, &au) && sc == 150 && au);
+    CHECK(screen_parse_scale("Set Desktop$Scale 200\n", &sc, &au) && sc == 200 && !au);
+    CHECK(screen_parse_scale("Set Desktop$Scale 999\n", &sc, &au) && sc == 100);
+    CHECK(!screen_parse_scale("WimpMode X1 Y1 C16M\n", &sc, &au));
+    /* Framestores, and back to the panel, for every step. */
+    for (uint32_t s = 100; s <= 200; s += 25) {
+      screen_scale_framestore(1920, 1080, s, &fx, &fy);
+      screen_scale_panel(fx, fy, s, &px, &py);
+      CHECK(px == 1920 && py == 1080);
+      CHECK(fx % 8 == 0);
+    }
+    screen_scale_framestore(1920, 1080, 175, &fx, &fy);
+    CHECK(fx == 2192 && fy == 1234);
+    screen_scale_framestore(1920, 1080, 125, &fx, &fy);
+    CHECK(fx == 3072 && fy == 1728);
+    /* Auto: a 24 inch 1080p monitor (53 cm, 92 dpi), the Pinebook's 14
+     * inch panel (31 cm, 157 dpi), a 27 inch 4K (60 cm, 163 dpi), a 13
+     * inch 4K (29 cm, 336 dpi); no size known. */
+    CHECK(screen_scale_auto(1920, 53, true) == 100);
+    CHECK(screen_scale_auto(1920, 31, true) == 150);
+    CHECK(screen_scale_auto(1920, 31, false) == 100);
+    CHECK(screen_scale_auto(3840, 60, true) == 150);
+    CHECK(screen_scale_auto(3840, 29, false) == 200);
+    CHECK(screen_scale_auto(1920, 0, true) == 100);
+  }
+
   /* The choices file: Andy's before the fault, kept through a Set that
    * keeps the saver. */
   n = screen_choices_text(out, sizeof out,
