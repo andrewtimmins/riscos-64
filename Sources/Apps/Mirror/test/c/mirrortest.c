@@ -48,6 +48,7 @@
 #include "adbmdns.h"
 #include "adbpair.h"
 #include "adbtls.h"
+#include "rate.h"
 #include "scrcpy.h"
 #include "spake2.h"
 #include "mbedtls/sha256.h"
@@ -126,6 +127,7 @@ static void on_packet(void *ctx, const uint8_t *data, size_t len, bool config, b
 
 static void test_spake2(void);
 static void test_delayed_ack(void);
+static void test_rate(void);
 
 static int unit(void)
 {
@@ -254,6 +256,7 @@ static int unit(void)
     CHECK(adbmdns_heard(a, at, 0x0A000001u, ADBMDNS_PAIRING, f, 0) == 0);
   }
   test_delayed_ack();
+  test_rate();
   printf("Mirror unit: %d checks, %d failed\n", checks, failed);
   return failed != 0;
 }
@@ -663,6 +666,49 @@ static void test_delayed_ack(void)
   delayed_ack_run(false);
   push_run(true);
   push_run(false);
+}
+
+/* --- the phone's bit rate (c.rate) ----------------------------------------- *
+ * Mirror$BitRate's numbers; 1 Mbps over Wi-Fi and 4 by USB; halved after
+ * two 5 s periods more than 500 ms behind, to 250 kbps at least.  The
+ * lags are the board's (06/12/2026, 4 Mbps over the Pinebook's Wi-Fi:
+ * 60, 1637, 2139, 6946, 8388 ms). */
+static void test_rate(void)
+{
+  rate_t r;
+  bool   steps[8];
+  static const long board[] = { 60, 1637, 2139, 6946, 8388 };
+
+  CHECK(rate_parse("1000000") == 1000000u && rate_parse("1M") == 1000000u && rate_parse("500k") == 500000u);
+  CHECK(rate_parse(" 2m ") == 2000000u && rate_parse("4000000") == 4000000u && rate_parse("1024") == 1024u);
+  CHECK(rate_parse("") == 0 && rate_parse("abc") == 0 && rate_parse("12x") == 0 && rate_parse(NULL) == 0);
+  CHECK(rate_parse("250000000") == 0 && rate_parse("k") == 0);
+
+  rate_init(&r, 0, false);
+  CHECK(r.rate == RATE_WIFI && r.floor == RATE_FLOOR);
+  rate_init(&r, 0, true);
+  CHECK(r.rate == RATE_USB);
+  rate_init(&r, 2000000u, false);
+  CHECK(r.rate == 2000000u);
+  rate_init(&r, 100000u, false);              /* asked for less than the floor: kept */
+  CHECK(r.rate == 100000u && !rate_period(&r, 900) && !rate_period(&r, 900) && r.rate == 100000u);
+
+  /* The board's run at 4 Mbps: the third period (the second behind) halves it. */
+  rate_init(&r, 4000000u, false);
+  for (int i = 0; i < 5; i++)
+    steps[i] = rate_period(&r, board[i]);
+  CHECK(!steps[0] && !steps[1] && steps[2] && !steps[3] && steps[4]);
+  CHECK(r.rate == 1000000u);
+  ev("rate: the board's lags from 4 Mbps: halved at periods 3 and 5, now %u kbps", r.rate / 1000u);
+
+  /* From 1 Mbps: one period behind then caught up does nothing; a period
+   * with no packets neither counts nor clears; then the floor holds. */
+  rate_init(&r, 0, false);
+  CHECK(!rate_period(&r, 800) && !rate_period(&r, 300) && !rate_period(&r, 800));
+  CHECK(!rate_period(&r, -1) && rate_period(&r, 900) && r.rate == 500000u);
+  CHECK(!rate_period(&r, 501) && rate_period(&r, 501) && r.rate == 250000u);
+  CHECK(!rate_period(&r, 5000) && !rate_period(&r, 5000) && !rate_period(&r, 5000) && r.rate == 250000u);
+  CHECK(!rate_period(&r, 500) && !rate_period(&r, 500));         /* 500 is not more than 500 */
 }
 
 /* --- SPAKE2 (c.spake2) ---------------------------------------------------- */
