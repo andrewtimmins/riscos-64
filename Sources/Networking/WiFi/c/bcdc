@@ -68,6 +68,7 @@
 #define MAX_RX_DATASZ         8192u       /* 2048 was brcmfmac's frame, not a superframe or a long scan result */
 #define SD_REG_INTSTATUS      0x20u
 #define SD_REG_TOSBMAILBOX    0x40u
+#define SMB_NAK               (1u << 0)     /* frame NAK: send it again */
 #define SD_REG_TOHOSTMAILBOXDATA 0x4Cu
 #define I_HMB_FC_CHANGE       (1u << 5)
 #define I_HMB_FRAME_IND       (1u << 6)
@@ -86,6 +87,14 @@
 #define SBSDIO_SB_ACCESS_2_4B_FLAG 0x08000u
 #define SBSDIO_FUNC1_FRAMECTRL 0x1000Du
 #define SFC_RF_TERM           (1u << 0)
+#define SFC_WF_TERM           (1u << 1)
+#define SBSDIO_FUNC1_WFRAMEBCLO 0x10019u    /* sdio.h */
+#define SBSDIO_FUNC1_WFRAMEBCHI 0x1001Au
+#define SBSDIO_FUNC1_RFRAMEBCLO 0x1001Bu
+#define SBSDIO_FUNC1_RFRAMEBCHI 0x1001Cu
+#define SDIO_CCCR_ABORT       0x06u         /* include/linux/mmc/sdio.h */
+#define TXRETRIES             2u            /* sdio.c: a control frame tried 3 times */
+#define RXSKIP_CS             100           /* this driver's: a NAK unanswered for 1 s */
 
 /* bcdc.c */
 #define BCDC_DCMD_ERROR       0x01u
@@ -120,7 +129,17 @@ static _kernel_oserror err_toolong  = { 0x81CCA, "WiFi: a firmware command was t
 static _kernel_oserror err_window   = { 0x81CCB, "WiFi: the wireless firmware is not taking commands" };
 static _kernel_oserror err_nomem    = { 0x81CCC, "WiFi: not enough memory" };
 
-static uint8_t  tx_seq = 255, tx_max, rx_seq;   /* sdio.c:4685: tx_seq starts at WRAP - 1 */
+/* tx_seq is the next frame's sequence number, as Linux's (struct
+ * brcmf_sdio "Transmit sequence number (next)"): a frame carries it and it
+ * moves on once the frame is sent; one may be sent while tx_max - tx_seq
+ * is 1 to 127 (txctl_ok).  Until 06/12/2026 it was moved on before the
+ * frame was built, so each frame carried one more than Linux's would and
+ * one frame more than the firmware's window was sent whenever the window
+ * was full. */
+static uint8_t  tx_seq = 255, tx_max, rx_seq;   /* sdio.c:4474: tx_seq starts at WRAP - 1 */
+static bool     rxskip;                         /* a NAK sent, NAKHANDLED awaited (sdio.c) */
+static long     rxskip_at;
+static bool     rx_more;                        /* read_frames stopped at its bound */
 static uint16_t reqid;
 static uint8_t *txbuf, *rxbuf, *ctlraw;
 static bool     have_answer;
@@ -138,6 +157,8 @@ void bcdc_reset(void)
   rx_seq = 0;
   reqid = 0;
   have_answer = false;
+  rxskip = false;
+  rx_more = false;
   if (txbuf == NULL)
     txbuf = malloc(CTL_BUF);
   if (rxbuf == NULL)
@@ -207,6 +228,7 @@ static void deliver_event(const uint8_t *p, uint32_t len)
 
 unsigned bcdc_glom_dropped, bcdc_too_long;    /* frames dropped, for the scan's line (c.scan) */
 unsigned bcdc_rx_frames, bcdc_rx_errors, bcdc_tx_frames, bcdc_tx_errors, bcdc_tx_waits;
+unsigned bcdc_tx_stalls, bcdc_naks, bcdc_nak_timeouts;
 
 /* A whole frame, headers and all, of len bytes at f. */
 static void deliver(uint8_t *f, uint32_t len)
@@ -262,41 +284,102 @@ static void deliver(uint8_t *f, uint32_t len)
   }
 }
 
-/* brcmf_sdio_rxfail, the abort half: tell the chip to drop the frame. */
-static void rxfail(void)
+/* A receive failure said, rate-limited (06/12/2026: until then a failed
+ * read was counted and nothing said, and the Pinebook Pro left the network
+ * with nothing in the log). */
+static void rx_say(const char *what, _kernel_oserror *e, uint32_t len)
 {
-  chip_writeb(SBSDIO_FUNC1_FRAMECTRL, SFC_RF_TERM, NULL);
+  static wifi_limit_t lim;
+  unsigned            n = wifi_limit(&lim);
+
+  if (n != 0)
+    wifi_say("WiFi: receive: %s (length %u%s%s; SDIO status &%08X): %u failed reads so far%s",
+             what, (unsigned)len, e != NULL ? ", " : "", e != NULL ? e->errmess : "",
+             (unsigned)sdio_last_status(), bcdc_rx_errors, n > 1 ? "; earlier ones not said" : "");
 }
 
-/* brcmf_sdio_readframes, header first every time. */
+/* brcmf_sdio_rxfail: the frame dropped.  abort: the transfer on function 2
+ * abandoned first (brcmf_sdiod_abort, CMD52 to the CCCR's I/O abort); the
+ * read frame terminated and its byte count watched until it is 0 (Linux
+ * looks up to 65535 times; 64 here, then said); rtx: the firmware asked
+ * to send it again (SMB_NAK), and nothing more read until it says it has
+ * (HMB_DATA_NAKHANDLED, bcdc_poll), or a second has gone. */
+static void rxfail(bool abort, bool rtx)
+{
+  _kernel_oserror *e = NULL;
+  unsigned         tries;
+
+  if (abort)
+    (void)sdio_rw_direct(true, 0, SDIO_CCCR_ABORT, 2, NULL);
+  chip_writeb(SBSDIO_FUNC1_FRAMECTRL, SFC_RF_TERM, &e);
+  for (tries = 0; tries < 64; tries++) {
+    _kernel_oserror *re = NULL;
+    uint8_t          hi = chip_readb(SBSDIO_FUNC1_RFRAMEBCHI, &re);
+    uint8_t          lo = chip_readb(SBSDIO_FUNC1_RFRAMEBCLO, &re);
+    if (re == NULL && hi == 0 && lo == 0)
+      break;
+  }
+  if (tries == 64) {
+    static wifi_limit_t lim;
+    unsigned            n = wifi_limit(&lim);
+    if (n != 0)
+      wifi_say("WiFi: receive: the chip's read frame count never came to 0 after the frame was "
+               "dropped%s", n > 1 ? " (earlier ones not said)" : "");
+  }
+  if (rtx) {
+    e = NULL;
+    chip_writel(chip.sdio_base + SD_REG_TOSBMAILBOX, SMB_NAK, &e);
+    if (e == NULL) {
+      bcdc_naks++;
+      rxskip = true;
+      rxskip_at = wifi_now_cs();
+    }
+  }
+}
+
+/* brcmf_sdio_readframes, header first every time, at most BRCMF_RXBOUND
+ * (50) frames; rx_more if it stopped there with more perhaps waiting
+ * (Linux keeps I_HMB_FRAME_IND for its next look, bus->rxpending). */
 static void read_frames(void)
 {
   static uint8_t frame[MAX_RX_DATASZ + 512];
   uint32_t       addr = f2_address();
 
+  rx_more = false;
   for (unsigned count = 0; count < 50; count++) {     /* BRCMF_RXBOUND */
-    uint8_t *buf;
-    uint16_t len, check;
-    uint32_t sw, rest, cap;
-    bool     control;
+    uint8_t         *buf;
+    uint16_t         len, check;
+    uint32_t         sw, rest, cap, channel;
+    bool             control;
+    _kernel_oserror *e;
 
-    if (sdio_rw_extended(false, 2, addr, false, frame, BRCMF_FIRSTREAD) != NULL) {
+    if (rxskip)
+      return;                                 /* a NAK outstanding (sdio.c:1874) */
+    if ((e = sdio_rw_extended(false, 2, addr, false, frame, BRCMF_FIRSTREAD)) != NULL) {
       bcdc_rx_errors++;
-      rxfail();
-      return;
+      rx_say("a frame's header could not be read", e, BRCMF_FIRSTREAD);
+      rxfail(true, true);
+      return;                                 /* until NAKHANDLED, or the next look */
     }
     len = le16(frame);
     check = le16(frame + 2);
     if ((len | check) == 0)
       return;                                 /* no more */
-    if ((uint16_t)~(len ^ check) != 0 || len < SDPCM_HDRLEN) {
+    if ((uint16_t)~(len ^ check) != 0) {
       bcdc_rx_errors++;
-      rxfail();
+      rx_say("a frame's header was not good (length and check do not agree)", NULL, len);
+      rxfail(false, false);
+      return;
+    }
+    if (len < SDPCM_HDRLEN) {
+      bcdc_rx_errors++;
+      rx_say("a frame shorter than its header", NULL, len);
       return;
     }
     sw = le32(frame + SDPCM_HWHDR_LEN);
     rx_seq = (uint8_t)(sw & SDPCM_SEQ_MASK);
-    control = ((sw & SDPCM_CHANNEL_MASK) >> SDPCM_CHANNEL_SHIFT) == SDPCM_CONTROL_CHANNEL;
+    channel = (sw & SDPCM_CHANNEL_MASK) >> SDPCM_CHANNEL_SHIFT;
+    control = channel == SDPCM_CONTROL_CHANNEL;
     {
       uint32_t sw2 = le32(frame + SDPCM_HWHDR_LEN + 4);
       uint8_t  max = (uint8_t)((sw2 & SDPCM_WINDOW_MASK) >> SDPCM_WINDOW_SHIFT);
@@ -307,7 +390,7 @@ static void read_frames(void)
     cap = control ? CTL_BUF : sizeof frame;
     buf = control ? ctlraw : frame;           /* a control answer may be long */
     if (buf == NULL) {
-      rxfail();
+      rxfail(false, false);
       return;
     }
     if (control)
@@ -318,29 +401,63 @@ static void read_frames(void)
         if (++bcdc_too_long <= 5 || wifi_verbose)
           wifi_say("WiFi: a %u-byte frame came, longer than this driver's %u; dropped (%u so far)",
                    (unsigned)len, (unsigned)cap, bcdc_too_long);
-        rxfail();
+        rxfail(false, false);
         continue;
       }
-      if (sdio_rw_extended(false, 2, addr, false, buf + BRCMF_FIRSTREAD, rest) != NULL) {
+      if ((e = sdio_rw_extended(false, 2, addr, false, buf + BRCMF_FIRSTREAD, rest)) != NULL) {
         bcdc_rx_errors++;
-        rxfail();
+        rx_say(control ? "the rest of a control frame could not be read" :
+               "the rest of a frame could not be read", e, len);
+        /* RETRYCHAN: control and event frames sent again, data not */
+        rxfail(true, channel == SDPCM_EVENT_CHANNEL || channel == SDPCM_CONTROL_CHANNEL);
         continue;
       }
     }
     bcdc_rx_frames++;
     deliver(buf, len);
   }
+  rx_more = true;
 }
 
-/* brcmf_sdio_intr_rstatus, then what brcmf_sdio_dpc does with it. */
-void bcdc_poll(void)
+bool bcdc_more(void)
 {
-  _kernel_oserror *e = NULL;
-  uint32_t         status = chip_readl(chip.sdio_base + SD_REG_INTSTATUS, &e) & HOSTINTMASK;
+  return rx_more;
+}
 
-  if (e != NULL || status == 0)
-    return;
-  chip_writel(chip.sdio_base + SD_REG_INTSTATUS, status, NULL);
+/* brcmf_sdio_intr_rstatus, then what brcmf_sdio_dpc does with it; the
+ * status found.  Frames left at the last look's bound are read whether or
+ * not the chip says so again. */
+uint32_t bcdc_poll(void)
+{
+  static wifi_limit_t lim;
+  _kernel_oserror    *e = NULL;
+  uint32_t            status = chip_readl(chip.sdio_base + SD_REG_INTSTATUS, &e) & HOSTINTMASK;
+  uint32_t            found;
+
+  if (e != NULL) {
+    unsigned n = wifi_limit(&lim);
+    if (n != 0)
+      wifi_say("WiFi: the chip's interrupt status could not be read (%s; SDIO status &%08X)%s",
+               e->errmess, (unsigned)sdio_last_status(), n > 1 ? "; earlier ones not said" : "");
+    return 0;
+  }
+  found = status;
+  if (rxskip && wifi_now_cs() - rxskip_at > RXSKIP_CS) {
+    static wifi_limit_t nlim;
+    unsigned            n = wifi_limit(&nlim);
+    bcdc_nak_timeouts++;
+    rxskip = false;
+    status |= I_HMB_FRAME_IND;
+    if (n != 0)
+      wifi_say("WiFi: receive: the firmware did not answer a NAK in a second: reading again "
+               "(%u so far)%s", bcdc_nak_timeouts, n > 1 ? "; earlier ones not said" : "");
+  }
+  if (rx_more)
+    status |= I_HMB_FRAME_IND;
+  if (status == 0)
+    return 0;
+  if (found != 0)
+    chip_writel(chip.sdio_base + SD_REG_INTSTATUS, found, NULL);
   if (status & I_HMB_HOST_INT) {
     uint32_t hmb = chip_readl(chip.sdio_base + SD_REG_TOHOSTMAILBOXDATA, NULL);
     chip_writel(chip.sdio_base + SD_REG_TOSBMAILBOX, SMB_INT_ACK, NULL);
@@ -349,11 +466,16 @@ void bcdc_poll(void)
     if ((hmb & (HMB_DATA_DEVREADY | HMB_DATA_FWREADY)) && wifi_verbose)
       wifi_say("WiFi: the firmware is ready, SDPCM protocol version %u",
                (unsigned)((hmb & HMB_DATA_VERSION_MASK) >> HMB_DATA_VERSION_SHIFT));
-    if (hmb & HMB_DATA_NAKHANDLED)
+    if (hmb & HMB_DATA_NAKHANDLED) {
+      rxskip = false;
       status |= I_HMB_FRAME_IND;
+    }
   }
+  if (rxskip)
+    status &= ~I_HMB_FRAME_IND;               /* sdio.c:2686 */
   if (status & I_HMB_FRAME_IND)
     read_frames();
+  return found;
 }
 
 /* --- sending ------------------------------------------------------------------ */
@@ -363,38 +485,94 @@ static bool txctl_ok(void)
   return (uint8_t)(tx_max - tx_seq) != 0 && ((uint8_t)(tx_max - tx_seq) & 0x80) == 0;
 }
 
+/* brcmf_sdio_txfail: the transfer on function 2 abandoned, the write
+ * frame terminated, its byte count looked at up to three times. */
+static void txfail(void)
+{
+  (void)sdio_rw_direct(true, 0, SDIO_CCCR_ABORT, 2, NULL);
+  chip_writeb(SBSDIO_FUNC1_FRAMECTRL, SFC_WF_TERM, NULL);
+  for (unsigned i = 0; i < 3; i++) {
+    _kernel_oserror *e = NULL;
+    uint8_t          hi = chip_readb(SBSDIO_FUNC1_WFRAMEBCHI, &e);
+    uint8_t          lo = chip_readb(SBSDIO_FUNC1_WFRAMEBCLO, &e);
+    if (e == NULL && hi == 0 && lo == 0)
+      break;
+  }
+}
+
 /* brcmf_sdio_tx_ctrlframe / brcmf_sdio_txpkt: a frame whose payload is
- * already at buf + SDPCM_HDRLEN, payload bytes long, on a channel. */
+ * already at buf + SDPCM_HDRLEN, payload bytes long, on a channel.  A wait
+ * of over a second for the window, a send given up after 2.5 s, and a
+ * failed write are each said, rate-limited. */
 static _kernel_oserror *send_frame(uint8_t *buf, uint32_t payload, unsigned channel)
 {
   uint32_t         len = SDPCM_HDRLEN + payload, total = padded(len);
   long             start = wifi_now_cs();
+  bool             stalled = false;
   _kernel_oserror *e;
 
   if (!txctl_ok())
     bcdc_tx_waits++;
   while (!txctl_ok()) {
-    bcdc_poll();
+    long waited;
+    (void)bcdc_poll();
     if (txctl_ok())
       break;
-    if ((unsigned long)(wifi_now_cs() - start) > 250)
+    waited = wifi_now_cs() - start;
+    if (!stalled && waited > 100) {
+      static wifi_limit_t lim;
+      unsigned            n = wifi_limit(&lim);
+      stalled = true;
+      bcdc_tx_stalls++;
+      if (n != 0)
+        wifi_say("WiFi: send: waiting over a second for the firmware's window (frame %u, window "
+                 "to %u, channel %u; %u such waits so far)%s",
+                 (unsigned)tx_seq, (unsigned)tx_max, channel, bcdc_tx_stalls,
+                 n > 1 ? "; earlier ones not said" : "");
+    }
+    if ((unsigned long)waited > 250) {
+      static wifi_limit_t lim;
+      unsigned            n = wifi_limit(&lim);
+      bcdc_tx_errors++;
+      if (n != 0)
+        wifi_say("WiFi: send: the firmware's window stayed shut for 2.5 s (frame %u, window to "
+                 "%u, channel %u): the frame not sent (%u sends failed so far)%s",
+                 (unsigned)tx_seq, (unsigned)tx_max, channel, bcdc_tx_errors,
+                 n > 1 ? "; earlier ones not said" : "");
       return &err_window;
+    }
     wifi_wait_chip();
   }
-  tx_seq = (uint8_t)(tx_seq + 1);
   memset(buf + len, 0, total - len);
   put_le16(buf, (uint16_t)len);
   put_le16(buf + 2, (uint16_t)~len);
   put_le32(buf + 4, (uint32_t)tx_seq | ((uint32_t)channel << SDPCM_CHANNEL_SHIFT) |
                         (SDPCM_HDRLEN << SDPCM_DOFFSET_SHIFT));
   put_le32(buf + 8, 0);
-  e = sdio_rw_extended(true, 2, f2_address(), true, buf, total);
+  /* A control frame tried TXRETRIES more times, as brcmf_sdio_tx_ctrlframe;
+   * data once, as brcmf_sdio_txpkt. */
+  for (unsigned tries = 0;; tries++) {
+    e = sdio_rw_extended(true, 2, f2_address(), true, buf, total);
+    if (e == NULL)
+      break;
+    txfail();
+    if (channel != SDPCM_CONTROL_CHANNEL || tries >= TXRETRIES)
+      break;
+  }
   if (e != NULL) {
-    tx_seq = (uint8_t)(tx_seq - 1);
+    static wifi_limit_t lim;
+    unsigned            n = wifi_limit(&lim);
     bcdc_tx_errors++;
-  } else
-    bcdc_tx_frames++;
-  return e;
+    if (n != 0)
+      wifi_say("WiFi: send: a %u-byte frame on channel %u could not be written (%s; SDIO status "
+               "&%08X): %u sends failed so far%s",
+               (unsigned)total, channel, e->errmess, (unsigned)sdio_last_status(), bcdc_tx_errors,
+               n > 1 ? "; earlier ones not said" : "");
+    return e;
+  }
+  tx_seq = (uint8_t)(tx_seq + 1);
+  bcdc_tx_frames++;
+  return NULL;
 }
 
 /* brcmf_proto_bcdc_msg, then _cmplt: send, then wait for the answer with
