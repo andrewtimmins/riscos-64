@@ -105,9 +105,9 @@ $(WORK)/PhoneLinkTask: $(APP_OBJS) $(SDK_LIBC)
 $(WORK)/PhoneLinkApp,e1f: $(WORK)/PhoneLinkTask
 	$(CROSS)strip -o $@ $<
 
-$(WORK)/Templates $(WORK)/Sprites,ff9 &: App/mkapp $(TOOLS)/mk/wimpgrid.py
+$(WORK)/Templates,fec $(WORK)/Sprites,ff9 &: App/mkapp $(TOOLS)/mk/wimpgrid.py
 	@mkdir -p $(WORK)
-	@python3 App/mkapp $(WORK)/Templates $(WORK)/Sprites,ff9 > /dev/null
+	@python3 App/mkapp $(WORK)/Templates,fec $(WORK)/Sprites,ff9 > /dev/null
 
 RES_NAME  := PhoneLink
 RES_FILES :=
@@ -118,7 +118,7 @@ RES_EXTRA := $(WORK)/PhoneLinkApp,e1f Apps.!PhoneLink.PhoneLinkApp \
              App/Resources/Messages Apps.!PhoneLink.Messages \
              $(WORK)/Sprites,ff9 Apps.!PhoneLink.!Sprites \
              $(WORK)/Sprites,ff9 Apps.!PhoneLink.Sprites \
-             $(WORK)/Templates Apps.!PhoneLink.Templates
+             $(WORK)/Templates,fec Apps.!PhoneLink.Templates
 include $(TOOLS)/mk/resources.mk
 
 $(WORK)/PhoneLink.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
