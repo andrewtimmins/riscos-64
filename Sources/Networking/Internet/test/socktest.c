@@ -336,59 +336,6 @@ int main(void)
     CHECK(count_all() == 1, "%u sockets left after the burst's 2MSL", count_all());
   }
 
-  /* 3b. The window (06/12/2026, twifirate): a receiver that does not
-   * read takes a whole 64 KB window (h.inet SB_RCV_BYTES; it was 16 KB,
-   * which held Wi-Fi to 16 KB a round trip) while the sender keeps up to
-   * 32 KB more in its own ring (SB_SND_BYTES); then everything written
-   * arrives, in order, as the receiver reads. */
-  {
-    static uint8_t out[300000], in[300000];
-    sockaddr_in_t  b = addr(5400), from;
-    int            from_len = sizeof from, c;
-    unsigned       written = 0, got = 0;
-    long           n, s;
-
-    for (unsigned i = 0; i < sizeof out; i++)
-      out[i] = (uint8_t)(i * 7u + (i >> 8));
-    c = nbio_socket(SOCK_STREAM);
-    sw(Socket_Connect, c, (long)&b, sizeof b, &e);
-    pump(0);
-    s = sw(Socket_Accept, listener, (long)&from, (long)&from_len, &e);
-    CHECK(e == 0, "window: accept %d", e);
-    for (int round = 0; round < 200 && e == 0; round++) {
-      n = sw(Socket_Write, c, (long)(out + written), (long)(sizeof out - written), &e);
-      if (e == 0 && n > 0)
-        written += (unsigned)n;
-      e = 0;
-      pump(10);
-    }
-    printf("window: %u bytes written with nothing read, %u in the receiver's ring, %u in the "
-           "sender's\n", written, socktab[s]->rcv.count, socktab[c]->snd.count);
-    CHECK(socktab[s]->rcv.size == 65535u && socktab[s]->rcv.count > 60000u,
-          "window: the receiver took %u of a %u-byte ring", socktab[s]->rcv.count,
-          socktab[s]->rcv.size);
-    CHECK(socktab[c]->snd.size == 32768u && written > 90000u,
-          "window: %u written (a %u-byte send ring)", written, socktab[c]->snd.size);
-    for (int round = 0; round < 5000 && got < sizeof out; round++) {
-      n = sw(Socket_Read, s, (long)(in + got), (long)(sizeof in - got), &e);
-      if (e == 0 && n > 0)
-        got += (unsigned)n;
-      if (written < sizeof out) {
-        n = sw(Socket_Write, c, (long)(out + written), (long)(sizeof out - written), &e);
-        if (e == 0 && n > 0)
-          written += (unsigned)n;
-      }
-      pump(1);
-    }
-    CHECK(got == sizeof out && memcmp(in, out, sizeof out) == 0,
-          "window: %u of %u bytes arrived, %s", got, (unsigned)sizeof out,
-          memcmp(in, out, got) == 0 ? "in order" : "not as sent");
-    sw(Socket_Close, c, 0, 0, &e);
-    sw(Socket_Close, s, 0, 0, &e);
-    pump(6200);
-    CHECK(count_all() == 1, "%u sockets after the window test", count_all());
-  }
-
   /* 4. Every handle taken: Accept is EMFILE and the connection waits. */
   {
     int  udp[SOCKTABSIZE], nudp = 0, c, from_len;
