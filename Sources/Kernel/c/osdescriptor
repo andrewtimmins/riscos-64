@@ -33,6 +33,7 @@
 #include "filelocks.h"
 #include "signal.h"
 #include "timers.h"
+#include "inotify.h"
 #include "input.h"
 #include "kmessages.h"
 #include "memcheck.h"
@@ -175,6 +176,8 @@ static void let_go(open_file_t *open)
     pty_slave_closed(open->pty);
   if (open->epoll != NULL)
     epoll_free(open->epoll);
+  if (open->inotify != NULL)
+    inotify_put(open->inotify);           /* its watches go with the last */
   if (open->kind == DESCRIPTOR_SOCKPAIR && open->mqueue != NULL)
     mqueue_pair_closed(open->mqueue, open->mqueue_peer);
   if (open->usock != NULL)
@@ -770,7 +773,8 @@ uint32_t descriptor_ready(process_t *p, unsigned fd)
   pipe = open->pipe;
   count = open->count;                    /* DESCRIPTOR_EVENT, read under the lock */
   if (kind == DESCRIPTOR_PIPE || kind == DESCRIPTOR_PTY || kind == DESCRIPTOR_MQUEUE ||
-      kind == DESCRIPTOR_SOCKPAIR || kind == DESCRIPTOR_SOURCE || kind == DESCRIPTOR_UNIXSOCK)
+      kind == DESCRIPTOR_SOCKPAIR || kind == DESCRIPTOR_SOURCE || kind == DESCRIPTOR_UNIXSOCK ||
+      kind == DESCRIPTOR_INOTIFY)
     hold(open);                         /* kept while its state is looked at */
   spinlock_release(&p->lock, state);
 
@@ -798,6 +802,12 @@ uint32_t descriptor_ready(process_t *p, unsigned fd)
   case DESCRIPTOR_PIDFD:
     /* Readable once the task has ended, whether waited for or not. */
     return process_has_ended(open->pid) ? EPOLLIN : 0u;
+  case DESCRIPTOR_INOTIFY: {
+    /* Readable while it holds an event; never written. */
+    uint32_t ready = inotify_ready(open->inotify) ? EPOLLIN : 0u;
+    let_go(open);
+    return ready;
+  }
   case DESCRIPTOR_SIGNAL:
     return (signal_pending_within(p, open->mask) ? EPOLLIN : 0u);
   case DESCRIPTOR_EVENT:
@@ -886,6 +896,12 @@ int descriptor_wait_keys(process_t *p, unsigned fd, const void **keys, unsigned 
   case DESCRIPTOR_TIMER:
     if (most >= 1) {
       keys[0] = open;
+      n = 1;
+    }
+    break;
+  case DESCRIPTOR_INOTIFY:
+    if (most >= 1 && open->inotify != NULL) {
+      keys[0] = open->inotify;            /* c.inotify, queue */
       n = 1;
     }
     break;
@@ -2637,6 +2653,13 @@ const os_error_t *swi_descriptor(swi_t *s)
                 : pty_master_read(open->pty, buffer, length, now, &done);
     } else if (kind == DESCRIPTOR_PIDFD) {
       e = kernel_error(0x4C5, "DescBadReason:Bad OS_Descriptor call");   /* EINVAL, as Linux */
+    } else if (kind == DESCRIPTOR_INOTIFY) {
+      /* Whole struct inotify_event records; a write is EINVAL, as Linux. */
+      if (write)
+        e = kernel_error(0x4CD, "DescReadOnly:That descriptor is only read");
+      else
+        e = inotify_read(open->inotify, (void *)(uintptr_t)buffer, length,
+                         (open->flags & O_NONBLOCK) != 0, &done);
     } else if (kind == DESCRIPTOR_MQUEUE) {
       e = kernel_error(0x4F8, "MQNotOpenFor:That message queue is not open for that");
     } else if (kind == DESCRIPTOR_SOCKPAIR) {
@@ -3197,6 +3220,89 @@ const os_error_t *swi_descriptor(swi_t *s)
     s->r[0] = made_fd;
     return NULL;
   }
+  case 36: {                               /* WatchCreate: an inotify queue (inotify_init1) */
+    open_file_t *open_watch;
+    unsigned     made_fd = 0;
+    unsigned     how = (unsigned)s->r[1];
+
+    if ((how & ~(O_NONBLOCK | O_CLOEXEC)) != 0)
+      return kernel_error(0x4C5, "DescBadReason:Bad OS_Descriptor call");
+    if ((open_watch = descriptor_open_file(NULL, O_RDONLY | (how & O_NONBLOCK), 0)) == NULL)
+      return kernel_error(0x184, "NoSpace:Not enough memory for a descriptor");
+    open_watch->kind = DESCRIPTOR_INOTIFY;
+    if ((open_watch->inotify = inotify_new()) == NULL) {
+      let_go(open_watch);
+      return kernel_error(0x184, "NoSpace:Not enough memory for a descriptor");
+    }
+    if ((e = descriptor_give(me, open_watch, (how & O_CLOEXEC) != 0, &made_fd)) != NULL) {
+      let_go(open_watch);
+      return e;
+    }
+    s->r[0] = made_fd;
+    return NULL;
+  }
+  case 37:                                 /* Watch: a name watched (inotify_add_watch) */
+  case 38:                                 /* Unwatch (inotify_rm_watch) */
+  case 39: {                               /* WatchPending: bytes to read (FIONREAD) */
+    open_file_t *open_q;
+    inotify_t   *q;
+    uint64_t     qstate = spinlock_acquire(&me->lock);
+
+    open_q = open_of(me, (unsigned)s->r[1]);
+    if (open_q == NULL || open_q->kind != DESCRIPTOR_INOTIFY) {
+      spinlock_release(&me->lock, qstate);
+      return open_q == NULL ? bad_descriptor((unsigned)s->r[1])
+                            : kernel_error(0x521, "WatchNotQueue:That is not a watch queue");
+    }
+    q = open_q->inotify;
+    inotify_hold(q);
+    spinlock_release(&me->lock, qstate);
+    e = NULL;
+    if ((uint32_t)s->r[0] == 38)
+      e = inotify_remove(q, (int32_t)s->r[2]);
+    else if ((uint32_t)s->r[0] == 39)
+      s->r[0] = inotify_pending(q);
+    else {
+      /* R2 the name, from the task's current directory or R4's directory
+       * descriptor (-1 for the current one); R3 the IN_ mask.  Read
+       * permission on the object is needed, as Linux's. */
+      char              name[PATH_MAX_LENGTH];
+      size_t            n = 0;
+      memcheck_window_t w = MEMCHECK_WINDOW_NONE;
+      uint32_t          mask = (uint32_t)s->r[3];
+      path_t            found;
+      vfs_attr_t        attr;
+      int32_t           wd = -1;
+
+      for (;;) {
+        if (n >= sizeof name || !memcheck_byte(s, &w, s->r[2] + n)) {
+          e = kernel_error(0x4B2, "PathBad:Not a name this kernel knows");
+          break;
+        }
+        name[n] = ((const char *)(uintptr_t)s->r[2])[n];
+        if (name[n++] == '\0')
+          break;
+      }
+      if (e == NULL)
+        e = path_find_at((int64_t)s->r[4], name,
+                         (mask & IN_DONT_FOLLOW) != 0 ? PATH_NO_FOLLOW : 0, &found);
+      if (e == NULL) {
+        if (found.node == NULL)
+          e = kernel_error(0x4C5, "DescBadReason:Bad OS_Descriptor call");   /* "/" itself */
+        else if ((e = vfs_get_attr(found.node, &attr)) == NULL) {
+          if ((mask & IN_ONLYDIR) != 0 && attr.kind != VFS_DIRECTORY)
+            e = kernel_error(0x4B1, "PathNotDirectory:That is not a directory");
+          else if ((e = cred_may(me, &attr, 4u, false)) == NULL)
+            e = inotify_add(q, found.node, mask, &wd);
+        }
+        path_put(&found);
+      }
+      if (e == NULL)
+        s->r[0] = (uint64_t)(int64_t)wd;
+    }
+    inotify_put(q);
+    return e;
+  }
   case 15: {                               /* SignalCreate: signals as a descriptor */
     open_file_t *open_signal;
     unsigned     made_fd = 0;
@@ -3581,6 +3687,7 @@ unsigned descriptor_describe(process_t *p, procdesc_fd_t *out, unsigned most)
                          : open->kind == DESCRIPTOR_SIGNAL ? "[signalfd]"
                          : open->kind == DESCRIPTOR_EVENT  ? "[eventfd]"
                          : open->kind == DESCRIPTOR_MQUEUE ? "[mqueue]"
+                         : open->kind == DESCRIPTOR_INOTIFY ? "inotify"
                                                            : "[unknown]";
       r->kind = PROCDESC_FD_ANON;
       snprintf(r->name, sizeof r->name, "anon_inode:%s", what);
