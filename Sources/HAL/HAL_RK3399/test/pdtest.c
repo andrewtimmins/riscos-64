@@ -40,6 +40,8 @@ static struct {
   bool     may_hard_reset;
   bool     rp_3a;                         /* the source's Rp says 3.0 A */
   unsigned hard_resets;
+  unsigned refuse_fifo;                 /* FIFO writes refused (I2C no ACK) from now */
+  bool     refuse_after_ident;          /* ... starting once Discover Identity has gone */
   /* what we sent last */
   unsigned sent, sent_type, sent_n, sent_id;
   uint32_t sent_obj[7];
@@ -285,6 +287,10 @@ int typec_i2c_write_n(unsigned reg, const uint8_t *from, unsigned n)
 {
   if (reg != 0x43)
     return -1;
+  if (f.refuse_fifo > 0 && (!f.refuse_after_ident || f.p.seen[1] > 0)) {
+    f.refuse_fifo--;
+    return 2;                           /* HAL_IICStatus_NoACK */
+  }
   for (unsigned i = 0; i < n; i++) {
     if (f.tx_n < sizeof f.tx)
       f.tx[f.tx_n++] = from[i];
@@ -302,6 +308,11 @@ bool typec_int_asserted(void)
 uint64_t typec_now_us(void)
 {
   return f.now;
+}
+
+void typec_delay_us(unsigned us)
+{
+  f.now += us;
 }
 
 bool typec_source_3a(void)
@@ -948,6 +959,38 @@ static void test_dp_failures(void)
   CHECK(strstr(line, "USB-C DisplayPort: pin assignment C") != NULL, "describe: %s", line);
 }
 
+/* 07/12/2026, the Samsung monitor: the FUSB302 refused the FIFO write of
+ * Discover SVIDs right after the Identity ACK.  Refused five times (one
+ * send's three tries, then two of dp_send's again): discovery goes on.
+ * Refused for ever: it ends, naming the step and the I2C status. */
+static void test_dp_fifo_refused(void)
+{
+  usbpd_dp_t d;
+
+  dock();
+  f.refuse_fifo = 5;
+  f.refuse_after_ident = true;
+  contract_now();
+  run_ms(500);
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_CONFIGURED && f.p.seen[2] == 1 && f.refuse_fifo == 0,
+        "FIFO refused 5: state %u SVIDs %u left %u (%s)", d.state, f.p.seen[2], f.refuse_fifo, d.why);
+  usbpd_detach();
+
+  dock();
+  f.refuse_fifo = 1000;
+  f.refuse_after_ident = true;
+  contract_now();
+  run_ms(500);
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_NONE && strstr(d.why, "Discover SVIDs") != NULL &&
+        strstr(d.why, "no ACK") != NULL, "FIFO refused always: state %u why %s", d.state, d.why);
+  CHECK(mv_now() == 5000, "FIFO refused always: contract kept");
+  usbpd_detach();
+  f.refuse_fifo = 0;
+  f.refuse_after_ident = false;
+}
+
 int main(void)
 {
   test_contract();
@@ -962,6 +1005,7 @@ int main(void)
   test_dp_charger();
   test_dp_adaptor();
   test_dp_failures();
+  test_dp_fifo_refused();
   printf("pdtest: %u checks, %u failures\n", checks, failures);
   return failures != 0;
 }
