@@ -152,7 +152,8 @@ static void test_can_show(void)
   check(vop_can_show(&f, 1920, 1080, 32, 7680, 0xE8000000u), "can show: native 32");
   check(vop_can_show(&f, 1920, 1080, 16, 3840, 0xE8000000u), "can show: native 16");
   check(vop_can_show(&f, 1280, 720, 32, 5120, 0xE8000000u), "can show: smaller");
-  check(!vop_can_show(&f, 2560, 1440, 32, 10240, 0xE8000000u), "can show: not larger");
+  check(vop_can_show(&f, 2560, 1440, 32, 10240, 0xE8000000u), "can show: larger, scaled down");
+  check(!vop_can_show(&f, 3842, 1440, 32, 15368, 0xE8000000u), "can show: not over twice as wide");
   check(!vop_can_show(&f, 1920, 1080, 8, 1920, 0xE8000000u), "can show: not 8 bits directly");
   check(!vop_can_show(&f, 1920, 1080, 24, 5760, 0xE8000000u), "can show: not 24 bits");
   check(!vop_can_show(&f, 1920, 1080, 32, 7000, 0xE8000000u), "can show: pitch too short");
@@ -189,6 +190,20 @@ static void test_show(void)
   check(R(VOP_BIG, VOP_WIN0_ACT_INFO) == (1279u | (719u << 16)), "show: ACT_INFO 1280 x 720");
   check(R(VOP_BIG, VOP_WIN0_DSP_ST) == ((80u + 320u) | ((21u + 180u) << 16)), "show: centred");
 
+  /* A fractional desktop scale (Doc.Plans.SVGTheme 2.2): 2560 x 1440
+   * taken down to the panel by window 0's scaler. */
+  check(vop_show(vop(VOP_BIG), &f, 2560, 1440, 32, 10240, 0xE8000000u), "show: 2560 x 1440 scaled");
+  check(R(VOP_BIG, VOP_WIN0_ACT_INFO) == (2559u | (1439u << 16)), "show: scaled ACT_INFO");
+  check(R(VOP_BIG, VOP_WIN0_DSP_INFO) == (1919u | (1079u << 16)), "show: scaled DSP_INFO the panel");
+  check(R(VOP_BIG, VOP_WIN0_DSP_ST) == (80u | (21u << 16)), "show: scaled from the panel's corner");
+  check(((R(VOP_BIG, VOP_WIN0_CTRL1) >> 16) & 0xFu) == (2u | 2u << 2), "show: scaled down both ways");
+  check((R(VOP_BIG, VOP_WIN0_SCL_FACTOR) & 0xFFFFu) == ((2u * 2560u - 3u) << 11) / 1919u,
+        "show: horizontal factor");
+  check(!vop_plane_can(&f, 0xE8000000u, 4096, 100, 100, 0, 0), "show: no plane over a scaled window 0");
+  check(vop_show(vop(VOP_BIG), &f, 1920, 1080, 32, 7680, 0xE8000000u), "show: back to the panel's size");
+  check(((R(VOP_BIG, VOP_WIN0_CTRL1) >> 16) & 0xFFu) == 0u && R(VOP_BIG, VOP_WIN0_SCL_FACTOR) == 0x10001000u,
+        "show: scaler off again");
+
   W(VOP_BIG, VOP_WIN0_YRGB_MST, 0x12345678u);
   check(!vop_show(vop(VOP_BIG), &f, 4096, 2160, 32, 16384, 0xE8000000u), "show: refuses larger");
   check(R(VOP_BIG, VOP_WIN0_YRGB_MST) == 0x12345678u, "show: refusing writes nothing");
@@ -217,8 +232,8 @@ static void test_take(void)
   video_take(&b, 0x2A00000ull);
   check(HAL_VideoInfo(&v) == 1, "take: a display");
   block = v.base;
-  check(block == 0xE7000000ull, "take: block 256 MB below the top, stepped past a reservation");
-  check(b.reserved == 2 && b.reserve[1].start == block && b.reserve[1].end == block + 0x1000000ull,
+  check(block == 0xE6000000ull, "take: block 256 MB below the top, stepped past a reservation");
+  check(b.reserved == 2 && b.reserve[1].start == block && b.reserve[1].end == block + 0x2000000ull,
         "take: block reserved");
   check(v.width == 1920 && v.height == 1080 && v.depth == 32 && v.pitch == 7680 &&
         v.order == 0 && v.size == 2u * 7680u * 1080u && v.shown_base == 0,
@@ -231,7 +246,7 @@ static void test_take(void)
   check(((R(VOP_LITTLE, VOP_WIN0_CTRL0) >> 1) & 7u) == VOP_FORMAT_RGB565, "mode: VOP in RGB565");
 
   check(HAL_VideoSetMode(1024, 768, 8, NULL, &v) == 1, "mode: 8 bits");
-  check(v.depth == 8 && v.base == block + 0x800000ull && v.pitch == 1024 &&
+  check(v.depth == 8 && v.base == block + 0x1800000ull && v.pitch == 1024 &&
         v.shown_base == block && v.shown_pitch == 4096 && v.shown_size == 4096u * 768u,
         "mode: 8 bits through a 32 bit picture");
   check(((R(VOP_LITTLE, VOP_WIN0_CTRL0) >> 1) & 7u) == VOP_FORMAT_ARGB8888 &&
@@ -245,13 +260,15 @@ static void test_take(void)
     W(VOP_LITTLE, VOP_WIN0_YRGB_MST, 0xABCD0000u);
     check(HAL_VideoSetMode(1600, 900, 32, &t, &v) == 1, "vet: 1600 x 900 yes");
     check(R(VOP_LITTLE, VOP_WIN0_YRGB_MST) == 0xABCD0000u, "vet: changes nothing");
-    check(HAL_VideoSetMode(2560, 1440, 32, &t, &v) == 0, "vet: 2560 x 1440 no");
+    check(HAL_VideoSetMode(2560, 1440, 32, &t, &v) == 1, "vet: 2560 x 1440 yes (scaled down)");
+    check(HAL_VideoSetMode(4096, 2304, 32, &t, &v) == 0, "vet: 4096 x 2304 no");
+    check(HAL_VideoSetMode(2560, 900, 32, &t, &v) == 0, "vet: wider but shorter no");
     check(HAL_VideoSetMode(1920, 1080, 4, &t, &v) == 0, "vet: 4 bits no");
   }
   check(HAL_VideoSetMode(1920, 1080, 32, NULL, &v) == 1, "mode: back to 32");
   check(HAL_VideoSetDAG(0, block) == 1, "dag: bank at the block");
   check(HAL_VideoSetDAG(0, block + 7680u * 1080u) == 1, "dag: the second bank, in the block");
-  check(HAL_VideoSetDAG(0, block + 0x900000ull) == 0, "dag: no bank running past the block");
+  check(HAL_VideoSetDAG(0, block + 0x1900000ull) == 0, "dag: no bank running past the block");
   check(HAL_VideoFlybackDevice() == 32 + 119 && (R(VOP_LITTLE, VOP_INTR_EN) & VOP_INTR_FS) != 0,
         "flyback: VOP little's SPI 119, frame start on");
   video_flyback_clear(32 + 119);
