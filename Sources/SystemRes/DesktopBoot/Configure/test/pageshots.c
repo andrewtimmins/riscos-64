@@ -698,8 +698,10 @@ static void pinboard(void)
     CHECK(showed("Dunes") && showed("Waves") && showed("Texture 7") && showed("Add picture..."));
     pp_choose_tile(&m, &m.page, PT_TEXTURE, 3);
     CHECK(m.page.wall == PW_BACKDROP && m.page.kind == PK_TILE && m.page.index == 3);
+    m.page.wfit = PF_SCALE;
     shot("pinboard-texture", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
     CHECK(showed("Changes are used when you click Set."));
+    CHECK(showed("Tiled") && !showed("Scaled"));          /* a texture always tiles */
     snprintf(m.page.own, sizeof m.page.own, "ADFS::SD.$.Home.andy.Pictures.Hills");
     pp_choose_tile(&m, &m.page, PT_OWN, 0);
     snprintf(m.page.dark, sizeof m.page.dark, "ADFS::SD.$.Home.andy.Pictures.HillsNight");
