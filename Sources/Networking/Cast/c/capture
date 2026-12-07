@@ -1,0 +1,564 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* capture.c: the pictures a cast sends (h.capture).
+ *
+ * Mirror: the primary display, exactly as VNCServer reads it for a viewer
+ * (its c.screen and c.planes, built into this module as they are: the
+ * VDU's changed box read under an OS_RemoveCursors bracket, the Pi's
+ * scaler planes drawn over the copy, and the pointer's shape from the
+ * GraphicsV 5 calls the VDU makes), scaled to the size the receiver
+ * agreed if it differs (a box filter in fixed point, two rows of source
+ * for each row out at most), and the pointer drawn in, since a receiver
+ * has none of its own.
+ *
+ * Extend: a display of our own, a further display beside the primary
+ * (Doc.Plans.Displays 2.4), in the shape VNCServer's VNCDisplay and the
+ * DisplayLink driver have: OS_ScreenMode 64 (register) at the module's
+ * start, 65 (start) when a cast plays in extend mode and 66 (stop) when it
+ * ends, so the desktop extends onto the receiver and comes back; its head
+ * has no scan-out (DisplayFeatures bit 7, NeedsDamage, provisional) and is
+ * given the rectangles the Wimp composed (GraphicsV 33, provisional), its
+ * framestore is RAM of ours at the receiver's size, and the pointer, when
+ * it is on this display, is given by GraphicsV 5 and drawn in.
+ *
+ * Pixels are &00BBGGRR (bytes R, G, B, x) throughout: the Wimp's buffers'
+ * format and what both encoders take (XB24). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "capture.h"
+#include "vnc.h"
+
+#define GV_SETMODE          2u
+#define GV_SET_BLANK        4u
+#define GV_UPDATE_POINTER   5u
+#define GV_DISPLAY_FEATURES 8u
+#define GV_FRAMESTORE       9u
+#define GV_WRITE_PALETTE   10u
+#define GV_WRITE_PALETTES  11u
+#define GV_READ_INFO       18u
+#define GV_VET_MODE2       19u
+#define GV_DAMAGE          33u
+#define GV_HEAD_FEATURES   35u
+
+#define FEATURE_HARDWARE_POINTER (1u << 1)
+#define FEATURE_NO_VSYNC         (1u << 4)
+#define FEATURE_NEEDS_DAMAGE     (1u << 7)
+
+static const char module_name[] = "Cast";
+static char       head_name[80] = "Cast";
+
+typedef struct {
+  uint32_t type, depth;
+  uint32_t hsw, hbp, hlb, hds, hrb, hfp;
+  uint32_t vsw, vbp, vtb, vds, vbb, vfp;
+  uint32_t pixel_rate, sync_polarity;
+  int32_t  control[2];
+} vidc3_t;
+
+/* --- the frame given to the encoder ---------------------------------------- */
+
+static struct {
+  bool      extend, open;
+  unsigned  w, h;                          /* what the receiver is sent */
+  uint8_t  *out;                           /* w * h * 4 */
+  unsigned  frames_changed;
+} c;
+
+/* --- the display of our own (extend) --------------------------------------- */
+
+static struct {
+  bool      registered, started;
+  unsigned  driver;
+  uint8_t  *fb;
+  unsigned  width, height;
+  vidc3_t   mode;
+  int       dx0, dy0, dx1, dy1;             /* changed since the last look (left past right: none) */
+  unsigned  seq;
+  bool      ptr_on, ptr_have;
+  int       px, py;
+  uint8_t   shape[32][32];
+  uint32_t  colour[4];
+} d = { .colour = { 0, 0x00FFFF00u, 0x99000000u, 0x0000FF00u } };
+
+static volatile int held;
+
+static uint64_t lock(void)
+{
+  uint64_t daif;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #3" : "=r"(daif) : : "memory");
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  return daif;
+}
+
+static void unlock(uint64_t daif)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+static void damage(int x0, int y0, int x1, int y1)
+{
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > (int)d.width - 1) x1 = (int)d.width - 1;
+  if (y1 > (int)d.height - 1) y1 = (int)d.height - 1;
+  if (x0 > x1 || y0 > y1)
+    return;
+  if (d.dx0 > d.dx1) {
+    d.dx0 = x0; d.dy0 = y0; d.dx1 = x1; d.dy1 = y1;
+    return;
+  }
+  if (x0 < d.dx0) d.dx0 = x0;
+  if (y0 < d.dy0) d.dy0 = y0;
+  if (x1 > d.dx1) d.dx1 = x1;
+  if (y1 > d.dy1) d.dy1 = y1;
+}
+
+static bool make_fb(unsigned width, unsigned height)
+{
+  uint8_t *fb, *old;
+  uint64_t daif;
+
+  if (d.fb != NULL && d.width == width && d.height == height)
+    return true;
+  if ((fb = calloc((size_t)width * height, 4)) == NULL)
+    return false;
+  daif = lock();
+  old = d.fb;
+  d.fb = fb;
+  d.width = width;
+  d.height = height;
+  memset(&d.mode, 0, sizeof d.mode);
+  d.mode.type = 3;
+  d.mode.depth = 5;
+  d.mode.hds = width;
+  d.mode.vds = height;
+  d.mode.pixel_rate = width * height * 30u / 1000u;
+  d.mode.control[0] = -1;
+  d.dx0 = 0; d.dy0 = 0; d.dx1 = (int)width - 1; d.dy1 = (int)height - 1;
+  unlock(daif);
+  free(old);
+  return true;
+}
+
+void cap_initialise(void)
+{
+  long number = -1;
+
+  if (_swix(OS_ScreenMode, _INR(0, 2) | _OUT(0), 64L, 0L, module_name, &number) == NULL) {
+    d.driver = (unsigned)number;
+    d.registered = true;
+  }
+}
+
+void cap_finalise(void)
+{
+  cap_close();
+  if (d.registered)
+    (void)_swix(OS_ScreenMode, _INR(0, 1), 67L, (long)d.driver);
+  d.registered = false;
+  free(d.fb);
+  d.fb = NULL;
+}
+
+int cap_display_number(void)
+{
+  long at = -1, next = -1, driver = -1;
+
+  if (!d.started)
+    return -1;
+  while (_swix(OS_ScreenMode, _INR(0, 1) | _OUT(1) | _OUT(3), 69L, at, &next, &driver) == NULL && next >= 0) {
+    at = next;
+    if ((unsigned long)driver == d.driver)
+      return (int)next;
+  }
+  return -1;
+}
+
+int cap_graphicsv(_kernel_swi_regs *r)
+{
+  unsigned reason = (unsigned)r->r[4] & 0xFFFFu;
+  unsigned head = ((unsigned)r->r[4] >> 16) & 0xFFu;
+  uint64_t daif;
+
+  if (!d.registered || ((unsigned)r->r[4] >> 24) != d.driver || head != 0)
+    return screen_graphicsv(r);             /* the primary's pointer, for the mirror */
+  switch (reason) {
+    case GV_DISPLAY_FEATURES:
+      r->r[0] = FEATURE_NEEDS_DAMAGE | FEATURE_HARDWARE_POINTER | FEATURE_NO_VSYNC;
+      r->r[1] = 1u << 5;
+      r->r[2] = 16;
+      r->r[4] = 0;
+      return 0;
+
+    case GV_FRAMESTORE:
+      r->r[0] = (long)(uintptr_t)d.fb;
+      r->r[1] = (long)((size_t)d.width * d.height * 4u);
+      r->r[4] = 0;
+      return 0;
+
+    case GV_READ_INFO:
+      switch ((unsigned)r->r[0]) {
+        case 0: r->r[1] = 0x00010000; break;
+        case 1: r->r[1] = (long)(uintptr_t)module_name; break;
+        case 2: r->r[1] = (long)(uintptr_t)head_name; break;
+        case 3: r->r[1] = (long)(uintptr_t)"Miracast (Wi-Fi Display) source"; break;
+        default: return 1;
+      }
+      r->r[4] = 0;
+      return 0;
+
+    case GV_HEAD_FEATURES:
+      if (r->r[0] != 0)
+        return 1;
+      r->r[0] = 1 | 2;                      /* connected, removable */
+      r->r[1] = 0;
+      r->r[2] = (long)(uintptr_t)head_name;
+      r->r[3] = (long)(uintptr_t)&d.mode;
+      r->r[4] = 0;
+      return 0;
+
+    case GV_VET_MODE2: {
+      const vidc3_t *m = (const vidc3_t *)(uintptr_t)r->r[0];
+
+      /* Only the size the receiver agreed (Cast_SetMode asks it again). */
+      r->r[0] = m != NULL && m->type == 3 && m->depth == 5 && m->hds == d.width && m->vds == d.height ? 2 : 0;
+      r->r[4] = 0;
+      return 0;
+    }
+
+    case GV_SETMODE:
+    case GV_SET_BLANK:
+      r->r[4] = 0;
+      return 0;
+
+    case GV_DAMAGE: {
+      const int32_t *rect = (const int32_t *)(uintptr_t)r->r[1];
+      unsigned       n = (unsigned)r->r[2];
+      const uint8_t *from = (const uint8_t *)(uintptr_t)r->r[3];
+      size_t         pitch = (size_t)r->r[5];
+
+      daif = lock();
+      for (unsigned i = 0; i < n && from != NULL && d.fb != NULL; i++, rect += 4) {
+        int x0 = rect[0], y0 = rect[1], x1 = rect[2], y1 = rect[3];
+
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > (int)d.width - 1) x1 = (int)d.width - 1;
+        if (y1 > (int)d.height - 1) y1 = (int)d.height - 1;
+        if ((size_t)(x1 + 1) * 4u > pitch)
+          x1 = (int)(pitch / 4u) - 1;
+        for (int y = y0; y <= y1 && x0 <= x1; y++)
+          memcpy(d.fb + ((size_t)y * d.width + (size_t)x0) * 4u, from + (size_t)y * pitch + (size_t)x0 * 4u,
+                 (size_t)(x1 - x0 + 1) * 4u);
+        damage(x0, y0, x1, y1);
+      }
+      r->r[0] = ++d.seq;
+      unlock(daif);
+      r->r[4] = 0;
+      return 0;
+    }
+
+    case GV_UPDATE_POINTER: {
+      const struct {
+        uint8_t  width, height, padding[6];
+        uint64_t logical, physical;
+      }       *shape = (const void *)(uintptr_t)r->r[3];
+      unsigned flags = (unsigned)r->r[0];
+
+      daif = lock();
+      if ((flags & 2u) != 0 && shape != NULL && shape->logical != 0) {
+        const uint8_t *bits = (const uint8_t *)(uintptr_t)shape->logical;
+        unsigned       tall = shape->height > 32 ? 32u : shape->height;
+        unsigned       wide = shape->width > 8 ? 8u : shape->width;
+
+        memset(d.shape, 0, sizeof d.shape);
+        for (unsigned row = 0; row < tall; row++)
+          for (unsigned col = 0; col < wide * 4u; col++)
+            d.shape[row][col] = (uint8_t)((bits[row * shape->width + col / 4u] >> ((col % 4u) * 2u)) & 3u);
+        d.ptr_have = true;
+      }
+      if (d.ptr_on)
+        damage(d.px, d.py, d.px + 31, d.py + 31);
+      d.ptr_on = (flags & 1u) != 0;
+      d.px = (int)r->r[1];
+      d.py = (int)r->r[2];
+      if (d.ptr_on)
+        damage(d.px, d.py, d.px + 31, d.py + 31);
+      unlock(daif);
+      r->r[4] = 0;
+      return 0;
+    }
+
+    case GV_WRITE_PALETTE:
+    case GV_WRITE_PALETTES:
+      if (r->r[0] != 2)
+        return 1;
+      daif = lock();
+      if (reason == GV_WRITE_PALETTE) {
+        if ((uint64_t)r->r[2] < 4u)
+          d.colour[r->r[2]] = (uint32_t)r->r[1];
+      } else {
+        const uint32_t *col = (const uint32_t *)(uintptr_t)r->r[1];
+
+        for (uint64_t i = 0; i < (uint64_t)r->r[3]; i++)
+          if ((uint64_t)r->r[2] + i < 4u)
+            d.colour[r->r[2] + i] = col[i];
+      }
+      unlock(daif);
+      r->r[4] = 0;
+      return 0;
+
+    default:
+      return 1;
+  }
+}
+
+/* --- drawing the pointer --------------------------------------------------- */
+
+/* The 2-bit shape at (x, y) (its top left, pixels from the top left) into
+ * a w x h &00BBGGRR frame; colours &BBGGRRxx. */
+static void draw_pointer(uint8_t *f, unsigned w, unsigned h, int x, int y, const uint8_t shape[32][32],
+                         const uint32_t colour[4])
+{
+  for (int row = 0; row < 32; row++)
+    for (int col = 0; col < 32; col++) {
+      int      px = x + col, py = y + row;
+      unsigned v = shape[row][col];
+      uint32_t p;
+      uint8_t *at;
+
+      if (v == 0 || px < 0 || py < 0 || px >= (int)w || py >= (int)h)
+        continue;
+      p = colour[v] >> 8;
+      at = f + ((size_t)py * w + (size_t)px) * 4u;
+      at[0] = (uint8_t)p;
+      at[1] = (uint8_t)(p >> 8);
+      at[2] = (uint8_t)(p >> 16);
+      at[3] = 0;
+    }
+}
+
+/* RISC OS's default pointer shape, for a primary whose display draws
+ * none of its own (no GraphicsV 5 seen): a plain arrow, colour 1 inside,
+ * colour 3 outline. */
+static void default_arrow(uint8_t shape[32][32])
+{
+  memset(shape, 0, 32 * 32);
+  for (int row = 0; row < 18; row++)
+    for (int col = 0; col <= row && col < 12; col++) {
+      bool edge = col == 0 || col == row || row == 17 || (row >= 12 && col == 11);
+
+      shape[row][col] = edge ? 3 : 1;
+    }
+}
+
+/* --- scaling ----------------------------------------------------------------- */
+
+/* src (sw x sh, pitch spitch) to dst (dw x dh), averaging the source
+ * pixels each one covers along x and taking the nearest two rows along y,
+ * in 16.16 fixed point: no floating point in a module. */
+static void scale(const uint8_t *src, unsigned sw, unsigned sh, size_t spitch, uint8_t *dst, unsigned dw,
+                  unsigned dh)
+{
+  uint32_t xstep = (uint32_t)(((uint64_t)sw << 16) / dw);
+  uint32_t ystep = (uint32_t)(((uint64_t)sh << 16) / dh);
+
+  for (unsigned y = 0; y < dh; y++) {
+    uint32_t       sy = (uint32_t)(((uint64_t)y * ystep) >> 16);
+    uint32_t       fy = (uint32_t)(((uint64_t)y * ystep) & 0xFFFFu);
+    const uint8_t *r0 = src + (size_t)sy * spitch;
+    const uint8_t *r1 = sy + 1 < sh ? r0 + spitch : r0;
+    uint8_t       *o = dst + (size_t)y * dw * 4u;
+    uint32_t       wy1 = fy >> 8, wy0 = 256u - wy1;
+
+    for (unsigned x = 0; x < dw; x++) {
+      uint32_t x0 = (uint32_t)(((uint64_t)x * xstep) >> 16);
+      uint32_t x1 = (uint32_t)(((uint64_t)(x + 1) * xstep) >> 16);
+      uint32_t sum[3] = { 0, 0, 0 }, n;
+
+      if (x1 <= x0)
+        x1 = x0 + 1;
+      if (x1 > sw)
+        x1 = sw;
+      n = x1 - x0;
+      for (uint32_t k = x0; k < x1; k++)
+        for (int ch = 0; ch < 3; ch++)
+          sum[ch] += (r0[k * 4u + (unsigned)ch] * wy0 + r1[k * 4u + (unsigned)ch] * wy1) >> 8;
+      o[0] = (uint8_t)(sum[0] / n);
+      o[1] = (uint8_t)(sum[1] / n);
+      o[2] = (uint8_t)(sum[2] / n);
+      o[3] = 0;
+      o += 4;
+    }
+  }
+}
+
+/* --- the frames ------------------------------------------------------------- */
+
+const char *cap_open(bool extend, unsigned width, unsigned height, const char *receiver)
+{
+  cap_close();
+  c.w = width;
+  c.h = height;
+  c.extend = extend;
+  if ((c.out = malloc((size_t)width * height * 4u)) == NULL)
+    return "Not enough memory for the cast's frames";
+  memset(c.out, 0, (size_t)width * height * 4u);
+  if (extend) {
+    snprintf(head_name, sizeof head_name, "Cast: %s", receiver != NULL ? receiver : "receiver");
+    if (!d.registered)
+      return "The display driver could not be registered";
+    if (!make_fb(width, height))
+      return "Not enough memory for the cast's display";
+    if (_swix(OS_ScreenMode, _INR(0, 1), 65L, (long)d.driver) != NULL)
+      return "The cast's display could not be started";
+    d.started = true;
+  } else {
+    _kernel_oserror *e = screen_open();
+
+    if (e != NULL)
+      return e->errmess;
+    if (vnc_screen.bytes != 4) {
+      screen_close();
+      return "Casting mirrors desktops of 16 million colours only: change the screen's colours";
+    }
+  }
+  c.open = true;
+  return NULL;
+}
+
+void cap_close(void)
+{
+  if (d.started) {
+    (void)_swix(OS_ScreenMode, _INR(0, 1), 66L, (long)d.driver);
+    d.started = false;
+  }
+  if (c.open && !c.extend)
+    screen_close();
+  c.open = false;
+  free(c.out);
+  c.out = NULL;
+}
+
+bool cap_extending(void)
+{
+  return c.open && c.extend;
+}
+
+void cap_mode_changed(void)
+{
+  if (c.open && !c.extend)
+    screen_note_mode_change();
+}
+
+const uint8_t *cap_frame(bool *changed)
+{
+  *changed = false;
+  if (!c.open)
+    return NULL;
+  if (c.extend) {
+    uint64_t daif = lock();
+    int      x0 = d.dx0, y0 = d.dy0, x1 = d.dx1, y1 = d.dy1;
+
+    d.dx0 = 1;
+    d.dx1 = 0;
+    if (x0 <= x1 && d.fb != NULL && d.width == c.w && d.height == c.h) {
+      for (int y = y0; y <= y1; y++)
+        memcpy(c.out + ((size_t)y * c.w + (size_t)x0) * 4u, d.fb + ((size_t)y * c.w + (size_t)x0) * 4u,
+               (size_t)(x1 - x0 + 1) * 4u);
+      if (d.ptr_on && d.ptr_have)
+        draw_pointer(c.out, c.w, c.h, d.px, d.py, d.shape, d.colour);
+      *changed = true;
+    }
+    unlock(daif);
+    /* The pointer leaves marks in c.out: the next frame copies those rows
+     * again (the damage the pointer's move gives covers them). */
+    return c.out;
+  }
+  /* Mirror: what changed on the primary, then scaled (or copied) whole,
+   * and the pointer drawn over. */
+  {
+    screen_t *s = &vnc_screen;
+    cursor_t  cur;
+    long      mx = 0, my = 0;
+    static uint8_t arrow[32][32];
+    static bool    arrow_made;
+    static const uint32_t arrow_colour[4] = { 0, 0xFFFFFF00u, 0, 0x00000000u };
+
+    if (screen_mode_changed()) {
+      _kernel_oserror *e;
+
+      screen_close();
+      if ((e = screen_open()) != NULL || s->bytes != 4)
+        return NULL;
+    }
+    if (!screen_news() && c.frames_changed > 0) {
+      /* Nothing new on the screen: the pointer may still have moved. */
+    }
+    screen_refresh();
+    if (s->width == c.w && s->height == c.h)
+      memcpy(c.out, s->cur, (size_t)c.w * c.h * 4u);
+    else
+      scale(s->cur, s->width, s->height, (size_t)s->width * 4u, c.out, c.w, c.h);
+    if (_swix(OS_Screen, _IN(0) | _OUTR(0, 1), 8L, &mx, &my) == NULL) {
+      int px = (int)(mx >> s->xeig), py = (int)s->height - 1 - (int)(my >> s->yeig);
+
+      px = (int)((int64_t)px * (int)c.w / (int)s->width);
+      py = (int)((int64_t)py * (int)c.h / (int)s->height);
+      if (screen_cursor(&cur) && cur.shown)
+        draw_pointer(c.out, c.w, c.h, px - (int)cur.hot_x, py - (int)cur.hot_y, cur.pixel, cur.colour);
+      else if (!screen_cursor(&cur)) {
+        if (!arrow_made) {
+          default_arrow(arrow);
+          arrow_made = true;
+        }
+        draw_pointer(c.out, c.w, c.h, px, py, arrow, arrow_colour);
+      }
+    }
+    c.frames_changed++;
+    *changed = true;
+    return c.out;
+  }
+}
+
+void cap_size(unsigned *w, unsigned *h)
+{
+  *w = c.w;
+  *h = c.h;
+}
+
+void cap_primary_size(unsigned *w, unsigned *h)
+{
+  long xw = 0, yh = 0;
+
+  (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 11L, &xw);
+  (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 12L, &yh);
+  *w = (unsigned)xw + 1u;
+  *h = (unsigned)yh + 1u;
+}
