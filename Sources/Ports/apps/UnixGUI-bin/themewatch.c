@@ -107,7 +107,7 @@ static void tell_foot(int signo)
   closedir(d);
 }
 
-static void follow(const char *runtime)
+static void follow(const char *runtime, int tell)
 {
   char  launch[512];
   pid_t pid;
@@ -121,7 +121,8 @@ static void follow(const char *runtime)
   }
   if (pid > 0)
     (void)waitpid(pid, NULL, 0);
-  tell_foot(look == 1 ? SIGUSR2 : SIGUSR1);
+  if (tell)
+    tell_foot(look == 1 ? SIGUSR2 : SIGUSR1);
 }
 
 int main(int argc, char **argv)
@@ -140,8 +141,11 @@ int main(int argc, char **argv)
     return 1;
   }
   task = r[1];
-  /* The look may have changed between the launcher's start and this. */
-  follow(runtime);
+  /* The look may have changed between the launcher's start and this:
+   * the files made again, but foot not signalled, as the one that started
+   * this may not have its handlers yet (a SIGUSR1 then ends it: 07/12/2026)
+   * and it was started with the look of now (-o initial-color-theme). */
+  follow(runtime, 0);
   for (;;) {
     riscos_clear_regs(r);
     r[0] = 1 | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 9);   /* no null, pointer or key events */
@@ -153,7 +157,7 @@ int main(int argc, char **argv)
     if (block[4] == Message_Quit)
       break;
     if (block[4] == Message_ThemeChanged)
-      follow(runtime);
+      follow(runtime, 1);
   }
   riscos_clear_regs(r);
   r[0] = task;
