@@ -1068,17 +1068,19 @@ static void theme(void)
   snprintf(m.page.picture, sizeof m.page.picture, "Pastel");
   shot("theme-modern", TP_WIDTH, NULL, tp_layout_v, &m);
   CHECK(showed("Dark") && showed("Auto") && showed("Title bar buttons") && showed("RISC OS (both sides)") &&
-        showed("Translucent menus and icon bar") && showed("Pastel"));
+        showed("Translucent menus and icon bar") && showed("Choose on the Pinboard page..."));
   /* Doc.Plans.Accent: the accessibility group */
   CHECK(showed("Accessibility") && showed("High contrast") && showed("Text size") && showed("Larger"));
   m.page.dark = true;
   m.page.arrows = true;
   m.page.buttons = THEME_BUTTONS_RIGHT;
   shot("theme-dark", TP_WIDTH, NULL, tp_layout_v, &m);
-  CHECK(showed("Pastel") && showed("All on the right"));
+  CHECK(showed("Choose on the Pinboard page...") && showed("All on the right"));
   snprintf(m.page.picture, sizeof m.page.picture, "ADFS::HardDisc.$.Pictures.Dune");
+  /* The wallpaper is the Pinboard page's (Doc.Plans.PinboardPage D1):
+   * whatever this page's picture, the row opens that page. */
   shot("theme-own-picture", TP_WIDTH, NULL, tp_layout_v, &m);
-  CHECK(showed("Dune"));
+  CHECK(showed("Choose on the Pinboard page...") && !showed("Dune"));
   snprintf(m.ed_path, sizeof m.ed_path, "ADFS::HardDisc.$.Pictures.Dune");
   shot("theme-picture-dialogue", TP_DWIDTH, NULL, tp_dialogue_v, &m);
   CHECK(showed("drag a sprite or JPEG"));
