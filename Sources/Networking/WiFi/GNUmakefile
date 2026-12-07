@@ -29,7 +29,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module sdio sdiodw chip bcdc scan join dci known networks watch ap apauth
+SOURCES  := module sdio sdiodw chip bcdc scan join dci known networks watch ap apauth p2p group
 # The host supplicant, Networking.Supplicant: no Broadcom's, compiled in as
 # any Wi-Fi driver may (its h files linked into work/inc with the rest).
 SUPP     := ../Supplicant
