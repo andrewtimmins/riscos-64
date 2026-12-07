@@ -287,7 +287,7 @@ void linuxtest_main(long *sp)
       (void)sys6(SYS_futex, (long)&ctid, 0 /* FUTEX_WAIT */, ctid, 0, 0, 0);
     check(tid > 0 && ctid == 0);
     check(thread_seen.ran == 7 && thread_seen.tid == tid && thread_seen.tls_ok);
-    check(thread_seen.lock == (int)(tid | 0x40000000));
+    check(thread_seen.lock == 0x40000000);   /* FUTEX_OWNER_DIED, no owner, as Linux leaves it */
     check(sys0(SYS_getpid) == pid);
     if (stack > 0 || stack < -4095)
       (void)sys2(SYS_munmap, stack, 65536);

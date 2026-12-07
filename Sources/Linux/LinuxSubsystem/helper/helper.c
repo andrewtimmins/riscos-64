@@ -348,6 +348,8 @@ static uint64_t cleartid_take(uint32_t tid)
   return 0;
 }
 
+#define STACK_LEFT 512u                         /* left alone below a new thread's stack */
+
 /* Below the new thread's stack: its gate, then the registers it goes on
  * with (helper_thread_start). */
 typedef struct {
@@ -365,7 +367,10 @@ static long thread_call(block_t *b, long flags, long stack, long ptid, long tls,
   if ((flags & (CLONE_SIGHAND | CLONE_VM)) != (CLONE_SIGHAND | CLONE_VM) || stack == 0 ||
       (stack & 15) != 0)
     return -EINVAL;
-  st = (start_t *)(uintptr_t)(((uint64_t)stack - sizeof *st) & ~(uint64_t)15);
+  /* Well below the stack it was given: Go's runtime·clone leaves the
+   * new thread's m, g and function in the 32 bytes below it, and reads
+   * them back once it runs. */
+  st = (start_t *)(uintptr_t)(((uint64_t)stack - STACK_LEFT - sizeof *st) & ~(uint64_t)15);
   for (unsigned i = 0; i < 31; i++)
     st->regs.x[i] = b->x[i];
   st->regs.x[0] = 0;
