@@ -522,7 +522,12 @@ static void test_hard_reset(void)
   run_ms(600);
   CHECK(f.hard_resets == 0, "Hard Reset before 620 ms");
   run_ms(50);
-  CHECK(f.hard_resets == 1, "no Hard Reset after 620 ms (%u)", f.hard_resets);
+  CHECK(f.hard_resets == 0 && f.sent_type == 13 && f.sent_n == 0 && f.sent_id == 0,
+        "no Soft_Reset after 620 ms (type %u n %u ID %u, Hard Resets %u)", f.sent_type, f.sent_n,
+        f.sent_id, f.hard_resets);
+  run_ms(110);
+  CHECK(f.hard_resets == 1, "no Hard Reset 100 ms after the unanswered Soft_Reset (%u)",
+        f.hard_resets);
   run_ms(5500);
   CHECK(f.hard_resets == 2, "Hard Resets: %u, not 2", f.hard_resets);
   /* Then a replug: Rd off both pins for 300 ms, then back. */
@@ -539,7 +544,7 @@ static void test_hard_reset(void)
    * attach must remember the failures and give up, not start over. */
   fresh();
   f.may_hard_reset = true;
-  run_ms(650 + 5500 + 4600);              /* two Hard Resets, then Rd off */
+  run_ms(760 + 5500 + 4600);              /* Soft_Reset, two Hard Resets, then Rd off */
   CHECK((f.reg[0x02] & 0x03) == 0, "replug (again): Rd still on: &%02X", f.reg[0x02]);
   run_ms(320);
   run_ms(600);                            /* the Type-C layer's attach, as on the board */
@@ -558,6 +563,25 @@ static void test_hard_reset(void)
   CHECK(f.hard_resets == 0 && (f.reg[0x02] & 0x03) == 0x03,
         "Rp 3.0 A: Hard Resets %u, Rd &%02X", f.hard_resets, f.reg[0x02]);
   CHECK(mv_now() == 0, "Rp 3.0 A: a contract from nothing");
+  /* A PD source that was up before we listened (07/12/2026, Andy's
+   * Samsung monitor at boot: Rp 3.0 A, its capabilities unheard): the
+   * Soft_Reset, its Accept, its capabilities again, a contract; VBUS
+   * never touched. */
+  fresh();
+  f.rp_3a = true;
+  run_ms(650);
+  CHECK(f.sent_type == 13 && f.hard_resets == 0, "Rp 3.0 A, silent: no Soft_Reset (type %u)",
+        f.sent_type);
+  f.src_id = 0;
+  source_sends(3, 0, NULL, -1);           /* Accept */
+  run_ms(20);
+  send_caps();
+  run_answer();
+  source_sends(3, 0, NULL, -1);
+  source_sends(6, 0, NULL, -1);
+  run_ms(10);
+  CHECK(mv_now() == 5000 && f.hard_resets == 0 && (f.reg[0x02] & 0x03) == 0x03,
+        "Soft_Reset then capabilities: %u mV, Hard Resets %u", mv_now(), f.hard_resets);
   /* But capabilities sent at attach are still taken. */
   fresh();
   f.rp_3a = true;
@@ -568,12 +592,12 @@ static void test_hard_reset(void)
   /* A later attach (a person's replug) starts afresh. */
   fresh();
   f.may_hard_reset = true;
-  run_ms(700);
+  run_ms(800);
   CHECK(f.hard_resets == 1, "a new attach: Hard Resets %u, not 1", f.hard_resets);
   /* After a Hard Reset, the source's capabilities: a contract, IDs from 0. */
   fresh();
   f.may_hard_reset = true;
-  run_ms(700);
+  run_ms(800);
   f.src_id = 0;
   send_caps();
   run_answer();
