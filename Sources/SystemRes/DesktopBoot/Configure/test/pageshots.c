@@ -973,20 +973,23 @@ static void casting(void)
   shot("cast-receivers", CS_WIDTH, cs_toolbar_v, cs_layout_v, &m);
   CHECK(showed("Living room TV") && showed("Disconnect") && showed("Casting to Living room TV: 1920 x 1080") &&
         showed("VideoCore H.264, 8.0 Mbit/s") && showed("Or cast to the PC at"));
+  CHECK(!showed("..."));                        /* wrapped, never cut short */
   m.section = CS_SEC_OPTIONS;
   shot("cast-options", CS_WIDTH, cs_toolbar_v, cs_layout_v, &m);
   CHECK(showed("A screen of its own (extend the desktop)") && showed("Play the sound on the receiver") &&
         showed("Protected video (HDCP) is not sent"));
+  CHECK(!showed("..."));
   /* a PIN asked for */
   m.section = CS_SEC_RECEIVERS;
   m.status.state = CSS_PIN;
   shot(NULL, CS_WIDTH, cs_toolbar_v, cs_layout_v, &m);
-  CHECK(showed("asks for a PIN") && showed("Send"));
+  CHECK(showed("asks for a PIN") && showed("Send"));   /* ("Connecting..." is the message's own) */
   /* not running */
   memset(&m, 0, sizeof m);
   m.selected = -1;
   shot(NULL, CS_WIDTH, cs_toolbar_v, cs_layout_v, &m);
   CHECK(showed("Casting is not running"));
+  CHECK(!showed("..."));
 }
 
 /* --- Theme ---------------------------------------------------------------------- */
