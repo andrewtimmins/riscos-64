@@ -34,6 +34,7 @@
 #include "pinpage.h"
 #include "binpage.h"
 #include "phonepage.h"
+#include "castpage.h"
 #include "devpage.h"
 #include "themepage.h"
 #include "sndpage.h"
@@ -904,6 +905,79 @@ static void phone(void)
   CHECK(showed("Only an administrator may change these settings"));
 }
 
+/* --- Casting --------------------------------------------------------------------- */
+
+static void cs_toolbar_v(const void *m) { cs_toolbar(m); }
+static int  cs_layout_v(const void *m) { return cs_layout(m); }
+
+static void casting(void)
+{
+  static cs_model_t m;
+  cs_settings_t     s;
+  char              text[160];
+
+  load_messages("CastSetup");
+  memset(&m, 0, sizeof m);
+  cs_defaults(&s);
+  CHECK(s.on && s.sound && s.remember && !s.extend && s.quality == 0);
+  CHECK(cs_flags(&s) == 7u);
+  cs_from_flags(&s, 1u | 8u, 2);
+  CHECK(s.on && !s.sound && !s.remember && s.extend && s.quality == 2);
+  cs_defaults(&s);
+  m.now = s;
+  m.page = s;
+  CHECK(!cs_changed(&m.now, &m.page));
+  m.page.extend = true;
+  CHECK(cs_changed(&m.now, &m.page));
+  m.page = s;
+  m.running = true;
+  m.selected = -1;
+  m.nrx = 3;
+  snprintf(m.rx[0].name, 64, "Living room TV");
+  m.rx[0].type = CSR_TV;
+  m.rx[0].flags = CSRF_P2P | CSRF_SEEN | CSRF_CONNECTED;
+  m.rx[0].signal = -48;
+  snprintf(m.rx[0].address, 48, "fa:8f:ca:12:34:56");
+  snprintf(m.rx[1].name, 64, "Study PC");
+  m.rx[1].type = CSR_PC;
+  m.rx[1].flags = CSRF_SEEN | CSRF_REMEMBERED;
+  m.rx[1].signal = -1;
+  snprintf(m.rx[1].address, 48, "192.168.0.50");
+  snprintf(m.rx[2].name, 64, "Kitchen dongle");
+  m.rx[2].type = CSR_DONGLE;
+  m.rx[2].flags = CSRF_REMEMBERED;
+  m.status.state = CSS_PLAYING;
+  m.status.width = 1920;
+  m.status.height = 1080;
+  m.status.fps = 30;
+  m.status.bitrate = 8000000;
+  snprintf(m.status.receiver, 64, "Living room TV");
+  snprintf(m.status.encoder, 32, "VideoCore H.264");
+  cs_receiver_text(&m.rx[0], &m.status, text, sizeof text);
+  CHECK(strcmp(text, "Casting: 1920 x 1080, 30 frames a second") == 0);
+  cs_receiver_text(&m.rx[1], &m.status, text, sizeof text);
+  CHECK(strcmp(text, "PC, on this network") == 0);
+  cs_receiver_text(&m.rx[2], &m.status, text, sizeof text);
+  CHECK(strcmp(text, "Dongle, not seen just now") == 0);
+  shot("cast-receivers", CS_WIDTH, cs_toolbar_v, cs_layout_v, &m);
+  CHECK(showed("Living room TV") && showed("Disconnect") && showed("Casting to Living room TV: 1920 x 1080") &&
+        showed("VideoCore H.264, 8.0 Mbit/s") && showed("Or cast to the PC at"));
+  m.section = CS_SEC_OPTIONS;
+  shot("cast-options", CS_WIDTH, cs_toolbar_v, cs_layout_v, &m);
+  CHECK(showed("A screen of its own (extend the desktop)") && showed("Play the sound on the receiver") &&
+        showed("Protected video (HDCP) is not sent"));
+  /* a PIN asked for */
+  m.section = CS_SEC_RECEIVERS;
+  m.status.state = CSS_PIN;
+  shot(NULL, CS_WIDTH, cs_toolbar_v, cs_layout_v, &m);
+  CHECK(showed("asks for a PIN") && showed("Send"));
+  /* not running */
+  memset(&m, 0, sizeof m);
+  m.selected = -1;
+  shot(NULL, CS_WIDTH, cs_toolbar_v, cs_layout_v, &m);
+  CHECK(showed("Casting is not running"));
+}
+
 /* --- Theme ---------------------------------------------------------------------- */
 
 static int tp_layout_v(const void *m) { return tp_layout(m); }
@@ -1362,6 +1436,7 @@ int main(void)
   bin();
   phone();
   phonelink();
+  casting();
   filer();
   desktops();
   jobs();
