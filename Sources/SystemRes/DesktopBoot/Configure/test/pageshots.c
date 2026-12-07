@@ -35,6 +35,7 @@
 #include "binpage.h"
 #include "phonepage.h"
 #include "castpage.h"
+#include "barpage.h"
 #include "devpage.h"
 #include "themepage.h"
 #include "sndpage.h"
@@ -987,6 +988,99 @@ static void casting(void)
   CHECK(!showed("..."));
 }
 
+/* --- Icon bar (c.barlayout) --------------------------------------------------- */
+
+static void ib_toolbar_v(const void *m) { ib_toolbar(m); }
+static int  ib_layout_v(const void *m) { return ib_layout(m); }
+
+static void add_icon(ib_model_t *m, const char *name, const char *task, const char *sprite, unsigned side,
+                     bool hidden)
+{
+  ib_icon_t *i = &m->icons[m->nicons++];
+
+  snprintf(i->name, sizeof i->name, "%s", name);
+  snprintf(i->task, sizeof i->task, "%s", task);
+  snprintf(i->sprite, sizeof i->sprite, "%s", sprite);
+  i->side = side;
+  i->hidden = hidden;
+}
+
+static void iconbar(void)
+{
+  static ib_model_t m;
+  ib_settings_t     s, r;
+  char              line[300];
+  bool              cards = ui_cards();
+
+  load_messages("IconBarSetup");
+  memset(&m, 0, sizeof m);
+  ib_defaults(&s);
+  CHECK(s.panel && s.size == IB_MEDIUM && !s.fit && s.frosted && s.names && !s.autohide && s.clock && s.status);
+  CHECK(s.autofront && s.front_tenths == 5 && s.cover && !s.flipped && ib_speeds[s.speed] == 200 &&
+        ib_speeds[s.accel] == 100);
+  /* the stored line, and back */
+  ib_line(&s, NULL, line, sizeof line);
+  CHECK(strcmp(line, "WimpIconBar -Panel -Size Medium -Wide -Frosted -Names -NoAutoHide -Display \"Primary\" "
+                     "-Clock -NoSeconds -NoDate -Status") == 0);
+  memset(&r, 0, sizeof r);
+  r.autofront = s.autofront, r.front_tenths = s.front_tenths, r.cover = s.cover, r.speed = s.speed,
+  r.accel = s.accel;
+  CHECK(ib_parse(&r, line) && !ib_changed(&r, &s));
+  s.panel = false, s.size = IB_LARGE, s.fit = true, s.autohide = true, s.date = true, s.seconds = true;
+  ib_line(&s, NULL, line, sizeof line);
+  r = s;
+  ib_defaults(&r);
+  CHECK(ib_parse(&r, line) && !ib_changed(&r, &s));
+  CHECK(!ib_parse(&r, "WimpIconBar -Hide \"Edit\" \"!edit\"") && !ib_parse(&r, "WimpTheme -Modern"));
+  add_icon(&m, "SD card", "SDFS", "sdfs", IB_DEVICE, false);
+  ib_hide_line(&m.icons[0], line, sizeof line);
+  CHECK(strcmp(line, "WimpIconBar -Hide \"SDFS\" \"sdfs\"") == 0);
+
+  ib_defaults(&m.now);
+  m.page = m.now;
+  CHECK(!ib_changed(&m.now, &m.page));
+  m.selected = 4;
+  add_icon(&m, "RAM disc", "RAMFS", "ramfs", IB_DEVICE, false);
+  add_icon(&m, "Printers", "Printers", "!printers", IB_DEVICE, true);
+  add_icon(&m, "Edit", "Edit", "!edit", IB_APP, false);
+  add_icon(&m, "Display Manager", "Display Manager", "monitor", IB_APP, true);
+  add_icon(&m, "Paint", "Paint", "!paint", IB_APP, false);
+  add_icon(&m, "Free memory", "MemNow", "", IB_APP, false);
+  add_icon(&m, "Task manager", "Task Manager", "switcher", IB_APP, false);
+  add_icon(&m, "Wi-Fi", "WiFi", "wifi", IB_STATUS, false);
+  add_icon(&m, "Bluetooth", "Bluetooth", "bluetooth", IB_STATUS, false);
+  add_icon(&m, "Battery", "Battery", "battery", IB_STATUS, false);
+  add_icon(&m, "Notifications", "Notify", "notify", IB_STATUS, false);
+  m.ndisplays = 2;
+  snprintf(m.displays[0], 48, "The primary display (HDMI, 1920 x 1080)");
+  snprintf(m.displays[1], 48, "DisplayLink 1 (1920 x 1200)");
+  m.page.autofront = true;
+  m.page.flipped = false;
+  shot(cards ? "iconbar-bar-modern" : "iconbar-bar-classic", IB_WIDTH, ib_toolbar_v, ib_layout_v, &m);
+  CHECK(showed("Showing and hiding") && showed("Bring it to the front") && showed("Show it on") &&
+        showed("Applications on the left"));
+  if (cards)
+    CHECK(showed("Floating panel") && showed("Frosted glass") && showed("Just its icons, centred"));
+  else
+    CHECK(!showed("Floating panel") && showed("Scroll speed") && showed("200"));
+  CHECK(!showed("..."));
+  m.section = IB_SEC_ICONS;
+  shot(cards ? "iconbar-icons-modern" : "iconbar-icons-classic", IB_WIDTH, ib_toolbar_v, ib_layout_v, &m);
+  CHECK(showed("Display Manager") && showed("Under >>") && showed("Show all") && showed("Status area"));
+  CHECK(!showed("..."));
+  m.section = IB_SEC_CLOCK;
+  m.page.date = true;
+  shot(cards ? "iconbar-clock-modern" : "iconbar-clock-classic", IB_WIDTH, ib_toolbar_v, ib_layout_v, &m);
+  CHECK(showed("Show the time") && showed("Show the date") && showed("Click Set"));
+  CHECK(!showed("..."));
+  /* the strip chosen in Modern: scrolling comes back, length shaded */
+  m.section = IB_SEC_BAR;
+  m.page.panel = false;
+  m.ndisplays = 1;
+  shot(NULL, IB_WIDTH, ib_toolbar_v, ib_layout_v, &m);
+  CHECK(showed("Scroll speed") && showed("always on it"));
+}
+
 /* --- Theme ---------------------------------------------------------------------- */
 
 static int tp_layout_v(const void *m) { return tp_layout(m); }
@@ -1446,6 +1540,7 @@ int main(void)
   phone();
   phonelink();
   casting();
+  iconbar();
   filer();
   desktops();
   jobs();
