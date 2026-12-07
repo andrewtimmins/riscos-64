@@ -127,6 +127,23 @@ void     wimp_panel_layout(wimp_win_t *bar) { (void)bar; }
 void     wimp_panel_stale(void) {}
 void     wimp_panel_window(const wimp_box_t *screen, wimp_box_t *visible) { (void)screen; *visible = (wimp_box_t){0}; }
 void     wimp_panel_box(wimp_box_t *b) { *b = (wimp_box_t){0}; }
+int32_t  wimp_panel_height(void) { return 0; }
+int32_t  wimp_text_y(int32_t y0, int32_t height) { return y0 + height / 2; }
+void     wimp_text(int32_t x, int32_t y, const char *s, unsigned fore, unsigned back, bool hc)
+{
+  (void)x, (void)y, (void)s, (void)fore, (void)back, (void)hc;
+}
+bool     wimp_panel_overflowed(unsigned i) { (void)i; return false; }
+bool     wimp_panel_overflow_box(wimp_box_t *b) { (void)b; return false; }
+/* The icon bar's own settings (c.barconf) as they start: nothing hidden. */
+bool     wimp_bar_autohide(void) { return false; }
+bool     wimp_bar_hidden(const wimp_win_t *bar, unsigned i) { (void)bar; (void)i; return false; }
+void     wimp_bar_icon_names(const wimp_win_t *bar, unsigned i, const char **task, const char **key)
+{
+  (void)bar;
+  (void)i;
+  *task = *key = "";
+}
 int32_t  wimp_frame_title_furniture(void) { return 0; }
 int32_t  wimp_frame_buttons_width(const wimp_win_t *w) { (void)w; return 0; }
 unsigned wimp_frame_edges_at(const wimp_win_t *w, int32_t x, int32_t y) { (void)w; (void)x; (void)y; return 0; }

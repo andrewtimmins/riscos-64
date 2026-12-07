@@ -1019,15 +1019,15 @@ static void iconbar(void)
   CHECK(s.autofront && s.front_tenths == 5 && s.cover && !s.flipped && ib_speeds[s.speed] == 200 &&
         ib_speeds[s.accel] == 100);
   /* the stored line, and back */
-  ib_line(&s, NULL, line, sizeof line);
-  CHECK(strcmp(line, "WimpIconBar -Panel -Size Medium -Wide -Frosted -Names -NoAutoHide -Display \"Primary\" "
+  ib_line(&s, line, sizeof line);
+  CHECK(strcmp(line, "WimpIconBar -Panel -Size Medium -Wide -Frosted -Names -NoAutoHide "
                      "-Clock -NoSeconds -NoDate -Status") == 0);
   memset(&r, 0, sizeof r);
   r.autofront = s.autofront, r.front_tenths = s.front_tenths, r.cover = s.cover, r.speed = s.speed,
   r.accel = s.accel;
   CHECK(ib_parse(&r, line) && !ib_changed(&r, &s));
   s.panel = false, s.size = IB_LARGE, s.fit = true, s.autohide = true, s.date = true, s.seconds = true;
-  ib_line(&s, NULL, line, sizeof line);
+  ib_line(&s, line, sizeof line);
   r = s;
   ib_defaults(&r);
   CHECK(ib_parse(&r, line) && !ib_changed(&r, &s));
@@ -1051,13 +1051,10 @@ static void iconbar(void)
   add_icon(&m, "Bluetooth", "Bluetooth", "bluetooth", IB_STATUS, false);
   add_icon(&m, "Battery", "Battery", "battery", IB_STATUS, false);
   add_icon(&m, "Notifications", "Notify", "notify", IB_STATUS, false);
-  m.ndisplays = 2;
-  snprintf(m.displays[0], 48, "The primary display (HDMI, 1920 x 1080)");
-  snprintf(m.displays[1], 48, "DisplayLink 1 (1920 x 1200)");
   m.page.autofront = true;
   m.page.flipped = false;
   shot(cards ? "iconbar-bar-modern" : "iconbar-bar-classic", IB_WIDTH, ib_toolbar_v, ib_layout_v, &m);
-  CHECK(showed("Showing and hiding") && showed("Bring it to the front") && showed("Show it on") &&
+  CHECK(showed("Showing and hiding") && showed("Bring it to the front") && !showed("Show it on") &&
         showed("Applications on the left"));
   if (cards)
     CHECK(showed("Floating panel") && showed("Frosted glass") && showed("Just its icons, centred"));
@@ -1076,9 +1073,12 @@ static void iconbar(void)
   /* the strip chosen in Modern: scrolling comes back, length shaded */
   m.section = IB_SEC_BAR;
   m.page.panel = false;
-  m.ndisplays = 1;
   shot(NULL, IB_WIDTH, ib_toolbar_v, ib_layout_v, &m);
-  CHECK(showed("Scroll speed") && showed("always on it"));
+  CHECK(showed("Scroll speed"));
+  /* the strip has no clock or status area: the section says so */
+  m.section = IB_SEC_CLOCK;
+  shot(NULL, IB_WIDTH, ib_toolbar_v, ib_layout_v, &m);
+  CHECK(showed("Show the time") && showed("have neither"));
 }
 
 /* --- Theme ---------------------------------------------------------------------- */
@@ -1104,7 +1104,7 @@ static void theme(void)
   snprintf(m.page.picture, sizeof m.page.picture, "Pastel");
   shot("theme-modern", TP_WIDTH, NULL, tp_layout_v, &m);
   CHECK(showed("Dark") && showed("Auto") && showed("Title bar buttons") && showed("RISC OS (both sides)") &&
-        showed("Translucent menus and icon bar") && showed("Pastel"));
+        showed("Translucent menus") && !showed("and icon bar") && showed("Pastel"));
   /* Doc.Plans.Accent: the accessibility group */
   CHECK(showed("Accessibility") && showed("High contrast") && showed("Text size") && showed("Larger"));
   m.page.dark = true;
