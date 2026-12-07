@@ -114,22 +114,23 @@ def main():
     ap.add_argument("--name", default="Test sink")
     ap.add_argument("--publish", action="store_true")
     ap.add_argument("--rtp", type=int, default=15550)
+    ap.add_argument("--port", type=int, default=7250)
     ap.add_argument("--png", default="")
     ap.add_argument("--wait", type=float, default=600)
     a = ap.parse_args()
 
     pub = None
     if a.publish:
-        pub = subprocess.Popen(["avahi-publish", "-s", a.name, "_display._tcp", "7250",
+        pub = subprocess.Popen(["avahi-publish", "-s", a.name, "_display._tcp", str(a.port),
                                 "container_id={8F3D2E1A-0000-4000-8000-0000CA570001}"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         log("advertised _display._tcp as", repr(a.name))
     ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    ls.bind(("", 7250))
+    ls.bind(("", a.port))
     ls.listen(1)
     ls.settimeout(a.wait)
-    log("listening on 7250")
+    log("listening on %d" % a.port)
     try:
         mice, peer = ls.accept()
     except socket.timeout:

@@ -324,7 +324,7 @@ static void firewall(void)
     { "SSH", 22, 22, FWR_TCP | FWR_ANY, 0, { 0 } },  { "VNC", 5900, 5901, FWR_TCP, 0, { 0 } },
     { "SMB", 445, 445, FWR_TCP, 0, { 0 } },          { "SMB", 5357, 5357, FWR_TCP, 0, { 0 } },
     { "SMB", 3702, 3702, FWR_UDP, 0, { 0 } },        { "Remote", 5400, 5400, FWR_TCP, 0, { 0 } },
-    { "Phone", 1714, 1764, FWR_TCP | FWR_UDP, 0, { 0 } },
+    { "Phone", 1714, 1764, FWR_TCP | FWR_UDP, 0, { 0 } }, { "Cast", 7236, 7243, FWR_TCP, 0, { 0 } },
     { "", 8080, 8080, FWR_TCP | FWR_UDP, 0, { 0 } }, { "", 5353, 5353, FWR_UDP | FWR_ANY, 0, { 0 } },
   };
 
