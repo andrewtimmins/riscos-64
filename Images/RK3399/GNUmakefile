@@ -95,6 +95,9 @@ SMB       := ../../Sources/Networking/SMB
 # NetPrinters (Doc.Plans.Printing P3, P4, P7): printers on the network
 # (mDNS), PrintSpool's IPP, Socket and LPR back ends, shared printers.
 NETPRINTERS := ../../Sources/Networking/NetPrinters
+# Cast, the Miracast source (Doc.Plans.Casting): after Internet, SharedSound
+# and VideoEncode, which it uses once a cast starts.
+CAST     := ../../Sources/Networking/Cast
 # AcornSSL (5.30's, ported; Doc.Plans.FileSharing 11): TLS for https, on
 # mbedTLS; WebDAV: WebDAV:: discs, https through it.
 ACORNSSL  := ../../Sources/Networking/AcornSSL
@@ -228,7 +231,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(NOTIFY)/$(WORK)/Notify $(DESKTOP)/$(WORK)/Desktop $(WAYLAND)/$(WORK)/WaylandServer \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug \
             $(DRAWFILE)/$(WORK)/DrawFile $(PDRIVER)/$(WORK)/PDriver $(PDUMPSPT)/$(WORK)/PDumperSpt $(PRINTSPOOL)/$(WORK)/PrintSpool \
-            $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap $(VNCSERVER)/$(WORK)/VNCServer $(SSHSERVER)/$(WORK)/SSHServer $(KBFLASH)/$(WORK)/KBFlash $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters \
+            $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap $(VNCSERVER)/$(WORK)/VNCServer $(SSHSERVER)/$(WORK)/SSHServer $(KBFLASH)/$(WORK)/KBFlash $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters $(CAST)/$(WORK)/Cast \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(PHONELINK)/$(WORK)/PhoneLink $(ADB)/$(WORK)/ADB $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
             $(PCI)/$(WORK)/PCI $(RGA)/$(WORK)/RGA $(PANFROST)/$(WORK)/Panfrost $(VDEC)/$(WORK)/VideoDecode $(VENC)/$(WORK)/VideoEncode \
             $(SDCARD)/$(WORK)/SDCard $(NVME)/$(WORK)/NVMe $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS \
@@ -243,13 +246,19 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(HOURGLASS) $(SCRBLANK) $(SCRMODES) $(COLOURS) $(DRAW) $(FONTS) $(WIMP) \
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILEINDEX) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(PICKER) $(DRAWFILE) $(PDRIVER) $(PDUMPSPT) $(PRINTSPOOL) \
-              $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SSHSERVER) $(KBFLASH) $(SHAREFS) $(NFS) $(SMB) $(NETPRINTERS) $(ACORNSSL) $(WEBDAV) $(SFTPFS) $(MTPFS) $(PHONELINK) $(ADB) $(JOYSTICK) $(CLOUDFS) $(WIREGUARD) $(FatFS) $(NTFS) $(ADFS) $(ARCHIVEFS) $(DEBUGGER) \
+              $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SSHSERVER) $(KBFLASH) $(SHAREFS) $(NFS) $(SMB) $(NETPRINTERS) $(CAST) $(ACORNSSL) $(WEBDAV) $(SFTPFS) $(MTPFS) $(PHONELINK) $(ADB) $(JOYSTICK) $(CLOUDFS) $(WIREGUARD) $(FatFS) $(NTFS) $(ADFS) $(ARCHIVEFS) $(DEBUGGER) \
               $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RKDP) $(RGA) $(PANFROST) $(VDEC) $(VENC) $(TRYBOOT) $(NOTIFY) $(DESKTOP) $(WAYLAND) \
               $(PCI) $(NVME) $(USB) $(CAMERA) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(CPUPERF) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 
 .PHONY: all components boot card clean
 
-all: $(IMAGE)
+all: $(IMAGE) $(WORK)/boot.scr
+
+# boot.scr for an installed card's partition 1 ($.!Boot.Loader on the
+# HardDisc, beside Image and CMOS), made and checked by Tools.rk3399.mkcard.
+$(WORK)/boot.scr: boot.cmd $(TOOLS)/rk3399/mkcard
+	@mkdir -p $(WORK)
+	python3 -I $(TOOLS)/rk3399/mkcard --script-only boot.cmd $@
 
 components:
 	@for c in $(COMPONENTS); do $(MAKE) -s -C $$c || exit 1; done

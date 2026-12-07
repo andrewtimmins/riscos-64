@@ -1,0 +1,228 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* encode.c: H.264 for a cast (h.capture, "c.encode").  Wi-Fi Display's
+ * mandatory profile is Constrained Baseline, which both encoders here make:
+ *
+ *   - the VideoCore's (Pi), through the VideoEncode module's SWIs
+ *     (Doc.Plans.VideoEncode): XB24 frames, converted to I420 with NEON in
+ *     that module, encoded a frame ahead (R4 bit 1) so the VideoCore works
+ *     on one frame while the next is read, Constrained Baseline asked for
+ *     with Open's R6 bit 0, SPS and PPS before each key frame;
+ *   - !Recorder's own (Apps.Recorder c.swenc, CAVLC, P_Skip for what did
+ *     not change, our own code), built into this module with
+ *     SWENC_EXTERNAL_THREADS and SIMD_CFLAGS: every call into it is inside
+ *     an OS_SIMD claim, and its slices are shared out on c.pool's helpers
+ *     (each helper claims the unit for its slice).  The RK3399 has no
+ *     encoder we drive (its VEPU2 is not), and the VideoCore is used by
+ *     one program at a time, so this is the Pinebook's encoder, and the
+ *     Pi's while the screen recorder has the VideoCore.
+ *
+ * No GPL code: x264 is never used; openh264 (BSD) was not needed. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "simd.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "capture.h"
+#include "swenc.h"
+#include "vnc.h"
+
+#define VideoEncode_Engines 0x82640
+#define VideoEncode_Open    0x82641
+#define VideoEncode_Frame   0x82642
+#define VideoEncode_Close   0x82643
+#define FOURCC_XB24 0x34324258u           /* 'X' 'B' '2' '4' */
+#define AU_BYTES    (1536u * 1024u)
+
+static struct {
+  bool      open, hw;
+  long      session;
+  swenc_t  *sw;
+  uint8_t  *au;
+  size_t    au_size;
+  unsigned  w, h, fps;
+  bool      first;                        /* the hardware's first frame: nothing comes back */
+  int       quality;
+} e;
+
+/* --- the slices on the helpers -------------------------------------------- */
+
+typedef struct {
+  void (*fn)(void *ctx, unsigned item);
+  void  *ctx;
+} trampoline_t;
+
+static void slice_on_helper(void *ctx, unsigned item, unsigned thread)
+{
+  trampoline_t *t = ctx;
+
+  (void)thread;
+  if (_kernel_simd_begin() == 0) {
+    t->fn(t->ctx, item);
+    _kernel_simd_end();
+  }
+}
+
+static void parallel(void (*fn)(void *ctx, unsigned item), void *ctx, unsigned n)
+{
+  trampoline_t t = { fn, ctx };
+
+  /* The caller (this thread) holds a claim already: pool_run runs item
+   * 0 here too, and claims nest. */
+  pool_run(slice_on_helper, &t, n);
+}
+
+/* --- the machine's limits ---------------------------------------------------- */
+
+static bool hardware_there(void)
+{
+  long caps = 0;
+
+  return _swix(VideoEncode_Engines, _OUT(0), &caps) == NULL && (caps & 1) != 0;
+}
+
+void enc_limits(bool allow_hardware, uint32_t *max_pixels, uint32_t *max_rate, bool *hardware)
+{
+  *hardware = allow_hardware && hardware_there();
+  if (*hardware) {
+    *max_pixels = 1920u * 1088u;
+    *max_rate = 1920u * 1080u * 30u;
+  } else {
+    /* !Recorder's encoder holds 30 fps at 1920 x 1080 on the RK3399 for
+     * a still desktop (Doc.Plans.ScreenRecording), much less with movement:
+     * 1280 x 720 at 30 is the Pinebook's target. */
+    *max_pixels = 1920u * 1088u;
+    *max_rate = 1280u * 720u * 30u;
+  }
+}
+
+/* --- open and close ----------------------------------------------------------- */
+
+const char *enc_open(unsigned width, unsigned height, unsigned fps, uint32_t bitrate, unsigned level_idc,
+                     bool allow_hardware, enc_info_t *info)
+{
+  enc_close();
+  memset(info, 0, sizeof *info);
+  e.w = width;
+  e.h = height;
+  e.fps = fps != 0 ? fps : 30;
+  if ((e.au = malloc(AU_BYTES)) == NULL)
+    return "Not enough memory for the encoder";
+  e.au_size = AU_BYTES;
+  if (allow_hardware && hardware_there()) {
+    long             flags = 1 | (level_idc <= 31 ? 2 : 0);
+    _kernel_oserror *err = _swix(VideoEncode_Open, _INR(0, 6) | _OUT(0), (long)width, (long)height,
+                                 (long)FOURCC_XB24, (long)bitrate, (long)e.fps * 1000L, (long)e.fps * 2L, flags,
+                                 &e.session);
+
+    if (err == NULL) {
+      e.hw = true;
+      e.first = true;
+      e.open = true;
+      info->hardware = true;
+      info->name = "VideoCore H.264";
+      goto done;
+    }
+    /* Busy (the screen recorder has it) or refused: our own encoder. */
+  }
+  if (_kernel_simd_begin() != 0) {
+    enc_close();
+    return "The encoder could not have the SIMD unit";
+  }
+  e.sw = swenc_open(width, height, false, e.fps * 2u);
+  if (e.sw != NULL) {
+    swenc_level(e.sw, level_idc);
+    swenc_quality(e.sw, 1, bitrate, e.fps);
+    if (swenc_max_bytes(e.sw) > e.au_size) {
+      uint8_t *bigger = realloc(e.au, swenc_max_bytes(e.sw));
+
+      if (bigger != NULL) {
+        e.au = bigger;
+        e.au_size = swenc_max_bytes(e.sw);
+      }
+    }
+  }
+  _kernel_simd_end();
+  if (e.sw == NULL) {
+    enc_close();
+    return "Not enough memory for the encoder";
+  }
+  swenc_parallel = parallel;
+  e.open = true;
+  info->name = "Own H.264 encoder";
+done:
+  info->width = width;
+  info->height = height;
+  info->fps = e.fps;
+  info->bitrate = bitrate;
+  info->level_idc = level_idc;
+  return NULL;
+}
+
+void enc_close(void)
+{
+  if (e.hw)
+    (void)_swix(VideoEncode_Close, _IN(0), e.session);
+  if (e.sw != NULL && _kernel_simd_begin() == 0) {
+    swenc_close(e.sw);
+    _kernel_simd_end();
+  }
+  free(e.au);
+  memset(&e, 0, sizeof e);
+}
+
+void enc_bitrate(uint32_t bitrate)
+{
+  if (e.sw != NULL && _kernel_simd_begin() == 0) {
+    swenc_quality(e.sw, 1, bitrate, e.fps);
+    _kernel_simd_end();
+  }
+  /* The VideoCore keeps the rate it was opened with (VideoEncode has no
+   * call to change it while open). */
+}
+
+size_t enc_frame(const uint8_t *frame, bool force_key, uint64_t us, const uint8_t **au, bool *key)
+{
+  size_t n = 0;
+
+  *key = false;
+  *au = e.au;
+  if (!e.open || frame == NULL)
+    return 0;
+  if (e.hw) {
+    long out_bytes = 0, out_flags = 0, engine_us = 0;
+    long flags = 2 | (force_key ? 1 : 0);   /* a frame ahead */
+
+    if (_swix(VideoEncode_Frame, _INR(0, 6) | _OUTR(1, 3), e.session, frame, (long)e.w * 4L, (long)us, flags,
+              e.au, (long)e.au_size, &out_bytes, &out_flags, &engine_us) != NULL)
+      return 0;
+    *key = (out_flags & 1) != 0;
+    e.first = false;
+    return (size_t)out_bytes;
+  }
+  if (_kernel_simd_begin() == 0) {
+    n = swenc_frame(e.sw, frame, e.w * 4u, force_key, e.au, e.au_size, key);
+    _kernel_simd_end();
+  }
+  return n;
+}

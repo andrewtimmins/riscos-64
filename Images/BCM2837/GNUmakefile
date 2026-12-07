@@ -257,6 +257,9 @@ SMB       := ../../Sources/Networking/SMB
 # NetPrinters (Doc.Plans.Printing P3, P4, P7): printers on the network
 # (mDNS), PrintSpool's IPP, Socket and LPR back ends, shared printers.
 NETPRINTERS := ../../Sources/Networking/NetPrinters
+# Cast, the Miracast source (Doc.Plans.Casting): after Internet, SharedSound
+# and VideoEncode, which it uses once a cast starts.
+CAST     := ../../Sources/Networking/Cast
 # AcornSSL (5.30's, ported; Doc.Plans.FileSharing 11): TLS for https, on
 # mbedTLS; WebDAV: WebDAV:: discs, https through it.
 ACORNSSL  := ../../Sources/Networking/AcornSSL
@@ -296,7 +299,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth \
             $(DRAWFILE)/$(WORK)/DrawFile $(PDRIVER)/$(WORK)/PDriver $(PDUMPSPT)/$(WORK)/PDumperSpt $(PRINTSPOOL)/$(WORK)/PrintSpool \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
-            $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters \
+            $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters $(CAST)/$(WORK)/Cast \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(PHONELINK)/$(WORK)/PhoneLink $(ADB)/$(WORK)/ADB $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
@@ -384,6 +387,7 @@ components:
 	@$(MAKE) -s -C $(NFS)
 	@$(MAKE) -s -C $(SMB)
 	@$(MAKE) -s -C $(NETPRINTERS)
+	@$(MAKE) -s -C $(CAST)
 	@$(MAKE) -s -C $(ACORNSSL)
 	@$(MAKE) -s -C $(WEBDAV)
 	@$(MAKE) -s -C $(SFTPFS)

@@ -24,13 +24,15 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wshadow -Wstrict-prototypes -Iwork/inc -D_DEFAULT_SOURCE -fsanitize=address,undefined
 
-all: work/weathertest
+all: work/weathertest work/systest
 	@mkdir -p work/shots
 	./work/weathertest
+	./work/systest
 	python3 -I cardrender work/shots
+	python3 -I cardrender work/shots sys
 ifneq ($(SHOTS),)
 	@mkdir -p $(SHOTS)
-	cp work/shots/weather-*.png $(SHOTS)/
+	cp work/shots/weather-*.png work/shots/sys-*.png $(SHOTS)/
 endif
 
 work/inc/weather.h: ../h/weather
@@ -43,6 +45,14 @@ work/inc/wxcard.h: ../h/wxcard
 
 work/weathertest: weathertest.c ../c/weather ../c/wxcard work/inc/weather.h work/inc/wxcard.h
 	$(CC) $(CFLAGS) -o $@ weathertest.c -x c ../c/weather -x c ../c/wxcard
+
+work/inc/syscards.h: ../h/syscards
+	@mkdir -p work/inc
+	cp $< $@
+
+# The Battery, System and Network widgets (c.syscards).
+work/systest: systest.c ../c/syscards work/inc/syscards.h work/inc/wxcard.h work/inc/weather.h
+	$(CC) $(CFLAGS) -o $@ systest.c -x c ../c/syscards -lm
 
 clean:
 	rm -rf work

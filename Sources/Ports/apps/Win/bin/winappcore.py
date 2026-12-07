@@ -451,18 +451,77 @@ def write_winapp(app_dir, info):
 
 def sprites(app_dir, name, image):
     """The application's three !Sprites files from its icon (an RGBA image),
-    else from !Win's own application sprite picture."""
+    else from !Win's own application sprite picture; and its three
+    !SpritesP files, Paper's family for the Modern theme (purepy.
+    paper_sprites, as a Linux program's: the icon on Paper's light tile,
+    32 bits a pixel with alpha, at the three screen sizes), which the
+    application's !Boot gives the Filer while Wimp$Theme is Modern
+    (paper_boot_line)."""
     sprite = ("!" + name).lower()
+    ok = False
     if image is not None:
         try:
             purepy.sprites_image(sprite, image, app_dir)
-            return True
+            ok = True
         except (ValueError, IndexError, ZeroDivisionError):
             pass
     fallback = os.path.join(HERE, "..", "Resources", "winapp.png")
-    if os.path.exists(fallback):
+    if not ok and os.path.exists(fallback):
         purepy.sprites(sprite, fallback, app_dir)
-    return False
+    try:
+        if ok:
+            purepy.paper_sprites(sprite, image, app_dir)
+        elif os.path.exists(fallback):
+            purepy.paper_sprites(sprite, purepy.png_read(fallback), app_dir)
+    except (ValueError, IndexError, ZeroDivisionError):
+        pass
+    return ok
+
+
+def boot_text(app, name):
+    """An application's !Boot: its sprites (Paper's in Modern) and !Win."""
+    return ("| %s.!Boot\n"
+            "Set %s$Dir <Obey$Dir>\n"
+            "%s\n"
+            "If \"<Win$Dir>\" = \"\" Then IfThere Boot:Resources.!Win Then /Boot:Resources.!Win.!Boot\n"
+            "If \"<UnixGUI$Dir>\" = \"\" Then IfThere Boot:Resources.!UnixGUI Then /Boot:Resources.!UnixGUI.!Boot\n"
+            % (app, name, purepy.paper_boot_line()))
+
+
+def program_of(app_dir, info, prefix, user):
+    """The program an application runs, as a POSIX path, or None: its own
+    copy (portable) or the one in the person's prefix (installed)."""
+    if info.get("Source") == "portable" and info.get("Program"):
+        p = os.path.join(app_dir, "prog", info["Program"])
+        for cand in (p, p + ",fd9", p + ",fd8"):
+            if os.path.isfile(cand):
+                return cand
+        return None
+    if info.get("Target"):
+        return win_to_posix(expand_env(info["Target"], user), prefix)
+    return None
+
+
+def refresh_icons(app_dir, prefix, user):
+    """An application's sprites made again from its program's icon (with
+    Paper's), and its !Boot with the line that picks them.  False if the
+    application has no WinApp or its program cannot be found (its
+    sprites are then left as they are)."""
+    info = read_winapp(app_dir) or {}
+    exe = program_of(app_dir, info, prefix, user) if info else None
+    if exe is None and os.path.isdir(os.path.join(app_dir, "prog")):
+        # An application mkwinapp made before WinApp (27/11/2026): the
+        # program in its prog directory.
+        for leaf in sorted(os.listdir(os.path.join(app_dir, "prog"))):
+            if leaf.lower().split(",")[0].endswith(".exe"):
+                exe = os.path.join(app_dir, "prog", leaf)
+                break
+    if not exe:
+        return False
+    name = os.path.basename(app_dir.rstrip("/"))[1:]
+    sprites(app_dir, name, icon_of(exe, 0))
+    write(os.path.join(app_dir, "!Boot,feb"), boot_text("!" + name, name))
+    return True
 
 
 def make_app(out_dir, name, image, info, help_text=""):
@@ -500,13 +559,7 @@ def make_app(out_dir, name, image, info, help_text=""):
           "Set Alias$%s_Start WimpTask Sh /opt/unixgui/launch <%s$Dir> %s winapp %%%%*0\n"
           "%s_Start %%*0\n"
           "Unset Alias$%s_Start\n" % (app, name, name, name, name, name, name))
-    write(os.path.join(d, "!Boot,feb"),
-          "| %s.!Boot\n"
-          "Set %s$Dir <Obey$Dir>\n"
-          "IconSprites <Obey$Dir>.!Sprites\n"
-          "If \"<Win$Dir>\" = \"\" Then IfThere Boot:Resources.!Win Then /Boot:Resources.!Win.!Boot\n"
-          "If \"<UnixGUI$Dir>\" = \"\" Then IfThere Boot:Resources.!UnixGUI Then /Boot:Resources.!UnixGUI.!Boot\n"
-          % (app, name))
+    write(os.path.join(d, "!Boot,feb"), boot_text(app, name))
     write(os.path.join(d, "!Help,fff"),
           "%s\n\n%s\n\nA Windows program, run unchanged by Wine (!Boot.Resources.!Win)\n"
           "on the WaylandServer: %s.  Its settings are in your own\n"

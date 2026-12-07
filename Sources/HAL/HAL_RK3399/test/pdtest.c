@@ -40,6 +40,8 @@ static struct {
   bool     may_hard_reset;
   bool     rp_3a;                         /* the source's Rp says 3.0 A */
   unsigned hard_resets;
+  unsigned refuse_fifo;                 /* FIFO writes refused (I2C no ACK) from now */
+  bool     refuse_after_ident;          /* ... starting once Discover Identity has gone */
   /* what we sent last */
   unsigned sent, sent_type, sent_n, sent_id;
   uint32_t sent_obj[7];
@@ -285,6 +287,10 @@ int typec_i2c_write_n(unsigned reg, const uint8_t *from, unsigned n)
 {
   if (reg != 0x43)
     return -1;
+  if (f.refuse_fifo > 0 && (!f.refuse_after_ident || f.p.seen[1] > 0)) {
+    f.refuse_fifo--;
+    return 2;                           /* HAL_IICStatus_NoACK */
+  }
   for (unsigned i = 0; i < n; i++) {
     if (f.tx_n < sizeof f.tx)
       f.tx[f.tx_n++] = from[i];
@@ -302,6 +308,11 @@ bool typec_int_asserted(void)
 uint64_t typec_now_us(void)
 {
   return f.now;
+}
+
+void typec_delay_us(unsigned us)
+{
+  f.now += us;
 }
 
 bool typec_source_3a(void)
@@ -511,7 +522,12 @@ static void test_hard_reset(void)
   run_ms(600);
   CHECK(f.hard_resets == 0, "Hard Reset before 620 ms");
   run_ms(50);
-  CHECK(f.hard_resets == 1, "no Hard Reset after 620 ms (%u)", f.hard_resets);
+  CHECK(f.hard_resets == 0 && f.sent_type == 13 && f.sent_n == 0 && f.sent_id == 0,
+        "no Soft_Reset after 620 ms (type %u n %u ID %u, Hard Resets %u)", f.sent_type, f.sent_n,
+        f.sent_id, f.hard_resets);
+  run_ms(110);
+  CHECK(f.hard_resets == 1, "no Hard Reset 100 ms after the unanswered Soft_Reset (%u)",
+        f.hard_resets);
   run_ms(5500);
   CHECK(f.hard_resets == 2, "Hard Resets: %u, not 2", f.hard_resets);
   /* Then a replug: Rd off both pins for 300 ms, then back. */
@@ -528,7 +544,7 @@ static void test_hard_reset(void)
    * attach must remember the failures and give up, not start over. */
   fresh();
   f.may_hard_reset = true;
-  run_ms(650 + 5500 + 4600);              /* two Hard Resets, then Rd off */
+  run_ms(760 + 5500 + 4600);              /* Soft_Reset, two Hard Resets, then Rd off */
   CHECK((f.reg[0x02] & 0x03) == 0, "replug (again): Rd still on: &%02X", f.reg[0x02]);
   run_ms(320);
   run_ms(600);                            /* the Type-C layer's attach, as on the board */
@@ -547,6 +563,25 @@ static void test_hard_reset(void)
   CHECK(f.hard_resets == 0 && (f.reg[0x02] & 0x03) == 0x03,
         "Rp 3.0 A: Hard Resets %u, Rd &%02X", f.hard_resets, f.reg[0x02]);
   CHECK(mv_now() == 0, "Rp 3.0 A: a contract from nothing");
+  /* A PD source that was up before we listened (07/12/2026, Andy's
+   * Samsung monitor at boot: Rp 3.0 A, its capabilities unheard): the
+   * Soft_Reset, its Accept, its capabilities again, a contract; VBUS
+   * never touched. */
+  fresh();
+  f.rp_3a = true;
+  run_ms(650);
+  CHECK(f.sent_type == 13 && f.hard_resets == 0, "Rp 3.0 A, silent: no Soft_Reset (type %u)",
+        f.sent_type);
+  f.src_id = 0;
+  source_sends(3, 0, NULL, -1);           /* Accept */
+  run_ms(20);
+  send_caps();
+  run_answer();
+  source_sends(3, 0, NULL, -1);
+  source_sends(6, 0, NULL, -1);
+  run_ms(10);
+  CHECK(mv_now() == 5000 && f.hard_resets == 0 && (f.reg[0x02] & 0x03) == 0x03,
+        "Soft_Reset then capabilities: %u mV, Hard Resets %u", mv_now(), f.hard_resets);
   /* But capabilities sent at attach are still taken. */
   fresh();
   f.rp_3a = true;
@@ -557,12 +592,12 @@ static void test_hard_reset(void)
   /* A later attach (a person's replug) starts afresh. */
   fresh();
   f.may_hard_reset = true;
-  run_ms(700);
+  run_ms(800);
   CHECK(f.hard_resets == 1, "a new attach: Hard Resets %u, not 1", f.hard_resets);
   /* After a Hard Reset, the source's capabilities: a contract, IDs from 0. */
   fresh();
   f.may_hard_reset = true;
-  run_ms(700);
+  run_ms(800);
   f.src_id = 0;
   send_caps();
   run_answer();
@@ -948,6 +983,38 @@ static void test_dp_failures(void)
   CHECK(strstr(line, "USB-C DisplayPort: pin assignment C") != NULL, "describe: %s", line);
 }
 
+/* 07/12/2026, the Samsung monitor: the FUSB302 refused the FIFO write of
+ * Discover SVIDs right after the Identity ACK.  Refused five times (one
+ * send's three tries, then two of dp_send's again): discovery goes on.
+ * Refused for ever: it ends, naming the step and the I2C status. */
+static void test_dp_fifo_refused(void)
+{
+  usbpd_dp_t d;
+
+  dock();
+  f.refuse_fifo = 5;
+  f.refuse_after_ident = true;
+  contract_now();
+  run_ms(500);
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_CONFIGURED && f.p.seen[2] == 1 && f.refuse_fifo == 0,
+        "FIFO refused 5: state %u SVIDs %u left %u (%s)", d.state, f.p.seen[2], f.refuse_fifo, d.why);
+  usbpd_detach();
+
+  dock();
+  f.refuse_fifo = 1000;
+  f.refuse_after_ident = true;
+  contract_now();
+  run_ms(500);
+  d = dp_now();
+  CHECK(d.state == USBPD_DP_NONE && strstr(d.why, "Discover SVIDs") != NULL &&
+        strstr(d.why, "no ACK") != NULL, "FIFO refused always: state %u why %s", d.state, d.why);
+  CHECK(mv_now() == 5000, "FIFO refused always: contract kept");
+  usbpd_detach();
+  f.refuse_fifo = 0;
+  f.refuse_after_ident = false;
+}
+
 int main(void)
 {
   test_contract();
@@ -962,6 +1029,7 @@ int main(void)
   test_dp_charger();
   test_dp_adaptor();
   test_dp_failures();
+  test_dp_fifo_refused();
   printf("pdtest: %u checks, %u failures\n", checks, failures);
   return failures != 0;
 }
