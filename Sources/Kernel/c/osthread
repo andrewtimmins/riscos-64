@@ -21,7 +21,11 @@
 #include <stdint.h>
 
 #include "area.h"
+#include "clock.h"
 #include "cpu.h"
+#include "cred.h"
+#include "futex.h"
+#include "ipi.h"
 #include "kmessages.h"
 #include "log.h"
 #include "memcheck.h"
@@ -237,8 +241,10 @@ void osthread_end_value(uint64_t value)
   process_t *p = process_self();
   thread_t *self = thread_self(), *w = NULL;
   join_t   *j, **link = NULL;
-  uint64_t  state = spinlock_acquire(&p->lock);
+  uint64_t  state;
 
+  futex_robust_exit();                    /* its robust locks marked (h.futex) */
+  state = spinlock_acquire(&p->lock);
   j = find_join(p, self->id, &link);
   if (j != NULL && j->detached) {
     *link = j->next;
@@ -511,6 +517,157 @@ static const os_error_t *task_scheduling(swi_t *s, process_t *self_p)
   return NULL;
 }
 
+/* --- 14: Nice, getpriority and setpriority ------------------------------ */
+
+/* The time-shared level a nice value gives (h.thread: 0 to 2, programs
+ * at 1): below 0 the highest, 10 and above the lowest. */
+static unsigned nice_level(int nice)
+{
+  return nice < 0 ? 2u : nice < 10 ? 1u : 0u;
+}
+
+static void nice_thread(thread_t *t, void *arg)
+{
+  unsigned level = *(unsigned *)arg;
+
+  if (t->policy == THREAD_POLICY_OTHER) {
+    t->base_priority = level;
+    sched_set_priority(t, level > t->inherited ? level : t->inherited);
+  }
+}
+
+typedef struct {
+  unsigned   which, who;
+  bool       set, matched;
+  int        value, lowest;
+  process_t *caller;
+  process_t *found[64];
+  unsigned   count;
+} nicing_t;
+
+/* With the table locked: the tasks which and who name, pinned for the
+ * work done after (process_each's act must not take the table). */
+static void nice_match(process_t *p, void *arg)
+{
+  nicing_t *n = arg;
+  cred_t    c;
+  bool      hit;
+
+  if (p->successor != NULL || p->ended)
+    return;
+  if (n->which == 0)
+    hit = p->id == n->who;
+  else if (n->which == 1)
+    hit = p->pgid == n->who;
+  else {
+    cred_get(p, &c);
+    hit = c.ruid == n->who;
+  }
+  if (hit && n->count < sizeof n->found / sizeof n->found[0]) {
+    p->pins++;                            /* as process_pin does, the table held */
+    n->found[n->count++] = p;
+  }
+}
+
+/* R1 which (0 a task, 1 a group, 2 a user: Linux's PRIO_), R2 who (0 the
+ * caller's), R3 the value, R4 1 to set it or 0 to read -> R0 the lowest
+ * value of those named (reading) or 0. */
+static const os_error_t *nice(swi_t *s, process_t *me)
+{
+  nicing_t          n;
+  const os_error_t *e = NULL;
+  cred_t            c;
+
+  memset(&n, 0, sizeof n);
+  n.which = (unsigned)s->r[1];
+  n.who = (unsigned)s->r[2];
+  n.set = (s->r[4] & 1) != 0;
+  n.value = (int)(int32_t)s->r[3];
+  n.lowest = 20;
+  if (n.which > 2)
+    return bad_argument();
+  if (n.value < -20)
+    n.value = -20;
+  if (n.value > 19)
+    n.value = 19;
+  if (n.who == 0) {
+    if (n.which == 0)
+      n.who = me->id;
+    else if (n.which == 1)
+      n.who = me->pgid;
+    else {
+      cred_get(me, &c);
+      n.who = c.ruid;
+    }
+  }
+  process_each(nice_match, &n);
+  if (n.count == 0)
+    return kernel_error(0x455, "NoTask:There is no task %0", "that");
+  for (unsigned i = 0; i < n.count; i++) {
+    process_t *p = n.found[i];
+    if (!n.set) {
+      if (p->nice < n.lowest)
+        n.lowest = p->nice;
+    } else if (p != me && !cred_may_schedule(me, p)) {
+      e = cred_not_permitted();
+    } else if (n.value < p->nice && !cred_root(me)) {
+      /* Lower than it is: within RLIMIT_NICE (20 - its soft limit is the
+       * lowest), as Linux's can_nice. */
+      uint64_t soft, hard;
+      process_limit(me, PROCESS_LIMIT_NICE, &soft, &hard);
+      if ((int64_t)20 - (int64_t)soft > n.value)
+        e = cred_denied();         /* EACCES, as Linux gives */
+    }
+    if (n.set && e == NULL) {
+      unsigned level = nice_level(n.value);
+      p->nice = n.value;
+      thread_each_of(p, nice_thread, &level);
+    }
+    process_unpin(p);
+  }
+  if (e != NULL)
+    return e;
+  s->r[0] = n.set ? 0 : (uint64_t)(int64_t)n.lowest;
+  return NULL;
+}
+
+/* --- 15: Barrier, membarrier ---------------------------------------------- */
+
+/* R1 1 only to ask whether it can (an error if not).  Every other online
+ * CPU is interrupted (an IPI) and waited for until it has taken it: an
+ * exception is a barrier on each, so whatever any thread of any task did
+ * before is seen after, as Linux's membarrier gives. */
+static const os_error_t *barrier(swi_t *s)
+{
+  uint64_t seen[CPU_MAX];
+  unsigned self = cpu_self()->number;
+
+  if (!ipi_available())
+    return kernel_error(0x461, "ThreadBadArgs:Bad OS_Thread argument");
+  if (s->r[1] & 1)
+    return NULL;
+  __asm__ volatile("dmb ish" : : : "memory");
+  for (unsigned i = 0; i < CPU_MAX; i++) {
+    seen[i] = __atomic_load_n(&cpu_block(i)->ipis, __ATOMIC_ACQUIRE);
+    if (i != self && cpu_block(i)->online)
+      ipi_send(i);
+  }
+  for (unsigned i = 0; i < CPU_MAX; i++) {
+    uint64_t start = clock_monotonic_ns();
+    if (i == self || !cpu_block(i)->online)
+      continue;
+    while (__atomic_load_n(&cpu_block(i)->ipis, __ATOMIC_ACQUIRE) == seen[i]) {
+      if (clock_monotonic_ns() - start > 100000000ull) {   /* 0.1 s: gone offline */
+        klog("threads: membarrier: CPU %u did not take its interrupt", i);
+        break;
+      }
+      thread_yield();
+    }
+  }
+  __asm__ volatile("dmb ish" : : : "memory");
+  return NULL;
+}
+
 const os_error_t *swi_thread(swi_t *s)
 {
   process_t *p = process_self();
@@ -595,6 +752,10 @@ const os_error_t *swi_thread(swi_t *s)
   }
   case 13:                                                  /* TaskScheduling */
     return task_scheduling(s, p);
+  case 14:                                                  /* Nice */
+    return nice(s, p);
+  case 15:                                                  /* Barrier */
+    return barrier(s);
   default:
     return kernel_error(0x461, "ThreadBadArgs:Bad OS_Thread argument");
   }

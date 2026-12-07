@@ -27,22 +27,23 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 		return __riscos_sys_file(n, a, b, c, d, e, f);
 	case SYS_getdents64: case SYS_getcwd: case SYS_chdir: case SYS_fchdir: case SYS_mkdirat:
 	case SYS_unlinkat: case SYS_renameat: case SYS_renameat2: case SYS_linkat:
-	case SYS_symlinkat: case SYS_readlinkat: case SYS_mknodat:
+	case SYS_symlinkat: case SYS_readlinkat: case SYS_mknodat: case SYS_chroot:
 		return __riscos_sys_dir(n, a, b, c, d, e, f);
 	case SYS_mmap: case SYS_munmap: case SYS_mprotect: case SYS_msync: case SYS_madvise:
 	case SYS_brk: case SYS_mlock: case SYS_mlock2: case SYS_munlock: case SYS_mlockall:
-	case SYS_munlockall: case SYS_memfd_create:
+	case SYS_munlockall: case SYS_memfd_create: case SYS_mremap: case SYS_mincore:
 		return __riscos_sys_memory(n, a, b, c, d, e, f);
 	case SYS_exit: case SYS_set_tid_address: case SYS_gettid: case SYS_futex:
 	case SYS_sched_yield: case SYS_sched_setscheduler: case SYS_sched_setparam:
 	case SYS_sched_getscheduler: case SYS_sched_getparam: case SYS_sched_get_priority_max:
 	case SYS_sched_get_priority_min: case SYS_sched_getaffinity: case SYS_sched_setaffinity:
-	case SYS_getcpu: case SYS_prctl:
+	case SYS_getcpu: case SYS_prctl: case SYS_sched_setattr: case SYS_sched_getattr:
+	case SYS_set_robust_list: case SYS_get_robust_list: case SYS_membarrier:
 		return __riscos_sys_thread(n, a, b, c, d, e, f);
 	case SYS_rt_sigaction: case SYS_rt_sigprocmask: case SYS_rt_sigpending:
 	case SYS_rt_sigsuspend: case SYS_rt_sigtimedwait: case SYS_sigaltstack:
 	case SYS_rt_sigreturn: case SYS_kill: case SYS_tkill: case SYS_tgkill:
-	case SYS_rt_sigqueueinfo:
+	case SYS_rt_sigqueueinfo: case SYS_rt_tgsigqueueinfo: case SYS_pidfd_send_signal:
 		return __riscos_sys_signal(n, a, b, c, d, e, f);
 	case SYS_clock_gettime: case SYS_clock_getres: case SYS_clock_settime:
 	case SYS_settimeofday: case SYS_gettimeofday: case SYS_clock_nanosleep: case SYS_nanosleep:
@@ -52,26 +53,37 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 		return __riscos_sys_time(n, a, b, c, d, e, f);
 	case SYS_exit_group: case SYS_getpid: case SYS_getppid: case SYS_clone: case SYS_execve:
 	case SYS_wait4: case SYS_waitid: case SYS_setpgid: case SYS_getpgid: case SYS_getsid: case SYS_setsid:
+	case SYS_pidfd_open: case SYS_pidfd_getfd: case SYS_process_vm_readv: case SYS_process_vm_writev:
 		return __riscos_sys_process(n, a, b, c, d, e, f);
 	case SYS_socket: case SYS_socketpair: case SYS_bind: case SYS_listen: case SYS_accept:
 	case SYS_accept4: case SYS_connect: case SYS_getsockname: case SYS_getpeername:
 	case SYS_sendto: case SYS_recvfrom: case SYS_sendmsg: case SYS_recvmsg:
-	case SYS_shutdown: case SYS_setsockopt: case SYS_getsockopt:
+	case SYS_shutdown: case SYS_setsockopt: case SYS_getsockopt: case SYS_recvmmsg: case SYS_sendmmsg:
 		return __riscos_sys_socket(n, a, b, c, d, e, f);
 	case SYS_mq_open: case SYS_mq_unlink: case SYS_mq_timedsend: case SYS_mq_timedreceive:
 	case SYS_mq_notify: case SYS_mq_getsetattr:
 		return __riscos_sys_mqueue(n, a, b, c, d, e, f);
 	case SYS_ppoll: case SYS_pselect6: case SYS_epoll_create1: case SYS_epoll_ctl:
-	case SYS_epoll_pwait:
+	case SYS_epoll_pwait: case SYS_epoll_pwait2:
 		return __riscos_sys_poll(n, a, b, c, d, e, f);
 	case SYS_sysinfo: case SYS_uname: case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid:
 	case SYS_getresuid: case SYS_getresgid: case SYS_setuid: case SYS_setgid:
 	case SYS_setfsuid: case SYS_setfsgid: case SYS_setreuid: case SYS_setregid:
 	case SYS_setresuid: case SYS_setresgid: case SYS_getgroups: case SYS_setgroups:
 	case SYS_prlimit64: case SYS_getrlimit: case SYS_setrlimit: case SYS_getrandom:
+	case SYS_capget: case SYS_capset: case SYS_personality: case SYS_sethostname:
 		return __riscos_sys_system(n, a, b, c, d, e, f);
 	case SYS_shmget: case SYS_shmat: case SYS_shmdt: case SYS_shmctl:
 		return __riscos_sys_sysvshm(n, a, b, c, d, e, f);
+	case SYS_semget: case SYS_semop: case SYS_semtimedop: case SYS_semctl:
+	case SYS_msgget: case SYS_msgsnd: case SYS_msgrcv: case SYS_msgctl:
+		return __riscos_sys_sysvipc(n, a, b, c, d, e, f);
+	case SYS_sendfile: case SYS_copy_file_range:
+		return __riscos_sys_copy(n, a, b, c, d, e, f);
+	case SYS_close_range: case SYS_openat2: case SYS_execveat:
+		return __riscos_sys_more(n, a, b, c, d, e, f);
+	case SYS_getpriority: case SYS_setpriority: case SYS_sched_rr_get_interval:
+		return __riscos_sys_sched(n, a, b, c, d, e, f);
 	default:
 		return -ENOSYS;
 	}

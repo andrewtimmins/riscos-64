@@ -33,7 +33,8 @@
  *   - CLib keeps thread state in TLS (TPIDR_EL0), which is the Linux
  *     program's: the helper never lets CLib think TLS is ready
  *     (set_tid_address is answered here) and answers the calls that
- *     would read it (exit, set_tid_address, clone).
+ *     would read it (exit, set_tid_address, clone).  Threads made by
+ *     clone are OS_Threads of the task (thread_call, below).
  *   - glibc's fork is clone with CLONE_CHILD_SETTID and the rest; CLib
  *     takes only SIGCHLD.  A vfork is a fork (CoW makes it correct but
  *     for the child's writes to its parent's memory).
@@ -59,6 +60,8 @@ HIDDEN long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 /* s.start */
 HIDDEN void helper_dispatch(void);
 HIDDEN void helper_restorer(void);
+HIDDEN void helper_thread_start(void);
+HIDDEN __attribute__((noreturn)) void helper_thread_exit(uint64_t ctid);
 
 /* The linker script's. */
 extern const char      __helper_base[] HIDDEN;
@@ -69,7 +72,6 @@ extern const uint64_t  __rela_end[] HIDDEN;
 #define SYS_set_tid_address 96
 #define SYS_exit            93
 #define SYS_exit_group      94
-#define SYS_set_robust_list 99
 #define SYS_kill            129
 #define SYS_rt_sigaction    134
 #define SYS_uname           160
@@ -83,6 +85,7 @@ extern const uint64_t  __rela_end[] HIDDEN;
 
 #define ENOSYS 38
 #define EINVAL 22
+#define EAGAIN 11
 
 #define SA_RESTORER 0x04000000ul
 
@@ -90,6 +93,7 @@ extern const uint64_t  __rela_end[] HIDDEN;
 #define CLONE_FS             0x00000200ul
 #define CLONE_FILES          0x00000400ul
 #define CLONE_SIGHAND        0x00000800ul
+#define CLONE_PTRACE         0x00002000ul
 #define CLONE_VFORK          0x00004000ul
 #define CLONE_THREAD         0x00010000ul
 #define CLONE_SETTLS         0x00080000ul
@@ -99,6 +103,7 @@ extern const uint64_t  __rela_end[] HIDDEN;
 
 #define XLinuxSubsystem_Attach 0xA1F80ul         /* &81F80 with the X bit */
 #define XOS_Thread             0x20082ul
+#define XOS_Futex              0x20083ul
 #define XLinuxSubsystem_Unanswered 0xA1F82ul     /* &81F82 with the X bit */
 
 #define R_AARCH64_RELATIVE 1027u
@@ -280,23 +285,167 @@ static long thread_id(void)
   return swi(XOS_Thread, r) != 0 ? -EINVAL : r[0];
 }
 
-/* clone, as fork: glibc's fork, vfork and posix_spawn.  Threads (CLONE_VM
- * without CLONE_VFORK) are stage 1b's (Doc.Plans.LinuxBinaries 11, K6). */
+/* --- threads (Doc.Plans.LinuxBinaries 11, stage 1b) ------------------------
+ *
+ * A Linux program's own threads, made by clone with CLONE_VM and
+ * CLONE_THREAD (glibc's and musl's pthread_create, Go's runtime): each is
+ * an OS_Thread of the task, which starts in helper_thread_start (s.start)
+ * on the stack the program gave, waits there for its gate, and goes on
+ * with OS_Subsystem 7 (Resume) from a copy of the caller's registers, X0
+ * 0 and SP the new stack: exactly where the caller goes on from, as on
+ * Linux.  The gate lets the caller set the ids it was asked to before the
+ * new thread can run, end, and clear them.
+ *
+ * What Linux's kernel keeps for a thread, the helper keeps here, in the
+ * task's memory, which every thread shares: the word to clear and wake as
+ * the thread ends (CLONE_CHILD_CLEARTID, set_tid_address), by thread id,
+ * and how many threads are running, so that the last one's exit ends the
+ * task with its code (exit_group), as Linux's last thread's does. */
+
+#define THREADS_MAX 1024u
+
+typedef struct {
+  volatile uint32_t tid;
+  volatile uint64_t ctid;
+} cleartid_t;
+
+static cleartid_t        cleartid[THREADS_MAX];
+static volatile uint32_t threads_live = 1;
+
+/* The word thread tid clears as it ends, or 0 to forget it.  False if the
+ * table is full (a thread without one ends without waking its joiner). */
+static int cleartid_set(uint32_t tid, uint64_t ctid)
+{
+  for (unsigned i = 0; i < THREADS_MAX; i++)
+    if (cleartid[i].tid == tid) {
+      cleartid[i].ctid = ctid;
+      if (ctid == 0)
+        __atomic_store_n(&cleartid[i].tid, 0, __ATOMIC_RELEASE);
+      return 1;
+    }
+  if (ctid == 0)
+    return 1;
+  for (unsigned i = 0; i < THREADS_MAX; i++) {
+    uint32_t none = 0;
+    if (__atomic_compare_exchange_n(&cleartid[i].tid, &none, tid, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED)) {
+      cleartid[i].ctid = ctid;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static uint64_t cleartid_take(uint32_t tid)
+{
+  for (unsigned i = 0; i < THREADS_MAX; i++)
+    if (cleartid[i].tid == tid) {
+      uint64_t ctid = cleartid[i].ctid;
+      cleartid[i].ctid = 0;
+      __atomic_store_n(&cleartid[i].tid, 0, __ATOMIC_RELEASE);
+      return ctid;
+    }
+  return 0;
+}
+
+/* Below the new thread's stack: its gate, then the registers it goes on
+ * with (helper_thread_start). */
+typedef struct {
+  volatile uint32_t gate;
+  uint32_t          spare[3];
+  block_t           regs;
+} start_t;
+
+static long thread_call(block_t *b, long flags, long stack, long ptid, long tls, long ctid)
+{
+  start_t *st;
+  uint64_t my_tls;
+  long     r[10] = { 0 }, tid;
+
+  if ((flags & (CLONE_SIGHAND | CLONE_VM)) != (CLONE_SIGHAND | CLONE_VM) || stack == 0 ||
+      (stack & 15) != 0)
+    return -EINVAL;
+  st = (start_t *)(uintptr_t)(((uint64_t)stack - sizeof *st) & ~(uint64_t)15);
+  for (unsigned i = 0; i < 31; i++)
+    st->regs.x[i] = b->x[i];
+  st->regs.x[0] = 0;
+  st->regs.sp = (uint64_t)stack;
+  st->regs.pc = b->pc;
+  st->regs.pstate = b->pstate;
+  st->gate = 0;
+  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(my_tls));
+  __atomic_add_fetch(&threads_live, 1, __ATOMIC_ACQ_REL);
+  r[0] = 0;                                     /* OS_Thread 0: Create */
+  r[1] = (long)(uintptr_t)helper_thread_start;
+  r[2] = (long)(uintptr_t)st;
+  r[3] = (long)(uintptr_t)st;
+  r[4] = (flags & CLONE_SETTLS) != 0 ? tls : (long)my_tls;
+  r[5] = 1;                                     /* detached: CLONE_CHILD_CLEARTID is the join */
+  r[6] = -1;
+  r[7] = -1;
+  if (swi(XOS_Thread, r) != 0) {
+    __atomic_sub_fetch(&threads_live, 1, __ATOMIC_ACQ_REL);
+    return -EAGAIN;
+  }
+  tid = r[0];
+  if ((flags & CLONE_PARENT_SETTID) != 0 && ptid != 0)
+    *(volatile int *)(uintptr_t)ptid = (int)tid;
+  if ((flags & CLONE_CHILD_SETTID) != 0 && ctid != 0)
+    *(volatile int *)(uintptr_t)ctid = (int)tid;
+  if ((flags & CLONE_CHILD_CLEARTID) != 0 && ctid != 0)
+    (void)cleartid_set((uint32_t)tid, (uint64_t)ctid);
+  __atomic_store_n(&st->gate, 1, __ATOMIC_RELEASE);
+  r[0] = 1;                                     /* OS_Futex 1: Wake */
+  r[1] = (long)(uintptr_t)&st->gate;
+  r[2] = 1;
+  (void)swi(XOS_Futex, r);
+  return tid;
+}
+
+/* exit: the calling thread alone.  Its robust locks first (OS_Futex 5,
+ * R1 -2), while its memory is surely there, then its CLONE_CHILD_CLEARTID
+ * word, cleared and woken, and the thread's end, in s.start without the
+ * stack, which the thread waiting for it may free once it is woken.  The
+ * last thread's exit ends the task, with its code. */
+static long exit_call(long code)
+{
+  long     r[10] = { 0 };
+  uint32_t tid = (uint32_t)thread_id();
+
+  if (__atomic_sub_fetch(&threads_live, 1, __ATOMIC_ACQ_REL) == 0)
+    return __riscos_syscall(SYS_exit_group, code, 0, 0, 0, 0, 0);
+  r[0] = 5;                                     /* OS_Futex 5: Robust, -2: now */
+  r[1] = -2;
+  (void)swi(XOS_Futex, r);
+  helper_thread_exit(cleartid_take(tid));
+}
+
+/* clone: a thread (above), or a fork: glibc's fork, vfork and
+ * posix_spawn.  CLONE_VM without CLONE_THREAD or CLONE_VFORK (a second
+ * process in the same memory) has no equivalent here. */
 static long clone_call(block_t *b, long flags, long stack, long ptid, long tls, long ctid)
 {
   long child;
 
+  if ((flags & CLONE_THREAD) != 0)
+    return thread_call(b, flags, stack, ptid, tls, ctid);
   if ((flags & CLONE_VM) != 0 && (flags & CLONE_VFORK) == 0)
     return -ENOSYS;
-  if ((flags & (CLONE_THREAD | CLONE_SIGHAND)) != 0)
+  if ((flags & CLONE_SIGHAND) != 0)
     return -EINVAL;
   child = __riscos_syscall(SYS_clone, flags & 0xFF, 0, 0, 0, 0, 0);
   if (child < 0)
     return child;
   if (child == 0) {
     long tid = thread_id();
+    /* One thread, the caller's copy: none of the others' words. */
+    for (unsigned i = 0; i < THREADS_MAX; i++)
+      cleartid[i].tid = 0;
+    threads_live = 1;
     if ((flags & CLONE_CHILD_SETTID) != 0 && ctid != 0)
       *(volatile int *)(uintptr_t)ctid = (int)tid;
+    if ((flags & CLONE_CHILD_CLEARTID) != 0 && ctid != 0)
+      (void)cleartid_set((uint32_t)tid, (uint64_t)ctid);
     if ((flags & CLONE_SETTLS) != 0)
       __asm__ volatile("msr tpidr_el0, %0" : : "r"(tls) : "memory");
     if (stack != 0)
@@ -372,18 +521,19 @@ void helper_syscall(block_t *b)
 
   switch (n) {
   case SYS_set_tid_address:
+    r = thread_id();
+    if (r > 0)
+      (void)cleartid_set((uint32_t)r, (uint64_t)a);
+    break;
   case SYS_gettid:
     r = thread_id();
-    break;
-  case SYS_set_robust_list:
-    r = 0;
     break;
   case SYS_rseq:
   case SYS_clone3:
     r = -ENOSYS;
     break;
-  case SYS_exit:                                /* one thread a task, until stage 1b */
-    r = __riscos_syscall(SYS_exit_group, a, 0, 0, 0, 0, 0);
+  case SYS_exit:
+    r = exit_call(a);
     break;
   case SYS_clone:
     r = clone_call(b, a, c1, c2, c3, c4);

@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
+#include <sys/signalfd.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -29,7 +30,7 @@ enum {
 	D_READ = 0, D_WRITE = 1, D_SEEK = 2, D_CLOSE = 3, D_DUPLICATE = 4, D_CONTROL = 5, D_SYNC = 24,
 	D_STAT = 6, D_TRUNCATE = 7, D_ISTERMINAL = 8, D_PIPE = 9, D_TIMERCREATE = 13,
 	D_TIMERSET = 14, D_SIGNALCREATE = 15, D_TERMINAL = 16, D_EVENTCREATE = 17,
-	D_PTYNUMBER = 30,
+	D_PTYNUMBER = 30, D_TIMERREAD = 32, D_SIGNALCHANGE = 33,
 };
 
 /* OS_Path's reasons used here. */
@@ -612,11 +613,30 @@ static long xattr(long reason, int how, long target, long a, long b, long c, lon
 	return reason == P_GETXATTR || reason == P_LISTXATTR ? r[0] : 0;
 }
 
+/* What a timer descriptor has left and repeats at (OS_Descriptor 32,
+ * TimerRead), as timerfd_gettime gives them: always relative. */
+static long timerfd_get(long fd, struct itimerspec *now)
+{
+	long r[10], e;
+
+	__riscos_regs(r);
+	r[0] = D_TIMERREAD; r[1] = fd;
+	if ((e = call(OS_Descriptor, r)) < 0) return e;
+	now->it_value.tv_sec = r[2] / 1000000000; now->it_value.tv_nsec = r[2] % 1000000000;
+	now->it_interval.tv_sec = r[3] / 1000000000; now->it_interval.tv_nsec = r[3] % 1000000000;
+	return 0;
+}
+
 static long timerfd_set(long fd, long flags, const struct itimerspec *new, struct itimerspec *old)
 {
-	long first, interval;
+	long first, interval, e;
 
-	if (old != NULL) return -ENOSYS;      /* the kernel does not read a timerfd back */
+	if (flags & ~(long)(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET)) return -EINVAL;
+	if (new->it_value.tv_nsec < 0 || new->it_value.tv_nsec >= 1000000000L || new->it_value.tv_sec < 0 ||
+	    new->it_interval.tv_nsec < 0 || new->it_interval.tv_nsec >= 1000000000L ||
+	    new->it_interval.tv_sec < 0)
+		return -EINVAL;
+	if (old != NULL && (e = timerfd_get(fd, old)) < 0) return e;
 	first = new->it_value.tv_sec * 1000000000 + new->it_value.tv_nsec;
 	interval = new->it_interval.tv_sec * 1000000000 + new->it_interval.tv_nsec;
 	if ((flags & TFD_TIMER_ABSTIME) && first != 0) {
@@ -873,10 +893,18 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 	case SYS_timerfd_settime:
 		return timerfd_set(a, b, (const struct itimerspec *)c, (struct itimerspec *)d);
 	case SYS_timerfd_gettime:
-		return -ENOSYS;
+		return timerfd_get(a, (struct itimerspec *)b);
 	case SYS_signalfd4:
-		if (a != -1) return -ENOSYS;          /* changing one's set: not in the kernel */
 		if (c != 8) return -EINVAL;
+		if (d & ~(long)(SFD_NONBLOCK | SFD_CLOEXEC)) return -EINVAL;
+		if (a != -1) {
+			/* A new set for a signalfd the caller has (OS_Descriptor 33);
+			 * the flags are ignored, as Linux ignores them then. */
+			if ((err = kind_of(a, NULL)) < 0) return err;
+			if (err != KIND_SIGNALFD) return -EINVAL;
+			if ((err = descriptor(D_SIGNALCHANGE, a, *(const long *)b, 0, NULL)) < 0) return err;
+			return a;
+		}
 		if ((err = descriptor(D_SIGNALCREATE, *(const long *)b, d, 0, &made)) < 0) return err;
 		return made;
 	case SYS_fadvise64:

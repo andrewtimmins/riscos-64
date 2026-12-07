@@ -54,3 +54,47 @@ hidden long __riscos_sched(pid_t pid, int policy, const struct sched_param *para
 	out->turn = r[4];
 	return 0;
 }
+
+/* Niceness: getpriority and setpriority, on OS_Thread 14, Nice, which
+ * keeps a task's nice value and runs its time-shared threads at the
+ * level it gives (Kernel c.osthread).  Linux's system call gives 20 minus
+ * the value (1 to 40), so that it is never negative; musl's getpriority
+ * takes it back. */
+enum { T_NICE = 14 };
+
+static long nice_of(long which, long who, long set, long value)
+{
+	long r[10], e;
+
+	if (which < 0 || which > 2) return -EINVAL;
+	__riscos_regs(r);
+	r[0] = T_NICE; r[1] = which; r[2] = who; r[3] = value; r[4] = set;
+	if ((e = __riscos_call(OS_Thread, r)) < 0) return e;
+	return r[0];
+}
+
+hidden long __riscos_sys_sched(long n, long a, long b, long c, long d, long e, long f)
+{
+	riscos_sched_t s;
+	long err;
+
+	(void)d; (void)e; (void)f;
+	switch (n) {
+	case SYS_getpriority:
+		if ((err = nice_of(a, b, 0, 0)) < 0) return err;
+		return 20 - err;
+	case SYS_setpriority:
+		if (c < -20) c = -20;
+		if (c > 19) c = 19;
+		return (err = nice_of(a, b, 1, c)) < 0 ? err : 0;
+	case SYS_sched_rr_get_interval: {
+		struct timespec *ts = (struct timespec *)b;
+		if ((err = __riscos_sched((pid_t)a, -1, NULL, &s)) < 0) return err;
+		ts->tv_sec = s.turn / 1000000000L;
+		ts->tv_nsec = s.turn % 1000000000L;
+		return 0;
+	}
+	default:
+		return -ENOSYS;
+	}
+}

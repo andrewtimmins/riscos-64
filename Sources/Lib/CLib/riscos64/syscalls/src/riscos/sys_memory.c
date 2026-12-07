@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 #include "syscall.h"
 #include "riscos.h"
@@ -314,6 +315,149 @@ static long memfd(const char *what, unsigned flags)
 	return fd;
 }
 
+/* mremap, for private anonymous memory in OS_VM's range (what malloc and
+ * every allocator grows): shrinking releases the tail; growing first
+ * takes the addresses after it, if they are free, and gives them the
+ * protection of the last run; else, with MREMAP_MAYMOVE, a new range is
+ * reserved, each run of the old one copied into it with the protection
+ * it had (a reserved run stays reserved), and the old one released, or
+ * with MREMAP_DONTUNMAP emptied where it is.  A file's or a shared
+ * mapping (OS_VM's Query: something behind it) cannot be grown or moved
+ * here, since the file and offset are not kept: ENOMEM for a grow, which
+ * is what Linux says when it cannot, and an allocator then copies itself.
+ * Application space, below 4 GB, is not a mapping: EFAULT. */
+#define VM_FLOOR 0x100000000ul
+
+static long copy_runs(unsigned long from, unsigned long to, unsigned long length)
+{
+	unsigned long at = from, end = from + length;
+	long q[10], e;
+
+	while (at < end) {
+		unsigned long run_end, n;
+		if ((e = vm(VM_QUERY, (long)at, 0, 0, 0, 0, 0, q)) < 0) return e;
+		if (q[0] == 0 || q[5] != 0) return -EFAULT;
+		run_end = (unsigned long)q[2] + (unsigned long)q[3];
+		if (run_end > end || run_end <= at) run_end = end;
+		n = run_end - at;
+		if (q[0] == 2) {
+			unsigned long dest = to + (at - from);
+			if ((e = vm(VM_COMMIT, (long)dest, (long)n, PROT_READ | PROT_WRITE, 0, 0, 0, NULL)) < 0)
+				return e;
+			if (!(q[4] & PROT_READ) &&
+			    (e = vm(VM_PROTECT, (long)at, (long)n, q[4] | PROT_READ, 0, 0, 0, NULL)) < 0)
+				return e;
+			memcpy((void *)dest, (const void *)at, n);
+			if (!(q[4] & PROT_READ)) (void)vm(VM_PROTECT, (long)at, (long)n, q[4], 0, 0, 0, NULL);
+			if (q[4] != (PROT_READ | PROT_WRITE) &&
+			    (e = vm(VM_PROTECT, (long)dest, (long)n, q[4], 0, 0, 0, NULL)) < 0)
+				return e;
+		}
+		at = run_end;
+	}
+	return 0;
+}
+
+static long remap(unsigned long old, unsigned long old_size, unsigned long new_size,
+                  long flags, unsigned long fixed_at)
+{
+	long q[10], out[10], e;
+	unsigned long to;
+
+	if (old & 4095) return -EINVAL;
+	if (flags & ~(long)(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP)) return -EINVAL;
+	if ((flags & (MREMAP_FIXED | MREMAP_DONTUNMAP)) && !(flags & MREMAP_MAYMOVE)) return -EINVAL;
+	if ((flags & MREMAP_DONTUNMAP) && old_size != new_size) return -EINVAL;
+	if (new_size == 0) return -EINVAL;
+	old_size = (old_size + 4095) & ~4095ul;
+	new_size = (new_size + 4095) & ~4095ul;
+	if (old_size == 0) return -EINVAL;          /* a shared mapping's second view: not here */
+	if ((flags & MREMAP_FIXED) && ((fixed_at & 4095) || fixed_at < VM_FLOOR ||
+	                               (fixed_at < old + old_size && fixed_at + new_size > old)))
+		return -EINVAL;
+	if (old < VM_FLOOR || !own_memory(old, old_size)) return -EFAULT;
+	if (vm(VM_QUERY, (long)old, 0, 0, 0, 0, 0, q) < 0 || q[5] != 0) {
+		/* A file's or shared: only shrinking, in place. */
+		if (new_size > old_size || (flags & (MREMAP_FIXED | MREMAP_DONTUNMAP))) return -ENOMEM;
+	}
+	if (!(flags & (MREMAP_FIXED | MREMAP_DONTUNMAP))) {
+		if (new_size <= old_size) {
+			if (new_size < old_size &&
+			    (e = vm(VM_RELEASE, (long)(old + new_size), (long)(old_size - new_size), 0, 0, 0, 0,
+			            NULL)) < 0)
+				return e;
+			return (long)old;
+		}
+		/* Growing where it is: the addresses after it, if free. */
+		if (vm(VM_QUERY, (long)(old + old_size - 4096), 0, 0, 0, 0, 0, q) == 0 &&
+		    vm(VM_RESERVE, (long)(old + old_size), (long)(new_size - old_size), 1, 0, 0, 0, out) == 0) {
+			if (out[0] != (long)(old + old_size)) {
+				(void)vm(VM_RELEASE, out[0], (long)(new_size - old_size), 0, 0, 0, 0, NULL);
+			} else {
+				if (q[0] == 2 && q[4] != PROT_NONE &&
+				    (e = vm(VM_COMMIT, (long)(old + old_size), (long)(new_size - old_size), q[4], 0,
+				            0, 0, NULL)) < 0) {
+					(void)vm(VM_RELEASE, (long)(old + old_size), (long)(new_size - old_size), 0, 0,
+					         0, 0, NULL);
+					return e;
+				}
+				return (long)old;
+			}
+		}
+		if (!(flags & MREMAP_MAYMOVE)) return -ENOMEM;
+	}
+	/* Moving: a new range, the runs copied, the old let go. */
+	if (flags & MREMAP_FIXED) (void)vm(VM_RELEASE, (long)fixed_at, (long)new_size, 0, 0, 0, 0, NULL);
+	if ((e = vm(VM_RESERVE, (flags & MREMAP_FIXED) ? (long)fixed_at : 0, (long)new_size,
+	            (flags & MREMAP_FIXED) ? 1 : 0, 0, 0, 0, out)) < 0)
+		return e == -EEXIST ? -ENOMEM : e;
+	to = (unsigned long)out[0];
+	if ((e = copy_runs(old, to, new_size < old_size ? new_size : old_size)) < 0) {
+		(void)vm(VM_RELEASE, (long)to, (long)new_size, 0, 0, 0, 0, NULL);
+		return e;
+	}
+	if (new_size > old_size) {
+		/* The part beyond what was copied: the protection of the old
+		 * range's last run, as growing in place gives. */
+		if (vm(VM_QUERY, (long)(old + old_size - 4096), 0, 0, 0, 0, 0, q) == 0 && q[0] == 2 &&
+		    q[4] != PROT_NONE)
+			(void)vm(VM_COMMIT, (long)(to + old_size), (long)(new_size - old_size), q[4], 0, 0, 0,
+			         NULL);
+	}
+	if (flags & MREMAP_DONTUNMAP) (void)dont_need(old, old_size);
+	else (void)vm(VM_RELEASE, (long)old, (long)old_size, 0, 0, 0, 0, NULL);
+	return (long)to;
+}
+
+/* mincore: whether each page is in memory.  OS_VM's committed pages are
+ * (it has no swap); a reserved page is not; a free one is ENOMEM.
+ * Application space below 4 GB is the task's, paged in as touched, and
+ * said to be in. */
+static long in_core(unsigned long at, unsigned long length, unsigned char *vec)
+{
+	unsigned long end, pages, i = 0;
+	long q[10], e;
+
+	if (at & 4095) return -EINVAL;
+	end = at + length;
+	if (end < at) return -ENOMEM;
+	pages = (length + 4095) / 4096;
+	while (i < pages) {
+		unsigned long page = at + i * 4096, run_end;
+		if (page < VM_FLOOR) {
+			if (!__riscos_user_writable(vec + i, 1)) return -EFAULT;
+			vec[i++] = 1;
+			continue;
+		}
+		if ((e = vm(VM_QUERY, (long)page, 0, 0, 0, 0, 0, q)) < 0) return -ENOMEM;
+		if (q[0] == 0) return -ENOMEM;
+		run_end = (unsigned long)q[2] + (unsigned long)q[3];
+		if (run_end <= page) return -ENOMEM;
+		for (; i < pages && at + i * 4096 < run_end; i++) vec[i] = q[0] == 2 ? 1 : 0;
+	}
+	return 0;
+}
+
 hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, long f)
 {
 	switch (n) {
@@ -398,8 +542,12 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 	case SYS_mlockall:
 	case SYS_munlockall:
 		return __riscos_sys_mlock(n, a, b, c);
+	case SYS_mremap:
+		return remap((unsigned long)a, (unsigned long)b, (unsigned long)c, d, (unsigned long)e);
+	case SYS_mincore:
+		return in_core((unsigned long)a, (unsigned long)b, (unsigned char *)c);
 	default:
-		/* mremap, mincore, remap_file_pages, membarrier and the rest. */
+		/* remap_file_pages and the rest. */
 		return -ENOSYS;
 	}
 }

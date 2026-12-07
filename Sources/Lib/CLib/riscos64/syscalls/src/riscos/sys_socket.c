@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include "syscall.h"
@@ -275,10 +276,47 @@ static long receive_message(long h, struct msghdr *m, long flags)
 	return got;
 }
 
+/* recvmmsg and sendmmsg: recvmsg and sendmsg for each message in turn,
+ * as Linux does them; the count done if any were, else the first error.
+ * MSG_WAITFORONE waits for the first message only.  recvmmsg's time
+ * limit is checked between messages, as Linux's is. */
+static long many_messages(long n, long fd, struct mmsghdr *vec, unsigned vlen, long flags,
+                          const struct timespec *limit)
+{
+	long done = 0, got, start = 0;
+	struct timespec now;
+
+	if (vlen > 1024) vlen = 1024;                  /* UIO_MAXIOV */
+	if (limit) {
+		if (limit->tv_sec < 0 || limit->tv_nsec < 0 || limit->tv_nsec >= 1000000000L) return -EINVAL;
+		__riscos_sys_time(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&now, 0, 0, 0, 0);
+		start = now.tv_sec * 1000000000L + now.tv_nsec;
+	}
+	for (unsigned i = 0; i < vlen; i++) {
+		long these = flags & ~MSG_WAITFORONE;
+		if ((flags & MSG_WAITFORONE) && i > 0) these |= MSG_DONTWAIT;
+		got = __riscos_sys_socket(n == SYS_recvmmsg ? SYS_recvmsg : SYS_sendmsg, fd,
+		                          (long)&vec[i].msg_hdr, these, 0, 0, 0);
+		if (got < 0) return done ? done : got;
+		vec[i].msg_len = (unsigned)got;
+		done++;
+		if (limit && n == SYS_recvmmsg) {
+			__riscos_sys_time(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&now, 0, 0, 0, 0);
+			if (now.tv_sec * 1000000000L + now.tv_nsec - start >=
+			    limit->tv_sec * 1000000000L + limit->tv_nsec)
+				break;
+		}
+	}
+	return done;
+}
+
 hidden long __riscos_sys_socket(long n, long a, long b, long c, long d, long e, long f)
 {
 	long h = -1, flags, level, name;
 
+	if (n == SYS_recvmmsg || n == SYS_sendmmsg)
+		return many_messages(n, a, (struct mmsghdr *)b, (unsigned)c, d,
+		                     n == SYS_recvmmsg ? (const struct timespec *)e : NULL);
 	if (n != SYS_socket && n != SYS_socketpair && (h = handle(a)) < 0)
 		return h == -ENOTSOCK ? __riscos_unix_pair(n, a, b, c, d, e, f) : h;
 	switch (n) {

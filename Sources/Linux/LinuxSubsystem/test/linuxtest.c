@@ -65,6 +65,13 @@ static long sys6(long n, long a, long b, long c, long d, long e, long f)
 #define SYS_clone           220
 #define SYS_mmap            222
 #define SYS_wait4           260
+#define SYS_exit            93
+#define SYS_futex           98
+#define SYS_set_robust_list 99
+#define SYS_get_robust_list 100
+
+#define CLONE_THREADS 0x003D0F00l   /* glibc's: VM FS FILES SIGHAND THREAD SYSVSEM SETTLS
+                                     * PARENT_SETTID CHILD_CLEARTID */
 
 #define AT_FDCWD   (-100)
 #define SIGUSR1    10
@@ -94,6 +101,58 @@ static int same(const char *a, const char *b)
 static void handler(int sig)
 {
   caught = sig;
+}
+
+/* --- a thread, made as musl's __clone makes one (stage 1b) ---------------- */
+
+/* clone_thread(fn, stack, flags, arg, ptid, tls, ctid): fn(arg) on the new
+ * stack in a thread of this task, whose return value is its exit code. */
+long clone_thread(int (*fn)(void *), void *stack, long flags, void *arg, int *ptid, void *tls,
+                  int *ctid);
+__asm__(".text\n"
+        ".global clone_thread\n"
+        "clone_thread:\n"
+        "  stp x0, x3, [x1, #-16]!\n"
+        "  mov x0, x2\n"
+        "  mov x2, x4\n"
+        "  mov x3, x5\n"
+        "  mov x4, x6\n"
+        "  mov x8, #220\n"
+        "  svc #0\n"
+        "  cbz x0, 1f\n"
+        "  ret\n"
+        "1: ldp x1, x0, [sp], #16\n"
+        "  blr x1\n"
+        "  mov x8, #93\n"
+        "  svc #0\n"
+        "  brk #1\n");
+
+struct robust_entry { struct robust_entry *next; };
+struct robust_head { struct robust_entry *list; long offset; struct robust_entry *pending; };
+
+static struct {
+  volatile int        ran, tid, tls_ok, lock;
+  struct robust_entry entry;
+  struct robust_head  head;
+  long                tls_word;
+} thread_seen;
+
+static int thread_main(void *arg)
+{
+  uint64_t tls;
+
+  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tls));
+  thread_seen.tls_ok = tls == (uint64_t)(uintptr_t)&thread_seen.tls_word;
+  thread_seen.tid = (int)sys0(SYS_gettid);
+  /* A robust lock it holds as it ends: marked FUTEX_OWNER_DIED. */
+  thread_seen.lock = thread_seen.tid;
+  thread_seen.entry.next = (struct robust_entry *)&thread_seen.head;
+  thread_seen.head.list = &thread_seen.entry;
+  thread_seen.head.offset = (long)((char *)&thread_seen.lock - (char *)&thread_seen.entry);
+  thread_seen.head.pending = NULL;
+  (void)sys2(SYS_set_robust_list, &thread_seen.head, sizeof thread_seen.head);
+  thread_seen.ran = (int)(long)arg;
+  return 0;
 }
 
 /* The registers Linux keeps across a call: all but X0.  Set, called, read
@@ -210,6 +269,29 @@ void linuxtest_main(long *sp)
       (void)sys1(SYS_exit_group, 42);
   check(child > 0 && sys4(SYS_wait4, child, &status, 0, 0) == child &&
         (status & 0x7F) == 0 && ((status >> 8) & 0xFF) == 42);
+
+  /* A thread, as glibc's pthread_create makes one: its own id and TLS,
+   * the caller's memory, its id cleared and woken as it ends, and its
+   * robust lock marked; the task goes on without it. */
+  {
+    static volatile int ptid, ctid;
+    long stack = sys6(SYS_mmap, 0, 65536, 3, 0x22, -1, 0), tid = -1;
+    int  waits = 0;
+    if (stack > 0 || stack < -4095)
+      tid = clone_thread(thread_main, (void *)(stack + 65536),
+                         CLONE_THREADS | 0x01000000l /* CHILD_SETTID */, (void *)7l,
+                         (int *)&ptid, &thread_seen.tls_word, (int *)&ctid);
+    check(tid > 0 && tid != sys0(SYS_gettid));
+    check(ptid == tid);
+    while (tid > 0 && ctid != 0 && waits++ < 1000)
+      (void)sys6(SYS_futex, (long)&ctid, 0 /* FUTEX_WAIT */, ctid, 0, 0, 0);
+    check(tid > 0 && ctid == 0);
+    check(thread_seen.ran == 7 && thread_seen.tid == tid && thread_seen.tls_ok);
+    check(thread_seen.lock == (int)(tid | 0x40000000));
+    check(sys0(SYS_getpid) == pid);
+    if (stack > 0 || stack < -4095)
+      (void)sys2(SYS_munmap, stack, 65536);
+  }
 
   at = put(line, "LinuxTest: ");
   at = put_number(at, passed);
