@@ -157,6 +157,9 @@ SWITCHER := ../../Sources/Desktop/Switcher
 PINBOARD := ../../Sources/Desktop/Pinboard
 WINDOWSCROLL := ../../Sources/Desktop/WindowScroll
 DISPLAY  := ../../Sources/Video/UserI/Display
+# ColourPicker: the colour picker dialogue on 5.30's interface (the Theme
+# page's custom accent, the Toolbox's ColourDbox).
+PICKER   := ../../Sources/Video/UserI/Picker
 DRAWFILE := ../../Sources/Video/Render/DrawFile
 # Printing (Doc.Plans.Printing): the PDF printer driver and the print queue.
 PDRIVER  := ../../Sources/Printing/PDriver
@@ -221,7 +224,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DRAGANOBJ)/$(WORK)/DragAnObject $(TASKWIN)/$(WORK)/TaskWindow \
             $(FILER)/$(WORK)/Filer $(FILERSWIS)/$(WORK)/FilerSWIs $(FILEINDEX)/$(WORK)/FileIndex $(FILERACT)/$(WORK)/FilerAct $(RESFILER)/$(WORK)/ResFiler \
             $(SWITCHER)/$(WORK)/Switcher \
-            $(PINBOARD)/$(WORK)/Pinboard $(WINDOWSCROLL)/$(WORK)/WindowScroll $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display \
+            $(PINBOARD)/$(WORK)/Pinboard $(WINDOWSCROLL)/$(WORK)/WindowScroll $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display $(PICKER)/$(WORK)/ColourPicker \
             $(NOTIFY)/$(WORK)/Notify $(DESKTOP)/$(WORK)/Desktop $(WAYLAND)/$(WORK)/WaylandServer \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug \
             $(DRAWFILE)/$(WORK)/DrawFile $(PDRIVER)/$(WORK)/PDriver $(PDUMPSPT)/$(WORK)/PDumperSpt $(PRINTSPOOL)/$(WORK)/PrintSpool \
@@ -239,7 +242,7 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(SQUASH) $(TRANSLATOR) $(TERMINAL) $(DASH) $(LINUXSS) $(WINSS) $(KEYRING) $(SPELL) $(VDU) $(SPREXTEND) \
               $(HOURGLASS) $(SCRBLANK) $(SCRMODES) $(COLOURS) $(DRAW) $(FONTS) $(WIMP) \
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILEINDEX) $(FILERACT) $(RESFILER) \
-              $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(DRAWFILE) $(PDRIVER) $(PDUMPSPT) $(PRINTSPOOL) \
+              $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(PICKER) $(DRAWFILE) $(PDRIVER) $(PDUMPSPT) $(PRINTSPOOL) \
               $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SSHSERVER) $(KBFLASH) $(SHAREFS) $(NFS) $(SMB) $(NETPRINTERS) $(ACORNSSL) $(WEBDAV) $(SFTPFS) $(MTPFS) $(PHONELINK) $(ADB) $(JOYSTICK) $(CLOUDFS) $(WIREGUARD) $(FatFS) $(NTFS) $(ADFS) $(ARCHIVEFS) $(DEBUGGER) \
               $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RKDP) $(RGA) $(PANFROST) $(VDEC) $(VENC) $(TRYBOOT) $(NOTIFY) $(DESKTOP) $(WAYLAND) \
               $(PCI) $(NVME) $(USB) $(CAMERA) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(CPUPERF) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
