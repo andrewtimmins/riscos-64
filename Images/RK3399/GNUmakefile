@@ -252,7 +252,13 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
 
 .PHONY: all components boot card clean
 
-all: $(IMAGE)
+all: $(IMAGE) $(WORK)/boot.scr
+
+# boot.scr for an installed card's partition 1 ($.!Boot.Loader on the
+# HardDisc, beside Image and CMOS), made and checked by Tools.rk3399.mkcard.
+$(WORK)/boot.scr: boot.cmd $(TOOLS)/rk3399/mkcard
+	@mkdir -p $(WORK)
+	python3 -I $(TOOLS)/rk3399/mkcard --script-only boot.cmd $@
 
 components:
 	@for c in $(COMPONENTS); do $(MAKE) -s -C $$c || exit 1; done
