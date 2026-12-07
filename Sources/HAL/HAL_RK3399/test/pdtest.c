@@ -42,6 +42,8 @@ static struct {
   unsigned hard_resets;
   unsigned refuse_fifo;                 /* FIFO writes refused (I2C no ACK) from now */
   bool     refuse_after_ident;          /* ... starting once Discover Identity has gone */
+  bool     vconn;                       /* c.typec supplies VCONN (typec_vconn) */
+  unsigned vconn_ons, vconn_offs;
   /* what we sent last */
   unsigned sent, sent_type, sent_n, sent_id;
   uint32_t sent_obj[7];
@@ -69,13 +71,14 @@ static struct {
     unsigned seen[32];                  /* VDM commands we sent it */
     unsigned svid_asks;
     uint32_t conf;                      /* the Configure VDO we sent */
-    unsigned dr_swaps, accepts, ps_rdys, rejects, src_caps;
+    unsigned dr_swaps, accepts, ps_rdys, rejects, src_caps, waits;
     uint32_t src_pdo;
   } p;
 } f;
 
 static unsigned failures, checks;
 static char     lastlog[512];
+static char     nonelog[512];           /* the last "acknowledged none" line */
 
 void hlog(const char *format, ...)
 {
@@ -83,6 +86,8 @@ void hlog(const char *format, ...)
   va_start(a, format);
   vsnprintf(lastlog, sizeof lastlog, format, a);
   va_end(a);
+  if (strstr(lastlog, "acknowledged none") != NULL)
+    strcpy(nonelog, lastlog);
   if (getenv("PD_VERBOSE"))
     printf("    log: %s\n", lastlog);
 }
@@ -125,6 +130,8 @@ static void partner_answers(void)
       f.p.ps_rdys++;
     } else if (f.sent_type == 4) {
       f.p.rejects++;
+    } else if (f.sent_type == 12) {
+      f.p.waits++;
     }
     return;
   }
@@ -318,6 +325,22 @@ void typec_delay_us(unsigned us)
 bool typec_source_3a(void)
 {
   return f.rp_3a;
+}
+
+/* c.typec's VCONN, as c.typec does it: Switches0 rewritten too. */
+bool typec_vconn(bool on)
+{
+  if (on && !f.vconn)
+    f.vconn_ons++;
+  if (!on && f.vconn)
+    f.vconn_offs++;
+  f.vconn = on;
+  return true;
+}
+
+bool typec_vconn_on(void)
+{
+  return f.vconn;
 }
 
 bool typec_may_hard_reset(int *percent, int *mv)
@@ -801,10 +824,11 @@ static void test_dp_charger(void)
 
 /* An unpowered USB-C to HDMI adaptor: we are the source; it is a plug
  * whose assignments are in bits 15-8 (C only). */
-static void adaptor(unsigned pin)
+static void adaptor_vconn(unsigned pin, bool vconn)
 {
   usbpd_detach();
   memset(&f, 0, sizeof f);
+  f.vconn = vconn;
   f.ack = true;
   f.now = 1000000;
   f.reg[0x06] = 0x24;
@@ -820,6 +844,11 @@ static void adaptor(unsigned pin)
   f.p.nmodes = 1;
   f.p.status = 0x1Au | (1u << 7);
   CHECK(usbpd_attach_source(pin), "attach as source");
+}
+
+static void adaptor(unsigned pin)
+{
+  adaptor_vconn(pin, false);
 }
 
 static void test_dp_adaptor(void)
@@ -1015,6 +1044,107 @@ static void test_dp_fifo_refused(void)
   f.refuse_after_ident = false;
 }
 
+/* 07/12/2026, tusbc: as the source with c.typec supplying VCONN (Ra on the
+ * other pin): Rp on our pin only and VCONN on the other in every Switches0
+ * PD writes; a partner that never acknowledges is said with VCONN; and
+ * VCONN_Swap as Linux's tcpm takes it. */
+static void test_vconn(void)
+{
+  usbpd_dp_t d;
+  unsigned   mv, ma;
+
+  adaptor_vconn(1, true);
+  CHECK(f.reg[0x02] == (0x40 | 0x20 | 0x04), "vconn: Switches0 &%02X", f.reg[0x02]);
+  CHECK(strstr(lastlog, "VCONN on CC2") != NULL, "vconn: said %s", lastlog);
+  run_ms(400);
+  d = dp_now();
+  usbpd_contract(&mv, &ma);
+  CHECK(mv == 5000 && d.state == USBPD_DP_CONFIGURED && f.vconn,
+        "vconn: contract %u, DP state %u, VCONN %d", mv, d.state, f.vconn);
+  CHECK(f.reg[0x02] == (0x40 | 0x20 | 0x04), "vconn: Switches0 moved: &%02X", f.reg[0x02]);
+
+  /* VCONN_Swap while we supply it: Accept, ours stays until its PS_RDY. */
+  {
+    unsigned acc = f.p.accepts;
+    source_sends(11, 0, NULL, -1);
+    run_ms(20);
+    CHECK(f.p.accepts == acc + 1 && f.vconn, "vconn swap: Accept %u, VCONN %d",
+          f.p.accepts - acc, f.vconn);
+    source_sends(6, 0, NULL, -1);
+    run_ms(5);
+    CHECK(!f.vconn && f.vconn_offs == 1, "vconn swap: ours still on after its PS_RDY");
+  }
+  /* And back: Accept, ours on, then our PS_RDY (not from inside the drain). */
+  {
+    unsigned acc = f.p.accepts, rdy = f.p.ps_rdys;
+    source_sends(11, 0, NULL, -1);
+    run_ms(1);
+    CHECK(f.p.accepts == acc + 1 && f.p.ps_rdys == rdy && !f.vconn,
+          "vconn swap back: PS_RDY with the Accept");
+    run_ms(20);
+    CHECK(f.vconn && f.p.ps_rdys == rdy + 1, "vconn swap back: VCONN %d PS_RDY %u", f.vconn,
+          f.p.ps_rdys - rdy);
+  }
+  /* While we supply it, no PS_RDY: ours stays on. */
+  source_sends(11, 0, NULL, -1);
+  run_ms(300);
+  CHECK(f.vconn && strstr(lastlog, "stays on") != NULL, "vconn swap, no PS_RDY: %s", lastlog);
+  CHECK(dp_now().state == USBPD_DP_CONFIGURED, "vconn swap: DP lost");
+
+  /* A Hard Reset after the partner took VCONN: ours back on. */
+  source_sends(11, 0, NULL, -1);
+  run_ms(5);
+  source_sends(6, 0, NULL, -1);
+  run_ms(5);
+  CHECK(!f.vconn, "vconn: swap before the Hard Reset");
+  f.reg[0x3E] |= 0x01;
+  run_ms(5);
+  CHECK(f.vconn, "vconn: not back after a Hard Reset");
+
+  /* During discovery: Wait, as tcpm under PD 2.0. */
+  adaptor_vconn(1, true);
+  f.p.silent_cmd = 2;
+  for (unsigned guard = 0; guard < 400 && f.p.seen[2] == 0; guard++)
+    run_ms(1);
+  source_sends(11, 0, NULL, -1);
+  run_ms(3);
+  CHECK(f.p.waits == 1 && f.vconn, "vconn swap in discovery: Wait %u VCONN %d", f.p.waits,
+        f.vconn);
+
+  /* Detach with VCONN: PD's Switches0 keeps it (c.typec takes it off). */
+  usbpd_detach();
+  CHECK(f.reg[0x02] == (0x40 | 0x20), "vconn: detach Switches0 &%02X", f.reg[0x02]);
+
+  /* Not PD (no GoodCRC): 50 offers, said with VCONN, VCONN kept. */
+  adaptor_vconn(2, true);
+  CHECK(f.reg[0x02] == (0x80 | 0x10 | 0x08), "vconn CC2: Switches0 &%02X", f.reg[0x02]);
+  f.ack = false;
+  run_ms(10000);
+  CHECK(f.sent == 50 && !usbpd_on() && strstr(nonelog, "with VCONN on") != NULL,
+        "vconn, not PD: %u offers, said %s", f.sent, nonelog);
+  CHECK(f.reg[0x02] == (0x80 | 0x10) && f.vconn, "vconn, not PD: Switches0 &%02X", f.reg[0x02]);
+  adaptor(1);
+  f.ack = false;
+  nonelog[0] = 0;
+  run_ms(10000);
+  CHECK(strstr(nonelog, "no VCONN") != NULL, "not PD, no VCONN: said %s", nonelog);
+
+  /* As the sink, a VCONN_Swap is refused: VCONN stays the source's. */
+  fresh();
+  send_caps();
+  run_answer();
+  source_sends(3, 0, NULL, -1);
+  source_sends(6, 0, NULL, -1);
+  run_ms(10);
+  {
+    unsigned before = f.sent;
+    source_sends(11, 0, NULL, -1);
+    run_ms(5);
+    CHECK(f.sent == before + 1 && f.sent_type == 4 && f.vconn_ons == 0,
+          "sink: VCONN_Swap not rejected (type %u)", f.sent_type);
+  }
+}
+
 int main(void)
 {
   test_contract();
@@ -1030,6 +1160,7 @@ int main(void)
   test_dp_adaptor();
   test_dp_failures();
   test_dp_fifo_refused();
+  test_vconn();
   printf("pdtest: %u checks, %u failures\n", checks, failures);
   return failures != 0;
 }
