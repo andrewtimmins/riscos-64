@@ -119,8 +119,34 @@ hidden long __riscos_sys_signal(long n, long a, long b, long c, long d, long e, 
 		const siginfo_t *info = (const siginfo_t *)c;
 		return send(TO_TASK, a, b, (long)info->si_value.sival_ptr, 1);
 	}
+	case SYS_rt_tgsigqueueinfo: {
+		/* sigqueue to one thread: the caller's task's, or another's
+		 * (OS_Signal 3, to whom 4, with the value queued). */
+		const siginfo_t *info = (const siginfo_t *)d;
+		long r[10];
+		if (a <= 0 || b <= 0) return -EINVAL;
+		__riscos_regs(r);
+		r[0] = 5;                                 /* OS_Process 5: Identify */
+		if ((err = __riscos_call(OS_Process, r)) < 0) return err;
+		if (a == r[0]) return send(TO_THREAD, b, c, (long)info->si_value.sival_ptr, 1);
+		__riscos_regs(r);
+		r[0] = S_SEND; r[1] = TO_ANY_THREAD; r[2] = b; r[3] = c;
+		r[4] = (long)info->si_value.sival_ptr; r[5] = 1; r[6] = a;
+		err = __riscos_call(OS_Signal, r);
+		if (err == -EINVAL && c >= 0 && c <= 64) return -ESRCH;
+		return err < 0 ? err : 0;
+	}
+	case SYS_pidfd_send_signal: {
+		/* kill (or sigqueue, with info) of the task a pidfd is on;
+		 * flags 0 only. */
+		long task = __riscos_pidfd_task(a);
+		const siginfo_t *info = (const siginfo_t *)c;
+		if (task < 0) return task == -EINVAL ? -EBADF : task;
+		if (d != 0) return -EINVAL;
+		if (info) return send(TO_TASK, task, b, (long)info->si_value.sival_ptr, 1);
+		return send(TO_TASK, task, b, 0, 0);
+	}
 	default:
-		/* rt_tgsigqueueinfo, pidfd_send_signal and the rest. */
 		return -ENOSYS;
 	}
 }

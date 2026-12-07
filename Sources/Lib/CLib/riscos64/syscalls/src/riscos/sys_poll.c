@@ -171,8 +171,23 @@ hidden long __riscos_sys_poll(long n, long a, long b, long c, long d, long e, lo
 		if (e) __riscos_sys_signal(SYS_rt_sigprocmask, SIG_SETMASK, (long)&was, 0, 8, 0, 0);
 		return err < 0 ? err : got;
 	}
+	case SYS_epoll_pwait2: {
+		/* As epoll_pwait, the time a timespec (NULL: no limit), to the
+		 * nanosecond. */
+		const struct timespec *ts = (const struct timespec *)d;
+		long got, ns = -1;
+		sigset_t was;
+		if (c <= 0) return -EINVAL;
+		if (ts) {
+			if (ts->tv_sec < 0 || ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000L) return -EINVAL;
+			ns = ts->tv_sec > 9000000000L ? -1 : ts->tv_sec * 1000000000L + ts->tv_nsec;
+		}
+		if (e) __riscos_sys_signal(SYS_rt_sigprocmask, SIG_SETMASK, e, (long)&was, 8, 0, 0);
+		err = descriptor(D_POLLWAIT, a, b, c, ns, 0, &got);
+		if (e) __riscos_sys_signal(SYS_rt_sigprocmask, SIG_SETMASK, (long)&was, 0, 8, 0, 0);
+		return err < 0 ? err : got;
+	}
 	default:
-		/* epoll_pwait2. */
 		return -ENOSYS;
 	}
 }

@@ -9,12 +9,19 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include "syscall.h"
 #include "riscos.h"
 
 enum { PR_START = 1, PR_WAIT = 2, PR_IDENTIFY = 5, PR_SETGROUP = 7, PR_READGROUP = 8,
-       PR_NEWSESSION = 9, PR_FORK = 11 };
+       PR_NEWSESSION = 9, PR_FORK = 11, PR_COPYBETWEEN = 12 };
+
+/* OS_Descriptor's pidfd reasons (Kernel SWIs): PidOpen &22, GetFrom &23;
+ * Control (5) with R2 2 gives a pidfd's kind, 15, and its task in R2. */
+enum { D_CONTROL = 5, D_PIDOPEN = 34, D_GETFROM = 35 };
+#define KIND_PIDFD 15
+#define PIDFD_NONBLOCK O_NONBLOCK
 
 #define ABEX 0x58454241L      /* OS_Exit's R1: R2 is the return code */
 
@@ -64,6 +71,8 @@ static long wait_(long pid, int *status, long options, struct rusage *usage)
 /* waitid: the same Wait, with bit 5 for "not one that has ended" when
  * WEXITED is not asked for, and the answer as a siginfo_t made from the
  * status (Doc.Interface.Programs, OS_Process 2). */
+hidden long __riscos_pidfd_task(long fd);
+
 static long waitid_(long type, long id, siginfo_t *info, long options)
 {
 	long out[10], e, task, how = 1 << 4;
@@ -82,6 +91,9 @@ static long waitid_(long type, long id, siginfo_t *info, long options)
 			id = out[3];
 		}
 		task = -id;
+		break;
+	case 3:                                 /* P_PIDFD: the task a pidfd is on */
+		if ((task = __riscos_pidfd_task(id)) < 0) return task == -EINVAL ? -EBADF : task;
 		break;
 	default: return -EINVAL;
 	}
@@ -252,6 +264,85 @@ static long exec(const char *path, char *const argv[], char *const envp[])
 	return exec_depth(path, argv, envp, 0);
 }
 
+/* The task a pidfd is on (OS_Descriptor 5, 2: its kind and task), or
+ * -EBADF, or -EINVAL if fd is not a pidfd. */
+hidden long __riscos_pidfd_task(long fd)
+{
+	long r[10], e;
+
+	__riscos_regs(r);
+	r[0] = D_CONTROL; r[1] = fd; r[2] = 2;
+	if ((e = __riscos_call(OS_Descriptor, r)) < 0) return e;
+	return r[1] == KIND_PIDFD ? r[2] : -EINVAL;
+}
+
+/* pidfd_open: a descriptor on a task, readable once it has ended, for
+ * poll, epoll and waitid(P_PIDFD).  Task ids are never used again here,
+ * so the id it holds cannot come to name another task. */
+static long pid_open(long pid, long flags)
+{
+	long r[10], e;
+
+	if (flags & ~(long)PIDFD_NONBLOCK) return -EINVAL;
+	if (pid <= 0) return -EINVAL;
+	__riscos_regs(r);
+	r[0] = D_PIDOPEN; r[1] = pid; r[2] = flags;
+	if ((e = __riscos_call(OS_Descriptor, r)) < 0) return e;
+	return r[0];
+}
+
+/* pidfd_getfd: a copy of another task's descriptor, close-on-exec, as
+ * ptrace's permission allows (the kernel checks). */
+static long get_fd(long pidfd, long target, long flags)
+{
+	long r[10], e, task;
+
+	if (flags != 0) return -EINVAL;
+	if ((task = __riscos_pidfd_task(pidfd)) < 0) return task == -EINVAL ? -EBADF : task;
+	__riscos_regs(r);
+	r[0] = D_GETFROM; r[1] = task; r[2] = target;
+	if ((e = __riscos_call(OS_Descriptor, r)) < 0) return e;
+	return r[0];
+}
+
+/* process_vm_readv and process_vm_writev: OS_Process 12, CopyBetween, one
+ * piece at a time where the two lists of pieces meet; the bytes moved,
+ * short at the first piece that cannot be (Linux's partial transfer), an
+ * error only if none moved. */
+static long vm_copy(long pid, const struct iovec *local, unsigned long nlocal,
+                    const struct iovec *remote, unsigned long nremote, unsigned long flags, int write)
+{
+	unsigned long li = 0, ri = 0, lo = 0, ro = 0;
+	long done = 0, e;
+
+	if (flags != 0) return -EINVAL;
+	if (nlocal > 1024 || nremote > 1024) return -EINVAL;
+	if (pid <= 0) return -ESRCH;
+	while (li < nlocal && ri < nremote) {
+		unsigned long n;
+		if (lo == local[li].iov_len) { li++; lo = 0; continue; }
+		if (ro == remote[ri].iov_len) { ri++; ro = 0; continue; }
+		n = local[li].iov_len - lo;
+		if (remote[ri].iov_len - ro < n) n = remote[ri].iov_len - ro;
+		{
+			long r[10];
+			__riscos_regs(r);
+			r[0] = PR_COPYBETWEEN;
+			r[1] = write ? 0 : pid;
+			r[2] = write ? (long)local[li].iov_base + (long)lo : (long)remote[ri].iov_base + (long)ro;
+			r[3] = write ? pid : 0;
+			r[4] = write ? (long)remote[ri].iov_base + (long)ro : (long)local[li].iov_base + (long)lo;
+			r[5] = (long)n;
+			e = __riscos_call(OS_Process, r);
+		}
+		if (e < 0) return done ? done : e;
+		done += (long)n;
+		lo += n;
+		ro += n;
+	}
+	return done;
+}
+
 hidden long __riscos_sys_process(long n, long a, long b, long c, long d, long e, long f)
 {
 	long out[10], err;
@@ -260,6 +351,7 @@ hidden long __riscos_sys_process(long n, long a, long b, long c, long d, long e,
 	switch (n) {
 	case SYS_exit_group: {
 		long r[10];
+		__riscos_sem_undo_all();              /* SEM_UNDO's (sys_sysvipc.c) */
 		__riscos_regs(r);
 		r[1] = ABEX; r[2] = a & 255;
 		for (;;) __riscos_swi(OS_Exit, r);
@@ -293,8 +385,16 @@ hidden long __riscos_sys_process(long n, long a, long b, long c, long d, long e,
 	case SYS_setsid:
 		if ((err = process(PR_NEWSESSION, 0, 0, 0, 0, out)) < 0) return err;
 		return out[0];
+	case SYS_pidfd_open:
+		return pid_open(a, b);
+	case SYS_pidfd_getfd:
+		return get_fd(a, b, c);
+	case SYS_process_vm_readv:
+	case SYS_process_vm_writev:
+		return vm_copy(a, (const struct iovec *)b, (unsigned long)c, (const struct iovec *)d,
+		               (unsigned long)e, (unsigned long)f, n == SYS_process_vm_writev);
 	default:
-		/* execveat, ptrace, pidfd_* and the rest. */
+		/* ptrace and the rest. */
 		return -ENOSYS;
 	}
 }

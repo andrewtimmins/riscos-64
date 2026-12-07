@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/sysinfo.h>
@@ -173,6 +174,111 @@ static long set_groups(long count, const unsigned *list)
 	return __riscos_call(OS_Process, r);
 }
 
+/* Capabilities.  The kernel decides by user id (h.cred): root may do
+ * what any capability allows, anyone else none of it.  capget says so: a
+ * task whose effective id is 0 has every capability (CAP_LAST_CAP 40)
+ * permitted and effective, any other none.  capset is accepted for sets
+ * within what the caller has, and remembered for capget, so a program
+ * that drops what it does not need goes on; the kernel still decides by
+ * user id, which a program that means to lose root does with setuid. */
+#define CAP_V1 0x19980330u
+#define CAP_V2 0x20071026u
+#define CAP_V3 0x20080522u
+#define CAP_ALL 0x1ffffffffffull           /* bits 0 to 40 */
+struct cap_header { uint32_t version; int pid; };
+struct cap_data { uint32_t effective, permitted, inheritable; };
+static struct { int set; uint64_t effective, permitted, inheritable; } cap_own;
+
+static long cap_task_root(long pid)
+{
+	long r[10], e;
+	unsigned w[6];
+	__riscos_regs(r);
+	r[0] = 20; r[1] = pid; r[2] = (long)w; r[3] = sizeof w;   /* OS_Process 20: ReadIds */
+	if ((e = __riscos_call(OS_Process, r)) < 0) return e == -EINVAL ? -ESRCH : e;
+	return w[1] == 0;
+}
+
+static long cap_get(struct cap_header *h, struct cap_data *d, int set)
+{
+	unsigned words;
+	uint64_t eff, perm, inh = 0;
+	long root, self = 0;
+
+	if (h->version != CAP_V1 && h->version != CAP_V2 && h->version != CAP_V3) {
+		h->version = CAP_V3;
+		return d ? -EINVAL : 0;
+	}
+	if (h->pid < 0) return -EINVAL;
+	words = h->version == CAP_V1 ? 1 : 2;
+	{
+		long r[10];
+		__riscos_regs(r);
+		r[0] = 5;                                 /* OS_Process 5: Identify */
+		if (__riscos_call(OS_Process, r) == 0) self = r[0];
+	}
+	if (h->pid != 0 && h->pid != self) {
+		if (set) return -EPERM;
+		if ((root = cap_task_root(h->pid)) < 0) return root;
+	} else if ((root = cap_task_root(0)) < 0)
+		return root;
+	eff = perm = root ? CAP_ALL : 0;
+	if ((h->pid == 0 || h->pid == self) && cap_own.set && root) {
+		eff = cap_own.effective; perm = cap_own.permitted; inh = cap_own.inheritable;
+	}
+	if (set) {
+		uint64_t ne = 0, np = 0, ni = 0;
+		for (unsigned i = 0; i < words; i++) {
+			ne |= (uint64_t)d[i].effective << (32 * i);
+			np |= (uint64_t)d[i].permitted << (32 * i);
+			ni |= (uint64_t)d[i].inheritable << (32 * i);
+		}
+		if ((np & ~perm) || (ne & ~np) || (ni & ~(inh | perm))) return -EPERM;
+		cap_own.set = 1; cap_own.effective = ne; cap_own.permitted = np; cap_own.inheritable = ni;
+		return 0;
+	}
+	if (!d) return 0;
+	for (unsigned i = 0; i < words; i++) {
+		d[i].effective = (uint32_t)(eff >> (32 * i));
+		d[i].permitted = (uint32_t)(perm >> (32 * i));
+		d[i].inheritable = (uint32_t)(inh >> (32 * i));
+	}
+	return 0;
+}
+
+/* personality: Linux's only (PER_LINUX, 0) with any of its flags, which
+ * change nothing here (addresses are not randomised in any case); the
+ * one before is given back, and 0xffffffff only reads.  Kept for the
+ * task, until it runs another program. */
+static unsigned persona;
+
+static long personality_(unsigned long want)
+{
+	unsigned was = persona;
+
+	if (want == 0xffffffffu) return was;
+	if ((want & 0xff) != 0 || want > 0xffffffffu) return -EINVAL;
+	persona = (unsigned)want;
+	return was;
+}
+
+/* sethostname: the Internet module's name, Inet$HostName, which uname's
+ * nodename reads; root only. */
+static long set_host_name(const char *name, long length)
+{
+	long r[10], e;
+	char copy[65];
+
+	if (length < 0 || length > 64) return -EINVAL;
+	if (one_id(1) != 0) return -EPERM;
+	memcpy(copy, name, (size_t)length);
+	copy[length] = 0;
+	__riscos_regs(r);
+	r[0] = (long)"Inet$HostName"; r[1] = (long)copy; r[2] = length; r[3] = 0; r[4] = 0;  /* string */
+	if ((e = __riscos_call(OS_SetVarVal, r)) < 0) return e;
+	return 0;
+}
+
 hidden long __riscos_sys_system(long n, long a, long b, long c, long d, long e, long f)
 {
 	(void)e; (void)f;
@@ -214,6 +320,14 @@ hidden long __riscos_sys_system(long n, long a, long b, long c, long d, long e, 
 		return limits(0, a, (const struct rlimit *)b, NULL);
 	case SYS_getrandom:
 		return random_bytes((void *)a, (size_t)b);
+	case SYS_capget:
+		return cap_get((struct cap_header *)a, (struct cap_data *)b, 0);
+	case SYS_capset:
+		return cap_get((struct cap_header *)a, (struct cap_data *)b, 1);
+	case SYS_personality:
+		return personality_((unsigned long)a);
+	case SYS_sethostname:
+		return set_host_name((const char *)a, b);
 	default:
 		/* sysinfo,
 		 * sethostname, setdomainname, syslog, reboot, mount, umount2,

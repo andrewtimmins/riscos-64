@@ -29,11 +29,22 @@
  * back before OS_Subsystem 7 (Resume) carries the program on with the
  * block's registers, X0 the answer.
  *
+ * helper_thread_start: a thread clone made (helper c.helper, thread_call)
+ * starts here, X0 and SP its start_t below the stack it was given: it
+ * waits for the gate to open, then carries on with the registers after
+ * it, as helper_dispatch does.
+ *
+ * helper_thread_exit: X0 the thread's CLONE_CHILD_CLEARTID word, or 0:
+ * cleared and woken, private and shared, then OS_Thread 1 (Exit), with
+ * nothing on the stack, which may be freed as soon as the word is woken.
+ *
  * helper_restorer: a signal handler's return, through OS_Signal 7, from
  * SP the frame, as Linux's vDSO __kernel_rt_sigreturn is. */
 
         .equ    XOS_Subsystem, 0x2008F
         .equ    XOS_Signal,    0x20084
+        .equ    XOS_Futex,     0x20083
+        .equ    XOS_Thread,    0x20082
 
         .section .text.start, "ax"
         .balign 4
@@ -130,6 +141,56 @@ helper_dispatch:
         svc     #0
         brk     #0x4C01                         // Resume refused the block
         .size   helper_dispatch, . - helper_dispatch
+
+        .balign 4
+        .global helper_thread_start
+        .type   helper_thread_start, %function
+helper_thread_start:
+        mov     x19, x0
+1:      ldar    w2, [x19]
+        cbnz    w2, 2f
+        mov     x0, #0                          // OS_Futex 0: Wait while 0
+        mov     x1, x19
+        mov     x2, #0
+        mov     x3, #-1
+        movz    x10, #(XOS_Futex & 0xFFFF)
+        movk    x10, #(XOS_Futex >> 16), lsl #16
+        svc     #0
+        b       1b
+2:      add     x1, x19, #16                    // the registers
+        mov     x0, #7                          // Resume
+        movz    x10, #(XOS_Subsystem & 0xFFFF)
+        movk    x10, #(XOS_Subsystem >> 16), lsl #16
+        svc     #0
+        brk     #0x4C03
+        .size   helper_thread_start, . - helper_thread_start
+
+        .balign 4
+        .global helper_thread_exit
+        .type   helper_thread_exit, %function
+helper_thread_exit:
+        mov     x19, x0
+        cbz     x19, 3f
+        stlr    wzr, [x19]
+        mov     x0, #1                          // OS_Futex 1: Wake, private
+        mov     x1, x19
+        mov     x2, #0x7FFFFFFF
+        movz    x10, #(XOS_Futex & 0xFFFF)
+        movk    x10, #(XOS_Futex >> 16), lsl #16
+        svc     #0
+        mov     x0, #0x101                      // and shared
+        mov     x1, x19
+        mov     x2, #0x7FFFFFFF
+        movz    x10, #(XOS_Futex & 0xFFFF)
+        movk    x10, #(XOS_Futex >> 16), lsl #16
+        svc     #0
+3:      mov     x0, #1                          // OS_Thread 1: Exit
+        mov     x1, #0
+        movz    x10, #(XOS_Thread & 0xFFFF)
+        movk    x10, #(XOS_Thread >> 16), lsl #16
+        svc     #0
+        brk     #0x4C04
+        .size   helper_thread_exit, . - helper_thread_exit
 
         .balign 4
         .global helper_restorer

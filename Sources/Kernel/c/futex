@@ -461,11 +461,15 @@ void futex_interrupt(struct process *p, struct thread *t)
   spinlock_release(&lock, state);
 }
 
+static const os_error_t *robust(swi_t *s);
+
 /* OS_Futex: 0 Wait (R1 the word, R2 the value, R3 the most nanoseconds
  * to wait, or -1) -> R0 how it ended; 1 Wake (R1 the word, R2 how many)
  * -> R0 how many were; 2 Requeue (R1 the word, R2 the value, R3 how many
  * to wake, R4 the other word, R5 how many to move) -> R0 how it ended,
- * R1 how many were woken or moved.  &100 added to the reason: shared
+ * R1 how many were woken or moved; 3 LockPI and 4 UnlockPI (below);
+ * 5 Robust (R1 the list's head or -1, R2 its length, R3 the thread or 0)
+ * -> R0 the head, R1 the length.  &100 added to the reason: shared
  * between tasks; a thread with no task may use it to Wake a word in the
  * shared space, and for nothing else. */
 const os_error_t *swi_futex(swi_t *s)
@@ -510,6 +514,8 @@ const os_error_t *swi_futex(swi_t *s)
     return e;
   case 4:
     return futex_unlock_pi(s, s->r[1]);
+  case 5:
+    return robust(s);
   default:
     return kernel_error(0x45B, "FutexBadReason:Bad OS_Futex call");
   }
@@ -702,4 +708,166 @@ const os_error_t *futex_unlock_pi(swi_t *s, uint64_t addr)
   if (next != 0)
     pi_update(p, next);                   /* and the new owner, from who still waits */
   return NULL;
+}
+
+/* --- Robust futexes (h.futex, futex_robust_exit). ------------------------ */
+
+typedef struct {
+  uint64_t head, len;
+  bool     set;
+} robust_t;
+
+static void robust_act(thread_t *t, void *arg)
+{
+  robust_t *r = arg;
+
+  if (r->set) {
+    t->robust_head = r->head;
+    t->robust_len = r->len;
+  } else {
+    r->head = t->robust_head;
+    r->len = t->robust_len;
+  }
+}
+
+/* 5 Robust: R1 the list's head, -1 to read it, or -2 to mark its locks
+ * now and forget it (a thread about to end, freeing what it is in); R2 its length (24);
+ * R3 the thread, 0 for the caller -> R0 the head, R1 the length.  Only
+ * the caller's own may be set; a thread of the same task's may be read. */
+static const os_error_t *robust(swi_t *s)
+{
+  thread_t *self = thread_self();
+  unsigned  id = (unsigned)s->r[3];
+  robust_t  r = { 0, 0, false };
+
+  if (s->r[1] == (uint64_t)-2) {
+    futex_robust_exit();                  /* now, and forgotten: a thread about to end */
+    return NULL;
+  }
+  if (s->r[1] != (uint64_t)-1) {
+    if (id != 0 && id != self->id)
+      return kernel_error(0x45B, "FutexBadReason:Bad OS_Futex call");
+    self->robust_head = s->r[1];
+    self->robust_len = s->r[2];
+    s->r[0] = s->r[1];
+    s->r[1] = s->r[2];
+    return NULL;
+  }
+  if (id == 0 || id == self->id)
+    robust_act(self, &r);
+  else if (!thread_with_id(id, process_self(), robust_act, &r))
+    return kernel_error(0x462, "NoThread:There is no thread in this task");
+  s->r[0] = r.head;
+  s->r[1] = r.len;
+  return NULL;
+}
+
+/* The lock at addr, held by tid as its thread ended: marked so, and a
+ * waiter woken, or for a priority-inheritance lock given it.  pending:
+ * the entry the thread was taking or giving up, which Linux also wakes a
+ * waiter of when the word is 0 (it ended between releasing the lock and
+ * waking anybody). */
+static void robust_death(process_t *p, uint64_t addr, unsigned tid, bool pi, bool pending)
+{
+  volatile uint32_t *word = (volatile uint32_t *)(uintptr_t)addr;
+  uint64_t           state, shared_key = 0, pa, daif;
+  bool               writable, wake_private = false, wake_shared = false;
+  thread_t          *handed = NULL;
+
+  if ((addr & 3) != 0 || !memcheck_program(p, addr, 4, true))
+    return;
+  /* The shared key, if the page is there: a waiter that asked for a
+   * shared futex is keyed so (futex_key); with the page not there, no
+   * one can be waiting on it shared. */
+  pa = mmu_space_page(&p->space, addr & ~(uint64_t)(PAGE_SIZE - 1), &writable);
+  if (in_shared_space(addr))
+    shared_key = addr;
+  else if (pa != 0)
+    shared_key = KEY_PHYSICAL | (pa + (addr & (PAGE_SIZE - 1)));
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&lock);
+  for (;;) {
+    uint32_t v = __atomic_load_n(word, __ATOMIC_RELAXED), nv;
+
+    if (pending && !pi && v == 0) {
+      wake_private = wake_shared = true;
+      break;
+    }
+    if ((v & PI_OWNER) != tid)
+      break;
+    if (pi) {
+      waiter_t *best = NULL, **best_link = NULL;
+      bool      more = false;
+      for (waiter_t **q = &waiters; *q != NULL; q = &(*q)->next) {
+        waiter_t *w = *q;
+        if (!w->pi || w->process != p || w->addr != addr)
+          continue;
+        if (best == NULL || w->thread->priority >= best->thread->priority) {
+          if (best != NULL)
+            more = true;
+          best = w;
+          best_link = q;
+        } else
+          more = true;
+      }
+      if (best == NULL)
+        nv = FUTEX_OWNER_DIED | (v & PI_WAITERS);
+      else
+        nv = best->thread->id | FUTEX_OWNER_DIED | (more ? PI_WAITERS : 0);
+      if (!__atomic_compare_exchange_n(word, &v, nv, false, __ATOMIC_ACQ_REL,
+                                       __ATOMIC_RELAXED))
+        continue;
+      if (best != NULL) {
+        *best_link = best->next;
+        handed = best->thread;
+        wake(best, HANDED);
+      }
+      break;
+    }
+    nv = (v & PI_WAITERS) | FUTEX_OWNER_DIED;
+    if (!__atomic_compare_exchange_n(word, &v, nv, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      continue;
+    wake_private = wake_shared = (v & PI_WAITERS) != 0;
+    break;
+  }
+  spinlock_release(&lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  if (handed != NULL)
+    pi_update(p, handed->id);
+  if (wake_private)
+    (void)wake_key(p, addr, 1);
+  if (wake_shared && shared_key != 0)
+    (void)wake_key(NULL, shared_key, 1);
+}
+
+/* Linux's limit on a list's length (ROBUST_LIST_LIMIT), against a list
+ * that loops. */
+#define ROBUST_LIMIT 2048u
+
+void futex_robust_exit(void)
+{
+  thread_t  *self = thread_self();
+  process_t *p = process_self();
+  uint64_t   head = self->robust_head, entry, offset, pending;
+  unsigned   n = 0;
+
+  self->robust_head = 0;
+  if (p == NULL || head == 0 || self->robust_len != 24 || (head & 7) != 0 ||
+      !memcheck_program(p, head, 24, false))
+    return;
+  entry = *(volatile uint64_t *)(uintptr_t)head;
+  offset = *(volatile uint64_t *)(uintptr_t)(head + 8);
+  pending = *(volatile uint64_t *)(uintptr_t)(head + 16);
+  while (entry != head && n++ < ROBUST_LIMIT) {
+    uint64_t next;
+    if ((entry & ~(uint64_t)1) == 0 || !memcheck_program(p, entry & ~(uint64_t)1, 8, false))
+      break;
+    next = *(volatile uint64_t *)(uintptr_t)(entry & ~(uint64_t)1);
+    /* The pending entry is done last, once. */
+    if (entry != pending)
+      robust_death(p, (entry & ~(uint64_t)1) + offset, self->id, (entry & 1) != 0, false);
+    entry = next;
+  }
+  if ((pending & ~(uint64_t)1) != 0)
+    robust_death(p, (pending & ~(uint64_t)1) + offset, self->id, (pending & 1) != 0, true);
 }

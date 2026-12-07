@@ -14,7 +14,7 @@
 
 enum {
 	P_CURRENT = 5, P_MKDIRAT = 8, P_REMOVEAT = 9, P_RENAMEAT = 10, P_LINK = 11,
-	P_SYMLINK = 12, P_READLINK = 13, P_MAKENODE = 19,
+	P_SYMLINK = 12, P_READLINK = 13, P_MAKENODE = 19, P_ROOT = 26,
 };
 
 #define D_READDIRECTORY 19   /* OS_Descriptor 19: getdents64's records */
@@ -72,6 +72,50 @@ static long move(long reason, long from_dir, const char *from, long to_dir, cons
 	return 0;
 }
 
+/* linkat with AT_SYMLINK_FOLLOW: the kernel's Link never follows, so the
+ * name's symbolic links are followed here first, as many as Linux allows
+ * (40), each target taken from the directory its link is in; then the
+ * link is made to what they lead to. */
+static long link_following(long from_dir, const char *from, long to_dir, const char *to)
+{
+	char name[4096], target[4096];
+	struct kstat st;
+
+	if (strlen(from) >= sizeof name) return -ENAMETOOLONG;
+	strcpy(name, from);
+	for (int hops = 0; ; hops++) {
+		long got;
+		if (hops == 40) return -ELOOP;
+		if (__riscos_sys_file(SYS_newfstatat, from_dir, (long)name, (long)&st, AT_SYMLINK_NOFOLLOW, 0, 0) < 0 ||
+		    !S_ISLNK(st.st_mode))
+			break;
+		got = __riscos_sys_dir(SYS_readlinkat, from_dir, (long)name, (long)target, sizeof target - 1, 0, 0);
+		if (got < 0) return got;
+		target[got] = 0;
+		if (target[0] == '/') {
+			strcpy(name, target);
+		} else {
+			char *slash = strrchr(name, '/');
+			size_t keep = slash ? (size_t)(slash - name) + 1 : 0;
+			if (keep + (size_t)got + 1 > sizeof name) return -ENAMETOOLONG;
+			memcpy(name + keep, target, (size_t)got + 1);
+		}
+	}
+	return move(P_LINK, from_dir, name, to_dir, to);
+}
+
+/* chroot: the task's root (OS_Path 26), for its absolute names from now
+ * on and for what it starts; root only, as Linux's CAP_SYS_CHROOT. */
+static long change_root(const char *name)
+{
+	struct kstat st;
+	long e;
+
+	if ((e = __riscos_sys_file(SYS_newfstatat, AT_FDCWD, (long)name, (long)&st, 0, 0, 0)) < 0) return e;
+	if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+	return path(P_ROOT, 1, (long)name, 0, 0, 0, NULL);
+}
+
 hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, long f)
 {
 	char stem[RISCOS_TYPED_STEM];
@@ -120,7 +164,7 @@ hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, lon
 		return move(P_RENAMEAT, a, (const char *)b, c, (const char *)d);
 	case SYS_linkat:
 		if (e & ~AT_SYMLINK_FOLLOW) return -EINVAL;
-		if (e & AT_SYMLINK_FOLLOW) return -ENOSYS;   /* the kernel never follows */
+		if (e & AT_SYMLINK_FOLLOW) return link_following(a, (const char *)b, c, (const char *)d);
 		return move(P_LINK, a, (const char *)b, c, (const char *)d);
 	case SYS_symlinkat:
 		return path(P_SYMLINK, a, c, 0, 0, dirfd_of(b), NULL);
@@ -131,6 +175,8 @@ hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, lon
 		if ((err = path(P_READLINK, b, c, d, dirfd_of(a), 0, &got)) < 0) return err;
 		return got;
 	}
+	case SYS_chroot:
+		return change_root((const char *)a);
 	case SYS_mknodat:
 		/* FIFOs and files (OS_Path 19); devices, sockets and
 		 * directories are EPERM from the kernel. */

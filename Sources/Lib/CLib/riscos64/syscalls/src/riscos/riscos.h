@@ -149,6 +149,14 @@ hidden volatile int **__riscos_cleartid(void);
 /* The calling thread's kernel id (OS_Thread 4). */
 hidden long __riscos_tid(void);
 
+/* The task a pidfd is on, -EBADF, or -EINVAL for another descriptor
+ * (sys_process.c). */
+hidden long __riscos_pidfd_task(long fd);
+
+/* SEM_UNDO's adjustments given back, as the task calls exit
+ * (sys_sysvipc.c). */
+hidden void __riscos_sem_undo_all(void);
+
 /* The families. */
 /* The CPU time, in nanoseconds, of the caller's children it has waited
  * for and of theirs (OS_Process 5's R5): times, getrusage. */
@@ -166,6 +174,10 @@ hidden long __riscos_sys_poll(long n, long a, long b, long c, long d, long e, lo
 hidden long __riscos_sys_system(long n, long a, long b, long c, long d, long e, long f);
 hidden long __riscos_sys_mqueue(long n, long a, long b, long c, long d, long e, long f);
 hidden long __riscos_sys_sysvshm(long n, long a, long b, long c, long d, long e, long f);
+hidden long __riscos_sys_copy(long n, long a, long b, long c, long d, long e, long f);
+hidden long __riscos_sys_sysvipc(long n, long a, long b, long c, long d, long e, long f);
+hidden long __riscos_sys_sched(long n, long a, long b, long c, long d, long e, long f);
+hidden long __riscos_sys_more(long n, long a, long b, long c, long d, long e, long f);
 /* socketpair(AF_UNIX) and the socket calls on its ends (sys_unix.c);
  * -ENOTSOCK for a kernel descriptor that is not one. */
 hidden long __riscos_unix_pair(long n, long a, long b, long c, long d, long e, long f);

@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <sched.h>
+#include <stdint.h>
 #include <string.h>
 #include <time.h>
 #include <sys/prctl.h>
@@ -14,8 +15,10 @@
 #include "pthread_impl.h"
 #include "riscos.h"
 
-enum { T_EXIT = 1, T_SELF = 4, T_YIELD = 5, T_SETSCHED = 9, T_READSCHED = 10, T_SETNAME = 11 };
-enum { F_WAIT = 0, F_WAKE = 1, F_REQUEUE = 2, F_LOCKPI = 3, F_UNLOCKPI = 4, F_SHARED = 0x100 };
+enum { T_EXIT = 1, T_SELF = 4, T_YIELD = 5, T_SETSCHED = 9, T_READSCHED = 10, T_SETNAME = 11,
+       T_NICE = 14, T_BARRIER = 15 };
+enum { F_WAIT = 0, F_WAKE = 1, F_REQUEUE = 2, F_LOCKPI = 3, F_UNLOCKPI = 4, F_ROBUST = 5,
+       F_SHARED = 0x100 };
 enum { F_WOKEN = 0, F_NOT_EQUAL = 1, F_TIMED_OUT = 2 };
 
 /* The word Linux would clear and wake as each thread ends
@@ -278,6 +281,143 @@ static long set_affinity(long tid, size_t size, const unsigned long *set)
 	}
 }
 
+/* sched_setattr and sched_getattr: Linux's struct sched_attr (48 bytes
+ * in its first form) on the calls above, per thread, with the nice value
+ * the task's (OS_Thread 14).  SCHED_BATCH and SCHED_IDLE are time-shared
+ * here, as SCHED_OTHER; SCHED_DEADLINE is not (EINVAL). */
+struct sched_attr_ {
+	uint32_t size, sched_policy;
+	uint64_t sched_flags;
+	int32_t  sched_nice;
+	uint32_t sched_priority;
+	uint64_t sched_runtime, sched_deadline, sched_period;
+	uint32_t util_min, util_max;
+};
+#define SCHED_ATTR_SIZE_VER0 48u
+#define SCHED_FLAG_RESET_ON_FORK 1u
+
+static long set_attr(long tid, const struct sched_attr_ *attr, long flags)
+{
+	struct sched_param param;
+	uint32_t size, policy;
+	long e;
+
+	if (flags != 0 || attr == NULL) return -EINVAL;
+	size = attr->size;
+	if (size == 0) size = SCHED_ATTR_SIZE_VER0;
+	if (size < SCHED_ATTR_SIZE_VER0 || size > 4096) return -E2BIG;
+	for (uint32_t i = sizeof *attr; i < size; i++)
+		if (((const unsigned char *)attr)[i] != 0) return -E2BIG;
+	policy = attr->sched_policy;
+	if (policy == SCHED_BATCH || policy == SCHED_IDLE) policy = SCHED_OTHER;
+	if (policy != SCHED_OTHER && policy != SCHED_FIFO && policy != SCHED_RR) return -EINVAL;
+	if (attr->sched_flags & ~(uint64_t)SCHED_FLAG_RESET_ON_FORK) return -EINVAL;
+	param.sched_priority = (int)attr->sched_priority;
+	if ((e = set_scheduler(tid, policy, &param)) < 0) return e;
+	if (attr->sched_policy == SCHED_OTHER || attr->sched_policy == SCHED_BATCH ||
+	    attr->sched_policy == SCHED_IDLE) {
+		long r[10];
+		int nice = attr->sched_nice < -20 ? -20 : attr->sched_nice > 19 ? 19 : attr->sched_nice;
+		__riscos_regs(r);
+		r[0] = T_NICE; r[1] = 0; r[2] = 0; r[3] = nice; r[4] = 1;   /* the task's */
+		if ((e = __riscos_call(OS_Thread, r)) < 0) return e;
+	}
+	return 0;
+}
+
+static long get_attr(long tid, struct sched_attr_ *attr, unsigned long size, long flags)
+{
+	struct sched_attr_ got;
+	long out[10], e, r[10];
+
+	if (flags != 0 || attr == NULL || size < SCHED_ATTR_SIZE_VER0 || size > 4096) return -EINVAL;
+	if ((e = thread(T_READSCHED, tid, 0, 0, 0, out)) < 0) return e;
+	memset(&got, 0, sizeof got);
+	got.size = sizeof got;
+	got.sched_policy = (uint32_t)out[2];
+	got.sched_priority = out[2] == SCHED_OTHER ? 0 : (uint32_t)out[3];
+	__riscos_regs(r);
+	r[0] = T_NICE; r[1] = 0; r[2] = 0;
+	if (__riscos_call(OS_Thread, r) == 0) got.sched_nice = (int32_t)r[0];
+	got.util_max = 1024;
+	memset(attr, 0, size);
+	memcpy(attr, &got, size < sizeof got ? size : sizeof got);
+	if (size < sizeof got) attr->size = (uint32_t)size;
+	return 0;
+}
+
+/* Robust futex lists: the kernel keeps each thread's head (OS_Futex 5)
+ * and, as the thread or its task ends, marks each futex on the list
+ * that the thread holds FUTEX_OWNER_DIED and wakes one waiter, as Linux
+ * does (Kernel c.futex). */
+struct robust_head_ { void *next; long futex_offset; void *pending; };
+
+static long robust(long head, long length, long tid, long *got_head)
+{
+	long r[10], e;
+
+	__riscos_regs(r);
+	r[0] = F_ROBUST; r[1] = head; r[2] = length; r[3] = tid;
+	if ((e = __riscos_call(OS_Futex, r)) < 0) return e;
+	if (got_head) *got_head = r[0];
+	return 0;
+}
+
+/* membarrier (MEMBARRIER_CMD_*): every CPU made to take a barrier
+ * (OS_Thread 15, Barrier: an interrupt to each other CPU, waited for),
+ * which is what each of Linux's commands comes to on a machine of four.
+ * The private expedited ones want registering first, as Linux's do. */
+#define MB_QUERY 0
+#define MB_GLOBAL 1
+#define MB_GLOBAL_EXPEDITED 2
+#define MB_REGISTER_GLOBAL_EXPEDITED 4
+#define MB_PRIVATE_EXPEDITED 8
+#define MB_REGISTER_PRIVATE_EXPEDITED 16
+#define MB_PRIVATE_EXPEDITED_SYNC_CORE 32
+#define MB_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE 64
+#define MB_ALL (MB_GLOBAL | MB_GLOBAL_EXPEDITED | MB_REGISTER_GLOBAL_EXPEDITED | \
+                MB_PRIVATE_EXPEDITED | MB_REGISTER_PRIVATE_EXPEDITED | \
+                MB_PRIVATE_EXPEDITED_SYNC_CORE | MB_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE)
+static volatile int mb_registered;
+
+static long barrier(long cmd, long flags, long cpu)
+{
+	long r[10], e;
+
+	(void)cpu;
+	if (cmd == MB_QUERY) {
+		if (flags != 0) return -EINVAL;
+		__riscos_regs(r);
+		r[0] = T_BARRIER; r[1] = 1;               /* only ask whether it can */
+		return __riscos_call(OS_Thread, r) < 0 ? 0 : MB_ALL;
+	}
+	if (flags != 0) return -EINVAL;
+	switch (cmd) {
+	case MB_REGISTER_GLOBAL_EXPEDITED:
+		return 0;
+	case MB_REGISTER_PRIVATE_EXPEDITED:
+		__atomic_or_fetch(&mb_registered, 1, __ATOMIC_RELAXED);
+		return 0;
+	case MB_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE:
+		__atomic_or_fetch(&mb_registered, 2, __ATOMIC_RELAXED);
+		return 0;
+	case MB_PRIVATE_EXPEDITED:
+		if (!(mb_registered & 1)) return -EPERM;
+		break;
+	case MB_PRIVATE_EXPEDITED_SYNC_CORE:
+		if (!(mb_registered & 2)) return -EPERM;
+		break;
+	case MB_GLOBAL: case MB_GLOBAL_EXPEDITED:
+		break;
+	default:
+		return -EINVAL;
+	}
+	__riscos_regs(r);
+	r[0] = T_BARRIER; r[1] = 0;
+	if ((e = __riscos_call(OS_Thread, r)) < 0) return e;
+	return 0;
+}
+
 hidden long __riscos_sys_thread(long n, long a, long b, long c, long d, long e, long f)
 {
 	long out[10], err;
@@ -325,10 +465,24 @@ hidden long __riscos_sys_thread(long n, long a, long b, long c, long d, long e, 
 	case SYS_prctl:
 		if (a == PR_SET_NAME) return thread(T_SETNAME, 0, b, 0, 0, NULL);
 		return -EINVAL;
+	case SYS_sched_setattr:
+		return set_attr(a, (const struct sched_attr_ *)b, c);
+	case SYS_sched_getattr:
+		return get_attr(a, (struct sched_attr_ *)b, (unsigned long)c, d);
+	case SYS_set_robust_list:
+		if (b != sizeof(struct robust_head_)) return -EINVAL;
+		return robust(a, b, 0, NULL);
+	case SYS_get_robust_list: {
+		long head;
+		if ((err = robust(-1, 0, a, &head)) < 0) return err;
+		*(void **)b = (void *)head;
+		*(size_t *)c = sizeof(struct robust_head_);
+		return 0;
+	}
+	case SYS_membarrier:
+		return barrier(a, b, c);
 	default:
-		/* set_robust_list, get_robust_list (robust futexes are not in
-		 * the kernel: Doc.Interface.Programs), sched_rr_get_interval,
-		 * unshare, setns and the rest. */
+		/* unshare, setns and the rest. */
 		return -ENOSYS;
 	}
 }
