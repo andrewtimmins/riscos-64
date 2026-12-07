@@ -41,6 +41,7 @@ all: work/screentest work/nettest work/netshots work/pageshots work/mousetest wo
 	@mkdir -p work/plsprites
 	python3 ../../../../Networking/PhoneLink/App/mkapp work/plsprites/Templates work/plsprites/Sprites \
 	        work/plsprites/preview.png work/plsprites > /dev/null
+	python3 -I ../mkicons --pin-png work/plsprites
 	SPRITES=work/plsprites python3 -I netrender work/shots
 	python3 -I ../mkres work/res > /dev/null
 	python3 -I tplrender work/res/BoardSetup/Templates work/shots boardtexts

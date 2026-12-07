@@ -89,8 +89,12 @@ $(GEN)/nodes.c $(GEN)/nodes.h &: $(GEN)/mknodes $(SRC)/nodetypes $(SRC)/nodes.c.
 $(GEN)/syntax.c $(GEN)/syntax.h &: $(GEN)/mksyntax
 	cd $(GEN) && ./mksyntax
 
-$(GEN)/signames.c: $(GEN)/mksignames
-	cd $(GEN) && ./mksignames
+# signames.c is ours (riscos64/signames.c), not mksignames.c's output:
+# mksignames.c is GNU Bash's, GPL-2.0-or-later (upstream COPYING), and the
+# only part of dash not under its BSD licence (Tools.licence ReadMe).
+$(GEN)/signames.c: riscos64/signames.c
+	@mkdir -p $(GEN)
+	cp $< $@
 
 GEN_HEADERS := $(GEN)/token.h $(GEN)/token_vars.h $(GEN)/builtins.h $(GEN)/nodes.h $(GEN)/syntax.h
 

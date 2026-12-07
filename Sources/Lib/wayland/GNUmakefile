@@ -26,11 +26,12 @@
 # riscos64/protocols, wayland-protocols 1.45's xdg-shell, viewporter,
 # xdg-decoration-unstable-v1 and, for Doc.Plans.Wayland's step 5,
 # fractional-scale-v1, presentation-time and linux-dmabuf-v1; and KDE's
-# server-decoration (plasma-wayland-protocols' server-decoration.xml, as
-# GTK 3.24.43 carries it in gdk/wayland/protocol: GTK 3 asks only for it
-# before drawing its own title bar; Copyright 2015 Martin Graesslin,
-# LGPL-2.1-or-later, the XML and so the generated interface tables, which
-# carry its notice: Doc.Plans.Wayland 13); and our own riscos-scroll-v1
+# server-decoration (KDE's org_kde_kwin_server_decoration interface, which
+# GTK 3 asks for before drawing its own title bar: Doc.Plans.Wayland 13),
+# from our own description of that interface (07/12/2026: the same names,
+# requests, events and values as plasma-wayland-protocols' LGPL file, our
+# own text, Apache; the generated code is the same, comments apart:
+# Tools.licence ReadMe); and our own riscos-scroll-v1
 # and riscos-menu-v1 (Doc.Plans.Wayland 14: a toplevel's Wimp scroll bars
 # scroll its main view; a popup menu's title); and Mesa 25.2.8's
 # wayland-drm.xml (src/egl/wayland/wayland-drm; Copyright 2008-2011

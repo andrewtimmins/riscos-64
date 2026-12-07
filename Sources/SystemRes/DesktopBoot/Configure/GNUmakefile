@@ -419,8 +419,8 @@ EXTRA_FilerSetup := $(OBJ)/filerlayout.o $(OBJ)/archfiles.o $(UI_OBJS)
 $(eval $(call page,FilerSetup,filersetup,FilrSetup))
 # Pinboard (c.pinsetup, c.pinlayout), published as !PinSetup in 5.30
 # Pinboard's place on 8.00, with 5.30 Pinboard's own icon, co_pinboard
-# (copied in iconsdone): its list of backdrops has the themes' pictures,
-# and shows the one in use (Andy, 04/12/2026).
+# (copied in iconsdone) and its Sprites (mkicons pin_sprites: the
+# pictures' thumbnails and the colour swatches, Doc.Plans.PinboardPage).
 EXTRA_PinSetup := $(OBJ)/pinlayout.o $(OBJ)/weather.o $(UI_OBJS)
 $(eval $(call page,PinSetup,pinsetup,PinSetup))
 # The Bin (c.binsetup, c.binlayout; Desktop.Filer h.bin), its own page
@@ -506,6 +506,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!FilrSetup/$$s,ff9" $(OUT)/!FilrSetup/ || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!PinSetup/$$s,ff9" $(OUT)/!PinSetup/ || exit 1; done
+	cp $(WORK)/icons/PinSetup/Sprites $(OUT)/!PinSetup/Sprites,ff9
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!SndSetup/$$s,ff9" $(OUT)/!SoundSetup/ || exit 1; done
 	rm -rf $(OUT)/!ArchSetup             # the Archives page, a Filer section since 04/12/2026
