@@ -75,7 +75,8 @@ TASK_OBJS := $(OBJ)/sdk/startloop.o $(OBJ)/sdk/messages.o $(OBJ)/sdk/help.o $(OB
              $(OBJ)/sdk/backdrop.o $(OBJ)/sdk/icons.o $(OBJ)/sdk/buffered.o $(OBJ)/sdk/mouse.o \
              $(OBJ)/sdk/drag.o $(OBJ)/sdk/menu.o $(OBJ)/sdk/menuselect.o $(OBJ)/sdk/tidy.o \
              $(OBJ)/sdk/tail.o $(OBJ)/sdk/bufferi.o $(OBJ)/sdk/desktop.o $(OBJ)/sdk/wallpaper.o \
-             $(OBJ)/sdk/widgets.o $(OBJ)/sdk/look.o $(OBJ)/sdk/weather.o $(OBJ)/sdk/wxcard.o
+             $(OBJ)/sdk/widgets.o $(OBJ)/sdk/look.o $(OBJ)/sdk/weather.o $(OBJ)/sdk/wxcard.o \
+             $(OBJ)/sdk/syscards.o
 
 $(WORK)/PinboardTask: $(TASK_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
