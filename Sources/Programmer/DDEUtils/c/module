@@ -1,0 +1,367 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* DDEUtils: throwback and the long command line, RiscOS-64's own module
+ * giving RISC OS's published DDEUtils interface (PRM 5a; ReadMe).
+ *
+ * The title and SWI chunk are 5.30's, DDEUtils at &42580, because that is
+ * what every compiler and editor calls: Norcroft's cc and objasm, AMU,
+ * GCC's tools, StrongED, Zap and SrcEdit, native or running through the
+ * translator.  Its behaviour was read from RISC OS 5.30's Programmer.
+ * DDEUtils s.ddeutils (Copyright 1999 Pace Micro Technology plc, Apache
+ * License 2.0); none of its code is here, and nothing from the DDE.
+ *
+ * SWIs (chunk &42580):
+ *
+ *   0 Prefix              R0 0: nothing to clear, so nothing done.  A
+ *                         directory: refused (ReadMe: not provided).
+ *   1 SetCLSize           R0 size: a new, empty long command line buffer.
+ *   2 SetCL               R0 the command tail, copied in.
+ *   3 GetCLSize           -> R0 its size, 0 for none.
+ *   4 GetCl               R0 a buffer: the tail copied there and the
+ *                         machine's buffer freed (once only).
+ *   5 ThrowbackRegister   R0 the editor's task handle.
+ *   6 ThrowbackUnRegister R0 the same.
+ *   7 ThrowbackStart
+ *   8 ThrowbackSend       R0 reason (0 processing, 1 error details, 2
+ *                         info details), R2 file, R3 line, R4 severity,
+ *                         R5 the text.
+ *   9 ThrowbackEnd
+ *  10 ReadPrefix          -> R0 0: no task has a prefix here.
+ *  11 FlushCL
+ *
+ * The throwback SWIs need the desktop (Wimp_ReadSysInfo 0) and a
+ * registered task, as on 5.30, and give its errors (&20600 up, hdr.
+ * NewErrors ErrorBase_AcornDDE) otherwise.  The registered task is
+ * forgotten when it closes down (Service_WimpCloseDown), so that the next
+ * editor can register; 5.30 kept a dead task's handle.
+ *
+ * SMP-safe: the registered handle and the command line are behind one
+ * mutex, never held over a Wimp or filing SWI or a copy into the caller's
+ * memory. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "modlog.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "DDEUtilsHdr.h"
+#include "throwback.h"
+
+const void *Resources(void);
+unsigned ddeutils_self_test(bool via_kernel);
+
+/* 5.30 s.ddeutils: the errors from ErrorBase_AcornDDE, in its order. */
+#define ERROR_BASE      0x20600
+#define ERR_UNKNOWN     (ERROR_BASE + 0)
+#define ERR_NOCLI       (ERROR_BASE + 1)
+#define ERR_NODESKTOP   (ERROR_BASE + 2)
+#define ERR_NOTASK      (ERROR_BASE + 3)
+#define ERR_ALREADY     (ERROR_BASE + 4)
+#define ERR_NOTREG      (ERROR_BASE + 5)
+#define ERR_TOOSHORT    (ERROR_BASE + 6)
+#define ERR_BADSWI      0x1E6                    /* ErrorNumber_ModuleBadSWI */
+
+#define FSControl_CanonicalisePath 37
+#define Wimp_EUserMessage          17
+#define NAME_MAX_BYTES             1024          /* 5.30's FilenameLength */
+
+static messages_t messages = MESSAGES_INIT("Resources:$.Resources.DDEUtils.Messages");
+
+static mtx_t    lock;
+static uint32_t receiver;                        /* 0: none registered */
+static tb_cl_t  cl;
+
+static _kernel_oserror *err(int number, const char *token_default)
+{
+  return messages_error(&messages, number, token_default, NULL, NULL);
+}
+
+static _kernel_oserror *no_memory(void)
+{
+  return messages_error(&messages, 0x101, "NoMem:Not enough memory", NULL, NULL);
+}
+
+/* checkactivetasks: throwback is the desktop's. */
+static _kernel_oserror *in_desktop(void)
+{
+  long tasks = 0;
+
+  if (_swix(Wimp_ReadSysInfo, _IN(0) | _OUT(0), 0L, &tasks) != NULL || tasks == 0)
+    return err(ERR_NODESKTOP, "NoDesktop:Throwback not available outside the desktop");
+  return NULL;
+}
+
+static uint32_t registered(void)
+{
+  uint32_t r;
+
+  mtx_lock(&lock);
+  r = receiver;
+  mtx_unlock(&lock);
+  return r;
+}
+
+/* The module's sink: the message to the registered task. */
+static const void *to_receiver(void *context, const uint32_t *block)
+{
+  uint32_t copy[TB_MAX_MESSAGE / 4];
+
+  memcpy(copy, block, sizeof copy);
+  return _swix(Wimp_SendMessage, _INR(0, 2), (long)Wimp_EUserMessage, copy,
+               (long)*(const uint32_t *)context);
+}
+
+/* The file's name as the editor will open it: canonical, so a name
+ * relative to the CSD a compiler ran in still finds the file (5.30 added
+ * the task's prefix here; here there is none to add).  As given if it
+ * cannot be. */
+static const char *canonical(const char *name, char *out, size_t size)
+{
+  long spare = 0;
+
+  if (name == NULL)
+    return NULL;
+  if (_swix(OS_FSControl, _INR(0, 5) | _OUT(5), (long)FSControl_CanonicalisePath, name, out,
+            0L, 0L, (long)size, &spare) != NULL || spare < 0)
+    return name;
+  return out;
+}
+
+static _kernel_oserror *throwback(int number, _kernel_swi_regs *r)
+{
+  _kernel_oserror *e;
+  uint32_t         task;
+
+  if ((e = in_desktop()) != NULL)
+    return e;
+  if ((task = registered()) == 0)
+    return err(ERR_NOTASK, "NoTask:No task registered for throwback");
+  switch (number) {
+  case DDEUtils_ThrowbackStart - DDEUtils_00:
+    return (_kernel_oserror *)tb_start(to_receiver, &task);
+  case DDEUtils_ThrowbackEnd - DDEUtils_00:
+    return (_kernel_oserror *)tb_end(to_receiver, &task);
+  default: {
+    char *name = malloc(NAME_MAX_BYTES);
+    bool  bad = false;
+
+    if (name == NULL)
+      return no_memory();
+    e = (_kernel_oserror *)tb_send(to_receiver, &task, (uint32_t)r->r[0],
+                                   canonical((const char *)(uintptr_t)r->r[2], name,
+                                             NAME_MAX_BYTES),
+                                   (uint32_t)r->r[3], (uint32_t)r->r[4],
+                                   (const char *)(uintptr_t)r->r[5], &bad);
+    free(name);
+    if (bad)
+      return err(ERR_UNKNOWN, "BadReason:Unknown DDEUtils_ThrowbackSend reason");
+    return e;
+  }
+  }
+}
+
+static _kernel_oserror *from_cl(tb_cl_result_t result)
+{
+  switch (result) {
+  case CL_OK:       return NULL;
+  case CL_NOMEM:    return no_memory();
+  case CL_NOBUFFER: return err(ERR_NOCLI, "NoCLI:CLI buffer not set");
+  default:          return err(ERR_TOOSHORT, "TooShort:CLI buffer too short");
+  }
+}
+
+_kernel_oserror *ddeutils_swi(int number, _kernel_swi_regs *r, void *pw)
+{
+  _kernel_oserror *e = NULL;
+  (void)pw;
+
+  switch (number) {
+  case DDEUtils_Prefix - DDEUtils_00:
+    if (r->r[0] == 0 || *(const char *)(uintptr_t)r->r[0] < ' ')
+      return NULL;
+    return err(ERR_UNKNOWN, "NoPrefix:DDEUtils_Prefix (a directory for each task) is not "
+                            "provided by this DDEUtils");
+
+  case DDEUtils_ReadPrefix - DDEUtils_00:
+    r->r[0] = 0;
+    return NULL;
+
+  case DDEUtils_SetCLSize - DDEUtils_00:
+    mtx_lock(&lock);
+    e = from_cl(tb_cl_set_size(&cl, (size_t)(uint32_t)r->r[0]));
+    mtx_unlock(&lock);
+    return e;
+
+  case DDEUtils_SetCL - DDEUtils_00: {
+    /* Copied from the caller's memory first, outside the lock. */
+    const char *from = (const char *)(uintptr_t)r->r[0];
+    size_t      n = 0;
+    char       *copy;
+
+    while ((unsigned char)from[n] >= ' ')
+      n++;
+    if ((copy = malloc(n + 1)) == NULL)
+      return no_memory();
+    memcpy(copy, from, n);
+    copy[n] = 0;
+    mtx_lock(&lock);
+    e = from_cl(tb_cl_set(&cl, copy));
+    mtx_unlock(&lock);
+    free(copy);
+    return e;
+  }
+
+  case DDEUtils_GetCLSize - DDEUtils_00:
+    mtx_lock(&lock);
+    r->r[0] = (long)cl.size;
+    mtx_unlock(&lock);
+    return NULL;
+
+  case DDEUtils_GetCl - DDEUtils_00: {
+    char *taken;
+
+    mtx_lock(&lock);
+    taken = tb_cl_take(&cl);
+    mtx_unlock(&lock);
+    tb_cl_copy_out(taken, (char *)(uintptr_t)r->r[0]);
+    return NULL;
+  }
+
+  case DDEUtils_FlushCL - DDEUtils_00:
+    mtx_lock(&lock);
+    tb_cl_flush(&cl);
+    mtx_unlock(&lock);
+    return NULL;
+
+  case DDEUtils_ThrowbackRegister - DDEUtils_00:
+    if ((e = in_desktop()) != NULL)
+      return e;
+    mtx_lock(&lock);
+    if (receiver != 0)
+      e = err(ERR_ALREADY, "Already:Another task is registered for throwback");
+    else
+      receiver = (uint32_t)r->r[0];
+    mtx_unlock(&lock);
+    return e;
+
+  case DDEUtils_ThrowbackUnRegister - DDEUtils_00:
+    if ((e = in_desktop()) != NULL)
+      return e;
+    mtx_lock(&lock);
+    if (receiver != 0 && receiver == (uint32_t)r->r[0])
+      receiver = 0;
+    else
+      e = err(ERR_NOTREG, "NotReg:Task not registered for throwback");
+    mtx_unlock(&lock);
+    return e;
+
+  case DDEUtils_ThrowbackStart - DDEUtils_00:
+  case DDEUtils_ThrowbackSend - DDEUtils_00:
+  case DDEUtils_ThrowbackEnd - DDEUtils_00:
+    return throwback(number, r);
+
+  default:
+    return err(ERR_BADSWI, "BadSWI:SWI value out of range for module DDEUtils");
+  }
+}
+
+_kernel_oserror *ddeutils_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  char line[80];
+  (void)argc;
+  (void)pw;
+
+  switch (cmd_no) {
+  case CMD_Prefix:
+    while (*args == ' ')
+      args++;
+    if ((unsigned char)*args < ' ')
+      return NULL;                              /* "back to the default": it is */
+    return err(ERR_UNKNOWN, "NoPrefix:DDEUtils_Prefix (a directory for each task) is not "
+                            "provided by this DDEUtils");
+  case CMD_ThrowbackTest:
+    snprintf(line, sizeof line, "DDEUtils self-test: %u failed", ddeutils_self_test(true));
+    modlog_say(line);
+    return NULL;
+  }
+  return NULL;
+}
+
+void ddeutils_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service_number, r, Resources());
+  /* A task closing down (R0 0, R2 its handle): if it was the throwback
+   * editor, nobody is now. */
+  if (service_number == Service_WimpCloseDown && r->r[0] == 0) {
+    bool gone = false;
+
+    mtx_lock(&lock);
+    if (receiver != 0 && receiver == (uint32_t)r->r[2]) {
+      receiver = 0;
+      gone = true;
+    }
+    mtx_unlock(&lock);
+    if (gone) {
+      char line[80];
+
+      snprintf(line, sizeof line, "DDEUtils: throwback task &%08X closed down; none registered",
+               (unsigned)(uint32_t)r->r[2]);
+      modlog_say(line);
+    }
+  }
+}
+
+_kernel_oserror *ddeutils_init(const char *tail, int podule, void *pw)
+{
+  char line[80];
+  (void)tail;
+  (void)podule;
+  (void)pw;
+
+  if (mtx_init(&lock, mtx_plain) != thrd_success)
+    return no_memory();
+  resourcefiles_register(Resources());
+  snprintf(line, sizeof line, "DDEUtils: started; self-test: %u failed", ddeutils_self_test(false));
+  modlog_say(line);
+  return NULL;
+}
+
+_kernel_oserror *ddeutils_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  mtx_lock(&lock);
+  tb_cl_flush(&cl);
+  receiver = 0;
+  mtx_unlock(&lock);
+  mtx_destroy(&lock);
+  messages_close(&messages);
+  resourcefiles_deregister(Resources());
+  return NULL;
+}

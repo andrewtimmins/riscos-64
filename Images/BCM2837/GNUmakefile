@@ -110,6 +110,8 @@ LINUXSS  := ../../Sources/Linux/LinuxSubsystem
 WINSS    := ../../Sources/Windows/WindowsSubsystem
 # Keyring: each account's saved passwords (Doc.Plans.Keyring).
 KEYRING  := ../../Sources/Programmer/Keyring
+# DDEUtils: throwback and the long command line (Sources.Programmer.DDEUtils ReadMe).
+DDEUTILS := ../../Sources/Programmer/DDEUtils
 # SpellCheck: the desktop's spell checking (Doc.Plans.SpellCheck).
 SPELL    := ../../Sources/Desktop/SpellCheck
 VDU      := ../../Sources/Video/Render/VDU
@@ -284,7 +286,7 @@ CLOUDFS   := ../../Sources/Networking/CloudFS
 MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
-            $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SCHEDULER)/$(WORK)/Scheduler $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem $(KEYRING)/$(WORK)/Keyring $(SPELL)/$(WORK)/SpellCheck \
+            $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SCHEDULER)/$(WORK)/Scheduler $(SQUASH)/$(WORK)/Squash $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem $(KEYRING)/$(WORK)/Keyring $(DDEUTILS)/$(WORK)/DDEUtils $(SPELL)/$(WORK)/SpellCheck \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(BCMVIDEO)/$(WORK)/BCMVideo $(VIDEOCORE)/$(WORK)/VideoCore \
             $(PCI)/$(WORK)/PCI $(VCHIQ)/$(WORK)/VCHIQ $(V3D)/$(WORK)/V3D $(VDEC)/work-bcm2837/VideoDecode $(VENC)/work-bcm2837/VideoEncode $(SOUNDMODS) \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
@@ -328,6 +330,7 @@ components:
 	@$(MAKE) -s -C $(LINUXSS)
 	@$(MAKE) -s -C $(WINSS)
 	@$(MAKE) -s -C $(KEYRING)
+	@$(MAKE) -s -C $(DDEUTILS)
 	@$(MAKE) -s -C $(SPELL)
 	@$(MAKE) -s -C $(VDU)
 	@$(MAKE) -s -C $(SPREXTEND)
