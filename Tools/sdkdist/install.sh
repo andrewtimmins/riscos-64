@@ -13,12 +13,12 @@ set -e
 sdk=$(cd "$(dirname "$0")" && pwd)
 bindir=${1:-$HOME/.local/bin}
 
-"$sdk/bin/riscos64-cc" --version >/dev/null 2>&1 || {
-  echo "install.sh: $sdk/bin/riscos64-cc does not run here (the SDK is for Linux x86-64)" >&2
+"$sdk/Bin/riscos64-cc" --version >/dev/null 2>&1 || {
+  echo "install.sh: $sdk/Bin/riscos64-cc does not run here (the SDK is for Linux x86-64)" >&2
   exit 1
 }
 mkdir -p "$bindir"
-for f in "$sdk"/bin/riscos64-* "$sdk"/bin/cmhg "$sdk"/bin/resgen "$sdk"/bin/modlink "$sdk"/bin/swigen; do
+for f in "$sdk"/Bin/riscos64-*; do
   ln -sf "$f" "$bindir/$(basename "$f")"
 done
 echo "The RiscOS-64 SDK is in $sdk; its commands are linked into $bindir."

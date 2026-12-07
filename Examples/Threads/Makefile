@@ -1,4 +1,4 @@
-# Primes: a thread computing while the window stays live (Doc.SDK.5-Threads).
+# Primes: a thread computing while the window stays live (Docs.05-Threads).
 #
 #   make          builds !Primes/!RunImage
 

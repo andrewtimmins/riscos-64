@@ -1,4 +1,4 @@
-# Notes: a desktop application (Doc.SDK.4-Desktop).
+# Notes: a desktop application (Docs.04-Desktop).
 #
 #   make          builds !Notes/!RunImage
 

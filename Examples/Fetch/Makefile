@@ -1,4 +1,4 @@
-# fetch: a page over HTTPS through AcornSSL (Doc.SDK.8-Networking).
+# fetch: a page over HTTPS through AcornSSL (Docs.08-Networking).
 #
 #   make          builds fetch
 

@@ -1,4 +1,4 @@
-# TypeInfo: file types and the Filer's drags (Doc.SDK.6-Files).
+# TypeInfo: file types and the Filer's drags (Docs.06-Files).
 #
 #   make          builds !TypeInfo/!RunImage
 

@@ -1,4 +1,4 @@
-# wc: a POSIX program, unchanged (Doc.SDK.11-Porting).
+# wc: a POSIX program, unchanged (Docs.11-Porting).
 # Nothing in c/wc knows it is on RiscOS-64: the C library gives it
 # getopt, stdio and POSIX file names.
 

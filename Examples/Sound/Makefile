@@ -1,4 +1,4 @@
-# tune: playing sound through SoundStream (Doc.SDK.9-Sound).
+# tune: playing sound through SoundStream (Docs.09-Sound).
 #
 #   make          builds tune
 

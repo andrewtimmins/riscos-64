@@ -1,4 +1,4 @@
-# Hello: the smallest program (Doc.SDK.1-GettingStarted).
+# Hello: the smallest program (Docs.01-GettingStarted).
 #
 #   make          on RiscOS-64 (after !SDKSetup), or on Linux with
 #                 RISCOS64_SDK set (or riscos64-make)

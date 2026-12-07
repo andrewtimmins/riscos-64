@@ -1,4 +1,4 @@
-# Shapes: sprites, Draw paths and outline fonts in a window (Doc.SDK.7-Graphics).
+# Shapes: sprites, Draw paths and outline fonts in a window (Docs.07-Graphics).
 #
 #   make          builds !Shapes/!RunImage
 
