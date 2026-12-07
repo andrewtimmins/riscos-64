@@ -713,10 +713,21 @@ static void pinboard(void)
           strstr(wid, "Weather 0 -1 -1\n") != NULL);
     c.modern = true;
     pp_widgets_read(wid, &c);
-    CHECK(c.widget[0] && !c.widget[4]);
+    CHECK(c.widget[0] && !c.widget[6]);
     c.modern = false;
     pp_widgets_read(wid, &c);
-    CHECK(!c.widget[0] && c.widget[4]);
+    CHECK(!c.widget[0] && c.widget[6]);
+    /* The one Battery and network card ("Status", until 07/12/2026) is
+     * the Battery, System and Network cards, the battery where it was. */
+    memset(&c, 0, sizeof c);
+    c.modern = true;
+    pp_widgets_read("[Modern]\nClock 1 -1 -1\nStatus 1 300 400\nNotes 0 -1 -1\n", &c);
+    CHECK(c.widget[0] && c.widget[2] && c.widget[3] && c.widget[4] && !c.widget[6]);
+    pp_widgets_file("[Modern]\nClock 1 -1 -1\nStatus 1 300 400\nNotes 0 -1 -1\n", &c, wid, sizeof wid);
+    CHECK(strstr(wid, "Battery 1 300 400\n") != NULL && strstr(wid, "System 1 -1 -1\n") != NULL &&
+          strstr(wid, "Network 1 -1 -1\n") != NULL && strstr(wid, "Status") == NULL);
+    pp_widgets_read("[Modern]\nStatus 1 300 400\nBattery 0 -1 -1\n", &c);
+    CHECK(!c.widget[2] && !c.widget[3]);
     {
       uint32_t rgb = 0;
       char     t[16];
