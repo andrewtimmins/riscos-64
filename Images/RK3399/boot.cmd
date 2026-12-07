@@ -19,7 +19,9 @@ if load ${devtype} ${devnum}:${distro_bootpart} ${scriptaddr} riscos.txt; then e
 # ${rtry} once; it is cleared first, so the next reset boots ${rimage}.
 # The saved configuration bytes, for the HAL before any disc is read
 # (HAL_RK3399 h.cmos, CMOS_UBOOT_ADDRESS): the boot screen's look.
-load ${devtype} ${devnum}:${distro_bootpart} 0x0207e000 CMOS || echo "RiscOS-64: no CMOS file"
+# FatFS keeps it as "CMOS,FF2" (FatFS c.name: a type the name does not
+# give is written on the end), as mkcard does; plain "CMOS" if it is not.
+load ${devtype} ${devnum}:${distro_bootpart} 0x0207e000 CMOS,FF2 || load ${devtype} ${devnum}:${distro_bootpart} 0x0207e000 CMOS || echo "RiscOS-64: no CMOS file"
 if itest *0xff320304 == 0x54525942; then mw.l 0xff320304 0; echo "RiscOS-64: TryBoot: ${rtry}, once"; setenv rimage ${rtry}; setenv rbootargs "${rbootargs} tryboot"; fi
 # Which device this booted from, for SDCard to add it first (its $.!Boot is
 # then the boot disc): U-Boot's mmc 0 is the eMMC, mmc 1 the SD slot.
