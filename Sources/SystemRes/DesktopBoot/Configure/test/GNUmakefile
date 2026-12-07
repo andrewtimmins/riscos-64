@@ -41,6 +41,7 @@ all: work/screentest work/nettest work/netshots work/pageshots work/mousetest wo
 	@mkdir -p work/plsprites
 	python3 ../../../../Networking/PhoneLink/App/mkapp work/plsprites/Templates work/plsprites/Sprites \
 	        work/plsprites/preview.png work/plsprites > /dev/null
+	python3 -I ../mkicons --pin-png work/plsprites
 	SPRITES=work/plsprites python3 -I netrender work/shots
 	python3 -I ../mkres work/res > /dev/null
 	python3 -I tplrender work/res/BoardSetup/Templates work/shots boardtexts
@@ -113,8 +114,8 @@ work/inc/uipage.h: ../h/uipage
 # out here by pageshots and drawn with netrender: Scheduled jobs (c.
 # joblayout, with the Scheduler's rules, c.when).
 SCHEDULER := ../../../../Programmer/Scheduler
-PAGE_HEADERS := work/inc/weather.h work/inc/uipage.h work/inc/qpage.h work/inc/prntpage.h work/inc/printspool.h work/inc/jobpage.h work/inc/when.h work/inc/firepage.h work/inc/inetstat.h work/inc/deskpage.h work/inc/filerpage.h work/inc/archfiles.h work/inc/pinpage.h work/inc/themepage.h work/inc/themefiles.h work/inc/sndpage.h work/inc/binpage.h work/inc/phonepage.h work/inc/devpage.h work/inc/castpage.h
-PAGE_SOURCES := ../c/uikit ../c/prntlayout ../../../../Desktop/Printers/c/qlayout ../c/joblayout $(SCHEDULER)/c/when ../c/firelayout ../c/desklayout ../c/filerlayout ../c/archfiles ../c/pinlayout ../../../../Desktop/Pinboard/c/weather ../c/themelayout ../c/themefiles ../c/sndlayout ../c/binlayout ../c/phonelayout ../../../../Networking/PhoneLink/App/c/devlayout ../c/castlayout
+PAGE_HEADERS := work/inc/weather.h work/inc/uipage.h work/inc/qpage.h work/inc/prntpage.h work/inc/printspool.h work/inc/jobpage.h work/inc/when.h work/inc/firepage.h work/inc/inetstat.h work/inc/deskpage.h work/inc/filerpage.h work/inc/archfiles.h work/inc/pinpage.h work/inc/themepage.h work/inc/themefiles.h work/inc/sndpage.h work/inc/binpage.h work/inc/phonepage.h work/inc/devpage.h work/inc/castpage.h work/inc/barpage.h
+PAGE_SOURCES := ../c/uikit ../c/prntlayout ../../../../Desktop/Printers/c/qlayout ../c/joblayout $(SCHEDULER)/c/when ../c/firelayout ../c/desklayout ../c/filerlayout ../c/archfiles ../c/pinlayout ../../../../Desktop/Pinboard/c/weather ../c/themelayout ../c/themefiles ../c/sndlayout ../c/binlayout ../c/phonelayout ../../../../Networking/PhoneLink/App/c/devlayout ../c/castlayout ../c/barlayout
 
 work/inc/pinpage.h: ../h/pinpage
 	@mkdir -p work/inc
@@ -134,6 +135,10 @@ work/inc/phonepage.h: ../h/phonepage
 	cp $< $@
 
 work/inc/castpage.h: ../h/castpage
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/barpage.h: ../h/barpage
 	@mkdir -p work/inc
 	cp $< $@
 

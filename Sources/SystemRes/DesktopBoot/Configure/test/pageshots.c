@@ -35,6 +35,7 @@
 #include "binpage.h"
 #include "phonepage.h"
 #include "castpage.h"
+#include "barpage.h"
 #include "devpage.h"
 #include "themepage.h"
 #include "sndpage.h"
@@ -631,7 +632,22 @@ static void pinboard(void)
   snprintf(m.theme_leaf[2], 32, "Modern.Pastel");
   snprintf(m.theme_name[2], 48, "Modern (light): Pastel");
   m.nthemes = 3;
+  /* Then the rest of Themes.Modern and Themes.ModernDark (Desktop Boot
+   * Themes: eight each), as c.pinsetup finds them. */
+  {
+    static const char *const more[] = { "Aurora", "Contour", "Dunes", "Horizon", "Petals", "Prism" };
+
+    snprintf(m.theme_leaf[m.nthemes++], 32, "ModernDark.Pastel");
+    for (int i = 0; i < 6; i++) {
+      snprintf(m.theme_leaf[m.nthemes++], 32, "Modern.%s", more[i]);
+      snprintf(m.theme_leaf[m.nthemes++], 32, "ModernDark.%s", more[i]);
+    }
+  }
   m.ntiles = 7;
+  pp_pictures(&m);
+  CHECK(m.npics == 8 && strcmp(m.pic_name[0], "Waves") == 0 && m.pic_light[1] && m.pic_dark[1]);
+  snprintf(m.theme_picture, sizeof m.theme_picture, "Backdrop");
+  m.displays = 1;
   pp_defaults(&s);
   pp_read(pinsetup, &s, m.theme_leaf, m.nthemes);
   CHECK(s.kind == PK_TILE && s.index == 1 && !s.lighter && s.colour == 0x77777700u && s.text == 0xffffff00u);
@@ -646,7 +662,7 @@ static void pinboard(void)
                      m.nthemes));
   CHECK(s.kind == PK_THEME && s.index == 2 && pp_row_of(&m, &s) == 2);
   pp_read("Backdrop -T BootResources:Configure.Textures.T4L\n", &s, m.theme_leaf, m.nthemes);
-  CHECK(s.kind == PK_TILE && s.index == 4 && s.lighter && pp_row_of(&m, &s) == 3 + 3);
+  CHECK(s.kind == PK_TILE && s.index == 4 && s.lighter && pp_row_of(&m, &s) == m.nthemes + 3);
   pp_read("Backdrop -C ADFS::HardDisc.$.Home.andy.Pictures.Hills -Colour &00000000\n", &s, m.theme_leaf,
           m.nthemes);
   CHECK(s.kind == PK_OWN && s.fit == PF_CENTRE && strcmp(s.own, "ADFS::HardDisc.$.Home.andy.Pictures.Hills") == 0);
@@ -663,15 +679,63 @@ static void pinboard(void)
   pp_read(pinsetup, &m.now, m.theme_leaf, m.nthemes);
   (void)pp_read_wall(wall, &m.now, m.theme_leaf, m.nthemes);
   m.page = m.now;
-  shot("pinboard-backdrop", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
-  CHECK(showed("Modern (light)") && showed("Modern (dark)") && showed("In use") && showed("Texture 7"));
-  m.page.kind = PK_TILE;
-  m.page.index = 3;
-  shot("pinboard-texture", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
-  CHECK(showed("Changes are used when you click Set."));
+  /* The Background section (Doc.Plans.PinboardPage): the Pi's files,
+   * Classic's texture 1 under the Modern theme's picture. */
+  m.page.modern = m.now.modern = true;
+  pp_desk_defaults(&m.now, true);
+  m.page = m.now;
+  {
+    int kind = -1, which = -1;
+
+    CHECK(pp_bg_mode(&m.page) == PB_PICTURE && pp_tile_of(&m, &m.page, &kind, &which) && kind == PT_THEME &&
+          which == 0);
+    pp_choose_tile(&m, &m.page, PT_THEME, 4);                 /* Dunes: the pair */
+    CHECK(m.page.wall == PW_PAIR && strcmp(m.page.light, PP_THEME_DIR "Modern.Dunes") == 0 &&
+          strcmp(m.page.dark, PP_THEME_DIR "ModernDark.Dunes") == 0 && m.page.kind == PK_THEME);
+    CHECK(pp_tile_of(&m, &m.page, &kind, &which) && kind == PT_THEME && which == 4);
+    pp_commands(&m.page, &m, text, sizeof text);
+    CHECK(strstr(text, "Backdrop -S " PP_THEME_DIR "Modern.Dunes ") != NULL);
+    shot("pinboard-background", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+    CHECK(showed("Dunes") && showed("Waves") && showed("Texture 7") && showed("Add picture..."));
+    pp_choose_tile(&m, &m.page, PT_TEXTURE, 3);
+    CHECK(m.page.wall == PW_BACKDROP && m.page.kind == PK_TILE && m.page.index == 3);
+    m.page.wfit = PF_SCALE;
+    shot("pinboard-texture", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+    CHECK(showed("Changes are used when you click Set."));
+    CHECK(showed("Tiled") && !showed("Scaled"));          /* a texture always tiles */
+    snprintf(m.page.own, sizeof m.page.own, "ADFS::SD.$.Home.andy.Pictures.Hills");
+    pp_choose_tile(&m, &m.page, PT_OWN, 0);
+    snprintf(m.page.dark, sizeof m.page.dark, "ADFS::SD.$.Home.andy.Pictures.HillsNight");
+    CHECK(m.page.wall == PW_PAIR && pp_tile_of(&m, &m.page, &kind, &which) && kind == PT_OWN);
+    shot("pinboard-own-picture", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+    CHECK(showed("Hills") && showed("In dark mode"));
+    pp_choose_mode(&m, &m.page, PB_COLOUR);
+    pp_choose_colour(&m.page, PC_FILL, 0x6B4A3B00u);
+    CHECK(pp_bg_mode(&m.page) == PB_COLOUR && m.page.colour == 0x6B4A3B00u);
+    shot("pinboard-colour", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+    pp_choose_colour(&m.page, PC_FILL, 0x40206000u);          /* none of the presets: the custom swatch */
+    shot("pinboard-colour-custom", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+    pp_choose_mode(&m, &m.page, PB_GRADIENT);
+    pp_choose_colour(&m.page, PC_FILL, 0x6B4A3B00u);
+    shot("pinboard-gradient", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+    pp_choose_mode(&m, &m.page, PB_SLIDES);
+    snprintf(m.page.slides, sizeof m.page.slides, "ADFS::SD.$.Home.andy.Pictures.Holiday");
+    shot("pinboard-slideshow", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+    CHECK(showed("Holiday") && showed("30 minutes"));
+    pp_choose_mode(&m, &m.page, PB_PICTURE);
+    CHECK(pp_bg_mode(&m.page) == PB_PICTURE && pp_tile_of(&m, &m.page, &kind, &which) && kind == PT_OWN);
+    /* Classic: 5.30's texture 1, its own section of the desktop's file. */
+    m.page = m.now;
+    m.page.modern = false;
+    pp_desk_defaults(&m.page, false);
+    pp_read(pinsetup, &m.page, m.theme_leaf, m.nthemes);
+    CHECK(pp_tile_of(&m, &m.page, &kind, &which) && kind == PT_TEXTURE && which == 1);
+    shot("pinboard-background-classic", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
+    m.page = m.now;
+  }
   m.section = PP_SEC_ICONS;
   shot("pinboard-icons", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
-  CHECK(showed("The bottom right corner"));
+  CHECK(showed("The bottom right corner") && showed("Colour of icons' names"));
   m.editing = true;
   shot("pinboard-own", PP_DWIDTH, NULL, pp_dialogue_v, &m);
   m.editing = false;
@@ -739,9 +803,6 @@ static void pinboard(void)
     }
     m.page = d;
     m.now = d;
-    m.section = PP_SEC_WALLPAPER;
-    shot("pinboard-wallpaper", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
-    CHECK(showed("A picture (light and dark pair)") && showed("Dark picture"));
     m.section = PP_SEC_DESKTOP;
     shot("pinboard-desktop", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
     CHECK(showed("Show the files in my Desktop folder") && showed("Keep them arranged"));
@@ -987,6 +1048,99 @@ static void casting(void)
   CHECK(!showed("..."));
 }
 
+/* --- Icon bar (c.barlayout) --------------------------------------------------- */
+
+static void ib_toolbar_v(const void *m) { ib_toolbar(m); }
+static int  ib_layout_v(const void *m) { return ib_layout(m); }
+
+static void add_icon(ib_model_t *m, const char *name, const char *task, const char *sprite, unsigned side,
+                     bool hidden)
+{
+  ib_icon_t *i = &m->icons[m->nicons++];
+
+  snprintf(i->name, sizeof i->name, "%s", name);
+  snprintf(i->task, sizeof i->task, "%s", task);
+  snprintf(i->sprite, sizeof i->sprite, "%s", sprite);
+  i->side = side;
+  i->hidden = hidden;
+}
+
+static void iconbar(void)
+{
+  static ib_model_t m;
+  ib_settings_t     s, r;
+  char              line[300];
+  bool              cards = ui_cards();
+
+  load_messages("IconBarSetup");
+  memset(&m, 0, sizeof m);
+  ib_defaults(&s);
+  CHECK(s.panel && s.size == IB_MEDIUM && !s.fit && s.frosted && s.names && !s.autohide && s.clock && s.status);
+  CHECK(s.autofront && s.front_tenths == 5 && s.cover && !s.flipped && ib_speeds[s.speed] == 200 &&
+        ib_speeds[s.accel] == 100);
+  /* the stored line, and back */
+  ib_line(&s, line, sizeof line);
+  CHECK(strcmp(line, "WimpIconBar -Panel -Size Medium -Wide -Frosted -Names -NoAutoHide "
+                     "-Clock -NoSeconds -NoDate -Status") == 0);
+  memset(&r, 0, sizeof r);
+  r.autofront = s.autofront, r.front_tenths = s.front_tenths, r.cover = s.cover, r.speed = s.speed,
+  r.accel = s.accel;
+  CHECK(ib_parse(&r, line) && !ib_changed(&r, &s));
+  s.panel = false, s.size = IB_LARGE, s.fit = true, s.autohide = true, s.date = true, s.seconds = true;
+  ib_line(&s, line, sizeof line);
+  r = s;
+  ib_defaults(&r);
+  CHECK(ib_parse(&r, line) && !ib_changed(&r, &s));
+  CHECK(!ib_parse(&r, "WimpIconBar -Hide \"Edit\" \"!edit\"") && !ib_parse(&r, "WimpTheme -Modern"));
+  add_icon(&m, "SD card", "SDFS", "sdfs", IB_DEVICE, false);
+  ib_hide_line(&m.icons[0], line, sizeof line);
+  CHECK(strcmp(line, "WimpIconBar -Hide \"SDFS\" \"sdfs\"") == 0);
+
+  ib_defaults(&m.now);
+  m.page = m.now;
+  CHECK(!ib_changed(&m.now, &m.page));
+  m.selected = 4;
+  add_icon(&m, "RAM disc", "RAMFS", "ramfs", IB_DEVICE, false);
+  add_icon(&m, "Printers", "Printers", "!printers", IB_DEVICE, true);
+  add_icon(&m, "Edit", "Edit", "!edit", IB_APP, false);
+  add_icon(&m, "Display Manager", "Display Manager", "monitor", IB_APP, true);
+  add_icon(&m, "Paint", "Paint", "!paint", IB_APP, false);
+  add_icon(&m, "Free memory", "MemNow", "", IB_APP, false);
+  add_icon(&m, "Task manager", "Task Manager", "switcher", IB_APP, false);
+  add_icon(&m, "Wi-Fi", "WiFi", "wifi", IB_STATUS, false);
+  add_icon(&m, "Bluetooth", "Bluetooth", "bluetooth", IB_STATUS, false);
+  add_icon(&m, "Battery", "Battery", "battery", IB_STATUS, false);
+  add_icon(&m, "Notifications", "Notify", "notify", IB_STATUS, false);
+  m.page.autofront = true;
+  m.page.flipped = false;
+  shot(cards ? "iconbar-bar-modern" : "iconbar-bar-classic", IB_WIDTH, ib_toolbar_v, ib_layout_v, &m);
+  CHECK(showed("Showing and hiding") && showed("Bring it to the front") && !showed("Show it on") &&
+        showed("Applications on the left"));
+  if (cards)
+    CHECK(showed("Floating panel") && showed("Frosted glass") && showed("Just its icons, centred"));
+  else
+    CHECK(!showed("Floating panel") && showed("Scroll speed") && showed("200"));
+  CHECK(!showed("..."));
+  m.section = IB_SEC_ICONS;
+  shot(cards ? "iconbar-icons-modern" : "iconbar-icons-classic", IB_WIDTH, ib_toolbar_v, ib_layout_v, &m);
+  CHECK(showed("Display Manager") && showed("Under >>") && showed("Show all") && showed("Status area"));
+  CHECK(!showed("..."));
+  m.section = IB_SEC_CLOCK;
+  m.page.date = true;
+  shot(cards ? "iconbar-clock-modern" : "iconbar-clock-classic", IB_WIDTH, ib_toolbar_v, ib_layout_v, &m);
+  CHECK(showed("Show the time") && showed("Show the date") && showed("Click Set"));
+  CHECK(!showed("..."));
+  /* the strip chosen in Modern: scrolling comes back, length shaded */
+  m.section = IB_SEC_BAR;
+  m.page.panel = false;
+  shot(NULL, IB_WIDTH, ib_toolbar_v, ib_layout_v, &m);
+  CHECK(showed("Scroll speed"));
+  /* the strip has no clock or status area: the section says so */
+  m.section = IB_SEC_CLOCK;
+  shot(NULL, IB_WIDTH, ib_toolbar_v, ib_layout_v, &m);
+  CHECK(showed("Show the time") && showed("have neither"));
+}
+
 /* --- Theme ---------------------------------------------------------------------- */
 
 static int tp_layout_v(const void *m) { return tp_layout(m); }
@@ -1010,17 +1164,19 @@ static void theme(void)
   snprintf(m.page.picture, sizeof m.page.picture, "Pastel");
   shot("theme-modern", TP_WIDTH, NULL, tp_layout_v, &m);
   CHECK(showed("Dark") && showed("Auto") && showed("Title bar buttons") && showed("RISC OS (both sides)") &&
-        showed("Translucent menus and icon bar") && showed("Pastel"));
+        showed("Translucent menus") && !showed("and icon bar") && showed("Choose on the Pinboard page..."));
   /* Doc.Plans.Accent: the accessibility group */
   CHECK(showed("Accessibility") && showed("High contrast") && showed("Text size") && showed("Larger"));
   m.page.dark = true;
   m.page.arrows = true;
   m.page.buttons = THEME_BUTTONS_RIGHT;
   shot("theme-dark", TP_WIDTH, NULL, tp_layout_v, &m);
-  CHECK(showed("Pastel") && showed("All on the right"));
+  CHECK(showed("Choose on the Pinboard page...") && showed("All on the right"));
   snprintf(m.page.picture, sizeof m.page.picture, "ADFS::HardDisc.$.Pictures.Dune");
+  /* The wallpaper is the Pinboard page's (Doc.Plans.PinboardPage D1):
+   * whatever this page's picture, the row opens that page. */
   shot("theme-own-picture", TP_WIDTH, NULL, tp_layout_v, &m);
-  CHECK(showed("Dune"));
+  CHECK(showed("Choose on the Pinboard page...") && !showed("Dune"));
   snprintf(m.ed_path, sizeof m.ed_path, "ADFS::HardDisc.$.Pictures.Dune");
   shot("theme-picture-dialogue", TP_DWIDTH, NULL, tp_dialogue_v, &m);
   CHECK(showed("drag a sprite or JPEG"));
@@ -1446,6 +1602,7 @@ int main(void)
   phone();
   phonelink();
   casting();
+  iconbar();
   filer();
   desktops();
   jobs();
