@@ -14,8 +14,24 @@
  * limitations under the License.
  */
 
-/* The Wi-Fi Direct group (Doc.Plans.Casting P.3): stage one, discovery
- * and negotiation only; the group itself follows. */
+/* The Wi-Fi Direct group (Doc.Plans.Casting P.3), after GO negotiation
+ * (c.p2p): its interface in the firmware, WPS (c.wps), the WPA2 link, and
+ * wl1 with its address.  RiscOS-64's own; the firmware's interface is what
+ * Linux brcmfmac p2p.c and cfg80211.c drive (facts, nothing copied):
+ * "p2p_ifadd" { address, type (0 client, 1 GO), chanspec } and "p2p_ifdel",
+ * the IF event (54) for the new interface's index and bsscfg; as a client
+ * "wsec", "wpa_auth", "auth", "sup_wpa", "vndr_ie" (the WSC and P2P
+ * elements in the association request), "join", SET_WSEC_PMK (268) or the
+ * host supplicant (Networking.Supplicant); as GO "chanspec", "ssid",
+ * "bss" { bsscfg, enable }, beacon and DTIM periods (76, 78), "wsec" with
+ * SES_OW_ENABLED (WPS stations may associate without RSN), "wpa_auth",
+ * SET_WSEC_PMK with the passphrase flag (the firmware's authenticator) or
+ * c.apauth, and SCB_DEAUTHENTICATE_FOR_REASON (201) after WPS.
+ *
+ * All with the bus held, from the worker (p2p_group_service) or from
+ * c.p2p as negotiation ends; the frames and events come inside bcdc_poll
+ * and are queued.  The address work (IfConfig, DHCP) is done with the bus
+ * given back, from p2p_notify's call (p2p_group_ip). */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -24,28 +40,839 @@
 
 #include "kernel.h"
 #include "stdio.h"
+#include "swis.h"
 
+#include "supplicant.h"
 #include "wifi.h"
+#include "wpacrypto.h"
 
-void p2p_group_name(char ssid[33], const char *dev_name)
+#define BRCMF_C_SET_AUTH        22u
+#define BRCMF_C_DISASSOC        52u
+#define BRCMF_C_SET_BCNPRD      76u
+#define BRCMF_C_SET_DTIMPRD     78u
+#define BRCMF_C_SCB_DEAUTH_REASON 201u
+#define BRCMF_C_SET_WSEC_PMK    268u
+#define BRCMF_E_SET_SSID        0u
+#define BRCMF_E_DEAUTH          5u
+#define BRCMF_E_DEAUTH_IND      6u
+#define BRCMF_E_ASSOC_IND       8u
+#define BRCMF_E_REASSOC_IND     10u
+#define BRCMF_E_DISASSOC_IND    12u
+#define BRCMF_E_LINK            16u
+#define BRCMF_E_PSK_SUP         46u
+#define BRCMF_E_IF              54u
+#define BRCMF_E_STATUS_FWSUP_COMPLETED 6u
+#define AES_ENABLED             0x0004u
+#define SES_OW_ENABLED          0x0040u
+#define WPA2_AUTH_PSK           0x0080u
+#define WSEC_PASSPHRASE         1u
+#define VNDR_IE_BEACON_FLAG     0x01u
+#define VNDR_IE_PRBRSP_FLAG     0x02u
+#define VNDR_IE_ASSOCRSP_FLAG   0x04u
+#define VNDR_IE_PRBREQ_FLAG     0x10u
+#define VNDR_IE_ASSOCREQ_FLAG   0x20u
+#define ETH_P_EAPOL             0x888Eu
+#define GO_ADDR                 "192.168.49.1"
+#define GO_FIRST                "192.168.49.10"
+#define GO_LAST                 "192.168.49.99"
+
+enum { G_NONE, G_WPS_JOIN, G_WPS, G_PSK_JOIN, G_UP, G_GO_WPS, G_GO_UP };
+
+static int      phase = G_NONE;
+static bool     go;
+static unsigned g_ifidx, g_bsscfg, g_channel;
+static uint8_t  peer_dev[6], peer_iface[6], station[6], own_addr[6];
+static char     ssid[33], pass[65], pin[9];
+static int      method;
+static long     deadline;
+static bool     use_host_sup;
+static supp_t   supp;
+static uint8_t  own_rsne[40], pmk[32];
+static size_t   own_rsne_len;
+static unsigned akm;
+static bool     wps_done_pending;
+static long     link_at;                    /* when the WPA2 join's link came up, 0 not yet */
+static long     deauth_at;
+static uint32_t our_ip, peer_ip;
+static char     why_down[80];
+
+/* what came inside bcdc_poll, for the worker */
+static volatile bool    ev_link_up, ev_link_down, ev_deauth, ev_assoc, ev_sup_ok;
+static volatile uint8_t ev_station[6];
+typedef struct { bool used; uint8_t src[6]; uint16_t len; uint8_t pdu[1400]; } eapol_t;
+static eapol_t eq[4];
+
+/* the address work for p2p_group_ip, with the bus given back */
+static volatile int ip_todo;                /* 0 none, 1 GO's address, 2 client DHCP, 3 undo */
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static void put_le16(uint8_t *p, uint16_t v)
+{
+  p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+}
+
+static bool refused(const char *what, _kernel_oserror *e, int32_t st)
+{
+  if (e == NULL && st == 0)
+    return false;
+  wifi_say("WiFi: P2P group: %s: %s (firmware status %d)", what, e != NULL ? e->errmess : "refused",
+           (int)st);
+  return true;
+}
+
+static bool b_int(const char *name, uint32_t v)
+{
+  int32_t st = 0;
+  return !refused(name, bcdc_bsscfg_int_set(g_ifidx, g_bsscfg, name, v, &st), st);
+}
+
+/* A plain iovar on the group's interface (brcmf_fil_iovar_int_set on its
+ * ifp). */
+static bool i_int(const char *name, uint32_t v)
+{
+  uint8_t b[64];
+  size_t  n = strlen(name) + 1;
+  int32_t st = 0;
+  memcpy(b, name, n);
+  put_le32(b + n, v);
+  return !refused(name, bcdc_cmd_if(g_ifidx, 263u /* SET_VAR */, true, b, (uint32_t)n + 4, 0, &st),
+                  st);
+}
+
+static bool cmd_int(uint32_t cmd, uint32_t v, const char *what)
+{
+  uint8_t b[4];
+  int32_t st = 0;
+  put_le32(b, v);
+  return !refused(what, bcdc_cmd_if(g_ifidx, cmd, true, b, 4, 0, &st), st);
+}
+
+static uint32_t chanspec20(unsigned ch)
+{
+  uint32_t ver = 0;
+  int32_t  st = 0;
+  bool     ac = bcdc_cmd_int_get(1u, &ver, &st) == NULL && st == 0 && ver == 2;
+  if (ac)
+    return (ch > 14 ? 0xD000u : 0x1000u) | ch;
+  return (ch > 14 ? 0x1B00u : 0x2B00u) | ch;
+}
+
+/* the group bsscfg's vendor elements: each its own "add" (brcmf_vndr_ie) */
+static uint8_t  set_ie[8][260];
+static uint32_t set_flags[8];
+static unsigned nset;
+
+static void ies_del(void)
+{
+  int32_t st = 0;
+  for (unsigned i = 0; i < nset; i++) {
+    uint8_t  cmd[12 + 260];
+    unsigned len = 2u + set_ie[i][1];
+    memcpy(cmd, "del", 4);
+    put_le32(cmd + 4, 1);
+    put_le32(cmd + 8, set_flags[i]);
+    memcpy(cmd + 12, set_ie[i], len);
+    (void)bcdc_bsscfg_set(g_ifidx, g_bsscfg, "vndr_ie", cmd, 12 + len, &st);
+  }
+  nset = 0;
+}
+
+static void ies_add(uint32_t flags, const uint8_t *ies, unsigned n)
+{
+  for (unsigned at = 0; at + 2 <= n && nset < 8; at += 2u + ies[at + 1]) {
+    unsigned len = 2u + ies[at + 1];
+    uint8_t  cmd[12 + 260];
+    int32_t  st = 0;
+    if (at + len > n)
+      break;
+    memcpy(cmd, "add", 4);
+    put_le32(cmd + 4, 1);
+    put_le32(cmd + 8, flags);
+    memcpy(cmd + 12, ies + at, len);
+    if (refused("vndr_ie", bcdc_bsscfg_set(g_ifidx, g_bsscfg, "vndr_ie", cmd, 12 + len, &st), st))
+      continue;
+    memcpy(set_ie[nset], ies + at, len);
+    set_flags[nset] = flags;
+    nset++;
+  }
+}
+
+/* --- making and removing the interface ----------------------------------- */
+
+static bool if_add(bool as_go)
+{
+  uint8_t  r[10];
+  int32_t  st = 0;
+  long     start;
+  extern volatile bool p2p_if_added;
+  extern volatile uint8_t p2p_if_ifidx, p2p_if_bsscfg;
+
+  memcpy(r, p2p_int_addr(), 6);
+  put_le16(r + 6, as_go ? 1 : 0);
+  put_le16(r + 8, (uint16_t)chanspec20(g_channel));
+  p2p_if_added = false;
+  if (refused("p2p_ifadd", bcdc_iovar_set("p2p_ifadd", r, sizeof r, &st), st))
+    return false;
+  start = wifi_now_cs();
+  while (!p2p_if_added && wifi_now_cs() - start < 150) {
+    bcdc_poll();
+    if (!p2p_if_added)
+      wifi_wait_chip();
+  }
+  if (!p2p_if_added) {
+    wifi_say("WiFi: P2P group: the firmware made no interface");
+    return false;
+  }
+  g_ifidx = p2p_if_ifidx;
+  g_bsscfg = p2p_if_bsscfg;
+  memcpy(own_addr, p2p_int_addr(), 6);
+  wifi_say("WiFi: P2P group: interface %u, bsscfg %u, as %s on channel %u", g_ifidx, g_bsscfg,
+           as_go ? "group owner" : "client", g_channel);
+  return true;
+}
+
+static void if_del(void)
+{
+  int32_t st = 0;
+  if (g_ifidx == 0)
+    return;
+  ies_del();
+  if (go) {
+    uint8_t b[8];
+    put_le32(b, g_bsscfg);
+    put_le32(b + 4, 0);
+    (void)bcdc_iovar_set("bss", b, 8, &st);
+  } else
+    (void)bcdc_cmd_if(g_ifidx, BRCMF_C_DISASSOC, true, NULL, 0, 0, &st);
+  (void)bcdc_iovar_set("p2p_ifdel", p2p_int_addr(), 6, &st);
+  g_ifidx = g_bsscfg = 0;
+}
+
+/* --- the client ----------------------------------------------------------- */
+
+static bool client_join(const char *name)
+{
+  uint8_t  jp[72];
+  int32_t  st = 0;
+  size_t   n = strlen(name);
+  memset(jp, 0, sizeof jp);
+  jp[0] = (uint8_t)n;
+  memcpy(jp + 4, name, n);
+  jp[36] = 0xFF;                            /* scan_le: type, nprobes, times: -1 */
+  memset(jp + 40, 0xFF, 16);
+  memcpy(jp + 56, peer_iface, 6);           /* assoc_le: the GO's BSSID */
+  put_le32(jp + 64, 1);
+  put_le16(jp + 68, (uint16_t)chanspec20(g_channel));
+  return !refused("join", bcdc_bsscfg_set(g_ifidx, g_bsscfg, "join", jp, sizeof jp, &st), st);
+}
+
+static void say_frame_err(void) {}
+
+/* the host supplicant's driver, on the group's interface */
+static int d_send(void *ctx, const uint8_t addr[6], const uint8_t *pdu, size_t len)
+{
+  uint8_t f[14 + 600];
+  (void)ctx;
+  if (len > 600)
+    return -1;
+  memcpy(f, addr, 6);
+  memcpy(f + 6, own_addr, 6);
+  f[12] = (uint8_t)(ETH_P_EAPOL >> 8);
+  f[13] = (uint8_t)ETH_P_EAPOL;
+  memcpy(f + 14, pdu, len);
+  return bcdc_send_data_if(g_ifidx, f, (uint32_t)(14 + len)) == NULL ? 0 : -1;
+}
+
+static int d_key(void *ctx, supp_key_kind_t kind, unsigned index, unsigned cipher,
+                 const uint8_t *key, size_t keylen, const uint8_t rsc[6], const uint8_t addr[6])
+{
+  uint8_t k[164];
+  int32_t st = 0;
+  (void)ctx;
+  if (keylen > 32)
+    return -1;
+  memset(k, 0, sizeof k);
+  put_le32(k + 0, index);
+  put_le32(k + 4, (uint32_t)keylen);
+  memcpy(k + 8, key, keylen);
+  put_le32(k + 112, cipher == SUPP_CIPHER_TKIP ? 2u : 4u);
+  if (kind == SUPP_KEY_PAIRWISE)
+    memcpy(k + 156, addr, 6);
+  else {
+    put_le32(k + 116, 1u << 1);
+    put_le32(k + 132, 1);
+    put_le32(k + 140, (uint32_t)rsc[5] << 24 | (uint32_t)rsc[4] << 16 | (uint32_t)rsc[3] << 8 |
+                      rsc[2]);
+    k[144] = rsc[0];
+    k[145] = rsc[1];
+  }
+  st = 0;
+  if (refused("wsec_key", bcdc_bsscfg_set(g_ifidx, g_bsscfg, "wsec_key", k, sizeof k, &st), st))
+    return -1;
+  wpa_wipe(k, sizeof k);
+  return 0;
+}
+
+static bool d_random(void *ctx, uint8_t *out, size_t n) { (void)ctx; return wifi_random(out, n); }
+static void d_log(void *ctx, const char *line) { (void)ctx; wifi_say("WiFi: P2P group: %s", line); }
+static void d_done(void *ctx, bool ok, const char *why)
+{
+  (void)ctx;
+  if (ok)
+    ev_sup_ok = true;
+  else
+    wifi_say("WiFi: P2P group: the handshake failed: %s", why);
+}
+
+static const supp_driver_t driver = { NULL, d_send, d_key, d_random, d_log, d_done, NULL };
+
+static void client_wps_start(void)
+{
+  uint8_t  ies[600];
+  unsigned n;
+  phase = G_WPS_JOIN;
+  deadline = wifi_now_cs() + 2000;
+  (void)b_int("wsec", AES_ENABLED);
+  (void)b_int("wpa_auth", 0);
+  (void)b_int("auth", 0);
+  (void)i_int("sup_wpa", 0);
+  n = p2p_build_assoc_ies(ies, sizeof ies, method == 0 ? 0x0004u : 0x0000u);
+  ies_add(VNDR_IE_ASSOCREQ_FLAG | VNDR_IE_PRBREQ_FLAG, ies, n);
+  wps_start(false, own_addr, peer_iface, method == 0 ? NULL : pin, NULL, NULL);
+  p2p_set_wps_state();
+  if (!client_join(ssid))
+    p2p_group_stop("the firmware would not join the group");
+}
+
+/* After WPS: the group's WPA2 network with the credential's key. */
+static void client_psk_start(void)
+{
+  const wps_cred_t *c = wps_credential();
+  int32_t           st = 0;
+  size_t            kl = strlen(c->key);
+
+  if (c->ssid[0] != 0)
+    snprintf(ssid, sizeof ssid, "%s", c->ssid);
+  if (kl == 64) {
+    for (unsigned i = 0; i < 32; i++) {
+      unsigned v = 0;
+      for (unsigned j = 0; j < 2; j++) {
+        char h = c->key[2 * i + j];
+        v = v * 16u + (unsigned)(h <= '9' ? h - '0' : (h | 32) - 'a' + 10);
+      }
+      pmk[i] = (uint8_t)v;
+    }
+  } else if (join_make_pmk(ssid, c->key, pmk) != NULL) {
+    p2p_group_stop("the group's key was not usable");
+    return;
+  }
+  wps_stop();
+  ies_del();
+  {
+    uint8_t  ies[400];
+    unsigned n = p2p_build_assoc_ies(ies, sizeof ies, 0xFFFFu);   /* P2P and WFD, no WSC */
+    ies_add(VNDR_IE_ASSOCREQ_FLAG, ies, n);
+  }
+  phase = G_PSK_JOIN;
+  link_at = 0;
+  deadline = wifi_now_cs() + 2000;
+  ev_link_up = ev_link_down = ev_sup_ok = false;
+  use_host_sup = !wifi_has_fwsup();
+  (void)b_int("auth", 0);
+  (void)b_int("wsec", AES_ENABLED);
+  if (use_host_sup) {
+    static const uint8_t rsne[] = { 48, 20, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC,
+                                    4, 1, 0, 0x00, 0x0F, 0xAC, 2, 0, 0 };
+    supp_rsn_t ap;
+    supp_parse_rsne(rsne, sizeof rsne, &ap);
+    own_rsne_len = supp_rsne(&ap, false, false, &akm, own_rsne);
+    (void)bcdc_bsscfg_set(g_ifidx, g_bsscfg, "wpaie", own_rsne, (uint32_t)own_rsne_len, &st);
+    (void)b_int("wpa_auth", WPA2_AUTH_PSK);
+    (void)i_int("sup_wpa", 0);
+    supp_init(&supp, &driver);
+  } else {
+    uint8_t pmk_le[2 + 2 + 128];
+    (void)b_int("wpa_auth", WPA2_AUTH_PSK);
+    (void)i_int("sup_wpa", 1);
+    memset(pmk_le, 0, sizeof pmk_le);
+    pmk_le[0] = 32;
+    memcpy(pmk_le + 4, pmk, 32);
+    st = 0;
+    (void)refused("SET_WSEC_PMK", bcdc_cmd_if(g_ifidx, BRCMF_C_SET_WSEC_PMK, true, pmk_le,
+                                              sizeof pmk_le, 0, &st), st);
+    wpa_wipe(pmk_le, sizeof pmk_le);
+  }
+  wifi_say("WiFi: P2P group: joining %s with WPA2 (%s)", ssid,
+           use_host_sup ? "this computer's supplicant" : "the firmware's supplicant");
+  if (!client_join(ssid))
+    p2p_group_stop("the firmware would not join the group with its key");
+}
+
+/* --- the group owner ----------------------------------------------------- */
+
+static void go_start(void)
+{
+  uint8_t  b[36], ies[700];
+  unsigned n;
+  int32_t  st = 0;
+  static const char letters[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+
+  {
+    uint8_t r[8];
+    wifi_random(r, 8);
+    for (unsigned i = 0; i < 8; i++)
+      pass[i] = letters[r[i] % (sizeof letters - 1)];
+    pass[8] = 0;
+  }
+  (void)cmd_int(BRCMF_C_SET_BCNPRD, 100, "beacon period");
+  (void)cmd_int(BRCMF_C_SET_DTIMPRD, 2, "DTIM period");
+  (void)i_int("chanspec", chanspec20(g_channel));
+  (void)b_int("closednet", 0);
+  (void)b_int("wsec", AES_ENABLED | SES_OW_ENABLED);
+  (void)b_int("wpa_auth", WPA2_AUTH_PSK);
+  (void)b_int("mfp", 0);
+  if (wifi_has_idauth()) {
+    uint8_t pmk_le[2 + 2 + 128];
+    if (join_make_pmk(ssid, pass, pmk) != NULL) {
+      p2p_group_stop("the group's key could not be made");
+      return;
+    }
+    memset(pmk_le, 0, sizeof pmk_le);
+    pmk_le[0] = 64;
+    pmk_le[2] = WSEC_PASSPHRASE;
+    for (unsigned i = 0; i < 32; i++) {
+      static const char hex[] = "0123456789abcdef";
+      pmk_le[4 + 2 * i] = (uint8_t)hex[pmk[i] >> 4];
+      pmk_le[5 + 2 * i] = (uint8_t)hex[pmk[i] & 15u];
+    }
+    (void)refused("SET_WSEC_PMK", bcdc_cmd_if(g_ifidx, BRCMF_C_SET_WSEC_PMK, true, pmk_le,
+                                              sizeof pmk_le, 0, &st), st);
+    wpa_wipe(pmk_le, sizeof pmk_le);
+  } else {
+    if (join_make_pmk(ssid, pass, pmk) != NULL) {
+      p2p_group_stop("the group's key could not be made");
+      return;
+    }
+    (void)i_int("sup_wpa", 0);
+    ap_auth_ifidx = g_ifidx;
+    ap_auth_bsscfg = g_bsscfg;
+    if (!ap_auth_start(own_addr, pmk)) {
+      p2p_group_stop("the host authenticator would not start");
+      return;
+    }
+  }
+  n = p2p_build_go_ies(ies, sizeof ies, false, method == 0 ? 0x0004u : 0x0001u);
+  ies_add(VNDR_IE_BEACON_FLAG | VNDR_IE_ASSOCRSP_FLAG, ies, n);
+  n = p2p_build_go_ies(ies, sizeof ies, true, method == 0 ? 0x0004u : 0x0001u);
+  ies_add(VNDR_IE_PRBRSP_FLAG, ies, n);
+  memset(b, 0, sizeof b);
+  put_le32(b, (uint32_t)strlen(ssid));
+  memcpy(b + 4, ssid, strlen(ssid));
+  if (refused("ssid", bcdc_bsscfg_set(g_ifidx, g_bsscfg, "ssid", b, sizeof b, &st), st)) {
+    p2p_group_stop("the firmware would not name the group");
+    return;
+  }
+  put_le32(b, g_bsscfg);
+  put_le32(b + 4, 1);
+  st = 0;
+  if (refused("bss", bcdc_iovar_set("bss", b, 8, &st), st)) {
+    p2p_group_stop("the firmware would not start the group");
+    return;
+  }
+  phase = G_GO_WPS;
+  deadline = wifi_now_cs() + 12000;
+  p2p_set_wps_state();
+  wifi_say("WiFi: P2P group: %s is up on channel %u (WPA2, WPS %s)", ssid, g_channel,
+           method == 0 ? "push button" : "PIN");
+}
+
+static void go_send_eap(const uint8_t *eap, size_t n)
+{
+  uint8_t f[14 + 4 + 1300];
+  if (n > 1300)
+    return;
+  memcpy(f, station, 6);
+  memcpy(f + 6, own_addr, 6);
+  f[12] = (uint8_t)(ETH_P_EAPOL >> 8);
+  f[13] = (uint8_t)ETH_P_EAPOL;
+  f[14] = 1;                                /* EAPOL version, EAP-Packet */
+  f[15] = 0;
+  f[16] = (uint8_t)(n >> 8);
+  f[17] = (uint8_t)n;
+  memcpy(f + 18, eap, n);
+  (void)bcdc_send_data_if(g_ifidx, f, (uint32_t)(18 + n));
+}
+
+static void client_send_eapol(unsigned type, const uint8_t *eap, size_t n)
+{
+  uint8_t f[14 + 4 + 1300];
+  if (n > 1300)
+    return;
+  memcpy(f, peer_iface, 6);
+  memcpy(f + 6, own_addr, 6);
+  f[12] = (uint8_t)(ETH_P_EAPOL >> 8);
+  f[13] = (uint8_t)ETH_P_EAPOL;
+  f[14] = 1;
+  f[15] = (uint8_t)type;
+  f[16] = (uint8_t)(n >> 8);
+  f[17] = (uint8_t)n;
+  if (n > 0)
+    memcpy(f + 18, eap, n);
+  (void)bcdc_send_data_if(g_ifidx, f, (uint32_t)(18 + n));
+}
+
+/* --- the interface to c.p2p and c.module ----------------------------------- */
+
+void p2p_group_name(char out[33], const char *dev_name)
 {
   uint8_t r[2];
   wifi_random(r, 2);
-  snprintf(ssid, 33, "DIRECT-%c%c-%s", 'A' + r[0] % 26, 'A' + r[1] % 26, dev_name);
+  snprintf(out, 33, "DIRECT-%c%c-%.21s", 'A' + r[0] % 26, 'A' + r[1] % 26, dev_name);
 }
 
-void p2p_group_start(bool go, unsigned channel, const uint8_t peer_dev[6],
-                     const uint8_t peer_iface[6], const char *ssid, int method, const char *pin)
+void p2p_group_start(bool as_go, unsigned channel, const uint8_t pdev[6], const uint8_t piface[6],
+                     const char *name, int how, const char *the_pin)
 {
-  (void)go; (void)channel; (void)peer_dev; (void)peer_iface; (void)ssid; (void)method; (void)pin;
-  p2p_group_down("the group itself is not done yet");
+  go = as_go;
+  g_channel = channel;
+  memcpy(peer_dev, pdev, 6);
+  memcpy(peer_iface, piface, 6);
+  snprintf(ssid, sizeof ssid, "%s", name);
+  method = how;
+  snprintf(pin, sizeof pin, "%s", the_pin != NULL ? the_pin : "");
+  our_ip = peer_ip = 0;
+  why_down[0] = 0;
+  ev_link_up = ev_link_down = ev_deauth = ev_assoc = ev_sup_ok = false;
+  for (unsigned i = 0; i < 4; i++)
+    eq[i].used = false;
+  if (!if_add(as_go)) {
+    p2p_group_down("the firmware would not make the group's interface");
+    return;
+  }
+  if (as_go)
+    go_start();
+  else
+    client_wps_start();
 }
 
-void        p2p_group_stop(const char *why) { p2p_group_down(why); }
-void        p2p_group_service(void) {}
-void        p2p_group_event(const wifi_event_t *ev, const uint8_t *data) { (void)ev; (void)data; }
-bool        p2p_group_data(unsigned ifidx, const uint8_t *frame, uint32_t len) { (void)ifidx; (void)frame; (void)len; return false; }
-const char *p2p_group_ifname(void) { return NULL; }
-uint32_t    p2p_group_peer_ip(void) { return 0; }
-uint32_t    p2p_group_our_ip(void) { return 0; }
-void        p2p_group_show(void) {}
+void p2p_group_stop(const char *why)
+{
+  if (phase == G_NONE && g_ifidx == 0) {
+    p2p_group_down(why);
+    return;
+  }
+  wifi_say("WiFi: P2P group: ended (%s)", why);
+  snprintf(why_down, sizeof why_down, "%s", why);
+  if (go && ap_auth_ifidx != 0) {
+    ap_auth_stop();
+    ap_auth_ifidx = ap_auth_bsscfg = 0;
+  }
+  supp_stop(&supp);
+  wps_stop();
+  if_del();
+  dci_group_link(false);
+  if (dci_group_started())
+    ip_todo = 3;
+  phase = G_NONE;
+  wpa_wipe(pmk, sizeof pmk);
+  wpa_wipe(pass, sizeof pass);
+  p2p_group_down(why);
+}
+
+void p2p_group_event(const wifi_event_t *ev, const uint8_t *data)
+{
+  (void)data;
+  if (phase == G_NONE || ev->ifidx != g_ifidx || g_ifidx == 0)
+    return;
+  switch (ev->type) {
+  case BRCMF_E_LINK:
+    if (ev->flags & 1u)
+      ev_link_up = true;
+    else
+      ev_link_down = true;
+    break;
+  case BRCMF_E_DEAUTH:
+  case BRCMF_E_DEAUTH_IND:
+  case BRCMF_E_DISASSOC_IND:
+    if (go) {
+      ap_auth_station(ev->addr, false);
+      if (memcmp(ev->addr, station, 6) == 0 && phase == G_GO_UP)
+        ev_deauth = true;
+    } else
+      ev_deauth = true;
+    break;
+  case BRCMF_E_ASSOC_IND:
+  case BRCMF_E_REASSOC_IND:
+    memcpy((void *)ev_station, ev->addr, 6);
+    ev_assoc = true;
+    if (go)
+      ap_auth_station(ev->addr, true);
+    break;
+  case BRCMF_E_PSK_SUP:
+    if (ev->status == BRCMF_E_STATUS_FWSUP_COMPLETED)
+      ev_sup_ok = true;
+    break;
+  default:
+    return;
+  }
+  wifi_wake();
+}
+
+/* A frame on the group's interface: EAPOL for WPS or the handshake, the
+ * rest wl1's. */
+bool p2p_group_data(unsigned ifidx, const uint8_t *frame, uint32_t len)
+{
+  if (ifidx != g_ifidx || phase == G_NONE)
+    return false;
+  if (len >= 14 + 4 && frame[12] == 0x88 && frame[13] == 0x8E) {
+    if (go && phase == G_GO_UP && ap_auth_ifidx != 0 && ap_auth_data(frame, len))
+      return true;
+    for (unsigned i = 0; i < 4; i++)
+      if (!eq[i].used) {
+        uint32_t n = len - 14 > sizeof eq[i].pdu ? (uint32_t)sizeof eq[i].pdu : len - 14;
+        memcpy(eq[i].src, frame + 6, 6);
+        memcpy(eq[i].pdu, frame + 14, n);
+        eq[i].len = (uint16_t)n;
+        eq[i].used = true;
+        wifi_wake();
+        break;
+      }
+    return true;
+  }
+  dci_group_receive(frame, len);
+  return true;
+}
+
+static void connected(void)
+{
+  dci_group_start(own_addr, g_ifidx);
+  dci_group_link(true);
+  ip_todo = go ? 1 : 2;
+  wifi_wake();
+}
+
+void p2p_group_service(void)
+{
+  long now = wifi_now_cs();
+
+  if (phase == G_NONE)
+    return;
+  /* the EAPOL frames that came */
+  for (unsigned i = 0; i < 4; i++) {
+    uint8_t out[1300];
+    size_t  n;
+    if (!eq[i].used)
+      continue;
+    if (phase == G_WPS || phase == G_WPS_JOIN || phase == G_GO_WPS) {
+      /* EAPOL: version, type (0 EAP-Packet, 1 Start), length */
+      const uint8_t *p = eq[i].pdu;
+      if (go && eq[i].len >= 4 && p[1] == 1) {
+        memcpy(station, eq[i].src, 6);
+        n = wps_identity_request(out, sizeof out);
+        go_send_eap(out, n);
+      } else if (eq[i].len >= 8 && p[1] == 0) {
+        size_t el = (size_t)p[2] << 8 | p[3];
+        if (el + 4 > eq[i].len)
+          el = eq[i].len - 4u;
+        n = wps_eap(p + 4, el, out, sizeof out);
+        if (n > 0) {
+          if (go)
+            go_send_eap(out, n);
+          else
+            client_send_eapol(0, out, n);
+        }
+        if (go && wps_result() == 1 && !wps_done_pending) {
+          wps_done_pending = true;
+          deauth_at = now + 50;
+        }
+      }
+    } else if (phase == G_PSK_JOIN && use_host_sup) {
+      supp_receive(&supp, eq[i].src, eq[i].pdu, eq[i].len);
+    }
+    eq[i].used = false;
+  }
+
+  switch (phase) {
+  case G_WPS_JOIN:
+    if (ev_link_up) {
+      ev_link_up = false;
+      phase = G_WPS;
+      deadline = now + 3000;
+      wifi_say("WiFi: P2P group: associated with %s for WPS", ssid);
+      client_send_eapol(1, NULL, 0);        /* EAPOL-Start */
+    } else if (now - deadline >= 0)
+      p2p_group_stop("the group owner did not let us in for WPS");
+    break;
+  case G_WPS:
+    if (wps_result() < 0)
+      p2p_group_stop(wps_why());
+    else if (wps_result() == 1 && (ev_deauth || ev_link_down)) {
+      ev_deauth = ev_link_down = false;
+      client_psk_start();
+    } else if (wps_result() == 1 && now - deadline >= 0) {
+      (void)bcdc_cmd_if(g_ifidx, BRCMF_C_DISASSOC, true, NULL, 0, 0, &(int32_t){ 0 });
+      client_psk_start();
+    } else if (now - deadline >= 0)
+      p2p_group_stop("WPS did not finish");
+    else if (ev_deauth && wps_result() == 0)
+      p2p_group_stop("the group owner sent us away during WPS");
+    break;
+  case G_PSK_JOIN:
+    if (ev_link_up && use_host_sup && supp_state(&supp) == SUPP_IDLE) {
+      ev_link_up = false;
+      supp_start(&supp, own_addr, peer_iface, pmk, akm, own_rsne, own_rsne_len, NULL, 0);
+    } else if (ev_link_up && !use_host_sup) {
+      /* the firmware's supplicant says so with PSK_SUP; the link three
+       * seconds up with nobody sending us away will do for one that does not */
+      ev_link_up = false;
+      link_at = now;
+    }
+    if (ev_sup_ok || (!use_host_sup && link_at != 0 && now - link_at > 300)) {
+      ev_sup_ok = false;
+      phase = G_UP;
+      wifi_say("WiFi: P2P group: connected to %s", ssid);
+      connected();
+    } else if (now - deadline >= 0)
+      p2p_group_stop("the group's WPA2 handshake did not finish");
+    else if (ev_deauth)
+      p2p_group_stop("the group owner sent us away");
+    break;
+  case G_UP:
+    if (ev_deauth || ev_link_down)
+      p2p_group_stop("the group owner ended the group");
+    break;
+  case G_GO_WPS:
+    if (ev_assoc && !wps_done_pending) {
+      ev_assoc = false;
+      memcpy(station, (const void *)ev_station, 6);
+      wps_start(true, own_addr, station, method == 0 ? NULL : pin, ssid, pass);
+      wifi_say("WiFi: P2P group: %02X:%02X:%02X:%02X:%02X:%02X associated: WPS", station[0],
+               station[1], station[2], station[3], station[4], station[5]);
+      {
+        uint8_t out[16];
+        size_t  n = wps_identity_request(out, sizeof out);
+        go_send_eap(out, n);
+      }
+    }
+    if (wps_done_pending && now - deauth_at >= 0) {
+      uint8_t s[12];
+      int32_t st = 0;
+      put_le32(s, 3);                       /* reason 3: leaving */
+      memcpy(s + 4, station, 6);
+      (void)bcdc_cmd_if(g_ifidx, BRCMF_C_SCB_DEAUTH_REASON, true, s, 10, 0, &st);
+      wps_done_pending = false;
+      wps_stop();
+      phase = G_GO_UP;
+      deadline = 0;
+      ev_assoc = false;
+      wifi_say("WiFi: P2P group: WPS done; the station comes back with WPA2");
+      connected();
+    } else if (wps_result() < 0)
+      p2p_group_stop(wps_why());
+    else if (now - deadline >= 0)
+      p2p_group_stop("nobody joined the group in two minutes");
+    break;
+  case G_GO_UP:
+    if (ev_assoc) {
+      ev_assoc = false;
+      p2p_group_up(true, peer_ip);
+    }
+    if (ev_deauth) {
+      ev_deauth = false;
+      p2p_group_stop("the peer left the group");
+    }
+    break;
+  }
+}
+
+/* Socket_Ioctl SIOCGIFADDR on wl1 (the Internet module's ifreq: name, then
+ * a sockaddr_in). */
+static uint32_t wl1_address(void)
+{
+  long    s = -1;
+  uint8_t ifr[32];
+  uint32_t a = 0;
+  if (_swix(0x41200 /* Socket_Creat */, _INR(0, 2) | _OUT(0), 2L, 2L, 0L, &s) != NULL || s < 0)
+    return 0;
+  memset(ifr, 0, sizeof ifr);
+  memcpy(ifr, "wl1", 4);
+  if (_swix(0x41212 /* Socket_Ioctl */, _INR(0, 2), s, (long)0xC0206921u, ifr) == NULL)
+    a = (uint32_t)ifr[20] << 24 | (uint32_t)ifr[21] << 16 | (uint32_t)ifr[22] << 8 | ifr[23];
+  (void)_swix(0x41210 /* Socket_Close */, _IN(0), s);
+  return a;
+}
+
+static void cli(const char *line)
+{
+  _kernel_oserror *e = _swix(OS_CLI, _IN(0), line);
+  if (e != NULL)
+    wifi_say("WiFi: P2P group: *%s: %s", line, e->errmess);
+}
+
+/* With the bus given back (c.p2p p2p_notify): wl1's address. */
+void p2p_group_ip(void)
+{
+  int todo = __atomic_exchange_n(&ip_todo, 0, __ATOMIC_ACQ_REL);
+  static long dhcp_since;
+
+  if (todo == 1) {
+    cli("IfConfig wl1 " GO_ADDR " netmask 255.255.255.0");
+    cli("DHCPServe wl1 " GO_FIRST " " GO_LAST);
+    our_ip = 0xC0A83101u;
+    wifi_say("WiFi: P2P group: wl1 is " GO_ADDR ", handing out " GO_FIRST " to " GO_LAST);
+    p2p_group_up(true, 0);
+  } else if (todo == 2) {
+    (void)_swix(0x52E81 /* DHCP_Execute */, _INR(0, 1), 0L, "wl1");
+    dhcp_since = wifi_now_cs();
+    ip_todo = 4;
+  } else if (todo == 4) {
+    uint32_t a = wl1_address();
+    if (a != 0) {
+      our_ip = a;
+      peer_ip = 0;
+      wifi_say("WiFi: P2P group: wl1 is %u.%u.%u.%u (DHCP)", a >> 24, (a >> 16) & 255u,
+               (a >> 8) & 255u, a & 255u);
+      p2p_group_up(false, peer_ip);
+    } else if (wifi_now_cs() - dhcp_since < 3000)
+      ip_todo = 4;                          /* looked at again on the next run */
+    else
+      wifi_say("WiFi: P2P group: no address from the group owner's DHCP in 30 s");
+  } else if (todo == 3) {
+    cli("DHCPServe Off");
+    dci_group_stop();
+    our_ip = peer_ip = 0;
+  }
+}
+
+bool p2p_group_ip_pending(void)
+{
+  return ip_todo != 0;
+}
+
+const char *p2p_group_ifname(void) { return dci_group_started() ? "wl1" : NULL; }
+uint32_t    p2p_group_peer_ip(void) { return peer_ip; }
+uint32_t    p2p_group_our_ip(void) { return our_ip; }
+
+void p2p_group_show(void)
+{
+  static const char *const names[] = { "none", "joining for WPS", "WPS", "joining with WPA2",
+                                       "connected (client)", "up, waiting for WPS",
+                                       "up (group owner)" };
+  if (phase == G_NONE && why_down[0] == 0)
+    return;
+  wifi_say("Group:      %s%s%s", names[phase], phase != G_NONE ? ", " : "",
+           phase != G_NONE ? ssid : "");
+  if (phase != G_NONE)
+    wifi_say("            interface %u bsscfg %u, channel %u%s%s", g_ifidx, g_bsscfg, g_channel,
+             go ? ", passphrase " : "", go ? pass : "");
+  if (our_ip != 0)
+    wifi_say("Address:    wl1 %u.%u.%u.%u", our_ip >> 24, (our_ip >> 16) & 255u,
+             (our_ip >> 8) & 255u, our_ip & 255u);
+  if (phase == G_NONE && why_down[0] != 0)
+    wifi_say("Last group: ended, %s", why_down);
+  (void)say_frame_err;
+}

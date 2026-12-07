@@ -29,7 +29,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module sdio sdiodw chip bcdc scan join dci known networks watch ap apauth p2p group
+SOURCES  := module sdio sdiodw chip bcdc scan join dci known networks watch ap apauth p2p group wps
 # The host supplicant, Networking.Supplicant: no Broadcom's, compiled in as
 # any Wi-Fi driver may (its h files linked into work/inc with the rest).
 SUPP     := ../Supplicant
@@ -71,6 +71,11 @@ $(OBJ)/WiFiHdr.o: $(OBJ)/WiFiHdr.s
 
 $(OBJ)/%.o: c/% h/wifi h/known $(OBJ)/WiFiHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# WPS (c.wps) uses mbedTLS's bignum for its Diffie-Hellman.
+$(OBJ)/wps.o: c/wps h/wifi h/known $(OBJ)/WiFiHdr.h | libraries headers
+	$(CC) $(CFLAGS) -I$(MBEDTLS)/riscos64 -I$(MBEDTLS)/upstream/include \
+	      -DMBEDTLS_USER_CONFIG_FILE='"riscos64_config.h"' -x c -c -o $@ $<
 
 # The Supplicant's EAP (c.eaptls) is on mbedTLS, AcornSSL's library with its
 # configuration.
