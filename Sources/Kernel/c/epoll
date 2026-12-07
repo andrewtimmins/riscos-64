@@ -25,11 +25,13 @@
 #include "descriptor.h"
 #include "epoll.h"
 #include "kmessages.h"
+#include "log.h"
 #include "osthread.h"
 #include "process.h"
 #include "sched.h"
 #include "signal.h"
 #include "spinlock.h"
+#include "stdio.h"
 #include "string.h"
 #include "thread.h"
 
@@ -42,11 +44,15 @@
 typedef struct waiter {
   thread_t      *thread;
   bool           timed;
+  bool           woken;                 /* taken off the list by a change */
   /* What it waits on, as epoll_changed_key's keys (look fills them in);
    * all if one of its descriptors has none or there are too many. */
   bool           all;
   unsigned       nkeys;
   const void    *keys[EPOLL_WAIT_KEYS];
+  /* What it waits in, for *Threads (epoll_dump). */
+  process_t     *process;
+  epoll_t       *queue;
   struct waiter *next;
 } waiter_t;
 
@@ -56,7 +62,10 @@ static waiter_t  *waiting;
 /* For *CPUs (epoll_counts): changes announced, waiters woken by them, and
  * looks after a wake that found nothing ready (every waiter is woken by
  * every change, whatever it waits on). */
-static uint64_t changes, woken, empty_looks;
+static uint64_t changes, woken, empty_looks, lost_wakes;
+
+/* The longest a waiter sleeps before it looks again by itself. */
+#define LOOK_AGAIN_NS 500000000ull
 
 /* Moved by every change, under the lock: a waiter that looked before a
  * change and goes on the list after it looks again instead of sleeping,
@@ -175,6 +184,7 @@ const os_error_t *epoll_control(epoll_t *e, unsigned op, unsigned fd, uint32_t e
 /* With the lock held: ready it, from its sleep if it is timed. */
 static void wake_waiter(waiter_t *w)
 {
+  w->woken = true;
   if (w->timed)
     (void)sched_wake_sleeper(w->thread);  /* false: the tick has, and it will look */
   else
@@ -306,6 +316,8 @@ const os_error_t *epoll_wait(process_t *p, epoll_t *e, epoll_event_t *out, unsig
 
   memset(&me, 0, sizeof me);
   me.thread = thread_self();
+  me.process = p;
+  me.queue = e;
   *count = 0;
   for (;;) {
     uint64_t          daif, state;
@@ -343,7 +355,13 @@ const os_error_t *epoll_wait(process_t *p, epoll_t *e, epoll_event_t *out, unsig
       __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
       continue;
     }
-    me.timed = timeout > 0;
+    /* Never asleep for longer than LOOK_AGAIN_NS without looking again:
+     * a wait that no change wakes although its descriptor is ready (seen
+     * 07/12/2026, PuTTY under Wine: its Wayland socket readable, the
+     * reader still on the list, holding the socket's keys) then costs a
+     * moment instead of the program.  Such a find is counted and said. */
+    me.timed = true;
+    me.woken = false;
     me.next = waiting;
     waiting = &me;
     if ((p != NULL && p->kill != PROCESS_KILL_NONE) ||
@@ -355,13 +373,101 @@ const os_error_t *epoll_wait(process_t *p, epoll_t *e, epoll_event_t *out, unsig
       __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
       continue;                           /* thread_interruption says why */
     }
-    if (me.timed)
-      sched_sleep_prepare(deadline);      /* which uses the thread's own link */
-    else
-      thread_self()->state = THREAD_BLOCKED;
+    {
+      uint64_t now = clock_monotonic_ns(), until = now + LOOK_AGAIN_NS;
+
+      if (timeout > 0 && deadline < until)
+        until = deadline;
+      sched_sleep_prepare(until);         /* which uses the thread's own link */
+    }
     spinlock_release(&lock, state);
     sched_block();
     slept = true;
     __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    if (!me.woken) {
+      /* Its own time: a look now that finds something is a lost wake. */
+      unsigned found;
+
+      unwait(&me);
+      if ((found = look(p, e, out, most, &me)) != 0) {
+        uint64_t lost = __atomic_add_fetch(&lost_wakes, 1u, __ATOMIC_RELAXED);
+        if (lost <= 8 || (lost & (lost - 1)) == 0)
+          klog("epoll: a wake was lost (%lu so far): thread %u found fd %u ready &%X on its own "
+               "look", (unsigned long)lost, me.thread->id, out[0].fd, out[0].events);
+        *count = found;
+        return NULL;
+      }
+    }
+  }
+}
+
+/* For *Threads (tgapb, 07/12/2026: a Wayland client's poll that no write
+ * to its socket woke): each thread waiting here, the keys it was put on
+ * the list with, and for each descriptor it watches what is ready now
+ * and the keys it would be given now.  A descriptor ready now, or keys
+ * now that the waiter does not hold, is a wake that was lost.  What is
+ * copied under the lock is read after it; a diagnostic, run while the
+ * waiters stay where they are. */
+void epoll_dump(void (*say)(const char *line))
+{
+  enum { MOST = 24, FDS = 6, KEYS = 4 };
+  struct {
+    unsigned    thread, nkeys, nfds;
+    bool        all;
+    process_t  *p;
+    const void *keys[KEYS];
+    unsigned    fds[FDS];
+  } got[MOST];
+  unsigned n = 0;
+  uint64_t daif, state;
+  char     line[240];
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+  state = spinlock_acquire(&lock);
+  for (waiter_t *w = waiting; w != NULL && n < MOST; w = w->next, n++) {
+    got[n].thread = w->thread->id;
+    got[n].nkeys = w->nkeys;
+    got[n].all = w->all;
+    got[n].p = w->process;
+    for (unsigned k = 0; k < KEYS; k++)
+      got[n].keys[k] = k < w->nkeys ? w->keys[k] : NULL;
+    got[n].nfds = 0;
+    if (w->queue != NULL) {
+      uint64_t qs = spinlock_acquire(&w->queue->lock);
+      for (unsigned i = 0; i < w->queue->size && got[n].nfds < FDS; i++)
+        if (w->queue->watched[i].used)
+          got[n].fds[got[n].nfds++] = w->queue->watched[i].fd;
+      spinlock_release(&w->queue->lock, qs);
+    }
+  }
+  spinlock_release(&lock, state);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+
+  say("Waiting on descriptors (thread: keys held; fd ready-now keys-now):");
+  for (unsigned i = 0; i < n; i++) {
+    int m = snprintf(line, sizeof line, "%4u: %s%u keys", got[i].thread, got[i].all ? "all, " : "",
+                     got[i].nkeys);
+    for (unsigned k = 0; k < KEYS && k < got[i].nkeys && m > 0 && (size_t)m < sizeof line; k++)
+      m += snprintf(line + m, sizeof line - (size_t)m, " %p", got[i].keys[k]);
+    say(line);
+    for (unsigned f = 0; f < got[i].nfds && got[i].p != NULL; f++) {
+      const void *now[EPOLL_WAIT_KEYS];
+      int         k = descriptor_wait_keys(got[i].p, got[i].fds[f], now, EPOLL_WAIT_KEYS);
+      bool        lost = false;
+
+      m = snprintf(line, sizeof line, "      fd %u ready &%X keys", got[i].fds[f],
+                   (unsigned)descriptor_ready(got[i].p, got[i].fds[f]));
+      for (int j = 0; j < k && j < KEYS && m > 0 && (size_t)m < sizeof line; j++) {
+        bool held = got[i].all;
+        for (unsigned h = 0; h < got[i].nkeys && h < KEYS; h++)
+          held |= got[i].keys[h] == now[j];
+        lost |= !held;
+        m += snprintf(line + m, sizeof line - (size_t)m, " %p%s", now[j], held ? "" : "(not held)");
+      }
+      if (k < 0 && m > 0 && (size_t)m < sizeof line)
+        snprintf(line + m, sizeof line - (size_t)m, " (all)");
+      say(line);
+      (void)lost;
+    }
   }
 }
