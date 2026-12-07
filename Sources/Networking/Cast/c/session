@@ -1,0 +1,1066 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* session.c: the Cast module's worker (h.castmod): finding receivers and
+ * running a cast, on the Internet module's sockets.
+ *
+ * Finding: while casting is on, a question for _display._tcp (c.dnssd)
+ * every 5 s while the page or chooser asks (Cast_Scan) and every 30 s
+ * otherwise, from a port of our own (the answers come back to it) and from
+ * 5353 in the group (SO_REUSEADDR, as NetPrinters, SMB and ADB share it),
+ * where announcements are heard too; and the WiFi module's P2P peers
+ * (c.p2p) when it has Wi-Fi Direct.
+ *
+ * A cast, over the network (MS-MICE, [MS-MICE] 3.2.5): TCP to the sink's
+ * 7250; our RTSP port (7236, or the next free) listened on; Source Ready
+ * sent; the sink connects to it within 15 s.  Over Wi-Fi Direct: the
+ * group made (c.p2p), the sink connects to the RTSP port our WFD element
+ * gives.  Then the WFD session (c.wfds) to PLAY, and the stream: a frame
+ * from c.capture every 1/fps s, H.264 from c.encode, LPCM from c.audio
+ * every 10 ms, all in the transport stream of c.ts, sent by RTP over UDP
+ * to the port the sink gave.  The worker stays in the session until it
+ * ends; Socket_Select's timeout is its sleep.
+ *
+ * The bit rate adapts: it starts from the quality's share for the size;
+ * a send the stack cannot take (its buffer full) or a frame that took
+ * longer to encode than its interval brings it down by a fifth; five
+ * seconds of neither take it back up a tenth, to the quality's ceiling. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "time.h"
+
+#include "capture.h"
+#include "castmod.h"
+
+#define Socket_Creat       0x41200
+#define Socket_Bind        0x41201
+#define Socket_Listen      0x41202
+#define Socket_Accept      0x41203
+#define Socket_Connect     0x41204
+#define Socket_Recv        0x41205
+#define Socket_Recvfrom    0x41206
+#define Socket_Send        0x41208
+#define Socket_Sendto      0x41209
+#define Socket_Setsockopt  0x4120C
+#define Socket_Getsockopt  0x4120D
+#define Socket_Getsockname 0x4120F
+#define Socket_Close       0x41210
+#define Socket_Select      0x41211
+#define Socket_Ioctl       0x41212
+#define AF_INET            2L
+#define SOCK_STREAM        1L
+#define SOCK_DGRAM         2L
+#define SOL_SOCKET         0xFFFFL
+#define SO_REUSEADDR       0x0004L
+#define SO_SNDBUF          0x1001L
+#define SO_ERROR           0x1007L
+#define IPPROTO_IP         0L
+#define IP_ADD_MEMBERSHIP  12L
+#define FIONBIO            0x8004667EL
+#define MDNS_GROUP         0xE00000FBu
+#define RTSP_PORT          7236u
+#define RTP_PORT           19000u
+#define CONFIG_READ        "<Boot$ChoicesRW>.Cast.Config"
+#define CONFIG_DIR         "<Boot$ChoicesRW>.Cast"
+
+/* --- sockets ----------------------------------------------------------------- */
+
+static void sa_make(uint8_t sa[16], uint32_t addr, unsigned port)
+{
+  memset(sa, 0, 16);
+  sa[0] = 16;
+  sa[1] = (uint8_t)AF_INET;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  sa[4] = (uint8_t)(addr >> 24);
+  sa[5] = (uint8_t)(addr >> 16);
+  sa[6] = (uint8_t)(addr >> 8);
+  sa[7] = (uint8_t)addr;
+}
+
+static void sclose(long *s)
+{
+  if (*s >= 0)
+    (void)_swix(Socket_Close, _IN(0), *s);
+  *s = -1;
+}
+
+static long sopen(long type, unsigned port, bool reuse)
+{
+  long    s = -1, one = 1;
+  uint8_t sa[16];
+
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), AF_INET, type, 0L, &s) != NULL || s < 0)
+    return -1;
+  if (reuse)
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_REUSEADDR, &one, 4L);
+  sa_make(sa, 0, port);
+  if (_swix(Socket_Bind, _INR(0, 2), s, sa, 16L) != NULL || _swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one) != NULL) {
+    sclose(&s);
+    return -1;
+  }
+  return s;
+}
+
+/* Which of the sockets given are readable (and the one writable, if w
+ * is not -1), waiting up to us. */
+static unsigned sselect(const long *r, unsigned n, long w, uint32_t us, bool *writable)
+{
+  uint8_t rset[32], wset[32];
+  int64_t tv[2] = { (int64_t)(us / 1000000u), (int64_t)(us % 1000000u) };
+  long    found = 0, top = 0;
+  unsigned bits = 0;
+
+  memset(rset, 0, sizeof rset);
+  memset(wset, 0, sizeof wset);
+  for (unsigned i = 0; i < n; i++)
+    if (r[i] >= 0 && r[i] < 256) {
+      rset[r[i] / 8] |= (uint8_t)(1u << (r[i] % 8));
+      if (r[i] + 1 > top)
+        top = r[i] + 1;
+    }
+  if (w >= 0 && w < 256) {
+    wset[w / 8] |= (uint8_t)(1u << (w % 8));
+    if (w + 1 > top)
+      top = w + 1;
+  }
+  if (writable != NULL)
+    *writable = false;
+  if (top == 0) {
+    /* Nothing to wait on: the select still sleeps for us. */
+    (void)_swix(Socket_Select, _INR(0, 4) | _OUT(0), 0L, NULL, NULL, NULL, tv, &found);
+    return 0;
+  }
+  if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), top, rset, w >= 0 ? wset : NULL, NULL, tv, &found) != NULL ||
+      found <= 0)
+    return 0;
+  for (unsigned i = 0; i < n; i++)
+    if (r[i] >= 0 && r[i] < 256 && (rset[r[i] / 8] & (1u << (r[i] % 8))) != 0)
+      bits |= 1u << i;
+  if (writable != NULL && w >= 0 && w < 256)
+    *writable = (wset[w / 8] & (1u << (w % 8))) != 0;
+  return bits;
+}
+
+static void dotted(uint32_t a, char *out, size_t size)
+{
+  snprintf(out, size, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16 & 255), (unsigned)(a >> 8 & 255),
+           (unsigned)(a & 255));
+}
+
+static uint32_t parse_dotted(const char *s)
+{
+  uint32_t a = 0;
+
+  for (int i = 0; i < 4; i++) {
+    char         *end;
+    unsigned long v = strtoul(s, &end, 10);
+
+    if (end == s || v > 255 || (i < 3 && *end != '.') || (i == 3 && *end > ' '))
+      return 0;
+    a = a << 8 | (uint32_t)v;
+    s = end + 1;
+  }
+  return a;
+}
+
+/* --- settings and remembered receivers --------------------------------------- */
+
+void settings_load(void)
+{
+  FILE *f = fopen(CONFIG_READ, "r");
+  char  line[256];
+
+  g.flags = CASTF_ON | CASTF_SOUND | CASTF_REMEMBER;
+  g.quality = CASTQ_AUTO;
+  if (f == NULL)
+    return;
+  while (fgets(line, sizeof line, f) != NULL) {
+    char *nl = strchr(line, '\n');
+
+    if (nl != NULL)
+      *nl = 0;
+    if (strncmp(line, "flags ", 6) == 0)
+      g.flags = (uint32_t)strtoul(line + 6, NULL, 0);
+    else if (strncmp(line, "quality ", 8) == 0)
+      g.quality = (uint32_t)strtoul(line + 8, NULL, 0);
+    else if (strncmp(line, "receiver ", 9) == 0) {
+      /* receiver <id>|<name>|<address>|<type> */
+      char *id = line + 9, *name, *addr, *type;
+
+      if ((name = strchr(id, '|')) == NULL || (addr = strchr(name + 1, '|')) == NULL ||
+          (type = strchr(addr + 1, '|')) == NULL)
+        continue;
+      *name++ = 0;
+      *addr++ = 0;
+      *type++ = 0;
+      for (int i = 0; i < RECEIVERS_MOST; i++)
+        if (!g.rx[i].used) {
+          receiver_t *r = &g.rx[i];
+
+          memset(r, 0, sizeof *r);
+          r->used = true;
+          snprintf(r->r.id, sizeof r->r.id, "%s", id);
+          snprintf(r->r.name, sizeof r->r.name, "%s", name);
+          snprintf(r->r.address, sizeof r->r.address, "%s", addr);
+          r->r.type = (uint32_t)atoi(type);
+          r->r.signal = -1;
+          r->r.flags = CASTRF_REMEMBERED;
+          r->addr = parse_dotted(addr);
+          r->port = MICE_PORT;
+          break;
+        }
+    }
+  }
+  fclose(f);
+}
+
+void settings_save(void)
+{
+  FILE *f;
+
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, CONFIG_DIR, 0L);
+  if ((f = fopen(CONFIG_READ, "w")) == NULL)
+    return;
+  fprintf(f, "# Cast's settings (Networking.Cast); Configure's Casting page writes them\n");
+  fprintf(f, "flags %u\nquality %u\n", (unsigned)g.flags, (unsigned)g.quality);
+  for (int i = 0; i < RECEIVERS_MOST; i++)
+    if (g.rx[i].used && (g.rx[i].r.flags & CASTRF_REMEMBERED) != 0 && (g.flags & CASTF_REMEMBER) != 0)
+      fprintf(f, "receiver %s|%s|%s|%u\n", g.rx[i].r.id, g.rx[i].r.name, g.rx[i].r.address,
+              (unsigned)g.rx[i].r.type);
+  fclose(f);
+}
+
+/* --- the receivers ---------------------------------------------------------- */
+
+bool receiver_get(int i, cast_receiver_t *out, int *next)
+{
+  bool ok = false;
+
+  cast_lock();
+  for (; i >= 0 && i < RECEIVERS_MOST; i++)
+    if (g.rx[i].used) {
+      *out = g.rx[i].r;
+      *next = i + 1;
+      ok = true;
+      break;
+    }
+  cast_unlock();
+  return ok;
+}
+
+static int receiver_slot(const char *id)
+{
+  int free_one = -1;
+
+  for (int i = 0; i < RECEIVERS_MOST; i++) {
+    if (!g.rx[i].used) {
+      if (free_one < 0)
+        free_one = i;
+      continue;
+    }
+    if (strcasecmp(g.rx[i].r.id, id) == 0)
+      return i;
+  }
+  if (free_one >= 0) {
+    memset(&g.rx[free_one], 0, sizeof g.rx[0]);
+    g.rx[free_one].used = true;
+    snprintf(g.rx[free_one].r.id, sizeof g.rx[0].r.id, "%s", id);
+    g.rx[free_one].r.signal = -1;
+  }
+  return free_one;
+}
+
+int receiver_add_address(const char *address)
+{
+  uint32_t a = parse_dotted(address);
+  char     id[40];
+  int      i;
+
+  if (a == 0)
+    return -1;
+  snprintf(id, sizeof id, "ip:%s", address);
+  cast_lock();
+  if ((i = receiver_slot(id)) >= 0) {
+    receiver_t *r = &g.rx[i];
+
+    r->addr = a;
+    r->port = MICE_PORT;
+    snprintf(r->r.address, sizeof r->r.address, "%s", address);
+    if (r->r.name[0] == 0)
+      snprintf(r->r.name, sizeof r->r.name, "%s", address);
+    r->r.type = CASTR_PC;
+  }
+  cast_unlock();
+  cast_changed();
+  return i;
+}
+
+/* What c.dnssd found merged into the receivers. */
+static void merge_found(void)
+{
+  uint32_t now = cast_now_cs();
+
+  cast_lock();
+  for (unsigned k = 0; k < g.nfound; k++) {
+    dnssd_found_t *f = &g.found[k];
+    char           id[40];
+    int            i;
+
+    if (f->addr == 0)
+      continue;
+    snprintf(id, sizeof id, "mdns:%.34s", f->instance);
+    if ((i = receiver_slot(id)) < 0)
+      continue;
+    g.rx[i].addr = f->addr;
+    g.rx[i].port = f->port != 0 ? f->port : MICE_PORT;
+    g.rx[i].heard_cs = f->heard_cs;
+    dotted(f->addr, g.rx[i].r.address, sizeof g.rx[i].r.address);
+    snprintf(g.rx[i].r.name, sizeof g.rx[i].r.name, "%s", f->friendly[0] != 0 ? f->friendly : f->instance);
+    g.rx[i].r.type = CASTR_PC;           /* _display._tcp: Windows' Wireless Display, or its kind */
+    g.rx[i].r.signal = -1;
+    g.rx[i].r.flags |= CASTRF_SEEN;
+  }
+  /* Not heard for two minutes: no longer "seen"; forgotten unless kept. */
+  for (int i = 0; i < RECEIVERS_MOST; i++)
+    if (g.rx[i].used && (g.rx[i].r.flags & CASTRF_SEEN) != 0 && strncmp(g.rx[i].r.id, "mdns:", 5) == 0 &&
+        now - g.rx[i].heard_cs > 12000u) {
+      g.rx[i].r.flags &= ~CASTRF_SEEN;
+      if ((g.rx[i].r.flags & (CASTRF_REMEMBERED | CASTRF_CONNECTED)) == 0)
+        g.rx[i].used = false;
+    }
+  cast_unlock();
+}
+
+/* --- finding ------------------------------------------------------------------ */
+
+static long     s_browse = -1, s_mdns = -1;
+static uint32_t last_query_cs;
+static bool     mdns_tried;
+
+void discovery_close(void)
+{
+  sclose(&s_browse);
+  sclose(&s_mdns);
+  mdns_tried = false;
+}
+
+static void heard(long s)
+{
+  uint8_t buf[1500], sa[16];
+  int     salen = sizeof sa;
+  long    got = 0;
+
+  for (int n = 0; n < 16; n++) {
+    salen = sizeof sa;
+    if (_swix(Socket_Recvfrom, _INR(0, 5) | _OUT(0), s, buf, (long)sizeof buf, 0L, sa, &salen, &got) != NULL ||
+        got <= 0)
+      return;
+    if (dnssd_heard(buf, (size_t)got, (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7],
+                    cast_now_cs(), g.found, &g.nfound, DNSSD_MOST)) {
+      merge_found();
+      cast_changed();
+    }
+  }
+}
+
+static void discovery_step(void)
+{
+  uint32_t now = cast_now_cs();
+  bool     ask = g.want_scan || now - last_query_cs > 3000u;
+
+  if ((g.flags & CASTF_ON) == 0) {
+    discovery_close();
+    return;
+  }
+  if (s_browse < 0)
+    s_browse = sopen(SOCK_DGRAM, 0, false);
+  if (s_mdns < 0 && !mdns_tried) {
+    uint32_t group[2] = { 0, 0 };
+    uint8_t  *gb = (uint8_t *)group;
+
+    mdns_tried = true;
+    if ((s_mdns = sopen(SOCK_DGRAM, 5353, true)) >= 0) {
+      gb[0] = 224; gb[1] = 0; gb[2] = 0; gb[3] = 251;      /* imr_multiaddr; imr_interface any */
+      (void)_swix(Socket_Setsockopt, _INR(0, 4), s_mdns, IPPROTO_IP, IP_ADD_MEMBERSHIP, group, 8L);
+    }
+  }
+  if (ask && s_browse >= 0) {
+    uint8_t q[64], sa[16];
+    size_t  n = dnssd_query(q, sizeof q, (uint16_t)now);
+
+    sa_make(sa, MDNS_GROUP, 5353);
+    (void)_swix(Socket_Sendto, _INR(0, 5), s_browse, q, (long)n, 0L, sa, 16L);
+    if (s_mdns >= 0) {
+      q[0] = q[1] = 0;                   /* from 5353: id 0, answers to the group */
+      (void)_swix(Socket_Sendto, _INR(0, 5), s_mdns, q, (long)n, 0L, sa, 16L);
+    }
+    last_query_cs = now;
+    if (g.p2p_ok)
+      p2p_find(true);
+  }
+  g.want_scan = false;
+  {
+    long     socks[2] = { s_browse, s_mdns };
+    unsigned r = sselect(socks, 2, -1, 0, NULL);
+
+    if (r & 1u)
+      heard(s_browse);
+    if (r & 2u)
+      heard(s_mdns);
+  }
+  merge_found();
+  if (g.p2p_ok)
+    p2p_peers();
+}
+
+/* --- the session ---------------------------------------------------------------- */
+
+typedef struct {
+  int       rx;                          /* the receiver */
+  bool      p2p;
+  uint32_t  sink;                        /* its address */
+  long      s_mice, s_listen, s_rtsp, s_rtp;
+  unsigned  rtsp_port, rtp_port;
+  char      local_ip[20];
+  uint8_t   source_id[16];
+  char      inbuf[8192];
+  size_t    inlen;
+  wfds_t    w;
+  ts_t      ts;
+  enc_info_t enc;
+  bool      streaming, extend;
+  uint64_t  t0_us, next_frame_us, next_audio_us;
+  uint32_t  bitrate, bitrate_cap, bitrate_floor;
+  uint32_t  calm_since_cs;
+  bool      pressure;                    /* a send refused or a frame late since the last look */
+  uint32_t  sec_start_cs, sec_frames, sec_encode_us, sec_bytes;
+} sess_t;
+
+static sess_t *S;
+
+static uint64_t now_us(void)
+{
+  struct timespec t;
+
+  (void)timespec_get(&t, TIME_MONOTONIC);
+  return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+
+static void say(uint32_t state, const char *fmt, ...)
+{
+  va_list ap;
+
+  cast_lock();
+  g.status.state = state;
+  va_start(ap, fmt);
+  vsnprintf(g.status.message, sizeof g.status.message, fmt, ap);
+  va_end(ap);
+  cast_unlock();
+  cast_changed();
+  cast_log("Cast: %s", g.status.message);
+}
+
+static void send_rtsp(void *ctx, const char *text, size_t len)
+{
+  sess_t *s = ctx;
+  size_t  at = 0;
+
+  for (int tries = 0; at < len && tries < 50; tries++) {
+    long sent = 0;
+
+    if (_swix(Socket_Send, _INR(0, 3) | _OUT(0), s->s_rtsp, text + at, (long)(len - at), 0L, &sent) != NULL ||
+        sent <= 0) {
+      bool w = false;
+
+      (void)sselect(NULL, 0, s->s_rtsp, 10000, &w);
+      continue;
+    }
+    at += (size_t)sent;
+  }
+}
+
+static void send_rtp(void *ctx, const uint8_t *rtp, size_t len)
+{
+  sess_t *s = ctx;
+  uint8_t sa[16];
+
+  sa_make(sa, s->sink, s->w.sink.rtp_port);
+  for (int tries = 0; tries < 3; tries++) {
+    if (_swix(Socket_Sendto, _INR(0, 5), s->s_rtp, rtp, (long)len, 0L, sa, 16L) == NULL) {
+      s->sec_bytes += (uint32_t)len;
+      return;
+    }
+    s->pressure = true;
+    {
+      bool w = false;
+
+      (void)sselect(NULL, 0, s->s_rtp, 3000, &w);
+    }
+  }
+  g.status.dropped++;
+}
+
+static void local_address(long sock, char *out, size_t size)
+{
+  uint8_t sa[16];
+  int     len = sizeof sa;
+
+  memset(sa, 0, sizeof sa);
+  if (_swix(Socket_Getsockname, _INR(0, 2), sock, sa, &len) == NULL)
+    dotted((uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7], out, size);
+  else
+    snprintf(out, size, "0.0.0.0");
+}
+
+static void machine_name(char *out, size_t size)
+{
+  long n = 0;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Inet$HostName", out, (long)size - 1, 0L, 0L, &n) != NULL || n <= 0)
+    snprintf(out, size, "RiscOS-64");
+  else
+    out[n] = 0;
+}
+
+/* The quality's bit rate for a size: Auto about 0.13 bits a pixel at 30
+ * fps (8 Mbit/s at 1080p30), Sharp half as much again, Smooth two thirds;
+ * the floor a quarter of it. */
+static void rates_for(unsigned w, unsigned h, unsigned fps, uint32_t *start, uint32_t *cap, uint32_t *floor_)
+{
+  uint64_t base = (uint64_t)w * h * fps * 13u / 100u;
+
+  if (g.quality == CASTQ_SHARP)
+    base = base * 3u / 2u;
+  else if (g.quality == CASTQ_SMOOTH)
+    base = base * 2u / 3u;
+  if (base > 20000000u)
+    base = 20000000u;
+  *cap = (uint32_t)base;
+  *start = (uint32_t)(base * 3u / 4u);
+  *floor_ = (uint32_t)(base / 4u);
+}
+
+static void stream_stop(sess_t *s)
+{
+  if (s->streaming) {
+    audio_close();
+    enc_close();
+    cap_close();
+    ts_flush(&s->ts);
+  }
+  s->streaming = false;
+  cast_lock();
+  g.status.display = (uint32_t)-1;
+  cast_unlock();
+}
+
+static bool stream_start(sess_t *s)
+{
+  const char *why;
+  unsigned    w = s->w.choice.width, h = s->w.choice.height, fps = s->w.choice.fps > 30 ? 30 : s->w.choice.fps;
+  unsigned    level = s->w.choice.level == 1 ? 31 : s->w.choice.level == 2 ? 32 : s->w.choice.level == 4 ? 40
+                      : s->w.choice.level == 8 ? 41 : 42;
+  bool        hw_ok = true;
+
+  stream_stop(s);
+  rates_for(w, h, fps, &s->bitrate, &s->bitrate_cap, &s->bitrate_floor);
+  if ((why = cap_open(s->extend, w, h, g.rx[s->rx].r.name)) != NULL) {
+    say(CASTS_FAILED, "%s", why);
+    return false;
+  }
+  if ((why = enc_open(w, h, fps, s->bitrate, level, hw_ok, &s->enc)) != NULL) {
+    cap_close();
+    say(CASTS_FAILED, "%s", why);
+    return false;
+  }
+  ts_init(&s->ts, s->w.choice.audio, (uint32_t)now_us() | 1u, send_rtp, s);
+  if (s->w.choice.audio != 0 && (g.flags & CASTF_SOUND) != 0)
+    (void)audio_open(s->w.choice.audio == 2 ? 44100u : 48000u);
+  s->streaming = true;
+  s->t0_us = now_us();
+  s->next_frame_us = s->t0_us;
+  s->next_audio_us = s->t0_us;
+  s->calm_since_cs = cast_now_cs();
+  s->sec_start_cs = cast_now_cs();
+  s->sec_frames = s->sec_encode_us = s->sec_bytes = 0;
+  s->w.idr_wanted = true;
+  cast_lock();
+  g.status.width = w;
+  g.status.height = h;
+  g.status.fps = fps;
+  g.status.bitrate = s->bitrate;
+  g.status.audio = (g.flags & CASTF_SOUND) != 0 ? s->w.choice.audio : 0;
+  g.status.extend = s->extend ? 1 : 0;
+  g.status.frames = 0;
+  g.status.dropped = 0;
+  snprintf(g.status.encoder, sizeof g.status.encoder, "%s", s->enc.name);
+  snprintf(g.status.profile, sizeof g.status.profile, "%s %u.%u", s->w.choice.profile == WFD_PROFILE_CHP ? "CHP" : "CBP",
+           level / 10, level % 10);
+  cast_unlock();
+  say(CASTS_PLAYING, "Casting to %s, %ux%u at %u fps (%s)%s", g.rx[s->rx].r.name, w, h, fps, s->enc.name,
+      s->w.sink.hdcp ? "; the receiver offers HDCP, which is not used" : "");
+  return true;
+}
+
+/* One frame (if it is due) and the sound that has gathered. */
+static void stream_step(sess_t *s)
+{
+  uint64_t now = now_us();
+  unsigned fps = g.status.fps != 0 ? g.status.fps : 30;
+  uint64_t interval = 1000000u / fps;
+
+  if (s->w.choice.audio != 0) {
+    int16_t lr[480 * 2];
+
+    while (now >= s->next_audio_us) {
+      unsigned got = (g.flags & CASTF_SOUND) != 0 ? audio_take(lr, 480) : 0;
+
+      if (got < 480)
+        memset(lr + got * 2, 0, (480 - got) * 4u);
+      ts_audio(&s->ts, lr, 480, s->next_audio_us - s->t0_us);
+      s->next_audio_us += s->w.choice.audio == 2 ? 10884u : 10000u;
+      if (now - s->next_audio_us > 200000u)
+        s->next_audio_us = now;          /* fallen behind: start again from now */
+    }
+    ts_flush(&s->ts);
+  }
+  if (now >= s->next_frame_us) {
+    bool           changed = false, key = false;
+    const uint8_t *frame = cap_frame(&changed), *au = NULL;
+    uint64_t       t = now_us();
+    size_t         n;
+    bool           idr = s->w.idr_wanted;
+
+    s->w.idr_wanted = false;
+    n = enc_frame(frame, idr, now - s->t0_us, &au, &key);
+    t = now_us() - t;
+    s->sec_encode_us += (uint32_t)t;
+    if (n > 0) {
+      ts_video(&s->ts, au, n, now - s->t0_us, key);
+      cast_lock();
+      g.status.frames++;
+      cast_unlock();
+      s->sec_frames++;
+    }
+    s->next_frame_us += interval;
+    if (now_us() > s->next_frame_us) {
+      /* Late: the frames missed are dropped, and the rate is under pressure. */
+      uint64_t late = now_us() - s->next_frame_us;
+      uint32_t missed = (uint32_t)(late / interval) + 1u;
+
+      cast_lock();
+      g.status.dropped += missed;
+      cast_unlock();
+      s->next_frame_us += (uint64_t)missed * interval;
+      s->pressure = true;
+    }
+  }
+  /* Each second: the counts, and the bit rate adapted. */
+  if (cast_now_cs() - s->sec_start_cs >= 100u) {
+    uint32_t now_cs = cast_now_cs();
+
+    if (s->pressure) {
+      uint32_t b = s->bitrate * 4u / 5u;
+
+      s->bitrate = b < s->bitrate_floor ? s->bitrate_floor : b;
+      s->calm_since_cs = now_cs;
+      enc_bitrate(s->bitrate);
+    } else if (now_cs - s->calm_since_cs >= 500u && s->bitrate < s->bitrate_cap) {
+      uint32_t b = s->bitrate + s->bitrate / 10u;
+
+      s->bitrate = b > s->bitrate_cap ? s->bitrate_cap : b;
+      s->calm_since_cs = now_cs;
+      enc_bitrate(s->bitrate);
+    }
+    s->pressure = false;
+    cast_lock();
+    g.status.bitrate = s->enc.hardware ? s->enc.bitrate : s->bitrate;
+    g.status.encode_us = s->sec_frames != 0 ? s->sec_encode_us / s->sec_frames : 0;
+    g.status.cpu = s->sec_encode_us / 10000u;                /* per cent of one CPU over the second */
+    g.status.display = (uint32_t)cap_display_number();
+    cast_unlock();
+    cast_changed();
+    s->sec_start_cs = now_cs;
+    s->sec_frames = s->sec_encode_us = s->sec_bytes = 0;
+  }
+}
+
+static void session_end(sess_t *s, bool polite)
+{
+  if (polite && s->s_rtsp >= 0 && s->w.state >= WFDS_WAIT_M2 && s->w.state <= WFDS_PAUSED) {
+    /* M5 TEARDOWN; the sink's TEARDOWN is waited for a second. */
+    uint32_t until = cast_now_cs() + 100u;
+
+    wfds_teardown(&s->w);
+    while (cast_now_cs() < until && s->w.state != WFDS_DONE) {
+      long     socks[1] = { s->s_rtsp };
+      long     got = 0;
+
+      if (sselect(socks, 1, -1, 100000, NULL) & 1u) {
+        if (_swix(Socket_Recv, _INR(0, 3) | _OUT(0), s->s_rtsp, s->inbuf + s->inlen,
+                  (long)(sizeof s->inbuf - s->inlen), 0L, &got) != NULL || got <= 0)
+          break;
+        s->inlen += (size_t)got;
+        {
+          size_t used = wfds_input(&s->w, s->inbuf, s->inlen, cast_now_cs() * 10u);
+
+          memmove(s->inbuf, s->inbuf + used, s->inlen - used);
+          s->inlen -= used;
+        }
+      }
+    }
+  }
+  stream_stop(s);
+  if (s->s_mice >= 0) {
+    uint8_t m[600];
+    char    name[64];
+    size_t  n;
+
+    machine_name(name, sizeof name);
+    if ((n = mice_stop(m, sizeof m, name, s->source_id)) > 0)
+      (void)_swix(Socket_Send, _INR(0, 3), s->s_mice, m, (long)n, 0L);
+  }
+  sclose(&s->s_rtsp);
+  sclose(&s->s_listen);
+  sclose(&s->s_mice);
+  sclose(&s->s_rtp);
+  if (s->p2p)
+    p2p_disconnect();
+  cast_lock();
+  if (s->rx >= 0 && s->rx < RECEIVERS_MOST)
+    g.rx[s->rx].r.flags &= ~CASTRF_CONNECTED;
+  cast_unlock();
+}
+
+/* TCP to the sink's 7250, waiting up to 4 s. */
+static long connect_mice(uint32_t addr, unsigned port)
+{
+  long    s = -1, one = 1, err = 0;
+  int     len = 4;
+  uint8_t sa[16];
+  bool    w = false;
+
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), AF_INET, SOCK_STREAM, 0L, &s) != NULL || s < 0)
+    return -1;
+  (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one);
+  sa_make(sa, addr, port);
+  (void)_swix(Socket_Connect, _INR(0, 2), s, sa, 16L);
+  (void)sselect(NULL, 0, s, 4000000u, &w);
+  if (!w || _swix(Socket_Getsockopt, _INR(0, 4), s, SOL_SOCKET, SO_ERROR, &err, &len) != NULL || err != 0) {
+    sclose(&s);
+    return -1;
+  }
+  return s;
+}
+
+static void run_session(int rx)
+{
+  sess_t  *s = calloc(1, sizeof *s);
+  receiver_t r;
+  uint32_t start_cs = cast_now_cs();
+  char     name[64];
+  unsigned pw, ph;
+  wfd_source_t src;
+  bool     hw;
+
+  if (s == NULL) {
+    say(CASTS_FAILED, "Not enough memory to cast");
+    return;
+  }
+  S = s;
+  s->rx = rx;
+  s->s_mice = s->s_listen = s->s_rtsp = s->s_rtp = -1;
+  cast_lock();
+  r = g.rx[rx];
+  g.rx[rx].r.flags |= CASTRF_CONNECTED;
+  g.session = true;
+  memset(&g.status, 0, sizeof g.status);
+  g.status.display = (uint32_t)-1;
+  snprintf(g.status.receiver, sizeof g.status.receiver, "%s", r.r.name);
+  snprintf(g.status.id, sizeof g.status.id, "%s", r.r.id);
+  s->extend = (g.flags & CASTF_EXTEND) != 0;
+  cast_unlock();
+  machine_name(name, sizeof name);
+  for (int i = 0; i < 16; i++)
+    s->source_id[i] = (uint8_t)(name[i % (int)(strlen(name) + 1)] ^ (0x5A + i));
+  s->p2p = (r.r.flags & CASTRF_P2P) != 0;
+
+  /* Our RTSP port, then the way to the sink. */
+  for (unsigned p = RTSP_PORT; p < RTSP_PORT + 8 && s->s_listen < 0; p++)
+    if ((s->s_listen = sopen(SOCK_STREAM, p, true)) >= 0) {
+      s->rtsp_port = p;
+      (void)_swix(Socket_Listen, _INR(0, 1), s->s_listen, 1L);
+    }
+  if (s->s_listen < 0) {
+    say(CASTS_FAILED, "Could not listen on port %u for the receiver", RTSP_PORT);
+    goto out;
+  }
+  if (s->p2p) {
+    char why[128];
+
+    say(CASTS_CONNECTING, "Connecting to %s over Wi-Fi Direct", r.r.name);
+    if (!p2p_connect(rx, g.pin_given ? g.pin : NULL, why, sizeof why)) {
+      say(CASTS_FAILED, "%s", why);
+      goto out;
+    }
+    for (;;) {
+      uint32_t peer = 0, ours = 0;
+      char     pin[16] = "";
+      int      st = p2p_connected(&peer, &ours, why, sizeof why, pin, sizeof pin);
+
+      if (g.want_disconnect)
+        goto out;
+      if (st > 0 && peer != 0) {
+        s->sink = peer;
+        dotted(ours, s->local_ip, sizeof s->local_ip);
+        break;
+      }
+      if (st < 0) {
+        say(CASTS_FAILED, "%s", why);
+        goto out;
+      }
+      if (pin[0] != 0)
+        say(CASTS_PIN, "Type %s on %s", pin, r.r.name);
+      if (cast_now_cs() - start_cs > 6000u) {
+        say(CASTS_FAILED, "%s did not make a Wi-Fi Direct group in 60 seconds", r.r.name);
+        goto out;
+      }
+      (void)sselect(NULL, 0, -1, 200000, NULL);
+    }
+  } else {
+    uint8_t m[600];
+    size_t  n;
+
+    say(CASTS_CONNECTING, "Connecting to %s", r.r.name);
+    s->sink = r.addr;
+    if ((s->s_mice = connect_mice(r.addr, r.port != 0 ? r.port : MICE_PORT)) < 0) {
+      say(CASTS_FAILED, "%s does not answer on port %u: is it ready to receive (Windows: Connect or Wireless Display open)?",
+          r.r.name, r.port != 0 ? r.port : MICE_PORT);
+      goto out;
+    }
+    local_address(s->s_mice, s->local_ip, sizeof s->local_ip);
+    if ((n = mice_source_ready(m, sizeof m, name, (uint16_t)s->rtsp_port, s->source_id)) == 0 ||
+        _swix(Socket_Send, _INR(0, 3), s->s_mice, m, (long)n, 0L) != NULL) {
+      say(CASTS_FAILED, "Could not tell %s this computer is ready", r.r.name);
+      goto out;
+    }
+  }
+
+  /* The sink connects to our RTSP port. */
+  say(CASTS_CONNECTING, "Waiting for %s to connect back", r.r.name);
+  for (;;) {
+    long     socks[2] = { s->s_listen, s->s_mice };
+    unsigned got = sselect(socks, 2, -1, 200000, NULL);
+
+    if (g.want_disconnect)
+      goto out;
+    if (got & 1u) {
+      uint8_t sa[16];
+      int     salen = sizeof sa;
+      long    c = -1, one = 1;
+
+      if (_swix(Socket_Accept, _INR(0, 2) | _OUT(0), s->s_listen, sa, &salen, &c) == NULL && c >= 0) {
+        (void)_swix(Socket_Ioctl, _INR(0, 2), c, FIONBIO, &one);
+        s->s_rtsp = c;
+        if (s->local_ip[0] == 0 || strcmp(s->local_ip, "0.0.0.0") == 0)
+          local_address(c, s->local_ip, sizeof s->local_ip);
+        break;
+      }
+    }
+    if (got & 2u) {
+      uint8_t buf[256];
+      long    n = 0;
+
+      if (_swix(Socket_Recv, _INR(0, 3) | _OUT(0), s->s_mice, buf, (long)sizeof buf, 0L, &n) != NULL || n <= 0) {
+        say(CASTS_FAILED, "%s closed the connection: it may want a PIN or encryption (on Windows, set "
+            "Projecting to this PC, Require PIN to Never)", r.r.name);
+        goto out;
+      }
+    }
+    if (cast_now_cs() - start_cs > 2000u) {
+      say(CASTS_FAILED, "%s did not connect back to port %u in 20 seconds (a firewall on this network?)", r.r.name,
+          s->rtsp_port);
+      goto out;
+    }
+  }
+
+  /* RTP's socket, then M1. */
+  for (unsigned p = RTP_PORT; p < RTP_PORT + 40 && s->s_rtp < 0; p += 2)
+    if ((s->s_rtp = sopen(SOCK_DGRAM, p, true)) >= 0)
+      s->rtp_port = p;
+  if (s->s_rtp < 0) {
+    say(CASTS_FAILED, "No port for the stream");
+    goto out;
+  }
+  {
+    long big = 512 * 1024;
+
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s->s_rtp, SOL_SOCKET, SO_SNDBUF, &big, 4L);
+  }
+  cap_primary_size(&pw, &ph);
+  memset(&src, 0, sizeof src);
+  enc_limits(true, &src.max_pixels, &src.max_rate, &hw);
+  if (g.quality == CASTQ_SMOOTH)
+    src.max_rate = src.max_rate < 1280u * 720u * 30u ? src.max_rate : 1280u * 720u * 30u;
+  else if (g.quality == CASTQ_SHARP)
+    src.max_rate = 1920u * 1080u * 30u;
+  src.high = false;
+  src.audio = true;
+  say(CASTS_NEGOTIATING, "Agreeing a format with %s", r.r.name);
+  wfds_start(&s->w, send_rtsp, s, s->local_ip, &src, s->extend ? 0 : pw, s->extend ? 0 : ph, 30, s->rtp_port,
+             cast_now_cs() * 10u);
+
+  for (;;) {
+    long     socks[2] = { s->s_rtsp, s->s_mice };
+    uint64_t now = now_us();
+    uint32_t wait = 200000;
+
+    if (s->streaming) {
+      uint64_t due = s->next_frame_us < s->next_audio_us ? s->next_frame_us : s->next_audio_us;
+
+      wait = due > now ? (uint32_t)(due - now) : 0;
+      if (wait > 20000)
+        wait = 20000;
+    }
+    {
+      unsigned got = sselect(socks, 2, -1, wait, NULL);
+
+      if (got & 1u) {
+        long n = 0;
+
+        if (_swix(Socket_Recv, _INR(0, 3) | _OUT(0), s->s_rtsp, s->inbuf + s->inlen,
+                  (long)(sizeof s->inbuf - s->inlen), 0L, &n) != NULL || n <= 0) {
+          say(CASTS_IDLE, "%s closed the cast", r.r.name);
+          break;
+        }
+        s->inlen += (size_t)n;
+        {
+          size_t used = wfds_input(&s->w, s->inbuf, s->inlen, cast_now_cs() * 10u);
+
+          memmove(s->inbuf, s->inbuf + used, s->inlen - used);
+          s->inlen -= used;
+          if (s->inlen == sizeof s->inbuf)
+            s->inlen = 0;
+        }
+      }
+      if (got & 2u) {
+        uint8_t buf[256];
+        long    n = 0;
+
+        if (_swix(Socket_Recv, _INR(0, 3) | _OUT(0), s->s_mice, buf, (long)sizeof buf, 0L, &n) != NULL || n <= 0)
+          sclose(&s->s_mice);            /* 7250 gone: RTSP decides */
+      }
+    }
+    if (!wfds_tick(&s->w, cast_now_cs() * 10u)) {
+      if (s->w.state == WFDS_DONE)
+        say(CASTS_IDLE, "%s ended the cast", r.r.name);
+      else
+        say(CASTS_FAILED, "%s", s->w.why);
+      break;
+    }
+    if (s->w.state == WFDS_WAIT_M4R && g.nmodes == 0) {
+      unsigned n = wfd_modes(&s->w.sink, &src, g.modes, sizeof g.modes / sizeof g.modes[0]);
+
+      cast_lock();
+      g.nmodes = n;
+      cast_unlock();
+    }
+    if (s->w.play_now) {
+      s->w.play_now = false;
+      if (!stream_start(s))
+        break;
+    }
+    if (s->w.new_format) {
+      s->w.new_format = false;
+      if (!stream_start(s))
+        break;
+    }
+    if (g.want_mode) {
+      g.want_mode = false;
+      s->extend = g.mode_extend;
+      if (g.mode_w != 0 && (g.mode_w != s->w.choice.width || g.mode_h != s->w.choice.height ||
+                            (g.mode_fps != 0 && g.mode_fps != s->w.choice.fps))) {
+        if (!wfds_change(&s->w, g.mode_w, g.mode_h, g.mode_fps))
+          (void)stream_start(s);
+      } else if (s->streaming && s->extend != cap_extending())
+        (void)stream_start(s);
+    }
+    if (g.want_disconnect) {
+      session_end(s, true);
+      say(CASTS_IDLE, "Stopped casting to %s", r.r.name);
+      goto done;
+    }
+    if (s->streaming && s->w.state == WFDS_PLAYING)
+      stream_step(s);
+  }
+out:
+  session_end(s, false);
+done:
+  free(s);
+  S = NULL;
+  cast_lock();
+  g.session = false;
+  g.nmodes = 0;
+  g.want_disconnect = false;
+  g.pin_given = false;
+  if (g.status.state != CASTS_FAILED)
+    g.status.state = CASTS_IDLE;
+  cast_unlock();
+  cast_changed();
+}
+
+/* --- the worker's pass ------------------------------------------------------ */
+
+void session_work(void)
+{
+  int want;
+
+  if (g.want_save) {
+    g.want_save = false;
+    settings_save();
+  }
+  want = g.want_connect;
+  if (want >= 0) {
+    g.want_connect = -1;
+    g.want_disconnect = false;
+    discovery_close();
+    if (g.flags & CASTF_REMEMBER) {
+      cast_lock();
+      g.rx[want].r.flags |= CASTRF_REMEMBERED;
+      cast_unlock();
+      settings_save();
+    }
+    run_session(want);
+    return;
+  }
+  discovery_step();
+}
+
+void session_finalise(void)
+{
+  discovery_close();
+}

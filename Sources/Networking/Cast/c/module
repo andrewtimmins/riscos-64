@@ -1,0 +1,531 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: the Cast module (Doc.Plans.Casting, Doc.Interface.Casting):
+ * a Miracast (Wi-Fi Display) source.  Its SWIs, *Cast, the GraphicsV
+ * claim its extend display needs (c.capture), and the worker that finds
+ * receivers and runs a cast (c.session), woken by a ticker each half
+ * second, as VNCServer's is (a ticker never waits; the worker may). */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "modlog.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+
+#include "CastHdr.h"
+#include "capture.h"
+#include "castmod.h"
+#include "vnc.h"
+
+#define TICK_CS   50L
+#define GraphicsV 0x2AL
+
+extern void cast_tick_entry(void);
+extern void cast_work_entry(void);
+extern void cast_graphicsv_entry(void);
+const void *Resources(void);
+
+cast_t g;
+
+static messages_t    messages = MESSAGES_INIT("Resources:$.Resources.Cast.Messages");
+static volatile int  held;
+static unsigned long worker;
+static bool          ticking, claimed, closing;
+
+/* --- for the other files ------------------------------------------------ */
+
+void cast_lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+void cast_unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+void cast_changed(void)
+{
+  __atomic_add_fetch(&g.changes, 1u, __ATOMIC_RELEASE);
+}
+
+uint32_t cast_now_cs(void)
+{
+  long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (uint32_t)t;
+}
+
+/* As VNCServer's vnc_log: the debug port's routine (OS_ReadSysInfo 11). */
+void cast_log(const char *fmt, ...)
+{
+  static void (*put)(long c);
+  char        line[256];
+  va_list     ap;
+
+  if (put == NULL) {
+    long r0 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUT(0), 11L, &r0) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+void cast_wake(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+/* VNCServer's c.screen, which mirroring uses, reports through these. */
+_kernel_oserror *vnc_error(unsigned offset, const char *token_default, const char *p0)
+{
+  return messages_error(&messages, (int)(CAST_ERR_BASE + 16u + offset), token_default, p0, NULL);
+}
+
+void vnc_log(const char *token_default, const char *p0, const char *p1, const char *p2)
+{
+  char              line[256];
+  const char *const params[4] = { p0, p1, p2, NULL };
+
+  messages_text(&messages, token_default, line, sizeof line, params);
+  cast_log("%s", line);
+}
+
+static _kernel_oserror *err(unsigned offset, const char *token_default, const char *p0)
+{
+  return messages_error(&messages, (int)(CAST_ERR_BASE + offset), token_default, p0, NULL);
+}
+
+static void say(const char *fmt, ...)
+{
+  char    line[256];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  modlog_say(line);
+}
+
+/* --- the worker and its ticker ------------------------------------------ */
+
+_kernel_oserror *cast_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *cast_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (!g.session)
+    cast_wake();
+  return NULL;
+}
+
+_kernel_oserror *cast_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *cast_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (closing)
+    return NULL;
+  /* WiFi_P2P comes with the WiFi module, which may be loaded later. */
+  if (!g.p2p_ok && (g.flags & CASTF_ON) != 0) {
+    static uint32_t looked;
+
+    if (looked == 0 || cast_now_cs() - looked > 1000u) {
+      long st = 0;
+
+      looked = cast_now_cs() | 1u;
+      g.p2p_ok = _swix(0x81CD3, _IN(0) | _OUT(0), 8L, &st) == NULL;
+    }
+  }
+  session_work();
+  return NULL;
+}
+
+/* --- the SWIs ------------------------------------------------------------ */
+
+static int find_receiver(const char *key)
+{
+  int found = -1;
+
+  cast_lock();
+  for (int i = 0; i < RECEIVERS_MOST && found < 0; i++)
+    if (g.rx[i].used && (strcasecmp(g.rx[i].r.id, key) == 0 || strcasecmp(g.rx[i].r.name, key) == 0 ||
+                         strcasecmp(g.rx[i].r.address, key) == 0))
+      found = i;
+  cast_unlock();
+  return found;
+}
+
+static _kernel_oserror *connect_to(const char *key, long flags)
+{
+  int i = find_receiver(key);
+
+  if (g.session || g.want_connect >= 0)
+    return err(1, "Busy:Already casting: disconnect first", NULL);
+  if ((g.flags & CASTF_ON) == 0)
+    return err(2, "Off:Casting is off", NULL);
+  if (i < 0 && (i = receiver_add_address(key)) < 0)
+    return err(3, "NoRx:No receiver called %0", key);
+  cast_lock();
+  if (flags >= 0) {
+    if (flags & 1)
+      g.flags |= CASTF_EXTEND;
+    else
+      g.flags &= ~CASTF_EXTEND;
+  }
+  g.want_disconnect = false;
+  g.want_connect = i;
+  g.status.state = CASTS_CONNECTING;
+  snprintf(g.status.receiver, sizeof g.status.receiver, "%s", g.rx[i].r.name);
+  g.status.message[0] = 0;
+  cast_unlock();
+  cast_changed();
+  cast_wake();
+  return NULL;
+}
+
+_kernel_oserror *cast_swi(int swi_offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *cast_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (swi_offset) {
+  case Cast_Control - Cast_Control:
+    if (r->r[0] == 1) {
+      bool was_on = (g.flags & CASTF_ON) != 0;
+
+      cast_lock();
+      g.flags = (uint32_t)r->r[1];
+      g.quality = (uint32_t)r->r[2] <= CASTQ_SMOOTH ? (uint32_t)r->r[2] : CASTQ_AUTO;
+      cast_unlock();
+      if (was_on && (g.flags & CASTF_ON) == 0 && g.session)
+        g.want_disconnect = true;
+      g.want_save = true;
+      cast_changed();
+      cast_wake();
+    }
+    r->r[1] = (long)g.flags;
+    r->r[2] = (long)g.quality;
+    return NULL;
+  case Cast_Receivers - Cast_Control: {
+    cast_receiver_t rec;
+    int             next = -1;
+
+    if (receiver_get((int)r->r[0], &rec, &next)) {
+      size_t n = (size_t)r->r[2] < sizeof rec ? (size_t)r->r[2] : sizeof rec;
+
+      memcpy((void *)r->r[1], &rec, n);
+      r->r[0] = next;
+    } else
+      r->r[0] = -1;
+    r->r[2] = (long)sizeof rec;
+    return NULL;
+  }
+  case Cast_Connect - Cast_Control:
+    return connect_to((const char *)r->r[0], r->r[1]);
+  case Cast_Disconnect - Cast_Control:
+    if (g.session || g.want_connect >= 0) {
+      g.want_connect = -1;
+      g.want_disconnect = true;
+      cast_wake();
+    }
+    return NULL;
+  case Cast_Status - Cast_Control: {
+    size_t n = (size_t)r->r[2] < sizeof g.status ? (size_t)r->r[2] : sizeof g.status;
+
+    cast_lock();
+    if (r->r[1] != 0)
+      memcpy((void *)r->r[1], &g.status, n);
+    cast_unlock();
+    r->r[0] = (long)__atomic_load_n(&g.changes, __ATOMIC_ACQUIRE);
+    r->r[2] = (long)sizeof g.status;
+    return NULL;
+  }
+  case Cast_PIN - Cast_Control:
+    cast_lock();
+    snprintf(g.pin, sizeof g.pin, "%s", (const char *)r->r[0]);
+    cast_unlock();
+    g.pin_given = true;
+    cast_wake();
+    return NULL;
+  case Cast_Scan - Cast_Control:
+    g.want_scan = true;
+    cast_wake();
+    return NULL;
+  case Cast_Modes - Cast_Control: {
+    long i = r->r[0];
+
+    cast_lock();
+    if (i >= 0 && (unsigned long)i < g.nmodes) {
+      r->r[1] = (long)g.modes[i].width;
+      r->r[2] = (long)g.modes[i].height;
+      r->r[3] = (long)g.modes[i].fps;
+      r->r[0] = (unsigned long)(i + 1) < g.nmodes ? i + 1 : -1;
+    } else
+      r->r[0] = -1;
+    cast_unlock();
+    return NULL;
+  }
+  case Cast_SetMode - Cast_Control:
+    cast_lock();
+    g.mode_w = (unsigned)r->r[0];
+    g.mode_h = (unsigned)r->r[1];
+    g.mode_fps = (unsigned)r->r[2];
+    g.mode_extend = (r->r[3] & 1) != 0;
+    if (g.mode_extend)
+      g.flags |= CASTF_EXTEND;
+    else
+      g.flags &= ~CASTF_EXTEND;
+    cast_unlock();
+    g.want_mode = true;
+    g.want_save = true;
+    cast_wake();
+    return NULL;
+  case Cast_Forget - Cast_Control: {
+    int i = find_receiver((const char *)r->r[0]);
+
+    if (i < 0)
+      return err(3, "NoRx:No receiver called %0", (const char *)r->r[0]);
+    cast_lock();
+    g.rx[i].r.flags &= ~CASTRF_REMEMBERED;
+    if ((g.rx[i].r.flags & (CASTRF_SEEN | CASTRF_CONNECTED)) == 0)
+      g.rx[i].used = false;
+    cast_unlock();
+    g.want_save = true;
+    cast_changed();
+    cast_wake();
+    return NULL;
+  }
+  default:
+    return err(6, "BadSWI:Cast has no such SWI", NULL);
+  }
+}
+
+/* --- *Cast ----------------------------------------------------------------- */
+
+static const char *const state_words[] = { "idle", "connecting", "agreeing a format", "casting", "waiting for a PIN",
+                                           "failed" };
+static const char *const type_words[] = { "PC", "TV", "dongle" };
+
+static void show_status(void)
+{
+  cast_status_t s;
+  int           i = 0, next = 0;
+  cast_receiver_t rec;
+
+  cast_lock();
+  s = g.status;
+  cast_unlock();
+  say("Cast: casting is %s; quality %s; sound %s; %s", (g.flags & CASTF_ON) ? "on" : "off",
+      g.quality == CASTQ_SHARP ? "Sharp" : g.quality == CASTQ_SMOOTH ? "Smooth" : "Auto",
+      (g.flags & CASTF_SOUND) ? "on the receiver" : "here", (g.flags & CASTF_EXTEND) ? "extends" : "mirrors");
+  say("Cast: Wi-Fi Direct %s", g.p2p_ok ? "available" : "not available (no WiFi_P2P)");
+  say("Cast: %s%s%s", state_words[s.state <= CASTS_FAILED ? s.state : 0], s.message[0] ? ": " : "", s.message);
+  if (s.state == CASTS_PLAYING)
+    say("Cast: %ux%u at %u fps, %u kbit/s, %s %s, %u frames (%u dropped), %u us a frame, %u%% CPU, %s",
+        (unsigned)s.width, (unsigned)s.height, (unsigned)s.fps, (unsigned)(s.bitrate / 1000u), s.encoder, s.profile,
+        (unsigned)s.frames, (unsigned)s.dropped, (unsigned)s.encode_us, (unsigned)s.cpu,
+        s.audio == 0 ? "no sound" : "LPCM sound");
+  while (receiver_get(i, &rec, &next)) {
+    say("  %-24s %-6s %-17s %s%s%s%s", rec.name, type_words[rec.type <= 2 ? rec.type : 0], rec.address,
+        (rec.flags & CASTRF_SEEN) ? "seen " : "", (rec.flags & CASTRF_REMEMBERED) ? "remembered " : "",
+        (rec.flags & CASTRF_CONNECTED) ? "connected " : "", (rec.flags & CASTRF_P2P) ? "Wi-Fi Direct" : "");
+    i = next;
+  }
+}
+
+int cast_selftest(void (*report)(const char *fmt, ...));
+
+_kernel_oserror *cast_command(const char *args, int argc, int cmd_no, void *pw);
+_kernel_oserror *cast_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  char word[16], rest[128];
+  int  n = 0;
+
+  (void)cmd_no;
+  (void)pw;
+  word[0] = rest[0] = 0;
+  if (argc > 0) {
+    const char *p = args;
+    size_t      k = 0;
+
+    while (*p == ' ')
+      p++;
+    while (*p > ' ' && k < sizeof word - 1)
+      word[k++] = *p++;
+    word[k] = 0;
+    while (*p == ' ')
+      p++;
+    for (k = 0; p[k] >= ' ' && k < sizeof rest - 1; k++)
+      rest[k] = p[k];
+    rest[k] = 0;
+    while (k > 0 && rest[k - 1] == ' ')
+      rest[--k] = 0;
+    n = word[0] != 0;
+  }
+  if (n <= 0 || strcasecmp(word, "Status") == 0) {
+    show_status();
+    return NULL;
+  }
+  if (strcasecmp(word, "Scan") == 0) {
+    g.want_scan = true;
+    cast_wake();
+    say("Cast: looking for receivers; *Cast Status lists them");
+    return NULL;
+  }
+  if (strcasecmp(word, "Connect") == 0) {
+    if (rest[0] == 0)
+      return err(4, "Syntax:Syntax: *Cast [Status | Scan | Connect <receiver> [Extend] | Disconnect | On | Off | Test]", NULL);
+    {
+      long  flags = -1;
+      char *x = strstr(rest, " Extend");
+
+      if (x == NULL)
+        x = strstr(rest, " extend");
+      if (x != NULL) {
+        *x = 0;
+        flags = 1;
+      }
+      return connect_to(rest, flags);
+    }
+  }
+  if (strcasecmp(word, "Disconnect") == 0) {
+    g.want_connect = -1;
+    g.want_disconnect = true;
+    cast_wake();
+    return NULL;
+  }
+  if (strcasecmp(word, "On") == 0 || strcasecmp(word, "Off") == 0) {
+    bool on = strcasecmp(word, "On") == 0;
+
+    cast_lock();
+    if (on)
+      g.flags |= CASTF_ON;
+    else
+      g.flags &= ~CASTF_ON;
+    cast_unlock();
+    if (!on && g.session)
+      g.want_disconnect = true;
+    g.want_save = true;
+    cast_changed();
+    cast_wake();
+    return NULL;
+  }
+  if (strcasecmp(word, "Test") == 0) {
+    int failed = cast_selftest(say);
+
+    if (failed != 0) {
+      char nbuf[12];
+
+      snprintf(nbuf, sizeof nbuf, "%d", failed);
+      return err(5, "TestFail:Cast: %0 self-tests failed", nbuf);
+    }
+    return NULL;
+  }
+  return err(4, "Syntax:Syntax: *Cast [Status | Scan | Connect <receiver> [Extend] | Disconnect | On | Off | Test]", NULL);
+}
+
+/* --- the module ------------------------------------------------------------ */
+
+_kernel_oserror *cast_initialise(const char *cmd_tail, int podule_base, void *pw);
+_kernel_oserror *cast_initialise(const char *cmd_tail, int podule_base, void *pw)
+{
+  (void)cmd_tail;
+  (void)podule_base;
+  memset(&g, 0, sizeof g);
+  g.pw = pw;
+  g.want_connect = -1;
+  g.status.display = (uint32_t)-1;
+  resourcefiles_register(Resources());
+  settings_load();
+  claimed = _swix(OS_Claim, _INR(0, 2), GraphicsV, cast_graphicsv_entry, pw) == NULL;
+  cap_initialise();
+  (void)pool_start(pw);
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, cast_work_entry, pw, "Cast", -1L, &worker) != NULL)
+    worker = 0;
+  ticking = worker != 0 && _swix(OS_CallEvery, _INR(0, 2), TICK_CS - 1L, cast_tick_entry, pw) == NULL;
+  return NULL;
+}
+
+_kernel_oserror *cast_finalise(int fatal, int podule, void *pw);
+_kernel_oserror *cast_finalise(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), cast_tick_entry, pw);
+  ticking = false;
+  g.want_connect = -1;
+  g.want_disconnect = true;
+  if (worker != 0) {
+    unsigned long w = worker;
+
+    /* The worker leaves a session once it sees want_disconnect; it is
+     * woken so that it looks now, then stopped (which waits for it). */
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, w);
+    closing = true;
+    worker = 0;
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, w);
+  }
+  session_finalise();
+  pool_stop();
+  p2p_on(false);
+  cap_finalise();
+  if (claimed)
+    (void)_swix(OS_Release, _INR(0, 2), GraphicsV, cast_graphicsv_entry, pw);
+  claimed = false;
+  messages_close(&messages);
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void cast_service(int service_number, _kernel_swi_regs *r, void *pw);
+void cast_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number == Service_ModeChange)
+    cap_mode_changed();
+  else
+    resourcefiles_service(service_number, r, Resources());
+}
+
+int cast_graphicsv(_kernel_swi_regs *r, void *pw);
+int cast_graphicsv(_kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  return cap_graphicsv(r);
+}
