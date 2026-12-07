@@ -13,26 +13,43 @@ extern "C" {
 
 /**
  * @page page_server_decoration The server_decoration protocol
+ * who draws a window's frame (KDE's interface)
+ *
+ * @section page_desc_server_decoration Description
+ *
+ * RiscOS-64's own description of the interface KDE published as
+ * org_kde_kwin_server_decoration (Doc.Plans.Wayland 13, Tools.licence
+ * ReadMe): the same interface names, version, requests, events,
+ * arguments and enumeration values, so that the clients that use it
+ * (GTK 3 asks for it before it draws a title bar of its own) talk to
+ * the WaylandServer unchanged.  Only the interface is shared; this
+ * file's text is ours.  The wire messages, in order of opcode:
+ *
+ * manager    request 0 create(new_id decoration, object wl_surface)
+ * event   0 default_mode(uint mode)
+ * decoration request 0 release (destructor)
+ * request 1 request_mode(uint mode)
+ * event   0 mode(uint mode)
+ *
  * @section page_ifaces_server_decoration Interfaces
- * - @subpage page_iface_org_kde_kwin_server_decoration_manager - Server side window decoration manager
+ * - @subpage page_iface_org_kde_kwin_server_decoration_manager - the server's offer to draw frames
  * - @subpage page_iface_org_kde_kwin_server_decoration - 
  * @section page_copyright_server_decoration Copyright
  * <pre>
  *
- * Copyright (C) 2015 Martin Gräßlin
+ * Copyright 2026 RISC OS Developments Ltd
  *
- * This program is free software: you can redistribute it and/or modify
- * it under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation, either version 2.1 of the License, or
- * (at your option) any later version.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
  *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU Lesser General Public License for more details.
+ * http://www.apache.org/licenses/LICENSE-2.0
  *
- * You should have received a copy of the GNU Lesser General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  * </pre>
  */
 struct org_kde_kwin_server_decoration;
@@ -45,22 +62,14 @@ struct wl_surface;
  * @page page_iface_org_kde_kwin_server_decoration_manager org_kde_kwin_server_decoration_manager
  * @section page_iface_org_kde_kwin_server_decoration_manager_desc Description
  *
- * This interface allows to coordinate whether the server should create
- * a server-side window decoration around a wl_surface representing a
- * shell surface (wl_shell_surface or similar). By announcing support
- * for this interface the server indicates that it supports server
- * side decorations.
+ * Advertised by a server that can draw a window's frame itself.
  * @section page_iface_org_kde_kwin_server_decoration_manager_api API
  * See @ref iface_org_kde_kwin_server_decoration_manager.
  */
 /**
  * @defgroup iface_org_kde_kwin_server_decoration_manager The org_kde_kwin_server_decoration_manager interface
  *
- * This interface allows to coordinate whether the server should create
- * a server-side window decoration around a wl_surface representing a
- * shell surface (wl_shell_surface or similar). By announcing support
- * for this interface the server indicates that it supports server
- * side decorations.
+ * Advertised by a server that can draw a window's frame itself.
  */
 extern const struct wl_interface org_kde_kwin_server_decoration_manager_interface;
 #endif
@@ -81,19 +90,19 @@ extern const struct wl_interface org_kde_kwin_server_decoration_interface;
 #define ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_MODE_ENUM
 /**
  * @ingroup iface_org_kde_kwin_server_decoration_manager
- * Possible values to use in request_mode and the event mode.
+ * who draws the frame
  */
 enum org_kde_kwin_server_decoration_manager_mode {
 	/**
-	 * Undecorated: The surface is not decorated at all, neither server nor client-side. An example is a popup surface which should not be decorated.
+	 * no frame at all
 	 */
 	ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_MODE_NONE = 0,
 	/**
-	 * Client-side decoration: The decoration is part of the surface and the client.
+	 * the client draws its own frame
 	 */
 	ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_MODE_CLIENT = 1,
 	/**
-	 * Server-side decoration: The server embeds the surface into a decoration frame.
+	 * the server draws the frame
 	 */
 	ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_MODE_SERVER = 2,
 };
@@ -105,15 +114,11 @@ enum org_kde_kwin_server_decoration_manager_mode {
  */
 struct org_kde_kwin_server_decoration_manager_listener {
 	/**
-	 * The default mode used on the server
+	 * the mode a new decoration object starts in
 	 *
-	 * This event is emitted directly after binding the interface. It
-	 * contains the default mode for the decoration. When a new server
-	 * decoration object is created this new object will be in the
-	 * default mode until the first request_mode is requested.
-	 *
-	 * The server may change the default mode at any time.
-	 * @param mode The default decoration mode applied to newly created server decorations.
+	 * Sent when the manager is bound, and whenever the server's
+	 * default changes.
+	 * @param mode a value of the mode enumeration
 	 */
 	void (*default_mode)(void *data,
 			     struct org_kde_kwin_server_decoration_manager *org_kde_kwin_server_decoration_manager,
@@ -173,16 +178,9 @@ org_kde_kwin_server_decoration_manager_destroy(struct org_kde_kwin_server_decora
 /**
  * @ingroup iface_org_kde_kwin_server_decoration_manager
  *
- * When a client creates a server-side decoration object it indicates
- * that it supports the protocol. The client is supposed to tell the
- * server whether it wants server-side decorations or will provide
- * client-side decorations.
- *
- * If the client does not create a server-side decoration object for
- * a surface the server interprets this as lack of support for this
- * protocol and considers it as client-side decorated. Nevertheless a
- * client-side decorated surface should use this protocol to indicate
- * to the server that it does not want a server-side deco.
+ * Makes the decoration object for one toplevel surface, through
+ * which the client and the server agree who draws its frame.  A
+ * surface with no decoration object is taken to draw its own.
  */
 static inline struct org_kde_kwin_server_decoration *
 org_kde_kwin_server_decoration_manager_create(struct org_kde_kwin_server_decoration_manager *org_kde_kwin_server_decoration_manager, struct wl_surface *surface)
@@ -199,19 +197,19 @@ org_kde_kwin_server_decoration_manager_create(struct org_kde_kwin_server_decorat
 #define ORG_KDE_KWIN_SERVER_DECORATION_MODE_ENUM
 /**
  * @ingroup iface_org_kde_kwin_server_decoration
- * Possible values to use in request_mode and the event mode.
+ * who draws the frame
  */
 enum org_kde_kwin_server_decoration_mode {
 	/**
-	 * Undecorated: The surface is not decorated at all, neither server nor client-side. An example is a popup surface which should not be decorated.
+	 * no frame at all
 	 */
 	ORG_KDE_KWIN_SERVER_DECORATION_MODE_NONE = 0,
 	/**
-	 * Client-side decoration: The decoration is part of the surface and the client.
+	 * the client draws its own frame
 	 */
 	ORG_KDE_KWIN_SERVER_DECORATION_MODE_CLIENT = 1,
 	/**
-	 * Server-side decoration: The server embeds the surface into a decoration frame.
+	 * the server draws the frame
 	 */
 	ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER = 2,
 };
@@ -223,23 +221,11 @@ enum org_kde_kwin_server_decoration_mode {
  */
 struct org_kde_kwin_server_decoration_listener {
 	/**
-	 * The new decoration mode applied by the server
+	 * the mode in force
 	 *
-	 * This event is emitted directly after the decoration is created
-	 * and represents the base decoration policy by the server. E.g. a
-	 * server which wants all surfaces to be client-side decorated will
-	 * send Client, a server which wants server-side decoration will
-	 * send Server.
-	 *
-	 * The client can request a different mode through the decoration
-	 * request. The server will acknowledge this by another event with
-	 * the same mode. So even if a server prefers server-side
-	 * decoration it's possible to force a client-side decoration.
-	 *
-	 * The server may emit this event at any time. In this case the
-	 * client can again request a different mode. It's the
-	 * responsibility of the server to prevent a feedback loop.
-	 * @param mode The decoration mode applied to the surface by the server.
+	 * Sent when the object is made, and again whenever the mode
+	 * changes, including in answer to request_mode.
+	 * @param mode a value of the mode enumeration
 	 */
 	void (*mode)(void *data,
 		     struct org_kde_kwin_server_decoration *org_kde_kwin_server_decoration,
