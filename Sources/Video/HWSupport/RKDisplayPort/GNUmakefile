@@ -29,7 +29,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module cdndp
+SOURCES  := module cdndp screen
 OBJECTS  := $(OBJ)/RKDisplayPortHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(OBJ)/resources.s.o
 
