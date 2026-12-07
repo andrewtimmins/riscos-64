@@ -925,7 +925,6 @@ static void casting(void)
 {
   static cs_model_t m;
   cs_settings_t     s;
-  char              text[160];
 
   load_messages("CastSetup");
   memset(&m, 0, sizeof m);
@@ -964,15 +963,11 @@ static void casting(void)
   m.status.bitrate = 8000000;
   snprintf(m.status.receiver, 64, "Living room TV");
   snprintf(m.status.encoder, 32, "VideoCore H.264");
-  cs_receiver_text(&m.rx[0], &m.status, text, sizeof text);
-  CHECK(strcmp(text, "Casting: 1920 x 1080, 30 frames a second") == 0);
-  cs_receiver_text(&m.rx[1], &m.status, text, sizeof text);
-  CHECK(strcmp(text, "PC, on this network") == 0);
-  cs_receiver_text(&m.rx[2], &m.status, text, sizeof text);
-  CHECK(strcmp(text, "Dongle, not seen just now") == 0);
   shot("cast-receivers", CS_WIDTH, cs_toolbar_v, cs_layout_v, &m);
   CHECK(showed("Living room TV") && showed("Disconnect") && showed("Casting to Living room TV: 1920 x 1080") &&
-        showed("VideoCore H.264, 8.0 Mbit/s") && showed("Or cast to the PC at"));
+        showed("VideoCore H.264, 8.0 Mbit/s") && showed("Cast to address"));
+  CHECK(showed("TVs and PCs in range") && showed("Wi-Fi Direct, strong") && showed("This network") &&
+        showed("Not seen just now") && showed("Known") && showed("Scan") && showed("Forget"));
   CHECK(!showed("..."));                        /* wrapped, never cut short */
   m.section = CS_SEC_OPTIONS;
   shot("cast-options", CS_WIDTH, cs_toolbar_v, cs_layout_v, &m);
