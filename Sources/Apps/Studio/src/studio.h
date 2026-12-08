@@ -40,6 +40,7 @@
 #include "SciLexer.h"
 
 #include <array>
+#include <deque>
 
 using View = Scintilla::Internal::ScintillaRISCOS;
 
@@ -93,7 +94,7 @@ struct Language {
 	char *(*fromText)(const char *, size_t, size_t *) = nullptr;
 };
 
-extern std::vector<Language> languages;      /* parts may add theirs (parts/tabkind.h) */
+extern std::deque<Language> languages;      /* parts may add theirs (parts/tabkind.h) */
 const Language *LanguageFor(const std::string &path, int filetype);
 const Language *LanguageNamed(const std::string &name);
 /* A lexer style's token kind: from the language's table, else from the
@@ -115,6 +116,12 @@ struct Settings {
 	int tabWidth = 4, ruler = 0;
 	int sidebarWidth = 440;
 	std::string folder;              /* the folder last open */
+	/* The file types a double click in the Filer opens here while
+	 * !Studio is loaded (Message_DataOpen): hexadecimal, between spaces. */
+	std::string openTypes = "FFF FFB FEB FEC";
+	bool restoreTabs = true;         /* open again what was open */
+	std::string buildCommand;        /* "" for make -C <folder> */
+	std::string runTarget = "run";
 };
 extern Settings settings;
 extern std::string choicesFile;         /* "" for Choices:Studio.Choices */
@@ -163,7 +170,13 @@ void OpenFile(const std::string &path);
 void OpenFolder(const std::string &path);
 void NewFile();
 bool Event(int reason, int32_t *block);        /* true if it was one of ours */
-bool Message(int32_t *block);
+bool Message(int reason, int32_t *block);     /* a user message: 17, 18 or 19 */
+void Polled(uint32_t bits);                    /* the poll word's bits */
+bool SaveAs(const std::string &path);          /* the active editor tab */
+std::vector<std::pair<std::string, long>> OpenPaths(std::string *front);   /* and where the caret is */
+const std::vector<std::string> &FolderFiles(); /* names from the folder */
+std::string Folder();
+std::string ActivePath(int *filetype);
 void Idle();
 bool WantsIdle();
 bool Visible();
@@ -173,11 +186,26 @@ void ApplySettings();
 View *Active();
 int32_t Handle();
 void Status(const std::string &text);          /* a message in the status bar */
+std::string StatusText();
 void Wakes();                                  /* run what studio_wake queued */
 void Do(const char *what);                     /* the commands' bodies (commands.cxx) */
 void StartParts();
+void Quit();                                   /* tell the parts: children are ended */
 void EachView(const std::function<void(View &)> &fn);
 }
+
+/* --- the shell's smaller pieces (shell.cxx) -------------------------------------- */
+namespace shell {
+void Start();                                  /* the snippets' commands */
+bool Event(int reason, int32_t *block);        /* the save box */
+bool Message(int reason, int32_t *block);      /* DataOpen, the save protocol, Choices changed */
+void SaveBox();                                /* the active tab's file, to drag to a directory */
+void SessionSave();                            /* the open tabs, for the next start */
+void SessionRestore();
+extern int32_t saveWin;
+extern char saveName[256];                     /* the save box's writable icon */
+}
+constexpr int M_STUDIO_CHOICES = 0x831C1;      /* Doc.Plans.Allocations */
 
 /* --- clipboard ------------------------------------------------------------------- */
 

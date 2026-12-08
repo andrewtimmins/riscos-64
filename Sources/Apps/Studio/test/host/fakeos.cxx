@@ -17,6 +17,7 @@ extern "C" {
 
 namespace fake {
 std::string root = ".";
+std::map<std::string, int> types;
 int32_t caretWindow = 0;
 long fontPaints = 0, fontScans = 0, plots = 0, forcedRedraws = 0, reportErrors = 0, updates = 0;
 bool shiftHeld = false, ctrlHeld = false;
@@ -113,7 +114,8 @@ static _kernel_oserror *Swi(int swi, long *r) {
 				return nullptr;
 			}
 			r[0] = S_ISDIR(st.st_mode) ? 2 : 1;
-			r[2] = static_cast<long>(0xFFFFFF00u);       /* typed: Text */
+			const auto t = types.find(path);
+			r[2] = static_cast<long>(0xFFF00000u | (static_cast<uint32_t>(t == types.end() ? 0xFFF : t->second) << 8));
 			r[3] = 0;
 			r[4] = st.st_size;
 			r[5] = 3;
@@ -136,8 +138,20 @@ static _kernel_oserror *Swi(int swi, long *r) {
 				return Fail(&notFound);
 			fwrite(reinterpret_cast<const char *>(r[4]), 1, static_cast<size_t>(r[5] - r[4]), f);
 			fclose(f);
+			types[path] = static_cast<int>(r[2] & 0xFFF);
 			return nullptr;
 		}
+		if (r[0] == 18) {
+			types[path] = static_cast<int>(r[2] & 0xFFF);
+			return nullptr;
+		}
+		if (r[0] == 8) {
+			if (!path.empty())
+				(void)mkdir(path.c_str(), 0777);
+			return nullptr;
+		}
+		if (r[0] == 19)
+			return Fail(&notFound);
 		if (r[0] == 6) {
 			if (!path.empty())
 				unlink(path.c_str());
@@ -232,7 +246,16 @@ static _kernel_oserror *Swi(int swi, long *r) {
 		return nullptr;
 	case Wimp_CloseDown:
 	case Wimp_CloseTemplate:
-	case Wimp_CreateIcon:
+	case Wimp_CreateIcon: {
+		/* icons are only counted: a window's are numbered from 0 */
+		static std::map<int32_t, long> icons;
+		r[0] = icons[reinterpret_cast<const int32_t *>(r[1])[0]]++;
+		return nullptr;
+	}
+	case Wimp_DeleteIcon:
+	case Wimp_ResizeIcon:
+	case Wimp_SetIconState:
+	case Wimp_SetColour:
 	case Wimp_CreateMenu:
 	case Wimp_PlotIcon:
 	case Wimp_ProcessKey:

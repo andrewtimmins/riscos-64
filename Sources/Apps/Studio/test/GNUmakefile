@@ -26,23 +26,46 @@ SCI      := $(SCIDIR)/upstream/scintilla
 LEX      := $(SCIDIR)/upstream/lexilla
 SDKINC   := ../../../Lib/CLib/work/sdk/riscos64/include
 
+LEXERS   := $(SCIDIR)/lexers
+TREE     := ../../../..
+PINC     := $(WORK)/pinc
+HOSTCC   ?= gcc
+
 APP_SRC  := $(filter-out ../src/main.cxx,$(wildcard ../src/*.cxx))
 SOURCES  := $(wildcard $(SCI)/src/*.cxx) $(wildcard $(SCIDIR)/riscos64/*.cxx) $(LEX)/src/Lexilla.cxx \
             $(wildcard $(LEX)/lexlib/*.cxx) $(wildcard $(LEX)/lexers/*.cxx) $(APP_SRC) \
+            $(addprefix $(LEXERS)/,BBCBasic.cxx LexBBCBasic.cxx LexObey.cxx RiscOSLexers.cxx) \
             host/fakeos.cxx headless.cxx
-OBJECTS  := $(patsubst %.cxx,$(OBJ)/%.o,$(subst ../,up/,$(SOURCES)))
+# The parts' C, as !Studio links it, but for term's c.riscos and git's
+# c.gitnames, which are the real desktop's and CLib's (headless.cxx has
+# what stands in for them).
+PARTC    := $(addprefix ../parts/term/c/,vt session problems throwback build) \
+            $(addprefix ../parts/git/c/,git gitparse gitpath gitexec) ../parts/diff/c/diff \
+            $(addprefix ../parts/designer/c/,tfile model export designer)
+PARTH    := $(wildcard ../parts/*/h/*)
+OBJECTS  := $(patsubst %.cxx,$(OBJ)/%.o,$(subst ../,up/,$(SOURCES))) $(patsubst %,$(OBJ)/%.o,$(subst ../,up/,$(PARTC)))
 
 # host/ first: its kernel.h, swis.h, osthread.h and appspace.h stand in for
 # the SDK's; the SWI numbers are the SDK's own files, linked into work/inc.
 INC      := -Ihost -I$(WORK)/inc -I. -I../src -I../parts -I$(SCI)/include -I$(SCI)/src -I$(LEX)/include \
-            -I$(LEX)/lexlib -I$(SCIDIR)/riscos64
+            -I$(LEX)/lexlib -I$(SCIDIR)/riscos64 -I$(LEXERS) -I$(PINC)
 CXXFLAGS := -std=c++20 -O1 -g -MMD -MP -DNDEBUG -Wall -Wno-unused-parameter
 
 .PHONY: hosttest clean
 .SECONDARY:
 
-hosttest: $(WORK)/headless
-	$(WORK)/headless ../Resources/Themes
+hosttest: $(WORK)/headless $(WORK)/APIIndex
+	$(WORK)/headless ../Resources/Themes $(WORK)/APIIndex ../parts/git/test/recorded
+
+# The index !Studio ships, made as its makefile makes it.
+$(WORK)/APIIndex: $(TREE)/Tools/studio/mkapiindex $(SDKINC)/swis.h
+	@mkdir -p $(WORK)
+	python3 -I $(TREE)/Tools/studio/mkapiindex -o $@
+
+$(PINC)/.done: $(PARTH)
+	@mkdir -p $(PINC)
+	@for h in $(PARTH); do ln -sf $(abspath .)/$$h $(PINC)/$$(basename $$h).h; done
+	@touch $@
 
 $(WORK)/inc/swinums.h:
 	@mkdir -p $(WORK)/inc
@@ -50,9 +73,13 @@ $(WORK)/inc/swinums.h:
 	ln -sf $(abspath $(SDKINC)/swinums_os.h) $(WORK)/inc/swinums_os.h
 
 .SECONDEXPANSION:
-$(OBJ)/%.o: $$(subst up/,../,%.cxx) $(WORK)/inc/swinums.h
+$(OBJ)/%.o: $$(subst up/,../,%.cxx) $(WORK)/inc/swinums.h $(PINC)/.done
 	@mkdir -p $(dir $@)
 	$(HOSTCXX) $(CXXFLAGS) $(INC) -c -o $@ $<
+
+$(OBJ)/up/parts/%.o: ../parts/% $(PARTH) $(WORK)/inc/swinums.h $(PINC)/.done
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -std=gnu11 -D_GNU_SOURCE -DTERM_HOST -O1 -g -MMD -MP -Wall -Ihost -I$(WORK)/inc -I$(PINC) -x c -c -o $@ $<
 
 $(WORK)/headless: $(OBJECTS)
 	$(HOSTCXX) -o $@ $(OBJECTS)

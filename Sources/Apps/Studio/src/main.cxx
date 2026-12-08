@@ -122,14 +122,20 @@ void UserMessage(int reason, int32_t *b) {
 	}
 	if (clip::Message(reason, b))
 		return;
-	(void)frame::Message(b);
+	(void)frame::Message(reason, b);
 }
 
 }
 
 int main(int argc, char *argv[]) {
 	static int32_t block[64 + 256];
-	static const int32_t messages[] = { 1, 2, 3, 4, 6, 7, M_PREQUIT, 15, 16, M_MODECHANGE, 0 };
+	/* the desktop's; DataOpen; the parts': a task has gone and the
+	 * TaskWindow protocol (parts/term), throwback and our position
+	 * extension; Choices changed (Doc.Plans.Allocations) */
+	static const int32_t messages[] = { 1, 2, 3, 4, 5, 6, 7, M_PREQUIT, 15, 16, M_MODECHANGE, 0x400C3,
+					    0x808C0, 0x808C1, 0x808C2, 0x808C3, 0x808C4, 0x808C5, 0x808C6, 0x808C7,
+					    0x42580, 0x42581, 0x42582, 0x42583, 0x42584, 0x42585, 0x42586, 0x831C0,
+					    M_STUDIO_CHOICES, 0 };
 	std::string speedFile;
 	std::vector<std::string> files;
 	studioDir = Var("Studio$Dir");
@@ -169,6 +175,8 @@ int main(int argc, char *argv[]) {
 		BarIcon();
 		for (const std::string &f : files)
 			frame::OpenFile(f);
+		if (files.empty() && speedFile.empty())
+			shell::SessionRestore();
 		if (!files.empty() || !speedFile.empty())
 			frame::Show();
 		if (!speedFile.empty()) {
@@ -184,11 +192,7 @@ int main(int argc, char *argv[]) {
 				break;
 			switch (reason) {
 			case 13: {
-				const uint32_t bits = __atomic_exchange_n(&pollWord, 0u, __ATOMIC_ACQ_REL);
-				if (bits & 1)
-					View::RunTimers();
-				if (bits & 2)
-					frame::Wakes();
+				frame::Polled(__atomic_exchange_n(&pollWord, 0u, __ATOMIC_ACQ_REL));
 				break;
 			}
 			case 17:
@@ -196,7 +200,8 @@ int main(int argc, char *argv[]) {
 				UserMessage(static_cast<int>(reason), block);
 				break;
 			case 19:
-				(void)clip::Message(19, block);
+				if (!clip::Message(19, block))
+					(void)frame::Message(19, block);
 				break;
 			case 6:
 				if (block[3] == -2) {
@@ -229,8 +234,11 @@ int main(int argc, char *argv[]) {
 	} catch (...) {
 		wimp::Report("Studio has stopped: an error it did not expect");
 	}
-	if (speedFile.empty())
+	if (speedFile.empty()) {
 		SettingsSave();
+		shell::SessionSave();
+	}
+	frame::Quit();
 	(void)_swix(Wimp_CloseDown, _INR(0, 1), static_cast<long>(taskHandle), static_cast<long>(wimp::TASK));
 	return 0;
 }

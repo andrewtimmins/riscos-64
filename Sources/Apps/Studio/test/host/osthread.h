@@ -19,10 +19,17 @@ typedef struct { volatile uint32_t word; } osmutex_t;
 #define OSMUTEX_INIT { 0 }
 typedef struct { volatile uint32_t sequence; } oscond_t;
 #define OSCOND_INIT { 0 }
+#include <string.h>
+/* No thread is made: the editor's timer thread never runs.  A worker
+ * that is one job from start to end (find in folder's) runs here and
+ * now instead, so that the tests see what it does. */
 static inline _kernel_oserror *osthread_create(osthread_t *t, const osthread_attr_t *a, void (*f)(void *), void *d) {
-	(void)t; (void)a; (void)f; (void)d;
+	(void)t;
+	if (a != 0 && a->name != 0 && strcmp(a->name, "StudioFind") == 0)
+		f(d);
 	return 0;
 }
+static inline _kernel_oserror *osthread_join(osthread_t *t) { (void)t; return 0; }
 static inline void osmutex_lock(osmutex_t *m) { (void)m; }
 static inline void osmutex_unlock(osmutex_t *m) { (void)m; }
 static inline bool oscond_wait(oscond_t *c, osmutex_t *m, int64_t ns) { (void)c; (void)m; (void)ns; return true; }

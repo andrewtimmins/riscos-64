@@ -140,8 +140,37 @@ struct Wake {
 	void (*fn)(void *);
 	void *data;
 };
+/* A ring, not a vector: studio_wake is called on worker threads, which
+ * may not call malloc (osthread.h). */
 osmutex_t wakeLock = OSMUTEX_INIT;
-std::vector<Wake> wakes;
+constexpr unsigned WAKES = 64;
+Wake wakeRing[WAKES];
+unsigned wakeHead = 0, wakeCount = 0;
+
+/* What the parts have asked for beyond panels and tabs (studio_parts.h). */
+struct FileState {
+	std::string owner, path, letter;
+	int kind;
+};
+std::vector<FileState> fileStates;
+std::vector<void (*)(int, const char *)> watchers;
+struct PollBit {
+	uint32_t bit;
+	void (*fn)(void);
+};
+std::vector<PollBit> pollBits;
+struct NullHook {
+	bool (*wants)(void);
+	void (*null)(int32_t *);
+};
+std::vector<NullHook> nullHooks;
+void (*menuChosen)(void *, int) = nullptr;
+void *menuData = nullptr;
+
+void Watch(int what, const std::string &path) {
+	for (auto fn : watchers)
+		fn(what, path.c_str());
+}
 
 int Bgr(uint32_t rgb) noexcept {
 	return static_cast<int>(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF));
@@ -569,7 +598,9 @@ bool SaveDoc(Pane &p) {
 		}
 	}
 	std::string out = DocText(p);
-	if (d->lang != nullptr && d->lang->fromText != nullptr) {
+	/* only a file of the language's own type is kept in its own form
+	 * (tokenised BASIC, &FFB); the same program typed Text stays text */
+	if (d->lang != nullptr && d->lang->fromText != nullptr && d->filetype == d->lang->filetype) {
 		size_t n = 0;
 		char *file = d->lang->fromText(out.data(), out.size(), &n);
 		if (file == nullptr) {
@@ -588,6 +619,7 @@ bool SaveDoc(Pane &p) {
 	d->dirty = false;
 	dirtyTabs = true;
 	frame::Status("Saved " + d->path);
+	Watch(STUDIO_SAVED, d->path);
 	return true;
 }
 
@@ -1062,6 +1094,13 @@ void DrawSidebar(int32_t *b) {
 			const std::string sprite = TypeSprite(r.e, r.e.dir && openDirs.count(r.path), &half);
 			wimp::Sprite(x, -(row + 1) * ROW_H, x + 40, -row * ROW_H, sprite.c_str(), half);
 			wimp::Text(ox + x + 48, (y0 + y1) / 2, r.e.name.c_str(), theme.col[C_SIDEBARTEXT], bg);
+			for (const FileState &st : fileStates)
+				if (strcasecmp(st.path.c_str(), r.path.c_str()) == 0) {
+					static const Tok tok[7] = { T_DEFAULT, T_ERROR, T_NUMBER, T_COMMENT, T_STRING, T_KEYWORD, T_ERROR };
+					wimp::Text(ox + rSide.W() - SIDE_SCROLL - 36, (y0 + y1) / 2, st.letter.c_str(),
+						   theme.tok[tok[st.kind >= 1 && st.kind <= 6 ? st.kind : 0]].fg, bg);
+					break;
+				}
 		}
 		if (_swix(Wimp_GetRectangle, _IN(1) | _OUT(0), b, &more) != nullptr)
 			break;
@@ -1368,14 +1407,7 @@ void PaletteAccept() {
 		int type = 0;
 		if (FileInfo(q, &type, nullptr, nullptr) && type != 0 && !Confirm("'" + q + "' exists. Write over it?"))
 			return;
-		SetDocPath(*p.doc, q);
-		if (!p.doc->lexed) {
-			SetLexer(*p.view, *p.doc);
-			ApplyStyle(*p.view, p.doc, false);
-			ApplyStyle(*p.map, p.doc, true);
-		}
-		SaveDoc(p);
-		BuildSidebar();
+		frame::SaveAs(q);
 	} else if (mode == PAL_OPEN && !q.empty()) {
 		int type = 0;
 		if (!FileInfo(q, &type, nullptr, nullptr) || type == 0)
@@ -1563,6 +1595,19 @@ void CharAdded(Pane &p, int ch) {
 				}
 			}
 		}
+	} else if (ch == ',' && pos >= 4 && v.Send(SCI_GETCHARAT, static_cast<uptr_t>(pos - 2)) == '"') {
+		/* SYS "Wimp_Poll", : the registers */
+		sptr_t ws = pos - 2;
+		while (ws > 0 && v.Send(SCI_GETCHARAT, static_cast<uptr_t>(ws - 1)) != '"' && pos - ws < 64)
+			ws--;
+		const std::string word = Range(v, ws, pos - 2);
+		for (const studio_completion *c : completions) {
+			const char *tip = c->calltip && !word.empty() ? c->calltip(c->data, p.doc->lang ? p.doc->lang->name : "", word.c_str()) : nullptr;
+			if (tip != nullptr && *tip) {
+				v.Send(SCI_CALLTIPSHOW, static_cast<uptr_t>(pos), S(tip));
+				break;
+			}
+		}
 	} else if (ch == ')' && v.Send(SCI_CALLTIPACTIVE))
 		v.Send(SCI_CALLTIPCANCEL);
 	if (settings.autoComplete && ch < 128 && (isalnum(ch) || ch == '_'))
@@ -1634,10 +1679,11 @@ void ShowMenu(int x, int y) {
 	static const char *const items[] = { "Save", "Save as...|", "Find...", "Go to line...", "Commands...",
 					     "Quick open...|", "Split right", "Split down", "Close split|",
 					     "Sidebar", "Minimap", "Choices...|", "Close tab" };
+	menuChosen = nullptr;
 	wimp::Menu("Studio", items, static_cast<int>(sizeof items / sizeof items[0]), x, y);
 }
 
-const char *const menuIds[] = { "file.save", "file.saveas", "find.open", "go.line", "palette.commands",
+const char *const menuIds[] = { "file.save", "file.savebox", "find.open", "go.line", "palette.commands",
 				"palette.files", "view.splitright", "view.splitdown", "view.unsplit",
 				"view.sidebar", "view.minimap", "app.choices", "file.close" };
 
@@ -2004,6 +2050,8 @@ void Show() {
 	FocusEditor();
 }
 
+std::string StatusText() { return statusText; }
+
 void Status(const std::string &text) {
 	statusText = text;
 	RedrawPlace(rStatus);
@@ -2072,6 +2120,7 @@ void OpenFile(const std::string &path) {
 	Show();
 	if (sideWin != 0)
 		wimp::ForceRedraw(sideWin, 0, -1000000, 4096, 0);
+	Watch(STUDIO_OPENED, path);
 }
 
 void OpenFolder(const std::string &path) {
@@ -2082,6 +2131,7 @@ void OpenFolder(const std::string &path) {
 	folderScanned = false;
 	BuildSidebar();
 	Show();
+	Watch(STUDIO_FOLDER, path);
 }
 
 bool MayQuit() {
@@ -2128,6 +2178,8 @@ bool WantsIdle() {
 	EachView([&want](View &v) { want = want || v.WantsIdle() || v.Dragging() || v.ClickPending(); });
 	for (const PanelSlot &s : panels)
 		want = want || (s.open && s.panel->idle != nullptr);
+	for (const NullHook &h : nullHooks)
+		want = want || h.wants();
 	return want;
 }
 
@@ -2147,18 +2199,80 @@ void Idle() {
 			(void)s.panel->idle(s.panel->data);
 }
 
+void Settle();
 void Wakes() {
-	std::vector<Wake> run;
+	Wake run[WAKES];
 	osmutex_lock(&wakeLock);
-	run.swap(wakes);
+	const unsigned n = wakeCount;
+	for (unsigned i = 0; i < n; i++)
+		run[i] = wakeRing[(wakeHead + i) % WAKES];
+	wakeHead = (wakeHead + n) % WAKES;
+	wakeCount = 0;
 	osmutex_unlock(&wakeLock);
-	for (const Wake &w : run)
-		w.fn(w.data);
+	for (unsigned i = 0; i < n; i++)
+		run[i].fn(run[i].data);
+}
+
+/* The poll word was not 0 (Wimp_Poll's reason 13): the bits it had. */
+void Polled(uint32_t bits) {
+	if (bits & 1)
+		View::RunTimers();
+	if (bits & 2)
+		Wakes();
+	for (const PollBit &p : pollBits)
+		if (bits & p.bit)
+			p.fn();
+	Settle();
+}
+
+std::vector<std::pair<std::string, long>> OpenPaths(std::string *front) {
+	std::vector<std::pair<std::string, long>> out;
+	for (const auto &d : docs)
+		if (!d->path.empty())
+			out.push_back({ d->path, d.get() == Act().doc && d->kind == nullptr
+							 ? static_cast<long>(Act().view->Send(SCI_GETCURRENTPOS))
+							 : static_cast<long>(d->caret) });
+	if (front != nullptr)
+		*front = Act().doc != nullptr ? Act().doc->path : std::string();
+	return out;
+}
+
+const std::vector<std::string> &FolderFiles() {
+	if (!folderScanned) {
+		folderFiles.clear();
+		if (!folder.empty())
+			ScanFolder(folder, std::string(), 0);
+		folderScanned = true;
+	}
+	return folderFiles;
+}
+
+std::string Folder() { return folder; }
+
+std::string ActivePath(int *filetype) {
+	const Doc *d = Act().doc;
+	if (filetype != nullptr)
+		*filetype = d != nullptr && d->kind == nullptr ? d->filetype : -1;
+	return d != nullptr ? d->path : std::string();
+}
+
+bool SaveAs(const std::string &q) {
+	Pane &p = Act();
+	if (q.empty() || p.doc == nullptr || p.doc->kind != nullptr)
+		return false;
+	SetDocPath(*p.doc, q);
+	if (!p.doc->lexed) {
+		SetLexer(*p.view, *p.doc);
+		ApplyStyle(*p.view, p.doc, false);
+		ApplyStyle(*p.map, p.doc, true);
+	}
+	const bool ok = SaveDoc(p);
+	BuildSidebar();
+	return ok;
 }
 
 /* After each event: what the notifications asked for, then every view
  * paints what it has invalidated. */
-void Settle();
 static void After() { Settle(); }
 void Settle() {
 	if (dirtyMap) {
@@ -2189,9 +2303,16 @@ bool Event(int reason, int32_t *b) {
 	}
 	if (PartEvent(reason, b))
 		return true;
+	if (shell::Event(reason, b)) {
+		After();
+		return true;
+	}
 	switch (reason) {
 	case 0:
 		Idle();
+		for (const NullHook &h : nullHooks)
+			if (h.wants())
+				h.null(b);
 		break;
 	case 1:
 		if (b[0] == frameWin) DrawFrame(b);
@@ -2275,7 +2396,10 @@ bool Event(int reason, int32_t *b) {
 		KeyPressed(b);
 		break;
 	case 9:
-		if (b[0] >= 0 && b[0] < static_cast<int>(sizeof menuIds / sizeof menuIds[0]))
+		if (menuChosen != nullptr) {
+			if (b[0] >= 0)
+				menuChosen(menuData, b[0]);
+		} else if (b[0] >= 0 && b[0] < static_cast<int>(sizeof menuIds / sizeof menuIds[0]))
 			Do(menuIds[b[0]]);
 		break;
 	case 10: {
@@ -2310,8 +2434,8 @@ bool Event(int reason, int32_t *b) {
 	return taken;
 }
 
-bool Message(int32_t *b) {
-	if (b[4] == 0x400C1) {                             /* Message_ModeChange */
+bool Message(int reason, int32_t *b) {
+	if (reason != 19 && b[4] == 0x400C1) {                             /* Message_ModeChange */
 		EachView([](View &v) { v.ModeChanged(); });
 		overhang.clear();
 		lastW = -1;
@@ -2320,12 +2444,20 @@ bool Message(int32_t *b) {
 		After();
 		return true;
 	}
+	if (shell::Message(reason, b)) {
+		After();
+		return true;
+	}
 	for (PanelSlot &s : panels)
-		if (s.panel->message != nullptr && s.panel->message(s.panel->data, 17, b))
+		if (s.panel->message != nullptr && s.panel->message(s.panel->data, reason, b)) {
+			After();
 			return true;
+		}
 	for (auto &d : docs)
-		if (d->kind != nullptr && d->kind->message != nullptr && d->kind->message(d->instance, 17, b))
+		if (d->kind != nullptr && d->kind->message != nullptr && d->kind->message(d->instance, reason, b)) {
+			After();
 			return true;
+		}
 	return false;
 }
 
@@ -2363,9 +2495,12 @@ void Do(const char *what) {
 	else if (w == "file.open") OpenPalette(PAL_OPEN, folder.empty() ? std::string() : folder + ".");
 	else if (w == "file.save") {
 		if (editor && p.doc->path.empty())
-			OpenPalette(PAL_SAVEAS, folder.empty() ? std::string() : folder + ".");
+			shell::SaveBox();
 		else
 			SaveDoc(p);
+	} else if (w == "file.savebox") {
+		if (editor)
+			shell::SaveBox();
 	} else if (w == "file.saveas") {
 		if (editor)
 			OpenPalette(PAL_SAVEAS, p.doc->path.empty() ? (folder.empty() ? std::string() : folder + ".") : p.doc->path);
@@ -2563,10 +2698,66 @@ void studio_command_register(const char *id, const char *name, void (*run)(void)
 
 void studio_wake(void (*fn)(void *data), void *data) {
 	osmutex_lock(&wakeLock);
-	wakes.push_back({ fn, data });
+	if (wakeCount < WAKES) {
+		wakeRing[(wakeHead + wakeCount) % WAKES] = { fn, data };
+		wakeCount++;
+	}
 	osmutex_unlock(&wakeLock);
 	__atomic_or_fetch(&pollWord, 2u, __ATOMIC_RELEASE);
 }
+
+void studio_file_state(const char *owner, const char *path, const char *letter, int kind) {
+	fileStates.push_back({ owner, path, letter, kind });
+	if (sideWin != 0)
+		wimp::ForceRedraw(sideWin, 0, -1000000, 4096, 0);
+}
+
+void studio_file_states_clear(const char *owner) {
+	fileStates.erase(std::remove_if(fileStates.begin(), fileStates.end(),
+					[&](const FileState &f) { return f.owner == owner; }), fileStates.end());
+	if (sideWin != 0)
+		wimp::ForceRedraw(sideWin, 0, -1000000, 4096, 0);
+}
+
+const char *studio_file_state_of(const char *path) {
+	for (const FileState &f : fileStates)
+		if (strcasecmp(f.path.c_str(), path) == 0)
+			return f.letter.c_str();
+	return "";
+}
+
+int studio_marks_on(const char *owner, const char *path, int kind) {
+	int n = 0;
+	for (const Mark &m : marks)
+		if (m.owner == owner && m.kind == kind && strcasecmp(m.path.c_str(), path) == 0)
+			n++;
+	return n;
+}
+
+void studio_watch(void (*changed)(int what, const char *path)) { watchers.push_back(changed); }
+
+uint32_t studio_poll_bit(void (*fn)(void), volatile uint32_t **word) {
+	const uint32_t bit = 4u << pollBits.size();
+	if (pollBits.size() >= 24)
+		return 0;
+	pollBits.push_back({ bit, fn });
+	if (word != nullptr)
+		*word = &pollWord;
+	return bit;
+}
+
+void studio_menu(const char *title, const char *const *items, int count, int x, int y,
+		 void (*chosen)(void *data, int item), void *data) {
+	menuChosen = chosen;
+	menuData = data;
+	wimp::Menu(title, items, count, x, y);
+}
+
+void studio_null_register(bool (*wants)(void), void (*null)(int32_t *block)) {
+	nullHooks.push_back({ wants, null });
+}
+
+bool studio_command(const char *id) { return RunCommand(id); }
 
 void studio_panel_register(const studio_panel *panel) {
 	panels.push_back({ panel, 0, -1, false });
@@ -2633,7 +2824,7 @@ void studio_language_register(const studio_language *l) {
 		       l->styles != nullptr ? l->styles : "", l->line_comment != nullptr ? l->line_comment : "", 1,
 		       l->lexer, l->to_text, l->from_text };
 	/* before Text, which takes what nothing else does */
-	languages.insert(languages.begin(), n);
+	languages.push_front(n);        /* a deque: the tabs already open keep their Language */
 }
 
 void studio_completion_register(const studio_completion *source) {
@@ -2649,7 +2840,10 @@ extern "C" {
 #undef PART
 }
 
+void frame::Quit() { Watch(STUDIO_QUIT, std::string()); }
+
 void frame::StartParts() {
+	shell::Start();
 #define PART(name) studio_part_##name##_init();
 #include "../parts/parts.def"
 #undef PART

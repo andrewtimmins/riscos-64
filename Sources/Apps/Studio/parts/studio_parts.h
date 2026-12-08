@@ -86,8 +86,38 @@ const char *studio_font(int *size);
  * by its key (a Wimp key code; 0 for none). */
 void studio_command_register(const char *id, const char *name, void (*run)(void), int key);
 
-/* From a worker thread: have the window's thread call fn(data) soon. */
+bool studio_command(const char *id);            /* run one by its id */
+
+/* From a worker thread: have the window's thread call fn(data) soon.
+ * It calls no malloc (osthread.h); at most 64 wait at once. */
 void studio_wake(void (*fn)(void *data), void *data);
+/* A bit of the Wimp's poll word for a part's worker: when the worker
+ * sets it in *word (atomically), fn is called on the window's thread.
+ * 0 if there are none left. */
+uint32_t studio_poll_bit(void (*fn)(void), volatile uint32_t **word);
+
+/* A file's state beside its name in the sidebar (git's "M", "A", "U"),
+ * in the colour of a STUDIO_MARK_ kind; and what a file shows ("" for
+ * nothing), and how many marks of a kind an owner has on a file. */
+void studio_file_state(const char *owner, const char *path, const char *letter, int kind);
+void studio_file_states_clear(const char *owner);
+const char *studio_file_state_of(const char *path);
+int studio_marks_on(const char *owner, const char *path, int kind);
+
+/* Told when the folder is opened or changed, a file is opened in a tab
+ * or saved, and when !Studio is quitting. */
+enum { STUDIO_FOLDER = 1, STUDIO_OPENED, STUDIO_SAVED, STUDIO_QUIT };
+void studio_watch(void (*changed)(int what, const char *path));
+
+/* A menu at the pointer (items as wimp.h's Menu: '>' ticks, '-' shades,
+ * '|' at the end rules off); chosen is called with the item's number. */
+void studio_menu(const char *title, const char *const *items, int count, int x, int y,
+		 void (*chosen)(void *data, int item), void *data);
+
+/* Null events for something that is neither a panel nor a tab's own
+ * window (the Designer's drags): null is called with the poll block
+ * while wants says so. */
+void studio_null_register(bool (*wants)(void), void (*null)(int32_t *block));
 
 #ifdef __cplusplus
 }

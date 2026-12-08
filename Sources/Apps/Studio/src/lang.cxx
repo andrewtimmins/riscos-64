@@ -61,7 +61,7 @@ const char makeKeywords[] = "";
 
 }
 
-std::vector<Language> languages = {
+std::deque<Language> languages = {
 	{ "C", "cpp", "c h", "", -1, { cKeywords, cTypes, "" }, "19=swi", "//", 1 },
 	{ "C++", "cpp", "cpp cxx cc c++ hpp hxx hh h++", "", -1, { cppKeywords, cTypes, "" }, "19=swi", "//", 1 },
 	{ "Python", "python", "py", "", 0xA73, { pyKeywords, "", "" }, "", "#", 1 },

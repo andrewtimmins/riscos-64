@@ -10,6 +10,8 @@
 #include "studio.h"
 #include "wimp.h"
 #include "host/fakeos.h"
+#include "BBCBasic.h"
+#include "RiscOSLexers.h"
 #include "../parts/panel.h"
 #include "../parts/tabkind.h"
 
@@ -20,6 +22,45 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+extern "C" {
+#include "term.h"
+#include "git.h"
+#include "model.h"
+#include "export.h"
+}
+
+/* What stands in for the two files of the parts that are the real
+ * desktop's: parts/term's c.riscos (the port goes to the fake Wimp) and
+ * parts/git's c.gitnames (names turn by swapping '.' and '/', the test's
+ * files being named from the root: proj.c.main is /proj/c/main). */
+static bool PortSend(void *, int event, int32_t to, uint32_t *block) {
+	return _swix(Wimp_SendMessage, _INR(0, 2), static_cast<long>(event), block, static_cast<long>(to)) == nullptr;
+}
+static bool PortStart(void *, const char *command) {
+	return _swix(Wimp_StartTask, _IN(0), command) == nullptr;
+}
+static int NameSwap(const char *from, char *buffer, size_t size, bool toPosix) {
+	const char *p = !toPosix && *from == '/' ? from + 1 : from;
+	const size_t n = strlen(p) + (toPosix ? 1 : 0);
+	if (n + 1 > size)
+		return 1;
+	char *out = buffer;
+	if (toPosix)
+		*out++ = '/';
+	for (; *p; p++)
+		*out++ = *p == '.' ? '/' : *p == '/' ? '.' : *p;
+	*out = 0;
+	return 0;
+}
+static int ToPosix(const char *from, char *buffer, size_t size) { return NameSwap(from, buffer, size, true); }
+static int ToRiscos(const char *from, char *buffer, size_t size) { return NameSwap(from, buffer, size, false); }
+extern "C" {
+const term_port_t term_port_riscos = { nullptr, PortSend, PortStart };
+bool term_throwback_register(int32_t, const char **) { return true; }
+void term_throwback_unregister(int32_t) {}
+void git_names_use_system(void) { git_name_resolvers(ToPosix, ToRiscos); }
+}
+
 int32_t taskHandle = 0x4001;
 volatile uint32_t pollWord = 0;
 bool quitNow = false;
@@ -27,6 +68,20 @@ std::string studioDir = "studio";
 
 namespace frame {
 void Settle();
+}
+
+/* The parts' own doors for this test (src/p_*.cxx). */
+extern "C" {
+problems_t *studio_term_problems(void);
+term_manager_t *studio_term_manager(void);
+term_build_t *studio_term_build(void);
+char *studio_git_message(void);
+dm_t *studio_design_model(void);
+void studio_design_set(int field, const char *text);
+char *studio_find_query(void);
+void studio_find_start(void);
+unsigned studio_find_count(void);
+void studio_find_go(int row);
 }
 
 namespace {
@@ -199,7 +254,621 @@ const char *CallTip(void *, const char *, const char *word) {
 }
 const studio_completion testCompletion = { nullptr, Completer, CallTip, nullptr };
 
-void Program(const std::string &themes) {
+/* --- the parts, through the program ---------------------------------------------- */
+
+/* git answered from parts/git/test/recorded: status is 01.out, a diff is
+ * 02.out; what is run is kept by its verb. */
+std::string recordedDir;
+std::vector<std::string> gitRan;
+bool gitStaged = false;
+struct GitRun {
+	std::string out;
+};
+bool GitAvailable(git_runner *) { return true; }
+void *GitStart(git_runner *, const char *const *argv) {
+	auto run = std::make_unique<GitRun>();
+	std::string verb;
+	for (int i = 1; argv[i] != nullptr && verb.empty(); i++)
+		for (const char *v : { "status", "diff", "show", "add", "restore", "reset", "commit" })
+			if (strcmp(argv[i], v) == 0)
+				verb = v;
+	gitRan.push_back(verb);
+	if (verb == "status") {
+		run->out = Slurp(recordedDir + "/01.out");
+		const size_t at = run->out.find("1 .M N... 100644 100644 100644 fa2da6e");
+		if (gitStaged && at != std::string::npos)
+			run->out.replace(at, 4, "1 M.");
+	} else if (verb == "diff")
+		run->out = Slurp(recordedDir + "/02.out");
+	else if (verb == "show")
+		run->out = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\n";
+	else if (verb == "add")
+		gitStaged = true;
+	else if (verb == "commit") {
+		run->out = "[main 1a2b3c4] a test\n 1 file changed, 3 insertions(+), 2 deletions(-)\n";
+		gitStaged = false;
+	}
+	return run.release();
+}
+void GitWait(git_runner *, void *) {}
+int GitFinish(git_runner *, void *handle, char **out, size_t *outLen, char **err) {
+	GitRun *run = static_cast<GitRun *>(handle);
+	*out = static_cast<char *>(malloc(run->out.size() + 1));
+	memcpy(*out, run->out.data(), run->out.size());
+	(*out)[run->out.size()] = 0;
+	*outLen = run->out.size();
+	*err = static_cast<char *>(calloc(1, 1));
+	delete run;
+	return 0;
+}
+git_runner recordedGit = { GitAvailable, GitStart, GitWait, GitFinish, nullptr };
+bool GitDir(const char *posix) { return strcmp(posix, "/proj/.git") == 0; }
+
+/* What the poll loop does when the poll word is not 0, until git has
+ * nothing more to say. */
+void Pump() {
+	for (int i = 0; i < 200; i++) {
+		const uint32_t bits = __atomic_exchange_n(&pollWord, 0u, __ATOMIC_ACQ_REL);
+		if (bits == 0 && !git_busy())
+			break;
+		frame::Polled(bits != 0 ? bits : 4u);
+	}
+}
+
+int32_t NewestWindow() {
+	int32_t best = 0;
+	for (const FakeWindow *w : fake::OpenWindows())
+		best = std::max(best, w->handle);
+	return best;
+}
+
+/* A TaskWindow message from a child to us. */
+void FromChild(int32_t child, uint32_t action, uint32_t id, const char *bytes) {
+	static int32_t m[64];
+	memset(m, 0, sizeof m);
+	const size_t n = bytes != nullptr ? strlen(bytes) : 0;
+	m[0] = static_cast<int32_t>((24 + n + 4) & ~3u);
+	m[1] = child;
+	m[2] = 900;
+	m[4] = static_cast<int32_t>(action);
+	m[5] = static_cast<int32_t>(action == 0x808C1 ? n : id);
+	if (bytes != nullptr)
+		memcpy(m + 6, bytes, n);
+	frame::Message(17, m);
+}
+
+void Throwback(uint32_t action, int line, int severity, const char *text) {
+	static int32_t m[64];
+	memset(m, 0, sizeof m);
+	m[0] = 256;
+	m[1] = 0x7100;
+	m[4] = static_cast<int32_t>(action);
+	if (action == 0x42583) {
+		m[5] = line;
+		m[6] = severity;
+		snprintf(reinterpret_cast<char *>(m + 7), 200, "%s", text);
+	} else if (text != nullptr)
+		snprintf(reinterpret_cast<char *>(m + 5), 200, "%s", text);
+	frame::Message(17, m);
+}
+
+long LineNow() {
+	return Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(Send(SCI_GETCURRENTPOS)));
+}
+
+void Focus() {
+	if (frame::Active() != nullptr)
+		fake::caretWindow = frame::Active()->WindowHandle();
+}
+
+void Parts(const std::string &apiIndex, const std::string &recorded) {
+	const std::string root = fake::root;
+	recordedDir = recorded;
+
+	/* what !Studio's directory holds, and the folder as a repository */
+	Spit(root + "/studio/APIIndex", Slurp(apiIndex));
+	mkdir((root + "/proj/Sources").c_str(), 0777);
+	mkdir((root + "/proj/Sources/c").c_str(), 0777);
+	mkdir((root + "/proj/bas").c_str(), 0777);
+	std::string lines;
+	for (int i = 1; i <= 10; i++)
+		lines += i == 2 ? "line two\n" : i == 6 ? "new a\n" : i == 7 ? "new b\n" : "line " + std::to_string(i) + "\n";
+	Spit(root + "/proj/Sources/c/main", lines);
+	git_use_runner(&recordedGit, false);
+	git_find_with(GitDir);
+	choicesFile = "scrap.Choices";
+
+	const size_t commandsBefore = Commands().size();
+	frame::StartParts();
+	CHECK(Commands().size() > commandsBefore + 20, "the parts and the snippets add their commands");
+	CHECK(CommandForKey(0x1A5) != nullptr && strcmp(CommandForKey(0x1A5)->id, "build.build") == 0, "Ctrl-F5 builds");
+	CHECK(CommandForKey(0x1B5) != nullptr && strcmp(CommandForKey(0x1B5)->id, "build.run") == 0, "Shift-Ctrl-F5 runs");
+	CHECK(CommandForKey(0x1A9) != nullptr && strcmp(CommandForKey(0x1A9)->id, "problem.next") == 0, "Ctrl-F9 is the next problem");
+	CHECK(CommandForKey(0x194) != nullptr && strcmp(CommandForKey(0x194)->id, "find.folder") == 0, "Shift-F4 finds in the folder");
+	bool shared = false;
+	for (const Command &a : Commands())
+		for (const Command &b : Commands())
+			shared = shared || (&a < &b && a.editKey != 0 && a.editKey == b.editKey);
+	CHECK(!shared, "no two commands share a key");
+
+	/* --- BBC BASIC: tokenised on the disc, text in the editor --- */
+	const std::string program = "REM a test\nPRINT \"Hello\"\nSYS \"OS_WriteC\",65\nEND\n";
+	const BBCBasic::TokeniseResult tokens = BBCBasic::Tokenise(program, false);
+	CHECK(tokens.ok && BBCBasic::IsTokenised(tokens.file), "the test's program tokenises");
+	Spit(root + "/proj/Prog", tokens.file);
+	fake::types[root + "/proj/Prog"] = 0xFFB;
+	frame::OpenFile("proj.Prog");
+	CHECK(frame::ActivePath(nullptr) == "proj.Prog" && Text() == program, "a tokenised BASIC file opens as its text");
+	Send(SCI_COLOURISE, 0, -1);
+	CHECK(Send(SCI_GETSTYLEAT, 0) == SCE_BBCBASIC_COMMENT, "REM is a comment to the BASIC lexer");
+	CHECK(Send(SCI_GETSTYLEAT, static_cast<uptr_t>(program.find("PRINT"))) == SCE_BBCBASIC_KEYWORD, "PRINT is a keyword");
+	CHECK(Send(SCI_GETSTYLEAT, static_cast<uptr_t>(program.find("\"Hello"))) == SCE_BBCBASIC_STRING, "and a string is a string");
+	Theme lightTheme;
+	CHECK(Send(SCI_STYLEGETFORE, SCE_BBCBASIC_KEYWORD) == (static_cast<long>((lightTheme.tok[T_KEYWORD].fg & 0xFF) << 16) |
+			static_cast<long>(lightTheme.tok[T_KEYWORD].fg & 0xFF00) | static_cast<long>((lightTheme.tok[T_KEYWORD].fg >> 16) & 0xFF)),
+	      "in the theme's keyword colour");
+	Focus();
+	Send(SCI_GOTOPOS, static_cast<uptr_t>(program.size()));
+	Type("PRINT 2\n");
+	CHECK(RunCommand("file.save"), "the BASIC file is saved");
+	const std::string saved = Slurp(root + "/proj/Prog");
+	CHECK(BBCBasic::IsTokenised(saved), "as a tokenised program");
+	CHECK(BBCBasic::Detokenise(saved).text == program + "PRINT 2\n", "which lists as the text that was edited");
+	CHECK(fake::types[root + "/proj/Prog"] == 0xFFB, "and is still typed BASIC");
+	/* a call tip from the index: the registers as SYS takes them */
+	Send(SCI_GOTOPOS, static_cast<uptr_t>(Send(SCI_GETLENGTH)));
+	Type("SYS \"OS_Byte\",");
+	CHECK(Send(SCI_CALLTIPACTIVE) != 0, "SYS \"OS_Byte\", shows the SWI's registers");
+	Key(27);
+	Send(SCI_CALLTIPCANCEL);
+	Type("0\nPRI");
+	CHECK(Send(SCI_AUTOCACTIVE) != 0, "PRI offers BASIC's keywords from the index");
+	Send(SCI_AUTOCCANCEL);
+	Type("NT 3\n");
+	CHECK(RunCommand("file.save"), "saved again");
+
+	/* a program that will not tokenise back to the same bytes: said */
+	{
+		std::string crunched = BBCBasic::TokeniseLine("IF a% THEN PRINT 1", false);
+		crunched.erase(std::remove(crunched.begin(), crunched.end(), ' '), crunched.end());
+		std::string file;
+		file += '\r';
+		file += '\0';
+		file += '\n';
+		file += static_cast<char>(crunched.size() + 4);
+		file += crunched;
+		file += "\r\xFF";
+		const BBCBasic::DetokeniseResult r = BBCBasic::Detokenise(file);
+		if (r.ok && r.changedOnSave > 0) {
+			Spit(root + "/proj/Crunched", file);
+			fake::types[root + "/proj/Crunched"] = 0xFFB;
+			frame::OpenFile("proj.Crunched");
+			CHECK(frame::StatusText().find("tokenised differently") != std::string::npos,
+			      "a crunched program's warning is shown before it is saved");
+			RunCommand("file.close");
+		} else
+			CHECK(r.ok, "the crunched program lists");
+	}
+
+	/* BASIC kept as text stays text */
+	Spit(root + "/proj/bas/Text", "PRINT 1\n");
+	frame::OpenFile("proj.bas.Text");
+	Send(SCI_COLOURISE, 0, -1);
+	CHECK(Send(SCI_GETSTYLEAT, 0) == SCE_BBCBASIC_KEYWORD, "a BASIC program kept as text is coloured as BASIC");
+	Focus();
+	Send(SCI_GOTOPOS, static_cast<uptr_t>(Send(SCI_GETLENGTH)));
+	Type("END");
+	Send(SCI_AUTOCCANCEL);
+	Type("\n");
+	CHECK(RunCommand("file.save") && Slurp(root + "/proj/bas/Text") == "PRINT 1\nEND\n", "and is saved as text");
+
+	/* --- Obey --- */
+	Spit(root + "/proj/Run", "| a comment\nSet Test$Dir <Obey$Dir>\n");
+	fake::types[root + "/proj/Run"] = 0xFEB;
+	frame::OpenFile("proj.Run");
+	Send(SCI_COLOURISE, 0, -1);
+	CHECK(Send(SCI_GETSTYLEAT, 0) == SCE_OBEY_COMMENT, "an Obey file's comment is a comment");
+	CHECK(Send(SCI_GETSTYLEAT, 12) == SCE_OBEY_KEYWORD, "and Set is a keyword");
+
+	/* --- the API index in C --- */
+	frame::OpenFile("proj.h.defs");
+	Focus();
+	Send(SCI_GOTOPOS, static_cast<uptr_t>(Send(SCI_GETLENGTH)));
+	Type("OS_Wri");
+	CHECK(Send(SCI_AUTOCACTIVE) != 0, "OS_Wri lists SWIs from the index");
+	Send(SCI_AUTOCCANCEL);
+	Type("teC;\nprintf(");
+	CHECK(Send(SCI_CALLTIPACTIVE) != 0, "printf( shows its prototype");
+	Send(SCI_CALLTIPCANCEL);
+	Send(SCI_UNDO);
+	while (Send(SCI_CANUNDO))
+		Send(SCI_UNDO);
+	Send(SCI_SETSAVEPOINT);
+	{
+		studio_completion probe = {};
+		(void)probe;
+	}
+
+	/* --- the Designer: a Templates file in a Design tab --- */
+	{
+		tf_file_t *file = tf_new();
+		dm_t *m = dm_new(file);
+		uint32_t action = 0, sprite = 0;
+		CHECK(dm_window_new(m, "main") == DM_OK, "a window for the test's Templates file");
+		CHECK(dm_add_icon(m, DM_KIND_ACTION, 32, -32, &action) == DM_OK, "with an action button");
+		CHECK(dm_add_icon(m, DM_KIND_SPRITE, 32, -160, &sprite) == DM_OK, "and a sprite");
+		if (!dm_icon_sprite_only(m, sprite))
+			(void)dm_icon_set_flags(m, sprite, TF_IF_TEXT | TF_IF_INDIRECTED, 0);
+		uint8_t *bytes = nullptr;
+		size_t size = 0;
+		CHECK(tf_write(file, &bytes, &size) == TF_OK && size > 0, "written as a Templates file");
+		Spit(root + "/proj/Windows", std::string(reinterpret_cast<const char *>(bytes), size));
+		fake::types[root + "/proj/Windows"] = 0xFEC;
+		free(bytes);
+		dm_free(m);
+		tf_free(file);
+
+		const size_t windowsBefore = fake::OpenWindows().size();
+		frame::OpenFile("proj.Windows");
+		dm_t *dm = studio_design_model();
+		CHECK(dm != nullptr, "a Templates file opens in a Design tab, not as text");
+		CHECK(frame::Active() == nullptr, "which is not an editor");
+		if (getenv("STUDIO_TEST_REPORT"))
+			for (const FakeWindow *w : fake::OpenWindows())
+				printf("  window %d parent %d\n", w->handle, w->parent);
+		(void)windowsBefore;
+		CHECK(fake::Window(NewestWindow()) != nullptr && fake::Window(NewestWindow())->parent != frame::Handle() &&
+			      fake::Window(NewestWindow())->parent > 0, "with the window being edited made by the Wimp, inside the tab");
+		RedrawAll();
+		if (dm != nullptr) {
+			tf_window_t *w = dm_window(dm);
+			CHECK(w != nullptr && w->nicons == 2, "its window has the two icons");
+			CHECK(dm_icon_sprite_only(dm, sprite), "the second is only a sprite");
+			char spriteName[64];
+			tf_icon_text(&w->icons[sprite], spriteName, sizeof spriteName);
+			/* the properties, by the model: a name for the button */
+			dm_select(dm, action, DM_SELECT_ONLY);
+			studio_design_set(0, "go");
+			char name[DM_NAME_MAX + 1] = "";
+			CHECK(dm_icon_name(dm, action, name) && strcmp(name, "go") == 0, "the Name property names the icon (its N command)");
+			studio_design_set(1, "Go");
+			char text[64];
+			tf_icon_text(&dm_window(dm)->icons[action], text, sizeof text);
+			CHECK(strcmp(text, "Go") == 0, "the Text property sets its text");
+			studio_design_set(3, "40 -120 300 -40");
+			CHECK(dm_window(dm)->icons[action].box[2] == 300, "and the Box property its place");
+			CHECK(dm_modified(dm), "the tab is modified");
+			/* naming the sprite-only icon: the offer, taken */
+			dm_select(dm, sprite, DM_SELECT_ONLY);
+			fake::reportErrors = 0;
+			studio_design_set(0, "logo");
+			CHECK(fake::reportErrors == 1 && fake::lastReport.find("only a sprite") != std::string::npos,
+			      "naming a sprite-only icon offers to convert it");
+			const tf_icon_t &ic = dm_window(dm)->icons[sprite];
+			CHECK((ic.flags & (TF_IF_TEXT | TF_IF_SPRITE | TF_IF_INDIRECTED)) == (TF_IF_TEXT | TF_IF_SPRITE | TF_IF_INDIRECTED),
+			      "it becomes an indirected text and sprite icon");
+			tf_icon_text(&ic, text, sizeof text);
+			CHECK(text[0] == 0, "with no text");
+			char got[64] = "";
+			CHECK(ic.valid != nullptr && tf_valid_get(ic.valid, 'S', got, sizeof got) && strcmp(got, spriteName) == 0,
+			      "an S command naming the sprite it had");
+			CHECK(dm_icon_name(dm, sprite, name) && strcmp(name, "logo") == 0, "and the name, in its N command");
+			CHECK(RunCommand("file.save") && !dm_modified(dm), "the Design tab saves");
+			tf_file_t *back = nullptr;
+			const std::string written = Slurp(root + "/proj/Windows");
+			CHECK(tf_read(reinterpret_cast<const uint8_t *>(written.data()), written.size(), &back) == TF_OK && back != nullptr,
+			      "the saved file reads back");
+			if (back != nullptr) {
+				CHECK(dx_named(back) == 2, "with both names in it");
+				CHECK(back->nentries == 1 && back->entries[0].win != nullptr &&
+					      (back->entries[0].win->icons[sprite].flags & TF_IF_TEXT) != 0,
+				      "and the sprite icon as it was converted");
+				tf_free(back);
+			}
+			/* undo goes through the model too */
+			studio_design_set(1, "Stop");
+			CHECK(dm_modified(dm) && dm_undo(dm) == DM_OK && !dm_modified(dm), "a property set can be undone");
+		}
+	}
+
+	/* --- git: the folder's status and changes, from recorded output --- */
+	frame::OpenFolder("proj");
+	Pump();
+	CHECK(std::count(gitRan.begin(), gitRan.end(), "status") >= 1 && std::count(gitRan.begin(), gitRan.end(), "diff") >= 1,
+	      "opening a folder asks git for its status and its changes");
+	CHECK(strcmp(studio_file_state_of("proj.Sources.c.main"), "M") == 0, "a modified file is marked M in the sidebar");
+	CHECK(studio_marks_on("git", "proj.Sources.c.main", STUDIO_MARK_CHANGED) == 1, "its changed line is marked");
+	CHECK(studio_marks_on("git", "proj.Sources.c.main", STUDIO_MARK_ADDED) == 2, "and its two new lines");
+	CHECK(studio_marks_on("git", "proj.Sources.c.main", STUDIO_MARK_REMOVED) == 1, "and where a line went");
+	frame::OpenFile("proj.Sources.c.main");
+	CHECK((Send(SCI_MARKERGET, 1) & (1 << (10 + STUDIO_MARK_CHANGED - 1))) != 0, "the changed line has its mark in the margin");
+	CHECK((Send(SCI_MARKERGET, 5) & (1 << (10 + STUDIO_MARK_ADDED - 1))) != 0, "and a new line has its");
+	CHECK((Send(SCI_MARKERGET, 0) & (0x3F << 10)) == 0, "and a line that is the same has none");
+	RunCommand("panel.git");
+	const int32_t gitWin = NewestWindow();
+	RedrawAll();
+	{
+		const FakeWindow *gw = fake::Window(gitWin);
+		CHECK(gw != nullptr && gw->open, "the Git panel opens");
+		/* a click on the first file's box stages it */
+		memset(block, 0, sizeof block);
+		block[0] = gw->x0 - gw->sx + 30;
+		block[1] = gw->y1 - gw->sy - 132 - 20;
+		block[2] = 4;
+		block[3] = gitWin;
+		block[4] = -1;
+		frame::Event(6, block);
+		Pump();
+		CHECK(std::count(gitRan.begin(), gitRan.end(), "add") == 1, "a click on a file's box stages it");
+		/* the commit box */
+		gitRan.clear();
+		RunCommand("git.commit");
+		Pump();
+		CHECK(std::count(gitRan.begin(), gitRan.end(), "commit") == 0, "no message, no commit");
+		strcpy(studio_git_message(), "a test");
+		memset(block, 0, sizeof block);
+		block[0] = gitWin;
+		block[6] = 13;
+		frame::Event(8, block);
+		Pump();
+		CHECK(std::count(gitRan.begin(), gitRan.end(), "commit") == 1, "Return in the message line commits what is staged");
+		CHECK(studio_git_message()[0] == 0 && frame::StatusText().find("1a2b3c4") != std::string::npos,
+		      "and the commit is said, the line emptied");
+	}
+	/* the diff tab */
+	frame::OpenFile("proj.Sources.c.main");
+	RunCommand("git.diff");
+	Pump();
+	CHECK(frame::Active() == nullptr && frame::ActivePath(nullptr) == "diff:proj.Sources.c.main", "the diff with the last commit is a tab");
+	CHECK(std::count(gitRan.begin(), gitRan.end(), "show") == 1, "whose old side is asked of git");
+	{
+		const long before = fake::fontPaints;
+		RedrawAll();
+		CHECK(fake::fontPaints > before + 10, "and both sides are painted");
+	}
+	RunCommand("file.close");
+
+	/* --- a build that throws back an error --- */
+	frame::OpenFile("proj.c.main");
+	Focus();
+	Send(SCI_GOTOPOS, 0);
+	fake::startedTasks.clear();
+	CHECK(RunCommand("build.build"), "Build runs");
+	term_build_t *build = studio_term_build();
+	term_session_t *bs = term_build_session(build);
+	CHECK(fake::startedTasks.size() == 1 && fake::startedTasks[0].find("make -C proj") != std::string::npos,
+	      "a task window is started with make in the folder");
+	CHECK(bs != nullptr && term_build_running(build), "and the build is running");
+	if (bs != nullptr) {
+		const uint32_t id = term_session_id(bs);
+		FromChild(0x7001, 0x808C2, id, nullptr);                       /* Ego */
+		FromChild(0x7001, 0x808C1, 0, "gcc -c c.main\n");
+		FromChild(0x7001, 0x808C1, 0, "c.main:4:12: error: 'counter' undeclared [-Werror]\n");
+		FromChild(0x7001, 0x808C1, 0, "c.main:9:1: warning: unused variable 'x' [-Wunused-variable]\n");
+		/* and the same error by throwback, with one of its own */
+		Throwback(0x42580, 0, 0, nullptr);
+		Throwback(0x42582, 0, 0, "proj.c.main");
+		Throwback(0x42583, 4, 1, "'counter' undeclared [-Werror]");
+		Throwback(0x42582, 0, 0, "proj.h.defs");
+		Throwback(0x42583, 1, 0, "macro redefined");
+		Throwback(0x42584, 0, 0, nullptr);
+		FromChild(0x7001, 0x808C3, id, nullptr);                       /* Morio */
+		CHECK(!term_build_running(build), "the build ends when its task does");
+		CHECK(frame::StatusText().find("Build finished") != std::string::npos, "and its result is in the status bar");
+		problems_t *p = studio_term_problems();
+		if (getenv("STUDIO_TEST_REPORT"))
+			for (unsigned i = 0; i < problems_count(p); i++)
+				printf("  problem %u: %s %u:%u sev %d from %u '%s' [%s]\n", i, problems_at(p, i)->file, problems_at(p, i)->line,
+				       problems_at(p, i)->column, problems_at(p, i)->severity, problems_at(p, i)->from, problems_at(p, i)->text,
+				       problems_at(p, i)->name);
+		CHECK(problems_count_of(p, PROBLEM_ERROR) >= 1 && problems_count_of(p, PROBLEM_WARNING) >= 2, "its errors and warnings are problems");
+		CHECK(problems_files(p) == 2, "from GCC's lines and from throwback, in two files");
+		CHECK(problems_count(p) == 3, "the error both said is listed once");
+		CHECK(studio_marks_on("problems", "proj.c.main", STUDIO_MARK_ERROR) >= 1, "the error is marked on its file");
+		CHECK(studio_marks_on("problems", "proj.h.defs", STUDIO_MARK_WARNING) == 1, "and throwback's warning on its");
+		CHECK((Send(SCI_MARKERGET, 3) & (1 << (10 + STUDIO_MARK_ERROR - 1))) != 0, "the error's line has its mark in the margin");
+		const long at = Send(SCI_GETLINEINDENTPOSITION, 3);
+		CHECK((Send(SCI_INDICATORALLONFOR, static_cast<uptr_t>(at)) & (1 << 9)) != 0, "and is underlined in the text");
+		const long before = fake::fontPaints;
+		RedrawAll();
+		CHECK(fake::fontPaints > before, "the Problems panel paints its list");
+		/* next and previous problem */
+		Focus();
+		Send(SCI_GOTOPOS, 0);
+		RunCommand("problem.next");
+		CHECK(frame::ActivePath(nullptr) == "proj.c.main" && LineNow() == 3, "next problem goes to the error's line");
+		CHECK(Send(SCI_GETCOLUMN, static_cast<uptr_t>(Send(SCI_GETCURRENTPOS))) == 11, "and its column");
+		RunCommand("problem.next");
+		CHECK(frame::ActivePath(nullptr) == "proj.c.main" && LineNow() == 8, "then to the warning");
+		RunCommand("problem.next");
+		CHECK(frame::ActivePath(nullptr) == "proj.h.defs" && LineNow() == 0, "then into the next file, opening it");
+		RunCommand("problem.previous");
+		CHECK(frame::ActivePath(nullptr) == "proj.c.main" && LineNow() == 8, "and previous goes back");
+		/* the build's output is kept on its screen */
+		char line[200] = "";
+		term_screen_t *sc = term_session_screen(bs);
+		bool seen = false;
+		for (uint64_t s = term_screen_first(sc); s < term_screen_end(sc); s++) {
+			term_screen_text(sc, s, line, sizeof line);
+			seen = seen || strstr(line, "gcc -c c.main") != nullptr;
+		}
+		CHECK(seen, "the build's output is on the Build panel's screen");
+		RunCommand("problem.clear");
+		CHECK(studio_marks_on("problems", "proj.c.main", STUDIO_MARK_ERROR) == 0, "clearing the problems clears their marks");
+	}
+
+	/* --- terminals: several, typed into --- */
+	fake::startedTasks.clear();
+	fake::messages.clear();
+	RunCommand("term.new");
+	RunCommand("term.new");
+	term_manager_t *tm = studio_term_manager();
+	CHECK(fake::startedTasks.size() == 2 && term_session_count(tm) == 3, "two terminals beside the build's session");
+	{
+		term_session_t *ts = term_session_at(tm, term_session_count(tm) - 1);
+		const int32_t termWin = fake::caretWindow;
+		CHECK(fake::Window(termWin) != nullptr && fake::Window(termWin)->open && termWin != frame::Handle(),
+		      "the Terminal panel is open and has the caret");
+		FromChild(0x7002, 0x808C2, term_session_id(ts), nullptr);
+		FromChild(0x7002, 0x808C1, 0, "*");
+		fake::messages.clear();
+		Type("cat Makefile\n");
+		bool sent = false;
+		for (const FakeMessage &m : fake::messages)
+			if (m.block[4] == 0x808C0 && m.to == 0x7002 &&
+			    std::string(reinterpret_cast<const char *>(m.block.data() + 6), static_cast<size_t>(m.block[5])).find("cat Makefile") == 0)
+				sent = true;
+		CHECK(sent, "a line typed in the terminal is sent to its task at Return");
+		FromChild(0x7002, 0x808C1, 0, "cat Makefile\r\n\x1B[31mall:\x1B[0m\r\n");
+		const long before = fake::fontPaints;
+		RedrawAll();
+		CHECK(fake::fontPaints > before, "and what the task prints is painted");
+		RunCommand("term.close");
+		CHECK(term_session_count(tm) == 2, "a terminal can be closed");
+	}
+
+	/* --- find in folder, on its worker --- */
+	strcpy(studio_find_query(), "counter");
+	studio_find_start();
+	Pump();
+	CHECK(studio_find_count() == 121, "find in folder finds every line with the word");
+	studio_find_go(1);
+	CHECK(frame::ActivePath(nullptr) == "proj.c.main" && LineNow() == 3, "and a match opens its place");
+	strcpy(studio_find_query(), "COUNTER = 42");
+	studio_find_start();
+	Pump();
+	CHECK(studio_find_count() == 1, "without regard to case unless asked");
+	RunCommand("find.folder");
+	RedrawAll();
+
+	/* --- Message_DataOpen --- */
+	{
+		static int32_t m[64];
+		memset(m, 0, sizeof m);
+		m[0] = 64; m[1] = 0x6001; m[2] = 55; m[4] = 5; m[10] = 0xFEB;
+		strcpy(reinterpret_cast<char *>(m + 11), "proj.Run");
+		fake::messages.clear();
+		CHECK(frame::Message(17, m), "a double click on an Obey file is ours while we are loaded");
+		CHECK(fake::messages.size() == 1 && fake::messages[0].block[4] == 4 && fake::messages[0].to == 0x6001 &&
+			      fake::messages[0].block[3] == 55, "acknowledged with DataLoadAck");
+		CHECK(frame::ActivePath(nullptr) == "proj.Run", "and the file is opened");
+		memset(m, 0, sizeof m);
+		m[0] = 64; m[1] = 0x6001; m[2] = 56; m[4] = 5; m[10] = 0xFF9;
+		strcpy(reinterpret_cast<char *>(m + 11), "proj.Sprites");
+		CHECK(!frame::Message(17, m), "a sprite file is left for whoever wants it");
+		memset(m, 0, sizeof m);
+		m[0] = 64; m[1] = 0x6001; m[2] = 57; m[4] = 5; m[10] = 0xFEC;
+		strcpy(reinterpret_cast<char *>(m + 11), "proj.Windows");
+		CHECK(frame::Message(17, m) && frame::Active() == nullptr, "a Templates file opens in its Design tab");
+	}
+
+	/* --- the save box --- */
+	frame::OpenFile("proj.h.defs");
+	RunCommand("file.savebox");
+	CHECK(shell::saveWin != 0 && strcmp(shell::saveName, "proj.h.defs") == 0, "the save box has the file's name");
+	{
+		static int32_t m[64];
+		memset(block, 0, sizeof block);
+		block[2] = 0x40;
+		block[3] = shell::saveWin;
+		block[4] = 0;
+		frame::Event(6, block);
+		fake::messages.clear();
+		memset(block, 0, sizeof block);
+		frame::Event(7, block);
+		CHECK(fake::messages.size() == 1 && fake::messages[0].kind == 18 && fake::messages[0].block[4] == 1 &&
+			      fake::messages[0].block[10] == 0xFFF &&
+			      strcmp(reinterpret_cast<const char *>(fake::messages[0].block.data() + 11), "defs") == 0,
+		      "dragging its icon sends DataSave with the leaf name and the type");
+		memset(m, 0, sizeof m);
+		m[0] = 64; m[1] = 0x6002; m[2] = 70; m[3] = fake::messages[0].block[2]; m[4] = 2; m[9] = 0;
+		strcpy(reinterpret_cast<char *>(m + 11), "proj.Copy");
+		fake::messages.clear();
+		CHECK(frame::Message(17, m), "the DataSaveAck is ours");
+		CHECK(Slurp(root + "/proj/Copy") == "#define LIMIT 10\n", "the file is saved where it was dropped");
+		CHECK(fake::messages.size() == 1 && fake::messages[0].block[4] == 3 && fake::messages[0].block[3] == 70, "and DataLoad sent");
+		CHECK(frame::ActivePath(nullptr) == "proj.Copy", "the tab has its new name");
+		/* a whole name typed, and Return */
+		RunCommand("file.savebox");
+		strcpy(shell::saveName, "proj.Typed");
+		memset(block, 0, sizeof block);
+		block[0] = shell::saveWin;
+		block[6] = 13;
+		frame::Event(8, block);
+		CHECK(Slurp(root + "/proj/Typed") == "#define LIMIT 10\n", "a whole name typed in the save box saves there");
+	}
+
+	/* --- snippets --- */
+	frame::OpenFile("proj.h.defs");
+	Focus();
+	{
+		const Command *swi = nullptr, *poll = nullptr;
+		for (const Command &c : Commands()) {
+			if (strcmp(c.name, "Snippet: SWI call (C)") == 0)
+				swi = &c;
+			if (strcmp(c.name, "Snippet: Wimp poll loop (C)") == 0)
+				poll = &c;
+		}
+		CHECK(swi != nullptr && poll != nullptr, "the SWI call and Wimp poll loop snippets are commands");
+		if (swi != nullptr && poll != nullptr) {
+			Send(SCI_GOTOPOS, static_cast<uptr_t>(Send(SCI_GETLENGTH)));
+			swi->run();
+			CHECK(Text().find("_kernel_oserror *e = _swix(, _INR(0, 1)") != std::string::npos, "the SWI call is put in");
+			CHECK(Text()[static_cast<size_t>(Send(SCI_GETCURRENTPOS))] == ',', "with the caret where the SWI's name goes");
+			Send(SCI_GOTOPOS, static_cast<uptr_t>(Send(SCI_GETLENGTH)));
+			poll->run();
+			CHECK(Text().find("_swix(Wimp_Poll,") != std::string::npos && Text().find("Message_Quit") != std::string::npos,
+			      "and the Wimp poll loop");
+			while (Send(SCI_CANUNDO))
+				Send(SCI_UNDO);
+			Send(SCI_SETSAVEPOINT);
+		}
+	}
+
+	/* --- the open tabs, kept and opened again --- */
+	frame::OpenFile("proj.c.main");
+	Send(SCI_GOTOLINE, 40);
+	const long kept = Send(SCI_GETCURRENTPOS);
+	shell::SessionSave();
+	const std::string session = Slurp(root + "/scrap/Session");
+	CHECK(session.find(" proj.c.main\n") != std::string::npos && session.find("front: proj.c.main") != std::string::npos,
+	      "the open tabs are written beside the choices");
+	RunCommand("file.close");
+	CHECK(frame::ActivePath(nullptr) != "proj.c.main", "a tab closed");
+	shell::SessionRestore();
+	CHECK(frame::ActivePath(nullptr) == "proj.c.main" && Send(SCI_GETCURRENTPOS) == kept, "is open again at its place after a restart");
+
+	/* --- Choices changed --- */
+	{
+		static int32_t m[8];
+		Settings other = settings;
+		other.tabWidth = 7;
+		Spit(root + "/scrap/Choices", SettingsText(other));
+		memset(m, 0, sizeof m);
+		m[0] = 20; m[1] = 0x6003; m[4] = M_STUDIO_CHOICES;
+		CHECK(frame::Message(17, m) && settings.tabWidth == 7 && Send(SCI_GETTABWIDTH) == 7,
+		      "Message_StudioChoicesChanged has the choices read again");
+		settings.tabWidth = 4;
+		frame::ApplySettings();
+	}
+
+	/* --- quitting: the children are told --- */
+	FromChild(0x7003, 0x808C2, term_session_id(term_session_at(tm, 1)), nullptr);
+	fake::messages.clear();
+	frame::Quit();
+	{
+		int morite = 0;
+		for (const FakeMessage &m : fake::messages)
+			morite += m.block[4] == 0x808C4;
+		CHECK(morite >= 1, "quitting tells the terminals' tasks to die");
+	}
+	/* leave an editor in front, with nothing unsaved */
+	(void)RunCommand("file.saveall");
+	frame::OpenFile("proj.c.main");
+	Focus();
+}
+
+void Program(const std::string &themes, const std::string &apiIndex, const std::string &recorded) {
 	char rootTemplate[] = "/tmp/studiotestXXXXXX";
 	const char *made = mkdtemp(rootTemplate);
 	if (made == nullptr) {
@@ -436,6 +1105,9 @@ void Program(const std::string &themes) {
 	CHECK(report.find("50,000 line C file: 5000") != std::string::npos, "and the 50,000 line file");
 	CHECK(report.find("10 MB file") != std::string::npos && report.find("key, whole window") != std::string::npos, "and the 10 MB file and the keys");
 
+	if (!apiIndex.empty())
+		Parts(apiIndex, recorded);
+
 	/* closing */
 	fake::reportErrors = 0;
 	CHECK(frame::MayQuit() && fake::reportErrors == 0, "nothing unsaved: quit without asking");
@@ -459,7 +1131,7 @@ int main(int argc, char *argv[]) {
 	}
 	Themes(argv[1]);
 	Logic();
-	Program(argv[1]);
+	Program(argv[1], argc > 2 ? argv[2] : "", argc > 3 ? argv[3] : "");
 	printf("headless: %d checks, %d failed\n", checks, failures);
 	return failures == 0 ? 0 : 1;
 }

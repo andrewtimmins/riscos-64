@@ -18,13 +18,18 @@
 #
 #   gmake           work/!Studio: !RunImage, Choices (the Choices window, a
 #                   Configure-style page: c/choices on Configure's c.plugin),
-#                   Templates, sprites, themes, fonts
+#                   Templates, sprites, themes, fonts, and APIIndex (the
+#                   auto-complete's index: Tools.studio.mkapiindex over the
+#                   SDK's headers and the SWI definitions, Doc.Studio.APIIndex)
 #   gmake hosttest  on this computer: the theme files, the languages and
 #                   the settings (test/logic), and the whole program run
 #                   against a Wimp that is not there (test/headless)
 #
-# parts/parts.def names the parts built in; each is parts/<name>/, every
-# c and cxx file in it.
+# The parts (parts/parts.def): the terminal and build library, git, the
+# line diff and the Designer are C under parts/<name>/c with their headers
+# in h (linked into work/pinc as <name>.h); the BASIC and Obey lexers are
+# Sources.Lib.Scintilla.lexers' library.  src/p_<part>.cxx puts each in
+# the window.
 
 include ../../../Tools/mk/aarch64.mk
 include ../../../Tools/mk/sdk.mk
@@ -38,14 +43,19 @@ SCIDIR   := ../../Lib/Scintilla
 SCI      := $(SCIDIR)/upstream/scintilla
 LEX      := $(SCIDIR)/upstream/lexilla
 CFG      := ../../SystemRes/DesktopBoot/Configure
-SCILIBS  := $(SCIDIR)/work/libscintilla.a $(SCIDIR)/work/liblexilla.a
+LEXERS   := $(SCIDIR)/lexers
+SCILIBS  := $(LEXERS)/work/libriscoslexers.a $(SCIDIR)/work/libscintilla.a $(SCIDIR)/work/liblexilla.a
+TREE     := ../../..
+PINC     := $(WORK)/pinc
 
-PARTS    := $(shell sed -n 's/^PART(\([A-Za-z0-9_]*\)).*/\1/p' parts/parts.def)
-SOURCES  := $(wildcard src/*.cxx) $(foreach p,$(PARTS),$(wildcard parts/$(p)/*.cxx))
-CSOURCES := $(foreach p,$(PARTS),$(wildcard parts/$(p)/*.c))
-OBJECTS  := $(patsubst %.cxx,$(OBJ)/%.o,$(SOURCES)) $(patsubst %.c,$(OBJ)/%.o,$(CSOURCES))
+SOURCES  := $(wildcard src/*.cxx)
+PARTC    := $(addprefix parts/term/c/,vt session problems throwback build riscos) \
+            $(addprefix parts/git/c/,git gitparse gitpath gitexec gitnames) parts/diff/c/diff \
+            $(addprefix parts/designer/c/,tfile model export designer)
+PARTH    := $(wildcard parts/*/h/*)
+OBJECTS  := $(patsubst %.cxx,$(OBJ)/%.o,$(SOURCES)) $(patsubst %,$(OBJ)/%.o,$(PARTC))
 
-INC      := -I$(SCI)/include -I$(SCI)/src -I$(LEX)/include -I$(SCIDIR)/riscos64 -Isrc -Iparts
+INC      := -I$(SCI)/include -I$(SCI)/src -I$(LEX)/include -I$(SCIDIR)/riscos64 -I$(LEXERS) -Isrc -Iparts -I$(PINC)
 CXXFLAGS := $(SDK_FLAGS) -std=c++20 -O2 -g -MMD -MP -DNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter
 
 THEMES   := $(wildcard Resources/Themes/*)
@@ -54,20 +64,34 @@ FONTS    := $(wildcard Resources/Fonts/*)
 .PHONY: all scintilla hosttest clean
 .SECONDARY:
 
-all: $(APP)/!RunImage,e1f $(APP)/Choices,e1f $(APP)/Templates,fec $(APP)/resources
+all: $(APP)/!RunImage,e1f $(APP)/Choices,e1f $(APP)/Templates,fec $(APP)/resources $(APP)/APIIndex,fff
 
 scintilla:
 	@$(MAKE) -s -C $(SCIDIR)
+	@$(MAKE) -s -C $(LEXERS)
 
 $(SCILIBS): | scintilla ;
 
-$(OBJ)/%.o: %.cxx $(SDK_LIBS)
+# The parts' headers by the names their sources include them by.
+$(PINC)/.done: $(PARTH)
+	@mkdir -p $(PINC)
+	@for h in $(PARTH); do ln -sf $(abspath .)/$$h $(PINC)/$$(basename $$h).h; done
+	@touch $@
+
+$(OBJ)/%.o: %.cxx $(SDK_LIBS) $(PINC)/.done
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(INC) -c -o $@ $<
 
-$(OBJ)/%.o: %.c $(SDK_LIBS)
+$(OBJ)/parts/%.o: parts/% $(PARTH) $(SDK_LIBS) $(PINC)/.done
 	@mkdir -p $(dir $@)
-	$(CC) $(SDK_CFLAGS) -Iparts -c -o $@ $<
+	$(CC) $(SDK_CFLAGS) -I$(PINC) -Iparts -x c -c -o $@ $<
+
+# The API index is made from what this tree's SDK has: again whenever the
+# SDK's libraries, a SWI definition file or the tool changes.
+SWIFILES := $(shell find $(TREE)/Sources -name SWIs -not -path '*/work/*' 2>/dev/null)
+$(APP)/APIIndex,fff: $(TREE)/Tools/studio/mkapiindex $(SDK_LIBS) $(SWIFILES) $(LEXERS)/BBCBasicTokens.h
+	@mkdir -p $(APP)
+	python3 -I $(TREE)/Tools/studio/mkapiindex -o $@ --stats
 
 # Lexilla's catalogue names every lexer, so the archive's order does not
 # matter; the C++ runtime is the SDK's static one.

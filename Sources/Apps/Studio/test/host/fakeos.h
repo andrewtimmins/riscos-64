@@ -7,6 +7,7 @@
 #define FAKEOS_H
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,7 @@ struct FakeMessage {
 
 namespace fake {
 extern std::string root;                       /* where files are */
+extern std::map<std::string, int> types;        /* file types by host path; Text if not here */
 extern int32_t caretWindow;
 extern long fontPaints, fontScans, plots, forcedRedraws, reportErrors, updates;
 extern bool shiftHeld, ctrlHeld;
